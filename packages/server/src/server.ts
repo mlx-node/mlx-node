@@ -11,6 +11,7 @@ import type { ResponseStore } from '@mlx-node/core';
 
 import { AudioService, type AudioServiceOptions } from './audio-service.js';
 import type { MemoryReleaseAnswer } from './endpoints/memory-release.js';
+import type { ModelPreloader } from './endpoints/models.js';
 import type { PublicModelEntry } from './handler.js';
 import { createHandler } from './handler.js';
 import {
@@ -323,6 +324,8 @@ export interface ServerConfig {
   listModels?: () => PublicModelEntry[];
   /** Backs `POST /v1/models/unload`. See `HandlerOptions.unloadModels`. */
   unloadModels?: () => Promise<string[]>;
+  /** Backs `POST /v1/models/preload`. See `HandlerOptions.preloadModel`. */
+  preloadModel?: ModelPreloader;
 }
 
 /** Options for {@link ServerInstance.close}. */
@@ -599,6 +602,7 @@ export async function createServer(config?: ServerConfig): Promise<ServerInstanc
     modelWorkCoordinator,
     listModels: config?.listModels,
     unloadModels: config?.unloadModels,
+    ...(config?.preloadModel !== undefined ? { preloadModel: config.preloadModel } : {}),
     authToken,
     health,
     ...(weights !== null

@@ -60,7 +60,7 @@ import {
   type FakeService,
   type Json,
 } from './helpers/chat-fake.js';
-import { UNLOAD_PATH } from './helpers/fake-engine.js';
+import { PRELOAD_PATH, SELECT_PATH, UNLOAD_PATH } from './helpers/fake-engine.js';
 import { live, liveModel, liveTurn, process as liveProcess } from './helpers/observability-fixtures.js';
 import { runView } from './helpers/run-views.js';
 
@@ -1017,14 +1017,16 @@ describe('Chat service — engine facts and unload', () => {
       });
       try {
         const engine = await fake.engine();
-        const selects = (): number => engine.requests.filter((r) => r.path === '/v1/messages/count_tokens').length;
+        const selects = (): number => engine.requests.filter((r) => r.path === PRELOAD_PATH).length;
         await body(fake, (next) => (snapshot = next), selects);
+        // The preload never goes through the select call, whose load would swap out another client's model.
+        expect(engine.requests.filter((r) => r.path === SELECT_PATH)).toEqual([]);
       } finally {
         await fake.close();
       }
     }
 
-    it('waits for a fresh heartbeat, then sends one select to an untouched engine, once', async () => {
+    it('waits for a fresh heartbeat, then sends one preload call to an untouched engine, once', async () => {
       await withEngine(null, async (fake, set, selects) => {
         expect(await fake.service.preload('qwen3.5-4b')).toEqual({ started: false, retry: true });
         set(engineLive({ ageMs: 5_000 }));
@@ -1034,12 +1036,17 @@ describe('Chat service — engine facts and unload', () => {
         expect(selects()).toBe(0);
         expect(await fake.service.preload('qwen3.5-4b')).toEqual({ started: true });
         await until(() => selects() === 1, 5_000);
+        const engine = await fake.engine();
+        const sent = engine.requests.find((r) => r.path === PRELOAD_PATH)!;
+        expect(sent.method).toBe('POST');
+        expect(JSON.parse(sent.body)).toEqual({ model: 'qwen3.5-4b' });
+        expect(sent.headers['x-api-key']).toBe(INFERENCE_TOKEN);
         expect(await fake.service.preload('qwen3.5-4b')).toEqual({ started: false });
         expect(selects()).toBe(1);
       });
     });
 
-    it('never selects on an engine that holds, loads or ran anything, and stays off for that engine', async () => {
+    it('never preloads on an engine that holds, loads or ran anything, and stays off for that engine', async () => {
       const patches: Array<Parameters<typeof liveProcess>[0]> = [
         { models: [liveModel('qwen3.5-4b')] },
         { loading: [load('qwen3.5-4b', 1)] },
@@ -1057,7 +1064,7 @@ describe('Chat service — engine facts and unload', () => {
       }
     });
 
-    it('two overlapping calls send one select', async () => {
+    it('two overlapping calls send one preload call', async () => {
       await withEngine(engineLive(), async (fake, _set, selects) => {
         const answers = await Promise.all([fake.service.preload('qwen3.5-4b'), fake.service.preload('qwen3.5-4b')]);
         expect(answers.filter((a) => a.started)).toHaveLength(1);

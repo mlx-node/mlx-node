@@ -53,7 +53,7 @@ import {
 import type { PdfFacts } from './agent/permissions.js';
 import { ALLOW_ONCE_OPTION_ID, chatPrompt, REJECT_ONCE_OPTION_ID } from './agent/profiles.js';
 import { tempRoots, type AllowedRoot } from './agent/roots.js';
-import { MODEL_SELECT_MAX_MS, selectModel, UNLOAD_MAX_MS, unloadModels } from './agent/select-model.js';
+import { MODEL_SELECT_MAX_MS, preloadModel, UNLOAD_MAX_MS, unloadModels } from './agent/select-model.js';
 import { visibleText } from './agent/visible-text.js';
 import { assertSendFolders, checkAttachFolder } from './attach-folder.js';
 import {
@@ -2893,9 +2893,11 @@ export class ChatService {
   }
 
   /**
-   * Loads `modelId` (and runs its load-time kernel warm-up) before the first turn needs it: the select call a turn
-   * sends, so a turn that arrives meanwhile waits on the same load. Only on an engine whose fresh heartbeat shows it
-   * untouched (no model, load, turn or request yet), and at most once per engine. `retry`: no fresh heartbeat yet.
+   * Loads `modelId` (and runs its load-time kernel warm-up) before the first turn needs it, through the engine's
+   * preload call: the engine loads only when no model is in memory and no load or request runs, decided inside its
+   * model switch, so it never swaps out another client's model. A turn that arrives meanwhile waits on the same load.
+   * Asked only of an engine whose fresh heartbeat shows it untouched (no model, load, turn or request yet), and at most
+   * once per engine. `retry`: no fresh heartbeat yet.
    */
   async preload(modelId: string): Promise<{ started: boolean; retry?: boolean }> {
     this.assertOpen();
@@ -2912,7 +2914,7 @@ export class ChatService {
     const busy = engine.models.length > 0 || engine.loading.length > 0 || engine.turns.length > 0;
     this.preloadedPid = endpoint.pid;
     if (used || busy || this.liveWork() > 0) return { started: false };
-    void selectModel(endpoint, modelId, { maxMs: MODEL_SELECT_MAX_MS }).finally(() => this.scheduleState());
+    void preloadModel(endpoint, modelId, { maxMs: MODEL_SELECT_MAX_MS }).finally(() => this.scheduleState());
     this.scheduleState();
     return { started: true };
   }
