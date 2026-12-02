@@ -766,26 +766,24 @@ impl ChatBackend for Gemma4Inner {
 
         // Last token → logits. `prefill_body_gemma4` processed
         // `[0 .. prefill_len - 1]` and left the final token for us.
+        let _stream_ctx = StreamContext::new(stream);
         let last_token = prompt.slice_axis(1, prefill_len as i64 - 1, prefill_len as i64)?;
-        let logits = {
-            let _stream_ctx = StreamContext::new(stream);
-            let caches = self
-                .caches
-                .as_mut()
-                .ok_or_else(|| Error::from_reason("Gemma4 prefill: caches missing"))?;
-            crate::models::gemma4::diagnostic::set_step(-1);
-            forward_inner(
-                &last_token,
-                &self.embed_tokens,
-                &self.layers,
-                caches,
-                &self.final_norm,
-                &self.lm_head,
-                self.embed_weight_t.as_ref(),
-                self.ple.as_ref(),
-                &self.config,
-            )?
-        };
+        let caches = self
+            .caches
+            .as_mut()
+            .ok_or_else(|| Error::from_reason("Gemma4 prefill: caches missing"))?;
+        crate::models::gemma4::diagnostic::set_step(-1);
+        let logits = forward_inner(
+            &last_token,
+            &self.embed_tokens,
+            &self.layers,
+            caches,
+            &self.final_norm,
+            &self.lm_head,
+            self.embed_weight_t.as_ref(),
+            self.ple.as_ref(),
+            &self.config,
+        )?;
         logits.squeeze(Some(&[1]))
     }
 

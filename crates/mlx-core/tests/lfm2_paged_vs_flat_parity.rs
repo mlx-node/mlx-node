@@ -226,6 +226,231 @@ fn resolve_source_model() -> Option<PathBuf> {
     Some(p)
 }
 
+/// Element-wise budget for comparing two BF16 logit vectors computed by
+/// different kernel stacks (flat fused SDPA vs paged pool attention) from the
+/// same inputs. Mirrors `crates/mlx-core/src/test_support.rs::bf16_scaled_tolerance`:
+/// `ulps / 128.0` is `ulps` BF16 grid steps (`2^-7`) anchored to the reference
+/// vector's `max_abs` scale, with `floor` guarding near-zero vectors.
+fn bf16_scaled_tolerance(scale: f32, ulps: f32, floor: f32) -> f32 {
+    floor.max(scale.abs() * ulps / 128.0)
+}
+
+/// Return `(top1_idx, top1_val, top2_idx, top2_val)` for a slice of at least 2
+/// finite logits.
+fn top_two(values: &[f32]) -> (usize, f32, usize, f32) {
+    assert!(
+        values.len() >= 2,
+        "top_two requires at least 2 elements (got {})",
+        values.len()
+    );
+    let mut top1_idx = 0usize;
+    let mut top1_val = f32::NEG_INFINITY;
+    let mut top2_idx = 0usize;
+    let mut top2_val = f32::NEG_INFINITY;
+    for (i, &v) in values.iter().enumerate() {
+        if v > top1_val {
+            top2_idx = top1_idx;
+            top2_val = top1_val;
+            top1_idx = i;
+            top1_val = v;
+        } else if v > top2_val {
+            top2_idx = i;
+            top2_val = v;
+        }
+    }
+    (top1_idx, top1_val, top2_idx, top2_val)
+}
+
+/// Compare every logit in `candidate` against `reference` within 3 BF16 grid
+/// steps of the reference scale (`bf16_scaled_tolerance(scale, 3.0, 5e-3)`).
+///
+/// Mirrors `crates/mlx-core/src/models/qwen3/model.rs::assert_logits_parity`:
+/// every single element must be finite and within `tol`, catching any carried
+/// conv-state or KV drift across all 65,536 vocab entries regardless of whether
+/// the top-1 token flips. Enforces `cand_top1 == ref_top1` whenever the
+/// reference top-2 margin exceeds `2 * tol`, and logs benign near-tie flips
+/// that sit inside the `2 * tol` BF16 rounding band.
+fn assert_logits_parity(label: &str, reference: &[f32], candidate: &[f32]) -> f32 {
+    assert!(
+        reference.len() >= 2,
+        "{label}: logit vector must have at least 2 elements (got {})",
+        reference.len()
+    );
+    assert_eq!(
+        reference.len(),
+        candidate.len(),
+        "{label}: logit vector length mismatch (ref={} cand={})",
+        reference.len(),
+        candidate.len()
+    );
+    for (i, &a) in reference.iter().enumerate() {
+        assert!(
+            a.is_finite(),
+            "{label}: reference logits[{i}] not finite: {a}"
+        );
+    }
+    let scale = reference.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+    let tol = bf16_scaled_tolerance(scale, 3.0, 5e-3);
+    let mut max_abs_diff = 0.0f32;
+    let mut max_diff_idx = 0usize;
+    for (i, (&a, &b)) in reference.iter().zip(candidate.iter()).enumerate() {
+        assert!(
+            b.is_finite(),
+            "{label}: candidate logits[{i}] not finite: {b}"
+        );
+        let abs_diff = (a - b).abs();
+        if abs_diff > max_abs_diff {
+            max_abs_diff = abs_diff;
+            max_diff_idx = i;
+        }
+    }
+    assert!(
+        max_abs_diff <= tol,
+        "{label}: logits diverge at index {max_diff_idx}: reference={}, candidate={}, \
+         max_abs_diff={max_abs_diff} > tol={tol} (3 bf16 grid steps of reference scale={scale})",
+        reference[max_diff_idx],
+        candidate[max_diff_idx],
+    );
+
+    let steps = |v: f32| if scale > 0.0 { v * 128.0 / scale } else { 0.0 };
+    let (ref_top1, ref_top1_val, _ref_top2, ref_top2_val) = top_two(reference);
+    let (cand_top1, _cand_top1_val, _, _) = top_two(candidate);
+    let ref_gap = ref_top1_val - ref_top2_val;
+    eprintln!(
+        "{label}: max_abs_diff={max_abs_diff:.6} (at idx={max_diff_idx}, {:.3} bf16 grid steps of \
+         scale={scale:.4}), tol={tol:.6} over {} elements; ref_top1={ref_top1} cand_top1={cand_top1} \
+         ref_gap={ref_gap:.6} ({:.3} grid steps)",
+        steps(max_abs_diff),
+        reference.len(),
+        steps(ref_gap),
+    );
+
+    if ref_gap > 2.0 * tol {
+        assert_eq!(
+            cand_top1, ref_top1,
+            "{label}: argmax mismatch outside near-tie band (ref_top1={ref_top1}, \
+             cand_top1={cand_top1}, ref_gap={ref_gap:.6}, tol={tol:.6})",
+        );
+    } else if cand_top1 != ref_top1 {
+        eprintln!(
+            "{label}: argmax flip ({ref_top1} -> {cand_top1}) sits inside the 2 * tol ({:.6}) \
+             BF16 near-tie band (ref_gap={ref_gap:.6}), while all {} logits are within \
+             tol={tol:.6}",
+            2.0 * tol,
+            reference.len(),
+        );
+    }
+    tol
+}
+
+/// Verify that each arm actually committed a greedy maximum of its own decode
+/// logits and that any cross-arm difference sits strictly inside the reference
+/// `2 * tol` BF16 near-tie band. Catches post-forward sampling/eval corruption
+/// (such as emitting `<|pad|>` token 0) even when pre-sample logits match.
+fn assert_committed_greedy_token_parity(
+    label: &str,
+    reference: &[f32],
+    candidate: &[f32],
+    ref_committed: u32,
+    cand_committed: u32,
+    tol: f32,
+) {
+    let ref_idx = ref_committed as usize;
+    let cand_idx = cand_committed as usize;
+    assert!(
+        ref_idx < reference.len(),
+        "{label}: reference committed token {ref_committed} out of vocab bounds ({})",
+        reference.len(),
+    );
+    assert!(
+        cand_idx < candidate.len(),
+        "{label}: candidate committed token {cand_committed} out of vocab bounds ({})",
+        candidate.len(),
+    );
+    let (_, ref_top1_val, _, _) = top_two(reference);
+    let (_, cand_top1_val, _, _) = top_two(candidate);
+    assert!(
+        reference[ref_idx] == ref_top1_val,
+        "{label}: reference committed token {ref_committed} (logit={}) is not a greedy maximum \
+         of reference logits (max={ref_top1_val})",
+        reference[ref_idx],
+    );
+    assert!(
+        candidate[cand_idx] == cand_top1_val,
+        "{label}: candidate committed token {cand_committed} (logit={}) is not a greedy maximum \
+         of candidate logits (max={cand_top1_val})",
+        candidate[cand_idx],
+    );
+    let ref_drop = ref_top1_val - reference[cand_idx];
+    assert!(
+        ref_drop <= 2.0 * tol,
+        "{label}: candidate committed token {cand_committed} sits outside reference 2 * tol \
+         ({:.6}) near-tie band (ref_top1_val={ref_top1_val}, ref[cand]={:.6}, drop={ref_drop:.6})",
+        2.0 * tol,
+        reference[cand_idx],
+    );
+}
+
+#[test]
+fn bf16_scaled_tolerance_respects_floor_and_grid_steps() {
+    assert!((bf16_scaled_tolerance(0.0, 3.0, 5e-3) - 5e-3).abs() < 1e-7);
+    assert!((bf16_scaled_tolerance(0.1, 3.0, 5e-3) - 5e-3).abs() < 1e-7);
+    // scale = 16.0 => 3 * 16 / 128 = 0.375
+    assert!((bf16_scaled_tolerance(16.0, 3.0, 5e-3) - 0.375).abs() < 1e-7);
+    assert!((bf16_scaled_tolerance(-16.0, 3.0, 5e-3) - 0.375).abs() < 1e-7);
+}
+
+#[test]
+fn assert_logits_parity_accepts_in_budget_diffs_and_near_tie_flips() {
+    // scale = 16.0 => tol = 0.375, 2 * tol = 0.750.
+    let reference = [16.0f32, 12.0, -4.0, 1.0];
+    let candidate = [15.75f32, 12.25, -4.3, 1.1];
+    assert_logits_parity("wide-margin", &reference, &candidate);
+
+    // Near-tie gap = 0.250 <= 2 * tol (0.750): identical vectors AND a benign
+    // near-tie flip both pass while every logit stays within tol=0.375.
+    let tied_ref = [16.0f32, 15.75, 2.0, -1.0];
+    assert_logits_parity("identical-narrow-gap", &tied_ref, &tied_ref);
+    let tied_cand = [15.8f32, 16.05, 2.1, -1.2];
+    assert_logits_parity("near-tie", &tied_ref, &tied_cand);
+}
+
+#[test]
+#[should_panic(expected = "logits diverge at index 1")]
+fn assert_logits_parity_panics_on_out_of_tolerance_drift() {
+    // scale = 16.0 => tol = 0.375; diff of 0.5 at index 1 must panic.
+    let reference = [16.0f32, 10.0, 1.0];
+    let candidate = [16.0f32, 10.5, 1.0];
+    assert_logits_parity("drift", &reference, &candidate);
+}
+
+#[test]
+#[should_panic(expected = "not finite")]
+fn assert_logits_parity_panics_on_non_finite_candidate() {
+    let reference = [16.0f32, 10.0, 1.0];
+    let candidate = [16.0f32, f32::NAN, 1.0];
+    assert_logits_parity("nan", &reference, &candidate);
+}
+
+#[test]
+fn assert_committed_greedy_token_parity_accepts_match_and_in_band_near_tie() {
+    // scale = 16.0 => tol = 0.375, 2 * tol = 0.750.
+    let reference = [16.0f32, 15.75, -2.0];
+    let candidate = [15.8f32, 16.05, -2.1];
+    let tol = assert_logits_parity("near-tie-committed", &reference, &candidate);
+    assert_committed_greedy_token_parity("near-tie-committed", &reference, &candidate, 0, 1, tol);
+}
+
+#[test]
+#[should_panic(expected = "is not a greedy maximum of candidate logits")]
+fn assert_committed_greedy_token_parity_rejects_wrong_emitted_token() {
+    // Logits match perfectly, but candidate erroneously commits `<|pad|>` (0).
+    let reference = [-10.0f32, 16.0, 15.75];
+    let candidate = [-10.0f32, 16.0, 15.75];
+    let tol = assert_logits_parity("pad-emit", &reference, &candidate);
+    assert_committed_greedy_token_parity("pad-emit", &reference, &candidate, 1, 0, tol);
+}
+
 // ---------------------------------------------------------------------------
 // Test (a): greedy-decode token parity over 4 prompts
 // ---------------------------------------------------------------------------
@@ -246,32 +471,52 @@ async fn lfm2_paged_vs_flat_greedy_token_parity() {
         Err(e) => panic!("failed to clone model dir for paged path: {e}"),
     };
 
+    let prompts = parity_prompts();
+
+    // Run flat first, then dispose before loading paged so only one 2.6 GB
+    // model residency is live at a time (keeps peak CI VM RAM ~half).
     let flat_model = Lfm2Model::load_from_dir(&flat_dir.to_string_lossy())
         .await
         .expect("failed to load flat-path LFM2 model");
-    let paged_model = Lfm2Model::load_from_dir(&paged_dir.to_string_lossy())
-        .await
-        .expect("failed to load paged-path LFM2 model");
-
-    let prompts = parity_prompts();
+    let mut flat_results = Vec::with_capacity(prompts.len());
     for (idx, prompt) in prompts.iter().enumerate() {
         // Each prompt is fresh; no explicit `reset_caches()` here —
         // see the Qwen3 parity test for the rationale (sync NAPI calls
         // panic inside a tokio runtime, and `chat_session_start`'s
         // verify_cache_prefix handles the implicit reset on a miss).
-
-        let cfg_flat = parity_chat_config(32);
-        let cfg_paged = parity_chat_config(32);
-
         let r_flat = flat_model
-            .chat_session_start(vec![user_message(prompt)], Some(cfg_flat))
+            .chat_session_start(vec![user_message(prompt)], Some(parity_chat_config(32)))
             .await
             .unwrap_or_else(|e| panic!("flat chat_session_start failed (prompt #{idx}): {e:?}"));
+        flat_results.push(r_flat);
+    }
+    flat_model
+        .dispose_for_test()
+        .await
+        .expect("failed to dispose flat-path LFM2 model");
+
+    let paged_model = Lfm2Model::load_from_dir(&paged_dir.to_string_lossy())
+        .await
+        .expect("failed to load paged-path LFM2 model");
+    let mut paged_results = Vec::with_capacity(prompts.len());
+    for (idx, prompt) in prompts.iter().enumerate() {
         let r_paged = paged_model
-            .chat_session_start(vec![user_message(prompt)], Some(cfg_paged))
+            .chat_session_start(vec![user_message(prompt)], Some(parity_chat_config(32)))
             .await
             .unwrap_or_else(|e| panic!("paged chat_session_start failed (prompt #{idx}): {e:?}"));
+        paged_results.push(r_paged);
+    }
+    paged_model
+        .dispose_for_test()
+        .await
+        .expect("failed to dispose paged-path LFM2 model");
 
+    for (idx, ((prompt, r_flat), r_paged)) in prompts
+        .iter()
+        .zip(flat_results.iter())
+        .zip(paged_results.iter())
+        .enumerate()
+    {
         eprintln!(
             "prompt #{idx} ({prompt:?}): flat num_tokens={} paged num_tokens={} | \
              flat finish={} paged finish={}",
@@ -354,18 +599,15 @@ async fn lfm2_paged_vs_flat_length_exit_parity() {
         Err(e) => panic!("failed to clone model dir for paged path: {e}"),
     };
 
-    let flat_model = Lfm2Model::load_from_dir(&flat_dir.to_string_lossy())
-        .await
-        .expect("failed to load flat-path LFM2 model");
-    let paged_model = Lfm2Model::load_from_dir(&paged_dir.to_string_lossy())
-        .await
-        .expect("failed to load paged-path LFM2 model");
-
     // Verbose prompt + tiny budget → the model is still generating (reasoning)
     // at the budget, so the turn exits by LENGTH with no EOS / no `</think>`.
     const MAX_NEW: i32 = 8;
     let prompt = "Count slowly from one to one hundred, one number per line.";
 
+    // Run flat then dispose before loading paged so only one model is resident.
+    let flat_model = Lfm2Model::load_from_dir(&flat_dir.to_string_lossy())
+        .await
+        .expect("failed to load flat-path LFM2 model");
     let r_flat = flat_model
         .chat_session_start(
             vec![user_message(prompt)],
@@ -373,6 +615,14 @@ async fn lfm2_paged_vs_flat_length_exit_parity() {
         )
         .await
         .expect("flat chat_session_start (length-exit) failed");
+    flat_model
+        .dispose_for_test()
+        .await
+        .expect("failed to dispose flat-path LFM2 model");
+
+    let paged_model = Lfm2Model::load_from_dir(&paged_dir.to_string_lossy())
+        .await
+        .expect("failed to load paged-path LFM2 model");
     let r_paged = paged_model
         .chat_session_start(
             vec![user_message(prompt)],
@@ -380,6 +630,10 @@ async fn lfm2_paged_vs_flat_length_exit_parity() {
         )
         .await
         .expect("paged chat_session_start (length-exit) failed");
+    paged_model
+        .dispose_for_test()
+        .await
+        .expect("failed to dispose paged-path LFM2 model");
 
     eprintln!(
         "length-exit parity: flat num_tokens={} finish={} | paged num_tokens={} finish={}",
@@ -462,14 +716,24 @@ async fn lfm2_paged_vs_flat_length_exit_parity() {
 // rebuilds conv over the 23-token prefix via run_conv_only_prefill (the fixed
 // path).
 //
-// Turn 2 is ALSO budget-forced, for a reason the CI runner forced: with turn 2
-// left unforced the compared continuation opens with a free-form word inside
-// `<think>`, which is a near-tie, and the accepted ~1-ULP paged-vs-flat class
-// flipped it there ("keep" vs "what" at byte 23, identical across three
-// consecutive red `main` runs) while every count invariant and both turn-1
-// outputs matched. Budget-forcing turn 2 puts the same forced `</think>` at the
-// head of both arms, so byte parity is asserted over answer-region decisions
-// instead of over a coin flip.
+// Turn 2 is ALSO budget-forced, putting the same forced `</think>` at the head
+// of both arms, and parity is gated directly on the captured Turn-2 logits
+// (prefill boundary + decode step 0) via `assert_logits_parity` rather than on
+// free-running `raw_text` byte equality.
+//
+// WHY LOGIT PARITY REPLACES `raw_text` BYTE EQUALITY:
+//   Even after budget-forcing turn 2 (commit `1f5a77503`), the very first
+//   post-`</think>` token on this checkpoint is a ~0.250-logit near-tie
+//   (`" Ok"` vs `"\n\n"`), which sits well inside the accepted BF16 rounding
+//   band (`2 * tol`) between the flat fused-SDPA stack and the paged pool-read
+//   stack. Free-running `raw_text` byte equality therefore kept flaking on CI
+//   runners (PR #148, #149, #150, and commit `1f5a77503`) whenever a 1-ULP
+//   kernel-order difference flipped that single near-tied argmax. Comparing
+//   all 65,536 logits directly via `assert_logits_parity` (3 BF16 grid steps of
+//   reference scale, with a hard wide-margin argmax gate on the Turn-2 prefill
+//   boundary and full-vocab tolerance on decode step 0) is strictly stronger
+//   against carried-conv-state drift while remaining immune to benign BF16
+//   near-tie flips.
 //
 // AUTHORITATIVE ORACLE:
 //   * FLAT two-turn — carries the incremental conv state across turns.
@@ -478,8 +742,6 @@ async fn lfm2_paged_vs_flat_length_exit_parity() {
 // reconstruction and incremental T=1 state differ by roughly 40 ULP on bf16,
 // enough to flip a near-tied greedy token. Carried state is now the sole model
 // behavior; the old reconstruction-compatibility switch has been removed.
-// Compare `raw_text` NOT `text`: the divergent tokens live inside the reasoning
-// span, which `text` strips (comparing `text` could match two empties + MASK).
 // Reachability gate: `cached_tokens>0` proves turn 2 took the live-continue
 // path (a full re-prefill would recompute the prefix and mask the bug).
 // ---------------------------------------------------------------------------
@@ -504,7 +766,14 @@ async fn lfm2_paged_budget_forced_warm_continue_parity() {
     let user1 = "Count slowly from one to one hundred, one number per line.";
     let user2 = "Now keep going from where you left off.";
     const MAX_NEW_TURN1: i32 = 2;
-    const MAX_NEW_TURN2: i32 = 32;
+    // Stop turn 2 right after the two measured forwards: token 0 is the forced
+    // `</think>` sampled from the ContinuedLivePrefix prefill (logits[0]), and
+    // token 1 is sampled from the first post-</think> decode forward
+    // (logits[1]). Stopping at 2 tokens keeps both arms' committed count
+    // deterministic even when token 1 flips across its 0.250-logit near-tie
+    // (`" Ok"` vs `"\n\n"`), preventing a free-running continuation from hitting
+    // EOS or a repetition cutoff at different lengths.
+    const MAX_NEW_TURN2: i32 = 2;
 
     // ---- Turn 1: budget-forced length exit on the PAGED path ----
     let r1 = warm_model
@@ -544,9 +813,13 @@ async fn lfm2_paged_budget_forced_warm_continue_parity() {
     // Echo r1.raw_text VERBATIM (not r1.text) so the re-rendered prompt is a
     // token-exact strict extension of the persisted history → ContinuedLivePrefix
     // fires and turn-2's suffix prefill RE-READS g_0's live partial-block slot.
-    // Budget-forced like turn 1: the first committed token is then the forced
-    // `</think>` on both arms, so the compared decisions are answer-region tokens
-    // instead of the near-tied word that opens a sentence inside `<think>`.
+    // Arm 2-step logits capture right before turn 2 to inspect both the
+    // ContinuedLivePrefix prefill boundary (step 0) and the first post-</think>
+    // decode forward (step 1).
+    warm_model
+        .arm_logits_capture_for_test(2)
+        .await
+        .expect("failed to arm warm turn-2 logits capture");
     let r2_warm = warm_model
         .chat_session_start(
             vec![
@@ -558,6 +831,10 @@ async fn lfm2_paged_budget_forced_warm_continue_parity() {
         )
         .await
         .expect("turn 2 (warm live-continue) paged chat_session_start failed");
+    let (warm_logits, warm_tokens) = warm_model
+        .take_captured_logits_for_test()
+        .await
+        .expect("failed to take warm turn-2 captured logits");
 
     eprintln!(
         "[warm-cont] turn2 WARM: num_tokens={} cached_tokens={} finish={} raw_text={:?}",
@@ -579,7 +856,10 @@ async fn lfm2_paged_budget_forced_warm_continue_parity() {
         "turn-2 warm produced empty output — the live-continue round-trip is broken",
     );
 
-    drop(warm_model);
+    warm_model
+        .dispose_for_test()
+        .await
+        .expect("failed to dispose warm LFM2 model");
 
     // ---- AUTHORITATIVE ORACLE: FLAT carried-state two-turn ----
     let flat_dir = match clone_model_dir(&src, "lfm2-flat-warmcont", false) {
@@ -600,6 +880,10 @@ async fn lfm2_paged_budget_forced_warm_continue_parity() {
         "[warm-cont] FLAT turn1: num_tokens={} finish={} raw_text={:?}",
         f1.num_tokens, f1.finish_reason, f1.raw_text,
     );
+    flat_model
+        .arm_logits_capture_for_test(2)
+        .await
+        .expect("failed to arm flat turn-2 logits capture");
     let r2_flat = flat_model
         .chat_session_start(
             vec![
@@ -611,17 +895,24 @@ async fn lfm2_paged_budget_forced_warm_continue_parity() {
         )
         .await
         .expect("flat turn 2 failed");
+    let (flat_logits, flat_tokens) = flat_model
+        .take_captured_logits_for_test()
+        .await
+        .expect("failed to take flat turn-2 captured logits");
     eprintln!(
         "[warm-cont] turn2 FLAT oracle: num_tokens={} cached_tokens={} finish={} raw_text={:?}",
         r2_flat.num_tokens, r2_flat.cached_tokens, r2_flat.finish_reason, r2_flat.raw_text,
     );
-    drop(flat_model);
+    flat_model
+        .dispose_for_test()
+        .await
+        .expect("failed to dispose flat-oracle LFM2 model");
 
     // Host-independent carried-state invariants. These hold on any runner, so
     // they are asserted rather than diagnosed: a mismatch means the two arms are
     // not even comparable (a turn-1 disagreement, a different reuse length, a
     // different committed length), which must fail loudly here instead of
-    // surfacing below as a mysterious byte diff.
+    // surfacing below as a mysterious divergence.
     assert_eq!(
         r1.raw_text, f1.raw_text,
         "the arms' turn 1 diverged BEFORE the boundary (warm={:?} flat={:?}). Turn 1 is cold, so \
@@ -641,51 +932,75 @@ async fn lfm2_paged_budget_forced_warm_continue_parity() {
         r2_warm.num_tokens, r2_flat.num_tokens,
     );
 
-    // Byte parity of the free-running continuation is still THE BITE, asserted on
-    // a comparison whose decisions are not near-ties: both arms run turn 2
-    // budget-forced, so the first committed token is the same forced `</think>`
-    // and the compared tokens are answer-region ones rather than the word that
-    // opens a sentence inside `<think>`.
-    //
-    // Why that matters: the arms are different kernel stacks (fused SDPA over a
-    // flat KV vs the paged pool read with an explicit causal mask) and this file
-    // documents their accepted ~1-ULP class — see `models/lfm2/attention.rs` and
-    // the "Deliberately NOT asserted: byte-equality of the answer texts" note on
-    // the memory-probe test below. That class flips a *near-tied* greedy token.
-    // With turn 2 unforced, this assertion split at the first content word on the
-    // CI runner ("keep" vs "what", first_diff_byte=23, identical across three
-    // consecutive red `main` runs) while the same commit passed on a developer
-    // host and every count invariant held on both sides — it was measuring the
-    // runner rather than the carry path.
-    //
-    // A split again is evidence about the carry path; the invariants above say
-    // whether the arms are even comparable. The remaining sharpening — logits at
-    // turn-2's first forward within `test_support::bf16_scaled_tolerance` plus a
-    // top-two-gap margin, the instrument `models/qwen3/model.rs` uses for its
-    // mixed-step gate — needs a logits readout a test can reach (`ChatResult`
-    // carries none and `Lfm2Inner` is crate-private), so it stays a follow-up
-    // rather than a looser text comparison here.
-    if r2_warm.raw_text != r2_flat.raw_text {
-        let first_diff = r2_warm
-            .raw_text
-            .as_bytes()
-            .iter()
-            .zip(r2_flat.raw_text.as_bytes().iter())
-            .position(|(a, b)| a != b);
-        panic!(
-            "PAGED-CONTINUE BOUNDARY DIVERGENCE: warm paged-continue turn-2 != flat oracle \
-             (sequence-private carried conv state drifted). \
-             first_diff_byte={first_diff:?}\n\
-             WARM (cached={}) raw_text={:?}\n\
-             FLAT (cached={}) raw_text={:?}",
-            r2_warm.cached_tokens, r2_warm.raw_text, r2_flat.cached_tokens, r2_flat.raw_text,
-        );
-    }
+    assert_eq!(
+        warm_logits.len(),
+        2,
+        "expected 2 captured logit vectors from warm turn-2 (prefill + decode step 0), got {}",
+        warm_logits.len(),
+    );
+    assert_eq!(
+        flat_logits.len(),
+        2,
+        "expected 2 captured logit vectors from flat turn-2 (prefill + decode step 0), got {}",
+        flat_logits.len(),
+    );
+
+    assert_eq!(
+        warm_tokens.len(),
+        MAX_NEW_TURN2 as usize,
+        "expected {MAX_NEW_TURN2} committed tokens from warm turn-2, got {:?}",
+        warm_tokens,
+    );
+    assert_eq!(
+        flat_tokens.len(),
+        MAX_NEW_TURN2 as usize,
+        "expected {MAX_NEW_TURN2} committed tokens from flat turn-2, got {:?}",
+        flat_tokens,
+    );
+    assert_eq!(
+        warm_tokens[0], flat_tokens[0],
+        "turn-2 token 0 must be the same forced close token on both arms (warm={} flat={})",
+        warm_tokens[0], flat_tokens[0],
+    );
+    assert!(
+        r2_warm.raw_text.starts_with("</think>") && r2_flat.raw_text.starts_with("</think>"),
+        "turn-2 must open with the forced `</think>` close on both arms (warm={:?} flat={:?})",
+        r2_warm.raw_text,
+        r2_flat.raw_text,
+    );
+
+    // Logit-level parity replaces the brittle free-running `raw_text`
+    // byte-equality check that flaked on PR #148/#149/#150 and commit
+    // `1f5a77503` when the 0.250-logit post-</think> near-tie (`" Ok"` vs
+    // `"\n\n"`) flipped across runners. Step 0 checks the ContinuedLivePrefix
+    // prefill boundary across all 65,536 logits (enforcing argmax parity when
+    // the reference margin exceeds `2 * tol`); step 1 checks all 65,536
+    // post-</think> decode logits within 3 BF16 grid steps AND verifies each
+    // arm actually committed a greedy maximum of its own step-0 logits inside
+    // the reference `2 * tol` near-tie band.
+    assert_logits_parity(
+        "turn-2 prefill (ContinuedLivePrefix boundary)",
+        &flat_logits[0],
+        &warm_logits[0],
+    );
+    let step0_tol = assert_logits_parity(
+        "turn-2 decode step 0 (post-</think>)",
+        &flat_logits[1],
+        &warm_logits[1],
+    );
+    assert_committed_greedy_token_parity(
+        "turn-2 decode step 0 (post-</think>)",
+        &flat_logits[1],
+        &warm_logits[1],
+        flat_tokens[1],
+        warm_tokens[1],
+        step0_tol,
+    );
 
     eprintln!(
         "[PASS] paged carried-state continue == flat carried-state oracle on the budget-forced \
-         boundary (warm cached={}, tokens={})",
-        r2_warm.cached_tokens, r2_warm.num_tokens,
+         boundary (warm cached={}, tokens={}, warm_ids={:?}, flat_ids={:?})",
+        r2_warm.cached_tokens, r2_warm.num_tokens, warm_tokens, flat_tokens,
     );
 }
 
@@ -710,35 +1025,18 @@ async fn lfm2_paged_vs_flat_prefix_reuse_parity() {
         Err(e) => panic!("failed to clone model dir for paged path: {e}"),
     };
 
+    let prompt1 = "Say hi in one short word.";
+    let user2 = "And in another word?";
+
+    // Run flat turns 1+2, dispose, then run paged turns 1+2 so only one model
+    // is resident at a time.
     let flat_model = Lfm2Model::load_from_dir(&flat_dir.to_string_lossy())
         .await
         .expect("failed to load flat-path LFM2 model");
-    let paged_model = Lfm2Model::load_from_dir(&paged_dir.to_string_lossy())
-        .await
-        .expect("failed to load paged-path LFM2 model");
-
-    let prompt1 = "Say hi in one short word.";
     let r1_flat = flat_model
         .chat_session_start(vec![user_message(prompt1)], Some(parity_chat_config(32)))
         .await
         .expect("turn 1 flat chat_session_start failed");
-    let r1_paged = paged_model
-        .chat_session_start(vec![user_message(prompt1)], Some(parity_chat_config(32)))
-        .await
-        .expect("turn 1 paged chat_session_start failed");
-
-    assert_eq!(
-        r1_flat.text, r1_paged.text,
-        "turn 1 text mismatch: flat={:?} paged={:?}",
-        r1_flat.text, r1_paged.text
-    );
-    assert_eq!(
-        r1_flat.num_tokens, r1_paged.num_tokens,
-        "turn 1 num_tokens mismatch: flat={} paged={}",
-        r1_flat.num_tokens, r1_paged.num_tokens
-    );
-
-    let user2 = "And in another word?";
     let r2_flat = flat_model
         .chat_session_continue(
             vec![
@@ -750,6 +1048,18 @@ async fn lfm2_paged_vs_flat_prefix_reuse_parity() {
         )
         .await
         .expect("turn 2 flat chat_session_continue failed");
+    flat_model
+        .dispose_for_test()
+        .await
+        .expect("failed to dispose flat-path LFM2 model");
+
+    let paged_model = Lfm2Model::load_from_dir(&paged_dir.to_string_lossy())
+        .await
+        .expect("failed to load paged-path LFM2 model");
+    let r1_paged = paged_model
+        .chat_session_start(vec![user_message(prompt1)], Some(parity_chat_config(32)))
+        .await
+        .expect("turn 1 paged chat_session_start failed");
     let r2_paged = paged_model
         .chat_session_continue(
             vec![
@@ -761,6 +1071,21 @@ async fn lfm2_paged_vs_flat_prefix_reuse_parity() {
         )
         .await
         .expect("turn 2 paged chat_session_continue failed");
+    paged_model
+        .dispose_for_test()
+        .await
+        .expect("failed to dispose paged-path LFM2 model");
+
+    assert_eq!(
+        r1_flat.text, r1_paged.text,
+        "turn 1 text mismatch: flat={:?} paged={:?}",
+        r1_flat.text, r1_paged.text
+    );
+    assert_eq!(
+        r1_flat.num_tokens, r1_paged.num_tokens,
+        "turn 1 num_tokens mismatch: flat={} paged={}",
+        r1_flat.num_tokens, r1_paged.num_tokens
+    );
 
     eprintln!(
         "two-turn parity: turn2 flat num_tokens={} cached={} | paged num_tokens={} cached={}",
@@ -1120,18 +1445,21 @@ async fn lfm2_paged_delta_memory_probe_parity() {
         Err(e) => panic!("failed to clone model dir for paged path: {e}"),
     };
 
-    let flat_model = Lfm2Model::load_from_dir(&flat_dir.to_string_lossy())
-        .await
-        .expect("failed to load flat-path LFM2 model");
+    let prompt1 = "Here are values to remember: amber = 7 and cobalt = 11. What is amber?";
+    let user2 = "Add amber and cobalt together. What is the sum?";
+    let user3 = "One more value: jade = 13. What is amber + cobalt + jade in total?";
+
+    // Run PAGED first (turns 1, 2, 3), dispose it, then run the FLAT control
+    // over the paged transcript (turns 2, 3) so only one model is resident at
+    // a time (cuts peak CI VM RAM from ~5.1 GB to ~2.6 GB).
     let paged_model = Lfm2Model::load_from_dir(&paged_dir.to_string_lossy())
         .await
         .expect("failed to load paged-path LFM2 model");
 
-    // ---- Turn 1: plant the values (fresh start on both paths) ----
+    // ---- Turn 1: plant the values (fresh start on paged) ----
     // A trivial recall question rather than a "reply OK" instruction: this
     // checkpoint over-thinks meta-instructions and drags them into later
     // turns, poisoning the arithmetic probes.
-    let prompt1 = "Here are values to remember: amber = 7 and cobalt = 11. What is amber?";
     // No flat turn 1. Once the control is rebuilt from the paged transcript
     // below, a flat turn 1 is a 2.9s decode (of a 12s test) whose output and
     // session state are both discarded — A/B'd: the turn-2 and turn-3 controls
@@ -1157,7 +1485,39 @@ async fn lfm2_paged_delta_memory_probe_parity() {
     );
 
     // ---- Turn 2 (DELTA): sum of the planted values ----
-    let user2 = "Add amber and cobalt together. What is the sum?";
+    let r2_paged = paged_model
+        .chat_session_continue(
+            vec![
+                user_message(prompt1),
+                assistant_message(&r1_paged),
+                user_message(user2),
+            ],
+            Some(memory_probe_chat_config()),
+        )
+        .await
+        .expect("turn 2 paged chat_session_continue failed");
+
+    // ---- Turn 3 (DELTA): extend the context and re-derive ----
+    let r3_paged = paged_model
+        .chat_session_continue(
+            vec![
+                user_message(prompt1),
+                assistant_message(&r1_paged),
+                user_message(user2),
+                assistant_message(&r2_paged),
+                user_message(user3),
+            ],
+            Some(memory_probe_chat_config()),
+        )
+        .await
+        .expect("turn 3 paged chat_session_continue failed");
+
+    paged_model
+        .dispose_for_test()
+        .await
+        .expect("failed to dispose paged-path LFM2 model");
+
+    // ---- FLAT CONTROL over the paged transcript (turns 2 and 3) ----
     // The flat CONTROL is driven over the PAGED arm's transcript, not over its
     // own. Both arms are independent greedy decodes, and greedy trajectories on
     // this checkpoint are hardware-dependent (a 1-ULP kernel difference flips a
@@ -1201,6 +1561,9 @@ async fn lfm2_paged_delta_memory_probe_parity() {
     // the probe asks about, which is all an equivalent-information control owes.
     // `finish_reason` is logged instead, so a cap exit is visible when reading a
     // failure rather than silent.
+    let flat_model = Lfm2Model::load_from_dir(&flat_dir.to_string_lossy())
+        .await
+        .expect("failed to load flat-path LFM2 model");
     let r2_flat = flat_model
         .chat_session_start(
             vec![
@@ -1212,17 +1575,24 @@ async fn lfm2_paged_delta_memory_probe_parity() {
         )
         .await
         .expect("turn 2 flat control chat_session_start failed");
-    let r2_paged = paged_model
-        .chat_session_continue(
+    let r3_flat = flat_model
+        .chat_session_start(
             vec![
                 user_message(prompt1),
                 assistant_message(&r1_paged),
                 user_message(user2),
+                assistant_message(&r2_paged),
+                user_message(user3),
             ],
             Some(memory_probe_chat_config()),
         )
         .await
-        .expect("turn 2 paged chat_session_continue failed");
+        .expect("turn 3 flat control chat_session_start failed");
+    flat_model
+        .dispose_for_test()
+        .await
+        .expect("failed to dispose flat-path LFM2 model");
+
     eprintln!(
         "[mem-probe] turn2: flat cached={} text={:?} | paged cached={} text={:?}",
         r2_flat.cached_tokens, r2_flat.text, r2_paged.cached_tokens, r2_paged.text,
@@ -1255,36 +1625,6 @@ async fn lfm2_paged_delta_memory_probe_parity() {
         r2_flat.raw_text,
     );
 
-    // ---- Turn 3 (DELTA): extend the context and re-derive ----
-    let user3 = "One more value: jade = 13. What is amber + cobalt + jade in total?";
-    // Control over the PAGED transcript again — see the turn-2 comment for both
-    // known gaps and why neither is asserted against.
-    let r3_flat = flat_model
-        .chat_session_start(
-            vec![
-                user_message(prompt1),
-                assistant_message(&r1_paged),
-                user_message(user2),
-                assistant_message(&r2_paged),
-                user_message(user3),
-            ],
-            Some(memory_probe_chat_config()),
-        )
-        .await
-        .expect("turn 3 flat control chat_session_start failed");
-    let r3_paged = paged_model
-        .chat_session_continue(
-            vec![
-                user_message(prompt1),
-                assistant_message(&r1_paged),
-                user_message(user2),
-                assistant_message(&r2_paged),
-                user_message(user3),
-            ],
-            Some(memory_probe_chat_config()),
-        )
-        .await
-        .expect("turn 3 paged chat_session_continue failed");
     eprintln!(
         "[mem-probe] turn3: flat cached={} text={:?} | paged cached={} text={:?}",
         r3_flat.cached_tokens, r3_flat.text, r3_paged.cached_tokens, r3_paged.text,
@@ -1424,6 +1764,10 @@ async fn lfm2_flat_delta_memory_probe_content() {
         "[PASS] lfm2 FLAT warm-continue memory probe: answers correct (18, 31); cached {} -> {}",
         r2.cached_tokens, r3.cached_tokens,
     );
+    flat_model
+        .dispose_for_test()
+        .await
+        .expect("failed to dispose flat-path LFM2 model");
 }
 
 // ---------------------------------------------------------------------------
@@ -1532,6 +1876,10 @@ async fn lfm2_paged_prefill_tps_is_full_prompt_scale_on_warm_reuse() {
         full_prompt_tps,
         suffix_tps,
     );
+    paged_model
+        .dispose_for_test()
+        .await
+        .expect("failed to dispose paged-path LFM2 model");
 }
 
 // ---------------------------------------------------------------------------
@@ -1604,6 +1952,10 @@ async fn lfm2_paged_prefill_bridge_cache_hit_ab_probe() {
         r2.cached_tokens > 0,
         "probe precondition: turn 2 must reuse a content-addressed prefix (cached_tokens=0)"
     );
+    model
+        .dispose_for_test()
+        .await
+        .expect("failed to dispose LFM2 model");
 }
 
 // ---------------------------------------------------------------------------
@@ -1650,4 +2002,8 @@ async fn lfm2_quantized_default_load_takes_paged_path() {
         "a compatible quantized LFM2 checkpoint with use_block_paged_cache unset must default \
          to paged (has_block_paged_cache()==true)"
     );
+    model
+        .dispose_for_test()
+        .await
+        .expect("failed to dispose quantized LFM2 model");
 }
