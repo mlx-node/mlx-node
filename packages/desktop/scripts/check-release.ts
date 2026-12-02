@@ -21,7 +21,7 @@
 
 import { execFileSync } from 'node:child_process';
 import { appendFileSync, existsSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { parseArgs } from 'node:util';
 
 import { verifyLinuxDeb } from './linux-deb.js';
@@ -112,6 +112,7 @@ function resolve(): string {
   const version = assertVersionsAgree({
     tag,
     manifest,
+    dashboard: readManifestVersion(join(dirname(manifestPath), '..', 'dashboard', 'package.json')),
     bundleShort: tag ?? manifest,
     bundleVersion: tag ?? manifest,
     dmg: null,

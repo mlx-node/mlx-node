@@ -10,7 +10,7 @@ import { Dialog, DialogContent } from '../components/arc/dialog/dialog';
 import { getJson, mutate } from '../lib/api';
 import {
   CHANGE_TYPE_LABEL,
-  currentEntries,
+  manualEntries,
   unseenEntries,
   type ChangeType,
   type ChangelogEntry,
@@ -33,6 +33,13 @@ const TYPE_TONE: Record<ChangeType, BadgeTone> = { new: 'info', improved: 'succe
 /** Another layer is up (the palette, a confirmation, a picture viewer): the window waits for it to close. */
 function otherLayerOpen(): boolean {
   return document.querySelector('[role="dialog"], [role="alertdialog"]') !== null;
+}
+
+/** A field has focus: opening now would move focus out of a draft the user types. */
+function typing(): boolean {
+  const el = document.activeElement;
+  if (!(el instanceof HTMLElement)) return false;
+  return el.isContentEditable || el.tagName === 'TEXTAREA' || el.tagName === 'INPUT' || el.tagName === 'SELECT';
 }
 
 /** The window is up: shown, and the page has had a moment to settle. */
@@ -134,6 +141,7 @@ export function WhatsNew({ paletteOpen }: { paletteOpen: boolean }): ReactElemen
   const [shown, setShown] = useState<Shown | null>(null);
   const answerRef = useRef<WhatsNewAnswer | null>(null);
   const doneRef = useRef<HTMLButtonElement | null>(null);
+  const seenRef = useRef(false);
 
   useEffect(() => {
     let active = true;
@@ -160,7 +168,7 @@ export function WhatsNew({ paletteOpen }: { paletteOpen: boolean }): ReactElemen
   useEffect(() => {
     const openNow = (): void => {
       const show = (body: WhatsNewAnswer): void => {
-        const entries = currentEntries(body.current);
+        const entries = manualEntries(body, seenRef.current);
         if (entries.length === 0) return;
         setPending(null);
         setShown({ current: body.current, entries });
@@ -187,7 +195,7 @@ export function WhatsNew({ paletteOpen }: { paletteOpen: boolean }): ReactElemen
     if (pending === null || open || paletteOpen) return;
     let settled = false;
     const check = (): void => {
-      if (!settled || document.visibilityState !== 'visible' || otherLayerOpen()) return;
+      if (!settled || document.visibilityState !== 'visible' || otherLayerOpen() || typing()) return;
       setShown(pending);
       setPending(null);
       setOpen(true);
@@ -198,15 +206,25 @@ export function WhatsNew({ paletteOpen }: { paletteOpen: boolean }): ReactElemen
     }, SETTLE_MS);
     const observer = new MutationObserver(check);
     observer.observe(document.body, { childList: true });
+    // focusout fires before focus lands on the next element, so look one task later.
+    let blurTimer: ReturnType<typeof setTimeout> | undefined;
+    const afterBlur = (): void => {
+      clearTimeout(blurTimer);
+      blurTimer = setTimeout(check, 0);
+    };
     document.addEventListener('visibilitychange', check);
+    document.addEventListener('focusout', afterBlur);
     return () => {
       clearTimeout(timer);
+      clearTimeout(blurTimer);
       observer.disconnect();
       document.removeEventListener('visibilitychange', check);
+      document.removeEventListener('focusout', afterBlur);
     };
   }, [pending, open, paletteOpen]);
 
   const close = (): void => {
+    seenRef.current = true;
     setOpen(false);
     void mutate('POST', '/app/whats-new/seen').catch(() => undefined);
   };

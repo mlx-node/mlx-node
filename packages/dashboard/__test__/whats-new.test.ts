@@ -11,6 +11,7 @@ import { decideWhatsNew, parseWhatsNewFile, WhatsNewStore } from '../src/whats-n
 import {
   CHANGELOG,
   currentEntries,
+  manualEntries,
   releasedEntries,
   unseenEntries,
   type ChangelogEntry,
@@ -307,5 +308,14 @@ describe('what the window shows', () => {
     expect(versions(currentEntries('0.0.30', log))).toEqual(['0.0.27']);
     expect(versions(currentEntries('0.0.20', log))).toEqual([]);
     expect(versions(currentEntries('dev', log))).toEqual([]);
+  });
+
+  it('opened by hand before the upgrade range was shown: the whole range, so closing it skips nothing', () => {
+    const upgrade = { current: '0.0.28', show: true, after: '0.0.26' };
+    expect(versions(manualEntries(upgrade, false, log))).toEqual(['0.0.28', '0.0.27']);
+    expect(versions(manualEntries(upgrade, true, log))).toEqual(['0.0.28']);
+    expect(versions(manualEntries({ current: '0.0.28', show: false, after: '0.0.28' }, false, log))).toEqual([
+      '0.0.28',
+    ]);
   });
 });

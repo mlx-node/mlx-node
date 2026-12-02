@@ -63,7 +63,7 @@ export const CHANGELOG: readonly ChangelogEntry[] = [
       },
       {
         type: 'improved',
-        text: 'Model caches are kept in ~/.cache/mlx-node. The old ~/.mlx-node/cache folder is left as it is, and you can delete it.',
+        text: 'Model caches are kept in ~/.cache/mlx-node. The app leaves the old ~/.mlx-node/cache folder as it is.',
         pr: 469,
       },
       {
@@ -226,6 +226,19 @@ export function unseenEntries(answer: WhatsNewAnswer, log: readonly ChangelogEnt
     const toAfter = compareAppVersions(entry.version, answer.after);
     return toAfter !== null && toAfter > 0;
   });
+}
+
+/**
+ * What the window shows when the user opens it by hand. An unseen range that was not shown yet is shown whole, because
+ * closing the window marks every version in it seen.
+ */
+export function manualEntries(
+  answer: WhatsNewAnswer,
+  rangeShown: boolean,
+  log: readonly ChangelogEntry[] = CHANGELOG,
+): ChangelogEntry[] {
+  const unseen = answer.show && !rangeShown ? unseenEntries(answer, log) : [];
+  return unseen.length > 0 ? unseen : currentEntries(answer.current, log);
 }
 
 /**
