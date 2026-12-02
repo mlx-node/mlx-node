@@ -1961,7 +1961,7 @@ describe('keyboard', () => {
 
   it('the Chat item carries a live dot: waiting for you before running', async () => {
     const { container } = await mount('/engine', 'The inference process, live.');
-    const chatItem = (): HTMLElement => sections(container).querySelector<HTMLElement>('a[href="/chat"]')!;
+    const chatItem = (): HTMLElement => sections(container).querySelector<HTMLElement>('a[href^="/chat"]')!;
     const dot = (): string | null => chatItem().querySelector('[role="img"]')?.getAttribute('aria-label') ?? null;
     expect(dot()).toBeNull();
     const state = (active: ChatHostState['active']): ChatHostState => ({ ...READY_CHAT_HOST, active });
@@ -1972,6 +1972,7 @@ describe('keyboard', () => {
           conversationId: 'a',
           mode: 'chat',
           busy: true,
+          promptedAt: 1,
           waiting: false,
           asks: 0,
           background: false,
@@ -1983,6 +1984,7 @@ describe('keyboard', () => {
           conversationId: 'b',
           mode: 'chat',
           busy: true,
+          promptedAt: 1,
           waiting: false,
           asks: 0,
           background: false,
@@ -2000,6 +2002,7 @@ describe('keyboard', () => {
           conversationId: 'a',
           mode: 'chat',
           busy: true,
+          promptedAt: 1,
           waiting: false,
           asks: 0,
           background: false,
@@ -2011,6 +2014,7 @@ describe('keyboard', () => {
           conversationId: 'w',
           mode: 'work',
           busy: true,
+          promptedAt: 1,
           waiting: true,
           asks: 1,
           background: false,

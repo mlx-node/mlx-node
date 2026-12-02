@@ -88,6 +88,7 @@ describe('Compact now on the host', () => {
           {
             sessionId: id,
             busy: false,
+            promptedAt: null,
             waiting: false,
             asks: 0,
             stopping: false,

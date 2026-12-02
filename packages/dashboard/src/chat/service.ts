@@ -3997,6 +3997,7 @@ export class ChatService {
           conversationId: a.sessionId,
           mode,
           busy: a.busy,
+          promptedAt: a.promptedAt,
           waiting: a.waiting,
           asks: a.asks,
           background: a.background,

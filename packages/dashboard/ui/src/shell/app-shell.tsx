@@ -33,6 +33,7 @@ import { toast } from '../lib/toast';
 import type { MetricsModels, ModelsResponse } from '../lib/types';
 import { reloadMountedQueries, useJson } from '../lib/use-api';
 import { storedMode } from '../pages/chat/drafts';
+import { chatEntryPath, chatHostSnapshot } from '../pages/chat/use-chat-host';
 import { resetFonts } from '../theme/fonts';
 import { useTheme } from '../theme/theme';
 import styles from './app-shell.module.css';
@@ -262,6 +263,8 @@ function PageFrame({ pathname, onSwap }: { pathname: string; onSwap: () => void 
 /** The frame around every page but `/welcome`: title bar, sidebar, the one scroll root, the palette. */
 export function AppShell(): ReactElement {
   const location = useLocation();
+  const pathnameRef = useRef(location.pathname);
+  pathnameRef.current = location.pathname;
   const navigationType = useNavigationType();
   const navigate = useNavigate();
   const still = useStaticMotion();
@@ -309,6 +312,7 @@ export function AppShell(): ReactElement {
     () =>
       globalCommands({
         navigate: (to) => void navigate(to),
+        chatPath: () => chatEntryPath(chatHostSnapshot(), pathnameRef.current),
         refresh,
         toggleSidebar: narrow ? undefined : toggleSidebar,
         theme: theme.preference,
@@ -328,7 +332,8 @@ export function AppShell(): ReactElement {
         key: String(index + 1),
         meta: true,
         allowInInput: true,
-        run: () => void navigate(route.path),
+        run: () =>
+          void navigate(route.id === 'chat' ? chatEntryPath(chatHostSnapshot(), pathnameRef.current) : route.path),
       })),
       { key: 'o', meta: true, shift: true, allowInInput: true, run: () => void navigate(`/chat?mode=${storedMode()}`) },
       { key: 'b', meta: true, allowInInput: true, run: () => (narrow ? undefined : toggleSidebar()) },

@@ -809,6 +809,7 @@ describe('workflow runs', () => {
           {
             sessionId: id,
             busy: false,
+            promptedAt: null,
             waiting: false,
             asks: 0,
             stopping: false,
@@ -1750,6 +1751,7 @@ describe('background work holds the agent process (H-a)', () => {
             {
               sessionId: id,
               busy: false,
+              promptedAt: null,
               waiting: false,
               asks: 0,
               stopping: false,
