@@ -3484,7 +3484,7 @@ impl Inkling2StateStore {
         claim_id: ClaimId,
         existing_id: Option<EntryId>,
         peak_bytes: u64,
-    ) -> bool {
+    ) -> (bool, Vec<ColdKeyHold>) {
         let snap = gov.snapshot();
         let held = gov.ledger(|ledger| ledger.held_bytes(claim_id));
         let deficit = if snap.charged > snap.limit {
@@ -3497,7 +3497,7 @@ impl Inkling2StateStore {
             peak_bytes.saturating_sub(avail)
         };
         if deficit == 0 {
-            return true;
+            return (true, Vec::new());
         }
 
         let pending_id = self.disk.as_ref().and_then(|d| d.pending_write_id());
@@ -3543,21 +3543,53 @@ impl Inkling2StateStore {
             .iter()
             .fold(0u64, |acc, &(_, _, _, bytes)| acc.saturating_add(bytes));
         if total_reclaimable < deficit {
-            return false;
+            return (false, Vec::new());
         }
 
-        let mut freed = 0u64;
+        // Pin each candidate's SSD blob + complete Global KV chain via pure in-memory
+        // `ColdKeyHold` BEFORE dropping any RAM, re-checking `entry_disk_restorable` under the
+        // hold so a concurrent background SSD eviction cannot race between check and `drop_ram`,
+        // and only drop RAM once the pinned set covers `deficit`. Keep the holds alive across the
+        // caller's retry `try_reserve` with zero blocking disk I/O.
+        let mut selected: Vec<EntryId> = Vec::new();
+        let mut holds: Vec<ColdKeyHold> = Vec::new();
+        let mut pinned_bytes = 0u64;
         for (_, _, id, bytes) in candidates {
-            self.demote_ram_on_durable.remove(&id);
-            self.store.drop_ram(id);
-            freed = freed.saturating_add(bytes);
-            if freed >= deficit {
+            let Some(hold) = self
+                .disk
+                .as_ref()
+                .and_then(|d| hold_disk_entry_keys(&self.store, d, id))
+            else {
+                continue;
+            };
+            let still_restorable = self.store.get(id).is_some_and(|entry| {
+                self.disk
+                    .as_ref()
+                    .is_some_and(|d| d.entry_disk_restorable(entry))
+            });
+            if !still_restorable {
+                drop(hold);
+                continue;
+            }
+            holds.push(hold);
+            selected.push(id);
+            pinned_bytes = pinned_bytes.saturating_add(bytes);
+            if pinned_bytes >= deficit {
                 break;
             }
         }
+        if pinned_bytes < deficit {
+            drop(holds);
+            return (false, Vec::new());
+        }
+
+        for id in selected {
+            self.demote_ram_on_durable.remove(&id);
+            self.store.drop_ram(id);
+        }
         self.sync_marks(coordinator);
         self.sync_host_budget();
-        freed > 0
+        (true, holds)
     }
 
     /// Tier 2 zero-alloc direct-to-SSD write-through when RAM reservation is refused
@@ -4146,24 +4178,28 @@ impl Inkling2StateStore {
                 gov.try_reserve(peak_bytes)
             };
             // Tier 1: `Failure::EngineBudget` RAM recovery (never on `HostPressure`).
+            let mut reclaim_holds: Vec<ColdKeyHold> = Vec::new();
             if matches!(res, Err(Failure::EngineBudget)) {
                 if gov.clear_free_pool() {
                     let _opt_scope = Scope::enter(opt_claim.claim());
                     res = gov.try_reserve(peak_bytes);
                 }
-                if matches!(res, Err(Failure::EngineBudget))
-                    && self.reclaim_store_ram_for_capture(
+                if matches!(res, Err(Failure::EngineBudget)) {
+                    let (reclaimed, holds) = self.reclaim_store_ram_for_capture(
                         coordinator,
                         gov,
                         opt_claim.id(),
                         existing_id,
                         peak_bytes,
-                    )
-                {
-                    let _opt_scope = Scope::enter(opt_claim.claim());
-                    res = gov.try_reserve(peak_bytes);
+                    );
+                    reclaim_holds = holds;
+                    if reclaimed {
+                        let _opt_scope = Scope::enter(opt_claim.claim());
+                        res = gov.try_reserve(peak_bytes);
+                    }
                 }
             }
+            drop(reclaim_holds);
             drop(opt_claim);
             match res {
                 Ok(reservation) => Some(reservation),
@@ -4643,12 +4679,18 @@ impl Inkling2StateStore {
         self.seq_checkpoints.remove(&seq_id);
     }
 
-    /// Remove a disposable checkpoint from RAM and SSD (if not currently in flight).
+    /// Remove a disposable checkpoint from RAM and SSD (if not currently in flight, not protected
+    /// by a pending direct-to-SSD publication, and not still referenced by another sequence).
     fn retire_entry(&mut self, id: EntryId) {
         let Some(entry) = self.store.get(id) else {
             return;
         };
         if !entry.checkpoint() {
+            return;
+        }
+        if self.is_protected_by_pending_direct_publish(id)
+            || self.seq_checkpoints.values().any(|&eid| eid == id)
+        {
             return;
         }
         let disk_key = entry.disk().map(|copy| copy.key);
@@ -4658,67 +4700,6 @@ impl Inkling2StateStore {
             .is_some_and(|disk| disk.pending_write_id() == Some(id))
         {
             return;
-        }
-        let mut transitive_prevs: Vec<EntryId> = Vec::new();
-        if let Some(pending_list) = self
-            .disk
-            .as_mut()
-            .filter(|disk| !disk.pending_direct_publishes.is_empty())
-            .map(|disk| std::mem::take(&mut disk.pending_direct_publishes))
-        {
-            let mut kept: Vec<PendingDirectPublish> = Vec::with_capacity(pending_list.len());
-            let mut removed: Vec<PendingDirectPublish> = Vec::new();
-            for pending in pending_list {
-                if pending.id == id {
-                    removed.push(pending);
-                } else {
-                    kept.push(pending);
-                }
-            }
-            if removed.is_empty() {
-                for other in &mut kept {
-                    if other.retire_prev_cp == Some(id) {
-                        other.retire_prev_cp = None;
-                    }
-                    if other.protect_prev_cp == Some(id) {
-                        other.protect_prev_cp = None;
-                        other._prev_hold = None;
-                    }
-                }
-            } else {
-                for mut rem in removed {
-                    let mut forwarded_hold = rem._prev_hold.take();
-                    let mut handed_off_retire = false;
-                    for other in &mut kept {
-                        if other.retire_prev_cp == Some(rem.id) {
-                            other.retire_prev_cp = rem.retire_prev_cp.filter(|&p| p != other.id);
-                            handed_off_retire = true;
-                        }
-                        if other.protect_prev_cp == Some(rem.id) {
-                            let forwarded_protect = rem.protect_prev_cp.filter(|&p| p != other.id);
-                            other.protect_prev_cp = forwarded_protect;
-                            other._prev_hold = match forwarded_protect {
-                                Some(prev_id) => forwarded_hold.take().or_else(|| {
-                                    self.disk
-                                        .as_ref()
-                                        .and_then(|d| hold_disk_entry_keys(&self.store, d, prev_id))
-                                }),
-                                None => None,
-                            };
-                        }
-                    }
-                    if !handed_off_retire
-                        && let Some(prev_cp) = rem.retire_prev_cp
-                        && prev_cp != id
-                    {
-                        transitive_prevs.push(prev_cp);
-                    }
-                    drop(forwarded_hold);
-                }
-            }
-            if let Some(disk) = self.disk.as_mut() {
-                disk.pending_direct_publishes = kept;
-            }
         }
         if let Some(disk) = self.disk.as_mut() {
             if disk.chain.as_ref().is_some_and(|c| c.id == id) {
@@ -4737,20 +4718,6 @@ impl Inkling2StateStore {
         self.prompt_heads.remove(&id);
         self.store.remove(id);
         self.sync_host_budget();
-        for prev_cp in transitive_prevs {
-            let can_retire = !self.is_protected_by_pending_direct_publish(prev_cp)
-                && self
-                    .store
-                    .get(prev_cp)
-                    .is_some_and(|e| e.checkpoint() && !self.store.in_use(e.mark()))
-                && self
-                    .disk
-                    .as_ref()
-                    .is_none_or(|d| d.pending_write_id() != Some(prev_cp));
-            if can_retire {
-                self.retire_entry(prev_cp);
-            }
-        }
     }
 
     /// Enqueue an off-thread `LabelPromote` rewrite on `ColdCacheManager`'s writer thread under
@@ -5699,6 +5666,9 @@ impl Inkling2StateStore {
                 if let Some(prev_cp) = pending.retire_prev_cp
                     && prev_cp != pending.id
                 {
+                    if self.seq_checkpoints.get(&pending.seq_id) == Some(&prev_cp) {
+                        self.seq_checkpoints.remove(&pending.seq_id);
+                    }
                     to_retire.push(prev_cp);
                 }
                 // Release `_prev_hold` before `self.retire_entry(prev_cp)` unlinks `prev_cp`'s blob
@@ -18779,5 +18749,345 @@ mod tests {
             );
             assert!(s.close());
         }
+    }
+
+    /// Codex Round 9 Finding 4 regression (`state_disk.rs`):
+    /// When two sequences (`seq 1` and `seq 2`) share a rolling checkpoint `cp1`:
+    /// 1. If `seq 2` advances in RAM (`keep_prev_checkpoint: false`, calling `retire_entry(cp1)`)
+    ///    while `seq 1` still points to `cp1` in `seq_checkpoints`, `retire_entry(cp1)` MUST
+    ///    defer retirement and leave `cp1` intact for `seq 1`.
+    /// 2. If `seq 1` enqueues a direct-to-SSD replacement `cp2` protecting `cp1` in
+    ///    `pending_direct_publishes` and `seq 2` (or `seq 3`, also sharing `cp1`) advances in RAM
+    ///    to a different checkpoint `cp_b` (`keep_prev_checkpoint: false`, calling
+    ///    `retire_entry(cp1)`), `retire_entry(cp1)` MUST NOT strip `cp1` from `seq 1`'s
+    ///    `pending_direct_publishes` or delete `cp1`. When `cp2` subsequently fails,
+    ///    `seq_checkpoints[1]` MUST roll back to `cp1` and `cp1` MUST remain restorable.
+    /// 3. Once `seq 1`'s subsequent replacement commits durably and no other sequence references
+    ///    `cp1`, `reconcile_pending_direct_publishes` retires `cp1` cleanly.
+    #[test]
+    fn retire_entry_defers_while_protected_by_pending_direct_publish_or_other_seq() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
+            return;
+        }
+        use crate::cache_limit::CacheLimitCoordinator;
+        use crate::engine::governor::governor::{Governor, ModelRegistration};
+
+        const ACTIVE: u64 = 16 << 20;
+        const RESERVE: u64 = 32 << 20;
+        const SALT_SHARED: u64 = 799;
+
+        let fx = StateDiskTestFixture::new(
+            "r9-f4-retire-entry-defer",
+            b"r9-f4-retire-entry-defer-v1",
+            Some(10.0),
+        );
+        let mut s = fx.open(64u64 << 20, Some(RESERVE));
+        let hc = Arc::new(CacheLimitCoordinator::new_for_test());
+        s.store.attach_host_budget_to(Arc::clone(&hc));
+
+        // Shared 32-token prefix `[9900..9932)`, diverging after depth 32 for seq 1 vs seq 2/3.
+        let mut toks_seq1: Vec<u32> = (9900u32..9932u32).collect();
+        toks_seq1.extend(10100u32..10132u32);
+        let mut toks_seq2: Vec<u32> = (9900u32..9932u32).collect();
+        toks_seq2.extend(10200u32..10232u32);
+        let mut toks_seq3: Vec<u32> = (9900u32..9932u32).collect();
+        toks_seq3.extend(10300u32..10332u32);
+        let query_cp1: Vec<u32> = (9900u32..9933u32).collect();
+
+        s.coord.reset_scheduled_request(1).unwrap();
+        s.coord.record_tokens_all(1, &toks_seq1).unwrap();
+        s.coord.reset_scheduled_request(2).unwrap();
+        s.coord.record_tokens_all(2, &toks_seq2).unwrap();
+        s.coord.reset_scheduled_request(3).unwrap();
+        s.coord.record_tokens_all(3, &toks_seq3).unwrap();
+
+        let io = SwitchableGovernorIo::new(Arc::clone(&hc), ACTIVE, 0, Pressure::Normal, false);
+        let gov = Governor::new(
+            Arc::clone(&io) as Arc<dyn crate::engine::governor::governor::GovernorIo>
+        );
+        let _reg = gov
+            .register_model(ModelRegistration {
+                model_id: 271,
+                hard_budget: 512 << 20,
+                untracked: 0,
+                page_bytes: 1 << 20,
+            })
+            .unwrap();
+
+        // 1. `seq 1` captures rolling checkpoint `cp1` at depth 32 in RAM; `seq 2` reaches the
+        //    same shared prefix boundary and reuses `cp1`, so BOTH sequences reference `cp1`.
+        let cp1 = s
+            .store
+            .capture_boundary_with_window_and_options(
+                &mut s.coord,
+                &fx.conv,
+                1,
+                &toks_seq1,
+                32,
+                SALT_SHARED,
+                StateClass::Checkpoint,
+                None,
+                Some((&gov, 271)),
+                CaptureOptions {
+                    keep_prev_checkpoint: false,
+                    ..CaptureOptions::default()
+                },
+            )
+            .expect("seq 1 cp1")
+            .expect("cp1");
+        let cp1_seq2 = s
+            .store
+            .capture_boundary_with_window_and_options(
+                &mut s.coord,
+                &fx.conv,
+                2,
+                &toks_seq2,
+                32,
+                SALT_SHARED,
+                StateClass::Checkpoint,
+                None,
+                Some((&gov, 271)),
+                CaptureOptions {
+                    keep_prev_checkpoint: false,
+                    ..CaptureOptions::default()
+                },
+            )
+            .expect("seq 2 shared cp1")
+            .expect("cp1_seq2");
+        assert_eq!(cp1_seq2, cp1);
+        assert_eq!(s.store.seq_checkpoints.get(&1), Some(&cp1));
+        assert_eq!(s.store.seq_checkpoints.get(&2), Some(&cp1));
+
+        // 2. While `seq 1` still owns `cp1` in `seq_checkpoints`, `seq 2` advances in RAM to a
+        //    different checkpoint `cp_early` (`keep_prev_checkpoint: false` -> `retire_entry(cp1)`):
+        //    `cp1` MUST NOT be retired out from under `seq 1`!
+        let cp_early = s
+            .store
+            .capture_boundary_with_window_and_options(
+                &mut s.coord,
+                &fx.conv,
+                2,
+                &toks_seq2,
+                64,
+                SALT_SHARED,
+                StateClass::Checkpoint,
+                None,
+                Some((&gov, 271)),
+                CaptureOptions {
+                    keep_prev_checkpoint: false,
+                    ..CaptureOptions::default()
+                },
+            )
+            .expect("seq 2 advance")
+            .expect("cp_early");
+        assert_ne!(cp_early, cp1);
+        assert_eq!(s.store.seq_checkpoints.get(&2), Some(&cp_early));
+        assert_eq!(
+            s.store.seq_checkpoints.get(&1),
+            Some(&cp1),
+            "seq 2 advancing must not strip seq 1's active rolling checkpoint"
+        );
+        assert!(
+            s.store.store.get(cp1).is_some_and(|e| e.ram().is_some()),
+            "cp1 must remain intact while seq 1 still references it"
+        );
+
+        // 3. Now `seq 3` also shares `cp1` (`seq_checkpoints[1] == cp1`, `seq_checkpoints[3] == cp1`).
+        //    Under `Pressure::Warning`, `seq 1` enqueues a direct-to-SSD replacement `cp2`
+        //    protecting `cp1` in `pending_direct_publishes` (moving `seq_checkpoints[1]` to `cp2`).
+        let cp1_seq3 = s
+            .store
+            .capture_boundary_with_window_and_options(
+                &mut s.coord,
+                &fx.conv,
+                3,
+                &toks_seq3,
+                32,
+                SALT_SHARED,
+                StateClass::Checkpoint,
+                None,
+                Some((&gov, 271)),
+                CaptureOptions {
+                    keep_prev_checkpoint: false,
+                    ..CaptureOptions::default()
+                },
+            )
+            .expect("seq 3 shared cp1")
+            .expect("cp1_seq3");
+        assert_eq!(cp1_seq3, cp1);
+        assert_eq!(s.store.seq_checkpoints.get(&3), Some(&cp1));
+
+        io.set_pressure(Pressure::Warning);
+        let pause = s.manager().pause_writer_for_test().expect("pause writer");
+        let cp2 = s
+            .store
+            .capture_boundary_with_window_and_options(
+                &mut s.coord,
+                &fx.conv,
+                1,
+                &toks_seq1,
+                64,
+                SALT_SHARED,
+                StateClass::Checkpoint,
+                None,
+                Some((&gov, 271)),
+                CaptureOptions {
+                    keep_prev_checkpoint: false,
+                    ..CaptureOptions::default()
+                },
+            )
+            .expect("seq 1 direct-to-SSD cp2")
+            .expect("cp2");
+        assert_ne!(cp2, cp1);
+        assert_eq!(s.store.seq_checkpoints.get(&1), Some(&cp2));
+        assert_eq!(s.store.seq_checkpoints.get(&3), Some(&cp1));
+        assert!(s.store.is_protected_by_pending_direct_publish(cp1));
+        assert_eq!(s.disk().pending_direct_publishes.len(), 1);
+        assert_eq!(
+            s.disk().pending_direct_publishes[0].retire_prev_cp,
+            Some(cp1)
+        );
+
+        // 4. Switch back to `Pressure::Normal` and have `seq 3` advance in RAM to `cp_b`
+        //    (`keep_prev_checkpoint: false`, calling `retire_entry(cp1)`!).
+        //    `retire_entry(cp1)` MUST defer retirement because `cp1` is protected by `seq 1`'s
+        //    pending direct-to-SSD publish `cp2`!
+        io.set_pressure(Pressure::Normal);
+        let cp_b = s
+            .store
+            .capture_boundary_with_window_and_options(
+                &mut s.coord,
+                &fx.conv,
+                3,
+                &toks_seq3,
+                64,
+                SALT_SHARED,
+                StateClass::Checkpoint,
+                None,
+                Some((&gov, 271)),
+                CaptureOptions {
+                    keep_prev_checkpoint: false,
+                    ..CaptureOptions::default()
+                },
+            )
+            .expect("seq 3 advance to cp_b in RAM")
+            .expect("cp_b");
+        assert_ne!(cp_b, cp1);
+        assert_eq!(s.store.seq_checkpoints.get(&3), Some(&cp_b));
+        assert!(
+            s.store
+                .store
+                .get(cp1)
+                .is_some_and(|e| e.checkpoint() && e.ram().is_some()),
+            "seq 3 calling retire_entry(cp1) must NOT delete cp1 while protected by seq 1's pending cp2"
+        );
+        assert_eq!(
+            s.disk().pending_direct_publishes.len(),
+            1,
+            "seq 1's pending_direct_publishes entry must remain intact"
+        );
+        assert_eq!(
+            s.disk().pending_direct_publishes[0].retire_prev_cp,
+            Some(cp1),
+            "retire_entry(cp1) must NOT strip cp1 from seq 1's pending_direct_publishes"
+        );
+        assert_eq!(
+            s.disk().pending_direct_publishes[0].protect_prev_cp,
+            Some(cp1)
+        );
+
+        // 5. Let `cp2`'s state blob land (`chain_owed == true`), then force `cp2`'s KV chain write
+        //    to fail: `cp2` must be dropped, `seq_checkpoints[1]` must roll back to `cp1`, and
+        //    `cp1` must remain intact and restorable!
+        drop(pause);
+        s.await_writing("cp2 blob lands while KV chain stays owed");
+        assert!(
+            s.entry(cp2)
+                .disk()
+                .is_some_and(|c| c.landed && c.chain_owed)
+        );
+
+        s.set_writer_space(64 << 20, RESERVE, None);
+        let dl_fail = test_deadline(10);
+        while s.store.store.get(cp2).is_some() {
+            assert!(
+                Instant::now() < dl_fail,
+                "timed out waiting for cp2 KV chain failure"
+            );
+            let _ = s.store.chain_step(&s.coord, dl_fail);
+            let _ = s.disk().await_landing(dl_fail);
+            let _ = s.store.poll_offload(&s.coord);
+        }
+        s.clear_space_override(true);
+
+        assert!(s.store.store.get(cp2).is_none());
+        assert!(s.disk().pending_direct_publishes.is_empty());
+        assert_eq!(
+            s.store.seq_checkpoints.get(&1),
+            Some(&cp1),
+            "seq_checkpoints[1] must roll back to intact cp1 after cp2 fails"
+        );
+        assert!(
+            s.store
+                .store
+                .get(cp1)
+                .is_some_and(|e| e.checkpoint() && e.ram().is_some()),
+            "cp1 must remain intact in RAM after cp2 fails"
+        );
+        assert!(s.store.is_restorable(&s.coord, cp1));
+        assert_eq!(
+            s.store
+                .lookup_deepest_restorable(&s.coord, &query_cp1, SALT_SHARED)
+                .map(|h| (h.id, h.depth)),
+            Some((cp1, 32))
+        );
+        let (_anchor, from_ssd) = s
+            .store
+            .load_anchor(&s.coord, cp1)
+            .expect("cp1 must remain loadable after cp2 failure");
+        assert!(!from_ssd);
+
+        // 6. Now `seq 1` retries direct-to-SSD replacement `cp2_ok` under ample space: once
+        //    `cp2_ok` becomes durable (and no other sequence references `cp1`), `cp1` is retired
+        //    cleanly by `reconcile_pending_direct_publishes`!
+        io.set_pressure(Pressure::Warning);
+        let cp2_ok = s
+            .store
+            .capture_boundary_with_window_and_options(
+                &mut s.coord,
+                &fx.conv,
+                1,
+                &toks_seq1,
+                64,
+                SALT_SHARED,
+                StateClass::Checkpoint,
+                None,
+                Some((&gov, 271)),
+                CaptureOptions {
+                    keep_prev_checkpoint: false,
+                    ..CaptureOptions::default()
+                },
+            )
+            .expect("seq 1 retry cp2_ok")
+            .expect("cp2_ok");
+        let dl_ok = test_deadline(10);
+        while s.disk().writing()
+            || s.store
+                .store
+                .get(cp2_ok)
+                .is_some_and(|e| e.disk().is_some_and(|c| !c.landed || c.chain_owed))
+        {
+            assert!(Instant::now() < dl_ok, "timed out draining cp2_ok");
+            let _ = s.store.chain_step(&s.coord, dl_ok);
+            let _ = s.disk().await_landing(dl_ok);
+            let _ = s.store.poll_offload(&s.coord);
+        }
+        assert!(s.disk().pending_direct_publishes.is_empty());
+        assert_eq!(s.store.seq_checkpoints.get(&1), Some(&cp2_ok));
+        assert!(
+            s.store.store.get(cp1).is_none(),
+            "cp1 must retire cleanly once cp2_ok commits and no other seq references cp1"
+        );
+        assert!(s.close());
     }
 }
