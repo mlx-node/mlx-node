@@ -118,8 +118,10 @@ export function MemoryPressureAlert({ process }: { process: RuntimeProcessLive |
   if (kind === 'refused') {
     const refused = formatNumber(governor.publicationsRefused);
     const saveNoun = governor.publicationsRefused === 1 ? 'save' : 'saves';
-    const body =
-      governor.hostSpareBytes === null
+    const liveNormal = governor.pressure === 'normal' && governor.hostPressure === 'normal' && governor.growthAllowed;
+    const body = liveNormal
+      ? fill(M.refusedEarlierBody, { refused, saveNoun })
+      : governor.hostSpareBytes === null
         ? fill(M.refusedBody, { refused, saveNoun })
         : governor.hostSpareReserveBytes > 0
           ? fill(M.refusedBodyWithSpareReserve, {

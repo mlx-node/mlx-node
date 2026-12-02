@@ -80,6 +80,8 @@ export const ENGINE = {
     refusedTitle: 'Prefix cache limited by memory',
     refusedBody:
       'Memory pressure blocked {refused} prefix cache {saveNoun}. Close heavy apps or free memory to avoid slower prefills.',
+    refusedEarlierBody:
+      'Memory pressure blocked {refused} prefix cache {saveNoun} earlier in this run. Close heavy apps or free memory to avoid slower prefills.',
     refusedBodyWithSpare:
       'Memory pressure blocked {refused} prefix cache {saveNoun} ({spare} spare). Close heavy apps or free memory to avoid slower prefills.',
     refusedBodyWithSpareReserve:
@@ -95,13 +97,16 @@ export const ENGINE = {
       'System memory is tight. In-memory cache growth is paused; close unused apps if prefills slow down.',
     hostMemory: 'Host memory',
     prefixCache: 'Prefix cache',
+    metalOom: 'Metal OOM',
     normal: 'Normal',
     high: 'High',
     critical: 'Critical',
+    recovered: 'Recovered',
     cacheLimited: 'Cache limited',
     spareHint: '{spare} spare',
     reserveHint: '{reserve} reserve',
     refusedCount: '{n} {saveNoun} blocked',
     spilledCount: '{n} saved to SSD',
+    oomCount: '{n} in this process',
   },
 } as const;

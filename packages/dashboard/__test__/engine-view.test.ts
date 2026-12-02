@@ -142,7 +142,7 @@ describe('the page copies of the runtime series types', () => {
 });
 
 describe('governorAlertKind and engineSummary', () => {
-  it('classifies governor pressure states and mentions active pressure in engineSummary', () => {
+  it('classifies live governor pressure states and does not stay critical on historical Metal OOM recovery', () => {
     expect(governorAlertKind(null)).toBe('none');
     expect(governorAlertKind(governor())).toBe('none');
     expect(governorAlertKind(governor({ pressure: 'warning' }))).toBe('warning');
@@ -151,10 +151,22 @@ describe('governorAlertKind and engineSummary', () => {
     expect(governorAlertKind(governor({ pressure: 'warning', publicationsRefused: 2 }))).toBe('refused');
     expect(governorAlertKind(governor({ pressure: 'critical', publicationsRefused: 2 }))).toBe('critical');
     expect(governorAlertKind(governor({ hostPressure: 'critical' }))).toBe('critical');
-    expect(governorAlertKind(governor({ metalOutOfMemory: 1 }))).toBe('critical');
+    expect(governorAlertKind(governor({ pressure: 'critical', metalOutOfMemory: 2 }))).toBe('critical');
+    // Historical OOM after recovery to normal pressure must not trigger a critical alert.
+    const recoveredOom = governor({
+      pressure: 'normal',
+      hostPressure: 'normal',
+      growthAllowed: true,
+      publicationsRefused: 0,
+      metalOutOfMemory: 2,
+    });
+    expect(governorAlertKind(recoveredOom)).toBe('none');
+    expect(governorAlertKind(governor({ pressure: 'warning', metalOutOfMemory: 2 }))).toBe('warning');
+    expect(governorAlertKind(governor({ publicationsRefused: 1, metalOutOfMemory: 2 }))).toBe('refused');
 
     const snapshot = live();
     expect(engineSummary(snapshot, process({ governor: governor() }))).not.toContain('pressure');
+    expect(engineSummary(snapshot, process({ governor: recoveredOom }))).not.toContain('pressure');
     expect(engineSummary(snapshot, process({ governor: governor({ pressure: 'warning' }) }))).toContain(
       'Memory pressure is high.',
     );

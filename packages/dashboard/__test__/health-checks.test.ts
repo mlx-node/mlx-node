@@ -133,7 +133,7 @@ describe('healthChecks', () => {
       tone: 'danger',
       text: '96% of the wired limit',
     });
-    // Critical pressure or Metal OOM -> danger even with low wired-limit share.
+    // Critical live pressure -> danger even with low wired-limit share.
     expect(withGov({ pressure: 'critical', hostSpareBytes: 512 * 1024 * 1024 })).toEqual({
       tone: 'danger',
       text: 'Critical host memory (512 MB spare)',
@@ -142,9 +142,61 @@ describe('healthChecks', () => {
       tone: 'danger',
       text: 'Critical host memory pressure',
     });
-    expect(withGov({ metalOutOfMemory: 1 })).toEqual({
+    expect(withGov({ pressure: 'critical', metalOutOfMemory: 1 })).toEqual({
       tone: 'danger',
       text: 'Critical memory pressure (1 Metal OOM)',
+    });
+    expect(withGov({ hostPressure: 'critical', metalOutOfMemory: 2 })).toEqual({
+      tone: 'danger',
+      text: 'Critical memory pressure (2 Metal OOMs)',
+    });
+    // Historical Metal OOM after recovery to normal pressure -> warning (not danger).
+    expect(
+      withGov({
+        pressure: 'normal',
+        hostPressure: 'normal',
+        growthAllowed: true,
+        publicationsRefused: 0,
+        metalOutOfMemory: 2,
+      }),
+    ).toEqual({
+      tone: 'warning',
+      text: 'Recovered from 2 Metal OOMs in this run',
+    });
+    expect(withGov({ metalOutOfMemory: 1 })).toEqual({
+      tone: 'warning',
+      text: 'Recovered from 1 Metal OOM in this run',
+    });
+    // Wired-limit danger (>= 95%) outranks recovered Metal OOM warning.
+    expect(withGov({ metalOutOfMemory: 2 }, { active: 96 * GIB, wiredLimit: 100 * GIB })).toEqual({
+      tone: 'danger',
+      text: '96% of the wired limit',
+    });
+    // Multi-process: historical OOM on a recovered process is not attributed to another critical process.
+    expect(
+      row(
+        healthChecks({
+          ...NONE,
+          live: live({
+            processes: [
+              process({
+                pid: 812,
+                mem: { active: 10 * GIB, peak: 10 * GIB, cache: 0, wiredLimit: 100 * GIB, rss: 0 },
+                governor: governor({ pressure: 'critical', hostSpareBytes: 512 * 1024 * 1024, metalOutOfMemory: 0 }),
+              }),
+              process({
+                pid: 813,
+                mem: { active: 10 * GIB, peak: 10 * GIB, cache: 0, wiredLimit: 100 * GIB, rss: 0 },
+                governor: governor({ pressure: 'normal', hostSpareBytes: 18 * GIB, metalOutOfMemory: 2 }),
+              }),
+            ],
+          }),
+        }),
+        'memory',
+      ),
+    ).toEqual({
+      tone: 'danger',
+      text: 'Critical host memory (512 MB spare)',
     });
   });
 

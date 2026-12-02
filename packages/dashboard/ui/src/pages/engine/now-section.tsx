@@ -23,8 +23,7 @@ function HostPressureValue({ governor }: { governor: RuntimeLiveGovernor }): Rea
   const M = ENGINE.memoryPressure;
   const spare =
     governor.hostSpareBytes === null ? null : fill(M.spareHint, { spare: formatBytes(governor.hostSpareBytes) });
-  const critical =
-    governor.pressure === 'critical' || governor.hostPressure === 'critical' || governor.metalOutOfMemory > 0;
+  const critical = governor.pressure === 'critical' || governor.hostPressure === 'critical';
   const elevated = governor.pressure === 'warning' || governor.hostPressure === 'warning' || !governor.growthAllowed;
   if (critical) {
     return (
@@ -91,6 +90,22 @@ function governorMemoryRows(governor: RuntimeLiveGovernor | null): KeyValueItem[
           spilledText
         ),
       hint: refusedText !== null ? (spilledText ?? undefined) : undefined,
+      numeric: true,
+    });
+  }
+  if (governor.metalOutOfMemory > 0) {
+    const critical = governor.pressure === 'critical' || governor.hostPressure === 'critical';
+    rows.push({
+      key: 'metal-oom',
+      label: M.metalOom,
+      value: (
+        <span className="inline-flex items-center gap-1.5 whitespace-nowrap">
+          <Badge size="sm" tone={critical ? 'danger' : 'warning'}>
+            {critical ? M.critical : M.recovered}
+          </Badge>
+          {fill(M.oomCount, { n: formatNumber(governor.metalOutOfMemory) })}
+        </span>
+      ),
       numeric: true,
     });
   }

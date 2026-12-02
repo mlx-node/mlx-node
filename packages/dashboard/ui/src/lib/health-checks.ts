@@ -58,6 +58,7 @@ function memoryCheck(live: RuntimeLive | undefined): HealthCheck {
   let active = 0;
   let limit = 0;
   let critical = false;
+  let criticalOom = 0;
   let oom = 0;
   let refused = 0;
   let warning = false;
@@ -67,7 +68,11 @@ function memoryCheck(live: RuntimeLive | undefined): HealthCheck {
     limit = Math.max(limit, process.mem.wiredLimit);
     const gov = process.governor;
     if (gov !== null) {
-      if (gov.pressure === 'critical' || gov.hostPressure === 'critical' || gov.metalOutOfMemory > 0) critical = true;
+      const procCritical = gov.pressure === 'critical' || gov.hostPressure === 'critical';
+      if (procCritical) {
+        critical = true;
+        criticalOom += gov.metalOutOfMemory;
+      }
       oom += gov.metalOutOfMemory;
       refused += gov.publicationsRefused;
       if (gov.pressure === 'warning' || gov.hostPressure === 'warning' || !gov.growthAllowed) warning = true;
@@ -77,8 +82,8 @@ function memoryCheck(live: RuntimeLive | undefined): HealthCheck {
     }
   }
   if (critical) {
-    if (oom > 0) {
-      return row('danger', `Critical memory pressure (${formatCountNoun(oom, 'Metal OOM', 'Metal OOMs')})`);
+    if (criticalOom > 0) {
+      return row('danger', `Critical memory pressure (${formatCountNoun(criticalOom, 'Metal OOM', 'Metal OOMs')})`);
     }
     return row(
       'danger',
@@ -95,6 +100,9 @@ function memoryCheck(live: RuntimeLive | undefined): HealthCheck {
       'warning',
       minSpare === null ? 'Host memory pressure high' : `Host memory tight (${formatBytes(minSpare)} spare)`,
     );
+  }
+  if (oom > 0) {
+    return row('warning', `Recovered from ${formatCountNoun(oom, 'Metal OOM', 'Metal OOMs')} in this run`);
   }
   if (share === null) return row('neutral', `${formatBytes(active)} in use, limit unknown`);
   const tone: CheckTone = share >= 0.8 ? 'warning' : 'success';

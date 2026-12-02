@@ -529,10 +529,10 @@ function laneSentence(state: EngineState): string | null {
 
 export type GovernorAlertKind = 'none' | 'warning' | 'refused' | 'critical';
 
-/** Classify memory governor pressure for the Engine page alert and live summary. */
+/** Classify live memory governor pressure for the Engine page alert and live summary. */
 export function governorAlertKind(governor: RuntimeLiveGovernor | null): GovernorAlertKind {
   if (governor === null) return 'none';
-  if (governor.pressure === 'critical' || governor.hostPressure === 'critical' || governor.metalOutOfMemory > 0) {
+  if (governor.pressure === 'critical' || governor.hostPressure === 'critical') {
     return 'critical';
   }
   if (governor.publicationsRefused > 0) return 'refused';

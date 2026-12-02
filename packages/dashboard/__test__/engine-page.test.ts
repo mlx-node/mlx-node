@@ -695,6 +695,7 @@ describe('Engine page', () => {
     const healthyRows = keyValueRows(page.container, 'Memory');
     expect(healthyRows.get('Host memory')).toContain('Normal · 18.0 GB spare');
     expect(healthyRows.has('Prefix cache')).toBe(false);
+    expect(healthyRows.has('Metal OOM')).toBe(false);
 
     // 2) Warning pressure (no SSD spill): warning alert + High badge in Memory panel.
     await push(
@@ -783,5 +784,112 @@ describe('Engine page', () => {
     expect(liveRegions()).toHaveLength(1);
     expect(liveRegions()[0].getAttribute('aria-live')).toBe('polite');
     expect(liveRegions()[0].textContent).toContain('Memory pressure is critical.');
+
+    // 6) Critical pressure with Metal OOM: critical OOM copy + Metal OOM row in danger state.
+    await push(
+      live({
+        processes: [
+          process({
+            governor: governor({
+              pressure: 'critical',
+              hostPressure: 'critical',
+              growthAllowed: false,
+              hostSpareBytes: 512 * 1024 * 1024,
+              publicationsRefused: 0,
+              metalOutOfMemory: 2,
+            }),
+          }),
+        ],
+      }),
+      (text) => text.includes('2 Metal out-of-memory errors'),
+    );
+    expect(byRole(page.container, 'alert')?.textContent).toContain('2 Metal out-of-memory errors');
+    expect(keyValueRows(page.container, 'Memory').get('Metal OOM')).toBe('Critical2 in this process');
+    const criticalOomBadge = [...page.container.querySelectorAll('dl[aria-label="Memory"] dt')]
+      .find((dt) => dt.textContent === 'Metal OOM')
+      ?.nextElementSibling?.querySelector('span.inline-flex > span');
+    expect(criticalOomBadge?.className).toContain('danger');
+
+    // 7) Recovery to normal pressure with historical Metal OOM: critical alert clears, Memory panel retains count.
+    await push(
+      live({
+        processes: [
+          process({
+            governor: governor({
+              pressure: 'normal',
+              hostPressure: 'normal',
+              growthAllowed: true,
+              hostSpareBytes: 18 * GIB,
+              publicationsRefused: 0,
+              metalOutOfMemory: 2,
+            }),
+          }),
+        ],
+      }),
+      (text) => text.includes('Recovered'),
+    );
+    expect(page.text()).not.toContain(ENGINE.memoryPressure.criticalTitle);
+    expect(page.text()).not.toContain(ENGINE.memoryPressure.warningTitle);
+    expect(page.text()).not.toContain(ENGINE.memoryPressure.refusedTitle);
+    expect(byRole(page.container, 'alert')).toBeNull();
+    const recoveredRows = keyValueRows(page.container, 'Memory');
+    expect(recoveredRows.get('Host memory')).toContain('Normal · 18.0 GB spare');
+    expect(recoveredRows.get('Metal OOM')).toBe('Recovered2 in this process');
+    expect(liveRegions()).toHaveLength(1);
+    expect(liveRegions()[0].textContent).not.toContain('Memory pressure is critical.');
+  });
+
+  it('clears the critical alert after Metal OOM recovery while surfacing the historical count in the Memory panel', async () => {
+    const page = await mountEngine();
+    await push(
+      live({
+        processes: [
+          process({
+            governor: governor({
+              pressure: 'normal',
+              hostPressure: 'normal',
+              growthAllowed: true,
+              hostSpareBytes: 18 * GIB,
+              publicationsRefused: 0,
+              metalOutOfMemory: 2,
+            }),
+          }),
+        ],
+      }),
+      (text) => text.includes('Metal OOM'),
+    );
+
+    expect(page.text()).not.toContain(ENGINE.memoryPressure.criticalTitle);
+    expect(byRole(page.container, 'alert')).toBeNull();
+    const rows = keyValueRows(page.container, 'Memory');
+    expect(rows.get('Host memory')).toContain('Normal · 18.0 GB spare');
+    expect(rows.get('Metal OOM')).toBe('Recovered2 in this process');
+    const oomBadge = [...page.container.querySelectorAll('dl[aria-label="Memory"] dt')]
+      .find((dt) => dt.textContent === 'Metal OOM')
+      ?.nextElementSibling?.querySelector('span.inline-flex > span');
+    expect(oomBadge?.className).toContain('warning');
+    expect(oomBadge?.className).not.toContain('danger');
+
+    // Refused saves after returning to normal pressure use the earlier-in-this-run warning copy, not critical.
+    await push(
+      live({
+        processes: [
+          process({
+            governor: governor({
+              pressure: 'normal',
+              hostPressure: 'normal',
+              growthAllowed: true,
+              hostSpareBytes: 18 * GIB,
+              publicationsRefused: 2,
+              metalOutOfMemory: 2,
+            }),
+          }),
+        ],
+      }),
+      (text) => text.includes('earlier in this run'),
+    );
+    expect(byRole(page.container, 'alert')).toBeNull();
+    expect(page.text()).toContain('Memory pressure blocked 2 prefix cache saves earlier in this run.');
+    expect(keyValueRows(page.container, 'Memory').get('Metal OOM')).toBe('Recovered2 in this process');
   });
 });

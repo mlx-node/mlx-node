@@ -1224,6 +1224,20 @@ struct PendingRelabel {
     _fallback_hold: ColdKeyHold,
 }
 
+/// Deferred publication bookkeeping for a direct-to-SSD write-through enqueued by
+/// [`Inkling2StateStore::capture_boundary_to_disk`].
+///
+/// Neither increments `disk_state_publications` / `checkpoints_published` / `ordinary_published`
+/// nor retires `retire_prev_cp` until the writer thread confirms `id`'s state blob landed on SSD.
+/// If the write fails, `retire_prev_cp` remains intact and `seq_checkpoints[seq_id]` restores to it.
+#[derive(Clone, Copy, Debug)]
+struct PendingDirectPublish {
+    id: EntryId,
+    seq_id: SeqId,
+    retire_prev_cp: Option<EntryId>,
+    is_checkpoint: bool,
+}
+
 /// Outcome of polling completed off-thread SSD label relabels.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct RelabelPollOutcome {
@@ -1252,6 +1266,9 @@ pub(crate) struct Inkling2StateDisk {
     /// `entry.disk()` remains `Some(DiskCopy { landed: true, .. })` and `engine.staging` stays
     /// free for concurrent restores throughout the rewrite).
     pending_relabel: Option<PendingRelabel>,
+    /// In-flight direct-to-SSD publication awaiting confirmed landing before retiring `prev_cp`
+    /// and incrementing `disk_state_publications`.
+    pending_direct_publish: Option<PendingDirectPublish>,
 }
 
 impl Deref for Inkling2StateDisk {
@@ -1294,6 +1311,7 @@ impl Inkling2StateDisk {
             relabel_tx,
             relabel_rx,
             pending_relabel: None,
+            pending_direct_publish: None,
         })
     }
 
@@ -2895,6 +2913,7 @@ impl Inkling2StateStore {
         self.demote_ram_on_durable.clear();
         if let Some(disk) = self.disk.as_mut() {
             disk.preserve_entry_on_state_failure = None;
+            disk.pending_direct_publish = None;
         }
         let ids: Vec<EntryId> = self.store.entries().map(Entry::id).collect();
         for id in ids {
@@ -2959,6 +2978,7 @@ impl Inkling2StateStore {
         self.demote_ram_on_durable.clear();
         if let Some(disk) = self.disk.as_mut() {
             disk.preserve_entry_on_state_failure = None;
+            disk.pending_direct_publish = None;
         }
         self.sync_host_budget();
     }
@@ -3841,6 +3861,9 @@ impl Inkling2StateStore {
         if let Some(copy_mut) = self.store.disk_mut(id) {
             copy_mut.bytes = mlx_paged_attn::state_object_bytes(&layout, &label);
         }
+        let prev_cp = self.seq_checkpoints.get(&seq_id).copied();
+        let retire_prev_cp = prev_cp.filter(|&p| !opts.keep_prev_checkpoint && p != id);
+        let is_checkpoint = self.store.get(id).is_some_and(Entry::checkpoint);
         let enqueued = if let Some(disk) = self.disk.as_mut() {
             let object = ColdStateObject {
                 key,
@@ -3860,7 +3883,12 @@ impl Inkling2StateStore {
                         key,
                         _hold: Some(write_hold),
                     });
-                    disk.counters.disk_state_publications += 1;
+                    disk.pending_direct_publish = Some(PendingDirectPublish {
+                        id,
+                        seq_id,
+                        retire_prev_cp,
+                        is_checkpoint,
+                    });
                     true
                 }
                 Err(EnqueueRefused::Busy(object) | EnqueueRefused::Gone(object)) => {
@@ -3877,13 +3905,10 @@ impl Inkling2StateStore {
             return Ok(None);
         }
 
-        // Enqueue succeeded: now detach/retire previous checkpoint and update all tracking.
-        if let Some(prev_cp) = self.seq_checkpoints.remove(&seq_id)
-            && !opts.keep_prev_checkpoint
-            && prev_cp != id
-        {
-            self.retire_entry(prev_cp);
-        }
+        // Enqueue succeeded: keep `prev_cp` intact and defer `disk_state_publications` /
+        // `checkpoints_published` / `ordinary_published` until `reconcile_pending_direct_publish`
+        // observes a confirmed SSD landing (so a writer-thread failure never destroys `prev_cp`
+        // or falsely increments publication counters).
         if geom.draft_window_span_bytes > 0 {
             if has_draft_window {
                 self.clear_window_tracking(id);
@@ -3892,12 +3917,13 @@ impl Inkling2StateStore {
                 self.entries_missing_draft_window.insert(id);
             }
         }
-        if self.store.get(id).is_some_and(Entry::checkpoint) {
-            self.checkpoints_published += 1;
+        if is_checkpoint {
             self.seq_checkpoints.insert(seq_id, id);
         } else {
-            self.ordinary_published += 1;
             self.seq_checkpoints.retain(|_, v| *v != id);
+            if opts.keep_prev_checkpoint {
+                self.seq_checkpoints.remove(&seq_id);
+            }
             if opts.is_head {
                 self.mark_prompt_head(id);
             }
@@ -5421,6 +5447,74 @@ impl Inkling2StateStore {
         step.status
     }
 
+    /// Reconcile a deferred direct-to-SSD publication (`capture_boundary_to_disk`) once its
+    /// `engine.pending` write completes on the writer thread:
+    /// - On confirmed landing (`copy.landed == true`): increment `disk_state_publications` and
+    ///   `checkpoints_published` / `ordinary_published`, then safely retire `retire_prev_cp` if it
+    ///   is still an unpinned, non-in-flight `Checkpoint`.
+    /// - On write failure: do NOT increment publication counters, preserve `retire_prev_cp` intact
+    ///   (restoring `seq_checkpoints[seq_id]` to it if still pointing at the failed `id`), and
+    ///   increment `self.publication_refusals`.
+    fn reconcile_pending_direct_publish(&mut self, state_failed_id: Option<EntryId>) -> bool {
+        let Some(pending) = self.disk.as_ref().and_then(|d| d.pending_direct_publish) else {
+            return false;
+        };
+        let still_in_flight = self.disk.as_ref().is_some_and(|d| {
+            d.engine
+                .pending
+                .as_ref()
+                .is_some_and(|w| w.id == pending.id)
+        });
+        if still_in_flight {
+            return false;
+        }
+        if let Some(disk) = self.disk.as_mut() {
+            disk.pending_direct_publish = None;
+        }
+        let landed_ok = state_failed_id != Some(pending.id)
+            && self
+                .store
+                .get(pending.id)
+                .is_some_and(|e| e.disk().is_some_and(|c| c.landed));
+        if landed_ok {
+            if let Some(disk) = self.disk.as_mut() {
+                disk.counters.disk_state_publications += 1;
+            }
+            if pending.is_checkpoint {
+                self.checkpoints_published += 1;
+            } else {
+                self.ordinary_published += 1;
+            }
+            if let Some(prev_cp) = pending.retire_prev_cp
+                && prev_cp != pending.id
+            {
+                let can_retire = self
+                    .store
+                    .get(prev_cp)
+                    .is_some_and(|e| e.checkpoint() && !self.store.in_use(e.mark()))
+                    && self
+                        .disk
+                        .as_ref()
+                        .is_none_or(|d| d.pending_write_id() != Some(prev_cp));
+                if can_retire {
+                    self.retire_entry(prev_cp);
+                }
+            }
+        } else {
+            self.publication_refusals = self.publication_refusals.saturating_add(1);
+            if self.seq_checkpoints.get(&pending.seq_id) == Some(&pending.id) {
+                if let Some(prev_cp) = pending.retire_prev_cp
+                    && self.store.get(prev_cp).is_some_and(Entry::checkpoint)
+                {
+                    self.seq_checkpoints.insert(pending.seq_id, prev_cp);
+                } else {
+                    self.seq_checkpoints.remove(&pending.seq_id);
+                }
+            }
+        }
+        true
+    }
+
     /// Poll completed SSD writes & LRU evictions from `ColdCacheManager`.
     pub(crate) fn poll_offload(&mut self, coordinator: &Inkling2KVCacheCoordinator) -> bool {
         let (pending_before, chain_before) = self.disk.as_ref().map_or((None, None), |d| {
@@ -5446,6 +5540,7 @@ impl Inkling2StateStore {
             (out, relabel_out)
         };
         let state_failed_id = out.state_failed_id.or(relabel_out.failed_id);
+        let direct_reconciled = self.reconcile_pending_direct_publish(state_failed_id);
         let mut failed_ids = self.reconcile_spill_outcome(
             coordinator,
             pending_before,
@@ -5481,7 +5576,12 @@ impl Inkling2StateStore {
         let demoted = self.demote_requested_ram();
         let any_landed = out.landed || relabel_out.landed;
         let any_resync = out.resync || relabel_out.resync;
-        let progressed = any_landed || any_resync || failed_upgrade.is_some() || retired || demoted;
+        let progressed = any_landed
+            || any_resync
+            || direct_reconciled
+            || failed_upgrade.is_some()
+            || retired
+            || demoted;
         if progressed {
             self.prune_entry_tracking();
             self.sync_marks(coordinator);
@@ -5685,6 +5785,7 @@ impl Inkling2StateStore {
             (out, relabel_out)
         };
         let state_failed_id = out.state_failed_id.or(relabel_out.failed_id);
+        let direct_reconciled = self.reconcile_pending_direct_publish(state_failed_id);
         let mut failed_ids = self.reconcile_spill_outcome(
             coordinator,
             pending_before,
@@ -5721,9 +5822,13 @@ impl Inkling2StateStore {
         let any_progressed = out.progressed || relabel_out.landed;
         let any_resync = out.resync || relabel_out.resync;
         let state_landed_ok = out.state_landed_ok + relabel_out.landed_ok;
-        let mut progressed =
-            any_progressed || any_resync || failed_upgrade.is_some() || retired || demoted;
-        if any_resync || failed_upgrade.is_some() || retired || demoted {
+        let mut progressed = any_progressed
+            || any_resync
+            || direct_reconciled
+            || failed_upgrade.is_some()
+            || retired
+            || demoted;
+        if any_resync || direct_reconciled || failed_upgrade.is_some() || retired || demoted {
             self.prune_entry_tracking();
             self.sync_marks(coordinator);
             self.sync_host_budget();
@@ -5991,6 +6096,7 @@ impl Inkling2StateStore {
             disk.engine.strip_disk_copies(&mut self.store);
             disk.preserve_entry_on_state_failure = None;
             disk.pending_relabel = None;
+            disk.pending_direct_publish = None;
             self.pending_disk_upgrades.clear();
             self.in_flight_disk_upgrade = None;
             self.recent_failed_upgrades.clear();
@@ -5999,6 +6105,10 @@ impl Inkling2StateStore {
             self.demote_ram_on_durable.clear();
             self.prune_entry_tracking();
             self.sync_marks(coordinator);
+        } else if let Some(disk) = self.disk.as_mut()
+            && disk.engine.pending.is_none()
+        {
+            disk.pending_direct_publish = None;
         }
         self.sync_host_budget();
         let cleanups_ok = self
@@ -6149,19 +6259,32 @@ pub(crate) struct Inkling2Restore {
 pub(crate) enum Inkling2RestorePhase {
     Reading(ChainPrefetch),
     Landed(ChainPrefetch),
+    /// Global KV chain is hot, but the anchor is disk-only while the single StateDisk staging
+    /// buffer is held by an in-flight SSD write. Stays parked in `WaitingForSsd` with a
+    /// `ReadWait` guard so unrelated active lanes never block inside `load_anchor`.
+    WaitingForStaging,
+    /// Staging buffer became free (or disk wait is no longer needed); ready for
+    /// `land_parked_restore_impl` to install the anchor or fall back cleanly.
+    StagingReady,
     Lost,
     Cold,
 }
 
 impl Inkling2Restore {
     pub(crate) fn lands(&self) -> bool {
-        !matches!(self.phase, Inkling2RestorePhase::Reading(_))
+        !matches!(
+            self.phase,
+            Inkling2RestorePhase::Reading(_) | Inkling2RestorePhase::WaitingForStaging
+        )
     }
 
     pub(crate) fn held_blocks(&self) -> u32 {
         match &self.phase {
             Inkling2RestorePhase::Reading(p) | Inkling2RestorePhase::Landed(p) => p.held_blocks(),
-            Inkling2RestorePhase::Lost | Inkling2RestorePhase::Cold => 0,
+            Inkling2RestorePhase::WaitingForStaging
+            | Inkling2RestorePhase::StagingReady
+            | Inkling2RestorePhase::Lost
+            | Inkling2RestorePhase::Cold => 0,
         }
     }
 
@@ -6173,6 +6296,21 @@ impl Inkling2Restore {
             parked_at: Instant::now(),
             read_wait: None,
             read_wait_since: None,
+        }
+    }
+
+    pub(crate) fn waiting_for_staging(
+        cache_salt: u64,
+        read_wait: Option<ReadWait>,
+        read_wait_since: f64,
+    ) -> Self {
+        Self {
+            phase: Inkling2RestorePhase::WaitingForStaging,
+            cache_salt,
+            retried: false,
+            parked_at: Instant::now(),
+            read_wait,
+            read_wait_since: Some(read_wait_since),
         }
     }
 }
@@ -14999,7 +15137,6 @@ mod tests {
             .expect("warning capture must publish directly to SSD");
         assert_eq!(gov.publications_refused(201), 0);
         assert_eq!(s.store.disk_counters().publication_refusals, 0);
-        assert_eq!(s.store.disk_counters().disk_state_publications, 1);
         assert_eq!(s.store.ram_len(), 0, "no multi-MiB RAM anchor allocated");
         assert!(s.entry(id_warn).ram().is_none());
         assert!(s.entry(id_warn).disk().is_some());
@@ -15020,12 +15157,17 @@ mod tests {
             .expect("Turn 2 must immediately find direct-to-SSD hit");
         assert_eq!((hit.id, hit.depth), (id_warn, 64));
 
-        // `load_anchor` awaits landing and decodes bit-exact SWA + ShortConv + DraftWindow!
+        // `load_anchor` awaits landing (polling offload) and decodes bit-exact SWA + ShortConv + DraftWindow!
         let (decoded, from_ssd) = s
             .store
             .load_anchor(&s.coord, id_warn)
             .expect("load_anchor must await in-flight write and decode cleanly");
         assert!(from_ssd);
+        assert_eq!(
+            s.store.disk_counters().disk_state_publications,
+            1,
+            "disk_state_publications must increment once the direct-to-SSD write lands"
+        );
         assert_eq!(&*decoded.swa_data, expected_swa.as_slice());
         assert_eq!(&*decoded.conv_data, &*expected_conv);
         let decoded_dw = decoded
@@ -15061,7 +15203,6 @@ mod tests {
             .expect("constrained capture")
             .expect("constrained capture must publish directly to SSD");
         assert_eq!(gov.publications_refused(201), 0);
-        assert_eq!(s.store.disk_counters().disk_state_publications, 2);
         assert!(s.entry(id_cons).ram().is_none());
         assert!(s.store.is_restorable(&s.coord, id_cons));
         assert_eq!(
@@ -15071,9 +15212,10 @@ mod tests {
             Some(id_cons)
         );
 
-        // 3. Flush KV chains to SSD, then verify partial hot (block 0 hot, block 1 cold on SSD)
-        //    is also restorable via `is_restorable`.
+        // 3. Flush KV chains + pending state write to SSD, verify `disk_state_publications == 2`,
+        //    then verify partial hot (block 0 hot, block 1 cold on SSD) is also restorable.
         assert!(s.flush(10));
+        assert_eq!(s.store.disk_counters().disk_state_publications, 2);
         let kv_keys_warn = s.disk().engine.kv_chain_keys(s.entry(id_warn));
         // Evict block 0 from SSD while keeping block 0 hot in GPU RAM and block 1 on SSD:
         s.manager().remove(&kv_keys_warn[0]);
@@ -15406,5 +15548,215 @@ mod tests {
         assert!(s.store.store.get(prev_cp).is_none());
         assert!(s.entry(id_64).ram().is_some());
         assert_eq!(hc.registered_pool_bytes(), peak_64);
+    }
+
+    /// Codex Round 1 Finding 3 regression: a direct-to-SSD queued replacement checkpoint must NOT
+    /// retire `prev_cp` or increment `disk_state_publications` before the writer thread confirms
+    /// the SSD write succeeded. If the SSD write fails (disk full / I/O error), `prev_cp` survives
+    /// intact and restorable, `seq_checkpoints[seq_id]` restores to `prev_cp`,
+    /// `disk_state_publications` stays `0`, and `offload_failures` + `publication_refusals`
+    /// increment. Once a subsequent direct-to-SSD write lands cleanly, `prev_cp` IS retired and
+    /// `disk_state_publications` becomes `1`.
+    #[test]
+    fn direct_to_ssd_failed_write_preserves_prev_cp_and_defers_publications() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
+            return;
+        }
+        use crate::cache_limit::CacheLimitCoordinator;
+        use crate::engine::governor::governor::{Governor, ModelRegistration};
+
+        const ACTIVE: u64 = 16 << 20;
+        const RESERVE: u64 = 32 << 20;
+        const SALT: u64 = 731;
+        let fx = StateDiskTestFixture::new("r1-f3-direct-ssd", b"r1-f3-direct-ssd-v1", Some(10.0));
+        let mut s = fx.open(64u64 << 20, Some(RESERVE));
+        let hc = Arc::new(CacheLimitCoordinator::new_for_test());
+        s.store.attach_host_budget_to(Arc::clone(&hc));
+
+        let toks_64: Vec<u32> = (6000u32..6064u32).collect();
+        let query_65: Vec<u32> = (6000u32..6065u32).collect();
+        s.coord.reset_scheduled_request(1).unwrap();
+        s.coord.record_tokens_all(1, &toks_64).unwrap();
+
+        let io = SwitchableGovernorIo::new(Arc::clone(&hc), ACTIVE, 0, Pressure::Normal, false);
+        let gov = Governor::new(
+            Arc::clone(&io) as Arc<dyn crate::engine::governor::governor::GovernorIo>
+        );
+        let _reg = gov
+            .register_model(ModelRegistration {
+                model_id: 214,
+                hard_budget: 512 << 20,
+                untracked: 0,
+                page_bytes: 1 << 20,
+            })
+            .unwrap();
+
+        // 1. Capture `prev_cp` (32 tokens, Checkpoint) in RAM under Normal pressure.
+        let prev_cp = s
+            .store
+            .capture_boundary_with_window_and_options(
+                &mut s.coord,
+                &fx.conv,
+                1,
+                &toks_64,
+                32,
+                SALT,
+                StateClass::Checkpoint,
+                None,
+                Some((&gov, 214)),
+                CaptureOptions {
+                    keep_prev_checkpoint: false,
+                    ..CaptureOptions::default()
+                },
+            )
+            .expect("prev_cp capture")
+            .expect("prev_cp id");
+        assert_eq!(s.store.seq_checkpoints.get(&1), Some(&prev_cp));
+        assert_eq!(s.store.disk_counters().checkpoints_published, 1);
+        assert_eq!(s.store.disk_counters().disk_state_publications, 0);
+
+        // 2. Flip to `Pressure::Warning`, pause the writer, and enqueue a replacement direct-to-SSD
+        //    checkpoint at 64 tokens (`keep_prev_checkpoint: false`).
+        io.set_pressure(Pressure::Warning);
+        let pause = s.manager().pause_writer_for_test().expect("pause writer");
+        let id_fail = s
+            .store
+            .capture_boundary_with_window_and_options(
+                &mut s.coord,
+                &fx.conv,
+                1,
+                &toks_64,
+                64,
+                SALT,
+                StateClass::Checkpoint,
+                None,
+                Some((&gov, 214)),
+                CaptureOptions {
+                    keep_prev_checkpoint: false,
+                    ..CaptureOptions::default()
+                },
+            )
+            .expect("queued direct-to-SSD capture")
+            .expect("id_fail");
+        assert_ne!(id_fail, prev_cp);
+        assert!(s.disk().writing());
+        assert!(!s.disk().staging_free());
+        // While write is still in flight: `prev_cp` MUST stay alive and publication counters MUST
+        // NOT have incremented yet.
+        assert!(
+            s.store.store.get(prev_cp).is_some(),
+            "prev_cp must NOT be retired before direct-to-SSD replacement lands"
+        );
+        assert_eq!(
+            s.store.disk_counters().disk_state_publications,
+            0,
+            "disk_state_publications must NOT increment before SSD write lands"
+        );
+        assert_eq!(
+            s.store.disk_counters().checkpoints_published,
+            1,
+            "checkpoints_published must NOT increment before SSD write lands"
+        );
+
+        // 3. Starve writer disk space so the queued direct-to-SSD write fails, unpause, and poll.
+        s.set_writer_space(1 << 20, RESERVE, None);
+        drop(pause);
+        s.await_writing("failed direct-to-SSD write must complete and fail");
+        s.clear_space_override(true);
+
+        // Failed replacement must be removed, `prev_cp` must survive intact and restorable,
+        // `seq_checkpoints[1]` must restore to `prev_cp`, `disk_state_publications` stays 0, and
+        // `offload_failures` + `publication_refusals` increment.
+        assert!(
+            s.store.store.get(id_fail).is_none(),
+            "failed disk-only entry must be removed"
+        );
+        assert!(
+            s.store.store.get(prev_cp).is_some(),
+            "prev_cp must survive intact when direct-to-SSD replacement write fails"
+        );
+        assert_eq!(
+            s.store.seq_checkpoints.get(&1),
+            Some(&prev_cp),
+            "seq_checkpoints[1] must restore to prev_cp after replacement write fails"
+        );
+        assert_eq!(
+            s.store
+                .lookup_deepest_restorable(&s.coord, &query_65, SALT)
+                .map(|h| (h.id, h.depth)),
+            Some((prev_cp, 32)),
+            "prev_cp must remain restorable after replacement write fails"
+        );
+        assert!(
+            s.store.load_anchor(&s.coord, prev_cp).is_some(),
+            "prev_cp anchor must still load cleanly"
+        );
+        assert_eq!(
+            s.store.disk_counters().disk_state_publications,
+            0,
+            "failed direct-to-SSD write must leave disk_state_publications at 0"
+        );
+        assert_eq!(
+            s.store.disk_counters().checkpoints_published,
+            1,
+            "failed direct-to-SSD write must not increment checkpoints_published"
+        );
+        assert!(
+            s.store.disk_counters().offload_failures >= 1,
+            "failed direct-to-SSD write must increment offload_failures"
+        );
+        assert!(
+            s.store.disk_counters().publication_refusals >= 1,
+            "failed direct-to-SSD write must increment publication_refusals"
+        );
+
+        // 4. Now allow the writer to succeed and capture the 64-token replacement checkpoint again.
+        //    Once it lands cleanly, `prev_cp` IS retired and `disk_state_publications` becomes 1.
+        let id_ok = s
+            .store
+            .capture_boundary_with_window_and_options(
+                &mut s.coord,
+                &fx.conv,
+                1,
+                &toks_64,
+                64,
+                SALT,
+                StateClass::Checkpoint,
+                None,
+                Some((&gov, 214)),
+                CaptureOptions {
+                    keep_prev_checkpoint: false,
+                    ..CaptureOptions::default()
+                },
+            )
+            .expect("succeeding direct-to-SSD capture")
+            .expect("id_ok");
+        s.await_writing("direct-to-SSD replacement write must land");
+        assert!(
+            s.store.store.get(prev_cp).is_none(),
+            "prev_cp must be retired once replacement direct-to-SSD write lands"
+        );
+        assert!(
+            s.entry(id_ok).disk().is_some_and(|c| c.landed),
+            "id_ok must be landed on SSD"
+        );
+        assert_eq!(s.store.seq_checkpoints.get(&1), Some(&id_ok));
+        assert_eq!(
+            s.store.disk_counters().disk_state_publications,
+            1,
+            "disk_state_publications must become 1 after confirmed landing"
+        );
+        assert_eq!(
+            s.store.disk_counters().checkpoints_published,
+            2,
+            "checkpoints_published must become 2 after confirmed landing"
+        );
+        assert_eq!(
+            s.store
+                .lookup_deepest_restorable(&s.coord, &query_65, SALT)
+                .map(|h| (h.id, h.depth)),
+            Some((id_ok, 64))
+        );
+        assert!(s.close());
     }
 }
