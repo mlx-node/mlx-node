@@ -49,6 +49,7 @@ await host.close();
 | POST        | `/v1/messages/count_tokens`                   | Count the tokens of a Messages request                                                       |
 | GET         | `/v1/models`                                  | List the models the server found                                                             |
 | POST        | `/v1/models/unload`                           | Unload the chat models in memory                                                             |
+| POST        | `/v1/models/preload`                          | Load a chat model, only when nothing else uses the engine                                    |
 | POST        | `/v1/memory/release`                          | Free model weights now                                                                       |
 | POST        | `/v1/rerank`                                  | Rank documents for a query                                                                   |
 | POST        | `/v1/audio/transcriptions`                    | Speech to text from a WAV upload                                                             |
@@ -92,7 +93,7 @@ Some work still runs one turn at a time: turns with images or audio on some mode
 | `--idle-release`                        | `10m`                            | Free weights after this long without a request                                                                                                                                                                                                                   |
 | `--persist-cache`, `--no-persist-cache` | on                               | Keep chat state on disk so a restart does not read the whole history again. It covers every family that has a disk cache: the KV cache of Qwen3, Gemma 4, Muse-Glimmer and LFM2, and the state cache of Qwen3.5-family models, Qwen3.8-Flash-Next and Hy4-flash  |
 | `--max-cache-disk`                      | auto                             | Disk limit for the state cache of Qwen3.5-family models, Qwen3.8-Flash-Next and Hy4-flash. Auto is a quarter of the free space beyond a 10 GB floor, at most 32 GB. `0` turns that cache off                                                                     |
-| `--cache-dir`                           | `~/.mlx-node/cache/prefix-cache` | Where that state cache lives                                                                                                                                                                                                                                     |
+| `--cache-dir`                           | `~/.cache/mlx-node/prefix-cache` | Where that state cache lives                                                                                                                                                                                                                                     |
 
 ## Claude Code
 

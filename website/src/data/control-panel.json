@@ -18002,68 +18002,10 @@
   "catalog": {
     "items": [
       {
-        "label": "Qwen3.8-27B",
-        "description": "Best tool use — recommended default",
+        "label": "Inkling-2-Mini",
+        "description": "Looped MoE with vision and DFlash2 draft, 1M context — recommended default",
         "category": "chat",
         "isDefault": true,
-        "builds": [
-          {
-            "id": "UD-Q4_K_XL",
-            "hfRepo": "unsloth/Qwen3.8-27B-GGUF",
-            "sizeGb": 18.6,
-            "source": "Unsloth GGUF",
-            "included": "Vision included",
-            "assetsRepo": "Qwen/Qwen3.8-27B",
-            "slug": "qwen3.8-27b-gguf",
-            "installed": true,
-            "present": true,
-            "heldBy": null,
-            "blockedByForeignDir": false,
-            "blocker": null,
-            "localRevision": null,
-            "localAssetsRepo": null,
-            "localAssetsRevision": null,
-            "located": null,
-            "listed": true
-          },
-          {
-            "id": "UD-Q4_K_M",
-            "hfRepo": "unsloth/Qwen3.8-27B-GGUF",
-            "sizeGb": 17.5,
-            "source": "Unsloth GGUF",
-            "note": "1.1 GB smaller",
-            "included": "Vision included",
-            "assetsRepo": "Qwen/Qwen3.8-27B",
-            "slug": "qwen3.8-27b-gguf-ud-q4_k_m",
-            "installed": false,
-            "present": false,
-            "heldBy": null,
-            "blockedByForeignDir": false,
-            "blocker": null,
-            "localRevision": null,
-            "localAssetsRepo": null,
-            "localAssetsRevision": null,
-            "located": null,
-            "listed": false
-          }
-        ],
-        "draft": {
-          "label": "DFlash2",
-          "hfRepo": "z-lab/Qwen3.8-27B-DFlash2",
-          "sizeGb": 3.85,
-          "autoInstall": true,
-          "slug": "qwen3.8-27b-dflash2",
-          "present": true,
-          "installed": true,
-          "blockedByForeignDir": false,
-          "blocker": null,
-          "localRevision": null
-        }
-      },
-      {
-        "label": "Inkling-2-Mini",
-        "description": "Looped MoE with vision and DFlash2 draft, 1M context",
-        "category": "chat",
         "builds": [
           {
             "id": "UD-Q4_K_XL",
@@ -18130,6 +18072,64 @@
           "sizeGb": 1,
           "autoInstall": true,
           "slug": "inkling-2-mini-dflash2",
+          "present": true,
+          "installed": true,
+          "blockedByForeignDir": false,
+          "blocker": null,
+          "localRevision": null
+        }
+      },
+      {
+        "label": "Qwen3.8-27B",
+        "description": "Dense 27B with vision and DFlash2 draft",
+        "category": "chat",
+        "builds": [
+          {
+            "id": "UD-Q4_K_XL",
+            "hfRepo": "unsloth/Qwen3.8-27B-GGUF",
+            "sizeGb": 18.6,
+            "source": "Unsloth GGUF",
+            "included": "Vision included",
+            "assetsRepo": "Qwen/Qwen3.8-27B",
+            "slug": "qwen3.8-27b-gguf",
+            "installed": true,
+            "present": true,
+            "heldBy": null,
+            "blockedByForeignDir": false,
+            "blocker": null,
+            "localRevision": null,
+            "localAssetsRepo": null,
+            "localAssetsRevision": null,
+            "located": null,
+            "listed": true
+          },
+          {
+            "id": "UD-Q4_K_M",
+            "hfRepo": "unsloth/Qwen3.8-27B-GGUF",
+            "sizeGb": 17.5,
+            "source": "Unsloth GGUF",
+            "note": "1.1 GB smaller",
+            "included": "Vision included",
+            "assetsRepo": "Qwen/Qwen3.8-27B",
+            "slug": "qwen3.8-27b-gguf-ud-q4_k_m",
+            "installed": false,
+            "present": false,
+            "heldBy": null,
+            "blockedByForeignDir": false,
+            "blocker": null,
+            "localRevision": null,
+            "localAssetsRepo": null,
+            "localAssetsRevision": null,
+            "located": null,
+            "listed": false
+          }
+        ],
+        "draft": {
+          "label": "DFlash2",
+          "hfRepo": "z-lab/Qwen3.8-27B-DFlash2",
+          "sizeGb": 3.85,
+          "autoInstall": true,
+          "slug": "qwen3.8-27b-dflash2",
           "present": true,
           "installed": true,
           "blockedByForeignDir": false,

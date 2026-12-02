@@ -2549,6 +2549,14 @@ pub(crate) fn prefix_coalesce_min_tokens_value() -> u32 {
     INKLING2_PREFIX_COALESCE_MIN_TOKENS
 }
 
+/// The state store (with its SSD tier and the states it took back) and
+/// Group 0's cold context, set aside while a load's warm-up runs behind an
+/// empty store: a warm-up cache reset clears none of them.
+struct HeldInkling2Tier {
+    store: super::state_disk::Inkling2StateStore,
+    cold: Option<crate::transformer::paged_kv_cache_adapter::ColdTierContext>,
+}
+
 impl HybridSchedulerBackend for Inkling2Inner {
     type FamilyCommand = Inkling2FamilyCommand;
     type RestoreTicket = Inkling2Restore;
@@ -2761,6 +2769,144 @@ impl HybridSchedulerBackend for Inkling2Inner {
             }
         }
         progressed
+    }
+
+    fn hold_state_tier(&mut self) -> Option<crate::disk_tier::state_disk::HeldTier> {
+        let recency = Arc::clone(&self.cache_recency);
+        let rt = self.paged.as_mut()?;
+        rt.state_store.disk.as_ref()?;
+        let mut stand_in =
+            super::state_disk::Inkling2StateStore::new(rt.coordinator.block_size(), recency);
+        if let Some(geometry) = rt.state_store.geometry.clone() {
+            stand_in.set_geometry(geometry);
+        }
+        stand_in.set_ram_cap(rt.state_store.ram_cap);
+        let store = std::mem::replace(&mut rt.state_store, stand_in);
+        let cold = rt.coordinator.take_full_cold_tier();
+        rt.state_store.sync_marks(&rt.coordinator);
+        Some(crate::disk_tier::state_disk::HeldTier::new(
+            HeldInkling2Tier { store, cold },
+        ))
+    }
+
+    fn release_state_tier(&mut self, held: crate::disk_tier::state_disk::HeldTier) {
+        let (Some(HeldInkling2Tier { store, cold }), Some(rt)) =
+            (held.downcast::<HeldInkling2Tier>(), self.paged.as_mut())
+        else {
+            return;
+        };
+        rt.state_store = store;
+        if let Some(cold) = cold {
+            rt.coordinator.set_full_cold_tier(cold);
+        }
+        rt.state_store.sync_marks(&rt.coordinator);
+    }
+
+    fn set_pool_growth_hold(&mut self, hold: bool) {
+        let Some(rt) = self.paged.as_mut() else {
+            return;
+        };
+        for gid in 0..rt.coordinator.groups().len() {
+            if let Ok(adapter) = rt.coordinator.adapter_mut(gid) {
+                adapter.set_growth_hold(hold);
+            }
+        }
+    }
+
+    /// A stored state's draft context window on a throwaway window: the
+    /// ring store and snapshot a capture runs, the restore's copy back and
+    /// the restored rows' load. The lane's own state is not touched.
+    fn warm_state_restore(&mut self, _seq_id: SeqId) -> Result<bool> {
+        let Some(draft) = self.dflash2.as_ref() else {
+            return Ok(false);
+        };
+        let width = draft.config.context_width();
+        let slots = draft.config.sliding_window as u32;
+        if width == 0 || slots == 0 || self.paged.is_none() {
+            return Ok(false);
+        }
+        let mut window =
+            crate::models::qwen3_5::draft_context::DraftContextWindow::new(width, slots)?;
+        let rows = MxArray::zeros(
+            &[1, i64::from(slots), i64::from(width)],
+            Some(crate::array::DType::BFloat16),
+        )?;
+        window.store_rows(&rows, 0)?;
+        let snapshot = window.detach_snapshot()?;
+        let packed = super::state_disk::PackedDraftWindow::from_window(&snapshot)?;
+        let mut restored =
+            crate::models::qwen3_5::draft_context::DraftContextWindow::new(width, slots)?;
+        if !packed.load_into(&mut restored)? {
+            return Err(Error::from_reason(
+                "Inkling2 load warm-up: the draft window did not restore",
+            ));
+        }
+        restored.load_rows(0, slots)?.eval();
+        window.host_bytes()?;
+        Ok(true)
+    }
+
+    fn warmup_classes_draft(&self) -> bool {
+        self.supports_scheduled_speculation()
+    }
+
+    fn warmup_state_rows(&self) -> Vec<(&'static str, Vec<u64>)> {
+        let Some(rt) = self.paged.as_ref() else {
+            return Vec::new();
+        };
+        let sliding = rt
+            .coordinator
+            .sliding_adapter()
+            .and_then(|adapter| adapter.block_telemetry().ok());
+        vec![
+            (
+                "sliding pool",
+                sliding.as_ref().map_or_else(Vec::new, |blocks| {
+                    vec![
+                        u64::from(blocks.total_blocks),
+                        u64::from(blocks.allocated_blocks),
+                        u64::from(blocks.evictable_blocks),
+                        u64::from(blocks.reclaimable_blocks),
+                    ]
+                }),
+            ),
+            ("state store", rt.state_store.warmup_reads()),
+            ("state tier", rt.state_store.tier_warmup_reads()),
+            (
+                "draft lanes",
+                vec![
+                    u64::from(self.scheduled_dspark.lane_batch.is_some()),
+                    u64::from(self.scheduled_dspark.lane_decode_limit.is_some()),
+                ],
+            ),
+        ]
+    }
+
+    fn per_sequence_entries(&self) -> usize {
+        let Some(rt) = self.paged.as_ref() else {
+            return self.prefill_runs.len() + self.dspark_turn_contexts.len();
+        };
+        let adapters = rt.coordinator.full_adapter().per_sequence_entries()
+            + rt.coordinator
+                .sliding_adapter()
+                .map_or(0, PagedKVCacheAdapter::per_sequence_entries);
+        adapters
+            + rt.conv_states.len()
+            + rt.prev_conv_snapshots.len()
+            + rt.block_boundary_conv.len()
+            + rt.draft_windows.len()
+            + rt.block_boundary_draft_window.len()
+            + rt.restored_draft_windows.len()
+            + rt.seq_reuse_cache.len()
+            + rt.seq_cache_salt.len()
+            + rt.active_scheduled_seqs.len()
+            + rt.seq_image_lineage.len()
+            + rt.seq_extra_capture_boundaries.len()
+            + rt.dspark_ar_fallback_seqs.len()
+            + rt.state_store.per_sequence_entries()
+            + self.prefill_runs.len()
+            + self.dspark_turn_contexts.len()
+            + self.scheduled_dspark.peer_tapes.len()
     }
 
     fn victim_units(&self, query: &VictimQuery, kept: &[u32]) -> UnitRuns {

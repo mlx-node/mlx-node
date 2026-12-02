@@ -171,6 +171,7 @@ async fn load_with_source_dir(
 pub(crate) async fn load_model_with_options(
     model_path: &str,
     options: Inkling2LoadOptions,
+    progress: Arc<crate::engine::load_progress::LoadProgressCell>,
 ) -> Result<Inkling2Model> {
     let explicit_draft_path = options.draft_model_path.clone();
     let auto_draft_path = options.auto_draft_model_path.clone();
@@ -216,6 +217,7 @@ pub(crate) async fn load_model_with_options(
         dspark_active: bool,
         context_limits: Inkling2ContextLimits,
         state_tier: TierHandle,
+        warmup: Option<crate::engine::warmup::WarmupReport>,
         weight_guard: cache_limit::CacheLimitGuard,
         pool_guards: Vec<cache_limit::PoolCacheLimitGuard>,
     }
@@ -532,7 +534,7 @@ pub(crate) async fn load_model_with_options(
 
             let weight_bytes = inner.weight_bytes();
             let weight_guard = cache_limit::coordinator().register(weight_bytes);
-            let meta = InitMeta {
+            let mut meta = InitMeta {
                 model_id: inner.model_id,
                 config: inner.config.clone(),
                 vision_config: inner.vision_encoder.as_ref().map(|v| v.config.clone()),
@@ -543,10 +545,13 @@ pub(crate) async fn load_model_with_options(
                 dspark_active: inner.has_mtp_weights(),
                 context_limits,
                 state_tier,
+                warmup: None,
                 weight_guard,
                 pool_guards,
             };
-            let scheduler_state = Inkling2SchedulerState::new(inner)?;
+            let (scheduler_state, warmup) =
+                crate::engine::warmup::serving_scheduler(inner, &progress, true)?;
+            meta.warmup = warmup;
             Ok((scheduler_state, meta))
         },
         |state, receiver| state.drive(receiver),
@@ -568,6 +573,7 @@ pub(crate) async fn load_model_with_options(
         context_limits: meta.context_limits,
         model_assets_path: asset_dir_str,
         state_tier: meta.state_tier,
+        warmup: meta.warmup,
         cache_limit_guards: Mutex::new(Some((meta.weight_guard, meta.pool_guards))),
     })
 }

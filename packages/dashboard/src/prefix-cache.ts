@@ -158,7 +158,7 @@ export function canProbeLocks(): boolean {
 
 /** `cache_root` of disk_tier.rs with no `--cache-dir`. */
 export function defaultPrefixCacheRoot(): string {
-  return join(homedir(), '.mlx-node', 'cache', 'prefix-cache');
+  return join(homedir(), '.cache', 'mlx-node', 'prefix-cache');
 }
 
 /** `namespace_name` of disk_tier.rs: 32 lowercase hex digits. */

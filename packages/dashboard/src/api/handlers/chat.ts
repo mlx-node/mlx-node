@@ -9,6 +9,7 @@ import { workIds } from '../../chat/index-file.js';
 import { guarded } from '../../chat/route-errors.js';
 import {
   agentActionInput,
+  preloadInput,
   agentWatchInput,
   agentWatchQuery,
   attachFolderQuery,
@@ -524,6 +525,10 @@ export function handleChatEngineUnload(ctx: MainApiContext, req: ApiRequest): Pr
     noBody(req.body);
     return service(ctx).unloadModels();
   });
+}
+
+export function handleChatEnginePreload(ctx: MainApiContext, req: ApiRequest): Promise<unknown> {
+  return guarded('chat', () => service(ctx).preload(preloadInput(requireBody(req))));
 }
 
 export function handleChatAgent(ctx: MainApiContext, req: ApiRequest): Promise<unknown> {

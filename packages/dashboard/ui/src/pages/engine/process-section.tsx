@@ -21,10 +21,22 @@ const BADGE: Record<EngineStatus, { tone: 'success' | 'info' | 'warning' | 'dang
   stopped: { tone: 'neutral', text: 'Stopped' },
 };
 
-export function StatusBadge({ status }: { status: EngineStatus | undefined }): ReactElement {
-  if (status === undefined) return <Placeholder width={72} height={20} radius="pill" inline />;
-  const badge = BADGE[status];
-  const active = status === 'loading' || status === 'starting' || status === 'restarting';
+/** `change`: the app engine is starting or stopping from the Engine page's button; it wins over `status`. */
+export function StatusBadge({
+  status,
+  change,
+}: {
+  status: EngineStatus | undefined;
+  change?: 'starting' | 'stopping';
+}): ReactElement {
+  if (status === undefined && change === undefined) return <Placeholder width={72} height={20} radius="pill" inline />;
+  const badge =
+    change === 'stopping'
+      ? { tone: 'info' as const, text: 'Stopping' }
+      : change === 'starting'
+        ? BADGE.starting
+        : BADGE[status ?? 'stopped'];
+  const active = change !== undefined || status === 'loading' || status === 'starting' || status === 'restarting';
   return (
     <Badge tone={badge.tone} dot size="sm">
       <LiveLabel active={active}>{badge.text}</LiveLabel>
@@ -84,7 +96,7 @@ export function StatusAlert({
         supervisor !== null && supervisor.nativeErrorCount === 1 && !supervisor.nativeErrorsCapped ? 'error' : 'errors';
       return (
         <Alert tone="danger" title="Output not trustworthy">
-          {`The process reported ${errors} native ${plural}, last in ${supervisor?.lastNativeErrorContext ?? 'unknown'} at ${formatClock(supervisor?.lastNativeErrorAt ?? null)}. Restart it from the menu bar.`}
+          {`The process reported ${errors} native ${plural}, last in ${supervisor?.lastNativeErrorContext ?? 'unknown'} at ${formatClock(supervisor?.lastNativeErrorAt ?? null)}. Stop the engine and start it again.`}
         </Alert>
       );
     }
@@ -142,7 +154,7 @@ export function SupervisorPanel({ supervisor }: { supervisor: SupervisorLive }):
             { key: 'updated', label: 'Updated', value: formatRelativeTime(supervisor.writtenAt) },
           ]}
         />
-        <p className="text-caption text-secondary">Start, stop and restart are in the menu bar.</p>
+        <p className="text-caption text-secondary">Start and stop it with the button at the top of this page.</p>
       </div>
     </Panel>
   );

@@ -402,7 +402,7 @@ state's publication on, the state 10 s after it as one fixed-size state
 record through the tier's one staging buffer, the turn running or not. With the paged cache's
 disk switch on (every host by default: `mlx serve`, `mlx agent` and the
 desktop engine) a GGUF load keeps that tier persistent, a locked directory
-under `~/.mlx-node/cache/prefix-cache`, and a restarted engine restores the
+under `~/.cache/mlx-node/prefix-cache`, and a restarted engine restores the
 deepest state of a prompt whose chain is whole (see paged-cache.md,
 "qwen4_exp (Flash Next) on disk"). The switch off, a non-GGUF load or a
 second process on the same checkpoint keep a temporary cache that takes

@@ -754,7 +754,7 @@ fn the_switch_decides_the_tier() {
 /// load with no option of its own a persistent tier that opens, never a
 /// silent temporary one: its namespace under the cache root, nothing in the
 /// temporary root. The cache root stands in for
-/// `~/.mlx-node/cache/prefix-cache`, which a test build never reads.
+/// `~/.cache/mlx-node/prefix-cache`, which a test build never reads.
 /// Mutation: the plan does not read the switch's environment value → red.
 #[test]
 fn a_host_load_keeps_its_states_on_disk() {

@@ -107,6 +107,10 @@ export function electronBrokerDeps(options: ControlPanelChildOptions): BrokerDep
       return null;
     },
 
+    engine(): void {
+      // Replaced by the caller with the supervisor's start / stop.
+    },
+
     now: () => Date.now(),
 
     delay(fn: () => void, ms: number): () => void {

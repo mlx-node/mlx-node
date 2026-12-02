@@ -35,6 +35,8 @@ export function EngineView() {
   const locals = useJson<ModelsResponse>('/models');
   const process = pickProcess(live, null);
   const procKey = process === null ? null : procKeyOf(process);
+  // The site starts and stops no engine.
+  const change = undefined;
   const rangeControl = (
     <SegmentedControl label="History range" options={ENGINE_RANGE_OPTIONS} value="1h" onValueChange={noop} />
   );
@@ -44,7 +46,7 @@ export function EngineView() {
       <PageHeader
         title="Engine"
         description="The inference process, live."
-        meta={<StatusBadge status={live?.status} />}
+        meta={<StatusBadge status={live?.status} change={change} />}
       />
       <StatusAlert live={live} process={process} />
       <NowTicker live={live} process={process} history={history} />

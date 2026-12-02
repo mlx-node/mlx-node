@@ -1295,7 +1295,7 @@ export const CHAT = {
     'inference-stopped': [
       'Engine stopped',
       'The inference engine is not running.',
-      'Start it from the menu bar.',
+      'Start it on the Engine page.',
       'Open Engine',
     ],
     'inference-starting': 'Starting the engine… Your message will wait.',

@@ -131,7 +131,13 @@ const CLAIRIC_FLASH = build({
 });
 
 function qwen(builds: [CatalogBuildItem, CatalogBuildItem], draft = DRAFT): CatalogItem {
-  return { label: 'Qwen3.8-27B', description: 'Best tool use — recommended default', isDefault: true, builds, draft };
+  return {
+    label: 'Qwen3.8-27B',
+    description: 'Dense 27B with vision and DFlash2 draft',
+    isDefault: true,
+    builds,
+    draft,
+  };
 }
 function inkling(builds: [CatalogBuildItem, CatalogBuildItem, CatalogBuildItem]): CatalogItem {
   return { label: 'Inkling-2-Mini', description: 'Looped MoE with vision and DSpark drafts, 1M context', builds };

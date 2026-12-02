@@ -56,7 +56,7 @@ export interface ApiPaths {
   runtimeDir: string;
   /** Cold-tier root; `undefined` lets `cache.ts` resolve the running-tier default. */
   cacheRoot: string | undefined;
-  /** Model caches root; `undefined` = `~/.mlx-node/cache/prefix-cache`. */
+  /** Model caches root; `undefined` = `~/.cache/mlx-node/prefix-cache`. */
   prefixCacheRoot: string | undefined;
 }
 
@@ -77,6 +77,9 @@ export interface WorkerApiContext extends ApiPaths {
   scratchFolders: string;
 }
 
+/** What the Engine page asks of the app's inference engine. */
+export type EngineAction = 'start' | 'stop';
+
 /** The transport thread's context: it alone holds the download manager and the live watcher. */
 export interface MainApiContext extends ApiPaths {
   downloads: DownloadManager;
@@ -92,6 +95,8 @@ export interface MainApiContext extends ApiPaths {
   github?: GithubService;
   /** Host GPU capability probe (cached per runtime; absent in bare unit-test stubs). */
   hostGpu?: () => Promise<CatalogGpuInfo | undefined>;
+  /** Starts or stops the desktop app's engine. Absent outside the desktop app: the engine routes then answer 503. */
+  engineControl?: (action: EngineAction) => void;
 }
 
 /**

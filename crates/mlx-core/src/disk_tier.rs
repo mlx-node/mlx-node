@@ -148,23 +148,11 @@ impl DiskTierOptions {
             return self.cache_dir.clone();
         }
         self.cache_dir.clone().or_else(|| {
-            #[cfg(windows)]
-            let home = resolve_home_dir(std::env::var_os("HOME"), std::env::var_os("USERPROFILE"));
-            #[cfg(not(windows))]
-            let home = std::env::var_os("HOME").map(PathBuf::from);
-            home.map(|home| home.join(".mlx-node").join("cache").join("prefix-cache"))
+            mlx_paged_attn::default_cache_root()
+                .ok()
+                .map(|root| root.join("prefix-cache"))
         })
     }
-}
-
-#[cfg(windows)]
-fn resolve_home_dir(
-    home: Option<std::ffi::OsString>,
-    userprofile: Option<std::ffi::OsString>,
-) -> Option<PathBuf> {
-    home.filter(|value| !value.is_empty())
-        .or_else(|| userprofile.filter(|value| !value.is_empty()))
-        .map(PathBuf::from)
 }
 
 /// Splash `diskFloorBytes`.
@@ -1933,7 +1921,6 @@ mod mode_tests {
 
 #[cfg(all(test, windows))]
 mod windows_tests {
-    use std::ffi::OsString;
     use std::sync::mpsc;
 
     use mlx_paged_attn::{
@@ -2051,26 +2038,6 @@ mod windows_tests {
             );
             std::thread::sleep(Duration::from_millis(5));
         }
-    }
-
-    #[test]
-    fn windows_resolve_home_dir_falls_back_to_userprofile() {
-        assert_eq!(
-            resolve_home_dir(
-                Some(OsString::from(r"C:\home\bob")),
-                Some(OsString::from(r"C:\Users\bob")),
-            ),
-            Some(PathBuf::from(r"C:\home\bob"))
-        );
-        assert_eq!(
-            resolve_home_dir(None, Some(OsString::from(r"C:\Users\bob"))),
-            Some(PathBuf::from(r"C:\Users\bob"))
-        );
-        assert_eq!(
-            resolve_home_dir(Some(OsString::new()), Some(OsString::from(r"C:\Users\bob")),),
-            Some(PathBuf::from(r"C:\Users\bob"))
-        );
-        assert_eq!(resolve_home_dir(None, None), None);
     }
 
     #[test]

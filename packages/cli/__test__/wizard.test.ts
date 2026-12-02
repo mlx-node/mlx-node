@@ -243,7 +243,7 @@ describe('runFirstRunWizard', () => {
         gpu,
       });
       expect(slug, platform).toBe('hy4-flash-gguf-spark-4bit');
-      expect(seenChoices, platform).toEqual(['Qwen3.8-27B', 'Inkling-2-Mini', 'Qwen3.8-Flash-Next', 'Hy4-flash']);
+      expect(seenChoices, platform).toEqual(['Inkling-2-Mini', 'Qwen3.8-27B', 'Qwen3.8-Flash-Next', 'Hy4-flash']);
       expect(seenBuilds, platform).toEqual(['SPARK-4Bit', 'SPARK-4Bit-Fast']);
       expect(downloads, platform).toEqual([
         [
@@ -310,7 +310,7 @@ describe('runFirstRunWizard', () => {
           platform,
           gpu,
         });
-        expect(seenChoices, `${platform} ${label}`).toEqual(['Qwen3.8-27B', 'Inkling-2-Mini', 'Qwen3.8-Flash-Next']);
+        expect(seenChoices, `${platform} ${label}`).toEqual(['Inkling-2-Mini', 'Qwen3.8-27B', 'Qwen3.8-Flash-Next']);
 
         const err = await runFirstRunWizard({
           io: { select: vi.fn(), isTTY: false, log: () => {} },

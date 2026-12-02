@@ -110,7 +110,7 @@ Options:
                       the cache dir; the oldest idle model's states go first.
   --cache-dir <dir>   Where the persistent SSD state tiers keep their files,
                       one folder per model (default:
-                      ~/.mlx-node/cache/prefix-cache). Needs the cache on.
+                      ~/.cache/mlx-node/prefix-cache). Needs the cache on.
   --persist-whole-prompt  With the disk cache on, let one turn of Qwen3, Gemma4,
                       Muse-Glimmer and LFM2 write the whole prompt to the
                       cold tier: up to ${WHOLE_PROMPT_CAPTURE_BLOCKS} blocks within ${WHOLE_PROMPT_CAPTURE_BUDGET_MS} ms,

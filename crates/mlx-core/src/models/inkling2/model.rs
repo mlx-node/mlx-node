@@ -1040,6 +1040,8 @@ pub struct Inkling2Model {
     pub(crate) context_limits: Inkling2ContextLimits,
     pub(crate) model_assets_path: String,
     pub(crate) state_tier: TierHandle,
+    /// What the load's warm-up did; `None` for a load with no paged pool.
+    pub(crate) warmup: Option<crate::engine::warmup::WarmupReport>,
     pub(crate) cache_limit_guards: Mutex<Option<(CacheLimitGuard, Vec<PoolCacheLimitGuard>)>>,
 }
 
@@ -1049,7 +1051,20 @@ impl Inkling2Model {
     /// onto its dedicated continuous-batching scheduler thread.
     #[napi]
     pub async fn load(path: String, options: Option<Inkling2LoadOptions>) -> Result<Inkling2Model> {
-        super::persistence::load_model_with_options(&path, options.unwrap_or_default()).await
+        let progress = crate::engine::load_progress::begin(&path);
+        super::persistence::load_model_with_options(
+            &path,
+            options.unwrap_or_default(),
+            progress.cell(),
+        )
+        .await
+    }
+
+    /// What the load's warm-up did; `null` for a load with no paged pool,
+    /// which runs none.
+    #[napi(getter)]
+    pub fn warmup(&self) -> Option<crate::engine::warmup::WarmupReport> {
+        self.warmup.clone()
     }
 
     /// Directory containing tokenizer/config assets for this loaded model.

@@ -70,3 +70,53 @@ export async function handleUnloadModels(
   res.writeHead(200, { 'Content-Type': 'application/json' });
   res.end(stringifyStrictJson({ unloaded }));
 }
+
+/** Backs `POST /v1/models/preload`. */
+export interface ModelPreloader {
+  /** Whether `name` is a discovered chat model this host can load. */
+  serves(name: string): boolean;
+  /**
+   * Loads `name` only when the engine is untouched, decided inside the swap controller's serialized section;
+   * whether it loaded. Called in the writer slot.
+   */
+  load(name: string): Promise<boolean>;
+}
+
+/**
+ * POST /v1/models/preload `{model}`: loads a discovered chat model before any request needs it, only on an untouched
+ * engine (no model in memory, no load, no request). Answers `{preloaded: false}` at once, with nothing changed, when
+ * anything else uses the engine or asked for a model first; never waits for another request.
+ */
+export async function handlePreloadModel(
+  res: ServerResponse,
+  body: unknown,
+  preloader: ModelPreloader,
+  registry: ModelRegistry,
+  coordinator: ModelWorkCoordinator,
+  idleSweeper: IdleSweeper | null | undefined,
+): Promise<void> {
+  const model = typeof body === 'object' && body !== null ? (body as { model?: unknown }).model : undefined;
+  if (typeof model !== 'string' || model === '') {
+    sendError(res, 400, 'invalid_request_error', 'Missing required field: model', 'model');
+    return;
+  }
+  if (!preloader.serves(model)) {
+    sendError(res, 404, 'not_found_error', `Model "${model}" not found`);
+    return;
+  }
+  // A writer that had to wait would hold new answers back behind it, so a busy engine is a "no" at once. When
+  // nothing holds or waits for the slot, `withModelLoad` takes it in this same tick.
+  const busy =
+    coordinator.writerActive ||
+    coordinator.waitingWriters > 0 ||
+    coordinator.readerCount > 0 ||
+    coordinator.requestLoadAdmissionCount > 0 ||
+    registry.dispatchLeaseCount > 0;
+  const preloaded = busy
+    ? false
+    : await coordinator.withModelLoad(() =>
+        idleSweeper ? idleSweeper.withSuspendedDrains(() => preloader.load(model)) : preloader.load(model),
+      );
+  res.writeHead(200, { 'Content-Type': 'application/json' });
+  res.end(stringifyStrictJson({ preloaded }));
+}

@@ -17,9 +17,9 @@ export default function MenuBar() {
             It lives in the menu bar
           </h2>
           <p className={l.lead}>
-            The menu shows the engine state and lets you start, stop or restart it. Open Control Panel brings up the
-            window. Two items, Copy Claude Code Command and Copy Codex Command, put a ready command on the clipboard
-            that points those tools at the local engine.
+            The menu shows the engine state. Open Control Panel brings up the window, where the Engine page starts and
+            stops the engine. Two items, Copy Claude Code Command and Copy Codex Command, put a ready command on the
+            clipboard that points those tools at the local engine.
           </p>
         </header>
         <div className={styles.block}>

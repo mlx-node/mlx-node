@@ -2331,6 +2331,7 @@ describe('Chat page: Unload', () => {
           conversationId: 'p-other',
           mode: 'chat',
           busy: true,
+          promptedAt: 1,
           waiting: false,
           asks: 0,
           background: false,

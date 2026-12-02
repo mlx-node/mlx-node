@@ -939,7 +939,7 @@ const GLUE = [
       'label="History range"',
       'title="Engine"',
       'description="The inference process, live."',
-      'meta={<StatusBadge status={live?.status} />}',
+      'meta={<StatusBadge status={live?.status} change={change} />}',
       '<StatusAlert live={live} process={process} />',
       '<NowTicker live={live} process={process} history={history} />',
       '<RateAndMemory live={live} process={process} history={history} series={series.data} />',

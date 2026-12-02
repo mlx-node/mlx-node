@@ -58,6 +58,8 @@ export interface HostResponse {
   diskFreeBytes: number | null;
   platform?: string;
   gpu?: HostGpuInfo;
+  /** The runtime runs inside the desktop app, so the Engine page can start and stop its engine. */
+  engineControl?: boolean;
 }
 
 export type RuntimeCapability = 'chat' | 'audio' | 'rerank' | 'decision';

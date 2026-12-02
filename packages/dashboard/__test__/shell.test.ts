@@ -1961,7 +1961,7 @@ describe('keyboard', () => {
 
   it('the Chat item carries a live dot: waiting for you before running', async () => {
     const { container } = await mount('/engine', 'The inference process, live.');
-    const chatItem = (): HTMLElement => sections(container).querySelector<HTMLElement>('a[href="/chat"]')!;
+    const chatItem = (): HTMLElement => sections(container).querySelector<HTMLElement>('a[href^="/chat"]')!;
     const dot = (): string | null => chatItem().querySelector('[role="img"]')?.getAttribute('aria-label') ?? null;
     expect(dot()).toBeNull();
     const state = (active: ChatHostState['active']): ChatHostState => ({ ...READY_CHAT_HOST, active });
@@ -1972,6 +1972,7 @@ describe('keyboard', () => {
           conversationId: 'a',
           mode: 'chat',
           busy: true,
+          promptedAt: 1,
           waiting: false,
           asks: 0,
           background: false,
@@ -1983,6 +1984,7 @@ describe('keyboard', () => {
           conversationId: 'b',
           mode: 'chat',
           busy: true,
+          promptedAt: 1,
           waiting: false,
           asks: 0,
           background: false,
@@ -2000,6 +2002,7 @@ describe('keyboard', () => {
           conversationId: 'a',
           mode: 'chat',
           busy: true,
+          promptedAt: 1,
           waiting: false,
           asks: 0,
           background: false,
@@ -2011,6 +2014,7 @@ describe('keyboard', () => {
           conversationId: 'w',
           mode: 'work',
           busy: true,
+          promptedAt: 1,
           waiting: true,
           asks: 1,
           background: false,
@@ -2051,7 +2055,7 @@ describe('status footer', () => {
     ['unresponsive', 'Inference not responding', null, false],
     ['failed', 'Inference failed', 'Open Engine for details', false],
     ['untrusted', 'Output not trustworthy', 'Open Engine for details', false],
-    ['stopped', 'Inference stopped', 'Start it from the menu bar', false],
+    ['stopped', 'Engine stopped', null, false],
     [undefined, 'Control Panel ready', null, false],
   ])('%s reads "%s"', (engine, line1, line2, working) => {
     const line = footerLine({ ...base, engine });

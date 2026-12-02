@@ -240,7 +240,7 @@ export interface InferenceHostOptions {
   /**
    * The persistent SSD state tier's root (`--cache-dir`) for qwen3_5 /
    * qwen3_5_moe / qwen4_exp / hy_v4_flash loads; needs the switch on. Omitted ⇒
-   * `~/.mlx-node/cache/prefix-cache`.
+   * `~/.cache/mlx-node/prefix-cache`.
    */
   cacheDir?: string;
   /**
@@ -531,6 +531,29 @@ export async function createInferenceHost(opts: InferenceHostOptions = {}): Prom
       const names = models.filter((m) => server.registry.getAny(m.name) !== undefined).map((m) => m.name);
       await chatRef.current!.releaseAll!();
       return names;
+    },
+    preloadModel: {
+      serves: (name: string): boolean =>
+        models.some((m) => m.name === name && familyDataFor(m.modelType)?.kind !== 'decision'),
+      load: async (name: string): Promise<boolean> => {
+        if (!acceptingHttpModelLoads) return false;
+        // Read in the swap controller's serialized section, with the writer slot held: a load queued behind this
+        // one, a request admitted for a load, or any audio or rerank model in memory means the engine is in use.
+        const idle = (): boolean =>
+          server.modelWork.waitingWriters === 0 &&
+          server.modelWork.requestLoadAdmissionCount === 0 &&
+          server.modelWork.readerCount === 0 &&
+          server.registry.audio.list().length === 0 &&
+          server.registry.rerank.list().length === 0;
+        const operation = chatRef.current!.preloadModel!(name, idle);
+        const tracked = operation.then(() => undefined);
+        activeHttpModelLoads.add(tracked);
+        void tracked.then(
+          () => activeHttpModelLoads.delete(tracked),
+          () => activeHttpModelLoads.delete(tracked),
+        );
+        return (await operation) === 'loaded';
+      },
     },
     ...(opts.authToken !== undefined ? { authToken: opts.authToken } : {}),
     ...(opts.storePath !== undefined ? { storePath: opts.storePath } : {}),

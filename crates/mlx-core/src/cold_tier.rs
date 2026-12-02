@@ -34,7 +34,7 @@ static INSTALLED_ROOT: OnceLock<PathBuf> = OnceLock::new();
 
 /// Overrides the cold-tier parent directory (primarily for tests). Read
 /// once on first `global_cold_cache()` call; an empty value means the
-/// default root (`~/.mlx-node/cache/paged/v1`).
+/// default root (`~/.cache/mlx-node/paged/v1`).
 const COLD_CACHE_DIR_ENV: &str = "MLX_COLD_CACHE_DIR";
 
 /// Child of `MLX_COLD_CACHE_DIR` the tier actually operates in. Opening a

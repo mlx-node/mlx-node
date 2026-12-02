@@ -4,7 +4,8 @@
  * - the model select call before a prompt goes to the agent: `POST /v1/messages/count_tokens` names the model, and the
  *   engine binds every later request (the agent's title helper included) to it. The engine sends the response headers
  *   only after the load, so the call has no header timeout of its own (`fetch` gives up after 300 s without headers);
- * - `POST /v1/models/unload`.
+ * - `POST /v1/models/unload`;
+ * - `POST /v1/models/preload`: the engine loads the model only when nothing else uses it, decided inside the engine.
  */
 
 import { request } from 'node:http';
@@ -14,6 +15,7 @@ export const MODEL_SELECT_MAX_MS = 1_800_000;
 /** The unload call answers at once or with 409; this only bounds a hung engine. */
 export const UNLOAD_MAX_MS = 60_000;
 const UNLOAD_BODY_MAX = 64 * 1024;
+const PRELOAD_BODY_MAX = 64 * 1024;
 
 /** What an engine call needs: the address, the token and the names the engine serves. */
 export interface SelectTarget {
@@ -150,4 +152,37 @@ export async function unloadModels(target: SelectTarget, options: { maxMs: numbe
   if (!Array.isArray(names)) return 'failed';
   const known = new Set(target.models.map((m) => m.name));
   return { unloaded: names.filter((n): n is string => typeof n === 'string' && known.has(n)) };
+}
+
+/**
+ * The preload call: whether the engine loaded the model (it does only when no model is in memory and no load or
+ * request runs), or why there is no answer. `unknown`: the engine does not serve the name (404), or the name is not in
+ * the endpoint file (no request).
+ */
+export type PreloadAnswer = { preloaded: boolean } | 'unknown' | 'auth' | 'failed' | 'socket';
+
+export async function preloadModel(
+  target: SelectTarget,
+  modelId: string,
+  options: { maxMs: number },
+): Promise<PreloadAnswer> {
+  if (!target.models.some((m) => m.name === modelId)) return 'unknown';
+  const url = engineUrl(target.url, '/v1/models/preload');
+  if (url === null) return 'socket';
+  const body = JSON.stringify({ model: modelId });
+  const result = await post(url, target.token, body, { maxMs: options.maxMs, bodyMax: PRELOAD_BODY_MAX });
+  if (result === 'socket' || result === 'aborted') return 'socket';
+  if (result === 'timeout') return 'failed';
+  if (result.status === 404) return 'unknown';
+  if (result.status === 401 || result.status === 403) return 'auth';
+  if (result.status !== 200) return 'failed';
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(result.body);
+  } catch {
+    return 'failed';
+  }
+  const preloaded =
+    typeof parsed === 'object' && parsed !== null ? (parsed as { preloaded?: unknown }).preloaded : null;
+  return typeof preloaded === 'boolean' ? { preloaded } : 'failed';
 }

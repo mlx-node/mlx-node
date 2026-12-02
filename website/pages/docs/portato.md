@@ -25,7 +25,7 @@ The first screen asks you to pick a model and downloads it. The list is the same
 
 Already have model files on disk? **Models**, then **Locate**, reuses them without a new download.
 
-Once a model is installed, the engine starts by itself when the app launches.
+Once a model is installed, the engine starts by itself when the app launches. Start and stop it on the **Engine** page.
 
 ## Chat
 
@@ -68,14 +68,13 @@ A new conversation starts in Ask. Moving up a mode asks you to confirm. The mode
 
 ## The menu bar
 
-| Item                           | What it does                                                 |
-| ------------------------------ | ------------------------------------------------------------ |
-| Status line                    | Shows whether inference is stopped, starting or running      |
-| Open Control Panel             | Opens the window                                             |
-| Copy Claude Code Command       | Copies a command that points Claude Code at the local engine |
-| Copy Codex Command             | The same for Codex                                           |
-| Start, Stop, Restart Inference | Controls the engine                                          |
-| Show in Dock                   | macOS only. Off by default                                   |
+| Item                     | What it does                                                 |
+| ------------------------ | ------------------------------------------------------------ |
+| Status line              | Shows whether inference is stopped, starting or running      |
+| Open Control Panel       | Opens the window                                             |
+| Copy Claude Code Command | Copies a command that points Claude Code at the local engine |
+| Copy Codex Command       | The same for Codex                                           |
+| Show in Dock             | macOS only. Off by default                                   |
 
 ## Keyboard (macOS) {#keyboard}
 
