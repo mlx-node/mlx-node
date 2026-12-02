@@ -5053,11 +5053,18 @@ impl Inkling2StateStore {
     /// whose SSD state blob or Global KV chain was evicted, so future captures at that exact
     /// boundary can write afresh instead of repeatedly hitting the stale entry.
     ///
+    /// Tradeoff note: once SSD KV backing is incomplete, invalidating an unheld/unused entry (while
+    /// leaving the intact predecessor `prev_cp` untouched) lets the next capture under sustained
+    /// host pressure write a fresh durable SSD entry instead of being permanently stuck refusing
+    /// that boundary. Any entry currently `in_use` or pinned by an active [`ColdKeyHold`] (e.g. an
+    /// in-flight async restore) is left intact so `ColdCacheManager::remove` never unlinks an
+    /// active restore's state blob.
+    ///
     /// Unlike [`Self::retire_entry`], this cleans up both `StateClass::Checkpoint` and
     /// `StateClass::Ordinary` entries once verified unbacked on SSD, while refusing to touch any
-    /// entry that still has RAM, is not claimed-landed (`!landed || chain_owed`), is currently in
-    /// flight on the disk writer/relabel/upgrade lane, or is still referenced by
-    /// `disk.pending_direct_publishes`.
+    /// entry that still has RAM, is not claimed-landed (`!landed || chain_owed`), is currently
+    /// `in_use` or pinned by any `ColdKeyHold`, is in flight on the disk writer/relabel/upgrade
+    /// lane, or is still referenced by `disk.pending_direct_publishes`.
     fn invalidate_stale_disk_only_entry(&mut self, id: EntryId) {
         let Some(entry) = self.store.get(id) else {
             return;
@@ -5069,6 +5076,9 @@ impl Inkling2StateStore {
             return;
         };
         if !copy.landed || copy.chain_owed {
+            return;
+        }
+        if self.store.in_use(entry.mark()) {
             return;
         }
         if self.is_protected_by_pending_direct_publish(id) {
@@ -5086,6 +5096,7 @@ impl Inkling2StateStore {
                 || disk.engine.pending.as_ref().is_some_and(|p| p.id == id)
                 || disk.pending_relabel.as_ref().is_some_and(|p| p.id == id)
                 || disk.engine.has_pending_relabel(id)
+                || disk.tier.manager.is_held(&copy.key)
         }) {
             return;
         }
@@ -20299,8 +20310,41 @@ mod tests {
         // 4. Under `Pressure::Warning`, seq 1 tries to save at B2 = 64 with
         //    `keep_prev_checkpoint: false`. Tier 2 must detect missing SSD KV on `old_id`,
         //    refuse cleanly (`Ok(None)`), increment refusals, and preserve `prev_cp`.
-        let refusals_before = s.store.disk_counters().publication_refusals;
         io.set_pressure(Pressure::Warning);
+        // While an active restore holds `old_blob_key` via `ColdKeyHold`, invalidation must NOT
+        // unlink the blob or remove `old_id` out from under the restore.
+        {
+            let restore_hold = s.manager().hold_keys(vec![old_blob_key]);
+            let held_res = s
+                .store
+                .capture_boundary_with_window_and_options(
+                    &mut s.coord,
+                    &fx.conv,
+                    1,
+                    &toks,
+                    64,
+                    SALT,
+                    StateClass::Checkpoint,
+                    None,
+                    Some((&gov, 283)),
+                    CaptureOptions {
+                        keep_prev_checkpoint: false,
+                        ..CaptureOptions::default()
+                    },
+                )
+                .expect("capture while restore holds old_blob_key must not error");
+            assert_eq!(held_res, None);
+            assert!(
+                s.store.store.get(old_id).is_some()
+                    && s.manager()
+                        .contains_in(&old_blob_key, ColdGroup::DFlash2State),
+                "active ColdKeyHold must protect old_id and its SSD blob from invalidation"
+            );
+            drop(restore_hold);
+        }
+        let refusals_before = s.store.disk_counters().publication_refusals;
+        let gov_refusals_before = gov.publications_refused(283);
+
         let res = s
             .store
             .capture_boundary_with_window_and_options(
@@ -20330,7 +20374,7 @@ mod tests {
         );
         assert_eq!(
             gov.publications_refused(283),
-            1,
+            gov_refusals_before + 1,
             "governor publications_refused must increment"
         );
         assert_eq!(

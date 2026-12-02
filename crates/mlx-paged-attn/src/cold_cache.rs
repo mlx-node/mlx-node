@@ -2912,15 +2912,20 @@ impl ColdCacheManager {
         }
     }
 
-    /// Test-only: a hold keeps `key`'s object.
-    #[cfg(any(test, feature = "test-hooks"))]
-    #[doc(hidden)]
-    pub fn is_held_for_test(&self, key: &ColdCacheKey) -> bool {
+    /// Whether any active [`ColdKeyHold`] currently pins `key`'s object.
+    pub fn is_held(&self, key: &ColdCacheKey) -> bool {
         self.shared
             .held
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .contains_key(key)
+    }
+
+    /// Test-only: a hold keeps `key`'s object.
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn is_held_for_test(&self, key: &ColdCacheKey) -> bool {
+        self.is_held(key)
     }
 
     /// Test-only: replace filesystem space probes so reserve-headroom drops between
