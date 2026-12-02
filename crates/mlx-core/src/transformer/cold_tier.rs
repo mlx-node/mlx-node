@@ -186,6 +186,56 @@ impl ColdRestore {
 }
 
 impl ColdTierWalk<'_> {
+    /// Index-only probe of how many contiguous full KV blocks on a `KvOnly` cold
+    /// tier can extend a hot hit starting at `hot_cached_tokens`. Performs zero
+    /// SSD reads and reserves zero pool blocks; returns `0` when the tier is
+    /// not `KvOnly`, `block_size == 0`, or no contiguous extension is present in
+    /// the cold index.
+    pub(crate) fn probe_extend_blocks<'k>(
+        &self,
+        lookup_tokens: &[u32],
+        hot_cached_tokens: usize,
+        cache_salt: u64,
+        extra_keys_for: impl Fn(usize) -> Option<&'k [u64]>,
+    ) -> usize {
+        let bs = self.block_size as usize;
+        if bs == 0 || !self.cold.kv_only() {
+            return 0;
+        }
+        let full_blocks = lookup_tokens.len() / bs;
+        let base = hot_cached_tokens.min(lookup_tokens.len()) / bs;
+        if base >= full_blocks {
+            return 0;
+        }
+        let mut parent_key = None;
+        for index in 0..base {
+            let (Some(extra_keys), Some(tokens)) = (
+                extra_keys_for(index),
+                lookup_tokens.get(index * bs..(index + 1) * bs),
+            ) else {
+                return 0;
+            };
+            parent_key = Some(mlx_paged_attn::ColdCacheKey::chain(
+                mlx_paged_attn::ColdGroup::Kv,
+                self.cold.fingerprint,
+                parent_key,
+                tokens,
+                extra_keys,
+                cache_salt,
+                index,
+            ));
+        }
+        let limit = self.kv_chain_upper_bound(
+            lookup_tokens,
+            cache_salt,
+            &extra_keys_for,
+            base,
+            full_blocks,
+            parent_key,
+        );
+        limit.saturating_sub(base)
+    }
+
     /// Prepare a cold restore without performing filesystem I/O or Metal
     /// work on the model thread. The consecutive on-disk chain is
     /// index-probed first, every destination is reserved next, and only then

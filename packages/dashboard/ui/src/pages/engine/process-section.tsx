@@ -6,8 +6,10 @@ import { Panel } from '../../components/arc-x/panel/panel';
 import { Placeholder } from '../../components/arc-x/placeholder/placeholder';
 import { Alert } from '../../components/arc/alert/alert';
 import { Badge } from '../../components/arc/badge/badge';
-import { nativeErrorText } from '../../lib/engine-view';
-import { formatClock, formatDuration, formatNumber, formatRelativeTime } from '../../lib/format';
+import { fill } from '../../lib/chat-strings';
+import { ENGINE } from '../../lib/engine-strings';
+import { governorAlertKind, nativeErrorText } from '../../lib/engine-view';
+import { formatBytes, formatClock, formatDuration, formatNumber, formatRelativeTime } from '../../lib/format';
 import type { EngineStatus, RuntimeLive, RuntimeProcessLive, SupervisorLive } from '../../lib/types';
 
 const BADGE: Record<EngineStatus, { tone: 'success' | 'info' | 'warning' | 'danger' | 'neutral'; text: string }> = {
@@ -103,6 +105,69 @@ export function StatusAlert({
     default:
       return null;
   }
+}
+
+/** Memory or prefix-cache pressure alert for the active engine process; null when healthy or absent. */
+export function MemoryPressureAlert({ process }: { process: RuntimeProcessLive | null }): ReactElement | null {
+  const governor = process?.governor ?? null;
+  const kind = governorAlertKind(governor);
+  if (governor === null || kind === 'none') return null;
+  const M = ENGINE.memoryPressure;
+  if (kind === 'critical') {
+    const body =
+      governor.metalOutOfMemory > 0
+        ? fill(M.criticalOomBody, {
+            oom: formatNumber(governor.metalOutOfMemory),
+            oomNoun: governor.metalOutOfMemory === 1 ? 'error' : 'errors',
+          })
+        : M.criticalBody;
+    return (
+      <Alert tone="danger" title={M.criticalTitle}>
+        {body}
+      </Alert>
+    );
+  }
+  if (kind === 'refused') {
+    const refused = formatNumber(governor.publicationsRefused);
+    const saveNoun = governor.publicationsRefused === 1 ? 'save' : 'saves';
+    const liveNormal = governor.pressure === 'normal' && governor.hostPressure === 'normal' && governor.growthAllowed;
+    const body = liveNormal
+      ? fill(M.refusedEarlierBody, { refused, saveNoun })
+      : governor.hostSpareBytes === null
+        ? fill(M.refusedBody, { refused, saveNoun })
+        : governor.hostSpareReserveBytes > 0
+          ? fill(M.refusedBodyWithSpareReserve, {
+              refused,
+              saveNoun,
+              spare: formatBytes(governor.hostSpareBytes),
+              reserve: formatBytes(governor.hostSpareReserveBytes),
+            })
+          : fill(M.refusedBodyWithSpare, {
+              refused,
+              saveNoun,
+              spare: formatBytes(governor.hostSpareBytes),
+            });
+    return (
+      <Alert tone="warning" title={M.refusedTitle}>
+        {body}
+      </Alert>
+    );
+  }
+  const hasSpare = governor.hostSpareBytes !== null;
+  const spare = hasSpare ? formatBytes(governor.hostSpareBytes) : '';
+  const body =
+    governor.diskStatePublications > 0
+      ? hasSpare
+        ? fill(M.warningSpillBody, { spare, spilled: formatNumber(governor.diskStatePublications) })
+        : fill(M.warningSpillBodyNoSpare, { spilled: formatNumber(governor.diskStatePublications) })
+      : hasSpare
+        ? fill(M.warningBody, { spare })
+        : M.warningBodyNoSpare;
+  return (
+    <Alert tone="warning" title={M.warningTitle}>
+      {body}
+    </Alert>
+  );
 }
 
 function lastExitText(supervisor: SupervisorLive): string | null {

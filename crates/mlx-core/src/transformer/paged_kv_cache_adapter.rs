@@ -2328,6 +2328,34 @@ impl PagedKVCacheAdapter {
             let pending = if cold_suppressed || skip_lookup {
                 None
             } else {
+                if self.admission.is_some() {
+                    let restorable = self.cold_tier.as_ref().map_or(0, |cold| {
+                        let walk = ColdTierWalk {
+                            cold,
+                            pool: &self.layer_kv_pool,
+                            allocator: &self.allocator,
+                            block_size: self.block_size,
+                            held: self.held_blocks(),
+                        };
+                        walk.probe_extend_blocks(
+                            lookup_tokens,
+                            cached_prefix_len as usize,
+                            cache_salt,
+                            |_| Some(extra_keys),
+                        )
+                    });
+                    let restorable = u32::try_from(restorable).unwrap_or(u32::MAX);
+                    if restorable > 0 {
+                        let held = self.held_blocks();
+                        let shortfall = self.grow_shortfall(
+                            &self.allocator_guard(),
+                            restorable.saturating_add(held),
+                        );
+                        if shortfall > 0 {
+                            self.try_grow_pool(shortfall);
+                        }
+                    }
+                }
                 self.cold_tier.as_ref().and_then(|cold| {
                     let walk = ColdTierWalk {
                         cold,
@@ -3258,18 +3286,55 @@ impl PagedKVCacheAdapter {
             && self.cold_tier.is_some()
             && self.admission.is_some()
         {
-            let restored_len = match state_restore.filter(|_| state_only) {
+            let bs = self.block_size.max(1) as usize;
+            let state_depth = state_restore.filter(|_| state_only);
+            let restored_len = match state_depth {
                 Some(depth) => depth.min(lookup_len),
                 None => lookup_len,
             };
-            let restorable =
-                (restored_len / self.block_size.max(1) as usize).saturating_sub(blocks.len());
+            let restorable = (restored_len / bs).saturating_sub(blocks.len());
             let restorable = u32::try_from(restorable).unwrap_or(u32::MAX);
-            let held = self.held_blocks();
-            let shortfall =
-                self.grow_shortfall(&self.allocator_guard(), restorable.saturating_add(held));
-            if shortfall > 0 {
-                self.try_grow_pool(shortfall);
+            if restorable > 0 {
+                let held = self.held_blocks();
+                let shortfall =
+                    self.grow_shortfall(&self.allocator_guard(), restorable.saturating_add(held));
+                if shortfall > 0 {
+                    self.try_grow_pool(shortfall);
+                }
+                if let Some(depth) = state_depth
+                    && depth / bs <= lookup_len / bs
+                {
+                    let (can_alloc, total_blocks, max_blocks) = {
+                        let guard = self.allocator_guard();
+                        (
+                            guard.can_allocate(restorable.saturating_add(held)),
+                            guard.num_blocks(),
+                            guard.max_num_blocks(),
+                        )
+                    };
+                    let state_blocks = u32::try_from(depth / bs).unwrap_or(u32::MAX);
+                    if !can_alloc && state_blocks <= max_blocks {
+                        let back = if blocks.is_empty() {
+                            0
+                        } else {
+                            let released_ids: HashSet<u32> =
+                                blocks.iter().map(|block| block.block_id).collect();
+                            let mut guard = self.allocator_guard();
+                            for block in blocks.drain(..) {
+                                guard.free(block);
+                            }
+                            guard.cache_only_among(&released_ids).0
+                        };
+                        if let Some(seq_id) = self.active_seq {
+                            self.refuse_restore(seq_id, restorable.saturating_add(back));
+                        }
+                        return Err(format!(
+                            "paged cache could not reserve {restorable} block(s) for state \
+                             restore (pool capacity {total_blocks} blocks, max {max_blocks} \
+                             blocks)"
+                        ));
+                    }
+                }
             }
         }
         // A state on a part page (a 16-token store's chat moved into a
@@ -12745,6 +12810,403 @@ mod tests {
         drop(prefetch);
         adapter.release_request().unwrap();
         assert_eq!(fixture.hot_tokens(&adapter), 56);
+    }
+
+    /// Bug #2 regression: when `try_grow_pool(shortfall)` is declined under
+    /// `self.admission.is_some()` for a `StateOnly` restore whose chain fits
+    /// within `max_num_blocks`, `find_cached_prefix_with_keys_inner` must:
+    /// 1. refuse with `BlockRefusal` (including any released hot leading
+    ///    blocks) and return `Err("paged cache could not reserve ...")`,
+    /// 2. perform ZERO SSD block reads (`walk.restore_extend` is skipped),
+    /// 3. leak ZERO refcounts on hot leading blocks, and
+    /// 4. preserve fail-open behavior when `self.admission` is `None` or
+    ///    `state_blocks > max_num_blocks`.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn state_restore_refuses_without_ssd_reads_when_grow_denied() {
+        use mlx_paged_attn::metal::MetalDtype;
+
+        struct DenyAdmission;
+        impl PoolAdmission for DenyAdmission {
+            fn admit_grow(
+                &self,
+                _bytes: u64,
+                _grow: &mut dyn FnMut() -> Result<bool, String>,
+            ) -> bool {
+                false
+            }
+            fn held_blocks(&self) -> u32 {
+                0
+            }
+        }
+
+        let Some(fixture) = StateChainFixture::new("state-restore-refuse") else {
+            return;
+        };
+        let keys: Vec<Vec<u64>> = vec![Vec::new(); 8];
+
+        // Runway = 4 blocks, max = 8 blocks, armed state depth = 56 (7 blocks).
+        // Seed 2 hot leading blocks so `restorable = 5`, `back = 2`,
+        // `additional = 7`, `available = 4` (2 free + 2 released hot).
+        let make_adapter = |initial: u32, max: u32, with_admission: bool| {
+            let pool = Arc::new(
+                LayerKVPool::new(
+                    StateChainFixture::make_config(),
+                    initial,
+                    max,
+                    MetalDtype::BFloat16,
+                )
+                .unwrap(),
+            );
+            let manager =
+                Arc::new(open_test_cold_cache(fixture.root.clone()).expect("reopen cold cache"));
+            let allocator = Arc::new(Mutex::new(BlockAllocator::new(initial, max, 8)));
+            let mut adapter =
+                PagedKVCacheAdapter::new(allocator, pool, 8).expect("restore adapter ctor");
+            adapter.set_cold_tier(ColdTierContext {
+                manager: Arc::clone(&manager),
+                fingerprint: fixture.fingerprint,
+                backing: ColdContextBacking::StateOnly,
+            });
+            if with_admission {
+                adapter.set_admission(Arc::new(DenyAdmission));
+            }
+            adapter.reset_for_new_request(9).unwrap();
+            adapter.allocate_suffix_blocks(16).unwrap();
+            adapter.record_tokens(&fixture.tokens[..16]).unwrap();
+            assert_eq!(adapter.register_full_blocks_for_reuse(&[], 0).unwrap(), 2);
+            adapter.release_request().unwrap();
+            (adapter, manager)
+        };
+
+        // 1. With admission denying growth and `state_blocks (7) <= max (8)`:
+        //    must return `Err("paged cache could not reserve ...")`, record
+        //    `BlockRefusal`, skip SSD reads, and leak no hot pins.
+        let (mut adapter, manager) = make_adapter(4, 8, true);
+        let hits_before = manager.stats().hits;
+        adapter.arm_state_restore(56);
+        let err = adapter
+            .prepare_turn_per_block_booking_hit_only(1, &fixture.tokens, 64, &keys, 0, false, 56)
+            .expect_err("declined pool growth for state restore must return Err");
+        assert!(
+            crate::engine::scheduler::is_paged_allocation_blocked(&err),
+            "error must match is_paged_allocation_blocked: {err}"
+        );
+        assert_eq!(
+            manager.stats().hits,
+            hits_before,
+            "must skip walk.restore_extend and avoid wasted SSD reads"
+        );
+        let refusal = adapter
+            .take_block_refusal()
+            .expect("must record BlockRefusal for governor retry");
+        assert_eq!(
+            refusal.additional, 7,
+            "5 restorable + 2 released hot blocks"
+        );
+        assert_eq!(
+            refusal.available, 4,
+            "2 free + 2 released cache-only blocks"
+        );
+        assert_eq!(
+            adapter.allocator_guard().num_free_blocks(),
+            2,
+            "hot blocks stay cache-only with zero leaked pins"
+        );
+        {
+            let mut alloc = adapter.allocator_guard();
+            let (hot, cached) = alloc.find_longest_cache_hit(&fixture.tokens[..63], 8, &[], 0);
+            assert_eq!(cached, 16);
+            assert!(
+                hot.iter().all(|b| b.get_ref_count() == 2),
+                "no leaked pin on hot leading blocks"
+            );
+            for b in hot {
+                alloc.free(b);
+            }
+        }
+
+        // 2. Without admission (`self.admission == None`): keep existing
+        //    fail-open behavior (returns Ok with hot prefix, no refusal).
+        let (mut no_adm, _manager) = make_adapter(4, 8, false);
+        no_adm.arm_state_restore(56);
+        let plan = no_adm
+            .prepare_turn_per_block_booking_hit_only(1, &fixture.tokens, 64, &keys, 0, false, 56)
+            .expect("without admission must stay fail-open");
+        assert_eq!(plan.cached_prefix_len, 16);
+        assert!(no_adm.take_block_refusal().is_none());
+
+        // 3. When `state_blocks (7) > max_num_blocks (4)`: keep existing
+        //    fail-open behavior (cannot ever fit even at max).
+        let (mut too_small_max, _manager) = make_adapter(4, 4, true);
+        too_small_max.arm_state_restore(56);
+        let plan = too_small_max
+            .prepare_turn_per_block_booking_hit_only(1, &fixture.tokens, 64, &keys, 0, false, 56)
+            .expect("state_blocks > max_num_blocks must stay fail-open");
+        assert_eq!(plan.cached_prefix_len, 16);
+        assert!(too_small_max.take_block_refusal().is_none());
+    }
+
+    /// `prepare_turn_with_async_restore` on a dynamic-pool `KvOnly` adapter
+    /// with `self.admission.is_some()` grows the pool past its runway before
+    /// `walk.begin_restore_extend` so SSD chains longer than the runway still
+    /// start an asynchronous restore instead of silently falling back to cold
+    /// prefill.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn prepare_turn_with_async_restore_grows_past_runway_under_admission() {
+        use mlx_paged_attn::metal::MetalDtype;
+
+        struct AdmitAll;
+        impl PoolAdmission for AdmitAll {
+            fn admit_grow(
+                &self,
+                _bytes: u64,
+                grow: &mut dyn FnMut() -> Result<bool, String>,
+            ) -> bool {
+                grow().unwrap_or(false)
+            }
+            fn held_blocks(&self) -> u32 {
+                0
+            }
+        }
+
+        let Some(fixture) = StateChainFixture::new("async-restore-grow") else {
+            return;
+        };
+        let pool = Arc::new(
+            LayerKVPool::new(
+                StateChainFixture::make_config(),
+                2,
+                16,
+                MetalDtype::BFloat16,
+            )
+            .unwrap(),
+        );
+        let manager =
+            Arc::new(open_test_cold_cache(fixture.root.clone()).expect("reopen cold cache"));
+        let allocator = Arc::new(Mutex::new(BlockAllocator::new(2, 16, 8)));
+        let mut adapter = PagedKVCacheAdapter::new(allocator, pool, 8).expect("adapter ctor");
+        adapter.set_cold_tier(ColdTierContext {
+            manager,
+            fingerprint: fixture.fingerprint,
+            backing: ColdContextBacking::KvOnly,
+        });
+        adapter.set_admission(Arc::new(AdmitAll));
+
+        let mut prompt = fixture.tokens.clone();
+        prompt.push(999);
+        let admission = adapter
+            .prepare_turn_with_async_restore(
+                1,
+                &prompt,
+                prompt.len() as u32,
+                true,
+                &[],
+                0,
+                false,
+                64,
+            )
+            .expect("async restore prepare must succeed");
+        let PagedTurnAdmission::Waiting { mut restore, .. } = admission else {
+            panic!("expected Waiting admission after growing past runway");
+        };
+        assert!(
+            adapter.allocator_guard().num_blocks() >= 8,
+            "pool must grow past its 2-block runway to hold the 8-block chain"
+        );
+        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        let plan = loop {
+            match adapter
+                .poll_restore(&mut restore, &mut RestoreUploadBudget::per_pass())
+                .expect("poll_restore")
+            {
+                PagedRestorePoll::Pending => {
+                    assert!(Instant::now() < deadline, "async restore timed out");
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                PagedRestorePoll::Ready { plan, .. } => break plan,
+            }
+        };
+        assert_eq!(plan.cached_prefix_len, 64);
+    }
+
+    /// Codex Round 7 Finding 3 regression:
+    /// `prepare_turn_with_async_restore` must size pool growth from the
+    /// index-probed contiguous SSD hit (`ColdTierWalk::probe_extend_blocks`),
+    /// NOT the full prompt length:
+    /// - A long prompt (20 blocks) whose SSD hit is short (2 blocks, fitting
+    ///   inside the existing 4-block runway) restores the 2 SSD blocks with
+    ///   ZERO pool growth (`admit_grow` never called, `num_blocks() == 4`).
+    /// - A long prompt (20 blocks) whose SSD hit exceeds the 4-block runway
+    ///   (6 blocks) grows the pool only for the 6-block SSD hit (`>= 6`,
+    ///   strictly `< 20`) and restores all 6 SSD blocks.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn prepare_turn_with_async_restore_sizes_growth_to_probed_ssd_hit() {
+        use mlx_paged_attn::metal::MetalDtype;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingAdmitAll(Arc<AtomicUsize>);
+        impl PoolAdmission for CountingAdmitAll {
+            fn admit_grow(
+                &self,
+                _bytes: u64,
+                grow: &mut dyn FnMut() -> Result<bool, String>,
+            ) -> bool {
+                self.0.fetch_add(1, Ordering::AcqRel);
+                grow().unwrap_or(false)
+            }
+            fn held_blocks(&self) -> u32 {
+                0
+            }
+        }
+
+        let Some(fixture) = StateChainFixture::new("async-restore-probed-grow") else {
+            return;
+        };
+
+        // 1. Long 20-block prompt (160 tokens) with a short 2-block (16-token) SSD hit
+        //    fitting inside the initial 4-block runway -> ZERO pool growth.
+        {
+            let pool = Arc::new(
+                LayerKVPool::new(
+                    StateChainFixture::make_config(),
+                    4,
+                    32,
+                    MetalDtype::BFloat16,
+                )
+                .unwrap(),
+            );
+            let manager =
+                Arc::new(open_test_cold_cache(fixture.root.clone()).expect("reopen cold cache"));
+            let allocator = Arc::new(Mutex::new(BlockAllocator::new(4, 32, 8)));
+            let mut adapter = PagedKVCacheAdapter::new(allocator, pool, 8).expect("adapter ctor");
+            adapter.set_cold_tier(ColdTierContext {
+                manager,
+                fingerprint: fixture.fingerprint,
+                backing: ColdContextBacking::KvOnly,
+            });
+            let grow_calls = Arc::new(AtomicUsize::new(0));
+            adapter.set_admission(Arc::new(CountingAdmitAll(Arc::clone(&grow_calls))));
+
+            let mut prompt_short = fixture.tokens[..16].to_vec();
+            prompt_short.extend((0..144u32).map(|i| 50_000 + i));
+            assert_eq!(prompt_short.len(), 160);
+
+            let admission = adapter
+                .prepare_turn_with_async_restore(
+                    1,
+                    &prompt_short,
+                    32, // 4-block budget fits within the 4-block runway
+                    true,
+                    &[],
+                    0,
+                    false,
+                    160, // full 20-block lookup window
+                )
+                .expect("short-hit async restore prepare must succeed");
+            let PagedTurnAdmission::Waiting { mut restore, .. } = admission else {
+                panic!("expected Waiting admission for 2-block SSD hit");
+            };
+            assert_eq!(
+                grow_calls.load(Ordering::Acquire),
+                0,
+                "short 2-block SSD hit inside 4-block runway must NOT call admit_grow"
+            );
+            assert_eq!(
+                adapter.allocator_guard().num_blocks(),
+                4,
+                "pool num_blocks() must remain completely unchanged (4)"
+            );
+
+            let deadline = Instant::now() + std::time::Duration::from_secs(10);
+            let plan = loop {
+                match adapter
+                    .poll_restore(&mut restore, &mut RestoreUploadBudget::per_pass())
+                    .expect("poll_restore")
+                {
+                    PagedRestorePoll::Pending => {
+                        assert!(Instant::now() < deadline, "async restore timed out");
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                    }
+                    PagedRestorePoll::Ready { plan, .. } => break plan,
+                }
+            };
+            assert_eq!(plan.cached_prefix_len, 16);
+            assert_eq!(adapter.allocator_guard().num_blocks(), 4);
+            assert_eq!(grow_calls.load(Ordering::Acquire), 0);
+        }
+
+        // 2. Long 20-block prompt (160 tokens) with a 6-block (48-token) SSD hit exceeding
+        //    the initial 4-block runway -> grows for the 6-block hit (not 20 blocks) and
+        //    restores all 6 SSD blocks.
+        {
+            let pool = Arc::new(
+                LayerKVPool::new(
+                    StateChainFixture::make_config(),
+                    4,
+                    32,
+                    MetalDtype::BFloat16,
+                )
+                .unwrap(),
+            );
+            let manager =
+                Arc::new(open_test_cold_cache(fixture.root.clone()).expect("reopen cold cache"));
+            let allocator = Arc::new(Mutex::new(BlockAllocator::new(4, 32, 8)));
+            let mut adapter = PagedKVCacheAdapter::new(allocator, pool, 8).expect("adapter ctor");
+            adapter.set_cold_tier(ColdTierContext {
+                manager,
+                fingerprint: fixture.fingerprint,
+                backing: ColdContextBacking::KvOnly,
+            });
+            let grow_calls = Arc::new(AtomicUsize::new(0));
+            adapter.set_admission(Arc::new(CountingAdmitAll(Arc::clone(&grow_calls))));
+
+            let mut prompt_long = fixture.tokens[..48].to_vec();
+            prompt_long.extend((0..112u32).map(|i| 60_000 + i));
+            assert_eq!(prompt_long.len(), 160);
+
+            let admission = adapter
+                .prepare_turn_with_async_restore(
+                    2,
+                    &prompt_long,
+                    48,
+                    true,
+                    &[],
+                    0,
+                    false,
+                    160, // full 20-block lookup window
+                )
+                .expect("6-block SSD hit async restore prepare must succeed");
+            let PagedTurnAdmission::Waiting { mut restore, .. } = admission else {
+                panic!("expected Waiting admission after growing for 6-block SSD hit");
+            };
+            assert!(
+                grow_calls.load(Ordering::Acquire) >= 1,
+                "6-block SSD hit exceeding 4-block runway must grow the pool"
+            );
+            let grown_blocks = adapter.allocator_guard().num_blocks();
+            assert!(
+                (6..20).contains(&grown_blocks),
+                "pool must grow for the 6-block SSD hit (not the 20-block prompt), got {grown_blocks}"
+            );
+
+            let deadline = Instant::now() + std::time::Duration::from_secs(10);
+            let plan = loop {
+                match adapter
+                    .poll_restore(&mut restore, &mut RestoreUploadBudget::per_pass())
+                    .expect("poll_restore")
+                {
+                    PagedRestorePoll::Pending => {
+                        assert!(Instant::now() < deadline, "async restore timed out");
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                    }
+                    PagedRestorePoll::Ready { plan, .. } => break plan,
+                }
+            };
+            assert_eq!(plan.cached_prefix_len, 48);
+        }
     }
 
     /// A prefetch holds its state's object on the tier while it lives and

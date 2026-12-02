@@ -474,8 +474,8 @@ interface ModelFamilyDataBase {
    * Native model publishes its SSD state tier (`disk_tier.rs`) to the process
    * memory governor's `dflash2_states.disk` status (via
    * `HybridSchedulerBackend::dflash2_state_status`). Families with
-   * `acceptsCacheDisk` that omit this flag (`qwen4_exp`, `hy_v4_flash`,
-   * `inkling2`) manage their own state tier outside `dflash2_states`.
+   * `acceptsCacheDisk` that omit this flag (`qwen4_exp`, `hy_v4_flash`) manage
+   * their own state tier outside `dflash2_states`.
    */
   readonly publishesGovernorStateDisk?: true;
   /**
@@ -876,6 +876,7 @@ export const MODEL_FAMILY_DATA = [
     acceptsDecodeShare: true,
     acceptsActivations: true,
     acceptsCacheDisk: true,
+    publishesGovernorStateDisk: true,
     /**
      * Retains the native wire-renderer `Inkling2Model#applyChatTemplate`
      * instead of installing the factory's path-backed Jinja tokenizer.

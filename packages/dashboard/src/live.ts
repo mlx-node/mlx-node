@@ -109,6 +109,22 @@ export interface WorkMs {
   running: number;
 }
 
+export type RuntimeGovernorPressure = 'normal' | 'warning' | 'critical';
+
+/** Memory governor pressure and publication counters from the last health poll. */
+export interface RuntimeLiveGovernor {
+  pressure: RuntimeGovernorPressure;
+  hostPressure: RuntimeGovernorPressure;
+  growthAllowed: boolean;
+  hostSpareBytes: number | null;
+  hostSpareReserveBytes: number;
+  hostHeadroomBytes: number | null;
+  publicationsRefused: number;
+  diskStatePublications: number;
+  deniedReservations: number;
+  metalOutOfMemory: number;
+}
+
 /** The validated content of one `live-<pid>.json`. */
 export interface RuntimeLiveFile {
   pid: number;
@@ -124,6 +140,8 @@ export interface RuntimeLiveFile {
   coldCapture: { blocks: number; ms: number } | null;
   health: RuntimeHealth;
   mem: { active: number; peak: number; cache: number; wiredLimit: number; rss: number };
+  /** Memory governor pressure and publication counters; null while inactive or from an older engine. */
+  governor: RuntimeLiveGovernor | null;
   /** Lane-ms per state since the process started; cumulative, never decreasing. */
   work: { ms: WorkMs };
   /**
@@ -231,6 +249,7 @@ const PHASES: readonly LiveTurnPhase[] = ['queued', 'slot', 'prepare', 'prefill'
 const LOAD_PHASES: readonly LiveLoadPhase[] = ['weights', 'kernels'];
 const DISPATCHES: readonly LiveDispatch[] = ['start', 'continue', 'continue_tool'];
 const WORK_KEYS: ReadonlyArray<keyof WorkMs> = ['loading', 'waiting', 'prepare', 'prefill', 'decode', 'running'];
+const GOVERNOR_PRESSURES: readonly RuntimeGovernorPressure[] = ['normal', 'warning', 'critical'];
 
 /** pid of a `live-<pid>.json` file name, or null. */
 export function liveFilePid(name: string): number | null {
@@ -273,6 +292,54 @@ function parseColdCapture(value: unknown): RuntimeLiveFile['coldCapture'] {
   const blocks = fin(value.blocks);
   const ms = fin(value.ms);
   return blocks === null || ms === null ? null : { blocks, ms };
+}
+
+function nonNeg(value: unknown): number | null {
+  const n = fin(value);
+  return n !== null && n >= 0 ? n : null;
+}
+
+function nonNegOrNull(value: unknown): number | null | undefined {
+  if (value === null) return null;
+  const n = nonNeg(value);
+  return n === null ? undefined : n;
+}
+
+function parseGovernor(value: unknown): RuntimeLiveFile['governor'] {
+  if (!isObj(value)) return null;
+  const pressure = oneOf(value.pressure, GOVERNOR_PRESSURES);
+  const hostPressure = oneOf(value.hostPressure, GOVERNOR_PRESSURES);
+  if (pressure === null || hostPressure === null || typeof value.growthAllowed !== 'boolean') return null;
+  const hostSpareBytes = nonNegOrNull(value.hostSpareBytes);
+  const hostSpareReserveBytes = nonNeg(value.hostSpareReserveBytes);
+  const hostHeadroomBytes = nonNegOrNull(value.hostHeadroomBytes);
+  const publicationsRefused = nonNeg(value.publicationsRefused);
+  const diskStatePublications = nonNeg(value.diskStatePublications);
+  const deniedReservations = nonNeg(value.deniedReservations);
+  const metalOutOfMemory = nonNeg(value.metalOutOfMemory);
+  if (
+    hostSpareBytes === undefined ||
+    hostSpareReserveBytes === null ||
+    hostHeadroomBytes === undefined ||
+    publicationsRefused === null ||
+    diskStatePublications === null ||
+    deniedReservations === null ||
+    metalOutOfMemory === null
+  ) {
+    return null;
+  }
+  return {
+    pressure,
+    hostPressure,
+    growthAllowed: value.growthAllowed,
+    hostSpareBytes,
+    hostSpareReserveBytes,
+    hostHeadroomBytes,
+    publicationsRefused,
+    diskStatePublications,
+    deniedReservations,
+    metalOutOfMemory,
+  };
 }
 
 /**
@@ -489,6 +556,7 @@ export function parseLiveFile(value: unknown): RuntimeLiveFile | null {
     coldCapture: parseColdCapture(value.coldCapture),
     health,
     mem,
+    governor: parseGovernor(value.governor),
     work,
     rates,
     loading,

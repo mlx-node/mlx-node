@@ -12,6 +12,7 @@ import {
   formatBytesParts,
   formatClock,
   formatCount,
+  formatCountNoun,
   formatDayLong,
   formatDuration,
   formatNumber,
@@ -24,6 +25,7 @@ import { byteAxis } from './metrics-view';
 import type {
   HostKind,
   RuntimeLive,
+  RuntimeLiveGovernor,
   RuntimeProcessLive,
   RuntimeSeries,
   SchedSnapshot,
@@ -523,6 +525,34 @@ function laneSentence(state: EngineState): string | null {
   return `${head}: ${counts.join(', ')}.`;
 }
 
+export type GovernorAlertKind = 'none' | 'warning' | 'refused' | 'critical';
+
+/** Classify live memory governor pressure for the Engine page alert and live summary. */
+export function governorAlertKind(governor: RuntimeLiveGovernor | null): GovernorAlertKind {
+  if (governor === null) return 'none';
+  if (governor.pressure === 'critical' || governor.hostPressure === 'critical') {
+    return 'critical';
+  }
+  if (governor.publicationsRefused > 0) return 'refused';
+  if (governor.pressure === 'warning' || governor.hostPressure === 'warning' || !governor.growthAllowed) {
+    return 'warning';
+  }
+  return 'none';
+}
+
+function governorSummarySentence(governor: RuntimeLiveGovernor | null): string | null {
+  switch (governorAlertKind(governor)) {
+    case 'critical':
+      return 'Memory pressure is critical.';
+    case 'refused':
+      return `Prefix cache limited by memory (${formatCountNoun(governor?.publicationsRefused ?? 0, 'save', 'saves')} blocked).`;
+    case 'warning':
+      return 'Memory pressure is high.';
+    default:
+      return null;
+  }
+}
+
 /** The one polite sentence of the Engine page. A rate the server did not send is left out. */
 export function engineSummary(live: RuntimeLive, process: RuntimeProcessLive | null): string {
   const head = `Inference ${STATUS_WORD[live.status]}.`;
@@ -537,6 +567,7 @@ export function engineSummary(live: RuntimeLive, process: RuntimeProcessLive | n
     output === null ? null : `Output ${output} tokens per second.`,
     prefill === null ? null : `Prefill ${prefill} tokens per second.`,
     `Memory ${memory} of the limit.`,
+    governorSummarySentence(process.governor),
   ]
     .filter((part): part is string => part !== null)
     .join(' ');

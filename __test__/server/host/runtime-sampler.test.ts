@@ -6,6 +6,11 @@ import type { ChatResult, ChatStreamProgress, SchedulerStats } from '@mlx-node/c
 import type { SessionCapableModel } from '@mlx-node/lm';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test';
 
+vi.mock('@mlx-node/core', () => ({
+  __internal__: { clearCache: () => {} },
+  memoryStats: () => ({ active: 0, peak: 0, cache: 0, wiredLimit: 0 }),
+}));
+
 import {
   EDGE_COALESCE_MS,
   LIVE_DEAD_AFTER_MS,
@@ -102,7 +107,14 @@ interface FakeState {
 }
 
 /** One resident binding whose admission state the test drives by hand. */
-function fakeBinding(stats: () => Promise<SchedulerStats> = async () => schedStats()) {
+function fakeBinding(
+  stats: () => Promise<SchedulerStats> = async () => schedStats(),
+  identity: { modelId: string; modelType: string; contextWindow: number } = {
+    modelId: 'Qwen3.6-27B',
+    modelType: 'qwen3_5',
+    contextWindow: 262144,
+  },
+) {
   const state: FakeState = {
     live: 0,
     begun: 0,
@@ -129,10 +141,11 @@ function fakeBinding(stats: () => Promise<SchedulerStats> = async () => schedSta
     queueDepthLimit: 16,
     concurrentAdmissionLimit: 4,
     tryIdleProbe: <T>(call: () => Promise<T>): Promise<T> | null => (state.probeRefused ? null : call()),
-    identity: { modelId: 'Qwen3.6-27B', modelType: 'qwen3_5', contextWindow: 262144 },
+    identity,
     servedWindowTokens: 65536,
   };
-  const entry = { names: ['Qwen3.6-27B', 'claude-haiku-4-5'], model, sessions } as unknown as ResidentModel;
+  const names = identity.modelId === 'Qwen3.6-27B' ? ['Qwen3.6-27B', 'claude-haiku-4-5'] : [identity.modelId];
+  const entry = { names, model, sessions } as unknown as ResidentModel;
   return { state, schedulerStats, entry };
 }
 
@@ -698,6 +711,127 @@ describe('runtime sampler', () => {
     });
     await landed();
     expect(readLive().stateCache).toEqual({ dir: resolve('/x'), limitBytes: 123 });
+    expect(readLive().governor).toBeNull();
+  });
+
+  it('the heartbeat carries the state cache limit for an inkling2-only resident', async () => {
+    const { entry } = fakeBinding(undefined, {
+      modelId: 'Inkling-2-Mini',
+      modelType: 'inkling2',
+      contextWindow: 1048576,
+    });
+    start([entry], {
+      models: [{ name: 'Inkling-2-Mini', modelType: 'inkling2', contextWindow: 1048576 }],
+      health: () => ({
+        status: 'ok',
+        memory_governor: { dflash2_states: { disk: { mode: 'persistent', limit_bytes: 456 } } },
+      }),
+      host: {
+        kind: 'serve',
+        port: 8080,
+        get persistPagedCache() {
+          liveBuiltAt = Date.now();
+          return true;
+        },
+        coldCapture: null,
+        cacheDir: '/x',
+      },
+    });
+    await landed();
+    expect(readLive().stateCache).toEqual({ dir: resolve('/x'), limitBytes: 456 });
+  });
+
+  it('the heartbeat suppresses the aggregate state cache limit when inkling2 and qwen3_5 are both resident', async () => {
+    const inkling = fakeBinding(undefined, {
+      modelId: 'Inkling-2-Mini',
+      modelType: 'inkling2',
+      contextWindow: 1048576,
+    });
+    const qwen = fakeBinding();
+    start([inkling.entry, qwen.entry], {
+      models: [
+        { name: 'Inkling-2-Mini', modelType: 'inkling2', contextWindow: 1048576 },
+        { name: 'Qwen3.6-27B', modelType: 'qwen3_5', contextWindow: 262144 },
+      ],
+      health: () => ({
+        status: 'ok',
+        memory_governor: { dflash2_states: { disk: { mode: 'persistent', limit_bytes: 456 } } },
+      }),
+      host: {
+        kind: 'serve',
+        port: 8080,
+        get persistPagedCache() {
+          liveBuiltAt = Date.now();
+          return true;
+        },
+        coldCapture: null,
+        cacheDir: '/x',
+      },
+    });
+    await landed();
+    expect(readLive().stateCache).toEqual({ dir: resolve('/x'), limitBytes: null });
+  });
+
+  it('the heartbeat serializes memory governor pressure and publication counters when present', async () => {
+    const { entry } = fakeBinding();
+    let measured = true;
+    start([entry], {
+      health: () => ({
+        status: 'ok',
+        memory_governor: {
+          pressure: 'warning',
+          denied_reservations: 2,
+          host: {
+            measured,
+            spare: 3_000_000_000,
+            spare_reserve: 4_000_000_000,
+            headroom: 1_500_000_000,
+            system_pressure: 'warning',
+            growth_allowed: false,
+          },
+          counters: {
+            publications_refused: 4,
+            metal_out_of_memory: 0,
+          },
+          dflash2_states: {
+            disk_state_publications: 7,
+            disk: { mode: 'persistent', limit_bytes: 512 },
+          },
+        },
+      }),
+    });
+    await landed();
+    expect(readLive().governor).toEqual({
+      pressure: 'warning',
+      hostPressure: 'warning',
+      growthAllowed: false,
+      hostSpareBytes: 3_000_000_000,
+      hostSpareReserveBytes: 4_000_000_000,
+      hostHeadroomBytes: 1_500_000_000,
+      publicationsRefused: 4,
+      diskStatePublications: 7,
+      deniedReservations: 2,
+      metalOutOfMemory: 0,
+    });
+
+    // When host metrics are not measured, spare and headroom serialize as null.
+    measured = false;
+    await vi.advanceTimersByTimeAsync(5_000);
+    await landed();
+    expect(readLive().governor).toMatchObject({
+      pressure: 'warning',
+      hostPressure: 'warning',
+      growthAllowed: false,
+      hostSpareBytes: null,
+      hostSpareReserveBytes: 4_000_000_000,
+      hostHeadroomBytes: null,
+    });
+  });
+
+  it('the heartbeat reports governor null when memory_governor is absent from health', async () => {
+    start([]);
+    await landed();
+    expect(readLive().governor).toBeNull();
   });
 
   it('the heartbeat carries a relative cache dir as an absolute one', async () => {
@@ -786,9 +920,14 @@ describe('runtime sampler', () => {
   it('no limit when two state-tier models are resident', () => {
     const disk = { mode: 'persistent', limit_bytes: 123 };
     expect(stateRootLimit(disk, ['qwen3_5', 'qwen3_5_moe'])).toBeNull();
+    expect(stateRootLimit(disk, ['inkling2'])).toBe(123);
+    expect(stateRootLimit(disk, ['inkling2', 'qwen3_5'])).toBeNull();
+    expect(stateRootLimit(disk, ['inkling2', 'qwen3_5_moe'])).toBeNull();
+    expect(stateRootLimit(disk, ['inkling2', 'qwen3'])).toBe(123);
     expect(stateRootLimit(disk, ['qwen3_5', ''])).toBeNull();
     expect(stateRootLimit(disk, ['qwen3_5', 'qwen3'])).toBe(123);
     expect(stateRootLimit(disk, ['qwen4_exp'])).toBeNull();
+    expect(stateRootLimit(disk, ['hy_v4_flash'])).toBeNull();
     expect(stateRootLimit(undefined, ['qwen3_5'])).toBeNull();
   });
 
