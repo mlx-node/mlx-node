@@ -3631,6 +3631,7 @@ impl HybridSchedulerBackend for Inkling2Inner {
                                 keep_prev_checkpoint: false,
                                 enqueue_write_behind: false,
                                 is_head: false,
+                                allow_staging_wait: false,
                                 now,
                             },
                         );
@@ -14153,6 +14154,7 @@ pub(crate) mod tests {
                             keep_prev_checkpoint: true,
                             enqueue_write_behind: true,
                             is_head,
+                            allow_staging_wait: false,
                             now: 0.0,
                         },
                     )
@@ -21035,6 +21037,25 @@ pub(crate) mod tests {
                 .state_store
                 .disk_counters()
                 .disk_state_publications,
+            0,
+            "disk_state_publications must remain 0 while id_ok's Global KV chain is still owed"
+        );
+        {
+            let rt = inner.paged.as_mut().unwrap();
+            assert!(
+                rt.state_store
+                    .flush_to_disk(&rt.coordinator, Instant::now() + Duration::from_secs(10)),
+                "flushing id_ok's owed Global KV chain must succeed"
+            );
+        }
+        assert_eq!(
+            inner
+                .paged
+                .as_ref()
+                .unwrap()
+                .state_store
+                .disk_counters()
+                .disk_state_publications,
             1
         );
 
@@ -21487,6 +21508,212 @@ pub(crate) mod tests {
                 "SWA-only idle-owner reclaim must NOT evict unrelated Checkpoint StateStore entry"
             );
         }
+    }
+
+    /// Codex Round 2 Finding 1 wiring regression: `finalize_paged_turn` sets
+    /// `CaptureOptions::allow_staging_wait = true` ONLY when no other scheduled lane is active on
+    /// the shared model thread (`rt.active_scheduled_seqs.iter().all(|&id| id == seq_id)`).
+    /// - Contended turn-end (another lane `seq 10` is in `active_scheduled_seqs`, even after
+    ///   `scheduled_turn_closed(seq_1)` removed `seq 1` so `active_scheduled_seqs == {10}`):
+    ///   `finalize_paged_turn` returns immediately (< 50ms) when staging is busy, allowing
+    ///   `seq 10` to advance without stalling!
+    /// - Uncontended turn-end (`active_scheduled_seqs` has no other lane): `finalize_paged_turn`
+    ///   waits briefly for a fast-completing write (~30ms) to release staging and publishes its
+    ///   turn-end `Ordinary` state direct-to-SSD!
+    #[test]
+    fn finalize_paged_turn_allows_staging_wait_only_when_uncontended() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
+            return;
+        }
+        use crate::cache_limit::CacheLimitCoordinator;
+        use crate::disk_tier::store::StateClass;
+        use crate::disk_tier::{CacheDisk, DiskTierOptions};
+        use crate::engine::backend::PagedBackend;
+        use crate::engine::governor::governor::{Governor, ModelRegistration};
+        use crate::engine::governor::host::Pressure;
+        use crate::engine::hybrid_scheduler::HybridSchedulerBackend;
+        use crate::models::inkling2::kv_cache::{
+            Inkling2KVCacheCoordinator, default_inkling2_kv_format,
+        };
+        use crate::models::inkling2::paged_forward::Inkling2PagedRuntime;
+        use crate::models::inkling2::short_conv::Inkling2ShortConvState;
+        use crate::models::inkling2::state_disk::{CaptureOptions, Inkling2StateGeometry};
+
+        let temp_root = std::env::temp_dir().join(format!(
+            "inkling2-r2-f1-finalize-wait-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&temp_root).unwrap();
+        let disk_opts = DiskTierOptions {
+            cache_disk: CacheDisk::Bytes(64u64 << 20),
+            persistent: false,
+            cache_dir: None,
+            temp_root: Some(temp_root.clone()),
+        };
+
+        let hc = Arc::new(CacheLimitCoordinator::new_for_test());
+        let io = PressureGovernorIo::new(Arc::clone(&hc), 16 << 20, Pressure::Warning);
+        let gov: &'static Governor = Box::leak(Box::new(Governor::new(
+            Arc::clone(&io) as Arc<dyn crate::engine::governor::governor::GovernorIo>
+        )));
+        let reg = gov
+            .register_model(ModelRegistration {
+                model_id: 341,
+                hard_budget: 512 << 20,
+                untracked: 0,
+                page_bytes: 1 << 20,
+            })
+            .expect("reg");
+
+        let mut inner = build_synthetic_dflash2_inner_with_window(256, None, 16, 4);
+        let recency = Arc::clone(&inner.cache_recency);
+        let kv = Inkling2KVCacheCoordinator::new_extent_grown_for_test(
+            &inner.config,
+            default_inkling2_kv_format(),
+            32,
+            512,
+            32,
+            4,
+            16,
+            16,
+            4,
+            Arc::clone(&recency),
+        )
+        .expect("coord");
+        let mut rt = Inkling2PagedRuntime::from_coordinator(kv, 32, recency);
+        let geom =
+            Inkling2StateGeometry::from_coordinator(&inner.config, &rt.coordinator).expect("geom");
+        rt.state_store.set_geometry(geom);
+        rt.state_store.attach_host_budget_to(Arc::clone(&hc));
+        inner.paged = Some(rt);
+        inner.memory_registration = Some(reg);
+        assert!(inner.attach_state_disk(&disk_opts, || None).is_some());
+
+        let conv = Inkling2ShortConvState::new(
+            inner.config.num_layer_visits(),
+            inner.config.sconv_kernel_size,
+            inner.config.num_key_value_heads * inner.config.head_dim,
+            inner.config.hidden_size,
+            crate::array::DType::BFloat16,
+        )
+        .expect("conv");
+
+        let toks_busy: Vec<u32> = (100u32..164u32).collect();
+        let toks_contended: Vec<u32> = (200u32..264u32).collect();
+        let toks_uncontended: Vec<u32> = (300u32..364u32).collect();
+        let toks_peer: Vec<u32> = (400u32..436u32).collect();
+
+        // 1. Seed a paused in-flight direct-to-SSD write that holds `staging`, plus peer lane 10
+        //    and finalizing turns 1 (contended) and 2 (uncontended).
+        let pause = {
+            let rt = inner.paged.as_mut().unwrap();
+            rt.coordinator.reset_scheduled_request(9).unwrap();
+            rt.coordinator.record_tokens_all(9, &toks_busy).unwrap();
+            rt.coordinator.reset_scheduled_request(10).unwrap();
+            rt.coordinator.record_tokens_all(10, &toks_peer).unwrap();
+            rt.coordinator.reset_scheduled_request(1).unwrap();
+            rt.coordinator
+                .record_tokens_all(1, &toks_contended)
+                .unwrap();
+            rt.conv_states.insert(1, conv.clone());
+            rt.record_block_boundary_conv(1, 64);
+            rt.coordinator.reset_scheduled_request(2).unwrap();
+            rt.coordinator
+                .record_tokens_all(2, &toks_uncontended)
+                .unwrap();
+            rt.conv_states.insert(2, conv.clone());
+            rt.record_block_boundary_conv(2, 64);
+
+            let pause = rt
+                .state_store
+                .disk
+                .as_ref()
+                .unwrap()
+                .tier
+                .manager
+                .pause_writer_for_test()
+                .expect("pause writer");
+            rt.state_store
+                .capture_boundary_with_window_and_options(
+                    &mut rt.coordinator,
+                    &conv,
+                    9,
+                    &toks_busy,
+                    64,
+                    951,
+                    StateClass::Ordinary,
+                    None,
+                    Some((gov, 341)),
+                    CaptureOptions::default(),
+                )
+                .expect("seed busy staging")
+                .expect("id_busy");
+            assert!(!rt.state_store.disk.as_ref().unwrap().staging_free());
+            pause
+        };
+
+        // 2. Contended `finalize_paged_turn` for seq 1 while peer seq 10 is active
+        //    (mirroring `finish_completed`, where `scheduled_turn_closed(1)` already removed 1,
+        //    leaving `active_scheduled_seqs == {10}`!): MUST return in < 50ms without waiting!
+        inner.set_active_scheduled_seqs(&[1, 10]);
+        inner.scheduled_turn_closed(1);
+        inner.activate_paged_seq(1).unwrap();
+        let t_contended = Instant::now();
+        inner.finalize_paged_turn(true, 952);
+        let contended_elapsed = t_contended.elapsed();
+        assert!(
+            contended_elapsed < Duration::from_millis(50),
+            "contended finalize_paged_turn must NOT wait 250ms while peer lane 10 is active (elapsed={contended_elapsed:?})"
+        );
+        {
+            let rt = inner.paged.as_mut().unwrap();
+            let mut q = toks_contended.clone();
+            q.push(999);
+            assert!(
+                rt.state_store
+                    .lookup_deepest_restorable(&rt.coordinator, &q, 952)
+                    .is_none(),
+                "contended finalize_paged_turn must skip SSD capture when staging is busy"
+            );
+            // Peer decode lane 10 advances freely.
+            rt.coordinator.record_tokens_all(10, &[888]).unwrap();
+            assert_eq!(
+                rt.coordinator.request_token_count_all(10).unwrap(),
+                toks_peer.len() as u32 + 1
+            );
+        }
+
+        // 3. Uncontended `finalize_paged_turn` for seq 2 (`active_scheduled_seqs` empty after
+        //    peer seq 10 closes): MUST wait briefly (~30ms) for `pause` to release staging and
+        //    publish seq 2's turn-end Ordinary state direct-to-SSD!
+        inner.scheduled_turn_closed(10);
+        inner.activate_paged_seq(2).unwrap();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            drop(pause);
+        });
+        inner.finalize_paged_turn(true, 953);
+        releaser.join().expect("releaser");
+        {
+            let rt = inner.paged.as_mut().unwrap();
+            let mut q = toks_uncontended.clone();
+            q.push(999);
+            assert!(
+                rt.state_store
+                    .lookup_deepest_restorable(&rt.coordinator, &q, 953)
+                    .is_some(),
+                "uncontended finalize_paged_turn must wait briefly for staging and publish turn-end state"
+            );
+            assert!(
+                rt.state_store
+                    .flush_to_disk(&rt.coordinator, Instant::now() + Duration::from_secs(10)),
+                "flushing both direct-to-SSD publishes must succeed"
+            );
+            assert_eq!(rt.state_store.disk_counters().disk_state_publications, 2);
+        }
+
+        let _ = inner.close_state_disk(Instant::now() + Duration::from_secs(5));
+        let _ = std::fs::remove_dir_all(&temp_root);
     }
 }
 

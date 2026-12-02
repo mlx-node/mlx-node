@@ -80,41 +80,6 @@ impl ColdCacheManager {
         }
     }
 
-    /// Marks `key` as used now both in the index and on disk (updating its
-    /// backing file's `mtime`), so a subsequent restart's `rebuild_index`
-    /// preserves its LRU recency relative to objects written earlier (such as
-    /// KV chain blocks persisted after a state blob).
-    ///
-    /// Fail-open on I/O errors: if opening the file or updating its timestamp
-    /// fails, the in-memory `last_access` is still refreshed when `key` is
-    /// indexed.
-    pub fn touch_on_disk(&self, key: &ColdCacheKey) {
-        let _hold = self.hold_keys(vec![*key]);
-        let file_name = {
-            let Ok(index) = self.shared.index.lock() else {
-                return;
-            };
-            let Some(entry) = index.entries.get(key) else {
-                return;
-            };
-            entry.file_name.clone()
-        };
-        let touched_at = SystemTime::now();
-        if let Ok(file) = self.shared.root.open_existing(&file_name) {
-            let _ = file.set_times(std::fs::FileTimes::new().set_modified(touched_at));
-        }
-        let touched_tick = touched_at
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        if let Ok(mut index) = self.shared.index.lock()
-            && let Some(entry) = index.entries.get_mut(key)
-            && entry.file_name == file_name
-        {
-            entry.last_access = entry.last_access.max(touched_tick);
-        }
-    }
-
     /// Atomically verifies that every `(key, group)` in `checks` is indexed
     /// AND backed by a live regular file on disk, refreshing LRU recency on
     /// all of them when the full set is intact.
@@ -410,59 +375,6 @@ mod tests {
         assert!(!manager.contains_in(&third, ColdGroup::HybridDraft));
         assert!(manager.total_bytes() < before);
         assert!(manager.contains_in(&other, ColdGroup::ConvState));
-        let _ = fs::remove_dir_all(dir);
-    }
-
-    /// `touch_on_disk` updates the backing file's on-disk `mtime` so a restart
-    /// (`rebuild_index`) preserves the touched object as newer than objects
-    /// written after it, preventing quota eviction from dropping it first.
-    #[test]
-    fn touch_on_disk_persists_mtime_and_lru_order_across_reopen() {
-        let probe = root("touch-disk-probe");
-        let one = {
-            let manager = ColdCacheManager::open_at(probe.clone(), 1 << 30, 0, 4).unwrap();
-            state(&manager, ColdGroup::HybridDraft, 9, 100);
-            manager.total_bytes()
-        };
-        let _ = fs::remove_dir_all(probe);
-
-        let dir = root("touch-disk");
-        let quota = one * 5 / 2;
-        let (first, second) = {
-            let manager = ColdCacheManager::open_at(dir.clone(), quota, 0, 4).unwrap();
-            let first = state(&manager, ColdGroup::HybridDraft, 1, 100);
-            let second = state(&manager, ColdGroup::HybridDraft, 2, 100);
-            // Force `first` strictly older than `second` on disk, then refresh
-            // `first` with `touch_on_disk`.
-            assert!(manager.set_modified(&first, 1_000_000_000));
-            assert!(manager.set_modified(&second, 2_000_000_000));
-            manager.touch_on_disk(&first);
-            (first, second)
-        };
-
-        // Reopen from disk so `rebuild_index` initializes `last_access` solely
-        // from on-disk `mtime`.
-        let reopened = ColdCacheManager::open_at(dir.clone(), quota, 0, 4).unwrap();
-        let first_mtime = reopened.modified(&first).expect("first indexed on reopen");
-        let second_mtime = reopened
-            .modified(&second)
-            .expect("second indexed on reopen");
-        assert!(
-            first_mtime > second_mtime,
-            "touch_on_disk must persist a newer on-disk mtime ({first_mtime} vs {second_mtime})"
-        );
-
-        let third = state(&reopened, ColdGroup::HybridDraft, 3, 100);
-        assert!(
-            reopened.contains_in(&first, ColdGroup::HybridDraft),
-            "on-disk touched object must survive restart quota eviction"
-        );
-        assert!(
-            !reopened.contains_in(&second, ColdGroup::HybridDraft),
-            "older untouched object must be evicted first after restart"
-        );
-        assert!(reopened.contains_in(&third, ColdGroup::HybridDraft));
-        drop(reopened);
         let _ = fs::remove_dir_all(dir);
     }
 }

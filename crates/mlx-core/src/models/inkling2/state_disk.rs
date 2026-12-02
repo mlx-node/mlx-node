@@ -1153,6 +1153,12 @@ pub(crate) struct CaptureOptions {
     /// Persistent prompt head (`Splash Cache::persist(..., head = true)`): survives superseding
     /// ordinary turns on a persistent SSD tier.
     pub(crate) is_head: bool,
+    /// When `true` and publishing `StateClass::Ordinary` via Tier 2 direct-to-SSD, allow a
+    /// bounded wait (<= 250ms) for an in-flight write to return the staging buffer.
+    /// Must ONLY be set on uncontended turn-end `finalize_paged_turn` (never during scheduled
+    /// prefill, never for `Checkpoint`, and never when another scheduled lane is active on the
+    /// shared model thread).
+    pub(crate) allow_staging_wait: bool,
     /// Governor clock timestamp (`governor.now()`) for `WriteBehind::record_published`.
     pub(crate) now: f64,
 }
@@ -1163,6 +1169,7 @@ impl Default for CaptureOptions {
             keep_prev_checkpoint: false,
             enqueue_write_behind: true,
             is_head: false,
+            allow_staging_wait: false,
             now: 0.0,
         }
     }
@@ -1228,8 +1235,10 @@ struct PendingRelabel {
 /// [`Inkling2StateStore::capture_boundary_to_disk`].
 ///
 /// Neither increments `disk_state_publications` / `checkpoints_published` / `ordinary_published`
-/// nor retires `retire_prev_cp` until the writer thread confirms `id`'s state blob landed on SSD.
-/// If the write fails, `retire_prev_cp` remains intact and `seq_checkpoints[seq_id]` restores to it.
+/// nor retires `retire_prev_cp` until BOTH `id`'s state blob AND its complete Global KV chain are
+/// confirmed durable on SSD (`copy.landed && !copy.chain_owed`). If either the state blob write or
+/// a subsequent KV chain block write fails, `retire_prev_cp` remains intact and
+/// `seq_checkpoints[seq_id]` restores to it.
 #[derive(Clone, Copy, Debug)]
 struct PendingDirectPublish {
     id: EntryId,
@@ -1266,9 +1275,11 @@ pub(crate) struct Inkling2StateDisk {
     /// `entry.disk()` remains `Some(DiskCopy { landed: true, .. })` and `engine.staging` stays
     /// free for concurrent restores throughout the rewrite).
     pending_relabel: Option<PendingRelabel>,
-    /// In-flight direct-to-SSD publication awaiting confirmed landing before retiring `prev_cp`
-    /// and incrementing `disk_state_publications`.
-    pending_direct_publish: Option<PendingDirectPublish>,
+    /// Direct-to-SSD publications awaiting confirmed durability of BOTH their state blob AND their
+    /// full Global KV chain (`landed && !chain_owed`) before retiring `retire_prev_cp` and
+    /// incrementing `disk_state_publications`. Multiple entries may be tracked simultaneously
+    /// because `staging` frees as soon as a blob lands while its KV chain is still draining.
+    pending_direct_publishes: Vec<PendingDirectPublish>,
 }
 
 impl Deref for Inkling2StateDisk {
@@ -1311,7 +1322,7 @@ impl Inkling2StateDisk {
             relabel_tx,
             relabel_rx,
             pending_relabel: None,
-            pending_direct_publish: None,
+            pending_direct_publishes: Vec::new(),
         })
     }
 
@@ -2084,7 +2095,13 @@ impl Inkling2StateStore {
                             tier.manager.remove(&key);
                         });
                     }
-                    self.seq_checkpoints.retain(|_, v| *v != id);
+                    let is_pending_direct = self
+                        .disk
+                        .as_ref()
+                        .is_some_and(|d| d.pending_direct_publishes.iter().any(|p| p.id == id));
+                    if !is_pending_direct {
+                        self.seq_checkpoints.retain(|_, v| *v != id);
+                    }
                     self.clear_window_tracking(id);
                     self.clear_upgrade_tracking(id);
                     self.prompt_heads.remove(&id);
@@ -2093,6 +2110,11 @@ impl Inkling2StateStore {
                 }
             }
         }
+        if self.reconcile_pending_direct_publishes() {
+            changed = true;
+        }
+        self.seq_checkpoints
+            .retain(|_, id| self.store.get(*id).is_some());
         if changed {
             self.sync_host_budget();
         }
@@ -2913,7 +2935,7 @@ impl Inkling2StateStore {
         self.demote_ram_on_durable.clear();
         if let Some(disk) = self.disk.as_mut() {
             disk.preserve_entry_on_state_failure = None;
-            disk.pending_direct_publish = None;
+            disk.pending_direct_publishes.clear();
         }
         let ids: Vec<EntryId> = self.store.entries().map(Entry::id).collect();
         for id in ids {
@@ -2978,7 +3000,7 @@ impl Inkling2StateStore {
         self.demote_ram_on_durable.clear();
         if let Some(disk) = self.disk.as_mut() {
             disk.preserve_entry_on_state_failure = None;
-            disk.pending_direct_publish = None;
+            disk.pending_direct_publishes.clear();
         }
         self.sync_host_budget();
     }
@@ -3557,10 +3579,12 @@ impl Inkling2StateStore {
         // Drain any already-landed completion before deciding whether staging is free.
         let _ = self.poll_offload(coordinator);
 
-        // For `StateClass::Ordinary` (turn-end / prompt-junction), wait briefly (<= 250ms)
-        // for an in-flight write to return `staging` so a short turn's `finalize_paged_turn`
-        // does not lose the race to its own prompt-junction write. Checkpoints skip immediately.
-        if class == StateClass::Ordinary {
+        // Only uncontended turn-end `StateClass::Ordinary` captures (`allow_staging_wait == true`)
+        // may wait briefly (<= 250ms) for an in-flight write to return `staging` so a short
+        // uncontended turn's `finalize_paged_turn` does not lose the race to its own
+        // prompt-junction write. Scheduled prefill captures, checkpoints, and contended turns
+        // (`allow_staging_wait == false`) return immediately without stalling the model thread.
+        if opts.allow_staging_wait && class == StateClass::Ordinary {
             let wait_deadline = Instant::now() + Duration::from_millis(250);
             loop {
                 let should_wait = self.disk.as_ref().is_some_and(|d| {
@@ -3597,6 +3621,8 @@ impl Inkling2StateStore {
                 } else {
                     StateClass::Ordinary
                 };
+                let existing_durable = existing.ram().is_some()
+                    || existing.disk().is_some_and(|c| c.landed && !c.chain_owed);
                 let chain_re_registered = !self.chain_is_hot(coordinator, old_id);
                 if chain_re_registered {
                     coordinator
@@ -3614,6 +3640,7 @@ impl Inkling2StateStore {
                 if let Some(prev_cp) = self.seq_checkpoints.remove(&seq_id)
                     && !opts.keep_prev_checkpoint
                     && prev_cp != old_id
+                    && existing_durable
                 {
                     self.retire_entry(prev_cp);
                 }
@@ -3883,7 +3910,7 @@ impl Inkling2StateStore {
                         key,
                         _hold: Some(write_hold),
                     });
-                    disk.pending_direct_publish = Some(PendingDirectPublish {
+                    disk.pending_direct_publishes.push(PendingDirectPublish {
                         id,
                         seq_id,
                         retire_prev_cp,
@@ -3906,9 +3933,10 @@ impl Inkling2StateStore {
         }
 
         // Enqueue succeeded: keep `prev_cp` intact and defer `disk_state_publications` /
-        // `checkpoints_published` / `ordinary_published` until `reconcile_pending_direct_publish`
-        // observes a confirmed SSD landing (so a writer-thread failure never destroys `prev_cp`
-        // or falsely increments publication counters).
+        // `checkpoints_published` / `ordinary_published` until `reconcile_pending_direct_publishes`
+        // observes BOTH a landed state blob AND a durable Global KV chain (`!chain_owed`), so
+        // neither a blob write failure nor a subsequent KV chain failure ever destroys `prev_cp`
+        // or falsely increments publication counters.
         if geom.draft_window_span_bytes > 0 {
             if has_draft_window {
                 self.clear_window_tracking(id);
@@ -4326,6 +4354,7 @@ impl Inkling2StateStore {
                     copy.chain_owed = false;
                 }
                 self.store.replace_ram(old_id, anchor);
+                let _ = self.reconcile_pending_direct_publishes();
                 if let Some(dw) = self
                     .store
                     .get(old_id)
@@ -4439,6 +4468,7 @@ impl Inkling2StateStore {
                     // replace its RAM anchor (updating `cached_bytes`), preserve/upgrade
                     // `Ordinary` class and recency, and record the pending disk upgrade.
                     self.store.replace_ram(old_id, anchor);
+                    let _ = self.reconcile_pending_direct_publishes();
                     if let Some(dw) = self
                         .store
                         .get(old_id)
@@ -4591,12 +4621,60 @@ impl Inkling2StateStore {
                 });
             }
         }
+        let mut transitive_prevs: Vec<EntryId> = Vec::new();
+        if let Some(disk) = self.disk.as_mut()
+            && !disk.pending_direct_publishes.is_empty()
+        {
+            let mut removed: Vec<PendingDirectPublish> = Vec::new();
+            disk.pending_direct_publishes.retain(|p| {
+                if p.id == id {
+                    removed.push(*p);
+                    false
+                } else {
+                    true
+                }
+            });
+            for rem in removed {
+                let mut handed_off = false;
+                for other in &mut disk.pending_direct_publishes {
+                    if other.retire_prev_cp == Some(rem.id) {
+                        other.retire_prev_cp = rem.retire_prev_cp.filter(|&p| p != other.id);
+                        handed_off = true;
+                    }
+                }
+                if !handed_off
+                    && let Some(prev_cp) = rem.retire_prev_cp
+                    && prev_cp != id
+                {
+                    transitive_prevs.push(prev_cp);
+                }
+            }
+        }
         self.seq_checkpoints.retain(|_, v| *v != id);
         self.clear_window_tracking(id);
         self.clear_upgrade_tracking(id);
         self.prompt_heads.remove(&id);
         self.store.remove(id);
         self.sync_host_budget();
+        for prev_cp in transitive_prevs {
+            let referenced_by_pending = self.disk.as_ref().is_some_and(|d| {
+                d.pending_direct_publishes
+                    .iter()
+                    .any(|p| p.id == prev_cp || p.retire_prev_cp == Some(prev_cp))
+            });
+            let can_retire = !referenced_by_pending
+                && self
+                    .store
+                    .get(prev_cp)
+                    .is_some_and(|e| e.checkpoint() && !self.store.in_use(e.mark()))
+                && self
+                    .disk
+                    .as_ref()
+                    .is_none_or(|d| d.pending_write_id() != Some(prev_cp));
+            if can_retire {
+                self.retire_entry(prev_cp);
+            }
+        }
     }
 
     /// Enqueue an off-thread `LabelPromote` rewrite on `ColdCacheManager`'s writer thread under
@@ -5410,11 +5488,12 @@ impl Inkling2StateStore {
             disk.counters.offload_failures += step.offload_failures;
             step
         };
+        let direct_reconciled = self.reconcile_pending_direct_publishes();
         if step.staged {
             self.spill_backoff.remove(&id);
             self.recent_failed_spills.remove(&id);
         }
-        if step.resync {
+        if step.resync || direct_reconciled {
             self.prune_entry_tracking();
             self.sync_marks(coordinator);
             self.sync_host_budget();
@@ -5447,72 +5526,117 @@ impl Inkling2StateStore {
         step.status
     }
 
-    /// Reconcile a deferred direct-to-SSD publication (`capture_boundary_to_disk`) once its
-    /// `engine.pending` write completes on the writer thread:
-    /// - On confirmed landing (`copy.landed == true`): increment `disk_state_publications` and
-    ///   `checkpoints_published` / `ordinary_published`, then safely retire `retire_prev_cp` if it
-    ///   is still an unpinned, non-in-flight `Checkpoint`.
-    /// - On write failure: do NOT increment publication counters, preserve `retire_prev_cp` intact
-    ///   (restoring `seq_checkpoints[seq_id]` to it if still pointing at the failed `id`), and
-    ///   increment `self.publication_refusals`.
-    fn reconcile_pending_direct_publish(&mut self, state_failed_id: Option<EntryId>) -> bool {
-        let Some(pending) = self.disk.as_ref().and_then(|d| d.pending_direct_publish) else {
+    /// Reconcile deferred direct-to-SSD publications (`capture_boundary_to_disk`) once BOTH their
+    /// state blob AND their entire Global KV chain are verified durable (or once they fail / are
+    /// upgraded to RAM):
+    /// - **Case A (Entry gone — blob write failed, KV `chain_step` failed / invalidated, evicted
+    ///   while `chain_owed`, or retired as unwritable)**: do NOT increment publication counters,
+    ///   preserve `retire_prev_cp` intact (restoring `seq_checkpoints[seq_id]` to it if still
+    ///   pointing at the failed `id`, and handing `retire_prev_cp` forward if a newer pending
+    ///   direct publish referenced `id`), increment `self.publication_refusals`, and drop `pending`.
+    /// - **Case B (Durable — `disk.landed && !disk.chain_owed`, OR upgraded to RAM)**:
+    ///   increment `disk_state_publications` when `disk_durable`, increment `checkpoints_published`
+    ///   / `ordinary_published` when `!has_ram` (avoiding double-counting when RAM upgrade already
+    ///   counted it), safely retire `retire_prev_cp` if still an unpinned, non-in-flight
+    ///   `Checkpoint` not referenced by any remaining pending direct publish, and drop `pending`.
+    /// - **Case C (Still `!landed || chain_owed` and disk-only)**: keep `pending` tracked and
+    ///   keep `retire_prev_cp` alive!
+    fn reconcile_pending_direct_publishes(&mut self) -> bool {
+        let Some(mut pending_list) = self
+            .disk
+            .as_mut()
+            .filter(|d| !d.pending_direct_publishes.is_empty())
+            .map(|d| std::mem::take(&mut d.pending_direct_publishes))
+        else {
             return false;
         };
-        let still_in_flight = self.disk.as_ref().is_some_and(|d| {
-            d.engine
-                .pending
-                .as_ref()
-                .is_some_and(|w| w.id == pending.id)
-        });
-        if still_in_flight {
-            return false;
-        }
-        if let Some(disk) = self.disk.as_mut() {
-            disk.pending_direct_publish = None;
-        }
-        let landed_ok = state_failed_id != Some(pending.id)
-            && self
-                .store
-                .get(pending.id)
-                .is_some_and(|e| e.disk().is_some_and(|c| c.landed));
-        if landed_ok {
-            if let Some(disk) = self.disk.as_mut() {
-                disk.counters.disk_state_publications += 1;
-            }
-            if pending.is_checkpoint {
-                self.checkpoints_published += 1;
+
+        let mut remaining: Vec<PendingDirectPublish> = Vec::with_capacity(pending_list.len());
+        let mut to_retire: Vec<EntryId> = Vec::new();
+        let mut changed = false;
+
+        let mut idx = 0;
+        while idx < pending_list.len() {
+            let pending = pending_list[idx];
+            idx += 1;
+
+            let (entry_missing_or_empty, has_ram, disk_durable) = match self.store.get(pending.id) {
+                None => (true, false, false),
+                Some(entry) => {
+                    let has_ram = entry.ram().is_some();
+                    let disk_copy = entry.disk().copied();
+                    let disk_durable = disk_copy.is_some_and(|c| c.landed && !c.chain_owed);
+                    (!has_ram && disk_copy.is_none(), has_ram, disk_durable)
+                }
+            };
+
+            if entry_missing_or_empty {
+                // Case A: failed or dropped before becoming durable.
+                changed = true;
+                self.publication_refusals = self.publication_refusals.saturating_add(1);
+                if self.seq_checkpoints.get(&pending.seq_id) == Some(&pending.id) {
+                    if let Some(prev_cp) = pending.retire_prev_cp
+                        && self.store.get(prev_cp).is_some_and(Entry::checkpoint)
+                    {
+                        self.seq_checkpoints.insert(pending.seq_id, prev_cp);
+                    } else {
+                        self.seq_checkpoints.remove(&pending.seq_id);
+                    }
+                }
+                for other in remaining.iter_mut().chain(pending_list[idx..].iter_mut()) {
+                    if other.retire_prev_cp == Some(pending.id) {
+                        other.retire_prev_cp = pending.retire_prev_cp.filter(|&p| p != other.id);
+                    }
+                }
+            } else if disk_durable || has_ram {
+                // Case B: durably backed on SSD (both state blob AND full KV chain) or upgraded to RAM.
+                changed = true;
+                if disk_durable && let Some(disk) = self.disk.as_mut() {
+                    disk.counters.disk_state_publications += 1;
+                }
+                if !has_ram {
+                    if pending.is_checkpoint {
+                        self.checkpoints_published += 1;
+                    } else {
+                        self.ordinary_published += 1;
+                    }
+                }
+                if let Some(prev_cp) = pending.retire_prev_cp
+                    && prev_cp != pending.id
+                {
+                    to_retire.push(prev_cp);
+                }
             } else {
-                self.ordinary_published += 1;
+                // Case C: still `!landed || chain_owed` -> keep waiting and preserve `retire_prev_cp`.
+                remaining.push(pending);
             }
-            if let Some(prev_cp) = pending.retire_prev_cp
-                && prev_cp != pending.id
-            {
-                let can_retire = self
+        }
+
+        if let Some(disk) = self.disk.as_mut() {
+            disk.pending_direct_publishes = remaining;
+        }
+
+        for prev_cp in to_retire {
+            let referenced_by_pending = self.disk.as_ref().is_some_and(|d| {
+                d.pending_direct_publishes
+                    .iter()
+                    .any(|p| p.id == prev_cp || p.retire_prev_cp == Some(prev_cp))
+            });
+            let can_retire = !referenced_by_pending
+                && self
                     .store
                     .get(prev_cp)
                     .is_some_and(|e| e.checkpoint() && !self.store.in_use(e.mark()))
-                    && self
-                        .disk
-                        .as_ref()
-                        .is_none_or(|d| d.pending_write_id() != Some(prev_cp));
-                if can_retire {
-                    self.retire_entry(prev_cp);
-                }
-            }
-        } else {
-            self.publication_refusals = self.publication_refusals.saturating_add(1);
-            if self.seq_checkpoints.get(&pending.seq_id) == Some(&pending.id) {
-                if let Some(prev_cp) = pending.retire_prev_cp
-                    && self.store.get(prev_cp).is_some_and(Entry::checkpoint)
-                {
-                    self.seq_checkpoints.insert(pending.seq_id, prev_cp);
-                } else {
-                    self.seq_checkpoints.remove(&pending.seq_id);
-                }
+                && self
+                    .disk
+                    .as_ref()
+                    .is_none_or(|d| d.pending_write_id() != Some(prev_cp));
+            if can_retire {
+                self.retire_entry(prev_cp);
             }
         }
-        true
+
+        changed
     }
 
     /// Poll completed SSD writes & LRU evictions from `ColdCacheManager`.
@@ -5540,7 +5664,7 @@ impl Inkling2StateStore {
             (out, relabel_out)
         };
         let state_failed_id = out.state_failed_id.or(relabel_out.failed_id);
-        let direct_reconciled = self.reconcile_pending_direct_publish(state_failed_id);
+        let direct_reconciled = self.reconcile_pending_direct_publishes();
         let mut failed_ids = self.reconcile_spill_outcome(
             coordinator,
             pending_before,
@@ -5601,7 +5725,9 @@ impl Inkling2StateStore {
         deadline: Instant,
     ) -> bool {
         if self.disk.as_ref().is_some_and(|d| d.tier.is_closed()) {
-            if self.retire_unwritable_incomplete_disk_copies() {
+            let retired = self.retire_unwritable_incomplete_disk_copies();
+            let direct_reconciled = self.reconcile_pending_direct_publishes();
+            if retired || direct_reconciled {
                 self.prune_entry_tracking();
                 self.sync_marks(coordinator);
                 return true;
@@ -5622,6 +5748,7 @@ impl Inkling2StateStore {
             disk.counters.offload_failures += out.offload_failures;
             out
         };
+        let direct_reconciled = self.reconcile_pending_direct_publishes();
         let failed_ids = if out.step.failed {
             self.reconcile_spill_outcome(
                 coordinator,
@@ -5640,7 +5767,7 @@ impl Inkling2StateStore {
             self.reconcile_completed_disk_repairs();
             demoted = self.demote_requested_ram();
         }
-        if out.step.failed || out.step.landed_all || retired || demoted {
+        if out.step.failed || out.step.landed_all || direct_reconciled || retired || demoted {
             self.prune_entry_tracking();
             self.sync_marks(coordinator);
         }
@@ -5648,7 +5775,12 @@ impl Inkling2StateStore {
             self.trim_ram_to_cap_inner(coordinator, None, &failed_ids);
         }
         self.sync_host_budget();
-        out.step.enqueued > 0 || out.step.landed_all || out.step.failed || retired || demoted
+        out.step.enqueued > 0
+            || out.step.landed_all
+            || out.step.failed
+            || direct_reconciled
+            || retired
+            || demoted
     }
 
     /// Drive queued SSD upgrades/repairs (`PendingDiskUpgrade::InPlace` and `Repair`) whose
@@ -5785,7 +5917,7 @@ impl Inkling2StateStore {
             (out, relabel_out)
         };
         let state_failed_id = out.state_failed_id.or(relabel_out.failed_id);
-        let direct_reconciled = self.reconcile_pending_direct_publish(state_failed_id);
+        let direct_reconciled = self.reconcile_pending_direct_publishes();
         let mut failed_ids = self.reconcile_spill_outcome(
             coordinator,
             pending_before,
@@ -6092,11 +6224,16 @@ impl Inkling2StateStore {
             all_flushed &= disk.tier.close(deadline);
         }
         let _ = self.poll_offload(coordinator);
-        if !persistent && let Some(disk) = self.disk.as_mut() {
-            disk.engine.strip_disk_copies(&mut self.store);
-            disk.preserve_entry_on_state_failure = None;
-            disk.pending_relabel = None;
-            disk.pending_direct_publish = None;
+        if !persistent {
+            if let Some(disk) = self.disk.as_mut() {
+                disk.engine.strip_disk_copies(&mut self.store);
+                disk.preserve_entry_on_state_failure = None;
+                disk.pending_relabel = None;
+            }
+            let _ = self.reconcile_pending_direct_publishes();
+            if let Some(disk) = self.disk.as_mut() {
+                disk.pending_direct_publishes.clear();
+            }
             self.pending_disk_upgrades.clear();
             self.in_flight_disk_upgrade = None;
             self.recent_failed_upgrades.clear();
@@ -6105,10 +6242,13 @@ impl Inkling2StateStore {
             self.demote_ram_on_durable.clear();
             self.prune_entry_tracking();
             self.sync_marks(coordinator);
-        } else if let Some(disk) = self.disk.as_mut()
-            && disk.engine.pending.is_none()
-        {
-            disk.pending_direct_publish = None;
+        } else {
+            let _ = self.reconcile_pending_direct_publishes();
+            if let Some(disk) = self.disk.as_mut()
+                && disk.engine.pending.is_none()
+            {
+                disk.pending_direct_publishes.clear();
+            }
         }
         self.sync_host_budget();
         let cleanups_ok = self
@@ -7714,6 +7854,7 @@ mod tests {
                         keep_prev_checkpoint: false,
                         enqueue_write_behind: false,
                         is_head: false,
+                        allow_staging_wait: false,
                         now: 0.0,
                     },
                 )
@@ -12111,6 +12252,7 @@ mod tests {
                     keep_prev_checkpoint: false,
                     enqueue_write_behind: false,
                     is_head: false,
+                    allow_staging_wait: false,
                     now: 0.0,
                 },
             )
@@ -12129,6 +12271,7 @@ mod tests {
                     keep_prev_checkpoint: true,
                     enqueue_write_behind: true,
                     is_head: false,
+                    allow_staging_wait: false,
                     now: 0.0,
                 },
             )
@@ -12176,6 +12319,7 @@ mod tests {
                     keep_prev_checkpoint: false,
                     enqueue_write_behind: false,
                     is_head: false,
+                    allow_staging_wait: false,
                     now: 0.0,
                 },
             )
@@ -12194,6 +12338,7 @@ mod tests {
                     keep_prev_checkpoint: false,
                     enqueue_write_behind: false,
                     is_head: false,
+                    allow_staging_wait: false,
                     now: 0.0,
                 },
             )
@@ -12247,6 +12392,7 @@ mod tests {
                     keep_prev_checkpoint: true,
                     enqueue_write_behind: false,
                     is_head: false,
+                    allow_staging_wait: false,
                     now: 0.0,
                 },
             )
@@ -12266,6 +12412,7 @@ mod tests {
                     keep_prev_checkpoint: true,
                     enqueue_write_behind: false,
                     is_head: false,
+                    allow_staging_wait: false,
                     now: 0.0,
                 },
             )
@@ -12285,6 +12432,7 @@ mod tests {
                     keep_prev_checkpoint: true,
                     enqueue_write_behind: true,
                     is_head: false,
+                    allow_staging_wait: false,
                     now: 0.0,
                 },
             )
@@ -12304,6 +12452,7 @@ mod tests {
                     keep_prev_checkpoint: true,
                     enqueue_write_behind: true,
                     is_head: false,
+                    allow_staging_wait: false,
                     now: 0.0,
                 },
             )
@@ -12420,6 +12569,7 @@ mod tests {
                     keep_prev_checkpoint: false,
                     enqueue_write_behind: false,
                     is_head: false,
+                    allow_staging_wait: false,
                     now: 0.0,
                 },
             )
@@ -12439,6 +12589,7 @@ mod tests {
                     keep_prev_checkpoint: true,
                     enqueue_write_behind: false,
                     is_head: false,
+                    allow_staging_wait: false,
                     now: 0.0,
                 },
             )
@@ -12503,6 +12654,7 @@ mod tests {
                     keep_prev_checkpoint: true,
                     enqueue_write_behind: true,
                     is_head: true,
+                    allow_staging_wait: false,
                     now: 0.0,
                 },
             )
@@ -12522,6 +12674,7 @@ mod tests {
                     keep_prev_checkpoint: true,
                     enqueue_write_behind: false,
                     is_head: false,
+                    allow_staging_wait: false,
                     now: 0.0,
                 },
             )
@@ -12551,6 +12704,7 @@ mod tests {
                     keep_prev_checkpoint: true,
                     enqueue_write_behind: false,
                     is_head: false,
+                    allow_staging_wait: false,
                     now: 0.0,
                 },
             )
@@ -12614,6 +12768,7 @@ mod tests {
                     keep_prev_checkpoint: true,
                     enqueue_write_behind: true,
                     is_head: false,
+                    allow_staging_wait: false,
                     now: 0.0,
                 },
             )
@@ -12643,6 +12798,7 @@ mod tests {
                     keep_prev_checkpoint: true,
                     enqueue_write_behind: true,
                     is_head: true,
+                    allow_staging_wait: false,
                     now: 0.0,
                 },
             )
@@ -12672,6 +12828,7 @@ mod tests {
                         keep_prev_checkpoint: true,
                         enqueue_write_behind: true,
                         is_head: false,
+                        allow_staging_wait: false,
                         now: 0.0,
                     },
                 )
@@ -12860,6 +13017,7 @@ mod tests {
                     keep_prev_checkpoint: true,
                     enqueue_write_behind: true,
                     is_head: true,
+                    allow_staging_wait: false,
                     now: 0.0,
                 },
             )
@@ -12893,6 +13051,7 @@ mod tests {
                     keep_prev_checkpoint: true,
                     enqueue_write_behind: true,
                     is_head: false,
+                    allow_staging_wait: false,
                     now: 0.0,
                 },
             )
@@ -13117,6 +13276,7 @@ mod tests {
                         keep_prev_checkpoint: true,
                         enqueue_write_behind: false,
                         is_head: false,
+                        allow_staging_wait: false,
                         now: 0.0,
                     },
                 )
@@ -13284,6 +13444,7 @@ mod tests {
                         keep_prev_checkpoint: true,
                         enqueue_write_behind: true,
                         is_head: false,
+                        allow_staging_wait: false,
                         now: 0.0,
                     },
                 )
@@ -15163,10 +15324,33 @@ mod tests {
             .load_anchor(&s.coord, id_warn)
             .expect("load_anchor must await in-flight write and decode cleanly");
         assert!(from_ssd);
+        assert!(
+            s.entry(id_warn)
+                .disk()
+                .is_some_and(|c| c.landed && c.chain_owed),
+            "after blob landing alone, Global KV chain is still owed"
+        );
+        assert_eq!(
+            s.store.disk_counters().disk_state_publications,
+            0,
+            "disk_state_publications must stay 0 while Global KV chain is still owed"
+        );
+        // Drive `tick(Tick::Full)` until the owed Global KV chain completes (`!chain_owed`).
+        let dl_warn = test_deadline(10);
+        while s.entry(id_warn).disk().is_some_and(|c| c.chain_owed) {
+            assert!(
+                Instant::now() < dl_warn,
+                "timed out draining id_warn KV chain"
+            );
+            let _ = s.store.tick(&s.coord, Tick::Full { command_pages: 0 });
+            if s.entry(id_warn).disk().is_some_and(|c| c.chain_owed) {
+                let _ = s.disk().await_landing(dl_warn);
+            }
+        }
         assert_eq!(
             s.store.disk_counters().disk_state_publications,
             1,
-            "disk_state_publications must increment once the direct-to-SSD write lands"
+            "disk_state_publications must increment once both state blob AND KV chain are durable"
         );
         assert_eq!(&*decoded.swa_data, expected_swa.as_slice());
         assert_eq!(&*decoded.conv_data, &*expected_conv);
@@ -15711,7 +15895,9 @@ mod tests {
         );
 
         // 4. Now allow the writer to succeed and capture the 64-token replacement checkpoint again.
-        //    Once it lands cleanly, `prev_cp` IS retired and `disk_state_publications` becomes 1.
+        //    State blob landing alone (`chain_owed == true`) keeps `prev_cp` alive and
+        //    `disk_state_publications == 0`; once `tick` completes its Global KV chain
+        //    (`!chain_owed`), `prev_cp` IS retired and `disk_state_publications` becomes 1.
         let id_ok = s
             .store
             .capture_boundary_with_window_and_options(
@@ -15733,27 +15919,527 @@ mod tests {
             .expect("id_ok");
         s.await_writing("direct-to-SSD replacement write must land");
         assert!(
-            s.store.store.get(prev_cp).is_none(),
-            "prev_cp must be retired once replacement direct-to-SSD write lands"
+            s.entry(id_ok)
+                .disk()
+                .is_some_and(|c| c.landed && c.chain_owed),
+            "id_ok state blob must be landed with KV chain still owed before tick"
         );
         assert!(
-            s.entry(id_ok).disk().is_some_and(|c| c.landed),
-            "id_ok must be landed on SSD"
+            s.store.store.get(prev_cp).is_some(),
+            "prev_cp must remain alive while id_ok still has chain_owed == true"
+        );
+        assert_eq!(
+            s.store.disk_counters().disk_state_publications,
+            0,
+            "disk_state_publications must stay 0 while id_ok still has chain_owed == true"
+        );
+        assert_eq!(
+            s.store.disk_counters().checkpoints_published,
+            1,
+            "checkpoints_published must stay 1 while id_ok still has chain_owed == true"
+        );
+        let dl_ok = test_deadline(10);
+        while s.entry(id_ok).disk().is_some_and(|c| c.chain_owed) {
+            assert!(Instant::now() < dl_ok, "timed out draining id_ok KV chain");
+            let _ = s.store.tick(&s.coord, Tick::Full { command_pages: 0 });
+            if s.entry(id_ok).disk().is_some_and(|c| c.chain_owed) {
+                let _ = s.disk().await_landing(dl_ok);
+            }
+        }
+        assert!(
+            s.store.store.get(prev_cp).is_none(),
+            "prev_cp must be retired once replacement blob AND KV chain are durable"
+        );
+        assert!(
+            s.entry(id_ok)
+                .disk()
+                .is_some_and(|c| c.landed && !c.chain_owed),
+            "id_ok must be landed with !chain_owed on SSD"
         );
         assert_eq!(s.store.seq_checkpoints.get(&1), Some(&id_ok));
         assert_eq!(
             s.store.disk_counters().disk_state_publications,
             1,
-            "disk_state_publications must become 1 after confirmed landing"
+            "disk_state_publications must become 1 after blob AND KV chain are durable"
         );
         assert_eq!(
             s.store.disk_counters().checkpoints_published,
             2,
-            "checkpoints_published must become 2 after confirmed landing"
+            "checkpoints_published must become 2 after blob AND KV chain are durable"
         );
         assert_eq!(
             s.store
                 .lookup_deepest_restorable(&s.coord, &query_65, SALT)
+                .map(|h| (h.id, h.depth)),
+            Some((id_ok, 64))
+        );
+        assert!(s.close());
+    }
+
+    /// Codex Round 2 Finding 1 regression:
+    /// - When an earlier write holds `staging` (writer paused), an `Ordinary` scheduled capture
+    ///   (`allow_staging_wait: false`) returns `Ok(None)` immediately (< 50ms, never waiting
+    ///   250ms) so unrelated active decode lanes can advance without stalling the model thread.
+    /// - `StateClass::Checkpoint` ALSO returns immediately (< 50ms) even if `allow_staging_wait`
+    ///   were `true`.
+    /// - Uncontended turn-end (`allow_staging_wait: true`, `StateClass::Ordinary`) waits briefly
+    ///   for a fast-completing write (~30ms) to return `staging` and succeeds!
+    #[test]
+    fn scheduled_ordinary_capture_does_not_block_on_busy_staging_while_uncontended_turn_end_waits()
+    {
+        if !crate::engine::persistence::paged_kv_backend_available() {
+            return;
+        }
+        use crate::cache_limit::CacheLimitCoordinator;
+        use crate::engine::governor::governor::{Governor, ModelRegistration};
+
+        const ACTIVE: u64 = 16 << 20;
+        let fx = StateDiskTestFixture::new("r2-f1-staging", b"r2-f1-staging-v1", Some(10.0));
+        let mut s = fx.open(64u64 << 20, None);
+        let hc = Arc::new(CacheLimitCoordinator::new_for_test());
+        s.store.attach_host_budget_to(Arc::clone(&hc));
+
+        let toks_first: Vec<u32> = (7000u32..7064u32).collect();
+        let toks_sched: Vec<u32> = (7100u32..7164u32).collect();
+        let toks_turn_end: Vec<u32> = (7200u32..7264u32).collect();
+        let toks_decode_lane: Vec<u32> = (7300u32..7336u32).collect();
+        s.coord.reset_scheduled_request(1).unwrap();
+        s.coord.record_tokens_all(1, &toks_first).unwrap();
+        s.coord.reset_scheduled_request(2).unwrap();
+        s.coord.record_tokens_all(2, &toks_sched).unwrap();
+        s.coord.reset_scheduled_request(3).unwrap();
+        s.coord.record_tokens_all(3, &toks_turn_end).unwrap();
+        s.coord.reset_scheduled_request(10).unwrap();
+        s.coord.record_tokens_all(10, &toks_decode_lane).unwrap();
+
+        let io = SwitchableGovernorIo::new(Arc::clone(&hc), ACTIVE, 0, Pressure::Warning, false);
+        let gov = Governor::new(
+            Arc::clone(&io) as Arc<dyn crate::engine::governor::governor::GovernorIo>
+        );
+        let _reg = gov
+            .register_model(ModelRegistration {
+                model_id: 215,
+                hard_budget: 512 << 20,
+                untracked: 0,
+                page_bytes: 1 << 20,
+            })
+            .unwrap();
+
+        // 1. Pause the writer and enqueue an initial direct-to-SSD write that holds `staging`.
+        let pause = s.manager().pause_writer_for_test().expect("pause writer");
+        let id_first = s
+            .store
+            .capture_boundary_with_window_and_options(
+                &mut s.coord,
+                &fx.conv,
+                1,
+                &toks_first,
+                64,
+                741,
+                StateClass::Ordinary,
+                None,
+                Some((&gov, 215)),
+                CaptureOptions::default(),
+            )
+            .expect("first direct-to-SSD capture")
+            .expect("id_first");
+        assert!(s.disk().writing());
+        assert!(!s.disk().staging_free());
+
+        // 2. Scheduled `Ordinary` capture (`allow_staging_wait: false`) MUST return `Ok(None)`
+        //    immediately (< 50ms, never waiting 250ms), allowing unrelated decode lane 10 to
+        //    advance tokens with zero stall!
+        let t_sched = Instant::now();
+        let sched_res = s
+            .store
+            .capture_boundary_with_window_and_options(
+                &mut s.coord,
+                &fx.conv,
+                2,
+                &toks_sched,
+                64,
+                742,
+                StateClass::Ordinary,
+                None,
+                Some((&gov, 215)),
+                CaptureOptions {
+                    keep_prev_checkpoint: true,
+                    enqueue_write_behind: true,
+                    is_head: false,
+                    allow_staging_wait: false,
+                    now: 0.0,
+                },
+            )
+            .expect("scheduled capture must not error");
+        let sched_elapsed = t_sched.elapsed();
+        assert!(
+            sched_res.is_none(),
+            "scheduled Ordinary capture must skip immediately when staging is busy"
+        );
+        assert!(
+            sched_elapsed < Duration::from_millis(50),
+            "scheduled Ordinary capture must never stall waiting 250ms (elapsed={sched_elapsed:?})"
+        );
+        // Unrelated decode lane advances immediately without blocking.
+        s.coord.record_tokens_all(10, &[9999]).unwrap();
+        assert_eq!(
+            s.coord.request_token_count_all(10).unwrap(),
+            toks_decode_lane.len() as u32 + 1
+        );
+
+        // 3. `StateClass::Checkpoint` ALSO returns immediately (< 50ms) even with
+        //    `allow_staging_wait: true` (wait is strictly for uncontended Ordinary turn-end).
+        let t_cp = Instant::now();
+        let cp_res = s
+            .store
+            .capture_boundary_with_window_and_options(
+                &mut s.coord,
+                &fx.conv,
+                2,
+                &toks_sched,
+                64,
+                743,
+                StateClass::Checkpoint,
+                None,
+                Some((&gov, 215)),
+                CaptureOptions {
+                    allow_staging_wait: true,
+                    ..CaptureOptions::default()
+                },
+            )
+            .expect("checkpoint capture must not error");
+        let cp_elapsed = t_cp.elapsed();
+        assert!(cp_res.is_none());
+        assert!(
+            cp_elapsed < Duration::from_millis(50),
+            "Checkpoint capture must never wait for staging (elapsed={cp_elapsed:?})"
+        );
+
+        // 4. Uncontended turn-end (`allow_staging_wait: true`, `StateClass::Ordinary`) waits
+        //    briefly for a fast-completing write (~30ms) to release `staging` and succeeds!
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            drop(pause);
+        });
+        let id_turn_end = s
+            .store
+            .capture_boundary_with_window_and_options(
+                &mut s.coord,
+                &fx.conv,
+                3,
+                &toks_turn_end,
+                64,
+                744,
+                StateClass::Ordinary,
+                None,
+                Some((&gov, 215)),
+                CaptureOptions {
+                    keep_prev_checkpoint: true,
+                    enqueue_write_behind: true,
+                    is_head: false,
+                    allow_staging_wait: true,
+                    now: 0.0,
+                },
+            )
+            .expect("uncontended turn-end capture must not error")
+            .expect("uncontended turn-end capture must wait briefly for staging and succeed");
+        releaser.join().expect("releaser thread");
+        assert_ne!(id_turn_end, id_first);
+
+        assert!(s.flush(10));
+        assert_eq!(s.store.disk_counters().disk_state_publications, 2);
+        assert!(s.close());
+    }
+
+    /// Codex Round 2 Finding 2 regression:
+    /// A direct-to-SSD checkpoint replacement must NOT commit (`disk_state_publications += 1` /
+    /// `checkpoints_published += 1` / retire `prev_cp`) when only the `.dflash2_state.safetensors`
+    /// blob has landed (`landed == true, chain_owed == true`).
+    /// 1. If a subsequent KV chain block write in `chain_step` fails (removing the disk-only
+    ///    entry), `prev_cp` MUST remain intact and restorable, `seq_checkpoints[seq_id]` MUST
+    ///    restore to `prev_cp`, `disk_state_publications` stays `0`, and `offload_failures` +
+    ///    `publication_refusals` increment.
+    /// 2. Multiple concurrent direct-to-SSD publishes (`pending_direct_publishes: Vec<...>`) can
+    ///    overlap while an earlier one is still draining `chain_owed`.
+    /// 3. Happy path: once `chain_step` / `tick` finishes the Global KV chain (`!chain_owed`),
+    ///    `disk_state_publications` increments and `prev_cp` is retired!
+    #[test]
+    fn direct_to_ssd_defers_commit_until_kv_chain_durable_and_recovers_on_chain_failure() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
+            return;
+        }
+        use crate::cache_limit::CacheLimitCoordinator;
+        use crate::engine::governor::governor::{Governor, ModelRegistration};
+
+        const ACTIVE: u64 = 16 << 20;
+        const RESERVE: u64 = 32 << 20;
+        const SALT_1: u64 = 751;
+        const SALT_2: u64 = 752;
+        let fx = StateDiskTestFixture::new("r2-f2-chain-fail", b"r2-f2-chain-fail-v1", Some(10.0));
+        let mut s = fx.open(64u64 << 20, Some(RESERVE));
+        let hc = Arc::new(CacheLimitCoordinator::new_for_test());
+        s.store.attach_host_budget_to(Arc::clone(&hc));
+
+        let toks_1: Vec<u32> = (8000u32..8064u32).collect();
+        let query_1: Vec<u32> = (8000u32..8065u32).collect();
+        let toks_2: Vec<u32> = (8100u32..8164u32).collect();
+        s.coord.reset_scheduled_request(1).unwrap();
+        s.coord.record_tokens_all(1, &toks_1).unwrap();
+        s.coord.reset_scheduled_request(2).unwrap();
+        s.coord.record_tokens_all(2, &toks_2).unwrap();
+
+        let io = SwitchableGovernorIo::new(Arc::clone(&hc), ACTIVE, 0, Pressure::Normal, false);
+        let gov = Governor::new(
+            Arc::clone(&io) as Arc<dyn crate::engine::governor::governor::GovernorIo>
+        );
+        let _reg = gov
+            .register_model(ModelRegistration {
+                model_id: 216,
+                hard_budget: 512 << 20,
+                untracked: 0,
+                page_bytes: 1 << 20,
+            })
+            .unwrap();
+
+        // 1. Seed `prev_cp` (32 tokens, Checkpoint) in RAM under Normal pressure.
+        let prev_cp = s
+            .store
+            .capture_boundary_with_window_and_options(
+                &mut s.coord,
+                &fx.conv,
+                1,
+                &toks_1,
+                32,
+                SALT_1,
+                StateClass::Checkpoint,
+                None,
+                Some((&gov, 216)),
+                CaptureOptions {
+                    keep_prev_checkpoint: false,
+                    ..CaptureOptions::default()
+                },
+            )
+            .expect("prev_cp capture")
+            .expect("prev_cp id");
+        assert_eq!(s.store.seq_checkpoints.get(&1), Some(&prev_cp));
+        assert_eq!(s.store.disk_counters().checkpoints_published, 1);
+        assert_eq!(s.store.disk_counters().disk_state_publications, 0);
+
+        // 2. Flip to `Pressure::Warning` and capture replacement direct-to-SSD checkpoint at 64.
+        //    Let ONLY the state blob land (`await_writing` -> `poll_offload`, no `chain_step`).
+        io.set_pressure(Pressure::Warning);
+        let id_fail = s
+            .store
+            .capture_boundary_with_window_and_options(
+                &mut s.coord,
+                &fx.conv,
+                1,
+                &toks_1,
+                64,
+                SALT_1,
+                StateClass::Checkpoint,
+                None,
+                Some((&gov, 216)),
+                CaptureOptions {
+                    keep_prev_checkpoint: false,
+                    ..CaptureOptions::default()
+                },
+            )
+            .expect("direct-to-SSD replacement capture")
+            .expect("id_fail");
+        assert_ne!(id_fail, prev_cp);
+        s.await_writing("state blob must land while KV chain is still owed");
+        assert!(s.disk().staging_free());
+        assert!(
+            s.entry(id_fail)
+                .disk()
+                .is_some_and(|c| c.landed && c.chain_owed),
+            "blob must be landed with chain_owed == true"
+        );
+        // State blob landed, KV chain still owed: `prev_cp` MUST stay alive and publication
+        // counters MUST NOT have incremented!
+        assert!(
+            s.store.store.get(prev_cp).is_some(),
+            "prev_cp must remain alive while replacement has chain_owed == true"
+        );
+        assert_eq!(
+            s.store.disk_counters().disk_state_publications,
+            0,
+            "disk_state_publications must stay 0 while chain_owed == true"
+        );
+        assert_eq!(
+            s.store.disk_counters().checkpoints_published,
+            1,
+            "checkpoints_published must stay 1 while chain_owed == true"
+        );
+        assert_eq!(s.store.seq_checkpoints.get(&1), Some(&id_fail));
+
+        // 3. Inject a KV chain block write failure on the writer thread: `chain_step` enqueues a
+        //    KV block, the writer fails due to disk space exhaustion, and `poll_offload` drops the
+        //    disk-only entry `id_fail`!
+        s.set_writer_space(64 << 20, RESERVE, None);
+        let dl_fail = test_deadline(10);
+        while s.store.store.get(id_fail).is_some() {
+            assert!(
+                Instant::now() < dl_fail,
+                "timed out waiting for KV chain failure to drop id_fail"
+            );
+            let _ = s.store.chain_step(&s.coord, dl_fail);
+            let _ = s.disk().await_landing(dl_fail);
+            let _ = s.store.poll_offload(&s.coord);
+        }
+        s.clear_space_override(true);
+
+        // Verify rollback: `prev_cp` is STILL intact and restorable, `seq_checkpoints[1]`
+        // restored to `prev_cp`, `disk_state_publications` stays 0, and `offload_failures` +
+        // `publication_refusals` incremented!
+        assert!(
+            s.store.store.get(id_fail).is_none(),
+            "chain-failed disk-only entry must be removed"
+        );
+        assert!(
+            s.store.store.get(prev_cp).is_some(),
+            "prev_cp must survive intact when replacement KV chain fails"
+        );
+        assert_eq!(
+            s.store.seq_checkpoints.get(&1),
+            Some(&prev_cp),
+            "seq_checkpoints[1] must restore to prev_cp after KV chain failure"
+        );
+        assert_eq!(
+            s.store
+                .lookup_deepest_restorable(&s.coord, &query_1, SALT_1)
+                .map(|h| (h.id, h.depth)),
+            Some((prev_cp, 32)),
+            "prev_cp must remain restorable after replacement KV chain fails"
+        );
+        assert!(
+            s.store.load_anchor(&s.coord, prev_cp).is_some(),
+            "prev_cp anchor must load cleanly after replacement KV chain fails"
+        );
+        assert_eq!(
+            s.store.disk_counters().disk_state_publications,
+            0,
+            "failed KV chain must leave disk_state_publications at 0"
+        );
+        assert_eq!(
+            s.store.disk_counters().checkpoints_published,
+            1,
+            "failed KV chain must not increment checkpoints_published"
+        );
+        assert!(
+            s.store.disk_counters().offload_failures >= 1,
+            "failed KV chain must increment offload_failures"
+        );
+        assert!(
+            s.store.disk_counters().publication_refusals >= 1,
+            "failed KV chain must increment publication_refusals"
+        );
+        assert!(s.disk().pending_direct_publishes.is_empty());
+
+        // 4. Happy path + multi-entry overlap (`pending_direct_publishes: Vec<...>`):
+        //    Capture replacement `id_ok` (Checkpoint on seq 1), let its blob land (`chain_owed == true`,
+        //    staging now free), then immediately start a SECOND direct-to-SSD publish `id_other`
+        //    (Ordinary on seq 2) while `id_ok` is still `chain_owed == true`!
+        let id_ok = s
+            .store
+            .capture_boundary_with_window_and_options(
+                &mut s.coord,
+                &fx.conv,
+                1,
+                &toks_1,
+                64,
+                SALT_1,
+                StateClass::Checkpoint,
+                None,
+                Some((&gov, 216)),
+                CaptureOptions {
+                    keep_prev_checkpoint: false,
+                    ..CaptureOptions::default()
+                },
+            )
+            .expect("happy-path direct-to-SSD capture")
+            .expect("id_ok");
+        s.await_writing("id_ok state blob must land");
+        assert!(
+            s.entry(id_ok)
+                .disk()
+                .is_some_and(|c| c.landed && c.chain_owed)
+        );
+        assert!(s.store.store.get(prev_cp).is_some());
+        assert_eq!(s.store.disk_counters().disk_state_publications, 0);
+
+        let id_other = s
+            .store
+            .capture_boundary_with_window_and_options(
+                &mut s.coord,
+                &fx.conv,
+                2,
+                &toks_2,
+                64,
+                SALT_2,
+                StateClass::Ordinary,
+                None,
+                Some((&gov, 216)),
+                CaptureOptions::default(),
+            )
+            .expect("overlapping second direct-to-SSD capture")
+            .expect("id_other");
+        assert_eq!(
+            s.disk().pending_direct_publishes.len(),
+            2,
+            "both overlapping direct-to-SSD publishes must be tracked concurrently"
+        );
+
+        // Drive `chain_step` + `poll_offload` until both entries finish their KV chains.
+        let dl_ok = test_deadline(10);
+        while s.disk().writing()
+            || s.entry(id_ok).disk().is_some_and(|c| c.chain_owed)
+            || s.entry(id_other).disk().is_some_and(|c| c.chain_owed)
+        {
+            assert!(
+                Instant::now() < dl_ok,
+                "timed out draining overlapping direct-to-SSD KV chains"
+            );
+            let _ = s.store.chain_step(&s.coord, dl_ok);
+            let _ = s.disk().await_landing(dl_ok);
+            let _ = s.store.poll_offload(&s.coord);
+        }
+
+        assert!(
+            s.store.store.get(prev_cp).is_none(),
+            "prev_cp must be retired once id_ok blob AND KV chain are durable"
+        );
+        assert!(
+            s.entry(id_ok)
+                .disk()
+                .is_some_and(|c| c.landed && !c.chain_owed)
+        );
+        assert!(
+            s.entry(id_other)
+                .disk()
+                .is_some_and(|c| c.landed && !c.chain_owed)
+        );
+        assert_eq!(s.store.seq_checkpoints.get(&1), Some(&id_ok));
+        assert_eq!(
+            s.store.disk_counters().disk_state_publications,
+            2,
+            "both durable direct-to-SSD publishes must be counted once !chain_owed"
+        );
+        assert_eq!(
+            s.store.disk_counters().checkpoints_published,
+            2,
+            "checkpoints_published must become 2 once id_ok is durable"
+        );
+        assert_eq!(
+            s.store.disk_counters().ordinary_published,
+            1,
+            "ordinary_published must become 1 once id_other is durable"
+        );
+        assert!(s.disk().pending_direct_publishes.is_empty());
+        assert_eq!(
+            s.store
+                .lookup_deepest_restorable(&s.coord, &query_1, SALT_1)
                 .map(|h| (h.id, h.depth)),
             Some((id_ok, 64))
         );

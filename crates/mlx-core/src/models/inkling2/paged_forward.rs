@@ -3553,6 +3553,7 @@ impl Inkling2Inner {
                     keep_prev_checkpoint: is_ordinary,
                     enqueue_write_behind: is_ordinary,
                     is_head: is_extra_head,
+                    allow_staging_wait: false,
                     now,
                 },
             )?;
@@ -9220,6 +9221,8 @@ impl PagedBackend for Inkling2Inner {
                             .get(&seq_id)
                             .filter(|(wb, _)| *wb == boundary)
                             .map(|(_, w)| w);
+                        let allow_staging_wait =
+                            rt.active_scheduled_seqs.iter().all(|&id| id == seq_id);
                         if let Err(err) = rt
                             .state_store
                             .capture_boundary_with_window_and_options_and_extra_keys(
@@ -9237,6 +9240,7 @@ impl PagedBackend for Inkling2Inner {
                                     keep_prev_checkpoint: true,
                                     enqueue_write_behind: true,
                                     is_head: false,
+                                    allow_staging_wait,
                                     now,
                                 },
                             )
