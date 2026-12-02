@@ -1574,11 +1574,11 @@ impl Inkling2Inner {
                 .paged
                 .as_mut()
                 .ok_or_else(|| Error::from_reason("Inkling2 paged runtime missing"))?;
-            let Some((anchor, _from_ssd)) = rt.state_store.load_anchor(&rt.coordinator, hit.id)
-            else {
-                return Ok(None);
-            };
-            anchor
+            rt.state_store.load_anchor(&rt.coordinator, hit.id)
+        };
+        self.flush_state_disk_direct_failures();
+        let Some((anchor, _from_ssd)) = anchor else {
+            return Ok(None);
         };
 
         // `install_state_hit_sync` only runs after step 1 rejected live continuation (or for a
@@ -2126,6 +2126,7 @@ impl Inkling2Inner {
         {
             let _ = rt.state_store.poll_offload(&rt.coordinator);
         }
+        self.flush_state_disk_direct_failures();
         let salt = restore.cache_salt;
         let needs_disk_read = self.paged.as_ref().is_some_and(|rt| {
             let Some(hit) = rt
@@ -2201,6 +2202,7 @@ impl Inkling2Inner {
             {
                 let _ = rt.state_store.poll_offload(&rt.coordinator);
             }
+            self.flush_state_disk_direct_failures();
             let needs_disk_read = self.paged.as_ref().is_some_and(|rt| {
                 let Some(hit) =
                     rt.state_store
@@ -2337,18 +2339,18 @@ impl Inkling2Inner {
                             restore.phase = Inkling2RestorePhase::Reading(*prefetch);
                             return Ok(None);
                         }
-                        Some(ChainPrefetchStart::Refused { blocks }) => {
-                            if let Some(rt) = self.paged.as_ref() {
-                                rt.coordinator.full_adapter().refuse_restore(seq_id, blocks);
-                            }
-                            return Err(Error::from_reason(format!(
-                                "paged cache could not reserve {blocks} blocks for a disk restore"
-                            )));
-                        }
                         Some(ChainPrefetchStart::Hot) => {
                             can_install_hot = true;
                         }
-                        Some(ChainPrefetchStart::Unavailable) | None => {}
+                        Some(ChainPrefetchStart::Refused { .. })
+                        | Some(ChainPrefetchStart::Unavailable)
+                        | None => {
+                            // Cold KV chain cannot reserve destination blocks (or disappeared)
+                            // while waiting for staging: fall back cleanly to cold prefill
+                            // instead of returning `Err` without a governor lane denial (which
+                            // would fail the entire request).
+                            restore.phase = Inkling2RestorePhase::Cold;
+                        }
                     }
                 }
                 if can_install_hot {
@@ -2980,6 +2982,12 @@ impl Inkling2Inner {
                                     deadline: Instant::now(),
                                 },
                             );
+                            if let Some(guard) = self.memory_registration.as_ref() {
+                                rt.state_store.flush_direct_failures_to_governor(
+                                    guard.governor(),
+                                    guard.model_id(),
+                                );
+                            }
                             let pages = rt
                                 .coordinator
                                 .full_adapter()
@@ -3044,6 +3052,10 @@ impl Inkling2Inner {
                         deadline: Instant::now(),
                     },
                 );
+                if let Some(guard) = self.memory_registration.as_ref() {
+                    rt.state_store
+                        .flush_direct_failures_to_governor(guard.governor(), guard.model_id());
+                }
                 let pages = rt
                     .coordinator
                     .full_adapter()
@@ -3131,6 +3143,17 @@ impl Inkling2Inner {
         window_bytes
             .saturating_add(parked_draft_bytes)
             .saturating_add(active_lane_bytes)
+    }
+
+    /// Flush any asynchronously observed direct-to-SSD publication failures from `state_store`
+    /// into [`Governor::publication_refused`] when registered with a memory governor.
+    pub(crate) fn flush_state_disk_direct_failures(&self) {
+        if let Some(guard) = self.memory_registration.as_ref()
+            && let Some(rt) = self.paged.as_ref()
+        {
+            rt.state_store
+                .flush_direct_failures_to_governor(guard.governor(), guard.model_id());
+        }
     }
 }
 
@@ -3237,6 +3260,7 @@ impl HybridSchedulerBackend for Inkling2Inner {
     }
 
     fn dflash2_state_status(&self) -> Option<DFlash2StateStatus> {
+        self.flush_state_disk_direct_failures();
         let rt = self.paged.as_ref()?;
         let state_store = &rt.state_store;
         let mut status = DFlash2StateStatus {
@@ -3304,6 +3328,7 @@ impl HybridSchedulerBackend for Inkling2Inner {
             .as_ref()
             .is_none_or(|rt| rt.state_store.disk.is_none())
         {
+            self.flush_state_disk_direct_failures();
             return false;
         }
         let mut progressed = {
@@ -3407,6 +3432,7 @@ impl HybridSchedulerBackend for Inkling2Inner {
             .as_mut()
             .and_then(|rt| rt.state_store.disk.as_mut())
             .is_some_and(|disk| std::mem::replace(&mut disk.published_landing, pages) != pages);
+        self.flush_state_disk_direct_failures();
         if let Some(guard) = self.memory_registration.as_ref() {
             let governor = guard.governor();
             if changed {
@@ -21713,6 +21739,660 @@ pub(crate) mod tests {
         }
 
         let _ = inner.close_state_disk(Instant::now() + Duration::from_secs(5));
+        let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    /// Codex Round 3 Finding 1 regression:
+    /// When a disk-only hit parked in `WaitingForStaging` wakes up in `StagingReady` after its
+    /// hot Global KV blocks were evicted AND the Global KV pool is full so
+    /// `start_global_chain_prefetch` returns `ChainPrefetchStart::Refused`, `land_parked_restore_impl`
+    /// MUST NOT return `Err` (which fails the entire request without a governor lane denial).
+    /// Instead it drops `ReadWait` and falls back cleanly to cold prefill (`Ok(Some(...))` with
+    /// `effective_cached_prefix_len == 0` and `reuse_cache == true`).
+    #[test]
+    fn staging_ready_restore_falls_back_cold_on_chain_prefetch_refused() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
+            return;
+        }
+        use crate::cache_limit::CacheLimitCoordinator;
+        use crate::disk_tier::store::StateClass;
+        use crate::disk_tier::{CacheDisk, DiskTierOptions};
+        use crate::engine::governor::governor::{Governor, ModelRegistration};
+        use crate::engine::governor::host::Pressure;
+        use crate::engine::hybrid_scheduler::{HybridSchedulerBackend, ScheduledPrefixAdmission};
+        use crate::models::inkling2::kv_cache::{
+            Inkling2KVCacheCoordinator, default_inkling2_kv_format,
+        };
+        use crate::models::inkling2::model::Inkling2Inner;
+        use crate::models::inkling2::paged_forward::Inkling2PagedRuntime;
+        use crate::models::inkling2::short_conv::Inkling2ShortConvState;
+        use crate::models::inkling2::state_disk::{
+            Inkling2RestorePhase, Inkling2StateGeometry, start_global_chain_prefetch,
+        };
+        use crate::transformer::paged_kv_cache_adapter::{ChainPrefetchStart, RestoreUploadBudget};
+
+        const SALT_HIT: u64 = 941;
+        const SALT_BUSY: u64 = 942;
+
+        let temp_root = std::env::temp_dir().join(format!(
+            "inkling2-r3-f1-staging-refused-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&temp_root).unwrap();
+        let disk_opts = DiskTierOptions {
+            cache_disk: CacheDisk::Bytes(64u64 << 20),
+            persistent: false,
+            cache_dir: None,
+            temp_root: Some(temp_root.clone()),
+        };
+
+        let hc = Arc::new(CacheLimitCoordinator::new_for_test());
+        let io = PressureGovernorIo::new(Arc::clone(&hc), 16 << 20, Pressure::Warning);
+        let gov: &'static Governor = Box::leak(Box::new(Governor::new(
+            Arc::clone(&io) as Arc<dyn crate::engine::governor::governor::GovernorIo>
+        )));
+        let reg = gov
+            .register_model(ModelRegistration {
+                model_id: 332,
+                hard_budget: 512 << 20,
+                untracked: 0,
+                page_bytes: 1 << 20,
+            })
+            .expect("reg");
+
+        let mut inner = build_synthetic_dflash2_inner_with_window(256, None, 16, 4);
+        let recency = Arc::clone(&inner.cache_recency);
+        // Tight 4-block Global KV pool (fixed max = 4) with room for 8 concurrent SWA sequences.
+        let kv = Inkling2KVCacheCoordinator::new_extent_grown_for_test(
+            &inner.config,
+            default_inkling2_kv_format(),
+            32,
+            512,
+            32,
+            8,
+            4,
+            4,
+            4,
+            Arc::clone(&recency),
+        )
+        .expect("coord");
+        let mut rt = Inkling2PagedRuntime::from_coordinator(kv, 32, recency);
+        let geom =
+            Inkling2StateGeometry::from_coordinator(&inner.config, &rt.coordinator).expect("geom");
+        rt.state_store.set_geometry(geom);
+        rt.state_store.attach_host_budget_to(Arc::clone(&hc));
+        inner.paged = Some(rt);
+        inner.memory_registration = Some(reg);
+        assert!(inner.attach_state_disk(&disk_opts, || None).is_some());
+
+        let conv = Inkling2ShortConvState::new(
+            inner.config.num_layer_visits(),
+            inner.config.sconv_kernel_size,
+            inner.config.num_key_value_heads * inner.config.head_dim,
+            inner.config.hidden_size,
+            crate::array::DType::BFloat16,
+        )
+        .expect("conv");
+
+        let prefix_hit: Vec<u32> = (1000u32..1064u32).collect();
+        let mut query_hit = prefix_hit.clone();
+        query_hit.extend(1100u32..1108u32);
+        let prefix_busy: Vec<u32> = (2000u32..2032u32).collect();
+        let filler_a: Vec<u32> = (3000u32..3064u32).collect();
+        let filler_b: Vec<u32> = (4000u32..4032u32).collect();
+
+        // 1. Capture a 64-token (2-block) disk-only Ordinary anchor (`SALT_HIT`) and flush both
+        //    its state blob AND Global KV chain durably to SSD, then release `seq 1` so its 2
+        //    Global KV blocks remain hot in RAM prefix cache but evictable.
+        let id_hit = {
+            let rt = inner.paged.as_mut().unwrap();
+            rt.coordinator.reset_scheduled_request(1).unwrap();
+            rt.coordinator.record_tokens_all(1, &prefix_hit).unwrap();
+            let id = rt
+                .state_store
+                .capture_boundary_with_window(
+                    &mut rt.coordinator,
+                    &conv,
+                    1,
+                    &prefix_hit,
+                    64,
+                    SALT_HIT,
+                    StateClass::Ordinary,
+                    None,
+                    Some((gov, 332)),
+                )
+                .expect("capture id_hit")
+                .expect("id_hit");
+            assert!(
+                rt.state_store
+                    .flush_to_disk(&rt.coordinator, Instant::now() + Duration::from_secs(10)),
+                "id_hit blob + KV chain must flush cleanly to SSD"
+            );
+            let _ = rt.coordinator.release_request_all(1);
+            assert!(rt.state_store.store.get(id).unwrap().ram().is_none());
+            assert!(rt.state_store.chain_is_hot(&rt.coordinator, id));
+            id
+        };
+
+        // 2. Pause writer and trigger an unrelated 32-token (1-block) direct-to-SSD write so
+        //    `staging` is busy (`!staging_free()`) while `id_hit`'s Global KV chain is still hot.
+        let pause = {
+            let rt = inner.paged.as_mut().unwrap();
+            rt.coordinator.reset_scheduled_request(2).unwrap();
+            rt.coordinator.record_tokens_all(2, &prefix_busy).unwrap();
+            let pause = rt
+                .state_store
+                .disk
+                .as_ref()
+                .unwrap()
+                .tier
+                .manager
+                .pause_writer_for_test()
+                .expect("pause writer");
+            let id_busy = rt
+                .state_store
+                .capture_boundary_with_window(
+                    &mut rt.coordinator,
+                    &conv,
+                    2,
+                    &prefix_busy,
+                    32,
+                    SALT_BUSY,
+                    StateClass::Ordinary,
+                    None,
+                    Some((gov, 332)),
+                )
+                .expect("capture id_busy")
+                .expect("id_busy");
+            assert_ne!(id_busy, id_hit);
+            assert!(!rt.state_store.disk.as_ref().unwrap().staging_free());
+            assert!(rt.state_store.chain_is_hot(&rt.coordinator, id_hit));
+            pause
+        };
+
+        // 3. Contended admission for `seq 3` querying `SALT_HIT` parks in `WaitingForStaging`.
+        let admission = HybridSchedulerBackend::prepare_contended_prefix(
+            &mut inner,
+            3,
+            &query_hit,
+            &[],
+            true,
+            SALT_HIT,
+            32,
+        )
+        .expect("prepare_contended_prefix must park in WaitingForStaging");
+        let mut restore = match admission {
+            ScheduledPrefixAdmission::Waiting { restore, .. } => restore,
+            ScheduledPrefixAdmission::Ready(_) => {
+                panic!("contended admission must park while staging is held")
+            }
+        };
+        assert!(matches!(
+            restore.phase,
+            Inkling2RestorePhase::WaitingForStaging
+        ));
+        assert_eq!(
+            inner
+                .paged
+                .as_ref()
+                .unwrap()
+                .state_store
+                .disk
+                .as_ref()
+                .unwrap()
+                .read_waiters(),
+            1
+        );
+
+        // 4. While parked in `WaitingForStaging`, pin all 4 Global KV blocks across live sequences
+        //    (`seq 2`: 1 block, `seq 10`: 2 blocks, `seq 11`: 1 block), evicting `id_hit`'s hot
+        //    Global KV blocks from RAM AND exhausting free/evictable blocks so
+        //    `start_global_chain_prefetch` MUST return `ChainPrefetchStart::Refused { blocks: 2 }`.
+        {
+            let rt = inner.paged.as_mut().unwrap();
+            rt.coordinator.reset_scheduled_request(10).unwrap();
+            rt.coordinator.record_tokens_all(10, &filler_a).unwrap();
+            rt.coordinator.reset_scheduled_request(11).unwrap();
+            rt.coordinator.record_tokens_all(11, &filler_b).unwrap();
+            assert!(
+                !rt.state_store.chain_is_hot(&rt.coordinator, id_hit),
+                "id_hit hot Global KV blocks must have been evicted"
+            );
+            assert_eq!(
+                rt.state_store
+                    .lookup_deepest_restorable(&rt.coordinator, &query_hit, SALT_HIT)
+                    .map(|h| (h.id, h.depth)),
+                Some((id_hit, 64)),
+                "id_hit must remain restorable from SSD after RAM KV eviction"
+            );
+            assert_eq!(
+                rt.coordinator.full_adapter().takeable_blocks(),
+                0,
+                "Global KV pool must be completely pinned so chain prefetch returns Refused"
+            );
+        }
+
+        // 5. Release the writer and poll until staging frees -> `StagingReady`.
+        drop(pause);
+        let mut uploads = RestoreUploadBudget::per_pass();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !<Inkling2Inner as HybridSchedulerBackend>::scheduled_restore_lands(&restore) {
+            assert!(
+                Instant::now() < deadline,
+                "parked WaitingForStaging restore must transition to StagingReady"
+            );
+            let _ = HybridSchedulerBackend::poll_scheduled_restore(
+                &mut inner,
+                3,
+                &mut restore,
+                &mut uploads,
+                &query_hit,
+                &[],
+                false,
+            )
+            .expect("poll waiting_for_staging");
+            if !<Inkling2Inner as HybridSchedulerBackend>::scheduled_restore_lands(&restore) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        assert!(matches!(restore.phase, Inkling2RestorePhase::StagingReady));
+
+        // Prove `start_global_chain_prefetch` returns `ChainPrefetchStart::Refused { blocks: 2 }`
+        // right at landing (not `Unavailable` or `Hot`).
+        {
+            let rt = inner.paged.as_mut().unwrap();
+            assert!(!rt.state_store.chain_is_hot(&rt.coordinator, id_hit));
+            assert_eq!(rt.coordinator.full_adapter().takeable_blocks(), 0);
+            let state_key = rt.state_store.disk.as_ref().and_then(|d| {
+                rt.state_store
+                    .store
+                    .get(id_hit)
+                    .and_then(|e| d.state_key(e))
+            });
+            let probe = start_global_chain_prefetch(
+                rt.coordinator.full_adapter_mut(),
+                &query_hit,
+                64,
+                SALT_HIT,
+                state_key,
+            );
+            assert!(
+                matches!(probe, Some(ChainPrefetchStart::Refused { blocks: 2 })),
+                "expected start_global_chain_prefetch to return ChainPrefetchStart::Refused {{ blocks: 2 }}"
+            );
+        }
+
+        // 6. Landing MUST NOT fail with `Err` on `ChainPrefetchStart::Refused`: it must drop
+        //    `ReadWait` and fall back cleanly to cold prefill (`effective_cached_prefix_len == 0`).
+        let landed = inner
+            .land_parked_restore_impl(3, &mut restore, &query_hit, false)
+            .expect("StagingReady ChainPrefetchStart::Refused must fall back cleanly to cold")
+            .expect("cold ScheduledRestoreResult");
+        assert_eq!(landed.prefix.effective_cached_prefix_len, 0);
+        assert_eq!(landed.prefix.suffix_len, query_hit.len());
+        assert!(landed.prefix.reuse_cache);
+        assert_eq!(landed.bytes_restored, 0);
+        assert!(matches!(restore.phase, Inkling2RestorePhase::Cold));
+        assert!(restore.read_wait.is_none());
+        drop(restore);
+        {
+            let rt = inner.paged.as_ref().unwrap();
+            assert_eq!(rt.state_store.disk.as_ref().unwrap().read_waiters(), 0);
+            assert!(
+                rt.coordinator.full_adapter().block_refusal_for(3).is_none(),
+                "clean cold fallback must not leave a stale block refusal on seq 3"
+            );
+        }
+        if let Some(rt) = inner.paged.as_mut() {
+            let _ = rt
+                .state_store
+                .close_cache(&rt.coordinator, Instant::now() + Duration::from_secs(5));
+        }
+        let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    /// Codex Round 3 Finding 3 regression (`scheduler.rs`):
+    /// `HybridSchedulerBackend::tick_state_disk` AND `HybridSchedulerBackend::dflash2_state_status`
+    /// both flush asynchronous direct-to-SSD failures (blob write failure OR KV-chain failure)
+    /// into `Governor::publications_refused(model_id)` **exact once** per failed save, with zero
+    /// double-counting across repeated calls, while a succeeding direct-to-SSD landing leaves
+    /// `publications_refused` unchanged.
+    #[test]
+    fn dflash2_state_status_and_tick_state_disk_flush_async_direct_ssd_failures_to_governor() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
+            return;
+        }
+        use crate::cache_limit::CacheLimitCoordinator;
+        use crate::disk_tier::state_disk::Tick;
+        use crate::disk_tier::store::StateClass;
+        use crate::disk_tier::{CacheDisk, DiskTierOptions};
+        use crate::engine::governor::governor::{Governor, ModelRegistration};
+        use crate::engine::governor::host::Pressure;
+        use crate::engine::hybrid_scheduler::HybridSchedulerBackend;
+        use crate::models::inkling2::kv_cache::{
+            Inkling2KVCacheCoordinator, default_inkling2_kv_format,
+        };
+        use crate::models::inkling2::paged_forward::Inkling2PagedRuntime;
+        use crate::models::inkling2::short_conv::Inkling2ShortConvState;
+        use crate::models::inkling2::state_disk::Inkling2StateGeometry;
+
+        let temp_root =
+            std::env::temp_dir().join(format!("inkling2-r3-f3-gov-flush-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_root).unwrap();
+        let disk_opts = DiskTierOptions {
+            cache_disk: CacheDisk::Bytes(64u64 << 20),
+            persistent: false,
+            cache_dir: None,
+            temp_root: Some(temp_root.clone()),
+        };
+
+        let hc = Arc::new(CacheLimitCoordinator::new_for_test());
+        let io = PressureGovernorIo::new(Arc::clone(&hc), 16 << 20, Pressure::Warning);
+        let gov: &'static Governor = Box::leak(Box::new(Governor::new(
+            Arc::clone(&io) as Arc<dyn crate::engine::governor::governor::GovernorIo>
+        )));
+        let reg = gov
+            .register_model(ModelRegistration {
+                model_id: 333,
+                hard_budget: 512 << 20,
+                untracked: 0,
+                page_bytes: 1 << 20,
+            })
+            .expect("reg");
+
+        let mut inner = build_synthetic_dflash2_inner_with_window(256, None, 16, 4);
+        let recency = Arc::clone(&inner.cache_recency);
+        let kv = Inkling2KVCacheCoordinator::new_extent_grown_for_test(
+            &inner.config,
+            default_inkling2_kv_format(),
+            32,
+            512,
+            32,
+            4,
+            16,
+            16,
+            4,
+            Arc::clone(&recency),
+        )
+        .expect("coord");
+        let mut rt = Inkling2PagedRuntime::from_coordinator(kv, 32, recency);
+        let geom =
+            Inkling2StateGeometry::from_coordinator(&inner.config, &rt.coordinator).expect("geom");
+        rt.state_store.set_geometry(geom);
+        rt.state_store.attach_host_budget_to(Arc::clone(&hc));
+        inner.paged = Some(rt);
+        inner.memory_registration = Some(reg);
+        assert!(inner.attach_state_disk(&disk_opts, || None).is_some());
+
+        let conv = Inkling2ShortConvState::new(
+            inner.config.num_layer_visits(),
+            inner.config.sconv_kernel_size,
+            inner.config.num_key_value_heads * inner.config.head_dim,
+            inner.config.hidden_size,
+            crate::array::DType::BFloat16,
+        )
+        .expect("conv");
+
+        let toks_a: Vec<u32> = (5100u32..5164u32).collect();
+        let toks_b: Vec<u32> = (5200u32..5264u32).collect();
+        let toks_c: Vec<u32> = (5300u32..5364u32).collect();
+
+        // 1. Blob write failure flushed via `tick_state_disk(Tick::Poll)` -> exact +1.
+        let pause_a = {
+            let rt = inner.paged.as_mut().unwrap();
+            rt.coordinator.reset_scheduled_request(1).unwrap();
+            rt.coordinator.record_tokens_all(1, &toks_a).unwrap();
+            let pause = rt
+                .state_store
+                .disk
+                .as_ref()
+                .unwrap()
+                .tier
+                .manager
+                .pause_writer_for_test()
+                .expect("pause writer A");
+            let id_a = rt
+                .state_store
+                .capture_boundary_with_window(
+                    &mut rt.coordinator,
+                    &conv,
+                    1,
+                    &toks_a,
+                    64,
+                    951,
+                    StateClass::Ordinary,
+                    None,
+                    Some((gov, 333)),
+                )
+                .expect("capture id_a")
+                .expect("id_a");
+            assert!(rt.state_store.store.get(id_a).unwrap().ram().is_none());
+            let model_tid = std::thread::current().id();
+            rt.state_store
+                .disk
+                .as_ref()
+                .unwrap()
+                .tier
+                .manager
+                .set_space_override_for_test(Some(Box::new(move || {
+                    if std::thread::current().id() == model_tid {
+                        Ok((1 << 30, 512 << 20))
+                    } else {
+                        Ok((1 << 30, 0))
+                    }
+                })));
+            pause
+        };
+        drop(pause_a);
+        let dl_a = Instant::now() + Duration::from_secs(10);
+        while inner
+            .paged
+            .as_ref()
+            .unwrap()
+            .state_store
+            .disk
+            .as_ref()
+            .unwrap()
+            .writing()
+        {
+            assert!(
+                Instant::now() < dl_a,
+                "timed out waiting for blob failure A"
+            );
+            let _ = inner
+                .paged
+                .as_ref()
+                .unwrap()
+                .state_store
+                .disk
+                .as_ref()
+                .unwrap()
+                .await_landing(dl_a);
+            let _ = HybridSchedulerBackend::tick_state_disk(&mut inner, Tick::Poll);
+        }
+        assert_eq!(
+            gov.publications_refused(333),
+            1,
+            "tick_state_disk must flush async direct-to-SSD blob failure to Governor (exact 1)"
+        );
+        // Repeated `tick_state_disk` and `dflash2_state_status` MUST NOT double-count.
+        let _ = HybridSchedulerBackend::tick_state_disk(&mut inner, Tick::Poll);
+        let _ = HybridSchedulerBackend::dflash2_state_status(&inner).expect("status");
+        assert_eq!(gov.publications_refused(333), 1);
+
+        // 2. KV-chain failure settled via `state_store.poll_offload` (without `tick_state_disk`)
+        //    is flushed into `gov` by `dflash2_state_status(&inner)` -> exact +1 (1 -> 2).
+        let id_b = {
+            let rt = inner.paged.as_mut().unwrap();
+            rt.state_store
+                .disk
+                .as_ref()
+                .unwrap()
+                .tier
+                .manager
+                .set_space_override_for_test(None);
+            rt.coordinator.reset_scheduled_request(2).unwrap();
+            rt.coordinator.record_tokens_all(2, &toks_b).unwrap();
+            let id_b = rt
+                .state_store
+                .capture_boundary_with_window(
+                    &mut rt.coordinator,
+                    &conv,
+                    2,
+                    &toks_b,
+                    64,
+                    952,
+                    StateClass::Ordinary,
+                    None,
+                    Some((gov, 333)),
+                )
+                .expect("capture id_b")
+                .expect("id_b");
+            let dl_blob = Instant::now() + Duration::from_secs(10);
+            while rt.state_store.disk.as_ref().unwrap().writing() {
+                assert!(Instant::now() < dl_blob, "timed out waiting for id_b blob");
+                let _ = rt.state_store.disk.as_ref().unwrap().await_landing(dl_blob);
+                let _ = rt.state_store.poll_offload(&rt.coordinator);
+            }
+            assert!(
+                rt.state_store
+                    .store
+                    .get(id_b)
+                    .unwrap()
+                    .disk()
+                    .is_some_and(|c| c.landed && c.chain_owed)
+            );
+            let model_tid = std::thread::current().id();
+            rt.state_store
+                .disk
+                .as_ref()
+                .unwrap()
+                .tier
+                .manager
+                .set_space_override_for_test(Some(Box::new(move || {
+                    if std::thread::current().id() == model_tid {
+                        Ok((1 << 30, 512 << 20))
+                    } else {
+                        Ok((1 << 30, 0))
+                    }
+                })));
+            let dl_chain = Instant::now() + Duration::from_secs(10);
+            while rt.state_store.store.get(id_b).is_some() {
+                assert!(
+                    Instant::now() < dl_chain,
+                    "timed out waiting for id_b KV chain failure"
+                );
+                let _ = rt.state_store.chain_step(&rt.coordinator, dl_chain);
+                let _ = rt
+                    .state_store
+                    .disk
+                    .as_ref()
+                    .unwrap()
+                    .await_landing(dl_chain);
+                let _ = rt.state_store.poll_offload(&rt.coordinator);
+            }
+            rt.state_store
+                .disk
+                .as_ref()
+                .unwrap()
+                .tier
+                .manager
+                .set_space_override_for_test(None);
+            id_b
+        };
+        assert!(
+            inner
+                .paged
+                .as_ref()
+                .unwrap()
+                .state_store
+                .store
+                .get(id_b)
+                .is_none()
+        );
+        assert_eq!(gov.publications_refused(333), 1);
+        let _ = HybridSchedulerBackend::dflash2_state_status(&inner).expect("status after chain");
+        assert_eq!(
+            gov.publications_refused(333),
+            2,
+            "dflash2_state_status must flush async direct-to-SSD KV-chain failure to Governor (exact +1)"
+        );
+        let _ = HybridSchedulerBackend::dflash2_state_status(&inner).expect("status repeat");
+        assert_eq!(
+            gov.publications_refused(333),
+            2,
+            "repeated dflash2_state_status must not double-count"
+        );
+
+        // 3. Succeeding direct-to-SSD publish via `tick_state_disk` + `dflash2_state_status`
+        //    leaves `gov.publications_refused(333)` unchanged at 2.
+        let id_c = {
+            let rt = inner.paged.as_mut().unwrap();
+            rt.coordinator.reset_scheduled_request(3).unwrap();
+            rt.coordinator.record_tokens_all(3, &toks_c).unwrap();
+            rt.state_store
+                .capture_boundary_with_window(
+                    &mut rt.coordinator,
+                    &conv,
+                    3,
+                    &toks_c,
+                    64,
+                    953,
+                    StateClass::Ordinary,
+                    None,
+                    Some((gov, 333)),
+                )
+                .expect("capture id_c")
+                .expect("id_c")
+        };
+        let dl_c = Instant::now() + Duration::from_secs(10);
+        while inner
+            .paged
+            .as_ref()
+            .unwrap()
+            .state_store
+            .store
+            .get(id_c)
+            .is_some_and(|e| e.disk().is_some_and(|c| !c.landed || c.chain_owed))
+        {
+            assert!(Instant::now() < dl_c, "timed out landing id_c");
+            let _ = HybridSchedulerBackend::tick_state_disk(
+                &mut inner,
+                Tick::Full { command_pages: 0 },
+            );
+            if inner
+                .paged
+                .as_ref()
+                .unwrap()
+                .state_store
+                .store
+                .get(id_c)
+                .is_some_and(|e| e.disk().is_some_and(|c| !c.landed || c.chain_owed))
+            {
+                let _ = inner
+                    .paged
+                    .as_ref()
+                    .unwrap()
+                    .state_store
+                    .disk
+                    .as_ref()
+                    .unwrap()
+                    .await_landing(dl_c);
+            }
+        }
+        let status = HybridSchedulerBackend::dflash2_state_status(&inner).expect("final status");
+        assert_eq!(status.disk_state_publications, 1);
+        assert_eq!(
+            gov.publications_refused(333),
+            2,
+            "successful direct-to-SSD landing must not advance Governor::publications_refused"
+        );
+
+        if let Some(rt) = inner.paged.as_mut() {
+            let _ = rt
+                .state_store
+                .close_cache(&rt.coordinator, Instant::now() + Duration::from_secs(5));
+        }
         let _ = std::fs::remove_dir_all(&temp_root);
     }
 }

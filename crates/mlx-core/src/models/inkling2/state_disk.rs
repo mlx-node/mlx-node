@@ -1682,6 +1682,10 @@ pub(crate) struct Inkling2StateStore {
     pub(crate) checkpoints_published: u64,
     pub(crate) ordinary_published: u64,
     pub(crate) publication_refusals: u64,
+    /// Asynchronous direct-to-SSD publication failures observed in
+    /// [`Self::reconcile_pending_direct_publishes`] that have not yet been flushed into
+    /// [`Governor::publication_refused`].
+    unreported_direct_failures: std::sync::atomic::AtomicU64,
     /// Test-only fault-injection flag: forces the next deferred `BoundaryDraftWindow::Device`
     /// serialization inside `capture_boundary_with_window` to fail.
     #[cfg(test)]
@@ -1719,6 +1723,7 @@ impl Inkling2StateStore {
             checkpoints_published: 0,
             ordinary_published: 0,
             publication_refusals: 0,
+            unreported_direct_failures: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             fail_next_draft_window_pack: false,
         }
@@ -2713,8 +2718,9 @@ impl Inkling2StateStore {
             }
 
             // Priority 2b: oldest RAM-only non-head Ordinary entry that is superseded by at least
-            // one currently restorable ordinary descendant -> erase directly from RAM instead of
-            // spilling a dead intermediate turn blob to SSD.
+            // one durably backed ordinary descendant (surviving RAM copy with hot Global KV chain,
+            // or confirmed durable SSD copy) -> erase directly from RAM instead of spilling a dead
+            // intermediate turn blob to SSD.
             let superseded_victim = self
                 .store
                 .entries()
@@ -2739,7 +2745,11 @@ impl Inkling2StateStore {
                             !other.checkpoint()
                                 && other.chain().len() > depth
                                 && other.chain()[..depth] == entry.chain()[..]
-                                && self.is_restorable(coordinator, other.id())
+                                && self.is_durably_backed_for_supersede(
+                                    coordinator,
+                                    other.id(),
+                                    None,
+                                )
                         })
                 })
                 .min_by_key(|entry| (entry.last_used(), entry.id()))
@@ -3132,6 +3142,51 @@ impl Inkling2StateStore {
         !entry.chain().is_empty() && entry.chain().iter().all(|&h| full.prefix_cached(h))
     }
 
+    /// Whether `id` has a durable backing that will survive RAM reclaim/trimming:
+    /// - a RAM copy NOT in `planned_ram_drops` with a hot Global KV chain, OR
+    /// - a confirmed durable SSD copy (`copy.landed && !copy.chain_owed` with both its state blob
+    ///   and its complete Global KV chain on SSD).
+    ///
+    /// Unlike [`Self::is_restorable`], an in-flight disk-only entry (`!landed || chain_owed`)
+    /// returns `false`, so RAM reclaim/trimming never erases an older RAM-only prefix while a
+    /// deeper SSD successor can still fail.
+    fn is_durably_backed_for_supersede(
+        &self,
+        coordinator: &Inkling2KVCacheCoordinator,
+        id: EntryId,
+        planned_ram_drops: Option<&HashSet<EntryId>>,
+    ) -> bool {
+        let Some(entry) = self.store.get(id) else {
+            return false;
+        };
+        if entry.chain().is_empty() {
+            return false;
+        }
+        if entry.ram().is_some()
+            && !planned_ram_drops.is_some_and(|drops| drops.contains(&id))
+            && self.chain_is_hot(coordinator, id)
+        {
+            return true;
+        }
+        entry.disk().is_some_and(|c| c.landed && !c.chain_owed)
+            && self
+                .disk
+                .as_ref()
+                .is_some_and(|d| d.entry_disk_restorable(entry))
+    }
+
+    /// Flush any asynchronously observed direct-to-SSD publication failures into
+    /// [`Governor::publication_refused`]. Atomic `swap(0, AcqRel)` guarantees each failed save is
+    /// reported to the governor exactly once, even across repeated or concurrent status polls.
+    pub(crate) fn flush_direct_failures_to_governor(&self, gov: &Governor, model_id: u64) {
+        let count = self
+            .unreported_direct_failures
+            .swap(0, std::sync::atomic::Ordering::AcqRel);
+        for _ in 0..count {
+            gov.publication_refused(model_id);
+        }
+    }
+
     /// Capture `(40 SWA trailing blocks + 48 ShortConv states + optional DFlash2 DraftContextWindow)`
     /// at block-aligned `boundary` and publish into `HybridStateStore` as `class`
     /// (`Ordinary` or `Checkpoint`) with default [`CaptureOptions`].
@@ -3463,8 +3518,20 @@ impl Inkling2StateStore {
             .collect();
         p2.sort_by_key(|&(not_self_prev, stamp, id, _)| (not_self_prev, stamp, id));
 
-        // Priority 3: superseded RAM-only non-head Ordinary entries.
-        let mut p3: Vec<(u64, EntryId, u64)> = self
+        let mut planned_ram_drops: HashSet<EntryId> =
+            HashSet::with_capacity(p1.len().saturating_add(p2.len()));
+        for &(_, id, _) in &p1 {
+            planned_ram_drops.insert(id);
+        }
+        for &(_, _, id, _) in &p2 {
+            planned_ram_drops.insert(id);
+        }
+
+        // Priority 3: superseded RAM-only non-head Ordinary entries whose deeper ordinary
+        // descendant has a durable surviving backing (RAM copy not in `planned_ram_drops` with hot
+        // Global KV chain, OR confirmed durable SSD copy). Evaluate deepest first so an older
+        // ancestor never counts a shallower entry that is itself planned for erasure.
+        let mut p3_candidates: Vec<(usize, u64, EntryId, u64)> = self
             .store
             .entries()
             .filter_map(|entry| {
@@ -3484,20 +3551,35 @@ impl Inkling2StateStore {
                         .is_some_and(|u| u.id == id)
                     || self.is_prompt_head(id)
                     || !self.store.superseded(id)
-                    || !self.store.entries().any(|other| {
-                        !other.checkpoint()
-                            && other.chain().len() > depth
-                            && other.chain()[..depth] == entry.chain()[..]
-                            && self.is_restorable(coordinator, other.id())
-                    })
                 {
                     return None;
                 }
                 let lineage = entry.state_bytes().saturating_sub(ram.state_bytes());
                 let bytes = ram.exclusive_ram_bytes().saturating_add(lineage);
-                (bytes > 0).then_some((entry.last_used(), id, bytes))
+                (bytes > 0).then_some((depth, entry.last_used(), id, bytes))
             })
             .collect();
+        p3_candidates.sort_by_key(|&(depth, stamp, id, _)| (std::cmp::Reverse(depth), stamp, id));
+        let mut p3: Vec<(u64, EntryId, u64)> = Vec::with_capacity(p3_candidates.len());
+        for (depth, stamp, id, bytes) in p3_candidates {
+            let Some(entry) = self.store.get(id) else {
+                continue;
+            };
+            let has_durable_descendant = self.store.entries().any(|other| {
+                !other.checkpoint()
+                    && other.chain().len() > depth
+                    && other.chain()[..depth] == entry.chain()[..]
+                    && self.is_durably_backed_for_supersede(
+                        coordinator,
+                        other.id(),
+                        Some(&planned_ram_drops),
+                    )
+            });
+            if has_durable_descendant {
+                planned_ram_drops.insert(id);
+                p3.push((stamp, id, bytes));
+            }
+        }
         p3.sort_by_key(|&(stamp, id, _)| (stamp, id));
 
         let mut plan: Vec<ReclaimAction> = Vec::with_capacity(p1.len() + p2.len() + p3.len());
@@ -3976,6 +4058,9 @@ impl Inkling2StateStore {
         governor: Option<(&Governor, u64)>,
         opts: CaptureOptions,
     ) -> Result<Option<EntryId>> {
+        if let Some((gov, model_id)) = governor {
+            self.flush_direct_failures_to_governor(gov, model_id);
+        }
         let bs = coordinator.block_size().max(1);
         if boundary == 0 || !boundary.is_multiple_of(bs) || boundary as usize > tokens.len() {
             return Ok(None);
@@ -4131,23 +4216,30 @@ impl Inkling2StateStore {
                 Ok(reservation) => Some(reservation),
                 Err(failure) => {
                     // Tier 2: zero-alloc direct-to-SSD write-through when not under `Critical`.
-                    if matches!(failure, Failure::HostPressure | Failure::EngineBudget)
-                        && self.disk.is_some()
-                        && gov.snapshot().pressure != Pressure::Critical
-                        && let Some(id) = self.capture_boundary_to_disk(
-                            coordinator,
-                            conv_state,
-                            &geom,
-                            seq_id,
-                            lineage,
-                            boundary,
-                            boundary_extra_keys,
-                            cache_salt,
-                            class,
-                            draft_window,
-                            opts,
-                        )?
-                    {
+                    let direct_id =
+                        if matches!(failure, Failure::HostPressure | Failure::EngineBudget)
+                            && self.disk.is_some()
+                            && gov.snapshot().pressure != Pressure::Critical
+                        {
+                            let id = self.capture_boundary_to_disk(
+                                coordinator,
+                                conv_state,
+                                &geom,
+                                seq_id,
+                                lineage,
+                                boundary,
+                                boundary_extra_keys,
+                                cache_salt,
+                                class,
+                                draft_window,
+                                opts,
+                            )?;
+                            self.flush_direct_failures_to_governor(gov, model_id);
+                            id
+                        } else {
+                            None
+                        };
+                    if let Some(id) = direct_id {
                         return Ok(Some(id));
                     }
                     // Tier 3: true refusal (neither RAM nor SSD succeeded).
@@ -5574,6 +5666,8 @@ impl Inkling2StateStore {
                 // Case A: failed or dropped before becoming durable.
                 changed = true;
                 self.publication_refusals = self.publication_refusals.saturating_add(1);
+                self.unreported_direct_failures
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 if self.seq_checkpoints.get(&pending.seq_id) == Some(&pending.id) {
                     if let Some(prev_cp) = pending.retire_prev_cp
                         && self.store.get(prev_cp).is_some_and(Entry::checkpoint)
@@ -16442,6 +16536,588 @@ mod tests {
                 .lookup_deepest_restorable(&s.coord, &query_1, SALT_1)
                 .map(|h| (h.id, h.depth)),
             Some((id_ok, 64))
+        );
+        assert!(s.close());
+    }
+
+    /// Codex Round 3 Finding 2 regression:
+    /// Neither `reclaim_store_ram_for_capture` (Tier 1 `EngineBudget` reclaim) nor
+    /// `trim_ram_to_cap_inner` (Priority 2b) may erase a superseded RAM-only prefix while its
+    /// deeper direct-to-SSD successor is still in flight (`!landed` OR `chain_owed == true`).
+    /// If the successor later fails (blob failure OR KV-chain failure), the older RAM-only prefix
+    /// MUST remain intact and restorable. Once a deeper SSD successor is confirmed durable
+    /// (`landed && !chain_owed && entry_disk_restorable`), Tier 1 reclaim MAY erase the superseded
+    /// RAM-only prefix to free RAM for a new capture.
+    #[test]
+    fn reclaim_and_trim_do_not_erase_superseded_ram_prefix_while_ssd_successor_in_flight() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
+            return;
+        }
+        use crate::cache_limit::CacheLimitCoordinator;
+        use crate::engine::governor::governor::{Governor, ModelRegistration};
+
+        const ACTIVE: u64 = 16 << 20;
+        const RESERVE: u64 = 32 << 20;
+        const SALT_CHAIN: u64 = 761;
+        const SALT_OTHER_A: u64 = 762;
+        const SALT_OTHER_B: u64 = 763;
+        const SALT_OTHER_C: u64 = 764;
+
+        let fx = StateDiskTestFixture::new("r3-f2-supersede", b"r3-f2-supersede-v1", Some(10.0));
+        let mut s = fx.open(64u64 << 20, Some(RESERVE));
+        let hc = Arc::new(CacheLimitCoordinator::new_for_test());
+        s.store.attach_host_budget_to(Arc::clone(&hc));
+
+        let toks_chain: Vec<u32> = (8500u32..8564u32).collect();
+        let query_chain: Vec<u32> = (8500u32..8565u32).collect();
+        let toks_other_a: Vec<u32> = (8600u32..8632u32).collect();
+        let toks_other_b: Vec<u32> = (8700u32..8732u32).collect();
+        let toks_other_c: Vec<u32> = (8800u32..8832u32).collect();
+
+        s.coord.reset_scheduled_request(1).unwrap();
+        s.coord.record_tokens_all(1, &toks_chain).unwrap();
+        s.coord.reset_scheduled_request(2).unwrap();
+        s.coord.record_tokens_all(2, &toks_other_a).unwrap();
+        s.coord.reset_scheduled_request(3).unwrap();
+        s.coord.record_tokens_all(3, &toks_other_b).unwrap();
+        s.coord.reset_scheduled_request(4).unwrap();
+        s.coord.record_tokens_all(4, &toks_other_c).unwrap();
+
+        let peak_32 = (s.geom.live_swa_bytes(32).unwrap() as u64)
+            + s.geom.conv_span_bytes
+            + crate::disk_tier::store::lineage_bytes(32, 1);
+
+        let io = SwitchableGovernorIo::new(Arc::clone(&hc), ACTIVE, 0, Pressure::Normal, false);
+        let gov_warn = Governor::new(
+            Arc::clone(&io) as Arc<dyn crate::engine::governor::governor::GovernorIo>
+        );
+        let _reg_warn = gov_warn
+            .register_model(ModelRegistration {
+                model_id: 221,
+                hard_budget: 512 << 20,
+                untracked: 0,
+                page_bytes: 1 << 20,
+            })
+            .unwrap();
+
+        // 1. Seed a RAM-only non-head Ordinary prefix at depth 32.
+        let id_32 = s
+            .store
+            .capture_boundary_with_window_and_options(
+                &mut s.coord,
+                &fx.conv,
+                1,
+                &toks_chain,
+                32,
+                SALT_CHAIN,
+                StateClass::Ordinary,
+                None,
+                Some((&gov_warn, 221)),
+                CaptureOptions {
+                    is_head: false,
+                    ..CaptureOptions::default()
+                },
+            )
+            .expect("id_32 capture")
+            .expect("id_32");
+        assert!(s.entry(id_32).ram().is_some());
+        assert!(s.entry(id_32).disk().is_none());
+        assert!(!s.store.is_prompt_head(id_32));
+
+        // 2. Part A (`!landed` in-flight SSD successor):
+        //    Pause the writer and capture a deeper direct-to-SSD successor at depth 64.
+        io.set_pressure(Pressure::Warning);
+        let pause_a = s.manager().pause_writer_for_test().expect("pause writer A");
+        let id_64_inflight = s
+            .store
+            .capture_boundary_with_window_and_options(
+                &mut s.coord,
+                &fx.conv,
+                1,
+                &toks_chain,
+                64,
+                SALT_CHAIN,
+                StateClass::Ordinary,
+                None,
+                Some((&gov_warn, 221)),
+                CaptureOptions::default(),
+            )
+            .expect("in-flight direct-to-SSD successor")
+            .expect("id_64_inflight");
+        assert!(s.entry(id_64_inflight).ram().is_none());
+        assert!(s.entry(id_64_inflight).disk().is_some_and(|c| !c.landed));
+        assert!(s.store.store.superseded(id_32));
+        assert!(s.store.is_restorable(&s.coord, id_64_inflight));
+
+        // 2a. `trim_ram_to_cap` MUST NOT erase `id_32` while `id_64_inflight` is `!landed`.
+        s.store.set_ram_cap(0);
+        s.store.trim_ram_to_cap(&s.coord, None);
+        assert!(
+            s.store.store.get(id_32).is_some_and(|e| e.ram().is_some()),
+            "trim_ram_to_cap must not erase superseded RAM prefix while SSD successor is !landed"
+        );
+        s.store.set_ram_cap(INKLING2_DEFAULT_RAM_STATES);
+
+        // 2b. Tier 1 `EngineBudget` reclaim MUST NOT erase `id_32` while `id_64_inflight` is
+        //     `!landed`, even though erasing `id_32` alone would cover the 1-byte deficit.
+        io.set_pressure(Pressure::Normal);
+        let gov_budget_a = Governor::new(
+            Arc::clone(&io) as Arc<dyn crate::engine::governor::governor::GovernorIo>
+        );
+        let _reg_budget_a = gov_budget_a
+            .register_model(ModelRegistration {
+                model_id: 222,
+                hard_budget: ACTIVE + hc.registered_pool_bytes() + peak_32 - 1,
+                untracked: 0,
+                page_bytes: 1 << 20,
+            })
+            .unwrap();
+        let res_a = s
+            .store
+            .capture_boundary_with_window_and_options(
+                &mut s.coord,
+                &fx.conv,
+                2,
+                &toks_other_a,
+                32,
+                SALT_OTHER_A,
+                StateClass::Ordinary,
+                None,
+                Some((&gov_budget_a, 222)),
+                CaptureOptions::default(),
+            )
+            .expect("capture under tight EngineBudget A");
+        assert!(
+            res_a.is_none(),
+            "staging is busy and id_32 must not be erased while id_64_inflight is !landed"
+        );
+        assert!(
+            s.store.store.get(id_32).is_some_and(|e| e.ram().is_some()),
+            "EngineBudget reclaim must not erase superseded RAM prefix while SSD successor is !landed"
+        );
+
+        // 2c. Fail `id_64_inflight`'s SSD write -> `id_32` MUST survive intact and restorable!
+        s.set_writer_space(1 << 20, RESERVE, None);
+        drop(pause_a);
+        s.await_writing("in-flight direct-to-SSD successor must fail");
+        s.clear_space_override(true);
+        assert!(s.store.store.get(id_64_inflight).is_none());
+        assert!(s.store.store.get(id_32).is_some_and(|e| e.ram().is_some()));
+        assert_eq!(
+            s.store
+                .lookup_deepest_restorable(&s.coord, &query_chain, SALT_CHAIN)
+                .map(|h| (h.id, h.depth)),
+            Some((id_32, 32)),
+            "older RAM-only prefix must remain restorable after in-flight successor blob fails"
+        );
+        assert!(s.store.load_anchor(&s.coord, id_32).is_some());
+
+        // 3. Part B (`landed == true, chain_owed == true` successor):
+        //    Let ONLY the state blob of `id_64_owed` land so `chain_owed == true`.
+        io.set_pressure(Pressure::Warning);
+        let id_64_owed = s
+            .store
+            .capture_boundary_with_window_and_options(
+                &mut s.coord,
+                &fx.conv,
+                1,
+                &toks_chain,
+                64,
+                SALT_CHAIN,
+                StateClass::Ordinary,
+                None,
+                Some((&gov_warn, 221)),
+                CaptureOptions::default(),
+            )
+            .expect("chain-owed direct-to-SSD successor")
+            .expect("id_64_owed");
+        s.await_writing("state blob of id_64_owed must land while KV chain stays owed");
+        assert!(s.entry(id_64_owed).ram().is_none());
+        assert!(
+            s.entry(id_64_owed)
+                .disk()
+                .is_some_and(|c| c.landed && c.chain_owed)
+        );
+        assert!(s.store.store.superseded(id_32));
+        assert!(s.store.is_restorable(&s.coord, id_64_owed));
+
+        // 3a. `trim_ram_to_cap` MUST NOT erase `id_32` while `id_64_owed` still has `chain_owed`.
+        s.store.set_ram_cap(0);
+        s.store.trim_ram_to_cap(&s.coord, None);
+        assert!(
+            s.store.store.get(id_32).is_some_and(|e| e.ram().is_some()),
+            "trim_ram_to_cap must not erase superseded RAM prefix while SSD successor has chain_owed"
+        );
+        s.store.set_ram_cap(INKLING2_DEFAULT_RAM_STATES);
+
+        // 3b. Tier 1 `EngineBudget` reclaim MUST NOT erase `id_32` while `id_64_owed` has
+        //     `chain_owed == true` (pause writer so Tier 2 doesn't write `toks_other_b` either).
+        io.set_pressure(Pressure::Normal);
+        let gov_budget_b = Governor::new(
+            Arc::clone(&io) as Arc<dyn crate::engine::governor::governor::GovernorIo>
+        );
+        let _reg_budget_b = gov_budget_b
+            .register_model(ModelRegistration {
+                model_id: 223,
+                hard_budget: ACTIVE + hc.registered_pool_bytes() + peak_32 - 1,
+                untracked: 0,
+                page_bytes: 1 << 20,
+            })
+            .unwrap();
+        let res_b = s
+            .store
+            .capture_boundary_with_window_and_options(
+                &mut s.coord,
+                &fx.conv,
+                3,
+                &toks_other_b,
+                32,
+                SALT_OTHER_B,
+                StateClass::Ordinary,
+                None,
+                Some((&gov_budget_b, 223)),
+                CaptureOptions::default(),
+            )
+            .expect("capture under tight EngineBudget B");
+        // Even if `toks_other_b` fell back to Tier 2 direct-to-SSD, Tier 1 MUST NOT have erased
+        // `id_32` from RAM!
+        assert!(
+            s.store.store.get(id_32).is_some_and(|e| e.ram().is_some()),
+            "EngineBudget reclaim must not erase superseded RAM prefix while SSD successor has chain_owed"
+        );
+        if let Some(id_b) = res_b {
+            assert!(
+                s.entry(id_b).ram().is_none(),
+                "toks_other_b must not have entered RAM by erasing id_32"
+            );
+            s.await_writing("drain toks_other_b direct-to-SSD blob");
+        }
+
+        // 3c. Fail `id_64_owed`'s KV chain write -> `id_32` MUST survive intact and restorable!
+        s.set_writer_space(64 << 20, RESERVE, None);
+        let dl_fail = test_deadline(10);
+        while s.store.store.get(id_64_owed).is_some() {
+            assert!(
+                Instant::now() < dl_fail,
+                "timed out waiting for id_64_owed KV chain failure"
+            );
+            let _ = s.store.chain_step(&s.coord, dl_fail);
+            let _ = s.disk().await_landing(dl_fail);
+            let _ = s.store.poll_offload(&s.coord);
+        }
+        s.clear_space_override(true);
+        assert!(s.store.store.get(id_64_owed).is_none());
+        assert!(s.store.store.get(id_32).is_some_and(|e| e.ram().is_some()));
+        assert_eq!(
+            s.store
+                .lookup_deepest_restorable(&s.coord, &query_chain, SALT_CHAIN)
+                .map(|h| (h.id, h.depth)),
+            Some((id_32, 32)),
+            "older RAM-only prefix must remain restorable after successor KV chain fails"
+        );
+        assert!(s.store.load_anchor(&s.coord, id_32).is_some());
+
+        // 4. Part C (confirmed durable SSD successor):
+        //    Capture `id_64_durable` and flush BOTH state blob AND Global KV chain to SSD.
+        //    Now Tier 1 `EngineBudget` reclaim CAN safely erase superseded RAM-only `id_32` so
+        //    `toks_other_c` fits in RAM, while `id_64_durable` remains restorable from SSD!
+        io.set_pressure(Pressure::Warning);
+        let id_64_durable = s
+            .store
+            .capture_boundary_with_window_and_options(
+                &mut s.coord,
+                &fx.conv,
+                1,
+                &toks_chain,
+                64,
+                SALT_CHAIN,
+                StateClass::Ordinary,
+                None,
+                Some((&gov_warn, 221)),
+                CaptureOptions::default(),
+            )
+            .expect("durable direct-to-SSD successor")
+            .expect("id_64_durable");
+        assert!(s.flush(10));
+        assert!(
+            s.entry(id_64_durable)
+                .disk()
+                .is_some_and(|c| c.landed && !c.chain_owed)
+        );
+        assert!(s.disk().entry_disk_restorable(s.entry(id_64_durable)));
+        assert!(s.store.store.get(id_32).is_some_and(|e| e.ram().is_some()));
+
+        io.set_pressure(Pressure::Normal);
+        let gov_budget_c = Governor::new(
+            Arc::clone(&io) as Arc<dyn crate::engine::governor::governor::GovernorIo>
+        );
+        let _reg_budget_c = gov_budget_c
+            .register_model(ModelRegistration {
+                model_id: 224,
+                hard_budget: ACTIVE + hc.registered_pool_bytes() + peak_32 - 1,
+                untracked: 0,
+                page_bytes: 1 << 20,
+            })
+            .unwrap();
+        let id_c = s
+            .store
+            .capture_boundary_with_window_and_options(
+                &mut s.coord,
+                &fx.conv,
+                4,
+                &toks_other_c,
+                32,
+                SALT_OTHER_C,
+                StateClass::Ordinary,
+                None,
+                Some((&gov_budget_c, 224)),
+                CaptureOptions::default(),
+            )
+            .expect("capture under tight EngineBudget C")
+            .expect("id_c must succeed in RAM after erasing superseded id_32");
+        assert!(s.entry(id_c).ram().is_some());
+        assert!(
+            s.store.store.get(id_32).is_none(),
+            "superseded RAM-only id_32 must be reclaimed once deeper SSD successor is durable"
+        );
+        assert_eq!(
+            s.store
+                .lookup_deepest_restorable(&s.coord, &query_chain, SALT_CHAIN)
+                .map(|h| (h.id, h.depth)),
+            Some((id_64_durable, 64))
+        );
+        assert!(s.close());
+    }
+
+    /// Codex Round 3 Finding 3 regression (`state_disk.rs`):
+    /// Every asynchronous direct-to-SSD failure (state blob write failure OR KV-chain write
+    /// failure) advances `Governor::publications_refused(model_id)` by **exact 1** once flushed
+    /// via `flush_direct_failures_to_governor` (or the next `capture_boundary_inner` call), with
+    /// zero double-counting across repeated flushes, while a synchronous Tier 3 refusal counts
+    /// once and a successful direct-to-SSD landing leaves `publications_refused` at `0`.
+    #[test]
+    fn async_direct_to_ssd_failures_advance_governor_publications_refused_exactly_once() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
+            return;
+        }
+        use crate::cache_limit::CacheLimitCoordinator;
+        use crate::engine::governor::governor::{Governor, ModelRegistration};
+
+        const ACTIVE: u64 = 16 << 20;
+        const RESERVE: u64 = 32 << 20;
+        let fx =
+            StateDiskTestFixture::new("r3-f3-gov-refusal", b"r3-f3-gov-refusal-v1", Some(10.0));
+        let mut s = fx.open(64u64 << 20, Some(RESERVE));
+        let hc = Arc::new(CacheLimitCoordinator::new_for_test());
+        s.store.attach_host_budget_to(Arc::clone(&hc));
+
+        let toks_blob: Vec<u32> = (9000u32..9064u32).collect();
+        let toks_chain: Vec<u32> = (9100u32..9164u32).collect();
+        let toks_ok: Vec<u32> = (9200u32..9264u32).collect();
+        let toks_crit: Vec<u32> = (9300u32..9364u32).collect();
+        s.coord.reset_scheduled_request(1).unwrap();
+        s.coord.record_tokens_all(1, &toks_blob).unwrap();
+        s.coord.reset_scheduled_request(2).unwrap();
+        s.coord.record_tokens_all(2, &toks_chain).unwrap();
+        s.coord.reset_scheduled_request(3).unwrap();
+        s.coord.record_tokens_all(3, &toks_ok).unwrap();
+        s.coord.reset_scheduled_request(4).unwrap();
+        s.coord.record_tokens_all(4, &toks_crit).unwrap();
+
+        let io = SwitchableGovernorIo::new(Arc::clone(&hc), ACTIVE, 0, Pressure::Warning, false);
+        let gov = Governor::new(
+            Arc::clone(&io) as Arc<dyn crate::engine::governor::governor::GovernorIo>
+        );
+        let _reg = gov
+            .register_model(ModelRegistration {
+                model_id: 231,
+                hard_budget: 512 << 20,
+                untracked: 0,
+                page_bytes: 1 << 20,
+            })
+            .unwrap();
+
+        // 1. Async state-blob failure -> `flush_direct_failures_to_governor` advances
+        //    `gov.publications_refused(231)` from 0 to exact 1, and repeated flushes keep it at 1.
+        let pause = s.manager().pause_writer_for_test().expect("pause writer");
+        let id_blob_fail = s
+            .store
+            .capture_boundary_with_window_and_options(
+                &mut s.coord,
+                &fx.conv,
+                1,
+                &toks_blob,
+                64,
+                771,
+                StateClass::Ordinary,
+                None,
+                Some((&gov, 231)),
+                CaptureOptions::default(),
+            )
+            .expect("queued blob fail")
+            .expect("id_blob_fail");
+        assert_eq!(gov.publications_refused(231), 0);
+        s.set_writer_space(1 << 20, RESERVE, None);
+        drop(pause);
+        s.await_writing("direct-to-SSD blob write must fail");
+        s.clear_space_override(true);
+        assert!(s.store.store.get(id_blob_fail).is_none());
+        assert_eq!(s.store.disk_counters().publication_refusals, 1);
+
+        s.store.flush_direct_failures_to_governor(&gov, 231);
+        assert_eq!(
+            gov.publications_refused(231),
+            1,
+            "async blob write failure must advance Governor::publications_refused by exact 1"
+        );
+        s.store.flush_direct_failures_to_governor(&gov, 231);
+        assert_eq!(
+            gov.publications_refused(231),
+            1,
+            "repeated flush_direct_failures_to_governor must not double-count"
+        );
+
+        // 2. Async KV-chain failure -> blob lands (`chain_owed == true`), then `chain_step` fails.
+        //    Calling the next `capture_boundary_with_window_and_options` flushes that failure into
+        //    `gov.publications_refused(231)` (advancing 1 -> 2), while the new direct-to-SSD save
+        //    (`id_ok`) succeeds cleanly so the count stays at exact 2!
+        let id_chain_fail = s
+            .store
+            .capture_boundary_with_window_and_options(
+                &mut s.coord,
+                &fx.conv,
+                2,
+                &toks_chain,
+                64,
+                772,
+                StateClass::Ordinary,
+                None,
+                Some((&gov, 231)),
+                CaptureOptions::default(),
+            )
+            .expect("queued chain fail")
+            .expect("id_chain_fail");
+        s.await_writing("blob must land before KV chain fails");
+        assert!(
+            s.entry(id_chain_fail)
+                .disk()
+                .is_some_and(|c| c.landed && c.chain_owed)
+        );
+        assert_eq!(gov.publications_refused(231), 1);
+
+        s.set_writer_space(64 << 20, RESERVE, None);
+        let dl_chain = test_deadline(10);
+        while s.store.store.get(id_chain_fail).is_some() {
+            assert!(
+                Instant::now() < dl_chain,
+                "timed out waiting for chain fail"
+            );
+            let _ = s.store.chain_step(&s.coord, dl_chain);
+            let _ = s.disk().await_landing(dl_chain);
+            let _ = s.store.poll_offload(&s.coord);
+        }
+        s.clear_space_override(true);
+        assert_eq!(s.store.disk_counters().publication_refusals, 2);
+
+        // Next capture drains prior async failure into `gov` and succeeds on SSD (`id_ok`).
+        let id_ok = s
+            .store
+            .capture_boundary_with_window_and_options(
+                &mut s.coord,
+                &fx.conv,
+                3,
+                &toks_ok,
+                64,
+                773,
+                StateClass::Ordinary,
+                None,
+                Some((&gov, 231)),
+                CaptureOptions::default(),
+            )
+            .expect("succeeding direct-to-SSD capture")
+            .expect("id_ok");
+        assert_eq!(
+            gov.publications_refused(231),
+            2,
+            "capture_boundary_inner must flush prior async KV-chain failure into Governor (exact +1)"
+        );
+        assert!(s.flush(10));
+        assert!(
+            s.entry(id_ok)
+                .disk()
+                .is_some_and(|c| c.landed && !c.chain_owed)
+        );
+        s.store.flush_direct_failures_to_governor(&gov, 231);
+        assert_eq!(
+            gov.publications_refused(231),
+            2,
+            "successful direct-to-SSD landing must NOT increment Governor::publications_refused"
+        );
+
+        // 3. Synchronous Tier 3 refusal (`Pressure::Critical`) increments by exact 1 and does not
+        //    queue an unreported failure (so flushing afterwards never double-counts).
+        io.set_pressure(Pressure::Critical);
+        let crit_res = s
+            .store
+            .capture_boundary_with_window_and_options(
+                &mut s.coord,
+                &fx.conv,
+                4,
+                &toks_crit,
+                64,
+                774,
+                StateClass::Ordinary,
+                None,
+                Some((&gov, 231)),
+                CaptureOptions::default(),
+            )
+            .expect("critical refusal must not error");
+        assert!(crit_res.is_none());
+        assert_eq!(gov.publications_refused(231), 3);
+        s.store.flush_direct_failures_to_governor(&gov, 231);
+        assert_eq!(
+            gov.publications_refused(231),
+            3,
+            "synchronous Tier 3 refusal must not be double-counted on flush"
+        );
+
+        // 4. Clean model with a succeeding direct-to-SSD save keeps `publications_refused == 0`.
+        let _reg_ok = gov
+            .register_model(ModelRegistration {
+                model_id: 232,
+                hard_budget: 512 << 20,
+                untracked: 0,
+                page_bytes: 1 << 20,
+            })
+            .unwrap();
+        io.set_pressure(Pressure::Warning);
+        let id_clean = s
+            .store
+            .capture_boundary_with_window_and_options(
+                &mut s.coord,
+                &fx.conv,
+                4,
+                &toks_crit,
+                64,
+                775,
+                StateClass::Ordinary,
+                None,
+                Some((&gov, 232)),
+                CaptureOptions::default(),
+            )
+            .expect("clean direct-to-SSD capture")
+            .expect("id_clean");
+        assert!(s.flush(10));
+        assert!(
+            s.entry(id_clean)
+                .disk()
+                .is_some_and(|c| c.landed && !c.chain_owed)
+        );
+        s.store.flush_direct_failures_to_governor(&gov, 232);
+        assert_eq!(
+            gov.publications_refused(232),
+            0,
+            "clean direct-to-SSD landing must leave Governor::publications_refused at 0"
         );
         assert!(s.close());
     }
