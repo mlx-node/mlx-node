@@ -431,7 +431,12 @@ export interface TurnWatermarks {
   cold: Record<string, number>;
   /** Field-name → last recorded counter value for the sidecar counters. */
   sidecar: Record<string, number>;
-  /** Field-name → last recorded counter value for memory-governor state publications. Lazily created when absent. */
+  /**
+   * Field-name → last observed counter value for memory-governor state publications,
+   * plus the monotonic high-water accumulator `publicationsRefusedTotal`. Governor
+   * counters sum over currently registered models, so a decrease reflects a model
+   * unload rather than a counter reset. Lazily created when absent.
+   */
   governor?: Record<string, number>;
   /**
    * Begin snapshots of turns still in flight. {@link TurnTraceModel.discardTurn}
@@ -731,9 +736,25 @@ export class TurnTraceModel implements SessionCapableModel {
     const governor = this.isStateFamily() ? this.readGovernorStats() : null;
     if (governor !== null) {
       const govMarks = (marks.governor ??= {});
+      // Seed the monotonic total from the current watermark before re-baselining
+      // downward on a model unload, so prior refusals are preserved without
+      // advancing ahead of `govMarks.publicationsRefused`.
+      if (
+        typeof governor.publicationsRefused === 'number' &&
+        Number.isFinite(governor.publicationsRefused) &&
+        governor.publicationsRefused >= 0
+      ) {
+        govMarks.publicationsRefusedTotal ??= govMarks.publicationsRefused ?? governor.publicationsRefused;
+      }
       for (const key of GOVERNOR_DELTA_KEYS) {
         const value = governor[key];
-        if (typeof value === 'number') govMarks[key] ??= value;
+        if (typeof value === 'number' && Number.isFinite(value) && value >= 0) {
+          // Governor sums drop when another model unloads; re-baseline downward
+          // so new increments during this turn are not swallowed by a stale mark.
+          if (govMarks[key] === undefined || value < govMarks[key]) {
+            govMarks[key] = value;
+          }
+        }
       }
     }
     const residency = readResidency(this.inner);
@@ -1031,9 +1052,33 @@ export class TurnTraceModel implements SessionCapableModel {
         const gov = ctx.governor === null ? null : this.readGovernorStats();
         if (gov !== null && ctx.governor !== null) {
           const govMarks = (marks.governor ??= {});
-          rec.statePublicationsRefused = delta(govMarks, 'publicationsRefused', gov.publicationsRefused);
-          rec.stateDiskPublications = delta(govMarks, 'diskStatePublications', gov.diskStatePublications);
-          rec.statePublicationsRefusedTotal = gov.publicationsRefused;
+          const governorDelta = (
+            key: (typeof GOVERNOR_DELTA_KEYS)[number],
+            current: number | undefined,
+          ): number | undefined => {
+            if (typeof current !== 'number' || !Number.isFinite(current) || current < 0) return undefined;
+            const since = govMarks[key];
+            // Governor counters sum over currently registered models, so a drop
+            // reflects a model unload rather than a zero-reset. Never invent
+            // `current` as a phantom delta; emit 0 and re-baseline to `current`
+            // so the next increment registers accurately.
+            const value = since === undefined || current < since ? 0 : current - since;
+            govMarks[key] = current;
+            return value;
+          };
+          const refusedDelta = governorDelta('publicationsRefused', gov.publicationsRefused);
+          rec.statePublicationsRefused = refusedDelta;
+          rec.stateDiskPublications = governorDelta('diskStatePublications', gov.diskStatePublications);
+          if (
+            typeof gov.publicationsRefused === 'number' &&
+            Number.isFinite(gov.publicationsRefused) &&
+            gov.publicationsRefused >= 0
+          ) {
+            const prevTotal = govMarks.publicationsRefusedTotal ?? 0;
+            const monotonicTotal = Math.max(prevTotal + (refusedDelta ?? 0), gov.publicationsRefused);
+            govMarks.publicationsRefusedTotal = monotonicTotal;
+            rec.statePublicationsRefusedTotal = monotonicTotal;
+          }
         }
       }
       const sidecar = sidecarStats();
@@ -1162,7 +1207,7 @@ export class TurnTraceModel implements SessionCapableModel {
       const advance = (
         mark: Record<string, number>,
         key: string,
-        which: 'cold' | 'sidecar' | 'governor',
+        which: 'cold' | 'sidecar',
         current: number | undefined,
       ): void => {
         if (current === undefined) return;
@@ -1187,7 +1232,31 @@ export class TurnTraceModel implements SessionCapableModel {
         const gov = this.readGovernorStats();
         if (gov !== null) {
           const govMarks = (marks.governor ??= {});
-          for (const key of GOVERNOR_DELTA_KEYS) advance(govMarks, key, 'governor', gov[key]);
+          for (const key of GOVERNOR_DELTA_KEYS) {
+            const current = gov[key];
+            if (typeof current !== 'number' || !Number.isFinite(current) || current < 0) continue;
+            let floor = current;
+            if (marks.live) {
+              for (const live of marks.live) {
+                const begin = live.governor?.[key];
+                if (typeof begin === 'number' && Number.isFinite(begin) && begin >= 0 && begin < floor) {
+                  floor = begin;
+                }
+              }
+            }
+            const prev = govMarks[key];
+            // Governor sums drop when another model unloads: re-baseline downward
+            // to `floor` instead of sticking at the pre-unload mark, while still
+            // flooring at surviving live turns and keeping `publicationsRefusedTotal`
+            // monotonic.
+            const next = prev === undefined || current < prev ? floor : Math.max(prev, floor);
+            govMarks[key] = next;
+            if (key === 'publicationsRefused') {
+              const consumed = prev !== undefined && next > prev ? next - prev : 0;
+              const prevTotal = govMarks.publicationsRefusedTotal ?? 0;
+              govMarks.publicationsRefusedTotal = Math.max(prevTotal + consumed, next);
+            }
+          }
         }
       }
     } catch {

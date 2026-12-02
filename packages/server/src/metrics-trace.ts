@@ -364,11 +364,11 @@ export interface MetricsTraceRecord
    * (`memoryGovernorStatus().dflash2States.disk`). Absent for every other family.
    */
   stateTier?: StateTierMode;
-  /** Prefix-state publications refused by the memory governor this turn (per-turn delta). */
+  /** Prefix-state publications refused by the memory governor this turn (per-turn delta; clamped to 0 on model unload). */
   statePublicationsRefused?: number;
-  /** Prefix-state publications spilled directly to SSD this turn (per-turn delta). */
+  /** Prefix-state publications spilled directly to SSD this turn (per-turn delta; clamped to 0 on model unload). */
   stateDiskPublications?: number;
-  /** Cumulative prefix-state publications refused by the memory governor since process start. */
+  /** Monotonic cumulative prefix-state publications refused by the memory governor across turns (never drops on model unload). */
   statePublicationsRefusedTotal?: number;
   /**
    * Cold-tier write-queue submissions accrued this turn. Incremented on the
