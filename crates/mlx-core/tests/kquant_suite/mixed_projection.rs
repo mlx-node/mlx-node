@@ -237,7 +237,12 @@ fn invoke_mixed(
 fn mixed_eval_failure(mut outputs: [*mut mlx_sys::mlx_array; 2]) -> String {
     let mut error = [0i8; 512];
     let ok = unsafe {
-        mlx_sys::mlx_eval_with_error(outputs.as_mut_ptr(), 2, error.as_mut_ptr(), error.len())
+        mlx_sys::mlx_eval_with_error(
+            outputs.as_mut_ptr(),
+            2,
+            error.as_mut_ptr().cast(),
+            error.len(),
+        )
     };
     for handle in outputs {
         if !handle.is_null() {

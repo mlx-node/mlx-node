@@ -273,6 +273,7 @@ fn measure_volume(directory: &Path) -> Option<Volume> {
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
+#[allow(clippy::unnecessary_cast)]
 fn measure_volume(directory: &Path) -> Option<Volume> {
     use std::os::unix::ffi::OsStrExt;
     let path = std::ffi::CString::new(directory.as_os_str().as_bytes()).ok()?;
