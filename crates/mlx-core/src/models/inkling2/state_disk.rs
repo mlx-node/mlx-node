@@ -3877,11 +3877,15 @@ impl Inkling2StateStore {
                 // be `true` via hot RAM KV while SSD backing is incomplete. Keeping `old_hold`
                 // alive across `retire_entry(prev_cp)` and `reuse_existing_entry` also prevents a
                 // concurrent writer from evicting `old_id` while `prev_cp` is retired.
+                // If verification fails, invalidate the dead disk-only `old_id` (without touching
+                // `prev_cp`) so subsequent retries at this boundary can write afresh instead of
+                // hitting the stale entry forever.
                 let Some(old_hold) = self
                     .disk
                     .as_ref()
                     .and_then(|d| hold_and_verify_disk_entry_durable(&self.store, d, old_id))
                 else {
+                    self.invalidate_stale_disk_only_entry(old_id);
                     return Ok(None);
                 };
                 let chain_re_registered = !self.chain_is_hot(coordinator, old_id);
@@ -5045,6 +5049,63 @@ impl Inkling2StateStore {
         self.sync_host_budget();
     }
 
+    /// Remove a dead claimed-landed disk-only entry (`ram().is_none()`, `landed && !chain_owed`)
+    /// whose SSD state blob or Global KV chain was evicted, so future captures at that exact
+    /// boundary can write afresh instead of repeatedly hitting the stale entry.
+    ///
+    /// Unlike [`Self::retire_entry`], this cleans up both `StateClass::Checkpoint` and
+    /// `StateClass::Ordinary` entries once verified unbacked on SSD, while refusing to touch any
+    /// entry that still has RAM, is not claimed-landed (`!landed || chain_owed`), is currently in
+    /// flight on the disk writer/relabel/upgrade lane, or is still referenced by
+    /// `disk.pending_direct_publishes`.
+    fn invalidate_stale_disk_only_entry(&mut self, id: EntryId) {
+        let Some(entry) = self.store.get(id) else {
+            return;
+        };
+        if entry.ram().is_some() {
+            return;
+        }
+        let Some(copy) = entry.disk().copied() else {
+            return;
+        };
+        if !copy.landed || copy.chain_owed {
+            return;
+        }
+        if self.is_protected_by_pending_direct_publish(id) {
+            return;
+        }
+        if self
+            .in_flight_disk_upgrade
+            .as_ref()
+            .is_some_and(|u| u.id == id)
+        {
+            return;
+        }
+        if self.disk.as_ref().is_some_and(|disk| {
+            disk.pending_write_id() == Some(id)
+                || disk.engine.pending.as_ref().is_some_and(|p| p.id == id)
+                || disk.pending_relabel.as_ref().is_some_and(|p| p.id == id)
+                || disk.engine.has_pending_relabel(id)
+        }) {
+            return;
+        }
+        if let Some(disk) = self.disk.as_mut() {
+            if disk.chain.as_ref().is_some_and(|c| c.id == id) {
+                disk.chain = None;
+            }
+            let tier = Arc::clone(&disk.tier);
+            let _ = tier.while_held(|| {
+                tier.manager.remove(&copy.key);
+            });
+        }
+        self.seq_checkpoints.retain(|_, v| *v != id);
+        self.clear_window_tracking(id);
+        self.clear_upgrade_tracking(id);
+        self.prompt_heads.remove(&id);
+        self.store.remove(id);
+        self.sync_host_budget();
+    }
+
     /// Enqueue an off-thread `LabelPromote` rewrite on `ColdCacheManager`'s writer thread under
     /// `MakeRoom::Refuse`. Neither reads from SSD on the scheduler thread nor borrows
     /// `StateDiskEngine`'s reusable staging buffer, and keeps `entry.disk()` at
@@ -5928,6 +5989,7 @@ impl Inkling2StateStore {
         let mut pending_queue = VecDeque::from(pending_list);
         let mut remaining: Vec<PendingDirectPublish> = Vec::with_capacity(pending_queue.len());
         let mut to_retire: Vec<EntryId> = Vec::new();
+        let mut lost_disk_ids: Vec<EntryId> = Vec::new();
         let mut verified_holds: Vec<ColdKeyHold> = Vec::new();
         let mut changed = false;
 
@@ -5959,12 +6021,15 @@ impl Inkling2StateStore {
                 None
             };
             let disk_durable = verified_hold.is_some();
-            let failed_or_lost =
-                entry_missing_or_empty || (!has_ram && claimed_disk_durable && !disk_durable);
+            let stale_disk_only = !has_ram && claimed_disk_durable && !disk_durable;
+            let failed_or_lost = entry_missing_or_empty || stale_disk_only;
 
             if failed_or_lost {
                 // Case A: failed or lost SSD backing before becoming verified durable.
                 changed = true;
+                if stale_disk_only && !lost_disk_ids.contains(&pending.id) {
+                    lost_disk_ids.push(pending.id);
+                }
                 if pending.count_publication {
                     self.publication_refusals = self.publication_refusals.saturating_add(1);
                     self.unreported_direct_failures
@@ -6082,6 +6147,9 @@ impl Inkling2StateStore {
             }
         }
         drop(verified_holds);
+        for lost_id in lost_disk_ids {
+            self.invalidate_stale_disk_only_entry(lost_id);
+        }
 
         changed
     }
@@ -20056,7 +20124,7 @@ mod tests {
         }
     }
 
-    /// Codex Round 11 Finding 1 regression (`state_disk.rs`):
+    /// Codex Round 11 Finding 1 + Round 12 Finding 1 regression (`state_disk.rs`):
     /// When an intact SSD-backed `prev_cp` (boundary B1 = 32) and a deeper disk-only `old_id`
     /// (boundary B2 = 64, `landed && !chain_owed`) both exist, and one of `old_id`'s SSD KV blocks
     /// beyond B1 is later evicted from `ColdCacheManager` while its KV blocks are still hot in RAM
@@ -20064,13 +20132,17 @@ mod tests {
     /// backed on SSD):
     /// 1. Under `Pressure::Warning` (forcing Tier 2 `capture_boundary_to_disk`) with
     ///    `keep_prev_checkpoint: false`, `capture_boundary_to_disk` verifies `old_id`'s blob +
-    ///    complete KV chain under a `ColdKeyHold`, detects the missing SSD KV block, refuses the
-    ///    save (`Ok(None)`), and increments `publication_refusals` / `gov.publications_refused`.
+    ///    complete KV chain under a `ColdKeyHold`, detects the missing SSD KV block, invalidates
+    ///    the stale dead `old_id` (and unlinks its orphaned SSD blob), refuses the save
+    ///    (`Ok(None)`), and increments `publication_refusals` / `gov.publications_refused`.
     /// 2. `prev_cp` is NOT retired (`seq_checkpoints[1] == Some(prev_cp)` and `store.get(prev_cp)`
     ///    remains `Some`) and no `ColdKeyHold` is leaked on `old_id`.
-    /// 3. After purging ALL hot KV blocks from RAM, `old_id` is no longer restorable, whereas
+    /// 3. After purging ALL hot KV blocks from RAM, `old_id` is gone and unrestorable, whereas
     ///    `prev_cp` remains 100% SSD-restorable (`is_restorable`, `entry_disk_restorable`, and
     ///    `load_anchor` from SSD all succeed).
+    /// 4. Re-establishing the lane's tokens/KV and retrying the exact same boundary B2 under
+    ///    sustained `Pressure::Warning` SUCCEEDS and lands a verified durable SSD entry at B2
+    ///    (for both `StateClass::Checkpoint` and `StateClass::Ordinary`).
     #[test]
     fn partially_evicted_ssd_reuse_does_not_retire_intact_prev_cp() {
         if !crate::engine::persistence::paged_kv_backend_available() {
@@ -20090,6 +20162,7 @@ mod tests {
         );
         let toks: Vec<u32> = (12_000u32..12_064u32).collect();
         let query_b1: Vec<u32> = (12_000u32..12_033u32).collect();
+        let query_b2: Vec<u32> = (12_000u32..12_065u32).collect();
 
         let drain_entry = |s: &mut TestSession, id: EntryId, label: &str| {
             let dl = test_deadline(10);
@@ -20270,6 +20343,19 @@ mod tests {
             "prev_cp must NOT be retired"
         );
         assert!(
+            s.store.store.get(old_id).is_none(),
+            "stale partially-evicted disk-only old_id must be invalidated from store"
+        );
+        assert!(
+            !s.manager()
+                .contains_in(&old_blob_key, ColdGroup::DFlash2State),
+            "orphaned SSD state blob for invalidated old_id must be removed"
+        );
+        assert!(
+            !s.store.seq_checkpoints.contains_key(&2),
+            "dangling seq_checkpoints[2] pointing at invalidated old_id must be cleared"
+        );
+        assert!(
             !s.manager().is_held_for_test(&old_blob_key),
             "refused reuse must drop ColdKeyHold on old_id"
         );
@@ -20280,7 +20366,7 @@ mod tests {
             "prev_cp blob and KV chain must remain on SSD"
         );
 
-        // 5. Purge ALL hot KV blocks from RAM: `old_id` is now unrestorable, while `prev_cp`
+        // 5. Purge ALL hot KV blocks from RAM: `old_id` is gone/unrestorable, while `prev_cp`
         //    remains 100% restorable and decodable from SSD.
         s.coord.release_all_and_purge().unwrap();
         assert!(
@@ -20303,6 +20389,152 @@ mod tests {
             .load_anchor(&s.coord, prev_cp)
             .expect("prev_cp must decode from SSD");
         assert!(from_ssd);
+
+        // 6. Re-establish seq 1's tokens/KV and retry capturing the exact same boundary B2 = 64
+        //    under sustained `Pressure::Warning`: because stale `old_id` was invalidated, the
+        //    retry writes afresh and lands a verified durable SSD entry at B2!
+        s.coord.reset_scheduled_request(1).unwrap();
+        s.coord.record_tokens_all(1, &toks).unwrap();
+        let disk_pubs_before_retry = s.store.disk_counters().disk_state_publications;
+        let cp_pubs_before_retry = s.store.disk_counters().checkpoints_published;
+        let retry_id = s
+            .store
+            .capture_boundary_with_window_and_options(
+                &mut s.coord,
+                &fx.conv,
+                1,
+                &toks,
+                64,
+                SALT,
+                StateClass::Checkpoint,
+                None,
+                Some((&gov, 283)),
+                CaptureOptions {
+                    keep_prev_checkpoint: false,
+                    ..CaptureOptions::default()
+                },
+            )
+            .expect("retry capture at B2 must not error")
+            .expect("retry at B2 under sustained Pressure::Warning must succeed");
+        assert_ne!(retry_id, old_id);
+        drain_entry(&mut s, retry_id, "retry B2 durable");
+        assert!(s.disk().pending_direct_publishes.is_empty());
+        assert_eq!(s.store.seq_checkpoints.get(&1), Some(&retry_id));
+        assert!(
+            s.store.store.get(prev_cp).is_none(),
+            "prev_cp must retire once replacement retry_id is verified durable on SSD"
+        );
+        assert_eq!(
+            s.store.disk_counters().disk_state_publications,
+            disk_pubs_before_retry + 1
+        );
+        assert_eq!(
+            s.store.disk_counters().checkpoints_published,
+            cp_pubs_before_retry + 1
+        );
+        assert!(s.entry(retry_id).ram().is_none());
+        assert!(s.disk().entry_disk_restorable(s.entry(retry_id)));
+
+        s.coord.release_all_and_purge().unwrap();
+        assert!(s.store.is_restorable(&s.coord, retry_id));
+        assert!(s.disk().entry_disk_restorable(s.entry(retry_id)));
+        assert_eq!(
+            s.store
+                .lookup_deepest_restorable(&s.coord, &query_b2, SALT)
+                .map(|h| (h.id, h.depth)),
+            Some((retry_id, 64))
+        );
+        let (_, retry_from_ssd) = s
+            .store
+            .load_anchor(&s.coord, retry_id)
+            .expect("retry_id must decode from SSD");
+        assert!(retry_from_ssd);
+
+        // 7. Same recovery for a stale disk-only `StateClass::Ordinary` entry (must NOT be
+        //    skipped like `retire_entry` skips Ordinary entries).
+        const ORD_SALT: u64 = SALT + 1;
+        s.coord.reset_scheduled_request(1).unwrap();
+        s.coord.record_tokens_all(1, &toks).unwrap();
+        io.set_pressure(Pressure::Normal);
+        let stale_ord = s
+            .store
+            .capture_boundary_with_window_and_options(
+                &mut s.coord,
+                &fx.conv,
+                1,
+                &toks,
+                64,
+                ORD_SALT,
+                StateClass::Ordinary,
+                None,
+                Some((&gov, 283)),
+                CaptureOptions::default(),
+            )
+            .expect("capture stale_ord")
+            .expect("stale_ord");
+        assert!(
+            s.store
+                .stage_entry(&s.coord, stale_ord, MakeRoom::Evict, true)
+        );
+        drain_entry(&mut s, stale_ord, "stale_ord durable");
+        s.store.store.drop_ram(stale_ord);
+        let stale_ord_blob_key = s.disk_copy(stale_ord).key;
+        let stale_ord_kv = s.disk().engine.kv_chain_keys(s.entry(stale_ord));
+        assert_eq!(stale_ord_kv.len(), 2);
+        assert!(s.manager().remove(&stale_ord_kv[1]));
+
+        io.set_pressure(Pressure::Warning);
+        let ord_first = s
+            .store
+            .capture_boundary_with_window_and_options(
+                &mut s.coord,
+                &fx.conv,
+                1,
+                &toks,
+                64,
+                ORD_SALT,
+                StateClass::Ordinary,
+                None,
+                Some((&gov, 283)),
+                CaptureOptions::default(),
+            )
+            .expect("first capture on stale ordinary must not error");
+        assert_eq!(ord_first, None);
+        assert!(
+            s.store.store.get(stale_ord).is_none(),
+            "stale partially-evicted disk-only Ordinary entry must be invalidated"
+        );
+        assert!(
+            !s.manager()
+                .contains_in(&stale_ord_blob_key, ColdGroup::DFlash2State),
+            "orphaned SSD blob for stale Ordinary entry must be removed"
+        );
+        let ord_retry = s
+            .store
+            .capture_boundary_with_window_and_options(
+                &mut s.coord,
+                &fx.conv,
+                1,
+                &toks,
+                64,
+                ORD_SALT,
+                StateClass::Ordinary,
+                None,
+                Some((&gov, 283)),
+                CaptureOptions::default(),
+            )
+            .expect("retry capture on Ordinary must not error")
+            .expect("retry Ordinary capture under Pressure::Warning must succeed");
+        assert_ne!(ord_retry, stale_ord);
+        drain_entry(&mut s, ord_retry, "ord_retry durable");
+        s.coord.release_all_and_purge().unwrap();
+        assert!(s.store.is_restorable(&s.coord, ord_retry));
+        assert!(s.disk().entry_disk_restorable(s.entry(ord_retry)));
+        let (_, ord_from_ssd) = s
+            .store
+            .load_anchor(&s.coord, ord_retry)
+            .expect("ord_retry must decode from SSD");
+        assert!(ord_from_ssd);
         assert!(s.close());
     }
 
@@ -20793,7 +21025,7 @@ mod tests {
         }
     }
 
-    /// Codex Round 11 Finding 1 item 2 regression (`state_disk.rs`):
+    /// Codex Round 11 Finding 1 item 2 + Round 12 Finding 1 regression (`state_disk.rs`):
     /// When a pending direct-to-SSD publish (`PendingDirectPublish`) reaches `landed && !chain_owed`
     /// as a disk-only entry (`ram().is_none()`), but one of its SSD KV blocks beyond `prev_cp`'s
     /// depth is evicted before `reconcile_pending_direct_publishes` runs:
@@ -20801,10 +21033,14 @@ mod tests {
     ///    `ColdKeyHold`, detects the missing SSD KV block, and routes the entry to Case A (NOT
     ///    Case B and NEVER trapped in Case C forever).
     /// 2. `prev_cp` is NOT retired, `seq_checkpoints[1]` rolls back to `Some(prev_cp)`,
-    ///    `pending_direct_publishes` drains empty, `disk_state_publications` and
+    ///    `pending_direct_publishes` drains empty, the stale `cp_new` entry and its orphaned SSD
+    ///    blob are removed from `self.store` / `ColdCacheManager`, `disk_state_publications` and
     ///    `checkpoints_published` do NOT advance, and `publication_refusals` /
     ///    `gov.publications_refused` advance by exact 1.
     /// 3. After purging ALL hot KV blocks from RAM, `prev_cp` remains 100% SSD-restorable.
+    /// 4. Retrying the exact same boundary B2 under sustained `Pressure::Warning` writes afresh
+    ///    and lands durably on SSD (verified for both `StateClass::Checkpoint` and
+    ///    `StateClass::Ordinary`).
     #[test]
     fn reconcile_pending_direct_publishes_treats_partially_evicted_ssd_entry_as_failed_case_a() {
         if !crate::engine::persistence::paged_kv_backend_available() {
@@ -20824,6 +21060,7 @@ mod tests {
         );
         let toks: Vec<u32> = (14_000u32..14_064u32).collect();
         let query_b1: Vec<u32> = (14_000u32..14_033u32).collect();
+        let query_b2: Vec<u32> = (14_000u32..14_065u32).collect();
 
         let drain_entry = |s: &mut TestSession, id: EntryId, label: &str| {
             let dl = test_deadline(10);
@@ -20952,17 +21189,27 @@ mod tests {
                 .disk()
                 .is_some_and(|c| c.landed && !c.chain_owed)
         );
+        let cp_new_blob_key = s.disk_copy(cp_new).key;
         let cp_new_kv = s.disk().engine.kv_chain_keys(s.entry(cp_new));
         assert_eq!(cp_new_kv.len(), 2);
         assert!(s.manager().remove(&cp_new_kv[1]));
         assert!(!s.disk().entry_disk_restorable(s.entry(cp_new)));
 
         // 4. Poll offload -> `reconcile_pending_direct_publishes` must treat unverified `cp_new`
-        //    as Case A (NOT Case B, NOT trapped in Case C).
+        //    as Case A (NOT Case B, NOT trapped in Case C) and remove stale `cp_new` from store.
         assert!(s.store.poll_offload(&s.coord));
         assert!(
             s.disk().pending_direct_publishes.is_empty(),
             "unverified claimed-landed entry must NOT be trapped in Case C"
+        );
+        assert!(
+            s.store.store.get(cp_new).is_none(),
+            "stale partially-evicted cp_new must be removed from store after Case A"
+        );
+        assert!(
+            !s.manager()
+                .contains_in(&cp_new_blob_key, ColdGroup::DFlash2State),
+            "orphaned SSD state blob for invalidated cp_new must be removed after Case A"
         );
         assert_eq!(
             s.store.seq_checkpoints.get(&1),
@@ -21004,6 +21251,142 @@ mod tests {
             .load_anchor(&s.coord, prev_cp)
             .expect("prev_cp must remain decodable from SSD");
         assert!(from_ssd);
+
+        // 6. Re-establish seq 1's tokens/KV and retry the exact same boundary B2 = 64 under
+        //    sustained `Pressure::Warning`: writes afresh and lands durably on SSD!
+        s.coord.reset_scheduled_request(1).unwrap();
+        s.coord.record_tokens_all(1, &toks).unwrap();
+        let cp_retry = s
+            .store
+            .capture_boundary_with_window_and_options(
+                &mut s.coord,
+                &fx.conv,
+                1,
+                &toks,
+                64,
+                SALT,
+                StateClass::Checkpoint,
+                None,
+                Some((&gov, 286)),
+                CaptureOptions {
+                    keep_prev_checkpoint: false,
+                    ..CaptureOptions::default()
+                },
+            )
+            .expect("retry direct cp at B2 must not error")
+            .expect("retry direct cp at B2 under sustained Pressure::Warning must succeed");
+        assert_ne!(cp_retry, cp_new);
+        drain_entry(&mut s, cp_retry, "cp_retry durable");
+        assert!(s.disk().pending_direct_publishes.is_empty());
+        assert_eq!(s.store.seq_checkpoints.get(&1), Some(&cp_retry));
+        assert!(
+            s.store.store.get(prev_cp).is_none(),
+            "prev_cp must retire once replacement cp_retry is verified durable"
+        );
+        assert_eq!(
+            s.store.disk_counters().disk_state_publications,
+            disk_pubs_before + 1
+        );
+        assert_eq!(
+            s.store.disk_counters().checkpoints_published,
+            cp_pubs_before + 1
+        );
+        assert!(s.entry(cp_retry).ram().is_none());
+        assert!(s.disk().entry_disk_restorable(s.entry(cp_retry)));
+
+        s.coord.release_all_and_purge().unwrap();
+        assert!(s.store.is_restorable(&s.coord, cp_retry));
+        assert!(s.disk().entry_disk_restorable(s.entry(cp_retry)));
+        assert_eq!(
+            s.store
+                .lookup_deepest_restorable(&s.coord, &query_b2, SALT)
+                .map(|h| (h.id, h.depth)),
+            Some((cp_retry, 64))
+        );
+        let (_, retry_from_ssd) = s
+            .store
+            .load_anchor(&s.coord, cp_retry)
+            .expect("cp_retry must decode from SSD");
+        assert!(retry_from_ssd);
+
+        // 7. Same Case A cleanup + retry under sustained `Pressure::Warning` for a disk-only
+        //    `StateClass::Ordinary` direct publish.
+        const ORD_SALT: u64 = SALT + 1;
+        s.coord.reset_scheduled_request(1).unwrap();
+        s.coord.record_tokens_all(1, &toks).unwrap();
+        let ord_new = s
+            .store
+            .capture_boundary_with_window_and_options(
+                &mut s.coord,
+                &fx.conv,
+                1,
+                &toks,
+                64,
+                ORD_SALT,
+                StateClass::Ordinary,
+                None,
+                Some((&gov, 286)),
+                CaptureOptions::default(),
+            )
+            .expect("direct ord_new")
+            .expect("ord_new");
+        s.await_writing("ord_new blob lands while chain_owed");
+        let dl = test_deadline(10);
+        while s
+            .entry(ord_new)
+            .disk()
+            .is_some_and(|c| !c.landed || c.chain_owed)
+        {
+            assert!(Instant::now() < dl, "timed out draining ord_new chain");
+            let kv = KvPoolHandle::from_adapter(s.coord.full_adapter());
+            let disk = s.store.disk.as_mut().unwrap();
+            let _ = disk.engine.chain_step(&mut s.store.store, &kv, dl);
+            let _ = disk.engine.await_landing(dl);
+            let _ = disk.engine.poll_offload(&mut s.store.store);
+        }
+        let ord_new_blob_key = s.disk_copy(ord_new).key;
+        let ord_new_kv = s.disk().engine.kv_chain_keys(s.entry(ord_new));
+        assert_eq!(ord_new_kv.len(), 2);
+        assert!(s.manager().remove(&ord_new_kv[1]));
+
+        assert!(s.store.poll_offload(&s.coord));
+        assert!(s.disk().pending_direct_publishes.is_empty());
+        assert!(
+            s.store.store.get(ord_new).is_none(),
+            "stale partially-evicted Ordinary entry must be removed after Case A"
+        );
+        assert!(
+            !s.manager()
+                .contains_in(&ord_new_blob_key, ColdGroup::DFlash2State),
+            "orphaned SSD blob for stale Ordinary entry must be removed after Case A"
+        );
+
+        let ord_retry = s
+            .store
+            .capture_boundary_with_window_and_options(
+                &mut s.coord,
+                &fx.conv,
+                1,
+                &toks,
+                64,
+                ORD_SALT,
+                StateClass::Ordinary,
+                None,
+                Some((&gov, 286)),
+                CaptureOptions::default(),
+            )
+            .expect("retry direct ord at B2 must not error")
+            .expect("retry direct ord at B2 under sustained Pressure::Warning must succeed");
+        assert_ne!(ord_retry, ord_new);
+        drain_entry(&mut s, ord_retry, "ord_retry durable");
+        s.coord.release_all_and_purge().unwrap();
+        assert!(s.store.is_restorable(&s.coord, ord_retry));
+        assert!(s.disk().entry_disk_restorable(s.entry(ord_retry)));
+        let (_, ord_from_ssd) = s
+            .store
+            .load_anchor(&s.coord, ord_retry)
+            .expect("ord_retry must decode from SSD");
+        assert!(ord_from_ssd);
         assert!(s.close());
     }
 
