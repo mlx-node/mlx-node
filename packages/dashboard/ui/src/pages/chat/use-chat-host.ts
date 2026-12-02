@@ -35,3 +35,17 @@ export function chatActivity(snapshot: ChatHostSnapshot): { running: number; wai
   }
   return { running, waiting };
 }
+
+/**
+ * Where the Chat nav item leads from another page: the conversation whose running turn was prompted last, else the
+ * Chat start. On the Chat page itself it stays the Chat start.
+ */
+export function chatEntryPath(snapshot: ChatHostSnapshot, pathname: string): string {
+  if (pathname === '/chat') return '/chat';
+  let latest: { id: string; at: number } | null = null;
+  for (const item of snapshot.state?.active ?? []) {
+    if (item.promptedAt === null) continue;
+    if (latest === null || item.promptedAt > latest.at) latest = { id: item.conversationId, at: item.promptedAt };
+  }
+  return latest === null ? '/chat' : `/chat?c=${encodeURIComponent(latest.id)}`;
+}

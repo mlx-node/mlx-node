@@ -682,6 +682,9 @@ async function bootstrap(): Promise<void> {
 
   const stateWriter = createSupervisorStateWriter(supervisorStateFilePath());
   supervisorStateWriter = stateWriter;
+  // The first state emits no event: without this write a launch that does not auto-start leaves no snapshot, and
+  // the Engine page, the one place to start the engine, shows no Start.
+  stateWriter.write(projectSupervisorState(supervisor.snapshot(), process.pid, Date.now()));
   supervisor.on((event) => {
     if (event.type === 'state') {
       tray?.update(event.snapshot);
@@ -783,6 +786,12 @@ async function bootstrap(): Promise<void> {
       if (event.type === 'brokered') return;
       console.error(`[mlx] control panel ${event.type}:`, event);
     },
+    engine: (action) => {
+      if (quitting || supervisor === null) return;
+      console.log(`[mlx] inference ${action}: asked from the Engine page`);
+      const done = action === 'start' ? supervisor.start() : supervisor.stop();
+      void done.catch(reportInferenceFailure);
+    },
     record: (row) => ledger.record(row),
   });
 
@@ -831,15 +840,6 @@ async function bootstrap(): Promise<void> {
       : () => presentAgentUpdate(agentUpdates?.status() ?? 'idle', agentUpdates?.latest() ?? null),
     actions: {
       openControlPanel: () => controlPanel?.show(),
-      startInference: () => {
-        void supervisor?.start().catch(reportInferenceFailure);
-      },
-      stopInference: () => {
-        void supervisor?.stop().catch(reportInferenceFailure);
-      },
-      restartInference: () => {
-        void supervisor?.restart().catch(reportInferenceFailure);
-      },
       copyClaudeConnectCommand: () => copyClientCommand(claudeConnectCommand),
       copyCodexConnectCommand: () => copyClientCommand(codexConnectCommand),
       setShowInDock: (next: boolean) => {

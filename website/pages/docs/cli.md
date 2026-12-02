@@ -69,12 +69,12 @@ For a GGUF that takes images, the download also fetches the matching vision file
 
 <!-- caption: Models the first-run picker offers -->
 
-| Model                     | Download                                                                | Offered on              |
-| ------------------------- | ----------------------------------------------------------------------- | ----------------------- |
-| Qwen3.8-27B (the default) | 18.6 GB (UD-Q4_K_XL) or 17.5 GB (UD-Q4_K_M), plus a 3.85 GB draft model | Every supported machine |
-| Inkling-2-Mini            | 18.7 GB, 17.7 GB or 20.2 GB by build, plus a 1.0 GB draft model         | Every supported machine |
-| Qwen3.8-Flash-Next        | 112.2 GB                                                                | 96 GiB of RAM or more   |
-| Hy4-flash                 | 169.4 GB on macOS, plus a 6.24 GB draft model                           | 96 GiB of RAM or more   |
+| Model                        | Download                                                                | Offered on              |
+| ---------------------------- | ----------------------------------------------------------------------- | ----------------------- |
+| Inkling-2-Mini (the default) | 18.7 GB, 17.7 GB or 20.2 GB by build, plus a 1.0 GB draft model         | Every supported machine |
+| Qwen3.8-27B                  | 18.6 GB (UD-Q4_K_XL) or 17.5 GB (UD-Q4_K_M), plus a 3.85 GB draft model | Every supported machine |
+| Qwen3.8-Flash-Next           | 112.2 GB                                                                | 96 GiB of RAM or more   |
+| Hy4-flash                    | 169.4 GB on macOS, plus a 6.24 GB draft model                           | 96 GiB of RAM or more   |
 
 `mlx launch claude` starts the server and runs Claude Code against it. You need the `claude` command on your `PATH`. `--model` picks the model, and everything after `--` goes to `claude`.
 
@@ -103,8 +103,8 @@ Each of these is a library too: [@mlx-node/tts](/docs/tts), [@mlx-node/rerank](/
 | ------------------------------------------------------------------------------- | --------------------------------------------------------------------- |
 | Models                                                                          | `~/.mlx-node/models` (`MLX_MODELS_DIR` changes it)                    |
 | The agent                                                                       | `~/.mlx-node/bin`                                                     |
-| The disk state cache of Qwen3.5-family models, Qwen3.8-Flash-Next and Hy4-flash | `~/.mlx-node/cache/prefix-cache` (`mlx serve --cache-dir` changes it) |
-| The disk KV cache of Qwen3, Gemma 4, Muse-Glimmer and LFM2                      | `~/.mlx-node/cache/paged`                                             |
+| The disk state cache of Qwen3.5-family models, Qwen3.8-Flash-Next and Hy4-flash | `~/.cache/mlx-node/prefix-cache` (`mlx serve --cache-dir` changes it) |
+| The disk KV cache of Qwen3, Gemma 4, Muse-Glimmer and LFM2                      | `~/.cache/mlx-node/paged`                                             |
 | Server logs with `--verbose`                                                    | `~/.mlx-node/logs/<time>`                                             |
 
 ## Go deeper

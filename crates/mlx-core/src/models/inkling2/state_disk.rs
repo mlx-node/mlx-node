@@ -196,7 +196,6 @@ pub(crate) struct PackedDraftWindow {
 
 impl PackedDraftWindow {
     /// Snapshot a live [`DraftContextWindow`] into one flat host `Arc<TrackedPackedBytes>` buffer.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn from_window(window: &DraftContextWindow) -> Result<Self> {
         let nbytes = usize::try_from(window.nbytes())
             .map_err(|_| Error::from_reason("Inkling2 draft window size overflows usize"))?;
@@ -242,7 +241,6 @@ impl PackedDraftWindow {
 
     /// Load this packed snapshot directly into an existing [`DraftContextWindow`] in place.
     /// Returns `Ok(false)` on geometry, length, or bounds mismatch.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn load_into(&self, dst: &mut DraftContextWindow) -> Result<bool> {
         if dst.width() != self.width || dst.slots() != self.slots {
             return Ok(false);
@@ -3126,6 +3124,69 @@ impl Inkling2StateStore {
         c.ordinary_published = self.ordinary_published;
         c.publication_refusals = self.publication_refusals;
         c
+    }
+
+    /// What a load's warm-up compares of the store: its entries (checkpoints,
+    /// in use, with a disk copy) and bytes, the entries it tracks for heads,
+    /// upgrades and demotion, and what it published and hit.
+    pub(crate) fn warmup_reads(&self) -> Vec<u64> {
+        let (mut entries, mut checkpoints, mut in_use, mut on_disk) = (0u64, 0u64, 0u64, 0u64);
+        for entry in self.store.entries() {
+            entries += 1;
+            checkpoints += u64::from(entry.checkpoint());
+            in_use += u64::from(self.store.in_use(entry.mark()));
+            on_disk += u64::from(entry.disk().is_some());
+        }
+        vec![
+            entries,
+            self.total_ram_bytes(),
+            checkpoints,
+            in_use,
+            on_disk,
+            self.prompt_heads.len() as u64,
+            self.pending_disk_upgrades.len() as u64,
+            u64::from(self.in_flight_disk_upgrade.is_some()),
+            self.demote_ram_on_durable.len() as u64,
+            self.ram_hits,
+            self.checkpoints_published,
+            self.ordinary_published,
+        ]
+    }
+
+    /// Entries the store keeps per sequence: rolling checkpoints and pins.
+    pub(crate) fn per_sequence_entries(&self) -> usize {
+        self.seq_checkpoints.len() + self.seq_used_blocks.len()
+    }
+
+    /// What a load's warm-up compares of the SSD tier: whether it is open,
+    /// its limits, what it took back, wrote and restored, its write-behind
+    /// and its writer; empty without a tier.
+    pub(crate) fn tier_warmup_reads(&self) -> Vec<u64> {
+        let Some(disk) = self.disk.as_ref() else {
+            return Vec::new();
+        };
+        let behind = disk.write_behind.snapshot();
+        let writer = disk.tier.manager.stats();
+        let counters = disk.counters;
+        vec![
+            u64::from(disk.tier.is_open()),
+            u64::from(disk.tier.persistent),
+            disk.tier.limit,
+            disk.tier.held,
+            disk.tier.manager.total_bytes(),
+            writer.enqueued,
+            writer.bytes_written,
+            counters.adopted,
+            counters.offloads,
+            counters.offload_failures,
+            counters.ssd_hits,
+            counters.async_ssd_restores,
+            u64::from(behind.waiting),
+            behind.durable,
+            behind.unneeded,
+            behind.refused,
+            u64::from(disk.writing()),
+        ]
     }
 
     /// Compute the active state marks (Global KV block hashes that must stay resident).

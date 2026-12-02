@@ -26,6 +26,8 @@ export interface HostInfo {
   platform: NodeJS.Platform;
   /** Host GPU backend and usable device memory (populated on non-darwin hosts when detected). */
   gpu?: CatalogGpuInfo;
+  /** `POST /api/engine/start|stop` work here: the runtime runs inside the desktop app. */
+  engineControl: boolean;
 }
 
 export interface ProbeHostGpuOptions {
@@ -150,7 +152,9 @@ export async function probeHostGpu(options: ProbeHostGpuOptions = {}): Promise<C
   });
 }
 
-export async function handleHost(ctx: Pick<MainApiContext, 'modelsDir' | 'hostGpu'>): Promise<HostInfo> {
+export async function handleHost(
+  ctx: Pick<MainApiContext, 'modelsDir' | 'hostGpu' | 'engineControl'>,
+): Promise<HostInfo> {
   let diskFreeBytes: number | null;
   try {
     const fs = await statfs(ctx.modelsDir);
@@ -171,5 +175,6 @@ export async function handleHost(ctx: Pick<MainApiContext, 'modelsDir' | 'hostGp
     diskFreeBytes,
     platform: process.platform,
     ...(gpu !== undefined ? { gpu } : {}),
+    engineControl: ctx.engineControl !== undefined,
   };
 }

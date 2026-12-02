@@ -81,6 +81,8 @@ export function usePageCommands(): readonly AppCommand[] {
 
 export interface GlobalCommandDeps {
   navigate: (to: string) => void;
+  /** Where Go to Chat leads; absent: the Chat start. */
+  chatPath?: () => string;
   refresh(): void | Promise<void>;
   /** Absent while the window is too narrow for an expanded sidebar. */
   toggleSidebar?: () => void;
@@ -108,7 +110,7 @@ export function globalCommands(deps: GlobalCommandDeps): AppCommand[] {
     ],
     shortcut: route.id === 'settings' ? '⌘ ,' : index < 9 ? `⌘ ${index + 1}` : undefined,
     icon: route.icon === undefined ? undefined : glyph(route.icon),
-    run: () => deps.navigate(route.path),
+    run: () => deps.navigate(route.id === 'chat' && deps.chatPath !== undefined ? deps.chatPath() : route.path),
   }));
   goTo.push({
     id: 'go:welcome',

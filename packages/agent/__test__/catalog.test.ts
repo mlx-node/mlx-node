@@ -352,9 +352,9 @@ const CLEF_REPO_FILES: RepoFiles = [
 
 /** The real file list of each published GGUF build's repository. */
 const REPO_FILES: ReadonlyMap<string, RepoFiles> = new Map([
-  ['unsloth/Qwen3.8-27B-GGUF', QWEN_REPO_FILES],
   ['unsloth/Inkling-2-Mini-GGUF', INKLING_REPO_FILES],
   ['thinkingmachines/Inkling-2-Mini', INKLING_ORIGINAL_REPO_FILES],
+  ['unsloth/Qwen3.8-27B-GGUF', QWEN_REPO_FILES],
   ['unsloth/Qwen3.8-Flash-Next-GGUF', FLASH_NEXT_REPO_FILES],
   ['AngelSlim/Hy4-flash-GGUF', HY4_REPO_FILES],
   ['ggml-org/Clef-Flash-GGUF', CLEF_FLASH_REPO_FILES],
@@ -370,11 +370,11 @@ describe('install folders', () => {
       ),
     ];
     expect(folders).toEqual([
-      ['Qwen3.8-27B', 'UD-Q4_K_XL', 'qwen3.8-27b-gguf'],
-      ['Qwen3.8-27B', 'UD-Q4_K_M', 'qwen3.8-27b-gguf-ud-q4_k_m'],
       ['Inkling-2-Mini', 'UD-Q4_K_XL', 'inkling-2-mini-gguf'],
       ['Inkling-2-Mini', 'UD-Q4_K_M', 'inkling-2-mini-gguf-ud-q4_k_m'],
       ['Inkling-2-Mini', 'Original', 'inkling-2-mini'],
+      ['Qwen3.8-27B', 'UD-Q4_K_XL', 'qwen3.8-27b-gguf'],
+      ['Qwen3.8-27B', 'UD-Q4_K_M', 'qwen3.8-27b-gguf-ud-q4_k_m'],
       ['Qwen3.8-Flash-Next', 'UD-Q4_K_XL', 'qwen3.8-flash-next-gguf'],
       ['Hy4-flash', 'Q4_K_M', 'hy4-flash-gguf'],
       ['Hy4-flash', 'SPARK-4Bit', 'hy4-flash-gguf-spark-4bit'],
@@ -387,8 +387,8 @@ describe('install folders', () => {
       ['CLEF Flash (9B)', 'Q4_K_M', 'clef-flash-gguf-q4_k_m'],
       ['CLEF (27B)', 'Q8_0', 'clef-gguf'],
       ['CLEF (27B)', 'Q4_K_M', 'clef-gguf-q4_k_m'],
-      ['Qwen3.8-27B', 'DFlash2', 'qwen3.8-27b-dflash2'],
       ['Inkling-2-Mini', 'Inkling-2-Mini DFlash2', 'inkling-2-mini-dflash2'],
+      ['Qwen3.8-27B', 'DFlash2', 'qwen3.8-27b-dflash2'],
       ['Hy4-flash', 'Hy4-flash DFly2-B6', 'hy4-flash-dfly2-b6'],
     ]);
     const names = folders.map((row) => row[2]);
@@ -420,10 +420,10 @@ describe('install folders', () => {
         ({ build }) => catalogSupportedOnPlatform(build, platform) && catalogSharesRepo(build, platform),
       ).map(({ entry, build }) => [entry.label, build.id]);
     const common = [
-      ['Qwen3.8-27B', 'UD-Q4_K_XL'],
-      ['Qwen3.8-27B', 'UD-Q4_K_M'],
       ['Inkling-2-Mini', 'UD-Q4_K_XL'],
       ['Inkling-2-Mini', 'UD-Q4_K_M'],
+      ['Qwen3.8-27B', 'UD-Q4_K_XL'],
+      ['Qwen3.8-27B', 'UD-Q4_K_M'],
       ['CLEF Flash (9B)', 'Q8_0'],
       ['CLEF Flash (9B)', 'Q4_K_M'],
       ['CLEF (27B)', 'Q8_0'],
@@ -432,10 +432,10 @@ describe('install folders', () => {
     expect(sharedOn('darwin')).toEqual(common);
     for (const platform of ['win32', 'linux'] as const) {
       expect(sharedOn(platform), platform).toEqual([
-        ['Qwen3.8-27B', 'UD-Q4_K_XL'],
-        ['Qwen3.8-27B', 'UD-Q4_K_M'],
         ['Inkling-2-Mini', 'UD-Q4_K_XL'],
         ['Inkling-2-Mini', 'UD-Q4_K_M'],
+        ['Qwen3.8-27B', 'UD-Q4_K_XL'],
+        ['Qwen3.8-27B', 'UD-Q4_K_M'],
         ['Hy4-flash', 'SPARK-4Bit'],
         ['Hy4-flash', 'SPARK-4Bit-Fast'],
         ['CLEF Flash (9B)', 'Q8_0'],
@@ -473,18 +473,18 @@ describe('builds', () => {
       ]),
     ).toEqual([
       [
-        'Qwen3.8-27B',
-        [
-          ['UD-Q4_K_XL', 'unsloth/Qwen3.8-27B-GGUF', 'Qwen/Qwen3.8-27B', 18.6, 'Unsloth GGUF'],
-          ['UD-Q4_K_M', 'unsloth/Qwen3.8-27B-GGUF', 'Qwen/Qwen3.8-27B', 17.5, 'Unsloth GGUF'],
-        ],
-      ],
-      [
         'Inkling-2-Mini',
         [
           ['UD-Q4_K_XL', 'unsloth/Inkling-2-Mini-GGUF', 'thinkingmachines/Inkling-2-Mini', 18.7, 'Unsloth GGUF'],
           ['UD-Q4_K_M', 'unsloth/Inkling-2-Mini-GGUF', 'thinkingmachines/Inkling-2-Mini', 17.7, 'Unsloth GGUF'],
           ['Original', 'thinkingmachines/Inkling-2-Mini', undefined, 20.2, 'Thinking Machines'],
+        ],
+      ],
+      [
+        'Qwen3.8-27B',
+        [
+          ['UD-Q4_K_XL', 'unsloth/Qwen3.8-27B-GGUF', 'Qwen/Qwen3.8-27B', 18.6, 'Unsloth GGUF'],
+          ['UD-Q4_K_M', 'unsloth/Qwen3.8-27B-GGUF', 'Qwen/Qwen3.8-27B', 17.5, 'Unsloth GGUF'],
         ],
       ],
       [
@@ -524,10 +524,10 @@ describe('builds', () => {
     // The weight file of each build, in the folder it installs to, through the
     // engine's own name parser.
     const weights: ReadonlyArray<readonly [CatalogBuild, string, string | undefined]> = [
-      [buildOf('Qwen3.8-27B', 'UD-Q4_K_XL'), 'Qwen3.8-27B-UD-Q4_K_XL.gguf', undefined],
-      [buildOf('Qwen3.8-27B', 'UD-Q4_K_M'), 'Qwen3.8-27B-UD-Q4_K_M.gguf', undefined],
       [buildOf('Inkling-2-Mini', 'UD-Q4_K_XL'), 'Inkling-2-Mini-UD-Q4_K_XL.gguf', undefined],
       [buildOf('Inkling-2-Mini', 'UD-Q4_K_M'), 'Inkling-2-Mini-UD-Q4_K_M.gguf', undefined],
+      [buildOf('Qwen3.8-27B', 'UD-Q4_K_XL'), 'Qwen3.8-27B-UD-Q4_K_XL.gguf', undefined],
+      [buildOf('Qwen3.8-27B', 'UD-Q4_K_M'), 'Qwen3.8-27B-UD-Q4_K_M.gguf', undefined],
       [buildOf('Qwen3.8-Flash-Next', 'UD-Q4_K_XL'), 'Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf', 'UD-Q4_K_XL'],
       [buildOf('Hy4-flash', 'Q4_K_M'), 'Hy4-flash-Q4_K_M-00001-of-00002.gguf', undefined],
       [buildOf('CLEF Flash (9B)', 'Q8_0'), 'Clef-Flash-Q8_0.gguf', undefined],
@@ -701,10 +701,10 @@ describe('the files each build installs', () => {
       );
     }
     expect(projectorFamilies).toEqual([
-      'Qwen3.8-27B UD-Q4_K_XL',
-      'Qwen3.8-27B UD-Q4_K_M',
       'Inkling-2-Mini UD-Q4_K_XL',
       'Inkling-2-Mini UD-Q4_K_M',
+      'Qwen3.8-27B UD-Q4_K_XL',
+      'Qwen3.8-27B UD-Q4_K_M',
       'Qwen3.8-Flash-Next UD-Q4_K_XL',
       'Hy4-flash Q4_K_M',
       'Hy4-flash SPARK-4Bit',
@@ -723,13 +723,13 @@ describe('the files each build installs', () => {
 describe('download targets', () => {
   it('lists every build and draft of the visible entries, hidden entries left out', () => {
     expect(catalogTargets('darwin').map((target) => [target.kind, target.slug, target.repo])).toEqual([
-      ['build', 'qwen3.8-27b-gguf', 'unsloth/Qwen3.8-27B-GGUF'],
-      ['build', 'qwen3.8-27b-gguf-ud-q4_k_m', 'unsloth/Qwen3.8-27B-GGUF'],
-      ['draft', 'qwen3.8-27b-dflash2', 'z-lab/Qwen3.8-27B-DFlash2'],
       ['build', 'inkling-2-mini-gguf', 'unsloth/Inkling-2-Mini-GGUF'],
       ['build', 'inkling-2-mini-gguf-ud-q4_k_m', 'unsloth/Inkling-2-Mini-GGUF'],
       ['build', 'inkling-2-mini', 'thinkingmachines/Inkling-2-Mini'],
       ['draft', 'inkling-2-mini-dflash2', 'incoai/Inkling-2-Mini-DFlash2'],
+      ['build', 'qwen3.8-27b-gguf', 'unsloth/Qwen3.8-27B-GGUF'],
+      ['build', 'qwen3.8-27b-gguf-ud-q4_k_m', 'unsloth/Qwen3.8-27B-GGUF'],
+      ['draft', 'qwen3.8-27b-dflash2', 'z-lab/Qwen3.8-27B-DFlash2'],
       ['build', 'qwen3.8-flash-next-gguf', 'unsloth/Qwen3.8-Flash-Next-GGUF'],
       ['build', 'hy4-flash-gguf', 'AngelSlim/Hy4-flash-GGUF'],
       ['draft', 'hy4-flash-dfly2-b6', 'AngelSlim/Hy4-flash-DFly2-B6'],
@@ -752,8 +752,8 @@ describe('download targets', () => {
     if (target?.kind !== 'build') return;
     expect(target.build).toBe(buildOf('Qwen3.8-27B', 'UD-Q4_K_M'));
     expect(target.globs).toEqual(['*UD-Q4_K_M*', 'config.json', 'mmproj-BF16.gguf']);
-    expect(target.assetsRepo).toBe('Qwen/Qwen3.8-27B');
     const original = catalogTargetForSlug('inkling-2-mini', 'darwin');
+    expect(target.assetsRepo).toBe('Qwen/Qwen3.8-27B');
     expect(original?.kind === 'build' && original.globs === undefined && original.assetsRepo === undefined).toBe(true);
     expect(catalogTargetForSlug('someone-not-in-catalog')).toBeUndefined();
   });
@@ -810,7 +810,7 @@ describe('MODEL_CATALOG', () => {
   it('has exactly one default entry', () => {
     const defaults = MODEL_CATALOG.filter((entry) => entry.isDefault);
     expect(defaults).toHaveLength(1);
-    expect(defaults[0]!.label).toBe('Qwen3.8-27B');
+    expect(defaults[0]!.label).toBe('Inkling-2-Mini');
   });
 
   it('only Qwen3.8-Flash-Next and Hy4-flash carry a memory floor, 96 GiB each', () => {
@@ -854,8 +854,8 @@ describe('MODEL_CATALOG', () => {
     expect(
       MODEL_CATALOG.flatMap((entry) => (entry.ggufFamily === undefined ? [] : [[entry.label, entry.ggufFamily]])),
     ).toEqual([
-      ['Qwen3.8-27B', 'qwen3_5'],
       ['Inkling-2-Mini', 'inkling2'],
+      ['Qwen3.8-27B', 'qwen3_5'],
       ['Qwen3.8-Flash-Next', 'qwen4_exp'],
       ['Hy4-flash', 'hy_v4_flash'],
       ['CLEF Flash (9B)', 'clef'],
@@ -935,7 +935,7 @@ describe('visibleCatalog', () => {
       expect(
         visible.map((entry) => entry.label),
         platform,
-      ).toEqual(['Qwen3.8-27B', 'Inkling-2-Mini', 'Qwen3.8-Flash-Next', 'Hy4-flash']);
+      ).toEqual(['Inkling-2-Mini', 'Qwen3.8-27B', 'Qwen3.8-Flash-Next', 'Hy4-flash']);
       const hy4Builds = visible.find((entry) => entry.label === 'Hy4-flash')!.builds;
       expect(
         hy4Builds.map((b) => [b.id, b.hfRepo, b.assetsRepo, b.sizeGb, b.source]),
@@ -965,13 +965,13 @@ describe('visibleCatalog', () => {
         expect(
           visibleCatalog(BIG_MAC, platform, gpu).map((entry) => entry.label),
           `${platform} ${caseName}`,
-        ).toEqual(['Qwen3.8-27B', 'Inkling-2-Mini', 'Qwen3.8-Flash-Next']);
+        ).toEqual(['Inkling-2-Mini', 'Qwen3.8-27B', 'Qwen3.8-Flash-Next']);
       }
     }
 
     expect(visibleCatalog(BIG_MAC, 'freebsd', LINUX_SPARK_GPU).map((e) => e.label)).toEqual([
-      'Qwen3.8-27B',
       'Inkling-2-Mini',
+      'Qwen3.8-27B',
       'Qwen3.8-Flash-Next',
     ]);
 

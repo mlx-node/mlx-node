@@ -82,26 +82,18 @@ describe('presentTray', () => {
   });
 
   describe('menu items', () => {
-    // `restarting` means the child is already dead and the supervisor is sitting
-    // in its backoff. Stop is what cancels that; without it the only way out of
-    // a crash loop is Quit.
-    it('offers stop and restart exactly while there is (or is about to be) a child', () => {
-      for (const state of ['starting', 'running', 'restarting', 'lying'] as const) {
-        expect(presentTray(snapshot(state)), state).toMatchObject({
-          canStart: false,
-          canStop: true,
-          canRestart: true,
-        });
-      }
-    });
-
-    it('offers start exactly when there is not one', () => {
-      for (const state of ['stopped', 'failed'] as const) {
-        expect(presentTray(snapshot(state)), state).toMatchObject({
-          canStart: true,
-          canStop: false,
-          canRestart: false,
-        });
+    // The Engine page is the one place that starts and stops the engine.
+    it('offers no engine control in any state', () => {
+      for (const state of ALL_STATES) {
+        expect(Object.keys(presentTray(snapshot(state))).sort(), state).toEqual([
+          'canCopyConnect',
+          'canOpenControlPanel',
+          'detail',
+          'indicator',
+          'statusLabel',
+          'title',
+          'tooltip',
+        ]);
       }
     });
 

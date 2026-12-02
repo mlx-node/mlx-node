@@ -9,7 +9,6 @@ import {
   historyTotals,
   memoryPoints,
   nativeErrorText,
-  nowItems,
   occupancyPoints,
   pickProcess,
   poolSegments,
@@ -230,24 +229,20 @@ describe('ticker', () => {
     expect(tickerDelta([sample(NOW - 60_000, 78.9), sample(NOW, 0)], pick, NOW, 812)).toBeNull();
     expect(tickerDelta([sample(NOW - 60_000, null), sample(NOW, 78.9)], pick, NOW, 812)).toBeNull();
     expect(tickerDelta([sample(NOW - 54_000, 40), sample(NOW, 78.9)], pick, NOW, 812)).toBeNull();
-    const items = nowItems(
-      process({ rates: { windowMs: 10_000, outputTps: 78.9, prefillTps: null } }),
-      [sample(NOW - 60_000, 0), sample(NOW, 78.9)],
-      NOW,
-    );
-    expect(items[0].delta).toBeNull();
-    expect('delta' in items[0]).toBe(true);
   });
 
   it('reads the delta and the spark of the picked pid only', () => {
     const history: LiveSample[] = [];
     for (let i = 0; i <= 70; i += 1) history.push(sample(NOW - 70_000 + i * 1000, i < 10 ? 0 : 60, 111));
     history.push(sample(NOW - 61_000, 3, 222), sample(NOW - 2_000, 5, 222));
-    const other = nowItems(process({ pid: 333, startedAt: NOW - 3_600_000 }), history, NOW);
-    expect(other[0].delta).toBeNull();
-    expect(other[0].spark?.data.filter((value) => value !== null)).toEqual([]);
-    const own = nowItems(process({ pid: 222, startedAt: NOW - 3_600_000 }), history, NOW);
-    expect(own[0].delta).toEqual({ text: '+2.0', direction: 'up', goodWhen: 'up' });
+    const pick = (s: LiveSample) => s.outputTps;
+    expect(tickerDelta(history, pick, NOW, 333)).toBeNull();
+    expect(sparkPoints(history, pick, NOW, 333).filter((value) => value !== null)).toEqual([]);
+    expect(tickerChip(tickerDelta(history, pick, NOW, 222), 1, 'up')).toEqual({
+      text: '+2.0',
+      direction: 'up',
+      goodWhen: 'up',
+    });
   });
 
   it('keys a process by start and pid', () => {

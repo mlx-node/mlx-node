@@ -5,7 +5,7 @@
  * addon.
  *
  * The default root mirrors the manager's own resolution: with no override the
- * manager's `open_default` operates directly in `~/.mlx-node/cache/paged/v1`;
+ * manager's `open_default` operates directly in `~/.cache/mlx-node/paged/v1`;
  * with `MLX_COLD_CACHE_DIR` set the tier lives in that directory's
  * `mlx-paged-v1` managed child (crates/mlx-core/src/cold_tier.rs).
  *
@@ -102,12 +102,12 @@ const BUCKET_LABELS = ['<1d', '1-7d', '7-30d', '>30d'] as const;
 /**
  * The on-disk block directory the running tier uses, mirroring
  * `global_cold_cache` (cold_tier.rs): `MLX_COLD_CACHE_DIR`'s `mlx-paged-v1`
- * child when the env var is set and non-empty, else `~/.mlx-node/cache/paged/v1`.
+ * child when the env var is set and non-empty, else `~/.cache/mlx-node/paged/v1`.
  */
 function defaultColdCacheDir(): string {
   const override = process.env.MLX_COLD_CACHE_DIR;
   if (override !== undefined && override.length > 0) return join(override, MANAGED_SUBDIR);
-  return join(homedir(), '.mlx-node', 'cache', 'paged', 'v1');
+  return join(homedir(), '.cache', 'mlx-node', 'paged', 'v1');
 }
 
 /**

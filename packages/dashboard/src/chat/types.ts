@@ -1088,6 +1088,8 @@ export interface ChatHostState {
     conversationId: string;
     mode: ChatMode;
     busy: boolean;
+    /** When the typed turn that runs now started (epoch ms); null when none runs. */
+    promptedAt: number | null;
     waiting: boolean;
     asks: number;
     background: boolean;

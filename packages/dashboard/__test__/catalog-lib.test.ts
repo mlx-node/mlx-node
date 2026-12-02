@@ -30,7 +30,7 @@ describe('modelBlurb', () => {
   });
 
   it('gives the catalog entries without a special case their own description', () => {
-    for (const label of ['Inkling-2-Mini', 'Qwen3.8-Flash-Next', 'Hy4-flash']) {
+    for (const label of ['Qwen3.8-27B', 'Qwen3.8-Flash-Next', 'Hy4-flash']) {
       const entry = MODEL_CATALOG.find((item) => item.label === label)!;
       expect(modelBlurb(entry), label).toBe(entry.description);
     }

@@ -789,7 +789,7 @@ pub struct Qwen4ExpLoadOptions {
     /// removed at the stop. Unset ⇒ `MLX_PERSIST_PAGED_CACHE`, else off.
     pub persist_paged_cache: Option<bool>,
     /// The persistent cache's root (`--cache-dir`), default
-    /// `~/.mlx-node/cache/prefix-cache`; needs `persistPagedCache`.
+    /// `~/.cache/mlx-node/prefix-cache`; needs `persistPagedCache`.
     pub cache_dir: Option<String>,
 }
 

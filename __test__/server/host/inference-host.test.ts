@@ -3,7 +3,7 @@ import { existsSync } from 'node:fs';
 import { chmod, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer as createNetServer } from 'node:net';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 
 import { supportsAutomaticDFlash2, type LoadableModel, type LoadModelOptions } from '@mlx-node/lm';
 import { afterEach, describe, expect, it, vi } from 'vite-plus/test';
@@ -691,6 +691,68 @@ describe('createInferenceHost — a dropped chat model is released', () => {
     } finally {
       warn.mockRestore();
     }
+  });
+});
+
+describe('createInferenceHost — POST /v1/models/preload', () => {
+  const TOKEN = 'preload-secret';
+  const headers = { 'content-type': 'application/json', 'x-api-key': TOKEN };
+
+  const preload = async (host: InferenceHost, model: string): Promise<Response> =>
+    fetch(`${host.url}/v1/models/preload`, { method: 'POST', headers, body: JSON.stringify({ model }) });
+
+  const select = (host: InferenceHost, model: string): Promise<Response> =>
+    fetch(`${host.url}/v1/messages/count_tokens`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ model, messages: [{ role: 'user', content: '.' }] }),
+    });
+
+  it('loads on an untouched host and selects the model; a second preload changes nothing', async () => {
+    const loads: string[] = [];
+    const host = await start({
+      modelsDir: await makeModelsDir(['alpha', 'beta']),
+      authToken: TOKEN,
+      loadModel: async (path: string) => {
+        loads.push(basename(path));
+        return fakeModel();
+      },
+    });
+    expect((await preload(host, 'gamma')).status).toBe(404);
+    const first = await preload(host, 'beta');
+    expect(first.status).toBe(200);
+    expect(await first.json()).toEqual({ preloaded: true });
+    expect(host.health().models.resident).toEqual(['beta']);
+    expect(await (await preload(host, 'alpha')).json()).toEqual({ preloaded: false });
+    await (await select(host, 'mlx-local')).text();
+    expect(loads).toEqual(['beta']);
+    expect(host.health().models.resident).toEqual(['beta', 'mlx-local']);
+  });
+
+  // The reviewer's probe: another client's load starts after the app's last heartbeat.
+  it("answers no at once while another client's load runs, and leaves that client's model in memory", async () => {
+    const loads: string[] = [];
+    let openAlpha = (): void => {};
+    const alphaGate = new Promise<void>((resolve) => {
+      openAlpha = resolve;
+    });
+    const host = await start({
+      modelsDir: await makeModelsDir(['alpha', 'beta']),
+      authToken: TOKEN,
+      loadModel: async (path: string) => {
+        loads.push(basename(path));
+        if (basename(path) === 'alpha') await alphaGate;
+        return fakeModel();
+      },
+    });
+    const other = select(host, 'alpha');
+    await vi.waitFor(() => expect(loads).toEqual(['alpha']));
+    expect(await (await preload(host, 'beta')).json()).toEqual({ preloaded: false });
+    openAlpha();
+    expect((await other).status).not.toBe(500);
+    expect(await (await preload(host, 'beta')).json()).toEqual({ preloaded: false });
+    expect(loads).toEqual(['alpha']);
+    expect(host.health().models.resident).toEqual(['alpha']);
   });
 });
 

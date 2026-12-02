@@ -144,7 +144,7 @@ describe('Engine page', () => {
   it('shows one empty state when no process runs', async () => {
     const page = await mountEngine();
     await push(live({ status: 'stopped', processes: [] }), (text) => text.includes('Inference is not running'));
-    expect(page.text()).toContain('Start it from the menu bar, or run mlx serve in a terminal.');
+    expect(page.text()).toContain('Live status appears here when the engine starts.');
     expect(page.text()).not.toContain('Turns running in this process.');
   });
 

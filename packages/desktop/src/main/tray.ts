@@ -1,6 +1,6 @@
 /**
- * The menubar item: an icon, a status line, and the four things a user can do to
- * the sidecar.
+ * The menubar item: an icon, a status line, and the window. Starting and
+ * stopping the engine lives on the Control Panel's Engine page only.
  *
  * No decisions here — `tray-view.ts` turns a supervisor snapshot into what
  * should be on screen, and this file puts it there. `import { Tray } from
@@ -17,9 +17,6 @@ import type { UpdatePresentation } from './updates.js';
 
 export interface TrayActions {
   openControlPanel(): void;
-  startInference(): void;
-  stopInference(): void;
-  restartInference(): void;
   /** Put a ready-to-paste Claude Code command carrying the URL and token on the clipboard. */
   copyClaudeConnectCommand(): void;
   /** Put a ready-to-paste Codex command carrying the URL and token on the clipboard. */
@@ -152,28 +149,6 @@ export function createTray(options: TrayOptions): TrayController {
         enabled: presentation.canCopyConnect,
         click: () => {
           options.actions.copyCodexConnectCommand();
-        },
-      },
-      { type: 'separator' },
-      {
-        label: 'Start Inference',
-        enabled: presentation.canStart,
-        click: () => {
-          options.actions.startInference();
-        },
-      },
-      {
-        label: 'Stop Inference',
-        enabled: presentation.canStop,
-        click: () => {
-          options.actions.stopInference();
-        },
-      },
-      {
-        label: 'Restart Inference',
-        enabled: presentation.canRestart,
-        click: () => {
-          options.actions.restartInference();
         },
       },
       ...dockItems,

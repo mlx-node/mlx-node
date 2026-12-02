@@ -193,11 +193,11 @@ describe('scanColdCache', () => {
     ]);
   });
 
-  it('defaults to ~/.mlx-node/cache/paged/v1, honoring MLX_COLD_CACHE_DIR', () => {
+  it('defaults to ~/.cache/mlx-node/paged/v1, honoring MLX_COLD_CACHE_DIR', () => {
     const prev = process.env.MLX_COLD_CACHE_DIR;
     try {
       delete process.env.MLX_COLD_CACHE_DIR;
-      expect(scanColdCache().root).toBe(join(homedir(), '.mlx-node', 'cache', 'paged', 'v1'));
+      expect(scanColdCache().root).toBe(join(homedir(), '.cache', 'mlx-node', 'paged', 'v1'));
 
       process.env.MLX_COLD_CACHE_DIR = root;
       expect(scanColdCache().root).toBe(join(root, 'mlx-paged-v1'));

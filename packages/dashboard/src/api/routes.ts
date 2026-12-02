@@ -37,6 +37,7 @@ import {
   handleChatDelete,
   handleChatDraftPermissionMode,
   handleChatEngineUnload,
+  handleChatEnginePreload,
   handleChatInteraction,
   handleChatNeverRemove,
   handleChatNeverRules,
@@ -69,6 +70,7 @@ import {
   handleDownloadStart,
   handleDownloadsList,
 } from './handlers/downloads.js';
+import { handleEngineStart, handleEngineStop } from './handlers/engine.js';
 import { handleGithubAuth, handleGithubAuthRecheck, handleGithubRefs } from './handlers/github.js';
 import { handleHealth } from './handlers/health.js';
 import { handleHost } from './handlers/host.js';
@@ -209,6 +211,9 @@ export const ROUTES: Route[] = [
   workerRoute('GET', '/api/runtime/series', handleRuntimeSeries),
   // Small files read with async fs on the transport thread; no database involved.
   mainRoute('GET', '/api/runtime/live', handleRuntimeLive),
+  // The desktop app's engine Start / Stop: a message to MAIN, never a wait on the worker.
+  mainRoute('POST', '/api/engine/start', handleEngineStart),
+  mainRoute('POST', '/api/engine/stop', handleEngineStop),
   workerRoute('GET', '/api/cache', handleCacheGet),
   workerRoute('DELETE', '/api/cache', handleCacheDelete),
   workerRoute('GET', '/api/cache/prefix', handlePrefixCacheGet),
@@ -266,6 +271,7 @@ export const ROUTES: Route[] = [
   mainRoute('DELETE', '/api/chat/conversations/:id', handleChatDelete),
   mainRoute('POST', '/api/chat/agent', handleChatAgent),
   mainRoute('POST', '/api/chat/engine/unload', handleChatEngineUnload),
+  mainRoute('POST', '/api/chat/engine/preload', handleChatEnginePreload),
   // Provider routes call the Keychain and the provider APIs and hold the provider lock, with the Chat service.
   mainRoute('GET', '/api/providers', handleProvidersList),
   mainRoute('PUT', '/api/providers/selection', handleProviderSelection),

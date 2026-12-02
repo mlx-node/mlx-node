@@ -37,6 +37,14 @@
  * No page message can stop or restart it. Every stop is written to the ledger
  * before the signal, and every exit gets one `child.exit` row.
  *
+ * ## The engine message
+ *
+ * `{type: 'mlx-engine', action: 'start' | 'stop'}` on the parent port is the
+ * Engine page's Start / Stop button, the only place the app starts or stops
+ * INFERENCE. It is handed to {@link BrokerDeps.engine} only from the live
+ * child and only with exactly that shape; any other `mlx-engine` message is
+ * reported and dropped.
+ *
  * Electron-free by construction: `MessageChannelMain`, `utilityProcess` and
  * `WebContents` all arrive through {@link BrokerDeps}, so every rule below is
  * reachable from a plain Node test. `control-panel-child.ts` is the Electron half and
@@ -46,11 +54,13 @@
 import {
   IDLE_SILENT_TICKS,
   PING_INTERVAL_MS,
+  readEngineMessage,
   readPanelMessage,
   SLOW_CALL_RECORD_MS,
   SLOW_LOOP_TICKS,
   TICK_LATE_TOLERANCE_MS,
   TURN_SILENT_TICKS,
+  type EngineAction,
   type PanelMessage,
   type SlowCall,
 } from '../control-panel/liveness.js';
@@ -97,7 +107,9 @@ export type BrokerEvent =
   | { type: 'broker-failed'; generation: number; reason: string }
   | { type: 'control-panel-exited'; code: number | null; streak: number }
   /** Out of restart budget. The Control Panel window stays empty until the app restarts. */
-  | { type: 'control-panel-gave-up'; message: string };
+  | { type: 'control-panel-gave-up'; message: string }
+  /** An `mlx-engine` message whose shape or action is not known. Nothing was started or stopped. */
+  | { type: 'engine-message-ignored'; action: string };
 
 /**
  * Everything that touches Electron. `Target` is the renderer handle — a
@@ -119,6 +131,8 @@ export interface BrokerDeps<Target> {
    */
   isRendererAlive(target: Target): boolean;
   report(event: BrokerEvent): void;
+  /** The Engine page asked to start or stop the inference engine. Called only for a valid message of the live child. */
+  engine(action: EngineAction): void;
   /** Append one ledger row and return its row id. Never throws; a failed write changes nothing here. */
   record(row: LedgerRow): string | null;
   now(): number;
@@ -217,6 +231,15 @@ export function createControlPanelBroker<Target>(
     if (w.slowLoopSince !== null) {
       record({ k: 'slow', op: 'loop', target: 'panel', state: 'done', ageMs: now - w.slowLoopSince });
       w.slowLoopSince = null;
+    }
+    const engine = readEngineMessage(value);
+    if (engine === 'invalid') {
+      deps.report({ type: 'engine-message-ignored', action: actionOf(value) });
+      return;
+    }
+    if (engine !== null) {
+      deps.engine(engine.action);
+      return;
     }
     const message = readPanelMessage(value);
     if (message !== null) onPanelMessage(w, message);
@@ -634,6 +657,13 @@ interface Watch {
   /** The conversations the dying panel said it cancels; null until it says so. */
   cancelled: string[] | null;
   intent: Intent | null;
+}
+
+/** The `action` of a refused engine message, for the log: at most 40 characters. */
+function actionOf(value: unknown): string {
+  const action = (value as Record<string, unknown>).action;
+  const text = typeof action === 'string' ? action : action === undefined ? 'none' : typeof action;
+  return text.slice(0, 40);
 }
 
 function isMissingFile(error: unknown): boolean {

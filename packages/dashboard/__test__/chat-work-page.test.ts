@@ -1895,6 +1895,7 @@ describe('background work holds the agent process (H-a)', () => {
     conversationId: ID,
     mode: 'work',
     busy: false,
+    promptedAt: null,
     waiting: false,
     asks: 0,
     background: false,
