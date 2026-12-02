@@ -2148,7 +2148,12 @@ impl Inkling2Inner {
                             .is_some_and(|d| !d.staging_free())
                 });
                 if needs_staging_wait {
-                    return Ok(self.park_waiting_for_staging(tokens, reuse_cache, cache_salt));
+                    return Ok(self.park_waiting_for_staging(
+                        tokens,
+                        reuse_cache,
+                        cache_salt,
+                        false,
+                    ));
                 }
             }
         }
@@ -2192,6 +2197,7 @@ impl Inkling2Inner {
         tokens: &[u32],
         reuse_cache: bool,
         cache_salt: u64,
+        is_preemption_replay: bool,
     ) -> ScheduledPrefixAdmission<Inkling2PrefixState, Inkling2Restore> {
         let read_wait = self
             .paged
@@ -2216,8 +2222,55 @@ impl Inkling2Inner {
                 live_continuation: false,
                 reuse_cache,
             },
-            restore: Inkling2Restore::waiting_for_staging(cache_salt, read_wait, now),
+            restore: Inkling2Restore::waiting_for_staging(
+                cache_salt,
+                read_wait,
+                now,
+                is_preemption_replay,
+            ),
         }
+    }
+
+    /// Shared non-blocking prefix admission for scheduled starts (`is_preemption_replay = false`)
+    /// and preemption replays (`is_preemption_replay = true`): parks in `WaitingForStaging` when a
+    /// disk-only hit sees a busy StateDisk staging buffer instead of blocking up to 30s inside
+    /// `load_anchor_with_guard`.
+    fn prepare_scheduled_prefix_with_mode(
+        &mut self,
+        seq_id: SeqId,
+        tokens: &[u32],
+        reuse_cache: bool,
+        cache_salt: u64,
+        is_preemption_replay: bool,
+    ) -> Result<ScheduledPrefixAdmission<Inkling2PrefixState, Inkling2Restore>> {
+        let admission =
+            if self.needs_staging_wait_for_disk_hit(seq_id, tokens, reuse_cache, cache_salt) {
+                let total_budget = u32::try_from(tokens.len())
+                    .map_err(|_| Error::from_reason("Inkling2 prompt length overflows u32"))?;
+                if let Some(rt) = self.paged.as_ref()
+                    && !rt.coordinator.can_fit_logical_tokens(total_budget)
+                {
+                    let capacity = rt.coordinator.max_capacity_tokens();
+                    return Err(Error::from_reason(format!(
+                        "context_length_exceeded: requested {total_budget} tokens, \
+                     paged cache capacity is {capacity} tokens"
+                    )));
+                }
+                self.park_waiting_for_staging(tokens, reuse_cache, cache_salt, is_preemption_replay)
+            } else {
+                self.prepare_prefix_sync_with_mode(
+                    seq_id,
+                    tokens,
+                    reuse_cache,
+                    cache_salt,
+                    is_preemption_replay,
+                )
+                .map(ScheduledPrefixAdmission::Ready)?
+            };
+        if let Some(rt) = self.paged.as_mut() {
+            rt.active_scheduled_seqs.insert(seq_id);
+        }
+        Ok(admission)
     }
 
     /// Clean up any partial `seq_id` allocations, block refusals, and `StateStore` use pins before
@@ -2315,6 +2368,7 @@ impl Inkling2Inner {
         tokens: &[u32],
         is_preemption_replay: bool,
     ) -> Result<Option<ScheduledRestoreResult<Inkling2PrefixState>>> {
+        let is_preemption_replay = is_preemption_replay || restore.is_preemption_replay;
         let landed_depth = match &restore.phase {
             Inkling2RestorePhase::Reading(_) | Inkling2RestorePhase::WaitingForStaging => {
                 return Ok(None);
@@ -4234,28 +4288,7 @@ impl HybridSchedulerBackend for Inkling2Inner {
         cache_salt: u64,
         _block_size: u32,
     ) -> Result<ScheduledPrefixAdmission<Self::PrefixState, Self::RestoreTicket>> {
-        let admission =
-            if self.needs_staging_wait_for_disk_hit(seq_id, tokens, reuse_cache, cache_salt) {
-                let total_budget = u32::try_from(tokens.len())
-                    .map_err(|_| Error::from_reason("Inkling2 prompt length overflows u32"))?;
-                if let Some(rt) = self.paged.as_ref()
-                    && !rt.coordinator.can_fit_logical_tokens(total_budget)
-                {
-                    let capacity = rt.coordinator.max_capacity_tokens();
-                    return Err(Error::from_reason(format!(
-                        "context_length_exceeded: requested {total_budget} tokens, \
-                     paged cache capacity is {capacity} tokens"
-                    )));
-                }
-                self.park_waiting_for_staging(tokens, reuse_cache, cache_salt)
-            } else {
-                self.prepare_prefix_sync(seq_id, tokens, reuse_cache, cache_salt)
-                    .map(ScheduledPrefixAdmission::Ready)?
-            };
-        if let Some(rt) = self.paged.as_mut() {
-            rt.active_scheduled_seqs.insert(seq_id);
-        }
-        Ok(admission)
+        self.prepare_scheduled_prefix_with_mode(seq_id, tokens, reuse_cache, cache_salt, false)
     }
 
     fn prepare_preemption_prefix(
@@ -4267,13 +4300,7 @@ impl HybridSchedulerBackend for Inkling2Inner {
         cache_salt: u64,
         _block_size: u32,
     ) -> Result<ScheduledPrefixAdmission<Self::PrefixState, Self::RestoreTicket>> {
-        let admission = self
-            .prepare_prefix_sync_with_mode(seq_id, tokens, reuse_cache, cache_salt, true)
-            .map(ScheduledPrefixAdmission::Ready)?;
-        if let Some(rt) = self.paged.as_mut() {
-            rt.active_scheduled_seqs.insert(seq_id);
-        }
-        Ok(admission)
+        self.prepare_scheduled_prefix_with_mode(seq_id, tokens, reuse_cache, cache_salt, true)
     }
 
     fn prepare_contended_prefix(
@@ -16515,6 +16542,7 @@ pub(crate) mod tests {
         let mut cold_restore = Inkling2Restore {
             phase: Inkling2RestorePhase::Cold,
             cache_salt: salt,
+            is_preemption_replay: false,
             retried: false,
             parked_at: Instant::now(),
             read_wait: None,
@@ -23023,7 +23051,7 @@ pub(crate) mod tests {
         // 7. Contrast: a non-allocation `Err` from `install_state_hit_sync` MUST still propagate!
         let _hook_guard = ResetInstallHookGuard;
         super::FAIL_INSTALL_STATE_HIT_SEQ.with(|c| c.set(Some(4)));
-        let mut restore_err = Inkling2Restore::waiting_for_staging(SALT_HIT, None, 0.0);
+        let mut restore_err = Inkling2Restore::waiting_for_staging(SALT_HIT, None, 0.0, false);
         restore_err.phase = Inkling2RestorePhase::StagingReady;
         let Err(err) = inner.land_parked_restore_impl(4, &mut restore_err, &query_hit, false)
         else {
@@ -24786,6 +24814,7 @@ pub(crate) mod tests {
         let mut staging_ready = Inkling2Restore {
             phase: Inkling2RestorePhase::StagingReady,
             cache_salt: SALT_SSD,
+            is_preemption_replay: false,
             retried: false,
             parked_at: Instant::now(),
             read_wait: None,
@@ -25669,6 +25698,615 @@ pub(crate) mod tests {
             let rt = inner.paged.as_ref().unwrap();
             assert_eq!(rt.state_store.disk.as_ref().unwrap().read_waiters(), 0);
             assert_eq!(rt.state_store.disk_counters().ssd_hits, 1);
+        }
+
+        if let Some(rt) = inner.paged.as_mut() {
+            let _ = rt
+                .state_store
+                .close_cache(&rt.coordinator, Instant::now() + Duration::from_secs(5));
+        }
+        let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    /// Codex Round 10 Finding 1 regression:
+    /// When `prepare_preemption_prefix` runs while a paused SSD writer holds the reusable
+    /// `StateDisk` staging buffer (`!staging_free()`) and a disk-only preempted checkpoint hits:
+    /// 1. `prepare_preemption_prefix` MUST return `ScheduledPrefixAdmission::Waiting`
+    ///    (`WaitingForStaging` + `ReadWait`) in `< 50ms` instead of blocking up to 30s inside
+    ///    `load_anchor_with_guard`, letting another request make progress immediately.
+    /// 2. `is_preemption_replay = true` MUST be preserved through `WaitingForStaging` ->
+    ///    `StagingReady` -> `install_state_hit_sync` (hot KV chain) AND through
+    ///    `WaitingForStaging` -> `StagingReady` -> `Reading` -> `Landed` ->
+    ///    `install_state_hit_sync` (cold KV chain): the hit `Checkpoint` upgrades via `use_state`
+    ///    WITHOUT marking `prompt_heads` or enqueuing `LabelPromote`.
+    /// 3. Under `Pressure::Critical`, `prepare_preemption_prefix` MUST fall through to cold `Ready`
+    ///    immediately without parking in `WaitingForStaging`.
+    #[test]
+    fn prepare_preemption_prefix_parks_waiting_for_staging_and_preserves_replay_mode() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
+            return;
+        }
+        use crate::cache_limit::CacheLimitCoordinator;
+        use crate::disk_tier::store::StateClass;
+        use crate::disk_tier::{CacheDisk, DiskTierOptions};
+        use crate::engine::governor::governor::{Governor, ModelRegistration};
+        use crate::engine::governor::host::Pressure;
+        use crate::engine::hybrid_scheduler::{HybridSchedulerBackend, ScheduledPrefixAdmission};
+        use crate::models::inkling2::kv_cache::{
+            Inkling2KVCacheCoordinator, default_inkling2_kv_format,
+        };
+        use crate::models::inkling2::model::Inkling2Inner;
+        use crate::models::inkling2::paged_forward::Inkling2PagedRuntime;
+        use crate::models::inkling2::short_conv::Inkling2ShortConvState;
+        use crate::models::inkling2::state_disk::{
+            Inkling2RestorePhase, Inkling2StateGeometry, WRITE_BEHIND_MIN_TOKENS_OVERRIDE,
+            compute_path_identity,
+        };
+        use crate::transformer::paged_kv_cache_adapter::RestoreUploadBudget;
+
+        struct OverrideGuard;
+        impl Drop for OverrideGuard {
+            fn drop(&mut self) {
+                WRITE_BEHIND_MIN_TOKENS_OVERRIDE.with(|c| c.set(None));
+            }
+        }
+        WRITE_BEHIND_MIN_TOKENS_OVERRIDE.with(|c| c.set(Some(32)));
+        let _ov = OverrideGuard;
+
+        const SALT_HIT_HOT: u64 = 1091;
+        const SALT_HIT_COLD: u64 = 1092;
+        const SALT_BUSY: u64 = 1093;
+        const SALT_UNRELATED: u64 = 1094;
+
+        let temp_root = std::env::temp_dir().join(format!(
+            "inkling2-r10-f1-preempt-staging-wait-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let cache_dir = temp_root.join("cache");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let disk_opts = DiskTierOptions {
+            cache_disk: CacheDisk::Bytes(64u64 << 20),
+            persistent: true,
+            cache_dir: Some(cache_dir),
+            temp_root: Some(temp_root.clone()),
+        };
+
+        let hc = Arc::new(CacheLimitCoordinator::new_for_test());
+        let io = PressureGovernorIo::new(Arc::clone(&hc), 16 << 20, Pressure::Warning);
+        let gov: &'static Governor = Box::leak(Box::new(Governor::new(
+            Arc::clone(&io) as Arc<dyn crate::engine::governor::governor::GovernorIo>
+        )));
+        let reg = gov
+            .register_model(ModelRegistration {
+                model_id: 401,
+                hard_budget: 512 << 20,
+                untracked: 0,
+                page_bytes: 1 << 20,
+            })
+            .expect("reg");
+
+        let mut inner = build_synthetic_dflash2_inner_with_window(256, None, 16, 4);
+        let recency = Arc::clone(&inner.cache_recency);
+        let kv = Inkling2KVCacheCoordinator::new_extent_grown_for_test(
+            &inner.config,
+            default_inkling2_kv_format(),
+            32,
+            512,
+            32,
+            4,
+            32,
+            32,
+            4,
+            Arc::clone(&recency),
+        )
+        .expect("coord");
+        let mut rt = Inkling2PagedRuntime::from_coordinator(kv, 32, recency);
+        let geom =
+            Inkling2StateGeometry::from_coordinator(&inner.config, &rt.coordinator).expect("geom");
+        let pid = compute_path_identity(
+            &temp_root,
+            &inner.config,
+            &rt.coordinator,
+            &geom,
+            Some(1024),
+            Some(b"r10-f1-preempt-staging-wait-v1"),
+        );
+        rt.state_store.set_geometry(geom);
+        rt.state_store.attach_host_budget_to(Arc::clone(&hc));
+        inner.paged = Some(rt);
+        inner.memory_registration = Some(reg);
+        assert!(inner.attach_state_disk(&disk_opts, move || pid).is_some());
+
+        let conv = Inkling2ShortConvState::new(
+            inner.config.num_layer_visits(),
+            inner.config.sconv_kernel_size,
+            inner.config.num_key_value_heads * inner.config.head_dim,
+            inner.config.hidden_size,
+            crate::array::DType::BFloat16,
+        )
+        .expect("conv");
+
+        let prefix_hot: Vec<u32> = (1600u32..1664u32).collect();
+        let mut query_hot = prefix_hot.clone();
+        query_hot.extend(1700u32..1708u32);
+
+        let prefix_cold: Vec<u32> = (2600u32..2664u32).collect();
+        let mut query_cold = prefix_cold.clone();
+        query_cold.extend(2700u32..2708u32);
+
+        let prefix_busy_a: Vec<u32> = (3600u32..3632u32).collect();
+        let prefix_busy_b: Vec<u32> = (3700u32..3732u32).collect();
+        let query_unrelated: Vec<u32> = (4600u32..4640u32).collect();
+
+        // 1. Capture two 64-token disk-only `StateClass::Checkpoint` entries (depth 64 >=
+        //    write_behind_min_tokens() == 32) and flush both to SSD, then release seq 1 & seq 2.
+        let (id_hot, id_cold) = {
+            let rt = inner.paged.as_mut().unwrap();
+            rt.coordinator.reset_scheduled_request(1).unwrap();
+            rt.coordinator.record_tokens_all(1, &prefix_hot).unwrap();
+            let id_hot = rt
+                .state_store
+                .capture_boundary_with_window(
+                    &mut rt.coordinator,
+                    &conv,
+                    1,
+                    &prefix_hot,
+                    64,
+                    SALT_HIT_HOT,
+                    StateClass::Checkpoint,
+                    None,
+                    Some((gov, 401)),
+                )
+                .expect("capture id_hot")
+                .expect("id_hot");
+            assert!(
+                rt.state_store
+                    .flush_to_disk(&rt.coordinator, Instant::now() + Duration::from_secs(10)),
+                "id_hot checkpoint must flush cleanly to SSD"
+            );
+            let _ = rt.coordinator.release_request_all(1);
+            assert!(
+                rt.state_store
+                    .store
+                    .get(id_hot)
+                    .is_some_and(|e| e.ram().is_none() && e.checkpoint())
+            );
+
+            rt.coordinator.reset_scheduled_request(2).unwrap();
+            rt.coordinator.record_tokens_all(2, &prefix_cold).unwrap();
+            let id_cold = rt
+                .state_store
+                .capture_boundary_with_window(
+                    &mut rt.coordinator,
+                    &conv,
+                    2,
+                    &prefix_cold,
+                    64,
+                    SALT_HIT_COLD,
+                    StateClass::Checkpoint,
+                    None,
+                    Some((gov, 401)),
+                )
+                .expect("capture id_cold")
+                .expect("id_cold");
+            assert!(
+                rt.state_store
+                    .flush_to_disk(&rt.coordinator, Instant::now() + Duration::from_secs(10)),
+                "id_cold checkpoint must flush cleanly to SSD"
+            );
+            let _ = rt.coordinator.release_request_all(2);
+            assert!(
+                rt.state_store
+                    .store
+                    .get(id_cold)
+                    .is_some_and(|e| e.ram().is_none() && e.checkpoint())
+            );
+            (id_hot, id_cold)
+        };
+
+        // 2. Part A (hot KV chain): pause writer and hold staging with an unrelated write, then
+        //    call `prepare_preemption_prefix` for `seq 3`: MUST park in `WaitingForStaging` in
+        //    `< 50ms` with `is_preemption_replay == true`.
+        let pause_a = {
+            let rt = inner.paged.as_mut().unwrap();
+            rt.coordinator.reset_scheduled_request(10).unwrap();
+            rt.coordinator
+                .record_tokens_all(10, &prefix_busy_a)
+                .unwrap();
+            let pause = rt
+                .state_store
+                .disk
+                .as_ref()
+                .unwrap()
+                .tier
+                .manager
+                .pause_writer_for_test()
+                .expect("pause writer A");
+            let id_busy = rt
+                .state_store
+                .capture_boundary_with_window(
+                    &mut rt.coordinator,
+                    &conv,
+                    10,
+                    &prefix_busy_a,
+                    32,
+                    SALT_BUSY,
+                    StateClass::Ordinary,
+                    None,
+                    Some((gov, 401)),
+                )
+                .expect("capture id_busy_a")
+                .expect("id_busy_a");
+            assert_ne!(id_busy, id_hot);
+            let _ = rt.coordinator.release_request_all(10);
+            assert!(!rt.state_store.disk.as_ref().unwrap().staging_free());
+            pause
+        };
+        inner.set_active_scheduled_seqs(&[]);
+
+        let async_before = inner
+            .paged
+            .as_ref()
+            .unwrap()
+            .state_store
+            .disk_counters()
+            .async_ssd_restores;
+
+        let started = Instant::now();
+        let admission = HybridSchedulerBackend::prepare_preemption_prefix(
+            &mut inner,
+            3,
+            &query_hot,
+            &[],
+            true,
+            SALT_HIT_HOT,
+            32,
+        )
+        .expect("prepare_preemption_prefix must park non-blockingly when staging is busy");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(50),
+            "prepare_preemption_prefix must return immediately without blocking on paused staging \
+             (elapsed={elapsed:?})"
+        );
+        let mut restore_a = match admission {
+            ScheduledPrefixAdmission::Waiting {
+                provisional,
+                restore,
+            } => {
+                assert_eq!(provisional.effective_cached_prefix_len, 0);
+                assert_eq!(provisional.suffix_len, query_hot.len());
+                assert!(provisional.reuse_cache);
+                restore
+            }
+            ScheduledPrefixAdmission::Ready(_) => {
+                panic!(
+                    "prepare_preemption_prefix must return Waiting when disk-only hit sees busy staging"
+                )
+            }
+        };
+        assert!(matches!(
+            restore_a.phase,
+            Inkling2RestorePhase::WaitingForStaging
+        ));
+        assert!(
+            restore_a.is_preemption_replay,
+            "WaitingForStaging restore from prepare_preemption_prefix must preserve is_preemption_replay=true"
+        );
+        {
+            let rt = inner.paged.as_ref().unwrap();
+            assert!(rt.active_scheduled_seqs.contains(&3));
+            assert_eq!(rt.state_store.disk.as_ref().unwrap().read_waiters(), 1);
+            assert_eq!(
+                rt.state_store.disk_counters().async_ssd_restores,
+                async_before + 1
+            );
+        }
+
+        // 3. While staging is STILL paused, another request (`seq 4`) MUST make progress
+        //    immediately without blocking!
+        let unrelated_started = Instant::now();
+        let unrelated_admission = HybridSchedulerBackend::prepare_scheduled_prefix(
+            &mut inner,
+            4,
+            &query_unrelated,
+            &[],
+            true,
+            SALT_UNRELATED,
+            32,
+        )
+        .expect("unrelated request must make progress while preempted seq 3 waits for staging");
+        assert!(
+            unrelated_started.elapsed() < Duration::from_millis(50),
+            "unrelated admission must stay non-blocking while staging is paused"
+        );
+        match unrelated_admission {
+            ScheduledPrefixAdmission::Ready(prefix) => {
+                assert_eq!(prefix.effective_cached_prefix_len, 0);
+                assert_eq!(prefix.suffix_len, query_unrelated.len());
+                assert!(prefix.reuse_cache);
+            }
+            ScheduledPrefixAdmission::Waiting { .. } => {
+                panic!("unrelated cold request must not park waiting for staging")
+            }
+        }
+        let _ = inner
+            .paged
+            .as_mut()
+            .unwrap()
+            .coordinator
+            .release_request_all(4);
+
+        // 4. Under `Pressure::Critical`, `prepare_preemption_prefix` must NOT park in
+        //    `WaitingForStaging` — it skips the disk-only decode and returns `Ready` immediately.
+        io.set_pressure(Pressure::Critical);
+        let crit_started = Instant::now();
+        let crit_admission = HybridSchedulerBackend::prepare_preemption_prefix(
+            &mut inner,
+            5,
+            &query_hot,
+            &[],
+            true,
+            SALT_HIT_HOT,
+            32,
+        )
+        .expect("prepare_preemption_prefix under Critical must fall through to cold immediately");
+        assert!(crit_started.elapsed() < Duration::from_millis(50));
+        match crit_admission {
+            ScheduledPrefixAdmission::Ready(prefix) => {
+                assert_eq!(prefix.effective_cached_prefix_len, 0);
+                assert!(prefix.reuse_cache);
+            }
+            ScheduledPrefixAdmission::Waiting { .. } => {
+                panic!(
+                    "prepare_preemption_prefix under Critical must not park in WaitingForStaging"
+                )
+            }
+        }
+        let _ = inner
+            .paged
+            .as_mut()
+            .unwrap()
+            .coordinator
+            .release_request_all(5);
+        io.set_pressure(Pressure::Warning);
+
+        // 5. Unpause writer, poll `seq 3` to `StagingReady`, and land via `land_scheduled_restore`:
+        //    verify SSD hit lands cleanly AND preserves `is_preemption_replay = true` (upgrades
+        //    checkpoint via `use_state` WITHOUT marking `prompt_heads` or enqueuing `LabelPromote`).
+        drop(pause_a);
+        let mut uploads = RestoreUploadBudget::per_pass();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !<Inkling2Inner as HybridSchedulerBackend>::scheduled_restore_lands(&restore_a) {
+            assert!(
+                Instant::now() < deadline,
+                "parked preempted WaitingForStaging restore must transition to StagingReady"
+            );
+            let _ = HybridSchedulerBackend::poll_scheduled_restore(
+                &mut inner,
+                3,
+                &mut restore_a,
+                &mut uploads,
+                &query_hot,
+                &[],
+                true,
+            )
+            .expect("poll waiting_for_staging A");
+            if !<Inkling2Inner as HybridSchedulerBackend>::scheduled_restore_lands(&restore_a) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        assert!(matches!(
+            restore_a.phase,
+            Inkling2RestorePhase::StagingReady
+        ));
+        assert!(restore_a.is_preemption_replay);
+
+        let landed_a = HybridSchedulerBackend::land_scheduled_restore(
+            &mut inner,
+            3,
+            &mut restore_a,
+            &query_hot,
+            &[],
+            true,
+        )
+        .expect("land preempted seq 3 after staging frees")
+        .expect("ScheduledRestoreResult A");
+        assert_eq!(landed_a.prefix.effective_cached_prefix_len, 64);
+        assert_eq!(landed_a.prefix.suffix_len, query_hot.len() - 64);
+        assert!(landed_a.prefix.reuse_cache);
+        drop(restore_a);
+        {
+            let rt = inner.paged.as_ref().unwrap();
+            assert_eq!(rt.state_store.disk.as_ref().unwrap().read_waiters(), 0);
+            assert_eq!(rt.state_store.disk_counters().ssd_hits, 1);
+            let entry = rt.state_store.store.get(id_hot).expect("id_hot");
+            assert!(
+                !entry.checkpoint(),
+                "preemption replay must upgrade hit Checkpoint via use_state"
+            );
+            assert!(
+                !rt.state_store.is_prompt_head(id_hot),
+                "StagingReady preemption replay must NOT mark prompt_heads"
+            );
+            assert!(
+                !rt.state_store.has_pending_disk_upgrade(id_hot),
+                "StagingReady preemption replay must NOT enqueue LabelPromote"
+            );
+        }
+
+        // 6. Part B (cold KV chain: WaitingForStaging -> StagingReady -> Reading -> Landed):
+        //    purge hot KV so `id_cold` must traverse `Reading` -> `Landed`, and confirm
+        //    `is_preemption_replay = true` stays preserved across every phase transition!
+        {
+            let rt = inner.paged.as_mut().unwrap();
+            rt.state_store.end_all_seq_uses();
+            let _ = rt.coordinator.release_request_all(3);
+            rt.coordinator
+                .evict_all_hot_blocks_without_suppress()
+                .unwrap();
+            assert!(!rt.state_store.chain_is_hot(&rt.coordinator, id_cold));
+            assert!(rt.state_store.is_restorable(&rt.coordinator, id_cold));
+        }
+        let pause_b = {
+            let rt = inner.paged.as_mut().unwrap();
+            rt.coordinator.reset_scheduled_request(11).unwrap();
+            rt.coordinator
+                .record_tokens_all(11, &prefix_busy_b)
+                .unwrap();
+            let pause = rt
+                .state_store
+                .disk
+                .as_ref()
+                .unwrap()
+                .tier
+                .manager
+                .pause_writer_for_test()
+                .expect("pause writer B");
+            let id_busy = rt
+                .state_store
+                .capture_boundary_with_window(
+                    &mut rt.coordinator,
+                    &conv,
+                    11,
+                    &prefix_busy_b,
+                    32,
+                    SALT_BUSY,
+                    StateClass::Ordinary,
+                    None,
+                    Some((gov, 401)),
+                )
+                .expect("capture id_busy_b")
+                .expect("id_busy_b");
+            assert_ne!(id_busy, id_cold);
+            let _ = rt.coordinator.release_request_all(11);
+            assert!(!rt.state_store.disk.as_ref().unwrap().staging_free());
+            pause
+        };
+        inner.set_active_scheduled_seqs(&[]);
+
+        let started_b = Instant::now();
+        let admission_b = HybridSchedulerBackend::prepare_preemption_prefix(
+            &mut inner,
+            7,
+            &query_cold,
+            &[],
+            true,
+            SALT_HIT_COLD,
+            32,
+        )
+        .expect("prepare_preemption_prefix cold-chain must park in WaitingForStaging");
+        assert!(started_b.elapsed() < Duration::from_millis(50));
+        let mut restore_b = match admission_b {
+            ScheduledPrefixAdmission::Waiting { restore, .. } => restore,
+            ScheduledPrefixAdmission::Ready(_) => {
+                panic!("prepare_preemption_prefix must return Waiting when staging is busy")
+            }
+        };
+        assert!(matches!(
+            restore_b.phase,
+            Inkling2RestorePhase::WaitingForStaging
+        ));
+        assert!(restore_b.is_preemption_replay);
+
+        drop(pause_b);
+        let deadline_b = Instant::now() + Duration::from_secs(10);
+        while !<Inkling2Inner as HybridSchedulerBackend>::scheduled_restore_lands(&restore_b) {
+            assert!(
+                Instant::now() < deadline_b,
+                "timed out waiting for StagingReady B"
+            );
+            let _ = HybridSchedulerBackend::poll_scheduled_restore(
+                &mut inner,
+                7,
+                &mut restore_b,
+                &mut uploads,
+                &query_cold,
+                &[],
+                true,
+            )
+            .expect("poll waiting_for_staging B");
+            if !<Inkling2Inner as HybridSchedulerBackend>::scheduled_restore_lands(&restore_b) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        assert!(matches!(
+            restore_b.phase,
+            Inkling2RestorePhase::StagingReady
+        ));
+        assert!(restore_b.is_preemption_replay);
+
+        // Landing `StagingReady` with a cold KV chain transitions to `Reading(prefetch)`!
+        let step_reading = HybridSchedulerBackend::land_scheduled_restore(
+            &mut inner,
+            7,
+            &mut restore_b,
+            &query_cold,
+            &[],
+            true,
+        )
+        .expect("StagingReady with cold KV chain must start ChainPrefetch");
+        assert!(step_reading.is_none());
+        assert!(matches!(restore_b.phase, Inkling2RestorePhase::Reading(_)));
+        assert!(
+            restore_b.is_preemption_replay,
+            "StagingReady -> Reading transition must preserve is_preemption_replay=true"
+        );
+
+        let deadline_read = Instant::now() + Duration::from_secs(10);
+        while !<Inkling2Inner as HybridSchedulerBackend>::scheduled_restore_lands(&restore_b) {
+            assert!(
+                Instant::now() < deadline_read,
+                "timed out waiting for ChainPrefetch B"
+            );
+            uploads = RestoreUploadBudget::per_pass();
+            let _ = HybridSchedulerBackend::poll_scheduled_restore(
+                &mut inner,
+                7,
+                &mut restore_b,
+                &mut uploads,
+                &query_cold,
+                &[],
+                true,
+            )
+            .expect("poll Reading B");
+            if !<Inkling2Inner as HybridSchedulerBackend>::scheduled_restore_lands(&restore_b) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        assert!(matches!(restore_b.phase, Inkling2RestorePhase::Landed(_)));
+        assert!(
+            restore_b.is_preemption_replay,
+            "Reading -> Landed transition must preserve is_preemption_replay=true"
+        );
+
+        let landed_b = HybridSchedulerBackend::land_scheduled_restore(
+            &mut inner,
+            7,
+            &mut restore_b,
+            &query_cold,
+            &[],
+            true,
+        )
+        .expect("land preempted seq 7 after ChainPrefetch")
+        .expect("ScheduledRestoreResult B");
+        assert_eq!(landed_b.prefix.effective_cached_prefix_len, 64);
+        assert_eq!(landed_b.prefix.suffix_len, query_cold.len() - 64);
+        assert!(landed_b.prefix.reuse_cache);
+        drop(restore_b);
+        {
+            let rt = inner.paged.as_ref().unwrap();
+            assert_eq!(rt.state_store.disk_counters().ssd_hits, 2);
+            let entry = rt.state_store.store.get(id_cold).expect("id_cold");
+            assert!(!entry.checkpoint());
+            assert!(
+                !rt.state_store.is_prompt_head(id_cold),
+                "Landed preemption replay must NOT mark prompt_heads"
+            );
+            assert!(
+                !rt.state_store.has_pending_disk_upgrade(id_cold),
+                "Landed preemption replay must NOT enqueue LabelPromote"
+            );
         }
 
         if let Some(rt) = inner.paged.as_mut() {

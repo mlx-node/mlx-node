@@ -291,7 +291,7 @@ function residencyFields(snapshot: ResidencySnapshot): Partial<RuntimeLoadRecord
  * Model types whose loads publish a state tier to `memory_governor.dflash2_states.disk`;
  * `''` is a resident of unknown type (counted conservatively so a summed limit is never
  * attributed to one tier). Families with `acceptsCacheDisk` that omit
- * `publishesGovernorStateDisk` (`qwen4_exp`, `hy_v4_flash`, `inkling2`) do not publish to
+ * `publishesGovernorStateDisk` (`qwen4_exp`, `hy_v4_flash`) do not publish to
  * `dflash2_states` and are intentionally excluded here.
  */
 const STATE_TIER_TYPES: ReadonlySet<string> = new Set([
