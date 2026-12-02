@@ -452,9 +452,10 @@ pub(crate) fn chunked_prefill_ranges<C>(
 }
 
 /// [`chunked_prefill_ranges`] for the common `[1, T] ->
-/// slice_axis(1, s, e)` chunk shape: slices `prompt` on the host stream,
-/// then wraps `forward` in `generation_stream`'s `StreamContext` —
-/// the exact ordering every family's loop used.
+/// slice_axis(1, s, e)` chunk shape: wraps both slicing `prompt` and
+/// `forward` in `generation_stream`'s `StreamContext` so chunk slicing
+/// stays on `generation_stream` instead of crossing
+/// `default_stream -> generation_stream`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn chunked_prefill<C>(
     ctx: &mut C,
@@ -473,8 +474,8 @@ pub(crate) fn chunked_prefill<C>(
         poll_before_final,
         turn_cancel,
         |ctx, start, end, is_final| {
-            let chunk = prompt.slice_axis(1, start, end)?;
             let _stream_ctx = StreamContext::new(generation_stream);
+            let chunk = prompt.slice_axis(1, start, end)?;
             forward(ctx, &chunk, is_final)
         },
         between_chunks,
@@ -504,9 +505,9 @@ pub(crate) fn chunked_prefill_slices<C>(
         if turn_cancel(&*ctx).is_some_and(|f| f.load(Ordering::Relaxed)) {
             return Err(Error::from_reason(PREFILL_CANCELLED));
         }
-        let chunk = prompt.slice_axis(1, start, end)?;
         last = Some({
             let _stream_ctx = StreamContext::new(generation_stream);
+            let chunk = prompt.slice_axis(1, start, end)?;
             forward(ctx, &chunk)?
         });
         if idx != last_idx && between_chunks(ctx)? == ChunkBarrier::Finished {
@@ -634,5 +635,86 @@ mod tests {
         assert_eq!(capped_paged_prefill_chunk_rows_with_step(8192, 4096), 4096);
         assert_eq!(capped_paged_prefill_chunk_rows_with_step(4096, 4096), 4096);
         assert_eq!(capped_paged_prefill_chunk_rows_with_step(2048, 4096), 2048);
+    }
+
+    #[test]
+    fn chunked_prefill_and_slices_bind_and_restore_generation_stream() {
+        let stream_id = |s: Stream| (s.inner.index, s.inner.device_type);
+        let generation_stream = Stream::generation();
+        let before = Stream::default(generation_stream.device());
+        if crate::accelerator::supports_secondary_gpu_streams() {
+            assert_ne!(
+                stream_id(before),
+                stream_id(generation_stream),
+                "expected a distinct generation stream on secondary-stream backends"
+            );
+        }
+
+        let prompt = MxArray::from_uint32(&[0; 10], &[1, 10]).expect("prompt");
+
+        let mut seen_prefill = Vec::new();
+        chunked_prefill(
+            &mut (),
+            &prompt,
+            generation_stream,
+            4,
+            true,
+            |_| None,
+            |_, chunk, _| {
+                assert!(chunk.shape_at(1).expect("chunk len") > 0);
+                seen_prefill.push(stream_id(Stream::default(generation_stream.device())));
+                chunk_output()
+            },
+            |_| {
+                assert_eq!(
+                    stream_id(Stream::default(generation_stream.device())),
+                    stream_id(before),
+                    "between_chunks must observe the restored default stream"
+                );
+                Ok(ChunkBarrier::Finished)
+            },
+        )
+        .expect("chunked_prefill");
+        assert_eq!(seen_prefill.len(), 3);
+        for seen in seen_prefill {
+            assert_eq!(seen, stream_id(generation_stream));
+        }
+        assert_eq!(
+            stream_id(Stream::default(generation_stream.device())),
+            stream_id(before),
+            "chunked_prefill must restore the previous default stream"
+        );
+
+        let mut seen_slices = Vec::new();
+        chunked_prefill_slices(
+            &mut (),
+            &prompt,
+            &[(0, 4), (4, 8), (8, 10)],
+            generation_stream,
+            |_| None,
+            |_, chunk| {
+                assert!(chunk.shape_at(1).expect("chunk len") > 0);
+                seen_slices.push(stream_id(Stream::default(generation_stream.device())));
+                chunk_output()
+            },
+            |_| {
+                assert_eq!(
+                    stream_id(Stream::default(generation_stream.device())),
+                    stream_id(before),
+                    "between_chunks must observe the restored default stream"
+                );
+                Ok(ChunkBarrier::Finished)
+            },
+        )
+        .expect("chunked_prefill_slices");
+        assert_eq!(seen_slices.len(), 3);
+        for seen in seen_slices {
+            assert_eq!(seen, stream_id(generation_stream));
+        }
+        assert_eq!(
+            stream_id(Stream::default(generation_stream.device())),
+            stream_id(before),
+            "chunked_prefill_slices must restore the previous default stream"
+        );
     }
 }

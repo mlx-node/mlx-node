@@ -24,6 +24,7 @@ use std::time::Instant;
 
 use napi::bindgen_prelude::*;
 
+use crate::array::MxArray;
 use crate::decode_profiler::DecodeProfiler;
 use crate::engine::backend::{
     ChatBackend, ChunkSink, DecodeStep, FinalizeArgs, ResetScope, SaveStateArgs,
@@ -39,7 +40,7 @@ use crate::engine::penalties::{
 use crate::engine::plan::{MediaCapabilities, MediaInputs, TurnPath, TurnPlan, TurnRequest};
 use crate::engine::prompt_parts::PendingPromptParts;
 use crate::engine::types::{ChatConfig, ChatResult};
-use crate::stream::Stream;
+use crate::stream::{Stream, StreamContext};
 use crate::tokenizer::ChatMessage;
 
 /// Streaming context handed to [`chat_turn_core`] by the streaming
@@ -1462,11 +1463,30 @@ fn run_admitted_turn<B: ChatBackend>(
         let last_logits = backend.prefill(&prefill_tokens, generation_stream)?;
         profiler.end_prefill();
 
-        // --- first-token sample ---
-        let last_logits = apply_all_penalties(last_logits, &token_history, &p)?;
-        let last_logits = apply_suppressed_open_token(last_logits, &reasoning_tracker)?;
-        let y = crate::sampling::sample(&last_logits, p.sampling_config)?;
-        y.eval();
+        // Keep penalties, first-token sampling, eval, and checked sync on
+        // `generation_stream` so the sampled token stays on the same stream as
+        // prefill (no `Stream G -> Stream 0` cross-stream fence hazard after
+        // `lm_head` commits) without altering the outer stream context seen by
+        // `backend.prefill`'s own between-chunk hooks. Follow
+        // `eval_arrays_with_context` with `synchronize_stream_checked`: MLX's
+        // `array::wait()` checks `event().is_signaled()` without
+        // `check_error()`, so if a failed Metal command buffer already signaled
+        // its event, `array::is_available()` detaches it without throwing;
+        // `CommandEncoder::synchronize()` unconditionally runs `error_.check()`
+        // so any GPU failure fails closed instead of reading back token 0.
+        let y = {
+            let _stream_ctx = StreamContext::new(generation_stream);
+            // --- first-token sample ---
+            let last_logits = apply_all_penalties(last_logits, &token_history, &p)?;
+            let last_logits = apply_suppressed_open_token(last_logits, &reasoning_tracker)?;
+            let y = crate::sampling::sample(&last_logits, p.sampling_config)?;
+            MxArray::eval_arrays_with_context(&[&y], "chat_turn_core: prefill first-token sample")?;
+            crate::transformer::paged_kv_cache_adapter::synchronize_stream_checked(
+                generation_stream,
+                "chat_turn_core: prefill first-token sync",
+            )?;
+            y
+        };
         if let Some(progress) = progress {
             progress.first_token();
         }
@@ -2203,5 +2223,265 @@ mod continuation_comparison_tests {
             assert_eq!(res.reasoning_cut_at, None);
             assert_eq!(lazy_forward_calls.load(Ordering::Relaxed), 0);
         }
+    }
+
+    #[test]
+    fn chat_turn_core_samples_on_generation_stream_and_fails_closed_on_sync_error() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        use napi::bindgen_prelude::Result;
+
+        use crate::array::MxArray;
+        use crate::engine::backend::{
+            ChatBackend, DecodeStep, DefaultStreamEmitter, FinalizeArgs, ResetScope, SaveStateArgs,
+            StreamEmitter, TurnSetup,
+        };
+        use crate::engine::params::ThinkingPolicy;
+        use crate::engine::session::session_start;
+        use crate::engine::types::{ChatConfig, ChatResult};
+        use crate::stream::{Stream, StreamContext};
+        use crate::tokenizer::{ChatMessage, Qwen3Tokenizer};
+
+        const VOCAB: usize = 8;
+        const EOS: u32 = 7;
+
+        let stream_id = |s: Stream| (s.inner.index, s.inner.device_type);
+
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        let json = r#"{
+            "version": "1.0",
+            "truncation": null,
+            "padding": null,
+            "added_tokens": [],
+            "normalizer": null,
+            "pre_tokenizer": null,
+            "post_processor": null,
+            "decoder": null,
+            "model": {
+                "type": "WordLevel",
+                "vocab": {
+                    "t0": 0, "t1": 1, "t2": 2, "t3": 3,
+                    "t4": 4, "t5": 5, "t6": 6, "<eos>": 7
+                },
+                "unk_token": "t0"
+            }
+        }"#;
+        let dir = std::env::temp_dir().join(format!(
+            "mlx-node-flat-session-stream-tok-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed),
+        ));
+        std::fs::create_dir_all(&dir).expect("fixture dir");
+        let path = dir.join("tokenizer.json");
+        std::fs::write(&path, json).expect("fixture write");
+        let tok = Arc::new(Qwen3Tokenizer::from_file(&path).expect("fixture tokenizer"));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        struct NoopDecode;
+        impl DecodeStep for NoopDecode {
+            fn forward(&mut self, _input_ids: &MxArray) -> Result<(MxArray, bool)> {
+                let mut v = vec![0.0f32; VOCAB];
+                v[EOS as usize] = 10.0;
+                Ok((MxArray::from_float32(&v, &[1, 1, VOCAB as i64])?, true))
+            }
+            fn eval_step(&mut self, next_token: &MxArray, _logits: &MxArray, _budget_forced: bool) {
+                MxArray::async_eval_arrays(&[next_token]);
+            }
+        }
+
+        struct StreamCheckBackend {
+            tok: Arc<Qwen3Tokenizer>,
+            prefill_observed: Arc<Mutex<Option<((i32, i32), (i32, i32))>>>,
+            eval_caches_observed: Arc<Mutex<Option<(i32, i32)>>>,
+            committed_tokens: Arc<Mutex<Vec<u32>>>,
+            error_resets: Arc<Mutex<usize>>,
+        }
+
+        impl ChatBackend for StreamCheckBackend {
+            type Decode<'a>
+                = NoopDecode
+            where
+                Self: 'a;
+
+            fn tokenizer(&self) -> Result<Arc<Qwen3Tokenizer>> {
+                Ok(self.tok.clone())
+            }
+            fn family_name(&self) -> &'static str {
+                "stream_check_mock"
+            }
+            fn session_eos_id(&self, _tok: &Qwen3Tokenizer) -> Result<u32> {
+                Ok(EOS)
+            }
+            fn policy(&self) -> ThinkingPolicy {
+                ThinkingPolicy::None
+            }
+            fn render_prompt(
+                &self,
+                _tok: &Qwen3Tokenizer,
+                _messages: &[ChatMessage],
+                _config: &ChatConfig,
+                _preserve_thinking: bool,
+            ) -> Result<Vec<u32>> {
+                Ok(vec![1, 2])
+            }
+            fn cached_token_history(&self) -> &[u32] {
+                &[]
+            }
+            fn reset_caches(&mut self, scope: ResetScope) -> Result<()> {
+                if scope == ResetScope::Command {
+                    *self.error_resets.lock().unwrap() += 1;
+                }
+                Ok(())
+            }
+            fn verify_cache_prefix(&self, _tokens: &[u32], _reuse_cache: bool) -> usize {
+                0
+            }
+            fn save_cache_state(&mut self, _args: SaveStateArgs<'_>) {}
+            fn eval_caches(&self) -> Result<()> {
+                let dev = Stream::generation().device();
+                let current = Stream::default(dev);
+                *self.eval_caches_observed.lock().unwrap() =
+                    Some((current.inner.index, current.inner.device_type));
+                Ok(())
+            }
+            fn prefill(&mut self, _tokens: &[u32], stream: Stream) -> Result<MxArray> {
+                let current = Stream::default(stream.device());
+                *self.prefill_observed.lock().unwrap() = Some((
+                    (current.inner.index, current.inner.device_type),
+                    (stream.inner.index, stream.inner.device_type),
+                ));
+                let _ctx = StreamContext::new(stream);
+                let mut v = vec![0.0f32; VOCAB];
+                v[EOS as usize] = 10.0;
+                MxArray::from_float32(&v, &[VOCAB as i64])?.add_scalar(1.0)
+            }
+            fn begin_decode(&mut self, _turn: &TurnSetup<'_>) -> Result<Self::Decode<'_>> {
+                Ok(NoopDecode)
+            }
+            fn stream_emitter(&self) -> Box<dyn StreamEmitter> {
+                Box::new(DefaultStreamEmitter)
+            }
+            fn finalize_turn(&self, args: FinalizeArgs<'_>) -> Result<ChatResult> {
+                *self.committed_tokens.lock().unwrap() = args.generated_tokens.to_vec();
+                Ok(ChatResult {
+                    text: "ok".to_string(),
+                    tool_calls: Vec::new(),
+                    thinking: None,
+                    thinking_enabled: args.thinking_enabled,
+                    num_tokens: args.generated_tokens.len() as u32,
+                    prompt_tokens: args.prompt_tokens,
+                    reasoning_tokens: args.reasoning.tokens,
+                    reasoning_close: args.reasoning.close_name(),
+                    reasoning_cut_at: args.reasoning.cut_at,
+                    reasoning_cycle_period: args.reasoning.cycle_period,
+                    reasoning_stray_closes: args.reasoning.reported_stray_closes(),
+                    finish_reason: args.finish_reason,
+                    raw_text: String::new(),
+                    public_raw_text: None,
+                    cached_tokens: 0,
+                    performance: None,
+                    prompt_parts: None,
+                })
+            }
+        }
+
+        let generation_stream = Stream::generation();
+        let before = stream_id(Stream::default(generation_stream.device()));
+        if crate::accelerator::supports_secondary_gpu_streams() {
+            assert_ne!(
+                before,
+                stream_id(generation_stream),
+                "expected a distinct generation stream on secondary-stream backends"
+            );
+        }
+
+        let prefill_observed = Arc::new(Mutex::new(None));
+        let eval_caches_observed = Arc::new(Mutex::new(None));
+        let committed_tokens = Arc::new(Mutex::new(Vec::new()));
+        let error_resets = Arc::new(Mutex::new(0usize));
+        let mut backend = StreamCheckBackend {
+            tok,
+            prefill_observed: prefill_observed.clone(),
+            eval_caches_observed: eval_caches_observed.clone(),
+            committed_tokens: committed_tokens.clone(),
+            error_resets: error_resets.clone(),
+        };
+        let cfg = ChatConfig {
+            max_new_tokens: Some(1),
+            temperature: Some(0.0),
+            ..ChatConfig::default()
+        };
+        let make_msg = || {
+            vec![ChatMessage {
+                role: "user".to_string(),
+                content: "hi".to_string(),
+                tool_calls: None,
+                tool_call_id: None,
+                is_error: None,
+                reasoning_content: None,
+                thinking_enabled: None,
+                images: None,
+                audio: None,
+            }]
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let _ =
+            session_start(&mut backend, make_msg(), cfg.clone(), &cancel).expect("session_start");
+
+        let (seen_default, passed_stream) = prefill_observed
+            .lock()
+            .unwrap()
+            .expect("prefill must have been invoked");
+        assert_eq!(
+            seen_default, before,
+            "chat_turn_core must preserve the caller default stream when invoking backend.prefill"
+        );
+        assert_eq!(
+            passed_stream,
+            stream_id(generation_stream),
+            "chat_turn_core must pass generation_stream to backend.prefill"
+        );
+        assert_eq!(
+            eval_caches_observed.lock().unwrap().expect("eval_caches"),
+            before,
+            "chat_turn_core must restore default stream before backend.eval_caches"
+        );
+        assert_eq!(
+            stream_id(Stream::default(generation_stream.device())),
+            before,
+            "chat_turn_core must restore default stream on return"
+        );
+        assert_eq!(
+            *committed_tokens.lock().unwrap(),
+            vec![EOS],
+            "first-token sample on generation_stream must commit the argmax token (not 0)"
+        );
+        assert_eq!(*error_resets.lock().unwrap(), 0);
+
+        // Fault-injection: simulate an already-signaled Metal command failure
+        // that `array::wait()` missed and that surfaces at the checked
+        // generation-stream sync. Must fail closed (Err + ResetScope::Command)
+        // and still restore the default stream.
+        let _guard = crate::array::fail_native_call_at(
+            "chat_turn_core: prefill first-token sync",
+            "[METAL] Command buffer execution failed: injected",
+        );
+        let err = session_start(&mut backend, make_msg(), cfg, &cancel)
+            .expect_err("failed first-token sync must fail closed");
+        assert!(
+            err.to_string().contains("prefill first-token sync"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            *error_resets.lock().unwrap(),
+            1,
+            "failed first-token sync must trigger ResetScope::Command"
+        );
+        assert_eq!(
+            stream_id(Stream::default(generation_stream.device())),
+            before,
+            "chat_turn_core must restore default stream after error"
+        );
     }
 }

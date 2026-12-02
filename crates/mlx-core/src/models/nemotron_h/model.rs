@@ -1348,6 +1348,7 @@ impl ChatBackend for NemotronHInner {
         let token_arr: Vec<u32> = prompt_tokens.to_vec();
         let prompt = MxArray::from_uint32(&token_arr, &[1, prompt_tokens.len() as i64])?;
         let logits = self.chunked_prefill(&prompt, stream)?;
+        let _stream_ctx = StreamContext::new(stream);
         fwd::slice_last_logits_keep_batch(&logits)
     }
 

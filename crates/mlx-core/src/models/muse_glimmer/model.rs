@@ -1388,7 +1388,9 @@ impl ChatBackend for MuseGlimmerInner {
     fn prefill(&mut self, prompt_tokens: &[u32], stream: Stream) -> Result<MxArray> {
         let tokens: Vec<i32> = prompt_tokens.iter().map(|&id| id as i32).collect();
         let prompt = MxArray::from_int32(&tokens, &[1, tokens.len() as i64])?;
-        self.chunked_prefill(&prompt, stream)?.squeeze(Some(&[1]))
+        let logits = self.chunked_prefill(&prompt, stream)?;
+        let _stream_ctx = crate::stream::StreamContext::new(stream);
+        logits.squeeze(Some(&[1]))
     }
 
     type Decode<'a>
