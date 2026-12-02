@@ -859,8 +859,7 @@ pub struct ColdRestoreBatchJob {
     decoded_successes: usize,
     uploaded: Option<UploadedRestore>,
     stats: ColdRestoreJobStats,
-    #[cfg(test)]
-    #[cfg_attr(not(unix), allow(dead_code))]
+    #[cfg(all(test, target_os = "macos"))]
     reader_sent: Arc<AtomicUsize>,
     #[cfg(any(test, feature = "test-hooks"))]
     reader_finished: Arc<AtomicBool>,
@@ -1036,8 +1035,7 @@ impl ColdRestoreBatchJob {
     }
 
     /// Chunks the reader has handed over so far.
-    #[cfg(test)]
-    #[cfg_attr(not(unix), allow(dead_code))]
+    #[cfg(all(test, target_os = "macos"))]
     fn reader_sent(&self) -> usize {
         self.reader_sent.load(Ordering::Acquire)
     }
@@ -1441,7 +1439,7 @@ fn mtime_nanos_of(stat: &rustix::fs::Stat) -> u128 {
     if stat.st_mtime < 0 {
         return 0;
     }
-    (stat.st_mtime as u128) * 1_000_000_000 + (stat.st_mtime_nsec.max(0) as u128)
+    (stat.st_mtime as u128) * 1_000_000_000 + (i128::from(stat.st_mtime_nsec).max(0) as u128)
 }
 
 #[cfg(not(unix))]
@@ -3673,9 +3671,9 @@ impl ColdCacheManager {
         let started = Instant::now();
         let cancelled = Arc::new(AtomicBool::new(false));
         let worker_cancelled = Arc::clone(&cancelled);
-        #[cfg(test)]
+        #[cfg(all(test, target_os = "macos"))]
         let reader_sent = Arc::new(AtomicUsize::new(0));
-        #[cfg(test)]
+        #[cfg(all(test, target_os = "macos"))]
         let worker_sent = Arc::clone(&reader_sent);
         #[cfg(any(test, feature = "test-hooks"))]
         let reader_finished = Arc::new(AtomicBool::new(false));
@@ -3711,7 +3709,7 @@ impl ColdCacheManager {
                         {
                             return;
                         }
-                        #[cfg(test)]
+                        #[cfg(all(test, target_os = "macos"))]
                         worker_sent.fetch_add(1, Ordering::AcqRel);
                         bytes = 0;
                     }
@@ -3727,7 +3725,7 @@ impl ColdCacheManager {
                             decoded_successes: 0,
                             read,
                         });
-                        #[cfg(test)]
+                        #[cfg(all(test, target_os = "macos"))]
                         worker_sent.fetch_add(1, Ordering::AcqRel);
                         #[cfg(any(test, feature = "test-hooks"))]
                         worker_finished.store(true, Ordering::Release);
@@ -3745,7 +3743,7 @@ impl ColdCacheManager {
             decoded_successes: 0,
             uploaded: None,
             stats: ColdRestoreJobStats::default(),
-            #[cfg(test)]
+            #[cfg(all(test, target_os = "macos"))]
             reader_sent,
             #[cfg(any(test, feature = "test-hooks"))]
             reader_finished,

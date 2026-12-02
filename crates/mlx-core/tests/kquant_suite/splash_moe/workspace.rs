@@ -36,7 +36,9 @@ impl Owned {
         let mut h = self.0;
         let mut error = [0i8; 1024];
         assert!(
-            unsafe { mlx_sys::mlx_eval_with_error(&mut h, 1, error.as_mut_ptr(), error.len()) },
+            unsafe {
+                mlx_sys::mlx_eval_with_error(&mut h, 1, error.as_mut_ptr().cast(), error.len())
+            },
             "{error:?}"
         );
         let len = unsafe { mlx_sys::mlx_array_size(h) };

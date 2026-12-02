@@ -35,7 +35,9 @@ export default defineConfig({
     target: 'chrome140',
     cssTarget: 'chrome140',
     // markstream loads its language icons and optional peers with `import()`; the SPA ships as one chunk.
-    rollupOptions: { output: { inlineDynamicImports: true } },
+    // Match the 4 MB bundle ceiling in `__test__/pack.test.ts` (`JS_CAP_BYTES`).
+    chunkSizeWarningLimit: 4000,
+    rolldownOptions: { output: { codeSplitting: false } },
   },
   // The code highlighter's worker, with its grammars, is one file too (the build options above do not reach it).
   worker: { format: 'es', plugins: () => [licenses.worker], rolldownOptions: { output: { codeSplitting: false } } },

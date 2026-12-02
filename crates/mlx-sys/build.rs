@@ -2297,6 +2297,12 @@ fn main() -> io::Result<()> {
     if is_macos {
         bridge.compiler("clang++");
     }
+    // GCC on aarch64 emits C++17 ABI-change notes (-Wpsabi) for
+    // `std::pair<float, float>` in MLX's `primitives.h`; `-w` does not
+    // silence notes, so mirror MLX's own CMake `-Wno-psabi` for GNU.
+    if bridge.get_compiler().is_like_gnu() {
+        bridge.flag("-Wno-psabi");
+    }
 
     if include_generated.exists() {
         bridge.include(&include_generated);

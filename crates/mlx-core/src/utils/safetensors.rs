@@ -1114,7 +1114,7 @@ pub fn load_safetensors_lazy<P: AsRef<std::path::Path>>(
     ) {
         unsafe {
             let ctx = &mut *(ctx as *mut LoadCtx);
-            let name_bytes = std::slice::from_raw_parts(name as *const u8, name_len);
+            let name_bytes = std::slice::from_raw_parts(name.cast::<u8>(), name_len);
             let name = String::from_utf8_lossy(name_bytes).to_string();
             if let Ok(arr) = crate::array::MxArray::from_handle(handle, "lazy_load") {
                 ctx.tensors.insert(name, arr);

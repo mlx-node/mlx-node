@@ -519,7 +519,12 @@ fn route_group_maximum_geometry_and_inverse() {
             let mut error = [0i8; 1024];
             assert!(
                 unsafe {
-                    mlx_sys::mlx_eval_with_error(&mut raw, 1, error.as_mut_ptr(), error.len())
+                    mlx_sys::mlx_eval_with_error(
+                        &mut raw,
+                        1,
+                        error.as_mut_ptr().cast(),
+                        error.len(),
+                    )
                 },
                 "route/group evaluation failed"
             );
@@ -667,7 +672,12 @@ fn routing_matches_native_softmax_partition_with_bf16_ties() {
                 assert!(!raw.is_null());
                 let mut error = [0i8; 1024];
                 assert!(unsafe {
-                    mlx_sys::mlx_eval_with_error(&mut raw, 1, error.as_mut_ptr(), error.len())
+                    mlx_sys::mlx_eval_with_error(
+                        &mut raw,
+                        1,
+                        error.as_mut_ptr().cast(),
+                        error.len(),
+                    )
                 });
                 let mut words = vec![0u32; unsafe { mlx_sys::mlx_array_size(raw) }];
                 assert!(unsafe {
@@ -737,7 +747,9 @@ fn nonfinite_routing_never_escapes_or_repeats_experts() {
     };
     assert!(!raw.is_null());
     let mut error = [0i8; 1024];
-    assert!(unsafe { mlx_sys::mlx_eval_with_error(&mut raw, 1, error.as_mut_ptr(), error.len()) });
+    assert!(unsafe {
+        mlx_sys::mlx_eval_with_error(&mut raw, 1, error.as_mut_ptr().cast(), error.len())
+    });
     let mut words = vec![0u32; unsafe { mlx_sys::mlx_array_size(raw) }];
     assert!(unsafe { mlx_sys::mlx_array_to_uint32(raw, words.as_mut_ptr(), words.len()) });
     unsafe { mlx_sys::mlx_array_delete(raw) };
@@ -1144,7 +1156,12 @@ fn grouped_actual_layer_stage_comparison() {
                     assert!(!raw.is_null());
                     let mut error = [0i8; 1024];
                     assert!(unsafe {
-                        mlx_sys::mlx_eval_with_error(&mut raw, 1, error.as_mut_ptr(), error.len())
+                        mlx_sys::mlx_eval_with_error(
+                            &mut raw,
+                            1,
+                            error.as_mut_ptr().cast(),
+                            error.len(),
+                        )
                     });
                     assert_eq!(unsafe { mlx_sys::mlx_array_size(raw) }, 1);
                     let mut value = 0u32;
@@ -1177,7 +1194,7 @@ fn grouped_actual_layer_stage_comparison() {
                         mlx_sys::mlx_eval_with_error(
                             roots.as_mut_ptr(),
                             roots.len(),
-                            error.as_mut_ptr(),
+                            error.as_mut_ptr().cast(),
                             error.len(),
                         )
                     };
@@ -1278,7 +1295,7 @@ fn grouped_actual_layer_stage_comparison() {
             mlx_sys::mlx_eval_with_error(
                 &mut route_raw,
                 1,
-                route_error.as_mut_ptr(),
+                route_error.as_mut_ptr().cast(),
                 route_error.len(),
             )
         });
@@ -1316,7 +1333,7 @@ fn grouped_actual_layer_stage_comparison() {
                 mlx_sys::mlx_eval_with_error(
                     &mut unnormalized,
                     1,
-                    route_error.as_mut_ptr(),
+                    route_error.as_mut_ptr().cast(),
                     route_error.len(),
                 )
             });
