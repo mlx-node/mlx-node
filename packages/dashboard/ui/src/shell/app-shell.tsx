@@ -47,6 +47,7 @@ import { NAV_ROUTES } from './routes';
 import { ScrollRootContext, useScrollMemory } from './scroll-root';
 import { Sidebar } from './sidebar';
 import { TitleBar } from './title-bar';
+import { usePreload } from './use-preload';
 import { useShellStatus } from './use-shell-status';
 
 export const SIDEBAR_STORAGE_KEY = 'mlx-node:sidebar:v1';
@@ -263,6 +264,7 @@ function PageFrame({ pathname, onSwap }: { pathname: string; onSwap: () => void 
 /** The frame around every page but `/welcome`: title bar, sidebar, the one scroll root, the palette. */
 export function AppShell(): ReactElement {
   const location = useLocation();
+  usePreload();
   const pathnameRef = useRef(location.pathname);
   pathnameRef.current = location.pathname;
   const navigationType = useNavigationType();

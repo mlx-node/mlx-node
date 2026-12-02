@@ -53,7 +53,7 @@ import {
 import type { PdfFacts } from './agent/permissions.js';
 import { ALLOW_ONCE_OPTION_ID, chatPrompt, REJECT_ONCE_OPTION_ID } from './agent/profiles.js';
 import { tempRoots, type AllowedRoot } from './agent/roots.js';
-import { UNLOAD_MAX_MS, unloadModels } from './agent/select-model.js';
+import { MODEL_SELECT_MAX_MS, selectModel, UNLOAD_MAX_MS, unloadModels } from './agent/select-model.js';
 import { visibleText } from './agent/visible-text.js';
 import { assertSendFolders, checkAttachFolder } from './attach-folder.js';
 import {
@@ -506,6 +506,8 @@ export class ChatService {
   private readonly levels = new Map<string, ModelThinking | null>();
   /** The last unload: a heartbeat of that engine written before `at` still names the models it dropped. */
   private unloaded: { pid: number; names: ReadonlySet<string>; at: number } | null = null;
+  /** The engine (by pid) whose preload was sent: one preload per engine, so an idle release stays released. */
+  private preloadedPid: number | null = null;
   private closed = false;
   /** Work conversations not in Ask, with their mode. Memory only: never read from any file. */
   private readonly permissionModes = new Map<string, 'auto' | 'bypass'>();
@@ -2873,17 +2875,39 @@ export class ChatService {
     const endpoint = await this.endpoint();
     if (endpoint === null) throw chatRouteError('inference-stopped');
     const loading = await this.engineLoading(endpoint.pid);
-    const turns = (['chat', 'work'] as const).reduce((n, mode) => {
-      const state = this.hosts[mode].modeState();
-      return n + state.turnsInFlight + state.background;
-    }, 0);
-    if (loading.length > 0 || turns > 0) throw chatRouteError('engine-busy');
+    if (loading.length > 0 || this.liveWork() > 0) throw chatRouteError('engine-busy');
     const answer = await unloadModels(endpoint, { maxMs: this.opts.unloadMaxMs ?? UNLOAD_MAX_MS });
     if (answer === 'busy') throw chatRouteError('engine-busy');
     if (typeof answer === 'string') throw chatRouteError('inference-failed');
     this.unloaded = { pid: endpoint.pid, names: new Set(answer.unloaded), at: this.now() };
     this.scheduleState();
     return answer;
+  }
+
+  /** Turns in flight and background engine work, over both modes. */
+  private liveWork(): number {
+    return (['chat', 'work'] as const).reduce((n, mode) => {
+      const state = this.hosts[mode].modeState();
+      return n + state.turnsInFlight + state.background;
+    }, 0);
+  }
+
+  /**
+   * Loads `modelId` (and runs its load-time kernel warm-up) before the first turn needs it: the select call a turn
+   * sends, so a turn that arrives meanwhile waits on the same load. Once per engine, and only while the engine holds
+   * no chat model, loads none and runs no turn.
+   */
+  async preload(modelId: string): Promise<{ started: boolean }> {
+    this.assertOpen();
+    const endpoint = await this.endpoint();
+    if (endpoint === null || this.preloadedPid === endpoint.pid) return { started: false };
+    const state = await this.state();
+    if (state.resident.length > 0 || state.loading.length > 0 || this.liveWork() > 0) return { started: false };
+    if (!state.models.some((model) => model.id === modelId)) return { started: false };
+    this.preloadedPid = endpoint.pid;
+    void selectModel(endpoint, modelId, { maxMs: MODEL_SELECT_MAX_MS }).finally(() => this.scheduleState());
+    this.scheduleState();
+    return { started: true };
   }
 
   async agentAction(input: AgentActionInput): Promise<ChatHostState> {

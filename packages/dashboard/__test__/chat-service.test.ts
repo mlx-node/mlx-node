@@ -987,6 +987,30 @@ describe('Chat service — engine facts and unload', () => {
     }
   });
 
+  it('preload: one select per engine, only while the engine holds, loads and runs nothing', async () => {
+    let snapshot = liveWith([], ['qwen3.5-4b']);
+    const fake = fakeService('chat-basic', {
+      mutate: scripted,
+      live: { subscribe: () => () => {}, readNow: async () => snapshot },
+    });
+    try {
+      const engine = await fake.engine();
+      const selects = (): number => engine.requests.filter((r) => r.path === '/v1/messages/count_tokens').length;
+      expect(await fake.service.preload('qwen3.5-4b')).toEqual({ started: false });
+      snapshot = liveWith([load('qwen3.5-4b', 1)], []);
+      expect(await fake.service.preload('qwen3.5-4b')).toEqual({ started: false });
+      snapshot = liveWith([], []);
+      expect(await fake.service.preload('no-such-model')).toEqual({ started: false });
+      expect(selects()).toBe(0);
+      expect(await fake.service.preload('qwen3.5-4b')).toEqual({ started: true });
+      await until(() => selects() === 1, 5_000);
+      expect(await fake.service.preload('qwen3.5-4b')).toEqual({ started: false });
+      expect(selects()).toBe(1);
+    } finally {
+      await fake.close();
+    }
+  });
+
   it('after an unload, a heartbeat written before it does not list the unloaded model; a later one does', async () => {
     const before = Date.now() - 1_000;
     let snapshot = liveWith([], ['qwen3.5-4b'], before);
@@ -2614,6 +2638,7 @@ describe('Chat service — a Work workflow run', () => {
               conversationId: id,
               mode: 'work',
               busy: false,
+              promptedAt: null,
               waiting: false,
               asks: 0,
               background: true,
@@ -2743,6 +2768,7 @@ describe('Chat service — background work (H-a)', () => {
               conversationId: id,
               mode: 'work',
               busy: false,
+              promptedAt: null,
               waiting: false,
               asks: 0,
               background: false,

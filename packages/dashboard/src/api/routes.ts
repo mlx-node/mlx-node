@@ -37,6 +37,7 @@ import {
   handleChatDelete,
   handleChatDraftPermissionMode,
   handleChatEngineUnload,
+  handleChatEnginePreload,
   handleChatInteraction,
   handleChatNeverRemove,
   handleChatNeverRules,
@@ -266,6 +267,7 @@ export const ROUTES: Route[] = [
   mainRoute('DELETE', '/api/chat/conversations/:id', handleChatDelete),
   mainRoute('POST', '/api/chat/agent', handleChatAgent),
   mainRoute('POST', '/api/chat/engine/unload', handleChatEngineUnload),
+  mainRoute('POST', '/api/chat/engine/preload', handleChatEnginePreload),
   // Provider routes call the Keychain and the provider APIs and hold the provider lock, with the Chat service.
   mainRoute('GET', '/api/providers', handleProvidersList),
   mainRoute('PUT', '/api/providers/selection', handleProviderSelection),

@@ -286,6 +286,7 @@ describe('dashboard runtime — route ownership', () => {
       'DELETE /api/chat/conversations/:id',
       'POST /api/chat/agent',
       'POST /api/chat/engine/unload',
+      'POST /api/chat/engine/preload',
       'GET /api/providers',
       'PUT /api/providers/selection',
       'PUT /api/providers/:id/key',
