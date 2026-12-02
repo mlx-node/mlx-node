@@ -164,6 +164,8 @@ runtime = createDashboardRuntime({
   // One budget per sequential worker phase. The process/broker/app caps are
   // derived from this in `shutdown-timings.ts`.
   shutdownTimeoutMs: CONTROL_PANEL_WORKER_SHUTDOWN_STEP_MS,
+  // The Engine page's Start / Stop; MAIN's broker checks the message and drives the supervisor.
+  engineControl: (action) => post({ type: 'mlx-engine', action }),
   // A worker restart is told to MAIN; it never ends this process or a turn.
   onLifecycle: (event) => onRuntimeLifecycle(event, post, () => runtime?.busyConversations().length ?? 0, logError),
 });

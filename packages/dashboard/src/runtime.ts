@@ -27,7 +27,7 @@ import { agentConfigDir } from '@mlx-node/agent/paths';
 import { readDesktopEndpoint } from '@mlx-node/server/host/desktop-endpoint';
 
 import type { SessionDetailResponse } from './agent-sessions/types.js';
-import type { IngestSummary, MainApiContext } from './api/context.js';
+import type { EngineAction, IngestSummary, MainApiContext } from './api/context.js';
 import { dispatchMain, isApiPath, routePatternFor, splitSegments } from './api/dispatch.js';
 import { failure, toFailure, type ApiResponse } from './api/errors.js';
 import type { ContextCallsResponse } from './api/handlers/context-calls.js';
@@ -171,6 +171,8 @@ export interface DashboardRuntimeOptions {
   probeHostGpu?: () => Promise<CatalogGpuInfo | undefined>;
   /** Tests: how the GitHub routes run `gh`, fetch, read `hosts.yml`, and their clock. Default: the real `gh` with Work's env and `PATH`, Node's `fetch`. */
   github?: Partial<GithubDeps>;
+  /** The desktop app's engine Start / Stop. Without it `POST /api/engine/*` answers 503 and the Engine page shows no button. */
+  engineControl?: (action: EngineAction) => void;
 }
 
 /** One API call, addressed the way `fetch` would address it. */
@@ -459,6 +461,7 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
     systemone,
     github,
     hostGpu,
+    engineControl: opts.engineControl,
   };
 
   // The boot ingest runs inside the worker; only the periodic rescan is driven

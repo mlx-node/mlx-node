@@ -60,8 +60,8 @@ export function footerLine(status: ShellStatus): FooterLine {
         tone: 'neutral',
         pulse: false,
         working: false,
-        line1: 'Inference stopped',
-        line2: 'Start it from the menu bar',
+        line1: 'Engine stopped',
+        line2: null,
       };
     case undefined:
       return { tone: 'neutral', pulse: false, working: false, line1: 'Control Panel ready', line2: null };

@@ -2,7 +2,8 @@
 
 Browse local models, `mlx agent` sessions, inference metrics, and the
 paged-attention cold cache. It ships inside `@mlx-node/dashboard` and is the Control Panel
-window of **Portato**, the desktop app — open it from the tray.
+window of **Portato**, the desktop app — open it from the tray. The tray shows the engine state; the Engine page
+is the one place that starts and stops the engine (the tray and the app menu have no Start, Stop or Restart).
 
 **There is no `mlx dashboard` command and no HTTP server.** Both were removed once
 the app replaced them: the SPA is served from a custom `app://` scheme and speaks to
@@ -219,6 +220,9 @@ page call, no reply                   MAIN broker (dk/main/broker.ts)           
 worker call 60 s + 4 s with no
   reply or withdrawal ack, or the
   worker dies -> the WORKER restarts  ◀── {type:'mlx-worker', reason, route, …}      process, agents, turns stay
+Engine page Start / Stop             ◀── {type:'mlx-engine', action}                POST /api/engine/start|stop
+  -> supervisor.start() / stop()       exactly these two keys, action start | stop;
+                                       anything else is logged and dropped
 ```
 
 No page message can stop or restart the Control Panel: the page, the preload and MAIN have no such channel. A page call
@@ -347,6 +351,18 @@ shows each requested row with "—", so answers of an earlier input never sit un
 when the line is not in view. Nothing in the card reacts before `--duration-hold`, so a run that fails at once
 changes nothing on a repeat. The Highlights tab marks character ranges in the request text only: a run with only an
 image or PDF has no text to mark, and the tab says so and shows the image.
+
+The Engine header has the app engine's Start / Stop button, the only one in the app (`pages/engine/engine-control.tsx`).
+It shows only when `GET /api/host` says `engineControl: true` (the runtime runs inside the desktop app) and the
+supervisor file is there; while the page shows a terminal `mlx serve` / `mlx launch` process and the app engine runs
+too, it is hidden. Running, restarting or not trustworthy: **Stop engine** (secondary). Stopped or failed: **Start
+engine** (primary). The click calls `POST /api/engine/start|stop`; the control panel posts `{type: 'mlx-engine',
+action}` to MAIN, whose broker checks it and calls the same `supervisor.start()` / `stop()` the tray used to. The new
+state comes back through `supervisor.json`. The supervisor has no stopping state, so the button reads "Stopping…" and
+the badge "Stopping" from the click until the state reads stopped or failed; "Starting…" holds from the click until a
+new generation starts, then while the state is `starting`. With answers running on the app engine (the sum of its
+models' `inFlight`), Stop first asks "Stop the engine?" ("{n} answers are running. They stop now, and the model leaves
+memory.").
 
 The Engine alerts for `restarting` and `failed` add "Reason: …" when the last start failed with a reason: the
 message of the sidecar's `[mlx] inference host failed to start:` line, as `failureReason` of `supervisor.json`. MAIN
@@ -624,9 +640,9 @@ sentence. The setup wizard asks for the build instead
 
 An entry with `minMemoryGb` is offered on Models and on Onboarding only once the host reading is in and the Mac's
 physical RAM reaches it (`offeredOnHost`); Qwen3.8-Flash-Next and Hy4-flash need 96 GiB, which a 96 GB Mac reports.
-The reading is `GET /api/host` (`{ totalMemBytes, diskFreeBytes }`, `useHost`), a transport-thread route, so it never
-waits behind the worker's walk of the model folders that `/api/models` does; the Models page asks for `/catalog`
-before `/models` for the same reason. Until `/api/host` settles, the Recommended and System One sections keep their
+The reading is `GET /api/host` (`{ totalMemBytes, diskFreeBytes, engineControl }`, `useHost`), a transport-thread
+route, so it never waits behind the worker's walk of the model folders that `/api/models` does; the Models page asks
+for `/catalog` before `/models` for the same reason. Until `/api/host` settles, the Recommended and System One sections keep their
 loading shape and show no count, so "N of M installed" is never counted over a list that is still filtered. When it
 fails, the entries with a floor stay hidden. Onboarding and the System One drawer read the same request. The System
 One drawer and its empty card show one placeholder per System One entry once `/api/catalog` has answered, and two
@@ -3885,7 +3901,7 @@ Common params of the metrics routes, parsed by hand: `from`, `to` (epoch ms), `m
 | Route                                 | Method       | Thread    | Purpose                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
 | ------------------------------------- | ------------ | --------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `/api/models`                         | GET          | worker    | Local models: name, path, family, quant, size, ctx window, `servedIds`, `companions`, `warnings`, `dir` (no host reading: see `/api/host`)                                                                                                                                                                                                                                                                                                                      |
-| `/api/host`                           | GET          | transport | `{ totalMemBytes, diskFreeBytes }`: this Mac's memory and the free space of the models disk (`null` when the folder cannot be read); never waits for the worker                                                                                                                                                                                                                                                                                                 |
+| `/api/host`                           | GET          | transport | `{ totalMemBytes, diskFreeBytes, engineControl }`: this Mac's memory and the free space of the models disk (`null` when the folder cannot be read); `engineControl` is true inside the desktop app; never waits for the worker                                                                                                                                                                                                                                  |
 | `/api/models/:name`                   | DELETE       | worker    | Delete a model dir (path-checked)                                                                                                                                                                                                                                                                                                                                                                                                                               |
 | `/api/catalog`                        | GET          | worker    | Recommended catalog: entries with `builds[]`, each with its folder (`slug`) and state (`installed`, `present`, `heldBy`, `blocker` with `locked`, `listed`: Local models lists the folder), and the `draft` companion                                                                                                                                                                                                                                           |
 | `/api/catalog/updates`                | GET          | transport | Upstream sha per catalog repo; the page joins it against `/api/catalog`                                                                                                                                                                                                                                                                                                                                                                                         |
@@ -3905,6 +3921,8 @@ Common params of the metrics routes, parsed by hand: `from`, `to` (epoch ms), `m
 | `/api/metrics/context-calls`          | GET          | worker    | `model`, `from`, `to` (a window of at most 7 days) → `{calls: [{traceId, ts, promptTokens, outputTokens, reasoningTokens, promptParts, toolCount, clientSession, clientCall, clientTurn}]}`: the model's ok calls, oldest first, at most 2,000; numbers and ids only; 400 on a bad model or window (Context panel's trace count)                                                                                                                                |
 | `/api/runtime/series`                 | GET          | worker    | `from`, `to`, `bucketMs` (5 s … 1 h) → points (per bucket: samples, memory, in flight, `busyMs`, turn and token deltas, `phaseMs: { loading, waiting, prepare, prefill, decode, running }`, `rateOutTokens`, `rateOutMs`, `ratePrefillTokens`, `ratePrefillMs`; the work fields are sums, 0 for samples that predate them), scheduler deltas, processes, loads                                                                                                  |
 | `/api/runtime/live`                   | GET          | transport | `RuntimeLive` snapshot: status, supervisor, processes                                                                                                                                                                                                                                                                                                                                                                                                           |
+| `/api/engine/start`                   | POST         | transport | No body (400) → `{requested: 'start'}` once the request is handed to the desktop app's MAIN; 503 `no-engine-control` outside the desktop app. The state comes back on the live channel                                                                                                                                                                                                                                                                          |
+| `/api/engine/stop`                    | POST         | transport | The same, `{requested: 'stop'}`                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 | `/api/cache`                          | GET / DELETE | worker    | Cold-tier scan and daily trend over the last 30 local days (`trend[].t`, local day start) / clear all or evict older-than-N-days                                                                                                                                                                                                                                                                                                                                |
 | `/api/cache/prefix`                   | GET          | worker    | Model caches per folder: `roots[]` (`namespaces`, `volume`, `readError`, `engines` with their limit), `counting`, `canLock`                                                                                                                                                                                                                                                                                                                                     |
 | `/api/cache/prefix/:namespace`        | DELETE       | worker    | Body `{root, openedMs}` → one step `{removed, freedBytes, done, left, directoryRemoved}`; repeat until `done`. 400, 403, 404, 409 `held`/`changed`/`moved`/`no-lock-check`                                                                                                                                                                                                                                                                                      |

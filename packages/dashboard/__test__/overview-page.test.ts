@@ -227,7 +227,7 @@ describe('Overview engine panel', () => {
       }),
       (text) => text.includes('Inference is not running.'),
     );
-    expect(page.text()).toContain('Start it from the menu bar, or run mlx serve in a terminal.');
+    expect(page.text()).toContain('Start it on the Engine page.');
     expect(page.text()).toContain('Last exit: crash at');
   });
 

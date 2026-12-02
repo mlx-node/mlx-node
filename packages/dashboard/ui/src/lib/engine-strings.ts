@@ -66,6 +66,18 @@ export const ENGINE = {
     expertsAll: 'Experts: {total} of {total} in memory',
     expertsStreaming: 'Experts: streaming from SSD',
   },
+  control: {
+    start: 'Start engine',
+    stop: 'Stop engine',
+    starting: 'Starting…',
+    stopping: 'Stopping…',
+    confirmTitle: 'Stop the engine?',
+    confirmBody: '{n} answers are running. They stop now, and the model leaves memory.',
+    confirmBodyOne: '1 answer is running. It stops now, and the model leaves memory.',
+    cancel: 'Cancel',
+    startFailed: 'Could not start the engine',
+    stopFailed: 'Could not stop the engine',
+  },
   memory: {
     pools: 'Block pool capacity',
     poolsHint: 'limit of {n} paged models',

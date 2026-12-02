@@ -39,9 +39,6 @@ export interface TrayPresentation {
   statusLabel: string;
   /** Second disabled row: the URL, the crash reason, or the swallowed native error. */
   detail: string | null;
-  canStart: boolean;
-  canStop: boolean;
-  canRestart: boolean;
   /**
    * Whether there is a live endpoint to hand another client.
    *
@@ -57,16 +54,6 @@ export interface TrayPresentation {
    * inference is not running.
    */
   canOpenControlPanel: boolean;
-}
-
-/**
- * `starting`, `running`, `restarting` and `lying` all mean "there is a child, or
- * there is about to be one". `restarting` is included on purpose: the child is
- * already dead and the supervisor is sitting in its backoff, and Stop is what
- * cancels that — without it the only way out of a crash loop is Quit.
- */
-function isLive(state: SupervisorSnapshot['state']): boolean {
-  return state === 'starting' || state === 'running' || state === 'restarting' || state === 'lying';
 }
 
 /**
@@ -92,9 +79,6 @@ export function presentTray(snapshot: SupervisorSnapshot): TrayPresentation {
     title,
     statusLabel,
     detail,
-    canStart: !isLive(snapshot.state),
-    canStop: isLive(snapshot.state),
-    canRestart: isLive(snapshot.state),
     canOpenControlPanel: true,
     canCopyConnect: snapshot.state === 'running' && snapshot.url !== null,
     tooltip: detail === null ? `${APP_NAME} — ${statusLabel}` : `${APP_NAME} — ${statusLabel}\n${detail}`,

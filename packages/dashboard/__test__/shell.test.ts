@@ -2055,7 +2055,7 @@ describe('status footer', () => {
     ['unresponsive', 'Inference not responding', null, false],
     ['failed', 'Inference failed', 'Open Engine for details', false],
     ['untrusted', 'Output not trustworthy', 'Open Engine for details', false],
-    ['stopped', 'Inference stopped', 'Start it from the menu bar', false],
+    ['stopped', 'Engine stopped', null, false],
     [undefined, 'Control Panel ready', null, false],
   ])('%s reads "%s"', (engine, line1, line2, working) => {
     const line = footerLine({ ...base, engine });

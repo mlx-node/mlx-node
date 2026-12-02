@@ -74,6 +74,8 @@ interface Harness {
   /** Ledger rows, in order, with the row ids the broker got back. */
   rows: Array<LedgerRow & { id: string }>;
   clock: { now: number };
+  /** Engine actions the broker handed to MAIN, in order. */
+  engines: string[];
 }
 
 function harness(
@@ -85,6 +87,7 @@ function harness(
   const timers: { fn: () => void; ms: number; cancelled: boolean }[] = [];
   const rows: Array<LedgerRow & { id: string }> = [];
   const order: string[] = [];
+  const engines: string[] = [];
   const clock = { now: 1_000 };
   let nextPort = 0;
 
@@ -110,6 +113,7 @@ function harness(
     clock,
     rows,
     order,
+    engines,
     fire(): void {
       for (const timer of timers.splice(0)) {
         if (!timer.cancelled) timer.fn();
@@ -166,6 +170,7 @@ function harness(
       },
       isRendererAlive: (target) => target.alive,
       report: (event) => events.push(event),
+      engine: (action) => engines.push(action),
       record(row: LedgerRow): string | null {
         order.push(`row:${row.k}${'what' in row ? `:${row.what}` : ''}`);
         if (options.record !== undefined) return options.record(row);
@@ -875,5 +880,46 @@ describe('from the record to the next panel', () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe('the engine message', () => {
+  it('hands start and stop from the live child to MAIN, in order', () => {
+    const h = harness();
+    createControlPanelBroker(h.deps).attach(renderer());
+    h.spawns[0].say({ type: 'mlx-engine', action: 'start' });
+    h.spawns[0].say({ type: 'mlx-engine', action: 'stop' });
+    expect(h.engines).toEqual(['start', 'stop']);
+    expect(h.events.filter((e) => e.type === 'engine-message-ignored')).toEqual([]);
+  });
+
+  it.each<[string, unknown, string]>([
+    ['an unknown action', { type: 'mlx-engine', action: 'restart' }, 'restart'],
+    ['no action', { type: 'mlx-engine' }, 'none'],
+    ['an action that is not text', { type: 'mlx-engine', action: 1 }, 'number'],
+    ['a key too many', { type: 'mlx-engine', action: 'stop', force: true }, 'stop'],
+    ['a long action, clipped', { type: 'mlx-engine', action: 'x'.repeat(100) }, 'x'.repeat(40)],
+  ])('drops and reports %s', (_name, message, action) => {
+    const h = harness();
+    createControlPanelBroker(h.deps).attach(renderer());
+    h.spawns[0].say(message);
+    expect(h.engines).toEqual([]);
+    expect(h.events.filter((e) => e.type === 'engine-message-ignored')).toEqual([
+      { type: 'engine-message-ignored', action },
+    ]);
+  });
+
+  it('counts an engine message as life, and drops one from a child that is gone', () => {
+    const { h } = spoken(0, {});
+    ticks(h, 5);
+    h.spawns[0].say({ type: 'mlx-engine', action: 'stop' });
+    ticks(h, 5);
+    expect(h.spawns[0].killed).toBe(0);
+    expect(h.engines).toEqual(['stop']);
+
+    const old = h.spawns[0];
+    old.exit(1);
+    old.say({ type: 'mlx-engine', action: 'start' });
+    expect(h.engines).toEqual(['stop']);
   });
 });

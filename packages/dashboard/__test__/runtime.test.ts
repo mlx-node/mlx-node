@@ -245,6 +245,8 @@ describe('dashboard runtime — route ownership', () => {
       'DELETE /api/downloads/:id',
       'GET /api/downloads/:id/events',
       'GET /api/runtime/live',
+      'POST /api/engine/start',
+      'POST /api/engine/stop',
       'GET /api/chat/state',
       'POST /api/chat/conversations',
       'POST /api/chat/conversations/:id/prompt',
