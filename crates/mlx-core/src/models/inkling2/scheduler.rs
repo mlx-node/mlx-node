@@ -1594,20 +1594,23 @@ impl Inkling2Inner {
             .map_err(|_| Error::from_reason("Inkling2 prefix depth overflows u32"))?;
         let total_budget = u32::try_from(tokens.len())
             .map_err(|_| Error::from_reason("Inkling2 prompt length overflows u32"))?;
-        // A disk-only anchor (`entry.ram().is_none()`) requires `load_anchor` -> `decode_from` to
-        // transiently allocate host RAM (~85 MiB for SWA + ShortConv + DraftWindow). Under
-        // `Pressure::Critical`, skip that transient SSD decode immediately and fall back cleanly
-        // to cold with zero host allocation. Under `Pressure::Normal` or `Pressure::Warning`,
-        // proceed as before (the transient anchor drops when this function returns).
+        // A disk-only anchor (`entry.ram().is_none()`) requires `load_anchor_with_guard` ->
+        // `decode_from` to transiently allocate host RAM (~85 MiB for SWA + ShortConv +
+        // DraftWindow). Under `Pressure::Critical`, skip that transient SSD decode immediately and
+        // also re-check fresh Governor pressure inside `load_anchor_with_guard` (after staging wait
+        // AND immediately before `decode_from`) so pressure escalation during staging wait or SSD
+        // I/O still falls back cleanly to cold with zero decode allocation. Under `Pressure::Normal`
+        // or `Pressure::Warning`, proceed as before (the transient anchor drops when this function
+        // returns).
+        let gov = self.memory_governor();
         let needs_ssd_decode = self
             .paged
             .as_ref()
             .and_then(|rt| rt.state_store.store.get(hit.id))
             .is_some_and(|entry| entry.ram().is_none());
         if needs_ssd_decode
-            && self.memory_registration.as_ref().is_some_and(|reg| {
-                reg.governor().snapshot().pressure
-                    == crate::engine::governor::host::Pressure::Critical
+            && gov.is_some_and(|g| {
+                g.snapshot().pressure == crate::engine::governor::host::Pressure::Critical
             })
         {
             return Ok(None);
@@ -1617,7 +1620,12 @@ impl Inkling2Inner {
                 .paged
                 .as_mut()
                 .ok_or_else(|| Error::from_reason("Inkling2 paged runtime missing"))?;
-            rt.state_store.load_anchor(&rt.coordinator, hit.id)
+            rt.state_store
+                .load_anchor_with_guard(&rt.coordinator, hit.id, || {
+                    gov.is_some_and(|g| {
+                        g.snapshot().pressure == crate::engine::governor::host::Pressure::Critical
+                    })
+                })
         };
         self.flush_state_disk_direct_failures();
         let Some((anchor, _from_ssd)) = anchor else {
@@ -23134,6 +23142,280 @@ pub(crate) mod tests {
             Some(128),
             "disk-only anchor under Warning must decode and restore full prefix"
         );
+        assert_eq!(
+            inner
+                .paged
+                .as_ref()
+                .unwrap()
+                .state_store
+                .disk_counters()
+                .ssd_hits,
+            1
+        );
+
+        let _ = inner.close_state_disk(Instant::now() + Duration::from_secs(5));
+        let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    /// Codex Round 7 Finding 1 regression:
+    /// When `install_state_hit_sync` enters under `Pressure::Warning` while the reusable staging
+    /// buffer is occupied by an in-flight write, and Governor pressure escalates to
+    /// `Pressure::Critical` before staging frees (or immediately before `decode_from` inside
+    /// `load_anchor_with_guard`), it MUST abort cleanly with `Ok(None)`, `ssd_hits == 0`,
+    /// zero decode allocation, and the staging buffer returned (`staging_free() == true`).
+    #[test]
+    fn install_state_hit_sync_aborts_ssd_decode_when_pressure_escalates_to_critical_during_wait() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
+            return;
+        }
+        use crate::cache_limit::CacheLimitCoordinator;
+        use crate::disk_tier::store::StateClass;
+        use crate::disk_tier::{CacheDisk, DiskTierOptions, PersistentIdentity};
+        use crate::engine::governor::governor::{Governor, ModelRegistration};
+        use crate::engine::governor::host::Pressure;
+        use crate::models::inkling2::kv_cache::{
+            Inkling2KVCacheCoordinator, default_inkling2_kv_format,
+        };
+        use crate::models::inkling2::paged_forward::Inkling2PagedRuntime;
+        use crate::models::inkling2::state_disk::{CaptureOptions, Inkling2StateGeometry};
+        use std::sync::atomic::Ordering;
+
+        let temp_root = std::env::temp_dir().join(format!(
+            "inkling2-r7-f1-critical-escalate-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let cache_dir = temp_root.join("cache");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+
+        let fp = mlx_paged_attn::ColdCacheFingerprint::from_components([
+            b"inkling2-r7-f1-critical-escalate-v1".as_slice(),
+        ]);
+        let make_identity = move || {
+            Some(PersistentIdentity {
+                namespace: fp.to_hex()[..32].to_string(),
+                state: fp,
+                kv: fp,
+            })
+        };
+        let disk_opts = DiskTierOptions {
+            cache_disk: CacheDisk::Bytes(128u64 << 20),
+            persistent: true,
+            cache_dir: Some(cache_dir),
+            temp_root: Some(temp_root.clone()),
+        };
+
+        let hc = Arc::new(CacheLimitCoordinator::new_for_test());
+        let io = PressureGovernorIo::new(Arc::clone(&hc), 16 << 20, Pressure::Normal);
+        let gov: &'static Governor = Box::leak(Box::new(Governor::new(
+            Arc::clone(&io) as Arc<dyn crate::engine::governor::governor::GovernorIo>
+        )));
+        let reg = gov
+            .register_model(ModelRegistration {
+                model_id: 612,
+                hard_budget: 512 << 20,
+                untracked: 0,
+                page_bytes: 1 << 20,
+            })
+            .expect("reg");
+
+        let mut inner = build_synthetic_dflash2_inner_with_window(256, None, 16, 4);
+        let recency = Arc::clone(&inner.cache_recency);
+        let kv = Inkling2KVCacheCoordinator::new_extent_grown_for_test(
+            &inner.config,
+            default_inkling2_kv_format(),
+            32,
+            512,
+            32,
+            8,
+            16,
+            16,
+            4,
+            Arc::clone(&recency),
+        )
+        .expect("coord");
+        let mut rt = Inkling2PagedRuntime::from_coordinator(kv, 32, recency);
+        let geom =
+            Inkling2StateGeometry::from_coordinator(&inner.config, &rt.coordinator).expect("geom");
+        rt.state_store.set_geometry(geom);
+        rt.state_store.attach_host_budget_to(Arc::clone(&hc));
+        inner.paged = Some(rt);
+        inner.memory_registration = Some(reg);
+        assert!(inner.attach_state_disk(&disk_opts, make_identity).is_some());
+
+        let conv = crate::models::inkling2::short_conv::Inkling2ShortConvState::new(
+            inner.config.num_layer_visits(),
+            inner.config.sconv_kernel_size,
+            inner.config.num_key_value_heads * inner.config.head_dim,
+            inner.config.hidden_size,
+            crate::array::DType::BFloat16,
+        )
+        .expect("conv");
+
+        const SALT_SSD: u64 = 61201;
+        const SALT_OTHER: u64 = 61202;
+        let tokens_ssd: Vec<u32> = (8100u32..8228u32).collect();
+        let query_ssd: Vec<u32> = (8100u32..8232u32).collect();
+        let tokens_other: Vec<u32> = (8400u32..8464u32).collect();
+
+        // 1. Seed a disk-only SSD anchor `ssd_id` whose Global KV chain remains hot in GPU RAM.
+        let ssd_id = {
+            let rt = inner.paged.as_mut().unwrap();
+            rt.coordinator.reset_scheduled_request(1).unwrap();
+            rt.coordinator.record_tokens_all(1, &tokens_ssd).unwrap();
+            let id = rt
+                .state_store
+                .capture_boundary(
+                    &mut rt.coordinator,
+                    &conv,
+                    1,
+                    &tokens_ssd,
+                    128,
+                    SALT_SSD,
+                    StateClass::Ordinary,
+                    None,
+                )
+                .unwrap()
+                .expect("ssd_id");
+            assert!(
+                rt.state_store
+                    .flush_to_disk(&rt.coordinator, Instant::now() + Duration::from_secs(10))
+            );
+            rt.state_store.store.drop_ram(id);
+            rt.state_store.sync_marks(&rt.coordinator);
+            rt.state_store.sync_host_budget();
+            assert!(rt.state_store.store.get(id).unwrap().ram().is_none());
+            assert!(rt.state_store.chain_is_hot(&rt.coordinator, id));
+            id
+        };
+
+        // 2. Escalation during staging wait:
+        //    Pause the SSD writer and enqueue an unrelated direct-to-SSD write under `Warning`
+        //    so `staging_free() == false && writing() == true`. Start `install_state_hit_sync`
+        //    under `Pressure::Warning`; once `read_waiters > 0` proves it entered the staging
+        //    wait loop, flip pressure to `Pressure::Critical` and unpause the writer.
+        io.set_pressure(Pressure::Warning);
+        let (pause, read_waiters) = {
+            let rt = inner.paged.as_mut().unwrap();
+            rt.coordinator.reset_scheduled_request(2).unwrap();
+            rt.coordinator.record_tokens_all(2, &tokens_other).unwrap();
+            let disk = rt.state_store.disk.as_ref().unwrap();
+            let pause = disk
+                .tier
+                .manager
+                .pause_writer_for_test()
+                .expect("pause writer");
+            let read_waiters = Arc::clone(&disk.engine.read_waiters);
+            let other_id = rt
+                .state_store
+                .capture_boundary_with_window_and_options(
+                    &mut rt.coordinator,
+                    &conv,
+                    2,
+                    &tokens_other,
+                    64,
+                    SALT_OTHER,
+                    StateClass::Checkpoint,
+                    None,
+                    Some((gov, 612)),
+                    CaptureOptions::default(),
+                )
+                .unwrap()
+                .expect("direct-to-SSD write occupying staging");
+            assert!(rt.state_store.store.get(other_id).unwrap().ram().is_none());
+            let disk = rt.state_store.disk.as_ref().unwrap();
+            assert!(!disk.staging_free(), "staging must be busy");
+            assert!(disk.writing(), "writer must have an in-flight write");
+            (pause, read_waiters)
+        };
+
+        let hit_ssd = inner
+            .paged
+            .as_ref()
+            .unwrap()
+            .state_store
+            .lookup_deepest_restorable(
+                &inner.paged.as_ref().unwrap().coordinator,
+                &query_ssd,
+                SALT_SSD,
+            )
+            .expect("disk-only hit");
+        assert_eq!(hit_ssd.id, ssd_id);
+
+        let io_bg = Arc::clone(&io);
+        let escalator = std::thread::spawn(move || {
+            let dl = Instant::now() + Duration::from_secs(5);
+            while read_waiters.load(Ordering::Acquire) == 0 {
+                assert!(
+                    Instant::now() < dl,
+                    "timed out waiting for load_anchor_with_guard to enter staging wait"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            io_bg.set_pressure(Pressure::Critical);
+            drop(pause);
+        });
+
+        let res_escalated = inner
+            .install_state_hit_sync(10, &query_ssd, &[], SALT_SSD, hit_ssd, false)
+            .expect("install_state_hit_sync with mid-wait escalation");
+        escalator.join().expect("escalator thread");
+
+        assert_eq!(
+            res_escalated, None,
+            "pressure escalating to Critical during staging wait must abort cleanly with Ok(None)"
+        );
+        {
+            let rt = inner.paged.as_ref().unwrap();
+            assert_eq!(
+                rt.state_store.disk_counters().ssd_hits,
+                0,
+                "mid-wait Critical escalation must abort before decode_from (ssd_hits == 0)"
+            );
+            let disk = rt.state_store.disk.as_ref().unwrap();
+            assert!(
+                disk.staging_free(),
+                "staging buffer must be free after mid-wait abort"
+            );
+            assert_eq!(disk.engine.read_waiters(), 0);
+        }
+
+        // 3. Escalation immediately before `decode_from` (e.g. during SSD `read_exact` I/O):
+        //    With staging already free, the 1st guard check (pre-wait) sees `false` and the
+        //    2nd check (inside `read_into_staging` right before `decode_from`) returns `true`.
+        {
+            let rt = inner.paged.as_mut().unwrap();
+            let guard_calls = std::sync::atomic::AtomicUsize::new(0);
+            let res_pre_decode =
+                rt.state_store
+                    .load_anchor_with_guard(&rt.coordinator, ssd_id, || {
+                        guard_calls.fetch_add(1, Ordering::AcqRel) >= 1
+                    });
+            assert!(
+                res_pre_decode.is_none(),
+                "pre-decode guard returning true must abort before decode_from"
+            );
+            assert_eq!(
+                guard_calls.load(Ordering::Acquire),
+                2,
+                "guard must be checked pre-wait (call 1) and right before decode_from (call 2)"
+            );
+            assert_eq!(
+                rt.state_store.disk_counters().ssd_hits,
+                0,
+                "pre-decode abort must not decode or increment ssd_hits"
+            );
+            assert!(
+                rt.state_store.disk.as_ref().unwrap().staging_free(),
+                "read_into_staging must return staging buffer on pre-decode abort"
+            );
+        }
+
+        // 4. Control: under `Pressure::Warning`, `install_state_hit_sync` still decodes cleanly!
+        io.set_pressure(Pressure::Warning);
+        let res_warning = inner
+            .install_state_hit_sync(11, &query_ssd, &[], SALT_SSD, hit_ssd, false)
+            .expect("install_state_hit_sync under Warning");
+        assert_eq!(res_warning, Some(128));
         assert_eq!(
             inner
                 .paged

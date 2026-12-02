@@ -2328,9 +2328,22 @@ impl PagedKVCacheAdapter {
             let pending = if cold_suppressed || skip_lookup {
                 None
             } else {
-                if self.cold_tier.is_some() && self.admission.is_some() {
-                    let restorable = (lookup_len / self.block_size.max(1) as usize)
-                        .saturating_sub(cached_blocks);
+                if self.admission.is_some() {
+                    let restorable = self.cold_tier.as_ref().map_or(0, |cold| {
+                        let walk = ColdTierWalk {
+                            cold,
+                            pool: &self.layer_kv_pool,
+                            allocator: &self.allocator,
+                            block_size: self.block_size,
+                            held: self.held_blocks(),
+                        };
+                        walk.probe_extend_blocks(
+                            lookup_tokens,
+                            cached_prefix_len as usize,
+                            cache_salt,
+                            |_| Some(extra_keys),
+                        )
+                    });
                     let restorable = u32::try_from(restorable).unwrap_or(u32::MAX);
                     if restorable > 0 {
                         let held = self.held_blocks();
@@ -13016,6 +13029,184 @@ mod tests {
             }
         };
         assert_eq!(plan.cached_prefix_len, 64);
+    }
+
+    /// Codex Round 7 Finding 3 regression:
+    /// `prepare_turn_with_async_restore` must size pool growth from the
+    /// index-probed contiguous SSD hit (`ColdTierWalk::probe_extend_blocks`),
+    /// NOT the full prompt length:
+    /// - A long prompt (20 blocks) whose SSD hit is short (2 blocks, fitting
+    ///   inside the existing 4-block runway) restores the 2 SSD blocks with
+    ///   ZERO pool growth (`admit_grow` never called, `num_blocks() == 4`).
+    /// - A long prompt (20 blocks) whose SSD hit exceeds the 4-block runway
+    ///   (6 blocks) grows the pool only for the 6-block SSD hit (`>= 6`,
+    ///   strictly `< 20`) and restores all 6 SSD blocks.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn prepare_turn_with_async_restore_sizes_growth_to_probed_ssd_hit() {
+        use mlx_paged_attn::metal::MetalDtype;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingAdmitAll(Arc<AtomicUsize>);
+        impl PoolAdmission for CountingAdmitAll {
+            fn admit_grow(
+                &self,
+                _bytes: u64,
+                grow: &mut dyn FnMut() -> Result<bool, String>,
+            ) -> bool {
+                self.0.fetch_add(1, Ordering::AcqRel);
+                grow().unwrap_or(false)
+            }
+            fn held_blocks(&self) -> u32 {
+                0
+            }
+        }
+
+        let Some(fixture) = StateChainFixture::new("async-restore-probed-grow") else {
+            return;
+        };
+
+        // 1. Long 20-block prompt (160 tokens) with a short 2-block (16-token) SSD hit
+        //    fitting inside the initial 4-block runway -> ZERO pool growth.
+        {
+            let pool = Arc::new(
+                LayerKVPool::new(
+                    StateChainFixture::make_config(),
+                    4,
+                    32,
+                    MetalDtype::BFloat16,
+                )
+                .unwrap(),
+            );
+            let manager =
+                Arc::new(open_test_cold_cache(fixture.root.clone()).expect("reopen cold cache"));
+            let allocator = Arc::new(Mutex::new(BlockAllocator::new(4, 32, 8)));
+            let mut adapter = PagedKVCacheAdapter::new(allocator, pool, 8).expect("adapter ctor");
+            adapter.set_cold_tier(ColdTierContext {
+                manager,
+                fingerprint: fixture.fingerprint,
+                backing: ColdContextBacking::KvOnly,
+            });
+            let grow_calls = Arc::new(AtomicUsize::new(0));
+            adapter.set_admission(Arc::new(CountingAdmitAll(Arc::clone(&grow_calls))));
+
+            let mut prompt_short = fixture.tokens[..16].to_vec();
+            prompt_short.extend((0..144u32).map(|i| 50_000 + i));
+            assert_eq!(prompt_short.len(), 160);
+
+            let admission = adapter
+                .prepare_turn_with_async_restore(
+                    1,
+                    &prompt_short,
+                    32, // 4-block budget fits within the 4-block runway
+                    true,
+                    &[],
+                    0,
+                    false,
+                    160, // full 20-block lookup window
+                )
+                .expect("short-hit async restore prepare must succeed");
+            let PagedTurnAdmission::Waiting { mut restore, .. } = admission else {
+                panic!("expected Waiting admission for 2-block SSD hit");
+            };
+            assert_eq!(
+                grow_calls.load(Ordering::Acquire),
+                0,
+                "short 2-block SSD hit inside 4-block runway must NOT call admit_grow"
+            );
+            assert_eq!(
+                adapter.allocator_guard().num_blocks(),
+                4,
+                "pool num_blocks() must remain completely unchanged (4)"
+            );
+
+            let deadline = Instant::now() + std::time::Duration::from_secs(10);
+            let plan = loop {
+                match adapter
+                    .poll_restore(&mut restore, &mut RestoreUploadBudget::per_pass())
+                    .expect("poll_restore")
+                {
+                    PagedRestorePoll::Pending => {
+                        assert!(Instant::now() < deadline, "async restore timed out");
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                    }
+                    PagedRestorePoll::Ready { plan, .. } => break plan,
+                }
+            };
+            assert_eq!(plan.cached_prefix_len, 16);
+            assert_eq!(adapter.allocator_guard().num_blocks(), 4);
+            assert_eq!(grow_calls.load(Ordering::Acquire), 0);
+        }
+
+        // 2. Long 20-block prompt (160 tokens) with a 6-block (48-token) SSD hit exceeding
+        //    the initial 4-block runway -> grows for the 6-block hit (not 20 blocks) and
+        //    restores all 6 SSD blocks.
+        {
+            let pool = Arc::new(
+                LayerKVPool::new(
+                    StateChainFixture::make_config(),
+                    4,
+                    32,
+                    MetalDtype::BFloat16,
+                )
+                .unwrap(),
+            );
+            let manager =
+                Arc::new(open_test_cold_cache(fixture.root.clone()).expect("reopen cold cache"));
+            let allocator = Arc::new(Mutex::new(BlockAllocator::new(4, 32, 8)));
+            let mut adapter = PagedKVCacheAdapter::new(allocator, pool, 8).expect("adapter ctor");
+            adapter.set_cold_tier(ColdTierContext {
+                manager,
+                fingerprint: fixture.fingerprint,
+                backing: ColdContextBacking::KvOnly,
+            });
+            let grow_calls = Arc::new(AtomicUsize::new(0));
+            adapter.set_admission(Arc::new(CountingAdmitAll(Arc::clone(&grow_calls))));
+
+            let mut prompt_long = fixture.tokens[..48].to_vec();
+            prompt_long.extend((0..112u32).map(|i| 60_000 + i));
+            assert_eq!(prompt_long.len(), 160);
+
+            let admission = adapter
+                .prepare_turn_with_async_restore(
+                    2,
+                    &prompt_long,
+                    48,
+                    true,
+                    &[],
+                    0,
+                    false,
+                    160, // full 20-block lookup window
+                )
+                .expect("6-block SSD hit async restore prepare must succeed");
+            let PagedTurnAdmission::Waiting { mut restore, .. } = admission else {
+                panic!("expected Waiting admission after growing for 6-block SSD hit");
+            };
+            assert!(
+                grow_calls.load(Ordering::Acquire) >= 1,
+                "6-block SSD hit exceeding 4-block runway must grow the pool"
+            );
+            let grown_blocks = adapter.allocator_guard().num_blocks();
+            assert!(
+                (6..20).contains(&grown_blocks),
+                "pool must grow for the 6-block SSD hit (not the 20-block prompt), got {grown_blocks}"
+            );
+
+            let deadline = Instant::now() + std::time::Duration::from_secs(10);
+            let plan = loop {
+                match adapter
+                    .poll_restore(&mut restore, &mut RestoreUploadBudget::per_pass())
+                    .expect("poll_restore")
+                {
+                    PagedRestorePoll::Pending => {
+                        assert!(Instant::now() < deadline, "async restore timed out");
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                    }
+                    PagedRestorePoll::Ready { plan, .. } => break plan,
+                }
+            };
+            assert_eq!(plan.cached_prefix_len, 48);
+        }
     }
 
     /// A prefetch holds its state's object on the tier while it lives and
