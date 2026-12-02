@@ -6,6 +6,11 @@ import type { ChatResult, ChatStreamProgress, SchedulerStats } from '@mlx-node/c
 import type { SessionCapableModel } from '@mlx-node/lm';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test';
 
+vi.mock('@mlx-node/core', () => ({
+  __internal__: { clearCache: () => {} },
+  memoryStats: () => ({ active: 0, peak: 0, cache: 0, wiredLimit: 0 }),
+}));
+
 import {
   EDGE_COALESCE_MS,
   LIVE_DEAD_AFTER_MS,
@@ -698,6 +703,69 @@ describe('runtime sampler', () => {
     });
     await landed();
     expect(readLive().stateCache).toEqual({ dir: resolve('/x'), limitBytes: 123 });
+    expect(readLive().governor).toBeNull();
+  });
+
+  it('the heartbeat serializes memory governor pressure and publication counters when present', async () => {
+    const { entry } = fakeBinding();
+    let measured = true;
+    start([entry], {
+      health: () => ({
+        status: 'ok',
+        memory_governor: {
+          pressure: 'warning',
+          denied_reservations: 2,
+          host: {
+            measured,
+            spare: 3_000_000_000,
+            spare_reserve: 4_000_000_000,
+            headroom: 1_500_000_000,
+            system_pressure: 'warning',
+            growth_allowed: false,
+          },
+          counters: {
+            publications_refused: 4,
+            metal_out_of_memory: 0,
+          },
+          dflash2_states: {
+            disk_state_publications: 7,
+            disk: { mode: 'persistent', limit_bytes: 512 },
+          },
+        },
+      }),
+    });
+    await landed();
+    expect(readLive().governor).toEqual({
+      pressure: 'warning',
+      hostPressure: 'warning',
+      growthAllowed: false,
+      hostSpareBytes: 3_000_000_000,
+      hostSpareReserveBytes: 4_000_000_000,
+      hostHeadroomBytes: 1_500_000_000,
+      publicationsRefused: 4,
+      diskStatePublications: 7,
+      deniedReservations: 2,
+      metalOutOfMemory: 0,
+    });
+
+    // When host metrics are not measured, spare and headroom serialize as null.
+    measured = false;
+    await vi.advanceTimersByTimeAsync(5_000);
+    await landed();
+    expect(readLive().governor).toMatchObject({
+      pressure: 'warning',
+      hostPressure: 'warning',
+      growthAllowed: false,
+      hostSpareBytes: null,
+      hostSpareReserveBytes: 4_000_000_000,
+      hostHeadroomBytes: null,
+    });
+  });
+
+  it('the heartbeat reports governor null when memory_governor is absent from health', async () => {
+    start([]);
+    await landed();
+    expect(readLive().governor).toBeNull();
   });
 
   it('the heartbeat carries a relative cache dir as an absolute one', async () => {

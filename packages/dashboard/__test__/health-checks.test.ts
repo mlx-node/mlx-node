@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vite-plus/test';
 
 import { healthChecks, type HealthCheck } from '../ui/src/lib/health-checks.js';
 import type { ModelsResponse } from '../ui/src/lib/types.js';
-import { busyTotals, cacheResponse, GIB, live, process, totals } from './helpers/observability-fixtures.js';
+import { busyTotals, cacheResponse, GIB, governor, live, process, totals } from './helpers/observability-fixtures.js';
 
 function row(checks: HealthCheck[], key: HealthCheck['key']): Pick<HealthCheck, 'tone' | 'text'> {
   const found = checks.find((check) => check.key === key);
@@ -79,6 +79,72 @@ describe('healthChecks', () => {
     ).toEqual({
       tone: 'neutral',
       text: '—',
+    });
+  });
+
+  it('degrades memory health when the governor reports pressure, refused cache saves, or Metal OOM', () => {
+    const withGov = (
+      gov: Parameters<typeof governor>[0],
+      mem: { active?: number; wiredLimit?: number } = {},
+    ): Pick<HealthCheck, 'tone' | 'text'> =>
+      row(
+        healthChecks({
+          ...NONE,
+          live: live({
+            processes: [
+              process({
+                mem: {
+                  active: mem.active ?? 10 * GIB,
+                  peak: mem.active ?? 10 * GIB,
+                  cache: 0,
+                  wiredLimit: mem.wiredLimit ?? 100 * GIB,
+                  rss: 0,
+                },
+                governor: governor(gov),
+              }),
+            ],
+          }),
+        }),
+        'memory',
+      );
+
+    // Healthy governor falls through to normal wired-limit grading.
+    expect(withGov({})).toEqual({ tone: 'success', text: '10% of the wired limit' });
+    // Warning pressure / !growthAllowed -> warning.
+    expect(withGov({ hostPressure: 'warning', hostSpareBytes: 2 * GIB })).toEqual({
+      tone: 'warning',
+      text: 'Host memory tight (2.0 GB spare)',
+    });
+    expect(withGov({ growthAllowed: false, hostSpareBytes: null })).toEqual({
+      tone: 'warning',
+      text: 'Host memory pressure high',
+    });
+    // Refused prefix cache saves -> warning.
+    expect(withGov({ publicationsRefused: 3 })).toEqual({
+      tone: 'warning',
+      text: '3 prefix cache saves blocked',
+    });
+    expect(withGov({ publicationsRefused: 1 })).toEqual({
+      tone: 'warning',
+      text: '1 prefix cache save blocked',
+    });
+    // Wired-limit danger (>= 95%) outranks governor warning.
+    expect(withGov({ publicationsRefused: 2 }, { active: 96 * GIB, wiredLimit: 100 * GIB })).toEqual({
+      tone: 'danger',
+      text: '96% of the wired limit',
+    });
+    // Critical pressure or Metal OOM -> danger even with low wired-limit share.
+    expect(withGov({ pressure: 'critical', hostSpareBytes: 512 * 1024 * 1024 })).toEqual({
+      tone: 'danger',
+      text: 'Critical host memory (512 MB spare)',
+    });
+    expect(withGov({ hostPressure: 'critical', hostSpareBytes: null })).toEqual({
+      tone: 'danger',
+      text: 'Critical host memory pressure',
+    });
+    expect(withGov({ metalOutOfMemory: 1 })).toEqual({
+      tone: 'danger',
+      text: 'Critical memory pressure (1 Metal OOM)',
     });
   });
 

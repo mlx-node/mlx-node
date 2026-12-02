@@ -1279,12 +1279,12 @@ impl<C: StateDiskCodec> StateDiskEngine<C> {
         let Some(copy) = entry.disk() else {
             return;
         };
-        let mut keys = kv_object_keys(&self.tier, entry);
-        if copy.landed {
-            keys.push(copy.key);
-        }
+        let keys = kv_object_keys(&self.tier, entry);
         if !keys.is_empty() {
             self.tier.manager.touch(&keys);
+        }
+        if copy.landed {
+            self.tier.manager.touch_on_disk(&copy.key);
         }
     }
 
@@ -2097,6 +2097,13 @@ impl<C: StateDiskCodec> StateDiskEngine<C> {
             // in LRU as soon as the hold releases.
             let outcome = self.tier.manager.verify_live_and_touch(&checks);
             if outcome.is_live() {
+                // Persist the state blob's recency to its on-disk `mtime`
+                // before dropping `self.chain`'s hold: the state blob landed
+                // before its KV chain blocks, so without an on-disk touch
+                // `rebuild_index` after a restart would see an older `mtime` on
+                // the state blob than on its own KV blocks and quota eviction
+                // would delete the state blob first (orphaning its KV blocks).
+                self.tier.manager.touch_on_disk(&copy.key);
                 self.verify_backoff.remove(&id);
                 self.chain = None;
                 if let Some(copy) = store.disk_mut(id) {
@@ -6111,6 +6118,186 @@ mod tests {
         assert!(tier.is_closed());
         assert_eq!(engine.next_verify_retry_at(&store), None);
 
+        let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    /// Bonus Bug #4 regression: `StateDiskEngine` commits the state blob FIRST
+    /// and its KV chain blocks AFTER. When `chain_step` settles
+    /// `chain_owed: true -> false`, it calls `touch_on_disk(&copy.key)` so the
+    /// state blob's on-disk `mtime` is `>=` the newest KV block's `mtime`.
+    /// After a process restart (`rebuild_index` reads `mtime` from disk), quota
+    /// eviction drops older KV blocks rather than deleting the state blob first
+    /// and orphaning its KV chain.
+    #[test]
+    fn chain_step_touches_state_blob_mtime_on_disk_preventing_restart_lru_inversion() {
+        let block_size = 16u32;
+        let (pool, _cfg) = test_kv_pool(8, block_size);
+        let blk_bytes = probe_kv_block_disk_bytes(&pool, block_size);
+
+        let temp_root =
+            std::env::temp_dir().join(format!("state-disk-mtime-order-{}", uuid::Uuid::new_v4()));
+        let cache_dir = temp_root.join("cache");
+        std::fs::create_dir_all(&cache_dir).expect("create cache dir");
+
+        let fp = ColdCacheFingerprint::from_components([b"state-disk-mtime-order".as_slice()]);
+        let id_fn = move || {
+            Some(PersistentIdentity {
+                namespace: fp.to_hex()[..32].to_string(),
+                state: fp,
+                kv: fp,
+            })
+        };
+
+        let state_span = blk_bytes;
+        let spans = vec![state_span];
+        let mut store = HybridStateStore::<DummyState>::new(block_size);
+        let tokens: Vec<u32> = (400u32..432u32).collect(); // 2 KV blocks
+        let id_a = store
+            .insert(
+                Lineage::text(&tokens, 0),
+                DummyState(state_span),
+                StateClass::Ordinary,
+            )
+            .expect("insert state A")
+            .id;
+        let s_a_bytes = state_object_bytes(
+            &ColdStateLayout {
+                boundary_tokens: 32,
+                spans: spans.clone(),
+                geometry: "dummy:v1".to_string(),
+            },
+            &label_of(store.get(id_a).unwrap()),
+        );
+        // Quota fits sA + k0 + k1 tightly, so writing one more KV block after
+        // restart MUST evict at least one object by on-disk mtime.
+        let quota = s_a_bytes + 2 * blk_bytes + 512;
+        let opts = DiskTierOptions {
+            cache_disk: CacheDisk::Bytes(quota),
+            persistent: true,
+            cache_dir: Some(cache_dir),
+            temp_root: Some(temp_root.clone()),
+        };
+
+        let (state_a_key, chain_a) = {
+            let tier = open_disk_tier(&opts, id_fn, state_span).expect("open persistent tier");
+            let mut engine = StateDiskEngine::new(
+                Arc::clone(&tier),
+                spans,
+                "dummy:v1".to_string(),
+                blk_bytes,
+                DummyCodec,
+            )
+            .expect("engine");
+            let alloc = Arc::new(Mutex::new(BlockAllocator::new(8, 8, block_size)));
+            let _pins = seed_cached_blocks(&pool, &alloc, &tokens, block_size);
+            let kv = KvPoolHandle {
+                pool: Arc::clone(&pool),
+                allocator: Arc::clone(&alloc),
+            };
+
+            // Stage and wait for the state blob to land FIRST (explicitly
+            // mirroring real write order: state blob before KV blocks).
+            assert_eq!(
+                engine.stage(&mut store, id_a, MakeRoom::Evict, true, ()),
+                Staged::Started
+            );
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !store
+                .get(id_a)
+                .and_then(Entry::disk)
+                .is_some_and(|copy| copy.landed)
+            {
+                engine.poll_offload(&mut store);
+                if store
+                    .get(id_a)
+                    .and_then(Entry::disk)
+                    .is_some_and(|copy| copy.landed)
+                {
+                    break;
+                }
+                assert!(engine.await_landing(deadline), "state landing timed out");
+            }
+            let state_key = store.get(id_a).unwrap().disk().unwrap().key;
+            let chain = chain_keys(ColdGroup::Kv, tier.kv_fingerprint, store.get(id_a).unwrap());
+            assert_eq!(chain.len(), 2);
+
+            // Sleep briefly so the KV chain blocks land at a strictly newer
+            // wall-clock timestamp than the state blob's initial write mtime.
+            std::thread::sleep(Duration::from_millis(15));
+
+            // Drive KV block persistence to completion via `chain_step`.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                engine.poll_offload(&mut store);
+                let step = engine.chain_step(&mut store, &kv, Instant::now());
+                if step.step.landed_all {
+                    break;
+                }
+                assert!(!step.step.failed, "chain_step failed unexpectedly");
+                assert!(engine.await_landing(deadline), "chain landing timed out");
+            }
+            assert!(!store.get(id_a).unwrap().disk().unwrap().chain_owed);
+
+            assert!(tier.close(Instant::now() + Duration::from_secs(5)));
+            (state_key, chain)
+        };
+
+        // Reopen the persistent tier (simulating process restart: `rebuild_index`
+        // seeds every entry's `last_access` solely from on-disk file `mtime`).
+        let reopened = open_disk_tier(&opts, id_fn, state_span).expect("reopen persistent tier");
+        let state_mtime = reopened
+            .manager
+            .modified(&state_a_key)
+            .expect("state blob indexed after restart");
+        let max_kv_mtime = chain_a
+            .iter()
+            .map(|k| {
+                reopened
+                    .manager
+                    .modified(k)
+                    .expect("kv block indexed after restart")
+            })
+            .max()
+            .expect("non-empty chain");
+        assert!(
+            state_mtime >= max_kv_mtime,
+            "state blob on-disk mtime ({state_mtime}) must be >= newest KV block mtime ({max_kv_mtime})"
+        );
+
+        // Ensure strict ordering (`k0 < state_blob`) if both landed within a
+        // coarse filesystem tick, while leaving `state_mtime` untouched so any
+        // regression where `state_mtime < k0` still fails loudly.
+        let k0_mtime = reopened.manager.modified(&chain_a[0]).unwrap();
+        let k1_mtime = reopened.manager.modified(&chain_a[1]).unwrap();
+        assert!(
+            state_mtime >= k0_mtime && state_mtime >= k1_mtime,
+            "state blob mtime ({state_mtime}) must dominate k0 ({k0_mtime}) and k1 ({k1_mtime})"
+        );
+        // Age `k0` by 1ms if FS granularity made `k0_mtime == state_mtime`,
+        // only when `state_mtime >= k0_mtime` already passed above.
+        if state_mtime == k0_mtime {
+            assert!(
+                reopened
+                    .manager
+                    .set_modified(&chain_a[0], k0_mtime - 1_000_000)
+            );
+        }
+
+        // Writing an unrelated KV block under the tight quota must evict the
+        // older KV block (not the state blob).
+        let _unrelated = write_unrelated_kv_block(&reopened, &pool, block_size, 20_000);
+        assert!(
+            reopened
+                .manager
+                .contains_in(&state_a_key, ColdGroup::DFlash2State),
+            "state blob must survive restart quota trim ahead of older KV blocks"
+        );
+        assert!(
+            !reopened.manager.contains_in(&chain_a[0], ColdGroup::Kv),
+            "oldest KV block must be evicted before the state blob"
+        );
+
+        let _ = reopened.close(Instant::now() + Duration::from_secs(5));
         let _ = std::fs::remove_dir_all(&temp_root);
     }
 }

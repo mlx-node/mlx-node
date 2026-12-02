@@ -364,6 +364,12 @@ export interface MetricsTraceRecord
    * (`memoryGovernorStatus().dflash2States.disk`). Absent for every other family.
    */
   stateTier?: StateTierMode;
+  /** Prefix-state publications refused by the memory governor this turn (per-turn delta). */
+  statePublicationsRefused?: number;
+  /** Prefix-state publications spilled directly to SSD this turn (per-turn delta). */
+  stateDiskPublications?: number;
+  /** Cumulative prefix-state publications refused by the memory governor since process start. */
+  statePublicationsRefusedTotal?: number;
   /**
    * Cold-tier write-queue submissions accrued this turn. Incremented on the
    * calling thread, so this delta is EXACT.
@@ -752,6 +758,14 @@ export class MetricsTrace {
       if (typeof rec.coldEnabled === 'boolean') out.coldEnabled = rec.coldEnabled;
       const stateTier = enumOf(rec.stateTier, STATE_TIER_MODES);
       if (stateTier !== undefined) out.stateTier = stateTier;
+      for (const key of [
+        'statePublicationsRefused',
+        'stateDiskPublications',
+        'statePublicationsRefusedTotal',
+      ] as const) {
+        const value = nonNegInt(rec[key]);
+        if (value !== undefined) out[key] = value;
+      }
       const coldCorruptionsTotal = finite(rec.coldCorruptionsTotal);
       if (coldCorruptionsTotal !== undefined) out.coldCorruptionsTotal = coldCorruptionsTotal;
       const coldQueueDropsTotal = finite(rec.coldQueueDropsTotal);

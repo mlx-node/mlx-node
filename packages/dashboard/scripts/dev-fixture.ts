@@ -1065,6 +1065,7 @@ export function writeLiveFile(home: string, live: LiveProcess, now: number = Dat
       wiredLimit: 96 * GIB,
       rss: Math.round(1.4 * GIB),
     },
+    governor: null,
     work: fixtureWork(live.startedAt, now),
     rates: {
       windowMs: 10_000,
@@ -1184,7 +1185,7 @@ export function writeLiveFile(home: string, live: LiveProcess, now: number = Dat
     ],
   };
   if (diskCache === 'older') {
-    const { persistPagedCache: _switch, coldCapture: _capture, stateCache: _state, ...older } = file;
+    const { persistPagedCache: _switch, coldCapture: _capture, stateCache: _state, governor: _gov, ...older } = file;
     writeFileSync(`${path}.tmp`, JSON.stringify(older));
   } else {
     writeFileSync(`${path}.tmp`, JSON.stringify(file));

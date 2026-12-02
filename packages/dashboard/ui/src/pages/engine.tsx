@@ -5,7 +5,7 @@ import { CompactField } from '../components/arc-x/compact-field/compact-field';
 import { EmptyState } from '../components/arc/empty-state/empty-state';
 import SegmentedControl from '../components/arc/segmented-control/segmented-control';
 import { Select } from '../components/arc/select/select';
-import { engineSummary, HOST_WORD, pickProcess, procKeyOf, seriesStarts } from '../lib/engine-view';
+import { engineSummary, governorAlertKind, HOST_WORD, pickProcess, procKeyOf, seriesStarts } from '../lib/engine-view';
 import { useHeld } from '../lib/held';
 import { useDataVersion, useRuntimeLive } from '../lib/live';
 import { useLiveHistory } from '../lib/live-history';
@@ -20,7 +20,7 @@ import { HistorySection } from './engine/history-section';
 import { ModelsSection } from './engine/models-section';
 import { NowTicker, RateAndMemory } from './engine/now-section';
 import { PoolSection } from './engine/pool-section';
-import { StatusAlert, StatusBadge, SupervisorPanel } from './engine/process-section';
+import { MemoryPressureAlert, StatusAlert, StatusBadge, SupervisorPanel } from './engine/process-section';
 
 const SUMMARY_EVERY_MS = 10_000;
 
@@ -79,9 +79,10 @@ export default function Engine(): ReactElement {
       if (summary.status !== null) setSummary({ text: '', at: 0, status: null });
       return;
     }
-    const statusChanged = summary.status !== live.status;
+    const statusKey = `${live.status}:${governorAlertKind(process?.governor ?? null)}`;
+    const statusChanged = summary.status !== statusKey;
     if (!statusChanged && live.now - summary.at < SUMMARY_EVERY_MS) return;
-    setSummary({ text: engineSummary(live, process), at: live.now, status: live.status });
+    setSummary({ text: engineSummary(live, process), at: live.now, status: statusKey });
   }, [live, process, summary]);
 
   const seriesChart =
@@ -132,6 +133,7 @@ export default function Engine(): ReactElement {
         {summary.text}
       </p>
       <StatusAlert live={live} process={process} />
+      <MemoryPressureAlert process={process} />
       {live !== undefined && process === null ? (
         <EmptyState
           title="Inference is not running"

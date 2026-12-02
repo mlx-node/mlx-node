@@ -113,6 +113,27 @@ function safeStateTierMode(): string | undefined {
   }
 }
 
+/** Process-wide memory-governor state publication counters tracked per turn. */
+export interface GovernorTurnStats {
+  publicationsRefused: number;
+  diskStatePublications: number;
+}
+
+/** Read process-wide governor publication counters; null when absent (unit tests or inactive). */
+function safeGovernorStats(): GovernorTurnStats | null {
+  try {
+    if (typeof core.memoryGovernorStatus !== 'function') return null;
+    const status = core.memoryGovernorStatus();
+    if (status === null || status === undefined) return null;
+    return {
+      publicationsRefused: status.counters.publicationsRefused,
+      diskStatePublications: status.dflash2States.diskStatePublications,
+    };
+  } catch {
+    return null;
+  }
+}
+
 /** Process-wide memory reader; the native addon may be absent (unit tests). */
 function safeMemory(): { activeBytes: number; peakBytes: number } | undefined {
   try {
@@ -368,6 +389,8 @@ export interface TurnTraceDeps {
    * `inkling2`, whose tiers the governor does not see), else the native addon's governor status.
    */
   stateTierMode?: () => string | undefined;
+  /** Process-wide memory-governor state publication counter reader; defaults to the native addon. */
+  governorStats?: () => GovernorTurnStats | null;
   /** Clock for `ts`, `durationMs`, and the trace filename. Default: `Date.now`. */
   now?: () => number;
   /**
@@ -408,6 +431,8 @@ export interface TurnWatermarks {
   cold: Record<string, number>;
   /** Field-name → last recorded counter value for the sidecar counters. */
   sidecar: Record<string, number>;
+  /** Field-name → last recorded counter value for memory-governor state publications. Lazily created when absent. */
+  governor?: Record<string, number>;
   /**
    * Begin snapshots of turns still in flight. {@link TurnTraceModel.discardTurn}
    * floors its mark advance at the oldest live baseline so a failed turn
@@ -416,11 +441,15 @@ export interface TurnWatermarks {
    * hits/misses and the dashboard would undercount real cache activity.
    * Lazily created when absent, so injected literals keep working.
    */
-  live?: Set<{ cold: ColdCacheStats | undefined; sidecar: ColdSidecarStats | undefined }>;
+  live?: Set<{
+    cold: ColdCacheStats | undefined;
+    sidecar: ColdSidecarStats | undefined;
+    governor?: GovernorTurnStats | null;
+  }>;
 }
 
 /** Process-wide default: every `TurnTraceModel` in the serve process shares it. */
-const SHARED_WATERMARKS: TurnWatermarks = { cold: {}, sidecar: {} };
+const SHARED_WATERMARKS: TurnWatermarks = { cold: {}, sidecar: {}, governor: {} };
 
 /**
  * Per-turn recording context. `null` when the trace sink is disabled — the
@@ -437,6 +466,7 @@ interface TurnContext {
   startMs: number;
   cold: ColdCacheStats | undefined;
   sidecar: ColdSidecarStats | undefined;
+  governor: GovernorTurnStats | null;
   done: boolean;
   stream: boolean;
   dispatch: TurnDispatch;
@@ -494,6 +524,9 @@ const SIDECAR_DELTA_KEYS = [
   'queueDrops',
   'installed',
 ] as const;
+
+/** Memory-governor state publication counters diffed per turn — the keys {@link TurnWatermarks.governor} tracks. */
+const GOVERNOR_DELTA_KEYS = ['publicationsRefused', 'diskStatePublications'] as const;
 
 const OPTIONAL_MEMBER_NAMES = [
   'applyChatTemplate',
@@ -695,6 +728,14 @@ export class TurnTraceModel implements SessionCapableModel {
         if (typeof value === 'number') marks.sidecar[key] ??= value;
       }
     }
+    const governor = this.isStateFamily() ? this.readGovernorStats() : null;
+    if (governor !== null) {
+      const govMarks = (marks.governor ??= {});
+      for (const key of GOVERNOR_DELTA_KEYS) {
+        const value = governor[key];
+        if (typeof value === 'number') govMarks[key] ??= value;
+      }
+    }
     const residency = readResidency(this.inner);
     if (residency !== null) {
       for (const key of RESIDENCY_DELTA_FIELDS) {
@@ -716,6 +757,7 @@ export class TurnTraceModel implements SessionCapableModel {
       startMs,
       cold,
       sidecar,
+      governor,
       done: false,
       stream,
       dispatch: dispatchOf(kind),
@@ -760,6 +802,19 @@ export class TurnTraceModel implements SessionCapableModel {
         return undefined;
       }
     };
+  }
+
+  private isStateFamily(): boolean {
+    const modelType = this.deps.identity?.modelType;
+    return modelType !== undefined && COLD_TIER_STATE_FAMILIES.has(modelType);
+  }
+
+  private readGovernorStats(): GovernorTurnStats | null {
+    try {
+      return (this.deps.governorStats ?? safeGovernorStats)();
+    } catch {
+      return null;
+    }
   }
 
   /** The residency counters' advance since this wrapper's previous record, with the same reset rule as cold. */
@@ -970,10 +1025,16 @@ export class TurnTraceModel implements SessionCapableModel {
           if (canonicalRoot.length > 0) rec.coldRoot = canonicalRoot;
         }
       }
-      const modelType = this.deps.identity?.modelType;
-      if (modelType !== undefined && COLD_TIER_STATE_FAMILIES.has(modelType)) {
+      if (this.isStateFamily()) {
         const mode = enumOf((this.deps.stateTierMode ?? this.modelStateTierMode())(), STATE_TIER_MODES);
         if (mode !== undefined) rec.stateTier = mode;
+        const gov = ctx.governor === null ? null : this.readGovernorStats();
+        if (gov !== null && ctx.governor !== null) {
+          const govMarks = (marks.governor ??= {});
+          rec.statePublicationsRefused = delta(govMarks, 'publicationsRefused', gov.publicationsRefused);
+          rec.stateDiskPublications = delta(govMarks, 'diskStatePublications', gov.diskStatePublications);
+          rec.statePublicationsRefusedTotal = gov.publicationsRefused;
+        }
       }
       const sidecar = sidecarStats();
       if (sidecar && ctx.sidecar) {
@@ -1101,14 +1162,14 @@ export class TurnTraceModel implements SessionCapableModel {
       const advance = (
         mark: Record<string, number>,
         key: string,
-        which: 'cold' | 'sidecar',
+        which: 'cold' | 'sidecar' | 'governor',
         current: number | undefined,
       ): void => {
         if (current === undefined) return;
         let floor = current;
         if (marks.live) {
           for (const live of marks.live) {
-            const begin = (live[which] as Record<string, unknown> | undefined)?.[key];
+            const begin = (live[which] as Record<string, unknown> | null | undefined)?.[key];
             if (typeof begin === 'number' && begin < floor) floor = begin;
           }
         }
@@ -1121,6 +1182,13 @@ export class TurnTraceModel implements SessionCapableModel {
       const sidecar = (this.deps.sidecarStats ?? safeSidecarStats)();
       if (sidecar) {
         for (const key of SIDECAR_DELTA_KEYS) advance(marks.sidecar, key, 'sidecar', sidecar[key]);
+      }
+      if (ctx.governor !== null) {
+        const gov = this.readGovernorStats();
+        if (gov !== null) {
+          const govMarks = (marks.governor ??= {});
+          for (const key of GOVERNOR_DELTA_KEYS) advance(govMarks, key, 'governor', gov[key]);
+        }
       }
     } catch {
       // Best-effort; a broken stat reader must never break inference.

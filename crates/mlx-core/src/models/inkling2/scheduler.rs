@@ -22,10 +22,15 @@ use crate::disk_tier::state_disk::{Tick, copy_demand_bytes, instant_at, point_in
 use crate::disk_tier::store::{Entry, EntryId, StateBytes, StateClass, StoreHit};
 use crate::engine::backend::ChatBackend;
 use crate::engine::cmd::ChatCmd;
-use crate::engine::governor::governor::{Governor, MemoryAccounts, ModelGuard};
+use crate::engine::governor::allocate::{
+    KvAdmission, Refusal, UnitSources, allocate as governor_allocate,
+};
+use crate::engine::governor::governor::{
+    ClaimRef, DFlash2DiskStatus, DFlash2StateStatus, DiskMode, Governor, MemoryAccounts, ModelGuard,
+};
 use crate::engine::governor::ledger::{
-    CertainReuse, FreeOutcome, Need, Reserves, Stage, TakeRights, Taken as LedgerTaken, UnitKey,
-    UnitRuns, Victim, VictimQuery, WantedChains,
+    CertainReuse, ClaimClass, ClaimSpec, FreeOutcome, Need, Reserves, Stage, TakeRights,
+    Taken as LedgerTaken, UnitKey, UnitRuns, Victim, VictimQuery, VictimSource, WantedChains,
 };
 use crate::engine::hybrid_scheduler::{
     DualLaneChatBarrier, HybridSchedulerBackend, HybridSchedulerState, HybridStepExecutor,
@@ -40,7 +45,7 @@ use crate::engine::spec_paged::{SpecPagedCache, VerifyTicket};
 use crate::model_thread::ResponseTx;
 use crate::stream::{Stream, WiredResidency};
 use crate::transformer::paged_kv_cache_adapter::{
-    ChainPrefetchStart, PagedKVCacheAdapter, RestoreUploadBudget, SeqId,
+    BlockRefusal, ChainPrefetchStart, PagedKVCacheAdapter, RestoreUploadBudget, SeqId,
 };
 
 use super::kv_cache::INKLING2_PAGED_PREFILL_MAX_CHUNK;
@@ -844,27 +849,272 @@ impl Inkling2Inner {
             }
         }
     }
+}
 
-    /// Exclusive-turn retry wrapper around `coordinator.record_tokens_all`.
-    pub(crate) fn record_tokens_all_exclusive(
+/// Governor `UnitSources` / `VictimSource` adapter over `Inkling2Inner` for direct `allocate()`
+/// wrappers (`install_state_hit_sync`, `record_tokens_all_exclusive`, `record_verify_exclusive`).
+///
+/// Merges idle named owners (excluding `claimant`, reserved `seq_id = 0`, and any active scheduled
+/// lanes when `!exclusive_turn_active`) with `inkling2_victim_units(query, kept)` while explicitly
+/// protecting `protected_store` (e.g. `hit.id` during SSD prefix restore).
+struct Inkling2AllocateUnits<'a> {
+    inner: &'a mut Inkling2Inner,
+    claimant: SeqId,
+    kept: &'a [u32],
+    protected_store: Option<EntryId>,
+}
+
+impl Inkling2AllocateUnits<'_> {
+    fn idle_owner_units(&self, query: &VictimQuery) -> Vec<Victim> {
+        let Some(rt) = self.inner.paged.as_ref() else {
+            return Vec::new();
+        };
+        let full = rt.coordinator.full_adapter();
+        let host_refused = query.need.host_refused;
+        let pages_only = host_refused && query.need.pages > 0;
+        let mut owners: Vec<SeqId> = full
+            .live_seq_ids()
+            .into_iter()
+            .filter(|&seq| {
+                seq != self.claimant
+                    && seq != 0
+                    && (rt.exclusive_turn_active || !rt.active_scheduled_seqs.contains(&seq))
+            })
+            .collect();
+        if owners.is_empty() {
+            return Vec::new();
+        }
+        if query.rights.certain_reuse != CertainReuse::All {
+            let wanted = self
+                .inner
+                .memory_governor()
+                .map(|g| g.wanted_chains(self.inner.memory_model()))
+                .unwrap_or_default();
+            owners.retain(|&seq_id| {
+                !full
+                    .request_tokens_for(seq_id)
+                    .is_some_and(|toks| wanted.keeps(toks))
+            });
+        }
+        let freed = if query.need.pages > 0 {
+            full.releasable_blocks_of(&owners)
+        } else {
+            HashSet::new()
+        };
+        let mut units: Vec<Victim> = owners
+            .into_iter()
+            .map(|seq_id| {
+                let pages = full.block_table_for(seq_id).map_or(0, |table| {
+                    table
+                        .blocks()
+                        .iter()
+                        .filter(|block| freed.contains(&block.block_id))
+                        .count() as u32
+                });
+                let bytes = if pages_only || !rt.conv_states.contains_key(&seq_id) {
+                    0
+                } else {
+                    self.inner.recurrent_state_bytes()
+                };
+                let stamp = full.turn_end_stamp(seq_id).unwrap_or(0);
+                Victim {
+                    key: UnitKey::Owner(seq_id),
+                    stamp,
+                    bytes,
+                    pages,
+                    stage: Stage::FreeNow,
+                    later: false,
+                }
+            })
+            .filter(|unit| unit.bytes > 0 || unit.pages > 0)
+            .collect();
+        units.sort_by_key(|unit| unit.stamp);
+        units
+    }
+}
+
+impl VictimSource for Inkling2AllocateUnits<'_> {
+    fn units(&self, query: &VictimQuery) -> Vec<Victim> {
+        let owners = self.idle_owner_units(query);
+        let mut units = self
+            .inner
+            .inkling2_victim_units(query, self.kept)
+            .merge_into_units(owners);
+        if let Some(protected) = self.protected_store {
+            units.retain(|u| !matches!(u.key, UnitKey::Store(id) | UnitKey::StoreChain(id) if id == protected));
+        }
+        units
+    }
+
+    fn take(&mut self, query: &VictimQuery, victim: &Victim) -> LedgerTaken {
+        if let UnitKey::Owner(owner_seq) = victim.key {
+            let can_release = self.inner.paged.as_ref().is_some_and(|rt| {
+                owner_seq != self.claimant
+                    && owner_seq != 0
+                    && (rt.exclusive_turn_active || !rt.active_scheduled_seqs.contains(&owner_seq))
+            });
+            if !can_release {
+                return LedgerTaken::default();
+            }
+            let active_before = crate::array::memory::active_memory_bytes();
+            let takeable_before = self
+                .inner
+                .paged
+                .as_ref()
+                .map_or(0, |rt| rt.coordinator.full_adapter().takeable_blocks());
+            self.inner
+                .release_idle_owner_for_exclusive(owner_seq, self.claimant);
+            let now_bytes =
+                active_before.saturating_sub(crate::array::memory::active_memory_bytes());
+            let pages = self
+                .inner
+                .paged
+                .as_ref()
+                .map_or(0, |rt| rt.coordinator.full_adapter().takeable_blocks())
+                .saturating_sub(takeable_before);
+            return LedgerTaken {
+                outcome: if now_bytes > 0 || pages > 0 {
+                    FreeOutcome::Met
+                } else {
+                    FreeOutcome::Short
+                },
+                now_bytes,
+                later_bytes: 0,
+                pages,
+            };
+        }
+        self.inner.inkling2_take_victim(query, victim, self.kept)
+    }
+}
+
+impl UnitSources for Inkling2AllocateUnits<'_> {
+    fn sources(&mut self) -> Vec<&mut dyn VictimSource> {
+        vec![self]
+    }
+
+    fn poll_landings(&mut self) {
+        self.inner.tick_state_disk(Tick::Poll);
+    }
+}
+
+impl Inkling2Inner {
+    /// Active thread-scoped Governor claim when this model is registered with the Governor.
+    fn active_governor_claim(&self) -> Option<(&'static Governor, ClaimRef<'static>, ClaimSpec)> {
+        let guard = self.memory_registration.as_ref()?;
+        let gov = guard.governor();
+        let id = gov.scope_claim()?;
+        let spec = gov.spec(id)?;
+        Some((gov, ClaimRef { governor: gov, id }, spec))
+    }
+
+    /// Shared exclusive-turn Governor + local-reclaim retry wrapper around `record_tokens_all`
+    /// and `record_verify`.
+    ///
+    /// Fast path runs `op` once with zero Governor overhead. On `is_paged_allocation_blocked`:
+    /// 1. When registered with Governor under an active scope claim (e.g. `InService` on the
+    ///    exclusive barrier path), runs `governor::allocate()` so `governor.free()` can reclaim
+    ///    idle units/extents/free_pool AND grant `host_exempt = true` under `Pressure::Warning`
+    ///    (while still rejecting under `Pressure::Critical`).
+    /// 2. Falls back to `try_reclaim_one_for_exclusive` when no Governor is registered or when
+    ///    Group 1 (SWA) needs local idle-owner reclamation.
+    fn record_exclusive_with_governor<R>(
         &mut self,
         seq_id: SeqId,
         tokens: &[u32],
-    ) -> std::result::Result<(), String> {
+        mut op: impl FnMut(
+            &mut super::kv_cache::Inkling2KVCacheCoordinator,
+        ) -> std::result::Result<R, String>,
+    ) -> std::result::Result<R, String> {
         let mut reclaim_state = ExclusiveReclaimState::default();
+        let mut tried_governor = false;
         loop {
             let res = {
                 let rt = self
                     .paged
                     .as_mut()
                     .ok_or_else(|| "Inkling2 paged runtime missing".to_string())?;
-                rt.coordinator.record_tokens_all(seq_id, tokens)
+                op(&mut rt.coordinator)
             };
             match res {
-                Ok(()) => return Ok(()),
+                Ok(val) => return Ok(val),
                 Err(err) => {
+                    if !is_paged_allocation_blocked(&err) {
+                        return Err(err);
+                    }
+                    if !tried_governor
+                        && let Some((gov, claim, spec)) = self.active_governor_claim()
+                    {
+                        tried_governor = true;
+                        let refusal_policy = if spec.cls == ClaimClass::InService {
+                            Refusal::Waits
+                        } else {
+                            Refusal::Settled
+                        };
+                        let mut units = Inkling2AllocateUnits {
+                            inner: self,
+                            claimant: seq_id,
+                            kept: &[],
+                            protected_store: None,
+                        };
+                        let allocation = governor_allocate(
+                            claim,
+                            spec,
+                            refusal_policy,
+                            false,
+                            &mut units,
+                            |units| {
+                                let Some(rt) = units.inner.paged.as_mut() else {
+                                    return KvAdmission {
+                                        result: Err(Error::from_reason(
+                                            "Inkling2 paged runtime missing",
+                                        )),
+                                        refusal: None,
+                                        failure: None,
+                                    };
+                                };
+                                rt.coordinator.full_adapter().clear_refusals();
+                                if let Some(swa) = rt.coordinator.sliding_adapter() {
+                                    swa.clear_refusals();
+                                }
+                                match op(&mut rt.coordinator) {
+                                    Ok(val) => KvAdmission {
+                                        result: Ok(val),
+                                        refusal: None,
+                                        failure: None,
+                                    },
+                                    Err(e) => {
+                                        let refusal = if is_paged_allocation_blocked(&e) {
+                                            rt.coordinator
+                                                .full_adapter()
+                                                .take_block_refusal()
+                                                .or_else(|| {
+                                                    rt.coordinator.sliding_adapter().and_then(
+                                                        PagedKVCacheAdapter::take_block_refusal,
+                                                    )
+                                                })
+                                        } else {
+                                            None
+                                        };
+                                        KvAdmission {
+                                            result: Err(Error::from_reason(e)),
+                                            refusal,
+                                            failure: gov.failure(claim.id),
+                                        }
+                                    }
+                                }
+                            },
+                        );
+                        match allocation.admission.result {
+                            Ok(val) => return Ok(val),
+                            Err(alloc_err) => {
+                                if !is_paged_allocation_blocked(&alloc_err.reason) {
+                                    return Err(alloc_err.reason);
+                                }
+                            }
+                        }
+                    }
                     let retry_scope = self.paged.as_ref().and_then(|rt| {
-                        if !rt.exclusive_turn_active || !is_paged_allocation_blocked(&err) {
+                        if !rt.exclusive_turn_active {
                             return None;
                         }
                         let cur = rt.coordinator.request_token_count_all(seq_id).ok()?;
@@ -889,6 +1139,19 @@ impl Inkling2Inner {
             }
         }
     }
+}
+
+impl Inkling2Inner {
+    /// Exclusive-turn retry wrapper around `coordinator.record_tokens_all`.
+    pub(crate) fn record_tokens_all_exclusive(
+        &mut self,
+        seq_id: SeqId,
+        tokens: &[u32],
+    ) -> std::result::Result<(), String> {
+        self.record_exclusive_with_governor(seq_id, tokens, |coord| {
+            coord.record_tokens_all(seq_id, tokens)
+        })
+    }
 
     /// Exclusive-turn retry wrapper around `SpecPagedCache::record_verify`.
     pub(crate) fn record_verify_exclusive(
@@ -896,43 +1159,9 @@ impl Inkling2Inner {
         seq_id: SeqId,
         tokens: &[u32],
     ) -> std::result::Result<VerifyTicket, String> {
-        let mut reclaim_state = ExclusiveReclaimState::default();
-        loop {
-            let res = {
-                let rt = self
-                    .paged
-                    .as_mut()
-                    .ok_or_else(|| "Inkling2 paged runtime missing".to_string())?;
-                rt.coordinator.record_verify(seq_id, tokens)
-            };
-            match res {
-                Ok(ticket) => return Ok(ticket),
-                Err(err) => {
-                    let retry_scope = self.paged.as_ref().and_then(|rt| {
-                        if !rt.exclusive_turn_active || !is_paged_allocation_blocked(&err) {
-                            return None;
-                        }
-                        let cur = rt.coordinator.request_token_count_all(seq_id).ok()?;
-                        let added = u32::try_from(tokens.len()).ok()?;
-                        let new_total = cur.checked_add(added)?;
-                        rt.coordinator
-                            .can_fit_single_allocation(seq_id, new_total)
-                            .then(|| exclusive_reclaim_scope_for_total(rt, seq_id, new_total))
-                    });
-                    if let Some(scope) = retry_scope
-                        && self.try_reclaim_one_for_exclusive(
-                            seq_id,
-                            scope,
-                            &mut reclaim_state,
-                            None,
-                        )
-                    {
-                        continue;
-                    }
-                    return Err(err);
-                }
-            }
-        }
+        self.record_exclusive_with_governor(seq_id, tokens, |coord| {
+            coord.record_verify(seq_id, tokens)
+        })
     }
 
     /// Exclusive-turn retry wrapper around `SpecPagedCache::reserve_lookahead`.
@@ -1333,85 +1562,192 @@ impl Inkling2Inner {
         // `prepare_turn_per_block_booking_hit_only`, which installs the matched blocks (hot or
         // restored via `arm_state_restore` / `arm_landed_chain`) directly into `seq_id`'s block
         // table and `request_tokens`.
-        let mut global_reclaim_state = ExclusiveReclaimState::default();
-        let restored_global = loop {
-            let (prepared, chain_hot, refused) = {
-                let rt = self
-                    .paged
-                    .as_mut()
-                    .ok_or_else(|| Error::from_reason("Inkling2 paged runtime missing"))?;
-                let chain_hot = rt.state_store.chain_is_hot(&rt.coordinator, hit.id);
-                let full_adapter = rt.coordinator.full_adapter_mut();
-                if !chain_hot {
-                    full_adapter.arm_state_restore(depth);
-                }
-                let bs = full_adapter.block_size().max(1) as usize;
-                let num_blocks = tokens.len().div_ceil(bs);
-                let owned_keys;
-                let keys: &[Vec<u64>] = if extra_keys.len() >= num_blocks {
-                    &extra_keys[..num_blocks]
-                } else {
-                    owned_keys = (0..num_blocks)
-                        .map(|b| extra_keys.get(b).cloned().unwrap_or_default())
-                        .collect::<Vec<_>>();
-                    &owned_keys
-                };
-                let prepared = full_adapter.prepare_turn_per_block_booking_hit_only(
-                    seq_id,
-                    tokens,
-                    total_budget,
-                    keys,
-                    cache_salt,
-                    false,
-                    depth,
-                );
-                let refused = full_adapter.take_block_refusal().is_some();
-                (prepared, chain_hot, refused)
+        //
+        // When registered with the Governor under an active scope claim, wrap Group 0 restore in
+        // `governor::allocate()` (with `Inkling2AllocateUnits` protecting `hit.id` and `seq_id`)
+        // so that under `Pressure::Warning` an `InService` claim frees idle units / receives
+        // `host_exempt = true` and retries with `arm_state_restore(depth)` instead of silently
+        // declining with `state_chain_incomplete`. Under `Pressure::Critical` or unfulfillable
+        // `EngineBudget`, release `seq_id` and fall back cleanly to cold (`Ok(None)`).
+        let restored_global = if let Some((gov, claim, spec)) = self.active_governor_claim() {
+            let refusal_policy = if spec.cls == ClaimClass::InService {
+                Refusal::Waits
+            } else {
+                Refusal::Settled
             };
-            match prepared {
-                Ok(plan) if plan.cached_prefix_len == depth && !plan.continued_live_prefix => {
-                    break plan.cached_prefix_len;
-                }
-                Ok(_) => {
+            let mut units = Inkling2AllocateUnits {
+                inner: self,
+                claimant: seq_id,
+                kept: tokens,
+                protected_store: Some(hit.id),
+            };
+            let allocation =
+                governor_allocate(claim, spec, refusal_policy, false, &mut units, |units| {
+                    let Some(rt) = units.inner.paged.as_mut() else {
+                        return KvAdmission {
+                            result: Err(Error::from_reason("Inkling2 paged runtime missing")),
+                            refusal: None,
+                            failure: None,
+                        };
+                    };
+                    let chain_hot = rt.state_store.chain_is_hot(&rt.coordinator, hit.id);
+                    let full_adapter = rt.coordinator.full_adapter_mut();
+                    full_adapter.clear_refusals();
+                    if !chain_hot {
+                        full_adapter.arm_state_restore(depth);
+                    }
+                    let bs = full_adapter.block_size().max(1) as usize;
+                    let num_blocks = tokens.len().div_ceil(bs);
+                    let owned_keys;
+                    let keys: &[Vec<u64>] = if extra_keys.len() >= num_blocks {
+                        &extra_keys[..num_blocks]
+                    } else {
+                        owned_keys = (0..num_blocks)
+                            .map(|b| extra_keys.get(b).cloned().unwrap_or_default())
+                            .collect::<Vec<_>>();
+                        &owned_keys
+                    };
+                    let prepared = full_adapter.prepare_turn_per_block_booking_hit_only(
+                        seq_id,
+                        tokens,
+                        total_budget,
+                        keys,
+                        cache_salt,
+                        false,
+                        depth,
+                    );
+                    let refusal = full_adapter.take_block_refusal();
+                    match prepared {
+                        Ok(plan)
+                            if plan.cached_prefix_len == depth && !plan.continued_live_prefix =>
+                        {
+                            KvAdmission {
+                                result: Ok(Some(plan.cached_prefix_len)),
+                                refusal: None,
+                                failure: None,
+                            }
+                        }
+                        Ok(_) => {
+                            let _ = rt.coordinator.release_request_all(seq_id);
+                            if refusal.is_some() {
+                                KvAdmission {
+                                    result: Err(Error::from_reason(
+                                        "paged cache could not reserve blocks for state restore",
+                                    )),
+                                    refusal,
+                                    failure: gov.failure(claim.id),
+                                }
+                            } else {
+                                KvAdmission {
+                                    result: Ok(None),
+                                    refusal: None,
+                                    failure: None,
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            let _ = rt.coordinator.release_request_all(seq_id);
+                            let blocked = is_paged_allocation_blocked(&err) || refusal.is_some();
+                            KvAdmission {
+                                result: Err(Error::from_reason(err)),
+                                refusal: blocked.then_some(refusal).flatten(),
+                                failure: blocked.then(|| gov.failure(claim.id)).flatten(),
+                            }
+                        }
+                    }
+                });
+            match allocation.admission.result {
+                Ok(Some(matched)) => matched,
+                Ok(None) | Err(_) => {
                     if let Some(rt) = self.paged.as_mut() {
                         let _ = rt.coordinator.release_request_all(seq_id);
                     }
-                    let can_retry = !chain_hot
-                        && refused
-                        && self.paged.as_ref().is_some_and(|rt| {
-                            rt.exclusive_turn_active && rt.coordinator.can_fit_logical_tokens(depth)
-                        });
-                    if can_retry
-                        && self.try_reclaim_one_for_exclusive(
-                            seq_id,
-                            ExclusiveReclaimScope::Any,
-                            &mut global_reclaim_state,
-                            Some(hit.id),
-                        )
-                    {
-                        continue;
-                    }
                     return Ok(None);
                 }
-                Err(err) => {
-                    if let Some(rt) = self.paged.as_mut() {
-                        let _ = rt.coordinator.release_request_all(seq_id);
+            }
+        } else {
+            let mut global_reclaim_state = ExclusiveReclaimState::default();
+            loop {
+                let (prepared, chain_hot, refused) = {
+                    let rt = self
+                        .paged
+                        .as_mut()
+                        .ok_or_else(|| Error::from_reason("Inkling2 paged runtime missing"))?;
+                    let chain_hot = rt.state_store.chain_is_hot(&rt.coordinator, hit.id);
+                    let full_adapter = rt.coordinator.full_adapter_mut();
+                    if !chain_hot {
+                        full_adapter.arm_state_restore(depth);
                     }
-                    let can_retry = (is_paged_allocation_blocked(&err) || refused)
-                        && self.paged.as_ref().is_some_and(|rt| {
-                            rt.exclusive_turn_active && rt.coordinator.can_fit_logical_tokens(depth)
-                        });
-                    if can_retry
-                        && self.try_reclaim_one_for_exclusive(
-                            seq_id,
-                            ExclusiveReclaimScope::Any,
-                            &mut global_reclaim_state,
-                            Some(hit.id),
-                        )
-                    {
-                        continue;
+                    let bs = full_adapter.block_size().max(1) as usize;
+                    let num_blocks = tokens.len().div_ceil(bs);
+                    let owned_keys;
+                    let keys: &[Vec<u64>] = if extra_keys.len() >= num_blocks {
+                        &extra_keys[..num_blocks]
+                    } else {
+                        owned_keys = (0..num_blocks)
+                            .map(|b| extra_keys.get(b).cloned().unwrap_or_default())
+                            .collect::<Vec<_>>();
+                        &owned_keys
+                    };
+                    let prepared = full_adapter.prepare_turn_per_block_booking_hit_only(
+                        seq_id,
+                        tokens,
+                        total_budget,
+                        keys,
+                        cache_salt,
+                        false,
+                        depth,
+                    );
+                    let refused = full_adapter.take_block_refusal().is_some();
+                    (prepared, chain_hot, refused)
+                };
+                match prepared {
+                    Ok(plan) if plan.cached_prefix_len == depth && !plan.continued_live_prefix => {
+                        break plan.cached_prefix_len;
                     }
-                    return Ok(None);
+                    Ok(_) => {
+                        if let Some(rt) = self.paged.as_mut() {
+                            let _ = rt.coordinator.release_request_all(seq_id);
+                        }
+                        let can_retry = !chain_hot
+                            && refused
+                            && self.paged.as_ref().is_some_and(|rt| {
+                                rt.exclusive_turn_active
+                                    && rt.coordinator.can_fit_logical_tokens(depth)
+                            });
+                        if can_retry
+                            && self.try_reclaim_one_for_exclusive(
+                                seq_id,
+                                ExclusiveReclaimScope::Any,
+                                &mut global_reclaim_state,
+                                Some(hit.id),
+                            )
+                        {
+                            continue;
+                        }
+                        return Ok(None);
+                    }
+                    Err(err) => {
+                        if let Some(rt) = self.paged.as_mut() {
+                            let _ = rt.coordinator.release_request_all(seq_id);
+                        }
+                        let can_retry = (is_paged_allocation_blocked(&err) || refused)
+                            && self.paged.as_ref().is_some_and(|rt| {
+                                rt.exclusive_turn_active
+                                    && rt.coordinator.can_fit_logical_tokens(depth)
+                            });
+                        if can_retry
+                            && self.try_reclaim_one_for_exclusive(
+                                seq_id,
+                                ExclusiveReclaimScope::Any,
+                                &mut global_reclaim_state,
+                                Some(hit.id),
+                            )
+                        {
+                            continue;
+                        }
+                        return Ok(None);
+                    }
                 }
             }
         };
@@ -1445,6 +1781,7 @@ impl Inkling2Inner {
             .as_ref()
             .is_some_and(|rt| rt.exclusive_turn_active);
         let swa_blocks_len = geometry.live_swa_blocks(depth) as usize;
+        let mut tried_swa_governor = false;
         loop {
             let swa_res = {
                 let rt = self
@@ -1465,6 +1802,91 @@ impl Inkling2Inner {
                 Ok(()) => break,
                 Err(err) => {
                     let blocked = is_paged_allocation_blocked(&err.reason);
+                    if blocked
+                        && !tried_swa_governor
+                        && let Some((gov, claim, spec)) = self.active_governor_claim()
+                        && gov.failure(claim.id).is_some()
+                    {
+                        tried_swa_governor = true;
+                        let refusal_policy = if spec.cls == ClaimClass::InService {
+                            Refusal::Waits
+                        } else {
+                            Refusal::Settled
+                        };
+                        let mut units = Inkling2AllocateUnits {
+                            inner: self,
+                            claimant: seq_id,
+                            kept: tokens,
+                            protected_store: Some(hit.id),
+                        };
+                        let allocation = governor_allocate(
+                            claim,
+                            spec,
+                            refusal_policy,
+                            false,
+                            &mut units,
+                            |units| {
+                                let Some(rt) = units.inner.paged.as_mut() else {
+                                    return KvAdmission {
+                                        result: Err(Error::from_reason(
+                                            "Inkling2 paged runtime missing",
+                                        )),
+                                        refusal: None,
+                                        failure: None,
+                                    };
+                                };
+                                if let Some(swa) = rt.coordinator.sliding_adapter() {
+                                    swa.clear_refusals();
+                                }
+                                match install_anchor_swa_and_conv(
+                                    &mut rt.coordinator,
+                                    &mut rt.conv_states,
+                                    &geometry,
+                                    seq_id,
+                                    tokens,
+                                    depth,
+                                    &anchor,
+                                ) {
+                                    Ok(()) => KvAdmission {
+                                        result: Ok(()),
+                                        refusal: None,
+                                        failure: None,
+                                    },
+                                    Err(e) => {
+                                        let failure = gov.failure(claim.id);
+                                        let refusal = if is_paged_allocation_blocked(&e.reason)
+                                            && failure.is_some()
+                                        {
+                                            rt.coordinator.sliding_adapter().and_then(|swa| {
+                                                swa.take_block_refusal().or_else(|| {
+                                                    let avail =
+                                                        swa.block_telemetry().ok().map_or(0, |t| {
+                                                            t.free_blocks
+                                                                .saturating_add(t.evictable_blocks)
+                                                        });
+                                                    Some(BlockRefusal {
+                                                        additional: u32::try_from(swa_blocks_len)
+                                                            .unwrap_or(u32::MAX),
+                                                        available: avail,
+                                                    })
+                                                })
+                                            })
+                                        } else {
+                                            None
+                                        };
+                                        KvAdmission {
+                                            result: Err(e),
+                                            refusal,
+                                            failure,
+                                        }
+                                    }
+                                }
+                            },
+                        );
+                        if allocation.admission.result.is_ok() {
+                            break;
+                        }
+                    }
                     let can_retry = blocked
                         && self.paged.as_ref().is_some_and(|rt| {
                             rt.coordinator.can_fit_sliding_raw_blocks(swa_blocks_len)
@@ -2627,6 +3049,55 @@ impl HybridSchedulerBackend for Inkling2Inner {
             states,
             embeddings: 0,
         })
+    }
+
+    fn dflash2_state_status(&self) -> Option<DFlash2StateStatus> {
+        let rt = self.paged.as_ref()?;
+        let state_store = &rt.state_store;
+        let mut status = DFlash2StateStatus {
+            checkpoint_publications: state_store.checkpoints_published,
+            replay_state_publications: state_store.ordinary_published,
+            ..Default::default()
+        };
+        if let Some(disk) = state_store.disk.as_ref() {
+            let behind = disk.write_behind.snapshot();
+            status.offloads = disk.counters.offloads;
+            status.offload_failures = disk.counters.offload_failures;
+            status.invalidations = disk.counters.invalidations;
+            status.disk_state_publications = disk.counters.disk_state_publications;
+            status.disk = DFlash2DiskStatus {
+                mode: if !disk.tier.is_open() {
+                    DiskMode::Off
+                } else if disk.tier.persistent {
+                    DiskMode::Persistent
+                } else {
+                    DiskMode::Temp
+                },
+                limit_bytes: disk.tier.limit,
+                held_bytes: disk.tier.held,
+                taken_back: disk.counters.adopted,
+                write_behind_waiting: u64::from(behind.waiting),
+                write_behind_durable: behind.durable,
+                write_behind_unneeded: behind.unneeded,
+                write_behind_refused: behind.refused,
+            };
+        }
+        for entry in state_store.store.entries() {
+            status.entries += 1;
+            status.bytes += entry.state_bytes();
+            if let Some(copy) = entry.disk() {
+                status.disk_entries += 1;
+                status.disk_bytes += copy.bytes;
+            }
+            if entry.checkpoint() {
+                status.checkpoint_entries += 1;
+                status.checkpoint_bytes += entry.state_bytes();
+            }
+            if state_store.store.in_use(entry.mark()) {
+                status.in_use += 1;
+            }
+        }
+        Some(status)
     }
 
     fn sync_state_marks(&mut self) {
@@ -11616,10 +12087,11 @@ pub(crate) mod tests {
             .expect("prev_cp");
         let pools_32 = coord.registered_pool_bytes();
 
-        // 1. Tight budget (`room < peak_64`): skipped without allocation, `prev_cp` untouched.
+        // 1. Truly-too-tight budget (`ACTIVE + peak_64 - 1`: even recycling `prev_cp` leaves
+        //    `room < peak_64`): skipped without allocation and `prev_cp` stays untouched.
         let gov_tight = new_gov(&coord);
         let _reg1 = gov_tight
-            .register_model(reg_spec(81, ACTIVE + pools_32 + peak_64 - 1))
+            .register_model(reg_spec(81, ACTIVE + peak_64 - 1))
             .expect("reg1");
         assert!(
             rt.state_store
@@ -19381,6 +19853,674 @@ pub(crate) mod tests {
                 "once waiter releases its hold, 16-row solo tree must succeed with 1 free page in each group"
             );
         }
+    }
+
+    struct PressureGovernorIo {
+        coord: Arc<crate::cache_limit::CacheLimitCoordinator>,
+        active: u64,
+        pressure: std::sync::atomic::AtomicU8,
+    }
+
+    impl PressureGovernorIo {
+        const PHYS: u64 = 32 << 30;
+        const NORMAL: u8 = 0;
+        const WARNING: u8 = 1;
+        const CRITICAL: u8 = 2;
+
+        fn new(
+            coord: Arc<crate::cache_limit::CacheLimitCoordinator>,
+            active: u64,
+            pressure: crate::engine::governor::host::Pressure,
+        ) -> Arc<Self> {
+            use crate::engine::governor::host::Pressure;
+            let p = match pressure {
+                Pressure::Normal => Self::NORMAL,
+                Pressure::Warning => Self::WARNING,
+                Pressure::Critical => Self::CRITICAL,
+            };
+            Arc::new(Self {
+                coord,
+                active,
+                pressure: std::sync::atomic::AtomicU8::new(p),
+            })
+        }
+
+        fn set_pressure(&self, pressure: crate::engine::governor::host::Pressure) {
+            use crate::engine::governor::host::Pressure;
+            let p = match pressure {
+                Pressure::Normal => Self::NORMAL,
+                Pressure::Warning => Self::WARNING,
+                Pressure::Critical => Self::CRITICAL,
+            };
+            self.pressure.store(p, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    impl crate::engine::governor::governor::GovernorIo for PressureGovernorIo {
+        fn stats(&self) -> crate::engine::governor::governor::MemoryStats {
+            crate::engine::governor::governor::MemoryStats {
+                active: self.active,
+                pools: self.coord.registered_pool_bytes(),
+                cache: 0,
+            }
+        }
+
+        fn host(&self) -> crate::engine::governor::governor::HostSample {
+            use crate::engine::governor::host::{HostMemory, Pressure, spare_reserve_bytes};
+            let pressure = match self.pressure.load(std::sync::atomic::Ordering::SeqCst) {
+                Self::WARNING => Pressure::Warning,
+                Self::CRITICAL => Pressure::Critical,
+                _ => Pressure::Normal,
+            };
+            let spare = spare_reserve_bytes(Self::PHYS) + (16 << 30);
+            crate::engine::governor::governor::HostSample {
+                memory: Some(HostMemory {
+                    available: spare,
+                    spare,
+                }),
+                pressure: Some(pressure),
+            }
+        }
+
+        fn now(&self) -> f64 {
+            0.0
+        }
+
+        fn sleep(&self, _: f64) {}
+        fn clear_cache(&self) {}
+        fn set_memory_limit(&self, b: u64) -> u64 {
+            b
+        }
+        fn physical_memory(&self) -> u64 {
+            Self::PHYS
+        }
+    }
+
+    /// Task 3 regression: `HybridSchedulerBackend::dflash2_state_status` exposes live Inkling2
+    /// `entries`, `bytes`, `checkpoint_entries`, `disk_entries`, `disk_bytes`, `offloads`,
+    /// `disk_state_publications`, and `disk.mode` (`Off` vs `Temp` vs `Persistent`) to the
+    /// Governor `/health` surface.
+    #[test]
+    fn dflash2_state_status_reports_live_inkling2_entries_disk_and_mode() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
+            return;
+        }
+        use crate::cache_limit::CacheLimitCoordinator;
+        use crate::disk_tier::store::StateClass;
+        use crate::disk_tier::{CacheDisk, DiskTierOptions};
+        use crate::engine::governor::governor::{DiskMode, Governor, ModelRegistration};
+        use crate::engine::governor::host::Pressure;
+        use crate::engine::hybrid_scheduler::HybridSchedulerBackend;
+        use crate::models::inkling2::kv_cache::{
+            Inkling2KVCacheCoordinator, default_inkling2_kv_format,
+        };
+        use crate::models::inkling2::paged_forward::Inkling2PagedRuntime;
+        use crate::models::inkling2::state_disk::Inkling2StateGeometry;
+
+        let mut inner = build_synthetic_dflash2_inner_with_window(256, None, 16, 4);
+        let recency = Arc::clone(&inner.cache_recency);
+        let kv = Inkling2KVCacheCoordinator::new_extent_grown_for_test(
+            &inner.config,
+            default_inkling2_kv_format(),
+            32,
+            512,
+            32,
+            8,
+            2,
+            16,
+            4,
+            Arc::clone(&recency),
+        )
+        .expect("coord");
+        let mut rt = Inkling2PagedRuntime::from_coordinator(kv, 32, recency);
+        let geom =
+            Inkling2StateGeometry::from_coordinator(&inner.config, &rt.coordinator).expect("geom");
+        rt.state_store.set_geometry(geom);
+        inner.paged = Some(rt);
+
+        // Before attaching a disk tier, `disk.mode` is `Off` and entries are 0.
+        let s0 = HybridSchedulerBackend::dflash2_state_status(&inner).expect("status");
+        assert_eq!(s0.disk.mode, DiskMode::Off);
+        assert_eq!(s0.entries, 0);
+        assert_eq!(s0.disk_entries, 0);
+
+        let temp_root =
+            std::env::temp_dir().join(format!("inkling2-status-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_root).unwrap();
+        let disk_opts = DiskTierOptions {
+            cache_disk: CacheDisk::Bytes(64u64 << 20),
+            persistent: false,
+            cache_dir: None,
+            temp_root: Some(temp_root.clone()),
+        };
+        assert!(inner.attach_state_disk(&disk_opts, || None).is_some());
+
+        let hc = Arc::new(CacheLimitCoordinator::new_for_test());
+        let io = PressureGovernorIo::new(Arc::clone(&hc), 16 << 20, Pressure::Normal);
+        let gov: &'static Governor = Box::leak(Box::new(Governor::new(
+            Arc::clone(&io) as Arc<dyn crate::engine::governor::governor::GovernorIo>
+        )));
+        let reg = gov
+            .register_model(ModelRegistration {
+                model_id: 301,
+                hard_budget: 512 << 20,
+                untracked: 0,
+                page_bytes: 1 << 20,
+            })
+            .expect("reg");
+        inner.memory_registration = Some(reg);
+
+        let conv = crate::models::inkling2::short_conv::Inkling2ShortConvState::new(
+            inner.config.num_layer_visits(),
+            inner.config.sconv_kernel_size,
+            inner.config.num_key_value_heads * inner.config.head_dim,
+            inner.config.hidden_size,
+            crate::array::DType::BFloat16,
+        )
+        .expect("conv");
+        let toks_cp: Vec<u32> = (100u32..164u32).collect();
+        let toks_ssd: Vec<u32> = (200u32..264u32).collect();
+
+        // Capture 1 RAM checkpoint under Normal pressure.
+        {
+            let rt = inner.paged.as_mut().unwrap();
+            rt.state_store.attach_host_budget_to(Arc::clone(&hc));
+            rt.coordinator.reset_scheduled_request(1).unwrap();
+            rt.coordinator.record_tokens_all(1, &toks_cp).unwrap();
+            rt.state_store
+                .capture_boundary_with_window(
+                    &mut rt.coordinator,
+                    &conv,
+                    1,
+                    &toks_cp,
+                    64,
+                    801,
+                    StateClass::Checkpoint,
+                    None,
+                    Some((gov, 301)),
+                )
+                .unwrap()
+                .expect("ram cp");
+        }
+
+        // Capture 1 direct-to-SSD Ordinary entry under Warning pressure.
+        io.set_pressure(Pressure::Warning);
+        {
+            let rt = inner.paged.as_mut().unwrap();
+            rt.coordinator.reset_scheduled_request(2).unwrap();
+            rt.coordinator.record_tokens_all(2, &toks_ssd).unwrap();
+            rt.state_store
+                .capture_boundary_with_window(
+                    &mut rt.coordinator,
+                    &conv,
+                    2,
+                    &toks_ssd,
+                    64,
+                    802,
+                    StateClass::Ordinary,
+                    None,
+                    Some((gov, 301)),
+                )
+                .unwrap()
+                .expect("direct ssd ordinary");
+            let deadline = Instant::now() + Duration::from_secs(10);
+            assert!(rt.state_store.flush_to_disk(&rt.coordinator, deadline));
+        }
+
+        let s1 = HybridSchedulerBackend::dflash2_state_status(&inner).expect("status after");
+        assert_eq!(s1.disk.mode, DiskMode::Temp);
+        assert_eq!(s1.disk.limit_bytes, 64u64 << 20);
+        assert_eq!(s1.entries, 2);
+        assert_eq!(s1.checkpoint_entries, 1);
+        assert!(s1.checkpoint_bytes > 0);
+        assert!(s1.bytes > s1.checkpoint_bytes);
+        assert_eq!(s1.disk_entries, 1);
+        assert!(s1.disk_bytes > 0);
+        assert_eq!(s1.disk_state_publications, 1);
+        assert!(s1.offloads >= 1);
+
+        let _ = inner.close_state_disk(Instant::now() + Duration::from_secs(5));
+        let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    /// Bug #2 regression: `install_state_hit_sync` under `Pressure::Warning` with a small initial
+    /// Group 0 runway (`blockCapacity = 2 < depth / bs = 4`) wraps Group 0 restore in
+    /// `governor::allocate()`, receives `host_exempt = true` for `InService`, grows the pool, and
+    /// restores the full 128-token SSD chain instead of declining with `state_chain_incomplete`.
+    /// Under `Pressure::Critical`, `HostRule` still rejects even with `host_exempt = true` and
+    /// `install_state_hit_sync` releases `seq_id` and falls back cleanly to cold (`0` cached).
+    #[test]
+    fn install_state_hit_sync_under_warning_grows_pool_and_restores_full_ssd_chain() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
+            return;
+        }
+        use crate::cache_limit::CacheLimitCoordinator;
+        use crate::disk_tier::store::StateClass;
+        use crate::disk_tier::{CacheDisk, DiskTierOptions, PersistentIdentity};
+        use crate::engine::governor::governor::{Governor, ModelRegistration, Scope};
+        use crate::engine::governor::host::Pressure;
+        use crate::engine::governor::ledger::{
+            ClaimClass, ClaimRank, ClaimSpec, NeedTiming, ReachClass,
+        };
+        use crate::models::inkling2::kv_cache::{
+            Inkling2KVCacheCoordinator, default_inkling2_kv_format,
+        };
+        use crate::models::inkling2::paged_forward::Inkling2PagedRuntime;
+        use crate::models::inkling2::state_disk::Inkling2StateGeometry;
+
+        let temp_root = std::env::temp_dir().join(format!(
+            "inkling2-bug2-install-warning-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let cache_dir = temp_root.join("cache");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+
+        let fp = mlx_paged_attn::ColdCacheFingerprint::from_components([
+            b"inkling2-bug2-install-warning-v1".as_slice(),
+        ]);
+        let make_identity = move || {
+            Some(PersistentIdentity {
+                namespace: fp.to_hex()[..32].to_string(),
+                state: fp,
+                kv: fp,
+            })
+        };
+        let disk_opts = DiskTierOptions {
+            cache_disk: CacheDisk::Bytes(128u64 << 20),
+            persistent: true,
+            cache_dir: Some(cache_dir),
+            temp_root: Some(temp_root.clone()),
+        };
+
+        let tokens_128: Vec<u32> = (1000u32..1128u32).collect();
+        let query_132: Vec<u32> = (1000u32..1132u32).collect();
+        const SALT: u64 = 90210;
+
+        // 1. Seed a durable 128-token (4-block) anchor + Global KV chain on persistent SSD.
+        {
+            let mut seed_inner = build_synthetic_dflash2_inner_with_window(256, None, 16, 4);
+            let recency = Arc::clone(&seed_inner.cache_recency);
+            let kv = Inkling2KVCacheCoordinator::new_extent_grown_for_test(
+                &seed_inner.config,
+                default_inkling2_kv_format(),
+                32,
+                512,
+                32,
+                8,
+                2,
+                16,
+                4,
+                Arc::clone(&recency),
+            )
+            .expect("seed coord");
+            let mut rt = Inkling2PagedRuntime::from_coordinator(kv, 32, recency);
+            let geom = Inkling2StateGeometry::from_coordinator(&seed_inner.config, &rt.coordinator)
+                .expect("seed geom");
+            rt.state_store.set_geometry(geom);
+            seed_inner.paged = Some(rt);
+            assert!(
+                seed_inner
+                    .attach_state_disk(&disk_opts, make_identity)
+                    .is_some()
+            );
+            let conv = crate::models::inkling2::short_conv::Inkling2ShortConvState::new(
+                seed_inner.config.num_layer_visits(),
+                seed_inner.config.sconv_kernel_size,
+                seed_inner.config.num_key_value_heads * seed_inner.config.head_dim,
+                seed_inner.config.hidden_size,
+                crate::array::DType::BFloat16,
+            )
+            .expect("conv");
+            let rt = seed_inner.paged.as_mut().unwrap();
+            rt.coordinator.reset_scheduled_request(1).unwrap();
+            rt.coordinator.record_tokens_all(1, &tokens_128).unwrap();
+            rt.state_store
+                .capture_boundary(
+                    &mut rt.coordinator,
+                    &conv,
+                    1,
+                    &tokens_128,
+                    128,
+                    SALT,
+                    StateClass::Ordinary,
+                    None,
+                )
+                .unwrap()
+                .expect("seed anchor");
+            assert!(
+                rt.state_store
+                    .flush_to_disk(&rt.coordinator, Instant::now() + Duration::from_secs(10))
+            );
+            assert!(seed_inner.close_state_disk(Instant::now() + Duration::from_secs(5)));
+        }
+
+        // Helper: open a fresh Inkling2Inner with a SMALL initial Group 0 runway (2 blocks = 64
+        // tokens < 4 blocks = 128 tokens!), attach the persistent SSD tier, adopt the 128-token
+        // anchor, and attach `gov` as `PoolAdmission` on both KV groups.
+        let open_small_runway = |pressure: Pressure, model_id: u64| {
+            let hc = Arc::new(CacheLimitCoordinator::new_for_test());
+            let io = PressureGovernorIo::new(Arc::clone(&hc), 16 << 20, Pressure::Normal);
+            let gov: &'static Governor = Box::leak(Box::new(Governor::new(
+                Arc::clone(&io) as Arc<dyn crate::engine::governor::governor::GovernorIo>
+            )));
+            let reg = gov
+                .register_model(ModelRegistration {
+                    model_id,
+                    hard_budget: 512 << 20,
+                    untracked: 0,
+                    page_bytes: 1 << 20,
+                })
+                .expect("reg");
+
+            let mut inner = build_synthetic_dflash2_inner_with_window(256, None, 16, 4);
+            let recency = Arc::clone(&inner.cache_recency);
+            let mut kv = Inkling2KVCacheCoordinator::new_extent_grown_for_test(
+                &inner.config,
+                default_inkling2_kv_format(),
+                32,
+                512,
+                32,
+                2,  // max_concurrent_sequences
+                2,  // small initial Group 0 runway: 2 blocks (< 4 blocks needed!)
+                16, // full_max_blocks (512 tokens)
+                2,  // full_extent_blocks
+                Arc::clone(&recency),
+            )
+            .expect("small-runway coord");
+            for gid in 0..kv.groups().len() {
+                kv.adapter_mut(gid).unwrap().set_admission(Arc::new(gov));
+            }
+            let mut rt = Inkling2PagedRuntime::from_coordinator(kv, 32, recency);
+            let geom = Inkling2StateGeometry::from_coordinator(&inner.config, &rt.coordinator)
+                .expect("geom");
+            rt.state_store.set_geometry(geom);
+            rt.state_store.attach_host_budget_to(Arc::clone(&hc));
+            inner.paged = Some(rt);
+            inner.memory_registration = Some(reg);
+            assert!(inner.attach_state_disk(&disk_opts, make_identity).is_some());
+            {
+                let st = &inner.paged.as_ref().unwrap().state_store;
+                assert_eq!(
+                    st.disk_counters().adopted,
+                    1,
+                    "attach_state_disk must adopt the 128-token SSD anchor"
+                );
+                assert_eq!(st.store.entries().count(), 1);
+            }
+
+            io.set_pressure(pressure);
+            (inner, gov, io)
+        };
+
+        // 2. Under `Pressure::Warning` with an `InService` scope claim:
+        //    `install_state_hit_sync` grows Group 0 from 2 -> >= 4 blocks via `allocate()`
+        //    (`host_exempt = true`) and restores the FULL 128-token SSD chain!
+        {
+            let (mut inner, gov, _io) = open_small_runway(Pressure::Warning, 311);
+            assert_eq!(
+                inner
+                    .paged
+                    .as_ref()
+                    .unwrap()
+                    .coordinator
+                    .full_adapter()
+                    .block_telemetry()
+                    .unwrap()
+                    .total_blocks,
+                2
+            );
+            let claim = gov.open(
+                ClaimSpec {
+                    cls: ClaimClass::InService,
+                    request_id: 1,
+                    rank: ClaimRank::default(),
+                    reach: ReachClass::InUse,
+                    timing: NeedTiming::CanWait,
+                },
+                311,
+            );
+            let prefix = {
+                let _scope = Scope::enter(claim.claim());
+                inner
+                    .prepare_prefix_sync(2, &query_132, true, SALT)
+                    .expect("prepare_prefix_sync under Warning")
+            };
+            assert_eq!(
+                prefix.effective_cached_prefix_len, 128,
+                "install_state_hit_sync must grow pool under Warning and restore full 128-token SSD chain"
+            );
+            assert!(
+                inner
+                    .paged
+                    .as_ref()
+                    .unwrap()
+                    .coordinator
+                    .full_adapter()
+                    .block_telemetry()
+                    .unwrap()
+                    .total_blocks
+                    >= 4,
+                "Group 0 pool must have grown to hold the 4 restored blocks"
+            );
+            let _ = inner.close_state_disk(Instant::now() + Duration::from_secs(5));
+        }
+
+        // 3. Under `Pressure::Critical`: even `InService` with `host_exempt = true` is rejected by
+        //    `HostRule`; `install_state_hit_sync` releases `seq_id` cleanly and falls back to cold
+        //    (`effective_cached_prefix_len == 0`) without growing the pool.
+        {
+            let (mut inner, gov, _io) = open_small_runway(Pressure::Critical, 312);
+            let claim = gov.open(
+                ClaimSpec {
+                    cls: ClaimClass::InService,
+                    request_id: 2,
+                    rank: ClaimRank::default(),
+                    reach: ReachClass::InUse,
+                    timing: NeedTiming::CanWait,
+                },
+                312,
+            );
+            let prefix = {
+                let _scope = Scope::enter(claim.claim());
+                inner
+                    .prepare_prefix_sync(3, &query_132, true, SALT)
+                    .expect("prepare_prefix_sync under Critical must fall back cleanly to cold")
+            };
+            assert_eq!(
+                prefix.effective_cached_prefix_len, 0,
+                "Critical pressure must fall back to cold instead of blindly allocating"
+            );
+            assert_eq!(
+                inner
+                    .paged
+                    .as_ref()
+                    .unwrap()
+                    .coordinator
+                    .full_adapter()
+                    .block_telemetry()
+                    .unwrap()
+                    .total_blocks,
+                2,
+                "Critical pressure must not grow the pool"
+            );
+            let _ = inner.close_state_disk(Instant::now() + Duration::from_secs(5));
+        }
+
+        let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    /// Bug #3 regression: `record_tokens_all_exclusive` and `record_verify_exclusive` under
+    /// `Pressure::Warning` with a small initial runway (`initial_blocks = 2 < needed`) grow the
+    /// pool via `governor::allocate()` (`host_exempt = true` for `InService`) instead of failing
+    /// with bogus `context_length_exceeded`. Under `Pressure::Critical`, `HostRule` still rejects
+    /// pool growth even with `host_exempt = true`.
+    #[test]
+    fn record_tokens_all_and_verify_exclusive_under_warning_grow_via_governor_and_reject_critical()
+    {
+        if !crate::engine::persistence::paged_kv_backend_available() {
+            return;
+        }
+        use crate::cache_limit::CacheLimitCoordinator;
+        use crate::engine::governor::governor::{Governor, ModelRegistration, Scope};
+        use crate::engine::governor::host::Pressure;
+        use crate::engine::governor::ledger::{
+            ClaimClass, ClaimRank, ClaimSpec, NeedTiming, ReachClass,
+        };
+        use crate::engine::scheduler::is_paged_allocation_blocked;
+        use crate::models::inkling2::kv_cache::{
+            Inkling2KVCacheCoordinator, default_inkling2_kv_format,
+        };
+        use crate::models::inkling2::paged_forward::Inkling2PagedRuntime;
+
+        let hc = Arc::new(CacheLimitCoordinator::new_for_test());
+        let io = PressureGovernorIo::new(Arc::clone(&hc), 16 << 20, Pressure::Normal);
+        let gov: &'static Governor = Box::leak(Box::new(Governor::new(
+            Arc::clone(&io) as Arc<dyn crate::engine::governor::governor::GovernorIo>
+        )));
+        let reg = gov
+            .register_model(ModelRegistration {
+                model_id: 321,
+                hard_budget: 512 << 20,
+                untracked: 0,
+                page_bytes: 1 << 20,
+            })
+            .expect("reg");
+
+        let mut inner = build_synthetic_dflash2_inner_with_window(256, None, 16, 4);
+        let recency = Arc::clone(&inner.cache_recency);
+        let mut kv = Inkling2KVCacheCoordinator::new_extent_grown_for_test(
+            &inner.config,
+            default_inkling2_kv_format(),
+            32,
+            512,
+            32,
+            2,  // max_concurrent_sequences
+            2,  // small initial Group 0 runway (2 blocks = 64 tokens)
+            16, // full_max_blocks (512 tokens)
+            2,  // full_extent_blocks
+            Arc::clone(&recency),
+        )
+        .expect("coord");
+        for gid in 0..kv.groups().len() {
+            kv.adapter_mut(gid).unwrap().set_admission(Arc::new(gov));
+        }
+        let mut rt = Inkling2PagedRuntime::from_coordinator(kv, 32, recency);
+        rt.exclusive_turn_active = true;
+        rt.coordinator.reset_scheduled_request(1).unwrap();
+        inner.paged = Some(rt);
+        inner.memory_registration = Some(reg);
+
+        let claim = gov.open(
+            ClaimSpec {
+                cls: ClaimClass::InService,
+                request_id: 1,
+                rank: ClaimRank::default(),
+                reach: ReachClass::InUse,
+                timing: NeedTiming::CanWait,
+            },
+            321,
+        );
+
+        // 1. Under `Pressure::Warning`: `record_tokens_all_exclusive` for 96 tokens (3 blocks > 2)
+        //    grows BOTH Group 0 and Group 1 via `governor::allocate()` (`host_exempt = true`)!
+        io.set_pressure(Pressure::Warning);
+        let toks_96: Vec<u32> = (10u32..106u32).collect();
+        {
+            let _scope = Scope::enter(claim.claim());
+            inner.record_tokens_all_exclusive(1, &toks_96).expect(
+                "record_tokens_all_exclusive must grow pool under Warning via governor::allocate()",
+            );
+        }
+        assert_eq!(
+            inner
+                .paged
+                .as_ref()
+                .unwrap()
+                .coordinator
+                .request_token_count_all(1)
+                .unwrap(),
+            96
+        );
+        assert!(
+            inner
+                .paged
+                .as_ref()
+                .unwrap()
+                .coordinator
+                .full_adapter()
+                .block_telemetry()
+                .unwrap()
+                .total_blocks
+                >= 3
+        );
+
+        // 2. Under `Pressure::Warning`: `record_verify_exclusive` pushing past the new pool
+        //    capacity (another 64 tokens -> 160 tokens = 5 blocks) also grows via `allocate()`!
+        let toks_64: Vec<u32> = (200u32..264u32).collect();
+        {
+            use crate::engine::spec_paged::SpecPagedCache;
+            let _scope = Scope::enter(claim.claim());
+            let ticket = inner.record_verify_exclusive(1, &toks_64).expect(
+                "record_verify_exclusive must grow pool under Warning via governor::allocate()",
+            );
+            assert_eq!(ticket.pre_attn_tokens(), 96);
+            inner
+                .paged
+                .as_mut()
+                .unwrap()
+                .coordinator
+                .commit_cycle(1, ticket, toks_64.len())
+                .expect("commit_cycle");
+        }
+        assert_eq!(
+            inner
+                .paged
+                .as_ref()
+                .unwrap()
+                .coordinator
+                .request_token_count_all(1)
+                .unwrap(),
+            160
+        );
+
+        // 3. Under `Pressure::Critical`: growing beyond the currently allocated pool capacity MUST
+        //    fail cleanly (never blindly allocating under Critical).
+        io.set_pressure(Pressure::Critical);
+        let cap_before = inner
+            .paged
+            .as_ref()
+            .unwrap()
+            .coordinator
+            .full_adapter()
+            .block_telemetry()
+            .unwrap()
+            .total_blocks;
+        let additional_tokens = (cap_before * 32).saturating_sub(160) + 32;
+        assert!(160 + additional_tokens <= 512);
+        let overflow_tokens: Vec<u32> = (500u32..500u32 + additional_tokens).collect();
+        {
+            let _scope = Scope::enter(claim.claim());
+            let err = inner
+                .record_tokens_all_exclusive(1, &overflow_tokens)
+                .expect_err("Critical pressure must refuse pool growth");
+            assert!(
+                is_paged_allocation_blocked(&err),
+                "unexpected error under Critical pressure: {err}"
+            );
+        }
+        assert_eq!(
+            inner
+                .paged
+                .as_ref()
+                .unwrap()
+                .coordinator
+                .full_adapter()
+                .block_telemetry()
+                .unwrap()
+                .total_blocks,
+            cap_before,
+            "Critical pressure must not grow the pool"
+        );
     }
 }
 

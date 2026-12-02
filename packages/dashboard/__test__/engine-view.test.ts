@@ -1,8 +1,11 @@
 import { describe, expect, expectTypeOf, it } from 'vite-plus/test';
 
 import type * as Worker from '../src/api/handlers/runtime.js';
+import type * as Live from '../src/live.js';
 import {
   batchUse,
+  engineSummary,
+  governorAlertKind,
   historyTotals,
   memoryPoints,
   nativeErrorText,
@@ -18,7 +21,7 @@ import {
 } from '../ui/src/lib/engine-view.js';
 import type { LiveSample } from '../ui/src/lib/live-history.js';
 import type * as Page from '../ui/src/lib/types.js';
-import { GIB, live, process, runtimeSeries, sched } from './helpers/observability-fixtures.js';
+import { GIB, governor, live, process, runtimeSeries, sched } from './helpers/observability-fixtures.js';
 
 function sample(t: number, outputTps: number | null, pid: number | null = 812): LiveSample {
   return {
@@ -133,6 +136,34 @@ describe('the page copies of the runtime series types', () => {
     expectTypeOf<Page.SchedSnapshot>().toEqualTypeOf<Worker.SchedSnapshot>();
     // `branded`: the worker's delta is an intersection; compare the resolved shape.
     expectTypeOf<Page.RuntimeSeries['sched']>().branded.toEqualTypeOf<Worker.RuntimeSeries['sched']>();
+    expectTypeOf<Page.RuntimeLiveGovernor>().toEqualTypeOf<Live.RuntimeLiveGovernor>();
+    expectTypeOf<Page.RuntimeProcessLive['governor']>().toEqualTypeOf<Live.RuntimeProcessLive['governor']>();
+  });
+});
+
+describe('governorAlertKind and engineSummary', () => {
+  it('classifies governor pressure states and mentions active pressure in engineSummary', () => {
+    expect(governorAlertKind(null)).toBe('none');
+    expect(governorAlertKind(governor())).toBe('none');
+    expect(governorAlertKind(governor({ pressure: 'warning' }))).toBe('warning');
+    expect(governorAlertKind(governor({ hostPressure: 'warning' }))).toBe('warning');
+    expect(governorAlertKind(governor({ growthAllowed: false }))).toBe('warning');
+    expect(governorAlertKind(governor({ pressure: 'warning', publicationsRefused: 2 }))).toBe('refused');
+    expect(governorAlertKind(governor({ pressure: 'critical', publicationsRefused: 2 }))).toBe('critical');
+    expect(governorAlertKind(governor({ hostPressure: 'critical' }))).toBe('critical');
+    expect(governorAlertKind(governor({ metalOutOfMemory: 1 }))).toBe('critical');
+
+    const snapshot = live();
+    expect(engineSummary(snapshot, process({ governor: governor() }))).not.toContain('pressure');
+    expect(engineSummary(snapshot, process({ governor: governor({ pressure: 'warning' }) }))).toContain(
+      'Memory pressure is high.',
+    );
+    expect(engineSummary(snapshot, process({ governor: governor({ publicationsRefused: 3 }) }))).toContain(
+      'Prefix cache limited by memory (3 saves blocked).',
+    );
+    expect(engineSummary(snapshot, process({ governor: governor({ pressure: 'critical' }) }))).toContain(
+      'Memory pressure is critical.',
+    );
   });
 });
 

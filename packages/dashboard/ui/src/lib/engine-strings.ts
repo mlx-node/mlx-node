@@ -71,4 +71,37 @@ export const ENGINE = {
     poolsHint: 'limit of {n} paged models',
     poolsHintOne: 'limit of 1 paged model',
   },
+  memoryPressure: {
+    criticalTitle: 'Memory pressure is critical',
+    criticalBody:
+      'System memory is critically low. Prefix cache saves and KV pool growth are paused until memory frees up.',
+    criticalOomBody:
+      'System memory is critically low ({oom} Metal out-of-memory {oomNoun}). Prefix cache saves and KV pool growth are paused until memory frees up.',
+    refusedTitle: 'Prefix cache limited by memory',
+    refusedBody:
+      'Memory pressure blocked {refused} prefix cache {saveNoun}. Close heavy apps or free memory to avoid slower prefills.',
+    refusedBodyWithSpare:
+      'Memory pressure blocked {refused} prefix cache {saveNoun} ({spare} spare). Close heavy apps or free memory to avoid slower prefills.',
+    refusedBodyWithSpareReserve:
+      'Memory pressure blocked {refused} prefix cache {saveNoun} ({spare} spare, {reserve} reserve). Close heavy apps or free memory to avoid slower prefills.',
+    warningTitle: 'Memory pressure is high',
+    warningSpillBody:
+      'System memory is tight ({spare} spare). Prefix cache states are spilling to SSD ({spilled} saved to disk) to stay within memory limits.',
+    warningSpillBodyNoSpare:
+      'System memory is tight. Prefix cache states are spilling to SSD ({spilled} saved to disk) to stay within memory limits.',
+    warningBody:
+      'System memory is tight ({spare} spare). In-memory cache growth is paused; close unused apps if prefills slow down.',
+    warningBodyNoSpare:
+      'System memory is tight. In-memory cache growth is paused; close unused apps if prefills slow down.',
+    hostMemory: 'Host memory',
+    prefixCache: 'Prefix cache',
+    normal: 'Normal',
+    high: 'High',
+    critical: 'Critical',
+    cacheLimited: 'Cache limited',
+    spareHint: '{spare} spare',
+    reserveHint: '{reserve} reserve',
+    refusedCount: '{n} {saveNoun} blocked',
+    spilledCount: '{n} saved to SSD',
+  },
 } as const;

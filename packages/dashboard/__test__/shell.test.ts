@@ -209,6 +209,7 @@ function process(overrides: Partial<RuntimeProcessLive> = {}): RuntimeProcessLiv
     coldCapture: { blocks: 63_125, ms: 10_000 },
     health: 'ok',
     mem: { active: 1, peak: 1, cache: 0, wiredLimit: 1, rss: 1 },
+    governor: null,
     work: { ms: { loading: 0, waiting: 0, prepare: 0, prefill: 0, decode: 0, running: 0 } },
     rates: { windowMs: 10_000, outputTps: null, prefillTps: null },
     loading: [],

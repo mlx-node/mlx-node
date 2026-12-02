@@ -13,7 +13,16 @@ import type { RuntimeLive, RuntimeSeries, SupervisorLive } from '../ui/src/lib/t
 import Engine from '../ui/src/pages/engine.js';
 import { loadColumnsOf, procColumnsOf } from '../ui/src/pages/engine/history-section.js';
 import { cssRules, cssValue } from './helpers/css-rules.js';
-import { liveModel, liveTurn, live, process, runtimeSeries, sched } from './helpers/observability-fixtures.js';
+import {
+  GIB,
+  governor,
+  liveModel,
+  liveTurn,
+  live,
+  process,
+  runtimeSeries,
+  sched,
+} from './helpers/observability-fixtures.js';
 import {
   byLabel,
   byRole,
@@ -669,5 +678,110 @@ describe('Engine page', () => {
     );
     expect(regions).toHaveLength(1);
     expect(regions[0].getAttribute('aria-live')).toBe('polite');
+  });
+
+  it('shows memory pressure alerts, Memory panel badges, and preserves the single aria-live region', async () => {
+    const page = await mountEngine();
+    const liveRegions = () =>
+      [...page.container.querySelectorAll('[aria-live]')].filter((node) => node.getAttribute('aria-live') !== 'off');
+
+    // 1) Healthy governor: no alert, Memory panel shows Normal host memory and no Prefix cache row.
+    await push(live({ processes: [process({ governor: governor({ hostSpareBytes: 18 * GIB }) })] }), (text) =>
+      text.includes('Host memory'),
+    );
+    expect(page.text()).not.toContain(ENGINE.memoryPressure.warningTitle);
+    expect(page.text()).not.toContain(ENGINE.memoryPressure.refusedTitle);
+    expect(page.text()).not.toContain(ENGINE.memoryPressure.criticalTitle);
+    const healthyRows = keyValueRows(page.container, 'Memory');
+    expect(healthyRows.get('Host memory')).toContain('Normal · 18.0 GB spare');
+    expect(healthyRows.has('Prefix cache')).toBe(false);
+
+    // 2) Warning pressure (no SSD spill): warning alert + High badge in Memory panel.
+    await push(
+      live({
+        processes: [
+          process({
+            governor: governor({
+              pressure: 'warning',
+              hostPressure: 'warning',
+              growthAllowed: false,
+              hostSpareBytes: 2 * GIB,
+            }),
+          }),
+        ],
+      }),
+      (text) => text.includes(ENGINE.memoryPressure.warningTitle),
+    );
+    expect(page.text()).toContain('System memory is tight (2.0 GB spare). In-memory cache growth is paused');
+    expect(keyValueRows(page.container, 'Memory').get('Host memory')).toContain('High2.0 GB spare');
+    expect(liveRegions()).toHaveLength(1);
+    expect(liveRegions()[0].textContent).toContain('Memory pressure is high.');
+
+    // 3) Warning pressure with SSD spilling: SSD-spill copy + Prefix cache row.
+    await push(
+      live({
+        processes: [
+          process({
+            governor: governor({
+              pressure: 'warning',
+              hostPressure: 'warning',
+              growthAllowed: false,
+              hostSpareBytes: 2 * GIB,
+              diskStatePublications: 5,
+            }),
+          }),
+        ],
+      }),
+      (text) => text.includes('spilling to SSD'),
+    );
+    expect(page.text()).toContain('Prefix cache states are spilling to SSD (5 saved to disk)');
+    expect(keyValueRows(page.container, 'Memory').get('Prefix cache')).toContain('5 saved to SSD');
+
+    // 4) Refused prefix cache saves (non-critical): refused alert + Cache limited badge.
+    await push(
+      live({
+        processes: [
+          process({
+            governor: governor({
+              pressure: 'warning',
+              hostPressure: 'warning',
+              growthAllowed: false,
+              hostSpareBytes: 2 * GIB,
+              hostSpareReserveBytes: 4 * GIB,
+              publicationsRefused: 3,
+              diskStatePublications: 5,
+            }),
+          }),
+        ],
+      }),
+      (text) => text.includes(ENGINE.memoryPressure.refusedTitle),
+    );
+    expect(page.text()).toContain('Memory pressure blocked 3 prefix cache saves (2.0 GB spare, 4.0 GB reserve).');
+    expect(keyValueRows(page.container, 'Memory').get('Prefix cache')).toContain('Cache limited3 saves blocked');
+    expect(liveRegions()).toHaveLength(1);
+    expect(liveRegions()[0].textContent).toContain('Prefix cache limited by memory (3 saves blocked).');
+
+    // 5) Critical pressure: danger alert (role="alert") + Critical badge, still exactly one aria-live region.
+    await push(
+      live({
+        processes: [
+          process({
+            governor: governor({
+              pressure: 'critical',
+              hostPressure: 'critical',
+              growthAllowed: false,
+              hostSpareBytes: 512 * 1024 * 1024,
+              publicationsRefused: 3,
+            }),
+          }),
+        ],
+      }),
+      (text) => text.includes(ENGINE.memoryPressure.criticalTitle),
+    );
+    expect(byRole(page.container, 'alert')?.textContent).toContain(ENGINE.memoryPressure.criticalBody);
+    expect(keyValueRows(page.container, 'Memory').get('Host memory')).toContain('Critical512 MB spare');
+    expect(liveRegions()).toHaveLength(1);
+    expect(liveRegions()[0].getAttribute('aria-live')).toBe('polite');
+    expect(liveRegions()[0].textContent).toContain('Memory pressure is critical.');
   });
 });

@@ -1,12 +1,13 @@
 import { useMemo, type ReactElement } from 'react';
 
 import { PHASE_BANDS } from '../../components/arc-x/activity-strip/phase-stack';
-import { KeyValue } from '../../components/arc-x/key-value/key-value';
+import { KeyValue, type KeyValueItem } from '../../components/arc-x/key-value/key-value';
 import { LiveStream, type LiveStreamReadout } from '../../components/arc-x/live-stream/live-stream';
 import { EngineStateBadge } from '../../components/arc-x/live-turn-row/live-turn-row';
 import { MetricTicker, type TickerItem } from '../../components/arc-x/metric-ticker/metric-ticker';
 import { Panel } from '../../components/arc-x/panel/panel';
 import { Meter, SplitBar } from '../../components/arc-x/split-bar/split-bar';
+import { Badge } from '../../components/arc/badge/badge';
 import { fill } from '../../lib/chat-strings';
 import { ENGINE } from '../../lib/engine-strings';
 import { engineState, nowItems, procKeyOf, rateText, stackPoints } from '../../lib/engine-view';
@@ -15,8 +16,86 @@ import type { LiveSample } from '../../lib/live-history';
 import { LANES, METRIC } from '../../lib/metric-strings';
 import { axisNumber } from '../../lib/metrics-view';
 import { SERIES_A, SERIES_B } from '../../lib/series';
-import type { RuntimeLive, RuntimeProcessLive, RuntimeSeries } from '../../lib/types';
+import type { RuntimeLive, RuntimeLiveGovernor, RuntimeProcessLive, RuntimeSeries } from '../../lib/types';
 import { PageGrid } from '../../shell/page';
+
+function HostPressureValue({ governor }: { governor: RuntimeLiveGovernor }): ReactElement {
+  const M = ENGINE.memoryPressure;
+  const spare =
+    governor.hostSpareBytes === null ? null : fill(M.spareHint, { spare: formatBytes(governor.hostSpareBytes) });
+  const critical =
+    governor.pressure === 'critical' || governor.hostPressure === 'critical' || governor.metalOutOfMemory > 0;
+  const elevated = governor.pressure === 'warning' || governor.hostPressure === 'warning' || !governor.growthAllowed;
+  if (critical) {
+    return (
+      <span className="inline-flex items-center gap-1.5 whitespace-nowrap">
+        <Badge size="sm" tone="danger">
+          {M.critical}
+        </Badge>
+        {spare}
+      </span>
+    );
+  }
+  if (elevated || governor.publicationsRefused > 0) {
+    return (
+      <span className="inline-flex items-center gap-1.5 whitespace-nowrap">
+        <Badge size="sm" tone="warning">
+          {elevated ? M.high : M.cacheLimited}
+        </Badge>
+        {spare}
+      </span>
+    );
+  }
+  return <>{spare === null ? M.normal : `${M.normal} · ${spare}`}</>;
+}
+
+function governorMemoryRows(governor: RuntimeLiveGovernor | null): KeyValueItem[] {
+  if (governor === null) return [];
+  const M = ENGINE.memoryPressure;
+  const rows: KeyValueItem[] = [
+    {
+      key: 'host-memory',
+      label: M.hostMemory,
+      value: <HostPressureValue governor={governor} />,
+      hint:
+        governor.hostSpareReserveBytes > 0
+          ? fill(M.reserveHint, { reserve: formatBytes(governor.hostSpareReserveBytes) })
+          : undefined,
+      numeric: true,
+    },
+  ];
+  if (governor.publicationsRefused > 0 || governor.diskStatePublications > 0) {
+    const refusedText =
+      governor.publicationsRefused > 0
+        ? fill(M.refusedCount, {
+            n: formatNumber(governor.publicationsRefused),
+            saveNoun: governor.publicationsRefused === 1 ? 'save' : 'saves',
+          })
+        : null;
+    const spilledText =
+      governor.diskStatePublications > 0
+        ? fill(M.spilledCount, { n: formatNumber(governor.diskStatePublications) })
+        : null;
+    rows.push({
+      key: 'prefix-cache',
+      label: M.prefixCache,
+      value:
+        refusedText !== null ? (
+          <span className="inline-flex items-center gap-1.5 whitespace-nowrap">
+            <Badge size="sm" tone="warning">
+              {M.cacheLimited}
+            </Badge>
+            {refusedText}
+          </span>
+        ) : (
+          spilledText
+        ),
+      hint: refusedText !== null ? (spilledText ?? undefined) : undefined,
+      numeric: true,
+    });
+  }
+  return rows;
+}
 
 export function NowTicker({
   live,
@@ -165,6 +244,7 @@ export function RateAndMemory({
                       : fill(ENGINE.memory.poolsHint, { n: formatNumber(pools.length) }),
                 numeric: true,
               },
+              ...governorMemoryRows(process.governor),
             ]}
           />
         </div>
