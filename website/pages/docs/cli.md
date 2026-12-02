@@ -103,8 +103,8 @@ Each of these is a library too: [@mlx-node/tts](/docs/tts), [@mlx-node/rerank](/
 | ------------------------------------------------------------------------------- | --------------------------------------------------------------------- |
 | Models                                                                          | `~/.mlx-node/models` (`MLX_MODELS_DIR` changes it)                    |
 | The agent                                                                       | `~/.mlx-node/bin`                                                     |
-| The disk state cache of Qwen3.5-family models, Qwen3.8-Flash-Next and Hy4-flash | `~/.mlx-node/cache/prefix-cache` (`mlx serve --cache-dir` changes it) |
-| The disk KV cache of Qwen3, Gemma 4, Muse-Glimmer and LFM2                      | `~/.mlx-node/cache/paged`                                             |
+| The disk state cache of Qwen3.5-family models, Qwen3.8-Flash-Next and Hy4-flash | `~/.cache/mlx-node/prefix-cache` (`mlx serve --cache-dir` changes it) |
+| The disk KV cache of Qwen3, Gemma 4, Muse-Glimmer and LFM2                      | `~/.cache/mlx-node/paged`                                             |
 | Server logs with `--verbose`                                                    | `~/.mlx-node/logs/<time>`                                             |
 
 ## Go deeper

@@ -1636,6 +1636,19 @@ fn is_plain_dir_non_unix(meta: &fs::Metadata) -> bool {
     meta.is_dir() && !meta.file_type().is_symlink()
 }
 
+/// The mlx-node cache root, `$HOME/.cache/mlx-node` (Windows: `HOME`, else
+/// `USERPROFILE`). Every automatic cache lives in a child of it.
+pub fn default_cache_root() -> Result<PathBuf, String> {
+    #[cfg(windows)]
+    let home = resolve_home_dir(std::env::var_os("HOME"), std::env::var_os("USERPROFILE"))?;
+    #[cfg(not(windows))]
+    let home = PathBuf::from(
+        std::env::var_os("HOME")
+            .ok_or_else(|| "HOME is not set; cannot locate the cache".to_string())?,
+    );
+    Ok(home.join(".cache").join("mlx-node"))
+}
+
 #[cfg(windows)]
 fn resolve_home_dir(
     home: Option<std::ffi::OsString>,
@@ -1644,9 +1657,7 @@ fn resolve_home_dir(
     home.filter(|value| !value.is_empty())
         .or_else(|| userprofile.filter(|value| !value.is_empty()))
         .map(PathBuf::from)
-        .ok_or_else(|| {
-            "neither HOME nor USERPROFILE is set; cannot locate the paged cache".to_string()
-        })
+        .ok_or_else(|| "neither HOME nor USERPROFILE is set; cannot locate the cache".to_string())
 }
 
 #[cfg(windows)]
@@ -2326,23 +2337,11 @@ pub struct ColdCacheManager {
 }
 
 impl ColdCacheManager {
-    /// Open the automatic cache root (`~/.mlx-node/cache/paged/v1`) with a
+    /// Open the automatic cache root (`~/.cache/mlx-node/paged/v1`) with a
     /// quota of 10% of filesystem capacity, capped at 100 GiB. At least 5%
     /// or 5 GiB (whichever is larger) remains reserved for the filesystem.
     pub fn open_default() -> Result<Self, String> {
-        #[cfg(windows)]
-        let home = resolve_home_dir(std::env::var_os("HOME"), std::env::var_os("USERPROFILE"))?;
-        #[cfg(not(windows))]
-        let home = PathBuf::from(
-            std::env::var_os("HOME")
-                .ok_or_else(|| "HOME is not set; cannot locate the paged cache".to_string())?,
-        );
-        Self::open_default_at(
-            home.join(".mlx-node")
-                .join("cache")
-                .join("paged")
-                .join("v1"),
-        )
+        Self::open_default_at(default_cache_root()?.join("paged").join("v1"))
     }
 
     /// Open a custom root with the same automatic quota policy as
@@ -10622,7 +10621,7 @@ mod tests {
         fs::write(&victim_tmp, b"stale").unwrap();
         let victim_mode = fs::metadata(&victim).unwrap().permissions().mode() & 0o7777;
 
-        let parent = base.join("home/.mlx-node/cache/paged");
+        let parent = base.join("home/.cache/mlx-node/paged");
         fs::create_dir_all(&parent).unwrap();
         std::os::unix::fs::symlink(&victim, parent.join("v1")).unwrap();
         assert!(
@@ -10640,7 +10639,7 @@ mod tests {
             "refusal must precede any chmod through the link"
         );
 
-        let fresh = base.join("home2/.mlx-node/cache/paged/v1");
+        let fresh = base.join("home2/.cache/mlx-node/paged/v1");
         let manager = ColdCacheManager::open_default_at(fresh.clone()).unwrap();
         assert_eq!(manager.root(), fresh.as_path());
         assert!(fresh.is_dir());

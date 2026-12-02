@@ -56,7 +56,7 @@ export interface ApiPaths {
   runtimeDir: string;
   /** Cold-tier root; `undefined` lets `cache.ts` resolve the running-tier default. */
   cacheRoot: string | undefined;
-  /** Model caches root; `undefined` = `~/.mlx-node/cache/prefix-cache`. */
+  /** Model caches root; `undefined` = `~/.cache/mlx-node/prefix-cache`. */
   prefixCacheRoot: string | undefined;
 }
 

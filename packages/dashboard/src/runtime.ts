@@ -133,7 +133,7 @@ export interface DashboardRuntimeOptions {
   /** Desktop supervisor state file. Default `desktopSupervisorStatePath()`. */
   supervisorPath?: string;
   cacheRoot?: string;
-  /** The model caches root. Default `~/.mlx-node/cache/prefix-cache`. */
+  /** The model caches root. Default `~/.cache/mlx-node/prefix-cache`. */
   prefixCacheRoot?: string;
   /** mlx-agent (`mlx agent`) config home: the Sessions API and `GROK_HOME` of the Work agent. Default `agentConfigDir()`. */
   agentHome?: string;

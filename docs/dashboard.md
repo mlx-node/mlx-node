@@ -396,7 +396,7 @@ Neither the switch nor the turn counts prove a write: a turn with the tier on ma
 the rest of the page (bytes and blocks on disk, restores).
 
 Below that line, "Model caches" lists the stored-state caches of Qwen3.5, Flash Next and Hy4-flash: one folder per model
-identity under `~/.mlx-node/cache/prefix-cache/`, named by 32 hex digits, plus the folder of each running engine
+identity under `~/.cache/mlx-node/prefix-cache/`, named by 32 hex digits, plus the folder of each running engine
 started with `--cache-dir` (its heartbeat names it), one panel per folder. A row is a folder the engine itself counts
 (a real directory of this user, not a link) that holds a regular `lock` file: every engine open makes one, so a folder
 without it is not a model cache and is neither listed nor deleted. Its size is the sum of its regular files but
@@ -3164,8 +3164,8 @@ All state lives on disk; SQLite is only an index.
 | Supervisor state                               | `~/.mlx-node/desktop/supervisor.json`                                                               | desktop MAIN process            | latest only                                |
 | Disposable SQLite index                        | `~/.mlx-node/dashboard.db`                                                                          | Control Panel database worker   | rebuilt when needed                        |
 | Local models                                   | `--models-dir` → `MLX_MODELS_DIR` → `modelsDir` in `~/.mlx-node/config.json` → `~/.mlx-node/models` | downloads, `mlx convert`        | —                                          |
-| Cold tier (paged prefix blocks)                | `~/.mlx-node/cache/paged/v1/` (`MLX_COLD_CACHE_DIR` override)                                       | inference process               | quota, LRU                                 |
-| Stored states (Qwen3.5, Flash Next, Hy4-flash) | `~/.mlx-node/cache/prefix-cache/<namespace>/` (`--cache-dir` override)                              | inference process               | 14 days unused, root limit                 |
+| Cold tier (paged prefix blocks)                | `~/.cache/mlx-node/paged/v1/` (`MLX_COLD_CACHE_DIR` override)                                       | inference process               | quota, LRU                                 |
+| Stored states (Qwen3.5, Flash Next, Hy4-flash) | `~/.cache/mlx-node/prefix-cache/<namespace>/` (`--cache-dir` override)                              | inference process               | 14 days unused, root limit                 |
 | `mlx agent` sessions                           | `<agentHome>/sessions/<encoded cwd>/<id>/` (`agentHome` = `MLX_AGENT_HOME` or `~/.mlx-agent`)       | `mlx agent`                     | —                                          |
 
 Chat and Work add, under `~/.mlx-node/chat` (0700):
@@ -3596,7 +3596,7 @@ yarn workspace @mlx-node/dashboard dev:shots         # PNGs, light/dark x 1180x8
 - The fixture home holds three model caches under `prefix-cache/` (sparse files, last used 2 minutes, 3 days and 12
   days ago); the harness holds the lock of the newest one, so the Cache page shows one "In use", and the fixture
   heartbeat names its model. The runtime's roots all come from `fixturePaths(home)`, so it never lists the real
-  `~/.mlx-node/cache/prefix-cache`. A fixture home made before this shows "not created yet" until `--fresh`.
+  `~/.cache/mlx-node/prefix-cache`. A fixture home made before this shows "not created yet" until `--fresh`.
 - `MLX_DEV_APP_END=no-ping|crash|signal|user` hands the runtime one earlier Control Panel end over every Work
   conversation of the fixture home, so the last unfinished turn of each shows its line.
 - Chat and Work run only on the scripted fake agent (`__test__/helpers/fake-agent.mjs`, script
@@ -3796,7 +3796,7 @@ the Cache page lists it under Model caches (above).
   quota enforcement (interprocess locking) is out of scope for v1.
 - `MLX_COLD_CACHE_DIR=<parent>` relocates the tier; the cache operates in a
   `mlx-paged-v1` child of that parent (never the parent verbatim). Default root is
-  `~/.mlx-node/cache/paged/v1`. `coldCacheStats()` (NAPI) exposes cumulative
+  `~/.cache/mlx-node/paged/v1`. `coldCacheStats()` (NAPI) exposes cumulative
   counters, root path, and quota.
 
 ## Environment variables
@@ -3805,7 +3805,7 @@ the Cache page lists it under Model caches (above).
 | ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `MLX_AGENT_METRICS=0`              | Turns off both telemetry sinks of the inference process: trace records and the runtime sampler (series + heartbeat). `0` / `false` / `off`, case-insensitive. Default on. With it off, Metrics and Engine have nothing to show.                                           |
 | `MLX_PERSIST_PAGED_CACHE`          | Turns the paged KV disk cache on (`1`/`true`/`on`/`yes`) or off (`0`/`false`/`off`/`no`) when no flag decides; beats the entry default (on for `mlx serve`, `mlx agent`, `mlx launch claude` and the desktop engine).                                                     |
-| `MLX_COLD_CACHE_DIR`               | Parent dir for the cold tier (operates in its `mlx-paged-v1` child). Default `~/.mlx-node/cache/paged/v1`.                                                                                                                                                                |
+| `MLX_COLD_CACHE_DIR`               | Parent dir for the cold tier (operates in its `mlx-paged-v1` child). Default `~/.cache/mlx-node/paged/v1`.                                                                                                                                                                |
 | `MLX_COLD_CAPTURE_BLOCKS_PER_TURN` | Blocks one turn's cold-tier capture walk may persist. Native default `128` (2048 tokens at block size 16); `mlx agent` and the desktop engine write `63125` when it holds no number native parses and the disk cache is on. A number you set wins. Read once per process. |
 | `MLX_COLD_CAPTURE_BUDGET_MS`       | Wall-clock ceiling on one capture walk. Native default `250`; `mlx agent` and the desktop engine write `10000` when it holds no number native parses and the disk cache is on. A number you set wins. The turn ends after the walk. Read once per process.                |
 | `MLX_MODELS_DIR`                   | Local models directory when `--models-dir` is omitted.                                                                                                                                                                                                                    |

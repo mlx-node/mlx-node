@@ -240,7 +240,7 @@ export interface InferenceHostOptions {
   /**
    * The persistent SSD state tier's root (`--cache-dir`) for qwen3_5 /
    * qwen3_5_moe / qwen4_exp / hy_v4_flash loads; needs the switch on. Omitted ⇒
-   * `~/.mlx-node/cache/prefix-cache`.
+   * `~/.cache/mlx-node/prefix-cache`.
    */
   cacheDir?: string;
   /**

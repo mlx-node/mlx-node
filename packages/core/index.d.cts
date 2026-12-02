@@ -5185,7 +5185,7 @@ export interface HyV4FlashLoadOptions {
   persistPagedCache?: boolean;
   /**
    * The persistent cache's root (`--cache-dir`), default
-   * `~/.mlx-node/cache/prefix-cache`; needs `persistPagedCache`.
+   * `~/.cache/mlx-node/prefix-cache`; needs `persistPagedCache`.
    */
   cacheDir?: string;
 }
@@ -6503,7 +6503,7 @@ export interface Qwen35LoadOptions {
   persistPagedCache?: boolean;
   /**
    * The persistent cache's root (`--cache-dir`), default
-   * `~/.mlx-node/cache/prefix-cache`; needs `persistPagedCache`.
+   * `~/.cache/mlx-node/prefix-cache`; needs `persistPagedCache`.
    */
   cacheDir?: string;
 }
@@ -6970,7 +6970,7 @@ export interface Qwen4ExpLoadOptions {
   persistPagedCache?: boolean;
   /**
    * The persistent cache's root (`--cache-dir`), default
-   * `~/.mlx-node/cache/prefix-cache`; needs `persistPagedCache`.
+   * `~/.cache/mlx-node/prefix-cache`; needs `persistPagedCache`.
    */
   cacheDir?: string;
 }
