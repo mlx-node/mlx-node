@@ -60,6 +60,8 @@ const JS_URL_PREFIXES = [
   'https://api-dashboard.search.brave.com',
   'https://www.firecrawl.dev/app',
   'https://cli.github.com',
+  // What's new: Full changelog.
+  'https://portato.si/changelog',
 ];
 
 function endsWith(name: string, suffix: string): boolean {
@@ -352,6 +354,7 @@ describe('dashboard npm pack ships the SPA', () => {
       'tailwindcss',
       'Arc',
       'Arc Pro activity terrain',
+      'Arc Pro feature launch',
       'TOML grammar',
       'YAML grammar',
     ]) {

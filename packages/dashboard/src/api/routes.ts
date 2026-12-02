@@ -14,6 +14,7 @@
  */
 
 import type { Handler, MainApiContext, WorkerApiContext } from './context.js';
+import { handleWhatsNew, handleWhatsNewSeen } from './handlers/app.js';
 import { handleCacheDelete, handleCacheGet } from './handlers/cache.js';
 import {
   handleChatAgent,
@@ -289,4 +290,7 @@ export const ROUTES: Route[] = [
   mainRoute('POST', '/api/systemone/jobs/:id/cancel', handleSystemOneJobCancel),
   mainRoute('DELETE', '/api/systemone/history', handleSystemOneHistoryDelete),
   mainRoute('POST', '/api/systemone/unload', handleSystemOneUnload),
+  // What's new after an update: one small file, read and written with async fs.
+  mainRoute('GET', '/api/app/whats-new', handleWhatsNew),
+  mainRoute('POST', '/api/app/whats-new/seen', handleWhatsNewSeen),
 ];

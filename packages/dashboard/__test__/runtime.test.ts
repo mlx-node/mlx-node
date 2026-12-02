@@ -303,6 +303,8 @@ describe('dashboard runtime — route ownership', () => {
       'POST /api/systemone/jobs/:id/cancel',
       'DELETE /api/systemone/history',
       'POST /api/systemone/unload',
+      'GET /api/app/whats-new',
+      'POST /api/app/whats-new/seen',
     ]);
   });
 
