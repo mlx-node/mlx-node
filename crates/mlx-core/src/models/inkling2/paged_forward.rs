@@ -1698,6 +1698,15 @@ impl Inkling2Inner {
         prompt_tokens: u32,
         cached_prefix: u32,
     ) -> Vec<u32> {
+        // Every break below is a state capture point; a turn that publishes
+        // no state (a load warm-up's scratch turn) keeps its own slices.
+        if self
+            .paged
+            .as_ref()
+            .is_some_and(|rt| !rt.seq_reuse_cache(seq_id))
+        {
+            return Vec::new();
+        }
         let block_size = self
             .paged
             .as_ref()

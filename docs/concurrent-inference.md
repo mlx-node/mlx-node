@@ -69,12 +69,17 @@ such a turn is not guaranteed bit-identical to the same turn alone: at
 temperature 0 its tokens can differ. Dense DFlash2 lanes are lane-exact (see
 "DFlash2 lanes (Qwen3.5 dense)").
 
-**Load warm-up.** A paged Qwen3.5 dense or MoE load that will serve chat
-turns warms up before it serves (`engine/warmup.rs`): scratch turns on a
-throwaway scheduler run the prefill row classes, each decode width and the
-speculative shapes, so a first turn compiles no pipeline. `mlx eval`, FP8
-calibration and CLEF drive the model directly and load with no warm-up
-(`load_for_tool`). The model's state must read as before; a cache reset
+**Load warm-up.** A paged Qwen3.5 dense or MoE load, or a paged Inkling2
+load, that will serve chat turns warms up before it serves
+(`engine/warmup.rs`): scratch turns on a throwaway scheduler run the prefill
+row classes, each decode width and the speculative shapes, so a first turn
+compiles no pipeline. `mlx eval`, FP8 calibration and CLEF drive the model
+directly and load with no warm-up (`load_for_tool`). Inkling2 sets its state
+store, SSD tier and Group 0 cold context aside during the warm-up, holds the
+growth of both pools (global and sliding), prefills its row classes as
+drafting turns (its serving turns draft), and runs a draft context window's
+capture, restore and load as its restore copy. The model's state must
+read as before; a cache reset
 puts back what a scratch turn left in the caches (`WarmupReport.reset`),
 and the model's governor books (suspensions, resumptions, drain, waits,
 timers, refused publications) are written back to their values before the

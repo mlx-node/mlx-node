@@ -353,6 +353,24 @@ pub(crate) trait HybridSchedulerBackend: PagedBackend + Sized {
         None
     }
     fn release_state_tier(&mut self, _held: crate::disk_tier::state_disk::HeldTier) {}
+    /// Holds the growth of every KV pool of the model while `hold`: a
+    /// load's warm-up leaves each pool its size.
+    fn set_pool_growth_hold(&mut self, hold: bool) {
+        if let Some(adapter) = self.paged_adapter_mut() {
+            adapter.set_growth_hold(hold);
+        }
+    }
+    /// A load's warm-up prefills its row classes through the draft: the
+    /// family's serving turns draft, and a drafting turn's prefill runs its
+    /// own kernels.
+    fn warmup_classes_draft(&self) -> bool {
+        false
+    }
+    /// The model's own state a load's warm-up must leave as it found it,
+    /// past the paged adapter and the DFlash2 states: named rows of reads.
+    fn warmup_state_rows(&self) -> Vec<(&'static str, Vec<u64>)> {
+        Vec::new()
+    }
     /// Runs a stored state's restore copy on `seq_id`'s live GDN cell and
     /// drops the copy; false when the sequence holds no cell.
     fn warm_state_restore(&mut self, _seq_id: SeqId) -> Result<bool> {

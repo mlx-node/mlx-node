@@ -841,6 +841,11 @@ export declare class Inkling2Model {
    * onto its dedicated continuous-batching scheduler thread.
    */
   static load(path: string, options?: Inkling2LoadOptions | undefined | null): Promise<Inkling2Model>;
+  /**
+   * What the load's warm-up did; `null` for a load with no paged pool,
+   * which runs none.
+   */
+  get warmup(): WarmupReport | null;
   /** Directory containing tokenizer/config assets for this loaded model. */
   modelAssetsPath(): string;
   /** Active persistent StateDisk namespace directory name, or `null` for temp/off/closed caches. */
