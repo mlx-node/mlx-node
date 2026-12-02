@@ -390,6 +390,10 @@ fn reclaim_store_entry_for_exclusive(
     id: EntryId,
     state: &mut ExclusiveReclaimState,
 ) -> bool {
+    if rt.state_store.is_protected_by_pending_direct_publish(id) {
+        state.skipped.insert(id);
+        return false;
+    }
     let Some(has_ram) = rt
         .state_store
         .store
@@ -457,6 +461,10 @@ fn reclaim_store_entry_for_exclusive(
                     return true;
                 }
                 defer(rt, state);
+                return false;
+            }
+            ReclaimOutcome::Protected => {
+                state.skipped.insert(id);
                 return false;
             }
         }
@@ -651,6 +659,9 @@ impl Inkling2Inner {
                                 && store_entry_marks_chain(entry)
                                 && !reclaim_state.is_deferred(entry.id())
                                 && Some(entry.id()) != protected_store
+                                && !rt
+                                    .state_store
+                                    .is_protected_by_pending_direct_publish(entry.id())
                         })
                         .min_by_key(|entry| (entry.last_used(), entry.id()))
                         .map(Entry::id)
@@ -708,6 +719,9 @@ impl Inkling2Inner {
                                 && store_entry_marks_chain(entry)
                                 && !reclaim_state.is_deferred(entry.id())
                                 && Some(entry.id()) != protected_store
+                                && !rt
+                                    .state_store
+                                    .is_protected_by_pending_direct_publish(entry.id())
                         })
                         .map(|entry| (entry.last_used(), entry.id()))
                         .min()
@@ -1580,6 +1594,24 @@ impl Inkling2Inner {
             .map_err(|_| Error::from_reason("Inkling2 prefix depth overflows u32"))?;
         let total_budget = u32::try_from(tokens.len())
             .map_err(|_| Error::from_reason("Inkling2 prompt length overflows u32"))?;
+        // A disk-only anchor (`entry.ram().is_none()`) requires `load_anchor` -> `decode_from` to
+        // transiently allocate host RAM (~85 MiB for SWA + ShortConv + DraftWindow). Under
+        // `Pressure::Critical`, skip that transient SSD decode immediately and fall back cleanly
+        // to cold with zero host allocation. Under `Pressure::Normal` or `Pressure::Warning`,
+        // proceed as before (the transient anchor drops when this function returns).
+        let needs_ssd_decode = self
+            .paged
+            .as_ref()
+            .and_then(|rt| rt.state_store.store.get(hit.id))
+            .is_some_and(|entry| entry.ram().is_none());
+        if needs_ssd_decode
+            && self.memory_registration.as_ref().is_some_and(|reg| {
+                reg.governor().snapshot().pressure
+                    == crate::engine::governor::host::Pressure::Critical
+            })
+        {
+            return Ok(None);
+        }
         let anchor = {
             let rt = self
                 .paged
@@ -2626,6 +2658,12 @@ impl Inkling2Inner {
 
         let mut all: Vec<StateUnit> = Vec::new();
         for entry in store.entries() {
+            if rt
+                .state_store
+                .is_protected_by_pending_direct_publish(entry.id())
+            {
+                continue;
+            }
             let in_use = store.in_use(entry.mark());
             let checkpoint = entry.checkpoint() && !in_use;
             let (write, bytes, marks) = match (entry.ram(), entry.disk()) {
@@ -3078,9 +3116,13 @@ impl Inkling2Inner {
                             pages: 0,
                         }
                     }
+                    ReclaimOutcome::Protected => LedgerTaken::default(),
                 }
             }
             UnitKey::StoreChain(id) => {
+                if rt.state_store.is_protected_by_pending_direct_publish(id) {
+                    return LedgerTaken::default();
+                }
                 let takeable_before = rt.coordinator.full_adapter().takeable_blocks();
                 if rt
                     .state_store
@@ -12353,11 +12395,12 @@ pub(crate) mod tests {
             .expect("prev_cp");
         let pools_32 = coord.registered_pool_bytes();
 
-        // 1. Truly-too-tight budget (`ACTIVE + peak_64 - 1`: even recycling `prev_cp` leaves
-        //    `room < peak_64`): skipped without allocation and `prev_cp` stays untouched.
+        // 1. Tight budget (`ACTIVE + pools_32 + peak_64 - 1`: `room < peak_64` with no SSD tier):
+        //    Tier 1b is strictly lossless and must NOT destructively pre-retire unbacked `prev_cp`
+        //    before retry succeeds, so capture skips without allocation and `prev_cp` stays intact.
         let gov_tight = new_gov(&coord);
         let _reg1 = gov_tight
-            .register_model(reg_spec(81, ACTIVE + peak_64 - 1))
+            .register_model(reg_spec(81, ACTIVE + pools_32 + peak_64 - 1))
             .expect("reg1");
         assert!(
             rt.state_store
@@ -20610,6 +20653,17 @@ pub(crate) mod tests {
                 2,
                 "Critical pressure must not grow the pool"
             );
+            assert_eq!(
+                inner
+                    .paged
+                    .as_ref()
+                    .unwrap()
+                    .state_store
+                    .disk_counters()
+                    .ssd_hits,
+                0,
+                "Critical pressure must skip transient SSD anchor decode entirely"
+            );
             let _ = inner.close_state_disk(Instant::now() + Duration::from_secs(5));
         }
 
@@ -22834,6 +22888,582 @@ pub(crate) mod tests {
                 .state_store
                 .close_cache(&rt.coordinator, Instant::now() + Duration::from_secs(5));
         }
+        let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    /// Codex Round 6 Finding 1 regression:
+    /// When a matched anchor is disk-only (`entry.ram().is_none()`), `install_state_hit_sync`
+    /// MUST check `Governor` pressure BEFORE calling `load_anchor` -> `decode_from` (which would
+    /// transiently allocate ~85 MiB of host RAM):
+    /// - Under `Pressure::Critical`: returns `Ok(None)` immediately with `ssd_hits == 0` even when
+    ///   the Global KV chain is already hot and pool capacity is ample (proving the early guard
+    ///   prevented decode, not pool-growth refusal!).
+    /// - Under `Pressure::Warning`: proceeds normally (`Ok(Some(depth))`, `ssd_hits == 1`).
+    /// - A RAM-backed anchor (`entry.ram().is_some()`) under `Pressure::Critical` with hot Global
+    ///   KV chain still succeeds via `Arc` clone (`ssd_hits` unchanged, `ram_hits` increments).
+    #[test]
+    fn install_state_hit_sync_skips_ssd_decode_under_critical_pressure() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
+            return;
+        }
+        use crate::cache_limit::CacheLimitCoordinator;
+        use crate::disk_tier::store::StateClass;
+        use crate::disk_tier::{CacheDisk, DiskTierOptions, PersistentIdentity};
+        use crate::engine::governor::governor::{Governor, ModelRegistration};
+        use crate::engine::governor::host::Pressure;
+        use crate::models::inkling2::kv_cache::{
+            Inkling2KVCacheCoordinator, default_inkling2_kv_format,
+        };
+        use crate::models::inkling2::paged_forward::Inkling2PagedRuntime;
+        use crate::models::inkling2::state_disk::Inkling2StateGeometry;
+
+        let temp_root = std::env::temp_dir().join(format!(
+            "inkling2-r6-f1-critical-ssd-decode-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let cache_dir = temp_root.join("cache");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+
+        let fp = mlx_paged_attn::ColdCacheFingerprint::from_components([
+            b"inkling2-r6-f1-critical-ssd-decode-v1".as_slice(),
+        ]);
+        let make_identity = move || {
+            Some(PersistentIdentity {
+                namespace: fp.to_hex()[..32].to_string(),
+                state: fp,
+                kv: fp,
+            })
+        };
+        let disk_opts = DiskTierOptions {
+            cache_disk: CacheDisk::Bytes(128u64 << 20),
+            persistent: true,
+            cache_dir: Some(cache_dir),
+            temp_root: Some(temp_root.clone()),
+        };
+
+        let hc = Arc::new(CacheLimitCoordinator::new_for_test());
+        let io = PressureGovernorIo::new(Arc::clone(&hc), 16 << 20, Pressure::Normal);
+        let gov: &'static Governor = Box::leak(Box::new(Governor::new(
+            Arc::clone(&io) as Arc<dyn crate::engine::governor::governor::GovernorIo>
+        )));
+        let reg = gov
+            .register_model(ModelRegistration {
+                model_id: 611,
+                hard_budget: 512 << 20,
+                untracked: 0,
+                page_bytes: 1 << 20,
+            })
+            .expect("reg");
+
+        let mut inner = build_synthetic_dflash2_inner_with_window(256, None, 16, 4);
+        let recency = Arc::clone(&inner.cache_recency);
+        let kv = Inkling2KVCacheCoordinator::new_extent_grown_for_test(
+            &inner.config,
+            default_inkling2_kv_format(),
+            32,
+            512,
+            32,
+            8,
+            16, // ample initial runway (16 blocks > 4 blocks needed!)
+            16,
+            4,
+            Arc::clone(&recency),
+        )
+        .expect("coord");
+        let mut rt = Inkling2PagedRuntime::from_coordinator(kv, 32, recency);
+        let geom =
+            Inkling2StateGeometry::from_coordinator(&inner.config, &rt.coordinator).expect("geom");
+        rt.state_store.set_geometry(geom);
+        rt.state_store.attach_host_budget_to(Arc::clone(&hc));
+        inner.paged = Some(rt);
+        inner.memory_registration = Some(reg);
+        assert!(inner.attach_state_disk(&disk_opts, make_identity).is_some());
+
+        let conv = crate::models::inkling2::short_conv::Inkling2ShortConvState::new(
+            inner.config.num_layer_visits(),
+            inner.config.sconv_kernel_size,
+            inner.config.num_key_value_heads * inner.config.head_dim,
+            inner.config.hidden_size,
+            crate::array::DType::BFloat16,
+        )
+        .expect("conv");
+
+        const SALT_SSD: u64 = 61101;
+        const SALT_RAM: u64 = 61102;
+        let tokens_ssd: Vec<u32> = (7100u32..7228u32).collect();
+        let query_ssd: Vec<u32> = (7100u32..7232u32).collect();
+        let tokens_ram: Vec<u32> = (7400u32..7464u32).collect();
+        let query_ram: Vec<u32> = (7400u32..7468u32).collect();
+
+        // 1. Capture 128-token Ordinary anchor on seq 1, flush durably to SSD, then drop RAM so
+        //    the anchor is disk-only while its Global KV chain stays hot in GPU RAM!
+        let ssd_id = {
+            let rt = inner.paged.as_mut().unwrap();
+            rt.coordinator.reset_scheduled_request(1).unwrap();
+            rt.coordinator.record_tokens_all(1, &tokens_ssd).unwrap();
+            let id = rt
+                .state_store
+                .capture_boundary(
+                    &mut rt.coordinator,
+                    &conv,
+                    1,
+                    &tokens_ssd,
+                    128,
+                    SALT_SSD,
+                    StateClass::Ordinary,
+                    None,
+                )
+                .unwrap()
+                .expect("ssd_id");
+            assert!(
+                rt.state_store
+                    .flush_to_disk(&rt.coordinator, Instant::now() + Duration::from_secs(10))
+            );
+            rt.state_store.store.drop_ram(id);
+            rt.state_store.sync_marks(&rt.coordinator);
+            rt.state_store.sync_host_budget();
+            assert!(rt.state_store.store.get(id).unwrap().ram().is_none());
+            assert!(rt.state_store.chain_is_hot(&rt.coordinator, id));
+            id
+        };
+
+        // Also seed a RAM-backed anchor on seq 2 for contrast.
+        let ram_id = {
+            let rt = inner.paged.as_mut().unwrap();
+            rt.coordinator.reset_scheduled_request(2).unwrap();
+            rt.coordinator.record_tokens_all(2, &tokens_ram).unwrap();
+            let id = rt
+                .state_store
+                .capture_boundary(
+                    &mut rt.coordinator,
+                    &conv,
+                    2,
+                    &tokens_ram,
+                    64,
+                    SALT_RAM,
+                    StateClass::Ordinary,
+                    None,
+                )
+                .unwrap()
+                .expect("ram_id");
+            assert!(rt.state_store.store.get(id).unwrap().ram().is_some());
+            assert!(rt.state_store.chain_is_hot(&rt.coordinator, id));
+            id
+        };
+
+        // 2. Under `Pressure::Critical`, `install_state_hit_sync` on disk-only `ssd_id` MUST
+        //    return `Ok(None)` immediately without calling `load_anchor` (`ssd_hits == 0`)!
+        io.set_pressure(Pressure::Critical);
+        let hit_ssd = inner
+            .paged
+            .as_ref()
+            .unwrap()
+            .state_store
+            .lookup_deepest_restorable(
+                &inner.paged.as_ref().unwrap().coordinator,
+                &query_ssd,
+                SALT_SSD,
+            )
+            .expect("disk-only hit");
+        assert_eq!(hit_ssd.id, ssd_id);
+        let res_critical = inner
+            .install_state_hit_sync(10, &query_ssd, &[], SALT_SSD, hit_ssd, false)
+            .expect("install_state_hit_sync under Critical");
+        assert_eq!(
+            res_critical, None,
+            "disk-only anchor under Critical pressure must return Ok(None) without decoding"
+        );
+        assert_eq!(
+            inner
+                .paged
+                .as_ref()
+                .unwrap()
+                .state_store
+                .disk_counters()
+                .ssd_hits,
+            0,
+            "Critical pressure guard must prevent load_anchor / decode_from entirely"
+        );
+
+        // 3. Contrast: RAM-backed `ram_id` under `Pressure::Critical` does NOT need SSD decode
+        //    and still restores via cheap Arc clone (`ssd_hits` remains 0, `ram_hits == 1`).
+        let hit_ram = inner
+            .paged
+            .as_ref()
+            .unwrap()
+            .state_store
+            .lookup_deepest_restorable(
+                &inner.paged.as_ref().unwrap().coordinator,
+                &query_ram,
+                SALT_RAM,
+            )
+            .expect("ram hit");
+        assert_eq!(hit_ram.id, ram_id);
+        let res_ram_critical = inner
+            .install_state_hit_sync(11, &query_ram, &[], SALT_RAM, hit_ram, false)
+            .expect("RAM hit under Critical");
+        assert_eq!(res_ram_critical, Some(64));
+        assert_eq!(
+            inner
+                .paged
+                .as_ref()
+                .unwrap()
+                .state_store
+                .disk_counters()
+                .ssd_hits,
+            0
+        );
+        assert_eq!(
+            inner
+                .paged
+                .as_ref()
+                .unwrap()
+                .state_store
+                .disk_counters()
+                .ram_hits,
+            1
+        );
+
+        // 4. Flip to `Pressure::Warning`: disk-only `ssd_id` now decodes and restores cleanly!
+        io.set_pressure(Pressure::Warning);
+        let res_warning = inner
+            .install_state_hit_sync(12, &query_ssd, &[], SALT_SSD, hit_ssd, false)
+            .expect("install_state_hit_sync under Warning");
+        assert_eq!(
+            res_warning,
+            Some(128),
+            "disk-only anchor under Warning must decode and restore full prefix"
+        );
+        assert_eq!(
+            inner
+                .paged
+                .as_ref()
+                .unwrap()
+                .state_store
+                .disk_counters()
+                .ssd_hits,
+            1
+        );
+
+        let _ = inner.close_state_disk(Instant::now() + Duration::from_secs(5));
+        let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    /// Codex Round 6 Finding 2 regression:
+    /// After a direct-to-SSD replacement checkpoint blob lands (`staging_free() == true`,
+    /// `landed == true`, `chain_owed == true`), its rollback predecessor `retire_prev_cp` MUST be
+    /// protected from ALL scheduler/governor/exclusive reclaim paths:
+    /// 1. `inkling2_victim_units` does not emit `prev_cp` (nor the pending replacement `cp2`).
+    /// 2. `reclaim_entry_with_options` returns `ReclaimOutcome::Protected` for all
+    ///    `(allow_wait, need_pages)` modes without touching or dropping RAM on `prev_cp`.
+    /// 3. `inkling2_take_victim` on synthetic `Store(prev_cp)` / `StoreChain(prev_cp)` returns
+    ///    `FreeOutcome::Short` with zero bytes/pages and leaves `prev_cp` intact in RAM.
+    /// 4. `try_reclaim_one_for_exclusive` skips `prev_cp` (and `cp2`) and leaves `prev_cp` intact.
+    #[test]
+    fn pending_direct_publish_retire_prev_cp_protected_from_victim_reclaim_and_exclusive() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
+            return;
+        }
+        use crate::cache_limit::CacheLimitCoordinator;
+        use crate::disk_tier::store::StateClass;
+        use crate::disk_tier::{CacheDisk, DiskTierOptions, PersistentIdentity};
+        use crate::engine::governor::governor::{Governor, ModelRegistration};
+        use crate::engine::governor::host::Pressure;
+        use crate::engine::governor::ledger::{
+            CertainReuse, FreeOutcome, Need, Reserves, Stage, TakeRights, UnitKey, Victim,
+            VictimQuery,
+        };
+        use crate::models::inkling2::kv_cache::{
+            Inkling2KVCacheCoordinator, default_inkling2_kv_format,
+        };
+        use crate::models::inkling2::paged_forward::Inkling2PagedRuntime;
+        use crate::models::inkling2::state_disk::{
+            CaptureOptions, Inkling2StateGeometry, ReclaimOutcome,
+        };
+
+        let temp_root = std::env::temp_dir().join(format!(
+            "inkling2-r6-f2-protect-prev-cp-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let cache_dir = temp_root.join("cache");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+
+        let fp = mlx_paged_attn::ColdCacheFingerprint::from_components([
+            b"inkling2-r6-f2-protect-prev-cp-v1".as_slice(),
+        ]);
+        let make_identity = move || {
+            Some(PersistentIdentity {
+                namespace: fp.to_hex()[..32].to_string(),
+                state: fp,
+                kv: fp,
+            })
+        };
+        let disk_opts = DiskTierOptions {
+            cache_disk: CacheDisk::Bytes(128u64 << 20),
+            persistent: false,
+            cache_dir: Some(cache_dir),
+            temp_root: Some(temp_root.clone()),
+        };
+
+        let hc = Arc::new(CacheLimitCoordinator::new_for_test());
+        let io = PressureGovernorIo::new(Arc::clone(&hc), 16 << 20, Pressure::Normal);
+        let gov: &'static Governor = Box::leak(Box::new(Governor::new(
+            Arc::clone(&io) as Arc<dyn crate::engine::governor::governor::GovernorIo>
+        )));
+        let reg = gov
+            .register_model(ModelRegistration {
+                model_id: 612,
+                hard_budget: 512 << 20,
+                untracked: 0,
+                page_bytes: 1 << 20,
+            })
+            .expect("reg");
+
+        let mut inner = build_synthetic_dflash2_inner_with_window(256, None, 16, 4);
+        let recency = Arc::clone(&inner.cache_recency);
+        let kv = Inkling2KVCacheCoordinator::new_extent_grown_for_test(
+            &inner.config,
+            default_inkling2_kv_format(),
+            32,
+            512,
+            32,
+            8,
+            8,
+            16,
+            4,
+            Arc::clone(&recency),
+        )
+        .expect("coord");
+        let mut rt = Inkling2PagedRuntime::from_coordinator(kv, 32, recency);
+        let geom =
+            Inkling2StateGeometry::from_coordinator(&inner.config, &rt.coordinator).expect("geom");
+        rt.state_store.set_geometry(geom);
+        rt.state_store.attach_host_budget_to(Arc::clone(&hc));
+        inner.paged = Some(rt);
+        inner.memory_registration = Some(reg);
+        assert!(inner.attach_state_disk(&disk_opts, make_identity).is_some());
+
+        let conv = crate::models::inkling2::short_conv::Inkling2ShortConvState::new(
+            inner.config.num_layer_visits(),
+            inner.config.sconv_kernel_size,
+            inner.config.num_key_value_heads * inner.config.head_dim,
+            inner.config.hidden_size,
+            crate::array::DType::BFloat16,
+        )
+        .expect("conv");
+
+        const SALT: u64 = 61201;
+        let tokens_64: Vec<u32> = (8100u32..8164u32).collect();
+
+        // 1. Seed RAM-only checkpoint `prev_cp` at depth 32 on seq 1 under `Pressure::Normal`.
+        let prev_cp = {
+            let rt = inner.paged.as_mut().unwrap();
+            rt.coordinator.reset_scheduled_request(1).unwrap();
+            rt.coordinator.record_tokens_all(1, &tokens_64).unwrap();
+            rt.state_store
+                .capture_boundary_with_window_and_options(
+                    &mut rt.coordinator,
+                    &conv,
+                    1,
+                    &tokens_64,
+                    32,
+                    SALT,
+                    StateClass::Checkpoint,
+                    None,
+                    Some((gov, 612)),
+                    CaptureOptions {
+                        keep_prev_checkpoint: false,
+                        ..CaptureOptions::default()
+                    },
+                )
+                .expect("prev_cp capture")
+                .expect("prev_cp")
+        };
+
+        // 2. Flip to `Pressure::Warning` and enqueue direct-to-SSD replacement checkpoint `cp2` at
+        //    depth 64 (`keep_prev_checkpoint: false`), then let ONLY `cp2`'s state blob land so
+        //    `staging_free() == true`, `landed == true`, and `chain_owed == true`!
+        io.set_pressure(Pressure::Warning);
+        let cp2 = {
+            let rt = inner.paged.as_mut().unwrap();
+            let id = rt
+                .state_store
+                .capture_boundary_with_window_and_options(
+                    &mut rt.coordinator,
+                    &conv,
+                    1,
+                    &tokens_64,
+                    64,
+                    SALT,
+                    StateClass::Checkpoint,
+                    None,
+                    Some((gov, 612)),
+                    CaptureOptions {
+                        keep_prev_checkpoint: false,
+                        ..CaptureOptions::default()
+                    },
+                )
+                .expect("cp2 direct-to-SSD capture")
+                .expect("cp2");
+            let dl = Instant::now() + Duration::from_secs(10);
+            while rt.state_store.disk.as_ref().unwrap().writing() {
+                assert!(Instant::now() < dl, "timed out waiting for cp2 state blob");
+                let _ = rt.state_store.disk.as_ref().unwrap().await_landing(dl);
+                let _ = rt.state_store.poll_offload(&rt.coordinator);
+            }
+            assert!(rt.state_store.disk.as_ref().unwrap().staging_free());
+            assert!(
+                rt.state_store
+                    .store
+                    .get(id)
+                    .and_then(|e| e.disk())
+                    .is_some_and(|c| c.landed && c.chain_owed)
+            );
+            assert!(
+                rt.state_store
+                    .is_protected_by_pending_direct_publish(prev_cp)
+            );
+            assert!(rt.state_store.is_protected_by_pending_direct_publish(id));
+            id
+        };
+        assert_ne!(cp2, prev_cp);
+        let host_before = inner
+            .paged
+            .as_ref()
+            .unwrap()
+            .state_store
+            .host_resident_bytes();
+        assert!(host_before > 0);
+
+        // 3. `inkling2_victim_units` MUST NOT enumerate `prev_cp` or `cp2` under any query mode!
+        let queries = [
+            VictimQuery {
+                need: Need {
+                    bytes: 1 << 30,
+                    pages: 0,
+                    kv: false,
+                    host_refused: false,
+                },
+                rights: TakeRights {
+                    units: true,
+                    waits_for_writes: false,
+                    waits_for_landings: false,
+                    in_use: true,
+                    certain_reuse: CertainReuse::All,
+                    reserves: Reserves::None,
+                    rebuilt_pools: false,
+                },
+            },
+            VictimQuery {
+                need: Need {
+                    bytes: 1 << 30,
+                    pages: 16,
+                    kv: true,
+                    host_refused: false,
+                },
+                rights: TakeRights {
+                    units: true,
+                    waits_for_writes: true,
+                    waits_for_landings: true,
+                    in_use: true,
+                    certain_reuse: CertainReuse::All,
+                    reserves: Reserves::None,
+                    rebuilt_pools: false,
+                },
+            },
+        ];
+        for query in &queries {
+            let units = inner.inkling2_victim_units(query, &[]).into_units();
+            assert!(
+                !units.iter().any(|u| matches!(
+                    u.key,
+                    UnitKey::Store(id) | UnitKey::StoreChain(id) if id == prev_cp || id == cp2
+                )),
+                "inkling2_victim_units must skip pending direct publish & retire_prev_cp, got {units:?}"
+            );
+        }
+
+        // 4. Direct `reclaim_entry_with_options` MUST return `Protected` and keep `prev_cp` RAM
+        //    intact for ALL `(allow_wait, need_pages)` combinations!
+        for allow_wait in [false, true] {
+            for need_pages in [false, true] {
+                let rt = inner.paged.as_mut().unwrap();
+                let outcome = rt.state_store.reclaim_entry_with_options(
+                    &rt.coordinator,
+                    prev_cp,
+                    allow_wait,
+                    need_pages,
+                );
+                assert_eq!(
+                    outcome,
+                    ReclaimOutcome::Protected,
+                    "reclaim_entry_with_options(allow_wait={allow_wait}, need_pages={need_pages}) must return Protected"
+                );
+                assert!(
+                    rt.state_store
+                        .store
+                        .get(prev_cp)
+                        .is_some_and(|e| e.ram().is_some()),
+                    "prev_cp RAM must remain intact"
+                );
+                assert_eq!(rt.state_store.host_resident_bytes(), host_before);
+            }
+        }
+
+        // 5. Direct `inkling2_take_victim` on synthetic `Store(prev_cp)` / `StoreChain(prev_cp)`
+        //    MUST be a no-op (`FreeOutcome::Short`, 0 bytes, 0 pages) and leave `prev_cp` intact!
+        for key in [UnitKey::Store(prev_cp), UnitKey::StoreChain(prev_cp)] {
+            let synthetic = Victim {
+                key,
+                stamp: 0,
+                bytes: host_before,
+                pages: 1,
+                stage: Stage::FreeNow,
+                later: false,
+            };
+            let taken = inner.inkling2_take_victim(&queries[0], &synthetic, &[]);
+            assert_eq!(taken.outcome, FreeOutcome::Short);
+            assert_eq!(taken.now_bytes, 0);
+            assert_eq!(taken.later_bytes, 0);
+            assert_eq!(taken.pages, 0);
+            let rt = inner.paged.as_ref().unwrap();
+            assert!(
+                rt.state_store
+                    .store
+                    .get(prev_cp)
+                    .is_some_and(|e| e.ram().is_some())
+            );
+            assert_eq!(rt.state_store.host_resident_bytes(), host_before);
+        }
+
+        // 6. `try_reclaim_one_for_exclusive` MUST skip `prev_cp` (and `cp2`) and leave `prev_cp`
+        //    intact in RAM!
+        inner.paged.as_mut().unwrap().exclusive_turn_active = true;
+        let mut reclaim_state = super::ExclusiveReclaimState::default();
+        let reclaimed = inner.try_reclaim_one_for_exclusive(
+            1,
+            super::ExclusiveReclaimScope::Any,
+            &mut reclaim_state,
+            None,
+        );
+        assert!(
+            !reclaimed,
+            "try_reclaim_one_for_exclusive must not reclaim protected retire_prev_cp or cp2"
+        );
+        {
+            let rt = inner.paged.as_ref().unwrap();
+            assert!(
+                rt.state_store
+                    .store
+                    .get(prev_cp)
+                    .is_some_and(|e| e.ram().is_some()),
+                "prev_cp RAM must remain intact after try_reclaim_one_for_exclusive"
+            );
+            assert!(rt.state_store.store.get(cp2).is_some());
+            assert_eq!(rt.state_store.host_resident_bytes(), host_before);
+        }
+
+        let _ = inner.close_state_disk(Instant::now() + Duration::from_secs(5));
         let _ = std::fs::remove_dir_all(&temp_root);
     }
 }
