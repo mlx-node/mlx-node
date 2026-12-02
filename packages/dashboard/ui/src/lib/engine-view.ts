@@ -6,6 +6,7 @@ import type { ChartPoint } from '../components/arc-x/chart/types';
 import type { EngineStateKey, LaneCounts } from '../components/arc-x/live-turn-row/live-turn-row';
 import type { TickerDelta, TickerItem } from '../components/arc-x/metric-ticker/metric-ticker';
 import { fill } from './chat-strings';
+import { captureLimitText, diskCacheSwitch, type DiskCacheSwitch } from './disk-cache';
 import {
   formatBytes,
   formatBytesParts,
@@ -18,7 +19,7 @@ import {
   formatTps,
 } from './format';
 import { LIVE_GAP_MS, type LiveSample } from './live-history';
-import { BANDS, ENGINE_STATE, LANES, METRIC, NOW_FACTS, WINDOW } from './metric-strings';
+import { BANDS, ENGINE_STATE, LANES, METRIC } from './metric-strings';
 import { byteAxis } from './metrics-view';
 import type {
   HostKind,
@@ -312,8 +313,6 @@ export function tickerChip(diff: number | null, digits: number, goodWhen: Ticker
     : { text: `−${magnitude}`, direction: 'down', goodWhen };
 }
 
-const outputTps: Pick1 = (sample) => sample.outputTps;
-const prefillTps: Pick1 = (sample) => sample.prefillTps;
 const inFlight: Pick1 = (sample) => sample.inFlight;
 const queued: Pick1 = (sample) => sample.queued;
 const memActive: Pick1 = (sample) => sample.memActive;
@@ -401,6 +400,8 @@ export function rateText(tps: number | null): string | null {
   return tps === null ? null : formatTps(tps);
 }
 
+const DISK_WORD: Record<DiskCacheSwitch, string | null> = { on: 'On', off: 'Off', unknown: null, 'no-engine': null };
+
 /** The seven items of the Engine "Now" ticker. The MLX memory item gets its meter footer from the page. */
 export function nowItems(process: RuntimeProcessLive, history: readonly LiveSample[], now: number): TickerItem[] {
   const spark = (pick: Pick1, label: string): TickerItem['spark'] => ({
@@ -417,29 +418,6 @@ export function nowItems(process: RuntimeProcessLive, history: readonly LiveSamp
   const wired = process.mem.wiredLimit;
   const finished = process.counters.ok + process.counters.error + process.counters.cancelled;
   return [
-    {
-      key: 'out',
-      label: METRIC.outputRate.label,
-      value: rateText(process.rates.outputTps),
-      unit: METRIC.outputRate.unit,
-      delta: tickerChip(tickerDelta(history, outputTps, now, process.pid), 1, 'up'),
-      spark: spark(outputTps, METRIC.outputRate.label),
-      facts: [
-        { label: NOW_FACTS.lanesDecoding, value: formatNumber(lanes.decode) },
-        { label: NOW_FACTS.window, value: WINDOW.last10s },
-      ],
-    },
-    {
-      key: 'prefill',
-      label: METRIC.prefillSpeed.label,
-      value: rateText(process.rates.prefillTps),
-      unit: METRIC.prefillSpeed.unit,
-      spark: spark(prefillTps, METRIC.prefillSpeed.label),
-      facts: [
-        { label: NOW_FACTS.lanesInPrefill, value: formatNumber(lanes.prefill) },
-        { label: NOW_FACTS.cachedTokens, value: NOW_FACTS.notCounted },
-      ],
-    },
     {
       key: 'flight',
       label: METRIC.inFlight.label,
@@ -485,6 +463,26 @@ export function nowItems(process: RuntimeProcessLive, history: readonly LiveSamp
         { label: 'Cancelled', value: formatNumber(process.counters.cancelled) },
         { label: 'Rejected', value: formatNumber(process.counters.rejected) },
       ],
+    },
+    {
+      key: 'tokens',
+      label: 'Tokens generated',
+      value: formatCount(process.counters.outputTokens),
+      facts: [
+        {
+          label: 'Per finished turn',
+          value:
+            process.counters.ok > 0
+              ? formatNumber(Math.round(process.counters.outputTokens / process.counters.ok))
+              : '—',
+        },
+      ],
+    },
+    {
+      key: 'disk',
+      label: 'Disk cache',
+      value: DISK_WORD[diskCacheSwitch(process)],
+      facts: [{ label: 'Capture', value: captureLimitText(process.coldCapture) ?? '—' }],
     },
     {
       key: 'uptime',

@@ -8,10 +8,10 @@ import { afterEach, describe, expect, it, vi } from 'vite-plus/test';
 
 import { WHOLE_PROMPT_CAPTURE_BLOCKS as SERVER_WHOLE_PROMPT_BLOCKS } from '../../server/src/host/persist-cache.js';
 import type { ApiCall } from '../src/runtime.js';
+import { WHOLE_PROMPT_CAPTURE_BLOCKS } from '../ui/src/lib/disk-cache.js';
 import { toast } from '../ui/src/lib/toast.js';
 import type { RuntimeLive } from '../ui/src/lib/types.js';
 import Cache from '../ui/src/pages/cache.js';
-import { WHOLE_PROMPT_CAPTURE_BLOCKS } from '../ui/src/pages/cache/disk-cache-line.js';
 import { cacheResponse, dayStart, live, MIB, prefixCacheResponse, process } from './helpers/observability-fixtures.js';
 import {
   byRole,
