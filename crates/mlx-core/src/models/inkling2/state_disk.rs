@@ -1241,14 +1241,16 @@ struct PendingRelabel {
 /// a subsequent KV chain block write fails, `protect_prev_cp` remains intact and (when
 /// `retire_prev_cp` is set) `seq_checkpoints[seq_id]` restores to it.
 ///
-/// Tracks `protect_prev_cp` (for BOTH `keep_prev_checkpoint: false` rolling replacements AND
-/// `keep_prev_checkpoint: true` prompt-junction Ordinary saves) separately from `retire_prev_cp`
-/// (populated ONLY when `!keep_prev_checkpoint`):
+/// Tracks `protect_prev_cp` (for `keep_prev_checkpoint: false` rolling replacements,
+/// `keep_prev_checkpoint: true` prompt-junction / turn-end Ordinary saves, and fallback lookups of
+/// the deepest disk-backed ancestor when `seq_checkpoints` was already cleared, e.g. by
+/// `scheduled_turn_closed` before `finalize_paged_turn`) separately from `retire_prev_cp`
+/// (populated ONLY from `seq_checkpoints[seq_id]` when `!keep_prev_checkpoint`):
 /// - Owns `_prev_hold`, a [`ColdKeyHold`] pinning `protect_prev_cp`'s SSD state blob and complete
 ///   Global KV chain against competing `MakeRoom::Evict` writes (including `id`'s own state blob
 ///   and KV chain writes under tight SSD quota) for the entire lifetime of this pending publish.
 /// - On Case B durable commit, releases `_prev_hold` and retires `retire_prev_cp` ONLY (so
-///   `keep_prev_checkpoint: true` keeps `protect_prev_cp` intact on disk).
+///   `keep_prev_checkpoint: true` and fallback ancestors stay intact on disk).
 struct PendingDirectPublish {
     id: EntryId,
     seq_id: SeqId,
@@ -3464,17 +3466,17 @@ impl Inkling2StateStore {
     /// `capture_boundary_inner`: frees RAM already owned by `self.store` ONLY when doing so can
     /// actually cover the governor's deficit AND NEVER loses a usable prefix even if the
     /// subsequent `try_reserve` or readback fails (never destructively pre-retires unbacked
-    /// checkpoints / `prev_cp`; when budget remains tight after lossless frees,
-    /// `capture_boundary_inner` falls through to Tier 2 direct-to-SSD or Tier 3 refusal while
-    /// preserving `prev_cp` intact).
+    /// checkpoints / `prev_cp`, and never erases RAM-only ancestors — even when a deeper
+    /// descendant exists, because shorter prompts or divergent branches still need the shallower
+    /// anchor; when budget remains tight after lossless RAM drops, `capture_boundary_inner` falls
+    /// through to Tier 2 direct-to-SSD or Tier 3 refusal while preserving all RAM-only entries
+    /// intact).
     ///
-    /// Priority order (never touching `existing_id`, `in_use`, `pending_write_id`, or entries
-    /// protected by `pending_direct_publishes`):
-    /// 1. Lossless RAM drops of durably-landed SSD entries (`Checkpoint` first, then `Ordinary`)
-    ///    whose state blob AND complete Global KV chain are confirmed restorable on SSD
-    ///    (`drop_ram` keeps the entry 100% restorable from SSD).
-    /// 2. Superseded RAM-only non-head `Ordinary` entries already covered by a surviving deeper
-    ///    `Ordinary` entry (`is_durably_backed_for_supersede`).
+    /// Only drops RAM (`drop_ram`) on durably-landed SSD entries (`Checkpoint` first, then
+    /// `Ordinary`, oldest first within each group) whose exact same state blob AND complete Global
+    /// KV chain are confirmed restorable on SSD (never touching `existing_id`, `in_use`,
+    /// `pending_write_id`, pending `InPlace`/`Repair` upgrades, or entries protected by
+    /// `pending_direct_publishes`).
     fn reclaim_store_ram_for_capture(
         &mut self,
         coordinator: &Inkling2KVCacheCoordinator,
@@ -3500,15 +3502,10 @@ impl Inkling2StateStore {
 
         let pending_id = self.disk.as_ref().and_then(|d| d.pending_write_id());
 
-        #[derive(Clone, Copy)]
-        enum ReclaimAction {
-            DropRam(EntryId, u64),
-            EraseSuperseded(EntryId, u64),
-        }
-
-        // Priority 1: lossless RAM drops on durably-landed SSD entries (durable Checkpoints
-        // before durable Ordinary entries, oldest first within each group).
-        let mut p1: Vec<(bool, u64, EntryId, u64)> = self
+        // Strictly lossless RAM drops on durably-landed SSD entries (durable Checkpoints before
+        // durable Ordinary entries, oldest first within each group): every dropped entry remains
+        // 100% restorable at its exact same depth from SSD.
+        let mut candidates: Vec<(bool, u64, EntryId, u64)> = self
             .store
             .entries()
             .filter_map(|entry| {
@@ -3540,105 +3537,20 @@ impl Inkling2StateStore {
                 (bytes > 0).then_some((!entry.checkpoint(), entry.last_used(), id, bytes))
             })
             .collect();
-        p1.sort_by_key(|&(not_cp, stamp, id, _)| (not_cp, stamp, id));
+        candidates.sort_by_key(|&(not_cp, stamp, id, _)| (not_cp, stamp, id));
 
-        let mut planned_ram_drops: HashSet<EntryId> = HashSet::with_capacity(p1.len());
-        for &(_, _, id, _) in &p1 {
-            planned_ram_drops.insert(id);
-        }
-
-        // Priority 2: superseded RAM-only non-head Ordinary entries whose deeper ordinary
-        // descendant has a durable surviving backing (RAM copy not in `planned_ram_drops` with hot
-        // Global KV chain, OR confirmed durable SSD copy). Evaluate deepest first so an older
-        // ancestor never counts a shallower entry that is itself planned for erasure.
-        let mut p2_candidates: Vec<(usize, u64, EntryId, u64)> = self
-            .store
-            .entries()
-            .filter_map(|entry| {
-                let id = entry.id();
-                let ram = entry.ram()?;
-                let depth = entry.chain().len();
-                if entry.checkpoint()
-                    || entry.disk().is_some()
-                    || depth == 0
-                    || Some(id) == existing_id
-                    || self.store.in_use(entry.mark())
-                    || pending_id == Some(id)
-                    || self.is_protected_by_pending_direct_publish(id)
-                    || self.pending_disk_upgrades.contains_key(&id)
-                    || self
-                        .in_flight_disk_upgrade
-                        .as_ref()
-                        .is_some_and(|u| u.id == id)
-                    || self.is_prompt_head(id)
-                    || !self.store.superseded(id)
-                {
-                    return None;
-                }
-                let lineage = entry.state_bytes().saturating_sub(ram.state_bytes());
-                let bytes = ram.exclusive_ram_bytes().saturating_add(lineage);
-                (bytes > 0).then_some((depth, entry.last_used(), id, bytes))
-            })
-            .collect();
-        p2_candidates.sort_by_key(|&(depth, stamp, id, _)| (std::cmp::Reverse(depth), stamp, id));
-        let mut p2: Vec<(u64, EntryId, u64)> = Vec::with_capacity(p2_candidates.len());
-        for (depth, stamp, id, bytes) in p2_candidates {
-            let Some(entry) = self.store.get(id) else {
-                continue;
-            };
-            let has_durable_descendant = self.store.entries().any(|other| {
-                !other.checkpoint()
-                    && other.chain().len() > depth
-                    && other.chain()[..depth] == entry.chain()[..]
-                    && self.is_durably_backed_for_supersede(
-                        coordinator,
-                        other.id(),
-                        Some(&planned_ram_drops),
-                    )
-            });
-            if has_durable_descendant {
-                planned_ram_drops.insert(id);
-                p2.push((stamp, id, bytes));
-            }
-        }
-        p2.sort_by_key(|&(stamp, id, _)| (stamp, id));
-
-        let mut plan: Vec<ReclaimAction> = Vec::with_capacity(p1.len() + p2.len());
-        let mut total_reclaimable = 0u64;
-        for (_, _, id, bytes) in p1 {
-            plan.push(ReclaimAction::DropRam(id, bytes));
-            total_reclaimable = total_reclaimable.saturating_add(bytes);
-        }
-        for (_, id, bytes) in p2 {
-            plan.push(ReclaimAction::EraseSuperseded(id, bytes));
-            total_reclaimable = total_reclaimable.saturating_add(bytes);
-        }
+        let total_reclaimable: u64 = candidates
+            .iter()
+            .fold(0u64, |acc, &(_, _, _, bytes)| acc.saturating_add(bytes));
         if total_reclaimable < deficit {
             return false;
         }
 
         let mut freed = 0u64;
-        for action in plan {
-            match action {
-                ReclaimAction::DropRam(id, bytes) => {
-                    self.demote_ram_on_durable.remove(&id);
-                    self.store.drop_ram(id);
-                    freed = freed.saturating_add(bytes);
-                }
-                ReclaimAction::EraseSuperseded(id, bytes) => {
-                    if let Some(disk) = self.disk.as_mut()
-                        && disk.chain.as_ref().is_some_and(|c| c.id == id)
-                    {
-                        disk.chain = None;
-                    }
-                    self.seq_checkpoints.retain(|_, v| *v != id);
-                    self.clear_window_tracking(id);
-                    self.clear_upgrade_tracking(id);
-                    self.prompt_heads.remove(&id);
-                    self.store.remove(id);
-                    freed = freed.saturating_add(bytes);
-                }
-            }
+        for (_, _, id, bytes) in candidates {
+            self.demote_ram_on_durable.remove(&id);
+            self.store.drop_ram(id);
+            freed = freed.saturating_add(bytes);
             if freed >= deficit {
                 break;
             }
@@ -3983,15 +3895,32 @@ impl Inkling2StateStore {
         if let Some(copy_mut) = self.store.disk_mut(id) {
             copy_mut.bytes = mlx_paged_attn::state_object_bytes(&layout, &label);
         }
-        let prev_cp = self.seq_checkpoints.get(&seq_id).copied();
-        let protect_prev_cp = prev_cp.filter(|&p| p != id);
-        let retire_prev_cp = protect_prev_cp.filter(|_| !opts.keep_prev_checkpoint);
+        let seq_prev_cp = self
+            .seq_checkpoints
+            .get(&seq_id)
+            .copied()
+            .filter(|&p| p != id);
+        let protect_prev_cp = seq_prev_cp.or_else(|| {
+            let disk = self.disk.as_ref()?;
+            self.store
+                .deepest_accepted_within(lineage, boundary.saturating_sub(1) as usize, |eid| {
+                    eid != id
+                        && self.store.get(eid).is_some_and(|e| {
+                            e.disk().is_some_and(|c| {
+                                !c.landed || c.chain_owed || disk.entry_disk_restorable(e)
+                            })
+                        })
+                })
+                .map(|hit| hit.id)
+        });
+        let retire_prev_cp = seq_prev_cp.filter(|_| !opts.keep_prev_checkpoint);
         let is_checkpoint = self.store.get(id).is_some_and(Entry::checkpoint);
         // Pin `protect_prev_cp`'s SSD blob and complete Global KV chain BEFORE enqueueing the
         // write so `MakeRoom::Evict` (for either the state blob or a subsequent KV chain block)
-        // can never evict `prev_cp` under tight SSD quota — for both rolling checkpoint
-        // replacements (`keep_prev_checkpoint: false`) and prompt-junction Ordinary saves
-        // (`keep_prev_checkpoint: true`).
+        // can never evict the predecessor under tight SSD quota — for rolling checkpoint
+        // replacements (`keep_prev_checkpoint: false`), prompt-junction Ordinary saves
+        // (`keep_prev_checkpoint: true`), and turn-end saves after `scheduled_turn_closed`
+        // cleared `seq_checkpoints`.
         let prev_hold = protect_prev_cp.and_then(|prev_id| {
             let disk = self.disk.as_ref()?;
             hold_disk_entry_keys(&self.store, disk, prev_id)
@@ -15708,13 +15637,15 @@ mod tests {
         assert_eq!(hc.registered_pool_bytes(), 0);
     }
 
-    /// Bug #1 + Codex Round 6 Finding 3 regression: under `Failure::EngineBudget`
-    /// (`Pressure::Normal`), `capture_boundary_inner` Tier 1 recovery is strictly lossless:
+    /// Bug #1 + Codex Round 6 Finding 3 + Codex Round 8 Finding 3 regression: under
+    /// `Failure::EngineBudget` (`Pressure::Normal`), `capture_boundary_inner` Tier 1 recovery is
+    /// strictly lossless:
     /// 1. Clears MLX free pool (`stats.cache > 0`) to fit without evicting any store entry.
     /// 2. Drops RAM losslessly on durably-landed SSD entries (`Ordinary` / `Checkpoint`) to fit a
-    ///    new RAM capture while keeping those entries restorable from SSD.
-    /// 3. Evicts durably-superseded non-head RAM-only `Ordinary` entries when a deeper durable
-    ///    `Ordinary` descendant covers the prefix.
+    ///    new RAM capture while keeping those exact entries restorable from SSD.
+    /// 3. NEVER erases a RAM-only shallower ancestor (e.g. depth 32) even when a deeper durable
+    ///    descendant (e.g. depth 64) exists, because prefix lookup requires `depth < prompt.len()`
+    ///    so shorter prompts (33 tokens) and divergent branches still depend on the 32-token anchor.
     /// 4. NEVER destructively pre-retires an unbacked `prev_cp` before retry succeeds:
     ///    - With no SSD tier (`disk = None`), tight `EngineBudget` refuses cleanly and preserves
     ///      `prev_cp` intact even when `keep_prev_checkpoint == false`.
@@ -15846,10 +15777,12 @@ mod tests {
         assert!(s.entry(id_b).ram().is_some());
         assert!(s.close());
 
-        // Subtest 3 (Tier 1b Priority 2: durably-superseded non-head RAM-only eviction):
-        // Disable SSD (`disk = None`), seed non-head RAM-only `id_b32` and deeper RAM-only
-        // `id_b64` on seq 2, then capture `id_c32` on seq 3 under a tight budget that fits ONLY
-        // after Tier 1b Priority 2 evicts superseded non-head `id_b32`.
+        // Subtest 3 (Codex Round 8 Finding 3 — strictly lossless Tier 1b):
+        // Disable SSD (`disk = None`), seed non-head RAM-only `id_b32` (depth 32) and deeper
+        // durable RAM-only `id_b64` (depth 64) on seq 2, then attempt `toks_c` (depth 32) on
+        // seq 3 under a tight `EngineBudget` where erasing `id_b32` WOULD cover the 1-byte
+        // deficit. Tier 1b MUST NOT erase `id_b32`, because a 64-token anchor cannot serve a
+        // 33-token prompt or a branch diverging between tokens 32 and 64!
         s.store.clear_ram_and_checkpoints();
         s.store.disk = None;
         s.coord.reset_scheduled_request(2).unwrap();
@@ -15909,7 +15842,7 @@ mod tests {
                 page_bytes: 1 << 20,
             })
             .unwrap();
-        let id_c32 = s
+        let res_c32 = s
             .store
             .capture_boundary_with_window(
                 &mut s.coord,
@@ -15922,16 +15855,36 @@ mod tests {
                 None,
                 Some((&gov_sup, 213)),
             )
-            .expect("superseded eviction recovery")
-            .expect("id_c32");
-        assert_eq!(gov_sup.publications_refused(213), 0);
+            .expect("tight EngineBudget with only RAM-only ancestor");
         assert!(
-            s.store.store.get(id_b32).is_none(),
-            "Tier 1b Priority 2 must evict durably-superseded non-head RAM entry"
+            res_c32.is_none(),
+            "Tier 1b must refuse cleanly rather than erasing RAM-only 32-token ancestor"
+        );
+        assert_eq!(gov_sup.publications_refused(213), 1);
+        assert!(
+            s.store.store.get(id_b32).is_some_and(|e| e.ram().is_some()),
+            "Tier 1b must preserve RAM-only 32-token ancestor even when 64-token descendant exists"
         );
         assert!(
             s.entry(id_b64).ram().is_some(),
             "deeper durable Ordinary entry must survive intact"
+        );
+        let query_b33: Vec<u32> = toks_b[..33].to_vec();
+        let mut query_b_branch: Vec<u32> = toks_b[..32].to_vec();
+        query_b_branch.extend(9000u32..9033u32);
+        assert_eq!(
+            s.store
+                .lookup_deepest_restorable(&s.coord, &query_b33, 724)
+                .map(|h| (h.id, h.depth)),
+            Some((id_b32, 32)),
+            "shorter 33-token prompt must still hit preserved 32-token ancestor"
+        );
+        assert_eq!(
+            s.store
+                .lookup_deepest_restorable(&s.coord, &query_b_branch, 724)
+                .map(|h| (h.id, h.depth)),
+            Some((id_b32, 32)),
+            "divergent branch past token 32 must still hit preserved 32-token ancestor"
         );
         assert_eq!(
             s.store
@@ -15939,7 +15892,6 @@ mod tests {
                 .map(|h| (h.id, h.depth)),
             Some((id_b64, 64))
         );
-        assert!(s.entry(id_c32).ram().is_some());
 
         // Subtest 4a (no SSD, ONLY unbacked `prev_cp`): Tier 1b MUST NOT destructively pre-retire
         // unbacked `prev_cp` even when `keep_prev_checkpoint: false`. Tight `EngineBudget` refuses
@@ -16828,14 +16780,16 @@ mod tests {
         assert!(s.close());
     }
 
-    /// Codex Round 3 Finding 2 regression:
+    /// Codex Round 3 Finding 2 + Codex Round 8 Finding 3 regression:
     /// Neither `reclaim_store_ram_for_capture` (Tier 1 `EngineBudget` reclaim) nor
     /// `trim_ram_to_cap_inner` (Priority 2b) may erase a superseded RAM-only prefix while its
     /// deeper direct-to-SSD successor is still in flight (`!landed` OR `chain_owed == true`).
     /// If the successor later fails (blob failure OR KV-chain failure), the older RAM-only prefix
-    /// MUST remain intact and restorable. Once a deeper SSD successor is confirmed durable
-    /// (`landed && !chain_owed && entry_disk_restorable`), Tier 1 reclaim MAY erase the superseded
-    /// RAM-only prefix to free RAM for a new capture.
+    /// MUST remain intact and restorable. Even once a deeper SSD successor is confirmed durable
+    /// (`landed && !chain_owed && entry_disk_restorable`), Tier 1b `reclaim_store_ram_for_capture`
+    /// stays strictly lossless and MUST preserve the RAM-only 32-token ancestor (routing the new
+    /// capture to Tier 2 direct-to-SSD), while `trim_ram_to_cap` Priority 2b may still evict it
+    /// once `ram_cap` is exceeded.
     #[test]
     fn reclaim_and_trim_do_not_erase_superseded_ram_prefix_while_ssd_successor_in_flight() {
         if !crate::engine::persistence::paged_kv_backend_available() {
@@ -17107,8 +17061,10 @@ mod tests {
 
         // 4. Part C (confirmed durable SSD successor):
         //    Capture `id_64_durable` and flush BOTH state blob AND Global KV chain to SSD.
-        //    Now Tier 1 `EngineBudget` reclaim CAN safely erase superseded RAM-only `id_32` so
-        //    `toks_other_c` fits in RAM, while `id_64_durable` remains restorable from SSD!
+        //    Tier 1b `EngineBudget` reclaim stays strictly lossless and MUST NOT erase RAM-only
+        //    `id_32` (routing `toks_other_c` to Tier 2 direct-to-SSD so a 33-token prompt still
+        //    hits `id_32`), while `trim_ram_to_cap` Priority 2b CAN evict `id_32` once `ram_cap`
+        //    is exceeded!
         io.set_pressure(Pressure::Warning);
         let id_64_durable = s
             .store
@@ -17162,11 +17118,36 @@ mod tests {
                 CaptureOptions::default(),
             )
             .expect("capture under tight EngineBudget C")
-            .expect("id_c must succeed in RAM after erasing superseded id_32");
-        assert!(s.entry(id_c).ram().is_some());
+            .expect("id_c must fall through to Tier 2 direct-to-SSD without erasing id_32");
+        assert!(
+            s.entry(id_c).ram().is_none() && s.entry(id_c).disk().is_some(),
+            "tight EngineBudget must route toks_other_c to Tier 2 direct-to-SSD rather than erasing id_32"
+        );
+        assert!(
+            s.store.store.get(id_32).is_some_and(|e| e.ram().is_some()),
+            "strictly lossless Tier 1b must preserve RAM-only id_32 even when deeper SSD successor is durable"
+        );
+        let query_chain_33: Vec<u32> = toks_chain[..33].to_vec();
+        assert_eq!(
+            s.store
+                .lookup_deepest_restorable(&s.coord, &query_chain_33, SALT_CHAIN)
+                .map(|h| (h.id, h.depth)),
+            Some((id_32, 32)),
+            "33-token prompt must still hit preserved RAM-only id_32"
+        );
+        assert_eq!(
+            s.store
+                .lookup_deepest_restorable(&s.coord, &query_chain, SALT_CHAIN)
+                .map(|h| (h.id, h.depth)),
+            Some((id_64_durable, 64))
+        );
+        // Contrast: `trim_ram_to_cap` Priority 2b CAN evict `id_32` once `id_64_durable` is durable.
+        assert!(s.flush(10));
+        s.store.set_ram_cap(0);
+        s.store.trim_ram_to_cap(&s.coord, None);
         assert!(
             s.store.store.get(id_32).is_none(),
-            "superseded RAM-only id_32 must be reclaimed once deeper SSD successor is durable"
+            "trim_ram_to_cap Priority 2b must evict superseded RAM-only id_32 once deeper SSD successor is durable"
         );
         assert_eq!(
             s.store
