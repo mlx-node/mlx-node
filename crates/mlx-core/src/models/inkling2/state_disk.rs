@@ -2655,10 +2655,21 @@ impl Inkling2StateStore {
             .count()
     }
 
+    /// Whether `id` is currently protected by an in-flight direct-to-SSD publication — either as
+    /// the pending replacement itself (`p.id == id`) or as its rollback predecessor checkpoint
+    /// (`p.retire_prev_cp == Some(id)`).
+    fn is_protected_by_pending_direct_publish(&self, id: EntryId) -> bool {
+        self.disk.as_ref().is_some_and(|disk| {
+            disk.pending_direct_publishes
+                .iter()
+                .any(|p| p.id == id || p.retire_prev_cp == Some(id))
+        })
+    }
+
     /// Enforce [`Self::ram_cap`] by retiring checkpoints, dropping RAM on landed SSD copies,
     /// spilling unlanded ordinary entries to SSD, or removing LRU ordinary entries as a last
-    /// resort. Never touches `protect`, entries whose block is `in_use`, or an in-flight SSD
-    /// state write (`disk.pending`).
+    /// resort. Never touches `protect`, entries whose block is `in_use`, an in-flight SSD state
+    /// write (`disk.pending`), or entries pinned by `pending_direct_publishes`.
     pub(crate) fn trim_ram_to_cap(
         &mut self,
         coordinator: &Inkling2KVCacheCoordinator,
@@ -2687,6 +2698,7 @@ impl Inkling2StateStore {
                         && Some(entry.id()) != protect
                         && !self.store.in_use(entry.mark())
                         && pending_id != Some(entry.id())
+                        && !self.is_protected_by_pending_direct_publish(entry.id())
                 })
                 .min_by_key(|entry| (entry.last_used(), entry.id()))
                 .map(Entry::id);
@@ -2725,6 +2737,7 @@ impl Inkling2StateStore {
                         && Some(entry.id()) != protect
                         && !self.store.in_use(entry.mark())
                         && pending_id != Some(entry.id())
+                        && !self.is_protected_by_pending_direct_publish(entry.id())
                 })
                 .min_by_key(|entry| (entry.last_used(), entry.id()))
                 .map(Entry::id);
@@ -2752,6 +2765,7 @@ impl Inkling2StateStore {
                         && Some(id) != protect
                         && !self.store.in_use(entry.mark())
                         && pending_id != Some(id)
+                        && !self.is_protected_by_pending_direct_publish(id)
                         && !self.pending_disk_upgrades.contains_key(&id)
                         && self
                             .in_flight_disk_upgrade
@@ -2842,6 +2856,7 @@ impl Inkling2StateStore {
                             && Some(id) != protect
                             && !self.store.in_use(entry.mark())
                             && pending_id != Some(id)
+                            && !self.is_protected_by_pending_direct_publish(id)
                     })
                     .min_by_key(|entry| (entry.last_used(), entry.id()))
                     .map(Entry::id);
@@ -2869,6 +2884,7 @@ impl Inkling2StateStore {
                         && Some(entry.id()) != protect
                         && !self.store.in_use(entry.mark())
                         && pending_id != Some(entry.id())
+                        && !self.is_protected_by_pending_direct_publish(entry.id())
                 })
                 .min_by_key(|entry| {
                     (
@@ -3489,6 +3505,7 @@ impl Inkling2StateStore {
                     || Some(id) == existing_id
                     || self.store.in_use(entry.mark())
                     || pending_id == Some(id)
+                    || self.is_protected_by_pending_direct_publish(id)
                     || !entry.disk().is_some_and(|c| c.landed && !c.chain_owed)
                     || matches!(
                         self.pending_disk_upgrades.get(&id),
@@ -3525,6 +3542,7 @@ impl Inkling2StateStore {
                     || Some(id) == existing_id
                     || self.store.in_use(entry.mark())
                     || pending_id == Some(id)
+                    || self.is_protected_by_pending_direct_publish(id)
                     || (Some(id) == seq_prev_cp && opts.keep_prev_checkpoint)
                 {
                     return None;
@@ -3562,6 +3580,7 @@ impl Inkling2StateStore {
                     || Some(id) == existing_id
                     || self.store.in_use(entry.mark())
                     || pending_id == Some(id)
+                    || self.is_protected_by_pending_direct_publish(id)
                     || self.pending_disk_upgrades.contains_key(&id)
                     || self
                         .in_flight_disk_upgrade
@@ -4805,12 +4824,7 @@ impl Inkling2StateStore {
         self.store.remove(id);
         self.sync_host_budget();
         for prev_cp in transitive_prevs {
-            let referenced_by_pending = self.disk.as_ref().is_some_and(|d| {
-                d.pending_direct_publishes
-                    .iter()
-                    .any(|p| p.id == prev_cp || p.retire_prev_cp == Some(prev_cp))
-            });
-            let can_retire = !referenced_by_pending
+            let can_retire = !self.is_protected_by_pending_direct_publish(prev_cp)
                 && self
                     .store
                     .get(prev_cp)
@@ -5778,12 +5792,7 @@ impl Inkling2StateStore {
         }
 
         for prev_cp in to_retire {
-            let referenced_by_pending = self.disk.as_ref().is_some_and(|d| {
-                d.pending_direct_publishes
-                    .iter()
-                    .any(|p| p.id == prev_cp || p.retire_prev_cp == Some(prev_cp))
-            });
-            let can_retire = !referenced_by_pending
+            let can_retire = !self.is_protected_by_pending_direct_publish(prev_cp)
                 && self
                     .store
                     .get(prev_cp)
@@ -17802,5 +17811,293 @@ mod tests {
             assert!(s.store.is_restorable(&s.coord, cp3));
             assert!(s.close());
         }
+    }
+
+    /// Codex Round 5 Finding 2 regression (`state_disk.rs`):
+    /// While lane 1's direct-to-SSD replacement checkpoint `cp2` is still pending (`!landed` OR
+    /// `landed && chain_owed`), its RAM rollback predecessor `cp1` (`retire_prev_cp == Some(cp1)`)
+    /// MUST be protected from BOTH:
+    /// 1. `trim_ram_to_cap` (Priority 1 checkpoint retirement), AND
+    /// 2. Another lane's Tier 1 `EngineBudget` reclaim (`reclaim_store_ram_for_capture` Priority 2).
+    ///
+    /// When `cp2`'s KV-chain write subsequently fails, `cp1` MUST remain intact, restored as
+    /// `seq_checkpoints[1]`, and restorable from RAM.
+    #[test]
+    fn reclaim_and_trim_preserve_ram_retire_prev_cp_while_ssd_replacement_in_flight() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
+            return;
+        }
+        use crate::cache_limit::CacheLimitCoordinator;
+        use crate::engine::governor::governor::{Governor, ModelRegistration};
+
+        const ACTIVE: u64 = 16 << 20;
+        const RESERVE: u64 = 32 << 20;
+        const SALT_LANE1: u64 = 791;
+        const SALT_LANE2_A: u64 = 792;
+        const SALT_LANE2_B: u64 = 793;
+
+        let fx = StateDiskTestFixture::new(
+            "r5-f2-protect-retire-prev-cp",
+            b"r5-f2-protect-retire-prev-cp-v1",
+            Some(10.0),
+        );
+        let mut s = fx.open(64u64 << 20, Some(RESERVE));
+        let hc = Arc::new(CacheLimitCoordinator::new_for_test());
+        s.store.attach_host_budget_to(Arc::clone(&hc));
+
+        let toks_lane1: Vec<u32> = (9600u32..9664u32).collect();
+        let query_lane1: Vec<u32> = (9600u32..9633u32).collect();
+        let toks_lane2_a: Vec<u32> = (9700u32..9732u32).collect();
+        let toks_lane2_b: Vec<u32> = (9800u32..9832u32).collect();
+
+        s.coord.reset_scheduled_request(1).unwrap();
+        s.coord.record_tokens_all(1, &toks_lane1).unwrap();
+        s.coord.reset_scheduled_request(2).unwrap();
+        s.coord.record_tokens_all(2, &toks_lane2_a).unwrap();
+        s.coord.reset_scheduled_request(3).unwrap();
+        s.coord.record_tokens_all(3, &toks_lane2_b).unwrap();
+
+        let peak_32 = (s.geom.live_swa_bytes(32).unwrap() as u64)
+            + s.geom.conv_span_bytes
+            + crate::disk_tier::store::lineage_bytes(32, 1);
+
+        let io = SwitchableGovernorIo::new(Arc::clone(&hc), ACTIVE, 0, Pressure::Normal, false);
+        let gov_lane1 = Governor::new(
+            Arc::clone(&io) as Arc<dyn crate::engine::governor::governor::GovernorIo>
+        );
+        let _reg_lane1 = gov_lane1
+            .register_model(ModelRegistration {
+                model_id: 251,
+                hard_budget: 512 << 20,
+                untracked: 0,
+                page_bytes: 1 << 20,
+            })
+            .unwrap();
+
+        // 1. Lane 1 captures RAM-only checkpoint `cp1` at depth 32 under `Pressure::Normal`.
+        let cp1 = s
+            .store
+            .capture_boundary_with_window_and_options(
+                &mut s.coord,
+                &fx.conv,
+                1,
+                &toks_lane1,
+                32,
+                SALT_LANE1,
+                StateClass::Checkpoint,
+                None,
+                Some((&gov_lane1, 251)),
+                CaptureOptions {
+                    keep_prev_checkpoint: false,
+                    ..CaptureOptions::default()
+                },
+            )
+            .expect("cp1 capture")
+            .expect("cp1");
+        assert!(s.entry(cp1).checkpoint());
+        assert!(s.entry(cp1).ram().is_some());
+        assert!(s.entry(cp1).disk().is_none());
+        assert_eq!(s.store.seq_checkpoints.get(&1), Some(&cp1));
+
+        // 2. Switch to `Pressure::Warning`, pause writer, and have lane 1 enqueue direct-to-SSD
+        //    replacement checkpoint `cp2` at depth 64 (`keep_prev_checkpoint: false`).
+        io.set_pressure(Pressure::Warning);
+        let pause = s.manager().pause_writer_for_test().expect("pause writer");
+        let cp2 = s
+            .store
+            .capture_boundary_with_window_and_options(
+                &mut s.coord,
+                &fx.conv,
+                1,
+                &toks_lane1,
+                64,
+                SALT_LANE1,
+                StateClass::Checkpoint,
+                None,
+                Some((&gov_lane1, 251)),
+                CaptureOptions {
+                    keep_prev_checkpoint: false,
+                    ..CaptureOptions::default()
+                },
+            )
+            .expect("cp2 direct-to-SSD capture")
+            .expect("cp2");
+        assert_ne!(cp2, cp1);
+        assert!(s.entry(cp2).ram().is_none());
+        assert!(s.entry(cp2).disk().is_some_and(|c| !c.landed));
+        assert_eq!(s.store.seq_checkpoints.get(&1), Some(&cp2));
+        assert_eq!(s.disk().pending_direct_publishes.len(), 1);
+        assert_eq!(s.disk().pending_direct_publishes[0].id, cp2);
+        assert_eq!(
+            s.disk().pending_direct_publishes[0].retire_prev_cp,
+            Some(cp1)
+        );
+
+        // 3a. While `cp2` is `!landed`, `trim_ram_to_cap` MUST NOT retire `cp1`.
+        s.store.set_ram_cap(0);
+        s.store.trim_ram_to_cap(&s.coord, None);
+        assert!(
+            s.store.store.get(cp1).is_some_and(|e| e.ram().is_some()),
+            "trim_ram_to_cap must not retire RAM retire_prev_cp while replacement cp2 is !landed"
+        );
+        assert_eq!(
+            s.disk().pending_direct_publishes[0].retire_prev_cp,
+            Some(cp1)
+        );
+        s.store.set_ram_cap(INKLING2_DEFAULT_RAM_STATES);
+
+        // 3b. While `cp2` is `!landed`, lane 2's tight `EngineBudget` reclaim MUST NOT retire `cp1`
+        //     even though retiring `cp1` alone would cover the 1-byte deficit.
+        io.set_pressure(Pressure::Normal);
+        let gov_lane2_a = Governor::new(
+            Arc::clone(&io) as Arc<dyn crate::engine::governor::governor::GovernorIo>
+        );
+        let _reg_lane2_a = gov_lane2_a
+            .register_model(ModelRegistration {
+                model_id: 252,
+                hard_budget: ACTIVE + hc.registered_pool_bytes() + peak_32 - 1,
+                untracked: 0,
+                page_bytes: 1 << 20,
+            })
+            .unwrap();
+        let res_a = s
+            .store
+            .capture_boundary_with_window_and_options(
+                &mut s.coord,
+                &fx.conv,
+                2,
+                &toks_lane2_a,
+                32,
+                SALT_LANE2_A,
+                StateClass::Ordinary,
+                None,
+                Some((&gov_lane2_a, 252)),
+                CaptureOptions::default(),
+            )
+            .expect("lane 2 capture under tight EngineBudget while cp2 !landed");
+        assert!(
+            res_a.is_none(),
+            "staging is busy and cp1 must not be retired for lane 2 RAM reclaim while cp2 is !landed"
+        );
+        assert!(
+            s.store.store.get(cp1).is_some_and(|e| e.ram().is_some()),
+            "EngineBudget reclaim must not retire RAM retire_prev_cp while replacement cp2 is !landed"
+        );
+
+        // 4. Let ONLY `cp2`'s state blob land so `cp2` is `landed == true && chain_owed == true`
+        //    (staging is now free and `pending_write_id()` is `None`, while `cp2` remains pending).
+        drop(pause);
+        s.await_writing("cp2 state blob must land while KV chain remains owed");
+        assert!(s.disk().pending_write_id().is_none());
+        assert!(
+            s.entry(cp2)
+                .disk()
+                .is_some_and(|c| c.landed && c.chain_owed)
+        );
+        assert_eq!(s.disk().pending_direct_publishes.len(), 1);
+        assert_eq!(s.disk().pending_direct_publishes[0].id, cp2);
+        assert_eq!(
+            s.disk().pending_direct_publishes[0].retire_prev_cp,
+            Some(cp1)
+        );
+
+        // 4a. While `cp2` has `chain_owed == true`, `trim_ram_to_cap` MUST NOT retire `cp1`.
+        s.store.set_ram_cap(0);
+        s.store.trim_ram_to_cap(&s.coord, None);
+        assert!(
+            s.store.store.get(cp1).is_some_and(|e| e.ram().is_some()),
+            "trim_ram_to_cap must not retire RAM retire_prev_cp while replacement cp2 has chain_owed"
+        );
+        assert_eq!(
+            s.disk().pending_direct_publishes[0].retire_prev_cp,
+            Some(cp1)
+        );
+        s.store.set_ram_cap(INKLING2_DEFAULT_RAM_STATES);
+
+        // 4b. While `cp2` has `chain_owed == true`, lane 2's tight `EngineBudget` reclaim MUST NOT
+        //     retire `cp1` either!
+        let gov_lane2_b = Governor::new(
+            Arc::clone(&io) as Arc<dyn crate::engine::governor::governor::GovernorIo>
+        );
+        let _reg_lane2_b = gov_lane2_b
+            .register_model(ModelRegistration {
+                model_id: 253,
+                hard_budget: ACTIVE + hc.registered_pool_bytes() + peak_32 - 1,
+                untracked: 0,
+                page_bytes: 1 << 20,
+            })
+            .unwrap();
+        let res_b = s
+            .store
+            .capture_boundary_with_window_and_options(
+                &mut s.coord,
+                &fx.conv,
+                3,
+                &toks_lane2_b,
+                32,
+                SALT_LANE2_B,
+                StateClass::Ordinary,
+                None,
+                Some((&gov_lane2_b, 253)),
+                CaptureOptions::default(),
+            )
+            .expect("lane 2 capture under tight EngineBudget while cp2 chain_owed");
+        assert!(
+            s.store.store.get(cp1).is_some_and(|e| e.ram().is_some()),
+            "EngineBudget reclaim must not retire RAM retire_prev_cp while replacement cp2 has chain_owed"
+        );
+        if let Some(id_b) = res_b {
+            assert!(
+                s.entry(id_b).ram().is_none(),
+                "lane 2 must not enter RAM by retiring lane 1's rollback checkpoint cp1"
+            );
+            s.await_writing("drain lane 2 Tier 2 direct-to-SSD blob");
+        }
+
+        // 5. Fail `cp2`'s KV-chain write -> `cp2` is dropped, `seq_checkpoints[1]` rolls back to
+        //    `cp1`, and `cp1` remains intact and restorable from RAM!
+        s.set_writer_space(64 << 20, RESERVE, None);
+        let dl_fail = test_deadline(10);
+        while s.store.store.get(cp2).is_some() {
+            assert!(
+                Instant::now() < dl_fail,
+                "timed out waiting for cp2 KV chain failure"
+            );
+            let _ = s.store.chain_step(&s.coord, dl_fail);
+            let _ = s.disk().await_landing(dl_fail);
+            let _ = s.store.poll_offload(&s.coord);
+        }
+        s.clear_space_override(true);
+
+        assert!(s.store.store.get(cp2).is_none());
+        assert_eq!(
+            s.store.seq_checkpoints.get(&1),
+            Some(&cp1),
+            "seq_checkpoints[1] must roll back to intact cp1 after cp2 KV chain fails"
+        );
+        assert!(
+            s.store
+                .store
+                .get(cp1)
+                .is_some_and(|e| e.checkpoint() && e.ram().is_some()),
+            "cp1 must remain intact in RAM after cp2 KV chain fails"
+        );
+        assert!(
+            s.store.is_restorable(&s.coord, cp1),
+            "cp1 must remain restorable after cp2 KV chain fails"
+        );
+        assert_eq!(
+            s.store
+                .lookup_deepest_restorable(&s.coord, &query_lane1, SALT_LANE1)
+                .map(|h| (h.id, h.depth)),
+            Some((cp1, 32)),
+            "deepest restorable lookup for lane 1 must resolve to cp1"
+        );
+        let (_anchor, from_ssd) = s
+            .store
+            .load_anchor(&s.coord, cp1)
+            .expect("cp1 RAM anchor must load cleanly");
+        assert!(!from_ssd, "cp1 must still load directly from RAM");
+        assert!(s.close());
     }
 }
