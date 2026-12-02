@@ -682,6 +682,9 @@ async function bootstrap(): Promise<void> {
 
   const stateWriter = createSupervisorStateWriter(supervisorStateFilePath());
   supervisorStateWriter = stateWriter;
+  // The first state emits no event: without this write a launch that does not auto-start leaves no snapshot, and
+  // the Engine page, the one place to start the engine, shows no Start.
+  stateWriter.write(projectSupervisorState(supervisor.snapshot(), process.pid, Date.now()));
   supervisor.on((event) => {
     if (event.type === 'state') {
       tray?.update(event.snapshot);
