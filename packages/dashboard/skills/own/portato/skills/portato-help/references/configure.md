@@ -1,0 +1,79 @@
+# Configure Portato
+
+Read this for: how do I change, turn on, turn off or set up something in Portato.
+
+Always give the place in the window first. Most settings have one, and the app keeps them in places that are not meant to be edited by hand. Offer a file edit only where this page says there is no switch in the window.
+
+## Settings in the window
+
+Pages are in the sidebar of the Control Panel: Overview, Chat, System One, Sessions, Metrics, Engine, Cache, Models, Web Search, Settings. Open the window from the menu bar icon (the tray icon on Linux and Windows) with Open Control Panel…. ⌘1 to ⌘9 jump to the first nine pages, ⌘K opens the command palette and ⌘, opens Settings. On Linux and Windows use Ctrl instead of ⌘. The Settings tabs are Appearance, Coding, Data and Licenses.
+
+| What the user wants                           | Where in the window                                                          | Kept in (do not edit)                                          |
+| --------------------------------------------- | ---------------------------------------------------------------------------- | -------------------------------------------------------------- |
+| Pick the model                                | Model menu in the Chat or Work composer                                      | The window's own storage, and per conversation in `~/.mlx-node/chat/composer/` |
+| Thinking effort (Off, Low, Medium, High, Max) | Model menu, Thinking effort column, as the model offers                      | Same as the model                                              |
+| Download a model                              | Models page, Install                                                         | The models folder                                              |
+| Reuse model files already on disk             | Models page, Locate…                                                         | The files stay where they are                                  |
+| Delete a model                                | Models page, the model's panel, Delete model                                 | The models folder                                              |
+| Start or stop the engine                      | Engine page, Start engine or Stop engine                                     | Nothing                                                        |
+| Web search provider (Exa, DeepSeek, Brave, Off) | Web Search page                                                            | `~/.mlx-node/chat/providers.json`                              |
+| Crawler, reads pages (Firecrawl, Off)         | Web Search page                                                              | `~/.mlx-node/chat/providers.json`                              |
+| Web search keys                               | Web Search page                                                              | The system keychain. Never read them                           |
+| Theme, model colors, fonts                    | Settings > Appearance                                                        | The window's own storage                                       |
+| GitHub sign-in for link titles                | Settings > Coding > GitHub CLI. Sign in with gh in a terminal, then Recheck  | gh's own store. Portato saves nothing                          |
+| Claude Code in Work (from the next answer)    | Settings > Coding > Work                                                     | `~/.mlx-node/chat/work-settings.json`                          |
+| See the folders the app uses                  | Settings > Data (Models, Traces, Runtime), read only                         |                                                                |
+| Copy a debug report                           | Settings > Data, Debug report row: Show, then Copy debug report              |                                                                |
+| App updates                                   | Settings, the Updates row under the header. See `updates.md`                 |                                                                |
+| Permission mode (Ask, Auto, Bypass)           | Work: New Work screen, or the mode chip in a conversation                    | Not kept: a new conversation starts in Ask, and the mode goes back to Ask when the Control Panel restarts |
+| Never allow some commands in a folder         | Work: a command card, Never allow. Remove a rule from the permission menu    | `~/.mlx-node/chat/never-allow.json`                            |
+| Plan before edits                             | Work: the Plan first chip                                                    |                                                                |
+| Work folder                                   | Work: New Work screen. No folder makes a new one under `~/Portato`           |                                                                |
+| Show in Dock                                  | Menu bar, macOS only                                                         | The app's `settings.json`                                      |
+
+The mode words, as the app shows them:
+
+- Ask: each command and edit asks first.
+- Auto: plain commands and edits in the folder run. The rest asks.
+- Bypass: commands, edits and tools run without asking. A plan still waits for the user.
+
+Work is not a sandbox. A command the user allows runs as the user, with the user's files and keys.
+
+## Settings with no switch in the window
+
+The app's `settings.json` (folder per OS in `paths.md`) has two keys with no switch:
+
+- `autoStartInference`: true or false. Start the engine when the app launches.
+- `modelsDir`: a full folder path, or null for the default `~/.mlx-node/models`. The app does not expand `~` here. It wins over `MLX_MODELS_DIR` and `~/.mlx-node/config.json`. Example: `"modelsDir": "/Volumes/Models"`. On Windows write each `\` in the path as `\\`, or use `/`.
+
+Rules for this file:
+
+1. Portato reads it only at launch. While it runs, it writes the whole file again when the window moves or Show in Dock changes, which undoes a hand edit. A reload of the window does nothing.
+2. Quitting Portato ends this conversation too, so do not edit the file yourself. Show the user the exact change, then give the steps: quit Portato from the menu bar, open the file in a text editor, make the change, save, start Portato.
+3. Change only these keys. Leave the window size and place as they are.
+4. A new `modelsDir` does not move the models that are already in the old folder. The user moves them, or uses Locate… on the Models page.
+
+## Work agent settings
+
+Work runs MLX Agent. Its settings are in `~/.mlx-agent/config.toml` (or in `$MLX_AGENT_HOME` when set), and per project in `.mlx-agent/config.toml` in the folder. Sections the user may want: `[mcp_servers.<name>]`, `[skills]`, `[permission]`, `[plugins]`.
+
+- Do not read the file whole: MCP sections can hold keys (see the deny list in `debug-report.md`). `awk 'substr($0,1,1)=="[" {print NR": "$0}' <file>` lists only the section header lines; then read only the section you change. Show the exact change and ask before you edit a user file.
+- Never add allow rules or change `[permission]` unless the user asked for exactly that.
+- Never edit `managed_config.toml` or `requirements.toml`. They are policy files.
+- `[models] default` does not choose the model in Portato. The model menu does.
+- MCP server entries can hold keys and tokens in `env`, `headers` or a token file. Never print those values. Show the change with the value replaced by `<hidden>`.
+- The agent's own guide is in `~/.mlx-agent/docs/user-guide/`.
+
+Chat has no settings file. The Chat agent's config is written again by the app at every start; an edit there is lost.
+
+## Environment variables
+
+Portato sees only the environment it was started with. Started from Finder, the Dock or the Start menu, it does not read `~/.zshrc` or other shell files. A variable set there reaches Portato only when Portato is started from that shell.
+
+Variables Portato reads: `MLX_MODELS_DIR` (models folder, below `settings.json`), `MLX_AGENT_HOME` (Work agent home), `MLX_SERVE_FORCE_SERIAL=1` (one answer at a time per model, for tests). `GROK_HOME` has no effect: the app sets it itself. Work's shell commands get their `PATH` from the user's login shell, and zsh reads `~/.zshenv` for each command. That does not change what Portato itself reads.
+
+Prefer the window or `settings.json` over variables. Never set a variable for the user in a shell file without a clear ask.
+
+## When there is no way
+
+If the user asks for a setting that is not on this page, say that you do not know of one and point to https://portato.si/docs/portato. Do not invent a menu, a key or a variable.

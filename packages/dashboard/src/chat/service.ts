@@ -130,7 +130,7 @@ import {
   type QueuePatchInput,
   type RewindInput,
 } from './route-input.js';
-import { defaultSkillsDir, readChatSkill } from './skills/manifest.js';
+import { defaultSkillsDir, readChatSkill, readHelpSkill } from './skills/manifest.js';
 import { stepLevel } from './thinking-levels.js';
 import { agentTitle, promptTitle, resolveTitle } from './titles.js';
 import {
@@ -621,7 +621,7 @@ export class ChatService {
     const skillsDir = options.skillsDir ?? defaultSkillsDir();
     let prompt: string | undefined;
     try {
-      prompt = chatPrompt(readChatSkill(skillsDir));
+      prompt = chatPrompt({ help: readHelpSkill(skillsDir), web: readChatSkill(skillsDir) });
     } catch {
       prompt = undefined;
     }
@@ -659,6 +659,7 @@ export class ChatService {
       readEndpoint: this.readEndpoint,
       providers: this.providers,
       clientVersion: options.clientVersion,
+      homeDir: options.homeDir,
       now: this.now,
       timings: options.timings,
       needles: () => this.needles(),
@@ -679,7 +680,6 @@ export class ChatService {
         baseEnv: options.baseEnv,
         loginPath: options.workLoginPath,
         claudeCode: () => this.workSettings.claudeCode,
-        homeDir: options.homeDir,
         tempRoots: this.tempRoots,
         refused: this.folderRules.refused.map((f) => realFolder(f)),
         checkCwd: (path) => checkWorkFolder(path, this.folderRules),

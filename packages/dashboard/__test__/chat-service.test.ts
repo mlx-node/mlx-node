@@ -2622,7 +2622,11 @@ describe('Chat service — Work', () => {
           };
         };
         const first = await run();
-        expect(first.dirs).toEqual([fake.paths.workGuard, join(fake.paths.plugins, 'deepseek')]);
+        expect(first.dirs).toEqual([
+          fake.paths.workGuard,
+          join(fake.paths.plugins, 'portato'),
+          join(fake.paths.plugins, 'deepseek'),
+        ]);
         expect(first.env).toContain('DEEPSEEK_API_KEY');
         expect(first.env).not.toContain('FIRECRAWL_API_KEY');
         expect(first.url).toBeNull();
@@ -2637,6 +2641,7 @@ describe('Chat service — Work', () => {
         const second = await run();
         expect(second.dirs).toEqual([
           fake.paths.workGuard,
+          join(fake.paths.plugins, 'portato'),
           join(fake.paths.plugins, 'deepseek'),
           join(fake.paths.plugins, 'firecrawl'),
         ]);

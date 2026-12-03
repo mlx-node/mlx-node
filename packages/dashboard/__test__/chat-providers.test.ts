@@ -339,7 +339,7 @@ describe('the exclusive choice', () => {
 
     const ds = await svc.select({ search: 'deepseek' });
     expect([ds.search, selected(ds)]).toEqual(['deepseek', ['deepseek']]);
-    expect(pluginFolders()).toEqual(['chat-web', 'deepseek']);
+    expect(pluginFolders()).toEqual(['chat-web', 'deepseek', 'portato']);
 
     await svc.putKey('firecrawl', 'fc-key-000001');
     const both = await svc.list();
@@ -352,11 +352,11 @@ describe('the exclusive choice', () => {
 
     const brave = await svc.select({ search: 'brave' });
     expect([brave.search, brave.firecrawl, selected(brave)]).toEqual(['brave', true, ['brave', 'firecrawl']]);
-    expect(pluginFolders()).toEqual(['brave', 'chat-web', 'firecrawl']);
+    expect(pluginFolders()).toEqual(['brave', 'chat-web', 'firecrawl', 'portato']);
 
     const off = await svc.select({ search: null, firecrawl: false });
     expect([off.search, off.firecrawl, off.fetch, selected(off)]).toEqual([null, false, null, []]);
-    expect(pluginFolders()).toEqual(['chat-web']);
+    expect(pluginFolders()).toEqual(['chat-web', 'portato']);
     expect(JSON.parse(readFileSync(paths.providers, 'utf8'))).toMatchObject({
       version: 1,
       search: null,
@@ -388,7 +388,7 @@ describe('the exclusive choice', () => {
       true,
       false,
     ]);
-    expect(pluginFolders()).toEqual(['chat-web', 'exa']);
+    expect(pluginFolders()).toEqual(['chat-web', 'exa', 'portato']);
     expect(JSON.parse(readFileSync(paths.providers, 'utf8')).search).toBe('exa');
   });
 
@@ -406,8 +406,8 @@ describe('the exclusive choice', () => {
     expect([error.code, error.reason]).toEqual(['E_UNAVAILABLE', 'skill-bundle-corrupt']);
     const after = await svc.list();
     expect([after.search, after.providers[0]!.skill.installed]).toEqual(['exa', true]);
-    expect(pluginFolders()).toEqual(['chat-web', 'exa']);
-    expect(svc.workPluginDirs()).toEqual([join(paths.plugins, 'exa')]);
+    expect(pluginFolders()).toEqual(['chat-web', 'exa', 'portato']);
+    expect(svc.workPluginDirs()).toEqual([join(paths.plugins, 'portato'), join(paths.plugins, 'exa')]);
   });
 
   it('a folder a failed sync leaves behind is not reported installed and does not reach Work', async () => {
@@ -421,10 +421,10 @@ describe('the exclusive choice', () => {
     writeFileSync(join(skills, 'vendor/firecrawl/skills/firecrawl/SKILL.md'), 'tampered');
     rmSync(join(paths.plugins, 'firecrawl'), { recursive: true, force: true });
     await svc.deleteKey('exa');
-    expect(pluginFolders()).toEqual(['chat-web', 'exa']);
+    expect(pluginFolders()).toEqual(['chat-web', 'exa', 'portato']);
     const exa = (await svc.list()).providers[0]!;
     expect([exa.configured, exa.selected, exa.skill.installed]).toEqual([false, false, false]);
-    expect(svc.workPluginDirs()).toEqual([]);
+    expect(svc.workPluginDirs()).toEqual([join(paths.plugins, 'portato')]);
   });
 });
 
@@ -467,7 +467,7 @@ describe('keys', () => {
       false,
       null,
     ]);
-    expect(pluginFolders()).toEqual(['chat-web']);
+    expect(pluginFolders()).toEqual(['chat-web', 'portato']);
     expect(svc.secretNeedles().sort()).toEqual(['brave-key-new', 'brave-key-old']);
     expect(svc.workKeys()).toEqual({});
     expect(svc.chatWeb()).toEqual({ searchProvider: 'none', searchKey: '', fetchProvider: 'none', fetchKey: '' });
@@ -486,7 +486,7 @@ describe('keys', () => {
       null,
       false,
     ]);
-    expect(pluginFolders()).toEqual(['chat-web']);
+    expect(pluginFolders()).toEqual(['chat-web', 'portato']);
   });
 
   it('a web result that says the key was rejected marks the check, in the file too', async () => {
@@ -574,7 +574,7 @@ describe('keys', () => {
       false,
       false,
     ]);
-    expect(pluginFolders()).toEqual(['chat-web']);
+    expect(pluginFolders()).toEqual(['chat-web', 'portato']);
 
     const again = await svc.putKey('exa', 'exa-key-NEW2');
     expect([again.saved, again.providers.search]).toEqual([true, 'exa']);
@@ -826,7 +826,7 @@ describe('Work view of the providers', () => {
     let listed = await svc.list();
     expect(listed.providers[3]!.work).toEqual({ ready: false, missing: 'firecrawl-cli' });
     expect(listed.providers[1]!.work).toEqual({ ready: true, missing: null });
-    expect(svc.workPluginDirs()).toEqual([join(paths.plugins, 'deepseek')]);
+    expect(svc.workPluginDirs()).toEqual([join(paths.plugins, 'portato'), join(paths.plugins, 'deepseek')]);
     expect(svc.workKeys()).toEqual({ DEEPSEEK_API_KEY: 'ds-key-00001' });
     const bin = join(root, 'bin');
     mkdirSync(bin);
@@ -835,7 +835,11 @@ describe('Work view of the providers', () => {
     path = `/nonexistent:${bin}`;
     listed = await svc.list();
     expect(listed.providers[3]!.work).toEqual({ ready: true, missing: null });
-    expect(svc.workPluginDirs()).toEqual([join(paths.plugins, 'deepseek'), join(paths.plugins, 'firecrawl')]);
+    expect(svc.workPluginDirs()).toEqual([
+      join(paths.plugins, 'portato'),
+      join(paths.plugins, 'deepseek'),
+      join(paths.plugins, 'firecrawl'),
+    ]);
     expect(svc.workKeys()).toEqual({ DEEPSEEK_API_KEY: 'ds-key-00001', FIRECRAWL_API_KEY: 'fc-key-000001' });
     expect(listed.providers[3]!.skill).toMatchObject({
       installed: true,
@@ -855,7 +859,7 @@ describe('Work view of the providers', () => {
     expect((await svc.list()).providers[0]!.skill.installed).toBe(true);
     writeFileSync(join(paths.plugins, 'exa', 'skills', 'exa-search', 'SKILL.md'), 'changed');
     expect((await svc.list()).providers[0]!.skill.installed).toBe(false);
-    expect(svc.workPluginDirs()).toEqual([]);
+    expect(svc.workPluginDirs()).toEqual([join(paths.plugins, 'portato')]);
   });
 });
 
@@ -922,7 +926,7 @@ describe('the Work PATH', () => {
     answer.resolve(cliIn('bin'));
     await until(() => changed === 1);
     expect(svc.workKeys()).toEqual({ FIRECRAWL_API_KEY: 'fc-key-000001' });
-    expect(svc.workPluginDirs()).toEqual([join(paths.plugins, 'firecrawl')]);
+    expect(svc.workPluginDirs()).toEqual([join(paths.plugins, 'portato'), join(paths.plugins, 'firecrawl')]);
   });
 
   it('asks again only while the CLI is not found, and a read asks at most once per gap', async () => {
