@@ -98,6 +98,14 @@ function touchTarget(point: Touch, fallback: EventTarget | null): EventTarget | 
 /** Scroll place per conversation, for this window only. */
 const places = new Map<string, { top: number; pinned: boolean }>();
 
+/** Mounted threads per scroll root. */
+const placing = new WeakMap<HTMLElement, number>();
+
+/** A mounted thread places this root itself (its end, or where it was left), so the shell's page swap must not. */
+export function placesOwnScroll(root: HTMLElement): boolean {
+  return (placing.get(root) ?? 0) > 0;
+}
+
 export interface StickToBottom {
   /** The node whose size changes are followed (the message column). */
   contentRef: (node: HTMLElement | null) => void;
@@ -263,6 +271,16 @@ export function useStickToBottom(root: HTMLElement | null, key: string): StickTo
 
     state.frame = requestAnimationFrame(step);
   }, [root, metrics, apply, toEnd, stopChase]);
+
+  useLayoutEffect(() => {
+    if (root === null) return;
+    placing.set(root, (placing.get(root) ?? 0) + 1);
+    return () => {
+      const count = (placing.get(root) ?? 1) - 1;
+      if (count > 0) placing.set(root, count);
+      else placing.delete(root);
+    };
+  }, [root]);
 
   useLayoutEffect(() => {
     stopChase();

@@ -1,5 +1,7 @@
 import { createContext, useCallback, useContext, useRef } from 'react';
 
+import { placesOwnScroll } from '../lib/stick-to-bottom';
+
 /** The `<main data-scroll-root>` element: the only page scroller. Null outside the shell (tests, `/welcome`). */
 export const ScrollRootContext = createContext<HTMLElement | null>(null);
 
@@ -26,7 +28,8 @@ export function useScrollMemory(root: HTMLElement | null): {
   );
   const settle = useCallback(
     (kind: NavigationKind, key: string) => {
-      if (root === null) return;
+      // The swap settles after the new page's layout effects; a thread there has already placed itself.
+      if (root === null || placesOwnScroll(root)) return;
       root.scrollTop = kind === 'pop' ? (saved.current.get(key) ?? 0) : 0;
     },
     [root],
