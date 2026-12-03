@@ -1236,7 +1236,7 @@ mod tests {
         assert_eq!(cuda_raw_rows_limit(0), 256 * MIB);
         // Tiny budgets (< 16 MiB) are respected verbatim so tight tests evict cleanly.
         assert_eq!(cuda_raw_rows_limit(96), 96);
-        assert_eq!(cuda_raw_rows_limit(1 * MIB), 1 * MIB);
+        assert_eq!(cuda_raw_rows_limit(MIB), MIB);
         assert_eq!(cuda_raw_rows_limit(4 * MIB), 4 * MIB);
         assert_eq!(cuda_raw_rows_limit(16 * MIB), 16 * MIB);
         // Just above 16 MiB keeps the 16 MiB floor until 75% exceeds it.
