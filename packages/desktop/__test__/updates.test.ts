@@ -135,6 +135,37 @@ describe('desktop updates', () => {
     expect(native.checkForUpdates).toHaveBeenCalledTimes(3);
   });
 
+  it('records the version a download is for, so ready knows it, and a new check forgets it', async () => {
+    const { updater, native } = harness();
+    native.checkForUpdates.mockImplementationOnce(async () => {
+      native.emit('update-available', { version: '0.0.29' });
+      return {};
+    });
+    updater.start();
+    await vi.advanceTimersByTimeAsync(0);
+    expect([updater.status(), updater.version(), updater.availableVersion()]).toEqual(['downloading', '0.0.29', null]);
+    native.emit('update-downloaded');
+    expect([updater.status(), updater.version()]).toEqual(['ready', '0.0.29']);
+
+    const fresh = harness();
+    fresh.native.checkForUpdates.mockImplementationOnce(async () => {
+      fresh.native.emit('update-available', { version: '0.0.29' });
+      fresh.native.emit('error', new Error('download failed'));
+      return {};
+    });
+    fresh.updater.start();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fresh.updater.status()).toBe('error');
+    fresh.native.checkForUpdates.mockImplementationOnce(async () => {
+      fresh.native.emit('update-not-available');
+      return {};
+    });
+    fresh.updater.check();
+    expect(fresh.updater.version()).toBe(null);
+    await vi.advanceTimersByTimeAsync(0);
+    expect([fresh.updater.status(), fresh.updater.version()]).toEqual(['current', null]);
+  });
+
   it('shows bounded whole-number download progress without redundant menu rebuilds', () => {
     const { updater, native, onChange } = harness();
     updater.start();
@@ -389,6 +420,7 @@ describe('Linux notify-only updates', () => {
     await vi.advanceTimersByTimeAsync(0);
     expect(updater.status()).toBe('available');
     expect(updater.availableVersion()).toBe('0.0.14');
+    expect(updater.version()).toBe('0.0.14');
     expect(presentUpdate(updater.status(), updater.progress(), updater.availableVersion())).toEqual({
       label: 'Download Portato 0.0.14…',
       enabled: true,

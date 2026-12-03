@@ -14,6 +14,7 @@ import {
   firstClosing,
   onRuntimeLifecycle,
   pongOf,
+  readAppUpdatePost,
   type PongRuntime,
 } from '../src/control-panel/lifecycle.js';
 import { readPanelMessage, type PanelMessage } from '../src/control-panel/liveness.js';
@@ -141,5 +142,18 @@ describe('the closing note', () => {
     const closing = firstClosing();
     expect(closing(stub([CONV]))).toEqual({ type: 'mlx-closing', convs: [CONV] });
     expect(closing(stub([]))).toBeNull();
+  });
+});
+
+describe("MAIN's app update message", () => {
+  it('passes the state of exactly {type, state} on, and nothing of other messages', () => {
+    const state = { status: 'ready' };
+    expect(readAppUpdatePost({ type: 'mlx-app-update', state })).toEqual({ state });
+    expect(readAppUpdatePost({ type: 'mlx-app-update', state: null })).toEqual({ state: null });
+    expect(readAppUpdatePost({ type: 'mlx-app-update' })).toBe('invalid');
+    expect(readAppUpdatePost({ type: 'mlx-app-update', action: 'restart' })).toBe('invalid');
+    expect(readAppUpdatePost({ type: 'mlx-app-update', state, extra: 1 })).toBe('invalid');
+    expect(readAppUpdatePost({ type: 'mlx-ping', n: 1 })).toBe(undefined);
+    expect(readAppUpdatePost(null)).toBe(undefined);
   });
 });

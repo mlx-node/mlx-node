@@ -50,6 +50,7 @@ import {
   onRuntimeLifecycle,
   pongOf,
   readAppEnds,
+  readAppUpdatePost,
   readPing,
   WINDOWS_STORE_ENV,
 } from './lifecycle.js';
@@ -95,6 +96,16 @@ let runtime: DashboardRuntime | null = null;
 let session: ControlPanelSession | null = null;
 /** Ports MAIN handed over before the session existed. */
 const earlyPorts: unknown[] = [];
+/** MAIN's app update states that arrived before the runtime existed. */
+const earlyAppUpdates: unknown[] = [];
+
+function applyAppUpdate(state: unknown): void {
+  if (runtime === null) {
+    earlyAppUpdates.push(state);
+    return;
+  }
+  if (!runtime.setAppUpdate(state)) logError('[mlx] dropped an app update state of unknown shape');
+}
 
 function attachPort(port: unknown): void {
   if (session === null) {
@@ -109,6 +120,15 @@ toMain.on('message', (event) => {
   const ping = readPing(event.data);
   if (ping !== null) {
     post(pongOf(ping.n, runtime, calls, Date.now()));
+    return;
+  }
+  const update = readAppUpdatePost(event.data);
+  if (update === 'invalid') {
+    logError('[mlx] dropped an app update message of unknown shape');
+    return;
+  }
+  if (update !== undefined) {
+    applyAppUpdate(update.state);
     return;
   }
   const port = event.ports.at(0);
@@ -166,9 +186,13 @@ runtime = createDashboardRuntime({
   shutdownTimeoutMs: CONTROL_PANEL_WORKER_SHUTDOWN_STEP_MS,
   // The Engine page's Start / Stop; MAIN's broker checks the message and drives the supervisor.
   engineControl: (action) => post({ type: 'mlx-engine', action }),
+  // The window's Restart, Check, Download and seen; MAIN's broker checks the message and asks the updater.
+  appUpdateControl: (action) => post({ type: 'mlx-app-update', action }),
   // A worker restart is told to MAIN; it never ends this process or a turn.
   onLifecycle: (event) => onRuntimeLifecycle(event, post, () => runtime?.busyConversations().length ?? 0, logError),
 });
+
+for (const state of earlyAppUpdates.splice(0)) applyAppUpdate(state);
 
 session = createControlPanelSession({
   runtime,

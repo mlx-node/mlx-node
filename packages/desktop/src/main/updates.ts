@@ -97,6 +97,8 @@ export interface DesktopUpdater {
   progress(): number | null;
   /** The newer version a notify-only updater found, while its status is `available`. */
   availableVersion(): string | null;
+  /** The newer version the last check found, on both paths: what `downloading`, `ready` and `available` are about. */
+  version(): string | null;
   start(): void;
   check(): void;
   restartAndInstall(): void;
@@ -164,6 +166,7 @@ export function createDesktopUpdater(options: {
   let status: UpdateStatus = options.enabled ? 'idle' : 'disabled';
   let percent: number | null = null;
   let available: string | null = null;
+  let found: string | null = null;
   let started = false;
   let stopped = false;
   let inFlight = false;
@@ -234,6 +237,7 @@ export function createDesktopUpdater(options: {
     options.native.on('error', failed);
     options.native.on('update-available', (info) => {
       if (status !== 'checking') return;
+      found = info?.version ?? null;
       if (!notifyOnly) {
         change('downloading');
         return;
@@ -263,6 +267,7 @@ export function createDesktopUpdater(options: {
     change('checking');
     percent = null;
     available = null;
+    found = null;
     lastError = undefined;
     squirrelReady = false;
     inFlight = true;
@@ -284,6 +289,7 @@ export function createDesktopUpdater(options: {
     status: () => status,
     progress: () => percent,
     availableVersion: () => available,
+    version: () => found,
     start(): void {
       if (started || stopped || !options.enabled) return;
       started = true;

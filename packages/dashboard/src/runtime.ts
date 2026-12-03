@@ -33,6 +33,7 @@ import { failure, toFailure, type ApiResponse } from './api/errors.js';
 import type { ContextCallsResponse } from './api/handlers/context-calls.js';
 import { probeHostGpu } from './api/handlers/host.js';
 import { answerPromptPictures, PROMPT_PICTURES_ROUTE } from './api/handlers/sessions.js';
+import { AppUpdateFeed, readAppUpdateState, type AppUpdateAction } from './app-update.js';
 import { launchFromProbe, type HostTimings } from './chat/agent/agent-host.js';
 import type { EndpointReader } from './chat/agent/endpoint.js';
 import { needsLoginPath, resolveLoginPath, withLoginPath } from './chat/agent/login-path.js';
@@ -174,6 +175,8 @@ export interface DashboardRuntimeOptions {
   github?: Partial<GithubDeps>;
   /** The desktop app's engine Start / Stop. Without it `POST /api/engine/*` answers 503 and the Engine page shows no button. */
   engineControl?: (action: EngineAction) => void;
+  /** The window's app update actions, for MAIN. Without it `POST /api/app/update` answers 503. */
+  appUpdateControl?: (action: AppUpdateAction) => void;
   /**
    * What's new after an update. `path`: the last seen version, default `desktop/whats-new.json` beside the database
    * (none for an in-memory one). `version`: the running app version, default this package's. `earlierData`: whether app
@@ -224,6 +227,11 @@ export interface DashboardRuntime {
   watchChat(scope: ChatScope, send: (event: ChatHostEvent | ConversationEvent) => void): () => void;
   /** Subscribe to a System One job's status/result updates. Returns the unsubscribe. */
   watchSystemOne(jobId: string, listener: (event: SystemOneJobSnapshot) => void): () => void;
+  /**
+   * Keep MAIN's app update state: answered by `GET /api/app/update` and pushed to every live watch. False, and nothing
+   * kept, when `state` is not a valid state.
+   */
+  setAppUpdate(state: unknown): boolean;
   /** The conversations with a turn running, both modes. Synchronous: no worker, no fs. */
   busyConversations(): string[];
   /** The running turns a close would stop: those not already stopping for another cause. Synchronous. */
@@ -463,6 +471,7 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
     );
     return hostGpuPromise;
   };
+  const appUpdate = new AppUpdateFeed();
   const context: MainApiContext = {
     modelsDir,
     tracesDir,
@@ -479,6 +488,8 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
     hostGpu,
     engineControl: opts.engineControl,
     whatsNew,
+    appUpdate,
+    appUpdateControl: opts.appUpdateControl,
   };
 
   // The boot ingest runs inside the worker; only the periodic rescan is driven
@@ -596,7 +607,20 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
       return downloads.subscribe(jobId, listener);
     },
     watchLive(listener: (event: LiveEvent) => void): () => void {
-      return live.subscribe(listener);
+      const stopLive = live.subscribe(listener);
+      const current = appUpdate.get();
+      if (current !== null) listener({ type: 'app-update', state: current });
+      const stopUpdate = appUpdate.subscribe((state) => listener({ type: 'app-update', state }));
+      return () => {
+        stopLive();
+        stopUpdate();
+      };
+    },
+    setAppUpdate(value: unknown): boolean {
+      const state = readAppUpdateState(value);
+      if (state === null) return false;
+      appUpdate.set(state);
+      return true;
     },
     watchChat(scope: ChatScope, send: (event: ChatHostEvent | ConversationEvent) => void): () => void {
       return chat.watch(scope, send);

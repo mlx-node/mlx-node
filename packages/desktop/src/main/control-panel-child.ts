@@ -65,6 +65,9 @@ export function electronBrokerDeps(options: ControlPanelChildOptions): BrokerDep
         ping(n: number): void {
           child.postMessage({ type: 'mlx-ping', n });
         },
+        sendAppUpdate(state: unknown): void {
+          child.postMessage({ type: 'mlx-app-update', state });
+        },
         pid(): number | null {
           return pid ?? child.pid ?? null;
         },
@@ -109,6 +112,10 @@ export function electronBrokerDeps(options: ControlPanelChildOptions): BrokerDep
 
     engine(): void {
       // Replaced by the caller with the supervisor's start / stop.
+    },
+
+    appUpdate(): void {
+      // Replaced by the caller with the updater's actions.
     },
 
     now: () => Date.now(),
