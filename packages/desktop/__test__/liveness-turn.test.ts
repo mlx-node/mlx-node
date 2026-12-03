@@ -59,6 +59,7 @@ describe('a page call with no reply for 10 minutes while pings are answered', ()
     const broker = createControlPanelBroker<object>({
       spawn: (events) => ({
         sendPort: () => {},
+        sendAppUpdate: () => {},
         kill: () => {
           kills += 1;
           // What the panel's teardown does: every running turn is cancelled.
@@ -87,6 +88,7 @@ describe('a page call with no reply for 10 minutes while pings are answered', ()
       isRendererAlive: () => true,
       report: () => {},
       engine: () => {},
+      appUpdate: () => {},
       record: (row) => {
         rows.push(row);
         return null;
@@ -181,6 +183,7 @@ describe('a Control Panel that stops answering while a Work turn runs', () => {
     const broker = createControlPanelBroker<object>({
       spawn: (events) => ({
         sendPort: () => {},
+        sendAppUpdate: () => {},
         kill: () => {
           kills += 1;
           // The panel's teardown: the closing note first, then every running turn is cancelled, then exit 0.
@@ -201,6 +204,7 @@ describe('a Control Panel that stops answering while a Work turn runs', () => {
       isRendererAlive: () => true,
       report: () => {},
       engine: () => {},
+      appUpdate: () => {},
       record: (row) => ledger.record(row),
       now: () => clock.now,
       delay: (fn, ms) => {

@@ -139,3 +139,26 @@ export function readPing(value: unknown): PingMessage | null {
   const n = count(v.n);
   return v.type === 'mlx-ping' && n !== null ? { type: 'mlx-ping', n } : null;
 }
+
+export type AppUpdateAction = 'restart' | 'check' | 'download' | 'seen';
+
+const APP_UPDATE_ACTIONS: readonly AppUpdateAction[] = ['restart', 'check', 'download', 'seen'];
+
+/** The window's update action, posted by the panel on the parent port. */
+export interface AppUpdateMessage {
+  type: 'mlx-app-update';
+  action: AppUpdateAction;
+}
+
+/**
+ * `{type: 'mlx-app-update', action}` with exactly those two keys and a known action; `invalid` for any other message
+ * of that type; null for a message of another type.
+ */
+export function readAppUpdateMessage(value: unknown): AppUpdateMessage | 'invalid' | null {
+  if (typeof value !== 'object' || value === null) return null;
+  const v = value as Record<string, unknown>;
+  if (v.type !== 'mlx-app-update') return null;
+  const action = APP_UPDATE_ACTIONS.find((a) => a === v.action);
+  if (action === undefined || Object.keys(v).length !== 2) return 'invalid';
+  return { type: 'mlx-app-update', action };
+}

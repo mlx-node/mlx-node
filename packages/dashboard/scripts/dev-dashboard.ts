@@ -20,6 +20,10 @@
  * every newer one); `none` is an upgrade from before the window existed (it shows the running version's notes); `fresh`
  * a first start (nothing). Unset: the fixture home's file as it is, and no file reads as a first start.
  * `MLX_DEV_APP_VERSION=<X.Y.Z>`: the running app version (default this package's).
+ * `MLX_DEV_APP_UPDATE=ready:<X.Y.Z>|downloading:<percent>:<X.Y.Z>|available:<X.Y.Z>|current|checking|error|disabled`:
+ * the app update MAIN would post (unset: none, as outside the app). `available` is the Linux notify-only form. A ready or
+ * available version starts announced, so the window toasts it once. A download moves 4% a second to ready. Restart
+ * goes to `installing`, Check checks for 1.5 s and comes back as it was, Download and seen only log.
  * Compact now (the thread bar `⋯`) runs 6 s in the fake agent, then ends 41,000 to 9,000 tokens; Stop it within that.
  * Rewind to here: a sent message's `⋯` (or /rewind, /undo, "Rewind to the last message…" in the palette) shows what goes,
  * then rewinds in 3 s in the fake agent: the thread ends before the message and its text is back in the box. In Work
@@ -146,9 +150,10 @@ import { createServer } from 'vite-plus';
 
 import { HARNESS_LOAD_MS, startHarnessEngine } from '../__test__/helpers/fake-engine.js';
 import { startHarnessProviders } from '../__test__/helpers/fake-providers.js';
+import type { AppUpdateAction, AppUpdateState } from '../src/app-update.js';
 import { chatPaths } from '../src/chat/paths.js';
 import { takeNamespaceLock } from '../src/prefix-cache.js';
-import { createDashboardRuntime } from '../src/runtime.js';
+import { createDashboardRuntime, type DashboardRuntime } from '../src/runtime.js';
 import {
   assertFixtureTree,
   CATALOG_LOCATED,
@@ -218,6 +223,101 @@ function harnessWhatsNew(
     writeFileSync(path, `${JSON.stringify({ version: 1, seen: value })}\n`, { mode: 0o600 });
   }
   return { ...base, earlierData: true };
+}
+
+/** `MLX_DEV_APP_UPDATE`: the first fake app update state, or null for none. */
+function harnessAppUpdate(value: string | undefined): AppUpdateState | null {
+  if (value === undefined || value === '') return null;
+  const parts = value.split(':');
+  const base: AppUpdateState = {
+    status: 'current',
+    version: null,
+    percent: null,
+    mode: 'install',
+    announce: null,
+    checkedAt: Date.now() - 20 * 60_000,
+  };
+  switch (parts[0]) {
+    case 'ready':
+      return { ...base, status: 'ready', version: parts[1] ?? '0.0.29', announce: parts[1] ?? '0.0.29' };
+    case 'downloading': {
+      const percent = Number.parseInt(parts[1] ?? '', 10);
+      return {
+        ...base,
+        status: 'downloading',
+        percent: Number.isFinite(percent) ? Math.max(0, Math.min(100, percent)) : 0,
+        version: parts[2] ?? '0.0.29',
+      };
+    }
+    case 'available':
+      return {
+        ...base,
+        status: 'available',
+        mode: 'notify',
+        version: parts[1] ?? '0.0.29',
+        announce: parts[1] ?? '0.0.29',
+      };
+    case 'checking':
+    case 'error':
+    case 'current':
+      return { ...base, status: parts[0] };
+    case 'disabled':
+      return { ...base, status: 'disabled', mode: 'none', checkedAt: null };
+    default:
+      return null;
+  }
+}
+
+/** MAIN's side of the fake app update: each action logs and moves the state. */
+function fakeAppUpdate(first: AppUpdateState): {
+  control: (action: AppUpdateAction) => void;
+  attach: (runtime: DashboardRuntime) => void;
+  stop: () => void;
+} {
+  let state = first;
+  let runtime: DashboardRuntime | null = null;
+  const timers = new Set<ReturnType<typeof setTimeout>>();
+  const set = (next: AppUpdateState): void => {
+    state = next;
+    runtime?.setAppUpdate(state);
+  };
+  const later = (ms: number, fn: () => void): void => {
+    const timer = setTimeout(() => {
+      timers.delete(timer);
+      fn();
+    }, ms);
+    timers.add(timer);
+  };
+  const tick = (): void => {
+    if (state.status !== 'downloading') return;
+    const percent = Math.min(100, (state.percent ?? 0) + 4);
+    if (percent >= 100) set({ ...state, status: 'ready', percent: null, announce: state.version });
+    else {
+      set({ ...state, percent });
+      later(1_000, tick);
+    }
+  };
+  return {
+    control(action) {
+      process.stdout.write(`[harness] app update: ${action} (${state.status})\n`);
+      if (action === 'seen') set({ ...state, announce: null });
+      else if (action === 'restart' && state.status === 'ready') set({ ...state, status: 'installing' });
+      else if (action === 'check' && state.status !== 'checking') {
+        const before = state;
+        set({ ...state, status: 'checking' });
+        later(1_500, () => set({ ...before, checkedAt: Date.now() }));
+      }
+    },
+    attach(target) {
+      runtime = target;
+      target.setAppUpdate(state);
+      if (state.status === 'downloading') later(1_000, tick);
+    },
+    stop() {
+      for (const timer of timers) clearTimeout(timer);
+      timers.clear();
+    },
+  };
 }
 
 /** The Work folder's never-allow rules on the first start; later starts keep the rules the user changed. */
@@ -295,6 +395,8 @@ async function main(): Promise<void> {
   mkdirSync(attachFolder, { recursive: true });
   seedNeverRules(chat.root ?? join(home, 'chat'), realpathSync(workFolder));
   const devTrash = join(dirname(paths.modelsDir), '.dev-trash');
+  const firstUpdate = harnessAppUpdate(process.env.MLX_DEV_APP_UPDATE);
+  const appUpdate = firstUpdate === null ? null : fakeAppUpdate(firstUpdate);
   const runtime = createDashboardRuntime({
     ...paths,
     codingAgents: { home, env: {} },
@@ -305,6 +407,7 @@ async function main(): Promise<void> {
       process.env.MLX_DEV_APP_VERSION,
       join(home, 'desktop', 'whats-new.json'),
     ),
+    ...(appUpdate === null ? {} : { appUpdateControl: appUpdate.control }),
     // The harness never reaches the real Trash: a cleanup's old entry moves into a folder beside the fixture models.
     moveToTrash: async (path) => {
       const into = join(devTrash, randomUUID());
@@ -312,6 +415,8 @@ async function main(): Promise<void> {
       await rename(path, join(into, basename(path)));
     },
   });
+
+  appUpdate?.attach(runtime);
 
   let server: Awaited<ReturnType<typeof createServer>>;
   try {
@@ -341,6 +446,7 @@ async function main(): Promise<void> {
     if (stopping) return;
     stopping = true;
     clearInterval(heartbeat);
+    appUpdate?.stop();
     if (prefixLock !== null) closeSync(prefixLock);
     try {
       await server.close();

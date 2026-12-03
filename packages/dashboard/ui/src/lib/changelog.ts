@@ -76,6 +76,10 @@ export const CHANGELOG: readonly ChangelogEntry[] = [
         type: 'new',
         text: 'This window: after an update, Portato shows what changed. Open it again from the command palette or Settings.',
       },
+      {
+        type: 'new',
+        text: 'Portato tells you when an update is ready, in the sidebar and with a notification. Restart from there or from Settings.',
+      },
     ],
   },
   {

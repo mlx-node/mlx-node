@@ -305,6 +305,8 @@ describe('dashboard runtime — route ownership', () => {
       'POST /api/systemone/unload',
       'GET /api/app/whats-new',
       'POST /api/app/whats-new/seen',
+      'GET /api/app/update',
+      'POST /api/app/update',
     ]);
   });
 

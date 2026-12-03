@@ -1,0 +1,362 @@
+/* Update card, adapted from the Arc Pro component trial-banner (card and pill): a ring, two lines of copy and the
+   action; the × folds it into the pill. */
+
+.root {
+  position: relative;
+  width: 100%;
+  min-width: 0;
+  color: var(--foreground);
+  font-size: calc(var(--text-sm) - 1px);
+  line-height: 18px;
+}
+
+.view {
+  min-width: 0;
+}
+
+.swap {
+  display: grid;
+  min-width: 0;
+}
+
+.swapItem {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  grid-area: 1 / 1;
+}
+
+.truncate {
+  display: block;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.srOnly {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+/* Ring */
+.ring {
+  position: relative;
+  display: inline-grid;
+  flex: none;
+  place-items: center;
+  color: var(--foreground);
+}
+
+.ringSvg {
+  position: absolute;
+  inset: 0;
+  transform: rotate(-90deg);
+}
+
+.ringTrack {
+  stroke: color-mix(in oklab, var(--foreground) 14%, transparent);
+}
+
+.ringValue {
+  stroke: var(--accent);
+  transition: stroke var(--duration-fast) var(--ease-standard);
+}
+
+.ring[data-tone='ready'] .ringValue {
+  stroke: var(--success);
+}
+
+.ringCenter {
+  position: relative;
+  place-items: center;
+}
+
+.ringCenter .swapItem {
+  justify-content: center;
+}
+
+.ring[data-tone='ready'] .ringCenter {
+  color: var(--success);
+}
+
+.ring[data-tone='out'] .ringCenter {
+  color: var(--accent);
+}
+
+.ringText {
+  font-size: calc(var(--text-xs) - 1px);
+  font-variant-numeric: tabular-nums;
+  font-weight: 500;
+  letter-spacing: -0.01em;
+  line-height: 1;
+}
+
+/* Icon buttons */
+.icons {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+}
+
+.iconButton {
+  display: inline-grid;
+  width: var(--control-height-sm);
+  height: var(--control-height-sm);
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+  transition:
+    color var(--duration-instant) var(--ease-standard),
+    background-color var(--duration-instant) var(--ease-standard),
+    transform var(--duration-instant) var(--ease-standard);
+  -webkit-app-region: no-drag;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .iconButton:hover {
+    background: var(--surface-muted);
+    color: var(--foreground);
+  }
+}
+
+.iconButton:active {
+  transform: scale(0.94);
+}
+
+/* Card */
+.card {
+  overflow: clip;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-panel);
+  background: var(--surface);
+  transition: border-color var(--duration-standard) var(--ease-standard);
+}
+
+.card[data-tone='ready'] {
+  border-color: color-mix(in oklab, var(--success) 30%, var(--border));
+}
+
+.card[data-floating] {
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+}
+
+.cardInner {
+  display: flex;
+  flex-direction: column;
+  padding: 12px;
+}
+
+.card[data-floating] .cardInner {
+  padding: 0;
+}
+
+.cardHead {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+}
+
+.cardHead > .icons {
+  margin: -6px -6px 0 0;
+}
+
+.cardTitle {
+  margin-top: 10px;
+  font-size: var(--text-sm);
+  font-weight: 500;
+  line-height: 20px;
+}
+
+.cardMeta {
+  margin-top: 1px;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.cardActions {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  margin-top: 12px;
+  gap: 2px;
+}
+
+/* The action is a Button or the anchor ConfirmPopover wraps around one: both fill the row. */
+.cardActions > *,
+.cardActions > * > button {
+  width: 100%;
+}
+
+.link {
+  display: inline-flex;
+  height: var(--control-height-sm);
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--radius-control);
+  color: var(--text-secondary);
+  font-size: calc(var(--text-sm) - 1px);
+  font-weight: 500;
+  text-decoration: none;
+  transition:
+    color var(--duration-instant) var(--ease-standard),
+    background-color var(--duration-instant) var(--ease-standard);
+  -webkit-app-region: no-drag;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .link:hover {
+    background: var(--surface-muted);
+    color: var(--foreground);
+  }
+}
+
+/* Pill */
+.pill {
+  display: inline-flex;
+  height: var(--control-height-sm);
+  max-width: 100%;
+  box-sizing: border-box;
+  align-items: center;
+  padding: 0 12px 0 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  background: var(--surface);
+  color: var(--foreground);
+  cursor: pointer;
+  font: inherit;
+  font-size: calc(var(--text-sm) - 1px);
+  font-weight: 500;
+  gap: 8px;
+  -webkit-tap-highlight-color: transparent;
+  transition:
+    background-color var(--duration-instant) var(--ease-standard),
+    border-color var(--duration-standard) var(--ease-standard),
+    transform var(--duration-instant) var(--ease-standard);
+  -webkit-app-region: no-drag;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .pill:hover {
+    background: var(--surface-muted);
+  }
+}
+
+.pill:active {
+  transform: scale(0.97);
+}
+
+.pill[data-tone='ready'] {
+  border-color: color-mix(in oklab, var(--success) 30%, var(--border));
+}
+
+.pill[data-tone='ready'] .pillLead {
+  color: var(--success);
+}
+
+.pillLead {
+  width: 16px;
+  height: 16px;
+  flex: none;
+}
+
+.pillLead .swapItem {
+  justify-content: center;
+}
+
+.pillLabel {
+  position: relative;
+  display: inline-flex;
+  min-width: 0;
+  overflow-x: clip;
+}
+
+.pillLabel > .swap {
+  width: 100%;
+}
+
+.pillMeasure {
+  position: absolute;
+  top: 0;
+  left: 0;
+  visibility: hidden;
+  pointer-events: none;
+  white-space: nowrap;
+}
+
+/* Rail */
+.railButton {
+  position: relative;
+  display: inline-grid;
+  width: var(--control-height-md);
+  height: var(--control-height-md);
+  flex: none;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+  transition: background-color var(--duration-fast) var(--ease-standard);
+  -webkit-app-region: no-drag;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .railButton:hover {
+    background: var(--row-hover);
+  }
+}
+
+.railButton[data-state='open'] {
+  background: var(--row-active);
+}
+
+.railDot {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 0 2px var(--shell-chrome);
+}
+
+.railDot[data-tone='ready'] {
+  background: var(--success);
+}
+
+.popover {
+  width: min(16rem, calc(100vw - 20px));
+  padding: 14px;
+  font-size: calc(var(--text-sm) - 1px);
+  line-height: 18px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .iconButton,
+  .pill,
+  .card,
+  .ringValue,
+  .link,
+  .railButton {
+    transition: none;
+  }
+
+  .iconButton:active,
+  .pill:active {
+    transform: none;
+  }
+}

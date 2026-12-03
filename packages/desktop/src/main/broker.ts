@@ -45,6 +45,14 @@
  * child and only with exactly that shape; any other `mlx-engine` message is
  * reported and dropped.
  *
+ * ## The app update messages
+ *
+ * MAIN posts `{type: 'mlx-app-update', state}` with {@link ControlPanelBroker.publishAppUpdate}: to the live child at
+ * once, and again to every child right after its fork, so a restarted panel is never blank. The child answers with
+ * `{type: 'mlx-app-update', action}`, the window's Restart, Check, Download or seen. Like the engine message it is
+ * handed to {@link BrokerDeps.appUpdate} only from the live child and only with exactly that shape; any other
+ * `mlx-app-update` message is reported and dropped.
+ *
  * Electron-free by construction: `MessageChannelMain`, `utilityProcess` and
  * `WebContents` all arrive through {@link BrokerDeps}, so every rule below is
  * reachable from a plain Node test. `control-panel-child.ts` is the Electron half and
@@ -54,12 +62,14 @@
 import {
   IDLE_SILENT_TICKS,
   PING_INTERVAL_MS,
+  readAppUpdateMessage,
   readEngineMessage,
   readPanelMessage,
   SLOW_CALL_RECORD_MS,
   SLOW_LOOP_TICKS,
   TICK_LATE_TOLERANCE_MS,
   TURN_SILENT_TICKS,
+  type AppUpdateAction,
   type EngineAction,
   type PanelMessage,
   type SlowCall,
@@ -96,6 +106,8 @@ export interface ControlPanelChild {
   forceKill(): void;
   /** Post `{type: 'mlx-ping', n}` on the parent port. Throws if the channel is gone. */
   ping(n: number): void;
+  /** Post `{type: 'mlx-app-update', state}` on the parent port. Throws if the channel is gone. */
+  sendAppUpdate(state: unknown): void;
   /** The OS pid once the process started, else null. */
   pid(): number | null;
 }
@@ -109,7 +121,9 @@ export type BrokerEvent =
   /** Out of restart budget. The Control Panel window stays empty until the app restarts. */
   | { type: 'control-panel-gave-up'; message: string }
   /** An `mlx-engine` message whose shape or action is not known. Nothing was started or stopped. */
-  | { type: 'engine-message-ignored'; action: string };
+  | { type: 'engine-message-ignored'; action: string }
+  /** An `mlx-app-update` message whose shape or action is not known. Nothing was asked of the updater. */
+  | { type: 'app-update-message-ignored'; action: string };
 
 /**
  * Everything that touches Electron. `Target` is the renderer handle — a
@@ -133,6 +147,8 @@ export interface BrokerDeps<Target> {
   report(event: BrokerEvent): void;
   /** The Engine page asked to start or stop the inference engine. Called only for a valid message of the live child. */
   engine(action: EngineAction): void;
+  /** The window asked the app updater for something. Called only for a valid message of the live child. */
+  appUpdate(action: AppUpdateAction): void;
   /** Append one ledger row and return its row id. Never throws; a failed write changes nothing here. */
   record(row: LedgerRow): string | null;
   now(): number;
@@ -156,6 +172,8 @@ export interface ControlPanelBroker<Target> {
   running(): boolean;
   /** Number of open turns reported by the live CONTROL PANEL child's last pong, or 0. */
   openTurns(): number;
+  /** Keep `state` as the app update state, and post it to the live child and to every later one. Never throws. */
+  publishAppUpdate(state: unknown): void;
   /**
    * SIGTERM the child and resolve when it is gone, escalating after
    * `killGraceMs`. Awaited during quit: CONTROL PANEL owns the download manager, whose
@@ -204,6 +222,16 @@ export function createControlPanelBroker<Target>(
   let exitWaiters: (() => void)[] = [];
   /** Why the last `ensureChild` came back empty, for the one report `attach` makes. */
   let spawnFailure: string | null = null;
+  let appUpdateState: unknown = null;
+
+  function sendAppUpdate(target: ControlPanelChild): void {
+    if (appUpdateState === null) return;
+    try {
+      target.sendAppUpdate(appUpdateState);
+    } catch {
+      // A channel that is gone means an exit is on its way; the next child gets the state after its fork.
+    }
+  }
 
   function closeQuietly(port: BrokerPort | null): void {
     if (port === null) return;
@@ -239,6 +267,15 @@ export function createControlPanelBroker<Target>(
     }
     if (engine !== null) {
       deps.engine(engine.action);
+      return;
+    }
+    const update = readAppUpdateMessage(value);
+    if (update === 'invalid') {
+      deps.report({ type: 'app-update-message-ignored', action: actionOf(value) });
+      return;
+    }
+    if (update !== null) {
+      deps.appUpdate(update.action);
       return;
     }
     const message = readPanelMessage(value);
@@ -445,6 +482,7 @@ export function createControlPanelBroker<Target>(
     };
     watch = w;
     armTick(w);
+    sendAppUpdate(child);
     return child;
   }
 
@@ -569,6 +607,10 @@ export function createControlPanelBroker<Target>(
     generation: () => generation,
     running: () => child !== null,
     openTurns: () => watch?.open ?? 0,
+    publishAppUpdate(state: unknown): void {
+      appUpdateState = state;
+      if (child !== null && !disposed) sendAppUpdate(child);
+    },
     async dispose(): Promise<void> {
       if (disposed) return;
       disposed = true;
@@ -659,7 +701,7 @@ interface Watch {
   intent: Intent | null;
 }
 
-/** The `action` of a refused engine message, for the log: at most 40 characters. */
+/** The `action` of a refused engine or app update message, for the log: at most 40 characters. */
 function actionOf(value: unknown): string {
   const action = (value as Record<string, unknown>).action;
   const text = typeof action === 'string' ? action : action === undefined ? 'none' : typeof action;

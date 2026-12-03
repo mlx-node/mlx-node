@@ -164,3 +164,19 @@ instead of staying diffable against upstream.
 | `terrain-engine.ts` | `terrain-engine.ts` | Grid size from the caller instead of 7 by 24 constants. `springOf` moved to `motion.ts` as `springCoefficients`; the springs are `motionX.terrain`. A color channel per cell beside the height. Top view frames the cells alone inside fixed label bands, draws rounded flat cells and no floor, takes no drag, zoom or fly-in, and has no fog. Axis labels come from the caller (weekdays, month ticks). The readout is a fixed layer on the body, placed with `lib/float-box.ts`. No camera intro; ramp from `--series-1` only. |
 | `activity-terrain.tsx` | `activity-terrain.tsx` | Props instead of module data. The header, toolbar, stats aside, `Delta` and `Rise` are gone, and with them the direct `animated-counter` import. The readout content comes from the caller (`TerrainReadout`). `useId()` is used as it is (upstream stripped it with a regex). Loading and error states. |
 | `activity-terrain.module.css` | `activity-terrain.module.css` | No card, header, stats or spark rules. Plot height per camera; tokens only, durations through `var()`. |
+
+`components/arc-x/update-card/` is adapted from the Arc Pro component `trial-banner` (its `card` and `pill`
+variants). Like `activity-terrain` it is Arc Pro source, licensed with the owner's Arc Pro plan, not MIT, and not
+vendored here; it follows the app's rules (CSS modules, tokens, springs from `arc-x/motion/motion.ts`).
+
+| | |
+|---|---|
+| Source | Arc Pro component `trial-banner` (https://uiarc.dev/components/trial-banner): `trial-banner.tsx`, `trial-banner-marks.tsx`, `trial-banner.module.css` |
+| Taken | 2026-12-03 |
+| License | Arc Pro license (not MIT) |
+
+| Upstream file | Here | What changed |
+|---|---|---|
+| `trial-banner.tsx` | `update-card.tsx` | Kept: the ring, the tones (here progress, ready, out), `Swap`, `MorphText`, the card to pill collapse with its focus moves, the live region, the reduced-motion branch (`useStaticMotion`). Gone: the banner variant, the feature list, the snooze menu and its Radix dropdown, billing and its simulated calls, the sample dates and all copy (the caller passes it). The pill variant's Radix popover is the app's `arc/popover`, opened from a rail icon with a dot. The action is a slot (a Button or a ConfirmPopover), with a link under it. The card's height springs between states. |
+| `trial-banner-marks.tsx` | none | Not taken. |
+| `trial-banner.module.css` | `update-card.module.css` | Card, pill, ring and icon button rules only, tokens and `var()` durations; no banner, list, menu or warning rules. |

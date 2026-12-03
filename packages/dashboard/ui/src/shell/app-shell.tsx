@@ -47,6 +47,7 @@ import { NAV_ROUTES } from './routes';
 import { ScrollRootContext, useScrollMemory } from './scroll-root';
 import { Sidebar } from './sidebar';
 import { TitleBar } from './title-bar';
+import { useUpdateToast } from './update-notice';
 import { usePreload } from './use-preload';
 import { useShellStatus } from './use-shell-status';
 import { openWhatsNew, WhatsNew } from './whats-new';
@@ -274,6 +275,7 @@ export function AppShell(): ReactElement {
   const theme = useTheme();
   const status = useShellStatus();
   useModelColorSeed();
+  useUpdateToast();
 
   const narrow = useSyncExternalStore(subscribeResize, isNarrow, () => false);
   const [preference, setPreference] = useState<SidebarPreference>(readSidebarPreference);

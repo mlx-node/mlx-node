@@ -496,6 +496,7 @@ describe('the real sources', () => {
     expect(reviewed).toEqual([
       ['Arc Pro activity terrain', 'Arc Pro license'],
       ['Arc Pro feature launch', 'Arc Pro license'],
+      ['Arc Pro trial banner', 'Arc Pro license'],
       ['Liberation Sans', 'GPL-2.0-only WITH Font-exception-2.0'],
       ['toml grammar', 'TextMate bundle license'],
     ]);

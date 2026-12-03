@@ -355,6 +355,7 @@ describe('dashboard npm pack ships the SPA', () => {
       'Arc',
       'Arc Pro activity terrain',
       'Arc Pro feature launch',
+      'Arc Pro trial banner',
       'TOML grammar',
       'YAML grammar',
     ]) {

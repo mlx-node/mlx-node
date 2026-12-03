@@ -12,9 +12,10 @@ import { useSyncExternalStore } from 'react';
 import { subscribeLive, type Subscription } from './api';
 import { getConnectionGeneration, getTransportUp, subscribeConnection } from './connection';
 import { recordLiveSnapshot } from './live-history';
-import type { LiveEvent, RuntimeLive } from './types';
+import type { AppUpdateState, LiveEvent, RuntimeLive } from './types';
 
 let snapshot: RuntimeLive | undefined;
+let appUpdate: AppUpdateState | undefined;
 let dataVersion = 0;
 const listeners = new Set<() => void>();
 let subscription: Subscription | null = null;
@@ -35,6 +36,8 @@ function onEvent(event: LiveEvent): void {
   if (event.type === 'runtime') {
     recordLiveSnapshot(event.snapshot);
     snapshot = event.snapshot;
+  } else if (event.type === 'app-update') {
+    appUpdate = event.state;
   } else {
     dataVersion += 1;
   }
@@ -52,8 +55,9 @@ function sync(): void {
   if (listeners.size > 0 && !visible()) missedData = true;
   const stale = generation !== boundGeneration || !getTransportUp();
   boundGeneration = generation;
-  if (stale && snapshot !== undefined) {
+  if (stale && (snapshot !== undefined || appUpdate !== undefined)) {
     snapshot = undefined;
+    appUpdate = undefined;
     notify();
   }
   if (subscription === null && wanted) {
@@ -101,6 +105,15 @@ export function getRuntimeLive(): RuntimeLive | undefined {
 /** Bumped once per `data` event (an ingest wrote records). */
 export function getDataVersion(): number {
   return dataVersion;
+}
+
+/** The desktop app's update state the current connection last pushed; undefined outside the app and before it. */
+export function getAppUpdate(): AppUpdateState | undefined {
+  return appUpdate;
+}
+
+export function useAppUpdate(): AppUpdateState | undefined {
+  return useSyncExternalStore(subscribeLiveStore, getAppUpdate, getAppUpdate);
 }
 
 export function useRuntimeLive(): RuntimeLive | undefined {

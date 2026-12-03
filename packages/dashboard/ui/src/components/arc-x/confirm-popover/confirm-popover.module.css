@@ -42,6 +42,12 @@
   color: var(--danger);
 }
 
+.surface[data-look='trigger'][data-trigger='primary'] {
+  border-color: var(--foreground);
+  background: var(--foreground);
+  color: var(--background);
+}
+
 .surface[data-look='panel'] {
   border-radius: var(--radius-panel);
   background: var(--surface-raised);

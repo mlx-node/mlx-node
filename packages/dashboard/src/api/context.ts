@@ -17,6 +17,7 @@
 import type { CatalogGpuInfo } from '@mlx-node/agent/catalog';
 
 import type { AgentSessionsReader } from '../agent-sessions/reader.js';
+import type { AppUpdateAction, AppUpdateFeed } from '../app-update.js';
 import type { WorkIndex } from '../chat/index-file.js';
 import type { ProvidersService } from '../chat/providers/service.js';
 import type { ChatService } from '../chat/service.js';
@@ -100,6 +101,10 @@ export interface MainApiContext extends ApiPaths {
   engineControl?: (action: EngineAction) => void;
   /** What's new after an update: the last app version whose notes the user saw. */
   whatsNew?: WhatsNewStore;
+  /** The desktop app's update state, as MAIN last posted it. */
+  appUpdate?: AppUpdateFeed;
+  /** Hands the window's update action to MAIN. Absent outside the desktop app: `POST /api/app/update` then answers 503. */
+  appUpdateControl?: (action: AppUpdateAction) => void;
 }
 
 /**
