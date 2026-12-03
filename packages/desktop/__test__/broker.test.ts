@@ -23,6 +23,7 @@ import {
   type BrokerDeps,
   type BrokerEvent,
   type BrokerPort,
+  revealTarget,
 } from '../src/main/broker.js';
 import { createPanelLedger, readAppEnds, type LedgerRow } from '../src/panel-ledger.js';
 
@@ -997,5 +998,72 @@ describe('the app update messages', () => {
     expect(h.spawns[0].states).toEqual([]);
     h.spawns[0].refuse = true;
     expect(() => broker.publishAppUpdate(STATE)).not.toThrow();
+  });
+});
+
+describe('the reveal message', () => {
+  const DOWNLOADS = '/Users/u/Downloads';
+  const ZIP = `${DOWNLOADS}/portato-debug-20270115-0800-01b30000.zip`;
+
+  function withReveal(files: readonly string[]): { h: ReturnType<typeof harness>; shown: string[] } {
+    const h = harness();
+    const shown: string[] = [];
+    h.deps.reveal = {
+      downloadsDir: () => DOWNLOADS,
+      isFile: (path) => files.includes(path),
+      show: (path) => shown.push(path),
+    };
+    createControlPanelBroker(h.deps).attach(renderer());
+    return { h, shown };
+  }
+
+  it('shows an existing portato-debug zip directly in Downloads, from the live child', () => {
+    const { h, shown } = withReveal([ZIP]);
+    h.spawns[0].say({ type: 'mlx-reveal', path: ZIP });
+    expect(shown).toEqual([ZIP]);
+    expect(h.events.filter((e) => e.type === 'reveal-message-ignored')).toEqual([]);
+  });
+
+  it.each<[string, unknown, string]>([
+    ['a key too many', { type: 'mlx-reveal', path: ZIP, open: true }, 'shape'],
+    ['no path', { type: 'mlx-reveal' }, 'shape'],
+    ['a relative path', { type: 'mlx-reveal', path: 'portato-debug-x.zip' }, 'shape'],
+    ['a path with ..', { type: 'mlx-reveal', path: `${DOWNLOADS}/../Downloads/portato-debug-x.zip` }, 'shape'],
+    ['a sub folder of Downloads', { type: 'mlx-reveal', path: `${DOWNLOADS}/x/portato-debug-x.zip` }, 'place'],
+    ['another folder', { type: 'mlx-reveal', path: '/Users/u/Desktop/portato-debug-x.zip' }, 'place'],
+    ['another name', { type: 'mlx-reveal', path: `${DOWNLOADS}/secrets.zip` }, 'name'],
+    ['not a zip', { type: 'mlx-reveal', path: `${DOWNLOADS}/portato-debug-x.app` }, 'name'],
+    ['a file that is not there', { type: 'mlx-reveal', path: `${DOWNLOADS}/portato-debug-gone.zip` }, 'missing'],
+  ])('drops and reports %s', (_name, message, why) => {
+    const { h, shown } = withReveal([ZIP]);
+    h.spawns[0].say(message);
+    expect(shown).toEqual([]);
+    expect(h.events.filter((e) => e.type === 'reveal-message-ignored')).toEqual([
+      { type: 'reveal-message-ignored', why },
+    ]);
+  });
+
+  it('drops every reveal without the Electron half, and one from a child that is gone', () => {
+    const h = harness();
+    createControlPanelBroker(h.deps).attach(renderer());
+    h.spawns[0].say({ type: 'mlx-reveal', path: ZIP });
+    expect(h.events.filter((e) => e.type === 'reveal-message-ignored')).toEqual([
+      { type: 'reveal-message-ignored', why: 'shape' },
+    ]);
+    const shown: string[] = [];
+    const g = harness();
+    g.deps.reveal = { downloadsDir: () => DOWNLOADS, isFile: () => true, show: (path) => shown.push(path) };
+    createControlPanelBroker(g.deps, { restart: { backoffBaseMs: 10 } }).attach(renderer());
+    const old = g.spawns[0];
+    old.exit(1);
+    old.say({ type: 'mlx-reveal', path: ZIP });
+    expect(shown).toEqual([]);
+  });
+
+  it('revealTarget names the refusal', () => {
+    const deps = { downloadsDir: () => `${DOWNLOADS}/`, isFile: () => true };
+    expect(revealTarget(ZIP, deps)).toEqual({ ok: true, path: ZIP });
+    expect(revealTarget(`${DOWNLOADS}/portato-debug-.zip`, deps)).toEqual({ ok: false, why: 'name' });
+    expect(revealTarget(`${ZIP}\u0000`, deps)).toEqual({ ok: false, why: 'shape' });
   });
 });
