@@ -165,10 +165,8 @@ jobs:
           node-manager: false
           run-install: false
 
-      # `syntax.gen.css` is made by the build script, not kept in git.
-      - name: Code palette
-        run: node scripts/syntax-palette.mjs
-
+      # `void deploy` runs the site's own build script, which also writes
+      # `syntax.gen.css` (not kept in git).
       - name: Deploy
         run: |
           yarn void connect "$VOID_API_URL" --no-login
