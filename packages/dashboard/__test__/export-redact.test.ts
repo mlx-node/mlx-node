@@ -4,7 +4,8 @@ import { describe, expect, it } from 'vite-plus/test';
 
 import { parseAgentCheck, AGENT_CHECK_PROMPT } from '../src/export/agent-check.js';
 import { isSecretName, ruleSpans, type RuleNames } from '../src/export/detect.js';
-import { FindingTable, maskValue, redactPieces, type RedactContext } from '../src/export/findings.js';
+import { FindingTable, redactPieces, type RedactContext } from '../src/export/findings.js';
+import { maskValue } from '../src/export/mask.js';
 import { PictureBox, processFile, type SnapFile } from '../src/export/process.js';
 
 const NAMES: RuleNames = { homes: ['/Users/bob'], user: 'bob', hosts: ['Bobs-Mac.local', 'Bobs-Mac'] };

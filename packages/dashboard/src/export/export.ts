@@ -59,6 +59,8 @@ export interface Snapshot {
   host: ExportHostInput;
   /** The scan's findings: a kept id names one of these. */
   table: FindingTable;
+  /** The privacy-filter layer's state at the scan; null before it. */
+  personal: PersonalScan | null;
 }
 
 const SNAPSHOTS_KEPT = 2;
@@ -68,7 +70,11 @@ const SNAPSHOT_TTL_MS = 30 * 60 * 1000;
 export class SnapshotStore {
   private readonly snapshots = new Map<string, Snapshot>();
 
-  constructor(private readonly now: () => number = Date.now) {}
+  private readonly now: () => number;
+
+  constructor(now: () => number = Date.now) {
+    this.now = now;
+  }
 
   put(snapshot: Snapshot): void {
     this.prune();
@@ -162,6 +168,7 @@ export function takeSnapshot(sources: SnapshotSources, sessionId: string, host: 
     subagents: collected.subagents,
     host,
     table: new FindingTable(),
+    personal: null,
   };
   return snapshot;
 }
@@ -195,6 +202,7 @@ function bytesOf(text: string): number {
 
 /** Every file searched once; the findings, the group sizes and the pictures counted. */
 export function scanSnapshot(snapshot: Snapshot, personal: PersonalScan): Omit<ExportScanResponse, 'agent'> {
+  snapshot.personal = personal;
   const ctx = context(snapshot, snapshot.table, [], null);
   const pictures = new PictureBox(false);
   const sizes = new Map<ExportGroup, ExportGroupInfo>(EXPORT_GROUPS.map((id) => [id, { id, bytes: 0, files: 0 }]));
@@ -216,7 +224,7 @@ export function scanSnapshot(snapshot: Snapshot, personal: PersonalScan): Omit<E
     where: f.where,
     preview: f.preview,
     count: f.count,
-    groups: [...f.groups] as ExportGroup[],
+    groups: [...f.groups].map((g) => g.split('+') as ExportGroup[]),
     locked: f.kind === 'secret',
   }));
   return {
@@ -249,6 +257,12 @@ export function exportName(sessionId: string, now: number, n = 1): string {
   return `portato-debug-${stamp}-${short}${n > 1 ? `-${n}` : ''}.zip`;
 }
 
+const PERSONAL_WHY: Record<PersonalScan['status'], string> = {
+  'not-installed': 'The privacy filter model is not in the models folder.',
+  'not-available':
+    'The privacy filter model is in the models folder, but it needs the native addon, which the Control Panel process does not load.',
+};
+
 const KIND_WORDS: Record<FindingKind, string> = {
   secret: 'keys and tokens the app holds',
   token: 'token-shaped values',
@@ -271,11 +285,13 @@ function readme(
   files: readonly string[],
   counts: ReadonlyMap<FindingKind, number>,
   kept: number,
+  asked: boolean,
 ): string {
   const lines = [
     '# Portato debug export',
     '',
     'Read every file before you share this zip. It holds the conversation you picked, as the app stored it.',
+    'The checks below cannot find everything. Only you can tell what is private.',
     '',
     `Session: ${snapshot.sessionId}`,
     `Taken: ${new Date(snapshot.takenAt).toISOString()}`,
@@ -287,7 +303,16 @@ function readme(
   const kinds = [...counts.entries()].filter(([, n]) => n > 0);
   if (kinds.length === 0) lines.push('Nothing.');
   for (const [kind, n] of kinds) lines.push(`- ${KIND_WORDS[kind]}: ${n}`);
-  lines.push('', `Kept as they are, by your choice: ${kept} findings.`, '', '## Files', '');
+  lines.push('', `Kept as they are, by your choice: ${kept}.`, '', '## Checks', '');
+  lines.push('- Keys and tokens the app holds: always redacted.');
+  lines.push(
+    '- Rules (token shapes, secret fields, emails, credentials in urls, home, user and computer names, private paths): run.',
+  );
+  lines.push(
+    `- Personal data scan (people, emails, phones, addresses; never keys or tokens): not run. ${PERSONAL_WHY[snapshot.personal?.status ?? 'not-installed']}`,
+  );
+  lines.push(`- Agent check: ${asked ? 'run; the rows it named were redacted unless you kept them.' : 'not run.'}`);
+  lines.push('', '## Files', '');
   for (const file of files) lines.push(`- ${file}`);
   lines.push('');
   return lines.join('\n');
@@ -335,7 +360,10 @@ export function saveExport(
   };
   const listed = entries.map((e) => e.name);
   const head: ZipEntry[] = [
-    { name: 'README.md', data: Buffer.from(readme(snapshot, listed, ctx.counts, kept.size), 'utf8') },
+    {
+      name: 'README.md',
+      data: Buffer.from(readme(snapshot, listed, ctx.counts, kept.size, extras.length > 0), 'utf8'),
+    },
     { name: 'manifest.json', data: Buffer.from(`${JSON.stringify(manifest, null, 2)}\n`, 'utf8') },
   ];
   const zip = writeZip([...head, ...entries], now);

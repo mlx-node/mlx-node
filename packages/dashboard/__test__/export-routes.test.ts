@@ -278,7 +278,7 @@ describe('export routes', () => {
     for (const f of body.findings) expect(f.locked).toBe(f.kind === 'secret');
     const email = body.findings.find((f) => f.kind === 'email')!;
     expect(email.where).toBe('Message 1');
-    expect(email.groups.sort()).toEqual(['conversation', 'subagents']);
+    expect(email.groups).toEqual([['conversation'], ['subagents', 'conversation']]);
     const text = JSON.stringify(body);
     for (const secret of [EXA_KEY, INFERENCE_TOKEN, GH_TOKEN, HF_TOKEN, EMAIL, home])
       expect(text).not.toContain(secret);
@@ -366,6 +366,12 @@ describe('export routes', () => {
     const readme = files.get('README.md')!.toString('utf8');
     expect(readme).toContain('Read every file before you share this zip.');
     expect(readme).toContain('keys and tokens the app holds');
+    expect(readme).toContain('The checks below cannot find everything.');
+    expect(readme).toContain(
+      '- Personal data scan (people, emails, phones, addresses; never keys or tokens): not run.',
+    );
+    expect(readme).toContain('The privacy filter model is not in the models folder.');
+    expect(readme).toContain('- Agent check: not run.');
     const setup = JSON.parse(files.get('setup.json')!.toString('utf8')) as {
       portato: string;
       session: { mode: string };

@@ -17,8 +17,9 @@ import {
   type RuleNames,
   type Span,
 } from './detect.js';
+import { maskValue } from './mask.js';
 
-/** Where a finding was first seen and the groups it is in. */
+/** Where a finding was first seen; `group`: the contents of its file joined by `+`, all needed for the file. */
 export interface FindingPlace {
   where: string;
   group: string;
@@ -38,13 +39,6 @@ export interface Finding {
 
 /** Characters of context on each side of a preview. */
 const PREVIEW_SIDE = 36;
-
-export function maskValue(kind: FindingKind, value: string): string {
-  if (kind === 'secret') return '••••••••';
-  if (value.length <= 4) return '••••';
-  const dots = '•'.repeat(Math.min(value.length - 4, 10));
-  return `${value.slice(0, 2)}${dots}${value.slice(-2)}`;
-}
 
 function placeholderOf(kind: FindingKind, n: number): string {
   if (kind === 'home') return '~';

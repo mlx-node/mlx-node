@@ -19,11 +19,14 @@ import {
   type SetupFacts,
 } from '../../export/export.js';
 import {
+  EXPORT_EXPIRED,
   EXPORT_GROUPS,
+  EXPORT_TOO_LARGE,
   EXTRA_MAX,
   EXTRA_TEXT_MAX,
   FINDINGS_SHOWN_MAX,
   isExportGroup,
+  NO_REVEAL,
   type ExportExtra,
   type ExportSaveBody,
   type ExportScanResponse,
@@ -36,9 +39,6 @@ import { ApiError } from '../errors.js';
 /** The patterns `routePatternFor` gives the two session routes. */
 export const EXPORT_SCAN_ROUTE = 'POST /api/sessions/:id/export/scan';
 export const EXPORT_SAVE_ROUTE = 'POST /api/sessions/:id/export';
-export const NO_REVEAL = 'no-reveal';
-export const EXPORT_EXPIRED = 'export-expired';
-export const EXPORT_TOO_LARGE = 'export-too-large';
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);

@@ -14,8 +14,11 @@ export interface ZipEntry {
 
 /** The archive is over {@link ZIP_MAX_BYTES}. */
 export class ZipTooLargeError extends Error {
-  constructor(readonly bytes: number) {
+  readonly bytes: number;
+
+  constructor(bytes: number) {
     super('The export is over 50 MB.');
+    this.bytes = bytes;
   }
 }
 

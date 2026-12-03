@@ -41,12 +41,17 @@ export interface ExportFinding {
   /** Text around it, the value masked between U+0001 and U+0002, other findings in their placeholders. */
   preview: string;
   count: number;
-  groups: ExportGroup[];
+  /** The contents of each file it is in: it is in the zip when every content of one of them is picked. */
+  groups: ExportGroup[][];
   /** A key or token the app holds: always redacted. */
   locked: boolean;
 }
 
-/** The privacy-filter layer. It needs the native addon, which the Control Panel process never loads. */
+/**
+ * The privacy-filter layer: personal data only (people, emails, phones, addresses). It never stands in for the key and
+ * rule layers, which run whether or not it is there. It needs the native addon, which the Control Panel process never
+ * loads.
+ */
 export type PersonalScan = { status: 'not-installed' } | { status: 'not-available' };
 
 /** `POST /api/sessions/:id/export/scan`. */
@@ -87,6 +92,11 @@ export interface ExportSaveResponse {
   /** The app can show the file in Finder (`POST /api/app/reveal`). */
   canReveal: boolean;
 }
+
+/** `reason` of the export routes' errors. */
+export const NO_REVEAL = 'no-reveal';
+export const EXPORT_EXPIRED = 'export-expired';
+export const EXPORT_TOO_LARGE = 'export-too-large';
 
 /** The longest list the scan sends. */
 export const FINDINGS_SHOWN_MAX = 2_000;

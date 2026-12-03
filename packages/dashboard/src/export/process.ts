@@ -35,7 +35,11 @@ export class PictureBox {
   private readonly byHash = new Map<string, Picture>();
   private size = 0;
 
-  constructor(private readonly keep: boolean) {}
+  private readonly keep: boolean;
+
+  constructor(keep: boolean) {
+    this.keep = keep;
+  }
 
   /** The text that stands in the JSON for a picture. */
   put(base64: string, mediaType: string): string {
@@ -230,7 +234,7 @@ export function messagePlace(label: string, n: number): string {
 
 /** One file searched or redacted; the redacted text (also while scanning, unused there). */
 export function processFile(file: SnapFile, run: FileRun): string {
-  const group = file.groups[0] ?? '';
+  const group = file.groups.join('+');
   if (file.format === 'text') return textPieces(file.raw, run, file.label, group);
   if (file.format === 'json') {
     const parsed = parse(file.raw);
