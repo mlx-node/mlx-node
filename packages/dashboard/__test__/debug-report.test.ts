@@ -393,9 +393,20 @@ describe('debug report scrub', () => {
       expect(cutSecrets(plain)).toBe(plain);
     }
     expect(cutSecrets('Authorization: Bearer abc and token=xyz, "api_key": "k1"')).toBe(
-      'Authorization: Bearer [redacted] and token=[redacted] "api_key": [redacted]',
+      'Authorization: Bearer [redacted] and token=[redacted], "api_key": [redacted]',
     );
     expect(cutSecrets('sha 0123456789abcdef0123456789abcdef01234567 ok')).toBe('sha [redacted] ok');
+  });
+
+  it('cutSecrets checks every field of a word, not only the first', () => {
+    expect(cutSecrets('MCP response {"error":"unauthorized","token":"hunter2"}')).toBe(
+      'MCP response {"error":"unauthorized","token":[redacted]}',
+    );
+    expect(cutSecrets('{"auth":{"password":"pw1"},"ok":true}')).toBe('{"auth":{"password":[redacted]},"ok":true}');
+    expect(cutSecrets('url query a=1&secret=s3&b=2')).toBe('url query a=1&secret=[redacted]&b=2');
+    expect(cutSecrets('{"error": "denied", "token": "hunter2"}')).toBe('{"error": "denied", "token": [redacted]');
+    expect(cutSecrets('{"step":"auth","token":')).toBe('{"step":"auth","token":');
+    expect(cutSecrets('{"step":"auth","token": hunter2')).toBe('{"step":"auth","token": [redacted]');
   });
 
   it('cutPaths cuts every word with a slash or a backslash', () => {

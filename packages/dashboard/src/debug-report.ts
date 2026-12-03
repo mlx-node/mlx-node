@@ -382,25 +382,49 @@ export function cutSecrets(text: string): string {
       out.push(REDACTED);
       continue;
     }
+    const fields = cutFields(word);
+    out.push(fields.text);
+    redactNext = fields.open;
+  }
+  return out.join(' ');
+}
+
+/** Characters between the fields of one word: `{"a":1,"token":"x"}`, `a=1&token=x`, `[k=v;token=x]`. */
+const FIELD_BREAKS = ',{}[];&';
+
+/**
+ * Every field of a word, not only the first: a field whose key is named like a secret keeps its key and loses its
+ * value. `open`: the word ends in such a key with no value (`"token":`), so the next word is the value.
+ */
+function cutFields(word: string): { text: string; open: boolean } {
+  let text = '';
+  let open = false;
+  let start = 0;
+  for (let i = 0; i <= word.length; i++) {
+    if (i < word.length && !FIELD_BREAKS.includes(word[i]!)) continue;
+    const field = word.slice(start, i);
     let sep = -1;
-    for (let i = 1; i < word.length; i++) {
-      if (word[i] === '=' || word[i] === ':') {
-        sep = i;
+    for (let j = 1; j < field.length; j++) {
+      if (field[j] === '=' || field[j] === ':') {
+        sep = j;
         break;
       }
     }
-    if (sep !== -1 && isSecretKey(word.slice(0, sep))) {
-      if (stripWrap(word.slice(sep + 1)).length === 0) {
-        out.push(word);
-        redactNext = true;
+    open = false;
+    if (sep !== -1 && isSecretKey(field.slice(0, sep))) {
+      if (stripWrap(field.slice(sep + 1)).length === 0) {
+        text += field;
+        open = i === word.length;
       } else {
-        out.push(`${word.slice(0, sep + 1)}${REDACTED}`);
+        text += `${field.slice(0, sep + 1)}${REDACTED}`;
       }
-      continue;
+    } else {
+      text += field;
     }
-    out.push(word);
+    if (i < word.length) text += word[i];
+    start = i + 1;
   }
-  return out.join(' ');
+  return { text, open };
 }
 
 // ---------------------------------------------------------------- formatting
