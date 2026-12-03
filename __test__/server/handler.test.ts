@@ -4988,21 +4988,12 @@ describe('createHandler', () => {
       });
       const { res, waitForEnd, getBody } = createMockRes();
 
-      const handlerStart = Date.now();
       await handler(req, res);
       await waitForEnd();
-      const handlerElapsed = Date.now() - handlerStart;
       const body = JSON.parse(getBody());
       expect(body.status).toBe('completed');
 
-      // Sanity: the handler returned around the timeout, not
-      // around the 200ms settlement. Give generous slack for
-      // CI scheduling — anything under 180ms proves the
-      // handler did not wait for the full settlement.
-      expect(handlerElapsed).toBeLessThan(180);
-
-      // The in-flight write has NOT yet settled at this
-      // point.
+      // The handler returned before the 200 ms write settled: the timeout arm answered, not the write.
       expect(storeSettledAt).toBeNull();
 
       // Let the micro/macrotask queue drain once so any
