@@ -190,11 +190,23 @@ const REWIND_TIME_FIELDS: Readonly<Record<string, string>> = {
  * The files of one session, without what Rewind took out: the parent at the zip root, a child under
  * `subagents/<id>/`.
  */
+/** What is left of {@link SNAPSHOT_MAX_BYTES}: checked at every file, so a large session stops reading early. */
+interface Budget {
+  left: number;
+}
+
+function take(budget: Budget, files: SnapFile[], file: SnapFile): void {
+  budget.left -= Buffer.byteLength(file.raw, 'utf8');
+  if (budget.left < 0) throw new SnapshotTooLargeError();
+  files.push(file);
+}
+
 function sessionFiles(
   source: SessionSource,
   prefix: string,
   child: boolean,
   label: string,
+  budget: Budget,
 ): { files: SnapFile[]; cut: RewindCut | null } {
   const files: SnapFile[] = [];
   const groups = (group: ExportGroup): ExportGroup[] => (child ? ['subagents', group] : [group]);
@@ -208,7 +220,7 @@ function sessionFiles(
       if (spec.name === 'updates.jsonl') raw = cut.updates;
       else if (field !== undefined) raw = dropRewoundLines(raw, field, cut.spans);
     }
-    files.push({
+    take(budget, files, {
       path: `${prefix}${spec.to}`,
       groups: groups(spec.group),
       format: spec.format,
@@ -221,7 +233,7 @@ function sessionFiles(
   logs.forEach((name, n) => {
     const raw = readLog(join(source.ref.dir, 'terminal', name));
     if (raw === null) return;
-    files.push({
+    take(budget, files, {
       path: `${prefix}terminal/${name}`,
       groups: groups('terminal'),
       format: 'text',
@@ -232,7 +244,7 @@ function sessionFiles(
   });
   const detail = source.detail();
   if (detail !== null) {
-    files.push({
+    take(budget, files, {
       path: `${prefix}conversation/transcript.md`,
       groups: groups('conversation'),
       format: 'text',
@@ -240,7 +252,7 @@ function sessionFiles(
       label: label === '' ? 'Transcript' : `${label}, transcript`,
       messages: false,
     });
-    files.push({
+    take(budget, files, {
       path: `${prefix}metrics/turns.json`,
       groups: groups('metrics'),
       format: 'json',
@@ -284,14 +296,19 @@ function shortId(id: string): string {
 }
 
 /** Every file of the session and of its subagents, the trace rows of all of them; over the cap it throws. */
-export function collectSession(pick: SessionPick, db: DashboardDb): CollectedSession {
+export function collectSession(
+  pick: SessionPick,
+  db: DashboardDb,
+  maxBytes = SNAPSHOT_MAX_BYTES,
+): CollectedSession {
   const { reader, index, ref } = pick;
   const detailOf = (id: string): ReturnType<SessionSource['detail']> => {
     const detail = reader.detail(id);
     return detail === null ? null : { title: detail.session.title, transcript: detail.transcript, turns: detail.turns };
   };
   const parentDetail = reader.detail(ref.id);
-  const parent = sessionFiles({ reader, ref, detail: () => detailOf(ref.id) }, '', false, '');
+  const budget: Budget = { left: maxBytes };
+  const parent = sessionFiles({ reader, ref, detail: () => detailOf(ref.id) }, '', false, '', budget);
   const files = parent.files;
   const rewound = new Set<string>();
   rewoundChildren(index, ref.id, parent.cut, rewound);
@@ -299,7 +316,7 @@ export function collectSession(pick: SessionPick, db: DashboardDb): CollectedSes
   const traces = traceRows(db, [ref.id, ...children.map((c) => c.id)]);
   const parentTraces = traces.get(ref.id);
   if (parentTraces !== undefined) {
-    files.push({
+    take(budget, files, {
       path: 'metrics/traces.jsonl',
       groups: ['trace'],
       format: 'jsonl',
@@ -318,12 +335,12 @@ export function collectSession(pick: SessionPick, db: DashboardDb): CollectedSes
     kept++;
     const prefix = `subagents/${child.id}/`;
     const label = `Subagent ${shortId(child.id)}`;
-    const own = sessionFiles({ reader, ref: child, detail: () => detailOf(child.id) }, prefix, true, label);
+    const own = sessionFiles({ reader, ref: child, detail: () => detailOf(child.id) }, prefix, true, label, budget);
     files.push(...own.files);
     rewoundChildren(index, child.id, own.cut, rewound);
     const rows = traces.get(child.id);
     if (rows !== undefined) {
-      files.push({
+      take(budget, files, {
         path: `${prefix}metrics/traces.jsonl`,
         groups: ['subagents', 'trace'],
         format: 'jsonl',
@@ -337,7 +354,7 @@ export function collectSession(pick: SessionPick, db: DashboardDb): CollectedSes
     if (rewound.has(link.childId)) continue;
     const raw = readRegular(join(ref.dir, 'subagents', link.childId, 'meta.json'), FILE_MAX_BYTES);
     if (raw === null) continue;
-    files.push({
+    take(budget, files, {
       path: `subagents/${link.childId}/meta.json`,
       groups: ['subagents', 'agent'],
       format: 'json',
@@ -346,9 +363,6 @@ export function collectSession(pick: SessionPick, db: DashboardDb): CollectedSes
       messages: false,
     });
   }
-  let total = 0;
-  for (const file of files) total += Buffer.byteLength(file.raw, 'utf8');
-  if (total > SNAPSHOT_MAX_BYTES) throw new SnapshotTooLargeError();
   return {
     files,
     model: parentDetail?.session.model ?? null,

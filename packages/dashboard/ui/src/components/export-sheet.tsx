@@ -8,6 +8,7 @@ import {
   DEFAULT_GROUPS,
   EXPORT_EXPIRED,
   EXPORT_GROUPS,
+  EXTRA_MAX,
   NO_REVEAL,
   type AgentKind,
   type ExportCheckRun,
@@ -263,6 +264,7 @@ export function ExportSheet({ sessionId, open, onOpenChange }: ExportSheetProps)
           const seen = new Set(prev.map((row) => `${row.kind}\u0000${row.text}`));
           const added: ExtraRow[] = [];
           for (const row of state.rows) {
+            if (prev.length + added.length >= EXTRA_MAX) break;
             const key = `${row.kind}\u0000${row.text}`;
             if (seen.has(key)) continue;
             seen.add(key);
