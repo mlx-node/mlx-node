@@ -2958,12 +2958,14 @@ async function runPrompt(id, params) {
     // v0.3.7 ends a `/workflow` turn with a live and stored `turn_completed`. Its `elapsed_ms` is the time since the
     // prompt came, as the agent counts it: the host places the turn's start by it against a run's end.
     if (builtin === 'workflow') {
-      const elapsed = Date.now() - promptAt;
+      // One clock read for both: a tick between two reads places the turn's start after a run update it sent.
+      const now = Date.now();
       update(
         session,
         'turn_completed',
-        { prompt_id: randomUUID(), stop_reason: 'end_turn', elapsed_ms: elapsed },
+        { prompt_id: randomUUID(), stop_reason: 'end_turn', elapsed_ms: now - promptAt },
         true,
+        { agentTimestampMs: now },
       );
     }
     persistSummary(session);
