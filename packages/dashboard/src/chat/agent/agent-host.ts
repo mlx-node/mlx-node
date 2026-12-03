@@ -3115,9 +3115,12 @@ export class AgentHost {
     } else {
       answer = await this.call(running, 'session/load', params, ACP_TIMEOUTS['session/load']);
     }
-    const reply = readSessionReply(answer);
+    let reply = readSessionReply(answer);
     session.efforts = reply.efforts;
     session.effort = reply.effort;
+    if (reply.currentModelId !== load.modelId) {
+      reply = { ...reply, currentModelId: await this.switchLoaded(running, session, load.modelId, soft) };
+    }
     const guard = await this.guard(running, session, { ...reply, sessionId: session.id }, load.modelId, false, soft);
     if (guard.ok && this.mode === 'work') {
       session.editsGranted = false;
@@ -3125,6 +3128,34 @@ export class AgentHost {
       this.opts.listener?.onSessionReady?.(session.id);
     }
     return guard;
+  }
+
+  /**
+   * The agent restores a session's stored model on `session/load`: a model picked while the session was cold is set
+   * here. The model the agent then holds, else null (the guard refuses the session as `model-unavailable`).
+   */
+  private async switchLoaded(
+    running: Running,
+    session: HostSession,
+    modelId: string,
+    soft: boolean,
+  ): Promise<string | null> {
+    const call = (method: string, params: unknown, ms: number): Promise<unknown> =>
+      soft && !session.loadHard
+        ? this.softLoadCall(running, method, params, ms)
+        : this.call(running, method, params, ms);
+    session.efforts = null;
+    session.effort = null;
+    try {
+      const params = { sessionId: session.id, modelId };
+      await call('session/set_model', params, ACP_TIMEOUTS['session/set_model']);
+      const info = await call('_x.ai/session/info', { sessionId: session.id }, ACP_TIMEOUTS['_x.ai/session/info']);
+      return readSessionInfo(info)?.model ?? null;
+    } catch (error) {
+      if (error instanceof AcpRpcError) return null;
+      this.drop(session.id);
+      throw error;
+    }
   }
 
   private loadOnce(running: Running, session: HostSession, load: LoadInput, soft: boolean): Promise<GuardResult> {
