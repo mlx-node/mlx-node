@@ -27,6 +27,27 @@ const AGENT_WAIT_MS = 30_000;
 const SKILL = 'probe-skill';
 const SKILL_BODY = 'SKILL BODY MARKER';
 
+const BUNDLED_SKILLS = [
+  {
+    name: 'resume-claude',
+    description:
+      'Resume a Claude Code session in the current workspace by inspecting its local JSONL transcript read-only and reconciling with live repository state.',
+    hint: '<session-id> [follow-up instructions]',
+  },
+  {
+    name: 'resume-codex',
+    description:
+      'Resume a Codex session in the current workspace by inspecting its local rollout transcript read-only and reconciling with live repository state.',
+    hint: '<session-id> [follow-up instructions]',
+  },
+  {
+    name: 'resume-cursor',
+    description:
+      'Resume a Cursor session in the current workspace by inspecting a local Cursor transcript read-only and reconciling with live repository state.',
+    hint: '<session-id-or-path> [follow-up instructions]',
+  },
+] as const;
+
 const VIEW = [
   {
     name: 'deep-research',
@@ -48,6 +69,7 @@ const VIEW = [
   },
   { name: 'loop', kind: 'builtin', description: 'Run a prompt on a recurring interval', hint: '[interval] <prompt>' },
   { name: SKILL, kind: 'skill', description: 'Probe the folder', hint: '[path]' },
+  ...BUNDLED_SKILLS.map((skill) => ({ ...skill, kind: 'skill' as const })),
 ];
 
 function writeSkill(project: string): void {
@@ -138,7 +160,12 @@ describe.skipIf(BIN === undefined)('slash commands on the real agent', () => {
           const work = scenario.work as Json;
           work.session = {
             ...(work.session as Json),
-            commands: { skills: [{ name: SKILL, description: 'Probe the folder', hint: '[path]' }] },
+            commands: {
+              skills: [
+                { name: SKILL, description: 'Probe the folder', hint: '[path]' },
+                ...BUNDLED_SKILLS.map((skill) => ({ ...skill, scope: 'bundled' })),
+              ],
+            },
           };
         },
       });
@@ -147,11 +174,19 @@ describe.skipIf(BIN === undefined)('slash commands on the real agent', () => {
       expect(fake.events.commands.at(-1)!.commands).toEqual(VIEW);
       const fakeRows = await rowsOf(fake.host, fakeSession.sessionId);
       expect(skillless(fakeRows)).toEqual(agentBuiltins);
-      const skillRow = (list: Json[]) => {
-        const row = list.find((r) => r.name === SKILL)!;
+      const skillRow = (list: Json[], name: string) => {
+        const row = list.find((r) => r.name === name)!;
         return { ...row, _meta: Object.keys(row._meta as Json).sort() };
       };
-      expect(skillRow(fakeRows)).toEqual(skillRow(rows));
+      expect(skillRow(fakeRows, SKILL)).toEqual(skillRow(rows, SKILL));
+      for (const { name } of BUNDLED_SKILLS) {
+        expect(skillRow(fakeRows, name)).toEqual(skillRow(rows, name));
+        const metaOf = (list: Json[]) => {
+          const { path: _path, ...rest } = list.find((r) => r.name === name)!._meta as Json;
+          return rest;
+        };
+        expect(metaOf(fakeRows)).toEqual(metaOf(rows));
+      }
 
       // 3. Refused on the host before anything is sent.
       for (const text of ['/yolo on', '/compact', '/hooks-trust', '/status', '/nope', '/read-pdf {"pdf":"p1"}'])
