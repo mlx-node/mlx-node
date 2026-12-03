@@ -2886,6 +2886,12 @@ The page is `ui/src/pages/chat.tsx` plus `ui/src/pages/chat/`.
   compaction always draws: a family switch makes the agent compact inside `session/set_model`, so the mark names the
   compaction's cause. A switch inside a turn always draws. One derive (`shownSwitches`, `ui/src/lib/chat-turns.ts`)
   serves the live thread and a page that syncs again.
+- **Model note** (Chat and Work). A typed prompt carries the current model's id, format, weights path and context window
+  as its last block (a `Portato model note 1` resource) when that model is not the one the model was last told of: the
+  About block's model, the last typed prompt's model, or after a finished compaction the About block's again; not known
+  counts as another model. Never on a `continue`. The host reads that from `updates.jsonl` after an app restart or a
+  rewind; the thread, Sessions and the export show no chip for it. A model picked while the session was cold is set
+  with `session/set_model` after its `session/load`, since the agent restores the stored model there.
 - **Thinking** (the Thinking effort column of `ui/src/components/arc-x/model-picker/model-picker.tsx`, Chat and
   Work). The model menu's last column: the levels of the quantization in view, one row each ("Off · Low · Medium ·
   High" for the Qwen line, two rows for a model with two), with a check on the level a pick of that quantization keeps

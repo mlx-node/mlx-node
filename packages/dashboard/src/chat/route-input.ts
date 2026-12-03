@@ -25,6 +25,7 @@ import {
   IMAGE_MAX_BYTES,
   isBase64,
   isFolderNoteText,
+  isModelNoteText,
   isFolderPathText,
   isPdfNoteText,
   isStageId,
@@ -145,8 +146,8 @@ function checkAttachment(item: unknown): { attachment: AttachmentInput; textByte
     const { name, text } = item;
     if (!checkName(name)) throw refused;
     if (typeof text !== 'string' || !wellFormed(text) || text.includes('\0') || text.trim() === '') throw refused;
-    // The transcript reader takes a resource that starts with a note's line as a PDF or a folder.
-    if (isPdfNoteText(text) || isFolderNoteText(text)) throw refused;
+    // The transcript reader takes a resource that starts with a note's line as a PDF, a folder or the app's model note.
+    if (isPdfNoteText(text) || isFolderNoteText(text) || isModelNoteText(text)) throw refused;
     const textBytes = numberedBytes(text);
     if (textBytes > FILE_NUMBERED_MAX_BYTES) throw refused;
     return { attachment: { kind: 'file', name: safeName(name), text }, textBytes };

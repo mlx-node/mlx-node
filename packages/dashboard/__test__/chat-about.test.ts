@@ -9,8 +9,17 @@ import { join } from 'node:path';
 
 import { describe, expect, it } from 'vite-plus/test';
 
-import { ABOUT_HEADING, aboutSession, homeShort, type AboutInput } from '../src/chat/agent/about.js';
+import {
+  ABOUT_HEADING,
+  aboutSession,
+  homeShort,
+  MODEL_SWITCH_HEADING,
+  modelSwitchNote,
+  type AboutInput,
+  type ModelNoteInput,
+} from '../src/chat/agent/about.js';
 import { CHAT_PROMPT_HEAD, chatPrompt, skillBody } from '../src/chat/agent/profiles.js';
+import { isModelNoteText, MODEL_NOTE_MARKER } from '../src/chat/attachment-rule.js';
 import { HELP_SKILL_BUNDLE, HELP_SKILL_FILE, readChatSkill, readHelpSkill } from '../src/chat/skills/manifest.js';
 import { endpointModel, fakeService, INFERENCE_TOKEN, type FakeService, type Json } from './helpers/chat-fake.js';
 
@@ -106,6 +115,75 @@ describe('aboutSession', () => {
     expect(homeShort('/Users/Dev/a', '/Users/dev')).toBe('/Users/Dev/a');
     expect(homeShort('/a', '/')).toBe('/a');
     expect(homeShort('/a', '')).toBe('/a');
+  });
+});
+
+describe('modelSwitchNote', () => {
+  const note = (over: Partial<ModelNoteInput> = {}): string =>
+    modelSwitchNote({
+      modelId: 'qwen3.5-9b',
+      model: { format: 'mlx', variant: '4bit', path: '/Users/dev/.mlx-node/models/qwen3.5-9b' },
+      contextTokens: 262_144,
+      home: '/Users/dev',
+      ...over,
+    });
+  const LAST = '- These facts replace what you were told before about the model of this conversation.';
+
+  it('starts with the marker, then the heading and one line per known fact, the home folder as ~', () => {
+    expect(note()).toBe(
+      [
+        MODEL_NOTE_MARKER,
+        MODEL_SWITCH_HEADING,
+        '',
+        '- You are now qwen3.5-9b. You are still the built-in agent of Portato.',
+        '- Model format: MLX. Variant: 4bit.',
+        '- Weights folder: ~/.mlx-node/models/qwen3.5-9b',
+        '- Context window: 262144 tokens.',
+        LAST,
+      ].join('\n'),
+    );
+    expect(isModelNoteText(note())).toBe(true);
+  });
+
+  it('names a GGUF weights file', () => {
+    const gguf = note({ model: { format: 'gguf', variant: 'Q4_K_M', path: '/home/dev/models/m-Q4_K_M.gguf' } });
+    expect(gguf).toContain(
+      '\n- Model format: GGUF. Variant: Q4_K_M.\n- Weights file: /home/dev/models/m-Q4_K_M.gguf\n',
+    );
+  });
+
+  // Mutation: a missing fact written as a guess (an empty format line, a 0-token window) → red.
+  it('leaves out the facts the app does not have', () => {
+    expect(note({ model: null, contextTokens: null })).toBe(
+      [
+        MODEL_NOTE_MARKER,
+        MODEL_SWITCH_HEADING,
+        '',
+        '- You are now qwen3.5-9b. You are still the built-in agent of Portato.',
+        LAST,
+      ].join('\n'),
+    );
+    expect(note({ contextTokens: 0 })).not.toContain('Context window');
+    const bare = note({ model: { format: 'mlx', variant: '', path: '' } });
+    expect(bare).toContain('\n- Model format: MLX.\n- Context window: 262144 tokens.\n');
+    expect(bare).not.toContain('Weights');
+  });
+
+  it('keeps each fact on one line: control characters become spaces', () => {
+    const odd = note({
+      modelId: 'a\nb',
+      model: { format: 'mlx', variant: '4\rbit', path: '/Users/dev/x\ny' },
+    });
+    expect(odd).toContain('\n- You are now a b. ');
+    expect(odd).toContain('\n- Model format: MLX. Variant: 4 bit.\n');
+    expect(odd).toContain('\n- Weights folder: ~/x y\n');
+    expect(odd.split('\n')).toHaveLength(8);
+  });
+
+  it('the marker reads only as a whole first line', () => {
+    expect(isModelNoteText(`${MODEL_NOTE_MARKER}\r\n## x`)).toBe(true);
+    expect(isModelNoteText(`${MODEL_NOTE_MARKER}0\n## x`)).toBe(false);
+    expect(isModelNoteText(`x\n${MODEL_NOTE_MARKER}`)).toBe(false);
   });
 });
 

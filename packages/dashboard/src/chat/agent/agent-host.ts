@@ -18,10 +18,12 @@ import { readRunState, type RunState } from '../../agent-sessions/run-state.js';
 import {
   findRun,
   NOTICE_TEXT_CHARS,
+  promptModels,
   runsNamed,
   truncateField,
   WAKE_PROMPT_ID,
   workflowCommand,
+  type PromptModels,
   type UpdateLine,
 } from '../../agent-sessions/transcript.js';
 import type { TranscriptEntry } from '../../agent-sessions/types.js';
@@ -135,7 +137,7 @@ import {
 } from '../types.js';
 import { parseWebResultText, type WebResult } from '../web/result-text.js';
 import { editLanding, type WorkFolderCheck } from '../work-folder.js';
-import { aboutSession, machineFacts, type MachineFacts, type ModelFacts } from './about.js';
+import { aboutSession, machineFacts, modelSwitchNote, type MachineFacts, type ModelFacts } from './about.js';
 import { ActivityTracker, type ScheduleDeleting, wakeDueOf, type WakeDue } from './activity-tracker.js';
 import { AddressLedger, writeLedgerFile } from './address-ledger.js';
 import { type AgentEntriesEvent, AgentWatches, readAgentUpdates } from './agent-watch.js';
@@ -653,7 +655,7 @@ export interface AgentHostOptions {
   claudeCode?: () => boolean;
   /** `GROK_HOME` of the Work agent: the runtime's agent home. Chat's is `paths.chatAgent`. */
   agentHome: string;
-  /** Work: the folder the agent stores a session in, as the sessions reader finds it; null when it finds none. */
+  /** The folder the agent stores a session in, as the sessions reader finds it; null when it finds none. */
   sessionDir?: (sessionId: string) => string | null;
   /** The user's home: Work's folder rule, and the About block's `~`. */
   homeDir?: string;
@@ -924,6 +926,8 @@ interface HostSession {
    */
   efforts: string[] | null;
   effort: string | null;
+  /** What the model was told of its model ({@link PromptModels}); null: read from the disk before the next prompt. */
+  models: PromptModels | null;
 }
 
 /** The wait for one recap: its start, the watchdog, and the end its `done` resolves with. */
@@ -1678,6 +1682,7 @@ export class AgentHost {
       if (this.sessionsNew === 0) this.startedEarly.clear();
     }
     const session = this.register(reply.sessionId, cwd, input.modelId, false, ledgerFile);
+    session.models = { start: input.modelId, heard: input.modelId };
     session.web = web;
     session.efforts = reply.efforts;
     session.effort = reply.effort;
@@ -2888,6 +2893,7 @@ export class AgentHost {
       goal: null,
       efforts: null,
       effort: null,
+      models: null,
     };
     this.sessions.set(id, session);
     return session;
@@ -3256,6 +3262,8 @@ export class AgentHost {
           const running = loaded.running;
           await this.applyEffort(running, session, load.thinking);
           if (turn.recorded !== null) return unsent({ outcome: causeOutcome(turn.recorded) });
+          session.models ??= await this.storedModels(session.id);
+          if (turn.recorded !== null) return unsent({ outcome: causeOutcome(turn.recorded) });
           const endpoint = await this.opts.readEndpoint();
           if (turn.recorded !== null) return unsent({ outcome: causeOutcome(turn.recorded) });
           if (endpoint === null) return unsent({ failure: 'inference-stopped' });
@@ -3307,16 +3315,20 @@ export class AgentHost {
       let prompt = text;
       let blocks = attachments;
       let promptMeta = meta;
+      const note = this.modelNote(running, session) ?? undefined;
       for (;;) {
         turn.between = false;
         turn.toolSeen = false;
         turn.endSeen = false;
         const sent = running.process.client.start(
           'session/prompt',
-          promptParams(session.id, prompt, blocks, promptMeta),
+          promptParams(session.id, prompt, blocks, promptMeta, turn.continues === 0 ? note : undefined),
           null,
         );
         turn.prompt = { client: running.process.client, id: sent.id };
+        if (turn.continues === 0) {
+          session.models = { start: session.models?.start ?? null, heard: session.modelId };
+        }
         if (turn.continues > 0) this.opts.listener?.onAutoContinue?.(session.id, turn.continues);
         const end = await this.promptEnd(sent.reply, turn, running, () => exited);
         if (end.outcome !== 'output-limit' || this.mode !== 'work') return this.withContinues(turn, end);
@@ -3337,6 +3349,30 @@ export class AgentHost {
       turn.gap = null;
       this.exitWaiters.delete(onExit);
     }
+  }
+
+  /** {@link PromptModels} of the session's stored updates; nothing known when they cannot be read. */
+  private async storedModels(sessionId: string): Promise<PromptModels> {
+    try {
+      return promptModels(await readAgentUpdates(this.opts.sessionDir?.(sessionId) ?? null));
+    } catch {
+      return { start: null, heard: null };
+    }
+  }
+
+  /**
+   * The note of the model's facts when the model answering is not the one the model was last told of; null when it is,
+   * and when the agent would drop the note (it takes no embedded resources).
+   */
+  private modelNote(running: Running, session: HostSession): string | null {
+    if (session.models?.heard === session.modelId || running.embeddedContext !== true) return null;
+    const modelId = session.modelId;
+    return modelSwitchNote({
+      modelId,
+      model: running.catalog.get(modelId) ?? null,
+      contextTokens: running.models.find((m) => m.modelId === modelId)?.contextTokens ?? null,
+      home: this.opts.homeDir ?? homedir(),
+    });
   }
 
   /** The end of one `session/prompt`: the reply, or the error it got. */
@@ -3460,6 +3496,9 @@ export class AgentHost {
   private onCompaction(session: HostSession, update: CompactionUpdate): void {
     const turn = session.turn;
     if (update.kind !== 'started') {
+      if (update.kind === 'completed' && session.models !== null) {
+        session.models = { start: session.models.start, heard: session.models.start };
+      }
       if (turn !== null) this.resumeCap(session, turn);
       this.endCompaction(session);
       return;
@@ -3569,6 +3608,7 @@ export class AgentHost {
         }
       }
       op.sent = true;
+      if (input.mode !== 'files') session.models = null;
       const reply = await execute(true);
       if (reply === null || !reply.success) return { outcome: 'refused' };
       const failed = restores.filter((path) => !reply.reverted.includes(path));

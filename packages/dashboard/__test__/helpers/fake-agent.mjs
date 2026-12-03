@@ -3010,9 +3010,11 @@ async function runPrompt(id, params) {
     },
     _meta: { eventId: `${session.id}-${++seq}`, agentTimestampMs: Date.now() },
   });
-  // The note of a PDF for the PDF tool, its own stored chunk, as the agent stores each block of a prompt.
+  // The note of a PDF for the PDF tool and the app's model note, each its own stored chunk, as the agent stores each
+  // block of a prompt.
   for (const block of Array.isArray(params.prompt) ? params.prompt : []) {
-    if (promptPdf([block]) === null) continue;
+    const modelNote = block?.type === 'resource' && block.resource?.text?.startsWith('Portato model note 1\n') === true;
+    if (promptPdf([block]) === null && !modelNote) continue;
     persistLine(session, 'session/update', {
       sessionId: session.id,
       update: {

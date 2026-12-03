@@ -328,6 +328,9 @@ export interface PromptMeta {
   mode: 'plan' | 'agent';
 }
 
+/** The label of the model note's resource uri. */
+export const MODEL_NOTE_NAME = 'model-switch';
+
 function resource(name: string, text: string): Record<string, unknown> {
   return { type: 'resource', resource: { uri: attachmentUri(name), mimeType: 'text/plain', text } };
 }
@@ -335,7 +338,7 @@ function resource(name: string, text: string): Record<string, unknown> {
 /**
  * One text block, then one `resource` block per text file, one `resource` note per folder, one per PDF, one `image`
  * block per picture, then one `image` block per page of the PDFs the message carries, PDF by PDF: each PDF note names
- * its pages' places among the image blocks, or the id the PDF tool reads its pages by. A folder note carries the
+ * its pages' places among the image blocks, or the id the PDF tool reads its pages by. Last, the model note, if any. A folder note carries the
  * folder's path in its text, never in its uri, and adds no image block. No block carries `_meta` (a `bash_command`
  * there would run a shell) and no image carries `uri` (a file:// uri is read as a disk path). `meta` goes on the
  * request only.
@@ -345,6 +348,7 @@ export function promptParams(
   text: string,
   attachments: readonly AttachmentInput[] = [],
   meta?: PromptMeta,
+  modelNote?: string,
 ): Record<string, unknown> {
   const prompt: Array<Record<string, unknown>> = [{ type: 'text', text }];
   for (const item of attachments) if (item.kind === 'file') prompt.push(resource(item.name, item.text));
@@ -361,5 +365,6 @@ export function promptParams(
     if (item.kind !== 'pdf' || isToolPdf(item)) continue;
     for (const page of item.images) prompt.push({ type: 'image', data: page, mimeType: 'image/jpeg' });
   }
+  if (modelNote !== undefined) prompt.push(resource(MODEL_NOTE_NAME, modelNote));
   return meta === undefined ? { sessionId, prompt } : { sessionId, prompt, _meta: { mode: meta.mode } };
 }
