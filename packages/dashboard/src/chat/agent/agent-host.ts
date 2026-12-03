@@ -331,6 +331,13 @@ export const RECAP_WAIT_MS = 120_000;
  * miss ends that one `load-slow`, the agent and its background work live on, and the late load lands as a load does.
  */
 export const LOAD_SOFT_MS = ACP_TIMEOUTS['session/load'];
+/**
+ * The soft deadline of a turn's `session/set_model`: a switch to another model family compacts the conversation first,
+ * a model call. A miss leaves the agent alive.
+ */
+export const MODEL_SWITCH_MS = 600_000;
+/** A soft call's deadline passed. */
+const MISSED = Symbol('missed');
 
 /** The agent's name of each rewind mode. */
 const REWIND_MODES: Readonly<Record<RewindMode, string>> = {
@@ -508,6 +515,8 @@ export interface HostTimings {
   recapMs: number;
   /** {@link LOAD_SOFT_MS}. */
   loadSoftMs: number;
+  /** {@link MODEL_SWITCH_MS}. */
+  modelSwitchMs: number;
 }
 
 const DEFAULT_TIMINGS: HostTimings = {
@@ -537,6 +546,7 @@ const DEFAULT_TIMINGS: HostTimings = {
   recapAckMs: RECAP_ACK_MS,
   recapMs: RECAP_WAIT_MS,
   loadSoftMs: LOAD_SOFT_MS,
+  modelSwitchMs: MODEL_SWITCH_MS,
 };
 
 export interface TurnResult {
@@ -928,6 +938,11 @@ interface HostSession {
   effort: string | null;
   /** What the model was told of its model ({@link PromptModels}); null: read from the disk before the next prompt. */
   models: PromptModels | null;
+  /**
+   * The model a sent note named. The agent stores a prompt only once it goes to the model (a blocked prompt or a
+   * built-in stores none), so the disk says before the next prompt whether the model read it.
+   */
+  noted: string | null;
 }
 
 /** The wait for one recap: its start, the watchdog, and the end its `done` resolves with. */
@@ -2894,6 +2909,7 @@ export class AgentHost {
       efforts: null,
       effort: null,
       models: null,
+      noted: null,
     };
     this.sessions.set(id, session);
     return session;
@@ -3125,7 +3141,15 @@ export class AgentHost {
     session.efforts = reply.efforts;
     session.effort = reply.effort;
     if (reply.currentModelId !== load.modelId) {
-      reply = { ...reply, currentModelId: await this.switchLoaded(running, session, load.modelId, soft) };
+      const switched = await this.switchModel(running, session, load.modelId).catch((error: unknown) => {
+        this.drop(session.id);
+        throw error;
+      });
+      if (switched === 'slow') {
+        this.drop(session.id);
+        throw new AgentHostError('agent-slow');
+      }
+      reply = { ...reply, currentModelId: switched === 'ok' ? load.modelId : null };
     }
     const guard = await this.guard(running, session, { ...reply, sessionId: session.id }, load.modelId, false, soft);
     if (guard.ok && this.mode === 'work') {
@@ -3137,31 +3161,47 @@ export class AgentHost {
   }
 
   /**
-   * The agent restores a session's stored model on `session/load`: a model picked while the session was cold is set
-   * here. The model the agent then holds, else null (the guard refuses the session as `model-unavailable`).
+   * `session/set_model`, then `_x.ai/session/info` to confirm it, both soft: a switch to another model family compacts
+   * the conversation before it answers, and a missed hard deadline would stop the agent with every session in it.
+   * `slow`: the agent did not confirm the model in {@link HostTimings.modelSwitchMs}; `refused`: it answered with
+   * another model or an error.
    */
-  private async switchLoaded(
+  private async switchModel(
     running: Running,
     session: HostSession,
     modelId: string,
-    soft: boolean,
-  ): Promise<string | null> {
-    const call = (method: string, params: unknown, ms: number): Promise<unknown> =>
-      soft && !session.loadHard
-        ? this.softLoadCall(running, method, params, ms)
-        : this.call(running, method, params, ms);
+  ): Promise<'ok' | 'refused' | 'slow'> {
+    const soft = async (method: string, params: unknown, ms: number): Promise<unknown> => {
+      try {
+        return await running.process.client.requestSoft(method, params, ms);
+      } catch (error) {
+        if (!(error instanceof AcpSoftTimeoutError)) return this.replyOf(running, Promise.reject(error));
+        error.late.catch(() => {});
+        return MISSED;
+      }
+    };
     session.efforts = null;
     session.effort = null;
+    let late: boolean;
+    let info: unknown;
     try {
-      const params = { sessionId: session.id, modelId };
-      await call('session/set_model', params, ACP_TIMEOUTS['session/set_model']);
-      const info = await call('_x.ai/session/info', { sessionId: session.id }, ACP_TIMEOUTS['_x.ai/session/info']);
-      return readSessionInfo(info)?.model ?? null;
+      late =
+        (await soft('session/set_model', { sessionId: session.id, modelId }, this.timings.modelSwitchMs)) === MISSED;
     } catch (error) {
-      if (error instanceof AcpRpcError) return null;
-      this.drop(session.id);
+      if (error instanceof AcpRpcError) return 'refused';
       throw error;
     }
+    try {
+      info = await soft('_x.ai/session/info', { sessionId: session.id }, this.timings.contextInfoMs);
+    } catch (error) {
+      if (error instanceof AcpRpcError) return late ? 'slow' : 'refused';
+      throw error;
+    }
+    if (info !== MISSED && readSessionInfo(info)?.model === modelId) {
+      session.modelId = modelId;
+      return 'ok';
+    }
+    return late || info === MISSED ? 'slow' : 'refused';
   }
 
   private loadOnce(running: Running, session: HostSession, load: LoadInput, soft: boolean): Promise<GuardResult> {
@@ -3260,9 +3300,16 @@ export class AgentHost {
             return unsent({ outcome: 'refused', failure: 'slash-text' });
           }
           const running = loaded.running;
+          if (session.modelId !== load.modelId) {
+            // A load another caller started (a recap) set its own model: the turn's pick is set here.
+            const switched = await this.switchModel(running, session, load.modelId);
+            if (turn.recorded !== null) return unsent({ outcome: causeOutcome(turn.recorded) });
+            if (switched === 'slow') return unsent({ failure: 'agent-slow' });
+            if (switched === 'refused') return unsent({ outcome: 'refused', failure: 'model-unavailable' });
+          }
           await this.applyEffort(running, session, load.thinking);
           if (turn.recorded !== null) return unsent({ outcome: causeOutcome(turn.recorded) });
-          session.models ??= await this.storedModels(session.id);
+          session.models = await this.toldModels(session);
           if (turn.recorded !== null) return unsent({ outcome: causeOutcome(turn.recorded) });
           const endpoint = await this.opts.readEndpoint();
           if (turn.recorded !== null) return unsent({ outcome: causeOutcome(turn.recorded) });
@@ -3326,9 +3373,7 @@ export class AgentHost {
           null,
         );
         turn.prompt = { client: running.process.client, id: sent.id };
-        if (turn.continues === 0) {
-          session.models = { start: session.models?.start ?? null, heard: session.modelId };
-        }
+        if (note !== undefined && turn.continues === 0) session.noted = session.modelId;
         if (turn.continues > 0) this.opts.listener?.onAutoContinue?.(session.id, turn.continues);
         const end = await this.promptEnd(sent.reply, turn, running, () => exited);
         if (end.outcome !== 'output-limit' || this.mode !== 'work') return this.withContinues(turn, end);
@@ -3351,13 +3396,22 @@ export class AgentHost {
     }
   }
 
-  /** {@link PromptModels} of the session's stored updates; nothing known when they cannot be read. */
-  private async storedModels(sessionId: string): Promise<PromptModels> {
+  /**
+   * What the model was told before this prompt: the host's own, else the session's stored updates (nothing known when
+   * they cannot be read). After a sent note the stored updates say whether the model read it; with none to read, it did.
+   */
+  private async toldModels(session: HostSession): Promise<PromptModels> {
+    const noted = session.noted;
+    session.noted = null;
+    if (session.models !== null && noted === null) return session.models;
+    let text = '';
     try {
-      return promptModels(await readAgentUpdates(this.opts.sessionDir?.(sessionId) ?? null));
+      text = await readAgentUpdates(this.opts.sessionDir?.(session.id) ?? null);
     } catch {
-      return { start: null, heard: null };
+      text = '';
     }
+    if (session.models !== null && noted !== null && text === '') return { start: session.models.start, heard: noted };
+    return promptModels(text);
   }
 
   /**

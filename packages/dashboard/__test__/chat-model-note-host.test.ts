@@ -16,7 +16,7 @@ import { modelSwitchNote } from '../src/chat/agent/about.js';
 import { MODEL_NOTE_NAME, promptParams } from '../src/chat/agent/profiles.js';
 import { isModelNoteText, type AttachmentInput } from '../src/chat/attachment-rule.js';
 import { CONTINUE_PROMPT } from '../src/chat/types.js';
-import { endpointModel, fakeHost, noProviders, type FakeHost, type Json } from './helpers/chat-fake.js';
+import { endpointModel, fakeHost, noProviders, until, type FakeHost, type Json } from './helpers/chat-fake.js';
 
 const MODEL = 'qwen3.5-4b';
 const NEXT = 'qwen3.5-9b';
@@ -251,4 +251,145 @@ describe('The model note on the host', () => {
       { mutate: (s) => ((s.initialize as Json).embeddedContext = false) },
     );
   });
+
+  // Mutation: send the note's turn as told when its prompt starts → the blocked prompt takes it, `two` has none → red.
+  it('a prompt a hook blocks does not take the note: the next prompt carries it', async () => {
+    await withHost(
+      'chat-basic',
+      async (fake) => {
+        const { sessionId: id } = await fake.host.createSession({ modelId: MODEL });
+        await send(fake, id, 'one', MODEL);
+        await fake.host.setModel(id, NEXT);
+        const blocked = await fake.host.startTurn(id, 'deploy now', { modelId: NEXT }).done;
+        expect(blocked.outcome).toBe('hook-stopped');
+        await send(fake, id, 'two', NEXT);
+        await send(fake, id, 'three', NEXT);
+        expect(prompts(fake).map((blocks) => notesOf(blocks).length)).toEqual([0, 1, 1, 0]);
+      },
+      {
+        mutate: (scenario) => {
+          scenario.prompts = [
+            {
+              match: 'deploy',
+              promptBlocked: { hook: 'global/policy:user_prompt_submit[0].hooks[0]', reason: 'no deploys' },
+              steps: [],
+            },
+            ...(scenario.prompts as Json[]),
+          ];
+        },
+      },
+    );
+  });
+
+  // Mutation: send the note's turn as told when its prompt starts → the built-in takes it, `fix it` has none → red.
+  it('a built-in that calls no model does not take the note', async () => {
+    await withHost(
+      'work-length',
+      async (fake) => {
+        const load = { modelId: MODEL, cwd: fake.project };
+        const { sessionId: id } = await fake.host.createSession(load);
+        await fake.host.setModel(id, NEXT);
+        const runs = await fake.host.startTurn(id, '/workflow runs', { ...load, modelId: NEXT }).done;
+        expect(runs.outcome).toBe('completed');
+        expect(fake.records().filter((r) => r.kind === 'host-turn')).toHaveLength(1);
+        for (const text of ['fix it', 'and this']) {
+          expect((await fake.host.startTurn(id, text, { ...load, modelId: NEXT }).done).outcome).toBe('completed');
+        }
+        expect(prompts(fake).map((blocks) => notesOf(blocks).length)).toEqual([1, 1, 0]);
+      },
+      {
+        mode: 'work',
+        providers: noProviders(),
+        mutate: (scenario) => {
+          scenario.prompts = [{ match: '', steps: [{ text: 'Done.' }, { end: { stopReason: 'end_turn' } }] }];
+          scenario.hostTurnText = { workflow: 'No runs.' };
+        },
+      },
+    );
+  });
+});
+
+describe('A model switch the agent answers late', () => {
+  const lateSwitch =
+    (ms: number) =>
+    (scenario: Json): void => {
+      (scenario.session as Json).setModelLateMs = ms;
+      scenario.prompts = [
+        { match: 'long', steps: [{ sleepMs: 12_000 }, { text: 'Done.' }, { end: { stopReason: 'end_turn' } }] },
+        ...(scenario.prompts as Json[]),
+      ];
+    };
+  const starts = (fake: FakeHost): number => fake.records().filter((r) => r.kind === 'start').length;
+
+  // Mutation: send the cold turn's set_model with the 10 s hard deadline → the agent is stopped at 10 s and the other
+  // conversation's turn ends with it → red.
+  it('a switch past the 10 s hard deadline stops no agent; another conversation’s turn runs on', async () => {
+    await withHost(
+      'chat-basic',
+      async (fake) => {
+        const { sessionId: id } = await fake.host.createSession({ modelId: MODEL });
+        await send(fake, id, 'one', MODEL);
+        const { sessionId: other } = await fake.host.createSession({ modelId: MODEL });
+        await send(fake, other, 'one', MODEL);
+        await fake.host.restart();
+        const long = fake.host.startTurn(other, 'long', { modelId: MODEL }).done;
+        await send(fake, id, 'two', NEXT);
+        const before = starts(fake);
+        expect((await long).outcome).toBe('completed');
+        expect(starts(fake)).toBe(before);
+        expect(fake.host.sessionModel(id)).toBe(NEXT);
+        expect(prompts(fake).at(-1)!.at(-1)).toEqual(nextNote(fake));
+      },
+      { mutate: lateSwitch(11_000) },
+    );
+  }, 40_000);
+
+  // Mutation: go on after a missed set_model without the info check → the turn runs and completes → red.
+  it('a switch the agent does not confirm in time fails that turn only, as agent-slow; the agent stays', async () => {
+    await withHost(
+      'chat-basic',
+      async (fake) => {
+        const { sessionId: id } = await fake.host.createSession({ modelId: MODEL });
+        await send(fake, id, 'one', MODEL);
+        await fake.host.restart();
+        const missed = await fake.host.startTurn(id, 'two', { modelId: NEXT }).done;
+        expect(missed).toMatchObject({ unsent: true, failure: { code: 'agent-slow' } });
+        const before = starts(fake);
+        await new Promise((resolve) => setTimeout(resolve, 1_500));
+        await send(fake, id, 'three', NEXT);
+        expect(starts(fake)).toBe(before);
+        expect(fake.host.sessionModel(id)).toBe(NEXT);
+      },
+      { mutate: lateSwitch(1_000), timings: { modelSwitchMs: 200 } },
+    );
+  }, 20_000);
+
+  // Mutation: drop the turn's check after a shared load → the prompt goes out on the recap's model → red.
+  it('a turn that joins a recap’s cold load runs on the turn’s model, not the recap’s', async () => {
+    await withHost(
+      'chat-basic',
+      async (fake) => {
+        const { sessionId: id } = await fake.host.createSession({ modelId: MODEL });
+        await send(fake, id, 'slow once', MODEL);
+        await fake.host.restart();
+        const loads = fake.sent().filter((m) => m.method === 'session/load').length;
+        void fake.host.recap(id, { modelId: NEXT }).done;
+        await until(() => fake.sent().filter((m) => m.method === 'session/load').length > loads);
+        const turn = fake.host.startTurn(id, 'two', { modelId: MODEL });
+        expect((await turn.done).outcome).toBe('completed');
+        const switches = fake.sent().filter((m) => m.method === 'session/set_model');
+        expect(switches.map((m) => (m.params as Json).modelId)).toEqual([NEXT, MODEL]);
+        expect(fake.host.sessionModel(id)).toBe(MODEL);
+        expect(promptModels(readFileSync(join(chatDir(fake, id), 'updates.jsonl'), 'utf8')).heard).toBe(MODEL);
+      },
+      {
+        mutate: (scenario) => {
+          scenario.prompts = [
+            { match: 'slow once', steps: [{ slowLoad: 800 }, { text: 'ok' }, { end: { stopReason: 'end_turn' } }] },
+            ...(scenario.prompts as Json[]),
+          ];
+        },
+      },
+    );
+  }, 20_000);
 });

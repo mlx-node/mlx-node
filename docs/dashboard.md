@@ -2889,9 +2889,12 @@ The page is `ui/src/pages/chat.tsx` plus `ui/src/pages/chat/`.
 - **Model note** (Chat and Work). A typed prompt carries the current model's id, format, weights path and context window
   as its last block (a `Portato model note 1` resource) when that model is not the one the model was last told of: the
   About block's model, the last typed prompt's model, or after a finished compaction the About block's again; not known
-  counts as another model. Never on a `continue`. The host reads that from `updates.jsonl` after an app restart or a
-  rewind; the thread, Sessions and the export show no chip for it. A model picked while the session was cold is set
-  with `session/set_model` after its `session/load`, since the agent restores the stored model there.
+  counts as another model. Never on a `continue`. A note counts as read only once the agent stored its prompt (a prompt
+  a hook blocks and a built-in store none): the host reads that, and the told model after an app restart or a rewind,
+  from `updates.jsonl`. The thread, Sessions and the export show no chip for it. A model picked while the session was
+  cold is set with `session/set_model` after its `session/load` (the agent restores the stored model there), and again
+  before a turn's prompt when a load another caller started set another model. Both wait softly (10 min: a switch to
+  another family compacts first); a miss fails that turn as `agent-slow` and the agent lives on.
 - **Thinking** (the Thinking effort column of `ui/src/components/arc-x/model-picker/model-picker.tsx`, Chat and
   Work). The model menu's last column: the levels of the quantization in view, one row each ("Off · Low · Medium ·
   High" for the Qwen line, two rows for a model with two), with a check on the level a pick of that quantization keeps

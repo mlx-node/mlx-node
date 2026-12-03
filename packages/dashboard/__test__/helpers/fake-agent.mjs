@@ -1102,6 +1102,8 @@ async function handle(message) {
       ) {
         return replyError(id, -32602, 'Invalid params', { message: 'unknown model id' });
       }
+      // `setModelLateMs`: the switch answers this late, as a family switch that compacts first (`model_switch.rs`).
+      if (typeof sess.setModelLateMs === 'number') await sleep(sess.setModelLateMs);
       session.model = params.modelId;
       // `SwitchEffort::Preserve`: the level stays when the new model lists it, else the model's default.
       const kept = effortOptions(models.find((m) => m.modelId === session.model));
