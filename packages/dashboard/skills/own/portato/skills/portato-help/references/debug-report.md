@@ -4,11 +4,11 @@ Read this for: send logs, debug info or a crash report; collect facts for an iss
 
 ## First: Export for debug
 
-Tell the user, in these words: "Type /export-for-debug in the conversation that failed (or use Export for debug… in the ⋯ menu of the session on the Sessions page). I can help you check it for private data."
+Tell the user, in these words: "Type /export-for-debug in the conversation that failed (or use Export for debug… in the ⋯ menu of the session on the Sessions page). Read the zip before you share it."
 
 You cannot open it yourself: only the user can, by typing the command or from the Sessions page. The app builds the zip itself. It holds the conversation, the turn metrics, the engine trace of its turns, the agent's files, the command output, the subagents and the setup, as the user picks. Pictures are left out unless the user picks them. Before it saves, the app finds the keys and tokens it holds (always taken out), token-shaped values, emails, the home folder, the user and computer names and private paths, and the user keeps or takes out each one. The zip is saved in Downloads as `portato-debug-….zip`. The user reads it, then attaches it to the issue.
 
-If the user asks you to check it, the sheet's Ask the agent to check sends you one fixed message. Answer it exactly in the line form it asks for.
+The sheet's Ask the model to check sends the text, with keys and paths already taken out, to a model loaded on this Mac. Nothing is added to this conversation, and you do not see it. If the user wants a second look, tell them to use that button.
 
 Prefer the export over anything below.
 

@@ -31,7 +31,12 @@ import type { EngineAction, IngestSummary, MainApiContext } from './api/context.
 import { dispatchMain, isApiPath, routePatternFor, splitSegments } from './api/dispatch.js';
 import { failure, toFailure, type ApiResponse } from './api/errors.js';
 import type { ContextCallsResponse } from './api/handlers/context-calls.js';
-import { EXPORT_SAVE_ROUTE, EXPORT_SCAN_ROUTE, readExportSaveBody } from './api/handlers/export.js';
+import {
+  EXPORT_CHECK_TEXT_ROUTE,
+  EXPORT_SAVE_ROUTE,
+  EXPORT_SCAN_ROUTE,
+  readExportSaveBody,
+} from './api/handlers/export.js';
 import { probeHostGpu } from './api/handlers/host.js';
 import { answerPromptPictures, PROMPT_PICTURES_ROUTE } from './api/handlers/sessions.js';
 import { AppUpdateFeed, readAppUpdateState, type AppUpdateAction } from './app-update.js';
@@ -39,6 +44,7 @@ import { launchFromProbe, type HostTimings } from './chat/agent/agent-host.js';
 import type { EndpointReader } from './chat/agent/endpoint.js';
 import { needsLoginPath, resolveLoginPath, withLoginPath } from './chat/agent/login-path.js';
 import type { AllowedRoot } from './chat/agent/roots.js';
+import { createMessage } from './chat/agent/select-model.js';
 import { chatPaths, defaultChatRoot } from './chat/paths.js';
 import { KeyringSecretStore, type SecretStore } from './chat/providers/secrets.js';
 import { ProvidersService } from './chat/providers/service.js';
@@ -52,7 +58,8 @@ import type { GitDeps } from './chat/work-git.js';
 import { CodingAgentsService } from './coding-agents.js';
 import type { CodingAgentsOptions } from './coding-agents.js';
 import { DownloadManager, type DownloadEvent } from './download.js';
-import { exportHostInput } from './export/host.js';
+import { exportHostInput, exportKeys } from './export/host.js';
+import { checkModel, ModelChecks } from './export/model-check.js';
 import { hostNames, type ScrubSystem } from './export/scrub.js';
 import { GithubService, type GithubDeps } from './github/service.js';
 import { createLiveWatcher, type LiveEvent } from './live.js';
@@ -504,13 +511,34 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
     appUpdateControl: opts.appUpdateControl,
     revealControl: opts.revealControl,
   };
+  const keySources = {
+    needles: () => chat.exportNeedles(),
+    githubToken: () => github.heldToken(),
+    env: workBase,
+    home: workHome,
+  };
+  const exportNames = { ...hostNames(workHome), ...opts.exportNames };
+  const checkEngine = () => chat.checkEngine().catch(() => null);
+  const exportChecks = new ModelChecks({
+    engine: checkEngine,
+    text: async (id, snapshot) => {
+      const response = await worker.call({
+        method: 'POST',
+        path: `/api/sessions/${encodeURIComponent(id)}/export/check-text`,
+        body: { snapshot },
+        route: EXPORT_CHECK_TEXT_ROUTE,
+      });
+      if (!response.ok) return 'expired';
+      return response.body as { text: string; model: string | null };
+    },
+    send: (target, payload, options) => createMessage(target, payload, options),
+  });
+  context.exportChecks = exportChecks;
   const exportHost = () =>
     exportHostInput({
-      needles: () => chat.redactionNeedles(),
-      githubToken: () => github.heldToken(),
-      env: workBase,
-      home: workHome,
-      names: { ...hostNames(workHome), ...opts.exportNames },
+      ...keySources,
+      live: () => live.readNow(),
+      names: exportNames,
       version: appVersion,
       chatState: async () => {
         const state = await chat.state();
@@ -531,6 +559,7 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
     draining ??= (async () => {
       clearInterval(ingestTimer);
       hostGpuAbort.abort();
+      exportChecks.close();
       live.close();
       // Abort and drain in-flight downloads BEFORE anything else so a shutdown
       // (SIGINT/SIGTERM → `process.exit`) can't kill the process mid-write and
@@ -604,20 +633,28 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
           } catch {
             return failure('E_BAD_REQUEST', 'This request takes no body.');
           }
-          const id = decodeURIComponent(splitSegments(url.pathname)[2]!);
           const host = await exportHost();
           const response = await worker.call(
             { method: c.method, path: c.path, body: { host }, route: route.pattern },
             signal,
           );
           if (!response.ok) return response;
-          return { ...response, body: { ...(response.body as object), agent: chat.agentHolds(id) } };
+          const model = (response.body as { model: string | null }).model;
+          const check = { model: checkModel(await checkEngine(), model) };
+          return { ...response, body: { ...(response.body as object), check } };
         }
+        // Only the model check reads a scan's text; a page never does.
+        if (route?.pattern === EXPORT_CHECK_TEXT_ROUTE) return failure('E_NOT_FOUND', 'No such route.');
         if (route?.pattern === EXPORT_SAVE_ROUTE) {
           if (c.bodyError !== undefined) return failure('E_BAD_REQUEST', c.bodyError);
           const body = readExportSaveBody(c.body);
           if (typeof body === 'string') return failure('E_BAD_REQUEST', body);
-          const response = await worker.call({ method: c.method, path: c.path, body, route: route.pattern }, signal);
+          // Read again: a key the scan could not read is taken out of the zip too.
+          const keys = await exportKeys(keySources);
+          const response = await worker.call(
+            { method: c.method, path: c.path, body: { choice: body, keys }, route: route.pattern },
+            signal,
+          );
           if (!response.ok) return response;
           return { ...response, body: { ...(response.body as object), canReveal: opts.revealControl !== undefined } };
         }

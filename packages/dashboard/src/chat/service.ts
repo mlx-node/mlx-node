@@ -725,14 +725,6 @@ export class ChatService {
   }
 
   /** Whether a running agent process holds conversation `id`, and whether a turn of it runs now. Synchronous. */
-  agentHolds(id: string): { live: boolean; busy: boolean } {
-    let busy = false;
-    for (const mode of ['chat', 'work'] as const) {
-      for (const a of this.hosts[mode].active()) if (a.sessionId === id && a.busy) busy = true;
-    }
-    return { live: this.hosts.chat.isHot(id) || this.hosts.work.isHot(id), busy };
-  }
-
   /** {@link busyConversations} less the turns already stopping for another cause (a Stop, a cap): a close keeps it. */
   closingConversations(): string[] {
     const out = new Set<string>();
@@ -757,6 +749,52 @@ export class ChatService {
       if (timer !== null) clearTimeout(timer);
     }
     return needleList(this.needles());
+  }
+
+  /**
+   * The app's keys and tokens for Export for debug, and whether every store answered in time: when one did not, or
+   * failed, a key may be missing from the list and the sheet says so.
+   */
+  async exportNeedles(): Promise<{ needles: string[]; complete: boolean }> {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const budget = new Promise<'late'>((resolve) => {
+      timer = setTimeout(() => resolve('late'), this.opts.needlesWaitMs ?? NEEDLES_WAIT_MS);
+    });
+    const read = Promise.all([
+      this.opts.readEndpoint(),
+      this.providers.settled().then(() => this.providers.refreshKeys()),
+    ]).then(
+      ([endpoint]) => {
+        if (endpoint !== null) this.inferenceToken = endpoint.token;
+        return 'read' as const;
+      },
+      () => 'failed' as const,
+    );
+    let how: 'read' | 'failed' | 'late';
+    try {
+      how = await Promise.race([read, budget]);
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+    }
+    return { needles: needleList(this.needles()), complete: how === 'read' && this.providers.keysKnown() };
+  }
+
+  /** The engine and the chat models it holds now, with their windows: what Export for debug's model check uses. */
+  async checkEngine(): Promise<{
+    url: string;
+    token: string;
+    resident: string[];
+    windows: Map<string, number | null>;
+  } | null> {
+    const endpoint = await this.endpoint();
+    if (endpoint === null) return null;
+    const state = await this.state();
+    return {
+      url: endpoint.url,
+      token: endpoint.token,
+      resident: state.resident.map((r) => r.modelId),
+      windows: new Map(state.models.map((m) => [m.id, m.contextTokens])),
+    };
   }
 
   /** A picture of a message conversation `id` sent in this app run, by its entry's `picturesRef` and its `block`. */

@@ -1,23 +1,45 @@
 /**
- * "Ask the agent to check": the one fixed review turn the sheet sends to the conversation, and the parser of the
- * answer's lines (`- <message number> | <kind> | <exact text>`) into extra review rows. Read by the page. No regular
- * expressions.
+ * "Ask the model to check": the fixed instructions sent with the conversation's text, the text cut into parts that fit
+ * the model's context window, and the reader of the answer's lines (`- <message number> | <kind> | <exact text>`). No
+ * regular expressions.
  */
 
 import type { AgentKind } from './detect.js';
 import { EXTRA_MAX, EXTRA_TEXT_MAX } from './types.js';
 
-export const AGENT_CHECK_PROMPT = [
-  'I want to share this conversation in a bug report. Please check it for private data first. Do not run any tools.',
+export const CHECK_SYSTEM = [
+  'You check a conversation for private data before a user shares it in a public bug report.',
+  'Keys, tokens, passwords, emails, file paths and links are already replaced by placeholders such as [token_1] or ~. Skip them.',
   'List only what a person has to judge: names of people or customers, internal code names, private host names, and proprietary code.',
-  'Skip keys, tokens, passwords, emails, file paths and links. The app finds those itself.',
-  'Number my messages from 1 in the order I sent them.',
+  'The user messages are headed "## Message <number>".',
   'Write one line per item and nothing else, in exactly this form:',
   '- <message number> | <kind> | <exact text>',
   'The kind is one of: name, codename, hostname, code.',
   'Copy the exact text as it appears in the conversation, on one line, at most 200 characters.',
   'If you find nothing, write exactly: - none',
 ].join('\n');
+
+/** The user turn of one part: the part of the conversation, fenced. */
+export function checkPrompt(part: string, index: number, count: number): string {
+  const which = count > 1 ? ` (part ${index + 1} of ${count})` : '';
+  return `Check this conversation${which}.\n\n<conversation>\n${part}\n</conversation>`;
+}
+
+/** The text in parts of at most `max` characters, cut at line ends where it can be; at most `parts` of them. */
+export function checkParts(text: string, max: number, parts: number): { parts: string[]; checked: number } {
+  const out: string[] = [];
+  let at = 0;
+  while (at < text.length && out.length < parts) {
+    let end = Math.min(text.length, at + max);
+    if (end < text.length) {
+      const newline = text.lastIndexOf('\n', end);
+      if (newline > at + max / 2) end = newline + 1;
+    }
+    out.push(text.slice(at, end));
+    at = end;
+  }
+  return { parts: out, checked: text.length === 0 ? 1 : at / text.length };
+}
 
 export interface AgentCheckRow {
   message: number | null;
@@ -57,7 +79,7 @@ function unwrap(text: string): string {
   return text;
 }
 
-/** The rows of the agent's answer: each `- n | kind | text` line, once per text; any other line is skipped. */
+/** The rows of an answer: each `- n | kind | text` line, once per text; any other line is skipped. */
 export function parseAgentCheck(answer: string): AgentCheckRow[] {
   const rows: AgentCheckRow[] = [];
   const seen = new Set<string>();
@@ -75,4 +97,15 @@ export function parseAgentCheck(answer: string): AgentCheckRow[] {
     if (rows.length >= EXTRA_MAX) break;
   }
   return rows;
+}
+
+/** The answer in the asked form: its rows, or null when it has neither a row nor the `- none` line. */
+export function readCheckAnswer(answer: string): AgentCheckRow[] | null {
+  const rows = parseAgentCheck(answer);
+  if (rows.length > 0) return rows;
+  for (const raw of answer.split('\n')) {
+    const line = raw.trim().toLowerCase();
+    if (line === '- none' || line === '* none' || line === 'none' || line === '- none.') return [];
+  }
+  return null;
 }

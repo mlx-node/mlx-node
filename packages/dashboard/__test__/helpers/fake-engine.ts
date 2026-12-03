@@ -142,7 +142,13 @@ export interface HarnessEngineOptions {
   onState?: (state: HarnessEngineState) => void;
   /** Every unload answers 409, as an engine with a running answer does. */
   unloadBusy?: boolean;
+  /** Export for debug's model check: `fail-first` answers the first check 500, then as usual. */
+  check?: 'fail-first';
 }
+
+/** How long the harness takes to answer a model check. */
+export const HARNESS_CHECK_MS = 3_000;
+const MESSAGES_PATH = '/v1/messages';
 
 /**
  * The dev harness's engine: a select of the model in memory answers at once; any other model "loads" for `loadMs`
@@ -153,6 +159,7 @@ export function startHarnessEngine(options: HarnessEngineOptions = {}): Promise<
   const loadMs = options.loadMs ?? HARNESS_LOAD_MS;
   const state: HarnessEngineState = { loading: null, resident: null };
   let queue: Promise<void> = Promise.resolve();
+  let checks = 0;
   const report = (): void => options.onState?.({ loading: state.loading, resident: state.resident });
   return startFakeEngine((request) => {
     if (request.method === 'POST' && request.path === SELECT_PATH) {
@@ -175,6 +182,18 @@ export function startHarnessEngine(options: HarnessEngineOptions = {}): Promise<
         report();
       });
       return { until: queue, json: { input_tokens: 1 } };
+    }
+    if (request.method === 'POST' && request.path === MESSAGES_PATH) {
+      checks += 1;
+      const until = new Promise((resolve) => setTimeout(resolve, HARNESS_CHECK_MS));
+      if (options.check === 'fail-first' && checks === 1) return { until, status: 500, json: {} };
+      return {
+        until,
+        json: {
+          content: [{ type: 'text', text: '- 1 | codename | Fix the cache\n- 0 | hostname | build-7.corp.internal' }],
+          stop_reason: 'end_turn',
+        },
+      };
     }
     if (request.method === 'POST' && request.path === UNLOAD_PATH) {
       if (options.unloadBusy === true || state.loading !== null) return { status: 409, json: {} };

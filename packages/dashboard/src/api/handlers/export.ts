@@ -1,7 +1,8 @@
 /**
- * Export for debug. The two session routes run on the database worker, which reads the session files and writes the
- * zip with synchronous fs; the transport thread puts in what only it holds (the app's secrets, this computer's names,
- * the setup) before the call goes there (`runtime.ts`). Show in Finder is a message to MAIN.
+ * Export for debug. The session routes run on the database worker, which reads the session files and writes the zip
+ * with synchronous fs; the transport thread puts in what only it holds (the app's secrets, this computer's names, the
+ * setup) before the call goes there (`runtime.ts`). The model check runs on the transport thread (`model-check.ts`);
+ * it reads its text from the worker through a route a page never reaches. Show in Finder is a message to MAIN.
  */
 
 import { isAbsolute } from 'node:path';
@@ -11,11 +12,14 @@ import { workIds } from '../../chat/index-file.js';
 import { SnapshotTooLargeError } from '../../export/collect.js';
 import { AGENT_KINDS } from '../../export/detect.js';
 import {
+  checkText,
   personalScan,
   saveExport,
   scanSnapshot,
   takeSnapshot,
+  type EngineFacts,
   type ExportHostInput,
+  type ExportKeys,
   type SetupFacts,
 } from '../../export/export.js';
 import {
@@ -27,6 +31,10 @@ import {
   FINDINGS_SHOWN_MAX,
   isExportGroup,
   NO_REVEAL,
+  CHECK_NO_MODEL,
+  type ExportCheckRun,
+  type ExportCheckStarted,
+  type ExportCheckState,
   type ExportExtra,
   type ExportSaveBody,
   type ExportScanResponse,
@@ -39,6 +47,10 @@ import { ApiError } from '../errors.js';
 /** The patterns `routePatternFor` gives the two session routes. */
 export const EXPORT_SCAN_ROUTE = 'POST /api/sessions/:id/export/scan';
 export const EXPORT_SAVE_ROUTE = 'POST /api/sessions/:id/export';
+/** The model check's text, for the transport thread only: `runtime.ts` refuses it from a page. */
+export const EXPORT_CHECK_TEXT_ROUTE = 'POST /api/sessions/:id/export/check-text';
+export const EXPORT_CHECK_ROUTE = 'POST /api/sessions/:id/export/check';
+export const MODEL_NAME_MAX = 256;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -82,10 +94,19 @@ function readExtra(value: unknown): ExportExtra | null {
   return { text, kind: kind as ExportExtra['kind'] };
 }
 
-/** `{snapshot, contents, keep, extra}` exactly, or the sentence a 400 says. */
+function readCheckRun(value: unknown): ExportCheckRun | null | 'bad' {
+  if (value === null) return null;
+  if (!isRecord(value) || !exactKeys(value, ['model', 'share'])) return 'bad';
+  const { model, share } = value;
+  if (typeof model !== 'string' || model.length === 0 || model.length > MODEL_NAME_MAX) return 'bad';
+  if (typeof share !== 'number' || !Number.isFinite(share) || share < 0 || share > 1) return 'bad';
+  return { model, share };
+}
+
+/** `{snapshot, contents, keep, extra, check}` exactly, or the sentence a 400 says. */
 export function readExportSaveBody(body: unknown): ExportSaveBody | string {
-  const shape = 'Expected {"snapshot", "contents", "keep", "extra"}.';
-  if (!isRecord(body) || !exactKeys(body, ['snapshot', 'contents', 'keep', 'extra'])) return shape;
+  const shape = 'Expected {"snapshot", "contents", "keep", "extra", "check"}.';
+  if (!isRecord(body) || !exactKeys(body, ['snapshot', 'contents', 'keep', 'extra', 'check'])) return shape;
   if (typeof body.snapshot !== 'string' || !isSnapshotId(body.snapshot)) return 'snapshot must be a scan id.';
   const contents = stringList(body.contents, EXPORT_GROUPS.length, isExportGroup);
   if (contents === null || contents.length === 0 || new Set(contents).size !== contents.length) {
@@ -100,7 +121,15 @@ export function readExportSaveBody(body: unknown): ExportSaveBody | string {
     if (row === null) return 'extra rows must be {"text", "kind"}.';
     extra.push(row);
   }
-  return { snapshot: body.snapshot, contents: contents as ExportSaveBody['contents'], keep, extra };
+  const check = readCheckRun(body.check);
+  if (check === 'bad') return 'check must be null or {"model", "share"}.';
+  return { snapshot: body.snapshot, contents: contents as ExportSaveBody['contents'], keep, extra, check };
+}
+
+/** `{snapshot}` exactly: the scan a model check reads. */
+export function readSnapshotBody(body: unknown): string | null {
+  if (!isRecord(body) || !exactKeys(body, ['snapshot'])) return null;
+  return typeof body.snapshot === 'string' && isSnapshotId(body.snapshot) ? body.snapshot : null;
 }
 
 function sessionIdParam(id: string): string {
@@ -127,11 +156,30 @@ function readSetup(value: unknown): SetupFacts | null {
   return value as unknown as SetupFacts;
 }
 
+function readKeys(value: unknown): ExportKeys | null {
+  if (!isRecord(value) || !exactKeys(value, ['needles', 'complete'])) return null;
+  const { needles, complete } = value;
+  if (!Array.isArray(needles) || !needles.every((n) => typeof n === 'string') || typeof complete !== 'boolean') {
+    return null;
+  }
+  return { needles: needles as string[], complete };
+}
+
+function readEngine(value: unknown): EngineFacts | null | 'bad' {
+  if (value === null) return null;
+  if (!isRecord(value) || typeof value.status !== 'string') return 'bad';
+  if (value.supervisor !== null && !isRecord(value.supervisor)) return 'bad';
+  return value as unknown as EngineFacts;
+}
+
 /** The transport thread's part of a scan call; a page never sends one (`runtime.ts` replaces the body). */
 function readHostInput(body: unknown): ExportHostInput | null {
   if (!isRecord(body) || !exactKeys(body, ['host']) || !isRecord(body.host)) return null;
-  const { needles, names, setup } = body.host;
+  const { needles, keysComplete, names, setup } = body.host;
   if (!Array.isArray(needles) || !needles.every((n) => typeof n === 'string')) return null;
+  if (typeof keysComplete !== 'boolean') return null;
+  const engine = readEngine(body.host.engine);
+  if (engine === 'bad') return null;
   if (!isRecord(names) || typeof names.home !== 'string' || !stringOrNull(names.user) || !stringOrNull(names.host)) {
     return null;
   }
@@ -139,13 +187,18 @@ function readHostInput(body: unknown): ExportHostInput | null {
   if (facts === null) return null;
   return {
     needles: needles as string[],
+    keysComplete,
     names: { home: names.home, user: names.user as string | null, host: names.host as string | null },
     setup: facts,
+    engine,
   };
 }
 
-/** `POST /api/sessions/:id/export/scan`: the snapshot and its findings. The agent's state is added by the host. */
-export function handleExportScan(ctx: WorkerApiContext, req: ApiRequest): Omit<ExportScanResponse, 'agent'> {
+/** `POST /api/sessions/:id/export/scan`: the snapshot and its findings. The check's model is added by the host. */
+export async function handleExportScan(
+  ctx: WorkerApiContext,
+  req: ApiRequest,
+): Promise<Omit<ExportScanResponse, 'check'>> {
   const id = sessionIdParam(req.params.id);
   const host = readHostInput(requireBody(req));
   if (host === null) throw ApiError.badRequest('This request takes no body.');
@@ -169,16 +222,25 @@ export function handleExportScan(ctx: WorkerApiContext, req: ApiRequest): Omit<E
     throw ApiError.internal('The session could not be read.');
   }
   if (snapshot === null) throw ApiError.notFound(`Session ${id} not found`);
-  const scan = scanSnapshot(snapshot, personalScan(ctx.modelsDir));
+  const scan = await scanSnapshot(snapshot, personalScan(ctx.modelsDir));
   store.put(snapshot);
   return scan;
 }
 
 /** `POST /api/sessions/:id/export`: the zip of the snapshot with the user's choices, in the save folder. */
-export function handleExportSave(ctx: WorkerApiContext, req: ApiRequest): Omit<ExportSaveResponse, 'canReveal'> {
+export async function handleExportSave(
+  ctx: WorkerApiContext,
+  req: ApiRequest,
+): Promise<Omit<ExportSaveResponse, 'canReveal'>> {
   const id = sessionIdParam(req.params.id);
-  const body = readExportSaveBody(requireBody(req));
+  // `runtime.ts` sends the page's choice with the keys it read again.
+  const outer = requireBody(req);
+  if (!isRecord(outer) || !exactKeys(outer, ['choice', 'keys']))
+    throw ApiError.badRequest('Expected {"choice", "keys"}.');
+  const body = readExportSaveBody(outer.choice);
   if (typeof body === 'string') throw ApiError.badRequest(body);
+  const keys = readKeys(outer.keys);
+  if (keys === null) throw ApiError.badRequest('keys must be {"needles", "complete"}.');
   const store = ctx.exportSnapshots;
   if (store === undefined || ctx.exportDir === undefined) {
     throw ApiError.unavailable('Export for debug is not available.');
@@ -188,13 +250,65 @@ export function handleExportSave(ctx: WorkerApiContext, req: ApiRequest): Omit<E
     throw ApiError.conflict('This export is too old. Open it again.', EXPORT_EXPIRED);
   }
   try {
-    return saveExport(snapshot, body, ctx.exportDir, Date.now());
+    return await saveExport(snapshot, body, keys, ctx.exportDir, Date.now());
   } catch (err) {
     if (err instanceof ZipTooLargeError) {
       throw new ApiError('E_PAYLOAD_TOO_LARGE', 'The zip is over 50 MB. Leave out some contents.', EXPORT_TOO_LARGE);
     }
     throw ApiError.internal('The zip could not be saved.');
   }
+}
+
+/** `POST /api/sessions/:id/export/check-text {snapshot}`: the redacted text and model of a scan, for the model check. */
+export async function handleExportCheckText(
+  ctx: WorkerApiContext,
+  req: ApiRequest,
+): Promise<{ text: string; model: string | null }> {
+  const id = sessionIdParam(req.params.id);
+  const snapshotId = readSnapshotBody(requireBody(req));
+  if (snapshotId === null) throw ApiError.badRequest('Expected {"snapshot"}.');
+  const snapshot = ctx.exportSnapshots?.get(snapshotId) ?? null;
+  if (snapshot === null || snapshot.sessionId !== id) {
+    throw ApiError.conflict('This export is too old. Open it again.', EXPORT_EXPIRED);
+  }
+  return { text: await checkText(snapshot), model: snapshot.model };
+}
+
+function checkIdParam(value: string | undefined): string {
+  if (value === undefined || !isSnapshotId(value)) throw ApiError.badRequest('Expected a check id.');
+  return value;
+}
+
+/** `POST /api/sessions/:id/export/check {snapshot}`: starts a model check of the scan; 409 `no-model` with none loaded. */
+export async function handleExportCheckStart(
+  ctx: Pick<MainApiContext, 'exportChecks'>,
+  req: ApiRequest,
+): Promise<ExportCheckStarted> {
+  const id = sessionIdParam(req.params.id);
+  const snapshot = readSnapshotBody(requireBody(req));
+  if (snapshot === null) throw ApiError.badRequest('Expected {"snapshot"}.');
+  if (ctx.exportChecks === undefined) throw ApiError.unavailable('The model check is not available.');
+  const started = await ctx.exportChecks.start(id, snapshot);
+  if (started === 'expired') throw ApiError.conflict('This export is too old. Open it again.', EXPORT_EXPIRED);
+  if (started === null) throw ApiError.conflict('No chat model is loaded.', CHECK_NO_MODEL);
+  return started;
+}
+
+/** `GET /api/sessions/:id/export/check/:check`: how a model check stands. */
+export function handleExportCheckState(ctx: Pick<MainApiContext, 'exportChecks'>, req: ApiRequest): ExportCheckState {
+  const id = sessionIdParam(req.params.id);
+  const state = ctx.exportChecks?.get(id, checkIdParam(req.params.check)) ?? null;
+  if (state === null) throw ApiError.notFound('No such check.');
+  return state;
+}
+
+/** `DELETE /api/sessions/:id/export/check/:check`: stops a model check; its socket to the engine closes. */
+export function handleExportCheckCancel(
+  ctx: Pick<MainApiContext, 'exportChecks'>,
+  req: ApiRequest,
+): { cancelled: boolean } {
+  const id = sessionIdParam(req.params.id);
+  return { cancelled: ctx.exportChecks?.cancel(id, checkIdParam(req.params.check)) ?? false };
 }
 
 /** A saved export's path as the page sends it back: absolute, a `portato-debug-*.zip` name. */

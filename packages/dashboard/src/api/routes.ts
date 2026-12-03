@@ -72,7 +72,15 @@ import {
   handleDownloadsList,
 } from './handlers/downloads.js';
 import { handleEngineStart, handleEngineStop } from './handlers/engine.js';
-import { handleExportSave, handleExportScan, handleReveal } from './handlers/export.js';
+import {
+  handleExportCheckCancel,
+  handleExportCheckStart,
+  handleExportCheckState,
+  handleExportCheckText,
+  handleExportSave,
+  handleExportScan,
+  handleReveal,
+} from './handlers/export.js';
 import { handleGithubAuth, handleGithubAuthRecheck, handleGithubRefs } from './handlers/github.js';
 import { handleHealth } from './handlers/health.js';
 import { handleHost } from './handlers/host.js';
@@ -231,6 +239,10 @@ export const ROUTES: Route[] = [
   // secrets and the setup to the scan call before it goes to the worker (`runtime.ts`).
   workerRoute('POST', '/api/sessions/:id/export/scan', handleExportScan),
   workerRoute('POST', '/api/sessions/:id/export', handleExportSave),
+  workerRoute('POST', '/api/sessions/:id/export/check-text', handleExportCheckText),
+  mainRoute('POST', '/api/sessions/:id/export/check', handleExportCheckStart),
+  mainRoute('GET', '/api/sessions/:id/export/check/:check', handleExportCheckState),
+  mainRoute('DELETE', '/api/sessions/:id/export/check/:check', handleExportCheckCancel),
   workerRoute('PATCH', '/api/sessions/:id', handleSessionRename),
   workerRoute('DELETE', '/api/sessions/:id', handleSessionDelete),
   // Chat routes own agent processes and their streams, so they live with the transport. Only the list reads the

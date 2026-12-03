@@ -2,15 +2,17 @@ import { ExternalLink, FolderOpen, TriangleAlert } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState, type ReactElement } from 'react';
 import { Link } from 'react-router-dom';
 
-import type { SessionDetailResponse, TranscriptEntry } from '../../../src/agent-sessions/types.js';
-import { AGENT_CHECK_PROMPT, parseAgentCheck } from '../../../src/export/agent-check.js';
 import { maskValue } from '../../../src/export/mask.js';
 import {
+  CHECK_NO_MODEL,
   DEFAULT_GROUPS,
   EXPORT_EXPIRED,
   EXPORT_GROUPS,
   NO_REVEAL,
   type AgentKind,
+  type ExportCheckRun,
+  type ExportCheckStarted,
+  type ExportCheckState,
   type ExportFinding,
   type ExportGroup,
   type ExportSaveResponse,
@@ -18,9 +20,8 @@ import {
   type FindingKind,
 } from '../../../src/export/types.js';
 import { DashboardApiError, getJson, mutate } from '../lib/api';
-import type { ChatHostState } from '../lib/chat-types';
 import { errMessage } from '../lib/errors';
-import { EXPORT, fillCount, ISSUE_URL, KIND_LABELS } from '../lib/export-strings';
+import { EXPORT, fill, fillCount, ISSUE_URL, KIND_LABELS } from '../lib/export-strings';
 import { formatBytes } from '../lib/format';
 import { toast } from '../lib/toast';
 import { ButtonLink } from './arc-x/button-link/button-link';
@@ -36,11 +37,9 @@ export interface ExportSheetProps {
   sessionId: string;
   open: boolean;
   onOpenChange: (open: boolean) => void;
-  /** The page knows a turn runs now (the scan's view can be a moment old). */
-  busy?: boolean;
 }
 
-/** One row the agent's check named. */
+/** One row the model check named. */
 interface ExtraRow {
   id: string;
   kind: AgentKind;
@@ -49,7 +48,11 @@ interface ExtraRow {
   redacted: boolean;
 }
 
-type AgentState = { at: 'idle' } | { at: 'asking' } | { at: 'done'; found: number } | { at: 'failed'; why: string };
+type CheckView =
+  | { at: 'idle' }
+  | { at: 'checking'; model: string; done: number; parts: number }
+  | { at: 'done'; model: string; found: number; share: number }
+  | { at: 'failed'; why: string };
 
 const STEPS = [
   { id: 'export-contents', title: EXPORT.steps.contents },
@@ -76,32 +79,11 @@ const TONES: Record<FindingKind, ReviewTone> = {
   other: 'teal',
 };
 
-const POLL_MS = 2_000;
-const AGENT_WAIT_MS = 10 * 60 * 1_000;
+const POLL_MS = 1_000;
 
 /** Whether a finding's file is in the zip: every content of one of its files is picked. */
 function shown(finding: ExportFinding, contents: ReadonlySet<ExportGroup>): boolean {
   return finding.groups.some((groups) => groups.every((g) => contents.has(g)));
-}
-
-/** The answer of the last check turn: the assistant text after the prompt, once its turn ended. */
-function checkAnswer(entries: readonly TranscriptEntry[]): string | null {
-  let start = -1;
-  for (let i = entries.length - 1; i >= 0; i--) {
-    const entry = entries[i]!;
-    if (entry.kind === 'user' && entry.text.trim() === AGENT_CHECK_PROMPT.trim()) {
-      start = i;
-      break;
-    }
-  }
-  if (start === -1) return null;
-  const parts: string[] = [];
-  for (let i = start + 1; i < entries.length; i++) {
-    const entry = entries[i]!;
-    if (entry.kind === 'assistant') parts.push(entry.text);
-    if (entry.kind === 'turn-end') return parts.join('\n');
-  }
-  return null;
 }
 
 function stepCount(n: number, count: number): string {
@@ -112,14 +94,15 @@ function stepCount(n: number, count: number): string {
  * Export for debug: pick the contents, review what goes out, save a zip in Downloads. The scan and the zip are made by
  * the host; this sheet only shows them and sends the choices back.
  */
-export function ExportSheet({ sessionId, open, onOpenChange, busy = false }: ExportSheetProps): ReactElement {
+export function ExportSheet({ sessionId, open, onOpenChange }: ExportSheetProps): ReactElement {
   const [scan, setScan] = useState<ExportScanResponse | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [step, setStep] = useState(0);
   const [contents, setContents] = useState<ReadonlySet<ExportGroup>>(new Set(DEFAULT_GROUPS));
   const [kept, setKept] = useState<ReadonlySet<string>>(new Set());
   const [extra, setExtra] = useState<readonly ExtraRow[]>([]);
-  const [agent, setAgent] = useState<AgentState>({ at: 'idle' });
+  const [check, setCheck] = useState<CheckView>({ at: 'idle' });
+  const [checkRun, setCheckRun] = useState<ExportCheckRun | null>(null);
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState<ExportSaveResponse | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
@@ -134,7 +117,8 @@ export function ExportSheet({ sessionId, open, onOpenChange, busy = false }: Exp
     setStep(0);
     setKept(new Set());
     setExtra([]);
-    setAgent({ at: 'idle' });
+    setCheck({ at: 'idle' });
+    setCheckRun(null);
     setSaved(null);
     setSaveError(null);
     setSaving(false);
@@ -227,85 +211,82 @@ export function ExportSheet({ sessionId, open, onOpenChange, busy = false }: Exp
     });
   };
 
-  const agentOff =
-    scan === null
-      ? EXPORT.layers.agentCold
-      : !scan.agent.live
-        ? EXPORT.layers.agentCold
-        : scan.agent.busy || busy
-          ? EXPORT.layers.agentBusy
-          : null;
+  const base = `/api/sessions/${encodeURIComponent(sessionId)}/export/check`;
+  const checkOff = scan !== null && scan.check.model === null ? EXPORT.layers.checkNoModel : null;
 
-  const askAgent = (): void => {
-    if (agentOff !== null || agent.at === 'asking') return;
-    setAgent({ at: 'asking' });
+  const askModel = (): void => {
+    if (scan === null || checkOff !== null || check.at === 'checking') return;
+    const model = scan.check.model ?? '';
+    setCheck({ at: 'checking', model, done: 0, parts: 0 });
     let stopped = false;
+    let id: string | null = null;
     let timer: ReturnType<typeof setTimeout> | null = null;
     const stop = (): void => {
+      if (stopped) return;
       stopped = true;
       if (timer !== null) clearTimeout(timer);
+      if (id !== null) mutate('DELETE', `${base}/${id}`).catch(() => {});
     };
     asking.current = { stop };
-    const started = Date.now();
-    const finish = (state: AgentState): void => {
+    const finish = (view: CheckView): void => {
       if (stopped) return;
-      stop();
+      stopped = true;
       asking.current = null;
-      setAgent(state);
+      setCheck(view);
+    };
+    const failed = (err: unknown): void => {
+      if (id !== null && !stopped) mutate('DELETE', `${base}/${id}`).catch(() => {});
+      finish({
+        at: 'failed',
+        why:
+          err instanceof DashboardApiError && err.reason === CHECK_NO_MODEL
+            ? EXPORT.layers.checkNoModel
+            : err instanceof DashboardApiError && err.reason === EXPORT_EXPIRED
+              ? EXPORT.expired
+              : `${EXPORT.layers.checkFailed} ${errMessage(err)}`,
+      });
     };
     const poll = (): void => {
-      if (stopped) return;
-      if (Date.now() - started > AGENT_WAIT_MS) {
-        finish({ at: 'failed', why: EXPORT.layers.agentLate });
+      if (stopped || id === null) return;
+      getJson<ExportCheckState>(`${base}/${id}`).then((state) => {
+        if (stopped) return;
+        if (state.state === 'running') {
+          setCheck({ at: 'checking', model: state.model, done: state.done, parts: state.parts });
+          timer = setTimeout(poll, POLL_MS);
+          return;
+        }
+        if (state.state === 'failed') {
+          finish({ at: 'failed', why: `${EXPORT.layers.checkFailed} ${state.message}` });
+          return;
+        }
+        setExtra((prev) => {
+          const seen = new Set(prev.map((row) => `${row.kind}\u0000${row.text}`));
+          const added: ExtraRow[] = [];
+          for (const row of state.rows) {
+            const key = `${row.kind}\u0000${row.text}`;
+            if (seen.has(key)) continue;
+            seen.add(key);
+            added.push({ id: `a${prev.length + added.length}`, ...row, redacted: true });
+          }
+          return [...prev, ...added];
+        });
+        setCheckRun({ model: state.model, share: state.share });
+        finish({ at: 'done', model: state.model, found: state.rows.length, share: state.share });
+      }, failed);
+    };
+    mutate<ExportCheckStarted>('POST', base, { snapshot: scan.snapshot }).then((started) => {
+      if (stopped) {
+        mutate('DELETE', `${base}/${started.check}`).catch(() => {});
         return;
       }
-      Promise.all([
-        getJson<SessionDetailResponse>(`/api/sessions/${encodeURIComponent(sessionId)}`),
-        getJson<ChatHostState>('/api/chat/state'),
-      ]).then(
-        ([detail, host]) => {
-          if (stopped) return;
-          const answer = checkAnswer(detail.transcript);
-          if (answer === null && host.active.some((a) => a.conversationId === sessionId && a.waiting)) {
-            finish({ at: 'failed', why: EXPORT.layers.agentWaiting });
-            return;
-          }
-          if (answer === null) {
-            timer = setTimeout(poll, POLL_MS);
-            return;
-          }
-          const rows = parseAgentCheck(answer);
-          setExtra((prev) => {
-            const seen = new Set(prev.map((row) => `${row.kind}\u0000${row.text}`));
-            const added: ExtraRow[] = [];
-            for (const row of rows) {
-              const key = `${row.kind}\u0000${row.text}`;
-              if (seen.has(key)) continue;
-              seen.add(key);
-              added.push({ id: `a${prev.length + added.length}`, ...row, redacted: true });
-            }
-            return [...prev, ...added];
-          });
-          finish({ at: 'done', found: rows.length });
-        },
-        () => {
-          timer = setTimeout(poll, POLL_MS);
-        },
-      );
-    };
-    mutate('POST', `/api/chat/conversations/${encodeURIComponent(sessionId)}/prompt`, {
-      text: AGENT_CHECK_PROMPT,
-    }).then(
-      () => {
-        timer = setTimeout(poll, POLL_MS);
-      },
-      (err: unknown) => finish({ at: 'failed', why: `${EXPORT.layers.agentFailed} ${errMessage(err)}` }),
-    );
+      id = started.check;
+      timer = setTimeout(poll, POLL_MS);
+    }, failed);
   };
-  const stopAsking = (): void => {
+  const stopChecking = (): void => {
     asking.current?.stop();
     asking.current = null;
-    setAgent({ at: 'idle' });
+    setCheck({ at: 'idle' });
   };
 
   const save = (): void => {
@@ -318,6 +299,7 @@ export function ExportSheet({ sessionId, open, onOpenChange, busy = false }: Exp
       contents: EXPORT_GROUPS.filter((g) => contents.has(g)),
       keep: scan.findings.filter((f) => !f.locked && kept.has(f.id)).map((f) => f.id),
       extra: extra.filter((row) => row.redacted).map((row) => ({ text: row.text, kind: row.kind })),
+      check: checkRun,
     };
     mutate<ExportSaveResponse>('POST', `/api/sessions/${encodeURIComponent(sessionId)}/export`, body).then(
       (result) => {
@@ -430,6 +412,19 @@ export function ExportSheet({ sessionId, open, onOpenChange, busy = false }: Exp
   } else if (step === 1) {
     const locked = groups.find((g) => g.kind === 'secret')?.rows.length ?? 0;
     const ruleRows = scan.findings.filter((f) => !f.locked && shown(f, contents)).length;
+    const checkState =
+      check.at === 'checking'
+        ? check.parts > 1
+          ? fill(EXPORT.layers.checkingPart, { n: check.done + 1, count: check.parts, model: check.model })
+          : fill(EXPORT.layers.checking, { model: check.model })
+        : check.at === 'done'
+          ? `${check.found === 0 ? EXPORT.layers.checkNone : fillCount(EXPORT.layers.checkFound, check.found)}${
+              check.share < 1 ? ` ${fillCount(EXPORT.layers.checkShare, Math.floor(check.share * 100))}` : ''
+            }`
+          : check.at === 'failed'
+            ? check.why
+            : (checkOff ??
+              `${EXPORT.layers.checkNote} ${fill(EXPORT.layers.checkModel, { model: scan.check.model ?? '' })}`);
     const personalNote =
       scan.personal.status === 'not-installed' ? EXPORT.layers.personalOffNote : EXPORT.layers.personalNaNote;
     body = (
@@ -440,11 +435,17 @@ export function ExportSheet({ sessionId, open, onOpenChange, busy = false }: Exp
             {EXPORT.warning} <span className={styles.warningMore}>{EXPORT.notAll}</span>
           </span>
         </p>
+        {scan.keys.complete ? null : (
+          <p className={styles.warning} role="alert">
+            <TriangleAlert size={14} strokeWidth={1.75} aria-hidden="true" className={styles.warningIcon} />
+            <span>{EXPORT.layers.keysUnknown}</span>
+          </p>
+        )}
         <ul className={styles.layers}>
           <li className={styles.layer}>
             <span className={styles.layerName}>{EXPORT.layers.secrets}</span>
-            <span className={styles.layerState}>
-              {locked} · {EXPORT.layers.secretsNote}
+            <span className={styles.layerState} data-warn={scan.keys.complete ? undefined : true}>
+              {locked} · {scan.keys.complete ? EXPORT.layers.secretsNote : EXPORT.layers.secretsUnknown}
             </span>
           </li>
           <li className={styles.layer}>
@@ -466,32 +467,24 @@ export function ExportSheet({ sessionId, open, onOpenChange, busy = false }: Exp
             </span>
           </li>
           <li className={styles.layer}>
-            <span className={styles.layerName}>{EXPORT.layers.agent}</span>
-            <span className={styles.layerState}>
-              {agent.at === 'asking'
-                ? EXPORT.layers.agentAsking
-                : agent.at === 'done'
-                  ? agent.found === 0
-                    ? EXPORT.layers.agentNone
-                    : fillCount(EXPORT.layers.agentFound, agent.found)
-                  : agent.at === 'failed'
-                    ? agent.why
-                    : (agentOff ?? EXPORT.layers.agentNote)}
+            <span className={styles.layerName}>{EXPORT.layers.check}</span>
+            <span className={styles.layerState} aria-live="polite">
+              {checkState}
             </span>
             <span className={styles.layerAction}>
-              {agent.at === 'asking' ? (
-                <Button variant="ghost" size="sm" onClick={stopAsking}>
+              {check.at === 'checking' ? (
+                <Button variant="ghost" size="sm" onClick={stopChecking}>
                   {EXPORT.layers.stop}
                 </Button>
               ) : (
                 <Button
                   variant="secondary"
                   size="sm"
-                  disabled={agentOff !== null}
-                  title={agentOff ?? undefined}
-                  onClick={askAgent}
+                  disabled={checkOff !== null}
+                  title={checkOff ?? undefined}
+                  onClick={askModel}
                 >
-                  {EXPORT.layers.agent}
+                  {EXPORT.layers.check}
                 </Button>
               )}
             </span>
@@ -526,7 +519,7 @@ export function ExportSheet({ sessionId, open, onOpenChange, busy = false }: Exp
         <Button variant="ghost" onClick={() => setStep(0)}>
           {EXPORT.back}
         </Button>
-        <Button variant="primary" disabled={agent.at === 'asking'} onClick={save}>
+        <Button variant="primary" disabled={check.at === 'checking'} onClick={save}>
           {EXPORT.save}
         </Button>
       </>
@@ -540,6 +533,12 @@ export function ExportSheet({ sessionId, open, onOpenChange, busy = false }: Exp
             <PathText path={saved.path} wrap className={styles.savedPath} />
             <span className={styles.size}>{formatBytes(saved.bytes)}</span>
           </div>
+          {saved.keysComplete ? null : (
+            <p className={styles.warning} role="alert">
+              <TriangleAlert size={14} strokeWidth={1.75} aria-hidden="true" className={styles.warningIcon} />
+              <span>{EXPORT.layers.keysUnknown}</span>
+            </p>
+          )}
           <p className={styles.muted}>{EXPORT.attach}</p>
         </div>
       ) : saveError !== null ? (

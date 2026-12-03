@@ -38,6 +38,8 @@ export const EXPORT = {
   layers: {
     secrets: 'Keys and tokens the app holds',
     secretsNote: 'Always taken out',
+    secretsUnknown: 'Some could not be read',
+    keysUnknown: "Could not read the app's keys. Check the file for keys before you share it.",
     rules: 'Found by rules',
     rulesNote: 'Taken out unless you keep them',
     personal: 'Personal data scan',
@@ -47,18 +49,17 @@ export const EXPORT = {
     personalNa: 'Not available',
     personalNaNote: 'The privacy filter model is installed, but this app version cannot run it from the Control Panel.',
     models: 'Models page',
-    agent: 'Ask the agent to check',
-    agentNote:
-      'Sends one message to this conversation. The agent lists names, code names, host names and code only a reader can judge. Its answer is not in the zip.',
-    agentBusy: 'Wait for the answer that runs now.',
-    agentCold: 'The agent of this conversation is not running.',
-    agentAsking: 'Asking the agent…',
-    agentNone: 'The agent found nothing more.',
-    agentFound: 'The agent found {n} more.',
-    agentFailed: 'The agent check did not finish.',
-    agentLate: 'The agent did not answer in time.',
-    agentWaiting: 'The agent asked you something. Close this, answer it in the conversation, then export again.',
-    stop: 'Stop waiting',
+    check: 'Ask the model to check',
+    checkNote: 'Sends the text to the loaded model on this Mac. Nothing is added to the conversation.',
+    checkModel: 'It uses {model}.',
+    checkNoModel: 'No chat model is loaded. Load one to use this check.',
+    checking: 'Checking with {model}…',
+    checkingPart: 'Checking part {n} of {count} with {model}…',
+    checkNone: 'The model found nothing more.',
+    checkFound: 'The model found {n} more.',
+    checkShare: 'Checked the first {n}% of the text.',
+    checkFailed: 'The model check did not finish.',
+    stop: 'Stop',
   },
   review: {
     label: 'Findings',
@@ -70,8 +71,8 @@ export const EXPORT = {
     redactAll: 'Redact all',
     more: '{n} more are redacted and not listed.',
     count: '{n} places',
-    agentWhere: 'Message {n}, by the agent',
-    agentNoWhere: 'By the agent',
+    agentWhere: 'Message {n}, by the model',
+    agentNoWhere: 'By the model',
   },
   saved: 'Saved',
   savedTo: 'Saved to Downloads',
@@ -105,4 +106,11 @@ export const KIND_LABELS: Record<FindingKind, string> = {
 
 export function fillCount(text: string, n: number): string {
   return text.split('{n}').join(String(n));
+}
+
+/** `text` with each `{name}` put in from `values`. */
+export function fill(text: string, values: Record<string, string | number>): string {
+  let out = text;
+  for (const [name, value] of Object.entries(values)) out = out.split(`{${name}}`).join(String(value));
+  return out;
 }

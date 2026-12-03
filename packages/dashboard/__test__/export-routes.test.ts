@@ -5,7 +5,7 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -17,7 +17,7 @@ import type { ApiRequest } from '../src/api/context.js';
 import { routeThreadFor } from '../src/api/dispatch.js';
 import { handleReveal, readExportSaveBody, readRevealBody } from '../src/api/handlers/export.js';
 import type { InferenceEndpoint } from '../src/chat/agent/endpoint.js';
-import { MemorySecretStore } from '../src/chat/providers/secrets.js';
+import { MemorySecretStore, type SecretStore } from '../src/chat/providers/secrets.js';
 import { exportName } from '../src/export/export.js';
 import type { ExportSaveResponse, ExportScanResponse } from '../src/export/types.js';
 import { writeZip, ZipTooLargeError } from '../src/export/zip.js';
@@ -30,6 +30,8 @@ const INFERENCE_TOKEN = 'inference-token-LEAKCANARY-0123456789abcdef';
 const EXA_KEY = 'exa-key-LEAKCANARY-0123456789abcdef';
 const HF_TOKEN = 'hf_LeakCanaryHHHHHHHHHHHHHHHHHHHHHH123';
 const EMAIL = 'ann.lee@example.com';
+/** The message that names the exa key: a secret row there means the app read the key. */
+const EXA_MESSAGE = 'I found the key';
 const WORK_ID = '01b30000-0000-7000-8000-000000000001';
 const CHILD_ID = '01b30000-0000-7000-8000-000000000002';
 const CHAT_ID = '01b30000-0000-7000-8000-000000000003';
@@ -172,9 +174,32 @@ function seed(): { agentHome: string; chatRoot: string } {
   return { agentHome, chatRoot };
 }
 
-function start(reveal: boolean): DashboardRuntime {
+/** A key store that fails the reads of `only` (every provider when null) while `down` is set. */
+class FlakyStore implements SecretStore {
+  down = true;
+  private readonly inner = new MemorySecretStore();
+  private readonly only: string | null;
+  constructor(only: string | null = null) {
+    this.only = only;
+  }
+  get(id: Parameters<SecretStore['get']>[0]): Promise<string | null> {
+    const fails = this.down && (this.only === null || this.only === id);
+    return fails ? Promise.reject(new Error('keychain locked')) : this.inner.get(id);
+  }
+  set(id: Parameters<SecretStore['set']>[0], key: string): Promise<void> {
+    return this.inner.set(id, key);
+  }
+  delete(id: Parameters<SecretStore['delete']>[0]): Promise<void> {
+    return this.inner.delete(id);
+  }
+}
+
+function start(
+  reveal: boolean,
+  keys: { secrets?: SecretStore; readEndpoint?: () => Promise<InferenceEndpoint | null> } = {},
+): DashboardRuntime {
   const { agentHome, chatRoot } = seed();
-  const secrets = new MemorySecretStore();
+  const secrets = keys.secrets ?? new MemorySecretStore();
   void secrets.set('exa', EXA_KEY);
   const endpoint: InferenceEndpoint = {
     version: 1,
@@ -195,7 +220,7 @@ function start(reveal: boolean): DashboardRuntime {
       root: chatRoot,
       homeDir: home,
       baseEnv: { HOME: home, PATH: '/usr/bin:/bin' },
-      readEndpoint: async () => endpoint,
+      readEndpoint: keys.readEndpoint ?? (async () => endpoint),
       secrets,
     },
     systemOneHistoryPath: join(base, 'systemone.json'),
@@ -254,6 +279,54 @@ function zipOf(path: string): Map<string, Buffer> {
 }
 
 describe('export routes', () => {
+  it('never takes the ids of the session for tokens: tool call log names and the ids in its history', async () => {
+    const rt = start(false);
+    const dir = sessionDir(join(home, '.mlx-agent'), join(home, 'work', 'proj'), WORK_ID);
+    const ids = [0, 1, 2, 3, 4, 5].map(
+      (n) => `toolu_${createHash('sha256').update(String(n)).digest('hex').slice(0, 32)}`,
+    );
+    const realToken = 'ghp_R3alLook1ngT0kenAAAA1111bbbb2222cccc';
+    for (const id of ids) {
+      write(
+        join(dir, 'terminal', `${id}.log`),
+        `$ npm test\nfull log: ${dir}/terminal/${id}.log\nsession ${WORK_ID} call ${id}\n`,
+      );
+    }
+    write(
+      join(dir, 'terminal', `${ids[0]}.log`),
+      `$ curl\nfull log: terminal/${ids[0]}.log\nAuthorization: Bearer ${realToken}\n`,
+    );
+    write(
+      join(dir, 'chat_history.jsonl'),
+      ids
+        .flatMap((id) => [
+          JSON.stringify({ role: 'assistant', tool_calls: [{ id, type: 'function' }] }),
+          JSON.stringify({ role: 'tool', tool_call_id: id, content: `ran it, see terminal/${id}.log` }),
+        ])
+        .join('\n') + '\n',
+    );
+    write(
+      join(dir, 'events.jsonl'),
+      ids.map((id) => JSON.stringify({ event: 'tool', toolCallId: id })).join('\n') + '\n',
+    );
+    const body = await scan(rt);
+    const tokens = body.findings.filter((f) => f.kind === 'token');
+    expect(tokens.map((f) => f.preview.includes('Bearer'))).toEqual([true]);
+    const result = await save(rt, {
+      snapshot: body.snapshot,
+      contents: ['conversation', 'agent', 'terminal'],
+      keep: [],
+      extra: [],
+      check: null,
+    });
+    if (!result.ok) throw new Error(result.code);
+    const files = zipOf(result.body.path);
+    const all = [...files.values()].map((b) => b.toString('utf8')).join('\n');
+    expect(all).not.toContain(realToken);
+    for (const id of ids) expect(all).toContain(id);
+    expect([...files.keys()]).toContain(`terminal/${ids[1]}.log`);
+  });
+
   it('the session routes run on the worker, the reveal on the transport thread', () => {
     expect(routeThreadFor('POST', `/api/sessions/${WORK_ID}/export/scan`)).toBe('worker');
     expect(routeThreadFor('POST', `/api/sessions/${WORK_ID}/export`)).toBe('worker');
@@ -267,7 +340,9 @@ describe('export routes', () => {
     expect(body.subagents).toBe(1);
     expect(body.pictures).toBe(1);
     expect(body.personal).toEqual({ status: 'not-installed' });
-    expect(body.agent).toEqual({ live: false, busy: false });
+    expect(body.check).toEqual({ model: null });
+    expect(body.keys).toEqual({ complete: true });
+    expect(body.model).toBe('qwen3.5-27b');
     const groups = Object.fromEntries(body.groups.map((g) => [g.id, g]));
     for (const id of ['conversation', 'metrics', 'trace', 'agent', 'terminal', 'subagents', 'setup', 'pictures']) {
       expect(groups[id]!.bytes).toBeGreaterThan(0);
@@ -292,6 +367,7 @@ describe('export routes', () => {
       contents: ['conversation', 'metrics', 'trace', 'agent', 'terminal', 'subagents', 'setup'],
       keep: [],
       extra: [],
+      check: null,
     });
     if (!result.ok) throw new Error(result.code);
     const { path, name, bytes, canReveal } = result.body;
@@ -371,7 +447,7 @@ describe('export routes', () => {
       '- Personal data scan (people, emails, phones, addresses; never keys or tokens): not run.',
     );
     expect(readme).toContain('The privacy filter model is not in the models folder.');
-    expect(readme).toContain('- Agent check: not run.');
+    expect(readme).toContain('- Model check: not run.');
     const setup = JSON.parse(files.get('setup.json')!.toString('utf8')) as {
       portato: string;
       session: { mode: string };
@@ -390,6 +466,7 @@ describe('export routes', () => {
       contents: ['conversation', 'pictures'],
       keep: [email.id, secret.id],
       extra: [{ text: 'Fix it', kind: 'codename' }],
+      check: { model: 'qwen3.5-4b', share: 0.6 },
     });
     if (!result.ok) throw new Error(result.code);
     expect(result.body.canReveal).toBe(true);
@@ -403,7 +480,7 @@ describe('export routes', () => {
     expect([...files.keys()].some((k) => k.startsWith('agent/') || k.startsWith('subagents/'))).toBe(false);
     // The message and its line in transcript.md.
     expect(result.body.redactions.codename).toBe(2);
-    const second = await save(rt, { snapshot: body.snapshot, contents: ['setup'], keep: [], extra: [] });
+    const second = await save(rt, { snapshot: body.snapshot, contents: ['setup'], keep: [], extra: [], check: null });
     if (!second.ok) throw new Error(second.code);
     expect(second.body.name).not.toBe(result.body.name);
     expect(readdirSync(downloads).sort()).toEqual([result.body.name, second.body.name].sort());
@@ -414,7 +491,7 @@ describe('export routes', () => {
     const body = await scan(rt, CHAT_ID);
     const result = await save(
       rt,
-      { snapshot: body.snapshot, contents: ['conversation', 'setup'], keep: [], extra: [] },
+      { snapshot: body.snapshot, contents: ['conversation', 'setup'], keep: [], extra: [], check: null },
       CHAT_ID,
     );
     if (!result.ok) throw new Error(result.code);
@@ -423,10 +500,184 @@ describe('export routes', () => {
     expect(JSON.parse(files.get('setup.json')!.toString('utf8'))).toMatchObject({ session: { mode: 'chat' } });
   });
 
+  it('says so when the key store fails, and still takes out a key it reads again at the save', async () => {
+    const store = new FlakyStore();
+    const rt = start(false, { secrets: store });
+    const body = await scan(rt);
+    expect(body.keys).toEqual({ complete: false });
+    expect(body.findings.some((f) => f.kind === 'secret' && f.preview.startsWith(EXA_MESSAGE))).toBe(false);
+    store.down = false;
+    // The user keeps every row: a key the save reads again is taken out all the same.
+    const result = await save(rt, {
+      snapshot: body.snapshot,
+      contents: ['conversation', 'terminal'],
+      keep: body.findings.map((f) => f.id),
+      extra: [],
+      check: null,
+    });
+    if (!result.ok) throw new Error(result.code);
+    expect(result.body.keysComplete).toBe(true);
+    const files = zipOf(result.body.path);
+    for (const [name, data] of files) expect(data.toString('utf8'), name).not.toContain(EXA_KEY);
+    expect(files.get('README.md')!.toString('utf8')).toContain('- Keys and tokens the app holds: always redacted.');
+  });
+
+  it('says so when a key store stays down, answers in part, or the endpoint read throws', async () => {
+    const cases: Array<{
+      secrets?: SecretStore;
+      readEndpoint?: () => Promise<InferenceEndpoint | null>;
+      partial?: boolean;
+    }> = [
+      { secrets: new FlakyStore() },
+      { secrets: new FlakyStore('brave'), partial: true },
+      { readEndpoint: () => Promise.reject(new Error('endpoint file unreadable')) },
+    ];
+    for (const keys of cases) {
+      const rt = start(false, keys);
+      const body = await scan(rt);
+      expect(body.keys).toEqual({ complete: false });
+      // The providers that answered are still taken out.
+      expect(body.findings.some((f) => f.kind === 'secret' && f.preview.startsWith(EXA_MESSAGE))).toBe(
+        keys.partial === true,
+      );
+      const result = await save(rt, {
+        snapshot: body.snapshot,
+        contents: ['conversation'],
+        keep: [],
+        extra: [],
+        check: null,
+      });
+      if (!result.ok) throw new Error(result.code);
+      expect(result.body.keysComplete).toBe(false);
+      const readme = zipOf(result.body.path).get('README.md')!.toString('utf8');
+      expect(readme).toContain('the app could not read all of them');
+      expect(readme).not.toContain('always redacted');
+      await runtime?.close();
+      runtime = undefined;
+      rmSync(home, { recursive: true, force: true });
+      rmSync(join(base, 'traces'), { recursive: true, force: true });
+      mkdirSync(home, { recursive: true });
+    }
+  });
+
+  it('offers and saves a command log and a trace only a subagent has', async () => {
+    const rt = start(false);
+    const agentHome = join(home, '.mlx-agent');
+    rmSync(join(sessionDir(agentHome, join(home, 'work', 'proj'), WORK_ID), 'terminal'), { recursive: true });
+    const childCwd = join(agentHome, 'worktrees', 'proj', `subagent-${CHILD_ID}`);
+    write(join(sessionDir(agentHome, childCwd, CHILD_ID), 'terminal', 'cmd-9.log'), '$ make\nchild build ok\n');
+    const row = { traceId: 't2', ts: T0 + 15, model: 'qwen3.5-27b', outcome: 'ok', finishReason: 'stop' };
+    write(
+      join(base, 'traces', '2027-01-15-1.jsonl'),
+      `${JSON.stringify({ ...row, durationMs: 1200, promptTokens: 900, clientSession: CHILD_ID, clientCall: 'turn', clientTurn: 0 })}\n`,
+    );
+    const body = await scan(rt);
+    const group = (id: string) => body.groups.find((g) => g.id === id)!;
+    expect(group('terminal').files).toBe(1);
+    expect(group('trace').files).toBe(1);
+    expect(group('subagents').files).toBeGreaterThanOrEqual(3);
+    const result = await save(rt, {
+      snapshot: body.snapshot,
+      contents: ['subagents', 'terminal', 'trace'],
+      keep: [],
+      extra: [],
+      check: null,
+    });
+    if (!result.ok) throw new Error(result.code);
+    const files = zipOf(result.body.path);
+    expect(files.get(`subagents/${CHILD_ID}/terminal/cmd-9.log`)!.toString('utf8')).toContain('child build ok');
+    expect(files.get(`subagents/${CHILD_ID}/metrics/traces.jsonl`)!.toString('utf8')).toContain('t2');
+  });
+
+  it('puts the supervisor and the newest engine errors in setup.json, its free text scrubbed', async () => {
+    const rt = start(false);
+    const now = Date.now();
+    write(
+      join(base, 'supervisor.json'),
+      JSON.stringify({
+        version: 1,
+        mainPid: process.pid,
+        writtenAt: now,
+        state: 'failed',
+        pid: null,
+        generation: 3,
+        streak: 2,
+        shortLivedFailures: 2,
+        lastExit: { verdict: 'crash', code: null, signal: 'SIGABRT', atMs: now - 5_000 },
+        healthStatus: null,
+        nativeErrorCount: 20,
+        nativeErrorsCapped: true,
+        lastNativeErrorContext: `mmap ${home}/models/q/weights.safetensors failed\nkey ${EXA_KEY}`,
+        lastNativeErrorAt: now - 4_000,
+        failureReason: `Could not load /Volumes/ClientX/model.gguf for ${USER}: token ghp_R3alLook1ngT0kenAAAA1111bbbb2222cccc`,
+      }),
+    );
+    const failed = { ts: T0 + 50, model: 'qwen3.5-27b', outcome: 'error', durationMs: 31.6 };
+    write(
+      join(base, 'traces', '2027-01-15-2.jsonl'),
+      `${JSON.stringify({ ...failed, traceId: 'e1', errorKind: 'exception', failPhase: 'prefill', endpoint: 'messages', dispatch: 'start' })}\n`,
+    );
+    const body = await scan(rt);
+    const result = await save(rt, { snapshot: body.snapshot, contents: ['setup'], keep: [], extra: [], check: null });
+    if (!result.ok) throw new Error(result.code);
+    const text = zipOf(result.body.path).get('setup.json')!.toString('utf8');
+    for (const leak of [EXA_KEY, 'ghp_R3al', home, 'ClientX', USER]) expect(text).not.toContain(leak);
+    const engine = (JSON.parse(text) as { engine: Record<string, any> }).engine;
+    expect(engine.supervisor).toMatchObject({
+      state: 'failed',
+      generation: 3,
+      streak: 2,
+      shortLivedFailures: 2,
+      lastExit: { verdict: 'crash', code: null, signal: 'SIGABRT' },
+      nativeErrors: '20+',
+    });
+    expect(engine.supervisor.lastExit.ageMs).toBeGreaterThanOrEqual(5_000);
+    expect(engine.supervisor.lastNativeError).toBe('mmap <path> failed key [redacted]');
+    expect(engine.supervisor.startFailure).toContain('Could not load');
+    expect(engine.recentErrors).toEqual([
+      {
+        at: new Date(T0 + 50).toISOString(),
+        model: 'qwen3.5-27b',
+        kind: 'exception',
+        phase: 'prefill',
+        endpoint: 'messages',
+        dispatch: 'start',
+        durationMs: 32,
+      },
+    ]);
+  });
+
+  it('model check: 409 with no model loaded, its text route never answers a page, an unknown check is 404', async () => {
+    const rt = start(false);
+    const body = await scan(rt);
+    const path = `/api/sessions/${WORK_ID}/export/check`;
+    expect(await rt.call({ method: 'POST', path, body: { snapshot: body.snapshot } })).toMatchObject({
+      ok: false,
+      code: 'E_CONFLICT',
+      reason: 'no-model',
+    });
+    expect(await rt.call({ method: 'POST', path, body: { snapshot: 'x' } })).toMatchObject({
+      ok: false,
+      code: 'E_BAD_REQUEST',
+    });
+    expect(await rt.call({ method: 'POST', path: `${path}-text`, body: { snapshot: body.snapshot } })).toMatchObject({
+      ok: false,
+      code: 'E_NOT_FOUND',
+    });
+    expect(await rt.call({ method: 'GET', path: `${path}/${body.snapshot}` })).toMatchObject({
+      ok: false,
+      code: 'E_NOT_FOUND',
+    });
+    expect(await rt.call({ method: 'DELETE', path: `${path}/${body.snapshot}` })).toMatchObject({
+      ok: true,
+      body: { cancelled: false },
+    });
+  });
+
   it('validates bodies strictly and answers 404, 409 and 400 in their places', async () => {
     const rt = start(false);
     const body = await scan(rt);
-    const ok = { snapshot: body.snapshot, contents: ['conversation'], keep: [], extra: [] };
+    const ok = { snapshot: body.snapshot, contents: ['conversation'], keep: [], extra: [], check: null };
     expect(
       await rt.call({ method: 'POST', path: `/api/sessions/${WORK_ID}/export/scan`, body: { host: {} } }),
     ).toMatchObject({
@@ -445,6 +696,10 @@ describe('export routes', () => {
       { ...ok, extra: [{ text: 'a', kind: 'name' }] },
       { ...ok, extra: [{ text: 'Ann', kind: 'secret' }] },
       { ...ok, extra: [{ text: 'Ann', kind: 'name', where: 'm1' }] },
+      { ...ok, check: undefined },
+      { ...ok, check: { model: 'm', share: 2 } },
+      { ...ok, check: { model: '', share: 0.5 } },
+      { ...ok, check: { model: 'm', share: 0.5, rows: 1 } },
     ]) {
       expect(await save(rt, bad), JSON.stringify(bad)).toMatchObject({ ok: false, code: 'E_BAD_REQUEST' });
     }

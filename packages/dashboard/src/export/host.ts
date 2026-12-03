@@ -1,6 +1,7 @@
 /**
- * The transport thread's part of an export: every key and token the app can know of (they are always redacted), this
- * computer's names, and the setup facts. The worker gets them in the scan call and keeps them with the snapshot.
+ * The transport thread's part of an export: every key and token the app can know of (they are always redacted) and
+ * whether every store answered, this computer's names, the setup facts and the engine's supervisor. The worker gets
+ * them in the scan call and keeps them with the snapshot; the keys are read again for the save.
  */
 
 import { open, stat } from 'node:fs/promises';
@@ -8,18 +9,21 @@ import { join } from 'node:path';
 
 import { machineFacts } from '../chat/agent/about.js';
 import { needleList } from '../chat/redact.js';
-import type { ExportHostInput } from './export.js';
-import type { ScrubSystem } from './scrub.js';
+import type { RuntimeLive } from '../live.js';
+import type { EngineFacts, ExportHostInput, ExportKeys } from './export.js';
+import { cutPaths, cutSecrets, scrubOf, scrubText, type Scrub, type ScrubSystem } from './scrub.js';
 
 /** Environment variables that hold a GitHub or Hugging Face token. */
 const TOKEN_ENV = ['GH_TOKEN', 'GITHUB_TOKEN', 'HF_TOKEN', 'HUGGING_FACE_HUB_TOKEN'];
 const TOKEN_FILE_MAX = 4096;
 /** Shorter values are not taken as needles: they would cut plain words. */
 const NEEDLE_MIN = 8;
+/** Characters kept of a free line from the supervisor (a start failure, a native error). */
+const FREE_LINE_MAX = 300;
 
 export interface ExportHostDeps {
-  /** Provider keys (current and retired) and the inference token. */
-  needles: () => Promise<readonly string[]>;
+  /** Provider keys (current and retired) and the inference token, and whether every store answered. */
+  needles: () => Promise<{ needles: readonly string[]; complete: boolean }>;
   /** The GitHub CLI token the app holds now, if any. */
   githubToken: () => string | null;
   /** The environment Work's agent gets: its token variables count. */
@@ -27,6 +31,9 @@ export interface ExportHostDeps {
   home: string;
   names: ScrubSystem;
   version: string;
+  /** The engine's live state; it may fail. */
+  live: () => Promise<RuntimeLive>;
+  now?: () => number;
   /** The Chat host's models and agent version; null when it does not answer. */
   chatState: () => Promise<{
     agent: { tag: string | null };
@@ -34,12 +41,21 @@ export interface ExportHostDeps {
   } | null>;
 }
 
-/** The Hugging Face token file (`HF_TOKEN_PATH`, else `$HF_HOME/token`, else `~/.cache/huggingface/token`). */
-async function huggingFaceToken(env: NodeJS.ProcessEnv, home: string): Promise<string | null> {
+/**
+ * The Hugging Face token file (`HF_TOKEN_PATH`, else `$HF_HOME/token`, else `~/.cache/huggingface/token`). `failed`:
+ * the file is there but could not be read, so a token may exist that is not in the list.
+ */
+async function huggingFaceToken(env: NodeJS.ProcessEnv, home: string): Promise<{ token: string } | null | 'failed'> {
   const path = env.HF_TOKEN_PATH ?? join(env.HF_HOME ?? join(home, '.cache', 'huggingface'), 'token');
+  let info;
+  try {
+    info = await stat(path);
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === 'ENOENT' ? null : 'failed';
+  }
   try {
     // Opening a FIFO would hold a libuv pool thread for good.
-    if (!(await stat(path)).isFile()) return null;
+    if (!info.isFile()) return null;
     const handle = await open(path, 'r');
     try {
       const info = await handle.stat();
@@ -47,32 +63,91 @@ async function huggingFaceToken(env: NodeJS.ProcessEnv, home: string): Promise<s
       const buffer = Buffer.alloc(info.size);
       await handle.read(buffer, 0, info.size, 0);
       const token = buffer.toString('utf8').trim();
-      return token.length > 0 ? token : null;
+      return token.length > 0 ? { token } : null;
     } finally {
       await handle.close();
     }
   } catch {
-    return null;
+    return 'failed';
   }
 }
 
-export async function exportHostInput(deps: ExportHostDeps): Promise<ExportHostInput> {
-  const [needles, hf, state] = await Promise.all([
-    deps.needles().catch(() => [] as readonly string[]),
+/** Every key and token the app can know of now; `complete` is false when any store failed or did not answer. */
+export async function exportKeys(
+  deps: Pick<ExportHostDeps, 'needles' | 'githubToken' | 'env' | 'home'>,
+): Promise<ExportKeys> {
+  const [app, hf] = await Promise.all([
+    deps.needles().catch(() => ({ needles: [] as readonly string[], complete: false })),
     huggingFaceToken(deps.env, deps.home),
-    deps.chatState().catch(() => null),
   ]);
-  const all = [...needles];
+  const all = [...app.needles];
   const gh = deps.githubToken();
   if (gh !== null) all.push(gh);
-  if (hf !== null) all.push(hf);
+  if (hf !== null && hf !== 'failed') all.push(hf.token);
   for (const name of TOKEN_ENV) {
     const value = deps.env[name];
     if (value !== undefined) all.push(value.trim());
   }
-  const machine = machineFacts();
   return {
     needles: needleList(all.filter((n) => n.length >= NEEDLE_MIN)),
+    complete: app.complete && hf !== 'failed',
+  };
+}
+
+/** One line another program wrote: the app's secrets out, the home as `~`, names, paths and token shapes cut. */
+function freeLine(raw: string, scrub: Scrub): string {
+  let flat = '';
+  for (const ch of raw.slice(0, FREE_LINE_MAX * 4)) {
+    const code = ch.charCodeAt(0);
+    flat += code < 32 || code === 127 ? ' ' : ch;
+  }
+  const text = cutSecrets(cutPaths(scrubText(flat, scrub)));
+  return text.length > FREE_LINE_MAX ? `${text.slice(0, FREE_LINE_MAX - 1)}…` : text;
+}
+
+/** The supervisor's facts for `setup.json`: its state, last exit, restarts and its last errors, scrubbed. */
+export function engineFacts(live: RuntimeLive, scrub: Scrub, now: number): EngineFacts {
+  const sup = live.supervisor;
+  return {
+    status: live.status,
+    supervisor:
+      sup === null
+        ? null
+        : {
+            state: sup.state,
+            generation: sup.generation,
+            streak: sup.streak,
+            shortLivedFailures: sup.shortLivedFailures,
+            health: sup.healthStatus,
+            lastExit:
+              sup.lastExit === null
+                ? null
+                : {
+                    verdict: sup.lastExit.verdict,
+                    code: sup.lastExit.code,
+                    signal: sup.lastExit.signal === null ? null : freeLine(sup.lastExit.signal, scrub),
+                    ageMs: Math.max(0, now - sup.lastExit.atMs),
+                  },
+            nativeErrors: sup.nativeErrorsCapped ? `${sup.nativeErrorCount}+` : String(sup.nativeErrorCount),
+            lastNativeError: sup.lastNativeErrorContext === null ? null : freeLine(sup.lastNativeErrorContext, scrub),
+            lastNativeErrorAgeMs: sup.lastNativeErrorAt === null ? null : Math.max(0, now - sup.lastNativeErrorAt),
+            startFailure: sup.failureReason === null ? null : freeLine(sup.failureReason, scrub),
+          },
+  };
+}
+
+export async function exportHostInput(deps: ExportHostDeps): Promise<ExportHostInput> {
+  const [keys, state, live] = await Promise.all([
+    exportKeys(deps),
+    deps.chatState().catch(() => null),
+    deps.live().catch(() => null),
+  ]);
+  const machine = machineFacts();
+  const scrub = scrubOf(deps.names, keys.needles);
+  return {
+    needles: keys.needles,
+    keysComplete: keys.complete,
+    engine: live === null ? null : engineFacts(live, scrub, (deps.now ?? Date.now)()),
     names: deps.names,
     setup: {
       portato: deps.version,

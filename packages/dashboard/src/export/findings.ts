@@ -18,6 +18,7 @@ import {
   type Span,
 } from './detect.js';
 import { maskValue } from './mask.js';
+import { FINDINGS_SHOWN_MAX } from './types.js';
 
 /** Where a finding was first seen; `group`: the contents of its file joined by `+`, all needed for the file. */
 export interface FindingPlace {
@@ -95,6 +96,8 @@ export interface RedactContext {
   redacted: ((finding: Finding) => boolean) | null;
   /** Replacements made, per kind. */
   counts: Map<FindingKind, number>;
+  /** The session's own ids (its id, its subagents', its tool calls'): never a token or a secret field. */
+  known: ReadonlySet<string>;
 }
 
 interface Replacement {
@@ -156,11 +159,40 @@ function merge(spans: readonly { span: Span; put: string }[]): Replacement[] {
   return out;
 }
 
+/** The spans of one text sorted by start once, with the longest: a preview finds its neighbours by binary search. */
+interface SpanIndex {
+  sorted: Span[];
+  longest: number;
+}
+
+function indexOf(spans: readonly Span[]): SpanIndex {
+  let longest = 0;
+  for (const span of spans) longest = Math.max(longest, span.end - span.start);
+  return { sorted: [...spans].sort((a, b) => a.start - b.start), longest };
+}
+
+/** The spans that can reach into `[from, to)`: every one that starts at or after `from - longest` and before `to`. */
+function near(index: SpanIndex, from: number, to: number): Span[] {
+  const first = from - index.longest;
+  let lo = 0;
+  let hi = index.sorted.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (index.sorted[mid]!.start < first) lo = mid + 1;
+    else hi = mid;
+  }
+  const out: Span[] = [];
+  for (let i = lo; i < index.sorted.length && index.sorted[i]!.start < to; i++) out.push(index.sorted[i]!);
+  return out;
+}
+
 /** The words around `target`: the value masked between U+0001 and U+0002, every other finding as its bare kind. */
-function previewText(text: string, spans: readonly Span[], target: Span): string {
+function previewText(text: string, index: SpanIndex, target: Span): string {
   const from = Math.max(0, target.start - PREVIEW_SIDE);
   const to = Math.min(text.length, target.end + PREVIEW_SIDE);
-  const others = disjoint(spans.filter((s) => s !== target && (s.end <= target.start || s.start >= target.end)));
+  const others = disjoint(
+    near(index, from, to).filter((s) => s !== target && (s.end <= target.start || s.start >= target.end)),
+  );
   const shown = [...others, target].sort((a, b) => a.start - b.start);
   let out = '';
   let at = from;
@@ -209,30 +241,40 @@ export function redactPieces(
   const cleanPieces = applyPieces(pieces, replaced);
   const text = cleanPieces.join('');
   // The secrets where their placeholders now stand, so a preview shows them by kind.
+  const valueAt = new Map<number, string>();
+  for (const p of firstPass) if (!valueAt.has(p.span.start)) valueAt.set(p.span.start, p.span.value);
+  let delta = 0;
   const secretSpans: Span[] = replaced.map((rep) => {
-    const start = newPosition(rep.start, replaced);
-    return {
-      start,
-      end: start + rep.put.length,
-      kind: 'secret',
-      value: firstPass.find((p) => p.span.start === rep.start)!.span.value,
-    };
+    const start = rep.start + delta;
+    delta += rep.put.length - (rep.end - rep.start);
+    return { start, end: start + rep.put.length, kind: 'secret', value: valueAt.get(rep.start)! };
   });
-  const spans = [...ruleSpans(text, ctx.names, { shapes }), ...extraSpans(text, ctx.extras)];
+  const spans = [
+    ...ruleSpans(text, ctx.names, { shapes }).filter(
+      (span) => !((span.kind === 'token' || span.kind === 'secret_field') && ctx.known.has(span.value)),
+    ),
+    ...extraSpans(text, ctx.extras),
+  ];
   if (field && shapes && text.length >= 4 && !isPlaceholderOnly(text)) {
     spans.push({ start: 0, end: text.length, kind: 'secret_field', value: text });
   }
   const chosen: { span: Span; put: string }[] = [];
-  const all = [...secretSpans, ...spans];
+  let index: SpanIndex | null = null;
+  // Only the findings the sheet lists get a preview.
+  const preview = (span: Span): string => {
+    index ??= indexOf([...secretSpans, ...spans]);
+    return previewText(text, index, span);
+  };
   for (const span of spans) {
     const added = ctx.table.add(span.kind, span.value, place);
-    if (added.fresh) added.finding.preview = previewText(text, all, span);
+    if (added.fresh && ctx.table.byKey.size <= FINDINGS_SHOWN_MAX) added.finding.preview = preview(span);
     if (ctx.redacted !== null && ctx.redacted(added.finding)) chosen.push({ span, put: added.finding.placeholder });
   }
+  const firstSpan = new Map<string, Span>();
+  for (const span of secretSpans) if (!firstSpan.has(span.value)) firstSpan.set(span.value, span);
   for (const finding of fresh) {
-    const span = secretSpans.find((s) => s.value === finding.value);
-    finding.preview =
-      span === undefined ? `\u0001${maskValue('secret', finding.value)}\u0002` : previewText(text, all, span);
+    const span = firstSpan.get(finding.value);
+    finding.preview = span === undefined ? `\u0001${maskValue('secret', finding.value)}\u0002` : preview(span);
   }
   if (ctx.redacted === null || chosen.length === 0) return cleanPieces;
   const merged = merge(chosen);

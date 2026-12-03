@@ -25,6 +25,7 @@ import type { CodingAgentsService } from '../coding-agents.js';
 import type { DashboardDb } from '../db/open.js';
 import type { DownloadManager } from '../download.js';
 import type { SnapshotStore } from '../export/export.js';
+import type { ModelChecks } from '../export/model-check.js';
 import type { GithubService } from '../github/service.js';
 import type { LiveWatcher } from '../live.js';
 import type { SystemOneService } from '../systemone.js';
@@ -112,6 +113,8 @@ export interface MainApiContext extends ApiPaths {
   appUpdateControl?: (action: AppUpdateAction) => void;
   /** Shows a saved debug export in Finder, through MAIN. Absent outside the desktop app: `POST /api/app/reveal` then answers 503. */
   revealControl?: (path: string) => void;
+  /** Export for debug's model checks. */
+  exportChecks?: ModelChecks;
 }
 
 /**

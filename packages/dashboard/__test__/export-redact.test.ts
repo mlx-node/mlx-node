@@ -2,10 +2,10 @@
 
 import { describe, expect, it } from 'vite-plus/test';
 
-import { parseAgentCheck, AGENT_CHECK_PROMPT } from '../src/export/agent-check.js';
 import { isSecretName, ruleSpans, type RuleNames } from '../src/export/detect.js';
 import { FindingTable, redactPieces, type RedactContext } from '../src/export/findings.js';
 import { maskValue } from '../src/export/mask.js';
+import { checkParts, CHECK_SYSTEM, parseAgentCheck, readCheckAnswer } from '../src/export/model-check-text.js';
 import { PictureBox, processFile, type SnapFile } from '../src/export/process.js';
 
 const NAMES: RuleNames = { homes: ['/Users/bob'], user: 'bob', hosts: ['Bobs-Mac.local', 'Bobs-Mac'] };
@@ -18,7 +18,15 @@ function kinds(text: string): Array<[string, string]> {
 }
 
 function ctx(redacted: RedactContext['redacted'], extras: RedactContext['extras'] = []): RedactContext {
-  return { needles: [KEY], names: NAMES, extras, table: new FindingTable(), redacted, counts: new Map() };
+  return {
+    needles: [KEY],
+    names: NAMES,
+    extras,
+    table: new FindingTable(),
+    redacted,
+    counts: new Map(),
+    known: new Set<string>(),
+  };
 }
 
 const ALL = (): boolean => true;
@@ -59,6 +67,45 @@ describe('export rules', () => {
     }
     expect(isSecretName('"client_secret"')).toBe(true);
     expect(isSecretName('modelKey')).toBe(false);
+  });
+
+  it('takes no UUID for a token, and no %XX escape into one', () => {
+    expect(kinds('session 01b30000-0000-7000-8000-000000000001 and 7f7b9b8b-4d6f-4c55-be03-b19c1ad3a01e')).toEqual([]);
+    // The escape is cut off: the folder name alone is the run, as in the plain path.
+    expect(kinds('dir %2Fvar%2Ffolders%2Fn9%2Fkr1m2n3b4v5c6x7z8a9s0d1f2gn%2FT')).toEqual([
+      ['token', 'kr1m2n3b4v5c6x7z8a9s0d1f2gn'],
+    ]);
+    expect(kinds('dir /var/folders/n9/kr1m2n3b4v5c6x7z8a9s0d1f2gn/T')).toEqual([
+      ['token', 'kr1m2n3b4v5c6x7z8a9s0d1f2gn'],
+    ]);
+  });
+
+  it('never takes one of the session ids for a token; a real token beside it still counts', () => {
+    const id = 'toolu_5feceb66ffc86f38d952786c6d696c79';
+    const c = { ...ctx(null), known: new Set([id]) };
+    redactPieces(
+      [`log terminal/${id}.log then Bearer ghp_R3alLook1ngT0kenAAAA1111bbbb2222cccc`],
+      c,
+      { where: 'x', group: 'terminal' },
+      true,
+      false,
+    );
+    expect(c.table.list().map((f) => [f.kind, f.value])).toEqual([
+      ['token', 'ghp_R3alLook1ngT0kenAAAA1111bbbb2222cccc'],
+    ]);
+  });
+
+  it('builds the previews of 16,000 distinct paths in one record quickly', () => {
+    const text = Array.from({ length: 16_000 }, (_, i) => `/Volumes/data/p${i}/f.txt`).join(' ');
+    const c = ctx(null);
+    const started = performance.now();
+    redactPieces([text], c, { where: 'Message 1', group: 'conversation' }, true, false);
+    // Was 6 s before the spans were indexed once per text.
+    expect(performance.now() - started).toBeLessThan(2_000);
+    const list = c.table.list();
+    expect(list).toHaveLength(16_000);
+    expect(list[0]!.preview).toContain('\u0001');
+    expect(list.at(-1)!.preview).toBe('');
   });
 
   it('a user path that is not the home is a path', () => {
@@ -181,9 +228,9 @@ describe('export files', () => {
   });
 });
 
-describe('agent check', () => {
+describe('model check text', () => {
   it('asks for the strict line form and parses it, skipping anything else', () => {
-    expect(AGENT_CHECK_PROMPT).toContain('- <message number> | <kind> | <exact text>');
+    expect(CHECK_SYSTEM).toContain('- <message number> | <kind> | <exact text>');
     const rows = parseAgentCheck(
       [
         'Here is what I found:',
@@ -203,5 +250,27 @@ describe('agent check', () => {
       { message: 3, kind: 'hostname', text: 'db7.corp.internal' },
       { message: 4, kind: 'code', text: 'a | b' },
     ]);
+  });
+
+  it('tells "nothing found" apart from an answer in another form', () => {
+    expect(readCheckAnswer('- none')).toEqual([]);
+    expect(readCheckAnswer('Looks fine to me.')).toBeNull();
+    expect(readCheckAnswer('')).toBeNull();
+    expect(readCheckAnswer('- 1 | name | Ann Lee')).toEqual([{ message: 1, kind: 'name', text: 'Ann Lee' }]);
+  });
+
+  it('cuts the text in parts at line ends, up to the cap, and says how much it covers', () => {
+    const text = Array.from({ length: 100 }, (_, i) => `line ${String(i).padStart(3, '0')} ${'x'.repeat(90)}`).join(
+      '\n',
+    );
+    const all = checkParts(text, 2_000, 100);
+    expect(all.parts.join('')).toBe(text);
+    expect(all.checked).toBe(1);
+    for (const part of all.parts.slice(0, -1)) expect(part.endsWith('\n')).toBe(true);
+    const some = checkParts(text, 2_000, 3);
+    expect(some.parts).toHaveLength(3);
+    expect(some.checked).toBeGreaterThan(0.5);
+    expect(some.checked).toBeLessThan(0.7);
+    expect(text.startsWith(some.parts.join(''))).toBe(true);
   });
 });

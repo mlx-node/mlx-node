@@ -3816,7 +3816,6 @@ export default function Chat(): ReactElement {
           sessionId={conversationId}
           open={exportOpen}
           onOpenChange={setExportOpen}
-          busy={busy}
         />
       ) : null}
       {subjectId !== null ? (

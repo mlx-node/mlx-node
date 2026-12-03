@@ -91,11 +91,17 @@ function pictureMedia(holder: Record<string, unknown>): string | null {
   return holder.type === 'image' ? 'image/png' : null;
 }
 
-/** A key whose value is the app's own id or an opaque hash: no token shapes there. */
-export function opaqueKey(key: string): boolean {
+/** A key whose value is an id (`id`, `toolCallId`, `tool_call_id`, `childIds`). */
+export function idKey(key: string): boolean {
   const lower = key.toLowerCase();
   if (lower === 'id' || key.endsWith('Id') || key.endsWith('ID') || key.endsWith('Ids')) return true;
-  if (lower.endsWith('_id') || lower.endsWith('-id') || lower.endsWith('_ids')) return true;
+  return lower.endsWith('_id') || lower.endsWith('-id') || lower.endsWith('_ids');
+}
+
+/** A key whose value is the app's own id or an opaque hash: no token shapes there. */
+export function opaqueKey(key: string): boolean {
+  if (idKey(key)) return true;
+  const lower = key.toLowerCase();
   return ['signature', 'hash', 'sha', 'sha256', 'digest', 'etag', 'checksum', 'fingerprint'].some((end) =>
     lower.endsWith(end),
   );

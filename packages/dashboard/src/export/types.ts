@@ -65,22 +65,33 @@ export interface ExportScanResponse {
   /** Findings past the list's length. They stay redacted. */
   moreFindings: number;
   personal: PersonalScan;
-  /** The conversation's agent now: loaded in a running process, and whether a turn runs. */
-  agent: { live: boolean; busy: boolean };
+  /** The session's model, from its files; null when they name none. */
+  model: string | null;
+  /** `complete`: every key and token the app holds was read, so all of them are taken out. */
+  keys: { complete: boolean };
+  /** The model "Ask the model to check" uses (the session's when it is loaded, else a loaded chat model); null: none. */
+  check: { model: string | null };
 }
 
-/** One row the agent's check named, as the page sends it back to be redacted. */
+/** One row the model check named, as the page sends it back to be redacted. */
 export interface ExportExtra {
   text: string;
   kind: AgentKind;
 }
 
-/** `POST /api/sessions/:id/export`. `keep`: finding ids to leave as they are. */
+/** A model check that ran: its model and the share of the text it read (0 to 1). */
+export interface ExportCheckRun {
+  model: string;
+  share: number;
+}
+
+/** `POST /api/sessions/:id/export`. `keep`: finding ids to leave as they are. `check`: null when none ran. */
 export interface ExportSaveBody {
   snapshot: string;
   contents: ExportGroup[];
   keep: string[];
   extra: ExportExtra[];
+  check: ExportCheckRun | null;
 }
 
 export interface ExportSaveResponse {
@@ -91,15 +102,36 @@ export interface ExportSaveResponse {
   redactions: Partial<Record<FindingKind, number>>;
   /** The app can show the file in Finder (`POST /api/app/reveal`). */
   canReveal: boolean;
+  /** Every key and token the app holds was read again at the save and taken out. */
+  keysComplete: boolean;
 }
+
+/** One row a model check named. `message`: the message it named, null when none. */
+export interface ExportCheckRow {
+  message: number | null;
+  kind: AgentKind;
+  text: string;
+}
+
+/** `POST /api/sessions/:id/export/check {snapshot}`. */
+export interface ExportCheckStarted {
+  check: string;
+}
+
+/** `GET /api/sessions/:id/export/check/:check`. `share`: how much of the text was read, 0 to 1. */
+export type ExportCheckState =
+  | { state: 'running'; model: string; done: number; parts: number }
+  | { state: 'done'; model: string; rows: ExportCheckRow[]; share: number }
+  | { state: 'failed'; model: string; message: string };
 
 /** `reason` of the export routes' errors. */
 export const NO_REVEAL = 'no-reveal';
 export const EXPORT_EXPIRED = 'export-expired';
 export const EXPORT_TOO_LARGE = 'export-too-large';
+export const CHECK_NO_MODEL = 'no-model';
 
 /** The longest list the scan sends. */
 export const FINDINGS_SHOWN_MAX = 2_000;
-/** The most rows the agent's check may add, and the longest text of one. */
+/** The most rows the model check may add, and the longest text of one. */
 export const EXTRA_MAX = 200;
 export const EXTRA_TEXT_MAX = 200;

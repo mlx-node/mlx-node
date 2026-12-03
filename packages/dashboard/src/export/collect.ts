@@ -1,8 +1,7 @@
 /**
  * The snapshot of one session an export is made from, read on the database worker with synchronous fs: the
  * session's files, its subagents' files, the turn metrics, the engine trace rows of its turns (numbers and names, no
- * text) and the setup the host passes in. Taken once, when the sheet opens: what happens after (the agent check's own
- * turn) is not in it.
+ * text) and the setup the host passes in. Taken once, when the sheet opens: what happens after is not in it.
  */
 
 import { lstatSync, openSync, readdirSync, readSync, closeSync } from 'node:fs';

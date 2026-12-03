@@ -178,6 +178,10 @@ function isRunChar(code: number): boolean {
   return isAlnum(code) || code === 95 || code === 45;
 }
 
+function isHexCode(code: number): boolean {
+  return (code >= 48 && code <= 57) || (code >= 65 && code <= 70) || (code >= 97 && code <= 102);
+}
+
 /** Every place of `word` with no letter, digit or `_` right before or after it, ASCII case ignored. */
 export function wordSpans(text: string, word: string, kind: FindingKind): Span[] {
   const spans: Span[] = [];
@@ -303,6 +307,8 @@ function wordRules(
   let r = 0;
   while (r < core.length) {
     while (r < core.length && !isRunChar(core.charCodeAt(r))) r++;
+    // `%2F` of an encoded path (a Work session's folder name) is a separator, not the start of a run.
+    if (r >= 1 && core[r - 1] === '%' && isHexCode(core.charCodeAt(r)) && isHexCode(core.charCodeAt(r + 1))) r += 2;
     const from = r;
     while (r < core.length && isRunChar(core.charCodeAt(r))) r++;
     if (r > from) {
