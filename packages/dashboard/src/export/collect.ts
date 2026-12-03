@@ -1,0 +1,315 @@
+/**
+ * The snapshot of one session an export is made from, read on the database worker with synchronous fs: the
+ * session's files, its subagents' files, the turn metrics, the engine trace rows of its turns (numbers and names, no
+ * text) and the setup the host passes in. Taken once, when the sheet opens: what happens after (the agent check's own
+ * turn) is not in it.
+ */
+
+import { lstatSync, openSync, readdirSync, readSync, closeSync } from 'node:fs';
+import { join } from 'node:path';
+
+import type { AgentSessionsReader, SessionIndex, SessionRef } from '../agent-sessions/reader.js';
+import { subagentDescendants } from '../agent-sessions/reader.js';
+import type { TranscriptEntry, TurnMetric } from '../agent-sessions/types.js';
+import type { DashboardDb } from '../db/open.js';
+import type { FileFormat, SnapFile } from './process.js';
+import type { ExportGroup } from './types.js';
+
+/** One whole file read is cut here; a session's `updates.jsonl` is about 3 MB as a rule. */
+const FILE_MAX_BYTES = 64 * 1024 * 1024;
+/** A command log longer than this keeps its head and its tail. */
+export const LOG_KEEP_BYTES = 256 * 1024;
+/** Everything read for one snapshot. */
+export const SNAPSHOT_MAX_BYTES = 200 * 1024 * 1024;
+const TRACE_ROWS_MAX = 20_000;
+
+/** The snapshot is past {@link SNAPSHOT_MAX_BYTES}. */
+export class SnapshotTooLargeError extends Error {
+  constructor() {
+    super('This session is too large to export.');
+  }
+}
+
+interface SessionFileSpec {
+  name: string;
+  to: string;
+  group: ExportGroup;
+  format: FileFormat;
+}
+
+/** The session files an export takes, and where each goes. Lock files and every other file stay out. */
+const SESSION_FILES: readonly SessionFileSpec[] = [
+  { name: 'updates.jsonl', to: 'conversation/updates.jsonl', group: 'conversation', format: 'updates' },
+  { name: 'chat_history.jsonl', to: 'conversation/chat_history.jsonl', group: 'conversation', format: 'jsonl' },
+  { name: 'system_prompt.txt', to: 'agent/system_prompt.txt', group: 'agent', format: 'text' },
+  { name: 'prompt_context.json', to: 'agent/prompt_context.json', group: 'agent', format: 'json' },
+  { name: 'events.jsonl', to: 'agent/events.jsonl', group: 'agent', format: 'jsonl' },
+  { name: 'summary.json', to: 'agent/summary.json', group: 'agent', format: 'json' },
+  { name: 'rewind_points.jsonl', to: 'agent/rewind_points.jsonl', group: 'agent', format: 'jsonl' },
+  { name: 'signals.json', to: 'agent/signals.json', group: 'agent', format: 'json' },
+];
+
+/** A regular file (no link, no FIFO) of at most `max` bytes, as text; null when it is not one. */
+function readRegular(path: string, max: number): string | null {
+  try {
+    const st = lstatSync(path);
+    if (!st.isFile() || st.size > max) return null;
+    return readHeadTail(path, st.size, st.size);
+  } catch {
+    return null;
+  }
+}
+
+function readRange(fd: number, from: number, length: number): Buffer {
+  const buffer = Buffer.alloc(length);
+  let read = 0;
+  while (read < length) {
+    const n = readSync(fd, buffer, read, length - read, from + read);
+    if (n === 0) break;
+    read += n;
+  }
+  return buffer.subarray(0, read);
+}
+
+/** The whole file when it fits `keep`, else its head and tail cut at line ends, with a line that says so. */
+function readHeadTail(path: string, size: number, keep: number): string {
+  const fd = openSync(path, 'r');
+  try {
+    if (size <= keep) return readRange(fd, 0, size).toString('utf8');
+    const half = Math.floor(keep / 2);
+    let head = readRange(fd, 0, half).toString('utf8');
+    let tail = readRange(fd, size - half, half).toString('utf8');
+    const headEnd = head.lastIndexOf('\n');
+    if (headEnd > 0) head = head.slice(0, headEnd + 1);
+    const tailStart = tail.indexOf('\n');
+    if (tailStart !== -1) tail = tail.slice(tailStart + 1);
+    const cut = size - Buffer.byteLength(head) - Buffer.byteLength(tail);
+    return `${head}\n[Portato cut ${cut} bytes from the middle of this log]\n\n${tail}`;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function terminalLogs(dir: string): string[] {
+  try {
+    return readdirSync(join(dir, 'terminal'), { withFileTypes: true })
+      .filter((e) => e.isFile() && e.name.endsWith('.log'))
+      .map((e) => e.name)
+      .sort();
+  } catch {
+    return [];
+  }
+}
+
+function readLog(path: string): string | null {
+  try {
+    const st = lstatSync(path);
+    if (!st.isFile()) return null;
+    return readHeadTail(path, st.size, LOG_KEEP_BYTES);
+  } catch {
+    return null;
+  }
+}
+
+/** One readable transcript in markdown: the user's messages numbered from 1, then what the agent did and said. */
+export function transcriptMarkdown(title: string, entries: readonly TranscriptEntry[]): string {
+  const out: string[] = [`# ${title === '' ? 'Conversation' : title}`, ''];
+  let message = 0;
+  for (const entry of entries) {
+    switch (entry.kind) {
+      case 'user':
+        if (entry.continued === true) {
+          out.push('_Continued after a length end._', '');
+          break;
+        }
+        if (entry.interjection !== true) message++;
+        out.push(entry.interjection === true ? '## User (added during the answer)' : `## Message ${message}`, '');
+        out.push(entry.text, '');
+        if (entry.attachments !== undefined && entry.attachments.length > 0) {
+          out.push(`_${entry.attachments.length} attachments._`, '');
+        }
+        break;
+      case 'assistant':
+        out.push('### Agent', '', entry.text, '');
+        break;
+      case 'thinking':
+        out.push('### Thinking', '', entry.text, '');
+        break;
+      case 'tool': {
+        const status = entry.exitCode === undefined ? entry.status : `${entry.status}, exit ${entry.exitCode}`;
+        out.push(`### Tool: ${entry.title} (${status})`, '');
+        if (entry.input !== undefined && entry.input !== '') out.push('```', entry.input, '```', '');
+        if (entry.output !== undefined && entry.output !== '') out.push('```', entry.output, '```', '');
+        break;
+      }
+      case 'turn-end':
+        out.push('---', '');
+        break;
+      default:
+        out.push(`_${entry.kind}_`, '');
+    }
+  }
+  return `${out.join('\n')}\n`;
+}
+
+/** The engine trace rows of the turns of `sessions`: every column but the trace file's name and the cache folder. */
+function traceRows(db: DashboardDb, sessions: readonly string[]): Map<string, string> {
+  const out = new Map<string, string>();
+  const statement = db.sqlite.prepare(
+    `SELECT * FROM traces WHERE client_session = ? ORDER BY ts LIMIT ${String(TRACE_ROWS_MAX)}`,
+  );
+  for (const id of sessions) {
+    const lines: string[] = [];
+    for (const row of statement.all(id)) {
+      const record: Record<string, unknown> = {};
+      for (const [key, value] of Object.entries(row)) {
+        if (key === 'id' || key === 'source_file' || key === 'cold_root') continue;
+        record[key] = typeof value === 'bigint' ? Number(value) : value;
+      }
+      lines.push(JSON.stringify(record));
+    }
+    if (lines.length > 0) out.set(id, `${lines.join('\n')}\n`);
+  }
+  return out;
+}
+
+export interface SessionSource {
+  reader: AgentSessionsReader;
+  ref: SessionRef;
+  /** Read on demand: a detail parse is the heaviest step. */
+  detail: () => { title: string; transcript: TranscriptEntry[]; turns: TurnMetric[] } | null;
+}
+
+/** The files of one session: the parent at the zip root, a child under `subagents/<id>/`. */
+function sessionFiles(source: SessionSource, prefix: string, child: boolean, label: string): SnapFile[] {
+  const files: SnapFile[] = [];
+  const groups = (group: ExportGroup): ExportGroup[] => (child ? ['subagents', group] : [group]);
+  for (const spec of SESSION_FILES) {
+    const raw = readRegular(join(source.ref.dir, spec.name), FILE_MAX_BYTES);
+    if (raw === null) continue;
+    files.push({
+      path: `${prefix}${spec.to}`,
+      groups: groups(spec.group),
+      format: spec.format,
+      raw,
+      label: spec.format === 'updates' ? label : `${label === '' ? '' : `${label}, `}${spec.to}`,
+      messages: spec.format === 'updates',
+    });
+  }
+  const logs = terminalLogs(source.ref.dir);
+  logs.forEach((name, n) => {
+    const raw = readLog(join(source.ref.dir, 'terminal', name));
+    if (raw === null) return;
+    files.push({
+      path: `${prefix}terminal/${name}`,
+      groups: groups('terminal'),
+      format: 'text',
+      raw,
+      label: label === '' ? `Command ${n + 1}` : `${label}, command ${n + 1}`,
+      messages: false,
+    });
+  });
+  const detail = source.detail();
+  if (detail !== null) {
+    files.push({
+      path: `${prefix}conversation/transcript.md`,
+      groups: groups('conversation'),
+      format: 'text',
+      raw: transcriptMarkdown(detail.title, detail.transcript),
+      label: label === '' ? 'Transcript' : `${label}, transcript`,
+      messages: false,
+    });
+    files.push({
+      path: `${prefix}metrics/turns.json`,
+      groups: groups('metrics'),
+      format: 'json',
+      raw: JSON.stringify(detail.turns),
+      label: `${prefix}metrics/turns.json`,
+      messages: false,
+    });
+  }
+  return files;
+}
+
+/** The session an export is taken from, found in one of the two agent homes. */
+export interface SessionPick {
+  reader: AgentSessionsReader;
+  index: SessionIndex;
+  ref: SessionRef;
+}
+
+export interface CollectedSession {
+  files: SnapFile[];
+  model: string | null;
+  subagents: number;
+}
+
+function shortId(id: string): string {
+  let out = '';
+  for (const ch of id) {
+    if (ch === '-') continue;
+    out += ch;
+    if (out.length === 8) break;
+  }
+  return out;
+}
+
+/** Every file of the session and of its subagents, the trace rows of all of them; over the cap it throws. */
+export function collectSession(pick: SessionPick, db: DashboardDb): CollectedSession {
+  const { reader, index, ref } = pick;
+  const detailOf = (id: string): ReturnType<SessionSource['detail']> => {
+    const detail = reader.detail(id);
+    return detail === null ? null : { title: detail.session.title, transcript: detail.transcript, turns: detail.turns };
+  };
+  const parentDetail = reader.detail(ref.id);
+  const files = sessionFiles({ reader, ref, detail: () => detailOf(ref.id) }, '', false, '');
+  const children = subagentDescendants(index, ref.id);
+  const traces = traceRows(db, [ref.id, ...children.map((c) => c.id)]);
+  const parentTraces = traces.get(ref.id);
+  if (parentTraces !== undefined) {
+    files.push({
+      path: 'metrics/traces.jsonl',
+      groups: ['trace'],
+      format: 'jsonl',
+      raw: parentTraces,
+      label: 'metrics/traces.jsonl',
+      messages: false,
+    });
+  }
+  for (const child of children) {
+    const prefix = `subagents/${child.id}/`;
+    const label = `Subagent ${shortId(child.id)}`;
+    files.push(...sessionFiles({ reader, ref: child, detail: () => detailOf(child.id) }, prefix, true, label));
+    const rows = traces.get(child.id);
+    if (rows !== undefined) {
+      files.push({
+        path: `${prefix}metrics/traces.jsonl`,
+        groups: ['subagents', 'trace'],
+        format: 'jsonl',
+        raw: rows,
+        label: `${label}, metrics/traces.jsonl`,
+        messages: false,
+      });
+    }
+  }
+  for (const link of index.childrenOf.get(ref.id) ?? []) {
+    const raw = readRegular(join(ref.dir, 'subagents', link.childId, 'meta.json'), FILE_MAX_BYTES);
+    if (raw === null) continue;
+    files.push({
+      path: `subagents/${link.childId}/meta.json`,
+      groups: ['subagents', 'agent'],
+      format: 'json',
+      raw,
+      label: `Subagent ${shortId(link.childId)}, meta.json`,
+      messages: false,
+    });
+  }
+  let total = 0;
+  for (const file of files) total += Buffer.byteLength(file.raw, 'utf8');
+  if (total > SNAPSHOT_MAX_BYTES) throw new SnapshotTooLargeError();
+  return {
+    files,
+    model: parentDetail?.session.model ?? null,
+    subagents: children.length,
+  };
+}

@@ -4,6 +4,7 @@ import { dispatchWorker } from '../api/dispatch.js';
 import { toFailure, type ApiResponse } from '../api/errors.js';
 import { readWorkIndexSync } from '../chat/index-file.js';
 import { openDashboardDb } from '../db/open.js';
+import { SnapshotStore } from '../export/export.js';
 import { ingestRuntime } from '../ingest/runtime.js';
 import { ingestTraces } from '../ingest/traces.js';
 import { closePrefixCacheWalks } from '../prefix-cache.js';
@@ -39,6 +40,7 @@ export function createDbWorkerEngine(boot: DbWorkerBootstrap): DbWorkerEngine {
     chatAgentHome,
     chatIndexPath,
     scratchFolders,
+    exportDir,
   } = boot;
 
   const dash = openDashboardDb(dbPath);
@@ -98,6 +100,8 @@ export function createDbWorkerEngine(boot: DbWorkerBootstrap): DbWorkerEngine {
     chatSessions: new AgentSessionsReader({ agentHome: chatAgentHome, origin: 'chat' }),
     chatIndex: () => readWorkIndexSync(chatIndexPath),
     scratchFolders,
+    exportDir,
+    exportSnapshots: new SnapshotStore(),
   };
 
   let closed = false;

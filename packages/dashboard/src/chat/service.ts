@@ -724,6 +724,15 @@ export class ChatService {
     return [...out];
   }
 
+  /** Whether a running agent process holds conversation `id`, and whether a turn of it runs now. Synchronous. */
+  agentHolds(id: string): { live: boolean; busy: boolean } {
+    let busy = false;
+    for (const mode of ['chat', 'work'] as const) {
+      for (const a of this.hosts[mode].active()) if (a.sessionId === id && a.busy) busy = true;
+    }
+    return { live: this.hosts.chat.isHot(id) || this.hosts.work.isHot(id), busy };
+  }
+
   /** {@link busyConversations} less the turns already stopping for another cause (a Stop, a cap): a close keeps it. */
   closingConversations(): string[] {
     const out = new Set<string>();

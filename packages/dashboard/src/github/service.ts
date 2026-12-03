@@ -127,6 +127,11 @@ export class GithubService {
     return (await this.#session()).state;
   }
 
+  /** The token of the kept sign-in, when there is one; never a new check. */
+  heldToken(): string | null {
+    return this.#current?.token ?? null;
+  }
+
   /** A state from a check that started after this call: one already running is waited for and its answer dropped. */
   async recheck(): Promise<GhAuthState> {
     const after = this.#seq;

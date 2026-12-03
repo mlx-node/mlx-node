@@ -31,6 +31,7 @@ import type { EngineAction, IngestSummary, MainApiContext } from './api/context.
 import { dispatchMain, isApiPath, routePatternFor, splitSegments } from './api/dispatch.js';
 import { failure, toFailure, type ApiResponse } from './api/errors.js';
 import type { ContextCallsResponse } from './api/handlers/context-calls.js';
+import { EXPORT_SAVE_ROUTE, EXPORT_SCAN_ROUTE, readExportSaveBody } from './api/handlers/export.js';
 import { probeHostGpu } from './api/handlers/host.js';
 import { answerPromptPictures, PROMPT_PICTURES_ROUTE } from './api/handlers/sessions.js';
 import { AppUpdateFeed, readAppUpdateState, type AppUpdateAction } from './app-update.js';
@@ -43,14 +44,16 @@ import { KeyringSecretStore, type SecretStore } from './chat/providers/secrets.j
 import { ProvidersService } from './chat/providers/service.js';
 import type { ProviderId } from './chat/providers/types.js';
 import { redactDeep, redactEntry } from './chat/redact.js';
+import { noBody } from './chat/route-input.js';
 import { ChatService, webServerScript, type AgentResolution } from './chat/service.js';
 import { readPathEnv } from './chat/skills/cli-check.js';
 import type { AppEnd, ChatHostEvent, ConversationEvent } from './chat/types.js';
 import type { GitDeps } from './chat/work-git.js';
 import { CodingAgentsService } from './coding-agents.js';
 import type { CodingAgentsOptions } from './coding-agents.js';
-import { buildDebugReport, hostSystem, type DebugSystem } from './debug-report.js';
 import { DownloadManager, type DownloadEvent } from './download.js';
+import { exportHostInput } from './export/host.js';
+import { hostNames, type ScrubSystem } from './export/scrub.js';
 import { GithubService, type GithubDeps } from './github/service.js';
 import { createLiveWatcher, type LiveEvent } from './live.js';
 import { defaultModelsDir } from './models.js';
@@ -184,8 +187,12 @@ export interface DashboardRuntimeOptions {
    * data was there before this start, default whether the database file existed.
    */
   whatsNew?: { path?: string; version?: string; earlierData?: boolean };
-  /** Tests: this computer as the debug report sees it. Default: the real one, with the Work home. */
-  debugSystem?: Partial<DebugSystem>;
+  /** Where Export for debug saves its zip. Default `Downloads` in the Work home. Tests and the dev harness pass a temp folder. */
+  exportDir?: string;
+  /** Tests: this computer's names as Export for debug replaces them. Default: the real ones, with the Work home. */
+  exportNames?: Partial<ScrubSystem>;
+  /** Shows a saved export in Finder, through MAIN. Without it `POST /api/app/reveal` answers 503 and the page hides the button. */
+  revealControl?: (path: string) => void;
 }
 
 /** One API call, addressed the way `fetch` would address it. */
@@ -380,6 +387,7 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
     chatAgentHome: paths.chatAgent,
     chatIndexPath: paths.conversations,
     scratchFolders: paths.scratchFolders,
+    exportDir: opts.exportDir ?? join(chatOpts.homeDir ?? homedir(), 'Downloads'),
   };
   const worker = opts.inProcessWorker
     ? startInProcessDbWorker(workerBoot)
@@ -494,24 +502,21 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
     whatsNew,
     appUpdate,
     appUpdateControl: opts.appUpdateControl,
-    debugReport: (model) =>
-      buildDebugReport(
-        {
-          version: appVersion,
-          system: { ...hostSystem(workHome), ...opts.debugSystem },
-          modelsDir,
-          tracesDir,
-          workAgentHome: agentHome,
-          chatAgentHome: paths.chatAgent,
-          live: () => live.readNow(),
-          chatState: () => chat.state(),
-          readEndpoint,
-          needles: () => chat.redactionNeedles(),
-          github: async () => (await github.auth()).kind,
-        },
-        model,
-      ),
+    revealControl: opts.revealControl,
   };
+  const exportHost = () =>
+    exportHostInput({
+      needles: () => chat.redactionNeedles(),
+      githubToken: () => github.heldToken(),
+      env: workBase,
+      home: workHome,
+      names: { ...hostNames(workHome), ...opts.exportNames },
+      version: appVersion,
+      chatState: async () => {
+        const state = await chat.state();
+        return { agent: { tag: state.agent.tag }, models: state.models };
+      },
+    });
 
   // The boot ingest runs inside the worker; only the periodic rescan is driven
   // from here. It is the backstop of the live watcher's ingest, and reports to it.
@@ -590,6 +595,31 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
                 signal,
               ),
           );
+        }
+        if (route?.pattern === EXPORT_SCAN_ROUTE) {
+          // The worker holds no secret: the app's keys and tokens go with the call, and the page's body never does.
+          if (c.bodyError !== undefined) return failure('E_BAD_REQUEST', c.bodyError);
+          try {
+            noBody(c.body);
+          } catch {
+            return failure('E_BAD_REQUEST', 'This request takes no body.');
+          }
+          const id = decodeURIComponent(splitSegments(url.pathname)[2]!);
+          const host = await exportHost();
+          const response = await worker.call(
+            { method: c.method, path: c.path, body: { host }, route: route.pattern },
+            signal,
+          );
+          if (!response.ok) return response;
+          return { ...response, body: { ...(response.body as object), agent: chat.agentHolds(id) } };
+        }
+        if (route?.pattern === EXPORT_SAVE_ROUTE) {
+          if (c.bodyError !== undefined) return failure('E_BAD_REQUEST', c.bodyError);
+          const body = readExportSaveBody(c.body);
+          if (typeof body === 'string') return failure('E_BAD_REQUEST', body);
+          const response = await worker.call({ method: c.method, path: c.path, body, route: route.pattern }, signal);
+          if (!response.ok) return response;
+          return { ...response, body: { ...(response.body as object), canReveal: opts.revealControl !== undefined } };
         }
         if (route?.thread === 'worker') {
           const text = c.method === 'GET' ? sessionTextRoute(url.pathname) : null;
