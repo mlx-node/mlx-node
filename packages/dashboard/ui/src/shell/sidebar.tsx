@@ -12,6 +12,7 @@ import { chatEntryPath, useChatHost } from '../pages/chat/use-chat-host';
 import { type AppRoute, NAV_ROUTES, NAV_SECTIONS } from './routes';
 import styles from './sidebar.module.css';
 import { StatusFooter } from './status-footer';
+import { UpdateNotice } from './update-notice';
 import type { ShellStatus } from './use-shell-status';
 
 export interface SidebarProps {
@@ -157,6 +158,9 @@ export function Sidebar({ status, rail }: SidebarProps): ReactElement {
             })}
           </LayoutGroup>
         </nav>
+      </div>
+      <div className={styles.update} data-mode={rail ? 'rail' : 'expanded'}>
+        <UpdateNotice rail={rail} activity={status.chat} />
       </div>
       <StatusFooter status={status} rail={rail} />
     </aside>

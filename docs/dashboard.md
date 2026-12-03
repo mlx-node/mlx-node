@@ -1063,6 +1063,23 @@ the page is visible, has had 700 ms to settle, and no other dialog (the palette,
 in the app shell, so it never opens over `/welcome`. With an in-memory database (tests) nothing is kept and it never
 opens by itself.
 
+### Update notice
+
+MAIN tells the user once per version when an update is ready (macOS `ready`, Linux notify-only `available`):
+`src/main/update-notice.ts` in the desktop package keeps the version told in `~/.mlx-node/desktop/update-notice.json`
+(`{"version":1,"announced":"X.Y.Z"}`, 0600). With a Portato window focused the window toasts it ("Portato X is ready",
+Restart; Linux "Portato X is out", Download); otherwise MAIN shows a system notification whose click shows the window.
+MAIN posts `{type:'mlx-app-update', state}` to the Control Panel on every updater change and after every fork; the
+runtime keeps it (`src/app-update.ts`), answers `GET /api/app/update`, and pushes it on the live channel as
+`{type:'app-update', state}`. `POST /api/app/update` `{action: restart|check|download|seen}` goes back to MAIN as
+`{type:'mlx-app-update', action}`, checked by the broker like `mlx-engine`; outside the app it answers 503.
+
+The sidebar shows a card above the status footer while a download runs, when an update is ready, or when a Linux
+version is out (`ui/src/shell/update-notice.tsx`, `ui/src/components/arc-x/update-card/`, adapted from the Arc Pro
+component trial-banner). × folds it into a pill until the app restarts; the rail shows an icon with a dot that opens the
+card in a popover. With answers running, Restart asks first. Settings shows an Updates row under its header. In the dev
+harness `MLX_DEV_APP_UPDATE` fakes the state (see `scripts/dev-dashboard.ts`).
+
 ### Fonts
 
 The Fonts group of Settings, Appearance (`ui/src/pages/settings/fonts-section.tsx`) sets a font and a size for

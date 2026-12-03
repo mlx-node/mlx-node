@@ -16,6 +16,7 @@ import { CodingTab } from './settings/coding';
 import { DataTab } from './settings/data';
 import { LicensesTab } from './settings/licenses';
 import styles from './settings/settings.module.css';
+import { UpdatesRow } from './settings/updates';
 
 type Section = 'appearance' | 'coding' | 'data' | 'licenses';
 
@@ -82,6 +83,7 @@ export default function Settings(): ReactElement {
             </Button>
           }
         />
+        <UpdatesRow />
         <Tabs value={section} onValueChange={open}>
           <TabsList aria-label={SETTINGS.tabs.label}>
             {SECTIONS.map((item) => (
