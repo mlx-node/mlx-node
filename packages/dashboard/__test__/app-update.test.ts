@@ -56,7 +56,7 @@ describe('the app update state', () => {
     ['a key too many', { ...READY, extra: true }],
     ['a key missing', { ...READY, checkedAt: undefined }],
     ['an unknown status', { ...READY, status: 'installed' }],
-    ['an unknown mode', { ...READY, mode: 'store' }],
+    ['an unknown mode', { ...READY, mode: 'winget' }],
     ['a percent over 100', { ...READY, percent: 101 }],
     ['a fractional percent', { ...READY, percent: 4.5 }],
     ['a version with a space', { ...READY, version: '0.0.29 beta' }],

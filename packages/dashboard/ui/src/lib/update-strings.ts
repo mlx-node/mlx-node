@@ -54,6 +54,7 @@ export const UPDATE = {
     installing: 'Restarting to update…',
     error: 'Update failed',
     winget: 'Updates come from WinGet',
+    store: 'Updates come from the Microsoft Store',
     check: 'Check for updates',
     restart: 'Restart to update',
     download: 'Download',

@@ -190,7 +190,7 @@ describe('the notice', () => {
   });
 
   it('posts states the Control Panel accepts, in every mode', async () => {
-    for (const mode of ['install', 'notify', 'none'] as const) {
+    for (const mode of ['install', 'notify', 'store', 'none'] as const) {
       const { notice, set, fake } = harness(mode);
       fake.focused = true;
       await notice.start();

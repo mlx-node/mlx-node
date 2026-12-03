@@ -289,6 +289,7 @@ export function useUpdateRow(platform: string | undefined): {
 } | null {
   const state = useAppUpdate();
   if (state === undefined) return null;
+  if (state.mode === 'store') return { text: UPDATE.settings.store, action: null, busy: false };
   if (state.status === 'disabled' || state.mode === 'none') {
     return platform === 'win32' ? { text: UPDATE.settings.winget, action: null, busy: false } : null;
   }

@@ -1676,7 +1676,7 @@ export interface AppUpdateState {
   /** 0 to 100 while `downloading`. */
   percent: number | null;
   /** `install`: macOS downloads and installs. `notify`: Linux only says a version is out. `none`: no updates. */
-  mode: 'install' | 'notify' | 'none';
+  mode: 'install' | 'notify' | 'store' | 'none';
   /** The version this window toasts once; null when there is none to toast. */
   announce: string | null;
   checkedAt: number | null;

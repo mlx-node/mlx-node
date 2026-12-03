@@ -834,7 +834,7 @@ async function bootstrap(): Promise<void> {
 
   const noticePath = updateNoticeFile(resolveMlxNodeHome());
   updateNotice = createUpdateNotice({
-    mode: !updateEnabled || windowsStore ? 'none' : isLinux ? 'notify' : 'install',
+    mode: windowsStore ? 'store' : !updateEnabled ? 'none' : isLinux ? 'notify' : 'install',
     read: () => ({
       status: updates?.status() ?? 'disabled',
       version: updates?.version() ?? null,

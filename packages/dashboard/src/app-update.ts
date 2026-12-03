@@ -15,8 +15,11 @@ export type AppUpdateStatus =
   | 'installing'
   | 'error';
 
-/** `install`: the app downloads and installs (macOS). `notify`: it only says a version is out (Linux). `none`: no updates. */
-export type AppUpdateMode = 'install' | 'notify' | 'none';
+/**
+ * `install`: the app downloads and installs (macOS). `notify`: it only says a version is out (Linux). `store`: the
+ * Microsoft Store updates it. `none`: no updates.
+ */
+export type AppUpdateMode = 'install' | 'notify' | 'store' | 'none';
 
 export interface AppUpdateState {
   status: AppUpdateStatus;
@@ -45,7 +48,7 @@ const STATUSES: readonly AppUpdateStatus[] = [
   'installing',
   'error',
 ];
-const MODES: readonly AppUpdateMode[] = ['install', 'notify', 'none'];
+const MODES: readonly AppUpdateMode[] = ['install', 'notify', 'store', 'none'];
 const ACTIONS: readonly AppUpdateAction[] = ['restart', 'check', 'download', 'seen'];
 const STATE_KEYS = ['status', 'version', 'percent', 'mode', 'announce', 'checkedAt'];
 const VERSION_MAX = 32;

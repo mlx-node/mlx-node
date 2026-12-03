@@ -25,8 +25,11 @@ export interface AppUpdateState {
   checkedAt: number | null;
 }
 
-/** `install`: the app downloads and installs (macOS). `notify`: it only says a version is out (Linux). `none`: no updates. */
-export type AppUpdateMode = 'install' | 'notify' | 'none';
+/**
+ * `install`: the app downloads and installs (macOS). `notify`: it only says a version is out (Linux). `store`: the
+ * Microsoft Store updates it. `none`: no updates.
+ */
+export type AppUpdateMode = 'install' | 'notify' | 'store' | 'none';
 
 export type NoticeForm = 'window' | 'system';
 
