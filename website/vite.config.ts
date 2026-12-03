@@ -38,6 +38,8 @@ export default defineConfig({
         // routes.tsx imports every page of the app; highlighted-code.tsx starts a worker.
         'shell/routes.tsx': at('./src/portato/routes-table.ts'),
         'components/arc-x/code-panel/highlighted-code.tsx': at('./src/portato/highlighted-code.static.tsx'),
+        // A Work row's command and diff output would ask for syntax colors the site cannot draw at build time.
+        'lib/run-code.ts': at('./src/portato/run-code.site.ts'),
         // A sent picture's tiles: the app's own, read from the site's copies, and marked for the picture island.
         'components/arc-x/image-tile/image-tile.tsx': at('./src/portato/image-tile.site.tsx'),
         'components/arc-x/picture-strip/picture-strip.tsx': at('./src/portato/picture-strip.site.ts'),
