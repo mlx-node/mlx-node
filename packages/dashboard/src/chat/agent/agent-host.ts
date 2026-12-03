@@ -96,6 +96,7 @@ import {
 import type { ProviderSource } from '../providers/source.js';
 import type { ProviderId } from '../providers/types.js';
 import { needleList } from '../redact.js';
+import { HELP_SKILL_BUNDLE, HELP_SKILL_FILE } from '../skills/manifest.js';
 import { stepLevel } from '../thinking-levels.js';
 import { EFFORT_CONFIG_ID, modelThinking } from '../thinking.js';
 import {
@@ -134,6 +135,7 @@ import {
 } from '../types.js';
 import { parseWebResultText, type WebResult } from '../web/result-text.js';
 import { editLanding, type WorkFolderCheck } from '../work-folder.js';
+import { aboutSession, machineFacts, type MachineFacts, type ModelFacts } from './about.js';
 import { ActivityTracker, type ScheduleDeleting, wakeDueOf, type WakeDue } from './activity-tracker.js';
 import { AddressLedger, writeLedgerFile } from './address-ledger.js';
 import { type AgentEntriesEvent, AgentWatches, readAgentUpdates } from './agent-watch.js';
@@ -636,8 +638,10 @@ export interface AgentHostOptions {
   readEndpoint: EndpointReader;
   providers: ProviderSource;
   clientVersion: string;
-  /** Chat: the system prompt (`chatPrompt(skill)`). */
+  /** Chat: the system prompt (`chatPrompt(skills)`); each session adds its About block. */
   chatPrompt?: string;
+  /** The machine facts of the About block; read from `node:os` once when absent. */
+  machine?: MachineFacts;
   /** Chat: how the agent starts the web tool server. */
   webServer?: { command: string; script: string };
   extraCaCerts?: string;
@@ -651,7 +655,7 @@ export interface AgentHostOptions {
   agentHome: string;
   /** Work: the folder the agent stores a session in, as the sessions reader finds it; null when it finds none. */
   sessionDir?: (sessionId: string) => string | null;
-  /** Work: the user's home. */
+  /** The user's home: Work's folder rule, and the About block's `~`. */
   homeDir?: string;
   /** Work: the folder rule, applied again right before `session/new` and `session/load`. */
   checkCwd?: (path: string) => Promise<WorkFolderCheck>;
@@ -969,6 +973,8 @@ interface Running {
   guardHook: string | null;
   /** Work: this process answered `_x.ai/subagent/message` as not found (an agent without the feature on). */
   messagesOff: boolean;
+  /** The endpoint file's facts per model id at this start, for the About block: never the token or the url. */
+  catalog: ReadonlyMap<string, ModelFacts>;
 }
 
 export interface CreateInput {
@@ -1016,6 +1022,7 @@ export class AgentHost {
   private failure: ChatFailure | null = null;
   /** Work: the PDF tool's files were written at the last start (false: a file of the person's holds a name); null before one. */
   private pdfToolOpen: boolean | null = null;
+  private machine: MachineFacts | null = null;
   /** Work: the app's `read-pdf`, as the last agent start found it in the agent home; null when that file is not the app's. */
   private appWorkflow: AppWorkflow | null = null;
   private running: Running | null = null;
@@ -1660,7 +1667,7 @@ export class AgentHost {
     saveLedgerFile(ledgerFile, []);
     this.sessionsNew += 1;
     try {
-      const params = this.newParams(cwd, input.modelId, web, ledgerFile);
+      const params = this.newParams(running, cwd, input.modelId, web, ledgerFile);
       reply = readSessionReply(await this.call(running, 'session/new', params, ACP_TIMEOUTS['session/new']));
       if (reply.sessionId === null) throw new AgentHostError('agent-protocol-error');
     } catch (error) {
@@ -2581,6 +2588,9 @@ export class AgentHost {
         launch,
         guardHook: guardName === null ? null : workGuardHookName(guardName),
         messagesOff: false,
+        catalog: new Map(
+          endpoint.models.map((m) => [m.name, { format: m.format, variant: m.variant, path: m.path }] as const),
+        ),
       };
     } finally {
       if (this.launchingProcess === proc) this.launchingProcess = null;
@@ -2947,13 +2957,33 @@ export class AgentHost {
     return this.mode === 'chat' ? this.opts.providers.chatWeb() : NO_WEB;
   }
 
-  private newParams(cwd: string, modelId: string, web: ChatWebEnv, ledgerFile: string | null): Record<string, unknown> {
+  private newParams(
+    running: Running,
+    cwd: string,
+    modelId: string,
+    web: ChatWebEnv,
+    ledgerFile: string | null,
+  ): Record<string, unknown> {
+    this.machine ??= this.opts.machine ?? machineFacts();
+    const about = aboutSession({
+      appVersion: this.opts.clientVersion,
+      mode: this.mode,
+      machine: this.machine,
+      modelId,
+      model: running.catalog.get(modelId) ?? null,
+      contextTokens: running.models.find((m) => m.modelId === modelId)?.contextTokens ?? null,
+      home: this.opts.homeDir ?? homedir(),
+    });
     if (this.mode === 'work') {
+      const pluginDirs = this.opts.providers.workPluginDirs();
+      const help = join(this.opts.paths.plugins, HELP_SKILL_BUNDLE);
       return workSessionParams({
         cwd,
         modelId,
         guardDir: this.opts.paths.workGuard,
-        pluginDirs: this.opts.providers.workPluginDirs(),
+        pluginDirs,
+        about,
+        helpSkill: pluginDirs.includes(help) ? join(help, ...HELP_SKILL_FILE.split('/')) : null,
       });
     }
     if (this.opts.chatPrompt === undefined || this.opts.webServer === undefined || ledgerFile === null) {
@@ -2966,6 +2996,7 @@ export class AgentHost {
       web,
       extraCaCerts: this.opts.extraCaCerts,
       prompt: this.opts.chatPrompt,
+      about,
       pluginDir: pluginDir(this.opts.paths, CHAT_SKILL_PLUGIN),
       ledgerFile,
     });
@@ -3070,7 +3101,7 @@ export class AgentHost {
     const web = this.sessionWeb();
     session.web = web;
     this.saveLedger(session);
-    const params = loadSessionParams(this.newParams(cwd, load.modelId, web, session.ledgerFile), session.id);
+    const params = loadSessionParams(this.newParams(running, cwd, load.modelId, web, session.ledgerFile), session.id);
     let answer: unknown;
     if (soft) {
       const call = running.process.client.start('session/load', params, null);

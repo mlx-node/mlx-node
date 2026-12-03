@@ -23,6 +23,7 @@ import type { ProvidersService } from '../chat/providers/service.js';
 import type { ChatService } from '../chat/service.js';
 import type { CodingAgentsService } from '../coding-agents.js';
 import type { DashboardDb } from '../db/open.js';
+import type { DebugReportResponse } from '../debug-report.js';
 import type { DownloadManager } from '../download.js';
 import type { GithubService } from '../github/service.js';
 import type { LiveWatcher } from '../live.js';
@@ -105,6 +106,8 @@ export interface MainApiContext extends ApiPaths {
   appUpdate?: AppUpdateFeed;
   /** Hands the window's update action to MAIN. Absent outside the desktop app: `POST /api/app/update` then answers 503. */
   appUpdateControl?: (action: AppUpdateAction) => void;
+  /** Settings > Data > Copy debug report; `model` is the page's selected model, kept only when the app knows it. */
+  debugReport?: (model: string | null) => Promise<DebugReportResponse>;
 }
 
 /**

@@ -42,6 +42,7 @@ function fetchThrough(
     webServer,
     web,
     prompt: '',
+    about: '',
     pluginDir: '',
     ledgerFile,
   });

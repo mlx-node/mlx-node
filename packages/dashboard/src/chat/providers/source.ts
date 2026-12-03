@@ -12,7 +12,7 @@ export interface ProviderSource {
   chatWeb(): ChatWebEnv;
   /** Key variables of the selected providers for the Work agent env (name → key). */
   workKeys(): Record<string, string>;
-  /** Installed and verified provider skill folders for Work sessions. */
+  /** Installed and verified skill folders for Work sessions: the Portato help bundle first, then the providers. */
   workPluginDirs(): string[];
   /** Redaction needles: every current and retired provider key. */
   secretNeedles(): string[];
