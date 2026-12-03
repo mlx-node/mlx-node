@@ -247,6 +247,9 @@ describe('dashboard runtime — route ownership', () => {
       'GET /api/runtime/live',
       'POST /api/engine/start',
       'POST /api/engine/stop',
+      'POST /api/sessions/:id/export/check',
+      'GET /api/sessions/:id/export/check/:check',
+      'DELETE /api/sessions/:id/export/check/:check',
       'GET /api/chat/state',
       'POST /api/chat/conversations',
       'POST /api/chat/conversations/:id/prompt',
@@ -307,7 +310,7 @@ describe('dashboard runtime — route ownership', () => {
       'POST /api/app/whats-new/seen',
       'GET /api/app/update',
       'POST /api/app/update',
-      'GET /api/app/debug-report',
+      'POST /api/app/reveal',
     ]);
   });
 

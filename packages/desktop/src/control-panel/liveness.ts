@@ -132,6 +132,26 @@ export function readEngineMessage(value: unknown): EngineMessage | 'invalid' | n
   return { type: 'mlx-engine', action };
 }
 
+/** The sheet's Show in Finder for a saved debug export, posted by the panel on the parent port. */
+export interface RevealMessage {
+  type: 'mlx-reveal';
+  path: string;
+}
+
+/**
+ * `{type: 'mlx-reveal', path}` with exactly those two keys and a path of 1 to 4096 characters; `invalid` for any
+ * other message of that type; null for a message of another type. The place and name of the file are MAIN's check.
+ */
+export function readRevealMessage(value: unknown): RevealMessage | 'invalid' | null {
+  if (typeof value !== 'object' || value === null) return null;
+  const v = value as Record<string, unknown>;
+  if (v.type !== 'mlx-reveal') return null;
+  if (Object.keys(v).length !== 2 || typeof v.path !== 'string' || v.path.length === 0 || v.path.length > 4096) {
+    return 'invalid';
+  }
+  return { type: 'mlx-reveal', path: v.path };
+}
+
 /** MAIN's ping, as the child reads it. */
 export function readPing(value: unknown): PingMessage | null {
   if (typeof value !== 'object' || value === null) return null;

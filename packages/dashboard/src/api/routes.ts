@@ -63,7 +63,6 @@ import {
 } from './handlers/chat.js';
 import { handleCodingAgents, handleCodingAgentAction } from './handlers/coding-agents.js';
 import { handleContextCalls } from './handlers/context-calls.js';
-import { handleDebugReport } from './handlers/debug-report.js';
 import {
   handleDownloadAdoptPlan,
   handleDownloadLocatePlan,
@@ -73,6 +72,15 @@ import {
   handleDownloadsList,
 } from './handlers/downloads.js';
 import { handleEngineStart, handleEngineStop } from './handlers/engine.js';
+import {
+  handleExportCheckCancel,
+  handleExportCheckStart,
+  handleExportCheckState,
+  handleExportCheckText,
+  handleExportSave,
+  handleExportScan,
+  handleReveal,
+} from './handlers/export.js';
 import { handleGithubAuth, handleGithubAuthRecheck, handleGithubRefs } from './handlers/github.js';
 import { handleHealth } from './handlers/health.js';
 import { handleHost } from './handlers/host.js';
@@ -227,6 +235,14 @@ export const ROUTES: Route[] = [
   workerRoute('GET', '/api/sessions/:id/pictures/:call/:n', handleSessionPicture),
   // The transport answers its live keys from the Chat service first (`runtime.ts`); the worker reads the disk ones.
   workerRoute('GET', '/api/sessions/:id/prompt-pictures', handleSessionPromptPictures),
+  // Export for debug: the session files read and the zip written with synchronous fs. The transport adds the app's
+  // secrets and the setup to the scan call before it goes to the worker (`runtime.ts`).
+  workerRoute('POST', '/api/sessions/:id/export/scan', handleExportScan),
+  workerRoute('POST', '/api/sessions/:id/export', handleExportSave),
+  workerRoute('POST', '/api/sessions/:id/export/check-text', handleExportCheckText),
+  mainRoute('POST', '/api/sessions/:id/export/check', handleExportCheckStart),
+  mainRoute('GET', '/api/sessions/:id/export/check/:check', handleExportCheckState),
+  mainRoute('DELETE', '/api/sessions/:id/export/check/:check', handleExportCheckCancel),
   workerRoute('PATCH', '/api/sessions/:id', handleSessionRename),
   workerRoute('DELETE', '/api/sessions/:id', handleSessionDelete),
   // Chat routes own agent processes and their streams, so they live with the transport. Only the list reads the
@@ -297,6 +313,6 @@ export const ROUTES: Route[] = [
   // The app's own update: MAIN's last state in memory, and a message to MAIN.
   mainRoute('GET', '/api/app/update', handleAppUpdate),
   mainRoute('POST', '/api/app/update', handleAppUpdateAction),
-  // Reads small files and the tails of logs with async fs, and asks the Chat service; no database.
-  mainRoute('GET', '/api/app/debug-report', handleDebugReport),
+  // Show a saved debug export in Finder: a message to MAIN.
+  mainRoute('POST', '/api/app/reveal', handleReveal),
 ];

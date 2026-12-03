@@ -2127,7 +2127,7 @@ describe('Chat page: the / command list', () => {
     focusComposer();
     type('/');
     await waitFor(() => listNames().length > 0);
-    expect(listNames()).toEqual(['/compact', '/context', '/fork', '/recap', '/rewind']);
+    expect(listNames()).toEqual(['/compact', '/context', '/export-for-debug', '/fork', '/recap', '/rewind']);
     expect(composer().getAttribute('aria-expanded')).toBe('true');
     key(composer(), { key: 'Escape' });
     expect(listNames()).toEqual([]);
@@ -2222,7 +2222,7 @@ describe('Chat page: the / command list', () => {
     await waitFor(() => listNames().length > 0);
     expect(composer().value).toBe('/ fix it');
     expect(document.activeElement).toBe(composer());
-    expect(listNames()).toEqual(['/compact', '/context', '/fork', '/recap', '/rewind']);
+    expect(listNames()).toEqual(['/compact', '/context', '/export-for-debug', '/fork', '/recap', '/rewind']);
   });
 
   // Mutation: clear the whole draft when an app command runs → the words after the command are lost.

@@ -16,7 +16,7 @@
  * debounced.
  */
 
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { lstatSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -809,6 +809,19 @@ async function bootstrap(): Promise<void> {
       else if (action === 'check') updates?.check();
       else if (action === 'restart') updates?.restartAndInstall();
       else openReleasePage();
+    },
+    reveal: {
+      downloadsDir: () => app.getPath('downloads'),
+      isFile: (path) => {
+        try {
+          return lstatSync(path).isFile();
+        } catch {
+          return false;
+        }
+      },
+      show: (path) => {
+        if (!quitting) shell.showItemInFolder(path);
+      },
     },
     record: (row) => ledger.record(row),
   });

@@ -62,6 +62,8 @@ const JS_URL_PREFIXES = [
   'https://cli.github.com',
   // What's new: Full changelog.
   'https://portato.si/changelog',
+  // Export for debug: Open an issue.
+  'https://github.com/mlx-node/mlx-node/issues/new',
 ];
 
 function endsWith(name: string, suffix: string): boolean {

@@ -40,7 +40,7 @@ Read these only when the user asks and the fact is not in "About this session". 
   `ls -t ~/.mlx-node/metrics/runtime/live-*.json | head -n 1`
 - Size of the weights: `du -sh <weights folder>`, with the folder from "About this session" or from the Models page. A GGUF model is one file; use `ls -lh <file>`.
 - A model's own facts (layers, experts, quantization): `config.json` in an MLX weights folder. A GGUF file has them inside; do not parse it.
-- Agent version: the debug report names the one in use. `~/.mlx-node/bin/mlx-agent.tag` holds only the version of the downloaded copy; the app can also use a copy inside the app.
+- Agent version: `setup.json` in the Export for debug zip names the one in use. `~/.mlx-node/bin/mlx-agent.tag` holds only the version of the downloaded copy; the app can also use a copy inside the app.
 
 Never read `~/.mlx-node/desktop/inference.json`. It lists every model on disk next to the engine token. The facts it would give are in "About this session".
 

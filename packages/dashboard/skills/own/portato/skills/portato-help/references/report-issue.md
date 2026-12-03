@@ -14,8 +14,8 @@ Issues go to the public repository https://github.com/mlx-node/mlx-node. Anyone 
 ## Steps
 
 1. Ask what happened, the steps to get there, what the user expected and what they saw. Ask for the exact error text.
-2. Ask the user to open Settings > Data, press Show in the Debug report row to read it, then press Copy debug report and paste it here. If that fails, in Work follow `debug-report.md`.
-3. Write the title and body with the template below. Take the mode, model and version from "About this session" and from the debug report.
+2. Tell the user, in these words: "Type /export-for-debug in the conversation that failed (or use Export for debug… in the ⋯ menu of the session on the Sessions page). I can help you check it for private data." You cannot open it yourself. If that fails, in Work follow `debug-report.md`.
+3. Write the title and body with the template below. Take the mode, model and version from "About this session".
 4. Show the whole title and body. Ask: "File this issue now?" Wait for a yes.
 5. After the yes, file it (Work) or give the link (Chat). Both are below.
 
@@ -41,12 +41,8 @@ Issues go to the public repository https://github.com/mlx-node/mlx-node. Anyone 
 - Portato version: <version>
 - OS: <OS and version as the user gives it, chip, memory>
 
-### Debug report
-<details><summary>Debug report</summary>
-
-<the text from Settings > Data > Copy debug report>
-
-</details>
+### Debug export
+The zip from Export for debug is attached.
 ```
 
 Title: short and plain, for example "Engine stops when a long PDF is attached in Chat".
@@ -63,10 +59,10 @@ Title: short and plain, for example "Engine stops when a long PDF is attached in
    `--web` opens the filled form in the browser. The user reads it there and submits it.
 3. Delete the temporary file.
 
-- Never add `--attach` unless the user picked a file for it.
+- The user attaches the zip in the browser form. Never attach a file yourself.
 - Never add `--label` or `--assignee`.
 - Never use a gist or a paste site.
-- If the body is longer than about 6,000 characters, the browser link can fail. Then leave the debug report out of the body, file with `--web`, and ask the user to paste the report as the first comment.
+- If the body is longer than about 6,000 characters, the browser link can fail. Then make it shorter: the zip holds the details.
 
 If gh is missing or signed out (Settings > Coding > GitHub CLI shows it), or the command fails, do not sign in for the user. Give the link below instead.
 

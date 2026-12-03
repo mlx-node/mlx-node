@@ -1,0 +1,174 @@
+/* A dialog of a few steps. Two classes so the width wins over the dialog's own 440 px. */
+.sheet.sheet {
+  width: min(calc(100vw - var(--space-8)), 640px);
+}
+
+.progress {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-4);
+  margin: calc(var(--space-6) * -1) calc(var(--space-6) * -1) var(--space-5);
+  padding: var(--space-3) var(--space-6);
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.list {
+  display: flex;
+  min-width: 0;
+  gap: var(--space-4);
+  margin: 0;
+  padding: 0;
+  overflow-x: auto;
+  list-style: none;
+  scrollbar-width: none;
+}
+
+.list::-webkit-scrollbar {
+  display: none;
+}
+
+.item {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: var(--space-2);
+  color: var(--text-muted);
+  font-size: var(--text-xs);
+  line-height: var(--leading-body);
+  white-space: nowrap;
+  transition: color var(--duration-standard) var(--ease-standard);
+}
+
+/* Labels keep their medium-weight width, so the current step never nudges the others. */
+.label {
+  display: inline-flex;
+  flex-direction: column;
+}
+
+.label::after {
+  height: 0;
+  overflow: hidden;
+  content: attr(data-label);
+  font-weight: 500;
+  visibility: hidden;
+  user-select: none;
+  pointer-events: none;
+}
+
+.marker {
+  display: grid;
+  width: 1.25rem;
+  height: 1.25rem;
+  place-items: center;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-pill);
+  color: var(--text-muted);
+  font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
+  transition:
+    border-color var(--duration-standard) var(--ease-standard),
+    background-color var(--duration-standard) var(--ease-standard),
+    color var(--duration-standard) var(--ease-standard);
+}
+
+.glyph {
+  display: grid;
+  grid-area: 1 / 1;
+  place-items: center;
+}
+
+.item[data-state='current'] {
+  color: var(--foreground);
+  font-weight: 500;
+}
+
+.item[data-state='current'] .marker {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--accent-foreground);
+}
+
+.item[data-state='done'] {
+  color: var(--text-secondary);
+}
+
+.item[data-state='done'] .marker {
+  border-color: var(--success);
+  color: var(--success);
+}
+
+.count {
+  flex: 0 0 auto;
+  color: var(--text-muted);
+  font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.viewport {
+  display: grid;
+  min-height: 12rem;
+}
+
+/* While the body changes height it clips up and down only, so the sideways slide is never cut. */
+.viewport[data-resizing='true'] {
+  overflow: visible clip;
+}
+
+/* Its own height, not the viewport's: the viewport's height is set from it. */
+.step {
+  grid-area: 1 / 1;
+  align-self: start;
+  min-width: 0;
+}
+
+.stepTitle {
+  margin: 0;
+  color: var(--foreground);
+  font-family: var(--font-body);
+  font-size: var(--text-base);
+  font-weight: 500;
+  line-height: var(--leading-body);
+}
+
+.stepTitle:focus {
+  outline: none;
+}
+
+.content {
+  min-width: 0;
+  margin-top: var(--space-3);
+}
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: var(--space-2);
+  margin-top: var(--space-6);
+}
+
+@media (max-width: 479px) {
+  .progress {
+    align-items: flex-start;
+    flex-direction: column;
+    gap: var(--space-1);
+  }
+
+  .count {
+    order: -1;
+  }
+
+  .list {
+    width: 100%;
+    gap: var(--space-3);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .item,
+  .marker {
+    transition: none;
+  }
+}

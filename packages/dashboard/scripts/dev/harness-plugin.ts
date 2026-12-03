@@ -13,7 +13,7 @@ import type { Plugin } from 'vite-plus';
 import { failure } from '../../src/api/errors.js';
 import type { AllowedRoot } from '../../src/chat/agent/roots.js';
 import { readWorkIndexSync, workIds } from '../../src/chat/index-file.js';
-import { MemorySecretStore } from '../../src/chat/providers/secrets.js';
+import { MemorySecretStore, type SecretStore } from '../../src/chat/providers/secrets.js';
 import { PROVIDER_IDS } from '../../src/chat/providers/settings.js';
 import type { ProviderId } from '../../src/chat/providers/types.js';
 import type { AppEnd } from '../../src/chat/types.js';
@@ -276,6 +276,13 @@ export const HARNESS_AGENT_TAG = 'mlx-agent-v0.4.0';
  * sizes (the paths do not exist). `engineUrl` is the
  * harness's fake engine on loopback (`startHarnessEngine`): the app selects the model there before each prompt.
  */
+/** A Keychain that never answers a read, as a locked one: `MLX_DEV_KEYS_DOWN=1`. */
+class DownSecretStore extends MemorySecretStore {
+  override get(): ReturnType<SecretStore['get']> {
+    return Promise.reject(new Error('The Keychain is locked.'));
+  }
+}
+
 export function harnessChatOptions(
   home: string,
   providerBaseUrls: Record<ProviderId, string>,
@@ -291,7 +298,7 @@ export function harnessChatOptions(
       args: [FAKE_AGENT_FILE, HARNESS_CHAT_SCENARIO],
       tag: process.env.MLX_DEV_AGENT_TAG ?? HARNESS_AGENT_TAG,
     },
-    secrets: new MemorySecretStore(),
+    secrets: process.env.MLX_DEV_KEYS_DOWN === '1' ? new DownSecretStore() : new MemorySecretStore(),
     providerBaseUrls,
     readEndpoint: () =>
       Promise.resolve({

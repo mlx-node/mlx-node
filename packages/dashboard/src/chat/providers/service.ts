@@ -175,6 +175,17 @@ export class ProvidersService implements ProviderSource {
     return dirs;
   }
 
+  keysKnown(): boolean {
+    return !this.unknownKeys();
+  }
+
+  async refreshKeys(): Promise<void> {
+    await this.start();
+    if (!this.keychainDown) return;
+    const reread = await this.rereadAll();
+    await this.exclusive(async () => this.applyReread(reread));
+  }
+
   secretNeedles(): string[] {
     const needles = new Set(this.retired.keys());
     for (const key of this.keys.values()) if (typeof key === 'string') needles.add(key);

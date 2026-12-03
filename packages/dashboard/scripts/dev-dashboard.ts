@@ -44,6 +44,10 @@
  * Medium · High on qwen3.5-4b and the Qwen3.8-27B builds, Low · High on qwen3.5-9b, "This model has no levels." on the
  * long-named model. A pick shows on the chip ("· Low") and is set in the agent before the next answer; switching
  * qwen3.5-4b at Medium to qwen3.5-9b steps it to Low.
+ * Export for debug (/export-for-debug, a session's `⋯` on Sessions) saves into `<home>/Downloads`, or
+ * `MLX_DEV_EXPORT_DIR`. Show in Finder is hidden: only the app can reveal a file. Its "Ask the model to check" needs a
+ * loaded model (send a message first); the fake engine answers in 3 s with two rows. `MLX_DEV_CHECK=fail-first`: the
+ * first check fails. `MLX_DEV_KEYS_DOWN=1`: every Keychain read fails, so the sheet says it could not read the app's keys.
  * The context ring opens the Context panel (also "Show context and usage" in the palette). The live Work session reads
  * 61K; a conversation the agent holds shows the fake agent's parts, a cold one "Send a message to see the parts.".
  * Hooks: the live Work session's first answer has the session's failed start hook (`global/env`), `rm -rf build`
@@ -371,6 +375,7 @@ async function main(): Promise<void> {
   const engine = await startHarnessEngine({
     loadMs: Number.isFinite(loadMs) && loadMs >= 0 ? loadMs : HARNESS_LOAD_MS,
     unloadBusy: process.env.MLX_DEV_UNLOAD_BUSY === '1',
+    ...(process.env.MLX_DEV_CHECK === 'fail-first' ? { check: 'fail-first' as const } : {}),
     onState: (state) => {
       live.loading =
         hidden || state.loading === null
@@ -408,6 +413,7 @@ async function main(): Promise<void> {
       join(home, 'desktop', 'whats-new.json'),
     ),
     ...(appUpdate === null ? {} : { appUpdateControl: appUpdate.control }),
+    exportDir: process.env.MLX_DEV_EXPORT_DIR ?? join(home, 'Downloads'),
     // The harness never reaches the real Trash: a cleanup's old entry moves into a folder beside the fixture models.
     moveToTrash: async (path) => {
       const into = join(devTrash, randomUUID());

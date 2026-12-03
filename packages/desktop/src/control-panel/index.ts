@@ -188,6 +188,8 @@ runtime = createDashboardRuntime({
   engineControl: (action) => post({ type: 'mlx-engine', action }),
   // The window's Restart, Check, Download and seen; MAIN's broker checks the message and asks the updater.
   appUpdateControl: (action) => post({ type: 'mlx-app-update', action }),
+  // The export sheet's Show in Finder; MAIN's broker checks the path and the file before Finder opens.
+  revealControl: (path) => post({ type: 'mlx-reveal', path }),
   // A worker restart is told to MAIN; it never ends this process or a turn.
   onLifecycle: (event) => onRuntimeLifecycle(event, post, () => runtime?.busyConversations().length ?? 0, logError),
 });

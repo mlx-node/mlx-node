@@ -180,3 +180,22 @@ vendored here; it follows the app's rules (CSS modules, tokens, springs from `ar
 | `trial-banner.tsx` | `update-card.tsx` | Kept: the ring, the tones (here progress, ready, out), `Swap`, `MorphText`, the card to pill collapse with its focus moves, the live region, the reduced-motion branch (`useStaticMotion`). Gone: the banner variant, the feature list, the snooze menu and its Radix dropdown, billing and its simulated calls, the sample dates and all copy (the caller passes it). The pill variant's Radix popover is the app's `arc/popover`, opened from a rail icon with a dot. The action is a slot (a Button or a ConfirmPopover), with a link under it. The card's height springs between states. |
 | `trial-banner-marks.tsx` | none | Not taken. |
 | `trial-banner.module.css` | `update-card.module.css` | Card, pill, ring and icon button rules only, tokens and `var()` durations; no banner, list, menu or warning rules. |
+
+`components/arc-x/step-sheet/` is adapted from the Arc Pro component `multi-step-form`, and
+`components/arc-x/redaction-review/` from the Arc Pro component `pii-redaction`. Like `update-card` they are Arc Pro
+source, licensed with the owner's Arc Pro plan, not MIT, and not vendored here; they follow the app's rules (CSS
+modules, tokens, springs from `arc-x/motion/motion.ts`).
+
+| | |
+|---|---|
+| Source | Arc Pro component `multi-step-form` (https://uiarc.dev/components/multi-step-form): `multi-step-form.tsx`, `multi-step-form.module.css`. Arc Pro component `pii-redaction` (https://uiarc.dev/components/pii-redaction): `pii-redaction.tsx`, `pii-redaction-data.ts`, `pii-redaction-marks.tsx`, `pii-redaction.module.css` |
+| Taken | 2026-12-03 |
+| License | Arc Pro license (not MIT) |
+
+| Upstream file | Here | What changed |
+|---|---|---|
+| `multi-step-form.tsx` | `step-sheet.tsx` | Kept: the progress list with numbered markers that turn into drawn checks, the step count, the step that slides in the direction of travel while the body springs to its height (clipped only while it resizes), focus on the step title after a move, the reduced-motion branch (`useStaticMotion`). Gone: the form, its fields and validation, `SwapText`, `MorphLabel`, the success state and all copy. It sits in the app's `arc/dialog`; the content and the buttons are slots. |
+| `multi-step-form.module.css` | `step-sheet.module.css` | Progress, marker, viewport and actions rules only, tokens and `var()` durations; no field rules. |
+| `pii-redaction.tsx` | `redaction-review.tsx` | Kept: one tinted summary cell per kind, the kind as a placeholder chip, the found value as a tinted mark that keeps the line wrapping. Gone: the playground, the editor, the detection in the page (the host finds and redacts; the page shows masked values only), the sample text and all copy. Added: rows with where, the text around the value and a Redacted or Keep choice; a locked row; a bulk choice per kind. |
+| `pii-redaction-data.ts`, `pii-redaction-marks.tsx`, `media.ts` | none | Not taken. |
+| `pii-redaction.module.css` | `redaction-review.module.css` | Kind colors from the app's tones, summary cells, chip, mark and row rules; tokens and `var()` durations. |

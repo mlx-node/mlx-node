@@ -53,17 +53,26 @@
  * handed to {@link BrokerDeps.appUpdate} only from the live child and only with exactly that shape; any other
  * `mlx-app-update` message is reported and dropped.
  *
+ * ## Show in Finder
+ *
+ * The Export for debug sheet's Show in Finder posts `{type: 'mlx-reveal', path}`. It is handed to
+ * {@link BrokerDeps.reveal} only from the live child, with exactly that shape, and only for an existing file directly in
+ * the user's Downloads folder named `portato-debug-*.zip` ({@link revealTarget}); anything else is reported and dropped.
+ *
  * Electron-free by construction: `MessageChannelMain`, `utilityProcess` and
  * `WebContents` all arrive through {@link BrokerDeps}, so every rule below is
  * reachable from a plain Node test. `control-panel-child.ts` is the Electron half and
  * makes no decisions.
  */
 
+import { basename, dirname, isAbsolute, normalize, resolve } from 'node:path';
+
 import {
   IDLE_SILENT_TICKS,
   PING_INTERVAL_MS,
   readAppUpdateMessage,
   readEngineMessage,
+  readRevealMessage,
   readPanelMessage,
   SLOW_CALL_RECORD_MS,
   SLOW_LOOP_TICKS,
@@ -123,7 +132,9 @@ export type BrokerEvent =
   /** An `mlx-engine` message whose shape or action is not known. Nothing was started or stopped. */
   | { type: 'engine-message-ignored'; action: string }
   /** An `mlx-app-update` message whose shape or action is not known. Nothing was asked of the updater. */
-  | { type: 'app-update-message-ignored'; action: string };
+  | { type: 'app-update-message-ignored'; action: string }
+  /** An `mlx-reveal` message refused: its shape, its folder, its name, or no such file. Nothing was shown. */
+  | { type: 'reveal-message-ignored'; why: RevealRefusal };
 
 /**
  * Everything that touches Electron. `Target` is the renderer handle — a
@@ -149,6 +160,8 @@ export interface BrokerDeps<Target> {
   engine(action: EngineAction): void;
   /** The window asked the app updater for something. Called only for a valid message of the live child. */
   appUpdate(action: AppUpdateAction): void;
+  /** Show in Finder for a saved debug export. Absent: every `mlx-reveal` message is refused. */
+  reveal?: RevealDeps;
   /** Append one ledger row and return its row id. Never throws; a failed write changes nothing here. */
   record(row: LedgerRow): string | null;
   now(): number;
@@ -276,6 +289,16 @@ export function createControlPanelBroker<Target>(
     }
     if (update !== null) {
       deps.appUpdate(update.action);
+      return;
+    }
+    const reveal = readRevealMessage(value);
+    if (reveal !== null) {
+      const target: ReturnType<typeof revealTarget> =
+        reveal === 'invalid' || deps.reveal === undefined
+          ? { ok: false, why: 'shape' }
+          : revealTarget(reveal.path, deps.reveal);
+      if (target.ok) deps.reveal?.show(target.path);
+      else deps.report({ type: 'reveal-message-ignored', why: target.why });
       return;
     }
     const message = readPanelMessage(value);
@@ -714,4 +737,28 @@ function isMissingFile(error: unknown): boolean {
 
 function describe(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+/** What Show in Finder needs from Electron: the user's Downloads folder, a file check, and the Finder call. */
+export interface RevealDeps {
+  downloadsDir(): string;
+  /** A regular file, not a link, that exists now. */
+  isFile(path: string): boolean;
+  show(path: string): void;
+}
+
+export type RevealRefusal = 'shape' | 'place' | 'name' | 'missing';
+
+/** `path` when it names an existing `portato-debug-*.zip` directly in the Downloads folder; else why not. */
+export function revealTarget(
+  path: string,
+  deps: Pick<RevealDeps, 'downloadsDir' | 'isFile'>,
+): { ok: true; path: string } | { ok: false; why: RevealRefusal } {
+  if (!isAbsolute(path) || normalize(path) !== path || path.includes('\u0000')) return { ok: false, why: 'shape' };
+  if (dirname(path) !== resolve(deps.downloadsDir())) return { ok: false, why: 'place' };
+  const name = basename(path);
+  if (!name.startsWith('portato-debug-') || !name.endsWith('.zip') || name.length <= 'portato-debug-.zip'.length) {
+    return { ok: false, why: 'name' };
+  }
+  return deps.isFile(path) ? { ok: true, path } : { ok: false, why: 'missing' };
 }

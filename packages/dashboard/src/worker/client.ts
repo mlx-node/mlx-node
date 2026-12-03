@@ -210,6 +210,7 @@ export function startDbWorker(opts: DbWorkerOptions): DbWorkerClient {
         chatAgentHome: opts.chatAgentHome,
         chatIndexPath: opts.chatIndexPath,
         scratchFolders: opts.scratchFolders,
+        exportDir: opts.exportDir,
         withdrawPort: withdrawals.port2,
       } satisfies DbWorkerBoot,
       transferList: [withdrawals.port2],

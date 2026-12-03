@@ -23,8 +23,9 @@ import type { ProvidersService } from '../chat/providers/service.js';
 import type { ChatService } from '../chat/service.js';
 import type { CodingAgentsService } from '../coding-agents.js';
 import type { DashboardDb } from '../db/open.js';
-import type { DebugReportResponse } from '../debug-report.js';
 import type { DownloadManager } from '../download.js';
+import type { SnapshotStore } from '../export/export.js';
+import type { ModelChecks } from '../export/model-check.js';
 import type { GithubService } from '../github/service.js';
 import type { LiveWatcher } from '../live.js';
 import type { SystemOneService } from '../systemone.js';
@@ -78,6 +79,10 @@ export interface WorkerApiContext extends ApiPaths {
   chatIndex: () => WorkIndex;
   /** `scratch-folders.json`: the folders Work without a folder made. Only their rows are marked. Read only here. */
   scratchFolders: string;
+  /** Where Export for debug saves its zip (`~/Downloads`). */
+  exportDir?: string;
+  /** Export for debug's snapshots, between the scan and the save. */
+  exportSnapshots?: SnapshotStore;
 }
 
 /** What the Engine page asks of the app's inference engine. */
@@ -106,8 +111,10 @@ export interface MainApiContext extends ApiPaths {
   appUpdate?: AppUpdateFeed;
   /** Hands the window's update action to MAIN. Absent outside the desktop app: `POST /api/app/update` then answers 503. */
   appUpdateControl?: (action: AppUpdateAction) => void;
-  /** Settings > Data > Copy debug report; `model` is the page's selected model, kept only when the app knows it. */
-  debugReport?: (model: string | null) => Promise<DebugReportResponse>;
+  /** Shows a saved debug export in Finder, through MAIN. Absent outside the desktop app: `POST /api/app/reveal` then answers 503. */
+  revealControl?: (path: string) => void;
+  /** Export for debug's model checks. */
+  exportChecks?: ModelChecks;
 }
 
 /**
