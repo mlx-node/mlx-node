@@ -109,6 +109,71 @@ use crate::array::{DType, MxArray};
 use crate::inference_trace::elapsed_ms;
 use crate::inference_trace::{enabled as inference_trace_enabled, write as write_inference_trace};
 
+thread_local! {
+    static BASE_GPU_STREAM: std::cell::Cell<Option<crate::stream::Stream>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn record_base_gpu_stream_if_default() {
+    if !crate::accelerator::supports_secondary_gpu_streams() {
+        return;
+    }
+    let current = crate::stream::Stream::default(crate::stream::DeviceType::Gpu);
+    let generation = crate::stream::Stream::generation();
+    if current.inner.index != generation.inner.index {
+        BASE_GPU_STREAM.with(|slot| slot.set(Some(current)));
+    }
+}
+
+/// Fallibly synchronize `stream` without swallowing C++ / Metal stream errors.
+///
+/// `Stream::synchronize()` calls `mlx_stream_synchronize`, which catches C++
+/// exceptions and clears Metal's stream error state. Instead, bind `stream` as
+/// the thread's active default stream for its device via `StreamContext` and
+/// call `crate::array::memory::synchronize_checked`, which invokes
+/// `mlx::core::synchronize()` on `default_stream(default_device())` and returns
+/// any native exception as `Err`.
+pub(crate) fn synchronize_stream_checked(
+    stream: crate::stream::Stream,
+    context: &str,
+) -> napi::Result<()> {
+    // `mlx::core::synchronize()` synchronizes `default_stream(default_device())`.
+    // When `default_device()` matches `stream.device()` (true for all GPU runs
+    // and CPU-only hosts), `StreamContext` directs `synchronize_checked` to
+    // `stream`. On a mixed-device host whose default device was temporarily
+    // flipped to CPU while passing a GPU stream, synchronize that stream
+    // directly so it is never skipped.
+    if unsafe { mlx_sys::mlx_default_device() } != (stream.device() as i32) {
+        stream.synchronize();
+        return Ok(());
+    }
+    let _ctx = crate::stream::StreamContext::new(stream);
+    crate::array::memory::synchronize_checked(context)
+}
+
+/// Fallibly drain `Stream::generation()`, the base/default GPU stream (plus
+/// any recorded `BASE_GPU_STREAM` when nested inside `StreamContext`), and the
+/// thread's active default stream without swallowing C++ / Metal stream errors.
+pub(crate) fn synchronize_gpu_streams_checked(context: &str) -> napi::Result<()> {
+    let default_dev = crate::accelerator::default_stream_device();
+    let generation = crate::stream::Stream::generation();
+    synchronize_stream_checked(generation, context)?;
+    let current_default = crate::stream::Stream::default(default_dev);
+    let synced_active_default = unsafe { mlx_sys::mlx_default_device() } == (default_dev as i32);
+    if current_default.inner.index != generation.inner.index {
+        BASE_GPU_STREAM.with(|slot| slot.set(Some(current_default)));
+        synchronize_stream_checked(current_default, context)?;
+    } else if let Some(base) = BASE_GPU_STREAM.with(std::cell::Cell::get)
+        && base.inner.index != generation.inner.index
+    {
+        synchronize_stream_checked(base, context)?;
+    }
+    if !synced_active_default {
+        crate::array::memory::synchronize_checked(context)?;
+    }
+    Ok(())
+}
+
 /// What a turn's prepare books past the prefix it reuses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SuffixBooking {
@@ -1275,6 +1340,11 @@ pub struct PagedKVCacheAdapter {
     /// While set the pool keeps its size: no grow, no extent release.
     growth_hold: bool,
 
+    /// Latched when a GPU stream synchronization or pool-write flush fails so
+    /// a cleared one-shot MLX stream error cannot let a subsequent retry copy
+    /// or publish incomplete KV pages before a full cache purge/reset.
+    gpu_sync_faulted: bool,
+
     /// The memory plan's ceiling a pool growth is probed against; `None`
     /// probes the automatic hard budget.
     memory_ceiling: Option<u64>,
@@ -1483,6 +1553,7 @@ impl PagedKVCacheAdapter {
         let num_layers = layer_kv_pool.num_layers();
         let unit_kv_scale_array = MxArray::from_float32(&[1.0], &[1])
             .map_err(|e| format!("unit K/V scale array: {e}"))?;
+        record_base_gpu_stream_if_default();
         Ok(Self {
             allocator,
             layer_kv_pool,
@@ -1526,6 +1597,7 @@ impl PagedKVCacheAdapter {
             turn_end_stamps: HashMap::new(),
             refusals: Mutex::new(BTreeMap::new()),
             growth_hold: false,
+            gpu_sync_faulted: false,
             memory_ceiling: None,
             admission: None,
             #[cfg(test)]
@@ -1734,22 +1806,27 @@ impl PagedKVCacheAdapter {
     }
 
     /// Blocks of one extent growth, if this pool grows by extents.
-    #[cfg(test)]
     pub(crate) fn extent_growth_blocks(&self) -> Option<u32> {
         self.extent_growth_blocks
     }
 
     /// Blocks a reservation of `needed` must grow the pool by before
     /// `allocate` may evict a cached-only prefix block.
+    ///
+    /// Single-extent growth (`needed - free <= extent`) still preserves warm
+    /// cache-only leaves so prefix reuse stays hot; multi-extent jumps
+    /// (`needed - free > extent`) subtract evictable dead leaves first so the
+    /// pool never allocates +1 GiB while thousands of dead cache blocks sit
+    /// unused.
     fn grow_shortfall(&self, allocator: &BlockAllocator, needed: u32) -> u32 {
-        let available = if self.extent_growth_blocks.is_some()
+        let free_shortfall = needed.saturating_sub(allocator.num_free_blocks());
+        if let Some(extent) = self.extent_growth_blocks
             && allocator.num_blocks() < allocator.max_num_blocks()
+            && free_shortfall <= extent
         {
-            allocator.num_free_blocks()
-        } else {
-            allocator.free_or_evictable_blocks()
-        };
-        needed.saturating_sub(available)
+            return free_shortfall;
+        }
+        needed.saturating_sub(allocator.free_or_evictable_blocks())
     }
 
     /// Wire the SSD cold tier into this adapter. Capture/restore paths key
@@ -2251,6 +2328,34 @@ impl PagedKVCacheAdapter {
             let pending = if cold_suppressed || skip_lookup {
                 None
             } else {
+                if self.admission.is_some() {
+                    let restorable = self.cold_tier.as_ref().map_or(0, |cold| {
+                        let walk = ColdTierWalk {
+                            cold,
+                            pool: &self.layer_kv_pool,
+                            allocator: &self.allocator,
+                            block_size: self.block_size,
+                            held: self.held_blocks(),
+                        };
+                        walk.probe_extend_blocks(
+                            lookup_tokens,
+                            cached_prefix_len as usize,
+                            cache_salt,
+                            |_| Some(extra_keys),
+                        )
+                    });
+                    let restorable = u32::try_from(restorable).unwrap_or(u32::MAX);
+                    if restorable > 0 {
+                        let held = self.held_blocks();
+                        let shortfall = self.grow_shortfall(
+                            &self.allocator_guard(),
+                            restorable.saturating_add(held),
+                        );
+                        if shortfall > 0 {
+                            self.try_grow_pool(shortfall);
+                        }
+                    }
+                }
                 self.cold_tier.as_ref().and_then(|cold| {
                     let walk = ColdTierWalk {
                         cold,
@@ -3181,18 +3286,55 @@ impl PagedKVCacheAdapter {
             && self.cold_tier.is_some()
             && self.admission.is_some()
         {
-            let restored_len = match state_restore.filter(|_| state_only) {
+            let bs = self.block_size.max(1) as usize;
+            let state_depth = state_restore.filter(|_| state_only);
+            let restored_len = match state_depth {
                 Some(depth) => depth.min(lookup_len),
                 None => lookup_len,
             };
-            let restorable =
-                (restored_len / self.block_size.max(1) as usize).saturating_sub(blocks.len());
+            let restorable = (restored_len / bs).saturating_sub(blocks.len());
             let restorable = u32::try_from(restorable).unwrap_or(u32::MAX);
-            let held = self.held_blocks();
-            let shortfall =
-                self.grow_shortfall(&self.allocator_guard(), restorable.saturating_add(held));
-            if shortfall > 0 {
-                self.try_grow_pool(shortfall);
+            if restorable > 0 {
+                let held = self.held_blocks();
+                let shortfall =
+                    self.grow_shortfall(&self.allocator_guard(), restorable.saturating_add(held));
+                if shortfall > 0 {
+                    self.try_grow_pool(shortfall);
+                }
+                if let Some(depth) = state_depth
+                    && depth / bs <= lookup_len / bs
+                {
+                    let (can_alloc, total_blocks, max_blocks) = {
+                        let guard = self.allocator_guard();
+                        (
+                            guard.can_allocate(restorable.saturating_add(held)),
+                            guard.num_blocks(),
+                            guard.max_num_blocks(),
+                        )
+                    };
+                    let state_blocks = u32::try_from(depth / bs).unwrap_or(u32::MAX);
+                    if !can_alloc && state_blocks <= max_blocks {
+                        let back = if blocks.is_empty() {
+                            0
+                        } else {
+                            let released_ids: HashSet<u32> =
+                                blocks.iter().map(|block| block.block_id).collect();
+                            let mut guard = self.allocator_guard();
+                            for block in blocks.drain(..) {
+                                guard.free(block);
+                            }
+                            guard.cache_only_among(&released_ids).0
+                        };
+                        if let Some(seq_id) = self.active_seq {
+                            self.refuse_restore(seq_id, restorable.saturating_add(back));
+                        }
+                        return Err(format!(
+                            "paged cache could not reserve {restorable} block(s) for state \
+                             restore (pool capacity {total_blocks} blocks, max {max_blocks} \
+                             blocks)"
+                        ));
+                    }
+                }
             }
         }
         // A state on a part page (a 16-token store's chat moved into a
@@ -3759,7 +3901,7 @@ impl PagedKVCacheAdapter {
     /// (`HybridSchedulerState::try_grow_reservation_pool`); admission runs
     /// on the model thread, so the same thread/contract holds there.
     pub(crate) fn try_grow_pool(&mut self, needed_additional_blocks: u32) -> bool {
-        if self.growth_hold {
+        if self.growth_hold || self.gpu_sync_faulted {
             return false;
         }
         let started = Instant::now();
@@ -3770,16 +3912,36 @@ impl PagedKVCacheAdapter {
         let _growth_guard = crate::cache_limit::pool_growth_lock()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        // Drain any in-flight GPU work on `Stream::generation()` and the
+        // default GPU stream before flushing pending pool writes and
+        // reallocating the underlying GPU buffers. Abort without calling
+        // `grow_to` if a prior GPU write failed.
+        if let Err(e) = synchronize_gpu_streams_checked("paged_kv_pool_grow") {
+            self.gpu_sync_faulted = true;
+            tracing::warn!(
+                target: "mlx_core::paged_kv",
+                "paged KV pool grow aborted: GPU stream synchronize failed: {e}"
+            );
+            return false;
+        }
         if let Err(e) = self.eval_pending_pool_writes() {
+            self.gpu_sync_faulted = true;
             tracing::warn!(
                 target: "mlx_core::paged_kv",
                 "paged KV pool grow aborted: could not flush pending pool writes: {e}"
             );
             return false;
         }
-        // Wait for all queued GPU work before the pool's blit reallocates
-        // the underlying GPU buffers.
-        crate::array::memory::synchronize();
+        // Wait for all queued GPU work on both generation and default streams
+        // before the pool's blit reallocates the underlying GPU buffers.
+        if let Err(e) = synchronize_gpu_streams_checked("paged_kv_pool_grow_post_flush") {
+            self.gpu_sync_faulted = true;
+            tracing::warn!(
+                target: "mlx_core::paged_kv",
+                "paged KV pool grow aborted: post-flush GPU stream synchronize failed: {e}"
+            );
+            return false;
+        }
 
         let allocator = Arc::clone(&self.allocator);
         let mut guard = match allocator.lock() {
@@ -4144,7 +4306,7 @@ impl PagedKVCacheAdapter {
         let Some(extent) = self.extent_growth_blocks else {
             return 0;
         };
-        if want_bytes == 0 || self.growth_hold {
+        if want_bytes == 0 || self.growth_hold || self.gpu_sync_faulted {
             return 0;
         }
         let Ok(bytes_per_block) = self.bytes_per_block() else {
@@ -4170,14 +4332,30 @@ impl PagedKVCacheAdapter {
         let _growth_guard = crate::cache_limit::pool_growth_lock()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        if let Err(e) = synchronize_gpu_streams_checked("paged_kv_pool_shrink") {
+            self.gpu_sync_faulted = true;
+            tracing::warn!(
+                target: "mlx_core::paged_kv",
+                "paged KV pool shrink aborted: GPU stream synchronize failed: {e}"
+            );
+            return 0;
+        }
         if let Err(e) = self.eval_pending_pool_writes() {
+            self.gpu_sync_faulted = true;
             tracing::warn!(
                 target: "mlx_core::paged_kv",
                 "paged KV pool shrink aborted: could not flush pending pool writes: {e}"
             );
             return 0;
         }
-        crate::array::memory::synchronize();
+        if let Err(e) = synchronize_gpu_streams_checked("paged_kv_pool_shrink_post_flush") {
+            self.gpu_sync_faulted = true;
+            tracing::warn!(
+                target: "mlx_core::paged_kv",
+                "paged KV pool shrink aborted: post-flush GPU stream synchronize failed: {e}"
+            );
+            return 0;
+        }
 
         let allocator = Arc::clone(&self.allocator);
         let mut guard = allocator.lock().unwrap_or_else(|e| e.into_inner());
@@ -6666,6 +6844,48 @@ impl PagedKVCacheAdapter {
         Ok((pool.key, pool.value, pool.k_scale, pool.v_scale, kv_mode))
     }
 
+    /// Return the current dependency-carrying pool arrays and layout mode for
+    /// speculative tree path compaction (`compact_kv_path_for`) on `layer_idx`:
+    /// `(k_pool, v_pool, k_scale, v_scale, kv_mode)` where:
+    /// - `0`: INT8 KTM (`K [nb, Hkv, bs, D]`, `V [nb, Hkv, D, bs]`)
+    /// - `1`: BF16 vLLM (`K [nb, Hkv, D/8, bs, 8]`, `V [nb, Hkv, D, bs]`)
+    /// - `2`: BF16 VT (`K/V [nb, Hkv, bs, D]`)
+    /// - `4`: INT8 VT (`K/V [nb, Hkv, bs, D]`, `qwen4_exp` INT8 layout)
+    fn native_path_commit_pool_arrays(
+        &mut self,
+        layer_idx: u32,
+    ) -> Result<(MxArray, MxArray, MxArray, MxArray, u32), String> {
+        let pool = self.native_pool_arrays_for_layer(layer_idx)?;
+        let layout = self.layer_kv_pool.layout();
+        let kv_mode = match self.layer_kv_pool.cache_dtype() {
+            mlx_paged_attn::metal::MetalDtype::Int8 => {
+                if layout.values_token_major {
+                    4u32
+                } else if layout.keys_token_major {
+                    0u32
+                } else {
+                    return Err(
+                        "native_path_commit_pool_arrays: INT8 pool requires KTM or VT layout"
+                            .to_string(),
+                    );
+                }
+            }
+            mlx_paged_attn::metal::MetalDtype::BFloat16 => {
+                if layout.values_token_major {
+                    2u32
+                } else {
+                    1u32
+                }
+            }
+            other => {
+                return Err(format!(
+                    "native_path_commit_pool_arrays: unsupported cache dtype {other:?}"
+                ));
+            }
+        };
+        Ok((pool.key, pool.value, pool.k_scale, pool.v_scale, kv_mode))
+    }
+
     /// Adopt the four dependency-carrying pool arrays produced by a fused native KV write kernel.
     pub(crate) fn commit_native_fused_write(
         &mut self,
@@ -6767,7 +6987,7 @@ impl PagedKVCacheAdapter {
         let block_size = self.block_size;
         for layer_idx in 0..num_layers as u32 {
             let (k_pool, v_pool, k_scale, v_scale, kv_mode) =
-                self.native_fused_write_pool_arrays(layer_idx)?;
+                self.native_path_commit_pool_arrays(layer_idx)?;
             let mut out_kp: *mut mlx_sys::mlx_array = std::ptr::null_mut();
             let mut out_vp: *mut mlx_sys::mlx_array = std::ptr::null_mut();
             let mut out_ks: *mut mlx_sys::mlx_array = std::ptr::null_mut();
@@ -9314,8 +9534,17 @@ impl PagedKVCacheAdapter {
         // arm a one-shot suppressor: the next lookup must NOT restore the
         // just-cleared prefix from disk (see `suppress_cold_restore_once`).
         self.suppress_cold_restore_once = true;
+        self.gpu_sync_faulted = false;
         self.clear_native_graph_state();
         Ok(released)
+    }
+
+    pub(crate) fn is_gpu_sync_faulted(&self) -> bool {
+        self.gpu_sync_faulted
+    }
+
+    pub(crate) fn mark_gpu_sync_faulted(&mut self) {
+        self.gpu_sync_faulted = true;
     }
 
     /// Finish the current turn but keep the request's live state in the
@@ -9829,6 +10058,39 @@ impl PagedKVCacheAdapter {
         self.allocator_guard().released_blocks(&refs)
     }
 
+    /// Counts `(newly_free, newly_cache_only)` blocks that releasing every
+    /// table of `seq_ids` together would return to `free_blocks` vs
+    /// `reclaimable_blocks`, without mutating the allocator or request tables.
+    pub(crate) fn releasable_block_counts_of(&self, seq_ids: &[SeqId]) -> (u32, u32) {
+        let null_id = self.null_block.as_ref().map(|block| block.block_id);
+        let mut refs = HashMap::new();
+        for &seq_id in seq_ids {
+            let Some(table) = self.block_table_for(seq_id) else {
+                continue;
+            };
+            for block in table.blocks() {
+                if Some(block.block_id) != null_id {
+                    *refs.entry(block.block_id).or_insert(0) += 1;
+                }
+            }
+        }
+        if refs.is_empty() {
+            return (0, 0);
+        }
+        let guard = self.allocator_guard();
+        let released = guard.released_blocks(&refs);
+        let mut newly_free = 0u32;
+        let mut newly_cache_only = 0u32;
+        for block_id in released {
+            if guard.is_block_cached(block_id) {
+                newly_cache_only = newly_cache_only.saturating_add(1);
+            } else {
+                newly_free = newly_free.saturating_add(1);
+            }
+        }
+        (newly_free, newly_cache_only)
+    }
+
     pub(crate) fn set_state_marks(&self, hashes: impl IntoIterator<Item = u64>) {
         self.allocator_guard().set_state_marks(hashes);
     }
@@ -9880,16 +10142,8 @@ impl PagedKVCacheAdapter {
     }
 
     pub(crate) fn pool_allocated_bytes(&self) -> Result<u64, String> {
-        let config = self.layer_kv_pool.config();
-        mlx_paged_attn::profile::bytes_per_block(
-            self.layer_kv_pool.num_layers() as u32,
-            config.num_kv_heads,
-            config.head_size,
-            config.block_size,
-            self.layer_kv_pool.cache_dtype(),
-        )
-        .map(|bytes| bytes.saturating_mul(self.layer_kv_pool.num_blocks() as u64))
-        .map_err(|error| error.to_string())
+        let _ = self.bytes_per_block()?;
+        Ok(self.layer_kv_pool.total_bytes())
     }
 
     /// Bytes of one physical block over every layer and plane.
@@ -12610,6 +12864,403 @@ mod tests {
         drop(prefetch);
         adapter.release_request().unwrap();
         assert_eq!(fixture.hot_tokens(&adapter), 56);
+    }
+
+    /// Bug #2 regression: when `try_grow_pool(shortfall)` is declined under
+    /// `self.admission.is_some()` for a `StateOnly` restore whose chain fits
+    /// within `max_num_blocks`, `find_cached_prefix_with_keys_inner` must:
+    /// 1. refuse with `BlockRefusal` (including any released hot leading
+    ///    blocks) and return `Err("paged cache could not reserve ...")`,
+    /// 2. perform ZERO SSD block reads (`walk.restore_extend` is skipped),
+    /// 3. leak ZERO refcounts on hot leading blocks, and
+    /// 4. preserve fail-open behavior when `self.admission` is `None` or
+    ///    `state_blocks > max_num_blocks`.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn state_restore_refuses_without_ssd_reads_when_grow_denied() {
+        use mlx_paged_attn::metal::MetalDtype;
+
+        struct DenyAdmission;
+        impl PoolAdmission for DenyAdmission {
+            fn admit_grow(
+                &self,
+                _bytes: u64,
+                _grow: &mut dyn FnMut() -> Result<bool, String>,
+            ) -> bool {
+                false
+            }
+            fn held_blocks(&self) -> u32 {
+                0
+            }
+        }
+
+        let Some(fixture) = StateChainFixture::new("state-restore-refuse") else {
+            return;
+        };
+        let keys: Vec<Vec<u64>> = vec![Vec::new(); 8];
+
+        // Runway = 4 blocks, max = 8 blocks, armed state depth = 56 (7 blocks).
+        // Seed 2 hot leading blocks so `restorable = 5`, `back = 2`,
+        // `additional = 7`, `available = 4` (2 free + 2 released hot).
+        let make_adapter = |initial: u32, max: u32, with_admission: bool| {
+            let pool = Arc::new(
+                LayerKVPool::new(
+                    StateChainFixture::make_config(),
+                    initial,
+                    max,
+                    MetalDtype::BFloat16,
+                )
+                .unwrap(),
+            );
+            let manager =
+                Arc::new(open_test_cold_cache(fixture.root.clone()).expect("reopen cold cache"));
+            let allocator = Arc::new(Mutex::new(BlockAllocator::new(initial, max, 8)));
+            let mut adapter =
+                PagedKVCacheAdapter::new(allocator, pool, 8).expect("restore adapter ctor");
+            adapter.set_cold_tier(ColdTierContext {
+                manager: Arc::clone(&manager),
+                fingerprint: fixture.fingerprint,
+                backing: ColdContextBacking::StateOnly,
+            });
+            if with_admission {
+                adapter.set_admission(Arc::new(DenyAdmission));
+            }
+            adapter.reset_for_new_request(9).unwrap();
+            adapter.allocate_suffix_blocks(16).unwrap();
+            adapter.record_tokens(&fixture.tokens[..16]).unwrap();
+            assert_eq!(adapter.register_full_blocks_for_reuse(&[], 0).unwrap(), 2);
+            adapter.release_request().unwrap();
+            (adapter, manager)
+        };
+
+        // 1. With admission denying growth and `state_blocks (7) <= max (8)`:
+        //    must return `Err("paged cache could not reserve ...")`, record
+        //    `BlockRefusal`, skip SSD reads, and leak no hot pins.
+        let (mut adapter, manager) = make_adapter(4, 8, true);
+        let hits_before = manager.stats().hits;
+        adapter.arm_state_restore(56);
+        let err = adapter
+            .prepare_turn_per_block_booking_hit_only(1, &fixture.tokens, 64, &keys, 0, false, 56)
+            .expect_err("declined pool growth for state restore must return Err");
+        assert!(
+            crate::engine::scheduler::is_paged_allocation_blocked(&err),
+            "error must match is_paged_allocation_blocked: {err}"
+        );
+        assert_eq!(
+            manager.stats().hits,
+            hits_before,
+            "must skip walk.restore_extend and avoid wasted SSD reads"
+        );
+        let refusal = adapter
+            .take_block_refusal()
+            .expect("must record BlockRefusal for governor retry");
+        assert_eq!(
+            refusal.additional, 7,
+            "5 restorable + 2 released hot blocks"
+        );
+        assert_eq!(
+            refusal.available, 4,
+            "2 free + 2 released cache-only blocks"
+        );
+        assert_eq!(
+            adapter.allocator_guard().num_free_blocks(),
+            2,
+            "hot blocks stay cache-only with zero leaked pins"
+        );
+        {
+            let mut alloc = adapter.allocator_guard();
+            let (hot, cached) = alloc.find_longest_cache_hit(&fixture.tokens[..63], 8, &[], 0);
+            assert_eq!(cached, 16);
+            assert!(
+                hot.iter().all(|b| b.get_ref_count() == 2),
+                "no leaked pin on hot leading blocks"
+            );
+            for b in hot {
+                alloc.free(b);
+            }
+        }
+
+        // 2. Without admission (`self.admission == None`): keep existing
+        //    fail-open behavior (returns Ok with hot prefix, no refusal).
+        let (mut no_adm, _manager) = make_adapter(4, 8, false);
+        no_adm.arm_state_restore(56);
+        let plan = no_adm
+            .prepare_turn_per_block_booking_hit_only(1, &fixture.tokens, 64, &keys, 0, false, 56)
+            .expect("without admission must stay fail-open");
+        assert_eq!(plan.cached_prefix_len, 16);
+        assert!(no_adm.take_block_refusal().is_none());
+
+        // 3. When `state_blocks (7) > max_num_blocks (4)`: keep existing
+        //    fail-open behavior (cannot ever fit even at max).
+        let (mut too_small_max, _manager) = make_adapter(4, 4, true);
+        too_small_max.arm_state_restore(56);
+        let plan = too_small_max
+            .prepare_turn_per_block_booking_hit_only(1, &fixture.tokens, 64, &keys, 0, false, 56)
+            .expect("state_blocks > max_num_blocks must stay fail-open");
+        assert_eq!(plan.cached_prefix_len, 16);
+        assert!(too_small_max.take_block_refusal().is_none());
+    }
+
+    /// `prepare_turn_with_async_restore` on a dynamic-pool `KvOnly` adapter
+    /// with `self.admission.is_some()` grows the pool past its runway before
+    /// `walk.begin_restore_extend` so SSD chains longer than the runway still
+    /// start an asynchronous restore instead of silently falling back to cold
+    /// prefill.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn prepare_turn_with_async_restore_grows_past_runway_under_admission() {
+        use mlx_paged_attn::metal::MetalDtype;
+
+        struct AdmitAll;
+        impl PoolAdmission for AdmitAll {
+            fn admit_grow(
+                &self,
+                _bytes: u64,
+                grow: &mut dyn FnMut() -> Result<bool, String>,
+            ) -> bool {
+                grow().unwrap_or(false)
+            }
+            fn held_blocks(&self) -> u32 {
+                0
+            }
+        }
+
+        let Some(fixture) = StateChainFixture::new("async-restore-grow") else {
+            return;
+        };
+        let pool = Arc::new(
+            LayerKVPool::new(
+                StateChainFixture::make_config(),
+                2,
+                16,
+                MetalDtype::BFloat16,
+            )
+            .unwrap(),
+        );
+        let manager =
+            Arc::new(open_test_cold_cache(fixture.root.clone()).expect("reopen cold cache"));
+        let allocator = Arc::new(Mutex::new(BlockAllocator::new(2, 16, 8)));
+        let mut adapter = PagedKVCacheAdapter::new(allocator, pool, 8).expect("adapter ctor");
+        adapter.set_cold_tier(ColdTierContext {
+            manager,
+            fingerprint: fixture.fingerprint,
+            backing: ColdContextBacking::KvOnly,
+        });
+        adapter.set_admission(Arc::new(AdmitAll));
+
+        let mut prompt = fixture.tokens.clone();
+        prompt.push(999);
+        let admission = adapter
+            .prepare_turn_with_async_restore(
+                1,
+                &prompt,
+                prompt.len() as u32,
+                true,
+                &[],
+                0,
+                false,
+                64,
+            )
+            .expect("async restore prepare must succeed");
+        let PagedTurnAdmission::Waiting { mut restore, .. } = admission else {
+            panic!("expected Waiting admission after growing past runway");
+        };
+        assert!(
+            adapter.allocator_guard().num_blocks() >= 8,
+            "pool must grow past its 2-block runway to hold the 8-block chain"
+        );
+        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        let plan = loop {
+            match adapter
+                .poll_restore(&mut restore, &mut RestoreUploadBudget::per_pass())
+                .expect("poll_restore")
+            {
+                PagedRestorePoll::Pending => {
+                    assert!(Instant::now() < deadline, "async restore timed out");
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                PagedRestorePoll::Ready { plan, .. } => break plan,
+            }
+        };
+        assert_eq!(plan.cached_prefix_len, 64);
+    }
+
+    /// Codex Round 7 Finding 3 regression:
+    /// `prepare_turn_with_async_restore` must size pool growth from the
+    /// index-probed contiguous SSD hit (`ColdTierWalk::probe_extend_blocks`),
+    /// NOT the full prompt length:
+    /// - A long prompt (20 blocks) whose SSD hit is short (2 blocks, fitting
+    ///   inside the existing 4-block runway) restores the 2 SSD blocks with
+    ///   ZERO pool growth (`admit_grow` never called, `num_blocks() == 4`).
+    /// - A long prompt (20 blocks) whose SSD hit exceeds the 4-block runway
+    ///   (6 blocks) grows the pool only for the 6-block SSD hit (`>= 6`,
+    ///   strictly `< 20`) and restores all 6 SSD blocks.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn prepare_turn_with_async_restore_sizes_growth_to_probed_ssd_hit() {
+        use mlx_paged_attn::metal::MetalDtype;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingAdmitAll(Arc<AtomicUsize>);
+        impl PoolAdmission for CountingAdmitAll {
+            fn admit_grow(
+                &self,
+                _bytes: u64,
+                grow: &mut dyn FnMut() -> Result<bool, String>,
+            ) -> bool {
+                self.0.fetch_add(1, Ordering::AcqRel);
+                grow().unwrap_or(false)
+            }
+            fn held_blocks(&self) -> u32 {
+                0
+            }
+        }
+
+        let Some(fixture) = StateChainFixture::new("async-restore-probed-grow") else {
+            return;
+        };
+
+        // 1. Long 20-block prompt (160 tokens) with a short 2-block (16-token) SSD hit
+        //    fitting inside the initial 4-block runway -> ZERO pool growth.
+        {
+            let pool = Arc::new(
+                LayerKVPool::new(
+                    StateChainFixture::make_config(),
+                    4,
+                    32,
+                    MetalDtype::BFloat16,
+                )
+                .unwrap(),
+            );
+            let manager =
+                Arc::new(open_test_cold_cache(fixture.root.clone()).expect("reopen cold cache"));
+            let allocator = Arc::new(Mutex::new(BlockAllocator::new(4, 32, 8)));
+            let mut adapter = PagedKVCacheAdapter::new(allocator, pool, 8).expect("adapter ctor");
+            adapter.set_cold_tier(ColdTierContext {
+                manager,
+                fingerprint: fixture.fingerprint,
+                backing: ColdContextBacking::KvOnly,
+            });
+            let grow_calls = Arc::new(AtomicUsize::new(0));
+            adapter.set_admission(Arc::new(CountingAdmitAll(Arc::clone(&grow_calls))));
+
+            let mut prompt_short = fixture.tokens[..16].to_vec();
+            prompt_short.extend((0..144u32).map(|i| 50_000 + i));
+            assert_eq!(prompt_short.len(), 160);
+
+            let admission = adapter
+                .prepare_turn_with_async_restore(
+                    1,
+                    &prompt_short,
+                    32, // 4-block budget fits within the 4-block runway
+                    true,
+                    &[],
+                    0,
+                    false,
+                    160, // full 20-block lookup window
+                )
+                .expect("short-hit async restore prepare must succeed");
+            let PagedTurnAdmission::Waiting { mut restore, .. } = admission else {
+                panic!("expected Waiting admission for 2-block SSD hit");
+            };
+            assert_eq!(
+                grow_calls.load(Ordering::Acquire),
+                0,
+                "short 2-block SSD hit inside 4-block runway must NOT call admit_grow"
+            );
+            assert_eq!(
+                adapter.allocator_guard().num_blocks(),
+                4,
+                "pool num_blocks() must remain completely unchanged (4)"
+            );
+
+            let deadline = Instant::now() + std::time::Duration::from_secs(10);
+            let plan = loop {
+                match adapter
+                    .poll_restore(&mut restore, &mut RestoreUploadBudget::per_pass())
+                    .expect("poll_restore")
+                {
+                    PagedRestorePoll::Pending => {
+                        assert!(Instant::now() < deadline, "async restore timed out");
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                    }
+                    PagedRestorePoll::Ready { plan, .. } => break plan,
+                }
+            };
+            assert_eq!(plan.cached_prefix_len, 16);
+            assert_eq!(adapter.allocator_guard().num_blocks(), 4);
+            assert_eq!(grow_calls.load(Ordering::Acquire), 0);
+        }
+
+        // 2. Long 20-block prompt (160 tokens) with a 6-block (48-token) SSD hit exceeding
+        //    the initial 4-block runway -> grows for the 6-block hit (not 20 blocks) and
+        //    restores all 6 SSD blocks.
+        {
+            let pool = Arc::new(
+                LayerKVPool::new(
+                    StateChainFixture::make_config(),
+                    4,
+                    32,
+                    MetalDtype::BFloat16,
+                )
+                .unwrap(),
+            );
+            let manager =
+                Arc::new(open_test_cold_cache(fixture.root.clone()).expect("reopen cold cache"));
+            let allocator = Arc::new(Mutex::new(BlockAllocator::new(4, 32, 8)));
+            let mut adapter = PagedKVCacheAdapter::new(allocator, pool, 8).expect("adapter ctor");
+            adapter.set_cold_tier(ColdTierContext {
+                manager,
+                fingerprint: fixture.fingerprint,
+                backing: ColdContextBacking::KvOnly,
+            });
+            let grow_calls = Arc::new(AtomicUsize::new(0));
+            adapter.set_admission(Arc::new(CountingAdmitAll(Arc::clone(&grow_calls))));
+
+            let mut prompt_long = fixture.tokens[..48].to_vec();
+            prompt_long.extend((0..112u32).map(|i| 60_000 + i));
+            assert_eq!(prompt_long.len(), 160);
+
+            let admission = adapter
+                .prepare_turn_with_async_restore(
+                    2,
+                    &prompt_long,
+                    48,
+                    true,
+                    &[],
+                    0,
+                    false,
+                    160, // full 20-block lookup window
+                )
+                .expect("6-block SSD hit async restore prepare must succeed");
+            let PagedTurnAdmission::Waiting { mut restore, .. } = admission else {
+                panic!("expected Waiting admission after growing for 6-block SSD hit");
+            };
+            assert!(
+                grow_calls.load(Ordering::Acquire) >= 1,
+                "6-block SSD hit exceeding 4-block runway must grow the pool"
+            );
+            let grown_blocks = adapter.allocator_guard().num_blocks();
+            assert!(
+                (6..20).contains(&grown_blocks),
+                "pool must grow for the 6-block SSD hit (not the 20-block prompt), got {grown_blocks}"
+            );
+
+            let deadline = Instant::now() + std::time::Duration::from_secs(10);
+            let plan = loop {
+                match adapter
+                    .poll_restore(&mut restore, &mut RestoreUploadBudget::per_pass())
+                    .expect("poll_restore")
+                {
+                    PagedRestorePoll::Pending => {
+                        assert!(Instant::now() < deadline, "async restore timed out");
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                    }
+                    PagedRestorePoll::Ready { plan, .. } => break plan,
+                }
+            };
+            assert_eq!(plan.cached_prefix_len, 48);
+        }
     }
 
     /// A prefetch holds its state's object on the tier while it lives and
@@ -20594,6 +21245,94 @@ mod tests {
         assert_eq!(evictable(), 1, "the cached block survives the decode grow");
     }
 
+    /// Multi-extent jumps (`needed - free > extent`) reclaim dead evictable
+    /// cache leaves before growing instead of jumping multiple extents;
+    /// `pool_allocated_bytes()` includes the QSA index plane; and
+    /// `native_path_commit_pool_arrays` selects `kv_mode == 4` for INT8 VT.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn grow_shortfall_evicts_before_multi_extent_and_pool_bytes_include_index() {
+        let cfg = mlx_paged_attn::PagedAttentionConfig {
+            block_size: 32,
+            num_kv_heads: 2,
+            head_size: 256,
+            num_layers: 2,
+            gpu_memory_mb: 256,
+            max_seq_len: Some(1024),
+            max_batch_size: Some(2),
+        };
+        let layout = mlx_paged_attn::PageLayout {
+            values_token_major: true,
+            index_rows: 8,
+            index_dimension: 128,
+            ..mlx_paged_attn::PageLayout::default()
+        };
+        let pool = match mlx_paged_attn::LayerKVPool::new_with_layout(
+            cfg,
+            8,
+            32,
+            mlx_paged_attn::metal::MetalDtype::Int8,
+            layout,
+        ) {
+            Ok(p) => Arc::new(p),
+            Err(e) => {
+                eprintln!(
+                    "skipping grow_shortfall_evicts_before_multi_extent_and_pool_bytes_include_index: {e}"
+                );
+                return;
+            }
+        };
+        let allocator = Arc::new(Mutex::new(BlockAllocator::new(8, 32, 32)));
+        let mut adapter = PagedKVCacheAdapter::new(Arc::clone(&allocator), Arc::clone(&pool), 32)
+            .expect("adapter");
+        adapter.set_extent_growth(2);
+
+        // `pool_allocated_bytes()` includes the QSA index plane (`pool.total_bytes()`).
+        let kv_only = mlx_paged_attn::profile::bytes_per_block(
+            2,
+            2,
+            256,
+            32,
+            mlx_paged_attn::metal::MetalDtype::Int8,
+        )
+        .unwrap()
+            * 8;
+        let allocated = adapter.pool_allocated_bytes().unwrap();
+        assert_eq!(allocated, pool.total_bytes());
+        assert!(
+            allocated > kv_only,
+            "pool_allocated_bytes ({allocated}) must include QSA index plane above kv_only ({kv_only})"
+        );
+
+        // `native_path_commit_pool_arrays` returns kv_mode == 4 for INT8 + values_token_major.
+        let (_, _, _, _, kv_mode) = adapter.native_path_commit_pool_arrays(0).unwrap();
+        assert_eq!(kv_mode, 4u32);
+        assert!(
+            adapter.native_fused_write_pool_arrays(0).is_err(),
+            "native_fused_write_pool_arrays must stay restricted to KTM"
+        );
+
+        // Seed 6 evictable cached blocks + 2 free blocks (total 8, extent = 2).
+        adapter.reset_for_new_request(1).unwrap();
+        adapter.allocate_suffix_blocks(6 * 32).unwrap();
+        adapter
+            .record_tokens(&(0..6 * 32u32).collect::<Vec<u32>>())
+            .unwrap();
+        assert_eq!(adapter.register_full_blocks_for_reuse(&[], 0).unwrap(), 6);
+        adapter.release_request().unwrap();
+        {
+            let guard = allocator.lock().unwrap();
+            assert_eq!(guard.num_free_blocks(), 2);
+            assert_eq!(guard.num_evictable_blocks(), 6);
+            // Single-extent request (needed=4 -> free_shortfall=2 <= extent=2): preserves cache leaves.
+            assert_eq!(adapter.grow_shortfall(&guard, 4), 2);
+            // Multi-extent request (needed=9 -> free_shortfall=7 > extent=2): subtracts 6 evictable -> 1!
+            assert_eq!(adapter.grow_shortfall(&guard, 9), 1);
+            // Multi-extent request fitting free+evictable (needed=8): 0 growth needed!
+            assert_eq!(adapter.grow_shortfall(&guard, 8), 0);
+        }
+    }
+
     /// Geometric extent growth doubles in extent-aligned jumps (`4 -> 8 -> 16 -> 24`
     /// with `min_extent = 4, max_step_blocks = 8`), preserves `extent`-aligned shrink
     /// granularity, and steps down by halves to the linear extent when either the
@@ -21038,9 +21777,12 @@ mod tests {
 
         adapter.reset_for_new_request(8).unwrap();
         assert_eq!(adapter.allocate_suffix_blocks(80).unwrap(), 10);
+        // Multi-extent allocation (10 blocks > extent=3) reclaims the 4 dead
+        // cached runway blocks first and grows 2 extents (4 -> 10) instead of
+        // jumping 4 extents (4 -> 16) while unused cache blocks sit idle.
         assert_eq!(
             pool.num_blocks(),
-            16,
+            10,
             "the pool grows again from the runway"
         );
     }
@@ -21898,6 +22640,84 @@ mod tests {
         assert!(!state.dirty, "dirty must clear after successful async_eval");
         assert_eq!(state.key.item_at_int32(0).expect("materialized key"), 6);
         assert_eq!(state.value.item_at_int32(0).expect("materialized val"), 9);
+    }
+
+    /// A failed GPU stream synchronize must abort `try_grow_pool` (returning
+    /// `false` without calling `grow_to`) and `release_pool_extents_above`
+    /// (returning `0` without shrinking).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_pool_grow_and_shrink_abort_on_stream_sync_failure() {
+        let cfg = mlx_paged_attn::PagedAttentionConfig {
+            block_size: 8,
+            num_kv_heads: 1,
+            head_size: 64,
+            num_layers: 1,
+            ..mlx_paged_attn::PagedAttentionConfig::default()
+        };
+        let Ok(pool) = mlx_paged_attn::LayerKVPool::new(
+            cfg,
+            4,
+            12,
+            mlx_paged_attn::metal::MetalDtype::Float16,
+        ) else {
+            return;
+        };
+        let allocator = Arc::new(Mutex::new(BlockAllocator::new(4, 12, 8)));
+        let mut adapter = PagedKVCacheAdapter::new(allocator, Arc::new(pool), 8).expect("adapter");
+        adapter.set_extent_growth(2);
+        adapter.set_grow_headroom_probe_override(Some(Arc::new(Ok)));
+
+        // Pre-flush and post-flush sync failures must abort `try_grow_pool` without growing,
+        // and latch `gpu_sync_faulted` so a retry cannot proceed until cache purge/reset.
+        for ctx in ["paged_kv_pool_grow", "paged_kv_pool_grow_post_flush"] {
+            {
+                let _armed = crate::array::fail_native_call_at(ctx, "synthetic gpu write failure");
+                assert!(
+                    !adapter.try_grow_pool(2),
+                    "try_grow_pool must abort when {ctx} fails"
+                );
+            }
+            assert!(
+                !adapter.try_grow_pool(2),
+                "try_grow_pool must stay latched after {ctx} failure until cache reset"
+            );
+            assert_eq!(
+                adapter.block_capacity(),
+                4,
+                "pool capacity must stay unchanged after {ctx} failure"
+            );
+            adapter
+                .release_request_and_purge_prefix_cache()
+                .expect("purge clears fault latch");
+        }
+
+        // Unarmed grow succeeds after reset: 4 -> 8 blocks.
+        assert!(adapter.try_grow_pool(4));
+        assert_eq!(adapter.block_capacity(), 8);
+
+        // Pre-flush and post-flush sync failures must abort `release_pool_extents_above`
+        // and keep the fault latched until cache reset.
+        for ctx in ["paged_kv_pool_shrink", "paged_kv_pool_shrink_post_flush"] {
+            {
+                let _armed = crate::array::fail_native_call_at(ctx, "synthetic gpu write failure");
+                let freed = adapter.release_free_extents(u64::MAX / 2, false);
+                assert_eq!(freed, 0, "pool shrink must abort when {ctx} fails");
+            }
+            assert_eq!(
+                adapter.release_free_extents(u64::MAX / 2, false),
+                0,
+                "pool shrink must stay latched after {ctx} failure until cache reset"
+            );
+            assert_eq!(
+                adapter.block_capacity(),
+                8,
+                "pool capacity must stay unchanged after {ctx} failure"
+            );
+            adapter
+                .release_request_and_purge_prefix_cache()
+                .expect("purge clears fault latch");
+        }
     }
 
     /// A grouped sliding sidecar is decoded as `[B, H, T, D]`, while the

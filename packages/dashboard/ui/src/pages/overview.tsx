@@ -242,7 +242,7 @@ function EnginePanel({
     body = (
       <div className="grid gap-1">
         <p className="text-body">Inference is not running.</p>
-        <p className="text-body text-secondary">Start it from the menu bar, or run mlx serve in a terminal.</p>
+        <p className="text-body text-secondary">Start it on the Engine page.</p>
         {exit?.verdict === 'crash' ? (
           <p className="text-body text-secondary">{`Last exit: crash at ${formatClock(exit.atMs)}.`}</p>
         ) : null}

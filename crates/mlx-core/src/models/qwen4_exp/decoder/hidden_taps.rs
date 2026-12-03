@@ -32,6 +32,11 @@ pub(super) struct HiddenTaps {
     /// Rows before the newest finished row's last `keep` are dropped with
     /// their records: a lazy tap holds its whole layer output alive.
     keep: Option<usize>,
+    /// Optional row cutoff: prefill chunks ending at or before this row skip
+    /// tapping completely (zero wasted `stream_mean` compute/memory on early
+    /// chunks outside the draft sliding window).
+    skip_before_row: Option<usize>,
+    pass_skipped: bool,
 }
 
 impl HiddenTaps {
@@ -49,6 +54,8 @@ impl HiddenTaps {
             running: vec![None; layers.len()],
             passes: Vec::new(),
             keep: None,
+            skip_before_row: None,
+            pass_skipped: false,
         })
     }
 
@@ -62,9 +69,36 @@ impl HiddenTaps {
         self.keep = rows;
     }
 
+    /// Skip tapping passes whose end row is `<= cutoff`; `None` disables skipping.
+    pub(super) fn set_skip_before_row(&mut self, row: Option<usize>) {
+        self.skip_before_row = row;
+    }
+
     /// A pass starts at its first layer.
     pub(super) fn begin(&mut self) {
         self.running.iter_mut().for_each(|tap| *tap = None);
+        self.pass_skipped = false;
+    }
+
+    /// A prefill pass over `[first, end)` starts at its first layer.
+    pub(super) fn begin_for_range(&mut self, _first: usize, end: usize) {
+        self.running.iter_mut().for_each(|tap| *tap = None);
+        self.pass_skipped = self.skip_before_row.is_some_and(|cutoff| end <= cutoff);
+    }
+
+    /// Suspend an in-flight pass's running taps (for resumable prefill pause).
+    pub(super) fn pause(&mut self) -> (Vec<Option<MxArray>>, bool) {
+        let running = std::mem::replace(&mut self.running, vec![None; self.layers.len()]);
+        let skipped = std::mem::take(&mut self.pass_skipped);
+        (running, skipped)
+    }
+
+    /// Restore a paused pass's running taps.
+    pub(super) fn resume(&mut self, running: Vec<Option<MxArray>>, pass_skipped: bool) {
+        if running.len() == self.layers.len() {
+            self.running = running;
+            self.pass_skipped = pass_skipped;
+        }
     }
 
     /// Layer `layer` of the pass in flight finished: `outputs` are its
@@ -77,6 +111,9 @@ impl HiddenTaps {
         hc: usize,
         hidden: usize,
     ) -> Result<()> {
+        if self.pass_skipped {
+            return Ok(());
+        }
         let Some(slot) = self.layers.iter().position(|&l| l == layer) else {
             return Ok(());
         };
@@ -94,6 +131,10 @@ impl HiddenTaps {
     /// The pass in flight, whose first row is sequence row `first`, ran its
     /// last layer.
     pub(super) fn finish(&mut self, first: usize) -> Result<()> {
+        if self.pass_skipped {
+            self.pass_skipped = false;
+            return Ok(());
+        }
         let hidden = self
             .running
             .iter()
@@ -166,6 +207,7 @@ impl HiddenTaps {
     pub(super) fn clear(&mut self) {
         self.begin();
         self.passes.clear();
+        self.skip_before_row = None;
     }
 }
 
@@ -175,13 +217,16 @@ impl HiddenTaps {
 pub(super) fn stream_mean(x: &MxArray, hc: usize, hidden: usize) -> Result<MxArray> {
     #[cfg(test)]
     STREAM_MEANS.with(|n| n.set(n.get() + 1));
-    if super::super::cuda_qwen4_fast_enabled()
-        && hc == 4
-        && hidden == 2560
-        && x.dtype()? == DType::BFloat16
-        && let Some(out) = crate::kernels::qwen4::stream_mean_cuda(x)?
-    {
-        return Ok(out);
+    if hc == 4 && hidden == 2560 && x.dtype()? == DType::BFloat16 {
+        if super::super::cuda_qwen4_fast_enabled() {
+            if let Some(out) = crate::kernels::qwen4::stream_mean_cuda(x)? {
+                return Ok(out);
+            }
+        } else if crate::engine::persistence::compiled_forward_backend_available()
+            && let Some(out) = crate::kernels::qwen4::metal::stream_mean_bf16(x)?
+        {
+            return Ok(out);
+        }
     }
     let stream = |s: usize| {
         x.slice_axis(2, (s * hidden) as i64, ((s + 1) * hidden) as i64)?

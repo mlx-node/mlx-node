@@ -7,7 +7,9 @@ use napi::bindgen_prelude::*;
 use super::cache::DFlash2ContextCache;
 use super::layers::{DraftLayerOutput, DraftResidual};
 use super::selector::SelectorPath;
-use super::spanned_head::{DraftAf4G64CacheEntry, ResolvedDraftHead, SpannedDraftHeads};
+use super::spanned_head::{
+    DraftAf4G64CacheEntry, ResolvedDraftHead, SpannedDraftHeads, SpannedVocabLayout,
+};
 use super::{DFlash2Model, EmbeddedLmHead};
 use crate::array::{DType, MxArray};
 use crate::models::quantized_linear::LinearProj;
@@ -74,6 +76,16 @@ pub(super) struct CompiledDraft {
     /// already folded into `DFlash2Model::weight_bytes`, preventing double-counting
     /// if `prebuild_draft_af4g64_head` is called repeatedly or after invalidation.
     pub(super) draft_af4g64_accounted_bytes: AtomicU64,
+    /// Opt-in flag enabling draft-only `af4g64` / `a4g64@t64` `lm_head` and
+    /// zero-RAM spanned Q8_0 fallback on Metal (used by `qwen4_exp` Flash Next;
+    /// stays `false` for `qwen3_5` / `qwen3_5_moe` so their Metal path is untouched).
+    pub(super) draft_af4g64_opt_in: bool,
+    /// Optional spanned vocabulary layout override (e.g. Splash's
+    /// `[0..148_288) U [248_000..248_320)` for `qwen4_exp` Flash Next).
+    pub(super) spanned_layout_override: Option<SpannedVocabLayout>,
+    /// When `true`, check Splash's 64-token sliding window (`SPANNED_VOCAB_WINDOW`)
+    /// over `token_history` + `anchor` rather than permanently latching `wide_vocab`.
+    pub(super) spanned_sliding_window: bool,
     #[cfg(test)]
     pub(super) traces: AtomicU64,
 }
@@ -88,6 +100,9 @@ impl Default for CompiledDraft {
             draft_af4g64: Mutex::new(None),
             draft_af4g64_disabled: AtomicBool::new(false),
             draft_af4g64_accounted_bytes: AtomicU64::new(0),
+            draft_af4g64_opt_in: false,
+            spanned_layout_override: None,
+            spanned_sliding_window: false,
             #[cfg(test)]
             traces: AtomicU64::new(0),
         }

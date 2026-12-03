@@ -30,6 +30,63 @@ fn is_fixed_projection(name: &str, tensor: &Tensor) -> bool {
         && !name.contains("_exps.")
 }
 
+/// Whether in-place Splash Tiled64 Q8_0 repacking is enabled on this host.
+///
+/// Active by default on macOS Metal GPU unless `MLX_QWEN4_TILED64=0` (or
+/// `off`/`false`/`no`). Disabled on CUDA and CPU-only builds.
+pub(in super::super) fn tiled64_enabled() -> bool {
+    if !cfg!(target_os = "macos")
+        || crate::accelerator::cuda_ops_available()
+        || !crate::engine::persistence::compiled_forward_backend_available()
+    {
+        return false;
+    }
+    !matches!(
+        std::env::var("MLX_QWEN4_TILED64")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
+}
+
+/// Whether `name` / `tensor` is an eligible resident dense 2-D `Q8_0`
+/// projection that should be repacked in-place to Splash Tiled64 Q8_0.
+///
+/// Excludes `output.weight` / `lm_head.weight` (uses `Qwen4LmHeadQ8Argmax`),
+/// shared experts (`ffn_*_shexp.weight`, read row-major by `Qwen4GroupedMoe`
+/// and `Qwen4PrefillMoe`), demand-fetched tables, and routed experts.
+pub(super) fn is_tiled64_repack_candidate(name: &str, tensor: &Tensor) -> bool {
+    if !tiled64_enabled()
+        || !matches!(tensor.encoding, Encoding::Gguf(GgufTensorType::Q8_0))
+        || !is_fixed_projection(name, tensor)
+        || tensor.shape.len() != 2
+    {
+        return false;
+    }
+    let (n, k) = (tensor.shape[0], tensor.shape[1]);
+    if n < 64 || !n.is_multiple_of(64) || k < 64 || !k.is_multiple_of(64) {
+        return false;
+    }
+    if name == "output.weight"
+        || name == "lm_head.weight"
+        || name.ends_with(".ffn_gate_shexp.weight")
+        || name.ends_with(".ffn_up_shexp.weight")
+        || name.ends_with(".ffn_down_shexp.weight")
+        || name.ends_with(".shared_expert.gate_proj.weight")
+        || name.ends_with(".shared_expert.up_proj.weight")
+        || name.ends_with(".shared_expert.down_proj.weight")
+    {
+        return false;
+    }
+    // Real Qwen4 GGUF dense projections live under `blk.*` or `output_hc_*`.
+    // Keep synthetic non-model unit-test tensors (`proj.weight`, `down.weight`,
+    // `up.weight`) in row-major affine Q8_0 so legacy kernel unit tests stay exact.
+    name.starts_with("blk.") || name.starts_with("output_hc_")
+}
+
 impl Tensor {
     // Only fixed linear projections use this representation. Convolution and
     // normalization retain their FP32 arithmetic; routed and optional banks
@@ -50,6 +107,11 @@ impl Tensor {
     }
 
     fn bank_bytes(&self, name: &str) -> Result<u64> {
+        // Plan conservatively at row-major `runtime_bytes()` (36/32 B/weight for
+        // Q8_0) even for `Tiled64Q8` repack candidates: if repack declines at
+        // load (e.g. OOM or missing symbol), falling back to row-major must not
+        // exceed the admitted load plan. After repack succeeds, `Weight::bytes()`
+        // records the actual reduced 34/32 B/weight footprint in `install_bank`.
         self.runtime_bytes()?
             .checked_add(self.dense_projection_cache_bytes(name)?)
             .ok_or_else(|| err("Resident compute weight size overflow"))
@@ -131,7 +193,47 @@ impl Weight {
         )
     }
 
-    pub(super) fn slice_rows(&self, start: usize, rows: usize) -> Result<Self> {
+    pub(in crate::models::qwen4_exp) fn slice_rows(
+        &self,
+        start: usize,
+        rows: usize,
+    ) -> Result<Self> {
+        if let Some(t64) = self.tiled64_q8()? {
+            if rows == 0 || start.checked_add(rows).is_none_or(|end| end > t64.n) {
+                return Err(err("Tiled64 Q8_0 slice_rows range is out of bounds"));
+            }
+            if start.is_multiple_of(64) && rows.is_multiple_of(64) {
+                let tile_start = (start / 64) as i64;
+                let tile_end = ((start + rows) / 64) as i64;
+                let plane0 = t64.plane0.slice_axis(0, tile_start, tile_end)?;
+                let meta = t64.meta.slice_axis(0, tile_start, tile_end)?;
+                return Self::from_tiled64(plane0, meta);
+            }
+            // Unaligned row slice (e.g. `Store::read` of single rows in tests):
+            // untile only the covering 64-row tile span and slice exact rows.
+            let tile_start = start / 64;
+            let tile_end = (start + rows).div_ceil(64);
+            let sub = Self::from_tiled64(
+                t64.plane0
+                    .slice_axis(0, tile_start as i64, tile_end as i64)?,
+                t64.meta.slice_axis(0, tile_start as i64, tile_end as i64)?,
+            )?;
+            let local_start = (start - tile_start * 64) as i64;
+            let values =
+                sub.dense_pending()?
+                    .slice_axis(0, local_start, local_start + rows as i64)?;
+            return Ok(Self {
+                values,
+                dense_bf16: None,
+                scales: None,
+                biases: None,
+                group: 0,
+                bits: 0,
+                mode: String::new(),
+                q8_symmetric_128: false,
+                qlinear: None,
+            });
+        }
         let slice = |a: &MxArray| a.slice_axis(0, start as i64, (start + rows) as i64);
         Ok(Self {
             values: slice(&self.values)?,
@@ -156,6 +258,23 @@ impl Weight {
                 || w.biases.is_some() != first.biases.is_some()
         }) {
             return Err(err("Incompatible resident weight chunks"));
+        }
+        if let Some(first_t64) = first.tiled64_q8()? {
+            let mut planes = Vec::with_capacity(weights.len());
+            let mut metas = Vec::with_capacity(weights.len());
+            for w in weights {
+                let Some(t64) = w.tiled64_q8()? else {
+                    return Err(err("Incompatible Tiled64 Q8_0 weight chunks"));
+                };
+                if t64.k != first_t64.k {
+                    return Err(err("Tiled64 Q8_0 weight chunks have mismatched widths"));
+                }
+                planes.push(t64.plane0);
+                metas.push(t64.meta);
+            }
+            let plane0 = MxArray::concatenate_many(planes, Some(0))?;
+            let meta = MxArray::concatenate_many(metas, Some(0))?;
+            return Self::from_tiled64(plane0, meta);
         }
         let values =
             MxArray::concatenate_many(weights.iter().map(|w| &w.values).collect(), Some(0))?;
@@ -204,6 +323,17 @@ impl Weight {
         experts: usize,
         sorted: bool,
     ) -> Result<MxArray> {
+        if let Some(t64) = self.tiled64_q8()? {
+            if experts != 1 {
+                return Err(err(
+                    "Tiled64 Q8_0 bank does not support multi-expert gather",
+                ));
+            }
+            let count = x.shape_at(0)?;
+            let flat = x.reshape(&[1, count, t64.k as i64])?;
+            let out = self.tiled64_col_exact_rows(&flat)?;
+            return out.reshape(&[count, 1, t64.n as i64]);
+        }
         let shape = self.values.shape()?;
         let view = |a: &MxArray| {
             let s = a.shape()?;
@@ -502,16 +632,22 @@ impl Store {
             let mut bank = Weight::concatenate_rows(&chunks)?;
             if d.dense_projection_cache_bytes(&name)? != 0 {
                 bank.dense_bf16 = Some(bank.values.astype(DType::BFloat16)?);
+            } else if is_tiled64_repack_candidate(&name, &d) {
+                bank = bank.try_into_tiled64()?;
             }
-            let arrays: Vec<_> = [
-                Some(&bank.values),
-                bank.dense_bf16.as_ref(),
-                bank.scales.as_ref(),
-                bank.biases.as_ref(),
-            ]
-            .into_iter()
-            .flatten()
-            .collect();
+            let arrays: Vec<_> = if let Some(t64) = bank.tiled64_q8()? {
+                vec![t64.plane0, t64.meta, &bank.values]
+            } else {
+                [
+                    Some(&bank.values),
+                    bank.dense_bf16.as_ref(),
+                    bank.scales.as_ref(),
+                    bank.biases.as_ref(),
+                ]
+                .into_iter()
+                .flatten()
+                .collect()
+            };
             MxArray::eval_arrays_with_context(&arrays, "Qwen4 prepare resident bank")?;
             if super::super::cuda_qwen4_fast_enabled() {
                 let mut promoted = false;
@@ -1748,15 +1884,19 @@ impl Store {
                     let joined = Arc::new(
                         Weight::concatenate_rows(&[a.clone(), b.clone()])?.with_cached_qlinear(),
                     );
-                    let arrays: Vec<_> = [
-                        Some(&joined.values),
-                        joined.dense_bf16.as_ref(),
-                        joined.scales.as_ref(),
-                        joined.biases.as_ref(),
-                    ]
-                    .into_iter()
-                    .flatten()
-                    .collect();
+                    let arrays: Vec<_> = if let Some(t64) = joined.tiled64_q8()? {
+                        vec![t64.plane0, t64.meta, &joined.values]
+                    } else {
+                        [
+                            Some(&joined.values),
+                            joined.dense_bf16.as_ref(),
+                            joined.scales.as_ref(),
+                            joined.biases.as_ref(),
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .collect()
+                    };
                     MxArray::eval_arrays_with_context(
                         &arrays,
                         "Qwen4 paired projection preparation",

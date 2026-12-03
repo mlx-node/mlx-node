@@ -787,7 +787,7 @@ export default function SystemOne(): ReactElement {
       }
       if (sidecarOffline) {
         toast.info('Inference engine is stopped', {
-          description: 'Start it from the Engine page or menu bar before running.',
+          description: 'Start it on the Engine page before running.',
         });
         return;
       }
@@ -943,7 +943,7 @@ export default function SystemOne(): ReactElement {
       }
       if (sidecarOffline) {
         toast.info('Inference engine is stopped', {
-          description: 'Start it from the Engine page or menu bar before running.',
+          description: 'Start it on the Engine page before running.',
         });
         return;
       }
@@ -1133,7 +1133,7 @@ export default function SystemOne(): ReactElement {
     }
     if (sidecarOffline) {
       toast.info('Inference engine is stopped', {
-        description: 'Start it from the Engine page or menu bar before running.',
+        description: 'Start it on the Engine page before running.',
       });
       return;
     }
@@ -1472,7 +1472,7 @@ export default function SystemOne(): ReactElement {
   const runDisabled =
     selectedModelForMode === undefined || sidecarOffline || (workspaceMode === 'batch' && runnableBatchCount === 0);
   const runTooltip = sidecarOffline
-    ? 'Inference engine is stopped. Start it from the Engine page or menu bar.'
+    ? 'Inference engine is stopped. Start it on the Engine page.'
     : installedModels.length === 0
       ? 'Install a System One model first'
       : missingModelForMode
@@ -1659,7 +1659,7 @@ export default function SystemOne(): ReactElement {
 
       {sidecarOffline && installedModels.length > 0 ? (
         <div className={styles.offlineStrip} role="status">
-          <span>Inference engine is stopped. Start it from the menu bar or the Engine page to run queries.</span>
+          <span>Inference engine is stopped. Start it on the Engine page to run queries.</span>
           <Link className="link" to="/engine">
             Open Engine
           </Link>

@@ -109,6 +109,29 @@ export function readPanelMessage(value: unknown): PanelMessage | null {
   return null;
 }
 
+export type EngineAction = 'start' | 'stop';
+
+const ENGINE_ACTIONS: readonly EngineAction[] = ['start', 'stop'];
+
+/** The Engine page's start or stop, posted by the panel on the parent port. */
+export interface EngineMessage {
+  type: 'mlx-engine';
+  action: EngineAction;
+}
+
+/**
+ * `{type: 'mlx-engine', action}` with exactly those two keys and a known action; `invalid` for any other message
+ * of that type; null for a message of another type.
+ */
+export function readEngineMessage(value: unknown): EngineMessage | 'invalid' | null {
+  if (typeof value !== 'object' || value === null) return null;
+  const v = value as Record<string, unknown>;
+  if (v.type !== 'mlx-engine') return null;
+  const action = ENGINE_ACTIONS.find((a) => a === v.action);
+  if (action === undefined || Object.keys(v).length !== 2) return 'invalid';
+  return { type: 'mlx-engine', action };
+}
+
 /** MAIN's ping, as the child reads it. */
 export function readPing(value: unknown): PingMessage | null {
   if (typeof value !== 'object' || value === null) return null;

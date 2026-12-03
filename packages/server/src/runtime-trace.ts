@@ -255,6 +255,22 @@ export interface RuntimeLiveLoad {
   steps: number | null;
 }
 
+export type RuntimeGovernorPressure = 'normal' | 'warning' | 'critical';
+
+/** Memory governor pressure and publication counters from the last health poll. */
+export interface RuntimeLiveGovernor {
+  pressure: RuntimeGovernorPressure;
+  hostPressure: RuntimeGovernorPressure;
+  growthAllowed: boolean;
+  hostSpareBytes: number | null;
+  hostSpareReserveBytes: number;
+  hostHeadroomBytes: number | null;
+  publicationsRefused: number;
+  diskStatePublications: number;
+  deniedReservations: number;
+  metalOutOfMemory: number;
+}
+
 /** `live-<pid>.json`: replaced atomically (tmp + rename). */
 export interface RuntimeLiveFile {
   v: 3;
@@ -274,6 +290,8 @@ export interface RuntimeLiveFile {
   stateCache: { dir: string | null; limitBytes: number | null };
   health: RuntimeHealth;
   mem: { active: number; peak: number; cache: number; wiredLimit: number; rss: number };
+  /** Memory governor pressure and publication counters from the last health poll; null while inactive. */
+  governor: RuntimeLiveGovernor | null;
   /** Lane-ms per state since the process started, rounded; `loading` is wall ms with a load in flight. */
   work: { ms: WorkMs };
   /**

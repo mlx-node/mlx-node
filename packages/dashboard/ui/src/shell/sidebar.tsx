@@ -1,13 +1,14 @@
 import { ArrowDown } from 'lucide-react';
 import { LayoutGroup, motion } from 'motion/react';
 import { type ReactElement, type ReactNode, useState } from 'react';
-import { NavLink } from 'react-router-dom';
+import { NavLink, useLocation } from 'react-router-dom';
 
 import { LiveDot } from '../components/arc-x/live-dot/live-dot';
 import { motionX } from '../components/arc-x/motion/motion';
 import { useStaticMotion } from '../components/arc-x/motion/use-static-motion';
 import { Tooltip } from '../components/arc/tooltip/tooltip';
 import { CHAT, fill } from '../lib/chat-strings';
+import { chatEntryPath, useChatHost } from '../pages/chat/use-chat-host';
 import { type AppRoute, NAV_ROUTES, NAV_SECTIONS } from './routes';
 import styles from './sidebar.module.css';
 import { StatusFooter } from './status-footer';
@@ -57,11 +58,21 @@ function badgeFor(route: AppRoute, status: ShellStatus): Badge | null {
   return null;
 }
 
-function NavItem({ route, badge, rail }: { route: AppRoute; badge: Badge | null; rail: boolean }): ReactElement {
+function NavItem({
+  route,
+  to,
+  badge,
+  rail,
+}: {
+  route: AppRoute;
+  to: string;
+  badge: Badge | null;
+  rail: boolean;
+}): ReactElement {
   const still = useStaticMotion();
   const Icon = route.icon;
   const link = (
-    <NavLink to={route.path} end={route.end} className={styles.item}>
+    <NavLink to={to} end={route.end} className={styles.item}>
       {({ isActive }) => (
         <>
           {isActive ? (
@@ -101,6 +112,7 @@ function NavItem({ route, badge, rail }: { route: AppRoute; badge: Badge | null;
 
 /** Nav items in three sections, then the live status footer. */
 export function Sidebar({ status, rail }: SidebarProps): ReactElement {
+  const chatTo = chatEntryPath(useChatHost(), useLocation().pathname);
   // Labels fade only after a mode switch, never on the first paint.
   const [shownRail, setShownRail] = useState(rail);
   const [switched, setSwitched] = useState(false);
@@ -131,7 +143,13 @@ export function Sidebar({ status, rail }: SidebarProps): ReactElement {
                   )}
                   <ul className={styles.list}>
                     {routes.map((route) => (
-                      <NavItem key={route.id} route={route} badge={badgeFor(route, status)} rail={rail} />
+                      <NavItem
+                        key={route.id}
+                        route={route}
+                        to={route.id === 'chat' ? chatTo : route.path}
+                        badge={badgeFor(route, status)}
+                        rail={rail}
+                      />
                     ))}
                   </ul>
                 </div>

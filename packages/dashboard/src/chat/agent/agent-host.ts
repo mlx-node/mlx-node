@@ -1275,11 +1275,12 @@ export class AgentHost {
    * The host's sessions with their flags. `busy`: a typed turn runs; `stopping`: it ends for a recorded cause;
    * `asks`: open requests; `background`: engine work (a workflow run, a wake turn, a helper) or a history op is live;
    * `helpers`: a subagent of the conversation's own runs; `tasks`: its live commands and monitors; `op`: the history op
-   * or the recap that runs now.
+   * or the recap that runs now; `promptedAt`: when the typed turn started (null with none).
    */
   active(): Array<{
     sessionId: string;
     busy: boolean;
+    promptedAt: number | null;
     waiting: boolean;
     asks: number;
     stopping: boolean;
@@ -1293,6 +1294,7 @@ export class AgentHost {
       .map((s) => ({
         sessionId: s.id,
         busy: s.turn !== null,
+        promptedAt: s.turn?.startedAt ?? null,
         waiting: s.interactions.size > 0,
         asks: s.interactions.size,
         stopping: s.turn !== null && s.turn.recorded !== null,

@@ -137,6 +137,7 @@ const LOADER_BINDINGS = {
       const filtered: Qwen4ExpLoadOptions = {
         ...filterFamilyLoadOptions('qwen4_exp', options),
         ...(options?.autoDraftModelPath !== undefined ? { autoDraftModelPath: options.autoDraftModelPath } : {}),
+        ...(options?.autoLoadDraft !== undefined ? { autoLoadDraft: options.autoLoadDraft } : {}),
       };
       return Qwen4ExpModel.load(modelPath, Object.keys(filtered).length === 0 ? null : filtered);
     },
@@ -224,17 +225,17 @@ function requireFamilyData(modelType: ModelType) {
 
 /**
  * Whether automatic draft companion discovery is supported for `modelType` on
- * the active native backend (Metal supports dense, MoE, Inkling2, and
- * Hy4-flash DFly2-B6; CUDA supports dense Qwen3.5/Qwen3.8 and Inkling2; CPU
- * disables auto-draft).
+ * the active native backend (Metal supports dense, MoE, Inkling2,
+ * Qwen3.8-Flash-Next, and Hy4-flash DFly2-B6; CUDA supports dense
+ * Qwen3.5/Qwen3.8, Inkling2, and Qwen3.8-Flash-Next; CPU disables auto-draft).
  */
 export function supportsAutomaticDFlash2(modelType: ModelType): boolean {
   const caps = getRuntimeCapabilities();
   if (modelType === 'qwen3_5') return caps.supportsDenseDflash2;
   if (modelType === 'qwen3_5_moe') return caps.supportsMoeDflash2;
-  if (modelType === 'qwen4_exp') return caps.backend === 'metal' || caps.backend === 'cuda';
   if (modelType === 'inkling2') return caps.backend === 'metal' || caps.backend === 'cuda';
   if (modelType === 'hy_v4_flash') return caps.backend === 'metal';
+  if (modelType === 'qwen4_exp') return caps.backend === 'metal' || caps.backend === 'cuda';
   return caps.backend === 'metal';
 }
 
@@ -251,34 +252,20 @@ function dispatchLoad(
 ): Promise<unknown> {
   validateFamilyLoadOptions(modelType, modelPath, options);
   const binding: LoaderBinding = LOADER_BINDINGS[modelType];
-  // Inkling2 (`draft/`, `inkling-2-mini-dflash2/`, bundled DSpark) and Hy4-flash
-  // (`draft/`, `hy4-flash-dfly2-b6/`) discover colocated/sibling companions natively
-  // with soft fallback on incompatible drafts; forwarding an automatic local pick as
-  // `draftModelPath` would elevate it to an explicit draft whose failure aborts
-  // startup. Instead honor explicit `draftModelPath` directly and propagate
-  // `autoLoadDraft: false` when opted out or unsupported on the active backend.
-  if (modelType === 'inkling2' || modelType === 'hy_v4_flash') {
+  // Inkling2 (`draft/`, `inkling-2-mini-dflash2/`, bundled DSpark), Hy4-flash
+  // (`draft/`, `hy4-flash-dfly2-b6/`), and Qwen3.8-Flash-Next (`qwen4_exp`:
+  // `draft/`, `qwen3.8-flash-next-dflash2/`) discover colocated/sibling
+  // companions natively with soft fallback on incompatible drafts or residency
+  // limits; forwarding an automatic local pick as `draftModelPath` would elevate
+  // it to an explicit draft whose failure aborts startup. Instead honor explicit
+  // `draftModelPath` directly and propagate `autoLoadDraft: false` when opted
+  // out or unsupported on the active backend.
+  if (modelType === 'inkling2' || modelType === 'hy_v4_flash' || modelType === 'qwen4_exp') {
     if (options?.draftModelPath !== undefined) {
       return binding.load(modelPath, options);
     }
     const disableAuto = options?.autoLoadDraft === false || !supportsAutomaticDFlash2(modelType);
     return binding.load(modelPath, disableAuto ? { ...options, autoLoadDraft: false } : options);
-  }
-  // Qwen4Exp (Flash Next) forwards auto-discovered DFlash2 companions through soft
-  // `autoDraftModelPath` so native-MTP checkpoints or mismatched drafts skip cleanly
-  // with a warning instead of aborting load, while explicit `draftModelPath` stays strict.
-  if (modelType === 'qwen4_exp') {
-    if (options?.draftModelPath !== undefined) {
-      return binding.load(modelPath, options);
-    }
-    if (options?.autoLoadDraft === false || !supportsAutomaticDFlash2('qwen4_exp')) {
-      return binding.load(
-        modelPath,
-        options?.autoDraftModelPath !== undefined ? { ...options, autoDraftModelPath: undefined } : options,
-      );
-    }
-    const autoDraftModelPath = options?.autoDraftModelPath ?? findDFlash2Draft(modelPath, 'qwen4_exp');
-    return binding.load(modelPath, autoDraftModelPath === undefined ? options : { ...options, autoDraftModelPath });
   }
   // Automatic DFlash2 verification follows the active backend's native capabilities.
   // Explicit drafts always retain native validation.
@@ -302,13 +289,12 @@ function dispatchLoad(
  * Without the option, Gemma4 loads `<modelPath>/draft/` automatically when
  * that embedded checkpoint is present.
  * Qwen also discovers `draft/` or a shared `qwen3.8-27b-dflash2` directory
- * beside a Qwen3.8-27B target, `qwen3.6-35b-a3b-dflash2` beside a
- * Qwen3.6-35B-A3B target, or `qwen3.8-flash-next-dflash2` beside a
- * `qwen4_exp` (Flash Next) target (forwarded via soft `autoDraftModelPath` so
- * native-MTP checkpoints or mismatched drafts skip cleanly). Inkling2 and
- * Hy4-flash discover colocated `draft/` or their shared companion
- * (`inkling-2-mini-dflash2` / `hy4-flash-dfly2-b6`) natively with soft
- * fallback. Set `autoLoadDraft: false` to disable discovery.
+ * beside a Qwen3.8-27B target, or `qwen3.6-35b-a3b-dflash2` beside a
+ * Qwen3.6-35B-A3B target. Inkling2, Hy4-flash, and Qwen3.8-Flash-Next
+ * (`qwen4_exp`) discover colocated `draft/` or their shared companion
+ * (`inkling-2-mini-dflash2` / `hy4-flash-dfly2-b6` /
+ * `qwen3.8-flash-next-dflash2`) natively with soft fallback. Set
+ * `autoLoadDraft: false` to disable discovery.
  */
 export async function loadModel(modelPath: string, options?: LoadModelOptions): Promise<LoadableModel> {
   const modelType = await detectModelType(modelPath);

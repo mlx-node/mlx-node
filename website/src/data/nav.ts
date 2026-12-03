@@ -1,4 +1,4 @@
-import { RELEASE, REPO } from './links.ts';
+import { DOWNLOAD, RELEASE, REPO } from './links.ts';
 import { packagesIn, type PackageRow } from './packages.ts';
 import type { HeaderSection } from './routes.ts';
 
@@ -86,7 +86,7 @@ export const navItems: (NavMenu | NavPage)[] = [
 
 export const navActions = [
   { label: 'GitHub', href: REPO },
-  { label: 'Download', href: RELEASE, variant: 'primary' as const },
+  { label: 'Download', href: DOWNLOAD, variant: 'primary' as const },
 ];
 
 /** Every destination of the header: menu links, feature cards, top-level pages and actions. */

@@ -15,19 +15,19 @@ fn cuda_available() -> bool {
     active_backend() == ActiveBackend::CudaGpu
 }
 
-struct Rng(u64);
+pub(super) struct Rng(u64);
 impl Rng {
-    fn new(seed: u64) -> Self {
+    pub(super) fn new(seed: u64) -> Self {
         Self(seed | 1)
     }
-    fn next_u32(&mut self) -> u32 {
+    pub(super) fn next_u32(&mut self) -> u32 {
         self.0 = self
             .0
             .wrapping_mul(6364136223846793005)
             .wrapping_add(1442695040888963407);
         (self.0 >> 32) as u32
     }
-    fn uniform(&mut self, lo: f32, hi: f32) -> f32 {
+    pub(super) fn uniform(&mut self, lo: f32, hi: f32) -> f32 {
         lo + (hi - lo) * ((self.next_u32() & 0x00FF_FFFF) as f32 / 16_777_216.0)
     }
     fn bytes(&mut self, n: usize) -> Vec<u8> {
@@ -35,31 +35,31 @@ impl Rng {
     }
 }
 
-fn f32_to_bf16_bits(v: f32) -> u16 {
+pub(super) fn f32_to_bf16_bits(v: f32) -> u16 {
     bf16::from_f32(v).to_bits()
 }
-fn bf16_bits_to_f32(b: u16) -> f32 {
+pub(super) fn bf16_bits_to_f32(b: u16) -> f32 {
     bf16::from_bits(b).to_f32()
 }
-fn f32_round_bf16(v: f32) -> f32 {
+pub(super) fn f32_round_bf16(v: f32) -> f32 {
     bf16::from_f32(v).to_f32()
 }
-fn sigmoid_f32(x: f32) -> f32 {
+pub(super) fn sigmoid_f32(x: f32) -> f32 {
     let y = 1.0 / (1.0 + x.abs().exp());
     if x < 0.0 { y } else { 1.0 - y }
 }
-fn silu_bf16(x: f32) -> f32 {
+pub(super) fn silu_bf16(x: f32) -> f32 {
     let xb = f32_round_bf16(x);
     let s = f32_round_bf16(sigmoid_f32(xb));
     f32_round_bf16(xb * s)
 }
 
-fn bf16_array(vals: &[f32], shape: &[i64]) -> MxArray {
+pub(super) fn bf16_array(vals: &[f32], shape: &[i64]) -> MxArray {
     let bits: Vec<u16> = vals.iter().copied().map(f32_to_bf16_bits).collect();
     MxArray::from_bfloat16(&bits, shape).unwrap()
 }
 
-fn read_bf16_f32(arr: &MxArray) -> Vec<f32> {
+pub(super) fn read_bf16_f32(arr: &MxArray) -> Vec<f32> {
     arr.eval();
     arr.to_uint16_native()
         .unwrap()
@@ -68,7 +68,13 @@ fn read_bf16_f32(arr: &MxArray) -> Vec<f32> {
         .collect()
 }
 
-fn assert_close(label: &str, got: &[f32], want: &[f32], max_abs_tol: f32, max_rel_tol: f32) {
+pub(super) fn assert_close(
+    label: &str,
+    got: &[f32],
+    want: &[f32],
+    max_abs_tol: f32,
+    max_rel_tol: f32,
+) {
     assert_eq!(got.len(), want.len(), "{label}: len mismatch");
     let mut max_abs = 0.0f32;
     let mut diff_sq = 0.0f64;
@@ -356,7 +362,7 @@ fn cuda_gguf_repack_bit_exact() {
 // =========================================================================
 // 2. Qwen4 MoE Decode/Verify (`M=1,4,8,16`) & Prefill (`M=64`)
 // =========================================================================
-fn build_kquant_bank(
+pub(super) fn build_kquant_bank(
     rng: &mut Rng,
     mode_gu: i32,
     experts: usize,
@@ -447,7 +453,7 @@ fn build_kquant_bank(
     )
 }
 
-fn build_affine_bank(
+pub(super) fn build_affine_bank(
     rng: &mut Rng,
     bits: i32,
     experts: usize,

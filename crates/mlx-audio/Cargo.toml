@@ -10,7 +10,6 @@ crate-type = ["rlib"]
 
 [dependencies]
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["time", "sync"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 coreaudio-rs = { workspace = true }
@@ -19,6 +18,7 @@ objc2-core-audio = { workspace = true }
 objc2-core-audio-types = { workspace = true }
 objc2-core-foundation = { workspace = true }
 objc2-foundation = { workspace = true, features = ["NSArray", "NSString", "NSUUID", "NSValue"] }
+tokio = { workspace = true, features = ["time", "sync"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [

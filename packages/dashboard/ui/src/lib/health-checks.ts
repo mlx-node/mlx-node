@@ -1,6 +1,6 @@
 /** The five rows of the Overview health list: one rule each, first match wins. React-free. */
 
-import { formatBytes, formatNumber, formatPercent } from './format';
+import { formatBytes, formatCountNoun, formatNumber, formatPercent } from './format';
 import type { CacheResponse, MetricsTotals, ModelsResponse, RuntimeLive } from './types';
 
 export type CheckTone = 'success' | 'warning' | 'danger' | 'neutral';
@@ -57,13 +57,55 @@ function memoryCheck(live: RuntimeLive | undefined): HealthCheck {
   if (running.length === 0) return row('neutral', NONE);
   let active = 0;
   let limit = 0;
+  let critical = false;
+  let criticalOom = 0;
+  let oom = 0;
+  let refused = 0;
+  let warning = false;
+  let minSpare: number | null = null;
   for (const process of running) {
     active += process.mem.active;
     limit = Math.max(limit, process.mem.wiredLimit);
+    const gov = process.governor;
+    if (gov !== null) {
+      const procCritical = gov.pressure === 'critical' || gov.hostPressure === 'critical';
+      if (procCritical) {
+        critical = true;
+        criticalOom += gov.metalOutOfMemory;
+      }
+      oom += gov.metalOutOfMemory;
+      refused += gov.publicationsRefused;
+      if (gov.pressure === 'warning' || gov.hostPressure === 'warning' || !gov.growthAllowed) warning = true;
+      if (gov.hostSpareBytes !== null) {
+        minSpare = minSpare === null ? gov.hostSpareBytes : Math.min(minSpare, gov.hostSpareBytes);
+      }
+    }
   }
-  if (limit <= 0) return row('neutral', `${formatBytes(active)} in use, limit unknown`);
-  const share = active / limit;
-  const tone: CheckTone = share >= 0.95 ? 'danger' : share >= 0.8 ? 'warning' : 'success';
+  if (critical) {
+    if (criticalOom > 0) {
+      return row('danger', `Critical memory pressure (${formatCountNoun(criticalOom, 'Metal OOM', 'Metal OOMs')})`);
+    }
+    return row(
+      'danger',
+      minSpare === null ? 'Critical host memory pressure' : `Critical host memory (${formatBytes(minSpare)} spare)`,
+    );
+  }
+  const share = limit > 0 ? active / limit : null;
+  if (share !== null && share >= 0.95) return row('danger', `${formatPercent(share)} of the wired limit`);
+  if (refused > 0) {
+    return row('warning', `${formatCountNoun(refused, 'prefix cache save', 'prefix cache saves')} blocked`);
+  }
+  if (warning) {
+    return row(
+      'warning',
+      minSpare === null ? 'Host memory pressure high' : `Host memory tight (${formatBytes(minSpare)} spare)`,
+    );
+  }
+  if (oom > 0) {
+    return row('warning', `Recovered from ${formatCountNoun(oom, 'Metal OOM', 'Metal OOMs')} in this run`);
+  }
+  if (share === null) return row('neutral', `${formatBytes(active)} in use, limit unknown`);
+  const tone: CheckTone = share >= 0.8 ? 'warning' : 'success';
   return row(tone, `${formatPercent(share)} of the wired limit`);
 }
 

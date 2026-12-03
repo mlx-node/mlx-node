@@ -1222,14 +1222,25 @@ mlx_array* mlx_array_repeat(mlx_array* handle, int32_t repeats, int32_t axis) {
 mlx_array* mlx_array_squeeze(mlx_array* handle,
                              const int32_t* axes,
                              size_t axes_len) {
-  auto arr = reinterpret_cast<array*>(handle);
-  if (axes_len == 0) {
-    array result = mlx::core::squeeze(*arr);
-    return reinterpret_cast<mlx_array*>(new array(std::move(result)));
-  } else {
-    std::vector<int> target_axes = make_axes(axes, axes_len);
-    array result = mlx::core::squeeze(*arr, target_axes);
-    return reinterpret_cast<mlx_array*>(new array(std::move(result)));
+  if (!handle || (axes_len > 0 && !axes)) return nullptr;
+  try {
+    auto arr = reinterpret_cast<array*>(handle);
+    if (axes_len == 0) {
+      array result = mlx::core::squeeze(*arr);
+      return reinterpret_cast<mlx_array*>(new array(std::move(result)));
+    } else {
+      std::vector<int> target_axes = make_axes(axes, axes_len);
+      array result = mlx::core::squeeze(*arr, target_axes);
+      return reinterpret_cast<mlx_array*>(new array(std::move(result)));
+    }
+  } catch (const std::exception& e) {
+    mlx_trace_native_error("array_squeeze", e.what());
+    std::cerr << "[MLX] mlx_array_squeeze: " << e.what() << std::endl;
+    return nullptr;
+  } catch (...) {
+    mlx_trace_native_error("array_squeeze", "unknown exception");
+    std::cerr << "[MLX] mlx_array_squeeze: unknown exception" << std::endl;
+    return nullptr;
   }
 }
 

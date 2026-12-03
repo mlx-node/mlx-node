@@ -25,16 +25,16 @@ export const QWEN36_MOE_DFLASH2 = {
   sizeGb: 1.1,
 } as const;
 
-export const QWEN38_FLASH_NEXT_DFLASH2 = {
-  label: 'Qwen3.8-Flash-Next DFlash2',
-  hfRepo: 'incoai/Qwen3.8-Flash-Next-DFlash2',
-  sizeGb: 1.5,
-} as const;
-
 export const INKLING2_DFLASH2 = {
   label: 'Inkling-2-Mini DFlash2',
   hfRepo: 'incoai/Inkling-2-Mini-DFlash2',
   sizeGb: 1.0,
+} as const;
+
+export const QWEN38_FLASH_NEXT_DFLASH2 = {
+  label: 'Qwen3.8-Flash-Next DFlash2',
+  hfRepo: 'incoai/Qwen3.8-Flash-Next-DFlash2',
+  sizeGb: 1.21,
 } as const;
 
 export const HY4_FLASH_DFLY2_B6 = {
@@ -46,8 +46,8 @@ export const HY4_FLASH_DFLY2_B6 = {
 export type DraftCompanion =
   | typeof QWEN38_DFLASH2
   | typeof QWEN36_MOE_DFLASH2
-  | typeof QWEN38_FLASH_NEXT_DFLASH2
   | typeof INKLING2_DFLASH2
+  | typeof QWEN38_FLASH_NEXT_DFLASH2
   | typeof HY4_FLASH_DFLY2_B6;
 
 const GGUF_SCALAR_BYTES = new Map<number, number>([
@@ -418,12 +418,16 @@ export function isHy4Dfly2Companion(dirPath: string): boolean {
  */
 export function isDraftCompanion(dirPath: string, modelType?: string): boolean {
   if (modelType === 'hy_v4_flash') return isHy4Dfly2Companion(dirPath);
-  if (modelType === 'qwen3_5' || modelType === 'qwen3_5_moe' || modelType === 'qwen4_exp' || modelType === 'inkling2') {
+  if (modelType === 'qwen3_5' || modelType === 'qwen3_5_moe' || modelType === 'inkling2' || modelType === 'qwen4_exp') {
     return isDFlash2Companion(dirPath);
   }
   if (modelType === undefined) return isDFlash2Companion(dirPath) || isHy4Dfly2Companion(dirPath);
   return false;
 }
+
+const QWEN38_FLASH_NEXT_PATTERN = /(?:^|[-_.])qwen3[._-]8[-_.]flash[-_.]next(?:[-_.]|$)/i;
+const QUANT_SUBDIR_PATTERN =
+  /^(?:UD-)?(?:(?:I?Q|TQ)[1-8](?:_[0-9A-Z]+)*|BF16|F16|F32|FP8(?:_[A-Z0-9]+)?|MXFP[48](?:_[A-Z0-9]+)?|NVFP4(?:_[A-Z0-9]+)?)$/i;
 
 function hasMoeDFlash2Geometry(path: string): boolean {
   try {
@@ -432,18 +436,6 @@ function hasMoeDFlash2Geometry(path: string): boolean {
       num_target_layers?: unknown;
     } | null;
     return config?.hidden_size === 2048 && config.num_target_layers === 40;
-  } catch {
-    return false;
-  }
-}
-
-function hasQwen4ExpDFlash2Geometry(path: string): boolean {
-  try {
-    const config = JSON.parse(readFileSync(join(path, 'config.json'), 'utf8')) as {
-      hidden_size?: unknown;
-      num_target_layers?: unknown;
-    } | null;
-    return config?.hidden_size === 2560 && config.num_target_layers === 48;
   } catch {
     return false;
   }
@@ -461,24 +453,27 @@ function hasInkling2DFlash2Geometry(path: string): boolean {
   }
 }
 
+function hasQwen4FlashNextDFlash2Geometry(path: string): boolean {
+  try {
+    const config = JSON.parse(readFileSync(join(path, 'config.json'), 'utf8')) as {
+      hidden_size?: unknown;
+      num_target_layers?: unknown;
+    } | null;
+    return config?.hidden_size === 2560 && config.num_target_layers === 48;
+  } catch {
+    return false;
+  }
+}
+
 function isEmbeddedDFlash2Companion(
   path: string,
-  requiredGeometry: 'none' | 'moe' | 'qwen4_exp' | 'inkling2',
+  requiredGeometry: 'none' | 'moe' | 'inkling2' | 'qwen4_exp',
 ): boolean {
   if (!isDFlash2Companion(path)) return false;
   if (requiredGeometry === 'moe') return hasMoeDFlash2Geometry(path);
-  if (requiredGeometry === 'qwen4_exp') return hasQwen4ExpDFlash2Geometry(path);
   if (requiredGeometry === 'inkling2') return hasInkling2DFlash2Geometry(path);
+  if (requiredGeometry === 'qwen4_exp') return hasQwen4FlashNextDFlash2Geometry(path);
   return true;
-}
-
-function targetNamePatternForModelType(modelType: string): RegExp | undefined {
-  if (modelType === 'qwen3_5') return /(?:^|[-_.])qwen3[._-]8[-_.]27b(?:[-_.]|$)/i;
-  if (modelType === 'qwen3_5_moe') return /(?:^|[-_.])qwen3[._-]6[-_.]35b[-_.]a3b(?:[-_.]|$)/i;
-  if (modelType === 'qwen4_exp') return /(?:^|[-_.])qwen3[._-]8[-_.]flash[-_.]next(?:[-_.]|$)/i;
-  if (modelType === 'inkling2') return /(?:^|[-_.])inkling[-_.]?2[-_.]mini(?:[-_.]|$)/i;
-  if (modelType === 'hy_v4_flash') return /(?:^|[-_.])hy(?:_?v)?4[-_.]?flash(?:[-_.]|$)/i;
-  return undefined;
 }
 
 /**
@@ -487,22 +482,34 @@ function targetNamePatternForModelType(modelType: string): RegExp | undefined {
  * companion.
  */
 export function draftCompanionForModel(modelPath: string, modelType: string): DraftCompanion | undefined {
-  const pattern = targetNamePatternForModelType(modelType);
-  if (pattern === undefined) return undefined;
   const isGguf = modelPath.toLowerCase().endsWith('.gguf');
   const modelDir = isGguf ? dirname(modelPath) : modelPath;
-  const repoDir = isGguf ? dirname(modelDir) : undefined;
-  const matched =
-    pattern.test(basename(modelPath)) ||
-    (isGguf && pattern.test(basename(modelDir))) ||
-    (repoDir !== undefined && pattern.test(basename(repoDir)));
-  if (!matched) return undefined;
+  const matchesTarget = (pattern: RegExp): boolean =>
+    pattern.test(basename(modelPath)) || (isGguf && pattern.test(basename(modelDir)));
 
-  if (modelType === 'qwen3_5') return QWEN38_DFLASH2;
-  if (modelType === 'qwen3_5_moe') return QWEN36_MOE_DFLASH2;
-  if (modelType === 'qwen4_exp') return QWEN38_FLASH_NEXT_DFLASH2;
-  if (modelType === 'inkling2') return INKLING2_DFLASH2;
-  if (modelType === 'hy_v4_flash') return HY4_FLASH_DFLY2_B6;
+  if (modelType === 'qwen3_5') {
+    return matchesTarget(/(?:^|[-_.])qwen3[._-]8[-_.]27b(?:[-_.]|$)/i) ? QWEN38_DFLASH2 : undefined;
+  }
+  if (modelType === 'qwen3_5_moe') {
+    return matchesTarget(/(?:^|[-_.])qwen3[._-]6[-_.]35b[-_.]a3b(?:[-_.]|$)/i) ? QWEN36_MOE_DFLASH2 : undefined;
+  }
+  if (modelType === 'inkling2') {
+    return matchesTarget(/(?:^|[-_.])inkling[-_.]?2[-_.]mini(?:[-_.]|$)/i) ? INKLING2_DFLASH2 : undefined;
+  }
+  if (modelType === 'qwen4_exp') {
+    if (
+      matchesTarget(QWEN38_FLASH_NEXT_PATTERN) ||
+      (isGguf &&
+        !regularFile(join(modelDir, 'config.json')) &&
+        QWEN38_FLASH_NEXT_PATTERN.test(basename(dirname(modelDir))))
+    ) {
+      return QWEN38_FLASH_NEXT_DFLASH2;
+    }
+    return undefined;
+  }
+  if (modelType === 'hy_v4_flash') {
+    return matchesTarget(/(?:^|[-_.])hy(?:_?v)?4[-_.]?flash(?:[-_.]|$)/i) ? HY4_FLASH_DFLY2_B6 : undefined;
+  }
   return undefined;
 }
 
@@ -578,6 +585,164 @@ export function findHy4Dfly2Draft(modelPath: string, modelsDir?: string): string
   return undefined;
 }
 
+function findDFlash2InRoot(root: string, slug: string): string | undefined {
+  try {
+    const candidates = readdirSync(root, { withFileTypes: true })
+      .filter((entry) => direntKind(root, entry) === 'dir' && entry.name.toLowerCase() === slug)
+      .sort((a, b) => a.name.localeCompare(b.name));
+    for (const candidate of candidates) {
+      const path = join(root, candidate.name);
+      if (isDFlash2Companion(path)) return path;
+    }
+  } catch {
+    // An absent/unreadable companion leaves ordinary target loading available.
+  }
+  return undefined;
+}
+
+function dedupeKey(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    return path;
+  }
+}
+
+/**
+ * Discover a Qwen3.8-Flash-Next (`qwen4_exp`) DFlash2 companion.
+ *
+ * Handles configless quant-subfolder GGUF layouts
+ * (`.../qwen3.8-flash-next-gguf/UD-Q4_K_XL/Qwen3.8-Flash-Next-*.gguf`),
+ * symlinked repository directories (including self-symlinks via strictly
+ * non-recursive directory scans and `realpathSync` root deduplication),
+ * and standard repository/directory targets without ever wandering above a
+ * bare flat `modelsDir` store for standalone `.gguf` files.
+ */
+function findQwen4DFlash2Draft(modelPath: string, modelsDir?: string): string | undefined {
+  const isGguf = modelPath.toLowerCase().endsWith('.gguf');
+  let resolved = modelPath;
+  try {
+    resolved = realpathSync(modelPath);
+  } catch {
+    // Unresolvable path: fall back to lexical-only lookup.
+  }
+  const modelDir = isGguf ? dirname(modelPath) : modelPath;
+  const resolvedDir = isGguf ? dirname(resolved) : resolved;
+  const modelDirHasConfig = regularFile(join(modelDir, 'config.json'));
+  const resolvedDirHasConfig = regularFile(join(resolvedDir, 'config.json'));
+  const shardMatches = isGguf && QWEN38_FLASH_NEXT_PATTERN.test(basename(modelPath));
+
+  const quantRepoDirFor = (dir: string, hasConfig: boolean): string | undefined => {
+    if (!isGguf || hasConfig) return undefined;
+    const parent = dirname(dir);
+    if (parent === dir) return undefined;
+    if (
+      QWEN38_FLASH_NEXT_PATTERN.test(basename(parent)) ||
+      regularFile(join(parent, 'config.json')) ||
+      (shardMatches && QUANT_SUBDIR_PATTERN.test(basename(dir)))
+    ) {
+      return parent;
+    }
+    return undefined;
+  };
+
+  const lexicalRepoDir = quantRepoDirFor(modelDir, modelDirHasConfig);
+  const resolvedRepoDir =
+    quantRepoDirFor(resolvedDir, resolvedDirHasConfig) ??
+    (lexicalRepoDir !== undefined && !resolvedDirHasConfig && dirname(resolvedDir) !== resolvedDir
+      ? dirname(resolvedDir)
+      : undefined);
+
+  // Check colocated `draft/` in `<modelDir>/draft/`, `<resolvedDir>/draft/`,
+  // and (for quant subfolders) `<repoDir>/draft/` / `<resolvedRepoDir>/draft/`.
+  // Require 2560x48 geometry whenever `isGguf` and the dir has no `config.json`
+  // so a shared flat store's generic `draft/` for another family cannot hijack.
+  const embeddedDirs: Array<{ dir: string; hasConfig: boolean }> = [
+    { dir: modelDir, hasConfig: modelDirHasConfig },
+    ...(resolvedDir !== modelDir ? [{ dir: resolvedDir, hasConfig: resolvedDirHasConfig }] : []),
+    ...(lexicalRepoDir !== undefined
+      ? [{ dir: lexicalRepoDir, hasConfig: regularFile(join(lexicalRepoDir, 'config.json')) }]
+      : []),
+    ...(resolvedRepoDir !== undefined && resolvedRepoDir !== lexicalRepoDir
+      ? [{ dir: resolvedRepoDir, hasConfig: regularFile(join(resolvedRepoDir, 'config.json')) }]
+      : []),
+  ];
+  const seenEmbedded = new Set<string>();
+  for (const { dir, hasConfig } of embeddedDirs) {
+    const key = dedupeKey(dir);
+    if (seenEmbedded.has(key)) continue;
+    seenEmbedded.add(key);
+    const candidate = join(dir, 'draft');
+    const req = !isGguf || hasConfig ? 'none' : 'qwen4_exp';
+    if (isEmbeddedDFlash2Companion(candidate, req)) return candidate;
+  }
+
+  const companion = draftCompanionForModel(modelPath, 'qwen4_exp');
+  if (companion === undefined) return undefined;
+  const slug = companion.hfRepo.split('/')[1].toLowerCase();
+
+  const isModelDirRepo = !isGguf || modelDirHasConfig || QWEN38_FLASH_NEXT_PATTERN.test(basename(modelDir));
+  const isResolvedDirRepo =
+    !isGguf || resolvedDirHasConfig || QWEN38_FLASH_NEXT_PATTERN.test(basename(resolvedDir)) || isModelDirRepo;
+
+  const rawRoots: string[] = [];
+  if (modelsDir !== undefined) {
+    rawRoots.push(modelsDir);
+    // Keep an explicit modelsDir authoritative for lexical paths (matching
+    // `findDFlash2Draft`), while still searching resolved symlink targets
+    // whose canonical directories live outside the lexical tree.
+    if (isGguf) {
+      if (dedupeKey(resolvedDir) !== dedupeKey(modelDir)) {
+        rawRoots.push(resolvedDir);
+      }
+      if (isResolvedDirRepo && dedupeKey(dirname(resolvedDir)) !== dedupeKey(dirname(modelDir))) {
+        rawRoots.push(dirname(resolvedDir));
+      }
+      if (resolvedRepoDir !== undefined) {
+        if (lexicalRepoDir === undefined || dedupeKey(resolvedRepoDir) !== dedupeKey(lexicalRepoDir)) {
+          rawRoots.push(resolvedRepoDir);
+        }
+        if (
+          lexicalRepoDir === undefined ||
+          dedupeKey(dirname(resolvedRepoDir)) !== dedupeKey(dirname(lexicalRepoDir))
+        ) {
+          rawRoots.push(dirname(resolvedRepoDir));
+        }
+      }
+    } else {
+      if (dedupeKey(resolvedDir) !== dedupeKey(modelDir)) {
+        rawRoots.push(resolvedDir);
+      }
+      if (dedupeKey(dirname(resolvedDir)) !== dedupeKey(dirname(modelDir))) {
+        rawRoots.push(dirname(resolvedDir));
+      }
+    }
+  } else if (isGguf) {
+    rawRoots.push(modelDir);
+    if (isModelDirRepo) rawRoots.push(dirname(modelDir));
+    if (lexicalRepoDir !== undefined) {
+      rawRoots.push(lexicalRepoDir, dirname(lexicalRepoDir));
+    }
+    rawRoots.push(resolvedDir);
+    if (isResolvedDirRepo) rawRoots.push(dirname(resolvedDir));
+    if (resolvedRepoDir !== undefined) {
+      rawRoots.push(resolvedRepoDir, dirname(resolvedRepoDir));
+    }
+  } else {
+    rawRoots.push(dirname(modelDir), resolvedDir, dirname(resolvedDir));
+  }
+
+  const seenRoots = new Set<string>();
+  for (const root of rawRoots) {
+    const key = dedupeKey(root);
+    if (seenRoots.has(key)) continue;
+    seenRoots.add(key);
+    const found = findDFlash2InRoot(root, slug);
+    if (found !== undefined) return found;
+  }
+  return undefined;
+}
+
 /**
  * Prefer a target's explicit `draft/`, then its family's shared companion, and
  * for `inkling2` finally fall back to bundled DSpark (`mtp.safetensors` /
@@ -587,9 +752,8 @@ export function findHy4Dfly2Draft(modelPath: string, modelsDir?: string): string
  */
 export function findDFlash2Draft(modelPath: string, modelType: string, modelsDir?: string): string | undefined {
   if (modelType === 'hy_v4_flash') return findHy4Dfly2Draft(modelPath, modelsDir);
-  if (modelType !== 'qwen3_5' && modelType !== 'qwen3_5_moe' && modelType !== 'qwen4_exp' && modelType !== 'inkling2') {
-    return undefined;
-  }
+  if (modelType === 'qwen4_exp') return findQwen4DFlash2Draft(modelPath, modelsDir);
+  if (modelType !== 'qwen3_5' && modelType !== 'qwen3_5_moe' && modelType !== 'inkling2') return undefined;
   const isGguf = modelPath.toLowerCase().endsWith('.gguf');
   // Discovery records the lexical symlink path, and the recorded model path
   // must stay lexical, so searches run against BOTH the lexical dir and the
@@ -606,41 +770,12 @@ export function findDFlash2Draft(modelPath: string, modelType: string, modelsDir
   }
   const modelDir = isGguf ? dirname(modelPath) : modelPath;
   const resolvedDir = isGguf ? dirname(resolved) : resolved;
-  const targetPattern = targetNamePatternForModelType(modelType);
-  const isTargetNamedRepoDir = (dir: string): boolean =>
-    targetPattern !== undefined && targetPattern.test(basename(dir));
-  const ancestorConfigMatches = (dir: string): boolean => {
-    const cfgPath = join(dir, 'config.json');
-    if (!regularFile(cfgPath)) return false;
-    try {
-      const raw = JSON.parse(readFileSync(cfgPath, 'utf8')) as {
-        model_type?: unknown;
-        text_config?: { model_type?: unknown };
-      };
-      const mt = typeof raw.model_type === 'string' ? raw.model_type : undefined;
-      const tmt = typeof raw.text_config?.model_type === 'string' ? raw.text_config.model_type : undefined;
-      const matches = (t: string | undefined): boolean =>
-        t === modelType || (modelType === 'qwen4_exp' && t === 'qwen4_exp_text');
-      return matches(mt) || matches(tmt);
-    } catch {
-      return false;
-    }
-  };
-  const twoLevelRepoDir = (dir: string): string | undefined => {
-    if (!isGguf) return undefined;
-    const parent = dirname(dir);
-    if (parent === dir) return undefined;
-    return ancestorConfigMatches(parent) || isTargetNamedRepoDir(parent) ? parent : undefined;
-  };
   // A standalone GGUF's directory can be a shared store, so its generic
-  // `draft/` has no target ownership. MoE, Qwen4Exp, and Inkling2 discovery
-  // admit only their released geometry there; inferred ancestor directories
-  // also retain geometry validation so nested GGUFs never pick up an unrelated
-  // ancestor draft.
-  const embeddedRequirement = (dir: string, isAncestor = false): 'none' | 'moe' | 'qwen4_exp' | 'inkling2' => {
-    if (!isGguf || (!isAncestor && regularFile(join(dir, 'config.json')))) return 'none';
+  // `draft/` has no target ownership. MoE and Inkling2 discovery admit only
+  // their released geometry there; repository and directory drafts remain explicit.
+  const embeddedRequirement = (dir: string): 'none' | 'moe' | 'inkling2' => {
+    if (!isGguf || regularFile(join(dir, 'config.json'))) return 'none';
     if (modelType === 'qwen3_5_moe') return 'moe';
-    if (modelType === 'qwen4_exp') return 'qwen4_exp';
     if (modelType === 'inkling2') return 'inkling2';
     return 'none';
   };
@@ -650,68 +785,39 @@ export function findDFlash2Draft(modelPath: string, modelType: string, modelsDir
     const resolvedEmbedded = join(resolvedDir, 'draft');
     if (isEmbeddedDFlash2Companion(resolvedEmbedded, embeddedRequirement(resolvedDir))) return resolvedEmbedded;
   }
-  const repoDir = twoLevelRepoDir(modelDir);
-  if (repoDir !== undefined) {
-    const repoEmbedded = join(repoDir, 'draft');
-    if (isEmbeddedDFlash2Companion(repoEmbedded, embeddedRequirement(repoDir, true))) return repoEmbedded;
-  }
-  if (resolvedDir !== modelDir) {
-    const resolvedRepoDir = twoLevelRepoDir(resolvedDir);
-    if (resolvedRepoDir !== undefined && resolvedRepoDir !== repoDir) {
-      const resolvedRepoEmbedded = join(resolvedRepoDir, 'draft');
-      if (isEmbeddedDFlash2Companion(resolvedRepoEmbedded, embeddedRequirement(resolvedRepoDir, true))) {
-        return resolvedRepoEmbedded;
-      }
-    }
-  }
 
   const companion = draftCompanionForModel(modelPath, modelType);
   if (companion !== undefined) {
     const slug = companion.hfRepo.split('/')[1].toLowerCase();
     const roots = modelsDir === undefined ? [isGguf ? modelDir : dirname(modelDir)] : [modelsDir];
-    const pushRoot = (dir: string): void => {
-      if (!roots.includes(dir)) roots.push(dir);
-    };
     // The linked target's own directory and its parent get the same searches —
     // a companion shipped beside the real file attaches identically to a
     // linked entry.
     if (resolvedDir !== modelDir) {
-      pushRoot(resolvedDir);
+      roots.push(resolvedDir);
       if (!isGguf) {
         // A symlinked model DIRECTORY resolves to the target itself: the
         // companion beside the real checkpoint lives in the target's parent,
         // which an explicit modelsDir must not suppress — callers pass the
         // symlink's store while the real dir can live outside it.
-        pushRoot(dirname(resolvedDir));
+        const resolvedParent = dirname(resolvedDir);
+        if (!roots.includes(resolvedParent)) roots.push(resolvedParent);
       }
     }
-    // A sibling config or target-named repo directory (including two-level
-    // `<modelsDir>/<repo>/<quant>/<file>.gguf` layouts) identifies a downloaded
-    // model repository. Its parent can hold the shared companion; a generic
-    // standalone GGUF store (e.g. `models/`) is already the model store, so do
-    // not search above it. An explicit `modelsDir` always stays authoritative
-    // for lexical paths.
-    if (modelsDir === undefined && isGguf) {
-      if (regularFile(join(modelDir, 'config.json')) || isTargetNamedRepoDir(modelDir)) {
-        pushRoot(dirname(modelDir));
-      }
-      if (repoDir !== undefined) {
-        pushRoot(repoDir);
-        pushRoot(dirname(repoDir));
-      }
+    // A sibling config identifies a downloaded model repository. Its parent
+    // can hold the shared companion; a standalone GGUF's containing directory
+    // is already the model store, so do not search above it. An explicit store
+    // always takes precedence over this repository inference.
+    if (modelsDir === undefined && isGguf && regularFile(join(modelDir, 'config.json'))) {
+      roots.push(dirname(modelDir));
     }
     // The resolved repo parent is searched even with an explicit store: a
     // symlinked GGUF's target legitimately lives outside `modelsDir`, matching
-    // the resolved-dir branch above for directory targets.
-    if (isGguf && resolvedDir !== modelDir) {
-      if (regularFile(join(resolvedDir, 'config.json')) || isTargetNamedRepoDir(resolvedDir)) {
-        pushRoot(dirname(resolvedDir));
-      }
-      const resolvedRepoDir = twoLevelRepoDir(resolvedDir);
-      if (resolvedRepoDir !== undefined) {
-        pushRoot(resolvedRepoDir);
-        pushRoot(dirname(resolvedRepoDir));
-      }
+    // the resolved-dir branch above for directory targets. The config.json
+    // sibling check still confines the inference to real repositories.
+    if (isGguf && resolvedDir !== modelDir && regularFile(join(resolvedDir, 'config.json'))) {
+      const resolvedParent = dirname(resolvedDir);
+      if (!roots.includes(resolvedParent)) roots.push(resolvedParent);
     }
     for (const root of roots) {
       try {
@@ -808,4 +914,38 @@ export function findExternalHy4Dfly2Draft(modelPath: string, modelsDir?: string)
   if (nativeRoots.has(modelsDir) || nativeRoots.has(resolvedModelsDir)) return undefined;
   const slug = companion.hfRepo.split('/')[1].toLowerCase();
   return findHy4Dfly2InRoot(modelsDir, slug);
+}
+
+/**
+ * Returns an auto-discovered external shared Qwen3.8-Flash-Next DFlash2
+ * companion in `modelsDir` when `modelsDir` lies outside the model's immediate
+ * native discovery roots (`modelDir`, `dirname(modelDir)`, `resolvedDir`,
+ * `dirname(resolvedDir)`), independently of whether a colocated `draft/`
+ * exists.
+ *
+ * Native `Qwen4ExpModel::load` tries colocated `draft/` first and soft-falls
+ * back to `autoDraftModelPath` (or pure AR when residency/MTP gates reject it)
+ * instead of hard-failing startup.
+ */
+export function findExternalQwen4DFlash2Draft(modelPath: string, modelsDir?: string): string | undefined {
+  if (modelsDir === undefined) return undefined;
+  const companion = draftCompanionForModel(modelPath, 'qwen4_exp');
+  if (companion === undefined) return undefined;
+  const isGguf = modelPath.toLowerCase().endsWith('.gguf');
+  const modelDir = isGguf ? dirname(modelPath) : modelPath;
+  let resolved = modelPath;
+  try {
+    resolved = realpathSync(modelPath);
+  } catch {
+    // Keep lexical comparison when realpath is unavailable.
+  }
+  const resolvedDir = isGguf ? dirname(resolved) : resolved;
+  const resolvedModelsDir = dedupeKey(modelsDir);
+  const nativeRoots = new Set<string>([modelDir, dirname(modelDir), resolvedDir, dirname(resolvedDir)]);
+  for (const dir of Array.from(nativeRoots)) {
+    nativeRoots.add(dedupeKey(dir));
+  }
+  if (nativeRoots.has(modelsDir) || nativeRoots.has(resolvedModelsDir)) return undefined;
+  const slug = companion.hfRepo.split('/')[1].toLowerCase();
+  return findDFlash2InRoot(modelsDir, slug);
 }

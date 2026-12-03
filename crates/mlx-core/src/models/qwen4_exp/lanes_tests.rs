@@ -725,6 +725,7 @@ fn a_lane_step_runs_where_the_one_row_step_runs() {
         purgeable: 0,
         wired: 4 << 30,
         compressor: 1 << 30,
+        ..Default::default()
     };
     assert!(low.available() < memory::DIRECT_TURN_FLOOR);
     let run = |lanes: bool| -> Result<Vec<Vec<u32>>> {

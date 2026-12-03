@@ -74,6 +74,23 @@ pub(crate) trait DecodeStep {
         self.forward(input_ids)
     }
 
+    /// Whether this stepper supports a fused greedy-argmax single-token step
+    /// (`forward_with_token_greedy`) that returns `[1]` Int32 directly without
+    /// materializing the full `[1, vocab]` logits buffer.
+    fn supports_greedy_step(&self) -> bool {
+        false
+    }
+
+    /// Pure-greedy single-token forward returning `[1]` Int32 argmax token ID
+    /// directly. Only invoked when [`DecodeStep::supports_greedy_step`] is true
+    /// and sampling is pure greedy with no penalties, forced tokens, or
+    /// suppressed-open-token masking.
+    fn forward_with_token_greedy(&mut self, _token_id: u32) -> Result<MxArray> {
+        Err(Error::from_reason(
+            "forward_with_token_greedy: not supported",
+        ))
+    }
+
     /// Whether this stepper supports the submit-ahead pipelined arm of
     /// [`crate::engine::decode::run_decode_loop`]: it tolerates a
     /// placeholder record before the token id is known and provides

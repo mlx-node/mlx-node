@@ -651,7 +651,7 @@ mlx options (handled before the agent binary sees the args):
                             32G), a size such as 16G, or 0 to disable.
   --cache-dir <dir>         Where the persistent Qwen3.5 and Flash Next state
                             tiers keep their files (default:
-                            ~/.mlx-node/cache/prefix-cache).
+                            ~/.cache/mlx-node/prefix-cache).
 
 First run: when no local model exists, an interactive wizard offers a curated
 download. Agent config home: ~/.mlx-agent (override: MLX_AGENT_HOME).

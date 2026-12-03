@@ -1059,7 +1059,7 @@ impl DFlash2Model {
         let block = MxArray::from_int32(&ids, &[1, ids.len() as i64])?;
         let draft_head = self.resolve_draft_head(
             target_lm_head.map(EmbeddedLmHead::Proj),
-            context.wide_vocab(),
+            self.context_wide_vocab(context, anchor),
         )?;
         let compile = max_len == self.config.block_size
             && unsafe { sys::mlx_default_device() } == 1
@@ -1151,7 +1151,8 @@ impl DFlash2Model {
                 .traced()
                 .and_then(|(_, head)| head.map(EmbeddedLmHead::Proj))
         });
-        let draft_head = self.resolve_draft_head(draft_head_source, context.wide_vocab())?;
+        let draft_head =
+            self.resolve_draft_head(draft_head_source, self.context_wide_vocab(context, anchor))?;
         let gpu_compile = max_len == self.config.block_size
             && unsafe { sys::mlx_default_device() } == 1
             && self.execution_policy.compile_draft();
@@ -1360,7 +1361,8 @@ impl DFlash2Model {
             .traced()
             .and_then(|(_, head)| head.map(EmbeddedLmHead::Proj))
             .or_else(|| EmbeddedLmHead::from_target(target));
-        let draft_head = self.resolve_draft_head(draft_head_source, context.wide_vocab())?;
+        let draft_head =
+            self.resolve_draft_head(draft_head_source, self.context_wide_vocab(context, anchor))?;
         let gpu_compile = max_len == self.config.block_size
             && unsafe { sys::mlx_default_device() } == 1
             && self.execution_policy.compile_draft();
@@ -1710,16 +1712,15 @@ impl DFlash2Model {
 
         // Lanes with mismatched `wide_vocab` select different spanned vs full
         // draft heads when adaptive spanned heads are active (CUDA, or Metal
-        // Inkling-2-Mini), so run each lane independently through `propose_with`.
-        let spanned_varies_by_wide_vocab = crate::accelerator::cuda_ops_available()
-            || (crate::accelerator::metal_ops_available()
-                && self.config.vocab_size == spanned_head::INKLING2_VOCAB_SIZE as usize
-                && spanned_head::spanned_head_enabled()
-                && spanned_head::draft_lm_head_q4_enabled());
+        // Inkling-2-Mini / opted-in Qwen3.8-Flash-Next), so run each lane
+        // independently through `propose_with`.
+        let spanned_varies_by_wide_vocab =
+            crate::accelerator::cuda_ops_available() || self.has_spanned_metal_head();
         if spanned_varies_by_wide_vocab
-            && lanes
-                .windows(2)
-                .any(|w| w[0].context.wide_vocab() != w[1].context.wide_vocab())
+            && lanes.windows(2).any(|w| {
+                self.context_wide_vocab(w[0].context, w[0].anchor)
+                    != self.context_wide_vocab(w[1].context, w[1].anchor)
+            })
         {
             return run_per_lane(target, lanes, rngs);
         }
@@ -1740,8 +1741,10 @@ impl DFlash2Model {
                     .traced()
                     .and_then(|(_, head)| head.map(EmbeddedLmHead::Proj))
                     .or_else(|| EmbeddedLmHead::from_target(target));
-                let draft_head =
-                    self.resolve_draft_head(draft_head_source, lanes[0].context.wide_vocab())?;
+                let draft_head = self.resolve_draft_head(
+                    draft_head_source,
+                    self.context_wide_vocab(lanes[0].context, lanes[0].anchor),
+                )?;
 
                 let n = lanes.len();
                 let seq_len = block_len + 1;

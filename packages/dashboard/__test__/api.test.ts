@@ -2381,6 +2381,7 @@ describe('dashboard api — host', () => {
       totalMemBytes: totalmem(),
       diskFreeBytes: null,
       platform: process.platform,
+      engineControl: false,
     });
   });
 
@@ -2396,6 +2397,7 @@ describe('dashboard api — host', () => {
       diskFreeBytes: null,
       platform: process.platform,
       gpu,
+      engineControl: false,
     });
 
     const failing = await call(
@@ -2412,6 +2414,7 @@ describe('dashboard api — host', () => {
       totalMemBytes: totalmem(),
       diskFreeBytes: null,
       platform: process.platform,
+      engineControl: false,
     });
   });
 

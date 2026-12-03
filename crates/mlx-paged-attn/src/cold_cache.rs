@@ -859,8 +859,7 @@ pub struct ColdRestoreBatchJob {
     decoded_successes: usize,
     uploaded: Option<UploadedRestore>,
     stats: ColdRestoreJobStats,
-    #[cfg(test)]
-    #[cfg_attr(not(unix), allow(dead_code))]
+    #[cfg(all(test, target_os = "macos"))]
     reader_sent: Arc<AtomicUsize>,
     #[cfg(any(test, feature = "test-hooks"))]
     reader_finished: Arc<AtomicBool>,
@@ -1036,8 +1035,7 @@ impl ColdRestoreBatchJob {
     }
 
     /// Chunks the reader has handed over so far.
-    #[cfg(test)]
-    #[cfg_attr(not(unix), allow(dead_code))]
+    #[cfg(all(test, target_os = "macos"))]
     fn reader_sent(&self) -> usize {
         self.reader_sent.load(Ordering::Acquire)
     }
@@ -1441,7 +1439,7 @@ fn mtime_nanos_of(stat: &rustix::fs::Stat) -> u128 {
     if stat.st_mtime < 0 {
         return 0;
     }
-    (stat.st_mtime as u128) * 1_000_000_000 + (stat.st_mtime_nsec.max(0) as u128)
+    (stat.st_mtime as u128) * 1_000_000_000 + (i128::from(stat.st_mtime_nsec).max(0) as u128)
 }
 
 #[cfg(not(unix))]
@@ -1638,6 +1636,19 @@ fn is_plain_dir_non_unix(meta: &fs::Metadata) -> bool {
     meta.is_dir() && !meta.file_type().is_symlink()
 }
 
+/// The mlx-node cache root, `$HOME/.cache/mlx-node` (Windows: `HOME`, else
+/// `USERPROFILE`). Every automatic cache lives in a child of it.
+pub fn default_cache_root() -> Result<PathBuf, String> {
+    #[cfg(windows)]
+    let home = resolve_home_dir(std::env::var_os("HOME"), std::env::var_os("USERPROFILE"))?;
+    #[cfg(not(windows))]
+    let home = PathBuf::from(
+        std::env::var_os("HOME")
+            .ok_or_else(|| "HOME is not set; cannot locate the cache".to_string())?,
+    );
+    Ok(home.join(".cache").join("mlx-node"))
+}
+
 #[cfg(windows)]
 fn resolve_home_dir(
     home: Option<std::ffi::OsString>,
@@ -1646,9 +1657,7 @@ fn resolve_home_dir(
     home.filter(|value| !value.is_empty())
         .or_else(|| userprofile.filter(|value| !value.is_empty()))
         .map(PathBuf::from)
-        .ok_or_else(|| {
-            "neither HOME nor USERPROFILE is set; cannot locate the paged cache".to_string()
-        })
+        .ok_or_else(|| "neither HOME nor USERPROFILE is set; cannot locate the cache".to_string())
 }
 
 #[cfg(windows)]
@@ -2328,23 +2337,11 @@ pub struct ColdCacheManager {
 }
 
 impl ColdCacheManager {
-    /// Open the automatic cache root (`~/.mlx-node/cache/paged/v1`) with a
+    /// Open the automatic cache root (`~/.cache/mlx-node/paged/v1`) with a
     /// quota of 10% of filesystem capacity, capped at 100 GiB. At least 5%
     /// or 5 GiB (whichever is larger) remains reserved for the filesystem.
     pub fn open_default() -> Result<Self, String> {
-        #[cfg(windows)]
-        let home = resolve_home_dir(std::env::var_os("HOME"), std::env::var_os("USERPROFILE"))?;
-        #[cfg(not(windows))]
-        let home = PathBuf::from(
-            std::env::var_os("HOME")
-                .ok_or_else(|| "HOME is not set; cannot locate the paged cache".to_string())?,
-        );
-        Self::open_default_at(
-            home.join(".mlx-node")
-                .join("cache")
-                .join("paged")
-                .join("v1"),
-        )
+        Self::open_default_at(default_cache_root()?.join("paged").join("v1"))
     }
 
     /// Open a custom root with the same automatic quota policy as
@@ -2914,15 +2911,20 @@ impl ColdCacheManager {
         }
     }
 
-    /// Test-only: a hold keeps `key`'s object.
-    #[cfg(any(test, feature = "test-hooks"))]
-    #[doc(hidden)]
-    pub fn is_held_for_test(&self, key: &ColdCacheKey) -> bool {
+    /// Whether any active [`ColdKeyHold`] currently pins `key`'s object.
+    pub fn is_held(&self, key: &ColdCacheKey) -> bool {
         self.shared
             .held
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .contains_key(key)
+    }
+
+    /// Test-only: a hold keeps `key`'s object.
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn is_held_for_test(&self, key: &ColdCacheKey) -> bool {
+        self.is_held(key)
     }
 
     /// Test-only: replace filesystem space probes so reserve-headroom drops between
@@ -3673,9 +3675,9 @@ impl ColdCacheManager {
         let started = Instant::now();
         let cancelled = Arc::new(AtomicBool::new(false));
         let worker_cancelled = Arc::clone(&cancelled);
-        #[cfg(test)]
+        #[cfg(all(test, target_os = "macos"))]
         let reader_sent = Arc::new(AtomicUsize::new(0));
-        #[cfg(test)]
+        #[cfg(all(test, target_os = "macos"))]
         let worker_sent = Arc::clone(&reader_sent);
         #[cfg(any(test, feature = "test-hooks"))]
         let reader_finished = Arc::new(AtomicBool::new(false));
@@ -3711,7 +3713,7 @@ impl ColdCacheManager {
                         {
                             return;
                         }
-                        #[cfg(test)]
+                        #[cfg(all(test, target_os = "macos"))]
                         worker_sent.fetch_add(1, Ordering::AcqRel);
                         bytes = 0;
                     }
@@ -3727,7 +3729,7 @@ impl ColdCacheManager {
                             decoded_successes: 0,
                             read,
                         });
-                        #[cfg(test)]
+                        #[cfg(all(test, target_os = "macos"))]
                         worker_sent.fetch_add(1, Ordering::AcqRel);
                         #[cfg(any(test, feature = "test-hooks"))]
                         worker_finished.store(true, Ordering::Release);
@@ -3745,7 +3747,7 @@ impl ColdCacheManager {
             decoded_successes: 0,
             uploaded: None,
             stats: ColdRestoreJobStats::default(),
-            #[cfg(test)]
+            #[cfg(all(test, target_os = "macos"))]
             reader_sent,
             #[cfg(any(test, feature = "test-hooks"))]
             reader_finished,
@@ -5526,7 +5528,7 @@ fn evict_for_write_for(
     // intact on disk until the replacement temp file atomically renames over
     // it, and replacing an identical-size state blob evicts zero objects even
     // at full quota.
-    let existing_size = replace_key
+    let mut existing_size = replace_key
         .and_then(|key| index.entries.get(&key))
         .map_or(0, |entry| entry.size);
     // Everything still indexed and not yet ruled out is the most this eviction
@@ -5541,13 +5543,16 @@ fn evict_for_write_for(
     if let Some(key) = replace_key {
         unclearable.insert(key);
     }
-    let mut reclaimable = index.total_bytes.saturating_sub(
-        unclearable
-            .iter()
-            .filter_map(|key| index.entries.get(key))
-            .map(|entry| entry.size)
-            .sum::<u64>(),
-    );
+    let compute_reclaimable = |index: &CacheIndex, unclearable: &HashSet<ColdCacheKey>| {
+        index.total_bytes.saturating_sub(
+            unclearable
+                .iter()
+                .filter_map(|key| index.entries.get(key))
+                .map(|entry| entry.size)
+                .sum::<u64>(),
+        )
+    };
+    let mut reclaimable = compute_reclaimable(&index, &unclearable);
     while index
         .total_bytes
         .saturating_sub(existing_size)
@@ -5555,6 +5560,22 @@ fn evict_for_write_for(
         > shared.quota_bytes
         || available < shared.reserve_bytes.saturating_add(incoming)
     {
+        // Re-sync any keys newly pinned via `hold_keys` since the initial
+        // snapshot or previous iteration (`index` -> `held` lock order) before
+        // checking quota/free-space feasibility or picking the next victim.
+        {
+            let held = shared
+                .held
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for &key in held.keys() {
+                if unclearable.insert(key)
+                    && let Some(entry) = index.entries.get(&key)
+                {
+                    reclaimable = reclaimable.saturating_sub(entry.size);
+                }
+            }
+        }
         // Refuse before destroying one more live entry for a write the
         // survivors can no longer make room for on either axis (quota or
         // free disk space). Past this point every eviction is pure loss: the
@@ -5585,8 +5606,20 @@ fn evict_for_write_for(
         if !clear_key(shared, &mut index, &mut unclearable, key) {
             continue;
         }
+        // Release `shared.index` across `shared.space()` so concurrent index
+        // readers (e.g. `contains_in`) never block behind `statvfs` and test
+        // space hooks cannot invert lock order with `shared.index`.
+        drop(index);
         let (_, resampled) = shared.space()?;
         available = resampled;
+        index = shared
+            .index
+            .lock()
+            .map_err(|_| "cold-cache index mutex poisoned".to_string())?;
+        existing_size = replace_key
+            .and_then(|key| index.entries.get(&key))
+            .map_or(0, |entry| entry.size);
+        reclaimable = compute_reclaimable(&index, &unclearable);
     }
     Ok(())
 }
@@ -5596,12 +5629,15 @@ fn held_keys(shared: &Shared) -> HashSet<ColdCacheKey> {
     shared
         .held
         .lock()
-        .map(|held| held.keys().copied().collect())
-        .unwrap_or_default()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .keys()
+        .copied()
+        .collect()
 }
 
 /// Clears `key` from the disk and the index: `true` once cleared, `false` when
-/// its name could not be cleared (it joins `unclearable`).
+/// its name could not be cleared or `key` became held after the pass began (it
+/// joins `unclearable`).
 fn clear_key(
     shared: &Shared,
     index: &mut CacheIndex,
@@ -5611,6 +5647,22 @@ fn clear_key(
     let Some(name) = index.entries.get(&key).map(|entry| entry.file_name.clone()) else {
         return false;
     };
+    // Keep `shared.held` locked under the already-held `shared.index` lock
+    // (canonical lock order: `index -> held`) across the hold check, unlink,
+    // and index removal so `hold_keys` and eviction are strictly mutually
+    // ordered with zero TOCTOU window: either `hold_keys` wins and eviction
+    // skips `key`, or `clear_key` finishes unlinking AND removing `key` from
+    // `index` before `hold_keys` returns (so the caller's subsequent index
+    // check observes `key` already gone).
+    let held = shared
+        .held
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if held.contains_key(&key) {
+        drop(held);
+        unclearable.insert(key);
+        return false;
+    }
     let cleared = match shared.root.stat_identity(&name) {
         Some((_, kind)) => clear_entry(&shared.root, &name, kind),
         // Either the entry already vanished (the unlink then observes
@@ -5619,11 +5671,16 @@ fn clear_key(
         None => entry_gone(shared.root.unlink(&name)),
     };
     if !cleared {
+        drop(held);
         unclearable.insert(key);
         return false;
     }
-    if let Some(entry) = index.entries.remove(&key) {
+    let removed = index.entries.remove(&key);
+    if let Some(entry) = &removed {
         index.total_bytes = index.total_bytes.saturating_sub(entry.size);
+    }
+    drop(held);
+    if let Some(entry) = removed {
         shared.stats.evictions.fetch_add(1, Ordering::Relaxed);
         if entry.group == ColdGroup::DFlash2State
             && let Ok(mut evicted) = shared.evicted.lock()
@@ -10321,6 +10378,241 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
+    /// Codex Round 11 Finding 2 regression (`cold_cache.rs`):
+    /// `evict_for_write_for` (re-syncing `shared.held` at the top of each
+    /// iteration) and `clear_key` (holding `shared.held` across the hold check,
+    /// unlink, and index removal) must honor keys pinned via `hold_keys` AFTER
+    /// `evict_for_write_for` already snapshotted `held_keys(shared)`:
+    /// 1. Direct `clear_key` with a stale empty `unclearable` set sees the hold,
+    ///    inserts `key` into `unclearable`, returns `false`, and leaves disk,
+    ///    index, and eviction stats untouched.
+    /// 2. `evict_for_write_for` when `key(2)` becomes held via `hold_keys`
+    ///    inside the post-`key(1)` `space()` callback refuses cleanly without
+    ///    evicting `key(2)`.
+    /// 3. `evict_for_write_for` when `key(2)` becomes held mid-loop while an
+    ///    unheld `key(3)` can still make room skips `key(2)` and evicts `key(3)`
+    ///    instead.
+    /// 4. `evict_for_write_for` when `key(3)` and `key(4)` become held mid-loop
+    ///    so the write can no longer fit quota refuses BEFORE evicting an
+    ///    unrelated unheld `key(2)`.
+    #[cfg(unix)]
+    #[test]
+    fn clear_key_and_evict_for_write_respect_keys_held_after_snapshot() {
+        let fp = fingerprint();
+        let key = |extra: u64| {
+            ColdCacheKey::chain(ColdGroup::Kv, fp, None, &[1, 2, 3, 4], &[extra], 0, 0)
+        };
+        let one = encode_block(&block(key(1))).unwrap().len() as u64;
+        let t_ns = |step: u128| 1_700_000_000_000_000_000u128 + step * 1_000_000_000u128;
+
+        // 1. Direct `clear_key` check with a stale empty `unclearable` set.
+        {
+            let root = temp_root("clear-key-late-hold-direct");
+            let manager = ColdCacheManager::open_at(root.clone(), 2 * one, 0, 2).unwrap();
+            let base = Arc::new(AtomicU64::new(GIB));
+            install_space_override(&manager, &root, &base);
+            persist_block(&manager.shared, &block(key(1))).unwrap();
+
+            let hold = manager.hold_keys(vec![key(1)]);
+            let mut unclearable = HashSet::new();
+            {
+                let mut index = manager.shared.index.lock().unwrap();
+                assert!(
+                    !clear_key(&manager.shared, &mut index, &mut unclearable, key(1)),
+                    "clear_key must refuse to unlink a held key even if missing from initial snapshot"
+                );
+                assert!(
+                    unclearable.contains(&key(1)),
+                    "clear_key must add the newly held key to unclearable"
+                );
+                assert!(index.entries.contains_key(&key(1)));
+                assert_eq!(index.total_bytes, one);
+            }
+            assert_eq!(manager.stats().evictions, 0);
+            assert!(manager.contains(&key(1)));
+            let file_name = object_file_name(&key(1), ColdGroup::Kv);
+            assert!(
+                manager.shared.root.stat_identity(&file_name).is_some(),
+                "held key's backing file must stay intact on disk"
+            );
+            drop(hold);
+            drop(manager);
+            let _ = fs::remove_dir_all(root);
+        }
+
+        // 2. `evict_for_write_for` mid-loop `hold_keys` blocks quota fit -> refuses
+        //    cleanly without evicting newly held `key(2)`.
+        {
+            let root = temp_root("evict-late-hold-refuse");
+            let manager = Arc::new(ColdCacheManager::open_at(root.clone(), 2 * one, 0, 2).unwrap());
+            let base = Arc::new(AtomicU64::new(GIB));
+            install_space_override(&manager, &root, &base);
+            persist_block(&manager.shared, &block(key(1))).unwrap();
+            persist_block(&manager.shared, &block(key(2))).unwrap();
+            assert!(manager.set_modified(&key(1), t_ns(1)));
+            assert!(manager.set_modified(&key(2), t_ns(2)));
+
+            let calls = Arc::new(AtomicUsize::new(0));
+            let late_hold: Arc<Mutex<Option<ColdKeyHold>>> = Arc::new(Mutex::new(None));
+            let weak_mgr = Arc::downgrade(&manager);
+            let calls_for_hook = Arc::clone(&calls);
+            let hold_for_hook = Arc::clone(&late_hold);
+            let target = key(2);
+            manager.set_space_override_for_test(Some(Box::new(move || {
+                let n = calls_for_hook.fetch_add(1, Ordering::SeqCst);
+                if n == 1
+                    && let Some(mgr) = weak_mgr.upgrade()
+                {
+                    // Fires inside `evict_for_write_for` AFTER `held_keys(shared)`
+                    // ran and AFTER `key(1)` was evicted, right before iteration 2
+                    // would pick `key(2)`.
+                    *hold_for_hook.lock().unwrap() = Some(mgr.hold_keys(vec![target]));
+                }
+                Ok((GIB, GIB))
+            })));
+
+            let res = evict_for_write_for(&manager.shared, None, 2 * one);
+            assert!(
+                res.is_err(),
+                "evict_for_write_for must refuse once mid-loop hold prevents fitting quota"
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), 2);
+            assert!(
+                !manager.contains(&key(1)),
+                "unheld key(1) was evicted first"
+            );
+            assert!(
+                manager.contains(&key(2)),
+                "newly held key(2) must survive mid-loop eviction"
+            );
+            let file_name = object_file_name(&key(2), ColdGroup::Kv);
+            assert!(
+                manager.shared.root.stat_identity(&file_name).is_some(),
+                "newly held key(2)'s file must stay on disk"
+            );
+            assert_eq!(
+                manager.stats().evictions,
+                1,
+                "evictions must count only key(1), not the skipped held key(2)"
+            );
+            assert_eq!(manager.shared.index.lock().unwrap().total_bytes, one);
+
+            manager.set_space_override_for_test(None);
+            drop(late_hold.lock().unwrap().take());
+            drop(manager);
+            let _ = fs::remove_dir_all(root);
+        }
+
+        // 3. `evict_for_write_for` mid-loop `hold_keys` skips newly held `key(2)`
+        //    and evicts unheld `key(3)` to satisfy the write cleanly.
+        {
+            let root = temp_root("evict-late-hold-skip");
+            let manager = Arc::new(ColdCacheManager::open_at(root.clone(), 3 * one, 0, 2).unwrap());
+            let base = Arc::new(AtomicU64::new(GIB));
+            install_space_override(&manager, &root, &base);
+            persist_block(&manager.shared, &block(key(1))).unwrap();
+            persist_block(&manager.shared, &block(key(2))).unwrap();
+            persist_block(&manager.shared, &block(key(3))).unwrap();
+            assert!(manager.set_modified(&key(1), t_ns(1)));
+            assert!(manager.set_modified(&key(2), t_ns(2)));
+            assert!(manager.set_modified(&key(3), t_ns(3)));
+
+            let calls = Arc::new(AtomicUsize::new(0));
+            let late_hold: Arc<Mutex<Option<ColdKeyHold>>> = Arc::new(Mutex::new(None));
+            let weak_mgr = Arc::downgrade(&manager);
+            let calls_for_hook = Arc::clone(&calls);
+            let hold_for_hook = Arc::clone(&late_hold);
+            let target = key(2);
+            manager.set_space_override_for_test(Some(Box::new(move || {
+                let n = calls_for_hook.fetch_add(1, Ordering::SeqCst);
+                if n == 1
+                    && let Some(mgr) = weak_mgr.upgrade()
+                {
+                    *hold_for_hook.lock().unwrap() = Some(mgr.hold_keys(vec![target]));
+                }
+                Ok((GIB, GIB))
+            })));
+
+            assert!(
+                evict_for_write_for(&manager.shared, None, 2 * one).is_ok(),
+                "evict_for_write_for must skip newly held key(2) and evict unheld key(3)"
+            );
+            assert!(!manager.contains(&key(1)));
+            assert!(
+                manager.contains(&key(2)),
+                "newly held key(2) must stay intact"
+            );
+            assert!(
+                !manager.contains(&key(3)),
+                "unheld key(3) must be evicted in place of newly held key(2)"
+            );
+            assert_eq!(manager.stats().evictions, 2);
+            assert_eq!(manager.shared.index.lock().unwrap().total_bytes, one);
+
+            manager.set_space_override_for_test(None);
+            drop(late_hold.lock().unwrap().take());
+            drop(manager);
+            let _ = fs::remove_dir_all(root);
+        }
+
+        // 4. `evict_for_write_for` top-of-loop `shared.held` sync deducts newly
+        //    held keys from `reclaimable` BEFORE picking the next victim, so an
+        //    impossible write refuses without evicting unrelated unheld `key(2)`.
+        {
+            let root = temp_root("evict-late-hold-spares-unrelated");
+            let manager = Arc::new(ColdCacheManager::open_at(root.clone(), 4 * one, 0, 2).unwrap());
+            let base = Arc::new(AtomicU64::new(GIB));
+            install_space_override(&manager, &root, &base);
+            persist_block(&manager.shared, &block(key(1))).unwrap();
+            persist_block(&manager.shared, &block(key(2))).unwrap();
+            persist_block(&manager.shared, &block(key(3))).unwrap();
+            persist_block(&manager.shared, &block(key(4))).unwrap();
+            assert!(manager.set_modified(&key(1), t_ns(1)));
+            assert!(manager.set_modified(&key(2), t_ns(2)));
+            assert!(manager.set_modified(&key(3), t_ns(3)));
+            assert!(manager.set_modified(&key(4), t_ns(4)));
+
+            let calls = Arc::new(AtomicUsize::new(0));
+            let late_hold: Arc<Mutex<Option<ColdKeyHold>>> = Arc::new(Mutex::new(None));
+            let weak_mgr = Arc::downgrade(&manager);
+            let calls_for_hook = Arc::clone(&calls);
+            let hold_for_hook = Arc::clone(&late_hold);
+            let targets = vec![key(3), key(4)];
+            manager.set_space_override_for_test(Some(Box::new(move || {
+                let n = calls_for_hook.fetch_add(1, Ordering::SeqCst);
+                if n == 1
+                    && let Some(mgr) = weak_mgr.upgrade()
+                {
+                    *hold_for_hook.lock().unwrap() = Some(mgr.hold_keys(targets.clone()));
+                }
+                Ok((GIB, GIB))
+            })));
+
+            let res = evict_for_write_for(&manager.shared, None, 3 * one);
+            assert!(
+                res.is_err(),
+                "write requiring 3 slots must fail once key(3)+key(4) become held"
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), 2);
+            assert!(!manager.contains(&key(1)), "key(1) was evicted first");
+            assert!(
+                manager.contains(&key(2)),
+                "unrelated unheld key(2) must be spared once newly held keys make the write impossible"
+            );
+            assert!(
+                manager.contains(&key(3)) && manager.contains(&key(4)),
+                "newly held key(3) and key(4) must survive"
+            );
+            assert_eq!(manager.stats().evictions, 1);
+            assert_eq!(manager.shared.index.lock().unwrap().total_bytes, 3 * one);
+
+            manager.set_space_override_for_test(None);
+            drop(late_hold.lock().unwrap().take());
+            drop(manager);
+            let _ = fs::remove_dir_all(root);
+        }
+    }
+
     #[test]
     fn startup_rebuild_ignores_quarantined_directories() {
         let root = temp_root("quarantine-rebuild");
@@ -10624,7 +10916,7 @@ mod tests {
         fs::write(&victim_tmp, b"stale").unwrap();
         let victim_mode = fs::metadata(&victim).unwrap().permissions().mode() & 0o7777;
 
-        let parent = base.join("home/.mlx-node/cache/paged");
+        let parent = base.join("home/.cache/mlx-node/paged");
         fs::create_dir_all(&parent).unwrap();
         std::os::unix::fs::symlink(&victim, parent.join("v1")).unwrap();
         assert!(
@@ -10642,7 +10934,7 @@ mod tests {
             "refusal must precede any chmod through the link"
         );
 
-        let fresh = base.join("home2/.mlx-node/cache/paged/v1");
+        let fresh = base.join("home2/.cache/mlx-node/paged/v1");
         let manager = ColdCacheManager::open_default_at(fresh.clone()).unwrap();
         assert_eq!(manager.root(), fresh.as_path());
         assert!(fresh.is_dir());

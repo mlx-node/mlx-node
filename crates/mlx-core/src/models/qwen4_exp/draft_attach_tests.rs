@@ -133,10 +133,15 @@ fn a_draft_of_the_targets_width_attaches_and_a_wider_one_fails_the_load() {
             "non-zero-clone paths keep the 4-row verify snapshot charge"
         );
     }
+    let expected_verify = if crate::accelerator::host_has_metal() {
+        memory::verify_wave_scratch_bytes(&c, decoder::DRAFT_VERIFY_ROWS)
+    } else {
+        expected_snapshots
+    };
     assert_eq!(
         inner.scheduled_state_candidate_bytes(7, 64, true),
-        row + expected_snapshots,
-        "a drafted turn's state: its row plus verify snapshot charge"
+        row + expected_verify,
+        "a drafted turn's state: its row plus verify wave scratch / snapshot charge"
     );
     // Disabling `MLX_QWEN4_CUDA_FAST` falls back to per-step snapshots, so
     // `draft_verify_snapshot_bytes()` must retain the 4-row reservation.

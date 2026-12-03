@@ -277,7 +277,7 @@ export default defineConfig({
     ],
   },
   lint: {
-    // The website is its own project with its own install; the root lint job has none of its dependencies.
+    // Not linted here: website.yml builds and checks the site.
     ignorePatterns: ['packages/dashboard/ui/src/components/arc/**', 'website/**'],
     options: {
       typeAware: true,

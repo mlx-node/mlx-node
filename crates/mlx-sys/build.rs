@@ -406,6 +406,38 @@ fn compile_paged_attn_metallib(
             min_os.clone(),
         ],
     });
+    // Sparse QSA compares against `-INFINITY` for online softmax & empty split
+    // masks, so it must disable fast-math (`-fno-fast-math`) to preserve IEEE
+    // infinity semantics.
+    jobs.push(AirJob {
+        src: bridge_dir.join("qwen4/qwen4_sparse_qsa.metal"),
+        air: out_dir.join("qwen4_qwen4_sparse_qsa.air"),
+        args: vec![
+            "-x".to_string(),
+            "metal".to_string(),
+            "-std=metal4.0".to_string(),
+            "-O3".to_string(),
+            "-fno-fast-math".to_string(),
+            min_os.clone(),
+        ],
+    });
+    for file in [
+        "qwen4/qwen4_dense_int8_nax.metal",
+        "qwen4/qwen4_tiled64_linear.metal",
+        "qwen4/qwen4_moe_prefill.metal",
+    ] {
+        jobs.push(AirJob {
+            src: bridge_dir.join(file),
+            air: out_dir.join(file.replace('/', "_").replace(".metal", ".air")),
+            args: vec![
+                "-x".to_string(),
+                "metal".to_string(),
+                "-std=metal4.0".to_string(),
+                "-O3".to_string(),
+                min_os.clone(),
+            ],
+        });
+    }
     // Self-contained sources (no MLX headers), with the same flags. The
     // tensor-op verify kernel includes MetalPerformancePrimitives from the
     // SDK; `assert_nax_buildable` has already checked the deployment target.
@@ -421,6 +453,11 @@ fn compile_paged_attn_metallib(
         "qwen4/qwen4_moe.metal",
         "qwen4/gdn_verify_batch.metal",
         "qwen4/paged_qsa_attention.metal",
+        "qwen4/paged_indexer.metal",
+        "qwen4/qwen4_decode_ops.metal",
+        "qwen4/qwen4_lm_head.metal",
+        "qwen4/qwen4_ple.metal",
+        "qwen4/qwen4_gdn_prefill.metal",
     ] {
         let args = vec![
             "-x".to_string(),
@@ -2296,6 +2333,12 @@ fn main() -> io::Result<()> {
     bridge.std("c++20");
     if is_macos {
         bridge.compiler("clang++");
+    }
+    // GCC on aarch64 emits C++17 ABI-change notes (-Wpsabi) for
+    // `std::pair<float, float>` in MLX's `primitives.h`; `-w` does not
+    // silence notes, so mirror MLX's own CMake `-Wno-psabi` for GNU.
+    if bridge.get_compiler().is_like_gnu() {
+        bridge.flag("-Wno-psabi");
     }
 
     if include_generated.exists() {

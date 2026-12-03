@@ -530,6 +530,50 @@ describe('MetricsTrace', () => {
     expect(line.coldEnabled).toBe(false);
   });
 
+  it('writes state publication governor counters and drops invalid values', () => {
+    const trace = new MetricsTrace({ dir, now: () => FIXED_NOW });
+    trace.record(
+      baseRecord({
+        traceId: 'gov-valid',
+        stateTier: 'persistent',
+        statePublicationsRefused: 2,
+        stateDiskPublications: 5,
+        statePublicationsRefusedTotal: 9,
+      }),
+    );
+    trace.record(
+      baseRecord({
+        traceId: 'gov-zero',
+        statePublicationsRefused: 0,
+        stateDiskPublications: 0,
+        statePublicationsRefusedTotal: 0,
+      }),
+    );
+    trace.record(
+      baseRecord({
+        traceId: 'gov-invalid',
+        statePublicationsRefused: -1,
+        stateDiskPublications: 1.5,
+        statePublicationsRefusedTotal: Number.NaN,
+      }),
+    );
+    const [valid, zero, invalid] = readLines(trace.currentFile()) as Record<string, unknown>[];
+    expect(valid).toMatchObject({
+      stateTier: 'persistent',
+      statePublicationsRefused: 2,
+      stateDiskPublications: 5,
+      statePublicationsRefusedTotal: 9,
+    });
+    expect(zero).toMatchObject({
+      statePublicationsRefused: 0,
+      stateDiskPublications: 0,
+      statePublicationsRefusedTotal: 0,
+    });
+    for (const key of ['statePublicationsRefused', 'stateDiskPublications', 'statePublicationsRefusedTotal']) {
+      expect(key in invalid!).toBe(false);
+    }
+  });
+
   it('omits absent optional fields rather than writing null', () => {
     const trace = new MetricsTrace({ dir, now: () => FIXED_NOW });
     trace.record(baseRecord({ sessionId: undefined }));

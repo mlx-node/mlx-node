@@ -56,6 +56,18 @@ impl RouteGuard {
     }
 }
 
+/// Output head mode for single-token decode passes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DecodeHead {
+    /// Return mixed hidden state `[1, 1, H]` without projecting `lm_head`.
+    Hidden,
+    /// Return full vocabulary logits `[1, 1, V]`.
+    Logits,
+    /// Return greedy argmax token ID `[1]` Int32 via fused `lm_head_q8_argmax`
+    /// (falling back to `lm_head` + `argmax(-1)` if unsupported).
+    GreedyArgmax,
+}
+
 /// Device-route execution mode for the active forward pass.
 #[derive(Default)]
 pub(super) enum DeviceRouteMode {
@@ -129,6 +141,64 @@ impl Decoder {
 
     pub(super) fn async_device_prefill(&self) -> bool {
         self.device_routes.is_active()
+    }
+
+    /// Collect every dirty KV/index pool array across all full-attention layers
+    /// so end-of-step barriers flush KV pool writes + recurrent state + taps in
+    /// ONE single `flush_graph_barrier_with_context` call (zero back-to-back CBs).
+    pub(super) fn all_pending_pool_write_arrays(&self) -> Vec<MxArray> {
+        let Some(adapter) = &self.paged else {
+            return Vec::new();
+        };
+        let num_full = (0..self.config.num_hidden_layers)
+            .filter(|&l| !self.config.linear(l))
+            .count() as u32;
+        let mut out = Vec::new();
+        for layer in 0..num_full {
+            out.extend(adapter.pending_pool_write_arrays(layer));
+        }
+        out
+    }
+
+    /// Single-primitive AOT unified MoE prefill (`Qwen4PrefillMoe`) for
+    /// tentative/direct device-routed windows: runs route sort + gather +
+    /// unified routed/shared `gate_up` & BF16×F16 `down` + fused `combine`.
+    /// Returns `Ok(None)` when disabled or unsupported so the caller falls
+    /// back to [`tentative_prefill_experts`] + [`with_shared_expert`].
+    pub(super) fn tentative_prefill_moe_fused(
+        &mut self,
+        x: &MxArray,
+        selected: &MxArray,
+        scores: &MxArray,
+        layer: usize,
+    ) -> Result<Option<MxArray>> {
+        if !super::batch::prefill_moe_fused_enabled() {
+            return Ok(None);
+        }
+        let (banks, local, capacity) = self.weights.prefill_device_expert_slots(layer, selected)?;
+        let Some(out) = self.run_prefill_moe_fused(
+            x,
+            &local,
+            scores,
+            None,
+            super::batch::PrefillMoeRouted::Separate {
+                gate: &banks[0],
+                up: &banks[1],
+                down: &banks[2],
+            },
+            capacity,
+            layer,
+        )?
+        else {
+            return Ok(None);
+        };
+        self.weights.finish_expert_slots(layer, &out)?;
+        self.device_routes.record(
+            layer,
+            selected,
+            "Qwen4 tentative prefill lost its route tape",
+        )?;
+        Ok(Some(out))
     }
 
     /// TrackP12Prefill.sortedMoE's device-only route/sort/indirect execution,
@@ -216,11 +286,6 @@ impl Decoder {
             };
             let streams = std::mem::take(&mut self.group_streams);
             let flush_res = (|| -> Result<()> {
-                if let Some(adapter) = &mut self.paged {
-                    adapter
-                        .async_eval_pending_pool_writes()
-                        .map_err(Error::from_reason)?;
-                }
                 let mut flush_list = Vec::new();
                 if !project {
                     flush_list.push(&output);
@@ -230,11 +295,18 @@ impl Decoder {
                 if let Some(taps) = &self.hidden_taps {
                     flush_list.extend(taps.last_pass_arrays().iter());
                 }
+                let pool_arrays = self.all_pending_pool_write_arrays();
+                flush_list.extend(pool_arrays.iter());
                 if !flush_list.is_empty() {
                     MxArray::flush_graph_barrier_with_context(
                         &flush_list,
                         "qwen4::prefill_device_routes::direct",
                     )?;
+                }
+                if let Some(adapter) = &mut self.paged {
+                    adapter
+                        .async_eval_pending_pool_writes()
+                        .map_err(Error::from_reason)?;
                 }
                 Ok(())
             })();
@@ -383,10 +455,13 @@ impl Decoder {
             return completed_layers == 1 || completed_layers == 24;
         }
         // On Metal direct identity-ready decode: submit right after Layer 0 so
-        // GPU starts immediately while CPU processes Layer 1 PLE, then every 8
-        // layers (6 flushes instead of 16/48).
+        // GPU starts immediately while CPU processes Layer 1 PLE + L1..L3,
+        // then after Layer 3 (4 completed layers) so L1..L3 hide L4..L23 graph
+        // build (eliminating the post-L0 host bubble), then once at the
+        // midpoint (Layer 23 / 24 completed layers) before the merged
+        // end-of-step barrier.
         if self.device_routes.is_direct_identity() {
-            return matches!(completed_layers, 1 | 9 | 17 | 25 | 33 | 41);
+            return matches!(completed_layers, 1 | 4 | 24);
         }
         // Match the upstream overlap schedule for partial-slot tentative passes:
         // start the first two layers, then submit groups of three while building
@@ -395,12 +470,13 @@ impl Decoder {
         !async_direct || (completed_layers >= 2 && (completed_layers - 2).is_multiple_of(3))
     }
 
-    pub(super) fn tentative_shared_experts(
+    pub(super) fn tentative_shared_experts_with_gate(
         &mut self,
         x: &MxArray,
         selected: &MxArray,
         scores: &MxArray,
         layer: usize,
+        precomputed_shared_gate: Option<&MxArray>,
     ) -> Result<Option<MxArray>> {
         if self.device_routes.is_off() {
             return Ok(None);
@@ -416,13 +492,20 @@ impl Decoder {
         let Some((banks, local)) = self.weights.device_expert_slots(layer, selected)? else {
             return Ok(None);
         };
-        let shared_gate = self.linear(
-            x,
-            &format!("layers.{layer}.mlp.shared_expert_gate.weight"),
-            &format!("blk.{layer}.ffn_gate_inp_shexp.weight"),
-        )?;
+        let shared_gate_owned;
+        let shared_gate = match precomputed_shared_gate {
+            Some(g) => g,
+            None => {
+                shared_gate_owned = self.linear(
+                    x,
+                    &format!("layers.{layer}.mlp.shared_expert_gate.weight"),
+                    &format!("blk.{layer}.ffn_gate_inp_shexp.weight"),
+                )?;
+                &shared_gate_owned
+            }
+        };
         let Some(out) =
-            math::routed_shared_experts(x, &local, scores, &banks, &shared, &shared_gate)?
+            math::routed_shared_experts(x, &local, scores, &banks, &shared, shared_gate)?
         else {
             return Ok(None);
         };
@@ -458,12 +541,13 @@ impl Decoder {
     }
 
     /// `tentative_shared_experts` over the `[1, R, H]` verify rows.
-    pub(super) fn tentative_shared_expert_rows(
+    pub(super) fn tentative_shared_expert_rows_with_gate(
         &mut self,
         x: &MxArray,
         selected: &MxArray,
         scores: &MxArray,
         layer: usize,
+        precomputed_shared_gate: Option<&MxArray>,
     ) -> Result<Option<MxArray>> {
         if self.device_routes.is_off() || x.dtype()? != DType::BFloat16 {
             return Ok(None);
@@ -479,13 +563,20 @@ impl Decoder {
         let Some((banks, local)) = self.weights.device_expert_slots(layer, selected)? else {
             return Ok(None);
         };
-        let shared_gate = self.linear_rows(
-            x,
-            &format!("layers.{layer}.mlp.shared_expert_gate.weight"),
-            &format!("blk.{layer}.ffn_gate_inp_shexp.weight"),
-        )?;
+        let shared_gate_owned;
+        let shared_gate = match precomputed_shared_gate {
+            Some(g) => g,
+            None => {
+                shared_gate_owned = self.linear_rows(
+                    x,
+                    &format!("layers.{layer}.mlp.shared_expert_gate.weight"),
+                    &format!("blk.{layer}.ffn_gate_inp_shexp.weight"),
+                )?;
+                &shared_gate_owned
+            }
+        };
         let Some(out) =
-            math::rows::routed_shared_experts(x, &local, scores, &banks, &shared, &shared_gate)?
+            math::rows::routed_shared_experts(x, &local, scores, &banks, &shared, shared_gate)?
         else {
             return Ok(None);
         };
@@ -523,21 +614,22 @@ impl Decoder {
         Ok(Some(out))
     }
 
-    fn ordinary_token(&mut self, token: u32, project: bool) -> Result<MxArray> {
-        self.decode_token(token, &[], None, false, project)
+    fn ordinary_token(&mut self, token: u32, head: DecodeHead) -> Result<MxArray> {
+        let embedding_ahead = self.paged.is_some() && !super::super::cuda_qwen4_fast_enabled();
+        self.decode_token_head(token, &[], None, embedding_ahead, head)
     }
 
-    pub(super) fn forward_with_device_routes(
+    pub(super) fn forward_with_device_routes_head(
         &mut self,
         token: u32,
-        project: bool,
+        head: DecodeHead,
     ) -> Result<MxArray> {
         #[cfg(test)]
         if self.route_mode_pin == Some(RouteMode::Host) {
-            return self.ordinary_token(token, project);
+            return self.ordinary_token(token, head);
         }
         if self.route_guard.host_token() {
-            return self.ordinary_token(token, project);
+            return self.ordinary_token(token, head);
         }
         if !self.gguf()
             || !crate::engine::persistence::compiled_forward_backend_available()
@@ -549,7 +641,7 @@ impl Decoder {
                 .weights
                 .device_slots_ready(self.config.num_hidden_layers)
         {
-            return self.ordinary_token(token, project);
+            return self.ordinary_token(token, head);
         }
         self.weights
             .live
@@ -562,7 +654,7 @@ impl Decoder {
             // Direct mode with every layer identity-ready: skip `snapshot()`,
             // route tape concat/readback, 48 HashSet commits, and double KV sync.
             self.device_routes = DeviceRouteMode::DirectIdentity;
-            let pass = self.decode_pass(token, &[], None, self.paged.is_some(), project);
+            let pass = self.decode_pass_head(token, &[], None, self.paged.is_some(), head);
             self.device_routes = DeviceRouteMode::Off;
             self.layer_inputs = None;
             let out = match pass {
@@ -579,20 +671,29 @@ impl Decoder {
                 }
             };
             let flush_res = (|| -> Result<()> {
-                if let Some(adapter) = &mut self.paged {
-                    adapter
-                        .async_eval_pending_pool_writes()
-                        .map_err(Error::from_reason)?;
-                }
                 let mut state_and_taps = self.pending_state_arrays();
+                if matches!(head, DecodeHead::GreedyArgmax) {
+                    // Pure greedy returns the final `[1]` Int32 token directly
+                    // (zero post-head penalty/sampling ops). Co-schedule `&out`
+                    // with Layers 24..47 state/taps/KV pool writes so Eval 3
+                    // and `eval_step` collapse into a single command buffer.
+                    state_and_taps.push(&out);
+                }
                 if let Some(taps) = &self.hidden_taps {
                     state_and_taps.extend(taps.last_pass_arrays().iter());
                 }
+                let pool_arrays = self.all_pending_pool_write_arrays();
+                state_and_taps.extend(pool_arrays.iter());
                 if !state_and_taps.is_empty() {
                     MxArray::flush_graph_barrier_with_context(
                         &state_and_taps,
                         "qwen4::device_routes::direct",
                     )?;
+                }
+                if let Some(adapter) = &mut self.paged {
+                    adapter
+                        .async_eval_pending_pool_writes()
+                        .map_err(Error::from_reason)?;
                 }
                 Ok(())
             })();
@@ -604,7 +705,7 @@ impl Decoder {
             return Ok(out);
         }
         let base = self.snapshot();
-        let result = self.device_token(&base, token, project);
+        let result = self.device_token(&base, token, head);
         self.weights.end_preloads();
         let (out, cost) = result?;
         if self.route_guard.record(cost) {
@@ -629,12 +730,12 @@ impl Decoder {
         &mut self,
         base: &DecoderState,
         token: u32,
-        project: bool,
+        head: DecodeHead,
     ) -> Result<(MxArray, u64)> {
         let layers = self.config.num_hidden_layers;
         let top = self.config.num_experts_per_tok;
         self.device_routes = DeviceRouteMode::Tentative(Vec::with_capacity(layers));
-        let tentative = self.decode_pass(token, &[], None, self.paged.is_some(), project);
+        let tentative = self.decode_pass_head(token, &[], None, self.paged.is_some(), head);
         let mut pass = self.check_device_pass(tentative)?;
         let mut rerun = 0;
         let mut first_pass = true;
@@ -675,7 +776,7 @@ impl Decoder {
             drop(out);
             if !device {
                 let host = (layers - from) as u64;
-                let out = self.replay_from_layer(base, from, inputs, token, project)?;
+                let out = self.replay_from_layer_head(base, from, inputs, token, head)?;
                 return Ok((out, rerun as u64 + HOST_LAYER_COST * host));
             }
             let inputs = inputs
@@ -696,7 +797,7 @@ impl Decoder {
                 .fetch_add(built as u64, std::sync::atomic::Ordering::Relaxed);
             self.layer_inputs = Some(inputs);
             self.device_routes = DeviceRouteMode::Tentative(Vec::with_capacity(layers - from));
-            let tentative = self.decode_layers(from, x, token, project);
+            let tentative = self.decode_layers_head(from, x, token, head);
             pass = self.check_device_pass(tentative)?;
         }
     }
@@ -964,6 +1065,7 @@ impl Decoder {
     /// on host routes. Layers before `from` keep what the passes wrote;
     /// layers `from..` get `base`'s caches back and run again on
     /// `inputs[from]`, the stream the last pass fed layer `from`.
+    #[cfg(test)]
     pub(in super::super) fn replay_from_layer(
         &mut self,
         base: &DecoderState,
@@ -971,6 +1073,22 @@ impl Decoder {
         inputs: Option<Vec<MxArray>>,
         token: u32,
         project: bool,
+    ) -> Result<MxArray> {
+        let head = if project {
+            DecodeHead::Logits
+        } else {
+            DecodeHead::Hidden
+        };
+        self.replay_from_layer_head(base, from, inputs, token, head)
+    }
+
+    fn replay_from_layer_head(
+        &mut self,
+        base: &DecoderState,
+        from: usize,
+        inputs: Option<Vec<MxArray>>,
+        token: u32,
+        head: DecodeHead,
     ) -> Result<MxArray> {
         let x = inputs
             .and_then(|mut inputs| (from < inputs.len()).then(|| inputs.swap_remove(from)))
@@ -984,7 +1102,7 @@ impl Decoder {
             (self.config.num_hidden_layers - from) as u64,
             std::sync::atomic::Ordering::Relaxed,
         );
-        match self.decode_layers(from, x, token, project)? {
+        match self.decode_layers_head(from, x, token, head)? {
             LayerPass::Done(out) => Ok(out),
             LayerPass::Stopped { at } => Err(Error::from_reason(format!(
                 "Qwen4 decode replay stopped before layer {at}"
@@ -1013,5 +1131,25 @@ impl CheckedPass {
             .copied()
             .zip(self.ids.chunks_exact(top))
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod stage1d_device_routes_tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn direct_identity_decode_submit_schedule_flushes_at_1_4_24() {
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/qwen4-exp/model.gguf");
+        let store = super::super::super::weights::Store::open_fixture(&path, None).unwrap();
+        let config = super::super::super::gguf::config(&store).unwrap();
+        let mut decoder = Decoder::new(config, store).unwrap();
+        decoder.device_routes = DeviceRouteMode::DirectIdentity;
+        let submitted: Vec<usize> = (1..=48)
+            .filter(|&completed| decoder.decode_should_submit(completed))
+            .collect();
+        assert_eq!(submitted, vec![1, 4, 24]);
     }
 }

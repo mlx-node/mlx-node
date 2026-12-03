@@ -286,7 +286,11 @@ redistributed.
 Arc (https://github.com/kuratlielia/arc-library), MIT
 
 The Control Panel components in packages/dashboard/ui/src/components/arc/ are
-copied from Arc's free component registry (https://uiarc.dev/r/). The local
+copied from Arc's free component registry (https://uiarc.dev/r/). They ship
+in the Portato app, and as client script in the Control Panel tour of
+the project website (its /panel-frame page), in the photo tile of its /
+and /portato pages (button, hover-card, motion-tokens, tooltip) and in the
+counting stat tiles of its / page (animated-counter, motion-tokens). The local
 changes are listed in packages/dashboard/ui/src/components/arc/PROVENANCE.md,
 and the license is reproduced at
 packages/dashboard/ui/src/components/arc/LICENSE:
@@ -433,11 +437,12 @@ Arc Pro (https://uiarc.dev)
 The Arc Pro license is at https://uiarc.dev/license.
 
 The website components in website/src/components/arc/mega-menu-morph,
-typewriter-terminal, lightbox-gallery, toc-progress, orbit-logos and
-blocks/feature-bento are Arc Pro source, used as part of the project
-website. The Control Panel chart in
-packages/dashboard/ui/src/components/arc-x/activity-terrain/ is adapted
-from the Arc Pro block activity-terrain and ships in the Portato app.
+typewriter-terminal, toc-progress, orbit-logos and blocks/feature-bento
+are Arc Pro source, used as part of the project website. The Control
+Panel chart in packages/dashboard/ui/src/components/arc-x/activity-terrain/
+is adapted from the Arc Pro block activity-terrain and ships in the
+Portato app and, as client script, in the Control Panel tour of the
+project website (its /panel-frame page).
 These files are not covered by this repository's MIT license and may not
 be redistributed apart from this project. Each website file keeps its Arc
 Pro notice. The files are listed in website/src/components/arc/PROVENANCE.md

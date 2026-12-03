@@ -8,6 +8,7 @@ import type { ReasoningEffortOption } from '@mlx-node/lm/family-data';
 import { AudioService, AUDIO_EXPOSE_HEADERS, type AudioServiceOptions } from './audio-service.js';
 import { hasCredential, isAuthorized, sendUnauthorized } from './auth.js';
 import type { MemoryReleaseAnswer } from './endpoints/memory-release.js';
+import type { ModelPreloader } from './endpoints/models.js';
 import { sendInternalError } from './errors.js';
 import { createHealthReporter, type ServerHealth } from './health.js';
 import type { ReasoningEffortRow } from './host/thinking-levels.js';
@@ -133,6 +134,8 @@ export interface HandlerOptions {
   listModels?: () => PublicModelEntry[];
   /** Backs `POST /v1/models/unload`: unloads the resident chat models and returns their names. */
   unloadModels?: () => Promise<string[]>;
+  /** Backs `POST /v1/models/preload`: loads a chat model only on an untouched engine. */
+  preloadModel?: ModelPreloader;
   /**
    * Shared secret required on every route except `/health` and `/v1/health`.
    *
@@ -259,6 +262,7 @@ export function createHandler(
           audio,
           rerank,
           unloadModels,
+          ...(options?.preloadModel !== undefined ? { preloadModel: options.preloadModel } : {}),
           ...(options?.bindLoadedModel !== undefined ? { bindLoadedModel: options.bindLoadedModel } : {}),
           thinkingTokenBudget: options?.thinkingTokenBudget,
           thinkingCycleGuard: options?.thinkingCycleGuard,

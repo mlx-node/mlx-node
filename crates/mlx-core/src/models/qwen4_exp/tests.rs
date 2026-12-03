@@ -2779,6 +2779,7 @@ fn inner_over(mut decoder: decoder::Decoder, vision: media::Vision, has_mtp: boo
         exclusive_turn: false,
         wired: None,
         prefix_states: prefix_state::States::new(Vec::new()),
+        prefill_runs: Default::default(),
         disk: None,
         telemetry: Arc::new(prefix_disk::Telemetry::default()),
         draft: None,

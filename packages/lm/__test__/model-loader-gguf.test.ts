@@ -71,21 +71,22 @@ describe('standalone GGUF model detection', () => {
     const expected = {} as Qwen4ExpModel;
     const loader = vi.spyOn(Qwen4ExpModel, 'load').mockResolvedValue(expected);
     expect(await loadModel(modelPath, { auxiliaryModelPath: '/matching/hf', autoLoadDraft: false })).toBe(expected);
-    expect(loader).toHaveBeenCalledWith(modelPath, { auxiliaryModelPath: '/matching/hf' });
+    expect(loader).toHaveBeenCalledWith(modelPath, { auxiliaryModelPath: '/matching/hf', autoLoadDraft: false });
   });
 
   // Mutation: drop `draftModelPath` from `qwen4ExpLoadOptions` → red.
   // Mutation: drop `acceptsDraftModel` from the qwen4_exp row → red (rejected).
-  it('passes a Flash Next draft to the native loader; a GGUF with no draft beside it passes none', async () => {
+  it('passes a Flash Next draft to the native loader; automatic loads delegate softly to native discovery', async () => {
     const { modelPath } = await writeStandaloneGguf('qwen4exp');
     const loader = vi.spyOn(Qwen4ExpModel, 'load').mockResolvedValue({} as Qwen4ExpModel);
+    const autoSupported = supportsAutomaticDFlash2('qwen4_exp');
     await loadModel(modelPath, { draftModelPath: '/flash-next-draft' });
     expect(loader).toHaveBeenLastCalledWith(modelPath, { draftModelPath: '/flash-next-draft' });
     await loadModel(modelPath);
-    expect(loader).toHaveBeenLastCalledWith(modelPath, null);
+    expect(loader).toHaveBeenLastCalledWith(modelPath, autoSupported ? null : { autoLoadDraft: false });
   });
 
-  it('auto-discovers a Flash Next draft via soft autoDraftModelPath, honors autoLoadDraft:false, and keeps explicit draftModelPath strict', async () => {
+  it('keeps Flash Next DFlash2 auto-discovery soft, honors autoLoadDraft:false, and forwards autoDraftModelPath', async () => {
     const { root, modelPath } = await writeStandaloneGguf('qwen4exp');
     const draft = join(root, 'draft');
     await mkdir(draft);
@@ -95,23 +96,35 @@ describe('standalone GGUF model detection', () => {
     );
     await writeFile(join(draft, 'model.safetensors'), 'weights');
     const loader = vi.spyOn(Qwen4ExpModel, 'load').mockResolvedValue({} as Qwen4ExpModel);
-
+    const autoSupported = supportsAutomaticDFlash2('qwen4_exp');
+    // Automatic load never elevates local `draft/` into strict `draftModelPath`.
     await loadModel(modelPath);
-    expect(loader, 'default auto-discovery uses soft autoDraftModelPath').toHaveBeenLastCalledWith(
+    expect(loader, 'soft native discovery').toHaveBeenLastCalledWith(
       modelPath,
-      supportsAutomaticDFlash2('qwen4_exp') ? { autoDraftModelPath: draft } : null,
+      autoSupported ? null : { autoLoadDraft: false },
     );
-
-    await loadModel(modelPath, { autoLoadDraft: false });
-    expect(loader, 'autoLoadDraft: false disables discovery').toHaveBeenLastCalledWith(modelPath, null);
-
     await loadModel(modelPath, { draftModelPath: draft });
-    expect(loader, 'explicit draftModelPath stays strict').toHaveBeenLastCalledWith(modelPath, {
+    expect(loader, 'explicit option attaches strictly').toHaveBeenLastCalledWith(modelPath, {
       draftModelPath: draft,
     });
+    const externalDraft = join(root, 'external-qwen3.8-flash-next-dflash2');
+    await loadModel(modelPath, { autoDraftModelPath: externalDraft });
+    expect(loader).toHaveBeenLastCalledWith(
+      modelPath,
+      autoSupported
+        ? { autoDraftModelPath: externalDraft }
+        : { autoDraftModelPath: externalDraft, autoLoadDraft: false },
+    );
+    await loadModel(modelPath, { draftModelPath: draft, autoDraftModelPath: externalDraft });
+    expect(loader).toHaveBeenLastCalledWith(modelPath, {
+      draftModelPath: draft,
+      autoDraftModelPath: externalDraft,
+    });
+    await loadModel(modelPath, { autoLoadDraft: false });
+    expect(loader).toHaveBeenLastCalledWith(modelPath, { autoLoadDraft: false });
   });
 
-  it('auto-discovers a two-level split Flash Next GGUF companion via soft autoDraftModelPath', async () => {
+  it('keeps two-level split Flash Next GGUF auto-discovery soft and forwards host autoDraftModelPath', async () => {
     const store = await mkdtemp(join(tmpdir(), 'mlx-flash-next-two-level-'));
     cleanups.push(() => rm(store, { recursive: true, force: true }));
     const quantDir = join(store, 'qwen3.8-flash-next-gguf', 'UD-Q4_K_XL');
@@ -127,14 +140,18 @@ describe('standalone GGUF model detection', () => {
     await writeFile(join(companionDir, 'model.safetensors'), 'weights');
 
     const loader = vi.spyOn(Qwen4ExpModel, 'load').mockResolvedValue({} as Qwen4ExpModel);
+    const autoSupported = supportsAutomaticDFlash2('qwen4_exp');
     await loadModel(ggufPath);
+    expect(loader).toHaveBeenLastCalledWith(ggufPath, autoSupported ? null : { autoLoadDraft: false });
+
+    await loadModel(ggufPath, { autoDraftModelPath: companionDir });
     expect(loader).toHaveBeenLastCalledWith(
       ggufPath,
-      supportsAutomaticDFlash2('qwen4_exp') ? { autoDraftModelPath: companionDir } : null,
+      autoSupported ? { autoDraftModelPath: companionDir } : { autoDraftModelPath: companionDir, autoLoadDraft: false },
     );
 
     await loadModel(ggufPath, { autoLoadDraft: false });
-    expect(loader).toHaveBeenLastCalledWith(ggufPath, null);
+    expect(loader).toHaveBeenLastCalledWith(ggufPath, { autoLoadDraft: false });
   });
 
   it('rejects Qwen4 auxiliary options for other model families', async () => {
@@ -170,8 +187,12 @@ describe('standalone GGUF model detection', () => {
   it('passes kvFormat to the Flash Next loader; rejects it for gemma4', async () => {
     const flashNext = await writeStandaloneGguf('qwen4exp');
     const loadSpy = vi.spyOn(Qwen4ExpModel, 'load').mockResolvedValue({} as Qwen4ExpModel);
+    const autoSupported = supportsAutomaticDFlash2('qwen4_exp');
     await loadModel(flashNext.modelPath, { kvFormat: 'int8' });
-    expect(loadSpy).toHaveBeenLastCalledWith(flashNext.modelPath, { kvFormat: 'int8' });
+    expect(loadSpy).toHaveBeenLastCalledWith(
+      flashNext.modelPath,
+      autoSupported ? { kvFormat: 'int8' } : { kvFormat: 'int8', autoLoadDraft: false },
+    );
     const gemma = await writeStandaloneGguf('gemma4');
     await expect(loadModel(gemma.modelPath, { kvFormat: 'int8' })).rejects.toThrow(
       'only supported by qwen3_5, qwen3_5_moe, qwen4_exp and inkling2',
@@ -192,13 +213,19 @@ describe('standalone GGUF model detection', () => {
     expect(moeSpy).toHaveBeenLastCalledWith(moe.modelPath, { maxMemoryBytes: 1_024 });
     const flashNext = await writeStandaloneGguf('qwen4exp');
     const flashNextSpy = vi.spyOn(Qwen4ExpModel, 'load').mockResolvedValue({} as Qwen4ExpModel);
+    const autoSupported = supportsAutomaticDFlash2('qwen4_exp');
     await loadModel(flashNext.modelPath, { maxMemoryBytes: 2_048, autoLoadDraft: false });
-    expect(flashNextSpy).toHaveBeenLastCalledWith(flashNext.modelPath, { maxMemoryBytes: 2_048 });
-    await loadModel(flashNext.modelPath, { auxiliaryModelPath: '/matching/hf', maxMemoryBytes: 4_096 });
     expect(flashNextSpy).toHaveBeenLastCalledWith(flashNext.modelPath, {
-      auxiliaryModelPath: '/matching/hf',
-      maxMemoryBytes: 4_096,
+      maxMemoryBytes: 2_048,
+      autoLoadDraft: false,
     });
+    await loadModel(flashNext.modelPath, { auxiliaryModelPath: '/matching/hf', maxMemoryBytes: 4_096 });
+    expect(flashNextSpy).toHaveBeenLastCalledWith(
+      flashNext.modelPath,
+      autoSupported
+        ? { auxiliaryModelPath: '/matching/hf', maxMemoryBytes: 4_096 }
+        : { auxiliaryModelPath: '/matching/hf', maxMemoryBytes: 4_096, autoLoadDraft: false },
+    );
     const other = await writeStandaloneGguf('deepseek41');
     await expect(loadModel(other.modelPath, { maxMemoryBytes: 1_024 })).rejects.toThrow(
       'maxMemoryBytes (Metal memory budget) is only supported by qwen3_5, qwen3_5_moe, qwen4_exp, hy_v4_flash and inkling2',
@@ -220,7 +247,10 @@ describe('standalone GGUF model detection', () => {
     const flashNext = await writeStandaloneGguf('qwen4exp');
     const flashNextSpy = vi.spyOn(Qwen4ExpModel, 'load').mockResolvedValue({} as Qwen4ExpModel);
     await loadModel(flashNext.modelPath, { maxContextTokens: 102_400, autoLoadDraft: false });
-    expect(flashNextSpy).toHaveBeenLastCalledWith(flashNext.modelPath, { maxContextTokens: 102_400 });
+    expect(flashNextSpy).toHaveBeenLastCalledWith(flashNext.modelPath, {
+      maxContextTokens: 102_400,
+      autoLoadDraft: false,
+    });
     const other = await writeStandaloneGguf('deepseek41');
     await expect(loadModel(other.modelPath, { maxContextTokens: 102_400 })).rejects.toThrow(
       'maxContextTokens (context token limit) is only supported by qwen3_5, qwen3_5_moe, qwen4_exp, hy_v4_flash and inkling2',
@@ -233,15 +263,22 @@ describe('standalone GGUF model detection', () => {
     const flashNext = await writeStandaloneGguf('qwen4exp');
     const loadSpy = vi.spyOn(Qwen4ExpModel, 'load').mockResolvedValue({} as Qwen4ExpModel);
     await loadModel(flashNext.modelPath, { cacheDisk: '0', autoLoadDraft: false });
-    expect(loadSpy).toHaveBeenLastCalledWith(flashNext.modelPath, { cacheDisk: '0' });
+    expect(loadSpy).toHaveBeenLastCalledWith(flashNext.modelPath, { cacheDisk: '0', autoLoadDraft: false });
     await loadModel(flashNext.modelPath, { cacheDir: '/var/cache/mlx', autoLoadDraft: false });
-    expect(loadSpy).toHaveBeenLastCalledWith(flashNext.modelPath, { cacheDir: '/var/cache/mlx' });
+    expect(loadSpy).toHaveBeenLastCalledWith(flashNext.modelPath, {
+      cacheDir: '/var/cache/mlx',
+      autoLoadDraft: false,
+    });
     await loadModel(flashNext.modelPath, {
       cacheDir: '/var/cache/mlx',
       autoDraftModelPath: '/tmp/cached-qwen4-draft',
       autoLoadDraft: false,
     });
-    expect(loadSpy).toHaveBeenLastCalledWith(flashNext.modelPath, { cacheDir: '/var/cache/mlx' });
+    expect(loadSpy).toHaveBeenLastCalledWith(flashNext.modelPath, {
+      cacheDir: '/var/cache/mlx',
+      autoDraftModelPath: '/tmp/cached-qwen4-draft',
+      autoLoadDraft: false,
+    });
     const gemma = await writeStandaloneGguf('gemma4');
     await expect(loadModel(gemma.modelPath, { cacheDisk: '0' })).rejects.toThrow(
       'cacheDisk and cacheDir (the SSD state tier) are only supported by qwen3_5, qwen3_5_moe, qwen4_exp, hy_v4_flash and inkling2',

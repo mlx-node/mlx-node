@@ -1,15 +1,20 @@
 #include "mlx_common.h"
 #include "mlx_kquant.h"
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <iostream>
 #include <limits>
 #include <map>
 #include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string_view>
+#include <unordered_map>
 #ifdef MLX_NODE_METAL_ENABLED
+#include "metal/common/native_activations.h"
 #include "metal/common/quantized.h"
 #include "mlx/allocator.h"
 #include "mlx/backend/gpu/copy.h"
@@ -17,8 +22,11 @@
 #include "mlx/backend/metal/jit/includes.h"
 #include "mlx/fast_primitives.h"
 #include "mlx/primitives.h"
+#include "mlx_metal_helpers.h"
 #include "mlx_paged_metallib.h"
 #endif
+
+extern "C" int mlx_gpu_core_count();
 
 namespace {
 
@@ -196,47 +204,6 @@ int qsa_pipeline_threads(const array &output) {
   return threads;
 }
 
-// Reference wide normalization schedule, retaining this GGUF's arithmetic.
-mlx_array *qwen4_hyper_norm(mlx_array *x, mlx_array *w, double eps,
-                            bool decode) {
-  try {
-    if (!x || !w || !std::isfinite(eps) || eps <= 0)
-      return nullptr;
-    const auto &input = *reinterpret_cast<array *>(x);
-    const auto &weight = *reinterpret_cast<array *>(w);
-    if (input.ndim() != 3 || input.shape(0) != 1 ||
-        input.shape(1) < (decode ? 1 : 9) ||
-        input.shape(1) > (decode ? 8 : 1024) || input.shape(2) != 10240 ||
-        input.dtype() != mlx::core::bfloat16 || weight.size() != 10240 ||
-        weight.dtype() != mlx::core::float32)
-      return nullptr;
-    static auto graph = [](const std::vector<array> &a) {
-      static auto kernel = mlx::core::fast::metal_kernel(
-          "qwen4_prefill_norm", {"residual", "scale", "eps"}, {"normed"},
-#include "metal/common/group_rms_norm.metal.inc"
-      );
-      int rows = a[0].shape(1);
-      // Reference singleton schedule: 640 threads (20 simdgroups). Wide
-      // windows keep four simdgroups and the same 20 virtual partials.
-      int sg = rows <= 8 ? 20 : 4;
-      return kernel(
-          a, {{1, rows, 10240}}, {mlx::core::bfloat16}, {32 * sg, 4, rows},
-          {32 * sg, 1, 1},
-          {{"InT", mlx::core::bfloat16}, {"H", 2560}, {"W", 10240}, {"SG", sg}},
-          std::nullopt, false,
-          mlx::core::default_stream(mlx::core::Device::gpu));
-    };
-    static auto compiled = mlx::core::compile(graph);
-    auto result =
-        compiled({input, reshape(weight, {10240}), array(float(eps))});
-    return reinterpret_cast<mlx_array *>(new array(std::move(result[0])));
-  } catch (const std::exception &e) {
-    std::cerr << "Qwen4 reference prefill normalization: " << e.what()
-              << std::endl;
-  }
-  return nullptr;
-}
-
 // Port of mlxfast TrackFastKernels2.gatedRMSSource (8981cef5). Retain our
 // checkpoint's F32 norm scale and single BF16 rounding after normalization.
 std::vector<array> qwen4_gdn_norm_port(const std::vector<array> &a) {
@@ -277,6 +244,169 @@ std::vector<array> qwen4_gdn_norm_port(const std::vector<array> &a) {
 static const char *kQwen4RoutesSource =
 #include "metal/qwen4/routes.metal.inc"
     ;
+
+// Shared cached prebuilt pipeline lookup for Qwen4 AOT Metal kernels.
+MTL::ComputePipelineState *
+get_cached_qwen4_aot_pipe(mlx::core::metal::Device &d, const char *family,
+                          const std::string &name) {
+  thread_local const void *cached_dev = nullptr;
+  thread_local std::unordered_map<std::string, MTL::ComputePipelineState *>
+      cache;
+  const void *cur_dev = static_cast<const void *>(d.mtl_device());
+  if (cached_dev != cur_dev) {
+    cache.clear();
+    cached_dev = cur_dev;
+  }
+  auto it = cache.find(name);
+  if (it != cache.end()) {
+    return it->second;
+  }
+  auto *pipe = mlx::core::fast::paged::get_prebuilt_kernel(
+      d, "qwen4_aot", family, name);
+  cache.emplace(name, pipe);
+  return pipe;
+}
+
+inline uint32_t floor_pow2_u32(size_t n) {
+  if (n < 32u) return 32u;
+  uint32_t p = 32u;
+  while (size_t(p) * 2u <= n && p < 1024u) {
+    p *= 2u;
+  }
+  return p;
+}
+
+inline bool qwen4_nax_enabled(mlx::core::metal::Device &d) {
+  static const bool force_non_nax = [] {
+    const char *v = std::getenv("MLX_QWEN4_FORCE_NON_NAX");
+    return v && v[0] != '\0' && v[0] != '0';
+  }();
+  return !force_non_nax && mlx::core::metal::is_nax_available() &&
+         d.get_architecture_gen() >= 17;
+}
+
+struct Qwen4InjectNormParams {
+  uint32_t rows;
+  uint32_t hidden;
+  uint32_t hc;
+  uint32_t num_sgs;
+  float eps;
+  uint32_t has_branch;
+  uint32_t _pad1;
+  uint32_t _pad2;
+};
+static_assert(sizeof(Qwen4InjectNormParams) == 32, "Qwen4InjectNormParams ABI");
+
+class Qwen4InjectNorm final : public mlx::core::fast::Custom {
+public:
+  Qwen4InjectNorm(mlx::core::Stream s, float eps, bool has_branch = true)
+      : Custom(s,
+               [](std::vector<array>) -> std::vector<array> {
+                 throw std::runtime_error("Qwen4InjectNorm has no fallback");
+               }),
+        eps_(eps),
+        has_branch_(has_branch) {}
+
+  DEFINE_NAME(Qwen4InjectNorm)
+
+  bool is_equivalent(const mlx::core::Primitive &other) const override {
+    if (typeid(*this) != typeid(other)) return false;
+    const auto &o = static_cast<const Qwen4InjectNorm &>(other);
+    return eps_ == o.eps_ && has_branch_ == o.has_branch_;
+  }
+
+  std::vector<Shape> output_shapes(const std::vector<array> &inputs) override {
+    if (has_branch_) {
+      return {inputs[0].shape(), inputs[0].shape()};
+    }
+    return {inputs[0].shape()};
+  }
+
+  void eval_cpu(const std::vector<array> &, std::vector<array> &) override {
+    throw std::runtime_error("Qwen4InjectNorm requires Metal");
+  }
+
+  std::vector<array> vjp(const std::vector<array> &, const std::vector<array> &,
+                         const std::vector<int> &,
+                         const std::vector<array> &) override {
+    throw std::runtime_error("Qwen4InjectNorm is inference-only");
+  }
+
+  void eval_gpu(const std::vector<array> &inputs,
+                std::vector<array> &outputs) override {
+    auto &s = stream();
+    auto &d = mlx::core::metal::device(s.device);
+    auto &enc = mlx::core::metal::get_command_encoder(s);
+    auto bound = mlx::core::metal_helpers::ensure_aligned_contiguous(inputs, s, enc);
+    for (auto &o : outputs) {
+      o.set_data(mlx::core::allocator::malloc(o.nbytes()));
+    }
+    const uint32_t rows = static_cast<uint32_t>(bound[0].shape(1));
+    const uint32_t hidden = 2560u;
+    const uint32_t hc = 4u;
+    auto *pipe = get_cached_qwen4_aot_pipe(d, "decode_ops", "qwen4_inject_norm_bf16");
+    const uint32_t max_sgs =
+        std::max<uint32_t>(1u, static_cast<uint32_t>(pipe->maxTotalThreadsPerThreadgroup() / 32u));
+    const uint32_t desired_sgs = (rows <= 8u) ? 20u : 4u;
+    const uint32_t num_sgs = std::min(desired_sgs, max_sgs);
+    const Qwen4InjectNormParams params{
+        rows, hidden, hc, num_sgs, eps_, has_branch_ ? 1u : 0u, 0u, 0u};
+    const uint32_t dummy_u32 = 0u;
+    enc.set_compute_pipeline_state(pipe);
+    enc.set_input_array(bound[0], 0);
+    if (has_branch_) {
+      enc.set_input_array(bound[1], 1);
+      enc.set_input_array(bound[2], 2);
+      enc.set_input_array(bound[3], 3);
+      enc.set_output_array(outputs[0], 4);
+      enc.set_output_array(outputs[1], 5);
+    } else {
+      enc.set_bytes(dummy_u32, 1);
+      enc.set_bytes(dummy_u32, 2);
+      enc.set_input_array(bound[1], 3);
+      enc.set_bytes(dummy_u32, 4);
+      enc.set_output_array(outputs[0], 5);
+    }
+    enc.set_bytes(params, 6);
+    enc.dispatch_threadgroups(MTL::Size(1u, hc, rows),
+                              MTL::Size(size_t(num_sgs) * 32u, 1u, 1u));
+  }
+
+private:
+  float eps_;
+  bool has_branch_;
+};
+
+// AOT norm-only path (zero JIT) retaining exact `group_rms_norm.metal.inc`
+// bit-for-bit arithmetic and existing row-window admission rules.
+mlx_array *qwen4_hyper_norm(mlx_array *x, mlx_array *w, double eps,
+                            bool decode) {
+  try {
+    if (!x || !w || !std::isfinite(eps) || eps <= 0)
+      return nullptr;
+    if (!mlx::core::metal::is_available() ||
+        !(mlx::core::default_device() == mlx::core::Device::gpu))
+      return nullptr;
+    const auto &input = *reinterpret_cast<array *>(x);
+    const auto &weight = *reinterpret_cast<array *>(w);
+    if (input.ndim() != 3 || input.shape(0) != 1 ||
+        input.shape(1) < (decode ? 1 : 9) ||
+        input.shape(1) > (decode ? 8 : 1024) || input.shape(2) != 10240 ||
+        input.dtype() != mlx::core::bfloat16 || weight.size() != 10240 ||
+        weight.dtype() != mlx::core::float32)
+      return nullptr;
+    auto gpu_stream = mlx::core::default_stream(mlx::core::Device::gpu);
+    auto prim = std::make_shared<Qwen4InjectNorm>(
+        gpu_stream, float(eps), /*has_branch=*/false);
+    auto res = array::make_arrays(
+        {input.shape()}, {mlx::core::bfloat16}, prim,
+        {input, reshape(weight, {10240})});
+    return reinterpret_cast<mlx_array *>(new array(std::move(res[0])));
+  } catch (const std::exception &e) {
+    std::cerr << "Qwen4 AOT prefill normalization: " << e.what() << std::endl;
+  }
+  return nullptr;
+}
 #endif
 
 }  // namespace
@@ -874,52 +1004,59 @@ bool mlx_qwen4_inject_norm(mlx_array *x, mlx_array *y, mlx_array *g,
                            mlx_array **normed) {
 #ifdef MLX_NODE_METAL_ENABLED
   try {
-    if (!stream || !normed)
+    if (stream)
+      *stream = nullptr;
+    if (normed)
+      *normed = nullptr;
+    if (!normed || !x || !w || !std::isfinite(eps) || eps <= 0)
       return false;
-    *stream = nullptr;
-    *normed = nullptr;
-    if (!x || !y || !g || !w || !std::isfinite(eps) || eps <= 0)
+    const bool has_branch = (y != nullptr || g != nullptr);
+    if (has_branch && (!y || !g || !stream))
+      return false;
+    if (!mlx::core::metal::is_available() ||
+        !(mlx::core::default_device() == mlx::core::Device::gpu))
       return false;
     const auto &input = *reinterpret_cast<array *>(x);
-    const auto &branch = *reinterpret_cast<array *>(y);
-    const auto &gate = *reinterpret_cast<array *>(g);
     const auto &weight = *reinterpret_cast<array *>(w);
     if (input.ndim() != 3 || input.shape(0) != 1 || input.shape(1) < 1 ||
-        input.shape(1) > 1024 || input.shape(2) != 10240 ||
-        input.dtype() != mlx::core::bfloat16 ||
-        branch.dtype() != input.dtype() || gate.dtype() != input.dtype() ||
-        branch.shape() != Shape{1, input.shape(1), 2560} ||
-        gate.shape() != Shape{1, input.shape(1), 4} || weight.size() != 10240 ||
+        input.shape(1) > 65535 || input.shape(2) != 10240 ||
+        input.dtype() != mlx::core::bfloat16 || weight.size() != 10240 ||
         weight.dtype() != mlx::core::float32)
       return false;
-    static auto graph = [](const std::vector<array> &a) {
-      static auto kernel = mlx::core::fast::metal_kernel(
-          "qwen4_inject_norm", {"residual", "branch", "inject", "scale", "eps"},
-          {"stream", "normed"},
-#include "metal/qwen4/inject_norm.metal.inc"
-      );
-      int rows = a[0].shape(1), sg = rows <= 8 ? 20 : 4;
-      return kernel(a, {{1, rows, 10240}, {1, rows, 10240}},
-                    {mlx::core::bfloat16, mlx::core::bfloat16},
-                    {32 * sg, 4, rows}, {32 * sg, 1, 1},
-                    {{"InT", mlx::core::bfloat16},
-                     {"H", 2560},
-                     {"W", 10240},
-                     {"HC", 4},
-                     {"SG", sg}},
-                    std::nullopt, false,
-                    mlx::core::default_stream(mlx::core::Device::gpu));
-    };
-    static auto compiled = mlx::core::compile(graph);
-    auto result = compiled(
-        {input, branch, gate, reshape(weight, {10240}), array(float(eps))});
-    auto a = std::make_unique<array>(std::move(result[0]));
-    auto b = std::make_unique<array>(std::move(result[1]));
-    *stream = reinterpret_cast<mlx_array *>(a.release());
-    *normed = reinterpret_cast<mlx_array *>(b.release());
+    auto gpu_stream = mlx::core::default_stream(mlx::core::Device::gpu);
+    if (has_branch) {
+      const auto &branch = *reinterpret_cast<array *>(y);
+      const auto &gate = *reinterpret_cast<array *>(g);
+      if (branch.dtype() != input.dtype() || gate.dtype() != input.dtype() ||
+          branch.shape() != Shape{1, input.shape(1), 2560} ||
+          gate.shape() != Shape{1, input.shape(1), 4})
+        return false;
+      auto prim = std::make_shared<Qwen4InjectNorm>(
+          gpu_stream, float(eps), /*has_branch=*/true);
+      auto res = array::make_arrays(
+          {input.shape(), input.shape()},
+          {mlx::core::bfloat16, mlx::core::bfloat16},
+          prim, {input, branch, gate, reshape(weight, {10240})});
+      auto a = std::make_unique<array>(std::move(res[0]));
+      auto b = std::make_unique<array>(std::move(res[1]));
+      *stream = reinterpret_cast<mlx_array *>(a.release());
+      *normed = reinterpret_cast<mlx_array *>(b.release());
+    } else {
+      auto prim = std::make_shared<Qwen4InjectNorm>(
+          gpu_stream, float(eps), /*has_branch=*/false);
+      auto res = array::make_arrays(
+          {input.shape()}, {mlx::core::bfloat16}, prim,
+          {input, reshape(weight, {10240})});
+      auto b = std::make_unique<array>(std::move(res[0]));
+      if (stream) {
+        auto a = std::make_unique<array>(input);
+        *stream = reinterpret_cast<mlx_array *>(a.release());
+      }
+      *normed = reinterpret_cast<mlx_array *>(b.release());
+    }
     return true;
   } catch (const std::exception &e) {
-    std::cerr << "Qwen4 reference injection and normalization: " << e.what()
+    std::cerr << "Qwen4 AOT injection and normalization: " << e.what()
               << std::endl;
   }
 #else
@@ -1126,9 +1263,23 @@ struct PagedQsaParams {
   uint32_t block_size;
   uint32_t topk_blocks;
   float scale;
-  uint32_t pad;
+  uint32_t k_splits;
+  uint32_t has_tree_mask;
+  uint32_t head_dim;
+  uint32_t _pad0;
+  uint32_t _pad1;
 };
-static_assert(sizeof(PagedQsaParams) == 48, "PagedQsaParams ABI");
+static_assert(sizeof(PagedQsaParams) == 64, "PagedQsaParams ABI");
+
+constexpr uint32_t kQsaSplitKThreads = 256u;
+
+inline array make_temp_array(const Shape &shape, mlx::core::Dtype dtype,
+                             mlx::core::metal::CommandEncoder &enc) {
+  array tmp(shape, dtype, nullptr, {});
+  tmp.set_data(mlx::core::allocator::malloc(tmp.nbytes()));
+  enc.add_temporary(tmp);
+  return tmp;
+}
 
 inline array ensure_paged_qsa_contiguous(
     const array &input,
@@ -1138,7 +1289,6 @@ inline array ensure_paged_qsa_contiguous(
     return input;
   }
   array copy(input.shape(), input.dtype(), nullptr, {});
-  copy.set_data(mlx::core::allocator::malloc(copy.nbytes()));
   mlx::core::copy_gpu(
       input, copy,
       input.ndim() == 0 ? mlx::core::CopyType::Scalar
@@ -1151,63 +1301,76 @@ inline array ensure_paged_qsa_contiguous(
 MTL::ComputePipelineState *
 get_cached_paged_qsa_pipe(mlx::core::metal::Device &d,
                           const std::string &name) {
-  thread_local const void *cached_dev = nullptr;
-  thread_local std::unordered_map<std::string, MTL::ComputePipelineState *>
-      cache;
-  const void *cur_dev = static_cast<const void *>(d.mtl_device());
-  if (cached_dev != cur_dev) {
-    cache.clear();
-    cached_dev = cur_dev;
-  }
-  auto it = cache.find(name);
-  if (it != cache.end()) {
-    return it->second;
-  }
-  auto *pipe = mlx::core::fast::paged::get_prebuilt_kernel(
-      d, "qwen4_paged_qsa", "paged_qsa", name);
-  cache.emplace(name, pipe);
-  return pipe;
+  return get_cached_qwen4_aot_pipe(d, "paged_qsa", name);
 }
 
-std::string paged_qsa_kernel_name(int head_dim, bool is_int8,
-                                  int heads_per_group) {
-  return std::string("qwen4_paged_qsa_attn_d") + std::to_string(head_dim) +
-         (is_int8 ? "_int8_h" : "_bf16_h") + std::to_string(heads_per_group);
+std::string paged_qsa_splitk_kernel_name(int head_dim, bool is_int8,
+                                         bool has_gate = false) {
+  std::string name;
+  if (head_dim == 128) {
+    name = is_int8 ? "qwen4_paged_qsa_attn_splitk_d128_h2_q8"
+                   : "qwen4_paged_qsa_attn_splitk_d128_h2_bf16";
+  } else {
+    name = is_int8 ? "qwen4_paged_qsa_attn_splitk_h2_q8"
+                   : "qwen4_paged_qsa_attn_splitk_h2_bf16";
+  }
+  if (has_gate) {
+    name += "_gated";
+  }
+  return name;
+}
+
+std::string paged_qsa_32sg_kernel_name(int head_dim, bool is_int8, int heads,
+                                       bool has_gate = false) {
+  std::string name = "qwen4_paged_qsa_attn_d";
+  name += (head_dim == 128) ? "128_" : "256_";
+  name += is_int8 ? "int8_h" : "bf16_h";
+  name += (heads == 2) ? "2" : "1";
+  if (has_gate) {
+    name += "_gated";
+  }
+  return name;
+}
+
+inline uint32_t choose_qsa_k_splits(uint32_t total_rows,
+                                    uint32_t num_kv_heads,
+                                    uint32_t head_groups,
+                                    uint32_t max_active_tokens,
+                                    uint32_t cores) {
+  // Keep M = 1..=4 on the exact same k_splits schedule so 1L SPEC and 2..4-lane
+  // decode match 1L AR bit-for-bit at every context length.
+  const uint32_t eff_rows = (total_rows <= 4u) ? 1u : total_rows;
+  const uint32_t base_tgs = eff_rows * num_kv_heads * head_groups;
+  const uint32_t max_by_kv = std::max<uint32_t>(1u, max_active_tokens / 256u);
+  const uint32_t target_tgs = 4u * std::max<uint32_t>(cores, 1u);
+  uint32_t splits = 1u;
+  while (splits * 2u <= std::min<uint32_t>(max_by_kv, 16u) &&
+         base_tgs * splits < target_tgs) {
+    splits *= 2u;
+  }
+  return splits;
 }
 
 inline void bind_paged_qsa_pool_plane(
     mlx::core::metal::CommandEncoder &enc,
     const array &plane,
-    int idx,
-    uint32_t pool_blocks,
-    size_t active_blocks) {
-  // Charge only the active-block upper bound reachable via `block_tables`
-  // (`min(pool_blocks, num_lanes * max_pages)`) to MLX's command-buffer memory
-  // budget instead of the entire KV pool (up to 3 GiB at long context).
-  const bool bounded = active_blocks < pool_blocks &&
-      plane.ndim() >= 2 &&
-      plane.shape(0) == static_cast<int>(pool_blocks) &&
-      plane.flags().row_contiguous &&
-      plane.offset() == 0 &&
-      plane.data_size() == plane.size() &&
-      (plane.data_size() % pool_blocks) == 0;
-  if (bounded) {
-    const size_t units_per_block = plane.data_size() / pool_blocks;
-    enc.set_input_array_with_budget(
-        plane, idx, units_per_block * active_blocks);
-  } else {
-    enc.set_input_array(plane, idx);
-  }
+    int idx) {
+  // Zero-charge pool binding (matches mlx_paged_dispatch.cpp / mlx_qwen4_prefill_ops.cpp):
+  // the KV pool is persistent across steps and indexed via block_tables, so charging
+  // its buffer size against MLX's per-CB limit triggers premature CB splits.
+  enc.set_input_array_with_budget(plane, idx, 0);
 }
 
 class Qwen4PagedQsaAttentionBatch final : public mlx::core::UnaryPrimitive {
 public:
   Qwen4PagedQsaAttentionBatch(mlx::core::Stream s, float scale, int page_size,
-                              int block_size, int heads_per_group, bool is_int8,
-                              int head_dim)
+                              int block_size, bool is_int8, int head_dim,
+                              bool has_tree_mask, int max_active_tokens,
+                              bool has_gate = false, uint32_t gate_mode = 0u)
       : UnaryPrimitive(s), scale_(scale), page_size_(page_size),
-        block_size_(block_size), heads_per_group_(heads_per_group),
-        is_int8_(is_int8), head_dim_(head_dim) {}
+        block_size_(block_size), is_int8_(is_int8), head_dim_(head_dim),
+        has_tree_mask_(has_tree_mask), max_active_tokens_(max_active_tokens),
+        has_gate_(has_gate), gate_mode_(gate_mode) {}
 
   DEFINE_NAME(Qwen4PagedQsaAttentionBatch)
 
@@ -1217,13 +1380,18 @@ public:
     }
     const auto &o = static_cast<const Qwen4PagedQsaAttentionBatch &>(other);
     return scale_ == o.scale_ && page_size_ == o.page_size_ &&
-           block_size_ == o.block_size_ &&
-           heads_per_group_ == o.heads_per_group_ && is_int8_ == o.is_int8_ &&
-           head_dim_ == o.head_dim_;
+           block_size_ == o.block_size_ && is_int8_ == o.is_int8_ &&
+           head_dim_ == o.head_dim_ && has_tree_mask_ == o.has_tree_mask_ &&
+           max_active_tokens_ == o.max_active_tokens_ &&
+           has_gate_ == o.has_gate_ && gate_mode_ == o.gate_mode_;
   }
 
   std::vector<Shape>
   output_shapes(const std::vector<array> &inputs) override {
+    if (has_gate_) {
+      return {Shape{1, inputs[0].shape(2),
+                    inputs[0].shape(1) * inputs[0].shape(3)}};
+    }
     return {inputs[0].shape()};
   }
 
@@ -1236,7 +1404,8 @@ public:
     auto &d = mlx::core::metal::device(s.device);
     auto &enc = mlx::core::metal::get_command_encoder(s);
 
-    // Normalize all 10 inputs BEFORE binding pipeline/buffers.
+    // Normalize all inputs (12 ungated, 13 gated with gate_buf at inputs[12])
+    // BEFORE binding pipeline/buffers.
     std::vector<array> bound;
     bound.reserve(inputs.size());
     for (const auto &in : inputs) {
@@ -1250,11 +1419,21 @@ public:
     const uint32_t pool_blocks = static_cast<uint32_t>(bound[1].shape(0));
     const uint32_t num_kv_heads = static_cast<uint32_t>(bound[1].shape(1));
     const uint32_t gqa = num_q_heads / num_kv_heads;
-    const uint32_t head_groups =
-        (gqa + static_cast<uint32_t>(heads_per_group_) - 1u) /
-        static_cast<uint32_t>(heads_per_group_);
+    const uint32_t head_groups = (gqa + 1u) / 2u; // h2 kernel: 2 Q heads per TG
     const uint32_t max_pages = static_cast<uint32_t>(bound[5].shape(1));
     const uint32_t topk_blocks = static_cast<uint32_t>(bound[8].shape(1));
+
+    const uint32_t est_active =
+        (max_active_tokens_ > 0)
+            ? static_cast<uint32_t>(max_active_tokens_)
+            : std::min<uint32_t>(
+                  max_pages * static_cast<uint32_t>(page_size_),
+                  std::max<uint32_t>(
+                      topk_blocks * static_cast<uint32_t>(block_size_), 2048u));
+    const uint32_t cores =
+        static_cast<uint32_t>(std::max(1, mlx_gpu_core_count()));
+    const uint32_t k_splits =
+        choose_qsa_k_splits(total_rows, num_kv_heads, head_groups, est_active, cores);
 
     const PagedQsaParams params{
         total_rows,
@@ -1268,46 +1447,1112 @@ public:
         static_cast<uint32_t>(block_size_),
         topk_blocks,
         scale_,
+        k_splits,
+        has_tree_mask_ ? 1u : 0u,
+        static_cast<uint32_t>(head_dim_),
         0u,
+        has_gate_ ? gate_mode_ : 0u,
     };
 
-    const uint32_t num_lanes = static_cast<uint32_t>(bound[5].shape(0));
-    const size_t active_blocks = std::min<size_t>(
-        pool_blocks, size_t(num_lanes) * size_t(max_pages));
-    const std::string kname =
-        paged_qsa_kernel_name(head_dim_, is_int8_, heads_per_group_);
-    auto *pipe = get_cached_paged_qsa_pipe(d, kname);
-    enc.set_compute_pipeline_state(pipe);
+    // When k_splits == 1 and no tree mask is active, prefer the 1024-thread
+    // (32-SG) vectorized paged kernel when the pipeline supports 1024 threads:
+    // 4x more SIMD groups per TG, zero dummy temp buffers, and 0-ULP bit-exact
+    // reduction parity with single-row `qwen4_qsa_attention`.
+    if (k_splits == 1u && !has_tree_mask_) {
+      for (int h = std::min<int>(2, static_cast<int>(gqa)); h >= 1; --h) {
+        auto *pipe32 = get_cached_paged_qsa_pipe(
+            d, paged_qsa_32sg_kernel_name(head_dim_, is_int8_, h, has_gate_));
+        if (pipe32 && pipe32->threadExecutionWidth() == kQsaSimdWidth &&
+            pipe32->maxTotalThreadsPerThreadgroup() >= kQsaThreads) {
+          const uint32_t hg32 =
+              (gqa + static_cast<uint32_t>(h) - 1u) / static_cast<uint32_t>(h);
+          PagedQsaParams p32 = params;
+          p32.head_groups = hg32;
+          enc.set_compute_pipeline_state(pipe32);
+          enc.set_input_array(bound[0], 0);
+          bind_paged_qsa_pool_plane(enc, bound[1], 1);
+          bind_paged_qsa_pool_plane(enc, bound[2], 2);
+          if (is_int8_) {
+            bind_paged_qsa_pool_plane(enc, bound[3], 3);
+            bind_paged_qsa_pool_plane(enc, bound[4], 4);
+          } else {
+            enc.set_input_array(bound[3], 3);
+            enc.set_input_array(bound[4], 4);
+          }
+          for (int i = 5; i < 10; ++i) {
+            enc.set_input_array(bound[i], i);
+          }
+          enc.set_output_array(out, 10);
+          enc.set_bytes(p32, 11);
+          if (has_gate_) {
+            enc.set_input_array(bound[12], 12);
+          }
+          enc.dispatch_threadgroups(
+              MTL::Size(total_rows, num_kv_heads, hg32),
+              MTL::Size(kQsaThreads, 1u, 1u));
+          return;
+        }
+      }
+    }
+
+    const bool stage1_gated = (k_splits == 1u) && has_gate_;
+    auto *stage1_pipe = get_cached_paged_qsa_pipe(
+        d, paged_qsa_splitk_kernel_name(head_dim_, is_int8_, stage1_gated));
+    enc.set_compute_pipeline_state(stage1_pipe);
     enc.set_input_array(bound[0], 0);
-    bind_paged_qsa_pool_plane(enc, bound[1], 1, pool_blocks, active_blocks);
-    bind_paged_qsa_pool_plane(enc, bound[2], 2, pool_blocks, active_blocks);
+    bind_paged_qsa_pool_plane(enc, bound[1], 1);
+    bind_paged_qsa_pool_plane(enc, bound[2], 2);
     if (is_int8_) {
-      bind_paged_qsa_pool_plane(enc, bound[3], 3, pool_blocks, active_blocks);
-      bind_paged_qsa_pool_plane(enc, bound[4], 4, pool_blocks, active_blocks);
+      bind_paged_qsa_pool_plane(enc, bound[3], 3);
+      bind_paged_qsa_pool_plane(enc, bound[4], 4);
     } else {
       enc.set_input_array(bound[3], 3);
       enc.set_input_array(bound[4], 4);
     }
-    for (int i = 5; i < 10; ++i) {
+    for (int i = 5; i < 12; ++i) {
       enc.set_input_array(bound[i], i);
     }
-    enc.set_output_array(out, 10);
-    enc.set_bytes(params, 11);
-    enc.dispatch_threadgroups(MTL::Size(total_rows, num_kv_heads, head_groups),
-                              MTL::Size(kQsaThreads, 1u, 1u));
+
+    if (k_splits == 1u) {
+      auto dummy_o = make_temp_array({1}, mlx::core::float32, enc);
+      auto dummy_ml = make_temp_array({1}, mlx::core::float32, enc);
+      enc.set_output_array(out, 12);
+      enc.set_input_array(dummy_o, 13);
+      enc.set_input_array(dummy_ml, 14);
+      enc.set_bytes(params, 15);
+      if (has_gate_) {
+        enc.set_input_array(bound[12], 16);
+      }
+      enc.dispatch_threadgroups(
+          MTL::Size(total_rows, num_kv_heads * head_groups, 1u),
+          MTL::Size(kQsaSplitKThreads, 1u, 1u));
+      return;
+    }
+
+    auto dummy_out = make_temp_array({1}, mlx::core::bfloat16, enc);
+    auto partial_o = make_temp_array(
+        {static_cast<int>(total_rows), static_cast<int>(num_q_heads),
+         static_cast<int>(k_splits), head_dim_},
+        mlx::core::float32, enc);
+    auto partial_ml = make_temp_array(
+        {static_cast<int>(total_rows), static_cast<int>(num_q_heads),
+         static_cast<int>(k_splits), 2},
+        mlx::core::float32, enc);
+    enc.set_input_array(dummy_out, 12);
+    enc.set_output_array(partial_o, 13);
+    enc.set_output_array(partial_ml, 14);
+    enc.set_bytes(params, 15);
+    enc.dispatch_threadgroups(
+        MTL::Size(total_rows, num_kv_heads * head_groups, k_splits),
+        MTL::Size(kQsaSplitKThreads, 1u, 1u));
+
+    auto *reduce_pipe = get_cached_paged_qsa_pipe(
+        d, has_gate_ ? "qwen4_paged_qsa_attn_reduce_gated"
+                     : "qwen4_paged_qsa_attn_reduce");
+    enc.set_compute_pipeline_state(reduce_pipe);
+    enc.set_input_array(partial_o, 0);
+    enc.set_input_array(partial_ml, 1);
+    enc.set_output_array(out, 2);
+    enc.set_bytes(params, 3);
+    if (has_gate_) {
+      enc.set_input_array(bound[12], 4);
+    }
+    enc.dispatch_threadgroups(
+        MTL::Size(total_rows, num_q_heads, 1u),
+        MTL::Size(static_cast<size_t>(head_dim_), 1u, 1u));
   }
 
 private:
   float scale_;
   int page_size_;
   int block_size_;
-  int heads_per_group_;
   bool is_int8_;
   int head_dim_;
+  bool has_tree_mask_;
+  int max_active_tokens_;
+  bool has_gate_;
+  uint32_t gate_mode_;
+};
+
+mlx_array *paged_qsa_attention_batch_impl(
+    mlx_array *queries, mlx_array *k_pool, mlx_array *v_pool,
+    mlx_array *k_scales, mlx_array *v_scales, mlx_array *block_tables,
+    mlx_array *row_to_lane, mlx_array *query_ends, mlx_array *selected_blocks,
+    mlx_array *dense_mode, mlx_array *tree_ancestors, mlx_array *tree_anchors,
+    float scale, int page_size, int block_size, int max_active_tokens,
+    mlx_array *gate_buf = nullptr, int32_t gate_mode = 0) {
+  if (!mlx::core::metal::is_available() ||
+      !(mlx::core::default_device() == mlx::core::Device::gpu)) {
+    return nullptr;
+  }
+  if (!queries || !k_pool || !v_pool || !k_scales || !v_scales ||
+      !block_tables || !row_to_lane || !query_ends || !selected_blocks ||
+      !dense_mode || !std::isfinite(scale) || page_size <= 0 ||
+      block_size <= 0) {
+    return nullptr;
+  }
+  if ((tree_ancestors == nullptr) != (tree_anchors == nullptr)) {
+    return nullptr;
+  }
+  const bool has_gate = (gate_buf != nullptr);
+  if (has_gate && gate_mode != 0 && gate_mode != 1) {
+    return nullptr;
+  }
+  const auto &q = *reinterpret_cast<array *>(queries);
+  const auto &kp = *reinterpret_cast<array *>(k_pool);
+  const auto &vp = *reinterpret_cast<array *>(v_pool);
+  const auto &ks_in = *reinterpret_cast<array *>(k_scales);
+  const auto &vs_in = *reinterpret_cast<array *>(v_scales);
+  const auto &bt = *reinterpret_cast<array *>(block_tables);
+  const auto &r2l = *reinterpret_cast<array *>(row_to_lane);
+  const auto &qends = *reinterpret_cast<array *>(query_ends);
+  const auto &sel = *reinterpret_cast<array *>(selected_blocks);
+  const auto &dense = *reinterpret_cast<array *>(dense_mode);
+
+  if (q.ndim() != 4 || q.shape(0) != 1 || q.dtype() != mlx::core::bfloat16) {
+    return nullptr;
+  }
+  const int num_q_heads = q.shape(1);
+  const int total_rows = q.shape(2);
+  const int head_dim = q.shape(3);
+  if (total_rows < 1 || (head_dim != 128 && head_dim != 256)) {
+    return nullptr;
+  }
+  if (kp.ndim() != 4 || kp.shape() != vp.shape() || kp.dtype() != vp.dtype()) {
+    return nullptr;
+  }
+  const int num_kv_heads = kp.shape(1);
+  if (num_kv_heads <= 0 || num_q_heads % num_kv_heads != 0 ||
+      !token_major_page(kp, vp, num_kv_heads, head_dim, page_size)) {
+    return nullptr;
+  }
+  const bool is_int8 = (kp.dtype() == mlx::core::int8);
+  if (!is_int8 && kp.dtype() != mlx::core::bfloat16) {
+    return nullptr;
+  }
+  array ks = ks_in;
+  array vs = vs_in;
+  if (is_int8) {
+    if (!int8_page_scales_valid(kp, ks, vs, head_dim)) {
+      return nullptr;
+    }
+  } else {
+    if (ks.size() == 0 || ks.dtype() != mlx::core::float32) {
+      ks = array({1.0f}, mlx::core::float32);
+    }
+    if (vs.size() == 0 || vs.dtype() != mlx::core::float32) {
+      vs = array({1.0f}, mlx::core::float32);
+    }
+  }
+  if (bt.ndim() != 2 || bt.dtype() != mlx::core::int32 || bt.shape(0) < 1 ||
+      bt.shape(1) < 1 || r2l.shape() != Shape{total_rows} ||
+      r2l.dtype() != mlx::core::int32 ||
+      qends.shape() != Shape{total_rows} ||
+      qends.dtype() != mlx::core::int32 || sel.ndim() != 2 ||
+      sel.shape(0) != total_rows || sel.shape(1) < 1 ||
+      sel.dtype() != mlx::core::int32 ||
+      dense.shape() != Shape{total_rows} ||
+      dense.dtype() != mlx::core::int32) {
+    return nullptr;
+  }
+
+  const bool has_tree_mask = (tree_ancestors != nullptr);
+  array anc = has_tree_mask ? *reinterpret_cast<array *>(tree_ancestors)
+                            : array({0u}, mlx::core::uint32);
+  array anchors = has_tree_mask ? *reinterpret_cast<array *>(tree_anchors)
+                                : array({0}, mlx::core::int32);
+  if (has_tree_mask) {
+    if (anc.shape() != Shape{total_rows} || anc.dtype() != mlx::core::uint32 ||
+        anchors.shape() != Shape{total_rows} ||
+        anchors.dtype() != mlx::core::int32) {
+      return nullptr;
+    }
+  }
+
+  if (has_gate) {
+    const auto &gb = *reinterpret_cast<array *>(gate_buf);
+    const size_t expected_gate_elems =
+        static_cast<size_t>(total_rows) * static_cast<size_t>(num_q_heads) *
+        static_cast<size_t>(head_dim) * (gate_mode == 0 ? 2u : 1u);
+    if (gb.dtype() != mlx::core::bfloat16 ||
+        gb.size() != expected_gate_elems) {
+      return nullptr;
+    }
+  }
+
+  auto stream = mlx::core::default_stream(mlx::core::Device::gpu);
+  auto &dev = mlx::core::metal::device(stream.device);
+  auto *stage1_pipe = get_cached_paged_qsa_pipe(
+      dev, paged_qsa_splitk_kernel_name(head_dim, is_int8, /*has_gate=*/false));
+  auto *reduce_pipe = get_cached_paged_qsa_pipe(
+      dev, has_gate ? "qwen4_paged_qsa_attn_reduce_gated"
+                    : "qwen4_paged_qsa_attn_reduce");
+  if (!stage1_pipe || !reduce_pipe ||
+      stage1_pipe->threadExecutionWidth() != kQsaSimdWidth ||
+      stage1_pipe->maxTotalThreadsPerThreadgroup() < kQsaSplitKThreads ||
+      reduce_pipe->maxTotalThreadsPerThreadgroup() < static_cast<size_t>(head_dim)) {
+    return nullptr;
+  }
+  if (has_gate) {
+    auto *stage1_gated_pipe = get_cached_paged_qsa_pipe(
+        dev, paged_qsa_splitk_kernel_name(head_dim, is_int8, /*has_gate=*/true));
+    if (!stage1_gated_pipe ||
+        stage1_gated_pipe->threadExecutionWidth() != kQsaSimdWidth ||
+        stage1_gated_pipe->maxTotalThreadsPerThreadgroup() < kQsaSplitKThreads) {
+      return nullptr;
+    }
+  }
+
+  auto prim = std::make_shared<Qwen4PagedQsaAttentionBatch>(
+      stream, scale, page_size, block_size, is_int8, head_dim, has_tree_mask,
+      max_active_tokens, has_gate, static_cast<uint32_t>(gate_mode));
+  std::vector<array> inputs{q,  kp,    vp,  std::move(ks), std::move(vs), bt,
+                            r2l, qends, sel, dense,         std::move(anc),
+                            std::move(anchors)};
+  if (has_gate) {
+    inputs.push_back(*reinterpret_cast<array *>(gate_buf));
+  }
+  Shape out_shape = has_gate
+                        ? Shape{1, total_rows, num_q_heads * head_dim}
+                        : q.shape();
+  array out(std::move(out_shape), q.dtype(), prim, std::move(inputs));
+  return reinterpret_cast<mlx_array *>(new array(std::move(out)));
+}
+
+// ============================================================================
+// Fused Paged QSA Indexer Score + 11-Bit Radix Top-K Select
+// ============================================================================
+
+struct PagedIndexerParams {
+  uint32_t total_rows;
+  uint32_t num_heads;
+  uint32_t head_dim;
+  uint32_t topk;
+  uint32_t max_blocks;
+  uint32_t max_pages_per_lane;
+  uint32_t index_rows_per_page;
+  uint32_t score_stride;
+  uint32_t row_offset;
+  float scale;
+  uint32_t num_pages;
+  uint32_t tg_threads;
+};
+static_assert(sizeof(PagedIndexerParams) == 48, "PagedIndexerParams ABI");
+
+class Qwen4PagedIndexerSelect final : public mlx::core::UnaryPrimitive {
+public:
+  Qwen4PagedIndexerSelect(mlx::core::Stream s, int topk, int max_blocks)
+      : UnaryPrimitive(s), topk_(topk), max_blocks_(max_blocks) {}
+
+  DEFINE_NAME(Qwen4PagedIndexerSelect)
+
+  bool is_equivalent(const mlx::core::Primitive &other) const override {
+    if (typeid(*this) != typeid(other)) return false;
+    const auto &o = static_cast<const Qwen4PagedIndexerSelect &>(other);
+    return topk_ == o.topk_ && max_blocks_ == o.max_blocks_;
+  }
+
+  std::vector<Shape> output_shapes(const std::vector<array> &inputs) override {
+    return {Shape{inputs[0].shape(0), topk_}};
+  }
+
+  void eval_cpu(const std::vector<array> &, array &) override {
+    throw std::runtime_error("Qwen4PagedIndexerSelect requires Metal");
+  }
+
+  void eval_gpu(const std::vector<array> &inputs, array &out) override {
+    auto &s = stream();
+    auto &d = mlx::core::metal::device(s.device);
+    auto &enc = mlx::core::metal::get_command_encoder(s);
+
+    // inputs: [iq_rot, plane, block_tables, row_to_lane, nb_per_row]
+    auto bound = mlx::core::metal_helpers::ensure_aligned_contiguous(inputs, s, enc);
+    out.set_data(mlx::core::allocator::malloc(out.nbytes()));
+
+    const uint32_t total_rows = static_cast<uint32_t>(bound[0].shape(0));
+    const uint32_t num_heads = static_cast<uint32_t>(bound[0].shape(1));
+    const uint32_t head_dim = static_cast<uint32_t>(bound[0].shape(2));
+    const uint32_t num_pages = static_cast<uint32_t>(bound[1].shape(0));
+    const uint32_t index_rows_per_page = static_cast<uint32_t>(bound[1].shape(1));
+    const uint32_t max_pages_per_lane = static_cast<uint32_t>(bound[2].shape(1));
+    const uint32_t topk = static_cast<uint32_t>(topk_);
+    const uint32_t max_blocks = static_cast<uint32_t>(std::max(0, max_blocks_));
+    const uint32_t score_stride = ((std::max<uint32_t>(max_blocks, 1u) + 31u) / 32u) * 32u;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+
+    auto *select_pipe = get_cached_qwen4_aot_pipe(
+        d, "paged_indexer", "qwen4_paged_indexer_select_radix11");
+    const uint32_t tg_threads = std::min<uint32_t>(
+        1024u, floor_pow2_u32(select_pipe->maxTotalThreadsPerThreadgroup()));
+
+    // Fast dense path: all rows have nb <= topk -> emit [0..nb-1, -1..] directly.
+    if (max_blocks <= topk) {
+      auto dummy_scores = make_temp_array({1}, mlx::core::float32, enc);
+      const PagedIndexerParams params{
+          total_rows, num_heads, head_dim, topk, max_blocks,
+          max_pages_per_lane, index_rows_per_page, 1u, 0u,
+          scale, num_pages, tg_threads};
+      enc.set_compute_pipeline_state(select_pipe);
+      enc.set_input_array(dummy_scores, 0);
+      enc.set_input_array(bound[4], 1);
+      enc.set_output_array(out, 2);
+      enc.set_bytes(params, 3);
+      enc.dispatch_threadgroups(MTL::Size(total_rows, 1u, 1u),
+                                MTL::Size(tg_threads, 1u, 1u));
+      return;
+    }
+
+    constexpr uint32_t kMaxTileRows = 64u;
+    const uint32_t scratch_rows = std::min(total_rows, kMaxTileRows);
+    auto scores = make_temp_array(
+        {static_cast<int>(scratch_rows), static_cast<int>(score_stride)},
+        mlx::core::float32, enc);
+
+    const bool nax_avail = qwen4_nax_enabled(d);
+    auto *score_nax_pipe = nax_avail
+        ? get_cached_qwen4_aot_pipe(d, "paged_indexer", "qwen4_paged_indexer_score_nax")
+        : nullptr;
+    auto *score_simd_pipe = get_cached_qwen4_aot_pipe(
+        d, "paged_indexer", "qwen4_paged_indexer_score_simd");
+    const uint32_t block_groups = (max_blocks + 31u) / 32u;
+
+    for (uint32_t r0 = 0u; r0 < total_rows; r0 += kMaxTileRows) {
+      const uint32_t tile_rows = std::min(kMaxTileRows, total_rows - r0);
+      const PagedIndexerParams params{
+          tile_rows, num_heads, head_dim, topk, max_blocks,
+          max_pages_per_lane, index_rows_per_page, score_stride, r0,
+          scale, num_pages, tg_threads};
+
+      const bool use_nax = (score_nax_pipe != nullptr) && (tile_rows >= 4u);
+      enc.set_compute_pipeline_state(use_nax ? score_nax_pipe : score_simd_pipe);
+      enc.set_input_array(bound[0], 0);
+      enc.set_input_array_with_budget(bound[1], 1, 0); // zero-charge paged plane
+      enc.set_input_array(bound[2], 2);
+      enc.set_input_array(bound[3], 3);
+      enc.set_input_array(bound[4], 4);
+      enc.set_output_array(scores, 5);
+      enc.set_bytes(params, 6);
+      const uint32_t grid_y = use_nax ? ((tile_rows + 7u) / 8u) : tile_rows;
+      enc.dispatch_threadgroups(MTL::Size(block_groups, grid_y, 1u),
+                                MTL::Size(256u, 1u, 1u));
+
+      enc.set_compute_pipeline_state(select_pipe);
+      enc.set_input_array(scores, 0);
+      enc.set_input_array(bound[4], 1);
+      enc.set_output_array(out, 2);
+      enc.set_bytes(params, 3);
+      enc.dispatch_threadgroups(MTL::Size(tile_rows, 1u, 1u),
+                                MTL::Size(tg_threads, 1u, 1u));
+    }
+  }
+
+private:
+  int topk_;
+  int max_blocks_;
+};
+
+// ============================================================================
+// Single-Dispatch Bit-Exact AOT Affine Q8_0 `hc_down` + `/4` SiLU Epilogue
+// ============================================================================
+
+struct Qwen4HcDownParams {
+  uint32_t M;
+  uint32_t N;
+  uint32_t K;
+  uint32_t splits;
+  float post_scale;
+  uint32_t _pad0;
+  uint32_t _pad1;
+  uint32_t _pad2;
+};
+static_assert(sizeof(Qwen4HcDownParams) == 32, "Qwen4HcDownParams ABI");
+
+class Qwen4HcDownAct final : public mlx::core::UnaryPrimitive {
+public:
+  Qwen4HcDownAct(mlx::core::Stream s, float post_scale)
+      : UnaryPrimitive(s), post_scale_(post_scale) {}
+
+  DEFINE_NAME(Qwen4HcDownAct)
+
+  bool is_equivalent(const mlx::core::Primitive &other) const override {
+    if (typeid(*this) != typeid(other)) return false;
+    return post_scale_ == static_cast<const Qwen4HcDownAct &>(other).post_scale_;
+  }
+
+  std::vector<Shape> output_shapes(const std::vector<array> &inputs) override {
+    return {Shape{1, inputs[0].shape(1), inputs[1].shape(0)}};
+  }
+
+  void eval_cpu(const std::vector<array> &, array &) override {
+    throw std::runtime_error("Qwen4HcDownAct requires Metal");
+  }
+
+  void eval_gpu(const std::vector<array> &inputs, array &out) override {
+    auto &s = stream();
+    auto &d = mlx::core::metal::device(s.device);
+    auto &enc = mlx::core::metal::get_command_encoder(s);
+
+    // inputs: [x, w, scales, biases, silu_table]
+    auto bound = mlx::core::metal_helpers::ensure_aligned_contiguous(inputs, s, enc);
+    out.set_data(mlx::core::allocator::malloc(out.nbytes()));
+
+    const uint32_t M = static_cast<uint32_t>(bound[0].shape(1));
+    const uint32_t K = static_cast<uint32_t>(bound[0].shape(2));
+    const uint32_t N = static_cast<uint32_t>(bound[1].shape(0));
+    const Qwen4HcDownParams params{M, N, K, 1u, post_scale_, 0u, 0u, 0u};
+
+    // Single AOT pipeline for all M = 1..=16: bit-exact ascending 256-block
+    // accumulation matching `mixer_act_decode.metal.inc` and zero new pipelines
+    // across R = 2..16.
+    auto *pipe = get_cached_qwen4_aot_pipe(
+        d, "decode_ops", "qwen4_hc_down_act_q8_splitk_simd");
+    enc.set_compute_pipeline_state(pipe);
+    enc.set_input_array(bound[0], 0);
+    enc.set_input_array_with_budget(bound[1], 1, 0);
+    enc.set_input_array_with_budget(bound[2], 2, 0);
+    enc.set_input_array_with_budget(bound[3], 3, 0);
+    enc.set_input_array(bound[4], 4);
+    enc.set_output_array(out, 5);
+    enc.set_bytes(params, 6);
+    const uint32_t tile_rows = std::min<uint32_t>(M, 4u);
+    enc.set_threadgroup_memory_length(
+        static_cast<size_t>(tile_rows) * 40u * 32u * sizeof(float), 0);
+    enc.dispatch_threadgroups(MTL::Size(N, (M + 3u) / 4u, 1u),
+                              MTL::Size(256u, 1u, 1u));
+  }
+
+private:
+  float post_scale_;
+};
+
+// ============================================================================
+// Single-Dispatch Fused `hc_down` (Row-Major or Tiled64 Q8_0) + `hc_inject`
+// (`2 * sigmoid(w / 4)`) & Standalone Prefill `hc_inject_scale` Helper
+// ============================================================================
+
+struct Qwen4HcDownInjectParams {
+  uint32_t M;
+  uint32_t N_down;
+  uint32_t N_inj;
+  uint32_t K;
+  float post_scale;
+  uint32_t has_biases;
+  uint32_t _pad0;
+  uint32_t _pad1;
+};
+static_assert(sizeof(Qwen4HcDownInjectParams) == 32,
+              "Qwen4HcDownInjectParams ABI");
+
+struct Qwen4HcInjectScaleParams {
+  uint32_t count;
+  float inv_hc;
+  float mul_scale;
+  uint32_t _pad0;
+};
+static_assert(sizeof(Qwen4HcInjectScaleParams) == 16,
+              "Qwen4HcInjectScaleParams ABI");
+
+class Qwen4HcDownInject final : public mlx::core::fast::Custom {
+public:
+  Qwen4HcDownInject(mlx::core::Stream s, bool is_tiled64, bool has_biases,
+                    bool has_inject, float post_scale, uint32_t n_down,
+                    uint32_t n_inj)
+      : Custom(s,
+               [](std::vector<array>) -> std::vector<array> {
+                 throw std::runtime_error("Qwen4HcDownInject has no fallback");
+               }),
+        is_tiled64_(is_tiled64),
+        has_biases_(has_biases),
+        has_inject_(has_inject),
+        post_scale_(post_scale),
+        n_down_(n_down),
+        n_inj_(n_inj) {}
+
+  DEFINE_NAME(Qwen4HcDownInject)
+
+  bool is_equivalent(const mlx::core::Primitive &other) const override {
+    if (typeid(*this) != typeid(other)) return false;
+    const auto &o = static_cast<const Qwen4HcDownInject &>(other);
+    return is_tiled64_ == o.is_tiled64_ && has_biases_ == o.has_biases_ &&
+           has_inject_ == o.has_inject_ && post_scale_ == o.post_scale_ &&
+           n_down_ == o.n_down_ && n_inj_ == o.n_inj_;
+  }
+
+  std::vector<Shape> output_shapes(const std::vector<array> &inputs) override {
+    Shape down_shape = inputs[0].shape();
+    down_shape.back() = static_cast<int>(n_down_);
+    if (has_inject_) {
+      Shape inj_shape = inputs[0].shape();
+      inj_shape.back() = static_cast<int>(n_inj_);
+      return {std::move(down_shape), std::move(inj_shape)};
+    }
+    return {std::move(down_shape)};
+  }
+
+  void eval_cpu(const std::vector<array> &, std::vector<array> &) override {
+    throw std::runtime_error("Qwen4HcDownInject requires Metal");
+  }
+
+  std::vector<array> vjp(const std::vector<array> &, const std::vector<array> &,
+                         const std::vector<int> &,
+                         const std::vector<array> &) override {
+    throw std::runtime_error("Qwen4HcDownInject is inference-only");
+  }
+
+  void eval_gpu(const std::vector<array> &inputs,
+                std::vector<array> &outputs) override {
+    auto &s = stream();
+    auto &d = mlx::core::metal::device(s.device);
+    auto &enc = mlx::core::metal::get_command_encoder(s);
+
+    auto bound = mlx::core::metal_helpers::ensure_aligned_contiguous(inputs, s, enc);
+    for (auto &o : outputs) {
+      o.set_data(mlx::core::allocator::malloc(o.nbytes()));
+    }
+
+    const uint32_t K = static_cast<uint32_t>(bound[0].shape(-1));
+    const uint32_t M = static_cast<uint32_t>(bound[0].size() / K);
+    const uint32_t dummy_u32 = 0u;
+    const Qwen4HcDownInjectParams params{
+        M, n_down_, has_inject_ ? n_inj_ : 0u, K, post_scale_,
+        has_biases_ ? 1u : 0u, 0u, 0u};
+
+    if (is_tiled64_) {
+      // inputs: [x, plane0, meta (, w_inject)]
+      auto *pipe = get_cached_qwen4_aot_pipe(
+          d, "decode_ops", "qwen4_hc_down_inject_tiled64");
+      enc.set_compute_pipeline_state(pipe);
+      enc.set_input_array(bound[0], 0);
+      enc.set_input_array_with_budget(bound[1], 1, 0);
+      enc.set_input_array_with_budget(bound[2], 2, 0);
+      if (has_inject_) {
+        enc.set_input_array_with_budget(bound[3], 3, 0);
+      } else {
+        enc.set_bytes(dummy_u32, 3);
+      }
+      enc.set_output_array(outputs[0], 4);
+      if (has_inject_) {
+        enc.set_output_array(outputs[1], 5);
+      } else {
+        enc.set_bytes(dummy_u32, 5);
+      }
+      enc.set_bytes(params, 6);
+      const uint32_t grid_x = (n_down_ / 8u) + (has_inject_ ? n_inj_ : 0u);
+      enc.dispatch_threadgroups(MTL::Size(grid_x, (M + 3u) / 4u, 1u),
+                                MTL::Size(256u, 1u, 1u));
+      return;
+    }
+
+    // Row-major inputs: [x, w_down, scales_down (, biases_down) (, w_inject)]
+    auto *pipe = get_cached_qwen4_aot_pipe(
+        d, "decode_ops", "qwen4_hc_down_inject_rowmajor");
+    enc.set_compute_pipeline_state(pipe);
+    enc.set_input_array(bound[0], 0);
+    enc.set_input_array_with_budget(bound[1], 1, 0);
+    enc.set_input_array_with_budget(bound[2], 2, 0);
+    size_t next_idx = 3;
+    if (has_biases_) {
+      enc.set_input_array_with_budget(bound[next_idx++], 3, 0);
+    } else {
+      enc.set_bytes(dummy_u32, 3);
+    }
+    if (has_inject_) {
+      enc.set_input_array_with_budget(bound[next_idx++], 4, 0);
+    } else {
+      enc.set_bytes(dummy_u32, 4);
+    }
+    enc.set_output_array(outputs[0], 5);
+    if (has_inject_) {
+      enc.set_output_array(outputs[1], 6);
+    } else {
+      enc.set_bytes(dummy_u32, 6);
+    }
+    enc.set_bytes(params, 7);
+    const uint32_t tile_rows = std::min<uint32_t>(M, 4u);
+    enc.set_threadgroup_memory_length(
+        static_cast<size_t>(tile_rows) * 40u * 32u * sizeof(float), 0);
+    const uint32_t grid_x = n_down_ + (has_inject_ ? n_inj_ : 0u);
+    enc.dispatch_threadgroups(MTL::Size(grid_x, (M + 3u) / 4u, 1u),
+                              MTL::Size(256u, 1u, 1u));
+  }
+
+private:
+  bool is_tiled64_;
+  bool has_biases_;
+  bool has_inject_;
+  float post_scale_;
+  uint32_t n_down_;
+  uint32_t n_inj_;
+};
+
+class Qwen4HcInjectScaleBf16 final : public mlx::core::UnaryPrimitive {
+public:
+  Qwen4HcInjectScaleBf16(mlx::core::Stream s, float inv_hc, float mul_scale)
+      : UnaryPrimitive(s), inv_hc_(inv_hc), mul_scale_(mul_scale) {}
+
+  DEFINE_NAME(Qwen4HcInjectScaleBf16)
+
+  bool is_equivalent(const mlx::core::Primitive &other) const override {
+    if (typeid(*this) != typeid(other)) return false;
+    const auto &o = static_cast<const Qwen4HcInjectScaleBf16 &>(other);
+    return inv_hc_ == o.inv_hc_ && mul_scale_ == o.mul_scale_;
+  }
+
+  std::vector<Shape> output_shapes(const std::vector<array> &inputs) override {
+    return {inputs[0].shape()};
+  }
+
+  void eval_cpu(const std::vector<array> &, array &) override {
+    throw std::runtime_error("Qwen4HcInjectScaleBf16 requires Metal");
+  }
+
+  void eval_gpu(const std::vector<array> &inputs, array &out) override {
+    auto &s = stream();
+    auto &d = mlx::core::metal::device(s.device);
+    auto &enc = mlx::core::metal::get_command_encoder(s);
+    auto x = mlx::core::metal_helpers::ensure_aligned_contiguous(inputs[0], s, enc);
+    out.set_data(mlx::core::allocator::malloc(out.nbytes()));
+    const uint32_t count = static_cast<uint32_t>(x.size());
+    const Qwen4HcInjectScaleParams params{count, inv_hc_, mul_scale_, 0u};
+    auto *pipe = get_cached_qwen4_aot_pipe(
+        d, "decode_ops", "qwen4_hc_inject_scale_bf16");
+    enc.set_compute_pipeline_state(pipe);
+    enc.set_input_array(x, 0);
+    enc.set_output_array(out, 1);
+    enc.set_bytes(params, 2);
+    enc.dispatch_threadgroups(MTL::Size((count + 255u) / 256u, 1u, 1u),
+                              MTL::Size(256u, 1u, 1u));
+  }
+
+private:
+  float inv_hc_;
+  float mul_scale_;
+};
+
+// ============================================================================
+// Small Dense BF16 GEMM (`X @ W^T`) & Paired GDN Alpha+Beta FP32 Proj
+// ============================================================================
+
+struct Qwen4SmallDenseParams {
+  uint32_t M;
+  uint32_t N;
+  uint32_t K;
+  uint32_t N_b;
+};
+static_assert(sizeof(Qwen4SmallDenseParams) == 16, "Qwen4SmallDenseParams ABI");
+
+class Qwen4SmallDenseBf16 final : public mlx::core::UnaryPrimitive {
+public:
+  Qwen4SmallDenseBf16(mlx::core::Stream s, Shape out_shape, bool out_f32)
+      : UnaryPrimitive(s), out_shape_(std::move(out_shape)), out_f32_(out_f32) {}
+
+  DEFINE_NAME(Qwen4SmallDenseBf16)
+
+  bool is_equivalent(const mlx::core::Primitive &other) const override {
+    if (typeid(*this) != typeid(other)) return false;
+    const auto &o = static_cast<const Qwen4SmallDenseBf16 &>(other);
+    return out_f32_ == o.out_f32_ && out_shape_ == o.out_shape_;
+  }
+
+  std::vector<Shape> output_shapes(const std::vector<array> &) override {
+    return {out_shape_};
+  }
+
+  void eval_cpu(const std::vector<array> &, array &) override {
+    throw std::runtime_error("Qwen4SmallDenseBf16 requires Metal");
+  }
+
+  void eval_gpu(const std::vector<array> &inputs, array &out) override {
+    auto &s = stream();
+    auto &d = mlx::core::metal::device(s.device);
+    auto &enc = mlx::core::metal::get_command_encoder(s);
+    auto bound = mlx::core::metal_helpers::ensure_aligned_contiguous(inputs, s, enc);
+    out.set_data(mlx::core::allocator::malloc(out.nbytes()));
+
+    const uint32_t K = static_cast<uint32_t>(bound[1].shape(1));
+    const uint32_t N = static_cast<uint32_t>(bound[1].shape(0));
+    const uint32_t M = static_cast<uint32_t>(bound[0].size() / K);
+    const Qwen4SmallDenseParams params{M, N, K, 0u};
+
+    auto *pipe = get_cached_qwen4_aot_pipe(
+        d, "decode_ops",
+        out_f32_ ? "qwen4_small_dense_bf16_out_f32"
+                 : "qwen4_small_dense_bf16_out_bf16");
+    enc.set_compute_pipeline_state(pipe);
+    enc.set_input_array(bound[0], 0);
+    enc.set_input_array(bound[1], 1);
+    enc.set_output_array(out, 2);
+    enc.set_bytes(params, 3);
+    const uint32_t tgs_x = (N <= 128u) ? N : ((N + 3u) / 4u);
+    enc.dispatch_threadgroups(MTL::Size(tgs_x, (M + 7u) / 8u, 1u),
+                              MTL::Size(128u, 1u, 1u));
+  }
+
+private:
+  Shape out_shape_;
+  bool out_f32_;
+};
+
+class Qwen4GdnAbProjF32 final : public mlx::core::fast::Custom {
+public:
+  Qwen4GdnAbProjF32(mlx::core::Stream s, Shape out_a_shape, Shape out_b_shape)
+      : Custom(s,
+               [](std::vector<array>) -> std::vector<array> {
+                 throw std::runtime_error("Qwen4GdnAbProjF32 has no fallback");
+               }),
+        out_a_shape_(std::move(out_a_shape)),
+        out_b_shape_(std::move(out_b_shape)) {}
+
+  DEFINE_NAME(Qwen4GdnAbProjF32)
+
+  bool is_equivalent(const mlx::core::Primitive &other) const override {
+    if (typeid(*this) != typeid(other)) return false;
+    const auto &o = static_cast<const Qwen4GdnAbProjF32 &>(other);
+    return out_a_shape_ == o.out_a_shape_ && out_b_shape_ == o.out_b_shape_;
+  }
+
+  std::vector<Shape> output_shapes(const std::vector<array> &) override {
+    return {out_a_shape_, out_b_shape_};
+  }
+
+  void eval_cpu(const std::vector<array> &, std::vector<array> &) override {
+    throw std::runtime_error("Qwen4GdnAbProjF32 requires Metal");
+  }
+
+  std::vector<array> vjp(const std::vector<array> &, const std::vector<array> &,
+                         const std::vector<int> &,
+                         const std::vector<array> &) override {
+    throw std::runtime_error("Qwen4GdnAbProjF32 is inference-only");
+  }
+
+  void eval_gpu(const std::vector<array> &inputs,
+                std::vector<array> &outputs) override {
+    auto &s = stream();
+    auto &d = mlx::core::metal::device(s.device);
+    auto &enc = mlx::core::metal::get_command_encoder(s);
+    auto bound = mlx::core::metal_helpers::ensure_aligned_contiguous(inputs, s, enc);
+    for (auto &o : outputs) {
+      o.set_data(mlx::core::allocator::malloc(o.nbytes()));
+    }
+
+    const uint32_t K = static_cast<uint32_t>(bound[1].shape(1));
+    const uint32_t N_a = static_cast<uint32_t>(bound[1].shape(0));
+    const uint32_t N_b = static_cast<uint32_t>(bound[2].shape(0));
+    const uint32_t M = static_cast<uint32_t>(bound[0].size() / K);
+    const Qwen4SmallDenseParams params{M, N_a, K, N_b};
+
+    auto *pipe = get_cached_qwen4_aot_pipe(d, "decode_ops", "qwen4_gdn_ab_proj_f32");
+    enc.set_compute_pipeline_state(pipe);
+    enc.set_input_array(bound[0], 0);
+    enc.set_input_array(bound[1], 1);
+    enc.set_input_array(bound[2], 2);
+    enc.set_output_array(outputs[0], 3);
+    enc.set_output_array(outputs[1], 4);
+    enc.set_bytes(params, 5);
+    const uint32_t tgs_x = (N_a + N_b <= 128u)
+                               ? (N_a + N_b)
+                               : ((N_a + 3u) / 4u + (N_b + 3u) / 4u);
+    enc.dispatch_threadgroups(MTL::Size(tgs_x, (M + 7u) / 8u, 1u),
+                              MTL::Size(128u, 1u, 1u));
+  }
+
+private:
+  Shape out_a_shape_;
+  Shape out_b_shape_;
+};
+
+// ============================================================================
+// Fused MoE Router Projection + Shared Gate + Top-K E=512 Selection
+// ============================================================================
+
+struct Qwen4FusedRouterParams {
+  uint32_t M;
+  uint32_t K;
+  uint32_t E;
+  uint32_t top_k;
+};
+static_assert(sizeof(Qwen4FusedRouterParams) == 16, "Qwen4FusedRouterParams ABI");
+
+class Qwen4FusedRouter final : public mlx::core::fast::Custom {
+public:
+  Qwen4FusedRouter(mlx::core::Stream s, int top_k, bool has_batch_dim)
+      : Custom(s,
+               [](std::vector<array>) -> std::vector<array> {
+                 throw std::runtime_error("Qwen4FusedRouter has no fallback");
+               }),
+        top_k_(top_k), has_batch_dim_(has_batch_dim) {}
+
+  DEFINE_NAME(Qwen4FusedRouter)
+
+  bool is_equivalent(const mlx::core::Primitive &other) const override {
+    if (typeid(*this) != typeid(other)) return false;
+    const auto &o = static_cast<const Qwen4FusedRouter &>(other);
+    return top_k_ == o.top_k_ && has_batch_dim_ == o.has_batch_dim_;
+  }
+
+  std::vector<Shape> output_shapes(const std::vector<array> &inputs) override {
+    const int M = has_batch_dim_ ? inputs[0].shape(1) : inputs[0].shape(0);
+    if (has_batch_dim_) {
+      return {Shape{1, M, top_k_}, Shape{1, M, top_k_}, Shape{1, M, 1}};
+    }
+    return {Shape{M, top_k_}, Shape{M, top_k_}, Shape{M, 1}};
+  }
+
+  void eval_cpu(const std::vector<array> &, std::vector<array> &) override {
+    throw std::runtime_error("Qwen4FusedRouter requires Metal");
+  }
+
+  std::vector<array> vjp(const std::vector<array> &, const std::vector<array> &,
+                         const std::vector<int> &,
+                         const std::vector<array> &) override {
+    throw std::runtime_error("Qwen4FusedRouter is inference-only");
+  }
+
+  void eval_gpu(const std::vector<array> &inputs,
+                std::vector<array> &outputs) override {
+    auto &s = stream();
+    auto &d = mlx::core::metal::device(s.device);
+    auto &enc = mlx::core::metal::get_command_encoder(s);
+    // inputs: [x, gate_w, shared_w]
+    auto bound = mlx::core::metal_helpers::ensure_aligned_contiguous(inputs, s, enc);
+    for (auto &o : outputs) {
+      o.set_data(mlx::core::allocator::malloc(o.nbytes()));
+    }
+
+    const uint32_t E = static_cast<uint32_t>(bound[1].shape(0));
+    const uint32_t K = static_cast<uint32_t>(bound[1].shape(1));
+    const uint32_t M = static_cast<uint32_t>(bound[0].size() / K);
+    const Qwen4FusedRouterParams params{M, K, E, static_cast<uint32_t>(top_k_)};
+
+    auto logits = make_temp_array(
+        {static_cast<int>(M), static_cast<int>(E)}, mlx::core::float32, enc);
+
+    auto *proj_pipe =
+        get_cached_qwen4_aot_pipe(d, "decode_ops", "qwen4_moe_router_proj_f32");
+    enc.set_compute_pipeline_state(proj_pipe);
+    enc.set_input_array(bound[0], 0);
+    enc.set_input_array(bound[1], 1);
+    enc.set_input_array(bound[2], 2);
+    enc.set_output_array(logits, 3);
+    enc.set_output_array(outputs[2], 4);
+    enc.set_bytes(params, 5);
+    enc.dispatch_threadgroups(MTL::Size((E + 1u + 3u) / 4u, (M + 7u) / 8u, 1u),
+                              MTL::Size(128u, 1u, 1u));
+
+    auto *sel_pipe =
+        get_cached_qwen4_aot_pipe(d, "decode_ops", "qwen4_moe_route_select_e512");
+    enc.set_compute_pipeline_state(sel_pipe);
+    enc.set_input_array(logits, 0);
+    enc.set_output_array(outputs[0], 1);
+    enc.set_output_array(outputs[1], 2);
+    enc.set_bytes(params, 3);
+    enc.dispatch_threadgroups(MTL::Size(M, 1u, 1u), MTL::Size(128u, 1u, 1u));
+  }
+
+private:
+  int top_k_;
+  bool has_batch_dim_;
+};
+
+// ============================================================================
+// 4-Stream Mean (`qwen4_stream_mean_bf16`)
+// ============================================================================
+
+struct Qwen4StreamMeanParams {
+  uint32_t M;
+  uint32_t hidden;
+  uint32_t hc;
+  uint32_t _pad0;
+};
+static_assert(sizeof(Qwen4StreamMeanParams) == 16, "Qwen4StreamMeanParams ABI");
+
+class Qwen4StreamMeanBf16 final : public mlx::core::UnaryPrimitive {
+public:
+  Qwen4StreamMeanBf16(mlx::core::Stream s, Shape out_shape, uint32_t rows,
+                      uint32_t hidden)
+      : UnaryPrimitive(s), out_shape_(std::move(out_shape)), rows_(rows),
+        hidden_(hidden) {}
+
+  DEFINE_NAME(Qwen4StreamMeanBf16)
+
+  bool is_equivalent(const mlx::core::Primitive &other) const override {
+    if (typeid(*this) != typeid(other)) return false;
+    const auto &o = static_cast<const Qwen4StreamMeanBf16 &>(other);
+    return rows_ == o.rows_ && hidden_ == o.hidden_ && out_shape_ == o.out_shape_;
+  }
+
+  std::vector<Shape> output_shapes(const std::vector<array> &) override {
+    return {out_shape_};
+  }
+
+  void eval_cpu(const std::vector<array> &, array &) override {
+    throw std::runtime_error("Qwen4StreamMeanBf16 requires Metal");
+  }
+
+  void eval_gpu(const std::vector<array> &inputs, array &out) override {
+    auto &s = stream();
+    auto &d = mlx::core::metal::device(s.device);
+    auto &enc = mlx::core::metal::get_command_encoder(s);
+    auto x = mlx::core::metal_helpers::ensure_aligned_contiguous(inputs[0], s, enc);
+    out.set_data(mlx::core::allocator::malloc(out.nbytes()));
+
+    const Qwen4StreamMeanParams params{rows_, hidden_, 4u, 0u};
+    auto *pipe =
+        get_cached_qwen4_aot_pipe(d, "decode_ops", "qwen4_stream_mean_bf16");
+    enc.set_compute_pipeline_state(pipe);
+    enc.set_input_array(x, 0);
+    enc.set_output_array(out, 1);
+    enc.set_bytes(params, 2);
+    const uint32_t chunks = hidden_ >> 3u;
+    enc.dispatch_threadgroups(MTL::Size((chunks + 255u) / 256u, rows_, 1u),
+                              MTL::Size(256u, 1u, 1u));
+  }
+
+private:
+  Shape out_shape_;
+  uint32_t rows_;
+  uint32_t hidden_;
+};
+
+// ============================================================================
+// Fused Symmetric Q8_0 `lm_head` + 2-Stage GPU Argmax
+// ============================================================================
+
+struct Qwen4LmHeadParams {
+  uint32_t rows;
+  uint32_t out_dim;
+  uint32_t in_dim;
+  uint32_t num_splits;
+  uint32_t flags;
+  uint32_t stage2_threads;
+  uint32_t _pad0;
+  uint32_t _pad1;
+};
+static_assert(sizeof(Qwen4LmHeadParams) == 32, "Qwen4LmHeadParams ABI");
+
+class Qwen4LmHeadQ8Argmax final : public mlx::core::UnaryPrimitive {
+public:
+  Qwen4LmHeadQ8Argmax(mlx::core::Stream s, uint32_t rows, bool round_bf16)
+      : UnaryPrimitive(s), rows_(rows), round_bf16_(round_bf16) {}
+
+  DEFINE_NAME(Qwen4LmHeadQ8Argmax)
+
+  bool is_equivalent(const mlx::core::Primitive &other) const override {
+    if (typeid(*this) != typeid(other)) return false;
+    const auto &o = static_cast<const Qwen4LmHeadQ8Argmax &>(other);
+    return rows_ == o.rows_ && round_bf16_ == o.round_bf16_;
+  }
+
+  std::vector<Shape> output_shapes(const std::vector<array> &) override {
+    return {Shape{static_cast<int>(rows_)}};
+  }
+
+  void eval_cpu(const std::vector<array> &, array &) override {
+    throw std::runtime_error("Qwen4LmHeadQ8Argmax requires Metal");
+  }
+
+  void eval_gpu(const std::vector<array> &inputs, array &out) override {
+    auto &s = stream();
+    auto &d = mlx::core::metal::device(s.device);
+    auto &enc = mlx::core::metal::get_command_encoder(s);
+    // inputs: [x, w_u32, scales_f16]
+    auto bound = mlx::core::metal_helpers::ensure_aligned_contiguous(inputs, s, enc);
+    out.set_data(mlx::core::allocator::malloc(out.nbytes()));
+
+    const uint32_t V = static_cast<uint32_t>(bound[1].shape(0));
+    const uint32_t K = static_cast<uint32_t>(bound[1].shape(1)) * 4u;
+    const uint32_t M = rows_;
+    const bool use_nax = qwen4_nax_enabled(d) && M > 4u;
+    const uint32_t tile_n = use_nax ? 64u : 32u;
+    const uint32_t num_splits = (V + tile_n - 1u) / tile_n;
+
+    auto *stage1_pipe = get_cached_qwen4_aot_pipe(
+        d, "lm_head",
+        use_nax ? "qwen4_lm_head_q8_argmax_stage1_nax"
+                : "qwen4_lm_head_q8_argmax_stage1_simd");
+    auto *stage2_pipe = get_cached_qwen4_aot_pipe(
+        d, "lm_head", "qwen4_lm_head_argmax_stage2");
+    const uint32_t stage2_threads = std::min<uint32_t>(
+        1024u, floor_pow2_u32(stage2_pipe->maxTotalThreadsPerThreadgroup()));
+
+    const Qwen4LmHeadParams params{
+        M, V, K, num_splits, round_bf16_ ? 1u : 0u, stage2_threads, 0u, 0u};
+
+    auto partial_vals = make_temp_array(
+        {static_cast<int>(M), static_cast<int>(num_splits)},
+        mlx::core::float32, enc);
+    auto partial_idxs = make_temp_array(
+        {static_cast<int>(M), static_cast<int>(num_splits)},
+        mlx::core::int32, enc);
+
+    enc.set_compute_pipeline_state(stage1_pipe);
+    enc.set_input_array(bound[0], 0);
+    // Normalize large lm_head weight budget by /32 so it never forces a CB split.
+    enc.set_input_array_with_budget(
+        bound[1], 1, std::max<size_t>(1, bound[1].data_size() / 32u));
+    enc.set_input_array_with_budget(
+        bound[2], 2, std::max<size_t>(1, bound[2].data_size() / 32u));
+    enc.set_output_array(partial_vals, 3);
+    enc.set_output_array(partial_idxs, 4);
+    enc.set_bytes(params, 5);
+    enc.dispatch_threadgroups(MTL::Size(num_splits, 1u, 1u),
+                              MTL::Size(128u, 1u, 1u));
+
+    enc.set_compute_pipeline_state(stage2_pipe);
+    enc.set_input_array(partial_vals, 0);
+    enc.set_input_array(partial_idxs, 1);
+    enc.set_output_array(out, 2);
+    enc.set_bytes(params, 3);
+    enc.dispatch_threadgroups(MTL::Size(M, 1u, 1u),
+                              MTL::Size(stage2_threads, 1u, 1u));
+  }
+
+private:
+  uint32_t rows_;
+  bool round_bf16_;
 };
 #endif
 
 } // namespace
+
+namespace mlx_node_internal {
+
+std::optional<mlx::core::array> qwen4_hc_down_act_aot(
+    const mlx::core::array &x, const mlx::core::array &w,
+    const mlx::core::array &scales, const mlx::core::array &biases) {
+#ifdef MLX_NODE_METAL_ENABLED
+  if (!mlx::core::metal::is_available() ||
+      !(mlx::core::default_device() == mlx::core::Device::gpu)) {
+    return std::nullopt;
+  }
+  if (x.ndim() != 3 || x.shape(0) != 1 || x.shape(1) < 1 || x.shape(1) > 16 ||
+      x.shape(2) <= 0 || (x.shape(2) % 256) != 0 ||
+      x.dtype() != mlx::core::bfloat16) {
+    return std::nullopt;
+  }
+  const int K = x.shape(2);
+  const int N = w.shape(0);
+  if (w.ndim() != 2 || N <= 0 || w.shape(1) != K / 4 ||
+      w.dtype() != mlx::core::uint32 || scales.shape() != Shape{N, K / 32} ||
+      scales.dtype() != mlx::core::float16 ||
+      biases.shape() != Shape{N, K / 32} ||
+      biases.dtype() != mlx::core::float16) {
+    return std::nullopt;
+  }
+  auto stream = mlx::core::default_stream(mlx::core::Device::gpu);
+  auto prim = std::make_shared<Qwen4HcDownAct>(stream, 0.25f);
+  return array(Shape{1, x.shape(1), N}, mlx::core::bfloat16, prim,
+               {x, w, scales, biases, mlx::core::metal::native_bf16_silu_table()});
+#else
+  (void)x;
+  (void)w;
+  (void)scales;
+  (void)biases;
+  return std::nullopt;
+#endif
+}
+
+} // namespace mlx_node_internal
 
 extern "C" mlx_array *mlx_qwen4_paged_qsa_attention_batch(
     mlx_array *queries, mlx_array *k_pool, mlx_array *v_pool,
@@ -1316,98 +2561,10 @@ extern "C" mlx_array *mlx_qwen4_paged_qsa_attention_batch(
     mlx_array *dense_mode, float scale, int page_size, int block_size) {
 #ifdef MLX_NODE_METAL_ENABLED
   try {
-    if (!mlx::core::metal::is_available() ||
-        !(mlx::core::default_device() == mlx::core::Device::gpu)) {
-      return nullptr;
-    }
-    if (!queries || !k_pool || !v_pool || !k_scales || !v_scales ||
-        !block_tables || !row_to_lane || !query_ends || !selected_blocks ||
-        !dense_mode || !std::isfinite(scale) || page_size <= 0 ||
-        block_size <= 0) {
-      return nullptr;
-    }
-    const auto &q = *reinterpret_cast<array *>(queries);
-    const auto &kp = *reinterpret_cast<array *>(k_pool);
-    const auto &vp = *reinterpret_cast<array *>(v_pool);
-    const auto &ks_in = *reinterpret_cast<array *>(k_scales);
-    const auto &vs_in = *reinterpret_cast<array *>(v_scales);
-    const auto &bt = *reinterpret_cast<array *>(block_tables);
-    const auto &r2l = *reinterpret_cast<array *>(row_to_lane);
-    const auto &qends = *reinterpret_cast<array *>(query_ends);
-    const auto &sel = *reinterpret_cast<array *>(selected_blocks);
-    const auto &dense = *reinterpret_cast<array *>(dense_mode);
-
-    if (q.ndim() != 4 || q.shape(0) != 1 || q.dtype() != mlx::core::bfloat16) {
-      return nullptr;
-    }
-    const int num_q_heads = q.shape(1);
-    const int total_rows = q.shape(2);
-    const int head_dim = q.shape(3);
-    if (total_rows < 1 || (head_dim != 128 && head_dim != 256)) {
-      return nullptr;
-    }
-    if (kp.ndim() != 4 || kp.shape() != vp.shape() ||
-        kp.dtype() != vp.dtype()) {
-      return nullptr;
-    }
-    const int num_kv_heads = kp.shape(1);
-    if (num_kv_heads <= 0 || num_q_heads % num_kv_heads != 0 ||
-        !token_major_page(kp, vp, num_kv_heads, head_dim, page_size)) {
-      return nullptr;
-    }
-    const bool is_int8 = (kp.dtype() == mlx::core::int8);
-    if (!is_int8 && kp.dtype() != mlx::core::bfloat16) {
-      return nullptr;
-    }
-    array ks = ks_in;
-    array vs = vs_in;
-    if (is_int8) {
-      if (!int8_page_scales_valid(kp, ks, vs, head_dim)) {
-        return nullptr;
-      }
-    } else {
-      if (ks.size() == 0 || ks.dtype() != mlx::core::float32) {
-        ks = array({1.0f}, mlx::core::float32);
-      }
-      if (vs.size() == 0 || vs.dtype() != mlx::core::float32) {
-        vs = array({1.0f}, mlx::core::float32);
-      }
-    }
-    if (bt.ndim() != 2 || bt.dtype() != mlx::core::int32 || bt.shape(0) < 1 ||
-        bt.shape(1) < 1 || r2l.shape() != Shape{total_rows} ||
-        r2l.dtype() != mlx::core::int32 ||
-        qends.shape() != Shape{total_rows} ||
-        qends.dtype() != mlx::core::int32 || sel.ndim() != 2 ||
-        sel.shape(0) != total_rows || sel.shape(1) < 1 ||
-        sel.dtype() != mlx::core::int32 ||
-        dense.shape() != Shape{total_rows} ||
-        dense.dtype() != mlx::core::int32) {
-      return nullptr;
-    }
-
-    auto stream = mlx::core::default_stream(mlx::core::Device::gpu);
-    auto &dev = mlx::core::metal::device(stream.device);
-    const int gqa = num_q_heads / num_kv_heads;
-    int chosen_heads = 0;
-    for (int h = std::min(2, gqa); h >= 1; --h) {
-      auto *pipe = get_cached_paged_qsa_pipe(
-          dev, paged_qsa_kernel_name(head_dim, is_int8, h));
-      if (pipe && pipe->threadExecutionWidth() == kQsaSimdWidth &&
-          pipe->maxTotalThreadsPerThreadgroup() >= kQsaThreads) {
-        chosen_heads = h;
-        break;
-      }
-    }
-    if (chosen_heads == 0) {
-      return nullptr;
-    }
-
-    auto prim = std::make_shared<Qwen4PagedQsaAttentionBatch>(
-        stream, scale, page_size, block_size, chosen_heads, is_int8, head_dim);
-    std::vector<array> inputs{q,  kp,  vp,    std::move(ks), std::move(vs),
-                              bt, r2l, qends, sel,           dense};
-    array out(q.shape(), q.dtype(), prim, std::move(inputs));
-    return reinterpret_cast<mlx_array *>(new array(std::move(out)));
+    return paged_qsa_attention_batch_impl(
+        queries, k_pool, v_pool, k_scales, v_scales, block_tables, row_to_lane,
+        query_ends, selected_blocks, dense_mode, nullptr, nullptr, scale,
+        page_size, block_size, 0);
   } catch (const std::exception &e) {
     std::cerr << "Qwen4 batched paged QSA attention: " << e.what() << std::endl;
     return nullptr;
@@ -1426,6 +2583,651 @@ extern "C" mlx_array *mlx_qwen4_paged_qsa_attention_batch(
   (void)scale;
   (void)page_size;
   (void)block_size;
+  return nullptr;
+#endif
+}
+
+extern "C" mlx_array *mlx_qwen4_paged_qsa_attention_tree_batch(
+    mlx_array *queries, mlx_array *k_pool, mlx_array *v_pool,
+    mlx_array *k_scales, mlx_array *v_scales, mlx_array *block_tables,
+    mlx_array *row_to_lane, mlx_array *query_ends, mlx_array *selected_blocks,
+    mlx_array *dense_mode, mlx_array *tree_ancestors, mlx_array *tree_anchors,
+    float scale, int page_size, int block_size, int max_active_tokens) {
+#ifdef MLX_NODE_METAL_ENABLED
+  try {
+    return paged_qsa_attention_batch_impl(
+        queries, k_pool, v_pool, k_scales, v_scales, block_tables, row_to_lane,
+        query_ends, selected_blocks, dense_mode, tree_ancestors, tree_anchors,
+        scale, page_size, block_size, max_active_tokens);
+  } catch (const std::exception &e) {
+    std::cerr << "Qwen4 batched paged QSA tree attention: " << e.what()
+              << std::endl;
+    return nullptr;
+  }
+#else
+  (void)queries;
+  (void)k_pool;
+  (void)v_pool;
+  (void)k_scales;
+  (void)v_scales;
+  (void)block_tables;
+  (void)row_to_lane;
+  (void)query_ends;
+  (void)selected_blocks;
+  (void)dense_mode;
+  (void)tree_ancestors;
+  (void)tree_anchors;
+  (void)scale;
+  (void)page_size;
+  (void)block_size;
+  (void)max_active_tokens;
+  return nullptr;
+#endif
+}
+
+extern "C" mlx_array *mlx_qwen4_paged_qsa_attention_gated_batch(
+    mlx_array *queries, mlx_array *k_pool, mlx_array *v_pool,
+    mlx_array *k_scales, mlx_array *v_scales, mlx_array *block_tables,
+    mlx_array *row_to_lane, mlx_array *query_ends, mlx_array *selected_blocks,
+    mlx_array *dense_mode, float scale, int page_size, int block_size,
+    mlx_array *gate_buf, int32_t gate_mode) {
+#ifdef MLX_NODE_METAL_ENABLED
+  try {
+    if (!gate_buf) {
+      return nullptr;
+    }
+    return paged_qsa_attention_batch_impl(
+        queries, k_pool, v_pool, k_scales, v_scales, block_tables, row_to_lane,
+        query_ends, selected_blocks, dense_mode, nullptr, nullptr, scale,
+        page_size, block_size, 0, gate_buf, gate_mode);
+  } catch (const std::exception &e) {
+    std::cerr << "Qwen4 batched paged QSA gated attention: " << e.what()
+              << std::endl;
+    return nullptr;
+  }
+#else
+  (void)queries;
+  (void)k_pool;
+  (void)v_pool;
+  (void)k_scales;
+  (void)v_scales;
+  (void)block_tables;
+  (void)row_to_lane;
+  (void)query_ends;
+  (void)selected_blocks;
+  (void)dense_mode;
+  (void)scale;
+  (void)page_size;
+  (void)block_size;
+  (void)gate_buf;
+  (void)gate_mode;
+  return nullptr;
+#endif
+}
+
+extern "C" mlx_array *mlx_qwen4_paged_qsa_attention_tree_gated_batch(
+    mlx_array *queries, mlx_array *k_pool, mlx_array *v_pool,
+    mlx_array *k_scales, mlx_array *v_scales, mlx_array *block_tables,
+    mlx_array *row_to_lane, mlx_array *query_ends, mlx_array *selected_blocks,
+    mlx_array *dense_mode, mlx_array *tree_ancestors, mlx_array *tree_anchors,
+    float scale, int page_size, int block_size, int max_active_tokens,
+    mlx_array *gate_buf, int32_t gate_mode) {
+#ifdef MLX_NODE_METAL_ENABLED
+  try {
+    if (!gate_buf) {
+      return nullptr;
+    }
+    return paged_qsa_attention_batch_impl(
+        queries, k_pool, v_pool, k_scales, v_scales, block_tables, row_to_lane,
+        query_ends, selected_blocks, dense_mode, tree_ancestors, tree_anchors,
+        scale, page_size, block_size, max_active_tokens, gate_buf, gate_mode);
+  } catch (const std::exception &e) {
+    std::cerr << "Qwen4 batched paged QSA tree gated attention: " << e.what()
+              << std::endl;
+    return nullptr;
+  }
+#else
+  (void)queries;
+  (void)k_pool;
+  (void)v_pool;
+  (void)k_scales;
+  (void)v_scales;
+  (void)block_tables;
+  (void)row_to_lane;
+  (void)query_ends;
+  (void)selected_blocks;
+  (void)dense_mode;
+  (void)tree_ancestors;
+  (void)tree_anchors;
+  (void)scale;
+  (void)page_size;
+  (void)block_size;
+  (void)max_active_tokens;
+  (void)gate_buf;
+  (void)gate_mode;
+  return nullptr;
+#endif
+}
+
+extern "C" mlx_array *mlx_qwen4_paged_indexer_select(
+    mlx_array *iq_rot, mlx_array *plane, mlx_array *block_tables,
+    mlx_array *row_to_lane, mlx_array *nb_per_row, int topk, int max_blocks) {
+#ifdef MLX_NODE_METAL_ENABLED
+  try {
+    if (!mlx::core::metal::is_available() ||
+        !(mlx::core::default_device() == mlx::core::Device::gpu)) {
+      return nullptr;
+    }
+    if (!iq_rot || !plane || !block_tables || !row_to_lane || !nb_per_row ||
+        topk <= 0 || max_blocks < 0) {
+      return nullptr;
+    }
+    const auto &iq_in = *reinterpret_cast<array *>(iq_rot);
+    const auto &pl = *reinterpret_cast<array *>(plane);
+    const auto &bt = *reinterpret_cast<array *>(block_tables);
+    const auto &r2l = *reinterpret_cast<array *>(row_to_lane);
+    const auto &nb = *reinterpret_cast<array *>(nb_per_row);
+
+    array iq = iq_in;
+    if (iq.ndim() == 4 && iq.shape(0) == 1) {
+      iq = reshape(iq, {iq.shape(1), iq.shape(2), iq.shape(3)});
+    }
+    if (iq.ndim() != 3 || iq.shape(0) < 1 || iq.shape(1) != 4 ||
+        iq.shape(2) != 128 || iq.dtype() != mlx::core::bfloat16) {
+      return nullptr;
+    }
+    const int total_rows = iq.shape(0);
+    if (pl.ndim() != 3 || pl.shape(0) < 1 || pl.shape(1) < 1 ||
+        pl.shape(2) != 128 || pl.dtype() != mlx::core::bfloat16) {
+      return nullptr;
+    }
+    if (bt.ndim() != 2 || bt.shape(0) < 1 || bt.shape(1) < 1 ||
+        bt.dtype() != mlx::core::int32 || r2l.shape() != Shape{total_rows} ||
+        r2l.dtype() != mlx::core::int32 || nb.shape() != Shape{total_rows} ||
+        nb.dtype() != mlx::core::int32) {
+      return nullptr;
+    }
+    auto stream = mlx::core::default_stream(mlx::core::Device::gpu);
+    auto prim =
+        std::make_shared<Qwen4PagedIndexerSelect>(stream, topk, max_blocks);
+    array out(Shape{total_rows, topk}, mlx::core::int32, prim,
+              {std::move(iq), pl, bt, r2l, nb});
+    return reinterpret_cast<mlx_array *>(new array(std::move(out)));
+  } catch (const std::exception &e) {
+    std::cerr << "Qwen4 paged indexer select: " << e.what() << std::endl;
+    return nullptr;
+  }
+#else
+  (void)iq_rot;
+  (void)plane;
+  (void)block_tables;
+  (void)row_to_lane;
+  (void)nb_per_row;
+  (void)topk;
+  (void)max_blocks;
+  return nullptr;
+#endif
+}
+
+extern "C" mlx_array *mlx_qwen4_small_dense_bf16(mlx_array *x, mlx_array *w,
+                                                 bool out_f32) {
+#ifdef MLX_NODE_METAL_ENABLED
+  try {
+    if (!mlx::core::metal::is_available() ||
+        !(mlx::core::default_device() == mlx::core::Device::gpu)) {
+      return nullptr;
+    }
+    if (!x || !w) {
+      return nullptr;
+    }
+    const auto &xa = *reinterpret_cast<array *>(x);
+    const auto &wa = *reinterpret_cast<array *>(w);
+    if (xa.ndim() < 1 || xa.dtype() != mlx::core::bfloat16 || wa.ndim() != 2 ||
+        wa.dtype() != mlx::core::bfloat16) {
+      return nullptr;
+    }
+    const int K = wa.shape(1);
+    const int N = wa.shape(0);
+    if (K <= 0 || (K % 8) != 0 || N <= 0 || xa.shape(-1) != K) {
+      return nullptr;
+    }
+    const size_t rows = xa.size() / static_cast<size_t>(K);
+    if (rows < 1u || rows > 32u) {
+      return nullptr;
+    }
+    Shape out_shape = xa.shape();
+    out_shape.back() = N;
+    auto stream = mlx::core::default_stream(mlx::core::Device::gpu);
+    auto prim = std::make_shared<Qwen4SmallDenseBf16>(stream, out_shape, out_f32);
+    array out(out_shape, out_f32 ? mlx::core::float32 : mlx::core::bfloat16,
+              prim, {xa, wa});
+    return reinterpret_cast<mlx_array *>(new array(std::move(out)));
+  } catch (const std::exception &e) {
+    std::cerr << "Qwen4 small dense bf16: " << e.what() << std::endl;
+    return nullptr;
+  }
+#else
+  (void)x;
+  (void)w;
+  (void)out_f32;
+  return nullptr;
+#endif
+}
+
+extern "C" bool mlx_qwen4_gdn_ab_proj_f32(mlx_array *x, mlx_array *w_alpha,
+                                          mlx_array *w_beta, mlx_array **out_a,
+                                          mlx_array **out_b) {
+#ifdef MLX_NODE_METAL_ENABLED
+  try {
+    if (!out_a || !out_b) {
+      return false;
+    }
+    *out_a = nullptr;
+    *out_b = nullptr;
+    if (!mlx::core::metal::is_available() ||
+        !(mlx::core::default_device() == mlx::core::Device::gpu)) {
+      return false;
+    }
+    if (!x || !w_alpha || !w_beta) {
+      return false;
+    }
+    const auto &xa = *reinterpret_cast<array *>(x);
+    const auto &wa = *reinterpret_cast<array *>(w_alpha);
+    const auto &wb = *reinterpret_cast<array *>(w_beta);
+    if (xa.ndim() < 1 || xa.dtype() != mlx::core::bfloat16 || wa.ndim() != 2 ||
+        wb.ndim() != 2 || wa.dtype() != mlx::core::bfloat16 ||
+        wb.dtype() != mlx::core::bfloat16) {
+      return false;
+    }
+    const int K = wa.shape(1);
+    const int N_a = wa.shape(0);
+    const int N_b = wb.shape(0);
+    if (K <= 0 || (K % 8) != 0 || N_a <= 0 || N_b <= 0 || wb.shape(1) != K ||
+        xa.shape(-1) != K) {
+      return false;
+    }
+    const size_t rows = xa.size() / static_cast<size_t>(K);
+    if (rows < 1u || rows > 32u) {
+      return false;
+    }
+    Shape shape_a = xa.shape();
+    shape_a.back() = N_a;
+    Shape shape_b = xa.shape();
+    shape_b.back() = N_b;
+    auto stream = mlx::core::default_stream(mlx::core::Device::gpu);
+    auto prim = std::make_shared<Qwen4GdnAbProjF32>(stream, shape_a, shape_b);
+    auto res = array::make_arrays(
+        {shape_a, shape_b}, {mlx::core::float32, mlx::core::float32}, prim,
+        {xa, wa, wb});
+    auto a = std::make_unique<array>(std::move(res[0]));
+    auto b = std::make_unique<array>(std::move(res[1]));
+    *out_a = reinterpret_cast<mlx_array *>(a.release());
+    *out_b = reinterpret_cast<mlx_array *>(b.release());
+    return true;
+  } catch (const std::exception &e) {
+    std::cerr << "Qwen4 GDN ab proj f32: " << e.what() << std::endl;
+    return false;
+  }
+#else
+  (void)x;
+  (void)w_alpha;
+  (void)w_beta;
+  (void)out_a;
+  (void)out_b;
+  return false;
+#endif
+}
+
+extern "C" bool mlx_qwen4_fused_router(mlx_array *x, mlx_array *gate_w_bf16,
+                                       mlx_array *shared_w_bf16, int top_k,
+                                       mlx_array **out_ids,
+                                       mlx_array **out_scores,
+                                       mlx_array **out_shared_g) {
+#ifdef MLX_NODE_METAL_ENABLED
+  try {
+    if (!out_ids || !out_scores || !out_shared_g) {
+      return false;
+    }
+    *out_ids = nullptr;
+    *out_scores = nullptr;
+    *out_shared_g = nullptr;
+    if (!mlx::core::metal::is_available() ||
+        !(mlx::core::default_device() == mlx::core::Device::gpu)) {
+      return false;
+    }
+    if (!x || !gate_w_bf16 || !shared_w_bf16 || top_k < 1 || top_k > 16) {
+      return false;
+    }
+    const auto &xa = *reinterpret_cast<array *>(x);
+    const auto &gw = *reinterpret_cast<array *>(gate_w_bf16);
+    const auto &sw_in = *reinterpret_cast<array *>(shared_w_bf16);
+    if (xa.dtype() != mlx::core::bfloat16 || gw.dtype() != mlx::core::bfloat16 ||
+        sw_in.dtype() != mlx::core::bfloat16) {
+      return false;
+    }
+    const bool has_batch_dim = (xa.ndim() == 3 && xa.shape(0) == 1);
+    if (!has_batch_dim && xa.ndim() != 2) {
+      return false;
+    }
+    const int M = has_batch_dim ? xa.shape(1) : xa.shape(0);
+    const int K = has_batch_dim ? xa.shape(2) : xa.shape(1);
+    if (M < 1 || M > 32 || K <= 0 || (K % 8) != 0) {
+      return false;
+    }
+    if (gw.ndim() != 2 || gw.shape(0) != 512 || gw.shape(1) != K) {
+      return false;
+    }
+    array sw = sw_in;
+    if (sw.ndim() == 2 && sw.shape(0) == 1 && sw.shape(1) == K) {
+      sw = reshape(sw, {K});
+    } else if (sw.ndim() != 1 || sw.shape(0) != K) {
+      return false;
+    }
+
+    auto stream = mlx::core::default_stream(mlx::core::Device::gpu);
+    auto prim = std::make_shared<Qwen4FusedRouter>(stream, top_k, has_batch_dim);
+    std::vector<Shape> shapes =
+        has_batch_dim
+            ? std::vector<Shape>{{1, M, top_k}, {1, M, top_k}, {1, M, 1}}
+            : std::vector<Shape>{{M, top_k}, {M, top_k}, {M, 1}};
+    auto res = array::make_arrays(
+        shapes, {mlx::core::uint32, mlx::core::bfloat16, mlx::core::bfloat16},
+        prim, {xa, gw, std::move(sw)});
+    auto ids = std::make_unique<array>(std::move(res[0]));
+    auto sc = std::make_unique<array>(std::move(res[1]));
+    auto sg = std::make_unique<array>(std::move(res[2]));
+    *out_ids = reinterpret_cast<mlx_array *>(ids.release());
+    *out_scores = reinterpret_cast<mlx_array *>(sc.release());
+    *out_shared_g = reinterpret_cast<mlx_array *>(sg.release());
+    return true;
+  } catch (const std::exception &e) {
+    std::cerr << "Qwen4 fused router: " << e.what() << std::endl;
+    return false;
+  }
+#else
+  (void)x;
+  (void)gate_w_bf16;
+  (void)shared_w_bf16;
+  (void)top_k;
+  (void)out_ids;
+  (void)out_scores;
+  (void)out_shared_g;
+  return false;
+#endif
+}
+
+extern "C" mlx_array *mlx_qwen4_stream_mean_bf16(mlx_array *x) {
+#ifdef MLX_NODE_METAL_ENABLED
+  try {
+    if (!mlx::core::metal::is_available() ||
+        !(mlx::core::default_device() == mlx::core::Device::gpu)) {
+      return nullptr;
+    }
+    if (!x) {
+      return nullptr;
+    }
+    const auto &xa = *reinterpret_cast<array *>(x);
+    if (xa.dtype() != mlx::core::bfloat16 || xa.ndim() < 2) {
+      return nullptr;
+    }
+    Shape out_shape;
+    uint32_t rows = 0u;
+    uint32_t hidden = 0u;
+    if (xa.ndim() == 4 && xa.shape(0) == 1 && xa.shape(2) == 4 &&
+        xa.shape(3) > 0 && (xa.shape(3) % 8) == 0 && xa.shape(1) >= 1) {
+      rows = static_cast<uint32_t>(xa.shape(1));
+      hidden = static_cast<uint32_t>(xa.shape(3));
+      out_shape = Shape{1, xa.shape(1), xa.shape(3)};
+    } else if (xa.ndim() == 3 && xa.shape(0) == 1 && xa.shape(1) >= 1 &&
+               xa.shape(2) > 0 && (xa.shape(2) % 32) == 0) {
+      rows = static_cast<uint32_t>(xa.shape(1));
+      hidden = static_cast<uint32_t>(xa.shape(2) / 4);
+      out_shape = Shape{1, xa.shape(1), static_cast<int>(hidden)};
+    } else if (xa.ndim() == 3 && xa.shape(1) == 4 && xa.shape(0) >= 1 &&
+               xa.shape(2) > 0 && (xa.shape(2) % 8) == 0) {
+      rows = static_cast<uint32_t>(xa.shape(0));
+      hidden = static_cast<uint32_t>(xa.shape(2));
+      out_shape = Shape{xa.shape(0), xa.shape(2)};
+    } else if (xa.ndim() == 2 && xa.shape(0) >= 1 && xa.shape(1) > 0 &&
+               (xa.shape(1) % 32) == 0) {
+      rows = static_cast<uint32_t>(xa.shape(0));
+      hidden = static_cast<uint32_t>(xa.shape(1) / 4);
+      out_shape = Shape{xa.shape(0), static_cast<int>(hidden)};
+    } else {
+      return nullptr;
+    }
+
+    auto stream = mlx::core::default_stream(mlx::core::Device::gpu);
+    auto prim =
+        std::make_shared<Qwen4StreamMeanBf16>(stream, out_shape, rows, hidden);
+    array out(out_shape, mlx::core::bfloat16, prim, {xa});
+    return reinterpret_cast<mlx_array *>(new array(std::move(out)));
+  } catch (const std::exception &e) {
+    std::cerr << "Qwen4 stream mean bf16: " << e.what() << std::endl;
+    return nullptr;
+  }
+#else
+  (void)x;
+  return nullptr;
+#endif
+}
+
+extern "C" mlx_array *mlx_qwen4_lm_head_q8_argmax(mlx_array *x,
+                                                  mlx_array *w_u32,
+                                                  mlx_array *scales_f16,
+                                                  bool round_bf16) {
+#ifdef MLX_NODE_METAL_ENABLED
+  try {
+    if (!mlx::core::metal::is_available() ||
+        !(mlx::core::default_device() == mlx::core::Device::gpu)) {
+      return nullptr;
+    }
+    if (!x || !w_u32 || !scales_f16) {
+      return nullptr;
+    }
+    const auto &xa = *reinterpret_cast<array *>(x);
+    const auto &wa = *reinterpret_cast<array *>(w_u32);
+    const auto &sa = *reinterpret_cast<array *>(scales_f16);
+    if (xa.dtype() != mlx::core::bfloat16 || wa.ndim() != 2 ||
+        wa.dtype() != mlx::core::uint32 || sa.ndim() != 2 ||
+        sa.dtype() != mlx::core::float16) {
+      return nullptr;
+    }
+    const int V = wa.shape(0);
+    const int K_words = wa.shape(1);
+    const int K = K_words * 4;
+    if (V < 1 || K <= 0 || (K % 32) != 0 || sa.shape(0) != V ||
+        sa.shape(1) != K / 32) {
+      return nullptr;
+    }
+    int M = 0;
+    if (xa.ndim() == 2 && xa.shape(1) == K) {
+      M = xa.shape(0);
+    } else if (xa.ndim() == 3 && xa.shape(0) == 1 && xa.shape(2) == K) {
+      M = xa.shape(1);
+    } else {
+      return nullptr;
+    }
+    if (M < 1 || M > 16) {
+      return nullptr;
+    }
+
+    auto stream = mlx::core::default_stream(mlx::core::Device::gpu);
+    auto prim = std::make_shared<Qwen4LmHeadQ8Argmax>(
+        stream, static_cast<uint32_t>(M), round_bf16);
+    array out(Shape{M}, mlx::core::int32, prim, {xa, wa, sa});
+    return reinterpret_cast<mlx_array *>(new array(std::move(out)));
+  } catch (const std::exception &e) {
+    std::cerr << "Qwen4 lm_head q8 argmax: " << e.what() << std::endl;
+    return nullptr;
+  }
+#else
+  (void)x;
+  (void)w_u32;
+  (void)scales_f16;
+  (void)round_bf16;
+  return nullptr;
+#endif
+}
+
+extern "C" bool mlx_qwen4_hc_down_inject_fused(
+    mlx_array *x_h, mlx_array *w_down_h, mlx_array *scales_down_h,
+    mlx_array *biases_down_h, bool is_tiled64, mlx_array *w_inject_h,
+    float post_scale, mlx_array **out_down, mlx_array **out_inject) {
+  if (out_down)
+    *out_down = nullptr;
+  if (out_inject)
+    *out_inject = nullptr;
+#ifdef MLX_NODE_METAL_ENABLED
+  try {
+    if (!mlx::core::metal::is_available() ||
+        !(mlx::core::default_device() == mlx::core::Device::gpu)) {
+      return false;
+    }
+    if (!x_h || !w_down_h || !scales_down_h || !out_down ||
+        !std::isfinite(post_scale)) {
+      return false;
+    }
+    const bool has_inject = (w_inject_h != nullptr);
+    if (has_inject && !out_inject) {
+      return false;
+    }
+    const auto &x = *reinterpret_cast<array *>(x_h);
+    const auto &w_down = *reinterpret_cast<array *>(w_down_h);
+    const auto &s_down = *reinterpret_cast<array *>(scales_down_h);
+    if (x.ndim() < 2 || x.dtype() != mlx::core::bfloat16) {
+      return false;
+    }
+    const int K = x.shape(-1);
+    if (K <= 0) {
+      return false;
+    }
+    const int64_t M = static_cast<int64_t>(x.size()) / K;
+    if (M < 1 || M > 65535) {
+      return false;
+    }
+
+    int N_down = 0;
+    bool has_biases = false;
+    std::vector<array> inputs{x, w_down, s_down};
+    if (is_tiled64) {
+      if (biases_down_h != nullptr) {
+        return false;
+      }
+      if ((K % 64) != 0 || w_down.ndim() != 4 ||
+          w_down.dtype() != mlx::core::uint8 || s_down.ndim() != 3 ||
+          s_down.dtype() != mlx::core::float16) {
+        return false;
+      }
+      const int n_tiles = w_down.shape(0);
+      const int groups = K / 32;
+      if (n_tiles < 1 || w_down.shape(1) != groups || w_down.shape(2) != 64 ||
+          w_down.shape(3) != 32 || s_down.shape(0) != n_tiles ||
+          s_down.shape(1) != groups || s_down.shape(2) != 64) {
+        return false;
+      }
+      N_down = n_tiles * 64;
+    } else {
+      if ((K % 256) != 0 || w_down.ndim() != 2 ||
+          w_down.dtype() != mlx::core::uint32 || s_down.ndim() != 2 ||
+          s_down.dtype() != mlx::core::float16) {
+        return false;
+      }
+      N_down = w_down.shape(0);
+      if (N_down < 1 || w_down.shape(1) != K / 4 || s_down.shape(0) != N_down ||
+          s_down.shape(1) != K / 32) {
+        return false;
+      }
+      if (biases_down_h != nullptr) {
+        const auto &b_down = *reinterpret_cast<array *>(biases_down_h);
+        if (b_down.dtype() != mlx::core::float16 ||
+            b_down.shape() != s_down.shape()) {
+          return false;
+        }
+        has_biases = true;
+        inputs.push_back(b_down);
+      }
+    }
+
+    int N_inj = 0;
+    if (has_inject) {
+      const auto &w_inj = *reinterpret_cast<array *>(w_inject_h);
+      if (w_inj.ndim() != 2 || w_inj.dtype() != mlx::core::bfloat16 ||
+          w_inj.shape(0) < 1 || w_inj.shape(1) != K) {
+        return false;
+      }
+      N_inj = w_inj.shape(0);
+      inputs.push_back(w_inj);
+    }
+
+    Shape down_shape = x.shape();
+    down_shape.back() = N_down;
+    auto stream = mlx::core::default_stream(mlx::core::Device::gpu);
+    auto prim = std::make_shared<Qwen4HcDownInject>(
+        stream, is_tiled64, has_biases, has_inject, post_scale,
+        static_cast<uint32_t>(N_down), static_cast<uint32_t>(N_inj));
+    if (has_inject) {
+      Shape inj_shape = x.shape();
+      inj_shape.back() = N_inj;
+      auto res = array::make_arrays(
+          {std::move(down_shape), std::move(inj_shape)},
+          {mlx::core::bfloat16, mlx::core::bfloat16}, prim, std::move(inputs));
+      auto a = std::make_unique<array>(std::move(res[0]));
+      auto b = std::make_unique<array>(std::move(res[1]));
+      *out_down = reinterpret_cast<mlx_array *>(a.release());
+      *out_inject = reinterpret_cast<mlx_array *>(b.release());
+    } else {
+      auto res = array::make_arrays(
+          {std::move(down_shape)}, {mlx::core::bfloat16}, prim,
+          std::move(inputs));
+      auto a = std::make_unique<array>(std::move(res[0]));
+      *out_down = reinterpret_cast<mlx_array *>(a.release());
+    }
+    return true;
+  } catch (const std::exception &e) {
+    std::cerr << "Qwen4 hc_down_inject fused: " << e.what() << std::endl;
+    return false;
+  }
+#else
+  (void)x_h;
+  (void)w_down_h;
+  (void)scales_down_h;
+  (void)biases_down_h;
+  (void)is_tiled64;
+  (void)w_inject_h;
+  (void)post_scale;
+  return false;
+#endif
+}
+
+extern "C" mlx_array *mlx_qwen4_hc_inject_scale_bf16(mlx_array *w_h,
+                                                     float inv_hc) {
+#ifdef MLX_NODE_METAL_ENABLED
+  try {
+    if (!mlx::core::metal::is_available() ||
+        !(mlx::core::default_device() == mlx::core::Device::gpu)) {
+      return nullptr;
+    }
+    if (!w_h || !std::isfinite(inv_hc) || inv_hc <= 0.0f) {
+      return nullptr;
+    }
+    const auto &w = *reinterpret_cast<array *>(w_h);
+    if (w.dtype() != mlx::core::bfloat16 || w.size() == 0 ||
+        w.size() > static_cast<size_t>(std::numeric_limits<uint32_t>::max())) {
+      return nullptr;
+    }
+    auto stream = mlx::core::default_stream(mlx::core::Device::gpu);
+    auto prim =
+        std::make_shared<Qwen4HcInjectScaleBf16>(stream, inv_hc, 2.0f);
+    array out(w.shape(), mlx::core::bfloat16, prim, {w});
+    return reinterpret_cast<mlx_array *>(new array(std::move(out)));
+  } catch (const std::exception &e) {
+    std::cerr << "Qwen4 hc_inject_scale bf16: " << e.what() << std::endl;
+    return nullptr;
+  }
+#else
+  (void)w_h;
+  (void)inv_hc;
   return nullptr;
 #endif
 }

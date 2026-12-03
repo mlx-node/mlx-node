@@ -6,7 +6,7 @@ use napi::bindgen_prelude::*;
 use napi_derive::napi;
 use tracing::info;
 
-use crate::array::MxArray;
+use crate::array::{DType, MxArray};
 use crate::decode_profiler::DecodeProfiler;
 use crate::engine::ThinkingPolicy;
 use crate::engine::backend::{
@@ -24,10 +24,11 @@ use crate::engine::paged_epilogue::{
 use crate::engine::paged_stepper::{EvalPolicy, PagedStepModel, PagedStepper};
 use crate::engine::plan::{ExecutionPlan, MediaCapabilities, MediaPlan, PagedAttentionPlan};
 use crate::engine::types::{ChatConfig, ChatStreamChunk, ChatStreamHandle};
+use crate::model_thread::{ResponseTx, send_and_await};
 use crate::models::forward as fwd;
 use crate::nn::{Embedding, Linear, RMSNorm};
 use crate::profiling::PerformanceMetrics;
-use crate::stream::Stream;
+use crate::stream::{Stream, StreamContext};
 use crate::tokenizer::{ChatMessage, Qwen3Tokenizer};
 use crate::transformer::paged_kv_cache_adapter::{
     PagedKVCacheAdapter, PagedRestorePoll, PagedRestoreTicket, PagedTurnAdmission, SeqId,
@@ -89,7 +90,53 @@ fn lfm2_cold_restore_boundary(prompt_tokens: u32, block_size: u32) -> u32 {
 /// Commands owned by the LFM2 scheduler thread. Chat variants are lifted from
 /// the model-neutral API; scheduler telemetry is a barrier so it observes a
 /// coherent step boundary.
-pub(crate) type Lfm2Cmd = crate::engine::model_command::ModelCommand;
+pub(crate) type Lfm2Cmd = crate::engine::model_command::ModelCommand<Lfm2FamilyCommand>;
+
+pub(crate) enum Lfm2FamilyCommand {
+    /// Test-only: arm capture of the next `max_steps` logits tensors produced
+    /// by prefill/decode forwards (zero overhead when unarmed).
+    #[doc(hidden)]
+    ArmLogitsCaptureForTest {
+        max_steps: usize,
+        reply: ResponseTx<()>,
+    },
+    /// Test-only: disarm capture, evaluate and return captured logits as flat
+    /// `f32` vectors along with the committed generated token IDs of the turn.
+    #[doc(hidden)]
+    TakeCapturedLogitsForTest {
+        reply: ResponseTx<(Vec<Vec<f32>>, Vec<u32>)>,
+    },
+}
+
+impl crate::engine::model_command::FamilyCommand<Lfm2Inner> for Lfm2FamilyCommand {
+    fn execute(self, inner: &mut Lfm2Inner) {
+        match self {
+            Lfm2FamilyCommand::ArmLogitsCaptureForTest { max_steps, reply } => {
+                inner.capture_armed = true;
+                inner.remaining_logits_captures = max_steps;
+                inner.captured_logits.clear();
+                inner.captured_generated_tokens.clear();
+                let _ = reply.send(Ok(()));
+            }
+            Lfm2FamilyCommand::TakeCapturedLogitsForTest { reply } => {
+                inner.capture_armed = false;
+                inner.remaining_logits_captures = 0;
+                let captured = std::mem::take(&mut inner.captured_logits);
+                let committed = std::mem::take(&mut inner.captured_generated_tokens);
+                let result = captured
+                    .into_iter()
+                    .map(|logits| {
+                        let flat = logits.reshape(&[-1])?.astype(DType::Float32)?;
+                        MxArray::eval_arrays_with_context(&[&flat], "lfm2: take captured logits")?;
+                        Ok(flat.to_float32()?.to_vec())
+                    })
+                    .collect::<Result<Vec<Vec<f32>>>>()
+                    .map(|logits| (logits, committed));
+                let _ = reply.send(result);
+            }
+        }
+    }
+}
 
 /// Internal model state owned exclusively by the dedicated model thread.
 ///
@@ -199,6 +246,19 @@ pub(crate) struct Lfm2Inner {
     /// identical fresh request can reach because lookup is capped at
     /// `prompt_len - 1`.
     conv_cold_capture_boundaries: HashMap<SeqId, u32>,
+    /// Test-only flag armed by `arm_logits_capture_for_test` until
+    /// `take_captured_logits_for_test` drains the turn's logits and committed
+    /// token IDs (`false` in production — zero overhead).
+    capture_armed: bool,
+    /// Test-only countdown for capturing the next `N` logits tensors produced
+    /// by prefill/decode forwards (`0` when unarmed — zero production overhead).
+    remaining_logits_captures: usize,
+    /// Captured lazy logits tensors accumulated while
+    /// `remaining_logits_captures` was non-zero.
+    captured_logits: Vec<MxArray>,
+    /// Committed generated token IDs recorded on turn save while
+    /// `capture_armed` is true.
+    captured_generated_tokens: Vec<u32>,
 }
 
 struct Lfm2ConvColdCheckpoint {
@@ -405,7 +465,18 @@ impl Lfm2Inner {
             conv_cold_checkpoints: HashMap::new(),
             conv_state_pool: VecDeque::new(),
             conv_cold_capture_boundaries: HashMap::new(),
+            capture_armed: false,
+            remaining_logits_captures: 0,
+            captured_logits: Vec::new(),
+            captured_generated_tokens: Vec::new(),
         })
+    }
+
+    fn record_captured_logits(&mut self, logits: &MxArray) {
+        if self.remaining_logits_captures > 0 {
+            self.remaining_logits_captures -= 1;
+            self.captured_logits.push(logits.clone());
+        }
     }
 
     /// Rebuild the construction-time pool after weight materialization so the
@@ -917,6 +988,9 @@ impl Lfm2Inner {
         generated_tokens: &[u32],
         last_token_in_cache: bool,
     ) {
+        if self.capture_armed {
+            self.captured_generated_tokens = generated_tokens.to_vec();
+        }
         if !fwd::save_flat_token_history(
             tokens,
             generated_tokens,
@@ -1558,7 +1632,7 @@ impl Lfm2Inner {
 pub(crate) type Lfm2SchedulerState = HybridSchedulerState<Lfm2Inner>;
 
 impl HybridSchedulerBackend for Lfm2Inner {
-    type FamilyCommand = std::convert::Infallible;
+    type FamilyCommand = Lfm2FamilyCommand;
     type RestoreTicket = PagedRestoreTicket;
     type OwnerState = Vec<u32>;
     type StepExecutor<'a> = HybridStepExecutor<'a, Self>;
@@ -1806,7 +1880,9 @@ impl DecodeStep for Lfm2Decode<'_> {
     fn forward(&mut self, input_ids: &MxArray) -> Result<(MxArray, bool)> {
         // Eager native forward returns [1, 1, vocab]; `true` signals the
         // caller to `squeeze(Some(&[1]))` down to [1, vocab].
-        Ok((self.inner.forward(input_ids)?, true))
+        let logits = self.inner.forward(input_ids)?;
+        self.inner.record_captured_logits(&logits);
+        Ok((logits, true))
     }
 
     fn eval_step(&mut self, next_token: &MxArray, _logits: &MxArray, _budget_forced: bool) {
@@ -1972,7 +2048,12 @@ impl ChatBackend for Lfm2Inner {
         let token_arr: Vec<i32> = prompt_tokens.iter().map(|&t| t as i32).collect();
         let prompt = MxArray::from_int32(&token_arr, &[1, prompt_tokens.len() as i64])?;
         let logits = self.chunked_prefill(&prompt, stream)?;
-        fwd::slice_last_logits_keep_batch(&logits)
+        let last = {
+            let _stream_ctx = StreamContext::new(stream);
+            fwd::slice_last_logits_keep_batch(&logits)?
+        };
+        self.record_captured_logits(&last);
+        Ok(last)
     }
 
     type Decode<'a>
@@ -2099,7 +2180,9 @@ impl PagedStepModel for Lfm2PagedDecode<'_> {
         // `token_id` is HANDED by the engine (already read once at the loop
         // top via `y.item_at_int32`); `run_paged_decode_step` re-records
         // the token from the scalar.
-        self.inner.run_paged_decode_step(token_id)
+        let logits = self.inner.run_paged_decode_step(token_id)?;
+        self.inner.record_captured_logits(&logits);
+        Ok(logits)
     }
 
     // `end_decode` — DO NOT override (default Ok(())). The decode loop updates
@@ -2242,7 +2325,7 @@ impl PagedBackend for Lfm2Inner {
         let split_boundary = self.cold_restore_boundary(prefix.full_tokens.len() as u32);
         self.conv_cold_capture_boundaries
             .insert(self.active_scheduled_seq.unwrap_or(0), split_boundary);
-        if split_boundary > cached_prefix {
+        let logits = if split_boundary > cached_prefix {
             let split = (split_boundary - cached_prefix) as usize;
             if split < suffix_tokens.len() {
                 self.run_paged_prefill_chunk(
@@ -2251,20 +2334,30 @@ impl PagedBackend for Lfm2Inner {
                     cached_prefix,
                     prefix.conv_state_reusable,
                 )?;
-                return self.run_paged_prefill_chunk(
+                self.run_paged_prefill_chunk(
                     &prefix.full_tokens,
                     &suffix_tokens[split..],
                     split_boundary,
                     true,
-                );
+                )?
+            } else {
+                self.run_paged_prefill_chunk(
+                    &prefix.full_tokens,
+                    suffix_tokens,
+                    cached_prefix,
+                    prefix.conv_state_reusable,
+                )?
             }
-        }
-        self.run_paged_prefill_chunk(
-            &prefix.full_tokens,
-            suffix_tokens,
-            cached_prefix,
-            prefix.conv_state_reusable,
-        )
+        } else {
+            self.run_paged_prefill_chunk(
+                &prefix.full_tokens,
+                suffix_tokens,
+                cached_prefix,
+                prefix.conv_state_reusable,
+            )?
+        };
+        self.record_captured_logits(&logits);
+        Ok(logits)
     }
 
     fn begin_paged_decode(&mut self) -> Result<Self::PagedDecode<'_>> {
@@ -2654,6 +2747,41 @@ impl Lfm2Model {
         }
 
         total
+    }
+}
+
+impl Lfm2Model {
+    /// Test-only: arm capture of the next `max_steps` logits tensors produced
+    /// by prefill/decode forwards (zero overhead when unarmed).
+    #[doc(hidden)]
+    pub async fn arm_logits_capture_for_test(&self, max_steps: usize) -> Result<()> {
+        send_and_await(&self.thread, |reply| {
+            Lfm2FamilyCommand::ArmLogitsCaptureForTest { max_steps, reply }
+        })
+        .await
+    }
+
+    /// Test-only: disarm capture and return all captured logits flattened to
+    /// `f32` vectors in capture order along with the turn's committed generated
+    /// token IDs.
+    #[doc(hidden)]
+    pub async fn take_captured_logits_for_test(&self) -> Result<(Vec<Vec<f32>>, Vec<u32>)> {
+        send_and_await(&self.thread, |reply| {
+            Lfm2FamilyCommand::TakeCapturedLogitsForTest { reply }
+        })
+        .await
+    }
+
+    /// Test-only: synchronously join the model thread so weights and KV pools
+    /// are freed before the next model loads, then release cache-limit guards
+    /// and clear the MLX allocator cache.
+    #[doc(hidden)]
+    pub async fn dispose_for_test(self) -> Result<()> {
+        self.thread.dispose().await?;
+        drop(self._cache_limit_guard);
+        drop(self._pool_cache_limit_guard);
+        crate::array::clear_cache();
+        Ok(())
     }
 }
 

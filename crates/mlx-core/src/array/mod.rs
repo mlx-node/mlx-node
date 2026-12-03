@@ -7,6 +7,7 @@ pub mod kv_int8;
 pub mod mask;
 pub mod padding;
 pub(crate) mod purgeable;
+pub mod state_codec;
 
 // New submodules (decomposed from this file)
 mod comparison;

@@ -58,6 +58,8 @@ export interface HostResponse {
   diskFreeBytes: number | null;
   platform?: string;
   gpu?: HostGpuInfo;
+  /** The runtime runs inside the desktop app, so the Engine page can start and stop its engine. */
+  engineControl?: boolean;
 }
 
 export type RuntimeCapability = 'chat' | 'audio' | 'rerank' | 'decision';
@@ -1420,6 +1422,22 @@ export interface WorkMs {
   running: number;
 }
 
+export type RuntimeGovernorPressure = 'normal' | 'warning' | 'critical';
+
+/** Memory governor pressure and publication counters from the last health poll. */
+export interface RuntimeLiveGovernor {
+  pressure: RuntimeGovernorPressure;
+  hostPressure: RuntimeGovernorPressure;
+  growthAllowed: boolean;
+  hostSpareBytes: number | null;
+  hostSpareReserveBytes: number;
+  hostHeadroomBytes: number | null;
+  publicationsRefused: number;
+  diskStatePublications: number;
+  deniedReservations: number;
+  metalOutOfMemory: number;
+}
+
 export interface RuntimeProcessLive {
   status: 'running' | 'unresponsive' | 'dead';
   /** now − ts. */
@@ -1436,6 +1454,8 @@ export interface RuntimeProcessLive {
   coldCapture: { blocks: number; ms: number } | null;
   health: 'ok' | 'loading' | 'degraded' | 'error';
   mem: { active: number; peak: number; cache: number; wiredLimit: number; rss: number };
+  /** Memory governor pressure and publication counters; null while inactive or from an older engine. */
+  governor: RuntimeLiveGovernor | null;
   /** Lane-ms per state since the process started; cumulative, never decreasing. */
   work: { ms: WorkMs };
   /**

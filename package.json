@@ -5,7 +5,8 @@
   "workspaces": [
     "packages/*",
     "packages/core/npm/*",
-    "examples"
+    "examples",
+    "website"
   ],
   "type": "module",
   "scripts": {

@@ -3382,3 +3382,202 @@ fn a_scheduled_prepare_leaves_its_refusal_to_the_scheduler() -> Result<()> {
     );
     Ok(())
 }
+
+/// Bug #2 regression: under `Pressure::Warning` with an undersized KV runway
+/// (`total_blocks < depth / block_size`), `HitOnly` state-restore lookups in
+/// `prime_dense_prefix` (both `DFlash2Hit::Stored(depth)` via
+/// `prepare_dflash2_turn` and scheduled AR `dflash2_hit == None` via
+/// `disk_state_depth`) must:
+/// 1. fail Attempt 1 with `BlockRefusal` (skipping SSD reads),
+/// 2. retry inside `claimed()` with `host_exempt = true` (re-arming
+///    `arm_state_restore`), grow the pool past runway, and restore the full
+///    SSD chain (`effective_cached_prefix_len == depth`), and
+/// 3. under a contended `ClaimClass::Start` lane, defer cleanly via
+///    `note_lane_denial` (`Failure::HostPressure`) without wasting SSD reads.
+#[test]
+fn hit_only_state_restore_grows_past_runway_under_warning_and_defers_contended_start() -> Result<()>
+{
+    if !own_process(
+        "hit_only_state_restore_grows_past_runway_under_warning_and_defers_contended_start",
+    ) {
+        return Ok(());
+    }
+    use crate::disk_tier::state_disk::state_context;
+    use crate::engine::governor::governor::{
+        Governor, Scope, take_lane_denial,
+        tests::{FakeIo, G, host, model, stats},
+    };
+    use crate::engine::governor::host::Pressure;
+    use crate::engine::governor::ledger::{
+        ClaimClass, ClaimRank, ClaimSpec, NeedTiming, ReachClass,
+    };
+    use crate::models::qwen3_5::dflash2_state::disk::tests::{
+        fixture_on, park_blocks, persistent_test_tier,
+    };
+    use crate::models::qwen3_5::dflash2_state::disk::{adopt_all, close_cache};
+    use crate::models::qwen3_5::dflash2_state::store::StateClass;
+    use crate::models::qwen3_5::dflash2_turn::DFlash2Hit;
+    if !metal_is_default_device() {
+        return Ok(());
+    }
+
+    const SEED: u32 = 173;
+    const CHAIN_BLOCKS: u32 = 6;
+    const RUNWAY: u32 = 2;
+    const MAX_BLOCKS: u32 = 16;
+    const TIER_LIMIT: u64 = 1 << 30;
+    const TAG: &str = "qwen35-hit-only-warning-grow";
+
+    let tier = persistent_test_tier(TAG, TIER_LIMIT);
+    let (tier, prompt, depth) = {
+        let (mut writer, tier_guard) =
+            fixture_on(0xDFA5_6101, 12, 12, tier).expect("Metal available");
+        let bs = pool_block_size(&writer);
+        let depth = CHAIN_BLOCKS * bs;
+        let id = park_blocks(&mut writer, SEED, CHAIN_BLOCKS, StateClass::Ordinary);
+        crate::models::qwen3_5::dflash2_state::write_behind::published(
+            &mut writer.dflash2_states,
+            id,
+            depth,
+            0.0,
+        );
+        assert!(
+            close_cache(
+                &mut writer,
+                std::time::Instant::now() + std::time::Duration::from_secs(30),
+            ),
+            "state and KV chain must flush to disk tier"
+        );
+        let mut prompt = chain_tokens(SEED, CHAIN_BLOCKS, bs);
+        prompt.extend([1, 2, 3]);
+        drop(writer);
+        (tier_guard.reopen(TAG, TIER_LIMIT), prompt, depth)
+    };
+
+    let make_restarted =
+        |seed: u64,
+         tier_ref: &crate::models::qwen3_5::dflash2_state::disk::tests::TestTier|
+         -> Result<(Qwen35Inner, &'static Governor)> {
+            let mut inner = fixture(seed);
+            install_pool(&mut inner, RUNWAY, MAX_BLOCKS, passing_probe())?;
+            let win = crate::models::qwen3_5::dflash2_state::disk::tests::window(&inner);
+            crate::models::qwen3_5::dflash2_state::disk::tests::attach_tier(
+                &mut inner.dflash2_states,
+                &inner.config,
+                inner.paged_adapter.as_ref().expect("pool"),
+                tier_ref,
+                win.nbytes(),
+                win.slots(),
+            );
+            let io = FakeIo::new(stats(0), host(32 * G, Pressure::Warning));
+            let governor: &'static Governor = Box::leak(Box::new(Governor::new(io)));
+            inner.memory_registration =
+                Some(governor.register_model(model(16 * G, 0)).expect("register"));
+            {
+                let adapter = inner.paged_adapter.as_mut().expect("adapter");
+                adapter.set_cold_tier(state_context(&tier_ref.tier));
+                adapter.set_admission(Arc::new(governor));
+                adapter.set_extent_growth(2);
+            }
+            assert!(adopt_all(&mut inner) >= 1, "restart must adopt disk state");
+            Ok((inner, governor))
+        };
+
+    // 1. Contended `Start` lane under `Pressure::Warning`: must refuse without
+    //    wasting SSD reads and leave the HostPressure denial for the scheduler.
+    {
+        let (mut inner, governor) = make_restarted(0xDFA5_6102, &tier)?;
+        inner.active_scheduled_seq = Some(1);
+        let hits_before = tier.tier.manager.stats().hits;
+        let model_id = inner.memory_registration.as_ref().expect("reg").model_id();
+        let start_claim = governor.open(
+            ClaimSpec {
+                cls: ClaimClass::Start,
+                request_id: 99,
+                rank: ClaimRank {
+                    priority: 1,
+                    decoding: false,
+                    completed_tokens: 0,
+                    earliness: 1,
+                },
+                reach: ReachClass::Ordinary,
+                timing: NeedTiming::CanWait,
+            },
+            model_id,
+        );
+        let err = {
+            let _lane = Scope::enter_lane(start_claim.claim());
+            inner
+                .prime_dense_prefix(&prompt, 0, Some(DFlash2Hit::Stored(depth)))
+                .map(|_| ())
+                .expect_err("contended Start lane under Warning must defer")
+        };
+        assert!(
+            crate::engine::scheduler::is_paged_allocation_blocked(&err.reason),
+            "unexpected error: {}",
+            err.reason
+        );
+        assert_eq!(
+            tier.tier.manager.stats().hits,
+            hits_before,
+            "contended Start refusal must skip SSD block reads"
+        );
+        let denial = take_lane_denial().expect("scheduler must receive lane denial");
+        assert_eq!(
+            denial.failure,
+            Some(crate::engine::governor::governor::Failure::HostPressure)
+        );
+    }
+
+    // 2. Uncontended `InService` `DFlash2Hit::Stored(depth)` (`prepare_dflash2_turn`
+    //    -> `HitOnly`) under `Pressure::Warning`: Attempt 1 is refused by host,
+    //    `claimed()` grants `host_exempt = true` and retries, re-arming
+    //    `arm_state_restore(depth)`, growing past runway, and restoring the full
+    //    SSD chain.
+    {
+        let (mut inner, _governor) = make_restarted(0xDFA5_6103, &tier)?;
+        inner.active_scheduled_seq = Some(1);
+        let prefix = inner.prime_dense_prefix(&prompt, 0, Some(DFlash2Hit::Stored(depth)))?;
+        assert_eq!(
+            prefix.effective_cached_prefix_len, depth as usize,
+            "DFlash2 HitOnly must restore full SSD chain under Pressure::Warning"
+        );
+        let telemetry = inner
+            .paged_adapter
+            .as_ref()
+            .expect("adapter")
+            .block_telemetry()
+            .map_err(Error::from_reason)?;
+        assert!(
+            telemetry.total_blocks >= CHAIN_BLOCKS,
+            "pool must grow past runway {RUNWAY} to >= {CHAIN_BLOCKS} (got {})",
+            telemetry.total_blocks
+        );
+    }
+
+    // 3. Uncontended `InService` scheduled AR (`dflash2_hit == None`, `seq_id != 0`
+    //    -> `disk_state_depth` + `HitOnly`) under `Pressure::Warning`: same
+    //    retry + re-arm + grow + full SSD restore.
+    {
+        let (mut inner, _governor) = make_restarted(0xDFA5_6104, &tier)?;
+        inner.active_scheduled_seq = Some(2);
+        let prefix = inner.prime_dense_prefix(&prompt, 0, None)?;
+        assert_eq!(
+            prefix.effective_cached_prefix_len, depth as usize,
+            "scheduled AR HitOnly must restore full SSD chain under Pressure::Warning"
+        );
+        let telemetry = inner
+            .paged_adapter
+            .as_ref()
+            .expect("adapter")
+            .block_telemetry()
+            .map_err(Error::from_reason)?;
+        assert!(
+            telemetry.total_blocks >= CHAIN_BLOCKS,
+            "pool must grow past runway {RUNWAY} to >= {CHAIN_BLOCKS} (got {})",
+            telemetry.total_blocks
+        );
+    }
+
+    Ok(())
+}

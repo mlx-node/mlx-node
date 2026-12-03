@@ -174,51 +174,9 @@ const CLAIRIC_SIDECARS = [
 
 export const MODEL_CATALOG: readonly CatalogEntry[] = [
   {
-    label: 'Qwen3.8-27B',
-    description: 'Best tool use — recommended default',
-    isDefault: true,
-    ggufFamily: 'qwen3_5',
-    builds: [
-      {
-        // The UD-Q4_K_XL file carries its MTP layer INLINE (block 64 of 65,
-        // `blk.64.nextn.*`), which the native prepare converts to `mtp.*` in the
-        // cache — hasMtpWeights() is true from the primary file alone (validated:
-        // ~4.8 tokens accepted per cycle). The repo's separate
-        // `MTP/mtp-Qwen3.8-27B-Q4_0.gguf` is deliberately NOT globbed: nothing
-        // in the runtime pairs a GGUF MTP sidecar (`mtp_sidecar_candidates` is
-        // safetensors-only), so it would be 1.28 GB of dead weight per install.
-        // The vision tower is `mmproj-BF16.gguf`, the projector the loader pairs
-        // from the folder (BF16 before F16); without it the model is text-only.
-        id: 'UD-Q4_K_XL',
-        hfRepo: 'unsloth/Qwen3.8-27B-GGUF',
-        globs: ['*UD-Q4_K_XL*', 'config.json', 'mmproj-BF16.gguf'],
-        assetsRepo: 'Qwen/Qwen3.8-27B',
-        sizeGb: 18.6,
-        source: 'Unsloth GGUF',
-        included: 'Vision included',
-      },
-      {
-        // The repo has no plain Q4_K_M file; this glob takes only
-        // `Qwen3.8-27B-UD-Q4_K_M.gguf`.
-        id: 'UD-Q4_K_M',
-        hfRepo: 'unsloth/Qwen3.8-27B-GGUF',
-        globs: ['*UD-Q4_K_M*', 'config.json', 'mmproj-BF16.gguf'],
-        assetsRepo: 'Qwen/Qwen3.8-27B',
-        sizeGb: 17.5,
-        source: 'Unsloth GGUF',
-        note: '1.1 GB smaller',
-        included: 'Vision included',
-        folderSuffix: 'ud-q4_k_m',
-      },
-    ],
-    // Shared z-lab DFlash2 draft pairs with either build by name and takes
-    // precedence over the inline MTP layer; downloaded alongside any build
-    // install.
-    draft: { ...QWEN38_DFLASH2, autoInstall: true },
-  },
-  {
     label: 'Inkling-2-Mini',
-    description: 'Looped MoE with vision and DFlash2 draft, 1M context',
+    description: 'Looped MoE with vision and DFlash2 draft, 1M context — recommended default',
+    isDefault: true,
     ggufFamily: 'inkling2',
     builds: [
       {
@@ -268,6 +226,48 @@ export const MODEL_CATALOG: readonly CatalogEntry[] = [
     // and Original) and takes precedence over bundled DSpark; downloaded
     // alongside any build install.
     draft: { ...INKLING2_DFLASH2, autoInstall: true },
+  },
+  {
+    label: 'Qwen3.8-27B',
+    description: 'Dense 27B with vision and DFlash2 draft',
+    ggufFamily: 'qwen3_5',
+    builds: [
+      {
+        // The UD-Q4_K_XL file carries its MTP layer INLINE (block 64 of 65,
+        // `blk.64.nextn.*`), which the native prepare converts to `mtp.*` in the
+        // cache — hasMtpWeights() is true from the primary file alone (validated:
+        // ~4.8 tokens accepted per cycle). The repo's separate
+        // `MTP/mtp-Qwen3.8-27B-Q4_0.gguf` is deliberately NOT globbed: nothing
+        // in the runtime pairs a GGUF MTP sidecar (`mtp_sidecar_candidates` is
+        // safetensors-only), so it would be 1.28 GB of dead weight per install.
+        // The vision tower is `mmproj-BF16.gguf`, the projector the loader pairs
+        // from the folder (BF16 before F16); without it the model is text-only.
+        id: 'UD-Q4_K_XL',
+        hfRepo: 'unsloth/Qwen3.8-27B-GGUF',
+        globs: ['*UD-Q4_K_XL*', 'config.json', 'mmproj-BF16.gguf'],
+        assetsRepo: 'Qwen/Qwen3.8-27B',
+        sizeGb: 18.6,
+        source: 'Unsloth GGUF',
+        included: 'Vision included',
+      },
+      {
+        // The repo has no plain Q4_K_M file; this glob takes only
+        // `Qwen3.8-27B-UD-Q4_K_M.gguf`.
+        id: 'UD-Q4_K_M',
+        hfRepo: 'unsloth/Qwen3.8-27B-GGUF',
+        globs: ['*UD-Q4_K_M*', 'config.json', 'mmproj-BF16.gguf'],
+        assetsRepo: 'Qwen/Qwen3.8-27B',
+        sizeGb: 17.5,
+        source: 'Unsloth GGUF',
+        note: '1.1 GB smaller',
+        included: 'Vision included',
+        folderSuffix: 'ud-q4_k_m',
+      },
+    ],
+    // Shared z-lab DFlash2 draft pairs with either build by name and takes
+    // precedence over the inline MTP layer; downloaded alongside any build
+    // install.
+    draft: { ...QWEN38_DFLASH2, autoInstall: true },
   },
   {
     label: 'Qwen3.8-Flash-Next',

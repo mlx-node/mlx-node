@@ -1,0 +1,46 @@
+/* A bento picture and its earlier states (Stage.tsx). The final frame is in the flow and gives the stage its size.
+   To play, the island takes `hidden` off the frames, sets data-playing on the stage and data-on on the one frame to
+   show; the others lie over the final frame, unseen. */
+.stage {
+  position: relative;
+  width: 100%;
+  min-width: 0;
+}
+
+.stage[data-fill],
+.stage[data-fill] > .frame {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+}
+
+.stage > .frame[hidden] {
+  display: none;
+}
+
+.stage[data-playing] > .frame {
+  visibility: hidden;
+}
+
+.stage[data-playing] > .frame:not([data-frame='final']) {
+  position: absolute;
+  inset: 0;
+}
+
+.stage[data-playing] > .frame[data-on] {
+  visibility: visible;
+}
+
+/* The app turns a loading ring by script (MorphLoader, one turn in --duration-spin). The frames are static HTML, so
+   while a play runs the ring's four arcs turn here, at the app's own rate. */
+.stage[data-portato-play] :global(svg[data-status='loading']) > g {
+  transform-box: view-box;
+  transform-origin: center;
+  animation: stage-spin var(--duration-spin, 800ms) linear infinite;
+}
+
+@keyframes stage-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}

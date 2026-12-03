@@ -30,6 +30,7 @@ pub(super) fn host_with(non_reclaimable: u64) -> memory::HostMemory {
         purgeable: 0,
         wired: 2 << 30,
         compressor: 1 << 30,
+        ..Default::default()
     }
 }
 

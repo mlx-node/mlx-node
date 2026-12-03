@@ -655,10 +655,37 @@ pub struct PoolBlocks<'a>(pub &'a mut PagedKVCacheAdapter);
 
 impl Blocks for PoolBlocks<'_> {
     fn begin(&mut self, _: &[u32]) -> bool {
-        if self.0.eval_pending_pool_writes().is_err() {
+        if self.0.is_gpu_sync_faulted() {
             return false;
         }
-        crate::array::memory::synchronize();
+        if let Err(e) = crate::transformer::paged_kv_cache_adapter::synchronize_gpu_streams_checked(
+            "prefix_disk_pool_blocks_begin",
+        ) {
+            self.0.mark_gpu_sync_faulted();
+            tracing::warn!(
+                target: "mlx_core::disk_tier",
+                "prefix disk capture aborted: GPU stream synchronize failed: {e}"
+            );
+            return false;
+        }
+        if let Err(e) = self.0.eval_pending_pool_writes() {
+            self.0.mark_gpu_sync_faulted();
+            tracing::warn!(
+                target: "mlx_core::disk_tier",
+                "prefix disk capture aborted: could not flush pending pool writes: {e}"
+            );
+            return false;
+        }
+        if let Err(e) = crate::transformer::paged_kv_cache_adapter::synchronize_gpu_streams_checked(
+            "prefix_disk_pool_blocks_begin_post_flush",
+        ) {
+            self.0.mark_gpu_sync_faulted();
+            tracing::warn!(
+                target: "mlx_core::disk_tier",
+                "prefix disk capture aborted: post-flush GPU stream synchronize failed: {e}"
+            );
+            return false;
+        }
         true
     }
 
@@ -2825,5 +2852,55 @@ mod tests {
 
         drop(disk);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn pool_blocks_begin_aborts_on_stream_sync_failure() {
+        let cfg = mlx_paged_attn::PagedAttentionConfig {
+            block_size: 8,
+            num_kv_heads: 1,
+            head_size: 64,
+            num_layers: 1,
+            ..mlx_paged_attn::PagedAttentionConfig::default()
+        };
+        let Ok(pool) = mlx_paged_attn::LayerKVPool::new_for_validation_only(
+            cfg,
+            4,
+            1,
+            mlx_paged_attn::metal::MetalDtype::Float16,
+        ) else {
+            return;
+        };
+        let allocator = Arc::new(std::sync::Mutex::new(mlx_paged_attn::BlockAllocator::new(
+            4, 4, 8,
+        )));
+        let mut adapter = PagedKVCacheAdapter::new(allocator, Arc::new(pool), 8).expect("adapter");
+        let mut blocks = PoolBlocks(&mut adapter);
+
+        for ctx in [
+            "prefix_disk_pool_blocks_begin",
+            "prefix_disk_pool_blocks_begin_post_flush",
+        ] {
+            {
+                let _armed = crate::array::fail_native_call_at(ctx, "synthetic gpu write failure");
+                assert!(
+                    !blocks.begin(&[]),
+                    "PoolBlocks::begin must return false when {ctx} fails"
+                );
+            }
+            assert!(
+                !blocks.begin(&[]),
+                "PoolBlocks::begin must stay latched after {ctx} failure until cache reset"
+            );
+            blocks
+                .0
+                .release_request_and_purge_prefix_cache()
+                .expect("purge clears fault latch");
+        }
+        assert!(
+            blocks.begin(&[]),
+            "PoolBlocks::begin must succeed after cache purge/reset"
+        );
     }
 }

@@ -17,7 +17,7 @@ use crate::engine::verification_budget::choose_verification_lengths;
 
 pub(super) const MAX_LANES: usize = super::super::super::LANES;
 pub(super) const MAX_ROWS_PER_LANE: usize = DRAFT_VERIFY_ROWS;
-pub(super) const MAX_WAVE_ROWS: usize = MAX_LANES * MAX_ROWS_PER_LANE;
+pub(super) const MAX_WAVE_ROWS: usize = super::super::VERIFY_LANE_MAX_TOTAL_ROWS;
 
 /// Qwen3.8-Flash-Next MoE routing geometry (512 routed experts, top-10/token).
 const MOE_NUM_EXPERTS: f64 = 512.0;
@@ -37,11 +37,21 @@ const PROPOSE_PER_EXTRA_LANE_MS: f64 = 0.55;
 /// Online EMA update weight (`alpha = 0.15`).
 const EMA_ALPHA: f64 = 0.15;
 /// Bounds for cross-width host-load propagation relative to each entry's cold
-/// prior (`base_prior(L, T)`): absorbs transient host-contention spikes for
-/// unvisited widths without erasing directly observed widths or inflating the
-/// unvisited AR baseline arbitrarily far above its prior.
-const PROPAGATE_MIN_RATIO: f64 = 0.75;
+/// prior (`base_prior(L, T)`): downward floor (`0.20`) lets fast Metal engines
+/// scale all unvisited widths down proportionally without freezing wide widths
+/// above narrow observed widths, while upward cap (`1.35`) bounds transient
+/// host-contention spikes without inflating the unvisited AR baseline arbitrarily.
+const PROPAGATE_MIN_RATIO: f64 = 0.20;
 const PROPAGATE_MAX_RATIO: f64 = 1.35;
+/// Default solo-tree marginal-cost ratio (`slope / base ≈ 0.073`), matching
+/// `TreeCostModel::QWEN4_MOE_DEFAULT` (`3.5 / 48.0`) until two distinct widths
+/// `>= 4` apart have been directly observed on lane 1.
+const DEFAULT_TREE_SLOPE_RATIO: f64 =
+    crate::models::qwen3_5::verify_tree::TreeCostModel::QWEN4_MOE_DEFAULT.slope_ms
+        / crate::models::qwen3_5::verify_tree::TreeCostModel::QWEN4_MOE_DEFAULT.base_ms;
+/// Minimum span (`max_t - min_t`) between observed lane-1 verify widths before
+/// fitting a live slope for `TreeCostModel`.
+const MIN_TREE_SLOPE_SPAN: usize = 4;
 /// Sanity bounds for wall-clock EMA samples (rejects clock glitches / stalls).
 const MIN_SAMPLE_MS: f64 = 0.05;
 const MAX_SAMPLE_MS: f64 = 60_000.0;
@@ -126,8 +136,17 @@ pub(super) struct WaveCostModel {
     /// Whether `(L, T)` has ever been directly observed (`false` = unvisited,
     /// tracks bounded multiplicative load scaling; `true` = keeps its own EMA).
     observed: [[bool; MAX_WAVE_ROWS + 1]; MAX_LANES + 1],
+    /// Prior-free per-width EMA (ms) for solo Metal verify trees (`L = 1`,
+    /// `T in 1..=MAX_WAVE_ROWS`), avoiding bias from the steep 1D `VERIFY_COST`
+    /// cold prior when calibrating `TreeCostModel`.
+    lane1_ema_ms: [f64; MAX_WAVE_ROWS + 1],
+    /// Direct verify observation counts at `(L = 1, T)`.
+    lane1_obs_count: [u32; MAX_WAVE_ROWS + 1],
     /// `propose_ms[L]` for `L in 1..=MAX_LANES`.
     propose_ms: [f64; MAX_LANES + 1],
+    /// Prior-free proposal EMA (ms) and count for solo Metal trees (`L = 1`).
+    lane1_propose_ema_ms: f64,
+    lane1_propose_count: u32,
     pending_verify: Option<PendingVerifyWave>,
 }
 
@@ -138,12 +157,21 @@ impl Default for WaveCostModel {
 }
 
 impl WaveCostModel {
+    fn max_rows_for_lanes(lanes: usize) -> usize {
+        if lanes == 1 {
+            MAX_WAVE_ROWS
+        } else {
+            (lanes * MAX_ROWS_PER_LANE).min(MAX_WAVE_ROWS)
+        }
+    }
+
     pub(super) fn new() -> Self {
         let mut verify_ms = [[0.0f64; MAX_WAVE_ROWS + 1]; MAX_LANES + 1];
         let mut propose_ms = [0.0f64; MAX_LANES + 1];
         for l in 1..=MAX_LANES {
             propose_ms[l] = prior_propose_ms(l);
-            for t in 1..=(l * MAX_ROWS_PER_LANE) {
+            let max_t = Self::max_rows_for_lanes(l);
+            for t in 1..=max_t {
                 verify_ms[l][t] = if l == 1 && t <= DRAFT_VERIFY_ROWS {
                     VERIFY_COST[t]
                 } else {
@@ -154,9 +182,121 @@ impl WaveCostModel {
         Self {
             verify_ms,
             observed: [[false; MAX_WAVE_ROWS + 1]; MAX_LANES + 1],
+            lane1_ema_ms: [0.0; MAX_WAVE_ROWS + 1],
+            lane1_obs_count: [0; MAX_WAVE_ROWS + 1],
             propose_ms,
+            lane1_propose_ema_ms: 0.0,
+            lane1_propose_count: 0,
             pending_verify: None,
         }
+    }
+
+    fn fit_tree_cost_model(&self) -> crate::models::qwen3_5::verify_tree::TreeCostModel {
+        let p1 = if self.lane1_propose_count > 0 {
+            self.lane1_propose_ema_ms
+        } else {
+            self.propose_ms[1]
+        };
+
+        let mut min_t = usize::MAX;
+        let mut max_t = 0usize;
+        let mut w_sum = 0.0f64;
+        let mut wt_sum = 0.0f64;
+        let mut wv_sum = 0.0f64;
+        for t in 1..=MAX_WAVE_ROWS {
+            let count = self.lane1_obs_count[t];
+            if count == 0 {
+                continue;
+            }
+            min_t = min_t.min(t);
+            max_t = max_t.max(t);
+            let w = f64::from(count.min(8));
+            w_sum += w;
+            wt_sum += w * (t as f64);
+            wv_sum += w * self.lane1_ema_ms[t];
+        }
+
+        let (base, slope) = if w_sum == 0.0 {
+            // Cold start: anchor scale to `verify_ms[1][1] + propose_ms[1]` with
+            // the calibrated `QWEN4_MOE_DEFAULT` slope/base ratio (~0.073).
+            let total_1 = self.verify_ms[1][1] + p1;
+            let base = (total_1 / (1.0 + DEFAULT_TREE_SLOPE_RATIO)).max(1.0);
+            let slope = (base * DEFAULT_TREE_SLOPE_RATIO).max(0.05);
+            (base, slope)
+        } else {
+            let t_bar = wt_sum / w_sum;
+            let v_bar = wv_sum / w_sum;
+            let total_bar = v_bar + p1;
+            let prior_base = (total_bar / (1.0 + DEFAULT_TREE_SLOPE_RATIO * t_bar)).max(1.0);
+            let prior_slope = (prior_base * DEFAULT_TREE_SLOPE_RATIO).max(0.05);
+            if max_t.saturating_sub(min_t) < MIN_TREE_SLOPE_SPAN {
+                // Fewer than two observed widths >= 4 apart: preserve the
+                // calibrated `slope/base` ratio anchored to the observed mean
+                // instead of fitting `(unvisited_c8 - c1) / 7`.
+                (prior_base, prior_slope)
+            } else {
+                // Weighted OLS across all directly observed lane-1 widths.
+                let mut s_tt = 0.0f64;
+                let mut s_tv = 0.0f64;
+                for t in min_t..=max_t {
+                    let count = self.lane1_obs_count[t];
+                    if count == 0 {
+                        continue;
+                    }
+                    let w = f64::from(count.min(8));
+                    let dt = (t as f64) - t_bar;
+                    let dv = self.lane1_ema_ms[t] - v_bar;
+                    s_tt += w * dt * dt;
+                    s_tv += w * dt * dv;
+                }
+                let fitted_slope = if s_tt > 0.0 { s_tv / s_tt } else { prior_slope };
+                let min_slope = (prior_base * 0.01).max(0.05);
+                let clamped_fitted = fitted_slope.clamp(min_slope, total_bar.max(1.0));
+                let min_end_count = self.lane1_obs_count[min_t].min(self.lane1_obs_count[max_t]);
+                let fit_weight = f64::from(min_end_count.min(2)) / 2.0;
+                let slope =
+                    (fit_weight * clamped_fitted + (1.0 - fit_weight) * prior_slope).max(0.05);
+                let base = (total_bar - slope * t_bar).max(1.0);
+                (base, slope)
+            }
+        };
+
+        crate::models::qwen3_5::verify_tree::TreeCostModel {
+            base_ms: base,
+            slope_ms: slope,
+            min_nodes: crate::models::qwen3_5::verify_tree::TreeCostModel::QWEN4_MOE_DEFAULT
+                .min_nodes,
+            bucketed: false,
+        }
+    }
+
+    /// Build a live-calibrated `TreeCostModel` for Metal solo verify trees from
+    /// this cost model's online 1L verify + propose curve (zero hardcoded GPU
+    /// core counts; respects `MLX_QWEN4_TREE_COST_*` env overrides).
+    pub(super) fn tree_cost_model(&self) -> crate::models::qwen3_5::verify_tree::TreeCostModel {
+        let mut model = self.fit_tree_cost_model();
+        if let Ok(v) = std::env::var("MLX_QWEN4_TREE_COST_BASE")
+            && let Ok(parsed) = v.trim().parse::<f64>()
+            && parsed.is_finite()
+            && parsed >= 0.0
+        {
+            model.base_ms = parsed;
+        }
+        if let Ok(v) = std::env::var("MLX_QWEN4_TREE_COST_SLOPE")
+            && let Ok(parsed) = v.trim().parse::<f64>()
+            && parsed.is_finite()
+            && parsed > 0.0
+        {
+            model.slope_ms = parsed;
+        }
+        if let Ok(v) = std::env::var("MLX_QWEN4_TREE_MIN_NODES")
+            && let Ok(parsed) = v.trim().parse::<usize>()
+        {
+            model.min_nodes = parsed.clamp(1, crate::models::qwen3_5::verify_tree::MAX_TREE_NODES);
+        }
+        model.bucketed =
+            super::tree_cuda::env_flag_default("MLX_QWEN4_TREE_BUCKETED", model.bucketed);
+        model
     }
 
     #[cfg(test)]
@@ -183,6 +323,16 @@ impl WaveCostModel {
         }
         let slot = &mut self.propose_ms[lanes];
         *slot = (1.0 - EMA_ALPHA) * *slot + EMA_ALPHA * elapsed_ms;
+        if lanes == 1 {
+            let count = self.lane1_propose_count;
+            let alpha = (1.0 / f64::from(count.saturating_add(1))).max(EMA_ALPHA);
+            self.lane1_propose_ema_ms = if count == 0 {
+                elapsed_ms
+            } else {
+                (1.0 - alpha) * self.lane1_propose_ema_ms + alpha * elapsed_ms
+            };
+            self.lane1_propose_count = count.saturating_add(1);
+        }
     }
 
     /// Cold prior for `(lanes, total_rows)` (`VERIFY_COST[T]` at `L = 1`).
@@ -195,7 +345,7 @@ impl WaveCostModel {
     }
 
     /// Record an observed verify wall time (ms) for `(lanes, total_rows)` with
-    /// EMA (`alpha = 0.15`), propagate a bounded host-load ratio (`[0.75, 1.35]`
+    /// EMA (`alpha = 0.15`), propagate a bounded host-load ratio (`[0.20, 1.35]`
     /// relative to `base_prior`) to unvisited entries in the same row `L`
     /// (without overwriting previously measured widths), and enforce monotonic
     /// `verify_ms[L][T] >= verify_ms[L][T - 1]`.
@@ -206,7 +356,7 @@ impl WaveCostModel {
         {
             return;
         }
-        let max_rows = lanes * MAX_ROWS_PER_LANE;
+        let max_rows = Self::max_rows_for_lanes(lanes);
         if !(1..=max_rows).contains(&total_rows) {
             return;
         }
@@ -238,6 +388,16 @@ impl WaveCostModel {
                 row[t] = row[t + 1];
             }
         }
+        if lanes == 1 {
+            let count = self.lane1_obs_count[total_rows];
+            let alpha = (1.0 / f64::from(count.saturating_add(1))).max(EMA_ALPHA);
+            self.lane1_ema_ms[total_rows] = if count == 0 {
+                elapsed_ms
+            } else {
+                (1.0 - alpha) * self.lane1_ema_ms[total_rows] + alpha * elapsed_ms
+            };
+            self.lane1_obs_count[total_rows] = count.saturating_add(1);
+        }
     }
 
     /// Record the start of an actual executed verify wave (`verify_mtp`) with
@@ -248,8 +408,9 @@ impl WaveCostModel {
         actual_total_rows: usize,
         now: Instant,
     ) {
+        let max_rows = (actual_lanes * MAX_ROWS_PER_LANE).min(MAX_WAVE_ROWS);
         if (1..=MAX_LANES).contains(&actual_lanes)
-            && (actual_lanes..=actual_lanes * MAX_ROWS_PER_LANE).contains(&actual_total_rows)
+            && (actual_lanes..=max_rows).contains(&actual_total_rows)
         {
             self.pending_verify = Some(PendingVerifyWave {
                 lanes: actual_lanes,
@@ -319,11 +480,28 @@ impl WaveCostModel {
                 .collect();
         }
 
+        let max_t = (n * MAX_ROWS_PER_LANE).min(MAX_WAVE_ROWS);
+
         if lanes.iter().all(|spec| !spec.adaptive) {
-            return lanes
+            let mut rows: Vec<usize> = lanes
                 .iter()
                 .map(|spec| spec.cap.min(MAX_ROWS_PER_LANE - 1) + 1)
                 .collect();
+            let mut total: usize = rows.iter().sum();
+            while total > max_t {
+                if let Some((idx, _)) = rows
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, r)| **r > 1)
+                    .max_by_key(|(_, r)| **r)
+                {
+                    rows[idx] -= 1;
+                    total -= 1;
+                } else {
+                    break;
+                }
+            }
+            return rows;
         }
 
         let per_lane_cond: Vec<Vec<f32>> = lanes
@@ -331,7 +509,6 @@ impl WaveCostModel {
             .map(|spec| conditional_probs(&spec.kept, spec.confidence, spec.cap))
             .collect();
 
-        let max_t = n * MAX_ROWS_PER_LANE;
         let propose_ms = self.propose_ms[n];
 
         // Pure adaptive wave: invoke the shared engine optimizer directly.
@@ -353,7 +530,8 @@ impl WaveCostModel {
             .unwrap_or_else(|| vec![1; n]);
         }
 
-        // Mixed wave: pin fixed-depth lanes at `cap_i + 1` rows and run the
+        // Mixed wave: pin fixed-depth lanes at `cap_i + 1` rows (clamped fairly
+        // if fixed lanes alone exceed `max_t - adaptive_lanes`) and run the
         // identical greedy prefix-survival allocation over adaptive lanes.
         let survival: Vec<Vec<f64>> = per_lane_cond
             .iter()
@@ -369,17 +547,32 @@ impl WaveCostModel {
             .collect();
 
         let mut drafts = vec![0usize; n];
-        let mut queries = 0usize;
-        let mut expected = 0.0f64;
+        let mut queries = n;
         for (i, spec) in lanes.iter().enumerate() {
             if !spec.adaptive {
                 let fixed_drafts = spec.cap.min(MAX_ROWS_PER_LANE - 1);
                 drafts[i] = fixed_drafts;
-                queries += fixed_drafts + 1;
-                expected += 1.0 + survival[i][..fixed_drafts].iter().sum::<f64>();
+                queries += fixed_drafts;
+            }
+        }
+        while queries > max_t {
+            if let Some((idx, _)) = drafts
+                .iter()
+                .enumerate()
+                .filter(|&(i, d)| !lanes[i].adaptive && *d > 0)
+                .max_by_key(|(_, d)| **d)
+            {
+                drafts[idx] -= 1;
+                queries -= 1;
             } else {
-                queries += 1;
-                expected += 1.0;
+                break;
+            }
+        }
+        let mut expected = 0.0f64;
+        for (i, spec) in lanes.iter().enumerate() {
+            expected += 1.0;
+            if !spec.adaptive {
+                expected += survival[i][..drafts[i]].iter().sum::<f64>();
             }
         }
 
@@ -460,7 +653,7 @@ mod tests {
 
         // Monotonic in T for every L in 1..=4, and steeper total cost at L=4 than L=1.
         for l in 1..=MAX_LANES {
-            for t in 2..=(l * MAX_ROWS_PER_LANE) {
+            for t in 2..=(l * MAX_ROWS_PER_LANE).min(MAX_WAVE_ROWS) {
                 assert!(
                     model.verify_cost(l, t) > model.verify_cost(l, t - 1),
                     "L={l} T={t}: verify cost must strictly increase"
@@ -483,7 +676,7 @@ mod tests {
     fn online_ema_updates_and_enforces_monotonicity_both_directions() {
         let mut model = WaveCostModel::new();
         let l = 4;
-        let max_t = l * MAX_ROWS_PER_LANE;
+        let max_t = (l * MAX_ROWS_PER_LANE).min(MAX_WAVE_ROWS);
 
         // 1. Upward shock at T=8 pushes T=9..=16 up to maintain verify_ms[4][T] >= verify_ms[4][T-1].
         let before_8 = model.verify_cost(l, 8);
@@ -560,7 +753,7 @@ mod tests {
         use super::super::{DraftRecord, KEPT_PRIOR};
 
         let model = WaveCostModel::new();
-        let adaptive_40 = [0.40, 0.0, 0.0];
+        let adaptive_40 = [0.40, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
 
         // Baseline with a fresh (unobserved) fixed 4-row lane carrying the optimistic
         // startup prior (`KEPT_PRIOR`, ~3.79 expected tokens/wave): adding a 40%
@@ -631,9 +824,9 @@ mod tests {
     #[test]
     fn joint_ragged_selection_allocates_rows_by_marginal_moe_efficiency() {
         let model = WaveCostModel::new();
-        let hot = [0.95, 0.92, 0.90];
-        let uncertain = [0.35, 0.30, 0.25];
-        let dead = [0.15, 0.10, 0.05];
+        let hot = [0.95, 0.92, 0.90, 0.88, 0.86, 0.84, 0.82];
+        let uncertain = [0.35, 0.30, 0.25, 0.20, 0.15, 0.10, 0.05];
+        let dead = [0.15, 0.10, 0.05, 0.05, 0.05, 0.05, 0.05];
 
         // 1. 2 hot + 2 uncertain lanes at L=4: picks [4, 4, 1, 1] instead of wasting 16 rows!
         let mixed_hot_uncertain = [
@@ -784,7 +977,7 @@ mod tests {
             "L=4 T=16 prior out of measured range: {base_full:.2} ms"
         );
 
-        let hot = [0.95, 0.92, 0.90];
+        let hot = [0.95, 0.92, 0.90, 0.88, 0.86, 0.84, 0.82];
         let four_hot = [
             WaveLaneSpec {
                 kept: hot,
@@ -859,7 +1052,7 @@ mod tests {
     fn sustained_wide_only_slowdown_bounds_ar_inflation_and_reduces_verify_width() {
         let mut model = WaveCostModel::new();
         let base_ar = model.verify_cost(4, 4);
-        let moderate = [0.75, 0.75, 0.75];
+        let moderate = [0.75; DRAFT_VERIFY_ROWS - 1];
         let four_moderate = [
             WaveLaneSpec {
                 kept: moderate,
@@ -908,6 +1101,187 @@ mod tests {
         assert!(
             total_rows < 16,
             "sustained 160ms wide-only slowdown on 0.75 keep-rate lanes must reduce width below 16, got {chosen:?}"
+        );
+    }
+
+    #[test]
+    fn m8_wave_cost_model_reaches_8_on_1l_16_on_2l_and_caps_4l_at_16() {
+        let model = WaveCostModel::new();
+        let hot = [0.98, 0.96, 0.95, 0.94, 0.92, 0.90, 0.88];
+
+        // 1L reaches full M=8 (1 anchor + 7 proposals).
+        let one_hot = [WaveLaneSpec {
+            kept: hot,
+            confidence: None,
+            cap: 7,
+            adaptive: true,
+        }];
+        assert_eq!(model.select_wave_rows(&one_hot), vec![8]);
+
+        // 2L reaches [8, 8] = 16 total rows.
+        let two_hot = [
+            WaveLaneSpec {
+                kept: hot,
+                confidence: None,
+                cap: 7,
+                adaptive: true,
+            },
+            WaveLaneSpec {
+                kept: hot,
+                confidence: None,
+                cap: 7,
+                adaptive: true,
+            },
+        ];
+        assert_eq!(model.select_wave_rows(&two_hot), vec![8, 8]);
+
+        // 4L adaptive with cap=7 caps total wave rows at MAX_WAVE_ROWS (16).
+        let four_hot = [
+            WaveLaneSpec {
+                kept: hot,
+                confidence: None,
+                cap: 7,
+                adaptive: true,
+            },
+            WaveLaneSpec {
+                kept: hot,
+                confidence: None,
+                cap: 7,
+                adaptive: true,
+            },
+            WaveLaneSpec {
+                kept: hot,
+                confidence: None,
+                cap: 7,
+                adaptive: true,
+            },
+            WaveLaneSpec {
+                kept: hot,
+                confidence: None,
+                cap: 7,
+                adaptive: true,
+            },
+        ];
+        let chosen_4l = model.select_wave_rows(&four_hot);
+        assert_eq!(chosen_4l.iter().sum::<usize>(), MAX_WAVE_ROWS);
+        assert_eq!(chosen_4l, vec![4, 4, 4, 4]);
+
+        // 4L fixed with cap=7 fairly trims total wave rows to MAX_WAVE_ROWS (16).
+        let four_fixed: Vec<WaveLaneSpec<'_>> = four_hot
+            .into_iter()
+            .map(|s| WaveLaneSpec {
+                adaptive: false,
+                ..s
+            })
+            .collect();
+        let fixed_4l = model.select_wave_rows(&four_fixed);
+        assert_eq!(fixed_4l.iter().sum::<usize>(), MAX_WAVE_ROWS);
+        assert_eq!(fixed_4l, vec![4, 4, 4, 4]);
+    }
+
+    #[test]
+    fn fast_metal_narrow_observations_do_not_inflate_tree_slope_or_lock_at_t2() {
+        // Geometric chain of expected per-node acceptances at q = 0.80 (`T in 1..=16`).
+        let mut estimates = [0.0f32; MAX_WAVE_ROWS];
+        let mut prob = 1.0f32;
+        for slot in &mut estimates {
+            *slot = prob;
+            prob *= 0.80;
+        }
+
+        // 1. Cold start must already produce a realistic slope/base ratio (~0.073)
+        //    and select T* >= 8 on q = 0.80.
+        let mut model = WaveCostModel::new();
+        let cold_tree = model.fit_tree_cost_model();
+        assert!(
+            (cold_tree.slope_ms / cold_tree.base_ms - DEFAULT_TREE_SLOPE_RATIO).abs() < 1e-6,
+            "cold tree_cost_model slope/base drifted: {cold_tree:?}"
+        );
+        assert!(
+            cold_tree.choose_tree_size(&estimates) >= 8,
+            "cold tree_cost_model must pick T* >= 8 on q=0.80, got {} ({cold_tree:?})",
+            cold_tree.choose_tree_size(&estimates)
+        );
+
+        // 2. Fast Metal observations at narrow widths (`verify_ms = 12..18 ms`,
+        //    `propose_ms = 2.5 ms` at T = 2, 3, 4): unvisited widths must scale
+        //    proportionally without freezing verify_ms[1][8] at 0.75 * prior, and
+        //    tree_cost_model must NOT inflate slope/base or lock at T* = 2.
+        for _ in 0..25 {
+            model.observe_propose(1, 2.5);
+            model.observe_verify(1, 2, 12.0);
+            model.observe_verify(1, 3, 15.0);
+            model.observe_verify(1, 4, 18.0);
+        }
+        assert!(
+            model.verify_cost(1, 8) < VERIFY_COST[8] * 0.60,
+            "unvisited verify_ms[1][8] must scale down proportionally with fast Metal, got {:.2} vs cold {:.2}",
+            model.verify_cost(1, 8),
+            VERIFY_COST[8]
+        );
+        let narrow_tree = model.fit_tree_cost_model();
+        let narrow_ratio = narrow_tree.slope_ms / narrow_tree.base_ms;
+        assert!(
+            narrow_ratio <= DEFAULT_TREE_SLOPE_RATIO + 1e-6,
+            "narrow fast Metal observations must NOT inflate slope/base: got {narrow_ratio:.4} ({narrow_tree:?})"
+        );
+        let chosen_narrow = narrow_tree.choose_tree_size(&estimates);
+        assert!(
+            chosen_narrow >= 8,
+            "narrow fast Metal observations must pick T* >= 8 on q=0.80 (never locked at T*=2), got {chosen_narrow} ({narrow_tree:?})"
+        );
+
+        // 3. Extreme fast T = 2 only (`9.0 ms`, `propose = 2.5 ms`) — the exact
+        //    slope-runaway repro that previously produced slope/base = 0.823 -> T* = 2.
+        let mut fast_t2 = WaveCostModel::new();
+        for _ in 0..30 {
+            fast_t2.observe_propose(1, 2.5);
+            fast_t2.observe_verify(1, 2, 9.0);
+        }
+        assert!(
+            fast_t2.verify_cost(1, 1) < fast_t2.verify_cost(1, 2),
+            "unvisited verify_ms[1][1] must scale cleanly below observed T=2: {:.2} vs {:.2}",
+            fast_t2.verify_cost(1, 1),
+            fast_t2.verify_cost(1, 2)
+        );
+        assert!(
+            fast_t2.verify_cost(1, 8) < VERIFY_COST[8] * 0.45,
+            "unvisited verify_ms[1][8] must scale down proportionally: got {:.2}",
+            fast_t2.verify_cost(1, 8)
+        );
+        let fast_t2_tree = fast_t2.fit_tree_cost_model();
+        assert!(
+            fast_t2_tree.choose_tree_size(&estimates) >= 8,
+            "fast T=2-only observations must still pick T* >= 8 on q=0.80, got {} ({fast_t2_tree:?})",
+            fast_t2_tree.choose_tree_size(&estimates)
+        );
+
+        // 4. Wide observations up to MAX_WAVE_ROWS (16) on a flat Metal curve
+        //    (`T=4: 16 ms, T=8: 20 ms, T=12: 24 ms, T=16: 28 ms`) are recorded
+        //    (not dropped past DRAFT_VERIFY_ROWS=8) and fit the true ~1.0 ms/node slope.
+        let mut wide = WaveCostModel::new();
+        for _ in 0..10 {
+            wide.observe_propose(1, 2.5);
+            wide.observe_verify(1, 4, 16.0);
+            wide.observe_verify(1, 8, 20.0);
+            wide.observe_verify(1, 12, 24.0);
+            wide.observe_verify(1, 16, 28.0);
+        }
+        assert!(
+            wide.verify_cost(1, 16) > 0.0
+                && wide.verify_cost(1, 16) < prior_verify_ms(1, 16) * 0.65,
+            "T=16 lane-1 verify observations must be recorded, got {:.2}",
+            wide.verify_cost(1, 16)
+        );
+        let wide_tree = wide.fit_tree_cost_model();
+        assert!(
+            (wide_tree.slope_ms - 1.0).abs() < 0.05 && (wide_tree.base_ms - 14.5).abs() < 0.2,
+            "live OLS fit on flat Metal curve must track (base=14.5, slope=1.0), got {wide_tree:?}"
+        );
+        assert!(
+            wide_tree.choose_tree_size(&estimates) >= 8,
+            "flat live Metal curve must select T* >= 8 on q=0.80, got {} ({wide_tree:?})",
+            wide_tree.choose_tree_size(&estimates)
         );
     }
 }

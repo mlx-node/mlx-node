@@ -279,6 +279,8 @@ pub(crate) struct Snapshot {
         [u64; 8],
     )>,
     pub speculation_owners: usize,
+    /// [`HybridSchedulerBackend::warmup_state_rows`].
+    pub family: Vec<(&'static str, Vec<u64>)>,
     pub books: ModelBooks,
 }
 
@@ -330,6 +332,7 @@ impl Snapshot {
                 )
             }),
             speculation_owners: inner.scheduled_speculation_owners(),
+            family: inner.warmup_state_rows(),
             books: inner
                 .memory_governor()
                 .map(|governor| governor.model_books(inner.memory_model()))
@@ -377,6 +380,13 @@ impl Snapshot {
             "speculation owners",
             self.speculation_owners == before.speculation_owners,
         );
+        if self.family.len() == before.family.len() {
+            for (now, was) in self.family.iter().zip(&before.family) {
+                row(now.0, now == was);
+            }
+        } else {
+            row("family state", false);
+        }
         rows
     }
 }
@@ -608,9 +618,7 @@ fn attempt<B: HybridSchedulerBackend>(
     let before = Snapshot::take(&inner);
     let block_size = inner.scheduler_block_size()?.max(1);
     let vocab = inner.token_vocab_size();
-    if let Some(adapter) = inner.paged_adapter_mut() {
-        adapter.set_growth_hold(true);
-    }
+    inner.set_pool_growth_hold(true);
     let (sender, idle) = tokio::sync::mpsc::unbounded_channel::<ModelCommand<B::FamilyCommand>>();
     drop(sender);
     let mut run = Run {
@@ -643,9 +651,7 @@ fn attempt<B: HybridSchedulerBackend>(
     let preempted = run.scratch.preemptions() > 0;
     let (finalized, refused, trace) = (run.finalized, run.refused, std::mem::take(&mut run.trace));
     let (mut inner, next_seq_id) = run.scratch.into_parts();
-    if let Some(adapter) = inner.paged_adapter_mut() {
-        adapter.set_growth_hold(false);
-    }
+    inner.set_pool_growth_hold(false);
     crate::array::memory::synchronize_and_clear_cache_checked("load warm-up")?;
     let peak_bytes = crate::array::memory::get_peak_memory();
     let rows = Snapshot::take(&inner).differs(&before);
@@ -948,8 +954,8 @@ impl<B: HybridSchedulerBackend> Run<'_, B> {
     }
 
     /// Steps C: the row classes as pinned slices, packed into turns of at
-    /// most the slice rows that fit; one decode step after each turn's last
-    /// slice.
+    /// most the slice rows that fit, drafting turns when the family's turns
+    /// draft; one decode step after each turn's last slice.
     fn classes(&mut self) -> Result<()> {
         let mut pending: std::collections::VecDeque<u32> = self.plan.classes().into();
         let mut limited = false;
@@ -981,7 +987,12 @@ impl<B: HybridSchedulerBackend> Run<'_, B> {
                 ends.push(end);
             }
             let breaks = ends[..ends.len() - 1].to_vec();
-            let ran = match self.admit(total, breaks, None)? {
+            let drafts = self
+                .scratch
+                .inner
+                .warmup_classes_draft()
+                .then_some(LONG_DRAFTS);
+            let ran = match self.admit(total, breaks, drafts)? {
                 Some(seq_id) => self.class_slices(seq_id, &ends)?,
                 None => 0,
             };

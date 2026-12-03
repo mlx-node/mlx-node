@@ -1,4 +1,4 @@
-import { run } from '@/data/portato-run';
+import { workModel } from '@/data/portato-run';
 import { ChatFrame } from '@dashboard/components/arc-x/chat-frame/chat-frame';
 import { ChatThread } from '@dashboard/components/chat-thread';
 import { CHAT } from '@dashboard/lib/chat-strings';
@@ -8,14 +8,14 @@ import { OpenFolderChip } from '@dashboard/pages/chat/work/folder-chip';
 import { AppWindow } from './AppWindow';
 import { composer, listPane, REMOVE, threadMenu } from './chat-parts';
 import { noop } from './still';
-import { askCalls, editMarks, permissionChip, work, workGroups } from './work-parts';
+import { askCalls, permissionChip, sliceMarks, work, workGroups } from './work-parts';
 
 /**
- * Portato's whole Work window: the folder and Auto chips and the Activity toggle in the bar, the folder group in the
- * list, the Auto chip in the message box. The thread is the tail of the recorded run, from the answer that starts
- * "Found a bug." to the end (the part the recorder keeps), so the window needs no scrolling. The whole run
- * shown at its end would need a scroll position, and WebKit does not start a reversed scroller at its end reliably
- * (it lands 0 to 109 px off, depending on when the fonts arrive), so the bar would cut a row there.
+ * Portato's whole Work window: the folder and mode chips and the Activity toggle in the bar, the folder group in the
+ * list, the mode chip in the message box. The thread is the slice of the recorded run the recorder keeps (the end of
+ * its first turn, from the answer that starts "Verified:"), so the window needs no scrolling. The whole run shown at
+ * its end would need a scroll position, and WebKit does not start a reversed scroller at its end reliably (it lands 0
+ * to 109 px off, depending on when the fonts arrive), so the bar would cut a row there.
  */
 export function WorkWindow({ height }: { height: number }) {
   return (
@@ -42,7 +42,7 @@ export function WorkWindow({ height }: { height: number }) {
         listLabel={CHAT.conversations}
         listOpen
         onListOpenChange={noop}
-        dock={composer(work.contextUsed, true, permissionChip('composer'))}
+        dock={composer(work.contextUsed, true, permissionChip('composer'), workModel)}
       >
         <ChatThread
           mode="work"
@@ -50,9 +50,9 @@ export function WorkWindow({ height }: { height: number }) {
           turns={work.turns}
           turn={null}
           lastEnd={null}
-          model={run.model.checkpoint}
+          model={work.model}
           folder={work.folder}
-          marks={editMarks()}
+          marks={sliceMarks}
           askCalls={askCalls}
         />
       </ChatFrame>

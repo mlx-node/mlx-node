@@ -96,6 +96,7 @@ pub(super) fn fixture_host() -> HostMemory {
         purgeable: 0,
         wired: 2 << 30,
         compressor: 1 << 30,
+        ..HostMemory::default()
     }
 }
 
@@ -191,14 +192,25 @@ pub(super) fn bank_gate(host: &HostMemory, anonymous_need: u64, margin: u64) -> 
 
 /// [`bank_gate`] on a host that already holds `own` bytes of this model:
 /// they leave the host's non-reclaimable number first, so the gate reads
-/// the host as a load that held none of them did.
+/// the host as a load that held none of them did. Under normal macOS memory
+/// pressure, other processes' remaining non-purgeable anonymous pages also
+/// receive Splash's conservative `spare` compression credit (`<= 25%`, `0`
+/// under Warning/Critical or poor compressor ratio).
 pub(super) fn bank_gate_beside(
     host: &HostMemory,
     own: u64,
     anonymous_need: u64,
     margin: u64,
 ) -> BankGate {
-    let non_reclaimable = host.non_reclaimable().saturating_sub(own);
+    let raw_non_reclaimable = host.non_reclaimable().saturating_sub(own);
+    // Only credit the *other* processes' remaining anonymous pages, never
+    // double-crediting `own`.
+    let other_anon = host
+        .anonymous
+        .saturating_sub(host.purgeable)
+        .saturating_sub(own);
+    let credit = host.compressible_spare_credit_for(other_anon);
+    let non_reclaimable = raw_non_reclaimable.saturating_sub(credit);
     BankGate {
         bank_budget: host
             .physical
@@ -693,6 +705,40 @@ pub(crate) fn row_state_bytes(c: &super::config::Config) -> u64 {
     row_state_parts(c).iter().sum()
 }
 
+/// Transient per-lane wave scratch allocated by zero-clone `VerifyLaneTicket`
+/// and `MetalPendingGdn` for up to `rows` speculative verify rows: one settled
+/// recurrent+conv frontier (`row_state_bytes`, ~110.3 MiB on Qwen3.8-Flash-Next,
+/// transiently live in `GdnVerifyTape::Deferred` beside the lane's pre-wave
+/// state until `commit_mtp` / `commit_tree_metal` replaces it) plus the
+/// per-row GDN/PLE/QSA/tap tape (~10.8 MiB at `rows = 8`, total ~121.1 MiB/lane
+/// vs `8 * row_state_bytes` ~882 MiB/lane).
+pub(crate) fn verify_wave_scratch_bytes(c: &super::config::Config, rows: usize) -> u64 {
+    let linear = (0..c.num_hidden_layers).filter(|&i| c.linear(i)).count();
+    let full = c.num_hidden_layers.saturating_sub(linear);
+    let qkv_width = 2 * c.linear_num_key_heads * c.linear_key_head_dim
+        + c.linear_num_value_heads * c.linear_value_head_dim;
+    let gdn_per_row = qkv_width * STATE_ACTIVATION_BYTES
+        + c.linear_num_key_heads * c.linear_key_head_dim * STATE_ACTIVATION_BYTES
+        + c.linear_num_value_heads * c.linear_value_head_dim * STATE_ACTIVATION_BYTES
+        + c.linear_num_value_heads * 4 * 2;
+    let gdn_tape = (linear as u64)
+        .saturating_mul(rows as u64)
+        .saturating_mul(gdn_per_row as u64);
+    let ple_tape = (c.ple_layer_ids.len() as u64)
+        .saturating_mul(rows as u64)
+        .saturating_mul((c.hc_count * c.hidden_size * STATE_ACTIVATION_BYTES) as u64);
+    let qsa_tape = (full as u64)
+        .saturating_mul(rows as u64)
+        .saturating_mul((c.indexer_head_dim * STATE_ACTIVATION_BYTES) as u64);
+    let hidden_and_taps = (rows as u64)
+        .saturating_mul(((c.hc_count + 5) * c.hidden_size * STATE_ACTIVATION_BYTES) as u64);
+    row_state_bytes(c)
+        .saturating_add(gdn_tape)
+        .saturating_add(ple_tape)
+        .saturating_add(qsa_tape)
+        .saturating_add(hidden_and_taps)
+}
+
 /// F32 draft-layer K/V per token.
 pub(super) fn draft_kv_bytes_per_token(c: &super::config::Config) -> u64 {
     (c.num_key_value_heads * c.head_dim * 8) as u64
@@ -837,11 +883,31 @@ pub(super) fn pool_release_requirements(
     (effective_want, min_positive)
 }
 
+/// Cached GDN recurrent storage across all linear layers: per-32 symmetric
+/// INT8 codes + BF16 scales (`1.0625 B/elem`) when `linear_key_head_dim` is
+/// a non-zero multiple of `STATE_CODEC_BLOCK` (32) and
+/// `MLX_QWEN4_PREFIX_STATE_FP32` is not set, else FP32 (`4 B/elem`).
+pub(super) fn cached_recurrent_bytes(c: &super::config::Config) -> u64 {
+    let linear = (0..c.num_hidden_layers).filter(|&i| c.linear(i)).count();
+    let nh = c.linear_num_value_heads;
+    let vd = c.linear_value_head_dim;
+    let kd = c.linear_key_head_dim;
+    let block = crate::array::state_codec::STATE_CODEC_BLOCK;
+    let bytes =
+        if !super::decoder::prefix_state_fp32_enabled() && kd > 0 && kd.is_multiple_of(block) {
+            linear * nh * vd * (kd + 2 * (kd / block))
+        } else {
+            linear * nh * vd * kd * 4
+        };
+    bytes as u64
+}
+
 /// One stored state at a grid line: the cell without indexer keys waiting
-/// for a block (none wait at a multiple of the compress ratio).
+/// for a block (none wait at a multiple of the compress ratio), using
+/// INT8-quantized cached recurrent matrices when `linear_key_head_dim % 32 == 0`.
 pub(super) fn state_cell_bytes(c: &super::config::Config) -> u64 {
-    let [conv, recurrent, ple, _] = row_state_parts(c);
-    conv + recurrent + ple
+    let [conv, _, ple, _] = row_state_parts(c);
+    conv + cached_recurrent_bytes(c) + ple
 }
 
 /// An encoded state's header (shapes, dtypes, index blocks) at most.

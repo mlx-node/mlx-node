@@ -6,9 +6,11 @@ use super::{Inner, Step, prefix_state};
 use crate::array::MxArray;
 use crate::engine::backend::{PagedBackend, PagedPrefix};
 use crate::engine::hybrid_scheduler::{
-    HybridSchedulerBackend, HybridStepExecutor, NoRestoreTicket, ScheduledStateCapacity,
+    HybridSchedulerBackend, HybridStepExecutor, NoRestoreTicket, ScheduledPrefillPass,
+    ScheduledSoloTreeVerifyRequest, ScheduledSoloTreeVerifyResult, ScheduledStateCapacity,
 };
 use crate::engine::paged_stepper::PagedStepper;
+use crate::engine::scheduler::MeasuredConfig;
 use crate::models::qwen3_5::dflash2_state::store::{EntryId, StoreHit};
 use crate::stream::{DeviceType, Stream};
 use crate::transformer::paged_kv_cache_adapter::{PagedKVCacheAdapter, SeqId};
@@ -658,94 +660,9 @@ impl PagedBackend for Inner {
         })
     }
     fn paged_prefill(&mut self, tokens: &[u32], _: &Prefix, stream: Stream) -> Result<MxArray> {
-        record_base_gpu_stream(Stream::default(DeviceType::Gpu));
-        let base = self.decoder.history.len();
-        if self.media_prefill.is_some() {
-            if let Err(err) = self.prepare_media_suffix_embeddings(base, tokens) {
-                stream.synchronize();
-                if let Some(adapter) = &mut self.decoder.paged {
-                    drain_paged_writes_before_release(adapter);
-                } else {
-                    synchronize_gpu_streams();
-                }
-                stream.synchronize();
-                return Err(err);
-            }
-            if let Some(media) = self.media_prefill.as_mut() {
-                media.raw_images.clear();
-            }
-        }
-        let result = {
-            let _context = crate::stream::StreamContext::new(stream);
-            let seq = self.active_seq.unwrap_or(0);
-            (|| -> Result<MxArray> {
-                let base = self.decoder.history.len();
-                let grid = self.decoder.prefill_slice_size();
-                let limit = self
-                    .decoder
-                    .group_limit(base, tokens.len())
-                    .unwrap_or(super::decoder::GroupLimit::Windows(1));
-                let runs = self
-                    .prefix_states
-                    .turns
-                    .get(&seq)
-                    .filter(|_| self.media_prefill.is_none())
-                    .map(|turn| turn.runs(base, base + tokens.len(), grid, limit));
-                let logits = if let Some(runs) = runs {
-                    // Group mode follows the direct-fill state at execution time; a
-                    // group holds only whole windows of the turn's passes.
-                    let mut logits = None;
-                    for run in runs {
-                        let (from, to) = (run[0].0, run[run.len() - 1].1);
-                        let group =
-                            run.len() > 1 && self.decoder.group_limit(from, to - from).is_some();
-                        logits = Some(if group {
-                            let windows: Vec<&[u32]> = run
-                                .iter()
-                                .map(|&(start, end)| &tokens[start - base..end - base])
-                                .collect();
-                            let logits =
-                                self.prefill_group_run(seq, &windows, to == base + tokens.len())?;
-                            let cut_ok = self
-                                .prefix_states
-                                .turns
-                                .get(&seq)
-                                .is_some_and(|turn| turn.cold_pass(from, to));
-                            self.reach_prefix_point(seq, to, cut_ok);
-                            logits
-                        } else {
-                            self.prefill_windows(seq, tokens, from - base, to - base)?
-                        });
-                    }
-                    logits.ok_or_else(|| Error::from_reason("Qwen4 empty paged prefill"))?
-                } else if self.media_prefill.is_none()
-                    && let Some(limit) = self.decoder.group_limit(base, tokens.len())
-                {
-                    self.prefill_group_part(seq, tokens, limit)?
-                } else {
-                    self.prefill_windows(seq, tokens, 0, tokens.len())?
-                };
-                self.close_prefill_owner(seq);
-                logits.squeeze(Some(&[1]))
-            })()
-        };
-        if result.is_err() {
-            stream.synchronize();
-            if let Some(adapter) = &mut self.decoder.paged {
-                drain_paged_writes_before_release(adapter);
-            } else {
-                synchronize_gpu_streams();
-            }
-            stream.synchronize();
-        } else if !crate::accelerator::host_has_metal()
-            && !crate::engine::persistence::compiled_forward_backend_available()
-            && super::cuda_qwen4_fast_enabled()
-            && crate::array::get_cache_memory()
-                > crate::accelerator::cuda_cache_clear_threshold_bytes()
-        {
-            crate::array::clear_cache();
-        }
-        result
+        let total_prompt_len = self.decoder.history.len() + tokens.len();
+        self.paged_prefill_with_options(tokens, &[], true, total_prompt_len, stream)?
+            .ok_or_else(|| Error::from_reason("Qwen4 paged prefill produced no logits"))
     }
     fn begin_paged_decode(&mut self) -> Result<Self::PagedDecode<'_>> {
         Ok(PagedStepper(Step(self)))
@@ -916,7 +833,9 @@ impl PagedBackend for Inner {
     fn abort_paged_turn(&mut self) {
         let seq = self.active_seq.unwrap_or(0);
         self.exclusive_draft_armed = false;
+        self.prefill_runs.remove(&seq);
         self.abort_scheduled_solo_verify_tree_impl(seq);
+        self.abort_scheduled_solo_verify_tree_metal(seq);
         self.discard_bf16_decode_checkpoint(seq);
         self.close_prefix_turn(seq);
         if let Some(adapter) = &mut self.decoder.paged {
@@ -1429,7 +1348,17 @@ impl Inner {
         if publish && points.is_empty() {
             states.counters.skipped_no_points += 1;
         }
-        let last = points.last().map_or(0, |point| point.row);
+        let last = if publish {
+            let deepest_end = ends
+                .iter()
+                .rev()
+                .copied()
+                .find(|&end| end < tokens.len() && end.is_multiple_of(prefix_state::BLOCK_ROWS))
+                .unwrap_or(0);
+            points.last().map_or(0, |point| point.row).max(deepest_end)
+        } else {
+            0
+        };
         let blocks = last / prefix_state::BLOCK_ROWS;
         keys.truncate(blocks);
         let chain = if blocks == 0 || keys.len() < blocks {
@@ -1453,14 +1382,17 @@ impl Inner {
             prefix_state::Turn {
                 salt,
                 prompt_len: tokens.len(),
+                publish,
                 is_media,
                 resume,
+                last_end: resume,
                 ends,
                 lineage: tokens[..last].to_vec(),
                 canonical: chain.len() == blocks,
                 chain,
                 keys,
                 points,
+                dynamic_points: std::collections::HashSet::new(),
                 cursor: 0,
                 reached_replay: false,
                 uses,
@@ -1770,6 +1702,7 @@ impl Inner {
         if !self.prefix_states.store.promote(id, staged.cell) {
             return None;
         }
+        self.prefix_states.bump_probe_generation();
         self.grow_for_restore(tokens, keys, salt, row)?;
         if let Some(disk) = self.disk.as_ref() {
             disk.note_restored();
@@ -1947,13 +1880,13 @@ impl Inner {
         // registration all succeeded, so evict only the planned minimal idle
         // rows and RAM states now.
         self.evict_planned_idle_rows(seq, &idle_victims);
+        for id in victims {
+            self.prefix_states.release(id);
+        }
         let states = &mut self.prefix_states;
         let Some(turn) = states.turns.get_mut(&seq) else {
             return;
         };
-        for id in victims {
-            prefix_state::release(&mut states.store, &mut states.counters, id);
-        }
         let cell_res = match media_meta {
             Some((rope_delta, digests, media_prompt_len)) => {
                 self.decoder
@@ -2001,7 +1934,13 @@ impl Inner {
             }
         };
         states.counters.published += 1;
-        let is_replay = turn.points.last().is_some_and(|last| last.row == row);
+        let is_replay = !turn.dynamic_points.contains(&row)
+            && turn
+                .points
+                .iter()
+                .rev()
+                .find(|p| !turn.dynamic_points.contains(&p.row))
+                .is_some_and(|last| last.row == row);
         if point.checkpoint {
             if let Some(old) = turn.checkpoint.replace(id)
                 && old != id
@@ -2035,6 +1974,7 @@ impl Inner {
             disk.top_up(seq, adapter);
         }
         self.telemetry.sync(states);
+        states.bump_probe_generation();
         tracing::debug!(
             target: "mlx_core::qwen4_exp::prefix",
             seq,
@@ -2105,6 +2045,7 @@ impl Inner {
         });
         if should_remove && self.prefix_states.store.remove(id) {
             self.prefix_states.counters.retired += 1;
+            self.prefix_states.bump_probe_generation();
         }
     }
 
@@ -2251,7 +2192,7 @@ impl Inner {
         self.evict_planned_idle_rows(seq, &idle_victims);
         let states = &mut self.prefix_states;
         for victim in victims {
-            prefix_state::release(&mut states.store, &mut states.counters, victim);
+            states.release(victim);
         }
         let lineage = Lineage {
             tokens: &self.decoder.history[..depth],
@@ -2283,6 +2224,7 @@ impl Inner {
         };
         if is_new {
             states.counters.published += 1;
+            states.bump_probe_generation();
         }
         let old = states.decode_tracks.get_mut(&seq).and_then(|t| {
             if is_cp {
@@ -2512,6 +2454,7 @@ impl Inner {
         }
         // Promote disposable Checkpoint -> durable Ordinary RAM state.
         self.prefix_states.store.reuse(cp_id, false);
+        self.prefix_states.bump_probe_generation();
         let grid = self.decoder.prefill_slice_size();
         if let (Some(disk), Some(adapter)) = (self.disk.as_mut(), self.decoder.paged.as_mut()) {
             disk.drops(memory_drops(&self.prefix_states.counters));
@@ -2554,7 +2497,128 @@ impl Inner {
             prompt_tokens.saturating_sub(cached_prefix) as usize,
         )?;
         let lone = self.open_turns.len() <= 1 && !self.exclusive_turn;
-        (limit == super::decoder::GroupLimit::Whole || lone).then_some(limit)
+        lone.then_some(limit)
+    }
+
+    fn paged_prefill_with_options(
+        &mut self,
+        tokens: &[u32],
+        next_hint: &[u32],
+        project_final: bool,
+        total_prompt_len: usize,
+        stream: Stream,
+    ) -> Result<Option<MxArray>> {
+        record_base_gpu_stream(Stream::default(DeviceType::Gpu));
+        let base = self.decoder.history.len();
+        if self.media_prefill.is_some() {
+            if let Err(err) = self.prepare_media_suffix_embeddings(base, tokens) {
+                stream.synchronize();
+                if let Some(adapter) = &mut self.decoder.paged {
+                    drain_paged_writes_before_release(adapter);
+                } else {
+                    synchronize_gpu_streams();
+                }
+                stream.synchronize();
+                return Err(err);
+            }
+            if let Some(media) = self.media_prefill.as_mut() {
+                media.raw_images.clear();
+            }
+        }
+        let seq = self.active_seq.unwrap_or(0);
+        let skip_before = self.draft_tap_skip_before_row(seq, Some(total_prompt_len));
+        self.decoder.set_hidden_taps_skip_before_row(skip_before);
+        let prev_capture = self
+            .decoder
+            .set_capture_chunk_hidden(self.mtp_tracking(seq));
+        let result = {
+            let _context = crate::stream::StreamContext::new(stream);
+            (|| -> Result<Option<MxArray>> {
+                let base = self.decoder.history.len();
+                let grid = self.decoder.prefill_slice_size();
+                let limit = self
+                    .decoder
+                    .group_limit(base, tokens.len())
+                    .unwrap_or(super::decoder::GroupLimit::Windows(1));
+                let runs = self
+                    .prefix_states
+                    .turns
+                    .get(&seq)
+                    .filter(|_| self.media_prefill.is_none())
+                    .map(|turn| turn.runs(base, base + tokens.len(), grid, limit));
+                let logits = if let Some(runs) = runs {
+                    // Group mode follows the direct-fill state at execution time; a
+                    // group holds only whole windows of the turn's passes.
+                    let mut logits = None;
+                    for run in runs {
+                        let (from, to) = (run[0].0, run[run.len() - 1].1);
+                        let is_final_run = to == base + tokens.len();
+                        let group =
+                            run.len() > 1 && self.decoder.group_limit(from, to - from).is_some();
+                        logits = Some(if group {
+                            let windows: Vec<&[u32]> = run
+                                .iter()
+                                .map(|&(start, end)| &tokens[start - base..end - base])
+                                .collect();
+                            let logits = self.prefill_group_run(
+                                seq,
+                                &windows,
+                                project_final && is_final_run,
+                            )?;
+                            let cut_ok = self
+                                .prefix_states
+                                .turns
+                                .get(&seq)
+                                .is_some_and(|turn| turn.cold_pass(from, to));
+                            self.reach_prefix_point(seq, to, cut_ok);
+                            logits
+                        } else {
+                            let run_next = if is_final_run { next_hint } else { &[] };
+                            self.prefill_windows(
+                                seq,
+                                tokens,
+                                from - base,
+                                to - base,
+                                run_next,
+                                project_final,
+                            )?
+                        });
+                    }
+                    logits.ok_or_else(|| Error::from_reason("Qwen4 empty paged prefill"))?
+                } else if self.media_prefill.is_none()
+                    && let Some(limit) = self.decoder.group_limit(base, tokens.len())
+                {
+                    self.prefill_group_part(seq, tokens, limit, project_final)?
+                } else {
+                    self.prefill_windows(seq, tokens, 0, tokens.len(), next_hint, project_final)?
+                };
+                self.close_prefill_owner(seq);
+                if project_final {
+                    Ok(Some(logits.squeeze(Some(&[1]))?))
+                } else {
+                    Ok(None)
+                }
+            })()
+        };
+        self.decoder.set_capture_chunk_hidden(prev_capture);
+        self.decoder.set_hidden_taps_skip_before_row(None);
+        if result.is_err() {
+            stream.synchronize();
+            if let Some(adapter) = &mut self.decoder.paged {
+                drain_paged_writes_before_release(adapter);
+            } else {
+                synchronize_gpu_streams();
+            }
+            stream.synchronize();
+        } else if !crate::accelerator::host_has_metal()
+            && !crate::engine::persistence::compiled_forward_backend_available()
+            && super::cuda_qwen4_fast_enabled()
+            && crate::array::get_cache_memory()
+                > crate::accelerator::cuda_cache_clear_threshold_bytes()
+        {
+            crate::array::clear_cache();
+        }
+        result
     }
 
     /// Layer-major groups of at most `limit`'s windows over `tokens`, the
@@ -2565,6 +2629,7 @@ impl Inner {
         seq: SeqId,
         tokens: &[u32],
         limit: super::decoder::GroupLimit,
+        project_final: bool,
     ) -> Result<MxArray> {
         let (windows, tail) = self.decoder.group_windows(tokens);
         let groups: Vec<_> = windows.chunks(limit.per_group()).collect();
@@ -2573,9 +2638,9 @@ impl Inner {
         for (k, group) in groups.iter().enumerate() {
             let last = k + 1 == groups.len();
             let group_tail = if last { tail } else { &[] };
-            let (group_logits, views) = self
-                .decoder
-                .prefill_group(group, group_tail, last, tracking)?;
+            let (group_logits, views) =
+                self.decoder
+                    .prefill_group(group, group_tail, project_final && last, tracking)?;
             logits = Some(group_logits);
             if tracking {
                 for (window, hidden) in group.iter().zip(&views) {
@@ -2612,6 +2677,8 @@ impl Inner {
         tokens: &[u32],
         from: usize,
         to: usize,
+        next_hint: &[u32],
+        project_final: bool,
     ) -> Result<MxArray> {
         let mut logits = None;
         let mut start = from;
@@ -2629,7 +2696,11 @@ impl Inner {
                 .map_or(window, |end| (end - base).min(window));
             let end = (start + planned.max(1)).min(to);
             let chunk = &tokens[start..end];
-            let next = &tokens[end..(end + window).min(tokens.len())];
+            let next = if end < tokens.len() {
+                &tokens[end..(end + window).min(tokens.len())]
+            } else {
+                next_hint
+            };
             let embeddings = if let Some(media) = &self.media_prefill {
                 self.decoder.rope_delta = media.delta;
                 self.decoder.media_digests = super::media::digest_words(&media.digests)
@@ -2659,10 +2730,14 @@ impl Inner {
                 chunk,
                 next,
                 embeddings.as_ref(),
-                end == tokens.len(),
+                project_final && end == tokens.len(),
             )?);
-            let hidden = self.decoder.last_chunk_hidden.clone();
-            self.observe_mtp(seq, chunk, &hidden)?;
+            if self.mtp_tracking(seq) {
+                let hidden = self.decoder.last_chunk_hidden.clone();
+                self.observe_mtp(seq, chunk, &hidden)?;
+            } else {
+                self.observe_mtp(seq, chunk, &[])?;
+            }
             let reached = base + chunk.len();
             let cut_ok = self
                 .prefix_states
@@ -2725,8 +2800,17 @@ impl HybridSchedulerBackend for Inner {
     fn supports_adaptive_scheduled_speculation(&self) -> bool {
         self.has_mtp || self.draft.is_some()
     }
+    fn supports_sampled_adaptive_scheduled_speculation(&self) -> bool {
+        self.draft.is_some()
+    }
     fn scheduled_sampled_rows(&self) -> bool {
         self.draft.is_some() && unsafe { mlx_sys::mlx_dflash2_sampled_rows_supported() }
+    }
+    fn measured_prefill_cut(&self) -> Option<MeasuredConfig> {
+        Some(MeasuredConfig {
+            native_window: self.decoder.config.served_context_tokens(),
+            decode_share: crate::engine::scheduler::DEFAULT_DECODE_SHARE,
+        })
     }
     fn complete_scheduled_draft_state(&self, seq_ids: &[SeqId]) -> Result<()> {
         self.complete_draft_state(seq_ids)
@@ -2791,11 +2875,39 @@ impl HybridSchedulerBackend for Inner {
     ) -> Result<()> {
         self.validate_verify_row(row)
     }
+    fn supports_greedy_scheduled_decode(&self) -> bool {
+        self.decoder.supports_lm_head_greedy()
+    }
+    fn run_scheduled_decode_greedy(&mut self, rows: &[(SeqId, u32)]) -> Result<MxArray> {
+        let tokens = self.in_decode_pass(|inner| inner.decode_step_rows_greedy(rows))?;
+        self.top_up_disk();
+        Ok(tokens)
+    }
+    fn supports_greedy_scheduled_verify(&self) -> bool {
+        self.decoder.supports_lm_head_greedy()
+    }
     fn run_scheduled_verify(
         &mut self,
         rows: &[crate::engine::hybrid_scheduler::ScheduledVerifyRow],
     ) -> Result<MxArray> {
         self.in_decode_pass(|inner| inner.verify_mtp(rows))
+    }
+    fn run_scheduled_verify_device(
+        &mut self,
+        rows: &[crate::engine::hybrid_scheduler::ScheduledVerifyRow],
+        device_draft_ids: &[Option<&MxArray>],
+        greedy_argmax: bool,
+    ) -> Result<MxArray> {
+        if device_draft_ids.iter().any(Option::is_some) {
+            return Err(Error::from_reason(
+                "qwen4_exp does not support device-resident draft IDs in scheduled verify",
+            ));
+        }
+        if greedy_argmax {
+            self.in_decode_pass(|inner| inner.verify_mtp_greedy(rows))
+        } else {
+            self.in_decode_pass(|inner| inner.verify_mtp(rows))
+        }
     }
     fn commit_scheduled_verify(
         &mut self,
@@ -2805,9 +2917,13 @@ impl HybridSchedulerBackend for Inner {
     }
     fn try_verify_scheduled_solo_tree(
         &mut self,
-        req: crate::engine::hybrid_scheduler::ScheduledSoloTreeVerifyRequest<'_>,
-    ) -> Result<Option<crate::engine::hybrid_scheduler::ScheduledSoloTreeVerifyResult>> {
-        self.try_verify_scheduled_solo_tree_impl(req)
+        req: ScheduledSoloTreeVerifyRequest<'_>,
+    ) -> Result<Option<ScheduledSoloTreeVerifyResult>> {
+        if crate::accelerator::host_has_metal() {
+            self.in_decode_pass(|inner| inner.try_verify_scheduled_solo_tree_metal(req))
+        } else {
+            self.try_verify_scheduled_solo_tree_impl(req)
+        }
     }
     fn commit_scheduled_solo_verify_tree(
         &mut self,
@@ -2816,18 +2932,31 @@ impl HybridSchedulerBackend for Inner {
         is_contiguous_prefix: bool,
         emitted_tokens: &[u32],
     ) -> Result<()> {
-        self.commit_scheduled_solo_verify_tree_impl(
-            seq_id,
-            keep_nodes,
-            is_contiguous_prefix,
-            emitted_tokens,
-        )
+        if crate::accelerator::host_has_metal() {
+            self.in_decode_pass(|inner| {
+                inner.commit_scheduled_solo_verify_tree_metal(
+                    seq_id,
+                    keep_nodes,
+                    is_contiguous_prefix,
+                    emitted_tokens,
+                )
+            })
+        } else {
+            self.commit_scheduled_solo_verify_tree_impl(
+                seq_id,
+                keep_nodes,
+                is_contiguous_prefix,
+                emitted_tokens,
+            )
+        }
     }
     fn abort_scheduled_solo_verify_tree(&mut self, seq_id: SeqId) {
         self.abort_scheduled_solo_verify_tree_impl(seq_id);
+        self.abort_scheduled_solo_verify_tree_metal(seq_id);
     }
     fn release_scheduled_speculation(&mut self, seq: SeqId) {
         self.abort_scheduled_solo_verify_tree_impl(seq);
+        self.abort_scheduled_solo_verify_tree_metal(seq);
         self.end_draft_turn(seq);
         self.mtp.finish(
             seq,
@@ -2845,6 +2974,9 @@ impl HybridSchedulerBackend for Inner {
         }
     }
     fn scheduled_turn_closed(&mut self, seq: SeqId) {
+        self.prefill_runs.remove(&seq);
+        self.abort_scheduled_solo_verify_tree_impl(seq);
+        self.abort_scheduled_solo_verify_tree_metal(seq);
         self.end_draft_turn(seq);
         self.open_turns.remove(&seq);
         // Defer `close_prefix_turn(seq)` until `finalize_paged_turn` when a
@@ -2861,6 +2993,214 @@ impl HybridSchedulerBackend for Inner {
         !crate::accelerator::host_has_metal()
             && !crate::engine::persistence::compiled_forward_backend_available()
             && super::cuda_qwen4_fast_enabled()
+    }
+    fn scheduled_prefix_probe_generation(&self) -> u64 {
+        self.prefix_states.probe_generation
+    }
+    fn scheduled_prefix_probe(&self, tokens: &[u32], cache_salt: u64) -> u32 {
+        if tokens.len() < prefix_state::BLOCK_ROWS || tokens.contains(&(IMAGE_TOKEN_ID as u32)) {
+            return 0;
+        }
+        let Some(adapter) = self.decoder.paged.as_ref() else {
+            return 0;
+        };
+        let grid = self.decoder.prefill_slice_size();
+        let cuts = prefix_state::boundaries(tokens, &self.prefix_states.open);
+        let anchors = self.prefix_states.structural_anchors(tokens);
+        let pass_cuts = prefix_state::merge_cuts(&cuts, &anchors);
+        let ends = prefix_state::pass_ends(tokens.len(), &pass_cuts, |row| {
+            self.decoder.prefill_rows_at(row)
+        });
+        let keys = if self.design_b_bf16_enabled() {
+            prefix_state::bf16_text_keys(tokens)
+        } else {
+            prefix_state::pass_keys(tokens, &ends, grid)
+        };
+        self.prefix_states
+            .match_ram(adapter, tokens, &keys, cache_salt, grid)
+            .map_or(0, |hit| hit.depth as u32)
+    }
+    fn prefix_coalesce_min_tokens(&self) -> Option<u32> {
+        Some(super::MAX_PREFILL_CHUNK as u32)
+    }
+    fn can_lead_prefix_coalesce(&self, seq: SeqId) -> bool {
+        self.prefix_states
+            .turns
+            .get(&seq)
+            .is_some_and(prefix_state::Turn::can_lead_coalesce)
+    }
+    fn extra_prefill_breaks_for(&self, seq: SeqId, _prompt_tokens: u32, computed: u32) -> Vec<u32> {
+        self.prefix_states
+            .turns
+            .get(&seq)
+            .map_or_else(Vec::new, |turn| {
+                turn.extra_prefill_breaks(computed as usize)
+            })
+    }
+    fn register_shared_prefill_break(&mut self, leader: SeqId, boundary: u32) -> bool {
+        self.prefix_states
+            .turns
+            .get_mut(&leader)
+            .is_some_and(|turn| turn.register_dynamic_point(boundary as usize))
+    }
+    fn unregister_shared_prefill_break(&mut self, leader: SeqId, boundary: u32) {
+        if let Some(turn) = self.prefix_states.turns.get_mut(&leader) {
+            turn.unregister_dynamic_point(boundary as usize);
+        }
+    }
+    fn prefill_runs_in_passes(&self, _seq: SeqId) -> bool {
+        self.media_prefill.is_none() && !self.decoder.is_verifying()
+    }
+    fn prefill_rows_done(&self, seq: SeqId) -> Option<u32> {
+        self.prefill_runs
+            .get(&seq)
+            .map(super::decoder::ResumablePrefill::progress_rows)
+    }
+    fn run_scheduled_prefill_slice(
+        &mut self,
+        _seq_id: SeqId,
+        source: &[u32],
+        _base: &Self::PrefixState,
+        start: usize,
+        end: usize,
+        generation_stream: Stream,
+        _first_chunk: bool,
+    ) -> Result<Option<MxArray>> {
+        let next_end = source
+            .len()
+            .min(end.saturating_add(self.decoder.prefill_slice_size()));
+        let next = &source[end..next_end];
+        let project_final = end == source.len();
+        self.paged_prefill_with_options(
+            &source[start..end],
+            next,
+            project_final,
+            source.len(),
+            generation_stream,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn run_scheduled_prefill_pass(
+        &mut self,
+        seq: SeqId,
+        source: &[u32],
+        base: &Prefix,
+        start: usize,
+        end: usize,
+        stream: Stream,
+        first_chunk: bool,
+        budget_ms: Option<f64>,
+    ) -> Result<ScheduledPrefillPass> {
+        let has_paused = self.prefill_runs.contains_key(&seq);
+        let slice_len = end.saturating_sub(start);
+        let max_resumable = self
+            .decoder
+            .prefill_slice_size()
+            .max(super::memory::planned_prefill_chunk(&self.decoder.config))
+            .max(super::MAX_PREFILL_CHUNK);
+        // Uncontended or multi-window group slices run directly through the
+        // existing slice path with zero resumable-pass overhead.
+        if (budget_ms.is_none() && !has_paused)
+            || (!has_paused && (slice_len <= 1 || slice_len > max_resumable))
+        {
+            let res = self.run_scheduled_prefill_slice(
+                seq,
+                source,
+                base,
+                start,
+                end,
+                stream,
+                first_chunk,
+            );
+            return res.map(ScheduledPrefillPass::Done);
+        }
+
+        record_base_gpu_stream(Stream::default(DeviceType::Gpu));
+        self.activate_paged_seq(seq)?;
+        let skip_before = self.draft_tap_skip_before_row(seq, Some(source.len()));
+        self.decoder.set_hidden_taps_skip_before_row(skip_before);
+        let prev_capture = self
+            .decoder
+            .set_capture_chunk_hidden(self.mtp_tracking(seq));
+        let budget = budget_ms.unwrap_or(0.0);
+        let outcome = {
+            let _context = crate::stream::StreamContext::new(stream);
+            (|| -> Result<ScheduledPrefillPass> {
+                let run_outcome = if let Some(paused) = self.prefill_runs.remove(&seq) {
+                    if paused.start != start || paused.end != end {
+                        return Err(Error::from_reason(format!(
+                            "Qwen4 resumable prefill slice mismatch for seq {seq}: paused [{}..{}), got [{start}..{end})",
+                            paused.start, paused.end
+                        )));
+                    }
+                    self.decoder.step_resumable_prefill_pass(paused, budget)?
+                } else {
+                    let chunk = &source[start..end];
+                    let next_end = source
+                        .len()
+                        .min(end.saturating_add(self.decoder.prefill_slice_size()));
+                    let next = &source[end..next_end];
+                    let project_logits = end == source.len();
+                    self.decoder.begin_resumable_prefill_pass(
+                        chunk,
+                        next,
+                        project_logits,
+                        budget,
+                    )?
+                };
+                match run_outcome {
+                    super::decoder::ResumablePrefillOutcome::Paused(run) => {
+                        self.prefill_runs.insert(seq, run);
+                        Ok(ScheduledPrefillPass::Paused)
+                    }
+                    super::decoder::ResumablePrefillOutcome::Done(logits) => {
+                        let chunk = &source[start..end];
+                        if self.mtp_tracking(seq) {
+                            let hidden = self.decoder.last_chunk_hidden.clone();
+                            self.observe_mtp(seq, chunk, &hidden)?;
+                        } else {
+                            self.observe_mtp(seq, chunk, &[])?;
+                        }
+                        let cut_ok = self
+                            .prefix_states
+                            .turns
+                            .get(&seq)
+                            .is_some_and(|turn| turn.cold_pass(start, end));
+                        self.reach_prefix_point(seq, end, cut_ok);
+                        self.close_prefill_owner(seq);
+                        if end == source.len() {
+                            Ok(ScheduledPrefillPass::Done(Some(
+                                logits.squeeze(Some(&[1]))?,
+                            )))
+                        } else {
+                            Ok(ScheduledPrefillPass::Done(None))
+                        }
+                    }
+                }
+            })()
+        };
+        self.decoder.set_capture_chunk_hidden(prev_capture);
+        self.decoder.set_hidden_taps_skip_before_row(None);
+        if outcome.is_err() {
+            self.prefill_runs.remove(&seq);
+            let _ = self.decoder.pause_taps();
+            stream.synchronize();
+            if let Some(adapter) = &mut self.decoder.paged {
+                drain_paged_writes_before_release(adapter);
+            } else {
+                synchronize_gpu_streams();
+            }
+            stream.synchronize();
+        } else if matches!(outcome, Ok(ScheduledPrefillPass::Done(_)))
+            && !crate::accelerator::host_has_metal()
+            && !crate::engine::persistence::compiled_forward_backend_available()
+            && super::cuda_qwen4_fast_enabled()
+            && crate::array::get_cache_memory()
+                > crate::accelerator::cuda_cache_clear_threshold_bytes()
+        {
+            crate::array::clear_cache();
+        }
+        outcome
     }
     fn scheduler_prefill_slice_tokens(&self) -> u32 {
         self.decoder.prefill_pass_window() as u32
@@ -2993,7 +3333,12 @@ impl HybridSchedulerBackend for Inner {
         let held = self.mtp.owner_frontier(seq).unwrap_or(0) as u64;
         let rows = u64::from(tokens).saturating_sub(held);
         let draft = if speculative && self.draft.is_some() {
-            self.draft_verify_snapshot_bytes() + self.extra_draft_candidate_bytes(seq)
+            let verify_scratch = if crate::accelerator::host_has_metal() {
+                super::memory::verify_wave_scratch_bytes(c, super::decoder::DRAFT_VERIFY_ROWS)
+            } else {
+                self.draft_verify_snapshot_bytes()
+            };
+            verify_scratch + self.extra_draft_candidate_bytes(seq)
         } else if speculative {
             super::memory::draft_state_bytes(c, rows)
                 + rows * super::memory::draft_index_bytes_per_token(c)
@@ -3035,7 +3380,9 @@ impl HybridSchedulerBackend for Inner {
         Ok(())
     }
     fn release_scheduled_cache(&mut self, seq: SeqId) -> Result<()> {
+        self.prefill_runs.remove(&seq);
         self.abort_scheduled_solo_verify_tree_impl(seq);
+        self.abort_scheduled_solo_verify_tree_metal(seq);
         self.discard_bf16_decode_checkpoint(seq);
         self.close_prefix_turn(seq);
         let Some(adapter) = self.decoder.paged.as_mut() else {
@@ -3060,8 +3407,12 @@ impl HybridSchedulerBackend for Inner {
         _: u64,
         _: crate::engine::scheduler::PreemptionMode,
     ) -> Result<()> {
+        self.prefill_runs.remove(&seq);
         self.abort_scheduled_solo_verify_tree_impl(seq);
+        self.abort_scheduled_solo_verify_tree_metal(seq);
         self.discard_bf16_decode_checkpoint(seq);
+        let _ = self.decoder.pause_taps();
+        self.decoder.clear_rotary_tables();
         self.close_prefix_turn(seq);
         self.reset_draft_lane(seq);
         let adapter = self.decoder.paged.as_mut().ok_or_else(|| {
@@ -3077,8 +3428,12 @@ impl HybridSchedulerBackend for Inner {
         Ok(())
     }
     fn release_scheduled_recurrent_for(&mut self, seq: SeqId) {
+        self.prefill_runs.remove(&seq);
         self.abort_scheduled_solo_verify_tree_impl(seq);
+        self.abort_scheduled_solo_verify_tree_metal(seq);
         self.discard_bf16_decode_checkpoint(seq);
+        let _ = self.decoder.pause_taps();
+        self.decoder.clear_rotary_tables();
         self.close_prefix_turn(seq);
         self.reset_draft_lane(seq);
         self.rows.remove(&seq);
@@ -3636,6 +3991,25 @@ fn gather_window_with_cache(
 }
 
 impl Inner {
+    /// Cutoff row below which prompt prefill can safely skip capturing DFlash2
+    /// hidden taps (`prompt_len - (sliding_window - 1)`), since `follow_history`
+    /// only consumes the final `sliding_window - 1` rows of prompt context.
+    fn draft_tap_skip_before_row(
+        &self,
+        seq: SeqId,
+        fallback_prompt_len: Option<usize>,
+    ) -> Option<usize> {
+        let slot = self.draft.as_ref()?;
+        let ring = slot.model.config.sliding_window.saturating_sub(1);
+        let prompt_len = fallback_prompt_len.or_else(|| {
+            self.prefix_states
+                .turns
+                .get(&seq)
+                .map(|turn| turn.prompt_len)
+        })?;
+        Some(prompt_len.saturating_sub(ring))
+    }
+
     /// Splash `Engine::stop` ends a lane at its pass boundary; see
     /// `Decoder::decode_pass`.
     pub(super) fn in_decode_pass<R>(&mut self, pass: impl FnOnce(&mut Self) -> R) -> R {
@@ -3643,6 +4017,99 @@ impl Inner {
         let result = pass(self);
         self.decoder.decode_pass = prior;
         result
+    }
+    fn decode_step_rows_greedy(&mut self, rows: &[(SeqId, u32)]) -> Result<MxArray> {
+        let mut seen = std::collections::HashSet::new();
+        if rows.is_empty() || rows.iter().any(|(seq, _)| !seen.insert(*seq)) {
+            return Err(Error::from_reason(
+                "Qwen4 greedy decode requires a nonempty batch of distinct sequences",
+            ));
+        }
+        if rows.len() > self.scheduler_capacity() {
+            return Err(Error::from_reason(
+                "Qwen4 scheduled greedy batch exceeds owner capacity",
+            ));
+        }
+        if rows.len() > 1 {
+            if rows.len() <= super::decoder::LANE_ROWS && self.decoder.weights.plan.direct {
+                return self.decode_lanes_greedy(rows);
+            }
+            let logits = self.decode_shared_layers(rows)?;
+            return logits
+                .squeeze(Some(&[1]))?
+                .argmax(-1, Some(false))?
+                .astype(crate::array::DType::Int32);
+        }
+        let (seq, token) = rows[0];
+        self.activate_paged_seq(seq)?;
+        let tok = self.decoder.step_greedy(token)?;
+        let hidden = self.decoder.last_chunk_hidden.clone();
+        self.observe_mtp(seq, &[token], &hidden)?;
+        Ok(tok)
+    }
+    fn decode_lanes_greedy(&mut self, rows: &[(SeqId, u32)]) -> Result<MxArray> {
+        let started = std::time::Instant::now();
+        let capture_taps = self.draft.is_some() && self.decoder.hidden_tap_layers().is_some();
+        let mut lanes = Vec::with_capacity(rows.len());
+        let mut result = (|| {
+            for &(seq, token) in rows {
+                self.activate_paged_seq(seq)?;
+                self.active_seq = None;
+                lanes.push(super::decoder::Lane {
+                    seq,
+                    token,
+                    state: self.decoder.take_state(),
+                });
+            }
+            self.decoder
+                .lanes_step_greedy_with_taps(&mut lanes, capture_taps)
+        })();
+        let mut hidden = Vec::with_capacity(lanes.len());
+        for lane in lanes {
+            hidden.push(lane.state.last_chunk_hidden().to_vec());
+            self.rows.insert(lane.seq, lane.state);
+        }
+        if let Ok((_, ref mut lane_taps)) = result {
+            let mut post_err = None;
+            for ((&(seq, token), hidden), tap) in rows.iter().zip(&hidden).zip(lane_taps.iter_mut())
+            {
+                if let Some(t) = tap.take() {
+                    self.record_earlier_draft_taps(seq, vec![t]);
+                }
+                if let Err(err) = self
+                    .activate_paged_seq(seq)
+                    .and_then(|()| self.observe_mtp(seq, &[token], hidden))
+                {
+                    post_err = Some(err);
+                    break;
+                }
+            }
+            if let Some(err) = post_err {
+                result = Err(err);
+            }
+        }
+        match result {
+            Ok((tokens, _)) => {
+                self.decoder.observe_pass(rows.len(), started.elapsed());
+                Ok(tokens)
+            }
+            Err(err) => {
+                if let Some(adapter) = &mut self.decoder.paged {
+                    drain_paged_writes_before_release(adapter);
+                } else {
+                    synchronize_gpu_streams();
+                }
+                for &(seq, _) in rows {
+                    if let Some(adapter) = &mut self.decoder.paged
+                        && adapter.activate_request(seq).is_ok()
+                    {
+                        let _ = adapter.release_request();
+                    }
+                    self.release_scheduled_recurrent_for(seq);
+                }
+                Err(err)
+            }
+        }
     }
     fn decode_step_rows(&mut self, rows: &[(SeqId, u32)]) -> Result<MxArray> {
         let mut seen = std::collections::HashSet::new();

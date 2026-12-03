@@ -6,11 +6,13 @@ import type { ChartPoint } from '../components/arc-x/chart/types';
 import type { EngineStateKey, LaneCounts } from '../components/arc-x/live-turn-row/live-turn-row';
 import type { TickerDelta, TickerItem } from '../components/arc-x/metric-ticker/metric-ticker';
 import { fill } from './chat-strings';
+import { captureLimitText, diskCacheSwitch, type DiskCacheSwitch } from './disk-cache';
 import {
   formatBytes,
   formatBytesParts,
   formatClock,
   formatCount,
+  formatCountNoun,
   formatDayLong,
   formatDuration,
   formatNumber,
@@ -18,11 +20,12 @@ import {
   formatTps,
 } from './format';
 import { LIVE_GAP_MS, type LiveSample } from './live-history';
-import { BANDS, ENGINE_STATE, LANES, METRIC, NOW_FACTS, WINDOW } from './metric-strings';
+import { BANDS, ENGINE_STATE, LANES, METRIC } from './metric-strings';
 import { byteAxis } from './metrics-view';
 import type {
   HostKind,
   RuntimeLive,
+  RuntimeLiveGovernor,
   RuntimeProcessLive,
   RuntimeSeries,
   SchedSnapshot,
@@ -312,8 +315,6 @@ export function tickerChip(diff: number | null, digits: number, goodWhen: Ticker
     : { text: `−${magnitude}`, direction: 'down', goodWhen };
 }
 
-const outputTps: Pick1 = (sample) => sample.outputTps;
-const prefillTps: Pick1 = (sample) => sample.prefillTps;
 const inFlight: Pick1 = (sample) => sample.inFlight;
 const queued: Pick1 = (sample) => sample.queued;
 const memActive: Pick1 = (sample) => sample.memActive;
@@ -401,6 +402,8 @@ export function rateText(tps: number | null): string | null {
   return tps === null ? null : formatTps(tps);
 }
 
+const DISK_WORD: Record<DiskCacheSwitch, string | null> = { on: 'On', off: 'Off', unknown: null, 'no-engine': null };
+
 /** The seven items of the Engine "Now" ticker. The MLX memory item gets its meter footer from the page. */
 export function nowItems(process: RuntimeProcessLive, history: readonly LiveSample[], now: number): TickerItem[] {
   const spark = (pick: Pick1, label: string): TickerItem['spark'] => ({
@@ -417,29 +420,6 @@ export function nowItems(process: RuntimeProcessLive, history: readonly LiveSamp
   const wired = process.mem.wiredLimit;
   const finished = process.counters.ok + process.counters.error + process.counters.cancelled;
   return [
-    {
-      key: 'out',
-      label: METRIC.outputRate.label,
-      value: rateText(process.rates.outputTps),
-      unit: METRIC.outputRate.unit,
-      delta: tickerChip(tickerDelta(history, outputTps, now, process.pid), 1, 'up'),
-      spark: spark(outputTps, METRIC.outputRate.label),
-      facts: [
-        { label: NOW_FACTS.lanesDecoding, value: formatNumber(lanes.decode) },
-        { label: NOW_FACTS.window, value: WINDOW.last10s },
-      ],
-    },
-    {
-      key: 'prefill',
-      label: METRIC.prefillSpeed.label,
-      value: rateText(process.rates.prefillTps),
-      unit: METRIC.prefillSpeed.unit,
-      spark: spark(prefillTps, METRIC.prefillSpeed.label),
-      facts: [
-        { label: NOW_FACTS.lanesInPrefill, value: formatNumber(lanes.prefill) },
-        { label: NOW_FACTS.cachedTokens, value: NOW_FACTS.notCounted },
-      ],
-    },
     {
       key: 'flight',
       label: METRIC.inFlight.label,
@@ -487,6 +467,26 @@ export function nowItems(process: RuntimeProcessLive, history: readonly LiveSamp
       ],
     },
     {
+      key: 'tokens',
+      label: 'Tokens generated',
+      value: formatCount(process.counters.outputTokens),
+      facts: [
+        {
+          label: 'Per finished turn',
+          value:
+            process.counters.ok > 0
+              ? formatNumber(Math.round(process.counters.outputTokens / process.counters.ok))
+              : '—',
+        },
+      ],
+    },
+    {
+      key: 'disk',
+      label: 'Disk cache',
+      value: DISK_WORD[diskCacheSwitch(process)],
+      facts: [{ label: 'Capture', value: captureLimitText(process.coldCapture) ?? '—' }],
+    },
+    {
       key: 'uptime',
       label: 'Uptime',
       value: formatDuration(Math.max(0, now - process.startedAt)),
@@ -525,6 +525,34 @@ function laneSentence(state: EngineState): string | null {
   return `${head}: ${counts.join(', ')}.`;
 }
 
+export type GovernorAlertKind = 'none' | 'warning' | 'refused' | 'critical';
+
+/** Classify live memory governor pressure for the Engine page alert and live summary. */
+export function governorAlertKind(governor: RuntimeLiveGovernor | null): GovernorAlertKind {
+  if (governor === null) return 'none';
+  if (governor.pressure === 'critical' || governor.hostPressure === 'critical') {
+    return 'critical';
+  }
+  if (governor.publicationsRefused > 0) return 'refused';
+  if (governor.pressure === 'warning' || governor.hostPressure === 'warning' || !governor.growthAllowed) {
+    return 'warning';
+  }
+  return 'none';
+}
+
+function governorSummarySentence(governor: RuntimeLiveGovernor | null): string | null {
+  switch (governorAlertKind(governor)) {
+    case 'critical':
+      return 'Memory pressure is critical.';
+    case 'refused':
+      return `Prefix cache limited by memory (${formatCountNoun(governor?.publicationsRefused ?? 0, 'save', 'saves')} blocked).`;
+    case 'warning':
+      return 'Memory pressure is high.';
+    default:
+      return null;
+  }
+}
+
 /** The one polite sentence of the Engine page. A rate the server did not send is left out. */
 export function engineSummary(live: RuntimeLive, process: RuntimeProcessLive | null): string {
   const head = `Inference ${STATUS_WORD[live.status]}.`;
@@ -539,6 +567,7 @@ export function engineSummary(live: RuntimeLive, process: RuntimeProcessLive | n
     output === null ? null : `Output ${output} tokens per second.`,
     prefill === null ? null : `Prefill ${prefill} tokens per second.`,
     `Memory ${memory} of the limit.`,
+    governorSummarySentence(process.governor),
   ]
     .filter((part): part is string => part !== null)
     .join(' ');

@@ -28,6 +28,7 @@ fn constrained_fixture_host_preserves_real_memory_gates() {
         purgeable: 0,
         wired: 2 << 30,
         compressor: 1 << 30,
+        ..HostMemory::default()
     });
     let fixture = coherent(fixture_host());
     let tiny = 256 << 20;
@@ -76,6 +77,7 @@ fn bank_gate_reads_live_memory_not_free() {
         purgeable: gib(0.7),
         wired: gib(13.2),
         compressor: gib(7.5),
+        ..HostMemory::default()
     });
     let gate = bank_gate(&quiet, need, 0);
     assert_eq!(
@@ -259,19 +261,19 @@ fn flash_next_parked_owners_charge_their_waiting_hidden_rows() {
     );
 }
 
-/// A Flash Next state at a grid line is the cell without pending index
-/// keys: 2,211,840 + 113,246,208 + 184,320 = 115,642,368 B, plus 4 B per
-/// lineage token and 8 B per lineage block. On the plan numbers of a busy
-/// host (dynamic 10,724,034,662 B, transient 5,746,196,480 B, a pool of
-/// 8,192 int8 pages of 423,936 B, one row held) the room holds 12 states of
-/// 4,096-token lineages and 11 of 61,440-token ones.
-/// Mutation: `state_room` charges the pool only as it is now (64 pages) →
-/// red (the room grows past 40 states).
+/// A Flash Next cached state at a grid line uses per-32 INT8 recurrent storage
+/// without pending index keys: 2,211,840 + 30,081,024 + 184,320 = 32,477,184 B
+/// (30.97 MiB, 3.56x smaller than FP32 live rows), plus 4 B per lineage token
+/// and 8 B per lineage block. On the plan numbers of a busy host (dynamic
+/// 10,724,034,662 B, transient 5,746,196,480 B, a pool of 8,192 int8 pages of
+/// 423,936 B, one FP32 live row held) the room holds 42 states of 4,096-token
+/// or 61,440-token lineages.
+/// Mutation: `state_room` charges the pool only as it is now (64 pages) -> red.
 #[test]
 fn flash_next_states_fit_the_room_the_plan_leaves() {
     use crate::models::qwen3_5::dflash2_state::store::lineage_bytes;
     let c = flash_next_config();
-    assert_eq!(state_cell_bytes(&c), 115_642_368);
+    assert_eq!(state_cell_bytes(&c), 32_477_184);
     let state = |tokens: usize| state_cell_bytes(&c) + lineage_bytes(tokens, tokens / 32);
     let pool = |total_blocks: u64| PoolCharge {
         total_blocks,
@@ -283,8 +285,117 @@ fn flash_next_states_fit_the_room_the_plan_leaves() {
         |pool: &PoolCharge| state_room(10_724_034_662, 5_746_196_480, pool, row_state_bytes(&c));
     assert_eq!(room(&pool(8_192)), 1_389_302_886);
     assert_eq!(room(&pool(64)), room(&pool(8_192)));
-    assert_eq!(room(&pool(8_192)) / state(4_096), 12);
-    assert_eq!(room(&pool(8_192)) / state(61_440), 11);
+    assert_eq!(room(&pool(8_192)) / state(4_096), 42);
+    assert_eq!(room(&pool(8_192)) / state(61_440), 42);
+}
+
+/// Live running rows stay FP32 (115,651,584 B), cached prefix cells shrink to
+/// 32,477,184 B (INT8 block=32), `STORED_STATES = 10` reserves <= 330 MiB
+/// while guaranteeing 10 cached states, and tiny `kd=8` fixtures keep FP32
+/// fallback sizing.
+#[test]
+fn flash_next_cached_cell_bytes_and_ten_state_reserve() {
+    let c = flash_next_config();
+    assert_eq!(row_state_bytes(&c), 115_651_584);
+    assert_eq!(cached_recurrent_bytes(&c), 30_081_024);
+    assert_eq!(state_cell_bytes(&c), 32_477_184);
+    assert_eq!(super::super::load_plan::STORED_STATES, 10);
+    let reserve = super::super::load_plan::states_reserve(&c, false, 65_536);
+    assert!(
+        reserve <= 330 << 20,
+        "10-state INT8 reserve {reserve} B must stay <= old 3-state 330 MiB budget"
+    );
+    assert!(
+        reserve >= 10 * state_cell_bytes(&c),
+        "reserve {reserve} B must cover 10 cached cells"
+    );
+
+    // Tiny fixture with kd = 8 (% 32 != 0) falls back to FP32 recurrent bytes.
+    let mut tiny = c;
+    tiny.linear_key_head_dim = 8;
+    let [conv, fp32_rec, ple, _] = row_state_parts(&tiny);
+    assert_eq!(cached_recurrent_bytes(&tiny), fp32_rec);
+    assert_eq!(state_cell_bytes(&tiny), conv + fp32_rec + ple);
+}
+
+/// Host-gate spare compression credit admits `direct` on a 128 GiB Mac with
+/// compressible idle anonymous pages under `Pressure::Normal`, while strictly
+/// refusing Warning/Critical pressure, incompressible compressor ratios
+/// (`compressed <= compressor`), heavy hogs, and never double-crediting `own`.
+#[test]
+fn bank_gate_normal_pressure_spare_credit_and_safety_refusals() {
+    let banks = gib(73.1);
+    let need = gib(10.0);
+    // Live 128 GiB Mac scenario: 45.5 GiB idle desktop anon, 5.5 GiB wired + compressor
+    // -> raw non_reclaimable = 51.1 GiB -> without credit: 128 - 4 - 51.1 - 10 = 62.9 GiB (< 73.1).
+    let desktop = HostMemory {
+        physical: 128 << 30,
+        free: gib(40.0),
+        file: gib(36.9),
+        anonymous: gib(45.5),
+        purgeable: 0,
+        wired: gib(3.6),
+        compressor: gib(2.0),
+        compressed: gib(4.0), // 2:1 compression ratio
+        pressure_normal: true,
+    };
+    // (a) Normal pressure + 2:1 ratio -> +25% spare credit (~11.375 GiB) -> ~74.3 >= 73.1 GiB.
+    let admitted = bank_gate(&desktop, need, DIRECT_MARGIN);
+    assert!(
+        admitted.bank_budget >= banks,
+        "normal pressure compressible desktop should admit direct: {:?}",
+        admitted
+    );
+
+    // (b) Warning/Critical or unreadable (`pressure_normal = false`) -> 0 credit -> refused.
+    let pressured = HostMemory {
+        pressure_normal: false,
+        ..desktop
+    };
+    assert!(
+        bank_gate(&pressured, need, DIRECT_MARGIN).bank_budget < banks,
+        "non-normal pressure must grant 0 compression credit"
+    );
+
+    // (c) Incompressible workload (`compressed == compressor`) -> 0 credit -> refused.
+    let incompressible = HostMemory {
+        compressed: desktop.compressor,
+        ..desktop
+    };
+    assert!(
+        bank_gate(&incompressible, need, DIRECT_MARGIN).bank_budget < banks,
+        "incompressible ratio <= 1:1 must grant 0 compression credit"
+    );
+
+    // (d) 20 GiB extra hog still refuses even under Normal pressure + 2:1 ratio.
+    let hog20 = HostMemory {
+        physical: 128 << 30,
+        free: gib(57.3),
+        file: gib(10.0),
+        anonymous: gib(40.1),
+        purgeable: gib(0.7),
+        wired: gib(13.2),
+        compressor: gib(7.5),
+        compressed: gib(15.0),
+        pressure_normal: true,
+    };
+    assert!(
+        bank_gate(&hog20, gib(13.0), 0).bank_budget < gib(73.15),
+        "20 GiB hog must still refuse even with spare compression credit"
+    );
+
+    // (e) `bank_gate_beside` deducts `own` from `other_anon` so `own` is never double-credited.
+    let own = gib(30.0);
+    let beside = bank_gate_beside(&desktop, own, need, DIRECT_MARGIN);
+    let expected_other_anon = desktop.anonymous - own;
+    let expected_credit = desktop.compressible_spare_credit_for(expected_other_anon);
+    assert_eq!(
+        beside.non_reclaimable,
+        desktop
+            .non_reclaimable()
+            .saturating_sub(own)
+            .saturating_sub(expected_credit)
+    );
 }
 
 /// A state is refused when it would leave the host less than the pass

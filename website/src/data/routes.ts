@@ -7,7 +7,7 @@ export interface RouteMeta {
   description?: string;
   /** The landing page: its title already names the site. */
   home?: boolean;
-  /** `/404`. */
+  /** `/404`, and `/panel-frame`, which only exists to be framed by `/portato`. */
   noindex?: boolean;
   section?: HeaderSection;
 }
@@ -120,6 +120,7 @@ export const routes: RouteMeta[] = [
     title: 'Platforms',
     description: 'What runs on macOS, and the state of the CUDA preview.',
   },
+  { path: '/panel-frame', title: 'Portato Control Panel, example data', noindex: true },
   { path: '/404', title: 'Page not found', noindex: true },
 ];
 

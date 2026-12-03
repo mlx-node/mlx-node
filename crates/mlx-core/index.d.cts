@@ -841,6 +841,11 @@ export declare class Inkling2Model {
    * onto its dedicated continuous-batching scheduler thread.
    */
   static load(path: string, options?: Inkling2LoadOptions | undefined | null): Promise<Inkling2Model>;
+  /**
+   * What the load's warm-up did; `null` for a load with no paged pool,
+   * which runs none.
+   */
+  get warmup(): WarmupReport | null;
   /** Directory containing tokenizer/config assets for this loaded model. */
   modelAssetsPath(): string;
   /** Active persistent StateDisk namespace directory name, or `null` for temp/off/closed caches. */
@@ -5185,7 +5190,7 @@ export interface HyV4FlashLoadOptions {
   persistPagedCache?: boolean;
   /**
    * The persistent cache's root (`--cache-dir`), default
-   * `~/.mlx-node/cache/prefix-cache`; needs `persistPagedCache`.
+   * `~/.cache/mlx-node/prefix-cache`; needs `persistPagedCache`.
    */
   cacheDir?: string;
 }
@@ -6503,7 +6508,7 @@ export interface Qwen35LoadOptions {
   persistPagedCache?: boolean;
   /**
    * The persistent cache's root (`--cache-dir`), default
-   * `~/.mlx-node/cache/prefix-cache`; needs `persistPagedCache`.
+   * `~/.cache/mlx-node/prefix-cache`; needs `persistPagedCache`.
    */
   cacheDir?: string;
 }
@@ -6923,13 +6928,17 @@ export interface Qwen4ExpLoadOptions {
    */
   draftModelPath?: string;
   /**
-   * Soft auto-discovered DFlash2 draft checkpoint directory for this target
-   * (used only when `draft_model_path` is unset). Unlike explicit
-   * `draft_model_path`, an incompatible or unreadable auto-discovered draft
-   * (or a checkpoint that already carries native MTP weights) is skipped
-   * with a warning instead of failing the load.
+   * Host-discovered candidate DFlash2 draft directory; soft-skipped with a
+   * warning if invalid, incompatible, or unable to preserve whole-store
+   * direct expert residency. Ignored when `draftModelPath` is set or
+   * `autoLoadDraft` is `false`.
    */
   autoDraftModelPath?: string;
+  /**
+   * Opt out of automatic DFlash2 draft discovery when `false` (default
+   * `true` when unset). Ignored when `draftModelPath` is explicitly set.
+   */
+  autoLoadDraft?: boolean;
   /**
    * The Metal memory budget (`--max-memory`) the memory plan sizes the
    * stores, the pool and the windows within.
@@ -6966,7 +6975,7 @@ export interface Qwen4ExpLoadOptions {
   persistPagedCache?: boolean;
   /**
    * The persistent cache's root (`--cache-dir`), default
-   * `~/.mlx-node/cache/prefix-cache`; needs `persistPagedCache`.
+   * `~/.cache/mlx-node/prefix-cache`; needs `persistPagedCache`.
    */
   cacheDir?: string;
 }

@@ -5,8 +5,9 @@ import { CompactField } from '../components/arc-x/compact-field/compact-field';
 import { EmptyState } from '../components/arc/empty-state/empty-state';
 import SegmentedControl from '../components/arc/segmented-control/segmented-control';
 import { Select } from '../components/arc/select/select';
-import { engineSummary, HOST_WORD, pickProcess, procKeyOf, seriesStarts } from '../lib/engine-view';
+import { engineSummary, governorAlertKind, HOST_WORD, pickProcess, procKeyOf, seriesStarts } from '../lib/engine-view';
 import { useHeld } from '../lib/held';
+import { useHost } from '../lib/host';
 import { useDataVersion, useRuntimeLive } from '../lib/live';
 import { useLiveHistory } from '../lib/live-history';
 import { ENGINE_RANGE_OPTIONS, engineRange, isEngineRangeKey, type EngineRangeKey } from '../lib/range';
@@ -15,12 +16,13 @@ import { LIVE_REFETCH_FAST_MS, useJson } from '../lib/use-api';
 import { Page, PageHeader } from '../shell/page';
 import { useChatHost } from './chat/use-chat-host';
 import { useUnload } from './chat/use-unload';
+import { useEngineControl } from './engine/engine-control';
 import { FlightSection } from './engine/flight-section';
 import { HistorySection } from './engine/history-section';
 import { ModelsSection } from './engine/models-section';
 import { NowTicker, RateAndMemory } from './engine/now-section';
 import { PoolSection } from './engine/pool-section';
-import { StatusAlert, StatusBadge, SupervisorPanel } from './engine/process-section';
+import { MemoryPressureAlert, StatusAlert, StatusBadge, SupervisorPanel } from './engine/process-section';
 
 const SUMMARY_EVERY_MS = 10_000;
 
@@ -68,6 +70,8 @@ export default function Engine(): ReactElement {
   const process = pickProcess(live, pid);
   const choices = (live?.processes ?? []).filter((item) => item.status !== 'dead');
   const procKey = process === null ? null : procKeyOf(process);
+  const engine = useEngineControl(live, process, useHost().data?.engineControl === true);
+  const change = engine.kind === 'starting' || engine.kind === 'stopping' ? engine.kind : undefined;
 
   const [summary, setSummary] = useState<{ text: string; at: number; status: string | null }>({
     text: '',
@@ -79,9 +83,10 @@ export default function Engine(): ReactElement {
       if (summary.status !== null) setSummary({ text: '', at: 0, status: null });
       return;
     }
-    const statusChanged = summary.status !== live.status;
+    const statusKey = `${live.status}:${governorAlertKind(process?.governor ?? null)}`;
+    const statusChanged = summary.status !== statusKey;
     if (!statusChanged && live.now - summary.at < SUMMARY_EVERY_MS) return;
-    setSummary({ text: engineSummary(live, process), at: live.now, status: live.status });
+    setSummary({ text: engineSummary(live, process), at: live.now, status: statusKey });
   }, [live, process, summary]);
 
   const seriesChart =
@@ -111,7 +116,7 @@ export default function Engine(): ReactElement {
       <PageHeader
         title="Engine"
         description="The inference process, live."
-        meta={<StatusBadge status={live?.status} />}
+        meta={<StatusBadge status={live?.status} change={change} />}
         controls={
           choices.length >= 2 ? (
             <CompactField>
@@ -127,16 +132,15 @@ export default function Engine(): ReactElement {
             </CompactField>
           ) : undefined
         }
+        actions={engine.button ?? undefined}
       />
       <p className="sr-only" aria-live="polite">
         {summary.text}
       </p>
       <StatusAlert live={live} process={process} />
+      <MemoryPressureAlert process={process} />
       {live !== undefined && process === null ? (
-        <EmptyState
-          title="Inference is not running"
-          description="Start it from the menu bar, or run mlx serve in a terminal. Live status appears here within a second."
-        />
+        <EmptyState title="Inference is not running" description="Live status appears here when the engine starts." />
       ) : (
         <>
           <NowTicker live={live} process={process} history={history} />

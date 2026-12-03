@@ -886,9 +886,28 @@ impl Decoder {
                 else {
                     return Ok(None);
                 };
+                let ndim = replayed.ndim()?;
+                let last = if ndim > 0 {
+                    replayed.shape_at(ndim - 1)? as usize
+                } else {
+                    0
+                };
+                let recurrent = if !super::prefix_state_fp32_enabled()
+                    && replayed.dtype()? == DType::Float32
+                    && last > 0
+                    && last.is_multiple_of(crate::array::state_codec::STATE_CODEC_BLOCK)
+                {
+                    let (codes, scales) =
+                        crate::array::state_codec::quantize_f32_block32(&replayed)?;
+                    Some(super::super::prefix_state::RecurrentCell::Int8 { codes, scales })
+                } else {
+                    Some(super::super::prefix_state::RecurrentCell::F32(
+                        replayed.deep_copy()?,
+                    ))
+                };
                 cells.push(LayerCell {
                     conv: Some(rebuilt_conv.deep_copy()?),
-                    recurrent: Some(replayed.deep_copy()?),
+                    recurrent,
                     ple_conv,
                     index_blocks: 0,
                 });

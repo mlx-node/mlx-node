@@ -1,0 +1,39 @@
+/* The window's macOS traffic lights, as MockFigure.module.css draws them for the other pictures: in the app macOS
+   draws them in the title bar's 74 px gap. */
+[data-cp-form='window'] [data-titlebar] > [class*='_lights_'] {
+  position: relative;
+}
+[data-cp-form='window'] [data-titlebar] > [class*='_lights_']::before {
+  position: absolute;
+  top: 50%;
+  left: 14px;
+  width: 52px;
+  height: 12px;
+  margin-top: -6px;
+  background:
+    radial-gradient(circle at 6px 6px, #ff5f57 5.25px, #e0443e 5.5px 6px, transparent 6.25px),
+    radial-gradient(circle at 26px 6px, #febc2e 5.25px, #dea123 5.5px 6px, transparent 6.25px),
+    radial-gradient(circle at 46px 6px, #28c840 5.25px, #1aab29 5.5px 6px, transparent 6.25px);
+  content: '';
+}
+
+/* What the tour turns off (PanelWindow's `limit`). A link looks as in the app and takes no pointer, so it shows no
+   hover it could not act on. The choices of a range the data was not made for are dimmed: Arc's segmented control has
+   no disabled look of its own. */
+[data-cp-root] a[aria-disabled='true'] {
+  pointer-events: none;
+  cursor: default;
+}
+[data-cp-root] [role='group'] > * > button[aria-pressed]:disabled {
+  cursor: default;
+  opacity: 0.5;
+}
+[data-cp-root] [data-titlebar] button:disabled {
+  cursor: default;
+}
+
+/* Firefox clips a table's grid but not its caption: the hidden data table of the Engine's live chart showed its
+   caption over the plot. The app runs in Chromium only, where the table's own clip covers it. */
+[data-cp-root] table[class*='srOnly'] > caption {
+  clip-path: inset(50%);
+}

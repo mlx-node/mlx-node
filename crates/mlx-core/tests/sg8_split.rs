@@ -308,7 +308,7 @@ fn sg8_split_projection_microbenchmark() {
             mlx_sys::mlx_eval_with_error(
                 roots.as_mut_ptr(),
                 roots.len(),
-                error.as_mut_ptr(),
+                error.as_mut_ptr().cast(),
                 error.len(),
             )
         });

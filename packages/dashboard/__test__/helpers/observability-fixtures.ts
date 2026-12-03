@@ -13,6 +13,7 @@ import type {
   PrefixCacheRoot,
   Quantiles,
   RuntimeLive,
+  RuntimeLiveGovernor,
   RuntimeProcessLive,
   RuntimeSeries,
   SchedSnapshot,
@@ -333,6 +334,22 @@ export function liveTurn(traceId: string, overrides: Partial<LiveTurn> = {}): Li
   };
 }
 
+export function governor(overrides: Partial<RuntimeLiveGovernor> = {}): RuntimeLiveGovernor {
+  return {
+    pressure: 'normal',
+    hostPressure: 'normal',
+    growthAllowed: true,
+    hostSpareBytes: 18 * GIB,
+    hostSpareReserveBytes: 4 * GIB,
+    hostHeadroomBytes: 14 * GIB,
+    publicationsRefused: 0,
+    diskStatePublications: 0,
+    deniedReservations: 0,
+    metalOutOfMemory: 0,
+    ...overrides,
+  };
+}
+
 export function process(overrides: Partial<RuntimeProcessLive> = {}): RuntimeProcessLive {
   return {
     status: 'running',
@@ -347,6 +364,7 @@ export function process(overrides: Partial<RuntimeProcessLive> = {}): RuntimePro
     coldCapture: { blocks: 63_125, ms: 10_000 },
     health: 'ok',
     mem: { active: 18 * GIB, peak: 21 * GIB, cache: 2 * GIB, wiredLimit: 30 * GIB, rss: 1.2 * GIB },
+    governor: null,
     work: {
       ms: { loading: 8_200, waiting: 1_400, prepare: 52_000, prefill: 610_000, decode: 4_100_000, running: 9_000 },
     },

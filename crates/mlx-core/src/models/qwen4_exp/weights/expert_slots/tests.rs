@@ -532,6 +532,7 @@ fn partial_gate_released_geometry_preserves_execution_reserves() {
         purgeable: 0,
         wired: 13 << 30,
         compressor: 7 << 30,
+        ..Default::default()
     };
     let host = host_at(84 << 30);
     assert_eq!(host.available(), 84 << 30);
@@ -645,6 +646,7 @@ fn busy_host_prefills_the_planned_chunk_on_a_partial_store() {
         purgeable: gib(0.7),
         wired: gib(13.2),
         compressor: gib(7.5),
+        ..Default::default()
     };
     let busy = memory::HostMemory {
         physical: 128 << 30,
@@ -654,6 +656,7 @@ fn busy_host_prefills_the_planned_chunk_on_a_partial_store() {
         purgeable: 0,
         wired: 13 << 30,
         compressor: 8 << 30,
+        ..Default::default()
     };
     let c = load_plan::tests::int8_config();
     let inventory = load_plan::LoadInventory {

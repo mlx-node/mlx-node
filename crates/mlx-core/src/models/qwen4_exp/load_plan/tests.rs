@@ -802,8 +802,12 @@ const LOGGED_LARGEST_LAYER: u64 = 2_113_929_216;
 /// `maxMemoryBytes` of the logged 71G load.
 const LOGGED_71G: u64 = 76_235_669_504;
 /// The expert cap the logged 71G load ran with (`weightBudgetBytes
-/// 71,466,324,992` less the resident banks and the row cache).
+/// 71,466,324,992` less the resident banks and the row cache) before per-32
+/// INT8 recurrent state caching shrank `state_staging` by 83,165,184 B
+/// (`115,642,368 - 32,477,184`).
 const LOGGED_71G_CAP: u64 = 64_476_333_568;
+const LOGGED_71G_INT8_STAGING_SAVINGS: u64 = 115_642_368 - 32_477_184;
+const LOGGED_71G_CAP_WITH_INT8_STAGING: u64 = LOGGED_71G_CAP + LOGGED_71G_INT8_STAGING_SAVINGS;
 
 fn logged_inventory() -> LoadInventory {
     let c = int8_config();
@@ -919,8 +923,10 @@ fn a_71g_plan_leaves_room_for_three_states() {
         largest.map(|l| logged_slots(cap + decision.states, l)),
     );
     assert!(!decision.store.whole);
+    assert_eq!(memory::state_cell_bytes(&c), 32_477_184);
+    assert_eq!(STORED_STATES, 10);
     assert!(room >= STORED_STATES * one, "room {room} B");
-    assert_eq!(cap + decision.states, LOGGED_71G_CAP);
+    assert_eq!(cap + decision.states, LOGGED_71G_CAP_WITH_INT8_STAGING);
     assert_eq!(decision.states, STORED_STATES * one);
     assert_eq!(window, 65_536);
     for largest in largest {
@@ -1243,7 +1249,7 @@ fn a_load_with_no_draft_plans_as_before() {
     let (bounded, bounded_plan) = logged_load(Some(LOGGED_71G));
     assert_eq!(
         bounded.store.expert_cap_bytes + bounded.states,
-        LOGGED_71G_CAP,
+        LOGGED_71G_CAP_WITH_INT8_STAGING,
         "71G"
     );
     assert_eq!(bounded.states, STORED_STATES * logged_state(&logged), "71G");
@@ -1587,4 +1593,88 @@ fn cuda_multilane_draft_reserve_protects_four_lanes_without_shrinking_tight_cont
             });
         });
     });
+}
+
+#[test]
+fn auto_draft_discovery_and_soft_residency_gate_work_across_layouts() {
+    assert_eq!(
+        DraftRequest::from_options(Some("/explicit"), Some("/auto".into()), Some(false)),
+        DraftRequest::Explicit(PathBuf::from("/explicit"))
+    );
+    assert_eq!(
+        DraftRequest::from_options(Some("off"), Some("/auto".into()), Some(true)),
+        DraftRequest::Disabled
+    );
+    assert_eq!(
+        DraftRequest::from_options(None, Some("/auto".into()), Some(false)),
+        DraftRequest::Disabled
+    );
+    assert_eq!(
+        DraftRequest::from_options(None, Some("/auto".into()), None),
+        DraftRequest::Auto {
+            auto_draft_model_path: Some("/auto".into())
+        }
+    );
+
+    let root = std::env::temp_dir().join(format!("mlx-qwen4-autodisc-{}", uuid::Uuid::new_v4()));
+    let make_draft = |dir: &Path| {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("config.json"), "{}").unwrap();
+        std::fs::write(dir.join("model.safetensors"), "x").unwrap();
+    };
+
+    // 1. Configless quant subfolder `qwen3.8-flash-next-gguf/UD-Q4_K_XL/*.gguf`
+    //    discovers sibling `qwen3.8-flash-next-dflash2/` beside the repo dir.
+    let quant_dir = root.join("qwen3.8-flash-next-gguf").join("UD-Q4_K_XL");
+    std::fs::create_dir_all(&quant_dir).unwrap();
+    let shard = quant_dir.join("Qwen3.8-Flash-Next-UD-Q4_K_XL.gguf");
+    std::fs::write(&shard, "gguf").unwrap();
+    let sibling = root.join("Qwen3.8-Flash-Next-DFlash2");
+    make_draft(&sibling);
+    let found = discover_qwen4_dflash2_candidates(&shard, None);
+    assert_eq!(found, vec![sibling.clone()]);
+
+    // 2. Colocated `<repoDir>/draft/` outranks sibling `qwen3.8-flash-next-dflash2/`.
+    let repo_draft = root.join("qwen3.8-flash-next-gguf").join("draft");
+    make_draft(&repo_draft);
+    let found = discover_qwen4_dflash2_candidates(&shard, None);
+    assert_eq!(found[0], repo_draft);
+
+    // 3. Standalone flat `.gguf` inside a bare store does NOT wander above store root.
+    let flat_store = root.join("flat-store");
+    std::fs::create_dir_all(&flat_store).unwrap();
+    let flat_gguf = flat_store.join("direct.gguf");
+    std::fs::write(&flat_gguf, "gguf").unwrap();
+    assert!(
+        discover_qwen4_dflash2_candidates(&flat_gguf, None).is_empty(),
+        "standalone flat gguf must not wander above flat-store to find sibling in parent"
+    );
+
+    std::fs::remove_dir_all(&root).unwrap();
+
+    // 4. Soft residency gate rejects auto-draft when `!store.whole` (36 GB Studio)
+    //    and when a borderline host `direct_gate` would degrade.
+    let c = flash_next_config();
+    let price = DraftPrice::of(&c, &flash_next_draft_config(), 1_210_000_000);
+    let studio_live = LiveMemory {
+        working_set_bytes: STUDIO_WORKING_SET,
+        ..live(0)
+    };
+    assert!(
+        check_auto_draft_residency(
+            "Qwen4Exp",
+            &c,
+            &inventory(),
+            studio_live,
+            None,
+            None,
+            false,
+            false,
+            price,
+            crate::engine::memory_plan::Margin::Unguarded,
+            None,
+        )
+        .is_err(),
+        "36 GB Studio (!store.whole) must soft-skip auto-draft"
+    );
 }

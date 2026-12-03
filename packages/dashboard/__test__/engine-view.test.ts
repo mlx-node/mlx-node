@@ -1,12 +1,14 @@
 import { describe, expect, expectTypeOf, it } from 'vite-plus/test';
 
 import type * as Worker from '../src/api/handlers/runtime.js';
+import type * as Live from '../src/live.js';
 import {
   batchUse,
+  engineSummary,
+  governorAlertKind,
   historyTotals,
   memoryPoints,
   nativeErrorText,
-  nowItems,
   occupancyPoints,
   pickProcess,
   poolSegments,
@@ -18,7 +20,7 @@ import {
 } from '../ui/src/lib/engine-view.js';
 import type { LiveSample } from '../ui/src/lib/live-history.js';
 import type * as Page from '../ui/src/lib/types.js';
-import { GIB, live, process, runtimeSeries, sched } from './helpers/observability-fixtures.js';
+import { GIB, governor, live, process, runtimeSeries, sched } from './helpers/observability-fixtures.js';
 
 function sample(t: number, outputTps: number | null, pid: number | null = 812): LiveSample {
   return {
@@ -133,6 +135,46 @@ describe('the page copies of the runtime series types', () => {
     expectTypeOf<Page.SchedSnapshot>().toEqualTypeOf<Worker.SchedSnapshot>();
     // `branded`: the worker's delta is an intersection; compare the resolved shape.
     expectTypeOf<Page.RuntimeSeries['sched']>().branded.toEqualTypeOf<Worker.RuntimeSeries['sched']>();
+    expectTypeOf<Page.RuntimeLiveGovernor>().toEqualTypeOf<Live.RuntimeLiveGovernor>();
+    expectTypeOf<Page.RuntimeProcessLive['governor']>().toEqualTypeOf<Live.RuntimeProcessLive['governor']>();
+  });
+});
+
+describe('governorAlertKind and engineSummary', () => {
+  it('classifies live governor pressure states and does not stay critical on historical Metal OOM recovery', () => {
+    expect(governorAlertKind(null)).toBe('none');
+    expect(governorAlertKind(governor())).toBe('none');
+    expect(governorAlertKind(governor({ pressure: 'warning' }))).toBe('warning');
+    expect(governorAlertKind(governor({ hostPressure: 'warning' }))).toBe('warning');
+    expect(governorAlertKind(governor({ growthAllowed: false }))).toBe('warning');
+    expect(governorAlertKind(governor({ pressure: 'warning', publicationsRefused: 2 }))).toBe('refused');
+    expect(governorAlertKind(governor({ pressure: 'critical', publicationsRefused: 2 }))).toBe('critical');
+    expect(governorAlertKind(governor({ hostPressure: 'critical' }))).toBe('critical');
+    expect(governorAlertKind(governor({ pressure: 'critical', metalOutOfMemory: 2 }))).toBe('critical');
+    // Historical OOM after recovery to normal pressure must not trigger a critical alert.
+    const recoveredOom = governor({
+      pressure: 'normal',
+      hostPressure: 'normal',
+      growthAllowed: true,
+      publicationsRefused: 0,
+      metalOutOfMemory: 2,
+    });
+    expect(governorAlertKind(recoveredOom)).toBe('none');
+    expect(governorAlertKind(governor({ pressure: 'warning', metalOutOfMemory: 2 }))).toBe('warning');
+    expect(governorAlertKind(governor({ publicationsRefused: 1, metalOutOfMemory: 2 }))).toBe('refused');
+
+    const snapshot = live();
+    expect(engineSummary(snapshot, process({ governor: governor() }))).not.toContain('pressure');
+    expect(engineSummary(snapshot, process({ governor: recoveredOom }))).not.toContain('pressure');
+    expect(engineSummary(snapshot, process({ governor: governor({ pressure: 'warning' }) }))).toContain(
+      'Memory pressure is high.',
+    );
+    expect(engineSummary(snapshot, process({ governor: governor({ publicationsRefused: 3 }) }))).toContain(
+      'Prefix cache limited by memory (3 saves blocked).',
+    );
+    expect(engineSummary(snapshot, process({ governor: governor({ pressure: 'critical' }) }))).toContain(
+      'Memory pressure is critical.',
+    );
   });
 });
 
@@ -187,24 +229,20 @@ describe('ticker', () => {
     expect(tickerDelta([sample(NOW - 60_000, 78.9), sample(NOW, 0)], pick, NOW, 812)).toBeNull();
     expect(tickerDelta([sample(NOW - 60_000, null), sample(NOW, 78.9)], pick, NOW, 812)).toBeNull();
     expect(tickerDelta([sample(NOW - 54_000, 40), sample(NOW, 78.9)], pick, NOW, 812)).toBeNull();
-    const items = nowItems(
-      process({ rates: { windowMs: 10_000, outputTps: 78.9, prefillTps: null } }),
-      [sample(NOW - 60_000, 0), sample(NOW, 78.9)],
-      NOW,
-    );
-    expect(items[0].delta).toBeNull();
-    expect('delta' in items[0]).toBe(true);
   });
 
   it('reads the delta and the spark of the picked pid only', () => {
     const history: LiveSample[] = [];
     for (let i = 0; i <= 70; i += 1) history.push(sample(NOW - 70_000 + i * 1000, i < 10 ? 0 : 60, 111));
     history.push(sample(NOW - 61_000, 3, 222), sample(NOW - 2_000, 5, 222));
-    const other = nowItems(process({ pid: 333, startedAt: NOW - 3_600_000 }), history, NOW);
-    expect(other[0].delta).toBeNull();
-    expect(other[0].spark?.data.filter((value) => value !== null)).toEqual([]);
-    const own = nowItems(process({ pid: 222, startedAt: NOW - 3_600_000 }), history, NOW);
-    expect(own[0].delta).toEqual({ text: '+2.0', direction: 'up', goodWhen: 'up' });
+    const pick = (s: LiveSample) => s.outputTps;
+    expect(tickerDelta(history, pick, NOW, 333)).toBeNull();
+    expect(sparkPoints(history, pick, NOW, 333).filter((value) => value !== null)).toEqual([]);
+    expect(tickerChip(tickerDelta(history, pick, NOW, 222), 1, 'up')).toEqual({
+      text: '+2.0',
+      direction: 'up',
+      goodWhen: 'up',
+    });
   });
 
   it('keys a process by start and pid', () => {

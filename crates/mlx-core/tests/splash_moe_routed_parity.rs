@@ -828,7 +828,9 @@ fn routed_persistent_workspace_reuse_parity_and_cap() {
             let mut h = self.0;
             let mut err = [0i8; 1024];
             assert!(
-                unsafe { mlx_sys::mlx_eval_with_error(&mut h, 1, err.as_mut_ptr(), err.len()) },
+                unsafe {
+                    mlx_sys::mlx_eval_with_error(&mut h, 1, err.as_mut_ptr().cast(), err.len())
+                },
                 "mlx_eval_with_error failed"
             );
             let len = unsafe { mlx_sys::mlx_array_size(h) };
@@ -1738,7 +1740,7 @@ fn routed_m1_t64_microbench() {
                 mlx_sys::mlx_eval_with_error(
                     roots.as_mut_ptr(),
                     roots.len(),
-                    err.as_mut_ptr(),
+                    err.as_mut_ptr().cast(),
                     err.len(),
                 )
             },
@@ -1817,7 +1819,12 @@ fn routed_m1_t64_microbench() {
             let mut err = [0i8; 1024];
             assert!(
                 unsafe {
-                    mlx_sys::mlx_eval_with_error(last.as_mut_ptr(), 1, err.as_mut_ptr(), err.len())
+                    mlx_sys::mlx_eval_with_error(
+                        last.as_mut_ptr(),
+                        1,
+                        err.as_mut_ptr().cast(),
+                        err.len(),
+                    )
                 },
                 "mlx_eval_with_error failed"
             );

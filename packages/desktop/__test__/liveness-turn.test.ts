@@ -86,6 +86,7 @@ describe('a page call with no reply for 10 minutes while pings are answered', ()
       sendToRenderer: () => {},
       isRendererAlive: () => true,
       report: () => {},
+      engine: () => {},
       record: (row) => {
         rows.push(row);
         return null;
@@ -199,6 +200,7 @@ describe('a Control Panel that stops answering while a Work turn runs', () => {
       sendToRenderer: () => {},
       isRendererAlive: () => true,
       report: () => {},
+      engine: () => {},
       record: (row) => ledger.record(row),
       now: () => clock.now,
       delay: (fn, ms) => {

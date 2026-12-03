@@ -1302,6 +1302,7 @@ impl ChatBackend for K2Inner {
         let token_arr: Vec<i32> = prompt_tokens.iter().map(|&t| t as i32).collect();
         let prompt = MxArray::from_int32(&token_arr, &[1, prompt_tokens.len() as i64])?;
         let logits = self.chunked_prefill(&prompt, stream)?;
+        let _stream_ctx = crate::stream::StreamContext::new(stream);
         fwd::slice_last_logits_keep_batch(&logits)
     }
 

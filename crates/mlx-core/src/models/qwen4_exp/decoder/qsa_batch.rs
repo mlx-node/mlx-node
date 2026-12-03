@@ -28,10 +28,42 @@ pub(in super::super) struct MetalPendingGdn {
     pub(in super::super) v: MxArray,
     pub(in super::super) g: MxArray,
     pub(in super::super) beta: MxArray,
-    pub(in super::super) keep: usize,
+    /// Bitmask of accepted rows from the prior speculative wave/tree:
+    /// bit `r` set means row `r` (`0..32`) was committed along the accepted
+    /// path. Contiguous 1D commits use `(1u32 << keep) - 1`; tree commits set
+    /// the bits of `accepted_nodes` in strictly ascending order.
+    pub(in super::super) path_mask: u32,
 }
 
 impl MetalPendingGdn {
+    pub(in super::super) fn mask_from_keep(keep: usize) -> u32 {
+        if keep == 0 {
+            0
+        } else if keep >= 32 {
+            u32::MAX
+        } else {
+            (1u32 << keep) - 1
+        }
+    }
+
+    pub(in super::super) fn mask_from_nodes(nodes: &[usize]) -> u32 {
+        let mut mask = 0u32;
+        for &node in nodes {
+            if node < 32 {
+                mask |= 1u32 << node;
+            }
+        }
+        mask
+    }
+
+    /// If `path_mask` represents a contiguous 1D prefix `0..keep`, return
+    /// `Some(keep)` (required by CUDA's `Int32` keep-count ABI). Non-contiguous
+    /// tree bitmasks return `None`.
+    pub(super) fn contiguous_keep(&self) -> Option<usize> {
+        let keep = self.path_mask.count_ones() as usize;
+        (Self::mask_from_keep(keep) == self.path_mask).then_some(keep)
+    }
+
     pub(super) fn arrays(&self) -> impl Iterator<Item = &MxArray> {
         [&self.qkv, &self.k, &self.v, &self.g, &self.beta].into_iter()
     }
@@ -61,7 +93,7 @@ pub(in super::super) enum GdnVerifyTape {
 }
 
 impl GdnVerifyTape {
-    fn arrays(&self) -> Vec<&MxArray> {
+    pub(super) fn arrays(&self) -> Vec<&MxArray> {
         match self {
             Self::Deferred {
                 settled_state,
@@ -339,13 +371,16 @@ impl PreparedTicketCommit {
 
 /// Wave-invariant GDN routing metadata built ONCE per `lanes_step` or
 /// `verify_lanes` wave and shared across all 36 GDN layers (eliminating 36x
-/// redundant CPU->GPU `from_int32` allocations for `roff_arr`/`proff_arr`/`pkeep_arr`).
+/// redundant CPU->GPU `from_int32`/`from_uint32` allocations).
 pub(super) struct WaveGdnLayout {
     pub(super) roff_arr: MxArray,
     pub(super) prev_row_offsets: Vec<i32>,
-    pub(super) prev_keep: Vec<i32>,
+    pub(super) prev_masks: Vec<u32>,
     pub(super) proff_arr: Option<MxArray>,
-    pub(super) pkeep_arr: Option<MxArray>,
+    /// `Int32` contiguous keep counts for CUDA deferred GDN kernels.
+    pub(super) pkeep_i32_arr: Option<MxArray>,
+    /// `Uint32` path bitmasks for Metal deferred GDN kernels.
+    pub(super) pkeep_u32_arr: Option<MxArray>,
 }
 
 impl WaveGdnLayout {
@@ -355,9 +390,10 @@ impl WaveGdnLayout {
         Ok(Self {
             roff_arr,
             prev_row_offsets: Vec::new(),
-            prev_keep: Vec::new(),
+            prev_masks: Vec::new(),
             proff_arr: None,
-            pkeep_arr: None,
+            pkeep_i32_arr: None,
+            pkeep_u32_arr: None,
         })
     }
 
@@ -374,10 +410,14 @@ impl WaveGdnLayout {
             row_offsets.push(row_cursor);
         }
         let roff_arr = MxArray::from_int32(&row_offsets, &[row_offsets.len() as i64])?;
-        let (prev_row_offsets, prev_keep, proff_arr, pkeep_arr) =
+        let is_cuda_backend =
+            crate::accelerator::active_backend() == crate::accelerator::ActiveBackend::CudaGpu;
+        let (prev_row_offsets, prev_masks, proff_arr, pkeep_i32_arr, pkeep_u32_arr) =
             if let Some(li) = first_linear_layer {
                 let mut proff = Vec::with_capacity(num_lanes + 1);
-                let mut pkeep = Vec::with_capacity(num_lanes);
+                let mut pmasks = Vec::with_capacity(num_lanes);
+                let mut pkeep_i32 = Vec::with_capacity(num_lanes);
+                let mut all_contiguous = true;
                 proff.push(0i32);
                 let mut prev_cursor = 0i32;
                 for lane in lanes {
@@ -386,28 +426,45 @@ impl WaveGdnLayout {
                         .metal_pending_gdn
                         .get(li)
                         .and_then(Option::as_ref)
-                        && pend.keep > 0
+                        && pend.path_mask != 0
                     {
                         prev_cursor += pend.qkv.shape_at(0)? as i32;
                         proff.push(prev_cursor);
-                        pkeep.push(pend.keep as i32);
+                        pmasks.push(pend.path_mask);
+                        if let Some(k) = pend.contiguous_keep() {
+                            pkeep_i32.push(k as i32);
+                        } else {
+                            all_contiguous = false;
+                            pkeep_i32.push(0i32);
+                        }
                     } else {
                         proff.push(prev_cursor);
-                        pkeep.push(0i32);
+                        pmasks.push(0u32);
+                        pkeep_i32.push(0i32);
                     }
                 }
                 let proff_a = MxArray::from_int32(&proff, &[proff.len() as i64])?;
-                let pkeep_a = MxArray::from_int32(&pkeep, &[pkeep.len() as i64])?;
-                (proff, pkeep, Some(proff_a), Some(pkeep_a))
+                let pkeep_i32_a = if is_cuda_backend && all_contiguous {
+                    Some(MxArray::from_int32(&pkeep_i32, &[pkeep_i32.len() as i64])?)
+                } else {
+                    None
+                };
+                let pkeep_u32_a = if !is_cuda_backend {
+                    Some(MxArray::from_uint32(&pmasks, &[pmasks.len() as i64])?)
+                } else {
+                    None
+                };
+                (proff, pmasks, Some(proff_a), pkeep_i32_a, pkeep_u32_a)
             } else {
-                (Vec::new(), Vec::new(), None, None)
+                (Vec::new(), Vec::new(), None, None, None)
             };
         Ok(Self {
             roff_arr,
             prev_row_offsets,
-            prev_keep,
+            prev_masks,
             proff_arr,
-            pkeep_arr,
+            pkeep_i32_arr,
+            pkeep_u32_arr,
         })
     }
 }
@@ -423,10 +480,13 @@ pub(super) struct WaveQsaLayout {
     pub(super) block_tables: MxArray,
     pub(super) row_to_lane: MxArray,
     pub(super) query_ends: MxArray,
+    /// Per-row absolute physical KV slot indices `[T_tot]` Int64 for fused
+    /// Metal `metal_qsa_qkv_prep_store_indexed`.
+    pub(super) slot_mapping: MxArray,
     /// Per-row absolute physical KV slot indices `[T_tot]` Int32 for fused
     /// CUDA `paged_qk_norm_rope_kv_write_cuda` across all lanes in 1 launch.
-    pub(super) slot_mapping: Option<MxArray>,
-    /// Per-row 1D logical positions `[T_tot]` Int32 (present when `!any_media`).
+    pub(super) slot_mapping_i32: Option<MxArray>,
+    /// Per-row 1D logical positions `[T_tot]` Int32 (present when all rows are 1D).
     pub(super) positions_1d: Option<MxArray>,
     /// Cached `(lane_num_blocks, Int32[L])` shared across all 12 QSA layers in a wave.
     lane_nb_cache: std::cell::RefCell<Option<(Vec<i32>, MxArray)>>,
@@ -448,12 +508,14 @@ impl WaveQsaLayout {
     ) -> Result<Self> {
         let page_size = adapter.block_size() as usize;
         let mut all_positions: Vec<[i64; 3]> = Vec::with_capacity(total_rows);
-        let mut positions_1d_vec: Vec<i32> = Vec::with_capacity(total_rows);
+        let mut positions_1d_vals: Vec<i32> = Vec::with_capacity(total_rows);
+        let mut all_1d = true;
         let mut slot_vec: Vec<i32> = Vec::with_capacity(total_rows);
         let mut slots_ok = page_size == 32;
         let mut any_media = false;
         let mut row_to_lane = Vec::with_capacity(total_rows);
         let mut query_ends = Vec::with_capacity(total_rows);
+        let mut slot_vals: Vec<i64> = Vec::with_capacity(total_rows);
         let mut lane_block_ids: Vec<Vec<i32>> = Vec::with_capacity(num_lanes);
         let mut cached_single_bt: Option<MxArray> = None;
 
@@ -475,15 +537,24 @@ impl WaveQsaLayout {
                 } else {
                     [pos as i64; 3]
                 };
-                all_positions.push(p3);
-                positions_1d_vec.push(pos as i32);
-                if slots_ok {
-                    if let Some(slot) = u32::try_from(pos)
-                        .ok()
-                        .and_then(|p| table.absolute_slot_index(p))
-                        .and_then(|s| i32::try_from(s).ok())
+                if all_1d {
+                    if p3[0] == p3[1]
+                        && p3[1] == p3[2]
+                        && let Ok(p_i32) = i32::try_from(p3[0])
                     {
-                        slot_vec.push(slot);
+                        positions_1d_vals.push(p_i32);
+                    } else {
+                        all_1d = false;
+                    }
+                }
+                let slot = table.absolute_slot_index(pos as u32).ok_or_else(|| {
+                    Error::from_reason("Qwen4 batched QSA missing physical slot for wave row")
+                })?;
+                slot_vals.push(slot);
+                all_positions.push(p3);
+                if slots_ok {
+                    if let Ok(slot_i32) = i32::try_from(slot) {
+                        slot_vec.push(slot_i32);
                     } else {
                         slots_ok = false;
                     }
@@ -524,17 +595,19 @@ impl WaveQsaLayout {
         let max_pages = block_tables.shape_at(1)? as usize;
         let row_to_lane = MxArray::from_int32(&row_to_lane, &[total_rows as i64])?;
         let query_ends = MxArray::from_int32(&query_ends, &[total_rows as i64])?;
-        let (slot_mapping, positions_1d) = if !any_media && slots_ok && slot_vec.len() == total_rows
-        {
-            (
-                Some(MxArray::from_int32(&slot_vec, &[total_rows as i64])?),
-                Some(MxArray::from_int32(
-                    &positions_1d_vec,
-                    &[total_rows as i64],
-                )?),
-            )
+        let slot_mapping = MxArray::from_int64(&slot_vals, &[total_rows as i64])?;
+        let slot_mapping_i32 = if !any_media && slots_ok && slot_vec.len() == total_rows {
+            Some(MxArray::from_int32(&slot_vec, &[total_rows as i64])?)
         } else {
-            (None, None)
+            None
+        };
+        let positions_1d = if all_1d {
+            Some(MxArray::from_int32(
+                &positions_1d_vals,
+                &[total_rows as i64],
+            )?)
+        } else {
+            None
         };
         Ok(Self {
             page_size,
@@ -545,6 +618,7 @@ impl WaveQsaLayout {
             row_to_lane,
             query_ends,
             slot_mapping,
+            slot_mapping_i32,
             positions_1d,
             lane_nb_cache: std::cell::RefCell::new(None),
         })
@@ -660,7 +734,7 @@ impl VerifyLaneTicket {
                             v: v.clone(),
                             g: g.clone(),
                             beta: beta.clone(),
-                            keep,
+                            path_mask: MetalPendingGdn::mask_from_keep(keep),
                         });
                         gdn.push(PreparedGdnUpdate::Deferred {
                             settled_state: settled_state.clone(),
@@ -792,7 +866,7 @@ impl Decoder {
         prepared: PreparedTicketCommit,
         grid: usize,
     ) -> Result<Option<super::super::prefix_state::Cell>> {
-        use super::super::prefix_state::{BLOCK_ROWS, Cell, LayerCell};
+        use super::super::prefix_state::{BLOCK_ROWS, Cell, LayerCell, RecurrentCell};
         let boundary = prepared.base_history_len + prepared.accepted_tokens.len();
         if boundary == 0 || !boundary.is_multiple_of(BLOCK_ROWS) {
             return Ok(None);
@@ -803,6 +877,9 @@ impl Decoder {
         let width = 2 * c.linear_num_key_heads as i64 * c.linear_key_head_dim as i64
             + c.linear_num_value_heads as i64 * c.linear_value_head_dim as i64;
         let tiled = self.gguf();
+        let fp32_opt_out = prefix_state_fp32_enabled();
+        let is_cuda_backend =
+            crate::accelerator::active_backend() == crate::accelerator::ActiveBackend::CudaGpu;
         let mut cells = Vec::with_capacity(layers);
         for (i, ((ple, gdn), qsa)) in prepared
             .ple_conv
@@ -819,18 +896,25 @@ impl Decoder {
                     None => None,
                 },
             };
-            let (conv, recurrent) = match gdn {
+            let (conv, recurrent_arr) = match gdn {
                 PreparedGdnUpdate::None => (None, None),
                 PreparedGdnUpdate::Deferred {
                     settled_state,
                     settled_conv,
                     pending,
                 } => {
-                    if let Some(p) = pending.filter(|p| p.keep > 0) {
+                    if let Some(p) = pending.filter(|p| p.path_mask != 0) {
                         let conv_in = settled_conv.reshape(&[1, hist_len, width])?;
                         let p_rows = p.qkv.shape_at(0)? as i32;
                         let proff = MxArray::from_int32(&[0, p_rows], &[2])?;
-                        let pkeep = MxArray::from_int32(&[p.keep as i32], &[1])?;
+                        let pkeep = if is_cuda_backend {
+                            let Some(keep) = p.contiguous_keep() else {
+                                return Ok(None);
+                            };
+                            MxArray::from_int32(&[keep as i32], &[1])?
+                        } else {
+                            MxArray::from_uint32(&[p.path_mask], &[1])?
+                        };
                         let Some((st, cv)) = crate::kernels::qwen4::gdn_replay_settle(
                             &settled_state,
                             &conv_in,
@@ -846,15 +930,9 @@ impl Decoder {
                         else {
                             return Ok(None);
                         };
-                        (
-                            Some(cv.reshape(&[hist_len, width])?.deep_copy()?),
-                            Some(st.deep_copy()?),
-                        )
+                        (Some(cv.reshape(&[hist_len, width])?.deep_copy()?), Some(st))
                     } else {
-                        (
-                            Some(settled_conv.deep_copy()?),
-                            Some(settled_state.deep_copy()?),
-                        )
+                        (Some(settled_conv.deep_copy()?), Some(settled_state))
                     }
                 }
                 PreparedGdnUpdate::Fallback { conv, recurrent } => (
@@ -862,11 +940,29 @@ impl Decoder {
                         Some(a) => Some(a.deep_copy()?),
                         None => None,
                     },
-                    match recurrent {
-                        Some(a) => Some(a.deep_copy()?),
-                        None => None,
-                    },
+                    recurrent,
                 ),
+            };
+            let recurrent = match recurrent_arr {
+                Some(r) => {
+                    let ndim = r.ndim()?;
+                    let last = if ndim > 0 {
+                        r.shape_at(ndim - 1)? as usize
+                    } else {
+                        0
+                    };
+                    if !fp32_opt_out
+                        && r.dtype()? == DType::Float32
+                        && last > 0
+                        && last.is_multiple_of(crate::array::state_codec::STATE_CODEC_BLOCK)
+                    {
+                        let (codes, scales) = crate::array::state_codec::quantize_f32_block32(&r)?;
+                        Some(RecurrentCell::Int8 { codes, scales })
+                    } else {
+                        Some(RecurrentCell::F32(r.deep_copy()?))
+                    }
+                }
+                None => None,
             };
             let index_blocks = match qsa {
                 PreparedQsaUpdate::Paged { index_blocks, .. } => index_blocks,
@@ -914,7 +1010,7 @@ impl Decoder {
             let Some(p) = slot.as_ref() else {
                 continue;
             };
-            if p.keep == 0 {
+            if p.path_mask == 0 {
                 *slot = None;
                 continue;
             }
@@ -928,7 +1024,18 @@ impl Decoder {
             };
             let p_rows = p.qkv.shape_at(0)? as i32;
             let prev_row_offsets = MxArray::from_int32(&[0, p_rows], &[2])?;
-            let prev_keep = MxArray::from_int32(&[p.keep as i32], &[1])?;
+            let is_cuda_backend =
+                crate::accelerator::active_backend() == crate::accelerator::ActiveBackend::CudaGpu;
+            let prev_keep = if is_cuda_backend {
+                let keep = p.contiguous_keep().ok_or_else(|| {
+                    Error::from_reason(
+                        "Qwen4 CUDA deferred GDN settle received non-contiguous path mask",
+                    )
+                })?;
+                MxArray::from_int32(&[keep as i32], &[1])?
+            } else {
+                MxArray::from_uint32(&[p.path_mask], &[1])?
+            };
             let (state_out, conv_out) = crate::kernels::qwen4::gdn_replay_settle(
                 &state_in,
                 &conv_in,
@@ -976,7 +1083,7 @@ impl Decoder {
                         .metal_pending_gdn
                         .get(i)
                         .and_then(|s| s.as_ref())
-                        .filter(|p| p.keep > 0)
+                        .filter(|p| p.path_mask != 0)
                         .map(|_| idx)
                 })
                 .collect();
@@ -997,7 +1104,10 @@ impl Decoder {
             let mut pgs = Vec::with_capacity(n);
             let mut pbs = Vec::with_capacity(n);
             let mut proffs = Vec::with_capacity(n + 1);
-            let mut pkeeps = Vec::with_capacity(n);
+            let mut pkeeps_u32: Vec<u32> = Vec::with_capacity(n);
+            let mut pkeeps_i32: Vec<i32> = Vec::with_capacity(n);
+            let is_cuda_backend =
+                crate::accelerator::active_backend() == crate::accelerator::ActiveBackend::CudaGpu;
             proffs.push(0i32);
             let mut cursor = 0i32;
             for &idx in &active_indices {
@@ -1016,7 +1126,16 @@ impl Decoder {
                 let rows = p.qkv.shape_at(0)? as i32;
                 cursor += rows;
                 proffs.push(cursor);
-                pkeeps.push(p.keep as i32);
+                if is_cuda_backend {
+                    let keep = p.contiguous_keep().ok_or_else(|| {
+                        Error::from_reason(
+                            "Qwen4 CUDA batched GDN settle received non-contiguous path mask",
+                        )
+                    })?;
+                    pkeeps_i32.push(keep as i32);
+                } else {
+                    pkeeps_u32.push(p.path_mask);
+                }
                 states_in.push(s_in);
                 convs_in.push(c_in);
                 pqkvs.push(p.qkv.clone());
@@ -1040,7 +1159,11 @@ impl Decoder {
             let pg_batch = cat(&pgs)?;
             let pb_batch = cat(&pbs)?;
             let proff_arr = MxArray::from_int32(&proffs, &[proffs.len() as i64])?;
-            let pkeep_arr = MxArray::from_int32(&pkeeps, &[pkeeps.len() as i64])?;
+            let pkeep_arr = if is_cuda_backend {
+                MxArray::from_int32(&pkeeps_i32, &[pkeeps_i32.len() as i64])?
+            } else {
+                MxArray::from_uint32(&pkeeps_u32, &[pkeeps_u32.len() as i64])?
+            };
             let (state_out, conv_out) = crate::kernels::qwen4::gdn_replay_settle(
                 &state_batch,
                 &conv_batch,
@@ -1073,7 +1196,7 @@ impl Decoder {
             }
             for l in lanes.iter_mut() {
                 if let Some(slot) = l.state.metal_pending_gdn.get_mut(i)
-                    && slot.as_ref().is_some_and(|p| p.keep == 0)
+                    && slot.as_ref().is_some_and(|p| p.path_mask == 0)
                 {
                     *slot = None;
                 }
@@ -1133,7 +1256,9 @@ impl Decoder {
                 let mut convs_in = Vec::with_capacity(num_lanes);
                 let mut row_offsets = Vec::with_capacity(num_lanes + 1);
                 let mut prev_row_offsets = Vec::with_capacity(num_lanes + 1);
-                let mut prev_keep = Vec::with_capacity(num_lanes);
+                let mut prev_masks: Vec<u32> = Vec::with_capacity(num_lanes);
+                let mut prev_keeps_i32: Vec<i32> = Vec::with_capacity(num_lanes);
+                let mut all_contiguous = true;
                 let mut pqkvs = Vec::new();
                 let mut pks = Vec::new();
                 let mut pvs = Vec::new();
@@ -1158,7 +1283,7 @@ impl Decoder {
                     states_in.push(s_in);
                     convs_in.push(c_in);
                     if let Some(pend) = lane.state.metal_pending_gdn.get(i).and_then(Option::as_ref)
-                        && pend.keep > 0
+                        && pend.path_mask != 0
                     {
                         if l < 32 {
                             active_prev_mask |= 1u32 << l;
@@ -1166,7 +1291,13 @@ impl Decoder {
                         let p_rows = pend.qkv.shape_at(0)? as i32;
                         prev_cursor += p_rows;
                         prev_row_offsets.push(prev_cursor);
-                        prev_keep.push(pend.keep as i32);
+                        prev_masks.push(pend.path_mask);
+                        if let Some(k) = pend.contiguous_keep() {
+                            prev_keeps_i32.push(k as i32);
+                        } else {
+                            all_contiguous = false;
+                            prev_keeps_i32.push(0i32);
+                        }
                         pqkvs.push(pend.qkv.clone());
                         pks.push(pend.k.clone());
                         pvs.push(pend.v.clone());
@@ -1174,7 +1305,8 @@ impl Decoder {
                         pbs.push(pend.beta.clone());
                     } else {
                         prev_row_offsets.push(prev_cursor);
-                        prev_keep.push(0i32);
+                        prev_masks.push(0u32);
+                        prev_keeps_i32.push(0i32);
                     }
                 }
                 let cat = |items: &[MxArray]| -> Result<MxArray> {
@@ -1206,34 +1338,117 @@ impl Decoder {
                     }
                 };
                 let owned_proff;
-                let owned_pkeep;
-                let (proff_arr, pkeep_arr) = match wave_gdn_layout {
+                let proff_arr = match wave_gdn_layout {
                     Some(wg)
                         if wg.prev_row_offsets == prev_row_offsets
-                            && wg.prev_keep == prev_keep
-                            && wg.proff_arr.is_some()
-                            && wg.pkeep_arr.is_some() =>
+                            && wg.prev_masks == prev_masks
+                            && wg.proff_arr.is_some() =>
                     {
-                        let pa = wg.proff_arr.as_ref().ok_or_else(|| {
-                            Error::from_reason("Qwen4 wave GDN missing proff_arr")
-                        })?;
-                        let pk = wg.pkeep_arr.as_ref().ok_or_else(|| {
-                            Error::from_reason("Qwen4 wave GDN missing pkeep_arr")
-                        })?;
-                        (pa, pk)
+                        wg.proff_arr
+                            .as_ref()
+                            .ok_or_else(|| Error::from_reason("Qwen4 wave GDN missing proff_arr"))?
                     }
                     _ => {
                         owned_proff = MxArray::from_int32(
                             &prev_row_offsets,
                             &[prev_row_offsets.len() as i64],
                         )?;
-                        owned_pkeep = MxArray::from_int32(&prev_keep, &[prev_keep.len() as i64])?;
-                        (&owned_proff, &owned_pkeep)
+                        &owned_proff
                     }
                 };
-                if is_cuda && num_lanes <= 4 {
-                    let state_refs: Vec<&MxArray> = states_in.iter().collect();
-                    if let Some(res) = crate::kernels::qwen4::gdn_verify_batch_deferred_lanes_cuda(
+                if is_cuda && all_contiguous {
+                    let owned_pkeep_i32;
+                    let pkeep_i32_arr = match wave_gdn_layout {
+                        Some(wg)
+                            if wg.prev_row_offsets == prev_row_offsets
+                                && wg.prev_masks == prev_masks
+                                && wg.pkeep_i32_arr.is_some() =>
+                        {
+                            wg.pkeep_i32_arr.as_ref().ok_or_else(|| {
+                                Error::from_reason("Qwen4 wave GDN missing pkeep_i32_arr")
+                            })?
+                        }
+                        _ => {
+                            owned_pkeep_i32 = MxArray::from_int32(
+                                &prev_keeps_i32,
+                                &[prev_keeps_i32.len() as i64],
+                            )?;
+                            &owned_pkeep_i32
+                        }
+                    };
+                    if num_lanes <= 4 {
+                        let state_refs: Vec<&MxArray> = states_in.iter().collect();
+                        if let Some(res) =
+                            crate::kernels::qwen4::gdn_verify_batch_deferred_lanes_cuda(
+                                &projections.qkv,
+                                &projections.z,
+                                &projections.a,
+                                &projections.b,
+                                &conv_w,
+                                &scale,
+                                &dt,
+                                &norm_w,
+                                &state_refs,
+                                &conv_batch,
+                                &pqkv_b,
+                                &pk_b,
+                                &pv_b,
+                                &pg_b,
+                                &pb_b,
+                                roff_arr,
+                                proff_arr,
+                                pkeep_i32_arr,
+                                active_prev_mask,
+                                c.rms_norm_eps,
+                                self.gguf(),
+                            )?
+                        {
+                            let qkv_2d = projections.qkv.reshape(&[row_cursor as i64, width])?;
+                            let mut updates = Vec::with_capacity(num_lanes);
+                            for (l, s_l) in res.state_outs.into_iter().enumerate() {
+                                let lo = row_offsets[l] as i64;
+                                let hi = row_offsets[l + 1] as i64;
+                                let c_l = res
+                                    .conv_out
+                                    .slice_axis(0, l as i64, l as i64 + 1)?
+                                    .reshape(&[hist_len, width])?;
+                                let tape = if num_lanes == 1 {
+                                    GdnVerifyTape::Deferred {
+                                        settled_state: s_l,
+                                        settled_conv: c_l,
+                                        qkv: qkv_2d.clone(),
+                                        k: res.k_tape.clone(),
+                                        v: res.v_tape.clone(),
+                                        g: res.g_tape.clone(),
+                                        beta: res.beta_tape.clone(),
+                                    }
+                                } else {
+                                    GdnVerifyTape::Deferred {
+                                        settled_state: s_l,
+                                        settled_conv: c_l,
+                                        qkv: qkv_2d.slice_axis(0, lo, hi)?,
+                                        k: res.k_tape.slice_axis(0, lo, hi)?,
+                                        v: res.v_tape.slice_axis(0, lo, hi)?,
+                                        g: res.g_tape.slice_axis(0, lo, hi)?,
+                                        beta: res.beta_tape.slice_axis(0, lo, hi)?,
+                                    }
+                                };
+                                updates.push(tape);
+                            }
+                            // Stage on `lane.ticket` only; leave `lane.state.caches[i]`
+                            // and `lane.state.metal_pending_gdn[i]` untouched until
+                            // `commit_mtp` so a mid-wave failure preserves the exact
+                            // original evaluated state and replay tape for clean retry.
+                            for (lane, tape) in lanes.iter_mut().zip(updates) {
+                                if let Some(ticket) = lane.ticket.as_mut() {
+                                    ticket.gdn_tapes[i] = Some(tape);
+                                }
+                            }
+                            return Ok(res.out);
+                        }
+                    }
+                    let state_batch = cat(&states_in)?;
+                    if let Some(res) = crate::kernels::qwen4::gdn_verify_batch_deferred(
                         &projections.qkv,
                         &projections.z,
                         &projections.a,
@@ -1242,7 +1457,92 @@ impl Decoder {
                         &scale,
                         &dt,
                         &norm_w,
-                        &state_refs,
+                        &state_batch,
+                        &conv_batch,
+                        &pqkv_b,
+                        &pk_b,
+                        &pv_b,
+                        &pg_b,
+                        &pb_b,
+                        roff_arr,
+                        proff_arr,
+                        pkeep_i32_arr,
+                        c.rms_norm_eps,
+                        self.gguf(),
+                    )? {
+                        let qkv_2d = projections.qkv.reshape(&[row_cursor as i64, width])?;
+                        let mut updates = Vec::with_capacity(num_lanes);
+                        for l in 0..num_lanes {
+                            let lo = row_offsets[l] as i64;
+                            let hi = row_offsets[l + 1] as i64;
+                            let s_l = if num_lanes == 1 {
+                                res.state_out.clone()
+                            } else {
+                                res.state_out.slice_axis(0, l as i64, l as i64 + 1)?
+                            };
+                            let c_l = res
+                                .conv_out
+                                .slice_axis(0, l as i64, l as i64 + 1)?
+                                .reshape(&[hist_len, width])?;
+                            let tape = if num_lanes == 1 {
+                                GdnVerifyTape::Deferred {
+                                    settled_state: s_l,
+                                    settled_conv: c_l,
+                                    qkv: qkv_2d.clone(),
+                                    k: res.k_tape.clone(),
+                                    v: res.v_tape.clone(),
+                                    g: res.g_tape.clone(),
+                                    beta: res.beta_tape.clone(),
+                                }
+                            } else {
+                                GdnVerifyTape::Deferred {
+                                    settled_state: s_l,
+                                    settled_conv: c_l,
+                                    qkv: qkv_2d.slice_axis(0, lo, hi)?,
+                                    k: res.k_tape.slice_axis(0, lo, hi)?,
+                                    v: res.v_tape.slice_axis(0, lo, hi)?,
+                                    g: res.g_tape.slice_axis(0, lo, hi)?,
+                                    beta: res.beta_tape.slice_axis(0, lo, hi)?,
+                                }
+                            };
+                            updates.push(tape);
+                        }
+                        for (lane, tape) in lanes.iter_mut().zip(updates) {
+                            if let Some(ticket) = lane.ticket.as_mut() {
+                                ticket.gdn_tapes[i] = Some(tape);
+                            }
+                        }
+                        return Ok(res.out);
+                    }
+                } else if !is_cuda {
+                    let owned_pkeep_u32;
+                    let pkeep_arr = match wave_gdn_layout {
+                        Some(wg)
+                            if wg.prev_row_offsets == prev_row_offsets
+                                && wg.prev_masks == prev_masks
+                                && wg.pkeep_u32_arr.is_some() =>
+                        {
+                            wg.pkeep_u32_arr.as_ref().ok_or_else(|| {
+                                Error::from_reason("Qwen4 wave GDN missing pkeep_u32_arr")
+                            })?
+                        }
+                        _ => {
+                            owned_pkeep_u32 =
+                                MxArray::from_uint32(&prev_masks, &[prev_masks.len() as i64])?;
+                            &owned_pkeep_u32
+                        }
+                    };
+                    let state_batch = cat(&states_in)?;
+                    if let Some(res) = crate::kernels::qwen4::metal::gdn_verify_batch_deferred(
+                        &projections.qkv,
+                        &projections.z,
+                        &projections.a,
+                        &projections.b,
+                        &conv_w,
+                        &scale,
+                        &dt,
+                        &norm_w,
+                        &state_batch,
                         &conv_batch,
                         &pqkv_b,
                         &pk_b,
@@ -1252,15 +1552,19 @@ impl Decoder {
                         roff_arr,
                         proff_arr,
                         pkeep_arr,
-                        active_prev_mask,
                         c.rms_norm_eps,
                         self.gguf(),
                     )? {
                         let qkv_2d = projections.qkv.reshape(&[row_cursor as i64, width])?;
                         let mut updates = Vec::with_capacity(num_lanes);
-                        for (l, s_l) in res.state_outs.into_iter().enumerate() {
+                        for l in 0..num_lanes {
                             let lo = row_offsets[l] as i64;
                             let hi = row_offsets[l + 1] as i64;
+                            let s_l = if num_lanes == 1 {
+                                res.state_out.clone()
+                            } else {
+                                res.state_out.slice_axis(0, l as i64, l as i64 + 1)?
+                            };
                             let c_l = res
                                 .conv_out
                                 .slice_axis(0, l as i64, l as i64 + 1)?
@@ -1299,77 +1603,6 @@ impl Decoder {
                         }
                         return Ok(res.out);
                     }
-                }
-                let state_batch = cat(&states_in)?;
-                if let Some(res) = crate::kernels::qwen4::gdn_verify_batch_deferred(
-                    &projections.qkv,
-                    &projections.z,
-                    &projections.a,
-                    &projections.b,
-                    &conv_w,
-                    &scale,
-                    &dt,
-                    &norm_w,
-                    &state_batch,
-                    &conv_batch,
-                    &pqkv_b,
-                    &pk_b,
-                    &pv_b,
-                    &pg_b,
-                    &pb_b,
-                    roff_arr,
-                    proff_arr,
-                    pkeep_arr,
-                    c.rms_norm_eps,
-                    self.gguf(),
-                )? {
-                    let qkv_2d = projections.qkv.reshape(&[row_cursor as i64, width])?;
-                    let mut updates = Vec::with_capacity(num_lanes);
-                    for l in 0..num_lanes {
-                        let lo = row_offsets[l] as i64;
-                        let hi = row_offsets[l + 1] as i64;
-                        let s_l = if num_lanes == 1 {
-                            res.state_out.clone()
-                        } else {
-                            res.state_out.slice_axis(0, l as i64, l as i64 + 1)?
-                        };
-                        let c_l = res
-                            .conv_out
-                            .slice_axis(0, l as i64, l as i64 + 1)?
-                            .reshape(&[hist_len, width])?;
-                        let tape = if num_lanes == 1 {
-                            GdnVerifyTape::Deferred {
-                                settled_state: s_l,
-                                settled_conv: c_l,
-                                qkv: qkv_2d.clone(),
-                                k: res.k_tape.clone(),
-                                v: res.v_tape.clone(),
-                                g: res.g_tape.clone(),
-                                beta: res.beta_tape.clone(),
-                            }
-                        } else {
-                            GdnVerifyTape::Deferred {
-                                settled_state: s_l,
-                                settled_conv: c_l,
-                                qkv: qkv_2d.slice_axis(0, lo, hi)?,
-                                k: res.k_tape.slice_axis(0, lo, hi)?,
-                                v: res.v_tape.slice_axis(0, lo, hi)?,
-                                g: res.g_tape.slice_axis(0, lo, hi)?,
-                                beta: res.beta_tape.slice_axis(0, lo, hi)?,
-                            }
-                        };
-                        updates.push(tape);
-                    }
-                    // Stage on `lane.ticket` only; leave `lane.state.caches[i]`
-                    // and `lane.state.metal_pending_gdn[i]` untouched until
-                    // `commit_mtp` so a mid-wave failure preserves the exact
-                    // original evaluated state and replay tape for clean retry.
-                    for (lane, tape) in lanes.iter_mut().zip(updates) {
-                        if let Some(ticket) = lane.ticket.as_mut() {
-                            ticket.gdn_tapes[i] = Some(tape);
-                        }
-                    }
-                    return Ok(res.out);
                 }
             }
         }
@@ -1684,13 +1917,15 @@ impl Decoder {
         )
     }
 
-    /// Single-row paged QSA attention through AOT `qwen4_paged_qsa_attention_batch`
-    /// (used by 1-row `attention_projected` when `stored == true` so AR `step`
-    /// shares the exact same kernel bits and eliminates `gather_window` copies!).
+    /// Single-row gated paged QSA attention through AOT
+    /// `qwen4_paged_qsa_attention_gated_batch` (emitting token-major BF16
+    /// `[1, 1, num_q_heads * head_dim]` directly for `o_proj`, with ungated
+    /// `paged_qsa_attention_batch` + `math::attention_output` fallback).
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn qsa_paged_attention_single(
+    pub(super) fn qsa_paged_attention_single_gated(
         &self,
         q: &MxArray,
+        qg_raw: &MxArray,
         layer: u32,
         pos: usize,
         selected_block_ids: Option<&MxArray>,
@@ -1733,7 +1968,7 @@ impl Decoder {
         let (ks, vs) = adapter
             .scale_pool_arrays(layer)
             .map_err(Error::from_reason)?;
-        crate::kernels::qwen4::metal::paged_qsa_attention_batch(
+        if let Some(out) = crate::kernels::qwen4::metal::paged_qsa_attention_gated_batch(
             q,
             &kp,
             &vp,
@@ -1747,7 +1982,36 @@ impl Decoder {
             scale,
             page_size,
             self.config.indexer_compress_ratio,
-        )
+            qg_raw,
+            crate::kernels::qwen4::metal::PAGED_QSA_GATE_INTERLEAVED_QG,
+        )? {
+            return Ok(Some(out));
+        }
+        let Some(attn) = crate::kernels::qwen4::metal::paged_qsa_attention_batch(
+            q,
+            &kp,
+            &vp,
+            &ks,
+            &vs,
+            &bt,
+            &r2l,
+            &qends,
+            &sel,
+            &dense,
+            scale,
+            page_size,
+            self.config.indexer_compress_ratio,
+        )?
+        else {
+            return Ok(None);
+        };
+        let qg = qg_raw.reshape(&[
+            1,
+            1,
+            self.config.num_attention_heads as i64,
+            2 * self.config.head_dim as i64,
+        ])?;
+        math::attention_output(&attn, &qg).map(Some)
     }
 
     /// Batched paged QSA for `verify_lanes` (`L ∈ 1..=4`, `T_tot ∈ 1..=16`):
@@ -1839,8 +2103,10 @@ impl Decoder {
                 && scale.is_finite()
                 && cuda_indexer_ok
                 && (self.yarn.is_none() || self.cuda_yarn_params.is_some())
-                && let (Some(slot_mapping), Some(positions_1d)) =
-                    (layout.slot_mapping.as_ref(), layout.positions_1d.as_ref())
+                && let (Some(slot_mapping), Some(positions_1d)) = (
+                    layout.slot_mapping_i32.as_ref(),
+                    layout.positions_1d.as_ref(),
+                )
             {
                 // Upfront-validate BOTH KV and index pools BEFORE mutating any
                 // pool via `paged_qk_norm_rope_kv_write_cuda` /
@@ -2077,59 +2343,84 @@ impl Decoder {
             return self.qsa_verify_lanes_fallback(mixed, projections, lanes, i);
         }
 
-        // 2. Batched q_norm + k_norm + multi-lane RoPE ONCE across all T_tot rows.
-        let qg_all = projections
-            .qg
-            .reshape(&[1, total_rows as i64, nh, 2 * hd])?;
-        let q_pre = qg_all
-            .slice_axis(3, 0, hd)?
-            .transpose(Some(&[0, 2, 1, 3]))?;
-        let k_pre = projections
-            .k
-            .reshape(&[1, total_rows as i64, kh, hd])?
-            .transpose(Some(&[0, 2, 1, 3]))?;
-        let v_all = projections
-            .v
-            .reshape(&[1, total_rows as i64, kh, hd])?
-            .transpose(Some(&[0, 2, 1, 3]))?;
+        // 2. Single-dispatch fused Q/K RMSNorm + 1D/mRoPE + head-major Q staging +
+        //    slot-indexed paged KV store across ALL T_tot rows (with unfused fallback).
+        let (q_all, fallback_kv_writes) = if let Some(q_staged) = self
+            .metal_qsa_qkv_prep_store_indexed(
+                i,
+                layer,
+                &projections.qg,
+                &projections.k,
+                &projections.v,
+                &layout.slot_mapping,
+                &layout.all_positions,
+                layout.any_media,
+                layout.positions_1d.as_ref(),
+            )? {
+            (q_staged, None)
+        } else {
+            let qg_all = projections
+                .qg
+                .reshape(&[1, total_rows as i64, nh, 2 * hd])?;
+            let q_pre = qg_all
+                .slice_axis(3, 0, hd)?
+                .transpose(Some(&[0, 2, 1, 3]))?;
+            let k_pre = projections
+                .k
+                .reshape(&[1, total_rows as i64, kh, hd])?
+                .transpose(Some(&[0, 2, 1, 3]))?;
+            let v_all = projections
+                .v
+                .reshape(&[1, total_rows as i64, kh, hd])?
+                .transpose(Some(&[0, 2, 1, 3]))?;
 
-        let q_normed = self.norm(
-            &q_pre,
-            &format!("{p}.q_norm.weight"),
-            &format!("{g}.attn_q_norm.weight"),
-            c.head_dim,
-            true,
-        )?;
-        let k_normed = self.norm(
-            &k_pre,
-            &format!("{p}.k_norm.weight"),
-            &format!("{g}.attn_k_norm.weight"),
-            c.head_dim,
-            true,
-        )?;
-        let q_all =
-            self.apply_rotary_explicit(&q_normed, layout.all_positions.clone(), layout.any_media)?;
-        let k_all =
-            self.apply_rotary_explicit(&k_normed, layout.all_positions.clone(), layout.any_media)?;
+            let q_normed = self.norm(
+                &q_pre,
+                &format!("{p}.q_norm.weight"),
+                &format!("{g}.attn_q_norm.weight"),
+                c.head_dim,
+                true,
+            )?;
+            let k_normed = self.norm(
+                &k_pre,
+                &format!("{p}.k_norm.weight"),
+                &format!("{g}.attn_k_norm.weight"),
+                c.head_dim,
+                true,
+            )?;
+            let q_all = self.apply_rotary_explicit(
+                &q_normed,
+                layout.all_positions.clone(),
+                layout.any_media,
+            )?;
+            let k_all = self.apply_rotary_explicit(
+                &k_normed,
+                layout.all_positions.clone(),
+                layout.any_media,
+            )?;
+            let k_write_all =
+                k_all
+                    .transpose(Some(&[0, 2, 1, 3]))?
+                    .reshape(&[total_rows as i64, kh, hd])?;
+            let v_write_all =
+                v_all
+                    .transpose(Some(&[0, 2, 1, 3]))?
+                    .reshape(&[total_rows as i64, kh, hd])?;
+            (q_all, Some((k_write_all, v_write_all)))
+        };
 
-        let k_write_all =
-            k_all
-                .transpose(Some(&[0, 2, 1, 3]))?
-                .reshape(&[total_rows as i64, kh, hd])?;
-        let v_write_all =
-            v_all
-                .transpose(Some(&[0, 2, 1, 3]))?
-                .reshape(&[total_rows as i64, kh, hd])?;
-
-        // 3. Per-lane page write, indexer compression, and batched per-lane
-        //    sparse indexer selection (when nb > topk). Keep `pending_planes`
-        //    and `pending_qsa_tapes` local until the Metal kernel succeeds so
-        //    an `Ok(None)` decline falls back cleanly without side effects.
+        // 3. Per-lane fallback KV write (if fused prep declined), batched per-lane
+        //    indexer compression, and batched sparse indexer selection (when nb > topk).
+        //    Keep `pending_planes` and `pending_qsa_tapes` local until the Metal kernel
+        //    succeeds so an `Ok(None)` decline falls back cleanly without side effects.
         let mut dense_mode = vec![1i32; total_rows];
         let mut per_row_selected: Vec<Option<MxArray>> = (0..total_rows).map(|_| None).collect();
         let mut any_sparse = false;
         let mut pending_planes: Vec<MxArray> = Vec::new();
         let mut pending_qsa_tapes: Vec<QsaVerifyTape> = Vec::with_capacity(num_lanes);
+        let mut lane_nb_after_row: Vec<(usize, usize, Vec<usize>, bool)> =
+            Vec::with_capacity(num_lanes);
+        let defer_planes = self.index_planes.is_some();
 
         let mut offset = 0usize;
         for lane in lanes.iter_mut() {
@@ -2137,16 +2428,6 @@ impl Decoder {
             let base = lane.state.history.len();
             let lo = offset as i64;
             let hi = (offset + r_l) as i64;
-            let k_slice = if num_lanes == 1 {
-                k_write_all.clone()
-            } else {
-                k_write_all.slice_axis(0, lo, hi)?
-            };
-            let v_slice = if num_lanes == 1 {
-                v_write_all.clone()
-            } else {
-                v_write_all.slice_axis(0, lo, hi)?
-            };
             let ik_rows = projections
                 .ik
                 .slice_axis(1, lo, hi)?
@@ -2154,8 +2435,17 @@ impl Decoder {
             let pre_index_blocks = lane.state.caches[i].index_blocks;
             let pre_index_tail = lane.state.caches[i].index_tail.clone();
 
-            // Write lane's K/V rows into paged pool (idempotent if fallback runs).
-            {
+            if let Some((k_write_all, v_write_all)) = &fallback_kv_writes {
+                let k_slice = if num_lanes == 1 {
+                    k_write_all.clone()
+                } else {
+                    k_write_all.slice_axis(0, lo, hi)?
+                };
+                let v_slice = if num_lanes == 1 {
+                    v_write_all.clone()
+                } else {
+                    v_write_all.slice_axis(0, lo, hi)?
+                };
                 let adapter = self
                     .paged
                     .as_mut()
@@ -2166,72 +2456,172 @@ impl Decoder {
                 paged::write_rows(adapter, layer, &k_slice, &v_slice, base as u32, base as u32)?;
             }
 
-            // Indexer compression across lane's r_l rows (at most 1 new block
-            // when r_l <= 4 and ratio == 4). Keeps `lane.state.caches[i]` at
-            // its pre-wave frontier so `prepare_commit(keep)` owns final state!
-            let mut cur_tail = pre_index_tail.clone();
-            let mut cur_blocks = pre_index_blocks;
-            let mut nb_after_row = Vec::with_capacity(r_l);
+            // Batched indexer compression across all newly completed blocks of this lane.
+            // Keeps `lane.state.caches[i]` at its pre-wave frontier so `prepare_commit(keep)`
+            // owns final state!
+            let tail_len = pre_index_tail.len();
+            let total_blocks_new = (tail_len + r_l) / ratio;
             let lane_media = !lane.state.positions.is_empty() || lane.state.rope_delta != 0;
-            for j in 0..r_l {
-                let pos = base + j;
-                cur_tail.push(ik_rows.slice_axis(0, j as i64, j as i64 + 1)?);
-                if cur_tail.len() == ratio {
-                    let raw = MxArray::concatenate_many(cur_tail.iter().collect(), Some(0))?
+            let nb_after_row: Vec<usize> = (0..r_l)
+                .map(|j| pre_index_blocks + (tail_len + j + 1) / ratio)
+                .collect();
+            if total_blocks_new > 0 {
+                let raw = if tail_len == 0 {
+                    ik_rows.clone()
+                } else {
+                    let mut parts: Vec<&MxArray> = pre_index_tail.iter().collect();
+                    parts.push(&ik_rows);
+                    MxArray::concatenate_many(parts, Some(0))?
+                };
+                let block_positions: Vec<[i64; 3]> = (0..total_blocks_new)
+                    .map(|b| {
+                        let pos_idx = base - tail_len + b * ratio;
+                        if lane_media {
+                            lane.state
+                                .positions
+                                .get(pos_idx)
+                                .copied()
+                                .unwrap_or([pos_idx as i64 + lane.state.rope_delta; 3])
+                        } else {
+                            [pos_idx as i64; 3]
+                        }
+                    })
+                    .collect();
+                let blocks_all = if let Some(fused) = self.metal_block_indexer_k_pool_explicit(
+                    i,
+                    &raw,
+                    None,
+                    total_blocks_new,
+                    ratio,
+                    &block_positions,
+                    lane_media,
+                )? {
+                    fused
+                } else {
+                    let used = (total_blocks_new * ratio) as i64;
+                    let means = raw
+                        .slice_axis(0, 0, used)?
+                        .reshape(&[total_blocks_new as i64, ratio as i64, id])?
                         .astype(DType::Float32)?
-                        .mean(Some(&[0]), Some(true))?
+                        .mean(Some(&[1]), Some(false))?
                         .astype(dtype)?;
-                    let raw = self.norm(
-                        &raw,
+                    let normed = self.norm(
+                        &means,
                         &format!("{p}.indexer.k_layernorm.weight"),
                         &format!("{g}.indexer.k_norm.weight"),
                         c.indexer_head_dim,
                         true,
                     )?;
-                    let block = self.as_seq_state(lane.seq, &mut lane.state, false, |d| {
-                        d.rope(&raw, pos + 1 - ratio)
-                    })?;
-                    let plane = self
+                    self.apply_rotary_explicit(
+                        &normed.reshape(&[1, 1, total_blocks_new as i64, id])?,
+                        block_positions,
+                        lane_media,
+                    )?
+                    .reshape(&[total_blocks_new as i64, id])?
+                };
+                let plane = {
+                    let adapter = self
                         .paged
                         .as_mut()
-                        .ok_or_else(|| Error::from_reason("Qwen4 batched QSA lost paged cache"))?
-                        .store_index_rows(layer, &block, cur_blocks as u32)
+                        .ok_or_else(|| Error::from_reason("Qwen4 batched QSA lost paged cache"))?;
+                    adapter
+                        .activate_request(lane.seq)
                         .map_err(Error::from_reason)?;
-                    pending_planes.push(plane.clone());
+                    adapter
+                        .store_index_rows(layer, &blocks_all, pre_index_blocks as u32)
+                        .map_err(Error::from_reason)?
+                };
+                pending_planes.push(plane.clone());
+                if !defer_planes {
                     self.submit_state(&[&plane], "qwen4::decoder::block")?;
-                    cur_blocks += 1;
-                    cur_tail.clear();
                 }
-                nb_after_row.push(cur_blocks);
             }
+            lane_nb_after_row.push((offset, base, nb_after_row, lane_media));
+            pending_qsa_tapes.push(QsaVerifyTape {
+                pre_index_blocks,
+                pre_index_tail,
+                ik_rows,
+                flat_fallback: None,
+            });
+            offset += r_l;
+        }
 
-            // Batched indexer scoring once per lane for sparse rows (`nb > topk`).
-            let sparse_js: Vec<usize> = (0..r_l).filter(|&j| nb_after_row[j] > topk).collect();
-            if !sparse_js.is_empty() {
-                any_sparse = true;
-                let max_nb = nb_after_row[*sparse_js.last().unwrap_or(&0)];
-                let index_keys = self
-                    .paged
-                    .as_ref()
-                    .ok_or_else(|| Error::from_reason("Qwen4 batched QSA lost paged cache"))?
-                    .index_rows(layer, max_nb as u32)
-                    .map_err(Error::from_reason)?;
-                let blocks_t = index_keys.astype(DType::Float32)?.transpose(None)?;
-                let s_count = sparse_js.len();
-                let iq_rows_list: Vec<MxArray> = sparse_js
+        // Batched paged indexer scoring ONCE across ALL sparse rows of ALL lanes:
+        // reads directly from `adapter.index_pool_array(layer)` in BF16 (zero
+        // `index_rows().take()`, zero `.astype(F32)`, zero per-lane argpartition!).
+        struct SparseRowInfo {
+            lane_idx: usize,
+            global_row: usize,
+            nb: usize,
+            pos: [i64; 3],
+        }
+        let mut sparse_rows: Vec<SparseRowInfo> = Vec::new();
+        let mut any_sparse_media = false;
+        let mut max_nb_all = 0usize;
+        for (l_idx, (lane_offset, base, nb_after_row, lane_media)) in
+            lane_nb_after_row.iter().enumerate()
+        {
+            for (j, &nb) in nb_after_row.iter().enumerate() {
+                if nb > topk {
+                    any_sparse = true;
+                    let r = lane_offset + j;
+                    dense_mode[r] = 0;
+                    max_nb_all = max_nb_all.max(nb);
+                    let pos_idx = base + j;
+                    let pos = if *lane_media {
+                        any_sparse_media = true;
+                        lanes[l_idx]
+                            .state
+                            .positions
+                            .get(pos_idx)
+                            .copied()
+                            .unwrap_or([pos_idx as i64 + lanes[l_idx].state.rope_delta; 3])
+                    } else {
+                        [pos_idx as i64; 3]
+                    };
+                    sparse_rows.push(SparseRowInfo {
+                        lane_idx: l_idx,
+                        global_row: r,
+                        nb,
+                        pos,
+                    });
+                }
+            }
+        }
+
+        let mut selected_blocks_fast: Option<MxArray> = None;
+        if !sparse_rows.is_empty() {
+            let s_count = sparse_rows.len();
+            let iq_cat = if s_count == total_rows {
+                projections.iq.clone()
+            } else if s_count == 1 {
+                let r = sparse_rows[0].global_row as i64;
+                projections.iq.slice_axis(1, r, r + 1)?
+            } else {
+                let iq_rows_list: Vec<MxArray> = sparse_rows
                     .iter()
-                    .map(|&j| {
+                    .map(|s| {
                         projections
                             .iq
-                            .slice_axis(1, (offset + j) as i64, (offset + j + 1) as i64)
+                            .slice_axis(1, s.global_row as i64, s.global_row as i64 + 1)
                     })
                     .collect::<Result<Vec<_>>>()?;
-                let iq_cat = if s_count == 1 {
-                    iq_rows_list[0].clone()
-                } else {
-                    MxArray::concatenate_many(iq_rows_list.iter().collect(), Some(1))?
-                };
-                // Shape [1, ih, S, id] for batched norm + RoPE.
+                MxArray::concatenate_many(iq_rows_list.iter().collect(), Some(1))?
+            };
+            let sparse_pos: Vec<[i64; 3]> = sparse_rows.iter().map(|s| s.pos).collect();
+            let prebuilt_pos = (s_count == total_rows)
+                .then_some(layout.positions_1d.as_ref())
+                .flatten();
+            let iq_rot_bf16 = if let Some(q_prep) = self.metal_block_indexer_q_prep_explicit(
+                i,
+                &iq_cat,
+                &sparse_pos,
+                any_sparse_media,
+                prebuilt_pos,
+                None,
+            )? {
+                q_prep
+            } else {
                 let iq_4d = iq_cat
                     .reshape(&[1, s_count as i64, ih, id])?
                     .transpose(Some(&[0, 2, 1, 3]))?;
@@ -2242,79 +2632,100 @@ impl Decoder {
                     c.indexer_head_dim,
                     true,
                 )?;
-                let sparse_pos: Vec<[i64; 3]> = sparse_js
-                    .iter()
-                    .map(|&j| {
-                        let pos = base + j;
-                        if lane_media {
-                            lane.state
-                                .positions
-                                .get(pos)
-                                .copied()
-                                .unwrap_or([pos as i64 + lane.state.rope_delta; 3])
-                        } else {
-                            [pos as i64; 3]
-                        }
-                    })
-                    .collect();
-                let iq_rot = self
-                    .apply_rotary_explicit(&iq_norm, sparse_pos, lane_media)?
+                self.apply_rotary_explicit(&iq_norm, sparse_pos, any_sparse_media)?
                     .transpose(Some(&[0, 2, 1, 3]))?
                     .reshape(&[s_count as i64, ih, id])?
-                    .astype(DType::Float32)?;
-                // [S, ih, id] @ [id, max_nb] -> [S, ih, max_nb] -> clip -> sum(1) -> [S, max_nb]
-                let scores_all = iq_rot
-                    .matmul(&blocks_t)?
-                    .clip(Some(0.0), None)?
-                    .sum(Some(&[1]), Some(false))?
-                    .div_scalar((c.indexer_head_dim as f64).sqrt())?;
+            };
 
-                let uniform_nb = sparse_js.iter().all(|&j| nb_after_row[j] == max_nb);
-                if uniform_nb {
-                    let n = max_nb as i64;
-                    let topk_ids = scores_all
-                        .argpartition(-(topk as i32), Some(-1))?
-                        .slice_axis(1, n - topk as i64, n)?
-                        .astype(DType::Int32)?
-                        .sort(Some(1))?;
-                    for (idx, &j) in sparse_js.iter().enumerate() {
-                        let r = offset + j;
-                        dense_mode[r] = 0;
-                        per_row_selected[r] =
-                            Some(topk_ids.slice_axis(0, idx as i64, idx as i64 + 1)?);
-                    }
-                } else {
-                    for (idx, &j) in sparse_js.iter().enumerate() {
-                        let r = offset + j;
-                        let nb_j = nb_after_row[j] as i64;
-                        dense_mode[r] = 0;
-                        let sc_j = scores_all
-                            .slice_axis(0, idx as i64, idx as i64 + 1)?
-                            .slice_axis(1, 0, nb_j)?;
-                        let topk_j = sc_j
-                            .argpartition(-(topk as i32), Some(-1))?
-                            .slice_axis(1, nb_j - topk as i64, nb_j)?
-                            .astype(DType::Int32)?
-                            .sort(Some(1))?;
-                        per_row_selected[r] = Some(topk_j);
+            let mut used_fused = false;
+            if dtype == DType::BFloat16
+                && c.indexer_n_heads == 4
+                && c.indexer_head_dim == 128
+                && let Some(plane) = self
+                    .paged
+                    .as_ref()
+                    .and_then(|a| a.index_pool_array(layer).ok())
+            {
+                let r2l_vals: Vec<i32> = sparse_rows.iter().map(|s| s.lane_idx as i32).collect();
+                let nb_vals: Vec<i32> = sparse_rows.iter().map(|s| s.nb as i32).collect();
+                let r2l_arr = MxArray::from_int32(&r2l_vals, &[s_count as i64])?;
+                let nb_arr = MxArray::from_int32(&nb_vals, &[s_count as i64])?;
+                if let Some(sel_all) = crate::kernels::qwen4::metal::paged_indexer_select(
+                    &iq_rot_bf16,
+                    &plane,
+                    &layout.block_tables,
+                    &r2l_arr,
+                    &nb_arr,
+                    topk,
+                    max_nb_all,
+                )? {
+                    used_fused = true;
+                    if s_count == total_rows {
+                        selected_blocks_fast = Some(sel_all);
+                    } else {
+                        for (idx, s) in sparse_rows.iter().enumerate() {
+                            per_row_selected[s.global_row] =
+                                Some(sel_all.slice_axis(0, idx as i64, idx as i64 + 1)?);
+                        }
                     }
                 }
             }
 
-            pending_qsa_tapes.push(QsaVerifyTape {
-                pre_index_blocks,
-                pre_index_tail,
-                ik_rows,
-                flat_fallback: None,
-            });
-            offset += r_l;
+            if !used_fused {
+                // Fallback for non-Flash-Next indexer geometry (e.g. tiny fixture).
+                let iq_rot_f32 = iq_rot_bf16.astype(DType::Float32)?;
+                for (l_idx, lane) in lanes.iter().enumerate() {
+                    let lane_sparse: Vec<(usize, &SparseRowInfo)> = sparse_rows
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, s)| s.lane_idx == l_idx)
+                        .collect();
+                    if lane_sparse.is_empty() {
+                        continue;
+                    }
+                    let max_nb = lane_sparse.iter().map(|(_, s)| s.nb).max().unwrap_or(0);
+                    {
+                        let adapter = self.paged.as_mut().ok_or_else(|| {
+                            Error::from_reason("Qwen4 batched QSA lost paged cache")
+                        })?;
+                        adapter
+                            .activate_request(lane.seq)
+                            .map_err(Error::from_reason)?;
+                    }
+                    let index_keys = self
+                        .paged
+                        .as_ref()
+                        .ok_or_else(|| Error::from_reason("Qwen4 batched QSA lost paged cache"))?
+                        .index_rows(layer, max_nb as u32)
+                        .map_err(Error::from_reason)?;
+                    let blocks_t = index_keys.astype(DType::Float32)?.transpose(None)?;
+                    for (idx, s) in lane_sparse {
+                        let nb_j = s.nb as i64;
+                        let iq_j = iq_rot_f32.slice_axis(0, idx as i64, idx as i64 + 1)?;
+                        let scores = iq_j
+                            .matmul(&blocks_t)?
+                            .clip(Some(0.0), None)?
+                            .sum(Some(&[1]), Some(false))?
+                            .div_scalar((c.indexer_head_dim as f64).sqrt())?
+                            .slice_axis(1, 0, nb_j)?;
+                        let topk_j = scores
+                            .argpartition(-(topk as i32), Some(-1))?
+                            .slice_axis(1, nb_j - topk as i64, nb_j)?
+                            .astype(DType::Int32)?
+                            .sort(Some(1))?;
+                        per_row_selected[s.global_row] = Some(topk_j);
+                    }
+                }
+            }
         }
 
         // 4. Build per-layer `[T_tot, topk]` selection & run ONE AOT
         //    `qwen4_paged_qsa_attention_batch` dispatch using the wave's cached
         //    `block_tables` / `row_to_lane` / `query_ends`!
         let dense_arr = MxArray::from_int32(&dense_mode, &[total_rows as i64])?;
-        let selected_blocks = if any_sparse {
+        let selected_blocks = if let Some(fast) = selected_blocks_fast {
+            fast
+        } else if any_sparse {
             let pad = MxArray::full(&[1, topk as i64], napi::Either::A(-1.0), Some(DType::Int32))?;
             let rows: Vec<MxArray> = per_row_selected
                 .into_iter()
@@ -2341,7 +2752,26 @@ impl Decoder {
             .scale_pool_arrays(layer)
             .map_err(Error::from_reason)?;
         let scale = (c.head_dim as f32).powf(-0.5);
-        let Some(attn_all) = crate::kernels::qwen4::metal::paged_qsa_attention_batch(
+        let out = if let Some(gated) =
+            crate::kernels::qwen4::metal::paged_qsa_attention_gated_batch(
+                &q_all,
+                &kp,
+                &vp,
+                &ks,
+                &vs,
+                &layout.block_tables,
+                &layout.row_to_lane,
+                &layout.query_ends,
+                &selected_blocks,
+                &dense_arr,
+                scale,
+                layout.page_size,
+                ratio,
+                &projections.qg,
+                crate::kernels::qwen4::metal::PAGED_QSA_GATE_INTERLEAVED_QG,
+            )? {
+            gated
+        } else if let Some(attn_all) = crate::kernels::qwen4::metal::paged_qsa_attention_batch(
             &q_all,
             &kp,
             &vp,
@@ -2355,8 +2785,12 @@ impl Decoder {
             scale,
             layout.page_size,
             ratio,
-        )?
-        else {
+        )? {
+            let qg_all = projections
+                .qg
+                .reshape(&[1, total_rows as i64, nh, 2 * hd])?;
+            math::attention_output(&attn_all, &qg_all)?
+        } else {
             // Kernel declined (`Ok(None)`): neither `self.index_planes` nor
             // `lane.ticket.qsa_tapes[i]` nor `lane.state.caches[i]` was
             // mutated, and pool KV/index writes are idempotent overwrites.
@@ -2364,9 +2798,7 @@ impl Decoder {
             return self.qsa_verify_lanes_fallback(mixed, projections, lanes, i);
         };
 
-        // 5. Batched `attention_output` ONCE across all T_tot rows, then commit
-        //    `pending_planes` and `pending_qsa_tapes`!
-        let out = math::attention_output(&attn_all, &qg_all)?;
+        // 5. Commit `pending_planes` and `pending_qsa_tapes`!
         if let Some(planes) = &mut self.index_planes {
             planes.extend(pending_planes);
         }
@@ -2547,9 +2979,10 @@ impl Decoder {
             {
                 return Ok(None);
             }
-            let (Some(slot_mapping), Some(positions_1d)) =
-                (layout.slot_mapping.as_ref(), layout.positions_1d.as_ref())
-            else {
+            let (Some(slot_mapping), Some(positions_1d)) = (
+                layout.slot_mapping_i32.as_ref(),
+                layout.positions_1d.as_ref(),
+            ) else {
                 return Ok(None);
             };
             // Upfront-validate BOTH KV and index pools BEFORE mutating any pool
@@ -2761,63 +3194,85 @@ impl Decoder {
             return Ok(Some(out));
         }
 
-        let qg_all = projections.qg.reshape(&[1, num_lanes as i64, nh, 2 * hd])?;
-        let q_pre = qg_all
-            .slice_axis(3, 0, hd)?
-            .transpose(Some(&[0, 2, 1, 3]))?;
-        let k_pre = projections
-            .k
-            .reshape(&[1, num_lanes as i64, kh, hd])?
-            .transpose(Some(&[0, 2, 1, 3]))?;
-        let v_all = projections
-            .v
-            .reshape(&[1, num_lanes as i64, kh, hd])?
-            .transpose(Some(&[0, 2, 1, 3]))?;
+        let (q_all, fallback_kv_writes) = if let Some(q_staged) = self
+            .metal_qsa_qkv_prep_store_indexed(
+                i,
+                layer,
+                &projections.qg,
+                &projections.k,
+                &projections.v,
+                &layout.slot_mapping,
+                &layout.all_positions,
+                layout.any_media,
+                layout.positions_1d.as_ref(),
+            )? {
+            (q_staged, None)
+        } else {
+            let qg_all = projections.qg.reshape(&[1, num_lanes as i64, nh, 2 * hd])?;
+            let q_pre = qg_all
+                .slice_axis(3, 0, hd)?
+                .transpose(Some(&[0, 2, 1, 3]))?;
+            let k_pre = projections
+                .k
+                .reshape(&[1, num_lanes as i64, kh, hd])?
+                .transpose(Some(&[0, 2, 1, 3]))?;
+            let v_all = projections
+                .v
+                .reshape(&[1, num_lanes as i64, kh, hd])?
+                .transpose(Some(&[0, 2, 1, 3]))?;
 
-        let q_normed = self.norm(
-            &q_pre,
-            &format!("{p}.q_norm.weight"),
-            &format!("{g}.attn_q_norm.weight"),
-            c.head_dim,
-            true,
-        )?;
-        let k_normed = self.norm(
-            &k_pre,
-            &format!("{p}.k_norm.weight"),
-            &format!("{g}.attn_k_norm.weight"),
-            c.head_dim,
-            true,
-        )?;
-        let q_all =
-            self.apply_rotary_explicit(&q_normed, layout.all_positions.clone(), layout.any_media)?;
-        let k_all =
-            self.apply_rotary_explicit(&k_normed, layout.all_positions.clone(), layout.any_media)?;
+            let q_normed = self.norm(
+                &q_pre,
+                &format!("{p}.q_norm.weight"),
+                &format!("{g}.attn_q_norm.weight"),
+                c.head_dim,
+                true,
+            )?;
+            let k_normed = self.norm(
+                &k_pre,
+                &format!("{p}.k_norm.weight"),
+                &format!("{g}.attn_k_norm.weight"),
+                c.head_dim,
+                true,
+            )?;
+            let q_all = self.apply_rotary_explicit(
+                &q_normed,
+                layout.all_positions.clone(),
+                layout.any_media,
+            )?;
+            let k_all = self.apply_rotary_explicit(
+                &k_normed,
+                layout.all_positions.clone(),
+                layout.any_media,
+            )?;
 
-        let k_write_all =
-            k_all
-                .transpose(Some(&[0, 2, 1, 3]))?
-                .reshape(&[num_lanes as i64, kh, hd])?;
-        let v_write_all =
-            v_all
-                .transpose(Some(&[0, 2, 1, 3]))?
-                .reshape(&[num_lanes as i64, kh, hd])?;
+            let k_write_all =
+                k_all
+                    .transpose(Some(&[0, 2, 1, 3]))?
+                    .reshape(&[num_lanes as i64, kh, hd])?;
+            let v_write_all =
+                v_all
+                    .transpose(Some(&[0, 2, 1, 3]))?
+                    .reshape(&[num_lanes as i64, kh, hd])?;
+            (q_all, Some((k_write_all, v_write_all)))
+        };
 
         let mut dense_mode = vec![1i32; num_lanes];
         let mut per_row_selected: Vec<Option<MxArray>> = (0..num_lanes).map(|_| None).collect();
         let mut any_sparse = false;
         let mut next_index_states: Vec<(usize, Vec<MxArray>)> = Vec::with_capacity(num_lanes);
         let mut pending_planes: Vec<MxArray> = Vec::new();
+        let defer_planes = self.index_planes.is_some();
 
         for (l_idx, lane) in lanes.iter_mut().enumerate() {
             let pos = lane.state.history.len();
             let lo = l_idx as i64;
             let hi = lo + 1;
-            let k_slice = k_write_all.slice_axis(0, lo, hi)?;
-            let v_slice = v_write_all.slice_axis(0, lo, hi)?;
             let ik = projections.ik.slice_axis(1, lo, hi)?.reshape(&[1, id])?;
-            let iq = projections.iq.slice_axis(1, lo, hi)?;
 
-            {
+            if let Some((k_write_all, v_write_all)) = &fallback_kv_writes {
+                let k_slice = k_write_all.slice_axis(0, lo, hi)?;
+                let v_slice = v_write_all.slice_axis(0, lo, hi)?;
                 let adapter = self
                     .paged
                     .as_mut()
@@ -2832,72 +3287,213 @@ impl Decoder {
             let mut cur_tail = lane.state.caches[i].index_tail.clone();
             cur_tail.push(ik);
             if cur_tail.len() == ratio {
-                let raw = MxArray::concatenate_many(cur_tail.iter().collect(), Some(0))?
-                    .astype(DType::Float32)?
-                    .mean(Some(&[0]), Some(true))?
-                    .astype(dtype)?;
-                let raw = self.norm(
-                    &raw,
-                    &format!("{p}.indexer.k_layernorm.weight"),
-                    &format!("{g}.indexer.k_norm.weight"),
-                    c.indexer_head_dim,
-                    true,
-                )?;
-                let block = self.as_seq_state(lane.seq, &mut lane.state, false, |d| {
-                    d.rope(&raw, pos + 1 - ratio)
-                })?;
-                let plane = self
-                    .paged
-                    .as_mut()
-                    .ok_or_else(|| Error::from_reason("Qwen4 lanes_step QSA lost paged cache"))?
-                    .store_index_rows(layer, &block, cur_blocks as u32)
-                    .map_err(Error::from_reason)?;
+                let tail_cat = MxArray::concatenate_many(cur_tail.iter().collect(), Some(0))?;
+                let block_pos = pos + 1 - ratio;
+                let lane_media = !lane.state.positions.is_empty() || lane.state.rope_delta != 0;
+                let p3 = if lane_media {
+                    lane.state
+                        .positions
+                        .get(block_pos)
+                        .copied()
+                        .unwrap_or([block_pos as i64 + lane.state.rope_delta; 3])
+                } else {
+                    [block_pos as i64; 3]
+                };
+                let block = if let Some(fused) = self.metal_block_indexer_k_pool_explicit(
+                    i,
+                    &tail_cat,
+                    None,
+                    1,
+                    ratio,
+                    &[p3],
+                    lane_media,
+                )? {
+                    fused
+                } else {
+                    let raw = tail_cat
+                        .astype(DType::Float32)?
+                        .mean(Some(&[0]), Some(true))?
+                        .astype(dtype)?;
+                    let raw = self.norm(
+                        &raw,
+                        &format!("{p}.indexer.k_layernorm.weight"),
+                        &format!("{g}.indexer.k_norm.weight"),
+                        c.indexer_head_dim,
+                        true,
+                    )?;
+                    self.as_seq_state(lane.seq, &mut lane.state, false, |d| {
+                        d.rope(&raw, block_pos)
+                    })?
+                };
+                let plane = {
+                    let adapter = self.paged.as_mut().ok_or_else(|| {
+                        Error::from_reason("Qwen4 lanes_step QSA lost paged cache")
+                    })?;
+                    adapter
+                        .activate_request(lane.seq)
+                        .map_err(Error::from_reason)?;
+                    adapter
+                        .store_index_rows(layer, &block, cur_blocks as u32)
+                        .map_err(Error::from_reason)?
+                };
                 cur_blocks += 1;
                 pending_planes.push(plane.clone());
-                self.submit_state(&[&plane], "qwen4::decoder::block")?;
+                if !defer_planes {
+                    self.submit_state(&[&plane], "qwen4::decoder::block")?;
+                }
                 cur_tail.clear();
             }
+            next_index_states.push((cur_blocks, cur_tail));
+        }
 
-            let nb = cur_blocks;
-            if nb > topk {
+        // Batched paged indexer scoring ONCE across all sparse lanes.
+        let mut sparse_lanes: Vec<(usize, usize, [i64; 3])> = Vec::new();
+        let mut any_sparse_media = false;
+        let mut max_nb_all = 0usize;
+        for (l_idx, (nb, _)) in next_index_states.iter().enumerate() {
+            if *nb > topk {
                 any_sparse = true;
                 dense_mode[l_idx] = 0;
-                let index_keys = self
-                    .paged
-                    .as_ref()
-                    .ok_or_else(|| Error::from_reason("Qwen4 lanes_step QSA lost paged cache"))?
-                    .index_rows(layer, nb as u32)
-                    .map_err(Error::from_reason)?;
-                let iq_2d = iq.reshape(&[ih, id])?;
+                max_nb_all = max_nb_all.max(*nb);
+                let pos = lanes[l_idx].state.history.len();
+                let lane_media =
+                    !lanes[l_idx].state.positions.is_empty() || lanes[l_idx].state.rope_delta != 0;
+                let p3 = if lane_media {
+                    any_sparse_media = true;
+                    lanes[l_idx]
+                        .state
+                        .positions
+                        .get(pos)
+                        .copied()
+                        .unwrap_or([pos as i64 + lanes[l_idx].state.rope_delta; 3])
+                } else {
+                    [pos as i64; 3]
+                };
+                sparse_lanes.push((l_idx, *nb, p3));
+            }
+        }
+
+        let mut selected_blocks_fast: Option<MxArray> = None;
+        if !sparse_lanes.is_empty() {
+            let s_count = sparse_lanes.len();
+            let iq_cat = if s_count == num_lanes {
+                projections.iq.clone()
+            } else if s_count == 1 {
+                let l_idx = sparse_lanes[0].0 as i64;
+                projections.iq.slice_axis(1, l_idx, l_idx + 1)?
+            } else {
+                let iq_rows: Vec<MxArray> = sparse_lanes
+                    .iter()
+                    .map(|&(l_idx, _, _)| {
+                        projections.iq.slice_axis(1, l_idx as i64, l_idx as i64 + 1)
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                MxArray::concatenate_many(iq_rows.iter().collect(), Some(1))?
+            };
+            let sparse_pos: Vec<[i64; 3]> = sparse_lanes.iter().map(|&(_, _, p3)| p3).collect();
+            let prebuilt_pos = (s_count == num_lanes)
+                .then_some(layout.positions_1d.as_ref())
+                .flatten();
+            let iq_rot_bf16 = if let Some(q_prep) = self.metal_block_indexer_q_prep_explicit(
+                i,
+                &iq_cat,
+                &sparse_pos,
+                any_sparse_media,
+                prebuilt_pos,
+                None,
+            )? {
+                q_prep
+            } else {
+                let iq_4d = iq_cat
+                    .reshape(&[1, s_count as i64, ih, id])?
+                    .transpose(Some(&[0, 2, 1, 3]))?;
                 let iq_norm = self.norm(
-                    &iq_2d,
+                    &iq_4d,
                     &format!("{p}.indexer.q_layernorm.weight"),
                     &format!("{g}.indexer.q_norm.weight"),
                     c.indexer_head_dim,
                     true,
                 )?;
-                let iq_rot = self
-                    .as_seq_state(lane.seq, &mut lane.state, false, |d| d.rope(&iq_norm, pos))?
-                    .astype(DType::Float32)?;
-                let blocks_t = index_keys.astype(DType::Float32)?.transpose(None)?;
-                let scores = iq_rot
-                    .matmul(&blocks_t)?
-                    .clip(Some(0.0), None)?
-                    .sum(Some(&[0]), Some(false))?
-                    .div_scalar((c.indexer_head_dim as f64).sqrt())?
-                    .reshape(&[1, nb as i64])?;
-                let topk_ids = scores
-                    .argpartition(-(topk as i32), Some(-1))?
-                    .slice_axis(1, nb as i64 - topk as i64, nb as i64)?
-                    .astype(DType::Int32)?
-                    .sort(Some(1))?;
-                per_row_selected[l_idx] = Some(topk_ids);
+                self.apply_rotary_explicit(&iq_norm, sparse_pos, any_sparse_media)?
+                    .transpose(Some(&[0, 2, 1, 3]))?
+                    .reshape(&[s_count as i64, ih, id])?
+            };
+
+            let mut used_fused = false;
+            if dtype == DType::BFloat16
+                && c.indexer_n_heads == 4
+                && c.indexer_head_dim == 128
+                && let Some(plane) = self
+                    .paged
+                    .as_ref()
+                    .and_then(|a| a.index_pool_array(layer).ok())
+            {
+                let r2l_vals: Vec<i32> = sparse_lanes.iter().map(|&(l, _, _)| l as i32).collect();
+                let nb_vals: Vec<i32> = sparse_lanes.iter().map(|&(_, nb, _)| nb as i32).collect();
+                let r2l_arr = MxArray::from_int32(&r2l_vals, &[s_count as i64])?;
+                let nb_arr = MxArray::from_int32(&nb_vals, &[s_count as i64])?;
+                if let Some(sel_all) = crate::kernels::qwen4::metal::paged_indexer_select(
+                    &iq_rot_bf16,
+                    &plane,
+                    &layout.block_tables,
+                    &r2l_arr,
+                    &nb_arr,
+                    topk,
+                    max_nb_all,
+                )? {
+                    used_fused = true;
+                    if s_count == num_lanes {
+                        selected_blocks_fast = Some(sel_all);
+                    } else {
+                        for (idx, &(l_idx, _, _)) in sparse_lanes.iter().enumerate() {
+                            per_row_selected[l_idx] =
+                                Some(sel_all.slice_axis(0, idx as i64, idx as i64 + 1)?);
+                        }
+                    }
+                }
             }
-            next_index_states.push((cur_blocks, cur_tail));
+
+            if !used_fused {
+                let iq_rot_f32 = iq_rot_bf16.astype(DType::Float32)?;
+                for (idx, &(l_idx, nb, _)) in sparse_lanes.iter().enumerate() {
+                    {
+                        let adapter = self.paged.as_mut().ok_or_else(|| {
+                            Error::from_reason("Qwen4 lanes_step QSA lost paged cache")
+                        })?;
+                        adapter
+                            .activate_request(lanes[l_idx].seq)
+                            .map_err(Error::from_reason)?;
+                    }
+                    let index_keys = self
+                        .paged
+                        .as_ref()
+                        .ok_or_else(|| Error::from_reason("Qwen4 lanes_step QSA lost paged cache"))?
+                        .index_rows(layer, nb as u32)
+                        .map_err(Error::from_reason)?;
+                    let iq_row = iq_rot_f32
+                        .slice_axis(0, idx as i64, idx as i64 + 1)?
+                        .reshape(&[ih, id])?;
+                    let blocks_t = index_keys.astype(DType::Float32)?.transpose(None)?;
+                    let scores = iq_row
+                        .matmul(&blocks_t)?
+                        .clip(Some(0.0), None)?
+                        .sum(Some(&[0]), Some(false))?
+                        .div_scalar((c.indexer_head_dim as f64).sqrt())?
+                        .reshape(&[1, nb as i64])?;
+                    let topk_ids = scores
+                        .argpartition(-(topk as i32), Some(-1))?
+                        .slice_axis(1, nb as i64 - topk as i64, nb as i64)?
+                        .astype(DType::Int32)?
+                        .sort(Some(1))?;
+                    per_row_selected[l_idx] = Some(topk_ids);
+                }
+            }
         }
 
         let dense_arr = MxArray::from_int32(&dense_mode, &[num_lanes as i64])?;
-        let selected_blocks = if any_sparse {
+        let selected_blocks = if let Some(fast) = selected_blocks_fast {
+            fast
+        } else if any_sparse {
             let pad = MxArray::full(&[1, topk as i64], napi::Either::A(-1.0), Some(DType::Int32))?;
             let rows: Vec<MxArray> = per_row_selected
                 .into_iter()
@@ -2920,7 +3516,26 @@ impl Decoder {
             .scale_pool_arrays(layer)
             .map_err(Error::from_reason)?;
         let scale = (c.head_dim as f32).powf(-0.5);
-        let Some(attn_all) = crate::kernels::qwen4::metal::paged_qsa_attention_batch(
+        let out = if let Some(gated) =
+            crate::kernels::qwen4::metal::paged_qsa_attention_gated_batch(
+                &q_all,
+                &kp,
+                &vp,
+                &ks,
+                &vs,
+                &layout.block_tables,
+                &layout.row_to_lane,
+                &layout.query_ends,
+                &selected_blocks,
+                &dense_arr,
+                scale,
+                layout.page_size,
+                ratio,
+                &projections.qg,
+                crate::kernels::qwen4::metal::PAGED_QSA_GATE_INTERLEAVED_QG,
+            )? {
+            gated
+        } else if let Some(attn_all) = crate::kernels::qwen4::metal::paged_qsa_attention_batch(
             &q_all,
             &kp,
             &vp,
@@ -2934,11 +3549,12 @@ impl Decoder {
             scale,
             layout.page_size,
             ratio,
-        )?
-        else {
+        )? {
+            let qg_all = projections.qg.reshape(&[1, num_lanes as i64, nh, 2 * hd])?;
+            math::attention_output(&attn_all, &qg_all)?
+        } else {
             return Ok(None);
         };
-        let out = math::attention_output(&attn_all, &qg_all)?;
         if let Some(planes) = &mut self.index_planes {
             planes.extend(pending_planes);
         }

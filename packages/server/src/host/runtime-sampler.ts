@@ -39,7 +39,9 @@ import {
   RuntimeTrace,
   type HostKind,
   type RuntimeCapability,
+  type RuntimeGovernorPressure,
   type RuntimeLiveFile,
+  type RuntimeLiveGovernor,
   type RuntimeLiveLoad,
   type RuntimeLiveModel,
   type RuntimeLoadRecord,
@@ -91,7 +93,26 @@ const DAY_MS = 86_400_000;
 /** The part of the server's health the heartbeat reads. */
 export interface SamplerHealth {
   status: ServerHealthStatus;
-  memory_governor?: { dflash2_states: { disk: { mode: string; limit_bytes: number } } };
+  memory_governor?: {
+    pressure?: string;
+    denied_reservations?: number;
+    host?: {
+      measured: boolean;
+      spare: number;
+      spare_reserve: number;
+      headroom: number;
+      system_pressure: string;
+      growth_allowed: boolean;
+    };
+    counters?: {
+      publications_refused: number;
+      metal_out_of_memory: number;
+    };
+    dflash2_states: {
+      disk_state_publications?: number;
+      disk: { mode: string; limit_bytes: number };
+    };
+  };
 }
 
 export interface RuntimeSamplerDeps {
@@ -270,7 +291,7 @@ function residencyFields(snapshot: ResidencySnapshot): Partial<RuntimeLoadRecord
  * Model types whose loads publish a state tier to `memory_governor.dflash2_states.disk`;
  * `''` is a resident of unknown type (counted conservatively so a summed limit is never
  * attributed to one tier). Families with `acceptsCacheDisk` that omit
- * `publishesGovernorStateDisk` (`qwen4_exp`, `hy_v4_flash`, `inkling2`) do not publish to
+ * `publishesGovernorStateDisk` (`qwen4_exp`, `hy_v4_flash`) do not publish to
  * `dflash2_states` and are intentionally excluded here.
  */
 const STATE_TIER_TYPES: ReadonlySet<string> = new Set([
@@ -324,6 +345,41 @@ function liveExperts(model: object): RuntimeLiveModel['experts'] {
 
 function liveColdCapture(budget: ColdCaptureBudget | null): RuntimeLiveFile['coldCapture'] {
   return budget === null ? null : { blocks: budget.blocksPerTurn, ms: budget.budgetMs };
+}
+
+const GOVERNOR_PRESSURES: readonly RuntimeGovernorPressure[] = ['normal', 'warning', 'critical'];
+
+function governorPressure(value: unknown): RuntimeGovernorPressure | null {
+  for (const candidate of GOVERNOR_PRESSURES) if (candidate === value) return candidate;
+  return null;
+}
+
+function nonNegOr0(value: unknown): number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : 0;
+}
+
+function nonNegOrNull(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
+}
+
+function liveGovernor(gov: SamplerHealth['memory_governor']): RuntimeLiveGovernor | null {
+  if (gov === undefined || gov.host === undefined || gov.counters === undefined) return null;
+  const pressure = governorPressure(gov.pressure);
+  const hostPressure = governorPressure(gov.host.system_pressure);
+  if (pressure === null || hostPressure === null || typeof gov.host.growth_allowed !== 'boolean') return null;
+  const measured = gov.host.measured === true;
+  return {
+    pressure,
+    hostPressure,
+    growthAllowed: gov.host.growth_allowed,
+    hostSpareBytes: measured ? nonNegOrNull(gov.host.spare) : null,
+    hostSpareReserveBytes: nonNegOr0(gov.host.spare_reserve),
+    hostHeadroomBytes: measured ? nonNegOrNull(gov.host.headroom) : null,
+    publicationsRefused: nonNegOr0(gov.counters.publications_refused),
+    diskStatePublications: nonNegOr0(gov.dflash2_states.disk_state_publications),
+    deniedReservations: nonNegOr0(gov.denied_reservations),
+    metalOutOfMemory: nonNegOr0(gov.counters.metal_out_of_memory),
+  };
 }
 
 function allDigits(text: string): boolean {
@@ -980,6 +1036,7 @@ class Sampler implements RuntimeSampler {
         wiredLimit: this.wiredLimit,
         rss: this.rssOf(snap),
       },
+      governor: liveGovernor(health?.memory_governor),
       work: { ms: roundedWorkMs(work.ms) },
       rates: { windowMs: rates.windowMs, outputTps: rates.outputTps, prefillTps: rates.prefillTps },
       loading: this.liveLoads(),

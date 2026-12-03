@@ -2134,6 +2134,330 @@ describe('TurnTraceModel', () => {
     expect('pipelinesCreated' in off!).toBe(false);
     expect('pipelineCreateMs' in off!).toBe(false);
   });
+
+  it('tracks governor state publication deltas for state-tier families only, with watermark chaining', async () => {
+    const gov = { publicationsRefused: 10, diskStatePublications: 4 };
+    const sharedMarks = { cold: {}, sidecar: {} };
+    const makeModel = (modelType: string, chatSessionContinue: () => Promise<ChatResult> = async () => makeResult()) =>
+      new TurnTraceModel(
+        makeInner({ chatSessionContinue }),
+        deps({
+          identity: { modelId: modelType, modelType, contextWindow: 4096 },
+          governorStats: () => ({ ...gov }),
+          watermarks: sharedMarks,
+        }),
+      );
+
+    // Non-state family omits governor publication fields.
+    await makeModel('qwen3', async () => {
+      gov.publicationsRefused += 99;
+      return makeResult();
+    }).chatSessionContinue([]);
+
+    // Reset baseline before overlapping state-family turns:
+    // slow begins (109, 4) -> slow +2 refused, +1 disk -> fast begins -> fast +1 refused, +2 disk ->
+    // fast finishes (112, 7) -> slow +3 refused, +1 disk -> slow finishes (115, 8).
+    let releaseSlow!: () => void;
+    const slowGate = new Promise<void>((res) => {
+      releaseSlow = res;
+    });
+    const slow = makeModel('qwen3_5', async () => {
+      gov.publicationsRefused += 2;
+      gov.diskStatePublications += 1;
+      await slowGate;
+      gov.publicationsRefused += 3;
+      gov.diskStatePublications += 1;
+      return makeResult();
+    });
+    const fast = makeModel('qwen3_5', async () => {
+      gov.publicationsRefused += 1;
+      gov.diskStatePublications += 2;
+      return makeResult();
+    });
+
+    const slowTurn = slow.chatSessionContinue([]);
+    await Promise.resolve();
+    await fast.chatSessionContinue([]);
+    releaseSlow();
+    await slowTurn;
+
+    const [dense, first, second] = readTraceLines(dir);
+    expect('statePublicationsRefused' in dense!).toBe(false);
+    expect('stateDiskPublications' in dense!).toBe(false);
+    expect('statePublicationsRefusedTotal' in dense!).toBe(false);
+    expect((first!.statePublicationsRefused ?? 0) + (second!.statePublicationsRefused ?? 0)).toBe(6);
+    expect((first!.stateDiskPublications ?? 0) + (second!.stateDiskPublications ?? 0)).toBe(4);
+    expect(first!.statePublicationsRefusedTotal).toBe(112);
+    expect(second!.statePublicationsRefusedTotal).toBe(115);
+  });
+
+  it('consumes failed turn governor publication increments when alone, and floors them during overlap', async () => {
+    const gov = { publicationsRefused: 10, diskStatePublications: 2 };
+    const sharedMarks = { cold: {}, sidecar: {} };
+    const stateDeps = deps({
+      identity: { modelId: 'q', modelType: 'qwen3_5_moe', contextWindow: 4096 },
+      governorStats: () => ({ ...gov }),
+      watermarks: sharedMarks,
+    });
+
+    // 1) Alone failure consumes +3 refused / +2 disk so the next ok turn sees only its own +1 / +1.
+    const failing = new TurnTraceModel(
+      makeInner({
+        chatSessionContinue: vi.fn(async () => {
+          gov.publicationsRefused += 3;
+          gov.diskStatePublications += 2;
+          throw new Error('boom');
+        }),
+      }),
+      stateDeps,
+    );
+    const passing = new TurnTraceModel(
+      makeInner({
+        chatSessionContinue: vi.fn(async () => {
+          gov.publicationsRefused += 1;
+          gov.diskStatePublications += 1;
+          return makeResult();
+        }),
+      }),
+      stateDeps,
+    );
+    await expect(failing.chatSessionContinue([])).rejects.toThrow('boom');
+    await passing.chatSessionContinue([]);
+
+    // 2) Failure mid-overlap floors at slow's begin baseline (14, 5), never eating slow's increments.
+    let releaseSlow!: () => void;
+    const slowGate = new Promise<void>((res) => {
+      releaseSlow = res;
+    });
+    const slow = new TurnTraceModel(
+      makeInner({
+        chatSessionContinue: vi.fn(async () => {
+          await slowGate;
+          gov.publicationsRefused += 2;
+          gov.diskStatePublications += 1;
+          return makeResult();
+        }),
+      }),
+      stateDeps,
+    );
+    const midFail = new TurnTraceModel(
+      makeInner({
+        chatSessionContinue: vi.fn(async () => {
+          gov.publicationsRefused += 4;
+          gov.diskStatePublications += 3;
+          throw new Error('mid-fail');
+        }),
+      }),
+      stateDeps,
+    );
+    const slowTurn = slow.chatSessionContinue([]);
+    await Promise.resolve();
+    await expect(midFail.chatSessionContinue([])).rejects.toThrow('mid-fail');
+    releaseSlow();
+    await slowTurn;
+
+    const lines = readTraceLines(dir);
+    expect(lines.map((l) => l.outcome)).toEqual(['error', 'ok', 'error', 'ok']);
+    expect('statePublicationsRefused' in lines[0]!).toBe(false);
+    expect(lines[1]).toMatchObject({
+      statePublicationsRefused: 1,
+      stateDiskPublications: 1,
+      statePublicationsRefusedTotal: 14,
+    });
+    expect('statePublicationsRefused' in lines[2]!).toBe(false);
+    expect(lines[3]).toMatchObject({
+      statePublicationsRefused: 6,
+      stateDiskPublications: 4,
+      statePublicationsRefusedTotal: 20,
+    });
+  });
+
+  it('omits governor publication fields when governorStats returns null', async () => {
+    const model = new TurnTraceModel(
+      makeInner(),
+      deps({
+        identity: { modelId: 'q', modelType: 'qwen3_5', contextWindow: 4096 },
+        governorStats: () => null,
+      }),
+    );
+    await model.chatSessionStart([]);
+    const [line] = readTraceLines(dir);
+    expect('statePublicationsRefused' in line!).toBe(false);
+    expect('stateDiskPublications' in line!).toBe(false);
+    expect('statePublicationsRefusedTotal' in line!).toBe(false);
+  });
+
+  // Governor counters sum over currently registered models, so unloading Model A
+  // drops the sum without any new refusal or disk spill occurring.
+  // Mutation: feed governor counters into the reset-aware `delta()` helper ->
+  // Turn 2 invents 40 refused / 20 disk and drops total from 100 to 40 -> red.
+  it('does not invent phantom governor deltas or decrease refused total when another model unloads', async () => {
+    const models = {
+      a: { publicationsRefused: 58, diskStatePublications: 29 },
+      b: { publicationsRefused: 40, diskStatePublications: 20 },
+    };
+    let aLoaded = true;
+    const readGov = () => ({
+      publicationsRefused: (aLoaded ? models.a.publicationsRefused : 0) + models.b.publicationsRefused,
+      diskStatePublications: (aLoaded ? models.a.diskStatePublications : 0) + models.b.diskStatePublications,
+    });
+    const sharedMarks = { cold: {}, sidecar: {} };
+    const makeModel = (modelId: string, chatSessionContinue: () => Promise<ChatResult>) =>
+      new TurnTraceModel(
+        makeInner({ chatSessionContinue }),
+        deps({
+          identity: { modelId, modelType: 'qwen3_5', contextWindow: 4096 },
+          governorStats: readGov,
+          watermarks: sharedMarks,
+        }),
+      );
+
+    // Turn 1: baseline 98/49 -> increments +2/+1 to sum 100/50 (A=60/30, B=40/20).
+    await makeModel('model-a', async () => {
+      models.a.publicationsRefused += 2;
+      models.a.diskStatePublications += 1;
+      return makeResult();
+    }).chatSessionContinue([]);
+
+    // Turn 2: starts at 100/50, Model A unloads mid-turn so sum drops to 40/20,
+    // and Model B finishes with no new refusals or disk publications.
+    await makeModel('model-b', async () => {
+      aLoaded = false;
+      return makeResult();
+    }).chatSessionContinue([]);
+
+    // Turn 3: Model B increments from 40/20 to 42/23.
+    await makeModel('model-b', async () => {
+      models.b.publicationsRefused += 2;
+      models.b.diskStatePublications += 3;
+      return makeResult();
+    }).chatSessionContinue([]);
+
+    const [t1, t2, t3] = readTraceLines(dir);
+    expect(t1).toMatchObject({
+      statePublicationsRefused: 2,
+      stateDiskPublications: 1,
+      statePublicationsRefusedTotal: 100,
+    });
+    expect(t2).toMatchObject({
+      statePublicationsRefused: 0,
+      stateDiskPublications: 0,
+      statePublicationsRefusedTotal: 100,
+    });
+    expect(t3).toMatchObject({
+      statePublicationsRefused: 2,
+      stateDiskPublications: 3,
+      statePublicationsRefusedTotal: 102,
+    });
+  });
+
+  // Mutation: leave `govMarks` stuck at 100 in `beginTurn` or `discardTurn` after
+  // an unload -> subsequent increments below 100 are swallowed as 0 -> red.
+  it('re-baselines governor marks across unloads between turns and during failed turns', async () => {
+    // 1) Unload between turns: both a quiet post-unload turn and an immediate
+    // post-unload increment record accurately without dropping the monotonic total.
+    const gov = { publicationsRefused: 95, diskStatePublications: 48 };
+    const marksA = { cold: {}, sidecar: {} };
+    const makeA = (chatSessionContinue: () => Promise<ChatResult>) =>
+      new TurnTraceModel(
+        makeInner({ chatSessionContinue }),
+        deps({
+          identity: { modelId: 'q-a', modelType: 'qwen3_5', contextWindow: 4096 },
+          governorStats: () => ({ ...gov }),
+          watermarks: marksA,
+        }),
+      );
+
+    await makeA(async () => {
+      gov.publicationsRefused = 100;
+      gov.diskStatePublications = 50;
+      return makeResult();
+    }).chatSessionContinue([]);
+
+    // Model A unloads between Turn 1 and Turn 2.
+    gov.publicationsRefused = 40;
+    gov.diskStatePublications = 20;
+
+    await makeA(async () => makeResult()).chatSessionContinue([]);
+    await makeA(async () => {
+      gov.publicationsRefused = 42;
+      gov.diskStatePublications = 23;
+      return makeResult();
+    }).chatSessionContinue([]);
+
+    // Another unload between Turn 3 and Turn 4, followed by immediate increments in Turn 4.
+    gov.publicationsRefused = 10;
+    gov.diskStatePublications = 5;
+    await makeA(async () => {
+      gov.publicationsRefused = 11;
+      gov.diskStatePublications = 7;
+      return makeResult();
+    }).chatSessionContinue([]);
+
+    // 2) Unload during a discarded/failed turn + a subsequent failed turn's increments.
+    const govB = { publicationsRefused: 100, diskStatePublications: 50 };
+    const marksB = { cold: {}, sidecar: {} };
+    const makeB = (chatSessionContinue: () => Promise<ChatResult>) =>
+      new TurnTraceModel(
+        makeInner({ chatSessionContinue }),
+        deps({
+          identity: { modelId: 'q-b', modelType: 'qwen3_5_moe', contextWindow: 4096 },
+          governorStats: () => ({ ...govB }),
+          watermarks: marksB,
+        }),
+      );
+
+    await makeB(async () => makeResult()).chatSessionContinue([]);
+    // Unload mid-turn followed by exception -> discardTurn must lower marks to 40/20
+    // while keeping publicationsRefusedTotal at 100.
+    await expect(
+      makeB(async () => {
+        govB.publicationsRefused = 40;
+        govB.diskStatePublications = 20;
+        throw new Error('aborted during unload');
+      }).chatSessionContinue([]),
+    ).rejects.toThrow('aborted during unload');
+    // Next ok turn increments 40/20 -> 42/23.
+    await makeB(async () => {
+      govB.publicationsRefused = 42;
+      govB.diskStatePublications = 23;
+      return makeResult();
+    }).chatSessionContinue([]);
+    // Failed turn after unload consumes +3/+1 into the monotonic total (102 -> 105).
+    await expect(
+      makeB(async () => {
+        govB.publicationsRefused = 45;
+        govB.diskStatePublications = 24;
+        throw new Error('failed after unload');
+      }).chatSessionContinue([]),
+    ).rejects.toThrow('failed after unload');
+    // Next ok turn increments +1/+2 -> delta 1/2, monotonic total 106.
+    await makeB(async () => {
+      govB.publicationsRefused = 46;
+      govB.diskStatePublications = 26;
+      return makeResult();
+    }).chatSessionContinue([]);
+
+    const lines = readTraceLines(dir);
+    expect(
+      lines
+        .slice(0, 4)
+        .map((l) => [l.statePublicationsRefused, l.stateDiskPublications, l.statePublicationsRefusedTotal]),
+    ).toEqual([
+      [5, 2, 100],
+      [0, 0, 100],
+      [2, 3, 102],
+      [1, 2, 103],
+    ]);
+    const okB = lines.slice(4).filter((l) => l.outcome === 'ok');
+    expect(
+      okB.map((l) => [l.statePublicationsRefused, l.stateDiskPublications, l.statePublicationsRefusedTotal]),
+    ).toEqual([
+      [0, 0, 100],
+      [2, 3, 102],
+      [1, 2, 106],
+    ]);
+  });
 });
 
 describe('SessionRegistry trace hook', () => {

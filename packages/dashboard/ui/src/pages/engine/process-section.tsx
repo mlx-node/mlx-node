@@ -6,8 +6,10 @@ import { Panel } from '../../components/arc-x/panel/panel';
 import { Placeholder } from '../../components/arc-x/placeholder/placeholder';
 import { Alert } from '../../components/arc/alert/alert';
 import { Badge } from '../../components/arc/badge/badge';
-import { nativeErrorText } from '../../lib/engine-view';
-import { formatClock, formatDuration, formatNumber, formatRelativeTime } from '../../lib/format';
+import { fill } from '../../lib/chat-strings';
+import { ENGINE } from '../../lib/engine-strings';
+import { governorAlertKind, nativeErrorText } from '../../lib/engine-view';
+import { formatBytes, formatClock, formatDuration, formatNumber, formatRelativeTime } from '../../lib/format';
 import type { EngineStatus, RuntimeLive, RuntimeProcessLive, SupervisorLive } from '../../lib/types';
 
 const BADGE: Record<EngineStatus, { tone: 'success' | 'info' | 'warning' | 'danger' | 'neutral'; text: string }> = {
@@ -21,10 +23,22 @@ const BADGE: Record<EngineStatus, { tone: 'success' | 'info' | 'warning' | 'dang
   stopped: { tone: 'neutral', text: 'Stopped' },
 };
 
-export function StatusBadge({ status }: { status: EngineStatus | undefined }): ReactElement {
-  if (status === undefined) return <Placeholder width={72} height={20} radius="pill" inline />;
-  const badge = BADGE[status];
-  const active = status === 'loading' || status === 'starting' || status === 'restarting';
+/** `change`: the app engine is starting or stopping from the Engine page's button; it wins over `status`. */
+export function StatusBadge({
+  status,
+  change,
+}: {
+  status: EngineStatus | undefined;
+  change?: 'starting' | 'stopping';
+}): ReactElement {
+  if (status === undefined && change === undefined) return <Placeholder width={72} height={20} radius="pill" inline />;
+  const badge =
+    change === 'stopping'
+      ? { tone: 'info' as const, text: 'Stopping' }
+      : change === 'starting'
+        ? BADGE.starting
+        : BADGE[status ?? 'stopped'];
+  const active = change !== undefined || status === 'loading' || status === 'starting' || status === 'restarting';
   return (
     <Badge tone={badge.tone} dot size="sm">
       <LiveLabel active={active}>{badge.text}</LiveLabel>
@@ -84,13 +98,76 @@ export function StatusAlert({
         supervisor !== null && supervisor.nativeErrorCount === 1 && !supervisor.nativeErrorsCapped ? 'error' : 'errors';
       return (
         <Alert tone="danger" title="Output not trustworthy">
-          {`The process reported ${errors} native ${plural}, last in ${supervisor?.lastNativeErrorContext ?? 'unknown'} at ${formatClock(supervisor?.lastNativeErrorAt ?? null)}. Restart it from the menu bar.`}
+          {`The process reported ${errors} native ${plural}, last in ${supervisor?.lastNativeErrorContext ?? 'unknown'} at ${formatClock(supervisor?.lastNativeErrorAt ?? null)}. Stop the engine and start it again.`}
         </Alert>
       );
     }
     default:
       return null;
   }
+}
+
+/** Memory or prefix-cache pressure alert for the active engine process; null when healthy or absent. */
+export function MemoryPressureAlert({ process }: { process: RuntimeProcessLive | null }): ReactElement | null {
+  const governor = process?.governor ?? null;
+  const kind = governorAlertKind(governor);
+  if (governor === null || kind === 'none') return null;
+  const M = ENGINE.memoryPressure;
+  if (kind === 'critical') {
+    const body =
+      governor.metalOutOfMemory > 0
+        ? fill(M.criticalOomBody, {
+            oom: formatNumber(governor.metalOutOfMemory),
+            oomNoun: governor.metalOutOfMemory === 1 ? 'error' : 'errors',
+          })
+        : M.criticalBody;
+    return (
+      <Alert tone="danger" title={M.criticalTitle}>
+        {body}
+      </Alert>
+    );
+  }
+  if (kind === 'refused') {
+    const refused = formatNumber(governor.publicationsRefused);
+    const saveNoun = governor.publicationsRefused === 1 ? 'save' : 'saves';
+    const liveNormal = governor.pressure === 'normal' && governor.hostPressure === 'normal' && governor.growthAllowed;
+    const body = liveNormal
+      ? fill(M.refusedEarlierBody, { refused, saveNoun })
+      : governor.hostSpareBytes === null
+        ? fill(M.refusedBody, { refused, saveNoun })
+        : governor.hostSpareReserveBytes > 0
+          ? fill(M.refusedBodyWithSpareReserve, {
+              refused,
+              saveNoun,
+              spare: formatBytes(governor.hostSpareBytes),
+              reserve: formatBytes(governor.hostSpareReserveBytes),
+            })
+          : fill(M.refusedBodyWithSpare, {
+              refused,
+              saveNoun,
+              spare: formatBytes(governor.hostSpareBytes),
+            });
+    return (
+      <Alert tone="warning" title={M.refusedTitle}>
+        {body}
+      </Alert>
+    );
+  }
+  const hasSpare = governor.hostSpareBytes !== null;
+  const spare = hasSpare ? formatBytes(governor.hostSpareBytes) : '';
+  const body =
+    governor.diskStatePublications > 0
+      ? hasSpare
+        ? fill(M.warningSpillBody, { spare, spilled: formatNumber(governor.diskStatePublications) })
+        : fill(M.warningSpillBodyNoSpare, { spilled: formatNumber(governor.diskStatePublications) })
+      : hasSpare
+        ? fill(M.warningBody, { spare })
+        : M.warningBodyNoSpare;
+  return (
+    <Alert tone="warning" title={M.warningTitle}>
+      {body}
+    </Alert>
+  );
 }
 
 function lastExitText(supervisor: SupervisorLive): string | null {
@@ -142,7 +219,7 @@ export function SupervisorPanel({ supervisor }: { supervisor: SupervisorLive }):
             { key: 'updated', label: 'Updated', value: formatRelativeTime(supervisor.writtenAt) },
           ]}
         />
-        <p className="text-caption text-secondary">Start, stop and restart are in the menu bar.</p>
+        <p className="text-caption text-secondary">Start and stop it with the button at the top of this page.</p>
       </div>
     </Panel>
   );

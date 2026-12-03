@@ -109,15 +109,6 @@ export const LANES = {
   unit: 'lanes',
 } as const;
 
-/** Fact labels in the hover panels of the Engine "Now" ticker. */
-export const NOW_FACTS = {
-  lanesDecoding: 'Lanes decoding',
-  lanesInPrefill: 'Lanes in prefill',
-  window: 'Window',
-  cachedTokens: 'Cached tokens',
-  notCounted: 'not counted',
-} as const;
-
 /** Prefill progress words. */
 export const PREFILL_PROGRESS = {
   /** `done` of `total` computed tokens. */
@@ -126,12 +117,6 @@ export const PREFILL_PROGRESS = {
   tokensElapsed: '{total} tokens · {elapsed}',
   cached: '{n} cached',
   restoring: 'restoring {n} cached tokens',
-} as const;
-
-/** Window wording and the empty value. */
-export const WINDOW = {
-  last10s: 'last 10 s',
-  none: '—',
 } as const;
 
 /** The Overview engine panel: the words after its two speeds and the name of its activity strip. */

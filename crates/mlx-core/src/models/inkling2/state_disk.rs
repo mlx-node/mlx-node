@@ -14,7 +14,7 @@
 //! - **Restart survival**: persistent `DiskTier` (`persistPagedCache` / `MLX_PERSIST_PAGED_CACHE=1`)
 //!   adopts complete `(state blob + 8-layer Global KV chain)` entries via `adopt_states` on startup.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::{Deref, DerefMut};
 #[cfg(test)]
 use std::path::Path;
@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 
 use mlx_paged_attn::{
     CacheRecency, ColdCacheFingerprint, ColdCacheKey, ColdGroup, ColdKeyHold, ColdStateLabel,
-    MakeRoom, block_object_bytes,
+    ColdStateObject, EnqueueRefused, MakeRoom, block_object_bytes,
 };
 use napi::bindgen_prelude::{Error, Result};
 
@@ -33,15 +33,19 @@ use crate::cold_tier::{
     CheckpointFiles, CheckpointLoadGuard, ColdTierGeometry, build_model_fingerprint,
 };
 use crate::disk_tier::state_disk::{
-    EntryLiveCheck, KvPoolHandle, PersistStatus, Reclaimed, Staged, StateDiskCodec,
-    StateDiskEngine, Tick, WriteBehind, state_context,
+    EntryLiveCheck, KvPoolHandle, PendingWrite, PersistStatus, Reclaimed, Staged, StateDiskCodec,
+    StateDiskEngine, Tick, WriteBehind, anchor_hold_keys, label_of, lineage_keys, missing_keys,
+    state_context,
 };
 use crate::disk_tier::store::{
     DiskCopy, Entry, EntryId, HybridStateStore, Lineage, StateBytes, StateClass, StoreHit,
 };
 use crate::disk_tier::{DiskTier, DiskTierOptions, PersistentIdentity, open_disk_tier};
-use crate::engine::governor::governor::{Governor, Scope};
-use crate::engine::governor::ledger::{ClaimClass, ClaimRank, ClaimSpec, NeedTiming, ReachClass};
+use crate::engine::governor::governor::{Failure, Governor, Scope};
+use crate::engine::governor::host::Pressure;
+use crate::engine::governor::ledger::{
+    ClaimClass, ClaimId, ClaimRank, ClaimSpec, NeedTiming, ReachClass,
+};
 use crate::models::qwen3_5::dflash2::DFlash2Config;
 use crate::models::qwen3_5::draft_context::DraftContextWindow;
 use crate::transformer::KvFormat;
@@ -192,7 +196,6 @@ pub(crate) struct PackedDraftWindow {
 
 impl PackedDraftWindow {
     /// Snapshot a live [`DraftContextWindow`] into one flat host `Arc<TrackedPackedBytes>` buffer.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn from_window(window: &DraftContextWindow) -> Result<Self> {
         let nbytes = usize::try_from(window.nbytes())
             .map_err(|_| Error::from_reason("Inkling2 draft window size overflows usize"))?;
@@ -238,7 +241,6 @@ impl PackedDraftWindow {
 
     /// Load this packed snapshot directly into an existing [`DraftContextWindow`] in place.
     /// Returns `Ok(false)` on geometry, length, or bounds mismatch.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn load_into(&self, dst: &mut DraftContextWindow) -> Result<bool> {
         if dst.width() != self.width || dst.slots() != self.slots {
             return Ok(false);
@@ -377,12 +379,13 @@ impl DraftWindowInput<'_> {
     }
 }
 
-/// Pack a 48-visit [`Inkling2ShortConvState`] into a flat little-endian BF16 byte buffer
-/// (`geom.conv_span_bytes` long) so RAM anchors hold pure host bytes with zero pinned GPU arrays.
-pub(crate) fn pack_short_conv_state(
+/// Pack a 48-visit [`Inkling2ShortConvState`] directly into a caller-provided little-endian BF16
+/// byte slice (`geom.conv_span_bytes` long) with zero intermediate host allocation.
+pub(crate) fn pack_short_conv_state_into(
     geom: &Inkling2StateGeometry,
     conv: &Inkling2ShortConvState,
-) -> std::result::Result<Arc<Vec<u8>>, String> {
+    conv_buf: &mut [u8],
+) -> std::result::Result<(), String> {
     if conv.visits.len() != geom.num_visits as usize {
         return Err(format!(
             "Inkling2 ShortConv visit count {} != {}",
@@ -392,7 +395,12 @@ pub(crate) fn pack_short_conv_state(
     }
     let conv_len = usize::try_from(geom.conv_span_bytes)
         .map_err(|_| "Inkling2 ShortConv span overflows usize".to_string())?;
-    let mut conv_buf = vec![0u8; conv_len];
+    if conv_buf.len() != conv_len {
+        return Err(format!(
+            "Inkling2 ShortConv buffer length {} != expected {conv_len}",
+            conv_buf.len()
+        ));
+    }
     let hist = geom.conv_history as usize;
     let kv_elems = hist * geom.kv_dim as usize;
     let hidden_elems = hist * geom.hidden_size as usize;
@@ -486,7 +494,7 @@ pub(crate) fn pack_short_conv_state(
             )
         };
         if ok {
-            return Ok(Arc::new(conv_buf));
+            return Ok(());
         }
         // Fallback below handles non-row-contiguous views or unavailable fast path.
     }
@@ -534,7 +542,91 @@ pub(crate) fn pack_short_conv_state(
             conv_buf.len()
         ));
     }
+    Ok(())
+}
+
+/// Pack a 48-visit [`Inkling2ShortConvState`] into a flat little-endian BF16 byte buffer
+/// (`geom.conv_span_bytes` long) so RAM anchors hold pure host bytes with zero pinned GPU arrays.
+pub(crate) fn pack_short_conv_state(
+    geom: &Inkling2StateGeometry,
+    conv: &Inkling2ShortConvState,
+) -> std::result::Result<Arc<Vec<u8>>, String> {
+    let conv_len = usize::try_from(geom.conv_span_bytes)
+        .map_err(|_| "Inkling2 ShortConv span overflows usize".to_string())?;
+    let mut conv_buf = vec![0u8; conv_len];
+    pack_short_conv_state_into(geom, conv, &mut conv_buf)?;
     Ok(Arc::new(conv_buf))
+}
+
+/// Read raw physical SWA blocks covering `[max(0, boundary - sliding_window) .. boundary)` for
+/// `seq_id` directly into the fixed-size `swa_buf` staging slice (`geom.swa_span_bytes` long)
+/// with zero intermediate host allocation, zero-padding any unused tail identically to
+/// [`Inkling2StateGeometry::encode_into`].
+fn read_sliding_raw_blocks_into(
+    coordinator: &Inkling2KVCacheCoordinator,
+    geom: &Inkling2StateGeometry,
+    seq_id: SeqId,
+    boundary: u32,
+    swa_buf: &mut [u8],
+) -> std::result::Result<(), String> {
+    let swa_len = usize::try_from(geom.swa_span_bytes)
+        .map_err(|_| "Inkling2 SWA span overflows usize".to_string())?;
+    if swa_buf.len() != swa_len {
+        return Err(format!(
+            "Inkling2 SWA staging slice length {} != expected {swa_len}",
+            swa_buf.len()
+        ));
+    }
+    if swa_len == 0 {
+        return Ok(());
+    }
+    let swa = coordinator
+        .sliding_adapter()
+        .ok_or_else(|| "Inkling2 StateDisk: missing sliding adapter".to_string())?;
+    let bs = swa.block_size();
+    let sw = swa.sliding_window();
+    if sw == 0 || bs == 0 || boundary == 0 || !boundary.is_multiple_of(bs) {
+        return Err(format!(
+            "Inkling2 SWA direct read: invalid geometry (sw={sw}, bs={bs}, boundary={boundary})"
+        ));
+    }
+    let table = swa
+        .block_table_for(seq_id)
+        .ok_or_else(|| format!("Inkling2 SWA direct read: missing seq {seq_id}"))?;
+    if table.num_tokens() < boundary {
+        return Err(format!(
+            "Inkling2 SWA direct read: boundary {boundary} exceeds seq {seq_id} tokens {}",
+            table.num_tokens()
+        ));
+    }
+    let first_live_block = boundary.saturating_sub(sw) / bs;
+    let total_blocks = boundary / bs;
+    let live_blocks = total_blocks.saturating_sub(first_live_block) as usize;
+    let expected_live_bytes = geom.live_swa_bytes(boundary)?;
+    if expected_live_bytes > swa_len {
+        return Err(format!(
+            "Inkling2 SWA live bytes {expected_live_bytes} exceed span {swa_len}"
+        ));
+    }
+    let releasable = swa.releasable_blocks_of(&[seq_id]);
+    let mut block_ids = Vec::with_capacity(live_blocks);
+    for b_idx in first_live_block as usize..total_blocks as usize {
+        let block = table.blocks().get(b_idx).ok_or_else(|| {
+            format!("Inkling2 SWA direct read: missing block {b_idx} for seq {seq_id}")
+        })?;
+        if !releasable.contains(&block.block_id) {
+            return Err(format!(
+                "Inkling2 SWA direct read: live block {b_idx} was already pruned to null"
+            ));
+        }
+        block_ids.push(block.block_id);
+    }
+    swa.layer_kv_pool()
+        .read_blocks_all_layers_into(&block_ids, &mut swa_buf[..expected_live_bytes])?;
+    if expected_live_bytes < swa_len {
+        swa_buf[expected_live_bytes..].fill(0);
+    }
+    Ok(())
 }
 
 /// Unpack a flat little-endian BF16 ShortConv byte buffer (`geom.conv_span_bytes` long) back into
@@ -1038,6 +1130,9 @@ pub(crate) struct Inkling2DiskCounters {
     pub async_ssd_restores: u64,
     pub offloads: u64,
     pub offload_failures: u64,
+    pub invalidations: u64,
+    pub disk_state_publications: u64,
+    pub publication_refusals: u64,
     pub checkpoints_published: u64,
     pub ordinary_published: u64,
     pub adopted: u64,
@@ -1057,6 +1152,12 @@ pub(crate) struct CaptureOptions {
     /// Persistent prompt head (`Splash Cache::persist(..., head = true)`): survives superseding
     /// ordinary turns on a persistent SSD tier.
     pub(crate) is_head: bool,
+    /// When `true` and publishing `StateClass::Ordinary` via Tier 2 direct-to-SSD, allow a
+    /// bounded wait (<= 250ms) for an in-flight write to return the staging buffer.
+    /// Must ONLY be set on uncontended turn-end `finalize_paged_turn` (never during scheduled
+    /// prefill, never for `Checkpoint`, and never when another scheduled lane is active on the
+    /// shared model thread).
+    pub(crate) allow_staging_wait: bool,
     /// Governor clock timestamp (`governor.now()`) for `WriteBehind::record_published`.
     pub(crate) now: f64,
 }
@@ -1067,6 +1168,7 @@ impl Default for CaptureOptions {
             keep_prev_checkpoint: false,
             enqueue_write_behind: true,
             is_head: false,
+            allow_staging_wait: false,
             now: 0.0,
         }
     }
@@ -1128,6 +1230,91 @@ struct PendingRelabel {
     _fallback_hold: ColdKeyHold,
 }
 
+/// Deferred publication bookkeeping for a direct-to-SSD write-through enqueued by
+/// [`Inkling2StateStore::capture_boundary_to_disk`].
+///
+/// Neither increments `disk_state_publications` / `checkpoints_published` / `ordinary_published`
+/// nor retires `retire_prev_cp` until BOTH `id`'s state blob AND its complete Global KV chain are
+/// confirmed durable on SSD (`copy.landed && !copy.chain_owed`). If either the state blob write or
+/// a subsequent KV chain block write fails, `protect_prev_cp` remains intact and (when
+/// `retire_prev_cp` is set) `seq_checkpoints[seq_id]` restores to it.
+///
+/// Tracks `protect_prev_cp` (for `keep_prev_checkpoint: false` rolling replacements,
+/// `keep_prev_checkpoint: true` prompt-junction / turn-end Ordinary saves, and fallback lookups of
+/// the deepest disk-backed ancestor when `seq_checkpoints` was already cleared, e.g. by
+/// `scheduled_turn_closed` before `finalize_paged_turn`) separately from `retire_prev_cp`
+/// (populated ONLY from `seq_checkpoints[seq_id]` when `!keep_prev_checkpoint`):
+/// - Owns `_prev_hold`, a [`ColdKeyHold`] pinning `protect_prev_cp`'s SSD state blob and complete
+///   Global KV chain against competing `MakeRoom::Evict` writes (including `id`'s own state blob
+///   and KV chain writes under tight SSD quota) for the entire lifetime of this pending publish.
+/// - On Case B durable commit, releases `_prev_hold` and retires `retire_prev_cp` ONLY (so
+///   `keep_prev_checkpoint: true` and fallback ancestors stay intact on disk).
+/// - `count_publication` is `true` for the original creator that enqueued `id` in
+///   `capture_boundary_to_disk`, and `false` for follower lanes that adopted an already-pending
+///   `existing_id` so `disk_state_publications`, `checkpoints_published`/`ordinary_published`, and
+///   `publication_refusals`/`unreported_direct_failures` are never double-counted.
+struct PendingDirectPublish {
+    id: EntryId,
+    seq_id: SeqId,
+    protect_prev_cp: Option<EntryId>,
+    retire_prev_cp: Option<EntryId>,
+    is_checkpoint: bool,
+    count_publication: bool,
+    _prev_hold: Option<ColdKeyHold>,
+}
+
+/// Predecessor protection resolved for a pending direct-to-SSD publication.
+struct ResolvedPendingPrev {
+    protect_prev_cp: Option<EntryId>,
+    retire_prev_cp: Option<EntryId>,
+    prev_hold: Option<ColdKeyHold>,
+    /// `true` when `seq_checkpoints[seq_id]` pointed to a landed disk-only checkpoint whose
+    /// SSD blob or Global KV chain was already evicted before `prev_hold` could be acquired.
+    seq_prev_disk_lost: bool,
+}
+
+/// Acquire a [`ColdKeyHold`] pinning `id`'s SSD state blob and complete Global KV chain against
+/// competing `MakeRoom::Evict` writes if `id` currently has a disk copy.
+fn hold_disk_entry_keys(
+    store: &HybridStateStore<Inkling2StateAnchor>,
+    disk: &Inkling2StateDisk,
+    id: EntryId,
+) -> Option<ColdKeyHold> {
+    let entry = store.get(id)?;
+    let copy = entry.disk()?;
+    let hold_keys = anchor_hold_keys(&disk.tier, entry, copy.key);
+    Some(disk.tier.manager.hold_keys(hold_keys))
+}
+
+/// Pin `id`'s SSD state blob and complete Global KV chain via [`ColdKeyHold`] FIRST, then verify
+/// under `ColdCacheManager`'s index lock (`entry_disk_restorable`) that `id` is durably backed on
+/// SSD (`landed && !chain_owed`, state blob present in `ColdGroup::DFlash2State`, and every Global
+/// KV block in `entry.chain()` present in `ColdGroup::Kv`).
+///
+/// Because `ColdCacheManager::hold_keys` registers all keys before `contains_in` locks
+/// `shared.index` and `clear_key` holds `shared.held` across the hold check, unlink, and index
+/// removal under `shared.index`, returning `Some(hold)` guarantees every backing object exists on
+/// SSD and cannot be evicted by any in-flight or future `MakeRoom::Evict` / `fit_quota` pass while
+/// `hold` stays alive.
+fn hold_and_verify_disk_entry_durable(
+    store: &HybridStateStore<Inkling2StateAnchor>,
+    disk: &Inkling2StateDisk,
+    id: EntryId,
+) -> Option<ColdKeyHold> {
+    let entry = store.get(id)?;
+    let copy = entry.disk()?;
+    if !copy.landed || copy.chain_owed {
+        return None;
+    }
+    let hold = hold_disk_entry_keys(store, disk, id)?;
+    if disk.entry_disk_restorable(entry) {
+        Some(hold)
+    } else {
+        drop(hold);
+        None
+    }
+}
+
 /// Outcome of polling completed off-thread SSD label relabels.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct RelabelPollOutcome {
@@ -1156,6 +1343,11 @@ pub(crate) struct Inkling2StateDisk {
     /// `entry.disk()` remains `Some(DiskCopy { landed: true, .. })` and `engine.staging` stays
     /// free for concurrent restores throughout the rewrite).
     pending_relabel: Option<PendingRelabel>,
+    /// Direct-to-SSD publications awaiting confirmed durability of BOTH their state blob AND their
+    /// full Global KV chain (`landed && !chain_owed`) before retiring `retire_prev_cp` and
+    /// incrementing `disk_state_publications`. Multiple entries may be tracked simultaneously
+    /// because `staging` frees as soon as a blob lands while its KV chain is still draining.
+    pending_direct_publishes: Vec<PendingDirectPublish>,
 }
 
 impl Deref for Inkling2StateDisk {
@@ -1198,6 +1390,7 @@ impl Inkling2StateDisk {
             relabel_tx,
             relabel_rx,
             pending_relabel: None,
+            pending_direct_publishes: Vec::new(),
         })
     }
 
@@ -1556,6 +1749,11 @@ pub(crate) struct Inkling2StateStore {
     pub(crate) ram_hits: u64,
     pub(crate) checkpoints_published: u64,
     pub(crate) ordinary_published: u64,
+    pub(crate) publication_refusals: u64,
+    /// Asynchronous direct-to-SSD publication failures observed in
+    /// [`Self::reconcile_pending_direct_publishes`] that have not yet been flushed into
+    /// [`Governor::publication_refused`].
+    unreported_direct_failures: std::sync::atomic::AtomicU64,
     /// Test-only fault-injection flag: forces the next deferred `BoundaryDraftWindow::Device`
     /// serialization inside `capture_boundary_with_window` to fail.
     #[cfg(test)]
@@ -1592,6 +1790,8 @@ impl Inkling2StateStore {
             ram_hits: 0,
             checkpoints_published: 0,
             ordinary_published: 0,
+            publication_refusals: 0,
+            unreported_direct_failures: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             fail_next_draft_window_pack: false,
         }
@@ -1663,7 +1863,9 @@ impl Inkling2StateStore {
     }
 
     pub(crate) fn request_ram_demote_on_durable(&mut self, id: EntryId) {
-        if self.store.get(id).is_some_and(|e| e.ram().is_some()) {
+        if !self.is_protected_by_pending_direct_publish(id)
+            && self.store.get(id).is_some_and(|e| e.ram().is_some())
+        {
             self.demote_ram_on_durable.insert(id);
         }
     }
@@ -1681,13 +1883,17 @@ impl Inkling2StateStore {
             .iter()
             .copied()
             .filter(|&id| {
-                !matches!(
-                    self.pending_disk_upgrades.get(&id),
-                    Some(PendingDiskUpgrade::InPlace { .. } | PendingDiskUpgrade::Repair { .. })
-                ) && self
-                    .in_flight_disk_upgrade
-                    .as_ref()
-                    .is_none_or(|u| u.id != id)
+                !self.is_protected_by_pending_direct_publish(id)
+                    && !matches!(
+                        self.pending_disk_upgrades.get(&id),
+                        Some(
+                            PendingDiskUpgrade::InPlace { .. } | PendingDiskUpgrade::Repair { .. }
+                        )
+                    )
+                    && self
+                        .in_flight_disk_upgrade
+                        .as_ref()
+                        .is_none_or(|u| u.id != id)
                     && pending_id != Some(id)
                     && self.store.get(id).is_some_and(|entry| {
                         entry.ram().is_some()
@@ -1968,7 +2174,13 @@ impl Inkling2StateStore {
                             tier.manager.remove(&key);
                         });
                     }
-                    self.seq_checkpoints.retain(|_, v| *v != id);
+                    let is_pending_direct = self
+                        .disk
+                        .as_ref()
+                        .is_some_and(|d| d.pending_direct_publishes.iter().any(|p| p.id == id));
+                    if !is_pending_direct {
+                        self.seq_checkpoints.retain(|_, v| *v != id);
+                    }
                     self.clear_window_tracking(id);
                     self.clear_upgrade_tracking(id);
                     self.prompt_heads.remove(&id);
@@ -1977,6 +2189,11 @@ impl Inkling2StateStore {
                 }
             }
         }
+        if self.reconcile_pending_direct_publishes() {
+            changed = true;
+        }
+        self.seq_checkpoints
+            .retain(|_, id| self.store.get(*id).is_some());
         if changed {
             self.sync_host_budget();
         }
@@ -2494,10 +2711,21 @@ impl Inkling2StateStore {
             .count()
     }
 
+    /// Whether `id` is currently protected by an in-flight direct-to-SSD publication — either as
+    /// the pending replacement itself (`p.id == id`) or as its protected/rollback predecessor
+    /// checkpoint (`p.protect_prev_cp == Some(id) || p.retire_prev_cp == Some(id)`).
+    pub(crate) fn is_protected_by_pending_direct_publish(&self, id: EntryId) -> bool {
+        self.disk.as_ref().is_some_and(|disk| {
+            disk.pending_direct_publishes.iter().any(|p| {
+                p.id == id || p.protect_prev_cp == Some(id) || p.retire_prev_cp == Some(id)
+            })
+        })
+    }
+
     /// Enforce [`Self::ram_cap`] by retiring checkpoints, dropping RAM on landed SSD copies,
     /// spilling unlanded ordinary entries to SSD, or removing LRU ordinary entries as a last
-    /// resort. Never touches `protect`, entries whose block is `in_use`, or an in-flight SSD
-    /// state write (`disk.pending`).
+    /// resort. Never touches `protect`, entries whose block is `in_use`, an in-flight SSD state
+    /// write (`disk.pending`), or entries pinned by `pending_direct_publishes`.
     pub(crate) fn trim_ram_to_cap(
         &mut self,
         coordinator: &Inkling2KVCacheCoordinator,
@@ -2526,6 +2754,7 @@ impl Inkling2StateStore {
                         && Some(entry.id()) != protect
                         && !self.store.in_use(entry.mark())
                         && pending_id != Some(entry.id())
+                        && !self.is_protected_by_pending_direct_publish(entry.id())
                 })
                 .min_by_key(|entry| (entry.last_used(), entry.id()))
                 .map(Entry::id);
@@ -2564,6 +2793,7 @@ impl Inkling2StateStore {
                         && Some(entry.id()) != protect
                         && !self.store.in_use(entry.mark())
                         && pending_id != Some(entry.id())
+                        && !self.is_protected_by_pending_direct_publish(entry.id())
                 })
                 .min_by_key(|entry| (entry.last_used(), entry.id()))
                 .map(Entry::id);
@@ -2575,8 +2805,9 @@ impl Inkling2StateStore {
             }
 
             // Priority 2b: oldest RAM-only non-head Ordinary entry that is superseded by at least
-            // one currently restorable ordinary descendant -> erase directly from RAM instead of
-            // spilling a dead intermediate turn blob to SSD.
+            // one durably backed ordinary descendant (surviving RAM copy with hot Global KV chain,
+            // or confirmed durable SSD copy) -> erase directly from RAM instead of spilling a dead
+            // intermediate turn blob to SSD.
             let superseded_victim = self
                 .store
                 .entries()
@@ -2590,6 +2821,7 @@ impl Inkling2StateStore {
                         && Some(id) != protect
                         && !self.store.in_use(entry.mark())
                         && pending_id != Some(id)
+                        && !self.is_protected_by_pending_direct_publish(id)
                         && !self.pending_disk_upgrades.contains_key(&id)
                         && self
                             .in_flight_disk_upgrade
@@ -2601,7 +2833,11 @@ impl Inkling2StateStore {
                             !other.checkpoint()
                                 && other.chain().len() > depth
                                 && other.chain()[..depth] == entry.chain()[..]
-                                && self.is_restorable(coordinator, other.id())
+                                && self.is_durably_backed_for_supersede(
+                                    coordinator,
+                                    other.id(),
+                                    None,
+                                )
                         })
                 })
                 .min_by_key(|entry| (entry.last_used(), entry.id()))
@@ -2676,6 +2912,7 @@ impl Inkling2StateStore {
                             && Some(id) != protect
                             && !self.store.in_use(entry.mark())
                             && pending_id != Some(id)
+                            && !self.is_protected_by_pending_direct_publish(id)
                     })
                     .min_by_key(|entry| (entry.last_used(), entry.id()))
                     .map(Entry::id);
@@ -2703,6 +2940,7 @@ impl Inkling2StateStore {
                         && Some(entry.id()) != protect
                         && !self.store.in_use(entry.mark())
                         && pending_id != Some(entry.id())
+                        && !self.is_protected_by_pending_direct_publish(entry.id())
                 })
                 .min_by_key(|entry| {
                     (
@@ -2797,6 +3035,7 @@ impl Inkling2StateStore {
         self.demote_ram_on_durable.clear();
         if let Some(disk) = self.disk.as_mut() {
             disk.preserve_entry_on_state_failure = None;
+            disk.pending_direct_publishes.clear();
         }
         let ids: Vec<EntryId> = self.store.entries().map(Entry::id).collect();
         for id in ids {
@@ -2861,6 +3100,7 @@ impl Inkling2StateStore {
         self.demote_ram_on_durable.clear();
         if let Some(disk) = self.disk.as_mut() {
             disk.preserve_entry_on_state_failure = None;
+            disk.pending_direct_publishes.clear();
         }
         self.sync_host_budget();
     }
@@ -2882,7 +3122,71 @@ impl Inkling2StateStore {
         c.ram_hits = self.ram_hits;
         c.checkpoints_published = self.checkpoints_published;
         c.ordinary_published = self.ordinary_published;
+        c.publication_refusals = self.publication_refusals;
         c
+    }
+
+    /// What a load's warm-up compares of the store: its entries (checkpoints,
+    /// in use, with a disk copy) and bytes, the entries it tracks for heads,
+    /// upgrades and demotion, and what it published and hit.
+    pub(crate) fn warmup_reads(&self) -> Vec<u64> {
+        let (mut entries, mut checkpoints, mut in_use, mut on_disk) = (0u64, 0u64, 0u64, 0u64);
+        for entry in self.store.entries() {
+            entries += 1;
+            checkpoints += u64::from(entry.checkpoint());
+            in_use += u64::from(self.store.in_use(entry.mark()));
+            on_disk += u64::from(entry.disk().is_some());
+        }
+        vec![
+            entries,
+            self.total_ram_bytes(),
+            checkpoints,
+            in_use,
+            on_disk,
+            self.prompt_heads.len() as u64,
+            self.pending_disk_upgrades.len() as u64,
+            u64::from(self.in_flight_disk_upgrade.is_some()),
+            self.demote_ram_on_durable.len() as u64,
+            self.ram_hits,
+            self.checkpoints_published,
+            self.ordinary_published,
+        ]
+    }
+
+    /// Entries the store keeps per sequence: rolling checkpoints and pins.
+    pub(crate) fn per_sequence_entries(&self) -> usize {
+        self.seq_checkpoints.len() + self.seq_used_blocks.len()
+    }
+
+    /// What a load's warm-up compares of the SSD tier: whether it is open,
+    /// its limits, what it took back, wrote and restored, its write-behind
+    /// and its writer; empty without a tier.
+    pub(crate) fn tier_warmup_reads(&self) -> Vec<u64> {
+        let Some(disk) = self.disk.as_ref() else {
+            return Vec::new();
+        };
+        let behind = disk.write_behind.snapshot();
+        let writer = disk.tier.manager.stats();
+        let counters = disk.counters;
+        vec![
+            u64::from(disk.tier.is_open()),
+            u64::from(disk.tier.persistent),
+            disk.tier.limit,
+            disk.tier.held,
+            disk.tier.manager.total_bytes(),
+            writer.enqueued,
+            writer.bytes_written,
+            counters.adopted,
+            counters.offloads,
+            counters.offload_failures,
+            counters.ssd_hits,
+            counters.async_ssd_restores,
+            u64::from(behind.waiting),
+            behind.durable,
+            behind.unneeded,
+            behind.refused,
+            u64::from(disk.writing()),
+        ]
     }
 
     /// Compute the active state marks (Global KV block hashes that must stay resident).
@@ -2890,8 +3194,12 @@ impl Inkling2StateStore {
         coordinator.set_full_state_marks(self.store.marks());
     }
 
-    /// Check whether `id` can currently restore (either RAM + hot Global KV, or landed SSD blob +
-    /// complete 8-layer Global KV chain on SSD).
+    /// Check whether `id` can currently restore (matching `qwen3_5::disk::restorable`):
+    /// - RAM copy with a hot Group 0 Global KV chain, OR
+    /// - Disk copy whose state blob is either already on SSD (`landed && contains_in`) or
+    ///   currently in flight (`!landed && pending_write_id == id`, awaited by `load_anchor`),
+    ///   and whose Group 0 Global KV chain comes back whole (leading `resident` blocks hot in
+    ///   RAM and every remaining block `chain[resident..]` present on SSD).
     pub(crate) fn is_restorable(
         &self,
         coordinator: &Inkling2KVCacheCoordinator,
@@ -2900,21 +3208,43 @@ impl Inkling2StateStore {
         let Some(entry) = self.store.get(id) else {
             return false;
         };
+        if entry.chain().is_empty() {
+            return false;
+        }
         let full_adapter = coordinator.full_adapter();
-        let chain_hot = !entry.chain().is_empty()
-            && entry
-                .chain()
-                .iter()
-                .all(|&hash| full_adapter.prefix_cached(hash));
+        let resident = entry
+            .chain()
+            .iter()
+            .take_while(|&&hash| full_adapter.prefix_cached(hash))
+            .count();
+        let chain_hot = resident == entry.chain().len();
         if entry.ram().is_some() && chain_hot {
             return true;
         }
-        if let Some(disk) = self.disk.as_ref()
-            && disk.entry_disk_restorable(entry)
-        {
+        let Some(disk) = self.disk.as_ref() else {
+            return false;
+        };
+        let Some(copy) = entry.disk() else {
+            return false;
+        };
+        let blob_available = if copy.landed {
+            disk.tier
+                .manager
+                .contains_in(&copy.key, ColdGroup::DFlash2State)
+        } else {
+            disk.engine.pending.as_ref().is_some_and(|p| p.id == id)
+        };
+        if !blob_available {
+            return false;
+        }
+        if chain_hot {
             return true;
         }
-        false
+        let kv_keys = disk.engine.kv_chain_keys(entry);
+        kv_keys.get(resident..).is_some_and(|keys| {
+            keys.iter()
+                .all(|key| disk.tier.manager.contains_in(key, ColdGroup::Kv))
+        })
     }
 
     /// Deepest restorable text-lineage state strictly shorter than `tokens.len()`.
@@ -2963,6 +3293,51 @@ impl Inkling2StateStore {
         };
         let full = coordinator.full_adapter();
         !entry.chain().is_empty() && entry.chain().iter().all(|&h| full.prefix_cached(h))
+    }
+
+    /// Whether `id` has a durable backing that will survive RAM reclaim/trimming:
+    /// - a RAM copy NOT in `planned_ram_drops` with a hot Global KV chain, OR
+    /// - a confirmed durable SSD copy (`copy.landed && !copy.chain_owed` with both its state blob
+    ///   and its complete Global KV chain on SSD).
+    ///
+    /// Unlike [`Self::is_restorable`], an in-flight disk-only entry (`!landed || chain_owed`)
+    /// returns `false`, so RAM reclaim/trimming never erases an older RAM-only prefix while a
+    /// deeper SSD successor can still fail.
+    fn is_durably_backed_for_supersede(
+        &self,
+        coordinator: &Inkling2KVCacheCoordinator,
+        id: EntryId,
+        planned_ram_drops: Option<&HashSet<EntryId>>,
+    ) -> bool {
+        let Some(entry) = self.store.get(id) else {
+            return false;
+        };
+        if entry.chain().is_empty() {
+            return false;
+        }
+        if entry.ram().is_some()
+            && !planned_ram_drops.is_some_and(|drops| drops.contains(&id))
+            && self.chain_is_hot(coordinator, id)
+        {
+            return true;
+        }
+        entry.disk().is_some_and(|c| c.landed && !c.chain_owed)
+            && self
+                .disk
+                .as_ref()
+                .is_some_and(|d| d.entry_disk_restorable(entry))
+    }
+
+    /// Flush any asynchronously observed direct-to-SSD publication failures into
+    /// [`Governor::publication_refused`]. Atomic `swap(0, AcqRel)` guarantees each failed save is
+    /// reported to the governor exactly once, even across repeated or concurrent status polls.
+    pub(crate) fn flush_direct_failures_to_governor(&self, gov: &Governor, model_id: u64) {
+        let count = self
+            .unreported_direct_failures
+            .swap(0, std::sync::atomic::Ordering::AcqRel);
+        for _ in 0..count {
+            gov.publication_refused(model_id);
+        }
     }
 
     /// Capture `(40 SWA trailing blocks + 48 ShortConv states + optional DFlash2 DraftContextWindow)`
@@ -3134,6 +3509,7 @@ impl Inkling2StateStore {
         effective_class: StateClass,
         opts: CaptureOptions,
         chain_re_registered: bool,
+        count_publication: bool,
     ) -> EntryId {
         let (was_checkpoint, has_ram, has_disk) =
             self.store
@@ -3155,11 +3531,15 @@ impl Inkling2StateStore {
         self.demote_ram_on_durable.remove(&old_id);
         match effective_class {
             StateClass::Checkpoint => {
-                self.checkpoints_published += 1;
+                if count_publication {
+                    self.checkpoints_published += 1;
+                }
                 self.seq_checkpoints.insert(seq_id, old_id);
             }
             StateClass::Ordinary => {
-                self.ordinary_published += 1;
+                if count_publication {
+                    self.ordinary_published += 1;
+                }
                 self.seq_checkpoints.retain(|_, v| *v != old_id);
                 if effective_is_head {
                     self.mark_prompt_head(old_id);
@@ -3192,6 +3572,842 @@ impl Inkling2StateStore {
         old_id
     }
 
+    /// Tier 1b (`Failure::EngineBudget`) strictly lossless RAM recovery for
+    /// `capture_boundary_inner`: frees RAM already owned by `self.store` ONLY when doing so can
+    /// actually cover the governor's deficit AND NEVER loses a usable prefix even if the
+    /// subsequent `try_reserve` or readback fails (never destructively pre-retires unbacked
+    /// checkpoints / `prev_cp`, and never erases RAM-only ancestors — even when a deeper
+    /// descendant exists, because shorter prompts or divergent branches still need the shallower
+    /// anchor; when budget remains tight after lossless RAM drops, `capture_boundary_inner` falls
+    /// through to Tier 2 direct-to-SSD or Tier 3 refusal while preserving all RAM-only entries
+    /// intact).
+    ///
+    /// Only drops RAM (`drop_ram`) on durably-landed SSD entries (`Checkpoint` first, then
+    /// `Ordinary`, oldest first within each group) whose exact same state blob AND complete Global
+    /// KV chain are confirmed restorable on SSD (never touching `existing_id`, `in_use`,
+    /// `pending_write_id`, pending `InPlace`/`Repair` upgrades, or entries protected by
+    /// `pending_direct_publishes`).
+    fn reclaim_store_ram_for_capture(
+        &mut self,
+        coordinator: &Inkling2KVCacheCoordinator,
+        gov: &Governor,
+        claim_id: ClaimId,
+        existing_id: Option<EntryId>,
+        peak_bytes: u64,
+    ) -> (bool, Vec<ColdKeyHold>) {
+        let snap = gov.snapshot();
+        let held = gov.ledger(|ledger| ledger.held_bytes(claim_id));
+        let deficit = if snap.charged > snap.limit {
+            snap.charged
+                .saturating_sub(snap.limit)
+                .saturating_add(held)
+                .saturating_add(peak_bytes)
+        } else {
+            let avail = snap.headroom.saturating_sub(held);
+            peak_bytes.saturating_sub(avail)
+        };
+        if deficit == 0 {
+            return (true, Vec::new());
+        }
+
+        let pending_id = self.disk.as_ref().and_then(|d| d.pending_write_id());
+
+        // Strictly lossless RAM drops on durably-landed SSD entries (durable Checkpoints before
+        // durable Ordinary entries, oldest first within each group): every dropped entry remains
+        // 100% restorable at its exact same depth from SSD.
+        let mut candidates: Vec<(bool, u64, EntryId, u64)> = self
+            .store
+            .entries()
+            .filter_map(|entry| {
+                let id = entry.id();
+                let ram = entry.ram()?;
+                if Some(id) == existing_id
+                    || self.store.in_use(entry.mark())
+                    || pending_id == Some(id)
+                    || self.is_protected_by_pending_direct_publish(id)
+                    || !entry.disk().is_some_and(|c| c.landed && !c.chain_owed)
+                    || matches!(
+                        self.pending_disk_upgrades.get(&id),
+                        Some(
+                            PendingDiskUpgrade::InPlace { .. } | PendingDiskUpgrade::Repair { .. }
+                        )
+                    )
+                    || self
+                        .in_flight_disk_upgrade
+                        .as_ref()
+                        .is_some_and(|u| u.id == id)
+                    || !self
+                        .disk
+                        .as_ref()
+                        .is_some_and(|d| d.entry_disk_restorable(entry))
+                {
+                    return None;
+                }
+                let bytes = ram.exclusive_ram_bytes();
+                (bytes > 0).then_some((!entry.checkpoint(), entry.last_used(), id, bytes))
+            })
+            .collect();
+        candidates.sort_by_key(|&(not_cp, stamp, id, _)| (not_cp, stamp, id));
+
+        let total_reclaimable: u64 = candidates
+            .iter()
+            .fold(0u64, |acc, &(_, _, _, bytes)| acc.saturating_add(bytes));
+        if total_reclaimable < deficit {
+            return (false, Vec::new());
+        }
+
+        // Pin each candidate's SSD blob + complete Global KV chain via pure in-memory
+        // `ColdKeyHold` BEFORE dropping any RAM, re-checking `entry_disk_restorable` under the
+        // hold so a concurrent background SSD eviction cannot race between check and `drop_ram`,
+        // and only drop RAM once the pinned set covers `deficit`. Keep the holds alive across the
+        // caller's retry `try_reserve` with zero blocking disk I/O.
+        let mut selected: Vec<EntryId> = Vec::new();
+        let mut holds: Vec<ColdKeyHold> = Vec::new();
+        let mut pinned_bytes = 0u64;
+        for (_, _, id, bytes) in candidates {
+            let Some(hold) = self
+                .disk
+                .as_ref()
+                .and_then(|d| hold_and_verify_disk_entry_durable(&self.store, d, id))
+            else {
+                continue;
+            };
+            holds.push(hold);
+            selected.push(id);
+            pinned_bytes = pinned_bytes.saturating_add(bytes);
+            if pinned_bytes >= deficit {
+                break;
+            }
+        }
+        if pinned_bytes < deficit {
+            drop(holds);
+            return (false, Vec::new());
+        }
+
+        for id in selected {
+            self.demote_ram_on_durable.remove(&id);
+            self.store.drop_ram(id);
+        }
+        self.sync_marks(coordinator);
+        self.sync_host_budget();
+        (true, holds)
+    }
+
+    /// Resolve predecessor protection (`protect_prev_cp`, `retire_prev_cp`, `prev_hold`, and
+    /// whether a landed disk-only `seq_prev_cp` already lost an SSD key before `prev_hold`
+    /// arrived) for a pending direct-to-SSD publication (`target_id`) on `seq_id`, pinning
+    /// `protect_prev_cp`'s SSD blob and complete Global KV chain against competing
+    /// `MakeRoom::Evict` writes while `target_id` is in flight.
+    fn resolve_pending_prev_protection(
+        &self,
+        seq_id: SeqId,
+        target_id: EntryId,
+        lineage: Lineage<'_>,
+        boundary: u32,
+        keep_prev_checkpoint: bool,
+    ) -> ResolvedPendingPrev {
+        let seq_prev_cp = self
+            .seq_checkpoints
+            .get(&seq_id)
+            .copied()
+            .filter(|&p| p != target_id);
+        let retire_prev_cp = seq_prev_cp.filter(|_| !keep_prev_checkpoint);
+        if let Some(prev_id) = seq_prev_cp {
+            let Some(prev_entry) = self.store.get(prev_id) else {
+                return ResolvedPendingPrev {
+                    protect_prev_cp: Some(prev_id),
+                    retire_prev_cp,
+                    prev_hold: None,
+                    seq_prev_disk_lost: false,
+                };
+            };
+            let is_landed_disk_only = prev_entry.ram().is_none()
+                && prev_entry.disk().is_some_and(|c| c.landed && !c.chain_owed);
+            if is_landed_disk_only {
+                // Acquire `ColdKeyHold` FIRST, then verify `entry_disk_restorable` under the
+                // hold so a concurrent eviction is mutually ordered with `hold_keys`.
+                let prev_hold = self
+                    .disk
+                    .as_ref()
+                    .and_then(|d| hold_and_verify_disk_entry_durable(&self.store, d, prev_id));
+                if prev_hold.is_some() {
+                    return ResolvedPendingPrev {
+                        protect_prev_cp: Some(prev_id),
+                        retire_prev_cp,
+                        prev_hold,
+                        seq_prev_disk_lost: false,
+                    };
+                }
+                return ResolvedPendingPrev {
+                    protect_prev_cp: None,
+                    retire_prev_cp,
+                    prev_hold: None,
+                    seq_prev_disk_lost: true,
+                };
+            }
+            let prev_hold = self
+                .disk
+                .as_ref()
+                .and_then(|d| hold_disk_entry_keys(&self.store, d, prev_id));
+            return ResolvedPendingPrev {
+                protect_prev_cp: Some(prev_id),
+                retire_prev_cp,
+                prev_hold,
+                seq_prev_disk_lost: false,
+            };
+        }
+
+        // `seq_prev_cp` is `None`: fall back to the deepest SSD-backed ancestor along `lineage`
+        // strictly shallower than `boundary`, verifying landed disk-only ancestors under their
+        // `ColdKeyHold` so we never hold a dead ancestor key.
+        let mut protect_prev_cp = None;
+        let mut prev_hold = None;
+        if let Some(disk) = self.disk.as_ref() {
+            let mut limit = boundary.saturating_sub(1) as usize;
+            while limit > 0 {
+                let Some(hit) = self.store.deepest_accepted_within(lineage, limit, |eid| {
+                    eid != target_id
+                        && self.store.get(eid).is_some_and(|e| {
+                            e.disk().is_some_and(|c| {
+                                !c.landed || c.chain_owed || disk.entry_disk_restorable(e)
+                            })
+                        })
+                }) else {
+                    break;
+                };
+                let Some(entry) = self.store.get(hit.id) else {
+                    if hit.depth == 0 {
+                        break;
+                    }
+                    limit = hit.depth.saturating_sub(1);
+                    continue;
+                };
+                let is_landed_disk_only = entry.ram().is_none()
+                    && entry.disk().is_some_and(|c| c.landed && !c.chain_owed);
+                if is_landed_disk_only {
+                    if let Some(hold) =
+                        hold_and_verify_disk_entry_durable(&self.store, disk, hit.id)
+                    {
+                        protect_prev_cp = Some(hit.id);
+                        prev_hold = Some(hold);
+                        break;
+                    }
+                    if hit.depth == 0 {
+                        break;
+                    }
+                    limit = hit.depth.saturating_sub(1);
+                    continue;
+                }
+                let hold = if entry.disk().is_some_and(|c| c.landed && !c.chain_owed) {
+                    hold_and_verify_disk_entry_durable(&self.store, disk, hit.id)
+                } else {
+                    hold_disk_entry_keys(&self.store, disk, hit.id)
+                };
+                protect_prev_cp = Some(hit.id);
+                prev_hold = hold;
+                break;
+            }
+        }
+        ResolvedPendingPrev {
+            protect_prev_cp,
+            retire_prev_cp: None,
+            prev_hold,
+            seq_prev_disk_lost: false,
+        }
+    }
+
+    /// Tier 2 zero-alloc direct-to-SSD write-through when RAM reservation is refused
+    /// (`Failure::HostPressure` under non-Critical pressure, or `Failure::EngineBudget` after
+    /// Tier 1): encodes SWA + ShortConv + optional DraftWindow directly into the preallocated
+    /// `StateDiskEngine::staging` buffer with zero multi-MiB host RAM allocation and enqueues
+    /// the write onto `ColdCacheManager`.
+    #[allow(clippy::too_many_arguments)]
+    fn capture_boundary_to_disk(
+        &mut self,
+        coordinator: &mut Inkling2KVCacheCoordinator,
+        conv_state: &Inkling2ShortConvState,
+        geom: &Inkling2StateGeometry,
+        seq_id: SeqId,
+        lineage: Lineage<'_>,
+        boundary: u32,
+        boundary_extra_keys: &[Vec<u64>],
+        cache_salt: u64,
+        class: StateClass,
+        draft_window: Option<DraftWindowInput<'_>>,
+        opts: CaptureOptions,
+    ) -> Result<Option<EntryId>> {
+        if self.disk.is_none() {
+            return Ok(None);
+        }
+        // Drain any already-landed completion before deciding whether staging is free.
+        let _ = self.poll_offload(coordinator);
+
+        // Only uncontended turn-end `StateClass::Ordinary` captures (`allow_staging_wait == true`)
+        // may wait briefly (<= 250ms) for an in-flight write to return `staging` so a short
+        // uncontended turn's `finalize_paged_turn` does not lose the race to its own
+        // prompt-junction write. Scheduled prefill captures, checkpoints, and contended turns
+        // (`allow_staging_wait == false`) return immediately without stalling the model thread.
+        if opts.allow_staging_wait && class == StateClass::Ordinary {
+            let wait_deadline = Instant::now() + Duration::from_millis(250);
+            loop {
+                let should_wait = self.disk.as_ref().is_some_and(|d| {
+                    d.writable() && !d.has_read_waiters() && d.writing() && !d.staging_free()
+                });
+                if !should_wait
+                    || Instant::now() >= wait_deadline
+                    || crate::engine::governor::governor::cancelled()
+                {
+                    break;
+                }
+                let awaited = self
+                    .disk
+                    .as_ref()
+                    .is_some_and(|d| d.await_landing(wait_deadline));
+                let _ = self.poll_offload(coordinator);
+                if !awaited {
+                    break;
+                }
+            }
+        }
+
+        // Re-locate `lineage` after any offload poll: if an entry already exists at this exact
+        // boundary (e.g. a still-in-flight or `chain_owed` prompt-junction direct-to-SSD publish,
+        // or an existing entry that only skipped early reuse for an optional draft-window upgrade),
+        // reuse it safely only when verified durable or properly tracked as a follower.
+        let (mark, existing_id) = self.store.locate(lineage);
+        if let Some(old_id) = existing_id {
+            let Some(existing) = self.store.get(old_id) else {
+                return Ok(None);
+            };
+            if existing.chain().is_empty() {
+                return Ok(None);
+            }
+            let was_checkpoint = existing.checkpoint();
+            let effective_class = if was_checkpoint {
+                class
+            } else {
+                StateClass::Ordinary
+            };
+            let has_ram = existing.ram().is_some();
+            let disk_copy = existing.disk().copied();
+
+            if has_ram {
+                // RAM-backed entry: genuinely durable; safe to re-register hot chain if needed,
+                // retire `prev_cp`, and reuse in place.
+                let chain_re_registered = !self.chain_is_hot(coordinator, old_id);
+                if chain_re_registered {
+                    coordinator
+                        .eval_pending_pool_writes_all()
+                        .map_err(Error::from_reason)?;
+                    coordinator
+                        .register_full_committed_blocks_with_extra_keys(
+                            seq_id,
+                            boundary,
+                            boundary_extra_keys,
+                            cache_salt,
+                        )
+                        .map_err(Error::from_reason)?;
+                }
+                if let Some(prev_cp) = self.seq_checkpoints.remove(&seq_id)
+                    && !opts.keep_prev_checkpoint
+                    && prev_cp != old_id
+                {
+                    self.retire_entry(prev_cp);
+                }
+                return Ok(Some(self.reuse_existing_entry(
+                    coordinator,
+                    seq_id,
+                    old_id,
+                    boundary,
+                    effective_class,
+                    opts,
+                    chain_re_registered,
+                    true,
+                )));
+            }
+
+            let Some(copy) = disk_copy else {
+                return Ok(None);
+            };
+
+            if copy.landed && !copy.chain_owed {
+                // Claimed-landed disk-only entry: pin `old_id`'s SSD state blob + complete Global
+                // KV chain FIRST and re-verify `entry_disk_restorable` under that hold BEFORE
+                // retiring `prev_cp` or switching `seq_checkpoints`. A later KV eviction on
+                // `ColdCacheManager` does not flip `copy.chain_owed`, so `is_restorable` can still
+                // be `true` via hot RAM KV while SSD backing is incomplete. Keeping `old_hold`
+                // alive across `retire_entry(prev_cp)` and `reuse_existing_entry` also prevents a
+                // concurrent writer from evicting `old_id` while `prev_cp` is retired.
+                // If verification fails, invalidate the dead disk-only `old_id` (without touching
+                // `prev_cp`) so subsequent retries at this boundary can write afresh instead of
+                // hitting the stale entry forever.
+                let Some(old_hold) = self
+                    .disk
+                    .as_ref()
+                    .and_then(|d| hold_and_verify_disk_entry_durable(&self.store, d, old_id))
+                else {
+                    self.invalidate_stale_disk_only_entry(old_id);
+                    return Ok(None);
+                };
+                let chain_re_registered = !self.chain_is_hot(coordinator, old_id);
+                if chain_re_registered {
+                    coordinator
+                        .eval_pending_pool_writes_all()
+                        .map_err(Error::from_reason)?;
+                    coordinator
+                        .register_full_committed_blocks_with_extra_keys(
+                            seq_id,
+                            boundary,
+                            boundary_extra_keys,
+                            cache_salt,
+                        )
+                        .map_err(Error::from_reason)?;
+                }
+                if let Some(prev_cp) = self.seq_checkpoints.remove(&seq_id)
+                    && !opts.keep_prev_checkpoint
+                    && prev_cp != old_id
+                {
+                    self.retire_entry(prev_cp);
+                }
+                let reused = self.reuse_existing_entry(
+                    coordinator,
+                    seq_id,
+                    old_id,
+                    boundary,
+                    effective_class,
+                    opts,
+                    chain_re_registered,
+                    true,
+                );
+                drop(old_hold);
+                return Ok(Some(reused));
+            }
+
+            // In-flight disk-only entry (`!landed || chain_owed`): follower path.
+            if !self.is_restorable(coordinator, old_id) {
+                return Ok(None);
+            }
+            let already_tracked = self.disk.as_ref().is_some_and(|d| {
+                d.pending_direct_publishes
+                    .iter()
+                    .any(|p| p.id == old_id && p.seq_id == seq_id)
+            });
+            let follower_pending = if already_tracked {
+                None
+            } else {
+                let resolved = self.resolve_pending_prev_protection(
+                    seq_id,
+                    old_id,
+                    lineage,
+                    boundary,
+                    opts.keep_prev_checkpoint,
+                );
+                if resolved.seq_prev_disk_lost {
+                    drop(resolved.prev_hold);
+                    return Ok(None);
+                }
+                Some(PendingDirectPublish {
+                    id: old_id,
+                    seq_id,
+                    protect_prev_cp: resolved.protect_prev_cp,
+                    retire_prev_cp: resolved.retire_prev_cp,
+                    is_checkpoint: effective_class == StateClass::Checkpoint,
+                    count_publication: false,
+                    _prev_hold: resolved.prev_hold,
+                })
+            };
+
+            let chain_re_registered = !self.chain_is_hot(coordinator, old_id);
+            if chain_re_registered {
+                coordinator
+                    .eval_pending_pool_writes_all()
+                    .map_err(Error::from_reason)?;
+                coordinator
+                    .register_full_committed_blocks_with_extra_keys(
+                        seq_id,
+                        boundary,
+                        boundary_extra_keys,
+                        cache_salt,
+                    )
+                    .map_err(Error::from_reason)?;
+            }
+            // Register follower `PendingDirectPublish` (`count_publication: false`) BEFORE
+            // `reuse_existing_entry` updates `seq_checkpoints` or trims RAM so this lane's
+            // `prev_cp` stays protected against reclaim/trim/tight-quota eviction and restores
+            // cleanly if `old_id` fails.
+            if let Some(pending) = follower_pending
+                && let Some(disk) = self.disk.as_mut()
+            {
+                disk.pending_direct_publishes.push(pending);
+            }
+            if effective_class == StateClass::Ordinary {
+                if opts.keep_prev_checkpoint {
+                    self.seq_checkpoints.remove(&seq_id);
+                }
+                if was_checkpoint {
+                    // Promoting an in-flight `Checkpoint` to `Ordinary` detaches
+                    // `old_id` from other lanes' `seq_checkpoints`; roll those lanes'
+                    // pointers back to their pending `retire_prev_cp` until `old_id`
+                    // commits (Case B) or fails (Case A).
+                    let rollback_pairs: Vec<(SeqId, Option<EntryId>)> =
+                        self.disk.as_mut().map_or_else(Vec::new, |disk| {
+                            disk.pending_direct_publishes
+                                .iter_mut()
+                                .filter(|p| p.id == old_id)
+                                .map(|p| {
+                                    p.is_checkpoint = false;
+                                    (p.seq_id, p.retire_prev_cp)
+                                })
+                                .collect()
+                        });
+                    for (p_seq, prev_cp) in rollback_pairs {
+                        if self.seq_checkpoints.get(&p_seq) == Some(&old_id) {
+                            if let Some(prev) = prev_cp
+                                && self.store.get(prev).is_some_and(Entry::checkpoint)
+                            {
+                                self.seq_checkpoints.insert(p_seq, prev);
+                            } else {
+                                self.seq_checkpoints.remove(&p_seq);
+                            }
+                        }
+                    }
+                }
+            }
+            return Ok(Some(self.reuse_existing_entry(
+                coordinator,
+                seq_id,
+                old_id,
+                boundary,
+                effective_class,
+                opts,
+                chain_re_registered,
+                false,
+            )));
+        }
+
+        let bs = coordinator.block_size().max(1);
+        let blocks = (boundary / bs) as usize;
+        let total_len = usize::try_from(geom.payload_bytes())
+            .map_err(|_| Error::from_reason("Inkling2 state payload overflows usize"))?;
+        let swa_len = usize::try_from(geom.swa_span_bytes)
+            .map_err(|_| Error::from_reason("Inkling2 SWA span overflows usize"))?;
+        let conv_len = usize::try_from(geom.conv_span_bytes)
+            .map_err(|_| Error::from_reason("Inkling2 ShortConv span overflows usize"))?;
+
+        // Pre-check tier availability, staging availability, key/layout validity, and quota/volume
+        // fit under `MakeRoom::Evict` BEFORE doing any GPU readback.
+        let (layout, key, chain) = {
+            let Some(disk) = self.disk.as_ref() else {
+                return Ok(None);
+            };
+            if !disk.engine.can_snapshot_to_disk()
+                || disk.pending_relabel.is_some()
+                || disk.has_read_waiters()
+            {
+                return Ok(None);
+            }
+            if disk.engine.staging.as_ref().map(Vec::len) != Some(total_len) {
+                return Ok(None);
+            }
+            let Some(layout) = disk.engine.layout(boundary as usize) else {
+                return Ok(None);
+            };
+            let Some(key) = lineage_keys(
+                ColdGroup::DFlash2State,
+                disk.tier.state_fingerprint,
+                lineage,
+                bs,
+            )
+            .last()
+            .copied() else {
+                return Ok(None);
+            };
+            let chain = lineage_keys(ColdGroup::Kv, disk.tier.kv_fingerprint, lineage, bs);
+            if chain.is_empty() {
+                return Ok(None);
+            }
+            let mut preview_extra_keys: Vec<Vec<u64>> =
+                boundary_extra_keys.iter().take(blocks).cloned().collect();
+            while preview_extra_keys.last().is_some_and(Vec::is_empty) {
+                preview_extra_keys.pop();
+            }
+            let preview_label = ColdStateLabel {
+                tokens: lineage.tokens.to_vec(),
+                extra_keys: preview_extra_keys,
+                salt: lineage.salt,
+                last_used: 0,
+                checkpoint: class == StateClass::Checkpoint && !self.store.in_use(mark),
+            };
+            let state_bytes = mlx_paged_attn::state_object_bytes(&layout, &preview_label);
+            let missing = missing_keys(&disk.tier, &chain) as u64;
+            let lacking = missing
+                .saturating_mul(disk.engine.block_bytes)
+                .saturating_add(state_bytes);
+            let taken = disk.tier.manager.total_bytes();
+            let Some(free) = disk.tier.manager.room_above_reserve() else {
+                return Ok(None);
+            };
+            if (chain.len() as u64)
+                .saturating_mul(disk.engine.block_bytes)
+                .saturating_add(state_bytes)
+                > disk.tier.limit
+                || lacking > free.saturating_add(taken)
+            {
+                return Ok(None);
+            }
+            (layout, key, chain)
+        };
+
+        // Ensure Metal pool writes & ShortConv arrays are materialized and register Group 0 blocks.
+        coordinator
+            .eval_pending_pool_writes_all()
+            .map_err(Error::from_reason)?;
+        eval_conv_state_arrays(conv_state)?;
+        coordinator
+            .register_full_committed_blocks_with_extra_keys(
+                seq_id,
+                boundary,
+                boundary_extra_keys,
+                cache_salt,
+            )
+            .map_err(Error::from_reason)?;
+
+        // Borrow the single preallocated staging buffer (zero multi-MiB heap allocation).
+        let Some(mut staging) = self
+            .disk
+            .as_mut()
+            .and_then(|d| d.engine.staging_for_write())
+        else {
+            return Ok(None);
+        };
+        if staging.len() != total_len {
+            if let Some(disk) = self.disk.as_mut() {
+                disk.engine.staging = Some(staging);
+            }
+            return Ok(None);
+        }
+
+        // Encode Span 0 (SWA), Span 1 (ShortConv), and Span 2 (optional DraftContextWindow)
+        // directly into `&mut staging[..]` with 100% byte-identical layout to `encode_into`.
+        let encode_res: std::result::Result<(bool, u32, u64), String> = (|| {
+            let (swa_buf, rest) = staging.split_at_mut(swa_len);
+            let (conv_buf, dw_buf) = rest.split_at_mut(conv_len);
+            read_sliding_raw_blocks_into(coordinator, geom, seq_id, boundary, swa_buf)?;
+            pack_short_conv_state_into(geom, conv_state, conv_buf)?;
+            if geom.draft_window_span_bytes > 0 {
+                let header_len = DRAFT_WINDOW_HEADER_BYTES as usize;
+                let raw_len = dw_buf
+                    .len()
+                    .checked_sub(header_len)
+                    .ok_or_else(|| "Inkling2 draft window span smaller than header".to_string())?;
+                let mut encoded_begin: Option<u32> = None;
+                if let Some(dw_in) = draft_window.as_ref()
+                    && dw_in.matches_geometry_for(geom, boundary)
+                {
+                    match *dw_in {
+                        #[cfg(test)]
+                        DraftWindowInput::Packed(dw) => {
+                            if dw.bytes.len() == raw_len {
+                                dw_buf[0..4].copy_from_slice(&1u32.to_le_bytes());
+                                dw_buf[4..8].copy_from_slice(&dw.begin.to_le_bytes());
+                                dw_buf[header_len..].copy_from_slice(&dw.bytes);
+                                encoded_begin = Some(dw.begin);
+                            }
+                        }
+                        DraftWindowInput::Boundary(BoundaryDraftWindow::Packed(dw)) => {
+                            if dw.bytes.len() == raw_len {
+                                dw_buf[0..4].copy_from_slice(&1u32.to_le_bytes());
+                                dw_buf[4..8].copy_from_slice(&dw.begin.to_le_bytes());
+                                dw_buf[header_len..].copy_from_slice(&dw.bytes);
+                                encoded_begin = Some(dw.begin);
+                            }
+                        }
+                        DraftWindowInput::Boundary(BoundaryDraftWindow::Device(win)) => {
+                            #[cfg(test)]
+                            let fail_pack = std::mem::take(&mut self.fail_next_draft_window_pack);
+                            #[cfg(not(test))]
+                            let fail_pack = false;
+                            let write_res = if fail_pack {
+                                Err(Error::from_reason(
+                                    "injected draft-window serialization failure",
+                                ))
+                            } else {
+                                win.write_bytes(&mut dw_buf[header_len..])
+                            };
+                            match write_res {
+                                Ok(true) => {
+                                    dw_buf[0..4].copy_from_slice(&1u32.to_le_bytes());
+                                    dw_buf[4..8].copy_from_slice(&win.begin().to_le_bytes());
+                                    encoded_begin = Some(win.begin());
+                                }
+                                Ok(false) => {}
+                                Err(err) => {
+                                    tracing::warn!(
+                                        seq_id,
+                                        boundary,
+                                        error = %err,
+                                        "Inkling2StateStore::capture_boundary_to_disk: optional draft-window serialization failed (publishing target state without draft window)"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(begin) = encoded_begin {
+                    Ok((true, begin, raw_len as u64))
+                } else {
+                    dw_buf.fill(0);
+                    Ok((false, boundary.saturating_sub(geom.sliding_window), 0))
+                }
+            } else {
+                Ok((false, boundary.saturating_sub(geom.sliding_window), 0))
+            }
+        })();
+        let (has_draft_window, window_begin, dw_raw_bytes) = match encode_res {
+            Ok(encoded) => encoded,
+            Err(err) => {
+                if let Some(disk) = self.disk.as_mut() {
+                    disk.engine.staging = Some(staging);
+                }
+                return Err(Error::from_reason(err));
+            }
+        };
+
+        let swa_live_bytes = if coordinator.sliding_adapter().is_some() {
+            geom.live_swa_bytes(boundary).map_err(Error::from_reason)? as u64
+        } else {
+            0
+        };
+        let cached_bytes = swa_live_bytes
+            .saturating_add(geom.conv_span_bytes)
+            .saturating_add(dw_raw_bytes);
+
+        let (write_hold, chain_owed) = {
+            let Some(disk) = self.disk.as_ref() else {
+                return Ok(None);
+            };
+            disk.tier.manager.touch(&chain);
+            let mut hold_keys = chain.clone();
+            hold_keys.push(key);
+            let hold = disk.tier.manager.hold_keys(hold_keys);
+            let owed = missing_keys(&disk.tier, &chain) > 0;
+            (hold, owed)
+        };
+        let copy = DiskCopy {
+            key,
+            bytes: 0,
+            landed: false,
+            window_begin,
+            chain_owed,
+        };
+        let Ok(id) = self.store.insert_disk(lineage, cached_bytes, class, copy) else {
+            if let Some(disk) = self.disk.as_mut() {
+                disk.engine.staging = Some(staging);
+            }
+            return Ok(None);
+        };
+        let Some(label) = self.store.get(id).map(label_of) else {
+            self.store.remove(id);
+            if let Some(disk) = self.disk.as_mut() {
+                disk.engine.staging = Some(staging);
+            }
+            return Ok(None);
+        };
+        if let Some(copy_mut) = self.store.disk_mut(id) {
+            copy_mut.bytes = mlx_paged_attn::state_object_bytes(&layout, &label);
+        }
+        let is_checkpoint = self.store.get(id).is_some_and(Entry::checkpoint);
+        // Pin `protect_prev_cp`'s SSD blob and complete Global KV chain BEFORE enqueueing the
+        // write so `MakeRoom::Evict` (for either the state blob or a subsequent KV chain block)
+        // can never evict the predecessor under tight SSD quota — for rolling checkpoint
+        // replacements (`keep_prev_checkpoint: false`), prompt-junction Ordinary saves
+        // (`keep_prev_checkpoint: true`), and turn-end saves after `scheduled_turn_closed`
+        // cleared `seq_checkpoints`.
+        let ResolvedPendingPrev {
+            protect_prev_cp,
+            retire_prev_cp,
+            prev_hold,
+            seq_prev_disk_lost: _,
+        } = self.resolve_pending_prev_protection(
+            seq_id,
+            id,
+            lineage,
+            boundary,
+            opts.keep_prev_checkpoint,
+        );
+        let enqueued = if let Some(disk) = self.disk.as_mut() {
+            let object = ColdStateObject {
+                key,
+                fingerprint: disk.tier.state_fingerprint,
+                layout,
+                label,
+                payload: staging,
+            };
+            match disk.tier.manager.enqueue_state(
+                object,
+                MakeRoom::Evict,
+                disk.engine.landed_tx.clone(),
+            ) {
+                Ok(()) => {
+                    disk.engine.pending = Some(PendingWrite {
+                        id,
+                        key,
+                        _hold: Some(write_hold),
+                    });
+                    disk.pending_direct_publishes.push(PendingDirectPublish {
+                        id,
+                        seq_id,
+                        protect_prev_cp,
+                        retire_prev_cp,
+                        is_checkpoint,
+                        count_publication: true,
+                        _prev_hold: prev_hold,
+                    });
+                    true
+                }
+                Err(EnqueueRefused::Busy(object) | EnqueueRefused::Gone(object)) => {
+                    disk.engine.staging = Some(object.payload);
+                    false
+                }
+            }
+        } else {
+            false
+        };
+        if !enqueued {
+            self.store.remove(id);
+            self.sync_host_budget();
+            return Ok(None);
+        }
+
+        // Enqueue succeeded: keep `prev_cp` intact and defer `disk_state_publications` /
+        // `checkpoints_published` / `ordinary_published` until `reconcile_pending_direct_publishes`
+        // observes BOTH a landed state blob AND a durable Global KV chain (`!chain_owed`), so
+        // neither a blob write failure nor a subsequent KV chain failure ever destroys `prev_cp`
+        // or falsely increments publication counters.
+        if geom.draft_window_span_bytes > 0 {
+            if has_draft_window {
+                self.clear_window_tracking(id);
+            } else {
+                self.adopted_unverified_window.remove(&id);
+                self.entries_missing_draft_window.insert(id);
+            }
+        }
+        if is_checkpoint {
+            self.seq_checkpoints.insert(seq_id, id);
+        } else {
+            self.seq_checkpoints.retain(|_, v| *v != id);
+            if opts.keep_prev_checkpoint {
+                self.seq_checkpoints.remove(&seq_id);
+            }
+            if opts.is_head {
+                self.mark_prompt_head(id);
+            }
+        }
+        self.sync_marks(coordinator);
+        self.sync_host_budget();
+        Ok(Some(id))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn capture_boundary_inner(
         &mut self,
@@ -3207,6 +4423,9 @@ impl Inkling2StateStore {
         governor: Option<(&Governor, u64)>,
         opts: CaptureOptions,
     ) -> Result<Option<EntryId>> {
+        if let Some((gov, model_id)) = governor {
+            self.flush_direct_failures_to_governor(gov, model_id);
+        }
         let bs = coordinator.block_size().max(1);
         if boundary == 0 || !boundary.is_multiple_of(bs) || boundary as usize > tokens.len() {
             return Ok(None);
@@ -3236,11 +4455,6 @@ impl Inkling2StateStore {
             && let Some(existing) = self.store.get(old_id)
         {
             let existing_has_ram = existing.ram().is_some();
-            let existing_disk_durable = existing.disk().is_some_and(|c| c.landed && !c.chain_owed)
-                && self
-                    .disk
-                    .as_ref()
-                    .is_some_and(|d| d.entry_disk_restorable(existing));
             let existing_missing_dw = geom.draft_window_span_bytes > 0
                 && (existing.ram().is_some_and(|a| a.draft_window.is_none())
                     || (!existing_has_ram
@@ -3251,7 +4465,14 @@ impl Inkling2StateStore {
                 .as_ref()
                 .is_some_and(|d| d.pending_write_id() == Some(old_id));
             let incoming_can_upgrade = existing_missing_dw && incoming_matches_dw && !pending_same;
-            let existing_reusable = existing_has_ram || existing_disk_durable;
+            let _existing_hold = if !existing_has_ram && !incoming_can_upgrade {
+                self.disk
+                    .as_ref()
+                    .and_then(|d| hold_and_verify_disk_entry_durable(&self.store, d, old_id))
+            } else {
+                None
+            };
+            let existing_reusable = existing_has_ram || _existing_hold.is_some();
             if existing_reusable && !incoming_can_upgrade {
                 let effective_class = if existing.checkpoint() {
                     class
@@ -3278,7 +4499,7 @@ impl Inkling2StateStore {
                 {
                     self.retire_entry(prev_cp);
                 }
-                return Ok(Some(self.reuse_existing_entry(
+                let reused = self.reuse_existing_entry(
                     coordinator,
                     seq_id,
                     old_id,
@@ -3286,11 +4507,22 @@ impl Inkling2StateStore {
                     effective_class,
                     opts,
                     chain_re_registered,
-                )));
+                    true,
+                );
+                drop(_existing_hold);
+                return Ok(Some(reused));
             }
         }
 
-        // 2. Governor admission BEFORE allocating SWA/ShortConv/draft-window host RAM.
+        // 2. Governor admission BEFORE allocating SWA/ShortConv/draft-window host RAM, with a
+        //    3-tier recovery stack:
+        //    - Fast path: `ClaimClass::Optional` (`Immediate`) RAM reservation.
+        //    - Tier 1 (`Failure::EngineBudget` only): clear MLX free pool, then perform strictly
+        //      lossless store-owned RAM recovery ONLY when doing so covers the deficit, and retry
+        //      RAM reservation.
+        //    - Tier 2 (non-Critical `HostPressure` or unrecovered `EngineBudget`): zero-alloc
+        //      direct-to-SSD write-through via preallocated `staging` buffer.
+        //    - Tier 3 (True refusal): increment `publications_refused` and return `Ok(None)`.
         let swa_bytes = if coordinator.sliding_adapter().is_some() {
             geom.live_swa_bytes(boundary).map_err(Error::from_reason)? as u64
         } else {
@@ -3325,22 +4557,84 @@ impl Inkling2StateStore {
                 },
                 model_id,
             );
-            let res = {
+            let mut res = {
                 let _opt_scope = Scope::enter(opt_claim.claim());
                 gov.try_reserve(peak_bytes)
             };
+            // Tier 1: `Failure::EngineBudget` RAM recovery (never on `HostPressure`).
+            let mut reclaim_holds: Vec<ColdKeyHold> = Vec::new();
+            if matches!(res, Err(Failure::EngineBudget)) {
+                if gov.clear_free_pool() {
+                    let _opt_scope = Scope::enter(opt_claim.claim());
+                    res = gov.try_reserve(peak_bytes);
+                }
+                if matches!(res, Err(Failure::EngineBudget)) {
+                    let (reclaimed, holds) = self.reclaim_store_ram_for_capture(
+                        coordinator,
+                        gov,
+                        opt_claim.id(),
+                        existing_id,
+                        peak_bytes,
+                    );
+                    reclaim_holds = holds;
+                    if reclaimed {
+                        let _opt_scope = Scope::enter(opt_claim.claim());
+                        res = gov.try_reserve(peak_bytes);
+                    }
+                }
+            }
+            drop(reclaim_holds);
             drop(opt_claim);
             match res {
                 Ok(reservation) => Some(reservation),
                 Err(failure) => {
+                    // Tier 2: zero-alloc direct-to-SSD write-through when not under `Critical`.
+                    let direct_id =
+                        if matches!(failure, Failure::HostPressure | Failure::EngineBudget)
+                            && self.disk.is_some()
+                            && gov.snapshot().pressure != Pressure::Critical
+                        {
+                            let id = self.capture_boundary_to_disk(
+                                coordinator,
+                                conv_state,
+                                &geom,
+                                seq_id,
+                                lineage,
+                                boundary,
+                                boundary_extra_keys,
+                                cache_salt,
+                                class,
+                                draft_window,
+                                opts,
+                            )?;
+                            self.flush_direct_failures_to_governor(gov, model_id);
+                            id
+                        } else {
+                            None
+                        };
+                    if let Some(id) = direct_id {
+                        return Ok(Some(id));
+                    }
+                    // Tier 3: true refusal (neither RAM nor SSD succeeded).
                     gov.publication_refused(model_id);
-                    tracing::debug!(
-                        seq_id,
-                        boundary,
-                        peak_bytes,
-                        ?failure,
-                        "Inkling2StateStore::capture_boundary: governor refused optional checkpoint reservation"
-                    );
+                    self.publication_refusals = self.publication_refusals.saturating_add(1);
+                    if class == StateClass::Ordinary {
+                        tracing::warn!(
+                            seq_id,
+                            boundary,
+                            peak_bytes,
+                            ?failure,
+                            "Inkling2StateStore::capture_boundary: refused ordinary state publication (RAM denied and SSD write-through unavailable)"
+                        );
+                    } else {
+                        tracing::debug!(
+                            seq_id,
+                            boundary,
+                            peak_bytes,
+                            ?failure,
+                            "Inkling2StateStore::capture_boundary: refused optional checkpoint publication"
+                        );
+                    }
                     return Ok(None);
                 }
             }
@@ -3471,6 +4765,7 @@ impl Inkling2StateStore {
                     effective_class,
                     opts,
                     !existing_chain_was_hot,
+                    true,
                 )));
             }
         }
@@ -3525,6 +4820,7 @@ impl Inkling2StateStore {
                     copy.chain_owed = false;
                 }
                 self.store.replace_ram(old_id, anchor);
+                let _ = self.reconcile_pending_direct_publishes();
                 if let Some(dw) = self
                     .store
                     .get(old_id)
@@ -3638,6 +4934,7 @@ impl Inkling2StateStore {
                     // replace its RAM anchor (updating `cached_bytes`), preserve/upgrade
                     // `Ordinary` class and recency, and record the pending disk upgrade.
                     self.store.replace_ram(old_id, anchor);
+                    let _ = self.reconcile_pending_direct_publishes();
                     if let Some(dw) = self
                         .store
                         .get(old_id)
@@ -3763,11 +5060,17 @@ impl Inkling2StateStore {
         Ok(Some(inserted.id))
     }
 
+    #[cfg(test)]
+    pub(crate) fn has_pending_disk_upgrade(&self, id: EntryId) -> bool {
+        self.pending_disk_upgrades.contains_key(&id)
+    }
+
     pub(crate) fn clear_seq_checkpoint(&mut self, seq_id: SeqId) {
         self.seq_checkpoints.remove(&seq_id);
     }
 
-    /// Remove a disposable checkpoint from RAM and SSD (if not currently in flight).
+    /// Remove a disposable checkpoint from RAM and SSD (if not currently in flight, not protected
+    /// by a pending direct-to-SSD publication, and not still referenced by another sequence).
     fn retire_entry(&mut self, id: EntryId) {
         let Some(entry) = self.store.get(id) else {
             return;
@@ -3775,20 +5078,97 @@ impl Inkling2StateStore {
         if !entry.checkpoint() {
             return;
         }
+        if self.is_protected_by_pending_direct_publish(id)
+            || self.seq_checkpoints.values().any(|&eid| eid == id)
+        {
+            return;
+        }
+        let disk_key = entry.disk().map(|copy| copy.key);
+        if self
+            .disk
+            .as_ref()
+            .is_some_and(|disk| disk.pending_write_id() == Some(id))
+        {
+            return;
+        }
         if let Some(disk) = self.disk.as_mut() {
-            if disk.pending_write_id() == Some(id) {
-                return;
-            }
             if disk.chain.as_ref().is_some_and(|c| c.id == id) {
                 disk.chain = None;
             }
-            if let Some(copy) = entry.disk().copied() {
-                let key = copy.key;
+            if let Some(key) = disk_key {
                 let tier = Arc::clone(&disk.tier);
                 let _ = tier.while_held(|| {
                     tier.manager.remove(&key);
                 });
             }
+        }
+        self.seq_checkpoints.retain(|_, v| *v != id);
+        self.clear_window_tracking(id);
+        self.clear_upgrade_tracking(id);
+        self.prompt_heads.remove(&id);
+        self.store.remove(id);
+        self.sync_host_budget();
+    }
+
+    /// Remove a dead claimed-landed disk-only entry (`ram().is_none()`, `landed && !chain_owed`)
+    /// whose SSD state blob or Global KV chain was evicted, so future captures at that exact
+    /// boundary can write afresh instead of repeatedly hitting the stale entry.
+    ///
+    /// Tradeoff note: once SSD KV backing is incomplete, invalidating an unheld/unused entry (while
+    /// leaving the intact predecessor `prev_cp` untouched) lets the next capture under sustained
+    /// host pressure write a fresh durable SSD entry instead of being permanently stuck refusing
+    /// that boundary. Any entry currently `in_use` or pinned by an active [`ColdKeyHold`] (e.g. an
+    /// in-flight async restore) is left intact so `ColdCacheManager::remove` never unlinks an
+    /// active restore's state blob.
+    ///
+    /// Unlike [`Self::retire_entry`], this cleans up both `StateClass::Checkpoint` and
+    /// `StateClass::Ordinary` entries once verified unbacked on SSD, while refusing to touch any
+    /// entry that still has RAM, is not claimed-landed (`!landed || chain_owed`), is currently
+    /// `in_use` or pinned by any `ColdKeyHold`, is in flight on the disk writer/relabel/upgrade
+    /// lane, or is still referenced by `disk.pending_direct_publishes`.
+    fn invalidate_stale_disk_only_entry(&mut self, id: EntryId) {
+        let Some(entry) = self.store.get(id) else {
+            return;
+        };
+        if entry.ram().is_some() {
+            return;
+        }
+        let Some(copy) = entry.disk().copied() else {
+            return;
+        };
+        if !copy.landed || copy.chain_owed {
+            return;
+        }
+        if self.store.in_use(entry.mark()) {
+            return;
+        }
+        if self.is_protected_by_pending_direct_publish(id) {
+            return;
+        }
+        if self
+            .in_flight_disk_upgrade
+            .as_ref()
+            .is_some_and(|u| u.id == id)
+        {
+            return;
+        }
+        if self.disk.as_ref().is_some_and(|disk| {
+            disk.pending_write_id() == Some(id)
+                || disk.engine.pending.as_ref().is_some_and(|p| p.id == id)
+                || disk.pending_relabel.as_ref().is_some_and(|p| p.id == id)
+                || disk.engine.has_pending_relabel(id)
+                || disk.tier.manager.is_held(&copy.key)
+        }) {
+            return;
+        }
+        if let Some(disk) = self.disk.as_mut() {
+            if disk.chain.as_ref().is_some_and(|c| c.id == id) {
+                disk.chain = None;
+            }
+            let tier = Arc::clone(&disk.tier);
+            let _ = tier.while_held(|| {
+                tier.manager.remove(&copy.key);
+            });
         }
         self.seq_checkpoints.retain(|_, v| *v != id);
         self.clear_window_tracking(id);
@@ -4197,6 +5577,9 @@ impl Inkling2StateStore {
 
     /// Reclaim RAM (and, when `need_pages == true`, Global KV pages) for `id` under governor
     /// pressure:
+    /// - If `id` is protected by an in-flight direct-to-SSD publication (`pending_direct_publishes`
+    ///   replacement or rollback predecessor `retire_prev_cp`), returns `ReclaimOutcome::Protected`
+    ///   without mutating or dropping RAM.
     /// - When `allow_wait == true` (patient claim):
     ///   - If it has a landed disk copy whose Global KV chain is still owed, return `Pending`
     ///     without dropping RAM until the chain lands (if the chain fails, RAM stays intact).
@@ -4223,6 +5606,9 @@ impl Inkling2StateStore {
         allow_wait: bool,
         need_pages: bool,
     ) -> ReclaimOutcome {
+        if self.is_protected_by_pending_direct_publish(id) {
+            return ReclaimOutcome::Protected;
+        }
         let has_dw_span = self
             .resolve_geometry()
             .is_some_and(|g| g.draft_window_span_bytes > 0);
@@ -4605,14 +5991,16 @@ impl Inkling2StateStore {
             let step = disk
                 .engine
                 .persist(&mut self.store, Some(&kv), id, head, ());
+            disk.counters.invalidations += step.invalidations;
             disk.counters.offload_failures += step.offload_failures;
             step
         };
+        let direct_reconciled = self.reconcile_pending_direct_publishes();
         if step.staged {
             self.spill_backoff.remove(&id);
             self.recent_failed_spills.remove(&id);
         }
-        if step.resync {
+        if step.resync || direct_reconciled {
             self.prune_entry_tracking();
             self.sync_marks(coordinator);
             self.sync_host_budget();
@@ -4645,6 +6033,199 @@ impl Inkling2StateStore {
         step.status
     }
 
+    /// Reconcile deferred direct-to-SSD publications (`capture_boundary_to_disk`) once BOTH their
+    /// state blob AND their entire Global KV chain are verified durable (or once they fail / are
+    /// upgraded to RAM):
+    /// - **Case A (Entry gone — blob write failed, KV `chain_step` failed / invalidated, evicted
+    ///   while `chain_owed`, or retired as unwritable)**: do NOT increment publication counters,
+    ///   preserve `retire_prev_cp` intact (restoring `seq_checkpoints[seq_id]` to it if still
+    ///   pointing at the failed `id`, and handing `retire_prev_cp` forward if a newer pending
+    ///   direct publish referenced `id`), increment `self.publication_refusals`, and drop `pending`.
+    /// - **Case B (Durable — `disk.landed && !disk.chain_owed`, OR upgraded to RAM)**:
+    ///   increment `disk_state_publications` when `disk_durable`, increment `checkpoints_published`
+    ///   / `ordinary_published` when `!has_ram` (avoiding double-counting when RAM upgrade already
+    ///   counted it), safely retire `retire_prev_cp` if still an unpinned, non-in-flight
+    ///   `Checkpoint` not referenced by any remaining pending direct publish, and drop `pending`.
+    /// - **Case C (Still `!landed || chain_owed` and disk-only)**: keep `pending` tracked and
+    ///   keep `retire_prev_cp` alive!
+    fn reconcile_pending_direct_publishes(&mut self) -> bool {
+        let Some(pending_list) = self
+            .disk
+            .as_mut()
+            .filter(|d| !d.pending_direct_publishes.is_empty())
+            .map(|d| std::mem::take(&mut d.pending_direct_publishes))
+        else {
+            return false;
+        };
+
+        let mut pending_queue = VecDeque::from(pending_list);
+        let mut remaining: Vec<PendingDirectPublish> = Vec::with_capacity(pending_queue.len());
+        let mut to_retire: Vec<EntryId> = Vec::new();
+        let mut lost_disk_ids: Vec<EntryId> = Vec::new();
+        let mut verified_holds: Vec<ColdKeyHold> = Vec::new();
+        let mut changed = false;
+
+        while let Some(mut pending) = pending_queue.pop_front() {
+            let (entry_missing_or_empty, has_ram, claimed_disk_durable) =
+                match self.store.get(pending.id) {
+                    None => (true, false, false),
+                    Some(entry) => {
+                        let has_ram = entry.ram().is_some();
+                        let disk_copy = entry.disk().copied();
+                        let claimed_disk_durable =
+                            disk_copy.is_some_and(|c| c.landed && !c.chain_owed);
+                        (
+                            !has_ram && disk_copy.is_none(),
+                            has_ram,
+                            claimed_disk_durable,
+                        )
+                    }
+                };
+            // Verify claimed-landed SSD durability (`landed && !chain_owed`) under a
+            // `ColdKeyHold` before treating the publish as Case B durable or retiring `prev_cp`.
+            // If a disk-only entry already lost its blob or a KV block on SSD, route it to Case A
+            // (preserving `prev_cp`, rolling back `seq_checkpoints`, never trapping it in Case C).
+            let verified_hold = if claimed_disk_durable {
+                self.disk
+                    .as_ref()
+                    .and_then(|d| hold_and_verify_disk_entry_durable(&self.store, d, pending.id))
+            } else {
+                None
+            };
+            let disk_durable = verified_hold.is_some();
+            let stale_disk_only = !has_ram && claimed_disk_durable && !disk_durable;
+            let failed_or_lost = entry_missing_or_empty || stale_disk_only;
+
+            if failed_or_lost {
+                // Case A: failed or lost SSD backing before becoming verified durable.
+                changed = true;
+                if stale_disk_only && !lost_disk_ids.contains(&pending.id) {
+                    lost_disk_ids.push(pending.id);
+                }
+                if pending.count_publication {
+                    self.publication_refusals = self.publication_refusals.saturating_add(1);
+                    self.unreported_direct_failures
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                if self.seq_checkpoints.get(&pending.seq_id) == Some(&pending.id) {
+                    if let Some(prev_cp) = pending.retire_prev_cp
+                        && self.store.get(prev_cp).is_some_and(Entry::checkpoint)
+                    {
+                        self.seq_checkpoints.insert(pending.seq_id, prev_cp);
+                    } else {
+                        self.seq_checkpoints.remove(&pending.seq_id);
+                    }
+                }
+                let other_seqs_for_id: Vec<SeqId> = remaining
+                    .iter()
+                    .chain(pending_queue.iter())
+                    .filter(|p| p.id == pending.id)
+                    .map(|p| p.seq_id)
+                    .collect();
+                let more_pending_with_protect = pending_queue
+                    .iter()
+                    .any(|p| p.id == pending.id && p.protect_prev_cp.is_some());
+                let mut forwarded_hold = pending._prev_hold.take();
+                for other in remaining.iter_mut().chain(pending_queue.iter_mut()) {
+                    if other.seq_id == pending.seq_id {
+                        if other.retire_prev_cp == Some(pending.id) {
+                            other.retire_prev_cp =
+                                pending.retire_prev_cp.filter(|&p| p != other.id);
+                        }
+                        if other.protect_prev_cp == Some(pending.id) {
+                            let forwarded_protect =
+                                pending.protect_prev_cp.filter(|&p| p != other.id);
+                            other.protect_prev_cp = forwarded_protect;
+                            other._prev_hold = match forwarded_protect {
+                                Some(prev_id) => forwarded_hold.take().or_else(|| {
+                                    self.disk
+                                        .as_ref()
+                                        .and_then(|d| hold_disk_entry_keys(&self.store, d, prev_id))
+                                }),
+                                None => None,
+                            };
+                        }
+                    } else if other.retire_prev_cp != Some(pending.id)
+                        && other.protect_prev_cp == Some(pending.id)
+                        && !other_seqs_for_id.contains(&other.seq_id)
+                        && (pending.protect_prev_cp.is_some() || !more_pending_with_protect)
+                    {
+                        let forwarded_protect = pending.protect_prev_cp.filter(|&p| p != other.id);
+                        other.protect_prev_cp = forwarded_protect;
+                        other._prev_hold = match forwarded_protect {
+                            Some(prev_id) => forwarded_hold.take().or_else(|| {
+                                self.disk
+                                    .as_ref()
+                                    .and_then(|d| hold_disk_entry_keys(&self.store, d, prev_id))
+                            }),
+                            None => None,
+                        };
+                    }
+                }
+                drop(forwarded_hold);
+            } else if disk_durable || has_ram {
+                // Case B: verified durably backed on SSD (both state blob AND full KV chain under
+                // `ColdKeyHold`) or upgraded to RAM.
+                changed = true;
+                if let Some(hold) = verified_hold {
+                    verified_holds.push(hold);
+                }
+                if pending.count_publication {
+                    if disk_durable && let Some(disk) = self.disk.as_mut() {
+                        disk.counters.disk_state_publications += 1;
+                    }
+                    if !has_ram {
+                        if pending.is_checkpoint {
+                            self.checkpoints_published += 1;
+                        } else {
+                            self.ordinary_published += 1;
+                        }
+                    }
+                }
+                if let Some(prev_cp) = pending.retire_prev_cp
+                    && prev_cp != pending.id
+                {
+                    if self.seq_checkpoints.get(&pending.seq_id) == Some(&prev_cp) {
+                        self.seq_checkpoints.remove(&pending.seq_id);
+                    }
+                    to_retire.push(prev_cp);
+                }
+                // Release `_prev_hold` before `self.retire_entry(prev_cp)` unlinks `prev_cp`'s blob
+                // (or simply unpin `protect_prev_cp` when `keep_prev_checkpoint: true`).
+                drop(pending._prev_hold.take());
+            } else {
+                // Case C: still `!landed || chain_owed` -> keep waiting and preserve
+                // `protect_prev_cp` / `retire_prev_cp` along with `_prev_hold`.
+                remaining.push(pending);
+            }
+        }
+
+        if let Some(disk) = self.disk.as_mut() {
+            disk.pending_direct_publishes = remaining;
+        }
+
+        for prev_cp in to_retire {
+            let can_retire = !self.is_protected_by_pending_direct_publish(prev_cp)
+                && self
+                    .store
+                    .get(prev_cp)
+                    .is_some_and(|e| e.checkpoint() && !self.store.in_use(e.mark()))
+                && self
+                    .disk
+                    .as_ref()
+                    .is_none_or(|d| d.pending_write_id() != Some(prev_cp));
+            if can_retire {
+                self.retire_entry(prev_cp);
+            }
+        }
+        drop(verified_holds);
+        for lost_id in lost_disk_ids {
+            self.invalidate_stale_disk_only_entry(lost_id);
+        }
+
+        changed
+    }
+
     /// Poll completed SSD writes & LRU evictions from `ColdCacheManager`.
     pub(crate) fn poll_offload(&mut self, coordinator: &Inkling2KVCacheCoordinator) -> bool {
         let (pending_before, chain_before) = self.disk.as_ref().map_or((None, None), |d| {
@@ -4670,6 +6251,7 @@ impl Inkling2StateStore {
             (out, relabel_out)
         };
         let state_failed_id = out.state_failed_id.or(relabel_out.failed_id);
+        let direct_reconciled = self.reconcile_pending_direct_publishes();
         let mut failed_ids = self.reconcile_spill_outcome(
             coordinator,
             pending_before,
@@ -4705,7 +6287,12 @@ impl Inkling2StateStore {
         let demoted = self.demote_requested_ram();
         let any_landed = out.landed || relabel_out.landed;
         let any_resync = out.resync || relabel_out.resync;
-        let progressed = any_landed || any_resync || failed_upgrade.is_some() || retired || demoted;
+        let progressed = any_landed
+            || any_resync
+            || direct_reconciled
+            || failed_upgrade.is_some()
+            || retired
+            || demoted;
         if progressed {
             self.prune_entry_tracking();
             self.sync_marks(coordinator);
@@ -4725,7 +6312,9 @@ impl Inkling2StateStore {
         deadline: Instant,
     ) -> bool {
         if self.disk.as_ref().is_some_and(|d| d.tier.is_closed()) {
-            if self.retire_unwritable_incomplete_disk_copies() {
+            let retired = self.retire_unwritable_incomplete_disk_copies();
+            let direct_reconciled = self.reconcile_pending_direct_publishes();
+            if retired || direct_reconciled {
                 self.prune_entry_tracking();
                 self.sync_marks(coordinator);
                 return true;
@@ -4742,9 +6331,11 @@ impl Inkling2StateStore {
             };
             let kv = KvPoolHandle::from_adapter(coordinator.full_adapter());
             let out = disk.engine.chain_step(&mut self.store, &kv, deadline);
+            disk.counters.invalidations += out.invalidations;
             disk.counters.offload_failures += out.offload_failures;
             out
         };
+        let direct_reconciled = self.reconcile_pending_direct_publishes();
         let failed_ids = if out.step.failed {
             self.reconcile_spill_outcome(
                 coordinator,
@@ -4763,7 +6354,7 @@ impl Inkling2StateStore {
             self.reconcile_completed_disk_repairs();
             demoted = self.demote_requested_ram();
         }
-        if out.step.failed || out.step.landed_all || retired || demoted {
+        if out.step.failed || out.step.landed_all || direct_reconciled || retired || demoted {
             self.prune_entry_tracking();
             self.sync_marks(coordinator);
         }
@@ -4771,7 +6362,12 @@ impl Inkling2StateStore {
             self.trim_ram_to_cap_inner(coordinator, None, &failed_ids);
         }
         self.sync_host_budget();
-        out.step.enqueued > 0 || out.step.landed_all || out.step.failed || retired || demoted
+        out.step.enqueued > 0
+            || out.step.landed_all
+            || out.step.failed
+            || direct_reconciled
+            || retired
+            || demoted
     }
 
     /// Drive queued SSD upgrades/repairs (`PendingDiskUpgrade::InPlace` and `Repair`) whose
@@ -4903,10 +6499,12 @@ impl Inkling2StateStore {
             let out = disk.engine.tick(&mut self.store, kv_ref, tick);
             let relabel_out = disk.poll_relabel(&mut self.store);
             disk.counters.offloads += out.state_landed_ok + relabel_out.landed_ok;
+            disk.counters.invalidations += out.invalidations;
             disk.counters.offload_failures += out.offload_failures + relabel_out.failures;
             (out, relabel_out)
         };
         let state_failed_id = out.state_failed_id.or(relabel_out.failed_id);
+        let direct_reconciled = self.reconcile_pending_direct_publishes();
         let mut failed_ids = self.reconcile_spill_outcome(
             coordinator,
             pending_before,
@@ -4943,9 +6541,13 @@ impl Inkling2StateStore {
         let any_progressed = out.progressed || relabel_out.landed;
         let any_resync = out.resync || relabel_out.resync;
         let state_landed_ok = out.state_landed_ok + relabel_out.landed_ok;
-        let mut progressed =
-            any_progressed || any_resync || failed_upgrade.is_some() || retired || demoted;
-        if any_resync || failed_upgrade.is_some() || retired || demoted {
+        let mut progressed = any_progressed
+            || any_resync
+            || direct_reconciled
+            || failed_upgrade.is_some()
+            || retired
+            || demoted;
+        if any_resync || direct_reconciled || failed_upgrade.is_some() || retired || demoted {
             self.prune_entry_tracking();
             self.sync_marks(coordinator);
             self.sync_host_budget();
@@ -5209,10 +6811,16 @@ impl Inkling2StateStore {
             all_flushed &= disk.tier.close(deadline);
         }
         let _ = self.poll_offload(coordinator);
-        if !persistent && let Some(disk) = self.disk.as_mut() {
-            disk.engine.strip_disk_copies(&mut self.store);
-            disk.preserve_entry_on_state_failure = None;
-            disk.pending_relabel = None;
+        if !persistent {
+            if let Some(disk) = self.disk.as_mut() {
+                disk.engine.strip_disk_copies(&mut self.store);
+                disk.preserve_entry_on_state_failure = None;
+                disk.pending_relabel = None;
+            }
+            let _ = self.reconcile_pending_direct_publishes();
+            if let Some(disk) = self.disk.as_mut() {
+                disk.pending_direct_publishes.clear();
+            }
             self.pending_disk_upgrades.clear();
             self.in_flight_disk_upgrade = None;
             self.recent_failed_upgrades.clear();
@@ -5221,6 +6829,13 @@ impl Inkling2StateStore {
             self.demote_ram_on_durable.clear();
             self.prune_entry_tracking();
             self.sync_marks(coordinator);
+        } else {
+            let _ = self.reconcile_pending_direct_publishes();
+            if let Some(disk) = self.disk.as_mut()
+                && disk.engine.pending.is_none()
+            {
+                disk.pending_direct_publishes.clear();
+            }
         }
         self.sync_host_budget();
         let cleanups_ok = self
@@ -5232,10 +6847,27 @@ impl Inkling2StateStore {
 
     /// Load an entry's [`Inkling2StateAnchor`] — either from RAM (instant clone) or by reading
     /// its 1 content-keyed state blob from SSD into the single reusable host staging buffer.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn load_anchor(
         &mut self,
         coordinator: &Inkling2KVCacheCoordinator,
         id: EntryId,
+    ) -> Option<(Inkling2StateAnchor, bool)> {
+        self.load_anchor_with_guard(coordinator, id, || false)
+    }
+
+    /// Like [`Self::load_anchor`], but checks `should_abort_ssd_decode` on the SSD decode path:
+    /// 1. RAM fast-path returns immediately with zero decode allocation.
+    /// 2. Before waiting on the reusable staging buffer.
+    /// 3. Inside the staging wait loop right after `poll_offload`.
+    /// 4. Inside `read_into_staging` immediately before `decode_from` allocates host RAM (~85 MiB),
+    ///    so even if Governor pressure escalates to `Critical` during staging wait or SSD I/O,
+    ///    zero decode allocation occurs and the staging buffer is cleanly returned.
+    pub(crate) fn load_anchor_with_guard(
+        &mut self,
+        coordinator: &Inkling2KVCacheCoordinator,
+        id: EntryId,
+        should_abort_ssd_decode: impl Fn() -> bool,
     ) -> Option<(Inkling2StateAnchor, bool)> {
         if let Some(ram) = self.store.get(id).and_then(Entry::ram).cloned() {
             self.demote_ram_on_durable.remove(&id);
@@ -5244,6 +6876,9 @@ impl Inkling2StateStore {
                 disk.engine.touch_entry(&self.store, id);
             }
             return Some((ram, false));
+        }
+        if should_abort_ssd_decode() {
+            return None;
         }
         // Register a `ReadWait` guard before polling/waiting so any `poll_offload` ->
         // `trim_ram_to_cap` or background spill yields the reusable staging buffer to this
@@ -5264,6 +6899,9 @@ impl Inkling2StateStore {
                 return None;
             }
             self.poll_offload(coordinator);
+            if should_abort_ssd_decode() {
+                return None;
+            }
         }
         let has_dw_span = self
             .resolve_geometry()
@@ -5274,6 +6912,9 @@ impl Inkling2StateStore {
                 &self.store,
                 id,
                 |codec, _spans, entry, _copy, staging| {
+                    if should_abort_ssd_decode() {
+                        return None;
+                    }
                     let depth = u32::try_from(entry.depth()).ok()?;
                     codec.geometry.decode_from(depth, staging).ok()
                 },
@@ -5355,12 +6996,14 @@ pub(crate) enum ReclaimOutcome {
     Spilled,
     Pending,
     Erased,
+    Protected,
 }
 
 /// Async SSD restore ticket for `HybridSchedulerBackend::RestoreTicket` (`TurnStatus::WaitingForSsd`).
 pub(crate) struct Inkling2Restore {
     pub(crate) phase: Inkling2RestorePhase,
     pub(crate) cache_salt: u64,
+    pub(crate) is_preemption_replay: bool,
     #[allow(dead_code)]
     pub(crate) retried: bool,
     pub(crate) parked_at: Instant,
@@ -5371,19 +7014,32 @@ pub(crate) struct Inkling2Restore {
 pub(crate) enum Inkling2RestorePhase {
     Reading(ChainPrefetch),
     Landed(ChainPrefetch),
+    /// Global KV chain is hot, but the anchor is disk-only while the single StateDisk staging
+    /// buffer is held by an in-flight SSD write. Stays parked in `WaitingForSsd` with a
+    /// `ReadWait` guard so unrelated active lanes never block inside `load_anchor`.
+    WaitingForStaging,
+    /// Staging buffer became free (or disk wait is no longer needed); ready for
+    /// `land_parked_restore_impl` to install the anchor or fall back cleanly.
+    StagingReady,
     Lost,
     Cold,
 }
 
 impl Inkling2Restore {
     pub(crate) fn lands(&self) -> bool {
-        !matches!(self.phase, Inkling2RestorePhase::Reading(_))
+        !matches!(
+            self.phase,
+            Inkling2RestorePhase::Reading(_) | Inkling2RestorePhase::WaitingForStaging
+        )
     }
 
     pub(crate) fn held_blocks(&self) -> u32 {
         match &self.phase {
             Inkling2RestorePhase::Reading(p) | Inkling2RestorePhase::Landed(p) => p.held_blocks(),
-            Inkling2RestorePhase::Lost | Inkling2RestorePhase::Cold => 0,
+            Inkling2RestorePhase::WaitingForStaging
+            | Inkling2RestorePhase::StagingReady
+            | Inkling2RestorePhase::Lost
+            | Inkling2RestorePhase::Cold => 0,
         }
     }
 
@@ -5391,10 +7047,28 @@ impl Inkling2Restore {
         Self {
             phase: Inkling2RestorePhase::Reading(prefetch),
             cache_salt,
+            is_preemption_replay: false,
             retried: false,
             parked_at: Instant::now(),
             read_wait: None,
             read_wait_since: None,
+        }
+    }
+
+    pub(crate) fn waiting_for_staging(
+        cache_salt: u64,
+        read_wait: Option<ReadWait>,
+        read_wait_since: f64,
+        is_preemption_replay: bool,
+    ) -> Self {
+        Self {
+            phase: Inkling2RestorePhase::WaitingForStaging,
+            cache_salt,
+            is_preemption_replay,
+            retried: false,
+            parked_at: Instant::now(),
+            read_wait,
+            read_wait_since: Some(read_wait_since),
         }
     }
 }
@@ -6798,6 +8472,7 @@ mod tests {
                         keep_prev_checkpoint: false,
                         enqueue_write_behind: false,
                         is_head: false,
+                        allow_staging_wait: false,
                         now: 0.0,
                     },
                 )
@@ -10760,6 +12435,9 @@ mod tests {
         let id = s.capture_ord(&fx.conv, 1, &toks, 64, 942, Some(&dw));
         assert!(!s.store.entries_missing_draft_window.contains(&id) && s.flush(10));
         s.store.drop_all_ram_keeping_disk();
+        s.coord
+            .evict_all_hot_blocks_without_suppress()
+            .expect("evict hot blocks");
         let copy_key = s.disk_copy(id).key;
         let kv_keys = s.disk().engine.kv_chain_keys(s.entry(id));
         s.manager().remove(&kv_keys[0]);
@@ -11192,6 +12870,7 @@ mod tests {
                     keep_prev_checkpoint: false,
                     enqueue_write_behind: false,
                     is_head: false,
+                    allow_staging_wait: false,
                     now: 0.0,
                 },
             )
@@ -11210,6 +12889,7 @@ mod tests {
                     keep_prev_checkpoint: true,
                     enqueue_write_behind: true,
                     is_head: false,
+                    allow_staging_wait: false,
                     now: 0.0,
                 },
             )
@@ -11257,6 +12937,7 @@ mod tests {
                     keep_prev_checkpoint: false,
                     enqueue_write_behind: false,
                     is_head: false,
+                    allow_staging_wait: false,
                     now: 0.0,
                 },
             )
@@ -11275,6 +12956,7 @@ mod tests {
                     keep_prev_checkpoint: false,
                     enqueue_write_behind: false,
                     is_head: false,
+                    allow_staging_wait: false,
                     now: 0.0,
                 },
             )
@@ -11328,6 +13010,7 @@ mod tests {
                     keep_prev_checkpoint: true,
                     enqueue_write_behind: false,
                     is_head: false,
+                    allow_staging_wait: false,
                     now: 0.0,
                 },
             )
@@ -11347,6 +13030,7 @@ mod tests {
                     keep_prev_checkpoint: true,
                     enqueue_write_behind: false,
                     is_head: false,
+                    allow_staging_wait: false,
                     now: 0.0,
                 },
             )
@@ -11366,6 +13050,7 @@ mod tests {
                     keep_prev_checkpoint: true,
                     enqueue_write_behind: true,
                     is_head: false,
+                    allow_staging_wait: false,
                     now: 0.0,
                 },
             )
@@ -11385,6 +13070,7 @@ mod tests {
                     keep_prev_checkpoint: true,
                     enqueue_write_behind: true,
                     is_head: false,
+                    allow_staging_wait: false,
                     now: 0.0,
                 },
             )
@@ -11501,6 +13187,7 @@ mod tests {
                     keep_prev_checkpoint: false,
                     enqueue_write_behind: false,
                     is_head: false,
+                    allow_staging_wait: false,
                     now: 0.0,
                 },
             )
@@ -11520,6 +13207,7 @@ mod tests {
                     keep_prev_checkpoint: true,
                     enqueue_write_behind: false,
                     is_head: false,
+                    allow_staging_wait: false,
                     now: 0.0,
                 },
             )
@@ -11584,6 +13272,7 @@ mod tests {
                     keep_prev_checkpoint: true,
                     enqueue_write_behind: true,
                     is_head: true,
+                    allow_staging_wait: false,
                     now: 0.0,
                 },
             )
@@ -11603,6 +13292,7 @@ mod tests {
                     keep_prev_checkpoint: true,
                     enqueue_write_behind: false,
                     is_head: false,
+                    allow_staging_wait: false,
                     now: 0.0,
                 },
             )
@@ -11632,6 +13322,7 @@ mod tests {
                     keep_prev_checkpoint: true,
                     enqueue_write_behind: false,
                     is_head: false,
+                    allow_staging_wait: false,
                     now: 0.0,
                 },
             )
@@ -11695,6 +13386,7 @@ mod tests {
                     keep_prev_checkpoint: true,
                     enqueue_write_behind: true,
                     is_head: false,
+                    allow_staging_wait: false,
                     now: 0.0,
                 },
             )
@@ -11724,6 +13416,7 @@ mod tests {
                     keep_prev_checkpoint: true,
                     enqueue_write_behind: true,
                     is_head: true,
+                    allow_staging_wait: false,
                     now: 0.0,
                 },
             )
@@ -11753,6 +13446,7 @@ mod tests {
                         keep_prev_checkpoint: true,
                         enqueue_write_behind: true,
                         is_head: false,
+                        allow_staging_wait: false,
                         now: 0.0,
                     },
                 )
@@ -11941,6 +13635,7 @@ mod tests {
                     keep_prev_checkpoint: true,
                     enqueue_write_behind: true,
                     is_head: true,
+                    allow_staging_wait: false,
                     now: 0.0,
                 },
             )
@@ -11974,6 +13669,7 @@ mod tests {
                     keep_prev_checkpoint: true,
                     enqueue_write_behind: true,
                     is_head: false,
+                    allow_staging_wait: false,
                     now: 0.0,
                 },
             )
@@ -12198,6 +13894,7 @@ mod tests {
                         keep_prev_checkpoint: true,
                         enqueue_write_behind: false,
                         is_head: false,
+                        allow_staging_wait: false,
                         now: 0.0,
                     },
                 )
@@ -12365,6 +14062,7 @@ mod tests {
                         keep_prev_checkpoint: true,
                         enqueue_write_behind: true,
                         is_head: false,
+                        allow_staging_wait: false,
                         now: 0.0,
                     },
                 )
@@ -14035,5 +15733,6195 @@ mod tests {
         );
 
         let _ = s.close();
+    }
+
+    /// Mutable Governor I/O fixture for deterministic testing of `Pressure::Normal` / `Warning` /
+    /// `Critical`, constrained host headroom, and MLX free-pool (`cache`) recovery.
+    struct SwitchableGovernorIo {
+        coord: Arc<crate::cache_limit::CacheLimitCoordinator>,
+        active: u64,
+        cache: std::sync::atomic::AtomicU64,
+        pressure: std::sync::atomic::AtomicU8,
+        spare: std::sync::atomic::AtomicU64,
+    }
+
+    impl SwitchableGovernorIo {
+        const PHYS: u64 = 32 << 30;
+        const PRESSURE_NORMAL: u8 = 0;
+        const PRESSURE_WARNING: u8 = 1;
+        const PRESSURE_CRITICAL: u8 = 2;
+
+        fn new(
+            coord: Arc<crate::cache_limit::CacheLimitCoordinator>,
+            active: u64,
+            cache: u64,
+            pressure: Pressure,
+            constrained: bool,
+        ) -> Arc<Self> {
+            use crate::engine::governor::host::{HOST_MARGIN_BYTES, spare_reserve_bytes};
+            let reserve = spare_reserve_bytes(Self::PHYS);
+            let spare = if constrained {
+                reserve.saturating_add(HOST_MARGIN_BYTES / 2)
+            } else {
+                reserve.saturating_add(16 << 30)
+            };
+            let p = match pressure {
+                Pressure::Normal => Self::PRESSURE_NORMAL,
+                Pressure::Warning => Self::PRESSURE_WARNING,
+                Pressure::Critical => Self::PRESSURE_CRITICAL,
+            };
+            Arc::new(Self {
+                coord,
+                active,
+                cache: std::sync::atomic::AtomicU64::new(cache),
+                pressure: std::sync::atomic::AtomicU8::new(p),
+                spare: std::sync::atomic::AtomicU64::new(spare),
+            })
+        }
+
+        fn set_pressure(&self, pressure: Pressure) {
+            let p = match pressure {
+                Pressure::Normal => Self::PRESSURE_NORMAL,
+                Pressure::Warning => Self::PRESSURE_WARNING,
+                Pressure::Critical => Self::PRESSURE_CRITICAL,
+            };
+            self.pressure.store(p, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        fn set_constrained(&self, constrained: bool) {
+            use crate::engine::governor::host::{HOST_MARGIN_BYTES, spare_reserve_bytes};
+            let reserve = spare_reserve_bytes(Self::PHYS);
+            let spare = if constrained {
+                reserve.saturating_add(HOST_MARGIN_BYTES / 2)
+            } else {
+                reserve.saturating_add(16 << 30)
+            };
+            self.spare.store(spare, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    impl crate::engine::governor::governor::GovernorIo for SwitchableGovernorIo {
+        fn stats(&self) -> crate::engine::governor::governor::MemoryStats {
+            crate::engine::governor::governor::MemoryStats {
+                active: self.active,
+                pools: self.coord.registered_pool_bytes(),
+                cache: self.cache.load(std::sync::atomic::Ordering::SeqCst),
+            }
+        }
+
+        fn host(&self) -> crate::engine::governor::governor::HostSample {
+            let pressure = match self.pressure.load(std::sync::atomic::Ordering::SeqCst) {
+                Self::PRESSURE_WARNING => Pressure::Warning,
+                Self::PRESSURE_CRITICAL => Pressure::Critical,
+                _ => Pressure::Normal,
+            };
+            let spare = self.spare.load(std::sync::atomic::Ordering::SeqCst);
+            let available = spare.max(
+                crate::engine::governor::host::available_reserve_bytes(Self::PHYS) + (1 << 30),
+            );
+            crate::engine::governor::governor::HostSample {
+                memory: Some(crate::engine::governor::host::HostMemory { available, spare }),
+                pressure: Some(pressure),
+            }
+        }
+
+        fn now(&self) -> f64 {
+            0.0
+        }
+
+        fn sleep(&self, _: f64) {}
+
+        fn clear_cache(&self) {
+            self.cache.store(0, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        fn set_memory_limit(&self, b: u64) -> u64 {
+            b
+        }
+
+        fn physical_memory(&self) -> u64 {
+            Self::PHYS
+        }
+    }
+
+    /// Bug #1 regression: under `Pressure::Warning` (and under `Pressure::Normal` with constrained
+    /// host headroom), `capture_boundary_inner` writes directly to SSD via the preallocated
+    /// `staging` buffer with zero multi-MiB host RAM allocation, does NOT increment
+    /// `publications_refused`, increments `disk_state_publications`, is immediately restorable via
+    /// `is_restorable` even while the write is in flight / `chain_owed == true` with a hot Global
+    /// KV chain, and `load_anchor` decodes bit-exact SWA + ShortConv + DraftWindow.
+    #[test]
+    fn capture_boundary_under_warning_and_constrained_writes_direct_to_ssd_bit_exact() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
+            return;
+        }
+        use crate::cache_limit::CacheLimitCoordinator;
+        use crate::engine::governor::governor::{Governor, ModelRegistration};
+
+        const ACTIVE: u64 = 16 << 20;
+        let fx = StateDiskTestFixture::new("bug1-warning-ssd", b"bug1-warning-ssd-v1", Some(10.0));
+        let mut s = fx.open(64u64 << 20, None);
+        let hc = Arc::new(CacheLimitCoordinator::new_for_test());
+        s.store.attach_host_budget_to(Arc::clone(&hc));
+
+        let toks_warn: Vec<u32> = (1000u32..1064u32).collect();
+        let query_warn: Vec<u32> = (1000u32..1065u32).collect();
+        s.coord.reset_scheduled_request(1).unwrap();
+        s.coord.record_tokens_all(1, &toks_warn).unwrap();
+        let dev_warn =
+            BoundaryDraftWindow::Device(make_draft_window(fx.cfg.hidden_size as u32, 16, 64));
+
+        // Expected bit-exact payloads from the live GPU pools + conv + draft window.
+        s.coord.eval_pending_pool_writes_all().unwrap();
+        eval_conv_state_arrays(&fx.conv).unwrap();
+        let expected_swa = s.coord.read_sliding_raw_blocks_flat_for(1, 64).unwrap();
+        let expected_conv = pack_short_conv_state(&s.geom, &fx.conv).unwrap();
+        let expected_dw = match &dev_warn {
+            BoundaryDraftWindow::Device(w) => PackedDraftWindow::from_window(w).unwrap(),
+            BoundaryDraftWindow::Packed(p) => p.clone(),
+        };
+
+        let io = SwitchableGovernorIo::new(Arc::clone(&hc), ACTIVE, 0, Pressure::Normal, false);
+        let gov = Governor::new(
+            Arc::clone(&io) as Arc<dyn crate::engine::governor::governor::GovernorIo>
+        );
+        let _reg = gov
+            .register_model(ModelRegistration {
+                model_id: 201,
+                hard_budget: 512 << 20,
+                untracked: 0,
+                page_bytes: 1 << 20,
+            })
+            .unwrap();
+
+        // 1. Flip to `Pressure::Warning`: RAM `Optional` claim is refused with `HostPressure`,
+        //    so Tier 2 writes directly to SSD via `staging` with 0 extra anchor RAM.
+        io.set_pressure(Pressure::Warning);
+        let pools_before = hc.registered_pool_bytes();
+        let expected_lineage = crate::disk_tier::store::lineage_bytes(64, 2);
+        let id_warn = s
+            .store
+            .capture_boundary_with_window(
+                &mut s.coord,
+                &fx.conv,
+                1,
+                &toks_warn,
+                64,
+                701,
+                StateClass::Ordinary,
+                Some(&dev_warn),
+                Some((&gov, 201)),
+            )
+            .expect("warning capture must not error")
+            .expect("warning capture must publish directly to SSD");
+        assert_eq!(gov.publications_refused(201), 0);
+        assert_eq!(s.store.disk_counters().publication_refusals, 0);
+        assert_eq!(s.store.ram_len(), 0, "no multi-MiB RAM anchor allocated");
+        assert!(s.entry(id_warn).ram().is_none());
+        assert!(s.entry(id_warn).disk().is_some());
+        assert_eq!(
+            hc.registered_pool_bytes(),
+            pools_before + expected_lineage,
+            "host pool charge increases only by tiny lineage metadata, never ~87 MiB anchor RAM"
+        );
+
+        // Immediately restorable even while write is in flight / `chain_owed == true` with hot KV!
+        assert!(
+            s.store.is_restorable(&s.coord, id_warn),
+            "disk-only in-flight / chain_owed entry with hot Global KV must be immediately restorable"
+        );
+        let hit = s
+            .store
+            .lookup_deepest_restorable(&s.coord, &query_warn, 701)
+            .expect("Turn 2 must immediately find direct-to-SSD hit");
+        assert_eq!((hit.id, hit.depth), (id_warn, 64));
+
+        // `load_anchor` awaits landing (polling offload) and decodes bit-exact SWA + ShortConv + DraftWindow!
+        let (decoded, from_ssd) = s
+            .store
+            .load_anchor(&s.coord, id_warn)
+            .expect("load_anchor must await in-flight write and decode cleanly");
+        assert!(from_ssd);
+        assert!(
+            s.entry(id_warn)
+                .disk()
+                .is_some_and(|c| c.landed && c.chain_owed),
+            "after blob landing alone, Global KV chain is still owed"
+        );
+        assert_eq!(
+            s.store.disk_counters().disk_state_publications,
+            0,
+            "disk_state_publications must stay 0 while Global KV chain is still owed"
+        );
+        // Drive `tick(Tick::Full)` until the owed Global KV chain completes (`!chain_owed`).
+        let dl_warn = test_deadline(10);
+        while s.entry(id_warn).disk().is_some_and(|c| c.chain_owed) {
+            assert!(
+                Instant::now() < dl_warn,
+                "timed out draining id_warn KV chain"
+            );
+            let _ = s.store.tick(&s.coord, Tick::Full { command_pages: 0 });
+            if s.entry(id_warn).disk().is_some_and(|c| c.chain_owed) {
+                let _ = s.disk().await_landing(dl_warn);
+            }
+        }
+        assert_eq!(
+            s.store.disk_counters().disk_state_publications,
+            1,
+            "disk_state_publications must increment once both state blob AND KV chain are durable"
+        );
+        assert_eq!(&*decoded.swa_data, expected_swa.as_slice());
+        assert_eq!(&*decoded.conv_data, &*expected_conv);
+        let decoded_dw = decoded
+            .draft_window
+            .as_ref()
+            .expect("draft window must decode from direct-to-SSD blob");
+        assert_eq!(decoded_dw.width, expected_dw.width);
+        assert_eq!(decoded_dw.slots, expected_dw.slots);
+        assert_eq!(decoded_dw.begin, expected_dw.begin);
+        assert_eq!(decoded_dw.end, expected_dw.end);
+        assert_eq!(&*decoded_dw.bytes, &*expected_dw.bytes);
+
+        // 2. Also verify `Pressure::Normal` + constrained host headroom triggers direct-to-SSD.
+        io.set_pressure(Pressure::Normal);
+        io.set_constrained(true);
+        let toks_cons: Vec<u32> = (2000u32..2064u32).collect();
+        let query_cons: Vec<u32> = (2000u32..2065u32).collect();
+        s.coord.reset_scheduled_request(2).unwrap();
+        s.coord.record_tokens_all(2, &toks_cons).unwrap();
+        let id_cons = s
+            .store
+            .capture_boundary_with_window(
+                &mut s.coord,
+                &fx.conv,
+                2,
+                &toks_cons,
+                64,
+                702,
+                StateClass::Ordinary,
+                None,
+                Some((&gov, 201)),
+            )
+            .expect("constrained capture")
+            .expect("constrained capture must publish directly to SSD");
+        assert_eq!(gov.publications_refused(201), 0);
+        assert!(s.entry(id_cons).ram().is_none());
+        assert!(s.store.is_restorable(&s.coord, id_cons));
+        assert_eq!(
+            s.store
+                .lookup_deepest_restorable(&s.coord, &query_cons, 702)
+                .map(|h| h.id),
+            Some(id_cons)
+        );
+
+        // 3. Flush KV chains + pending state write to SSD, verify `disk_state_publications == 2`,
+        //    then verify partial hot (block 0 hot, block 1 cold on SSD) is also restorable.
+        assert!(s.flush(10));
+        assert_eq!(s.store.disk_counters().disk_state_publications, 2);
+        let kv_keys_warn = s.disk().engine.kv_chain_keys(s.entry(id_warn));
+        // Evict block 0 from SSD while keeping block 0 hot in GPU RAM and block 1 on SSD:
+        s.manager().remove(&kv_keys_warn[0]);
+        assert!(
+            !s.disk().entry_disk_restorable(s.entry(id_warn)),
+            "block 0 removed from SSD so disk-only chain is incomplete"
+        );
+        assert!(
+            s.store.is_restorable(&s.coord, id_warn),
+            "leading hot block 0 + SSD block 1 must remain restorable"
+        );
+
+        assert!(s.close());
+    }
+
+    /// Bug #1 Tier 3 regression: under `Pressure::Critical` (even with SSD tier open) OR under
+    /// `Pressure::Warning` with SSD tier off/closed, `capture_boundary_inner` does NOT allocate
+    /// RAM, increments `publications_refused`, and returns `Ok(None)`.
+    #[test]
+    fn capture_boundary_under_critical_or_ssd_off_refuses_without_ram_alloc() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
+            return;
+        }
+        use crate::cache_limit::CacheLimitCoordinator;
+        use crate::engine::governor::governor::{Governor, ModelRegistration};
+
+        const ACTIVE: u64 = 16 << 20;
+        let fx = StateDiskTestFixture::new("bug1-critical-refuse", b"bug1-critical-v1", Some(10.0));
+        let mut s = fx.open(64u64 << 20, None);
+        let hc = Arc::new(CacheLimitCoordinator::new_for_test());
+        s.store.attach_host_budget_to(Arc::clone(&hc));
+
+        let toks: Vec<u32> = (3000u32..3064u32).collect();
+        s.coord.reset_scheduled_request(1).unwrap();
+        s.coord.record_tokens_all(1, &toks).unwrap();
+
+        let io = SwitchableGovernorIo::new(Arc::clone(&hc), ACTIVE, 0, Pressure::Normal, false);
+        let gov = Governor::new(
+            Arc::clone(&io) as Arc<dyn crate::engine::governor::governor::GovernorIo>
+        );
+        let _reg = gov
+            .register_model(ModelRegistration {
+                model_id: 202,
+                hard_budget: 512 << 20,
+                untracked: 0,
+                page_bytes: 1 << 20,
+            })
+            .unwrap();
+
+        // 1. `Pressure::Critical` with SSD tier open: must refuse cleanly without allocating RAM or writing SSD.
+        io.set_pressure(Pressure::Critical);
+        let res = s
+            .store
+            .capture_boundary_with_window(
+                &mut s.coord,
+                &fx.conv,
+                1,
+                &toks,
+                64,
+                711,
+                StateClass::Ordinary,
+                None,
+                Some((&gov, 202)),
+            )
+            .expect("critical capture must return Ok(None)");
+        assert!(res.is_none());
+        assert_eq!(gov.publications_refused(202), 1);
+        assert_eq!(s.store.disk_counters().publication_refusals, 1);
+        assert_eq!(s.store.disk_counters().disk_state_publications, 0);
+        assert_eq!(s.store.store.entries().count(), 0);
+        assert_eq!(hc.registered_pool_bytes(), 0);
+
+        // 2. `Pressure::Warning` with SSD tier closed: must refuse cleanly without allocating RAM.
+        assert!(s.close());
+        io.set_pressure(Pressure::Warning);
+        let res_closed = s
+            .store
+            .capture_boundary_with_window(
+                &mut s.coord,
+                &fx.conv,
+                1,
+                &toks,
+                64,
+                712,
+                StateClass::Ordinary,
+                None,
+                Some((&gov, 202)),
+            )
+            .expect("closed-disk warning capture");
+        assert!(res_closed.is_none());
+        assert_eq!(gov.publications_refused(202), 2);
+        assert_eq!(s.store.disk_counters().publication_refusals, 2);
+        assert_eq!(hc.registered_pool_bytes(), 0);
+
+        // 3. `Pressure::Warning` with SSD tier completely off (`disk == None`): refuses cleanly.
+        s.store.disk = None;
+        let res_off = s
+            .store
+            .capture_boundary_with_window(
+                &mut s.coord,
+                &fx.conv,
+                1,
+                &toks,
+                64,
+                713,
+                StateClass::Ordinary,
+                None,
+                Some((&gov, 202)),
+            )
+            .expect("disk-off warning capture");
+        assert!(res_off.is_none());
+        assert_eq!(gov.publications_refused(202), 3);
+        assert_eq!(s.store.disk_counters().publication_refusals, 3);
+        assert_eq!(hc.registered_pool_bytes(), 0);
+    }
+
+    /// Bug #1 + Codex Round 6 Finding 3 + Codex Round 8 Finding 3 regression: under
+    /// `Failure::EngineBudget` (`Pressure::Normal`), `capture_boundary_inner` Tier 1 recovery is
+    /// strictly lossless:
+    /// 1. Clears MLX free pool (`stats.cache > 0`) to fit without evicting any store entry.
+    /// 2. Drops RAM losslessly on durably-landed SSD entries (`Ordinary` / `Checkpoint`) to fit a
+    ///    new RAM capture while keeping those exact entries restorable from SSD.
+    /// 3. NEVER erases a RAM-only shallower ancestor (e.g. depth 32) even when a deeper durable
+    ///    descendant (e.g. depth 64) exists, because prefix lookup requires `depth < prompt.len()`
+    ///    so shorter prompts (33 tokens) and divergent branches still depend on the 32-token anchor.
+    /// 4. NEVER destructively pre-retires an unbacked `prev_cp` before retry succeeds:
+    ///    - With no SSD tier (`disk = None`), tight `EngineBudget` refuses cleanly and preserves
+    ///      `prev_cp` intact even when `keep_prev_checkpoint == false`.
+    ///    - With SSD attached, tight `EngineBudget` falls through to Tier 2 direct-to-SSD,
+    ///      keeping `prev_cp` intact until the replacement is durable on SSD.
+    #[test]
+    fn capture_boundary_engine_budget_recovers_losslessly_and_preserves_unbacked_prev_cp() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
+            return;
+        }
+        use crate::cache_limit::CacheLimitCoordinator;
+        use crate::engine::governor::governor::{Governor, ModelRegistration};
+
+        const ACTIVE: u64 = 16 << 20;
+        let fx = StateDiskTestFixture::new("bug1-budget-tier1", b"bug1-budget-t1-v1", Some(0.0));
+        let mut s = fx.open(64u64 << 20, None);
+        let hc = Arc::new(CacheLimitCoordinator::new_for_test());
+        s.store.attach_host_budget_to(Arc::clone(&hc));
+
+        let toks_a: Vec<u32> = (4000u32..4064u32).collect();
+        let toks_b: Vec<u32> = (5000u32..5064u32).collect();
+        let toks_c: Vec<u32> = (5500u32..5564u32).collect();
+        let query_a: Vec<u32> = (4000u32..4065u32).collect();
+        let query_b: Vec<u32> = (5000u32..5065u32).collect();
+        let query_c: Vec<u32> = (5500u32..5565u32).collect();
+        s.coord.reset_scheduled_request(1).unwrap();
+        s.coord.record_tokens_all(1, &toks_a).unwrap();
+        s.coord.reset_scheduled_request(2).unwrap();
+        s.coord.record_tokens_all(2, &toks_b).unwrap();
+        s.coord.reset_scheduled_request(3).unwrap();
+        s.coord.record_tokens_all(3, &toks_c).unwrap();
+
+        let peak_32 = (s.geom.live_swa_bytes(32).unwrap() as u64)
+            + s.geom.conv_span_bytes
+            + crate::disk_tier::store::lineage_bytes(32, 1);
+        let peak_64 = (s.geom.live_swa_bytes(64).unwrap() as u64)
+            + s.geom.conv_span_bytes
+            + crate::disk_tier::store::lineage_bytes(64, 2);
+
+        // Subtest 1: MLX free pool (`cache > 0`) cleared by Tier 1a so RAM capture succeeds.
+        let io_cache =
+            SwitchableGovernorIo::new(Arc::clone(&hc), ACTIVE, 4 << 20, Pressure::Normal, false);
+        let gov_cache = Governor::new(
+            Arc::clone(&io_cache) as Arc<dyn crate::engine::governor::governor::GovernorIo>
+        );
+        // Budget allows `ACTIVE + 4 MiB` at registration and `ACTIVE + peak_64` once cache clears.
+        let budget_cache = (ACTIVE + (4 << 20)).max(ACTIVE + peak_64);
+        let _reg_cache = gov_cache
+            .register_model(ModelRegistration {
+                model_id: 211,
+                hard_budget: budget_cache,
+                untracked: 0,
+                page_bytes: 1 << 20,
+            })
+            .unwrap();
+        // Ensure initial room (with 4 MiB cached) is strictly `< peak_64`.
+        assert!(budget_cache - (ACTIVE + (4 << 20)) < peak_64);
+        let id_a = s
+            .store
+            .capture_boundary_with_window(
+                &mut s.coord,
+                &fx.conv,
+                1,
+                &toks_a,
+                64,
+                721,
+                StateClass::Ordinary,
+                None,
+                Some((&gov_cache, 211)),
+            )
+            .expect("free-pool recovery")
+            .expect("id_a");
+        assert_eq!(gov_cache.publications_refused(211), 0);
+        assert_eq!(
+            io_cache.cache.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "Tier 1a must have cleared MLX free pool"
+        );
+        assert!(s.entry(id_a).ram().is_some());
+
+        // Subtest 2: Flush `id_a` durably to SSD (keeping RAM warm), then capture `id_b` under a
+        // budget that fits ONLY after Tier 1b Priority 1 losslessly drops `id_a`'s RAM copy!
+        assert!(s.flush(10));
+        assert!(s.entry(id_a).ram().is_some());
+        assert!(s.disk().entry_disk_restorable(s.entry(id_a)));
+        let lineage_a = crate::disk_tier::store::lineage_bytes(64, 2);
+        let pools_with_a = hc.registered_pool_bytes();
+        let io_drop =
+            SwitchableGovernorIo::new(Arc::clone(&hc), ACTIVE, 0, Pressure::Normal, false);
+        let gov_drop = Governor::new(
+            Arc::clone(&io_drop) as Arc<dyn crate::engine::governor::governor::GovernorIo>
+        );
+        let budget_drop = (ACTIVE + pools_with_a).max(ACTIVE + lineage_a + peak_64);
+        let _reg_drop = gov_drop
+            .register_model(ModelRegistration {
+                model_id: 212,
+                hard_budget: budget_drop,
+                untracked: 0,
+                page_bytes: 1 << 20,
+            })
+            .unwrap();
+        assert!(budget_drop - (ACTIVE + pools_with_a) < peak_64);
+        let id_b = s
+            .store
+            .capture_boundary_with_window(
+                &mut s.coord,
+                &fx.conv,
+                2,
+                &toks_b,
+                64,
+                722,
+                StateClass::Ordinary,
+                None,
+                Some((&gov_drop, 212)),
+            )
+            .expect("lossless drop recovery")
+            .expect("id_b");
+        assert_eq!(gov_drop.publications_refused(212), 0);
+        assert!(
+            s.entry(id_a).ram().is_none(),
+            "Tier 1b Priority 1 must losslessly drop RAM on durably-landed entry A"
+        );
+        assert!(
+            s.store
+                .lookup_deepest_restorable(&s.coord, &query_a, 721)
+                .is_some(),
+            "entry A must remain restorable from SSD after lossless RAM drop"
+        );
+        assert!(s.entry(id_b).ram().is_some());
+        assert!(s.close());
+
+        // Subtest 3 (Codex Round 8 Finding 3 — strictly lossless Tier 1b):
+        // Disable SSD (`disk = None`), seed non-head RAM-only `id_b32` (depth 32) and deeper
+        // durable RAM-only `id_b64` (depth 64) on seq 2, then attempt `toks_c` (depth 32) on
+        // seq 3 under a tight `EngineBudget` where erasing `id_b32` WOULD cover the 1-byte
+        // deficit. Tier 1b MUST NOT erase `id_b32`, because a 64-token anchor cannot serve a
+        // 33-token prompt or a branch diverging between tokens 32 and 64!
+        s.store.clear_ram_and_checkpoints();
+        s.store.disk = None;
+        s.coord.reset_scheduled_request(2).unwrap();
+        s.coord.record_tokens_all(2, &toks_b).unwrap();
+        s.coord.reset_scheduled_request(3).unwrap();
+        s.coord.record_tokens_all(3, &toks_c).unwrap();
+        let id_b32 = s
+            .store
+            .capture_boundary_with_window_and_options(
+                &mut s.coord,
+                &fx.conv,
+                2,
+                &toks_b,
+                32,
+                724,
+                StateClass::Ordinary,
+                None,
+                None,
+                CaptureOptions {
+                    is_head: false,
+                    ..CaptureOptions::default()
+                },
+            )
+            .unwrap()
+            .unwrap();
+        let id_b64 = s
+            .store
+            .capture_boundary_with_window_and_options(
+                &mut s.coord,
+                &fx.conv,
+                2,
+                &toks_b,
+                64,
+                724,
+                StateClass::Ordinary,
+                None,
+                None,
+                CaptureOptions {
+                    is_head: true,
+                    ..CaptureOptions::default()
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert!(!s.store.is_prompt_head(id_b32));
+        assert!(s.store.store.superseded(id_b32));
+        let pools_b = hc.registered_pool_bytes();
+        let io_sup = SwitchableGovernorIo::new(Arc::clone(&hc), ACTIVE, 0, Pressure::Normal, false);
+        let gov_sup = Governor::new(
+            Arc::clone(&io_sup) as Arc<dyn crate::engine::governor::governor::GovernorIo>
+        );
+        let _reg_sup = gov_sup
+            .register_model(ModelRegistration {
+                model_id: 213,
+                hard_budget: ACTIVE + pools_b + peak_32 - 1,
+                untracked: 0,
+                page_bytes: 1 << 20,
+            })
+            .unwrap();
+        let res_c32 = s
+            .store
+            .capture_boundary_with_window(
+                &mut s.coord,
+                &fx.conv,
+                3,
+                &toks_c,
+                32,
+                725,
+                StateClass::Ordinary,
+                None,
+                Some((&gov_sup, 213)),
+            )
+            .expect("tight EngineBudget with only RAM-only ancestor");
+        assert!(
+            res_c32.is_none(),
+            "Tier 1b must refuse cleanly rather than erasing RAM-only 32-token ancestor"
+        );
+        assert_eq!(gov_sup.publications_refused(213), 1);
+        assert!(
+            s.store.store.get(id_b32).is_some_and(|e| e.ram().is_some()),
+            "Tier 1b must preserve RAM-only 32-token ancestor even when 64-token descendant exists"
+        );
+        assert!(
+            s.entry(id_b64).ram().is_some(),
+            "deeper durable Ordinary entry must survive intact"
+        );
+        let query_b33: Vec<u32> = toks_b[..33].to_vec();
+        let mut query_b_branch: Vec<u32> = toks_b[..32].to_vec();
+        query_b_branch.extend(9000u32..9033u32);
+        assert_eq!(
+            s.store
+                .lookup_deepest_restorable(&s.coord, &query_b33, 724)
+                .map(|h| (h.id, h.depth)),
+            Some((id_b32, 32)),
+            "shorter 33-token prompt must still hit preserved 32-token ancestor"
+        );
+        assert_eq!(
+            s.store
+                .lookup_deepest_restorable(&s.coord, &query_b_branch, 724)
+                .map(|h| (h.id, h.depth)),
+            Some((id_b32, 32)),
+            "divergent branch past token 32 must still hit preserved 32-token ancestor"
+        );
+        assert_eq!(
+            s.store
+                .lookup_deepest_restorable(&s.coord, &query_b, 724)
+                .map(|h| (h.id, h.depth)),
+            Some((id_b64, 64))
+        );
+
+        // Subtest 4a (no SSD, ONLY unbacked `prev_cp`): Tier 1b MUST NOT destructively pre-retire
+        // unbacked `prev_cp` even when `keep_prev_checkpoint: false`. Tight `EngineBudget` refuses
+        // cleanly and preserves `prev_cp` intact!
+        s.store.clear_ram_and_checkpoints();
+        s.coord.reset_scheduled_request(1).unwrap();
+        s.coord.record_tokens_all(1, &toks_a).unwrap();
+        let prev_cp = s
+            .store
+            .capture_boundary_with_window(
+                &mut s.coord,
+                &fx.conv,
+                1,
+                &toks_a,
+                32,
+                723,
+                StateClass::Checkpoint,
+                None,
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        let pools_32 = hc.registered_pool_bytes();
+        assert_eq!(pools_32, peak_32);
+
+        let io_cp = SwitchableGovernorIo::new(Arc::clone(&hc), ACTIVE, 0, Pressure::Normal, false);
+        let gov_cp = Governor::new(
+            Arc::clone(&io_cp) as Arc<dyn crate::engine::governor::governor::GovernorIo>
+        );
+        let _reg_cp = gov_cp
+            .register_model(ModelRegistration {
+                model_id: 214,
+                hard_budget: ACTIVE + pools_32 + peak_64 - 1,
+                untracked: 0,
+                page_bytes: 1 << 20,
+            })
+            .unwrap();
+
+        for keep_prev_checkpoint in [true, false] {
+            assert!(
+                s.store
+                    .capture_boundary_with_window_and_options(
+                        &mut s.coord,
+                        &fx.conv,
+                        1,
+                        &toks_a,
+                        64,
+                        723,
+                        StateClass::Checkpoint,
+                        None,
+                        Some((&gov_cp, 214)),
+                        CaptureOptions {
+                            keep_prev_checkpoint,
+                            ..CaptureOptions::default()
+                        },
+                    )
+                    .unwrap()
+                    .is_none(),
+                "tight EngineBudget without SSD must refuse cleanly (keep_prev_checkpoint={keep_prev_checkpoint})"
+            );
+            assert!(
+                s.store
+                    .store
+                    .get(prev_cp)
+                    .is_some_and(|e| e.ram().is_some()),
+                "unbacked prev_cp must be preserved intact in RAM (keep_prev_checkpoint={keep_prev_checkpoint})"
+            );
+            assert_eq!(s.store.seq_checkpoints.get(&1), Some(&prev_cp));
+            assert_eq!(hc.registered_pool_bytes(), pools_32);
+        }
+        assert_eq!(gov_cp.publications_refused(214), 2);
+
+        // Subtest 4b (with SSD attached, ONLY unbacked `prev_cp`): under the same tight
+        // `EngineBudget` and `keep_prev_checkpoint: false`, Tier 1b leaves `prev_cp` untouched and
+        // `capture_boundary_inner` succeeds via Tier 2 direct-to-SSD while holding `prev_cp`
+        // intact until the replacement is durable on SSD!
+        let fx_ssd = StateDiskTestFixture::new(
+            "bug1-budget-tier2-prev-cp",
+            b"bug1-budget-t2-prev-cp-v1",
+            Some(10.0),
+        );
+        let mut s_ssd = fx_ssd.open(64u64 << 20, None);
+        let hc_ssd = Arc::new(CacheLimitCoordinator::new_for_test());
+        s_ssd.store.attach_host_budget_to(Arc::clone(&hc_ssd));
+        s_ssd.coord.reset_scheduled_request(1).unwrap();
+        s_ssd.coord.record_tokens_all(1, &toks_c).unwrap();
+        let prev_cp_ssd = s_ssd
+            .store
+            .capture_boundary_with_window(
+                &mut s_ssd.coord,
+                &fx_ssd.conv,
+                1,
+                &toks_c,
+                32,
+                726,
+                StateClass::Checkpoint,
+                None,
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        let pools_32_ssd = hc_ssd.registered_pool_bytes();
+        assert_eq!(pools_32_ssd, peak_32);
+
+        let io_ssd =
+            SwitchableGovernorIo::new(Arc::clone(&hc_ssd), ACTIVE, 0, Pressure::Normal, false);
+        let gov_ssd = Governor::new(
+            Arc::clone(&io_ssd) as Arc<dyn crate::engine::governor::governor::GovernorIo>
+        );
+        let _reg_ssd = gov_ssd
+            .register_model(ModelRegistration {
+                model_id: 215,
+                hard_budget: ACTIVE + pools_32_ssd + peak_64 - 1,
+                untracked: 0,
+                page_bytes: 1 << 20,
+            })
+            .unwrap();
+
+        let pause = s_ssd
+            .manager()
+            .pause_writer_for_test()
+            .expect("pause writer");
+        let id_64_ssd = s_ssd
+            .store
+            .capture_boundary_with_window_and_options(
+                &mut s_ssd.coord,
+                &fx_ssd.conv,
+                1,
+                &toks_c,
+                64,
+                726,
+                StateClass::Checkpoint,
+                None,
+                Some((&gov_ssd, 215)),
+                CaptureOptions {
+                    keep_prev_checkpoint: false,
+                    ..CaptureOptions::default()
+                },
+            )
+            .expect("Tier 2 direct-to-SSD under tight EngineBudget")
+            .expect("id_64_ssd");
+        assert_eq!(gov_ssd.publications_refused(215), 0);
+        assert!(
+            s_ssd.entry(id_64_ssd).ram().is_none(),
+            "tight EngineBudget must fall through to Tier 2 direct-to-SSD without RAM allocation"
+        );
+        assert!(
+            s_ssd
+                .store
+                .store
+                .get(prev_cp_ssd)
+                .is_some_and(|e| e.ram().is_some()),
+            "prev_cp must remain intact in RAM while Tier 2 replacement is in flight"
+        );
+        assert!(
+            s_ssd
+                .store
+                .is_protected_by_pending_direct_publish(prev_cp_ssd)
+        );
+
+        drop(pause);
+        assert!(s_ssd.flush(10));
+        assert!(
+            s_ssd.store.store.get(prev_cp_ssd).is_none(),
+            "prev_cp must retire cleanly once Tier 2 replacement is durable on SSD"
+        );
+        assert_eq!(
+            s_ssd
+                .store
+                .lookup_deepest_restorable(&s_ssd.coord, &query_c, 726)
+                .map(|h| (h.id, h.depth)),
+            Some((id_64_ssd, 64))
+        );
+        assert!(s_ssd.close());
+    }
+
+    /// Codex Round 1 Finding 3 regression: a direct-to-SSD queued replacement checkpoint must NOT
+    /// retire `prev_cp` or increment `disk_state_publications` before the writer thread confirms
+    /// the SSD write succeeded. If the SSD write fails (disk full / I/O error), `prev_cp` survives
+    /// intact and restorable, `seq_checkpoints[seq_id]` restores to `prev_cp`,
+    /// `disk_state_publications` stays `0`, and `offload_failures` + `publication_refusals`
+    /// increment. Once a subsequent direct-to-SSD write lands cleanly, `prev_cp` IS retired and
+    /// `disk_state_publications` becomes `1`.
+    #[test]
+    fn direct_to_ssd_failed_write_preserves_prev_cp_and_defers_publications() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
+            return;
+        }
+        use crate::cache_limit::CacheLimitCoordinator;
+        use crate::engine::governor::governor::{Governor, ModelRegistration};
+
+        const ACTIVE: u64 = 16 << 20;
+        const RESERVE: u64 = 32 << 20;
+        const SALT: u64 = 731;
+        let fx = StateDiskTestFixture::new("r1-f3-direct-ssd", b"r1-f3-direct-ssd-v1", Some(10.0));
+        let mut s = fx.open(64u64 << 20, Some(RESERVE));
+        let hc = Arc::new(CacheLimitCoordinator::new_for_test());
+        s.store.attach_host_budget_to(Arc::clone(&hc));
+
+        let toks_64: Vec<u32> = (6000u32..6064u32).collect();
+        let query_65: Vec<u32> = (6000u32..6065u32).collect();
+        s.coord.reset_scheduled_request(1).unwrap();
+        s.coord.record_tokens_all(1, &toks_64).unwrap();
+
+        let io = SwitchableGovernorIo::new(Arc::clone(&hc), ACTIVE, 0, Pressure::Normal, false);
+        let gov = Governor::new(
+            Arc::clone(&io) as Arc<dyn crate::engine::governor::governor::GovernorIo>
+        );
+        let _reg = gov
+            .register_model(ModelRegistration {
+                model_id: 214,
+                hard_budget: 512 << 20,
+                untracked: 0,
+                page_bytes: 1 << 20,
+            })
+            .unwrap();
+
+        // 1. Capture `prev_cp` (32 tokens, Checkpoint) in RAM under Normal pressure.
+        let prev_cp = s
+            .store
+            .capture_boundary_with_window_and_options(
+                &mut s.coord,
+                &fx.conv,
+                1,
+                &toks_64,
+                32,
+                SALT,
+                StateClass::Checkpoint,
+                None,
+                Some((&gov, 214)),
+                CaptureOptions {
+                    keep_prev_checkpoint: false,
+                    ..CaptureOptions::default()
+                },
+            )
+            .expect("prev_cp capture")
+            .expect("prev_cp id");
+        assert_eq!(s.store.seq_checkpoints.get(&1), Some(&prev_cp));
+        assert_eq!(s.store.disk_counters().checkpoints_published, 1);
+        assert_eq!(s.store.disk_counters().disk_state_publications, 0);
+
+        // 2. Flip to `Pressure::Warning`, pause the writer, and enqueue a replacement direct-to-SSD
+        //    checkpoint at 64 tokens (`keep_prev_checkpoint: false`).
+        io.set_pressure(Pressure::Warning);
+        let pause = s.manager().pause_writer_for_test().expect("pause writer");
+        let id_fail = s
+            .store
+            .capture_boundary_with_window_and_options(
+                &mut s.coord,
+                &fx.conv,
+                1,
+                &toks_64,
+                64,
+                SALT,
+                StateClass::Checkpoint,
+                None,
+                Some((&gov, 214)),
+                CaptureOptions {
+                    keep_prev_checkpoint: false,
+                    ..CaptureOptions::default()
+                },
+            )
+            .expect("queued direct-to-SSD capture")
+            .expect("id_fail");
+        assert_ne!(id_fail, prev_cp);
+        assert!(s.disk().writing());
+        assert!(!s.disk().staging_free());
+        // While write is still in flight: `prev_cp` MUST stay alive and publication counters MUST
+        // NOT have incremented yet.
+        assert!(
+            s.store.store.get(prev_cp).is_some(),
+            "prev_cp must NOT be retired before direct-to-SSD replacement lands"
+        );
+        assert_eq!(
+            s.store.disk_counters().disk_state_publications,
+            0,
+            "disk_state_publications must NOT increment before SSD write lands"
+        );
+        assert_eq!(
+            s.store.disk_counters().checkpoints_published,
+            1,
+            "checkpoints_published must NOT increment before SSD write lands"
+        );
+
+        // 3. Starve writer disk space so the queued direct-to-SSD write fails, unpause, and poll.
+        s.set_writer_space(1 << 20, RESERVE, None);
+        drop(pause);
+        s.await_writing("failed direct-to-SSD write must complete and fail");
+        s.clear_space_override(true);
+
+        // Failed replacement must be removed, `prev_cp` must survive intact and restorable,
+        // `seq_checkpoints[1]` must restore to `prev_cp`, `disk_state_publications` stays 0, and
+        // `offload_failures` + `publication_refusals` increment.
+        assert!(
+            s.store.store.get(id_fail).is_none(),
+            "failed disk-only entry must be removed"
+        );
+        assert!(
+            s.store.store.get(prev_cp).is_some(),
+            "prev_cp must survive intact when direct-to-SSD replacement write fails"
+        );
+        assert_eq!(
+            s.store.seq_checkpoints.get(&1),
+            Some(&prev_cp),
+            "seq_checkpoints[1] must restore to prev_cp after replacement write fails"
+        );
+        assert_eq!(
+            s.store
+                .lookup_deepest_restorable(&s.coord, &query_65, SALT)
+                .map(|h| (h.id, h.depth)),
+            Some((prev_cp, 32)),
+            "prev_cp must remain restorable after replacement write fails"
+        );
+        assert!(
+            s.store.load_anchor(&s.coord, prev_cp).is_some(),
+            "prev_cp anchor must still load cleanly"
+        );
+        assert_eq!(
+            s.store.disk_counters().disk_state_publications,
+            0,
+            "failed direct-to-SSD write must leave disk_state_publications at 0"
+        );
+        assert_eq!(
+            s.store.disk_counters().checkpoints_published,
+            1,
+            "failed direct-to-SSD write must not increment checkpoints_published"
+        );
+        assert!(
+            s.store.disk_counters().offload_failures >= 1,
+            "failed direct-to-SSD write must increment offload_failures"
+        );
+        assert!(
+            s.store.disk_counters().publication_refusals >= 1,
+            "failed direct-to-SSD write must increment publication_refusals"
+        );
+
+        // 4. Now allow the writer to succeed and capture the 64-token replacement checkpoint again.
+        //    State blob landing alone (`chain_owed == true`) keeps `prev_cp` alive and
+        //    `disk_state_publications == 0`; once `tick` completes its Global KV chain
+        //    (`!chain_owed`), `prev_cp` IS retired and `disk_state_publications` becomes 1.
+        let id_ok = s
+            .store
+            .capture_boundary_with_window_and_options(
+                &mut s.coord,
+                &fx.conv,
+                1,
+                &toks_64,
+                64,
+                SALT,
+                StateClass::Checkpoint,
+                None,
+                Some((&gov, 214)),
+                CaptureOptions {
+                    keep_prev_checkpoint: false,
+                    ..CaptureOptions::default()
+                },
+            )
+            .expect("succeeding direct-to-SSD capture")
+            .expect("id_ok");
+        s.await_writing("direct-to-SSD replacement write must land");
+        assert!(
+            s.entry(id_ok)
+                .disk()
+                .is_some_and(|c| c.landed && c.chain_owed),
+            "id_ok state blob must be landed with KV chain still owed before tick"
+        );
+        assert!(
+            s.store.store.get(prev_cp).is_some(),
+            "prev_cp must remain alive while id_ok still has chain_owed == true"
+        );
+        assert_eq!(
+            s.store.disk_counters().disk_state_publications,
+            0,
+            "disk_state_publications must stay 0 while id_ok still has chain_owed == true"
+        );
+        assert_eq!(
+            s.store.disk_counters().checkpoints_published,
+            1,
+            "checkpoints_published must stay 1 while id_ok still has chain_owed == true"
+        );
+        let dl_ok = test_deadline(10);
+        while s.entry(id_ok).disk().is_some_and(|c| c.chain_owed) {
+            assert!(Instant::now() < dl_ok, "timed out draining id_ok KV chain");
+            let _ = s.store.tick(&s.coord, Tick::Full { command_pages: 0 });
+            if s.entry(id_ok).disk().is_some_and(|c| c.chain_owed) {
+                let _ = s.disk().await_landing(dl_ok);
+            }
+        }
+        assert!(
+            s.store.store.get(prev_cp).is_none(),
+            "prev_cp must be retired once replacement blob AND KV chain are durable"
+        );
+        assert!(
+            s.entry(id_ok)
+                .disk()
+                .is_some_and(|c| c.landed && !c.chain_owed),
+            "id_ok must be landed with !chain_owed on SSD"
+        );
+        assert_eq!(s.store.seq_checkpoints.get(&1), Some(&id_ok));
+        assert_eq!(
+            s.store.disk_counters().disk_state_publications,
+            1,
+            "disk_state_publications must become 1 after blob AND KV chain are durable"
+        );
+        assert_eq!(
+            s.store.disk_counters().checkpoints_published,
+            2,
+            "checkpoints_published must become 2 after blob AND KV chain are durable"
+        );
+        assert_eq!(
+            s.store
+                .lookup_deepest_restorable(&s.coord, &query_65, SALT)
+                .map(|h| (h.id, h.depth)),
+            Some((id_ok, 64))
+        );
+        assert!(s.close());
+    }
+
+    /// Codex Round 2 Finding 1 regression:
+    /// - When an earlier write holds `staging` (writer paused), an `Ordinary` scheduled capture
+    ///   (`allow_staging_wait: false`) returns `Ok(None)` immediately (< 50ms, never waiting
+    ///   250ms) so unrelated active decode lanes can advance without stalling the model thread.
+    /// - `StateClass::Checkpoint` ALSO returns immediately (< 50ms) even if `allow_staging_wait`
+    ///   were `true`.
+    /// - Uncontended turn-end (`allow_staging_wait: true`, `StateClass::Ordinary`) waits briefly
+    ///   for a fast-completing write (~30ms) to return `staging` and succeeds!
+    #[test]
+    fn scheduled_ordinary_capture_does_not_block_on_busy_staging_while_uncontended_turn_end_waits()
+    {
+        if !crate::engine::persistence::paged_kv_backend_available() {
+            return;
+        }
+        use crate::cache_limit::CacheLimitCoordinator;
+        use crate::engine::governor::governor::{Governor, ModelRegistration};
+
+        const ACTIVE: u64 = 16 << 20;
+        let fx = StateDiskTestFixture::new("r2-f1-staging", b"r2-f1-staging-v1", Some(10.0));
+        let mut s = fx.open(64u64 << 20, None);
+        let hc = Arc::new(CacheLimitCoordinator::new_for_test());
+        s.store.attach_host_budget_to(Arc::clone(&hc));
+
+        let toks_first: Vec<u32> = (7000u32..7064u32).collect();
+        let toks_sched: Vec<u32> = (7100u32..7164u32).collect();
+        let toks_turn_end: Vec<u32> = (7200u32..7264u32).collect();
+        let toks_decode_lane: Vec<u32> = (7300u32..7336u32).collect();
+        s.coord.reset_scheduled_request(1).unwrap();
+        s.coord.record_tokens_all(1, &toks_first).unwrap();
+        s.coord.reset_scheduled_request(2).unwrap();
+        s.coord.record_tokens_all(2, &toks_sched).unwrap();
+        s.coord.reset_scheduled_request(3).unwrap();
+        s.coord.record_tokens_all(3, &toks_turn_end).unwrap();
+        s.coord.reset_scheduled_request(10).unwrap();
+        s.coord.record_tokens_all(10, &toks_decode_lane).unwrap();
+
+        let io = SwitchableGovernorIo::new(Arc::clone(&hc), ACTIVE, 0, Pressure::Warning, false);
+        let gov = Governor::new(
+            Arc::clone(&io) as Arc<dyn crate::engine::governor::governor::GovernorIo>
+        );
+        let _reg = gov
+            .register_model(ModelRegistration {
+                model_id: 215,
+                hard_budget: 512 << 20,
+                untracked: 0,
+                page_bytes: 1 << 20,
+            })
+            .unwrap();
+
+        // 1. Pause the writer and enqueue an initial direct-to-SSD write that holds `staging`.
+        let pause = s.manager().pause_writer_for_test().expect("pause writer");
+        let id_first = s
+            .store
+            .capture_boundary_with_window_and_options(
+                &mut s.coord,
+                &fx.conv,
+                1,
+                &toks_first,
+                64,
+                741,
+                StateClass::Ordinary,
+                None,
+                Some((&gov, 215)),
+                CaptureOptions::default(),
+            )
+            .expect("first direct-to-SSD capture")
+            .expect("id_first");
+        assert!(s.disk().writing());
+        assert!(!s.disk().staging_free());
+
+        // 2. Scheduled `Ordinary` capture (`allow_staging_wait: false`) MUST return `Ok(None)`
+        //    immediately (< 50ms, never waiting 250ms), allowing unrelated decode lane 10 to
+        //    advance tokens with zero stall!
+        let t_sched = Instant::now();
+        let sched_res = s
+            .store
+            .capture_boundary_with_window_and_options(
+                &mut s.coord,
+                &fx.conv,
+                2,
+                &toks_sched,
+                64,
+                742,
+                StateClass::Ordinary,
+                None,
+                Some((&gov, 215)),
+                CaptureOptions {
+                    keep_prev_checkpoint: true,
+                    enqueue_write_behind: true,
+                    is_head: false,
+                    allow_staging_wait: false,
+                    now: 0.0,
+                },
+            )
+            .expect("scheduled capture must not error");
+        let sched_elapsed = t_sched.elapsed();
+        assert!(
+            sched_res.is_none(),
+            "scheduled Ordinary capture must skip immediately when staging is busy"
+        );
+        assert!(
+            sched_elapsed < Duration::from_millis(50),
+            "scheduled Ordinary capture must never stall waiting 250ms (elapsed={sched_elapsed:?})"
+        );
+        // Unrelated decode lane advances immediately without blocking.
+        s.coord.record_tokens_all(10, &[9999]).unwrap();
+        assert_eq!(
+            s.coord.request_token_count_all(10).unwrap(),
+            toks_decode_lane.len() as u32 + 1
+        );
+
+        // 3. `StateClass::Checkpoint` ALSO returns immediately (< 50ms) even with
+        //    `allow_staging_wait: true` (wait is strictly for uncontended Ordinary turn-end).
+        let t_cp = Instant::now();
+        let cp_res = s
+            .store
+            .capture_boundary_with_window_and_options(
+                &mut s.coord,
+                &fx.conv,
+                2,
+                &toks_sched,
+                64,
+                743,
+                StateClass::Checkpoint,
+                None,
+                Some((&gov, 215)),
+                CaptureOptions {
+                    allow_staging_wait: true,
+                    ..CaptureOptions::default()
+                },
+            )
+            .expect("checkpoint capture must not error");
+        let cp_elapsed = t_cp.elapsed();
+        assert!(cp_res.is_none());
+        assert!(
+            cp_elapsed < Duration::from_millis(50),
+            "Checkpoint capture must never wait for staging (elapsed={cp_elapsed:?})"
+        );
+
+        // 4. Uncontended turn-end (`allow_staging_wait: true`, `StateClass::Ordinary`) waits
+        //    briefly for a fast-completing write (~30ms) to release `staging` and succeeds!
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            drop(pause);
+        });
+        let id_turn_end = s
+            .store
+            .capture_boundary_with_window_and_options(
+                &mut s.coord,
+                &fx.conv,
+                3,
+                &toks_turn_end,
+                64,
+                744,
+                StateClass::Ordinary,
+                None,
+                Some((&gov, 215)),
+                CaptureOptions {
+                    keep_prev_checkpoint: true,
+                    enqueue_write_behind: true,
+                    is_head: false,
+                    allow_staging_wait: true,
+                    now: 0.0,
+                },
+            )
+            .expect("uncontended turn-end capture must not error")
+            .expect("uncontended turn-end capture must wait briefly for staging and succeed");
+        releaser.join().expect("releaser thread");
+        assert_ne!(id_turn_end, id_first);
+
+        assert!(s.flush(10));
+        assert_eq!(s.store.disk_counters().disk_state_publications, 2);
+        assert!(s.close());
+    }
+
+    /// Codex Round 2 Finding 2 regression:
+    /// A direct-to-SSD checkpoint replacement must NOT commit (`disk_state_publications += 1` /
+    /// `checkpoints_published += 1` / retire `prev_cp`) when only the `.dflash2_state.safetensors`
+    /// blob has landed (`landed == true, chain_owed == true`).
+    /// 1. If a subsequent KV chain block write in `chain_step` fails (removing the disk-only
+    ///    entry), `prev_cp` MUST remain intact and restorable, `seq_checkpoints[seq_id]` MUST
+    ///    restore to `prev_cp`, `disk_state_publications` stays `0`, and `offload_failures` +
+    ///    `publication_refusals` increment.
+    /// 2. Multiple concurrent direct-to-SSD publishes (`pending_direct_publishes: Vec<...>`) can
+    ///    overlap while an earlier one is still draining `chain_owed`.
+    /// 3. Happy path: once `chain_step` / `tick` finishes the Global KV chain (`!chain_owed`),
+    ///    `disk_state_publications` increments and `prev_cp` is retired!
+    #[test]
+    fn direct_to_ssd_defers_commit_until_kv_chain_durable_and_recovers_on_chain_failure() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
+            return;
+        }
+        use crate::cache_limit::CacheLimitCoordinator;
+        use crate::engine::governor::governor::{Governor, ModelRegistration};
+
+        const ACTIVE: u64 = 16 << 20;
+        const RESERVE: u64 = 32 << 20;
+        const SALT_1: u64 = 751;
+        const SALT_2: u64 = 752;
+        let fx = StateDiskTestFixture::new("r2-f2-chain-fail", b"r2-f2-chain-fail-v1", Some(10.0));
+        let mut s = fx.open(64u64 << 20, Some(RESERVE));
+        let hc = Arc::new(CacheLimitCoordinator::new_for_test());
+        s.store.attach_host_budget_to(Arc::clone(&hc));
+
+        let toks_1: Vec<u32> = (8000u32..8064u32).collect();
+        let query_1: Vec<u32> = (8000u32..8065u32).collect();
+        let toks_2: Vec<u32> = (8100u32..8164u32).collect();
+        s.coord.reset_scheduled_request(1).unwrap();
+        s.coord.record_tokens_all(1, &toks_1).unwrap();
+        s.coord.reset_scheduled_request(2).unwrap();
+        s.coord.record_tokens_all(2, &toks_2).unwrap();
+
+        let io = SwitchableGovernorIo::new(Arc::clone(&hc), ACTIVE, 0, Pressure::Normal, false);
+        let gov = Governor::new(
+            Arc::clone(&io) as Arc<dyn crate::engine::governor::governor::GovernorIo>
+        );
+        let _reg = gov
+            .register_model(ModelRegistration {
+                model_id: 216,
+                hard_budget: 512 << 20,
+                untracked: 0,
+                page_bytes: 1 << 20,
+            })
+            .unwrap();
+
+        // 1. Seed `prev_cp` (32 tokens, Checkpoint) in RAM under Normal pressure.
+        let prev_cp = s
+            .store
+            .capture_boundary_with_window_and_options(
+                &mut s.coord,
+                &fx.conv,
+                1,
+                &toks_1,
+                32,
+                SALT_1,
+                StateClass::Checkpoint,
+                None,
+                Some((&gov, 216)),
+                CaptureOptions {
+                    keep_prev_checkpoint: false,
+                    ..CaptureOptions::default()
+                },
+            )
+            .expect("prev_cp capture")
+            .expect("prev_cp id");
+        assert_eq!(s.store.seq_checkpoints.get(&1), Some(&prev_cp));
+        assert_eq!(s.store.disk_counters().checkpoints_published, 1);
+        assert_eq!(s.store.disk_counters().disk_state_publications, 0);
+
+        // 2. Flip to `Pressure::Warning` and capture replacement direct-to-SSD checkpoint at 64.
+        //    Let ONLY the state blob land (`await_writing` -> `poll_offload`, no `chain_step`).
+        io.set_pressure(Pressure::Warning);
+        let id_fail = s
+            .store
+            .capture_boundary_with_window_and_options(
+                &mut s.coord,
+                &fx.conv,
+                1,
+                &toks_1,
+                64,
+                SALT_1,
+                StateClass::Checkpoint,
+                None,
+                Some((&gov, 216)),
+                CaptureOptions {
+                    keep_prev_checkpoint: false,
+                    ..CaptureOptions::default()
+                },
+            )
+            .expect("direct-to-SSD replacement capture")
+            .expect("id_fail");
+        assert_ne!(id_fail, prev_cp);
+        s.await_writing("state blob must land while KV chain is still owed");
+        assert!(s.disk().staging_free());
+        assert!(
+            s.entry(id_fail)
+                .disk()
+                .is_some_and(|c| c.landed && c.chain_owed),
+            "blob must be landed with chain_owed == true"
+        );
+        // State blob landed, KV chain still owed: `prev_cp` MUST stay alive and publication
+        // counters MUST NOT have incremented!
+        assert!(
+            s.store.store.get(prev_cp).is_some(),
+            "prev_cp must remain alive while replacement has chain_owed == true"
+        );
+        assert_eq!(
+            s.store.disk_counters().disk_state_publications,
+            0,
+            "disk_state_publications must stay 0 while chain_owed == true"
+        );
+        assert_eq!(
+            s.store.disk_counters().checkpoints_published,
+            1,
+            "checkpoints_published must stay 1 while chain_owed == true"
+        );
+        assert_eq!(s.store.seq_checkpoints.get(&1), Some(&id_fail));
+
+        // 3. Inject a KV chain block write failure on the writer thread: `chain_step` enqueues a
+        //    KV block, the writer fails due to disk space exhaustion, and `poll_offload` drops the
+        //    disk-only entry `id_fail`!
+        s.set_writer_space(64 << 20, RESERVE, None);
+        let dl_fail = test_deadline(10);
+        while s.store.store.get(id_fail).is_some() {
+            assert!(
+                Instant::now() < dl_fail,
+                "timed out waiting for KV chain failure to drop id_fail"
+            );
+            let _ = s.store.chain_step(&s.coord, dl_fail);
+            let _ = s.disk().await_landing(dl_fail);
+            let _ = s.store.poll_offload(&s.coord);
+        }
+        s.clear_space_override(true);
+
+        // Verify rollback: `prev_cp` is STILL intact and restorable, `seq_checkpoints[1]`
+        // restored to `prev_cp`, `disk_state_publications` stays 0, and `offload_failures` +
+        // `publication_refusals` incremented!
+        assert!(
+            s.store.store.get(id_fail).is_none(),
+            "chain-failed disk-only entry must be removed"
+        );
+        assert!(
+            s.store.store.get(prev_cp).is_some(),
+            "prev_cp must survive intact when replacement KV chain fails"
+        );
+        assert_eq!(
+            s.store.seq_checkpoints.get(&1),
+            Some(&prev_cp),
+            "seq_checkpoints[1] must restore to prev_cp after KV chain failure"
+        );
+        assert_eq!(
+            s.store
+                .lookup_deepest_restorable(&s.coord, &query_1, SALT_1)
+                .map(|h| (h.id, h.depth)),
+            Some((prev_cp, 32)),
+            "prev_cp must remain restorable after replacement KV chain fails"
+        );
+        assert!(
+            s.store.load_anchor(&s.coord, prev_cp).is_some(),
+            "prev_cp anchor must load cleanly after replacement KV chain fails"
+        );
+        assert_eq!(
+            s.store.disk_counters().disk_state_publications,
+            0,
+            "failed KV chain must leave disk_state_publications at 0"
+        );
+        assert_eq!(
+            s.store.disk_counters().checkpoints_published,
+            1,
+            "failed KV chain must not increment checkpoints_published"
+        );
+        assert!(
+            s.store.disk_counters().offload_failures >= 1,
+            "failed KV chain must increment offload_failures"
+        );
+        assert!(
+            s.store.disk_counters().publication_refusals >= 1,
+            "failed KV chain must increment publication_refusals"
+        );
+        assert!(s.disk().pending_direct_publishes.is_empty());
+
+        // 4. Happy path + multi-entry overlap (`pending_direct_publishes: Vec<...>`):
+        //    Capture replacement `id_ok` (Checkpoint on seq 1), let its blob land (`chain_owed == true`,
+        //    staging now free), then immediately start a SECOND direct-to-SSD publish `id_other`
+        //    (Ordinary on seq 2) while `id_ok` is still `chain_owed == true`!
+        let id_ok = s
+            .store
+            .capture_boundary_with_window_and_options(
+                &mut s.coord,
+                &fx.conv,
+                1,
+                &toks_1,
+                64,
+                SALT_1,
+                StateClass::Checkpoint,
+                None,
+                Some((&gov, 216)),
+                CaptureOptions {
+                    keep_prev_checkpoint: false,
+                    ..CaptureOptions::default()
+                },
+            )
+            .expect("happy-path direct-to-SSD capture")
+            .expect("id_ok");
+        s.await_writing("id_ok state blob must land");
+        assert!(
+            s.entry(id_ok)
+                .disk()
+                .is_some_and(|c| c.landed && c.chain_owed)
+        );
+        assert!(s.store.store.get(prev_cp).is_some());
+        assert_eq!(s.store.disk_counters().disk_state_publications, 0);
+
+        let id_other = s
+            .store
+            .capture_boundary_with_window_and_options(
+                &mut s.coord,
+                &fx.conv,
+                2,
+                &toks_2,
+                64,
+                SALT_2,
+                StateClass::Ordinary,
+                None,
+                Some((&gov, 216)),
+                CaptureOptions::default(),
+            )
+            .expect("overlapping second direct-to-SSD capture")
+            .expect("id_other");
+        assert_eq!(
+            s.disk().pending_direct_publishes.len(),
+            2,
+            "both overlapping direct-to-SSD publishes must be tracked concurrently"
+        );
+
+        // Drive `chain_step` + `poll_offload` until both entries finish their KV chains.
+        let dl_ok = test_deadline(10);
+        while s.disk().writing()
+            || s.entry(id_ok).disk().is_some_and(|c| c.chain_owed)
+            || s.entry(id_other).disk().is_some_and(|c| c.chain_owed)
+        {
+            assert!(
+                Instant::now() < dl_ok,
+                "timed out draining overlapping direct-to-SSD KV chains"
+            );
+            let _ = s.store.chain_step(&s.coord, dl_ok);
+            let _ = s.disk().await_landing(dl_ok);
+            let _ = s.store.poll_offload(&s.coord);
+        }
+
+        assert!(
+            s.store.store.get(prev_cp).is_none(),
+            "prev_cp must be retired once id_ok blob AND KV chain are durable"
+        );
+        assert!(
+            s.entry(id_ok)
+                .disk()
+                .is_some_and(|c| c.landed && !c.chain_owed)
+        );
+        assert!(
+            s.entry(id_other)
+                .disk()
+                .is_some_and(|c| c.landed && !c.chain_owed)
+        );
+        assert_eq!(s.store.seq_checkpoints.get(&1), Some(&id_ok));
+        assert_eq!(
+            s.store.disk_counters().disk_state_publications,
+            2,
+            "both durable direct-to-SSD publishes must be counted once !chain_owed"
+        );
+        assert_eq!(
+            s.store.disk_counters().checkpoints_published,
+            2,
+            "checkpoints_published must become 2 once id_ok is durable"
+        );
+        assert_eq!(
+            s.store.disk_counters().ordinary_published,
+            1,
+            "ordinary_published must become 1 once id_other is durable"
+        );
+        assert!(s.disk().pending_direct_publishes.is_empty());
+        assert_eq!(
+            s.store
+                .lookup_deepest_restorable(&s.coord, &query_1, SALT_1)
+                .map(|h| (h.id, h.depth)),
+            Some((id_ok, 64))
+        );
+        assert!(s.close());
+    }
+
+    /// Codex Round 3 Finding 2 + Codex Round 8 Finding 3 regression:
+    /// Neither `reclaim_store_ram_for_capture` (Tier 1 `EngineBudget` reclaim) nor
+    /// `trim_ram_to_cap_inner` (Priority 2b) may erase a superseded RAM-only prefix while its
+    /// deeper direct-to-SSD successor is still in flight (`!landed` OR `chain_owed == true`).
+    /// If the successor later fails (blob failure OR KV-chain failure), the older RAM-only prefix
+    /// MUST remain intact and restorable. Even once a deeper SSD successor is confirmed durable
+    /// (`landed && !chain_owed && entry_disk_restorable`), Tier 1b `reclaim_store_ram_for_capture`
+    /// stays strictly lossless and MUST preserve the RAM-only 32-token ancestor (routing the new
+    /// capture to Tier 2 direct-to-SSD), while `trim_ram_to_cap` Priority 2b may still evict it
+    /// once `ram_cap` is exceeded.
+    #[test]
+    fn reclaim_and_trim_do_not_erase_superseded_ram_prefix_while_ssd_successor_in_flight() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
+            return;
+        }
+        use crate::cache_limit::CacheLimitCoordinator;
+        use crate::engine::governor::governor::{Governor, ModelRegistration};
+
+        const ACTIVE: u64 = 16 << 20;
+        const RESERVE: u64 = 32 << 20;
+        const SALT_CHAIN: u64 = 761;
+        const SALT_OTHER_A: u64 = 762;
+        const SALT_OTHER_B: u64 = 763;
+        const SALT_OTHER_C: u64 = 764;
+
+        let fx = StateDiskTestFixture::new("r3-f2-supersede", b"r3-f2-supersede-v1", Some(10.0));
+        let mut s = fx.open(64u64 << 20, Some(RESERVE));
+        let hc = Arc::new(CacheLimitCoordinator::new_for_test());
+        s.store.attach_host_budget_to(Arc::clone(&hc));
+
+        let toks_chain: Vec<u32> = (8500u32..8564u32).collect();
+        let query_chain: Vec<u32> = (8500u32..8565u32).collect();
+        let toks_other_a: Vec<u32> = (8600u32..8632u32).collect();
+        let toks_other_b: Vec<u32> = (8700u32..8732u32).collect();
+        let toks_other_c: Vec<u32> = (8800u32..8832u32).collect();
+
+        s.coord.reset_scheduled_request(1).unwrap();
+        s.coord.record_tokens_all(1, &toks_chain).unwrap();
+        s.coord.reset_scheduled_request(2).unwrap();
+        s.coord.record_tokens_all(2, &toks_other_a).unwrap();
+        s.coord.reset_scheduled_request(3).unwrap();
+        s.coord.record_tokens_all(3, &toks_other_b).unwrap();
+        s.coord.reset_scheduled_request(4).unwrap();
+        s.coord.record_tokens_all(4, &toks_other_c).unwrap();
+
+        let peak_32 = (s.geom.live_swa_bytes(32).unwrap() as u64)
+            + s.geom.conv_span_bytes
+            + crate::disk_tier::store::lineage_bytes(32, 1);
+
+        let io = SwitchableGovernorIo::new(Arc::clone(&hc), ACTIVE, 0, Pressure::Normal, false);
+        let gov_warn = Governor::new(
+            Arc::clone(&io) as Arc<dyn crate::engine::governor::governor::GovernorIo>
+        );
+        let _reg_warn = gov_warn
+            .register_model(ModelRegistration {
+                model_id: 221,
+                hard_budget: 512 << 20,
+                untracked: 0,
+                page_bytes: 1 << 20,
+            })
+            .unwrap();
+
+        // 1. Seed a RAM-only non-head Ordinary prefix at depth 32.
+        let id_32 = s
+            .store
+            .capture_boundary_with_window_and_options(
+                &mut s.coord,
+                &fx.conv,
+                1,
+                &toks_chain,
+                32,
+                SALT_CHAIN,
+                StateClass::Ordinary,
+                None,
+                Some((&gov_warn, 221)),
+                CaptureOptions {
+                    is_head: false,
+                    ..CaptureOptions::default()
+                },
+            )
+            .expect("id_32 capture")
+            .expect("id_32");
+        assert!(s.entry(id_32).ram().is_some());
+        assert!(s.entry(id_32).disk().is_none());
+        assert!(!s.store.is_prompt_head(id_32));
+
+        // 2. Part A (`!landed` in-flight SSD successor):
+        //    Pause the writer and capture a deeper direct-to-SSD successor at depth 64.
+        io.set_pressure(Pressure::Warning);
+        let pause_a = s.manager().pause_writer_for_test().expect("pause writer A");
+        let id_64_inflight = s
+            .store
+            .capture_boundary_with_window_and_options(
+                &mut s.coord,
+                &fx.conv,
+                1,
+                &toks_chain,
+                64,
+                SALT_CHAIN,
+                StateClass::Ordinary,
+                None,
+                Some((&gov_warn, 221)),
+                CaptureOptions::default(),
+            )
+            .expect("in-flight direct-to-SSD successor")
+            .expect("id_64_inflight");
+        assert!(s.entry(id_64_inflight).ram().is_none());
+        assert!(s.entry(id_64_inflight).disk().is_some_and(|c| !c.landed));
+        assert!(s.store.store.superseded(id_32));
+        assert!(s.store.is_restorable(&s.coord, id_64_inflight));
+
+        // 2a. `trim_ram_to_cap` MUST NOT erase `id_32` while `id_64_inflight` is `!landed`.
+        s.store.set_ram_cap(0);
+        s.store.trim_ram_to_cap(&s.coord, None);
+        assert!(
+            s.store.store.get(id_32).is_some_and(|e| e.ram().is_some()),
+            "trim_ram_to_cap must not erase superseded RAM prefix while SSD successor is !landed"
+        );
+        s.store.set_ram_cap(INKLING2_DEFAULT_RAM_STATES);
+
+        // 2b. Tier 1 `EngineBudget` reclaim MUST NOT erase `id_32` while `id_64_inflight` is
+        //     `!landed`, even though erasing `id_32` alone would cover the 1-byte deficit.
+        io.set_pressure(Pressure::Normal);
+        let gov_budget_a = Governor::new(
+            Arc::clone(&io) as Arc<dyn crate::engine::governor::governor::GovernorIo>
+        );
+        let _reg_budget_a = gov_budget_a
+            .register_model(ModelRegistration {
+                model_id: 222,
+                hard_budget: ACTIVE + hc.registered_pool_bytes() + peak_32 - 1,
+                untracked: 0,
+                page_bytes: 1 << 20,
+            })
+            .unwrap();
+        let res_a = s
+            .store
+            .capture_boundary_with_window_and_options(
+                &mut s.coord,
+                &fx.conv,
+                2,
+                &toks_other_a,
+                32,
+                SALT_OTHER_A,
+                StateClass::Ordinary,
+                None,
+                Some((&gov_budget_a, 222)),
+                CaptureOptions::default(),
+            )
+            .expect("capture under tight EngineBudget A");
+        assert!(
+            res_a.is_none(),
+            "staging is busy and id_32 must not be erased while id_64_inflight is !landed"
+        );
+        assert!(
+            s.store.store.get(id_32).is_some_and(|e| e.ram().is_some()),
+            "EngineBudget reclaim must not erase superseded RAM prefix while SSD successor is !landed"
+        );
+
+        // 2c. Fail `id_64_inflight`'s SSD write -> `id_32` MUST survive intact and restorable!
+        s.set_writer_space(1 << 20, RESERVE, None);
+        drop(pause_a);
+        s.await_writing("in-flight direct-to-SSD successor must fail");
+        s.clear_space_override(true);
+        assert!(s.store.store.get(id_64_inflight).is_none());
+        assert!(s.store.store.get(id_32).is_some_and(|e| e.ram().is_some()));
+        assert_eq!(
+            s.store
+                .lookup_deepest_restorable(&s.coord, &query_chain, SALT_CHAIN)
+                .map(|h| (h.id, h.depth)),
+            Some((id_32, 32)),
+            "older RAM-only prefix must remain restorable after in-flight successor blob fails"
+        );
+        assert!(s.store.load_anchor(&s.coord, id_32).is_some());
+
+        // 3. Part B (`landed == true, chain_owed == true` successor):
+        //    Let ONLY the state blob of `id_64_owed` land so `chain_owed == true`.
+        io.set_pressure(Pressure::Warning);
+        let id_64_owed = s
+            .store
+            .capture_boundary_with_window_and_options(
+                &mut s.coord,
+                &fx.conv,
+                1,
+                &toks_chain,
+                64,
+                SALT_CHAIN,
+                StateClass::Ordinary,
+                None,
+                Some((&gov_warn, 221)),
+                CaptureOptions::default(),
+            )
+            .expect("chain-owed direct-to-SSD successor")
+            .expect("id_64_owed");
+        s.await_writing("state blob of id_64_owed must land while KV chain stays owed");
+        assert!(s.entry(id_64_owed).ram().is_none());
+        assert!(
+            s.entry(id_64_owed)
+                .disk()
+                .is_some_and(|c| c.landed && c.chain_owed)
+        );
+        assert!(s.store.store.superseded(id_32));
+        assert!(s.store.is_restorable(&s.coord, id_64_owed));
+
+        // 3a. `trim_ram_to_cap` MUST NOT erase `id_32` while `id_64_owed` still has `chain_owed`.
+        s.store.set_ram_cap(0);
+        s.store.trim_ram_to_cap(&s.coord, None);
+        assert!(
+            s.store.store.get(id_32).is_some_and(|e| e.ram().is_some()),
+            "trim_ram_to_cap must not erase superseded RAM prefix while SSD successor has chain_owed"
+        );
+        s.store.set_ram_cap(INKLING2_DEFAULT_RAM_STATES);
+
+        // 3b. Tier 1 `EngineBudget` reclaim MUST NOT erase `id_32` while `id_64_owed` has
+        //     `chain_owed == true` (pause writer so Tier 2 doesn't write `toks_other_b` either).
+        io.set_pressure(Pressure::Normal);
+        let gov_budget_b = Governor::new(
+            Arc::clone(&io) as Arc<dyn crate::engine::governor::governor::GovernorIo>
+        );
+        let _reg_budget_b = gov_budget_b
+            .register_model(ModelRegistration {
+                model_id: 223,
+                hard_budget: ACTIVE + hc.registered_pool_bytes() + peak_32 - 1,
+                untracked: 0,
+                page_bytes: 1 << 20,
+            })
+            .unwrap();
+        let res_b = s
+            .store
+            .capture_boundary_with_window_and_options(
+                &mut s.coord,
+                &fx.conv,
+                3,
+                &toks_other_b,
+                32,
+                SALT_OTHER_B,
+                StateClass::Ordinary,
+                None,
+                Some((&gov_budget_b, 223)),
+                CaptureOptions::default(),
+            )
+            .expect("capture under tight EngineBudget B");
+        // Even if `toks_other_b` fell back to Tier 2 direct-to-SSD, Tier 1 MUST NOT have erased
+        // `id_32` from RAM!
+        assert!(
+            s.store.store.get(id_32).is_some_and(|e| e.ram().is_some()),
+            "EngineBudget reclaim must not erase superseded RAM prefix while SSD successor has chain_owed"
+        );
+        if let Some(id_b) = res_b {
+            assert!(
+                s.entry(id_b).ram().is_none(),
+                "toks_other_b must not have entered RAM by erasing id_32"
+            );
+            s.await_writing("drain toks_other_b direct-to-SSD blob");
+        }
+
+        // 3c. Fail `id_64_owed`'s KV chain write -> `id_32` MUST survive intact and restorable!
+        s.set_writer_space(64 << 20, RESERVE, None);
+        let dl_fail = test_deadline(10);
+        while s.store.store.get(id_64_owed).is_some() {
+            assert!(
+                Instant::now() < dl_fail,
+                "timed out waiting for id_64_owed KV chain failure"
+            );
+            let _ = s.store.chain_step(&s.coord, dl_fail);
+            let _ = s.disk().await_landing(dl_fail);
+            let _ = s.store.poll_offload(&s.coord);
+        }
+        s.clear_space_override(true);
+        assert!(s.store.store.get(id_64_owed).is_none());
+        assert!(s.store.store.get(id_32).is_some_and(|e| e.ram().is_some()));
+        assert_eq!(
+            s.store
+                .lookup_deepest_restorable(&s.coord, &query_chain, SALT_CHAIN)
+                .map(|h| (h.id, h.depth)),
+            Some((id_32, 32)),
+            "older RAM-only prefix must remain restorable after successor KV chain fails"
+        );
+        assert!(s.store.load_anchor(&s.coord, id_32).is_some());
+
+        // 4. Part C (confirmed durable SSD successor):
+        //    Capture `id_64_durable` and flush BOTH state blob AND Global KV chain to SSD.
+        //    Tier 1b `EngineBudget` reclaim stays strictly lossless and MUST NOT erase RAM-only
+        //    `id_32` (routing `toks_other_c` to Tier 2 direct-to-SSD so a 33-token prompt still
+        //    hits `id_32`), while `trim_ram_to_cap` Priority 2b CAN evict `id_32` once `ram_cap`
+        //    is exceeded!
+        io.set_pressure(Pressure::Warning);
+        let id_64_durable = s
+            .store
+            .capture_boundary_with_window_and_options(
+                &mut s.coord,
+                &fx.conv,
+                1,
+                &toks_chain,
+                64,
+                SALT_CHAIN,
+                StateClass::Ordinary,
+                None,
+                Some((&gov_warn, 221)),
+                CaptureOptions::default(),
+            )
+            .expect("durable direct-to-SSD successor")
+            .expect("id_64_durable");
+        assert!(s.flush(10));
+        assert!(
+            s.entry(id_64_durable)
+                .disk()
+                .is_some_and(|c| c.landed && !c.chain_owed)
+        );
+        assert!(s.disk().entry_disk_restorable(s.entry(id_64_durable)));
+        assert!(s.store.store.get(id_32).is_some_and(|e| e.ram().is_some()));
+
+        io.set_pressure(Pressure::Normal);
+        let gov_budget_c = Governor::new(
+            Arc::clone(&io) as Arc<dyn crate::engine::governor::governor::GovernorIo>
+        );
+        let _reg_budget_c = gov_budget_c
+            .register_model(ModelRegistration {
+                model_id: 224,
+                hard_budget: ACTIVE + hc.registered_pool_bytes() + peak_32 - 1,
+                untracked: 0,
+                page_bytes: 1 << 20,
+            })
+            .unwrap();
+        let id_c = s
+            .store
+            .capture_boundary_with_window_and_options(
+                &mut s.coord,
+                &fx.conv,
+                4,
+                &toks_other_c,
+                32,
+                SALT_OTHER_C,
+                StateClass::Ordinary,
+                None,
+                Some((&gov_budget_c, 224)),
+                CaptureOptions::default(),
+            )
+            .expect("capture under tight EngineBudget C")
+            .expect("id_c must fall through to Tier 2 direct-to-SSD without erasing id_32");
+        assert!(
+            s.entry(id_c).ram().is_none() && s.entry(id_c).disk().is_some(),
+            "tight EngineBudget must route toks_other_c to Tier 2 direct-to-SSD rather than erasing id_32"
+        );
+        assert!(
+            s.store.store.get(id_32).is_some_and(|e| e.ram().is_some()),
+            "strictly lossless Tier 1b must preserve RAM-only id_32 even when deeper SSD successor is durable"
+        );
+        let query_chain_33: Vec<u32> = toks_chain[..33].to_vec();
+        assert_eq!(
+            s.store
+                .lookup_deepest_restorable(&s.coord, &query_chain_33, SALT_CHAIN)
+                .map(|h| (h.id, h.depth)),
+            Some((id_32, 32)),
+            "33-token prompt must still hit preserved RAM-only id_32"
+        );
+        assert_eq!(
+            s.store
+                .lookup_deepest_restorable(&s.coord, &query_chain, SALT_CHAIN)
+                .map(|h| (h.id, h.depth)),
+            Some((id_64_durable, 64))
+        );
+        // Contrast: `trim_ram_to_cap` Priority 2b CAN evict `id_32` once `id_64_durable` is durable.
+        assert!(s.flush(10));
+        s.store.set_ram_cap(0);
+        s.store.trim_ram_to_cap(&s.coord, None);
+        assert!(
+            s.store.store.get(id_32).is_none(),
+            "trim_ram_to_cap Priority 2b must evict superseded RAM-only id_32 once deeper SSD successor is durable"
+        );
+        assert_eq!(
+            s.store
+                .lookup_deepest_restorable(&s.coord, &query_chain, SALT_CHAIN)
+                .map(|h| (h.id, h.depth)),
+            Some((id_64_durable, 64))
+        );
+        assert!(s.close());
+    }
+
+    /// Codex Round 3 Finding 3 regression (`state_disk.rs`):
+    /// Every asynchronous direct-to-SSD failure (state blob write failure OR KV-chain write
+    /// failure) advances `Governor::publications_refused(model_id)` by **exact 1** once flushed
+    /// via `flush_direct_failures_to_governor` (or the next `capture_boundary_inner` call), with
+    /// zero double-counting across repeated flushes, while a synchronous Tier 3 refusal counts
+    /// once and a successful direct-to-SSD landing leaves `publications_refused` at `0`.
+    #[test]
+    fn async_direct_to_ssd_failures_advance_governor_publications_refused_exactly_once() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
+            return;
+        }
+        use crate::cache_limit::CacheLimitCoordinator;
+        use crate::engine::governor::governor::{Governor, ModelRegistration};
+
+        const ACTIVE: u64 = 16 << 20;
+        const RESERVE: u64 = 32 << 20;
+        let fx =
+            StateDiskTestFixture::new("r3-f3-gov-refusal", b"r3-f3-gov-refusal-v1", Some(10.0));
+        let mut s = fx.open(64u64 << 20, Some(RESERVE));
+        let hc = Arc::new(CacheLimitCoordinator::new_for_test());
+        s.store.attach_host_budget_to(Arc::clone(&hc));
+
+        let toks_blob: Vec<u32> = (9000u32..9064u32).collect();
+        let toks_chain: Vec<u32> = (9100u32..9164u32).collect();
+        let toks_ok: Vec<u32> = (9200u32..9264u32).collect();
+        let toks_crit: Vec<u32> = (9300u32..9364u32).collect();
+        s.coord.reset_scheduled_request(1).unwrap();
+        s.coord.record_tokens_all(1, &toks_blob).unwrap();
+        s.coord.reset_scheduled_request(2).unwrap();
+        s.coord.record_tokens_all(2, &toks_chain).unwrap();
+        s.coord.reset_scheduled_request(3).unwrap();
+        s.coord.record_tokens_all(3, &toks_ok).unwrap();
+        s.coord.reset_scheduled_request(4).unwrap();
+        s.coord.record_tokens_all(4, &toks_crit).unwrap();
+
+        let io = SwitchableGovernorIo::new(Arc::clone(&hc), ACTIVE, 0, Pressure::Warning, false);
+        let gov = Governor::new(
+            Arc::clone(&io) as Arc<dyn crate::engine::governor::governor::GovernorIo>
+        );
+        let _reg = gov
+            .register_model(ModelRegistration {
+                model_id: 231,
+                hard_budget: 512 << 20,
+                untracked: 0,
+                page_bytes: 1 << 20,
+            })
+            .unwrap();
+
+        // 1. Async state-blob failure -> `flush_direct_failures_to_governor` advances
+        //    `gov.publications_refused(231)` from 0 to exact 1, and repeated flushes keep it at 1.
+        let pause = s.manager().pause_writer_for_test().expect("pause writer");
+        let id_blob_fail = s
+            .store
+            .capture_boundary_with_window_and_options(
+                &mut s.coord,
+                &fx.conv,
+                1,
+                &toks_blob,
+                64,
+                771,
+                StateClass::Ordinary,
+                None,
+                Some((&gov, 231)),
+                CaptureOptions::default(),
+            )
+            .expect("queued blob fail")
+            .expect("id_blob_fail");
+        assert_eq!(gov.publications_refused(231), 0);
+        s.set_writer_space(1 << 20, RESERVE, None);
+        drop(pause);
+        s.await_writing("direct-to-SSD blob write must fail");
+        s.clear_space_override(true);
+        assert!(s.store.store.get(id_blob_fail).is_none());
+        assert_eq!(s.store.disk_counters().publication_refusals, 1);
+
+        s.store.flush_direct_failures_to_governor(&gov, 231);
+        assert_eq!(
+            gov.publications_refused(231),
+            1,
+            "async blob write failure must advance Governor::publications_refused by exact 1"
+        );
+        s.store.flush_direct_failures_to_governor(&gov, 231);
+        assert_eq!(
+            gov.publications_refused(231),
+            1,
+            "repeated flush_direct_failures_to_governor must not double-count"
+        );
+
+        // 2. Async KV-chain failure -> blob lands (`chain_owed == true`), then `chain_step` fails.
+        //    Calling the next `capture_boundary_with_window_and_options` flushes that failure into
+        //    `gov.publications_refused(231)` (advancing 1 -> 2), while the new direct-to-SSD save
+        //    (`id_ok`) succeeds cleanly so the count stays at exact 2!
+        let id_chain_fail = s
+            .store
+            .capture_boundary_with_window_and_options(
+                &mut s.coord,
+                &fx.conv,
+                2,
+                &toks_chain,
+                64,
+                772,
+                StateClass::Ordinary,
+                None,
+                Some((&gov, 231)),
+                CaptureOptions::default(),
+            )
+            .expect("queued chain fail")
+            .expect("id_chain_fail");
+        s.await_writing("blob must land before KV chain fails");
+        assert!(
+            s.entry(id_chain_fail)
+                .disk()
+                .is_some_and(|c| c.landed && c.chain_owed)
+        );
+        assert_eq!(gov.publications_refused(231), 1);
+
+        s.set_writer_space(64 << 20, RESERVE, None);
+        let dl_chain = test_deadline(10);
+        while s.store.store.get(id_chain_fail).is_some() {
+            assert!(
+                Instant::now() < dl_chain,
+                "timed out waiting for chain fail"
+            );
+            let _ = s.store.chain_step(&s.coord, dl_chain);
+            let _ = s.disk().await_landing(dl_chain);
+            let _ = s.store.poll_offload(&s.coord);
+        }
+        s.clear_space_override(true);
+        assert_eq!(s.store.disk_counters().publication_refusals, 2);
+
+        // Next capture drains prior async failure into `gov` and succeeds on SSD (`id_ok`).
+        let id_ok = s
+            .store
+            .capture_boundary_with_window_and_options(
+                &mut s.coord,
+                &fx.conv,
+                3,
+                &toks_ok,
+                64,
+                773,
+                StateClass::Ordinary,
+                None,
+                Some((&gov, 231)),
+                CaptureOptions::default(),
+            )
+            .expect("succeeding direct-to-SSD capture")
+            .expect("id_ok");
+        assert_eq!(
+            gov.publications_refused(231),
+            2,
+            "capture_boundary_inner must flush prior async KV-chain failure into Governor (exact +1)"
+        );
+        assert!(s.flush(10));
+        assert!(
+            s.entry(id_ok)
+                .disk()
+                .is_some_and(|c| c.landed && !c.chain_owed)
+        );
+        s.store.flush_direct_failures_to_governor(&gov, 231);
+        assert_eq!(
+            gov.publications_refused(231),
+            2,
+            "successful direct-to-SSD landing must NOT increment Governor::publications_refused"
+        );
+
+        // 3. Synchronous Tier 3 refusal (`Pressure::Critical`) increments by exact 1 and does not
+        //    queue an unreported failure (so flushing afterwards never double-counts).
+        io.set_pressure(Pressure::Critical);
+        let crit_res = s
+            .store
+            .capture_boundary_with_window_and_options(
+                &mut s.coord,
+                &fx.conv,
+                4,
+                &toks_crit,
+                64,
+                774,
+                StateClass::Ordinary,
+                None,
+                Some((&gov, 231)),
+                CaptureOptions::default(),
+            )
+            .expect("critical refusal must not error");
+        assert!(crit_res.is_none());
+        assert_eq!(gov.publications_refused(231), 3);
+        s.store.flush_direct_failures_to_governor(&gov, 231);
+        assert_eq!(
+            gov.publications_refused(231),
+            3,
+            "synchronous Tier 3 refusal must not be double-counted on flush"
+        );
+
+        // 4. Clean model with a succeeding direct-to-SSD save keeps `publications_refused == 0`.
+        let _reg_ok = gov
+            .register_model(ModelRegistration {
+                model_id: 232,
+                hard_budget: 512 << 20,
+                untracked: 0,
+                page_bytes: 1 << 20,
+            })
+            .unwrap();
+        io.set_pressure(Pressure::Warning);
+        let id_clean = s
+            .store
+            .capture_boundary_with_window_and_options(
+                &mut s.coord,
+                &fx.conv,
+                4,
+                &toks_crit,
+                64,
+                775,
+                StateClass::Ordinary,
+                None,
+                Some((&gov, 232)),
+                CaptureOptions::default(),
+            )
+            .expect("clean direct-to-SSD capture")
+            .expect("id_clean");
+        assert!(s.flush(10));
+        assert!(
+            s.entry(id_clean)
+                .disk()
+                .is_some_and(|c| c.landed && !c.chain_owed)
+        );
+        s.store.flush_direct_failures_to_governor(&gov, 232);
+        assert_eq!(
+            gov.publications_refused(232),
+            0,
+            "clean direct-to-SSD landing must leave Governor::publications_refused at 0"
+        );
+        assert!(s.close());
+    }
+
+    /// Codex Round 4 Finding 1 regression (`state_disk.rs`):
+    /// While a direct-to-SSD replacement write (`keep_prev_checkpoint: false`) is tracked in
+    /// `PendingDirectPublish`, `_prev_hold` MUST pin `retire_prev_cp`'s SSD state blob AND full
+    /// Global KV chain against `MakeRoom::Evict` for BOTH:
+    /// 1. Tight SSD quota refusing `cp2`'s state blob write (`cp1 + cp2_blob > quota`),
+    /// 2. Tight SSD quota allowing `cp2`'s state blob to land (`chain_owed == true`) and refusing
+    ///    `cp2`'s subsequent KV chain block write (`cp1 + cp2_blob + k1 > quota`),
+    /// 3. Case A forwarding of `retire_prev_cp` + `_prev_hold` across `cp1 -> cp2 -> cp3` when
+    ///    `cp2` fails while `cp3` is still pending, followed by Case B releasing `_prev_hold` and
+    ///    retiring `cp1` cleanly once `cp3` becomes durable.
+    #[test]
+    fn direct_to_ssd_replacement_holds_prev_cp_against_tight_quota_eviction() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
+            return;
+        }
+        use crate::cache_limit::CacheLimitCoordinator;
+        use crate::engine::governor::governor::{Governor, ModelRegistration};
+
+        const ACTIVE: u64 = 16 << 20;
+        const RESERVE: u64 = 4096;
+        const SALT: u64 = 781;
+
+        let fx = StateDiskTestFixture::new("r4-f1-prev-hold", b"r4-f1-prev-hold-v1", Some(10.0))
+            .with_paged(2048, 4);
+        let toks: Vec<u32> = (9500u32..9596u32).collect();
+        let query_32: Vec<u32> = (9500u32..9533u32).collect();
+
+        let drain_entry = |s: &mut TestSession, id: EntryId, msg: &str| {
+            let dl = test_deadline(10);
+            while s.disk().writing()
+                || s.store
+                    .store
+                    .get(id)
+                    .is_some_and(|e| e.disk().is_some_and(|c| !c.landed || c.chain_owed))
+            {
+                assert!(Instant::now() < dl, "timed out: {msg}");
+                let _ = s.store.chain_step(&s.coord, dl);
+                let _ = s.disk().await_landing(dl);
+                let _ = s.store.poll_offload(&s.coord);
+            }
+        };
+
+        // 0. Measure exact on-disk footprints for cp1 (depth 32: s1 + k0) and cp2 (depth 64:
+        //    s2 + k0 + k1) so tight-quota thresholds below are exact regardless of architecture.
+        let (cp1_footprint, cp2_blob_bytes, k1_bytes, cp2_footprint) = {
+            let mut m = fx.open_in(
+                fx.subdir("measure"),
+                64u64 << 20,
+                fx.draft_id,
+                Some(RESERVE),
+            );
+            let hc = Arc::new(CacheLimitCoordinator::new_for_test());
+            m.store.attach_host_budget_to(Arc::clone(&hc));
+            m.coord.reset_scheduled_request(1).unwrap();
+            m.coord.record_tokens_all(1, &toks).unwrap();
+            let io =
+                SwitchableGovernorIo::new(Arc::clone(&hc), ACTIVE, 0, Pressure::Warning, false);
+            let gov = Governor::new(
+                Arc::clone(&io) as Arc<dyn crate::engine::governor::governor::GovernorIo>
+            );
+            let _reg = gov
+                .register_model(ModelRegistration {
+                    model_id: 240,
+                    hard_budget: 512 << 20,
+                    untracked: 0,
+                    page_bytes: 1 << 20,
+                })
+                .unwrap();
+
+            let cp1 = m
+                .store
+                .capture_boundary_with_window_and_options(
+                    &mut m.coord,
+                    &fx.conv,
+                    1,
+                    &toks,
+                    32,
+                    SALT,
+                    StateClass::Checkpoint,
+                    None,
+                    Some((&gov, 240)),
+                    CaptureOptions {
+                        keep_prev_checkpoint: false,
+                        ..CaptureOptions::default()
+                    },
+                )
+                .unwrap()
+                .expect("measure cp1");
+            drain_entry(&mut m, cp1, "measure cp1");
+            let cp1_fp = m.manager().total_bytes();
+            let cp1_blob = m.disk_copy(cp1).bytes;
+
+            let cp2 = m
+                .store
+                .capture_boundary_with_window_and_options(
+                    &mut m.coord,
+                    &fx.conv,
+                    1,
+                    &toks,
+                    64,
+                    SALT,
+                    StateClass::Checkpoint,
+                    None,
+                    Some((&gov, 240)),
+                    CaptureOptions {
+                        keep_prev_checkpoint: false,
+                        ..CaptureOptions::default()
+                    },
+                )
+                .unwrap()
+                .expect("measure cp2");
+            m.await_writing("measure cp2 blob");
+            let after_cp2_blob = m.manager().total_bytes();
+            let cp2_blob = after_cp2_blob
+                .checked_sub(cp1_fp)
+                .expect("cp2 blob must add bytes alongside cp1");
+            drain_entry(&mut m, cp2, "measure cp2 chain");
+            // cp1 blob was retired when cp2 committed, so total_bytes == cp2_footprint (s2+k0+k1).
+            let cp2_fp = m.manager().total_bytes();
+            let k1 = cp2_fp
+                .checked_sub(cp1_fp - cp1_blob + cp2_blob)
+                .expect("k1 block bytes must be positive");
+            assert!(cp1_fp > 0 && cp2_blob > 0 && k1 > 0 && cp2_fp > cp1_fp);
+            assert!(m.close());
+            (cp1_fp, cp2_blob, k1, cp2_fp)
+        };
+
+        // 1. Tight quota (blob stage): fits cp2 alone (`cp2_footprint + 4096`), strictly less than
+        //    `cp1_footprint + cp2_blob_bytes`, so `cp1` and `cp2`'s blob cannot coexist on SSD.
+        {
+            let quota_blob = cp2_footprint.saturating_add(4096);
+            assert!(
+                quota_blob < cp1_footprint.saturating_add(cp2_blob_bytes),
+                "blob-stage quota ({quota_blob}) must be < cp1 ({cp1_footprint}) + cp2_blob ({cp2_blob_bytes})"
+            );
+            let mut s = fx.open_in(
+                fx.subdir("tight-blob"),
+                quota_blob,
+                fx.draft_id,
+                Some(RESERVE),
+            );
+            let hc = Arc::new(CacheLimitCoordinator::new_for_test());
+            s.store.attach_host_budget_to(Arc::clone(&hc));
+            s.coord.reset_scheduled_request(1).unwrap();
+            s.coord.record_tokens_all(1, &toks).unwrap();
+            let io =
+                SwitchableGovernorIo::new(Arc::clone(&hc), ACTIVE, 0, Pressure::Warning, false);
+            let gov = Governor::new(
+                Arc::clone(&io) as Arc<dyn crate::engine::governor::governor::GovernorIo>
+            );
+            let _reg = gov
+                .register_model(ModelRegistration {
+                    model_id: 241,
+                    hard_budget: 512 << 20,
+                    untracked: 0,
+                    page_bytes: 1 << 20,
+                })
+                .unwrap();
+
+            let cp1 = s
+                .store
+                .capture_boundary_with_window_and_options(
+                    &mut s.coord,
+                    &fx.conv,
+                    1,
+                    &toks,
+                    32,
+                    SALT,
+                    StateClass::Checkpoint,
+                    None,
+                    Some((&gov, 241)),
+                    CaptureOptions {
+                        keep_prev_checkpoint: false,
+                        ..CaptureOptions::default()
+                    },
+                )
+                .unwrap()
+                .expect("cp1 direct-to-SSD");
+            drain_entry(&mut s, cp1, "cp1 durable");
+            assert!(s.entry(cp1).ram().is_none());
+            assert!(
+                s.entry(cp1)
+                    .disk()
+                    .is_some_and(|c| c.landed && !c.chain_owed)
+            );
+            let cp1_blob_key = s.disk_copy(cp1).key;
+            let cp1_kv_keys = s.disk().engine.kv_chain_keys(s.entry(cp1));
+            let (expected_cp1, from_ssd) = s
+                .store
+                .load_anchor(&s.coord, cp1)
+                .expect("load baseline cp1 from SSD");
+            assert!(from_ssd);
+
+            // Pause writer to verify `_prev_hold` pins cp1's blob and KV chain BEFORE write runs.
+            let pause = s.manager().pause_writer_for_test().expect("pause writer");
+            let cp2 = s
+                .store
+                .capture_boundary_with_window_and_options(
+                    &mut s.coord,
+                    &fx.conv,
+                    1,
+                    &toks,
+                    64,
+                    SALT,
+                    StateClass::Checkpoint,
+                    None,
+                    Some((&gov, 241)),
+                    CaptureOptions {
+                        keep_prev_checkpoint: false,
+                        ..CaptureOptions::default()
+                    },
+                )
+                .unwrap()
+                .expect("cp2 enqueued");
+            assert_ne!(cp2, cp1);
+            assert!(
+                s.manager().is_held_for_test(&cp1_blob_key),
+                "cp1 blob must be held while replacement cp2 is in flight"
+            );
+            for k in &cp1_kv_keys {
+                assert!(
+                    s.manager().is_held_for_test(k),
+                    "cp1 KV chain block must be held while replacement cp2 is in flight"
+                );
+            }
+            drop(pause);
+            s.await_writing("cp2 blob must be refused under tight quota");
+
+            assert!(
+                s.store.store.get(cp2).is_none(),
+                "refused replacement cp2 must be removed"
+            );
+            assert_eq!(
+                s.manager().stats().evictions,
+                0,
+                "tight-quota refusal must perform ZERO evictions"
+            );
+            assert!(
+                s.manager()
+                    .contains_in(&cp1_blob_key, ColdGroup::DFlash2State),
+                "cp1 SSD blob must never be evicted by cp2"
+            );
+            for k in &cp1_kv_keys {
+                assert!(
+                    s.manager().contains_in(k, ColdGroup::Kv),
+                    "cp1 KV chain block must never be evicted by cp2"
+                );
+            }
+            assert!(
+                !s.manager().is_held_for_test(&cp1_blob_key),
+                "cp1 blob hold must be released after cp2 fails"
+            );
+            for k in &cp1_kv_keys {
+                assert!(
+                    !s.manager().is_held_for_test(k),
+                    "cp1 KV hold must be released after cp2 fails"
+                );
+            }
+            assert_eq!(
+                s.store.seq_checkpoints.get(&1),
+                Some(&cp1),
+                "seq_checkpoints[1] must restore to cp1"
+            );
+            assert!(s.disk().pending_direct_publishes.is_empty());
+            s.store.flush_direct_failures_to_governor(&gov, 241);
+            assert_eq!(
+                gov.publications_refused(241),
+                1,
+                "failed tight-quota replacement must advance gov.publications_refused"
+            );
+
+            // Purge hot KV so restorability + decode strictly verify SSD blob + SSD KV chain.
+            s.coord.release_all_and_purge().unwrap();
+            assert!(
+                s.store.is_restorable(&s.coord, cp1),
+                "cp1 must remain restorable from SSD after cp2 tight-quota failure"
+            );
+            assert_eq!(
+                s.store
+                    .lookup_deepest_restorable(&s.coord, &query_32, SALT)
+                    .map(|h| (h.id, h.depth)),
+                Some((cp1, 32))
+            );
+            let (restored_cp1, from_ssd) = s
+                .store
+                .load_anchor(&s.coord, cp1)
+                .expect("cp1 must decode from SSD");
+            assert!(from_ssd);
+            assert_eq!(restored_cp1.swa_data, expected_cp1.swa_data);
+            assert_eq!(restored_cp1.conv_data, expected_cp1.conv_data);
+            assert_eq!(restored_cp1.draft_window, expected_cp1.draft_window);
+            // Quota refusal leaves writer healthy (`takes_tracked_writes() == true`); drain the
+            // failure window barrier so subsequent `close()` verifies clean shutdown.
+            assert!(s.manager().takes_tracked_writes());
+            assert!(!s.manager().drain(Duration::from_secs(5)));
+            assert!(s.close());
+        }
+
+        // 2. Tight quota (KV-chain stage): fits `cp1 + cp2_blob` so `cp2`'s state blob lands with
+        //    `chain_owed == true`, then strictly `< cp1 + cp2_blob + k1` so `cp2`'s KV chain write
+        //    cannot fit without evicting `cp1`!
+        {
+            let quota_chain = cp1_footprint
+                .saturating_add(cp2_blob_bytes)
+                .saturating_add(k1_bytes / 2);
+            assert!(
+                quota_chain >= cp1_footprint.saturating_add(cp2_blob_bytes)
+                    && quota_chain
+                        < cp1_footprint
+                            .saturating_add(cp2_blob_bytes)
+                            .saturating_add(k1_bytes),
+                "chain-stage quota ({quota_chain}) must fit cp1+cp2_blob but not +k1"
+            );
+            let mut s = fx.open_in(
+                fx.subdir("tight-chain"),
+                quota_chain,
+                fx.draft_id,
+                Some(RESERVE),
+            );
+            let hc = Arc::new(CacheLimitCoordinator::new_for_test());
+            s.store.attach_host_budget_to(Arc::clone(&hc));
+            s.coord.reset_scheduled_request(1).unwrap();
+            s.coord.record_tokens_all(1, &toks).unwrap();
+            let io =
+                SwitchableGovernorIo::new(Arc::clone(&hc), ACTIVE, 0, Pressure::Warning, false);
+            let gov = Governor::new(
+                Arc::clone(&io) as Arc<dyn crate::engine::governor::governor::GovernorIo>
+            );
+            let _reg = gov
+                .register_model(ModelRegistration {
+                    model_id: 242,
+                    hard_budget: 512 << 20,
+                    untracked: 0,
+                    page_bytes: 1 << 20,
+                })
+                .unwrap();
+
+            let cp1 = s
+                .store
+                .capture_boundary_with_window_and_options(
+                    &mut s.coord,
+                    &fx.conv,
+                    1,
+                    &toks,
+                    32,
+                    SALT,
+                    StateClass::Checkpoint,
+                    None,
+                    Some((&gov, 242)),
+                    CaptureOptions {
+                        keep_prev_checkpoint: false,
+                        ..CaptureOptions::default()
+                    },
+                )
+                .unwrap()
+                .expect("cp1 direct-to-SSD");
+            drain_entry(&mut s, cp1, "cp1 durable");
+            let cp1_blob_key = s.disk_copy(cp1).key;
+            let cp1_kv_keys = s.disk().engine.kv_chain_keys(s.entry(cp1));
+            let (expected_cp1, from_ssd) = s.store.load_anchor(&s.coord, cp1).unwrap();
+            assert!(from_ssd);
+
+            let cp2 = s
+                .store
+                .capture_boundary_with_window_and_options(
+                    &mut s.coord,
+                    &fx.conv,
+                    1,
+                    &toks,
+                    64,
+                    SALT,
+                    StateClass::Checkpoint,
+                    None,
+                    Some((&gov, 242)),
+                    CaptureOptions {
+                        keep_prev_checkpoint: false,
+                        ..CaptureOptions::default()
+                    },
+                )
+                .unwrap()
+                .expect("cp2 enqueued");
+            s.await_writing("cp2 blob must land while KV chain stays owed");
+            assert!(
+                s.entry(cp2)
+                    .disk()
+                    .is_some_and(|c| c.landed && c.chain_owed),
+                "cp2 blob must land with chain_owed == true"
+            );
+            // Even after `PendingWrite` drops its hold on blob landing, `PendingDirectPublish._prev_hold`
+            // MUST still hold `cp1`'s blob and KV chain while `chain_owed == true`!
+            assert!(
+                s.manager().is_held_for_test(&cp1_blob_key),
+                "cp1 blob must remain held while cp2 has chain_owed == true"
+            );
+            for k in &cp1_kv_keys {
+                assert!(
+                    s.manager().is_held_for_test(k),
+                    "cp1 KV chain must remain held while cp2 has chain_owed == true"
+                );
+            }
+
+            // Drive `chain_step` + `poll_offload`: `k1` write must be refused by tight quota
+            // without evicting `cp1`, dropping `cp2` and rolling back to `cp1`!
+            let dl = test_deadline(10);
+            while s.store.store.get(cp2).is_some() {
+                assert!(
+                    Instant::now() < dl,
+                    "timed out waiting for cp2 KV chain refusal"
+                );
+                let _ = s.store.chain_step(&s.coord, dl);
+                let _ = s.disk().await_landing(dl);
+                let _ = s.store.poll_offload(&s.coord);
+            }
+
+            assert_eq!(
+                s.manager().stats().evictions,
+                0,
+                "KV-chain tight-quota refusal must perform ZERO evictions"
+            );
+            assert!(
+                s.manager()
+                    .contains_in(&cp1_blob_key, ColdGroup::DFlash2State)
+            );
+            for k in &cp1_kv_keys {
+                assert!(s.manager().contains_in(k, ColdGroup::Kv));
+            }
+            assert!(!s.manager().is_held_for_test(&cp1_blob_key));
+            for k in &cp1_kv_keys {
+                assert!(!s.manager().is_held_for_test(k));
+            }
+            assert_eq!(s.store.seq_checkpoints.get(&1), Some(&cp1));
+            assert!(s.disk().pending_direct_publishes.is_empty());
+            s.store.flush_direct_failures_to_governor(&gov, 242);
+            assert_eq!(gov.publications_refused(242), 1);
+
+            s.coord.release_all_and_purge().unwrap();
+            assert!(s.store.is_restorable(&s.coord, cp1));
+            let (restored_cp1, from_ssd) = s.store.load_anchor(&s.coord, cp1).unwrap();
+            assert!(from_ssd);
+            assert_eq!(restored_cp1.swa_data, expected_cp1.swa_data);
+            assert_eq!(restored_cp1.conv_data, expected_cp1.conv_data);
+            assert_eq!(restored_cp1.draft_window, expected_cp1.draft_window);
+            // Quota refusal leaves writer healthy (`takes_tracked_writes() == true`); drain the
+            // failure window barrier so subsequent `close()` verifies clean shutdown.
+            assert!(s.manager().takes_tracked_writes());
+            assert!(!s.manager().drain(Duration::from_secs(5)));
+            assert!(s.close());
+        }
+
+        // 3. Case A forwarding (`cp1 -> cp2 -> cp3`) + Case B clean hold release & retire:
+        //    When `cp2` (replacing `cp1`) fails on KV chain while `cp3` (replacing `cp2`) is still
+        //    pending, `cp1`'s `_prev_hold` MUST transfer onto `cp3` without dropping; once `cp3`
+        //    becomes durable, `_prev_hold` drops and `cp1` is cleanly retired from SSD.
+        {
+            let mut s = fx.open_in(
+                fx.subdir("forward-hold"),
+                64u64 << 20,
+                fx.draft_id,
+                Some(32 << 20),
+            );
+            let hc = Arc::new(CacheLimitCoordinator::new_for_test());
+            s.store.attach_host_budget_to(Arc::clone(&hc));
+            s.coord.reset_scheduled_request(1).unwrap();
+            s.coord.record_tokens_all(1, &toks).unwrap();
+            let io =
+                SwitchableGovernorIo::new(Arc::clone(&hc), ACTIVE, 0, Pressure::Warning, false);
+            let gov = Governor::new(
+                Arc::clone(&io) as Arc<dyn crate::engine::governor::governor::GovernorIo>
+            );
+            let _reg = gov
+                .register_model(ModelRegistration {
+                    model_id: 243,
+                    hard_budget: 512 << 20,
+                    untracked: 0,
+                    page_bytes: 1 << 20,
+                })
+                .unwrap();
+
+            let cp1 = s
+                .store
+                .capture_boundary_with_window_and_options(
+                    &mut s.coord,
+                    &fx.conv,
+                    1,
+                    &toks,
+                    32,
+                    SALT,
+                    StateClass::Checkpoint,
+                    None,
+                    Some((&gov, 243)),
+                    CaptureOptions {
+                        keep_prev_checkpoint: false,
+                        ..CaptureOptions::default()
+                    },
+                )
+                .unwrap()
+                .expect("cp1");
+            drain_entry(&mut s, cp1, "cp1 durable");
+            let cp1_blob_key = s.disk_copy(cp1).key;
+            let cp1_kv_keys = s.disk().engine.kv_chain_keys(s.entry(cp1));
+
+            let cp2 = s
+                .store
+                .capture_boundary_with_window_and_options(
+                    &mut s.coord,
+                    &fx.conv,
+                    1,
+                    &toks,
+                    64,
+                    SALT,
+                    StateClass::Checkpoint,
+                    None,
+                    Some((&gov, 243)),
+                    CaptureOptions {
+                        keep_prev_checkpoint: false,
+                        ..CaptureOptions::default()
+                    },
+                )
+                .unwrap()
+                .expect("cp2");
+            s.await_writing("cp2 blob land");
+            assert!(
+                s.entry(cp2)
+                    .disk()
+                    .is_some_and(|c| c.landed && c.chain_owed)
+            );
+
+            let cp3 = s
+                .store
+                .capture_boundary_with_window_and_options(
+                    &mut s.coord,
+                    &fx.conv,
+                    1,
+                    &toks,
+                    96,
+                    SALT,
+                    StateClass::Checkpoint,
+                    None,
+                    Some((&gov, 243)),
+                    CaptureOptions {
+                        keep_prev_checkpoint: false,
+                        ..CaptureOptions::default()
+                    },
+                )
+                .unwrap()
+                .expect("cp3");
+            s.await_writing("cp3 blob land");
+            assert!(
+                s.entry(cp3)
+                    .disk()
+                    .is_some_and(|c| c.landed && c.chain_owed)
+            );
+            assert_eq!(s.disk().pending_direct_publishes.len(), 2);
+
+            // Fail `cp2`'s KV chain (oldest reclaimed entry is picked first by `chain_step`).
+            // Keep `writer_avail` well below `reserve` so `evict_for_write_for` refuses `k1`
+            // immediately with zero evictions, leaving `cp3`'s landed blob intact while `cp2` fails.
+            s.set_writer_space(64 << 20, 1 << 20, None);
+            let dl_fail = test_deadline(10);
+            while s.store.store.get(cp2).is_some() {
+                assert!(Instant::now() < dl_fail, "timed out failing cp2 KV chain");
+                let _ = s.store.chain_step(&s.coord, dl_fail);
+                let _ = s.disk().await_landing(dl_fail);
+                let _ = s.store.poll_offload(&s.coord);
+            }
+            s.clear_space_override(true);
+
+            // `cp2` failed -> `cp1` and its `_prev_hold` MUST have forwarded onto `cp3`!
+            assert_eq!(s.disk().pending_direct_publishes.len(), 1);
+            assert_eq!(s.disk().pending_direct_publishes[0].id, cp3);
+            assert_eq!(
+                s.disk().pending_direct_publishes[0].retire_prev_cp,
+                Some(cp1)
+            );
+            assert!(
+                s.manager().is_held_for_test(&cp1_blob_key),
+                "cp1 blob hold must transfer onto cp3 when intermediate cp2 fails"
+            );
+            for k in &cp1_kv_keys {
+                assert!(
+                    s.manager().is_held_for_test(k),
+                    "cp1 KV chain hold must transfer onto cp3 when intermediate cp2 fails"
+                );
+            }
+            s.store.flush_direct_failures_to_governor(&gov, 243);
+            assert_eq!(gov.publications_refused(243), 1);
+
+            // Now let `cp3` finish durably: Case B drops `_prev_hold` and retires `cp1` cleanly.
+            drain_entry(&mut s, cp3, "cp3 durable");
+            assert!(s.disk().pending_direct_publishes.is_empty());
+            assert!(
+                s.store.store.get(cp1).is_none(),
+                "cp1 must be retired once cp3 commits"
+            );
+            assert!(
+                !s.manager()
+                    .contains_in(&cp1_blob_key, ColdGroup::DFlash2State),
+                "cp1 SSD blob must be unlinked on Case B retire"
+            );
+            assert!(
+                !s.manager().is_held_for_test(&cp1_blob_key),
+                "cp1 blob hold must be released on Case B commit"
+            );
+            for k in &cp1_kv_keys {
+                assert!(
+                    !s.manager().is_held_for_test(k),
+                    "cp1 KV hold must be released on Case B commit"
+                );
+            }
+            assert_eq!(s.store.seq_checkpoints.get(&1), Some(&cp3));
+            assert!(s.store.is_restorable(&s.coord, cp3));
+            assert!(s.close());
+        }
+    }
+
+    /// Codex Round 5 Finding 2 regression (`state_disk.rs`):
+    /// While lane 1's direct-to-SSD replacement checkpoint `cp2` is still pending (`!landed` OR
+    /// `landed && chain_owed`), its RAM rollback predecessor `cp1` (`retire_prev_cp == Some(cp1)`)
+    /// MUST be protected from BOTH:
+    /// 1. `trim_ram_to_cap` (Priority 1 checkpoint retirement), AND
+    /// 2. Another lane's Tier 1 `EngineBudget` reclaim (`reclaim_store_ram_for_capture`).
+    ///
+    /// When `cp2`'s KV-chain write subsequently fails, `cp1` MUST remain intact, restored as
+    /// `seq_checkpoints[1]`, and restorable from RAM.
+    #[test]
+    fn reclaim_and_trim_preserve_ram_retire_prev_cp_while_ssd_replacement_in_flight() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
+            return;
+        }
+        use crate::cache_limit::CacheLimitCoordinator;
+        use crate::engine::governor::governor::{Governor, ModelRegistration};
+
+        const ACTIVE: u64 = 16 << 20;
+        const RESERVE: u64 = 32 << 20;
+        const SALT_LANE1: u64 = 791;
+        const SALT_LANE2_A: u64 = 792;
+        const SALT_LANE2_B: u64 = 793;
+
+        let fx = StateDiskTestFixture::new(
+            "r5-f2-protect-retire-prev-cp",
+            b"r5-f2-protect-retire-prev-cp-v1",
+            Some(10.0),
+        );
+        let mut s = fx.open(64u64 << 20, Some(RESERVE));
+        let hc = Arc::new(CacheLimitCoordinator::new_for_test());
+        s.store.attach_host_budget_to(Arc::clone(&hc));
+
+        let toks_lane1: Vec<u32> = (9600u32..9664u32).collect();
+        let query_lane1: Vec<u32> = (9600u32..9633u32).collect();
+        let toks_lane2_a: Vec<u32> = (9700u32..9732u32).collect();
+        let toks_lane2_b: Vec<u32> = (9800u32..9832u32).collect();
+
+        s.coord.reset_scheduled_request(1).unwrap();
+        s.coord.record_tokens_all(1, &toks_lane1).unwrap();
+        s.coord.reset_scheduled_request(2).unwrap();
+        s.coord.record_tokens_all(2, &toks_lane2_a).unwrap();
+        s.coord.reset_scheduled_request(3).unwrap();
+        s.coord.record_tokens_all(3, &toks_lane2_b).unwrap();
+
+        let peak_32 = (s.geom.live_swa_bytes(32).unwrap() as u64)
+            + s.geom.conv_span_bytes
+            + crate::disk_tier::store::lineage_bytes(32, 1);
+
+        let io = SwitchableGovernorIo::new(Arc::clone(&hc), ACTIVE, 0, Pressure::Normal, false);
+        let gov_lane1 = Governor::new(
+            Arc::clone(&io) as Arc<dyn crate::engine::governor::governor::GovernorIo>
+        );
+        let _reg_lane1 = gov_lane1
+            .register_model(ModelRegistration {
+                model_id: 251,
+                hard_budget: 512 << 20,
+                untracked: 0,
+                page_bytes: 1 << 20,
+            })
+            .unwrap();
+
+        // 1. Lane 1 captures RAM-only checkpoint `cp1` at depth 32 under `Pressure::Normal`.
+        let cp1 = s
+            .store
+            .capture_boundary_with_window_and_options(
+                &mut s.coord,
+                &fx.conv,
+                1,
+                &toks_lane1,
+                32,
+                SALT_LANE1,
+                StateClass::Checkpoint,
+                None,
+                Some((&gov_lane1, 251)),
+                CaptureOptions {
+                    keep_prev_checkpoint: false,
+                    ..CaptureOptions::default()
+                },
+            )
+            .expect("cp1 capture")
+            .expect("cp1");
+        assert!(s.entry(cp1).checkpoint());
+        assert!(s.entry(cp1).ram().is_some());
+        assert!(s.entry(cp1).disk().is_none());
+        assert_eq!(s.store.seq_checkpoints.get(&1), Some(&cp1));
+
+        // 2. Switch to `Pressure::Warning`, pause writer, and have lane 1 enqueue direct-to-SSD
+        //    replacement checkpoint `cp2` at depth 64 (`keep_prev_checkpoint: false`).
+        io.set_pressure(Pressure::Warning);
+        let pause = s.manager().pause_writer_for_test().expect("pause writer");
+        let cp2 = s
+            .store
+            .capture_boundary_with_window_and_options(
+                &mut s.coord,
+                &fx.conv,
+                1,
+                &toks_lane1,
+                64,
+                SALT_LANE1,
+                StateClass::Checkpoint,
+                None,
+                Some((&gov_lane1, 251)),
+                CaptureOptions {
+                    keep_prev_checkpoint: false,
+                    ..CaptureOptions::default()
+                },
+            )
+            .expect("cp2 direct-to-SSD capture")
+            .expect("cp2");
+        assert_ne!(cp2, cp1);
+        assert!(s.entry(cp2).ram().is_none());
+        assert!(s.entry(cp2).disk().is_some_and(|c| !c.landed));
+        assert_eq!(s.store.seq_checkpoints.get(&1), Some(&cp2));
+        assert_eq!(s.disk().pending_direct_publishes.len(), 1);
+        assert_eq!(s.disk().pending_direct_publishes[0].id, cp2);
+        assert_eq!(
+            s.disk().pending_direct_publishes[0].retire_prev_cp,
+            Some(cp1)
+        );
+
+        // 3a. While `cp2` is `!landed`, `trim_ram_to_cap` MUST NOT retire `cp1`.
+        s.store.set_ram_cap(0);
+        s.store.trim_ram_to_cap(&s.coord, None);
+        assert!(
+            s.store.store.get(cp1).is_some_and(|e| e.ram().is_some()),
+            "trim_ram_to_cap must not retire RAM retire_prev_cp while replacement cp2 is !landed"
+        );
+        assert_eq!(
+            s.disk().pending_direct_publishes[0].retire_prev_cp,
+            Some(cp1)
+        );
+        s.store.set_ram_cap(INKLING2_DEFAULT_RAM_STATES);
+
+        // 3b. While `cp2` is `!landed`, lane 2's tight `EngineBudget` reclaim MUST NOT retire `cp1`
+        //     even though retiring `cp1` alone would cover the 1-byte deficit.
+        io.set_pressure(Pressure::Normal);
+        let gov_lane2_a = Governor::new(
+            Arc::clone(&io) as Arc<dyn crate::engine::governor::governor::GovernorIo>
+        );
+        let _reg_lane2_a = gov_lane2_a
+            .register_model(ModelRegistration {
+                model_id: 252,
+                hard_budget: ACTIVE + hc.registered_pool_bytes() + peak_32 - 1,
+                untracked: 0,
+                page_bytes: 1 << 20,
+            })
+            .unwrap();
+        let res_a = s
+            .store
+            .capture_boundary_with_window_and_options(
+                &mut s.coord,
+                &fx.conv,
+                2,
+                &toks_lane2_a,
+                32,
+                SALT_LANE2_A,
+                StateClass::Ordinary,
+                None,
+                Some((&gov_lane2_a, 252)),
+                CaptureOptions::default(),
+            )
+            .expect("lane 2 capture under tight EngineBudget while cp2 !landed");
+        assert!(
+            res_a.is_none(),
+            "staging is busy and cp1 must not be retired for lane 2 RAM reclaim while cp2 is !landed"
+        );
+        assert!(
+            s.store.store.get(cp1).is_some_and(|e| e.ram().is_some()),
+            "EngineBudget reclaim must not retire RAM retire_prev_cp while replacement cp2 is !landed"
+        );
+
+        // 4. Let ONLY `cp2`'s state blob land so `cp2` is `landed == true && chain_owed == true`
+        //    (staging is now free and `pending_write_id()` is `None`, while `cp2` remains pending).
+        drop(pause);
+        s.await_writing("cp2 state blob must land while KV chain remains owed");
+        assert!(s.disk().pending_write_id().is_none());
+        assert!(
+            s.entry(cp2)
+                .disk()
+                .is_some_and(|c| c.landed && c.chain_owed)
+        );
+        assert_eq!(s.disk().pending_direct_publishes.len(), 1);
+        assert_eq!(s.disk().pending_direct_publishes[0].id, cp2);
+        assert_eq!(
+            s.disk().pending_direct_publishes[0].retire_prev_cp,
+            Some(cp1)
+        );
+
+        // 4a. While `cp2` has `chain_owed == true`, `trim_ram_to_cap` MUST NOT retire `cp1`.
+        s.store.set_ram_cap(0);
+        s.store.trim_ram_to_cap(&s.coord, None);
+        assert!(
+            s.store.store.get(cp1).is_some_and(|e| e.ram().is_some()),
+            "trim_ram_to_cap must not retire RAM retire_prev_cp while replacement cp2 has chain_owed"
+        );
+        assert_eq!(
+            s.disk().pending_direct_publishes[0].retire_prev_cp,
+            Some(cp1)
+        );
+        s.store.set_ram_cap(INKLING2_DEFAULT_RAM_STATES);
+
+        // 4b. While `cp2` has `chain_owed == true`, lane 2's tight `EngineBudget` reclaim MUST NOT
+        //     retire `cp1` either!
+        let gov_lane2_b = Governor::new(
+            Arc::clone(&io) as Arc<dyn crate::engine::governor::governor::GovernorIo>
+        );
+        let _reg_lane2_b = gov_lane2_b
+            .register_model(ModelRegistration {
+                model_id: 253,
+                hard_budget: ACTIVE + hc.registered_pool_bytes() + peak_32 - 1,
+                untracked: 0,
+                page_bytes: 1 << 20,
+            })
+            .unwrap();
+        let res_b = s
+            .store
+            .capture_boundary_with_window_and_options(
+                &mut s.coord,
+                &fx.conv,
+                3,
+                &toks_lane2_b,
+                32,
+                SALT_LANE2_B,
+                StateClass::Ordinary,
+                None,
+                Some((&gov_lane2_b, 253)),
+                CaptureOptions::default(),
+            )
+            .expect("lane 2 capture under tight EngineBudget while cp2 chain_owed");
+        assert!(
+            s.store.store.get(cp1).is_some_and(|e| e.ram().is_some()),
+            "EngineBudget reclaim must not retire RAM retire_prev_cp while replacement cp2 has chain_owed"
+        );
+        if let Some(id_b) = res_b {
+            assert!(
+                s.entry(id_b).ram().is_none(),
+                "lane 2 must not enter RAM by retiring lane 1's rollback checkpoint cp1"
+            );
+            s.await_writing("drain lane 2 Tier 2 direct-to-SSD blob");
+        }
+
+        // 5. Fail `cp2`'s KV-chain write -> `cp2` is dropped, `seq_checkpoints[1]` rolls back to
+        //    `cp1`, and `cp1` remains intact and restorable from RAM!
+        s.set_writer_space(64 << 20, RESERVE, None);
+        let dl_fail = test_deadline(10);
+        while s.store.store.get(cp2).is_some() {
+            assert!(
+                Instant::now() < dl_fail,
+                "timed out waiting for cp2 KV chain failure"
+            );
+            let _ = s.store.chain_step(&s.coord, dl_fail);
+            let _ = s.disk().await_landing(dl_fail);
+            let _ = s.store.poll_offload(&s.coord);
+        }
+        s.clear_space_override(true);
+
+        assert!(s.store.store.get(cp2).is_none());
+        assert_eq!(
+            s.store.seq_checkpoints.get(&1),
+            Some(&cp1),
+            "seq_checkpoints[1] must roll back to intact cp1 after cp2 KV chain fails"
+        );
+        assert!(
+            s.store
+                .store
+                .get(cp1)
+                .is_some_and(|e| e.checkpoint() && e.ram().is_some()),
+            "cp1 must remain intact in RAM after cp2 KV chain fails"
+        );
+        assert!(
+            s.store.is_restorable(&s.coord, cp1),
+            "cp1 must remain restorable after cp2 KV chain fails"
+        );
+        assert_eq!(
+            s.store
+                .lookup_deepest_restorable(&s.coord, &query_lane1, SALT_LANE1)
+                .map(|h| (h.id, h.depth)),
+            Some((cp1, 32)),
+            "deepest restorable lookup for lane 1 must resolve to cp1"
+        );
+        let (_anchor, from_ssd) = s
+            .store
+            .load_anchor(&s.coord, cp1)
+            .expect("cp1 RAM anchor must load cleanly");
+        assert!(!from_ssd, "cp1 must still load directly from RAM");
+        assert!(s.close());
+    }
+
+    /// Codex Round 7 Finding 2 regression (`state_disk.rs`):
+    /// A prompt-junction `Ordinary` direct-to-SSD capture with `keep_prev_checkpoint: true`
+    /// MUST populate `PendingDirectPublish.protect_prev_cp` and hold `prev_cp`'s SSD blob +
+    /// complete Global KV chain on `_prev_hold` BEFORE `enqueue_state(..., MakeRoom::Evict, ...)`:
+    /// 1. Tight SSD quota at blob stage (`cp1 + ord_blob > quota`): `ord` is refused with ZERO
+    ///    evictions, `_prev_hold` releases cleanly, and `cp1` remains bit-exact restorable from SSD.
+    /// 2. Tight SSD quota at KV-chain stage (`cp1 + ord_blob <= quota < cp1 + ord_blob + k1`):
+    ///    `ord`'s blob lands while `_prev_hold` stays pinned, `ord`'s `k1` write fails with ZERO
+    ///    evictions, `_prev_hold` releases cleanly, and `cp1` remains bit-exact restorable from SSD.
+    /// 3. Ample quota (Case B commit): `ord` commits durably, `_prev_hold` releases cleanly, and
+    ///    `cp1` is NOT retired (because `retire_prev_cp == None`), leaving both `cp1` and `ord`
+    ///    restorable from SSD!
+    #[test]
+    fn keep_prev_checkpoint_ordinary_direct_save_holds_prev_cp_against_tight_quota() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
+            return;
+        }
+        use crate::cache_limit::CacheLimitCoordinator;
+        use crate::engine::governor::governor::{Governor, ModelRegistration};
+
+        const ACTIVE: u64 = 16 << 20;
+        const RESERVE: u64 = 4096;
+        const SALT: u64 = 789;
+
+        let fx = StateDiskTestFixture::new(
+            "r7-f2-keep-prev-cp-ord",
+            b"r7-f2-keep-prev-cp-ord-v1",
+            Some(10.0),
+        )
+        .with_paged(2048, 4);
+        let toks: Vec<u32> = (9700u32..9764u32).collect();
+        let query_32: Vec<u32> = (9700u32..9733u32).collect();
+        let query_64: Vec<u32> = (9700u32..9765u32).collect();
+
+        let drain_entry = |s: &mut TestSession, id: EntryId, msg: &str| {
+            let dl = test_deadline(10);
+            while s.disk().writing()
+                || s.store
+                    .store
+                    .get(id)
+                    .is_some_and(|e| e.disk().is_some_and(|c| !c.landed || c.chain_owed))
+            {
+                assert!(Instant::now() < dl, "timed out: {msg}");
+                let _ = s.store.chain_step(&s.coord, dl);
+                let _ = s.disk().await_landing(dl);
+                let _ = s.store.poll_offload(&s.coord);
+            }
+        };
+
+        // 0. Measure exact SSD footprints for cp1 (depth 32: s1 + k0) and ord (depth 64: s2 + k1
+        //    added alongside preserved cp1).
+        let (cp1_footprint, ord_blob_bytes, k1_bytes) = {
+            let mut m = fx.open_in(
+                fx.subdir("measure"),
+                64u64 << 20,
+                fx.draft_id,
+                Some(RESERVE),
+            );
+            let hc = Arc::new(CacheLimitCoordinator::new_for_test());
+            m.store.attach_host_budget_to(Arc::clone(&hc));
+            m.coord.reset_scheduled_request(1).unwrap();
+            m.coord.record_tokens_all(1, &toks).unwrap();
+            let io =
+                SwitchableGovernorIo::new(Arc::clone(&hc), ACTIVE, 0, Pressure::Warning, false);
+            let gov = Governor::new(
+                Arc::clone(&io) as Arc<dyn crate::engine::governor::governor::GovernorIo>
+            );
+            let _reg = gov
+                .register_model(ModelRegistration {
+                    model_id: 260,
+                    hard_budget: 512 << 20,
+                    untracked: 0,
+                    page_bytes: 1 << 20,
+                })
+                .unwrap();
+
+            let cp1 = m
+                .store
+                .capture_boundary_with_window_and_options(
+                    &mut m.coord,
+                    &fx.conv,
+                    1,
+                    &toks,
+                    32,
+                    SALT,
+                    StateClass::Checkpoint,
+                    None,
+                    Some((&gov, 260)),
+                    CaptureOptions {
+                        keep_prev_checkpoint: false,
+                        ..CaptureOptions::default()
+                    },
+                )
+                .unwrap()
+                .expect("measure cp1");
+            drain_entry(&mut m, cp1, "measure cp1");
+            let cp1_fp = m.manager().total_bytes();
+
+            let ord = m
+                .store
+                .capture_boundary_with_window_and_options(
+                    &mut m.coord,
+                    &fx.conv,
+                    1,
+                    &toks,
+                    64,
+                    SALT,
+                    StateClass::Ordinary,
+                    None,
+                    Some((&gov, 260)),
+                    CaptureOptions {
+                        keep_prev_checkpoint: true,
+                        ..CaptureOptions::default()
+                    },
+                )
+                .unwrap()
+                .expect("measure ord");
+            m.await_writing("measure ord blob");
+            let after_ord_blob = m.manager().total_bytes();
+            let ord_blob = after_ord_blob
+                .checked_sub(cp1_fp)
+                .expect("ord blob must add bytes alongside cp1");
+            drain_entry(&mut m, ord, "measure ord chain");
+            // With `keep_prev_checkpoint: true`, cp1 stays intact alongside ord (`s1+k0+s2+k1`).
+            let both_fp = m.manager().total_bytes();
+            let k1 = both_fp
+                .checked_sub(after_ord_blob)
+                .expect("k1 block bytes must be positive");
+            assert!(m.store.store.get(cp1).is_some(), "cp1 must not be retired");
+            assert!(m.store.store.get(ord).is_some(), "ord must be durable");
+            assert!(cp1_fp > 0 && ord_blob > 0 && k1 > 0);
+            assert!(m.close());
+            (cp1_fp, ord_blob, k1)
+        };
+
+        // 1. Tight quota (blob stage): strictly < `cp1 + ord_blob` so both cannot coexist, while
+        //    strictly > `ord_blob + k0` so `MakeRoom::Evict` WOULD evict `cp1` without `_prev_hold`.
+        {
+            let quota_blob = cp1_footprint.saturating_add(ord_blob_bytes / 2);
+            assert!(quota_blob < cp1_footprint.saturating_add(ord_blob_bytes));
+            let mut s = fx.open_in(
+                fx.subdir("tight-blob"),
+                quota_blob,
+                fx.draft_id,
+                Some(RESERVE),
+            );
+            let hc = Arc::new(CacheLimitCoordinator::new_for_test());
+            s.store.attach_host_budget_to(Arc::clone(&hc));
+            s.coord.reset_scheduled_request(1).unwrap();
+            s.coord.record_tokens_all(1, &toks).unwrap();
+            let io =
+                SwitchableGovernorIo::new(Arc::clone(&hc), ACTIVE, 0, Pressure::Warning, false);
+            let gov = Governor::new(
+                Arc::clone(&io) as Arc<dyn crate::engine::governor::governor::GovernorIo>
+            );
+            let _reg = gov
+                .register_model(ModelRegistration {
+                    model_id: 261,
+                    hard_budget: 512 << 20,
+                    untracked: 0,
+                    page_bytes: 1 << 20,
+                })
+                .unwrap();
+
+            let cp1 = s
+                .store
+                .capture_boundary_with_window_and_options(
+                    &mut s.coord,
+                    &fx.conv,
+                    1,
+                    &toks,
+                    32,
+                    SALT,
+                    StateClass::Checkpoint,
+                    None,
+                    Some((&gov, 261)),
+                    CaptureOptions {
+                        keep_prev_checkpoint: false,
+                        ..CaptureOptions::default()
+                    },
+                )
+                .unwrap()
+                .expect("cp1 direct-to-SSD");
+            drain_entry(&mut s, cp1, "cp1 durable");
+            let cp1_blob_key = s.disk_copy(cp1).key;
+            let cp1_kv_keys = s.disk().engine.kv_chain_keys(s.entry(cp1));
+            let (expected_cp1, from_ssd) = s.store.load_anchor(&s.coord, cp1).unwrap();
+            assert!(from_ssd);
+
+            let pause = s.manager().pause_writer_for_test().expect("pause writer");
+            let ord = s
+                .store
+                .capture_boundary_with_window_and_options(
+                    &mut s.coord,
+                    &fx.conv,
+                    1,
+                    &toks,
+                    64,
+                    SALT,
+                    StateClass::Ordinary,
+                    None,
+                    Some((&gov, 261)),
+                    CaptureOptions {
+                        keep_prev_checkpoint: true,
+                        ..CaptureOptions::default()
+                    },
+                )
+                .unwrap()
+                .expect("ord enqueued");
+            assert_ne!(ord, cp1);
+            assert!(
+                s.store.is_protected_by_pending_direct_publish(cp1),
+                "cp1 must be protected while keep_prev_checkpoint Ordinary save is in flight"
+            );
+            assert!(
+                s.manager().is_held_for_test(&cp1_blob_key),
+                "cp1 blob must be held by _prev_hold during keep_prev_checkpoint Ordinary write"
+            );
+            for k in &cp1_kv_keys {
+                assert!(
+                    s.manager().is_held_for_test(k),
+                    "cp1 KV chain block must be held by _prev_hold"
+                );
+            }
+            drop(pause);
+            s.await_writing("ord blob refused under tight quota");
+
+            assert!(s.store.store.get(ord).is_none(), "refused ord removed");
+            assert_eq!(
+                s.manager().stats().evictions,
+                0,
+                "tight-quota refusal must perform ZERO evictions"
+            );
+            assert!(
+                s.manager()
+                    .contains_in(&cp1_blob_key, ColdGroup::DFlash2State),
+                "cp1 SSD blob must survive tight-quota Ordinary save"
+            );
+            for k in &cp1_kv_keys {
+                assert!(s.manager().contains_in(k, ColdGroup::Kv));
+            }
+            assert!(!s.manager().is_held_for_test(&cp1_blob_key));
+            for k in &cp1_kv_keys {
+                assert!(!s.manager().is_held_for_test(k));
+            }
+            assert!(s.disk().pending_direct_publishes.is_empty());
+
+            s.coord.release_all_and_purge().unwrap();
+            assert!(s.store.is_restorable(&s.coord, cp1));
+            assert_eq!(
+                s.store
+                    .lookup_deepest_restorable(&s.coord, &query_32, SALT)
+                    .map(|h| (h.id, h.depth)),
+                Some((cp1, 32))
+            );
+            let (restored_cp1, from_ssd) = s.store.load_anchor(&s.coord, cp1).unwrap();
+            assert!(from_ssd);
+            assert_eq!(restored_cp1.swa_data, expected_cp1.swa_data);
+            assert_eq!(restored_cp1.conv_data, expected_cp1.conv_data);
+            assert_eq!(restored_cp1.draft_window, expected_cp1.draft_window);
+            assert!(!s.manager().drain(Duration::from_secs(5)));
+            assert!(s.close());
+        }
+
+        // 2. Tight quota (KV-chain stage): fits `cp1 + ord_blob`, strictly < `cp1 + ord_blob + k1`
+        //    so `ord`'s blob lands (`chain_owed == true`) and `k1` fails with ZERO evictions.
+        {
+            let quota_kv = cp1_footprint
+                .saturating_add(ord_blob_bytes)
+                .saturating_add(k1_bytes / 2);
+            assert!(
+                quota_kv
+                    < cp1_footprint
+                        .saturating_add(ord_blob_bytes)
+                        .saturating_add(k1_bytes)
+            );
+            let mut s = fx.open_in(fx.subdir("tight-kv"), quota_kv, fx.draft_id, Some(RESERVE));
+            let hc = Arc::new(CacheLimitCoordinator::new_for_test());
+            s.store.attach_host_budget_to(Arc::clone(&hc));
+            s.coord.reset_scheduled_request(1).unwrap();
+            s.coord.record_tokens_all(1, &toks).unwrap();
+            let io =
+                SwitchableGovernorIo::new(Arc::clone(&hc), ACTIVE, 0, Pressure::Warning, false);
+            let gov = Governor::new(
+                Arc::clone(&io) as Arc<dyn crate::engine::governor::governor::GovernorIo>
+            );
+            let _reg = gov
+                .register_model(ModelRegistration {
+                    model_id: 262,
+                    hard_budget: 512 << 20,
+                    untracked: 0,
+                    page_bytes: 1 << 20,
+                })
+                .unwrap();
+
+            let cp1 = s
+                .store
+                .capture_boundary_with_window_and_options(
+                    &mut s.coord,
+                    &fx.conv,
+                    1,
+                    &toks,
+                    32,
+                    SALT,
+                    StateClass::Checkpoint,
+                    None,
+                    Some((&gov, 262)),
+                    CaptureOptions {
+                        keep_prev_checkpoint: false,
+                        ..CaptureOptions::default()
+                    },
+                )
+                .unwrap()
+                .expect("cp1");
+            drain_entry(&mut s, cp1, "cp1 durable");
+            let cp1_blob_key = s.disk_copy(cp1).key;
+            let cp1_kv_keys = s.disk().engine.kv_chain_keys(s.entry(cp1));
+            let (expected_cp1, from_ssd) = s.store.load_anchor(&s.coord, cp1).unwrap();
+            assert!(from_ssd);
+
+            let ord = s
+                .store
+                .capture_boundary_with_window_and_options(
+                    &mut s.coord,
+                    &fx.conv,
+                    1,
+                    &toks,
+                    64,
+                    SALT,
+                    StateClass::Ordinary,
+                    None,
+                    Some((&gov, 262)),
+                    CaptureOptions {
+                        keep_prev_checkpoint: true,
+                        ..CaptureOptions::default()
+                    },
+                )
+                .unwrap()
+                .expect("ord");
+            s.await_writing("ord blob lands with chain_owed");
+            assert!(
+                s.entry(ord)
+                    .disk()
+                    .is_some_and(|c| c.landed && c.chain_owed),
+                "ord blob must land and still owe k1"
+            );
+            assert!(
+                s.manager().is_held_for_test(&cp1_blob_key),
+                "cp1 blob must stay held while ord owes its KV chain"
+            );
+            for k in &cp1_kv_keys {
+                assert!(s.manager().is_held_for_test(k));
+            }
+
+            let dl = test_deadline(10);
+            while s.store.store.get(ord).is_some() {
+                assert!(Instant::now() < dl, "timed out failing ord KV chain");
+                let _ = s.store.chain_step(&s.coord, dl);
+                let _ = s.disk().await_landing(dl);
+                let _ = s.store.poll_offload(&s.coord);
+            }
+
+            assert_eq!(
+                s.manager().stats().evictions,
+                0,
+                "k1 refusal must perform ZERO evictions"
+            );
+            assert!(
+                s.manager()
+                    .contains_in(&cp1_blob_key, ColdGroup::DFlash2State)
+            );
+            for k in &cp1_kv_keys {
+                assert!(s.manager().contains_in(k, ColdGroup::Kv));
+            }
+            assert!(!s.manager().is_held_for_test(&cp1_blob_key));
+            for k in &cp1_kv_keys {
+                assert!(!s.manager().is_held_for_test(k));
+            }
+            assert!(s.disk().pending_direct_publishes.is_empty());
+
+            s.coord.release_all_and_purge().unwrap();
+            assert!(s.store.is_restorable(&s.coord, cp1));
+            let (restored_cp1, from_ssd) = s.store.load_anchor(&s.coord, cp1).unwrap();
+            assert!(from_ssd);
+            assert_eq!(restored_cp1.swa_data, expected_cp1.swa_data);
+            assert_eq!(restored_cp1.conv_data, expected_cp1.conv_data);
+            assert_eq!(restored_cp1.draft_window, expected_cp1.draft_window);
+            assert!(!s.manager().drain(Duration::from_secs(5)));
+            assert!(s.close());
+        }
+
+        // 3. Ample quota (Case B commit): `ord` succeeds, `_prev_hold` drops cleanly, and `cp1`
+        //    is NOT retired so BOTH `cp1` (depth 32) and `ord` (depth 64) remain restorable.
+        {
+            let mut s = fx.open_in(fx.subdir("ample"), 64u64 << 20, fx.draft_id, Some(RESERVE));
+            let hc = Arc::new(CacheLimitCoordinator::new_for_test());
+            s.store.attach_host_budget_to(Arc::clone(&hc));
+            s.coord.reset_scheduled_request(1).unwrap();
+            s.coord.record_tokens_all(1, &toks).unwrap();
+            let io =
+                SwitchableGovernorIo::new(Arc::clone(&hc), ACTIVE, 0, Pressure::Warning, false);
+            let gov = Governor::new(
+                Arc::clone(&io) as Arc<dyn crate::engine::governor::governor::GovernorIo>
+            );
+            let _reg = gov
+                .register_model(ModelRegistration {
+                    model_id: 263,
+                    hard_budget: 512 << 20,
+                    untracked: 0,
+                    page_bytes: 1 << 20,
+                })
+                .unwrap();
+
+            let cp1 = s
+                .store
+                .capture_boundary_with_window_and_options(
+                    &mut s.coord,
+                    &fx.conv,
+                    1,
+                    &toks,
+                    32,
+                    SALT,
+                    StateClass::Checkpoint,
+                    None,
+                    Some((&gov, 263)),
+                    CaptureOptions {
+                        keep_prev_checkpoint: false,
+                        ..CaptureOptions::default()
+                    },
+                )
+                .unwrap()
+                .expect("cp1");
+            drain_entry(&mut s, cp1, "cp1 durable");
+            let cp1_blob_key = s.disk_copy(cp1).key;
+            let cp1_kv_keys = s.disk().engine.kv_chain_keys(s.entry(cp1));
+
+            let ord = s
+                .store
+                .capture_boundary_with_window_and_options(
+                    &mut s.coord,
+                    &fx.conv,
+                    1,
+                    &toks,
+                    64,
+                    SALT,
+                    StateClass::Ordinary,
+                    None,
+                    Some((&gov, 263)),
+                    CaptureOptions {
+                        keep_prev_checkpoint: true,
+                        ..CaptureOptions::default()
+                    },
+                )
+                .unwrap()
+                .expect("ord");
+            drain_entry(&mut s, ord, "ord durable");
+
+            assert!(s.disk().pending_direct_publishes.is_empty());
+            assert!(!s.manager().is_held_for_test(&cp1_blob_key));
+            for k in &cp1_kv_keys {
+                assert!(!s.manager().is_held_for_test(k));
+            }
+            assert!(
+                s.store.store.get(cp1).is_some(),
+                "Case B for keep_prev_checkpoint: true must NOT retire cp1"
+            );
+            assert!(s.store.store.get(ord).is_some());
+
+            s.coord.release_all_and_purge().unwrap();
+            assert!(s.store.is_restorable(&s.coord, cp1));
+            assert!(s.store.is_restorable(&s.coord, ord));
+            assert_eq!(
+                s.store
+                    .lookup_deepest_restorable(&s.coord, &query_32, SALT)
+                    .map(|h| (h.id, h.depth)),
+                Some((cp1, 32))
+            );
+            assert_eq!(
+                s.store
+                    .lookup_deepest_restorable(&s.coord, &query_64, SALT)
+                    .map(|h| (h.id, h.depth)),
+                Some((ord, 64))
+            );
+            assert!(s.close());
+        }
+    }
+
+    /// Codex Round 9 Finding 4 regression (`state_disk.rs`):
+    /// When two sequences (`seq 1` and `seq 2`) share a rolling checkpoint `cp1`:
+    /// 1. If `seq 2` advances in RAM (`keep_prev_checkpoint: false`, calling `retire_entry(cp1)`)
+    ///    while `seq 1` still points to `cp1` in `seq_checkpoints`, `retire_entry(cp1)` MUST
+    ///    defer retirement and leave `cp1` intact for `seq 1`.
+    /// 2. If `seq 1` enqueues a direct-to-SSD replacement `cp2` protecting `cp1` in
+    ///    `pending_direct_publishes` and `seq 2` (or `seq 3`, also sharing `cp1`) advances in RAM
+    ///    to a different checkpoint `cp_b` (`keep_prev_checkpoint: false`, calling
+    ///    `retire_entry(cp1)`), `retire_entry(cp1)` MUST NOT strip `cp1` from `seq 1`'s
+    ///    `pending_direct_publishes` or delete `cp1`. When `cp2` subsequently fails,
+    ///    `seq_checkpoints[1]` MUST roll back to `cp1` and `cp1` MUST remain restorable.
+    /// 3. Once `seq 1`'s subsequent replacement commits durably and no other sequence references
+    ///    `cp1`, `reconcile_pending_direct_publishes` retires `cp1` cleanly.
+    #[test]
+    fn retire_entry_defers_while_protected_by_pending_direct_publish_or_other_seq() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
+            return;
+        }
+        use crate::cache_limit::CacheLimitCoordinator;
+        use crate::engine::governor::governor::{Governor, ModelRegistration};
+
+        const ACTIVE: u64 = 16 << 20;
+        const RESERVE: u64 = 32 << 20;
+        const SALT_SHARED: u64 = 799;
+
+        let fx = StateDiskTestFixture::new(
+            "r9-f4-retire-entry-defer",
+            b"r9-f4-retire-entry-defer-v1",
+            Some(10.0),
+        );
+        let mut s = fx.open(64u64 << 20, Some(RESERVE));
+        let hc = Arc::new(CacheLimitCoordinator::new_for_test());
+        s.store.attach_host_budget_to(Arc::clone(&hc));
+
+        // Shared 32-token prefix `[9900..9932)`, diverging after depth 32 for seq 1 vs seq 2/3.
+        let mut toks_seq1: Vec<u32> = (9900u32..9932u32).collect();
+        toks_seq1.extend(10100u32..10132u32);
+        let mut toks_seq2: Vec<u32> = (9900u32..9932u32).collect();
+        toks_seq2.extend(10200u32..10232u32);
+        let mut toks_seq3: Vec<u32> = (9900u32..9932u32).collect();
+        toks_seq3.extend(10300u32..10332u32);
+        let query_cp1: Vec<u32> = (9900u32..9933u32).collect();
+
+        s.coord.reset_scheduled_request(1).unwrap();
+        s.coord.record_tokens_all(1, &toks_seq1).unwrap();
+        s.coord.reset_scheduled_request(2).unwrap();
+        s.coord.record_tokens_all(2, &toks_seq2).unwrap();
+        s.coord.reset_scheduled_request(3).unwrap();
+        s.coord.record_tokens_all(3, &toks_seq3).unwrap();
+
+        let io = SwitchableGovernorIo::new(Arc::clone(&hc), ACTIVE, 0, Pressure::Normal, false);
+        let gov = Governor::new(
+            Arc::clone(&io) as Arc<dyn crate::engine::governor::governor::GovernorIo>
+        );
+        let _reg = gov
+            .register_model(ModelRegistration {
+                model_id: 271,
+                hard_budget: 512 << 20,
+                untracked: 0,
+                page_bytes: 1 << 20,
+            })
+            .unwrap();
+
+        // 1. `seq 1` captures rolling checkpoint `cp1` at depth 32 in RAM; `seq 2` reaches the
+        //    same shared prefix boundary and reuses `cp1`, so BOTH sequences reference `cp1`.
+        let cp1 = s
+            .store
+            .capture_boundary_with_window_and_options(
+                &mut s.coord,
+                &fx.conv,
+                1,
+                &toks_seq1,
+                32,
+                SALT_SHARED,
+                StateClass::Checkpoint,
+                None,
+                Some((&gov, 271)),
+                CaptureOptions {
+                    keep_prev_checkpoint: false,
+                    ..CaptureOptions::default()
+                },
+            )
+            .expect("seq 1 cp1")
+            .expect("cp1");
+        let cp1_seq2 = s
+            .store
+            .capture_boundary_with_window_and_options(
+                &mut s.coord,
+                &fx.conv,
+                2,
+                &toks_seq2,
+                32,
+                SALT_SHARED,
+                StateClass::Checkpoint,
+                None,
+                Some((&gov, 271)),
+                CaptureOptions {
+                    keep_prev_checkpoint: false,
+                    ..CaptureOptions::default()
+                },
+            )
+            .expect("seq 2 shared cp1")
+            .expect("cp1_seq2");
+        assert_eq!(cp1_seq2, cp1);
+        assert_eq!(s.store.seq_checkpoints.get(&1), Some(&cp1));
+        assert_eq!(s.store.seq_checkpoints.get(&2), Some(&cp1));
+
+        // 2. While `seq 1` still owns `cp1` in `seq_checkpoints`, `seq 2` advances in RAM to a
+        //    different checkpoint `cp_early` (`keep_prev_checkpoint: false` -> `retire_entry(cp1)`):
+        //    `cp1` MUST NOT be retired out from under `seq 1`!
+        let cp_early = s
+            .store
+            .capture_boundary_with_window_and_options(
+                &mut s.coord,
+                &fx.conv,
+                2,
+                &toks_seq2,
+                64,
+                SALT_SHARED,
+                StateClass::Checkpoint,
+                None,
+                Some((&gov, 271)),
+                CaptureOptions {
+                    keep_prev_checkpoint: false,
+                    ..CaptureOptions::default()
+                },
+            )
+            .expect("seq 2 advance")
+            .expect("cp_early");
+        assert_ne!(cp_early, cp1);
+        assert_eq!(s.store.seq_checkpoints.get(&2), Some(&cp_early));
+        assert_eq!(
+            s.store.seq_checkpoints.get(&1),
+            Some(&cp1),
+            "seq 2 advancing must not strip seq 1's active rolling checkpoint"
+        );
+        assert!(
+            s.store.store.get(cp1).is_some_and(|e| e.ram().is_some()),
+            "cp1 must remain intact while seq 1 still references it"
+        );
+
+        // 3. Now `seq 3` also shares `cp1` (`seq_checkpoints[1] == cp1`, `seq_checkpoints[3] == cp1`).
+        //    Under `Pressure::Warning`, `seq 1` enqueues a direct-to-SSD replacement `cp2`
+        //    protecting `cp1` in `pending_direct_publishes` (moving `seq_checkpoints[1]` to `cp2`).
+        let cp1_seq3 = s
+            .store
+            .capture_boundary_with_window_and_options(
+                &mut s.coord,
+                &fx.conv,
+                3,
+                &toks_seq3,
+                32,
+                SALT_SHARED,
+                StateClass::Checkpoint,
+                None,
+                Some((&gov, 271)),
+                CaptureOptions {
+                    keep_prev_checkpoint: false,
+                    ..CaptureOptions::default()
+                },
+            )
+            .expect("seq 3 shared cp1")
+            .expect("cp1_seq3");
+        assert_eq!(cp1_seq3, cp1);
+        assert_eq!(s.store.seq_checkpoints.get(&3), Some(&cp1));
+
+        io.set_pressure(Pressure::Warning);
+        let pause = s.manager().pause_writer_for_test().expect("pause writer");
+        let cp2 = s
+            .store
+            .capture_boundary_with_window_and_options(
+                &mut s.coord,
+                &fx.conv,
+                1,
+                &toks_seq1,
+                64,
+                SALT_SHARED,
+                StateClass::Checkpoint,
+                None,
+                Some((&gov, 271)),
+                CaptureOptions {
+                    keep_prev_checkpoint: false,
+                    ..CaptureOptions::default()
+                },
+            )
+            .expect("seq 1 direct-to-SSD cp2")
+            .expect("cp2");
+        assert_ne!(cp2, cp1);
+        assert_eq!(s.store.seq_checkpoints.get(&1), Some(&cp2));
+        assert_eq!(s.store.seq_checkpoints.get(&3), Some(&cp1));
+        assert!(s.store.is_protected_by_pending_direct_publish(cp1));
+        assert_eq!(s.disk().pending_direct_publishes.len(), 1);
+        assert_eq!(
+            s.disk().pending_direct_publishes[0].retire_prev_cp,
+            Some(cp1)
+        );
+
+        // 4. Switch back to `Pressure::Normal` and have `seq 3` advance in RAM to `cp_b`
+        //    (`keep_prev_checkpoint: false`, calling `retire_entry(cp1)`!).
+        //    `retire_entry(cp1)` MUST defer retirement because `cp1` is protected by `seq 1`'s
+        //    pending direct-to-SSD publish `cp2`!
+        io.set_pressure(Pressure::Normal);
+        let cp_b = s
+            .store
+            .capture_boundary_with_window_and_options(
+                &mut s.coord,
+                &fx.conv,
+                3,
+                &toks_seq3,
+                64,
+                SALT_SHARED,
+                StateClass::Checkpoint,
+                None,
+                Some((&gov, 271)),
+                CaptureOptions {
+                    keep_prev_checkpoint: false,
+                    ..CaptureOptions::default()
+                },
+            )
+            .expect("seq 3 advance to cp_b in RAM")
+            .expect("cp_b");
+        assert_ne!(cp_b, cp1);
+        assert_eq!(s.store.seq_checkpoints.get(&3), Some(&cp_b));
+        assert!(
+            s.store
+                .store
+                .get(cp1)
+                .is_some_and(|e| e.checkpoint() && e.ram().is_some()),
+            "seq 3 calling retire_entry(cp1) must NOT delete cp1 while protected by seq 1's pending cp2"
+        );
+        assert_eq!(
+            s.disk().pending_direct_publishes.len(),
+            1,
+            "seq 1's pending_direct_publishes entry must remain intact"
+        );
+        assert_eq!(
+            s.disk().pending_direct_publishes[0].retire_prev_cp,
+            Some(cp1),
+            "retire_entry(cp1) must NOT strip cp1 from seq 1's pending_direct_publishes"
+        );
+        assert_eq!(
+            s.disk().pending_direct_publishes[0].protect_prev_cp,
+            Some(cp1)
+        );
+
+        // 5. Let `cp2`'s state blob land (`chain_owed == true`), then force `cp2`'s KV chain write
+        //    to fail: `cp2` must be dropped, `seq_checkpoints[1]` must roll back to `cp1`, and
+        //    `cp1` must remain intact and restorable!
+        drop(pause);
+        s.await_writing("cp2 blob lands while KV chain stays owed");
+        assert!(
+            s.entry(cp2)
+                .disk()
+                .is_some_and(|c| c.landed && c.chain_owed)
+        );
+
+        s.set_writer_space(64 << 20, RESERVE, None);
+        let dl_fail = test_deadline(10);
+        while s.store.store.get(cp2).is_some() {
+            assert!(
+                Instant::now() < dl_fail,
+                "timed out waiting for cp2 KV chain failure"
+            );
+            let _ = s.store.chain_step(&s.coord, dl_fail);
+            let _ = s.disk().await_landing(dl_fail);
+            let _ = s.store.poll_offload(&s.coord);
+        }
+        s.clear_space_override(true);
+
+        assert!(s.store.store.get(cp2).is_none());
+        assert!(s.disk().pending_direct_publishes.is_empty());
+        assert_eq!(
+            s.store.seq_checkpoints.get(&1),
+            Some(&cp1),
+            "seq_checkpoints[1] must roll back to intact cp1 after cp2 fails"
+        );
+        assert!(
+            s.store
+                .store
+                .get(cp1)
+                .is_some_and(|e| e.checkpoint() && e.ram().is_some()),
+            "cp1 must remain intact in RAM after cp2 fails"
+        );
+        assert!(s.store.is_restorable(&s.coord, cp1));
+        assert_eq!(
+            s.store
+                .lookup_deepest_restorable(&s.coord, &query_cp1, SALT_SHARED)
+                .map(|h| (h.id, h.depth)),
+            Some((cp1, 32))
+        );
+        let (_anchor, from_ssd) = s
+            .store
+            .load_anchor(&s.coord, cp1)
+            .expect("cp1 must remain loadable after cp2 failure");
+        assert!(!from_ssd);
+
+        // 6. Now `seq 1` retries direct-to-SSD replacement `cp2_ok` under ample space: once
+        //    `cp2_ok` becomes durable (and no other sequence references `cp1`), `cp1` is retired
+        //    cleanly by `reconcile_pending_direct_publishes`!
+        io.set_pressure(Pressure::Warning);
+        let cp2_ok = s
+            .store
+            .capture_boundary_with_window_and_options(
+                &mut s.coord,
+                &fx.conv,
+                1,
+                &toks_seq1,
+                64,
+                SALT_SHARED,
+                StateClass::Checkpoint,
+                None,
+                Some((&gov, 271)),
+                CaptureOptions {
+                    keep_prev_checkpoint: false,
+                    ..CaptureOptions::default()
+                },
+            )
+            .expect("seq 1 retry cp2_ok")
+            .expect("cp2_ok");
+        let dl_ok = test_deadline(10);
+        while s.disk().writing()
+            || s.store
+                .store
+                .get(cp2_ok)
+                .is_some_and(|e| e.disk().is_some_and(|c| !c.landed || c.chain_owed))
+        {
+            assert!(Instant::now() < dl_ok, "timed out draining cp2_ok");
+            let _ = s.store.chain_step(&s.coord, dl_ok);
+            let _ = s.disk().await_landing(dl_ok);
+            let _ = s.store.poll_offload(&s.coord);
+        }
+        assert!(s.disk().pending_direct_publishes.is_empty());
+        assert_eq!(s.store.seq_checkpoints.get(&1), Some(&cp2_ok));
+        assert!(
+            s.store.store.get(cp1).is_none(),
+            "cp1 must retire cleanly once cp2_ok commits and no other seq references cp1"
+        );
+        assert!(s.close());
+    }
+
+    /// Codex Round 10 Finding 2 regression (`state_disk.rs`):
+    /// When Lane 1 (`cp_a`) and Lane 2 (`cp_b`) hold different prior rolling checkpoints, Lane 1
+    /// enqueues a direct-to-SSD replacement `cp_shared`, and Lane 2 captures the same `cp_shared`
+    /// boundary (`keep_prev_checkpoint: false`) while `cp_shared` is still pending (`!landed`):
+    /// 1. Lane 2 registers a follower `PendingDirectPublish` (`count_publication: false`) so BOTH
+    ///    `cp_a` and `cp_b` stay protected against reclaim, RAM trimming, deferred `retire_entry`,
+    ///    and tight-quota `MakeRoom::Evict` eviction (`ColdKeyHold` + `evictions == 0`).
+    /// 2. When `cp_shared`'s write fails under tight SSD quota, BOTH `seq_checkpoints[1]` (`cp_a`)
+    ///    AND `seq_checkpoints[2]` (`cp_b`) roll back cleanly, BOTH `cp_a` and `cp_b` remain intact
+    ///    and restorable, `checkpoints_published` does not advance, and `gov.publications_refused`
+    ///    advances by **exact 1** (NOT 2).
+    /// 3. Under ample quota, when `cp_shared_ok` commits durably, BOTH `cp_a` and `cp_b` retire
+    ///    cleanly and `disk_state_publications` / `checkpoints_published` each advance by **exact
+    ///    1** (NOT 2).
+    #[test]
+    fn follower_lane_reusing_pending_direct_checkpoint_protects_prev_cp_and_does_not_double_count()
+    {
+        if !crate::engine::persistence::paged_kv_backend_available() {
+            return;
+        }
+        use crate::cache_limit::CacheLimitCoordinator;
+        use crate::engine::governor::governor::{Governor, ModelRegistration};
+
+        const ACTIVE: u64 = 16 << 20;
+        const RESERVE: u64 = 16 << 20;
+        const SALT_SHARED: u64 = 809;
+
+        let fx = StateDiskTestFixture::new(
+            "r10-f2-follower-pending-cp",
+            b"r10-f2-follower-pending-cp-v1",
+            Some(10.0),
+        );
+        let toks_shared: Vec<u32> = (11_000u32..11_096u32).collect();
+        let query_cp_a: Vec<u32> = (11_000u32..11_033u32).collect();
+        let query_cp_b: Vec<u32> = (11_000u32..11_065u32).collect();
+
+        let drain_entry = |s: &mut TestSession, id: EntryId, label: &str| {
+            let dl = test_deadline(10);
+            while s.disk().writing()
+                || s.store
+                    .store
+                    .get(id)
+                    .is_some_and(|e| e.disk().is_some_and(|c| !c.landed || c.chain_owed))
+            {
+                assert!(Instant::now() < dl, "timed out draining {label}");
+                let _ = s.store.chain_step(&s.coord, dl);
+                let _ = s.disk().await_landing(dl);
+                let _ = s.store.poll_offload(&s.coord);
+            }
+            assert!(
+                s.entry(id)
+                    .disk()
+                    .is_some_and(|c| c.landed && !c.chain_owed),
+                "{label} must be durably landed with complete KV chain"
+            );
+        };
+
+        // Measure exact on-disk footprints so Part 1 can enforce a true tight-quota ceiling
+        // strictly between `combined_ab` and `combined_ab + cp_shared_blob_bytes`.
+        let (combined_ab, cp_shared_blob_bytes, cp_shared_own_footprint) = {
+            let mut s = fx.open_in(fx.subdir("measure"), 64 << 20, fx.draft_id, Some(RESERVE));
+            s.coord.reset_scheduled_request(1).unwrap();
+            s.coord.record_tokens_all(1, &toks_shared).unwrap();
+            s.coord.reset_scheduled_request(2).unwrap();
+            s.coord.record_tokens_all(2, &toks_shared).unwrap();
+
+            let cp_a = s
+                .store
+                .capture_boundary(
+                    &mut s.coord,
+                    &fx.conv,
+                    1,
+                    &toks_shared,
+                    32,
+                    SALT_SHARED,
+                    StateClass::Checkpoint,
+                    None,
+                )
+                .unwrap()
+                .expect("measure cp_a");
+            assert!(s.store.stage_entry(&s.coord, cp_a, MakeRoom::Evict, true));
+            drain_entry(&mut s, cp_a, "measure cp_a");
+
+            let cp_b = s
+                .store
+                .capture_boundary(
+                    &mut s.coord,
+                    &fx.conv,
+                    2,
+                    &toks_shared,
+                    64,
+                    SALT_SHARED,
+                    StateClass::Checkpoint,
+                    None,
+                )
+                .unwrap()
+                .expect("measure cp_b");
+            assert!(s.store.stage_entry(&s.coord, cp_b, MakeRoom::Evict, true));
+            drain_entry(&mut s, cp_b, "measure cp_b");
+            let combined_ab = s.manager().total_bytes();
+
+            let cp_shared = s
+                .store
+                .capture_boundary_with_options(
+                    &mut s.coord,
+                    &fx.conv,
+                    1,
+                    &toks_shared,
+                    96,
+                    SALT_SHARED,
+                    StateClass::Checkpoint,
+                    CaptureOptions {
+                        keep_prev_checkpoint: true,
+                        ..CaptureOptions::default()
+                    },
+                )
+                .unwrap()
+                .expect("measure cp_shared");
+            assert!(
+                s.store
+                    .stage_entry(&s.coord, cp_shared, MakeRoom::Evict, true)
+            );
+            drain_entry(&mut s, cp_shared, "measure cp_shared");
+            let cp_shared_blob_bytes = s.disk_copy(cp_shared).bytes;
+            let cp_shared_own_footprint = 3u64
+                .saturating_mul(s.disk().engine.block_bytes)
+                .saturating_add(cp_shared_blob_bytes);
+            assert!(s.close());
+            (combined_ab, cp_shared_blob_bytes, cp_shared_own_footprint)
+        };
+
+        // Part 1: Tight SSD quota + RAM trim/reclaim/retire protection + failure rollback.
+        {
+            let tight_quota = combined_ab.saturating_add(cp_shared_blob_bytes / 2);
+            assert!(
+                tight_quota >= cp_shared_own_footprint
+                    && tight_quota >= combined_ab
+                    && tight_quota < combined_ab.saturating_add(cp_shared_blob_bytes),
+                "tight_quota ({tight_quota}) must fit cp_a+cp_b ({combined_ab}) and cp_shared alone \
+                 ({cp_shared_own_footprint}) but NOT cp_a+cp_b+cp_shared_blob ({})",
+                combined_ab.saturating_add(cp_shared_blob_bytes)
+            );
+            let mut s = fx.open_in(
+                fx.subdir("tight-fail"),
+                tight_quota,
+                fx.draft_id,
+                Some(RESERVE),
+            );
+            let hc = Arc::new(CacheLimitCoordinator::new_for_test());
+            s.store.attach_host_budget_to(Arc::clone(&hc));
+
+            s.coord.reset_scheduled_request(1).unwrap();
+            s.coord.record_tokens_all(1, &toks_shared).unwrap();
+            s.coord.reset_scheduled_request(2).unwrap();
+            s.coord.record_tokens_all(2, &toks_shared).unwrap();
+
+            let io = SwitchableGovernorIo::new(Arc::clone(&hc), ACTIVE, 0, Pressure::Normal, false);
+            let gov = Governor::new(
+                Arc::clone(&io) as Arc<dyn crate::engine::governor::governor::GovernorIo>
+            );
+            let _reg = gov
+                .register_model(ModelRegistration {
+                    model_id: 281,
+                    hard_budget: 512 << 20,
+                    untracked: 0,
+                    page_bytes: 1 << 20,
+                })
+                .unwrap();
+
+            // 1. Capture distinct rolling checkpoints `cp_a` (seq 1, depth 32) and `cp_b` (seq 2,
+            //    depth 64) in RAM and spill both durably to SSD while retaining RAM copies.
+            let cp_a = s
+                .store
+                .capture_boundary_with_window_and_options(
+                    &mut s.coord,
+                    &fx.conv,
+                    1,
+                    &toks_shared,
+                    32,
+                    SALT_SHARED,
+                    StateClass::Checkpoint,
+                    None,
+                    Some((&gov, 281)),
+                    CaptureOptions {
+                        keep_prev_checkpoint: false,
+                        ..CaptureOptions::default()
+                    },
+                )
+                .expect("seq 1 cp_a")
+                .expect("cp_a");
+            assert!(s.store.stage_entry(&s.coord, cp_a, MakeRoom::Evict, true));
+            drain_entry(&mut s, cp_a, "cp_a durable");
+
+            let cp_b = s
+                .store
+                .capture_boundary_with_window_and_options(
+                    &mut s.coord,
+                    &fx.conv,
+                    2,
+                    &toks_shared,
+                    64,
+                    SALT_SHARED,
+                    StateClass::Checkpoint,
+                    None,
+                    Some((&gov, 281)),
+                    CaptureOptions {
+                        keep_prev_checkpoint: false,
+                        ..CaptureOptions::default()
+                    },
+                )
+                .expect("seq 2 cp_b")
+                .expect("cp_b");
+            assert!(s.store.stage_entry(&s.coord, cp_b, MakeRoom::Evict, true));
+            drain_entry(&mut s, cp_b, "cp_b durable");
+
+            assert_ne!(cp_a, cp_b);
+            assert_eq!(s.store.seq_checkpoints.get(&1), Some(&cp_a));
+            assert_eq!(s.store.seq_checkpoints.get(&2), Some(&cp_b));
+            let cp_a_blob_key = s.disk_copy(cp_a).key;
+            let cp_a_kv_keys = s.disk().engine.kv_chain_keys(s.entry(cp_a));
+            let cp_b_blob_key = s.disk_copy(cp_b).key;
+            let cp_b_kv_keys = s.disk().engine.kv_chain_keys(s.entry(cp_b));
+            let cp_published_before = s.store.disk_counters().checkpoints_published;
+
+            // 2. Under `Pressure::Warning`, pause the writer so `cp_shared` stays `!landed`:
+            //    Lane 1 enqueues direct-to-SSD replacement `cp_shared` at depth 96, then Lane 2
+            //    captures the exact same boundary (`keep_prev_checkpoint: false`) while pending!
+            io.set_pressure(Pressure::Warning);
+            let pause = s.manager().pause_writer_for_test().expect("pause writer");
+
+            let cp_shared = s
+                .store
+                .capture_boundary_with_window_and_options(
+                    &mut s.coord,
+                    &fx.conv,
+                    1,
+                    &toks_shared,
+                    96,
+                    SALT_SHARED,
+                    StateClass::Checkpoint,
+                    None,
+                    Some((&gov, 281)),
+                    CaptureOptions {
+                        keep_prev_checkpoint: false,
+                        ..CaptureOptions::default()
+                    },
+                )
+                .expect("lane 1 direct cp_shared")
+                .expect("cp_shared");
+            assert!(
+                s.entry(cp_shared).ram().is_none()
+                    && s.entry(cp_shared).disk().is_some_and(|c| !c.landed),
+                "cp_shared must be an in-flight direct-to-SSD checkpoint"
+            );
+            assert_eq!(s.disk().pending_direct_publishes.len(), 1);
+            assert!(s.disk().pending_direct_publishes[0].count_publication);
+
+            let cp_shared_lane2 = s
+                .store
+                .capture_boundary_with_window_and_options(
+                    &mut s.coord,
+                    &fx.conv,
+                    2,
+                    &toks_shared,
+                    96,
+                    SALT_SHARED,
+                    StateClass::Checkpoint,
+                    None,
+                    Some((&gov, 281)),
+                    CaptureOptions {
+                        keep_prev_checkpoint: false,
+                        ..CaptureOptions::default()
+                    },
+                )
+                .expect("lane 2 follower reuse of pending cp_shared")
+                .expect("cp_shared_lane2");
+            assert_eq!(cp_shared_lane2, cp_shared);
+            assert_eq!(s.store.seq_checkpoints.get(&1), Some(&cp_shared));
+            assert_eq!(s.store.seq_checkpoints.get(&2), Some(&cp_shared));
+            assert_eq!(
+                s.store.disk_counters().checkpoints_published,
+                cp_published_before,
+                "follower reuse of in-flight cp_shared must not prematurely bump checkpoints_published"
+            );
+            assert_eq!(s.disk().pending_direct_publishes.len(), 2);
+            assert_eq!(s.disk().pending_direct_publishes[1].id, cp_shared);
+            assert_eq!(s.disk().pending_direct_publishes[1].seq_id, 2);
+            assert_eq!(
+                s.disk().pending_direct_publishes[1].protect_prev_cp,
+                Some(cp_b)
+            );
+            assert_eq!(
+                s.disk().pending_direct_publishes[1].retire_prev_cp,
+                Some(cp_b)
+            );
+            assert!(!s.disk().pending_direct_publishes[1].count_publication);
+
+            // 3. Verify BOTH `cp_a` and `cp_b` are protected against reclaim, trim, retire, and
+            //    tight-quota SSD eviction while `cp_shared` is pending!
+            assert!(s.store.is_protected_by_pending_direct_publish(cp_a));
+            assert!(s.store.is_protected_by_pending_direct_publish(cp_b));
+            assert!(s.manager().is_held_for_test(&cp_a_blob_key));
+            for k in &cp_a_kv_keys {
+                assert!(s.manager().is_held_for_test(k));
+            }
+            assert!(s.manager().is_held_for_test(&cp_b_blob_key));
+            for k in &cp_b_kv_keys {
+                assert!(s.manager().is_held_for_test(k));
+            }
+            assert_eq!(
+                s.store
+                    .reclaim_entry_with_options(&s.coord, cp_a, false, true),
+                ReclaimOutcome::Protected,
+                "cp_a must be protected against reclaim while cp_shared is pending"
+            );
+            assert_eq!(
+                s.store
+                    .reclaim_entry_with_options(&s.coord, cp_b, false, true),
+                ReclaimOutcome::Protected,
+                "cp_b must be protected against reclaim while cp_shared is pending"
+            );
+            let saved_ram_cap = s.store.ram_cap;
+            s.store.ram_cap = 0;
+            s.store.trim_ram_to_cap(&s.coord, None);
+            s.store.ram_cap = saved_ram_cap;
+            assert!(
+                s.store.store.get(cp_a).is_some_and(|e| e.ram().is_some()),
+                "trim_ram_to_cap must preserve cp_a while cp_shared is pending"
+            );
+            assert!(
+                s.store.store.get(cp_b).is_some_and(|e| e.ram().is_some()),
+                "trim_ram_to_cap must preserve cp_b while cp_shared is pending"
+            );
+            s.store.retire_entry(cp_a);
+            s.store.retire_entry(cp_b);
+            assert!(s.store.store.get(cp_a).is_some());
+            assert!(s.store.store.get(cp_b).is_some());
+
+            // 4. Unpause writer -> tight quota refuses `cp_shared` with ZERO evictions!
+            //    BOTH `seq_checkpoints[1]` and `seq_checkpoints[2]` MUST roll back to `cp_a` and
+            //    `cp_b`, BOTH stay intact and restorable, and `gov.publications_refused` advances
+            //    by EXACTLY 1 (NOT 2)!
+            drop(pause);
+            s.await_writing("cp_shared blob refused under tight quota");
+
+            assert!(s.store.store.get(cp_shared).is_none());
+            assert!(s.disk().pending_direct_publishes.is_empty());
+            assert_eq!(
+                s.manager().stats().evictions,
+                0,
+                "tight-quota refusal must evict neither cp_a nor cp_b"
+            );
+            assert_eq!(
+                s.store.seq_checkpoints.get(&1),
+                Some(&cp_a),
+                "seq_checkpoints[1] must roll back to cp_a after cp_shared fails"
+            );
+            assert_eq!(
+                s.store.seq_checkpoints.get(&2),
+                Some(&cp_b),
+                "seq_checkpoints[2] must roll back to cp_b after cp_shared fails"
+            );
+            assert!(
+                s.manager()
+                    .contains_in(&cp_a_blob_key, ColdGroup::DFlash2State)
+            );
+            assert!(
+                s.manager()
+                    .contains_in(&cp_b_blob_key, ColdGroup::DFlash2State)
+            );
+            assert!(!s.manager().is_held_for_test(&cp_a_blob_key));
+            assert!(!s.manager().is_held_for_test(&cp_b_blob_key));
+
+            s.store.flush_direct_failures_to_governor(&gov, 281);
+            assert_eq!(
+                gov.publications_refused(281),
+                1,
+                "failed shared direct-to-SSD checkpoint must advance gov.publications_refused by exact 1 (not 2)"
+            );
+            assert_eq!(
+                s.store.disk_counters().publication_refusals,
+                1,
+                "publication_refusals must advance by exact 1 (not 2)"
+            );
+            assert_eq!(
+                s.store.disk_counters().checkpoints_published,
+                cp_published_before
+            );
+
+            // Drop RAM and purge hot KV to prove BOTH `cp_a` and `cp_b` remain fully SSD-restorable!
+            s.store.store.drop_ram(cp_a);
+            s.store.store.drop_ram(cp_b);
+            s.coord.release_all_and_purge().unwrap();
+            assert!(s.store.is_restorable(&s.coord, cp_a));
+            assert!(s.store.is_restorable(&s.coord, cp_b));
+            assert_eq!(
+                s.store
+                    .lookup_deepest_restorable(&s.coord, &query_cp_a, SALT_SHARED)
+                    .map(|h| (h.id, h.depth)),
+                Some((cp_a, 32))
+            );
+            assert_eq!(
+                s.store
+                    .lookup_deepest_restorable(&s.coord, &query_cp_b, SALT_SHARED)
+                    .map(|h| (h.id, h.depth)),
+                Some((cp_b, 64))
+            );
+            let (_, from_ssd_a) = s
+                .store
+                .load_anchor(&s.coord, cp_a)
+                .expect("cp_a must remain decodable from SSD");
+            let (_, from_ssd_b) = s
+                .store
+                .load_anchor(&s.coord, cp_b)
+                .expect("cp_b must remain decodable from SSD");
+            assert!(from_ssd_a);
+            assert!(from_ssd_b);
+            assert!(!s.manager().drain(Duration::from_secs(5)));
+            assert!(s.close());
+        }
+
+        // Part 2: Ample quota durable commit — both `cp_a` and `cp_b` retire cleanly and
+        // `disk_state_publications` / `checkpoints_published` each advance by EXACTLY 1 (NOT 2).
+        {
+            let mut s = fx.open_in(fx.subdir("ample-ok"), 64 << 20, fx.draft_id, Some(RESERVE));
+            let hc = Arc::new(CacheLimitCoordinator::new_for_test());
+            s.store.attach_host_budget_to(Arc::clone(&hc));
+
+            s.coord.reset_scheduled_request(1).unwrap();
+            s.coord.record_tokens_all(1, &toks_shared).unwrap();
+            s.coord.reset_scheduled_request(2).unwrap();
+            s.coord.record_tokens_all(2, &toks_shared).unwrap();
+
+            let io = SwitchableGovernorIo::new(Arc::clone(&hc), ACTIVE, 0, Pressure::Normal, false);
+            let gov = Governor::new(
+                Arc::clone(&io) as Arc<dyn crate::engine::governor::governor::GovernorIo>
+            );
+            let _reg = gov
+                .register_model(ModelRegistration {
+                    model_id: 282,
+                    hard_budget: 512 << 20,
+                    untracked: 0,
+                    page_bytes: 1 << 20,
+                })
+                .unwrap();
+
+            let cp_a = s
+                .store
+                .capture_boundary_with_window_and_options(
+                    &mut s.coord,
+                    &fx.conv,
+                    1,
+                    &toks_shared,
+                    32,
+                    SALT_SHARED,
+                    StateClass::Checkpoint,
+                    None,
+                    Some((&gov, 282)),
+                    CaptureOptions {
+                        keep_prev_checkpoint: false,
+                        ..CaptureOptions::default()
+                    },
+                )
+                .unwrap()
+                .expect("cp_a");
+            assert!(s.store.stage_entry(&s.coord, cp_a, MakeRoom::Evict, true));
+            drain_entry(&mut s, cp_a, "part2 cp_a");
+
+            let cp_b = s
+                .store
+                .capture_boundary_with_window_and_options(
+                    &mut s.coord,
+                    &fx.conv,
+                    2,
+                    &toks_shared,
+                    64,
+                    SALT_SHARED,
+                    StateClass::Checkpoint,
+                    None,
+                    Some((&gov, 282)),
+                    CaptureOptions {
+                        keep_prev_checkpoint: false,
+                        ..CaptureOptions::default()
+                    },
+                )
+                .unwrap()
+                .expect("cp_b");
+            assert!(s.store.stage_entry(&s.coord, cp_b, MakeRoom::Evict, true));
+            drain_entry(&mut s, cp_b, "part2 cp_b");
+
+            let cp_a_blob_key = s.disk_copy(cp_a).key;
+            let cp_b_blob_key = s.disk_copy(cp_b).key;
+            let disk_pubs_before = s.store.disk_counters().disk_state_publications;
+            let cp_pubs_before = s.store.disk_counters().checkpoints_published;
+
+            io.set_pressure(Pressure::Warning);
+            let pause = s.manager().pause_writer_for_test().expect("pause writer 2");
+            let cp_shared_ok = s
+                .store
+                .capture_boundary_with_window_and_options(
+                    &mut s.coord,
+                    &fx.conv,
+                    1,
+                    &toks_shared,
+                    96,
+                    SALT_SHARED,
+                    StateClass::Checkpoint,
+                    None,
+                    Some((&gov, 282)),
+                    CaptureOptions {
+                        keep_prev_checkpoint: false,
+                        ..CaptureOptions::default()
+                    },
+                )
+                .unwrap()
+                .expect("cp_shared_ok");
+            let cp_shared_ok_lane2 = s
+                .store
+                .capture_boundary_with_window_and_options(
+                    &mut s.coord,
+                    &fx.conv,
+                    2,
+                    &toks_shared,
+                    96,
+                    SALT_SHARED,
+                    StateClass::Checkpoint,
+                    None,
+                    Some((&gov, 282)),
+                    CaptureOptions {
+                        keep_prev_checkpoint: false,
+                        ..CaptureOptions::default()
+                    },
+                )
+                .unwrap()
+                .expect("cp_shared_ok_lane2");
+            assert_eq!(cp_shared_ok_lane2, cp_shared_ok);
+            assert_eq!(s.disk().pending_direct_publishes.len(), 2);
+
+            drop(pause);
+            drain_entry(&mut s, cp_shared_ok, "cp_shared_ok durable");
+
+            assert!(s.disk().pending_direct_publishes.is_empty());
+            assert_eq!(s.store.seq_checkpoints.get(&1), Some(&cp_shared_ok));
+            assert_eq!(s.store.seq_checkpoints.get(&2), Some(&cp_shared_ok));
+            assert!(
+                s.store.store.get(cp_a).is_none(),
+                "cp_a must retire once cp_shared_ok commits"
+            );
+            assert!(
+                s.store.store.get(cp_b).is_none(),
+                "cp_b must retire once cp_shared_ok commits"
+            );
+            assert!(
+                !s.manager()
+                    .contains_in(&cp_a_blob_key, ColdGroup::DFlash2State)
+            );
+            assert!(
+                !s.manager()
+                    .contains_in(&cp_b_blob_key, ColdGroup::DFlash2State)
+            );
+            assert!(!s.manager().is_held_for_test(&cp_a_blob_key));
+            assert!(!s.manager().is_held_for_test(&cp_b_blob_key));
+            s.store.flush_direct_failures_to_governor(&gov, 282);
+            assert_eq!(gov.publications_refused(282), 0);
+            assert_eq!(
+                s.store.disk_counters().disk_state_publications,
+                disk_pubs_before + 1,
+                "disk_state_publications must advance by exact 1 (not 2)"
+            );
+            assert_eq!(
+                s.store.disk_counters().checkpoints_published,
+                cp_pubs_before + 1,
+                "checkpoints_published must advance by exact 1 (not 2)"
+            );
+            assert!(s.close());
+        }
+    }
+
+    /// Codex Round 11 Finding 1 + Round 12 Finding 1 regression (`state_disk.rs`):
+    /// When an intact SSD-backed `prev_cp` (boundary B1 = 32) and a deeper disk-only `old_id`
+    /// (boundary B2 = 64, `landed && !chain_owed`) both exist, and one of `old_id`'s SSD KV blocks
+    /// beyond B1 is later evicted from `ColdCacheManager` while its KV blocks are still hot in RAM
+    /// (so `is_restorable(coord, old_id)` is still `true` even though `old_id` is NOT durably
+    /// backed on SSD):
+    /// 1. Under `Pressure::Warning` (forcing Tier 2 `capture_boundary_to_disk`) with
+    ///    `keep_prev_checkpoint: false`, `capture_boundary_to_disk` verifies `old_id`'s blob +
+    ///    complete KV chain under a `ColdKeyHold`, detects the missing SSD KV block, invalidates
+    ///    the stale dead `old_id` (and unlinks its orphaned SSD blob), refuses the save
+    ///    (`Ok(None)`), and increments `publication_refusals` / `gov.publications_refused`.
+    /// 2. `prev_cp` is NOT retired (`seq_checkpoints[1] == Some(prev_cp)` and `store.get(prev_cp)`
+    ///    remains `Some`) and no `ColdKeyHold` is leaked on `old_id`.
+    /// 3. After purging ALL hot KV blocks from RAM, `old_id` is gone and unrestorable, whereas
+    ///    `prev_cp` remains 100% SSD-restorable (`is_restorable`, `entry_disk_restorable`, and
+    ///    `load_anchor` from SSD all succeed).
+    /// 4. Re-establishing the lane's tokens/KV and retrying the exact same boundary B2 under
+    ///    sustained `Pressure::Warning` SUCCEEDS and lands a verified durable SSD entry at B2
+    ///    (for both `StateClass::Checkpoint` and `StateClass::Ordinary`).
+    #[test]
+    fn partially_evicted_ssd_reuse_does_not_retire_intact_prev_cp() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
+            return;
+        }
+        use crate::cache_limit::CacheLimitCoordinator;
+        use crate::engine::governor::governor::{Governor, ModelRegistration};
+
+        const ACTIVE: u64 = 16 << 20;
+        const RESERVE: u64 = 16 << 20;
+        const SALT: u64 = 811;
+
+        let fx = StateDiskTestFixture::new(
+            "r11-f1-partial-ssd-reuse",
+            b"r11-f1-partial-ssd-reuse-v1",
+            Some(10.0),
+        );
+        let toks: Vec<u32> = (12_000u32..12_064u32).collect();
+        let query_b1: Vec<u32> = (12_000u32..12_033u32).collect();
+        let query_b2: Vec<u32> = (12_000u32..12_065u32).collect();
+
+        let drain_entry = |s: &mut TestSession, id: EntryId, label: &str| {
+            let dl = test_deadline(10);
+            while s.disk().writing()
+                || s.store
+                    .store
+                    .get(id)
+                    .is_some_and(|e| e.disk().is_some_and(|c| !c.landed || c.chain_owed))
+            {
+                assert!(Instant::now() < dl, "timed out draining {label}");
+                let _ = s.store.chain_step(&s.coord, dl);
+                let _ = s.disk().await_landing(dl);
+                let _ = s.store.poll_offload(&s.coord);
+            }
+            assert!(
+                s.entry(id)
+                    .disk()
+                    .is_some_and(|c| c.landed && !c.chain_owed),
+                "{label} must be durably landed with complete KV chain"
+            );
+        };
+
+        let mut s = fx.open_in(fx.subdir("run"), 64 << 20, fx.draft_id, Some(RESERVE));
+        let hc = Arc::new(CacheLimitCoordinator::new_for_test());
+        s.store.attach_host_budget_to(Arc::clone(&hc));
+
+        s.coord.reset_scheduled_request(1).unwrap();
+        s.coord.record_tokens_all(1, &toks).unwrap();
+        s.coord.reset_scheduled_request(2).unwrap();
+        s.coord.record_tokens_all(2, &toks).unwrap();
+
+        let io = SwitchableGovernorIo::new(Arc::clone(&hc), ACTIVE, 0, Pressure::Normal, false);
+        let gov = Governor::new(
+            Arc::clone(&io) as Arc<dyn crate::engine::governor::governor::GovernorIo>
+        );
+        let _reg = gov
+            .register_model(ModelRegistration {
+                model_id: 283,
+                hard_budget: 512 << 20,
+                untracked: 0,
+                page_bytes: 1 << 20,
+            })
+            .unwrap();
+
+        // 1. Capture intact SSD-backed `prev_cp` at B1 = 32 on seq 1, spill durably, drop RAM.
+        let prev_cp = s
+            .store
+            .capture_boundary_with_window_and_options(
+                &mut s.coord,
+                &fx.conv,
+                1,
+                &toks,
+                32,
+                SALT,
+                StateClass::Checkpoint,
+                None,
+                Some((&gov, 283)),
+                CaptureOptions {
+                    keep_prev_checkpoint: false,
+                    ..CaptureOptions::default()
+                },
+            )
+            .expect("capture prev_cp")
+            .expect("prev_cp");
+        assert!(
+            s.store
+                .stage_entry(&s.coord, prev_cp, MakeRoom::Evict, true)
+        );
+        drain_entry(&mut s, prev_cp, "prev_cp durable");
+        s.store.store.drop_ram(prev_cp);
+
+        // 2. Capture deeper `old_id` at B2 = 64 on seq 2, spill durably, drop RAM (disk-only).
+        let old_id = s
+            .store
+            .capture_boundary_with_window_and_options(
+                &mut s.coord,
+                &fx.conv,
+                2,
+                &toks,
+                64,
+                SALT,
+                StateClass::Checkpoint,
+                None,
+                Some((&gov, 283)),
+                CaptureOptions {
+                    keep_prev_checkpoint: false,
+                    ..CaptureOptions::default()
+                },
+            )
+            .expect("capture old_id")
+            .expect("old_id");
+        assert!(s.store.stage_entry(&s.coord, old_id, MakeRoom::Evict, true));
+        drain_entry(&mut s, old_id, "old_id durable");
+        s.store.store.drop_ram(old_id);
+
+        assert_ne!(prev_cp, old_id);
+        assert_eq!(s.store.seq_checkpoints.get(&1), Some(&prev_cp));
+        let prev_blob_key = s.disk_copy(prev_cp).key;
+        let prev_kv_keys = s.disk().engine.kv_chain_keys(s.entry(prev_cp));
+        let old_blob_key = s.disk_copy(old_id).key;
+        let old_kv_keys = s.disk().engine.kv_chain_keys(s.entry(old_id));
+        assert_eq!(prev_kv_keys.len(), 1);
+        assert_eq!(old_kv_keys.len(), 2);
+        assert_eq!(prev_kv_keys[0], old_kv_keys[0]);
+
+        // 3. Evict `old_id`'s second KV block (beyond B1 = 32) from `ColdCacheManager` while
+        //    leaving `old_id`'s blob on SSD and hot KV blocks in RAM.
+        assert!(s.manager().remove(&old_kv_keys[1]));
+        assert!(
+            s.entry(old_id).ram().is_none()
+                && s.entry(old_id)
+                    .disk()
+                    .is_some_and(|c| c.landed && !c.chain_owed),
+            "old_id must remain disk-only with landed && !chain_owed after KV eviction"
+        );
+        assert!(
+            s.manager()
+                .contains_in(&old_blob_key, ColdGroup::DFlash2State),
+            "old_id state blob must stay on SSD"
+        );
+        assert!(
+            s.store.is_restorable(&s.coord, old_id),
+            "old_id must still look restorable via hot RAM KV"
+        );
+        assert!(
+            !s.disk().entry_disk_restorable(s.entry(old_id)),
+            "old_id must NOT be fully SSD-backed after KV block 1 eviction"
+        );
+        assert!(
+            s.disk().entry_disk_restorable(s.entry(prev_cp)),
+            "prev_cp must remain fully SSD-backed"
+        );
+
+        // 4. Under `Pressure::Warning`, seq 1 tries to save at B2 = 64 with
+        //    `keep_prev_checkpoint: false`. Tier 2 must detect missing SSD KV on `old_id`,
+        //    refuse cleanly (`Ok(None)`), increment refusals, and preserve `prev_cp`.
+        io.set_pressure(Pressure::Warning);
+        // While an active restore holds `old_blob_key` via `ColdKeyHold`, invalidation must NOT
+        // unlink the blob or remove `old_id` out from under the restore.
+        {
+            let restore_hold = s.manager().hold_keys(vec![old_blob_key]);
+            let held_res = s
+                .store
+                .capture_boundary_with_window_and_options(
+                    &mut s.coord,
+                    &fx.conv,
+                    1,
+                    &toks,
+                    64,
+                    SALT,
+                    StateClass::Checkpoint,
+                    None,
+                    Some((&gov, 283)),
+                    CaptureOptions {
+                        keep_prev_checkpoint: false,
+                        ..CaptureOptions::default()
+                    },
+                )
+                .expect("capture while restore holds old_blob_key must not error");
+            assert_eq!(held_res, None);
+            assert!(
+                s.store.store.get(old_id).is_some()
+                    && s.manager()
+                        .contains_in(&old_blob_key, ColdGroup::DFlash2State),
+                "active ColdKeyHold must protect old_id and its SSD blob from invalidation"
+            );
+            drop(restore_hold);
+        }
+        let refusals_before = s.store.disk_counters().publication_refusals;
+        let gov_refusals_before = gov.publications_refused(283);
+
+        let res = s
+            .store
+            .capture_boundary_with_window_and_options(
+                &mut s.coord,
+                &fx.conv,
+                1,
+                &toks,
+                64,
+                SALT,
+                StateClass::Checkpoint,
+                None,
+                Some((&gov, 283)),
+                CaptureOptions {
+                    keep_prev_checkpoint: false,
+                    ..CaptureOptions::default()
+                },
+            )
+            .expect("capture at B2 must not error");
+        assert_eq!(
+            res, None,
+            "partially SSD-backed old_id must be refused rather than retiring intact prev_cp"
+        );
+        assert_eq!(
+            s.store.disk_counters().publication_refusals,
+            refusals_before + 1,
+            "publication_refusals must increment on refused partial SSD hit"
+        );
+        assert_eq!(
+            gov.publications_refused(283),
+            gov_refusals_before + 1,
+            "governor publications_refused must increment"
+        );
+        assert_eq!(
+            s.store.seq_checkpoints.get(&1),
+            Some(&prev_cp),
+            "seq_checkpoints[1] must stay pinned to prev_cp"
+        );
+        assert!(
+            s.store.store.get(prev_cp).is_some(),
+            "prev_cp must NOT be retired"
+        );
+        assert!(
+            s.store.store.get(old_id).is_none(),
+            "stale partially-evicted disk-only old_id must be invalidated from store"
+        );
+        assert!(
+            !s.manager()
+                .contains_in(&old_blob_key, ColdGroup::DFlash2State),
+            "orphaned SSD state blob for invalidated old_id must be removed"
+        );
+        assert!(
+            !s.store.seq_checkpoints.contains_key(&2),
+            "dangling seq_checkpoints[2] pointing at invalidated old_id must be cleared"
+        );
+        assert!(
+            !s.manager().is_held_for_test(&old_blob_key),
+            "refused reuse must drop ColdKeyHold on old_id"
+        );
+        assert!(
+            s.manager()
+                .contains_in(&prev_blob_key, ColdGroup::DFlash2State)
+                && s.manager().contains_in(&prev_kv_keys[0], ColdGroup::Kv),
+            "prev_cp blob and KV chain must remain on SSD"
+        );
+
+        // 5. Purge ALL hot KV blocks from RAM: `old_id` is gone/unrestorable, while `prev_cp`
+        //    remains 100% restorable and decodable from SSD.
+        s.coord.release_all_and_purge().unwrap();
+        assert!(
+            !s.store.is_restorable(&s.coord, old_id),
+            "old_id becomes unrestorable once hot KV is purged"
+        );
+        assert!(
+            s.store.is_restorable(&s.coord, prev_cp),
+            "prev_cp must remain fully SSD-restorable after hot KV purge"
+        );
+        assert!(s.disk().entry_disk_restorable(s.entry(prev_cp)));
+        assert_eq!(
+            s.store
+                .lookup_deepest_restorable(&s.coord, &query_b1, SALT)
+                .map(|h| (h.id, h.depth)),
+            Some((prev_cp, 32))
+        );
+        let (_, from_ssd) = s
+            .store
+            .load_anchor(&s.coord, prev_cp)
+            .expect("prev_cp must decode from SSD");
+        assert!(from_ssd);
+
+        // 6. Re-establish seq 1's tokens/KV and retry capturing the exact same boundary B2 = 64
+        //    under sustained `Pressure::Warning`: because stale `old_id` was invalidated, the
+        //    retry writes afresh and lands a verified durable SSD entry at B2!
+        s.coord.reset_scheduled_request(1).unwrap();
+        s.coord.record_tokens_all(1, &toks).unwrap();
+        let disk_pubs_before_retry = s.store.disk_counters().disk_state_publications;
+        let cp_pubs_before_retry = s.store.disk_counters().checkpoints_published;
+        let retry_id = s
+            .store
+            .capture_boundary_with_window_and_options(
+                &mut s.coord,
+                &fx.conv,
+                1,
+                &toks,
+                64,
+                SALT,
+                StateClass::Checkpoint,
+                None,
+                Some((&gov, 283)),
+                CaptureOptions {
+                    keep_prev_checkpoint: false,
+                    ..CaptureOptions::default()
+                },
+            )
+            .expect("retry capture at B2 must not error")
+            .expect("retry at B2 under sustained Pressure::Warning must succeed");
+        assert_ne!(retry_id, old_id);
+        drain_entry(&mut s, retry_id, "retry B2 durable");
+        assert!(s.disk().pending_direct_publishes.is_empty());
+        assert_eq!(s.store.seq_checkpoints.get(&1), Some(&retry_id));
+        assert!(
+            s.store.store.get(prev_cp).is_none(),
+            "prev_cp must retire once replacement retry_id is verified durable on SSD"
+        );
+        assert_eq!(
+            s.store.disk_counters().disk_state_publications,
+            disk_pubs_before_retry + 1
+        );
+        assert_eq!(
+            s.store.disk_counters().checkpoints_published,
+            cp_pubs_before_retry + 1
+        );
+        assert!(s.entry(retry_id).ram().is_none());
+        assert!(s.disk().entry_disk_restorable(s.entry(retry_id)));
+
+        s.coord.release_all_and_purge().unwrap();
+        assert!(s.store.is_restorable(&s.coord, retry_id));
+        assert!(s.disk().entry_disk_restorable(s.entry(retry_id)));
+        assert_eq!(
+            s.store
+                .lookup_deepest_restorable(&s.coord, &query_b2, SALT)
+                .map(|h| (h.id, h.depth)),
+            Some((retry_id, 64))
+        );
+        let (_, retry_from_ssd) = s
+            .store
+            .load_anchor(&s.coord, retry_id)
+            .expect("retry_id must decode from SSD");
+        assert!(retry_from_ssd);
+
+        // 7. Same recovery for a stale disk-only `StateClass::Ordinary` entry (must NOT be
+        //    skipped like `retire_entry` skips Ordinary entries).
+        const ORD_SALT: u64 = SALT + 1;
+        s.coord.reset_scheduled_request(1).unwrap();
+        s.coord.record_tokens_all(1, &toks).unwrap();
+        io.set_pressure(Pressure::Normal);
+        let stale_ord = s
+            .store
+            .capture_boundary_with_window_and_options(
+                &mut s.coord,
+                &fx.conv,
+                1,
+                &toks,
+                64,
+                ORD_SALT,
+                StateClass::Ordinary,
+                None,
+                Some((&gov, 283)),
+                CaptureOptions::default(),
+            )
+            .expect("capture stale_ord")
+            .expect("stale_ord");
+        assert!(
+            s.store
+                .stage_entry(&s.coord, stale_ord, MakeRoom::Evict, true)
+        );
+        drain_entry(&mut s, stale_ord, "stale_ord durable");
+        s.store.store.drop_ram(stale_ord);
+        let stale_ord_blob_key = s.disk_copy(stale_ord).key;
+        let stale_ord_kv = s.disk().engine.kv_chain_keys(s.entry(stale_ord));
+        assert_eq!(stale_ord_kv.len(), 2);
+        assert!(s.manager().remove(&stale_ord_kv[1]));
+
+        io.set_pressure(Pressure::Warning);
+        let ord_first = s
+            .store
+            .capture_boundary_with_window_and_options(
+                &mut s.coord,
+                &fx.conv,
+                1,
+                &toks,
+                64,
+                ORD_SALT,
+                StateClass::Ordinary,
+                None,
+                Some((&gov, 283)),
+                CaptureOptions::default(),
+            )
+            .expect("first capture on stale ordinary must not error");
+        assert_eq!(ord_first, None);
+        assert!(
+            s.store.store.get(stale_ord).is_none(),
+            "stale partially-evicted disk-only Ordinary entry must be invalidated"
+        );
+        assert!(
+            !s.manager()
+                .contains_in(&stale_ord_blob_key, ColdGroup::DFlash2State),
+            "orphaned SSD blob for stale Ordinary entry must be removed"
+        );
+        let ord_retry = s
+            .store
+            .capture_boundary_with_window_and_options(
+                &mut s.coord,
+                &fx.conv,
+                1,
+                &toks,
+                64,
+                ORD_SALT,
+                StateClass::Ordinary,
+                None,
+                Some((&gov, 283)),
+                CaptureOptions::default(),
+            )
+            .expect("retry capture on Ordinary must not error")
+            .expect("retry Ordinary capture under Pressure::Warning must succeed");
+        assert_ne!(ord_retry, stale_ord);
+        drain_entry(&mut s, ord_retry, "ord_retry durable");
+        s.coord.release_all_and_purge().unwrap();
+        assert!(s.store.is_restorable(&s.coord, ord_retry));
+        assert!(s.disk().entry_disk_restorable(s.entry(ord_retry)));
+        let (_, ord_from_ssd) = s
+            .store
+            .load_anchor(&s.coord, ord_retry)
+            .expect("ord_retry must decode from SSD");
+        assert!(ord_from_ssd);
+        assert!(s.close());
+    }
+
+    /// Codex Round 11 Finding 2 regression (`state_disk.rs`):
+    /// When a follower lane joins an in-flight `!existing_durable` direct-to-SSD checkpoint:
+    /// 1. If the follower's disk-only `prev_cp` ALREADY lost an SSD KV block (or blob) before
+    ///    `hold_keys` ran (simulating an eviction winning the race), `capture_boundary_to_disk`
+    ///    verifies `entry_disk_restorable` after acquiring `prev_hold`, detects the missing key,
+    ///    drops the hold, leaves `seq_checkpoints[seq_id]` untouched, does NOT push a follower
+    ///    `PendingDirectPublish`, and returns `Ok(None)` (reporting refusal).
+    /// 2. Happy path: when the follower's disk-only `prev_cp` IS intact on SSD and pinned before
+    ///    eviction runs under tight SSD quota, the follower joins cleanly, tight-quota eviction
+    ///    cannot unlink either lane's `prev_cp` (`evictions == 0`), both lanes roll back cleanly
+    ///    when the shared write fails, and both disk-only checkpoints remain 100% SSD-restorable
+    ///    after purging ALL hot KV from RAM.
+    #[test]
+    fn follower_lane_verifies_disk_only_prev_cp_presence_after_hold_and_protects_intact_prev_cp() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
+            return;
+        }
+        use crate::cache_limit::CacheLimitCoordinator;
+        use crate::engine::governor::governor::{Governor, ModelRegistration};
+
+        const ACTIVE: u64 = 16 << 20;
+        const RESERVE: u64 = 16 << 20;
+        const SALT: u64 = 813;
+
+        let fx = StateDiskTestFixture::new(
+            "r11-f2-follower-verify-prev",
+            b"r11-f2-follower-verify-prev-v1",
+            Some(10.0),
+        );
+        let toks: Vec<u32> = (13_000u32..13_096u32).collect();
+        let query_a: Vec<u32> = (13_000u32..13_033u32).collect();
+        let query_b: Vec<u32> = (13_000u32..13_065u32).collect();
+
+        let drain_entry = |s: &mut TestSession, id: EntryId, label: &str| {
+            let dl = test_deadline(10);
+            while s.disk().writing()
+                || s.store
+                    .store
+                    .get(id)
+                    .is_some_and(|e| e.disk().is_some_and(|c| !c.landed || c.chain_owed))
+            {
+                assert!(Instant::now() < dl, "timed out draining {label}");
+                let _ = s.store.chain_step(&s.coord, dl);
+                let _ = s.disk().await_landing(dl);
+                let _ = s.store.poll_offload(&s.coord);
+            }
+            assert!(
+                s.entry(id)
+                    .disk()
+                    .is_some_and(|c| c.landed && !c.chain_owed),
+                "{label} must be durably landed with complete KV chain"
+            );
+        };
+
+        // Part 1: Eviction wins the race before `hold_keys` -> follower detects missing SSD key
+        // on its disk-only `prev_cp` and refuses cleanly without switching `seq_checkpoints[2]` or
+        // pushing a follower `PendingDirectPublish`.
+        {
+            let mut s = fx.open_in(fx.subdir("race-lost"), 64 << 20, fx.draft_id, Some(RESERVE));
+            let hc = Arc::new(CacheLimitCoordinator::new_for_test());
+            s.store.attach_host_budget_to(Arc::clone(&hc));
+
+            s.coord.reset_scheduled_request(1).unwrap();
+            s.coord.record_tokens_all(1, &toks).unwrap();
+            s.coord.reset_scheduled_request(2).unwrap();
+            s.coord.record_tokens_all(2, &toks).unwrap();
+
+            let io = SwitchableGovernorIo::new(Arc::clone(&hc), ACTIVE, 0, Pressure::Normal, false);
+            let gov = Governor::new(
+                Arc::clone(&io) as Arc<dyn crate::engine::governor::governor::GovernorIo>
+            );
+            let _reg = gov
+                .register_model(ModelRegistration {
+                    model_id: 284,
+                    hard_budget: 512 << 20,
+                    untracked: 0,
+                    page_bytes: 1 << 20,
+                })
+                .unwrap();
+
+            let cp_a = s
+                .store
+                .capture_boundary_with_window_and_options(
+                    &mut s.coord,
+                    &fx.conv,
+                    1,
+                    &toks,
+                    32,
+                    SALT,
+                    StateClass::Checkpoint,
+                    None,
+                    Some((&gov, 284)),
+                    CaptureOptions {
+                        keep_prev_checkpoint: false,
+                        ..CaptureOptions::default()
+                    },
+                )
+                .unwrap()
+                .expect("cp_a");
+            assert!(s.store.stage_entry(&s.coord, cp_a, MakeRoom::Evict, true));
+            drain_entry(&mut s, cp_a, "part1 cp_a");
+            s.store.store.drop_ram(cp_a);
+
+            let cp_b = s
+                .store
+                .capture_boundary_with_window_and_options(
+                    &mut s.coord,
+                    &fx.conv,
+                    2,
+                    &toks,
+                    64,
+                    SALT,
+                    StateClass::Checkpoint,
+                    None,
+                    Some((&gov, 284)),
+                    CaptureOptions {
+                        keep_prev_checkpoint: false,
+                        ..CaptureOptions::default()
+                    },
+                )
+                .unwrap()
+                .expect("cp_b");
+            assert!(s.store.stage_entry(&s.coord, cp_b, MakeRoom::Evict, true));
+            drain_entry(&mut s, cp_b, "part1 cp_b");
+            s.store.store.drop_ram(cp_b);
+
+            let cp_b_blob_key = s.disk_copy(cp_b).key;
+            let cp_b_kv_keys = s.disk().engine.kv_chain_keys(s.entry(cp_b));
+            assert_eq!(cp_b_kv_keys.len(), 2);
+
+            // Pause writer so Lane 1's `cp_shared` stays `!landed` (`!existing_durable`).
+            io.set_pressure(Pressure::Warning);
+            let pause = s.manager().pause_writer_for_test().expect("pause writer");
+            let cp_shared = s
+                .store
+                .capture_boundary_with_window_and_options(
+                    &mut s.coord,
+                    &fx.conv,
+                    1,
+                    &toks,
+                    96,
+                    SALT,
+                    StateClass::Checkpoint,
+                    None,
+                    Some((&gov, 284)),
+                    CaptureOptions {
+                        keep_prev_checkpoint: false,
+                        ..CaptureOptions::default()
+                    },
+                )
+                .expect("lane 1 cp_shared")
+                .expect("cp_shared");
+            assert_eq!(s.disk().pending_direct_publishes.len(), 1);
+
+            // Simulate eviction winning the race before Lane 2 acquires `hold_keys`:
+            // remove `cp_b`'s second KV block while leaving `cp_b`'s blob on SSD.
+            assert!(s.manager().remove(&cp_b_kv_keys[1]));
+            assert!(
+                s.manager()
+                    .contains_in(&cp_b_blob_key, ColdGroup::DFlash2State)
+                    && !s.disk().entry_disk_restorable(s.entry(cp_b))
+            );
+
+            let refusals_before = s.store.disk_counters().publication_refusals;
+            let lane2_res = s
+                .store
+                .capture_boundary_with_window_and_options(
+                    &mut s.coord,
+                    &fx.conv,
+                    2,
+                    &toks,
+                    96,
+                    SALT,
+                    StateClass::Checkpoint,
+                    None,
+                    Some((&gov, 284)),
+                    CaptureOptions {
+                        keep_prev_checkpoint: false,
+                        ..CaptureOptions::default()
+                    },
+                )
+                .expect("lane 2 follower join must not error");
+            assert_eq!(
+                lane2_res, None,
+                "follower with partially evicted disk-only prev_cp must be refused"
+            );
+            assert_eq!(
+                s.store.seq_checkpoints.get(&2),
+                Some(&cp_b),
+                "seq_checkpoints[2] must NOT switch to in-flight cp_shared"
+            );
+            assert_eq!(
+                s.disk().pending_direct_publishes.len(),
+                1,
+                "must NOT push a follower PendingDirectPublish when prev_cp verification fails"
+            );
+            assert_eq!(s.disk().pending_direct_publishes[0].seq_id, 1);
+            assert!(
+                !s.manager().is_held_for_test(&cp_b_blob_key),
+                "prev_hold must be dropped on follower refusal"
+            );
+            assert_eq!(
+                s.store.disk_counters().publication_refusals,
+                refusals_before + 1
+            );
+            assert_eq!(gov.publications_refused(284), 1);
+
+            // Same when `cp_b`'s state blob itself is missing on SSD before `hold_keys`.
+            assert!(s.manager().remove(&cp_b_blob_key));
+            let lane2_blob_missing = s
+                .store
+                .capture_boundary_with_window_and_options(
+                    &mut s.coord,
+                    &fx.conv,
+                    2,
+                    &toks,
+                    96,
+                    SALT,
+                    StateClass::Checkpoint,
+                    None,
+                    Some((&gov, 284)),
+                    CaptureOptions {
+                        keep_prev_checkpoint: false,
+                        ..CaptureOptions::default()
+                    },
+                )
+                .expect("lane 2 blob-missing join must not error");
+            assert_eq!(lane2_blob_missing, None);
+            assert_eq!(s.store.seq_checkpoints.get(&2), Some(&cp_b));
+            assert_eq!(s.disk().pending_direct_publishes.len(), 1);
+            assert_eq!(gov.publications_refused(284), 2);
+
+            drop(pause);
+            drain_entry(&mut s, cp_shared, "part1 cp_shared cleanup");
+            assert!(s.close());
+        }
+
+        // Part 2: Happy path with disk-only `cp_a` and `cp_b` intact on SSD under tight quota —
+        // follower pins `cp_b` before `clear_key` runs, tight-quota eviction refuses `cp_shared`
+        // with zero evictions, and BOTH disk-only checkpoints remain 100% SSD-restorable after
+        // purging ALL hot KV from RAM.
+        let (combined_ab, cp_shared_blob_bytes, cp_shared_own_footprint) = {
+            let mut s = fx.open_in(fx.subdir("measure"), 64 << 20, fx.draft_id, Some(RESERVE));
+            s.coord.reset_scheduled_request(1).unwrap();
+            s.coord.record_tokens_all(1, &toks).unwrap();
+            s.coord.reset_scheduled_request(2).unwrap();
+            s.coord.record_tokens_all(2, &toks).unwrap();
+
+            let cp_a = s
+                .store
+                .capture_boundary(
+                    &mut s.coord,
+                    &fx.conv,
+                    1,
+                    &toks,
+                    32,
+                    SALT,
+                    StateClass::Checkpoint,
+                    None,
+                )
+                .unwrap()
+                .expect("measure cp_a");
+            assert!(s.store.stage_entry(&s.coord, cp_a, MakeRoom::Evict, true));
+            drain_entry(&mut s, cp_a, "measure cp_a");
+
+            let cp_b = s
+                .store
+                .capture_boundary(
+                    &mut s.coord,
+                    &fx.conv,
+                    2,
+                    &toks,
+                    64,
+                    SALT,
+                    StateClass::Checkpoint,
+                    None,
+                )
+                .unwrap()
+                .expect("measure cp_b");
+            assert!(s.store.stage_entry(&s.coord, cp_b, MakeRoom::Evict, true));
+            drain_entry(&mut s, cp_b, "measure cp_b");
+            let combined_ab = s.manager().total_bytes();
+
+            let cp_shared = s
+                .store
+                .capture_boundary_with_options(
+                    &mut s.coord,
+                    &fx.conv,
+                    1,
+                    &toks,
+                    96,
+                    SALT,
+                    StateClass::Checkpoint,
+                    CaptureOptions {
+                        keep_prev_checkpoint: true,
+                        ..CaptureOptions::default()
+                    },
+                )
+                .unwrap()
+                .expect("measure cp_shared");
+            assert!(
+                s.store
+                    .stage_entry(&s.coord, cp_shared, MakeRoom::Evict, true)
+            );
+            drain_entry(&mut s, cp_shared, "measure cp_shared");
+            let cp_shared_blob_bytes = s.disk_copy(cp_shared).bytes;
+            let cp_shared_own_footprint = 3u64
+                .saturating_mul(s.disk().engine.block_bytes)
+                .saturating_add(cp_shared_blob_bytes);
+            assert!(s.close());
+            (combined_ab, cp_shared_blob_bytes, cp_shared_own_footprint)
+        };
+
+        {
+            let tight_quota = combined_ab.saturating_add(cp_shared_blob_bytes / 2);
+            assert!(
+                tight_quota >= cp_shared_own_footprint
+                    && tight_quota >= combined_ab
+                    && tight_quota < combined_ab.saturating_add(cp_shared_blob_bytes)
+            );
+            let mut s = fx.open_in(
+                fx.subdir("happy-disk-only"),
+                tight_quota,
+                fx.draft_id,
+                Some(RESERVE),
+            );
+            let hc = Arc::new(CacheLimitCoordinator::new_for_test());
+            s.store.attach_host_budget_to(Arc::clone(&hc));
+
+            s.coord.reset_scheduled_request(1).unwrap();
+            s.coord.record_tokens_all(1, &toks).unwrap();
+            s.coord.reset_scheduled_request(2).unwrap();
+            s.coord.record_tokens_all(2, &toks).unwrap();
+
+            let io = SwitchableGovernorIo::new(Arc::clone(&hc), ACTIVE, 0, Pressure::Normal, false);
+            let gov = Governor::new(
+                Arc::clone(&io) as Arc<dyn crate::engine::governor::governor::GovernorIo>
+            );
+            let _reg = gov
+                .register_model(ModelRegistration {
+                    model_id: 285,
+                    hard_budget: 512 << 20,
+                    untracked: 0,
+                    page_bytes: 1 << 20,
+                })
+                .unwrap();
+
+            let cp_a = s
+                .store
+                .capture_boundary_with_window_and_options(
+                    &mut s.coord,
+                    &fx.conv,
+                    1,
+                    &toks,
+                    32,
+                    SALT,
+                    StateClass::Checkpoint,
+                    None,
+                    Some((&gov, 285)),
+                    CaptureOptions {
+                        keep_prev_checkpoint: false,
+                        ..CaptureOptions::default()
+                    },
+                )
+                .unwrap()
+                .expect("cp_a");
+            assert!(s.store.stage_entry(&s.coord, cp_a, MakeRoom::Evict, true));
+            drain_entry(&mut s, cp_a, "part2 cp_a");
+            s.store.store.drop_ram(cp_a);
+
+            let cp_b = s
+                .store
+                .capture_boundary_with_window_and_options(
+                    &mut s.coord,
+                    &fx.conv,
+                    2,
+                    &toks,
+                    64,
+                    SALT,
+                    StateClass::Checkpoint,
+                    None,
+                    Some((&gov, 285)),
+                    CaptureOptions {
+                        keep_prev_checkpoint: false,
+                        ..CaptureOptions::default()
+                    },
+                )
+                .unwrap()
+                .expect("cp_b");
+            assert!(s.store.stage_entry(&s.coord, cp_b, MakeRoom::Evict, true));
+            drain_entry(&mut s, cp_b, "part2 cp_b");
+            s.store.store.drop_ram(cp_b);
+
+            let cp_b_blob_key = s.disk_copy(cp_b).key;
+            let cp_b_kv_keys = s.disk().engine.kv_chain_keys(s.entry(cp_b));
+
+            io.set_pressure(Pressure::Warning);
+            let pause = s.manager().pause_writer_for_test().expect("pause writer 2");
+            let cp_shared = s
+                .store
+                .capture_boundary_with_window_and_options(
+                    &mut s.coord,
+                    &fx.conv,
+                    1,
+                    &toks,
+                    96,
+                    SALT,
+                    StateClass::Checkpoint,
+                    None,
+                    Some((&gov, 285)),
+                    CaptureOptions {
+                        keep_prev_checkpoint: false,
+                        ..CaptureOptions::default()
+                    },
+                )
+                .unwrap()
+                .expect("cp_shared");
+            let lane2 = s
+                .store
+                .capture_boundary_with_window_and_options(
+                    &mut s.coord,
+                    &fx.conv,
+                    2,
+                    &toks,
+                    96,
+                    SALT,
+                    StateClass::Checkpoint,
+                    None,
+                    Some((&gov, 285)),
+                    CaptureOptions {
+                        keep_prev_checkpoint: false,
+                        ..CaptureOptions::default()
+                    },
+                )
+                .unwrap()
+                .expect("lane 2 joins intact disk-only prev_cp");
+            assert_eq!(lane2, cp_shared);
+            assert_eq!(s.disk().pending_direct_publishes.len(), 2);
+            assert!(s.manager().is_held_for_test(&cp_b_blob_key));
+            for k in &cp_b_kv_keys {
+                assert!(s.manager().is_held_for_test(k));
+            }
+
+            // Unpause writer -> tight quota refuses `cp_shared` with ZERO evictions; both
+            // disk-only checkpoints roll back cleanly and stay 100% SSD-restorable after purging
+            // ALL hot KV blocks from RAM.
+            drop(pause);
+            s.await_writing("part2 cp_shared refused under tight quota");
+
+            assert!(s.store.store.get(cp_shared).is_none());
+            assert!(s.disk().pending_direct_publishes.is_empty());
+            assert_eq!(s.manager().stats().evictions, 0);
+            assert_eq!(s.store.seq_checkpoints.get(&1), Some(&cp_a));
+            assert_eq!(s.store.seq_checkpoints.get(&2), Some(&cp_b));
+
+            s.coord.release_all_and_purge().unwrap();
+            assert!(s.store.is_restorable(&s.coord, cp_a));
+            assert!(s.store.is_restorable(&s.coord, cp_b));
+            assert!(s.disk().entry_disk_restorable(s.entry(cp_a)));
+            assert!(s.disk().entry_disk_restorable(s.entry(cp_b)));
+            assert_eq!(
+                s.store
+                    .lookup_deepest_restorable(&s.coord, &query_a, SALT)
+                    .map(|h| (h.id, h.depth)),
+                Some((cp_a, 32))
+            );
+            assert_eq!(
+                s.store
+                    .lookup_deepest_restorable(&s.coord, &query_b, SALT)
+                    .map(|h| (h.id, h.depth)),
+                Some((cp_b, 64))
+            );
+            let (_, from_ssd_a) = s
+                .store
+                .load_anchor(&s.coord, cp_a)
+                .expect("disk-only cp_a must decode from SSD");
+            let (_, from_ssd_b) = s
+                .store
+                .load_anchor(&s.coord, cp_b)
+                .expect("disk-only cp_b must decode from SSD");
+            assert!(from_ssd_a);
+            assert!(from_ssd_b);
+            assert!(!s.manager().drain(Duration::from_secs(5)));
+            assert!(s.close());
+        }
+    }
+
+    /// Codex Round 11 Finding 1 item 2 + Round 12 Finding 1 regression (`state_disk.rs`):
+    /// When a pending direct-to-SSD publish (`PendingDirectPublish`) reaches `landed && !chain_owed`
+    /// as a disk-only entry (`ram().is_none()`), but one of its SSD KV blocks beyond `prev_cp`'s
+    /// depth is evicted before `reconcile_pending_direct_publishes` runs:
+    /// 1. `reconcile_pending_direct_publishes` verifies `entry_disk_restorable` under a
+    ///    `ColdKeyHold`, detects the missing SSD KV block, and routes the entry to Case A (NOT
+    ///    Case B and NEVER trapped in Case C forever).
+    /// 2. `prev_cp` is NOT retired, `seq_checkpoints[1]` rolls back to `Some(prev_cp)`,
+    ///    `pending_direct_publishes` drains empty, the stale `cp_new` entry and its orphaned SSD
+    ///    blob are removed from `self.store` / `ColdCacheManager`, `disk_state_publications` and
+    ///    `checkpoints_published` do NOT advance, and `publication_refusals` /
+    ///    `gov.publications_refused` advance by exact 1.
+    /// 3. After purging ALL hot KV blocks from RAM, `prev_cp` remains 100% SSD-restorable.
+    /// 4. Retrying the exact same boundary B2 under sustained `Pressure::Warning` writes afresh
+    ///    and lands durably on SSD (verified for both `StateClass::Checkpoint` and
+    ///    `StateClass::Ordinary`).
+    #[test]
+    fn reconcile_pending_direct_publishes_treats_partially_evicted_ssd_entry_as_failed_case_a() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
+            return;
+        }
+        use crate::cache_limit::CacheLimitCoordinator;
+        use crate::engine::governor::governor::{Governor, ModelRegistration};
+
+        const ACTIVE: u64 = 16 << 20;
+        const RESERVE: u64 = 16 << 20;
+        const SALT: u64 = 815;
+
+        let fx = StateDiskTestFixture::new(
+            "r11-f1-reconcile-partial-ssd",
+            b"r11-f1-reconcile-partial-ssd-v1",
+            Some(10.0),
+        );
+        let toks: Vec<u32> = (14_000u32..14_064u32).collect();
+        let query_b1: Vec<u32> = (14_000u32..14_033u32).collect();
+        let query_b2: Vec<u32> = (14_000u32..14_065u32).collect();
+
+        let drain_entry = |s: &mut TestSession, id: EntryId, label: &str| {
+            let dl = test_deadline(10);
+            while s.disk().writing()
+                || s.store
+                    .store
+                    .get(id)
+                    .is_some_and(|e| e.disk().is_some_and(|c| !c.landed || c.chain_owed))
+            {
+                assert!(Instant::now() < dl, "timed out draining {label}");
+                let _ = s.store.chain_step(&s.coord, dl);
+                let _ = s.disk().await_landing(dl);
+                let _ = s.store.poll_offload(&s.coord);
+            }
+            assert!(
+                s.entry(id)
+                    .disk()
+                    .is_some_and(|c| c.landed && !c.chain_owed),
+                "{label} must be durably landed with complete KV chain"
+            );
+        };
+
+        let mut s = fx.open_in(fx.subdir("run"), 64 << 20, fx.draft_id, Some(RESERVE));
+        let hc = Arc::new(CacheLimitCoordinator::new_for_test());
+        s.store.attach_host_budget_to(Arc::clone(&hc));
+        s.coord.reset_scheduled_request(1).unwrap();
+        s.coord.record_tokens_all(1, &toks).unwrap();
+
+        let io = SwitchableGovernorIo::new(Arc::clone(&hc), ACTIVE, 0, Pressure::Normal, false);
+        let gov = Governor::new(
+            Arc::clone(&io) as Arc<dyn crate::engine::governor::governor::GovernorIo>
+        );
+        let _reg = gov
+            .register_model(ModelRegistration {
+                model_id: 286,
+                hard_budget: 512 << 20,
+                untracked: 0,
+                page_bytes: 1 << 20,
+            })
+            .unwrap();
+
+        // 1. Publish durable disk-only `prev_cp` at depth 32 on seq 1.
+        let prev_cp = s
+            .store
+            .capture_boundary_with_window_and_options(
+                &mut s.coord,
+                &fx.conv,
+                1,
+                &toks,
+                32,
+                SALT,
+                StateClass::Checkpoint,
+                None,
+                Some((&gov, 286)),
+                CaptureOptions {
+                    keep_prev_checkpoint: false,
+                    ..CaptureOptions::default()
+                },
+            )
+            .unwrap()
+            .expect("prev_cp");
+        assert!(
+            s.store
+                .stage_entry(&s.coord, prev_cp, MakeRoom::Evict, true)
+        );
+        drain_entry(&mut s, prev_cp, "prev_cp durable");
+        s.store.store.drop_ram(prev_cp);
+
+        let prev_blob_key = s.disk_copy(prev_cp).key;
+        let disk_pubs_before = s.store.disk_counters().disk_state_publications;
+        let cp_pubs_before = s.store.disk_counters().checkpoints_published;
+        let refusals_before = s.store.disk_counters().publication_refusals;
+
+        // 2. Under `Pressure::Warning`, enqueue direct-to-SSD `cp_new` at depth 64 replacing
+        //    `prev_cp`. Block 1 is not on SSD yet, so `cp_new` stays `chain_owed == true` after
+        //    its state blob lands.
+        io.set_pressure(Pressure::Warning);
+        let cp_new = s
+            .store
+            .capture_boundary_with_window_and_options(
+                &mut s.coord,
+                &fx.conv,
+                1,
+                &toks,
+                64,
+                SALT,
+                StateClass::Checkpoint,
+                None,
+                Some((&gov, 286)),
+                CaptureOptions {
+                    keep_prev_checkpoint: false,
+                    ..CaptureOptions::default()
+                },
+            )
+            .expect("direct cp_new")
+            .expect("cp_new");
+        s.await_writing("cp_new blob lands while chain_owed");
+        assert!(
+            s.entry(cp_new).ram().is_none()
+                && s.entry(cp_new)
+                    .disk()
+                    .is_some_and(|c| c.landed && c.chain_owed),
+            "cp_new must have landed blob with chain_owed == true"
+        );
+        assert_eq!(s.disk().pending_direct_publishes.len(), 1);
+        assert_eq!(s.store.seq_checkpoints.get(&1), Some(&cp_new));
+
+        // 3. Drive `engine.chain_step` directly (without running `reconcile_pending_direct_publishes`
+        //    yet) until `cp_new` flips `chain_owed == false`, then evict `cp_new`'s second KV
+        //    block from SSD right before `reconcile_pending_direct_publishes` runs!
+        let dl = test_deadline(10);
+        while s
+            .entry(cp_new)
+            .disk()
+            .is_some_and(|c| !c.landed || c.chain_owed)
+        {
+            assert!(Instant::now() < dl, "timed out draining cp_new chain");
+            let kv = KvPoolHandle::from_adapter(s.coord.full_adapter());
+            let disk = s.store.disk.as_mut().unwrap();
+            let _ = disk.engine.chain_step(&mut s.store.store, &kv, dl);
+            let _ = disk.engine.await_landing(dl);
+            let _ = disk.engine.poll_offload(&mut s.store.store);
+        }
+        assert!(
+            s.entry(cp_new)
+                .disk()
+                .is_some_and(|c| c.landed && !c.chain_owed)
+        );
+        let cp_new_blob_key = s.disk_copy(cp_new).key;
+        let cp_new_kv = s.disk().engine.kv_chain_keys(s.entry(cp_new));
+        assert_eq!(cp_new_kv.len(), 2);
+        assert!(s.manager().remove(&cp_new_kv[1]));
+        assert!(!s.disk().entry_disk_restorable(s.entry(cp_new)));
+
+        // 4. Poll offload -> `reconcile_pending_direct_publishes` must treat unverified `cp_new`
+        //    as Case A (NOT Case B, NOT trapped in Case C) and remove stale `cp_new` from store.
+        assert!(s.store.poll_offload(&s.coord));
+        assert!(
+            s.disk().pending_direct_publishes.is_empty(),
+            "unverified claimed-landed entry must NOT be trapped in Case C"
+        );
+        assert!(
+            s.store.store.get(cp_new).is_none(),
+            "stale partially-evicted cp_new must be removed from store after Case A"
+        );
+        assert!(
+            !s.manager()
+                .contains_in(&cp_new_blob_key, ColdGroup::DFlash2State),
+            "orphaned SSD state blob for invalidated cp_new must be removed after Case A"
+        );
+        assert_eq!(
+            s.store.seq_checkpoints.get(&1),
+            Some(&prev_cp),
+            "seq_checkpoints[1] must roll back to prev_cp"
+        );
+        assert!(
+            s.store.store.get(prev_cp).is_some(),
+            "prev_cp must NOT be retired when cp_new fails SSD verification"
+        );
+        assert!(!s.manager().is_held_for_test(&prev_blob_key));
+        assert_eq!(
+            s.store.disk_counters().disk_state_publications,
+            disk_pubs_before
+        );
+        assert_eq!(
+            s.store.disk_counters().checkpoints_published,
+            cp_pubs_before
+        );
+        assert_eq!(
+            s.store.disk_counters().publication_refusals,
+            refusals_before + 1
+        );
+        s.store.flush_direct_failures_to_governor(&gov, 286);
+        assert_eq!(gov.publications_refused(286), 1);
+
+        // 5. Purge ALL hot KV: `prev_cp` remains 100% restorable and decodable from SSD.
+        s.coord.release_all_and_purge().unwrap();
+        assert!(s.store.is_restorable(&s.coord, prev_cp));
+        assert!(!s.store.is_restorable(&s.coord, cp_new));
+        assert_eq!(
+            s.store
+                .lookup_deepest_restorable(&s.coord, &query_b1, SALT)
+                .map(|h| (h.id, h.depth)),
+            Some((prev_cp, 32))
+        );
+        let (_, from_ssd) = s
+            .store
+            .load_anchor(&s.coord, prev_cp)
+            .expect("prev_cp must remain decodable from SSD");
+        assert!(from_ssd);
+
+        // 6. Re-establish seq 1's tokens/KV and retry the exact same boundary B2 = 64 under
+        //    sustained `Pressure::Warning`: writes afresh and lands durably on SSD!
+        s.coord.reset_scheduled_request(1).unwrap();
+        s.coord.record_tokens_all(1, &toks).unwrap();
+        let cp_retry = s
+            .store
+            .capture_boundary_with_window_and_options(
+                &mut s.coord,
+                &fx.conv,
+                1,
+                &toks,
+                64,
+                SALT,
+                StateClass::Checkpoint,
+                None,
+                Some((&gov, 286)),
+                CaptureOptions {
+                    keep_prev_checkpoint: false,
+                    ..CaptureOptions::default()
+                },
+            )
+            .expect("retry direct cp at B2 must not error")
+            .expect("retry direct cp at B2 under sustained Pressure::Warning must succeed");
+        assert_ne!(cp_retry, cp_new);
+        drain_entry(&mut s, cp_retry, "cp_retry durable");
+        assert!(s.disk().pending_direct_publishes.is_empty());
+        assert_eq!(s.store.seq_checkpoints.get(&1), Some(&cp_retry));
+        assert!(
+            s.store.store.get(prev_cp).is_none(),
+            "prev_cp must retire once replacement cp_retry is verified durable"
+        );
+        assert_eq!(
+            s.store.disk_counters().disk_state_publications,
+            disk_pubs_before + 1
+        );
+        assert_eq!(
+            s.store.disk_counters().checkpoints_published,
+            cp_pubs_before + 1
+        );
+        assert!(s.entry(cp_retry).ram().is_none());
+        assert!(s.disk().entry_disk_restorable(s.entry(cp_retry)));
+
+        s.coord.release_all_and_purge().unwrap();
+        assert!(s.store.is_restorable(&s.coord, cp_retry));
+        assert!(s.disk().entry_disk_restorable(s.entry(cp_retry)));
+        assert_eq!(
+            s.store
+                .lookup_deepest_restorable(&s.coord, &query_b2, SALT)
+                .map(|h| (h.id, h.depth)),
+            Some((cp_retry, 64))
+        );
+        let (_, retry_from_ssd) = s
+            .store
+            .load_anchor(&s.coord, cp_retry)
+            .expect("cp_retry must decode from SSD");
+        assert!(retry_from_ssd);
+
+        // 7. Same Case A cleanup + retry under sustained `Pressure::Warning` for a disk-only
+        //    `StateClass::Ordinary` direct publish.
+        const ORD_SALT: u64 = SALT + 1;
+        s.coord.reset_scheduled_request(1).unwrap();
+        s.coord.record_tokens_all(1, &toks).unwrap();
+        let ord_new = s
+            .store
+            .capture_boundary_with_window_and_options(
+                &mut s.coord,
+                &fx.conv,
+                1,
+                &toks,
+                64,
+                ORD_SALT,
+                StateClass::Ordinary,
+                None,
+                Some((&gov, 286)),
+                CaptureOptions::default(),
+            )
+            .expect("direct ord_new")
+            .expect("ord_new");
+        s.await_writing("ord_new blob lands while chain_owed");
+        let dl = test_deadline(10);
+        while s
+            .entry(ord_new)
+            .disk()
+            .is_some_and(|c| !c.landed || c.chain_owed)
+        {
+            assert!(Instant::now() < dl, "timed out draining ord_new chain");
+            let kv = KvPoolHandle::from_adapter(s.coord.full_adapter());
+            let disk = s.store.disk.as_mut().unwrap();
+            let _ = disk.engine.chain_step(&mut s.store.store, &kv, dl);
+            let _ = disk.engine.await_landing(dl);
+            let _ = disk.engine.poll_offload(&mut s.store.store);
+        }
+        let ord_new_blob_key = s.disk_copy(ord_new).key;
+        let ord_new_kv = s.disk().engine.kv_chain_keys(s.entry(ord_new));
+        assert_eq!(ord_new_kv.len(), 2);
+        assert!(s.manager().remove(&ord_new_kv[1]));
+
+        assert!(s.store.poll_offload(&s.coord));
+        assert!(s.disk().pending_direct_publishes.is_empty());
+        assert!(
+            s.store.store.get(ord_new).is_none(),
+            "stale partially-evicted Ordinary entry must be removed after Case A"
+        );
+        assert!(
+            !s.manager()
+                .contains_in(&ord_new_blob_key, ColdGroup::DFlash2State),
+            "orphaned SSD blob for stale Ordinary entry must be removed after Case A"
+        );
+
+        let ord_retry = s
+            .store
+            .capture_boundary_with_window_and_options(
+                &mut s.coord,
+                &fx.conv,
+                1,
+                &toks,
+                64,
+                ORD_SALT,
+                StateClass::Ordinary,
+                None,
+                Some((&gov, 286)),
+                CaptureOptions::default(),
+            )
+            .expect("retry direct ord at B2 must not error")
+            .expect("retry direct ord at B2 under sustained Pressure::Warning must succeed");
+        assert_ne!(ord_retry, ord_new);
+        drain_entry(&mut s, ord_retry, "ord_retry durable");
+        s.coord.release_all_and_purge().unwrap();
+        assert!(s.store.is_restorable(&s.coord, ord_retry));
+        assert!(s.disk().entry_disk_restorable(s.entry(ord_retry)));
+        let (_, ord_from_ssd) = s
+            .store
+            .load_anchor(&s.coord, ord_retry)
+            .expect("ord_retry must decode from SSD");
+        assert!(ord_from_ssd);
+        assert!(s.close());
+    }
+
+    /// Codex Round 11 Finding 2 regression (`state_disk.rs` — mid-eviction follower join):
+    /// Disk-only Lane 1 (`cp_a`), disk-only Lane 2 (`cp_b`), and an older sacrificial disk-only
+    /// entry (`cp_sac`) sit on SSD under a tight quota where Lane 1's `cp_shared` would need to
+    /// evict BOTH `cp_sac` AND `cp_b`.
+    /// 1. Lane 1 enqueues direct-to-SSD `cp_shared`. Using `set_space_override_for_test` with
+    ///    channels (zero sleeping!), the background writer pauses AFTER `evict_for_write_for`
+    ///    snapshots `held_keys` and evicts `cp_sac` (on the post-`cp_sac` `space()` resample,
+    ///    right before `cp_b` would be picked).
+    /// 2. While paused there, Lane 2 joins `cp_shared` as a follower (acquiring `cp_b`'s hold and
+    ///    verifying `entry_disk_restorable(cp_b)` under the hold), then releases the writer.
+    /// 3. The writer re-syncs `shared.held`, sees `cp_b`'s newly acquired hold, skips `cp_b`, and
+    ///    refuses `cp_shared` on quota with `evictions == 1` (only `cp_sac`).
+    /// 4. `poll_offload` rolls back Lane 1 -> `cp_a` and Lane 2 -> `cp_b`; after purging ALL hot
+    ///    KV from RAM, BOTH `cp_a` and `cp_b` remain 100% SSD-restorable.
+    #[test]
+    fn follower_lane_joining_mid_eviction_protects_prev_cp_from_in_progress_evict_loop() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
+            return;
+        }
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc;
+
+        use crate::cache_limit::CacheLimitCoordinator;
+        use crate::engine::governor::governor::{Governor, ModelRegistration};
+
+        const ACTIVE: u64 = 16 << 20;
+        const RESERVE: u64 = 16 << 20;
+        const SALT: u64 = 817;
+
+        let fx = StateDiskTestFixture::new(
+            "r11-f2-mid-evict-follower",
+            b"r11-f2-mid-evict-follower-v1",
+            Some(10.0),
+        );
+        let toks: Vec<u32> = (15_000u32..15_128u32).collect();
+        let query_a: Vec<u32> = (15_000u32..15_065u32).collect();
+        let query_b: Vec<u32> = (15_000u32..15_097u32).collect();
+
+        let drain_entry = |s: &mut TestSession, id: EntryId, label: &str| {
+            let dl = test_deadline(10);
+            while s.disk().writing()
+                || s.store
+                    .store
+                    .get(id)
+                    .is_some_and(|e| e.disk().is_some_and(|c| !c.landed || c.chain_owed))
+            {
+                assert!(Instant::now() < dl, "timed out draining {label}");
+                let _ = s.store.chain_step(&s.coord, dl);
+                let _ = s.disk().await_landing(dl);
+                let _ = s.store.poll_offload(&s.coord);
+            }
+            assert!(
+                s.entry(id)
+                    .disk()
+                    .is_some_and(|c| c.landed && !c.chain_owed),
+                "{label} must be durably landed with complete KV chain"
+            );
+        };
+
+        // Measure exact on-disk sizes so `tight_quota == initial_total` fits `cp_sac + cp_a + cp_b`
+        // exactly, admits `cp_shared` if BOTH `cp_sac` and `cp_b` could be evicted, and refuses
+        // `cp_shared` once `cp_b` becomes held after `cp_sac` is evicted.
+        let (initial_total, s_sac, s_b, s_shared, cp_shared_own_footprint) = {
+            let mut s = fx.open_in(fx.subdir("measure"), 64 << 20, fx.draft_id, Some(RESERVE));
+            for seq in [1u32, 2, 3] {
+                s.coord.reset_scheduled_request(seq).unwrap();
+                s.coord.record_tokens_all(seq, &toks).unwrap();
+            }
+
+            let cp_sac = s
+                .store
+                .capture_boundary(
+                    &mut s.coord,
+                    &fx.conv,
+                    3,
+                    &toks,
+                    32,
+                    SALT,
+                    StateClass::Ordinary,
+                    None,
+                )
+                .unwrap()
+                .expect("measure cp_sac");
+            assert!(s.store.stage_entry(&s.coord, cp_sac, MakeRoom::Evict, true));
+            drain_entry(&mut s, cp_sac, "measure cp_sac");
+
+            let cp_a = s
+                .store
+                .capture_boundary(
+                    &mut s.coord,
+                    &fx.conv,
+                    1,
+                    &toks,
+                    64,
+                    SALT,
+                    StateClass::Checkpoint,
+                    None,
+                )
+                .unwrap()
+                .expect("measure cp_a");
+            assert!(s.store.stage_entry(&s.coord, cp_a, MakeRoom::Evict, true));
+            drain_entry(&mut s, cp_a, "measure cp_a");
+
+            let cp_b = s
+                .store
+                .capture_boundary(
+                    &mut s.coord,
+                    &fx.conv,
+                    2,
+                    &toks,
+                    96,
+                    SALT,
+                    StateClass::Checkpoint,
+                    None,
+                )
+                .unwrap()
+                .expect("measure cp_b");
+            assert!(s.store.stage_entry(&s.coord, cp_b, MakeRoom::Evict, true));
+            drain_entry(&mut s, cp_b, "measure cp_b");
+
+            let initial_total = s.manager().total_bytes();
+            let s_sac = s.disk_copy(cp_sac).bytes;
+            let s_b = s.disk_copy(cp_b).bytes;
+
+            let cp_shared = s
+                .store
+                .capture_boundary_with_options(
+                    &mut s.coord,
+                    &fx.conv,
+                    1,
+                    &toks,
+                    128,
+                    SALT,
+                    StateClass::Checkpoint,
+                    CaptureOptions {
+                        keep_prev_checkpoint: true,
+                        ..CaptureOptions::default()
+                    },
+                )
+                .unwrap()
+                .expect("measure cp_shared");
+            assert!(
+                s.store
+                    .stage_entry(&s.coord, cp_shared, MakeRoom::Evict, true)
+            );
+            drain_entry(&mut s, cp_shared, "measure cp_shared");
+            let s_shared = s.disk_copy(cp_shared).bytes;
+            let cp_shared_own_footprint = 4u64
+                .saturating_mul(s.disk().engine.block_bytes)
+                .saturating_add(s_shared);
+            assert!(s.close());
+            (initial_total, s_sac, s_b, s_shared, cp_shared_own_footprint)
+        };
+
+        let tight_quota = initial_total;
+        assert!(
+            s_shared > s_sac,
+            "cp_shared blob ({s_shared}) must exceed cp_sac blob ({s_sac}) so evicting cp_sac alone is insufficient"
+        );
+        assert!(
+            s_shared <= s_sac.saturating_add(s_b),
+            "evicting both cp_sac ({s_sac}) and cp_b ({s_b}) must initially satisfy cp_shared ({s_shared})"
+        );
+        assert!(
+            tight_quota >= cp_shared_own_footprint,
+            "tight_quota ({tight_quota}) must pass capture_boundary_to_disk pre-check ({cp_shared_own_footprint})"
+        );
+
+        let mut s = fx.open_in(
+            fx.subdir("mid-evict"),
+            tight_quota,
+            fx.draft_id,
+            Some(RESERVE),
+        );
+        let hc = Arc::new(CacheLimitCoordinator::new_for_test());
+        s.store.attach_host_budget_to(Arc::clone(&hc));
+        for seq in [1u32, 2, 3] {
+            s.coord.reset_scheduled_request(seq).unwrap();
+            s.coord.record_tokens_all(seq, &toks).unwrap();
+        }
+
+        let io = SwitchableGovernorIo::new(Arc::clone(&hc), ACTIVE, 0, Pressure::Normal, false);
+        let gov = Governor::new(
+            Arc::clone(&io) as Arc<dyn crate::engine::governor::governor::GovernorIo>
+        );
+        let _reg = gov
+            .register_model(ModelRegistration {
+                model_id: 287,
+                hard_budget: 512 << 20,
+                untracked: 0,
+                page_bytes: 1 << 20,
+            })
+            .unwrap();
+
+        // 1. Populate disk-only `cp_sac` (depth 32), Lane 1 `cp_a` (depth 64), and Lane 2 `cp_b`
+        //    (depth 96) sharing `kv0..kv2` (so only `cp_sac_blob` and `cp_b_blob` are unheld when
+        //    Lane 1 enqueues `cp_shared` at depth 128).
+        let cp_sac = s
+            .store
+            .capture_boundary_with_window_and_options(
+                &mut s.coord,
+                &fx.conv,
+                3,
+                &toks,
+                32,
+                SALT,
+                StateClass::Ordinary,
+                None,
+                Some((&gov, 287)),
+                CaptureOptions::default(),
+            )
+            .unwrap()
+            .expect("cp_sac");
+        assert!(s.store.stage_entry(&s.coord, cp_sac, MakeRoom::Evict, true));
+        drain_entry(&mut s, cp_sac, "cp_sac durable");
+        s.store.store.drop_ram(cp_sac);
+
+        let cp_a = s
+            .store
+            .capture_boundary_with_window_and_options(
+                &mut s.coord,
+                &fx.conv,
+                1,
+                &toks,
+                64,
+                SALT,
+                StateClass::Checkpoint,
+                None,
+                Some((&gov, 287)),
+                CaptureOptions {
+                    keep_prev_checkpoint: false,
+                    ..CaptureOptions::default()
+                },
+            )
+            .unwrap()
+            .expect("cp_a");
+        assert!(s.store.stage_entry(&s.coord, cp_a, MakeRoom::Evict, true));
+        drain_entry(&mut s, cp_a, "cp_a durable");
+        s.store.store.drop_ram(cp_a);
+
+        let cp_b = s
+            .store
+            .capture_boundary_with_window_and_options(
+                &mut s.coord,
+                &fx.conv,
+                2,
+                &toks,
+                96,
+                SALT,
+                StateClass::Checkpoint,
+                None,
+                Some((&gov, 287)),
+                CaptureOptions {
+                    keep_prev_checkpoint: false,
+                    ..CaptureOptions::default()
+                },
+            )
+            .unwrap()
+            .expect("cp_b");
+        assert!(s.store.stage_entry(&s.coord, cp_b, MakeRoom::Evict, true));
+        drain_entry(&mut s, cp_b, "cp_b durable");
+        s.store.store.drop_ram(cp_b);
+
+        assert_eq!(s.manager().total_bytes(), tight_quota);
+        assert_eq!(s.manager().stats().evictions, 0);
+        let cp_sac_blob_key = s.disk_copy(cp_sac).key;
+        let cp_a_blob_key = s.disk_copy(cp_a).key;
+        let cp_b_blob_key = s.disk_copy(cp_b).key;
+        assert!(
+            s.manager()
+                .set_modified(&cp_sac_blob_key, 1_700_000_001_000_000_000)
+        );
+        assert!(
+            s.manager()
+                .set_modified(&cp_b_blob_key, 1_700_000_002_000_000_000)
+        );
+
+        // 2. Hook `space()` on the background writer thread so it pauses on call #2 — right AFTER
+        //    `evict_for_write_for` snapshotted `held_keys` and evicted `cp_sac_blob`, and right
+        //    before iteration 2 would pick `cp_b_blob`.
+        let main_tid = std::thread::current().id();
+        let writer_calls = Arc::new(AtomicUsize::new(0));
+        let (paused_tx, paused_rx) = mpsc::channel::<()>();
+        let (resume_tx, resume_rx) = mpsc::channel::<()>();
+        let paused_tx = Arc::new(Mutex::new(Some(paused_tx)));
+        let resume_rx = Arc::new(Mutex::new(Some(resume_rx)));
+        let writer_calls_hook = Arc::clone(&writer_calls);
+        let paused_tx_hook = Arc::clone(&paused_tx);
+        let resume_rx_hook = Arc::clone(&resume_rx);
+        s.manager()
+            .set_space_override_for_test(Some(Box::new(move || {
+                if std::thread::current().id() != main_tid {
+                    let n = writer_calls_hook.fetch_add(1, Ordering::SeqCst) + 1;
+                    if n == 2 {
+                        if let Some(tx) = paused_tx_hook.lock().unwrap().take() {
+                            let _ = tx.send(());
+                        }
+                        if let Some(rx) = resume_rx_hook.lock().unwrap().take() {
+                            let _ = rx.recv_timeout(Duration::from_secs(10));
+                        }
+                    }
+                }
+                Ok((1u64 << 30, 1u64 << 30))
+            })));
+
+        // 3. Lane 1 initiates direct-to-SSD `cp_shared` at depth 128 under `Pressure::Warning`.
+        io.set_pressure(Pressure::Warning);
+        let cp_shared = s
+            .store
+            .capture_boundary_with_window_and_options(
+                &mut s.coord,
+                &fx.conv,
+                1,
+                &toks,
+                128,
+                SALT,
+                StateClass::Checkpoint,
+                None,
+                Some((&gov, 287)),
+                CaptureOptions {
+                    keep_prev_checkpoint: false,
+                    ..CaptureOptions::default()
+                },
+            )
+            .expect("lane 1 direct cp_shared")
+            .expect("cp_shared");
+
+        // Wait deterministically until the writer has snapshotted `held_keys`, evicted `cp_sac`,
+        // and paused inside the post-eviction `space()` resample.
+        paused_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("writer must pause on post-cp_sac space resample");
+        assert!(
+            !s.manager()
+                .contains_in(&cp_sac_blob_key, ColdGroup::DFlash2State),
+            "cp_sac must already be evicted before Lane 2 joins"
+        );
+        assert!(
+            s.manager()
+                .contains_in(&cp_b_blob_key, ColdGroup::DFlash2State),
+            "cp_b must still be present on SSD while writer is paused before iteration 2"
+        );
+
+        // 4. While the writer is paused mid-eviction, Lane 2 joins `cp_shared` as a follower
+        //    (acquiring `cp_b`'s `ColdKeyHold` and verifying `entry_disk_restorable(cp_b)`).
+        let cp_shared_lane2 = s
+            .store
+            .capture_boundary_with_window_and_options(
+                &mut s.coord,
+                &fx.conv,
+                2,
+                &toks,
+                128,
+                SALT,
+                StateClass::Checkpoint,
+                None,
+                Some((&gov, 287)),
+                CaptureOptions {
+                    keep_prev_checkpoint: false,
+                    ..CaptureOptions::default()
+                },
+            )
+            .expect("lane 2 mid-eviction follower join")
+            .expect("cp_shared_lane2");
+        assert_eq!(cp_shared_lane2, cp_shared);
+        assert!(s.manager().is_held_for_test(&cp_b_blob_key));
+        assert_eq!(s.disk().pending_direct_publishes.len(), 2);
+
+        // 5. Release the writer -> iteration 2 syncs `shared.held`, sees `cp_b` is now held,
+        //    refuses `cp_shared` on quota without evicting `cp_b`, and `poll_offload` rolls back
+        //    Lane 1 -> `cp_a` and Lane 2 -> `cp_b`.
+        resume_tx.send(()).expect("release writer");
+        s.await_writing("cp_shared refused once cp_b became held mid-eviction");
+        s.manager().set_space_override_for_test(None);
+
+        assert!(s.store.store.get(cp_shared).is_none());
+        assert!(s.disk().pending_direct_publishes.is_empty());
+        assert_eq!(
+            s.manager().stats().evictions,
+            1,
+            "only cp_sac may be evicted; newly held cp_b must survive"
+        );
+        assert_eq!(s.store.seq_checkpoints.get(&1), Some(&cp_a));
+        assert_eq!(s.store.seq_checkpoints.get(&2), Some(&cp_b));
+        assert!(
+            s.manager()
+                .contains_in(&cp_a_blob_key, ColdGroup::DFlash2State)
+        );
+        assert!(
+            s.manager()
+                .contains_in(&cp_b_blob_key, ColdGroup::DFlash2State)
+        );
+        assert!(!s.manager().is_held_for_test(&cp_a_blob_key));
+        assert!(!s.manager().is_held_for_test(&cp_b_blob_key));
+        s.store.flush_direct_failures_to_governor(&gov, 287);
+        assert_eq!(gov.publications_refused(287), 1);
+
+        // 6. Purge ALL hot KV from RAM: BOTH `cp_a` and `cp_b` remain 100% SSD-restorable!
+        s.coord.release_all_and_purge().unwrap();
+        assert!(s.store.is_restorable(&s.coord, cp_a));
+        assert!(s.store.is_restorable(&s.coord, cp_b));
+        assert!(s.disk().entry_disk_restorable(s.entry(cp_a)));
+        assert!(s.disk().entry_disk_restorable(s.entry(cp_b)));
+        assert_eq!(
+            s.store
+                .lookup_deepest_restorable(&s.coord, &query_a, SALT)
+                .map(|h| (h.id, h.depth)),
+            Some((cp_a, 64))
+        );
+        assert_eq!(
+            s.store
+                .lookup_deepest_restorable(&s.coord, &query_b, SALT)
+                .map(|h| (h.id, h.depth)),
+            Some((cp_b, 96))
+        );
+        let (_, from_ssd_a) = s
+            .store
+            .load_anchor(&s.coord, cp_a)
+            .expect("disk-only cp_a must decode from SSD");
+        let (_, from_ssd_b) = s
+            .store
+            .load_anchor(&s.coord, cp_b)
+            .expect("disk-only cp_b must decode from SSD");
+        assert!(from_ssd_a);
+        assert!(from_ssd_b);
+        assert!(!s.manager().drain(Duration::from_secs(5)));
+        assert!(s.close());
     }
 }

@@ -754,7 +754,7 @@ fn the_switch_decides_the_tier() {
 /// load with no option of its own a persistent tier that opens, never a
 /// silent temporary one: its namespace under the cache root, nothing in the
 /// temporary root. The cache root stands in for
-/// `~/.mlx-node/cache/prefix-cache`, which a test build never reads.
+/// `~/.cache/mlx-node/prefix-cache`, which a test build never reads.
 /// Mutation: the plan does not read the switch's environment value → red.
 #[test]
 fn a_host_load_keeps_its_states_on_disk() {
@@ -1334,20 +1334,25 @@ fn array_bits(array: Option<&MxArray>) -> Option<(Vec<i64>, Vec<u8>)> {
     let shape = (0..array.ndim().unwrap())
         .map(|axis| array.shape_at(axis).unwrap())
         .collect();
-    let bits = if array.dtype().unwrap() == crate::array::DType::Float32 {
-        array
+    let bits = match array.dtype().unwrap() {
+        crate::array::DType::Float32 => array
             .to_float32()
             .unwrap()
             .iter()
             .flat_map(|value| value.to_le_bytes())
-            .collect()
-    } else {
-        array
+            .collect(),
+        crate::array::DType::Int8 => array
+            .to_int8()
+            .unwrap()
+            .iter()
+            .map(|&value| value as u8)
+            .collect(),
+        _ => array
             .to_uint16_native()
             .unwrap()
             .iter()
             .flat_map(|value| value.to_le_bytes())
-            .collect()
+            .collect(),
     };
     Some((shape, bits))
 }
@@ -1359,11 +1364,17 @@ type RecordBits = (usize, Vec<usize>, Vec<Option<(Vec<i64>, Vec<u8>)>>);
 fn record_bits(cell: &prefix_state::Cell) -> RecordBits {
     let mut arrays = Vec::new();
     for layer in &cell.layers {
-        arrays.extend([
-            array_bits(layer.conv.as_ref()),
-            array_bits(layer.recurrent.as_ref()),
-            array_bits(layer.ple_conv.as_ref()),
-        ]);
+        arrays.push(array_bits(layer.conv.as_ref()));
+        match layer.recurrent.as_ref() {
+            None => arrays.extend([None, None]),
+            Some(prefix_state::RecurrentCell::F32(arr)) => {
+                arrays.extend([array_bits(Some(arr)), None]);
+            }
+            Some(prefix_state::RecurrentCell::Int8 { codes, scales }) => {
+                arrays.extend([array_bits(Some(codes)), array_bits(Some(scales))]);
+            }
+        }
+        arrays.push(array_bits(layer.ple_conv.as_ref()));
     }
     if let Some(draft) = &cell.draft {
         arrays.push(array_bits(draft.waiting.as_ref()));
@@ -2202,7 +2213,7 @@ fn an_evicted_state_leaves_the_store() {
 }
 
 /// Media cells round-trip their exact `is_media`, `rope_delta`,
-/// `media_prompt_len`, `media_digests`, and layer arrays through `FORMAT = 4`
+/// `media_prompt_len`, `media_digests`, and layer arrays through `FORMAT = 5`
 /// on both `has_mtp = true` and `has_mtp = false` lanes, and malformed headers
 /// (excess digest count, non-media with media fields, media with draft) are
 /// rejected cleanly without unbounded allocation.
@@ -3267,4 +3278,378 @@ fn poll_landings_dispatches_queued_expedited_checkpoint_when_staging_returns() {
     assert_eq!(count(&inner.telemetry.disk_restored), 1);
 
     inner.scheduled_turn_closed(3);
+}
+
+/// Derive a `bf16/paged` safetensors fixture widened to production-width
+/// `linear_key_head_dim = 32` (divisible by `STATE_CODEC_BLOCK = 32`) so
+/// `cell_from_caches` exercises real block-32 symmetric INT8 + BF16 scale
+/// quantization (`RecurrentCell::Int8`) end-to-end across RAM and SSD `Q4PS` v5.
+fn write_kd32_fixture(dir: &Path) -> config::Config {
+    let source = fixture().join("bf16/paged");
+    let mut raw: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(source.join("config.json")).unwrap()).unwrap();
+    raw["text_config"]["linear_key_head_dim"] = 32.into();
+    std::fs::write(dir.join("config.json"), serde_json::to_vec(&raw).unwrap()).unwrap();
+    let c = config::Config::parse(&raw).unwrap();
+    assert_eq!(
+        c.linear_key_head_dim,
+        crate::array::state_codec::STATE_CODEC_BLOCK
+    );
+    let h = c.hidden_size;
+    let qkv_width = 2 * c.linear_num_key_heads * c.linear_key_head_dim
+        + c.linear_num_value_heads * c.linear_value_head_dim;
+    let kc = c.linear_conv_kernel_dim;
+
+    let bytes = std::fs::read(source.join("model.safetensors")).unwrap();
+    let n = u64::from_le_bytes(bytes[..8].try_into().unwrap()) as usize;
+    let header: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_slice(&bytes[8..8 + n]).unwrap();
+    let data = &bytes[8 + n..];
+    let mut tensors: Vec<(String, serde_json::Value, Vec<usize>, Vec<u8>)> = Vec::new();
+    for (name, meta) in &header {
+        if name == "__metadata__" {
+            continue;
+        }
+        let widened = if name.ends_with("linear_attn.conv1d.weight") {
+            Some((vec![qkv_width, 1, kc], 0.25f32))
+        } else if name.ends_with("linear_attn.in_proj_qkv.weight") {
+            Some((vec![qkv_width, h], 0.25f32))
+        } else {
+            None
+        };
+        if let Some((shape, scale)) = widened {
+            let count: usize = shape.iter().product();
+            let seed = name
+                .bytes()
+                .fold(17u64, |a, b| a.wrapping_mul(31).wrapping_add(b.into()));
+            let payload = (0..count as u64)
+                .flat_map(|i| {
+                    let x = (i.wrapping_add(seed)).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 40;
+                    let value = ((x % 2001) as f32 / 1000.0 - 1.0) * scale;
+                    half::bf16::from_f32(value).to_bits().to_le_bytes()
+                })
+                .collect();
+            tensors.push((name.clone(), "BF16".into(), shape, payload));
+        } else {
+            let offsets = meta["data_offsets"].as_array().unwrap();
+            let (a, b) = (
+                offsets[0].as_u64().unwrap() as usize,
+                offsets[1].as_u64().unwrap() as usize,
+            );
+            let shape = meta["shape"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|d| d.as_u64().unwrap() as usize)
+                .collect();
+            tensors.push((
+                name.clone(),
+                meta["dtype"].clone(),
+                shape,
+                data[a..b].to_vec(),
+            ));
+        }
+    }
+    let mut out_header = serde_json::Map::new();
+    let mut offset = 0usize;
+    for (name, dtype, shape, payload) in &tensors {
+        out_header.insert(
+            name.clone(),
+            serde_json::json!({
+                "dtype": dtype,
+                "shape": shape,
+                "data_offsets": [offset, offset + payload.len()],
+            }),
+        );
+        offset += payload.len();
+    }
+    let mut head = serde_json::to_vec(&out_header).unwrap();
+    while !head.len().is_multiple_of(8) {
+        head.push(b' ');
+    }
+    let mut file = (head.len() as u64).to_le_bytes().to_vec();
+    file.extend(head);
+    for (_, _, _, payload) in &tensors {
+        file.extend(payload);
+    }
+    std::fs::write(dir.join("model.safetensors"), file).unwrap();
+    c
+}
+
+fn cosine_sim(a: &[f32], b: &[f32]) -> f64 {
+    assert_eq!(a.len(), b.len());
+    let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        let (xf, yf) = (f64::from(x), f64::from(y));
+        dot += xf * yf;
+        na += xf * xf;
+        nb += yf * yf;
+    }
+    dot / (na.sqrt() * nb.sqrt())
+}
+
+fn softmax_kl(reference: &[f32], approx: &[f32]) -> f64 {
+    let probs = |xs: &[f32]| -> Vec<f64> {
+        let m = xs.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
+        let exps: Vec<f64> = xs.iter().map(|&v| (f64::from(v) - m).exp()).collect();
+        let sum: f64 = exps.iter().sum();
+        exps.into_iter().map(|e| e / sum).collect()
+    };
+    let p = probs(reference);
+    let q = probs(approx);
+    p.iter()
+        .zip(q.iter())
+        .filter(|(pv, _)| **pv > 0.0)
+        .map(|(&pv, &qv)| pv * (pv / qv.max(1e-30)).ln())
+        .sum()
+}
+
+/// Codex Finding #3: End-to-end production-width `kd = 32` (`% STATE_CODEC_BLOCK == 0`)
+/// prefix-state parity across:
+/// 1. Cold prefill + 8 greedy decode steps,
+/// 2. RAM prefix-state hit (`RecurrentCell::Int8` stored on every linear layer),
+/// 3. SSD `Q4PS` v5 prefix-state hit after restart (RAM-hit == SSD-hit bit-for-bit,
+///    and both match cold logits with cosine > 0.999 and tiny max-abs / KL error),
+/// 4. `MLX_QWEN4_PREFIX_STATE_FP32=1` opt-out (`RecurrentCell::F32` stored, memory
+///    accounting matches FP32, and RAM + SSD hits match cold bit-for-bit).
+#[test]
+fn kd32_prefix_state_int8_ram_ssd_parity_and_fp32_opt_out() {
+    use crate::transformer::KvFormat;
+
+    // Env parser unit checks.
+    for val in [
+        Some("1"),
+        Some("true"),
+        Some("TRUE"),
+        Some("yes"),
+        Some(" Yes "),
+    ] {
+        assert!(
+            decoder::parse_prefix_state_fp32(val),
+            "expected true for {val:?}"
+        );
+    }
+    for val in [
+        None,
+        Some(""),
+        Some("0"),
+        Some("false"),
+        Some("no"),
+        Some("off"),
+    ] {
+        assert!(
+            !decoder::parse_prefix_state_fp32(val),
+            "expected false for {val:?}"
+        );
+    }
+
+    let _host = memory::scoped_fixture_host();
+    let fixture_dir = Temp::new();
+    let cfg = write_kd32_fixture(&fixture_dir.0);
+    let linear_layers: Vec<usize> = (0..cfg.num_hidden_layers)
+        .filter(|&i| cfg.linear(i))
+        .collect();
+    assert!(!linear_layers.is_empty());
+
+    let make_kd32 = || {
+        let raw =
+            serde_json::from_slice(&std::fs::read(fixture_dir.0.join("config.json")).unwrap())
+                .unwrap();
+        let mut c = config::Config::parse(&raw).unwrap();
+        c.kv_format = KvFormat::Bf16;
+        let store = weights::Store::open_fixture(&fixture_dir.0, None).unwrap();
+        let vision = media::Vision::metadata(&serde_json::Value::Null, &store, &c).unwrap();
+        let mut decoder = decoder::Decoder::new(c.clone(), store).unwrap();
+        decoder.paged = Some(paged::create_fixture(&c).unwrap());
+        reuse_over(inner_over(decoder, vision, true))
+    };
+
+    let a = prompt(100, 1);
+    let b = fork(&a, 98, 110, 2);
+
+    // 1. Cold prefill + 8 greedy decode steps.
+    let (cold_logits, cold_steps) = cold_on(make_kd32(), &b);
+
+    // 2. Default mode (block-32 INT8 ON): RAM hit + SSD Q4PS v5 roundtrip hit.
+    // Keep `root` alive into step 4 so switching INT8 -> FP32 reopens the SAME
+    // SSD cache root and verifies fingerprint isolation + clean republish.
+    let root = Root::new();
+    let int8_fingerprint = {
+        let _int8_default = decoder::scoped_prefix_state_fp32(false);
+        let [_, fp32_rec, _, _] = memory::row_state_parts(&cfg);
+        assert!(
+            memory::cached_recurrent_bytes(&cfg) < fp32_rec,
+            "default kd=32 cached_recurrent_bytes must use INT8 block-32 sizing"
+        );
+
+        let (ram_logits, ram_steps) = {
+            let mut inner = on_disk(make_kd32(), &root);
+            assert_eq!(turn(&mut inner, 1, &a).0, 0);
+            finish(&mut inner);
+
+            let cell = entry_at(&inner, 96).ram().expect("RAM state at row 96");
+            for &l in &linear_layers {
+                assert!(
+                    matches!(
+                        cell.layers[l].recurrent,
+                        Some(prefix_state::RecurrentCell::Int8 { .. })
+                    ),
+                    "default kd=32 must store RecurrentCell::Int8 on linear layer {l}"
+                );
+            }
+
+            // RAM prefix-state hit (same process, zero disk restore).
+            let (cached, logits) = turn(&mut inner, 2, &b);
+            assert_eq!(cached, 96);
+            assert_eq!(count(&inner.telemetry.disk_restored), 0);
+            let steps = greedy(&mut inner, &logits, 8);
+            finish(&mut inner);
+            settle(&mut inner);
+            assert_eq!(files(&root, "dflash2_state").len(), 1);
+            (logits, steps)
+        };
+
+        // 3. SSD Q4PS v5 prefix-state hit after restart.
+        let mut restarted = on_disk(make_kd32(), &root);
+        let int8_fp = disk(&restarted).tier().state_fingerprint;
+        assert_eq!(count(&restarted.telemetry.adopted), 1);
+        assert!(entry_at(&restarted, 96).ram().is_none());
+        let (cached, ssd_logits) = turn(&mut restarted, 1, &b);
+        assert_eq!(cached, 96);
+        assert_eq!(count(&restarted.telemetry.disk_restored), 1);
+        assert_eq!(store(&restarted).stats().corruptions, 0);
+        let restored_cell = entry_at(&restarted, 96)
+            .ram()
+            .expect("restored RAM copy after SSD read");
+        for &l in &linear_layers {
+            assert!(
+                matches!(
+                    restored_cell.layers[l].recurrent,
+                    Some(prefix_state::RecurrentCell::Int8 { .. })
+                ),
+                "SSD Q4PS v5 restore must preserve RecurrentCell::Int8 on linear layer {l}"
+            );
+        }
+        let ssd_steps = greedy(&mut restarted, &ssd_logits, 8);
+
+        // RAM hit == SSD hit bit-for-bit!
+        assert_eq!(
+            ram_logits, ssd_logits,
+            "kd=32 RAM vs SSD first logits must match bit-for-bit"
+        );
+        assert_eq!(
+            ram_steps, ssd_steps,
+            "kd=32 RAM vs SSD 8 greedy steps must match bit-for-bit"
+        );
+
+        // Both match cold logits tightly (cosine > 0.999, low max abs & KL).
+        let cos = cosine_sim(&cold_logits, &ram_logits);
+        let kl = softmax_kl(&cold_logits, &ram_logits);
+        let max_abs = cold_logits
+            .iter()
+            .zip(ram_logits.iter())
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max);
+        assert!(cos > 0.999, "kd=32 INT8 prefix cosine {cos} <= 0.999");
+        assert!(kl < 1e-3, "kd=32 INT8 prefix KL {kl} >= 1e-3");
+        assert!(max_abs < 0.1, "kd=32 INT8 prefix max_abs {max_abs} >= 0.1");
+        for (step_idx, (c_row, r_row)) in cold_steps.iter().zip(ram_steps.iter()).enumerate() {
+            let step_cos = cosine_sim(c_row, r_row);
+            let step_kl = softmax_kl(c_row, r_row);
+            assert!(
+                step_cos > 0.999,
+                "kd=32 INT8 decode step {step_idx} cosine {step_cos} <= 0.999"
+            );
+            assert!(
+                step_kl < 1e-3,
+                "kd=32 INT8 decode step {step_idx} KL {step_kl} >= 1e-3"
+            );
+        }
+        int8_fp
+    };
+
+    // 4. `MLX_QWEN4_PREFIX_STATE_FP32=1` opt-out reopening the SAME SSD cache
+    //    root: fingerprint must differ from INT8, 0 INT8 cells may be adopted,
+    //    republishing under FP32 succeeds, and a second FP32 restart restores
+    //    FP32 bit-exact!
+    {
+        let _fp32 = decoder::scoped_prefix_state_fp32(true);
+        let [conv, fp32_rec, ple, _] = memory::row_state_parts(&cfg);
+        assert_eq!(memory::cached_recurrent_bytes(&cfg), fp32_rec);
+        assert_eq!(memory::state_cell_bytes(&cfg), conv + fp32_rec + ple);
+
+        let fn_cfg = memory::flash_next_config();
+        let [fn_conv, fn_fp32_rec, fn_ple, _] = memory::row_state_parts(&fn_cfg);
+        assert_eq!(memory::cached_recurrent_bytes(&fn_cfg), fn_fp32_rec);
+        assert_eq!(
+            memory::state_cell_bytes(&fn_cfg),
+            fn_conv + fn_fp32_rec + fn_ple
+        );
+
+        {
+            let mut inner = on_disk(make_kd32(), &root);
+            assert_ne!(
+                disk(&inner).tier().state_fingerprint,
+                int8_fingerprint,
+                "FP32 opt-out must produce a distinct persistent fingerprint from INT8"
+            );
+            assert_eq!(
+                count(&inner.telemetry.adopted),
+                0,
+                "switching INT8 -> FP32 on the same SSD root must adopt 0 INT8 cells"
+            );
+            assert_eq!(turn(&mut inner, 1, &a).0, 0);
+            finish(&mut inner);
+            let cell = entry_at(&inner, 96)
+                .ram()
+                .expect("FP32 RAM state at row 96");
+            for &l in &linear_layers {
+                assert!(
+                    matches!(
+                        cell.layers[l].recurrent,
+                        Some(prefix_state::RecurrentCell::F32(_))
+                    ),
+                    "MLX_QWEN4_PREFIX_STATE_FP32=1 must store RecurrentCell::F32 on layer {l}"
+                );
+            }
+            let (cached, ram_fp32_logits) = turn(&mut inner, 2, &b);
+            assert_eq!(cached, 96);
+            let ram_fp32_steps = greedy(&mut inner, &ram_fp32_logits, 8);
+            assert_eq!(
+                ram_fp32_logits, cold_logits,
+                "FP32 opt-out RAM logits must equal cold bit-for-bit"
+            );
+            assert_eq!(
+                ram_fp32_steps, cold_steps,
+                "FP32 opt-out RAM steps must equal cold bit-for-bit"
+            );
+            finish(&mut inner);
+            settle(&mut inner);
+        }
+
+        let mut restarted = on_disk(make_kd32(), &root);
+        assert_eq!(count(&restarted.telemetry.adopted), 1);
+        let (cached, ssd_fp32_logits) = turn(&mut restarted, 1, &b);
+        assert_eq!(cached, 96);
+        assert_eq!(count(&restarted.telemetry.disk_restored), 1);
+        let restored = entry_at(&restarted, 96).ram().unwrap();
+        for &l in &linear_layers {
+            assert!(
+                matches!(
+                    restored.layers[l].recurrent,
+                    Some(prefix_state::RecurrentCell::F32(_))
+                ),
+                "FP32 opt-out SSD restore must preserve RecurrentCell::F32 on layer {l}"
+            );
+        }
+        let ssd_fp32_steps = greedy(&mut restarted, &ssd_fp32_logits, 8);
+        assert_eq!(
+            ssd_fp32_logits, cold_logits,
+            "FP32 opt-out SSD logits must equal cold bit-for-bit"
+        );
+        assert_eq!(
+            ssd_fp32_steps, cold_steps,
+            "FP32 opt-out SSD steps must equal cold bit-for-bit"
+        );
+    }
 }

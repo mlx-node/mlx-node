@@ -39,6 +39,7 @@ function liveFile(pid: number, extra: Partial<WriterLiveFile> = {}): WriterLiveF
     stateCache: { dir: null, limitBytes: null },
     health: 'ok',
     mem: { active: 1, peak: 2, cache: 3, wiredLimit: 4, rss: 5 },
+    governor: null,
     work: { ms: { loading: 4000, waiting: 12, prepare: 410, prefill: 1530, decode: 21_700, running: 90 } },
     rates: { windowMs: 10_000, outputTps: 42.5, prefillTps: 1135.4 },
     loading: [],
@@ -479,6 +480,95 @@ describe('live: watcher', () => {
     const { coldCapture: _omitted, ...older } = liveFile(31);
     expect(parseLiveFile(older)?.coldCapture).toBeNull();
     expect(parseLiveFile({ ...liveFile(31), coldCapture: { blocks: '128', ms: 250 } })?.coldCapture).toBeNull();
+  });
+
+  it('reads governor pressure and counters; an older engine or malformed payload degrades to null', () => {
+    const valid = {
+      pressure: 'warning' as const,
+      hostPressure: 'critical' as const,
+      growthAllowed: false,
+      hostSpareBytes: 2_500_000_000,
+      hostSpareReserveBytes: 4_000_000_000,
+      hostHeadroomBytes: 0,
+      publicationsRefused: 3,
+      diskStatePublications: 5,
+      deniedReservations: 1,
+      metalOutOfMemory: 0,
+    };
+    expect(parseLiveFile(liveFile(31, { governor: valid }))?.governor).toEqual(valid);
+    expect(
+      parseLiveFile(liveFile(31, { governor: { ...valid, hostSpareBytes: null, hostHeadroomBytes: null } }))?.governor,
+    ).toEqual({ ...valid, hostSpareBytes: null, hostHeadroomBytes: null });
+    expect(parseLiveFile(liveFile(31, { governor: null }))?.governor).toBeNull();
+
+    // Backward compatibility: older v3 heartbeat omitting `governor` still parses cleanly.
+    const { governor: _omitted, ...older } = liveFile(31);
+    const parsedOlder = parseLiveFile(older);
+    expect(parsedOlder).not.toBeNull();
+    expect(parsedOlder?.governor).toBeNull();
+
+    // Malformed governor values degrade to null without dropping the heartbeat.
+    for (const bad of [
+      { ...valid, pressure: 'elevated' },
+      { ...valid, hostPressure: 'low' },
+      { ...valid, growthAllowed: 'no' },
+      { ...valid, hostSpareBytes: -1 },
+      { ...valid, hostSpareReserveBytes: -10 },
+      { ...valid, hostHeadroomBytes: Number.NaN },
+      { ...valid, publicationsRefused: -2 },
+      { ...valid, diskStatePublications: '5' },
+      { ...valid, deniedReservations: null },
+      { ...valid, metalOutOfMemory: -1 },
+      'warning',
+    ]) {
+      const parsed = parseLiveFile({ ...liveFile(31), governor: bad });
+      expect(parsed).not.toBeNull();
+      expect(parsed?.governor).toBeNull();
+    }
+  });
+
+  it('pushes a runtime update when governor pressure or refused saves change', async () => {
+    const baseGov = {
+      pressure: 'normal' as const,
+      hostPressure: 'normal' as const,
+      growthAllowed: true,
+      hostSpareBytes: 10_000_000_000,
+      hostSpareReserveBytes: 4_000_000_000,
+      hostHeadroomBytes: 6_000_000_000,
+      publicationsRefused: 0,
+      diskStatePublications: 0,
+      deniedReservations: 0,
+      metalOutOfMemory: 0,
+    };
+    writeLive(31, liveFile(31, { governor: baseGov }));
+    watcher = createLiveWatcher({
+      runtimeDir,
+      supervisorPath,
+      ingest: async () => summary(0, 0),
+      now: () => T,
+      isAlive: () => true,
+      pollMs: 10,
+    });
+    const snapshots: Array<Extract<LiveEvent, { type: 'runtime' }>['snapshot']> = [];
+    const stop = watcher.subscribe((e) => {
+      if (e.type === 'runtime') snapshots.push(e.snapshot);
+    });
+    await waitFor(() => snapshots.length === 1);
+    expect(snapshots[0]?.processes[0]?.governor?.pressure).toBe('normal');
+
+    writeLive(
+      31,
+      liveFile(31, {
+        governor: { ...baseGov, pressure: 'warning', growthAllowed: false, publicationsRefused: 2 },
+      }),
+    );
+    await waitFor(() => snapshots.length === 2);
+    expect(snapshots[1]?.processes[0]?.governor).toMatchObject({
+      pressure: 'warning',
+      growthAllowed: false,
+      publicationsRefused: 2,
+    });
+    stop();
   });
 
   it('parseStateCache reads the field, and null from an engine without it', () => {

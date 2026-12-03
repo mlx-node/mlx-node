@@ -111,14 +111,14 @@ describe('runFirstRunWizard', () => {
     const question = selectCalls[0]!;
     expect(question.message).toBe('Model to download');
     expect(question.choices.map((c) => c.value)).toEqual([
-      'Qwen3.8-27B',
       'Inkling-2-Mini',
+      'Qwen3.8-27B',
       'Qwen3.8-Flash-Next',
       'Hy4-flash',
     ]);
     expect(question.choices.map((c) => c.name)).toEqual([
-      'Qwen3.8-27B (~18.6 GB) — Best tool use — recommended default',
-      'Inkling-2-Mini (~18.7 GB) — Looped MoE with vision and DFlash2 draft, 1M context',
+      'Inkling-2-Mini (~18.7 GB) — Looped MoE with vision and DFlash2 draft, 1M context — recommended default',
+      'Qwen3.8-27B (~18.6 GB) — Dense 27B with vision and DFlash2 draft',
       'Qwen3.8-Flash-Next (~112.2 GB) — 125B MoE, 512 experts streamed from SSD',
       'Hy4-flash (~169.4 GB) — 512-expert MoE streamed from SSD, 256K context',
     ]);
@@ -138,7 +138,7 @@ describe('runFirstRunWizard', () => {
 
     await runFirstRunWizard({ io, download, modelsDir: MODELS_DIR, totalMemBytes: SMALL_MAC });
 
-    expect(selectCalls[0]!.choices.map((c) => c.value)).toEqual(['Qwen3.8-27B', 'Inkling-2-Mini']);
+    expect(selectCalls[0]!.choices.map((c) => c.value)).toEqual(['Inkling-2-Mini', 'Qwen3.8-27B']);
   });
 
   it('Enter, Enter installs the first build of the default model to its folder', async () => {
@@ -147,29 +147,30 @@ describe('runFirstRunWizard', () => {
 
     const folder = await runFirstRunWizard({ io, download, modelsDir: MODELS_DIR, totalMemBytes: LARGE_MAC });
 
-    expect(selectCalls.map((call) => call.message)).toEqual(['Model to download', 'Build of Qwen3.8-27B']);
+    expect(selectCalls.map((call) => call.message)).toEqual(['Model to download', 'Build of Inkling-2-Mini']);
     expect(selectCalls[1]!.choices).toEqual([
-      { name: 'UD-Q4_K_XL (~18.6 GB) — Unsloth GGUF', value: 'UD-Q4_K_XL' },
-      { name: 'UD-Q4_K_M (~17.5 GB) — Unsloth GGUF · 1.1 GB smaller', value: 'UD-Q4_K_M' },
+      { name: 'UD-Q4_K_XL (~18.7 GB) — Unsloth GGUF', value: 'UD-Q4_K_XL' },
+      { name: 'UD-Q4_K_M (~17.7 GB) — Unsloth GGUF · 1 GB smaller', value: 'UD-Q4_K_M' },
+      { name: 'Original (~20.2 GB) — Thinking Machines · NVFP4 + MXFP8', value: 'Original' },
     ]);
-    expect(folder).toBe('qwen3.8-27b-gguf');
+    expect(folder).toBe('inkling-2-mini-gguf');
     expect(calls).toEqual([
       [
         '-m',
-        'unsloth/Qwen3.8-27B-GGUF',
+        'unsloth/Inkling-2-Mini-GGUF',
         '-g',
-        '*UD-Q4_K_XL*',
-        '-g',
-        'config.json',
+        '*UD-Q4_K_XL.gguf',
         '-g',
         'mmproj-BF16.gguf',
+        '-g',
+        'dspark-Inkling-2-Mini-Q8_0.gguf',
         '--assets-repo',
-        'Qwen/Qwen3.8-27B',
+        'thinkingmachines/Inkling-2-Mini',
         '--complete',
         '-o',
-        '/custom/models/qwen3.8-27b-gguf',
+        '/custom/models/inkling-2-mini-gguf',
       ],
-      ['-m', 'z-lab/Qwen3.8-27B-DFlash2', '--complete', '-o', '/custom/models/qwen3.8-27b-dflash2'],
+      ['-m', 'incoai/Inkling-2-Mini-DFlash2', '--complete', '-o', '/custom/models/inkling-2-mini-dflash2'],
     ]);
   });
 

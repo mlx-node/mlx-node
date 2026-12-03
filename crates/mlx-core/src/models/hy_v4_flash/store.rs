@@ -399,19 +399,16 @@ pub fn row_cap(arch: &str, splitk: Option<usize>, shapes: &[(usize, usize)]) -> 
 /// The Metal architecture name MLX's kernels route by (it honours
 /// `MLX_METAL_GPU_ARCH`).
 fn routing_arch() -> Result<String> {
-    let mut buf = [0 as std::ffi::c_char; 64];
+    let mut buf = [0_u8; 64];
     // SAFETY: `buf` is writable for its length; the bridge writes a
     // NUL-terminated name into it or returns false.
-    let ok = unsafe { mlx_sys::mlx_test_metal_architecture(false, buf.as_mut_ptr(), buf.len()) };
+    let ok =
+        unsafe { mlx_sys::mlx_test_metal_architecture(false, buf.as_mut_ptr().cast(), buf.len()) };
     if !ok {
         return Err(bad("no Metal architecture name"));
     }
-    let name: Vec<u8> = buf
-        .iter()
-        .take_while(|&&c| c != 0)
-        .map(|&c| c as u8)
-        .collect();
-    String::from_utf8(name).map_err(|e| bad(format!("Metal architecture name: {e}")))
+    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    String::from_utf8(buf[..end].to_vec()).map_err(|e| bad(format!("Metal architecture name: {e}")))
 }
 
 /// Resident bytes of the MTP layer as it is held: routed experts affine-4

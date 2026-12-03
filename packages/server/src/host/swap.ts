@@ -25,6 +25,13 @@ import type { DiscoveredModel } from './discover.js';
 export interface SwapController {
   resolveModel: (name: string) => Promise<void>;
   /**
+   * Loads a discovered chat model as `resolveModel` does, but only when the engine is untouched, decided inside the
+   * serialized section: no chat model resident, no other resolve or unload queued or running, no dispatch lease,
+   * pre-dispatch permit or persist retention, and `idle()` true. Otherwise `'skipped'`, with nothing changed. A
+   * decision model or an unknown name is `'skipped'`.
+   */
+  preloadModel?: (name: string, idle?: () => boolean) => Promise<'loaded' | 'skipped'>;
+  /**
    * Binds an unknown name to the loaded selected model when `resolveModel`
    * would only add that alias: nothing to load, swap or release, and no
    * resolve or unload in progress. Synchronous; returns whether it bound.
@@ -149,175 +156,203 @@ export function makeSwapController(
     if (registry.getAny(name)) return;
 
     pending += 1;
-    const next = currentOp.then(async () => {
-      // Re-check under the serialized section — a prior waiter may have loaded it.
-      if (registry.getAny(name)) return;
-
-      // Pick the discovered entry to resolve against. If the requested
-      // name matches a discovered model, use it. Otherwise (unknown
-      // name — Claude Code's hardcoded small-fast-model, etc.) fall
-      // through to the last successfully selected chat model, even if
-      // another capability has evicted it in single-resident mode.
-      //
-      // CRITICAL: this must read `selectedEntry` at RUN time, not QUEUE time.
-      // If we capture it before chaining onto `currentOp`, a swap that
-      // ran ahead of us will leave us with a stale target — e.g. a haiku
-      // alias request that arrived during a `/model a → b` switch would
-      // capture `targetEntry = a`, then re-bind itself to `a` and undo
-      // the user's switch when its turn finally comes around.
-      const knownEntry = byName.get(name);
-      const targetEntry = knownEntry ?? selectedEntry;
-      const targetIsDecision = isDecisionEntry(targetEntry);
-      const isAlias = targetEntry.name !== name && (!targetIsDecision || isDecisionEntry(selectedEntry));
-
-      // Swap out any stale resident that isn't the target.
-      //
-      // We do NOT unregister the aliases here: in-flight messages.ts
-      // requests may be microtask-racing between "resolveModel returned"
-      // and "registry.getAny(body.model)" and dropping the alias in that
-      // window yields a spurious 404. Instead we carry the alias set
-      // across the swap and re-point them to the new resident below,
-      // so the name always resolves to *some* live instance.
-      // Never carry Chat aliases across into a decision model (Clairic/CLEF).
-      const oldResident = resident;
-      const carriedAliases = targetIsDecision ? new Set<string>() : new Set(aliases);
-      const droppedCrossKindAliases = targetIsDecision ? new Set(aliases) : new Set<string>();
-      // A busy old model would defer its teardown behind a request that
-      // waits for this load, so it keeps its aliases until the new model is
-      // in hand. A request between its resolve and its dispatch lease holds
-      // a pre-dispatch permit, or (no permit) takes the lease in the
-      // microtasks that resume it, which the yield lets run: either one
-      // makes the old model busy.
-      let freeFirst =
-        oldResident !== null &&
-        oldResident.name !== targetEntry.name &&
-        !registry.getAny(targetEntry.name) &&
-        loadsAlone?.(targetEntry) === true;
-      if (freeFirst) {
-        await new Promise<void>((resume) => setImmediate(resume));
-        freeFirst =
-          registry.dispatchLeaseCount === 0 &&
-          registry.persistRetainCount === 0 &&
-          registry.preDispatchAdmitCount === 0;
-      }
-      if (oldResident && oldResident.name !== targetEntry.name) {
-        // Drop our local alias bookkeeping AND the old resident's primary
-        // name binding. Unless the target loads alone, leave the alias
-        // *names* in the registry pointed at the old model: they hold the
-        // only refcount preventing disposal, and an in-flight
-        // `registry.getAny(alias)` must keep resolving to *some* live
-        // instance until the new model is in hand.
-        aliases.clear();
-        drop(oldResident.name, { dispose: true });
-        if (freeFirst) {
-          for (const aliasName of carriedAliases) if (registry.getAny(aliasName)) drop(aliasName, { dispose: true });
-        }
-        for (const aliasName of droppedCrossKindAliases) {
-          if (registry.getAny(aliasName)) drop(aliasName, { dispose: true });
-        }
-        resident = null;
-        // With no aliases this joins the old model thread before the new load.
-        // Aliased or leased bindings finish through the same tracked disposal path.
-        await registry.settleModelDisposals();
-      }
-
-      // Ensure the target is resident. If the load throws, restore the
-      // pre-swap controller state so future swap attempts know about the
-      // aliases we just cleared — otherwise the alias *names* stay bound
-      // in the registry to the old model object forever (alias bindings
-      // hold their own refcount), but the controller forgets they exist
-      // and never repoints them, leaving alias-routed traffic permanently
-      // pinned to a stale model.
-      let instance = registry.getAny(targetEntry.name);
-      if (!instance) {
-        const closing = closeDropped(targetEntry.name);
-        if (closing) await closing;
-        let loaded: LoadableModel;
-        try {
-          loaded = await loadModelFn(targetEntry.path);
-        } catch (err) {
-          // Recovery: re-populate the controller's alias set so the next
-          // resolveModel call still owns them. The alias→old-model bindings
-          // are still live in the registry (we never unregistered them), so
-          // we can recover the old model object via any surviving alias and
-          // re-bind the old resident's primary name.
-          //
-          // If `carriedAliases` is empty (no aliases ever existed) AND we
-          // unregistered `oldResident.name`, the binding's refcount may have
-          // hit zero and the model is gone. There's nothing the controller
-          // can do to recover in that case — the user will need to /model-
-          // pick again. This is acceptable: alias-less load failures are
-          // rare, and the user-facing symptom is "prior model gone, please
-          // re-pick", not silently-wrong responses. A target that loaded
-          // alone disposed the old model first: nothing is left to restore.
-          if (!freeFirst) for (const aliasName of carriedAliases) aliases.add(aliasName);
-          if (oldResident && !freeFirst) {
-            let oldInstance: SessionCapableModel | SystemOneModel | undefined;
-            for (const aliasName of carriedAliases) {
-              const probe = registry.getAny(aliasName);
-              if (probe) {
-                oldInstance = probe;
-                break;
-              }
-            }
-            if (oldInstance) {
-              const oldEntry = byName.get(oldResident.name);
-              registry.registerAny(oldResident.name, oldInstance, {
-                samplingDefaults: oldEntry?.preset.sampling,
-                maxOutputTokens: oldEntry?.preset.maxOutputTokens,
-                identity: oldEntry ? identityOf(oldEntry) : undefined,
-              });
-              resident = oldResident;
-            }
-          }
-          throw err;
-        }
-        instance = loaded as unknown as SessionCapableModel | SystemOneModel;
-        registry.registerAny(targetEntry.name, instance, {
-          samplingDefaults: targetEntry.preset.sampling,
-          maxOutputTokens: targetEntry.preset.maxOutputTokens,
-          identity: identityOf(targetEntry),
-        });
-        resident = { name: targetEntry.name };
-      } else if (!resident) {
-        resident = { name: targetEntry.name };
-      }
-      // Preserve Chat's fallback `selectedEntry` across decision-model swaps so
-      // unknown Chat aliases never silently route to Clairic/CLEF.
-      if (!targetIsDecision || isDecisionEntry(selectedEntry)) {
-        selectedEntry = targetEntry;
-      }
-
-      // Re-point any aliases carried across the swap onto the new
-      // resident. `registry.registerAny(sameName, differentModel)` drops
-      // the old binding's refcount and installs the new one atomically,
-      // so any concurrent `registry.getAny(alias)` either sees the old or
-      // new instance — never null.
-      for (const aliasName of carriedAliases) {
-        if (aliasName === targetEntry.name) continue;
-        registry.registerAny(aliasName, instance, {
-          samplingDefaults: targetEntry.preset.sampling,
-          maxOutputTokens: targetEntry.preset.maxOutputTokens,
-        });
-        aliases.add(aliasName);
-      }
-
-      // For unknown names, register an alias on the resident instance so
-      // the endpoint's `registry.getAny(name)` lookup succeeds.
-      if (isAlias) {
-        registry.registerAny(name, instance, {
-          samplingDefaults: targetEntry.preset.sampling,
-          maxOutputTokens: targetEntry.preset.maxOutputTokens,
-        });
-        aliases.add(name);
-      }
-
-      // Re-pointing the last old alias can start its disposal only now.
-      await registry.settleModelDisposals();
-    });
+    const next = currentOp.then(() => resolveInSection(name));
     currentOp = next.catch(() => undefined);
     try {
       await next;
+    } finally {
+      pending -= 1;
+    }
+  }
+
+  /** The body of {@link resolveModel}; runs only inside the serialized section. */
+  async function resolveInSection(name: string): Promise<void> {
+    // Re-check under the serialized section — a prior waiter may have loaded it.
+    if (registry.getAny(name)) return;
+
+    // Pick the discovered entry to resolve against. If the requested
+    // name matches a discovered model, use it. Otherwise (unknown
+    // name — Claude Code's hardcoded small-fast-model, etc.) fall
+    // through to the last successfully selected chat model, even if
+    // another capability has evicted it in single-resident mode.
+    //
+    // CRITICAL: this must read `selectedEntry` at RUN time, not QUEUE time.
+    // If we capture it before chaining onto `currentOp`, a swap that
+    // ran ahead of us will leave us with a stale target — e.g. a haiku
+    // alias request that arrived during a `/model a → b` switch would
+    // capture `targetEntry = a`, then re-bind itself to `a` and undo
+    // the user's switch when its turn finally comes around.
+    const knownEntry = byName.get(name);
+    const targetEntry = knownEntry ?? selectedEntry;
+    const targetIsDecision = isDecisionEntry(targetEntry);
+    const isAlias = targetEntry.name !== name && (!targetIsDecision || isDecisionEntry(selectedEntry));
+
+    // Swap out any stale resident that isn't the target.
+    //
+    // We do NOT unregister the aliases here: in-flight messages.ts
+    // requests may be microtask-racing between "resolveModel returned"
+    // and "registry.getAny(body.model)" and dropping the alias in that
+    // window yields a spurious 404. Instead we carry the alias set
+    // across the swap and re-point them to the new resident below,
+    // so the name always resolves to *some* live instance.
+    // Never carry Chat aliases across into a decision model (Clairic/CLEF).
+    const oldResident = resident;
+    const carriedAliases = targetIsDecision ? new Set<string>() : new Set(aliases);
+    const droppedCrossKindAliases = targetIsDecision ? new Set(aliases) : new Set<string>();
+    // A busy old model would defer its teardown behind a request that
+    // waits for this load, so it keeps its aliases until the new model is
+    // in hand. A request between its resolve and its dispatch lease holds
+    // a pre-dispatch permit, or (no permit) takes the lease in the
+    // microtasks that resume it, which the yield lets run: either one
+    // makes the old model busy.
+    let freeFirst =
+      oldResident !== null &&
+      oldResident.name !== targetEntry.name &&
+      !registry.getAny(targetEntry.name) &&
+      loadsAlone?.(targetEntry) === true;
+    if (freeFirst) {
+      await new Promise<void>((resume) => setImmediate(resume));
+      freeFirst =
+        registry.dispatchLeaseCount === 0 && registry.persistRetainCount === 0 && registry.preDispatchAdmitCount === 0;
+    }
+    if (oldResident && oldResident.name !== targetEntry.name) {
+      // Drop our local alias bookkeeping AND the old resident's primary
+      // name binding. Unless the target loads alone, leave the alias
+      // *names* in the registry pointed at the old model: they hold the
+      // only refcount preventing disposal, and an in-flight
+      // `registry.getAny(alias)` must keep resolving to *some* live
+      // instance until the new model is in hand.
+      aliases.clear();
+      drop(oldResident.name, { dispose: true });
+      if (freeFirst) {
+        for (const aliasName of carriedAliases) if (registry.getAny(aliasName)) drop(aliasName, { dispose: true });
+      }
+      for (const aliasName of droppedCrossKindAliases) {
+        if (registry.getAny(aliasName)) drop(aliasName, { dispose: true });
+      }
+      resident = null;
+      // With no aliases this joins the old model thread before the new load.
+      // Aliased or leased bindings finish through the same tracked disposal path.
+      await registry.settleModelDisposals();
+    }
+
+    // Ensure the target is resident. If the load throws, restore the
+    // pre-swap controller state so future swap attempts know about the
+    // aliases we just cleared — otherwise the alias *names* stay bound
+    // in the registry to the old model object forever (alias bindings
+    // hold their own refcount), but the controller forgets they exist
+    // and never repoints them, leaving alias-routed traffic permanently
+    // pinned to a stale model.
+    let instance = registry.getAny(targetEntry.name);
+    if (!instance) {
+      const closing = closeDropped(targetEntry.name);
+      if (closing) await closing;
+      let loaded: LoadableModel;
+      try {
+        loaded = await loadModelFn(targetEntry.path);
+      } catch (err) {
+        // Recovery: re-populate the controller's alias set so the next
+        // resolveModel call still owns them. The alias→old-model bindings
+        // are still live in the registry (we never unregistered them), so
+        // we can recover the old model object via any surviving alias and
+        // re-bind the old resident's primary name.
+        //
+        // If `carriedAliases` is empty (no aliases ever existed) AND we
+        // unregistered `oldResident.name`, the binding's refcount may have
+        // hit zero and the model is gone. There's nothing the controller
+        // can do to recover in that case — the user will need to /model-
+        // pick again. This is acceptable: alias-less load failures are
+        // rare, and the user-facing symptom is "prior model gone, please
+        // re-pick", not silently-wrong responses. A target that loaded
+        // alone disposed the old model first: nothing is left to restore.
+        if (!freeFirst) for (const aliasName of carriedAliases) aliases.add(aliasName);
+        if (oldResident && !freeFirst) {
+          let oldInstance: SessionCapableModel | SystemOneModel | undefined;
+          for (const aliasName of carriedAliases) {
+            const probe = registry.getAny(aliasName);
+            if (probe) {
+              oldInstance = probe;
+              break;
+            }
+          }
+          if (oldInstance) {
+            const oldEntry = byName.get(oldResident.name);
+            registry.registerAny(oldResident.name, oldInstance, {
+              samplingDefaults: oldEntry?.preset.sampling,
+              maxOutputTokens: oldEntry?.preset.maxOutputTokens,
+              identity: oldEntry ? identityOf(oldEntry) : undefined,
+            });
+            resident = oldResident;
+          }
+        }
+        throw err;
+      }
+      instance = loaded as unknown as SessionCapableModel | SystemOneModel;
+      registry.registerAny(targetEntry.name, instance, {
+        samplingDefaults: targetEntry.preset.sampling,
+        maxOutputTokens: targetEntry.preset.maxOutputTokens,
+        identity: identityOf(targetEntry),
+      });
+      resident = { name: targetEntry.name };
+    } else if (!resident) {
+      resident = { name: targetEntry.name };
+    }
+    // Preserve Chat's fallback `selectedEntry` across decision-model swaps so
+    // unknown Chat aliases never silently route to Clairic/CLEF.
+    if (!targetIsDecision || isDecisionEntry(selectedEntry)) {
+      selectedEntry = targetEntry;
+    }
+
+    // Re-point any aliases carried across the swap onto the new
+    // resident. `registry.registerAny(sameName, differentModel)` drops
+    // the old binding's refcount and installs the new one atomically,
+    // so any concurrent `registry.getAny(alias)` either sees the old or
+    // new instance — never null.
+    for (const aliasName of carriedAliases) {
+      if (aliasName === targetEntry.name) continue;
+      registry.registerAny(aliasName, instance, {
+        samplingDefaults: targetEntry.preset.sampling,
+        maxOutputTokens: targetEntry.preset.maxOutputTokens,
+      });
+      aliases.add(aliasName);
+    }
+
+    // For unknown names, register an alias on the resident instance so
+    // the endpoint's `registry.getAny(name)` lookup succeeds.
+    if (isAlias) {
+      registry.registerAny(name, instance, {
+        samplingDefaults: targetEntry.preset.sampling,
+        maxOutputTokens: targetEntry.preset.maxOutputTokens,
+      });
+      aliases.add(name);
+    }
+
+    // Re-pointing the last old alias can start its disposal only now.
+    await registry.settleModelDisposals();
+  }
+
+  async function preloadModel(name: string, idle: () => boolean = () => true): Promise<'loaded' | 'skipped'> {
+    const entry = byName.get(name);
+    if (entry === undefined || isDecisionEntry(entry)) return 'skipped';
+    pending += 1;
+    const next = currentOp.then(async (): Promise<'loaded' | 'skipped'> => {
+      // Decided in the serialized section, in one synchronous step, so no resolve or unload runs between the
+      // check and the start of the load; `pending` counts this call.
+      const touched =
+        resident !== null ||
+        registry.list().length > 0 ||
+        pending > 1 ||
+        registry.dispatchLeaseCount > 0 ||
+        registry.preDispatchAdmitCount > 0 ||
+        registry.persistRetainCount > 0 ||
+        !idle();
+      if (touched) return 'skipped';
+      await resolveInSection(name);
+      return 'loaded';
+    });
+    currentOp = next.catch(() => undefined);
+    try {
+      return await next;
     } finally {
       pending -= 1;
     }
@@ -379,6 +414,7 @@ export function makeSwapController(
   }
   return {
     resolveModel,
+    preloadModel,
     bindLoadedAlias,
     listModels,
     disposeAll: () => unloadAll(false),

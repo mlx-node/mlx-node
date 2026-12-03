@@ -317,7 +317,7 @@ fn affine_register_microbenchmark() {
                 mlx_sys::mlx_eval_with_error(
                     outputs.as_mut_ptr(),
                     outputs.len(),
-                    error.as_mut_ptr(),
+                    error.as_mut_ptr().cast(),
                     error.len(),
                 )
             });
@@ -651,7 +651,7 @@ fn affine_row_major_matmul_is_refused_on_metal() {
     );
     let mut buf = [0i8; 512];
     // SAFETY: `h` is live; `buf` is the error sink.
-    let ok = unsafe { mlx_sys::mlx_eval_with_error(&mut h, 1, buf.as_mut_ptr(), buf.len()) };
+    let ok = unsafe { mlx_sys::mlx_eval_with_error(&mut h, 1, buf.as_mut_ptr().cast(), buf.len()) };
     // SAFETY: owned handle.
     unsafe { mlx_sys::mlx_array_delete(h) };
     assert!(!ok, "row-major a4g64 must not run on Metal");

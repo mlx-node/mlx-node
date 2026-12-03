@@ -206,8 +206,14 @@ fn serving_created() -> (u32, f64) {
 
 /// The warmed fixture serves fresh prompts of every size to 130 rows and
 /// every 97th to the window, four at once, a decode at history 600, a
-/// prefix hit and speculative turns at 1..7 drafts.
-fn warmed_serving_creates<B: HybridSchedulerBackend>(inner: B) -> Vec<String> {
+/// prefix hit and speculative turns at 1..7 drafts; no prompt past
+/// `max_words` words. With `passes` the family reports a slice's rows over
+/// its prefill passes.
+fn warmed_serving_creates<B: HybridSchedulerBackend>(
+    inner: B,
+    max_words: usize,
+    passes: bool,
+) -> Vec<String> {
     let plan = WarmupPlan::for_backend(&inner, SLICE);
     let warmed = warm(inner);
     assert!(
@@ -216,7 +222,11 @@ fn warmed_serving_creates<B: HybridSchedulerBackend>(inner: B) -> Vec<String> {
         B::SCHEDULER_NAME
     );
     assert_eq!(
-        warmed.trace.class_rows,
+        if passes {
+            merged_class_rows(&warmed.trace.class_rows, &plan.classes())
+        } else {
+            warmed.trace.class_rows.clone()
+        },
         plan.classes(),
         "{}",
         B::SCHEDULER_NAME
@@ -241,7 +251,10 @@ fn warmed_serving_creates<B: HybridSchedulerBackend>(inner: B) -> Vec<String> {
                 created.push(format!("{label}: {made} {names:?}"));
             }
         };
-    for words in (1..=130).chain((227..1000).step_by(97)) {
+    for words in (1..=130)
+        .chain((227..1000).step_by(97))
+        .filter(|&words| words <= max_words)
+    {
         let name = format!("fresh-{words}");
         serve_counted(&mut state, name.clone(), vec![turn(&name, words, None)]);
     }
@@ -255,15 +268,15 @@ fn warmed_serving_creates<B: HybridSchedulerBackend>(inner: B) -> Vec<String> {
     serve_counted(
         &mut state,
         "history 600".to_string(),
-        vec![turn("history-600", 600, None)],
+        vec![turn("history-600", 600.min(max_words), None)],
     );
-    let (messages, config) = turn("prefix", 300, None);
+    let (messages, config) = turn("prefix", 300.min(max_words), None);
     serve_counted(
         &mut state,
         "prefix seed".to_string(),
         vec![(messages, config)],
     );
-    let (messages, mut config) = turn("prefix", 300, None);
+    let (messages, mut config) = turn("prefix", 300.min(max_words), None);
     config.cache_owner_id = Some("prefix-again".to_string());
     serve_counted(
         &mut state,
@@ -284,6 +297,25 @@ fn warmed_serving_creates<B: HybridSchedulerBackend>(inner: B) -> Vec<String> {
         .into_iter()
         .map(|line| format!("{}: {line}", B::SCHEDULER_NAME))
         .collect()
+}
+
+/// `rows` with the reports of one slice's prefill passes summed: a family
+/// that prefills in passes reports a slice's rows over several steps.
+fn merged_class_rows(rows: &[u32], classes: &[u32]) -> Vec<u32> {
+    let mut rows = rows.iter().copied();
+    let mut merged = Vec::with_capacity(classes.len());
+    for &class in classes {
+        let mut sum = 0;
+        while sum < class {
+            let Some(part) = rows.next() else {
+                break;
+            };
+            sum += part;
+        }
+        merged.push(sum);
+    }
+    merged.extend(rows);
+    merged
 }
 
 /// The prefill window convolution of the GDN layers compiles one kernel
@@ -325,7 +357,7 @@ fn a_warmed_load_creates_no_pipeline_in_serving() {
     {
         return;
     }
-    assert_serving_creates_nothing_else(warmed_serving_creates(dense(4)));
+    assert_serving_creates_nothing_else(warmed_serving_creates(dense(4), usize::MAX, false));
 }
 
 /// W-T1, MoE, in its own process: the dense half's pipelines would hide
@@ -338,7 +370,7 @@ fn a_warmed_moe_load_creates_no_pipeline_in_serving() {
     {
         return;
     }
-    assert_serving_creates_nothing_else(warmed_serving_creates(moe(4)));
+    assert_serving_creates_nothing_else(warmed_serving_creates(moe(4), usize::MAX, false));
 }
 
 fn leaves_the_model_as_loaded<B: HybridSchedulerBackend>(inner: B) {
@@ -1932,4 +1964,196 @@ fn serving_scheduler_minimal_runs_minimal_plan_and_preserves_state() {
         serving_scheduler_minimal(dense(4), &LoadProgressCell::default(), false, MIN_SLICE)
             .expect("warm=false");
     assert!(none_report.is_none());
+}
+
+/// The synthetic Inkling2 model (two sliding and two global layers, a
+/// DFlash2 draft) registered with a roomy governor, on `lanes` lanes of a
+/// 4096-token pool whose prefill chunk is the warm-up's slice.
+fn inkling2(lanes: u32) -> crate::models::inkling2::model::Inkling2Inner {
+    use crate::models::inkling2::kv_cache::{Inkling2PagedConfig, default_inkling2_kv_format};
+    let mut inner =
+        crate::models::inkling2::scheduler::tests::build_synthetic_dflash2_inner_with_window(
+            4096, None, 8, lanes,
+        );
+    inner.memory_registration = Some(registration());
+    inner
+        .enable_paged(Inkling2PagedConfig {
+            kv_format: default_inkling2_kv_format(),
+            block_size: 32,
+            max_model_len: 4096,
+            max_chunk: SLICE,
+            max_concurrent_sequences: lanes,
+            gpu_memory_mb: Some(64),
+        })
+        .expect("Inkling2 paged runtime");
+    inner
+}
+
+/// W-T1, Inkling2, in its own process, on prompts of one prefill chunk
+/// (about 3.6 rows a word): the fixture's sliding pool fails a longer
+/// prompt with `capacity_exhausted`, warmed or not. Mutation: the row
+/// classes prefill autoregressively → red (the draft context's
+/// `steel_gemm_fused_nax` pipelines at fresh-21 and fresh-30).
+#[test]
+fn a_warmed_inkling2_load_creates_no_pipeline_in_serving() {
+    const NAME: &str =
+        "engine::warmup::tests::a_warmed_inkling2_load_creates_no_pipeline_in_serving";
+    if crate::test_support::paged_prefill_unsupported(NAME)
+        || !crate::test_support::in_own_process(NAME)
+    {
+        return;
+    }
+    assert_serving_creates_nothing_else(warmed_serving_creates(inkling2(4), 200, true));
+}
+
+/// W-T2, Inkling2: the model reads as loaded, sliding pool, per-sequence
+/// tables and draft lanes included, with no reset and no step skipped.
+/// Mutation: Inkling2 runs no restore copy → red (`RestoreCopy` skipped).
+#[test]
+fn an_inkling2_warm_up_leaves_a_just_loaded_model() {
+    const NAME: &str = "engine::warmup::tests::an_inkling2_warm_up_leaves_a_just_loaded_model";
+    if crate::test_support::paged_prefill_unsupported(NAME)
+        || !crate::test_support::in_own_process(NAME)
+    {
+        return;
+    }
+    let inner = inkling2(4);
+    let before = Snapshot::take(&inner);
+    let plan = WarmupPlan::for_backend(&inner, SLICE);
+    assert_eq!(plan, WarmupPlan::new(4, SLICE, true));
+    let warmed = warm(inner);
+    assert_eq!(Snapshot::take(&warmed.inner), before);
+    assert_eq!(before.per_sequence_entries, 0);
+    assert_eq!(before.allocated_blocks, 0);
+    assert_eq!(warmed.report.reset, 0, "{:?}", warmed.report);
+    assert_eq!(warmed.trace.skipped, Vec::<Step>::new());
+    assert_eq!(
+        merged_class_rows(&warmed.trace.class_rows, &plan.classes()),
+        plan.classes()
+    );
+    for width in 1..=4 {
+        assert!(
+            warmed.trace.decode_widths.contains(&width),
+            "width {width}: {:?}",
+            warmed.trace.decode_widths
+        );
+    }
+}
+
+/// A scratch turn publishes no state, so Inkling2 adds none of its capture
+/// breaks (prompt junction, rolling checkpoints) to its slices: a row class
+/// that ends a turn runs whole. A serving turn keeps its junction.
+/// Mutation: the breaks ignore the turn's `reuse_cache` → red.
+#[test]
+fn a_scratch_inkling2_turn_gets_no_capture_break() {
+    const NAME: &str = "engine::warmup::tests::a_scratch_inkling2_turn_gets_no_capture_break";
+    if crate::test_support::paged_prefill_unsupported(NAME)
+        || !crate::test_support::in_own_process(NAME)
+    {
+        return;
+    }
+    let mut inner = inkling2(4);
+    let rt = inner.paged.as_mut().expect("paged");
+    rt.seq_reuse_cache.insert(1, false);
+    rt.seq_reuse_cache.insert(2, true);
+    assert_eq!(
+        inner.extra_prefill_breaks_for_seq(1, 288, 0),
+        Vec::<u32>::new()
+    );
+    assert_eq!(inner.extra_prefill_breaks_for_seq(2, 288, 0), vec![256]);
+}
+
+/// [`inkling2`] with its states on the persistent tier under `root`.
+fn inkling2_on_tier(root: &std::path::Path) -> crate::models::inkling2::model::Inkling2Inner {
+    use crate::disk_tier::{CacheDisk, DiskTierOptions};
+    use crate::models::inkling2::state_disk::{Inkling2StateGeometry, compute_path_identity};
+    let mut inner = inkling2(4);
+    let rt = inner.paged.as_ref().expect("paged");
+    let geometry = Inkling2StateGeometry::from_coordinator_with_draft(
+        &inner.config,
+        &rt.coordinator,
+        inner.dflash2.as_ref().map(|draft| &draft.config),
+    )
+    .expect("geometry");
+    let identity = compute_path_identity(
+        root,
+        &inner.config,
+        &rt.coordinator,
+        &geometry,
+        None,
+        Some(b"warmup-draft"),
+    );
+    let options = DiskTierOptions {
+        cache_disk: CacheDisk::Bytes(256 << 20),
+        persistent: true,
+        cache_dir: Some(root.join("cache")),
+        temp_root: Some(root.join("temp")),
+    };
+    assert!(
+        inner
+            .attach_state_disk(&options, move || identity)
+            .is_some()
+    );
+    inner
+}
+
+/// A load whose persistent tier took back the last process's states warms
+/// up with a scratch turn preempted and one ended by length, so the
+/// warm-up resets its caches: the states it took back are still in the
+/// store, and nothing reaches the disk (store, tier, writer and files read
+/// as before). Mutation: Inkling2 holds no tier aside (the reset drops the
+/// states taken back) → red.
+#[test]
+fn an_inkling2_warm_up_keeps_its_states_and_writes_nothing() {
+    const NAME: &str =
+        "engine::warmup::tests::an_inkling2_warm_up_keeps_its_states_and_writes_nothing";
+    if crate::test_support::paged_prefill_unsupported(NAME)
+        || !crate::test_support::in_own_process(NAME)
+    {
+        return;
+    }
+    let root = std::env::temp_dir().join(format!("warmup-inkling2-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(root.join("cache")).expect("cache dir");
+    let mut first = HybridSchedulerState::new(inkling2_on_tier(&root)).expect("scheduler");
+    let (messages, mut config) = turn("seed", 200, None);
+    config.reuse_cache = Some(true);
+    serve(&mut first, vec![(messages, config)]);
+    assert!(
+        first
+            .inner
+            .close_state_disk(std::time::Instant::now() + Duration::from_secs(30))
+    );
+    drop(first);
+
+    let inner = inkling2_on_tier(&root);
+    let rows = |snapshot: &Snapshot| -> Vec<(&'static str, Vec<u64>)> {
+        snapshot
+            .family
+            .iter()
+            .filter(|(name, _)| matches!(*name, "state store" | "state tier"))
+            .cloned()
+            .collect()
+    };
+    let before = Snapshot::take(&inner);
+    let store = &rows(&before)[0].1;
+    let tier = &rows(&before)[1].1;
+    assert!(
+        store[0] >= 1,
+        "the store holds the states taken back: {store:?}"
+    );
+    assert!(tier[7] >= 1, "the tier took states back: {tier:?}");
+    let before_files = files_under(&root.join("cache"));
+    assert!(!before_files.is_empty());
+    PREEMPT_FIRST_DECODE.set(true);
+    FINISH_NEXT_TURN.set(true);
+    let warmed = warm(inner);
+    assert!(!PREEMPT_FIRST_DECODE.get(), "a scratch turn was preempted");
+    assert!(!FINISH_NEXT_TURN.get(), "a scratch turn ended by length");
+    assert_eq!(warmed.report.reset, 1, "{:?}", warmed.report);
+    let after = Snapshot::take(&warmed.inner);
+    assert_eq!(rows(&after), rows(&before));
+    assert_eq!(after, before);
+    assert_eq!(files_under(&root.join("cache")), before_files);
+    drop(warmed);
+    let _ = std::fs::remove_dir_all(&root);
 }

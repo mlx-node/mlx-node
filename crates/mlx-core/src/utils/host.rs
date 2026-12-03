@@ -67,6 +67,15 @@ pub struct HostMemory {
     pub wired: u64,
     /// Physical pages the compressor pool occupies.
     pub compressor: u64,
+    /// Uncompressed bytes held in the macOS VM compressor
+    /// (`total_uncompressed_pages_in_compressor * page`). Defaults to `0` on
+    /// non-macOS hosts and synthetic fixtures.
+    pub compressed: u64,
+    /// `true` only when macOS reports `Pressure::Normal`
+    /// (`kern.memorystatus_vm_pressure_level == 1`). Defaults to `false` so
+    /// synthetic fixtures and non-macOS hosts receive zero compression credit
+    /// unless explicitly opted in.
+    pub pressure_normal: bool,
 }
 
 impl HostMemory {
@@ -81,6 +90,32 @@ impl HostMemory {
         self.wired
             .saturating_add(self.compressor)
             .saturating_add(self.anonymous.saturating_sub(self.purgeable))
+    }
+
+    /// Splash `MemoryGovernor` conservative `spare` compression credit
+    /// (`full_credit / 2`, capped at `<= 25%` of `anon`) for `anon` bytes of
+    /// non-purgeable anonymous memory. Strictly `0` unless `pressure_normal`
+    /// is `true` and the observed compressor ratio exceeds `1:1` (or the
+    /// compressor pool is empty on a quiet normal-pressure Mac).
+    pub fn compressible_spare_credit_for(&self, anon: u64) -> u64 {
+        if !self.pressure_normal || anon == 0 {
+            return 0;
+        }
+        let full_credit = if self.compressor == 0 || self.compressed / 2 >= self.compressor {
+            anon / 2
+        } else if self.compressed <= self.compressor {
+            return 0;
+        } else {
+            let kept = u128::from(anon) * u128::from(self.compressor) / u128::from(self.compressed);
+            anon.saturating_sub(kept as u64)
+        };
+        full_credit / 2
+    }
+
+    /// [`Self::compressible_spare_credit_for`] applied to all non-purgeable
+    /// anonymous pages in this snapshot.
+    pub fn compressible_spare_credit(&self) -> u64 {
+        self.compressible_spare_credit_for(self.anonymous.saturating_sub(self.purgeable))
     }
 }
 
@@ -155,14 +190,20 @@ pub(crate) fn sample_macos_vm_stats() -> Option<MacosVmStats> {
 pub fn host_memory() -> Option<HostMemory> {
     let stats = sample_macos_vm_stats()?;
     let page = stats.page_size;
+    let pressure_normal = matches!(
+        crate::engine::governor::host::query_pressure(),
+        Some(crate::engine::governor::host::Pressure::Normal)
+    );
     Some(HostMemory {
         physical: physical_memory()?,
-        free: stats.free * page,
-        file: stats.file_backed * page,
-        anonymous: stats.anonymous * page,
-        purgeable: stats.purgeable * page,
-        wired: stats.wired * page,
-        compressor: stats.compressor * page,
+        free: stats.free.saturating_mul(page),
+        file: stats.file_backed.saturating_mul(page),
+        anonymous: stats.anonymous.saturating_mul(page),
+        purgeable: stats.purgeable.saturating_mul(page),
+        wired: stats.wired.saturating_mul(page),
+        compressor: stats.compressor.saturating_mul(page),
+        compressed: stats.compressed.saturating_mul(page),
+        pressure_normal,
     })
 }
 
@@ -192,6 +233,8 @@ pub fn host_memory() -> Option<HostMemory> {
         purgeable: 0,
         wired: 0,
         compressor: 0,
+        compressed: 0,
+        pressure_normal: false,
     })
 }
 
@@ -252,6 +295,8 @@ fn parse_linux_meminfo(text: &str, physical: u64) -> Option<HostMemory> {
         purgeable: 0,
         wired: 0,
         compressor: 0,
+        compressed: 0,
+        pressure_normal: false,
     })
 }
 
@@ -443,6 +488,8 @@ fn apply_cgroup_memory_limit(host: HostMemory, cgroup: Option<LinuxCgroupMemory>
         purgeable: 0,
         wired: 0,
         compressor: 0,
+        compressed: 0,
+        pressure_normal: false,
     }
 }
 
@@ -862,6 +909,7 @@ active_file 5383471104
             purgeable: 0,
             wired: 0,
             compressor: 0,
+            ..HostMemory::default()
         };
 
         // Unbounded leaves host snapshot untouched.
@@ -894,6 +942,7 @@ active_file 5383471104
             purgeable: 0,
             wired: 0,
             compressor: 0,
+            ..HostMemory::default()
         };
         let bounded_cached = apply_cgroup_memory_limit(cached_host, cg);
         assert_eq!(bounded_cached.physical, 32 * GIB);
@@ -918,6 +967,7 @@ active_file 5383471104
             purgeable: 0,
             wired: 0,
             compressor: 0,
+            ..HostMemory::default()
         };
         let host_bound = apply_cgroup_memory_limit(pressured_host, cg);
         assert_eq!(host_bound.physical, 32 * GIB);
@@ -1207,6 +1257,7 @@ active_file 5383471104
             purgeable: 3 << 30,
             wired: 7 << 30,
             compressor: 5 << 30,
+            ..HostMemory::default()
         };
         assert_eq!(h.available(), 3);
         assert_eq!(h.non_reclaimable(), (7 + 5 + 40 - 3) << 30);
@@ -1215,5 +1266,67 @@ active_file 5383471104
             ..h
         };
         assert_eq!(under.non_reclaimable(), 12 << 30);
+    }
+
+    #[test]
+    fn compressible_spare_credit_matches_splash_and_gates_on_normal_pressure() {
+        const GIB: u64 = 1u64 << 30;
+        let base = HostMemory {
+            physical: 128 * GIB,
+            anonymous: 48 * GIB,
+            purgeable: 8 * GIB, // non-purgeable anon = 40 GiB
+            compressor: 4 * GIB,
+            compressed: 8 * GIB, // 2:1 ratio
+            pressure_normal: true,
+            ..HostMemory::default()
+        };
+        // 2:1 ratio under Normal pressure -> full_credit = 20 GiB, spare = 10 GiB (25%).
+        assert_eq!(base.compressible_spare_credit(), 10 * GIB);
+        assert_eq!(base.compressible_spare_credit_for(20 * GIB), 5 * GIB);
+        // Ratios > 2:1 still cap at 25%.
+        let high_ratio = HostMemory {
+            compressed: 24 * GIB,
+            ..base
+        };
+        assert_eq!(high_ratio.compressible_spare_credit(), 10 * GIB);
+        // Intermediate 1.5:1 ratio: kept = 40 * 4 / 6 = 26.66.. GiB, full = 13.33.., spare = 6.66..
+        let mid_ratio = HostMemory {
+            compressed: 6 * GIB,
+            ..base
+        };
+        let expected_full = (40 * GIB) - ((u128::from(40 * GIB) * 4) / 6) as u64;
+        assert_eq!(mid_ratio.compressible_spare_credit(), expected_full / 2);
+        // Empty compressor on quiet Normal-pressure host -> default 25% cap.
+        let empty_comp = HostMemory {
+            compressor: 0,
+            compressed: 0,
+            ..base
+        };
+        assert_eq!(empty_comp.compressible_spare_credit(), 10 * GIB);
+        // Incompressible (compressed <= compressor) -> strictly 0.
+        let incompressible = HostMemory {
+            compressed: 4 * GIB,
+            ..base
+        };
+        assert_eq!(incompressible.compressible_spare_credit(), 0);
+        let worse = HostMemory {
+            compressed: 2 * GIB,
+            ..base
+        };
+        assert_eq!(worse.compressible_spare_credit(), 0);
+        // Non-normal pressure (Warning/Critical/default) -> strictly 0 even at 2:1 or empty.
+        let pressured = HostMemory {
+            pressure_normal: false,
+            ..base
+        };
+        assert_eq!(pressured.compressible_spare_credit(), 0);
+        assert_eq!(
+            HostMemory {
+                pressure_normal: false,
+                ..empty_comp
+            }
+            .compressible_spare_credit(),
+            0
+        );
     }
 }

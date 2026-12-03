@@ -23,6 +23,8 @@ export interface FitProps {
   min: number;
   /** The widest the component gets. Without it, it takes the container's width. */
   max?: number;
+  /** The box takes its container's height too (a pane whose message box sits at the bottom of a taller cell). */
+  fill?: boolean;
   children: ReactNode;
 }
 
@@ -31,12 +33,12 @@ export interface FitProps {
  * sideways scroller. One CSS rule does it (`zoom` from a container query unit); the stepped rules are for a browser
  * without that rule. `zoom` shrinks the layout box too, so the page keeps the right height.
  */
-export function Fit({ min, max, children }: FitProps) {
+export function Fit({ min, max, fill = false, children }: FitProps) {
   const vars: Record<string, string> = { '--fit-min': `${min}px`, '--fit-s0': scale(FLOOR, min) };
   if (max !== undefined) vars['--fit-max'] = `${max}px`;
   for (const step of FIT_STEPS) if (step < min) vars[`--fit-s${step}`] = scale(step, min);
   return (
-    <div className={styles.fit}>
+    <div className={styles.fit} data-fill={fill ? '' : undefined}>
       <div className={styles.scale} style={vars as CSSProperties}>
         <div className={styles.box}>{children}</div>
       </div>

@@ -88,6 +88,7 @@ function heartbeat(
     stateCache,
     health: 'ok',
     mem: { active: 1, peak: 2, cache: 3, wiredLimit: 4, rss: 5 },
+    governor: null,
     work: { ms: { loading: 0, waiting: 0, prepare: 0, prefill: 0, decode: 0, running: 0 } },
     rates: { windowMs: 10_000, outputTps: null, prefillTps: null },
     loading: [],

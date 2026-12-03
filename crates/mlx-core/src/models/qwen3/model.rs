@@ -4368,6 +4368,7 @@ impl Qwen3Inner {
                 },
                 |inner| fwd::eval_caches_and_clear(&inner.inference_caches),
             )?;
+            let _stream_ctx = StreamContext::new(stream);
             return fwd::slice_last_logits_keep_batch(&logits);
         }
 
@@ -4436,7 +4437,8 @@ impl Qwen3Inner {
         )?;
         // Keep as `[1, vocab]` (squeeze only axis 1) so the shape
         // matches dense/MoE streaming and flows cleanly through
-        // the shared penalty + sampling pipeline.
+        // the shared penalty + sampling pipeline on `stream`.
+        let _stream_ctx = StreamContext::new(stream);
         let last_logits = fwd::slice_last_logits_keep_batch(&logits)?;
 
         Ok(last_logits)

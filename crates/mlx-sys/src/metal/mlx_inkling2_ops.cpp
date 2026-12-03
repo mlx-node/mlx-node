@@ -489,21 +489,21 @@ MTL::ComputePipelineState* get_cached_inkling2_kernel(
 
 // Bind an in-place KV pool output without charging the full 32K pool
 // `data_size()` (~67M-268M elements > MLX's 50M CB limit) to
-// `CommandEncoder::buffer_sizes_`. `set_buffer` records the buffer in both
-// `all_inputs_` and `all_outputs_` for cross-CB fence sync, and
-// `register_output_array` checks `prev_inputs_` (WAR barrier if a prior read
-// touched this pool) and records `next_outputs_` (so the following
-// `PagedAttention` read emits a RAW barrier automatically) — ZERO manual
-// `enc.barrier()` needed for pure pool writes!
+// `CommandEncoder::buffer_sizes_`. A zero-size `copy_shared_buffer` alias bound
+// via `set_output_array` runs BOTH `set_input_array` (checking `prev_outputs_`
+// for intra-encoder WAW/write->RMW barriers, recording `next_inputs_`, and
+// inserting into `all_inputs_` with 0 budget charge) AND `register_output_array`
+// (checking `prev_inputs_` for WAR barriers, recording `next_outputs_` for RAW
+// barriers, and inserting into `all_outputs_` for cross-CB fences) without
+// `restore_input_budget` charging the full pool back to `buffer_sizes_`.
 inline void bind_inplace_pool_output(
     metal::CommandEncoder& enc,
     const array& pool,
     int slot) {
-  enc.set_buffer(
-      static_cast<const MTL::Buffer*>(pool.buffer().ptr()),
-      slot,
-      pool.offset());
-  enc.register_output_array(pool);
+  array view(Shape{0}, pool.dtype(), nullptr, {});
+  view.copy_shared_buffer(
+      pool, Strides{1}, pool.flags(), /*data_size=*/0, /*offset=*/0);
+  enc.set_output_array(view, slot);
 }
 
 bool inkling2_encoder_alive(int stream_index) {
@@ -2431,7 +2431,7 @@ class Inkling2PagedKvPathCommit : public fast::Custom {
         device, "paged_kv_path_commit", "inkling2_paged_kv_path_commit"));
     bind_inplace_pool_output(enc, outputs[0], 0);
     bind_inplace_pool_output(enc, outputs[1], 1);
-    if (kv_mode_ == 0u) {
+    if (kv_mode_ == 0u || kv_mode_ == 4u) {
       bind_inplace_pool_output(enc, outputs[2], 2);
       bind_inplace_pool_output(enc, outputs[3], 3);
     } else {
@@ -6542,7 +6542,8 @@ bool mlx_inkling2_paged_kv_path_commit(
   if (!k_pool_ptr || !v_pool_ptr || !k_scale_ptr || !v_scale_ptr ||
       !src_slots_ptr || !dst_slots_ptr ||
       !out_k_pool || !out_v_pool || !out_k_scale || !out_v_scale ||
-      num_kv_heads == 0 || head_dim == 0 || block_size == 0 || kv_mode > 2u) {
+      num_kv_heads == 0 || head_dim == 0 || block_size == 0 ||
+      (kv_mode > 2u && kv_mode != 4u)) {
     return false;
   }
   try {
@@ -6585,6 +6586,17 @@ bool mlx_inkling2_paged_kv_path_commit(
           k_pool.dtype() != bfloat16 || v_pool.dtype() != bfloat16 ||
           k_pool.shape() != Shape{nb, nkv, hd / 8, bs, 8} ||
           v_pool.shape() != Shape{nb, nkv, hd, bs}) {
+        return false;
+      }
+    } else if (kv_mode == 4u) {
+      if (k_pool.dtype() != int8 || v_pool.dtype() != int8 ||
+          k_pool.shape() != Shape{nb, nkv, bs, hd} ||
+          v_pool.shape() != Shape{nb, nkv, bs, hd} ||
+          k_scale.dtype() != float32 || v_scale.dtype() != float32 ||
+          !k_scale.flags().row_contiguous || !v_scale.flags().row_contiguous ||
+          k_scale.offset() != 0 || v_scale.offset() != 0 ||
+          k_scale.shape() != Shape{nb, nkv, bs} ||
+          v_scale.shape() != Shape{nb, nkv, bs}) {
         return false;
       }
     } else {

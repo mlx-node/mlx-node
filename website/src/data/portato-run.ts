@@ -1,16 +1,18 @@
-// The data Portato's own components draw on the site, recorded from one real Portato run (the capture of
-// 2026-11-30: Qwen3.8-27B on an M5 Max). Nothing here is invented.
+// The data Portato's own components draw on the site, recorded from real Portato runs on an M5 Max: Chat with
+// Qwen3.8-27B (the capture of 2026-11-30, and the PDF statement and letter photo chats of 2026-12-01), Work with
+// Inkling-2-Mini (the owner's session of 2026-11-26 that fixed the CI of woff-build PR #91). Nothing here is invented;
+// the card statement the PDF chat reads and the city letter in the photo are made-up ones. The Work session's speeds and times are scaled to the current engine (PR #456).
 //
-// - `conversations` and `catalog` come from portato-run.json, which scripts/record-portato-run.ts writes from the
-//   run's session files with the app's own session reader. Never edit the JSON by hand; run the script again. Its
-//   header names the three patches it applies (thought times, the Work "allowed" card, the fields it drops).
+// - `conversations` and `catalog` come from portato-run.json, which scripts/record-portato-run.ts writes from
+//   the runs' session files with the app's own session reader. Never edit the JSON by hand; run the script again. Its
+//   header names the patches it applies (thought times, the fields it drops, the folder, the engine speed).
 // - The speed tiles, the speculation chart and the Memory card take ready strings or whole percents, so their values
 //   are the page text of the run's Metrics and Engine captures, copied here.
 // - The Memory card's parts and the catalog card's free disk take bytes, and the capture kept only the printed text.
 //   Each byte value below is chosen so the app's `formatBytes` (1024 based) and the bar's own percent print exactly
 //   the recorded figure.
 //
-// Node loads this module too (the code-tokens build plugin, the check scripts): imports from aliases are types only.
+// Node loads this module too (check-numbers): imports from aliases are types only.
 import type { PermissionMark } from '@dashboard/lib/chat-types';
 import type { CatalogItem, TranscriptEntry, TurnMetric } from '@dashboard/lib/types';
 
@@ -32,7 +34,17 @@ export const run = {
   },
   engine: { port: 55011, models: 1 },
   /** Every tok/s figure a mock prints. check-numbers allows them inside a mock and nowhere else. */
-  speeds: ['76.6', '108', '83.2', '84.5', '74.6'],
+  speeds: ['96.3', '66.7', '84.5', '74.6', '94.9'],
+} as const;
+
+/** The Work session's model, as its message box draws it (the app's `modelBases()` row of the loaded model). */
+export const workModel = {
+  name: 'Inkling-2-Mini',
+  checkpoint: 'Inkling-2-Mini-UD-Q4_K_M',
+  folder: 'inkling-2-mini-gguf-ud-q4_k_m',
+  quant: 'UD-Q4_K_M',
+  thinking: 'High',
+  contextWindow: 1_048_576,
 } as const;
 
 export interface RecordedConversation {
@@ -50,14 +62,22 @@ export interface RecordedConversation {
 }
 
 export interface RecordedWork extends RecordedConversation {
-  folder: '/path/to/todo-lib';
+  folder: '~/workspace/github/woff-build';
+  model: typeof workModel.checkpoint;
+  /** The permission mode the run's calls were allowed in. */
+  permissionMode: 'bypass';
+  /** The "allowed" marks of the calls the slice and `open` hold. */
   marks: readonly PermissionMark[];
-  /** The edit call whose diff the picture shows open. */
-  editCallId: string;
+  /** The call the bento shows open, its output under it: the `git diff` of turn 1, outside the slice. */
+  open: Extract<TranscriptEntry, { kind: 'tool' }>;
 }
 
 const recorded = data as unknown as {
-  conversations: { typescript: RecordedConversation; python: RecordedConversation; work: RecordedWork };
+  conversations: {
+    pdf: RecordedConversation;
+    letter: RecordedConversation;
+    work: RecordedWork;
+  };
   catalog: CatalogItem;
 };
 

@@ -1,5 +1,6 @@
-//! Row-addressable embedding / PLE lookup for `Store`: Metal shared-buffer
-//! `WindowBank` LRU, CUDA batched raw-row gather, and background row prefetch.
+//! Row-addressable embedding / PLE lookup for `Store`: Metal bank-coalesced
+//! batched `WindowBank` LRU, CUDA batched raw-row gather, and background row
+//! prefetch.
 
 use super::super::row_fetch::{Fetcher, Job};
 use super::{LookupStats, MAX_READ_BYTES, Store, Weight, array_bytes, err};
@@ -7,16 +8,80 @@ use crate::array::MxArray;
 use napi::Result;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 /// Reader threads for token/PLE rows: 17 random 90 B-2.7 KB reads per token.
 /// Direct expert fills yield while these rows are pending.
 const ROW_READERS: usize = 32;
+
+/// Maximum inputs per `MxArray::concatenate_many` node in the bank-coalesced
+/// gather tree so extreme warm-cache fragmentation never builds a wide concat.
+const MAX_CONCAT_FANIN: usize = 32;
 
 /// One lookup window's Metal buffer, shared by the rows it imported. It is
 /// released with its last row view, so it is charged whole until then.
 pub(super) struct WindowBank {
     pub(super) bytes: u64,
     pub(super) views: usize,
+    /// Backing `[retain, width]` decoded Metal buffer for O(1) bank-coalesced `take()`.
+    pub(super) buffer: MxArray,
+    /// Row ID -> slot index within `buffer` (unique per bank).
+    pub(super) slots: HashMap<usize, i32>,
+}
+
+/// Concatenate a slice of arrays in bounded fan-in rounds (<= `MAX_CONCAT_FANIN`
+/// inputs per MLX concat node).
+fn concatenate_bounded(mut parts: Vec<MxArray>) -> Result<MxArray> {
+    if parts.len() == 1 {
+        return parts
+            .pop()
+            .ok_or_else(|| err("concatenate_bounded expected non-empty parts"));
+    }
+    while parts.len() > MAX_CONCAT_FANIN {
+        let mut next = Vec::with_capacity(parts.len().div_ceil(MAX_CONCAT_FANIN));
+        for chunk in parts.chunks(MAX_CONCAT_FANIN) {
+            if chunk.len() == 1 {
+                next.push(chunk[0].clone());
+            } else {
+                next.push(MxArray::concatenate_many(chunk.iter().collect(), Some(0))?);
+            }
+        }
+        parts = next;
+    }
+    if parts.len() == 1 {
+        parts
+            .pop()
+            .ok_or_else(|| err("concatenate_bounded expected final part"))
+    } else {
+        MxArray::concatenate_many(parts.iter().collect(), Some(0))
+    }
+}
+
+/// Read `row_id` directly into `dst` (zero intermediate `Vec<u8>` on Unix).
+fn read_row_into(
+    d: &super::Tensor,
+    file: &std::fs::File,
+    row_id: usize,
+    dst: &mut [u8],
+) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        let (offset, bytes) = d.range(row_id, 1)?;
+        if dst.len() != bytes as usize {
+            return Err(err("SSD row payload does not match its descriptor"));
+        }
+        file.read_exact_at(dst, offset).map_err(err)
+    }
+    #[cfg(not(unix))]
+    {
+        let bytes = d.read_rows(file, row_id, 1)?;
+        if dst.len() != bytes.len() {
+            return Err(err("SSD row payload does not match its descriptor"));
+        }
+        dst.copy_from_slice(&bytes);
+        Ok(())
+    }
 }
 
 /// One cached raw quantized row in the CUDA host-RAM row cache, with a CLOCK
@@ -163,9 +228,10 @@ impl Store {
     /// submits the imports and dequantizations with its own graph instead of
     /// draining the GPU at the token start.
     pub fn lookup_rows(&mut self, name: &str, ids: &[usize]) -> Result<MxArray> {
-        let d = self.descriptor(name)?;
-        let total_rows = d.rows()?;
-        let width = d.width()?;
+        let (total_rows, width) = {
+            let d = self.descriptor(name)?;
+            (d.rows()?, d.width()?)
+        };
         if ids.is_empty() || ids.iter().any(|&id| id >= total_rows) {
             return Err(err("Lookup window exceeds tensor or staging bounds"));
         }
@@ -189,107 +255,490 @@ impl Store {
         {
             return Err(err("Lookup window exceeds tensor or staging bounds"));
         }
-        let mut unique = HashMap::new();
-        let mut rows = Vec::new();
-        let mut order = Vec::with_capacity(ids.len());
-        let mut imported = Vec::new();
-        let banked = self.banks.contains_key(name);
-        for &id in ids {
-            let slot = if let Some(&slot) = unique.get(&id) {
-                slot
-            } else {
+
+        // Single-row warm-LRU fast path (e.g. decode `embed_token`): avoids
+        // `Tensor::clone()`, `HashMap`, and `Vec` allocations while preserving
+        // exact lookup stats and LRU touch semantics.
+        if ids.len() == 1 && !self.banks.contains_key(name) {
+            let key = (name.to_owned(), ids[0], 1);
+            if let Some(w) = self.cache.get(&key).cloned() {
                 LookupStats::count(&self.lookup.lookups);
-                let miss = !banked && !cache_contains(&self.cache, name, id, 1);
-                if miss {
-                    LookupStats::count(&self.lookup.misses);
+                if !self.protected.contains(&key) {
+                    self.touch(key);
                 }
-                let row = self.read_impl(name, id, 1, true)?.dense_pending()?;
-                let slot = rows.len();
-                rows.push(row);
-                if miss {
-                    imported.push((id, slot));
-                }
-                unique.insert(id, slot);
-                slot
-            };
-            order.push(slot as i32);
+                return w.dense_pending();
+            }
         }
-        if let [row] = rows.as_slice()
+
+        // 1. Deduplicate `ids` in one pass into `unique_ids` and `order`.
+        let mut unique_ids: Vec<usize> = Vec::with_capacity(ids.len());
+        let mut order: Vec<i32> = Vec::with_capacity(ids.len());
+        let mut identity = true;
+        if ids.len() <= 32 {
+            for (pos, &id) in ids.iter().enumerate() {
+                let slot = if let Some(idx) = unique_ids.iter().position(|&u| u == id) {
+                    identity = false;
+                    idx as i32
+                } else {
+                    let slot = unique_ids.len() as i32;
+                    if slot as usize != pos {
+                        identity = false;
+                    }
+                    unique_ids.push(id);
+                    slot
+                };
+                order.push(slot);
+            }
+        } else {
+            let mut unique_map: HashMap<usize, i32> = HashMap::with_capacity(ids.len());
+            for (pos, &id) in ids.iter().enumerate() {
+                let slot = if let Some(&slot) = unique_map.get(&id) {
+                    identity = false;
+                    slot
+                } else {
+                    let slot = unique_ids.len() as i32;
+                    if slot as usize != pos {
+                        identity = false;
+                    }
+                    unique_ids.push(id);
+                    unique_map.insert(id, slot);
+                    slot
+                };
+                order.push(slot);
+            }
+        }
+
+        // Fast path for tensors fully resident in `self.banks`: 1 take + 1 dequant
+        // instead of per-row slice + dequant + N-way concat.
+        if let Some(bank) = self.banks.get(name).cloned() {
+            for _ in &unique_ids {
+                LookupStats::count(&self.lookup.lookups);
+            }
+            if bank.scales.is_none() {
+                let all_ids: Vec<i32> = ids.iter().map(|&id| id as i32).collect();
+                return bank
+                    .values
+                    .take(&MxArray::from_int32(&all_ids, &[all_ids.len() as i64])?, 0);
+            }
+            let uniq_i32: Vec<i32> = unique_ids.iter().map(|&id| id as i32).collect();
+            let idx_arr = MxArray::from_int32(&uniq_i32, &[uniq_i32.len() as i64])?;
+            let gathered = Weight {
+                values: bank.values.take(&idx_arr, 0)?,
+                dense_bf16: None,
+                scales: bank
+                    .scales
+                    .as_ref()
+                    .map(|s| s.take(&idx_arr, 0))
+                    .transpose()?,
+                biases: bank
+                    .biases
+                    .as_ref()
+                    .map(|b| b.take(&idx_arr, 0))
+                    .transpose()?,
+                qlinear: None,
+                ..(*bank).clone()
+            };
+            let dense = gathered.dense_pending()?;
+            return if identity {
+                Ok(dense)
+            } else {
+                dense.take(&MxArray::from_int32(&order, &[order.len() as i64])?, 0)
+            };
+        }
+
+        // 2. Partition `unique_ids` into cached hits (grouped by `bank_id` for
+        //    coalesced `bank.buffer.take`) and misses.
+        let mut bank_hits: HashMap<u64, Vec<(usize, i32, MxArray)>> = HashMap::new();
+        let mut bank_buffers: HashMap<u64, MxArray> = HashMap::new();
+        let mut bank_order: Vec<u64> = Vec::new();
+        let mut standalone_hits: Vec<(usize, MxArray)> = Vec::new();
+        let mut hit_rows: Vec<usize> = Vec::new();
+        let mut miss_ids: Vec<(usize, usize)> = Vec::new();
+        let mut cache_key = (name.to_owned(), 0usize, 1usize);
+
+        for (unique_slot, &row_id) in unique_ids.iter().enumerate() {
+            LookupStats::count(&self.lookup.lookups);
+            cache_key.1 = row_id;
+            if let Some(w) = self.cache.get(&cache_key).cloned() {
+                if !self.protected.contains(&cache_key) {
+                    hit_rows.push(row_id);
+                }
+                if let Some(&bank_id) = self.row_bank.get(&cache_key)
+                    && let Some(bank) = self.window_banks.get(&bank_id)
+                    && let Some(&slot_in_bank) = bank.slots.get(&row_id)
+                {
+                    if let std::collections::hash_map::Entry::Vacant(entry) =
+                        bank_buffers.entry(bank_id)
+                    {
+                        entry.insert(bank.buffer.clone());
+                        bank_order.push(bank_id);
+                    }
+                    bank_hits.entry(bank_id).or_default().push((
+                        unique_slot,
+                        slot_in_bank,
+                        w.values.clone(),
+                    ));
+                } else {
+                    standalone_hits.push((unique_slot, w.dense_pending()?));
+                }
+            } else {
+                LookupStats::count(&self.lookup.misses);
+                miss_ids.push((unique_slot, row_id));
+            }
+        }
+
+        // Touch hits before any eviction so rows hit by this window stay ahead
+        // of stale entries from older windows.
+        for row_id in hit_rows {
+            self.touch((name.to_owned(), row_id, 1));
+        }
+
+        // 3. Batched raw-byte gather + ONE `import_bytes` + ONE `dense_pending()`
+        //    for ALL `M = miss_ids.len()` misses.
+        let miss_count = miss_ids.len();
+        let mut fresh_opt: Option<MxArray> = None;
+
+        if miss_count > 0 {
+            let d = self.descriptor(name)?.clone();
+            let row_bytes = d.row_bytes()? as usize;
+            let total_raw_bytes = (miss_count as u64).saturating_mul(row_bytes as u64);
+
+            // Check active memory budget and macOS growth headroom ONCE for the batch.
+            if let Some(limit) =
+                self.active_limit(crate::cache_limit::coordinator().registered_pool_bytes())
+            {
+                super::super::memory::check_active_memory_budget(
+                    limit,
+                    crate::array::memory::anonymous_active_memory,
+                    crate::array::memory::clear_cache,
+                    std::thread::sleep,
+                )?;
+            }
+            super::super::memory::maintain_freelist(self.plan.physical_bytes);
+            if cfg!(target_os = "macos") && self.growth_bytes >= 256 << 20 {
+                super::super::memory::check_growth_headroom(self.plan.use_direct_turn_floor())?;
+                self.growth_bytes = 0;
+            }
+
+            let mut raw_buf = vec![0u8; miss_count.saturating_mul(row_bytes)];
+
+            // Pull any prefetched rows from `self.rows` via O(N) `take_many`.
+            let mut need_read: Vec<(usize, usize)> = Vec::new();
+            if let Some(fetcher) = self.rows.as_ref() {
+                let keys: Vec<(String, usize)> = miss_ids
+                    .iter()
+                    .map(|&(_, row_id)| (name.to_string(), row_id))
+                    .collect();
+                let fetched = fetcher.take_many(&keys);
+                for (miss_idx, (&(_, row_id), item)) in miss_ids.iter().zip(fetched).enumerate() {
+                    match item {
+                        Some((Ok(bytes), late)) if bytes.len() == row_bytes => {
+                            LookupStats::count(if late {
+                                &self.lookup.late
+                            } else {
+                                &self.lookup.prefetched
+                            });
+                            let dst = miss_idx * row_bytes;
+                            raw_buf[dst..dst + row_bytes].copy_from_slice(&bytes);
+                        }
+                        other => {
+                            if other.is_some() {
+                                LookupStats::count(&self.lookup.late);
+                            }
+                            need_read.push((miss_idx, row_id));
+                        }
+                    }
+                }
+            } else {
+                need_read.extend(
+                    miss_ids
+                        .iter()
+                        .enumerate()
+                        .map(|(miss_idx, &(_, row_id))| (miss_idx, row_id)),
+                );
+            }
+
+            if !need_read.is_empty() {
+                // Sort ascending by row_id (= ascending file offset) for sequential I/O.
+                need_read.sort_unstable_by_key(|&(_, row_id)| row_id);
+
+                #[cfg(not(test))]
+                let allow_workers = true;
+                #[cfg(test)]
+                let allow_workers = self.row_readers;
+
+                if allow_workers && need_read.len() >= 32 {
+                    if self.rows.is_none() {
+                        self.rows = Some(
+                            Fetcher::new(ROW_READERS, Arc::clone(&self.rows_pending))
+                                .map_err(err)?,
+                        );
+                    }
+                    let file = self.file(&d.path)?;
+                    let path = self.path_arc(&d.path);
+                    let mut jobs = Vec::with_capacity(need_read.len());
+                    let mut keys = Vec::with_capacity(need_read.len());
+                    for &(_, row_id) in &need_read {
+                        let (offset, len) = d.range(row_id, 1)?;
+                        let key = (name.to_string(), row_id);
+                        jobs.push(Job {
+                            key: key.clone(),
+                            file: Arc::clone(&file),
+                            path: Some(Arc::clone(&path)),
+                            offset,
+                            len: len as usize,
+                        });
+                        keys.push(key);
+                    }
+                    if let Some(fetcher) = self.rows.as_ref() {
+                        fetcher.request(jobs);
+                        let got = fetcher.take_many(&keys);
+                        let mut fallback = Vec::new();
+                        for (&(miss_idx, row_id), item) in need_read.iter().zip(got) {
+                            match item {
+                                Some((Ok(bytes), _)) if bytes.len() == row_bytes => {
+                                    let dst = miss_idx * row_bytes;
+                                    raw_buf[dst..dst + row_bytes].copy_from_slice(&bytes);
+                                }
+                                _ => fallback.push((miss_idx, row_id)),
+                            }
+                        }
+                        need_read = fallback;
+                    }
+                }
+
+                if !need_read.is_empty() {
+                    let file = self.file(&d.path)?;
+                    for (miss_idx, row_id) in need_read {
+                        let dst = miss_idx * row_bytes;
+                        read_row_into(&d, &file, row_id, &mut raw_buf[dst..dst + row_bytes])?;
+                    }
+                }
+            }
+
+            // ONE import + ONE lazy dequantization for all `M` misses.
+            let fresh = d
+                .import_bytes_with_cache(&raw_buf, miss_count, false)?
+                .dense_pending()?;
+            self.count_bytes_read(total_raw_bytes);
+
+            let total_fresh_bytes = array_bytes(&fresh)?;
+            let row_decoded_bytes = total_fresh_bytes / (miss_count as u64);
+            self.growth_bytes += total_fresh_bytes;
+
+            // 4. Exact LRU eviction & `WindowBank` insertion matching sequential
+            //    per-row eviction semantics (preserving every `weights/tests.rs` invariant).
+            let evict_target = self.cache_limit.saturating_sub(MAX_READ_BYTES * 3);
+            let non_evictable = self
+                .bank_bytes
+                .saturating_add(self.slot_bytes)
+                .saturating_add(self.protected_bytes);
+            if non_evictable > evict_target {
+                self.evict_to(evict_target)?;
+            }
+            let room = evict_target.saturating_sub(non_evictable);
+            let max_surviving = room
+                .checked_div(row_decoded_bytes)
+                .map_or(miss_count, |n| n as usize + 1);
+            let retain = miss_count.min(max_surviving);
+            let dropped = miss_count - retain;
+            let target_before =
+                evict_target.saturating_sub((retain.saturating_sub(1) as u64) * row_decoded_bytes);
+            self.evict_to(target_before)?;
+
+            if dropped > 0 {
+                self.lookup
+                    .evicted_rows
+                    .fetch_add(dropped as u64, Ordering::Relaxed);
+                self.lookup
+                    .evicted_row_bytes
+                    .fetch_add((dropped as u64) * row_decoded_bytes, Ordering::Relaxed);
+            }
+
+            if retain == 1 {
+                let (_, row_id) = miss_ids[miss_count - 1];
+                let single = if miss_count == 1 {
+                    fresh.clone()
+                } else {
+                    fresh
+                        .slice_axis(0, (miss_count - 1) as i64, miss_count as i64)?
+                        .deep_copy()?
+                };
+                let single_bytes = array_bytes(&single)?;
+                let key = (name.to_string(), row_id, 1);
+                self.cache.insert(
+                    key,
+                    Arc::new(Weight {
+                        values: single,
+                        dense_bf16: None,
+                        scales: None,
+                        biases: None,
+                        group: 0,
+                        bits: 0,
+                        mode: String::new(),
+                        q8_symmetric_128: false,
+                        qlinear: None,
+                    }),
+                );
+                self.cache_bytes += single_bytes;
+                self.peak_cache_bytes = self.peak_cache_bytes.max(self.cache_bytes);
+            } else if retain > 1 {
+                let bank_buf = if retain == miss_count {
+                    fresh.clone()
+                } else {
+                    fresh
+                        .slice_axis(0, dropped as i64, miss_count as i64)?
+                        .deep_copy()?
+                };
+                let bank_bytes = array_bytes(&bank_buf)?;
+                let bank_id = self.next_window_bank;
+                self.next_window_bank += 1;
+                let mut slots = HashMap::with_capacity(retain);
+                for (i, &(_, row_id)) in miss_ids[dropped..].iter().enumerate() {
+                    let key = (name.to_string(), row_id, 1);
+                    let view = bank_buf.slice_axis(0, i as i64, i as i64 + 1)?;
+                    self.cache.insert(
+                        key.clone(),
+                        Arc::new(Weight {
+                            values: view,
+                            dense_bf16: None,
+                            scales: None,
+                            biases: None,
+                            group: 0,
+                            bits: 0,
+                            mode: String::new(),
+                            q8_symmetric_128: false,
+                            qlinear: None,
+                        }),
+                    );
+                    self.row_bank.insert(key, bank_id);
+                    slots.insert(row_id, i as i32);
+                }
+                self.window_banks.insert(
+                    bank_id,
+                    WindowBank {
+                        bytes: bank_bytes,
+                        views: retain,
+                        buffer: bank_buf,
+                        slots,
+                    },
+                );
+                self.cache_bytes += bank_bytes;
+                self.peak_cache_bytes = self.peak_cache_bytes.max(self.cache_bytes);
+            }
+
+            // Re-touch every live row of this window in `unique_ids` order so
+            // relative LRU recency between hits and misses matches sequential order.
+            for &row_id in &unique_ids {
+                cache_key.1 = row_id;
+                if self.cache.contains_key(&cache_key) && !self.protected.contains(&cache_key) {
+                    self.touch(cache_key.clone());
+                }
+            }
+
+            fresh_opt = Some(fresh);
+        }
+
+        // 5. Bank-coalesced gather (ZERO 16k-input `concatenate_many`!).
+        let hits_count = unique_ids.len() - miss_count;
+
+        // Fast path A (cold prefill: 0 hits): `fresh` already holds all `U` unique rows in order.
+        if hits_count == 0 {
+            let fresh = fresh_opt.ok_or_else(|| err("Lookup missed all rows without batch"))?;
+            return if identity {
+                Ok(fresh)
+            } else {
+                fresh.take(&MxArray::from_int32(&order, &[order.len() as i64])?, 0)
+            };
+        }
+
+        // Fast path B (all warm hits from 1 WindowBank, 0 misses, 0 standalone hits):
+        if miss_count == 0 && standalone_hits.is_empty() && bank_order.len() == 1 {
+            let bank_id = bank_order[0];
+            let hit_list = &bank_hits[&bank_id];
+            if hit_list.len() == 1 && order.len() == 1 {
+                return Ok(hit_list[0].2.clone());
+            }
+            let mut slot_of_unique = vec![0i32; unique_ids.len()];
+            for &(unique_slot, slot_in_bank, _) in hit_list {
+                slot_of_unique[unique_slot] = slot_in_bank;
+            }
+            let bank_order_ids: Vec<i32> =
+                order.iter().map(|&u| slot_of_unique[u as usize]).collect();
+            let bank_buf = &bank_buffers[&bank_id];
+            return bank_buf.take(
+                &MxArray::from_int32(&bank_order_ids, &[bank_order_ids.len() as i64])?,
+                0,
+            );
+        }
+
+        // Fast path C (1 standalone hit, 0 misses, 0 banked hits, 1 output row):
+        if miss_count == 0
+            && bank_order.is_empty()
+            && standalone_hits.len() == 1
             && order.len() == 1
         {
-            return Ok(row.clone());
+            return standalone_hits
+                .pop()
+                .map(|(_, view)| view)
+                .ok_or_else(|| err("Lookup missing standalone hit"));
         }
-        // The rows this window imported and still holds share one Metal
-        // buffer: each buffer is a Metal resource and MLX aborts at ~499k of
-        // them, which one buffer per row reached on the third fresh
-        // 10k-token prompt. Rows the LRU already held keep their buffer, so
-        // no buffer carries a slot nothing points to, and a window's buffer
-        // is charged whole until its last row view is evicted. The window
-        // then takes that buffer as ONE concatenation input beside the held
-        // rows: one input per imported row again would add a copy dispatch
-        // per import to every layer of every decode token (measured 11 us
-        // per 2-hit/6-miss lookup, 0.5 ms per token over 48 layers).
-        imported.retain(|&(id, _)| cache_contains(&self.cache, name, id, 1));
-        if imported.len() > 1 {
-            let fresh = MxArray::concatenate_many(
-                imported.iter().map(|&(_, slot)| &rows[slot]).collect(),
-                Some(0),
-            )?;
-            let bytes = array_bytes(&fresh)?;
-            let id = self.next_window_bank;
-            self.next_window_bank += 1;
-            let mut rehomed = 0;
-            let mut position = vec![0i32; rows.len()];
-            let mut is_imported = vec![false; rows.len()];
-            for (i, &(row, slot)) in imported.iter().enumerate() {
-                let key = (name.to_string(), row, 1);
-                let view = fresh.slice_axis(0, i as i64, i as i64 + 1)?;
-                let entry = self
-                    .cache
-                    .get_mut(&key)
-                    .ok_or_else(|| err("Qwen4 decoded row left the LRU inside its window"))?;
-                rehomed += entry.bytes()?;
-                *entry = Arc::new(Weight {
-                    values: view,
-                    dense_bf16: None,
-                    scales: None,
-                    biases: None,
-                    group: 0,
-                    bits: 0,
-                    mode: String::new(),
-                    q8_symmetric_128: false,
-                    qlinear: None,
-                });
-                self.row_bank.insert(key, id);
-                position[slot] = i as i32;
-                is_imported[slot] = true;
+        // General path: 1 `fresh` + 1 coalesced `take()` per multi-hit bank + standalone views.
+        let mut parts: Vec<MxArray> = Vec::with_capacity(
+            usize::from(fresh_opt.is_some()) + bank_order.len() + standalone_hits.len(),
+        );
+        let mut unique_pos = vec![0i32; unique_ids.len()];
+        let mut offset = 0i32;
+
+        if let Some(fresh) = fresh_opt {
+            for (miss_idx, &(unique_slot, _)) in miss_ids.iter().enumerate() {
+                unique_pos[unique_slot] = offset + miss_idx as i32;
             }
-            self.window_banks.insert(
-                id,
-                WindowBank {
-                    bytes,
-                    views: imported.len(),
-                },
-            );
-            self.cache_bytes = self.cache_bytes - rehomed + bytes;
-            self.peak_cache_bytes = self.peak_cache_bytes.max(self.cache_bytes);
-            let mut parts = vec![&fresh];
-            for (slot, row) in rows.iter().enumerate() {
-                if !is_imported[slot] {
-                    position[slot] = (imported.len() + parts.len() - 1) as i32;
-                    parts.push(row);
+            offset += miss_count as i32;
+            parts.push(fresh);
+        }
+
+        for bank_id in bank_order {
+            let mut hit_list = bank_hits.remove(&bank_id).unwrap_or_default();
+            if hit_list.len() == 1 {
+                if let Some((unique_slot, _, view)) = hit_list.pop() {
+                    unique_pos[unique_slot] = offset;
+                    offset += 1;
+                    parts.push(view);
                 }
+            } else if !hit_list.is_empty() {
+                let bank_slots: Vec<i32> = hit_list.iter().map(|&(_, s, _)| s).collect();
+                let bank_buf = &bank_buffers[&bank_id];
+                let gathered = bank_buf.take(
+                    &MxArray::from_int32(&bank_slots, &[bank_slots.len() as i64])?,
+                    0,
+                )?;
+                for (j, &(unique_slot, _, _)) in hit_list.iter().enumerate() {
+                    unique_pos[unique_slot] = offset + j as i32;
+                }
+                offset += hit_list.len() as i32;
+                parts.push(gathered);
             }
-            let order: Vec<i32> = order.iter().map(|&slot| position[slot as usize]).collect();
-            let window = if parts.len() == 1 {
-                fresh
-            } else {
-                MxArray::concatenate_many(parts, Some(0))?
-            };
-            return window.take(&MxArray::from_int32(&order, &[order.len() as i64])?, 0);
         }
-        let window = MxArray::concatenate_many(rows.iter().collect(), Some(0))?;
-        window.take(&MxArray::from_int32(&order, &[order.len() as i64])?, 0)
+
+        for (unique_slot, view) in standalone_hits {
+            unique_pos[unique_slot] = offset;
+            offset += 1;
+            parts.push(view);
+        }
+
+        let window = concatenate_bounded(parts)?;
+        let final_order: Vec<i32> = order.iter().map(|&u| unique_pos[u as usize]).collect();
+        if final_order.len() == offset as usize
+            && final_order.iter().enumerate().all(|(i, &p)| p == i as i32)
+        {
+            Ok(window)
+        } else {
+            window.take(
+                &MxArray::from_int32(&final_order, &[final_order.len() as i64])?,
+                0,
+            )
+        }
     }
 
     /// CUDA batched row gather: deduplicates the full `ids` slice first,
@@ -558,14 +1007,11 @@ impl Store {
         self.cuda_raw_rows_bytes = self.cuda_raw_rows_bytes.saturating_add(b);
     }
 
-    /// Prefetch rows of a single tensor `name` without allocating owned
-    /// `String`s per input row: skips banked, cached, or duplicate rows using
-    /// `&str` lookups and only allocates keys for genuinely missing rows.
-    pub(in super::super) fn prefetch_tensor_rows(
-        &mut self,
-        name: &str,
-        rows: &[usize],
-    ) -> Result<()> {
+    /// Fast single-table row prefetch: checks `self.banks`, the hot decoded
+    /// LRU, and the CUDA raw-row cache via zero-allocation `&str` lookups
+    /// before allocating dedup/job structures or touching the 32-thread
+    /// `Fetcher`, returning immediately on warm hits.
+    pub fn prefetch_table_rows(&mut self, name: &str, rows: &[usize]) -> Result<()> {
         #[cfg(test)]
         if !self.row_readers {
             return Ok(());
@@ -573,21 +1019,36 @@ impl Store {
         if rows.is_empty() || self.banks.contains_key(name) {
             return Ok(());
         }
+        let has_cuda_raw = !self.cuda_raw_rows.is_empty();
+        let mut first_miss = None;
+        for (idx, &row) in rows.iter().enumerate() {
+            if cache_contains(&self.cache, name, row, 1)
+                || (has_cuda_raw && raw_row_contains(&self.cuda_raw_rows, name, row))
+            {
+                continue;
+            }
+            first_miss = Some(idx);
+            break;
+        }
+        let Some(first_miss) = first_miss else {
+            return Ok(());
+        };
         let d = self.descriptor(name)?.clone();
         let file = self.file(&d.path)?;
         let path = self.path_arc(&d.path);
-        let mut seen: HashSet<usize> = HashSet::with_capacity(rows.len().min(65536));
-        let mut jobs = Vec::new();
-        for &row in rows {
+        let rem = &rows[first_miss..];
+        let mut seen = HashSet::with_capacity(rem.len().min(65536));
+        let mut jobs = Vec::with_capacity(rem.len().min(65536));
+        for &row in rem {
             if !seen.insert(row)
                 || cache_contains(&self.cache, name, row, 1)
-                || raw_row_contains(&self.cuda_raw_rows, name, row)
+                || (has_cuda_raw && raw_row_contains(&self.cuda_raw_rows, name, row))
             {
                 continue;
             }
             let (offset, len) = d.range(row, 1)?;
             jobs.push(Job {
-                key: (name.to_string(), row),
+                key: (name.to_owned(), row),
                 file: Arc::clone(&file),
                 path: Some(Arc::clone(&path)),
                 offset,
@@ -597,7 +1058,9 @@ impl Store {
         if jobs.is_empty() {
             return Ok(());
         }
-        jobs.sort_by_key(|job| job.offset);
+        // One ascending sweep per table instead of a random walk of the
+        // checkpoint: the rows of a window are read in file order.
+        jobs.sort_by_key(|job| (Arc::as_ptr(&job.file) as usize, job.offset));
         if self.rows.is_none() {
             self.rows =
                 Some(Fetcher::new(ROW_READERS, Arc::clone(&self.rows_pending)).map_err(err)?);
@@ -608,6 +1071,17 @@ impl Store {
         Ok(())
     }
 
+    /// Alias for [`Self::prefetch_table_rows`], kept for internal callers
+    /// invoking single-table prefetch under its CUDA branch name.
+    #[allow(dead_code)]
+    pub(in super::super) fn prefetch_tensor_rows(
+        &mut self,
+        name: &str,
+        rows: &[usize],
+    ) -> Result<()> {
+        self.prefetch_table_rows(name, rows)
+    }
+
     /// Start reading rows `(tensor, row)` on the reader threads; rows the
     /// LRU or a bank already holds are skipped. `read_impl` takes the bytes
     /// when it imports the row.
@@ -616,24 +1090,58 @@ impl Store {
         if !self.row_readers {
             return Ok(());
         }
-        let mut seen = HashSet::new();
-        let mut jobs = Vec::new();
-        for (name, row) in keys {
-            if !seen.insert((name.as_str(), *row))
-                || self.banks.contains_key(name)
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let has_cuda_raw = !self.cuda_raw_rows.is_empty();
+        let mut first_miss = None;
+        for (idx, (name, row)) in keys.iter().enumerate() {
+            if self.banks.contains_key(name)
                 || cache_contains(&self.cache, name, *row, 1)
-                || raw_row_contains(&self.cuda_raw_rows, name, *row)
+                || (has_cuda_raw && raw_row_contains(&self.cuda_raw_rows, name, *row))
             {
                 continue;
             }
-            let d = self.descriptor(name)?.clone();
+            first_miss = Some(idx);
+            break;
+        }
+        let Some(first_miss) = first_miss else {
+            return Ok(());
+        };
+        let rem = &keys[first_miss..];
+        let mut seen = HashSet::with_capacity(rem.len());
+        let mut jobs = Vec::with_capacity(rem.len());
+        let mut last_table: Option<(
+            &str,
+            super::Tensor,
+            Arc<std::fs::File>,
+            Arc<std::path::PathBuf>,
+        )> = None;
+        for (name, row) in rem {
+            if !seen.insert((name.as_str(), *row))
+                || self.banks.contains_key(name)
+                || cache_contains(&self.cache, name, *row, 1)
+                || (has_cuda_raw && raw_row_contains(&self.cuda_raw_rows, name, *row))
+            {
+                continue;
+            }
+            let reuse = last_table
+                .as_ref()
+                .is_some_and(|(cached_name, _, _, _)| *cached_name == name.as_str());
+            if !reuse {
+                let d = self.descriptor(name)?.clone();
+                let file = self.file(&d.path)?;
+                let path = self.path_arc(&d.path);
+                last_table = Some((name.as_str(), d, file, path));
+            }
+            let Some((_, d, file, path)) = last_table.as_ref() else {
+                continue;
+            };
             let (offset, len) = d.range(*row, 1)?;
-            let file = self.file(&d.path)?;
-            let path = self.path_arc(&d.path);
             jobs.push(Job {
                 key: (name.clone(), *row),
-                file,
-                path: Some(path),
+                file: Arc::clone(file),
+                path: Some(Arc::clone(path)),
                 offset,
                 len: len as usize,
             });
@@ -898,5 +1406,68 @@ mod tests {
         assert!(!raw_row_contains(&store.cuda_raw_rows, name, 0));
         assert_eq!(store.cuda_raw_rows.len(), 4);
         assert_eq!(store.cuda_raw_rows_bytes, cap_bytes);
+    }
+}
+
+#[cfg(test)]
+mod stage1d_lookup_tests {
+    use super::*;
+    use crate::array::DType;
+    use std::path::Path;
+
+    #[test]
+    fn prefetch_table_rows_warm_lru_skips_fetcher_and_preserves_cold_miss_and_touch() {
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/qwen4-exp/model.gguf");
+        let mut store = Store::open_fixture(&path, None).unwrap();
+        let name = "per_layer_token_embd.weight";
+        let total = store.descriptor(name).unwrap().rows().unwrap();
+        let ids: Vec<usize> = (0..16).map(|h| (h * 37 + 5) % total).collect();
+
+        // Populate warm LRU without spawning background row readers.
+        let cold = store.lookup_rows(name, &ids).unwrap();
+        assert!(
+            store.rows.is_none(),
+            "small cold lookup (<32 rows) does not spawn Fetcher"
+        );
+        let cold_f32 = cold.astype(DType::Float32).unwrap().to_float32().unwrap();
+
+        // Warm-LRU prefetch must return immediately without spawning Fetcher.
+        store.prefetch_table_rows(name, &ids).unwrap();
+        assert!(
+            store.rows.is_none(),
+            "warm-LRU prefetch_table_rows must not spawn or queue to Fetcher"
+        );
+
+        // Single-row warm fast path must match bits and advance LRU recency.
+        let lookups_before = store.lookup.lookups();
+        let misses_before = store.lookup.misses();
+        let single_key = (name.to_owned(), ids[0], 1usize);
+        let stamp_before = store.recency[&single_key];
+        let single = store.lookup_rows(name, &[ids[0]]).unwrap();
+        assert_eq!(store.lookup.lookups(), lookups_before + 1);
+        assert_eq!(store.lookup.misses(), misses_before);
+        assert!(
+            store.recency[&single_key] > stamp_before,
+            "single-row warm fast path must touch LRU recency"
+        );
+        let width = store.descriptor(name).unwrap().width().unwrap();
+        let single_f32 = single.astype(DType::Float32).unwrap().to_float32().unwrap();
+        assert_eq!(&*single_f32, &cold_f32[..width]);
+
+        // Evict LRU and confirm cold-miss prefetch spawns Fetcher and returns exact bits.
+        store.evict_to(0).unwrap();
+        store.prefetch_table_rows(name, &ids).unwrap();
+        assert!(
+            store.rows.is_some(),
+            "cold-miss prefetch_table_rows must queue reads to Fetcher"
+        );
+        let refetched = store.lookup_rows(name, &ids).unwrap();
+        let refetched_f32 = refetched
+            .astype(DType::Float32)
+            .unwrap()
+            .to_float32()
+            .unwrap();
+        assert_eq!(&*refetched_f32, &*cold_f32);
     }
 }

@@ -69,9 +69,6 @@ pub struct State {
     pub budget: crate::engine::verification_budget::ScheduledVerificationBudget,
 }
 impl State {
-    pub(super) fn has_any_pending(&self) -> bool {
-        !self.pending.is_empty()
-    }
     pub fn release(&mut self, seq: u32) {
         self.owners.remove(&seq);
         self.pending.remove(&seq);
@@ -152,6 +149,10 @@ impl State {
     /// Whether the scheduler began speculation on `seq`'s owner.
     pub(super) fn speculative(&self, seq: u32) -> bool {
         self.owners.get(&seq).is_some_and(|owner| owner.speculative)
+    }
+    /// Whether any sequence currently holds an uncommitted verifier transaction.
+    pub(super) fn has_any_pending(&self) -> bool {
+        !self.pending.is_empty()
     }
     /// Whether `seq` currently holds an uncommitted verifier transaction.
     #[cfg(test)]
@@ -519,10 +520,11 @@ impl Inner {
                 "Qwen4 verifier transaction already open for sequence",
             ));
         }
-        if row.tokens.is_empty() || row.tokens.len() > 4 {
-            return Err(Error::from_reason(
-                "Qwen4 verifier width must be 1-4 tokens",
-            ));
+        if row.tokens.is_empty() || row.tokens.len() > super::decoder::DRAFT_VERIFY_ROWS {
+            return Err(Error::from_reason(format!(
+                "Qwen4 verifier width must be 1-{} tokens",
+                super::decoder::DRAFT_VERIFY_ROWS
+            )));
         }
         let history_len = if self.active_seq == Some(row.seq_id) {
             self.decoder.history.len()
@@ -543,6 +545,18 @@ impl Inner {
     }
 
     pub fn verify_mtp(&mut self, rows: &[ScheduledVerifyRow]) -> Result<MxArray> {
+        self.verify_mtp_inner(rows, false)
+    }
+
+    pub fn verify_mtp_greedy(&mut self, rows: &[ScheduledVerifyRow]) -> Result<MxArray> {
+        self.verify_mtp_inner(rows, true)
+    }
+
+    fn verify_mtp_inner(
+        &mut self,
+        rows: &[ScheduledVerifyRow],
+        greedy_argmax: bool,
+    ) -> Result<MxArray> {
         if !self.mtp.pending.is_empty() {
             return Err(Error::from_reason(
                 "Qwen4 verifier transaction already open",
@@ -554,10 +568,21 @@ impl Inner {
         // Fast path 1 (P0-3): 0-draft multi-lane wave (all rows len == 1) ->
         // dispatch through ONE batched `lanes_step_with_taps` pass instead of
         // N serial 48-layer `verify_chunk` sweeps!
+        // Gate on `scheduled_state_capacity` headroom because Fast Path 1
+        // clones each lane's pre-step `DecoderState` into `bases` while
+        // `lanes_step_with_taps` produces the new frontier (`+rows.len() *
+        // row_state_bytes`); when tight, fall straight through to Fast Path 2
+        // (`verify_lanes`), which uses zero-clone `VerifyLaneTicket`.
+        let fast_path_1_headroom = self.scheduled_state_capacity().is_none_or(|cap| {
+            let clone_bytes = (rows.len() as u64)
+                .saturating_mul(super::memory::row_state_bytes(&self.decoder.config));
+            cap.held.saturating_add(clone_bytes) <= cap.budget
+        });
         if rows.len() >= 2
             && rows.len() <= super::decoder::LANE_ROWS
             && rows.iter().all(|r| r.tokens.len() == 1)
             && self.decoder.weights.plan.direct
+            && fast_path_1_headroom
         {
             for row in rows {
                 self.validate_verify_row(row)?;
@@ -585,7 +610,12 @@ impl Inner {
                 }
                 return Err(error);
             }
-            let result = self.decoder.lanes_step_with_taps(&mut lanes, capture_taps);
+            let result = if greedy_argmax {
+                self.decoder
+                    .lanes_step_greedy_with_taps(&mut lanes, capture_taps)
+            } else {
+                self.decoder.lanes_step_with_taps(&mut lanes, capture_taps)
+            };
             match result {
                 Ok((logits, lane_taps)) => {
                     for (((lane, base), row), taps) in
@@ -629,8 +659,10 @@ impl Inner {
         // `VerifyLaneTicket` (zero `DecoderState` clones!).
         if !rows.is_empty()
             && rows.len() <= super::decoder::LANE_ROWS
-            && total_rows <= 16
-            && rows.iter().all(|r| (1..=4).contains(&r.tokens.len()))
+            && total_rows <= super::decoder::VERIFY_LANE_MAX_TOTAL_ROWS
+            && rows
+                .iter()
+                .all(|r| (1..=super::decoder::DRAFT_VERIFY_ROWS).contains(&r.tokens.len()))
             && (rows.len() == 1 || self.decoder.weights.plan.direct)
         {
             for row in rows {
@@ -664,7 +696,11 @@ impl Inner {
                 }
                 return Err(error);
             }
-            let result = self.decoder.verify_lanes(&mut vlanes, capture_taps);
+            let result = if greedy_argmax {
+                self.decoder.verify_lanes_greedy(&mut vlanes, capture_taps)
+            } else {
+                self.decoder.verify_lanes(&mut vlanes, capture_taps)
+            };
             match result {
                 Ok(logits) => {
                     for (lane, row) in vlanes.into_iter().zip(rows) {
@@ -722,7 +758,12 @@ impl Inner {
                 state,
                 ticket: None,
             }];
-            match self.decoder.verify_lanes(&mut vlanes, capture_taps) {
+            let res = if greedy_argmax {
+                self.decoder.verify_lanes_greedy(&mut vlanes, capture_taps)
+            } else {
+                self.decoder.verify_lanes(&mut vlanes, capture_taps)
+            };
+            match res {
                 Ok(batch_logits) => {
                     let lane = vlanes.remove(0);
                     let mut ticket = lane.ticket.ok_or_else(|| {
