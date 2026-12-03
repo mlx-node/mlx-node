@@ -93,6 +93,8 @@ mlx-node/
 
 ## Releasing
 
+The full steps, with the checks after each one, are in the `release` skill: `.claude/skills/release/SKILL.md`.
+
 1. Update the changelog entry of the version in `packages/dashboard/ui/src/lib/changelog.ts` and set its `date`
    (`YYYY-MM-DD`). Until it has a date the website does not list it.
 2. Bump the version in every versioned `package.json` and in `packages/core/index.cjs`. The release commit's message is
