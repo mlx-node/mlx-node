@@ -1683,6 +1683,8 @@ export interface AppUpdateState {
 }
 
 export type AppUpdateAction = 'restart' | 'check' | 'download' | 'seen';
+/** `restart-anyway`: a restart the user confirmed while answers run; a plain `restart` is refused then. */
+export type AppUpdateRequest = AppUpdateAction | 'restart-anyway';
 
 // Push events
 export type LiveEvent =

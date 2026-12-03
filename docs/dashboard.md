@@ -1067,12 +1067,16 @@ opens by itself.
 
 MAIN tells the user once per version when an update is ready (macOS `ready`, Linux notify-only `available`):
 `src/main/update-notice.ts` in the desktop package keeps the version told in `~/.mlx-node/desktop/update-notice.json`
-(`{"version":1,"announced":"X.Y.Z"}`, 0600). With a Portato window focused the window toasts it ("Portato X is ready",
-Restart; Linux "Portato X is out", Download); otherwise MAIN shows a system notification whose click shows the window.
+(`{"version":1,"announced":"X.Y.Z"}`, 0600), written only once the notice was delivered. With a Portato window focused
+the window toasts it ("Portato X is ready", Restart; Linux "Portato X is out", Download) and the file is written on its
+`seen`; otherwise MAIN shows a system notification whose click shows the window, and a notification that fails goes to
+the window instead.
 MAIN posts `{type:'mlx-app-update', state}` to the Control Panel on every updater change and after every fork; the
 runtime keeps it (`src/app-update.ts`), answers `GET /api/app/update`, and pushes it on the live channel as
-`{type:'app-update', state}`. `POST /api/app/update` `{action: restart|check|download|seen}` goes back to MAIN as
-`{type:'mlx-app-update', action}`, checked by the broker like `mlx-engine`; outside the app it answers 503.
+`{type:'app-update', state}`. `POST /api/app/update` `{action: restart|restart-anyway|check|download|seen}` goes back to
+MAIN as `{type:'mlx-app-update', action}` (`restart-anyway` as `restart`), checked by the broker like `mlx-engine`; outside
+the app it answers 503. A plain `restart` while a conversation is busy answers 409 `answers-running`, and the window asks
+before it sends `restart-anyway`.
 
 The sidebar shows a card above the status footer while a download runs, when an update is ready, or when a Linux
 version is out (`ui/src/shell/update-notice.tsx`, `ui/src/components/arc-x/update-card/`, adapted from the Arc Pro

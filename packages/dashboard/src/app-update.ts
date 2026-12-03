@@ -104,6 +104,22 @@ export function readAppUpdateAction(body: unknown): AppUpdateAction | null {
   return ACTIONS.find((a) => a === v.action) ?? null;
 }
 
+/**
+ * What the window may send: an action, or `restart-anyway`, a restart the user confirmed while answers run. A plain
+ * `restart` is refused while answers run, so no window path stops them without asking.
+ */
+export type AppUpdateRequest = AppUpdateAction | 'restart-anyway';
+
+const REQUESTS: readonly AppUpdateRequest[] = [...ACTIONS, 'restart-anyway'];
+
+/** `{action}` with exactly that key and a known request, else null. */
+export function readAppUpdateRequest(body: unknown): AppUpdateRequest | null {
+  if (typeof body !== 'object' || body === null || Array.isArray(body)) return null;
+  const v = body as Record<string, unknown>;
+  if (Object.keys(v).length !== 1) return null;
+  return REQUESTS.find((r) => r === v.action) ?? null;
+}
+
 /** The last state MAIN posted, and its listeners. */
 export class AppUpdateFeed {
   #state: AppUpdateState | null = null;

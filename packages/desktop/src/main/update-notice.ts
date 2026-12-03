@@ -139,16 +139,18 @@ export function createUpdateNotice(deps: UpdateNoticeDeps): UpdateNotice {
     const due = noticeVersion(deps.mode, status, version);
     if (due === null) announce = null;
     else if (loaded && due !== announced) {
+      // Saved only once delivered: the OS took the notification, or the window toasted it (`seen`).
       announced = due;
-      save(due);
       const form = noticeForm({ windowFocused: deps.windowFocused(), systemSupported: deps.systemSupported() });
       if (form === 'window') announce = due;
       else {
         const copy = deps.mode === 'install' ? NOTICE_COPY.install : NOTICE_COPY.notify;
         try {
           deps.notify({ title: copy.title(due), body: copy.body });
+          save(due);
         } catch (error) {
           deps.report(error);
+          announce = due;
         }
       }
     }
@@ -168,6 +170,7 @@ export function createUpdateNotice(deps: UpdateNoticeDeps): UpdateNotice {
     changed,
     seen(): void {
       if (announce === null) return;
+      save(announce);
       announce = null;
       deps.publish(state());
     },

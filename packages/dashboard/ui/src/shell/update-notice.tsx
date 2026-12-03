@@ -3,20 +3,30 @@ import { useEffect, useRef, useState, type ReactElement } from 'react';
 import { ConfirmPopover } from '../components/arc-x/confirm-popover/confirm-popover';
 import { UpdateCard, UpdateRail, type UpdateCardContent } from '../components/arc-x/update-card/update-card';
 import { Button } from '../components/arc/button/button';
-import { mutate } from '../lib/api';
+import { DashboardApiError, mutate } from '../lib/api';
 import { fill } from '../lib/chat-strings';
 import { errMessage } from '../lib/errors';
 import { useAppUpdate } from '../lib/live';
 import { toast } from '../lib/toast';
-import type { AppUpdateAction, AppUpdateState } from '../lib/types';
+import type { AppUpdateRequest, AppUpdateState } from '../lib/types';
 import { UPDATE } from '../lib/update-strings';
 import { chatActivity, chatHostSnapshot } from '../pages/chat/use-chat-host';
 
-/** Hand one action to MAIN; a failure is a toast, never a throw. */
-export async function postUpdateAction(action: AppUpdateAction): Promise<void> {
+/** The Control Panel's reason for a plain restart while answers run (`handlers/app.ts`). */
+const ANSWERS_RUNNING = 'answers-running';
+
+/** Hand one action to MAIN; a failure is a toast, never a throw. A restart refused while answers run asks first. */
+export async function postUpdateAction(action: AppUpdateRequest): Promise<void> {
   try {
     await mutate('POST', '/app/update', { action });
   } catch (err) {
+    if (err instanceof DashboardApiError && err.reason === ANSWERS_RUNNING) {
+      toast.warning(UPDATE.guard.title, {
+        description: UPDATE.guard.some,
+        action: { label: UPDATE.guard.confirm, onClick: () => void postUpdateAction('restart-anyway') },
+      });
+      return;
+    }
     if (action !== 'seen') toast.error(UPDATE.toast.failed, { description: errMessage(err) });
   }
 }
@@ -162,7 +172,7 @@ export function RestartAction({
         successLabel={UPDATE.guard.done}
         open={confirmOpen}
         onOpenChange={onConfirmOpenChange}
-        onConfirm={() => postUpdateAction('restart')}
+        onConfirm={() => postUpdateAction('restart-anyway')}
       />
     );
   }

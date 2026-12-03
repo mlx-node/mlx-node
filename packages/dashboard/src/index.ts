@@ -27,9 +27,11 @@ export { ROUTES, type Route, type RouteThread } from './api/routes.js';
 export {
   AppUpdateFeed,
   readAppUpdateAction,
+  readAppUpdateRequest,
   readAppUpdateState,
   type AppUpdateAction,
   type AppUpdateMode,
+  type AppUpdateRequest,
   type AppUpdateState,
   type AppUpdateStatus,
 } from './app-update.js';

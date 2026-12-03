@@ -3,13 +3,15 @@
  * update (`src/app-update.ts`).
  */
 
-import { readAppUpdateAction, type AppUpdateAction, type AppUpdateState } from '../../app-update.js';
+import { readAppUpdateRequest, type AppUpdateRequest, type AppUpdateState } from '../../app-update.js';
 import { noBody } from '../../chat/route-input.js';
 import type { WhatsNewStore } from '../../whats-new.js';
 import { requireBody, type ApiRequest, type MainApiContext } from '../context.js';
 import { ApiError } from '../errors.js';
 
 export const NO_APP_UPDATE_CONTROL = 'no-app-update-control';
+/** A plain restart while answers run: the window asks the user, then sends `restart-anyway`. */
+export const ANSWERS_RUNNING = 'answers-running';
 
 function store(ctx: MainApiContext): WhatsNewStore {
   if (ctx.whatsNew === undefined) throw ApiError.unavailable("What's new is not available.");
@@ -37,16 +39,24 @@ export function handleAppUpdate(
   return { state: ctx.appUpdate?.get() ?? null };
 }
 
-/** `POST /api/app/update` `{action}`: handed to MAIN at once; the new state arrives on the live channel. */
+/**
+ * `POST /api/app/update` `{action}`: handed to MAIN at once; the new state arrives on the live channel. A plain
+ * `restart` while answers run is refused (409 `answers-running`); `restart-anyway` is the confirmed one.
+ */
 export function handleAppUpdateAction(
-  ctx: Pick<MainApiContext, 'appUpdateControl'>,
+  ctx: Pick<MainApiContext, 'appUpdateControl' | 'chat'>,
   req: ApiRequest,
-): { requested: AppUpdateAction } {
-  const action = readAppUpdateAction(requireBody(req));
-  if (action === null) throw ApiError.badRequest('Expected {"action": "restart" | "check" | "download" | "seen"}.');
+): { requested: AppUpdateRequest } {
+  const action = readAppUpdateRequest(requireBody(req));
+  if (action === null) {
+    throw ApiError.badRequest('Expected {"action": "restart" | "restart-anyway" | "check" | "download" | "seen"}.');
+  }
   if (ctx.appUpdateControl === undefined) {
     throw new ApiError('E_UNAVAILABLE', 'Only the Portato app can update itself.', NO_APP_UPDATE_CONTROL);
   }
-  ctx.appUpdateControl(action);
+  if (action === 'restart' && (ctx.chat?.busyConversations().length ?? 0) > 0) {
+    throw ApiError.conflict('Answers are still running. Restarting stops them.', ANSWERS_RUNNING);
+  }
+  ctx.appUpdateControl(action === 'restart-anyway' ? 'restart' : action);
   return { requested: action };
 }

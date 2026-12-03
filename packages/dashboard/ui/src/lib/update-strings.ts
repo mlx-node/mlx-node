@@ -37,6 +37,7 @@ export const UPDATE = {
     title: 'Restart to update?',
     one: '1 answer is still running. Restarting stops it.',
     many: '{n} answers are still running. Restarting stops them.',
+    some: 'Answers are still running. Restarting stops them.',
     confirm: 'Restart anyway',
     cancel: 'Cancel',
     working: 'Restarting…',

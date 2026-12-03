@@ -109,9 +109,11 @@ describe('the notice', () => {
     expect(last()).toMatchObject({ status: 'ready', version: '0.0.29', announce: '0.0.29', mode: 'install' });
     expect(fake.notices).toEqual([]);
     await flush();
-    expect(fake.saved).toEqual(['0.0.29']);
+    expect(fake.saved).toEqual([]);
 
     notice.seen();
+    await flush();
+    expect(fake.saved).toEqual(['0.0.29']);
     expect(last()?.announce).toBe(null);
     set('ready', '0.0.29');
     expect([last()?.announce, fake.saved, fake.notices]).toEqual([null, ['0.0.29'], []]);
@@ -202,12 +204,24 @@ describe('the notice', () => {
     }
   });
 
-  it('reports a failed write and a failed notification without breaking the state', async () => {
+  it('reports a failed write without breaking the state', async () => {
     const errors: unknown[] = [];
-    const { fake, notice, set, last } = harness('install', {
+    const { notice, set, last } = harness('install', {
       save: async () => {
         throw new Error('disk full');
       },
+      report: (error) => errors.push(error),
+    });
+    await notice.start();
+    set('ready', '0.0.29');
+    await flush();
+    expect(errors.map((e) => (e as Error).message)).toEqual(['disk full']);
+    expect(last()?.status).toBe('ready');
+  });
+
+  it('hands a failed notification to the window and saves nothing until the window saw it', async () => {
+    const errors: unknown[] = [];
+    const { fake, notice, set, last } = harness('install', {
       notify: () => {
         throw new Error('no notification server');
       },
@@ -216,9 +230,31 @@ describe('the notice', () => {
     await notice.start();
     set('ready', '0.0.29');
     await flush();
-    expect(errors.map((e) => (e as Error).message).sort()).toEqual(['disk full', 'no notification server']);
-    expect(last()?.status).toBe('ready');
-    expect(fake.saved).toEqual([]);
+    expect(errors.map((e) => (e as Error).message)).toEqual(['no notification server']);
+    expect([last()?.announce, fake.saved]).toEqual(['0.0.29', []]);
+    notice.seen();
+    await flush();
+    expect(fake.saved).toEqual(['0.0.29']);
+  });
+
+  it('announces again after a relaunch when the first notice was never delivered', async () => {
+    const first = harness('install', {
+      notify: () => {
+        throw new Error('no notification server');
+      },
+      report: () => {},
+    });
+    await first.notice.start();
+    first.set('ready', '0.0.29');
+    await flush();
+    expect(first.fake.saved).toEqual([]);
+
+    const second = harness('install', { load: async () => first.fake.saved.at(-1) ?? null });
+    await second.notice.start();
+    second.set('ready', '0.0.29');
+    expect(second.fake.notices).toEqual([
+      { title: 'Portato 0.0.29 is ready', body: 'Restart Portato to finish updating.' },
+    ]);
   });
 });
 

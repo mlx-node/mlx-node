@@ -12,7 +12,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vite-plus/test';
 import type { ApiContext } from '../src/api/context.js';
 import { dispatch, routeThreadFor } from '../src/api/dispatch.js';
 import type { ApiResponse } from '../src/api/errors.js';
-import { NO_APP_UPDATE_CONTROL } from '../src/api/handlers/app.js';
+import { ANSWERS_RUNNING, NO_APP_UPDATE_CONTROL } from '../src/api/handlers/app.js';
 import {
   AppUpdateFeed,
   readAppUpdateAction,
@@ -98,6 +98,26 @@ describe('app update routes — handlers', () => {
       expect(await call(ctx, 'POST', { action })).toEqual({ ok: true, status: 200, body: { requested: action } });
     }
     expect(asked).toEqual(['restart', 'check', 'download', 'seen']);
+  });
+
+  it('POST refuses a plain restart while answers run, and hands a confirmed one to MAIN as restart', async () => {
+    const asked: AppUpdateAction[] = [];
+    let busy = ['conv-1'];
+    const ctx = {
+      appUpdateControl: (action: AppUpdateAction) => void asked.push(action),
+      chat: { busyConversations: () => busy },
+    } as unknown as Partial<ApiContext>;
+    expect(await call(ctx, 'POST', { action: 'restart' })).toMatchObject({
+      ok: false,
+      code: 'E_CONFLICT',
+      status: 409,
+      reason: ANSWERS_RUNNING,
+    });
+    expect(asked).toEqual([]);
+    expect(await call(ctx, 'POST', { action: 'restart-anyway' })).toMatchObject({ ok: true, status: 200 });
+    busy = [];
+    expect(await call(ctx, 'POST', { action: 'restart' })).toMatchObject({ ok: true, status: 200 });
+    expect(asked).toEqual(['restart', 'restart']);
   });
 
   it('POST refuses another body, and one the transport could not parse, without asking', async () => {
