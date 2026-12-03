@@ -202,7 +202,7 @@ function otherText(raw: string, max: number, scrub: Scrub): string {
   text = redactText(text, scrub.needles);
   // The home first: a folder name in it can look like a token.
   for (const home of scrub.homes) text = replaceAll(text, home, '~');
-  return freeText(cutSecrets(oneLine(text)), max, scrub);
+  return freeText(cutSecrets(cutPaths(oneLine(text))), max, scrub);
 }
 
 function oneLine(text: string): string {
@@ -617,6 +617,12 @@ function loadedSection(live: RuntimeLive | null, scrub: Scrub): Section {
   return { title: 'Loaded models', lines: lines.length === 0 ? ['None loaded.'] : lines };
 }
 
+/**
+ * The model the Chat page picks for a new conversation (or the app default), not the one of the conversation that
+ * failed: an open conversation keeps its own model, and the report cannot know which one the user means.
+ */
+const MODEL_TITLE = 'Model for new conversations';
+
 function selectedName(
   query: string | null,
   chat: DebugChatState | null,
@@ -629,14 +635,24 @@ function selectedName(
   return null;
 }
 
+/** Where the weights are, never the folder names: a path can name a volume, a customer or a project. */
+function folderPlace(path: string, modelsDir: string): string {
+  const root = modelsDir.endsWith('/') || modelsDir.endsWith('\\') ? modelsDir : `${modelsDir}/`;
+  const altRoot = root.endsWith('/') ? `${root.slice(0, -1)}\\` : root;
+  return path.startsWith(root) || path.startsWith(altRoot)
+    ? 'in the models folder'
+    : 'outside the models folder (located or linked)';
+}
+
 function selectedSection(
   name: string | null,
   chat: DebugChatState | null,
   endpoint: InferenceEndpoint | null,
   live: RuntimeLive | null,
+  modelsDir: string,
   scrub: Scrub,
 ): Section {
-  if (name === null) return { title: 'Selected model', lines: [chat === null ? NOT_AVAILABLE : 'None.'] };
+  if (name === null) return { title: MODEL_TITLE, lines: [chat === null ? NOT_AVAILABLE : 'None.'] };
   const lines = [`- Name: ${freeText(name, NAME_CHARS, scrub)}`];
   const disk = endpoint?.models.find((m) => m.name === name) ?? null;
   const listed = chat?.models.find((m) => m.id === name) ?? null;
@@ -648,14 +664,14 @@ function selectedSection(
   if (family !== null && family !== undefined) lines.push(`- Family: ${freeText(family, 60, scrub)}`);
   const size = listed?.sizeBytes ?? null;
   lines.push(`- Size: ${size === null ? 'unknown' : gib(size)}`);
-  lines.push(`- Folder: ${disk === null ? 'unknown' : freeText(disk.path, FREE_TEXT_CHARS, scrub)}`);
+  lines.push(`- Folder: ${disk === null ? 'unknown' : folderPlace(disk.path, modelsDir)}`);
   let ctx: number | null = null;
   for (const p of live?.processes ?? []) {
     for (const m of p.models) if (m.name === name && p.status === 'running') ctx = m.ctxWindow;
   }
   ctx ??= listed?.contextTokens ?? null;
   lines.push(`- Context window: ${ctx === null ? 'unknown' : `${ctx} tokens`}`);
-  return { title: 'Selected model', lines };
+  return { title: MODEL_TITLE, lines };
 }
 
 const TRACE_ERROR_KINDS = ['finish_error', 'exception'];
@@ -1011,7 +1027,7 @@ export async function buildDebugReport(
     computer,
     engineSection(live, scrub),
     loadedSection(live, scrub),
-    selectedSection(selectedName(model, chat, endpoint), chat, endpoint, live, scrub),
+    selectedSection(selectedName(model, chat, endpoint), chat, endpoint, live, sources.modelsDir, scrub),
     traces,
     {
       title: 'Engine log',

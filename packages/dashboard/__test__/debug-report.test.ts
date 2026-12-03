@@ -4,7 +4,7 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -251,7 +251,7 @@ describe('debug report route', () => {
         '## Computer',
         '## Engine',
         '## Loaded models',
-        '## Selected model',
+        '## Model for new conversations',
         '## Recent engine errors',
         '## Engine log',
         '## Agent log (Work)',
@@ -266,12 +266,12 @@ describe('debug report route', () => {
       expect(text).toContain('- Chip: Apple M5 Max');
       expect(text).toContain('- Memory: 128.0 GiB');
       expect(text).toContain('- Supervisor: restarting, start 4, 2 restarts in a row, 1 short-lived failures');
-      expect(text).toContain('- Last native error: metal failed for <user> at ~/models');
+      expect(text).toContain('- Last native error: metal failed for <user> at <path>');
       expect(text).toContain('- Last start failure: start failed: token [redacted] on <host>');
       expect(text).toContain(`- Name: ${MODEL}`);
       expect(text).toContain('- Format: mlx');
       expect(text).toContain('- Variant: 4bit');
-      expect(text).toContain(`- Folder: ~/models/${MODEL}`);
+      expect(text).toContain('- Folder: in the models folder');
       expect(text).toContain(
         `model ${MODEL}, kind exception, phase prefill, endpoint messages, dispatch start, reason error, 1235 ms, prompt 9000 tokens, window 262144 tokens`,
       );
@@ -307,12 +307,27 @@ describe('debug report route', () => {
     });
     const text = await report(runtime, '?model=made-up-model');
     expect(text).not.toContain('made-up-model');
-    expect(text).toContain('## Selected model\n\nNone.');
+    expect(text).toContain('## Model for new conversations\n\nNone.');
     expect(text).toContain('## Recent engine errors\n\nNot available.');
     expect(text).toContain('## Agent log (Work)\n\nNot available.');
     expect(text).toContain('## MCP servers (Work)\n\nNone in the agent config.');
     expect(text).toContain('## Loaded models\n\nNone loaded.');
     expect(text).toContain('- not installed');
+  });
+
+  it('names no folder outside the home: a located model and a start failure keep their paths out', async () => {
+    const now = Date.now();
+    const { endpoint, secrets } = seedHome(now);
+    const outside = '/Volumes/Client Acme Models/Qwen weights';
+    endpoint.models[0]!.path = outside;
+    const sup = fixturePaths(home).supervisorPath;
+    const state = JSON.parse(readFileSync(sup, 'utf8')) as Record<string, unknown>;
+    write(sup, JSON.stringify({ ...state, failureReason: `model folder ${outside}/config.json is gone` }));
+    const text = await report(start(endpoint, secrets), `?model=${encodeURIComponent(MODEL)}`);
+    expect(text).not.toContain('Acme');
+    expect(text).not.toContain('Volumes');
+    expect(text).toContain('- Folder: outside the models folder (located or linked)');
+    expect(text).toContain('- Last start failure: model folder <path> is gone');
   });
 
   it('takes no body', async () => {
