@@ -104,10 +104,11 @@ The release commit also runs the Windows ARM64 CUDA build, which PRs skip. It ca
     printf '%s ' $p; curl -s -o /dev/null -w '%{http_code}\n' "https://registry.npmjs.org/@mlx-node/$p/-/$p-$NEW.tgz"
   done
   ```
-- a throwaway install loads the native addon:
+- a throwaway install loads the native addon. The parentheses run it in a subshell, so the shell stays in the
+  release worktree for step 6:
   ```bash
-  D=$(mktemp -d) && cd "$D" && npm init -y >/dev/null && npm install "@mlx-node/lm@$NEW" \
-    && node -e "require('@mlx-node/core'); console.log('core ok')"
+  (D=$(mktemp -d) && cd "$D" && npm init -y >/dev/null && npm install "@mlx-node/lm@$NEW" \
+    && node -e "require('@mlx-node/core'); console.log('core ok')")
   ```
 
 **Desktop Release is done when:**
