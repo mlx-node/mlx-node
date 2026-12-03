@@ -724,7 +724,6 @@ export class ChatService {
     return [...out];
   }
 
-  /** Whether a running agent process holds conversation `id`, and whether a turn of it runs now. Synchronous. */
   /** {@link busyConversations} less the turns already stopping for another cause (a Stop, a cap): a close keeps it. */
   closingConversations(): string[] {
     const out = new Set<string>();
