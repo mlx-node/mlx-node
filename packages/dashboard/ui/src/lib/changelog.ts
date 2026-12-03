@@ -75,10 +75,49 @@ export const CHANGELOG: readonly ChangelogEntry[] = [
       {
         type: 'new',
         text: 'This window: after an update, Portato shows what changed. Open it again from the command palette or Settings.',
+        pr: 471,
       },
       {
         type: 'new',
         text: 'Portato tells you when an update is ready, in the sidebar and with a notification. Restart from there or from Settings.',
+        pr: 475,
+      },
+      {
+        type: 'new',
+        text: 'Type /export-for-debug in a conversation, or use Export for debug… on the Sessions page, to save it as a zip for a bug report. Portato takes out keys and private data first, and you review the rest before you share it.',
+        pr: 478,
+      },
+      {
+        type: 'new',
+        text: 'Ask Portato how to set it up or how to report a problem. Its built-in help answers in Chat and Work.',
+        pr: 477,
+      },
+      {
+        type: 'improved',
+        text: 'The model knows it runs in Portato, which model it is, and where its weights are on your Mac.',
+        pr: 477,
+      },
+      {
+        type: 'improved',
+        text: 'After you switch models in a conversation, the new model is told which model it is now.',
+        pr: 479,
+      },
+      { type: 'improved', text: 'Work shows commands and diffs in color.', pr: 477 },
+      {
+        type: 'new',
+        text: 'The Engine and Overview pages warn you when memory is tight or the cache cannot save.',
+        pr: 470,
+      },
+      {
+        type: 'fixed',
+        text: 'When your Mac is short on memory, Inkling-2 still saves and restores a conversation instead of reading it all again.',
+        pr: 470,
+      },
+      { type: 'fixed', text: 'Chat opens at the latest message when you come back to it from another page.', pr: 476 },
+      {
+        type: 'fixed',
+        text: 'A message no longer fails after you pick a new model for a conversation that was closed.',
+        pr: 479,
       },
     ],
   },
