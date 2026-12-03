@@ -10,6 +10,7 @@
 import {
   disjoint,
   extraSpans,
+  isCredentialSpan,
   needleSpans,
   ruleSpans,
   type AgentKind,
@@ -251,7 +252,7 @@ export function redactPieces(
   });
   const spans = [
     ...ruleSpans(text, ctx.names, { shapes }).filter(
-      (span) => !((span.kind === 'token' || span.kind === 'secret_field') && ctx.known.has(span.value)),
+      (span) => !(span.kind === 'token' && !isCredentialSpan(span) && ctx.known.has(span.value)),
     ),
     ...extraSpans(text, ctx.extras),
   ];

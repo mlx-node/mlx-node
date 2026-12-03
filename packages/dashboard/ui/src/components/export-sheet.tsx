@@ -418,9 +418,10 @@ export function ExportSheet({ sessionId, open, onOpenChange }: ExportSheetProps)
           ? fill(EXPORT.layers.checkingPart, { n: check.done + 1, count: check.parts, model: check.model })
           : fill(EXPORT.layers.checking, { model: check.model })
         : check.at === 'done'
-          ? `${check.found === 0 ? EXPORT.layers.checkNone : fillCount(EXPORT.layers.checkFound, check.found)}${
-              check.share < 1 ? ` ${fillCount(EXPORT.layers.checkShare, Math.floor(check.share * 100))}` : ''
-            }`
+          ? `${check.found === 0 ? EXPORT.layers.checkNone : fillCount(EXPORT.layers.checkFound, check.found)} ${fillCount(
+              EXPORT.layers.checkShare,
+              Math.floor(check.share * 100),
+            )}`
           : check.at === 'failed'
             ? check.why
             : (checkOff ??

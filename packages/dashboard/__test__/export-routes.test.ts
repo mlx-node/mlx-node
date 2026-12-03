@@ -18,7 +18,8 @@ import { routeThreadFor } from '../src/api/dispatch.js';
 import { handleReveal, readExportSaveBody, readRevealBody } from '../src/api/handlers/export.js';
 import type { InferenceEndpoint } from '../src/chat/agent/endpoint.js';
 import { MemorySecretStore, type SecretStore } from '../src/chat/providers/secrets.js';
-import { exportName } from '../src/export/export.js';
+import { exportName, saveFile } from '../src/export/export.js';
+import { EXPORT_GROUPS } from '../src/export/types.js';
 import type { ExportSaveResponse, ExportScanResponse } from '../src/export/types.js';
 import { writeZip, ZipTooLargeError } from '../src/export/zip.js';
 import { createDashboardRuntime, type DashboardRuntime } from '../src/runtime.js';
@@ -471,6 +472,9 @@ describe('export routes', () => {
     if (!result.ok) throw new Error(result.code);
     expect(result.body.canReveal).toBe(true);
     const files = zipOf(result.body.path);
+    const readme = files.get('README.md')!.toString('utf8');
+    expect(readme).toContain('qwen3.5-4b read 60% of the readable transcripts.');
+    expect(readme).toContain('It did not read the raw records, the agent files or the command output.');
     const updates = files.get('conversation/updates.jsonl')!.toString('utf8');
     expect(updates).toContain(EMAIL);
     expect(updates).not.toContain('LEAKCANARY');
@@ -674,6 +678,189 @@ describe('export routes', () => {
     });
   });
 
+  it('leaves out what Rewind took out: the prompt, its tool call and log, its events, rewind points and subagent', async () => {
+    const rt = start(false);
+    const agentHome = join(home, '.mlx-agent');
+    const cwd = join(home, 'work', 'proj');
+    const dir = sessionDir(agentHome, cwd, WORK_ID);
+    const gone = 'Zephyrine';
+    const call = 'toolu_0f0e0d0c0b0a09080706050403020100';
+    const rewoundChild = '01b30000-0000-7000-8000-0000000000aa';
+    const iso = (at: number): string => new Date(at).toISOString();
+    const xai = (at: number, update: Record<string, unknown>): string =>
+      JSON.stringify({
+        method: '_x.ai/session/update',
+        params: { sessionId: WORK_ID, update, _meta: { agentTimestampMs: at } },
+      });
+    const updates = readFileSync(join(dir, 'updates.jsonl'), 'utf8');
+    write(
+      join(dir, 'updates.jsonl'),
+      updates +
+        [
+          line(WORK_ID, T0 + 100_000, {
+            ...chunk('user_message_chunk', `the ${gone} plan`),
+            _meta: { promptIndex: 2 },
+          }),
+          line(WORK_ID, T0 + 110_000, {
+            sessionUpdate: 'tool_call',
+            toolCallId: call,
+            title: 'bash',
+            status: 'completed',
+            rawInput: { command: `cat ${gone}.txt` },
+          }),
+          line(WORK_ID, T0 + 112_000, chunk('agent_message_chunk', `Started ${rewoundChild} for it.`)),
+          xai(T0 + 120_000, { sessionUpdate: 'rewind_marker', target_prompt_index: 2, created_at: iso(T0 + 120_000) }),
+          line(WORK_ID, T0 + 200_000, {
+            ...chunk('user_message_chunk', 'after the rewind'),
+            _meta: { promptIndex: 2 },
+          }),
+        ].join('\n') +
+        '\n',
+    );
+    write(join(dir, 'terminal', `${call}.log`), `$ cat ${gone}.txt\n`);
+    write(
+      join(dir, 'events.jsonl'),
+      [
+        { ts: iso(T0 + 5_000), type: 'turn_started' },
+        { ts: iso(T0 + 111_000), type: 'tool_completed', error: `no ${gone}` },
+        { ts: iso(T0 + 210_000), type: 'turn_ended' },
+      ]
+        .map((e) => JSON.stringify(e))
+        .join('\n') + '\n',
+    );
+    write(
+      join(dir, 'rewind_points.jsonl'),
+      [
+        { prompt_index: 1, created_at: iso(T0 + 30_000), file_snapshots: {} },
+        { prompt_index: 2, created_at: iso(T0 + 101_000), file_snapshots: { [`${gone}.txt`]: {} } },
+      ]
+        .map((e) => JSON.stringify(e))
+        .join('\n') + '\n',
+    );
+    const childCwd = join(agentHome, 'worktrees', 'proj', `subagent-${rewoundChild}`);
+    const child = sessionDir(agentHome, childCwd, rewoundChild);
+    write(
+      join(child, 'summary.json'),
+      summary(rewoundChild, childCwd, { session_kind: 'subagent', parent_session_id: WORK_ID }),
+    );
+    write(
+      join(child, 'updates.jsonl'),
+      `${line(rewoundChild, T0 + 113_000, chunk('agent_message_chunk', `${gone} notes`))}\n`,
+    );
+    write(
+      join(dir, 'subagents', rewoundChild, 'meta.json'),
+      JSON.stringify({
+        parent_session_id: WORK_ID,
+        child_session_id: rewoundChild,
+        subagent_type: 'explore',
+        status: 'completed',
+        started_at: iso(T0 + 113_000),
+      }),
+    );
+    const body = await scan(rt);
+    expect(body.subagents).toBe(1);
+    expect(JSON.stringify(body.findings)).not.toContain(gone);
+    const result = await save(rt, {
+      snapshot: body.snapshot,
+      contents: EXPORT_GROUPS.filter((g) => g !== 'pictures'),
+      keep: body.findings.map((f) => f.id),
+      extra: [],
+      check: null,
+    });
+    if (!result.ok) throw new Error(result.code);
+    const files = zipOf(result.body.path);
+    for (const [name, data] of files) {
+      expect(data.toString('utf8'), name).not.toContain(gone);
+      expect(name).not.toContain(rewoundChild);
+      expect(name).not.toContain(call);
+    }
+    expect(files.get('conversation/updates.jsonl')!.toString('utf8')).toContain('after the rewind');
+    const events = files.get('agent/events.jsonl')!.toString('utf8');
+    expect(events).toContain('turn_started');
+    expect(events).toContain('turn_ended');
+    expect(files.get('agent/rewind_points.jsonl')!.toString('utf8')).toContain('"prompt_index":1');
+    expect(files.has(`subagents/${CHILD_ID}/conversation/updates.jsonl`)).toBe(true);
+  });
+
+  it('trusts only the ids of the session: a credential under an id key of a tool output is found, call ids are not', async () => {
+    const rt = start(false);
+    const dir = sessionDir(join(home, '.mlx-agent'), join(home, 'work', 'proj'), WORK_ID);
+    const call = 'toolu_7d1f0c3b9a2e4f6081726354a5b6c7d8';
+    // Not token-prefixed, so only the id rules decide.
+    const leaked = 'Qx7rT2mZ9kL4vB8nW1cY6pD3sF5hJ0gA';
+    const prefixed = 'sk-proj-R3alLook1ngT0kenBBBB2222cccc';
+    const updates = readFileSync(join(dir, 'updates.jsonl'), 'utf8');
+    write(
+      join(dir, 'updates.jsonl'),
+      updates +
+        line(WORK_ID, T0 + 40_000, {
+          sessionUpdate: 'tool_call',
+          toolCallId: call,
+          title: 'curl',
+          status: 'completed',
+          rawOutput: { request_id: leaked, id: prefixed, items: [{ id: leaked }] },
+        }) +
+        '\n',
+    );
+    write(join(dir, 'terminal', `${call}.log`), `$ curl api\n{"request_id": "${leaked}"}\nlog of ${call}\n`);
+    write(
+      join(dir, 'chat_history.jsonl'),
+      [
+        { role: 'assistant', tool_calls: [{ id: call, type: 'function' }] },
+        { role: 'tool', tool_call_id: call, content: `{"id": "${leaked}"}` },
+      ]
+        .map((e) => JSON.stringify(e))
+        .join('\n') + '\n',
+    );
+    write(
+      join(dir, 'events.jsonl'),
+      `${JSON.stringify({ type: 'tool_completed', tool_call_id: call, request_id: leaked })}\n`,
+    );
+    const body = await scan(rt);
+    const tokens = body.findings.filter((f) => f.kind === 'token');
+    // One row for each value, placed where it is first seen; the call id is in none of them.
+    expect(tokens.filter((f) => f.count > 1 && f.preview.length > 0).length).toBeGreaterThanOrEqual(2);
+    const result = await save(rt, {
+      snapshot: body.snapshot,
+      contents: ['conversation', 'agent', 'terminal'],
+      keep: [],
+      extra: [],
+      check: null,
+    });
+    if (!result.ok) throw new Error(result.code);
+    const files = zipOf(result.body.path);
+    const all = [...files.values()].map((d) => d.toString('utf8')).join('\n');
+    expect(all).not.toContain(leaked);
+    expect(all).not.toContain(prefixed);
+    expect(all).toContain(call);
+    expect(files.has(`terminal/${call}.log`)).toBe(true);
+  });
+
+  it('never exempts a session id seen where a credential sits', async () => {
+    const rt = start(false);
+    const dir = sessionDir(join(home, '.mlx-agent'), join(home, 'work', 'proj'), WORK_ID);
+    const call = 'toolu_a1b2c3d4e5f60718293a4b5c6d7e8f90';
+    const updates = readFileSync(join(dir, 'updates.jsonl'), 'utf8');
+    write(
+      join(dir, 'updates.jsonl'),
+      updates +
+        line(WORK_ID, T0 + 40_000, { sessionUpdate: 'tool_call', toolCallId: call, title: 'x', status: 'completed' }) +
+        '\n',
+    );
+    write(join(dir, 'terminal', 'cmd-1.log'), `curl -H "Authorization: Bearer ${call}" api\n`);
+    const body = await scan(rt);
+    const result = await save(rt, {
+      snapshot: body.snapshot,
+      contents: ['conversation', 'terminal'],
+      keep: [],
+      extra: [],
+      check: null,
+    });
+    if (!result.ok) throw new Error(result.code);
+    const all = [...zipOf(result.body.path).values()].map((d) => d.toString('utf8')).join('\n');
+    expect(all).not.toContain(call);
+  });
+
   it('validates bodies strictly and answers 404, 409 and 400 in their places', async () => {
     const rt = start(false);
     const body = await scan(rt);
@@ -767,5 +954,32 @@ describe('export zip writer', () => {
 
   it('refuses past the cap', () => {
     expect(() => writeZip([{ name: 'big', data: randomBytes(4096) }], T0, 1024)).toThrow(ZipTooLargeError);
+  });
+});
+
+describe('saving the zip file', () => {
+  const nameOf = (n: number): string => exportName(WORK_ID, T0, n);
+
+  it('a write that fails half way leaves no zip and no temp file', () => {
+    const dir = join(base, 'save');
+    const data = Buffer.alloc(64 * 1024, 7);
+    expect(() =>
+      saveFile(dir, data, nameOf, (path, bytes) => {
+        writeFileSync(path, bytes.subarray(0, bytes.length / 2), { flag: 'wx' });
+        throw Object.assign(new Error('disk full'), { code: 'ENOSPC' });
+      }),
+    ).toThrow('disk full');
+    expect(readdirSync(dir)).toEqual([]);
+  });
+
+  it('never replaces a file of the same name, and leaves only the zip', () => {
+    const dir = join(base, 'save');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, nameOf(1)), 'older export');
+    const saved = saveFile(dir, Buffer.from('new zip'), nameOf);
+    expect(saved.name).toBe(nameOf(2));
+    expect(readFileSync(join(dir, nameOf(1)), 'utf8')).toBe('older export');
+    expect(readFileSync(saved.path, 'utf8')).toBe('new zip');
+    expect(readdirSync(dir).sort()).toEqual([nameOf(1), nameOf(2)].sort());
   });
 });

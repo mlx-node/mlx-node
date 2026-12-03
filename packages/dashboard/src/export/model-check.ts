@@ -37,8 +37,14 @@ export interface CheckEngine {
 
 export interface ModelCheckDeps {
   engine: () => Promise<CheckEngine | null>;
-  /** The scan's redacted text and the session's model; `expired` when the worker no longer holds the scan. */
-  text: (sessionId: string, snapshot: string) => Promise<{ text: string; model: string | null } | 'expired'>;
+  /**
+   * The scan's redacted transcripts (cut at a cap), their whole length before the cut, and the session's model;
+   * `expired` when the worker no longer holds the scan.
+   */
+  text: (
+    sessionId: string,
+    snapshot: string,
+  ) => Promise<{ text: string; total: number; model: string | null } | 'expired'>;
   send: (
     target: { url: string; token: string },
     payload: string,
@@ -114,7 +120,7 @@ export class ModelChecks {
       stop: new AbortController(),
     };
     this.jobs.set(job.id, job);
-    void this.run(job, engine, model, source.text);
+    void this.run(job, engine, model, source.text, source.total);
     return { check: job.id };
   }
 
@@ -152,8 +158,11 @@ export class ModelChecks {
     }
   }
 
-  private async run(job: Job, engine: CheckEngine, model: string, text: string): Promise<void> {
-    const { parts, checked } = checkParts(text, partChars(engine.windows.get(model) ?? null), CHECK_PARTS_MAX);
+  private async run(job: Job, engine: CheckEngine, model: string, text: string, total: number): Promise<void> {
+    const cut = checkParts(text, partChars(engine.windows.get(model) ?? null), CHECK_PARTS_MAX);
+    const parts = cut.parts;
+    // The share of all the transcripts, not of the capped text.
+    const checked = total <= 0 ? 1 : Math.min(1, (cut.checked * text.length) / total);
     const rows: ExportCheckRow[] = [];
     const seen = new Set<string>();
     for (const [index, part] of parts.entries()) {

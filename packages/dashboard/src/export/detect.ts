@@ -30,6 +30,13 @@ export interface Span {
   end: number;
   kind: FindingKind;
   value: string;
+  /** A token after an auth scheme (`Bearer x`) or with a known key prefix (`ghp_`, `sk-`). */
+  credential?: boolean;
+}
+
+/** Where a credential sits: a secret field, a login in a link, an auth header, a known key prefix. */
+export function isCredentialSpan(span: Span): boolean {
+  return span.kind === 'secret_field' || span.kind === 'url_credentials' || span.credential === true;
 }
 
 /** What the rules look for besides the shapes: the home folder (each spelling), the user and host names. */
@@ -247,7 +254,7 @@ export function ruleSpans(text: string, names: RuleNames, options: RuleOptions):
         continue;
       }
       if (options.shapes && !plainFieldValue(core)) {
-        spans.push({ start: base, end: base + core.length, kind: next, value: core });
+        spans.push({ start: base, end: base + core.length, kind: next, value: core, credential: true });
       }
       next = null;
       continue;
@@ -313,8 +320,15 @@ function wordRules(
     while (r < core.length && isRunChar(core.charCodeAt(r))) r++;
     if (r > from) {
       const run = core.slice(from, r);
-      if (prefixedToken(run) || looksLikeToken(run)) {
-        spans.push({ start: base + from, end: base + r, kind: 'token', value: run });
+      const prefixed = prefixedToken(run);
+      if (prefixed || looksLikeToken(run)) {
+        spans.push({
+          start: base + from,
+          end: base + r,
+          kind: 'token',
+          value: run,
+          ...(prefixed ? { credential: true } : {}),
+        });
       }
     }
   }

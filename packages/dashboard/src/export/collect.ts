@@ -12,6 +12,7 @@ import { subagentDescendants } from '../agent-sessions/reader.js';
 import type { TranscriptEntry, TurnMetric } from '../agent-sessions/types.js';
 import type { DashboardDb } from '../db/open.js';
 import type { FileFormat, SnapFile } from './process.js';
+import { dropRewoundLines, inSpans, rewindCut, rewindTime, type RewindCut } from './rewind.js';
 import type { ExportGroup } from './types.js';
 
 /** One whole file read is cut here; a session's `updates.jsonl` is about 3 MB as a rule. */
@@ -179,13 +180,34 @@ export interface SessionSource {
   detail: () => { title: string; transcript: TranscriptEntry[]; turns: TurnMetric[] } | null;
 }
 
-/** The files of one session: the parent at the zip root, a child under `subagents/<id>/`. */
-function sessionFiles(source: SessionSource, prefix: string, child: boolean, label: string): SnapFile[] {
+/** Time fields of the append-only files a rewind leaves in place. */
+const REWIND_TIME_FIELDS: Readonly<Record<string, string>> = {
+  'events.jsonl': 'ts',
+  'rewind_points.jsonl': 'created_at',
+};
+
+/**
+ * The files of one session, without what Rewind took out: the parent at the zip root, a child under
+ * `subagents/<id>/`.
+ */
+function sessionFiles(
+  source: SessionSource,
+  prefix: string,
+  child: boolean,
+  label: string,
+): { files: SnapFile[]; cut: RewindCut | null } {
   const files: SnapFile[] = [];
   const groups = (group: ExportGroup): ExportGroup[] => (child ? ['subagents', group] : [group]);
+  const updates = readRegular(join(source.ref.dir, 'updates.jsonl'), FILE_MAX_BYTES);
+  const cut = updates === null ? null : rewindCut(updates);
   for (const spec of SESSION_FILES) {
-    const raw = readRegular(join(source.ref.dir, spec.name), FILE_MAX_BYTES);
+    let raw = spec.name === 'updates.jsonl' ? updates : readRegular(join(source.ref.dir, spec.name), FILE_MAX_BYTES);
     if (raw === null) continue;
+    if (cut !== null) {
+      const field = REWIND_TIME_FIELDS[spec.name];
+      if (spec.name === 'updates.jsonl') raw = cut.updates;
+      else if (field !== undefined) raw = dropRewoundLines(raw, field, cut.spans);
+    }
     files.push({
       path: `${prefix}${spec.to}`,
       groups: groups(spec.group),
@@ -195,7 +217,7 @@ function sessionFiles(source: SessionSource, prefix: string, child: boolean, lab
       messages: spec.format === 'updates',
     });
   }
-  const logs = terminalLogs(source.ref.dir);
+  const logs = terminalLogs(source.ref.dir).filter((name) => cut === null || !cut.calls.has(name.slice(0, -4)));
   logs.forEach((name, n) => {
     const raw = readLog(join(source.ref.dir, 'terminal', name));
     if (raw === null) return;
@@ -227,7 +249,15 @@ function sessionFiles(source: SessionSource, prefix: string, child: boolean, lab
       messages: false,
     });
   }
-  return files;
+  return { files, cut };
+}
+
+/** The subagents a rewind took out: started in a rewound span or named by a rewound line, and their own subagents. */
+function rewoundChildren(index: SessionIndex, parentId: string, cut: RewindCut | null, out: Set<string>): void {
+  if (cut === null) return;
+  for (const link of index.childrenOf.get(parentId) ?? []) {
+    if (inSpans(rewindTime(link.meta.startedAt), cut.spans) || cut.text.includes(link.childId)) out.add(link.childId);
+  }
 }
 
 /** The session an export is taken from, found in one of the two agent homes. */
@@ -261,7 +291,10 @@ export function collectSession(pick: SessionPick, db: DashboardDb): CollectedSes
     return detail === null ? null : { title: detail.session.title, transcript: detail.transcript, turns: detail.turns };
   };
   const parentDetail = reader.detail(ref.id);
-  const files = sessionFiles({ reader, ref, detail: () => detailOf(ref.id) }, '', false, '');
+  const parent = sessionFiles({ reader, ref, detail: () => detailOf(ref.id) }, '', false, '');
+  const files = parent.files;
+  const rewound = new Set<string>();
+  rewoundChildren(index, ref.id, parent.cut, rewound);
   const children = subagentDescendants(index, ref.id);
   const traces = traceRows(db, [ref.id, ...children.map((c) => c.id)]);
   const parentTraces = traces.get(ref.id);
@@ -275,10 +308,19 @@ export function collectSession(pick: SessionPick, db: DashboardDb): CollectedSes
       messages: false,
     });
   }
+  let kept = 0;
   for (const child of children) {
+    const parentId = index.parentOf.get(child.id)?.parentId;
+    if (rewound.has(child.id) || (parentId !== undefined && rewound.has(parentId))) {
+      rewound.add(child.id);
+      continue;
+    }
+    kept++;
     const prefix = `subagents/${child.id}/`;
     const label = `Subagent ${shortId(child.id)}`;
-    files.push(...sessionFiles({ reader, ref: child, detail: () => detailOf(child.id) }, prefix, true, label));
+    const own = sessionFiles({ reader, ref: child, detail: () => detailOf(child.id) }, prefix, true, label);
+    files.push(...own.files);
+    rewoundChildren(index, child.id, own.cut, rewound);
     const rows = traces.get(child.id);
     if (rows !== undefined) {
       files.push({
@@ -292,6 +334,7 @@ export function collectSession(pick: SessionPick, db: DashboardDb): CollectedSes
     }
   }
   for (const link of index.childrenOf.get(ref.id) ?? []) {
+    if (rewound.has(link.childId)) continue;
     const raw = readRegular(join(ref.dir, 'subagents', link.childId, 'meta.json'), FILE_MAX_BYTES);
     if (raw === null) continue;
     files.push({
@@ -309,6 +352,6 @@ export function collectSession(pick: SessionPick, db: DashboardDb): CollectedSes
   return {
     files,
     model: parentDetail?.session.model ?? null,
-    subagents: children.length,
+    subagents: kept,
   };
 }

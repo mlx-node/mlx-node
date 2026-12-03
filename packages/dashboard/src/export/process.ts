@@ -91,16 +91,12 @@ function pictureMedia(holder: Record<string, unknown>): string | null {
   return holder.type === 'image' ? 'image/png' : null;
 }
 
-/** A key whose value is an id (`id`, `toolCallId`, `tool_call_id`, `childIds`). */
-export function idKey(key: string): boolean {
-  const lower = key.toLowerCase();
-  if (lower === 'id' || key.endsWith('Id') || key.endsWith('ID') || key.endsWith('Ids')) return true;
-  return lower.endsWith('_id') || lower.endsWith('-id') || lower.endsWith('_ids');
-}
-
-/** A key whose value is the app's own id or an opaque hash: no token shapes there. */
+/**
+ * A key whose value is an opaque hash (a thinking block's `signature`, a file `sha256`): no token shapes there. An id key
+ * gets them: the session's own ids are exempt by value (`knownIds`), and anything else under an id key, a tool's output
+ * included, is checked.
+ */
 export function opaqueKey(key: string): boolean {
-  if (idKey(key)) return true;
   const lower = key.toLowerCase();
   return ['signature', 'hash', 'sha', 'sha256', 'digest', 'etag', 'checksum', 'fingerprint'].some((end) =>
     lower.endsWith(end),

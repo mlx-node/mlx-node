@@ -529,7 +529,7 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
         route: EXPORT_CHECK_TEXT_ROUTE,
       });
       if (!response.ok) return 'expired';
-      return response.body as { text: string; model: string | null };
+      return response.body as { text: string; total: number; model: string | null };
     },
     send: (target, payload, options) => createMessage(target, payload, options),
   });

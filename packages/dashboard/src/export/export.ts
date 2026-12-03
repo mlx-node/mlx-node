@@ -3,16 +3,23 @@
  */
 
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, linkSync, mkdirSync, openSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, sep } from 'node:path';
 
 import type { AgentSessionsReader, SessionRef } from '../agent-sessions/reader.js';
 import type { DashboardDb } from '../db/open.js';
 import { collectSession, type SessionPick } from './collect.js';
-import { AGENT_KINDS, type AgentKind, type FindingKind } from './detect.js';
+import {
+  AGENT_KINDS,
+  isCredentialSpan,
+  ruleSpans,
+  type AgentKind,
+  type FindingKind,
+  type RuleNames,
+} from './detect.js';
 import { FindingTable, type Finding, type RedactContext } from './findings.js';
-import { idKey, PictureBox, processFile, type SnapFile } from './process.js';
+import { PictureBox, processFile, type SnapFile } from './process.js';
 import { scrubOf, type ScrubSystem } from './scrub.js';
 import {
   EXPORT_GROUPS,
@@ -228,7 +235,7 @@ export function takeSnapshot(sources: SnapshotSources, sessionId: string, host: 
     host,
     table: new FindingTable(),
     personal: null,
-    knownIds: knownIds(files, sessionId),
+    knownIds: knownIds(files, sessionId, ruleNames(host.names)),
     model: collected.model,
   };
   return snapshot;
@@ -236,26 +243,49 @@ export function takeSnapshot(sources: SnapshotSources, sessionId: string, host: 
 
 const KNOWN_IDS_MAX = 100_000;
 
-function addIds(value: unknown, key: string | null, out: Set<string>): void {
-  if (out.size >= KNOWN_IDS_MAX) return;
-  if (typeof value === 'string') {
-    if (key !== null && idKey(key) && value.length > 0) out.add(value);
+function isObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function addId(value: unknown, out: Set<string>): void {
+  if (typeof value === 'string' && value.length > 0 && out.size < KNOWN_IDS_MAX) out.add(value);
+}
+
+function parseLine(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return null;
+  }
+}
+
+/** The tool call ids of one record, from the places the agent's own schema puts them; never from a tool's output. */
+function recordIds(file: SnapFile, record: unknown, out: Set<string>): void {
+  if (!isObject(record)) return;
+  if (file.format === 'updates') {
+    const params = isObject(record.params) ? record.params : record;
+    if (isObject(params.update)) addId(params.update.toolCallId, out);
     return;
   }
-  if (Array.isArray(value)) {
-    for (const item of value) addIds(item, key, out);
-    return;
-  }
-  if (typeof value === 'object' && value !== null) {
-    for (const [k, v] of Object.entries(value)) addIds(v, k, out);
+  const name = file.path.split('/').at(-1);
+  if (name === 'chat_history.jsonl') {
+    addId(record.tool_call_id, out);
+    if (Array.isArray(record.tool_calls)) for (const call of record.tool_calls) if (isObject(call)) addId(call.id, out);
+  } else if (name === 'events.jsonl') {
+    addId(record.tool_call_id, out);
+  } else if (name === 'traces.jsonl') {
+    addId(record.trace_id, out);
   }
 }
 
 /**
- * The ids the session itself names: its id and its subagents', the names of its command logs (one per tool call), and
- * every value under an id key of its JSON files (`toolCallId`, `tool_call_id`, `id`). They are not secrets.
+ * The ids the session itself names, from known places only: its id and its subagents' (their folders), the tool call
+ * ids of its records (`toolCallId` of an update, `tool_calls[].id` and `tool_call_id` of the chat history,
+ * `tool_call_id` of an event), its command logs' names (one per tool call), its trace ids, and the temp folder. A value
+ * also seen where a credential sits (a secret field, an auth header, a login in a link, a known token prefix) is left
+ * out: it is never exempt.
  */
-export function knownIds(files: readonly SnapFile[], sessionId: string): Set<string> {
+export function knownIds(files: readonly SnapFile[], sessionId: string, names: RuleNames): Set<string> {
   const out = new Set<string>([sessionId]);
   // The per-user temp folder (`/var/folders/n9/<id>/T` on macOS): Work's commands name it often.
   for (const part of tmpdir().split(sep)) if (part.length > 0) out.add(part);
@@ -264,16 +294,15 @@ export function knownIds(files: readonly SnapFile[], sessionId: string): Set<str
     for (let i = 0; i + 1 < parts.length; i++) if (parts[i] === 'subagents') out.add(parts[i + 1]!);
     const name = parts.at(-1) ?? '';
     if (parts.at(-2) === 'terminal' && name.endsWith('.log')) out.add(name.slice(0, -'.log'.length));
-    if (file.format === 'text') continue;
-    const texts = file.format === 'json' ? [file.raw] : file.raw.split('\n');
-    for (const text of texts) {
-      if (out.size >= KNOWN_IDS_MAX) return out;
-      if (text.trim() === '') continue;
-      try {
-        addIds(JSON.parse(text), null, out);
-      } catch {
-        // A line that is not JSON names no id.
-      }
+    if (file.format === 'text' || file.format === 'json') continue;
+    for (const text of file.raw.split('\n')) {
+      if (out.size >= KNOWN_IDS_MAX) break;
+      if (text.trim() !== '') recordIds(file, parseLine(text), out);
+    }
+  }
+  for (const file of files) {
+    for (const span of ruleSpans(file.raw, names, { shapes: true })) {
+      if (out.has(span.value) && isCredentialSpan(span)) out.delete(span.value);
     }
   }
   return out;
@@ -365,23 +394,28 @@ export async function scanSnapshot(
 const CHECK_TEXT_MAX = 4 * 1024 * 1024;
 
 /**
- * The text "Ask the model to check" reads: the session's transcripts with every finding of the scan replaced (the
- * app's keys too), so no secret reaches the model. At most 4 MiB.
+ * The text "Ask the model to check" reads: the session's readable transcripts with every finding of the scan replaced
+ * (the app's keys too), so no secret reaches the model; at most 4 MiB of it. `total`: the length of all of them, so the
+ * share read is told against the whole. The raw records, the agent files and the command output are never sent.
  */
-export async function checkText(snapshot: Snapshot): Promise<string> {
+export async function checkText(snapshot: Snapshot): Promise<{ text: string; total: number }> {
   const ctx = context(snapshot, new FindingTable(), [], () => true);
   const pictures = new PictureBox(false);
   const parts: string[] = [];
   let size = 0;
+  let total = 0;
   for (const file of snapshot.files) {
     if (!file.path.endsWith('transcript.md')) continue;
-    const text = processFile(file, { ctx, pictures });
-    parts.push(file.path === 'conversation/transcript.md' ? text : `# ${file.label}\n\n${text}`);
-    size += text.length;
+    const body = processFile(file, { ctx, pictures });
+    const text = file.path === 'conversation/transcript.md' ? body : `# ${file.label}\n\n${body}`;
+    total += text.length + (total > 0 ? 2 : 0);
+    if (size < CHECK_TEXT_MAX) {
+      parts.push(text);
+      size += text.length;
+    }
     await turn();
-    if (size >= CHECK_TEXT_MAX) break;
   }
-  return parts.join('\n\n').slice(0, CHECK_TEXT_MAX);
+  return { text: parts.join('\n\n').slice(0, CHECK_TEXT_MAX), total };
 }
 
 function picked(file: SnapFile, contents: ReadonlySet<ExportGroup>): boolean {
@@ -464,7 +498,7 @@ function readme(
   lines.push(
     check === null
       ? '- Model check: not run.'
-      : `- Model check: ${check.model} read ${check.share >= 1 ? 'all of the text' : `the first ${Math.floor(check.share * 100)}% of the text`}; what it named was redacted unless you kept it.`,
+      : `- Model check: ${check.model} read ${Math.floor(check.share * 100)}% of the readable transcripts. It did not read the raw records, the agent files or the command output. What it named was redacted unless you kept it.`,
   );
   lines.push('', '## Files', '');
   for (const file of files) lines.push(`- ${file}`);
@@ -533,18 +567,66 @@ export async function saveExport(
     { name: 'manifest.json', data: Buffer.from(`${JSON.stringify(manifest, null, 2)}\n`, 'utf8') },
   ];
   const zip = writeZip([...head, ...entries], now);
-  mkdirSync(dir, { recursive: true });
-  for (let n = 1; n < 1000; n++) {
-    const name = exportName(snapshot.sessionId, now, n);
-    const path = join(dir, name);
-    try {
-      writeFileSync(path, zip, { flag: 'wx' });
-      return { path, name, bytes: zip.length, redactions, keysComplete };
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
-    }
+  const saved = saveFile(dir, zip, (n) => exportName(snapshot.sessionId, now, n));
+  return { ...saved, bytes: zip.length, redactions, keysComplete };
+}
+
+function errCode(err: unknown): string | undefined {
+  return (err as NodeJS.ErrnoException).code;
+}
+
+function removeQuietly(path: string): void {
+  try {
+    unlinkSync(path);
+  } catch {
+    // Already gone.
   }
-  throw new Error('No free file name.');
+}
+
+/**
+ * Writes `data` whole under the first free name `nameOf(1)`, `nameOf(2)`, …: first into a hidden temp file in the same
+ * folder (no `portato-debug-*.zip` name, so nothing lists or reveals it), then linked to the name, which never replaces
+ * a file there. A failed write leaves neither file. Where the folder takes no hard links, the name is claimed with an
+ * empty file first and the temp file renamed over it. `write` is for tests.
+ */
+export function saveFile(
+  dir: string,
+  data: Buffer,
+  nameOf: (n: number) => string,
+  write: (path: string, data: Buffer) => void = (path, bytes) => writeFileSync(path, bytes, { flag: 'wx' }),
+): { path: string; name: string } {
+  mkdirSync(dir, { recursive: true });
+  const temp = join(dir, `.portato-export-${randomUUID()}.part`);
+  try {
+    write(temp, data);
+    for (let n = 1; n < 1000; n++) {
+      const name = nameOf(n);
+      const path = join(dir, name);
+      try {
+        linkSync(temp, path);
+        return { path, name };
+      } catch (err) {
+        if (errCode(err) === 'EEXIST') continue;
+        if (errCode(err) !== 'EPERM' && errCode(err) !== 'ENOTSUP' && errCode(err) !== 'EXDEV') throw err;
+      }
+      try {
+        closeSync(openSync(path, 'wx'));
+      } catch (err) {
+        if (errCode(err) === 'EEXIST') continue;
+        throw err;
+      }
+      try {
+        renameSync(temp, path);
+      } catch (err) {
+        removeQuietly(path);
+        throw err;
+      }
+      return { path, name };
+    }
+    throw new Error('No free file name.');
+  } finally {
+    removeQuietly(temp);
+  }
 }
 
 function keyOf(f: Finding): string {

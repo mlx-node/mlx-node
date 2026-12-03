@@ -202,8 +202,8 @@ describe('export files', () => {
     messages: true,
   };
 
-  it('walks JSON lines: strings and keys redacted, ids left, every line still parses, a bad line as text', () => {
-    const c = ctx(ALL);
+  it('walks JSON lines: strings and keys redacted, known ids left, every line still parses, a bad line as text', () => {
+    const c = { ...ctx(ALL), known: new Set(['call_ABCDEFGHIJKLMNOPQRSTUV0123456789']) };
     const out = processFile(file, { ctx: c, pictures: new PictureBox(false) });
     const lines = out.trimEnd().split('\n');
     expect(lines).toHaveLength(6);

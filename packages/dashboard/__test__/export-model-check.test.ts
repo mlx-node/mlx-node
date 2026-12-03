@@ -83,11 +83,12 @@ function checks(
   answer: (sent: Sent, n: number) => Promise<MessageAnswer> | MessageAnswer,
   text = '## Message 1\n\nhello',
   engine: CheckEngine | null = ENGINE,
+  total = text.length,
 ): { checks: ModelChecks; sent: Sent[] } {
   const sent: Sent[] = [];
   const service = new ModelChecks({
     engine: async () => engine,
-    text: async () => ({ text, model: 'qwen3.5-27b' }),
+    text: async () => ({ text, total, model: 'qwen3.5-27b' }),
     send: async (_target, payload, options) => {
       const one = { payload: JSON.parse(payload) as Record<string, unknown>, signal: options.signal };
       sent.push(one);
@@ -110,9 +111,10 @@ const END = (text: string): MessageAnswer => ({ text, stopReason: 'end_turn' });
 
 describe('model check text', () => {
   it('reads the transcripts only, with keys, emails, the home and the user name already replaced', async () => {
-    const text = await checkText(
+    const { text, total } = await checkText(
       snapshot(`## Message 1\n\nkey ${KEY}, mail ann.lee@example.com, in /Users/bob/proj as bob\n`),
     );
+    expect(total).toBe(text.length);
     expect(text).not.toContain('LEAKCANARY');
     expect(text).not.toContain('ann.lee@example.com');
     expect(text).not.toContain('/Users/bob');
@@ -120,6 +122,21 @@ describe('model check text', () => {
     expect(text).toContain('[email_1]');
     expect(text).toContain('~/proj');
     expect(text).not.toContain('not read by the check');
+  });
+});
+
+describe('model check coverage', () => {
+  it('tells the length of all the transcripts past the 4 MiB cap', async () => {
+    const { text, total } = await checkText(snapshot(`## Message 1\n\n${'plain words here\n'.repeat(400_000)}`));
+    expect(text.length).toBe(4 * 1024 * 1024);
+    expect(total).toBeGreaterThan(6_000_000);
+  });
+
+  it('says the share of all the transcripts, not of the capped text it was given', async () => {
+    const { checks: service } = checks(() => END('- none'), 'hello there\n', ENGINE, 48);
+    const started = await service.start(SESSION, SNAP);
+    if (started === null || started === 'expired') throw new Error('not started');
+    expect(await settle(service, started.check)).toMatchObject({ state: 'done', share: 0.25 });
   });
 });
 

@@ -263,7 +263,7 @@ export async function handleExportSave(
 export async function handleExportCheckText(
   ctx: WorkerApiContext,
   req: ApiRequest,
-): Promise<{ text: string; model: string | null }> {
+): Promise<{ text: string; total: number; model: string | null }> {
   const id = sessionIdParam(req.params.id);
   const snapshotId = readSnapshotBody(requireBody(req));
   if (snapshotId === null) throw ApiError.badRequest('Expected {"snapshot"}.');
@@ -271,7 +271,7 @@ export async function handleExportCheckText(
   if (snapshot === null || snapshot.sessionId !== id) {
     throw ApiError.conflict('This export is too old. Open it again.', EXPORT_EXPIRED);
   }
-  return { text: await checkText(snapshot), model: snapshot.model };
+  return { ...(await checkText(snapshot)), model: snapshot.model };
 }
 
 function checkIdParam(value: string | undefined): string {
