@@ -302,7 +302,7 @@ __global__ __launch_bounds__(512, 2) void mlx_gdn_deferred_step_cuda_kernel(
     const nv_bfloat16* __restrict__ v,
     const float* __restrict__ g,
     const void* __restrict__ beta,
-    const float* __restrict__ state_base,
+    const float* state_base,
     const nv_bfloat16* __restrict__ prev_k,
     const nv_bfloat16* __restrict__ prev_v,
     const float* __restrict__ prev_g,
@@ -310,7 +310,7 @@ __global__ __launch_bounds__(512, 2) void mlx_gdn_deferred_step_cuda_kernel(
     const nv_bfloat16* __restrict__ z,
     const void* __restrict__ w,
     nv_bfloat16* __restrict__ out,
-    float* __restrict__ out_committed_state,
+    float* out_committed_state,
     int T, int prev_keep, int prev_stride, int Hk, int Hv,
     long long z_stride_b, long long z_stride_t, float eps, int tiled_heads, int w_is_f32) {
   constexpr int D = 128;
@@ -526,7 +526,7 @@ __global__ __launch_bounds__(512, 2) void mlx_gdn_tree_step_cuda_kernel(
     const nv_bfloat16* __restrict__ v,
     const float* __restrict__ g,
     const void* __restrict__ beta,
-    const float* __restrict__ state_base,
+    const float* state_base,
     const nv_bfloat16* __restrict__ prev_k,
     const nv_bfloat16* __restrict__ prev_v,
     const float* __restrict__ prev_g,
@@ -536,7 +536,7 @@ __global__ __launch_bounds__(512, 2) void mlx_gdn_tree_step_cuda_kernel(
     const nv_bfloat16* __restrict__ z,
     const void* __restrict__ w,
     nv_bfloat16* __restrict__ out,
-    float* __restrict__ out_committed_state,
+    float* out_committed_state,
     int T, int prev_keep, int prev_stride, int Hk, int Hv,
     long long z_stride_b, long long z_stride_t, float eps, int tiled_heads, int w_is_f32) {
   constexpr int D = 128;

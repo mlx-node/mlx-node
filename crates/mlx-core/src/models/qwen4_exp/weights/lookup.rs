@@ -19,6 +19,143 @@ pub(super) struct WindowBank {
     pub(super) views: usize,
 }
 
+/// One cached raw quantized row in the CUDA host-RAM row cache, with a CLOCK
+/// (second-chance) reference bit set on every cache hit.
+pub(super) struct RawRowEntry {
+    pub(super) bytes: Vec<u8>,
+    pub(super) referenced: bool,
+}
+
+/// Byte cap for the CUDA host-RAM raw-row cache (`token_embd` /
+/// `per_layer_token_embd`). Uses 75% of the row-cache budget up to 768 MiB
+/// (3x the original 256 MiB CLOCK cap while keeping host WDDM commit bounded),
+/// defaults to 256 MiB when unbounded (`0`), and respects tiny budgets
+/// (`< 16 MiB`) verbatim so unit tests can exercise tight eviction bounds.
+pub(super) fn cuda_raw_rows_limit(cache_limit: u64) -> u64 {
+    if cache_limit == 0 {
+        256 << 20
+    } else {
+        let three_quarters = ((cache_limit as u128 * 3) / 4) as u64;
+        three_quarters.min(768 << 20).max(cache_limit.min(16 << 20))
+    }
+}
+
+/// Borrowed lookup key for `HashMap<(String, usize), RawRowEntry>` so CUDA
+/// raw-row cache checks and reads allocate zero `String`s.
+trait RawRowKey {
+    fn raw_row_key(&self) -> (&str, usize);
+}
+
+impl RawRowKey for (String, usize) {
+    fn raw_row_key(&self) -> (&str, usize) {
+        (self.0.as_str(), self.1)
+    }
+}
+
+struct RawRowKeyRef<'a>(&'a str, usize);
+
+impl RawRowKey for RawRowKeyRef<'_> {
+    fn raw_row_key(&self) -> (&str, usize) {
+        (self.0, self.1)
+    }
+}
+
+impl<'a> std::borrow::Borrow<dyn RawRowKey + 'a> for (String, usize) {
+    fn borrow(&self) -> &(dyn RawRowKey + 'a) {
+        self
+    }
+}
+
+impl PartialEq for dyn RawRowKey + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.raw_row_key() == other.raw_row_key()
+    }
+}
+
+impl Eq for dyn RawRowKey + '_ {}
+
+impl std::hash::Hash for dyn RawRowKey + '_ {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        let (name, row) = self.raw_row_key();
+        name.hash(state);
+        row.hash(state);
+    }
+}
+
+#[inline]
+fn raw_row_get_mut<'a>(
+    map: &'a mut HashMap<(String, usize), RawRowEntry>,
+    name: &str,
+    row_id: usize,
+) -> Option<&'a mut RawRowEntry> {
+    let key = RawRowKeyRef(name, row_id);
+    map.get_mut(&key as &(dyn RawRowKey + '_))
+}
+
+#[inline]
+fn raw_row_contains(
+    map: &HashMap<(String, usize), RawRowEntry>,
+    name: &str,
+    row_id: usize,
+) -> bool {
+    let key = RawRowKeyRef(name, row_id);
+    map.contains_key(&key as &(dyn RawRowKey + '_))
+}
+
+/// Borrowed lookup key for `HashMap<(String, usize, usize), Arc<Weight>>` so
+/// decoded-row LRU presence checks allocate zero `String`s.
+trait CacheKey {
+    fn cache_key(&self) -> (&str, usize, usize);
+}
+
+impl CacheKey for (String, usize, usize) {
+    fn cache_key(&self) -> (&str, usize, usize) {
+        (self.0.as_str(), self.1, self.2)
+    }
+}
+
+struct CacheKeyRef<'a>(&'a str, usize, usize);
+
+impl CacheKey for CacheKeyRef<'_> {
+    fn cache_key(&self) -> (&str, usize, usize) {
+        (self.0, self.1, self.2)
+    }
+}
+
+impl<'a> std::borrow::Borrow<dyn CacheKey + 'a> for (String, usize, usize) {
+    fn borrow(&self) -> &(dyn CacheKey + 'a) {
+        self
+    }
+}
+
+impl PartialEq for dyn CacheKey + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.cache_key() == other.cache_key()
+    }
+}
+
+impl Eq for dyn CacheKey + '_ {}
+
+impl std::hash::Hash for dyn CacheKey + '_ {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        let (name, start, rows) = self.cache_key();
+        name.hash(state);
+        start.hash(state);
+        rows.hash(state);
+    }
+}
+
+#[inline]
+fn cache_contains(
+    map: &HashMap<(String, usize, usize), Arc<Weight>>,
+    name: &str,
+    start: usize,
+    rows: usize,
+) -> bool {
+    let key = CacheKeyRef(name, start, rows);
+    map.contains_key(&key as &(dyn CacheKey + '_))
+}
+
 impl Store {
     /// Gather a bounded lookup window, sharing duplicate rows. Decoded rows
     /// use the existing Store-owned LRU and its byte accounting, so no second
@@ -36,19 +173,13 @@ impl Store {
             && !self.banks.contains_key(name)
             && (self.plan.direct || total_rows > 1024)
         {
-            // Keep each GPU import/dequant staging batch within MAX_READ_BYTES
-            // and 65,535 rows so C=6144..8192 prefill chunks (e.g. PLE 16*M =
-            // 131,072 rows, token_embd 8192*2560*4 = 80 MiB) work seamlessly.
+            // Deduplicate the full `ids` slice first, then chunk only unique
+            // rows within MAX_READ_BYTES and 65,535 rows so duplicate rows
+            // across C=4096..8192 prefill chunks (e.g. PLE 16*M = 65K..131K)
+            // are never decoded or uploaded multiple times.
             let max_rows = ((MAX_READ_BYTES / ((width as u64).saturating_mul(4).max(1))) as usize)
                 .clamp(1, 65535);
-            if ids.len() <= max_rows {
-                return self.lookup_rows_cuda_batched(name, ids);
-            }
-            let mut parts = Vec::with_capacity(ids.len().div_ceil(max_rows));
-            for chunk in ids.chunks(max_rows) {
-                parts.push(self.lookup_rows_cuda_batched(name, chunk)?);
-            }
-            return MxArray::concatenate_many(parts.iter().collect(), Some(0));
+            return self.lookup_rows_cuda_batched(name, ids, max_rows);
         }
         if ids.len() > 65536
             || (ids.len() as u64)
@@ -68,7 +199,7 @@ impl Store {
                 slot
             } else {
                 LookupStats::count(&self.lookup.lookups);
-                let miss = !banked && !self.cache.contains_key(&(name.to_string(), id, 1));
+                let miss = !banked && !cache_contains(&self.cache, name, id, 1);
                 if miss {
                     LookupStats::count(&self.lookup.misses);
                 }
@@ -98,7 +229,7 @@ impl Store {
         // rows: one input per imported row again would add a copy dispatch
         // per import to every layer of every decode token (measured 11 us
         // per 2-hit/6-miss lookup, 0.5 ms per token over 48 layers).
-        imported.retain(|&(id, _)| self.cache.contains_key(&(name.to_string(), id, 1)));
+        imported.retain(|&(id, _)| cache_contains(&self.cache, name, id, 1));
         if imported.len() > 1 {
             let fresh = MxArray::concatenate_many(
                 imported.iter().map(|&(_, slot)| &rows[slot]).collect(),
@@ -161,16 +292,24 @@ impl Store {
         window.take(&MxArray::from_int32(&order, &[order.len() as i64])?, 0)
     }
 
-    /// CUDA batched row gather: collects raw quantized bytes for every unique
-    /// row (from the host raw-row cache, parallel `Fetcher::take_many`, or
-    /// ascending pread), packs them into ONE contiguous buffer, and runs ONE
-    /// `import_bytes` + ONE GPU `dequantize` (eliminating 16,384 per-row GPU
-    /// dequantize + `concatenate_many` kernels on 1024-token prefill chunks).
-    fn lookup_rows_cuda_batched(&mut self, name: &str, ids: &[usize]) -> Result<MxArray> {
+    /// CUDA batched row gather: deduplicates the full `ids` slice first,
+    /// collects raw quantized bytes for every unique row (from the host raw-row
+    /// cache via `&str` lookup, parallel `Fetcher::take_many`, or ascending
+    /// pread), packs unique rows into bounded chunks of at most `max_rows`, and
+    /// runs `import_bytes` + GPU `dequantize` only on unique rows.
+    fn lookup_rows_cuda_batched(
+        &mut self,
+        name: &str,
+        ids: &[usize],
+        max_rows: usize,
+    ) -> Result<MxArray> {
         let d = self.descriptor(name)?.clone();
         let row_bytes = d.row_bytes()? as usize;
-        let mut unique_map: HashMap<usize, i32> = HashMap::with_capacity(ids.len());
-        let mut unique_ids: Vec<usize> = Vec::with_capacity(ids.len());
+        let max_rows = max_rows.max(1);
+
+        let init_cap = ids.len().min(65536);
+        let mut unique_map: HashMap<usize, i32> = HashMap::with_capacity(init_cap);
+        let mut unique_ids: Vec<usize> = Vec::with_capacity(init_cap);
         let mut order: Vec<i32> = Vec::with_capacity(ids.len());
         let mut identity = true;
         for (pos, &id) in ids.iter().enumerate() {
@@ -178,7 +317,8 @@ impl Store {
                 identity = false;
                 slot
             } else {
-                let slot = unique_ids.len() as i32;
+                let slot = i32::try_from(unique_ids.len())
+                    .map_err(|_| err("CUDA batched lookup unique row count exceeds i32"))?;
                 if slot as usize != pos {
                     identity = false;
                 }
@@ -189,10 +329,27 @@ impl Store {
             order.push(slot);
         }
 
+        let num_unique = unique_ids.len();
+        let num_chunks = num_unique.div_ceil(max_rows);
+        let mut flats: Vec<(usize, Vec<u8>)> = (0..num_chunks)
+            .map(|c| {
+                let start = c * max_rows;
+                let chunk_rows = (num_unique - start).min(max_rows);
+                (chunk_rows, vec![0u8; chunk_rows.saturating_mul(row_bytes)])
+            })
+            .collect();
+
         let mut missing: Vec<(usize, usize)> = Vec::new();
         for (slot, &row_id) in unique_ids.iter().enumerate() {
             LookupStats::count(&self.lookup.lookups);
-            if !self.cuda_raw_rows.contains_key(&(name.to_string(), row_id)) {
+            if let Some(entry) = raw_row_get_mut(&mut self.cuda_raw_rows, name, row_id)
+                && entry.bytes.len() == row_bytes
+            {
+                entry.referenced = true;
+                let c = slot / max_rows;
+                let off = (slot % max_rows) * row_bytes;
+                flats[c].1[off..off + row_bytes].copy_from_slice(&entry.bytes);
+            } else {
                 LookupStats::count(&self.lookup.misses);
                 missing.push((slot, row_id));
             }
@@ -209,15 +366,12 @@ impl Store {
                 None
             };
 
-            let mut need_read: Vec<usize> = Vec::new();
-            let mut raw_limit = 256u64 << 20;
-            if self.cache_limit > 0 {
-                raw_limit = raw_limit.min((self.cache_limit / 4).max(16 << 20));
-            }
+            let mut need_read: Vec<(usize, usize)> = Vec::new();
+            let raw_limit = self.cuda_raw_rows_budget();
 
-            let mut ready_rows: Vec<(usize, Vec<u8>)> = Vec::with_capacity(missing.len());
+            let mut ready_rows: Vec<(usize, usize, Vec<u8>)> = Vec::with_capacity(missing.len());
             if let Some(fetched) = fetched {
-                for ((_, row_id), item) in missing.iter().zip(fetched) {
+                for (&(slot, row_id), item) in missing.iter().zip(fetched) {
                     match item {
                         Some((Ok(bytes), late)) if bytes.len() == row_bytes => {
                             LookupStats::count(if late {
@@ -225,23 +379,22 @@ impl Store {
                             } else {
                                 &self.lookup.prefetched
                             });
-                            ready_rows.push((*row_id, bytes));
+                            ready_rows.push((slot, row_id, bytes));
                         }
                         other => {
                             if other.is_some() {
                                 LookupStats::count(&self.lookup.late);
                             }
-                            need_read.push(*row_id);
+                            need_read.push((slot, row_id));
                         }
                     }
                 }
             } else {
-                need_read.extend(missing.iter().map(|&(_, row_id)| row_id));
+                need_read.extend_from_slice(&missing);
             }
 
             if !need_read.is_empty() {
-                need_read.sort_unstable();
-                let mut used_workers = false;
+                need_read.sort_unstable_by_key(|&(_, row_id)| row_id);
                 #[cfg(not(test))]
                 let allow_workers = true;
                 #[cfg(test)]
@@ -257,7 +410,7 @@ impl Store {
                     let path = self.path_arc(&d.path);
                     let mut jobs = Vec::with_capacity(need_read.len());
                     let mut keys = Vec::with_capacity(need_read.len());
-                    for &row_id in &need_read {
+                    for &(_, row_id) in &need_read {
                         let (offset, len) = d.range(row_id, 1)?;
                         let key = (name.to_string(), row_id);
                         jobs.push(Job {
@@ -273,24 +426,22 @@ impl Store {
                         fetcher.request(jobs);
                         let got = fetcher.take_many(&keys);
                         let mut fallback = Vec::new();
-                        for (&row_id, item) in need_read.iter().zip(got) {
+                        for (&(slot, row_id), item) in need_read.iter().zip(got) {
                             match item {
                                 Some((Ok(bytes), _)) if bytes.len() == row_bytes => {
-                                    ready_rows.push((row_id, bytes));
+                                    ready_rows.push((slot, row_id, bytes));
                                 }
-                                _ => fallback.push(row_id),
+                                _ => fallback.push((slot, row_id)),
                             }
                         }
                         need_read = fallback;
-                        used_workers = true;
                     }
                 }
                 if !need_read.is_empty() {
-                    let _ = used_workers;
                     let file = self.file(&d.path)?;
-                    for row_id in need_read {
+                    for (slot, row_id) in need_read {
                         let bytes = d.read_rows(&file, row_id, 1)?;
-                        ready_rows.push((row_id, bytes));
+                        ready_rows.push((slot, row_id, bytes));
                     }
                 }
             }
@@ -298,43 +449,163 @@ impl Store {
             let total_read_bytes = (ready_rows.len() as u64).saturating_mul(row_bytes as u64);
             self.count_bytes_read(total_read_bytes);
 
-            for (row_id, bytes) in ready_rows {
-                let key = (name.to_string(), row_id);
-                if !self.cuda_raw_rows.contains_key(&key) {
-                    let b = bytes.len() as u64;
-                    while self.cuda_raw_rows_bytes.saturating_add(b) > raw_limit {
-                        let Some(evict) = self.cuda_raw_rows_order.pop_front() else {
-                            break;
-                        };
-                        if let Some(old) = self.cuda_raw_rows.remove(&evict) {
-                            self.cuda_raw_rows_bytes =
-                                self.cuda_raw_rows_bytes.saturating_sub(old.len() as u64);
-                        }
-                    }
-                    self.cuda_raw_rows.insert(key.clone(), bytes);
-                    self.cuda_raw_rows_order.push_back(key);
-                    self.cuda_raw_rows_bytes = self.cuda_raw_rows_bytes.saturating_add(b);
-                }
+            for (slot, row_id, bytes) in ready_rows {
+                let c = slot / max_rows;
+                let off = (slot % max_rows) * row_bytes;
+                flats[c].1[off..off + row_bytes].copy_from_slice(&bytes);
+                self.insert_cuda_raw_row(name, row_id, bytes, raw_limit);
             }
         }
 
-        let mut flat = Vec::with_capacity(unique_ids.len().saturating_mul(row_bytes));
-        for &row_id in &unique_ids {
-            let key = (name.to_string(), row_id);
-            let bytes = self
-                .cuda_raw_rows
-                .get(&key)
-                .ok_or_else(|| err("CUDA batched lookup lost a cached raw row"))?;
-            flat.extend_from_slice(bytes);
-        }
-        let dense = d
-            .import_bytes_with_cache(&flat, unique_ids.len(), false)?
-            .dense_pending()?;
+        let dense = if flats.len() == 1 {
+            let (chunk_rows, flat) = &flats[0];
+            d.import_bytes_with_cache(flat, *chunk_rows, false)?
+                .dense_pending()?
+        } else {
+            let mut parts = Vec::with_capacity(flats.len());
+            for (chunk_rows, flat) in &flats {
+                parts.push(
+                    d.import_bytes_with_cache(flat, *chunk_rows, false)?
+                        .dense_pending()?,
+                );
+            }
+            MxArray::concatenate_many(parts.iter().collect(), Some(0))?
+        };
         if identity {
             Ok(dense)
         } else {
             dense.take(&MxArray::from_int32(&order, &[order.len() as i64])?, 0)
         }
+    }
+
+    /// Effective host-RAM byte cap for `cuda_raw_rows`: uses the memory plan's
+    /// dedicated `row_cache_bytes` share when planned (clamped by `cache_limit`
+    /// if lower), or `cache_limit` directly when unplanned.
+    fn cuda_raw_rows_budget(&self) -> u64 {
+        let effective = match self.store_plan.map(|plan| plan.row_cache_bytes) {
+            Some(row_bytes) if row_bytes > 0 && self.cache_limit > 0 => {
+                row_bytes.min(self.cache_limit)
+            }
+            Some(row_bytes) if row_bytes > 0 => row_bytes,
+            _ => self.cache_limit,
+        };
+        cuda_raw_rows_limit(effective)
+    }
+
+    /// Insert one raw quantized row into the host-RAM CUDA row cache, using
+    /// O(1) CLOCK (second-chance) eviction whenever inserting `bytes` would
+    /// exceed `raw_limit`.
+    fn insert_cuda_raw_row(&mut self, name: &str, row_id: usize, bytes: Vec<u8>, raw_limit: u64) {
+        let b = bytes.len() as u64;
+        if b == 0 || b > raw_limit {
+            return;
+        }
+        let mismatched_len =
+            if let Some(existing) = raw_row_get_mut(&mut self.cuda_raw_rows, name, row_id) {
+                if existing.bytes.len() == bytes.len() {
+                    existing.referenced = true;
+                    return;
+                }
+                Some(existing.bytes.len() as u64)
+            } else {
+                None
+            };
+        if let Some(old_len) = mismatched_len {
+            let _ = self.cuda_raw_rows.remove(&(name.to_string(), row_id));
+            self.cuda_raw_rows_bytes = self.cuda_raw_rows_bytes.saturating_sub(old_len);
+        }
+        while self.cuda_raw_rows_bytes.saturating_add(b) > raw_limit {
+            let Some(evict) = self.cuda_raw_rows_order.pop_front() else {
+                // Defensive resync if the clock ring ever emptied unexpectedly.
+                self.cuda_raw_rows_bytes = self
+                    .cuda_raw_rows
+                    .values()
+                    .map(|e| e.bytes.len() as u64)
+                    .sum();
+                break;
+            };
+            let give_second_chance = self.cuda_raw_rows.get_mut(&evict).map(|entry| {
+                if entry.referenced {
+                    entry.referenced = false;
+                    true
+                } else {
+                    false
+                }
+            });
+            match give_second_chance {
+                Some(true) => {
+                    self.cuda_raw_rows_order.push_back(evict);
+                }
+                Some(false) => {
+                    if let Some(old) = self.cuda_raw_rows.remove(&evict) {
+                        self.cuda_raw_rows_bytes = self
+                            .cuda_raw_rows_bytes
+                            .saturating_sub(old.bytes.len() as u64);
+                    }
+                }
+                None => {}
+            }
+        }
+        let key = (name.to_string(), row_id);
+        self.cuda_raw_rows.insert(
+            key.clone(),
+            RawRowEntry {
+                bytes,
+                referenced: false,
+            },
+        );
+        self.cuda_raw_rows_order.push_back(key);
+        self.cuda_raw_rows_bytes = self.cuda_raw_rows_bytes.saturating_add(b);
+    }
+
+    /// Prefetch rows of a single tensor `name` without allocating owned
+    /// `String`s per input row: skips banked, cached, or duplicate rows using
+    /// `&str` lookups and only allocates keys for genuinely missing rows.
+    pub(in super::super) fn prefetch_tensor_rows(
+        &mut self,
+        name: &str,
+        rows: &[usize],
+    ) -> Result<()> {
+        #[cfg(test)]
+        if !self.row_readers {
+            return Ok(());
+        }
+        if rows.is_empty() || self.banks.contains_key(name) {
+            return Ok(());
+        }
+        let d = self.descriptor(name)?.clone();
+        let file = self.file(&d.path)?;
+        let path = self.path_arc(&d.path);
+        let mut seen: HashSet<usize> = HashSet::with_capacity(rows.len().min(65536));
+        let mut jobs = Vec::new();
+        for &row in rows {
+            if !seen.insert(row)
+                || cache_contains(&self.cache, name, row, 1)
+                || raw_row_contains(&self.cuda_raw_rows, name, row)
+            {
+                continue;
+            }
+            let (offset, len) = d.range(row, 1)?;
+            jobs.push(Job {
+                key: (name.to_string(), row),
+                file: Arc::clone(&file),
+                path: Some(Arc::clone(&path)),
+                offset,
+                len: len as usize,
+            });
+        }
+        if jobs.is_empty() {
+            return Ok(());
+        }
+        jobs.sort_by_key(|job| job.offset);
+        if self.rows.is_none() {
+            self.rows =
+                Some(Fetcher::new(ROW_READERS, Arc::clone(&self.rows_pending)).map_err(err)?);
+        }
+        if let Some(fetcher) = &self.rows {
+            fetcher.request(jobs);
+        }
+        Ok(())
     }
 
     /// Start reading rows `(tensor, row)` on the reader threads; rows the
@@ -350,8 +621,8 @@ impl Store {
         for (name, row) in keys {
             if !seen.insert((name.as_str(), *row))
                 || self.banks.contains_key(name)
-                || self.cache.contains_key(&(name.clone(), *row, 1))
-                || self.cuda_raw_rows.contains_key(&(name.clone(), *row))
+                || cache_contains(&self.cache, name, *row, 1)
+                || raw_row_contains(&self.cuda_raw_rows, name, *row)
             {
                 continue;
             }
@@ -391,5 +662,241 @@ impl Store {
             fetcher.wait_idle();
             fetcher.pause();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::array::DType;
+    use crate::engine::memory_plan::StorePlan;
+    use std::path::PathBuf;
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let path =
+                std::env::temp_dir().join(format!("qwen4-lookup-{label}-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn write_q5_1_rows_gguf(dir: &std::path::Path, rows: usize) -> PathBuf {
+        let path = dir.join("rows.gguf");
+        let name = "token_embd.weight";
+        let mut b = b"GGUF".to_vec();
+        b.extend(3u32.to_le_bytes());
+        b.extend(1u64.to_le_bytes());
+        b.extend(1u64.to_le_bytes());
+        let arch = "general.architecture";
+        b.extend((arch.len() as u64).to_le_bytes());
+        b.extend(arch.bytes());
+        b.extend(8u32.to_le_bytes());
+        let val = "qwen4exp";
+        b.extend((val.len() as u64).to_le_bytes());
+        b.extend(val.bytes());
+        b.extend((name.len() as u64).to_le_bytes());
+        b.extend(name.bytes());
+        b.extend(2u32.to_le_bytes());
+        b.extend(32u64.to_le_bytes());
+        b.extend((rows as u64).to_le_bytes());
+        b.extend(7u32.to_le_bytes()); // Q5_1: 24 bytes/row for width 32
+        b.extend(0u64.to_le_bytes());
+        while !b.len().is_multiple_of(32) {
+            b.push(0);
+        }
+        for row in 0..rows {
+            b.extend(half::f16::from_f32(0.015625).to_bits().to_le_bytes());
+            b.extend(half::f16::from_f32(-0.25).to_bits().to_le_bytes());
+            b.extend(((row as u32).wrapping_mul(7919)).to_le_bytes());
+            b.extend([(row & 0xff) as u8; 16]);
+        }
+        std::fs::write(&path, &b).unwrap();
+        path
+    }
+
+    #[test]
+    fn cuda_raw_rows_limit_scales_budget_cleanly() {
+        const MIB: u64 = 1 << 20;
+        // Unbounded (0) defaults to 256 MiB.
+        assert_eq!(cuda_raw_rows_limit(0), 256 * MIB);
+        // Tiny budgets (< 16 MiB) are respected verbatim so tight tests evict cleanly.
+        assert_eq!(cuda_raw_rows_limit(96), 96);
+        assert_eq!(cuda_raw_rows_limit(1 * MIB), 1 * MIB);
+        assert_eq!(cuda_raw_rows_limit(4 * MIB), 4 * MIB);
+        assert_eq!(cuda_raw_rows_limit(16 * MIB), 16 * MIB);
+        // Just above 16 MiB keeps the 16 MiB floor until 75% exceeds it.
+        assert_eq!(cuda_raw_rows_limit(20 * MIB), 16 * MIB);
+        assert_eq!(cuda_raw_rows_limit(24 * MIB), 18 * MIB);
+        assert_eq!(cuda_raw_rows_limit(512 * MIB), 384 * MIB);
+        assert_eq!(cuda_raw_rows_limit(1024 * MIB), 768 * MIB);
+        // Spark row_cache_bytes = 1,664 MiB and higher budgets cap at 768 MiB without overflowing.
+        assert_eq!(cuda_raw_rows_limit(1664 * MIB), 768 * MIB);
+        assert_eq!(cuda_raw_rows_limit(2048 * MIB), 768 * MIB);
+        assert_eq!(cuda_raw_rows_limit(8192 * MIB), 768 * MIB);
+        assert_eq!(cuda_raw_rows_limit(u64::MAX), 768 * MIB);
+    }
+
+    #[test]
+    fn cuda_raw_rows_budget_respects_store_plan_and_cache_limit() {
+        const MIB: u64 = 1 << 20;
+        let dir = TempDir::new("budget");
+        let path = write_q5_1_rows_gguf(&dir.0, 8);
+        let mut store = Store::open_fixture(&path, Some(&dir.0)).unwrap();
+
+        // Planned store on Spark: cache_limit = fixed + experts + row_cache (~82.5 GiB),
+        // row_cache_bytes = 1,664 MiB -> raw cache caps at 768 MiB.
+        store.set_store_plan(
+            StorePlan {
+                whole: true,
+                expert_cap_bytes: 76 << 30,
+                row_cache_bytes: 1664 * MIB,
+            },
+            5 << 30,
+        );
+        assert_eq!(store.cuda_raw_rows_budget(), 768 * MIB);
+
+        // Tighter planned row_cache_bytes (e.g. 384 MiB) never overshoots its share.
+        store.set_store_plan(
+            StorePlan {
+                whole: false,
+                expert_cap_bytes: 20 << 30,
+                row_cache_bytes: 384 * MIB,
+            },
+            5 << 30,
+        );
+        assert_eq!(store.cuda_raw_rows_budget(), 288 * MIB);
+
+        // Explicit small cache_limit overrides a larger store_plan.
+        store.set_cache_limit(192);
+        assert_eq!(store.cuda_raw_rows_budget(), 192);
+
+        // Unplanned store uses cache_limit directly.
+        store.store_plan = None;
+        store.set_cache_limit(1664 * MIB);
+        assert_eq!(store.cuda_raw_rows_budget(), 768 * MIB);
+        store.set_cache_limit(0);
+        assert_eq!(store.cuda_raw_rows_budget(), 256 * MIB);
+    }
+
+    #[test]
+    fn cuda_raw_rows_clock_eviction_keeps_hot_rows_and_tracks_bytes() {
+        let dir = TempDir::new("clock");
+        let path = write_q5_1_rows_gguf(&dir.0, 12);
+        let mut store = Store::open_fixture(&path, Some(&dir.0)).unwrap();
+        let name = "token_embd.weight";
+        let d = store.descriptor(name).unwrap().clone();
+        let row_bytes = d.row_bytes().unwrap() as usize;
+        assert_eq!(row_bytes, 24);
+
+        // Capacity = exactly 4 rows (96 bytes).
+        let cap_bytes = (4 * row_bytes) as u64;
+        store.set_cache_limit(cap_bytes);
+        assert_eq!(store.cuda_raw_rows_budget(), cap_bytes);
+
+        let check_values = |actual: &MxArray, ids: &[usize]| {
+            let expected: Vec<MxArray> = ids
+                .iter()
+                .map(|&id| d.import_rows(id, 1).unwrap().dense().unwrap())
+                .collect();
+            let expected = MxArray::concatenate_many(expected.iter().collect(), Some(0))
+                .unwrap()
+                .astype(DType::Float32)
+                .unwrap()
+                .to_float32()
+                .unwrap()
+                .to_vec();
+            let got = actual
+                .astype(DType::Float32)
+                .unwrap()
+                .to_float32()
+                .unwrap()
+                .to_vec();
+            assert_eq!(got, expected, "decoded mismatch for ids {ids:?}");
+        };
+
+        let check_accounting = |store: &Store| {
+            let sum: u64 = store
+                .cuda_raw_rows
+                .values()
+                .map(|e| e.bytes.len() as u64)
+                .sum();
+            assert_eq!(store.cuda_raw_rows_bytes, sum);
+            assert!(store.cuda_raw_rows_bytes <= cap_bytes);
+            assert_eq!(store.cuda_raw_rows_order.len(), store.cuda_raw_rows.len());
+        };
+
+        // 1. Fill cache to capacity with [0, 1, 2, 3].
+        let batch0 = store
+            .lookup_rows_cuda_batched(name, &[0, 1, 2, 3], 65535)
+            .unwrap();
+        check_values(&batch0, &[0, 1, 2, 3]);
+        check_accounting(&store);
+        assert_eq!(store.cuda_raw_rows.len(), 4);
+        assert_eq!(store.cuda_raw_rows_bytes, cap_bytes);
+        assert_eq!(store.lookup.misses(), 4);
+
+        // 2. Hit row 0 -> marks row 0 referenced without incrementing misses.
+        let hit0 = store
+            .lookup_rows_cuda_batched(name, &[0, 0], 65535)
+            .unwrap();
+        check_values(&hit0, &[0, 0]);
+        assert_eq!(store.lookup.misses(), 4);
+        assert!(store.cuda_raw_rows[&(name.to_string(), 0)].referenced);
+
+        // 3. Insert 2 cold rows [4, 5]: CLOCK gives row 0 a second chance and
+        //    evicts unreferenced cold rows 1 and 2 instead.
+        let batch1 = store
+            .lookup_rows_cuda_batched(name, &[4, 5], 65535)
+            .unwrap();
+        check_values(&batch1, &[4, 5]);
+        check_accounting(&store);
+        assert!(
+            raw_row_contains(&store.cuda_raw_rows, name, 0),
+            "hot row 0 must survive CLOCK eviction"
+        );
+        assert!(
+            !store.cuda_raw_rows[&(name.to_string(), 0)].referenced,
+            "second chance clears the reference bit"
+        );
+        assert!(!raw_row_contains(&store.cuda_raw_rows, name, 1));
+        assert!(!raw_row_contains(&store.cuda_raw_rows, name, 2));
+        assert!(raw_row_contains(&store.cuda_raw_rows, name, 3));
+        assert!(raw_row_contains(&store.cuda_raw_rows, name, 4));
+        assert!(raw_row_contains(&store.cuda_raw_rows, name, 5));
+        assert_eq!(store.lookup.misses(), 6);
+
+        // 4. Touch row 0 again, then overflow with 3 cold rows [6, 7, 8]:
+        //    unreferenced rows 3, 4, 5 are evicted while hot row 0 still survives.
+        let hit0_again = store.lookup_rows_cuda_batched(name, &[0], 65535).unwrap();
+        check_values(&hit0_again, &[0]);
+        assert_eq!(store.lookup.misses(), 6);
+        let batch2 = store
+            .lookup_rows_cuda_batched(name, &[6, 7, 8], 65535)
+            .unwrap();
+        check_values(&batch2, &[6, 7, 8]);
+        check_accounting(&store);
+        assert!(raw_row_contains(&store.cuda_raw_rows, name, 0));
+        assert!(!raw_row_contains(&store.cuda_raw_rows, name, 3));
+        assert!(!raw_row_contains(&store.cuda_raw_rows, name, 4));
+        assert!(!raw_row_contains(&store.cuda_raw_rows, name, 5));
+        assert_eq!(store.cuda_raw_rows.len(), 4);
+
+        // 5. Stop touching row 0 and flood with 4 fresh rows [9, 10, 11, 1]:
+        //    row 0 is now cold and gets evicted cleanly (no permanent pinning).
+        let batch3 = store
+            .lookup_rows_cuda_batched(name, &[9, 10, 11, 1], 65535)
+            .unwrap();
+        check_values(&batch3, &[9, 10, 11, 1]);
+        check_accounting(&store);
+        assert!(!raw_row_contains(&store.cuda_raw_rows, name, 0));
+        assert_eq!(store.cuda_raw_rows.len(), 4);
+        assert_eq!(store.cuda_raw_rows_bytes, cap_bytes);
     }
 }

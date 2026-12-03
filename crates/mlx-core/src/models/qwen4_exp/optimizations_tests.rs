@@ -382,10 +382,26 @@ fn p0_3_multilane_dflash2_batched_propose_and_verify_matches_solo_bit_for_bit() 
         let cols = want.shape_at(want.ndim().unwrap() - 1).unwrap() as usize;
         let rows_n = g.len() / cols;
         for r in 0..rows_n {
-            assert_eq!(
-                argmax(&g[r * cols..(r + 1) * cols]),
-                argmax(&w[r * cols..(r + 1) * cols]),
-                "{what}: row {r} argmax must match solo"
+            let gr = &g[r * cols..(r + 1) * cols];
+            let wr = &w[r * cols..(r + 1) * cols];
+            let ga = argmax(gr);
+            let wa = argmax(wr);
+            let row_max_err = gr
+                .iter()
+                .zip(wr.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            // At `count >= 5`, small unquantized BF16 projections (`width < 1024`)
+            // switch from per-row M=1 GEMV to batched M=11 GEMM (1 BF16 ULP
+            // reduction-order delta), which can break an exact 0-ULP tie in
+            // `want` (e.g. `want[36] == want[50] == 0.578125`). Require exact
+            // argmax match whenever `want`'s top-1 margin exceeds `2 * row_max_err`.
+            let tie_margin = (wr[wa as usize] - wr[ga as usize]).abs();
+            assert!(
+                ga == wa || tie_margin <= 2.0 * row_max_err,
+                "{what}: row {r} argmax must match solo (got={ga} want={wa}, want[wa]={}, want[ga]={}, row_max_err={row_max_err})",
+                wr[wa as usize],
+                wr[ga as usize],
             );
         }
     };
@@ -1376,7 +1392,37 @@ fn codex_p2_multilane_draft_memory_accounting_and_release_reclaim() {
     // Codex Round 3 P2: Pure autoregressive turns (`speculative == false`) and
     // deferred/unopened speculative candidates MUST NOT occupy the reserved
     // draft lane or cause the first speculative request to pay `per_extra_lane`.
-    let base_candidate = row + decoder::DRAFT_VERIFY_ROWS as u64 * row;
+    let verify_snapshots = inner.draft_verify_snapshot_bytes();
+    let cuda_zero_clone = !crate::accelerator::host_has_metal()
+        && super::super::cuda_paged_qsa_sm_supported()
+        && inner.decoder.weights.plan.direct
+        && inner.decoder.paged.is_some()
+        && inner.decoder.config.kv_format == crate::transformer::KvFormat::Bf16
+        && decoder::gdn_verify_batch_config_eligible(&inner.decoder.config)
+        && !inner.has_mtp;
+    if cuda_zero_clone && super::super::cuda_qwen4_fast_enabled() {
+        assert_eq!(
+            verify_snapshots, 0,
+            "direct paged BF16 CUDA fast DFlash2 must not charge 4 verify-row snapshots"
+        );
+    }
+    super::super::with_cuda_qwen4_fast(false, || {
+        assert_eq!(
+            inner.draft_verify_snapshot_bytes(),
+            decoder::DRAFT_VERIFY_ROWS as u64 * row,
+            "MLX_QWEN4_CUDA_FAST=0 must keep the 4-row verify snapshot charge"
+        );
+    });
+    if cuda_zero_clone {
+        super::super::with_cuda_qwen4_fast(true, || {
+            assert_eq!(
+                inner.draft_verify_snapshot_bytes(),
+                0,
+                "MLX_QWEN4_CUDA_FAST=1 on direct paged BF16 CUDA must drop verify snapshot charge"
+            );
+        });
+    }
+    let base_candidate = row + verify_snapshots;
     let ar_seq = 99u32;
     assert_eq!(
         inner.scheduled_state_candidate_bytes(ar_seq, prompts[0].len() as u32, false),
@@ -5268,4 +5314,402 @@ fn gdn_verify_batch_deferred_bit_exact_zero_ulp_vs_complete_gdn_metal() {
         );
     }
     assert_eq!(global_max_abs, 0.0);
+}
+
+/// Codex #2 regression: when CUDA async submission of dirty KV/index pool
+/// writes fails inside `lanes_pass` (`"qwen4::decoder::lanes"`) or
+/// `verify_lanes_pass` (`"qwen4::decoder::verify_lanes"`), `state.dirty` MUST
+/// remain `true` so `discard_pending_pool_writes()` invalidates every
+/// unevaluated pool-write view before physical blocks are recycled, and a fresh
+/// sequence reusing those exact freed physical blocks produces bit-identical
+/// prefill and decode logits.
+#[test]
+fn cuda_failed_async_pool_write_discards_dirty_writes_before_page_reuse() {
+    if !crate::accelerator::cuda_ops_available() {
+        return;
+    }
+    let _host = memory::scoped_fixture_host();
+    let p_a = prompt(40, 1);
+    let p_b = prompt(40, 5);
+    let p_reuse = prompt(40, 9);
+    let follow_toks = [7u32, 13u32];
+
+    // Clean reference for `p_reuse` + 2 decode steps on an untouched tiny pool.
+    let mut reference = direct_inner();
+    let cfg = reference.decoder.config.clone();
+    reference.decoder.paged = Some(paged::create_with_blocks(&cfg, 4, 4).unwrap());
+    let ref_pre = prefill_seq(&mut reference, 30, &p_reuse);
+    let mut ref_steps = Vec::with_capacity(follow_toks.len());
+    for &tok in &follow_toks {
+        let l = reference
+            .run_paged_decode_step_batched(&[(30, tok)])
+            .unwrap();
+        ref_steps.push(bits_f32(&l));
+    }
+    let ref_pre_bits: Vec<u32> = ref_pre.iter().map(|v| v.to_bits()).collect();
+
+    // Case 1: fail async pool-write submission in `lanes_pass` (`"qwen4::decoder::lanes"`).
+    // Tiny 4-block pool (2 blocks per 40-token seq) forces `seq 30` to reuse the
+    // exact physical blocks previously held by `seq 10` and `seq 20`.
+    {
+        let mut inner = direct_inner();
+        inner.decoder.paged = Some(paged::create_with_blocks(&cfg, 4, 4).unwrap());
+        let l10 = prefill_seq(&mut inner, 10, &p_a);
+        let l20 = prefill_seq(&mut inner, 20, &p_b);
+        let tok10 = argmax(&l10);
+        let tok20 = argmax(&l20);
+        assert_eq!(
+            inner
+                .decoder
+                .paged
+                .as_ref()
+                .unwrap()
+                .block_telemetry()
+                .unwrap()
+                .free_blocks,
+            0,
+            "all 4 physical blocks must be occupied before failure"
+        );
+
+        let err = {
+            let _fail = crate::array::fail_native_call_at(
+                "qwen4::decoder::lanes",
+                "injected_cuda_lanes_pool_write_fail",
+            );
+            inner
+                .run_paged_decode_step_batched(&[(10, tok10), (20, tok20)])
+                .err()
+                .expect("injected async_eval failure in lanes_pass must return Err")
+        };
+        assert!(
+            err.reason.contains("injected_cuda_lanes_pool_write_fail"),
+            "unexpected error: {}",
+            err.reason
+        );
+        // Dirty pool writes must have been invalidated (none left pending).
+        assert!(
+            inner
+                .decoder
+                .paged
+                .as_ref()
+                .unwrap()
+                .pending_pool_write_arrays_for_eval()
+                .is_empty(),
+            "failed lanes_pass must discard all dirty pending pool writes"
+        );
+        assert_eq!(
+            inner
+                .decoder
+                .paged
+                .as_ref()
+                .unwrap()
+                .block_telemetry()
+                .unwrap()
+                .free_blocks,
+            4,
+            "all 4 physical blocks must be freed for reuse"
+        );
+
+        let got_pre = prefill_seq(&mut inner, 30, &p_reuse);
+        let got_pre_bits: Vec<u32> = got_pre.iter().map(|v| v.to_bits()).collect();
+        assert_eq!(
+            got_pre_bits, ref_pre_bits,
+            "prefill reusing blocks after failed lanes_pass must be bit-identical"
+        );
+        for (idx, &tok) in follow_toks.iter().enumerate() {
+            let l = inner.run_paged_decode_step_batched(&[(30, tok)]).unwrap();
+            assert_eq!(
+                bits_f32(&l),
+                ref_steps[idx],
+                "decode step {idx} after failed lanes_pass must be bit-identical"
+            );
+        }
+    }
+
+    // Case 2: fail async pool-write submission in `verify_lanes_pass` (`"qwen4::decoder::verify_lanes"`).
+    {
+        let mut inner = direct_inner();
+        inner.decoder.paged = Some(paged::create_with_blocks(&cfg, 4, 4).unwrap());
+        let l10 = prefill_seq(&mut inner, 10, &p_a);
+        let l20 = prefill_seq(&mut inner, 20, &p_b);
+        let rows = [
+            ScheduledVerifyRow {
+                seq_id: 10,
+                first_position: p_a.len() as u32,
+                tokens: vec![argmax(&l10), 3, 5],
+                speculative: true,
+            },
+            ScheduledVerifyRow {
+                seq_id: 20,
+                first_position: p_b.len() as u32,
+                tokens: vec![argmax(&l20), 4, 6],
+                speculative: true,
+            },
+        ];
+        let err = {
+            let _fail = crate::array::fail_native_call_at(
+                "qwen4::decoder::verify_lanes",
+                "injected_cuda_verify_lanes_pool_write_fail",
+            );
+            inner
+                .run_scheduled_verify(&rows)
+                .err()
+                .expect("injected async_eval failure in verify_lanes must return Err")
+        };
+        assert!(
+            err.reason
+                .contains("injected_cuda_verify_lanes_pool_write_fail"),
+            "unexpected error: {}",
+            err.reason
+        );
+        assert!(
+            inner
+                .decoder
+                .paged
+                .as_ref()
+                .unwrap()
+                .pending_pool_write_arrays_for_eval()
+                .is_empty(),
+            "failed verify_lanes must discard all dirty pending pool writes"
+        );
+        inner.release_scheduled_cache(10).unwrap();
+        inner.release_scheduled_recurrent_for(10);
+        inner.release_scheduled_cache(20).unwrap();
+        inner.release_scheduled_recurrent_for(20);
+        assert_eq!(
+            inner
+                .decoder
+                .paged
+                .as_ref()
+                .unwrap()
+                .block_telemetry()
+                .unwrap()
+                .free_blocks,
+            4,
+            "all 4 physical blocks must be freed for reuse after verify_lanes failure"
+        );
+
+        let got_pre = prefill_seq(&mut inner, 30, &p_reuse);
+        let got_pre_bits: Vec<u32> = got_pre.iter().map(|v| v.to_bits()).collect();
+        assert_eq!(
+            got_pre_bits, ref_pre_bits,
+            "prefill reusing blocks after failed verify_lanes must be bit-identical"
+        );
+        for (idx, &tok) in follow_toks.iter().enumerate() {
+            let l = inner.run_paged_decode_step_batched(&[(30, tok)]).unwrap();
+            assert_eq!(
+                bits_f32(&l),
+                ref_steps[idx],
+                "decode step {idx} after failed verify_lanes must be bit-identical"
+            );
+        }
+    }
+}
+
+/// Codex #3 regression: `try_verify_scheduled_solo_tree` must reject ineligible
+/// sampled requests (`top_k > 256`, `top_k < 0`, `temperature = NaN`, and
+/// pinned `mtp_depth < full_depth`) cleanly with `Ok(None)` without reserving
+/// KV pages or advancing `req.rng`, while valid sampled params (`top_k = 64`,
+/// `temperature = 0.7`, `mtp_depth = 3`) enter and commit cleanly.
+#[test]
+fn cuda_scheduled_solo_sampled_tree_admission_and_fallback() {
+    use crate::engine::hybrid_scheduler::ScheduledSoloTreeVerifyRequest;
+    if !crate::accelerator::cuda_ops_available() {
+        return;
+    }
+    let _host = memory::scoped_fixture_host();
+    let (_dir, gguf_path) = super::build_cuda_full_geometry_fixture();
+    let store = weights::Store::open_fixture(&gguf_path, None).unwrap();
+    let c = gguf::config(&store).unwrap();
+    let vision = media::Vision::metadata(&serde_json::Value::Null, &store, &c).unwrap();
+    let mut decoder = decoder::Decoder::new(c.clone(), store).unwrap();
+    go_live(&mut decoder, 0);
+    assert!(decoder.weights.plan.direct);
+    decoder.paged = Some(paged::create_with_blocks(&c, 16, 16).unwrap());
+    decoder.register_cache_limit();
+    decoder.weights.publish_live();
+    decoder.residency_changed();
+    let mut inner = inner_over(decoder, vision, false);
+    let draft_temp = Temp::new();
+    let draft_dir = draft_temp.0.join("draft_2l");
+    crate::models::qwen3_5::dflash2::write_test_checkpoint(
+        &draft_dir,
+        &serde_json::json!({
+            "architectures": ["DFlash2DraftModel"],
+            "hidden_size": c.hidden_size,
+            "intermediate_size": 256,
+            "num_hidden_layers": 1,
+            "num_target_layers": c.num_hidden_layers,
+            "num_attention_heads": c.hidden_size / 64,
+            "num_key_value_heads": 8,
+            "head_dim": 64,
+            "vocab_size": c.vocab_size,
+            "rms_norm_eps": 1e-6,
+            "max_position_embeddings": 4096,
+            "sliding_window": 16,
+            "layer_types": ["sliding_attention"],
+            "is_causal": false,
+            "rope_theta": 10_000.0,
+            "dflash_config": {
+                "block_size": 8,
+                "conv_group_size": 16,
+                "conv_kernel_size": 2,
+                "mask_token_id": c.vocab_size - 1,
+                "selector_rank": 8,
+                "selector_top_k": 4,
+                "target_layer_ids": [0, 1],
+            },
+        }),
+    )
+    .unwrap();
+    let draft = decoder::load_draft(&draft_dir, &c).unwrap();
+    inner.set_draft(Some(draft)).unwrap();
+    let p: Vec<u32> = (0..16)
+        .map(|i| ((i * 7 + 3) % c.vocab_size) as u32)
+        .collect();
+    let seq = 1u32;
+    inner.scheduled_turn_opened(seq);
+    assert!(inner.begin_scheduled_speculation(seq, 0).unwrap());
+    let logits = prefill_seq(&mut inner, seq, &p);
+    let anchor = argmax(&logits);
+
+    let make_params = |temperature: f32, top_k: Option<i32>, mtp_depth: usize| {
+        let mut params = crate::engine::params::extract_chat_params(&ChatConfig {
+            temperature: Some(f64::from(temperature)),
+            top_k,
+            enable_mtp: Some(true),
+            mtp_depth: Some(mtp_depth as i32),
+            mtp_adaptive_depth: Some(false),
+            ..Default::default()
+        });
+        params.mtp_depth = mtp_depth;
+        if let Some(sc) = params.sampling_config.as_mut() {
+            sc.temperature = Some(f64::from(temperature));
+            sc.top_k = top_k;
+        }
+        params
+    };
+
+    let before_tokens = inner
+        .decoder
+        .paged
+        .as_ref()
+        .unwrap()
+        .request_tokens_for(seq)
+        .unwrap()
+        .len();
+    let before_free = inner
+        .decoder
+        .paged
+        .as_ref()
+        .unwrap()
+        .block_telemetry()
+        .unwrap()
+        .free_blocks;
+
+    let rejected_cases = [
+        ("top_k_gt_256", make_params(0.7, Some(512), 3)),
+        ("top_k_negative", make_params(0.7, Some(-1), 3)),
+        ("temp_nan", make_params(f32::NAN, Some(64), 3)),
+        (
+            "pinned_short_mtp_depth_sampled",
+            make_params(0.7, Some(64), 1),
+        ),
+        ("pinned_short_mtp_depth_greedy", make_params(0.0, None, 1)),
+    ];
+
+    use rand::RngExt;
+    for (label, params) in &rejected_cases {
+        let mut rng = rand::rngs::StdRng::seed_from_u64(0x1234_5678);
+        let mut expected_rng = rand::rngs::StdRng::seed_from_u64(0x1234_5678);
+        let res = inner
+            .try_verify_scheduled_solo_tree(ScheduledSoloTreeVerifyRequest {
+                seq_id: seq,
+                anchor,
+                first_position: p.len() as u32,
+                max_nodes: 16,
+                max_depth: 15,
+                token_history: &p,
+                params,
+                suppressed_open_token: None,
+                stop_tokens: &[],
+                rng: &mut rng,
+            })
+            .unwrap();
+        assert!(
+            res.is_none(),
+            "{label}: ineligible solo tree request must return Ok(None)"
+        );
+        assert_eq!(
+            rng.random::<u64>(),
+            expected_rng.random::<u64>(),
+            "{label}: rejected solo tree request must not consume req.rng"
+        );
+        assert_eq!(
+            inner
+                .decoder
+                .paged
+                .as_ref()
+                .unwrap()
+                .request_tokens_for(seq)
+                .unwrap()
+                .len(),
+            before_tokens,
+            "{label}: rejected solo tree request must not record KV tokens"
+        );
+        assert_eq!(
+            inner
+                .decoder
+                .paged
+                .as_ref()
+                .unwrap()
+                .block_telemetry()
+                .unwrap()
+                .free_blocks,
+            before_free,
+            "{label}: rejected solo tree request must not reserve KV blocks"
+        );
+    }
+
+    // Valid sampled params (`temperature = 0.7`, `top_k = 64`, `mtp_depth = 3`)
+    // MUST enter scheduled solo sampled VerifyTree and commit cleanly!
+    let valid_params = make_params(0.7, Some(64), 3);
+    let mut rng = rand::rngs::StdRng::seed_from_u64(0xCAFE_BABE);
+    let res = inner
+        .try_verify_scheduled_solo_tree(ScheduledSoloTreeVerifyRequest {
+            seq_id: seq,
+            anchor,
+            first_position: p.len() as u32,
+            max_nodes: 16,
+            max_depth: 15,
+            token_history: &p,
+            params: &valid_params,
+            suppressed_open_token: None,
+            stop_tokens: &[],
+            rng: &mut rng,
+        })
+        .unwrap()
+        .expect("valid sampled params (top_k=64, temp=0.7, mtp_depth=3) must enter scheduled solo sampled VerifyTree");
+    assert!(
+        res.tree.tree_nodes >= 2,
+        "scheduled solo sampled VerifyTree must verify >= 2 nodes, got {}",
+        res.tree.tree_nodes
+    );
+    assert!(
+        res.trailing_empty_row_error.is_none(),
+        "valid sampled tree walk must have no trailing empty-row error"
+    );
+    inner
+        .commit_scheduled_solo_verify_tree(
+            seq,
+            &res.tree.accepted_nodes,
+            res.tree.is_contiguous_prefix,
+            &res.tree.emitted_tokens,
+        )
+        .unwrap();
+    assert_eq!(
+        inner.decoder.history.len(),
+        p.len() + res.tree.accepted_nodes.len(),
+        "committed solo sampled VerifyTree must advance decoder history"
+    );
 }

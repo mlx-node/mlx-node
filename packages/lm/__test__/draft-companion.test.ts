@@ -22,6 +22,7 @@ import {
   isHy4Dfly2DraftDirectory,
   isInkling2DSparkGguf,
   isInkling2MtpSafetensors,
+  QWEN38_FLASH_NEXT_DFLASH2,
 } from '../src/draft-companion.js';
 
 describe('DFlash2 companion discovery', () => {
@@ -117,13 +118,14 @@ describe('DFlash2 companion discovery', () => {
     expect(findDFlash2Draft(moe, 'qwen3_5_moe')).toBe(embedded);
   });
 
-  it('allows a renamed MoE target to opt in with an embedded draft', () => {
+  it('allows renamed MoE and Flash Next targets to opt in with an embedded draft', () => {
     const renamed = join(root, 'ornith');
     mkdirSync(renamed);
     const embedded = join(renamed, 'draft');
     writeDraft(embedded);
     expect(findDFlash2Draft(renamed, 'qwen3_5_moe')).toBe(embedded);
-    expect(findDFlash2Draft(renamed, 'qwen4_exp')).toBeUndefined();
+    expect(findDFlash2Draft(renamed, 'qwen4_exp')).toBe(embedded);
+    expect(findDFlash2Draft(renamed, 'qwen3')).toBeUndefined();
   });
 
   it('pairs a companion living behind a directory symlink', () => {
@@ -765,5 +767,95 @@ describe('Hy4-flash DFly2-B6 companion discovery and precedence', () => {
     expect(findExternalHy4Dfly2Draft(variantGguf, modelsStore)).toBe(siblingDfly2);
     // `findHy4Dfly2Draft` preserves colocated `<modelDir>/draft/` > `modelsDir` > sibling precedence.
     expect(findHy4Dfly2Draft(variantGguf, modelsStore)).toBe(colocatedDraft);
+  });
+});
+
+describe('Qwen3.8-Flash-Next (qwen4_exp) DFlash2 companion discovery', () => {
+  let root: string;
+  let modelsStore: string;
+  let repoDir: string;
+  let quantDir: string;
+  let splitGguf: string;
+  let companionDir: string;
+
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'mlx-flash-next-draft-'));
+    modelsStore = join(root, 'models');
+    repoDir = join(modelsStore, 'qwen3.8-flash-next-gguf');
+    quantDir = join(repoDir, 'UD-Q4_K_XL');
+    splitGguf = join(quantDir, 'Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf');
+    companionDir = join(modelsStore, 'qwen3.8-flash-next-dflash2');
+    mkdirSync(quantDir, { recursive: true });
+    writeFileSync(splitGguf, 'gguf');
+  });
+
+  afterEach(() => rmSync(root, { recursive: true, force: true }));
+
+  function writeFlashNextDraft(path = companionDir, config: Record<string, unknown> = {}): void {
+    mkdirSync(path, { recursive: true });
+    writeFileSync(
+      join(path, 'config.json'),
+      JSON.stringify({
+        architectures: ['DFlash2DraftModel'],
+        hidden_size: 2560,
+        num_target_layers: 48,
+        ...config,
+      }),
+    );
+    writeFileSync(join(path, 'model.safetensors'), 'weights');
+  }
+
+  it('maps Qwen3.8-Flash-Next target paths (including two-level split GGUFs) to QWEN38_FLASH_NEXT_DFLASH2', () => {
+    expect(draftCompanionForModel(splitGguf, 'qwen4_exp')).toEqual(QWEN38_FLASH_NEXT_DFLASH2);
+    expect(draftCompanionForModel(join(quantDir, 'weights-00001-of-00004.gguf'), 'qwen4_exp')).toEqual(
+      QWEN38_FLASH_NEXT_DFLASH2,
+    );
+    expect(draftCompanionForModel(repoDir, 'qwen4_exp')).toEqual(QWEN38_FLASH_NEXT_DFLASH2);
+    expect(draftCompanionForModel(splitGguf, 'qwen3_5')).toBeUndefined();
+    expect(draftCompanionForModel(join(modelsStore, 'other-model'), 'qwen4_exp')).toBeUndefined();
+  });
+
+  it('discovers two-level split GGUF companions with <modelDir>/draft > <repoDir>/draft > <modelsDir>/qwen3.8-flash-next-dflash2 precedence', () => {
+    expect(findDFlash2Draft(splitGguf, 'qwen4_exp')).toBeUndefined();
+    expect(findDFlash2Draft(splitGguf, 'qwen4_exp', modelsStore)).toBeUndefined();
+
+    writeFlashNextDraft(companionDir);
+    expect(isDraftCompanion(companionDir, 'qwen4_exp')).toBe(true);
+    expect(findDFlash2Draft(splitGguf, 'qwen4_exp')).toBe(companionDir);
+    expect(findDFlash2Draft(splitGguf, 'qwen4_exp', modelsStore)).toBe(companionDir);
+
+    const repoEmbedded = join(repoDir, 'draft');
+    writeFlashNextDraft(repoEmbedded);
+    expect(findDFlash2Draft(splitGguf, 'qwen4_exp')).toBe(repoEmbedded);
+    expect(findDFlash2Draft(splitGguf, 'qwen4_exp', modelsStore)).toBe(repoEmbedded);
+
+    const quantEmbedded = join(quantDir, 'draft');
+    writeFlashNextDraft(quantEmbedded);
+    expect(findDFlash2Draft(splitGguf, 'qwen4_exp')).toBe(quantEmbedded);
+    expect(findDFlash2Draft(splitGguf, 'qwen4_exp', modelsStore)).toBe(quantEmbedded);
+  });
+
+  it('enforces standalone-store isolation and geometry matching for embedded drafts in shared GGUF stores', () => {
+    // Companion sits ABOVE generic standalone `models/` store -> must NOT escape when modelsDir is omitted.
+    const aboveStore = join(root, 'qwen3.8-flash-next-dflash2');
+    writeFlashNextDraft(aboveStore);
+    const standalone = join(modelsStore, 'Qwen3.8-Flash-Next-UD-Q4_K_XL.gguf');
+    writeFileSync(standalone, 'gguf');
+    expect(findDFlash2Draft(standalone, 'qwen4_exp')).toBeUndefined();
+
+    // A mismatched dense DFlash2 draft in a generic standalone store must not attach to qwen4_exp.
+    const storeEmbedded = join(modelsStore, 'draft');
+    writeFlashNextDraft(storeEmbedded, { hidden_size: 5120, num_target_layers: 64 });
+    expect(findDFlash2Draft(standalone, 'qwen4_exp')).toBeUndefined();
+
+    // Matching qwen4_exp geometry (hidden_size=2560, num_target_layers=48) does attach.
+    writeFlashNextDraft(storeEmbedded, { hidden_size: 2560, num_target_layers: 48 });
+    expect(findDFlash2Draft(standalone, 'qwen4_exp')).toBe(storeEmbedded);
+
+    // Explicit modelsDir stays authoritative for two-level repo GGUFs too.
+    rmSync(storeEmbedded, { recursive: true });
+    writeFlashNextDraft(companionDir);
+    expect(findDFlash2Draft(splitGguf, 'qwen4_exp', quantDir)).toBeUndefined();
+    expect(findDFlash2Draft(splitGguf, 'qwen4_exp', modelsStore)).toBe(companionDir);
   });
 });

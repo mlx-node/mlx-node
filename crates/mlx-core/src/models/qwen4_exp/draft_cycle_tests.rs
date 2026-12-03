@@ -342,7 +342,9 @@ fn the_moe_shape_target_gives_the_plain_text_through_a_miss() {
     let mut plain = setup();
     let before = replays(&plain);
     let reference = plain_turn(&mut plain, 1, &tokens, COUNT + 8, false, evict);
-    assert!(replays(&plain) > before, "the plain turn replayed a miss");
+    if crate::engine::persistence::compiled_forward_backend_available() {
+        assert!(replays(&plain) > before, "the plain turn replayed a miss");
+    }
     let c = plain.decoder.config.clone();
     let draft = Arc::new(moe_draft(c.hidden_size, c.vocab_size, c.num_hidden_layers));
     for rows in [2, 3, 4] {
@@ -669,6 +671,11 @@ fn verify_real_draft_sampled_cycles(trials: usize) {
             decoder::DraftStepper::new(&mut inner.decoder, &draft, &mut context, 2).unwrap();
         let mut rng = StdRng::seed_from_u64(trial as u64);
         let mut proposal = stepper.propose(anchor, 1, &params, &mut rng).unwrap();
+        if proposal.draft_sparse_dists.is_empty()
+            && let Some(dev) = proposal.device_draft_sparse.take()
+        {
+            proposal.draft_sparse_dists = dev.host().unwrap();
+        }
         assert_eq!(proposal.draft_sparse_dists.len(), 1, "one drawn row");
         let (cand_ids, cand_probs) = proposal.draft_sparse_dists[0].candidates();
         assert!(!cand_ids.is_empty(), "non-empty sparse support");

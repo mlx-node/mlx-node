@@ -320,3 +320,385 @@ fn a_state_keeps_the_live_headroom_a_pass_checks() {
         true
     ));
 }
+
+/// Codex #4 regression: long-context CUDA `prefill_scratch` must price the
+/// full flat MLX-graph QSA scratch whenever `MLX_QWEN4_CUDA_FAST=0` or any
+/// tiled paged-QSA precondition (`kv_format`, `head_dim`, `indexer_*`) fails,
+/// and only use the compact tiled estimate when `cuda_qwen4_fast_enabled()`
+/// and all kernel preconditions hold.
+#[test]
+fn cuda_memory_planner_prefill_scratch_respects_cuda_fast_and_geometry() {
+    if !crate::accelerator::cuda_ops_available() || crate::accelerator::host_has_metal() {
+        return;
+    }
+    let mut c = flash_next_config();
+    c.kv_format = crate::transformer::KvFormat::Bf16;
+
+    // Baseline flat MLX-graph scratch (without tiled CUDA QSA).
+    let flat_baseline = prefill_scratch(&c, 1024, 32_768);
+
+    with_tiled_cuda_prefill_scratch(true, || {
+        let fast_tiled =
+            super::super::with_cuda_qwen4_fast(true, || prefill_scratch(&c, 1024, 32_768));
+        let fast_off =
+            super::super::with_cuda_qwen4_fast(false, || prefill_scratch(&c, 1024, 32_768));
+        assert_eq!(
+            fast_off, flat_baseline,
+            "MLX_QWEN4_CUDA_FAST=0 must price full flat MLX-graph QSA scratch"
+        );
+        assert!(
+            fast_off > fast_tiled.saturating_add(256 << 20),
+            "full flat graph QSA scratch at 32k ({fast_off}) must exceed tiled CUDA QSA estimate ({fast_tiled}) by >256 MiB"
+        );
+        let fast_tiled_256k =
+            super::super::with_cuda_qwen4_fast(true, || prefill_scratch(&c, 1024, 262_144));
+        let fast_off_256k =
+            super::super::with_cuda_qwen4_fast(false, || prefill_scratch(&c, 1024, 262_144));
+        assert!(
+            fast_off_256k > fast_tiled_256k.saturating_mul(3),
+            "full flat graph QSA scratch at 256k ({fast_off_256k}) must be >3x tiled CUDA QSA estimate ({fast_tiled_256k})"
+        );
+
+        // Unsupported geometry / KV format must also fall back to full flat scratch.
+        let mut int8_cfg = c.clone();
+        int8_cfg.kv_format = crate::transformer::KvFormat::Int8;
+        assert_eq!(
+            super::super::with_cuda_qwen4_fast(true, || prefill_scratch(&int8_cfg, 1024, 32_768)),
+            flat_baseline,
+            "Int8 kv_format must price full flat graph QSA scratch"
+        );
+
+        let mut bad_head_dim = c.clone();
+        bad_head_dim.head_dim = 128;
+        let expected_bad_head_dim =
+            with_tiled_cuda_prefill_scratch(false, || prefill_scratch(&bad_head_dim, 1024, 32_768));
+        assert_eq!(
+            super::super::with_cuda_qwen4_fast(true, || prefill_scratch(
+                &bad_head_dim,
+                1024,
+                32_768
+            )),
+            expected_bad_head_dim,
+            "head_dim=128 must price full flat graph QSA scratch"
+        );
+
+        let mut bad_budget = c.clone();
+        bad_budget.indexer_budget = 4096; // topk = 1024 > 512
+        let expected_bad_budget =
+            with_tiled_cuda_prefill_scratch(false, || prefill_scratch(&bad_budget, 1024, 32_768));
+        assert_eq!(
+            super::super::with_cuda_qwen4_fast(true, || prefill_scratch(&bad_budget, 1024, 32_768)),
+            expected_bad_budget,
+            "indexer_budget=4096 (topk > 512) must price full flat graph QSA scratch"
+        );
+
+        // Round-3 #3: with MLX_QWEN4_PAGED=0 (flat CUDA), flat sparse QSA requires
+        // indexer_budget == 2048; indexer_budget=1024 must price full flat graph scratch
+        // when paged is off, while still using tiled scratch when paged is on.
+        let mut budget_1024 = c.clone();
+        budget_1024.indexer_budget = 1024;
+        let expected_flat_1024 =
+            with_tiled_cuda_prefill_scratch(false, || prefill_scratch(&budget_1024, 1024, 32_768));
+        let paged_on_1024 = super::super::with_paged_cuda_enabled(true, || {
+            super::super::with_cuda_qwen4_fast(true, || prefill_scratch(&budget_1024, 1024, 32_768))
+        });
+        let paged_off_1024 = super::super::with_paged_cuda_enabled(false, || {
+            super::super::with_cuda_qwen4_fast(true, || prefill_scratch(&budget_1024, 1024, 32_768))
+        });
+        assert_eq!(
+            paged_off_1024, expected_flat_1024,
+            "MLX_QWEN4_PAGED=0 with indexer_budget=1024 must price full flat graph QSA scratch"
+        );
+        assert!(
+            paged_off_1024 > paged_on_1024.saturating_add(256 << 20),
+            "paged-off budget=1024 ({paged_off_1024}) must exceed paged-on tiled ({paged_on_1024}) by >256 MiB"
+        );
+
+        // Round-5 #1: non-BF16 activations (FP16/FP32 checkpoint) must price
+        // full flat graph QSA scratch even with BF16 KV and CUDA fast enabled.
+        let mut fp16_act = c.clone();
+        fp16_act.activation_bf16 = false;
+        assert_eq!(
+            super::super::with_cuda_qwen4_fast(true, || prefill_scratch(&fp16_act, 1024, 32_768)),
+            flat_baseline,
+            "FP16/FP32 activation checkpoint must price full flat graph QSA scratch"
+        );
+        assert_eq!(
+            super::super::with_cuda_qwen4_fast(true, || planned_prefill_chunk(&fp16_act)),
+            super::super::MAX_PREFILL_CHUNK,
+            "FP16/FP32 activation checkpoint must keep MAX_PREFILL_CHUNK"
+        );
+
+        // Round-5 #2 & Round-6 #3: incompatible paged pool geometries
+        // (`indexer_compress_ratio=3` or `head_dim=160` rejected by
+        // `PagedAttentionConfig::validate`) must fall back cleanly to flat KV.
+        let mut ratio3 = c.clone();
+        ratio3.indexer_compress_ratio = 3;
+        ratio3.indexer_budget = 1536;
+        assert!(
+            !super::super::paged_backend_enabled_for_config(&ratio3),
+            "CUDA must keep indexer_compress_ratio=3 on flat KV"
+        );
+        let mut hd160 = c.clone();
+        hd160.head_dim = 160;
+        assert!(
+            !super::super::paged_backend_enabled_for_config(&hd160),
+            "CUDA must keep unsupported pool head_dim=160 on flat KV"
+        );
+
+        // Round-6 #2: media/MRoPE turns (`allow_tiled=false`) must price full
+        // graph QSA scratch even on flat CUDA with BF16 activations.
+        assert_eq!(
+            super::super::with_cuda_qwen4_fast(true, || {
+                prefill_scratch_with_tiled(&c, 1024, 32_768, false)
+            }),
+            flat_baseline,
+            "media turn (allow_tiled=false) must price full graph QSA scratch"
+        );
+    });
+}
+
+/// Round-2 High #1 regression: `load_plan::transient`, `planned_prefill_chunk`,
+/// `Decoder::adopt_plan`, and `Decoder::prefill_rows_at` share one unified
+/// chunk limit (default 4096 paged CUDA, override up to 8192), and runtime
+/// `prefill_rows_at` strictly caps execution within `planned_scratch` even
+/// under a tight ceiling or when `MLX_QWEN4_CUDA_FAST=0` triggers flat graph
+/// fallback scratch.
+#[test]
+fn cuda_unified_prefill_chunk_respects_planned_scratch_ceiling() {
+    if !crate::accelerator::cuda_ops_available() || crate::accelerator::host_has_metal() {
+        return;
+    }
+    let mut c = flash_next_config();
+    c.kv_format = crate::transformer::KvFormat::Bf16;
+
+    with_tiled_cuda_prefill_scratch(true, || {
+        // 1. Default paged CUDA chunk (4096) matches load_plan::transient and adopt_plan.
+        let expected_default = if super::super::paged_backend_enabled_for_config(&c) {
+            4096
+        } else {
+            8192
+        };
+        super::super::with_cuda_qwen4_fast(true, || {
+            with_cuda_planned_prefill_chunk(None, || {
+                assert_eq!(planned_prefill_chunk(&c), expected_default);
+                let priced = super::super::load_plan::transient(&c, 65_536);
+                assert_eq!(priced, prefill_scratch(&c, expected_default, 65_536));
+
+                let (mut decoder, _) = super::super::tests::tiny_decoder();
+                decoder.config = std::sync::Arc::new(c.clone());
+                decoder.weights.plan.direct = true;
+                decoder.adopt_plan(65_536, 65_536);
+                assert_eq!(decoder.prefill_chunk_size, expected_default);
+                assert_eq!(decoder.prefill_rows_at(0), expected_default);
+                assert_eq!(decoder.planned_scratch, Some(priced));
+            });
+
+            // 2. Max chunk override (8192): load_plan and decoder stay unified,
+            //    and a tight planned_scratch caps prefill_rows_at within budget.
+            with_cuda_planned_prefill_chunk(Some(8192), || {
+                assert_eq!(planned_prefill_chunk(&c), 8192);
+                let priced_8k = super::super::load_plan::transient(&c, 65_536);
+                assert_eq!(priced_8k, prefill_scratch(&c, 8192, 65_536));
+
+                let (mut decoder, _) = super::super::tests::tiny_decoder();
+                decoder.config = std::sync::Arc::new(c.clone());
+                decoder.weights.plan.direct = true;
+                decoder.adopt_plan(65_536, 65_536);
+                assert_eq!(decoder.prefill_chunk_size, 8192);
+                assert_eq!(decoder.prefill_rows_at(0), 8192);
+                assert_eq!(decoder.planned_scratch, Some(priced_8k));
+
+                let history = 32_768;
+                let tight_budget = prefill_scratch(&c, 2048, history + 8192);
+                decoder.planned_scratch = Some(tight_budget);
+                let capped = decoder.prefill_rows_at(history);
+                assert!(
+                    (2048..8192).contains(&capped),
+                    "expected 2048 <= capped < 8192, got {capped}"
+                );
+                assert_eq!(capped % super::super::prefix_state::BLOCK_ROWS, 0);
+                assert!(
+                    prefill_scratch(&c, capped, history + capped) <= tight_budget,
+                    "capped rows ({capped}) must stay within tight_budget ({tight_budget})"
+                );
+            });
+        });
+
+        // 3. Flat graph fallback (`MLX_QWEN4_CUDA_FAST=0`): a decoder whose
+        //    planned_scratch was reserved for tiled 4096-row CUDA scratch must
+        //    shrink prefill_rows_at so flat fallback scratch stays <= budget.
+        let (decoder, tiled_budget) = super::super::with_cuda_qwen4_fast(true, || {
+            with_cuda_planned_prefill_chunk(Some(4096), || {
+                let (mut d, _) = super::super::tests::tiny_decoder();
+                d.config = std::sync::Arc::new(c.clone());
+                d.weights.plan.direct = true;
+                d.adopt_plan(65_536, 65_536);
+                let budget = d.planned_scratch.unwrap();
+                assert_eq!(d.prefill_chunk_size, 4096);
+                (d, budget)
+            })
+        });
+        super::super::with_cuda_qwen4_fast(false, || {
+            assert_eq!(planned_prefill_chunk(&c), super::super::MAX_PREFILL_CHUNK);
+            let history = 65_536;
+            assert!(
+                prefill_scratch(&c, 4096, history + 4096) > tiled_budget,
+                "flat fallback 4096-row scratch at 65k must exceed tiled 4096-row budget"
+            );
+            let capped = decoder.prefill_rows_at(history);
+            assert!(
+                capped < 4096,
+                "prefill_rows_at must cap below 4096 under flat fallback scratch, got {capped}"
+            );
+            assert!(
+                prefill_scratch(&c, capped, history + capped) <= tiled_budget,
+                "flat fallback scratch at capped rows ({capped}) must fit planned_scratch ({tiled_budget})"
+            );
+        });
+    });
+}
+
+/// Regression for RTX Spark N1X 118.49 GiB unified host: tiled CUDA BF16/INT8
+/// 4096-row prefill scratch must not overcount Metal FP32/dense-SDPA scratch
+/// (~6.16 GiB) and force `select_residency` out of 512/512 Direct mode into
+/// Partial slots when DFlash2 + SSD cache are active beside 28.2 GiB live RAM.
+#[test]
+fn cuda_tiled_bf16_prefill_scratch_admits_direct_residency_on_spark_128gb() {
+    if !crate::accelerator::cuda_ops_available() || crate::accelerator::host_has_metal() {
+        return;
+    }
+    let mut c = flash_next_config();
+    c.kv_format = crate::transformer::KvFormat::Bf16;
+    c.activation_bf16 = true;
+
+    with_tiled_cuda_prefill_scratch(true, || {
+        super::super::with_cuda_qwen4_fast(true, || {
+            with_cuda_planned_prefill_chunk(Some(4096), || {
+                let scratch_64k = prefill_scratch(&c, 4096, 65_536);
+                let scratch_256k = prefill_scratch(&c, 4096, 262_144);
+                // Real peak is ~1.05 GiB; tiled estimate stays ~1.46-1.48 GiB
+                // (vs ~6.16 GiB Metal FP32 overcount).
+                assert!(
+                    scratch_64k > gib(1.1) && scratch_64k < gib(1.7),
+                    "expected tiled 4096-row scratch at 64k in 1.1..1.7 GiB, got {} MiB",
+                    scratch_64k >> 20
+                );
+                assert!(
+                    scratch_256k > scratch_64k && scratch_256k < gib(1.75),
+                    "expected tiled 4096-row scratch at 256k < 1.75 GiB, got {} MiB",
+                    scratch_256k >> 20
+                );
+
+                // Verify RTX Spark 118.49 GiB host with 28.2 GiB live memory,
+                // DFlash2 draft (~1.08 GiB weights + lane), SSD staging (~0.25 GiB),
+                // and 4 GiB margin still clears 73.1 GiB direct expert banks.
+                let spark = HostMemory {
+                    physical: gib(118.49),
+                    free: gib(90.29),
+                    anonymous: gib(28.2),
+                    ..HostMemory::default()
+                };
+                // store_fixed (5.42) + draft_weights (0.50) + row_cache (1.62)
+                // + disk_staging (0.24) + KV(64K) (1.55) + lane_state (1.01)
+                // + states_reserve (0.33) + transient(4096, 64K) (~1.46)
+                let anonymous_need =
+                    gib(5.42 + 0.50 + 1.62 + 0.24 + 1.55 + 1.01 + 0.33) + scratch_64k;
+                let gate = bank_gate(&spark, anonymous_need, DIRECT_MARGIN);
+                assert!(
+                    gate.bank_budget >= gib(73.15),
+                    "Spark Direct residency bank_budget {:.2} GiB must clear 73.15 GiB banks (need {:.2} GiB)",
+                    gate.bank_budget as f64 / (1u64 << 30) as f64,
+                    anonymous_need as f64 / (1u64 << 30) as f64,
+                );
+            });
+        });
+    });
+}
+
+/// Fix 3 regression: at `total_blocks >= max_blocks`, `PoolCharge::bytes()`
+/// omits `growth_copy_bytes` (`total * P / L`), so shrinking below `max_blocks`
+/// re-enables the growth copy and can *increase* `PoolCharge::bytes()`.
+/// `pool_release_requirements` must compute the exact `min_positive` release
+/// to strictly beat `before` and `effective_want` to clear `shortfall`.
+#[test]
+fn pool_release_requirements_guards_max_blocks_growth_copy_cliff() {
+    let full_layers = 12usize;
+    let physical = 768 * 1024u64; // 768 KiB BF16 Flash Next block
+    let max_blocks = 19_642u64;
+    let shortfall = 500 * (1u64 << 20);
+
+    // Off-cliff (`total < max`): shrinking monotonically lowers `PoolCharge::bytes()`.
+    let off_cliff = PoolCharge {
+        total_blocks: max_blocks - 1,
+        max_blocks,
+        physical_block_bytes: physical,
+        growth_copy_bytes: (max_blocks - 1) * physical / full_layers as u64,
+    };
+    assert_eq!(
+        pool_release_requirements(&off_cliff, full_layers, shortfall),
+        (shortfall, 1)
+    );
+    assert_eq!(
+        pool_release_requirements(&off_cliff, full_layers, 0),
+        (0, 1)
+    );
+
+    // On-cliff (`total == max`): releasing `< min_positive` increases `PoolCharge::bytes()`,
+    // releasing `min_positive` strictly decreases it, and releasing `effective_want`
+    // clears the full `shortfall`.
+    let on_cliff = PoolCharge {
+        total_blocks: max_blocks,
+        max_blocks,
+        physical_block_bytes: physical,
+        growth_copy_bytes: max_blocks * physical / full_layers as u64,
+    };
+    let before = on_cliff.bytes();
+    assert_eq!(before, max_blocks * physical);
+    assert_eq!(pool_release_requirements(&on_cliff, full_layers, 0), (0, 1));
+
+    let (effective_want, min_positive) =
+        pool_release_requirements(&on_cliff, full_layers, shortfall);
+    assert!(
+        min_positive > (1100 << 20),
+        "expected Spark cliff min_positive > 1100 MiB, got {} MiB",
+        min_positive >> 20
+    );
+    assert!(effective_want >= min_positive && effective_want > shortfall);
+
+    let post_charge = |released: u64| {
+        let new_pool = before.saturating_sub(released);
+        new_pool.saturating_add(new_pool / full_layers as u64)
+    };
+    assert!(
+        post_charge(min_positive - 1) >= before,
+        "releasing min_positive - 1 must NOT beat the pre-shrink cliff charge"
+    );
+    assert!(
+        post_charge(min_positive) < before,
+        "releasing min_positive must strictly beat the pre-shrink cliff charge"
+    );
+    assert!(
+        post_charge(effective_want) <= before.saturating_sub(shortfall),
+        "releasing effective_want must reduce pool charge by at least shortfall"
+    );
+}
+
+/// Codex Fix 1 regression: native CUDA BF16 paged QSA kernels (`qwen4_qsa_paged.cu.inc`)
+/// rely on Ampere+ `cp.async` and BF16 Tensor Core instructions (SM 8.0+), so the SM
+/// capability predicate must reject unknown / pre-Ampere GPUs (e.g. SM 7.5 Turing) and
+/// accept SM 8.0+ (Ampere, Ada, Hopper, Blackwell).
+#[test]
+fn cuda_sm_supports_paged_qsa_requires_ampere_or_newer() {
+    use super::super::cuda_sm_supports_paged_qsa;
+
+    assert!(!cuda_sm_supports_paged_qsa(None));
+    assert!(!cuda_sm_supports_paged_qsa(Some((6, 1))));
+    assert!(!cuda_sm_supports_paged_qsa(Some((7, 0))));
+    assert!(!cuda_sm_supports_paged_qsa(Some((7, 5))));
+    assert!(cuda_sm_supports_paged_qsa(Some((8, 0))));
+    assert!(cuda_sm_supports_paged_qsa(Some((8, 6))));
+    assert!(cuda_sm_supports_paged_qsa(Some((8, 9))));
+    assert!(cuda_sm_supports_paged_qsa(Some((9, 0))));
+    assert!(cuda_sm_supports_paged_qsa(Some((12, 1))));
+}

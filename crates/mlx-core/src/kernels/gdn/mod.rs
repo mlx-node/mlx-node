@@ -212,8 +212,44 @@ pub(crate) fn fused_step_deferred_with_gate(
     tiled_heads: bool,
     sigmoid_gate: bool,
 ) -> Result<Option<(MxArray, MxArray)>> {
+    fused_step_deferred_with_gate_inplace(
+        q,
+        k,
+        v,
+        g,
+        beta,
+        state_base,
+        pending,
+        z,
+        norm_weight,
+        eps,
+        tiled_heads,
+        sigmoid_gate,
+        None,
+    )
+}
+
+/// Deferred-fold CUDA fused GDN step with explicit `sigmoid_gate` selector and
+/// optional in-place `state_dst` aliasing when `prev_keep > 0`.
+#[inline]
+#[allow(dead_code, clippy::too_many_arguments)]
+pub(crate) fn fused_step_deferred_with_gate_inplace(
+    q: &MxArray,
+    k: &MxArray,
+    v: &MxArray,
+    g: &MxArray,
+    beta: &MxArray,
+    state_base: &MxArray,
+    pending: Option<(&MxArray, &MxArray, &MxArray, &MxArray, i32)>,
+    z: &MxArray,
+    norm_weight: &MxArray,
+    eps: f32,
+    tiled_heads: bool,
+    sigmoid_gate: bool,
+    state_dst: Option<&MxArray>,
+) -> Result<Option<(MxArray, MxArray)>> {
     match active_backend() {
-        ActiveBackend::CudaGpu => cuda::fused_step_deferred_with_gate(
+        ActiveBackend::CudaGpu => cuda::fused_step_deferred_with_gate_inplace(
             q,
             k,
             v,
@@ -226,6 +262,7 @@ pub(crate) fn fused_step_deferred_with_gate(
             eps,
             tiled_heads,
             sigmoid_gate,
+            state_dst,
         ),
         ActiveBackend::MetalGpu | ActiveBackend::Cpu => Ok(None),
     }
@@ -300,8 +337,53 @@ pub(crate) fn tree_step_deferred_with_gate(
     tiled_heads: bool,
     sigmoid_gate: bool,
 ) -> Result<Option<(MxArray, MxArray)>> {
+    tree_step_deferred_with_gate_inplace(
+        q,
+        k,
+        v,
+        g,
+        beta,
+        state_base,
+        pending,
+        parent,
+        z,
+        norm_weight,
+        eps,
+        tiled_heads,
+        sigmoid_gate,
+        None,
+    )
+}
+
+/// Tree-verify CUDA fused GDN step with deferred fold, explicit `sigmoid_gate`
+/// selector, and optional in-place `state_dst` aliasing when `prev_keep > 0`.
+#[inline]
+#[allow(dead_code, clippy::too_many_arguments)]
+pub(crate) fn tree_step_deferred_with_gate_inplace(
+    q: &MxArray,
+    k: &MxArray,
+    v: &MxArray,
+    g: &MxArray,
+    beta: &MxArray,
+    state_base: &MxArray,
+    pending: Option<(
+        &MxArray,
+        &MxArray,
+        &MxArray,
+        &MxArray,
+        i32,
+        Option<&MxArray>,
+    )>,
+    parent: &MxArray,
+    z: &MxArray,
+    norm_weight: &MxArray,
+    eps: f32,
+    tiled_heads: bool,
+    sigmoid_gate: bool,
+    state_dst: Option<&MxArray>,
+) -> Result<Option<(MxArray, MxArray)>> {
     match active_backend() {
-        ActiveBackend::CudaGpu => cuda::tree_step_deferred_with_gate(
+        ActiveBackend::CudaGpu => cuda::tree_step_deferred_with_gate_inplace(
             q,
             k,
             v,
@@ -315,6 +397,7 @@ pub(crate) fn tree_step_deferred_with_gate(
             eps,
             tiled_heads,
             sigmoid_gate,
+            state_dst,
         ),
         ActiveBackend::MetalGpu | ActiveBackend::Cpu => Ok(None),
     }

@@ -98,9 +98,9 @@ pub(crate) enum SelectorPath {
     },
 }
 
-/// The sampled predecessor walk on the device: candidates `[1,L,K]` i32,
-/// scores `[L,K,K]` f32, one uniform per position drawn from `rng` on the
-/// host. `None` (no Metal, contract miss) keeps the host walk.
+/// The sampled predecessor walk on the device (Metal or CUDA): candidates
+/// `[1,L,K]` i32, scores `[L,K,K]` f32, one uniform per position drawn from
+/// `rng` on the host. `None` (CPU or contract miss) keeps the host walk.
 pub(crate) fn device_sampled_path<R: Rng + ?Sized>(
     candidates: &MxArray,
     scores: &MxArray,
@@ -108,7 +108,10 @@ pub(crate) fn device_sampled_path<R: Rng + ?Sized>(
     temperature: f64,
     rng: &mut R,
 ) -> Option<SelectorPath> {
-    if !unsafe { sys::mlx_metal_is_available() } {
+    if matches!(
+        crate::accelerator::active_backend(),
+        crate::accelerator::ActiveBackend::Cpu
+    ) {
         return None;
     }
     let length = candidates.shape_at(1).ok()?;
@@ -116,22 +119,8 @@ pub(crate) fn device_sampled_path<R: Rng + ?Sized>(
     let draws: Vec<f32> = (0..length).map(|_| rng.random::<f32>()).collect();
     let uniforms = MxArray::from_float32(&draws, &[length]).ok()?;
     let temperature = MxArray::from_float32(&[temperature as f32], &[1]).ok()?;
-    let mut path = std::ptr::null_mut();
-    let mut q = std::ptr::null_mut();
-    if !unsafe {
-        sys::mlx_dflash2_sampled_path(
-            candidates.as_raw_ptr(),
-            scores.as_raw_ptr(),
-            uniforms.as_raw_ptr(),
-            temperature.as_raw_ptr(),
-            &mut path,
-            &mut q,
-        )
-    } {
-        return None;
-    }
-    let ids = MxArray::from_handle(path, "dflash2_sampled_path:path").ok()?;
-    let probs = MxArray::from_handle(q, "dflash2_sampled_path:q").ok()?;
+    let (ids, probs) =
+        crate::kernels::dflash2::sampled_path(candidates, scores, &uniforms, &temperature)?;
     let support = candidates.reshape(&[length, width]).ok()?;
     Some(SelectorPath::Sampled {
         ids,
@@ -344,7 +333,28 @@ impl CandidateSelector {
         let length = hidden.shape_at(1)? as usize;
         let (candidates, scores) =
             self.select_lattice_arrays(hidden, logits, anchor_ids, spanned_layout)?;
+        self.select_from_lattice(
+            &candidates,
+            &scores,
+            length,
+            temperature,
+            device_path,
+            confidence,
+            rng,
+        )
+    }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn select_from_lattice<R: Rng + ?Sized>(
+        &self,
+        candidates: &MxArray,
+        scores: &MxArray,
+        length: usize,
+        temperature: f64,
+        device_path: bool,
+        confidence: Option<&mut Option<MxArray>>,
+        rng: &mut R,
+    ) -> Result<(SelectorPath, Vec<SparseDistribution>)> {
         let greedy = is_greedy_temperature(temperature);
         if greedy && device_path {
             // One custom dispatch replaces the per-position gather + reverse
@@ -352,14 +362,14 @@ impl CandidateSelector {
             // and either result stays device-resident into target verify.
             if let Some(confidence) = confidence
                 && let Some((path, probabilities)) =
-                    self.fused_greedy_path_confidence(&candidates, &scores)
+                    self.fused_greedy_path_confidence(candidates, scores)
             {
                 *confidence = Some(probabilities);
                 return Ok((SelectorPath::Device(path), Vec::new()));
             }
-            let path = match self.fused_greedy_path(&candidates, &scores) {
+            let path = match self.fused_greedy_path(candidates, scores) {
                 Some(path) => path,
-                None => self.lazy_greedy_path(&candidates, &scores, length)?,
+                None => self.lazy_greedy_path(candidates, scores, length)?,
             };
             return Ok((SelectorPath::Device(path), Vec::new()));
         }
@@ -367,12 +377,12 @@ impl CandidateSelector {
         if !greedy
             && device_path
             && let Some(path) =
-                device_sampled_path(&candidates, &scores, effective_vocab, temperature, rng)
+                device_sampled_path(candidates, scores, effective_vocab, temperature, rng)
         {
             return Ok((path, Vec::new()));
         }
 
-        MxArray::eval_arrays(&[&candidates, &scores])?;
+        MxArray::eval_arrays(&[candidates, scores])?;
         let candidate_ids = candidates.to_int32()?;
         let edge_scores = scores.to_float32()?;
 

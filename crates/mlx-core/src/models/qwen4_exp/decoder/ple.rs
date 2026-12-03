@@ -108,7 +108,22 @@ impl Decoder {
 
     /// Prefetch tree-aware PLE rows across every PLE layer before Layer 0 runs.
     pub(super) fn prefetch_tree_ple_rows(&mut self, tokens: &[u32], parent: &[i32]) -> Result<()> {
-        let history = self.history.clone();
+        let need = self.config.ngram_size.saturating_sub(1);
+        let tail_start = self.history.len().saturating_sub(need);
+        let history = self.history[tail_start..].to_vec();
+        if self.gguf() {
+            let mut rows = Vec::new();
+            for &layer in &self.config.ple_layer_ids {
+                let Some(i) = layer.checked_sub(1) else {
+                    continue;
+                };
+                let ids = self.ple_hash_ids_tree(i, &history, tokens, parent)?;
+                rows.extend(ids.into_iter().map(|id| id as usize));
+            }
+            return self
+                .weights
+                .prefetch_tensor_rows("per_layer_token_embd.weight", &rows);
+        }
         let mut keys = Vec::new();
         for &layer in &self.config.ple_layer_ids {
             let Some(i) = layer.checked_sub(1) else {
@@ -151,11 +166,34 @@ impl Decoder {
             .collect()
     }
 
+    /// Collect GGUF PLE row indices of `tokens` following `history` across
+    /// every PLE layer without allocating owned tensor-name `String`s.
+    fn ple_gguf_rows_after(&self, history: &[u32], tokens: &[u32]) -> Result<Vec<usize>> {
+        let mut rows = Vec::new();
+        for &layer in &self.config.ple_layer_ids {
+            let Some(i) = layer.checked_sub(1) else {
+                continue;
+            };
+            let ids = self.ple_hash_ids_after(i, history, tokens)?;
+            rows.extend(ids.into_iter().map(|id| id as usize));
+        }
+        Ok(rows)
+    }
+
     /// Hand the reader threads the PLE rows `tokens` will need at their PLE
     /// layer, before the layers ahead of it are encoded. The embedding row
     /// is needed at once, so the model thread reads it itself.
     pub(super) fn prefetch_ple_rows(&mut self, tokens: &[u32]) -> Result<()> {
-        let keys = self.ple_row_keys_after(&self.history.clone(), tokens)?;
+        let need = self.config.ngram_size.saturating_sub(1);
+        let tail_start = self.history.len().saturating_sub(need);
+        let history = self.history[tail_start..].to_vec();
+        if self.gguf() {
+            let rows = self.ple_gguf_rows_after(&history, tokens)?;
+            return self
+                .weights
+                .prefetch_tensor_rows("per_layer_token_embd.weight", &rows);
+        }
+        let keys = self.ple_row_keys_after(&history, tokens)?;
         self.weights.prefetch_rows(&keys)
     }
 
@@ -192,29 +230,37 @@ impl Decoder {
     ) -> Result<()> {
         let embedding = self.key("embed_tokens.weight", "token_embd.weight");
         if embed {
-            let embed_keys: Vec<_> = tokens
-                .iter()
-                .map(|&t| (embedding.clone(), t as usize))
-                .collect();
-            self.weights.prefetch_rows(&embed_keys)?;
+            let embed_rows: Vec<usize> = tokens.iter().map(|&t| t as usize).collect();
+            self.weights.prefetch_tensor_rows(&embedding, &embed_rows)?;
         }
-        let history = self.history.clone();
-        let ple_keys = self.ple_row_keys_after(&history, tokens)?;
-        self.weights.prefetch_rows(&ple_keys)?;
+        let need = self.config.ngram_size.saturating_sub(1);
+        let tail_start = self.history.len().saturating_sub(need);
+        let history = self.history[tail_start..].to_vec();
+        if self.gguf() {
+            let ple_rows = self.ple_gguf_rows_after(&history, tokens)?;
+            self.weights
+                .prefetch_tensor_rows("per_layer_token_embd.weight", &ple_rows)?;
+        } else {
+            let ple_keys = self.ple_row_keys_after(&history, tokens)?;
+            self.weights.prefetch_rows(&ple_keys)?;
+        }
         if next.is_empty() {
             return Ok(());
         }
         if embed {
-            let next_embed: Vec<_> = next
-                .iter()
-                .map(|&t| (embedding.clone(), t as usize))
-                .collect();
-            self.weights.prefetch_rows(&next_embed)?;
+            let next_embed: Vec<usize> = next.iter().map(|&t| t as usize).collect();
+            self.weights.prefetch_tensor_rows(&embedding, &next_embed)?;
         }
         let mut through = history;
         through.extend_from_slice(tokens);
-        let next_ple = self.ple_row_keys_after(&through, next)?;
-        self.weights.prefetch_rows(&next_ple)
+        if self.gguf() {
+            let next_ple = self.ple_gguf_rows_after(&through, next)?;
+            self.weights
+                .prefetch_tensor_rows("per_layer_token_embd.weight", &next_ple)
+        } else {
+            let next_ple = self.ple_row_keys_after(&through, next)?;
+            self.weights.prefetch_rows(&next_ple)
+        }
     }
 
     /// Compute PLE delta and add to `x` (`x + ple`), fusing the residual add into
@@ -261,37 +307,47 @@ impl Decoder {
         i: usize,
         dtype: DType,
     ) -> Result<MxArray> {
-        let c = self.config.clone();
-        let mut groups: std::collections::BTreeMap<String, (Vec<usize>, Vec<usize>)> =
-            Default::default();
-        for (position, (name, row)) in self.ple_row_keys(i, ids)?.into_iter().enumerate() {
-            let (rows, positions) = groups.entry(name).or_default();
-            rows.push(row);
-            positions.push(position);
-        }
-        let emb = if groups.len() == 1
-            && let Some((name, (rows, _))) = groups.pop_first()
-        {
-            self.weights.lookup_rows(&name, &rows)?
+        let ple_embed_dim = self.config.ple_embed_dim as i64;
+        let emb = if self.gguf() {
+            // Single GGUF PLE table: pass `&[usize]` straight to deduplicated
+            // lookup without allocating `16 * M` owned Strings or a BTreeMap.
+            let rows: Vec<usize> = ids.iter().map(|&id| id as usize).collect();
+            self.weights
+                .lookup_rows("per_layer_token_embd.weight", &rows)?
         } else {
-            let mut rows = vec![None; ids.len()];
-            for (name, (indices, positions)) in groups {
-                let bank = self.weights.lookup_rows(&name, &indices)?;
-                for (row, position) in positions.into_iter().enumerate() {
-                    rows[position] = Some(bank.slice_axis(0, row as i64, row as i64 + 1)?);
-                }
+            let mut groups: std::collections::BTreeMap<String, (Vec<usize>, Vec<usize>)> =
+                Default::default();
+            for (position, (name, row)) in self.ple_row_keys(i, ids)?.into_iter().enumerate() {
+                let (rows, positions) = groups.entry(name).or_default();
+                rows.push(row);
+                positions.push(position);
             }
-            let rows = rows
-                .iter()
-                .map(|row| {
-                    row.as_ref().ok_or_else(|| {
-                        Error::from_reason("Qwen4 PLE lookup did not populate every embedding row")
+            if groups.len() == 1
+                && let Some((name, (rows, _))) = groups.pop_first()
+            {
+                self.weights.lookup_rows(&name, &rows)?
+            } else {
+                let mut rows = vec![None; ids.len()];
+                for (name, (indices, positions)) in groups {
+                    let bank = self.weights.lookup_rows(&name, &indices)?;
+                    for (row, position) in positions.into_iter().enumerate() {
+                        rows[position] = Some(bank.slice_axis(0, row as i64, row as i64 + 1)?);
+                    }
+                }
+                let rows = rows
+                    .iter()
+                    .map(|row| {
+                        row.as_ref().ok_or_else(|| {
+                            Error::from_reason(
+                                "Qwen4 PLE lookup did not populate every embedding row",
+                            )
+                        })
                     })
-                })
-                .collect::<Result<Vec<_>>>()?;
-            MxArray::concatenate_many(rows, Some(0))?
+                    .collect::<Result<Vec<_>>>()?;
+                MxArray::concatenate_many(rows, Some(0))?
+            }
         };
-        emb.reshape(&[1, t, c.ple_embed_dim as i64])?.astype(dtype)
+        emb.reshape(&[1, t, ple_embed_dim])?.astype(dtype)
     }
 
     /// The PLE key and value projections of a `[1, T, ple_embed_dim]` window.
@@ -324,17 +380,6 @@ impl Decoder {
 
     /// The PLE gate and convolution over `x` (`[1, T, 4H]`) given the
     /// window's key and value projections.
-    pub(super) fn ple_mix(
-        &mut self,
-        x: &MxArray,
-        key: &MxArray,
-        value: &MxArray,
-        i: usize,
-        cache: &mut LayerCache,
-    ) -> Result<MxArray> {
-        self.ple_mix_with_residual(x, key, value, i, cache, false)
-    }
-
     pub(super) fn ple_mix_with_residual(
         &mut self,
         x: &MxArray,

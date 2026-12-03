@@ -422,7 +422,7 @@ impl PrefixCodec for Qwen4Codec {
     const BLOCK_ROWS: usize = BLOCK_ROWS;
     const THREAD_NAME: &'static str = "qwen4-prefix-parker";
     const LOG_PREFIX: &'static str = "qwen4_exp";
-    const EXTEND_CURSOR: bool = false;
+    const EXTEND_CURSOR: bool = true;
     const FLUSH_POLICY: FlushPolicy = FlushPolicy::PointsOnly;
     const COUNT_ON_TIER_BYTES: bool = true;
 
@@ -607,12 +607,24 @@ impl Disk {
         self.0.top_up(seq, &mut PoolBlocks(adapter));
     }
 
+    pub(super) fn expedite_point(&mut self, id: EntryId) {
+        self.0.expedite_point(id);
+    }
+
     pub(super) fn close(&mut self, seq: SeqId) {
         self.0.close(seq);
     }
 
     pub(super) fn step(&mut self, store: &mut Store, adapter: &mut PagedKVCacheAdapter) -> bool {
         self.0.step(store, &mut PoolBlocks(adapter))
+    }
+
+    pub(super) fn poll_landings(
+        &mut self,
+        store: &mut Store,
+        adapter: &mut PagedKVCacheAdapter,
+    ) -> bool {
+        self.0.poll_landings(store, &mut PoolBlocks(adapter))
     }
 
     pub(super) fn step_now(&mut self, store: &mut Store, adapter: &mut PagedKVCacheAdapter) {
@@ -683,7 +695,7 @@ impl Disk {
                 entry.extra_keys(),
                 entry.salt(),
                 entry.depth(),
-                false,
+                true,
                 &|_| false,
                 expect_draft.then_some(self.0.codec.grid),
             )
@@ -865,6 +877,22 @@ pub(super) fn fingerprint(
             .to_le_bytes()
             .to_vec(),
     );
+    if !crate::accelerator::host_has_metal() {
+        let caps = crate::accelerator::caps();
+        match caps.host_gpu {
+            crate::accelerator::HostGpuBackend::Cuda => {
+                parts.push(b"cuda".to_vec());
+                let (major, minor) = caps.cuda_sm.unwrap_or((0, 0));
+                parts.push(vec![major, minor]);
+            }
+            crate::accelerator::HostGpuBackend::Metal => {
+                parts.push(b"metal".to_vec());
+            }
+            crate::accelerator::HostGpuBackend::None => {
+                parts.push(b"cpu".to_vec());
+            }
+        }
+    }
     Some(ColdCacheFingerprint::from_components(
         parts.iter().map(Vec::as_slice),
     ))

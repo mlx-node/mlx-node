@@ -175,6 +175,7 @@ impl Decoder {
         next: &[u32],
         embeddings: Option<&MxArray>,
         project: bool,
+        keep_hidden_views: bool,
     ) -> Result<MxArray> {
         if windows
             .iter()
@@ -193,7 +194,7 @@ impl Decoder {
                 .weights
                 .prefill_device_slots_ready(self.config.num_hidden_layers)
         {
-            return self.prefill_group_inner(windows, next, embeddings, project);
+            return self.prefill_group_inner(windows, next, embeddings, project, keep_hidden_views);
         }
         self.weights.complete_device_readers()?;
         let direct_identity = self
@@ -203,7 +204,8 @@ impl Decoder {
             // Direct mode with every layer identity-ready: route misses cannot happen.
             // Skip `snapshot()`, route tape concat/readback, and 48 HashSet commits.
             self.device_routes = DeviceRouteMode::DirectIdentity;
-            let tentative = self.prefill_group_inner(windows, next, embeddings, project);
+            let tentative =
+                self.prefill_group_inner(windows, next, embeddings, project, keep_hidden_views);
             self.device_routes = DeviceRouteMode::Off;
             let output = match tentative {
                 Ok(out) => out,
@@ -251,7 +253,8 @@ impl Decoder {
         self.device_routes = DeviceRouteMode::Tentative(Vec::with_capacity(
             self.config.num_hidden_layers * windows.len(),
         ));
-        let tentative = self.prefill_group_inner(windows, next, embeddings, project);
+        let tentative =
+            self.prefill_group_inner(windows, next, embeddings, project, keep_hidden_views);
         let routes = self.device_routes.take_tentative();
         let output = tentative?;
         let Some(routes) = routes else {
@@ -371,15 +374,13 @@ impl Decoder {
 
     pub(super) fn decode_should_submit(&self, completed_layers: usize) -> bool {
         // On CUDA direct decode: submit Layer 0 immediately so GPU overlaps
-        // with Layer 1's 16 PLE rows, then Layer 3 so GPU stays fed while
-        // Layers 4..11 build, then every 12 layers (5 async batches vs 16).
+        // with Layer 1's 16 PLE rows, then Layer 23 (2 mid-flushes + final
+        // logits flush = 3 commits total, staying well below MAX_ACTIVE_TASKS=10).
         if self.device_routes.is_off()
             && super::super::cuda_qwen4_fast_enabled()
             && self.weights.plan.direct
         {
-            return completed_layers == 1
-                || completed_layers == 4
-                || completed_layers.is_multiple_of(12);
+            return completed_layers == 1 || completed_layers == 24;
         }
         // On Metal direct identity-ready decode: submit right after Layer 0 so
         // GPU starts immediately while CPU processes Layer 1 PLE, then every 8
@@ -523,7 +524,7 @@ impl Decoder {
     }
 
     fn ordinary_token(&mut self, token: u32, project: bool) -> Result<MxArray> {
-        self.decode_token(token, &[], None, self.paged.is_some(), project)
+        self.decode_token(token, &[], None, false, project)
     }
 
     pub(super) fn forward_with_device_routes(

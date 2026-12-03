@@ -908,6 +908,8 @@ pub(crate) struct PrefixDisk<C: PrefixCodec> {
     #[cfg(test)]
     pub encoded: usize,
     #[cfg(test)]
+    hold_landings: bool,
+    #[cfg(test)]
     pub step_runs: usize,
     #[cfg(test)]
     pub landed_states: Vec<ColdCacheKey>,
@@ -987,6 +989,8 @@ impl<C: PrefixCodec> PrefixDisk<C> {
             closing_by: None,
             #[cfg(test)]
             encoded: 0,
+            #[cfg(test)]
+            hold_landings: false,
             #[cfg(test)]
             step_runs: 0,
             #[cfg(test)]
@@ -1085,6 +1089,11 @@ impl<C: PrefixCodec> PrefixDisk<C> {
     pub(crate) fn hold(&self, hold: bool) {
         self.parker.lock().hold = hold;
         self.parker.wake.notify_all();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hold_landings(&mut self, hold: bool) {
+        self.hold_landings = hold;
     }
 
     #[cfg(test)]
@@ -1416,6 +1425,23 @@ impl<C: PrefixCodec> PrefixDisk<C> {
         self.parker.wake.notify_all();
     }
 
+    /// Move a finished turn's final state point to the front of the write
+    /// queue with `due = now` so a persistent tier starts writing it on the
+    /// next `pass()` without waiting [`DELAY`] (10 s) behind non-final
+    /// intermediate points (which remain delayed so `is_superseded` can still
+    /// drop them before any SSD write).
+    pub(crate) fn expedite_point(&mut self, id: EntryId) {
+        if !self.persistent {
+            return;
+        }
+        if let Some(pos) = self.points.iter().position(|point| point.id == id)
+            && let Some(mut point) = self.points.remove(pos)
+        {
+            point.due = Instant::now();
+            self.points.push_front(point);
+        }
+    }
+
     pub(crate) fn close(&mut self, seq: SeqId) {
         if let Some(cursor) = self.cursors.get_mut(&seq) {
             cursor.closed = true;
@@ -1461,6 +1487,37 @@ impl<C: PrefixCodec> PrefixDisk<C> {
         let now = Instant::now();
         if landed || now >= self.step_after {
             self.pass(store, source, now);
+        }
+        landed
+    }
+
+    /// Non-blocking tick during active CUDA turns: drain completed background
+    /// landings and evictions (plus honour shutdown close flushes) without
+    /// running `top_up_all`, avoiding mid-decode GPU `synchronize()` + D2H KV
+    /// block copy stalls. When a prior state write lands and returns
+    /// `self.lane.staging`, immediately run `judge_owed` and dispatch at most
+    /// one already-due (e.g., expedited) queued state so back-to-back turn
+    /// closes never leave a completed turn's checkpoint stranded until idle.
+    pub(crate) fn poll_landings(
+        &mut self,
+        store: &mut HybridStateStore<C::StoreState>,
+        source: &mut dyn Blocks,
+    ) -> bool {
+        let landed = self.take_landings(store);
+        if let Some(deadline) = self.take_close() {
+            self.flush_points(store, source, deadline);
+            return landed;
+        }
+        self.take_evictions(store);
+        if landed {
+            let now = Instant::now();
+            self.judge_owed(store, now);
+            if self.lane.staging.is_some()
+                && self.points.front().is_some_and(|point| point.due <= now)
+            {
+                self.due_points(store, now);
+            }
+            self.store_plan();
         }
         landed
     }
@@ -1554,6 +1611,10 @@ impl<C: PrefixCodec> PrefixDisk<C> {
     }
 
     fn take_landings(&mut self, store: &mut HybridStateStore<C::StoreState>) -> bool {
+        #[cfg(test)]
+        if self.hold_landings {
+            return false;
+        }
         let mut any = false;
         while let Ok(landing) = self.lane.landed_rx.try_recv() {
             self.settle_landing(store, landing);

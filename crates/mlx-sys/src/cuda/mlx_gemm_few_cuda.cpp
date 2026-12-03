@@ -114,11 +114,11 @@ public:
     }();
     const bool has_mma = encoder.device().compute_capability_major() >= 8;
 
-    // Dispatch Tensor Core MMA (cp.async.cg + group stagger) across M in 3..=16 when
-    // K >= 256 and N >= 256 (plus M >= 9 for all N on sm_80+); M in 1..=2 uses zero-SMEM
-    // 1-warp-per-row streaming uint4 (4 warps/CTA for fine wave scheduling on N=1600..8192).
+    // Dispatch Tensor Core MMA (cp.async.cg + group stagger) across M in 5..=16 when
+    // K >= 256 and N >= 256 (plus M >= 9 for all N on sm_80+); M in 1..=4 uses zero-SMEM
+    // 1-warp-per-row streaming uint4 so M=1..=4 share identical FP32 FMA accumulation order.
     const bool use_mma =
-        !exact_m16 && has_mma && ((M >= 3 && K >= 256 && N >= 256) || M >= 9);
+        !exact_m16 && has_mma && ((M >= 5 && K >= 256 && N >= 256) || M >= 9);
 
     if (!use_mma) {
       // M in 1..=2 (and M=3..4 pre-Ampere / narrow-N fallback) at N >= 128, K >= 512:
@@ -436,23 +436,35 @@ public:
     args.append<int32_t>(K);
 
     const int sym_idx = symmetric_ ? 1 : 0;
-    if (M <= 2) {
-      static constexpr const char* kU4WarpPairEntries[2][3][2] = {
+    if (M <= 4) {
+      static constexpr const char* kU4WarpPairEntries[2][3][4] = {
           {
               {"mlx_node_affine_q8_u4_1warp_pair<0,1,8,false>",
-               "mlx_node_affine_q8_u4_1warp_pair<0,2,8,false>"},
+               "mlx_node_affine_q8_u4_1warp_pair<0,2,8,false>",
+               "mlx_node_affine_q8_u4_1warp_pair<0,3,8,false>",
+               "mlx_node_affine_q8_u4_1warp_pair<0,4,8,false>"},
               {"mlx_node_affine_q8_u4_1warp_pair<1,1,8,false>",
-               "mlx_node_affine_q8_u4_1warp_pair<1,2,8,false>"},
+               "mlx_node_affine_q8_u4_1warp_pair<1,2,8,false>",
+               "mlx_node_affine_q8_u4_1warp_pair<1,3,8,false>",
+               "mlx_node_affine_q8_u4_1warp_pair<1,4,8,false>"},
               {"mlx_node_affine_q8_u4_1warp_pair<2,1,8,false>",
-               "mlx_node_affine_q8_u4_1warp_pair<2,2,8,false>"},
+               "mlx_node_affine_q8_u4_1warp_pair<2,2,8,false>",
+               "mlx_node_affine_q8_u4_1warp_pair<2,3,8,false>",
+               "mlx_node_affine_q8_u4_1warp_pair<2,4,8,false>"},
           },
           {
               {"mlx_node_affine_q8_u4_1warp_pair<0,1,8,true>",
-               "mlx_node_affine_q8_u4_1warp_pair<0,2,8,true>"},
+               "mlx_node_affine_q8_u4_1warp_pair<0,2,8,true>",
+               "mlx_node_affine_q8_u4_1warp_pair<0,3,8,true>",
+               "mlx_node_affine_q8_u4_1warp_pair<0,4,8,true>"},
               {"mlx_node_affine_q8_u4_1warp_pair<1,1,8,true>",
-               "mlx_node_affine_q8_u4_1warp_pair<1,2,8,true>"},
+               "mlx_node_affine_q8_u4_1warp_pair<1,2,8,true>",
+               "mlx_node_affine_q8_u4_1warp_pair<1,3,8,true>",
+               "mlx_node_affine_q8_u4_1warp_pair<1,4,8,true>"},
               {"mlx_node_affine_q8_u4_1warp_pair<2,1,8,true>",
-               "mlx_node_affine_q8_u4_1warp_pair<2,2,8,true>"},
+               "mlx_node_affine_q8_u4_1warp_pair<2,2,8,true>",
+               "mlx_node_affine_q8_u4_1warp_pair<2,3,8,true>",
+               "mlx_node_affine_q8_u4_1warp_pair<2,4,8,true>"},
           },
       };
       auto kernel = cu::jit_kernel(
@@ -629,16 +641,19 @@ public:
           dim3(128), {}, 0, red_args.args());
     };
 
-    if (M <= 3) {
-      // M in 1..=3: 2-rows-per-warp, 4-warp/CTA (8 rows/CTA, 0 B SMEM) streaming
-      // uint4 kernel sharing L1-cached X across 2 weight rows per warp.
-      static constexpr const char* kU4TwoRowEntries[3][2] = {
+    if (M <= 4) {
+      // M in 1..=4: 2-rows-per-warp, 4-warp/CTA (8 rows/CTA, 0 B SMEM) streaming
+      // uint4 kernel sharing L1-cached X across 2 weight rows per warp so M=1..=4
+      // preserve identical split_k and FP32 FMA accumulation order.
+      static constexpr const char* kU4TwoRowEntries[4][2] = {
           {"mlx_node_bf16_gemm_few_u4_2row<1, false>",
            "mlx_node_bf16_gemm_few_u4_2row<1, true>"},
           {"mlx_node_bf16_gemm_few_u4_2row<2, false>",
            "mlx_node_bf16_gemm_few_u4_2row<2, true>"},
           {"mlx_node_bf16_gemm_few_u4_2row<3, false>",
            "mlx_node_bf16_gemm_few_u4_2row<3, true>"},
+          {"mlx_node_bf16_gemm_few_u4_2row<4, false>",
+           "mlx_node_bf16_gemm_few_u4_2row<4, true>"},
       };
       const int grid_n = (N + 7) / 8;
       const int k_chunks = ((K >> 3) + 31) >> 5;
@@ -835,14 +850,16 @@ public:
               dim3(128), {}, 0, red_args.args());
         };
 
-    if (M <= 3) {
-      static constexpr const char* kU4TwoRowPairEntries[3][2] = {
+    if (M <= 4) {
+      static constexpr const char* kU4TwoRowPairEntries[4][2] = {
           {"mlx_node_bf16_gemm_few_u4_2row_pair<1, false>",
            "mlx_node_bf16_gemm_few_u4_2row_pair<1, true>"},
           {"mlx_node_bf16_gemm_few_u4_2row_pair<2, false>",
            "mlx_node_bf16_gemm_few_u4_2row_pair<2, true>"},
           {"mlx_node_bf16_gemm_few_u4_2row_pair<3, false>",
            "mlx_node_bf16_gemm_few_u4_2row_pair<3, true>"},
+          {"mlx_node_bf16_gemm_few_u4_2row_pair<4, false>",
+           "mlx_node_bf16_gemm_few_u4_2row_pair<4, true>"},
       };
       const int grid_n = (N + 7) / 8;
       const int k_chunks = ((K >> 3) + 31) >> 5;

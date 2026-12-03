@@ -8,6 +8,7 @@ use mlx_sys as sys;
 use napi::bindgen_prelude::*;
 
 use super::common::{Qwen4HcInjectWeight, Qwen4MoeRoutedWeights, Qwen4MoeSharedWeights};
+use super::metal::GdnVerifyBatchOutputs;
 use crate::accelerator::{ActiveBackend, active_backend};
 use crate::array::MxArray;
 
@@ -602,5 +603,887 @@ pub(crate) fn router_topk_cuda(
     Ok(Some((
         MxArray::from_handle(out_ids, "qwen4_router_topk_cuda:ids")?,
         MxArray::from_handle(out_scores, "qwen4_router_topk_cuda:scores")?,
+    )))
+}
+
+/// Fused CUDA indexer K-pool compression (1 launch replacing 6-8 MLX ops):
+/// `raw [blocks * 4, D]` BF16 -> unweighted F32 mean of 4 rows -> BF16 ->
+/// RMSNorm (`norm_w + weight_offset`) -> leading split-half NeoX partial RoPE
+/// (standard or YaRN) -> `[blocks, D]` BF16.
+#[inline]
+#[allow(dead_code, clippy::too_many_arguments)]
+pub(crate) fn index_kpool_compress_cuda(
+    raw: &MxArray,
+    norm_w: &MxArray,
+    inv_freq: Option<&MxArray>,
+    rope_dims: usize,
+    rope_base: f32,
+    mscale: f32,
+    eps: f32,
+    weight_offset: f32,
+    start_pos: usize,
+    pos_stride: usize,
+) -> Result<Option<MxArray>> {
+    if active_backend() != ActiveBackend::CudaGpu
+        || rope_dims > i32::MAX as usize
+        || start_pos > i32::MAX as usize
+        || pos_stride > i32::MAX as usize
+    {
+        return Ok(None);
+    }
+    let inv_freq_ptr = inv_freq.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
+    let handle = unsafe {
+        sys::mlx_qwen4_index_kpool_compress_cuda(
+            raw.as_raw_ptr(),
+            norm_w.as_raw_ptr(),
+            inv_freq_ptr,
+            rope_dims as i32,
+            rope_base,
+            mscale,
+            eps,
+            weight_offset,
+            start_pos as i32,
+            pos_stride as i32,
+        )
+    };
+    if handle.is_null() {
+        return Ok(None);
+    }
+    Ok(Some(MxArray::from_handle(
+        handle,
+        "qwen4_index_kpool_compress_cuda",
+    )?))
+}
+
+/// YaRN-capable fused CUDA QK-Norm + non-traditional partial RoPE + in-place
+/// KV-cache store (sequential when `depths` is `None`, tree when `Some`).
+///
+/// Returns `(q_out [B, Hq, T, D], k_cache_out, v_cache_out)`.
+#[inline]
+#[allow(dead_code, clippy::too_many_arguments)]
+pub(crate) fn qk_norm_rope_kv_store_yarn_cuda(
+    q_in: &MxArray,
+    k_in: &MxArray,
+    v_in: &MxArray,
+    q_norm_w: &MxArray,
+    k_norm_w: &MxArray,
+    inv_freq: &MxArray,
+    depths: Option<&MxArray>,
+    k_cache: &MxArray,
+    v_cache: &MxArray,
+    eps: f32,
+    rope_dims: usize,
+    rope_scale: f32,
+    mscale: f32,
+    offset: usize,
+) -> Result<Option<(MxArray, MxArray, MxArray)>> {
+    if active_backend() != ActiveBackend::CudaGpu
+        || rope_dims > i32::MAX as usize
+        || offset > i32::MAX as usize
+    {
+        return Ok(None);
+    }
+    let depths_ptr = depths.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
+    let mut out_q = std::ptr::null_mut();
+    let mut out_k = std::ptr::null_mut();
+    let mut out_v = std::ptr::null_mut();
+    let ok = unsafe {
+        sys::mlx_qwen4_qk_norm_rope_kv_store_yarn_cuda(
+            q_in.as_raw_ptr(),
+            k_in.as_raw_ptr(),
+            v_in.as_raw_ptr(),
+            q_norm_w.as_raw_ptr(),
+            k_norm_w.as_raw_ptr(),
+            inv_freq.as_raw_ptr(),
+            depths_ptr,
+            k_cache.as_raw_ptr(),
+            v_cache.as_raw_ptr(),
+            eps,
+            rope_dims as i32,
+            rope_scale,
+            mscale,
+            offset as i32,
+            &mut out_q,
+            &mut out_k,
+            &mut out_v,
+        )
+    };
+    if !ok || out_q.is_null() || out_k.is_null() || out_v.is_null() {
+        return Ok(None);
+    }
+    Ok(Some((
+        MxArray::from_handle(out_q, "qwen4_qk_norm_rope_kv_store_yarn_cuda:q")?,
+        MxArray::from_handle(out_k, "qwen4_qk_norm_rope_kv_store_yarn_cuda:k")?,
+        MxArray::from_handle(out_v, "qwen4_qk_norm_rope_kv_store_yarn_cuda:v")?,
+    )))
+}
+
+/// Fused CUDA paged QK-Norm + partial NeoX RoPE (standard or YaRN) + in-place
+/// BF16 token-major KV pool write (`mlx_qwen4_paged_qk_norm_rope_kv_write_cuda`).
+///
+/// Supports contiguous prefill/decode (`T >= 1`), tree verify (`T <= 16`), and
+/// multi-lane batched decode/verify (`T_tot <= 16`) with arbitrary `slot_mapping [T]`
+/// and `positions [T]` (`int32`). Pass `q_head_stride = 512` to read `q` directly
+/// out of gated `qg [1, T, Hq * 512]` with zero copy, or `0`/`256` for packed `q`.
+///
+/// Returns `(q_out [1, Hq, T, 256], k_pool_out, v_pool_out)`.
+#[inline]
+#[allow(dead_code, clippy::too_many_arguments)]
+pub(crate) fn paged_qk_norm_rope_kv_write_cuda(
+    q_in: &MxArray,
+    k_in: &MxArray,
+    v_in: &MxArray,
+    q_norm_w: &MxArray,
+    k_norm_w: &MxArray,
+    k_pool: &MxArray,
+    v_pool: &MxArray,
+    slot_mapping: &MxArray,
+    positions: &MxArray,
+    inv_freq: Option<&MxArray>,
+    eps: f32,
+    rope_dims: usize,
+    rope_base: f32,
+    rope_scale: f32,
+    mscale: f32,
+    q_head_stride: usize,
+    weight_offset: f32,
+) -> Result<Option<(MxArray, MxArray, MxArray)>> {
+    if active_backend() != ActiveBackend::CudaGpu
+        || rope_dims > i32::MAX as usize
+        || q_head_stride > i32::MAX as usize
+    {
+        return Ok(None);
+    }
+    let inv_freq_ptr = inv_freq.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
+    let mut out_q = std::ptr::null_mut();
+    let mut out_k = std::ptr::null_mut();
+    let mut out_v = std::ptr::null_mut();
+    let ok = unsafe {
+        sys::mlx_qwen4_paged_qk_norm_rope_kv_write_cuda(
+            q_in.as_raw_ptr(),
+            k_in.as_raw_ptr(),
+            v_in.as_raw_ptr(),
+            q_norm_w.as_raw_ptr(),
+            k_norm_w.as_raw_ptr(),
+            k_pool.as_raw_ptr(),
+            v_pool.as_raw_ptr(),
+            slot_mapping.as_raw_ptr(),
+            positions.as_raw_ptr(),
+            inv_freq_ptr,
+            eps,
+            rope_dims as i32,
+            rope_base,
+            rope_scale,
+            mscale,
+            q_head_stride as i32,
+            weight_offset,
+            &mut out_q,
+            &mut out_k,
+            &mut out_v,
+        )
+    };
+    if !ok || out_q.is_null() || out_k.is_null() || out_v.is_null() {
+        return Ok(None);
+    }
+    Ok(Some((
+        MxArray::from_handle(out_q, "qwen4_paged_qk_norm_rope_kv_write_cuda:q")?,
+        MxArray::from_handle(out_k, "qwen4_paged_qk_norm_rope_kv_write_cuda:k_pool")?,
+        MxArray::from_handle(out_v, "qwen4_paged_qk_norm_rope_kv_write_cuda:v_pool")?,
+    )))
+}
+
+/// Zero-copy CUDA paged QSA prefill (`Q >= 1`, `B = 1`, `D = 256`, `block_size = 32`)
+/// over `LayerKVPool` BF16 token-major `k_pool`/`v_pool` and `index_pool`.
+///
+/// Automatically dispatches causal BF16 Tensor-Core paged FlashAttention-2 when
+/// `base_pos + Q <= top_k_blocks * 4` (or `num_index_blocks <= top_k_blocks`),
+/// and paged BF16 Tensor-Core indexer + radix top-K + `premerge_bq5` + `qtiled5` /
+/// `indep4w` sparse SDPA otherwise. Supports both `base_pos == 0` and incremental
+/// prefix-cached `base_pos > 0`.
+#[inline]
+#[allow(dead_code, clippy::too_many_arguments)]
+pub(crate) fn paged_qsa_prefill_cuda(
+    q: &MxArray,
+    iq: Option<&MxArray>,
+    iw: Option<&MxArray>,
+    k_pool: &MxArray,
+    v_pool: &MxArray,
+    index_pool: Option<&MxArray>,
+    block_table: &MxArray,
+    base_pos: usize,
+    num_index_blocks: Option<usize>,
+    scale: f32,
+    top_k_blocks: usize,
+) -> Result<Option<MxArray>> {
+    if active_backend() != ActiveBackend::CudaGpu
+        || base_pos > i32::MAX as usize
+        || top_k_blocks > i32::MAX as usize
+    {
+        return Ok(None);
+    }
+    let num_idx = match num_index_blocks {
+        Some(n) => {
+            if n > i32::MAX as usize {
+                return Ok(None);
+            }
+            n as i32
+        }
+        None => -1,
+    };
+    let iq_ptr = iq.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
+    let iw_ptr = iw.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
+    let ip_ptr = index_pool.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
+    let handle = unsafe {
+        sys::mlx_qwen4_paged_qsa_prefill_cuda(
+            q.as_raw_ptr(),
+            iq_ptr,
+            iw_ptr,
+            k_pool.as_raw_ptr(),
+            v_pool.as_raw_ptr(),
+            ip_ptr,
+            block_table.as_raw_ptr(),
+            base_pos as i32,
+            num_idx,
+            scale,
+            top_k_blocks as i32,
+        )
+    };
+    if handle.is_null() {
+        return Ok(None);
+    }
+    Ok(Some(MxArray::from_handle(
+        handle,
+        "qwen4_paged_qsa_prefill_cuda",
+    )?))
+}
+
+/// Optional extra 4-token blocks completed along tree ancestor chains during
+/// paged QSA tree verify (`mask_mode == 1`).
+#[allow(dead_code)]
+pub(crate) struct PagedQsaTreeExtra<'a> {
+    /// `[E, 128]` BF16 compressed & RoPE'd newly completed tree blocks (`1 <= E <= 16`).
+    pub(crate) extra_index_keys: &'a MxArray,
+    /// `[E, 4]` Int32 exact physical KV pool slots (`pg * 32 + off`) for each extra block.
+    pub(crate) extra_kv_slots: &'a MxArray,
+    /// `[T, 4]` Int32 per-row extra block IDs (`0..E-1`), padded with `-1`.
+    pub(crate) row_extra_ids: &'a MxArray,
+    /// `[T]` Int32 number of extra completed blocks (`0..=4`) per tree row.
+    pub(crate) row_extra_cnt: &'a MxArray,
+    /// `[T]` UInt32 bitmask of tree ancestors remaining in the unindexed tail.
+    pub(crate) tail_mask: &'a MxArray,
+}
+
+/// Unified CUDA paged QSA attention for small-query decode, linear DFlash2 verify,
+/// tree DFlash2 verify (`tree_mask = Some(...)`), and multi-lane concurrent batches
+/// (`T_tot in 1..=16`, `L in 1..=4`, `D = 256`, `block_size = 32`), with optional
+/// exact 4-token tree-boundary extra blocks (`mlx_qwen4_paged_qsa_attention_batch_cuda`).
+///
+/// Dynamically handles mixed dense and sparse rows per lane on-GPU with zero host
+/// sync and persistent workspace reuse.
+#[inline]
+#[allow(dead_code, clippy::too_many_arguments)]
+pub(crate) fn paged_qsa_attention_batch_tree_cuda(
+    q: &MxArray,
+    iq: Option<&MxArray>,
+    iw: Option<&MxArray>,
+    k_pool: &MxArray,
+    v_pool: &MxArray,
+    index_pool: Option<&MxArray>,
+    block_table: &MxArray,
+    row_to_lane: &MxArray,
+    query_ends: &MxArray,
+    lane_num_blocks: &MxArray,
+    tree_mask: Option<&MxArray>,
+    tree_base_pos: usize,
+    scale: f32,
+    top_k_blocks: usize,
+    tree_extra: Option<PagedQsaTreeExtra<'_>>,
+) -> Result<Option<MxArray>> {
+    if active_backend() != ActiveBackend::CudaGpu
+        || tree_base_pos > i32::MAX as usize
+        || top_k_blocks > i32::MAX as usize
+    {
+        return Ok(None);
+    }
+    let iq_ptr = iq.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
+    let iw_ptr = iw.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
+    let ip_ptr = index_pool.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
+    let tm_ptr = tree_mask.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
+    let (eik_ptr, eks_ptr, reid_ptr, rcnt_ptr, tlm_ptr) = match tree_extra {
+        Some(ref ex) => (
+            ex.extra_index_keys.as_raw_ptr(),
+            ex.extra_kv_slots.as_raw_ptr(),
+            ex.row_extra_ids.as_raw_ptr(),
+            ex.row_extra_cnt.as_raw_ptr(),
+            ex.tail_mask.as_raw_ptr(),
+        ),
+        None => (
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        ),
+    };
+    let handle = unsafe {
+        sys::mlx_qwen4_paged_qsa_attention_batch_cuda(
+            q.as_raw_ptr(),
+            iq_ptr,
+            iw_ptr,
+            k_pool.as_raw_ptr(),
+            v_pool.as_raw_ptr(),
+            ip_ptr,
+            block_table.as_raw_ptr(),
+            row_to_lane.as_raw_ptr(),
+            query_ends.as_raw_ptr(),
+            lane_num_blocks.as_raw_ptr(),
+            tm_ptr,
+            tree_base_pos as i32,
+            scale,
+            top_k_blocks as i32,
+            eik_ptr,
+            eks_ptr,
+            reid_ptr,
+            rcnt_ptr,
+            tlm_ptr,
+        )
+    };
+    if handle.is_null() {
+        return Ok(None);
+    }
+    Ok(Some(MxArray::from_handle(
+        handle,
+        "qwen4_paged_qsa_attention_batch_cuda",
+    )?))
+}
+
+/// Backward-compatible 14-argument facade for [`paged_qsa_attention_batch_tree_cuda`]
+/// without extra tree-boundary blocks.
+#[inline]
+#[allow(dead_code, clippy::too_many_arguments)]
+pub(crate) fn paged_qsa_attention_batch_cuda(
+    q: &MxArray,
+    iq: Option<&MxArray>,
+    iw: Option<&MxArray>,
+    k_pool: &MxArray,
+    v_pool: &MxArray,
+    index_pool: Option<&MxArray>,
+    block_table: &MxArray,
+    row_to_lane: &MxArray,
+    query_ends: &MxArray,
+    lane_num_blocks: &MxArray,
+    tree_mask: Option<&MxArray>,
+    tree_base_pos: usize,
+    scale: f32,
+    top_k_blocks: usize,
+) -> Result<Option<MxArray>> {
+    paged_qsa_attention_batch_tree_cuda(
+        q,
+        iq,
+        iw,
+        k_pool,
+        v_pool,
+        index_pool,
+        block_table,
+        row_to_lane,
+        query_ends,
+        lane_num_blocks,
+        tree_mask,
+        tree_base_pos,
+        scale,
+        top_k_blocks,
+        None,
+    )
+}
+
+/// CUDA GPU gather from token-major paged KV pools (`BF16` or `INT8 + scales`)
+/// by absolute slot index (`mlx_qwen4_gather_pages_cuda`).
+#[inline]
+#[allow(dead_code, clippy::too_many_arguments)]
+pub(crate) fn gather_pages_cuda(
+    keys: &MxArray,
+    values: &MxArray,
+    key_scales: Option<&MxArray>,
+    value_scales: Option<&MxArray>,
+    slots: &MxArray,
+    heads: usize,
+    dim: usize,
+    block_size: usize,
+) -> Result<Option<(MxArray, MxArray)>> {
+    if active_backend() != ActiveBackend::CudaGpu
+        || heads > i32::MAX as usize
+        || dim > i32::MAX as usize
+        || block_size > i32::MAX as usize
+    {
+        return Ok(None);
+    }
+    let ks_ptr = key_scales.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
+    let vs_ptr = value_scales.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
+    let (mut ko, mut vo) = (std::ptr::null_mut(), std::ptr::null_mut());
+    let ok = unsafe {
+        sys::mlx_qwen4_gather_pages_cuda(
+            keys.as_raw_ptr(),
+            values.as_raw_ptr(),
+            ks_ptr,
+            vs_ptr,
+            slots.as_raw_ptr(),
+            heads as i32,
+            dim as i32,
+            block_size as i32,
+            &mut ko,
+            &mut vo,
+        )
+    };
+    if !ok || ko.is_null() || vo.is_null() {
+        return Ok(None);
+    }
+    Ok(Some((
+        MxArray::from_handle(ko, "qwen4_gather_pages_cuda:keys")?,
+        MxArray::from_handle(vo, "qwen4_gather_pages_cuda:values")?,
+    )))
+}
+
+/// CUDA GPU sparse window gather combining token-major paged KV pools and
+/// fresh chunk rows (`mlx_qwen4_gather_window_cuda`).
+#[inline]
+#[allow(dead_code, clippy::too_many_arguments)]
+pub(crate) fn gather_window_cuda(
+    keys: &MxArray,
+    values: &MxArray,
+    key_scales: Option<&MxArray>,
+    value_scales: Option<&MxArray>,
+    table: &MxArray,
+    tokens: &MxArray,
+    fresh_k: &MxArray,
+    fresh_v: &MxArray,
+    base: usize,
+    block_size: usize,
+) -> Result<Option<(MxArray, MxArray)>> {
+    if active_backend() != ActiveBackend::CudaGpu
+        || base > i32::MAX as usize
+        || block_size > i32::MAX as usize
+    {
+        return Ok(None);
+    }
+    let ks_ptr = key_scales.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
+    let vs_ptr = value_scales.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
+    let (mut ko, mut vo) = (std::ptr::null_mut(), std::ptr::null_mut());
+    let ok = unsafe {
+        sys::mlx_qwen4_gather_window_cuda(
+            keys.as_raw_ptr(),
+            values.as_raw_ptr(),
+            ks_ptr,
+            vs_ptr,
+            table.as_raw_ptr(),
+            tokens.as_raw_ptr(),
+            fresh_k.as_raw_ptr(),
+            fresh_v.as_raw_ptr(),
+            base as i32,
+            block_size as i32,
+            &mut ko,
+            &mut vo,
+        )
+    };
+    if !ok || ko.is_null() || vo.is_null() {
+        return Ok(None);
+    }
+    Ok(Some((
+        MxArray::from_handle(ko, "qwen4_gather_window_cuda:keys")?,
+        MxArray::from_handle(vo, "qwen4_gather_window_cuda:values")?,
+    )))
+}
+
+/// In-place overlap-safe CUDA compaction of `keep <= 16` rows from `src_slots[j]`
+/// to `dst_slots[j]` inside BF16 token-major `k_pool`/`v_pool`
+/// (`mlx_qwen4_paged_kv_compact_rows_cuda`).
+#[inline]
+#[allow(dead_code)]
+pub(crate) fn paged_kv_compact_rows_cuda(
+    k_pool: &MxArray,
+    v_pool: &MxArray,
+    src_slots: &MxArray,
+    dst_slots: &MxArray,
+    keep: usize,
+) -> Result<Option<(MxArray, MxArray)>> {
+    if active_backend() != ActiveBackend::CudaGpu || keep > 16 {
+        return Ok(None);
+    }
+    let (mut ok_k, mut ok_v) = (std::ptr::null_mut(), std::ptr::null_mut());
+    let ok = unsafe {
+        sys::mlx_qwen4_paged_kv_compact_rows_cuda(
+            k_pool.as_raw_ptr(),
+            v_pool.as_raw_ptr(),
+            src_slots.as_raw_ptr(),
+            dst_slots.as_raw_ptr(),
+            keep as i32,
+            &mut ok_k,
+            &mut ok_v,
+        )
+    };
+    if !ok || ok_k.is_null() || ok_v.is_null() {
+        return Ok(None);
+    }
+    Ok(Some((
+        MxArray::from_handle(ok_k, "qwen4_paged_kv_compact_rows_cuda:k_pool")?,
+        MxArray::from_handle(ok_v, "qwen4_paged_kv_compact_rows_cuda:v_pool")?,
+    )))
+}
+
+/// Batched multi-lane deferred-fold CUDA GDN verify kernel
+/// (`mlx_qwen4_gdn_verify_batch_cuda`, deferred mode: 2 launches per layer).
+///
+/// Exact contract parity with [`super::metal::gdn_verify_batch_deferred`] and
+/// bit-accurate with single-lane CUDA GDN (`scale` is `-exp(A_log)` or `ssm_a`).
+#[inline]
+#[allow(dead_code, clippy::too_many_arguments)]
+pub(crate) fn gdn_verify_batch_deferred_cuda(
+    qkv: &MxArray,
+    z: &MxArray,
+    a: &MxArray,
+    b: &MxArray,
+    conv_w: &MxArray,
+    scale: &MxArray,
+    dt: &MxArray,
+    norm_w: &MxArray,
+    state_in: &MxArray,
+    conv_in: &MxArray,
+    prev_qkv: &MxArray,
+    prev_k: &MxArray,
+    prev_v: &MxArray,
+    prev_g: &MxArray,
+    prev_beta: &MxArray,
+    row_offsets: &MxArray,
+    prev_row_offsets: &MxArray,
+    prev_keep: &MxArray,
+    eps: f64,
+    tiled_heads: bool,
+) -> Result<Option<GdnVerifyBatchOutputs>> {
+    if active_backend() != ActiveBackend::CudaGpu {
+        return Ok(None);
+    }
+    let mut raw = [std::ptr::null_mut(); 7];
+    let ok = unsafe {
+        sys::mlx_qwen4_gdn_verify_batch_cuda(
+            qkv.as_raw_ptr(),
+            z.as_raw_ptr(),
+            a.as_raw_ptr(),
+            b.as_raw_ptr(),
+            conv_w.as_raw_ptr(),
+            scale.as_raw_ptr(),
+            dt.as_raw_ptr(),
+            norm_w.as_raw_ptr(),
+            state_in.as_raw_ptr(),
+            conv_in.as_raw_ptr(),
+            prev_qkv.as_raw_ptr(),
+            prev_k.as_raw_ptr(),
+            prev_v.as_raw_ptr(),
+            prev_g.as_raw_ptr(),
+            prev_beta.as_raw_ptr(),
+            row_offsets.as_raw_ptr(),
+            prev_row_offsets.as_raw_ptr(),
+            prev_keep.as_raw_ptr(),
+            eps,
+            tiled_heads,
+            raw.as_mut_ptr(),
+        )
+    };
+    if !ok {
+        return Ok(None);
+    }
+    Ok(Some(GdnVerifyBatchOutputs {
+        out: MxArray::from_handle(raw[0], "qwen4_gdn_verify_batch_cuda:out")?,
+        state_out: MxArray::from_handle(raw[1], "qwen4_gdn_verify_batch_cuda:state_out")?,
+        conv_out: MxArray::from_handle(raw[2], "qwen4_gdn_verify_batch_cuda:conv_out")?,
+        k_tape: MxArray::from_handle(raw[3], "qwen4_gdn_verify_batch_cuda:k_tape")?,
+        v_tape: MxArray::from_handle(raw[4], "qwen4_gdn_verify_batch_cuda:v_tape")?,
+        g_tape: MxArray::from_handle(raw[5], "qwen4_gdn_verify_batch_cuda:g_tape")?,
+        beta_tape: MxArray::from_handle(raw[6], "qwen4_gdn_verify_batch_cuda:beta_tape")?,
+    }))
+}
+
+/// Batched multi-lane direct (non-deferred) CUDA GDN step
+/// (`mlx_qwen4_gdn_verify_batch_cuda` with `prev_* = null`, 2 launches per layer).
+///
+/// Advances each lane's state and conv history directly through its current-wave
+/// rows `[row_offsets[l]..row_offsets[l+1])`, returning
+/// `(out [1, T_tot, 6144], next_states [L, 48, 128, 128], next_conv_states [L, hist_len, 10240])`.
+#[inline]
+#[allow(dead_code, clippy::too_many_arguments)]
+pub(crate) fn gdn_verify_batch_direct_cuda(
+    qkv: &MxArray,
+    z: &MxArray,
+    a: &MxArray,
+    b: &MxArray,
+    conv_w: &MxArray,
+    scale: &MxArray,
+    dt: &MxArray,
+    norm_w: &MxArray,
+    state_in: &MxArray,
+    conv_in: &MxArray,
+    row_offsets: &MxArray,
+    eps: f64,
+    tiled_heads: bool,
+) -> Result<Option<(MxArray, MxArray, MxArray)>> {
+    if active_backend() != ActiveBackend::CudaGpu {
+        return Ok(None);
+    }
+    let mut raw = [std::ptr::null_mut(); 3];
+    let ok = unsafe {
+        sys::mlx_qwen4_gdn_verify_batch_cuda(
+            qkv.as_raw_ptr(),
+            z.as_raw_ptr(),
+            a.as_raw_ptr(),
+            b.as_raw_ptr(),
+            conv_w.as_raw_ptr(),
+            scale.as_raw_ptr(),
+            dt.as_raw_ptr(),
+            norm_w.as_raw_ptr(),
+            state_in.as_raw_ptr(),
+            conv_in.as_raw_ptr(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            row_offsets.as_raw_ptr(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            eps,
+            tiled_heads,
+            raw.as_mut_ptr(),
+        )
+    };
+    if !ok {
+        return Ok(None);
+    }
+    Ok(Some((
+        MxArray::from_handle(raw[0], "qwen4_gdn_verify_batch_direct_cuda:out")?,
+        MxArray::from_handle(raw[1], "qwen4_gdn_verify_batch_direct_cuda:next_states")?,
+        MxArray::from_handle(
+            raw[2],
+            "qwen4_gdn_verify_batch_direct_cuda:next_conv_states",
+        )?,
+    )))
+}
+
+/// Outputs of [`gdn_verify_batch_deferred_lanes_cuda`] returning per-lane
+/// `[1, 48, 128, 128]` FP32 recurrent states with zero concatenation copies.
+#[allow(dead_code)]
+pub(crate) struct GdnVerifyBatchLanesOutputs {
+    pub(crate) out: MxArray,
+    pub(crate) state_outs: Vec<MxArray>,
+    pub(crate) conv_out: MxArray,
+    pub(crate) k_tape: MxArray,
+    pub(crate) v_tape: MxArray,
+    pub(crate) g_tape: MxArray,
+    pub(crate) beta_tape: MxArray,
+}
+
+/// Zero-copy per-lane multi-pointer deferred-fold CUDA GDN verify kernel
+/// (`mlx_qwen4_gdn_verify_batch_lanes_cuda`, `1 <= state_ins.len() <= 4`).
+///
+/// Each lane `l` reads its own `[1, 48, 128, 128]` FP32 `state_ins[l]` directly
+/// without `concatenate_many`. Bit `l` of `active_prev_mask` must be set iff
+/// `prev_keep[l] > 0`; inactive lanes alias `state_ins[l]` read-only with zero
+/// state allocation or write, while active lanes allocate a fresh output buffer
+/// so `state_ins[l]` (pre-wave rollback state) is never overwritten.
+#[inline]
+#[allow(dead_code, clippy::too_many_arguments)]
+pub(crate) fn gdn_verify_batch_deferred_lanes_cuda(
+    qkv: &MxArray,
+    z: &MxArray,
+    a: &MxArray,
+    b: &MxArray,
+    conv_w: &MxArray,
+    scale: &MxArray,
+    dt: &MxArray,
+    norm_w: &MxArray,
+    state_ins: &[&MxArray],
+    conv_in: &MxArray,
+    prev_qkv: &MxArray,
+    prev_k: &MxArray,
+    prev_v: &MxArray,
+    prev_g: &MxArray,
+    prev_beta: &MxArray,
+    row_offsets: &MxArray,
+    prev_row_offsets: &MxArray,
+    prev_keep: &MxArray,
+    active_prev_mask: u32,
+    eps: f64,
+    tiled_heads: bool,
+) -> Result<Option<GdnVerifyBatchLanesOutputs>> {
+    let num_lanes = state_ins.len();
+    if active_backend() != ActiveBackend::CudaGpu || num_lanes == 0 || num_lanes > 4 {
+        return Ok(None);
+    }
+    let mut state_ptrs: [*const sys::mlx_array; 4] = [std::ptr::null(); 4];
+    for (i, s) in state_ins.iter().enumerate() {
+        state_ptrs[i] = s.as_raw_ptr() as *const sys::mlx_array;
+    }
+    let mut raw = [std::ptr::null_mut(); 10];
+    let ok = unsafe {
+        sys::mlx_qwen4_gdn_verify_batch_lanes_cuda(
+            qkv.as_raw_ptr(),
+            z.as_raw_ptr(),
+            a.as_raw_ptr(),
+            b.as_raw_ptr(),
+            conv_w.as_raw_ptr(),
+            scale.as_raw_ptr(),
+            dt.as_raw_ptr(),
+            norm_w.as_raw_ptr(),
+            state_ptrs.as_ptr(),
+            num_lanes as i32,
+            conv_in.as_raw_ptr(),
+            prev_qkv.as_raw_ptr(),
+            prev_k.as_raw_ptr(),
+            prev_v.as_raw_ptr(),
+            prev_g.as_raw_ptr(),
+            prev_beta.as_raw_ptr(),
+            row_offsets.as_raw_ptr(),
+            prev_row_offsets.as_raw_ptr(),
+            prev_keep.as_raw_ptr(),
+            active_prev_mask,
+            eps,
+            tiled_heads,
+            raw.as_mut_ptr(),
+        )
+    };
+    if !ok {
+        return Ok(None);
+    }
+    let out = MxArray::from_handle(raw[0], "qwen4_gdn_verify_batch_lanes_cuda:out")?;
+    let conv_out = MxArray::from_handle(raw[1], "qwen4_gdn_verify_batch_lanes_cuda:conv_out")?;
+    let k_tape = MxArray::from_handle(raw[2], "qwen4_gdn_verify_batch_lanes_cuda:k_tape")?;
+    let v_tape = MxArray::from_handle(raw[3], "qwen4_gdn_verify_batch_lanes_cuda:v_tape")?;
+    let g_tape = MxArray::from_handle(raw[4], "qwen4_gdn_verify_batch_lanes_cuda:g_tape")?;
+    let beta_tape = MxArray::from_handle(raw[5], "qwen4_gdn_verify_batch_lanes_cuda:beta_tape")?;
+    let mut state_outs = Vec::with_capacity(num_lanes);
+    for l in 0..num_lanes {
+        state_outs.push(MxArray::from_handle(
+            raw[6 + l],
+            "qwen4_gdn_verify_batch_lanes_cuda:state_out",
+        )?);
+    }
+    Ok(Some(GdnVerifyBatchLanesOutputs {
+        out,
+        state_outs,
+        conv_out,
+        k_tape,
+        v_tape,
+        g_tape,
+        beta_tape,
+    }))
+}
+
+/// Zero-copy per-lane multi-pointer direct (non-deferred) CUDA GDN step
+/// (`mlx_qwen4_gdn_verify_batch_direct_lanes_cuda`, `1 <= state_ins.len() <= 4`).
+///
+/// Mutates each donatable contiguous `[1, 48, 128, 128]` FP32 lane state in-place
+/// with zero allocation and zero concatenation copy, returning
+/// `(out [1, T_tot, 6144], next_states Vec<[1, 48, 128, 128]>, next_conv_states [L, hist_len, 10240])`.
+#[inline]
+#[allow(dead_code, clippy::too_many_arguments)]
+pub(crate) fn gdn_verify_batch_direct_lanes_cuda(
+    qkv: &MxArray,
+    z: &MxArray,
+    a: &MxArray,
+    b: &MxArray,
+    conv_w: &MxArray,
+    scale: &MxArray,
+    dt: &MxArray,
+    norm_w: &MxArray,
+    state_ins: &[&MxArray],
+    conv_in: &MxArray,
+    row_offsets: &MxArray,
+    eps: f64,
+    tiled_heads: bool,
+) -> Result<Option<(MxArray, Vec<MxArray>, MxArray)>> {
+    let num_lanes = state_ins.len();
+    if active_backend() != ActiveBackend::CudaGpu || num_lanes == 0 || num_lanes > 4 {
+        return Ok(None);
+    }
+    let mut state_ptrs: [*const sys::mlx_array; 4] = [std::ptr::null(); 4];
+    for (i, s) in state_ins.iter().enumerate() {
+        state_ptrs[i] = s.as_raw_ptr() as *const sys::mlx_array;
+    }
+    let mut raw = [std::ptr::null_mut(); 6];
+    let ok = unsafe {
+        sys::mlx_qwen4_gdn_verify_batch_direct_lanes_cuda(
+            qkv.as_raw_ptr(),
+            z.as_raw_ptr(),
+            a.as_raw_ptr(),
+            b.as_raw_ptr(),
+            conv_w.as_raw_ptr(),
+            scale.as_raw_ptr(),
+            dt.as_raw_ptr(),
+            norm_w.as_raw_ptr(),
+            state_ptrs.as_ptr(),
+            num_lanes as i32,
+            conv_in.as_raw_ptr(),
+            row_offsets.as_raw_ptr(),
+            eps,
+            tiled_heads,
+            raw.as_mut_ptr(),
+        )
+    };
+    if !ok {
+        return Ok(None);
+    }
+    let out = MxArray::from_handle(raw[0], "qwen4_gdn_verify_batch_direct_lanes_cuda:out")?;
+    let conv_out = MxArray::from_handle(
+        raw[1],
+        "qwen4_gdn_verify_batch_direct_lanes_cuda:next_conv_states",
+    )?;
+    let mut state_outs = Vec::with_capacity(num_lanes);
+    for l in 0..num_lanes {
+        state_outs.push(MxArray::from_handle(
+            raw[2 + l],
+            "qwen4_gdn_verify_batch_direct_lanes_cuda:next_state",
+        )?);
+    }
+    Ok(Some((out, state_outs, conv_out)))
+}
+
+/// Batched multi-lane CUDA GDN deferred replay settle (`mlx_qwen4_gdn_replay_settle_cuda`):
+/// folds `0..prev_keep[l]` rows into `(state_in, conv_in)` lazily on GPU with zero sync.
+#[inline]
+#[allow(dead_code, clippy::too_many_arguments)]
+pub(crate) fn gdn_replay_settle_cuda(
+    state_in: &MxArray,
+    conv_in: &MxArray,
+    prev_qkv: &MxArray,
+    prev_k: &MxArray,
+    prev_v: &MxArray,
+    prev_g: &MxArray,
+    prev_beta: &MxArray,
+    prev_row_offsets: &MxArray,
+    prev_keep: &MxArray,
+    tiled_heads: bool,
+) -> Result<Option<(MxArray, MxArray)>> {
+    if active_backend() != ActiveBackend::CudaGpu {
+        return Ok(None);
+    }
+    let mut raw = [std::ptr::null_mut(); 2];
+    let ok = unsafe {
+        sys::mlx_qwen4_gdn_replay_settle_cuda(
+            state_in.as_raw_ptr(),
+            conv_in.as_raw_ptr(),
+            prev_qkv.as_raw_ptr(),
+            prev_k.as_raw_ptr(),
+            prev_v.as_raw_ptr(),
+            prev_g.as_raw_ptr(),
+            prev_beta.as_raw_ptr(),
+            prev_row_offsets.as_raw_ptr(),
+            prev_keep.as_raw_ptr(),
+            tiled_heads,
+            raw.as_mut_ptr(),
+        )
+    };
+    if !ok {
+        return Ok(None);
+    }
+    Ok(Some((
+        MxArray::from_handle(raw[0], "qwen4_gdn_replay_settle_cuda:state_out")?,
+        MxArray::from_handle(raw[1], "qwen4_gdn_replay_settle_cuda:conv_out")?,
     )))
 }

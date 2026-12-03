@@ -97,6 +97,12 @@ fn pool_block(config: &super::config::Config) -> Result<(mlx_paged_attn::metal::
     ))
 }
 
+pub(super) fn supports_pool_config(config: &super::config::Config) -> bool {
+    config.indexer_compress_ratio > 0
+        && 32usize.is_multiple_of(config.indexer_compress_ratio)
+        && pool_config(config, 1).is_ok()
+}
+
 fn pool_config(
     config: &super::config::Config,
     max_blocks: u32,
@@ -235,7 +241,7 @@ pub fn gather_selected(
     let (ks, vs) = adapter
         .scale_pool_arrays(layer)
         .map_err(Error::from_reason)?;
-    crate::kernels::qwen4::metal::gather_pages(&k, &v, &ks, &vs, &slots, heads, dim, bs)
+    crate::kernels::qwen4::gather_pages(&k, &v, &ks, &vs, &slots, heads, dim, bs)
 }
 
 pub struct Prefix {
@@ -363,7 +369,7 @@ impl PagedBackend for Inner {
                 cuts.dedup();
             }
             let ends = prefix_state::pass_ends(tokens.len(), &cuts, |row| {
-                self.decoder.prefill_rows_at(row)
+                self.decoder.prefill_rows_at_mode(row, false)
             });
             (cuts, Vec::new(), ends)
         } else {
@@ -380,6 +386,8 @@ impl PagedBackend for Inner {
                 self.vision.fingerprint(),
                 &media.image_token_positions,
             )
+        } else if self.design_b_bf16_enabled() {
+            prefix_state::bf16_text_keys(tokens)
         } else {
             prefix_state::pass_keys(tokens, &ends, grid)
         };
@@ -566,7 +574,12 @@ impl PagedBackend for Inner {
             let cell = entry
                 .ram()
                 .ok_or_else(|| Error::from_reason("Qwen4 stored state has no RAM copy"))?;
-            self.decoder.restore_cell(cell, &tokens[..hit.depth])?;
+            if from_disk.is_some() {
+                self.decoder
+                    .restore_cell_shared(cell, &tokens[..hit.depth])?;
+            } else {
+                self.decoder.restore_cell(cell, &tokens[..hit.depth])?;
+            }
             // The state's draft history replaces whatever an earlier turn of
             // this sequence left: the restored turn drafts as a cold one.
             match (&cell.draft, self.has_mtp) {
@@ -611,6 +624,24 @@ impl PagedBackend for Inner {
                 resumed,
                 publish,
                 is_media,
+            );
+        }
+        // Design B rolling decode checkpoint tracking for lossless BF16 paged
+        // CUDA text turns (including `warm == true` live continuations where
+        // `open_prefix_turn` did not run).
+        let turn_is_media = is_media
+            || tokens.contains(&(IMAGE_TOKEN_ID as u32))
+            || !self.decoder.media_digests.is_empty();
+        self.discard_bf16_decode_checkpoint(seq);
+        if self.design_b_bf16_enabled() && !turn_is_media {
+            self.prefix_states.decode_tracks.insert(
+                seq,
+                prefix_state::DecodeTrack {
+                    salt,
+                    reuse,
+                    is_media: false,
+                    checkpoint: None,
+                },
             );
         }
         // When resuming a preempted turn, `seq` is already in `open_turns` and
@@ -706,6 +737,13 @@ impl PagedBackend for Inner {
                 synchronize_gpu_streams();
             }
             stream.synchronize();
+        } else if !crate::accelerator::host_has_metal()
+            && !crate::engine::persistence::compiled_forward_backend_available()
+            && super::cuda_qwen4_fast_enabled()
+            && crate::array::get_cache_memory()
+                > crate::accelerator::cuda_cache_clear_threshold_bytes()
+        {
+            crate::array::clear_cache();
         }
         result
     }
@@ -786,22 +824,65 @@ impl PagedBackend for Inner {
                 self.reset_draft_lane(victim);
             }
         }
+        let exclusive_cp = self
+            .draft
+            .as_mut()
+            .and_then(|s| s.exclusive_decode_checkpoint.take());
         let _outcome = outcome?;
+        if let Some(seq) = self.active_seq {
+            if let Some((cp_seq, depth, cell)) = exclusive_cp
+                && cp_seq == seq
+            {
+                self.store_bf16_decode_checkpoint(seq, depth, cell);
+            }
+            self.maybe_capture_bf16_decode_checkpoint_exact(seq);
+        }
         Ok(())
     }
-    /// The row stays live without publishing decode blocks: rows a decode
-    /// wrote are not equivalent to a cold prefill on an int8 KV pool. States
-    /// published during prefill stay.
+    /// On Metal INT8 KV pools, the row stays live without publishing decode
+    /// blocks (decode rows differ from cold prefill on INT8). On lossless BF16
+    /// paged CUDA (Design B), promotes the deepest rolling decode checkpoint to
+    /// durable `StateClass::Ordinary` and extends SSD write-behind so follow-up
+    /// turns after peer eviction resume through the assistant reply + tool calls.
     fn finalize_paged_turn(&mut self, reuse: bool, _salt: u64) {
         let seq = self.active_seq.unwrap_or(0);
         if self.exclusive_draft_armed {
             self.exclusive_draft_armed = false;
             self.end_draft_turn(seq);
         }
-        self.close_prefix_turn(seq);
+        let mut promote_reuse = reuse;
         if reuse {
-            let _ = self.decoder.settle_metal_pending_gdn();
+            if let Err(err) = self.decoder.settle_cuda_pending_gdn() {
+                tracing::warn!(
+                    target: "mlx_core::qwen4_exp::prefix",
+                    seq,
+                    error = %err,
+                    "failed to settle pending CUDA deferred GDN state on turn close; skipping Design B checkpoint promotion"
+                );
+                promote_reuse = false;
+            }
+            if let Err(err) = self.decoder.settle_metal_pending_gdn() {
+                tracing::warn!(
+                    target: "mlx_core::qwen4_exp::prefix",
+                    seq,
+                    error = %err,
+                    "failed to settle pending Metal deferred GDN state on turn close; skipping Design B checkpoint promotion"
+                );
+                promote_reuse = false;
+            }
         }
+        let promoted = self.promote_bf16_decode_checkpoint_on_close(seq, promote_reuse);
+        let final_id = promote_reuse
+            .then(|| {
+                promoted.or_else(|| {
+                    self.prefix_states
+                        .turns
+                        .get(&seq)
+                        .and_then(|turn| turn.replay.map(|(id, _)| id))
+                })
+            })
+            .flatten();
+        self.close_prefix_turn_with_final(seq, final_id);
         if let Some(adapter) = &mut self.decoder.paged {
             let result = if reuse {
                 adapter.finalize_turn_keep_live_no_prefix()
@@ -830,10 +911,13 @@ impl PagedBackend for Inner {
         Ok(())
     }
     /// States published before the failure stay: each was published only
-    /// once its blocks were registered.
+    /// once its blocks were registered. Unpromoted rolling decode checkpoints
+    /// are retired without touching prefill / `BP1` / `BP2` anchors.
     fn abort_paged_turn(&mut self) {
         let seq = self.active_seq.unwrap_or(0);
         self.exclusive_draft_armed = false;
+        self.abort_scheduled_solo_verify_tree_impl(seq);
+        self.discard_bf16_decode_checkpoint(seq);
         self.close_prefix_turn(seq);
         if let Some(adapter) = &mut self.decoder.paged {
             drain_paged_writes_before_release(adapter);
@@ -1279,7 +1363,8 @@ impl Inner {
         }
     }
     fn activate_row(&mut self, seq: SeqId) -> Result<()> {
-        if self.active_seq != Some(seq) {
+        let switched = self.active_seq != Some(seq);
+        if switched {
             self.park_row();
             if let Some(state) = self.rows.remove(&seq) {
                 self.decoder.restore_state(state);
@@ -1288,7 +1373,19 @@ impl Inner {
         }
         self.row_access_seq = self.row_access_seq.wrapping_add(1);
         self.row_last_used.insert(seq, self.row_access_seq);
-        self.saved_history = self.decoder.history.clone();
+        if switched {
+            self.saved_history.clear();
+            self.saved_history.extend_from_slice(&self.decoder.history);
+        } else if self.saved_history.len() < self.decoder.history.len()
+            && self.decoder.history.starts_with(&self.saved_history)
+        {
+            let already = self.saved_history.len();
+            self.saved_history
+                .extend_from_slice(&self.decoder.history[already..]);
+        } else if self.saved_history != self.decoder.history {
+            self.saved_history.clear();
+            self.saved_history.extend_from_slice(&self.decoder.history);
+        }
         Ok(())
     }
 }
@@ -1382,8 +1479,25 @@ impl Inner {
     /// Ends `seq`'s turn: the states it used become the newest of their
     /// class, then the disk takes what is due.
     pub(super) fn close_prefix_turn(&mut self, seq: SeqId) {
+        self.close_prefix_turn_with_final(seq, None);
+    }
+
+    /// Ends `seq`'s turn, optionally expediting its final state (`final_id`)
+    /// onto a persistent SSD tier on CUDA so concurrent worker turns never
+    /// starve `DFlash2State` persistence behind `DELAY = 10s` or active peers.
+    fn close_prefix_turn_with_final(&mut self, seq: SeqId, final_id: Option<EntryId>) {
+        let expedite = final_id.filter(|_| {
+            self.design_b_bf16_enabled()
+                || (!cfg!(test)
+                    && !crate::accelerator::host_has_metal()
+                    && crate::accelerator::cuda_ops_available()
+                    && super::cuda_qwen4_fast_enabled())
+        });
         if let Some(disk) = self.disk.as_mut() {
             disk.drops(memory_drops(&self.prefix_states.counters));
+            if let Some(id) = expedite {
+                disk.expedite_point(id);
+            }
             disk.close(seq);
         }
         self.prefix_states.end_turn(seq);
@@ -1391,6 +1505,26 @@ impl Inner {
             disk.step_now(&mut self.prefix_states.store, adapter);
         }
         self.telemetry.sync(&self.prefix_states);
+    }
+
+    /// Non-blocking SSD landing poll used on live CUDA fast mode while a turn
+    /// is actively streaming so `PrefixDisk::pass` never injects mid-decode
+    /// GPU `synchronize()` + D2H stalls.
+    pub(super) fn poll_disk_landings(&mut self) -> bool {
+        let (Some(disk), Some(adapter)) = (self.disk.as_mut(), self.decoder.paged.as_mut()) else {
+            return false;
+        };
+        disk.drops(memory_drops(&self.prefix_states.counters));
+        disk.poll_landings(&mut self.prefix_states.store, adapter)
+    }
+
+    /// Immediate SSD pass once all turns are idle on live CUDA fast mode.
+    pub(super) fn flush_disk_when_idle(&mut self) {
+        let (Some(disk), Some(adapter)) = (self.disk.as_mut(), self.decoder.paged.as_mut()) else {
+            return;
+        };
+        disk.drops(memory_drops(&self.prefix_states.counters));
+        disk.step_now(&mut self.prefix_states.store, adapter);
     }
 
     /// After a decode step and on every drive pass: the disk's landings,
@@ -1420,6 +1554,94 @@ impl Inner {
         }
     }
 
+    /// Verify-snapshot bytes charged to a speculative DFlash2 candidate.
+    ///
+    /// On direct paged BF16 CUDA (SM 8.0+) with `cuda_qwen4_fast_enabled()`
+    /// and without native MTP, both solo tree verify (`verify_tree_deferred`)
+    /// and multi-lane verify (`verify_lanes` -> `gdn_verify_batch_deferred_lanes_cuda`)
+    /// use zero-clone deferred GDN rollback/commit tickets and never clone
+    /// `DRAFT_VERIFY_ROWS` full `DecoderState` snapshots (`4 * 110.29 MiB` on
+    /// Flash Next). Metal, `MLX_QWEN4_CUDA_FAST=0`, pre-Ampere, non-BF16, and
+    /// non-paged/non-direct paths keep the conservative
+    /// `DRAFT_VERIFY_ROWS * row_state_bytes` charge.
+    pub(super) fn draft_verify_snapshot_bytes(&self) -> u64 {
+        if !crate::accelerator::host_has_metal()
+            && super::cuda_paged_qsa_sm_supported()
+            && super::cuda_qwen4_fast_enabled()
+            && self.decoder.weights.plan.direct
+            && self.decoder.paged.is_some()
+            && self.decoder.config.kv_format == crate::transformer::KvFormat::Bf16
+            && super::decoder::gdn_verify_batch_config_eligible(&self.decoder.config)
+            && !self.has_mtp
+            && self.draft.is_some()
+        {
+            0
+        } else {
+            super::decoder::DRAFT_VERIFY_ROWS as u64
+                * super::memory::row_state_bytes(&self.decoder.config)
+        }
+    }
+
+    /// Live-memory check for storing or promoting a prefix state.
+    ///
+    /// - `active_need`: bytes added to MLX `anonymous_active_memory()` while
+    ///   the new state is live (always enforced against `active_limit`).
+    /// - `host_net`: net steady-state total growth (`need - freed`), including
+    ///   CPU token/chain lineage metadata.
+    /// - `cell_net`: net GPU cell growth (`cell_bytes - freed`), excluding
+    ///   tiny lineage metadata.
+    ///
+    /// Metal keeps [`super::memory::state_fits_live`] behavior-identical.
+    /// On CUDA (`!host_has_metal()`), we never call `clear_cache()` mid-prefill
+    /// (`cudaStreamSynchronize` on free streams + `cudaMemPoolTrimTo(0)` while
+    /// compute kernels are in-flight can deadlock Windows WDDM CUDA). Instead,
+    /// we enforce a hard `1 GiB` physical-RAM floor (`CUDA_LIVE_MIN_FREE`) and
+    /// credit MLX's reusable CUDA freelist (`cache_memory_bytes()`) directly
+    /// without trimming, since new `Cell` allocations reuse cached pool blocks
+    /// without growing OS commit:
+    /// - 1-for-1 cell replacements (`cell_net == 0`, e.g., rolling decode
+    ///   checkpoint replacement or RAM-victim swap) pass when
+    ///   `host.available() >= CUDA_LIVE_MIN_FREE + host_net`;
+    /// - positive cell growth (`cell_net > 0`) passes when
+    ///   `host.available() >= CUDA_LIVE_MIN_FREE` and
+    ///   `host.available() + cache_bytes >= floor + host_net`.
+    pub(super) fn state_fits_live_for_store(
+        &self,
+        active_need: u64,
+        host_net: u64,
+        cell_net: u64,
+    ) -> bool {
+        const CUDA_LIVE_MIN_FREE: u64 = 1 << 30;
+
+        let active = crate::array::memory::anonymous_active_memory();
+        let limit = self
+            .decoder
+            .weights
+            .active_limit(crate::cache_limit::coordinator().registered_pool_bytes());
+        if limit.is_some_and(|lim| active + active_need as f64 > lim as f64) {
+            return false;
+        }
+        let Ok(host) = super::memory::host_memory() else {
+            return false;
+        };
+        let direct_gate = self.decoder.weights.plan.use_direct_turn_floor();
+        if super::memory::state_fits_live(&host, active, limit, host_net, direct_gate) {
+            return true;
+        }
+        if crate::accelerator::host_has_metal() {
+            return false;
+        }
+        if cell_net == 0 {
+            return host.available() >= CUDA_LIVE_MIN_FREE.saturating_add(host_net);
+        }
+        if host.available() < CUDA_LIVE_MIN_FREE {
+            return false;
+        }
+        let floor = super::memory::state_live_floor(&host, direct_gate);
+        let cache_bytes = crate::array::memory::cache_memory_bytes();
+        host.available().saturating_add(cache_bytes) >= floor.saturating_add(host_net)
+    }
+
     /// Read-only room + live-memory check for a state of `row` rows. Counts
     /// refusals (`refused_room` / `refused_live`) without evicting any idle
     /// peer row or RAM state.
@@ -1427,25 +1649,16 @@ impl Inner {
         use crate::models::qwen3_5::dflash2_state::store::lineage_bytes;
         let grid = self.decoder.prefill_slice_size();
         let expect_draft = self.has_mtp && !is_media;
-        let need =
-            super::memory::state_bytes(&self.decoder.config, row as u64, grid as u64, expect_draft)
-                .saturating_add(lineage_bytes(row, row / prefix_state::BLOCK_ROWS));
+        let cell_bytes =
+            super::memory::state_bytes(&self.decoder.config, row as u64, grid as u64, expect_draft);
+        let need = cell_bytes.saturating_add(lineage_bytes(row, row / prefix_state::BLOCK_ROWS));
         let Some((_, _, freed)) = self.plan_state_room_victims(seq, need) else {
             self.prefix_states.counters.refused_room += 1;
             return None;
         };
-        let live = super::memory::host_memory().is_ok_and(|host| {
-            super::memory::state_fits_live(
-                &host,
-                crate::array::memory::anonymous_active_memory(),
-                self.decoder
-                    .weights
-                    .active_limit(crate::cache_limit::coordinator().registered_pool_bytes()),
-                need.saturating_sub(freed),
-                self.decoder.weights.plan.use_direct_turn_floor(),
-            )
-        });
-        if !live {
+        let net = need.saturating_sub(freed);
+        let cell_net = cell_bytes.saturating_sub(freed);
+        if !self.state_fits_live_for_store(net, net, cell_net) {
             self.prefix_states.counters.refused_live += 1;
             return None;
         }
@@ -1668,25 +1881,16 @@ impl Inner {
             return;
         }
         let expect_draft = self.has_mtp && !is_media;
-        let need =
-            super::memory::state_bytes(&self.decoder.config, row as u64, grid as u64, expect_draft)
-                .saturating_add(lineage_bytes(row, blocks));
+        let cell_bytes =
+            super::memory::state_bytes(&self.decoder.config, row as u64, grid as u64, expect_draft);
+        let need = cell_bytes.saturating_add(lineage_bytes(row, blocks));
         let Some((idle_victims, victims, freed)) = self.plan_state_room_victims(seq, need) else {
             self.prefix_states.counters.refused_room += 1;
             return;
         };
-        let live = super::memory::host_memory().is_ok_and(|host| {
-            super::memory::state_fits_live(
-                &host,
-                crate::array::memory::anonymous_active_memory(),
-                self.decoder
-                    .weights
-                    .active_limit(crate::cache_limit::coordinator().registered_pool_bytes()),
-                need.saturating_sub(freed),
-                self.decoder.weights.plan.use_direct_turn_floor(),
-            )
-        });
-        if !live {
+        let net = need.saturating_sub(freed);
+        let cell_net = cell_bytes.saturating_sub(freed);
+        if !self.state_fits_live_for_store(net, net, cell_net) {
             self.prefix_states.counters.refused_live += 1;
             return;
         }
@@ -1844,6 +2048,494 @@ impl Inner {
         );
     }
 
+    /// Whether Design B (pass-invariant BF16 block keys + rolling decode
+    /// checkpoint capture + turn-end promotion to RAM/SSD) is active.
+    ///
+    /// Enabled on direct BF16 paged CUDA (`!host_has_metal() && cuda_ops_available()`)
+    /// when native MTP is off (`!self.has_mtp`). Metal paths keep `pass_keys`
+    /// and prefill-only state publication 100% unchanged.
+    pub(super) fn design_b_bf16_enabled(&self) -> bool {
+        !crate::accelerator::host_has_metal()
+            && crate::accelerator::cuda_ops_available()
+            && self.decoder.paged.is_some()
+            && self.decoder.weights.plan.direct
+            && !self.decoder.weights.plan.partial_direct_gate
+            && self
+                .decoder
+                .weights
+                .live
+                .promotions
+                .load(std::sync::atomic::Ordering::Acquire)
+                == 0
+            && self.decoder.host_prefill_scratch.is_none()
+            && self.decoder.config.kv_format == crate::transformer::KvFormat::Bf16
+            && !self.has_mtp
+    }
+
+    fn rolling_checkpoint_referenced(
+        &self,
+        id: EntryId,
+        publication: u64,
+        skip_seq: Option<SeqId>,
+    ) -> bool {
+        self.prefix_states
+            .decode_tracks
+            .iter()
+            .any(|(&seq, track)| {
+                Some(seq) != skip_seq
+                    && track
+                        .checkpoint
+                        .is_some_and(|(cid, cpub, _)| cid == id && cpub == publication)
+            })
+            || self
+                .prefix_states
+                .turns
+                .values()
+                .any(|turn| turn.checkpoint == Some(id))
+    }
+
+    fn retire_rolling_decode_checkpoint(&mut self, id: EntryId, publication: u64) {
+        if self.rolling_checkpoint_referenced(id, publication, None) {
+            return;
+        }
+        let should_remove = self.prefix_states.store.get(id).is_some_and(|entry| {
+            entry.publication() == publication
+                && entry.checkpoint()
+                && !self.prefix_states.store.in_use(entry.mark())
+        });
+        if should_remove && self.prefix_states.store.remove(id) {
+            self.prefix_states.counters.retired += 1;
+        }
+    }
+
+    /// Drop `seq`'s rolling decode tracker and retire any unpromoted rolling
+    /// `StateClass::Checkpoint` without touching published prefill / `BP1` /
+    /// `BP2` anchors.
+    pub(super) fn discard_bf16_decode_checkpoint(&mut self, seq: SeqId) {
+        if let Some(track) = self.prefix_states.decode_tracks.remove(&seq)
+            && let Some((cp_id, cp_pub, _)) = track.checkpoint
+        {
+            self.retire_rolling_decode_checkpoint(cp_id, cp_pub);
+            self.telemetry.sync(&self.prefix_states);
+        }
+    }
+
+    /// Store a pre-captured BF16 rolling decode `Cell` at `depth` (must be a
+    /// positive multiple of `BLOCK_ROWS = 32`) as a disposable
+    /// `StateClass::Checkpoint`, registering blocks `0..depth/32` and retiring
+    /// only this turn's previous rolling decode checkpoint.
+    pub(super) fn store_bf16_decode_checkpoint(
+        &mut self,
+        seq: SeqId,
+        depth: usize,
+        cell: prefix_state::Cell,
+    ) {
+        use crate::models::qwen3_5::dflash2_state::store::{Lineage, StateClass, lineage_bytes};
+        if !self.design_b_bf16_enabled()
+            || depth == 0
+            || !depth.is_multiple_of(prefix_state::BLOCK_ROWS)
+        {
+            return;
+        }
+        let Some(track) = self.prefix_states.decode_tracks.get(&seq).copied() else {
+            return;
+        };
+        if !track.reuse
+            || track.is_media
+            || track
+                .checkpoint
+                .is_some_and(|(_, _, prev_depth)| depth <= prev_depth)
+        {
+            return;
+        }
+        let blocks = depth / prefix_state::BLOCK_ROWS;
+        let grid = self.decoder.prefill_slice_size();
+        if self.decoder.history.len() < depth {
+            return;
+        }
+        let keys = vec![Vec::new(); blocks];
+        let chain =
+            match crate::models::qwen3_5::gdn_checkpoint_store::compute_paged_prefix_block_hashes(
+                &self.decoder.history[..depth],
+                depth as u32,
+                prefix_state::BLOCK_ROWS as u32,
+                &keys,
+                track.salt,
+            ) {
+                Some(c) if c.len() == blocks => c,
+                _ => return,
+            };
+        {
+            let Some(adapter) = self.decoder.paged.as_ref() else {
+                return;
+            };
+            if adapter.request_tokens().len() < depth
+                || adapter.request_tokens()[..depth] != self.decoder.history[..depth]
+            {
+                return;
+            }
+            self.prefix_states.prune(adapter, grid);
+        }
+        // Check for an existing RAM entry on this lineage BEFORE evicting any
+        // victims so a duplicate lineage never evicts useful peer/cached state
+        // or the shared checkpoint itself.
+        let lineage = Lineage {
+            tokens: &self.decoder.history[..depth],
+            extra_keys: &keys,
+            salt: track.salt,
+        };
+        let (_, on_block) = self.prefix_states.store.locate(lineage);
+        if let Some(existing_id) = on_block
+            && let Some((existing_pub, is_cp)) = self
+                .prefix_states
+                .store
+                .get(existing_id)
+                .filter(|e| e.ram().is_some())
+                .map(|e| (e.publication(), e.checkpoint()))
+        {
+            if !is_cp {
+                return;
+            }
+            let registered = self.decoder.paged.as_mut().is_some_and(|adapter| {
+                adapter
+                    .register_committed_blocks(depth, &keys, track.salt)
+                    .is_ok()
+                    && chain.iter().all(|&hash| adapter.prefix_cached(hash))
+            });
+            if !registered {
+                self.prefix_states.counters.refused_register += 1;
+                return;
+            }
+            drop(cell);
+            self.prefix_states.store.reuse(existing_id, true);
+            let old = self
+                .prefix_states
+                .decode_tracks
+                .get_mut(&seq)
+                .and_then(|t| t.checkpoint.replace((existing_id, existing_pub, depth)));
+            if let Some((old_id, old_pub, _)) = old
+                && old_id != existing_id
+            {
+                self.retire_rolling_decode_checkpoint(old_id, old_pub);
+            }
+            self.telemetry.sync(&self.prefix_states);
+            return;
+        }
+        let need =
+            super::memory::state_bytes(&self.decoder.config, depth as u64, grid as u64, false)
+                .saturating_add(lineage_bytes(depth, blocks));
+        let Some((idle_victims, victims, _freed)) = self.plan_state_room_victims(seq, need) else {
+            self.prefix_states.counters.refused_room += 1;
+            return;
+        };
+        // `cell` is already allocated in `anonymous_active_memory()` (and
+        // preflighted before allocation); verify current live headroom without
+        // double-charging `need`.
+        if !self.state_fits_live_for_store(0, 0, 0) {
+            self.prefix_states.counters.refused_live += 1;
+            return;
+        }
+        {
+            let Some(adapter) = self.decoder.paged.as_mut() else {
+                return;
+            };
+            let registered = adapter
+                .register_committed_blocks(depth, &keys, track.salt)
+                .is_ok()
+                && chain.iter().all(|&hash| adapter.prefix_cached(hash));
+            if !registered {
+                self.prefix_states.counters.refused_register += 1;
+                return;
+            }
+        }
+        self.evict_planned_idle_rows(seq, &idle_victims);
+        let states = &mut self.prefix_states;
+        for victim in victims {
+            prefix_state::release(&mut states.store, &mut states.counters, victim);
+        }
+        let lineage = Lineage {
+            tokens: &self.decoder.history[..depth],
+            extra_keys: &keys,
+            salt: track.salt,
+        };
+        let (_, on_block) = states.store.locate(lineage);
+        let disk_only =
+            on_block.filter(|&id| states.store.get(id).is_some_and(|e| e.ram().is_none()));
+        let (id, is_new) = if let Some(id) = disk_only {
+            states.store.promote(id, cell);
+            states.store.reuse(id, true);
+            (id, true)
+        } else {
+            match states.store.insert(lineage, cell, StateClass::Checkpoint) {
+                Ok(inserted) => (inserted.id, inserted.new),
+                Err(_) => {
+                    states.counters.refused_register += 1;
+                    return;
+                }
+            }
+        };
+        let Some((pub_id, is_cp)) = states
+            .store
+            .get(id)
+            .map(|e| (e.publication(), e.checkpoint()))
+        else {
+            return;
+        };
+        if is_new {
+            states.counters.published += 1;
+        }
+        let old = states.decode_tracks.get_mut(&seq).and_then(|t| {
+            if is_cp {
+                t.checkpoint.replace((id, pub_id, depth))
+            } else {
+                t.checkpoint.take()
+            }
+        });
+        if let Some((old_id, old_pub, _)) = old
+            && old_id != id
+        {
+            self.retire_rolling_decode_checkpoint(old_id, old_pub);
+        }
+        self.telemetry.sync(&self.prefix_states);
+    }
+
+    /// Mid-decode rolling Design B checkpoint stride: 128 tokens
+    /// (`4 * BLOCK_ROWS`) on live CUDA to cut mid-decode 113.2 MiB state copies
+    /// by 4x, while tests and turn-close exact captures keep `BLOCK_ROWS = 32`.
+    #[inline]
+    pub(super) fn bf16_decode_checkpoint_stride() -> usize {
+        if !cfg!(test) && !crate::accelerator::host_has_metal() {
+            4 * prefix_state::BLOCK_ROWS
+        } else {
+            prefix_state::BLOCK_ROWS
+        }
+    }
+
+    /// Preflight room & live memory headroom BEFORE allocating a ~115 MiB
+    /// Design B `Cell` (`decoder.cell`, `cell_from_tree_prefix`, or
+    /// `cell_from_prepared_commit`). Accounts for any existing rolling
+    /// checkpoint still held live while the new cell is allocated.
+    pub(super) fn preflight_bf16_decode_checkpoint(&mut self, seq: SeqId, depth: usize) -> bool {
+        use crate::models::qwen3_5::dflash2_state::store::lineage_bytes;
+        if !self.design_b_bf16_enabled()
+            || depth == 0
+            || !depth.is_multiple_of(prefix_state::BLOCK_ROWS)
+        {
+            return false;
+        }
+        let Some(track) = self.prefix_states.decode_tracks.get(&seq).copied() else {
+            return false;
+        };
+        if !track.reuse
+            || track.is_media
+            || track
+                .checkpoint
+                .is_some_and(|(_, _, prev_depth)| depth <= prev_depth)
+        {
+            return false;
+        }
+        let grid = self.decoder.prefill_slice_size();
+        if let Some(adapter) = self.decoder.paged.as_ref() {
+            self.prefix_states.prune(adapter, grid);
+        } else {
+            return false;
+        }
+        let blocks = depth / prefix_state::BLOCK_ROWS;
+        if self.decoder.history.len() >= depth {
+            use crate::models::qwen3_5::dflash2_state::store::Lineage;
+            let keys = vec![Vec::new(); blocks];
+            let lineage = Lineage {
+                tokens: &self.decoder.history[..depth],
+                extra_keys: &keys,
+                salt: track.salt,
+            };
+            let (_, on_block) = self.prefix_states.store.locate(lineage);
+            if on_block.is_some_and(|id| {
+                self.prefix_states
+                    .store
+                    .get(id)
+                    .is_some_and(|e| e.ram().is_some() && !e.checkpoint())
+            }) {
+                return false;
+            }
+        }
+        let cell_bytes =
+            super::memory::state_bytes(&self.decoder.config, depth as u64, grid as u64, false);
+        let need = cell_bytes.saturating_add(lineage_bytes(depth, blocks));
+        let Some((_, victims, freed)) = self.plan_state_room_victims(seq, need) else {
+            self.prefix_states.counters.refused_room += 1;
+            self.telemetry.sync(&self.prefix_states);
+            return false;
+        };
+        let own_retired = self
+            .prefix_states
+            .decode_tracks
+            .get(&seq)
+            .and_then(|t| t.checkpoint)
+            .and_then(|(old_id, old_pub, _)| {
+                if victims.contains(&old_id)
+                    || self.rolling_checkpoint_referenced(old_id, old_pub, Some(seq))
+                {
+                    return None;
+                }
+                self.prefix_states
+                    .store
+                    .get(old_id)
+                    .filter(|e| {
+                        e.publication() == old_pub
+                            && e.checkpoint()
+                            && e.ram().is_some()
+                            && !self.prefix_states.store.in_use(e.mark())
+                    })
+                    .map(|e| e.state_bytes())
+            })
+            .unwrap_or(0);
+        // Check transient MLX active peak (`need`) before allocating `Cell`,
+        // while pricing steady-state host and GPU cell growth net of planned
+        // victims and same-turn rolling checkpoint retirement.
+        let total_freed = freed.saturating_add(own_retired);
+        let host_net = need.saturating_sub(total_freed);
+        let cell_net = cell_bytes.saturating_sub(total_freed);
+        if !self.state_fits_live_for_store(need, host_net, cell_net) {
+            self.prefix_states.counters.refused_live += 1;
+            self.telemetry.sync(&self.prefix_states);
+            return false;
+        }
+        true
+    }
+
+    fn maybe_capture_bf16_decode_checkpoint_with_stride(&mut self, seq: SeqId, stride: usize) {
+        if !self.design_b_bf16_enabled() || self.active_seq != Some(seq) {
+            return;
+        }
+        let depth = self.decoder.history.len();
+        if depth == 0 || !depth.is_multiple_of(stride) {
+            return;
+        }
+        if !self.preflight_bf16_decode_checkpoint(seq, depth) {
+            return;
+        }
+        let grid = self.decoder.prefill_slice_size();
+        let Ok(Some(cell)) = self.decoder.cell(grid) else {
+            return;
+        };
+        self.store_bf16_decode_checkpoint(seq, depth, cell);
+    }
+
+    /// Fast O(1) decode-step hook: if `seq` is currently right on a rolling
+    /// checkpoint boundary deeper than its previous rolling decode checkpoint,
+    /// capture a standalone `Cell` and store it as `StateClass::Checkpoint`.
+    pub(super) fn maybe_capture_bf16_decode_checkpoint(&mut self, seq: SeqId) {
+        self.maybe_capture_bf16_decode_checkpoint_with_stride(
+            seq,
+            Self::bf16_decode_checkpoint_stride(),
+        );
+    }
+
+    /// Exact 32-token (`BLOCK_ROWS`) boundary capture used at turn close so
+    /// turns ending on any 32-token multiple publish their deepest block.
+    fn maybe_capture_bf16_decode_checkpoint_exact(&mut self, seq: SeqId) {
+        self.maybe_capture_bf16_decode_checkpoint_with_stride(seq, prefix_state::BLOCK_ROWS);
+    }
+
+    /// Turn-end promotion for Design B: validates `seq`'s deepest rolling decode
+    /// `StateClass::Checkpoint`, promotes it to durable `StateClass::Ordinary`,
+    /// ensures its KV blocks are registered, and extends SSD write-behind
+    /// (`disk.start` + `disk.published` + `disk.top_up`). Retires unpromoted
+    /// checkpoints on `reuse == false` or stale mismatch.
+    ///
+    /// Returns the promoted `EntryId` when promotion succeeded.
+    fn promote_bf16_decode_checkpoint_on_close(
+        &mut self,
+        seq: SeqId,
+        reuse: bool,
+    ) -> Option<EntryId> {
+        if reuse && self.design_b_bf16_enabled() {
+            self.maybe_capture_bf16_decode_checkpoint_exact(seq);
+        }
+        let track = self.prefix_states.decode_tracks.remove(&seq)?;
+        let (cp_id, cp_pub, depth) = track.checkpoint?;
+        if !reuse || !track.reuse || track.is_media || !self.design_b_bf16_enabled() {
+            self.retire_rolling_decode_checkpoint(cp_id, cp_pub);
+            self.telemetry.sync(&self.prefix_states);
+            return None;
+        }
+        let valid_meta = (|| {
+            let entry = self.prefix_states.store.get(cp_id)?;
+            if entry.publication() != cp_pub
+                || entry.salt() != track.salt
+                || entry.depth() != depth
+                || entry.ram().is_none()
+            {
+                return None;
+            }
+            if depth == 0 || !depth.is_multiple_of(prefix_state::BLOCK_ROWS) {
+                return None;
+            }
+            let adapter = self.decoder.paged.as_ref()?;
+            let req_tokens = adapter.request_tokens();
+            if req_tokens.len() < depth || &req_tokens[..depth] != entry.tokens() {
+                return None;
+            }
+            let blocks = depth / prefix_state::BLOCK_ROWS;
+            // `HybridStateStore::push_entry` trims trailing empty per-block
+            // extra keys, so Design B BF16 text entries store `extra_keys == &[]`.
+            // Re-pad to `blocks` before registering committed KV blocks and
+            // handing the chain to `PrefixDisk`.
+            let mut extra_keys = entry.extra_keys().to_vec();
+            if extra_keys.len() > blocks {
+                return None;
+            }
+            extra_keys.resize(blocks, Vec::new());
+            Some((
+                entry.tokens().to_vec(),
+                extra_keys,
+                entry.chain().to_vec(),
+                entry.salt(),
+            ))
+        })();
+        let Some((tokens, extra_keys, chain, salt)) = valid_meta else {
+            self.retire_rolling_decode_checkpoint(cp_id, cp_pub);
+            self.telemetry.sync(&self.prefix_states);
+            return None;
+        };
+        let registered = self.decoder.paged.as_mut().is_some_and(|adapter| {
+            adapter
+                .register_committed_blocks(depth, &extra_keys, salt)
+                .is_ok()
+                && chain.iter().all(|&hash| adapter.prefix_cached(hash))
+        });
+        if !registered {
+            self.retire_rolling_decode_checkpoint(cp_id, cp_pub);
+            self.telemetry.sync(&self.prefix_states);
+            return None;
+        }
+        // Promote disposable Checkpoint -> durable Ordinary RAM state.
+        self.prefix_states.store.reuse(cp_id, false);
+        let grid = self.decoder.prefill_slice_size();
+        if let (Some(disk), Some(adapter)) = (self.disk.as_mut(), self.decoder.paged.as_mut()) {
+            disk.drops(memory_drops(&self.prefix_states.counters));
+            disk.start(seq, &tokens, &extra_keys, &chain, salt, grid);
+            disk.published(
+                &self.prefix_states.store,
+                seq,
+                depth,
+                None,
+                Some(cp_id),
+                false,
+            );
+            disk.top_up(seq, adapter);
+        }
+        self.telemetry.sync(&self.prefix_states);
+        tracing::debug!(
+            target: "mlx_core::qwen4_exp::prefix",
+            seq,
+            depth,
+            "promoted Design B BF16 rolling decode checkpoint on turn close"
+        );
+        Some(cp_id)
+    }
+
     /// The groups the scheduler pins a prompt's prefill to as whole slices
     /// (`prompt_tokens`, `cached_prefix` of them cached): a direct fill's
     /// one group; capped groups on a store whose slots can miss only while
@@ -1924,7 +2616,10 @@ impl Inner {
         let mut logits = None;
         let mut start = from;
         while start < to {
-            let window = self.decoder.prefill_pass_window();
+            let allow_tiled = self.media_prefill.is_none() && !self.decoder.has_media_rope();
+            let window = self
+                .decoder
+                .prefill_rows_at_mode(self.decoder.history.len(), allow_tiled);
             let base = self.decoder.history.len();
             let planned = self
                 .prefix_states
@@ -2031,7 +2726,7 @@ impl HybridSchedulerBackend for Inner {
         self.has_mtp || self.draft.is_some()
     }
     fn scheduled_sampled_rows(&self) -> bool {
-        self.draft.is_some()
+        self.draft.is_some() && unsafe { mlx_sys::mlx_dflash2_sampled_rows_supported() }
     }
     fn complete_scheduled_draft_state(&self, seq_ids: &[SeqId]) -> Result<()> {
         self.complete_draft_state(seq_ids)
@@ -2108,7 +2803,31 @@ impl HybridSchedulerBackend for Inner {
     ) -> Result<Vec<Result<()>>> {
         self.in_decode_pass(|inner| inner.commit_mtp(rows))
     }
+    fn try_verify_scheduled_solo_tree(
+        &mut self,
+        req: crate::engine::hybrid_scheduler::ScheduledSoloTreeVerifyRequest<'_>,
+    ) -> Result<Option<crate::engine::hybrid_scheduler::ScheduledSoloTreeVerifyResult>> {
+        self.try_verify_scheduled_solo_tree_impl(req)
+    }
+    fn commit_scheduled_solo_verify_tree(
+        &mut self,
+        seq_id: SeqId,
+        keep_nodes: &[usize],
+        is_contiguous_prefix: bool,
+        emitted_tokens: &[u32],
+    ) -> Result<()> {
+        self.commit_scheduled_solo_verify_tree_impl(
+            seq_id,
+            keep_nodes,
+            is_contiguous_prefix,
+            emitted_tokens,
+        )
+    }
+    fn abort_scheduled_solo_verify_tree(&mut self, seq_id: SeqId) {
+        self.abort_scheduled_solo_verify_tree_impl(seq_id);
+    }
     fn release_scheduled_speculation(&mut self, seq: SeqId) {
+        self.abort_scheduled_solo_verify_tree_impl(seq);
         self.end_draft_turn(seq);
         self.mtp.finish(
             seq,
@@ -2128,10 +2847,23 @@ impl HybridSchedulerBackend for Inner {
     fn scheduled_turn_closed(&mut self, seq: SeqId) {
         self.end_draft_turn(seq);
         self.open_turns.remove(&seq);
-        self.close_prefix_turn(seq);
+        // Defer `close_prefix_turn(seq)` until `finalize_paged_turn` when a
+        // Design B BF16 decode track is open so `promote_bf16_decode_checkpoint_on_close`
+        // can extend the SSD write cursor (`disk.start`/`disk.published`) before
+        // `disk.close(seq)` retires it. Vacated/aborted turns still close via
+        // `release_scheduled_cache`, `preempt_scheduled_cache`,
+        // `release_scheduled_recurrent_for`, and `abort_paged_turn`.
+        if !self.prefix_states.decode_tracks.contains_key(&seq) {
+            self.close_prefix_turn(seq);
+        }
+    }
+    fn prefill_slice_already_synchronized(&self) -> bool {
+        !crate::accelerator::host_has_metal()
+            && !crate::engine::persistence::compiled_forward_backend_available()
+            && super::cuda_qwen4_fast_enabled()
     }
     fn scheduler_prefill_slice_tokens(&self) -> u32 {
-        self.decoder.prefill_slice_size() as u32
+        self.decoder.prefill_pass_window() as u32
     }
     /// A text turn's slices end at its pass ends, the ends a cold prefill of
     /// its prompt cuts at. A turn the scheduler pins as whole slices
@@ -2219,11 +2951,33 @@ impl HybridSchedulerBackend for Inner {
         {
             return true;
         }
+        if shortfall == 0 {
+            return false;
+        }
+        let pool = self.pool_charge();
+        let full_layers = super::load_plan::full_attention_layers(&self.decoder.config);
+        let (effective_want, min_positive) =
+            super::memory::pool_release_requirements(&pool, full_layers, shortfall);
         let Some(paged) = self.decoder.paged.as_mut() else {
             return false;
         };
-        paged.try_release_pool_extents(shortfall, false) > 0
-            || paged.try_release_pool_extents(shortfall, true) > 0
+        if min_positive > 1 {
+            // At `total_blocks >= max_blocks`, shrinking drops below
+            // `max_blocks` and re-enables `growth_copy_bytes` (`total / L`).
+            // Only shrink if enough extents are releasable to clear that cliff
+            // so `scheduled_state_budget` strictly increases.
+            let free = paged.free_extent_bytes(false);
+            if free >= min_positive && paged.try_release_pool_extents(effective_want, false) > 0 {
+                return true;
+            }
+            let total_releasable = free.saturating_add(paged.cached_extent_bytes(false, &[]));
+            if total_releasable >= min_positive {
+                return paged.try_release_pool_extents(effective_want, true) > 0;
+            }
+            return false;
+        }
+        paged.try_release_pool_extents(effective_want, false) > 0
+            || paged.try_release_pool_extents(effective_want, true) > 0
     }
     fn scheduled_state_candidate_bytes(&self, seq: SeqId, tokens: u32, speculative: bool) -> u64 {
         self.note_draft_candidate_speculative(seq, speculative);
@@ -2239,8 +2993,7 @@ impl HybridSchedulerBackend for Inner {
         let held = self.mtp.owner_frontier(seq).unwrap_or(0) as u64;
         let rows = u64::from(tokens).saturating_sub(held);
         let draft = if speculative && self.draft.is_some() {
-            super::decoder::DRAFT_VERIFY_ROWS as u64 * super::memory::row_state_bytes(c)
-                + self.extra_draft_candidate_bytes(seq)
+            self.draft_verify_snapshot_bytes() + self.extra_draft_candidate_bytes(seq)
         } else if speculative {
             super::memory::draft_state_bytes(c, rows)
                 + rows * super::memory::draft_index_bytes_per_token(c)
@@ -2281,6 +3034,23 @@ impl HybridSchedulerBackend for Inner {
         self.park_row();
         Ok(())
     }
+    fn release_scheduled_cache(&mut self, seq: SeqId) -> Result<()> {
+        self.abort_scheduled_solo_verify_tree_impl(seq);
+        self.discard_bf16_decode_checkpoint(seq);
+        self.close_prefix_turn(seq);
+        let Some(adapter) = self.decoder.paged.as_mut() else {
+            return Ok(());
+        };
+        if adapter.block_table_for(seq).is_some() {
+            drain_paged_writes_before_release(adapter);
+            adapter
+                .release_request_for(seq)
+                .map(|_| ())
+                .map_err(Error::from_reason)?;
+        }
+        self.decoder.clear_gather_block_cache();
+        Ok(())
+    }
     /// A preempted turn's blocks go back without publication: its rows past
     /// the last stored state include decode rows, which are not what a cold
     /// prefill writes. Its replay resumes from its stored states.
@@ -2290,6 +3060,8 @@ impl HybridSchedulerBackend for Inner {
         _: u64,
         _: crate::engine::scheduler::PreemptionMode,
     ) -> Result<()> {
+        self.abort_scheduled_solo_verify_tree_impl(seq);
+        self.discard_bf16_decode_checkpoint(seq);
         self.close_prefix_turn(seq);
         self.reset_draft_lane(seq);
         let adapter = self.decoder.paged.as_mut().ok_or_else(|| {
@@ -2305,6 +3077,8 @@ impl HybridSchedulerBackend for Inner {
         Ok(())
     }
     fn release_scheduled_recurrent_for(&mut self, seq: SeqId) {
+        self.abort_scheduled_solo_verify_tree_impl(seq);
+        self.discard_bf16_decode_checkpoint(seq);
         self.close_prefix_turn(seq);
         self.reset_draft_lane(seq);
         self.rows.remove(&seq);
@@ -2319,13 +3093,26 @@ impl HybridSchedulerBackend for Inner {
     }
     fn run_paged_decode_step_batched(&mut self, rows: &[(SeqId, u32)]) -> Result<MxArray> {
         let logits = self.in_decode_pass(|inner| inner.decode_step_rows(rows))?;
-        self.top_up_disk();
+        // On CUDA fast mode, `decode_step_rows` returns lazy logits so the
+        // scheduler's GPU sampler drains the step in 1 sync; skip synchronous
+        // `top_up_disk` here (SSD write-behind still runs on prefill checkpoints,
+        // turn close, and `tick_state_disk`).
+        if crate::accelerator::host_has_metal() || !super::cuda_qwen4_fast_enabled() {
+            self.top_up_disk();
+        }
         Ok(logits)
     }
     fn tick_state_disk(
         &mut self,
         _tick: crate::models::qwen3_5::dflash2_state::disk::Tick,
     ) -> bool {
+        if !cfg!(test)
+            && !crate::accelerator::host_has_metal()
+            && super::cuda_qwen4_fast_enabled()
+            && (!self.open_turns.is_empty() || self.exclusive_turn)
+        {
+            return self.poll_disk_landings();
+        }
         self.top_up_disk()
     }
     fn replace_cached_token_history(&mut self, history: Vec<u32>) {
@@ -2843,7 +3630,7 @@ fn gather_window_with_cache(
     let (ks, vs) = adapter
         .scale_pool_arrays(layer)
         .map_err(Error::from_reason)?;
-    crate::kernels::qwen4::metal::gather_window(
+    crate::kernels::qwen4::gather_window(
         &kp, &vp, &ks, &vs, &blocks, tokens, keys, values, base, block_size,
     )
 }
@@ -2851,7 +3638,7 @@ fn gather_window_with_cache(
 impl Inner {
     /// Splash `Engine::stop` ends a lane at its pass boundary; see
     /// `Decoder::decode_pass`.
-    fn in_decode_pass<R>(&mut self, pass: impl FnOnce(&mut Self) -> R) -> R {
+    pub(super) fn in_decode_pass<R>(&mut self, pass: impl FnOnce(&mut Self) -> R) -> R {
         let prior = std::mem::replace(&mut self.decoder.decode_pass, true);
         let result = pass(self);
         self.decoder.decode_pass = prior;
@@ -2877,16 +3664,31 @@ impl Inner {
             }
             return self.decode_shared_layers(rows);
         }
-        let mut logits = Vec::with_capacity(rows.len());
-        for &(seq, token) in rows {
-            self.activate_paged_seq(seq)?;
-            // The shared scheduler slices [batch, 1, vocabulary] before
-            // sampling each row; retain the singleton token dimension.
-            logits.push(self.decoder.step(token)?);
-            let hidden = self.decoder.last_chunk_hidden.clone();
-            self.observe_mtp(seq, &[token], &hidden)?;
+        let &(seq, token) = &rows[0];
+        self.activate_paged_seq(seq)?;
+        // The shared scheduler slices [batch, 1, vocabulary] before sampling
+        // each row; retain the singleton token dimension. On CUDA fast mode,
+        // keep `logits` lazy while submitting pending states + dirty pool
+        // writes + taps asynchronously so `batch_sampling` drains the step in
+        // 1 GPU sync instead of 2.
+        let lazy = super::cuda_qwen4_fast_enabled();
+        let prev = std::mem::replace(&mut self.decoder.cuda_ar_lazy_logits, lazy);
+        let step_res = self.decoder.step(token);
+        self.decoder.cuda_ar_lazy_logits = prev;
+        let logits = step_res?;
+        if lazy && let Err(err) = self.decoder.flush_cuda_solo_scheduled_ar_step(&logits) {
+            if let Some(adapter) = &mut self.decoder.paged {
+                drain_paged_writes_before_release(adapter);
+            } else {
+                synchronize_gpu_streams();
+            }
+            self.decoder.reset();
+            return Err(err);
         }
-        MxArray::concatenate_many(logits.iter().collect(), Some(0))
+        let hidden = self.decoder.last_chunk_hidden.clone();
+        self.observe_mtp(seq, &[token], &hidden)?;
+        self.maybe_capture_bf16_decode_checkpoint(seq);
+        Ok(logits)
     }
     /// `rows` through `Decoder::lanes_step`: each row's state leaves its
     /// parked slot for the step and returns to it advanced.
@@ -2915,6 +3717,7 @@ impl Inner {
                 for (&(seq, token), hidden) in rows.iter().zip(&hidden) {
                     self.activate_paged_seq(seq)?;
                     self.observe_mtp(seq, &[token], hidden)?;
+                    self.maybe_capture_bf16_decode_checkpoint(seq);
                 }
                 Ok(())
             })()

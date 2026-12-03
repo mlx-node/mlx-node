@@ -79,11 +79,8 @@ __device__ __forceinline__ void gr_q5k_unit_from_b4(
 }
 
 __device__ __forceinline__ unsigned short gr_q8_0_derived_bias(unsigned short bits) {
-  if ((bits & 0x7FFFu) > 0x7C00u) {
-    return 0x7E00u;
-  }
   __half d = __ushort_as_half(bits);
-  __half b = __float2half_rn(-128.0f * __half2float(d));
+  __half b = __hmul(d, __float2half_rn(-128.0f));
   return __half_as_ushort(b);
 }
 

@@ -38,12 +38,15 @@ namespace mlx_node::inkling2_cuda {
 
 namespace {
 
+struct EncoderReadState {
+  uint64_t epoch = 0;
+  std::unordered_map<uintptr_t, uint64_t> read_ptrs;
+};
+
 struct KvPoolReadState {
   std::mutex mu;
-  std::unordered_map<
-      const mlx::core::cu::CommandEncoder*,
-      std::unordered_set<uintptr_t>>
-      read_ptrs;
+  std::unordered_map<const mlx::core::cu::CommandEncoder*, EncoderReadState>
+      by_encoder;
 };
 
 KvPoolReadState& kv_pool_read_state() {
@@ -51,10 +54,31 @@ KvPoolReadState& kv_pool_read_state() {
   return *state;
 }
 
+void arm_epoch_cleanup_handler(
+    mlx::core::cu::CommandEncoder& encoder, uint64_t my_epoch) {
+  const auto* enc_ptr = &encoder;
+  encoder.add_completed_handler([enc_ptr, my_epoch]() {
+    auto& st = kv_pool_read_state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    auto it = st.by_encoder.find(enc_ptr);
+    if (it == st.by_encoder.end()) {
+      return;
+    }
+    auto& map = it->second.read_ptrs;
+    for (auto pit = map.begin(); pit != map.end();) {
+      if (pit->second <= my_epoch) {
+        pit = map.erase(pit);
+      } else {
+        ++pit;
+      }
+    }
+  });
+}
+
 }  // namespace
 
 void record_kv_pool_read(
-    const mlx::core::cu::CommandEncoder& encoder,
+    mlx::core::cu::CommandEncoder& encoder,
     const mlx::core::array& k_pool,
     const mlx::core::array& v_pool,
     const mlx::core::array* k_scale,
@@ -62,23 +86,48 @@ void record_kv_pool_read(
   if (!mlx::core::cu::get_use_cuda_graphs()) {
     return;
   }
-  auto& st = kv_pool_read_state();
-  std::lock_guard<std::mutex> lk(st.mu);
-  auto& set = st.read_ptrs[&encoder];
-  set.insert(reinterpret_cast<uintptr_t>(k_pool.buffer().ptr()));
-  set.insert(reinterpret_cast<uintptr_t>(v_pool.buffer().ptr()));
-  if (k_scale != nullptr) {
-    set.insert(reinterpret_cast<uintptr_t>(k_scale->buffer().ptr()));
+  uint64_t my_epoch = 0;
+  {
+    auto& st = kv_pool_read_state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    auto& es = st.by_encoder[&encoder];
+    my_epoch = ++es.epoch;
+    es.read_ptrs[reinterpret_cast<uintptr_t>(k_pool.buffer().ptr())] = my_epoch;
+    es.read_ptrs[reinterpret_cast<uintptr_t>(v_pool.buffer().ptr())] = my_epoch;
+    if (k_scale != nullptr) {
+      es.read_ptrs[reinterpret_cast<uintptr_t>(k_scale->buffer().ptr())] =
+          my_epoch;
+    }
+    if (v_scale != nullptr) {
+      es.read_ptrs[reinterpret_cast<uintptr_t>(v_scale->buffer().ptr())] =
+          my_epoch;
+    }
   }
-  if (v_scale != nullptr) {
-    set.insert(reinterpret_cast<uintptr_t>(v_scale->buffer().ptr()));
+  arm_epoch_cleanup_handler(encoder, my_epoch);
+}
+
+void record_pool_ptr_read(
+    mlx::core::cu::CommandEncoder& encoder, const mlx::core::array& buf) {
+  if (!mlx::core::cu::get_use_cuda_graphs()) {
+    return;
   }
+  uint64_t my_epoch = 0;
+  {
+    auto& st = kv_pool_read_state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    auto& es = st.by_encoder[&encoder];
+    my_epoch = ++es.epoch;
+    es.read_ptrs[reinterpret_cast<uintptr_t>(buf.buffer().ptr())] = my_epoch;
+  }
+  arm_epoch_cleanup_handler(encoder, my_epoch);
 }
 
 void clear_kv_pool_reads(const mlx::core::cu::CommandEncoder& encoder) {
   auto& st = kv_pool_read_state();
   std::lock_guard<std::mutex> lk(st.mu);
-  st.read_ptrs.erase(&encoder);
+  if (auto it = st.by_encoder.find(&encoder); it != st.by_encoder.end()) {
+    it->second.read_ptrs.clear();
+  }
 }
 
 void commit_if_kv_pool_read(
@@ -94,19 +143,19 @@ void commit_if_kv_pool_read(
   {
     auto& st = kv_pool_read_state();
     std::lock_guard<std::mutex> lk(st.mu);
-    if (auto it = st.read_ptrs.find(&encoder); it != st.read_ptrs.end()) {
-      const auto& set = it->second;
+    if (auto it = st.by_encoder.find(&encoder); it != st.by_encoder.end()) {
+      auto& map = it->second.read_ptrs;
       needs_commit =
-          set.count(reinterpret_cast<uintptr_t>(k_pool.buffer().ptr())) != 0 ||
-          set.count(reinterpret_cast<uintptr_t>(v_pool.buffer().ptr())) != 0 ||
+          map.count(reinterpret_cast<uintptr_t>(k_pool.buffer().ptr())) != 0 ||
+          map.count(reinterpret_cast<uintptr_t>(v_pool.buffer().ptr())) != 0 ||
           (k_scale != nullptr &&
-           set.count(reinterpret_cast<uintptr_t>(k_scale->buffer().ptr())) !=
+           map.count(reinterpret_cast<uintptr_t>(k_scale->buffer().ptr())) !=
                0) ||
           (v_scale != nullptr &&
-           set.count(reinterpret_cast<uintptr_t>(v_scale->buffer().ptr())) !=
+           map.count(reinterpret_cast<uintptr_t>(v_scale->buffer().ptr())) !=
                0);
       if (needs_commit) {
-        it->second.clear();
+        map.clear();
       }
     }
   }
@@ -114,6 +163,32 @@ void commit_if_kv_pool_read(
     // Flush uncommitted reader nodes in the active CUDA graph before encoding
     // an in-place KV pool overwrite (prevents intra-graph WAR without
     // shattering independent per-layer writes within the same 48-visit step).
+    encoder.commit();
+  }
+}
+
+void commit_if_pool_ptr_read(
+    mlx::core::cu::CommandEncoder& encoder, const mlx::core::array& buf) {
+  if (!mlx::core::cu::get_use_cuda_graphs()) {
+    return;
+  }
+  bool needs_commit = false;
+  {
+    auto& st = kv_pool_read_state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    if (auto it = st.by_encoder.find(&encoder); it != st.by_encoder.end()) {
+      auto& map = it->second.read_ptrs;
+      needs_commit =
+          map.count(reinterpret_cast<uintptr_t>(buf.buffer().ptr())) != 0;
+      if (needs_commit) {
+        map.clear();
+      }
+    }
+  }
+  if (needs_commit) {
+    // Flush uncommitted reader nodes in the active CUDA graph before encoding
+    // an in-place pool overwrite (prevents intra-graph WAR without shattering
+    // unrelated per-layer writes).
     encoder.commit();
   }
 }

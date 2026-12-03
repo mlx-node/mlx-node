@@ -81,7 +81,7 @@ pub(super) fn full_attention_layers(c: &Config) -> usize {
 /// One lane's transient for a `window`-token turn: one prefill chunk's
 /// scratch at that context.
 pub(super) fn transient(c: &Config, window: u32) -> u64 {
-    prefill_scratch(c, super::MAX_PREFILL_CHUNK, window as usize)
+    prefill_scratch(c, super::memory::planned_prefill_chunk(c), window as usize)
 }
 
 /// Splash `servedFor` on `c`: YaRN past the native window, with the
@@ -158,7 +158,7 @@ pub(super) struct DraftPrice {
 impl DraftPrice {
     pub(super) fn of(c: &Config, draft: &DFlash2Config, weights: u64) -> Self {
         let taps = draft.target_layers.len() as u64;
-        let pass = super::MAX_PREFILL_CHUNK as u64;
+        let pass = super::memory::planned_prefill_chunk(c) as u64;
         let ring_rows = draft.sliding_window.saturating_sub(1) as u64;
         Self {
             weights,
@@ -220,7 +220,7 @@ pub(super) fn lane_state(c: &Config, has_mtp: bool, draft: DraftPrice) -> impl F
         let mtp = if has_mtp {
             draft_state_bytes(c, u64::from(window))
                 + u64::from(window) * draft_index_bytes_per_token(c)
-                + super::MAX_PREFILL_CHUNK as u64 * draft_hidden_row_bytes(c)
+                + super::memory::planned_prefill_chunk(c) as u64 * draft_hidden_row_bytes(c)
         } else {
             0
         };
@@ -294,7 +294,7 @@ pub(super) const STORED_STATES: u64 = 3;
 pub(super) fn states_reserve(c: &Config, has_mtp: bool, tokens: u32) -> u64 {
     let rows = tokens as usize;
     let state = |chunk: usize| state_bytes(c, rows as u64, chunk as u64, has_mtp);
-    let one = state(super::MAX_PREFILL_CHUNK)
+    let one = state(super::memory::planned_prefill_chunk(c))
         .max(state(1))
         .saturating_add(lineage_bytes(rows, rows / super::prefix_state::BLOCK_ROWS));
     STORED_STATES.saturating_mul(one)
@@ -502,6 +502,47 @@ pub(super) fn plan_engine(
     )
 }
 
+/// Extra scheduled-state reserve held beside the KV pool on live CUDA loads
+/// with a DFlash2 draft so the pool's `max_blocks` leaves room for all
+/// `LANES` concurrent drafted lanes (their recurrent rows, KV rings, and kept
+/// taps) at every pool size from runway up to `max_blocks`.
+///
+/// Kept at `0` on Metal, CPU, target-only loads, and default Metal-calibrated
+/// unit tests (where `tiled_cuda_prefill_scratch_active()` is `false`).
+pub(super) fn cuda_multilane_draft_reserve(c: &Config, draft: DraftPrice) -> u64 {
+    if super::memory::tiled_cuda_prefill_scratch_active()
+        && !crate::accelerator::host_has_metal()
+        && crate::accelerator::cuda_ops_available()
+        && draft != DraftPrice::default()
+    {
+        let extra_lanes = super::LANES.saturating_sub(1) as u64;
+        let per_extra_lane = row_state_bytes(c)
+            .saturating_add(draft.ring)
+            .saturating_add(draft.kept_taps);
+        extra_lanes.saturating_mul(per_extra_lane)
+    } else {
+        0
+    }
+}
+
+/// Extra Windows WDDM commit safety reserve held back from `dynamic_budget_bytes`
+/// on live Windows CUDA loads so KV pool growth cannot push Windows
+/// `FreeVirtualMemory` into WDDM commit exhaustion / driver deadlock.
+///
+/// Kept at `0` on macOS Metal, Linux, CPU, and default Metal-calibrated unit
+/// tests (where `tiled_cuda_prefill_scratch_active()` is `false`).
+pub(super) fn cuda_windows_wddm_commit_reserve() -> u64 {
+    if cfg!(target_os = "windows")
+        && super::memory::tiled_cuda_prefill_scratch_active()
+        && !crate::accelerator::host_has_metal()
+        && crate::accelerator::cuda_ops_available()
+    {
+        3u64 << 30
+    } else {
+        0
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn plan_engine_with_margin(
     label: &str,
@@ -526,11 +567,24 @@ pub(super) fn plan_engine_with_margin(
         staging_bytes: 0,
         state_staging_bytes: state_staging(c, has_mtp, disk),
         draft_weights_bytes: draft.weights,
-        held_back_bytes: held_back,
+        held_back_bytes: held_back.saturating_add(cuda_windows_wddm_commit_reserve()),
         margin,
     };
-    MemoryPlan::evaluate(footprint, Some(pool_input(c, &transient, &state)))
-        .map_err(|error| Error::from_reason(error.message(label)))
+    let plan = MemoryPlan::evaluate(footprint, Some(pool_input(c, &transient, &state)))
+        .map_err(|error| Error::from_reason(error.message(label)))?;
+    let extra = cuda_multilane_draft_reserve(c, draft);
+    if extra > 0 {
+        let state_with_extra = |window: u32| state(window).saturating_add(extra);
+        if let Ok(reserved) = MemoryPlan::evaluate(
+            footprint,
+            Some(pool_input(c, &transient, &state_with_extra)),
+        ) && reserved.pool.map(|p| p.lane.window.maximum())
+            == plan.pool.map(|p| p.lane.window.maximum())
+        {
+            return Ok(reserved);
+        }
+    }
+    Ok(plan)
 }
 
 /// Splash plans the stores again with their loaded sizes (`storesPlan`): an
@@ -554,13 +608,16 @@ pub(super) fn settle(
 /// The checkpoint's config: the GGUF's metadata, or `config.json` beside
 /// the safetensors.
 pub(super) fn checkpoint_config(weights: &super::weights::Store, path: &Path) -> Result<Config> {
-    if weights.gguf {
-        return super::gguf::config(weights);
-    }
-    let raw =
-        std::fs::read(path.join("config.json")).map_err(|e| Error::from_reason(e.to_string()))?;
-    let raw = serde_json::from_slice(&raw).map_err(|e| Error::from_reason(e.to_string()))?;
-    Config::parse(&raw)
+    let mut c = if weights.gguf {
+        super::gguf::config(weights)?
+    } else {
+        let raw = std::fs::read(path.join("config.json"))
+            .map_err(|e| Error::from_reason(e.to_string()))?;
+        let raw = serde_json::from_slice(&raw).map_err(|e| Error::from_reason(e.to_string()))?;
+        Config::parse(&raw)?
+    };
+    c.activation_bf16 = weights.embedding_is_bf16();
+    Ok(c)
 }
 
 /// Attach the auxiliary checkpoint's descriptors (MTP and vision a GGUF
@@ -685,6 +742,148 @@ pub(super) fn estimate_with_margin(
     })
 }
 
+/// Like [`estimate_with_margin`], but when `draft_is_auto` is true and the
+/// auto-discovered draft causes the plan or `max_context` check to fail, logs
+/// a warning and retries target-only (`DraftPrice::default()`). Explicit
+/// `draftModelPath` (`draft_is_auto == false`) remains strictly enforced.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn estimate_with_draft_policy(
+    label: &str,
+    c: &Config,
+    inventory: &LoadInventory,
+    live: LiveMemory,
+    max_memory: Option<u64>,
+    max_context: Option<u32>,
+    has_mtp: bool,
+    disk: bool,
+    draft: DraftPrice,
+    draft_is_auto: bool,
+    margin: crate::engine::memory_plan::Margin,
+) -> Result<Qwen4ExpContextEstimate> {
+    match estimate_with_margin(
+        label,
+        c,
+        inventory,
+        live,
+        max_memory,
+        max_context,
+        has_mtp,
+        disk,
+        draft,
+        margin,
+    ) {
+        Ok(estimate) => Ok(estimate),
+        Err(err) if draft_is_auto && draft != DraftPrice::default() => {
+            tracing::warn!(
+                "{label} estimate skipping auto-discovered DFlash2 draft: {err}; retrying target-only"
+            );
+            estimate_with_margin(
+                label,
+                c,
+                inventory,
+                live,
+                max_memory,
+                max_context,
+                has_mtp,
+                disk,
+                DraftPrice::default(),
+                margin,
+            )
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Plan the target store with optional auto-discovered draft fallback:
+/// - Explicit draft (`draft_is_auto == false`): strict (`live` already contains
+///   the eagerly loaded draft weights).
+/// - Auto-discovered draft (`draft_is_auto == true`): preflights both store
+///   floors and `max_context` via [`estimate_with_margin`] BEFORE shrinking
+///   target residency or loading draft weights; if that fails, logs a warning
+///   and retries target-only.
+///
+/// Returns `(decision, keep_draft)`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn plan_store_with_draft_policy(
+    label: &str,
+    c: &Config,
+    inventory: &LoadInventory,
+    live: LiveMemory,
+    max_memory: Option<u64>,
+    max_context: Option<u32>,
+    has_mtp: bool,
+    disk: bool,
+    draft: DraftPrice,
+    draft_is_auto: bool,
+    margin: crate::engine::memory_plan::Margin,
+) -> Result<(StoreDecision, bool)> {
+    if draft_is_auto && draft != DraftPrice::default() {
+        match estimate_with_margin(
+            label,
+            c,
+            inventory,
+            live,
+            max_memory,
+            max_context,
+            has_mtp,
+            disk,
+            draft,
+            margin,
+        )
+        .and_then(|_| {
+            let live_with_draft = LiveMemory {
+                active_bytes: live.active_bytes.saturating_add(draft.weights),
+                ..live
+            };
+            plan_store_with_margin(
+                label,
+                c,
+                inventory,
+                live_with_draft,
+                max_memory,
+                max_context,
+                has_mtp,
+                disk,
+                draft,
+                margin,
+            )
+        }) {
+            Ok(decision) => return Ok((decision, true)),
+            Err(err) => {
+                tracing::warn!(
+                    "{label} load skipping auto-discovered DFlash2 draft: {err}; retrying target-only"
+                );
+                let decision = plan_store_with_margin(
+                    label,
+                    c,
+                    inventory,
+                    live,
+                    max_memory,
+                    max_context,
+                    has_mtp,
+                    disk,
+                    DraftPrice::default(),
+                    margin,
+                )?;
+                return Ok((decision, false));
+            }
+        }
+    }
+    let decision = plan_store_with_margin(
+        label,
+        c,
+        inventory,
+        live,
+        max_memory,
+        max_context,
+        has_mtp,
+        disk,
+        draft,
+        margin,
+    )?;
+    Ok((decision, draft != DraftPrice::default()))
+}
+
 pub(super) fn estimate_context_window_with_live(
     model_path: &Path,
     options: &super::Qwen4ExpLoadOptions,
@@ -709,16 +908,36 @@ pub(super) fn estimate_context_window_with_live(
     let vision = super::media::Vision::metadata(&raw, &weights, &config)?.available();
     let inventory = weights.load_inventory(&config, vision)?;
     let env = std::env::var(crate::cold_tier::PERSIST_PAGED_CACHE_ENV).ok();
-    let disk = if crate::accelerator::host_has_metal() {
+    let disk = if super::paged_host_enabled_for_config(&config) {
         super::disk_plan(LABEL, options, env.as_deref())?.1
     } else {
         false
     };
-    let draft = match options.draft_model_path.as_deref() {
-        Some(dir) => DraftPrice::of_checkpoint(LABEL, &config, Path::new(dir))?,
-        None => DraftPrice::default(),
+    let draft_is_auto =
+        options.draft_model_path.is_none() && options.auto_draft_model_path.is_some();
+    let draft = if let Some(dir) = options.draft_model_path.as_deref() {
+        DraftPrice::of_checkpoint(LABEL, &config, Path::new(dir))?
+    } else if let Some(dir) = options.auto_draft_model_path.as_deref() {
+        if has_mtp {
+            tracing::info!(
+                "{LABEL} estimate skipping auto-discovered DFlash2 draft {dir}: checkpoint carries native MTP head"
+            );
+            DraftPrice::default()
+        } else {
+            match DraftPrice::of_checkpoint(LABEL, &config, Path::new(dir)) {
+                Ok(price) => price,
+                Err(err) => {
+                    tracing::warn!(
+                        "{LABEL} estimate skipping incompatible auto-discovered DFlash2 draft {dir}: {err}"
+                    );
+                    DraftPrice::default()
+                }
+            }
+        }
+    } else {
+        DraftPrice::default()
     };
-    estimate_with_margin(
+    estimate_with_draft_policy(
         LABEL,
         &config,
         &inventory,
@@ -728,6 +947,7 @@ pub(super) fn estimate_context_window_with_live(
         has_mtp,
         disk,
         draft,
+        draft_is_auto,
         host_margin(),
     )
 }

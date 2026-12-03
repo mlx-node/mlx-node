@@ -13,6 +13,10 @@ void clear_inkling2_ops_scratch();
 }
 #endif
 
+#ifdef MLX_NODE_CUDA_ENABLED
+extern "C" void mlx_cuda_release_kv_staging() noexcept;
+#endif
+
 extern "C" {
 
 // Same clock as the [metal-command] stamps in mlx/backend/metal/device.cpp.
@@ -47,6 +51,9 @@ void mlx_clear_cache() {
     mlx::core::fast::paged::clear_inkling2_v2_scratch();
     mlx::core::inkling2_ops::clear_inkling2_ops_scratch();
 #endif
+#ifdef MLX_NODE_CUDA_ENABLED
+    mlx_cuda_release_kv_staging();
+#endif
     mlx::core::clear_cache();
   } catch (const std::exception& e) {
     std::cerr << "[MLX] Exception in clear_cache: " << e.what() << std::endl;
@@ -61,6 +68,9 @@ void mlx_clear_streams() {
 #ifdef MLX_NODE_METAL_ENABLED
   mlx::core::fast::paged::clear_inkling2_v2_scratch();
   mlx::core::inkling2_ops::clear_inkling2_ops_scratch();
+#endif
+#ifdef MLX_NODE_CUDA_ENABLED
+  mlx_cuda_release_kv_staging();
 #endif
   mlx::core::clear_streams();
 }

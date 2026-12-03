@@ -52,15 +52,18 @@ impl Weight {
         if crate::accelerator::host_has_cuda()
             && let Some(scales) = &self.scales
         {
-            self.qlinear = Some(Arc::new(QuantizedLinear::new(
-                self.values.clone(),
-                scales.clone(),
-                self.biases.clone(),
-                None,
-                self.group,
-                self.bits,
-                self.mode.clone(),
-            )));
+            self.qlinear = Some(Arc::new(
+                QuantizedLinear::new(
+                    self.values.clone(),
+                    scales.clone(),
+                    self.biases.clone(),
+                    None,
+                    self.group,
+                    self.bits,
+                    self.mode.clone(),
+                )
+                .with_q8_symmetric_128(self.q8_symmetric_128),
+            ));
         } else {
             self.qlinear = None;
         }
@@ -105,23 +108,58 @@ impl Weight {
         self.linear_inner(x, on_cuda)
     }
 
+    /// True when `self` is an unquantized 2-D matrix whose BF16 compute
+    /// operand (`dense_bf16` if cached, else `values`) satisfies CUDA
+    /// `bf16_matmul_few`'s row-exact contract (`K >= 1024 && K % 8 == 0`).
+    fn cuda_bf16_few_eligible(&self, x_dtype: DType, width: i64) -> Result<bool> {
+        if self.scales.is_some() || x_dtype != DType::BFloat16 || width < 1024 || width % 8 != 0 {
+            return Ok(false);
+        }
+        let values = self.dense_bf16.as_ref().unwrap_or(&self.values);
+        Ok(values.ndim()? == 2 && values.dtype()? == DType::BFloat16)
+    }
+
     fn linear_inner(&self, x: &MxArray, on_cuda: bool) -> Result<MxArray> {
-        // --- CUDA Q8_0 prefill dispatcher ---
+        // --- CUDA Q8_0 decode/verify (SYM=true) & prefill dispatchers ---
         if on_cuda
             && super::super::cuda_qwen4_fast_enabled()
             && self.mode == "affine"
             && self.bits == 8
             && self.group == 32
-            && let (Some(scales), Some(biases)) = (&self.scales, &self.biases)
+            && let Some(scales) = &self.scales
             && x.dtype()? == DType::BFloat16
-            && scales.dtype()? == DType::Float16
-            && biases.dtype()? == DType::Float16
         {
-            let mode = cuda_q8_prefill_mode();
-            if mode != CudaQ8PrefillMode::Cublas {
-                let k = x.shape_at(x.ndim()?.saturating_sub(1))?;
-                let rows = if k > 0 { x.size()? as i64 / k } else { 0 };
-                if rows >= 17 {
+            let k = x.shape_at(x.ndim()?.saturating_sub(1))?;
+            let rows = if k > 0 { x.size()? as i64 / k } else { 0 };
+            // For exact symmetric Q8_0 (`b == -128 * s`), pass `biases = None`
+            // directly to `affine_bf16_matmul_few` so `mlx_affine_q8_few_cuda`
+            // takes its `SYM=true` fast path (skipping 39.7 MB bias reads on
+            // `output.weight` and ~5.5% sidecar DRAM across all 48 layers)
+            // while keeping `self.biases` intact for Metal/CPU/dequant paths.
+            if self.q8_symmetric_128
+                && (1..=16).contains(&rows)
+                && k >= 32
+                && k % 32 == 0
+                && let Some(out) = crate::kernels::linear::affine_bf16_matmul_few(
+                    x,
+                    &self.values,
+                    scales,
+                    None,
+                    32,
+                    8,
+                )?
+            {
+                return Ok(out);
+            }
+            if scales.dtype()? == DType::Float16
+                && (self.q8_symmetric_128
+                    || self
+                        .biases
+                        .as_ref()
+                        .is_some_and(|b| b.dtype().ok() == Some(DType::Float16)))
+            {
+                let mode = cuda_q8_prefill_mode();
+                if mode != CudaQ8PrefillMode::Cublas && rows >= 17 {
                     // Below the GB10 roofline ridge (M < 128), Q8_0 GEMM is
                     // memory-bandwidth bound at 1 B/weight: exact BF16 MMA
                     // avoids the `quantize_x` launch AND keeps bit-exact BF16
@@ -140,7 +178,11 @@ impl Weight {
                         x,
                         &self.values,
                         scales,
-                        Some(biases),
+                        if self.q8_symmetric_128 {
+                            None
+                        } else {
+                            self.biases.as_ref()
+                        },
                         gs_shift,
                         !self.q8_symmetric_128,
                     )? {
@@ -245,6 +287,7 @@ impl Weight {
                 self.bits,
                 self.mode.clone(),
             )
+            .with_q8_symmetric_128(self.q8_symmetric_128)
             .forward(x)?
         } else {
             let values = if x.dtype()? == DType::BFloat16
@@ -351,10 +394,10 @@ impl Store {
                     && w.bits == 8
                     && w.group == 32
                     && w.scales.is_some()
-                    && w.biases.is_some()
+                    && (w.biases.is_some() || w.q8_symmetric_128)
                     && width >= 32
                     && width % 32 == 0)
-                    || w.scales.is_none())
+                    || w.cuda_bf16_few_eligible(x.dtype()?, width)?)
             {
                 // Chunk in steps of 16 rows so CUDA stays on `mlx_affine_q8_few_cuda` /
                 // `mlx_bf16_gemm_few_cuda` (16x fewer weight reads than M=1 while
@@ -453,13 +496,16 @@ impl Store {
             // For multi-lane verify (`count >= 5`), batch unquantized small
             // projections (`hc_inject`, `ssm_alpha/beta`, `shared_gate`,
             // `indexer_wq/wk`) in one matmul instead of `count` serial slices;
-            // keep `count <= 4` (`1L SPEC`) row-exact.
+            // keep `count <= 4` (`1L SPEC`) row-exact (cuBLAS GEMM for M=2..4
+            // uses a different FP32 reduction order than M=1 GEMV on dense BF16
+            // when `width < 1024`, whereas `w.scales.is_some()` and dense BF16
+            // with `width >= 1024 && width % 8 == 0` use row-exact `*_few_cuda`).
             if count >= 5 && w.scales.is_none() {
                 return w.linear(x);
             }
             if crate::accelerator::cuda_ops_available()
                 && (2..=16).contains(&count)
-                && (w.scales.is_some() || x.dtype()? == DType::BFloat16)
+                && (w.scales.is_some() || w.cuda_bf16_few_eligible(x.dtype()?, width as i64)?)
             {
                 return w.linear(x);
             }
@@ -522,7 +568,11 @@ impl Store {
             } else if (count >= 5 && bank.scales.is_none())
                 || (crate::accelerator::cuda_ops_available()
                     && (2..=16).contains(&count)
-                    && (bank.scales.is_some() || x.dtype()? == DType::BFloat16))
+                    && (bank.scales.is_some()
+                        || bank.cuda_bf16_few_eligible(
+                            x.dtype()?,
+                            x.shape_at(x.ndim()?.saturating_sub(1))?,
+                        )?))
             {
                 Some(bank.linear(x)?)
             } else {
@@ -536,11 +586,17 @@ impl Store {
                     output.slice_axis(axis, n, output.shape()?[axis])?,
                 ));
             }
-        } else if crate::accelerator::cuda_ops_available()
-            && (2..=16).contains(&count)
-            && (x.dtype()? == DType::BFloat16
-                || self.banks.get(first).is_some_and(|w| w.scales.is_some()))
-        {
+        } else if crate::accelerator::cuda_ops_available() && (2..=16).contains(&count) && {
+            let x_dtype = x.dtype()?;
+            let width = x.shape_at(x.ndim()?.saturating_sub(1))?;
+            let eligible = |w: &Weight| -> Result<bool> {
+                Ok(w.scales.is_some() || w.cuda_bf16_few_eligible(x_dtype, width)?)
+            };
+            match (self.banks.get(first), self.banks.get(second)) {
+                (Some(a), Some(b)) => eligible(a)? && eligible(b)?,
+                _ => false,
+            }
+        } {
             return self.linear_pair(x, first, second);
         }
         Ok((self.linear_rows(first, x)?, self.linear_rows(second, x)?))

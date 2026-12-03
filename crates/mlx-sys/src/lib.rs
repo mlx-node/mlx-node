@@ -3479,6 +3479,31 @@ unsafe extern "C-unwind" {
         out_committed_state: *mut *mut mlx_array,
     ) -> bool;
 
+    /// Extended CUDA deferred-fold fused GDN step with optional in-place `state_dst`
+    /// aliasing when `prev_keep > 0` (avoids 3.145 MB/layer allocation churn and SM121
+    /// 25 MB graph splits when caller owns `state_base` exclusively).
+    pub fn mlx_gdn_fused_step_deferred_cuda_inplace(
+        q: *mut mlx_array,
+        k: *mut mlx_array,
+        v: *mut mlx_array,
+        g: *mut mlx_array,
+        beta: *mut mlx_array,
+        state_base: *mut mlx_array,
+        prev_k: *mut mlx_array,
+        prev_v: *mut mlx_array,
+        prev_g: *mut mlx_array,
+        prev_beta: *mut mlx_array,
+        prev_keep: i32,
+        z: *mut mlx_array,
+        norm_weight: *mut mlx_array,
+        eps: f32,
+        tiled_heads: i32,
+        sigmoid_gate: bool,
+        state_dst: *mut mlx_array,
+        out_y: *mut *mut mlx_array,
+        out_committed_state: *mut *mut mlx_array,
+    ) -> bool;
+
     /// CUDA tree-verify fused GDN step with deferred fold (`parent` is int32 `[T]`,
     /// `prev_indices` is nullable int32 `[prev_keep]`).
     pub fn mlx_gdn_tree_step_cuda(
@@ -3523,6 +3548,33 @@ unsafe extern "C-unwind" {
         eps: f32,
         tiled_heads: i32,
         sigmoid_gate: bool,
+        out_y: *mut *mut mlx_array,
+        out_committed_state: *mut *mut mlx_array,
+    ) -> bool;
+
+    /// Extended CUDA tree-verify fused GDN step with optional in-place `state_dst`
+    /// aliasing when `prev_keep > 0` (avoids 3.145 MB/layer allocation churn and SM121
+    /// 25 MB graph splits when caller owns `state_base` exclusively).
+    pub fn mlx_gdn_tree_step_cuda_inplace(
+        q: *mut mlx_array,
+        k: *mut mlx_array,
+        v: *mut mlx_array,
+        g: *mut mlx_array,
+        beta: *mut mlx_array,
+        state_base: *mut mlx_array,
+        prev_k: *mut mlx_array,
+        prev_v: *mut mlx_array,
+        prev_g: *mut mlx_array,
+        prev_beta: *mut mlx_array,
+        prev_keep: i32,
+        prev_indices: *mut mlx_array,
+        parent: *mut mlx_array,
+        z: *mut mlx_array,
+        norm_weight: *mut mlx_array,
+        eps: f32,
+        tiled_heads: i32,
+        sigmoid_gate: bool,
+        state_dst: *mut mlx_array,
         out_y: *mut *mut mlx_array,
         out_committed_state: *mut *mut mlx_array,
     ) -> bool;
@@ -4225,6 +4277,18 @@ unsafe extern "C" {
         out_path: *mut *mut mlx_array,
         out_q: *mut *mut mlx_array,
     ) -> bool;
+    /// CUDA sampled DFlash2 predecessor walk: candidates `[1,L,K]` i32, score
+    /// tables `[L,K,K]` f32, uniforms `[L]` f32, temperature `[1]` f32.
+    /// Returns a lazy `[L]` i32 path and the `[L,K]` f32 probabilities each
+    /// position drew from, or false when the input contract is not met.
+    pub fn mlx_dflash2_sampled_path_cuda(
+        candidates: *mut mlx_array,
+        scores: *mut mlx_array,
+        uniforms: *mut mlx_array,
+        temperature: *mut mlx_array,
+        out_path: *mut *mut mlx_array,
+        out_q: *mut *mut mlx_array,
+    ) -> bool;
     /// Fused residual-add + RMSNorm: writes `h = x + res` and
     /// `normed = rms_norm(h) * w` into the out pointers. Returns false on
     /// contract violation (shape/dtype/contiguity) or kernel build failure.
@@ -4687,9 +4751,25 @@ unsafe extern "C" {
         min_p: f32,
         output: *mut *mut mlx_array,
     ) -> i32;
-    /// Whether [`mlx_dflash2_sampled_rows`] launches on this GPU: an Apple
-    /// GPU family whose row pipelines hold the kernels' threadgroups.
+    /// Whether [`mlx_dflash2_sampled_rows`] launches on this GPU (Metal or CUDA).
     pub fn mlx_dflash2_sampled_rows_supported() -> bool;
+    /// Whether [`mlx_dflash2_sampled_tree_rows`] launches on this GPU (Metal or CUDA).
+    pub fn mlx_dflash2_sampled_tree_supported() -> bool;
+    /// Exact multi-child VerifyTree rejection sampling without replacement on GPU
+    /// (Metal or CUDA). Returns 1 when constructed, 0 when declined, -1 on error.
+    pub fn mlx_dflash2_sampled_tree_rows(
+        logits: *mut mlx_array,
+        candidate_ids: *mut mlx_array,
+        candidate_probabilities: *mut mlx_array,
+        child_draws: *mut mlx_array,
+        child_uniforms: *mut mlx_array,
+        residual_uniforms: *mut mlx_array,
+        temperature: f32,
+        top_k: i32,
+        top_p: f32,
+        min_p: f32,
+        output: *mut *mut mlx_array,
+    ) -> i32;
     pub fn mlx_splash_moe_available() -> bool;
     /// Test-only real Metal encoder scheduling and resource-accounting regression.
     pub fn mlx_test_sparse_input_budget_encoder() -> bool;
@@ -5011,6 +5091,218 @@ unsafe extern "C" {
         s_up: *mut mlx_array,
         b_up: *mut mlx_array,
     ) -> *mut mlx_array;
+
+    pub fn mlx_qwen4_index_kpool_compress_cuda(
+        raw_h: *mut mlx_array,
+        norm_w_h: *mut mlx_array,
+        inv_freq_h: *mut mlx_array,
+        rope_dims: i32,
+        rope_base: f32,
+        mscale: f32,
+        eps: f32,
+        weight_offset: f32,
+        start_pos: i32,
+        pos_stride: i32,
+    ) -> *mut mlx_array;
+
+    pub fn mlx_qwen4_qk_norm_rope_kv_store_yarn_cuda(
+        q_in_h: *mut mlx_array,
+        k_in_h: *mut mlx_array,
+        v_in_h: *mut mlx_array,
+        q_norm_w_h: *mut mlx_array,
+        k_norm_w_h: *mut mlx_array,
+        inv_freq_h: *mut mlx_array,
+        depths_h: *mut mlx_array,
+        k_cache_h: *mut mlx_array,
+        v_cache_h: *mut mlx_array,
+        eps: f32,
+        rope_dims: i32,
+        rope_scale: f32,
+        mscale: f32,
+        offset: i32,
+        out_q: *mut *mut mlx_array,
+        out_k_cache: *mut *mut mlx_array,
+        out_v_cache: *mut *mut mlx_array,
+    ) -> bool;
+
+    pub fn mlx_qwen4_paged_qk_norm_rope_kv_write_cuda(
+        q_in_h: *mut mlx_array,
+        k_in_h: *mut mlx_array,
+        v_in_h: *mut mlx_array,
+        q_norm_w_h: *mut mlx_array,
+        k_norm_w_h: *mut mlx_array,
+        k_pool_h: *mut mlx_array,
+        v_pool_h: *mut mlx_array,
+        slot_mapping_h: *mut mlx_array,
+        positions_h: *mut mlx_array,
+        inv_freq_h: *mut mlx_array,
+        eps: f32,
+        rope_dims: i32,
+        rope_base: f32,
+        rope_scale: f32,
+        mscale: f32,
+        q_head_stride: i32,
+        weight_offset: f32,
+        out_q: *mut *mut mlx_array,
+        out_k_pool: *mut *mut mlx_array,
+        out_v_pool: *mut *mut mlx_array,
+    ) -> bool;
+
+    pub fn mlx_qwen4_paged_qsa_prefill_cuda(
+        q_h: *mut mlx_array,
+        iq_h: *mut mlx_array,
+        iw_h: *mut mlx_array,
+        k_pool_h: *mut mlx_array,
+        v_pool_h: *mut mlx_array,
+        index_pool_h: *mut mlx_array,
+        block_table_h: *mut mlx_array,
+        base_pos: i32,
+        num_index_blocks: i32,
+        scale: f32,
+        top_k_blocks: i32,
+    ) -> *mut mlx_array;
+
+    pub fn mlx_qwen4_paged_qsa_attention_batch_cuda(
+        q_h: *mut mlx_array,
+        iq_h: *mut mlx_array,
+        iw_h: *mut mlx_array,
+        k_pool_h: *mut mlx_array,
+        v_pool_h: *mut mlx_array,
+        index_pool_h: *mut mlx_array,
+        block_table_h: *mut mlx_array,
+        row_to_lane_h: *mut mlx_array,
+        query_ends_h: *mut mlx_array,
+        lane_num_blocks_h: *mut mlx_array,
+        tree_mask_h: *mut mlx_array,
+        tree_base_pos: i32,
+        scale: f32,
+        top_k_blocks: i32,
+        extra_index_keys_h: *mut mlx_array,
+        extra_kv_slots_h: *mut mlx_array,
+        row_extra_ids_h: *mut mlx_array,
+        row_extra_cnt_h: *mut mlx_array,
+        tail_mask_h: *mut mlx_array,
+    ) -> *mut mlx_array;
+
+    pub fn mlx_qwen4_gather_pages_cuda(
+        keys_h: *mut mlx_array,
+        values_h: *mut mlx_array,
+        key_scales_h: *mut mlx_array,
+        value_scales_h: *mut mlx_array,
+        slots_h: *mut mlx_array,
+        heads: i32,
+        dim: i32,
+        block_size: i32,
+        out_keys: *mut *mut mlx_array,
+        out_values: *mut *mut mlx_array,
+    ) -> bool;
+
+    pub fn mlx_qwen4_gather_window_cuda(
+        keys_h: *mut mlx_array,
+        values_h: *mut mlx_array,
+        key_scales_h: *mut mlx_array,
+        value_scales_h: *mut mlx_array,
+        table_h: *mut mlx_array,
+        tokens_h: *mut mlx_array,
+        fresh_k_h: *mut mlx_array,
+        fresh_v_h: *mut mlx_array,
+        base: i32,
+        block_size: i32,
+        out_keys: *mut *mut mlx_array,
+        out_values: *mut *mut mlx_array,
+    ) -> bool;
+
+    pub fn mlx_qwen4_paged_kv_compact_rows_cuda(
+        k_pool_h: *mut mlx_array,
+        v_pool_h: *mut mlx_array,
+        src_slots_h: *mut mlx_array,
+        dst_slots_h: *mut mlx_array,
+        keep: i32,
+        out_k_pool: *mut *mut mlx_array,
+        out_v_pool: *mut *mut mlx_array,
+    ) -> bool;
+
+    pub fn mlx_qwen4_gdn_verify_batch_cuda(
+        qkv_h: *mut mlx_array,
+        z_h: *mut mlx_array,
+        a_h: *mut mlx_array,
+        b_h: *mut mlx_array,
+        conv_w_h: *mut mlx_array,
+        scale_h: *mut mlx_array,
+        dt_h: *mut mlx_array,
+        norm_w_h: *mut mlx_array,
+        state_in_h: *mut mlx_array,
+        conv_in_h: *mut mlx_array,
+        prev_qkv_h: *mut mlx_array,
+        prev_k_h: *mut mlx_array,
+        prev_v_h: *mut mlx_array,
+        prev_g_h: *mut mlx_array,
+        prev_beta_h: *mut mlx_array,
+        row_offsets_h: *mut mlx_array,
+        prev_row_offsets_h: *mut mlx_array,
+        prev_keep_h: *mut mlx_array,
+        eps: f64,
+        tiled_heads: bool,
+        outputs: *mut *mut mlx_array,
+    ) -> bool;
+
+    pub fn mlx_qwen4_gdn_verify_batch_lanes_cuda(
+        qkv_h: *mut mlx_array,
+        z_h: *mut mlx_array,
+        a_h: *mut mlx_array,
+        b_h: *mut mlx_array,
+        conv_w_h: *mut mlx_array,
+        scale_h: *mut mlx_array,
+        dt_h: *mut mlx_array,
+        norm_w_h: *mut mlx_array,
+        state_ins_h: *const *const mlx_array,
+        num_lanes: i32,
+        conv_in_h: *mut mlx_array,
+        prev_qkv_h: *mut mlx_array,
+        prev_k_h: *mut mlx_array,
+        prev_v_h: *mut mlx_array,
+        prev_g_h: *mut mlx_array,
+        prev_beta_h: *mut mlx_array,
+        row_offsets_h: *mut mlx_array,
+        prev_row_offsets_h: *mut mlx_array,
+        prev_keep_h: *mut mlx_array,
+        active_prev_mask: u32,
+        eps: f64,
+        tiled_heads: bool,
+        outputs: *mut *mut mlx_array,
+    ) -> bool;
+
+    pub fn mlx_qwen4_gdn_verify_batch_direct_lanes_cuda(
+        qkv_h: *mut mlx_array,
+        z_h: *mut mlx_array,
+        a_h: *mut mlx_array,
+        b_h: *mut mlx_array,
+        conv_w_h: *mut mlx_array,
+        scale_h: *mut mlx_array,
+        dt_h: *mut mlx_array,
+        norm_w_h: *mut mlx_array,
+        state_ins_h: *const *const mlx_array,
+        num_lanes: i32,
+        conv_in_h: *mut mlx_array,
+        row_offsets_h: *mut mlx_array,
+        eps: f64,
+        tiled_heads: bool,
+        outputs: *mut *mut mlx_array,
+    ) -> bool;
+
+    pub fn mlx_qwen4_gdn_replay_settle_cuda(
+        state_in_h: *mut mlx_array,
+        conv_in_h: *mut mlx_array,
+        prev_qkv_h: *mut mlx_array,
+        prev_k_h: *mut mlx_array,
+        prev_v_h: *mut mlx_array,
+        prev_g_h: *mut mlx_array,
+        prev_beta_h: *mut mlx_array,
+        prev_row_offsets_h: *mut mlx_array,
+        prev_keep_h: *mut mlx_array,
+        tiled_heads: bool,
+        outputs: *mut *mut mlx_array,
+    ) -> bool;
 
     /// CUDA Sym8 (optional Rademacher signs + FWHT-1024) + per-token symmetric INT8 quantization.
     /// `signs` may be null (skips FWHT-1024). Outputs `int8 [..., K]` and `f32 [...]`.
@@ -6204,6 +6496,11 @@ unsafe extern "C-unwind" {
         nbytes: *const usize,
         count: usize,
     ) -> bool;
+    /// Total bytes currently retained by the CUDA batched KV transfer staging
+    /// buffers (pinned host + device chunk staging + descriptor buffers).
+    /// Returns 0 on non-CUDA builds or after `mlx_clear_cache()` /
+    /// `mlx_clear_streams()`.
+    pub fn mlx_cuda_kv_staging_bytes() -> usize;
     /// Native Metal allocation with a CPU-visible pointer and a last-array
     /// lease (`mlx_array_alloc.cpp`). Null on unsupported builds or failure;
     /// `release_fn(ctx)` is not invoked on a null return.

@@ -52,6 +52,7 @@ import {
   sweepCacheLeftovers as sweepCacheLeftoversNative,
   type Qwen35ContextEstimate,
   type Qwen35LoadOptions,
+  type Qwen4ExpLoadOptions,
 } from '@mlx-node/core';
 import {
   loadModel as loadModelNative,
@@ -310,7 +311,7 @@ export interface InferenceHostOptions {
   estimateContextWindow?: (
     path: string,
     modelType: string,
-    options?: Qwen35LoadOptions,
+    options?: Qwen35LoadOptions & { autoDraftModelPath?: string },
   ) => Promise<Qwen35ContextEstimate | null>;
   /** Test seam: replaces the verbose request logger. */
   attachLogger?: (server: Server, logDir: string) => Logger;
@@ -565,6 +566,7 @@ export async function createInferenceHost(opts: InferenceHostOptions = {}): Prom
     // `autoDraftModelPath` (or any source-dir companion if `pagedConfigOverrides`
     // cloned the model into a temp dir), keeping explicit `draftModelPath` strictly user-supplied.
     const nativeAutoDraftFamily = entry.modelType === 'inkling2' || entry.modelType === 'hy_v4_flash';
+    const softAutoDraftFamily = entry.modelType === 'qwen4_exp';
     const autoDraftSupported = supportsAutomaticDFlash2(entry.modelType);
     const externalAutoDraft = !autoDraftSupported
       ? undefined
@@ -572,9 +574,13 @@ export async function createInferenceHost(opts: InferenceHostOptions = {}): Prom
         ? findExternalInkling2DFlash2Draft(path, modelsDir)
         : entry.modelType === 'hy_v4_flash'
           ? findExternalHy4Dfly2Draft(path, modelsDir)
-          : undefined;
+          : softAutoDraftFamily
+            ? findDFlash2Draft(path, entry.modelType, modelsDir)
+            : undefined;
     const draftModelPath =
-      nativeAutoDraftFamily || !autoDraftSupported ? undefined : findDFlash2Draft(path, entry.modelType, modelsDir);
+      nativeAutoDraftFamily || softAutoDraftFamily || !autoDraftSupported
+        ? undefined
+        : findDFlash2Draft(path, entry.modelType, modelsDir);
     const resolvedPath = await pagedConfigOverrides.resolve(path, entry.modelType);
     const autoDraftModelPath =
       externalAutoDraft ??
@@ -590,7 +596,7 @@ export async function createInferenceHost(opts: InferenceHostOptions = {}): Prom
     const options: LoadModelOptions = {
       ...(autoDraftModelPath !== undefined ? { autoDraftModelPath } : {}),
       ...(draftModelPath !== undefined ? { draftModelPath } : {}),
-      ...(nativeAutoDraftFamily && !autoDraftSupported ? { autoLoadDraft: false } : {}),
+      ...((nativeAutoDraftFamily || softAutoDraftFamily) && !autoDraftSupported ? { autoLoadDraft: false } : {}),
       ...filterFamilyLoadOptions(entry.modelType, opts),
     };
     try {
@@ -906,7 +912,10 @@ export function nativeContextEstimate(
   return async (path, modelType, options) => {
     if (modelType === 'qwen3_5' || modelType === 'qwen3_5_moe') return qwen35(path, modelType, options);
     if (modelType !== 'qwen4_exp') return null;
-    const qwen4Options = filterFamilyLoadOptions('qwen4_exp', options);
+    const qwen4Options: Qwen4ExpLoadOptions = {
+      ...filterFamilyLoadOptions('qwen4_exp', options),
+      ...(options?.autoDraftModelPath !== undefined ? { autoDraftModelPath: options.autoDraftModelPath } : {}),
+    };
     const estimate = await qwen4Exp(path, Object.keys(qwen4Options).length === 0 ? null : qwen4Options);
     return estimate == null ? null : { windowTokens: estimate.windowTokens, bound: estimate.bound };
   };
@@ -938,15 +947,21 @@ function startContextEstimates(
   void (async () => {
     for (const entry of models) {
       if (familyDataFor(entry.modelType)?.acceptsMaxMemory !== true) continue;
-      const draftModelPath = supportsAutomaticDFlash2(entry.modelType)
+      const discoveredDraft = supportsAutomaticDFlash2(entry.modelType)
         ? findDFlash2Draft(entry.path, entry.modelType, modelsDir)
         : undefined;
+      const draftOption =
+        discoveredDraft === undefined
+          ? {}
+          : entry.modelType === 'qwen4_exp'
+            ? { autoDraftModelPath: discoveredDraft }
+            : { draftModelPath: discoveredDraft };
       try {
         // Price the directory the load reads (the paged overlay's clone).
         const path = await resolvePath(entry);
         const result = await estimate(path, entry.modelType, {
           ...options,
-          ...(draftModelPath !== undefined ? { draftModelPath } : {}),
+          ...draftOption,
         });
         if (result != null) windows.set(entry.name, result.windowTokens);
       } catch {

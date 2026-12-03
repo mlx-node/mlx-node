@@ -32,7 +32,7 @@ pub(super) mod residency;
 #[cfg(test)]
 mod tests;
 
-use lookup::WindowBank;
+use lookup::{RawRowEntry, WindowBank};
 
 pub const CACHE_BYTES: u64 = 8 << 30;
 pub(super) const MAX_READ_BYTES: u64 = 64 << 20;
@@ -632,8 +632,9 @@ pub struct Store {
     dense_cache: HashMap<String, MxArray>,
     /// Bounded host-RAM raw-row cache for CUDA batched `lookup_rows` (`token_embd`,
     /// `per_layer_token_embd`): replaces 16,384 per-row GPU dequant/concat kernels
-    /// with ONE batched `import_bytes` + ONE `mlx_dequantize` launch.
-    cuda_raw_rows: HashMap<(String, usize), Vec<u8>>,
+    /// with ONE batched `import_bytes` + ONE `mlx_dequantize` launch, using O(1)
+    /// CLOCK (second-chance) eviction sized to the planned row-cache share.
+    cuda_raw_rows: HashMap<(String, usize), RawRowEntry>,
     cuda_raw_rows_order: VecDeque<(String, usize)>,
     cuda_raw_rows_bytes: u64,
     file_paths: HashMap<PathBuf, Arc<PathBuf>>,
@@ -2026,7 +2027,7 @@ impl Store {
             return false;
         };
         match &d.encoding {
-            Encoding::Gguf(ty) => !matches!(ty, GgufTensorType::F32),
+            Encoding::Gguf(ty) => !matches!(ty, GgufTensorType::F32 | GgufTensorType::F16),
             Encoding::Safe(dt) => dt == "BF16",
         }
     }

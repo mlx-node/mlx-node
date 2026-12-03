@@ -78,6 +78,21 @@ pub(crate) fn greedy_path_confidence(
     }
 }
 
+/// Fused device-resident sampled predecessor path walk returning `(path [L] i32, q [L, K] f32)`.
+#[inline]
+pub(crate) fn sampled_path(
+    candidates: &MxArray,
+    scores: &MxArray,
+    uniforms: &MxArray,
+    temperature: &MxArray,
+) -> Option<(MxArray, MxArray)> {
+    match active_backend() {
+        ActiveBackend::MetalGpu => metal::sampled_path(candidates, scores, uniforms, temperature),
+        ActiveBackend::CudaGpu => cuda::sampled_path(candidates, scores, uniforms, temperature),
+        ActiveBackend::Cpu => None,
+    }
+}
+
 /// Outputs of GPU-resident [`select_tree_cuda`] (`T = max_nodes`).
 pub(crate) struct SelectTreeOutputs {
     /// `[1, T]` Uint32 — DFS-preorder token IDs (`tree_tokens[0, 0] == anchor`).

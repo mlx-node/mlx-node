@@ -6923,6 +6923,14 @@ export interface Qwen4ExpLoadOptions {
    */
   draftModelPath?: string;
   /**
+   * Soft auto-discovered DFlash2 draft checkpoint directory for this target
+   * (used only when `draft_model_path` is unset). Unlike explicit
+   * `draft_model_path`, an incompatible or unreadable auto-discovered draft
+   * (or a checkpoint that already carries native MTP weights) is skipped
+   * with a warning instead of failing the load.
+   */
+  autoDraftModelPath?: string;
+  /**
    * The Metal memory budget (`--max-memory`) the memory plan sizes the
    * stores, the pool and the windows within.
    */

@@ -25,6 +25,7 @@ import {
   Qwen4ExpModel as NativeQwen4ExpModel,
   type HyV4FlashLoadOptions,
   type Inkling2LoadOptions,
+  type Qwen4ExpLoadOptions,
 } from '@mlx-node/core';
 
 import { ChatSession, type SessionCapableModel } from '../chat-session.js';
@@ -132,8 +133,13 @@ const LOADER_BINDINGS = {
     nativeModelClass: NativeQwen35MoeModel,
   },
   qwen4_exp: {
-    load: (modelPath: string, options?: LoadModelOptions) =>
-      Qwen4ExpModel.load(modelPath, nativeLoadOptions('qwen4_exp', options)),
+    load: (modelPath: string, options?: LoadModelOptions) => {
+      const filtered: Qwen4ExpLoadOptions = {
+        ...filterFamilyLoadOptions('qwen4_exp', options),
+        ...(options?.autoDraftModelPath !== undefined ? { autoDraftModelPath: options.autoDraftModelPath } : {}),
+      };
+      return Qwen4ExpModel.load(modelPath, Object.keys(filtered).length === 0 ? null : filtered);
+    },
     nativeModelClass: NativeQwen4ExpModel,
   },
   deepseek_v41: {
@@ -226,6 +232,7 @@ export function supportsAutomaticDFlash2(modelType: ModelType): boolean {
   const caps = getRuntimeCapabilities();
   if (modelType === 'qwen3_5') return caps.supportsDenseDflash2;
   if (modelType === 'qwen3_5_moe') return caps.supportsMoeDflash2;
+  if (modelType === 'qwen4_exp') return caps.backend === 'metal' || caps.backend === 'cuda';
   if (modelType === 'inkling2') return caps.backend === 'metal' || caps.backend === 'cuda';
   if (modelType === 'hy_v4_flash') return caps.backend === 'metal';
   return caps.backend === 'metal';
@@ -257,6 +264,22 @@ function dispatchLoad(
     const disableAuto = options?.autoLoadDraft === false || !supportsAutomaticDFlash2(modelType);
     return binding.load(modelPath, disableAuto ? { ...options, autoLoadDraft: false } : options);
   }
+  // Qwen4Exp (Flash Next) forwards auto-discovered DFlash2 companions through soft
+  // `autoDraftModelPath` so native-MTP checkpoints or mismatched drafts skip cleanly
+  // with a warning instead of aborting load, while explicit `draftModelPath` stays strict.
+  if (modelType === 'qwen4_exp') {
+    if (options?.draftModelPath !== undefined) {
+      return binding.load(modelPath, options);
+    }
+    if (options?.autoLoadDraft === false || !supportsAutomaticDFlash2('qwen4_exp')) {
+      return binding.load(
+        modelPath,
+        options?.autoDraftModelPath !== undefined ? { ...options, autoDraftModelPath: undefined } : options,
+      );
+    }
+    const autoDraftModelPath = options?.autoDraftModelPath ?? findDFlash2Draft(modelPath, 'qwen4_exp');
+    return binding.load(modelPath, autoDraftModelPath === undefined ? options : { ...options, autoDraftModelPath });
+  }
   // Automatic DFlash2 verification follows the active backend's native capabilities.
   // Explicit drafts always retain native validation.
   const automaticDraft =
@@ -279,12 +302,13 @@ function dispatchLoad(
  * Without the option, Gemma4 loads `<modelPath>/draft/` automatically when
  * that embedded checkpoint is present.
  * Qwen also discovers `draft/` or a shared `qwen3.8-27b-dflash2` directory
- * beside a Qwen3.8-27B target, or `qwen3.6-35b-a3b-dflash2` beside a
- * Qwen3.6-35B-A3B target. Inkling2 and Hy4-flash discover colocated `draft/`
- * or their shared companion (`inkling-2-mini-dflash2` / `hy4-flash-dfly2-b6`)
- * natively with soft fallback. Set `autoLoadDraft: false` to disable discovery.
- * A `qwen4_exp` (Flash Next) target attaches a draft only from
- * `draftModelPath`; nothing is discovered for it.
+ * beside a Qwen3.8-27B target, `qwen3.6-35b-a3b-dflash2` beside a
+ * Qwen3.6-35B-A3B target, or `qwen3.8-flash-next-dflash2` beside a
+ * `qwen4_exp` (Flash Next) target (forwarded via soft `autoDraftModelPath` so
+ * native-MTP checkpoints or mismatched drafts skip cleanly). Inkling2 and
+ * Hy4-flash discover colocated `draft/` or their shared companion
+ * (`inkling-2-mini-dflash2` / `hy4-flash-dfly2-b6`) natively with soft
+ * fallback. Set `autoLoadDraft: false` to disable discovery.
  */
 export async function loadModel(modelPath: string, options?: LoadModelOptions): Promise<LoadableModel> {
   const modelType = await detectModelType(modelPath);

@@ -85,6 +85,34 @@ pub(super) fn greedy_path_confidence(
 }
 
 #[inline]
+pub(super) fn sampled_path(
+    candidates: &MxArray,
+    scores: &MxArray,
+    uniforms: &MxArray,
+    temperature: &MxArray,
+) -> Option<(MxArray, MxArray)> {
+    let mut path = std::ptr::null_mut();
+    let mut q = std::ptr::null_mut();
+    let ok = unsafe {
+        sys::mlx_dflash2_sampled_path_cuda(
+            candidates.as_raw_ptr(),
+            scores.as_raw_ptr(),
+            uniforms.as_raw_ptr(),
+            temperature.as_raw_ptr(),
+            &mut path,
+            &mut q,
+        )
+    };
+    if !ok || path.is_null() || q.is_null() {
+        return None;
+    }
+    Some((
+        MxArray::from_handle(path, "dflash2_sampled_path:path").ok()?,
+        MxArray::from_handle(q, "dflash2_sampled_path:q").ok()?,
+    ))
+}
+
+#[inline]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn select_tree(
     candidates: &MxArray,

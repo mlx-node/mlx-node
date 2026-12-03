@@ -3,6 +3,7 @@
 use super::*;
 
 mod cuda;
+pub(super) use cuda::SoloArQsaMeta;
 
 impl Decoder {
     pub(super) fn rope_window(&self, x: &MxArray, start: usize, count: usize) -> Result<MxArray> {
@@ -98,6 +99,7 @@ impl Decoder {
         let dtype = x.dtype()?;
         let sparse = base + t > c.indexer_budget;
         let use_metal_qsa = crate::engine::persistence::compiled_forward_backend_available();
+        let use_cuda_paged_qsa = self.can_use_cuda_paged_qsa(dtype);
         // F32 fixtures retain singleton SDPA accumulation (wide NAX uses TF32).
         if dtype == DType::Float32
             || self.verification.is_some()
@@ -108,7 +110,7 @@ impl Decoder {
                         && (!c.head_dim.is_multiple_of(32)
                             // The Metal kernel attends at most 32 incomplete-block tokens.
                             || c.indexer_compress_ratio > 33))
-                    || (!use_metal_qsa && self.paged.is_some())))
+                    || (!use_metal_qsa && !use_cuda_paged_qsa && self.paged.is_some())))
         {
             return Ok(None);
         }
@@ -120,6 +122,12 @@ impl Decoder {
         let p = format!("layers.{i}.self_attn");
         let g = format!("blk.{i}");
         let qg = projections.qg.reshape(&[1, t as i64, nh, 2 * hd])?;
+        if use_cuda_paged_qsa
+            && let Some(gated) =
+                self.cuda_paged_attention_window(x, i, cache, projections, &qg, base, t, sparse)?
+        {
+            return Ok(Some(gated));
+        }
         let cuda_kv = self.cuda_flat_qk_rope_store(
             &qg,
             &projections.k,
@@ -154,25 +162,29 @@ impl Decoder {
         let blocks = (tail + t) / ratio;
         let used = blocks * ratio;
         if blocks > 0 {
-            let means = raw
-                .slice_axis(0, 0, used as i64)?
-                .reshape(&[blocks as i64, ratio as i64, id])?
-                .astype(DType::Float32)?
-                .mean(Some(&[1]), Some(false))?
-                .astype(x.dtype()?)?;
-            let norms = self.norm(
-                &means,
-                &format!("{p}.indexer.k_layernorm.weight"),
-                &format!("{g}.indexer.k_norm.weight"),
-                c.indexer_head_dim,
-                true,
-            )?;
-            let rotated = self
-                .rope_window_positions(
-                    &norms.reshape(&[1, 1, blocks as i64, id])?,
-                    (0..blocks).map(|b| base - tail + b * ratio),
-                )?
-                .reshape(&[blocks as i64, id])?;
+            let raw_used = raw.slice_axis(0, 0, used as i64)?;
+            let rotated =
+                if let Some(fast) = self.cuda_compress_index_blocks(&raw_used, i, base - tail)? {
+                    fast
+                } else {
+                    let means = raw_used
+                        .reshape(&[blocks as i64, ratio as i64, id])?
+                        .astype(DType::Float32)?
+                        .mean(Some(&[1]), Some(false))?
+                        .astype(x.dtype()?)?;
+                    let norms = self.norm(
+                        &means,
+                        &format!("{p}.indexer.k_layernorm.weight"),
+                        &format!("{g}.indexer.k_norm.weight"),
+                        c.indexer_head_dim,
+                        true,
+                    )?;
+                    self.rope_window_positions(
+                        &norms.reshape(&[1, 1, blocks as i64, id])?,
+                        (0..blocks).map(|b| base - tail + b * ratio),
+                    )?
+                    .reshape(&[blocks as i64, id])?
+                };
             let keys = self.append_index_blocks(i, cache, rotated)?;
             self.submit_state(&[&keys], "qwen4::window::index_keys")?;
         }

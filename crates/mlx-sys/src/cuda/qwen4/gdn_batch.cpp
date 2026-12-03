@@ -1,0 +1,1459 @@
+#include "cuda/qwen4/common.h"
+
+#ifdef MLX_NODE_CUDA_ENABLED
+
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <memory>
+#include <optional>
+#include <stdexcept>
+#include <vector>
+
+namespace mlx::core::qwen4_ops {
+namespace {
+
+using namespace mlx_node::qwen4_cuda;
+
+constexpr char qwen4_gdn_batch_source[] =
+#include "cuda/qwen4_gdn_batch.cu.inc"
+    ;
+
+// ============================================================================
+// 1. Batched Multi-Lane CUDA GDN Verify / Direct Step
+// ============================================================================
+class Qwen4GdnVerifyBatchCuda final : public Primitive {
+ public:
+  Qwen4GdnVerifyBatchCuda(
+      Stream stream,
+      float eps,
+      bool tiled_heads,
+      bool deferred,
+      int total_rows,
+      int num_lanes,
+      int hist_len)
+      : Primitive(stream),
+        eps_(eps),
+        tiled_heads_(tiled_heads),
+        deferred_(deferred),
+        total_rows_(total_rows),
+        num_lanes_(num_lanes),
+        hist_len_(hist_len) {}
+
+  void eval_cpu(const std::vector<array>&, std::vector<array>&) override {
+    throw std::runtime_error("Qwen4GdnVerifyBatchCuda requires CUDA");
+  }
+
+  void eval_gpu(
+      const std::vector<array>& inputs,
+      std::vector<array>& outputs) override {
+    auto& encoder = cu::get_command_encoder(stream());
+    // Common inputs [0..10]:
+    //   0: qkv [T_tot, 10240] bf16
+    //   1: z   [T_tot, 6144] bf16
+    //   2: a   [T_tot, 48] f32 or bf16
+    //   3: b   [T_tot, 48] f32 or bf16
+    //   4: conv_w [10240, kc] f32
+    //   5: scale  [48] f32
+    //   6: dt     [48] f32
+    //   7: norm_w [128] f32 or bf16
+    //   8: state_in [L, 48, 128, 128] f32
+    //   9: conv_in  [L, hist_len, 10240] bf16
+    //  10: row_offsets [L + 1] i32
+    // Deferred-only inputs [11..17]:
+    //  11: prev_qkv [P_tot, 10240] bf16
+    //  12: prev_k   [P_tot, 16, 128] bf16
+    //  13: prev_v   [P_tot, 48, 128] bf16
+    //  14: prev_g   [P_tot, 48] f32
+    //  15: prev_beta [P_tot, 48] f32
+    //  16: prev_row_offsets [L + 1] i32
+    //  17: prev_keep [L] i32
+    array qkv = cu::ensure_row_contiguous_aligned<16>(inputs[0], stream(), encoder);
+    array z = cu::ensure_row_contiguous_aligned<16>(inputs[1], stream(), encoder);
+    array a = cu::ensure_row_contiguous_aligned<4>(inputs[2], stream(), encoder);
+    array b = cu::ensure_row_contiguous_aligned<4>(inputs[3], stream(), encoder);
+    array conv_w = cu::ensure_row_contiguous_aligned<4>(inputs[4], stream(), encoder);
+    array scale = cu::ensure_row_contiguous_aligned<4>(inputs[5], stream(), encoder);
+    array dt = cu::ensure_row_contiguous_aligned<4>(inputs[6], stream(), encoder);
+    array norm_w = cu::ensure_row_contiguous_aligned<4>(inputs[7], stream(), encoder);
+    array state_in =
+        cu::ensure_row_contiguous_aligned<16>(inputs[8], stream(), encoder);
+    array conv_in =
+        cu::ensure_row_contiguous_aligned<16>(inputs[9], stream(), encoder);
+    array row_offsets =
+        cu::ensure_row_contiguous_aligned<4>(inputs[10], stream(), encoder);
+
+    std::optional<array> prev_qkv, prev_k, prev_v, prev_g, prev_beta;
+    std::optional<array> prev_row_offsets, prev_keep;
+    int p_tot = 0;
+    CUdeviceptr pqkv_ptr = 0, pk_ptr = 0, pv_ptr = 0, pg_ptr = 0, pb_ptr = 0;
+    CUdeviceptr proff_ptr = 0, pkeep_ptr = 0;
+    if (deferred_) {
+      prev_qkv.emplace(
+          cu::ensure_row_contiguous_aligned<16>(inputs[11], stream(), encoder));
+      prev_k.emplace(
+          cu::ensure_row_contiguous_aligned<16>(inputs[12], stream(), encoder));
+      prev_v.emplace(
+          cu::ensure_row_contiguous_aligned<16>(inputs[13], stream(), encoder));
+      prev_g.emplace(
+          cu::ensure_row_contiguous_aligned<4>(inputs[14], stream(), encoder));
+      prev_beta.emplace(
+          cu::ensure_row_contiguous_aligned<4>(inputs[15], stream(), encoder));
+      prev_row_offsets.emplace(
+          cu::ensure_row_contiguous_aligned<4>(inputs[16], stream(), encoder));
+      prev_keep.emplace(
+          cu::ensure_row_contiguous_aligned<4>(inputs[17], stream(), encoder));
+      p_tot = prev_qkv->shape(0);
+      pqkv_ptr = reinterpret_cast<CUdeviceptr>(gpu_ptr<void>(*prev_qkv));
+      pk_ptr = reinterpret_cast<CUdeviceptr>(gpu_ptr<void>(*prev_k));
+      pv_ptr = reinterpret_cast<CUdeviceptr>(gpu_ptr<void>(*prev_v));
+      pg_ptr = reinterpret_cast<CUdeviceptr>(gpu_ptr<void>(*prev_g));
+      pb_ptr = reinterpret_cast<CUdeviceptr>(gpu_ptr<void>(*prev_beta));
+      proff_ptr =
+          reinterpret_cast<CUdeviceptr>(gpu_ptr<void>(*prev_row_offsets));
+      pkeep_ptr = reinterpret_cast<CUdeviceptr>(gpu_ptr<void>(*prev_keep));
+    }
+
+    for (auto& out_arr : outputs) {
+      out_arr.set_data(cu::malloc_async(out_arr.nbytes(), encoder));
+    }
+
+    array q_tmp = alloc_temp({total_rows_, 16, 128}, bfloat16, encoder);
+    std::optional<array> k_tmp, v_tmp, g_tmp, beta_tmp;
+    if (!deferred_) {
+      k_tmp.emplace(alloc_temp({total_rows_, 16, 128}, bfloat16, encoder));
+      v_tmp.emplace(alloc_temp({total_rows_, 48, 128}, bfloat16, encoder));
+      g_tmp.emplace(alloc_temp({total_rows_, 48}, float32, encoder));
+      beta_tmp.emplace(alloc_temp({total_rows_, 48}, float32, encoder));
+    }
+    const array& k_buf = deferred_ ? outputs[3] : *k_tmp;
+    const array& v_buf = deferred_ ? outputs[4] : *v_tmp;
+    const array& g_buf = deferred_ ? outputs[5] : *g_tmp;
+    const array& beta_buf = deferred_ ? outputs[6] : *beta_tmp;
+
+    // Launch 1: Batched multi-lane Conv1d + SiLU + L2 + g/beta prepare
+    const bool a_bf16 = (a.dtype() == bfloat16);
+    const bool b_bf16 = (b.dtype() == bfloat16);
+    static constexpr const char* kPrepEntries[2][2][2] = {
+        {{"qwen4_gdn_batch_prepare_cuda<false, false, false>",
+          "qwen4_gdn_batch_prepare_cuda<false, false, true>"},
+         {"qwen4_gdn_batch_prepare_cuda<false, true, false>",
+          "qwen4_gdn_batch_prepare_cuda<false, true, true>"}},
+        {{"qwen4_gdn_batch_prepare_cuda<true, false, false>",
+          "qwen4_gdn_batch_prepare_cuda<true, false, true>"},
+         {"qwen4_gdn_batch_prepare_cuda<true, true, false>",
+          "qwen4_gdn_batch_prepare_cuda<true, true, true>"}},
+    };
+    auto k_prep = cu::jit_kernel(
+        encoder.device(), qwen4_gdn_batch_source,
+        kPrepEntries[a_bf16 ? 1 : 0][b_bf16 ? 1 : 0][deferred_ ? 1 : 0]);
+
+    encoder.set_input_array(qkv);
+    encoder.set_input_array(a);
+    encoder.set_input_array(b);
+    encoder.set_input_array(conv_w);
+    encoder.set_input_array(conv_in);
+    encoder.set_input_array(scale);
+    encoder.set_input_array(dt);
+    encoder.set_input_array(row_offsets);
+    if (deferred_) {
+      encoder.set_input_array(*prev_qkv);
+      encoder.set_input_array(*prev_row_offsets);
+      encoder.set_input_array(*prev_keep);
+    }
+    encoder.set_output_array(q_tmp);
+    encoder.set_output_array(k_buf);
+    encoder.set_output_array(v_buf);
+    encoder.set_output_array(g_buf);
+    encoder.set_output_array(beta_buf);
+    encoder.set_output_array(outputs[2]);
+
+    const int kc = hist_len_ + 1;
+    cu::KernelArgs pargs;
+    pargs.append(qkv);
+    pargs.append(a);
+    pargs.append(b);
+    pargs.append(conv_w);
+    pargs.append(conv_in);
+    pargs.append(scale);
+    pargs.append(dt);
+    pargs.append<CUdeviceptr>(pqkv_ptr);
+    pargs.append(row_offsets);
+    pargs.append<CUdeviceptr>(proff_ptr);
+    pargs.append<CUdeviceptr>(pkeep_ptr);
+    pargs.append(q_tmp);
+    pargs.append(k_buf);
+    pargs.append(v_buf);
+    pargs.append(g_buf);
+    pargs.append(beta_buf);
+    pargs.append(outputs[2]);
+    pargs.append<int32_t>(total_rows_);
+    pargs.append<int32_t>(p_tot);
+    pargs.append<int32_t>(kc);
+    encoder.add_kernel_node_raw(
+        k_prep, dim3(20, num_lanes_, 1), dim3(32, 4, 1), {}, 0, pargs.args());
+
+    // Launch 2: Batched multi-lane GDN recurrence + RMSNorm + sigmoid gate
+    const char* step_entry = deferred_
+        ? "qwen4_gdn_batch_step_cuda<true>"
+        : "qwen4_gdn_batch_step_cuda<false>";
+    auto k_step = cu::jit_kernel(
+        encoder.device(), qwen4_gdn_batch_source, step_entry);
+
+    encoder.set_input_array(q_tmp);
+    encoder.set_input_array(k_buf);
+    encoder.set_input_array(v_buf);
+    encoder.set_input_array(g_buf);
+    encoder.set_input_array(beta_buf);
+    if (deferred_) {
+      encoder.set_input_array(*prev_k);
+      encoder.set_input_array(*prev_v);
+      encoder.set_input_array(*prev_g);
+      encoder.set_input_array(*prev_beta);
+      encoder.set_input_array(*prev_row_offsets);
+      encoder.set_input_array(*prev_keep);
+    }
+    encoder.set_input_array(state_in);
+    encoder.set_input_array(z);
+    encoder.set_input_array(norm_w);
+    encoder.set_input_array(row_offsets);
+    encoder.set_output_array(outputs[0]);
+    encoder.set_output_array(outputs[1]);
+
+    const int w_is_f32 = (norm_w.dtype() == float32) ? 1 : 0;
+    cu::KernelArgs sargs;
+    sargs.append(q_tmp);
+    sargs.append(k_buf);
+    sargs.append(v_buf);
+    sargs.append(g_buf);
+    sargs.append(beta_buf);
+    sargs.append<CUdeviceptr>(pk_ptr);
+    sargs.append<CUdeviceptr>(pv_ptr);
+    sargs.append<CUdeviceptr>(pg_ptr);
+    sargs.append<CUdeviceptr>(pb_ptr);
+    sargs.append(state_in);
+    sargs.append(z);
+    sargs.append(norm_w);
+    sargs.append(row_offsets);
+    sargs.append<CUdeviceptr>(proff_ptr);
+    sargs.append<CUdeviceptr>(pkeep_ptr);
+    sargs.append(outputs[0]);
+    sargs.append(outputs[1]);
+    sargs.append<int32_t>(total_rows_);
+    sargs.append<int32_t>(p_tot);
+    sargs.append<float>(eps_);
+    sargs.append<int32_t>(tiled_heads_ ? 1 : 0);
+    sargs.append<int32_t>(w_is_f32);
+    encoder.add_kernel_node_raw(
+        k_step, dim3(48, num_lanes_, 1), dim3(512, 1, 1), {}, 0, sargs.args());
+  }
+
+  DEFINE_NAME(Qwen4GdnVerifyBatchCuda)
+
+  std::vector<Shape> output_shapes(const std::vector<array>&) override {
+    if (deferred_) {
+      return {
+          Shape{1, total_rows_, 6144},
+          Shape{num_lanes_, 48, 128, 128},
+          Shape{num_lanes_, hist_len_, 10240},
+          Shape{total_rows_, 16, 128},
+          Shape{total_rows_, 48, 128},
+          Shape{total_rows_, 48},
+          Shape{total_rows_, 48},
+      };
+    }
+    return {
+        Shape{1, total_rows_, 6144},
+        Shape{num_lanes_, 48, 128, 128},
+        Shape{num_lanes_, hist_len_, 10240},
+    };
+  }
+
+  bool is_equivalent(const Primitive& other) const override {
+    const auto* rhs = dynamic_cast<const Qwen4GdnVerifyBatchCuda*>(&other);
+    return rhs && eps_ == rhs->eps_ && tiled_heads_ == rhs->tiled_heads_ &&
+        deferred_ == rhs->deferred_ && total_rows_ == rhs->total_rows_ &&
+        num_lanes_ == rhs->num_lanes_ && hist_len_ == rhs->hist_len_;
+  }
+
+  std::vector<array> vjp(
+      const std::vector<array>&,
+      const std::vector<array>&,
+      const std::vector<int>&,
+      const std::vector<array>&) override {
+    throw std::runtime_error("Qwen4GdnVerifyBatchCuda is inference-only");
+  }
+
+ private:
+  float eps_;
+  bool tiled_heads_;
+  bool deferred_;
+  int total_rows_;
+  int num_lanes_;
+  int hist_len_;
+};
+
+struct LaneStatePtrs {
+  CUdeviceptr in[4];
+  CUdeviceptr out[4];
+};
+static_assert(sizeof(LaneStatePtrs) == 64 && alignof(LaneStatePtrs) == 8);
+
+// ============================================================================
+// 1B. Zero-Copy Per-Lane Multi-Pointer CUDA GDN Verify / Direct Step
+// ============================================================================
+class Qwen4GdnVerifyBatchLanesCuda final : public Primitive {
+ public:
+  Qwen4GdnVerifyBatchLanesCuda(
+      Stream stream,
+      float eps,
+      bool tiled_heads,
+      bool deferred,
+      uint32_t active_prev_mask,
+      int total_rows,
+      int num_lanes,
+      int hist_len)
+      : Primitive(stream),
+        eps_(eps),
+        tiled_heads_(tiled_heads),
+        deferred_(deferred),
+        active_prev_mask_(active_prev_mask),
+        total_rows_(total_rows),
+        num_lanes_(num_lanes),
+        hist_len_(hist_len) {}
+
+  void eval_cpu(const std::vector<array>&, std::vector<array>&) override {
+    throw std::runtime_error("Qwen4GdnVerifyBatchLanesCuda requires CUDA");
+  }
+
+  void eval_gpu(
+      const std::vector<array>& inputs,
+      std::vector<array>& outputs) override {
+    auto& encoder = cu::get_command_encoder(stream());
+    // Common prefix inputs [0..9]:
+    //   0: qkv [T_tot, 10240] bf16
+    //   1: z   [T_tot, 6144] bf16
+    //   2: a   [T_tot, 48] f32 or bf16
+    //   3: b   [T_tot, 48] f32 or bf16
+    //   4: conv_w [10240, kc] f32
+    //   5: scale  [48] f32
+    //   6: dt     [48] f32
+    //   7: norm_w [128] f32 or bf16
+    //   8: conv_in [L, hist_len, 10240] bf16
+    //   9: row_offsets [L + 1] i32
+    // Deferred-only inputs [10..16]:
+    //  10: prev_qkv [P_tot, 10240] bf16
+    //  11: prev_k   [P_tot, 16, 128] bf16
+    //  12: prev_v   [P_tot, 48, 128] bf16
+    //  13: prev_g   [P_tot, 48] f32
+    //  14: prev_beta [P_tot, 48] f32
+    //  15: prev_row_offsets [L + 1] i32
+    //  16: prev_keep [L] i32
+    // Per-lane state inputs [state_in_base .. state_in_base + L - 1]:
+    //  state_in[l]: [1, 48, 128, 128] f32
+    array qkv = cu::ensure_row_contiguous_aligned<16>(inputs[0], stream(), encoder);
+    array z = cu::ensure_row_contiguous_aligned<16>(inputs[1], stream(), encoder);
+    array a = cu::ensure_row_contiguous_aligned<4>(inputs[2], stream(), encoder);
+    array b = cu::ensure_row_contiguous_aligned<4>(inputs[3], stream(), encoder);
+    array conv_w = cu::ensure_row_contiguous_aligned<4>(inputs[4], stream(), encoder);
+    array scale = cu::ensure_row_contiguous_aligned<4>(inputs[5], stream(), encoder);
+    array dt = cu::ensure_row_contiguous_aligned<4>(inputs[6], stream(), encoder);
+    array norm_w = cu::ensure_row_contiguous_aligned<4>(inputs[7], stream(), encoder);
+    array conv_in =
+        cu::ensure_row_contiguous_aligned<16>(inputs[8], stream(), encoder);
+    array row_offsets =
+        cu::ensure_row_contiguous_aligned<4>(inputs[9], stream(), encoder);
+
+    std::optional<array> prev_qkv, prev_k, prev_v, prev_g, prev_beta;
+    std::optional<array> prev_row_offsets, prev_keep;
+    int p_tot = 0;
+    CUdeviceptr pqkv_ptr = 0, pk_ptr = 0, pv_ptr = 0, pg_ptr = 0, pb_ptr = 0;
+    CUdeviceptr proff_ptr = 0, pkeep_ptr = 0;
+    if (deferred_) {
+      prev_qkv.emplace(
+          cu::ensure_row_contiguous_aligned<16>(inputs[10], stream(), encoder));
+      prev_k.emplace(
+          cu::ensure_row_contiguous_aligned<16>(inputs[11], stream(), encoder));
+      prev_v.emplace(
+          cu::ensure_row_contiguous_aligned<16>(inputs[12], stream(), encoder));
+      prev_g.emplace(
+          cu::ensure_row_contiguous_aligned<4>(inputs[13], stream(), encoder));
+      prev_beta.emplace(
+          cu::ensure_row_contiguous_aligned<4>(inputs[14], stream(), encoder));
+      prev_row_offsets.emplace(
+          cu::ensure_row_contiguous_aligned<4>(inputs[15], stream(), encoder));
+      prev_keep.emplace(
+          cu::ensure_row_contiguous_aligned<4>(inputs[16], stream(), encoder));
+      p_tot = prev_qkv->shape(0);
+      pqkv_ptr = reinterpret_cast<CUdeviceptr>(gpu_ptr<void>(*prev_qkv));
+      pk_ptr = reinterpret_cast<CUdeviceptr>(gpu_ptr<void>(*prev_k));
+      pv_ptr = reinterpret_cast<CUdeviceptr>(gpu_ptr<void>(*prev_v));
+      pg_ptr = reinterpret_cast<CUdeviceptr>(gpu_ptr<void>(*prev_g));
+      pb_ptr = reinterpret_cast<CUdeviceptr>(gpu_ptr<void>(*prev_beta));
+      proff_ptr =
+          reinterpret_cast<CUdeviceptr>(gpu_ptr<void>(*prev_row_offsets));
+      pkeep_ptr = reinterpret_cast<CUdeviceptr>(gpu_ptr<void>(*prev_keep));
+    }
+
+    const int state_in_base = deferred_ ? 17 : 10;
+    const int state_out_base = deferred_ ? 6 : 2;
+    for (int i = 0; i < state_out_base; ++i) {
+      outputs[i].set_data(cu::malloc_async(outputs[i].nbytes(), encoder));
+    }
+
+    bool distinct_buf[4] = {true, true, true, true};
+    for (int l = 0; l < num_lanes_; ++l) {
+      const void* bp = inputs[state_in_base + l].buffer().ptr();
+      if (bp == nullptr) {
+        distinct_buf[l] = false;
+        continue;
+      }
+      for (int j = 0; j < state_in_base; ++j) {
+        if (inputs[j].buffer().ptr() == bp) {
+          distinct_buf[l] = false;
+          break;
+        }
+      }
+      for (int j = 0; j < num_lanes_ && distinct_buf[l]; ++j) {
+        if (j != l && inputs[state_in_base + j].buffer().ptr() == bp) {
+          distinct_buf[l] = false;
+        }
+      }
+    }
+
+    LaneStatePtrs state_ptrs{};
+    std::vector<array> lane_state_ins;
+    lane_state_ins.reserve(num_lanes_);
+    for (int l = 0; l < num_lanes_; ++l) {
+      const array& raw = inputs[state_in_base + l];
+      array& dst = outputs[state_out_base + l];
+      const bool dense_aligned =
+          raw.flags().row_contiguous &&
+          raw.dtype() == float32 &&
+          raw.buffer().ptr() != nullptr &&
+          (reinterpret_cast<uintptr_t>(gpu_ptr<void>(raw)) & 15) == 0;
+      if (!deferred_) {
+        if (dense_aligned && distinct_buf[l] &&
+            mlx::core::is_donatable(raw, dst)) {
+          // 100% in-place mutation: zero allocation, zero copy, zero graph split.
+          dst.copy_shared_buffer(raw);
+          lane_state_ins.push_back(raw);
+          const CUdeviceptr p =
+              reinterpret_cast<CUdeviceptr>(gpu_ptr<void>(raw));
+          state_ptrs.in[l] = p;
+          state_ptrs.out[l] = p;
+        } else {
+          array s_in =
+              cu::ensure_row_contiguous_aligned<16>(raw, stream(), encoder);
+          dst.set_data(cu::malloc_async(dst.nbytes(), encoder));
+          state_ptrs.in[l] = reinterpret_cast<CUdeviceptr>(gpu_ptr<void>(s_in));
+          state_ptrs.out[l] = reinterpret_cast<CUdeviceptr>(gpu_ptr<void>(dst));
+          lane_state_ins.push_back(std::move(s_in));
+        }
+      } else {
+        const bool skip_write =
+            ((active_prev_mask_ & (1u << l)) == 0u) && dense_aligned;
+        if (skip_write) {
+          // prev_keep[l] == 0: zero-copy read-only alias; kernel skips write.
+          dst.copy_shared_buffer(raw);
+          lane_state_ins.push_back(raw);
+          state_ptrs.in[l] = reinterpret_cast<CUdeviceptr>(gpu_ptr<void>(raw));
+          state_ptrs.out[l] = 0;
+        } else if (
+            dense_aligned && distinct_buf[l] &&
+            mlx::core::is_donatable(raw, dst)) {
+          // Safe 100% in-place deferred fold: `is_donatable` guarantees no
+          // external rollback/snapshot reference exists (`use_count == 1`),
+          // avoiding 3.145 MB/lane allocation and SM121 25 MB graph splits.
+          dst.copy_shared_buffer(raw);
+          lane_state_ins.push_back(raw);
+          const CUdeviceptr p =
+              reinterpret_cast<CUdeviceptr>(gpu_ptr<void>(raw));
+          state_ptrs.in[l] = p;
+          state_ptrs.out[l] = p;
+        } else {
+          // Allocate fresh buffer so pre-wave rollback state_in[l] is preserved.
+          array s_in =
+              cu::ensure_row_contiguous_aligned<16>(raw, stream(), encoder);
+          dst.set_data(cu::malloc_async(dst.nbytes(), encoder));
+          state_ptrs.in[l] = reinterpret_cast<CUdeviceptr>(gpu_ptr<void>(s_in));
+          state_ptrs.out[l] = reinterpret_cast<CUdeviceptr>(gpu_ptr<void>(dst));
+          lane_state_ins.push_back(std::move(s_in));
+        }
+      }
+    }
+
+    array q_tmp = alloc_temp({total_rows_, 16, 128}, bfloat16, encoder);
+    std::optional<array> k_tmp, v_tmp, g_tmp, beta_tmp;
+    if (!deferred_) {
+      k_tmp.emplace(alloc_temp({total_rows_, 16, 128}, bfloat16, encoder));
+      v_tmp.emplace(alloc_temp({total_rows_, 48, 128}, bfloat16, encoder));
+      g_tmp.emplace(alloc_temp({total_rows_, 48}, float32, encoder));
+      beta_tmp.emplace(alloc_temp({total_rows_, 48}, float32, encoder));
+    }
+    const array& conv_out = outputs[1];
+    const array& k_buf = deferred_ ? outputs[2] : *k_tmp;
+    const array& v_buf = deferred_ ? outputs[3] : *v_tmp;
+    const array& g_buf = deferred_ ? outputs[4] : *g_tmp;
+    const array& beta_buf = deferred_ ? outputs[5] : *beta_tmp;
+
+    // Launch 1: Batched multi-lane Conv1d + SiLU + L2 + g/beta prepare
+    const bool a_bf16 = (a.dtype() == bfloat16);
+    const bool b_bf16 = (b.dtype() == bfloat16);
+    static constexpr const char* kPrepEntries[2][2][2] = {
+        {{"qwen4_gdn_batch_prepare_cuda<false, false, false>",
+          "qwen4_gdn_batch_prepare_cuda<false, false, true>"},
+         {"qwen4_gdn_batch_prepare_cuda<false, true, false>",
+          "qwen4_gdn_batch_prepare_cuda<false, true, true>"}},
+        {{"qwen4_gdn_batch_prepare_cuda<true, false, false>",
+          "qwen4_gdn_batch_prepare_cuda<true, false, true>"},
+         {"qwen4_gdn_batch_prepare_cuda<true, true, false>",
+          "qwen4_gdn_batch_prepare_cuda<true, true, true>"}},
+    };
+    auto k_prep = cu::jit_kernel(
+        encoder.device(), qwen4_gdn_batch_source,
+        kPrepEntries[a_bf16 ? 1 : 0][b_bf16 ? 1 : 0][deferred_ ? 1 : 0]);
+
+    encoder.set_input_array(qkv);
+    encoder.set_input_array(a);
+    encoder.set_input_array(b);
+    encoder.set_input_array(conv_w);
+    encoder.set_input_array(conv_in);
+    encoder.set_input_array(scale);
+    encoder.set_input_array(dt);
+    encoder.set_input_array(row_offsets);
+    if (deferred_) {
+      encoder.set_input_array(*prev_qkv);
+      encoder.set_input_array(*prev_row_offsets);
+      encoder.set_input_array(*prev_keep);
+    }
+    encoder.set_output_array(q_tmp);
+    encoder.set_output_array(k_buf);
+    encoder.set_output_array(v_buf);
+    encoder.set_output_array(g_buf);
+    encoder.set_output_array(beta_buf);
+    encoder.set_output_array(conv_out);
+
+    const int kc = hist_len_ + 1;
+    cu::KernelArgs pargs;
+    pargs.append(qkv);
+    pargs.append(a);
+    pargs.append(b);
+    pargs.append(conv_w);
+    pargs.append(conv_in);
+    pargs.append(scale);
+    pargs.append(dt);
+    pargs.append<CUdeviceptr>(pqkv_ptr);
+    pargs.append(row_offsets);
+    pargs.append<CUdeviceptr>(proff_ptr);
+    pargs.append<CUdeviceptr>(pkeep_ptr);
+    pargs.append(q_tmp);
+    pargs.append(k_buf);
+    pargs.append(v_buf);
+    pargs.append(g_buf);
+    pargs.append(beta_buf);
+    pargs.append(conv_out);
+    pargs.append<int32_t>(total_rows_);
+    pargs.append<int32_t>(p_tot);
+    pargs.append<int32_t>(kc);
+    encoder.add_kernel_node_raw(
+        k_prep, dim3(20, num_lanes_, 1), dim3(32, 4, 1), {}, 0, pargs.args());
+
+    // Launch 2: Zero-copy per-lane multi-pointer GDN recurrence + epilogue
+    const char* step_entry = deferred_
+        ? "qwen4_gdn_batch_step_lanes_cuda<true>"
+        : "qwen4_gdn_batch_step_lanes_cuda<false>";
+    auto k_step = cu::jit_kernel(
+        encoder.device(), qwen4_gdn_batch_source, step_entry);
+
+    encoder.set_input_array(q_tmp);
+    encoder.set_input_array(k_buf);
+    encoder.set_input_array(v_buf);
+    encoder.set_input_array(g_buf);
+    encoder.set_input_array(beta_buf);
+    if (deferred_) {
+      encoder.set_input_array(*prev_k);
+      encoder.set_input_array(*prev_v);
+      encoder.set_input_array(*prev_g);
+      encoder.set_input_array(*prev_beta);
+      encoder.set_input_array(*prev_row_offsets);
+      encoder.set_input_array(*prev_keep);
+    }
+    for (int l = 0; l < num_lanes_; ++l) {
+      encoder.set_input_array(lane_state_ins[l]);
+    }
+    encoder.set_input_array(z);
+    encoder.set_input_array(norm_w);
+    encoder.set_input_array(row_offsets);
+    encoder.set_output_array(outputs[0]);
+    for (int l = 0; l < num_lanes_; ++l) {
+      encoder.set_output_array(outputs[state_out_base + l]);
+    }
+
+    const int w_is_f32 = (norm_w.dtype() == float32) ? 1 : 0;
+    cu::KernelArgs sargs;
+    sargs.append(q_tmp);
+    sargs.append(k_buf);
+    sargs.append(v_buf);
+    sargs.append(g_buf);
+    sargs.append(beta_buf);
+    sargs.append<CUdeviceptr>(pk_ptr);
+    sargs.append<CUdeviceptr>(pv_ptr);
+    sargs.append<CUdeviceptr>(pg_ptr);
+    sargs.append<CUdeviceptr>(pb_ptr);
+    sargs.append_ptr(&state_ptrs);
+    sargs.append(z);
+    sargs.append(norm_w);
+    sargs.append(row_offsets);
+    sargs.append<CUdeviceptr>(proff_ptr);
+    sargs.append<CUdeviceptr>(pkeep_ptr);
+    sargs.append(outputs[0]);
+    sargs.append<int32_t>(total_rows_);
+    sargs.append<int32_t>(p_tot);
+    sargs.append<float>(eps_);
+    sargs.append<int32_t>(tiled_heads_ ? 1 : 0);
+    sargs.append<int32_t>(w_is_f32);
+    encoder.add_kernel_node_raw(
+        k_step, dim3(48, num_lanes_, 1), dim3(512, 1, 1), {}, 0, sargs.args());
+  }
+
+  DEFINE_NAME(Qwen4GdnVerifyBatchLanesCuda)
+
+  std::vector<Shape> output_shapes(const std::vector<array>&) override {
+    std::vector<Shape> s;
+    if (deferred_) {
+      s = {
+          Shape{1, total_rows_, 6144},
+          Shape{num_lanes_, hist_len_, 10240},
+          Shape{total_rows_, 16, 128},
+          Shape{total_rows_, 48, 128},
+          Shape{total_rows_, 48},
+          Shape{total_rows_, 48},
+      };
+    } else {
+      s = {
+          Shape{1, total_rows_, 6144},
+          Shape{num_lanes_, hist_len_, 10240},
+      };
+    }
+    for (int l = 0; l < num_lanes_; ++l) {
+      s.push_back(Shape{1, 48, 128, 128});
+    }
+    return s;
+  }
+
+  bool is_equivalent(const Primitive& other) const override {
+    const auto* rhs =
+        dynamic_cast<const Qwen4GdnVerifyBatchLanesCuda*>(&other);
+    return rhs && eps_ == rhs->eps_ && tiled_heads_ == rhs->tiled_heads_ &&
+        deferred_ == rhs->deferred_ &&
+        active_prev_mask_ == rhs->active_prev_mask_ &&
+        total_rows_ == rhs->total_rows_ && num_lanes_ == rhs->num_lanes_ &&
+        hist_len_ == rhs->hist_len_;
+  }
+
+  std::vector<array> vjp(
+      const std::vector<array>&,
+      const std::vector<array>&,
+      const std::vector<int>&,
+      const std::vector<array>&) override {
+    throw std::runtime_error("Qwen4GdnVerifyBatchLanesCuda is inference-only");
+  }
+
+ private:
+  float eps_;
+  bool tiled_heads_;
+  bool deferred_;
+  uint32_t active_prev_mask_;
+  int total_rows_;
+  int num_lanes_;
+  int hist_len_;
+};
+
+// ============================================================================
+// 2. Batched Multi-Lane CUDA GDN Deferred Replay Settle
+// ============================================================================
+class Qwen4GdnReplaySettleCuda final : public Primitive {
+ public:
+  Qwen4GdnReplaySettleCuda(Stream stream, bool tiled_heads)
+      : Primitive(stream), tiled_heads_(tiled_heads) {}
+
+  void eval_cpu(const std::vector<array>&, std::vector<array>&) override {
+    throw std::runtime_error("Qwen4GdnReplaySettleCuda requires CUDA");
+  }
+
+  void eval_gpu(
+      const std::vector<array>& inputs,
+      std::vector<array>& outputs) override {
+    auto& encoder = cu::get_command_encoder(stream());
+    array state_in =
+        cu::ensure_row_contiguous_aligned<16>(inputs[0], stream(), encoder);
+    array conv_in =
+        cu::ensure_row_contiguous_aligned<16>(inputs[1], stream(), encoder);
+    array prev_qkv =
+        cu::ensure_row_contiguous_aligned<16>(inputs[2], stream(), encoder);
+    array prev_k =
+        cu::ensure_row_contiguous_aligned<16>(inputs[3], stream(), encoder);
+    array prev_v =
+        cu::ensure_row_contiguous_aligned<16>(inputs[4], stream(), encoder);
+    array prev_g =
+        cu::ensure_row_contiguous_aligned<4>(inputs[5], stream(), encoder);
+    array prev_beta =
+        cu::ensure_row_contiguous_aligned<4>(inputs[6], stream(), encoder);
+    array prev_row_offsets =
+        cu::ensure_row_contiguous_aligned<4>(inputs[7], stream(), encoder);
+    array prev_keep =
+        cu::ensure_row_contiguous_aligned<4>(inputs[8], stream(), encoder);
+
+    outputs[0].set_data(cu::malloc_async(outputs[0].nbytes(), encoder));
+    outputs[1].set_data(cu::malloc_async(outputs[1].nbytes(), encoder));
+
+    const int num_lanes = state_in.shape(0);
+    const int hist_len = conv_in.shape(1);
+    const int p_tot = prev_qkv.shape(0);
+
+    // Kernel 3A: State settle (Split-Dv = 4 -> 192 * num_lanes CTAs)
+    encoder.set_input_array(state_in);
+    encoder.set_input_array(prev_k);
+    encoder.set_input_array(prev_v);
+    encoder.set_input_array(prev_g);
+    encoder.set_input_array(prev_beta);
+    encoder.set_input_array(prev_row_offsets);
+    encoder.set_input_array(prev_keep);
+    encoder.set_output_array(outputs[0]);
+
+    auto k_state = cu::jit_kernel(
+        encoder.device(), qwen4_gdn_batch_source,
+        "qwen4_gdn_batch_replay_state_cuda");
+    cu::KernelArgs sargs;
+    sargs.append(state_in);
+    sargs.append(prev_k);
+    sargs.append(prev_v);
+    sargs.append(prev_g);
+    sargs.append(prev_beta);
+    sargs.append(prev_row_offsets);
+    sargs.append(prev_keep);
+    sargs.append(outputs[0]);
+    sargs.append<int32_t>(p_tot);
+    sargs.append<int32_t>(tiled_heads_ ? 1 : 0);
+    encoder.add_kernel_node_raw(
+        k_state, dim3(48 * 4, num_lanes, 1), dim3(256, 1, 1), {}, 0,
+        sargs.args());
+
+    // Kernel 3B: Conv history settle
+    encoder.set_input_array(conv_in);
+    encoder.set_input_array(prev_qkv);
+    encoder.set_input_array(prev_row_offsets);
+    encoder.set_input_array(prev_keep);
+    encoder.set_output_array(outputs[1]);
+
+    auto k_conv = cu::jit_kernel(
+        encoder.device(), qwen4_gdn_batch_source,
+        "qwen4_gdn_batch_replay_conv_cuda");
+    cu::KernelArgs cargs;
+    cargs.append(conv_in);
+    cargs.append(prev_qkv);
+    cargs.append(prev_row_offsets);
+    cargs.append(prev_keep);
+    cargs.append(outputs[1]);
+    cargs.append<int32_t>(p_tot);
+    cargs.append<int32_t>(hist_len);
+    encoder.add_kernel_node_raw(
+        k_conv, dim3(20, num_lanes, 1), dim3(32, 4, 1), {}, 0, cargs.args());
+  }
+
+  DEFINE_NAME(Qwen4GdnReplaySettleCuda)
+
+  std::vector<Shape> output_shapes(const std::vector<array>& inputs) override {
+    return {inputs[0].shape(), inputs[1].shape()};
+  }
+
+  bool is_equivalent(const Primitive& other) const override {
+    const auto* rhs = dynamic_cast<const Qwen4GdnReplaySettleCuda*>(&other);
+    return rhs && tiled_heads_ == rhs->tiled_heads_;
+  }
+
+  std::vector<array> vjp(
+      const std::vector<array>&,
+      const std::vector<array>&,
+      const std::vector<int>&,
+      const std::vector<array>&) override {
+    throw std::runtime_error("Qwen4GdnReplaySettleCuda is inference-only");
+  }
+
+ private:
+  bool tiled_heads_;
+};
+
+}  // namespace
+}  // namespace mlx::core::qwen4_ops
+
+// ============================================================================
+// C ABI Exports
+// ============================================================================
+
+extern "C" bool mlx_qwen4_gdn_verify_batch_cuda(
+    mlx_array* qkv_h,
+    mlx_array* z_h,
+    mlx_array* a_h,
+    mlx_array* b_h,
+    mlx_array* conv_w_h,
+    mlx_array* scale_h,
+    mlx_array* dt_h,
+    mlx_array* norm_w_h,
+    mlx_array* state_in_h,
+    mlx_array* conv_in_h,
+    mlx_array* prev_qkv_h,
+    mlx_array* prev_k_h,
+    mlx_array* prev_v_h,
+    mlx_array* prev_g_h,
+    mlx_array* prev_beta_h,
+    mlx_array* row_offsets_h,
+    mlx_array* prev_row_offsets_h,
+    mlx_array* prev_keep_h,
+    double eps,
+    bool tiled_heads,
+    mlx_array** outputs) {
+  const bool deferred = (prev_qkv_h != nullptr);
+  const int n_out = deferred ? 7 : 3;
+  if (!outputs) return false;
+  for (int i = 0; i < n_out; ++i) outputs[i] = nullptr;
+  try {
+    using namespace mlx::core;
+    using namespace mlx::core::qwen4_ops;
+    if (default_device() != Device::gpu || !std::isfinite(eps) || eps <= 0.0) {
+      return false;
+    }
+    if (!qkv_h || !z_h || !a_h || !b_h || !conv_w_h || !scale_h || !dt_h ||
+        !norm_w_h || !state_in_h || !conv_in_h || !row_offsets_h) {
+      return false;
+    }
+    if (deferred &&
+        (!prev_k_h || !prev_v_h || !prev_g_h || !prev_beta_h ||
+         !prev_row_offsets_h || !prev_keep_h)) {
+      return false;
+    }
+
+    auto qkv_a = *reinterpret_cast<array*>(qkv_h);
+    auto z_a = *reinterpret_cast<array*>(z_h);
+    auto a_a = *reinterpret_cast<array*>(a_h);
+    auto b_a = *reinterpret_cast<array*>(b_h);
+    auto conv_a = *reinterpret_cast<array*>(conv_w_h);
+    auto scale_a = *reinterpret_cast<array*>(scale_h);
+    auto dt_a = *reinterpret_cast<array*>(dt_h);
+    auto norm_a = *reinterpret_cast<array*>(norm_w_h);
+    auto state_a = *reinterpret_cast<array*>(state_in_h);
+    auto cin_a = *reinterpret_cast<array*>(conv_in_h);
+    auto roff_a = *reinterpret_cast<array*>(row_offsets_h);
+
+    if (qkv_a.dtype() != bfloat16 || z_a.dtype() != bfloat16 ||
+        (a_a.dtype() != float32 && a_a.dtype() != bfloat16) ||
+        (b_a.dtype() != float32 && b_a.dtype() != bfloat16) ||
+        conv_a.dtype() != float32 || scale_a.dtype() != float32 ||
+        dt_a.dtype() != float32 ||
+        (norm_a.dtype() != float32 && norm_a.dtype() != bfloat16) ||
+        state_a.dtype() != float32 || cin_a.dtype() != bfloat16 ||
+        roff_a.dtype() != int32) {
+      return false;
+    }
+
+    int t_tot = 0;
+    if (qkv_a.ndim() == 3 && qkv_a.shape(0) == 1 && qkv_a.shape(2) == 10240) {
+      t_tot = qkv_a.shape(1);
+    } else if (qkv_a.ndim() == 2 && qkv_a.shape(1) == 10240) {
+      t_tot = qkv_a.shape(0);
+    } else {
+      return false;
+    }
+    if (t_tot < 1 || t_tot > 32 ||
+        z_a.size() != static_cast<size_t>(t_tot) * 6144u ||
+        a_a.size() != static_cast<size_t>(t_tot) * 48u ||
+        b_a.size() != static_cast<size_t>(t_tot) * 48u) {
+      return false;
+    }
+    if (state_a.ndim() != 4 || state_a.shape(0) < 1 ||
+        state_a.shape(1) != 48 || state_a.shape(2) != 128 ||
+        state_a.shape(3) != 128) {
+      return false;
+    }
+    const int num_lanes = state_a.shape(0);
+    if (cin_a.ndim() != 3 || cin_a.shape(0) != num_lanes ||
+        cin_a.shape(1) < 1 || cin_a.shape(1) > 7 || cin_a.shape(2) != 10240) {
+      return false;
+    }
+    const int hist_len = cin_a.shape(1);
+    const int kc = hist_len + 1;
+    if (conv_a.size() != static_cast<size_t>(10240) * static_cast<size_t>(kc) ||
+        scale_a.size() != 48 || dt_a.size() != 48 || norm_a.size() != 128 ||
+        roff_a.shape() != Shape{num_lanes + 1}) {
+      return false;
+    }
+
+    qkv_a = reshape(qkv_a, {t_tot, 10240});
+    z_a = reshape(z_a, {t_tot, 6144});
+    a_a = reshape(a_a, {t_tot, 48});
+    b_a = reshape(b_a, {t_tot, 48});
+    conv_a = reshape(conv_a, {10240, kc});
+    scale_a = reshape(scale_a, {48});
+    dt_a = reshape(dt_a, {48});
+    norm_a = reshape(norm_a, {128});
+
+    std::vector<array> inputs{
+        std::move(qkv_a),  std::move(z_a),     std::move(a_a),
+        std::move(b_a),    std::move(conv_a),  std::move(scale_a),
+        std::move(dt_a),   std::move(norm_a),  std::move(state_a),
+        std::move(cin_a),  std::move(roff_a),
+    };
+
+    if (deferred) {
+      auto pqkv_a = *reinterpret_cast<array*>(prev_qkv_h);
+      auto pk_a = *reinterpret_cast<array*>(prev_k_h);
+      auto pv_a = *reinterpret_cast<array*>(prev_v_h);
+      auto pg_a = *reinterpret_cast<array*>(prev_g_h);
+      auto pb_a = *reinterpret_cast<array*>(prev_beta_h);
+      auto proff_a = *reinterpret_cast<array*>(prev_row_offsets_h);
+      auto pkeep_a = *reinterpret_cast<array*>(prev_keep_h);
+
+      if (pqkv_a.dtype() != bfloat16 || pk_a.dtype() != bfloat16 ||
+          pv_a.dtype() != bfloat16 || pg_a.dtype() != float32 ||
+          pb_a.dtype() != float32 || proff_a.dtype() != int32 ||
+          pkeep_a.dtype() != int32 || pqkv_a.ndim() != 2 ||
+          pqkv_a.shape(0) < 1 || pqkv_a.shape(1) != 10240) {
+        return false;
+      }
+      const int p_tot = pqkv_a.shape(0);
+      if (pk_a.shape() != Shape{p_tot, 16, 128} ||
+          pv_a.shape() != Shape{p_tot, 48, 128} ||
+          pg_a.shape() != Shape{p_tot, 48} ||
+          pb_a.shape() != Shape{p_tot, 48} ||
+          proff_a.shape() != Shape{num_lanes + 1} ||
+          pkeep_a.shape() != Shape{num_lanes}) {
+        return false;
+      }
+      inputs.push_back(std::move(pqkv_a));
+      inputs.push_back(std::move(pk_a));
+      inputs.push_back(std::move(pv_a));
+      inputs.push_back(std::move(pg_a));
+      inputs.push_back(std::move(pb_a));
+      inputs.push_back(std::move(proff_a));
+      inputs.push_back(std::move(pkeep_a));
+    }
+
+    auto stream = default_stream(Device::gpu);
+    auto prim = std::make_shared<Qwen4GdnVerifyBatchCuda>(
+        stream, static_cast<float>(eps), tiled_heads, deferred, t_tot,
+        num_lanes, hist_len);
+
+    std::vector<Shape> shapes;
+    std::vector<Dtype> dtypes;
+    if (deferred) {
+      shapes = {
+          Shape{1, t_tot, 6144},
+          Shape{num_lanes, 48, 128, 128},
+          Shape{num_lanes, hist_len, 10240},
+          Shape{t_tot, 16, 128},
+          Shape{t_tot, 48, 128},
+          Shape{t_tot, 48},
+          Shape{t_tot, 48},
+      };
+      dtypes = {bfloat16, float32, bfloat16, bfloat16, bfloat16, float32, float32};
+    } else {
+      shapes = {
+          Shape{1, t_tot, 6144},
+          Shape{num_lanes, 48, 128, 128},
+          Shape{num_lanes, hist_len, 10240},
+      };
+      dtypes = {bfloat16, float32, bfloat16};
+    }
+
+    auto res = array::make_arrays(
+        std::move(shapes), std::move(dtypes), std::move(prim),
+        std::move(inputs));
+    std::vector<std::unique_ptr<array>> owned;
+    owned.reserve(n_out);
+    for (int i = 0; i < n_out; ++i) {
+      owned.push_back(std::make_unique<array>(std::move(res[i])));
+    }
+    for (int i = 0; i < n_out; ++i) {
+      outputs[i] = reinterpret_cast<mlx_array*>(owned[i].release());
+    }
+    return true;
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "mlx_qwen4_gdn_verify_batch_cuda: %s\n", e.what());
+    return false;
+  }
+}
+
+namespace {
+
+bool run_gdn_verify_batch_lanes_cuda(
+    mlx_array* qkv_h,
+    mlx_array* z_h,
+    mlx_array* a_h,
+    mlx_array* b_h,
+    mlx_array* conv_w_h,
+    mlx_array* scale_h,
+    mlx_array* dt_h,
+    mlx_array* norm_w_h,
+    const mlx_array* const* state_ins_h,
+    int32_t num_lanes,
+    mlx_array* conv_in_h,
+    mlx_array* prev_qkv_h,
+    mlx_array* prev_k_h,
+    mlx_array* prev_v_h,
+    mlx_array* prev_g_h,
+    mlx_array* prev_beta_h,
+    mlx_array* row_offsets_h,
+    mlx_array* prev_row_offsets_h,
+    mlx_array* prev_keep_h,
+    uint32_t active_prev_mask,
+    double eps,
+    bool tiled_heads,
+    bool deferred,
+    mlx_array** outputs,
+    const char* fn_name) {
+  if (!outputs || num_lanes < 1 || num_lanes > 4) return false;
+  const int n_out = (deferred ? 6 : 2) + num_lanes;
+  for (int i = 0; i < n_out; ++i) outputs[i] = nullptr;
+  try {
+    using namespace mlx::core;
+    using namespace mlx::core::qwen4_ops;
+    if (default_device() != Device::gpu || !std::isfinite(eps) || eps <= 0.0) {
+      return false;
+    }
+    if (!qkv_h || !z_h || !a_h || !b_h || !conv_w_h || !scale_h || !dt_h ||
+        !norm_w_h || !state_ins_h || !conv_in_h || !row_offsets_h) {
+      return false;
+    }
+    if (deferred &&
+        (!prev_qkv_h || !prev_k_h || !prev_v_h || !prev_g_h || !prev_beta_h ||
+         !prev_row_offsets_h || !prev_keep_h)) {
+      return false;
+    }
+
+    auto qkv_a = *reinterpret_cast<array*>(qkv_h);
+    auto z_a = *reinterpret_cast<array*>(z_h);
+    auto a_a = *reinterpret_cast<array*>(a_h);
+    auto b_a = *reinterpret_cast<array*>(b_h);
+    auto conv_a = *reinterpret_cast<array*>(conv_w_h);
+    auto scale_a = *reinterpret_cast<array*>(scale_h);
+    auto dt_a = *reinterpret_cast<array*>(dt_h);
+    auto norm_a = *reinterpret_cast<array*>(norm_w_h);
+    auto cin_a = *reinterpret_cast<array*>(conv_in_h);
+    auto roff_a = *reinterpret_cast<array*>(row_offsets_h);
+
+    if (qkv_a.dtype() != bfloat16 || z_a.dtype() != bfloat16 ||
+        (a_a.dtype() != float32 && a_a.dtype() != bfloat16) ||
+        (b_a.dtype() != float32 && b_a.dtype() != bfloat16) ||
+        conv_a.dtype() != float32 || scale_a.dtype() != float32 ||
+        dt_a.dtype() != float32 ||
+        (norm_a.dtype() != float32 && norm_a.dtype() != bfloat16) ||
+        cin_a.dtype() != bfloat16 || roff_a.dtype() != int32) {
+      return false;
+    }
+
+    int t_tot = 0;
+    if (qkv_a.ndim() == 3 && qkv_a.shape(0) == 1 && qkv_a.shape(2) == 10240) {
+      t_tot = qkv_a.shape(1);
+    } else if (qkv_a.ndim() == 2 && qkv_a.shape(1) == 10240) {
+      t_tot = qkv_a.shape(0);
+    } else {
+      return false;
+    }
+    if (t_tot < 1 || t_tot > 32 ||
+        z_a.size() != static_cast<size_t>(t_tot) * 6144u ||
+        a_a.size() != static_cast<size_t>(t_tot) * 48u ||
+        b_a.size() != static_cast<size_t>(t_tot) * 48u) {
+      return false;
+    }
+    if (cin_a.ndim() != 3 || cin_a.shape(0) != num_lanes ||
+        cin_a.shape(1) < 1 || cin_a.shape(1) > 7 || cin_a.shape(2) != 10240) {
+      return false;
+    }
+    const int hist_len = cin_a.shape(1);
+    const int kc = hist_len + 1;
+    if (conv_a.size() != static_cast<size_t>(10240) * static_cast<size_t>(kc) ||
+        scale_a.size() != 48 || dt_a.size() != 48 || norm_a.size() != 128 ||
+        roff_a.shape() != Shape{num_lanes + 1}) {
+      return false;
+    }
+
+    std::vector<array> lane_states;
+    lane_states.reserve(num_lanes);
+    for (int l = 0; l < num_lanes; ++l) {
+      if (!state_ins_h[l]) return false;
+      const auto& s_a = *reinterpret_cast<const array*>(state_ins_h[l]);
+      if (s_a.dtype() != float32 || s_a.shape() != Shape{1, 48, 128, 128}) {
+        return false;
+      }
+      lane_states.push_back(s_a);
+    }
+
+    qkv_a = reshape(qkv_a, {t_tot, 10240});
+    z_a = reshape(z_a, {t_tot, 6144});
+    a_a = reshape(a_a, {t_tot, 48});
+    b_a = reshape(b_a, {t_tot, 48});
+    conv_a = reshape(conv_a, {10240, kc});
+    scale_a = reshape(scale_a, {48});
+    dt_a = reshape(dt_a, {48});
+    norm_a = reshape(norm_a, {128});
+
+    std::vector<array> inputs{
+        std::move(qkv_a),  std::move(z_a),    std::move(a_a),
+        std::move(b_a),    std::move(conv_a), std::move(scale_a),
+        std::move(dt_a),   std::move(norm_a), std::move(cin_a),
+        std::move(roff_a),
+    };
+
+    if (deferred) {
+      auto pqkv_a = *reinterpret_cast<array*>(prev_qkv_h);
+      auto pk_a = *reinterpret_cast<array*>(prev_k_h);
+      auto pv_a = *reinterpret_cast<array*>(prev_v_h);
+      auto pg_a = *reinterpret_cast<array*>(prev_g_h);
+      auto pb_a = *reinterpret_cast<array*>(prev_beta_h);
+      auto proff_a = *reinterpret_cast<array*>(prev_row_offsets_h);
+      auto pkeep_a = *reinterpret_cast<array*>(prev_keep_h);
+
+      if (pqkv_a.dtype() != bfloat16 || pk_a.dtype() != bfloat16 ||
+          pv_a.dtype() != bfloat16 || pg_a.dtype() != float32 ||
+          pb_a.dtype() != float32 || proff_a.dtype() != int32 ||
+          pkeep_a.dtype() != int32 || pqkv_a.ndim() != 2 ||
+          pqkv_a.shape(0) < 1 || pqkv_a.shape(1) != 10240) {
+        return false;
+      }
+      const int p_tot = pqkv_a.shape(0);
+      if (pk_a.shape() != Shape{p_tot, 16, 128} ||
+          pv_a.shape() != Shape{p_tot, 48, 128} ||
+          pg_a.shape() != Shape{p_tot, 48} ||
+          pb_a.shape() != Shape{p_tot, 48} ||
+          proff_a.shape() != Shape{num_lanes + 1} ||
+          pkeep_a.shape() != Shape{num_lanes}) {
+        return false;
+      }
+      inputs.push_back(std::move(pqkv_a));
+      inputs.push_back(std::move(pk_a));
+      inputs.push_back(std::move(pv_a));
+      inputs.push_back(std::move(pg_a));
+      inputs.push_back(std::move(pb_a));
+      inputs.push_back(std::move(proff_a));
+      inputs.push_back(std::move(pkeep_a));
+    }
+    for (int l = 0; l < num_lanes; ++l) {
+      inputs.push_back(std::move(lane_states[l]));
+    }
+
+    auto stream = default_stream(Device::gpu);
+    auto prim = std::make_shared<Qwen4GdnVerifyBatchLanesCuda>(
+        stream, static_cast<float>(eps), tiled_heads, deferred,
+        deferred ? active_prev_mask : 0u, t_tot, num_lanes, hist_len);
+
+    std::vector<Shape> shapes;
+    std::vector<Dtype> dtypes;
+    if (deferred) {
+      shapes = {
+          Shape{1, t_tot, 6144},
+          Shape{num_lanes, hist_len, 10240},
+          Shape{t_tot, 16, 128},
+          Shape{t_tot, 48, 128},
+          Shape{t_tot, 48},
+          Shape{t_tot, 48},
+      };
+      dtypes = {bfloat16, bfloat16, bfloat16, bfloat16, float32, float32};
+    } else {
+      shapes = {
+          Shape{1, t_tot, 6144},
+          Shape{num_lanes, hist_len, 10240},
+      };
+      dtypes = {bfloat16, bfloat16};
+    }
+    for (int l = 0; l < num_lanes; ++l) {
+      shapes.push_back(Shape{1, 48, 128, 128});
+      dtypes.push_back(float32);
+    }
+
+    auto res = array::make_arrays(
+        std::move(shapes), std::move(dtypes), std::move(prim),
+        std::move(inputs));
+    std::vector<std::unique_ptr<array>> owned;
+    owned.reserve(n_out);
+    for (int i = 0; i < n_out; ++i) {
+      owned.push_back(std::make_unique<array>(std::move(res[i])));
+    }
+    for (int i = 0; i < n_out; ++i) {
+      outputs[i] = reinterpret_cast<mlx_array*>(owned[i].release());
+    }
+    return true;
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "%s: %s\n", fn_name, e.what());
+    return false;
+  }
+}
+
+}  // namespace
+
+extern "C" bool mlx_qwen4_gdn_verify_batch_lanes_cuda(
+    mlx_array* qkv_h,
+    mlx_array* z_h,
+    mlx_array* a_h,
+    mlx_array* b_h,
+    mlx_array* conv_w_h,
+    mlx_array* scale_h,
+    mlx_array* dt_h,
+    mlx_array* norm_w_h,
+    const mlx_array* const* state_ins_h,
+    int32_t num_lanes,
+    mlx_array* conv_in_h,
+    mlx_array* prev_qkv_h,
+    mlx_array* prev_k_h,
+    mlx_array* prev_v_h,
+    mlx_array* prev_g_h,
+    mlx_array* prev_beta_h,
+    mlx_array* row_offsets_h,
+    mlx_array* prev_row_offsets_h,
+    mlx_array* prev_keep_h,
+    uint32_t active_prev_mask,
+    double eps,
+    bool tiled_heads,
+    mlx_array** outputs) {
+  return run_gdn_verify_batch_lanes_cuda(
+      qkv_h, z_h, a_h, b_h, conv_w_h, scale_h, dt_h, norm_w_h,
+      state_ins_h, num_lanes, conv_in_h, prev_qkv_h, prev_k_h, prev_v_h,
+      prev_g_h, prev_beta_h, row_offsets_h, prev_row_offsets_h, prev_keep_h,
+      active_prev_mask, eps, tiled_heads, /*deferred=*/true, outputs,
+      "mlx_qwen4_gdn_verify_batch_lanes_cuda");
+}
+
+extern "C" bool mlx_qwen4_gdn_verify_batch_direct_lanes_cuda(
+    mlx_array* qkv_h,
+    mlx_array* z_h,
+    mlx_array* a_h,
+    mlx_array* b_h,
+    mlx_array* conv_w_h,
+    mlx_array* scale_h,
+    mlx_array* dt_h,
+    mlx_array* norm_w_h,
+    const mlx_array* const* state_ins_h,
+    int32_t num_lanes,
+    mlx_array* conv_in_h,
+    mlx_array* row_offsets_h,
+    double eps,
+    bool tiled_heads,
+    mlx_array** outputs) {
+  return run_gdn_verify_batch_lanes_cuda(
+      qkv_h, z_h, a_h, b_h, conv_w_h, scale_h, dt_h, norm_w_h,
+      state_ins_h, num_lanes, conv_in_h, nullptr, nullptr, nullptr,
+      nullptr, nullptr, row_offsets_h, nullptr, nullptr,
+      /*active_prev_mask=*/0u, eps, tiled_heads, /*deferred=*/false, outputs,
+      "mlx_qwen4_gdn_verify_batch_direct_lanes_cuda");
+}
+
+extern "C" bool mlx_qwen4_gdn_replay_settle_cuda(
+    mlx_array* state_in_h,
+    mlx_array* conv_in_h,
+    mlx_array* prev_qkv_h,
+    mlx_array* prev_k_h,
+    mlx_array* prev_v_h,
+    mlx_array* prev_g_h,
+    mlx_array* prev_beta_h,
+    mlx_array* prev_row_offsets_h,
+    mlx_array* prev_keep_h,
+    bool tiled_heads,
+    mlx_array** outputs) {
+  if (!outputs) return false;
+  outputs[0] = nullptr;
+  outputs[1] = nullptr;
+  try {
+    using namespace mlx::core;
+    using namespace mlx::core::qwen4_ops;
+    if (default_device() != Device::gpu || !state_in_h || !conv_in_h ||
+        !prev_qkv_h || !prev_k_h || !prev_v_h || !prev_g_h || !prev_beta_h ||
+        !prev_row_offsets_h || !prev_keep_h) {
+      return false;
+    }
+    auto state_a = *reinterpret_cast<array*>(state_in_h);
+    auto cin_a = *reinterpret_cast<array*>(conv_in_h);
+    auto pqkv_a = *reinterpret_cast<array*>(prev_qkv_h);
+    auto pk_a = *reinterpret_cast<array*>(prev_k_h);
+    auto pv_a = *reinterpret_cast<array*>(prev_v_h);
+    auto pg_a = *reinterpret_cast<array*>(prev_g_h);
+    auto pb_a = *reinterpret_cast<array*>(prev_beta_h);
+    auto proff_a = *reinterpret_cast<array*>(prev_row_offsets_h);
+    auto pkeep_a = *reinterpret_cast<array*>(prev_keep_h);
+
+    if (state_a.dtype() != float32 || cin_a.dtype() != bfloat16 ||
+        pqkv_a.dtype() != bfloat16 || pk_a.dtype() != bfloat16 ||
+        pv_a.dtype() != bfloat16 || pg_a.dtype() != float32 ||
+        pb_a.dtype() != float32 || proff_a.dtype() != int32 ||
+        pkeep_a.dtype() != int32) {
+      return false;
+    }
+    if (state_a.ndim() != 4 || state_a.shape(0) < 1 ||
+        state_a.shape(1) != 48 || state_a.shape(2) != 128 ||
+        state_a.shape(3) != 128) {
+      return false;
+    }
+    const int num_lanes = state_a.shape(0);
+    if (cin_a.ndim() != 3 || cin_a.shape(0) != num_lanes ||
+        cin_a.shape(1) < 1 || cin_a.shape(1) > 7 || cin_a.shape(2) != 10240) {
+      return false;
+    }
+    if (pqkv_a.ndim() != 2 || pqkv_a.shape(0) < 1 || pqkv_a.shape(1) != 10240) {
+      return false;
+    }
+    const int p_tot = pqkv_a.shape(0);
+    if (pk_a.shape() != Shape{p_tot, 16, 128} ||
+        pv_a.shape() != Shape{p_tot, 48, 128} ||
+        pg_a.shape() != Shape{p_tot, 48} ||
+        pb_a.shape() != Shape{p_tot, 48} ||
+        proff_a.shape() != Shape{num_lanes + 1} ||
+        pkeep_a.shape() != Shape{num_lanes}) {
+      return false;
+    }
+
+    const Shape state_shape = state_a.shape();
+    const Shape conv_shape = cin_a.shape();
+    std::vector<array> inputs{
+        std::move(state_a), std::move(cin_a),   std::move(pqkv_a),
+        std::move(pk_a),    std::move(pv_a),    std::move(pg_a),
+        std::move(pb_a),    std::move(proff_a), std::move(pkeep_a),
+    };
+    auto stream = default_stream(Device::gpu);
+    auto res = array::make_arrays(
+        {state_shape, conv_shape},
+        {float32, bfloat16},
+        std::make_shared<Qwen4GdnReplaySettleCuda>(stream, tiled_heads),
+        std::move(inputs));
+    auto s_out = std::make_unique<array>(std::move(res[0]));
+    auto c_out = std::make_unique<array>(std::move(res[1]));
+    outputs[0] = reinterpret_cast<mlx_array*>(s_out.release());
+    outputs[1] = reinterpret_cast<mlx_array*>(c_out.release());
+    return true;
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "mlx_qwen4_gdn_replay_settle_cuda: %s\n", e.what());
+    return false;
+  }
+}
+
+#else
+
+extern "C" bool mlx_qwen4_gdn_verify_batch_cuda(
+    mlx_array* qkv_h,
+    mlx_array* z_h,
+    mlx_array* a_h,
+    mlx_array* b_h,
+    mlx_array* conv_w_h,
+    mlx_array* scale_h,
+    mlx_array* dt_h,
+    mlx_array* norm_w_h,
+    mlx_array* state_in_h,
+    mlx_array* conv_in_h,
+    mlx_array* prev_qkv_h,
+    mlx_array* prev_k_h,
+    mlx_array* prev_v_h,
+    mlx_array* prev_g_h,
+    mlx_array* prev_beta_h,
+    mlx_array* row_offsets_h,
+    mlx_array* prev_row_offsets_h,
+    mlx_array* prev_keep_h,
+    double eps,
+    bool tiled_heads,
+    mlx_array** outputs) {
+  if (outputs) {
+    const int n_out = (prev_qkv_h != nullptr) ? 7 : 3;
+    for (int i = 0; i < n_out; ++i) outputs[i] = nullptr;
+  }
+  (void)qkv_h; (void)z_h; (void)a_h; (void)b_h; (void)conv_w_h;
+  (void)scale_h; (void)dt_h; (void)norm_w_h; (void)state_in_h;
+  (void)conv_in_h; (void)prev_qkv_h; (void)prev_k_h; (void)prev_v_h;
+  (void)prev_g_h; (void)prev_beta_h; (void)row_offsets_h;
+  (void)prev_row_offsets_h; (void)prev_keep_h; (void)eps; (void)tiled_heads;
+  return false;
+}
+
+extern "C" bool mlx_qwen4_gdn_verify_batch_lanes_cuda(
+    mlx_array* qkv_h,
+    mlx_array* z_h,
+    mlx_array* a_h,
+    mlx_array* b_h,
+    mlx_array* conv_w_h,
+    mlx_array* scale_h,
+    mlx_array* dt_h,
+    mlx_array* norm_w_h,
+    const mlx_array* const* state_ins_h,
+    int32_t num_lanes,
+    mlx_array* conv_in_h,
+    mlx_array* prev_qkv_h,
+    mlx_array* prev_k_h,
+    mlx_array* prev_v_h,
+    mlx_array* prev_g_h,
+    mlx_array* prev_beta_h,
+    mlx_array* row_offsets_h,
+    mlx_array* prev_row_offsets_h,
+    mlx_array* prev_keep_h,
+    uint32_t active_prev_mask,
+    double eps,
+    bool tiled_heads,
+    mlx_array** outputs) {
+  if (outputs && num_lanes >= 1 && num_lanes <= 4) {
+    const int n_out = 6 + num_lanes;
+    for (int i = 0; i < n_out; ++i) outputs[i] = nullptr;
+  }
+  (void)qkv_h; (void)z_h; (void)a_h; (void)b_h; (void)conv_w_h;
+  (void)scale_h; (void)dt_h; (void)norm_w_h; (void)state_ins_h;
+  (void)num_lanes; (void)conv_in_h; (void)prev_qkv_h; (void)prev_k_h;
+  (void)prev_v_h; (void)prev_g_h; (void)prev_beta_h; (void)row_offsets_h;
+  (void)prev_row_offsets_h; (void)prev_keep_h; (void)active_prev_mask;
+  (void)eps; (void)tiled_heads;
+  return false;
+}
+
+extern "C" bool mlx_qwen4_gdn_verify_batch_direct_lanes_cuda(
+    mlx_array* qkv_h,
+    mlx_array* z_h,
+    mlx_array* a_h,
+    mlx_array* b_h,
+    mlx_array* conv_w_h,
+    mlx_array* scale_h,
+    mlx_array* dt_h,
+    mlx_array* norm_w_h,
+    const mlx_array* const* state_ins_h,
+    int32_t num_lanes,
+    mlx_array* conv_in_h,
+    mlx_array* row_offsets_h,
+    double eps,
+    bool tiled_heads,
+    mlx_array** outputs) {
+  if (outputs && num_lanes >= 1 && num_lanes <= 4) {
+    const int n_out = 2 + num_lanes;
+    for (int i = 0; i < n_out; ++i) outputs[i] = nullptr;
+  }
+  (void)qkv_h; (void)z_h; (void)a_h; (void)b_h; (void)conv_w_h;
+  (void)scale_h; (void)dt_h; (void)norm_w_h; (void)state_ins_h;
+  (void)num_lanes; (void)conv_in_h; (void)row_offsets_h; (void)eps;
+  (void)tiled_heads;
+  return false;
+}
+
+extern "C" bool mlx_qwen4_gdn_replay_settle_cuda(
+    mlx_array* state_in_h,
+    mlx_array* conv_in_h,
+    mlx_array* prev_qkv_h,
+    mlx_array* prev_k_h,
+    mlx_array* prev_v_h,
+    mlx_array* prev_g_h,
+    mlx_array* prev_beta_h,
+    mlx_array* prev_row_offsets_h,
+    mlx_array* prev_keep_h,
+    bool tiled_heads,
+    mlx_array** outputs) {
+  if (outputs) {
+    outputs[0] = nullptr;
+    outputs[1] = nullptr;
+  }
+  (void)state_in_h; (void)conv_in_h; (void)prev_qkv_h; (void)prev_k_h;
+  (void)prev_v_h; (void)prev_g_h; (void)prev_beta_h; (void)prev_row_offsets_h;
+  (void)prev_keep_h; (void)tiled_heads;
+  return false;
+}
+
+#endif

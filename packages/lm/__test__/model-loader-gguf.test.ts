@@ -85,8 +85,7 @@ describe('standalone GGUF model detection', () => {
     expect(loader).toHaveBeenLastCalledWith(modelPath, null);
   });
 
-  // Mutation: discover a Flash Next draft in `findDFlash2Draft` → red.
-  it('attaches no Flash Next draft found beside the GGUF; the option attaches it', async () => {
+  it('auto-discovers a Flash Next draft via soft autoDraftModelPath, honors autoLoadDraft:false, and keeps explicit draftModelPath strict', async () => {
     const { root, modelPath } = await writeStandaloneGguf('qwen4exp');
     const draft = join(root, 'draft');
     await mkdir(draft);
@@ -96,10 +95,46 @@ describe('standalone GGUF model detection', () => {
     );
     await writeFile(join(draft, 'model.safetensors'), 'weights');
     const loader = vi.spyOn(Qwen4ExpModel, 'load').mockResolvedValue({} as Qwen4ExpModel);
+
     await loadModel(modelPath);
-    expect(loader, 'no option: no draft').toHaveBeenLastCalledWith(modelPath, null);
+    expect(loader, 'default auto-discovery uses soft autoDraftModelPath').toHaveBeenLastCalledWith(
+      modelPath,
+      supportsAutomaticDFlash2('qwen4_exp') ? { autoDraftModelPath: draft } : null,
+    );
+
+    await loadModel(modelPath, { autoLoadDraft: false });
+    expect(loader, 'autoLoadDraft: false disables discovery').toHaveBeenLastCalledWith(modelPath, null);
+
     await loadModel(modelPath, { draftModelPath: draft });
-    expect(loader, 'the option attaches it').toHaveBeenLastCalledWith(modelPath, { draftModelPath: draft });
+    expect(loader, 'explicit draftModelPath stays strict').toHaveBeenLastCalledWith(modelPath, {
+      draftModelPath: draft,
+    });
+  });
+
+  it('auto-discovers a two-level split Flash Next GGUF companion via soft autoDraftModelPath', async () => {
+    const store = await mkdtemp(join(tmpdir(), 'mlx-flash-next-two-level-'));
+    cleanups.push(() => rm(store, { recursive: true, force: true }));
+    const quantDir = join(store, 'qwen3.8-flash-next-gguf', 'UD-Q4_K_XL');
+    await mkdir(quantDir, { recursive: true });
+    const ggufPath = join(quantDir, 'Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf');
+    await writeFile(ggufPath, minimalGguf('qwen4exp'));
+    const companionDir = join(store, 'qwen3.8-flash-next-dflash2');
+    await mkdir(companionDir, { recursive: true });
+    await writeFile(
+      join(companionDir, 'config.json'),
+      JSON.stringify({ architectures: ['DFlash2DraftModel'], hidden_size: 2560, num_target_layers: 48 }),
+    );
+    await writeFile(join(companionDir, 'model.safetensors'), 'weights');
+
+    const loader = vi.spyOn(Qwen4ExpModel, 'load').mockResolvedValue({} as Qwen4ExpModel);
+    await loadModel(ggufPath);
+    expect(loader).toHaveBeenLastCalledWith(
+      ggufPath,
+      supportsAutomaticDFlash2('qwen4_exp') ? { autoDraftModelPath: companionDir } : null,
+    );
+
+    await loadModel(ggufPath, { autoLoadDraft: false });
+    expect(loader).toHaveBeenLastCalledWith(ggufPath, null);
   });
 
   it('rejects Qwen4 auxiliary options for other model families', async () => {
@@ -200,6 +235,12 @@ describe('standalone GGUF model detection', () => {
     await loadModel(flashNext.modelPath, { cacheDisk: '0', autoLoadDraft: false });
     expect(loadSpy).toHaveBeenLastCalledWith(flashNext.modelPath, { cacheDisk: '0' });
     await loadModel(flashNext.modelPath, { cacheDir: '/var/cache/mlx', autoLoadDraft: false });
+    expect(loadSpy).toHaveBeenLastCalledWith(flashNext.modelPath, { cacheDir: '/var/cache/mlx' });
+    await loadModel(flashNext.modelPath, {
+      cacheDir: '/var/cache/mlx',
+      autoDraftModelPath: '/tmp/cached-qwen4-draft',
+      autoLoadDraft: false,
+    });
     expect(loadSpy).toHaveBeenLastCalledWith(flashNext.modelPath, { cacheDir: '/var/cache/mlx' });
     const gemma = await writeStandaloneGguf('gemma4');
     await expect(loadModel(gemma.modelPath, { cacheDisk: '0' })).rejects.toThrow(

@@ -236,6 +236,50 @@ pub(super) fn rope_fast(
     Ok(None)
 }
 
+/// Fast single-kernel CUDA RoPE for a contiguous 1D window `[B, H, T, D]` starting at `first`.
+/// Matches per-row `rope_fast` (`mlx_fast_rope`, FP32 rotation) bit-for-bit across `T >= 1`.
+pub(super) fn rope_window_fast(
+    x: &MxArray,
+    first: usize,
+    count: usize,
+    dims: usize,
+    theta: f64,
+) -> Result<Option<MxArray>> {
+    if !super::super::cuda_qwen4_fast_enabled() {
+        return Ok(None);
+    }
+    let Ok(offset) = i32::try_from(first) else {
+        return Ok(None);
+    };
+    let shape = x.shape()?;
+    if shape.len() == 4
+        && count >= 1
+        && shape[2] == count as i64
+        && dims > 0
+        && (dims as i64) <= shape[3]
+        && matches!(
+            x.dtype()?,
+            DType::BFloat16 | DType::Float16 | DType::Float32
+        )
+    {
+        let out = MxArray::from_handle(
+            unsafe {
+                mlx_sys::mlx_fast_rope(
+                    x.as_raw_ptr(),
+                    dims as i32,
+                    false,
+                    theta as f32,
+                    1.0,
+                    offset,
+                )
+            },
+            "qwen4::math::rope_window_fast",
+        )?;
+        return Ok(Some(out));
+    }
+    Ok(None)
+}
+
 fn router_topk(logits: &MxArray, top: usize) -> Result<Option<(MxArray, MxArray)>> {
     if super::super::cuda_qwen4_fast_enabled()
         && logits.ndim()? == 3

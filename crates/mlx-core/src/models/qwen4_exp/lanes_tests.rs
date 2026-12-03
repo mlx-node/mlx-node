@@ -237,12 +237,18 @@ fn each_lane_gives_the_bits_it_gives_alone() {
             STEPS as u64,
             "{n} lanes: the record counts every lane step"
         );
-        // The fixture's 12 experts have no routing kernel (512 only): every
-        // row of every layer routes alone and reads its routes back.
+        // On Metal/generic the fixture's 12 experts have no routing kernel (512 only),
+        // so every row of every layer routes alone and reads its routes back. On CUDA
+        // `router_topk_cuda` + `Qwen4MoeFewCuda` keep all E<=512 routes on-device (0 readbacks).
         let layers = inner.decoder.config.num_hidden_layers as u64;
+        let expected_readbacks = if super::cuda_qwen4_fast_enabled() {
+            0
+        } else {
+            STEPS as u64 * n as u64 * layers
+        };
         assert_eq!(
             inner.decoder.route_readbacks - readbacks,
-            STEPS as u64 * n as u64 * layers,
+            expected_readbacks,
             "{n} lanes: route readbacks"
         );
         for j in 0..n {
@@ -290,10 +296,12 @@ fn a_lane_step_waits_once() {
                 // once and keeps them.
                 waited.retain(|context| context != "Qwen4 paired projection preparation");
             }
-            if crate::engine::persistence::compiled_forward_backend_available() {
+            if crate::engine::persistence::compiled_forward_backend_available()
+                || super::cuda_qwen4_fast_enabled()
+            {
                 assert!(
                     waited.is_empty(),
-                    "{n} lanes step {k}: direct-mode Metal lane step should flush asynchronously without a pre-sample blocking eval, got {waited:?}"
+                    "{n} lanes step {k}: direct-mode Metal/CUDA lane step should flush asynchronously without a pre-sample blocking eval, got {waited:?}"
                 );
             } else {
                 assert_eq!(

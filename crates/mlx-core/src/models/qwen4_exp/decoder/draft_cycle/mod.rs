@@ -243,16 +243,20 @@ pub(in super::super) fn ring_rows(draft: &DFlash2Model) -> usize {
     draft.config.sliding_window.saturating_sub(1)
 }
 
-/// Flush a draft context's arrays asynchronously via checked barrier on Metal
-/// (avoiding a blocking `context.eval()` stall right before `propose_with`),
-/// falling back to `eval_arrays_with_context` off Metal.
+/// Flush a draft context's arrays asynchronously via `async_eval` on CUDA and
+/// checked barrier on Metal (avoiding a blocking `context.eval()` stall right
+/// before `propose_with`).
 fn flush_draft_context(context: &DFlash2ContextCache, label: &str) -> Result<()> {
     let mut arrays = Vec::new();
     context.collect_arrays(&mut arrays);
     if arrays.is_empty() {
         return Ok(());
     }
-    MxArray::flush_graph_barrier_with_context(&arrays, label)
+    if !crate::accelerator::host_has_metal() && crate::accelerator::cuda_ops_available() {
+        MxArray::async_eval_arrays_with_context(&arrays, label)
+    } else {
+        MxArray::flush_graph_barrier_with_context(&arrays, label)
+    }
 }
 
 /// Brings `context` to `history` from the taps of `passes` (Qwen3.5
@@ -383,6 +387,36 @@ enum Verified {
     },
 }
 
+/// Calibration state either borrowed from [`DraftSlot`] (persisting across
+/// turns) or owned by a standalone test [`DraftStepper`].
+pub(super) enum CalibSlot<'a, T> {
+    #[cfg(test)]
+    Owned(T),
+    Borrowed(&'a mut T),
+}
+
+impl<T> std::ops::Deref for CalibSlot<'_, T> {
+    type Target = T;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            #[cfg(test)]
+            Self::Owned(v) => v,
+            Self::Borrowed(v) => v,
+        }
+    }
+}
+
+impl<T> std::ops::DerefMut for CalibSlot<'_, T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        match self {
+            #[cfg(test)]
+            Self::Owned(v) => v,
+            Self::Borrowed(v) => v,
+        }
+    }
+}
+
 /// One sequence's draft cycle over the decoder's active sequence; the
 /// engine's speculative loop drives it in the order propose, verify,
 /// commit.
@@ -395,6 +429,13 @@ pub(in super::super) struct DraftStepper<'a> {
     /// Optional exclusive-barrier KV reclaimer installed by
     /// `Inner::draft_stepper` when `in_chat_barrier && decoder.paged.is_some()`.
     pub(in super::super) barrier: Option<super::super::paged::BarrierKvReclaimer<'a>>,
+    /// Optional rolling Design B decode checkpoint slot for exclusive paged
+    /// BF16 CUDA speculative turns (flushed into `prefix_states` when
+    /// `run_paged_speculative_decode` finishes).
+    pub(super) exclusive_decode_checkpoint: Option<(
+        SeqId,
+        &'a mut Option<(SeqId, usize, super::super::prefix_state::Cell)>,
+    )>,
     /// Enable Wave B MoE-cost-aware `M <= 16` tree verification + SAM prompt
     /// lookup on flat CUDA fast mode (`MLX_QWEN4_TREE`, default `true`).
     tree_enabled: bool,
@@ -407,8 +448,8 @@ pub(in super::super) struct DraftStepper<'a> {
     gpu_tree_enabled: bool,
     tree_cost_model: TreeCostModel,
     lookup_index: LookupIndex,
-    lookup_acceptance: LookupAcceptance,
-    verify_budget: VerifyBudget,
+    lookup_acceptance: CalibSlot<'a, LookupAcceptance>,
+    verify_budget: CalibSlot<'a, VerifyBudget>,
     tree_cycles: usize,
     tree_nodes_sum: usize,
     tree_accepted_sum: usize,
@@ -433,22 +474,118 @@ pub(in super::super) struct DraftStepper<'a> {
 
 impl Drop for DraftStepper<'_> {
     fn drop(&mut self) {
+        if let Some(Verified::TreeDeferred { ticket, .. }) = self.verified.take() {
+            self.decoder.abort_tree_deferred(ticket);
+        }
         let _ = self.decoder.settle_cuda_pending_gdn();
-        if self.decoder.paged.is_none() && super::super::cuda_qwen4_fast_enabled() {
+        if super::super::cuda_qwen4_fast_enabled() {
             let _ = self.decoder.sync_cuda_pending_states();
             let _ = self.context.eval();
         }
     }
 }
 
+/// Shared CUDA VerifyTree kernel eligibility check used by both exclusive
+/// (`DraftStepper`) and scheduled (`scheduled_solo_tree_eligible`) solo trees.
+pub(in super::super) fn cuda_tree_capable(decoder: &Decoder) -> bool {
+    let c = &decoder.config;
+    if !super::super::cuda_qwen4_fast_enabled()
+        || !c.activation_bf16
+        || (decoder.yarn.is_some() && decoder.cuda_yarn_params.is_none())
+        || c.hidden_size != 2560
+        || c.hc_count != 4
+        || c.head_dim != 256
+        || c.num_key_value_heads == 0
+        || !c.num_attention_heads.is_multiple_of(c.num_key_value_heads)
+        || (c.num_attention_heads / c.num_key_value_heads) > 16
+        || c.linear_num_key_heads != 16
+        || c.linear_num_value_heads != 48
+        || c.linear_key_head_dim != 128
+        || c.linear_value_head_dim != 128
+        || c.linear_conv_kernel_dim != 4
+        || c.indexer_compress_ratio != 4
+        || c.indexer_n_heads != 4
+        || c.indexer_head_dim != 128
+        || (!c.ple_layer_ids.is_empty() && !(c.ple_conv_kernel_size == 4 && c.ngram_size == 3))
+    {
+        return false;
+    }
+    if let Some(adapter) = decoder.paged.as_ref() {
+        c.kv_format == crate::transformer::KvFormat::Bf16
+            && adapter.block_size() == 32
+            && (1..=512).contains(&(c.indexer_budget / c.indexer_compress_ratio))
+    } else {
+        c.indexer_budget == 2048
+    }
+}
+
+/// Live-memory preflight before allocating a ~115 MiB Design B rolling decode
+/// `Cell` inside exclusive `DraftStepper` (accounts for any prior rolling
+/// checkpoint still held live during `cell()` construction).
+pub(super) fn exclusive_checkpoint_fits_live(decoder: &Decoder, depth: usize) -> bool {
+    use crate::models::qwen3_5::dflash2_state::store::lineage_bytes;
+    let blocks = depth / super::super::prefix_state::BLOCK_ROWS;
+    let grid = decoder.prefill_slice_size();
+    let need = super::super::memory::state_bytes(&decoder.config, depth as u64, grid as u64, false)
+        .saturating_add(lineage_bytes(depth, blocks));
+    super::super::memory::host_memory().is_ok_and(|host| {
+        super::super::memory::state_fits_live(
+            &host,
+            crate::array::memory::anonymous_active_memory(),
+            decoder
+                .weights
+                .active_limit(crate::cache_limit::coordinator().registered_pool_bytes()),
+            need,
+            decoder.weights.plan.use_direct_turn_floor(),
+        )
+    })
+}
+
 impl<'a> DraftStepper<'a> {
     /// The stepper over the decoder's history, `rows` rows a verify; the
     /// context first follows the passes finished since the last take.
+    #[cfg(test)]
     pub(in super::super) fn new(
         decoder: &'a mut Decoder,
         draft: &'a DFlash2Model,
         context: &'a mut DFlash2ContextCache,
         rows: usize,
+    ) -> Result<Self> {
+        Self::new_inner(
+            decoder,
+            draft,
+            context,
+            rows,
+            CalibSlot::Owned(LookupAcceptance::new()),
+            CalibSlot::Owned(VerifyBudget::new()),
+        )
+    }
+
+    pub(in super::super) fn new_with_calibration(
+        decoder: &'a mut Decoder,
+        draft: &'a DFlash2Model,
+        context: &'a mut DFlash2ContextCache,
+        rows: usize,
+        lookup_acceptance: &'a mut LookupAcceptance,
+        verify_budget: &'a mut VerifyBudget,
+    ) -> Result<Self> {
+        Self::new_inner(
+            decoder,
+            draft,
+            context,
+            rows,
+            CalibSlot::Borrowed(lookup_acceptance),
+            CalibSlot::Borrowed(verify_budget),
+        )
+    }
+
+    fn new_inner(
+        decoder: &'a mut Decoder,
+        draft: &'a DFlash2Model,
+        context: &'a mut DFlash2ContextCache,
+        rows: usize,
+        lookup_acceptance: CalibSlot<'a, LookupAcceptance>,
+        verify_budget: CalibSlot<'a, VerifyBudget>,
     ) -> Result<Self> {
         if !(1..=DRAFT_VERIFY_ROWS).contains(&rows) {
             return Err(Error::from_reason(format!(
@@ -461,22 +598,9 @@ impl<'a> DraftStepper<'a> {
             ));
         }
         decoder.draft_follow(draft, context)?;
-        let c = &decoder.config;
-        let flat_cuda_tree_capable = decoder.paged.is_none()
-            && super::super::cuda_qwen4_fast_enabled()
-            && !decoder.has_media_rope()
-            && decoder.yarn.is_none()
-            && c.hidden_size == 2560
-            && c.hc_count == 4
-            && c.head_dim == 256
-            && c.linear_num_key_heads == 16
-            && c.linear_num_value_heads == 48
-            && c.linear_key_head_dim == 128
-            && c.linear_value_head_dim == 128
-            && c.linear_conv_kernel_dim == 4
-            && (c.ple_layer_ids.is_empty() || (c.ple_conv_kernel_size == 4 && c.ngram_size == 3));
-        let tree_enabled =
-            flat_cuda_tree_capable && tree_cuda::env_flag_default("MLX_QWEN4_TREE", true);
+        let tree_enabled = !decoder.has_media_rope()
+            && cuda_tree_capable(decoder)
+            && tree_cuda::env_flag_default("MLX_QWEN4_TREE", true);
         let lookup_enabled = tree_cuda::env_flag_default("MLX_QWEN4_LOOKUP", true);
         let tree_fixed_max_nodes = tree_cuda::env_qwen4_tree_fixed_max_nodes();
         let gpu_tree_enabled = tree_cuda::env_flag_default("MLX_QWEN4_GPU_TREE", false);
@@ -488,14 +612,15 @@ impl<'a> DraftStepper<'a> {
             rows,
             verified: None,
             barrier: None,
+            exclusive_decode_checkpoint: None,
             tree_enabled,
             lookup_enabled,
             tree_fixed_max_nodes,
             gpu_tree_enabled,
             tree_cost_model,
             lookup_index: LookupIndex::new(),
-            lookup_acceptance: LookupAcceptance::new(),
-            verify_budget: VerifyBudget::new(),
+            lookup_acceptance,
+            verify_budget,
             tree_cycles: 0,
             tree_nodes_sum: 0,
             tree_accepted_sum: 0,
@@ -655,6 +780,10 @@ impl<'a> DraftStepper<'a> {
 }
 
 impl DsparkStepper for DraftStepper<'_> {
+    fn device_sampled_rows(&self) -> bool {
+        unsafe { mlx_sys::mlx_dflash2_sampled_rows_supported() }
+    }
+
     /// The draft's whole block; the engine gets at most `rows - 1` of it.
     fn propose(
         &mut self,
@@ -665,7 +794,9 @@ impl DsparkStepper for DraftStepper<'_> {
     ) -> Result<DsparkProposal> {
         let want = max_len.min(self.rows - 1);
         let limit = (want > 0 && want < DFLASH2_DRAFT_PROPOSALS).then_some(want);
-        let block = self.propose_block_limited(anchor_id, params, rng, false, limit, false)?;
+        let keep_device_sparse = self.device_sampled_rows();
+        let block =
+            self.propose_block_limited(anchor_id, params, rng, false, limit, keep_device_sparse)?;
         Ok(block.proposal(want))
     }
 
@@ -760,6 +891,32 @@ impl DsparkStepper for DraftStepper<'_> {
                 let passes = self.decoder.take_hidden_taps();
                 let rows = tapped_rows(&passes, position, position + keep)?;
                 drop(passes);
+                let end_len = position + keep;
+                let stride = super::super::Inner::bf16_decode_checkpoint_stride();
+                let mut boundary_capture: Option<(usize, super::super::prefix_state::Cell)> = None;
+                if self.exclusive_decode_checkpoint.is_some()
+                    && position / stride < end_len / stride
+                    && !end_len.is_multiple_of(stride)
+                {
+                    let boundary = (end_len / stride) * stride;
+                    let keep_b = boundary - position;
+                    if let Some(boundary_state) =
+                        keep_b.checked_sub(1).and_then(|idx| states.get(idx))
+                        && exclusive_checkpoint_fits_live(self.decoder, boundary)
+                    {
+                        let grid = self.decoder.prefill_slice_size();
+                        if let Ok(Some(cell)) = Decoder::cell_from_caches(
+                            &boundary_state.caches,
+                            grid,
+                            false,
+                            0,
+                            Vec::new(),
+                            0,
+                        ) {
+                            boundary_capture = Some((boundary, cell));
+                        }
+                    }
+                }
                 let state = states.into_iter().nth(keep - 1).ok_or_else(|| {
                     Error::from_reason("Qwen4 draft verify returned too few states")
                 })?;
@@ -772,7 +929,24 @@ impl DsparkStepper for DraftStepper<'_> {
                 let fused = self.draft.fuse_context(&rows)?;
                 self.context
                     .append(self.draft, &fused, position as i32, &tokens[..keep])?;
-                flush_draft_context(self.context, "qwen4::draft::commit")
+                flush_draft_context(self.context, "qwen4::draft::commit")?;
+                if let Some((cp_seq, cp_slot)) = self.exclusive_decode_checkpoint.as_mut() {
+                    if let Some((boundary, cell)) = boundary_capture {
+                        if cp_slot.as_ref().is_none_or(|(_, prev, _)| boundary > *prev) {
+                            **cp_slot = Some((*cp_seq, boundary, cell));
+                        }
+                    } else if end_len > 0
+                        && end_len.is_multiple_of(stride)
+                        && cp_slot.as_ref().is_none_or(|(_, prev, _)| end_len > *prev)
+                        && exclusive_checkpoint_fits_live(self.decoder, end_len)
+                    {
+                        let grid = self.decoder.prefill_slice_size();
+                        if let Ok(Some(cell)) = self.decoder.cell(grid) {
+                            **cp_slot = Some((*cp_seq, end_len, cell));
+                        }
+                    }
+                }
+                Ok(())
             }
             Verified::TreeDeferred { .. } => Err(Error::from_reason(
                 "Qwen4 draft linear commit called on a pending tree verify",
@@ -799,7 +973,7 @@ impl DsparkStepper for DraftStepper<'_> {
     fn finish(self) -> Result<()> {
         self.print_tree_stats();
         self.decoder.settle_cuda_pending_gdn()?;
-        if self.decoder.paged.is_none() && super::super::cuda_qwen4_fast_enabled() {
+        if super::super::cuda_qwen4_fast_enabled() {
             self.decoder.sync_cuda_pending_states()?;
         }
         self.context.eval()?;
@@ -815,7 +989,7 @@ impl DsparkStepper for DraftStepper<'_> {
             .collect();
         self.context.collect_arrays(&mut arrays);
         arrays.push(token);
-        if self.decoder.paged.is_none() && super::super::cuda_qwen4_fast_enabled() {
+        if super::super::cuda_qwen4_fast_enabled() {
             Decoder::cuda_async_eval(&arrays);
         } else {
             MxArray::async_eval_arrays(&arrays);
@@ -823,7 +997,19 @@ impl DsparkStepper for DraftStepper<'_> {
     }
 
     fn supports_tree_verify(&self) -> bool {
+        #[cfg(test)]
+        if self.forced.is_some() || self.drawn.is_some() {
+            return false;
+        }
         self.tree_enabled
+    }
+
+    fn supports_sampled_tree_verify(&self) -> bool {
+        #[cfg(test)]
+        if self.forced.is_some() || self.drawn.is_some() {
+            return false;
+        }
+        self.tree_enabled && crate::models::qwen3_5::verify_tree::sampled::sampled_tree_active()
     }
 
     fn observe_emitted_tokens(&mut self, tokens: &[u32]) {
@@ -906,6 +1092,9 @@ pub(in super::super) struct DraftLane {
     /// `follow_batch` so `restore_draft_handles` can still recover if Metal
     /// reports an error later during `eval_scheduled_draft_arrays`.
     pub(in super::super) pre_propose_rollback: Option<(DFlash2AppendRollback, Vec<TappedRows>)>,
+    /// Per-sequence suffix-automaton n-gram lookup index for scheduled solo
+    /// CUDA VerifyTree proposals.
+    pub(in super::super) lookup_index: LookupIndex,
 }
 
 impl DraftLane {
@@ -919,6 +1108,7 @@ impl DraftLane {
             record: DraftRecord::new(),
             pending_taps: Vec::new(),
             pre_propose_rollback: None,
+            lookup_index: LookupIndex::new(),
         }
     }
 
@@ -1034,6 +1224,23 @@ pub(in super::super) struct DraftSlot {
     /// Per-`L` (`L in 1..=4`) concurrency-aware MoE verify/propose cost model
     /// for joint ragged wave row selection.
     cost_model: WaveCostModel,
+    /// Persistent online acceptance calibration for VerifyTree + SAM lookup
+    /// across turns.
+    lookup_acceptance: LookupAcceptance,
+    verify_budget: VerifyBudget,
+    /// Open uncommitted scheduled solo CUDA VerifyTree cycle (if any).
+    pub(in super::super) pending_solo_tree: Option<tree_cuda::PendingScheduledSoloTree>,
+    /// Per-turn scheduled solo CUDA VerifyTree phase timings & acceptance stats.
+    pub(in super::super) solo_tree_stats: tree_cuda::SoloTreeStats,
+    /// Latest periodic Design B BF16 decode checkpoint captured during an
+    /// exclusive paged speculative turn (stored into `prefix_states` when
+    /// `run_paged_speculative_decode` finishes).
+    pub(in super::super) exclusive_decode_checkpoint:
+        Option<(SeqId, usize, super::super::prefix_state::Cell)>,
+    pub(in super::super) tree_enabled: bool,
+    pub(in super::super) lookup_enabled: bool,
+    pub(in super::super) tree_fixed_max_nodes: Option<usize>,
+    pub(in super::super) tree_cost_model: TreeCostModel,
     /// Tests put this confidence in place of the draft's.
     #[cfg(test)]
     pub(in super::super) confidence: Option<Vec<f32>>,
@@ -1131,13 +1338,25 @@ impl super::super::Inner {
         };
         model.validate_target(self.decoder.draft_target_shape())?;
         self.draft = Some(DraftSlot {
-            solo_context: DFlash2ContextCache::new(&model.config),
+            solo_context: DFlash2ContextCache::new_with_guard_slots(
+                &model.config,
+                DRAFT_RING_GUARD_SLOTS,
+            ),
             lanes: std::collections::HashMap::new(),
             last_seq: None,
             solo_seq: None,
             pending_candidate_speculative: std::sync::Mutex::new(std::collections::HashMap::new()),
             open_draft_turns: std::collections::HashSet::new(),
             cost_model: WaveCostModel::new(),
+            lookup_acceptance: LookupAcceptance::new(),
+            verify_budget: VerifyBudget::new(),
+            pending_solo_tree: None,
+            solo_tree_stats: tree_cuda::SoloTreeStats::default(),
+            exclusive_decode_checkpoint: None,
+            tree_enabled: tree_cuda::env_flag_default("MLX_QWEN4_TREE", true),
+            lookup_enabled: tree_cuda::env_flag_default("MLX_QWEN4_LOOKUP", true),
+            tree_fixed_max_nodes: tree_cuda::env_qwen4_tree_fixed_max_nodes(),
+            tree_cost_model: tree_cuda::env_qwen4_tree_cost_model(),
             model,
             #[cfg(test)]
             confidence: None,
@@ -1342,17 +1561,20 @@ impl super::super::Inner {
     /// Reset `seq`'s draft context and pending taps on a cold prefill or
     /// prefix-mismatch reset while keeping `active_turn` and target taps intact.
     pub(in super::super) fn reset_draft_lane_context(&mut self, seq: SeqId) {
+        self.abort_scheduled_solo_verify_tree_impl(seq);
         if let Some(slot) = self.draft.as_mut()
             && let Some(lane) = slot.lanes.get_mut(&seq)
         {
             lane.context.reset();
             lane.pending_taps.clear();
             lane.pre_propose_rollback = None;
+            lane.lookup_index.reset();
         }
     }
 
     /// Remove `seq`'s draft lane on turn release, preemption, or cold reset.
     pub(in super::super) fn reset_draft_lane(&mut self, seq: SeqId) {
+        self.abort_scheduled_solo_verify_tree_impl(seq);
         let turn_off = if let Some(slot) = self.draft.as_mut() {
             slot.lanes.remove(&seq);
             slot.open_draft_turns.remove(&seq);
@@ -1362,6 +1584,13 @@ impl super::super::Inner {
                 .remove(&seq);
             if slot.last_seq == Some(seq) {
                 slot.last_seq = slot.lanes.keys().next().copied();
+            }
+            if slot
+                .exclusive_decode_checkpoint
+                .as_ref()
+                .is_some_and(|(cp_seq, _, _)| *cp_seq == seq)
+            {
+                slot.exclusive_decode_checkpoint = None;
             }
             !slot.has_active_turn()
         } else {
@@ -1374,6 +1603,13 @@ impl super::super::Inner {
 
     /// Reset all per-sequence and solo draft contexts (on `ResetScope::Command`).
     pub(in super::super) fn reset_all_draft_lanes(&mut self) {
+        if let Some(pending_seq) = self
+            .draft
+            .as_ref()
+            .and_then(|s| s.pending_solo_tree.as_ref().map(|p| p.seq_id))
+        {
+            self.abort_scheduled_solo_verify_tree_impl(pending_seq);
+        }
         if let Some(slot) = self.draft.as_mut() {
             slot.lanes.clear();
             slot.open_draft_turns.clear();
@@ -1384,6 +1620,7 @@ impl super::super::Inner {
             slot.last_seq = None;
             slot.solo_context.reset();
             slot.solo_seq = None;
+            slot.exclusive_decode_checkpoint = None;
             slot.cost_model.clear_pending_verify();
         }
         self.decoder.draft_taps_off();
@@ -1447,9 +1684,19 @@ impl super::super::Inner {
         let in_chat_barrier = self.in_chat_barrier;
         let active_seq = self.active_seq;
         let has_paged = self.decoder.paged.is_some();
+        let exclusive_cp_seq = active_seq.filter(|&seq| {
+            has_paged
+                && self.design_b_bf16_enabled()
+                && self
+                    .prefix_states
+                    .decode_tracks
+                    .get(&seq)
+                    .is_some_and(|t| t.reuse && !t.is_media)
+        });
         let Some(slot) = self.draft.as_mut() else {
             return Ok(None);
         };
+        slot.exclusive_decode_checkpoint = None;
         let context: &mut DFlash2ContextCache = if let Some(seq) = active_seq {
             slot.evict_inactive_lane_if_full(seq);
             slot.last_seq = Some(seq);
@@ -1477,7 +1724,18 @@ impl super::super::Inner {
             }
             &mut slot.solo_context
         };
-        let mut stepper = DraftStepper::new(&mut self.decoder, &slot.model, context, rows)?;
+        let mut stepper = DraftStepper::new_with_calibration(
+            &mut self.decoder,
+            &slot.model,
+            context,
+            rows,
+            &mut slot.lookup_acceptance,
+            &mut slot.verify_budget,
+        )?;
+        if let Some(seq) = exclusive_cp_seq {
+            stepper.exclusive_decode_checkpoint =
+                Some((seq, &mut slot.exclusive_decode_checkpoint));
+        }
         if in_chat_barrier && has_paged {
             stepper.barrier = Some(super::super::paged::BarrierKvReclaimer {
                 keep_seq: active_seq.unwrap_or(0),
@@ -1571,11 +1829,14 @@ impl super::super::Inner {
     /// The drafted turn on `seq` ends: its last kept rows join its context,
     /// and the taps go off once no active drafted turn remains.
     pub(in super::super) fn end_draft_turn(&mut self, seq: SeqId) {
+        self.abort_scheduled_solo_verify_tree_impl(seq);
         if self.active_seq == Some(seq) {
             self.drain_active_taps_to_lane(seq);
         }
         let history = self.seq_history(seq).map(<[u32]>::to_vec);
         let turn_off = if let Some(slot) = self.draft.as_mut() {
+            slot.solo_tree_stats
+                .print_and_reset(&slot.tree_cost_model, slot.tree_fixed_max_nodes);
             slot.open_draft_turns.remove(&seq);
             slot.pending_candidate_speculative
                 .lock()
@@ -2025,10 +2286,19 @@ impl super::super::Inner {
                                 lane.context.collect_arrays(&mut arrays);
                             }
                             if !arrays.is_empty() {
-                                MxArray::flush_graph_barrier_with_context(
-                                    &arrays,
-                                    "qwen4::draft::follow_batch",
-                                )?;
+                                if !crate::accelerator::host_has_metal()
+                                    && crate::accelerator::cuda_ops_available()
+                                {
+                                    MxArray::async_eval_arrays_with_context(
+                                        &arrays,
+                                        "qwen4::draft::follow_batch",
+                                    )?;
+                                } else {
+                                    MxArray::flush_graph_barrier_with_context(
+                                        &arrays,
+                                        "qwen4::draft::follow_batch",
+                                    )?;
+                                }
                             }
                             Ok(())
                         });
@@ -2818,6 +3088,7 @@ impl super::super::Inner {
             slot.last_seq = None;
             slot.solo_context.reset();
             slot.solo_seq = None;
+            slot.exclusive_decode_checkpoint = None;
             slot.cost_model.clear_pending_verify();
         }
         error
@@ -2838,7 +3109,7 @@ impl crate::engine::dspark_turn::FlatDsparkBackend for super::super::Inner {
     fn prepare_flat_dspark_turn(
         &mut self,
         tokens: &[u32],
-        _params: &ChatParams,
+        params: &ChatParams,
         _is_delta: bool,
     ) -> Result<crate::engine::dspark_turn::FlatDsparkPrefix> {
         if tokens.is_empty() {
@@ -2861,28 +3132,57 @@ impl crate::engine::dspark_turn::FlatDsparkBackend for super::super::Inner {
             .model
             .clone();
 
-        // Start cold so flat target state and DFlash2 context stay aligned.
-        self.decoder.reset();
-        self.saved_history.clear();
-        if let Some(slot) = self.draft.as_mut() {
-            slot.solo_context.reset();
-            slot.solo_seq = self.active_seq;
-            slot.lanes.clear();
-            slot.open_draft_turns.clear();
-            slot.pending_candidate_speculative
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clear();
-            slot.last_seq = self.active_seq;
-        }
+        let cached_len = self.saved_history.len();
+        let solo_aligned = self.draft.as_ref().is_some_and(|slot| {
+            usize::try_from(slot.solo_context.logical_len()).ok() == Some(cached_len)
+                && slot.solo_context.token_history() == self.saved_history.as_slice()
+        });
+        let can_reuse = params.reuse_cache
+            && cached_len > 0
+            && tokens.len() > cached_len
+            && !self.decoder.has_media_rope()
+            && self.decoder.history == self.saved_history
+            && tokens.starts_with(&self.saved_history)
+            && solo_aligned;
+
+        let (prefill_tokens, cached_prefix_len) = if can_reuse {
+            if let Some(slot) = self.draft.as_mut() {
+                slot.solo_context.clear_pre_propose_handles();
+                slot.solo_seq = self.active_seq;
+                slot.lanes.clear();
+                slot.open_draft_turns.clear();
+                slot.pending_candidate_speculative
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clear();
+                slot.last_seq = self.active_seq;
+            }
+            (tokens[cached_len..].to_vec(), cached_len)
+        } else {
+            // Start cold so flat target state and DFlash2 context stay aligned.
+            self.decoder.reset();
+            self.saved_history.clear();
+            if let Some(slot) = self.draft.as_mut() {
+                slot.solo_context.reset();
+                slot.solo_seq = self.active_seq;
+                slot.lanes.clear();
+                slot.open_draft_turns.clear();
+                slot.pending_candidate_speculative
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clear();
+                slot.last_seq = self.active_seq;
+            }
+            (tokens.to_vec(), 0)
+        };
         if let Err(error) = self.decoder.draft_taps_on(&draft_model) {
             return Err(self.flat_dflash2_fail_closed(error));
         }
         let block_size = (DRAFT_VERIFY_ROWS - 1).min(draft_model.config.block_size.max(1));
         Ok(crate::engine::dspark_turn::FlatDsparkPrefix {
-            prefill_tokens: tokens.to_vec(),
-            cached_prefix_len: 0,
-            prior_cached_len: 0,
+            prefill_tokens,
+            cached_prefix_len,
+            prior_cached_len: cached_prefix_len,
             block_size,
         })
     }

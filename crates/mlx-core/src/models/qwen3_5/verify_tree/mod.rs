@@ -23,6 +23,7 @@ mod budget;
 pub(crate) mod cuda;
 mod lattice;
 mod sam;
+pub(crate) mod sampled;
 #[cfg(test)]
 mod tests;
 mod tree;

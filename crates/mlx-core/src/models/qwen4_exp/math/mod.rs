@@ -713,6 +713,17 @@ impl RotaryWindowCache {
         interleaved: bool,
         yarn: Option<&Yarn>,
     ) -> Result<MxArray> {
+        if yarn.is_none()
+            && !positions.is_empty()
+            && let Ok(first) = usize::try_from(positions[0][0])
+            && positions
+                .iter()
+                .enumerate()
+                .all(|(t, &p)| p == [positions[0][0] + t as i64; 3])
+            && let Some(out) = cuda::rope_window_fast(x, first, positions.len(), dims, theta)?
+        {
+            return Ok(out);
+        }
         let key = RotaryKey {
             positions,
             dims,
@@ -759,45 +770,129 @@ fn rotary_tables(
     let half = dims as i64 / 2;
     let count = positions.len();
     if count > 0
-        && let Ok(first) = usize::try_from(positions[0][0])
         && positions
             .iter()
-            .enumerate()
-            .all(|(t, &p)| p == [positions[0][0] + t as i64; 3])
+            .all(|&p| p[0] == p[1] && p[1] == p[2] && p[0] >= 0)
     {
-        let start_chunk = first / ROPE_CHUNK_SIZE;
-        let end_pos = first + count - 1;
-        let end_chunk = end_pos / ROPE_CHUNK_SIZE;
-        if start_chunk == end_chunk {
-            let offset = (first % ROPE_CHUNK_SIZE) as i64;
-            let (cos_chunk, sin_chunk) =
-                cached_1d_cos_sin_chunk(start_chunk, dims, theta, dtype, yarn)?;
-            let cos = cos_chunk
-                .slice_axis(0, offset, offset + count as i64)?
+        let first = positions[0][0] as usize;
+        let is_contiguous = positions
+            .iter()
+            .enumerate()
+            .all(|(t, &p)| p[0] == positions[0][0] + t as i64);
+        if is_contiguous {
+            let start_chunk = first / ROPE_CHUNK_SIZE;
+            let end_pos = first + count - 1;
+            let end_chunk = end_pos / ROPE_CHUNK_SIZE;
+            if start_chunk == end_chunk {
+                let offset = (first % ROPE_CHUNK_SIZE) as i64;
+                let (cos_chunk, sin_chunk) =
+                    cached_1d_cos_sin_chunk(start_chunk, dims, theta, dtype, yarn)?;
+                let cos = cos_chunk
+                    .slice_axis(0, offset, offset + count as i64)?
+                    .reshape(&[1, 1, count as i64, half])?;
+                let sin = sin_chunk
+                    .slice_axis(0, offset, offset + count as i64)?
+                    .reshape(&[1, 1, count as i64, half])?;
+                return Ok((cos, sin));
+            } else if end_chunk == start_chunk + 1 {
+                let offset = (first % ROPE_CHUNK_SIZE) as i64;
+                let first_len = ROPE_CHUNK_SIZE as i64 - offset;
+                let second_len = count as i64 - first_len;
+                let (cos0, sin0) = cached_1d_cos_sin_chunk(start_chunk, dims, theta, dtype, yarn)?;
+                let (cos1, sin1) = cached_1d_cos_sin_chunk(end_chunk, dims, theta, dtype, yarn)?;
+                let cos = MxArray::concatenate(
+                    &cos0.slice_axis(0, offset, ROPE_CHUNK_SIZE as i64)?,
+                    &cos1.slice_axis(0, 0, second_len)?,
+                    0,
+                )?
                 .reshape(&[1, 1, count as i64, half])?;
-            let sin = sin_chunk
-                .slice_axis(0, offset, offset + count as i64)?
+                let sin = MxArray::concatenate(
+                    &sin0.slice_axis(0, offset, ROPE_CHUNK_SIZE as i64)?,
+                    &sin1.slice_axis(0, 0, second_len)?,
+                    0,
+                )?
                 .reshape(&[1, 1, count as i64, half])?;
-            return Ok((cos, sin));
-        } else if end_chunk == start_chunk + 1 {
-            let offset = (first % ROPE_CHUNK_SIZE) as i64;
-            let first_len = ROPE_CHUNK_SIZE as i64 - offset;
-            let second_len = count as i64 - first_len;
-            let (cos0, sin0) = cached_1d_cos_sin_chunk(start_chunk, dims, theta, dtype, yarn)?;
-            let (cos1, sin1) = cached_1d_cos_sin_chunk(end_chunk, dims, theta, dtype, yarn)?;
-            let cos = MxArray::concatenate(
-                &cos0.slice_axis(0, offset, ROPE_CHUNK_SIZE as i64)?,
-                &cos1.slice_axis(0, 0, second_len)?,
-                0,
-            )?
-            .reshape(&[1, 1, count as i64, half])?;
-            let sin = MxArray::concatenate(
-                &sin0.slice_axis(0, offset, ROPE_CHUNK_SIZE as i64)?,
-                &sin1.slice_axis(0, 0, second_len)?,
-                0,
-            )?
-            .reshape(&[1, 1, count as i64, half])?;
-            return Ok((cos, sin));
+                return Ok((cos, sin));
+            }
+        } else {
+            // Non-contiguous 1D positions (e.g. speculative verify trees with
+            // duplicate sibling depths `base + tree.depth[j]` or multi-lane
+            // batches): slice/gather directly on GPU from cached 1D cos/sin
+            // chunks instead of CPU `f64::powf` + H2D `from_float32` (exact
+            // bit-for-bit parity for both standard RoPE and YaRN).
+            let mut min_pos = usize::MAX;
+            let mut max_pos = 0usize;
+            for &p in positions {
+                let pos = p[0] as usize;
+                min_pos = min_pos.min(pos);
+                max_pos = max_pos.max(pos);
+            }
+            let start_chunk = min_pos / ROPE_CHUNK_SIZE;
+            let end_chunk = max_pos / ROPE_CHUNK_SIZE;
+            if start_chunk == end_chunk {
+                let (cos_chunk, sin_chunk) =
+                    cached_1d_cos_sin_chunk(start_chunk, dims, theta, dtype, yarn)?;
+                let min_off = (min_pos % ROPE_CHUNK_SIZE) as i64;
+                let span = (max_pos - min_pos + 1) as i64;
+                let cos_win = cos_chunk.slice_axis(0, min_off, min_off + span)?;
+                let sin_win = sin_chunk.slice_axis(0, min_off, min_off + span)?;
+                let rel_idx: Vec<i32> = positions
+                    .iter()
+                    .map(|&p| (p[0] as usize - min_pos) as i32)
+                    .collect();
+                let idx_arr = MxArray::from_int32(&rel_idx, &[count as i64])?;
+                let cos = cos_win
+                    .take(&idx_arr, 0)?
+                    .reshape(&[1, 1, count as i64, half])?;
+                let sin = sin_win
+                    .take(&idx_arr, 0)?
+                    .reshape(&[1, 1, count as i64, half])?;
+                return Ok((cos, sin));
+            } else if end_chunk == start_chunk + 1 {
+                let (cos0, sin0) = cached_1d_cos_sin_chunk(start_chunk, dims, theta, dtype, yarn)?;
+                let (cos1, sin1) = cached_1d_cos_sin_chunk(end_chunk, dims, theta, dtype, yarn)?;
+                let min_off = (min_pos % ROPE_CHUNK_SIZE) as i64;
+                let max_off = (max_pos % ROPE_CHUNK_SIZE) as i64 + 1;
+                let cos_win = MxArray::concatenate(
+                    &cos0.slice_axis(0, min_off, ROPE_CHUNK_SIZE as i64)?,
+                    &cos1.slice_axis(0, 0, max_off)?,
+                    0,
+                )?;
+                let sin_win = MxArray::concatenate(
+                    &sin0.slice_axis(0, min_off, ROPE_CHUNK_SIZE as i64)?,
+                    &sin1.slice_axis(0, 0, max_off)?,
+                    0,
+                )?;
+                let rel_idx: Vec<i32> = positions
+                    .iter()
+                    .map(|&p| (p[0] as usize - min_pos) as i32)
+                    .collect();
+                let idx_arr = MxArray::from_int32(&rel_idx, &[count as i64])?;
+                let cos = cos_win
+                    .take(&idx_arr, 0)?
+                    .reshape(&[1, 1, count as i64, half])?;
+                let sin = sin_win
+                    .take(&idx_arr, 0)?
+                    .reshape(&[1, 1, count as i64, half])?;
+                return Ok((cos, sin));
+            } else if count <= 16 {
+                let mut cos_rows = Vec::with_capacity(count);
+                let mut sin_rows = Vec::with_capacity(count);
+                for &p in positions {
+                    let pos = p[0] as usize;
+                    let chunk_id = pos / ROPE_CHUNK_SIZE;
+                    let offset = (pos % ROPE_CHUNK_SIZE) as i64;
+                    let (cos_c, sin_c) =
+                        cached_1d_cos_sin_chunk(chunk_id, dims, theta, dtype, yarn)?;
+                    cos_rows.push(cos_c.slice_axis(0, offset, offset + 1)?);
+                    sin_rows.push(sin_c.slice_axis(0, offset, offset + 1)?);
+                }
+                let cos = MxArray::concatenate_many(cos_rows.iter().collect(), Some(0))?
+                    .reshape(&[1, 1, count as i64, half])?;
+                let sin = MxArray::concatenate_many(sin_rows.iter().collect(), Some(0))?
+                    .reshape(&[1, 1, count as i64, half])?;
+                return Ok((cos, sin));
+            }
         }
     }
     let angles: Vec<f32> = positions

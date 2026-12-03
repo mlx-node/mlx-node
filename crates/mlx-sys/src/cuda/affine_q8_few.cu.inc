@@ -357,7 +357,10 @@ __device__ __forceinline__ void aq8_dot8_preunpacked(
   d = fmaf(f2.x, wf[4], fmaf(f2.y, wf[5], d));
   d = fmaf(f3.x, wf[6], fmaf(f3.y, wf[7], d));
   if constexpr (!SYM) {
-    s += ((f0.x + f0.y) + (f1.x + f1.y)) + ((f2.x + f2.y) + (f3.x + f3.y));
+    s += f0.x + f0.y;
+    s += f1.x + f1.y;
+    s += f2.x + f2.y;
+    s += f3.x + f3.y;
   }
 }
 
@@ -838,11 +841,13 @@ __global__ __launch_bounds__(256, 2) void mlx_node_affine_q8_mma(
       x, w, scales, biases, out, M, N, K, split_idx, num_splits);
 }
 
-// Batched 2-matrix 1-warp-per-row streaming kernel for M in 1..=2.
+// Batched 2-matrix 1-warp-per-row streaming kernel for M in 1..=4.
 // Grid: dim3((N + NUM_WARPS - 1) / NUM_WARPS, 2), Block: dim3(32, NUM_WARPS).
 // blockIdx.y == 0 computes x0 @ W0^T -> out0; blockIdx.y == 1 computes x1 @ W1^T -> out1.
 template <int SB_DTYPE, int M_CAP, int NUM_WARPS, bool SYM>
-__global__ __launch_bounds__(NUM_WARPS * 32, 4) void mlx_node_affine_q8_u4_1warp_pair(
+__global__ __launch_bounds__(
+    NUM_WARPS * 32,
+    (NUM_WARPS == 4) ? ((M_CAP >= 4) ? 6 : 8) : ((M_CAP >= 4) ? 3 : 4)) void mlx_node_affine_q8_u4_1warp_pair(
     const nv_bfloat16* __restrict__ x0,
     const unsigned int* __restrict__ w0,
     const void* __restrict__ scales0,
