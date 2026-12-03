@@ -42,7 +42,8 @@ Pages are in the sidebar of the Control Panel window. The menu bar icon (the tra
 - Settings > Appearance -> theme, model colors, fonts.
 - Settings > Coding > GitHub CLI -> shows the gh sign-in; Recheck after signing in.
 - Settings > Coding > Work -> Claude Code in Work: load or skip the user's Claude Code plugins, hooks, skills and MCP servers. It applies from the next Work answer.
-- Settings > Data -> the Models, Traces and Runtime folders, and the Debug report row (Show, Copy debug report).
+- Settings > Data -> the Models, Traces and Runtime folders.
+- `/export-for-debug` in a conversation, or Export for debug… in a session's ⋯ menu on the Sessions page -> a zip of that conversation for a bug report, saved in Downloads.
 - Settings, the Updates row under the header -> update state and the action that fits.
 - Work, New Work screen or the mode chip -> permission mode Ask, Auto or Bypass. A new conversation starts in Ask.
 - Work, a command card -> Never allow: deny commands that start with some words in this folder. Remove the rule from the permission menu.
@@ -72,13 +73,13 @@ You cannot see the update state and must not guess the newest version. Send the 
 
 In Chat:
 1. Ask what happened, the steps, what the user expected and what they saw.
-2. Ask the user to open Settings > Data, press Show in the Debug report row to read the text, then press Copy debug report and paste it into the issue or here. The Engine page shows engine errors. Inspect, in the bar above the conversation, opens the conversation on the Sessions page.
+2. Tell the user, in these words: "Type /export-for-debug in the conversation that failed (or use Export for debug… in the ⋯ menu of the session on the Sessions page). I can help you check it for private data." You cannot open it yourself. The sheet saves a zip in Downloads; the user reads it and attaches it to the issue. The Engine page shows engine errors.
 3. Write a short title and the issue body for the user to copy. Never put keys, tokens or private text in it.
 4. Give the link https://github.com/mlx-node/mlx-node/issues/new to open the issue.
 
 In Work:
 1. Ask the same questions as in Chat. Write the body as `references/report-issue.md` says.
-2. Ask the user to press Settings > Data > Copy debug report and paste it here. Only if that fails, follow `references/debug-report.md`.
+2. Tell the user, in these words: "Type /export-for-debug in the conversation that failed (or use Export for debug… in the ⋯ menu of the session on the Sessions page). I can help you check it for private data." You cannot open it yourself. Only if that fails, follow `references/debug-report.md`.
 3. Show the whole title and body and ask: file it now? Wait for a yes in chat.
 4. After the yes, run `gh issue create --repo mlx-node/mlx-node --title "<title>" --body-file <file> --web`, with no other flags. The user submits it in the browser. Without gh, or if the command fails, give the link above.
 

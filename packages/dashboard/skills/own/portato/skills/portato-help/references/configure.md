@@ -23,7 +23,7 @@ Pages are in the sidebar of the Control Panel: Overview, Chat, System One, Sessi
 | GitHub sign-in for link titles                | Settings > Coding > GitHub CLI. Sign in with gh in a terminal, then Recheck  | gh's own store. Portato saves nothing                          |
 | Claude Code in Work (from the next answer)    | Settings > Coding > Work                                                     | `~/.mlx-node/chat/work-settings.json`                          |
 | See the folders the app uses                  | Settings > Data (Models, Traces, Runtime), read only                         |                                                                |
-| Copy a debug report                           | Settings > Data, Debug report row: Show, then Copy debug report              |                                                                |
+| Export a conversation for a bug report        | `/export-for-debug` in it, or Export for debug… in its ⋯ menu on Sessions    |                                                                |
 | App updates                                   | Settings, the Updates row under the header. See `updates.md`                 |                                                                |
 | Permission mode (Ask, Auto, Bypass)           | Work: New Work screen, or the mode chip in a conversation                    | Not kept: a new conversation starts in Ask, and the mode goes back to Ask when the Control Panel restarts |
 | Never allow some commands in a folder         | Work: a command card, Never allow. Remove a rule from the permission menu    | `~/.mlx-node/chat/never-allow.json`                            |
