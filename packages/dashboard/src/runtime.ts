@@ -62,6 +62,7 @@ import {
 } from './paths.js';
 import type { ChatScope } from './rpc/protocol.js';
 import { SystemOneService, type SystemOneJobSnapshot } from './systemone.js';
+import { WhatsNewStore } from './whats-new.js';
 import { startDbWorker, type DbWorkerLifecycle, type WorkerQueue } from './worker/client.js';
 import { startInProcessDbWorker } from './worker/in-process.js';
 
@@ -173,6 +174,12 @@ export interface DashboardRuntimeOptions {
   github?: Partial<GithubDeps>;
   /** The desktop app's engine Start / Stop. Without it `POST /api/engine/*` answers 503 and the Engine page shows no button. */
   engineControl?: (action: EngineAction) => void;
+  /**
+   * What's new after an update. `path`: the last seen version, default `desktop/whats-new.json` beside the database
+   * (none for an in-memory one). `version`: the running app version, default this package's. `earlierData`: whether app
+   * data was there before this start, default whether the database file existed.
+   */
+  whatsNew?: { path?: string; version?: string; earlierData?: boolean };
 }
 
 /** One API call, addressed the way `fetch` would address it. */
@@ -330,6 +337,15 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
   const chatOpts = opts.chat ?? {};
   const paths = chatPaths(resolve(chatOpts.root ?? defaultChatRoot()));
 
+  // Read before the worker creates the database: an existing one is the proof of an earlier start of the app.
+  const dbExisted = dbPath !== ':memory:' && existsSync(dbPath);
+  const whatsNew = new WhatsNewStore({
+    path: opts.whatsNew?.path ?? (dbPath === ':memory:' ? null : join(dirname(dbPath), 'desktop', 'whats-new.json')),
+    current: opts.whatsNew?.version ?? dashboardVersion(),
+    earlierData: opts.whatsNew?.earlierData ?? dbExisted,
+  });
+  void whatsNew.start();
+
   // Kept on this thread: one `mkdir` at construction is not the blocking problem,
   // and an unwritable location stays a synchronous, actionable throw from the
   // factory instead of an asynchronous worker death.
@@ -462,6 +478,7 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
     github,
     hostGpu,
     engineControl: opts.engineControl,
+    whatsNew,
   };
 
   // The boot ingest runs inside the worker; only the periodic rescan is driven

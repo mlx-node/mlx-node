@@ -16,6 +16,10 @@
  * `MLX_DEV_LOAD_KERNELS=<done>/<steps>`: the heartbeat reports a load as "Preparing GPU kernels", done of steps.
  * `MLX_DEV_DISK_CACHE=native|off|older`: the disk cache the heartbeat reports (default: on, whole prompt).
  * `MLX_DEV_APP_END=no-ping|crash|signal|user`: an earlier Control Panel end over every Work conversation of the fixture.
+ * `MLX_DEV_WHATS_NEW=<X.Y.Z>|none|fresh`: What's new after an update. A version is the last one seen (the window shows
+ * every newer one); `none` is an upgrade from before the window existed (it shows the running version's notes); `fresh`
+ * a first start (nothing). Unset: the fixture home's file as it is, and no file reads as a first start.
+ * `MLX_DEV_APP_VERSION=<X.Y.Z>`: the running app version (default this package's).
  * Compact now (the thread bar `⋯`) runs 6 s in the fake agent, then ends 41,000 to 9,000 tokens; Stop it within that.
  * Rewind to here: a sent message's `⋯` (or /rewind, /undo, "Rewind to the last message…" in the palette) shows what goes,
  * then rewinds in 3 s in the fake agent: the thread ends before the message and its text is back in the box. In Work
@@ -199,6 +203,23 @@ function diskCacheValue(value: string | undefined): LiveProcess['diskCache'] {
   return value === 'native' || value === 'off' || value === 'older' ? value : 'whole-prompt';
 }
 
+/** `MLX_DEV_WHATS_NEW` and `MLX_DEV_APP_VERSION`: the runtime's What's new options; writes or removes the seen file. */
+function harnessWhatsNew(
+  value: string | undefined,
+  version: string | undefined,
+  path: string,
+): { path: string; version?: string; earlierData: boolean } {
+  const base = { path, ...(version === undefined || version === '' ? {} : { version }) };
+  if (value === undefined || value === '') return { ...base, earlierData: false };
+  rmSync(path, { force: true });
+  if (value === 'fresh') return { ...base, earlierData: false };
+  if (value !== 'none') {
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, `${JSON.stringify({ version: 1, seen: value })}\n`, { mode: 0o600 });
+  }
+  return { ...base, earlierData: true };
+}
+
 /** The Work folder's never-allow rules on the first start; later starts keep the rules the user changed. */
 function seedNeverRules(chatRoot: string, folder: string): void {
   const file = chatPaths(chatRoot).neverAllow;
@@ -279,6 +300,11 @@ async function main(): Promise<void> {
     codingAgents: { home, env: {} },
     prepareDelegation: async () => FIXTURE_COMMAND,
     chat,
+    whatsNew: harnessWhatsNew(
+      process.env.MLX_DEV_WHATS_NEW,
+      process.env.MLX_DEV_APP_VERSION,
+      join(home, 'desktop', 'whats-new.json'),
+    ),
     // The harness never reaches the real Trash: a cleanup's old entry moves into a folder beside the fixture models.
     moveToTrash: async (path) => {
       const into = join(devTrash, randomUUID());

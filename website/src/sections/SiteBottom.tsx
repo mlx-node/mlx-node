@@ -15,6 +15,7 @@ const COLUMNS: SiteFooterColumn[] = [
       { label: 'The app', href: '/portato' },
       { label: 'Download', href: DOWNLOAD },
       { label: 'Guide', href: '/docs/portato' },
+      { label: 'Changelog', href: '/changelog' },
     ],
   },
   { title: 'Run models', links: pkg('run') },
@@ -51,6 +52,7 @@ const LEGAL = [
 /** GitHub is the social link beside these, so it is not repeated here or in the Project column. */
 const MINIMAL_LINKS = [
   { label: 'Portato', href: '/portato' },
+  { label: 'Changelog', href: '/changelog' },
   { label: 'Quickstart', href: '/docs' },
   { label: 'npm', href: NPM_ORG },
   { label: 'Releases', href: RELEASES },

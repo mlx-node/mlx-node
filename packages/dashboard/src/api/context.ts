@@ -26,6 +26,7 @@ import type { DownloadManager } from '../download.js';
 import type { GithubService } from '../github/service.js';
 import type { LiveWatcher } from '../live.js';
 import type { SystemOneService } from '../systemone.js';
+import type { WhatsNewStore } from '../whats-new.js';
 import { ApiError } from './errors.js';
 
 export interface IngestPassResult {
@@ -97,6 +98,8 @@ export interface MainApiContext extends ApiPaths {
   hostGpu?: () => Promise<CatalogGpuInfo | undefined>;
   /** Starts or stops the desktop app's engine. Absent outside the desktop app: the engine routes then answer 503. */
   engineControl?: (action: EngineAction) => void;
+  /** What's new after an update: the last app version whose notes the user saw. */
+  whatsNew?: WhatsNewStore;
 }
 
 /**

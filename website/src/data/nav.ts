@@ -61,6 +61,12 @@ export const navItems: (NavMenu | NavPage)[] = [
             href: '/docs/portato',
             icon: 'guide',
           },
+          {
+            label: 'Changelog',
+            description: 'What changed in each release',
+            href: '/changelog',
+            icon: 'changelog',
+          },
         ],
       },
     ],

@@ -250,3 +250,9 @@
     max-width: none;
   }
 }
+
+/* The app version beside the page title, with the What's new button at the end of the row. */
+.version {
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+}

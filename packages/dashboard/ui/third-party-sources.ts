@@ -95,6 +95,18 @@ export function licenseSources(): LicenseSources {
       },
       {
         group: 'adapted',
+        name: 'Arc Pro feature launch',
+        license: 'Arc Pro license',
+        licenseReviewed: true,
+        homepage: 'https://uiarc.dev',
+        terms: 'https://uiarc.dev/license',
+        note:
+          "The tour in the What's new window is adapted from the Arc Pro block ai-feature-launch. It is Arc Pro source, " +
+          "not covered by Portato's MIT license, and may not be redistributed apart from this project.",
+        files: [],
+      },
+      {
+        group: 'adapted',
         name: 'thinking-orbs',
         version: '0.3.2',
         license: 'MIT',
