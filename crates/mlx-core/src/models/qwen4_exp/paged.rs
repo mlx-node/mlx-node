@@ -2804,7 +2804,7 @@ impl HybridSchedulerBackend for Inner {
         self.draft.is_some()
     }
     fn scheduled_sampled_rows(&self) -> bool {
-        self.draft.is_some() && unsafe { mlx_sys::mlx_dflash2_sampled_rows_supported() }
+        self.draft.is_some()
     }
     fn measured_prefill_cut(&self) -> Option<MeasuredConfig> {
         Some(MeasuredConfig {
