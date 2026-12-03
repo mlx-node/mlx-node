@@ -236,7 +236,25 @@
   color: var(--foreground);
 }
 
+.reportActions {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.reportPanel {
+  min-width: 0;
+  padding: 0 var(--space-5) var(--space-4);
+}
+
 @container page (max-width: 559px) {
+  .reportRow {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
   .row {
     grid-template-columns: minmax(0, 1fr);
   }

@@ -86,6 +86,18 @@ export const SETTINGS = {
     runtime: 'Runtime',
     unavailable: 'The folders are not available right now.',
   },
+  debugReport: {
+    title: 'Debug report',
+    note: 'A summary of your setup and recent errors, without your conversations or keys. Paste it in an issue.',
+    copy: 'Copy debug report',
+    show: 'Show',
+    hide: 'Hide',
+    label: 'Debug report',
+    copied: 'Debug report copied',
+    copiedNote: 'Paste it in an issue.',
+    copyFailed: 'Could not copy the debug report',
+    failed: 'Could not make the debug report. Try again.',
+  },
   goToCoding: {
     label: 'Coding settings',
     description: 'GitHub CLI sign-in and Claude Code in Work',

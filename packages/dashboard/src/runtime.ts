@@ -49,6 +49,7 @@ import type { AppEnd, ChatHostEvent, ConversationEvent } from './chat/types.js';
 import type { GitDeps } from './chat/work-git.js';
 import { CodingAgentsService } from './coding-agents.js';
 import type { CodingAgentsOptions } from './coding-agents.js';
+import { buildDebugReport, hostSystem, type DebugSystem } from './debug-report.js';
 import { DownloadManager, type DownloadEvent } from './download.js';
 import { GithubService, type GithubDeps } from './github/service.js';
 import { createLiveWatcher, type LiveEvent } from './live.js';
@@ -183,6 +184,8 @@ export interface DashboardRuntimeOptions {
    * data was there before this start, default whether the database file existed.
    */
   whatsNew?: { path?: string; version?: string; earlierData?: boolean };
+  /** Tests: this computer as the debug report sees it. Default: the real one, with the Work home. */
+  debugSystem?: Partial<DebugSystem>;
 }
 
 /** One API call, addressed the way `fetch` would address it. */
@@ -347,9 +350,10 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
 
   // Read before the worker creates the database: an existing one is the proof of an earlier start of the app.
   const dbExisted = dbPath !== ':memory:' && existsSync(dbPath);
+  const appVersion = opts.whatsNew?.version ?? dashboardVersion();
   const whatsNew = new WhatsNewStore({
     path: opts.whatsNew?.path ?? (dbPath === ':memory:' ? null : join(dirname(dbPath), 'desktop', 'whats-new.json')),
-    current: opts.whatsNew?.version ?? dashboardVersion(),
+    current: appVersion,
     earlierData: opts.whatsNew?.earlierData ?? dbExisted,
   });
   void whatsNew.start();
@@ -490,6 +494,23 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
     whatsNew,
     appUpdate,
     appUpdateControl: opts.appUpdateControl,
+    debugReport: (model) =>
+      buildDebugReport(
+        {
+          version: appVersion,
+          system: { ...hostSystem(workHome), ...opts.debugSystem },
+          modelsDir,
+          tracesDir,
+          workAgentHome: agentHome,
+          chatAgentHome: paths.chatAgent,
+          live: () => live.readNow(),
+          chatState: () => chat.state(),
+          readEndpoint,
+          needles: () => chat.redactionNeedles(),
+          github: async () => (await github.auth()).kind,
+        },
+        model,
+      ),
   };
 
   // The boot ingest runs inside the worker; only the periodic rescan is driven

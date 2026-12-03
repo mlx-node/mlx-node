@@ -63,6 +63,7 @@ import {
 } from './handlers/chat.js';
 import { handleCodingAgents, handleCodingAgentAction } from './handlers/coding-agents.js';
 import { handleContextCalls } from './handlers/context-calls.js';
+import { handleDebugReport } from './handlers/debug-report.js';
 import {
   handleDownloadAdoptPlan,
   handleDownloadLocatePlan,
@@ -296,4 +297,6 @@ export const ROUTES: Route[] = [
   // The app's own update: MAIN's last state in memory, and a message to MAIN.
   mainRoute('GET', '/api/app/update', handleAppUpdate),
   mainRoute('POST', '/api/app/update', handleAppUpdateAction),
+  // Reads small files and the tails of logs with async fs, and asks the Chat service; no database.
+  mainRoute('GET', '/api/app/debug-report', handleDebugReport),
 ];
