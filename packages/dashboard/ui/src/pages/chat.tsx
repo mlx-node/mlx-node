@@ -79,6 +79,7 @@ import {
   noticeKey,
   type TurnAction,
 } from '../components/chat-thread';
+import { ExportSheet } from '../components/export-sheet';
 import { ForkOrigin } from '../components/history-mark';
 import { planModeStatus } from '../components/plan-mode-line';
 import { UnloadButton } from '../components/unload-button';
@@ -910,21 +911,25 @@ export default function Chat(): ReactElement {
         ? isNew || conversationId === null
           ? CHAT.history.contextCold
           : null
-        : slash.op === 'rewind'
-          ? isNew || conversationId === null || rewindLast === null
-            ? CHAT.history.rewindEmpty
-            : (rewindReason ?? rewindAt(rewindLast))
-          : slash.op === 'fork'
-            ? isNew || conversationId === null
-              ? CHAT.history.forkEmpty
-              : forkReason
-            : slash.op === 'recap'
+        : slash.op === 'export-for-debug'
+          ? isNew || conversationId === null
+            ? CHAT.history.exportEmpty
+            : null
+          : slash.op === 'rewind'
+            ? isNew || conversationId === null || rewindLast === null
+              ? CHAT.history.rewindEmpty
+              : (rewindReason ?? rewindAt(rewindLast))
+            : slash.op === 'fork'
               ? isNew || conversationId === null
-                ? CHAT.history.recapEmpty
-                : recapReason
-              : isNew || conversationId === null
-                ? CHAT.history.compactEmpty
-                : compactReason;
+                ? CHAT.history.forkEmpty
+                : forkReason
+              : slash.op === 'recap'
+                ? isNew || conversationId === null
+                  ? CHAT.history.recapEmpty
+                  : recapReason
+                : isNew || conversationId === null
+                  ? CHAT.history.compactEmpty
+                  : compactReason;
   let blocked = blocker?.reason;
   if (blocked === undefined && isNew && mode === 'work') blocked = placeBlock(newPick);
   if (blocked === undefined && isNew && mode === 'work' && newFolder !== null && folderTooLong(newFolder))
@@ -1139,6 +1144,8 @@ export default function Chat(): ReactElement {
   const stick = useStickToBottom(root, threadKey);
   const threadJump = useRef<((at: number) => void) | null>(null);
 
+  const [exportOpen, setExportOpen] = useState(false);
+
   /** A typed app command runs its op as the menu row does; `/context` also while an answer runs. */
   const runAppCommand = (text: string, op: AppCommandName): void => {
     const takeCommand = (): void => {
@@ -1154,6 +1161,11 @@ export default function Chat(): ReactElement {
     if (op === 'context') {
       takeCommand();
       historyActions.showContext(conversationId);
+      return;
+    }
+    if (op === 'export-for-debug') {
+      takeCommand();
+      setExportOpen(true);
       return;
     }
     if (op === 'rewind') {
@@ -3798,6 +3810,15 @@ export default function Chat(): ReactElement {
         returnFocus={returnFocus}
       />
       {rewind.dialog}
+      {conversationId !== null && !isNew ? (
+        <ExportSheet
+          key={`export:${conversationId}`}
+          sessionId={conversationId}
+          open={exportOpen}
+          onOpenChange={setExportOpen}
+          busy={busy}
+        />
+      ) : null}
       {subjectId !== null ? (
         <PermissionModeDialog
           key={subjectId}

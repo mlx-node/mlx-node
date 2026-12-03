@@ -497,6 +497,8 @@ describe('the real sources', () => {
       ['Arc Pro activity terrain', 'Arc Pro license'],
       ['Arc Pro feature launch', 'Arc Pro license'],
       ['Arc Pro trial banner', 'Arc Pro license'],
+      ['Arc Pro multi-step form', 'Arc Pro license'],
+      ['Arc Pro PII redaction', 'Arc Pro license'],
       ['Liberation Sans', 'GPL-2.0-only WITH Font-exception-2.0'],
       ['toml grammar', 'TextMate bundle license'],
     ]);

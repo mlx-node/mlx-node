@@ -2997,6 +2997,7 @@ describe('Work: the / command list (#6)', () => {
     expect(listNames()).toEqual([
       '/compact',
       '/context',
+      '/export-for-debug',
       '/fork',
       '/plan',
       '/recap',
@@ -3032,6 +3033,7 @@ describe('Work: the / command list (#6)', () => {
     expect(listNames()).toEqual([
       '/compact',
       '/context',
+      '/export-for-debug',
       '/fork',
       '/plan',
       '/recap',

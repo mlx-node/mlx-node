@@ -119,6 +119,30 @@ export function licenseSources(): LicenseSources {
       },
       {
         group: 'adapted',
+        name: 'Arc Pro multi-step form',
+        license: 'Arc Pro license',
+        licenseReviewed: true,
+        homepage: 'https://uiarc.dev',
+        terms: 'https://uiarc.dev/license',
+        note:
+          'The steps of the Export for debug sheet are adapted from the Arc Pro component multi-step-form. It is Arc Pro source, ' +
+          "not covered by Portato's MIT license, and may not be redistributed apart from this project.",
+        files: [],
+      },
+      {
+        group: 'adapted',
+        name: 'Arc Pro PII redaction',
+        license: 'Arc Pro license',
+        licenseReviewed: true,
+        homepage: 'https://uiarc.dev',
+        terms: 'https://uiarc.dev/license',
+        note:
+          'The review list of the Export for debug sheet is adapted from the Arc Pro component pii-redaction. It is Arc Pro source, ' +
+          "not covered by Portato's MIT license, and may not be redistributed apart from this project.",
+        files: [],
+      },
+      {
+        group: 'adapted',
         name: 'thinking-orbs',
         version: '0.3.2',
         license: 'MIT',
