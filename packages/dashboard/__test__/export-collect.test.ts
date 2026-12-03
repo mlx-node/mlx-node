@@ -1,4 +1,4 @@
-import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -6,6 +6,9 @@ import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vite-plus/test';
 
 import { AgentSessionsReader } from '../src/agent-sessions/reader.js';
+import { modelSwitchNote } from '../src/chat/agent/about.js';
+import { promptParams } from '../src/chat/agent/profiles.js';
+import { MODEL_NOTE_MARKER } from '../src/chat/attachment-rule.js';
 import { openDashboardDb, type DashboardDb } from '../src/db/open.js';
 import { collectSession, SnapshotTooLargeError, type SessionPick } from '../src/export/collect.js';
 
@@ -51,5 +54,32 @@ describe('collectSession snapshot budget', () => {
     db.close();
     expect(() => collectSession(pick(), db, LOG_BYTES)).toThrow(SnapshotTooLargeError);
     db = openDashboardDb(join(dir, 'dashboard.db'));
+  });
+});
+
+describe('collectSession transcript', () => {
+  // Mutation: the reducer reads the model note as a file → "_1 attachments._" and the note's lines → red.
+  it("the app's model note shows in transcript.md as nothing at all", () => {
+    const note = modelSwitchNote({ modelId: 'qwen3.5-9b', model: null, contextTokens: null, home: '/Users/dev' });
+    const blocks = promptParams(P, 'Model note probe.', [], undefined, note).prompt as object[];
+    const lines = blocks.map((content, n) =>
+      JSON.stringify({
+        timestamp: 1791645000,
+        method: 'session/update',
+        params: {
+          sessionId: P,
+          update: { sessionUpdate: 'user_message_chunk', content, _meta: { modelId: 'qwen3.5-9b', promptIndex: 90 } },
+          _meta: { eventId: `${P}-${String(500 + n)}`, agentTimestampMs: 1791645000000 + n },
+        },
+      }),
+    );
+    appendFileSync(join(dir, 'home', 'sessions', PROJ, P, 'updates.jsonl'), `${lines.join('\n')}\n`);
+    const transcript = collectSession(pick(), db).files.find((file) => file.path === 'conversation/transcript.md');
+    const text = transcript!.raw;
+    const tail = text.slice(text.lastIndexOf('## Message'));
+    expect(tail).toContain('Model note probe.');
+    expect(tail).not.toContain('attachments');
+    expect(text).not.toContain(MODEL_NOTE_MARKER);
+    expect(text).not.toContain('You are now qwen3.5-9b');
   });
 });

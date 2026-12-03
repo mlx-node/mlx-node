@@ -90,6 +90,8 @@ function agentRequest(method, params) {
 }
 
 const sessions = new Map();
+// The models a load found gone from the catalog: as the real agent, a later `session/set_model` to one fails.
+const goneModels = new Set();
 let seq = 0;
 
 function persistDir(session) {
@@ -836,6 +838,17 @@ function guardHook(dirs) {
 }
 
 /** A loaded session's prompt index, as the agent restores it: one past the last stored prompt, rewinds applied. */
+// As the real agent (`session_setup.rs` load): a load restores the stored summary's model, never `_meta.modelId`.
+function storedModel(id, cwd) {
+  if (!scenario.persist || grokHome === '') return null;
+  try {
+    const model = JSON.parse(readFileSync(join(persistDir({ id, cwd }), 'summary.json'), 'utf8')).current_model_id;
+    return models.some((m) => m.modelId === model) ? model : null;
+  } catch {
+    return null;
+  }
+}
+
 function storedPromptIndex(id, cwd) {
   if (!scenario.persist || grokHome === '') return 0;
   let text;
@@ -933,7 +946,7 @@ function newSession(id, params, loaded) {
   const session = existing ?? {
     id,
     cwd,
-    model: requestedModel(params),
+    model: (loaded ? storedModel(id, cwd) : null) ?? requestedModel(params),
     title: null,
     titled: loaded,
     createdAt: new Date().toISOString(),
@@ -1036,6 +1049,7 @@ async function handle(message) {
       // none every later prompt is blocked with the agent's words.
       const gone = sess.modelGoneOnLoad;
       if (gone !== undefined) {
+        goneModels.add(session.model);
         modelAutoSwitched(session, session.model, gone.next ?? '', gone.reason);
         if (gone.next) session.model = gone.next;
         else
@@ -1081,9 +1095,15 @@ async function handle(message) {
     }
     case 'session/set_model': {
       const session = sessions.get(params?.sessionId);
-      if (session === undefined || !models.some((m) => m.modelId === params.modelId)) {
+      if (
+        session === undefined ||
+        !models.some((m) => m.modelId === params.modelId) ||
+        goneModels.has(params.modelId)
+      ) {
         return replyError(id, -32602, 'Invalid params', { message: 'unknown model id' });
       }
+      // `setModelLateMs`: the switch answers this late, as a family switch that compacts first (`model_switch.rs`).
+      if (typeof sess.setModelLateMs === 'number') await sleep(sess.setModelLateMs);
       session.model = params.modelId;
       // `SwitchEffort::Preserve`: the level stays when the new model lists it, else the model's default.
       const kept = effortOptions(models.find((m) => m.modelId === session.model));
@@ -2992,9 +3012,11 @@ async function runPrompt(id, params) {
     },
     _meta: { eventId: `${session.id}-${++seq}`, agentTimestampMs: Date.now() },
   });
-  // The note of a PDF for the PDF tool, its own stored chunk, as the agent stores each block of a prompt.
+  // The note of a PDF for the PDF tool and the app's model note, each its own stored chunk, as the agent stores each
+  // block of a prompt.
   for (const block of Array.isArray(params.prompt) ? params.prompt : []) {
-    if (promptPdf([block]) === null) continue;
+    const modelNote = block?.type === 'resource' && block.resource?.text?.startsWith('Portato model note 1\n') === true;
+    if (promptPdf([block]) === null && !modelNote) continue;
     persistLine(session, 'session/update', {
       sessionId: session.id,
       update: {

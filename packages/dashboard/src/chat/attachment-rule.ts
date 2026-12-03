@@ -64,6 +64,8 @@ export function conversationImagesMax(family: string | null | undefined): number
 export const PDF_NOTE_MARKER = 'Portato PDF note 1';
 /** The first line of the note a folder carries in the prompt; a text file that starts with it is refused. */
 export const FOLDER_NOTE_MARKER = 'Portato folder note 1';
+/** The first line of the note a prompt carries after a model switch; a text file that starts with it is refused. */
+export const MODEL_NOTE_MARKER = 'Portato model note 1';
 /** Characters of an attached folder's path at most. */
 export const FOLDER_PATH_MAX_CHARS = 4_096;
 /** Pages the PDF tool gives one reader agent. */
@@ -691,6 +693,12 @@ export function folderNote(path: string): string {
 export function isFolderNoteText(text: string): boolean {
   const end = text.indexOf('\n');
   return lineAt([end === -1 ? text : text.slice(0, end)], 0) === FOLDER_NOTE_MARKER;
+}
+
+/** Whether the first line of `text` is a model note's first line. */
+export function isModelNoteText(text: string): boolean {
+  const end = text.indexOf('\n');
+  return lineAt([end === -1 ? text : text.slice(0, end)], 0) === MODEL_NOTE_MARKER;
 }
 
 /** A folder note's name and path, read from its first three lines only; null when it is not one the app writes. */

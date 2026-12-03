@@ -672,6 +672,7 @@ export class ChatService {
         webServer: options.webServer ?? { command: process.execPath, script: webServerScript() },
         extraCaCerts: options.extraCaCerts,
         username: options.username,
+        sessionDir: (id) => this.sessionDir('chat', id),
         listener: this.listenerFor('chat'),
       }),
       work: new AgentHost({

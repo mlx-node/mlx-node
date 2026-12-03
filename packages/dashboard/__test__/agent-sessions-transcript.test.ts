@@ -8,6 +8,7 @@ import {
   MAX_FIELD_CHARS,
   MAX_REPORT_CHARS,
   parseUpdates,
+  promptModels,
   splitCompleteLines,
   stripAnsi,
   TranscriptReducer,
@@ -15,6 +16,7 @@ import {
   wakeCause,
 } from '../src/agent-sessions/transcript.js';
 import type { TranscriptEntry } from '../src/agent-sessions/types.js';
+import { modelSwitchNote } from '../src/chat/agent/about.js';
 import { promptParams } from '../src/chat/agent/profiles.js';
 import { pdfNote, sentViews, type AttachmentInput } from '../src/chat/attachment-rule.js';
 import { endCount } from '../src/chat/context-sources.js';
@@ -2061,5 +2063,70 @@ describe('a goal (`goal_updated`)', () => {
     const shown = (redactEntry(entry!, [key]) as Goal).pauseMessage!;
     expect(shown.endsWith('…')).toBe(true);
     expect(shown).not.toContain('sk-li');
+  });
+});
+
+describe('the model note in the transcript', () => {
+  const NOTE = modelSwitchNote({ modelId: 'qwen3.5-9b', model: null, contextTokens: null, home: '/Users/dev' });
+  const chunk = (content: object, meta: object, n: number) =>
+    acp({ sessionUpdate: 'user_message_chunk', content, _meta: meta }, n);
+  /** One typed prompt as the agent stores it: its text, then the model note when `noted`. */
+  const prompt = (text: string, modelId: string, promptIndex: number, noted = false, n = promptIndex * 10 + 1) => {
+    const lines = [chunk({ type: 'text', text }, { modelId, promptIndex }, n)];
+    if (noted) {
+      const sent = (promptParams('sid', text, [], undefined, NOTE).prompt as object[]).at(-1)!;
+      lines.push(chunk(sent, { modelId, promptIndex }, n + 1));
+    }
+    lines.push(agent('ok'));
+    return lines;
+  };
+  const text = (lines: string[]) => `${lines.join('\n')}\n`;
+  const compacted = xai({ sessionUpdate: 'auto_compact_completed', tokens_before: 41_000, tokens_after: 9_000 }, 99);
+
+  // Mutation: read the note as a file → a chip named model-switch → red.
+  it('a stored model note adds no chip and no text, from disk and from a live line', () => {
+    const lines = [...prompt('one', 'a', 0), ...prompt('two', 'b', 1, true)];
+    const users = parseUpdates(text(lines)).transcript.filter((e) => e.kind === 'user');
+    expect(users).toEqual([
+      { kind: 'user', ts: expect.any(Number), text: 'one', promptIndex: 0 },
+      { kind: 'user', ts: expect.any(Number), text: 'two', promptIndex: 1 },
+    ]);
+    const reducer = new TranscriptReducer();
+    reducer.userPrompt('two', [], 5);
+    const ops = reducer.apply({
+      xai: false,
+      update: { sessionUpdate: 'user_message_chunk', content: { type: 'resource', resource: { text: NOTE } } },
+      meta: undefined,
+    });
+    expect(ops).toEqual([]);
+    expect(reducer.snapshot().entries).toEqual([{ kind: 'user', ts: 5, text: 'two', promptIndex: null }]);
+  });
+
+  it('the models: the first and last typed prompt, wakes and Send now aside', () => {
+    expect(promptModels('')).toEqual({ start: null, heard: null });
+    const wake = chunk({ type: 'text', text: 'woke' }, { modelId: 'w', promptIndex: 2, hideFromScrollback: true }, 50);
+    const steer = chunk({ type: 'text', text: 'also' }, { modelId: 's', promptIndex: 3, interjection: true }, 60);
+    const lines = [...prompt('one', 'a', 0), ...prompt('two', 'b', 1, true), wake, steer];
+    expect(promptModels(text(lines))).toEqual({ start: 'a', heard: 'b' });
+  });
+
+  // Mutation: keep `start` when the first prompt carried a note → red.
+  it('a note on the first prompt leaves the start model not known', () => {
+    expect(promptModels(text(prompt('one', 'b', 0, true)))).toEqual({ start: null, heard: 'b' });
+  });
+
+  // Mutation: ignore a finished compaction → heard stays b → red.
+  it('a finished compaction after the last prompt: heard is the start model again', () => {
+    const lines = [...prompt('one', 'a', 0), ...prompt('two', 'b', 1, true)];
+    expect(promptModels(text([...lines, compacted]))).toEqual({ start: 'a', heard: 'a' });
+    expect(promptModels(text([...lines, compacted, ...prompt('three', 'b', 2)]))).toEqual({ start: 'a', heard: 'b' });
+    const failed = xai({ sessionUpdate: 'auto_compact_failed', error: 'no' }, 98);
+    expect(promptModels(text([...lines, failed]))).toEqual({ start: 'a', heard: 'b' });
+  });
+
+  // Mutation: read the lines before the rewinds are applied → heard b → red.
+  it('a rewind takes the prompts it removed out of the count', () => {
+    const lines = [...prompt('one', 'a', 0), ...prompt('two', 'b', 1, true), rewind(1)];
+    expect(promptModels(text(lines))).toEqual({ start: 'a', heard: 'a' });
   });
 });

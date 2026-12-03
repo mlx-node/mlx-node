@@ -5,7 +5,10 @@
 
 import { arch, cpus, release, totalmem } from 'node:os';
 
+import { MODEL_NOTE_MARKER } from '../attachment-rule.js';
+
 export const ABOUT_HEADING = '## About this session';
+export const MODEL_SWITCH_HEADING = '## Model switched';
 
 export interface MachineFacts {
   platform: NodeJS.Platform;
@@ -110,6 +113,20 @@ export function aboutSession(input: AboutInput): string {
   if (memory !== null) machine.push(memory);
   lines.push(`- Computer: ${machine.filter((part) => part !== '').join(', ')}.`);
   lines.push(`- Model at the start of this conversation: ${oneLine(input.modelId)}. The user can switch models later.`);
+  lines.push(...modelLines(input));
+  return `${ABOUT_HEADING}\n\n${lines.join('\n')}`;
+}
+
+export interface ModelNoteInput {
+  modelId: string;
+  model: ModelFacts | null;
+  contextTokens: number | null;
+  home: string;
+}
+
+/** The served model's format, weights and context window, one line each; a fact the app does not have is left out. */
+function modelLines(input: ModelNoteInput): string[] {
+  const lines: string[] = [];
   if (input.model !== null) {
     const variant = oneLine(input.model.variant);
     const format = input.model.format === 'gguf' ? 'GGUF' : 'MLX';
@@ -120,5 +137,15 @@ export function aboutSession(input: AboutInput): string {
   if (input.contextTokens !== null && Number.isSafeInteger(input.contextTokens) && input.contextTokens > 0) {
     lines.push(`- Context window: ${input.contextTokens} tokens.`);
   }
-  return `${ABOUT_HEADING}\n\n${lines.join('\n')}`;
+  return lines;
+}
+
+/** The note a prompt carries when the model answering is not the one the model was last told of. */
+export function modelSwitchNote(input: ModelNoteInput): string {
+  const lines = [
+    `- You are now ${oneLine(input.modelId)}. You are still the built-in agent of Portato.`,
+    ...modelLines(input),
+    '- These facts replace what you were told before about the model of this conversation.',
+  ];
+  return `${MODEL_NOTE_MARKER}\n${MODEL_SWITCH_HEADING}\n\n${lines.join('\n')}`;
 }
