@@ -123,13 +123,13 @@ describe('probeAgentInstall', () => {
     const root = mkdtempSync(join(tmpdir(), 'probe-'));
     try {
       mkdirBin(root);
-      writeFileSync(versioned(root, 'mlx-agent-v0.3.11'), 'v0311');
-      writeFileSync(`${managedAgentBinPath(root)}.tag`, 'mlx-agent-v0.3.11');
+      writeFileSync(versioned(root, 'mlx-agent-v0.4.0'), 'v040');
+      writeFileSync(`${managedAgentBinPath(root)}.tag`, 'mlx-agent-v0.4.0');
       const probe = probeAgentInstall(root, {}, root);
       expect(probe).toMatchObject({
         source: 'managed',
-        path: versioned(root, 'mlx-agent-v0.3.11'),
-        managedTag: 'mlx-agent-v0.3.11',
+        path: versioned(root, 'mlx-agent-v0.4.0'),
+        managedTag: 'mlx-agent-v0.4.0',
       });
     } finally {
       rmSync(root, { recursive: true, force: true });
@@ -141,11 +141,11 @@ describe('probeAgentInstall', () => {
     try {
       mkdirBin(root);
       writeFileSync(versioned(root, 'mlx-agent-v0.2.0'), 'v020');
-      writeFileSync(versioned(root, 'mlx-agent-v0.3.11'), 'v0311');
-      writeFileSync(`${managedAgentBinPath(root)}.tag`, 'mlx-agent-v0.3.11');
+      writeFileSync(versioned(root, 'mlx-agent-v0.4.0'), 'v040');
+      writeFileSync(`${managedAgentBinPath(root)}.tag`, 'mlx-agent-v0.4.0');
       const probe = probeAgentInstall(root, {}, root);
-      expect(probe).toMatchObject({ source: 'managed', path: versioned(root, 'mlx-agent-v0.3.11') });
-      expect(readFileSync(probe.path!, 'utf-8')).toBe('v0311');
+      expect(probe).toMatchObject({ source: 'managed', path: versioned(root, 'mlx-agent-v0.4.0') });
+      expect(readFileSync(probe.path!, 'utf-8')).toBe('v040');
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -185,12 +185,12 @@ describe('probeAgentInstall', () => {
     const root = mkdtempSync(join(tmpdir(), 'probe-'));
     try {
       mkdirBin(root);
-      writeFileSync(versioned(root, 'mlx-agent-v0.3.11'), 'v0311');
       writeFileSync(versioned(root, 'mlx-agent-v0.4.0'), 'v040');
-      writeFileSync(`${managedAgentBinPath(root)}.tag`, 'mlx-agent-v0.4.0');
+      writeFileSync(versioned(root, 'mlx-agent-v0.5.0'), 'v050');
+      writeFileSync(`${managedAgentBinPath(root)}.tag`, 'mlx-agent-v0.5.0');
       const probe = probeAgentInstall(
         root,
-        { [MLX_AGENT_TAG_ENV]: 'mlx-agent-v0.3.11' },
+        { [MLX_AGENT_TAG_ENV]: 'mlx-agent-v0.4.0' },
         root,
         undefined,
         writeLeaseMarker,
@@ -198,9 +198,9 @@ describe('probeAgentInstall', () => {
       // The pin selects its exact release even though the pointer names a newer one.
       expect(probe).toMatchObject({
         source: 'managed',
-        path: versioned(root, 'mlx-agent-v0.3.11'),
-        managedTag: 'mlx-agent-v0.4.0',
-        effectiveTag: 'mlx-agent-v0.3.11',
+        path: versioned(root, 'mlx-agent-v0.4.0'),
+        managedTag: 'mlx-agent-v0.5.0',
+        effectiveTag: 'mlx-agent-v0.4.0',
       });
       // A cache-hit pin must be leased too: another process's sweep can
       // delete the binary between this probe and the actual spawn.
@@ -214,22 +214,22 @@ describe('probeAgentInstall', () => {
     const root = mkdtempSync(join(tmpdir(), 'probe-'));
     try {
       mkdirBin(root);
-      writeFileSync(versioned(root, 'mlx-agent-v0.4.0'), 'v040');
-      writeFileSync(`${managedAgentBinPath(root)}.tag`, 'mlx-agent-v0.4.0');
+      writeFileSync(versioned(root, 'mlx-agent-v0.5.0'), 'v050');
+      writeFileSync(`${managedAgentBinPath(root)}.tag`, 'mlx-agent-v0.5.0');
       // The packaged app bundles exactly the pinned release, but the
       // managed cache lacks it — a managed miss must not trigger a
       // download when the bundle already carries that tag (offline
       // launches would fail for nothing).
       const bundled = join(root, 'app', 'native', `mlx-agent${EXE}`);
       mkdirSync(dirname(bundled), { recursive: true });
-      writeFileSync(bundled, 'bundled-v030');
-      writeFileSync(`${bundled}.tag`, 'mlx-agent-v0.3.11');
-      const probe = probeAgentInstall(root, { [MLX_AGENT_TAG_ENV]: 'mlx-agent-v0.3.11' }, root, bundled);
+      writeFileSync(bundled, 'bundled-v040');
+      writeFileSync(`${bundled}.tag`, 'mlx-agent-v0.4.0');
+      const probe = probeAgentInstall(root, { [MLX_AGENT_TAG_ENV]: 'mlx-agent-v0.4.0' }, root, bundled);
       expect(probe).toMatchObject({
         source: 'bundled',
         path: bundled,
-        bundledTag: 'mlx-agent-v0.3.11',
-        effectiveTag: 'mlx-agent-v0.3.11',
+        bundledTag: 'mlx-agent-v0.4.0',
+        effectiveTag: 'mlx-agent-v0.4.0',
       });
     } finally {
       rmSync(root, { recursive: true, force: true });
@@ -240,11 +240,11 @@ describe('probeAgentInstall', () => {
     const root = mkdtempSync(join(tmpdir(), 'probe-'));
     try {
       mkdirBin(root);
-      writeFileSync(versioned(root, 'mlx-agent-v0.3.11'), 'v0311');
-      writeFileSync(`${managedAgentBinPath(root)}.tag`, 'mlx-agent-v0.3.11');
-      // Cached v0.3.0 must not satisfy a v0.4.0 pin — the launcher downloads it.
-      const probe = probeAgentInstall(root, { [MLX_AGENT_TAG_ENV]: 'mlx-agent-v0.4.0' }, root);
-      expect(probe).toMatchObject({ source: 'none', managedTag: 'mlx-agent-v0.3.11' });
+      writeFileSync(versioned(root, 'mlx-agent-v0.4.0'), 'v040');
+      writeFileSync(`${managedAgentBinPath(root)}.tag`, 'mlx-agent-v0.4.0');
+      // Cached v0.4.0 must not satisfy a v0.5.0 pin — the launcher downloads it.
+      const probe = probeAgentInstall(root, { [MLX_AGENT_TAG_ENV]: 'mlx-agent-v0.5.0' }, root);
+      expect(probe).toMatchObject({ source: 'none', managedTag: 'mlx-agent-v0.4.0' });
       expect(probe.path).toBeUndefined();
     } finally {
       rmSync(root, { recursive: true, force: true });
@@ -255,8 +255,8 @@ describe('probeAgentInstall', () => {
     const root = mkdtempSync(join(tmpdir(), 'probe-'));
     try {
       mkdirBin(root);
-      writeFileSync(versioned(root, 'mlx-agent-v0.3.11'), 'v0311');
-      writeFileSync(`${managedAgentBinPath(root)}.tag`, 'mlx-agent-v0.3.11');
+      writeFileSync(versioned(root, 'mlx-agent-v0.4.0'), 'v040');
+      writeFileSync(`${managedAgentBinPath(root)}.tag`, 'mlx-agent-v0.4.0');
       expect(() => probeAgentInstall(root, { [MLX_AGENT_TAG_ENV]: 'mlx-agent-latest' }, root)).toThrow(
         MLX_AGENT_TAG_ENV,
       );
@@ -288,12 +288,12 @@ describe('resolveAgentBinary', () => {
     const home = mkdtempSync(join(tmpdir(), 'agent-resolve-'));
     try {
       mkdirBin(home);
-      writeFileSync(versioned(home, 'mlx-agent-v0.3.11'), 'v0311');
-      writeFileSync(`${managedAgentBinPath(home)}.tag`, 'mlx-agent-v0.4.0');
-      const env = { [MLX_AGENT_TAG_ENV]: 'mlx-agent-v0.3.11' };
+      writeFileSync(versioned(home, 'mlx-agent-v0.4.0'), 'v040');
+      writeFileSync(`${managedAgentBinPath(home)}.tag`, 'mlx-agent-v0.5.0');
+      const env = { [MLX_AGENT_TAG_ENV]: 'mlx-agent-v0.4.0' };
       // `home` doubles as a non-repo root so the vendored probe stays cold.
       const bin = await resolveAgentBinary(home, env, home);
-      expect(bin).toBe(versioned(home, 'mlx-agent-v0.3.11'));
+      expect(bin).toBe(versioned(home, 'mlx-agent-v0.4.0'));
       // The serialized lease survives — it is what a concurrent unpinned
       // sweep consults before deleting this binary.
       expect(existsSync(`${bin}.lease-${process.pid}`)).toBe(true);
@@ -309,12 +309,12 @@ describe('resolveAgentBinary', () => {
     const home = mkdtempSync(join(tmpdir(), 'agent-resolve-'));
     try {
       mkdirBin(home);
-      writeFileSync(versioned(home, 'mlx-agent-v0.3.11'), 'v0311');
-      writeFileSync(`${managedAgentBinPath(home)}.tag`, 'mlx-agent-v0.3.11');
+      writeFileSync(versioned(home, 'mlx-agent-v0.4.0'), 'v040');
+      writeFileSync(`${managedAgentBinPath(home)}.tag`, 'mlx-agent-v0.4.0');
       // No pin: the pointer resolves the managed cache — the same
       // probe→spawn gap a concurrent updater's sweep can hit.
       const bin = await resolveAgentBinary(home, {}, home);
-      expect(bin).toBe(versioned(home, 'mlx-agent-v0.3.11'));
+      expect(bin).toBe(versioned(home, 'mlx-agent-v0.4.0'));
       expect(existsSync(`${bin}.lease-${process.pid}`)).toBe(true);
       expect(existsSync(`${managedAgentBinPath(home)}.lock`)).toBe(false);
       expect(fetchSpy).not.toHaveBeenCalled();
@@ -341,7 +341,7 @@ describe('resolveAgentBinary', () => {
     try {
       mkdirBin(home);
       const file = join(home, 'agent-bin');
-      writeFileSync(file, 'v0311');
+      writeFileSync(file, 'v040');
       const packed = spawnSync('tar', ['-czf', '-', '-C', home, 'agent-bin']);
       rmSync(file, { force: true });
       const sha = createHash('sha256').update(packed.stdout).digest('hex');
@@ -367,12 +367,12 @@ describe('resolveAgentBinary', () => {
     const home = mkdtempSync(join(tmpdir(), 'agent-resolve-'));
     try {
       mkdirBin(home);
-      writeFileSync(versioned(home, 'mlx-agent-v0.4.0'), 'v040');
-      writeFileSync(`${managedAgentBinPath(home)}.tag`, 'mlx-agent-v0.4.0');
-      process.env[MLX_AGENT_TAG_ENV] = 'mlx-agent-v0.3.11';
+      writeFileSync(versioned(home, 'mlx-agent-v0.5.0'), 'v050');
+      writeFileSync(`${managedAgentBinPath(home)}.tag`, 'mlx-agent-v0.5.0');
+      process.env[MLX_AGENT_TAG_ENV] = 'mlx-agent-v0.4.0';
 
       const file = join(home, 'agent-bin');
-      writeFileSync(file, 'v0311');
+      writeFileSync(file, 'v040');
       const packed = spawnSync('tar', ['-czf', '-', '-C', home, 'agent-bin']);
       rmSync(file, { force: true });
       expect(packed.status).toBe(0);
@@ -385,9 +385,9 @@ describe('resolveAgentBinary', () => {
       });
 
       const bin = await resolveAgentBinary(home, process.env, home);
-      expect(bin).toBe(versioned(home, 'mlx-agent-v0.3.11'));
+      expect(bin).toBe(versioned(home, 'mlx-agent-v0.4.0'));
       // A pinned download is a side-install: the unpinned pointer is untouched.
-      expect(readFileSync(`${managedAgentBinPath(home)}.tag`, 'utf-8')).toBe('mlx-agent-v0.4.0');
+      expect(readFileSync(`${managedAgentBinPath(home)}.tag`, 'utf-8')).toBe('mlx-agent-v0.5.0');
       // Freshly downloaded managed binaries carry the same locked lease as
       // cache hits — a concurrent updater's sweep must see it before spawn.
       expect(existsSync(`${bin}.lease-${process.pid}`)).toBe(true);
@@ -455,14 +455,14 @@ describe('downloadAgentBinary', () => {
     try {
       mockMirrors(makeTarball(home, 'fake-agent-binary'));
       const dest = managedAgentBinPath(home);
-      const path = await downloadAgentBinary(dest, 'mlx-agent-v0.3.11');
-      expect(path).toBe(join(dirname(dest), `mlx-agent-v0.3.11${process.platform === 'win32' ? '.exe' : ''}`));
+      const path = await downloadAgentBinary(dest, 'mlx-agent-v0.4.0');
+      expect(path).toBe(join(dirname(dest), `mlx-agent-v0.4.0${process.platform === 'win32' ? '.exe' : ''}`));
       expect(readFileSync(path, 'utf-8')).toBe('fake-agent-binary');
-      expect(readFileSync(`${dest}.tag`, 'utf-8')).toBe('mlx-agent-v0.3.11');
+      expect(readFileSync(`${dest}.tag`, 'utf-8')).toBe('mlx-agent-v0.4.0');
       expect(existsSync(dest)).toBe(false);
 
       const probe = probeAgentInstall(home, {}, home);
-      expect(probe).toMatchObject({ source: 'managed', path, managedTag: 'mlx-agent-v0.3.11' });
+      expect(probe).toMatchObject({ source: 'managed', path, managedTag: 'mlx-agent-v0.4.0' });
     } finally {
       rmSync(home, { recursive: true, force: true });
     }
@@ -478,11 +478,11 @@ describe('downloadAgentBinary', () => {
       const old = await downloadAgentBinary(dest, 'mlx-agent-v0.2.0');
       expect(old).toBe(versionedName('mlx-agent-v0.2.0'));
 
-      mockMirrors(makeTarball(home, 'v0311'));
-      const current = await downloadAgentBinary(dest, 'mlx-agent-v0.3.11');
-      expect(current).toBe(versionedName('mlx-agent-v0.3.11'));
-      expect(readFileSync(current, 'utf-8')).toBe('v0311');
-      expect(readFileSync(`${dest}.tag`, 'utf-8')).toBe('mlx-agent-v0.3.11');
+      mockMirrors(makeTarball(home, 'v040'));
+      const current = await downloadAgentBinary(dest, 'mlx-agent-v0.4.0');
+      expect(current).toBe(versionedName('mlx-agent-v0.4.0'));
+      expect(readFileSync(current, 'utf-8')).toBe('v040');
+      expect(readFileSync(`${dest}.tag`, 'utf-8')).toBe('mlx-agent-v0.4.0');
       // The prior release survives the sweep — it is the rollback target a
       // side-install's pointer dance can no longer destroy.
       expect(existsSync(old)).toBe(true);
@@ -490,7 +490,7 @@ describe('downloadAgentBinary', () => {
       expect(existsSync(`${dest}.lock`)).toBe(false);
 
       const probe = probeAgentInstall(home, {}, home);
-      expect(probe).toMatchObject({ source: 'managed', path: current, managedTag: 'mlx-agent-v0.3.11' });
+      expect(probe).toMatchObject({ source: 'managed', path: current, managedTag: 'mlx-agent-v0.4.0' });
     } finally {
       rmSync(home, { recursive: true, force: true });
     }
@@ -504,11 +504,11 @@ describe('downloadAgentBinary', () => {
       mkdirSync(dirname(dest), { recursive: true });
       writeFileSync(dest, 'legacy-binary');
 
-      mockMirrors(makeTarball(home, 'v0311'));
-      await downloadAgentBinary(dest, 'mlx-agent-v0.3.11');
+      mockMirrors(makeTarball(home, 'v040'));
+      await downloadAgentBinary(dest, 'mlx-agent-v0.4.0');
       // The pointer now resolves every launch to the versioned name — the
       // migrated unversioned binary is dead weight and must not linger.
-      expect(readFileSync(`${dest}.tag`, 'utf-8')).toBe('mlx-agent-v0.3.11');
+      expect(readFileSync(`${dest}.tag`, 'utf-8')).toBe('mlx-agent-v0.4.0');
       expect(existsSync(dest)).toBe(false);
     } finally {
       rmSync(home, { recursive: true, force: true });
@@ -528,18 +528,18 @@ describe('downloadAgentBinary', () => {
       // A pinned side-install on a pointer-less legacy install leaves no
       // .tag — the unversioned base is still the resolvable default and
       // must survive the sweep.
-      process.env[MLX_AGENT_TAG_ENV] = 'mlx-agent-v0.3.11';
-      mockMirrors(makeTarball(home, 'v0311'));
-      await downloadAgentBinary(dest, 'mlx-agent-v0.3.11');
+      process.env[MLX_AGENT_TAG_ENV] = 'mlx-agent-v0.4.0';
+      mockMirrors(makeTarball(home, 'v040'));
+      await downloadAgentBinary(dest, 'mlx-agent-v0.4.0');
       expect(existsSync(dest)).toBe(true);
-      expect(existsSync(versionedName('mlx-agent-v0.3.11'))).toBe(true);
+      expect(existsSync(versionedName('mlx-agent-v0.4.0'))).toBe(true);
 
       // With the pointer now live, an $MLX_AGENT_BIN that selects exactly
       // the base path protects it — sweeping would break the user's pin.
       delete process.env[MLX_AGENT_TAG_ENV];
       process.env[MLX_AGENT_BIN_ENV] = dest;
-      mockMirrors(makeTarball(home, 'v040'));
-      await downloadAgentBinary(dest, 'mlx-agent-v0.4.0');
+      mockMirrors(makeTarball(home, 'v050'));
+      await downloadAgentBinary(dest, 'mlx-agent-v0.5.0');
       expect(existsSync(dest)).toBe(true);
       expect(readFileSync(dest, 'utf-8')).toBe('legacy-binary');
 
@@ -549,8 +549,8 @@ describe('downloadAgentBinary', () => {
       const link = join(home, 'agent-link');
       symlinkSync(dest, link);
       process.env[MLX_AGENT_BIN_ENV] = link;
-      mockMirrors(makeTarball(home, 'v050'));
-      await downloadAgentBinary(dest, 'mlx-agent-v0.5.0');
+      mockMirrors(makeTarball(home, 'v060'));
+      await downloadAgentBinary(dest, 'mlx-agent-v0.6.0');
       expect(existsSync(dest)).toBe(true);
       expect(readFileSync(dest, 'utf-8')).toBe('legacy-binary');
     } finally {
@@ -569,31 +569,31 @@ describe('downloadAgentBinary', () => {
       const dest = managedAgentBinPath(home);
       const versionedName = (tag: string) => join(dirname(dest), `${tag}${process.platform === 'win32' ? '.exe' : ''}`);
 
-      // Pointer on v0.3.0; a leftover v0.2.0 the override does NOT name
+      // Pointer on v0.4.0; a leftover v0.2.0 the override does NOT name
       // plus v0.2.1 that the override selects via a symlink.
-      mockMirrors(makeTarball(home, 'v0311'));
-      await downloadAgentBinary(dest, 'mlx-agent-v0.3.11');
+      mockMirrors(makeTarball(home, 'v040'));
+      await downloadAgentBinary(dest, 'mlx-agent-v0.4.0');
       writeFileSync(versionedName('mlx-agent-v0.2.0'), 'v020');
       writeFileSync(versionedName('mlx-agent-v0.2.1'), 'v021');
       const link = join(home, 'agent-link');
       symlinkSync(versionedName('mlx-agent-v0.2.1'), link);
       process.env[MLX_AGENT_BIN_ENV] = link;
 
-      mockMirrors(makeTarball(home, 'v040'));
-      await downloadAgentBinary(dest, 'mlx-agent-v0.4.0');
+      mockMirrors(makeTarball(home, 'v050'));
+      await downloadAgentBinary(dest, 'mlx-agent-v0.5.0');
       // The symlink's target inside the managed cache is a launchable
       // override — sweeping it would leave $MLX_AGENT_BIN dangling.
       expect(existsSync(versionedName('mlx-agent-v0.2.1'))).toBe(true);
       // The entry the override does NOT name is reclaimed as usual.
       expect(existsSync(versionedName('mlx-agent-v0.2.0'))).toBe(false);
-      expect(existsSync(versionedName('mlx-agent-v0.4.0'))).toBe(true);
+      expect(existsSync(versionedName('mlx-agent-v0.5.0'))).toBe(true);
 
       // A DIRECT override pointing at the older versioned file gets the
       // same protection — not just symlinks.
       writeFileSync(versionedName('mlx-agent-v0.1.0'), 'v010');
       process.env[MLX_AGENT_BIN_ENV] = versionedName('mlx-agent-v0.1.0');
-      mockMirrors(makeTarball(home, 'v050'));
-      await downloadAgentBinary(dest, 'mlx-agent-v0.5.0');
+      mockMirrors(makeTarball(home, 'v060'));
+      await downloadAgentBinary(dest, 'mlx-agent-v0.6.0');
       expect(existsSync(versionedName('mlx-agent-v0.1.0'))).toBe(true);
     } finally {
       if (savedBin === undefined) delete process.env[MLX_AGENT_BIN_ENV];
@@ -606,10 +606,10 @@ describe('downloadAgentBinary', () => {
     const home = mkdtempSync(join(tmpdir(), 'agent-dl-'));
     try {
       const dest = managedAgentBinPath(home);
-      const versionedName = join(dirname(dest), `mlx-agent-v0.3.11${process.platform === 'win32' ? '.exe' : ''}`);
+      const versionedName = join(dirname(dest), `mlx-agent-v0.4.0${process.platform === 'win32' ? '.exe' : ''}`);
 
       mockMirrors(makeTarball(home, 'first-install'));
-      await downloadAgentBinary(dest, 'mlx-agent-v0.3.11');
+      await downloadAgentBinary(dest, 'mlx-agent-v0.4.0');
       expect(readFileSync(versionedName, 'utf-8')).toBe('first-install');
 
       // A second install of the SAME tag (the concurrent-first-launch case:
@@ -618,10 +618,10 @@ describe('downloadAgentBinary', () => {
       // Windows. The pointer is repaired, the bytes are untouched.
       rmSync(`${dest}.tag`, { force: true });
       mockMirrors(makeTarball(home, 'second-install'));
-      const path = await downloadAgentBinary(dest, 'mlx-agent-v0.3.11');
+      const path = await downloadAgentBinary(dest, 'mlx-agent-v0.4.0');
       expect(path).toBe(versionedName);
       expect(readFileSync(versionedName, 'utf-8')).toBe('first-install');
-      expect(readFileSync(`${dest}.tag`, 'utf-8')).toBe('mlx-agent-v0.3.11');
+      expect(readFileSync(`${dest}.tag`, 'utf-8')).toBe('mlx-agent-v0.4.0');
     } finally {
       rmSync(home, { recursive: true, force: true });
     }
@@ -634,21 +634,21 @@ describe('downloadAgentBinary', () => {
       const dest = managedAgentBinPath(home);
       const versionedName = (tag: string) => join(dirname(dest), `${tag}${process.platform === 'win32' ? '.exe' : ''}`);
 
-      // Active release: v0.4.0.
+      // Active release: v0.5.0.
       delete process.env[MLX_AGENT_TAG_ENV];
-      mockMirrors(makeTarball(home, 'v040'));
-      await downloadAgentBinary(dest, 'mlx-agent-v0.4.0');
-      expect(readFileSync(`${dest}.tag`, 'utf-8')).toBe('mlx-agent-v0.4.0');
+      mockMirrors(makeTarball(home, 'v050'));
+      await downloadAgentBinary(dest, 'mlx-agent-v0.5.0');
+      expect(readFileSync(`${dest}.tag`, 'utf-8')).toBe('mlx-agent-v0.5.0');
 
-      // A pinned launch fetches v0.3.0 — it must not repoint the default or
+      // A pinned launch fetches v0.4.0 — it must not repoint the default or
       // sweep the active release.
-      process.env[MLX_AGENT_TAG_ENV] = 'mlx-agent-v0.3.11';
-      mockMirrors(makeTarball(home, 'v0311'));
-      const path = await downloadAgentBinary(dest, 'mlx-agent-v0.3.11');
-      expect(path).toBe(versionedName('mlx-agent-v0.3.11'));
-      expect(readFileSync(path, 'utf-8')).toBe('v0311');
-      expect(readFileSync(`${dest}.tag`, 'utf-8')).toBe('mlx-agent-v0.4.0');
-      expect(existsSync(versionedName('mlx-agent-v0.4.0'))).toBe(true);
+      process.env[MLX_AGENT_TAG_ENV] = 'mlx-agent-v0.4.0';
+      mockMirrors(makeTarball(home, 'v040'));
+      const path = await downloadAgentBinary(dest, 'mlx-agent-v0.4.0');
+      expect(path).toBe(versionedName('mlx-agent-v0.4.0'));
+      expect(readFileSync(path, 'utf-8')).toBe('v040');
+      expect(readFileSync(`${dest}.tag`, 'utf-8')).toBe('mlx-agent-v0.5.0');
+      expect(existsSync(versionedName('mlx-agent-v0.5.0'))).toBe(true);
     } finally {
       if (saved === undefined) delete process.env[MLX_AGENT_TAG_ENV];
       else process.env[MLX_AGENT_TAG_ENV] = saved;
@@ -664,33 +664,33 @@ describe('downloadAgentBinary', () => {
       const versionedName = (tag: string) => join(dirname(dest), `${tag}${process.platform === 'win32' ? '.exe' : ''}`);
 
       delete process.env[MLX_AGENT_TAG_ENV];
+      mockMirrors(makeTarball(home, 'v050'));
+      await downloadAgentBinary(dest, 'mlx-agent-v0.5.0');
+
+      // Side-install v0.4.0 for a pin.
+      process.env[MLX_AGENT_TAG_ENV] = 'mlx-agent-v0.4.0';
       mockMirrors(makeTarball(home, 'v040'));
       await downloadAgentBinary(dest, 'mlx-agent-v0.4.0');
 
-      // Side-install v0.3.0 for a pin.
-      process.env[MLX_AGENT_TAG_ENV] = 'mlx-agent-v0.3.11';
-      mockMirrors(makeTarball(home, 'v0311'));
-      await downloadAgentBinary(dest, 'mlx-agent-v0.3.11');
-
-      // Later unpinned update to v0.5.0: the pointer's previous target
-      // (v0.4.0) survives as the rollback release. The side-installed
-      // v0.3.0 survives too — its lease names this (live) process, so a
+      // Later unpinned update to v0.6.0: the pointer's previous target
+      // (v0.5.0) survives as the rollback release. The side-installed
+      // v0.4.0 survives too — its lease names this (live) process, so a
       // sweep must not delete a binary a pinned launch can still resolve.
       delete process.env[MLX_AGENT_TAG_ENV];
-      mockMirrors(makeTarball(home, 'v050'));
-      await downloadAgentBinary(dest, 'mlx-agent-v0.5.0');
-      expect(readFileSync(`${dest}.tag`, 'utf-8')).toBe('mlx-agent-v0.5.0');
+      mockMirrors(makeTarball(home, 'v060'));
+      await downloadAgentBinary(dest, 'mlx-agent-v0.6.0');
+      expect(readFileSync(`${dest}.tag`, 'utf-8')).toBe('mlx-agent-v0.6.0');
+      expect(existsSync(versionedName('mlx-agent-v0.6.0'))).toBe(true);
       expect(existsSync(versionedName('mlx-agent-v0.5.0'))).toBe(true);
       expect(existsSync(versionedName('mlx-agent-v0.4.0'))).toBe(true);
-      expect(existsSync(versionedName('mlx-agent-v0.3.11'))).toBe(true);
 
       // A lease whose pinner is dead no longer protects the binary: the
       // next sweep removes both it and the stale lease.
       const staleBin = versionedName('mlx-agent-v0.1.0');
       writeFileSync(staleBin, 'v010');
       writeFileSync(`${staleBin}.lease-999999`, '');
-      mockMirrors(makeTarball(home, 'v060'));
-      await downloadAgentBinary(dest, 'mlx-agent-v0.6.0');
+      mockMirrors(makeTarball(home, 'v070'));
+      await downloadAgentBinary(dest, 'mlx-agent-v0.7.0');
       expect(existsSync(staleBin)).toBe(false);
       expect(existsSync(`${staleBin}.lease-999999`)).toBe(false);
     } finally {
@@ -714,8 +714,8 @@ describe('downloadAgentBinary', () => {
       // binary it names go. 999999 cannot be live on any real host.
       const lease = `${staleBin}.lease-999999`;
       writeFileSync(lease, '');
-      mockMirrors(makeTarball(home, 'v0311'));
-      await downloadAgentBinary(dest, 'mlx-agent-v0.3.11');
+      mockMirrors(makeTarball(home, 'v040'));
+      await downloadAgentBinary(dest, 'mlx-agent-v0.4.0');
       expect(existsSync(staleBin)).toBe(false);
       expect(existsSync(lease)).toBe(false);
     } finally {
@@ -741,8 +741,8 @@ describe('downloadAgentBinary', () => {
       writeFileSync(lease, '');
       const aged = new Date(Date.now() - 60_000);
       utimesSync(lease, aged, aged);
-      mockMirrors(makeTarball(home, 'v0311'));
-      await downloadAgentBinary(dest, 'mlx-agent-v0.3.11');
+      mockMirrors(makeTarball(home, 'v040'));
+      await downloadAgentBinary(dest, 'mlx-agent-v0.4.0');
       expect(existsSync(staleBin)).toBe(false);
       expect(existsSync(lease)).toBe(false);
     } finally {
@@ -783,8 +783,8 @@ describe('downloadAgentBinary', () => {
       // Past the mid-bind grace: only a live endpoint may keep the lease.
       const aged = new Date(Date.now() - 60_000);
       utimesSync(lease, aged, aged);
-      mockMirrors(makeTarball(home, 'v0311'));
-      await downloadAgentBinary(dest, 'mlx-agent-v0.3.11');
+      mockMirrors(makeTarball(home, 'v040'));
+      await downloadAgentBinary(dest, 'mlx-agent-v0.4.0');
       expect(existsSync(bin)).toBe(true);
       expect(existsSync(lease)).toBe(true);
     } finally {
@@ -828,7 +828,7 @@ describe('downloadAgentBinary', () => {
       writeFileSync(lock, '999999');
 
       mockMirrors(makeTarball(home, 'fake-agent-binary'));
-      const path = await downloadAgentBinary(dest, 'mlx-agent-v0.3.11');
+      const path = await downloadAgentBinary(dest, 'mlx-agent-v0.4.0');
       expect(readFileSync(path, 'utf-8')).toBe('fake-agent-binary');
       expect(existsSync(lock)).toBe(false);
     } finally {
@@ -846,7 +846,7 @@ describe('downloadAgentBinary', () => {
       writeFileSync(`${dest}.lock`, '999999');
 
       mockMirrors(makeTarball(home, 'fake-agent-binary'));
-      const path = await downloadAgentBinary(dest, 'mlx-agent-v0.3.11');
+      const path = await downloadAgentBinary(dest, 'mlx-agent-v0.4.0');
       expect(readFileSync(path, 'utf-8')).toBe('fake-agent-binary');
     } finally {
       rmSync(home, { recursive: true, force: true });
@@ -1213,7 +1213,7 @@ describe('downloadAgentBinary', () => {
       await acquireInstallLock(lock);
       try {
         mockMirrors(makeTarball(home, 'fake-agent-binary'));
-        await expect(downloadAgentBinary(dest, 'mlx-agent-v0.3.11', process.env, undefined, 150)).rejects.toThrow(
+        await expect(downloadAgentBinary(dest, 'mlx-agent-v0.4.0', process.env, undefined, 150)).rejects.toThrow(
           'install lock',
         );
         // A refused install must not have touched the managed cache.
@@ -1243,7 +1243,7 @@ describe('downloadAgentBinary', () => {
         }
         return new Response('nope', { status: 404 });
       });
-      await expect(downloadAgentBinary(dest, 'mlx-agent-v0.3.11')).rejects.toThrow('verified download failed');
+      await expect(downloadAgentBinary(dest, 'mlx-agent-v0.4.0')).rejects.toThrow('verified download failed');
     } finally {
       rmSync(home, { recursive: true, force: true });
     }
@@ -1270,7 +1270,7 @@ describe('downloadAgentBinary', () => {
         }
         return new Response('nope', { status: 404 });
       });
-      await expect(downloadAgentBinary(dest, 'mlx-agent-v0.3.11')).rejects.toThrow('verified download failed');
+      await expect(downloadAgentBinary(dest, 'mlx-agent-v0.4.0')).rejects.toThrow('verified download failed');
     } finally {
       rmSync(home, { recursive: true, force: true });
     }
@@ -1282,31 +1282,31 @@ describe('downloadAgentBinary', () => {
     try {
       delete process.env[MLX_AGENT_TAG_ENV];
       const dest = managedAgentBinPath(home);
-      const tar = makeTarball(home, 'v0311');
+      const tar = makeTarball(home, 'v040');
       const sha = createHash('sha256').update(tar).digest('hex');
-      // The R2 pointer names v0.4.0 and its presence probe answers — but the
+      // The R2 pointer names v0.5.0 and its presence probe answers — but the
       // archive 404s when the real download GETs it (assets yanked between
       // resolve and fetch, the race presence probes cannot close). GitHub
-      // latest offers v0.3.0, which must carry the launch.
+      // latest offers v0.4.0, which must carry the launch.
       let badArchiveGets = 0;
       fetchSpy.mockImplementation(async (url: RequestInfo | URL) => {
         const u = url instanceof URL ? url.href : typeof url === 'string' ? url : url.url;
         if (u.endsWith('.sha256')) return new Response(sha);
-        if (u.includes('releases/latest')) return new Response(JSON.stringify({ tag_name: 'mlx-agent-v0.3.11' }));
+        if (u.includes('releases/latest')) return new Response(JSON.stringify({ tag_name: 'mlx-agent-v0.4.0' }));
         if (u.endsWith('.tar.gz')) {
-          if (u.includes('mlx-agent-v0.4.0')) {
+          if (u.includes('mlx-agent-v0.5.0')) {
             badArchiveGets += 1;
             return badArchiveGets === 1 ? new Response('probe-ok') : new Response('nope', { status: 404 });
           }
           return new Response(new Uint8Array(tar));
         }
-        if (u.includes('dl.portato.si')) return new Response('mlx-agent-v0.4.0');
+        if (u.includes('dl.portato.si')) return new Response('mlx-agent-v0.5.0');
         return new Response('nope', { status: 404 });
       });
       const path = await downloadAgentBinary(dest, undefined, {});
-      expect(path).toBe(versioned(home, 'mlx-agent-v0.3.11'));
-      expect(readFileSync(path, 'utf-8')).toBe('v0311');
-      expect(readFileSync(`${dest}.tag`, 'utf-8')).toBe('mlx-agent-v0.3.11');
+      expect(path).toBe(versioned(home, 'mlx-agent-v0.4.0'));
+      expect(readFileSync(path, 'utf-8')).toBe('v040');
+      expect(readFileSync(`${dest}.tag`, 'utf-8')).toBe('mlx-agent-v0.4.0');
     } finally {
       if (saved === undefined) delete process.env[MLX_AGENT_TAG_ENV];
       else process.env[MLX_AGENT_TAG_ENV] = saved;
@@ -1320,21 +1320,21 @@ describe('downloadAgentBinary', () => {
     try {
       delete process.env[MLX_AGENT_TAG_ENV];
       const dest = managedAgentBinPath(home);
-      const tar = makeTarball(home, 'v040');
+      const tar = makeTarball(home, 'v050');
       const sha = createHash('sha256').update(tar).digest('hex');
       fetchSpy.mockImplementation(async (url: RequestInfo | URL) => {
         const u = url instanceof URL ? url.href : typeof url === 'string' ? url : url.url;
         if (u.endsWith('.sha256')) return new Response(sha);
-        if (u.includes('releases/latest')) return new Response(JSON.stringify({ tag_name: 'mlx-agent-v0.3.9' }));
+        if (u.includes('releases/latest')) return new Response(JSON.stringify({ tag_name: 'mlx-agent-v0.4.0' }));
         if (u.endsWith('.tar.gz')) return new Response(new Uint8Array(tar));
-        if (u.includes('dl.portato.si')) return new Response('mlx-agent-v0.4.0');
+        if (u.includes('dl.portato.si')) return new Response('mlx-agent-v0.5.0');
         return new Response('nope', { status: 404 });
       });
-      // Candidates v0.4.0, v0.3.9, v0.3.0 — only v0.4.0 beats the v0.3.9
-      // floor; the walk must land there, never on an older complete release.
-      const path = await downloadAgentBinary(dest, undefined, {}, 'mlx-agent-v0.3.9');
-      expect(path).toBe(versioned(home, 'mlx-agent-v0.4.0'));
-      expect(readFileSync(`${dest}.tag`, 'utf-8')).toBe('mlx-agent-v0.4.0');
+      // Candidates v0.5.0 and v0.4.0 — only v0.5.0 beats the v0.4.0 floor;
+      // the walk must land there, never on an older complete release.
+      const path = await downloadAgentBinary(dest, undefined, {}, 'mlx-agent-v0.4.0');
+      expect(path).toBe(versioned(home, 'mlx-agent-v0.5.0'));
+      expect(readFileSync(`${dest}.tag`, 'utf-8')).toBe('mlx-agent-v0.5.0');
     } finally {
       if (saved === undefined) delete process.env[MLX_AGENT_TAG_ENV];
       else process.env[MLX_AGENT_TAG_ENV] = saved;
@@ -1351,15 +1351,15 @@ describe('downloadAgentBinary', () => {
       fetchSpy.mockImplementation(async (url: RequestInfo | URL) => {
         const u = url instanceof URL ? url.href : typeof url === 'string' ? url : url.url;
         if (u.endsWith('.sha256')) return new Response('a'.repeat(64));
-        if (u.includes('releases/latest')) return new Response(JSON.stringify({ tag_name: 'mlx-agent-v0.3.11' }));
+        if (u.includes('releases/latest')) return new Response(JSON.stringify({ tag_name: 'mlx-agent-v0.4.0' }));
         if (u.endsWith('.tar.gz')) return new Response('archive-bytes');
-        if (u.includes('dl.portato.si')) return new Response('mlx-agent-v0.3.11');
+        if (u.includes('dl.portato.si')) return new Response('mlx-agent-v0.4.0');
         return new Response('nope', { status: 404 });
       });
-      // Every candidate is at or below the v0.4.0 floor: the walk refuses
+      // Every candidate is at or below the v0.5.0 floor: the walk refuses
       // to move the pointer backward rather than "updating" to an older tag.
-      await expect(downloadAgentBinary(dest, undefined, {}, 'mlx-agent-v0.4.0')).rejects.toThrow(
-        'no release newer than mlx-agent-v0.4.0',
+      await expect(downloadAgentBinary(dest, undefined, {}, 'mlx-agent-v0.5.0')).rejects.toThrow(
+        'no release newer than mlx-agent-v0.5.0',
       );
       expect(existsSync(`${dest}.tag`)).toBe(false);
     } finally {
@@ -1421,10 +1421,10 @@ describe('resolveReleaseTag', () => {
       const u = url instanceof URL ? url.href : typeof url === 'string' ? url : url.url;
       if (u.endsWith('.sha256')) return new Response(DIGEST);
       if (u.endsWith('.tar.gz')) return new Response('archive-bytes');
-      if (u.includes('dl.portato.si')) return new Response('mlx-agent-v0.4.0');
+      if (u.includes('dl.portato.si')) return new Response('mlx-agent-v0.5.0');
       return new Response('nope', { status: 404 });
     });
-    await expect(resolveReleaseTag()).resolves.toBe('mlx-agent-v0.4.0');
+    await expect(resolveReleaseTag()).resolves.toBe('mlx-agent-v0.5.0');
   });
 
   it('falls through to GitHub latest when the R2 tag has no release assets', async () => {
@@ -1436,9 +1436,9 @@ describe('resolveReleaseTag', () => {
       if (u.endsWith('.sha256')) return new Response(DIGEST);
       if (u.endsWith('.tar.gz')) return new Response('archive-bytes');
       if (u.includes('dl.portato.si')) return new Response('mlx-agent-v9.9.9');
-      return githubLatest('mlx-agent-v0.4.0');
+      return githubLatest('mlx-agent-v0.5.0');
     });
-    await expect(resolveReleaseTag()).resolves.toBe('mlx-agent-v0.4.0');
+    await expect(resolveReleaseTag()).resolves.toBe('mlx-agent-v0.5.0');
   });
 
   it('falls through to GitHub when the R2 tag checksum is empty or malformed', async () => {
@@ -1451,9 +1451,9 @@ describe('resolveReleaseTag', () => {
         if (u.endsWith('.sha256')) return new Response(DIGEST);
         if (u.endsWith('.tar.gz')) return new Response('archive-bytes');
         if (u.includes('dl.portato.si')) return new Response('mlx-agent-v9.9.9');
-        return githubLatest('mlx-agent-v0.4.0');
+        return githubLatest('mlx-agent-v0.5.0');
       });
-      await expect(resolveReleaseTag()).resolves.toBe('mlx-agent-v0.4.0');
+      await expect(resolveReleaseTag()).resolves.toBe('mlx-agent-v0.5.0');
     }
   });
 
@@ -1465,9 +1465,9 @@ describe('resolveReleaseTag', () => {
       if (u.includes('mlx-agent-v9.9.9') && u.endsWith('.tar.gz')) return new Response('nope', { status: 404 });
       if (u.endsWith('.tar.gz')) return new Response('archive-bytes');
       if (u.includes('dl.portato.si')) return new Response('mlx-agent-v9.9.9');
-      return githubLatest('mlx-agent-v0.4.0');
+      return githubLatest('mlx-agent-v0.5.0');
     });
-    await expect(resolveReleaseTag()).resolves.toBe('mlx-agent-v0.4.0');
+    await expect(resolveReleaseTag()).resolves.toBe('mlx-agent-v0.5.0');
   });
 
   it('falls back to the minimum when no discovered tag is installable', async () => {
@@ -1476,8 +1476,8 @@ describe('resolveReleaseTag', () => {
       // Neither mirror can produce a checksum for the tags they name.
       if (u.endsWith('.sha256')) return new Response('nope', { status: 404 });
       if (u.endsWith('.tar.gz')) return new Response('archive-bytes');
-      if (u.includes('dl.portato.si')) return new Response('mlx-agent-v0.4.0');
-      return githubLatest('mlx-agent-v0.4.0');
+      if (u.includes('dl.portato.si')) return new Response('mlx-agent-v0.5.0');
+      return githubLatest('mlx-agent-v0.5.0');
     });
     await expect(resolveReleaseTag()).resolves.toBe(MLX_AGENT_MIN_RELEASE);
   });
@@ -1488,9 +1488,9 @@ describe('resolveReleaseTag', () => {
       if (u.endsWith('.sha256')) return new Response(DIGEST);
       if (u.endsWith('.tar.gz')) return new Response('archive-bytes');
       if (u.includes('dl.portato.si')) return new Response('mlx-agent-v0.1.0');
-      return githubLatest('mlx-agent-v0.4.0');
+      return githubLatest('mlx-agent-v0.5.0');
     });
-    await expect(resolveReleaseTag()).resolves.toBe('mlx-agent-v0.4.0');
+    await expect(resolveReleaseTag()).resolves.toBe('mlx-agent-v0.5.0');
   });
 
   it('falls through to GitHub when the R2 latest pointer streams past the byte cap', async () => {
@@ -1498,7 +1498,7 @@ describe('resolveReleaseTag', () => {
       const u = url instanceof URL ? url.href : typeof url === 'string' ? url : url.url;
       if (u.endsWith('.sha256')) return new Response(DIGEST);
       if (u.endsWith('.tar.gz')) return new Response('archive-bytes');
-      if (u.includes('github.com')) return githubLatest('mlx-agent-v0.4.0');
+      if (u.includes('github.com')) return githubLatest('mlx-agent-v0.5.0');
       // A hostile R2 streams an unbounded body before the tag can be read;
       // the cap rejects it instead of buffering it all.
       return new Response(
@@ -1510,7 +1510,7 @@ describe('resolveReleaseTag', () => {
         }),
       );
     });
-    expect(await resolveReleaseTag()).toBe('mlx-agent-v0.4.0');
+    expect(await resolveReleaseTag()).toBe('mlx-agent-v0.5.0');
   });
 
   it('prefers the newer GitHub latest over a lagging but installable R2 pointer', async () => {
@@ -1518,12 +1518,12 @@ describe('resolveReleaseTag', () => {
       const u = url instanceof URL ? url.href : typeof url === 'string' ? url : url.url;
       if (u.endsWith('.sha256')) return new Response(DIGEST);
       if (u.endsWith('.tar.gz')) return new Response('archive-bytes');
-      // Mirror order is not version order: R2 still names the older v0.3.0
-      // while GitHub's latest is v0.4.0 — the newest verified tag must win.
-      if (u.includes('dl.portato.si')) return new Response('mlx-agent-v0.3.11');
-      return githubLatest('mlx-agent-v0.4.0');
+      // Mirror order is not version order: R2 still names the older v0.4.0
+      // while GitHub's latest is v0.5.0 — the newest verified tag must win.
+      if (u.includes('dl.portato.si')) return new Response('mlx-agent-v0.4.0');
+      return githubLatest('mlx-agent-v0.5.0');
     });
-    await expect(resolveReleaseTag()).resolves.toBe('mlx-agent-v0.4.0');
+    await expect(resolveReleaseTag()).resolves.toBe('mlx-agent-v0.5.0');
   });
 
   it('falls back to the minimum when every discovered tag is below it', async () => {
@@ -1536,8 +1536,10 @@ describe('resolveReleaseTag', () => {
   });
 
   it('rejects a pinned tag below the minimum instead of downloading a stale cache', async () => {
-    process.env[MLX_AGENT_TAG_ENV] = 'mlx-agent-v0.1.0';
-    await expect(resolveReleaseTag()).rejects.toThrow(MLX_AGENT_TAG_ENV);
+    for (const tag of ['mlx-agent-v0.1.0', 'mlx-agent-v0.3.11']) {
+      process.env[MLX_AGENT_TAG_ENV] = tag;
+      await expect(resolveReleaseTag()).rejects.toThrow(MLX_AGENT_TAG_ENV);
+    }
     expect(fetchSpy).not.toHaveBeenCalled();
   });
 
@@ -1592,25 +1594,23 @@ describe('resolveReleaseTag', () => {
 
 describe('agentAssetName', () => {
   it('maps supported platforms to their release archive names and rejects unsupported hosts', () => {
-    expect(agentAssetName('mlx-agent-v0.3.11', 'darwin', 'arm64')).toBe(
-      'mlx-agent-mlx-agent-v0.3.11-macos-aarch64.tar.gz',
+    expect(agentAssetName('mlx-agent-v0.4.0', 'darwin', 'arm64')).toBe(
+      'mlx-agent-mlx-agent-v0.4.0-macos-aarch64.tar.gz',
     );
-    expect(agentAssetName('mlx-agent-v0.3.11', 'linux', 'arm64')).toBe(
-      'mlx-agent-mlx-agent-v0.3.11-linux-musl-aarch64.tar.gz',
+    expect(agentAssetName('mlx-agent-v0.4.0', 'linux', 'arm64')).toBe(
+      'mlx-agent-mlx-agent-v0.4.0-linux-musl-aarch64.tar.gz',
     );
-    expect(agentAssetName('mlx-agent-v0.3.11', 'win32', 'x64')).toBe(
-      'mlx-agent-mlx-agent-v0.3.11-windows-x86_64.tar.gz',
+    expect(agentAssetName('mlx-agent-v0.4.0', 'win32', 'x64')).toBe('mlx-agent-mlx-agent-v0.4.0-windows-x86_64.tar.gz');
+    expect(agentAssetName('mlx-agent-v0.4.0', 'win32', 'arm64')).toBe(
+      'mlx-agent-mlx-agent-v0.4.0-windows-aarch64.tar.gz',
     );
-    expect(agentAssetName('mlx-agent-v0.3.11', 'win32', 'arm64')).toBe(
-      'mlx-agent-mlx-agent-v0.3.11-windows-aarch64.tar.gz',
-    );
-    expect(() => agentAssetName('mlx-agent-v0.3.11', 'darwin', 'x64')).toThrow(
+    expect(() => agentAssetName('mlx-agent-v0.4.0', 'darwin', 'x64')).toThrow(
       `mlx-agent requires Apple Silicon (arm64) on macOS; Intel macOS (x64) is not supported starting with ${MLX_AGENT_MIN_RELEASE}.`,
     );
-    expect(() => agentAssetName('mlx-agent-v0.3.11', 'linux', 'x64')).toThrow(
+    expect(() => agentAssetName('mlx-agent-v0.4.0', 'linux', 'x64')).toThrow(
       `mlx-agent requires arm64 on Linux; Linux (x64) is not supported starting with ${MLX_AGENT_MIN_RELEASE}.`,
     );
-    expect(() => agentAssetName('mlx-agent-v0.3.11', 'freebsd', 'x64')).toThrow(
+    expect(() => agentAssetName('mlx-agent-v0.4.0', 'freebsd', 'x64')).toThrow(
       `mlx-agent does not support freebsd (x64) starting with ${MLX_AGENT_MIN_RELEASE}.`,
     );
   });
@@ -1620,12 +1620,12 @@ describe('agentUpdateStatus', () => {
   it('reports updateAvailable when latest is newer than the managed tag', async () => {
     const s = await agentUpdateStatus({
       probe: status(),
-      resolveTag: async () => 'mlx-agent-v0.3.11',
+      resolveTag: async () => 'mlx-agent-v0.4.0',
       managedPath: '/m/mlx-agent',
     });
     expect(s).toMatchObject({
       current: 'mlx-agent-v0.2.0',
-      latest: 'mlx-agent-v0.3.11',
+      latest: 'mlx-agent-v0.4.0',
       updateAvailable: true,
       managedPath: '/m/mlx-agent',
       pinned: 'managed',
@@ -1634,8 +1634,8 @@ describe('agentUpdateStatus', () => {
 
   it('reports up-to-date when managed matches latest', async () => {
     const s = await agentUpdateStatus({
-      probe: status({ managedTag: 'mlx-agent-v0.3.11', effectiveTag: 'mlx-agent-v0.3.11' }),
-      resolveTag: async () => 'mlx-agent-v0.3.11',
+      probe: status({ managedTag: 'mlx-agent-v0.4.0', effectiveTag: 'mlx-agent-v0.4.0' }),
+      resolveTag: async () => 'mlx-agent-v0.4.0',
     });
     expect(s.updateAvailable).toBe(false);
   });
@@ -1643,7 +1643,7 @@ describe('agentUpdateStatus', () => {
   it('treats an unstamped/missing install as updatable', async () => {
     const s = await agentUpdateStatus({
       probe: status({ source: 'none', path: undefined, managedTag: undefined, effectiveTag: undefined }),
-      resolveTag: async () => 'mlx-agent-v0.3.11',
+      resolveTag: async () => 'mlx-agent-v0.4.0',
     });
     expect(s.current).toBeNull();
     expect(s.updateAvailable).toBe(true);
@@ -1652,17 +1652,17 @@ describe('agentUpdateStatus', () => {
   it('requests the pinned tag when a different release is cached', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'agent-pin-'));
     const saved = process.env[MLX_AGENT_TAG_ENV];
-    process.env[MLX_AGENT_TAG_ENV] = 'mlx-agent-v0.3.11';
+    process.env[MLX_AGENT_TAG_ENV] = 'mlx-agent-v0.4.0';
     try {
       const managed = join(dir, 'mlx-agent');
-      // Cache holds the newer v0.4.0, but the pin wants exactly v0.3.0 —
+      // Cache holds the newer v0.5.0, but the pin wants exactly v0.4.0 —
       // an exact pin makes that an update (downgrade included).
       const s = await agentUpdateStatus({
-        probe: status({ managedTag: 'mlx-agent-v0.4.0', effectiveTag: 'mlx-agent-v0.4.0' }),
-        resolveTag: async () => 'mlx-agent-v0.3.11',
+        probe: status({ managedTag: 'mlx-agent-v0.5.0', effectiveTag: 'mlx-agent-v0.5.0' }),
+        resolveTag: async () => 'mlx-agent-v0.4.0',
         managedPath: managed,
       });
-      expect(s.latest).toBe('mlx-agent-v0.3.11');
+      expect(s.latest).toBe('mlx-agent-v0.4.0');
       expect(s.updateAvailable).toBe(true);
     } finally {
       if (saved === undefined) delete process.env[MLX_AGENT_TAG_ENV];
@@ -1674,14 +1674,14 @@ describe('agentUpdateStatus', () => {
   it('is satisfied when the pinned release is already cached', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'agent-pin-'));
     const saved = process.env[MLX_AGENT_TAG_ENV];
-    process.env[MLX_AGENT_TAG_ENV] = 'mlx-agent-v0.3.11';
+    process.env[MLX_AGENT_TAG_ENV] = 'mlx-agent-v0.4.0';
     try {
       const managed = join(dir, 'mlx-agent');
       const exe = process.platform === 'win32' ? '.exe' : '';
-      writeFileSync(join(dir, `mlx-agent-v0.3.11${exe}`), 'v0311');
+      writeFileSync(join(dir, `mlx-agent-v0.4.0${exe}`), 'v040');
       const s = await agentUpdateStatus({
-        probe: status({ managedTag: 'mlx-agent-v0.4.0', effectiveTag: 'mlx-agent-v0.3.11' }),
-        resolveTag: async () => 'mlx-agent-v0.3.11',
+        probe: status({ managedTag: 'mlx-agent-v0.5.0', effectiveTag: 'mlx-agent-v0.4.0' }),
+        resolveTag: async () => 'mlx-agent-v0.4.0',
         managedPath: managed,
       });
       expect(s.updateAvailable).toBe(false);
@@ -1704,13 +1704,13 @@ describe('applyAgentUpdate', () => {
       const managed = join(dir, 'mlx-agent');
       const { status: s, downloaded } = await applyAgentUpdate({
         probe: status(),
-        resolveTag: async () => 'mlx-agent-v0.3.11',
+        resolveTag: async () => 'mlx-agent-v0.4.0',
         managedPath: managed,
         download,
       });
-      expect(download).toHaveBeenCalledWith(managed, 'mlx-agent-v0.3.11');
+      expect(download).toHaveBeenCalledWith(managed, 'mlx-agent-v0.4.0');
       expect(downloaded).toBe(true);
-      expect(s.current).toBe('mlx-agent-v0.3.11');
+      expect(s.current).toBe('mlx-agent-v0.4.0');
       expect(s.updateAvailable).toBe(false);
     } finally {
       rmSync(dir, { recursive: true, force: true });
@@ -1720,8 +1720,8 @@ describe('applyAgentUpdate', () => {
   it('skips the download when already current', async () => {
     const download = vi.fn(async () => '/m/mlx-agent');
     const { downloaded } = await applyAgentUpdate({
-      probe: status({ managedTag: 'mlx-agent-v0.3.11', effectiveTag: 'mlx-agent-v0.3.11' }),
-      resolveTag: async () => 'mlx-agent-v0.3.11',
+      probe: status({ managedTag: 'mlx-agent-v0.4.0', effectiveTag: 'mlx-agent-v0.4.0' }),
+      resolveTag: async () => 'mlx-agent-v0.4.0',
       download,
     });
     expect(downloaded).toBe(false);
@@ -1740,18 +1740,18 @@ describe('applyAgentUpdate', () => {
       });
       const { status: s, downloaded } = await applyAgentUpdate({
         probe: status({ managedTag: undefined, effectiveTag: undefined, source: 'none', path: undefined }),
-        resolveTag: async () => 'mlx-agent-v0.3.11',
+        resolveTag: async () => 'mlx-agent-v0.4.0',
         managedPath: managed,
         download,
       });
       expect(downloaded).toBe(true);
-      expect(download).toHaveBeenNthCalledWith(1, managed, 'mlx-agent-v0.3.11');
+      expect(download).toHaveBeenNthCalledWith(1, managed, 'mlx-agent-v0.4.0');
       expect(download).toHaveBeenNthCalledWith(2, managed, undefined, undefined);
       // current reports the ACTUALLY installed tag, not the requested one —
       // and the update must still read as available: the installed release
       // trails latest, so callers must not claim "updated to latest".
       expect(s.current).toBe('mlx-agent-v0.2.0');
-      expect(s.latest).toBe('mlx-agent-v0.3.11');
+      expect(s.latest).toBe('mlx-agent-v0.4.0');
       expect(s.updateAvailable).toBe(true);
     } finally {
       rmSync(dir, { recursive: true, force: true });
@@ -1766,16 +1766,16 @@ describe('applyAgentUpdate', () => {
     const dir = mkdtempSync(join(tmpdir(), 'agent-update-'));
     try {
       const managed = join(dir, 'mlx-agent');
-      // Managed v0.4.0 with v0.5.0 latest whose fetch fails: the candidate
-      // walk may offer v0.3.0/v0.2.0, but anything at or below the install
+      // Managed v0.5.0 with v0.6.0 latest whose fetch fails: the candidate
+      // walk may offer v0.4.0/v0.2.0, but anything at or below the install
       // is a downgrade — the floor must reach the downloader.
       const { status: s } = await applyAgentUpdate({
-        probe: status({ managedTag: 'mlx-agent-v0.4.0', effectiveTag: 'mlx-agent-v0.4.0' }),
-        resolveTag: async () => 'mlx-agent-v0.5.0',
+        probe: status({ managedTag: 'mlx-agent-v0.5.0', effectiveTag: 'mlx-agent-v0.5.0' }),
+        resolveTag: async () => 'mlx-agent-v0.6.0',
         managedPath: managed,
         download,
       });
-      expect(download).toHaveBeenNthCalledWith(2, managed, undefined, 'mlx-agent-v0.4.0');
+      expect(download).toHaveBeenNthCalledWith(2, managed, undefined, 'mlx-agent-v0.5.0');
       // A pinned install whose managed cache is NEWER than the pin still
       // floors at the cache tag — unpinning must not expose a downgrade.
       const pinnedDownload = vi.fn(async (dest: string, tag?: string) => {
@@ -1785,20 +1785,20 @@ describe('applyAgentUpdate', () => {
       const saved = process.env[MLX_AGENT_TAG_ENV];
       try {
         // A pin naming an uninstalled tag keeps the update eligible; the
-        // floor is still the managed cache's v0.4.0, not the pin.
-        process.env[MLX_AGENT_TAG_ENV] = 'mlx-agent-v0.6.0';
+        // floor is still the managed cache's v0.5.0, not the pin.
+        process.env[MLX_AGENT_TAG_ENV] = 'mlx-agent-v0.7.0';
         await applyAgentUpdate({
-          probe: status({ managedTag: 'mlx-agent-v0.4.0', effectiveTag: 'mlx-agent-v0.3.11' }),
-          resolveTag: async () => 'mlx-agent-v0.5.0',
+          probe: status({ managedTag: 'mlx-agent-v0.5.0', effectiveTag: 'mlx-agent-v0.4.0' }),
+          resolveTag: async () => 'mlx-agent-v0.6.0',
           managedPath: managed,
           download: pinnedDownload,
         });
-        expect(pinnedDownload).toHaveBeenNthCalledWith(2, managed, undefined, 'mlx-agent-v0.4.0');
+        expect(pinnedDownload).toHaveBeenNthCalledWith(2, managed, undefined, 'mlx-agent-v0.5.0');
       } finally {
         if (saved === undefined) delete process.env[MLX_AGENT_TAG_ENV];
         else process.env[MLX_AGENT_TAG_ENV] = saved;
       }
-      expect(s.newestInstalled).toBe('mlx-agent-v0.4.0');
+      expect(s.newestInstalled).toBe('mlx-agent-v0.5.0');
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -1835,7 +1835,7 @@ describe('mlx agent update (run)', () => {
   it('update --check prints the status JSON and does not download', async () => {
     const updateStatus = vi.fn(async () => ({
       current: 'mlx-agent-v0.2.0',
-      latest: 'mlx-agent-v0.3.11',
+      latest: 'mlx-agent-v0.4.0',
       updateAvailable: true,
       managedPath: '/m/mlx-agent',
       pinned: 'managed' as const,
@@ -1845,7 +1845,7 @@ describe('mlx agent update (run)', () => {
     await run(['update', '--check'], { updateStatus, applyUpdate });
     expect(updateStatus).toHaveBeenCalledOnce();
     expect(applyUpdate).not.toHaveBeenCalled();
-    expect(JSON.parse(log.mock.calls[0]![0] as string)).toMatchObject({ latest: 'mlx-agent-v0.3.11' });
+    expect(JSON.parse(log.mock.calls[0]![0] as string)).toMatchObject({ latest: 'mlx-agent-v0.4.0' });
     expect(process.exitCode).toBe(0);
   });
 
@@ -1853,8 +1853,8 @@ describe('mlx agent update (run)', () => {
     const applyUpdate = vi.fn(async () => ({
       downloaded: true,
       status: {
-        current: 'mlx-agent-v0.3.11',
-        latest: 'mlx-agent-v0.3.11',
+        current: 'mlx-agent-v0.4.0',
+        latest: 'mlx-agent-v0.4.0',
         updateAvailable: false,
         managedPath: '/m/mlx-agent',
         pinned: 'managed' as const,
@@ -1862,7 +1862,7 @@ describe('mlx agent update (run)', () => {
       },
     }));
     await run(['update'], { applyUpdate });
-    expect(log).toHaveBeenCalledWith(expect.stringContaining('updated to mlx-agent-v0.3.11'));
+    expect(log).toHaveBeenCalledWith(expect.stringContaining('updated to mlx-agent-v0.4.0'));
     expect(process.exitCode).toBe(0);
   });
 
@@ -1871,7 +1871,7 @@ describe('mlx agent update (run)', () => {
       downloaded: true,
       status: {
         current: 'mlx-agent-v0.2.0',
-        latest: 'mlx-agent-v0.3.11',
+        latest: 'mlx-agent-v0.4.0',
         updateAvailable: true,
         managedPath: '/m/mlx-agent',
         pinned: 'managed' as const,
@@ -1880,7 +1880,7 @@ describe('mlx agent update (run)', () => {
     }));
     await run(['update'], { applyUpdate });
     expect(log).toHaveBeenCalledWith(expect.stringContaining('updated to mlx-agent-v0.2.0'));
-    expect(warn).toHaveBeenCalledWith(expect.stringContaining('mlx-agent-v0.3.11'));
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('mlx-agent-v0.4.0'));
     expect(process.exitCode).toBe(0);
   });
 
@@ -1892,7 +1892,7 @@ describe('mlx agent update (run)', () => {
       downloaded: true,
       status: {
         current: 'mlx-agent-v0.2.0',
-        latest: 'mlx-agent-v0.3.11',
+        latest: 'mlx-agent-v0.4.0',
         updateAvailable: true,
         managedPath: '/m/mlx-agent',
         pinned: 'managed' as const,
@@ -1910,7 +1910,7 @@ describe('mlx agent update (run)', () => {
     const last = log.mock.calls.at(-1)![0] as string;
     expect(JSON.parse(last)).toMatchObject({
       current: 'mlx-agent-v0.2.0',
-      latest: 'mlx-agent-v0.3.11',
+      latest: 'mlx-agent-v0.4.0',
       updateAvailable: true,
     });
   });
@@ -1919,8 +1919,8 @@ describe('mlx agent update (run)', () => {
     const applyUpdate = vi.fn(async () => ({
       downloaded: true,
       status: {
-        current: 'mlx-agent-v0.3.11',
-        latest: 'mlx-agent-v0.3.11',
+        current: 'mlx-agent-v0.4.0',
+        latest: 'mlx-agent-v0.4.0',
         updateAvailable: false,
         managedPath: '/m/mlx-agent',
         pinned: 'env' as const,

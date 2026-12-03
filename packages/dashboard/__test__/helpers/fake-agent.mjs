@@ -549,15 +549,16 @@ function commandRows(session) {
     ...(b.name === 'deep-research' ? { _meta: { workflowSource: 'builtin' } } : {}),
   }));
   for (const skill of c.skills ?? []) {
+    const scope = skill.scope ?? 'user';
     rows.push({
       name: skill.name,
       description: skill.description ?? '',
       input: skill.hint === undefined ? null : { hint: skill.hint },
       _meta: {
-        scope: 'user',
+        scope,
         path: `/skills/${skill.name}/SKILL.md`,
         bareName: skill.name,
-        qualifiedName: skill.qualifiedName ?? `user:${skill.name}`,
+        qualifiedName: skill.qualifiedName ?? `${scope}:${skill.name}`,
       },
     });
   }
