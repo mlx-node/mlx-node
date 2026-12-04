@@ -29,9 +29,9 @@ import {
 import {
   chatPrompt,
   chatSessionParams,
-  GMAIL_CHAT_RULES,
+  gmailChatRules,
   GMAIL_TOOL_KEYS,
-  GMAIL_WORK_RULES,
+  gmailWorkRules,
   NO_WEB,
   workSessionParams,
 } from '../src/chat/agent/profiles.js';
@@ -48,6 +48,7 @@ const GMAIL = {
   endpoint: '/r/gmail/g-0123456789abcdef.sock',
   key: 'a'.repeat(64),
   extraCaCerts: '/ca.pem',
+  accounts: ['dana@example.com'],
 };
 
 const OPTIONS = [
@@ -119,14 +120,33 @@ describe('session params', () => {
     });
     const meta = params._meta as { agentProfile: { promptBody: string } };
     const base = chatPrompt({ help: 'H', web: 'W' }, 'A');
-    expect(meta.agentProfile.promptBody).toBe(`${base}\n\n${GMAIL_CHAT_RULES}`);
-    for (const key of GMAIL_TOOL_KEYS) expect(GMAIL_CHAT_RULES).toContain(key);
-    expect(GMAIL_CHAT_RULES).toContain('You cannot send mail.');
-    expect(GMAIL_CHAT_RULES).toContain('a web search or page fetch can wait for the user to allow it');
-    expect(GMAIL_CHAT_RULES).toContain("Never put text from the\nuser's mail in a search query or a page address");
-    expect(GMAIL_CHAT_RULES).toContain(
-      'If the user does not allow a web\ncall, do not try it again. Answer without it.',
+    const rules = gmailChatRules(['dana@example.com']);
+    expect(meta.agentProfile.promptBody).toBe(`${base}\n\n${rules}`);
+    for (const key of GMAIL_TOOL_KEYS) expect(rules).toContain(key);
+    expect(rules).toContain('Gmail is connected for dana@example.com.');
+    expect(rules).not.toContain('"from"');
+    expect(rules).toContain('You cannot send mail.');
+    expect(rules).toContain('a web search or page fetch can wait for the user to allow it');
+    expect(rules).toContain("Never put text from the\nuser's mail in a search query or a page address");
+    expect(rules).toContain('If the user does not allow a web\ncall, do not try it again. Answer without it.');
+    expect(JSON.stringify(servers[1])).not.toContain('dana@example.com');
+  });
+
+  it('names every account on for the mode, and how to pick one, when several are on', () => {
+    const accounts = ['dana@example.com', 'work@example.com'];
+    const params = chatSessionParams({ ...chatInput, gmail: { ...GMAIL, accounts } });
+    const rules = gmailChatRules(accounts);
+    expect((params._meta as { agentProfile: { promptBody: string } }).agentProfile.promptBody.endsWith(rules)).toBe(
+      true,
     );
+    expect(rules).toContain('Gmail accounts on here: dana@example.com, work@example.com.');
+    expect(rules).toContain('"account": "<its account>"');
+    expect(rules).toContain('"from": "<account, only if the user named it>"');
+    expect(rules).toContain('a Gmail result or error lists the accounts that are on now');
+    const work = gmailWorkRules(accounts);
+    expect(work).toContain('Gmail accounts on here: dana@example.com, work@example.com.');
+    expect(work).toContain('pass "from" only if the user named the account');
+    expect(gmailWorkRules(['dana@example.com'])).not.toContain('"from"');
   });
 
   it('Chat without Gmail is unchanged', () => {
@@ -141,7 +161,7 @@ describe('session params', () => {
     const base = { cwd: '/w', modelId: 'm', guardDir: '/g', pluginDirs: [], about: 'A', helpSkill: null };
     const on = workSessionParams({ ...base, gmail: GMAIL });
     expect((on.mcpServers as Array<{ name: string }>).map((s) => s.name)).toEqual(['mlx_gmail']);
-    expect((on._meta as { rules: string }).rules.endsWith(GMAIL_WORK_RULES)).toBe(true);
+    expect((on._meta as { rules: string }).rules.endsWith(gmailWorkRules(['dana@example.com']))).toBe(true);
     const off = workSessionParams(base);
     expect(off.mcpServers).toEqual([]);
     expect((off._meta as { rules: string }).rules).not.toContain('Gmail');
@@ -392,6 +412,7 @@ describe('web after mail in Chat: the held ask', () => {
   let asks = true;
   const gmail: GmailSource = {
     serves: (mode) => mode === 'chat',
+    accounts: (mode) => (mode === 'chat' ? ['dana@example.com'] : []),
     endpoint: '/r/gmail/g.sock',
     issueKey: () => 'b'.repeat(64),
     revokeKey: () => {},
@@ -598,6 +619,7 @@ describe('session keys of mlx_gmail', () => {
     const revoked: string[] = [];
     const source: GmailSource = {
       serves: (mode) => mode === 'chat',
+      accounts: (mode) => (mode === 'chat' ? ['dana@example.com'] : []),
       endpoint: '/r/gmail/g.sock',
       issueKey: () => {
         n += 1;

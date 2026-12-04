@@ -1,13 +1,13 @@
 /**
- * The two reads `mlx_gmail` may ask the host for, made here with the token the host keeps in memory: a search (the
- * list, then each message's headers) and one thread as plain text. Only `GET` to `gmail.googleapis.com`; nothing here
+ * The two reads `mlx_gmail` may ask the host for, made here with an account's token the host keeps in memory: a
+ * search of one account (the list, then each message's headers) and one thread as plain text. Only `GET` to `gmail.googleapis.com`; nothing here
  * can send, draft or change mail. Every answer is one text of the `result-text` writers; every failure is a
  * `GMAIL_ERROR` code, never Google's own text.
  */
 
 import type { BrokerRequest } from '../gmail/broker-wire.js';
 import { googleRequest, list, record, text, type GoogleReply } from '../gmail/http.js';
-import { decodeEntities, header, messageText, messageTime } from '../gmail/message.js';
+import { decodeEntities, header, messageMs, messageText, messageTime } from '../gmail/message.js';
 import {
   formatErrorText,
   formatMessageBlock,
@@ -17,6 +17,7 @@ import {
   type GmailErrorCode,
   type GmailSearchItem,
   type GmailThreadMessage,
+  type GmailUnsearched,
 } from '../gmail/result-text.js';
 
 /** The thread text the model gets, headers and bodies together. */
@@ -53,16 +54,66 @@ class ReadFailure extends Error {
   }
 }
 
-/** One read for `mlx_gmail`: its result text, or a `GMAIL_ERROR` text. Never throws. */
-export async function readMail(request: BrokerRequest, token: string, deps: ReadDeps): Promise<string> {
+function failureCode(error: unknown): GmailErrorCode {
+  return error instanceof ReadFailure ? error.code : 'gmail-error';
+}
+
+/** One search of one account: its results, newest first as Gmail lists them, or the error code. Never throws. */
+export async function searchAccount(
+  token: string,
+  query: string,
+  max: number,
+  deps: ReadDeps,
+): Promise<SearchHit[] | { error: GmailErrorCode }> {
   try {
-    return request.tool === 'gmail_search'
-      ? await searchMail(token, request.query, request.max, deps)
-      : await readThread(token, request.threadId, deps);
+    return await searchMail(token, query, max, deps);
   } catch (error) {
-    return formatErrorText(error instanceof ReadFailure ? error.code : 'gmail-error');
+    return { error: failureCode(error) };
   }
 }
+
+/** One thread of one account as its result text (`account` named in it when given), or a `GMAIL_ERROR` text. */
+export async function readThreadText(
+  token: string,
+  threadId: string,
+  account: string | null,
+  deps: ReadDeps,
+): Promise<string> {
+  try {
+    return await readThread(token, threadId, account, deps);
+  } catch (error) {
+    return formatErrorText(failureCode(error));
+  }
+}
+
+/** One account's search of `mlx_gmail` as its result text: what a single account answers. */
+export async function readMail(
+  request: Extract<BrokerRequest, { tool: 'gmail_search' | 'gmail_read' }>,
+  token: string,
+  deps: ReadDeps,
+): Promise<string> {
+  if (request.tool === 'gmail_read') return readThreadText(token, request.threadId, null, deps);
+  const hits = await searchAccount(token, request.query, request.max, deps);
+  if (!Array.isArray(hits)) return formatErrorText(hits.error);
+  return searchText(
+    request.query,
+    hits.map(({ at: _at, ...hit }) => ({ ...hit, account: null })),
+  );
+}
+
+/** The search text, or `gmail-error` past {@link SEARCH_MAX_CHARS}. */
+export function searchText(
+  query: string,
+  items: ReadonlyArray<Omit<GmailSearchItem, 'n'>>,
+  accounts: readonly string[] = [],
+  unsearched: readonly GmailUnsearched[] = [],
+): string {
+  const out = formatSearchText(query, items, accounts, unsearched);
+  return out.length > SEARCH_MAX_CHARS ? formatErrorText('gmail-error') : out;
+}
+
+/** A search result of one account, before it is numbered and tagged. `at`: its time in ms, for ordering only. */
+export type SearchHit = Omit<GmailSearchItem, 'n' | 'account'> & { at: number | null };
 
 async function get(
   token: string,
@@ -86,7 +137,7 @@ async function get(
   return json;
 }
 
-async function searchMail(token: string, query: string, max: number, deps: ReadDeps): Promise<string> {
+async function searchMail(token: string, query: string, max: number, deps: ReadDeps): Promise<SearchHit[]> {
   const listed = await get(
     token,
     '/gmail/v1/users/me/messages',
@@ -101,8 +152,8 @@ async function searchMail(token: string, query: string, max: number, deps: ReadD
     .map((m) => text(m?.id))
     .filter(isGmailId)
     .slice(0, max);
-  const items = await Promise.all(
-    ids.map(async (id): Promise<Omit<GmailSearchItem, 'n'>> => {
+  return Promise.all(
+    ids.map(async (id): Promise<SearchHit> => {
       const message = await get(
         token,
         `/gmail/v1/users/me/messages/${id}`,
@@ -124,17 +175,15 @@ async function searchMail(token: string, query: string, max: number, deps: ReadD
         from: header(payload, 'From'),
         to: header(payload, 'To'),
         date: messageTime(message),
+        at: messageMs(message),
         subject: header(payload, 'Subject'),
         snippet: decodeEntities(text(message.snippet)),
       };
     }),
   );
-  const out = formatSearchText(query, items);
-  if (out.length > SEARCH_MAX_CHARS) throw new ReadFailure('gmail-error');
-  return out;
 }
 
-async function readThread(token: string, threadId: string, deps: ReadDeps): Promise<string> {
+async function readThread(token: string, threadId: string, account: string | null, deps: ReadDeps): Promise<string> {
   const thread = await get(token, `/gmail/v1/users/me/threads/${threadId}`, [['format', 'full']], deps);
   const raw = list(thread.messages)
     .map(record)
@@ -155,7 +204,7 @@ async function readThread(token: string, threadId: string, deps: ReadDeps): Prom
     };
   });
   const subject = header(record(raw[0]!.payload), 'Subject');
-  return threadText(threadId, subject, messages);
+  return threadText(threadId, subject, messages, THREAD_MAX_CHARS, account);
 }
 
 /** Cuts at most `max` characters without splitting a surrogate pair. */
@@ -176,6 +225,7 @@ export function threadText(
   subject: string,
   messages: readonly GmailThreadMessage[],
   max = THREAD_MAX_CHARS,
+  account: string | null = null,
 ): string {
   const total = messages.length;
   const blocks = messages.map((m, i) => formatMessageBlock(m, i + 1, total));
@@ -189,8 +239,8 @@ export function threadText(
     const last = messages[total - 1]!;
     const shell = formatMessageBlock({ ...last, text: '' }, total, total).length;
     const kept = { ...last, text: cutAt(last.text, max - shell - 1) };
-    return `${threadHead(threadId, subject, total, 1, true)}\n\n${formatMessageBlock(kept, total, total)}`;
+    return `${threadHead(threadId, subject, total, 1, true, account)}\n\n${formatMessageBlock(kept, total, total)}`;
   }
   const shown = blocks.slice(first);
-  return `${threadHead(threadId, subject, total, shown.length, false)}\n\n${shown.join('\n')}`;
+  return `${threadHead(threadId, subject, total, shown.length, false, account)}\n\n${shown.join('\n')}`;
 }

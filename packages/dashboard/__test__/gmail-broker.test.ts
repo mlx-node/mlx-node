@@ -43,14 +43,21 @@ async function connectedService(stall = false): Promise<{ service: GmailService;
   const root = mkdtempSync(join(tmpdir(), 'mlxgb-'));
   await writeGmailSettings(join(root, 'gmail.json'), {
     ...defaultGmailSettings(),
-    connected: true,
-    email: 'dana@example.com',
-    scopes: [SCOPE_READ, SCOPE_SEND],
-    useInChat: true,
-    useInWork: true,
+    accounts: [
+      {
+        email: 'dana@example.com',
+        scopes: [SCOPE_READ, SCOPE_SEND],
+        checkedAt: null,
+        useInChat: true,
+        useInWork: true,
+        ended: false,
+        cleanup: false,
+        addedAt: 1,
+      },
+    ],
   });
   const secrets = new MemoryGmailSecretStore();
-  secrets.value = '1//refresh';
+  secrets.items.set('gmail:dana@example.com', '1//refresh');
   const seen: Seen[] = [];
   const reply = (body: unknown): Response =>
     new Response(JSON.stringify(body), { status: 200, headers: { 'Content-Type': 'application/json' } });
@@ -107,7 +114,10 @@ describe('the host endpoint', () => {
   it('reads mail for a live key with the token it alone holds; nothing on disk holds a token', async () => {
     const { service, root, seen } = await connectedService();
     const key = service.issueKey('chat')!;
-    const text = await askBroker({ endpoint: service.endpoint, key }, { tool: 'gmail_search', query: 'hi', max: 5 });
+    const text = await askBroker(
+      { endpoint: service.endpoint, key },
+      { tool: 'gmail_search', query: 'hi', max: 5, account: null },
+    );
     expect(parseGmailResultText(text)).toMatchObject({ kind: 'search', results: [{ id: 'm1', subject: 'Hi' }] });
     expect(seen.filter((s) => s.path.startsWith('/gmail/')).every((s) => s.auth === `Bearer ${TOKEN}`)).toBe(true);
     for (const name of readdirSync(root, { recursive: true }).map(String)) {
@@ -121,7 +131,7 @@ describe('the host endpoint', () => {
   it('refuses a key it never gave and one it revoked; Gmail turned off for a mode revokes its keys', async () => {
     const { service } = await connectedService();
     const endpoint = service.endpoint;
-    const read = { tool: 'gmail_read', threadId: 't1' } as const;
+    const read = { tool: 'gmail_read', threadId: 't1', account: null } as const;
     expect(await askBroker({ endpoint, key: 'c'.repeat(64) }, read)).toBe(formatErrorText('needs-token'));
     const chat = service.issueKey('chat')!;
     const work = service.issueKey('work')!;
@@ -132,30 +142,40 @@ describe('the host endpoint', () => {
     await service.close();
   });
 
-  it('has no request that sends, drafts or changes mail: anything but the two reads is a bad request', async () => {
+  it('has no request that sends or changes mail: anything but the three tools, exactly, is a bad request', async () => {
     const { service, seen } = await connectedService();
     const key = service.issueKey('chat')!;
     const before = seen.length;
     const lines = [
       `${JSON.stringify({ v: 1, key, request: { tool: 'gmail_send', to: 'x@y.co', body: 'b' } })}\n`,
       `${JSON.stringify({ v: 1, key, request: { tool: 'gmail_draft', to: 'x@y.co' } })}\n`,
-      `${JSON.stringify({ v: 1, key, request: { tool: 'gmail_read', threadId: 't1', send: true } })}\n`,
-      `${JSON.stringify({ v: 1, key, request: { tool: 'gmail_search', query: 'x', max: 5 }, path: '/send' })}\n`,
+      `${JSON.stringify({ v: 1, key, request: { tool: 'gmail_draft', threadId: null, from: null, to: 'x@y.co' } })}\n`,
+      `${JSON.stringify({ v: 1, key, request: { tool: 'gmail_read', threadId: 't1', account: null, send: true } })}\n`,
+      `${JSON.stringify({ v: 1, key, request: { tool: 'gmail_read', threadId: 't1' } })}\n`,
+      `${JSON.stringify({ v: 1, key, request: { tool: 'gmail_read', threadId: 't1', account: 'Dana@Example.com' } })}\n`,
+      `${JSON.stringify({ v: 1, key, request: { tool: 'gmail_search', query: 'x', max: 5, account: null }, path: '/send' })}\n`,
       'not json\n',
     ];
     for (const line of lines)
       expect(await raw(service.endpoint, line)).toBe(`${JSON.stringify({ text: formatErrorText('bad-request') })}\n`);
     expect(seen.slice(before)).toEqual([]);
+    // A draft asks only which account it goes out from: no Google call.
+    const draft = await askBroker(
+      { endpoint: service.endpoint, key },
+      { tool: 'gmail_draft', threadId: null, from: null },
+    );
+    expect(parseGmailResultText(draft)).toEqual({ kind: 'draft', from: 'dana@example.com' });
+    expect(seen.slice(before)).toEqual([]);
     expect(seen.every((s) => s.method === 'GET' || s.path === '/token')).toBe(true);
-    expect(parseAsk(askLine(key, { tool: 'gmail_search', query: 'x', max: 26 }))).toBeNull();
-    expect(parseAsk(askLine(key, { tool: 'gmail_read', threadId: '../send' }))).toBeNull();
+    expect(parseAsk(askLine(key, { tool: 'gmail_search', query: 'x', max: 26, account: null }))).toBeNull();
+    expect(parseAsk(askLine(key, { tool: 'gmail_read', threadId: '../send', account: null }))).toBeNull();
     await service.close();
   });
 
   it('cuts off a request past its cap with no reply', async () => {
     const { service } = await connectedService();
     const key = service.issueKey('chat')!;
-    const big = `{"v":1,"key":"${key}","request":{"tool":"gmail_search","query":"${'x'.repeat(REQUEST_MAX_BYTES)}","max":1}}\n`;
+    const big = `{"v":1,"key":"${key}","request":{"tool":"gmail_search","query":"${'x'.repeat(REQUEST_MAX_BYTES)}","max":1,"account":null}}\n`;
     expect(await raw(service.endpoint, big)).toBe('');
     await service.close();
   });
@@ -163,7 +183,10 @@ describe('the host endpoint', () => {
   it('quit aborts a read Google has not answered, and the client hears at once', async () => {
     const { service, seen } = await connectedService(true);
     const key = service.issueKey('chat')!;
-    const asking = askBroker({ endpoint: service.endpoint, key }, { tool: 'gmail_search', query: 'x', max: 1 });
+    const asking = askBroker(
+      { endpoint: service.endpoint, key },
+      { tool: 'gmail_search', query: 'x', max: 1, account: null },
+    );
     for (let i = 0; i < 200 && !seen.some((s) => s.path === '/gmail/v1/users/me/messages'); i++) {
       await new Promise((resolve) => setTimeout(resolve, 5));
     }
@@ -199,7 +222,7 @@ describe('the endpoint folder', () => {
     expect(existsSync(stale)).toBe(false);
     expect(existsSync(firstPath)).toBe(true);
     const key = first.issue('chat')!;
-    expect(await askBroker({ endpoint: firstPath, key }, { tool: 'gmail_read', threadId: 't1' })).toBe(
+    expect(await askBroker({ endpoint: firstPath, key }, { tool: 'gmail_read', threadId: 't1', account: null })).toBe(
       'GMAIL_DRAFT shown',
     );
     await first.close();
@@ -228,7 +251,9 @@ describe('the endpoint path', () => {
     const folder = join(endpoint, '..');
     expect(lstatSync(folder).mode & 0o777).toBe(0o700);
     const key = broker.issue('chat')!;
-    expect(await askBroker({ endpoint, key }, { tool: 'gmail_read', threadId: 't1' })).toBe('GMAIL_DRAFT shown');
+    expect(await askBroker({ endpoint, key }, { tool: 'gmail_read', threadId: 't1', account: null })).toBe(
+      'GMAIL_DRAFT shown',
+    );
     await broker.close();
     expect(() => lstatSync(folder)).toThrow();
   });

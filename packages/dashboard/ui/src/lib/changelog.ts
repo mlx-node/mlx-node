@@ -71,6 +71,11 @@ export const CHANGELOG: readonly ChangelogEntry[] = [
         pr: 486,
       },
       {
+        type: 'new',
+        text: 'Connect up to 5 Gmail accounts. A search covers all of them, and each draft shows the account it is sent from.',
+        pr: 487,
+      },
+      {
         type: 'improved',
         text: 'Settings has a new Integrations tab for Gmail and GitHub. The GitHub sign-in moved there from Coding.',
         pr: 486,

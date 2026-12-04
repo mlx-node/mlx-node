@@ -26,9 +26,17 @@ import type { ChatHostState, ChatMode, ThinkingLevel } from '../../lib/chat-type
 import { formatBytes } from '../../lib/format';
 import { startGmailSignIn } from '../../lib/gmail-connect';
 import { GMAIL } from '../../lib/gmail-strings';
-import type { GmailState } from '../../lib/gmail-types';
+import type { GmailAccount, GmailState } from '../../lib/gmail-types';
 import { GMAIL_SETTINGS_PATH } from '../../lib/gmail-view';
-import { gmailPageView, gmailRow, type GmailRowView, storeText } from '../../lib/gmail-view';
+import {
+  accountIssue,
+  attentionText,
+  connectTarget,
+  gmailPageView,
+  gmailRow,
+  type GmailRowView,
+  storeText,
+} from '../../lib/gmail-view';
 import { PROVIDERS } from '../../lib/providers-strings';
 import type { ProviderId, ProvidersResponse, ProviderState, SearchProviderId } from '../../lib/providers-types';
 import { CRAWLER_BODIES, type CrawlerValue, crawlerValue, SEARCH_IDS } from '../../lib/providers-view';
@@ -812,20 +820,44 @@ function gmailCaption(gmail: GmailState, error: string | null): Caption {
   if (view === 'access-ended') return { text: GMAIL.endedText, tone: 'warning' };
   if (view === 'keychain-error') return { text: storeText(GMAIL.draftKeychain), tone: 'warning' };
   if (view === 'no-read') return { text: GMAIL.noReadTitle, tone: 'warning' };
-  return null;
+  const attention = view === 'connected' ? attentionText(gmail) : null;
+  return attention === null ? null : { text: attention, tone: 'warning' };
+}
+
+/** One account of the panel: what keeps it off at the end, else read only and whether this mode has it off. */
+function accountItem(account: GmailAccount, mode: ChatMode): { end?: string; endTone?: 'warning'; note?: string } {
+  const issue = accountIssue(account);
+  if (issue !== null) return { end: issue, endTone: 'warning' };
+  const notes: string[] = [];
+  if (!(mode === 'chat' ? account.useInChat : account.useInWork))
+    notes.push(mode === 'chat' ? GMAIL.menuOffChat : GMAIL.menuOffWork);
+  if (!account.canSend) notes.push(GMAIL.menuReadOnly);
+  return notes.length === 0 ? {} : { note: notes.join(' · ') };
 }
 
 /**
- * The Gmail panel. Connected: On and Off for the whole app (both switches), the account, Gmail settings. Else Connect
- * (or Connect again) and Gmail settings. A pick is busy until the live state shows it.
+ * The Gmail panel. Connected: On and Off for the whole app (both switches of every account), each account, Gmail
+ * settings. Else Connect (or Connect again) and Gmail settings. A pick is busy until the live state shows it.
  */
-function GmailPanel({ gmail, row, open }: { gmail: GmailState; row: GmailRowView; open: boolean }): ReactElement {
+function GmailPanel({
+  gmail,
+  row,
+  mode,
+  open,
+}: {
+  gmail: GmailState;
+  row: GmailRowView;
+  mode: ChatMode;
+  open: boolean;
+}): ReactElement {
   const navigate = useNavigate();
   const [busy, setBusy] = useState<boolean | null>(null);
   const [error, setError] = useState<string | null>(null);
   const mounted = useMounted();
-  const both = gmail.useInChat && gmail.useInWork;
-  const neither = !gmail.useInChat && !gmail.useInWork;
+  // The pick without an account sets every account whose access did not end.
+  const held = gmail.accounts.filter((account) => account.status !== 'access-ended');
+  const both = held.length > 0 && held.every((account) => account.useInChat && account.useInWork);
+  const neither = held.every((account) => !account.useInChat && !account.useInWork);
 
   useEffect(() => {
     if (busy !== null && (busy ? both : neither)) setBusy(null);
@@ -867,14 +899,17 @@ function GmailPanel({ gmail, row, open }: { gmail: GmailState; row: GmailRowView
               ))}
             </MenuGroup>
             <MenuSeparator />
-            <MenuItem
-              label={gmail.email ?? ''}
-              note={gmail.canSend ? undefined : GMAIL.menuReadOnly}
-              onSelect={() => navigate(GMAIL_SETTINGS_PATH)}
-            />
+            {gmail.accounts.map((account) => (
+              <MenuItem
+                key={account.email}
+                label={account.email}
+                {...accountItem(account, mode)}
+                onSelect={() => navigate(GMAIL_SETTINGS_PATH)}
+              />
+            ))}
           </>
         ) : view === 'keychain-error' ? null : (
-          <MenuItem label={connectLabel} onSelect={() => void startGmailSignIn('connect', view === 'no-read')} />
+          <MenuItem label={connectLabel} onSelect={() => void startGmailSignIn('connect', connectTarget(gmail))} />
         )}
         <MenuSeparator />
         <MenuItem label={GMAIL.settings} note={GMAIL.settingsNote} onSelect={() => navigate(GMAIL_SETTINGS_PATH)} />
@@ -1092,7 +1127,7 @@ export function ComposerMenu({
               endTone={mail.endTone}
               name={mail.name}
             >
-              <GmailPanel gmail={gmail} row={mail} open={shown} />
+              <GmailPanel gmail={gmail} row={mail} mode={mode} open={shown} />
             </MenuSub>
           ) : null}
         </>

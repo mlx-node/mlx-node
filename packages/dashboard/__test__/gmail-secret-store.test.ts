@@ -33,7 +33,8 @@ vi.mock('@napi-rs/keyring', () => ({
   },
 }));
 
-const { KeyringGmailSecretStore, secretStoreName } = await import('../src/chat/gmail-account/secrets.js');
+const { gmailKeychainAccount, KeyringGmailSecretStore, secretStoreName } =
+  await import('../src/chat/gmail-account/secrets.js');
 const { sendError } = await import('../src/chat/gmail-account/service.js');
 
 beforeEach(() => {
@@ -43,13 +44,15 @@ beforeEach(() => {
 });
 
 describe('KeyringGmailSecretStore', () => {
-  it('pins the Secret Service on every entry and keeps the token under mlx-node / gmail', async () => {
+  it('pins the Secret Service on every entry and keeps each token under mlx-node / gmail:<address>', async () => {
     const store = new KeyringGmailSecretStore();
-    await store.set('1//refresh');
-    expect(await store.get()).toBe('1//refresh');
-    expect([...keyring.items.keys()]).toEqual(['mlx-node/gmail']);
-    await store.delete();
-    expect(await store.get()).toBeNull();
+    await store.set(gmailKeychainAccount('dana@example.com'), '1//refresh');
+    await store.set(gmailKeychainAccount('sam@example.com'), '1//other');
+    expect(await store.get('gmail:dana@example.com')).toBe('1//refresh');
+    expect([...keyring.items.keys()]).toEqual(['mlx-node/gmail:dana@example.com', 'mlx-node/gmail:sam@example.com']);
+    await store.delete('gmail:dana@example.com');
+    expect(await store.get('gmail:dana@example.com')).toBeNull();
+    expect(await store.get('gmail:sam@example.com')).toBe('1//other');
     expect(keyring.made.every((m) => JSON.stringify(m.options) === '{"linux":{"store":"secret-service"}}')).toBe(true);
   });
 
@@ -64,8 +67,8 @@ describe('KeyringGmailSecretStore', () => {
     keyring.noStore = true;
     const store = new KeyringGmailSecretStore();
     await expect(store.probe()).rejects.toThrow();
-    await expect(store.get()).rejects.toThrow();
-    await expect(store.set('1//refresh')).rejects.toThrow();
+    await expect(store.get('gmail:dana@example.com')).rejects.toThrow();
+    await expect(store.set('gmail:dana@example.com', '1//refresh')).rejects.toThrow();
     expect(keyring.items.size).toBe(0);
   });
 });

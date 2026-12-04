@@ -7,6 +7,9 @@
 import type { GmailService } from '../../chat/gmail-account/service.js';
 import { guarded } from '../../chat/route-errors.js';
 import {
+  gmailAccountInput,
+  gmailConnectInput,
+  gmailDisconnectInput,
   gmailConversationParam,
   gmailDraftParams,
   gmailSendInput,
@@ -31,17 +34,11 @@ export function handleGmailState(ctx: MainApiContext, req: ApiRequest): Promise<
 }
 
 export function handleGmailConnect(ctx: MainApiContext, req: ApiRequest): Promise<unknown> {
-  return guarded('gmail', () => {
-    noBody(req.body);
-    return service(ctx).connect('connect');
-  });
+  return guarded('gmail', () => service(ctx).connect('connect', gmailConnectInput(requireBody(req)).account ?? null));
 }
 
 export function handleGmailAllowSend(ctx: MainApiContext, req: ApiRequest): Promise<unknown> {
-  return guarded('gmail', () => {
-    noBody(req.body);
-    return service(ctx).connect('allow-send');
-  });
+  return guarded('gmail', () => service(ctx).connect('allow-send', gmailAccountInput(requireBody(req)).account));
 }
 
 export function handleGmailConnectOpen(ctx: MainApiContext, req: ApiRequest): Promise<unknown> {
@@ -63,10 +60,7 @@ export function handleGmailSwitches(ctx: MainApiContext, req: ApiRequest): Promi
 }
 
 export function handleGmailDisconnect(ctx: MainApiContext, req: ApiRequest): Promise<unknown> {
-  return guarded('gmail', () => {
-    noBody(req.body);
-    return service(ctx).disconnect();
-  });
+  return guarded('gmail', () => service(ctx).disconnect(gmailDisconnectInput(requireBody(req)).account ?? null));
 }
 
 export function handleGmailDrafts(ctx: MainApiContext, req: ApiRequest): Promise<unknown> {

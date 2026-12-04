@@ -501,6 +501,12 @@ export function localTime(ms: number): string {
 
 /** The message time: Gmail's `internalDate` (epoch ms as digits), else the `Date` header. */
 export function messageTime(message: Record<string, unknown>): string {
+  const ms = messageMs(message);
+  return ms === null ? '' : localTime(ms);
+}
+
+/** The message's time in ms since the epoch: Gmail's `internalDate`, else its Date header; null when neither reads. */
+export function messageMs(message: Record<string, unknown>): number | null {
   const internal = text(message.internalDate);
   if (internal !== '' && internal.length <= 16) {
     let digits = true;
@@ -508,8 +514,11 @@ export function messageTime(message: Record<string, unknown>): string {
       const c = internal.charCodeAt(i);
       if (c < 48 || c > 57) digits = false;
     }
-    if (digits) return localTime(Number(internal));
+    if (digits) {
+      const ms = Number(internal);
+      return ms > 0 ? ms : null;
+    }
   }
   const parsed = Date.parse(header(record(message.payload), 'Date'));
-  return Number.isFinite(parsed) ? localTime(parsed) : '';
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
 }

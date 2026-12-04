@@ -16,7 +16,14 @@ import {
   useGmailConnect,
 } from '../lib/gmail-connect';
 import { GMAIL } from '../lib/gmail-strings';
-import { dialogShows, GMAIL_SETTINGS_PATH, gmailPageView, outcomeText, SHOW_UNVERIFIED_NOTE } from '../lib/gmail-view';
+import {
+  connectTarget,
+  dialogShows,
+  GMAIL_SETTINGS_PATH,
+  gmailPageView,
+  outcomeText,
+  SHOW_UNVERIFIED_NOTE,
+} from '../lib/gmail-view';
 import { useChatHost } from '../pages/chat/use-chat-host';
 import { type AppCommand, useCommands } from './commands';
 import styles from './gmail-connect-dialog.module.css';
@@ -37,6 +44,7 @@ export function GmailConnectDialog(): ReactElement {
   }, [gmail]);
 
   const view = gmail === null ? null : gmailPageView(gmail);
+  const target = gmail === null ? null : connectTarget(gmail);
   const commands = useMemo((): AppCommand[] => {
     if (view === null || view === 'unavailable') return [];
     const list: AppCommand[] = [];
@@ -47,7 +55,7 @@ export function GmailConnectDialog(): ReactElement {
         group: GMAIL.commandGroup,
         keywords: ['gmail', 'email', 'mail', 'google', 'sign in'],
         icon: createElement(Mail, { size: 16, strokeWidth: 1.75 }),
-        run: () => void startGmailSignIn('connect'),
+        run: () => void startGmailSignIn('connect', target),
       });
     }
     list.push({
@@ -59,19 +67,29 @@ export function GmailConnectDialog(): ReactElement {
       run: () => void navigate(GMAIL_SETTINGS_PATH),
     });
     return list;
-  }, [view, navigate]);
+  }, [view, target, navigate]);
   useCommands(commands);
 
   const open = dialogShows(flow, origin);
   const purpose = flow.phase === 'closed' ? 'connect' : flow.purpose;
-  const email = gmail?.email ?? null;
-  const asks = purpose === 'connect' ? GMAIL.dialogConnect : fill(GMAIL.dialogAllowSend, { email: email ?? '' });
+  const account = flow.phase === 'closed' ? null : flow.account;
+  const asks =
+    purpose === 'allow-send'
+      ? fill(GMAIL.dialogAllowSend, { email: account ?? '' })
+      : account === null
+        ? GMAIL.dialogConnect
+        : fill(GMAIL.dialogConnectAgain, { email: account });
 
   let title: string = GMAIL.dialogTitle;
   let body: ReactElement;
   if (flow.phase === 'ended' || flow.phase === 'refused') {
-    title = purpose === 'connect' ? GMAIL.outcomeTitle : GMAIL.outcomeTitleSend;
-    const text = flow.phase === 'ended' ? outcomeText(flow.outcome, email) : flow.message;
+    title =
+      purpose === 'allow-send'
+        ? GMAIL.outcomeTitleSend
+        : account === null && gmail?.status === 'connected'
+          ? GMAIL.outcomeTitleAdd
+          : GMAIL.outcomeTitle;
+    const text = flow.phase === 'ended' ? outcomeText(flow.outcome, account) : flow.message;
     const blocked = flow.phase === 'ended' && flow.outcome === 'blocked';
     body = (
       <div className={styles.body}>
@@ -82,7 +100,7 @@ export function GmailConnectDialog(): ReactElement {
           <Button type="button" variant="ghost" onClick={cancelGmailSignIn}>
             {GMAIL.close}
           </Button>
-          <Button type="button" variant="primary" onClick={() => void startGmailSignIn(purpose)}>
+          <Button type="button" variant="primary" onClick={() => void startGmailSignIn(purpose, account)}>
             {blocked ? GMAIL.useAnotherAccount : GMAIL.tryAgain}
           </Button>
         </div>

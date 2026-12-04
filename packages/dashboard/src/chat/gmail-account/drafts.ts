@@ -1,6 +1,6 @@
 /**
  * `gmail-drafts/<conversation id>.json` (0600): what became of each `gmail_draft` call of a conversation, by tool call
- * id: sent (Gmail's message and thread ids, the time, and To, Cc, Subject and body as they were sent), unknown (Send
+ * id: sent (the account, Gmail's message and thread ids, the time, and To, Cc, Subject and body as they were sent), unknown (Send
  * was pressed and the request may have reached Gmail; written before the request goes) or discarded. The model's
  * draft stays in the agent's session file. Removed with the conversation.
  *
@@ -17,6 +17,7 @@ import { join } from 'node:path';
 import { isGmailId } from '../gmail/result-text.js';
 import { writeFileAtomic } from '../paths.js';
 import { safeId } from '../permission-log.js';
+import { accountId } from './settings.js';
 import type { GmailDraftRecord } from './types.js';
 
 export const FILE_TEXT_BUDGET = 8 * 1024 * 1024;
@@ -62,12 +63,14 @@ function readRecord(value: unknown): GmailDraftRecord | null {
   if (r.state === 'discarded') return isTime(r.at) ? { state: 'discarded', at: r.at } : null;
   if ((r.state !== 'sent' && r.state !== 'unknown') || !isTime(r.at)) return null;
   if (typeof r.to !== 'string' || r.to.length > FIELD_MAX) return null;
+  const account = accountId(r.account);
+  if (account === null || account !== r.account) return null;
   let record: Extract<GmailDraftRecord, { to: string }>;
-  if (r.state === 'unknown') record = { state: 'unknown', to: r.to, at: r.at };
+  if (r.state === 'unknown') record = { state: 'unknown', account, to: r.to, at: r.at };
   else {
     if (typeof r.messageId !== 'string' || !isGmailId(r.messageId)) return null;
     if (typeof r.threadId !== 'string' || !isGmailId(r.threadId)) return null;
-    record = { state: 'sent', messageId: r.messageId, threadId: r.threadId, to: r.to, at: r.at };
+    record = { state: 'sent', account, messageId: r.messageId, threadId: r.threadId, to: r.to, at: r.at };
   }
   if (
     typeof r.cc === 'string' &&

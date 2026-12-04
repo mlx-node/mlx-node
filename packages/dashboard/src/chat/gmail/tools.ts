@@ -1,15 +1,15 @@
 /**
- * The three tools of the `mlx_gmail` server. There is no send tool: `gmail_draft` makes no Google call, and only the
- * user's Send button in Portato sends mail. Arguments are read leniently where that is safe (small models send sloppy
+ * The three tools of the `mlx_gmail` server. There is no send tool: `gmail_draft` makes no Google call (it asks the
+ * host only which account the draft goes out from), and only the user's Send button in Portato sends mail. Arguments are read leniently where that is safe (small models send sloppy
  * input); every result is one text written by the `result-text` writers, and every failure is a `GMAIL_ERROR` code:
- * nothing is rethrown and nothing reaches stderr. This process holds no Google token and calls no Google host: a
- * search or a read is asked of the Portato host over its local socket with the session's key (`broker-client.ts`),
- * and the host answers with the result text.
+ * nothing is rethrown and nothing reaches stderr. This process holds no Google token and calls no Google host: each
+ * call is asked of the Portato host over its local socket with the session's key (`broker-client.ts`), and the host
+ * answers with the result text. Which accounts a call may reach is the host's to decide, at each call.
  */
 
 import { askBroker, type BrokerTarget } from './broker-client.js';
 import { isKeyText, type BrokerRequest } from './broker-wire.js';
-import { formatDraftText, formatErrorText, isGmailId } from './result-text.js';
+import { formatErrorText, isGmailId } from './result-text.js';
 
 export const DEFAULT_MAX = 10;
 export const MAX_RESULTS = 25;
@@ -20,7 +20,7 @@ export const TOOL_DEFINITIONS = [
   {
     name: 'gmail_search',
     description:
-      "Search the user's Gmail with Gmail search words (from:, to:, subject:, is:unread, newer_than:2d, has:attachment). Returns sender, subject, date, unread, a short excerpt and the thread id of each email.",
+      "Search the user's Gmail with Gmail search words (from:, to:, subject:, is:unread, newer_than:2d, has:attachment). Returns sender, subject, date, unread, a short excerpt and the thread id of each email. Searches every account that is on unless account is given; with several accounts each email names its account.",
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -28,18 +28,22 @@ export const TOOL_DEFINITIONS = [
       properties: {
         query: { type: 'string', minLength: 1, maxLength: MAX_QUERY_CHARS, description: 'Gmail search words' },
         max: { type: 'integer', minimum: 1, maximum: MAX_RESULTS, description: 'How many emails. Default 10' },
+        account: { type: 'string', maxLength: 320, description: 'Search only this account (its email address)' },
       },
     },
   },
   {
     name: 'gmail_read',
     description:
-      'Read one email thread as plain text: each message with sender, date and attachment names, newest last. Takes a thread id from gmail_search.',
+      'Read one email thread as plain text: each message with sender, date and attachment names, newest last. Takes a thread id from gmail_search, and its account when the result names one.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
       required: ['threadId'],
-      properties: { threadId: { type: 'string', maxLength: 64, description: 'The thread id' } },
+      properties: {
+        threadId: { type: 'string', maxLength: 64, description: 'The thread id' },
+        account: { type: 'string', maxLength: 320, description: 'The account of the thread, from gmail_search' },
+      },
     },
   },
   {
@@ -56,6 +60,10 @@ export const TOOL_DEFINITIONS = [
         subject: { type: 'string', description: 'For a reply: Re: and the subject of the thread' },
         body: { type: 'string', description: 'The text of the email' },
         threadId: { type: 'string', description: 'For a reply: the thread id' },
+        from: {
+          type: 'string',
+          description: 'The account to send from (its email address). A reply uses its thread account',
+        },
       },
     },
   },
@@ -109,41 +117,75 @@ function digitsOnly(value: string): boolean {
   return true;
 }
 
+/**
+ * An account the model named: trimmed and lowercased; null when it named none. A value that is not an address is
+ * `false`: the call is a bad request.
+ */
+function accountArg(value: unknown): string | null | false {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== 'string') return false;
+  const id = value.trim().toLowerCase();
+  if (id === '') return null;
+  if (id.length < 3 || id.length > 320) return false;
+  let at = 0;
+  for (let i = 0; i < id.length; i++) {
+    const c = id.charCodeAt(i);
+    if (c <= 0x20 || c >= 0x7f || c === 0x3c || c === 0x3e || c === 0x22 || c === 0x2c) return false;
+    if (c === 0x40) at += 1;
+  }
+  return at === 1 && !id.startsWith('@') && !id.endsWith('@') ? id : false;
+}
+
 /** Search arguments, or null for a missing or empty query. `max` is clamped to 1…25; anything unreadable is 10. */
-export function searchArgs(args: unknown): { query: string; max: number } | null {
+export function searchArgs(args: unknown): { query: string; max: number; account: string | null } | null {
   const r = record(args);
   if (r === null || typeof r.query !== 'string') return null;
   const query = Array.from(r.query.trim()).slice(0, MAX_QUERY_CHARS).join('');
   if (query === '') return null;
+  const account = accountArg(r.account);
+  if (account === false) return null;
   let max: number | null = null;
   if (typeof r.max === 'number' && Number.isFinite(r.max)) max = Math.trunc(r.max);
   else if (typeof r.max === 'string' && digitsOnly(r.max.trim())) max = Number(r.max.trim());
-  return { query, max: max === null ? DEFAULT_MAX : Math.min(MAX_RESULTS, Math.max(1, max)) };
+  return { query, max: max === null ? DEFAULT_MAX : Math.min(MAX_RESULTS, Math.max(1, max)), account };
 }
 
-/** The thread id, or null. A model may write `thread_id` or `id`. */
-export function readArgs(args: unknown): string | null {
+/** The thread id and account, or null. A model may write `thread_id` or `id`. */
+export function readArgs(args: unknown): { threadId: string; account: string | null } | null {
   const r = record(args);
   if (r === null) return null;
   const raw = [r.threadId, r.thread_id, r.id].find((v) => typeof v === 'string');
   const id = typeof raw === 'string' ? raw.trim() : '';
-  return isGmailId(id) ? id : null;
+  const account = accountArg(r.account);
+  return isGmailId(id) && account !== false ? { threadId: id, account } : null;
 }
 
-/** A draft needs a text `to`, `subject` and `body`; `cc` and `threadId` may be missing. */
-export function draftArgs(args: unknown): boolean {
+/**
+ * A draft needs a text `to`, `subject` and `body`; `cc`, `threadId` and `from` may be missing. Its thread and account
+ * are what the host is asked about; null for input that does not fit.
+ */
+export function draftArgs(args: unknown): { threadId: string | null; from: string | null } | null {
   const r = record(args);
-  if (r === null) return false;
+  if (r === null) return null;
   const ok = (v: unknown, optional: boolean): boolean =>
     v === undefined || v === null ? optional : typeof v === 'string';
-  return (
-    typeof r.to === 'string' &&
-    r.to.trim() !== '' &&
-    ok(r.subject, false) &&
-    ok(r.body, false) &&
-    ok(r.cc, true) &&
-    ok(r.threadId, true)
-  );
+  if (
+    !(
+      typeof r.to === 'string' &&
+      r.to.trim() !== '' &&
+      ok(r.subject, false) &&
+      ok(r.body, false) &&
+      ok(r.cc, true) &&
+      ok(r.threadId, true)
+    )
+  ) {
+    return null;
+  }
+  const from = accountArg(r.from ?? r.account);
+  if (from === false) return null;
+  const thread = typeof r.threadId === 'string' ? r.threadId.trim() : '';
+  if (thread !== '' && !isGmailId(thread)) return null;
+  return { threadId: thread === '' ? null : thread, from };
 }
 
 export interface GmailDeps {
@@ -168,21 +210,25 @@ export class GmailTools {
   }
 
   async call(name: string, args: unknown): Promise<string> {
-    if (name === 'gmail_draft') return draftArgs(args) ? formatDraftText() : formatErrorText('bad-request');
+    if (name === 'gmail_draft') {
+      const parsed = draftArgs(args);
+      if (parsed === null) return formatErrorText('bad-request');
+      return this.run({ tool: 'gmail_draft', threadId: parsed.threadId, from: parsed.from });
+    }
     if (name === 'gmail_search') {
       const parsed = searchArgs(args);
       if (parsed === null) return formatErrorText('bad-request');
-      return this.run({ tool: 'gmail_search', query: parsed.query, max: parsed.max });
+      return this.run({ tool: 'gmail_search', query: parsed.query, max: parsed.max, account: parsed.account });
     }
     if (name === 'gmail_read') {
-      const threadId = readArgs(args);
-      if (threadId === null) return formatErrorText('bad-request');
-      return this.run({ tool: 'gmail_read', threadId });
+      const parsed = readArgs(args);
+      if (parsed === null) return formatErrorText('bad-request');
+      return this.run({ tool: 'gmail_read', threadId: parsed.threadId, account: parsed.account });
     }
     return formatErrorText('bad-request');
   }
 
-  /** One read asked of the host, at most {@link MAX_CALLS_IN_FLIGHT} at a time; no key or endpoint is `needs-token`. */
+  /** One call asked of the host, at most {@link MAX_CALLS_IN_FLIGHT} at a time; no key or endpoint is `needs-token`. */
   private async run(request: BrokerRequest): Promise<string> {
     if (this.config.endpoint === '' || this.config.key === '') return formatErrorText('needs-token');
     if (this.inFlight >= MAX_CALLS_IN_FLIGHT) return formatErrorText('rate-limited');

@@ -1,7 +1,8 @@
 /**
- * The host's side of `mlx_gmail`: a local socket that answers only the two reads (search, read a thread) for a live
- * session key, and makes the Google calls itself with the token the host keeps in memory. No Google token is ever
- * written to disk or sent to the agent; no request can send, draft or change mail (Send stays the page's route).
+ * The host's side of `mlx_gmail`: a local socket that answers only the two reads (search, read a thread) and the
+ * draft's account question for a live session key, and makes the Google calls itself with the tokens the host keeps
+ * in memory. No Google token is ever written to disk or sent to the agent; no request can send or change mail (Send
+ * stays the page's route).
  *
  * One endpoint per Control Panel run: a Unix domain socket `g-<random>.sock` in a 0700 folder of the app data, or,
  * when that path passes the ~104-byte `sun_path` limit, in a fresh 0700 folder under the system temp folder; on
@@ -27,6 +28,7 @@ import {
 } from '../gmail/broker-wire.js';
 import { formatErrorText, isGmailId } from '../gmail/result-text.js';
 import type { ChatMode } from '../types.js';
+import { isEmailText } from './settings.js';
 
 /** `sun_path` holds 104 bytes on macOS (108 on Linux) with its trailing NUL: a path stays at or under this. */
 export const SOCKET_PATH_MAX = 103;
@@ -34,6 +36,8 @@ export const SOCKET_PATH_MAX = 103;
 export const READS_IN_FLIGHT_MAX = 16;
 const QUERY_MAX_CHARS = 500;
 const RESULTS_MAX = 25;
+/** Threads a session remembers the account of (from its searches and reads); the oldest go first. */
+export const THREADS_REMEMBERED_MAX = 2_000;
 const SOCKET_PREFIX = 'g-';
 const SOCKET_SUFFIX = '.sock';
 
@@ -71,7 +75,14 @@ function exactKeys(value: Record<string, unknown>, keys: readonly string[]): boo
   return own.length === keys.length && keys.every((k) => Object.hasOwn(value, k));
 }
 
-/** A request line as the host takes it: its key and one of the two reads, exactly; null for anything else. */
+/** A lowercased account address as `mlx_gmail` sends it, or null; anything else is not a request. */
+function accountField(value: unknown): string | null | false {
+  if (value === null) return null;
+  if (typeof value !== 'string' || value !== value.toLowerCase() || !isEmailText(value)) return false;
+  return value;
+}
+
+/** A request line as the host takes it: its key and one of the three tools, exactly; null for anything else. */
 export function parseAsk(line: string): { key: string; request: BrokerRequest } | null {
   let parsed: unknown;
   try {
@@ -83,15 +94,25 @@ export function parseAsk(line: string): { key: string; request: BrokerRequest } 
   if (ask === null || !exactKeys(ask, ['v', 'key', 'request']) || ask.v !== 1 || !isKeyText(ask.key)) return null;
   const r = plain(ask.request);
   if (r === null) return null;
-  if (r.tool === 'gmail_search' && exactKeys(r, ['tool', 'query', 'max'])) {
+  if (r.tool === 'gmail_search' && exactKeys(r, ['tool', 'query', 'max', 'account'])) {
     const { query, max } = r;
+    const account = accountField(r.account);
     if (typeof query !== 'string' || query.trim() === '' || Array.from(query).length > QUERY_MAX_CHARS) return null;
     if (typeof max !== 'number' || !Number.isInteger(max) || max < 1 || max > RESULTS_MAX) return null;
-    return { key: ask.key, request: { tool: 'gmail_search', query, max } };
+    if (account === false) return null;
+    return { key: ask.key, request: { tool: 'gmail_search', query, max, account } };
   }
-  if (r.tool === 'gmail_read' && exactKeys(r, ['tool', 'threadId'])) {
-    if (typeof r.threadId !== 'string' || !isGmailId(r.threadId)) return null;
-    return { key: ask.key, request: { tool: 'gmail_read', threadId: r.threadId } };
+  if (r.tool === 'gmail_read' && exactKeys(r, ['tool', 'threadId', 'account'])) {
+    const account = accountField(r.account);
+    if (typeof r.threadId !== 'string' || !isGmailId(r.threadId) || account === false) return null;
+    return { key: ask.key, request: { tool: 'gmail_read', threadId: r.threadId, account } };
+  }
+  if (r.tool === 'gmail_draft' && exactKeys(r, ['tool', 'threadId', 'from'])) {
+    const from = accountField(r.from);
+    const threadId = r.threadId;
+    if (threadId !== null && (typeof threadId !== 'string' || !isGmailId(threadId))) return null;
+    if (from === false) return null;
+    return { key: ask.key, request: { tool: 'gmail_draft', threadId, from } };
   }
   return null;
 }
@@ -100,12 +121,36 @@ function keyHash(key: string): string {
   return createHash('sha256').update(key, 'ascii').digest('hex');
 }
 
+/** What the host knows of one session's `mlx_gmail`: its mode, and the account of each thread it found or read. */
+export class BrokerSession {
+  readonly mode: ChatMode;
+  private readonly threads = new Map<string, string>();
+
+  constructor(mode: ChatMode) {
+    this.mode = mode;
+  }
+
+  /** The account a search or read of this session found `threadId` in. */
+  threadAccount(threadId: string): string | null {
+    return this.threads.get(threadId) ?? null;
+  }
+
+  remember(threadId: string, account: string): void {
+    this.threads.delete(threadId);
+    this.threads.set(threadId, account);
+    if (this.threads.size > THREADS_REMEMBERED_MAX) {
+      const oldest = this.threads.keys().next().value;
+      if (oldest !== undefined) this.threads.delete(oldest);
+    }
+  }
+}
+
 export interface BrokerOptions {
   /** The app data folder the Unix socket goes in (0700). */
   dir: string;
   platform?: NodeJS.Platform;
-  /** One read for a live key of `mode`; `signal` aborts when the client goes, the budget ends, or the host quits. */
-  answer: (mode: ChatMode, request: BrokerRequest, signal: AbortSignal) => Promise<string>;
+  /** One call for a live key; `signal` aborts when the client goes, the budget ends, or the host quits. */
+  answer: (session: BrokerSession, request: BrokerRequest, signal: AbortSignal) => Promise<string>;
 }
 
 export class GmailBroker {
@@ -114,8 +159,8 @@ export class GmailBroker {
   private listening: Promise<string | null> | null = null;
   private path: string | null = null;
   private tempDir: string | null = null;
-  /** By the key's SHA-256: the mode of the session it was issued to. */
-  private readonly keys = new Map<string, { key: string; mode: ChatMode }>();
+  /** By the key's SHA-256: the session it was issued to. */
+  private readonly keys = new Map<string, { key: string; session: BrokerSession }>();
   private readonly sockets = new Set<Socket>();
   private reads = 0;
   private closed = false;
@@ -140,7 +185,7 @@ export class GmailBroker {
   issue(mode: ChatMode): string | null {
     if (this.closed || this.path === null) return null;
     const key = randomBytes(32).toString('hex');
-    this.keys.set(keyHash(key), { key, mode });
+    this.keys.set(keyHash(key), { key, session: new BrokerSession(mode) });
     return key;
   }
 
@@ -150,7 +195,7 @@ export class GmailBroker {
 
   /** Revokes every key whose mode `drop` names (Gmail turned off for it, Disconnect). */
   revokeWhere(drop: (mode: ChatMode) => boolean): void {
-    for (const [hash, entry] of this.keys) if (drop(entry.mode)) this.keys.delete(hash);
+    for (const [hash, entry] of this.keys) if (drop(entry.session.mode)) this.keys.delete(hash);
   }
 
   /** The live keys: redaction needles. */
@@ -258,7 +303,7 @@ export class GmailBroker {
       this.reads += 1;
       try {
         const signal = AbortSignal.any([gone, AbortSignal.timeout(HOST_READ_MS)]);
-        text = await this.opts.answer(entry.mode, ask.request, signal).catch(() => formatErrorText('gmail-error'));
+        text = await this.opts.answer(entry.session, ask.request, signal).catch(() => formatErrorText('gmail-error'));
       } finally {
         this.reads -= 1;
       }

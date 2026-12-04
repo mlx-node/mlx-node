@@ -467,12 +467,7 @@ export function gmailServerScript(): string {
 
 const GMAIL_UNAVAILABLE: GmailState = {
   status: 'unavailable',
-  email: null,
-  canRead: false,
-  canSend: false,
-  checkedAt: null,
-  useInChat: false,
-  useInWork: false,
+  accounts: [],
   askBeforeWeb: true,
   signIn: null,
   lastSignIn: null,

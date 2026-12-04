@@ -3070,9 +3070,13 @@ export class AgentHost {
     const gmail = this.opts.gmail;
     const server = this.opts.gmailServer;
     if (gmail === undefined || server === undefined || !gmail.serves(this.mode) || gmail.endpoint === '') return null;
+    const accounts = gmail.accounts(this.mode);
     const key = gmail.issueKey(this.mode);
-    if (key === null) return null;
-    return { ...server, endpoint: gmail.endpoint, key, extraCaCerts: this.opts.extraCaCerts };
+    if (key === null || accounts.length === 0) {
+      gmail.revokeKey(key);
+      return null;
+    }
+    return { ...server, endpoint: gmail.endpoint, key, extraCaCerts: this.opts.extraCaCerts, accounts };
   }
 
   /** The session's `mlx_gmail` key now; the one it had is revoked. */

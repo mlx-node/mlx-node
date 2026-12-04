@@ -24,6 +24,7 @@ import type { GmailDraftRecord } from '../src/chat/gmail-account/types.js';
 function sent(n: number, body: string): GmailDraftRecord {
   return {
     state: 'sent',
+    account: 'dana@example.com',
     messageId: `m${n}`,
     threadId: `t${n}`,
     to: 'sam@example.com',
@@ -40,11 +41,19 @@ describe('the draft records file', () => {
     expect(parseDraftsFile(draftsFileText(drafts))).toEqual(drafts);
   });
 
-  it('reads an old record without text, and drops text that does not read', () => {
-    const old = { state: 'sent', messageId: 'm1', threadId: 't1', to: 'a@b.co', at: 1 };
+  it('reads a record without text, and drops text that does not read', () => {
+    const old = { state: 'sent', account: 'dana@example.com', messageId: 'm1', threadId: 't1', to: 'a@b.co', at: 1 };
     expect(parseDraftsFile(JSON.stringify({ v: 1, drafts: { c: old } }))).toEqual({ c: old });
     const partial = { ...old, cc: '', subject: 's' };
     expect(parseDraftsFile(JSON.stringify({ v: 1, drafts: { c: partial } }))).toEqual({ c: old });
+  });
+
+  it('refuses the whole file when a sent or unknown record names no account it can read', () => {
+    const noAccount = { state: 'sent', messageId: 'm1', threadId: 't1', to: 'a@b.co', at: 1 };
+    const upper = { state: 'unknown', account: 'Dana@example.com', to: 'a@b.co', at: 1 };
+    for (const record of [noAccount, upper]) {
+      expect(() => parseDraftsFile(JSON.stringify({ v: 1, drafts: { c: record } }))).toThrow(DraftsUnreadableError);
+    }
   });
 
   it('past the budget, strips the oldest sent records first and keeps every state', () => {
@@ -54,7 +63,14 @@ describe('the draft records file', () => {
     expect(Buffer.byteLength(text)).toBeLessThanOrEqual(9000);
     const back = parseDraftsFile(text);
     expect(Object.keys(back)).toEqual(['a', 'b', 'c']);
-    expect(back.a).toEqual({ state: 'sent', messageId: 'm1', threadId: 't1', to: 'sam@example.com', at: 1 });
+    expect(back.a).toEqual({
+      state: 'sent',
+      account: 'dana@example.com',
+      messageId: 'm1',
+      threadId: 't1',
+      to: 'sam@example.com',
+      at: 1,
+    });
     expect(back.c).toEqual(drafts.c);
     expect(drafts.a).toEqual(sent(1, big));
   });
@@ -64,7 +80,12 @@ describe('the draft records file', () => {
     const to = '\ud800'.repeat(2000);
     const drafts: Record<string, GmailDraftRecord> = {};
     for (let i = 0; i < DRAFTS_MAX; i++)
-      drafts[`call_${'x'.repeat(118)}${String(i).padStart(4, '0')}`] = { state: 'unknown', to, at: i };
+      drafts[`call_${'x'.repeat(118)}${String(i).padStart(4, '0')}`] = {
+        state: 'unknown',
+        account: 'dana@example.com',
+        to,
+        at: i,
+      };
     const text = draftsFileText(drafts);
     expect(Buffer.byteLength(text)).toBeLessThanOrEqual(FILE_TEXT_BUDGET);
     expect(Object.keys(parseDraftsFile(text))).toHaveLength(DRAFTS_MAX);
@@ -85,7 +106,7 @@ describe('the draft store at its most records', () => {
     expect(after.call_0).toEqual(sent(0, 'first'));
     expect(after.call_new).toBeUndefined();
 
-    await store.put('conv', 'call_1', { state: 'unknown', to: 'a@b.co', at: 2 });
+    await store.put('conv', 'call_1', { state: 'unknown', account: 'dana@example.com', to: 'a@b.co', at: 2 });
     expect((await store.read('conv')).call_1?.state).toBe('unknown');
 
     await store.delete('conv', 'call_2');

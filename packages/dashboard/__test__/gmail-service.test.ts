@@ -25,13 +25,19 @@ import { DRAFTS_MAX, draftsFileText, GmailDraftStore } from '../src/chat/gmail-a
 import { SCOPE_READ, SCOPE_SEND } from '../src/chat/gmail-account/oauth.js';
 import { MemoryGmailSecretStore, type GmailSecretStore } from '../src/chat/gmail-account/secrets.js';
 import { GmailService, type GmailServiceOptions } from '../src/chat/gmail-account/service.js';
-import { writeGmailSettings, defaultGmailSettings } from '../src/chat/gmail-account/settings.js';
+import {
+  defaultGmailSettings,
+  writeGmailSettings,
+  type GmailAccountSettings,
+} from '../src/chat/gmail-account/settings.js';
 import type { GmailDraftRecord, GmailDraftsResponse } from '../src/chat/gmail-account/types.js';
 import { redactText, REDACTED } from '../src/chat/redact.js';
 
 const OAUTH = 'http://127.0.0.1:9';
 const GMAIL = 'http://127.0.0.1:8';
 const CLIENT = { id: 'client-id.apps.googleusercontent.com', secret: 'GOCSPX-client-secret' };
+const DANA = 'dana@example.com';
+const DANA_ITEM = 'gmail:dana@example.com';
 
 interface Call {
   path: string;
@@ -276,6 +282,21 @@ async function reason(promise: Promise<unknown>): Promise<string | undefined> {
   return (error as ApiError).reason;
 }
 
+/** A settings entry of a connected account that can read and send, on for Chat and Work. */
+function stored(email: string, over: Partial<GmailAccountSettings> = {}): GmailAccountSettings {
+  return {
+    email,
+    scopes: [SCOPE_READ, SCOPE_SEND],
+    checkedAt: null,
+    useInChat: true,
+    useInWork: true,
+    ended: false,
+    cleanup: false,
+    addedAt: 1,
+    ...over,
+  };
+}
+
 describe('Gmail unavailable', () => {
   it('without a client in this build', async () => {
     const h = harness({ client: null });
@@ -301,13 +322,18 @@ describe('Connect', () => {
     const state = await h.service.read();
     expect(state).toMatchObject({
       status: 'connected',
-      email: 'dana@example.com',
-      canRead: true,
-      canSend: true,
-      useInChat: true,
-      useInWork: true,
+      accounts: [
+        {
+          email: 'dana@example.com',
+          status: 'connected',
+          canRead: true,
+          canSend: true,
+          useInChat: true,
+          useInWork: true,
+        },
+      ],
       signIn: null,
-      lastSignIn: { purpose: 'connect', outcome: 'connected' },
+      lastSignIn: { purpose: 'connect', outcome: 'connected', account: DANA },
     });
     expect(h.focused).toBe(1);
     expect(h.served).toBeGreaterThan(0);
@@ -318,7 +344,7 @@ describe('Connect', () => {
     expect(exchange.form?.get('code_verifier')).toHaveLength(43);
     expect(exchange.form?.get('redirect_uri')).toBe(new URL(reply.authUrl).searchParams.get('redirect_uri'));
 
-    expect(await h.secrets.get()).toBe('1//refresh-1');
+    expect(await h.secrets.get(DANA_ITEM)).toBe('1//refresh-1');
     // No file holds the token: the host keeps it in memory and reads mail for mlx_gmail over its socket.
     await h.service.fresh();
     const endpoint = h.service.endpoint;
@@ -339,20 +365,23 @@ describe('Connect', () => {
     const h = harness();
     h.google.scope = SCOPE_READ;
     await connected(h);
-    expect(await h.service.read()).toMatchObject({ status: 'connected', canRead: true, canSend: false });
-    expect(await reason(h.service.send('conv1', 'call1', { to: 'sam@example.com', subject: 's', body: 'b' }))).toBe(
-      'read-only',
-    );
+    expect(await h.service.read()).toMatchObject({
+      status: 'connected',
+      accounts: [{ canRead: true, canSend: false }],
+    });
+    expect(
+      await reason(h.service.send('conv1', 'call1', { account: DANA, to: 'sam@example.com', subject: 's', body: 'b' })),
+    ).toBe('read-only');
 
     h.google.scope = `${SCOPE_READ} ${SCOPE_SEND}`;
-    const allow = await h.service.connect('allow-send');
+    const allow = await h.service.connect('allow-send', DANA);
     const params = new URL(allow.authUrl).searchParams;
     expect(params.get('scope')).toBe(`${SCOPE_READ} ${SCOPE_SEND}`);
     expect(params.get('login_hint')).toBe('dana@example.com');
     expect(await browserBack(allow.authUrl, { code: '4/more' })).toContain('Portato can send your drafts now');
     expect(await h.service.read()).toMatchObject({
-      canSend: true,
-      lastSignIn: { purpose: 'allow-send', outcome: 'send-allowed' },
+      accounts: [{ canSend: true }],
+      lastSignIn: { purpose: 'allow-send', outcome: 'send-allowed', account: DANA },
     });
     await h.service.close();
   });
@@ -371,7 +400,7 @@ describe('Connect', () => {
     await quick.service.connect('connect');
     await new Promise((resolve) => setTimeout(resolve, 80));
     expect(await quick.service.read()).toMatchObject({ status: 'not-connected', lastSignIn: { outcome: 'timed-out' } });
-    expect(await h.secrets.get()).toBeNull();
+    expect(await h.secrets.get(DANA_ITEM)).toBeNull();
   });
 });
 
@@ -407,12 +436,11 @@ describe('Connect with no store to keep the token', () => {
     h.google.scope = SCOPE_READ;
     await connected(h);
     (h.secrets as MemoryGmailSecretStore).down = true;
-    expect(await reason(h.service.connect('allow-send'))).toBe('keychain-unavailable');
+    expect(await reason(h.service.connect('allow-send', DANA))).toBe('keychain-unavailable');
     expect(h.opened).toHaveLength(1);
     expect(h.service.state()).toMatchObject({
       status: 'connected',
-      canRead: true,
-      canSend: false,
+      accounts: [{ canRead: true, canSend: false }],
       signIn: null,
       lastSignIn: { purpose: 'allow-send', outcome: 'keychain' },
     });
@@ -434,14 +462,10 @@ describe('tokens', () => {
     const root = mkdtempSync(join(tmpdir(), 'mlx-gmail-svc-'));
     await writeGmailSettings(join(root, 'gmail.json'), {
       ...defaultGmailSettings(),
-      connected: true,
-      email: 'dana@example.com',
-      scopes: [SCOPE_READ, SCOPE_SEND],
-      useInChat: true,
-      useInWork: false,
+      accounts: [stored(DANA, { useInWork: false })],
     });
     const secrets = new MemoryGmailSecretStore();
-    secrets.value = '1//stored-refresh';
+    secrets.items.set(DANA_ITEM, '1//stored-refresh');
     return { root, secrets };
   }
 
@@ -497,10 +521,9 @@ describe('tokens', () => {
     await h.service.fresh();
     expect(await h.service.read()).toMatchObject({
       status: 'access-ended',
-      email: 'dana@example.com',
-      useInChat: false,
+      accounts: [{ email: 'dana@example.com', status: 'access-ended', useInChat: false }],
     });
-    expect(secrets.value).toBeNull();
+    expect(secrets.items.get(DANA_ITEM)).toBeUndefined();
     expect(h.service.issueKey('chat')).toBeNull();
     expect(h.service.serves('chat')).toBe(false);
   });
@@ -516,7 +539,7 @@ describe('tokens', () => {
     const h = harness({ secrets: stuck, retryMs: 60_000 }, root);
     expect((await h.service.read()).status).toBe('keychain-error');
     expect(h.service.serves('chat')).toBe(false);
-    expect(await reason(h.service.send('c', 'k', { to: 'a@b.co', subject: 's', body: 'b' }))).toBe(
+    expect(await reason(h.service.send('c', 'k', { account: DANA, to: 'a@b.co', subject: 's', body: 'b' }))).toBe(
       'keychain-unavailable',
     );
     await h.service.close();
@@ -527,7 +550,7 @@ describe('tokens', () => {
     await connected(h);
     const needles = h.service.secretNeedles();
     expect(needles).toEqual(expect.arrayContaining(['1//refresh-1', 'ya29.access-1', CLIENT.secret]));
-    await h.service.disconnect();
+    await h.service.disconnect(DANA);
     const after = h.service.secretNeedles();
     expect(after).toEqual(expect.arrayContaining(['1//refresh-1', 'ya29.access-1']));
     expect(redactText('token ya29.access-1 and 1//refresh-1', after)).toBe(`token ${REDACTED} and ${REDACTED}`);
@@ -539,6 +562,7 @@ describe('Send, Discard, Disconnect', () => {
     const h = harness();
     await connected(h);
     const reply = await h.service.send('conv-1', 'call_7', {
+      account: DANA,
       to: 'Sam Ortiz <sam@example.com>',
       subject: 'Re: Design review',
       body: 'Thursday works.',
@@ -546,6 +570,7 @@ describe('Send, Discard, Disconnect', () => {
     });
     expect(reply.draft).toEqual({
       state: 'sent',
+      account: DANA,
       messageId: 'sent1',
       threadId: 't1',
       to: 'Sam Ortiz <sam@example.com>',
@@ -565,18 +590,20 @@ describe('Send, Discard, Disconnect', () => {
     expect(h.google.paths().some((p) => p.startsWith('/gmail/v1/users/me/threads/t1?format=metadata'))).toBe(true);
 
     expect(await h.service.draftsOf('conv-1')).toEqual({ drafts: { call_7: reply.draft } });
-    expect(await reason(h.service.send('conv-1', 'call_7', { to: 'a@b.co', subject: 's', body: 'b' }))).toBe(
-      'already-sent',
-    );
+    expect(
+      await reason(h.service.send('conv-1', 'call_7', { account: DANA, to: 'a@b.co', subject: 's', body: 'b' })),
+    ).toBe('already-sent');
     expect(await reason(h.service.discard('conv-1', 'call_7'))).toBe('already-sent');
 
     const discarded = await h.service.discard('conv-1', 'call_8');
     expect(discarded.draft.state).toBe('discarded');
-    expect(await reason(h.service.send('conv-1', 'call_8', { to: 'a@b.co', subject: 's', body: 'b' }))).toBe(
-      'discarded',
-    );
     expect(
-      await reason(h.service.send('conv-1', 'call_9', { to: 'a@b.co\r\nBcc: x@y.co', subject: 's', body: 'b' })),
+      await reason(h.service.send('conv-1', 'call_8', { account: DANA, to: 'a@b.co', subject: 's', body: 'b' })),
+    ).toBe('discarded');
+    expect(
+      await reason(
+        h.service.send('conv-1', 'call_9', { account: DANA, to: 'a@b.co\r\nBcc: x@y.co', subject: 's', body: 'b' }),
+      ),
     ).toBe('bad-address');
 
     await h.service.forgetConversation('conv-1');
@@ -587,7 +614,13 @@ describe('Send, Discard, Disconnect', () => {
   it('keeps what was sent, as the person edited it, for a reload', async () => {
     const h = harness();
     await connected(h);
-    const input = { to: 'sam@example.com', cc: 'kim@example.com', subject: 'Edited', body: 'The text I changed.\n' };
+    const input = {
+      account: DANA,
+      to: 'sam@example.com',
+      cc: 'kim@example.com',
+      subject: 'Edited',
+      body: 'The text I changed.\n',
+    };
     await h.service.send('conv-2', 'call_1', input);
     const again = harness({ secrets: h.secrets }, h.root);
     const { drafts } = await again.service.draftsOf('conv-2');
@@ -608,7 +641,7 @@ describe('Send, Discard, Disconnect', () => {
     expect(h.service.secretNeedles()).toContain(work);
     expect(h.service.issueKey('chat')).toBeNull();
     const off = await h.service.setSwitches({ useInWork: false });
-    expect(off).toMatchObject({ useInChat: false, useInWork: false });
+    expect(off).toMatchObject({ accounts: [{ useInChat: false, useInWork: false }] });
     expect(h.service.secretNeedles()).not.toContain(work);
     await h.service.setSwitches({ useInWork: true });
     expect(h.service.issueKey('work')).not.toBeNull();
@@ -621,17 +654,20 @@ describe('Send, Discard, Disconnect', () => {
     await connected(h);
     await h.service.fresh();
     const key = h.service.issueKey('chat')!;
-    const state = await h.service.disconnect();
+    const state = await h.service.disconnect(DANA);
     expect(h.service.secretNeedles()).not.toContain(key);
-    expect(state).toMatchObject({ status: 'not-connected', email: null, useInChat: false });
+    expect(state).toMatchObject({ status: 'not-connected', accounts: [], cleanupPending: false });
     const revoke = h.google.calls.find((c) => c.path === '/revoke');
     expect(revoke?.form?.get('token')).toBe('1//refresh-1');
-    expect(await h.secrets.get()).toBeNull();
-    expect(JSON.parse(readFileSync(join(h.root, 'gmail.json'), 'utf8'))).toMatchObject({
-      connected: false,
-      email: null,
+    expect(await h.secrets.get(DANA_ITEM)).toBeNull();
+    expect(JSON.parse(readFileSync(join(h.root, 'gmail.json'), 'utf8'))).toEqual({
+      version: 2,
+      askBeforeWeb: true,
+      accounts: [],
     });
-    expect(await reason(h.service.send('c', 'k', { to: 'a@b.co', subject: 's', body: 'b' }))).toBe('not-connected');
+    expect(await reason(h.service.send('c', 'k', { account: DANA, to: 'a@b.co', subject: 's', body: 'b' }))).toBe(
+      'not-connected',
+    );
   });
 });
 
@@ -657,11 +693,11 @@ describe('Ask before web search', () => {
     await connected(h);
     expect(await h.service.setSwitches({ askBeforeWeb: false })).toMatchObject({
       askBeforeWeb: false,
-      useInChat: true,
+      accounts: [{ useInChat: true }],
     });
     expect(await h.service.setSwitches({ askBeforeWeb: true })).toMatchObject({ askBeforeWeb: true });
     await h.service.allowWebAlways();
-    expect((await h.service.disconnect()).askBeforeWeb).toBe(true);
+    expect((await h.service.disconnect(DANA)).askBeforeWeb).toBe(true);
     expect(h.service.asksBeforeWeb()).toBe(true);
     expect(JSON.parse(readFileSync(join(h.root, 'gmail.json'), 'utf8'))).toMatchObject({ askBeforeWeb: true });
 
@@ -693,18 +729,16 @@ describe('Allow sending with another account', () => {
     // Google does not merge scopes for a desktop app: the new grant holds only what this consent gave.
     h.google.scope = SCOPE_SEND;
     h.google.email = 'eve@example.com';
-    const allow = await h.service.connect('allow-send');
+    const allow = await h.service.connect('allow-send', DANA);
     expect(await browserBack(allow.authUrl, { code: '4/eve' })).toContain('Gmail was not connected');
     expect(h.service.state()).toMatchObject({
       status: 'connected',
-      email: 'dana@example.com',
-      canRead: true,
-      canSend: false,
+      accounts: [{ email: 'dana@example.com', canRead: true, canSend: false }],
       lastSignIn: { purpose: 'allow-send' },
     });
     expect(h.service.state().lastSignIn?.outcome).not.toBe('send-allowed');
-    expect(await h.secrets.get()).toBe('1//refresh-1');
-    expect(JSON.parse(readFileSync(join(h.root, 'gmail.json'), 'utf8')).scopes).toEqual([SCOPE_READ]);
+    expect(await h.secrets.get(DANA_ITEM)).toBe('1//refresh-1');
+    expect(JSON.parse(readFileSync(join(h.root, 'gmail.json'), 'utf8')).accounts[0].scopes).toEqual([SCOPE_READ]);
     await h.service.close();
   });
 
@@ -714,14 +748,13 @@ describe('Allow sending with another account', () => {
     await connected(h);
     h.google.scope = `${SCOPE_READ} ${SCOPE_SEND}`;
     h.google.email = 'eve@example.com';
-    const allow = await h.service.connect('allow-send');
+    const allow = await h.service.connect('allow-send', DANA);
     await browserBack(allow.authUrl, { code: '4/eve' });
     expect(h.service.state()).toMatchObject({
-      email: 'dana@example.com',
-      canSend: false,
-      lastSignIn: { purpose: 'allow-send', outcome: 'wrong-account' },
+      accounts: [{ email: 'dana@example.com', canSend: false }],
+      lastSignIn: { purpose: 'allow-send', outcome: 'wrong-account', account: DANA },
     });
-    expect(await h.secrets.get()).toBe('1//refresh-1');
+    expect(await h.secrets.get(DANA_ITEM)).toBe('1//refresh-1');
     await h.service.close();
   });
 
@@ -730,10 +763,10 @@ describe('Allow sending with another account', () => {
     h.google.scope = SCOPE_READ;
     await connected(h);
     h.google.scope = `${SCOPE_READ} ${SCOPE_SEND}`;
-    const allow = await h.service.connect('allow-send');
+    const allow = await h.service.connect('allow-send', DANA);
     await browserBack(allow.authUrl, { code: '4/dana' });
-    expect(h.service.state()).toMatchObject({ canSend: true, lastSignIn: { outcome: 'send-allowed' } });
-    expect(await h.secrets.get()).toBe('1//refresh-2');
+    expect(h.service.state()).toMatchObject({ accounts: [{ canSend: true }], lastSignIn: { outcome: 'send-allowed' } });
+    expect(await h.secrets.get(DANA_ITEM)).toBe('1//refresh-2');
     await h.service.close();
   });
 });
@@ -756,7 +789,7 @@ describe('Cancel while Google answers', () => {
     await page;
     await new Promise((resolve) => setTimeout(resolve, 60));
     expect(h.service.state()).toMatchObject({ status: 'not-connected', lastSignIn: { outcome: 'cancelled' } });
-    expect(await h.secrets.get()).toBeNull();
+    expect(await h.secrets.get(DANA_ITEM)).toBeNull();
     expect(tokensOnDisk(h.root)).toEqual([]);
     expect(h.service.serves('chat')).toBe(false);
     await h.service.close();
@@ -768,7 +801,7 @@ describe('Send that may have reached Gmail', () => {
     const h = harness();
     await connected(h);
     h.google.send = 'lost';
-    const input = { to: 'sam@example.com', subject: 'Plan', body: 'Thursday.' };
+    const input = { account: DANA, to: 'sam@example.com', subject: 'Plan', body: 'Thursday.' };
     expect(await reason(h.service.send('conv-u', 'call_1', input))).toBe('delivery-unknown');
     expect(h.google.delivered).toBe(1);
     expect((await h.service.draftsOf('conv-u')).drafts.call_1).toMatchObject({ state: 'unknown', ...input });
@@ -790,9 +823,9 @@ describe('Send that may have reached Gmail', () => {
     const h = harness();
     await connected(h);
     h.google.send = 'server-error';
-    expect(await reason(h.service.send('conv-v', 'call_1', { to: 'a@b.co', subject: 's', body: 'b' }))).toBe(
-      'delivery-unknown',
-    );
+    expect(
+      await reason(h.service.send('conv-v', 'call_1', { account: DANA, to: 'a@b.co', subject: 's', body: 'b' })),
+    ).toBe('delivery-unknown');
     expect((await h.service.draftsOf('conv-v')).drafts.call_1?.state).toBe('unknown');
     await h.service.close();
   });
@@ -813,7 +846,7 @@ describe('Send that may have reached Gmail', () => {
       return rec.state === 'sent' ? Promise.reject(new Error('disk full')) : put.call(this, id, call, rec);
     });
     try {
-      const input = { to: 'sam@example.com', subject: 'Plan', body: 'Thursday.' };
+      const input = { account: DANA, to: 'sam@example.com', subject: 'Plan', body: 'Thursday.' };
       expect((await h.service.send('conv-w', 'call_1', input)).draft.state).toBe('sent');
       expect(await reason(h.service.send('conv-w', 'call_1', input))).toBe('delivery-unknown');
       expect(h.google.sends()).toBe(1);
@@ -828,10 +861,12 @@ describe('Send that may have reached Gmail', () => {
     await connected(h);
     const spy = vi.spyOn(GmailDraftStore.prototype, 'put').mockRejectedValue(new Error('disk full'));
     try {
-      const error = await h.service.send('conv-x', 'call_1', { to: 'a@b.co', subject: 's', body: 'b' }).then(
-        () => null,
-        (e: unknown) => e as ApiError,
-      );
+      const error = await h.service
+        .send('conv-x', 'call_1', { account: DANA, to: 'a@b.co', subject: 's', body: 'b' })
+        .then(
+          () => null,
+          (e: unknown) => e as ApiError,
+        );
       expect(error).toBeInstanceOf(ApiError);
       expect(h.google.sends()).toBe(0);
     } finally {
@@ -846,13 +881,13 @@ describe('A conversation at the most draft records', () => {
     const h = harness();
     await connected(h);
     const drafts: Record<string, GmailDraftRecord> = {
-      call_0: { state: 'sent', messageId: 'm0', threadId: 't0', to: 'sam@example.com', at: 1 },
-      call_1: { state: 'unknown', to: 'sam@example.com', at: 2 },
+      call_0: { state: 'sent', account: DANA, messageId: 'm0', threadId: 't0', to: 'sam@example.com', at: 1 },
+      call_1: { state: 'unknown', account: DANA, to: 'sam@example.com', at: 2 },
     };
     for (let i = 2; i < DRAFTS_MAX; i++) drafts[`call_${i}`] = { state: 'discarded', at: i };
     mkdirSync(join(h.root, 'drafts'), { recursive: true });
     writeFileSync(join(h.root, 'drafts', 'conv-f.json'), draftsFileText(drafts));
-    const input = { to: 'sam@example.com', subject: 's', body: 'b' };
+    const input = { account: DANA, to: 'sam@example.com', subject: 's', body: 'b' };
 
     expect(await reason(h.service.send('conv-f', 'call_new', input))).toBe('drafts-full');
     expect(await reason(h.service.discard('conv-f', 'call_new'))).toBe('drafts-full');
@@ -884,7 +919,7 @@ describe('A records file that does not read', () => {
     const path = join(h.root, 'drafts', 'conv-b.json');
     make(path);
     const before = statSync(path).isFile() ? readFileSync(path) : null;
-    const input = { to: 'sam@example.com', subject: 's', body: 'b' };
+    const input = { account: DANA, to: 'sam@example.com', subject: 's', body: 'b' };
 
     expect(await reason(h.service.send('conv-b', 'call_0', input))).toBe('drafts-unreadable');
     expect(await reason(h.service.discard('conv-b', 'call_0'))).toBe('drafts-unreadable');
@@ -914,7 +949,7 @@ describe('Send and Discard of one draft', () => {
   it("a Discard in the same moment as a Send loses with a conflict, and the record is the Send's", async () => {
     const h = harness();
     await connected(h);
-    const input = { to: 'sam@example.com', subject: 's', body: 'b' };
+    const input = { account: DANA, to: 'sam@example.com', subject: 's', body: 'b' };
     const [sent, discarded] = await Promise.allSettled([
       h.service.send('conv-r', 'call_1', input),
       h.service.discard('conv-r', 'call_1'),
@@ -931,7 +966,7 @@ describe('Send and Discard of one draft', () => {
     await connected(h);
     const [discarded, sent] = await Promise.allSettled([
       h.service.discard('conv-s', 'call_1'),
-      h.service.send('conv-s', 'call_1', { to: 'sam@example.com', subject: 's', body: 'b' }),
+      h.service.send('conv-s', 'call_1', { account: DANA, to: 'sam@example.com', subject: 's', body: 'b' }),
     ]);
     expect(discarded.status).toBe('fulfilled');
     expect(((sent as PromiseRejectedResult).reason as ApiError).reason).toBe('discarding');
@@ -945,7 +980,12 @@ describe('Send and Discard of one draft', () => {
     await connected(h);
     const gate = opened();
     h.google.sendGate = gate.gate;
-    const sending = h.service.send('conv-t', 'call_1', { to: 'sam@example.com', subject: 's', body: 'b' });
+    const sending = h.service.send('conv-t', 'call_1', {
+      account: DANA,
+      to: 'sam@example.com',
+      subject: 's',
+      body: 'b',
+    });
     await until(() => h.google.sends() === 1);
     expect((await h.service.draftsOf('conv-t')).drafts.call_1?.state).toBe('sending');
     expect(await reason(h.service.discard('conv-t', 'call_1'))).toBe('sending');
@@ -965,7 +1005,7 @@ describe('Send and Discard of one draft', () => {
       },
     });
     const ended = h.service.state().sendsEnded;
-    const input = { to: 'sam@example.com', subject: 's', body: 'b' };
+    const input = { account: DANA, to: 'sam@example.com', subject: 's', body: 'b' };
 
     const gate = opened();
     h.google.sendGate = gate.gate;
@@ -999,16 +1039,15 @@ describe('Disconnect that cannot finish', () => {
     const h = harness();
     await connected(h);
     h.google.revoke = 'down';
-    const state = await h.service.disconnect();
-    expect(state).toMatchObject({ status: 'not-connected', useInChat: false, cleanupPending: true });
+    const state = await h.service.disconnect(DANA);
+    expect(state).toMatchObject({ status: 'not-connected', accounts: [], cleanupPending: true });
     expect(h.service.serves('chat')).toBe(false);
     expect(h.service.issueKey('chat')).toBeNull();
     expect(JSON.parse(readFileSync(join(h.root, 'gmail.json'), 'utf8'))).toMatchObject({
-      connected: false,
-      cleanup: true,
+      accounts: [{ email: DANA, cleanup: true, useInChat: false, useInWork: false }],
     });
     // The grant is still live, so its refresh token stays where only the store holds it, unused.
-    expect(await h.secrets.get()).toBe('1//refresh-1');
+    expect(await h.secrets.get(DANA_ITEM)).toBe('1//refresh-1');
     expect(await reason(h.service.connect('connect'))).toBe('cleanup-pending');
     await h.service.close();
 
@@ -1016,8 +1055,8 @@ describe('Disconnect that cannot finish', () => {
     expect((await again.service.read()).status).toBe('not-connected');
     await until(() => !again.service.state().cleanupPending);
     expect(again.google.calls.find((c) => c.path === '/revoke')?.form?.get('token')).toBe('1//refresh-1');
-    expect(await again.secrets.get()).toBeNull();
-    expect(JSON.parse(readFileSync(join(h.root, 'gmail.json'), 'utf8')).cleanup).toBe(false);
+    expect(await again.secrets.get(DANA_ITEM)).toBeNull();
+    expect(JSON.parse(readFileSync(join(h.root, 'gmail.json'), 'utf8')).accounts).toEqual([]);
     await again.service.close();
   });
 
@@ -1026,10 +1065,10 @@ describe('Disconnect that cannot finish', () => {
     await connected(h);
     const store = h.secrets as MemoryGmailSecretStore;
     store.down = true;
-    expect(await h.service.disconnect()).toMatchObject({ status: 'not-connected', cleanupPending: true });
+    expect(await h.service.disconnect(DANA)).toMatchObject({ status: 'not-connected', cleanupPending: true });
     store.down = false;
-    expect(await h.service.disconnect()).toMatchObject({ status: 'not-connected', cleanupPending: false });
-    expect(store.value).toBeNull();
+    expect(await h.service.disconnect(DANA)).toMatchObject({ status: 'not-connected', cleanupPending: false });
+    expect(store.items.size).toBe(0);
     await h.service.close();
   });
 });

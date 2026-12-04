@@ -115,6 +115,11 @@
   margin-top: 2px;
 }
 
+/* A warning line keeps the secondary text; only the mark takes the warning tone. */
+.warnIcon {
+  color: var(--warning);
+}
+
 /* One grid cell holds the outgoing and incoming content while they crossfade, so nothing reflows mid-swap. */
 .swap {
   display: grid;
@@ -267,9 +272,22 @@
   text-wrap: pretty;
 }
 
+.checkLine {
+  display: flex;
+  margin: 0;
+  padding: 0;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+  list-style: none;
+}
+
 .foot {
   padding-top: 12px;
   border-top: 1px solid var(--border-subtle);
+}
+
+.head {
+  min-width: 0;
 }
 
 .footSwap {
