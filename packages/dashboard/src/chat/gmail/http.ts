@@ -53,6 +53,8 @@ export interface GoogleRequest {
   token?: string;
   body?: { json: unknown } | { form: ReadonlyArray<readonly [string, string]> };
   timeoutMs?: number;
+  /** Ends the request at once when it aborts (the app quits, a sign-in is cancelled): it then fails as `offline`. */
+  signal?: AbortSignal;
   /** Waits for a `Retry-After`; tests pass a fake. */
   sleep?: (ms: number) => Promise<void>;
 }
@@ -115,12 +117,15 @@ async function once(request: GoogleRequest): Promise<GoogleReply & { retryAfter?
     headers['Content-Type'] = 'application/x-www-form-urlencoded';
     body = new URLSearchParams(request.body.form.map(([k, v]) => [k, v])).toString();
   }
+  if (request.signal?.aborted === true) return { kind: 'failed', code: 'offline' };
   const controller = new AbortController();
   let timedOut = false;
   const timer = setTimeout(() => {
     timedOut = true;
     controller.abort();
   }, request.timeoutMs ?? REQUEST_TIMEOUT_MS);
+  const stop = (): void => controller.abort();
+  request.signal?.addEventListener('abort', stop, { once: true });
   try {
     let response: Response;
     try {
@@ -162,6 +167,7 @@ async function once(request: GoogleRequest): Promise<GoogleReply & { retryAfter?
     };
   } finally {
     clearTimeout(timer);
+    request.signal?.removeEventListener('abort', stop);
   }
 }
 
@@ -170,7 +176,7 @@ export async function googleRequest(request: GoogleRequest): Promise<GoogleReply
   const first = await once(request);
   if (first.kind !== 'response' || first.status !== 429) return strip(first);
   const wait = first.retryAfter ?? 1000;
-  if (wait > MAX_RETRY_WAIT_MS) return strip(first);
+  if (wait > MAX_RETRY_WAIT_MS || request.signal?.aborted === true) return strip(first);
   await (request.sleep ?? defaultSleep)(wait);
   return strip(await once(request));
 }

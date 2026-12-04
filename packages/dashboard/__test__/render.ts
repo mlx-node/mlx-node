@@ -143,6 +143,7 @@ export const READY_CHAT_HOST: ChatHostState = {
     useInWork: false,
     signIn: null,
     lastSignIn: null,
+    cleanupPending: false,
   },
   active: [],
   unlisted: [],

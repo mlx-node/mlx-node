@@ -15,6 +15,7 @@ import { GMAIL } from '../ui/src/lib/gmail-strings.js';
 import {
   doneFields,
   DRAFT_START,
+  failureNeedsRecords,
   type DraftPhase,
   draftBlock,
   draftFailureOf,
@@ -65,6 +66,7 @@ function state(change: Partial<GmailState> = {}): GmailState {
     useInWork: true,
     signIn: null,
     lastSignIn: null,
+    cleanupPending: false,
     ...change,
   };
 }
@@ -223,6 +225,38 @@ describe('the draft card: Send, 5 s Undo, then the route', () => {
       kind: 'editing',
       failure: 'failed',
     });
+  });
+
+  it('a Send that may have reached Gmail is never sent again from the card; only Mark as not sent opens it', () => {
+    const unknown = { state: 'unknown', to: 'sam@example.com', cc: '', subject: 'S', body: 'B', at: 5 } as const;
+    // The lost answer: the card reads the records, and the unknown record is its state.
+    const lost = run([
+      { type: 'send', now: 0 },
+      { type: 'tick', now: UNDO_MS },
+      { type: 'failed', failure: 'delivery-unknown' },
+    ]);
+    expect(lost).toEqual({ kind: 'editing', failure: 'delivery-unknown' });
+    expect(failureNeedsRecords('delivery-unknown')).toBe(true);
+    const done = draftStep(lost, { type: 'record', record: unknown });
+    expect(done).toEqual({ kind: 'done', record: unknown });
+    expect(draftStep(done, { type: 'send', now: 1 })).toBe(done);
+    expect(draftStep(done, { type: 'discard' })).toBe(done);
+    const reopening = draftStep(done, { type: 'reopen' });
+    expect(reopening).toEqual({ kind: 'reopening', record: unknown });
+    // The same record read again while the route runs keeps the phase.
+    expect(draftStep(reopening, { type: 'record', record: unknown })).toBe(reopening);
+    expect(draftStep(reopening, { type: 'failed', failure: 'failed' })).toEqual(done);
+    expect(draftStep(reopening, { type: 'reopened' })).toEqual(DRAFT_START);
+    // Mark as not sent is only for an unknown record.
+    const sent = { state: 'sent', messageId: 'm', threadId: 't', to: 'sam@example.com', at: 5 } as const;
+    expect(draftStep({ kind: 'done', record: sent }, { type: 'reopen' })).toEqual({ kind: 'done', record: sent });
+    expect(doneFields({ ...DRAFT, cc: '', subject: 'model' }, unknown)).toMatchObject({ subject: 'S', body: 'B' });
+  });
+
+  it('reads the new conflict reasons of a draft', () => {
+    expect(draftFailureOf(new DashboardApiError(409, 'E_CONFLICT', 'x', 'delivery-unknown'))).toBe('delivery-unknown');
+    expect(draftFailureOf(new DashboardApiError(409, 'E_CONFLICT', 'x', 'discarding'))).toBe('discarding');
+    expect(failureNeedsRecords('discarding')).toBe(true);
   });
 
   it('counts whole seconds down from 5', () => {

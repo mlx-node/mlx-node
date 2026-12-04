@@ -307,6 +307,7 @@ describe('dashboard runtime — route ownership', () => {
       'GET /api/gmail/conversations/:id/drafts',
       'POST /api/gmail/conversations/:id/drafts/:call/send',
       'POST /api/gmail/conversations/:id/drafts/:call/discard',
+      'POST /api/gmail/conversations/:id/drafts/:call/not-sent',
       'GET /api/github/auth',
       'POST /api/github/auth/recheck',
       'GET /api/github/refs',

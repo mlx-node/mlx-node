@@ -17,6 +17,11 @@ export interface GmailSettings {
   checkedAt: number | null;
   useInChat: boolean;
   useInWork: boolean;
+  /**
+   * Disconnected, but the grant may still be live: Google has not confirmed the revoke, or the refresh token is still
+   * in the secret store. Never set while connected.
+   */
+  cleanup: boolean;
 }
 
 export function defaultGmailSettings(): GmailSettings {
@@ -29,6 +34,7 @@ export function defaultGmailSettings(): GmailSettings {
     checkedAt: null,
     useInChat: false,
     useInWork: false,
+    cleanup: false,
   };
 }
 
@@ -73,6 +79,7 @@ export function parseGmailSettings(text: string): GmailSettings {
   s.checkedAt = typeof r.checkedAt === 'number' && Number.isFinite(r.checkedAt) ? r.checkedAt : null;
   s.useInChat = s.connected && r.useInChat === true;
   s.useInWork = s.connected && r.useInWork === true;
+  s.cleanup = !s.connected && r.cleanup === true;
   return s;
 }
 
@@ -94,6 +101,7 @@ export async function writeGmailSettings(path: string, settings: GmailSettings):
     checkedAt: settings.checkedAt,
     useInChat: settings.useInChat,
     useInWork: settings.useInWork,
+    cleanup: settings.cleanup,
   };
   await writeFileAtomic(path, `${JSON.stringify(clean)}\n`);
 }

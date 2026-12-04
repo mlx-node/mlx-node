@@ -65,7 +65,7 @@ describe('the consent page address', () => {
     expect(p.has('login_hint')).toBe(false);
   });
 
-  it('asks gmail.send only for Allow sending, with the account as hint', () => {
+  it('asks both scopes again for Allow sending (no incremental auth for desktop apps), with the account as hint', () => {
     const url = new URL(
       authUrl({
         clientId: 'id',
@@ -75,7 +75,7 @@ describe('the consent page address', () => {
         loginHint: 'dana@example.com',
       }),
     );
-    expect(url.searchParams.get('scope')).toBe(SCOPE_SEND);
+    expect(url.searchParams.get('scope')).toBe(`${SCOPE_READ} ${SCOPE_SEND}`);
     expect(url.searchParams.get('login_hint')).toBe('dana@example.com');
   });
 });

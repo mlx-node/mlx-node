@@ -1,6 +1,7 @@
 /**
- * The window's one Gmail sign-in flow: the Tools menu, the Gmail page, the palette and the draft card start it, and the
- * shell's dialog shows it. It lives outside every page, so starting it never touches the composer or its text.
+ * The window's one Gmail sign-in flow: the Tools menu, the palette and the draft card start it and the shell's dialog
+ * shows it; the Gmail row of Settings, Integrations starts it `inline` and shows it itself. It lives outside every
+ * page, so starting it never touches the composer or its text.
  */
 
 import { useSyncExternalStore } from 'react';
@@ -9,18 +10,20 @@ import { DashboardApiError, mutate } from './api';
 import { fill } from './chat-strings';
 import { GMAIL } from './gmail-strings';
 import type { GmailSignInPurpose, GmailSignInReply, GmailState } from './gmail-types';
-import { type ConnectFlow, settleFlow, startedFlow, storeText } from './gmail-view';
+import { type ConnectFlow, type FlowOrigin, settleFlow, startedFlow, storeText } from './gmail-view';
 import { toast } from './toast';
 
 export interface ConnectSnapshot {
   flow: ConnectFlow;
+  /** Who shows the flow: the shell's dialog, or the Gmail row that started it. */
+  origin: FlowOrigin;
   /** Open again is in flight. */
   reopening: boolean;
   /** A line under the buttons: the browser could not be opened. */
   note: string | null;
 }
 
-let snapshot: ConnectSnapshot = { flow: { phase: 'closed' }, reopening: false, note: null };
+let snapshot: ConnectSnapshot = { flow: { phase: 'closed' }, origin: 'dialog', reopening: false, note: null };
 const listeners = new Set<() => void>();
 
 function set(change: Partial<ConnectSnapshot>): void {
@@ -63,11 +66,15 @@ function reasonOf(error: unknown): string | undefined {
 
 /**
  * Opens a sign-in: `connect`, or `allow-send` (asks `gmail.send` only). `reconnect`: the account is connected without
- * read access, so it is disconnected first and connected again.
+ * read access, so it is disconnected first and connected again. `inline`: the Gmail row shows it, not the dialog.
  */
-export async function startGmailSignIn(purpose: GmailSignInPurpose, reconnect = false): Promise<void> {
+export async function startGmailSignIn(
+  purpose: GmailSignInPurpose,
+  reconnect = false,
+  origin: FlowOrigin = 'dialog',
+): Promise<void> {
   if (starting()) return;
-  set({ flow: { phase: 'starting', purpose }, note: null });
+  set({ flow: { phase: 'starting', purpose }, origin, note: null });
   try {
     if (reconnect) await mutate('POST', '/gmail/disconnect');
     const reply = await mutate<GmailSignInReply>(
@@ -95,7 +102,9 @@ export async function startGmailSignIn(purpose: GmailSignInPurpose, reconnect = 
         ? GMAIL.startUnavailable
         : reason === 'keychain-unavailable'
           ? storeText(GMAIL.startKeychain)
-          : GMAIL.startFailed;
+          : reason === 'cleanup-pending'
+            ? GMAIL.startCleanup
+            : GMAIL.startFailed;
     set({ flow: { phase: 'refused', purpose, message } });
   }
 }
@@ -119,6 +128,12 @@ export function cancelGmailSignIn(): void {
   const was = snapshot.flow.phase;
   set({ flow: { phase: 'closed' }, reopening: false, note: null });
   if (was === 'waiting') void mutate('POST', '/gmail/connect/cancel').catch(() => {});
+}
+
+/** The Gmail row went away: an outcome it showed is not kept for the next visit. A flow still waiting goes on. */
+export function releaseInlineOutcome(): void {
+  if (snapshot.origin !== 'inline') return;
+  if (snapshot.flow.phase === 'ended' || snapshot.flow.phase === 'refused') set({ flow: { phase: 'closed' } });
 }
 
 /** The live Gmail state changed: a waiting flow may have ended. */

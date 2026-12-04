@@ -475,6 +475,7 @@ const GMAIL_UNAVAILABLE: GmailState = {
   useInWork: false,
   signIn: null,
   lastSignIn: null,
+  cleanupPending: false,
 };
 
 function epochOf(iso: string): number {

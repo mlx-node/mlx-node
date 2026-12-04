@@ -1,11 +1,12 @@
 /**
  * `gmail-drafts/<conversation id>.json` (0600): what became of each `gmail_draft` call of a conversation, by tool call
- * id: sent (Gmail's message and thread ids, the time, and To, Cc, Subject and body as they were sent) or discarded.
- * The model's draft stays in the agent's session file. Removed with the conversation.
+ * id: sent (Gmail's message and thread ids, the time, and To, Cc, Subject and body as they were sent), unknown (Send
+ * was pressed and the request may have reached Gmail; written before the request goes) or discarded. The model's
+ * draft stays in the agent's session file. Removed with the conversation.
  *
- * A file holds at most {@link FILE_TEXT_BUDGET} bytes: past it, the oldest sent records give up their Cc, Subject and
- * body (never their state and ids, which keep a sent draft from being sent again). A file past {@link FILE_READ_MAX}
- * reads as empty.
+ * A file holds at most {@link FILE_TEXT_BUDGET} bytes: past it, the oldest sent and unknown records give up their Cc,
+ * Subject and body (never their state and ids, which keep a draft from being sent again). A file past
+ * {@link FILE_READ_MAX} reads as empty.
  */
 
 import { chmod, lstat, mkdir, readFile, unlink } from 'node:fs/promises';
@@ -40,11 +41,15 @@ function readRecord(value: unknown): GmailDraftRecord | null {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return null;
   const r = value as Record<string, unknown>;
   if (r.state === 'discarded') return isTime(r.at) ? { state: 'discarded', at: r.at } : null;
-  if (r.state !== 'sent' || !isTime(r.at)) return null;
-  if (typeof r.messageId !== 'string' || !isGmailId(r.messageId)) return null;
-  if (typeof r.threadId !== 'string' || !isGmailId(r.threadId)) return null;
+  if ((r.state !== 'sent' && r.state !== 'unknown') || !isTime(r.at)) return null;
   if (typeof r.to !== 'string' || r.to.length > FIELD_MAX) return null;
-  const record: GmailDraftRecord = { state: 'sent', messageId: r.messageId, threadId: r.threadId, to: r.to, at: r.at };
+  let record: Extract<GmailDraftRecord, { to: string }>;
+  if (r.state === 'unknown') record = { state: 'unknown', to: r.to, at: r.at };
+  else {
+    if (typeof r.messageId !== 'string' || !isGmailId(r.messageId)) return null;
+    if (typeof r.threadId !== 'string' || !isGmailId(r.threadId)) return null;
+    record = { state: 'sent', messageId: r.messageId, threadId: r.threadId, to: r.to, at: r.at };
+  }
   if (
     typeof r.cc === 'string' &&
     r.cc.length <= FIELD_MAX &&
@@ -69,7 +74,7 @@ export function draftsFileText(drafts: Record<string, GmailDraftRecord>, budget 
   let out = text();
   for (const [, record] of kept) {
     if (Buffer.byteLength(out) <= budget) break;
-    if (record.state !== 'sent' || record.body === undefined) continue;
+    if ((record.state !== 'sent' && record.state !== 'unknown') || record.body === undefined) continue;
     delete record.cc;
     delete record.subject;
     delete record.body;
@@ -154,6 +159,17 @@ export class GmailDraftStore {
       drafts[call] = record;
       await mkdir(this.dir, { recursive: true, mode: 0o700 });
       await chmod(this.dir, 0o700);
+      await writeFileAtomic(this.path(id), draftsFileText(drafts));
+    });
+  }
+
+  /** Deletes the record of one call (the draft is open again); rejects when the file could not be written. */
+  delete(id: string, call: string): Promise<void> {
+    return this.serial(id, async () => {
+      if (this.removed.has(id)) return;
+      const drafts = await this.readNow(id);
+      if (!(call in drafts)) return;
+      delete drafts[call];
       await writeFileAtomic(this.path(id), draftsFileText(drafts));
     });
   }

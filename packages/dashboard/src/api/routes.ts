@@ -89,6 +89,7 @@ import {
   handleGmailConnectOpen,
   handleGmailDisconnect,
   handleGmailDraftDiscard,
+  handleGmailDraftNotSent,
   handleGmailDrafts,
   handleGmailDraftSend,
   handleGmailState,
@@ -319,6 +320,7 @@ export const ROUTES: Route[] = [
   mainRoute('GET', '/api/gmail/conversations/:id/drafts', handleGmailDrafts),
   mainRoute('POST', '/api/gmail/conversations/:id/drafts/:call/send', handleGmailDraftSend),
   mainRoute('POST', '/api/gmail/conversations/:id/drafts/:call/discard', handleGmailDraftDiscard),
+  mainRoute('POST', '/api/gmail/conversations/:id/drafts/:call/not-sent', handleGmailDraftNotSent),
   // gh runs as a child process and talks to the network, so its routes stay with the transport.
   mainRoute('GET', '/api/github/auth', handleGithubAuth),
   mainRoute('POST', '/api/github/auth/recheck', handleGithubAuthRecheck),

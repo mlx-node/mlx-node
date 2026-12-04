@@ -4,7 +4,7 @@
  * platform (`secrets.ts`), and in memory; the one-hour access token is also written to one 0600 file, which
  * `mlx_gmail` reads at every call, while Gmail is on for Chat or Work. The model never sends: Send is a route the
  * user's button calls. Changes run one at a time; every Google and Keychain failure ends in a state, never in a throw
- * out of a timer.
+ * out of a timer. Every request to Google ends at once when the app quits.
  */
 
 import { ApiError, type ApiErrorCode } from '../../api/errors.js';
@@ -23,7 +23,6 @@ import {
   newPkce,
   refreshAccess,
   revokeToken,
-  scopesFor,
   type CallbackQuery,
   type GoogleClient,
   type OAuthDeps,
@@ -40,6 +39,7 @@ import {
 import type { GmailSource } from './source.js';
 import type {
   GmailDraftRecord,
+  GmailDraftReopenReply,
   GmailDraftReply,
   GmailDraftsResponse,
   GmailSendFailure,
@@ -109,7 +109,22 @@ interface ActiveSignIn {
   startedAt: number;
   expiresAt: number;
   timer: ReturnType<typeof setTimeout> | null;
+  /** Aborted when the sign-in ends (Cancel, a timeout, quit): its token exchange and profile read stop at once. */
+  abort: AbortController;
+  /** The Keychain and settings writes began: a Cancel from here on waits for them and sees their result. */
+  committing: boolean;
 }
+
+/** What holds a draft: one Send, Discard or Mark as not sent at a time. */
+type DraftHold = { kind: 'send' | 'discard' | 'reopen'; at: number };
+
+/** What Gmail's answer to `messages.send` says of the message. */
+type SendVerdict =
+  | { kind: 'sent'; messageId: string; threadId: string }
+  /** Gmail answered that it did not take the message. */
+  | { kind: 'refused'; reason: GmailSendFailure }
+  /** The request may have reached Gmail, and nothing says it did not take it. */
+  | { kind: 'unknown' };
 
 type Raced<T> = { kind: 'value'; value: T } | { kind: 'timeout' } | { kind: 'error' };
 
@@ -121,6 +136,11 @@ const SEND_FAILURES: Readonly<Record<GmailSendFailure, { code: ApiErrorCode; mes
   'already-sent': { code: 'E_CONFLICT', message: 'This draft was already sent.' },
   discarded: { code: 'E_CONFLICT', message: 'This draft was discarded.' },
   sending: { code: 'E_CONFLICT', message: 'This draft is being sent.' },
+  discarding: { code: 'E_CONFLICT', message: 'This draft is being discarded.' },
+  'delivery-unknown': {
+    code: 'E_CONFLICT',
+    message: 'Portato cannot tell whether Gmail sent this draft. Check in Gmail before you send it again.',
+  },
   'bad-address': { code: 'E_BAD_REQUEST', message: 'One of the addresses is not an email address.' },
   refused: { code: 'E_UNAVAILABLE', message: 'Gmail did not accept the message.' },
   'rate-limited': { code: 'E_UNAVAILABLE', message: 'Gmail asked Portato to slow down. Try again in a minute.' },
@@ -148,12 +168,16 @@ export class GmailService implements GmailSource {
   private lastSignIn: GmailSignInEnd | null = null;
   private refreshTimer: ReturnType<typeof setTimeout> | null = null;
   private keychainTimer: ReturnType<typeof setTimeout> | null = null;
-  private readonly sending = new Set<string>();
-  /** Send and Discard in flight: their draft records are written outside the lock. */
+  /** By `conversation\ncall`: the Send, Discard or Mark as not sent that holds the draft. */
+  private readonly drafting = new Map<string, DraftHold>();
+  /** Send, Discard and Mark as not sent in flight: their draft records are written outside the lock. */
   private readonly routes = new Set<Promise<unknown>>();
   private chain: Promise<void> = Promise.resolve();
   private started: Promise<void> | null = null;
   private closed = false;
+  private closing: Promise<void> | null = null;
+  /** Aborted at quit: every request to Google stops. */
+  private readonly life = new AbortController();
   private hooks: GmailHooks = { servedChanged: () => {}, stateChanged: () => {} };
 
   constructor(options: GmailServiceOptions) {
@@ -173,6 +197,7 @@ export class GmailService implements GmailSource {
   }
 
   serves(mode: ChatMode): boolean {
+    if (this.closed) return false;
     if (this.status() !== 'connected' || this.refreshToken === null || !grants(this.settings.scopes).canRead) {
       return false;
     }
@@ -223,6 +248,7 @@ export class GmailService implements GmailSource {
           ? null
           : { purpose: sign.purpose, authUrl: sign.url, startedAt: sign.startedAt, expiresAt: sign.expiresAt },
       lastSignIn: this.lastSignIn === null ? null : { ...this.lastSignIn },
+      cleanupPending: s.cleanup,
     };
   }
 
@@ -248,6 +274,13 @@ export class GmailService implements GmailSource {
         if (grants(this.settings.scopes).canSend) throw ApiError.conflict('Gmail can send already.', 'send-allowed');
       } else if (this.settings.connected) {
         throw ApiError.conflict('Gmail is connected already.', 'connected');
+      } else if (this.settings.cleanup && !(await this.runCleanup(null))) {
+        // The new sign-in would take the Keychain item that still holds the last account's grant.
+        throw new ApiError(
+          'E_UNAVAILABLE',
+          'Portato could not finish disconnecting the last Gmail account. Try again.',
+          'cleanup-pending',
+        );
       }
       if (this.signIn?.purpose === purpose) return this.reply(this.signIn);
       // The store must take the token before Google is asked for one: with no store (Linux without a Secret
@@ -282,6 +315,8 @@ export class GmailService implements GmailSource {
         startedAt,
         expiresAt: startedAt + signInMs,
         timer: null,
+        abort: new AbortController(),
+        committing: false,
       };
       sign.timer = setTimeout(() => {
         void this.exclusive(async () => this.finish(sign, 'timed-out', true)).catch(() => {});
@@ -303,11 +338,16 @@ export class GmailService implements GmailSource {
     });
   }
 
-  /** `POST /api/gmail/connect/cancel`: nothing changed. */
+  /**
+   * `POST /api/gmail/connect/cancel`: nothing changed. The sign-in ends now, not after the queue: its token exchange
+   * or profile read is aborted, and the commit step finds it gone. Only once its Keychain and settings writes began
+   * does a Cancel wait for them, and the reply then tells what they did.
+   */
   async cancel(): Promise<GmailState> {
     await this.start();
+    if (this.signIn !== null && !this.signIn.committing) this.finish(this.signIn, 'cancelled', true);
     return this.exclusive(async () => {
-      if (this.signIn !== null) this.finish(this.signIn, 'cancelled', true);
+      if (this.signIn !== null && !this.signIn.committing) this.finish(this.signIn, 'cancelled', true);
       return this.state();
     });
   }
@@ -339,29 +379,72 @@ export class GmailService implements GmailSource {
   }
 
   /**
-   * `POST /api/gmail/disconnect`: Google is asked to end the grant, the Keychain item, the token file and the
-   * settings go. Mail the conversations show stays.
+   * `POST /api/gmail/disconnect`: Gmail turns off and that is saved first (with a pending cleanup), and the token
+   * file goes; then Google is asked to end the grant and the Keychain item is deleted. What of that could not finish
+   * stays pending (`cleanupPending`) and is tried again at start and on the next Disconnect or Connect; the refresh
+   * token stays in the Keychain until Google has ended the grant, and is never used again. Mail the conversations
+   * show stays.
    */
   async disconnect(): Promise<GmailState> {
     await this.start();
     return this.exclusive(async () => {
       if (this.signIn !== null) this.finish(this.signIn, 'cancelled', true);
-      const token = this.refreshToken;
-      if (token !== null && this.opts.client !== null) await revokeToken(token, this.oauthDeps()).catch(() => false);
-      await this.race(() => this.opts.secrets.delete());
-      await this.clearAccount(false);
+      let token: string | null = null;
+      if (this.settings.connected) {
+        token = this.refreshToken;
+        const wasServed = this.servesAny();
+        this.clearTimers();
+        this.setRefresh(null);
+        this.setAccess(null, 0);
+        this.settings = { ...defaultGmailSettings(), cleanup: true };
+        await writeGmailSettings(this.opts.paths.settings, this.settings).catch(() => {});
+        await removeTokenFile(this.opts.paths.tokenFile).catch(() => {});
+        if (wasServed) this.hooks.servedChanged();
+        this.hooks.stateChanged();
+      } else if (this.settings.ended) {
+        this.settings = { ...this.settings, ended: false, email: null };
+        await writeGmailSettings(this.opts.paths.settings, this.settings).catch(() => {});
+      }
+      if (this.settings.cleanup) await this.runCleanup(token);
+      this.hooks.stateChanged();
       return this.state();
     });
   }
 
-  /** `GET /api/gmail/conversations/:id/drafts`. */
+  /** `GET /api/gmail/conversations/:id/drafts`. A draft a Send of this run holds reads `sending`. */
   async draftsOf(conversationId: string): Promise<GmailDraftsResponse> {
-    return { drafts: await this.drafts.read(conversationId) };
+    const drafts = await this.drafts.read(conversationId);
+    const head = `${conversationId}\n`;
+    for (const [key, hold] of this.drafting) {
+      if (hold.kind === 'send' && key.startsWith(head))
+        drafts[key.slice(head.length)] = { state: 'sending', at: hold.at };
+    }
+    return { drafts };
   }
 
   /** `POST …/drafts/:call/discard`. */
   discard(conversationId: string, callId: string): Promise<GmailDraftReply> {
-    return this.track(this.discardNow(conversationId, callId));
+    return this.track(this.holding(conversationId, callId, 'discard', () => this.discardNow(conversationId, callId)));
+  }
+
+  /**
+   * `POST …/drafts/:call/not-sent`: the person checked Gmail and says a draft of unknown delivery was not sent. Its
+   * record goes, and the card is open to edit and send again. A draft with no record answers the same.
+   */
+  markNotSent(conversationId: string, callId: string): Promise<GmailDraftReopenReply> {
+    return this.track(
+      this.holding(conversationId, callId, 'reopen', async () => {
+        const existing = (await this.drafts.read(conversationId))[callId];
+        if (existing?.state === 'sent') throw sendError('already-sent');
+        if (existing?.state === 'discarded') throw sendError('discarded');
+        if (existing !== undefined) {
+          await this.drafts.delete(conversationId, callId).catch(() => {
+            throw new ApiError('E_INTERNAL', 'The draft could not be opened again.');
+          });
+        }
+        return { gmail: this.state() };
+      }),
+    );
   }
 
   /**
@@ -369,14 +452,46 @@ export class GmailService implements GmailSource {
    * names a thread Portato can read. The result is recorded against the conversation and the call.
    */
   send(conversationId: string, callId: string, input: GmailSendInput): Promise<GmailDraftReply> {
-    return this.track(this.sendNow(conversationId, callId, input));
+    return this.track(this.holding(conversationId, callId, 'send', () => this.sendNow(conversationId, callId, input)));
+  }
+
+  /**
+   * Runs `work` while it alone holds the draft. The hold is taken before anything is awaited, so of a Send and a
+   * Discard that race, one runs and the other is refused with the winner's reason.
+   */
+  private holding<T>(
+    conversationId: string,
+    callId: string,
+    kind: DraftHold['kind'],
+    work: () => Promise<T>,
+  ): Promise<T> {
+    if (this.closed) return Promise.reject(sendError('unreachable'));
+    const key = `${conversationId}\n${callId}`;
+    const held = this.drafting.get(key);
+    if (held !== undefined) {
+      return Promise.reject(
+        sendError(held.kind === 'send' ? 'sending' : held.kind === 'discard' ? 'discarding' : 'delivery-unknown'),
+      );
+    }
+    const hold: DraftHold = { kind, at: this.now() };
+    this.drafting.set(key, hold);
+    const release = (): void => {
+      if (this.drafting.get(key) === hold) this.drafting.delete(key);
+    };
+    let running: Promise<T>;
+    try {
+      running = work();
+    } catch (error) {
+      release();
+      return Promise.reject(error);
+    }
+    return running.finally(release);
   }
 
   private async discardNow(conversationId: string, callId: string): Promise<GmailDraftReply> {
-    const key = `${conversationId}\n${callId}`;
-    if (this.sending.has(key)) throw sendError('sending');
     const existing = (await this.drafts.read(conversationId))[callId];
     if (existing?.state === 'sent') throw sendError('already-sent');
+    if (existing?.state === 'unknown') throw sendError('delivery-unknown');
     const draft = { state: 'discarded' as const, at: this.now() };
     await this.drafts.put(conversationId, callId, draft).catch(() => {
       throw new ApiError('E_INTERNAL', 'The draft could not be marked discarded.');
@@ -384,71 +499,107 @@ export class GmailService implements GmailSource {
     return { draft, gmail: this.state() };
   }
 
+  /**
+   * Send, under the draft's hold. Before the request goes, an `unknown` record is saved (a failed save stops the
+   * Send); only Gmail's own answer that it took the message makes it `sent`, and only its answer that it did not
+   * opens the draft again. A lost answer, or a `sent` record that could not be saved, leaves it `unknown`: it is never
+   * sent again until the person marks it as not sent.
+   */
   private async sendNow(conversationId: string, callId: string, input: GmailSendInput): Promise<GmailDraftReply> {
     await this.start();
-    const key = `${conversationId}\n${callId}`;
-    if (this.sending.has(key)) throw sendError('sending');
-    this.sending.add(key);
-    try {
-      const existing = (await this.drafts.read(conversationId))[callId];
-      if (existing?.state === 'sent') throw sendError('already-sent');
-      if (existing?.state === 'discarded') throw sendError('discarded');
-      this.assertCanSend();
-      const to = parseMailboxes(input.to);
-      const cc = parseMailboxes(input.cc ?? '');
-      if (to === null || to.length === 0 || cc === null) throw sendError('bad-address');
-      const token = await this.exclusive(() => this.accessNow());
-      const threadId = input.threadId !== undefined && isGmailId(input.threadId) ? input.threadId : null;
-      const replyTo =
-        threadId !== null && grants(this.settings.scopes).canRead ? await this.replyTo(token, threadId) : null;
-      const raw = rawMessage({
-        from: this.settings.email,
-        to,
-        cc,
-        subject: input.subject,
-        body: input.body,
-        replyTo: replyTo?.headers ?? null,
-        date: new Date(this.now()),
-      });
-      const body = replyTo === null ? { raw } : { raw, threadId: replyTo.threadId };
-      let reply = await this.gmailCall(token, 'POST', '/gmail/v1/users/me/messages/send', [], body);
-      if (reply.kind === 'response' && reply.status === 401) {
-        const again = await this.exclusive(async () => {
-          this.access = null;
+    const existing = (await this.drafts.read(conversationId))[callId];
+    if (existing?.state === 'sent') throw sendError('already-sent');
+    if (existing?.state === 'discarded') throw sendError('discarded');
+    if (existing?.state === 'unknown') throw sendError('delivery-unknown');
+    this.assertCanSend();
+    const to = parseMailboxes(input.to);
+    const cc = parseMailboxes(input.cc ?? '');
+    if (to === null || to.length === 0 || cc === null) throw sendError('bad-address');
+    const token = await this.exclusive(() => this.accessNow());
+    const threadId = input.threadId !== undefined && isGmailId(input.threadId) ? input.threadId : null;
+    const replyTo =
+      threadId !== null && grants(this.settings.scopes).canRead ? await this.replyTo(token, threadId) : null;
+    const raw = rawMessage({
+      from: this.settings.email,
+      to,
+      cc,
+      subject: input.subject,
+      body: input.body,
+      replyTo: replyTo?.headers ?? null,
+      date: new Date(this.now()),
+    });
+    const body = replyTo === null ? { raw } : { raw, threadId: replyTo.threadId };
+    const fields = { to: input.to, cc: input.cc ?? '', subject: input.subject, body: input.body };
+    if (this.closed) throw sendError('unreachable');
+    await this.drafts.put(conversationId, callId, { state: 'unknown', ...fields, at: this.now() }).catch(() => {
+      throw new ApiError('E_INTERNAL', 'The draft could not be saved, so it was not sent.');
+    });
+    const post = (bearer: string): Promise<GoogleReply> =>
+      this.gmailCall(bearer, 'POST', '/gmail/v1/users/me/messages/send', [], body);
+    let reply = await post(token);
+    if (reply.kind === 'response' && reply.status === 401) {
+      let again: string;
+      try {
+        again = await this.exclusive(async () => {
+          this.setAccess(null, 0);
           return this.accessNow();
         });
-        reply = await this.gmailCall(again, 'POST', '/gmail/v1/users/me/messages/send', [], body);
+      } catch (error) {
+        await this.reopenRefused(conversationId, callId);
+        throw error;
       }
-      const sent = this.sentOf(reply);
-      const draft: GmailDraftRecord = {
-        state: 'sent',
-        ...sent,
-        to: input.to,
-        cc: input.cc ?? '',
-        subject: input.subject,
-        body: input.body,
-        at: this.now(),
-      };
-      await this.drafts.put(conversationId, callId, draft).catch(() => {});
-      return { draft, gmail: this.state() };
-    } finally {
-      this.sending.delete(key);
+      reply = await post(again);
     }
+    const verdict = sendVerdict(reply);
+    if (verdict.kind === 'refused') {
+      await this.reopenRefused(conversationId, callId);
+      throw sendError(verdict.reason);
+    }
+    if (verdict.kind === 'unknown') throw sendError('delivery-unknown');
+    const draft: GmailDraftRecord = {
+      state: 'sent',
+      messageId: verdict.messageId,
+      threadId: verdict.threadId,
+      ...fields,
+      at: this.now(),
+    };
+    // Tried twice; when both fail, the saved `unknown` record keeps the draft from being sent again.
+    const save = (): Promise<void> => this.drafts.put(conversationId, callId, draft);
+    await save()
+      .catch(save)
+      .catch(() => {});
+    return { draft, gmail: this.state() };
+  }
+
+  /** Gmail said it did not take the message: the draft opens again. When that cannot be saved, it stays unknown. */
+  private async reopenRefused(conversationId: string, callId: string): Promise<void> {
+    await this.drafts.delete(conversationId, callId).catch(() => {
+      throw sendError('delivery-unknown');
+    });
   }
 
   /**
-   * The app quits: timers and the sign-in end, every queued step ends (one that is queued later refreshes nothing),
-   * the token file is deleted, and the draft writes end. Nothing of Gmail writes after this resolves.
+   * The app quits. First the token file goes and no session is handed it again; then every request to Google is
+   * aborted (a refresh, a token exchange, a revoke, a Send), so the queue ends at once, not after Google's 20 s; then
+   * the queued steps, the routes and the draft writes end. Nothing of Gmail writes after this resolves.
    */
-  async close(): Promise<void> {
+  close(): Promise<void> {
+    this.closing ??= this.closeNow();
+    return this.closing;
+  }
+
+  private async closeNow(): Promise<void> {
     this.closed = true;
-    if (this.signIn !== null) this.finish(this.signIn, 'cancelled', true);
     this.clearTimers();
+    await removeTokenFile(this.opts.paths.tokenFile).catch(() => {});
+    this.life.abort();
+    if (this.signIn !== null && !this.signIn.committing) this.finish(this.signIn, 'cancelled', true);
     for (let chain = this.chain; ; chain = this.chain) {
       await chain;
       if (this.chain === chain) break;
     }
     this.clearTimers();
+    // A write that was under way when the file was first deleted ends inside the queue.
     await removeTokenFile(this.opts.paths.tokenFile).catch(() => {});
     await Promise.allSettled(this.routes);
     await this.drafts.settled();
@@ -465,6 +616,7 @@ export class GmailService implements GmailSource {
       this.settings = await readGmailSettings(this.opts.paths.settings);
       if (this.opts.client === null || !this.settings.connected) {
         await removeTokenFile(this.opts.paths.tokenFile).catch(() => {});
+        if (this.settings.cleanup) void this.exclusive(() => this.runCleanup(null)).catch(() => {});
         return;
       }
       await this.loadRefreshToken();
@@ -503,8 +655,8 @@ export class GmailService implements GmailSource {
     return { authUrl: sign.url, opened, gmail: this.state() };
   }
 
-  private oauthDeps(): OAuthDeps {
-    return { fetch: this.fetchFn(), oauthBase: this.opts.oauthBase, now: this.now };
+  private oauthDeps(signal: AbortSignal = this.life.signal): OAuthDeps {
+    return { fetch: this.fetchFn(), oauthBase: this.opts.oauthBase, now: this.now, signal };
   }
 
   private fetchFn(): typeof fetch {
@@ -516,6 +668,7 @@ export class GmailService implements GmailSource {
     if (this.signIn !== sign) return;
     this.signIn = null;
     if (sign.timer !== null) clearTimeout(sign.timer);
+    sign.abort.abort();
     if (close) sign.loopback.close();
     this.lastSignIn = { purpose: sign.purpose, outcome, at: this.now() };
     this.hooks.stateChanged();
@@ -540,98 +693,139 @@ export class GmailService implements GmailSource {
     });
   }
 
-  /** The code for tokens, the account, the Keychain, the settings. Anything that fails changes nothing that was. */
+  /**
+   * The code for tokens, the account, the Keychain, the settings. Anything that fails changes nothing that was. The
+   * granted scopes are the ones Google's answer names, never the ones asked for. Allow sending asks for both scopes
+   * again (Google has no incremental authorization for desktop apps) and keeps the new grant only when its profile is
+   * the connected account. A sign-in that a Cancel, a timeout or quit ended while Google answered writes nothing.
+   */
   private async complete(sign: ActiveSignIn, code: string): Promise<GmailSignInOutcome> {
     const client = this.opts.client;
     if (client === null) return 'failed';
+    const live = (): boolean => this.signIn === sign && !this.closed;
+    const signal = AbortSignal.any([sign.abort.signal, this.life.signal]);
     const result = await exchangeCode(
       { client, code, verifier: sign.pkce.verifier, redirectUri: sign.loopback.redirectUri },
-      this.oauthDeps(),
+      this.oauthDeps(signal),
     );
-    if (result.kind !== 'ok') return 'failed';
+    const connect = sign.purpose === 'connect';
+    if (result.kind !== 'ok') return live() ? 'failed' : 'cancelled';
     const grant = result.grant;
+    // Revoking ends the whole grant of this client and account: never done for Allow sending on the connected one.
     const revokeNew = (): void => {
       void revokeToken(grant.refreshToken ?? grant.accessToken, this.oauthDeps()).catch(() => false);
     };
-    const granted = grant.scopes ?? scopesFor(sign.purpose);
-    const scopes =
-      sign.purpose === 'connect'
-        ? granted
-        : [...this.settings.scopes, ...granted.filter((s) => !this.settings.scopes.includes(s))];
+    if (!live()) {
+      if (connect) revokeNew();
+      return 'cancelled';
+    }
+    if (grant.scopes === null) {
+      if (connect) revokeNew();
+      return 'failed';
+    }
+    const scopes = grant.scopes;
     const g = grants(scopes);
-    if (sign.purpose === 'connect') {
-      if (!g.canRead && !g.canSend) {
-        revokeNew();
-        return 'refused';
-      }
-      if (grant.refreshToken === null) return 'failed';
-    } else if (!g.canSend) {
+    if (connect && !g.canRead && !g.canSend) {
+      revokeNew();
       return 'refused';
     }
-    const answered = await this.profile(grant.accessToken);
+    if (!connect && (!g.canSend || !g.canRead)) return 'refused';
+    if (grant.refreshToken === null) return 'failed';
+    const answered = await this.profile(grant.accessToken, signal);
+    if (!live()) {
+      if (connect) revokeNew();
+      return 'cancelled';
+    }
     if (answered === null) {
-      if (sign.purpose === 'connect') revokeNew();
+      if (connect) revokeNew();
       return 'failed';
     }
     const profile = answered.email;
     const known = this.settings.email;
-    if (
-      sign.purpose === 'allow-send' &&
-      profile !== null &&
-      known !== null &&
-      profile.toLowerCase() !== known.toLowerCase()
-    ) {
-      revokeNew();
-      return 'wrong-account';
-    }
-    if (grant.refreshToken !== null) {
-      const newToken = grant.refreshToken;
-      const write = await this.race(() => this.opts.secrets.set(newToken));
-      if (write.kind !== 'value') {
-        this.keychain = 'down';
-        if (sign.purpose === 'connect') revokeNew();
-        return 'keychain';
+    if (!connect) {
+      if (profile === null || known === null) return 'failed';
+      if (profile.toLowerCase() !== known.toLowerCase()) {
+        revokeNew();
+        return 'wrong-account';
       }
-      this.keychain = 'ok';
     }
+    // From here only local writes: a Cancel waits for them.
+    sign.committing = true;
+    const newToken = grant.refreshToken;
+    const write = await this.race(() => this.opts.secrets.set(newToken));
+    if (write.kind !== 'value') {
+      this.keychain = 'down';
+      if (connect) revokeNew();
+      return 'keychain';
+    }
+    this.keychain = 'ok';
     const previous = { ...this.settings };
-    this.settings =
-      sign.purpose === 'connect'
-        ? {
-            version: 1,
-            connected: true,
-            ended: false,
-            email: profile,
-            scopes,
-            checkedAt: this.now(),
-            useInChat: true,
-            useInWork: true,
-          }
-        : { ...this.settings, email: known ?? profile, scopes, checkedAt: this.now() };
+    this.settings = connect
+      ? {
+          version: 1,
+          connected: true,
+          ended: false,
+          email: profile,
+          scopes,
+          checkedAt: this.now(),
+          useInChat: true,
+          useInWork: true,
+          cleanup: false,
+        }
+      : { ...this.settings, scopes, checkedAt: this.now() };
     try {
       await writeGmailSettings(this.opts.paths.settings, this.settings);
     } catch {
       this.settings = previous;
-      if (sign.purpose === 'connect') {
+      if (connect) {
         await this.race(() => this.opts.secrets.delete());
         revokeNew();
-      } else if (grant.refreshToken !== null && this.refreshToken !== null) {
+      } else if (this.refreshToken !== null) {
         const old = this.refreshToken;
         await this.race(() => this.opts.secrets.set(old));
       }
       return 'failed';
     }
-    this.setRefresh(grant.refreshToken ?? this.refreshToken);
+    this.setRefresh(newToken);
     this.setAccess(grant.accessToken, grant.expiresAt);
     await this.syncTokenFile();
     this.scheduleRefresh(this.opts.refreshEveryMs ?? REFRESH_EVERY_MS);
     this.hooks.servedChanged();
-    return sign.purpose === 'connect' ? 'connected' : 'send-allowed';
+    return connect ? 'connected' : 'send-allowed';
+  }
+
+  /**
+   * Under the lock: the cleanup a Disconnect left. Google is asked to end the grant of `known` or of the token the
+   * Keychain still holds, then the item is deleted, then the settings say it is done. True when nothing is pending.
+   */
+  private async runCleanup(known: string | null): Promise<boolean> {
+    if (!this.settings.cleanup) return true;
+    if (this.closed) return false;
+    await removeTokenFile(this.opts.paths.tokenFile).catch(() => {});
+    let token = known;
+    if (token === null) {
+      const read = await this.race(() => this.opts.secrets.get());
+      if (read.kind !== 'value') return false;
+      token = read.value;
+    }
+    if (token !== null) {
+      if (!(await revokeToken(token, this.oauthDeps()).catch(() => false))) return false;
+      if ((await this.race(() => this.opts.secrets.delete())).kind !== 'value') return false;
+    }
+    const next: GmailSettings = { ...this.settings, cleanup: false };
+    try {
+      await writeGmailSettings(this.opts.paths.settings, next);
+    } catch {
+      return false;
+    }
+    this.settings = next;
+    this.hooks.stateChanged();
+    return true;
   }
 
   /** The account's address (null when Gmail refused it: no read scope), or null when Gmail did not answer. */
-  private async profile(token: string): Promise<{ email: string | null } | null> {
-    const reply = await this.gmailCall(token, 'GET', '/gmail/v1/users/me/profile', []);
+  private async profile(token: string, signal: AbortSignal): Promise<{ email: string | null } | null> {
+    const reply = await this.gmailCall(token, 'GET', '/gmail/v1/users/me/profile', [], undefined, signal);
     if (reply.kind !== 'response') return null;
     if (reply.status === 403) return { email: null };
     if (reply.status !== 200) return null;
@@ -735,25 +929,13 @@ export class GmailService implements GmailSource {
     return { threadId, headers: { messageId, references: header(payload, 'References') } };
   }
 
-  private sentOf(reply: GoogleReply): { messageId: string; threadId: string } {
-    if (reply.kind !== 'response') throw sendError('unreachable');
-    if (reply.status === 401) throw sendError('access-ended');
-    if (reply.status === 403) throw sendError('read-only');
-    if (reply.status === 429) throw sendError('rate-limited');
-    if (reply.status < 200 || reply.status > 299) throw sendError('refused');
-    const json = record(reply.json);
-    const id = text(json?.id);
-    const thread = text(json?.threadId);
-    if (!isGmailId(id)) throw sendError('refused');
-    return { messageId: id, threadId: isGmailId(thread) ? thread : id };
-  }
-
   private gmailCall(
     token: string,
     method: 'GET' | 'POST',
     path: string,
     query: ReadonlyArray<readonly [string, string]>,
     body?: unknown,
+    signal: AbortSignal = this.life.signal,
   ): Promise<GoogleReply> {
     return googleRequest({
       fetch: this.fetchFn(),
@@ -762,6 +944,7 @@ export class GmailService implements GmailSource {
       path,
       query,
       token,
+      signal,
       ...(body === undefined ? {} : { body: { json: body } }),
     });
   }
@@ -901,4 +1084,26 @@ export class GmailService implements GmailSource {
     );
     return next;
   }
+}
+
+/** Gmail's statuses that mean it did not take the message; any other answer, or none, may hide a sent one. */
+const REFUSED_SENDS: ReadonlyMap<number, GmailSendFailure> = new Map([
+  [400, 'refused'],
+  [401, 'access-ended'],
+  [403, 'read-only'],
+  [404, 'refused'],
+  [413, 'refused'],
+  [429, 'rate-limited'],
+]);
+
+export function sendVerdict(reply: GoogleReply): SendVerdict {
+  if (reply.kind !== 'response') return { kind: 'unknown' };
+  const refused = REFUSED_SENDS.get(reply.status);
+  if (refused !== undefined) return { kind: 'refused', reason: refused };
+  if (reply.status < 200 || reply.status > 299) return { kind: 'unknown' };
+  const json = record(reply.json);
+  const id = text(json?.id);
+  const thread = text(json?.threadId);
+  if (!isGmailId(id)) return { kind: 'unknown' };
+  return { kind: 'sent', messageId: id, threadId: isGmailId(thread) ? thread : id };
 }

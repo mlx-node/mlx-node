@@ -32,11 +32,12 @@ import {
   type GmailCall,
   type GmailDraftFields,
   gmailMessageUrl,
+  GMAIL_SENT_URL,
   sendBody,
   senderName,
   UNDO_MS,
 } from '../lib/gmail-tools';
-import type { GmailDraftRecord, GmailDraftReply, GmailDraftsResponse } from '../lib/gmail-types';
+import type { GmailDraftRecord, GmailDraftReopenReply, GmailDraftReply, GmailDraftsResponse } from '../lib/gmail-types';
 import { storeText } from '../lib/gmail-view';
 import type { TranscriptEntry } from '../lib/types';
 import { useChatHost } from '../pages/chat/use-chat-host';
@@ -195,10 +196,18 @@ export interface ThreadDrafts {
   /** By tool call id; null before the first read. */
   records: Readonly<Record<string, GmailDraftRecord>> | null;
   put: (callId: string, record: GmailDraftRecord) => void;
+  /** The record of a call is gone (Mark as not sent): the draft is open again. */
+  drop: (callId: string) => void;
   reload: () => void;
 }
 
-const NO_DRAFTS: ThreadDrafts = { conversationId: null, records: null, put: () => {}, reload: () => {} };
+const NO_DRAFTS: ThreadDrafts = {
+  conversationId: null,
+  records: null,
+  put: () => {},
+  drop: () => {},
+  reload: () => {},
+};
 
 export const GmailDraftsContext = createContext<ThreadDrafts>(NO_DRAFTS);
 
@@ -234,9 +243,24 @@ export function useThreadDrafts(conversationId: string | null, hasDraft: boolean
     },
     [conversationId],
   );
+  const drop = useCallback(
+    (callId: string): void => {
+      if (conversationId === null) return;
+      setRecords((was) => {
+        if (was?.id !== conversationId || !(callId in was.drafts)) return was;
+        const drafts = { ...was.drafts };
+        delete drafts[callId];
+        return { id: conversationId, drafts };
+      });
+    },
+    [conversationId],
+  );
   const reload = useCallback((): void => setNonce((n) => n + 1), []);
   const shown = records !== null && records.id === conversationId ? records.drafts : null;
-  return useMemo(() => ({ conversationId, records: shown, put, reload }), [conversationId, shown, put, reload]);
+  return useMemo(
+    () => ({ conversationId, records: shown, put, drop, reload }),
+    [conversationId, shown, put, drop, reload],
+  );
 }
 
 // ── the draft card ─────────────────────────────────────────────────────────────────────────────────────────────
@@ -289,10 +313,11 @@ export function GmailDraftCard({ entry, draft }: { entry: ToolEntry; draft: Gmai
   const [fields, setFields] = useState<GmailDraftFields>(draft);
   const [phase, dispatch] = useReducer(draftStep, DRAFT_START);
   const [failedOn, setFailedOn] = useState<'send' | 'discard'>('send');
+  const [reopenFailed, setReopenFailed] = useState(false);
   const [status, setStatus] = useState('');
   const ran = useRef<DraftPhase | null>(null);
   const bodyId = useId();
-  const { conversationId, put, reload } = drafts;
+  const { conversationId, put, drop, reload } = drafts;
 
   useEffect(() => {
     if (record !== undefined && (phase.kind !== 'done' || phase.record !== record))
@@ -301,9 +326,27 @@ export function GmailDraftCard({ entry, draft }: { entry: ToolEntry; draft: Gmai
 
   useEffect(() => {
     if (ran.current === phase || conversationId === null) return;
-    if (phase.kind !== 'sending' && phase.kind !== 'discarding') return;
+    if (phase.kind !== 'sending' && phase.kind !== 'discarding' && phase.kind !== 'reopening') return;
     ran.current = phase;
     const base = `/gmail/conversations/${encodeURIComponent(conversationId)}/drafts/${encodeURIComponent(entry.id)}`;
+    if (phase.kind === 'reopening') {
+      setReopenFailed(false);
+      mutate<GmailDraftReopenReply>('POST', `${base}/not-sent`).then(
+        () => {
+          // What was tried is what the person edits next.
+          setFields((was) => doneFields(was, phase.record));
+          drop(entry.id);
+          dispatch({ type: 'reopened' });
+          setStatus(GMAIL.reopenedStatus);
+        },
+        (error: unknown) => {
+          dispatch({ type: 'failed', failure: draftFailureOf(error) });
+          setReopenFailed(true);
+          reload();
+        },
+      );
+      return;
+    }
     const request =
       phase.kind === 'sending'
         ? mutate<GmailDraftReply>('POST', `${base}/send`, sendBody(fields))
@@ -321,12 +364,83 @@ export function GmailDraftCard({ entry, draft }: { entry: ToolEntry; draft: Gmai
         if (failureNeedsRecords(failure)) reload();
       },
     );
-  }, [phase, conversationId, entry.id, fields, put, reload]);
+  }, [phase, conversationId, entry.id, fields, put, drop, reload]);
 
   const block = draftBlock(gmail);
   const reply = draft.threadId !== null;
   const title = reply ? GMAIL.draftReply : GMAIL.draftNew;
   const icon = <Mail size={14} strokeWidth={1.75} />;
+
+  // The Send may have reached Gmail: never Send again from here, only Check in Gmail or Mark as not sent.
+  const unknown =
+    phase.kind === 'reopening'
+      ? phase.record
+      : phase.kind === 'done' && phase.record.state === 'unknown'
+        ? phase.record
+        : phase.kind === 'editing' && phase.failure === 'delivery-unknown'
+          ? null
+          : undefined;
+  if (unknown !== undefined) {
+    const reopening = phase.kind === 'reopening';
+    return (
+      <InteractionCard
+        icon={icon}
+        title={title}
+        meta={
+          <Badge size="sm" tone="warning" dot>
+            {GMAIL.badgeUnknown}
+          </Badge>
+        }
+        warnings={[GMAIL.unknownLine, ...(reopenFailed ? [GMAIL.markNotSentFailed] : [])]}
+        actions={
+          <>
+            <a className="link text-caption" href={GMAIL_SENT_URL} target="_blank" rel="noreferrer">
+              {GMAIL.checkInGmail}
+            </a>
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              loading={reopening}
+              disabled={reopening || unknown === null || conversationId === null}
+              onClick={() => dispatch({ type: 'reopen' })}
+            >
+              {GMAIL.markNotSent}
+            </Button>
+          </>
+        }
+        busy={reopening}
+      >
+        <StaticDraft fields={unknown === null ? fields : doneFields(fields, unknown)} discarded={false} />
+        <span role="status" className="sr-only">
+          {status}
+        </span>
+      </InteractionCard>
+    );
+  }
+
+  if (phase.kind === 'done' && phase.record.state === 'sending') {
+    return (
+      <InteractionCard
+        icon={icon}
+        title={title}
+        meta={
+          <Badge size="sm" tone="warning" dot>
+            {GMAIL.badgeSending}
+          </Badge>
+        }
+        actions={
+          <span className="inline-flex items-center gap-2 text-caption text-foreground">
+            <MorphLoader size={14} status="loading" />
+            {GMAIL.sendingNow}
+          </span>
+        }
+        busy
+      >
+        <StaticDraft fields={fields} discarded={false} />
+      </InteractionCard>
+    );
+  }
 
   if (phase.kind === 'done') {
     const done = phase.record;

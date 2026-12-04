@@ -8,9 +8,10 @@ import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { describe, expect, it } from 'vite-plus/test';
+import { describe, expect, it, vi } from 'vite-plus/test';
 
 import { ApiError } from '../src/api/errors.js';
+import { GmailDraftStore } from '../src/chat/gmail-account/drafts.js';
 import { SCOPE_READ, SCOPE_SEND } from '../src/chat/gmail-account/oauth.js';
 import { MemoryGmailSecretStore, type GmailSecretStore } from '../src/chat/gmail-account/secrets.js';
 import { GmailService, type GmailServiceOptions } from '../src/chat/gmail-account/service.js';
@@ -34,8 +35,19 @@ class FakeGoogle {
   scope = `${SCOPE_READ} ${SCOPE_SEND}`;
   email = 'dana@example.com';
   refresh: 'ok' | 'invalid_grant' | 'down' = 'ok';
-  /** While set, a refresh waits for it. */
+  /** While set, a refresh waits for it (or for the request's abort). */
   refreshGate: Promise<void> | null = null;
+  /** While set, a code exchange waits for it (or for the request's abort). */
+  exchangeGate: Promise<void> | null = null;
+  /** While set, `messages.send` waits for it, then answers as `send` says. */
+  sendGate: Promise<void> | null = null;
+  /** `lost`: Gmail takes the message, but the answer never comes back. */
+  send: 'ok' | 'lost' | 'server-error' = 'ok';
+  /** Messages Gmail took. */
+  delivered = 0;
+  revoke: 'ok' | 'down' = 'ok';
+  /** The scope each access token was issued with: the profile answers by it. */
+  readonly tokenScopes = new Map<string, string>();
   issued = 0;
   readonly fetch: typeof fetch = async (input, init) => {
     const url = new URL(input instanceof URL ? input.href : typeof input === 'string' ? input : input.url);
@@ -49,7 +61,16 @@ class FakeGoogle {
       auth: headers.get('authorization'),
     };
     this.calls.push(call);
-    if (call.form?.get('grant_type') === 'refresh_token' && this.refreshGate !== null) await this.refreshGate;
+    const signal = init?.signal ?? null;
+    const gate =
+      call.form?.get('grant_type') === 'refresh_token'
+        ? this.refreshGate
+        : call.form?.get('grant_type') === 'authorization_code'
+          ? this.exchangeGate
+          : url.pathname === '/gmail/v1/users/me/messages/send'
+            ? this.sendGate
+            : null;
+    if (gate !== null) await waitOrAbort(gate, signal);
     return this.answer(url, call);
   };
 
@@ -65,6 +86,7 @@ class FakeGoogle {
         if (this.refresh === 'invalid_grant') return this.reply(400, { error: 'invalid_grant' });
       }
       this.issued += 1;
+      this.tokenScopes.set(`ya29.access-${this.issued}`, this.scope);
       return this.reply(200, {
         access_token: `ya29.access-${this.issued}`,
         expires_in: 3599,
@@ -73,9 +95,13 @@ class FakeGoogle {
         ...(grant === 'authorization_code' ? { refresh_token: `1//refresh-${this.issued}` } : {}),
       });
     }
-    if (url.origin === OAUTH && url.pathname === '/revoke') return this.reply(200, {});
+    if (url.origin === OAUTH && url.pathname === '/revoke') {
+      if (this.revoke === 'down') throw new TypeError('fetch failed');
+      return this.reply(200, {});
+    }
     if (url.origin === GMAIL && url.pathname === '/gmail/v1/users/me/profile') {
-      return this.scope.includes(SCOPE_READ) ? this.reply(200, { emailAddress: this.email }) : this.reply(403, {});
+      const scope = this.tokenScopes.get((call.auth ?? '').slice('Bearer '.length)) ?? '';
+      return scope.includes(SCOPE_READ) ? this.reply(200, { emailAddress: this.email }) : this.reply(403, {});
     }
     if (url.origin === GMAIL && url.pathname === '/gmail/v1/users/me/threads/t1') {
       return this.reply(200, {
@@ -95,7 +121,13 @@ class FakeGoogle {
       });
     }
     if (url.origin === GMAIL && url.pathname === '/gmail/v1/users/me/messages/send') {
-      return this.reply(200, { id: 'sent1', threadId: (call.json?.threadId as string | undefined) ?? 'newthread' });
+      if (this.send === 'server-error') return this.reply(500, {});
+      this.delivered += 1;
+      if (this.send === 'lost') throw new TypeError('socket hang up');
+      return this.reply(200, {
+        id: `sent${this.delivered}`,
+        threadId: (call.json?.threadId as string | undefined) ?? 'newthread',
+      });
     }
     return this.reply(404, {});
   }
@@ -103,6 +135,44 @@ class FakeGoogle {
   paths(): string[] {
     return this.calls.map((c) => c.path);
   }
+
+  sends(): number {
+    return this.calls.filter((c) => c.path === '/gmail/v1/users/me/messages/send').length;
+  }
+}
+
+/** A gate a request waits at; an abort of the request ends the wait as a failed fetch, as the network would. */
+function waitOrAbort(gate: Promise<void>, signal: AbortSignal | null): Promise<void> {
+  if (signal === null) return gate;
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) {
+      reject(new DOMException('aborted', 'AbortError'));
+      return;
+    }
+    signal.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')), { once: true });
+    gate.then(resolve, reject);
+  });
+}
+
+function opened(): { gate: Promise<void>; open: () => void } {
+  let open = (): void => {};
+  const gate = new Promise<void>((resolve) => {
+    open = resolve;
+  });
+  return { gate, open };
+}
+
+async function until(check: () => boolean): Promise<void> {
+  for (let i = 0; i < 400 && !check(); i++) await new Promise((resolve) => setTimeout(resolve, 5));
+  expect(check()).toBe(true);
+}
+
+/** Resolves `promise`, or rejects when it takes longer than `ms`. */
+function within<T>(promise: Promise<T>, ms: number): Promise<T> {
+  return Promise.race([
+    promise,
+    new Promise<T>((_, reject) => setTimeout(() => reject(new Error(`still waiting after ${ms} ms`)), ms)),
+  ]);
 }
 
 interface Harness {
@@ -229,7 +299,7 @@ describe('Connect', () => {
     expect(readTokenFile(tokenFile)).toBeNull();
   });
 
-  it('reads the granted scopes: read only, then Allow sending asks gmail.send only', async () => {
+  it('reads the granted scopes: read only, then Allow sending asks both scopes again', async () => {
     const h = harness();
     h.google.scope = SCOPE_READ;
     await connected(h);
@@ -241,7 +311,7 @@ describe('Connect', () => {
     h.google.scope = `${SCOPE_READ} ${SCOPE_SEND}`;
     const allow = await h.service.connect('allow-send');
     const params = new URL(allow.authUrl).searchParams;
-    expect(params.get('scope')).toBe(SCOPE_SEND);
+    expect(params.get('scope')).toBe(`${SCOPE_READ} ${SCOPE_SEND}`);
     expect(params.get('login_hint')).toBe('dana@example.com');
     expect(await browserBack(allow.authUrl, { code: '4/more' })).toContain('Portato can send your drafts now');
     expect(await h.service.read()).toMatchObject({
@@ -354,36 +424,29 @@ describe('tokens', () => {
     await h.service.close();
   });
 
-  it('close waits for a refresh in flight, and nothing writes after it', async () => {
+  it('close deletes the token file first and aborts a stalled refresh, well inside the desktop exit deadline', async () => {
     const { root, secrets } = await connectedRoot();
     let clock = Date.now();
     const h = harness({ secrets, now: () => clock }, root);
-    let open = (): void => {};
-    h.google.refreshGate = new Promise((resolve) => {
-      open = resolve;
-    });
-    const before = statSync(join(root, 'gmail.json')).mtimeMs;
+    await h.service.fresh();
+    expect(readTokenFile(h.service.tokenFile)).toBe('ya29.access-1');
+    // Google stalls the next refresh for good; only the abort ends it.
+    h.google.refreshGate = new Promise(() => {});
+    clock += 55 * 60_000;
     const starting = h.service.fresh();
-    while (!h.google.calls.some((c) => c.form?.get('grant_type') === 'refresh_token')) {
-      await new Promise((resolve) => setTimeout(resolve, 5));
-    }
-    let closed = false;
-    const closing = h.service.close().then(() => {
-      closed = true;
-    });
-    await new Promise((resolve) => setTimeout(resolve, 30));
-    expect(closed).toBe(false);
-    open();
-    await Promise.all([closing, starting]);
+    await until(() => h.google.calls.filter((c) => c.form?.get('grant_type') === 'refresh_token').length === 2);
     const atClose = statSync(join(root, 'gmail.json')).mtimeMs;
-    expect(atClose).toBeGreaterThanOrEqual(before);
+    const closing = h.service.close();
+    expect(h.service.serves('chat')).toBe(false);
+    // The Control Panel exits 10 s after it asks; close must be done long before that.
+    await within(closing, 1_000);
+    await starting;
     expect(readTokenFile(h.service.tokenFile)).toBeNull();
 
-    h.google.refreshGate = null;
     clock += 2 * 60 * 60_000;
     await h.service.fresh();
     await new Promise((resolve) => setTimeout(resolve, 50));
-    expect(h.google.calls.filter((c) => c.form?.get('grant_type') === 'refresh_token')).toHaveLength(1);
+    expect(h.google.calls.filter((c) => c.form?.get('grant_type') === 'refresh_token')).toHaveLength(2);
     expect(statSync(join(root, 'gmail.json')).mtimeMs).toBe(atClose);
     expect(readTokenFile(h.service.tokenFile)).toBeNull();
   });
@@ -533,5 +596,246 @@ describe('Send, Discard, Disconnect', () => {
       email: null,
     });
     expect(await reason(h.service.send('c', 'k', { to: 'a@b.co', subject: 's', body: 'b' }))).toBe('not-connected');
+  });
+});
+
+describe('Allow sending with another account', () => {
+  it('keeps the connected account when Google grants send only (no profile to compare)', async () => {
+    const h = harness();
+    h.google.scope = SCOPE_READ;
+    await connected(h);
+    // Google does not merge scopes for a desktop app: the new grant holds only what this consent gave.
+    h.google.scope = SCOPE_SEND;
+    h.google.email = 'eve@example.com';
+    const allow = await h.service.connect('allow-send');
+    expect(await browserBack(allow.authUrl, { code: '4/eve' })).toContain('Gmail was not connected');
+    expect(h.service.state()).toMatchObject({
+      status: 'connected',
+      email: 'dana@example.com',
+      canRead: true,
+      canSend: false,
+      lastSignIn: { purpose: 'allow-send' },
+    });
+    expect(h.service.state().lastSignIn?.outcome).not.toBe('send-allowed');
+    expect(await h.secrets.get()).toBe('1//refresh-1');
+    expect(JSON.parse(readFileSync(join(h.root, 'gmail.json'), 'utf8')).scopes).toEqual([SCOPE_READ]);
+    await h.service.close();
+  });
+
+  it('ends wrong-account when the new grant reads another profile, and nothing changes', async () => {
+    const h = harness();
+    h.google.scope = SCOPE_READ;
+    await connected(h);
+    h.google.scope = `${SCOPE_READ} ${SCOPE_SEND}`;
+    h.google.email = 'eve@example.com';
+    const allow = await h.service.connect('allow-send');
+    await browserBack(allow.authUrl, { code: '4/eve' });
+    expect(h.service.state()).toMatchObject({
+      email: 'dana@example.com',
+      canSend: false,
+      lastSignIn: { purpose: 'allow-send', outcome: 'wrong-account' },
+    });
+    expect(await h.secrets.get()).toBe('1//refresh-1');
+    await h.service.close();
+  });
+
+  it('takes the scopes Google granted, not the ones asked for', async () => {
+    const h = harness();
+    h.google.scope = SCOPE_READ;
+    await connected(h);
+    h.google.scope = `${SCOPE_READ} ${SCOPE_SEND}`;
+    const allow = await h.service.connect('allow-send');
+    await browserBack(allow.authUrl, { code: '4/dana' });
+    expect(h.service.state()).toMatchObject({ canSend: true, lastSignIn: { outcome: 'send-allowed' } });
+    expect(await h.secrets.get()).toBe('1//refresh-2');
+    await h.service.close();
+  });
+});
+
+describe('Cancel while Google answers', () => {
+  it('a Cancel during the token exchange ends the sign-in at once and nothing is written', async () => {
+    const h = harness();
+    const exchange = opened();
+    h.google.exchangeGate = exchange.gate;
+    const reply = await h.service.connect('connect');
+    const page = browserBack(reply.authUrl, { code: '4/code' }).catch(() => 'gone');
+    await until(() => h.google.calls.some((c) => c.form?.get('grant_type') === 'authorization_code'));
+    const cancelled = h.service.cancel();
+    setTimeout(exchange.open, 30);
+    expect(await within(cancelled, 1_000)).toMatchObject({
+      status: 'not-connected',
+      signIn: null,
+      lastSignIn: { purpose: 'connect', outcome: 'cancelled' },
+    });
+    await page;
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(h.service.state()).toMatchObject({ status: 'not-connected', lastSignIn: { outcome: 'cancelled' } });
+    expect(await h.secrets.get()).toBeNull();
+    expect(readTokenFile(h.service.tokenFile)).toBeNull();
+    expect(h.service.serves('chat')).toBe(false);
+    await h.service.close();
+  });
+});
+
+describe('Send that may have reached Gmail', () => {
+  it('a lost answer leaves the draft unknown: no Try again, no Discard, until it is marked as not sent', async () => {
+    const h = harness();
+    await connected(h);
+    h.google.send = 'lost';
+    const input = { to: 'sam@example.com', subject: 'Plan', body: 'Thursday.' };
+    expect(await reason(h.service.send('conv-u', 'call_1', input))).toBe('delivery-unknown');
+    expect(h.google.delivered).toBe(1);
+    expect((await h.service.draftsOf('conv-u')).drafts.call_1).toMatchObject({ state: 'unknown', ...input });
+
+    h.google.send = 'ok';
+    expect(await reason(h.service.send('conv-u', 'call_1', input))).toBe('delivery-unknown');
+    expect(await reason(h.service.discard('conv-u', 'call_1'))).toBe('delivery-unknown');
+    expect(h.google.sends()).toBe(1);
+
+    expect((await h.service.markNotSent('conv-u', 'call_1')).gmail.status).toBe('connected');
+    expect((await h.service.draftsOf('conv-u')).drafts.call_1).toBeUndefined();
+    expect((await h.service.send('conv-u', 'call_1', input)).draft.state).toBe('sent');
+    expect(h.google.sends()).toBe(2);
+    expect(await reason(h.service.markNotSent('conv-u', 'call_1'))).toBe('already-sent');
+    await h.service.close();
+  });
+
+  it('a 5xx answer is unknown too; a refusal opens the draft again', async () => {
+    const h = harness();
+    await connected(h);
+    h.google.send = 'server-error';
+    expect(await reason(h.service.send('conv-v', 'call_1', { to: 'a@b.co', subject: 's', body: 'b' }))).toBe(
+      'delivery-unknown',
+    );
+    expect((await h.service.draftsOf('conv-v')).drafts.call_1?.state).toBe('unknown');
+    await h.service.close();
+  });
+
+  it('a sent record that cannot be saved leaves it unknown, never sendable again', async () => {
+    const h = harness();
+    await connected(h);
+    const put = Object.getOwnPropertyDescriptor(GmailDraftStore.prototype, 'put')!.value as (
+      this: GmailDraftStore,
+      ...args: Parameters<GmailDraftStore['put']>
+    ) => Promise<void>;
+    const spy = vi.spyOn(GmailDraftStore.prototype, 'put').mockImplementation(function (
+      this: GmailDraftStore,
+      id,
+      call,
+      rec,
+    ) {
+      return rec.state === 'sent' ? Promise.reject(new Error('disk full')) : put.call(this, id, call, rec);
+    });
+    try {
+      const input = { to: 'sam@example.com', subject: 'Plan', body: 'Thursday.' };
+      expect((await h.service.send('conv-w', 'call_1', input)).draft.state).toBe('sent');
+      expect(await reason(h.service.send('conv-w', 'call_1', input))).toBe('delivery-unknown');
+      expect(h.google.sends()).toBe(1);
+    } finally {
+      spy.mockRestore();
+    }
+    await h.service.close();
+  });
+
+  it('a record that cannot be saved before the request stops the Send', async () => {
+    const h = harness();
+    await connected(h);
+    const spy = vi.spyOn(GmailDraftStore.prototype, 'put').mockRejectedValue(new Error('disk full'));
+    try {
+      const error = await h.service.send('conv-x', 'call_1', { to: 'a@b.co', subject: 's', body: 'b' }).then(
+        () => null,
+        (e: unknown) => e as ApiError,
+      );
+      expect(error).toBeInstanceOf(ApiError);
+      expect(h.google.sends()).toBe(0);
+    } finally {
+      spy.mockRestore();
+    }
+    await h.service.close();
+  });
+});
+
+describe('Send and Discard of one draft', () => {
+  it("a Discard in the same moment as a Send loses with a conflict, and the record is the Send's", async () => {
+    const h = harness();
+    await connected(h);
+    const input = { to: 'sam@example.com', subject: 's', body: 'b' };
+    const [sent, discarded] = await Promise.allSettled([
+      h.service.send('conv-r', 'call_1', input),
+      h.service.discard('conv-r', 'call_1'),
+    ]);
+    expect(sent.status).toBe('fulfilled');
+    expect(discarded.status).toBe('rejected');
+    expect(((discarded as PromiseRejectedResult).reason as ApiError).reason).toBe('sending');
+    expect((await h.service.draftsOf('conv-r')).drafts.call_1?.state).toBe('sent');
+    await h.service.close();
+  });
+
+  it('a Send in the same moment as a Discard loses, and nothing is sent', async () => {
+    const h = harness();
+    await connected(h);
+    const [discarded, sent] = await Promise.allSettled([
+      h.service.discard('conv-s', 'call_1'),
+      h.service.send('conv-s', 'call_1', { to: 'sam@example.com', subject: 's', body: 'b' }),
+    ]);
+    expect(discarded.status).toBe('fulfilled');
+    expect(((sent as PromiseRejectedResult).reason as ApiError).reason).toBe('discarding');
+    expect(h.google.sends()).toBe(0);
+    expect((await h.service.draftsOf('conv-s')).drafts.call_1?.state).toBe('discarded');
+    await h.service.close();
+  });
+
+  it('a Send in flight reads as sending in the drafts route', async () => {
+    const h = harness();
+    await connected(h);
+    const gate = opened();
+    h.google.sendGate = gate.gate;
+    const sending = h.service.send('conv-t', 'call_1', { to: 'sam@example.com', subject: 's', body: 'b' });
+    await until(() => h.google.sends() === 1);
+    expect((await h.service.draftsOf('conv-t')).drafts.call_1?.state).toBe('sending');
+    expect(await reason(h.service.discard('conv-t', 'call_1'))).toBe('sending');
+    gate.open();
+    expect((await sending).draft.state).toBe('sent');
+    await h.service.close();
+  });
+});
+
+describe('Disconnect that cannot finish', () => {
+  it('turns Gmail off and saves that first; a failed revoke stays pending and is tried again at start', async () => {
+    const h = harness();
+    await connected(h);
+    h.google.revoke = 'down';
+    const state = await h.service.disconnect();
+    expect(state).toMatchObject({ status: 'not-connected', useInChat: false, cleanupPending: true });
+    expect(h.service.serves('chat')).toBe(false);
+    expect(readTokenFile(h.service.tokenFile)).toBeNull();
+    expect(JSON.parse(readFileSync(join(h.root, 'gmail.json'), 'utf8'))).toMatchObject({
+      connected: false,
+      cleanup: true,
+    });
+    // The grant is still live, so its refresh token stays where only the store holds it, unused.
+    expect(await h.secrets.get()).toBe('1//refresh-1');
+    expect(await reason(h.service.connect('connect'))).toBe('cleanup-pending');
+    await h.service.close();
+
+    const again = harness({ secrets: h.secrets }, h.root);
+    expect((await again.service.read()).status).toBe('not-connected');
+    await until(() => !again.service.state().cleanupPending);
+    expect(again.google.calls.find((c) => c.path === '/revoke')?.form?.get('token')).toBe('1//refresh-1');
+    expect(await again.secrets.get()).toBeNull();
+    expect(JSON.parse(readFileSync(join(h.root, 'gmail.json'), 'utf8')).cleanup).toBe(false);
+    await again.service.close();
+  });
+
+  it('a secret store that does not answer stays pending, and the next Disconnect finishes it', async () => {
+    const h = harness();
+    await connected(h);
+    const store = h.secrets as MemoryGmailSecretStore;
+    store.down = true;
+    expect(await h.service.disconnect()).toMatchObject({ status: 'not-connected', cleanupPending: true });
+    store.down = false;
+    expect(await h.service.disconnect()).toMatchObject({ status: 'not-connected', cleanupPending: false });
+    expect(store.value).toBeNull();
+    await h.service.close();
   });
 });

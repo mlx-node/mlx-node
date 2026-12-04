@@ -91,3 +91,11 @@ export function handleGmailDraftDiscard(ctx: MainApiContext, req: ApiRequest): P
     return service(ctx).discard(id, call);
   });
 }
+
+export function handleGmailDraftNotSent(ctx: MainApiContext, req: ApiRequest): Promise<unknown> {
+  return guarded('gmail', () => {
+    const { id, call } = gmailDraftParams(req.params.id, req.params.call);
+    noBody(req.body);
+    return service(ctx).markNotSent(id, call);
+  });
+}

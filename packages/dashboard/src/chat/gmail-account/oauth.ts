@@ -56,8 +56,12 @@ export function challengeOf(verifier: string): string {
   return createHash('sha256').update(verifier, 'ascii').digest('base64url');
 }
 
-export function scopesFor(purpose: GmailSignInPurpose): string[] {
-  return purpose === 'connect' ? [SCOPE_READ, SCOPE_SEND] : [SCOPE_SEND];
+/**
+ * Both purposes ask for the whole set: Google does not support incremental authorization for installed apps, and
+ * Allow sending must read the profile with its new token to prove it is the connected account.
+ */
+export function scopesFor(_purpose: GmailSignInPurpose): string[] {
+  return [SCOPE_READ, SCOPE_SEND];
 }
 
 export function authUrl(input: {
@@ -146,6 +150,8 @@ export interface OAuthDeps {
   /** The token and revoke origin; production leaves it at Google's. */
   oauthBase?: string;
   now: () => number;
+  /** Ends the call at once (the app quits, the sign-in is cancelled). */
+  signal?: AbortSignal;
 }
 
 function readGrant(json: unknown, now: number): TokenGrant | null {
@@ -170,6 +176,7 @@ async function tokenCall(form: Array<[string, string]>, deps: OAuthDeps): Promis
     method: 'POST',
     path: '/token',
     body: { form },
+    signal: deps.signal,
   });
   if (reply.kind === 'failed') return { kind: 'failed', offline: reply.code === 'offline' || reply.code === 'timeout' };
   if (reply.status === 200) {
@@ -217,6 +224,7 @@ export async function revokeToken(token: string, deps: OAuthDeps): Promise<boole
     method: 'POST',
     path: '/revoke',
     body: { form: [['token', token]] },
+    signal: deps.signal,
   });
   return reply.kind === 'response' && (reply.status === 200 || record(reply.json)?.error === 'invalid_token');
 }

@@ -165,7 +165,9 @@ export type DraftPhase =
   | { kind: 'counting'; startedAt: number }
   | { kind: 'sending' }
   | { kind: 'discarding' }
-  | { kind: 'done'; record: GmailDraftRecord };
+  | { kind: 'done'; record: GmailDraftRecord }
+  /** Mark as not sent is on its way, for a draft whose delivery was unknown. */
+  | { kind: 'reopening'; record: GmailDraftRecord };
 
 export type DraftEvent =
   | { type: 'send'; now: number }
@@ -174,7 +176,11 @@ export type DraftEvent =
   | { type: 'failed'; failure: DraftFailure }
   | { type: 'discard' }
   /** A record from the send or discard reply, or from the drafts route: it wins over anything local. */
-  | { type: 'record'; record: GmailDraftRecord };
+  | { type: 'record'; record: GmailDraftRecord }
+  /** Mark as not sent, only from a draft whose delivery is unknown. */
+  | { type: 'reopen' }
+  /** The record is gone: the draft is open to edit and send again. */
+  | { type: 'reopened' };
 
 export const DRAFT_START: DraftPhase = { kind: 'editing', failure: null };
 
@@ -185,7 +191,15 @@ export const DRAFT_START: DraftPhase = { kind: 'editing', failure: null };
 export function draftStep(phase: DraftPhase, event: DraftEvent): DraftPhase {
   switch (event.type) {
     case 'record':
-      return { kind: 'done', record: event.record };
+      return phase.kind === 'reopening' && phase.record === event.record
+        ? phase
+        : { kind: 'done', record: event.record };
+    case 'reopen':
+      return phase.kind === 'done' && phase.record.state === 'unknown'
+        ? { kind: 'reopening', record: phase.record }
+        : phase;
+    case 'reopened':
+      return phase.kind === 'reopening' ? DRAFT_START : phase;
     case 'send':
       return phase.kind === 'editing' ? { kind: 'counting', startedAt: event.now } : phase;
     case 'undo':
@@ -193,6 +207,7 @@ export function draftStep(phase: DraftPhase, event: DraftEvent): DraftPhase {
     case 'tick':
       return phase.kind === 'counting' && event.now - phase.startedAt >= UNDO_MS ? { kind: 'sending' } : phase;
     case 'failed':
+      if (phase.kind === 'reopening') return { kind: 'done', record: phase.record };
       return phase.kind === 'sending' || phase.kind === 'discarding'
         ? { kind: 'editing', failure: event.failure }
         : phase;
@@ -217,6 +232,8 @@ const SEND_FAILURES: readonly GmailSendFailure[] = [
   'already-sent',
   'discarded',
   'sending',
+  'discarding',
+  'delivery-unknown',
   'bad-address',
   'refused',
   'rate-limited',
@@ -233,14 +250,27 @@ export function draftFailureOf(error: unknown): DraftFailure {
   return 'failed';
 }
 
-/** A failure the drafts route can explain: the record changed under the card (another window sent or discarded). */
+/**
+ * A failure the drafts route can explain: the record changed under the card (another window sent or discarded), or
+ * the Send may have reached Gmail and its `unknown` record is the card's state now.
+ */
 export function failureNeedsRecords(failure: DraftFailure): boolean {
-  return failure === 'already-sent' || failure === 'discarded' || failure === 'sending' || failure === 'failed';
+  return (
+    failure === 'already-sent' ||
+    failure === 'discarded' ||
+    failure === 'sending' ||
+    failure === 'discarding' ||
+    failure === 'delivery-unknown' ||
+    failure === 'failed'
+  );
 }
 
-/** The fields a done card shows: a sent record's own To, Cc, Subject and body when it kept them, else `fields`. */
+/**
+ * The fields a done card shows: a sent or unknown record's own To, Cc, Subject and body when it kept them, else
+ * `fields`.
+ */
 export function doneFields(fields: GmailDraftFields, record: GmailDraftRecord): GmailDraftFields {
-  if (record.state !== 'sent') return fields;
+  if (record.state !== 'sent' && record.state !== 'unknown') return fields;
   const shown = { ...fields, to: record.to };
   if (record.cc === undefined || record.subject === undefined || record.body === undefined) return shown;
   return { ...shown, cc: record.cc, subject: record.subject, body: record.body };
@@ -278,6 +308,9 @@ export function draftBlock(gmail: GmailState | null): DraftBlock | null {
       return gmail.canSend ? null : { kind: 'read-only' };
   }
 }
+
+/** Gmail's Sent mail: where the person checks a draft whose delivery is unknown. */
+export const GMAIL_SENT_URL = 'https://mail.google.com/mail/u/0/#sent';
 
 /** Gmail's web page for a sent message. */
 export function gmailMessageUrl(messageId: string): string {

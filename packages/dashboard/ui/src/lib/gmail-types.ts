@@ -63,6 +63,11 @@ export interface GmailState {
   signIn: GmailSignIn | null;
   /** How the last sign-in ended; null before any in this app run. */
   lastSignIn: GmailSignInEnd | null;
+  /**
+   * Disconnect turned Gmail off, but asking Google to end access, deleting the sign-in from the secret store, or
+   * saving that could not finish yet. Portato tries again at start and on the next Disconnect or Connect.
+   */
+  cleanupPending: boolean;
 }
 
 /** `POST /api/gmail/connect`, `/connect/open` and `/allow-send`. `opened`: the app opened the system browser itself. */
@@ -104,6 +109,21 @@ export type GmailDraftRecord =
       body?: string;
       at: number;
     }
+  /**
+   * Send was pressed and the request may have reached Gmail, but no answer said it was accepted (the reply was lost,
+   * or the record of it could not be saved). It is never sent again on its own: the person checks in Gmail, then
+   * marks it as not sent to edit and send it again.
+   */
+  | {
+      state: 'unknown';
+      to: string;
+      cc?: string;
+      subject?: string;
+      body?: string;
+      at: number;
+    }
+  /** Only in a reply: a Send of this draft is going on now. Never on disk. */
+  | { state: 'sending'; at: number }
   | { state: 'discarded'; at: number };
 
 /** `GET /api/gmail/conversations/:id/drafts`: by tool call id. */
@@ -117,6 +137,11 @@ export interface GmailDraftReply {
   gmail: GmailState;
 }
 
+/** `POST …/drafts/:call/not-sent`: the draft whose delivery was unknown is open to edit and send again. */
+export interface GmailDraftReopenReply {
+  gmail: GmailState;
+}
+
 /** The `reason` of a refused Send (`ApiError.reason`); the message is a fixed sentence. */
 export type GmailSendFailure =
   | 'gmail-unavailable'
@@ -126,6 +151,10 @@ export type GmailSendFailure =
   | 'already-sent'
   | 'discarded'
   | 'sending'
+  /** A Discard of this draft is going on now. */
+  | 'discarding'
+  /** The draft's delivery is unknown: it is not sent or discarded until the person marks it as not sent. */
+  | 'delivery-unknown'
   | 'bad-address'
   | 'refused'
   | 'rate-limited'
