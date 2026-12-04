@@ -431,15 +431,16 @@ function WorkSection(): ReactElement {
   const [lastAsked, setLastAsked] = useState<Raised>('auto');
   if (asked !== null && asked !== lastAsked) setLastAsked(asked);
   const [raising, setRaising] = useState(false);
-  // A move down, or a raise the Control Panel accepted, shown until the stream says the same.
-  const [optimistic, setOptimistic] = useState<PermissionMode | null>(null);
+  // A move down, or a raise the Control Panel accepted, shown until the stream says anything other than `base` (the
+  // mode it said when the save started): a newer value from another window replaces it as well as the echo does.
+  const [optimistic, setOptimistic] = useState<{ mode: PermissionMode; base: PermissionMode | null } | null>(null);
   const shown = saved ?? work.data ?? null;
   // The host's stream says the default as it is now, a change from another window included.
   const current: PermissionMode | null = host?.permissionDefault ?? shown?.defaultPermissionMode ?? null;
-  const selected = optimistic ?? current;
+  const selected = optimistic?.mode ?? current;
   const temp = host?.tempRoot ?? null;
   useEffect(() => {
-    if (optimistic !== null && optimistic === current) setOptimistic(null);
+    if (optimistic !== null && (current === optimistic.mode || current !== optimistic.base)) setOptimistic(null);
   }, [optimistic, current]);
 
   // One save at a time: a pick made while one runs waits for it, then is decided against the mode shown then.
@@ -465,18 +466,19 @@ function WorkSection(): ReactElement {
 
   const pick = (target: PermissionMode): void => {
     if (selected === null) return;
-    // The shown value is picked again only to retry a save that failed.
-    if (target === selected && !unsaved.current) return;
+    // While a save runs the latest pick replaces the queued one, the shown value included.
     if (busy.current) {
       queued.current = target;
       return;
     }
+    // The shown value is picked again only to retry a save that failed.
+    if (target === selected && !unsaved.current) return;
     if (modeRank(target) > modeRank(selected)) {
       if (target !== 'ask') setAsked(target);
       return;
     }
     busy.current = true;
-    setOptimistic(target);
+    setOptimistic({ mode: target, base: current });
     mutate<WorkSettings>('PUT', PUT_PATH, { defaultPermissionMode: target }).then(
       (next) => {
         unsaved.current = false;
@@ -506,12 +508,13 @@ function WorkSection(): ReactElement {
     if (raising || busy.current || host === null) return;
     busy.current = true;
     setRaising(true);
+    const base = current;
     const named = target === 'auto' && temp !== null ? { temp } : {};
     mutate<WorkSettings>('PUT', PUT_PATH, { defaultPermissionMode: target, up: true, ...named }).then(
       (next) => {
         unsaved.current = false;
         setSaved(next);
-        setOptimistic(next.defaultPermissionMode);
+        setOptimistic({ mode: next.defaultPermissionMode, base });
         setRaising(false);
         setAsked(null);
         settle();
