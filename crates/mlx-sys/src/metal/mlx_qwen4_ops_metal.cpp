@@ -2071,7 +2071,7 @@ public:
              static_cast<int>(n_down_)},
             mlx::core::float32, enc);
         auto *pipe = get_cached_qwen4_aot_pipe(
-            d, "decode_ops", "qwen4_hc_down_inject_tiled64");
+            d, "decode_ops", "qwen4_hc_down_inject_tiled64_nax");
 
         // Stage 1: Apple10 NAX BN=16 split-K hc_down + fused hc_inject.
         const Qwen4HcDownInjectParams s1_params{

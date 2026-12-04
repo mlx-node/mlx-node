@@ -1578,14 +1578,51 @@ inline void q4_dec_hc_down_nax_bn16_s1(
     partials[(ulong(split) * ulong(M) + ulong(lr)) * ulong(N) + ulong(col0 + lc)] = total;
   }
 }
+// Apple10+ NAX split-K BN=16 Stage 1 (`p._pad1 == 0`) and Stage 2 (`p._pad1 == 1`)
+// fused Splash Tiled64 Q8_0 `hc_down` + optional BF16 `hc_inject` for batched M = 5..=16.
+// Kept in its own `_nax` kernel entry point so Apple7-9 GPUs can load the SIMD
+// `qwen4_hc_down_inject_tiled64` kernel without hitting cooperative_tensor pipeline errors.
+[[kernel, max_total_threads_per_threadgroup(256)]] void
+qwen4_hc_down_inject_tiled64_nax(
+    const device bfloat* x [[buffer(0)]],
+    const device uchar* plane0 [[buffer(1)]],
+    const device half* meta [[buffer(2)]],
+    const device bfloat* w_inject [[buffer(3)]],
+    device bfloat* out_down [[buffer(4)]],
+    device bfloat* out_inject [[buffer(5)]],
+    constant Qwen4HcDownInjectParams& p [[buffer(6)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float nax_parts[8][16][16];
+  if (p._pad1 == 1u) {
+    const ulong gid = ulong(group.x) * 256ul + ulong(sg * 32u + lane);
+    const ulong total = ulong(p.M) * ulong(p.N_down);
+    if (gid >= total) {
+      return;
+    }
+    const device float* partials = reinterpret_cast<const device float*>(x);
+    float acc = 0.0f;
+    for (uint s = 0u; s < p._pad0; ++s) {
+      acc += partials[ulong(s) * total + gid];
+    }
+    out_down[gid] = q4_dec_silu_div4_bf16(acc, p.post_scale);
+    return;
+  }
+  device float* partials = reinterpret_cast<device float*>(out_down);
+  if (p.M <= 8u) {
+    q4_dec_hc_down_nax_bn16_s1<8>(
+        x, plane0, meta, w_inject, partials, out_inject, p, nax_parts, group.x, sg, lane);
+  } else {
+    q4_dec_hc_down_nax_bn16_s1<16>(
+        x, plane0, meta, w_inject, partials, out_inject, p, nax_parts, group.x, sg, lane);
+  }
+}
 #endif
 
 // Single-dispatch fused Splash Tiled64 Q8_0 `hc_down` + optional BF16 `hc_inject`
-// (`2 * sigmoid(w / 4)`).
-// Also hosts the Metal 4.0 Apple10+ NAX split-K BN=16 Stage 1 (`p._pad0 > 1 && p._pad1 == 0`)
-// and Stage 2 (`p._pad0 > 1 && p._pad1 == 1`) paths for batched M = 5..=16.
-// Grid: (N_down / 8 + N_inj, ceil(M / 4), 1) [SIMD] or ((N_down / 16) * splits + N_inj, 1, 1) [NAX S1],
-// TG: (256, 1, 1).
+// (`2 * sigmoid(w / 4)`), pure SIMD (Apple7+).
+// Grid: (N_down / 8 + N_inj, ceil(M / 4), 1), TG: (256, 1, 1).
 [[kernel, max_total_threads_per_threadgroup(256)]] void
 qwen4_hc_down_inject_tiled64(
     const device bfloat* x [[buffer(0)]],
@@ -1598,37 +1635,7 @@ qwen4_hc_down_inject_tiled64(
     uint2 group [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]],
     uint sg [[simdgroup_index_in_threadgroup]]) {
-#if __METAL_VERSION__ >= 400
-  threadgroup float nax_parts[8][16][16];
-  if (p._pad0 > 1u) {
-    if (p._pad1 == 1u) {
-      const ulong gid = ulong(group.x) * 256ul + ulong(sg * 32u + lane);
-      const ulong total = ulong(p.M) * ulong(p.N_down);
-      if (gid >= total) {
-        return;
-      }
-      const device float* partials = reinterpret_cast<const device float*>(x);
-      float acc = 0.0f;
-      for (uint s = 0u; s < p._pad0; ++s) {
-        acc += partials[ulong(s) * total + gid];
-      }
-      out_down[gid] = q4_dec_silu_div4_bf16(acc, p.post_scale);
-      return;
-    }
-    device float* partials = reinterpret_cast<device float*>(out_down);
-    if (p.M <= 8u) {
-      q4_dec_hc_down_nax_bn16_s1<8>(
-          x, plane0, meta, w_inject, partials, out_inject, p, nax_parts, group.x, sg, lane);
-    } else {
-      q4_dec_hc_down_nax_bn16_s1<16>(
-          x, plane0, meta, w_inject, partials, out_inject, p, nax_parts, group.x, sg, lane);
-    }
-    return;
-  }
-  threadgroup float (*tg_parts)[4][8] = reinterpret_cast<threadgroup float (*)[4][8]>(nax_parts);
-#else
   threadgroup float tg_parts[8][4][8];
-#endif
 
   const uint row_base = group.y * 4u;
   const uint tiles_down = p.N_down >> 3u;
