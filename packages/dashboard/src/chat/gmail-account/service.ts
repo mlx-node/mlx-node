@@ -1,0 +1,845 @@
+/**
+ * Gmail in Portato: the sign-in, the tokens, the two switches, Send and Disconnect. Mail and tokens go only between
+ * this Mac and Google. The refresh token lives only in the Keychain (and in memory); the one-hour access token is also
+ * written to one 0600 file, which `mlx_gmail` reads at every call, while Gmail is on for Chat or Work. The model never
+ * sends: Send is a route the user's button calls. Changes run one at a time; every Google and Keychain failure ends
+ * in a state, never in a throw out of a timer.
+ */
+
+import { ApiError, type ApiErrorCode } from '../../api/errors.js';
+import { GMAIL_ORIGIN, googleRequest, list, record, text, type GoogleReply } from '../gmail/http.js';
+import { header } from '../gmail/message.js';
+import { isGmailId } from '../gmail/result-text.js';
+import { removeTokenFile, writeTokenFile } from '../gmail/token-file.js';
+import type { ChatMode } from '../types.js';
+import { GmailDraftStore } from './drafts.js';
+import { startLoopback, type CallbackAnswer, type Loopback } from './loopback.js';
+import { isMessageId, parseMailboxes, rawMessage, type ReplyTo } from './mime.js';
+import {
+  authUrl,
+  exchangeCode,
+  grants,
+  newPkce,
+  refreshAccess,
+  revokeToken,
+  scopesFor,
+  type CallbackQuery,
+  type GoogleClient,
+  type OAuthDeps,
+  type Pkce,
+} from './oauth.js';
+import type { GmailSecretStore } from './secrets.js';
+import {
+  defaultGmailSettings,
+  isEmailText,
+  readGmailSettings,
+  writeGmailSettings,
+  type GmailSettings,
+} from './settings.js';
+import type { GmailSource } from './source.js';
+import type {
+  GmailDraftReply,
+  GmailDraftsResponse,
+  GmailSendFailure,
+  GmailSendInput,
+  GmailSignInEnd,
+  GmailSignInOutcome,
+  GmailSignInPurpose,
+  GmailSignInReply,
+  GmailState,
+  GmailStatus,
+  GmailSwitchesInput,
+} from './types.js';
+
+export const KEYCHAIN_CALL_MS = 8_000;
+export const SIGN_IN_MS = 5 * 60_000;
+export const REFRESH_EVERY_MS = 50 * 60_000;
+/** A session that starts with less than this left on the access token gets a new one first. */
+export const FRESH_MARGIN_MS = 10 * 60_000;
+/** How long a session start waits for that new token. */
+export const FRESH_WAIT_MS = 10_000;
+export const RETRY_MS = 60_000;
+
+export interface GmailPaths {
+  /** `ROOT/gmail.json`. */
+  settings: string;
+  /** The access token file. */
+  tokenFile: string;
+  /** `ROOT/gmail-drafts/`. */
+  drafts: string;
+}
+
+export interface GmailServiceOptions {
+  paths: GmailPaths;
+  /** The Google client of this build; null: Gmail is unavailable. */
+  client: GoogleClient | null;
+  secrets: GmailSecretStore;
+  fetch?: typeof fetch;
+  /** Tests: loopback origins in place of `oauth2.googleapis.com` and `gmail.googleapis.com`. */
+  oauthBase?: string;
+  gmailBase?: string;
+  /** Opens the system browser (MAIN). Absent outside the desktop app: the page opens the link itself. */
+  openBrowser?: (url: string) => void;
+  /** Brings the Portato window to the front (MAIN). */
+  focusApp?: () => void;
+  now?: () => number;
+  keychainCallMs?: number;
+  signInMs?: number;
+  refreshEveryMs?: number;
+  retryMs?: number;
+}
+
+/** What the Chat service hears. */
+export interface GmailHooks {
+  /** Which modes get `mlx_gmail` changed: both agent hosts restart when idle. */
+  servedChanged(): void;
+  /** Anything in {@link GmailState} changed: the host state is pushed to the page. */
+  stateChanged(): void;
+}
+
+interface ActiveSignIn {
+  purpose: GmailSignInPurpose;
+  url: string;
+  pkce: Pkce;
+  loopback: Loopback;
+  startedAt: number;
+  expiresAt: number;
+  timer: ReturnType<typeof setTimeout> | null;
+}
+
+type Raced<T> = { kind: 'value'; value: T } | { kind: 'timeout' } | { kind: 'error' };
+
+const SEND_FAILURES: Readonly<Record<GmailSendFailure, { code: ApiErrorCode; message: string }>> = {
+  'gmail-unavailable': { code: 'E_UNAVAILABLE', message: 'Gmail is not available in this build.' },
+  'not-connected': { code: 'E_CONFLICT', message: 'Gmail is not connected.' },
+  'access-ended': { code: 'E_CONFLICT', message: 'Gmail access ended. Connect again to send.' },
+  'read-only': { code: 'E_CONFLICT', message: 'Gmail lets Portato read only. Allow sending to send this draft.' },
+  'already-sent': { code: 'E_CONFLICT', message: 'This draft was already sent.' },
+  discarded: { code: 'E_CONFLICT', message: 'This draft was discarded.' },
+  sending: { code: 'E_CONFLICT', message: 'This draft is being sent.' },
+  'bad-address': { code: 'E_BAD_REQUEST', message: 'One of the addresses is not an email address.' },
+  refused: { code: 'E_UNAVAILABLE', message: 'Gmail did not accept the message.' },
+  'rate-limited': { code: 'E_UNAVAILABLE', message: 'Gmail asked Portato to slow down. Try again in a minute.' },
+  unreachable: { code: 'E_UNAVAILABLE', message: 'Gmail could not be reached.' },
+  'keychain-unavailable': { code: 'E_UNAVAILABLE', message: 'The Keychain cannot be reached.' },
+};
+
+/** A refused Send or Discard: its API code, its fixed sentence, and the failure as `reason`. */
+export function sendError(reason: GmailSendFailure): ApiError {
+  const { code, message } = SEND_FAILURES[reason];
+  return new ApiError(code, message, reason);
+}
+
+export class GmailService implements GmailSource {
+  private readonly opts: GmailServiceOptions;
+  private readonly now: () => number;
+  private readonly drafts: GmailDraftStore;
+  private settings: GmailSettings = defaultGmailSettings();
+  private refreshToken: string | null = null;
+  private access: { token: string; expiresAt: number } | null = null;
+  /** Replaced tokens: redaction needles until the Control Panel exits. */
+  private readonly retired = new Set<string>();
+  private keychain: 'unknown' | 'ok' | 'down' = 'unknown';
+  private signIn: ActiveSignIn | null = null;
+  private lastSignIn: GmailSignInEnd | null = null;
+  private refreshTimer: ReturnType<typeof setTimeout> | null = null;
+  private keychainTimer: ReturnType<typeof setTimeout> | null = null;
+  private readonly sending = new Set<string>();
+  private chain: Promise<void> = Promise.resolve();
+  private started: Promise<void> | null = null;
+  private closed = false;
+  private hooks: GmailHooks = { servedChanged: () => {}, stateChanged: () => {} };
+
+  constructor(options: GmailServiceOptions) {
+    this.opts = options;
+    this.now = options.now ?? Date.now;
+    this.drafts = new GmailDraftStore(options.paths.drafts);
+  }
+
+  attach(hooks: GmailHooks): void {
+    this.hooks = hooks;
+  }
+
+  // ── what the hosts read (memory only, but `fresh`) ────────────────────────────────────────────────────────────
+
+  get tokenFile(): string {
+    return this.opts.paths.tokenFile;
+  }
+
+  serves(mode: ChatMode): boolean {
+    if (this.status() !== 'connected' || this.refreshToken === null || !grants(this.settings.scopes).canRead) {
+      return false;
+    }
+    return mode === 'chat' ? this.settings.useInChat : this.settings.useInWork;
+  }
+
+  async fresh(): Promise<void> {
+    await this.start().catch(() => {});
+    if (!this.servesAny() || this.accessLeft() > FRESH_MARGIN_MS) return;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const budget = new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, FRESH_WAIT_MS);
+    });
+    const refresh = this.exclusive(async () => {
+      if (this.servesAny() && this.accessLeft() <= FRESH_MARGIN_MS) await this.refreshNow();
+    }).catch(() => {});
+    try {
+      await Promise.race([refresh, budget]);
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+    }
+  }
+
+  secretNeedles(): string[] {
+    const needles = new Set(this.retired);
+    if (this.refreshToken !== null) needles.add(this.refreshToken);
+    if (this.access !== null) needles.add(this.access.token);
+    if (this.opts.client !== null) needles.add(this.opts.client.secret);
+    return [...needles];
+  }
+
+  state(): GmailState {
+    const status = this.status();
+    const s = this.settings;
+    const held = status === 'connected' || status === 'keychain-error';
+    const g = grants(s.scopes);
+    const sign = this.signIn;
+    return {
+      status,
+      email: held || status === 'access-ended' ? s.email : null,
+      canRead: held && g.canRead,
+      canSend: held && g.canSend,
+      checkedAt: held ? s.checkedAt : null,
+      useInChat: held && s.useInChat,
+      useInWork: held && s.useInWork,
+      signIn:
+        sign === null
+          ? null
+          : { purpose: sign.purpose, authUrl: sign.url, startedAt: sign.startedAt, expiresAt: sign.expiresAt },
+      lastSignIn: this.lastSignIn === null ? null : { ...this.lastSignIn },
+    };
+  }
+
+  // ── routes ────────────────────────────────────────────────────────────────────────────────────────────────────
+
+  /** `GET /api/gmail`. While the Keychain is marked down, it is read again first (bounded). */
+  async read(): Promise<GmailState> {
+    await this.start();
+    if (this.keychain === 'down' && this.settings.connected) {
+      await this.exclusive(() => this.loadRefreshToken());
+    }
+    return this.state();
+  }
+
+  /** `POST /api/gmail/connect` and `POST /api/gmail/allow-send`: opens a sign-in, or the one already open. */
+  async connect(purpose: GmailSignInPurpose): Promise<GmailSignInReply> {
+    await this.start();
+    const client = this.opts.client;
+    if (client === null) throw sendError('gmail-unavailable');
+    return this.exclusive(async () => {
+      if (purpose === 'allow-send') {
+        if (this.status() !== 'connected') throw sendError('not-connected');
+        if (grants(this.settings.scopes).canSend) throw ApiError.conflict('Gmail can send already.', 'send-allowed');
+      } else if (this.settings.connected) {
+        throw ApiError.conflict('Gmail is connected already.', 'connected');
+      }
+      if (this.signIn !== null) {
+        if (this.signIn.purpose === purpose) return this.reply(this.signIn);
+        this.finish(this.signIn, 'cancelled', true);
+      }
+      const pkce = newPkce();
+      const holder: { sign: ActiveSignIn | null } = { sign: null };
+      let loopback: Loopback;
+      try {
+        loopback = await startLoopback(pkce.state, (query) => this.onCallback(holder.sign, query));
+      } catch {
+        throw new ApiError('E_UNAVAILABLE', 'Portato could not start the sign-in.', 'sign-in-failed');
+      }
+      const startedAt = this.now();
+      const signInMs = this.opts.signInMs ?? SIGN_IN_MS;
+      const sign: ActiveSignIn = {
+        purpose,
+        url: authUrl({
+          clientId: client.id,
+          redirectUri: loopback.redirectUri,
+          pkce,
+          purpose,
+          loginHint: purpose === 'allow-send' ? this.settings.email : null,
+        }),
+        pkce,
+        loopback,
+        startedAt,
+        expiresAt: startedAt + signInMs,
+        timer: null,
+      };
+      sign.timer = setTimeout(() => {
+        void this.exclusive(async () => this.finish(sign, 'timed-out', true)).catch(() => {});
+      }, signInMs);
+      sign.timer.unref?.();
+      holder.sign = sign;
+      this.signIn = sign;
+      this.hooks.stateChanged();
+      return this.reply(sign);
+    });
+  }
+
+  /** `POST /api/gmail/connect/open`: the browser again, for the sign-in that is open. */
+  async reopen(): Promise<GmailSignInReply> {
+    await this.start();
+    return this.exclusive(async () => {
+      if (this.signIn === null) throw ApiError.conflict('No sign-in is open.', 'no-sign-in');
+      return this.reply(this.signIn);
+    });
+  }
+
+  /** `POST /api/gmail/connect/cancel`: nothing changed. */
+  async cancel(): Promise<GmailState> {
+    await this.start();
+    return this.exclusive(async () => {
+      if (this.signIn !== null) this.finish(this.signIn, 'cancelled', true);
+      return this.state();
+    });
+  }
+
+  /** `PUT /api/gmail/switches`. */
+  async setSwitches(input: GmailSwitchesInput): Promise<GmailState> {
+    await this.start();
+    return this.exclusive(async () => {
+      if (!this.settings.connected) throw sendError('not-connected');
+      const before = { chat: this.serves('chat'), work: this.serves('work') };
+      const previous = { ...this.settings };
+      if (input.useInChat !== undefined) this.settings.useInChat = input.useInChat;
+      if (input.useInWork !== undefined) this.settings.useInWork = input.useInWork;
+      try {
+        await writeGmailSettings(this.opts.paths.settings, this.settings);
+      } catch {
+        this.settings = previous;
+        throw new ApiError('E_INTERNAL', 'The Gmail setting could not be saved.');
+      }
+      if (this.servesAny() && this.accessLeft() <= FRESH_MARGIN_MS) await this.refreshNow();
+      else {
+        await this.syncTokenFile();
+        this.scheduleRefresh(this.opts.refreshEveryMs ?? REFRESH_EVERY_MS);
+      }
+      if (before.chat !== this.serves('chat') || before.work !== this.serves('work')) this.hooks.servedChanged();
+      this.hooks.stateChanged();
+      return this.state();
+    });
+  }
+
+  /**
+   * `POST /api/gmail/disconnect`: Google is asked to end the grant, the Keychain item, the token file and the
+   * settings go. Mail the conversations show stays.
+   */
+  async disconnect(): Promise<GmailState> {
+    await this.start();
+    return this.exclusive(async () => {
+      if (this.signIn !== null) this.finish(this.signIn, 'cancelled', true);
+      const token = this.refreshToken;
+      if (token !== null && this.opts.client !== null) await revokeToken(token, this.oauthDeps()).catch(() => false);
+      await this.race(() => this.opts.secrets.delete());
+      await this.clearAccount(false);
+      return this.state();
+    });
+  }
+
+  /** `GET /api/gmail/conversations/:id/drafts`. */
+  async draftsOf(conversationId: string): Promise<GmailDraftsResponse> {
+    return { drafts: await this.drafts.read(conversationId) };
+  }
+
+  /** `POST …/drafts/:call/discard`. */
+  async discard(conversationId: string, callId: string): Promise<GmailDraftReply> {
+    const key = `${conversationId}\n${callId}`;
+    if (this.sending.has(key)) throw sendError('sending');
+    const existing = (await this.drafts.read(conversationId))[callId];
+    if (existing?.state === 'sent') throw sendError('already-sent');
+    const draft = { state: 'discarded' as const, at: this.now() };
+    await this.drafts.put(conversationId, callId, draft).catch(() => {
+      throw new ApiError('E_INTERNAL', 'The draft could not be marked discarded.');
+    });
+    return { draft, gmail: this.state() };
+  }
+
+  /**
+   * `POST …/drafts/:call/send`, after the page's own Undo countdown: one `messages.send`, as a reply when the draft
+   * names a thread Portato can read. The result is recorded against the conversation and the call.
+   */
+  async send(conversationId: string, callId: string, input: GmailSendInput): Promise<GmailDraftReply> {
+    await this.start();
+    const key = `${conversationId}\n${callId}`;
+    if (this.sending.has(key)) throw sendError('sending');
+    this.sending.add(key);
+    try {
+      const existing = (await this.drafts.read(conversationId))[callId];
+      if (existing?.state === 'sent') throw sendError('already-sent');
+      if (existing?.state === 'discarded') throw sendError('discarded');
+      this.assertCanSend();
+      const to = parseMailboxes(input.to);
+      const cc = parseMailboxes(input.cc ?? '');
+      if (to === null || to.length === 0 || cc === null) throw sendError('bad-address');
+      const token = await this.exclusive(() => this.accessNow());
+      const threadId = input.threadId !== undefined && isGmailId(input.threadId) ? input.threadId : null;
+      const replyTo =
+        threadId !== null && grants(this.settings.scopes).canRead ? await this.replyTo(token, threadId) : null;
+      const raw = rawMessage({
+        from: this.settings.email,
+        to,
+        cc,
+        subject: input.subject,
+        body: input.body,
+        replyTo: replyTo?.headers ?? null,
+        date: new Date(this.now()),
+      });
+      const body = replyTo === null ? { raw } : { raw, threadId: replyTo.threadId };
+      let reply = await this.gmailCall(token, 'POST', '/gmail/v1/users/me/messages/send', [], body);
+      if (reply.kind === 'response' && reply.status === 401) {
+        const again = await this.exclusive(async () => {
+          this.access = null;
+          return this.accessNow();
+        });
+        reply = await this.gmailCall(again, 'POST', '/gmail/v1/users/me/messages/send', [], body);
+      }
+      const sent = this.sentOf(reply);
+      const draft = { state: 'sent' as const, ...sent, to: input.to.trim().slice(0, 2000), at: this.now() };
+      await this.drafts.put(conversationId, callId, draft).catch(() => {});
+      return { draft, gmail: this.state() };
+    } finally {
+      this.sending.delete(key);
+    }
+  }
+
+  /** The app quits: timers and the sign-in end, and the token file is deleted. */
+  async close(): Promise<void> {
+    this.closed = true;
+    if (this.signIn !== null) this.finish(this.signIn, 'cancelled', true);
+    this.clearTimers();
+    await this.chain;
+    await removeTokenFile(this.opts.paths.tokenFile).catch(() => {});
+    await this.drafts.settled();
+  }
+
+  /** A conversation was deleted: its draft records go too. */
+  forgetConversation(conversationId: string): Promise<void> {
+    return this.drafts.remove(conversationId).catch(() => {});
+  }
+
+  /** First use: settings, then (when connected) the refresh token from the Keychain and a fresh access token. */
+  start(): Promise<void> {
+    this.started ??= this.exclusive(async () => {
+      this.settings = await readGmailSettings(this.opts.paths.settings);
+      if (this.opts.client === null || !this.settings.connected) {
+        await removeTokenFile(this.opts.paths.tokenFile).catch(() => {});
+        return;
+      }
+      await this.loadRefreshToken();
+    });
+    return this.started;
+  }
+
+  // ── internals ─────────────────────────────────────────────────────────────────────────────────────────────────
+
+  private status(): GmailStatus {
+    if (this.opts.client === null) return 'unavailable';
+    if (this.settings.connected)
+      return this.keychain === 'down' && this.refreshToken === null ? 'keychain-error' : 'connected';
+    if (this.signIn?.purpose === 'connect') return 'connecting';
+    return this.settings.ended ? 'access-ended' : 'not-connected';
+  }
+
+  private servesAny(): boolean {
+    return this.serves('chat') || this.serves('work');
+  }
+
+  private accessLeft(): number {
+    return this.access === null ? 0 : this.access.expiresAt - this.now();
+  }
+
+  private reply(sign: ActiveSignIn): GmailSignInReply {
+    let opened = false;
+    if (this.opts.openBrowser !== undefined) {
+      try {
+        this.opts.openBrowser(sign.url);
+        opened = true;
+      } catch {
+        opened = false;
+      }
+    }
+    return { authUrl: sign.url, opened, gmail: this.state() };
+  }
+
+  private oauthDeps(): OAuthDeps {
+    return { fetch: this.fetchFn(), oauthBase: this.opts.oauthBase, now: this.now };
+  }
+
+  private fetchFn(): typeof fetch {
+    return this.opts.fetch ?? ((input, init) => fetch(input, init));
+  }
+
+  /** Ends a sign-in with its outcome. `close`: the listener is dropped (a cancel, a timeout); else it ends itself. */
+  private finish(sign: ActiveSignIn, outcome: GmailSignInOutcome, close: boolean): void {
+    if (this.signIn !== sign) return;
+    this.signIn = null;
+    if (sign.timer !== null) clearTimeout(sign.timer);
+    if (close) sign.loopback.close();
+    this.lastSignIn = { purpose: sign.purpose, outcome, at: this.now() };
+    this.hooks.stateChanged();
+  }
+
+  private onCallback(
+    sign: ActiveSignIn | null,
+    query: Exclude<CallbackQuery, { kind: 'other' }>,
+  ): Promise<CallbackAnswer> {
+    return this.exclusive(async (): Promise<CallbackAnswer> => {
+      if (sign === null || this.signIn !== sign) return 'failed';
+      if (sign.timer !== null) clearTimeout(sign.timer);
+      const outcome = query.kind === 'error' ? query.outcome : await this.complete(sign, query.code);
+      this.finish(sign, outcome, false);
+      if (outcome !== 'connected' && outcome !== 'send-allowed') return 'failed';
+      try {
+        this.opts.focusApp?.();
+      } catch {
+        // MAIN is gone; the page shows the state when it comes back.
+      }
+      return outcome;
+    });
+  }
+
+  /** The code for tokens, the account, the Keychain, the settings. Anything that fails changes nothing that was. */
+  private async complete(sign: ActiveSignIn, code: string): Promise<GmailSignInOutcome> {
+    const client = this.opts.client;
+    if (client === null) return 'failed';
+    const result = await exchangeCode(
+      { client, code, verifier: sign.pkce.verifier, redirectUri: sign.loopback.redirectUri },
+      this.oauthDeps(),
+    );
+    if (result.kind !== 'ok') return 'failed';
+    const grant = result.grant;
+    const revokeNew = (): void => {
+      void revokeToken(grant.refreshToken ?? grant.accessToken, this.oauthDeps()).catch(() => false);
+    };
+    const granted = grant.scopes ?? scopesFor(sign.purpose);
+    const scopes =
+      sign.purpose === 'connect'
+        ? granted
+        : [...this.settings.scopes, ...granted.filter((s) => !this.settings.scopes.includes(s))];
+    const g = grants(scopes);
+    if (sign.purpose === 'connect') {
+      if (!g.canRead && !g.canSend) {
+        revokeNew();
+        return 'refused';
+      }
+      if (grant.refreshToken === null) return 'failed';
+    } else if (!g.canSend) {
+      return 'refused';
+    }
+    const answered = await this.profile(grant.accessToken);
+    if (answered === null) {
+      if (sign.purpose === 'connect') revokeNew();
+      return 'failed';
+    }
+    const profile = answered.email;
+    const known = this.settings.email;
+    if (
+      sign.purpose === 'allow-send' &&
+      profile !== null &&
+      known !== null &&
+      profile.toLowerCase() !== known.toLowerCase()
+    ) {
+      revokeNew();
+      return 'wrong-account';
+    }
+    if (grant.refreshToken !== null) {
+      const newToken = grant.refreshToken;
+      const write = await this.race(() => this.opts.secrets.set(newToken));
+      if (write.kind !== 'value') {
+        this.keychain = 'down';
+        if (sign.purpose === 'connect') revokeNew();
+        return 'keychain';
+      }
+      this.keychain = 'ok';
+    }
+    const previous = { ...this.settings };
+    this.settings =
+      sign.purpose === 'connect'
+        ? {
+            version: 1,
+            connected: true,
+            ended: false,
+            email: profile,
+            scopes,
+            checkedAt: this.now(),
+            useInChat: true,
+            useInWork: true,
+          }
+        : { ...this.settings, email: known ?? profile, scopes, checkedAt: this.now() };
+    try {
+      await writeGmailSettings(this.opts.paths.settings, this.settings);
+    } catch {
+      this.settings = previous;
+      if (sign.purpose === 'connect') {
+        await this.race(() => this.opts.secrets.delete());
+        revokeNew();
+      } else if (grant.refreshToken !== null && this.refreshToken !== null) {
+        const old = this.refreshToken;
+        await this.race(() => this.opts.secrets.set(old));
+      }
+      return 'failed';
+    }
+    this.setRefresh(grant.refreshToken ?? this.refreshToken);
+    this.setAccess(grant.accessToken, grant.expiresAt);
+    await this.syncTokenFile();
+    this.scheduleRefresh(this.opts.refreshEveryMs ?? REFRESH_EVERY_MS);
+    this.hooks.servedChanged();
+    return sign.purpose === 'connect' ? 'connected' : 'send-allowed';
+  }
+
+  /** The account's address (null when Gmail refused it: no read scope), or null when Gmail did not answer. */
+  private async profile(token: string): Promise<{ email: string | null } | null> {
+    const reply = await this.gmailCall(token, 'GET', '/gmail/v1/users/me/profile', []);
+    if (reply.kind !== 'response') return null;
+    if (reply.status === 403) return { email: null };
+    if (reply.status !== 200) return null;
+    const email = record(reply.json)?.emailAddress;
+    return { email: isEmailText(email) ? email : null };
+  }
+
+  /** Under the lock: the Keychain read of a connected account. */
+  private async loadRefreshToken(): Promise<void> {
+    const read = await this.race(() => this.opts.secrets.get());
+    if (read.kind !== 'value') {
+      this.keychain = 'down';
+      this.scheduleKeychainRetry();
+      this.hooks.stateChanged();
+      return;
+    }
+    this.keychain = 'ok';
+    if (this.keychainTimer !== null) clearTimeout(this.keychainTimer);
+    this.keychainTimer = null;
+    if (read.value === null) {
+      await this.endAccess(false);
+      return;
+    }
+    this.setRefresh(read.value);
+    this.hooks.servedChanged();
+    this.hooks.stateChanged();
+    this.scheduleRefresh(0);
+  }
+
+  /** Under the lock: a new access token, or the end of access. */
+  private async refreshNow(): Promise<'ok' | 'ended' | 'failed'> {
+    const client = this.opts.client;
+    const refresh = this.refreshToken;
+    if (client === null || refresh === null || !this.settings.connected) return 'failed';
+    const result = await refreshAccess(client, refresh, this.oauthDeps());
+    if (result.kind === 'invalid-grant') {
+      await this.endAccess(true);
+      return 'ended';
+    }
+    if (result.kind === 'failed') {
+      this.scheduleRefresh(this.opts.retryMs ?? RETRY_MS);
+      return 'failed';
+    }
+    const before = { chat: this.serves('chat'), work: this.serves('work') };
+    this.setAccess(result.grant.accessToken, result.grant.expiresAt);
+    if (result.grant.scopes !== null) this.settings.scopes = result.grant.scopes;
+    this.settings.checkedAt = this.now();
+    await writeGmailSettings(this.opts.paths.settings, this.settings).catch(() => {});
+    await this.syncTokenFile();
+    this.scheduleRefresh(this.opts.refreshEveryMs ?? REFRESH_EVERY_MS);
+    if (before.chat !== this.serves('chat') || before.work !== this.serves('work')) this.hooks.servedChanged();
+    this.hooks.stateChanged();
+    return 'ok';
+  }
+
+  /** Under the lock: a token for Send, refreshed when less than two minutes are left. */
+  private async accessNow(): Promise<string> {
+    this.assertCanSend();
+    if (this.access === null || this.accessLeft() < 2 * 60_000) {
+      const result = await this.refreshNow();
+      if (result === 'ended') throw sendError('access-ended');
+      if (result === 'failed' || this.access === null) throw sendError('unreachable');
+    }
+    return this.access.token;
+  }
+
+  private assertCanSend(): void {
+    if (this.opts.client === null) throw sendError('gmail-unavailable');
+    const status = this.status();
+    if (status === 'access-ended') throw sendError('access-ended');
+    if (status === 'keychain-error') throw sendError('keychain-unavailable');
+    if (status !== 'connected' || this.refreshToken === null) {
+      throw sendError(
+        this.keychain === 'unknown' && this.settings.connected ? 'keychain-unavailable' : 'not-connected',
+      );
+    }
+    if (!grants(this.settings.scopes).canSend) throw sendError('read-only');
+  }
+
+  /**
+   * The thread's last message headers for a reply (null headers when it has no usable `Message-ID`); null when the
+   * thread is not there, and the mail goes out as a new one.
+   */
+  private async replyTo(
+    token: string,
+    threadId: string,
+  ): Promise<{ threadId: string; headers: ReplyTo | null } | null> {
+    const reply = await this.gmailCall(token, 'GET', `/gmail/v1/users/me/threads/${threadId}`, [
+      ['format', 'metadata'],
+      ['metadataHeaders', 'Message-ID'],
+      ['metadataHeaders', 'References'],
+    ]);
+    if (reply.kind !== 'response') throw sendError('unreachable');
+    if (reply.status === 404 || reply.status === 400) return null;
+    if (reply.status === 429) throw sendError('rate-limited');
+    if (reply.status !== 200) throw sendError('refused');
+    const last = record(list(record(reply.json)?.messages).at(-1));
+    const payload = record(last?.payload);
+    const messageId = header(payload, 'Message-ID').trim();
+    if (!isMessageId(messageId)) return { threadId, headers: null };
+    return { threadId, headers: { messageId, references: header(payload, 'References') } };
+  }
+
+  private sentOf(reply: GoogleReply): { messageId: string; threadId: string } {
+    if (reply.kind !== 'response') throw sendError('unreachable');
+    if (reply.status === 401) throw sendError('access-ended');
+    if (reply.status === 403) throw sendError('read-only');
+    if (reply.status === 429) throw sendError('rate-limited');
+    if (reply.status < 200 || reply.status > 299) throw sendError('refused');
+    const json = record(reply.json);
+    const id = text(json?.id);
+    const thread = text(json?.threadId);
+    if (!isGmailId(id)) throw sendError('refused');
+    return { messageId: id, threadId: isGmailId(thread) ? thread : id };
+  }
+
+  private gmailCall(
+    token: string,
+    method: 'GET' | 'POST',
+    path: string,
+    query: ReadonlyArray<readonly [string, string]>,
+    body?: unknown,
+  ): Promise<GoogleReply> {
+    return googleRequest({
+      fetch: this.fetchFn(),
+      baseUrl: this.opts.gmailBase ?? GMAIL_ORIGIN,
+      method,
+      path,
+      query,
+      token,
+      ...(body === undefined ? {} : { body: { json: body } }),
+    });
+  }
+
+  /** Under the lock: Google ended the grant. Gmail turns off; `dropKeychain` deletes the Keychain item. */
+  private async endAccess(dropKeychain: boolean): Promise<void> {
+    if (dropKeychain) await this.race(() => this.opts.secrets.delete());
+    const email = this.settings.email;
+    await this.clearAccount(true);
+    this.settings.email = email;
+    await writeGmailSettings(this.opts.paths.settings, this.settings).catch(() => {});
+    this.hooks.stateChanged();
+  }
+
+  /** Under the lock: tokens forgotten (kept as needles), the file deleted, the settings back to their defaults. */
+  private async clearAccount(ended: boolean): Promise<void> {
+    const wasServed = this.servesAny();
+    this.clearTimers();
+    this.setRefresh(null);
+    this.setAccess(null, 0);
+    await removeTokenFile(this.opts.paths.tokenFile).catch(() => {});
+    this.settings = { ...defaultGmailSettings(), ended };
+    await writeGmailSettings(this.opts.paths.settings, this.settings).catch(() => {});
+    if (wasServed) this.hooks.servedChanged();
+    this.hooks.stateChanged();
+  }
+
+  private setRefresh(token: string | null): void {
+    if (this.refreshToken !== null && this.refreshToken !== token) this.retired.add(this.refreshToken);
+    this.refreshToken = token;
+  }
+
+  private setAccess(token: string | null, expiresAt: number): void {
+    if (this.access !== null && this.access.token !== token) this.retired.add(this.access.token);
+    this.access = token === null ? null : { token, expiresAt };
+  }
+
+  /** The token file holds the access token exactly while `mlx_gmail` is served in some mode. */
+  private async syncTokenFile(): Promise<void> {
+    const path = this.opts.paths.tokenFile;
+    if (this.servesAny() && this.access !== null && !this.closed) {
+      await writeTokenFile(path, this.access.token).catch(() => {});
+    } else {
+      await removeTokenFile(path).catch(() => {});
+    }
+  }
+
+  /** The next refresh, while Gmail is connected and on for a mode. */
+  private scheduleRefresh(ms: number): void {
+    if (this.refreshTimer !== null) clearTimeout(this.refreshTimer);
+    this.refreshTimer = null;
+    if (this.closed || !this.servesAny()) return;
+    this.refreshTimer = setTimeout(() => {
+      this.refreshTimer = null;
+      void this.exclusive(async () => {
+        if (!this.servesAny()) return;
+        // A token another path just got is kept until it nears its end.
+        const left = this.accessLeft() - FRESH_MARGIN_MS;
+        if (left > 60_000) this.scheduleRefresh(left);
+        else await this.refreshNow();
+      }).catch(() => {});
+    }, ms);
+    this.refreshTimer.unref?.();
+  }
+
+  private scheduleKeychainRetry(): void {
+    if (this.keychainTimer !== null || this.closed) return;
+    this.keychainTimer = setTimeout(() => {
+      this.keychainTimer = null;
+      void this.exclusive(async () => {
+        if (this.settings.connected && this.refreshToken === null) await this.loadRefreshToken();
+      }).catch(() => {});
+    }, this.opts.retryMs ?? RETRY_MS);
+    this.keychainTimer.unref?.();
+  }
+
+  private clearTimers(): void {
+    if (this.refreshTimer !== null) clearTimeout(this.refreshTimer);
+    if (this.keychainTimer !== null) clearTimeout(this.keychainTimer);
+    this.refreshTimer = null;
+    this.keychainTimer = null;
+  }
+
+  private race<T>(call: () => Promise<T>): Promise<Raced<T>> {
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => resolve({ kind: 'timeout' }), this.opts.keychainCallMs ?? KEYCHAIN_CALL_MS);
+      let pending: Promise<T>;
+      try {
+        pending = call();
+      } catch {
+        clearTimeout(timer);
+        resolve({ kind: 'error' });
+        return;
+      }
+      pending.then(
+        (value) => {
+          clearTimeout(timer);
+          resolve({ kind: 'value', value });
+        },
+        () => {
+          clearTimeout(timer);
+          resolve({ kind: 'error' });
+        },
+      );
+    });
+  }
+
+  private exclusive<T>(run: () => Promise<T>): Promise<T> {
+    const next = this.chain.then(run, run);
+    this.chain = next.then(
+      () => {},
+      () => {},
+    );
+    return next;
+  }
+}

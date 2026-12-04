@@ -1,0 +1,419 @@
+/**
+ * The Gmail service against a fake Google (a stubbed `fetch`, no network) and a memory Keychain: Connect through the
+ * real loopback listener, read only and Allow sending, refused, cancelled and timed-out sign-ins, `invalid_grant`, a
+ * Keychain that does not answer, Send with reply headers and its record, Discard, Disconnect, quit, and redaction.
+ */
+
+import { mkdtempSync, readFileSync, statSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import { describe, expect, it } from 'vite-plus/test';
+
+import { ApiError } from '../src/api/errors.js';
+import { SCOPE_READ, SCOPE_SEND } from '../src/chat/gmail-account/oauth.js';
+import { MemoryGmailSecretStore, type GmailSecretStore } from '../src/chat/gmail-account/secrets.js';
+import { GmailService, type GmailServiceOptions } from '../src/chat/gmail-account/service.js';
+import { writeGmailSettings, defaultGmailSettings } from '../src/chat/gmail-account/settings.js';
+import { readTokenFile } from '../src/chat/gmail/token-file.js';
+import { redactText, REDACTED } from '../src/chat/redact.js';
+
+const OAUTH = 'http://127.0.0.1:9';
+const GMAIL = 'http://127.0.0.1:8';
+const CLIENT = { id: 'client-id.apps.googleusercontent.com', secret: 'GOCSPX-client-secret' };
+
+interface Call {
+  path: string;
+  form: URLSearchParams | null;
+  json: Record<string, unknown> | null;
+  auth: string | null;
+}
+
+class FakeGoogle {
+  calls: Call[] = [];
+  scope = `${SCOPE_READ} ${SCOPE_SEND}`;
+  email = 'dana@example.com';
+  refresh: 'ok' | 'invalid_grant' | 'down' = 'ok';
+  issued = 0;
+  readonly fetch: typeof fetch = async (input, init) => {
+    const url = new URL(input instanceof URL ? input.href : typeof input === 'string' ? input : input.url);
+    const headers = new Headers(init?.headers);
+    const type = headers.get('content-type') ?? '';
+    const body = typeof init?.body === 'string' ? init.body : '';
+    const call: Call = {
+      path: `${url.pathname}${url.search}`,
+      form: type.includes('x-www-form-urlencoded') ? new URLSearchParams(body) : null,
+      json: type.includes('json') && body !== '' ? (JSON.parse(body) as Record<string, unknown>) : null,
+      auth: headers.get('authorization'),
+    };
+    this.calls.push(call);
+    return this.answer(url, call);
+  };
+
+  private reply(status: number, body: unknown): Response {
+    return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
+  }
+
+  private answer(url: URL, call: Call): Response {
+    if (url.origin === OAUTH && url.pathname === '/token') {
+      const grant = call.form?.get('grant_type');
+      if (grant === 'refresh_token') {
+        if (this.refresh === 'down') throw new TypeError('fetch failed');
+        if (this.refresh === 'invalid_grant') return this.reply(400, { error: 'invalid_grant' });
+      }
+      this.issued += 1;
+      return this.reply(200, {
+        access_token: `ya29.access-${this.issued}`,
+        expires_in: 3599,
+        scope: this.scope,
+        token_type: 'Bearer',
+        ...(grant === 'authorization_code' ? { refresh_token: `1//refresh-${this.issued}` } : {}),
+      });
+    }
+    if (url.origin === OAUTH && url.pathname === '/revoke') return this.reply(200, {});
+    if (url.origin === GMAIL && url.pathname === '/gmail/v1/users/me/profile') {
+      return this.scope.includes(SCOPE_READ) ? this.reply(200, { emailAddress: this.email }) : this.reply(403, {});
+    }
+    if (url.origin === GMAIL && url.pathname === '/gmail/v1/users/me/threads/t1') {
+      return this.reply(200, {
+        id: 't1',
+        messages: [
+          { id: 'm1', payload: { headers: [{ name: 'Message-ID', value: '<m1@mail.example.com>' }] } },
+          {
+            id: 'm2',
+            payload: {
+              headers: [
+                { name: 'Message-Id', value: '<m2@mail.example.com>' },
+                { name: 'References', value: '<m1@mail.example.com>' },
+              ],
+            },
+          },
+        ],
+      });
+    }
+    if (url.origin === GMAIL && url.pathname === '/gmail/v1/users/me/messages/send') {
+      return this.reply(200, { id: 'sent1', threadId: (call.json?.threadId as string | undefined) ?? 'newthread' });
+    }
+    return this.reply(404, {});
+  }
+
+  paths(): string[] {
+    return this.calls.map((c) => c.path);
+  }
+}
+
+interface Harness {
+  service: GmailService;
+  google: FakeGoogle;
+  secrets: GmailSecretStore & { value?: string | null };
+  root: string;
+  opened: string[];
+  focused: number;
+  served: number;
+}
+
+function harness(
+  over: Partial<GmailServiceOptions> = {},
+  root = mkdtempSync(join(tmpdir(), 'mlx-gmail-svc-')),
+): Harness {
+  const google = new FakeGoogle();
+  const secrets = new MemoryGmailSecretStore();
+  const h: Harness = {
+    service: undefined as unknown as GmailService,
+    google,
+    secrets,
+    root,
+    opened: [],
+    focused: 0,
+    served: 0,
+  };
+  h.service = new GmailService({
+    paths: {
+      settings: join(root, 'gmail.json'),
+      tokenFile: join(root, 'gmail', 'access-token'),
+      drafts: join(root, 'drafts'),
+    },
+    client: CLIENT,
+    secrets,
+    fetch: google.fetch,
+    oauthBase: OAUTH,
+    gmailBase: GMAIL,
+    openBrowser: (url) => h.opened.push(url),
+    focusApp: () => {
+      h.focused += 1;
+    },
+    keychainCallMs: 200,
+    ...over,
+  });
+  h.service.attach({ servedChanged: () => (h.served += 1), stateChanged: () => {} });
+  return h;
+}
+
+/** The browser coming back to the listener with Google's answer. */
+async function browserBack(authUrl: string, query: Record<string, string>): Promise<string> {
+  const url = new URL(authUrl);
+  const back = new URL(url.searchParams.get('redirect_uri')!);
+  back.searchParams.set('state', url.searchParams.get('state')!);
+  for (const [k, v] of Object.entries(query)) back.searchParams.set(k, v);
+  return (await fetch(back)).text();
+}
+
+async function connected(h: Harness): Promise<void> {
+  const reply = await h.service.connect('connect');
+  await browserBack(reply.authUrl, { code: '4/code' });
+}
+
+async function reason(promise: Promise<unknown>): Promise<string | undefined> {
+  const error = await promise.then(
+    () => null,
+    (e: unknown) => e,
+  );
+  expect(error).toBeInstanceOf(ApiError);
+  return (error as ApiError).reason;
+}
+
+describe('Gmail unavailable', () => {
+  it('without a client in this build', async () => {
+    const h = harness({ client: null });
+    expect((await h.service.read()).status).toBe('unavailable');
+    expect(await reason(h.service.connect('connect'))).toBe('gmail-unavailable');
+    expect(h.service.serves('chat')).toBe(false);
+  });
+});
+
+describe('Connect', () => {
+  it('opens the browser, takes the callback, and turns Gmail on for Chat and Work', async () => {
+    const h = harness();
+    const reply = await h.service.connect('connect');
+    expect(reply.opened).toBe(true);
+    expect(h.opened).toEqual([reply.authUrl]);
+    expect(reply.gmail.status).toBe('connecting');
+    expect(reply.gmail.signIn?.authUrl).toBe(reply.authUrl);
+    expect((await h.service.connect('connect')).authUrl).toBe(reply.authUrl);
+    expect((await h.service.reopen()).authUrl).toBe(reply.authUrl);
+
+    const page = await browserBack(reply.authUrl, { code: '4/code' });
+    expect(page).toContain('Gmail is connected to Portato');
+    const state = await h.service.read();
+    expect(state).toMatchObject({
+      status: 'connected',
+      email: 'dana@example.com',
+      canRead: true,
+      canSend: true,
+      useInChat: true,
+      useInWork: true,
+      signIn: null,
+      lastSignIn: { purpose: 'connect', outcome: 'connected' },
+    });
+    expect(h.focused).toBe(1);
+    expect(h.served).toBeGreaterThan(0);
+    expect(h.service.serves('chat') && h.service.serves('work')).toBe(true);
+
+    const exchange = h.google.calls.find((c) => c.form?.get('grant_type') === 'authorization_code')!;
+    expect(exchange.form?.get('code')).toBe('4/code');
+    expect(exchange.form?.get('code_verifier')).toHaveLength(43);
+    expect(exchange.form?.get('redirect_uri')).toBe(new URL(reply.authUrl).searchParams.get('redirect_uri'));
+
+    expect(await h.secrets.get()).toBe('1//refresh-1');
+    const tokenFile = h.service.tokenFile;
+    expect(readTokenFile(tokenFile)).toBe('ya29.access-1');
+    expect(statSync(tokenFile).mode & 0o777).toBe(0o600);
+    const settings = readFileSync(join(h.root, 'gmail.json'), 'utf8');
+    expect(settings).not.toContain('ya29');
+    expect(settings).not.toContain('refresh');
+    expect(settings).toContain('dana@example.com');
+    await h.service.close();
+    expect(readTokenFile(tokenFile)).toBeNull();
+  });
+
+  it('reads the granted scopes: read only, then Allow sending asks gmail.send only', async () => {
+    const h = harness();
+    h.google.scope = SCOPE_READ;
+    await connected(h);
+    expect(await h.service.read()).toMatchObject({ status: 'connected', canRead: true, canSend: false });
+    expect(await reason(h.service.send('conv1', 'call1', { to: 'sam@example.com', subject: 's', body: 'b' }))).toBe(
+      'read-only',
+    );
+
+    h.google.scope = `${SCOPE_READ} ${SCOPE_SEND}`;
+    const allow = await h.service.connect('allow-send');
+    const params = new URL(allow.authUrl).searchParams;
+    expect(params.get('scope')).toBe(SCOPE_SEND);
+    expect(params.get('login_hint')).toBe('dana@example.com');
+    expect(await browserBack(allow.authUrl, { code: '4/more' })).toContain('Portato can send your drafts now');
+    expect(await h.service.read()).toMatchObject({
+      canSend: true,
+      lastSignIn: { purpose: 'allow-send', outcome: 'send-allowed' },
+    });
+    await h.service.close();
+  });
+
+  it('ends refused, cancelled and timed out with nothing changed', async () => {
+    const h = harness();
+    const first = await h.service.connect('connect');
+    expect(await browserBack(first.authUrl, { error: 'access_denied' })).toContain('Gmail was not connected');
+    expect(await h.service.read()).toMatchObject({ status: 'not-connected', lastSignIn: { outcome: 'refused' } });
+
+    const second = await h.service.connect('connect');
+    expect((await h.service.cancel()).lastSignIn?.outcome).toBe('cancelled');
+    await expect(browserBack(second.authUrl, { code: 'late' })).rejects.toThrow();
+
+    const quick = harness({ signInMs: 30 });
+    await quick.service.connect('connect');
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    expect(await quick.service.read()).toMatchObject({ status: 'not-connected', lastSignIn: { outcome: 'timed-out' } });
+    expect(await h.secrets.get()).toBeNull();
+  });
+});
+
+describe('tokens', () => {
+  async function connectedRoot(): Promise<{ root: string; secrets: MemoryGmailSecretStore }> {
+    const root = mkdtempSync(join(tmpdir(), 'mlx-gmail-svc-'));
+    await writeGmailSettings(join(root, 'gmail.json'), {
+      ...defaultGmailSettings(),
+      connected: true,
+      email: 'dana@example.com',
+      scopes: [SCOPE_READ, SCOPE_SEND],
+      useInChat: true,
+      useInWork: false,
+    });
+    const secrets = new MemoryGmailSecretStore();
+    secrets.value = '1//stored-refresh';
+    return { root, secrets };
+  }
+
+  it('refreshes at start and before a session, and writes only the access token', async () => {
+    const { root, secrets } = await connectedRoot();
+    const h = harness({ secrets }, root);
+    await h.service.fresh();
+    expect(h.service.serves('chat')).toBe(true);
+    expect(h.service.serves('work')).toBe(false);
+    expect(readTokenFile(h.service.tokenFile)).toBe('ya29.access-1');
+    const refresh = h.google.calls.find((c) => c.form?.get('grant_type') === 'refresh_token');
+    expect(refresh?.form?.get('refresh_token')).toBe('1//stored-refresh');
+    expect(refresh?.form?.get('client_secret')).toBe(CLIENT.secret);
+    await h.service.fresh();
+    expect(h.google.issued).toBe(1);
+    await h.service.close();
+  });
+
+  it('ends access on invalid_grant: Gmail off, Keychain item and token file gone', async () => {
+    const { root, secrets } = await connectedRoot();
+    const h = harness({ secrets }, root);
+    h.google.refresh = 'invalid_grant';
+    await h.service.fresh();
+    expect(await h.service.read()).toMatchObject({
+      status: 'access-ended',
+      email: 'dana@example.com',
+      useInChat: false,
+    });
+    expect(secrets.value).toBeNull();
+    expect(readTokenFile(h.service.tokenFile)).toBeNull();
+    expect(h.service.serves('chat')).toBe(false);
+  });
+
+  it('reads as keychain-error while the Keychain does not answer', async () => {
+    const { root } = await connectedRoot();
+    const stuck: GmailSecretStore = {
+      get: () => new Promise(() => {}),
+      set: () => Promise.resolve(),
+      delete: () => Promise.resolve(),
+    };
+    const h = harness({ secrets: stuck, retryMs: 60_000 }, root);
+    expect((await h.service.read()).status).toBe('keychain-error');
+    expect(h.service.serves('chat')).toBe(false);
+    expect(await reason(h.service.send('c', 'k', { to: 'a@b.co', subject: 's', body: 'b' }))).toBe(
+      'keychain-unavailable',
+    );
+    await h.service.close();
+  });
+
+  it('keeps every token as a redaction needle, also after it is replaced', async () => {
+    const h = harness();
+    await connected(h);
+    const needles = h.service.secretNeedles();
+    expect(needles).toEqual(expect.arrayContaining(['1//refresh-1', 'ya29.access-1', CLIENT.secret]));
+    await h.service.disconnect();
+    const after = h.service.secretNeedles();
+    expect(after).toEqual(expect.arrayContaining(['1//refresh-1', 'ya29.access-1']));
+    expect(redactText('token ya29.access-1 and 1//refresh-1', after)).toBe(`token ${REDACTED} and ${REDACTED}`);
+  });
+});
+
+describe('Send, Discard, Disconnect', () => {
+  it('sends a reply with the thread headers and records it', async () => {
+    const h = harness();
+    await connected(h);
+    const reply = await h.service.send('conv-1', 'call_7', {
+      to: 'Sam Ortiz <sam@example.com>',
+      subject: 'Re: Design review',
+      body: 'Thursday works.',
+      threadId: 't1',
+    });
+    expect(reply.draft).toMatchObject({
+      state: 'sent',
+      messageId: 'sent1',
+      threadId: 't1',
+      to: 'Sam Ortiz <sam@example.com>',
+    });
+    const send = h.google.calls.find((c) => c.path === '/gmail/v1/users/me/messages/send')!;
+    expect(send.auth).toBe('Bearer ya29.access-1');
+    expect(send.json?.threadId).toBe('t1');
+    const raw = Buffer.from(send.json?.raw as string, 'base64url').toString('utf8');
+    expect(raw).toContain('In-Reply-To: <m2@mail.example.com>\r\n');
+    expect(raw).toContain('References: <m1@mail.example.com>\r\n <m2@mail.example.com>\r\n');
+    expect(raw).toContain('To: "Sam Ortiz" <sam@example.com>\r\n');
+    expect(raw).toContain('From: dana@example.com\r\n');
+    expect(h.google.paths().some((p) => p.startsWith('/gmail/v1/users/me/threads/t1?format=metadata'))).toBe(true);
+
+    expect(await h.service.draftsOf('conv-1')).toEqual({ drafts: { call_7: reply.draft } });
+    expect(await reason(h.service.send('conv-1', 'call_7', { to: 'a@b.co', subject: 's', body: 'b' }))).toBe(
+      'already-sent',
+    );
+    expect(await reason(h.service.discard('conv-1', 'call_7'))).toBe('already-sent');
+
+    const discarded = await h.service.discard('conv-1', 'call_8');
+    expect(discarded.draft.state).toBe('discarded');
+    expect(await reason(h.service.send('conv-1', 'call_8', { to: 'a@b.co', subject: 's', body: 'b' }))).toBe(
+      'discarded',
+    );
+    expect(
+      await reason(h.service.send('conv-1', 'call_9', { to: 'a@b.co\r\nBcc: x@y.co', subject: 's', body: 'b' })),
+    ).toBe('bad-address');
+
+    await h.service.forgetConversation('conv-1');
+    expect(await h.service.draftsOf('conv-1')).toEqual({ drafts: {} });
+    await h.service.close();
+  });
+
+  it('turns the switches, and the token file follows them', async () => {
+    const h = harness();
+    await connected(h);
+    const served = h.served;
+    const off = await h.service.setSwitches({ useInChat: false, useInWork: false });
+    expect(off).toMatchObject({ useInChat: false, useInWork: false });
+    expect(h.served).toBe(served + 1);
+    expect(readTokenFile(h.service.tokenFile)).toBeNull();
+    await h.service.setSwitches({ useInWork: true });
+    expect(h.service.serves('work')).toBe(true);
+    expect(h.service.serves('chat')).toBe(false);
+    expect(readTokenFile(h.service.tokenFile)).not.toBeNull();
+    await h.service.close();
+  });
+
+  it('disconnects: revoke, Keychain item, token file and settings go', async () => {
+    const h = harness();
+    await connected(h);
+    const state = await h.service.disconnect();
+    expect(state).toMatchObject({ status: 'not-connected', email: null, useInChat: false });
+    const revoke = h.google.calls.find((c) => c.path === '/revoke');
+    expect(revoke?.form?.get('token')).toBe('1//refresh-1');
+    expect(await h.secrets.get()).toBeNull();
+    expect(readTokenFile(h.service.tokenFile)).toBeNull();
+    expect(JSON.parse(readFileSync(join(h.root, 'gmail.json'), 'utf8'))).toMatchObject({
+      connected: false,
+      email: null,
+    });
+    expect(await reason(h.service.send('c', 'k', { to: 'a@b.co', subject: 's', body: 'b' }))).toBe('not-connected');
+  });
+});
