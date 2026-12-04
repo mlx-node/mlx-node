@@ -62,8 +62,7 @@ impl Decoder {
         scores: &MxArray,
         i: usize,
     ) -> Result<Option<MxArray>> {
-        if !super::super::super::cuda_qwen4_fast_enabled() || !self.gguf() || !self.scope.is_empty()
-        {
+        if !super::super::super::cuda_qwen4_fast_enabled() || !self.gguf() || self.in_mtp() {
             return Ok(None);
         }
         let c = self.config.clone();

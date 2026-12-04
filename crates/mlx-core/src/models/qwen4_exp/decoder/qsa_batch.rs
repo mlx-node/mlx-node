@@ -1233,11 +1233,21 @@ impl Decoder {
 
         let is_metal = crate::engine::persistence::compiled_forward_backend_available();
         let is_cuda = !is_metal && super::super::cuda_qwen4_fast_enabled();
-        let batch_eligible = gdn_verify_batch_config_eligible(&c)
+        let heads_ok = if is_metal {
+            c.gdn_metal_heads_supported()
+                && (2..=8).contains(&c.linear_conv_kernel_dim)
+                && c.rms_norm_eps.is_finite()
+                && c.rms_norm_eps > 0.0
+                && c.output_gate_type == "sigmoid"
+        } else if is_cuda {
+            gdn_verify_batch_config_eligible(&c)
+        } else {
+            false
+        };
+        let batch_eligible = heads_ok
             && projections.qkv.dtype()? == DType::BFloat16
             && projections.z.dtype()? == DType::BFloat16
-            && conv_w.dtype()? == DType::Float32
-            && (is_metal || is_cuda);
+            && conv_w.dtype()? == DType::Float32;
 
         if batch_eligible {
             let (scale, dt) = self.gdn_scale_dt(i, &p, &g)?;
@@ -1251,7 +1261,7 @@ impl Decoder {
             if norm_ok {
                 let num_lanes = lanes.len();
                 let hist_len = (c.linear_conv_kernel_dim - 1) as i64;
-                let width = 10240i64;
+                let width = 2 * kh * kd + nh * vd;
                 let mut states_in = Vec::with_capacity(num_lanes);
                 let mut convs_in = Vec::with_capacity(num_lanes);
                 let mut row_offsets = Vec::with_capacity(num_lanes + 1);

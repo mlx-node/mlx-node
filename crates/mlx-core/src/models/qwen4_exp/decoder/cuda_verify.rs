@@ -294,6 +294,7 @@ impl Decoder {
                     true,
                     attn_normed.as_ref(),
                 )?;
+                self.tap_layer_mix(i, &mixed)?;
                 let mut cache = std::mem::take(&mut self.caches[i]);
                 let branch = if self.config.linear(i) {
                     let p = format!("layers.{i}.linear_attn");
@@ -356,7 +357,7 @@ impl Decoder {
                     } else {
                         (Self::inject(&x_mid, &branch, &gate)?, None)
                     }
-                } else if self.scope.is_empty() {
+                } else if !self.in_mtp() {
                     self.inject_for_hyper(
                         &x_mid,
                         &branch,

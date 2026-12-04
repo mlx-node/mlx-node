@@ -379,6 +379,27 @@ fn the_switch_drafts_only_a_lone_turn_on_a_whole_store() {
             && inner.scheduled_verification_budget().is_none(),
         "an adaptive request: the draft's own rows, no measured budget, no exclusive lane"
     );
+    // Explicit `mtp_depth = Some(7)` must be preserved past `extract_chat_params`'s
+    // native-MTP `[1, 5]` clamp so DFlash2 solo verify-tree gating (`>= 7`) passes.
+    for (requested, expected) in [
+        (None, decoder::DRAFT_VERIFY_ROWS - 1),
+        (Some(7), 7),
+        (Some(99), decoder::DRAFT_VERIFY_ROWS - 1),
+        (Some(4), 4),
+        (Some(0), 1),
+        (Some(-3), 1),
+    ] {
+        let resolved = inner.resolve_params(&ChatConfig {
+            temperature: Some(0.0),
+            enable_mtp: Some(true),
+            mtp_depth: requested,
+            ..Default::default()
+        });
+        assert_eq!(
+            resolved.mtp_depth, expected,
+            "drafted Qwen4Exp resolve_params mtp_depth={requested:?} must resolve to {expected}"
+        );
+    }
     inner.scheduled_turn_opened(1);
     assert!(
         inner.begin_scheduled_speculation(1, 0).unwrap(),

@@ -948,6 +948,7 @@ fn records_residency_info_reads_each_counter() {
         config: (*decoder.config).clone(),
         assets_path: String::new(),
         has_mtp: false,
+        mtp_banks_resident: false,
         has_draft: false,
         has_paged_cache: false,
         context_limits: Qwen4ExpContextLimits {

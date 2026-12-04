@@ -1900,7 +1900,7 @@ impl Decoder {
                 c.indexer_head_dim,
                 true,
             )?;
-            if self.scope.is_empty() && !self.has_media_rope() && self.yarn.is_none() {
+            if !self.in_mtp() && !self.has_media_rope() && self.yarn.is_none() {
                 if total_new_blocks == 1 {
                     self.rope(&norms, tape.pre_kv_len - tail)?
                 } else {

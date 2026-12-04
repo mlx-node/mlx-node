@@ -40,15 +40,47 @@ pub(super) use draft_cycle::{
 };
 pub(super) use draft_cycle::{DRAFT_VERIFY_ROWS, DraftSlot, load_draft};
 pub(super) use draft_view::{draft_target_shape_of, tapped_rows, tapped_tree_rows};
-pub(super) use hidden_taps::TappedRows;
 #[cfg(test)]
 pub(super) use hidden_taps::stream_means;
+pub(super) use hidden_taps::{TappedRows, draft_reads_next_mix};
 #[cfg(test)]
 pub(super) use lanes::fail_lane_start_after_record;
 pub(super) use lanes::{LANE_ROWS, Lane, VERIFY_LANE_MAX_TOTAL_ROWS, VerifyLane};
 pub(super) use prefill::GroupLimit;
 #[allow(unused_imports)]
 pub(super) use prefill::{GroupPass, ResumablePrefill, ResumablePrefillOutcome};
+unsafe extern "C" {
+    fn mlx_qwen4_lm_head_q6k_argmax(
+        x: *mut mlx_sys::mlx_array,
+        w_u32: *mut mlx_sys::mlx_array,
+        scales_i8: *mut mlx_sys::mlx_array,
+        biases_f16: *mut mlx_sys::mlx_array,
+        round_bf16: bool,
+    ) -> *mut mlx_sys::mlx_array;
+}
+
+pub(in crate::models::qwen4_exp) fn lm_head_q6k_argmax(
+    x: &MxArray,
+    w_u32: &MxArray,
+    scales_i8: &MxArray,
+    biases_f16: &MxArray,
+    round_bf16: bool,
+) -> Result<Option<MxArray>> {
+    let raw = unsafe {
+        mlx_qwen4_lm_head_q6k_argmax(
+            x.as_raw_ptr(),
+            w_u32.as_raw_ptr(),
+            scales_i8.as_raw_ptr(),
+            biases_f16.as_raw_ptr(),
+            round_bf16,
+        )
+    };
+    if raw.is_null() {
+        Ok(None)
+    } else {
+        MxArray::from_handle(raw, "Qwen4 lm_head Q6K Tiled64 argmax").map(Some)
+    }
+}
 pub(super) use qsa_batch::{
     GdnVerifyTape, MetalPendingGdn, PleVerifyTape, QsaVerifyTape, VerifyLaneTicket,
     gdn_verify_batch_config_eligible,
@@ -360,11 +392,20 @@ pub struct Decoder {
     pub paged: Option<crate::transformer::paged_kv_cache_adapter::PagedKVCacheAdapter>,
     paged_chunk_start: usize,
     scope: String,
+    /// Block index of an inline GGUF MTP layer while executing inside
+    /// `draft_rows` (`self.scope` stays empty so `self.gguf()` remains true
+    /// and GGUF keys + non-centered norms stay active).
+    inline_mtp_active: Option<usize>,
     position_override: Option<usize>,
     rotary_tables: std::cell::RefCell<math::RotaryWindowCache>,
     /// Per-window cached `[T, rope_dims/2]` BF16 `(cos, sin)` tables shared across
     /// all full-attention layers for Metal write-before-attention QSA prefill.
     rotary_cos_sin_cache: std::cell::RefCell<Option<(usize, usize, bool, MxArray, MxArray)>>,
+    /// Per-window cached `(base, t, ratio, max_nb, row_to_lane, nb_per_row, query_ends)`
+    /// Int32 metadata arrays shared across all sparse QSA full-attention layers in a
+    /// prefill chunk (avoids rebuilding identical host `Vec<i32>`s 10–12× per chunk).
+    sparse_qsa_meta_cache:
+        std::cell::RefCell<Option<(usize, usize, usize, usize, MxArray, MxArray, MxArray)>>,
     /// Per-sequence cached `[num_blocks]` page-table `MxArray` for `gather_window`.
     gather_block_cache: std::cell::RefCell<super::paged::GatherBlockTableCache>,
     /// Cached `[head_dim]` BF16 Q/K norm weights for fused CUDA `qk_norm_rope_kv_store`
@@ -533,7 +574,9 @@ impl Decoder {
             && !self.weights.plan.partial_direct_gate
             && self.weights.live.promotions.load(Ordering::Acquire) == 0;
         let planned = super::memory::planned_prefill_chunk(&self.config);
-        let window = if can_use_cuda_chunk {
+        let window = if crate::accelerator::host_has_metal() {
+            super::prefill_chunk_for(&self.config)
+        } else if can_use_cuda_chunk {
             planned
         } else {
             planned.min(super::MAX_PREFILL_CHUNK)
@@ -627,8 +670,9 @@ impl Decoder {
         } else {
             None
         };
+        let prefill_chunk_size = super::prefill_chunk_for(&config);
         let mut d = Self {
-            prefill_chunk_size: super::MAX_PREFILL_CHUNK,
+            prefill_chunk_size,
             context_window,
             host_prefill_scratch: None,
             planned_scratch: None,
@@ -659,9 +703,11 @@ impl Decoder {
             paged: None,
             paged_chunk_start: 0,
             scope: String::new(),
+            inline_mtp_active: None,
             position_override: None,
             rotary_tables: Default::default(),
             rotary_cos_sin_cache: Default::default(),
+            sparse_qsa_meta_cache: Default::default(),
             gather_block_cache: Default::default(),
             cuda_qk_norm_bf16: Default::default(),
             cuda_solo_ar_qsa_meta: None,
@@ -892,6 +938,7 @@ impl Decoder {
     pub fn restore_state(&mut self, state: DecoderState) {
         self.rotary_tables.get_mut().clear();
         *self.rotary_cos_sin_cache.borrow_mut() = None;
+        *self.sparse_qsa_meta_cache.borrow_mut() = None;
         self.clear_cuda_deferred_gdn();
         self.caches = state.caches;
         self.history = state.history;
@@ -1125,6 +1172,7 @@ impl Decoder {
     fn reset_sequence_fields(&mut self) {
         self.rotary_tables.get_mut().clear();
         *self.rotary_cos_sin_cache.borrow_mut() = None;
+        *self.sparse_qsa_meta_cache.borrow_mut() = None;
         self.clear_cuda_deferred_gdn();
         self.cuda_pending_gdn = vec![None; self.config.num_hidden_layers];
         self.metal_pending_gdn = vec![None; self.config.num_hidden_layers];
@@ -1153,10 +1201,22 @@ impl Decoder {
     }
 
     /// Taps the outputs of `layers` on every pass from here on; `None`
-    /// takes no tap.
+    /// takes no tap. Uses [`TapMode::for_config`] for this target geometry.
     pub(super) fn set_hidden_taps(&mut self, layers: Option<&[usize]>) -> Result<()> {
+        let mode = hidden_taps::TapMode::for_config(&self.config);
+        self.set_hidden_taps_with_mode(layers, mode)
+    }
+
+    /// Taps `layers` under an explicit [`TapMode`]; `None` takes no tap.
+    pub(super) fn set_hidden_taps_with_mode(
+        &mut self,
+        layers: Option<&[usize]>,
+        mode: hidden_taps::TapMode,
+    ) -> Result<()> {
         self.hidden_taps = layers
-            .map(|layers| hidden_taps::HiddenTaps::new(layers, self.config.num_hidden_layers))
+            .map(|layers| {
+                hidden_taps::HiddenTaps::new_with_mode(layers, self.config.num_hidden_layers, mode)
+            })
             .transpose()?;
         Ok(())
     }
@@ -1173,6 +1233,11 @@ impl Decoder {
         self.hidden_taps
             .as_ref()
             .map(hidden_taps::HiddenTaps::layers)
+    }
+
+    /// The tap mode currently active; `None` with no taps.
+    pub(super) fn hidden_tap_mode(&self) -> Option<hidden_taps::TapMode> {
+        self.hidden_taps.as_ref().map(hidden_taps::HiddenTaps::mode)
     }
 
     /// Whether the taps are set and every unread record is evaluated.
@@ -1249,6 +1314,28 @@ impl Decoder {
         taps.tap(i, outputs, self.config.hc_count, self.config.hidden_size)
     }
 
+    /// Whether layer `i`'s `attn_hyper_connection` mix output must be captured
+    /// for [`TapMode::NextAttnMix`].
+    pub(super) fn needs_next_mix_tap(&self, i: usize) -> bool {
+        !self.in_mtp()
+            && self
+                .hidden_taps
+                .as_ref()
+                .is_some_and(|taps| taps.needs_next_mix_tap(i))
+    }
+
+    /// Layer `i` of the pass in flight computed its `attn_hyper_connection` mix
+    /// output `mixed` (`[1, rows, hidden]`).
+    pub(super) fn tap_layer_mix(&mut self, i: usize, mixed: &MxArray) -> Result<()> {
+        if self.in_mtp() {
+            return Ok(());
+        }
+        let Some(taps) = &mut self.hidden_taps else {
+            return Ok(());
+        };
+        taps.tap_mix(i, mixed)
+    }
+
     /// The pass in flight ran its last layer; its first row is `first`.
     fn finish_taps(&mut self, first: usize) -> Result<()> {
         match &mut self.hidden_taps {
@@ -1292,7 +1379,7 @@ impl Decoder {
             &format!("{g}.ssm_conv1d.weight"),
         )?;
         if self.gguf()
-            && (kh, nh, kd, vd) == (16, 48, 128, 128)
+            && c.gdn_metal_heads_supported()
             && (2..=8).contains(&c.linear_conv_kernel_dim)
             && c.rms_norm_eps.is_finite()
             && c.rms_norm_eps > 0.0
@@ -1849,7 +1936,7 @@ impl Decoder {
     }
 
     fn single_rope_pos(&self, pos: usize) -> ([i64; 3], bool) {
-        let media = self.scope.is_empty() && self.has_media_rope();
+        let media = !self.in_mtp() && self.has_media_rope();
         let p3 = if media {
             self.positions
                 .get(pos)
@@ -1966,7 +2053,7 @@ impl Decoder {
             )?;
             self.rope(&iq_norm, pos)?.reshape(&[1, 4, 128])?
         };
-        let r2l = MxArray::zeros(&[1], Some(DType::Int32))?;
+        let r2l = MxArray::from_int32(&[0], &[1])?;
         let nb_arr = MxArray::from_int32(&[nb as i32], &[1])?;
         let Some(sel) = crate::kernels::qwen4::metal::paged_indexer_select(
             &iq_rot, &plane, &bt, &r2l, &nb_arr, topk, nb,
@@ -1986,10 +2073,11 @@ impl Decoder {
     ) -> Result<Option<(MxArray, MxArray, MxArray)>> {
         let c = &self.config;
         if !self.gguf()
+            || self.in_mtp()
             || super::cuda_qwen4_fast_enabled()
             || !crate::engine::persistence::compiled_forward_backend_available()
             || x.dtype()? != DType::BFloat16
-            || c.num_experts != 512
+            || !matches!(c.num_experts, 256 | 512)
             || !(1..=16).contains(&c.num_experts_per_tok)
         {
             return Ok(None);
@@ -2040,10 +2128,15 @@ impl Decoder {
                 };
             (selected, scores, None)
         };
-        if !self.scope.is_empty()
-            && let Some(sum) = self.mtp_resident_experts(x, &selected, &scores)?
-        {
-            let (shared, gate) = self.shared_expert_parts(x, i)?;
+        if self.in_mtp() {
+            let sum = if let Some(sum) = self.mtp_resident_experts(x, &selected, &scores)? {
+                sum
+            } else {
+                let ids = self.read_routes(&selected)?;
+                self.per_expert_moe_fallback(x, &ids, &scores, &p, &g)?
+            };
+            let (shared, gate) =
+                self.shared_expert_parts_with_gate(x, i, fused_shared_gate.as_ref())?;
             return sum
                 .astype(x.dtype()?)?
                 .add(&math::sigmoid_mul(&gate, &shared)?);
@@ -2078,47 +2171,59 @@ impl Decoder {
         } else if let Some(sum) = self.selected_experts(x, &ids, &scores, i)? {
             sum
         } else {
-            let mut weighted = Vec::new();
-            for (j, &e) in ids.iter().enumerate() {
-                let e = e as usize;
-                self.check_cancelled()?;
-                let m = c.moe_intermediate_size;
-                let (gate, up) = if self.gguf() {
-                    (
-                        self.weights
-                            .read(&format!("{g}.ffn_gate_exps.weight"), e * m, m)?
-                            .linear(x)?,
-                        self.weights
-                            .read(&format!("{g}.ffn_up_exps.weight"), e * m, m)?
-                            .linear(x)?,
-                    )
-                } else {
-                    let key = self.key(&format!("{p}.experts.gate_up_proj"), "");
-                    let both = self.weights.read(&key, e * 2 * m, 2 * m)?.linear(x)?;
-                    (
-                        both.slice_axis(2, 0, m as i64)?,
-                        both.slice_axis(2, m as i64, 2 * m as i64)?,
-                    )
-                };
-                let h = math::swiglu(&gate, &up)?;
-                let key = self.key(
-                    &format!("{p}.experts.down_proj"),
-                    &format!("{g}.ffn_down_exps.weight"),
-                );
-                let out = self
-                    .weights
-                    .read(&key, e * c.hidden_size, c.hidden_size)?
-                    .linear(&h)?;
-                let value = out.mul(&scores.slice_axis(2, j as i64, j as i64 + 1)?)?;
-                MxArray::eval_arrays_with_context(&[&value], "qwen4::decoder::value")?;
-                weighted.push(value);
-            }
-            MxArray::concatenate_many(weighted.iter().collect(), Some(1))?
-                .sum(Some(&[1]), Some(true))?
+            self.per_expert_moe_fallback(x, &ids, &scores, &p, &g)?
         };
-        let (shared, gate) = self.shared_expert_parts(x, i)?;
+        let (shared, gate) =
+            self.shared_expert_parts_with_gate(x, i, fused_shared_gate.as_ref())?;
         sum.astype(x.dtype()?)?
             .add(&math::sigmoid_mul(&gate, &shared)?)
+    }
+
+    fn per_expert_moe_fallback(
+        &mut self,
+        x: &MxArray,
+        ids: &[u32],
+        scores: &MxArray,
+        p: &str,
+        g: &str,
+    ) -> Result<MxArray> {
+        let c = self.config.clone();
+        let mut weighted = Vec::new();
+        for (j, &e) in ids.iter().enumerate() {
+            let e = e as usize;
+            self.check_cancelled()?;
+            let m = c.moe_intermediate_size;
+            let (gate, up) = if self.gguf() {
+                (
+                    self.weights
+                        .read(&format!("{g}.ffn_gate_exps.weight"), e * m, m)?
+                        .linear(x)?,
+                    self.weights
+                        .read(&format!("{g}.ffn_up_exps.weight"), e * m, m)?
+                        .linear(x)?,
+                )
+            } else {
+                let key = self.key(&format!("{p}.experts.gate_up_proj"), "");
+                let both = self.weights.read(&key, e * 2 * m, 2 * m)?.linear(x)?;
+                (
+                    both.slice_axis(2, 0, m as i64)?,
+                    both.slice_axis(2, m as i64, 2 * m as i64)?,
+                )
+            };
+            let h = math::swiglu(&gate, &up)?;
+            let key = self.key(
+                &format!("{p}.experts.down_proj"),
+                &format!("{g}.ffn_down_exps.weight"),
+            );
+            let out = self
+                .weights
+                .read(&key, e * c.hidden_size, c.hidden_size)?
+                .linear(&h)?;
+            let value = out.mul(&scores.slice_axis(2, j as i64, j as i64 + 1)?)?;
+            MxArray::eval_arrays_with_context(&[&value], "qwen4::decoder::value")?;
+            weighted.push(value);
+        }
+        MxArray::concatenate_many(weighted.iter().collect(), Some(1))?.sum(Some(&[1]), Some(true))
     }
     /// A layer's routes on the host: the pass waits here for the GPU.
     fn read_routes(&mut self, selected: &MxArray) -> Result<Vec<u32>> {
@@ -2198,7 +2303,8 @@ impl Decoder {
                     sum = self.selected_experts(x, &ids, &scores, i)?;
                 }
                 if let Some(sum) = sum {
-                    let (shared, gate) = self.shared_expert_parts(x, i)?;
+                    let (shared, gate) =
+                        self.shared_expert_parts_with_gate(x, i, fused_shared_gate.as_ref())?;
                     return sum
                         .astype(x.dtype()?)?
                         .add(&math::sigmoid_mul(&gate, &shared)?);
@@ -2223,9 +2329,11 @@ impl Decoder {
         precomputed_shared_gate: Option<&MxArray>,
     ) -> Result<Option<MxArray>> {
         let c = self.config.clone();
-        if c.num_experts_per_tok != 10
-            || c.hidden_size != 2560
-            || c.moe_intermediate_size != 640
+        if !(1..=16).contains(&c.num_experts_per_tok)
+            || c.hidden_size == 0
+            || !c.hidden_size.is_multiple_of(256)
+            || c.moe_intermediate_size == 0
+            || !c.moe_intermediate_size.is_multiple_of(32)
             || x.dtype()? != DType::BFloat16
         {
             return Ok(None);
@@ -2354,7 +2462,7 @@ impl Decoder {
                     None => None,
                 }
             } {
-            let media = self.scope.is_empty() && self.has_media_rope();
+            let media = !self.in_mtp() && self.has_media_rope();
             let pos_3d: Vec<[i64; 3]> = (base..base + rows)
                 .map(|pos| self.single_rope_pos(pos).0)
                 .collect();
@@ -2758,6 +2866,7 @@ impl Decoder {
             true,
             if has_ple { None } else { attn_normed },
         )?;
+        self.tap_layer_mix(i, &mixed)?;
         let branch = if self.config.linear(i) {
             let p = format!("layers.{i}.linear_attn");
             let g = format!("blk.{i}");
@@ -2829,8 +2938,7 @@ impl Decoder {
             } else {
                 (Self::inject(&x, &branch, &gate)?, None)
             }
-        } else if fuse_fast && next_layer == self.config.num_hidden_layers && self.scope.is_empty()
-        {
+        } else if fuse_fast && next_layer == self.config.num_hidden_layers && !self.in_mtp() {
             self.inject_for_hyper(
                 &x,
                 &branch,
@@ -2845,31 +2953,41 @@ impl Decoder {
         Ok((stream, next_normed, saved))
     }
 
-    /// Whether fused Metal Q8_0 `lm_head` + argmax (`lm_head_q8_argmax`) is
-    /// available for `output.weight` on this model instance.
+    /// Whether fused Metal `lm_head` + argmax (`lm_head_q8_argmax` or
+    /// `lm_head_q6k_argmax`) is available for `output.weight` on this model.
     pub(in super::super) fn supports_lm_head_greedy(&self) -> bool {
         !super::cuda_qwen4_fast_enabled()
             && crate::engine::persistence::compiled_forward_backend_available()
             && self.gguf()
-            && self
+            && (self
                 .weights
                 .q8_symmetric_bank("output.weight")
                 .ok()
                 .flatten()
                 .is_some()
+                || self
+                    .weights
+                    .q6k_t64_bank("output.weight")
+                    .ok()
+                    .flatten()
+                    .is_some())
     }
 
-    /// Fused Metal Q8_0 `lm_head` + greedy argmax (`[M]` Int32) for `M in 1..=16`,
-    /// eliminating the `[M, V]` BF16 logits buffer and separate `argmax` pass.
+    /// Fused Metal `lm_head` + greedy argmax (`[M]` Int32) for `M in 1..=16`,
+    /// supporting both symmetric Q8_0 and `q6k@t64` `output.weight` without
+    /// materializing the `[M, V]` BF16 logits buffer.
     /// Returns `Ok(None)` when ineligible so callers can fall back to `lm_head` + `argmax`.
     pub(in super::super) fn lm_head_greedy(&mut self, mixed: &MxArray) -> Result<Option<MxArray>> {
         if !self.supports_lm_head_greedy() || mixed.dtype()? != DType::BFloat16 {
             return Ok(None);
         }
-        let Some((w_u32, scales_f16)) = self.weights.q8_symmetric_bank("output.weight")? else {
-            return Ok(None);
-        };
-        crate::kernels::qwen4::metal::lm_head_q8_argmax(mixed, w_u32, scales_f16, true)
+        if let Some((w_u32, scales_f16)) = self.weights.q8_symmetric_bank("output.weight")? {
+            return crate::kernels::qwen4::metal::lm_head_q8_argmax(mixed, w_u32, scales_f16, true);
+        }
+        if let Some((w_u32, scales_i8, biases_f16)) = self.weights.q6k_t64_bank("output.weight")? {
+            return lm_head_q6k_argmax(mixed, w_u32, scales_i8, biases_f16, true);
+        }
+        Ok(None)
     }
 
     pub fn step(&mut self, token: u32) -> Result<MxArray> {
@@ -2948,7 +3066,7 @@ impl Decoder {
                         true,
                     );
                 }
-            } else if self.scope.is_empty() {
+            } else if !self.in_mtp() {
                 return self.inject_for_hyper(
                     &x,
                     &branch,
@@ -3003,6 +3121,7 @@ impl Decoder {
             true,
             if has_ple { None } else { attn_normed },
         )?;
+        self.tap_layer_mix(i, &mixed)?;
         let branch = if self.config.linear(i) {
             self.gdn(&mixed, i, cache)?
         } else {

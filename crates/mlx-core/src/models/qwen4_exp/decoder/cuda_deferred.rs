@@ -263,7 +263,7 @@ impl Decoder {
         Ok(())
     }
     pub(super) fn cuda_deferred_state(&self) -> bool {
-        super::super::cuda_qwen4_fast_enabled() && self.weights.plan.direct && self.scope.is_empty()
+        super::super::cuda_qwen4_fast_enabled() && self.weights.plan.direct && !self.in_mtp()
     }
 
     /// Batched CUDA deferred GDN step for `verify_layer`: runs `gdn_prepare` ONCE

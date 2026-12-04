@@ -40,7 +40,7 @@ impl Decoder {
         &self,
         offsets: impl Iterator<Item = usize>,
     ) -> (Vec<[i64; 3]>, [usize; 3], bool) {
-        let media = self.scope.is_empty() && self.has_media_rope();
+        let media = !self.in_mtp() && self.has_media_rope();
         let positions: Vec<_> = offsets
             .map(|pos| {
                 if media {
@@ -71,7 +71,7 @@ impl Decoder {
     /// Cached `[count, rope_dims/2]` BF16 `(cos, sin)` tables for `base..base + count`,
     /// shared across all full-attention layers in one prefill window.
     fn rotary_cos_sin_window(&self, base: usize, count: usize) -> Result<(MxArray, MxArray)> {
-        let media = self.scope.is_empty() && self.has_media_rope();
+        let media = !self.in_mtp() && self.has_media_rope();
         if let Some((b, c, m, ref cos, ref sin)) = *self.rotary_cos_sin_cache.borrow()
             && b == base
             && c == count
@@ -100,6 +100,41 @@ impl Decoder {
         *self.rotary_cos_sin_cache.borrow_mut() =
             Some((base, count, media, cos.clone(), sin.clone()));
         Ok((cos, sin))
+    }
+
+    /// Cached `(max_nb, row_to_lane, nb_per_row, query_ends)` Int32 metadata
+    /// arrays for sparse QSA prefill over `base..base + t`, shared across all
+    /// full-attention layers in one prefill chunk.
+    fn sparse_qsa_window_meta(
+        &self,
+        base: usize,
+        t: usize,
+        ratio: usize,
+    ) -> Result<(usize, MxArray, MxArray, MxArray)> {
+        if let Some((b, c, r, max_nb, ref rtl, ref nb, ref qe)) =
+            *self.sparse_qsa_meta_cache.borrow()
+            && b == base
+            && c == t
+            && r == ratio
+        {
+            return Ok((max_nb, rtl.clone(), nb.clone(), qe.clone()));
+        }
+        let row_to_lane = MxArray::zeros(&[t as i64], Some(DType::Int32))?;
+        let nb_vals: Vec<i32> = (0..t).map(|r| ((base + r + 1) / ratio) as i32).collect();
+        let max_nb = nb_vals.last().copied().unwrap_or(0).max(0) as usize;
+        let nb_per_row = MxArray::from_int32(&nb_vals, &[t as i64])?;
+        let qe_vals: Vec<i32> = (0..t).map(|r| (base + r + 1) as i32).collect();
+        let qe = MxArray::from_int32(&qe_vals, &[t as i64])?;
+        *self.sparse_qsa_meta_cache.borrow_mut() = Some((
+            base,
+            t,
+            ratio,
+            max_nb,
+            row_to_lane.clone(),
+            nb_per_row.clone(),
+            qe.clone(),
+        ));
+        Ok((max_nb, row_to_lane, nb_per_row, qe))
     }
 
     /// Compute `[count, rope_dims/2]` BF16 `(cos, sin)` tables for arbitrary
@@ -446,6 +481,14 @@ impl Decoder {
         let t = x.shape()?[1] as usize;
         let dtype = x.dtype()?;
         let sparse = base + t > c.indexer_budget;
+        // When `!sparse`, `attention_projections` may skip `indexer.q_proj` and
+        // pass an empty `[1, t, 0]` placeholder for `projections.iq`. Guard the
+        // sparse branch explicitly so an empty `iq` can never enter scoring.
+        if sparse && projections.iq.shape_at(2)? == 0 {
+            return Err(Error::from_reason(
+                "Qwen4 sparse attention window requires non-empty indexer.q_proj",
+            ));
+        }
         let use_metal_qsa = crate::engine::persistence::compiled_forward_backend_available();
         let use_cuda_paged_qsa = self.can_use_cuda_paged_qsa(dtype);
         // F32 fixtures retain singleton SDPA accumulation (wide NAX uses TF32).
@@ -499,7 +542,7 @@ impl Decoder {
                 let raw_used = raw.slice_axis(0, 0, used as i64)?;
                 self.cuda_compress_index_blocks(&raw_used, i, base - tail)?
             } else if use_metal_qsa && dtype == DType::BFloat16 {
-                let media = self.scope.is_empty() && self.has_media_rope();
+                let media = !self.in_mtp() && self.has_media_rope();
                 if !media
                     && self.yarn.is_none()
                     && let Ok(base_pos) = i32::try_from(base - tail)
@@ -583,7 +626,7 @@ impl Decoder {
             && use_metal_qsa
             && self.paged.is_some()
             && dtype == DType::BFloat16
-            && c.num_attention_heads == 24
+            && matches!(c.num_attention_heads, 16 | 24)
             && c.num_key_value_heads == 2
             && c.head_dim == 256
             && c.indexer_compress_ratio == 4
@@ -678,11 +721,8 @@ impl Decoder {
                         self.qsa_query(i, &projections.iq, base, t)?
                             .transpose(Some(&[0, 2, 1, 3]))?
                     };
-                    let row_to_lane = MxArray::zeros(&[t as i64], Some(DType::Int32))?;
-                    let nb_vals: Vec<i32> =
-                        (0..t).map(|r| ((base + r + 1) / ratio) as i32).collect();
-                    let max_nb = nb_vals.last().copied().unwrap_or(0).max(0) as usize;
-                    let nb_per_row = MxArray::from_int32(&nb_vals, &[t as i64])?;
+                    let (max_nb, row_to_lane, nb_per_row, qe) =
+                        self.sparse_qsa_window_meta(base, t, ratio)?;
                     let topk = c.indexer_budget / ratio;
                     let plane = self
                         .paged
@@ -703,8 +743,6 @@ impl Decoder {
                     } else {
                         self.qsa_select(i, cache, &projections.iq, base, t)?.0
                     };
-                    let qe_vals: Vec<i32> = (0..t).map(|r| (base + r + 1) as i32).collect();
-                    let qe = MxArray::from_int32(&qe_vals, &[t as i64])?;
                     (Some(sel), Some(qe))
                 } else {
                     (None, None)
@@ -913,7 +951,7 @@ impl Decoder {
             && crate::engine::persistence::compiled_forward_backend_available()
             && iq.dtype()? == DType::BFloat16
         {
-            let media = self.scope.is_empty() && self.has_media_rope();
+            let media = !self.in_mtp() && self.has_media_rope();
             let (pos_3d, _, _) = self.rotary_window_parameters(offsets.iter().copied());
             if let Some(q_prep) =
                 self.metal_block_indexer_q_prep_explicit(i, iq, &pos_3d, media, None, None)?
