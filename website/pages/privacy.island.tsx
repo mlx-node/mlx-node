@@ -187,7 +187,10 @@ export default function PrivacyPage() {
                   permission mode that you pick, and a command that you allow can send data, mail text included, to
                   other places.
                 </li>
-                <li>Portato does not sell, give or transfer Gmail data to anyone.</li>
+                <li>
+                  Apart from what you allow in the two cases above, Portato does not sell, give or transfer Gmail data
+                  to anyone.
+                </li>
               </ul>
 
               <h3 className={s.subheading}>What Portato does not do with it</h3>
