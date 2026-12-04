@@ -183,7 +183,7 @@ describe('mapRequest', () => {
     expect(config.topP).toBe(0.9);
   });
 
-  it('maps reasoning.effort to reasoningEffort in config (including minimal) and rejects invalid values', () => {
+  it('maps reasoning.effort to reasoningEffort in config (including minimal and off->none) and rejects invalid values', () => {
     for (const effort of ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']) {
       const { config } = mapRequest({
         model: 'test-model',
@@ -192,6 +192,13 @@ describe('mapRequest', () => {
       });
       expect(config.reasoningEffort).toBe(effort);
     }
+    expect(
+      mapRequest({
+        model: 'test-model',
+        input: 'Hello',
+        reasoning: { effort: 'off' },
+      }).config.reasoningEffort,
+    ).toBe('none');
     expect(() =>
       mapRequest({
         model: 'test-model',

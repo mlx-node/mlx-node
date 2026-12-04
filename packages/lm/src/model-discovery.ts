@@ -475,7 +475,10 @@ export async function discoverLocalChatModels(
     format: ModelFormat,
     splitFileId: string | undefined,
     naming: (config: unknown, id: string) => ModelVariantName,
-    ggufMetadata?: Pick<GgufDiscoveryMetadata, 'chatTemplate' | 'hasEmbeddedGpt2Tokenizer' | 'embeddingLength'>,
+    ggufMetadata?: Pick<
+      GgufDiscoveryMetadata,
+      'chatTemplate' | 'hasEmbeddedGpt2Tokenizer' | 'embeddingLength' | 'contextLength'
+    >,
     ggufProjectorDirs?: readonly string[],
   ): Promise<void> => {
     const decision = familyDataFor(modelType)?.kind === 'decision' && opts?.includeDecisions === true;
@@ -498,7 +501,8 @@ export async function discoverLocalChatModels(
       return;
     }
 
-    // Qwen3.5/3.6 and Qwen3.8 share `qwen3_5` (and potentially `qwen3_5_moe`).
+    // Qwen3.5/3.6 and Qwen3.8 share `qwen3_5` (and potentially `qwen3_5_moe`);
+    // Qwen3.8-Flash-Next and Qwen4-35B-A3B share `qwen4_exp`.
     // Mirror native GGUF preparation (`gguf_plan.rs` + `write_embedded_gpt2_tokenizer`):
     // native only materializes the GGUF's embedded `tokenizer.chat_template` when
     // `tokenizer.json` is absent and embedded GPT-2 tokenizer metadata is present
@@ -506,7 +510,7 @@ export async function discoverLocalChatModels(
     // reconstruction cannot run, native never extracts the GGUF template and only
     // reads directory sidecars.
     let traits = baseTraits;
-    if (!decision && (modelType === 'qwen3_5' || modelType === 'qwen3_5_moe')) {
+    if (!decision && (modelType === 'qwen3_5' || modelType === 'qwen3_5_moe' || modelType === 'qwen4_exp')) {
       const ggufMaterializesTemplate =
         format === 'gguf' &&
         ggufMetadata?.hasEmbeddedGpt2Tokenizer === true &&
@@ -521,7 +525,14 @@ export async function discoverLocalChatModels(
       }
     }
 
-    const metadata = await readDiscoveryMetadata(metadataRoot, modelType, traits.fallbackContextWindow);
+    const ggufContextLength = positiveInteger(ggufMetadata?.contextLength);
+    const fallbackContextWindow =
+      ggufContextLength === undefined
+        ? traits.fallbackContextWindow
+        : modelType === 'deepseek_v41'
+          ? Math.min(ggufContextLength, traits.fallbackContextWindow)
+          : ggufContextLength;
+    const metadata = await readDiscoveryMetadata(metadataRoot, modelType, fallbackContextWindow);
     if (metadata.draftOnly) {
       if (debug) console.warn(`[mlx] skip ${path}: companion draft checkpoint is not a chat model`);
       return;

@@ -1805,4 +1805,81 @@ describe('discoverLocalChatModels — per-checkpoint Qwen3.5/3.6 vs Qwen3.8 reas
     expect(byName.get('Qwen3.8-TokNoTpl-UD-Q4_K_XL')?.traits.reasoningEfforts).toEqual(BINARY);
     expect(byName.get('Qwen3.8-BadLen-UD-Q4_K_XL')?.traits.reasoningEfforts).toEqual(BINARY);
   });
+
+  it('resolves Qwen4-35B-A3B 4-level efforts and 1M GGUF context_length vs Flash-Next 5-level efforts under qwen4_exp', async () => {
+    const QWEN4_TEMPLATE = "{%- if reasoning_effort not in ('xhigh', 'high', 'low', 'off') -%}{%- endif -%}";
+    const FLASH_NEXT_TEMPLATE = "{%- set resolved_reasoning_effort = reasoning_effort|default('xhigh') -%}";
+    const QWEN4_FOUR_LEVEL = [
+      { value: 'none', label: 'Off' },
+      { value: 'low', label: 'Low' },
+      { value: 'high', label: 'High', default: true },
+      { value: 'xhigh', label: 'X-High' },
+    ];
+    const FLASH_FIVE_LEVEL = [
+      { value: 'none', label: 'Off' },
+      { value: 'low', label: 'Low' },
+      { value: 'medium', label: 'Medium' },
+      { value: 'high', label: 'High' },
+      { value: 'xhigh', label: 'X-High', default: true },
+    ];
+
+    const gpt2GgufWithContext = (architecture: string, chatTemplate: string, contextLength?: number): Buffer => {
+      const base = gpt2Gguf(architecture, { chatTemplate });
+      if (contextLength === undefined) return base;
+      const key = Buffer.from(`${architecture}.context_length`, 'utf8');
+      const keyLen = Buffer.alloc(8);
+      keyLen.writeBigUInt64LE(BigInt(key.length));
+      const kvType = Buffer.alloc(4);
+      kvType.writeUInt32LE(4);
+      const kvVal = Buffer.alloc(4);
+      kvVal.writeUInt32LE(contextLength);
+      const patched = Buffer.from(base);
+      patched.writeBigUInt64LE(patched.readBigUInt64LE(16) + 1n, 16);
+      return Buffer.concat([patched, keyLen, key, kvType, kvVal]);
+    };
+
+    const dir = modelsDir('qwen4-vs-flash-next', {
+      'qwen4-35b-a3b-gguf/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf': gpt2GgufWithContext(
+        'qwen4exp',
+        QWEN4_TEMPLATE,
+        1_048_576,
+      ),
+      'qwen4-35b-a3b-gguf/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf': 'engram',
+      'qwen3.8-flash-next-gguf/UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf': gpt2GgufWithContext(
+        'qwen4exp',
+        FLASH_NEXT_TEMPLATE,
+        262_144,
+      ),
+      'qwen3.8-flash-next-gguf/UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00002-of-00004.gguf': 'experts',
+      'qwen3.8-flash-next-gguf/UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00003-of-00004.gguf': 'experts',
+      'qwen3.8-flash-next-gguf/UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00004-of-00004.gguf': 'engram',
+      'qwen4-35b-a3b-hf/config.json': JSON.stringify({
+        architectures: ['Qwen4MoeForConditionalGeneration'],
+        model_type: 'qwen4_moe',
+        text_config: { model_type: 'qwen4_moe_text', max_position_embeddings: 1_048_576 },
+        vision_config: { depth: 27 },
+      }),
+      'qwen4-35b-a3b-hf/chat_template.jinja': QWEN4_TEMPLATE,
+    });
+
+    const found = await discoverLocalChatModels(dir);
+    const byName = new Map(found.map((model) => [model.name, model]));
+
+    expect(byName.get('Qwen4-35B-A3B-UD-Q4_K_XL')).toMatchObject({
+      modelType: 'qwen4_exp',
+      contextWindow: 1_048_576,
+      traits: expect.objectContaining({ reasoningEfforts: QWEN4_FOUR_LEVEL }),
+    });
+    expect(byName.get('Qwen3.8-Flash-Next-UD-Q4_K_XL')).toMatchObject({
+      modelType: 'qwen4_exp',
+      contextWindow: 262_144,
+      traits: expect.objectContaining({ reasoningEfforts: FLASH_FIVE_LEVEL }),
+    });
+    expect(byName.get('qwen4-35b-a3b-hf')).toMatchObject({
+      modelType: 'qwen4_exp',
+      contextWindow: 1_048_576,
+      supportsImages: true,
+      traits: expect.objectContaining({ reasoningEfforts: QWEN4_FOUR_LEVEL }),
+    });
+  });
 });

@@ -435,7 +435,9 @@ export class ModelRegistry {
       const modelFamily = opts?.identity?.modelType ?? modelTypeFromInstance(model);
       const chatFamily = modelFamily !== undefined ? chatFamilyIdFor(modelFamily) : undefined;
       const chatTemplate =
-        chatFamily === 'qwen3_5' || chatFamily === 'qwen3_5_moe' ? readChatTemplateForModel(model) : undefined;
+        chatFamily === 'qwen3_5' || chatFamily === 'qwen3_5_moe' || chatFamily === 'qwen4_exp'
+          ? readChatTemplateForModel(model)
+          : undefined;
       const reasoningEfforts =
         modelFamily !== undefined ? reasoningEffortsFor(modelFamily, { chatTemplate }) : undefined;
       binding = {

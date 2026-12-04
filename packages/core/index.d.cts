@@ -2926,10 +2926,10 @@ export declare class Qwen4ExpModel {
    */
   hasMtpWeights(): boolean;
   /**
-   * Auto-enable speculation when a DFlash2 draft model is attached; actual
-   * drafting stays gated on direct bank residency inside `draft_turn`.
-   * SSD-backed inline MTP without DFlash2 stays opt-in because head
-   * availability alone does not guarantee a latency benefit.
+   * Auto-enable speculation only when a DFlash2 draft model is attached.
+   * Native / inline MTP (`blk.40`) remains opt-in via `enableMtp: true` so
+   * non-DFlash2 loads stay at peak AR throughput and preserve full
+   * multimodal (`MediaCapabilities::IMAGES`) capability.
    */
   mtpAutoEnabled(): boolean;
   hasBlockPagedCache(): boolean;

@@ -211,6 +211,71 @@ const INKLING_ORIGINAL_REPO_FILES: RepoFiles = [
   ['tokenizer_config.json', 13235],
 ];
 
+/** `unsloth/Qwen4-35B-A3B-GGUF` files on Hugging Face (2026-12-04, main 3ef64303abd0). */
+const QWEN4_35B_REPO_FILES: RepoFiles = [
+  ['.gitattributes', 9239],
+  ['BF16/Qwen4-35B-A3B-BF16-00001-of-00003.gguf', 36113704416],
+  ['BF16/Qwen4-35B-A3B-BF16-00002-of-00003.gguf', 35736365888],
+  ['BF16/Qwen4-35B-A3B-BF16-00003-of-00003.gguf', 40960917696],
+  ['LICENSE', 11544],
+  ['MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf', 2006805984],
+  ['Q8_0/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf', 38232743776],
+  ['Q8_0/Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf', 21760487616],
+  ['README.md', 16237],
+  ['UD-IQ1_M/Qwen4-35B-A3B-UD-IQ1_M-00001-of-00002.gguf', 10825818208],
+  ['UD-IQ1_M/Qwen4-35B-A3B-UD-IQ1_M-00002-of-00002.gguf', 11520258240],
+  ['UD-IQ1_S/Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf', 9752076384],
+  ['UD-IQ1_S/Qwen4-35B-A3B-UD-IQ1_S-00002-of-00002.gguf', 11520258240],
+  ['UD-IQ2_M/Qwen4-35B-A3B-UD-IQ2_M-00001-of-00002.gguf', 15092736096],
+  ['UD-IQ2_M/Qwen4-35B-A3B-UD-IQ2_M-00002-of-00002.gguf', 11520258240],
+  ['UD-IQ2_S/Qwen4-35B-A3B-UD-IQ2_S-00001-of-00002.gguf', 14020075616],
+  ['UD-IQ2_S/Qwen4-35B-A3B-UD-IQ2_S-00002-of-00002.gguf', 11520258240],
+  ['UD-IQ2_XS/Qwen4-35B-A3B-UD-IQ2_XS-00001-of-00002.gguf', 12954108000],
+  ['UD-IQ2_XS/Qwen4-35B-A3B-UD-IQ2_XS-00002-of-00002.gguf', 11520258240],
+  ['UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf', 11876524128],
+  ['UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-00002-of-00002.gguf', 11520258240],
+  ['UD-IQ3_S/Qwen4-35B-A3B-UD-IQ3_S-00001-of-00002.gguf', 18288935008],
+  ['UD-IQ3_S/Qwen4-35B-A3B-UD-IQ3_S-00002-of-00002.gguf', 11520258240],
+  ['UD-IQ3_XXS/Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf', 17214963808],
+  ['UD-IQ3_XXS/Qwen4-35B-A3B-UD-IQ3_XXS-00002-of-00002.gguf', 11520258240],
+  ['UD-IQ4_NL/Qwen4-35B-A3B-UD-IQ4_NL-00001-of-00002.gguf', 21581766752],
+  ['UD-IQ4_NL/Qwen4-35B-A3B-UD-IQ4_NL-00002-of-00002.gguf', 11520258240],
+  ['UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf', 20516282464],
+  ['UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf', 11520258240],
+  ['UD-Q2_K_XL/Qwen4-35B-A3B-UD-Q2_K_XL-00001-of-00002.gguf', 16161538144],
+  ['UD-Q2_K_XL/Qwen4-35B-A3B-UD-Q2_K_XL-00002-of-00002.gguf', 11520258240],
+  ['UD-Q3_K_XL/Qwen4-35B-A3B-UD-Q3_K_XL-00001-of-00002.gguf', 19360743520],
+  ['UD-Q3_K_XL/Qwen4-35B-A3B-UD-Q3_K_XL-00002-of-00002.gguf', 11520258240],
+  ['UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf', 23664328800],
+  ['UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf', 11520258240],
+  ['UD-Q4_K_S/Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf', 22655508576],
+  ['UD-Q4_K_S/Qwen4-35B-A3B-UD-Q4_K_S-00002-of-00002.gguf', 11520258240],
+  ['UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf', 24719106144],
+  ['UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf', 11520258240],
+  ['UD-Q5_K_M/Qwen4-35B-A3B-UD-Q5_K_M-00001-of-00002.gguf', 27017822816],
+  ['UD-Q5_K_M/Qwen4-35B-A3B-UD-Q5_K_M-00002-of-00002.gguf', 15360344256],
+  ['UD-Q5_K_S/Qwen4-35B-A3B-UD-Q5_K_S-00001-of-00002.gguf', 25898205792],
+  ['UD-Q5_K_S/Qwen4-35B-A3B-UD-Q5_K_S-00002-of-00002.gguf', 15360344256],
+  ['UD-Q5_K_XL/Qwen4-35B-A3B-UD-Q5_K_XL-00001-of-00002.gguf', 27838636640],
+  ['UD-Q5_K_XL/Qwen4-35B-A3B-UD-Q5_K_XL-00002-of-00002.gguf', 15360344256],
+  ['UD-Q6_K/Qwen4-35B-A3B-UD-Q6_K-00001-of-00002.gguf', 29186981984],
+  ['UD-Q6_K/Qwen4-35B-A3B-UD-Q6_K-00002-of-00002.gguf', 21760487616],
+  ['UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf', 30450999392],
+  ['UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf', 21760487616],
+  ['UD-Q8_K_XL/Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf', 40530169952],
+  ['UD-Q8_K_XL/Qwen4-35B-A3B-UD-Q8_K_XL-00002-of-00002.gguf', 21760487616],
+  ['engram/Qwen4-35B-A3B-engram-BF16.gguf_file', 40960917696],
+  ['engram/Qwen4-35B-A3B-engram-IQ4_NL.gguf_file', 11520258240],
+  ['engram/Qwen4-35B-A3B-engram-Q5_1.gguf_file', 15360344256],
+  ['engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file', 21760487616],
+  ['engram/README.md', 5020],
+  ['engram/set_split.py', 350],
+  ['imatrix_unsloth.gguf_file', 389173984],
+  ['mmproj-BF16.gguf', 902822144],
+  ['mmproj-F16.gguf', 899283200],
+  ['mmproj-F32.gguf', 1786304768],
+];
+
 /** `unsloth/Qwen3.8-Flash-Next-GGUF` files on Hugging Face (2026-11-23, main f5d175de2cf7). */
 const FLASH_NEXT_REPO_FILES: RepoFiles = [
   ['.gitattributes', 9116],
@@ -355,6 +420,7 @@ const REPO_FILES: ReadonlyMap<string, RepoFiles> = new Map([
   ['unsloth/Inkling-2-Mini-GGUF', INKLING_REPO_FILES],
   ['thinkingmachines/Inkling-2-Mini', INKLING_ORIGINAL_REPO_FILES],
   ['unsloth/Qwen3.8-27B-GGUF', QWEN_REPO_FILES],
+  ['unsloth/Qwen4-35B-A3B-GGUF', QWEN4_35B_REPO_FILES],
   ['unsloth/Qwen3.8-Flash-Next-GGUF', FLASH_NEXT_REPO_FILES],
   ['AngelSlim/Hy4-flash-GGUF', HY4_REPO_FILES],
   ['ggml-org/Clef-Flash-GGUF', CLEF_FLASH_REPO_FILES],
@@ -375,6 +441,7 @@ describe('install folders', () => {
       ['Inkling-2-Mini', 'Original', 'inkling-2-mini'],
       ['Qwen3.8-27B', 'UD-Q4_K_XL', 'qwen3.8-27b-gguf'],
       ['Qwen3.8-27B', 'UD-Q4_K_M', 'qwen3.8-27b-gguf-ud-q4_k_m'],
+      ['Qwen4-35B-A3B', 'UD-Q4_K_XL', 'qwen4-35b-a3b-gguf'],
       ['Qwen3.8-Flash-Next', 'UD-Q4_K_XL', 'qwen3.8-flash-next-gguf'],
       ['Hy4-flash', 'Q4_K_M', 'hy4-flash-gguf'],
       ['Hy4-flash', 'SPARK-4Bit', 'hy4-flash-gguf-spark-4bit'],
@@ -389,6 +456,7 @@ describe('install folders', () => {
       ['CLEF (27B)', 'Q4_K_M', 'clef-gguf-q4_k_m'],
       ['Inkling-2-Mini', 'Inkling-2-Mini DFlash2', 'inkling-2-mini-dflash2'],
       ['Qwen3.8-27B', 'DFlash2', 'qwen3.8-27b-dflash2'],
+      ['Qwen4-35B-A3B', 'Qwen4-35B-A3B DFlash2', 'qwen4-35b-a3b-dflash2'],
       ['Hy4-flash', 'Hy4-flash DFly2-B6', 'hy4-flash-dfly2-b6'],
     ]);
     const names = folders.map((row) => row[2]);
@@ -463,7 +531,7 @@ describe('install folders', () => {
 });
 
 describe('builds', () => {
-  it('pins the four chat models and their builds to their verified repos + sidecar sources', () => {
+  it('pins the five chat models and their builds to their verified repos + sidecar sources', () => {
     // Load-bearing strings: a typo here is a 404 at best and the wrong weights
     // at worst. Verified on Hugging Face.
     expect(
@@ -487,6 +555,7 @@ describe('builds', () => {
           ['UD-Q4_K_M', 'unsloth/Qwen3.8-27B-GGUF', 'Qwen/Qwen3.8-27B', 17.5, 'Unsloth GGUF'],
         ],
       ],
+      ['Qwen4-35B-A3B', [['UD-Q4_K_XL', 'unsloth/Qwen4-35B-A3B-GGUF', 'Qwen/Qwen4-35B-A3B', 37.1, 'Unsloth GGUF']]],
       [
         'Qwen3.8-Flash-Next',
         [['UD-Q4_K_XL', 'unsloth/Qwen3.8-Flash-Next-GGUF', 'Qwen/Qwen3.8-Flash-Next', 112.2, 'Unsloth GGUF']],
@@ -528,6 +597,7 @@ describe('builds', () => {
       [buildOf('Inkling-2-Mini', 'UD-Q4_K_M'), 'Inkling-2-Mini-UD-Q4_K_M.gguf', undefined],
       [buildOf('Qwen3.8-27B', 'UD-Q4_K_XL'), 'Qwen3.8-27B-UD-Q4_K_XL.gguf', undefined],
       [buildOf('Qwen3.8-27B', 'UD-Q4_K_M'), 'Qwen3.8-27B-UD-Q4_K_M.gguf', undefined],
+      [buildOf('Qwen4-35B-A3B', 'UD-Q4_K_XL'), 'Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf', 'UD-Q4_K_XL'],
       [buildOf('Qwen3.8-Flash-Next', 'UD-Q4_K_XL'), 'Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf', 'UD-Q4_K_XL'],
       [buildOf('Hy4-flash', 'Q4_K_M'), 'Hy4-flash-Q4_K_M-00001-of-00002.gguf', undefined],
       [buildOf('CLEF Flash (9B)', 'Q8_0'), 'Clef-Flash-Q8_0.gguf', undefined],
@@ -577,6 +647,16 @@ describe('the files each build installs', () => {
           'tokenizer_config.json',
         ],
         20_188_200_399,
+      ],
+      [
+        'Qwen4-35B-A3B',
+        'UD-Q4_K_XL',
+        [
+          'UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf',
+          'UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf',
+          'mmproj-BF16.gguf',
+        ],
+        37_142_186_528,
       ],
       [
         'Qwen3.8-Flash-Next',
@@ -705,6 +785,7 @@ describe('the files each build installs', () => {
       'Inkling-2-Mini UD-Q4_K_M',
       'Qwen3.8-27B UD-Q4_K_XL',
       'Qwen3.8-27B UD-Q4_K_M',
+      'Qwen4-35B-A3B UD-Q4_K_XL',
       'Qwen3.8-Flash-Next UD-Q4_K_XL',
       'Hy4-flash Q4_K_M',
       'Hy4-flash SPARK-4Bit',
@@ -730,6 +811,8 @@ describe('download targets', () => {
       ['build', 'qwen3.8-27b-gguf', 'unsloth/Qwen3.8-27B-GGUF'],
       ['build', 'qwen3.8-27b-gguf-ud-q4_k_m', 'unsloth/Qwen3.8-27B-GGUF'],
       ['draft', 'qwen3.8-27b-dflash2', 'z-lab/Qwen3.8-27B-DFlash2'],
+      ['build', 'qwen4-35b-a3b-gguf', 'unsloth/Qwen4-35B-A3B-GGUF'],
+      ['draft', 'qwen4-35b-a3b-dflash2', 'RadixArk/Qwen4-35B-A3B-Dflash2'],
       ['build', 'qwen3.8-flash-next-gguf', 'unsloth/Qwen3.8-Flash-Next-GGUF'],
       ['build', 'hy4-flash-gguf', 'AngelSlim/Hy4-flash-GGUF'],
       ['draft', 'hy4-flash-dfly2-b6', 'AngelSlim/Hy4-flash-DFly2-B6'],
@@ -783,24 +866,38 @@ describe('catalogUpdateRepos — update discovery covers the sidecar sources', (
     expect(catalogTargetForSlug('hy4-flash-gguf-spark-4bit', 'darwin')).toBeUndefined();
     expect(catalogTargetForSlug('hy4-flash-gguf-spark-4bit-fast', 'darwin')).toBeUndefined();
     expect(catalogTargetForSlug('hy4-flash-dfly2-b6', 'darwin')?.repo).toBe('AngelSlim/Hy4-flash-DFly2-B6');
+    expect(catalogTargetForSlug('qwen4-35b-a3b-gguf', 'darwin')?.repo).toBe('unsloth/Qwen4-35B-A3B-GGUF');
+    expect(catalogTargetForSlug('qwen4-35b-a3b-dflash2', 'darwin')?.repo).toBe('RadixArk/Qwen4-35B-A3B-Dflash2');
     expect(catalogUpdateRepos('darwin')).toContain('AngelSlim/Hy4-flash-DFly2-B6');
+    expect(catalogUpdateRepos('darwin')).toContain('unsloth/Qwen4-35B-A3B-GGUF');
+    expect(catalogUpdateRepos('darwin')).toContain('Qwen/Qwen4-35B-A3B');
+    expect(catalogUpdateRepos('darwin')).toContain('RadixArk/Qwen4-35B-A3B-Dflash2');
     for (const platform of ['win32', 'linux'] as const) {
       const slugs = catalogTargets(platform).map((t) => t.slug);
+      expect(slugs, platform).not.toContain('qwen4-35b-a3b-gguf');
+      expect(slugs, platform).not.toContain('qwen4-35b-a3b-dflash2');
       expect(slugs, platform).not.toContain('hy4-flash-gguf');
       expect(slugs, platform).not.toContain('hy4-flash-dfly2-b6');
       expect(slugs, platform).toContain('hy4-flash-gguf-spark-4bit');
       expect(slugs, platform).toContain('hy4-flash-gguf-spark-4bit-fast');
+      expect(catalogTargetForSlug('qwen4-35b-a3b-gguf', platform)).toBeUndefined();
+      expect(catalogTargetForSlug('qwen4-35b-a3b-dflash2', platform)).toBeUndefined();
       expect(catalogTargetForSlug('hy4-flash-gguf', platform)).toBeUndefined();
       expect(catalogTargetForSlug('hy4-flash-dfly2-b6', platform)).toBeUndefined();
       expect(catalogTargetForSlug('hy4-flash-gguf-spark-4bit', platform)?.repo).toBe('AngelSlim/Hy4-flash-GGUF');
       expect(catalogTargetForSlug('hy4-flash-gguf-spark-4bit-fast', platform)?.repo).toBe('AngelSlim/Hy4-flash-GGUF');
       const updates = catalogUpdateRepos(platform);
+      expect(updates).not.toContain('unsloth/Qwen4-35B-A3B-GGUF');
+      expect(updates).not.toContain('Qwen/Qwen4-35B-A3B');
+      expect(updates).not.toContain('RadixArk/Qwen4-35B-A3B-Dflash2');
       expect(updates).toContain('AngelSlim/Hy4-flash-GGUF');
       expect(updates).not.toContain('AngelSlim/Hy4-flash-DFly2-B6');
       expect(updates).toContain('tencent/Hy4-flash');
       expect(updates).toContain('unsloth/Qwen3.8-27B-GGUF');
       expect(updates).toContain('unsloth/Qwen3.8-Flash-Next-GGUF');
     }
+    expect(catalogTargetForSlug('qwen4-35b-a3b-gguf', 'freebsd')).toBeUndefined();
+    expect(catalogTargetForSlug('qwen4-35b-a3b-dflash2', 'freebsd')).toBeUndefined();
     expect(catalogTargetForSlug('hy4-flash-gguf', 'freebsd')).toBeUndefined();
     expect(catalogTargetForSlug('hy4-flash-gguf-spark-4bit', 'freebsd')).toBeUndefined();
   });
@@ -813,15 +910,20 @@ describe('MODEL_CATALOG', () => {
     expect(defaults[0]!.label).toBe('Inkling-2-Mini');
   });
 
-  it('only Qwen3.8-Flash-Next and Hy4-flash carry a memory floor, 96 GiB each', () => {
+  it('pins the memory floor of Qwen4-35B-A3B (32 GiB) and Qwen3.8-Flash-Next / Hy4-flash (96 GiB)', () => {
+    const expectedFloors: Readonly<Record<string, number>> = {
+      'Qwen4-35B-A3B': 32,
+      'Qwen3.8-Flash-Next': 96,
+      'Hy4-flash': 96,
+    };
     for (const entry of MODEL_CATALOG) {
-      expect(entry.minMemoryGb, entry.label).toBe(FLOORED.includes(entry.label) ? 96 : undefined);
+      expect(entry.minMemoryGb, entry.label).toBe(expectedFloors[entry.label]);
     }
     // Hy4-flash's load admission accepts 39 GiB; the catalog floor must never sit below it.
     expect(MODEL_CATALOG.find((entry) => entry.label === 'Hy4-flash')!.minMemoryGb).toBeGreaterThanOrEqual(39);
   });
 
-  it('Qwen3.8-27B, Inkling-2-Mini, and Hy4-flash carry auto-installed speculative companions', () => {
+  it('Qwen3.8-27B, Inkling-2-Mini, Qwen4-35B-A3B, and Hy4-flash carry auto-installed speculative companions', () => {
     const qwen = MODEL_CATALOG.find((entry) => entry.label === 'Qwen3.8-27B');
     expect(qwen?.draft).toEqual({
       label: 'DFlash2',
@@ -836,6 +938,13 @@ describe('MODEL_CATALOG', () => {
       sizeGb: 1.0,
       autoInstall: true,
     });
+    const qwen4 = MODEL_CATALOG.find((entry) => entry.label === 'Qwen4-35B-A3B');
+    expect(qwen4?.draft).toEqual({
+      label: 'Qwen4-35B-A3B DFlash2',
+      hfRepo: 'RadixArk/Qwen4-35B-A3B-Dflash2',
+      sizeGb: 0.79,
+      autoInstall: true,
+    });
     const hy4 = MODEL_CATALOG.find((entry) => entry.label === 'Hy4-flash');
     expect(hy4?.draft).toEqual({
       label: 'Hy4-flash DFly2-B6',
@@ -845,7 +954,14 @@ describe('MODEL_CATALOG', () => {
       platforms: ['darwin'],
     });
     for (const entry of MODEL_CATALOG) {
-      if (entry.label === 'Qwen3.8-27B' || entry.label === 'Inkling-2-Mini' || entry.label === 'Hy4-flash') continue;
+      if (
+        entry.label === 'Qwen3.8-27B' ||
+        entry.label === 'Inkling-2-Mini' ||
+        entry.label === 'Qwen4-35B-A3B' ||
+        entry.label === 'Hy4-flash'
+      ) {
+        continue;
+      }
       expect(entry.draft, entry.label).toBeUndefined();
     }
   });
@@ -856,6 +972,7 @@ describe('MODEL_CATALOG', () => {
     ).toEqual([
       ['Inkling-2-Mini', 'inkling2'],
       ['Qwen3.8-27B', 'qwen3_5'],
+      ['Qwen4-35B-A3B', 'qwen4_exp'],
       ['Qwen3.8-Flash-Next', 'qwen4_exp'],
       ['Hy4-flash', 'hy_v4_flash'],
       ['CLEF Flash (9B)', 'clef'],
@@ -888,8 +1005,20 @@ describe('MODEL_CATALOG', () => {
 });
 
 describe('visibleCatalog', () => {
-  it('offers Qwen3.8-Flash-Next and Hy4-flash from 96 GiB on darwin, at exactly 96 GiB too', () => {
+  it('offers Qwen4-35B-A3B only on darwin (>=32 GiB), and Qwen3.8-Flash-Next / Hy4-flash from 96 GiB on darwin', () => {
+    const qwen4 = MODEL_CATALOG.find((entry) => entry.label === 'Qwen4-35B-A3B')!;
+    expect(qwen4.platforms).toEqual(['darwin']);
+    expect(catalogSupportedOnPlatform(qwen4, 'darwin')).toBe(true);
+    expect(catalogSupportedOnPlatform(qwen4, 'linux')).toBe(false);
+    expect(catalogSupportedOnPlatform(qwen4, 'win32')).toBe(false);
+
     const labelsOf = (entries: readonly { label: string }[]) => entries.map((e) => e.label);
+    expect(labelsOf(visibleCatalog(24 * GIB, 'darwin'))).not.toContain('Qwen4-35B-A3B');
+    expect(labelsOf(visibleCatalog(32 * GIB - 1, 'darwin'))).not.toContain('Qwen4-35B-A3B');
+    expect(labelsOf(visibleCatalog(32 * GIB, 'darwin'))).toContain('Qwen4-35B-A3B');
+    expect(labelsOf(visibleCatalog(SMALL_MAC, 'darwin'))).toContain('Qwen4-35B-A3B');
+    expect(labelsOf(visibleCatalog(BIG_MAC, 'linux', LINUX_SPARK_GPU))).not.toContain('Qwen4-35B-A3B');
+    expect(labelsOf(visibleCatalog(BIG_MAC, 'win32', WIN_SPARK_GPU))).not.toContain('Qwen4-35B-A3B');
     for (const label of FLOORED) {
       expect(labelsOf(visibleCatalog(SMALL_MAC, 'darwin')), label).not.toContain(label);
       expect(labelsOf(visibleCatalog(64 * GIB, 'darwin')), label).not.toContain(label);

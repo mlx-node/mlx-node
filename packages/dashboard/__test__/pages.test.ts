@@ -1231,6 +1231,12 @@ describe('Models page — the Install affordance', () => {
     }
   });
 
+  it.each([32, 36, 64, 128])('hostNote gives Qwen4-35B-A3B no memory note on a %i GiB Mac', (gib) => {
+    const host = { totalMemBytes: gib * 1024 ** 3, diskFreeBytes: null };
+    const entry = MODEL_CATALOG.find((item) => item.label === 'Qwen4-35B-A3B')!;
+    expect(hostNote({ sizeGb: entry.builds[0].sizeGb, present: false }, entry.minMemoryGb, host)).toBeNull();
+  });
+
   function draftItem(present = false): NonNullable<CatalogItem['draft']> {
     return {
       label: 'DFlash2',
@@ -4495,6 +4501,120 @@ describe('Models page — the Install affordance', () => {
       await act(async () => buttonNamed(mounted!.container, 'Install').click());
       await settle();
       expect(posts(failCalls, '/downloads')).toEqual([{ slug: SLUG }]);
+    });
+
+    it('renders the darwin-only Qwen4-35B-A3B download card with its autoInstall DFlash2 add-on and omits it on linux', async () => {
+      const qwen4Entry = MODEL_CATALOG.find((item) => item.label === 'Qwen4-35B-A3B')!;
+      const qwen4Build = qwen4Entry.builds[0];
+      const qwen4Draft = qwen4Entry.draft!;
+      const qwen4Item: CatalogItem = {
+        label: qwen4Entry.label,
+        description: qwen4Entry.description,
+        category: 'chat',
+        minMemoryGb: qwen4Entry.minMemoryGb,
+        platforms: qwen4Entry.platforms,
+        builds: [
+          {
+            id: qwen4Build.id,
+            hfRepo: qwen4Build.hfRepo,
+            sizeGb: qwen4Build.sizeGb,
+            source: qwen4Build.source,
+            included: qwen4Build.included,
+            assetsRepo: qwen4Build.assetsRepo,
+            slug: 'qwen4-35b-a3b-gguf',
+            installed: false,
+            present: false,
+            heldBy: null,
+            blockedByForeignDir: false,
+            blocker: null,
+            localRevision: null,
+            localAssetsRepo: null,
+            localAssetsRevision: null,
+            located: null,
+            listed: false,
+          },
+        ],
+        draft: {
+          label: qwen4Draft.label,
+          hfRepo: qwen4Draft.hfRepo,
+          sizeGb: qwen4Draft.sizeGb,
+          autoInstall: qwen4Draft.autoInstall,
+          slug: 'qwen4-35b-a3b-dflash2',
+          installed: false,
+          present: false,
+          blockedByForeignDir: false,
+          blocker: null,
+          localRevision: null,
+        },
+      };
+
+      let seq = 0;
+      const darwinCalls = serveJobs(
+        {
+          '/models': { models: [], companions: [], warnings: [], dir: '/models' },
+          '/host': { totalMemBytes: 64 * 1024 ** 3, diskFreeBytes: null, platform: 'darwin' },
+          '/catalog': { items: [qwen4Item] },
+          '/catalog/updates': { items: [] },
+          '/downloads': { jobs: [] },
+        },
+        (body) => {
+          const slug = (body as { slug: string }).slug;
+          seq += 1;
+          return {
+            ok: true,
+            status: 202,
+            body: {
+              id: `qwen4-job-${seq}`,
+              slug,
+              repo: slug === 'qwen4-35b-a3b-dflash2' ? qwen4Draft.hfRepo : qwen4Build.hfRepo,
+              kind: 'install',
+            },
+          };
+        },
+      );
+      mounted = await renderPage(createElement(MemoryRouter, null, createElement(Models)), (text) =>
+        text.includes(qwen4Entry.label),
+      );
+      await settle();
+      const card = mounted.container.querySelector('[data-model="qwen4-35b-a3b-gguf"]');
+      expect(card).not.toBeNull();
+      const companion = card!.querySelector('[role="group"][aria-label="Qwen4-35B-A3B DFlash2 add-on"]')!;
+      expect(companion).not.toBeNull();
+      expect(companion.textContent).toContain('Included');
+      expect(companion.textContent).toContain('0.79 GB');
+
+      await act(async () => buttonNamed(card!, 'Install').click());
+      await waitFor(() => openedStreams.includes('qwen4-job-1') && openedStreams.includes('qwen4-job-2'));
+      expect(posts(darwinCalls, '/downloads')).toEqual([
+        { slug: 'qwen4-35b-a3b-gguf' },
+        { slug: 'qwen4-35b-a3b-dflash2' },
+      ]);
+
+      mounted!.unmount();
+      mounted = undefined;
+      restoreApi?.();
+      restoreApi = undefined;
+
+      serveJobs(
+        {
+          '/models': { models: [], companions: [], warnings: [], dir: '/models' },
+          '/host': {
+            totalMemBytes: 128 * 1024 ** 3,
+            diskFreeBytes: null,
+            platform: 'linux',
+            gpu: { backend: 'cuda', totalMemoryBytes: 128 * 1024 ** 3 },
+          },
+          '/catalog': { items: [qwen4Item] },
+          '/catalog/updates': { items: [] },
+          '/downloads': { jobs: [] },
+        },
+        () => ({ ok: false, status: 404, code: 'E_NOT_FOUND', message: 'no' }),
+      );
+      mounted = await renderPage(createElement(MemoryRouter, null, createElement(Models)), (text) =>
+        text.includes('Recommended models'),
+      );
+      await settle();
+      expect(mounted.container.querySelector('[data-model="qwen4-35b-a3b-gguf"]')).toBeNull();
     });
   });
 });

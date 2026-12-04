@@ -1876,7 +1876,7 @@ describe('mapAnthropicRequest', () => {
   });
 
   describe('reasoning_effort minimal, thinking.type=disabled, and thinking.display', () => {
-    it('accepts extra_body.reasoning_effort minimal', () => {
+    it('accepts extra_body.reasoning_effort minimal and normalizes off to none', () => {
       const { config } = mapAnthropicRequest({
         model: 'local',
         max_tokens: 64,
@@ -1884,6 +1884,27 @@ describe('mapAnthropicRequest', () => {
         extra_body: { reasoning_effort: 'minimal' },
       });
       expect(config.reasoningEffort).toBe('minimal');
+
+      expect(
+        mapAnthropicRequest({
+          model: 'local',
+          max_tokens: 64,
+          messages: [{ role: 'user', content: 'hi' }],
+          extra_body: { reasoning_effort: 'off' },
+        }).config.reasoningEffort,
+      ).toBe('none');
+
+      expect(
+        mapAnthropicRequest(
+          {
+            model: 'local',
+            max_tokens: 64,
+            messages: [{ role: 'user', content: 'hi' }],
+            extra_body: { reasoning_effort: 'off' },
+          },
+          'qwen4_exp',
+        ).config.reasoningEffort,
+      ).toBe('none');
     });
 
     it('maps thinking.type=disabled to reasoningEffort=none, includeReasoning=false, and undefined budget', () => {

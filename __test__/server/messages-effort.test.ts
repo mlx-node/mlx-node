@@ -96,6 +96,21 @@ describe('Messages effort: the mapper', () => {
       reportPerformance: true,
       maxNewTokens: 512,
     });
+    expect(mapAnthropicRequest(withEffort('off'), 'qwen4_exp').config).toEqual({
+      reportPerformance: true,
+      reasoningEffort: 'none',
+      maxNewTokens: 512,
+    });
+    expect(mapAnthropicRequest(withEffort('off')).config).toEqual({
+      reportPerformance: true,
+      reasoningEffort: 'none',
+      maxNewTokens: 512,
+    });
+    expect(mapAnthropicRequest(withEffort('max'), 'qwen4_exp').config).toEqual({
+      reportPerformance: true,
+      reasoningEffort: 'max',
+      maxNewTokens: 512,
+    });
   });
 
   it("a request's own budget wins over a level's budget", () => {

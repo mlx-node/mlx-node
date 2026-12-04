@@ -477,7 +477,7 @@ function ggufBuildLabel(builds: readonly string[]): string | undefined {
 }
 
 /** Header reads by path, kept while the file's `dev`, `ino`, size, `mtime` and `ctime` (a mode change) stay. */
-type CachedGgufHeader = Pick<GgufDiscoveryMetadata, 'architecture' | 'isQwen3NonDense'>;
+type CachedGgufHeader = Pick<GgufDiscoveryMetadata, 'architecture' | 'isQwen3NonDense' | 'contextLength'>;
 const ggufHeaders = new Map<string, { stamp: string; header: CachedGgufHeader | null }>();
 const GGUF_HEADER_CACHE_MAX = 256;
 
@@ -508,6 +508,7 @@ function ggufHeader(dir: string, parts: readonly string[]): CachedGgufHeader | n
     header = {
       architecture: metadata.architecture,
       ...(metadata.isQwen3NonDense ? { isQwen3NonDense: true } : {}),
+      ...(metadata.contextLength !== undefined ? { contextLength: metadata.contextLength } : {}),
     };
   } catch {
     header = null;
@@ -525,9 +526,9 @@ function ggufHeader(dir: string, parts: readonly string[]): CachedGgufHeader | n
  * `config.json` or `tokenizer.json` and admits the file name (`bareGgufFamily`). A header that cannot be read admits
  * nothing.
  */
-function bareGgufFiles(modelDir: string): (GgufFile & { family: string })[] {
+function bareGgufFiles(modelDir: string): (GgufFile & { family: string; contextLength?: number })[] {
   if (existsSync(join(modelDir, 'config.json'))) return [];
-  const found: (GgufFile & { family: string })[] = [];
+  const found: (GgufFile & { family: string; contextLength?: number })[] = [];
   for (const file of ggufWeightFiles(modelDir)) {
     const dir = file.folder === undefined ? modelDir : join(modelDir, file.folder);
     if (!file.parts.every((part) => isRegularFile(join(dir, part)))) continue;
@@ -541,7 +542,13 @@ function bareGgufFiles(modelDir: string): (GgufFile & { family: string })[] {
     if (existsSync(join(realDir, 'config.json'))) continue;
     const header = ggufHeader(dir, file.parts);
     const family = header === null ? undefined : bareGgufFamily(file.name, header);
-    if (family !== undefined) found.push({ ...file, family });
+    if (family !== undefined) {
+      found.push({
+        ...file,
+        family,
+        ...(header?.contextLength !== undefined ? { contextLength: header.contextLength } : {}),
+      });
+    }
   }
   return found;
 }
@@ -969,10 +976,13 @@ function isClairicGgufDir(dir: string): boolean {
 function configlessGguf(
   dir: string,
   folderName: string,
-): { modelType: string; builds: string[]; bare: boolean } | undefined {
-  if (isClairicGgufDir(dir)) return { modelType: 'clairic', builds: ggufBuilds(dir, folderName), bare: false };
+): { modelType: string; builds: string[]; bare: boolean; contextWindow: number | null } | undefined {
+  if (isClairicGgufDir(dir))
+    return { modelType: 'clairic', builds: ggufBuilds(dir, folderName), bare: false, contextWindow: null };
   const bare = bareGgufFiles(dir);
-  return bare.length > 0 ? { modelType: bare[0]!.family, builds: buildsOf(bare, folderName), bare: true } : undefined;
+  if (bare.length === 0) return undefined;
+  const contextWindow = bare.find((file) => file.contextLength !== undefined)?.contextLength ?? null;
+  return { modelType: bare[0]!.family, builds: buildsOf(bare, folderName), bare: true, contextWindow };
 }
 
 /**
@@ -1330,7 +1340,7 @@ export function discoverLocalModels(
         path: full,
         modelType: label.modelType,
         quant: ggufBuildLabel(label.builds) ?? null,
-        contextWindow: null,
+        contextWindow: label.contextWindow,
         sizeBytes,
         fileCount,
         servedIds: [],

@@ -30,7 +30,7 @@ describe('modelBlurb', () => {
   });
 
   it('gives the catalog entries without a special case their own description', () => {
-    for (const label of ['Qwen3.8-27B', 'Qwen3.8-Flash-Next', 'Hy4-flash']) {
+    for (const label of ['Qwen3.8-27B', 'Qwen4-35B-A3B', 'Qwen3.8-Flash-Next', 'Hy4-flash']) {
       const entry = MODEL_CATALOG.find((item) => item.label === label)!;
       expect(modelBlurb(entry), label).toBe(entry.description);
     }
@@ -135,7 +135,13 @@ describe('offeredOnHost', () => {
     expect(offeredOnHost({ platforms: ['darwin'] }, host(128))).toBe(true);
   });
 
-  it('offers Qwen3.8-Flash-Next and Hy4-flash on darwin from 96 GiB, and requires >=96 GiB CUDA GPU for Hy4-flash on win32/linux', () => {
+  it('offers Qwen4-35B-A3B on darwin from 32 GiB only, Qwen3.8-Flash-Next and Hy4-flash on darwin from 96 GiB, and requires >=96 GiB CUDA GPU for Hy4-flash on win32/linux', () => {
+    const qwen4 = MODEL_CATALOG.find((item) => item.label === 'Qwen4-35B-A3B')!;
+    expect(offeredOnHost(qwen4, undefined)).toBe(false);
+    expect(offeredOnHost(qwen4, host(24, 'darwin'))).toBe(false);
+    expect(offeredOnHost(qwen4, { totalMemBytes: 32 * GIB - 1, diskFreeBytes: null, platform: 'darwin' })).toBe(false);
+    expect(offeredOnHost(qwen4, host(32, 'darwin'))).toBe(true);
+    expect(offeredOnHost(qwen4, host(64, 'darwin'))).toBe(true);
     for (const label of ['Qwen3.8-Flash-Next', 'Hy4-flash']) {
       const entry = MODEL_CATALOG.find((item) => item.label === label)!;
       expect(offeredOnHost(entry, host(64, 'darwin')), label).toBe(false);
@@ -157,6 +163,9 @@ describe('offeredOnHost', () => {
       ['win32', winSpark],
       ['linux', linuxSpark],
     ] as const) {
+      // Qwen4-35B-A3B is macOS-only: never offered on Windows/Linux (even on DGX/RTX Spark CUDA hosts).
+      expect(offeredOnHost(qwen4, host(128, platform, sparkGpu)), `${platform} spark qwen4`).toBe(false);
+      expect(offeredOnHost(qwen4, host(128, platform)), `${platform} qwen4`).toBe(false);
       // Spark host with >=96 GiB RAM and >=96 GiB CUDA pool -> offered.
       expect(offeredOnHost(hy4, host(128, platform, sparkGpu)), `${platform} spark`).toBe(true);
       expect(offeredOnHost(hy4, host(64, platform, sparkGpu)), `${platform} 64 GiB RAM`).toBe(false);
@@ -326,6 +335,22 @@ describe('catalogWithState filters platform-specific builds to match catalogTarg
           platform,
           ...(gpu === undefined ? {} : { gpu }),
         };
+        const qwen4Item = items.find((item) => item.label === 'Qwen4-35B-A3B')!;
+        expect(offeredOnHost(qwen4Item, supportedHost), `${platform} qwen4`).toBe(platform === 'darwin');
+        if (platform === 'darwin') {
+          expect(qwen4Item.draft).toMatchObject({
+            label: 'Qwen4-35B-A3B DFlash2',
+            hfRepo: 'RadixArk/Qwen4-35B-A3B-Dflash2',
+            sizeGb: 0.79,
+            autoInstall: true,
+            slug: 'qwen4-35b-a3b-dflash2',
+            present: false,
+            installed: false,
+          });
+          expect(catalogTargetForSlug('qwen4-35b-a3b-dflash2', 'darwin')?.repo).toBe('RadixArk/Qwen4-35B-A3B-Dflash2');
+        } else {
+          expect(catalogTargetForSlug('qwen4-35b-a3b-dflash2', platform)).toBeUndefined();
+        }
         expect(offeredOnHost(hy4, supportedHost), `${platform} supported`).toBe(true);
         if (platform !== 'darwin') {
           expect(
@@ -426,6 +451,61 @@ describe('catalogWithState filters platform-specific builds to match catalogTarg
       expect(darwinHeld.heldBy).toBe('SPARK-4Bit');
       expect(heldByOtherBuild(modelsDir, q4Slug, 'darwin')).toBe('SPARK-4Bit');
       expect(catalogActionState(darwinHeld, { job: undefined, updateAvailable: false })).toBe('held');
+    } finally {
+      rmSync(modelsDir, { recursive: true, force: true });
+    }
+  });
+
+  it('tracks Qwen4-35B-A3B DFlash2 companion presence on darwin without cross-pairing Flash-Next', () => {
+    const modelsDir = mkdtempSync(join(tmpdir(), 'mlx-dashboard-qwen4-draft-'));
+    try {
+      // A Flash-Next companion in modelsDir must NOT mark Qwen4-35B-A3B's draft present.
+      const flashDraftDir = join(modelsDir, 'qwen3.8-flash-next-dflash2');
+      mkdirSync(flashDraftDir, { recursive: true });
+      writeFileSync(
+        join(flashDraftDir, 'config.json'),
+        JSON.stringify({
+          architectures: ['DFlash2DraftModel'],
+          hidden_size: 2560,
+          num_target_layers: 48,
+          is_causal: false,
+        }),
+      );
+      writeFileSync(join(flashDraftDir, 'model.safetensors'), 'flash-next-draft');
+
+      const before = catalogWithState(modelsDir, 'darwin').find((item) => item.label === 'Qwen4-35B-A3B')!;
+      expect(before.draft?.slug).toBe('qwen4-35b-a3b-dflash2');
+      expect(before.draft?.present).toBe(false);
+      expect(before.draft?.installed).toBe(false);
+
+      // Installing the real RadixArk Qwen4-35B-A3B-Dflash2 companion marks Qwen4-35B-A3B's draft present + installed.
+      const qwen4DraftDir = join(modelsDir, 'qwen4-35b-a3b-dflash2');
+      mkdirSync(qwen4DraftDir, { recursive: true });
+      writeFileSync(
+        join(qwen4DraftDir, 'config.json'),
+        JSON.stringify({
+          architectures: ['DFlash2DraftModel'],
+          model_type: 'qwen3',
+          hidden_size: 2048,
+          num_target_layers: null,
+          is_causal: true,
+        }),
+      );
+      writeFileSync(join(qwen4DraftDir, 'model.safetensors'), 'qwen4-35b-draft');
+      writeFileSync(
+        join(qwen4DraftDir, DOWNLOAD_COMPLETE_MARKER),
+        JSON.stringify({
+          repo: 'RadixArk/Qwen4-35B-A3B-Dflash2',
+          revision: 'abcdef01',
+          completedAt: '2026-12-04T00:00:00.000Z',
+          files: ['config.json', 'model.safetensors'],
+        }),
+      );
+
+      const after = catalogWithState(modelsDir, 'darwin').find((item) => item.label === 'Qwen4-35B-A3B')!;
+      expect(after.draft?.present).toBe(true);
+      expect(after.draft?.installed).toBe(true);
+      expect(after.draft?.localRevision).toBe('abcdef01');
     } finally {
       rmSync(modelsDir, { recursive: true, force: true });
     }

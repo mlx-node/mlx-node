@@ -197,6 +197,7 @@ export {
   QWEN4_EXP_SAMPLING_DEFAULTS,
   QWEN_SAMPLING_DEFAULTS,
   hasQwen38ReasoningEffortTemplate,
+  hasQwen4ReasoningEffortTemplate,
   rawModelTypeToCanonical,
   reasoningEffortsFor,
   validateFamilyLoadOptions,
@@ -227,3 +228,14 @@ export * from './tools/index.js';
 // Profiling API
 export { enableProfiling, disableProfiling } from './profiling.js';
 export { isGgufCompanionName, parseGgufFileName, type GgufFileName } from './model-discovery.js';
+
+// Speculative draft companion metadata
+export {
+  HY4_FLASH_DFLY2_B6,
+  INKLING2_DFLASH2,
+  QWEN36_MOE_DFLASH2,
+  QWEN38_DFLASH2,
+  QWEN38_FLASH_NEXT_DFLASH2,
+  QWEN4_35B_DFLASH2,
+  type DraftCompanion,
+} from './draft-companion.js';

@@ -192,11 +192,18 @@ describe('runFirstRunWizard', () => {
       `&& mlx download model -m incoai/Inkling-2-Mini-DFlash2 --complete -o ${join(MODELS_DIR, 'inkling-2-mini-dflash2')}`,
     );
     expect(err.message).toContain(
+      `&& mlx download model -m RadixArk/Qwen4-35B-A3B-Dflash2 --complete -o ${join(MODELS_DIR, 'qwen4-35b-a3b-dflash2')}`,
+    );
+    expect(err.message).toContain(
       `&& mlx download model -m AngelSlim/Hy4-flash-DFly2-B6 --complete -o ${join(MODELS_DIR, 'hy4-flash-dfly2-b6')}`,
     );
     const lines = err.message.split('\n');
+    const qwen4Line = lines.find((line) => line.includes('unsloth/Qwen4-35B-A3B-GGUF'));
     const flashNextLine = lines.find((line) => line.includes('unsloth/Qwen3.8-Flash-Next-GGUF'));
     const hy4Line = lines.find((line) => line.includes('AngelSlim/Hy4-flash-GGUF'));
+    expect(qwen4Line).toBeDefined();
+    expect(qwen4Line).toContain(' && ');
+    expect(qwen4Line).toContain('RadixArk/Qwen4-35B-A3B-Dflash2');
     expect(flashNextLine).toBeDefined();
     expect(flashNextLine).not.toContain(' && ');
     expect(hy4Line).toBeDefined();
@@ -274,6 +281,8 @@ describe('runFirstRunWizard', () => {
       expect(err.message).toContain('Hy4-flash-SPARK-4Bit.gguf');
       expect(err.message).not.toContain('*Q4_K_M*');
       expect(err.message).not.toContain('AngelSlim/Hy4-flash-DFly2-B6');
+      expect(err.message).not.toContain('unsloth/Qwen4-35B-A3B-GGUF');
+      expect(err.message).not.toContain('RadixArk/Qwen4-35B-A3B-Dflash2');
       expect(err.message).toContain('unsloth/Qwen3.8-Flash-Next-GGUF');
     }
   });
@@ -323,8 +332,53 @@ describe('runFirstRunWizard', () => {
         expect(err).toBeInstanceOf(Error);
         if (!(err instanceof Error)) return;
         expect(err.message, `${platform} ${label}`).not.toContain('AngelSlim/Hy4-flash-GGUF');
+        expect(err.message, `${platform} ${label}`).not.toContain('unsloth/Qwen4-35B-A3B-GGUF');
+        expect(err.message, `${platform} ${label}`).not.toContain('RadixArk/Qwen4-35B-A3B-Dflash2');
         expect(err.message, `${platform} ${label}`).toContain('unsloth/Qwen3.8-Flash-Next-GGUF');
       }
     }
+  });
+
+  it('offers Qwen4-35B-A3B with its autoInstall DFlash2 draft on darwin (>=32 GiB) and omits it on linux/win32 Spark hosts', async () => {
+    const darwinChoices: string[] = [];
+    const downloads: string[][] = [];
+    const logs: string[] = [];
+    const select = vi
+      .fn<
+        ({ message, choices }: { message: string; choices: Array<{ name: string; value: string }> }) => Promise<string>
+      >()
+      .mockImplementationOnce(async ({ choices }) => {
+        darwinChoices.push(...choices.map((c) => c.value));
+        return 'Qwen4-35B-A3B';
+      });
+
+    const slug = await runFirstRunWizard({
+      io: { select, isTTY: true, log: (line) => logs.push(line) },
+      download: async (argv) => {
+        downloads.push(argv);
+      },
+      modelsDir: MODELS_DIR,
+      totalMemBytes: 32 * GIB,
+      platform: 'darwin',
+    });
+    expect(darwinChoices).toEqual(['Inkling-2-Mini', 'Qwen3.8-27B', 'Qwen4-35B-A3B']);
+    expect(slug).toBe('qwen4-35b-a3b-gguf');
+    expect(downloads).toEqual([
+      [
+        '-m',
+        'unsloth/Qwen4-35B-A3B-GGUF',
+        '-g',
+        '*UD-Q4_K_XL*',
+        '-g',
+        'mmproj-BF16.gguf',
+        '--assets-repo',
+        'Qwen/Qwen4-35B-A3B',
+        '--complete',
+        '-o',
+        join(MODELS_DIR, 'qwen4-35b-a3b-gguf'),
+      ],
+      ['-m', 'RadixArk/Qwen4-35B-A3B-Dflash2', '--complete', '-o', join(MODELS_DIR, 'qwen4-35b-a3b-dflash2')],
+    ]);
+    expect(logs.some((line) => line.includes('Qwen4-35B-A3B DFlash2'))).toBe(true);
   });
 });

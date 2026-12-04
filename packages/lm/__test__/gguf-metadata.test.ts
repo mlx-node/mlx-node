@@ -267,6 +267,39 @@ describe('native-free GGUF metadata', () => {
     };
     await expect(readGgufDiscoveryMetadata(path)).resolves.toEqual(expectedHy4Backbone);
     expect(readGgufDiscoveryMetadataSync(path)).toEqual(expectedHy4Backbone);
+
+    // Backbone `${architecture}.context_length` appearing BEFORE general.architecture across integer types,
+    // ignoring unrelated architecture prefixes and non-positive values.
+    for (const [type, buf, expected] of [
+      [4, u32(1_048_576), 1_048_576],
+      [5, i32(1_048_576), 1_048_576],
+      [10, u64(1_048_576), 1_048_576],
+      [11, i64(1_048_576n), 1_048_576],
+    ] as const) {
+      writeFileSync(
+        path,
+        header([
+          entry('qwen4exp.context_length', type, buf),
+          entry('other.context_length', 4, u32(4096)),
+          architecture('qwen4exp'),
+        ]),
+      );
+      const expectedCtx = {
+        architecture: 'qwen4exp',
+        contextLength: expected,
+      };
+      await expect(readGgufDiscoveryMetadata(path)).resolves.toEqual(expectedCtx);
+      expect(readGgufDiscoveryMetadataSync(path)).toEqual(expectedCtx);
+    }
+
+    for (const [type, buf] of [
+      [4, u32(0)],
+      [5, i32(-1)],
+    ] as const) {
+      writeFileSync(path, header([entry('qwen4exp.context_length', type, buf), architecture('qwen4exp')]));
+      await expect(readGgufDiscoveryMetadata(path)).resolves.toEqual({ architecture: 'qwen4exp' });
+      expect(readGgufDiscoveryMetadataSync(path)).toEqual({ architecture: 'qwen4exp' });
+    }
   });
 
   it('classifies plain dense qwen3 vs legacy Qwen3.5 hybrid and MoE headers consistently in async and sync readers', async () => {

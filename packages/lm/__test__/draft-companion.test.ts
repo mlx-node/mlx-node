@@ -24,6 +24,7 @@ import {
   isInkling2DSparkGguf,
   isInkling2MtpSafetensors,
   QWEN38_FLASH_NEXT_DFLASH2,
+  QWEN4_35B_DFLASH2,
 } from '../src/draft-companion.js';
 
 describe('DFlash2 companion discovery', () => {
@@ -113,6 +114,9 @@ describe('DFlash2 companion discovery', () => {
     rmSync(moeDraft, { recursive: true });
     expect(findDFlash2Draft(moe, 'qwen3_5_moe')).toBeUndefined();
     writeDraft(embedded);
+    expect(findDFlash2Draft(moe, 'qwen3_5_moe')).toBeUndefined();
+
+    writeDraft(embedded, { model_type: 'qwen3', hidden_size: 2048, num_target_layers: 40, is_causal: true });
     expect(findDFlash2Draft(moe, 'qwen3_5_moe')).toBeUndefined();
 
     writeDraft(embedded, { model_type: 'qwen3', hidden_size: 2048, num_target_layers: 40 });
@@ -954,6 +958,260 @@ describe('Qwen3.8-Flash-Next (qwen4_exp) DFlash2 companion discovery', () => {
       'Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf',
     );
     const realDraft = join(modelsRoot, 'qwen3.8-flash-next-dflash2');
+    if (!existsSync(realShard) || !isDFlash2Companion(realDraft)) return;
+    expect(findDFlash2Draft(realShard, 'qwen4_exp')).toBe(realDraft);
+    expect(findDFlash2Draft(realShard, 'qwen4_exp', modelsRoot)).toBe(realDraft);
+  });
+});
+
+describe('Qwen4-35B-A3B (qwen4_exp) DFlash2 companion discovery', () => {
+  let root: string;
+  let modelsStore: string;
+  let repoDir: string;
+  let quantDir: string;
+  let shardGguf: string;
+  let siblingDflash2: string;
+
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'mlx-qwen4-35b-dflash2-'));
+    modelsStore = join(root, 'models');
+    repoDir = join(modelsStore, 'qwen4-35b-a3b-gguf');
+    quantDir = join(repoDir, 'UD-Q4_K_XL');
+    shardGguf = join(quantDir, 'Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf');
+    siblingDflash2 = join(modelsStore, 'qwen4-35b-a3b-dflash2');
+    mkdirSync(quantDir, { recursive: true });
+    writeFileSync(shardGguf, ggufStringKv([['general.architecture', 'qwen4exp']]));
+  });
+
+  afterEach(() => rmSync(root, { recursive: true, force: true }));
+
+  function writeQwen435BDFlash2(path: string, overrides: Record<string, unknown> = {}): void {
+    mkdirSync(path, { recursive: true });
+    writeFileSync(
+      join(path, 'config.json'),
+      JSON.stringify({
+        architectures: ['DFlash2DraftModel'],
+        model_type: 'qwen3',
+        hidden_size: 2048,
+        num_target_layers: null,
+        is_causal: true,
+        dflash_config: {
+          block_size: 8,
+          target_layer_ids: [19, 23, 27, 31, 35],
+          num_target_layers: null,
+          mask_token_id: 248077,
+          conv_kernel_size: 2,
+          conv_group_size: 16,
+          selector_rank: 256,
+          selector_top_k: 16,
+        },
+        ...overrides,
+      }),
+    );
+    writeFileSync(join(path, 'model.safetensors'), 'dflash2-weights');
+  }
+
+  function writeFlashNextDFlash2(path: string): void {
+    mkdirSync(path, { recursive: true });
+    writeFileSync(
+      join(path, 'config.json'),
+      JSON.stringify({
+        architectures: ['DFlash2DraftModel'],
+        model_type: 'qwen3',
+        hidden_size: 2560,
+        num_target_layers: 48,
+        is_causal: false,
+      }),
+    );
+    writeFileSync(join(path, 'model.safetensors'), 'dflash2-weights');
+  }
+
+  it('exposes QWEN4_35B_DFLASH2 metadata and pairs released Qwen4-35B-A3B names without cross-pairing', () => {
+    expect(QWEN4_35B_DFLASH2).toEqual({
+      label: 'Qwen4-35B-A3B DFlash2',
+      hfRepo: 'RadixArk/Qwen4-35B-A3B-Dflash2',
+      sizeGb: 0.79,
+    });
+
+    expect(draftCompanionForModel(shardGguf, 'qwen4_exp')).toBe(QWEN4_35B_DFLASH2);
+    expect(draftCompanionForModel(join(quantDir, 'weights.gguf'), 'qwen4_exp')).toBe(QWEN4_35B_DFLASH2);
+    expect(draftCompanionForModel(repoDir, 'qwen4_exp')).toBe(QWEN4_35B_DFLASH2);
+    expect(draftCompanionForModel(join(modelsStore, 'qwen4-35b-a3b'), 'qwen4_exp')).toBe(QWEN4_35B_DFLASH2);
+    expect(draftCompanionForModel(join(modelsStore, 'qwen4-35b-a3b-hf'), 'qwen4_exp')).toBe(QWEN4_35B_DFLASH2);
+    expect(draftCompanionForModel(join(modelsStore, 'Qwen4_35B_A3B.gguf'), 'qwen4_exp')).toBe(QWEN4_35B_DFLASH2);
+
+    // Must not pair wrong families, Flash-Next, or unrelated names.
+    expect(draftCompanionForModel(shardGguf, 'qwen3_5')).toBeUndefined();
+    expect(draftCompanionForModel(shardGguf, 'qwen3_5_moe')).toBeUndefined();
+    expect(draftCompanionForModel(shardGguf, 'hy_v4_flash')).toBeUndefined();
+    expect(draftCompanionForModel(shardGguf, 'inkling2')).toBeUndefined();
+    expect(draftCompanionForModel(join(modelsStore, 'qwen4-35b'), 'qwen4_exp')).toBeUndefined();
+    expect(draftCompanionForModel(join(modelsStore, 'qwen4-35b-a3b2'), 'qwen4_exp')).toBeUndefined();
+    expect(draftCompanionForModel(join(modelsStore, 'qwen3.6-35b-a3b-gguf'), 'qwen4_exp')).toBeUndefined();
+    expect(draftCompanionForModel(join(modelsStore, 'qwen3.8-flash-next-gguf'), 'qwen4_exp')).toBe(
+      QWEN38_FLASH_NEXT_DFLASH2,
+    );
+
+    writeQwen435BDFlash2(siblingDflash2);
+    expect(isDraftCompanion(siblingDflash2, 'qwen4_exp')).toBe(true);
+    expect(isDraftCompanion(siblingDflash2, 'hy_v4_flash')).toBe(false);
+  });
+
+  it('discovers quant-subfolder GGUF layout (with or without repo config.json) and enforces embedded > repo draft > sibling precedence', () => {
+    // Sibling Flash-Next and Qwen3.6-35B drafts must NEVER cross-pair with Qwen4-35B-A3B.
+    writeFlashNextDFlash2(join(modelsStore, 'qwen3.8-flash-next-dflash2'));
+    writeQwen435BDFlash2(join(modelsStore, 'qwen3.6-35b-a3b-dflash2'), {
+      num_target_layers: 40,
+      is_causal: false,
+    });
+    expect(findDFlash2Draft(shardGguf, 'qwen4_exp')).toBeUndefined();
+    expect(findDFlash2Draft(shardGguf, 'qwen4_exp', modelsStore)).toBeUndefined();
+
+    // 3. Sibling <modelsStore>/qwen4-35b-a3b-dflash2/ beside the repo root.
+    writeQwen435BDFlash2(siblingDflash2);
+    expect(findDFlash2Draft(shardGguf, 'qwen4_exp')).toBe(siblingDflash2);
+    expect(findDFlash2Draft(shardGguf, 'qwen4_exp', modelsStore)).toBe(siblingDflash2);
+
+    // Also works when repoDir carries downloaded HF sidecar config.json (as installed by the catalog).
+    writeFileSync(join(repoDir, 'config.json'), JSON.stringify({ model_type: 'qwen4_exp' }));
+    expect(findDFlash2Draft(shardGguf, 'qwen4_exp')).toBe(siblingDflash2);
+    expect(findDFlash2Draft(shardGguf, 'qwen4_exp', modelsStore)).toBe(siblingDflash2);
+    rmSync(join(repoDir, 'config.json'));
+
+    // 2. <repoDir>/draft/ overrides sibling companion (guarded by causal 2048x(null|40) geometry when configless).
+    const repoDraft = join(repoDir, 'draft');
+    // Rejects Qwen3.6-35B-A3B-DFlash2 (`is_causal: false`), Flash-Next (`2560x48`), and wrong layer counts.
+    writeQwen435BDFlash2(repoDraft, { num_target_layers: 40, is_causal: false });
+    expect(findDFlash2Draft(shardGguf, 'qwen4_exp')).toBe(siblingDflash2);
+    writeFlashNextDFlash2(repoDraft);
+    expect(findDFlash2Draft(shardGguf, 'qwen4_exp')).toBe(siblingDflash2);
+    writeQwen435BDFlash2(repoDraft, { num_target_layers: 48, is_causal: true });
+    expect(findDFlash2Draft(shardGguf, 'qwen4_exp')).toBe(siblingDflash2);
+    writeQwen435BDFlash2(repoDraft, { dflash_config: { num_target_layers: 48 } });
+    expect(findDFlash2Draft(shardGguf, 'qwen4_exp')).toBe(siblingDflash2);
+    writeQwen435BDFlash2(repoDraft, { dflash_config: null });
+    expect(findDFlash2Draft(shardGguf, 'qwen4_exp')).toBe(siblingDflash2);
+    // Accepts both `num_target_layers: null` (RadixArk) and explicit `num_target_layers: 40` with `is_causal: true`.
+    writeQwen435BDFlash2(repoDraft, { num_target_layers: 40, is_causal: true });
+    expect(findDFlash2Draft(shardGguf, 'qwen4_exp')).toBe(repoDraft);
+    writeQwen435BDFlash2(repoDraft);
+    expect(findDFlash2Draft(shardGguf, 'qwen4_exp')).toBe(repoDraft);
+
+    // 1. <quantDir>/draft/ overrides <repoDir>/draft/ and sibling companion.
+    const quantDraft = join(quantDir, 'draft');
+    writeQwen435BDFlash2(quantDraft, { num_target_layers: 40, is_causal: false });
+    expect(findDFlash2Draft(shardGguf, 'qwen4_exp')).toBe(repoDraft);
+    writeQwen435BDFlash2(quantDraft);
+    expect(findDFlash2Draft(shardGguf, 'qwen4_exp')).toBe(quantDraft);
+  });
+
+  it('prevents cross-pairing in a shared flat store between Qwen4-35B-A3B, Qwen3.8-Flash-Next, and Qwen3.6-35B-A3B', () => {
+    const parentCompanion = join(root, 'qwen4-35b-a3b-dflash2');
+    writeQwen435BDFlash2(parentCompanion);
+    const flatStore = join(root, 'flat-models');
+    mkdirSync(flatStore);
+    const qwen4Standalone = join(flatStore, 'Qwen4-35B-A3B-UD-Q4_K_XL.gguf');
+    const flashStandalone = join(flatStore, 'Qwen3.8-Flash-Next-UD-Q4_K_XL.gguf');
+    const qwen36Standalone = join(flatStore, 'Qwen3.6-35B-A3B-Q4_K_M.gguf');
+    writeFileSync(qwen4Standalone, ggufStringKv([['general.architecture', 'qwen4exp']]));
+    writeFileSync(flashStandalone, ggufStringKv([['general.architecture', 'qwen4exp']]));
+    writeFileSync(qwen36Standalone, ggufStringKv([['general.architecture', 'qwen35moe']]));
+
+    // Companion above flatStore must NOT be picked up.
+    expect(findDFlash2Draft(qwen4Standalone, 'qwen4_exp')).toBeUndefined();
+
+    const flatDraft = join(flatStore, 'draft');
+    // 1. Qwen3.6-35B-A3B draft (`2048x40, is_causal: false`) matches ONLY qwen3_5_moe.
+    writeQwen435BDFlash2(flatDraft, { num_target_layers: 40, is_causal: false });
+    expect(findDFlash2Draft(qwen4Standalone, 'qwen4_exp')).toBeUndefined();
+    expect(findDFlash2Draft(flashStandalone, 'qwen4_exp')).toBeUndefined();
+    expect(findDFlash2Draft(qwen36Standalone, 'qwen3_5_moe')).toBe(flatDraft);
+
+    // 2. Qwen3.8-Flash-Next draft (`2560x48, is_causal: false`) matches ONLY Flash-Next.
+    writeFlashNextDFlash2(flatDraft);
+    expect(findDFlash2Draft(qwen4Standalone, 'qwen4_exp')).toBeUndefined();
+    expect(findDFlash2Draft(qwen36Standalone, 'qwen3_5_moe')).toBeUndefined();
+    expect(findDFlash2Draft(flashStandalone, 'qwen4_exp')).toBe(flatDraft);
+
+    // 3. Qwen4-35B-A3B draft (`2048, null, is_causal: true`) matches ONLY Qwen4-35B-A3B.
+    writeQwen435BDFlash2(flatDraft);
+    expect(findDFlash2Draft(qwen4Standalone, 'qwen4_exp')).toBe(flatDraft);
+    expect(findDFlash2Draft(flashStandalone, 'qwen4_exp')).toBeUndefined();
+    expect(findDFlash2Draft(qwen36Standalone, 'qwen3_5_moe')).toBeUndefined();
+
+    // Even with explicit `num_target_layers: 40`, causal Qwen4-35B-A3B draft still matches ONLY Qwen4-35B-A3B.
+    writeQwen435BDFlash2(flatDraft, { num_target_layers: 40, is_causal: true });
+    expect(findDFlash2Draft(qwen4Standalone, 'qwen4_exp')).toBe(flatDraft);
+    expect(findDFlash2Draft(flashStandalone, 'qwen4_exp')).toBeUndefined();
+    expect(findDFlash2Draft(qwen36Standalone, 'qwen3_5_moe')).toBeUndefined();
+
+    // Companion inside flatStore IS admitted once draft/ is removed, and does not attach to Flash-Next.
+    rmSync(flatDraft, { recursive: true });
+    const insideCompanion = join(flatStore, 'qwen4-35b-a3b-dflash2');
+    writeQwen435BDFlash2(insideCompanion);
+    expect(findDFlash2Draft(qwen4Standalone, 'qwen4_exp')).toBe(insideCompanion);
+    expect(findDFlash2Draft(flashStandalone, 'qwen4_exp')).toBeUndefined();
+  });
+
+  it('handles symlinked repo dir, self-symlink loop guard, and companion on either lexical or canonical side', () => {
+    const external = mkdtempSync(join(tmpdir(), 'mlx-qwen4-35b-external-'));
+    try {
+      const realRepo = join(external, 'qwen4-35b-a3b-gguf');
+      const realQuant = join(realRepo, 'UD-Q4_K_XL');
+      mkdirSync(realQuant, { recursive: true });
+      const realShard = join(realQuant, 'Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf');
+      writeFileSync(realShard, ggufStringKv([['general.architecture', 'qwen4exp']]));
+      symlinkSync(realRepo, join(realRepo, 'qwen4-35b-a3b-gguf'));
+
+      const linkedStore = join(root, 'linked-store');
+      mkdirSync(linkedStore);
+      const linkedRepo = join(linkedStore, 'qwen4-35b-a3b-gguf');
+      symlinkSync(realRepo, linkedRepo);
+      const linkedShard = join(linkedRepo, 'UD-Q4_K_XL', 'Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf');
+
+      const canonicalDraft = join(external, 'Qwen4-35B-A3B-Dflash2');
+      writeQwen435BDFlash2(canonicalDraft);
+      expect(findDFlash2Draft(linkedShard, 'qwen4_exp')).toBe(realpathSync(canonicalDraft));
+      expect(findDFlash2Draft(linkedShard, 'qwen4_exp', linkedStore)).toBe(realpathSync(canonicalDraft));
+
+      const lexicalDraft = join(linkedStore, 'qwen4-35b-a3b-dflash2');
+      writeQwen435BDFlash2(lexicalDraft);
+      expect(findDFlash2Draft(linkedShard, 'qwen4_exp')).toBe(lexicalDraft);
+      expect(findDFlash2Draft(linkedShard, 'qwen4_exp', linkedStore)).toBe(lexicalDraft);
+    } finally {
+      rmSync(external, { recursive: true, force: true });
+    }
+  });
+
+  it('returns external DFlash2 path from findExternalQwen4DFlash2Draft for Qwen4-35B-A3B when modelsDir lies outside native roots', () => {
+    expect(findExternalQwen4DFlash2Draft(shardGguf)).toBeUndefined();
+    writeQwen435BDFlash2(siblingDflash2);
+
+    // Quant subfolder layout: modelsStore is dirname(dirname(modelDir)), outside dirname(modelDir) -> returned.
+    expect(findExternalQwen4DFlash2Draft(shardGguf, modelsStore)).toBe(siblingDflash2);
+
+    // Direct repo GGUF or directory: modelsStore == dirname(modelDir) -> native root handles it -> undefined.
+    const directGguf = join(repoDir, 'Qwen4-35B-A3B-UD-Q4_K_XL.gguf');
+    writeFileSync(directGguf, ggufStringKv([['general.architecture', 'qwen4exp']]));
+    expect(findExternalQwen4DFlash2Draft(directGguf, modelsStore)).toBeUndefined();
+    expect(findExternalQwen4DFlash2Draft(repoDir, modelsStore)).toBeUndefined();
+
+    // Separate external modelsDir returns the external companion even for a direct repo layout.
+    const externalStore = join(root, 'external-store');
+    const externalCompanion = join(externalStore, 'qwen4-35b-a3b-dflash2');
+    writeQwen435BDFlash2(externalCompanion);
+    expect(findExternalQwen4DFlash2Draft(directGguf, externalStore)).toBe(externalCompanion);
+  });
+
+  it('discovers the real on-disk qwen4-35b-a3b-dflash2 companion when present', () => {
+    const modelsRoot = join(homedir(), '.mlx-node', 'models');
+    const realShard = join(
+      modelsRoot,
+      'qwen4-35b-a3b-gguf',
+      'UD-Q4_K_XL',
+      'Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf',
+    );
+    const realDraft = join(modelsRoot, 'qwen4-35b-a3b-dflash2');
     if (!existsSync(realShard) || !isDFlash2Companion(realDraft)) return;
     expect(findDFlash2Draft(realShard, 'qwen4_exp')).toBe(realDraft);
     expect(findDFlash2Draft(realShard, 'qwen4_exp', modelsRoot)).toBe(realDraft);

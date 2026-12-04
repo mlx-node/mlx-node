@@ -119,6 +119,22 @@ describe('a GGUF model that Chat loads with no config.json', () => {
       expect(isListedFolder(join(modelsDir, layout.slug))).toBe(true);
     });
 
+    it('surfaces GGUF context_length when present in a configless header', () => {
+      const base = ggufHeader(layout.architecture);
+      const key = Buffer.from(`${layout.architecture}.context_length`, 'utf8');
+      const keyLen = Buffer.alloc(8);
+      keyLen.writeBigUInt64LE(BigInt(key.length));
+      const kvType = Buffer.alloc(4);
+      kvType.writeUInt32LE(4);
+      const kvVal = Buffer.alloc(4);
+      kvVal.writeUInt32LE(1_048_576);
+      const headerWithCtx = Buffer.from(base);
+      headerWithCtx.writeBigUInt64LE(headerWithCtx.readBigUInt64LE(16) + 1n, 16);
+      plant(layout, how, Buffer.concat([headerWithCtx, keyLen, key, kvType, kvVal]));
+      const { models } = discoverLocalModels(modelsDir);
+      expect(models[0]?.contextWindow).toBe(1_048_576);
+    });
+
     it('reads the same with and without the link to itself inside the folder', () => {
       const dir = plant(layout, how);
       const withLink = { row: discoverLocalModels(modelsDir).models, item: buildItem(layout.slug) };

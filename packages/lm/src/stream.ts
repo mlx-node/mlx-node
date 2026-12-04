@@ -885,6 +885,7 @@ export class K2HorizonModel extends makeStreamingModel(K2HorizonModelNative, FAM
   normalizeReasoningEffort(effort: string | undefined): string | undefined {
     switch (effort) {
       case 'none':
+      case 'off':
       case 'minimal':
       case 'low':
         return 'low';

@@ -47,8 +47,8 @@ function withPresent(item: CatalogItem, present: boolean): CatalogItem {
   return { ...item, builds: [{ ...first, present }, ...rest] };
 }
 const visible = items.filter((item) => !item.hidden && item.category !== 'systemone');
-/** The choices on the 64 GiB Mac of {@link routes}: the entries with a 96 GiB floor are left out. */
-const unfloored = visible.filter((item) => item.minMemoryGb === undefined);
+/** The choices on the 64 GiB Mac of {@link routes}: entries whose memory floor is <= 64 GiB. */
+const offeredAt64 = visible.filter((item) => item.minMemoryGb === undefined || item.minMemoryGb <= 64);
 let page: RenderedPage | undefined;
 let dispose: (() => void) | undefined;
 
@@ -110,20 +110,22 @@ describe('first model onboarding', () => {
     expect(window.location.pathname).toBe('/welcome');
     expect(page.container.querySelector('aside')).toBeNull();
     expect(calls.some((call) => call.method === 'POST')).toBe(false);
-    expect(page.container.querySelectorAll('input[type=radio]')).toHaveLength(unfloored.length);
+    expect(page.container.querySelectorAll('input[type=radio]')).toHaveLength(offeredAt64.length);
     const selected = page.container.querySelector<HTMLInputElement>('input:checked');
     expect(selected?.value).toBe(visible.find((item) => item.isDefault)!.label);
     for (const item of items.filter((item) => item.hidden)) expect(page.text()).not.toContain(item.label);
   });
 
   it.each([
-    [36, false],
-    [64, false],
-    [96, true],
-    [128, true],
-  ])('on a %i GiB Mac offers Qwen3.8-Flash-Next and Hy4-flash: %s', async (gib, offeredFloored) => {
+    [24, ['Inkling-2-Mini', 'Qwen3.8-27B']],
+    [32, ['Inkling-2-Mini', 'Qwen3.8-27B', 'Qwen4-35B-A3B']],
+    [36, ['Inkling-2-Mini', 'Qwen3.8-27B', 'Qwen4-35B-A3B']],
+    [64, ['Inkling-2-Mini', 'Qwen3.8-27B', 'Qwen4-35B-A3B']],
+    [96, ['Inkling-2-Mini', 'Qwen3.8-27B', 'Qwen4-35B-A3B', 'Qwen3.8-Flash-Next', 'Hy4-flash']],
+    [128, ['Inkling-2-Mini', 'Qwen3.8-27B', 'Qwen4-35B-A3B', 'Qwen3.8-Flash-Next', 'Hy4-flash']],
+  ])('on a %i GiB Mac offers the models whose memory floor is met', async (gib, expectedLabels) => {
     const floored = visible.filter((item) => item.minMemoryGb !== undefined);
-    expect(floored.map((item) => item.label).sort()).toEqual(['Hy4-flash', 'Qwen3.8-Flash-Next']);
+    expect(floored.map((item) => item.label).sort()).toEqual(['Hy4-flash', 'Qwen3.8-Flash-Next', 'Qwen4-35B-A3B']);
     const mac = routes(`/test/mac-${gib}`);
     dispose = stubApi({
       ...mac,
@@ -131,8 +133,28 @@ describe('first model onboarding', () => {
     });
     page = await renderPage(createElement(App), (text) => text.includes('Download model'));
     const offered = [...page.container.querySelectorAll<HTMLInputElement>('input[type=radio]')].map((el) => el.value);
-    expect(offered).toEqual((offeredFloored ? visible : unfloored).map((item) => item.label));
-    if (offeredFloored) expect(page.text()).not.toContain("larger than this Mac's memory");
+    expect(offered).toEqual(expectedLabels);
+    if (gib >= 32) expect(page.text()).not.toContain("larger than this Mac's memory");
+  });
+
+  it.each([
+    ['linux', 128],
+    ['win32', 102],
+  ] as const)('omits Qwen4-35B-A3B on %s Spark (%i GiB CUDA) hosts during onboarding', async (platform, gpuGib) => {
+    const spark = routes(`/test/spark-${platform}`);
+    dispose = stubApi({
+      ...spark,
+      '/host': {
+        totalMemBytes: 128 * 1024 ** 3,
+        diskFreeBytes: null,
+        platform,
+        gpu: { backend: 'cuda', totalMemoryBytes: gpuGib * 1024 ** 3 },
+      },
+    });
+    page = await renderPage(createElement(App), (text) => text.includes('Download model'));
+    const offered = [...page.container.querySelectorAll<HTMLInputElement>('input[type=radio]')].map((el) => el.value);
+    expect(offered).not.toContain('Qwen4-35B-A3B');
+    expect(offered).toContain('Hy4-flash');
   });
 
   it('opens the Models page, not onboarding, when the models folder is a link to a missing disk', async () => {
@@ -263,14 +285,16 @@ describe('first model onboarding', () => {
     dispose = stubApi(routes('/test/builds'));
     await mount();
     const radios = [...page!.container.querySelectorAll<HTMLInputElement>('input[type=radio]')];
-    expect(radios.map((radio) => radio.value)).toEqual(unfloored.map((item) => item.label));
+    expect(radios.map((radio) => radio.value)).toEqual(offeredAt64.map((item) => item.label));
     const qwen = visible.find((item) => item.isDefault === true)!;
     expect(qwen.builds.length).toBeGreaterThan(1);
     expect(page!.text()).toContain(`Build ${qwen.builds[0].id}. More builds are on the Models page.`);
-    const single = unfloored.find((item) => item.builds.length === 1);
+    const single = offeredAt64.find((item) => item.builds.length === 1);
+    expect(single?.label).toBe('Qwen4-35B-A3B');
     if (single !== undefined) {
       await act(async () => page!.container.querySelector<HTMLInputElement>(`input[value="${single.label}"]`)!.click());
       expect(page!.text()).not.toContain('More builds are on the Models page.');
+      expect(page!.text()).toContain('About 37.1 GB to download.');
     }
   });
 
@@ -627,5 +651,71 @@ describe('first model onboarding', () => {
     );
     await waitFor(() => expect(page!.text()).toContain('Model ready'));
     expect(page!.container.querySelector('[role=alert]')).toBeNull();
+  });
+
+  it('co-downloads Qwen4-35B-A3B and its autoInstall DFlash2 companion on a darwin host (>=32 GiB)', async () => {
+    const qwen4 = visible.find((item) => item.label === 'Qwen4-35B-A3B')!;
+    const draft: NonNullable<CatalogItem['draft']> = {
+      label: 'Qwen4-35B-A3B DFlash2',
+      hfRepo: 'RadixArk/Qwen4-35B-A3B-Dflash2',
+      sizeGb: 0.79,
+      autoInstall: true,
+      slug: 'qwen4-35b-a3b-dflash2',
+      installed: false,
+      present: false,
+      blockedByForeignDir: false,
+      blocker: null,
+      localRevision: null,
+    };
+    const withDraft = items.map((item) => (item.label === qwen4.label ? { ...item, draft } : item));
+    const buildPresent = withDraft.map((item) => (item.label === qwen4.label ? withPresent(item, true) : item));
+    const bothPresent = buildPresent.map((item) =>
+      item.label === qwen4.label ? { ...item, draft: { ...draft, present: true, installed: true } } : item,
+    );
+    const calls: ApiCall[] = [];
+    const listeners = new Map<string, (event: DownloadEvent) => void>();
+    dispose = stubApi(
+      {
+        ...routes('/test/qwen4-onboarding'),
+        '/host': { totalMemBytes: 32 * 1024 ** 3, diskFreeBytes: null, platform: 'darwin' },
+        '/catalog': sequence({ items: withDraft }, { items: buildPresent }, { items: bothPresent }),
+        '/downloads': sequence(
+          { jobs: [] },
+          { id: 'qwen4-build', slug: slugOf(qwen4), repo: qwen4.builds[0].hfRepo, kind: 'install' },
+          { id: 'qwen4-draft', slug: draft.slug, repo: draft.hfRepo, kind: 'install' },
+        ),
+        '/downloads/qwen4-build': { cancelled: true, id: 'qwen4-build' },
+        '/downloads/qwen4-draft': { cancelled: true, id: 'qwen4-draft' },
+      },
+      {
+        onCall: (call) => calls.push(call),
+        subscribe: (id, fn) => {
+          listeners.set(id, fn);
+          return () => {
+            listeners.delete(id);
+          };
+        },
+      },
+    );
+    await mount();
+    await act(async () => page!.container.querySelector<HTMLInputElement>(`input[value="${qwen4.label}"]`)!.click());
+    expect(page!.text()).toContain('Includes Qwen4-35B-A3B DFlash2 (0.79 GB) for faster replies.');
+
+    await act(async () => button('Download model').click());
+    await waitFor(() => expect(listeners.has('qwen4-build') && listeners.has('qwen4-draft')).toBe(true));
+    expect(calls.filter((call) => call.method === 'POST').map((call) => call.body)).toEqual([
+      { slug: 'qwen4-35b-a3b-gguf' },
+      { slug: 'qwen4-35b-a3b-dflash2' },
+    ]);
+
+    await act(async () =>
+      listeners.get('qwen4-build')!({ type: 'done', id: 'qwen4-build', outputDir: '/models/qwen4-35b-a3b-gguf' }),
+    );
+    await waitFor(() => expect(page!.text()).toContain('Getting Qwen4-35B-A3B DFlash2'));
+
+    await act(async () =>
+      listeners.get('qwen4-draft')!({ type: 'done', id: 'qwen4-draft', outputDir: '/models/qwen4-35b-a3b-dflash2' }),
+    );
+    await waitFor(() => expect(page!.text()).toContain('Model ready'));
   });
 });

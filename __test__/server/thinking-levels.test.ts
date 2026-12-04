@@ -38,7 +38,13 @@ const TABLE: Record<string, { levels: string[]; settings: Record<string, LevelSe
   qwen3_moe: BUDGET_FAMILY,
   qwen3_5: BUDGET_EFFORT_FAMILY,
   qwen3_5_moe: BUDGET_FAMILY,
-  qwen4_exp: BUDGET_EFFORT_FAMILY,
+  qwen4_exp: {
+    levels: ['none', 'low', 'medium', 'high', 'max'],
+    settings: {
+      ...BUDGET_EFFORT_FAMILY.settings,
+      max: { reasoningEffort: 'max' },
+    },
+  },
   nemotron_h: BUDGET_FAMILY,
   deepseek_v41: BUDGET_EFFORT_FAMILY,
   hy_v4_flash: {
