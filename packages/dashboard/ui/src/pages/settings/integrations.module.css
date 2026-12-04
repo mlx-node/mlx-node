@@ -1,0 +1,80 @@
+/* Row-specific content inside the details of the Integrations rows; the rows themselves are arc-x/connector-list. */
+.caption {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+  line-height: 18px;
+  text-wrap: pretty;
+}
+
+.inlineAction {
+  display: flex;
+  min-width: 0;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
+}
+
+.inlineAction > .caption {
+  min-width: 0;
+  flex: 1 1 12rem;
+}
+
+.switches {
+  display: grid;
+  gap: 12px;
+}
+
+.switchRow {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.switchText {
+  display: grid;
+  min-width: 0;
+  gap: 2px;
+}
+
+.switchTitle {
+  color: var(--foreground);
+  font-size: var(--text-sm);
+  font-weight: 500;
+  line-height: 20px;
+}
+
+.notice {
+  display: flex;
+  margin: 0;
+  align-items: flex-start;
+  gap: 6px;
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+  line-height: 18px;
+}
+
+.notice svg {
+  flex: none;
+  margin-top: 3px;
+}
+
+.command {
+  display: flex;
+  min-width: 0;
+  margin: 0;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.command code {
+  min-width: 0;
+  color: var(--foreground);
+  font-family: var(--font-code);
+  font-size: var(--text-code);
+  overflow-wrap: anywhere;
+}

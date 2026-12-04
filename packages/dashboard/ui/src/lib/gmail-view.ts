@@ -1,10 +1,13 @@
-/** Pure view rules of Gmail in Portato: the page's state, the Tools row, and how a browser sign-in ends. */
+/** Pure view rules of Gmail in Portato: the settings row's state, the Tools row, and how a browser sign-in ends. */
 
 import { fill } from './chat-strings';
 import type { ChatMode } from './chat-types';
 import { GMAIL, SECRET_STORES } from './gmail-strings';
 import type { GmailSignInOutcome, GmailSignInPurpose, GmailState } from './gmail-types';
 import { type HostOs, hostOs } from './platform';
+
+/** Where Gmail's settings live: Settings, Integrations. */
+export const GMAIL_SETTINGS_PATH = '/settings?section=integrations';
 
 /** A Gmail string with the platform's secret store named in it, and `values` filled. */
 export function storeText(
@@ -33,12 +36,6 @@ export function gmailPageView(state: GmailState): GmailPageView {
   if (state.status !== 'connected') return state.status;
   if (!state.canRead) return 'no-read';
   return state.canSend ? 'connected' : 'read-only';
-}
-
-/** The first letter of the account, for its avatar. */
-export function accountInitial(email: string | null): string {
-  const first = email?.trim()[0];
-  return first === undefined ? '?' : first.toUpperCase();
 }
 
 export interface GmailRowView {
@@ -102,6 +99,14 @@ export type ConnectFlow =
   | { phase: 'ended'; purpose: GmailSignInPurpose; outcome: ShownOutcome }
   /** The request was refused before any sign-in opened: `message` is fixed text. */
   | { phase: 'refused'; purpose: GmailSignInPurpose; message: string };
+
+/** Where a sign-in was started: `inline` from Settings, Integrations, whose Gmail row shows it; `dialog` anywhere else. */
+export type FlowOrigin = 'dialog' | 'inline';
+
+/** The shell's "Finish in your browser" dialog shows a flow only when it was not started from the Gmail row. */
+export function dialogShows(flow: ConnectFlow, origin: FlowOrigin): boolean {
+  return flow.phase !== 'closed' && origin === 'dialog';
+}
 
 export type FlowDone = { kind: 'connected' | 'send-allowed'; email: string | null } | { kind: 'cancelled' } | null;
 

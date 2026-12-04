@@ -16,18 +16,20 @@ import {
   useGmailConnect,
 } from '../lib/gmail-connect';
 import { GMAIL } from '../lib/gmail-strings';
-import { gmailPageView, outcomeText, SHOW_UNVERIFIED_NOTE } from '../lib/gmail-view';
+import { dialogShows, GMAIL_SETTINGS_PATH, gmailPageView, outcomeText, SHOW_UNVERIFIED_NOTE } from '../lib/gmail-view';
 import { useChatHost } from '../pages/chat/use-chat-host';
 import { type AppCommand, useCommands } from './commands';
 import styles from './gmail-connect-dialog.module.css';
 
 /**
  * The "Finish in your browser" dialog of a Gmail sign-in, mounted once in the shell. It follows the live Gmail state:
- * it closes by itself when the sign-in connects, and shows how any other end came out. Also the palette's Gmail rows.
+ * it closes by itself when the sign-in connects, and shows how any other end came out. A sign-in started from the
+ * Gmail row of Settings, Integrations shows in that row instead; the success toast comes for both. Also the palette's
+ * Gmail rows.
  */
 export function GmailConnectDialog(): ReactElement {
   const gmail = useChatHost().state?.gmail ?? null;
-  const { flow, reopening, note } = useGmailConnect();
+  const { flow, origin, reopening, note } = useGmailConnect();
   const navigate = useNavigate();
 
   useEffect(() => {
@@ -54,13 +56,13 @@ export function GmailConnectDialog(): ReactElement {
       group: GMAIL.commandGroup,
       keywords: ['gmail', 'email', 'mail', 'google', 'disconnect'],
       icon: createElement(Settings2, { size: 16, strokeWidth: 1.75 }),
-      run: () => void navigate('/gmail'),
+      run: () => void navigate(GMAIL_SETTINGS_PATH),
     });
     return list;
   }, [view, navigate]);
   useCommands(commands);
 
-  const open = flow.phase !== 'closed';
+  const open = dialogShows(flow, origin);
   const purpose = flow.phase === 'closed' ? 'connect' : flow.purpose;
   const email = gmail?.email ?? null;
   const asks = purpose === 'connect' ? GMAIL.dialogConnect : fill(GMAIL.dialogAllowSend, { email: email ?? '' });

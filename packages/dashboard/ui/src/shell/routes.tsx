@@ -5,7 +5,6 @@ import {
   HardDrive,
   LayoutDashboard,
   type LucideIcon,
-  Mail,
   MessageCircle,
   MessagesSquare,
   ScanSearch,
@@ -18,7 +17,6 @@ import Cache from '../pages/cache';
 import Chat from '../pages/chat';
 import CodingAgents from '../pages/coding-agents';
 import Engine from '../pages/engine';
-import Gmail from '../pages/gmail';
 import Metrics from '../pages/metrics';
 import Models from '../pages/models';
 import Overview from '../pages/overview';
@@ -43,7 +41,6 @@ export interface AppRoute {
     | 'models'
     | 'coding-agents'
     | 'providers'
-    | 'gmail'
     | 'settings';
   path: string;
   label: string;
@@ -70,7 +67,6 @@ export const APP_ROUTES: readonly AppRoute[] = [
   // Hidden until it is feature complete: no icon, so no sidebar item, palette entry or key; the route stays.
   { id: 'coding-agents', path: '/coding-agents', label: 'Coding Agents', element: CodingAgents },
   { id: 'providers', path: '/providers', label: 'Web Search', icon: Globe, section: 'manage', element: Providers },
-  { id: 'gmail', path: '/gmail', label: 'Gmail', icon: Mail, section: 'manage', element: Gmail },
   { id: 'settings', path: '/settings', label: 'Settings', icon: SettingsIcon, section: 'manage', element: Settings },
 ];
 

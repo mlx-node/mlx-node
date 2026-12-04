@@ -1,0 +1,363 @@
+/* Adapted from the Arc Pro component connector-setup (uiarc.dev). Geometry: the card pads 8px and rows pad 12px, so
+   marks start 20px in; the row text, the hairline and the details all start 44px inside the list. */
+.root {
+  container-type: inline-size;
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  padding: 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-surface);
+  background: var(--surface);
+  color: var(--foreground);
+  font-family: var(--font-body);
+  font-size: var(--text-sm);
+  line-height: 20px;
+  letter-spacing: var(--tracking-body, normal);
+}
+
+.root *,
+.root *::before,
+.root *::after {
+  box-sizing: border-box;
+}
+
+.srOnly {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+}
+
+.list {
+  display: flex;
+  margin: 0;
+  padding: 0;
+  flex-direction: column;
+  gap: 2px;
+  list-style: none;
+}
+
+.row {
+  position: relative;
+  border-radius: var(--radius-control);
+  transition: background-color var(--duration-fast) var(--ease-standard);
+}
+
+.row[data-active] {
+  background: color-mix(in oklab, var(--surface-muted) 72%, transparent);
+}
+
+.rowMain {
+  position: relative;
+  display: grid;
+  min-height: 60px;
+  grid-template-columns: 20px minmax(0, 1fr) auto;
+  align-items: center;
+  column-gap: 12px;
+  padding: 10px 12px;
+}
+
+.mark {
+  display: grid;
+  width: 20px;
+  height: 20px;
+  place-items: center;
+  color: var(--foreground);
+}
+
+.mark svg {
+  display: block;
+}
+
+.text {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+}
+
+.name {
+  overflow: hidden;
+  font-weight: 500;
+  line-height: 20px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.line {
+  min-height: 18px;
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+  line-height: 18px;
+}
+
+.lineError {
+  color: var(--danger);
+}
+
+.lineText {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  text-wrap: pretty;
+}
+
+.errorLine {
+  display: inline-flex;
+  min-width: 0;
+  align-items: flex-start;
+  gap: 4px;
+}
+
+.errorLine svg {
+  flex: none;
+  margin-top: 2px;
+}
+
+/* One grid cell holds the outgoing and incoming content while they crossfade, so nothing reflows mid-swap. */
+.swap {
+  display: grid;
+  min-width: 0;
+}
+
+.swapItem {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  grid-area: 1 / 1;
+}
+
+.swapItem[data-leaving] {
+  pointer-events: none;
+}
+
+.actionSlot {
+  display: flex;
+  min-width: 0;
+  justify-content: flex-end;
+}
+
+.actionSwap {
+  justify-items: end;
+}
+
+/* Compact row actions: the shared Button at 32px. Connect and Retry take the accent tint; everything else stays quiet. */
+.action.action {
+  min-height: 32px;
+  padding-inline: 12px;
+  font-size: var(--text-sm);
+}
+
+.accent.accent {
+  border-color: transparent;
+  background: var(--accent-subtle);
+  color: var(--accent);
+}
+
+.accent.accent:active:not(:disabled) {
+  background: color-mix(in oklab, var(--accent) 22%, transparent);
+  color: var(--accent);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .accent.accent:hover:not(:disabled) {
+    background: color-mix(in oklab, var(--accent) 17%, transparent);
+    box-shadow: none;
+  }
+}
+
+.toggle.toggle {
+  gap: 6px;
+  padding-inline: 10px 8px;
+  color: var(--text-secondary);
+}
+
+.ok {
+  color: var(--success);
+}
+
+.chevron {
+  color: var(--text-muted);
+  transition: transform var(--duration-standard) var(--ease-standard);
+}
+
+.chevron[data-open] {
+  transform: rotate(180deg);
+}
+
+/* A line under the main row for a fact that must stay visible with the details closed. */
+.notice {
+  margin: -4px 0 0;
+  padding: 0 12px 10px 44px;
+  color: var(--danger);
+  font-size: var(--text-xs);
+  line-height: 18px;
+}
+
+/* Progress: a 2px hairline under the text column of the main row while a connection is in flight. */
+.track {
+  position: absolute;
+  right: 12px;
+  bottom: 5px;
+  left: 44px;
+  height: 2px;
+  overflow: hidden;
+  border-radius: 1px;
+  background: var(--border-subtle);
+  pointer-events: none;
+}
+
+.fill {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--accent);
+  transform-origin: left center;
+}
+
+.detailsClip {
+  overflow: hidden;
+}
+
+.details {
+  display: grid;
+  gap: 12px;
+  padding: 0 12px 12px 44px;
+}
+
+.can {
+  display: grid;
+  gap: 4px;
+}
+
+.canLabel {
+  display: block;
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+  line-height: 18px;
+}
+
+.checks {
+  display: grid;
+  margin: 0;
+  padding: 0;
+  gap: 4px;
+  list-style: none;
+}
+
+.check {
+  display: flex;
+  min-width: 0;
+  align-items: flex-start;
+  gap: 8px;
+  color: var(--text-secondary);
+  line-height: 20px;
+}
+
+.check svg {
+  flex: none;
+  margin-top: 2px;
+  color: var(--success);
+}
+
+.checkText {
+  min-width: 0;
+  text-wrap: pretty;
+}
+
+.foot {
+  padding-top: 12px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.footSwap {
+  width: 100%;
+}
+
+.footSwap > .swapItem {
+  display: block;
+}
+
+.footRow {
+  display: flex;
+  width: 100%;
+  min-height: 32px;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.footText {
+  min-width: 0;
+  flex: 1 1 10rem;
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+  line-height: 18px;
+  text-wrap: pretty;
+}
+
+.confirmText {
+  color: var(--foreground);
+  font-size: var(--text-sm);
+  line-height: 20px;
+}
+
+.footNote {
+  margin: 4px 0 0;
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+  line-height: 18px;
+  text-wrap: pretty;
+}
+
+.footActions {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  margin-inline-start: auto;
+}
+
+.keep.keep {
+  padding-inline: 10px;
+}
+
+.footer {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin-top: 8px;
+  padding: 12px 12px 6px;
+  border-top: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+  line-height: 18px;
+}
+
+.footer svg {
+  flex: none;
+  margin-top: 2px;
+}
+
+/* Narrow cards keep the check and chevron and drop the word, so the account line keeps its room. The button keeps its
+   full aria-label. */
+@container (max-width: 440px) {
+  .toggleLabel {
+    display: none;
+  }
+
+  .toggle.toggle {
+    padding-inline: 8px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .row,
+  .chevron {
+    transition: none;
+  }
+}

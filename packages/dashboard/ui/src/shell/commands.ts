@@ -1,4 +1,5 @@
 import {
+  Blocks,
   Box,
   CodeXml,
   Download,
@@ -26,6 +27,7 @@ import { chatTitle } from '../lib/chat-turns';
 import type { ChatHostState, ConversationRow } from '../lib/chat-types';
 import { FONTS } from '../lib/fonts-strings';
 import { formatBytes, formatRelativeTime } from '../lib/format';
+import { INTEGRATIONS } from '../lib/integrations-strings';
 import { LICENSES } from '../lib/licenses-strings';
 import { tildePath } from '../lib/paths';
 import { isoMs, sessionTitle } from '../lib/sessions';
@@ -142,6 +144,15 @@ export function globalCommands(deps: GlobalCommandDeps): AppCommand[] {
     keywords: [...SETTINGS.goToCoding.keywords],
     icon: glyph(CodeXml),
     run: () => deps.navigate('/settings?section=coding'),
+  });
+  goTo.push({
+    id: 'go:integrations-settings',
+    label: INTEGRATIONS.goTo.label,
+    description: INTEGRATIONS.goTo.description,
+    group: 'Go to',
+    keywords: [...INTEGRATIONS.goTo.keywords],
+    icon: glyph(Blocks),
+    run: () => deps.navigate('/settings?section=integrations'),
   });
   goTo.push({
     id: 'go:licenses',

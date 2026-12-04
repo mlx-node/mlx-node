@@ -14,15 +14,17 @@ import { stockTypeProperties } from '../theme/fonts';
 import { AppearanceTab } from './settings/appearance';
 import { CodingTab } from './settings/coding';
 import { DataTab } from './settings/data';
+import { IntegrationsTab } from './settings/integrations';
 import { LicensesTab } from './settings/licenses';
 import styles from './settings/settings.module.css';
 import { UpdatesRow } from './settings/updates';
 
-type Section = 'appearance' | 'coding' | 'data' | 'licenses';
+type Section = 'appearance' | 'coding' | 'integrations' | 'data' | 'licenses';
 
 const SECTIONS: ReadonlyArray<{ value: Section; label: string }> = [
   { value: 'appearance', label: SETTINGS.tabs.appearance },
   { value: 'coding', label: SETTINGS.tabs.coding },
+  { value: 'integrations', label: SETTINGS.tabs.integrations },
   { value: 'data', label: SETTINGS.tabs.data },
   { value: 'licenses', label: SETTINGS.tabs.licenses },
 ];
@@ -30,7 +32,9 @@ const SECTIONS: ReadonlyArray<{ value: Section; label: string }> = [
 const ZONE_STYLE = stockTypeProperties() as CSSProperties;
 
 function isSection(value: string): value is Section {
-  return value === 'appearance' || value === 'coding' || value === 'data' || value === 'licenses';
+  return (
+    value === 'appearance' || value === 'coding' || value === 'integrations' || value === 'data' || value === 'licenses'
+  );
 }
 
 function SectionBody({ section }: { section: Section }): ReactElement {
@@ -39,6 +43,8 @@ function SectionBody({ section }: { section: Section }): ReactElement {
       return <AppearanceTab />;
     case 'coding':
       return <CodingTab />;
+    case 'integrations':
+      return <IntegrationsTab />;
     case 'data':
       return <DataTab />;
     case 'licenses':
@@ -46,7 +52,7 @@ function SectionBody({ section }: { section: Section }): ReactElement {
   }
 }
 
-/** `/settings`: Appearance (no `?section=`), Coding, Data and Licenses. Every setting applies at once. */
+/** `/settings`: Appearance (no `?section=`), Coding, Integrations, Data and Licenses. Every setting applies at once. */
 export default function Settings(): ReactElement {
   const [params, setSearch] = useSearchParams();
   const raw = params.get('section');

@@ -27,6 +27,7 @@ import { formatBytes } from '../../lib/format';
 import { startGmailSignIn } from '../../lib/gmail-connect';
 import { GMAIL } from '../../lib/gmail-strings';
 import type { GmailState } from '../../lib/gmail-types';
+import { GMAIL_SETTINGS_PATH } from '../../lib/gmail-view';
 import { gmailPageView, gmailRow, type GmailRowView, storeText } from '../../lib/gmail-view';
 import { PROVIDERS } from '../../lib/providers-strings';
 import type { ProviderId, ProvidersResponse, ProviderState, SearchProviderId } from '../../lib/providers-types';
@@ -869,14 +870,14 @@ function GmailPanel({ gmail, row, open }: { gmail: GmailState; row: GmailRowView
             <MenuItem
               label={gmail.email ?? ''}
               note={gmail.canSend ? undefined : GMAIL.menuReadOnly}
-              onSelect={() => navigate('/gmail')}
+              onSelect={() => navigate(GMAIL_SETTINGS_PATH)}
             />
           </>
         ) : view === 'keychain-error' ? null : (
           <MenuItem label={connectLabel} onSelect={() => void startGmailSignIn('connect', view === 'no-read')} />
         )}
         <MenuSeparator />
-        <MenuItem label={GMAIL.settings} note={GMAIL.settingsNote} onSelect={() => navigate('/gmail')} />
+        <MenuItem label={GMAIL.settings} note={GMAIL.settingsNote} onSelect={() => navigate(GMAIL_SETTINGS_PATH)} />
       </MenuList>
     </>
   );

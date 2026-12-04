@@ -199,3 +199,19 @@ modules, tokens, springs from `arc-x/motion/motion.ts`).
 | `pii-redaction.tsx` | `redaction-review.tsx` | Kept: one tinted summary cell per kind, the kind as a placeholder chip, the found value as a tinted mark that keeps the line wrapping. Gone: the playground, the editor, the detection in the page (the host finds and redacts; the page shows masked values only), the sample text and all copy. Added: rows with where, the text around the value and a Redacted or Keep choice; a locked row; a bulk choice per kind. |
 | `pii-redaction-data.ts`, `pii-redaction-marks.tsx`, `media.ts` | none | Not taken. |
 | `pii-redaction.module.css` | `redaction-review.module.css` | Kind colors from the app's tones, summary cells, chip, mark and row rules; tokens and `var()` durations. |
+
+`components/arc-x/connector-list/` is adapted from the Arc Pro component `connector-setup`. Like `update-card` it is
+Arc Pro source, licensed with the owner's Arc Pro plan, not MIT, and not vendored here; it follows the app's rules (CSS
+modules, tokens, springs from `arc-x/motion/motion.ts`).
+
+| | |
+|---|---|
+| Source | Arc Pro component `connector-setup` (https://uiarc.dev/components/connector-setup): `connector-setup.tsx`, `connector-setup-data.ts`, `connector-setup-marks.tsx`, `connector-setup.module.css` |
+| Taken | 2026-12-04 |
+| License | Arc Pro license (not MIT) |
+
+| Upstream file | Here | What changed |
+|---|---|---|
+| `connector-setup.tsx` | `connector-list.tsx` | Kept: the row (mark, name, a status line that crossfades in one grid cell, an action slot), the shimmer while live, the error line, the accent Connect and Retry, the Connected toggle with its chevron, the progress hairline, the details that spring open ("can" checks, then a foot row), the inline Keep / Disconnect question, the reduced-motion branch (`useStaticMotion`). Gone: the simulated OAuth flow and its phases, the sample apps, the search field and its empty state, the connected count, the scripted autoplay, the rolling sync number and all copy. It is controlled: the caller passes each row's line, action, progress and details. Added: a notice line under a row, a question note under Keep / Disconnect, one polite live region per row that stays quiet on load. |
+| `connector-setup.module.css` | `connector-list.module.css` | Rows, swap, actions, hairline, details, foot and footer rules; no header, search, count or empty rules. Lines wrap instead of ending in an ellipsis. Tokens and `var()` durations. |
+| `connector-setup-data.ts`, `connector-setup-marks.tsx` | none | Not taken. The marks are the app's own (`GithubMark`, lucide `Mail`). |
