@@ -41,6 +41,7 @@ import { CommandMenu } from './command-menu';
 import { globalCommands } from './commands';
 import { ConnectionBanner } from './connection-banner';
 import { routeCrumbs, useCurrentCrumbs } from './crumbs';
+import { GmailConnectDialog } from './gmail-connect-dialog';
 import { type Hotkey, focusPageSearch, useHotkeys } from './hotkeys';
 import { type LiveLocation, readLiveLocation } from './live-location';
 import { NAV_ROUTES } from './routes';
@@ -421,6 +422,7 @@ export function AppShell(): ReactElement {
       </motion.div>
       <CommandMenu open={paletteOpen} onOpenChange={setPaletteOpen} commands={commands} navigate={navigateTo} />
       <WhatsNew paletteOpen={paletteOpen} />
+      <GmailConnectDialog />
     </ScrollRootContext.Provider>
   );
 }
