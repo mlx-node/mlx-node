@@ -116,6 +116,7 @@ export const GMAIL = {
     failed: 'The sign-in failed. Nothing changed.',
   },
   startUnavailable: 'Gmail is not available in this build.',
+  startKeychain: 'The {store} cannot be reached. Nothing changed.',
   startFailed: 'Portato could not start the sign-in. Try again.',
   openFailed: 'The browser could not be opened. Copy the link and open it yourself.',
   toastConnected: 'Gmail connected · {email}',

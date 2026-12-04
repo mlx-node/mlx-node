@@ -9,7 +9,7 @@ import { DashboardApiError, mutate } from './api';
 import { fill } from './chat-strings';
 import { GMAIL } from './gmail-strings';
 import type { GmailSignInPurpose, GmailSignInReply, GmailState } from './gmail-types';
-import { type ConnectFlow, settleFlow, startedFlow } from './gmail-view';
+import { type ConnectFlow, settleFlow, startedFlow, storeText } from './gmail-view';
 import { toast } from './toast';
 
 export interface ConnectSnapshot {
@@ -90,7 +90,12 @@ export async function startGmailSignIn(purpose: GmailSignInPurpose, reconnect = 
       toast.info(GMAIL.toastAlready);
       return;
     }
-    const message = reason === 'gmail-unavailable' ? GMAIL.startUnavailable : GMAIL.startFailed;
+    const message =
+      reason === 'gmail-unavailable'
+        ? GMAIL.startUnavailable
+        : reason === 'keychain-unavailable'
+          ? storeText(GMAIL.startKeychain)
+          : GMAIL.startFailed;
     set({ flow: { phase: 'refused', purpose, message } });
   }
 }
