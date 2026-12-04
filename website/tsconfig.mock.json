@@ -1,0 +1,18 @@
+{
+  // The Control Panel mock against the app's own types, from the package sources (CI builds no dist).
+  "compilerOptions": {
+    "strict": true,
+    "noEmit": true,
+    "skipLibCheck": true,
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "target": "ES2022",
+    "lib": ["ESNext", "DOM", "DOM.Iterable"],
+    "jsx": "react-jsx",
+    "customConditions": ["@mlx-node/source"],
+    "allowImportingTsExtensions": true,
+    "resolveJsonModule": true,
+    "types": ["node", "vite-plus/client"]
+  },
+  "files": ["scripts/make-control-panel-mock.ts"]
+}
