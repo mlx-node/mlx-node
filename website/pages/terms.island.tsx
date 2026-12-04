@@ -135,8 +135,11 @@ export default function TermsPage() {
 
             <section className={s.section} aria-labelledby="contact">
               <h2 id="contact" className={s.heading}>
-                Contact
+                Who makes Portato
               </h2>
+              <p className={p.prose}>
+                Portato is made by one independent developer, not a company. In these terms, “we” means that developer.
+              </p>
               <p className={p.prose}>
                 Write to{' '}
                 <a className={c.link} href={`mailto:${CONTACT}`}>
