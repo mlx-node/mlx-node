@@ -1335,13 +1335,20 @@ export class GmailService implements GmailSource {
       else unsearched.push({ account: answer.account, code: answer.hits.error });
     }
     if (unsearched.length === answers.length) return formatErrorText(unsearched[0]!.code);
-    // Newest first across accounts; the date text sorts as its time, an unknown date last.
-    if (targets.length > 1) found.sort((a, b) => (a.hit.date < b.hit.date ? 1 : a.hit.date > b.hit.date ? -1 : 0));
+    // Newest first across accounts, by the full time; an unknown time last.
+    if (targets.length > 1) {
+      found.sort((a, b) => {
+        if (a.hit.at === b.hit.at) return 0;
+        if (a.hit.at === null) return 1;
+        if (b.hit.at === null) return -1;
+        return b.hit.at - a.hit.at;
+      });
+    }
     const kept = found.slice(0, request.max);
     for (const { account, hit } of kept) session.remember(hit.threadId, account);
     return searchText(
       request.query,
-      kept.map(({ account, hit }) => ({ ...hit, account: several ? account : null })),
+      kept.map(({ account, hit: { at: _at, ...hit } }) => ({ ...hit, account: several ? account : null })),
       several ? on : [],
       several ? unsearched : [],
     );

@@ -478,6 +478,18 @@ describe('the calls of mlx_gmail with several accounts on', () => {
     await h.service.close();
   });
 
+  it('a merged search orders by the full time, not the minute shown', async () => {
+    const h = await twoAccounts();
+    const minute = Date.UTC(2026, 11, 4, 12, 0);
+    h.google.mail.set(DANA, [{ id: 'd1', threadId: 'td1', at: minute + 1_000 }]);
+    h.google.mail.set(WORK, [{ id: 'w1', threadId: 'tw1', at: minute + 59_000 }]);
+    const result = parseGmailResultText(await ask(h, key(h), search(null, 1)));
+    if (result?.kind !== 'search') throw new Error('not a search');
+    // Both show the same minute; the later one, from the second account, wins.
+    expect(result.results.map((r) => [r.account, r.id])).toEqual([[WORK, 'w1']]);
+    await h.service.close();
+  });
+
   it('a read needs the account with several on, and reaches only that account', async () => {
     const h = await twoAccounts();
     const chat = key(h);

@@ -7,7 +7,7 @@
 
 import type { BrokerRequest } from '../gmail/broker-wire.js';
 import { googleRequest, list, record, text, type GoogleReply } from '../gmail/http.js';
-import { decodeEntities, header, messageText, messageTime } from '../gmail/message.js';
+import { decodeEntities, header, messageMs, messageText, messageTime } from '../gmail/message.js';
 import {
   formatErrorText,
   formatMessageBlock,
@@ -97,7 +97,7 @@ export async function readMail(
   if (!Array.isArray(hits)) return formatErrorText(hits.error);
   return searchText(
     request.query,
-    hits.map((hit) => ({ ...hit, account: null })),
+    hits.map(({ at: _at, ...hit }) => ({ ...hit, account: null })),
   );
 }
 
@@ -112,8 +112,8 @@ export function searchText(
   return out.length > SEARCH_MAX_CHARS ? formatErrorText('gmail-error') : out;
 }
 
-/** A search result of one account, before it is numbered and tagged. */
-export type SearchHit = Omit<GmailSearchItem, 'n' | 'account'>;
+/** A search result of one account, before it is numbered and tagged. `at`: its time in ms, for ordering only. */
+export type SearchHit = Omit<GmailSearchItem, 'n' | 'account'> & { at: number | null };
 
 async function get(
   token: string,
@@ -175,6 +175,7 @@ async function searchMail(token: string, query: string, max: number, deps: ReadD
         from: header(payload, 'From'),
         to: header(payload, 'To'),
         date: messageTime(message),
+        at: messageMs(message),
         subject: header(payload, 'Subject'),
         snippet: decodeEntities(text(message.snippet)),
       };
