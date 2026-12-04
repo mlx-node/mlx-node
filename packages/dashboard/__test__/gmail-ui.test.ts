@@ -68,6 +68,7 @@ function state(change: Partial<GmailState> = {}): GmailState {
     signIn: null,
     lastSignIn: null,
     cleanupPending: false,
+    sendsEnded: 0,
     ...change,
   };
 }

@@ -211,10 +211,14 @@ const NO_DRAFTS: ThreadDrafts = {
 
 export const GmailDraftsContext = createContext<ThreadDrafts>(NO_DRAFTS);
 
-/** The draft records of a conversation, read once it shows a draft card, and again on `reload`. */
+/**
+ * The draft records of a conversation, read once it shows a draft card, again on `reload`, and again when a Send of
+ * any window ends (`sendsEnded`, pushed with the host state), so a draft read as `sending` shows how it ended.
+ */
 export function useThreadDrafts(conversationId: string | null, hasDraft: boolean): ThreadDrafts {
   const [records, setRecords] = useState<{ id: string; drafts: Record<string, GmailDraftRecord> } | null>(null);
   const [nonce, setNonce] = useState(0);
+  const sendsEnded = useChatHost().state?.gmail.sendsEnded ?? 0;
   const want = hasDraft && conversationId !== null ? conversationId : null;
 
   useEffect(() => {
@@ -231,7 +235,7 @@ export function useThreadDrafts(conversationId: string | null, hasDraft: boolean
     return () => {
       live = false;
     };
-  }, [want, nonce]);
+  }, [want, nonce, sendsEnded]);
 
   const put = useCallback(
     (callId: string, record: GmailDraftRecord): void => {
@@ -319,10 +323,13 @@ export function GmailDraftCard({ entry, draft }: { entry: ToolEntry; draft: Gmai
   const bodyId = useId();
   const { conversationId, put, drop, reload } = drafts;
 
+  const loaded = drafts.records !== null;
   useEffect(() => {
     if (record !== undefined && (phase.kind !== 'done' || phase.record !== record))
       dispatch({ type: 'record', record });
-  }, [record, phase]);
+    // The Send it read as `sending` ended with no record: Gmail refused it, and the draft is open again.
+    else if (record === undefined && loaded) dispatch({ type: 'cleared' });
+  }, [record, phase, loaded]);
 
   useEffect(() => {
     if (ran.current === phase || conversationId === null) return;

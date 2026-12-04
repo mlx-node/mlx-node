@@ -70,6 +70,11 @@ export interface GmailState {
    * saving that could not finish yet. Portato tries again at start and on the next Disconnect or Connect.
    */
   cleanupPending: boolean;
+  /**
+   * How many Sends of this app run have ended (sent, refused or unknown). The page reads a conversation's draft
+   * records again when it changes, so a card that read `sending` (after a reload) shows how the Send ended.
+   */
+  sendsEnded: number;
 }
 
 /** `POST /api/gmail/connect`, `/connect/open` and `/allow-send`. `opened`: the app opened the system browser itself. */

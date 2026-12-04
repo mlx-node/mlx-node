@@ -16,6 +16,7 @@ import { SCOPE_READ, SCOPE_SEND } from '../src/chat/gmail-account/oauth.js';
 import { MemoryGmailSecretStore, type GmailSecretStore } from '../src/chat/gmail-account/secrets.js';
 import { GmailService, type GmailServiceOptions } from '../src/chat/gmail-account/service.js';
 import { writeGmailSettings, defaultGmailSettings } from '../src/chat/gmail-account/settings.js';
+import type { GmailDraftsResponse } from '../src/chat/gmail-account/types.js';
 import { redactText, REDACTED } from '../src/chat/redact.js';
 
 const OAUTH = 'http://127.0.0.1:9';
@@ -40,8 +41,8 @@ class FakeGoogle {
   exchangeGate: Promise<void> | null = null;
   /** While set, `messages.send` waits for it, then answers as `send` says. */
   sendGate: Promise<void> | null = null;
-  /** `lost`: Gmail takes the message, but the answer never comes back. */
-  send: 'ok' | 'lost' | 'server-error' = 'ok';
+  /** `lost`: Gmail takes the message, but the answer never comes back. `refused`: a 400, it did not take it. */
+  send: 'ok' | 'lost' | 'server-error' | 'refused' = 'ok';
   /** Messages Gmail took. */
   delivered = 0;
   revoke: 'ok' | 'down' = 'ok';
@@ -121,6 +122,7 @@ class FakeGoogle {
     }
     if (url.origin === GMAIL && url.pathname === '/gmail/v1/users/me/messages/send') {
       if (this.send === 'server-error') return this.reply(500, {});
+      if (this.send === 'refused') return this.reply(400, {});
       this.delivered += 1;
       if (this.send === 'lost') throw new TypeError('socket hang up');
       return this.reply(200, {
@@ -870,6 +872,45 @@ describe('Send and Discard of one draft', () => {
     expect(await reason(h.service.discard('conv-t', 'call_1'))).toBe('sending');
     gate.open();
     expect((await sending).draft.state).toBe('sent');
+    await h.service.close();
+  });
+
+  it('the end of a Send is pushed with the state, after its hold is gone, so a page reads the record again', async () => {
+    const h = harness();
+    await connected(h);
+    const reads: Array<Promise<GmailDraftsResponse>> = [];
+    h.service.attach({
+      servedChanged: () => {},
+      stateChanged: () => {
+        reads.push(h.service.draftsOf('conv-p'));
+      },
+    });
+    const ended = h.service.state().sendsEnded;
+    const input = { to: 'sam@example.com', subject: 's', body: 'b' };
+
+    const gate = opened();
+    h.google.sendGate = gate.gate;
+    const sending = h.service.send('conv-p', 'call_1', input);
+    await until(() => h.google.sends() === 1);
+    expect((await h.service.draftsOf('conv-p')).drafts.call_1?.state).toBe('sending');
+    // A refused Discard of the held draft is not the end of a Send.
+    expect(await reason(h.service.discard('conv-p', 'call_1'))).toBe('sending');
+    expect(h.service.state().sendsEnded).toBe(ended);
+    reads.length = 0;
+    gate.open();
+    await sending;
+    expect(h.service.state().sendsEnded).toBe(ended + 1);
+    expect(reads).toHaveLength(1);
+    expect((await reads[0]!).drafts.call_1?.state).toBe('sent');
+
+    // Gmail refuses: the record goes, the draft is open again, and that end is pushed too.
+    h.google.sendGate = null;
+    h.google.send = 'refused';
+    reads.length = 0;
+    expect(await reason(h.service.send('conv-p', 'call_2', input))).toBe('refused');
+    expect(h.service.state().sendsEnded).toBe(ended + 2);
+    expect(reads).toHaveLength(1);
+    expect((await reads[0]!).drafts.call_2).toBeUndefined();
     await h.service.close();
   });
 });

@@ -176,6 +176,8 @@ export class GmailService implements GmailSource {
   private keychainTimer: ReturnType<typeof setTimeout> | null = null;
   /** By `conversation\ncall`: the Send, Discard or Mark as not sent that holds the draft. */
   private readonly drafting = new Map<string, DraftHold>();
+  /** Sends of this run that ended: `GmailState.sendsEnded`. */
+  private sendsEnded = 0;
   /** Send, Discard and Mark as not sent in flight: their draft records are written outside the lock. */
   private readonly routes = new Set<Promise<unknown>>();
   private chain: Promise<void> = Promise.resolve();
@@ -298,6 +300,7 @@ export class GmailService implements GmailSource {
           : { purpose: sign.purpose, authUrl: sign.url, startedAt: sign.startedAt, expiresAt: sign.expiresAt },
       lastSignIn: this.lastSignIn === null ? null : { ...this.lastSignIn },
       cleanupPending: s.cleanup,
+      sendsEnded: this.sendsEnded,
     };
   }
 
@@ -527,6 +530,10 @@ export class GmailService implements GmailSource {
     this.drafting.set(key, hold);
     const release = (): void => {
       if (this.drafting.get(key) === hold) this.drafting.delete(key);
+      if (kind !== 'send') return;
+      // A page that read this draft as `sending` reads the records again.
+      this.sendsEnded += 1;
+      this.hooks.stateChanged();
     };
     let running: Promise<T>;
     try {

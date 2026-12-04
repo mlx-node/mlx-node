@@ -180,9 +180,16 @@ export type DraftEvent =
   /** Mark as not sent, only from a draft whose delivery is unknown. */
   | { type: 'reopen' }
   /** The record is gone: the draft is open to edit and send again. */
-  | { type: 'reopened' };
+  | { type: 'reopened' }
+  /** The drafts route has no record for a draft read as `sending`: that Send ended and the draft is open again. */
+  | { type: 'cleared' };
 
 export const DRAFT_START: DraftPhase = { kind: 'editing', failure: null };
+
+/** The drafts route read this draft as `sending`: a Send is going on, maybe of this card before a records read. */
+function isSendingRecord(phase: DraftPhase): boolean {
+  return phase.kind === 'done' && phase.record.state === 'sending';
+}
 
 /**
  * One step of the card. Only `tick` past the countdown moves to `sending`, and only from `counting`, so Undo before
@@ -200,6 +207,8 @@ export function draftStep(phase: DraftPhase, event: DraftEvent): DraftPhase {
         : phase;
     case 'reopened':
       return phase.kind === 'reopening' ? DRAFT_START : phase;
+    case 'cleared':
+      return isSendingRecord(phase) ? DRAFT_START : phase;
     case 'send':
       return phase.kind === 'editing' ? { kind: 'counting', startedAt: event.now } : phase;
     case 'undo':
@@ -208,7 +217,7 @@ export function draftStep(phase: DraftPhase, event: DraftEvent): DraftPhase {
       return phase.kind === 'counting' && event.now - phase.startedAt >= UNDO_MS ? { kind: 'sending' } : phase;
     case 'failed':
       if (phase.kind === 'reopening') return { kind: 'done', record: phase.record };
-      return phase.kind === 'sending' || phase.kind === 'discarding'
+      return phase.kind === 'sending' || phase.kind === 'discarding' || isSendingRecord(phase)
         ? { kind: 'editing', failure: event.failure }
         : phase;
     case 'discard':

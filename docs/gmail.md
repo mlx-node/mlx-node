@@ -137,7 +137,7 @@ sees `connecting → connected` with no polling):
   email: string | null; canRead: boolean; canSend: boolean; checkedAt: number | null;
   useInChat: boolean; useInWork: boolean; askBeforeWeb: boolean;
   signIn: { purpose: 'connect' | 'allow-send'; authUrl: string; startedAt: number; expiresAt: number } | null;
-  cleanupPending: boolean;
+  cleanupPending: boolean; sendsEnded: number;
   lastSignIn: { purpose; outcome: 'connected' | 'send-allowed' | 'refused' | 'blocked' | 'timed-out' | 'cancelled'
     | 'wrong-account' | 'keychain' | 'failed'; at: number } | null;
 }
@@ -167,7 +167,8 @@ sees `connecting → connected` with no polling):
   it did not take the message: the record goes and the draft is open again. A sent record keeps To, Cc, Subject and body exactly as the send route got them, so a
   reload shows what was sent, not the model's draft. The file of a conversation stays under 8 MiB: past it, the oldest
   sent records lose `cc`, `subject` and `body` (never their state and ids), and the card shows the model's draft for
-  them. A reload reads the records with the drafts route. Gmail's "Open in Gmail" link:
+  them. A reload reads the records with the drafts route, and reads them again when `sendsEnded` (Sends of this run that
+  ended) changes, so a card that read `sending` shows how the Send ended. Gmail's "Open in Gmail" link:
   `https://mail.google.com/mail/u/0/#all/<messageId>`.
 - Send, Discard and Mark as not sent of one draft hold it one at a time; the hold is taken before anything is awaited,
   so of two that race one runs and the other is refused (`sending`, `discarding`).

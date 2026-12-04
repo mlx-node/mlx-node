@@ -30,6 +30,7 @@ const BASE = {
   signIn: null,
   lastSignIn: null,
   cleanupPending: false,
+  sendsEnded: 0,
 };
 
 function gmail(change: Partial<GmailState> = {}): GmailState {
