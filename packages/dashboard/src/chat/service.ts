@@ -51,7 +51,7 @@ import {
   readPdfCommand,
 } from './agent/pdf-tool.js';
 import type { PdfFacts } from './agent/permissions.js';
-import { ALLOW_ONCE_OPTION_ID, chatPrompt, REJECT_ONCE_OPTION_ID } from './agent/profiles.js';
+import { ALLOW_ONCE_OPTION_ID, type ChatPromptSkills, REJECT_ONCE_OPTION_ID } from './agent/profiles.js';
 import { tempRoots, type AllowedRoot } from './agent/roots.js';
 import { MODEL_SELECT_MAX_MS, preloadModel, UNLOAD_MAX_MS, unloadModels } from './agent/select-model.js';
 import { visibleText } from './agent/visible-text.js';
@@ -130,7 +130,7 @@ import {
   type QueuePatchInput,
   type RewindInput,
 } from './route-input.js';
-import { defaultSkillsDir, readChatSkill, readHelpSkill } from './skills/manifest.js';
+import { defaultSkillsDir, readChatHelp, readChatSkill } from './skills/manifest.js';
 import { stepLevel } from './thinking-levels.js';
 import { agentTitle, promptTitle, resolveTitle } from './titles.js';
 import {
@@ -619,13 +619,13 @@ export class ChatService {
         }),
     });
     const skillsDir = options.skillsDir ?? defaultSkillsDir();
-    let prompt: string | undefined;
+    let chatSkills: ChatPromptSkills | undefined;
     try {
-      prompt = chatPrompt({ help: readHelpSkill(skillsDir), web: readChatSkill(skillsDir) });
+      chatSkills = { help: readChatHelp(skillsDir), web: readChatSkill(skillsDir) };
     } catch {
-      prompt = undefined;
+      chatSkills = undefined;
     }
-    this.chatSkillOk = prompt !== undefined;
+    this.chatSkillOk = chatSkills !== undefined;
     this.chatReader = new AgentSessionsReader({ agentHome: options.paths.chatAgent, origin: 'chat' });
     const home = options.homeDir ?? homedir();
     const workHome = options.workAgentHome ?? agentConfigDir();
@@ -668,7 +668,7 @@ export class ChatService {
       chat: new AgentHost({
         ...common,
         mode: 'chat',
-        chatPrompt: prompt,
+        chatSkills,
         webServer: options.webServer ?? { command: process.execPath, script: webServerScript() },
         extraCaCerts: options.extraCaCerts,
         username: options.username,

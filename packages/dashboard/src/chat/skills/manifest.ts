@@ -13,9 +13,10 @@ export const MAX_SKILL_FILE_BYTES = 64 * 1024;
 export const MAX_BUNDLE_FILES = 40;
 export const CHAT_SKILL_BUNDLE = 'chat-web';
 export const CHAT_SKILL_FILE = 'skills/web-tools/SKILL.md';
-/** The Portato help skill: its body is in the Chat prompt, and Work gets the whole bundle as a plugin dir. */
+/** The Portato help bundle: `chat.md` goes into the Chat prompt, and Work gets the whole bundle as a plugin dir. */
 export const HELP_SKILL_BUNDLE = 'portato';
 export const HELP_SKILL_FILE = 'skills/portato-help/SKILL.md';
+export const CHAT_HELP_FILE = 'skills/portato-help/references/chat.md';
 
 export interface BundleFile {
   path: string;
@@ -207,4 +208,9 @@ export function readChatSkill(skillsDir: string = defaultSkillsDir()): string {
 /** The bundled Portato help skill text, checked against the manifest. */
 export function readHelpSkill(skillsDir: string = defaultSkillsDir()): string {
   return readBundledText(HELP_SKILL_BUNDLE, HELP_SKILL_FILE, skillsDir);
+}
+
+/** The bundled Chat-only Portato help text, checked against the manifest. */
+export function readChatHelp(skillsDir: string = defaultSkillsDir()): string {
+  return readBundledText(HELP_SKILL_BUNDLE, CHAT_HELP_FILE, skillsDir);
 }

@@ -547,7 +547,7 @@ function commandRows(session) {
   const rows = BUILTINS.filter((b) => gates.includes(b.gate)).map((b) => ({
     name: b.name,
     description: b.description,
-    input: b.hint === null ? null : { hint: b.hint },
+    ...(b.hint === null ? {} : { input: { hint: b.hint } }),
     ...(b.name === 'deep-research' ? { _meta: { workflowSource: 'builtin' } } : {}),
   }));
   for (const skill of c.skills ?? []) {
@@ -555,7 +555,7 @@ function commandRows(session) {
     rows.push({
       name: skill.name,
       description: skill.description ?? '',
-      input: skill.hint === undefined ? null : { hint: skill.hint },
+      ...(skill.hint === undefined ? {} : { input: { hint: skill.hint } }),
       _meta: {
         scope,
         path: `/skills/${skill.name}/SKILL.md`,

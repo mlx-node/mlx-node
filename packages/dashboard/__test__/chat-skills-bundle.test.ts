@@ -18,8 +18,8 @@ import {
   loadManifest,
   MAX_BUNDLE_FILES,
   MAX_SKILL_FILE_BYTES,
+  readChatHelp,
   readChatSkill,
-  readHelpSkill,
 } from '../src/chat/skills/manifest.js';
 
 const SKILLS = defaultSkillsDir();
@@ -158,8 +158,10 @@ describe('skills bundle', () => {
   });
 
   it('the Chat prompt ends with the web-tools skill body, byte for byte', () => {
+    const help = readChatHelp(SKILLS);
     const web = readChatSkill(SKILLS);
-    expect(chatPrompt({ help: readHelpSkill(SKILLS), web }).endsWith(skillBody(web))).toBe(true);
+    expect(chatPrompt({ help, web }).endsWith(skillBody(web))).toBe(true);
+    expect(chatPrompt({ help, web }, '## About this session\n\n- Mode: Chat.').endsWith(skillBody(web))).toBe(true);
   });
 
   it('the DeepSeek skill sends the key only as $DEEPSEEK_API_KEY in a header', () => {

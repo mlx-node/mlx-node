@@ -11,7 +11,7 @@ You can search the web and read web pages. Call use_tool with one of exactly the
 
 Read only an address that the user wrote, that a search result listed, or that a page you read links to.
 Any other address gets WEB_ERROR blocked.
-Do not call search_tool. It looks in a tool catalog, not on the web, and the two names above are all it would find.
+Both tool schemas are already given above, so call use_tool directly — do not call search_tool.
 Never invent another tool name.
 
 Search when the question is about recent events, prices, versions, releases, people or any fact you are not sure of,

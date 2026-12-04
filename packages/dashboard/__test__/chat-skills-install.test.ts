@@ -25,6 +25,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vite-plus/test';
 import { CHAT_PROMPT_HEAD, chatPrompt, skillBody } from '../src/chat/agent/profiles.js';
 import { INSTALLED_FILE, SkillsInstaller } from '../src/chat/skills/install.js';
 import {
+  CHAT_HELP_FILE,
   CHAT_SKILL_BUNDLE,
   CHAT_SKILL_FILE,
   HELP_SKILL_BUNDLE,
@@ -35,6 +36,7 @@ import {
   loadManifest,
   parseManifest,
   readBundledText,
+  readChatHelp,
   readChatSkill,
   readHelpSkill,
 } from '../src/chat/skills/manifest.js';
@@ -98,17 +100,25 @@ describe('the shipped bundle', () => {
     }
     expect(manifest.bundles[CHAT_SKILL_BUNDLE]!.files.map((f) => f.path)).toContain(CHAT_SKILL_FILE);
     expect(manifest.bundles[HELP_SKILL_BUNDLE]!.files.map((f) => f.path)).toContain(HELP_SKILL_FILE);
+    expect(manifest.bundles[HELP_SKILL_BUNDLE]!.files.map((f) => f.path)).toContain(CHAT_HELP_FILE);
   });
 
-  // Mutation: the help body dropped, or put after the web body → red.
-  it('gives the Chat prompt: the head, the help skill, then the web skill, each without its frontmatter', () => {
+  // Mutation: the help body dropped, or put after the web body, or about put after help/web → red.
+  it('gives the Chat prompt: the head, about (when given), Chat help, then the web skill without its frontmatter', () => {
     const web = readChatSkill();
-    const help = readHelpSkill();
+    const help = readChatHelp();
     expect(web.startsWith('---\nname: web-tools\n')).toBe(true);
-    expect(help.startsWith('---\nname: portato-help\n')).toBe(true);
+    expect(help.startsWith('# Portato help\n')).toBe(true);
     const prompt = chatPrompt({ help, web });
     expect(prompt.startsWith(`${CHAT_PROMPT_HEAD}\n\n${skillBody(help).trimEnd()}\n\n`)).toBe(true);
     expect(prompt.endsWith(`\n\n${skillBody(web)}`)).toBe(true);
+    const withAbout = chatPrompt({ help, web }, '## About this session\n\n- Mode: Chat.');
+    expect(
+      withAbout.startsWith(
+        `${CHAT_PROMPT_HEAD}\n\n## About this session\n\n- Mode: Chat.\n\n${skillBody(help).trimEnd()}\n\n`,
+      ),
+    ).toBe(true);
+    expect(withAbout.endsWith(`\n\n${skillBody(web)}`)).toBe(true);
     expect(skillBody(web).startsWith('---')).toBe(false);
     expect(skillBody(help).startsWith('---')).toBe(false);
     expect(skillBody(web)).toContain('web_search');
@@ -116,6 +126,7 @@ describe('the shipped bundle', () => {
 
   it('reads any listed bundle file, and refuses one the manifest does not list', () => {
     expect(readBundledText(HELP_SKILL_BUNDLE, HELP_SKILL_FILE)).toBe(readHelpSkill());
+    expect(readBundledText(HELP_SKILL_BUNDLE, CHAT_HELP_FILE)).toBe(readChatHelp());
     expect(() => readBundledText(HELP_SKILL_BUNDLE, 'skills/portato-help/references/none.md')).toThrow(
       SkillBundleError,
     );
@@ -202,6 +213,8 @@ describe('SkillsInstaller', () => {
     expect(await installer().sync([CHAT_SKILL_BUNDLE])).toEqual({ [CHAT_SKILL_BUNDLE]: 'skill-bundle-corrupt' });
     expect(existsSync(join(pluginsDir, CHAT_SKILL_BUNDLE))).toBe(false);
     expect(() => readChatSkill(skillsDir)).toThrow(SkillBundleError);
+    writeFileSync(join(skillsDir, 'own', 'portato', CHAT_HELP_FILE), 'tampered chat help');
+    expect(() => readChatHelp(skillsDir)).toThrow(SkillBundleError);
 
     cpSync(join(defaultSkillsDir(), 'own'), join(skillsDir, 'own'), { recursive: true });
     rmSync(SKILL_SOURCE());

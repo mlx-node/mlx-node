@@ -246,6 +246,8 @@ describe('delegate agent arguments', () => {
     try {
       await run(['--help'], { launch });
       expect(stdout).toHaveBeenCalledWith(expect.stringContaining('Usage: mlx delegate'));
+      expect(stdout).toHaveBeenCalledWith(expect.stringContaining('Uses MLX Agent'));
+      expect(stdout).not.toHaveBeenCalledWith(expect.stringContaining('grok build'));
       expect(launch).toHaveBeenCalledWith({ argv: ['--help'], needsServer: false });
       expect(process.exitCode).toBe(0);
     } finally {

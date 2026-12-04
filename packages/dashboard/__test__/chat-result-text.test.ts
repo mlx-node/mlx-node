@@ -119,5 +119,9 @@ describe('web result text', () => {
     const server = readFileSync(fileURLToPath(new URL('../src/chat/web/result-text.ts', import.meta.url)));
     const page = readFileSync(fileURLToPath(new URL('../ui/src/lib/web-result-text.ts', import.meta.url)));
     expect(page.equals(server)).toBe(true);
+    expect(WEB_ERROR_SENTENCES['not-configured']).toContain('on the Web Search page');
+    expect(WEB_ERROR_SENTENCES['key-rejected']).toContain('on the Web Search page');
+    expect(WEB_ERROR_SENTENCES.offline).toContain('This computer seems to be offline.');
+    expect(WEB_ERROR_SENTENCES.offline).not.toContain('Mac');
   });
 });

@@ -41,7 +41,7 @@ function fetchThrough(
     modelId: 'm',
     webServer,
     web,
-    prompt: '',
+    skills: { help: '', web: '' },
     about: '',
     pluginDir: '',
     ledgerFile,

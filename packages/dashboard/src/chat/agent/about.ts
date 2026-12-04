@@ -1,6 +1,6 @@
 /**
- * The "About this session" block: what the app knows when a session starts, added to the end of the Chat prompt and
- * to the start of Work's rules. A fact the app does not have is left out, never guessed. Never the engine url or token.
+ * The "About this session" block: what the app knows when a session starts, placed near the start of the Chat prompt
+ * and at the start of Work's rules. A fact the app does not have is left out, never guessed. Never the engine url or token.
  */
 
 import { arch, cpus, release, totalmem } from 'node:os';
@@ -102,17 +102,16 @@ function memoryText(bytes: number | null): string | null {
 export function aboutSession(input: AboutInput): string {
   const version = oneLine(input.appVersion);
   const app = version === '' || version === '0.0.0' ? 'Portato' : `Portato ${version}`;
-  const lines = [
-    `- You are the built-in agent of ${app}. You are not Grok, and you are not made by xAI.`,
-    `- Mode: ${input.mode === 'chat' ? 'Chat' : 'Work'}.`,
-  ];
+  const lines = [`- You are the built-in agent of ${app}.`, `- Mode: ${input.mode === 'chat' ? 'Chat' : 'Work'}.`];
   const machine = [osName(input.machine), oneLine(input.machine.arch)];
   const chip = input.machine.chip === null ? '' : oneLine(input.machine.chip);
   if (chip !== '') machine.push(chip);
   const memory = memoryText(input.machine.memoryBytes);
   if (memory !== null) machine.push(memory);
   lines.push(`- Computer: ${machine.filter((part) => part !== '').join(', ')}.`);
-  lines.push(`- Model at the start of this conversation: ${oneLine(input.modelId)}. The user can switch models later.`);
+  lines.push(
+    `- Model at the start of this conversation: ${oneLine(input.modelId)}. If the user switches models later, a "Model switched" note names the active model.`,
+  );
   lines.push(...modelLines(input));
   return `${ABOUT_HEADING}\n\n${lines.join('\n')}`;
 }
