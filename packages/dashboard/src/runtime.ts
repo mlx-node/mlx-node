@@ -45,6 +45,9 @@ import type { EndpointReader } from './chat/agent/endpoint.js';
 import { needsLoginPath, resolveLoginPath, withLoginPath } from './chat/agent/login-path.js';
 import type { AllowedRoot } from './chat/agent/roots.js';
 import { createMessage } from './chat/agent/select-model.js';
+import { readGoogleClient, type GoogleClient } from './chat/gmail-account/oauth.js';
+import { KeyringGmailSecretStore, type GmailSecretStore } from './chat/gmail-account/secrets.js';
+import { GmailService } from './chat/gmail-account/service.js';
 import { chatPaths, defaultChatRoot } from './chat/paths.js';
 import { KeyringSecretStore, type SecretStore } from './chat/providers/secrets.js';
 import { ProvidersService } from './chat/providers/service.js';
@@ -106,6 +109,18 @@ export interface ChatRuntimeOptions {
   secrets?: SecretStore;
   /** Provider origins for key checks. Default: the fixed provider hosts. The dev harness passes loopback fakes. */
   providerBaseUrls?: Partial<Record<ProviderId, string>>;
+  /**
+   * Gmail. `client`: the Google client; default from `PORTATO_GOOGLE_CLIENT_ID` / `PORTATO_GOOGLE_CLIENT_SECRET` of
+   * this process (null: Gmail is unavailable). `secrets`: default the Keychain. `oauthBase` / `gmailBase` / `fetch`:
+   * tests pass loopback fakes.
+   */
+  gmail?: {
+    client?: GoogleClient | null;
+    secrets?: GmailSecretStore;
+    oauthBase?: string;
+    gmailBase?: string;
+    fetch?: typeof fetch;
+  };
   /** Runs `mlx agent update` for the install action. */
   installAgent?: () => Promise<void>;
   /** Work: the user's home. */
@@ -200,6 +215,11 @@ export interface DashboardRuntimeOptions {
   exportNames?: Partial<ScrubSystem>;
   /** Shows a saved export in Finder, through MAIN. Without it `POST /api/app/reveal` answers 503 and the page hides the button. */
   revealControl?: (path: string) => void;
+  /**
+   * Gmail's sign-in, through MAIN: open the Google page in the system browser, and bring the window to the front when
+   * it is done. Without it the reply says `opened: false` and the page opens the link itself.
+   */
+  gmailControl?: (message: { action: 'open'; url: string } | { action: 'focus' }) => void;
 }
 
 /** One API call, addressed the way `fetch` would address it. */
@@ -437,6 +457,23 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
       return chatOpts.workPath === undefined ? readPathEnv(base) : chatOpts.workPath(base, workHome);
     },
   });
+  const gmailOpts = chatOpts.gmail ?? {};
+  const gmailControl = opts.gmailControl;
+  const gmail = new GmailService({
+    paths: { settings: paths.gmail, tokenFile: paths.gmailToken, drafts: paths.gmailDrafts },
+    client: gmailOpts.client === undefined ? readGoogleClient(process.env) : gmailOpts.client,
+    secrets: gmailOpts.secrets ?? new KeyringGmailSecretStore(),
+    oauthBase: gmailOpts.oauthBase,
+    gmailBase: gmailOpts.gmailBase,
+    fetch: gmailOpts.fetch,
+    ...(gmailControl === undefined
+      ? {}
+      : {
+          openBrowser: (url: string) => gmailControl({ action: 'open', url }),
+          focusApp: () => gmailControl({ action: 'focus' }),
+        }),
+  });
+  void gmail.start().catch(() => {});
   const github = new GithubService({ base: workBase, home: workHome, loginPath: workLoginPath, ...opts.github });
   const readEndpoint = chatOpts.readEndpoint ?? (() => readDesktopEndpoint());
   const chat = new ChatService({
@@ -457,6 +494,7 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
     },
     contextSizes: chatOpts.contextSizes ?? metricsContextDir(),
     providers,
+    gmail,
     live,
     clientVersion: dashboardVersion(),
     webServer: { command: chatOpts.node?.command ?? webServerCommand(), script: webServerScript() },
@@ -502,6 +540,7 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
     live,
     chat,
     providers,
+    gmail,
     systemone,
     github,
     hostGpu,
@@ -566,6 +605,8 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
       // orphan a partial, potentially multi-GB `.staging` tree, nor let a
       // background job publish a model after the runtime is considered closed.
       await Promise.all([downloads.shutdown(), codingAgents.close(), chat.close(), systemone.close()]);
+      // After the agents: the token file goes with the app.
+      await gmail.close();
       // `clearInterval` only stops FUTURE ticks: a rescan already in flight kept
       // running while the database closed underneath it, which only ever looked
       // harmless because the ingest catch swallowed the resulting "database is

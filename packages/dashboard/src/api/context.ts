@@ -18,6 +18,7 @@ import type { CatalogGpuInfo } from '@mlx-node/agent/catalog';
 
 import type { AgentSessionsReader } from '../agent-sessions/reader.js';
 import type { AppUpdateAction, AppUpdateFeed } from '../app-update.js';
+import type { GmailService } from '../chat/gmail-account/service.js';
 import type { WorkIndex } from '../chat/index-file.js';
 import type { ProvidersService } from '../chat/providers/service.js';
 import type { ChatService } from '../chat/service.js';
@@ -97,6 +98,8 @@ export interface MainApiContext extends ApiPaths {
   chat?: ChatService;
   /** Web search providers: selection, keys, skill folders. */
   providers?: ProvidersService;
+  /** Gmail: the sign-in, the switches, Send. */
+  gmail?: GmailService;
   /** System One (Clairic + CLEF) async job runner and history. */
   systemone?: SystemOneService;
   /** The GitHub CLI: sign-in state and link lookups, in memory only. */

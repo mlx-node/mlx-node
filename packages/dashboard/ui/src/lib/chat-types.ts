@@ -1,6 +1,7 @@
 /** Wire shapes of Chat and Work: the SPA's copy of `src/chat/types.ts`, pinned equal by type. */
 
 import type { UserAttachment } from '../../../src/chat/attachment-rule.js';
+import type { GmailState } from './gmail-types';
 import type { KeyCheck, ProviderId, SearchProviderId } from './providers-types';
 import type { TranscriptEntry, TurnMetric } from './types';
 
@@ -1080,6 +1081,8 @@ export interface ChatHostState {
     fetch: ProviderId | null;
     applyPending: boolean;
   };
+  /** Gmail: the same state `GET /api/gmail` answers, pushed on every change (a sign-in that ends, a switch). */
+  gmail: GmailState;
   /**
    * `waiting`: an interaction is open; `asks`: how many are. `background`: engine work (a workflow run, a wake turn, a
    * helper) or a history op is live; `helpers`: a subagent of the conversation's own runs; `tasks`: its live commands
