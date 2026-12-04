@@ -22,6 +22,7 @@ import { fileURLToPath } from 'node:url';
 import { packager } from '@electron/packager';
 
 import { LINUX_CUDA_INCLUDE_DIRS } from '../../core/linux-cuda-include.js';
+import { bundleGoogleClient, bundledGoogleClientLine } from '../src/google-client.js';
 import { apparmorProfile, buildLinuxDeb, verifyLinuxDeb } from './linux-deb.js';
 import {
   assertLinuxAppRuntimeAssets,
@@ -183,6 +184,8 @@ async function packageApp(appVersion: string, release: boolean): Promise<string>
   cpSync(join(resources, 'web'), join(resources, 'www'), { recursive: true });
   rmSync(join(resources, 'web'), { recursive: true, force: true });
   writeFileSync(join(resources, 'apparmor-profile'), apparmorProfile());
+  // Gmail's Google client, from this build's env. Without it the app still ships, and Gmail reads as unavailable.
+  console.log(bundledGoogleClientLine(bundleGoogleClient(resources, process.env)));
   if (release) writeUpdaterConfig(resources);
   return packagedPath;
 }

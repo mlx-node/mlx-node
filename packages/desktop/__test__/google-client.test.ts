@@ -3,9 +3,15 @@
  * handed to the Control Panel as the two variables. Nothing set: nothing bundled.
  */
 
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
 import { describe, expect, it } from 'vite-plus/test';
 
 import {
+  bundleGoogleClient,
+  GOOGLE_CLIENT_FILE,
   googleClientEnv,
   googleClientFileText,
   googleClientFromEnv,
@@ -38,5 +44,39 @@ describe('the bundled Google client', () => {
     expect(
       buildControlPanelEnv({ baseEnv: { PATH: '/bin' }, modelsDir: null }).PORTATO_GOOGLE_CLIENT_ID,
     ).toBeUndefined();
+  });
+});
+
+describe('the packagers', () => {
+  const env = { PORTATO_GOOGLE_CLIENT_ID: 'id.apps.googleusercontent.com', PORTATO_GOOGLE_CLIENT_SECRET: 'GOCSPX-s' };
+
+  it('write the file from the build env, and remove an old one when the env has none', () => {
+    const resources = mkdtempSync(join(tmpdir(), 'mlx-google-client-'));
+    const file = join(resources, GOOGLE_CLIENT_FILE);
+    expect(bundleGoogleClient(resources, env)).toBe(true);
+    expect(parseGoogleClientFile(readFileSync(file, 'utf8'))).toEqual({
+      clientId: 'id.apps.googleusercontent.com',
+      clientSecret: 'GOCSPX-s',
+    });
+    expect(bundleGoogleClient(resources, {})).toBe(false);
+    expect(existsSync(file)).toBe(false);
+    writeFileSync(file, 'stale');
+    expect(bundleGoogleClient(resources, { PORTATO_GOOGLE_CLIENT_ID: 'id' })).toBe(false);
+    expect(existsSync(file)).toBe(false);
+  });
+
+  // MAIN reads `process.resourcesPath/google-oauth.json` on every platform: each packager writes it into the packaged
+  // app's resources folder, from the build's own env.
+  it.each(['package.ts', 'package-windows.ts', 'package-linux.ts'])('%s bundles the client', (script) => {
+    const source = readFileSync(join(import.meta.dirname, '..', 'scripts', script), 'utf8');
+    expect(source.split('bundleGoogleClient(resources, process.env)').length - 1).toBe(1);
+    if (script === 'package-windows.ts') {
+      // The `--app-only` phase (packageApp) writes it, so the signed directory and setup.exe / MSIX carry it.
+      const packageApp = source.slice(
+        source.indexOf('async function packageApp('),
+        source.indexOf('async function main('),
+      );
+      expect(packageApp).toContain('bundleGoogleClient(resources, process.env)');
+    }
   });
 });

@@ -35,6 +35,7 @@ import { fileURLToPath } from 'node:url';
 import { packager } from '@electron/packager';
 
 import { APP_NAME, APP_PUBLISHER } from '../src/app-name.js';
+import { bundleGoogleClient, bundledGoogleClientLine } from '../src/google-client.js';
 import { PayloadError } from './payload.js';
 import { assertSemver, ReleaseVersionError, windowsInstallerFileName, windowsMsixFileName } from './release-version.js';
 import { stageApp } from './stage-app.js';
@@ -220,6 +221,9 @@ async function packageApp(appVersion: string, iconPath: string): Promise<string>
   rmSync(join(resources, 'www'), { recursive: true, force: true });
   cpSync(join(resources, 'web'), join(resources, 'www'), { recursive: true });
   rmSync(join(resources, 'web'), { recursive: true, force: true });
+  // Gmail's Google client, from this build's env, before the PE files are signed and setup.exe / MSIX are built from
+  // this directory. Without it the app still ships, and Gmail reads as unavailable in this build.
+  console.log(bundledGoogleClientLine(bundleGoogleClient(resources, process.env)));
   return packagedPath;
 }
 

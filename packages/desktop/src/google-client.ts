@@ -1,9 +1,13 @@
 /**
- * The Google client of Gmail in a packaged app. `scripts/package.ts` writes `Contents/Resources/google-oauth.json`
- * from `PORTATO_GOOGLE_CLIENT_ID` and `PORTATO_GOOGLE_CLIENT_SECRET` of the build (a release build has them, a local or
+ * The Google client of Gmail in a packaged app. The three packagers (`scripts/package.ts`, `package-windows.ts`,
+ * `package-linux.ts`) write `google-oauth.json` into the app's resources folder (`process.resourcesPath`) from
+ * `PORTATO_GOOGLE_CLIENT_ID` and `PORTATO_GOOGLE_CLIENT_SECRET` of the build (a release build has them, a local or
  * PR build usually not), and MAIN hands the two values to the Control Panel as the same variables. In dev the
  * variables of the shell reach the panel as they are. No value: Gmail reads as unavailable in this build.
  */
+
+import { rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 
 export const GOOGLE_CLIENT_FILE = 'google-oauth.json';
 export const GOOGLE_CLIENT_ID_ENV = 'PORTATO_GOOGLE_CLIENT_ID';
@@ -55,4 +59,22 @@ export function googleClientFileText(values: GoogleClientValues): string {
 /** The Control Panel's two variables for these values. */
 export function googleClientEnv(values: GoogleClientValues): Record<string, string> {
   return { [GOOGLE_CLIENT_ID_ENV]: values.clientId, [GOOGLE_CLIENT_SECRET_ENV]: values.clientSecret };
+}
+
+/**
+ * The packagers' one step: `google-oauth.json` in `resourcesDir` from the build's env, or no such file (an old one is
+ * removed). Returns whether the client was bundled. The values are never printed.
+ */
+export function bundleGoogleClient(resourcesDir: string, env: NodeJS.ProcessEnv): boolean {
+  const values = googleClientFromEnv(env);
+  const file = join(resourcesDir, GOOGLE_CLIENT_FILE);
+  rmSync(file, { force: true });
+  if (values === null) return false;
+  writeFileSync(file, googleClientFileText(values), { mode: 0o644 });
+  return true;
+}
+
+/** The packagers' log line. */
+export function bundledGoogleClientLine(bundled: boolean): string {
+  return `Gmail client: ${bundled ? 'bundled' : 'not set (Gmail unavailable in this build)'}`;
 }

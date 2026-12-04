@@ -23,7 +23,7 @@ import { packager } from '@electron/packager';
 
 import { APP_NAME } from '../src/app-name.js';
 import { APP_ID } from '../src/app-name.js';
-import { GOOGLE_CLIENT_FILE, googleClientFileText, googleClientFromEnv } from '../src/google-client.js';
+import { bundleGoogleClient, bundledGoogleClientLine } from '../src/google-client.js';
 import { maxOsVersion, parseMinOs } from './min-os.js';
 import {
   assertDarwinAppRuntimeAssets,
@@ -254,12 +254,7 @@ rmSync(join(resources, 'web'), { recursive: true, force: true });
 
 // Gmail's Google client, from this build's env. Never printed. Without it the app still ships, and Gmail reads as
 // unavailable in this build. Written before signing, so the signature covers it.
-const googleClient = googleClientFromEnv(process.env);
-rmSync(join(resources, GOOGLE_CLIENT_FILE), { force: true });
-if (googleClient !== null) {
-  writeFileSync(join(resources, GOOGLE_CLIENT_FILE), googleClientFileText(googleClient), { mode: 0o644 });
-}
-console.log(`Gmail client: ${googleClient === null ? 'not set (Gmail unavailable in this build)' : 'bundled'}`);
+console.log(bundledGoogleClientLine(bundleGoogleClient(resources, process.env)));
 
 console.log(`addon will load from: ${bundledAddonPath(resources)}`);
 

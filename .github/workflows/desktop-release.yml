@@ -7,8 +7,8 @@ name: Desktop Release
 # be able to read. `windows` and `macos` build and sign in parallel; `linux`
 # builds the Linux ARM64 (DGX Spark) `.deb` and its update feed, and
 # `linux-smoke` installs and launches that exact file on a fresh Ubuntu 24.04.
-# Neither Linux job uses the `desktop-release` environment or any secret beyond
-# GITHUB_TOKEN. `publish` (`ubuntu-latest`) waits for all four, downloads and
+# Neither Linux job uses the `desktop-release` environment; their only secrets are
+# GITHUB_TOKEN and, in `linux`'s package step, the two Gmail client secrets. `publish` (`ubuntu-latest`) waits for all four, downloads and
 # verifies all seven assets, publishes the GitHub Release, and bumps the
 # Homebrew cask; `winget` submits the WinGet update.
 #
@@ -34,6 +34,10 @@ name: Desktop Release
 #   ES_TOTP_SECRET               eSigner TOTP secret          } v1.3.2 (eSigner).
 #                                All four, or none: without them the Windows installer
 #                                ships unsigned, with a warning, exactly as before.
+# Repository secrets (not in the environment, so the Linux job can read them):
+#   PORTATO_GOOGLE_CLIENT_ID     Gmail's Google OAuth client (Desktop app type) } only the three
+#   PORTATO_GOOGLE_CLIENT_SECRET its secret                                    } package steps
+#                                Both, or none: without them Gmail reads as unavailable in the build.
 #
 # Notarization authenticates with an App Store Connect API key rather than
 # `--apple-id` + an app-specific password. The key belongs to the organization
@@ -348,11 +352,16 @@ jobs:
       # Packaging is split in two so the app PE files AND Pass 1 Uninstall.exe are
       # Authenticode-signed BEFORE the final NSIS setup.exe / Store MSIX are built,
       # and then setup.exe itself is signed in Pass 2 before its SHA-256 is computed.
+      # The Google client of Gmail goes into resources\google-oauth.json here (packageApp of the
+      # --app-only phase) and nowhere else; the --from-app phase builds setup.exe / MSIX from this
+      # directory. Without the two secrets the app still builds and Gmail reads as unavailable.
       - name: Package the Windows ARM64 app
         id: app
         shell: pwsh
         env:
           APP_VERSION: ${{ steps.version.outputs.version }}
+          PORTATO_GOOGLE_CLIENT_ID: ${{ secrets.PORTATO_GOOGLE_CLIENT_ID }}
+          PORTATO_GOOGLE_CLIENT_SECRET: ${{ secrets.PORTATO_GOOGLE_CLIENT_SECRET }}
         run: |
           $ErrorActionPreference = 'Stop'
           yarn oxnode packages/desktop/scripts/package-windows.ts --app-version "$env:APP_VERSION" --app-only
@@ -1489,8 +1498,9 @@ jobs:
   linux:
     name: Package Linux ARM64
     # Same image and CUDA 13.0 SBSA toolchain as ci.yml `build-linux-arm64`. No GPU,
-    # no environment and no secret beyond GITHUB_TOKEN, so it also runs in a dry run
-    # from a branch the `desktop-release` environment refuses.
+    # no environment and no secret beyond GITHUB_TOKEN and the two repository-level
+    # Gmail client secrets of the package step, so it also runs in a dry run from a
+    # branch the `desktop-release` environment refuses.
     runs-on: ubuntu-22.04-arm
     timeout-minutes: 120
     outputs:
@@ -1683,11 +1693,16 @@ jobs:
       # `--release` is the Linux twin of macOS `--sign` without signing: it requires
       # the bundled agent, stamps `autoUpdates: true` and writes app-update.yml. It is
       # passed in dry runs too, so a dry run packages exactly what a release would.
+      # The Google client of Gmail goes into resources/google-oauth.json here and nowhere else. The two
+      # are repository secrets (this job has no environment), so a dry run from a branch bundles them
+      # too; a run without them still builds and Gmail reads as unavailable.
       - name: Package Linux ARM64 (.deb)
         id: package
         env:
           APP_VERSION: ${{ steps.version.outputs.version }}
           DRIVER_LIB_DIR: ${{ steps.driver.outputs.dir }}
+          PORTATO_GOOGLE_CLIENT_ID: ${{ secrets.PORTATO_GOOGLE_CLIENT_ID }}
+          PORTATO_GOOGLE_CLIENT_SECRET: ${{ secrets.PORTATO_GOOGLE_CLIENT_SECRET }}
         run: |
           set -euo pipefail
           yarn oxnode packages/desktop/scripts/package-linux.ts --app-version "$APP_VERSION" --release \

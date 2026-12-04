@@ -23,6 +23,18 @@ function jobBlock(name: string): string {
   return lines.slice(start, end).join('\n');
 }
 
+const GOOGLE_SECRETS = ['PORTATO_GOOGLE_CLIENT_ID', 'PORTATO_GOOGLE_CLIENT_SECRET'] as const;
+
+/** The text of one step of a job: from its `- name: <name>` line to the next step. */
+function stepBlock(job: string, name: string): string {
+  const lines = job.split('\n');
+  const start = lines.indexOf(`      - name: ${name}`);
+  if (start === -1) throw new Error(`no step ${name}`);
+  let end = start + 1;
+  while (end < lines.length && !lines[end]!.startsWith('      - ')) end += 1;
+  return lines.slice(start, end).join('\n');
+}
+
 /** The `needs:` of a job, as written on one line (`needs: x` or `needs: [x, y]`). */
 function needsOf(name: string): string[] {
   const line = jobBlock(name)
@@ -54,6 +66,25 @@ describe('desktop-release.yml', () => {
     expect(needsOf(name)).not.toContain('macos');
     expect(block).not.toContain('environment:');
     const secrets = block.split('secrets.').slice(1);
-    for (const use of secrets) expect(use.startsWith('GITHUB_TOKEN')).toBe(true);
+    for (const use of secrets) {
+      const gmail = GOOGLE_SECRETS.some((secret) => use.startsWith(`${secret} }}`));
+      expect(use.startsWith('GITHUB_TOKEN') || (name === 'linux' && gmail)).toBe(true);
+    }
+  });
+
+  it('hands the Gmail client secrets to the three package steps and to nothing else', () => {
+    const steps = [
+      ['windows', 'Package the Windows ARM64 app'],
+      ['macos', 'Package and sign'],
+      ['linux', 'Package Linux ARM64 (.deb)'],
+    ] as const;
+    for (const [job, step] of steps) {
+      const text = stepBlock(jobBlock(job), step);
+      for (const name of GOOGLE_SECRETS) expect(text).toContain(`${name}: \${{ secrets.${name} }}`);
+    }
+    const uses = WORKFLOW.split('\n').filter((line) => GOOGLE_SECRETS.some((name) => line.includes(`secrets.${name}`)));
+    expect(uses).toHaveLength(steps.length * GOOGLE_SECRETS.length);
+    const ci = readFileSync(join(import.meta.dirname, '..', '..', '..', '.github', 'workflows', 'ci.yml'), 'utf8');
+    for (const name of GOOGLE_SECRETS) expect(ci).not.toContain(name);
   });
 });
