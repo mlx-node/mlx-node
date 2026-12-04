@@ -96,6 +96,8 @@ import {
 } from './context-sources.js';
 import { Conversation, type ConversationSink, type HostView } from './conversation.js';
 import { PermissionDraft } from './draft-mode.js';
+import type { GmailService } from './gmail-account/service.js';
+import type { GmailState } from './gmail-account/types.js';
 import { readWorkIndexSync, writeWorkIndex, type WorkIndex } from './index-file.js';
 import { type LiveAnswer, LivePictures } from './live-pictures.js';
 import { readModelWindowsSync, writeModelWindows } from './model-windows.js';
@@ -404,6 +406,10 @@ export interface ChatServiceOptions {
   clientVersion: string;
   /** How the agent starts the web tool server. Default: this Node binary and the server entry next to this file. */
   webServer?: { command: string; script: string };
+  /** Gmail; without it Gmail reads as unavailable and no session gets `mlx_gmail`. */
+  gmail?: GmailService;
+  /** How the agent starts `mlx_gmail`. Default: the web server's command and the Gmail server entry next to this file. */
+  gmailServer?: { command: string; script: string };
   skillsDir?: string;
   /** Runs `mlx agent update`; without it the install action reports `failed`. */
   installAgent?: () => Promise<void>;
@@ -451,6 +457,25 @@ export function webServerScript(): string {
   if (existsSync(fileURLToPath(built))) return fileURLToPath(built);
   return fileURLToPath(new URL('./web/server-ts-bootstrap.ts', import.meta.url));
 }
+
+/** The Gmail server entry: the built `server.js` when it exists, else the source bootstrap. */
+export function gmailServerScript(): string {
+  const built = new URL('./gmail/server.js', import.meta.url);
+  if (existsSync(fileURLToPath(built))) return fileURLToPath(built);
+  return fileURLToPath(new URL('./gmail/server-ts-bootstrap.ts', import.meta.url));
+}
+
+const GMAIL_UNAVAILABLE: GmailState = {
+  status: 'unavailable',
+  email: null,
+  canRead: false,
+  canSend: false,
+  checkedAt: null,
+  useInChat: false,
+  useInWork: false,
+  signIn: null,
+  lastSignIn: null,
+};
 
 function epochOf(iso: string): number {
   const ms = Date.parse(iso);
@@ -624,6 +649,14 @@ export class ChatService {
           return state.stale && (state.turnsInFlight > 0 || state.background > 0 || state.tasks > 0);
         }),
     });
+    options.gmail?.attach({
+      servedChanged: () => {
+        this.hosts.chat.markStale();
+        this.hosts.work.markStale();
+        this.scheduleState();
+      },
+      stateChanged: () => this.scheduleState(),
+    });
     const skillsDir = options.skillsDir ?? defaultSkillsDir();
     let chatSkills: ChatPromptSkills | undefined;
     try {
@@ -669,6 +702,11 @@ export class ChatService {
       now: this.now,
       timings: options.timings,
       needles: () => this.needles(),
+      gmail: options.gmail,
+      gmailServer: options.gmailServer ?? {
+        command: (options.webServer ?? { command: process.execPath }).command,
+        script: gmailServerScript(),
+      },
     };
     this.hosts = {
       chat: new AgentHost({
@@ -2979,6 +3017,7 @@ export class ChatService {
       await removeChatPromptHistory(this.opts.paths);
       await this.forgetQueue(id);
       await this.contextStore.remove(id).catch(() => {});
+      await this.opts.gmail?.forgetConversation(id);
       await this.removeSizes(id);
       conversation.gone('deleted');
       this.conversations.delete(id);
@@ -3063,6 +3102,7 @@ export class ChatService {
       await removeSessionPdfs(this.opts.paths.workPdf, id).catch(() => {});
       await this.forgetQueue(id);
       await this.contextStore.remove(id).catch(() => {});
+      await this.opts.gmail?.forgetConversation(id);
       await this.removeSizes(id);
       conversation.gone('deleted');
       this.conversations.delete(id);
@@ -3312,7 +3352,7 @@ export class ChatService {
   }
 
   private needles(): string[] {
-    const needles = [...this.providers.secretNeedles()];
+    const needles = [...this.providers.secretNeedles(), ...(this.opts.gmail?.secretNeedles() ?? [])];
     if (this.inferenceToken !== null) needles.push(this.inferenceToken);
     return needles;
   }
@@ -4159,6 +4199,7 @@ export class ChatService {
       agent,
       modes: { chat: this.modeState('chat'), work: this.modeState('work') },
       providers: this.providers.summary(),
+      gmail: this.opts.gmail?.state() ?? GMAIL_UNAVAILABLE,
       active,
       unlisted: [...this.unstored].flatMap((id) => {
         const c = this.conversations.get(id);

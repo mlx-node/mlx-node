@@ -2,6 +2,7 @@
 
 import type { TranscriptEntry, TurnMetric } from '../agent-sessions/types.js';
 import type { UserAttachment } from './attachment-rule.js';
+import type { GmailState } from './gmail-account/types.js';
 import type { KeyCheck, ProviderId, SearchProviderId } from './providers/types.js';
 
 export type ChatMode = 'chat' | 'work';
@@ -1080,6 +1081,8 @@ export interface ChatHostState {
     fetch: ProviderId | null;
     applyPending: boolean;
   };
+  /** Gmail: the same state `GET /api/gmail` answers, pushed on every change (a sign-in that ends, a switch). */
+  gmail: GmailState;
   /**
    * `waiting`: an interaction is open; `asks`: how many are. `background`: engine work (a workflow run, a wake turn, a
    * helper) or a history op is live; `helpers`: a subagent of the conversation's own runs; `tasks`: its live commands

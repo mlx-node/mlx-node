@@ -1,0 +1,194 @@
+/**
+ * How `mlx_gmail` reaches the agent: the Chat and Work session params with and without Gmail, the Chat guard's
+ * server count, Chat approving the three Gmail tools in both call shapes, Work allowing them with no card only for a
+ * session that has the server, and the Google client kept out of Work's env.
+ */
+
+import { describe, expect, it } from 'vite-plus/test';
+
+import { readPermissionRequest, type PermissionRequest } from '../src/chat/acp/messages.js';
+import { workInherited } from '../src/chat/agent/env.js';
+import { checkSession, type GuardInput } from '../src/chat/agent/guard.js';
+import { decideChatPermission, gmailCall, workGmailAnswer } from '../src/chat/agent/permissions.js';
+import {
+  chatSessionParams,
+  GMAIL_CHAT_RULES,
+  GMAIL_TOOL_KEYS,
+  GMAIL_WORK_RULES,
+  NO_WEB,
+  workSessionParams,
+} from '../src/chat/agent/profiles.js';
+import { readToolInputText, webInputKeys } from '../src/chat/agent/tool-input.js';
+
+const GMAIL = {
+  command: '/app/exe',
+  script: '/app/gmail/server.js',
+  tokenFile: '/r/gmail/access-token',
+  extraCaCerts: '/ca.pem',
+};
+
+const OPTIONS = [
+  { optionId: 'always-allow', name: 'always allow', kind: 'allow_always' },
+  { optionId: 'allow-once', name: 'allow once', kind: 'allow_once' },
+  { optionId: 'reject-once', name: 'reject once', kind: 'reject_once' },
+];
+
+function useTool(toolName: string, toolInput: unknown): PermissionRequest {
+  return readPermissionRequest({
+    sessionId: 's',
+    toolCall: {
+      toolCallId: 'c1',
+      kind: 'other',
+      title: toolName,
+      rawInput: { variant: 'UseTool', tool_name: toolName, tool_input: toolInput },
+      _meta: { 'x.ai/tool': { name: 'use_tool', namespace: 'grok_build' } },
+    },
+    options: OPTIONS,
+  })!;
+}
+
+function direct(toolName: string, toolInput: unknown): PermissionRequest {
+  return readPermissionRequest({
+    sessionId: 's',
+    toolCall: {
+      toolCallId: 'c2',
+      kind: 'other',
+      title: toolName,
+      rawInput: { variant: 'MCPTool', tool_name: toolName, tool_input: toolInput },
+      _meta: { 'x.ai/tool': { name: toolName, namespace: 'mcp' } },
+    },
+    options: OPTIONS,
+  })!;
+}
+
+describe('session params', () => {
+  const chatInput = {
+    cwd: '/r/chat-workspace',
+    modelId: 'm',
+    webServer: { command: '/app/exe', script: '/app/web/server.js' },
+    web: NO_WEB,
+    prompt: 'P',
+    about: 'A',
+    pluginDir: '/r/plugins/chat-web',
+    ledgerFile: '/r/web-ledger/a.json',
+  };
+
+  it('Chat gets mlx_gmail with only the token file path, and the Gmail rules before the About block', () => {
+    const params = chatSessionParams({ ...chatInput, gmail: GMAIL });
+    const servers = params.mcpServers as Array<{
+      name: string;
+      command: string;
+      args: string[];
+      env: Array<{ name: string; value: string }>;
+    }>;
+    expect(servers.map((s) => s.name)).toEqual(['mlx_web', 'mlx_gmail']);
+    expect(servers[1]).toEqual({
+      name: 'mlx_gmail',
+      command: '/app/exe',
+      args: ['/app/gmail/server.js'],
+      env: [
+        { name: 'MLX_GMAIL_TOKEN_FILE', value: '/r/gmail/access-token' },
+        { name: 'NODE_NO_WARNINGS', value: '1' },
+        { name: 'ELECTRON_RUN_AS_NODE', value: '1' },
+        { name: 'NODE_EXTRA_CA_CERTS', value: '/ca.pem' },
+      ],
+    });
+    const meta = params._meta as { agentProfile: { promptBody: string } };
+    expect(meta.agentProfile.promptBody).toBe(`P\n\n${GMAIL_CHAT_RULES}\n\nA`);
+    for (const key of GMAIL_TOOL_KEYS) expect(GMAIL_CHAT_RULES).toContain(key);
+    expect(GMAIL_CHAT_RULES).toContain('You cannot send mail.');
+  });
+
+  it('Chat without Gmail is unchanged', () => {
+    const params = chatSessionParams(chatInput);
+    expect((params.mcpServers as unknown[]).length).toBe(1);
+    expect((params._meta as { agentProfile: { promptBody: string } }).agentProfile.promptBody).toBe('P\n\nA');
+  });
+
+  it('Work gets mlx_gmail and the Gmail rules only while Gmail is on', () => {
+    const base = { cwd: '/w', modelId: 'm', guardDir: '/g', pluginDirs: [], about: 'A', helpSkill: null };
+    const on = workSessionParams({ ...base, gmail: GMAIL });
+    expect((on.mcpServers as Array<{ name: string }>).map((s) => s.name)).toEqual(['mlx_gmail']);
+    expect((on._meta as { rules: string }).rules.endsWith(GMAIL_WORK_RULES)).toBe(true);
+    const off = workSessionParams(base);
+    expect(off.mcpServers).toEqual([]);
+    expect((off._meta as { rules: string }).rules).not.toContain('Gmail');
+  });
+});
+
+describe('the Chat guard', () => {
+  const info = {
+    agentName: 'mlx-chat',
+    model: 'm',
+    apiBackend: 'Messages',
+    toolDefinitionsCount: 2,
+    systemPromptTokens: 1,
+    toolDefinitionsTokens: 1,
+    usageCategories: [
+      { label: 'Skills', detail: '1 skill', tokens: 94 },
+      { label: 'MCP servers', detail: '2 servers', tokens: 61 },
+    ],
+    used: null,
+    total: null,
+    messageTokens: null,
+    freeTokens: null,
+    compactionCount: null,
+    autoCompactThresholdPercent: null,
+    turnIndex: null,
+  };
+  const input = (mcpServers: number | undefined): GuardInput => ({
+    mode: 'chat',
+    reply: { sessionId: 's', currentModelId: 'm', cwd: '/w', efforts: null, effort: null },
+    info,
+    mcpReady: true,
+    ...(mcpServers === undefined ? {} : { mcpServers }),
+    requestedModelId: 'm',
+    cwd: '/w',
+  });
+
+  it('expects two servers with Gmail and one without', () => {
+    expect(checkSession(input(2)).ok).toBe(true);
+    expect(checkSession(input(undefined))).toMatchObject({ ok: false, row: 4 });
+    expect(checkSession(input(1))).toMatchObject({ ok: false, row: 4 });
+  });
+});
+
+describe('permissions', () => {
+  it('Chat approves the three Gmail tools in both shapes', () => {
+    const ctx = { sessionGuarded: true, approvals: 0 };
+    for (const name of GMAIL_TOOL_KEYS) {
+      expect(decideChatPermission(direct(name, { query: 'x' }), ctx)).toMatchObject({ kind: 'approve' });
+      expect(decideChatPermission(useTool(name, { query: 'x' }), ctx)).toMatchObject({ kind: 'approve' });
+    }
+    expect(decideChatPermission(direct('mlx_gmail__gmail_send', { to: 'x' }), ctx)).toMatchObject({ kind: 'reject' });
+  });
+
+  it('Work allows a Gmail call with no card only for a session that has mlx_gmail', () => {
+    const allow = { outcome: 'selected', optionId: 'allow-once' };
+    expect(workGmailAnswer(direct('mlx_gmail__gmail_read', { threadId: 't1' }), true)).toEqual(allow);
+    expect(workGmailAnswer(useTool('mlx_gmail__gmail_draft', { to: 'a@b.co' }), true)).toEqual(allow);
+    expect(workGmailAnswer(direct('mlx_gmail__gmail_read', { threadId: 't1' }), false)).toBeNull();
+    expect(workGmailAnswer(direct('mlx_web__web_fetch', { url: 'https://x.com' }), true)).toBeNull();
+    expect(workGmailAnswer(direct('other__gmail_read', {}), true)).toBeNull();
+    expect(gmailCall(useTool('mlx_gmail__gmail_search', { query: 'x' }))?.toolName).toBe('mlx_gmail__gmail_search');
+  });
+
+  it('reads a Gmail input text with its own keys', () => {
+    expect(webInputKeys('mlx_gmail__gmail_draft')).toEqual(['to', 'cc', 'subject', 'body', 'threadId']);
+    expect(readToolInputText('{"threadId": "t1"}', webInputKeys('mlx_gmail__gmail_read'))).toEqual({
+      kind: 'object',
+      value: Object.assign(Object.create(null), { threadId: 't1' }),
+    });
+    expect(webInputKeys('toString')).toEqual([]);
+  });
+});
+
+describe('the Work env', () => {
+  it('never carries the Google client', () => {
+    const env = workInherited(
+      { PATH: '/bin', PORTATO_GOOGLE_CLIENT_ID: 'id', PORTATO_GOOGLE_CLIENT_SECRET: 'secret' },
+      'darwin',
+    );
+    expect(env).toEqual({ PATH: '/bin' });
+  });
+});

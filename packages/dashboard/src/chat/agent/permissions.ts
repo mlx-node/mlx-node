@@ -1,6 +1,7 @@
 /**
  * Permission answers. A "reject" answer ends the agent's whole turn, so Chat approves every call that can only reach
- * the `mlx_web` server and rejects only what must stop the answer. Options are always chosen by exact `optionId`,
+ * the `mlx_web` and `mlx_gmail` servers and rejects only what must stop the answer. Work allows the `mlx_gmail` reads
+ * and drafts with no card ({@link gmailCall}): there is no send tool. Options are always chosen by exact `optionId`,
  * never by kind: the agent offers `enable-always-approve` with kind `allow_once`.
  */
 
@@ -17,6 +18,7 @@ import {
   ALLOW_ONCE_OPTION_ID,
   ALWAYS_ALLOW_OPTION_ID,
   ENABLE_ALWAYS_APPROVE_OPTION_ID,
+  GMAIL_TOOL_KEYS,
   REJECT_ONCE_OPTION_ID,
   isWorkGuardHook,
   WEB_TOOL_KEYS,
@@ -112,9 +114,13 @@ function toolInputOf(shape: WebCallShape['shape'], toolName: string, raw: unknow
   return read.kind === 'not-object' ? { kind: 'none' } : { kind: 'unreadable' };
 }
 
+/** The tools a direct call may name: the two web tools and the three Gmail tools. */
+const DIRECT_TOOL_KEYS: readonly string[] = [...WEB_TOOL_KEYS, ...GMAIL_TOOL_KEYS];
+
 /**
- * Call shape A (through `use_tool`) or B (a direct `mlx_web__…` call) with what its tool receives, or null for anything
- * else: a shell or edit request, any non-MCP tool, the `tool_input_file` / `file` forms, any extra key.
+ * Call shape A (through `use_tool`) or B (a direct `mlx_web__…` or `mlx_gmail__…` call) with what its tool receives,
+ * or null for anything else: a shell or edit request, any non-MCP tool, the `tool_input_file` / `file` forms, any
+ * extra key.
  */
 export function webCallShape(req: PermissionRequest): WebCallShape | null {
   const raw = req.rawInput;
@@ -130,7 +136,7 @@ export function webCallShape(req: PermissionRequest): WebCallShape | null {
   const direct = req.tool.name;
   if (
     direct !== null &&
-    (WEB_TOOL_KEYS as readonly string[]).includes(direct) &&
+    DIRECT_TOOL_KEYS.includes(direct) &&
     req.tool.namespace === 'mcp' &&
     raw.variant === 'MCPTool' &&
     raw.tool_name === direct
@@ -138,6 +144,22 @@ export function webCallShape(req: PermissionRequest): WebCallShape | null {
     return { shape: 'direct', toolName: raw.tool_name, input: toolInputOf('direct', raw.tool_name, raw.tool_input) };
   }
   return null;
+}
+
+/** A call, in either shape, of one of the three `mlx_gmail` tools; null for anything else. */
+export function gmailCall(req: PermissionRequest): WebCallShape | null {
+  const call = webCallShape(req);
+  return call !== null && (GMAIL_TOOL_KEYS as readonly string[]).includes(call.toolName) ? call : null;
+}
+
+/**
+ * Work: the answer to an `mlx_gmail` call of a session that has the server: `allow-once`, with no card, as Chat
+ * answers it. Null when it is no such call, or `allow-once` is not offered (the mode then decides).
+ */
+export function workGmailAnswer(req: PermissionRequest, sessionHasGmail: boolean): PermissionAnswer | null {
+  if (!sessionHasGmail || gmailCall(req) === null) return null;
+  const once = req.options.some((o) => o.optionId === ALLOW_ONCE_OPTION_ID && o.kind === 'allow_once');
+  return once ? { outcome: 'selected', optionId: ALLOW_ONCE_OPTION_ID } : null;
 }
 
 const selected = (optionId: string): PermissionAnswer => ({ outcome: 'selected', optionId });

@@ -28,12 +28,14 @@ export const PROVIDER_KEY_ENV = {
 
 export const ALL_PROVIDER_KEY_ENV: readonly string[] = Object.values(PROVIDER_KEY_ENV).flat();
 
-/** Removed from the Work environment: the app's own internals. */
+/** Removed from the Work environment: the app's own internals, and the Google client of Gmail. */
 export const WORK_ENV_REMOVED = [
   'ELECTRON_RUN_AS_NODE',
   'MLX_DESKTOP_CLI',
   'NAPI_RS_NATIVE_LIBRARY_PATH',
   'NODE_OPTIONS',
+  'PORTATO_GOOGLE_CLIENT_ID',
+  'PORTATO_GOOGLE_CLIENT_SECRET',
 ];
 
 /**

@@ -84,6 +84,7 @@ import {
   type AgentCommand,
   type AppWorkflow,
 } from '../commands.js';
+import type { GmailSource } from '../gmail-account/source.js';
 import {
   ensureChatDirs,
   ensureWorkProcessDir,
@@ -195,6 +196,7 @@ import {
   showableWhole,
   shownCut,
   turnOutcome,
+  workGmailAnswer,
   workInteraction,
   type PdfFacts,
   type PermissionAnswer,
@@ -211,6 +213,8 @@ import {
   type ChatPromptSkills,
   type ChatWebEnv,
   chatSessionParams,
+  GMAIL_SERVER_NAME,
+  type GmailServerInput,
   initializeParams,
   loadSessionParams,
   NO_WEB,
@@ -657,6 +661,10 @@ export interface AgentHostOptions {
   machine?: MachineFacts;
   /** Chat: how the agent starts the web tool server. */
   webServer?: { command: string; script: string };
+  /** Gmail: whether a session of this mode gets `mlx_gmail`, its token file, and a fresh token before a start. */
+  gmail?: GmailSource;
+  /** How the agent starts `mlx_gmail` (the app's Node and the server script). */
+  gmailServer?: { command: string; script: string };
   extraCaCerts?: string;
   /** Work: the Control Panel's environment. */
   baseEnv?: NodeJS.ProcessEnv;
@@ -878,6 +886,8 @@ interface HostSession {
   ledgerDirty: boolean;
   /** The `mlx_web` keys this session's server was started with: a key failure it reports is about these keys. */
   web: ChatWebEnv;
+  /** The session was started or loaded with `mlx_gmail`: its calls are allowed with no card. */
+  gmail: boolean;
   turn: TurnRecord | null;
   interactions: Map<string, OpenInteraction>;
   /** Work: providers whose key was already reported printed in this session. */
@@ -1057,7 +1067,8 @@ export class AgentHost {
   private readonly sessions = new Map<string, HostSession>();
   /** Every `server_status ready` seen, keyed by session id, from before the session reply on. */
   private readonly readyServers = new Map<string, Set<string>>();
-  private readonly readyWaiters = new Map<string, Array<() => void>>();
+  /** Each waiter answers whether it is done; one not done yet stays for the next server. */
+  private readonly readyWaiters = new Map<string, Array<() => boolean>>();
   private readonly exitWaiters = new Set<ExitWaiter>();
   /**
    * Work: by folder (its path with each part folded), the calls that run there. Every session and turn on the folder
@@ -1620,7 +1631,7 @@ export class AgentHost {
     this.clearIdle();
     this.activityNow(session);
     try {
-      await this.opts.providers.settled();
+      await this.prepared();
       const ready = await this.ensureLoaded(session, load, record, () => false);
       if (ready === null) return 'failed';
       if ('refused' in ready) throw new AgentHostError(ready.refused);
@@ -1670,24 +1681,31 @@ export class AgentHost {
       for (const runId of s.runs.keys()) void this.stopRunAs(s.id, runId, 'engine');
   }
 
+  /** The provider keys are known and, while Gmail is on for this mode, the Gmail access token is fresh. */
+  private async prepared(): Promise<void> {
+    await this.opts.providers.settled();
+    await this.opts.gmail?.fresh();
+  }
+
   /** Starts the process if needed. Resolves when the self-check passed. */
   async start(): Promise<void> {
     await this.ensureRunning();
   }
 
   async createSession(input: CreateInput): Promise<CreatedSession> {
-    await this.opts.providers.settled();
+    await this.prepared();
     const running = await this.ensureRunning(undefined, true);
     this.clearIdle();
     if (!running.models.some((m) => m.modelId === input.modelId)) throw new AgentHostError('model-unavailable');
     const cwd = await this.sessionCwd(input.cwd);
     const web = this.sessionWeb();
+    const gmail = this.sessionGmail();
     const ledgerFile = this.newLedgerFile();
     let reply: ReturnType<typeof readSessionReply>;
     saveLedgerFile(ledgerFile, []);
     this.sessionsNew += 1;
     try {
-      const params = this.newParams(running, cwd, input.modelId, web, ledgerFile);
+      const params = this.newParams(running, cwd, input.modelId, web, ledgerFile, gmail);
       reply = readSessionReply(await this.call(running, 'session/new', params, ACP_TIMEOUTS['session/new']));
       if (reply.sessionId === null) throw new AgentHostError('agent-protocol-error');
     } catch (error) {
@@ -1700,6 +1718,7 @@ export class AgentHost {
     const session = this.register(reply.sessionId, cwd, input.modelId, false, ledgerFile);
     session.models = { start: input.modelId, heard: input.modelId };
     session.web = web;
+    session.gmail = gmail !== null;
     session.efforts = reply.efforts;
     session.effort = reply.effort;
     session.creating = true;
@@ -2320,7 +2339,7 @@ export class AgentHost {
     const caller: OpRecord = { kind: 'rewind', sent: false, stopping: false };
     this.clearIdle();
     try {
-      await this.opts.providers.settled();
+      await this.prepared();
       const loaded = await this.ensureLoaded(session, load, caller, () => false);
       if (loaded === null) throw new AgentHostError('agent-crashed');
       if ('refused' in loaded) throw new AgentHostError(loaded.refused);
@@ -2370,7 +2389,7 @@ export class AgentHost {
     this.clearIdle();
     this.emitState();
     try {
-      await this.opts.providers.settled();
+      await this.prepared();
       const running = await this.ensureRunning(op);
       const cwd = session.cwd !== '' ? session.cwd : await this.sessionCwd(this.mode === 'chat' ? undefined : '');
       const params = {
@@ -2882,6 +2901,7 @@ export class AgentHost {
       ledgerFile,
       ledgerDirty: false,
       web: NO_WEB,
+      gmail: false,
       turn: null,
       interactions: new Map(),
       printed: new Set(),
@@ -2980,12 +3000,21 @@ export class AgentHost {
     return this.mode === 'chat' ? this.opts.providers.chatWeb() : NO_WEB;
   }
 
+  /** `mlx_gmail` for a session that starts or loads now, or null while Gmail is off for this mode. */
+  private sessionGmail(): GmailServerInput | null {
+    const gmail = this.opts.gmail;
+    const server = this.opts.gmailServer;
+    if (gmail === undefined || server === undefined || !gmail.serves(this.mode)) return null;
+    return { ...server, tokenFile: gmail.tokenFile, extraCaCerts: this.opts.extraCaCerts };
+  }
+
   private newParams(
     running: Running,
     cwd: string,
     modelId: string,
     web: ChatWebEnv,
     ledgerFile: string | null,
+    gmail: GmailServerInput | null,
   ): Record<string, unknown> {
     this.machine ??= this.opts.machine ?? machineFacts();
     const about = aboutSession({
@@ -3007,6 +3036,7 @@ export class AgentHost {
         pluginDirs,
         about,
         helpSkill: pluginDirs.includes(help) ? join(help, ...HELP_SKILL_FILE.split('/')) : null,
+        gmail,
       });
     }
     if (this.opts.chatSkills === undefined || this.opts.webServer === undefined || ledgerFile === null) {
@@ -3022,6 +3052,7 @@ export class AgentHost {
       about,
       pluginDir: pluginDir(this.opts.paths, CHAT_SKILL_PLUGIN),
       ledgerFile,
+      gmail,
     });
   }
 
@@ -3039,7 +3070,7 @@ export class AgentHost {
     soft = false,
   ): Promise<GuardResult> {
     let mcpReady = false;
-    if (this.mode === 'chat') mcpReady = await this.waitReady(session.id);
+    if (this.mode === 'chat') mcpReady = await this.waitReady(session.id, sessionServers(session));
     let info: SessionInfoFacts | null = null;
     try {
       const params = { sessionId: session.id };
@@ -3060,6 +3091,7 @@ export class AgentHost {
       reply,
       info,
       mcpReady,
+      mcpServers: sessionServers(session).length,
       requestedModelId: modelId,
       cwd: session.cwd,
     });
@@ -3091,8 +3123,9 @@ export class AgentHost {
     return result;
   }
 
-  private waitReady(sessionId: string): Promise<boolean> {
-    if (this.readyServers.get(sessionId)?.has(WEB_SERVER_NAME)) return Promise.resolve(true);
+  private waitReady(sessionId: string, names: readonly string[]): Promise<boolean> {
+    const ready = (): boolean => names.every((name) => this.readyServers.get(sessionId)?.has(name) === true);
+    if (ready()) return Promise.resolve(true);
     return new Promise((resolve) => {
       let finished = false;
       const finish = (value: boolean): void => {
@@ -3106,7 +3139,11 @@ export class AgentHost {
       const onExit = (): void => finish(false);
       this.exitWaiters.add(onExit);
       const waiters = this.readyWaiters.get(sessionId) ?? [];
-      waiters.push(() => finish(true));
+      waiters.push(() => {
+        if (!ready()) return false;
+        finish(true);
+        return true;
+      });
       this.readyWaiters.set(sessionId, waiters);
     });
   }
@@ -3123,8 +3160,13 @@ export class AgentHost {
     if (!running.models.some((m) => m.modelId === load.modelId)) throw new AgentHostError('model-unavailable');
     const web = this.sessionWeb();
     session.web = web;
+    const gmail = this.sessionGmail();
+    session.gmail = gmail !== null;
     this.saveLedger(session);
-    const params = loadSessionParams(this.newParams(running, cwd, load.modelId, web, session.ledgerFile), session.id);
+    const params = loadSessionParams(
+      this.newParams(running, cwd, load.modelId, web, session.ledgerFile, gmail),
+      session.id,
+    );
     let answer: unknown;
     if (soft) {
       const call = running.process.client.start('session/load', params, null);
@@ -3287,7 +3329,7 @@ export class AgentHost {
     });
     const prepare = async (): Promise<Running | TurnResult> => {
       try {
-        await this.opts.providers.settled();
+        await this.prepared();
         for (let attempt = 0; ; attempt++) {
           const loaded = await this.ensureLoaded(session, load, turn, () => turn.recorded !== null);
           if (loaded === null || turn.recorded !== null) return unsent({ outcome: causeOutcome(turn.recorded!) });
@@ -3583,7 +3625,7 @@ export class AgentHost {
 
   private async runCompact(session: HostSession, op: OpRecord, load: LoadInput): Promise<CompactOutcome> {
     try {
-      await this.opts.providers.settled();
+      await this.prepared();
       let running: Running | null = null;
       for (let attempt = 0; running === null; attempt++) {
         const loaded = await this.ensureLoaded(session, load, op, () => op.stopping);
@@ -3617,7 +3659,7 @@ export class AgentHost {
     input: RewindInput,
   ): Promise<RewindHostEnd> {
     try {
-      await this.opts.providers.settled();
+      await this.prepared();
       const loaded = await this.ensureLoaded(session, load, op, () => false);
       if (loaded === null) return { outcome: 'stopped' };
       if ('refused' in loaded) return { outcome: 'failed', failure: loaded.refused };
@@ -3679,7 +3721,7 @@ export class AgentHost {
   private async runRecap(session: HostSession, wait: RecapWait, load: LoadInput): Promise<void> {
     const gone = (): boolean => session.recap !== wait;
     try {
-      await this.opts.providers.settled();
+      await this.prepared();
       let running: Running | null = null;
       for (let attempt = 0; running === null; attempt++) {
         if (gone()) return;
@@ -4219,10 +4261,11 @@ export class AgentHost {
         this.readyServers.set(status.sessionId, set);
       }
       set.add(status.name);
-      if (status.name === WEB_SERVER_NAME) {
-        const waiters = this.readyWaiters.get(status.sessionId) ?? [];
-        this.readyWaiters.delete(status.sessionId);
-        for (const w of waiters) w();
+      const waiters = this.readyWaiters.get(status.sessionId);
+      if (waiters !== undefined) {
+        const left = waiters.filter((w) => !w());
+        if (left.length === 0) this.readyWaiters.delete(status.sessionId);
+        else this.readyWaiters.set(status.sessionId, left);
       }
       return;
     }
@@ -4441,11 +4484,11 @@ export class AgentHost {
   }
 
   /**
-   * `mlx_web` of a Chat session stopped after it was ready. The agent never restarts it inside the process, so every
+   * `mlx_web` (or `mlx_gmail`) of a Chat session stopped after it was ready. The agent never restarts it inside the process, so every
    * later web call of that session would fail: the host goes stale, and the new process gets `mlx_web` back at load.
    */
   private webServerLost(sessionId: string, name: string): void {
-    if (this.mode !== 'chat' || name !== WEB_SERVER_NAME) return;
+    if (this.mode !== 'chat' || !sessionServers(this.sessions.get(sessionId)).includes(name)) return;
     const ready = this.readyServers.get(sessionId);
     if (ready?.has(name) !== true) return;
     ready.delete(name);
@@ -4528,6 +4571,8 @@ export class AgentHost {
     if (session === undefined || owner === null || !this.asks(proc, session, owner)) {
       return Promise.resolve(PERMISSION_CANCELLED);
     }
+    const gmail = workGmailAnswer(req, session.gmail);
+    if (gmail !== null) return Promise.resolve({ outcome: gmail });
     const requester = req.requester;
     const elsewhere = requester !== null && folderKey(requester.cwd) !== folderKey(session.cwd);
     // A helper in another folder names its paths from there.
@@ -5498,6 +5543,11 @@ function keyOf(web: ChatWebEnv, provider: ProviderId): string {
   if (web.searchProvider === provider) return web.searchKey;
   if (web.fetchProvider === provider) return web.fetchKey;
   return '';
+}
+
+/** The MCP servers a Chat session was given: `mlx_web`, and `mlx_gmail` while Gmail was on. */
+function sessionServers(session: HostSession | undefined): string[] {
+  return session?.gmail === true ? [WEB_SERVER_NAME, GMAIL_SERVER_NAME] : [WEB_SERVER_NAME];
 }
 
 function isWebToolName(name: string): boolean {
