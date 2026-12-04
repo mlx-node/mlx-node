@@ -60,7 +60,7 @@ import {
   type FakeService,
   type Json,
 } from './helpers/chat-fake.js';
-import { PRELOAD_PATH, SELECT_PATH, UNLOAD_PATH } from './helpers/fake-engine.js';
+import { UNLOAD_PATH } from './helpers/fake-engine.js';
 import { live, liveModel, liveTurn, process as liveProcess } from './helpers/observability-fixtures.js';
 import { runView } from './helpers/run-views.js';
 
@@ -985,93 +985,6 @@ describe('Chat service — engine facts and unload', () => {
     } finally {
       await fake.close();
     }
-  });
-
-  describe('preload', () => {
-    const ZERO = { ok: 0, error: 0, cancelled: 0, outputTokens: 0, loads: 0, rejected: 0 };
-    const engineLive = (patch: Parameters<typeof liveProcess>[0] = {}): RuntimeLive => {
-      const engine = liveProcess({
-        pid: process.pid,
-        ageMs: 100,
-        loading: [],
-        models: [],
-        turns: [],
-        counters: ZERO,
-        ...patch,
-      });
-      return { ...live(), processes: [{ ...engine, intervalMs: 1_000 }] } as unknown as RuntimeLive;
-    };
-
-    async function withEngine(
-      first: RuntimeLive | null,
-      body: (
-        fake: ReturnType<typeof fakeService>,
-        set: (next: RuntimeLive | null) => void,
-        selects: () => number,
-      ) => Promise<void>,
-    ): Promise<void> {
-      let snapshot = first;
-      const fake = fakeService('chat-basic', {
-        mutate: scripted,
-        live: { subscribe: () => () => {}, readNow: async () => snapshot! },
-      });
-      try {
-        const engine = await fake.engine();
-        const selects = (): number => engine.requests.filter((r) => r.path === PRELOAD_PATH).length;
-        await body(fake, (next) => (snapshot = next), selects);
-        // The preload never goes through the select call, whose load would swap out another client's model.
-        expect(engine.requests.filter((r) => r.path === SELECT_PATH)).toEqual([]);
-      } finally {
-        await fake.close();
-      }
-    }
-
-    it('waits for a fresh heartbeat, then sends one preload call to an untouched engine, once', async () => {
-      await withEngine(null, async (fake, set, selects) => {
-        expect(await fake.service.preload('qwen3.5-4b')).toEqual({ started: false, retry: true });
-        set(engineLive({ ageMs: 5_000 }));
-        expect(await fake.service.preload('qwen3.5-4b')).toEqual({ started: false, retry: true });
-        set(engineLive());
-        expect(await fake.service.preload('no-such-model')).toEqual({ started: false });
-        expect(selects()).toBe(0);
-        expect(await fake.service.preload('qwen3.5-4b')).toEqual({ started: true });
-        await until(() => selects() === 1, 5_000);
-        const engine = await fake.engine();
-        const sent = engine.requests.find((r) => r.path === PRELOAD_PATH)!;
-        expect(sent.method).toBe('POST');
-        expect(JSON.parse(sent.body)).toEqual({ model: 'qwen3.5-4b' });
-        expect(sent.headers['x-api-key']).toBe(INFERENCE_TOKEN);
-        expect(await fake.service.preload('qwen3.5-4b')).toEqual({ started: false });
-        expect(selects()).toBe(1);
-      });
-    });
-
-    it('never preloads on an engine that holds, loads or ran anything, and stays off for that engine', async () => {
-      const patches: Array<Parameters<typeof liveProcess>[0]> = [
-        { models: [liveModel('qwen3.5-4b')] },
-        { loading: [load('qwen3.5-4b', 1)] },
-        { turns: [liveTurn('t-1')] },
-        { counters: { ...ZERO, loads: 1 } },
-        { counters: { ...ZERO, ok: 1 } },
-      ];
-      for (const patch of patches) {
-        await withEngine(engineLive(patch), async (fake, set, selects) => {
-          expect(await fake.service.preload('qwen3.5-4b')).toEqual({ started: false });
-          set(engineLive());
-          expect(await fake.service.preload('qwen3.5-4b')).toEqual({ started: false });
-          expect(selects()).toBe(0);
-        });
-      }
-    });
-
-    it('two overlapping calls send one preload call', async () => {
-      await withEngine(engineLive(), async (fake, _set, selects) => {
-        const answers = await Promise.all([fake.service.preload('qwen3.5-4b'), fake.service.preload('qwen3.5-4b')]);
-        expect(answers.filter((a) => a.started)).toHaveLength(1);
-        await until(() => selects() === 1, 5_000);
-        expect(selects()).toBe(1);
-      });
-    });
   });
 
   it('after an unload, a heartbeat written before it does not list the unloaded model; a later one does', async () => {

@@ -53,7 +53,7 @@ import {
 import type { PdfFacts } from './agent/permissions.js';
 import { ALLOW_ONCE_OPTION_ID, type ChatPromptSkills, REJECT_ONCE_OPTION_ID } from './agent/profiles.js';
 import { tempRoots, type AllowedRoot } from './agent/roots.js';
-import { MODEL_SELECT_MAX_MS, preloadModel, UNLOAD_MAX_MS, unloadModels } from './agent/select-model.js';
+import { UNLOAD_MAX_MS, unloadModels } from './agent/select-model.js';
 import { visibleText } from './agent/visible-text.js';
 import { assertSendFolders, checkAttachFolder } from './attach-folder.js';
 import {
@@ -506,8 +506,6 @@ export class ChatService {
   private readonly levels = new Map<string, ModelThinking | null>();
   /** The last unload: a heartbeat of that engine written before `at` still names the models it dropped. */
   private unloaded: { pid: number; names: ReadonlySet<string>; at: number } | null = null;
-  /** The engine (by pid) whose preload was sent: one preload per engine, so an idle release stays released. */
-  private preloadedPid: number | null = null;
   private closed = false;
   /** Work conversations not in Ask, with their mode. Memory only: never read from any file. */
   private readonly permissionModes = new Map<string, 'auto' | 'bypass'>();
@@ -2937,33 +2935,6 @@ export class ChatService {
       const state = this.hosts[mode].modeState();
       return n + state.turnsInFlight + state.background;
     }, 0);
-  }
-
-  /**
-   * Loads `modelId` (and runs its load-time kernel warm-up) before the first turn needs it, through the engine's
-   * preload call: the engine loads only when no model is in memory and no load or request runs, decided inside its
-   * model switch, so it never swaps out another client's model. A turn that arrives meanwhile waits on the same load.
-   * Asked only of an engine whose fresh heartbeat shows it untouched (no model, load, turn or request yet), and at most
-   * once per engine. `retry`: no fresh heartbeat yet.
-   */
-  async preload(modelId: string): Promise<{ started: boolean; retry?: boolean }> {
-    this.assertOpen();
-    const endpoint = await this.endpoint();
-    if (endpoint === null || this.preloadedPid === endpoint.pid) return { started: false };
-    if (!endpoint.models.some((m) => m.name === modelId && !isDecisionModel(m))) return { started: false };
-    const live = await this.readLive();
-    // Checked again after the reads: two calls must not both send a select.
-    if (this.preloadedPid === endpoint.pid) return { started: false };
-    const engine = live?.processes.find((p) => p.status === 'running' && p.pid === endpoint.pid);
-    if (engine === undefined || engine.ageMs > 2 * engine.intervalMs) return { started: false, retry: true };
-    const c = engine.counters;
-    const used = c.loads + c.ok + c.error + c.cancelled + c.rejected > 0;
-    const busy = engine.models.length > 0 || engine.loading.length > 0 || engine.turns.length > 0;
-    this.preloadedPid = endpoint.pid;
-    if (used || busy || this.liveWork() > 0) return { started: false };
-    void preloadModel(endpoint, modelId, { maxMs: MODEL_SELECT_MAX_MS }).finally(() => this.scheduleState());
-    this.scheduleState();
-    return { started: true };
   }
 
   async agentAction(input: AgentActionInput): Promise<ChatHostState> {

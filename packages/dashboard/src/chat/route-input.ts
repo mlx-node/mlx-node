@@ -715,14 +715,6 @@ export function agentActionInput(body: unknown): AgentActionInput {
   return input;
 }
 
-/** The preload body: `{ modelId }`. */
-export function preloadInput(body: unknown): string {
-  const record = exactBody(body, { modelId: 'string' }, ['modelId']);
-  const modelId = record.modelId as string;
-  if (modelId.length === 0) throw bad('Field "modelId" must not be empty.');
-  return modelId;
-}
-
 /** `?mode=chat|work`, required. */
 export function modeQuery(query: URLSearchParams): ChatMode {
   return checkMode(query.get('mode'));

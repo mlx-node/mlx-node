@@ -27,7 +27,6 @@ export type {
 export { createWeightResidency, WEIGHT_RELEASE_RETRY_MS } from './weight-residency.js';
 export type { WeightResidency, WeightResidencyOptions, WeightsSnapshot } from './weight-residency.js';
 export type { MemoryReleaseAnswer } from './endpoints/memory-release.js';
-export type { ModelPreloader } from './endpoints/models.js';
 
 export { ModelWorkCoordinator } from './model-work-coordinator.js';
 export type { ModelLoadOutcome } from './model-work-coordinator.js';

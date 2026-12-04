@@ -1,7 +1,6 @@
 /**
  * A fake inference engine on 127.0.0.1: it records every request and answers the model select call
- * (`POST /v1/messages/count_tokens`), the unload route (`POST /v1/models/unload`) and the preload route
- * (`POST /v1/models/preload`) as a script says. An answer can
+ * (`POST /v1/messages/count_tokens`) and the unload route (`POST /v1/models/unload`) as a script says. An answer can
  * wait on a promise, so a test holds a "load" open as long as it needs. Nothing loads a model.
  */
 
@@ -35,19 +34,17 @@ export interface FakeEngine {
   requests: EngineRequest[];
   /** The select calls, in order. */
   selects(): EngineRequest[];
-  /** Replaces the script; the default answers 200 to the three routes. */
+  /** Replaces the script; the default answers 200 to both routes. */
   script(next: EngineScript): void;
   close(): Promise<void>;
 }
 
 export const SELECT_PATH = '/v1/messages/count_tokens';
 export const UNLOAD_PATH = '/v1/models/unload';
-export const PRELOAD_PATH = '/v1/models/preload';
 
 export const DEFAULT_ENGINE_SCRIPT: EngineScript = (request) => {
   if (request.method === 'POST' && request.path === SELECT_PATH) return { json: { input_tokens: 1 } };
   if (request.method === 'POST' && request.path === UNLOAD_PATH) return { json: { unloaded: [] } };
-  if (request.method === 'POST' && request.path === PRELOAD_PATH) return { json: { preloaded: true } };
   return { status: 404, json: { error: 'not found' } };
 };
 

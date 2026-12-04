@@ -49,7 +49,6 @@ await host.close();
 | POST        | `/v1/messages/count_tokens`                   | Count the tokens of a Messages request                                                       |
 | GET         | `/v1/models`                                  | List the models the server found                                                             |
 | POST        | `/v1/models/unload`                           | Unload the chat models in memory                                                             |
-| POST        | `/v1/models/preload`                          | Load a chat model, only when nothing else uses the engine                                    |
 | POST        | `/v1/memory/release`                          | Free model weights now                                                                       |
 | POST        | `/v1/rerank`                                  | Rank documents for a query                                                                   |
 | POST        | `/v1/audio/transcriptions`                    | Speech to text from a WAV upload                                                             |
