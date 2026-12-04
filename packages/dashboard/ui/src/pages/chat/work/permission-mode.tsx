@@ -179,9 +179,9 @@ function modePath(subject: PermissionSubject): string {
     : `${conversationPath(subject.id)}/permission-mode`;
 }
 
-/** The New screen's draft ends with a raised mode shown: its pick goes back to Ask. */
+/** The New screen's draft ends with a pick of its own: only that pick goes, and no pick is written. */
 export function clearDraftMode(id: string): void {
-  mutate('POST', modePath({ kind: 'draft', id, cwd: null }), { mode: 'ask', up: false }).catch(() => undefined);
+  mutate('DELETE', modePath({ kind: 'draft', id, cwd: null })).catch(() => undefined);
 }
 
 /**

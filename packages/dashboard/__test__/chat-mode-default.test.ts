@@ -252,7 +252,7 @@ describe('the default at the first message of the New Work screen', () => {
       await withWork(
         async (fake, project) => {
           const svc = fake.service;
-          await svc.setWorkSettings({ defaultPermissionMode: 'auto', up: true });
+          await svc.setWorkSettings({ defaultPermissionMode: 'auto', up: true, temp: '/tmp' });
           const made = await svc.create({ mode: 'work', text: 'ls', cwd: project, draft: 'd1', shownMode: 'auto' });
           expect(made.conversation.permissionMode).toBe('auto');
           expect(logLines(fake, made.conversation.id)[0]).toMatchObject({
@@ -515,7 +515,7 @@ describe('the default in Settings: an older save never undoes a newer one', () =
 });
 
 describe('the default at the first message: a refused start and a fixed pick', () => {
-  it('the draft moved to Ask while the start line was written: Ask, and no "Started in" mark', async () => {
+  it('the draft moved to Ask while the start line was written: Ask, the move and the move back both marked', async () => {
     await withWork(async (fake, project) => {
       const svc = fake.service;
       await svc.setWorkSettings({ defaultPermissionMode: 'bypass', up: true });
@@ -546,7 +546,8 @@ describe('the default at the first message: a refused start and a fixed pick', (
       const page = new Page(svc, id);
       await until(() => page.marks().filter((m) => m.kind === 'mode').length === 2, 5_000);
       const marks = page.marks().filter((m): m is Extract<PermissionMark, { kind: 'mode' }> => m.kind === 'mode');
-      expect(marks.map((m) => `${m.from}>${m.mode}:${m.by}`)).toEqual(['ask>bypass:user', 'bypass>ask:user']);
+      // The line was written, so the mark says the move, by the default; the move back to Ask follows it.
+      expect(marks.map((m) => `${m.from}>${m.mode}:${m.by}`)).toEqual(['ask>bypass:default', 'bypass>ask:user']);
       page.detach();
       await rejectCard(svc, id);
     });
@@ -565,5 +566,121 @@ describe('the default at the first message: a refused start and a fixed pick', (
       expect(made.conversation.permissionMode).toBe('auto');
       await svc.cancel(made.conversation.id);
     });
+  }, 30_000);
+});
+
+/** The service's next `count` writes of `work-settings.json` fail; later writes run. */
+function failSettingsWrites(svc: ChatService, count: number): void {
+  const target = svc as unknown as { writeSettingsFile: (next: unknown) => Promise<void> };
+  const original = target.writeSettingsFile.bind(svc);
+  let left = count;
+  target.writeSettingsFile = async (next: unknown) => {
+    if (left > 0) {
+      left -= 1;
+      throw new Error('disk full');
+    }
+    return original(next);
+  };
+}
+
+describe('the default in Settings: a save that failed is written again', () => {
+  it('a move down whose write failed stays live, and the same pick again writes it', async () => {
+    await withWork(async (fake) => {
+      const svc = fake.service;
+      await svc.setWorkSettings({ defaultPermissionMode: 'bypass', up: true });
+      failSettingsWrites(svc, 1);
+      await expect(svc.setWorkSettings({ defaultPermissionMode: 'ask' })).rejects.toThrow();
+      expect(svc.getWorkSettings().defaultPermissionMode).toBe('ask');
+      expect(readWorkSettingsSync(fake.paths.workSettings).defaultPermissionMode).toBe('bypass');
+      expect((await svc.setWorkSettings({ defaultPermissionMode: 'ask' })).defaultPermissionMode).toBe('ask');
+      expect(readWorkSettingsSync(fake.paths.workSettings).defaultPermissionMode).toBe('ask');
+    });
+  }, 30_000);
+
+  it('a later claudeCode save writes the move down that failed', async () => {
+    await withWork(async (fake) => {
+      const svc = fake.service;
+      await svc.setWorkSettings({ defaultPermissionMode: 'bypass', up: true });
+      failSettingsWrites(svc, 1);
+      await expect(svc.setWorkSettings({ defaultPermissionMode: 'auto' })).rejects.toThrow();
+      await svc.setWorkSettings({ claudeCode: false });
+      expect(readWorkSettingsSync(fake.paths.workSettings)).toEqual({
+        claudeCode: false,
+        defaultPermissionMode: 'auto',
+      });
+    });
+  }, 30_000);
+
+  it('a refused raise whose write-back failed is written by the next save', async () => {
+    await withWork(async (fake) => {
+      const svc = fake.service;
+      const hold = holdSettingsWrite(svc);
+      const up = apiError(svc.setWorkSettings({ defaultPermissionMode: 'bypass', up: true }));
+      await until(() => hold.waiting());
+      await apiError(svc.setWorkSettings({ defaultPermissionMode: 'auto' }));
+      failSettingsWrites(svc, 1);
+      hold.release();
+      await up;
+      expect(svc.getWorkSettings().defaultPermissionMode).toBe('ask');
+      expect(readWorkSettingsSync(fake.paths.workSettings).defaultPermissionMode).toBe('bypass');
+      await svc.setWorkSettings({ defaultPermissionMode: 'ask' });
+      expect(readWorkSettingsSync(fake.paths.workSettings).defaultPermissionMode).toBe('ask');
+    });
+  }, 30_000);
+});
+
+describe('the New screen: an explicit Ask and a draft that leaves', () => {
+  it('an Ask picked under an Ask default stays the pick when the default goes up', async () => {
+    await withWork(async (_fake, project) => {
+      const svc = _fake.service;
+      await svc.setDraftPermissionMode('d1', 'auto', true, project, null);
+      expect(await svc.setDraftPermissionMode('d1', 'ask', false, null, null)).toEqual({ mode: 'ask' });
+      await svc.setWorkSettings({ defaultPermissionMode: 'bypass', up: true });
+      expect((await svc.state()).permissionDraft).toEqual({ draft: 'd1', mode: 'ask' });
+      const made = await svc.create({ mode: 'work', text: 'ls', cwd: project, draft: 'd1', shownMode: 'bypass' });
+      expect(made.conversation.permissionMode).toBe('ask');
+      await rejectCard(svc, made.conversation.id);
+    });
+  }, 30_000);
+
+  it('a draft that leaves drops only its own slot and writes no pick', async () => {
+    await withWork(async (_fake) => {
+      const svc = _fake.service;
+      await svc.setWorkSettings({ defaultPermissionMode: 'bypass', up: true });
+      await svc.setDraftPermissionMode('d2', 'auto', false, null, null);
+      svc.leaveDraft('d1');
+      expect((await svc.state()).permissionDraft).toEqual({ draft: 'd2', mode: 'auto' });
+      svc.leaveDraft('d2');
+      expect((await svc.state()).permissionDraft).toBeNull();
+    });
+  }, 30_000);
+});
+
+describe('the default in Settings: Auto names the temp folder', () => {
+  it('a raise to Auto must name the temp root a default Auto start covers', async () => {
+    const holder = realpathSync(mkdtempSync(join(tmpdir(), 'mlx-temp-holder-')));
+    const top = join(holder, 't');
+    mkdirSync(top);
+    try {
+      await withWork(
+        async (fake) => {
+          const svc = fake.service;
+          for (const temp of [undefined, top, '/private/tmp']) {
+            const refused = await apiError(svc.setWorkSettings({ defaultPermissionMode: 'auto', up: true, temp }));
+            expect([temp, refused.code, refused.reason]).toEqual([temp, 'E_CONFLICT', 'temp-unnamed']);
+          }
+          expect(svc.getWorkSettings().defaultPermissionMode).toBe('ask');
+          expect(existsSync(fake.paths.workSettings)).toBe(false);
+          await svc.setWorkSettings({ defaultPermissionMode: 'auto', up: true, temp: '/tmp' });
+          expect(svc.getWorkSettings().defaultPermissionMode).toBe('auto');
+          // Bypass names no temp folder.
+          await svc.setWorkSettings({ defaultPermissionMode: 'bypass', up: true });
+          expect(svc.getWorkSettings().defaultPermissionMode).toBe('bypass');
+        },
+        { tempRoots: [{ top, spellings: [top, '/tmp'], kind: 'temp' }] },
+      );
+    } finally {
+      rmSync(holder, { recursive: true, force: true });
+    }
   }, 30_000);
 });

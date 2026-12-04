@@ -1487,7 +1487,7 @@ describe('the mode picked on the New Work screen', () => {
           const svc = fake.service;
           await svc.setDraftPermissionMode('d1', 'bypass', true, project, null);
           expect(await svc.setDraftPermissionMode('d1', 'ask', false, null, null)).toEqual({ mode: 'ask' });
-          expect((await svc.state()).permissionDraft).toBeNull();
+          expect((await svc.state()).permissionDraft).toEqual({ draft: 'd1', mode: 'ask' });
           const a = await svc.create({ mode: 'work', text: 'printf', cwd: project, draft: 'd1', shownMode: 'bypass' });
           expect(a.conversation.permissionMode).toBe('ask');
           await svc.cancel(a.conversation.id);

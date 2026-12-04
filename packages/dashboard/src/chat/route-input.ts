@@ -802,28 +802,45 @@ export function providerKeyInput(body: unknown): { key: string } {
   return { key: record.key as string };
 }
 
-/** A change to the Work settings: `up` is the confirm's answer to a raise of `defaultPermissionMode`. */
+/**
+ * A change to the Work settings, one field at a time: `up` is the confirm's answer to a raise of
+ * `defaultPermissionMode`, `temp` the temp folder its Auto text named.
+ */
 export interface WorkSettingsPatch {
   claudeCode?: boolean;
   defaultPermissionMode?: PermissionMode;
   up?: boolean;
+  temp?: string;
 }
 
 /**
- * `PUT /api/chat/work/settings`: `{claudeCode?, defaultPermissionMode?, up?}`, at least one of the first two; `up`
- * only with `defaultPermissionMode`.
+ * `PUT /api/chat/work/settings`: `{claudeCode}` or `{defaultPermissionMode, up?, temp?}`, never both; `up` and
+ * `temp` only with `defaultPermissionMode`.
  */
 export function workSettingsInput(body: unknown): WorkSettingsPatch {
-  const record = exactBody(body, { claudeCode: 'boolean', defaultPermissionMode: 'string', up: 'boolean' }, []);
+  const record = exactBody(
+    body,
+    { claudeCode: 'boolean', defaultPermissionMode: 'string', up: 'boolean', temp: 'string' },
+    [],
+  );
   const mode = record.defaultPermissionMode;
-  if (mode === undefined && record.claudeCode === undefined) throw bad('Name a setting to change.');
-  if (mode !== undefined && mode !== 'ask' && mode !== 'auto' && mode !== 'bypass') {
+  if ((mode === undefined) === (record.claudeCode === undefined)) {
+    throw bad('Name one setting: "claudeCode" or "defaultPermissionMode".');
+  }
+  if (record.claudeCode !== undefined) {
+    if (record.up !== undefined || record.temp !== undefined)
+      throw bad('Fields "up" and "temp" go with "defaultPermissionMode".');
+    return { claudeCode: record.claudeCode as boolean, up: false };
+  }
+  if (mode !== 'ask' && mode !== 'auto' && mode !== 'bypass') {
     throw bad('Field "defaultPermissionMode" must be "ask", "auto" or "bypass".');
   }
-  if (mode === undefined && record.up !== undefined) throw bad('Field "up" goes with "defaultPermissionMode".');
-  const patch: WorkSettingsPatch = { up: record.up === true };
-  if (record.claudeCode !== undefined) patch.claudeCode = record.claudeCode as boolean;
-  if (mode !== undefined) patch.defaultPermissionMode = mode;
+  const patch: WorkSettingsPatch = { defaultPermissionMode: mode, up: record.up === true };
+  if (record.temp !== undefined) {
+    const temp = record.temp as string;
+    if (temp === '' || temp.length > 4096) throw bad('Field "temp" must be a path.');
+    patch.temp = temp;
+  }
   return patch;
 }
 

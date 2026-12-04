@@ -459,6 +459,19 @@ export function handleChatDraftPermissionMode(ctx: MainApiContext, req: ApiReque
   });
 }
 
+/**
+ * `DELETE /api/chat/drafts/:draft/permission-mode`: the New Work screen left that draft (its folder changed, the page
+ * went elsewhere). Only that draft's pick goes; it writes no pick and never touches another draft's.
+ */
+export function handleChatDraftLeave(ctx: MainApiContext, req: ApiRequest): Promise<unknown> {
+  return guarded('chat', async () => {
+    const draft = idParam(req.params.draft);
+    noBody(req.body);
+    service(ctx).leaveDraft(draft);
+    return {};
+  });
+}
+
 /** `GET /api/chat/work/settings`: the app-wide Work settings. */
 export function handleChatWorkSettings(ctx: MainApiContext, req: ApiRequest): Promise<unknown> {
   return guarded('chat', () => {
@@ -468,8 +481,9 @@ export function handleChatWorkSettings(ctx: MainApiContext, req: ApiRequest): Pr
 }
 
 /**
- * `PUT /api/chat/work/settings {claudeCode?, defaultPermissionMode?, up?}`: saves them; the Work agent gets
- * `claudeCode` at its next start. A raise of the default needs `up: true` (its confirm), else 409 `mode-changed`.
+ * `PUT /api/chat/work/settings {claudeCode} | {defaultPermissionMode, up?, temp?}`: saves one; the Work agent gets
+ * `claudeCode` at its next start. A raise of the default needs `up: true` (its confirm), else 409 `mode-changed`; a
+ * raise to Auto names the temp folder a default Auto start covers, else 409 `temp-unnamed`.
  */
 export function handleChatWorkSettingsPut(ctx: MainApiContext, req: ApiRequest): Promise<unknown> {
   return guarded('chat', () => service(ctx).setWorkSettings(workSettingsInput(requireBody(req))));

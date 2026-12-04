@@ -66,19 +66,23 @@ describe('work-settings.json', () => {
 });
 
 describe('PUT /api/chat/work/settings body', () => {
-  it('takes either field, `up` only with the default', () => {
+  it('takes one field, `up` and `temp` only with the default', () => {
     expect(workSettingsInput({ claudeCode: false })).toEqual({ claudeCode: false, up: false });
     expect(workSettingsInput({ defaultPermissionMode: 'ask' })).toEqual({ defaultPermissionMode: 'ask', up: false });
     expect(workSettingsInput({ defaultPermissionMode: 'bypass', up: true })).toEqual({
       defaultPermissionMode: 'bypass',
       up: true,
     });
-    expect(workSettingsInput({ claudeCode: true, defaultPermissionMode: 'auto', up: false })).toEqual({
-      claudeCode: true,
+    expect(workSettingsInput({ defaultPermissionMode: 'auto', up: true, temp: '/tmp' })).toEqual({
       defaultPermissionMode: 'auto',
-      up: false,
+      up: true,
+      temp: '/tmp',
     });
     for (const body of [
+      { claudeCode: true, defaultPermissionMode: 'auto' },
+      { claudeCode: true, defaultPermissionMode: 'auto', up: true },
+      { claudeCode: false, temp: '/tmp' },
+      { defaultPermissionMode: 'auto', up: true, temp: '' },
       {},
       { up: true },
       { claudeCode: false, up: true },
@@ -151,9 +155,19 @@ describe('the draft slot under a default', () => {
     expect(draft.claim('d1', '/p', 'c1', 'auto')).toEqual({ mode: 'auto', by: 'user' });
     draft.set('d2', 'bypass', '/p');
     expect(draft.claim('d2', '/other', 'c2', 'bypass')).toBeNull();
-    // Moved down to Ask: under an Ask default the slot empties, as before the default existed.
+    // Moved down to Ask: Ask is the draft's own pick, under an Ask default too, and a raised default does not lift it.
+    set('ask');
     draft.set('d3', 'bypass', '/p');
     draft.lower('d3', 'ask');
+    expect(draft.shown()).toEqual({ draft: 'd3', mode: 'ask' });
+    set('bypass');
+    expect(draft.modeOf('d3')).toBe('ask');
+    expect(draft.claim('d3', '/p', 'c3', 'bypass')).toBeNull();
+    // A draft that leaves drops only its own slot.
+    draft.lower('d4', 'auto');
+    expect(draft.leave('d3')).toBe(false);
+    expect(draft.shown()).toEqual({ draft: 'd4', mode: 'auto' });
+    expect(draft.leave('d4')).toBe(true);
     expect(draft.shown()).toBeNull();
   });
 

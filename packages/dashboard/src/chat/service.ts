@@ -1096,6 +1096,12 @@ export class ChatService {
     return { mode: target };
   }
 
+  /** The New Work screen's draft is gone (the folder changed, the page left): only its own pick goes. */
+  leaveDraft(draft: string): void {
+    this.assertOpen();
+    if (this.draft.leave(draft)) this.scheduleState();
+  }
+
   getWorkSettings(): WorkSettings {
     return { ...this.workSettings };
   }
@@ -1123,6 +1129,11 @@ export class ChatService {
         this.scheduleState();
       } else if (MODE_RANK[target] > MODE_RANK[from]) {
         if (patch.up !== true) throw modeChanged();
+        // A default Auto start covers the temp root with no confirm of its own: this confirm must have named it.
+        const covered = target === 'auto' ? typedTop(this.tempRoots[0]) : null;
+        if (covered !== null && patch.temp !== covered) {
+          throw new ApiError('E_CONFLICT', 'The Auto text did not name the temp folder.', 'temp-unnamed');
+        }
         raise = target;
       }
     }
@@ -2643,11 +2654,8 @@ export class ChatService {
     }
     if (gone()) throw ApiError.notFound('No such conversation.');
     this.logged.set(id, target);
-    // A refused move up keeps its line in the file; its mark is a plain one, as a refused move up of the user shows,
-    // never "Started in", which the conversation did not.
-    const refusedMark = markOf(line.by === 'default' ? { ...line, by: 'user' } : line, place);
     if (this.epochOf(id) !== epoch) {
-      conversation.permissionMark(refusedMark);
+      conversation.permissionMark(markOf(line, place));
       throw modeChanged();
     }
     const opened = cardOpen();
@@ -2655,7 +2663,7 @@ export class ChatService {
       // A card opened while the line was written: it offers "always" answers, so Auto is refused and the record closed.
       const back: PermissionLine = { kind: 'mode', at: this.now(), mode: 'ask', from: target, by: 'user' };
       this.logged.set(id, 'ask');
-      conversation.permissionMark(refusedMark);
+      conversation.permissionMark(markOf(line, place));
       conversation.permissionMark(markOf(back, place));
       await this.permissionLog.append(id, back).catch(() => {});
       throw opened;

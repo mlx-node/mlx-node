@@ -56,18 +56,21 @@ export class PermissionDraft {
   }
 
   /**
-   * A move down. A confirmed pick keeps its folder; with no pick of this draft it becomes this draft's pick, which
-   * replaces another draft's slot. Ask with an Ask default empties the slot.
+   * A move down by the user: the draft's pick for its life, Ask too, whatever the default does later. A confirmed pick
+   * keeps its folder; with no pick of this draft it becomes this draft's pick, which replaces another draft's slot.
    */
   lower(draft: string, target: PermissionMode): void {
     const slot = this.slot;
-    const own = slot !== null && slot.draft === draft ? slot : null;
-    if (target === 'ask' && this.defaultMode() === 'ask') {
-      if (own !== null) this.slot = null;
-      return;
-    }
-    if (own !== null) own.mode = target;
+    if (slot !== null && slot.draft === draft) slot.mode = target;
     else this.slot = { draft, mode: target, confirmed: false, cwd: null };
+  }
+
+  /** The draft left the New screen: its slot goes, never another draft's. True when it held the slot. */
+  leave(draft: string): boolean {
+    this.epoch += 1;
+    if (this.slot === null || this.slot.draft !== draft) return false;
+    this.slot = null;
+    return true;
   }
 
   /**

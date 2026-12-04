@@ -229,7 +229,7 @@
   line-height: var(--leading-body);
 }
 
-.choiceRow {
+.modeRow {
   display: grid;
   min-width: 0;
   gap: var(--space-3);
@@ -237,27 +237,120 @@
   padding: var(--space-4) var(--space-5);
 }
 
-.choiceGrid {
-  display: grid;
-  min-width: 0;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 11rem), 1fr));
-  gap: var(--space-3);
-}
-
-.confirmLines {
-  display: grid;
-  gap: var(--space-2);
-}
-
-.confirmBody {
-  display: grid;
-  gap: var(--space-3);
-}
-
-.confirmFooter {
+.modeHead {
   display: flex;
-  justify-content: flex-end;
+  min-width: 0;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-4);
+}
+
+.modeControl {
+  display: flex;
+  min-width: 0;
+  flex: none;
+}
+
+/* The pill of the picked mode takes the tone of the conversation's mode chip. */
+.modeControl[data-tone='active'] button[aria-pressed='true'] > span[aria-hidden='true'] {
+  border-color: var(--border-strong);
+  background: var(--accent-subtle);
+}
+
+.modeControl[data-tone='danger'] button[aria-pressed='true'] > span[aria-hidden='true'] {
+  border-color: var(--danger);
+  background: color-mix(in oklab, var(--danger) 10%, var(--surface));
+}
+
+.modeControl[data-tone='danger'] button[aria-pressed='true'] {
+  color: color-mix(in oklab, var(--danger) 84%, var(--foreground));
+}
+
+/* The shield goes before the label: the control places extra content after it. */
+.segmentIcon {
+  display: inline-flex;
+  order: -1;
+}
+
+.modePanel {
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-panel);
+  background: var(--surface-muted);
+  transition:
+    background-color var(--duration-standard) var(--ease-standard),
+    border-color var(--duration-standard) var(--ease-standard);
+}
+
+.modePanel[data-tone='active'] {
+  border-color: color-mix(in oklab, var(--accent) 32%, transparent);
+  background: var(--accent-subtle);
+}
+
+.modePanel[data-tone='danger'] {
+  border-color: color-mix(in oklab, var(--danger) 32%, transparent);
+  background: color-mix(in oklab, var(--danger) 10%, var(--surface));
+}
+
+.modePanelInner {
+  position: relative;
+  padding: var(--space-3) var(--space-3-5);
+}
+
+.modePanelLine {
+  display: flex;
+  min-width: 0;
+  align-items: flex-start;
   gap: var(--space-2);
+}
+
+.modePanelIcon {
+  display: inline-flex;
+  flex: none;
+  padding-top: 3px;
+  color: var(--text-secondary);
+}
+
+.modePanel[data-tone='active'] .modePanelIcon {
+  color: var(--accent);
+}
+
+.modePanel[data-tone='danger'] .modePanelIcon {
+  color: var(--danger);
+}
+
+.modePanelText {
+  margin: 0;
+  min-width: 0;
+  color: var(--foreground);
+  font-size: var(--text-sm);
+  line-height: var(--leading-body);
+  overflow-wrap: anywhere;
+}
+
+@container page (max-width: 559px) {
+  .modeHead {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .modeControl > [role='group'] {
+    width: 100%;
+  }
+
+  .modeControl [role='group'] > div {
+    flex: 1;
+  }
+
+  .modeControl button {
+    flex: 1 1 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .modePanel {
+    transition: none;
+  }
 }
 
 .body {

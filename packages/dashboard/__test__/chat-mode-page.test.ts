@@ -1982,11 +1982,15 @@ describe('the New Work screen: a mode picked before the first message', () => {
     ...READY_CHAT_HOST,
     permissionDraft: { draft: id, mode },
   });
-  /** Every mode call, as `path body`. */
+  /** Every mode call, as `path body`; a draft that leaves as `DELETE path`. */
   const posts = (): string[] =>
     calls
-      .filter((call) => call.method === 'POST' && pathOf(call).endsWith('/permission-mode'))
-      .map((call) => `${pathOf(call)} ${JSON.stringify(call.body)}`);
+      .filter(
+        (call) => (call.method === 'POST' || call.method === 'DELETE') && pathOf(call).endsWith('/permission-mode'),
+      )
+      .map((call) =>
+        call.method === 'DELETE' ? `DELETE ${pathOf(call)}` : `${pathOf(call)} ${JSON.stringify(call.body)}`,
+      );
   const creates = (): Array<Record<string, unknown>> =>
     calls
       .filter((call) => call.method === 'POST' && pathOf(call) === '/chat/conversations')
@@ -2072,7 +2076,7 @@ describe('the New Work screen: a mode picked before the first message', () => {
     ]);
     click(options().find((o) => (o.textContent ?? '').includes('other'))!);
     await waitFor(() => posts().length === 1);
-    expect(posts()).toEqual([`${draftPath(first)} ${JSON.stringify({ mode: 'ask', up: false })}`]);
+    expect(posts()).toEqual([`DELETE ${draftPath(first)}`]);
     expect(chip().getAttribute('data-permission-mode')).toBe('ask');
     expect(page!.container.querySelector('textarea')!.placeholder).toBe(
       fill(CHAT.placeholderWork, { folder: 'other' }),
@@ -2086,7 +2090,7 @@ describe('the New Work screen: a mode picked before the first message', () => {
     await waitFor(() => chip().getAttribute('data-permission-mode') === 'bypass');
     act(() => void navigate!('/chat?mode=chat'));
     await waitFor(() => posts().length === 2);
-    expect(posts()[1]).toBe(`${draftPath(second)} ${JSON.stringify({ mode: 'ask', up: false })}`);
+    expect(posts()[1]).toBe(`DELETE ${draftPath(second)}`);
     expect(page!.container.querySelector('[data-permission-chip]')).toBeNull();
 
     act(() => void navigate!('/chat?mode=work'));
@@ -2096,7 +2100,7 @@ describe('the New Work screen: a mode picked before the first message', () => {
     await waitFor(() => chip().getAttribute('data-permission-mode') === 'auto');
     act(() => void navigate!('/chat?c=pm-new-a'));
     await waitFor(() => posts().length === 3);
-    expect(posts()[2]).toBe(`${draftPath(id)} ${JSON.stringify({ mode: 'ask', up: false })}`);
+    expect(posts()[2]).toBe(`DELETE ${draftPath(id)}`);
     expect(new Set(made).size).toBe(made.length);
   });
 

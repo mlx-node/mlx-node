@@ -997,7 +997,7 @@ export const CHAT = {
     line: { ask: 'Mode: Ask', auto: 'Mode: Auto', bypass: 'Mode: Bypass' },
     lineAuto: 'Edits in the folder and known commands run without asking.',
     /** A mode mark of a conversation that started in the default in Settings. */
-    lineDefault: 'Started in {mode}, your default in Settings.',
+    lineDefault: 'Moved to {mode}, your default in Settings.',
     lineAutoTemp: 'Edits in the folder or {temp} and known commands run without asking.',
     lineAutoDown: 'Everything else asks again. Running commands are not stopped.',
     lineEditsUnasked: 'You allowed all edits before: edits do not ask at all, also outside the folder.',

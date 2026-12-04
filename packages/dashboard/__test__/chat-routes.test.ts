@@ -201,6 +201,7 @@ describe('Chat routes — threads', () => {
       'main DELETE /api/chat/conversations/:id/never/:ruleId',
       'main POST /api/chat/conversations/:id/permission-mode',
       'main POST /api/chat/drafts/:draft/permission-mode',
+      'main DELETE /api/chat/drafts/:draft/permission-mode',
       'main POST /api/chat/pdf-stage',
       'main DELETE /api/chat/pdf-stage/:stage',
       'main GET /api/chat/work/hooks',
@@ -278,7 +279,7 @@ describe('Chat routes — the New Work screen', () => {
 
 describe('Chat routes — the Work settings', () => {
   // Mutations: the parser takes an extra field or a value that is not a boolean; the value kept in memory only.
-  it('takes {claudeCode?, defaultPermissionMode?, up?}, saves it and reads it back after a restart', async () => {
+  it('takes {claudeCode} or {defaultPermissionMode, up?, temp?}, saves it and reads it back after a restart', async () => {
     start('chat-basic');
     const path = '/api/chat/work/settings';
     const read = async (): Promise<unknown> => {
@@ -292,6 +293,7 @@ describe('Chat routes — the Work settings', () => {
       { claudeCode: null },
       { claudeCode: false, mode: 'work' },
       { claudeCode: false, up: true },
+      { claudeCode: false, defaultPermissionMode: 'ask' },
       { defaultPermissionMode: 'yolo', up: true },
       [],
       null,

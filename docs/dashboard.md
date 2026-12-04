@@ -103,8 +103,8 @@ killed) leaves the inherited `PATH`, with one `[work] login shell …` line in t
 Work also loads the user's Claude Code setup, as `mlx agent` in a terminal does. Settings, Coding has one switch for
 it, **Claude Code in Work** (default on; `ui/src/pages/settings/coding.tsx`), kept in
 `~/.mlx-node/chat/work-settings.json` (`{"version":1,"claudeCode":bool,"defaultPermissionMode":"ask"|"auto"|"bypass"}`,
-0600; anything else reads as on and Ask) and read through `GET`/`PUT /api/chat/work/settings` (a patch: either
-field). Off sets `CLAUDE_CODE_OFF_ENV` (`src/chat/agent/env.ts`) over any inherited value, each `false`: `GROK_CLAUDE_HOOKS_ENABLED`, `_SKILLS_` (skills and commands), `_AGENTS_`
+0600; anything else reads as on and Ask) and read through `GET`/`PUT /api/chat/work/settings` (one field per
+request). Off sets `CLAUDE_CODE_OFF_ENV` (`src/chat/agent/env.ts`) over any inherited value, each `false`: `GROK_CLAUDE_HOOKS_ENABLED`, `_SKILLS_` (skills and commands), `_AGENTS_`
 (`~/.claude/CLAUDE.md`, not subagents), `_RULES_`, `_MCPS_` (`~/.claude.json`) and `_PLUGINS_` (mlx-agent v0.3.6:
 every Claude plugin source, so their hooks, skills, commands, MCP servers and agents, plus `.claude/agents` and
 `~/.claude/agents`). A project's own `.mcp.json` and `CLAUDE.md` have no switch and still load. The app's guard plugin
@@ -3069,7 +3069,7 @@ The page is `ui/src/pages/chat.tsx` plus `ui/src/pages/chat/`.
   folder match, writes the mode line (`from: ask`) and only then starts the turn, so the first turn shows the mode
   line before its first call. A pick it cannot apply leaves the conversation in Ask, and the page shows a toast when the
   reply's mode is below the one the chip showed. The pick goes back to Ask when the folder changes, the page goes to
-  Chat or leaves the New screen (the page posts `{mode: 'ask', up: false}` for the old id), the last window closes or
+  Chat or leaves the New screen (the page sends `DELETE` for the old id), the last window closes or
   the Control Panel restarts. A send that fails before the conversation exists keeps it. While the first message is on
   its way the chip keeps the mode it showed and only a move down is sent, always to the draft id the first message
   named (a folder picked meanwhile does not change it); one that arrives after the pick was taken is applied to the new
@@ -3081,16 +3081,18 @@ The page is `ui/src/pages/chat.tsx` plus `ui/src/pages/chat/`.
   _The default._ Settings, Coding, Work has **Default permission mode** (three cards, Ask/Auto/Bypass;
   `defaultPermissionMode` in `work-settings.json`). It keeps the mode laws: a raise needs `up: true` from its confirm
   dialog (a trusted click 600 ms after the text, as in a conversation; else 409 `mode-changed`, which also calls back a
-  raise that waits), a move down is in memory at once and answers once it is on disk. Memory is the truth: a save
+  raise that waits; a raise to Auto names the temp root, else 409 `temp-unnamed`), a move down is in memory at once
+  and answers once it is on disk; a write that failed is written again by the next save or the same pick. Memory is the truth: a save
   takes into memory only the fields it changed that no newer request named, and a raise refused after its write landed
   writes the live value back first, so the file equals memory once the saves are done. A draft with no pick of its own
   shows the default (`ChatHostState.permissionDefault`); a pick on the New screen, up or down (Ask too), is that mode
-  whatever the default does later. With no pick, the create of a draft (only a Work create from the New screen names
+  whatever the default does later; a draft that leaves (`DELETE /api/chat/drafts/:draft/permission-mode`) drops
+  only its own pick. With no pick, the create of a draft (only a Work create from the New screen names
   one) applies the default through the same move up as a pick, its Auto temp folder named by the host itself; the mode
-  line and the thread mark carry `by: 'default'` ("Started in Bypass, your default in Settings."). Every create from the
+  line and the thread mark carry `by: 'default'` ("Moved to Bypass, your default in Settings."). Every create from the
   New screen sends `shownMode`, the mode its chip showed (none or not a mode: Ask), and no pick or default starts the
   conversation above it. A start that cannot apply leaves Ask, the turn starts, and the page's toast names the mode the
-  conversation got; a start refused after its line was written keeps the line but shows a plain mode mark. Chat,
+  conversation got; a start refused after its line was written shows that mark and then the move back to Ask. Chat,
   forks, rewinds, restarts, creates with no draft and open conversations never take the default.
 
   _On the page._ The chip shows the mode the stream says, never its own click: Ask is a plain chip, Auto has a quiet
