@@ -2,71 +2,99 @@
 
 The local model searches, reads and drafts mail; only the person sends. Mail and tokens go only between this computer
 and Google (`accounts.google.com` in the system browser, `oauth2.googleapis.com`, `gmail.googleapis.com`). There is no
-Portato server.
+Portato server. Portato holds up to 5 accounts ([Accounts](#accounts)).
 
 ## Flow
 
 ```
-Connect (page) ─▶ POST /api/gmail/connect
+Connect / Add (page) ─▶ POST /api/gmail/connect      (5 accounts: accounts-full, no browser)
                   │ store probe: write + delete mlx-node / gmail-probe ── fails: keychain-unavailable, no browser
                   │ PKCE S256 + state, one-time listener on 127.0.0.1:<random>/callback
                   │ MAIN opens the system browser (mlx-gmail open) ── or the page does, when opened:false
                   ▼
-Google consent (gmail.readonly + gmail.send, offline, prompt=consent; Allow sending asks the same two again)
+Google consent (gmail.readonly + gmail.send, offline, prompt=consent select_account; Allow sending and sign in
+                  again ask the same two with login_hint and prompt=consent)
                   │ browser ─▶ http://127.0.0.1:<port>/callback?code&state
                   ▼
-token exchange ─▶ profile (email) ─▶ OS store (mlx-node / gmail = refresh token)
-               ─▶ gmail.json (email, scopes, switches); access token in memory only
+token exchange ─▶ profile (email, lowercased = account id) ─▶ OS store (mlx-node / gmail:<email> = refresh token)
+               ─▶ gmail.json (the account: scopes, switches); access token in memory only
                ─▶ callback page "Gmail is connected to Portato" ─▶ MAIN brings the window up (mlx-gmail focus)
                ─▶ both agent hosts restart when idle: new Chat/Work sessions get mlx_gmail
 
 Chat / Work session ─▶ mlx_gmail (stdio MCP, same rules as mlx_web, no token)
-                         │ one connection per search / read: {"v":1,"key":<session key>,"request":{…}}\n
+                         │ one connection per call: {"v":1,"key":<session key>,"request":{…}}\n
                          ▼
                      host endpoint (gmail-account/broker.ts, in the Control Panel)
-                         │ live key? mode still on? ─ no: GMAIL_ERROR needs-token
+                         │ live key? an account on for the mode? ─ no: GMAIL_ERROR needs-token
+                         │ the accounts the call may reach, as they are now (below)
                          ▼
-                     GET gmail.googleapis.com with the token in memory ─▶ {"text":<result text>}\n
-Send button (after the page's 5 s Undo) ─▶ POST …/drafts/:call/send ─▶ record "unknown" ─▶ messages.send ─▶ "sent"
+                     GET gmail.googleapis.com with each account's token in memory ─▶ {"text":<result text>}\n
+Send button (after the page's 5 s Undo) ─▶ POST …/drafts/:call/send {account,…} ─▶ record "unknown"
+                     ─▶ messages.send with that account's token ─▶ "sent"
 ```
 
-- Refresh: every 50 minutes while Gmail is on for Chat or Work, and before a session starts or loads when less than
-  10 minutes are left (bounded to 10 s); a read for `mlx_gmail` refreshes first when less than 2 minutes are left.
-  `invalid_grant` → `access-ended`: Gmail off, Keychain item deleted, every session key revoked.
-- No file holds a Google token. The refresh token is only in the OS store ("Keychain" in the code on every platform)
-  and in memory; the access token only in memory. Every token (current and replaced), every live session key and the
+- Refresh, per account: every 50 minutes while the account is on for Chat or Work, and before a session starts or
+  loads when less than 10 minutes are left (bounded to 10 s for all); a read for `mlx_gmail` refreshes first when less
+  than 2 minutes are left. `invalid_grant` → that account is `access-ended`: off, its Keychain item deleted, the keys
+  of a mode no account is on for any more revoked. The other accounts go on.
+- No file holds a Google token. Each refresh token is only in the OS store ("Keychain" in the code on every platform)
+  and in memory; the access tokens only in memory. Every token (current and replaced), every live session key and the
   client secret are redaction needles for everything sent to the page and for Export for debug.
 - Quit (`runtime.close()`): the endpoint closes first (every key revoked, every connection ended, the socket node
   removed); then every request to Google (refresh, token exchange, revoke, Send, the reads of `mlx_gmail`) is
   aborted; then the queue, the routes and the draft writes end. Nothing of Gmail writes after it resolves. A stalled
   refresh no longer holds quit for Google's 20 s.
-- Disconnect: Gmail turns off and `gmail.json` says so (with `cleanup: true`) first, and every session key is revoked;
-  then
-  revoke at `oauth2.googleapis.com/revoke`, then the Keychain item is deleted. What fails stays pending
-  (`cleanupPending` in the state; the refresh token stays in the Keychain, unused, until Google ended the grant) and
-  is tried again at start and on the next Disconnect or Connect. Connect refuses (`cleanup-pending`) while it cannot
-  finish, since the new sign-in would take the same Keychain item. Conversations keep the mail they show.
+- Disconnect (one account): it turns off and `gmail.json` says so (its entry gets `cleanup: true`) first, and no call
+  reaches it any more; then revoke at `oauth2.googleapis.com/revoke`, then its Keychain item is deleted, then the entry
+  goes. What fails stays pending (`cleanupPending` in the state; the refresh token stays in the Keychain, unused, until
+  Google ended the grant) and is tried again at start and on the next Disconnect or Add. An Add refuses
+  (`cleanup-pending`) while one cannot finish: the new sign-in may be the same account, and the old revoke would end
+  its new grant. Conversations keep the mail they show.
 - Cancel (and the dialog's close) ends the sign-in at once and aborts its token exchange and profile read; the commit
   step writes no credential for a sign-in that is no longer current. Only once the Keychain and settings writes began
   does a Cancel wait for them.
-- Allow sending asks `gmail.readonly` + `gmail.send` again (Google has no incremental authorization for installed
-  apps), reads the profile with the new token, and replaces the credentials only when it is the connected account;
-  else `wrong-account` (or `refused` when the new grant cannot read), and nothing changes. Granted scopes are always
-  read from Google's answer.
+- Allow sending (one account) asks `gmail.readonly` + `gmail.send` again (Google has no incremental authorization for
+  installed apps), reads the profile with the new token, and replaces that account's credentials only when it is that
+  account; else `wrong-account` (or `refused` when the new grant cannot read), and nothing changes. Sign in again
+  (`{account}`, for an account whose access ended) works the same way. Granted scopes are always read from Google's
+  answer.
+- A grant a sign-in does not keep is revoked only when it is not an account Portato holds: revoking ends the whole
+  grant of this client and Google account. When the profile is not known yet it is read first; a grant whose account
+  cannot be told is left alone while any account is held.
+
+## Accounts
+
+- Up to 5 (`GMAIL_ACCOUNTS_MAX`). The account id is the lowercased address of `users.getProfile`. An Add that comes
+  back as an account Portato holds replaces its tokens and scopes (a sign-in again) and adds no copy; at 5 accounts the
+  route refuses with `accounts-full` before the browser opens. One sign-in at a time.
+- `~/.mlx-node/chat/gmail.json` (0600, no token):
+  `{version: 2, askBeforeWeb, accounts: [{email, scopes, checkedAt, useInChat, useInWork, ended, cleanup, addedAt}]}`
+  in add order. An entry with `cleanup: true` is only a pending Disconnect, not an account.
+- A version 1 file (the single-account build; Gmail had not shipped) is not carried over: at start Portato revokes the
+  token of the old item `mlx-node / gmail` at Google and deletes the item, each once and best effort, and writes the
+  empty v2 file. Nothing of it is tried again.
+- Which accounts a session reaches is decided at each call, not at session start: an account must be connected, hold
+  a token, have `gmail.readonly`, and be on for the session's mode. An account turned off, ended or disconnected is
+  never reached, also when the model names it.
+- The prompt names the accounts on for the mode when the session starts or loads (`gmailChatRules`,
+  `gmailWorkRules`). A change of that list (Add, Disconnect, a switch, end of access) revokes the keys of a mode no
+  account is on for, and both agent hosts restart when idle, so sessions load again with a new prompt. Until then a
+  running session learns from its results: a search lists the accounts it covered, and an account error lists the
+  accounts that are on now.
 
 ## How `mlx_gmail` reads mail
 
 `mlx_gmail` holds no Google token and reaches no Google host. The Control Panel listens on one local endpoint per run
 and makes the Google calls itself (`gmail-account/broker.ts` + `reader.ts`).
 
-| Part     | What                                                                                                                                                                                                                                                                                                                                                                           |
-| -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Endpoint | macOS / Linux: Unix socket `~/.mlx-node/chat/gmail/g-<16 hex>.sock` (folder 0700, node 0600). Past the 103-byte `sun_path` limit: a fresh 0700 `mlxg-*` folder under the temp folder, removed at quit. Windows: named pipe `\\.\pipe\mlx-gmail-<16 hex>`. Started on the first session that gets Gmail; a socket node a killed run left is removed when nothing listens on it. |
-| Key      | 32 random bytes (64 hex) per session that gets `mlx_gmail`, in its env as `MLX_GMAIL_KEY` with `MLX_GMAIL_ENDPOINT`; read once and scrubbed. The host keeps the key's SHA-256 and the session's mode.                                                                                                                                                                          |
-| Revoked  | the session is deleted, loads again (a new key), or its agent exits; Gmail turns off for its mode; Disconnect; access ended; quit. A read that was under way when its key went gets `needs-token`, not the mail.                                                                                                                                                               |
-| Requests | exactly `gmail_search {query, max}` or `gmail_read {threadId}`, no other field. Anything else is `bad-request` and calls nothing. No request sends, drafts or changes mail; `gmail_draft` makes no call at all; Send stays the page's route.                                                                                                                                   |
-| Framing  | one request per connection, one JSON line each way. Request at most 64 KiB (past it the host closes with no reply), 5 s to arrive. Reply: the tool's result text (thread text capped at 24,000 characters). At most 16 reads at once.                                                                                                                                          |
-| Time     | the host gives a read 60 s and aborts its Google calls when the client goes, the time is up, or the app quits; `mlx_gmail` waits 75 s.                                                                                                                                                                                                                                         |
+| Part     | What                                                                                                                                                                                                                                                                                                                                                                             |
+| -------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Endpoint | macOS / Linux: Unix socket `~/.mlx-node/chat/gmail/g-<16 hex>.sock` (folder 0700, node 0600). Past the 103-byte `sun_path` limit: a fresh 0700 `mlxg-*` folder under the temp folder, removed at quit. Windows: named pipe `\\.\pipe\mlx-gmail-<16 hex>`. Started on the first session that gets Gmail; a socket node a killed run left is removed when nothing listens on it.   |
+| Key      | 32 random bytes (64 hex) per session that gets `mlx_gmail`, in its env as `MLX_GMAIL_KEY` with `MLX_GMAIL_ENDPOINT`; read once and scrubbed. The host keeps the key's SHA-256 and the session's mode.                                                                                                                                                                            |
+| Revoked  | the session is deleted, loads again (a new key), or its agent exits; no account is on for its mode any more; quit. A read that was under way when its key went, or whose account went, gets `needs-token`, not the mail. The host keeps, per key, the account of each thread its searches and reads found (at most 2,000), for drafts.                                           |
+| Requests | exactly `gmail_search {query, max, account}`, `gmail_read {threadId, account}` or `gmail_draft {threadId, from}` (`account` / `from`: a lowercased address or null), no other field. Anything else is `bad-request` and calls nothing. No request sends or changes mail; a draft asks only which account it goes out from and makes no Google call; Send stays the page's route. |
+| Framing  | one request per connection, one JSON line each way. Request at most 64 KiB (past it the host closes with no reply), 5 s to arrive. Reply: the tool's result text (thread text capped at 24,000 characters). At most 16 reads at once.                                                                                                                                            |
+| Time     | the host gives a read 60 s and aborts its Google calls when the client goes, the time is up, or the app quits; `mlx_gmail` waits 75 s.                                                                                                                                                                                                                                           |
 
 Threat model: a process of the same user can read a session key (`ps eww`, the agent's own files) and connect to the
 endpoint. It can then search and read mail while that key is live, which the tools allow already, and nothing more:
@@ -74,20 +102,22 @@ no token, no Send, no change to the mailbox. On Windows the pipe has libuv's def
 there (not yet tried on Windows). While Gmail is on for Work, the Work agent's tools and shell commands can read mail
 through Portato this way.
 
+More accounts change none of this: a key reaches the accounts on for its mode, and nothing more.
+
 Chat: mail text leaves the computer only in a web call the person allowed on its card ([below](#web-calls-after-a-mail-read-chat)),
 or in any web call after a mail read once the person turned **Ask before web search** off.
 
 ## Platforms
 
-|         | Refresh token store (`gmail-account/secrets.ts`)                                                               | `mlx_gmail` endpoint                            | Browser and back to the app                                                              |
-| ------- | -------------------------------------------------------------------------------------------------------------- | ----------------------------------------------- | ---------------------------------------------------------------------------------------- |
-| macOS   | login Keychain, item `mlx-node` / `gmail`                                                                      | Unix socket in `~/.mlx-node/chat/gmail/` (0700) | `shell.openExternal`; `app.focus({steal:true})`                                          |
-| Windows | Credential Manager, generic credential `gmail.mlx-node` (Enterprise persistence: roams with a roaming profile) | named pipe `\\.\pipe\mlx-gmail-<16 hex>`        | `shell.openExternal`; `show` + `focus`, which Windows may turn into a taskbar flash      |
-| Linux   | Secret Service over D-Bus (gnome-keyring, KWallet, KeePassXC), default collection                              | as macOS                                        | `shell.openExternal` (`xdg-open`); `show` + `focus`, which the window manager may refuse |
+|         | Refresh token store (`gmail-account/secrets.ts`)                                                                         | `mlx_gmail` endpoint                            | Browser and back to the app                                                              |
+| ------- | ------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------- | ---------------------------------------------------------------------------------------- |
+| macOS   | login Keychain, one item per account `mlx-node` / `gmail:<address>`                                                      | Unix socket in `~/.mlx-node/chat/gmail/` (0700) | `shell.openExternal`; `app.focus({steal:true})`                                          |
+| Windows | Credential Manager, generic credential `gmail:<address>.mlx-node` (Enterprise persistence: roams with a roaming profile) | named pipe `\\.\pipe\mlx-gmail-<16 hex>`        | `shell.openExternal`; `show` + `focus`, which Windows may turn into a taskbar flash      |
+| Linux   | Secret Service over D-Bus (gnome-keyring, KWallet, KeePassXC), default collection                                        | as macOS                                        | `shell.openExternal` (`xdg-open`); `show` + `focus`, which the window manager may refuse |
 
 - Linux pins the Secret Service (`{linux: {store: 'secret-service'}}`). `@napi-rs/keyring`'s default falls back to the
   kernel keyring, which forgets the token at reboot; it is never used, and there is no file fallback.
-- Connect and Allow sending first write and delete a probe item (8 s bound). With no Secret Service on the session bus,
+- Connect, Add, sign in again and Allow sending first write and delete a probe item (8 s bound). With no Secret Service on the session bus,
   a missing default collection, a store that is locked and stays locked, or any other failure, the call fails with
   `keychain-unavailable` (E_UNAVAILABLE), `lastSignIn` becomes `keychain`, and the browser never opens. A locked
   collection asks for its password during the probe.
@@ -134,32 +164,37 @@ sees `connecting → connected` with no polling):
 ```ts
 {
   status: 'unavailable' | 'not-connected' | 'connecting' | 'connected' | 'access-ended' | 'keychain-error';
-  email: string | null; canRead: boolean; canSend: boolean; checkedAt: number | null;
-  useInChat: boolean; useInWork: boolean; askBeforeWeb: boolean;
-  signIn: { purpose: 'connect' | 'allow-send'; authUrl: string; startedAt: number; expiresAt: number } | null;
+  accounts: Array<{ email: string; status: 'connected' | 'access-ended' | 'keychain-error';
+    canRead: boolean; canSend: boolean; checkedAt: number | null; useInChat: boolean; useInWork: boolean;
+    addedAt: number }>;   // add order
+  askBeforeWeb: boolean;
+  signIn: { purpose: 'connect' | 'allow-send'; account: string | null; authUrl: string; startedAt: number;
+    expiresAt: number } | null;   // account: null for an Add
   cleanupPending: boolean; sendsEnded: number;
   lastSignIn: { purpose; outcome: 'connected' | 'send-allowed' | 'refused' | 'blocked' | 'timed-out' | 'cancelled'
-    | 'wrong-account' | 'keychain' | 'failed'; at: number } | null;
+    | 'wrong-account' | 'keychain' | 'failed'; account: string | null; at: number } | null;
 }
+// status: connected while any account is; else connecting during a sign-in; else keychain-error or access-ended
+// when an account is; else not-connected.
 ```
 
-| Route                                                     | Body                                                    | Reply                                        |
-| --------------------------------------------------------- | ------------------------------------------------------- | -------------------------------------------- |
-| `GET /api/gmail`                                          | none                                                    | `GmailState`                                 |
-| `POST /api/gmail/connect`                                 | none                                                    | `{authUrl, opened, gmail}`                   |
-| `POST /api/gmail/connect/open` (Open again)               | none                                                    | `{authUrl, opened, gmail}`                   |
-| `POST /api/gmail/connect/cancel`                          | none                                                    | `GmailState`                                 |
-| `POST /api/gmail/allow-send` (asks both scopes again)     | none                                                    | `{authUrl, opened, gmail}`                   |
-| `PUT /api/gmail/switches`                                 | `{useInChat?, useInWork?, askBeforeWeb?}`, at least one | `GmailState`                                 |
-| `POST /api/gmail/disconnect`                              | none                                                    | `GmailState`                                 |
-| `GET /api/gmail/conversations/:id/drafts`                 | none                                                    | `{drafts: {[toolCallId]: GmailDraftRecord}}` |
-| `POST /api/gmail/conversations/:id/drafts/:call/send`     | `{to, cc?, subject, body, threadId?}`                   | `{draft, gmail}`                             |
-| `POST /api/gmail/conversations/:id/drafts/:call/discard`  | none                                                    | `{draft, gmail}`                             |
-| `POST /api/gmail/conversations/:id/drafts/:call/not-sent` | none                                                    | `{gmail}`                                    |
+| Route                                                     | Body                                                | Reply                                        |
+| --------------------------------------------------------- | --------------------------------------------------- | -------------------------------------------- |
+| `GET /api/gmail`                                          | none                                                | `GmailState`                                 |
+| `POST /api/gmail/connect` (Add; `account`: sign in again) | none, or `{account}`                                | `{authUrl, opened, gmail}`                   |
+| `POST /api/gmail/connect/open` (Open again)               | none                                                | `{authUrl, opened, gmail}`                   |
+| `POST /api/gmail/connect/cancel`                          | none                                                | `GmailState`                                 |
+| `POST /api/gmail/allow-send` (asks both scopes again)     | `{account}`                                         | `{authUrl, opened, gmail}`                   |
+| `PUT /api/gmail/switches` (no `account`: every account)   | `{account?, useInChat?, useInWork?, askBeforeWeb?}` | `GmailState`                                 |
+| `POST /api/gmail/disconnect`                              | `{account}`                                         | `GmailState`                                 |
+| `GET /api/gmail/conversations/:id/drafts`                 | none                                                | `{drafts: {[toolCallId]: GmailDraftRecord}}` |
+| `POST /api/gmail/conversations/:id/drafts/:call/send`     | `{account, to, cc?, subject, body, threadId?}`      | `{draft, gmail}`                             |
+| `POST /api/gmail/conversations/:id/drafts/:call/discard`  | none                                                | `{draft, gmail}`                             |
+| `POST /api/gmail/conversations/:id/drafts/:call/not-sent` | none                                                | `{gmail}`                                    |
 
 - `opened: false` means no desktop app (dev harness): the page opens `authUrl` itself. Copy link copies `authUrl`.
-- `GmailDraftRecord`: `{state: 'sent', messageId, threadId, to, cc?, subject?, body?, at}`,
-  `{state: 'unknown', to, cc?, subject?, body?, at}`, `{state: 'discarded', at}`, or (only in a reply, never on disk)
+- `GmailDraftRecord`: `{state: 'sent', account, messageId, threadId, to, cc?, subject?, body?, at}`,
+  `{state: 'unknown', account, to, cc?, subject?, body?, at}`, `{state: 'discarded', at}`, or (only in a reply, never on disk)
   `{state: 'sending', at}` while a Send of this run holds the draft. `unknown` is written before `messages.send` goes
   and stays when no answer says Gmail took the message (lost reply, 5xx, timeout) or the `sent` record could not be
   saved; Send and Discard refuse it (`delivery-unknown`). The card shows "Not confirmed" with Check in Gmail (Sent mail)
@@ -179,10 +214,12 @@ sees `connecting → connected` with no polling):
 - A refused Send or Discard is an `ApiError` whose `reason` is a `GmailSendFailure` (`read-only`, `already-sent`,
   `discarded`, `sending`, `discarding`, `delivery-unknown`, `bad-address`, `not-connected`, `access-ended`, `keychain-unavailable`, `refused`,
   `rate-limited`, `unreachable`, `gmail-unavailable`, `drafts-full`, `drafts-unreadable`) and whose message is a fixed sentence ("Not sent: {message}").
-  Other routes: `connected` / `send-allowed` / `no-sign-in` / `sign-in-failed` / `cleanup-pending` (`E_CONFLICT` /
-  `E_UNAVAILABLE`).
-- Send replies in the thread (`threadId`, `In-Reply-To`, `References` from the thread's last message) when `threadId`
-  names a thread Portato can read; else the mail goes out as a new one.
+  Other routes: `send-allowed` / `no-sign-in` / `accounts-full` / `not-connected` / `sign-in-failed` /
+  `cleanup-pending` (`E_CONFLICT` / `E_UNAVAILABLE`).
+- Send goes out from `account` with its token (`From:` is the account); an account without `gmail.send` is
+  `read-only` (Allow sending for that account). It replies in the thread (`threadId`, `In-Reply-To`, `References` from
+  the thread's last message) when `threadId` names a thread that account can read; else the mail goes out as a new
+  one.
 
 ## Tool calls in the transcript
 
@@ -191,12 +228,21 @@ The tool entry's `name` is `use_tool` (Chat, and Work when tools are deferred) w
 `mlx_gmail__gmail_search` / `mlx_gmail__gmail_read` / `mlx_gmail__gmail_draft` with
 `{"variant":"MCPTool","tool_name":…,"tool_input":{…}}` (read them like `parseWebCall` in `ui/src/lib/web-tools.ts`).
 
-| Tool           | `tool_input`                           | `output` (parse with `parseGmailResultText`)                                                                                                                                                                                                                         |
-| -------------- | -------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `gmail_search` | `{query, max?}` (max 1-25, default 10) | `GMAIL_SEARCH results=N` / `query: …`, then blocks `[n] thread=<id> id=<id>[ unread]`, `from:`, `to:`, `date:` (`YYYY-MM-DD HH:MM`), `subject:`, `snippet:`                                                                                                          |
-| `gmail_read`   | `{threadId}`                           | `GMAIL_THREAD thread=<id> messages=N`, `subject:`, optional `note:` (cut), the untrusted-text note, then per message `--- message n of N id=<id>`, `from:`, `to:`, `cc:`, `date:`, `attachments:`, blank line, text. At most 24,000 characters, newest messages kept |
-| `gmail_draft`  | `{to, cc?, subject, body, threadId?}`  | `GMAIL_DRAFT shown` + "The draft is shown to the user. Only the user can send it." The draft card renders from `tool_input`; the tool call id keys the draft record                                                                                                  |
-| any            |                                        | `GMAIL_ERROR <code>` + a fixed sentence: `needs-token`, `no-access`, `rate-limited`, `offline`, `timeout`, `not-found`, `bad-request`, `gmail-error`                                                                                                                 |
+| Tool           | `tool_input`                                     | `output` (parse with `parseGmailResultText`)                                                                                                                                                                                                                                                              |
+| -------------- | ------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `gmail_search` | `{query, max?, account?}` (max 1-25, default 10) | `GMAIL_SEARCH results=N` / `query: …`, with several accounts on `accounts: a, b` and, when one failed, `not searched: a (<code>)`; then blocks `[n] thread=<id> id=<id>[ unread]`, with several accounts on `account: <address>`, `from:`, `to:`, `date:` (`YYYY-MM-DD HH:MM`), `subject:`, `snippet:`    |
+| `gmail_read`   | `{threadId, account?}`                           | `GMAIL_THREAD thread=<id> messages=N`, `subject:`, with several accounts on `account:`, optional `note:` (cut), the untrusted-text note, then per message `--- message n of N id=<id>`, `from:`, `to:`, `cc:`, `date:`, `attachments:`, blank line, text. At most 24,000 characters, newest messages kept |
+| `gmail_draft`  | `{to, cc?, subject, body, threadId?, from?}`     | `GMAIL_DRAFT shown`, `from: <address>` when the host chose the account, then "The draft is shown to the user. Only the user can send it." The draft card renders from `tool_input` and that line; the tool call id keys the draft record                                                                  |
+| any            |                                                  | `GMAIL_ERROR <code>` + a fixed sentence: `needs-token`, `no-access`, `rate-limited`, `offline`, `timeout`, `not-found`, `bad-request`, `gmail-error`, `needs-account`, `unknown-account`, `other-account`; the last three add `accounts: a, b`                                                            |
+
+Account rules (host, `GmailService.answer`; "on" = on for the session's mode now):
+
+| Call   | Rule                                                                                                                                                                                                                                                          |
+| ------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| search | `account` named: only it (`unknown-account` when it is not on). Else every account on, each asked for `ceil(max / n)`, merged newest first, cut to `max`.                                                                                                     |
+| read   | `account` named: only it. None named: the only account on, else `needs-account`.                                                                                                                                                                              |
+| draft  | Reply (`threadId`): the account this session found the thread in (`other-account` when `from` names another); unknown: `from`, else the only account on, else `needs-account`. New: `from`, else the only account on, else no `from:` line and the card asks. |
+| any    | Results name the account only when more than one account is on.                                                                                                                                                                                               |
 
 There is no send tool. Reads and drafts need no click: Chat approves them like the web tools, and Work allows them
 with no card for a session that has `mlx_gmail` (`workGmailAnswer` in `permissions.ts`).
@@ -205,8 +251,8 @@ with no card for a session that has `mlx_gmail` (`workGmailAnswer` in `permissio
 
 An email is untrusted text. A prompt injection in it can make the model put mail text into a search query or a page
 address, and `mlx_web` would then send it to the search or crawl provider. So once a Chat conversation has Gmail search
-or read results in its context (approved in this run, or found in the entries it was loaded with; a rewind reads the
-kept entries again), each of its `mlx_web` calls waits for the person while **Ask before web search** is on (the
+or read results in its context, of any account (approved in this run, or found in the entries it was loaded with; a
+rewind reads the kept entries again), each of its `mlx_web` calls waits for the person while **Ask before web search** is on (the
 default):
 
 ```
@@ -235,8 +281,9 @@ POST /api/chat/conversations/:id/interactions/:iid  { web: 'allow' | 'always' | 
   stopping (app quit, restart) and the agent no longer waiting withdraw the card (`cancelled`). No window on the host
   stream for 60 s denies it with the note. Two calls open two cards; each needs its own answer.
 - No card, as before the mail read: the setting is off, or the tool's provider is not set (the tool sends nothing).
-- **Ask before web search** is in Settings › Integrations › Gmail and in `GmailState.askBeforeWeb`. Always allow on a
-  card turns it off for every Chat conversation. Connect, Disconnect and the end of access set it on again. The model
+- **Ask before web search** is in Settings › Integrations › Gmail (one switch for all accounts) and in
+  `GmailState.askBeforeWeb`. Always allow on a card turns it off for every Chat conversation. The first account added,
+  the last one disconnected, the end of access of the last connected one, and the v1 reset set it on again. The model
   has no way to change it: only the switch (`PUT /api/gmail/switches {askBeforeWeb}`) and the card route do.
 - With the setting off, a harmful email can make the model send mail text to the search or crawl provider. The
   person accepts that risk when they turn it off; the card and the switch say so.
