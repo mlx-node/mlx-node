@@ -127,7 +127,10 @@ export default function PrivacyPage() {
                   and read threads, and <code className={s.code}>gmail.send</code>, to send a draft after you click
                   Send.
                 </li>
-                <li>Portato reads the email address of the account, to show which account is connected.</li>
+                <li>
+                  You can connect up to 5 Gmail accounts. Portato reads the email address of each connected account, to
+                  show which accounts are connected and which account a draft is sent from.
+                </li>
               </ul>
 
               <h3 className={s.subheading}>How Portato uses it</h3>
@@ -137,8 +140,8 @@ export default function PrivacyPage() {
                   Each search and read shows in the conversation.
                 </li>
                 <li>
-                  Use in Chat and Use in Work, in Settings › Integrations, control where the model can use Gmail. Both
-                  are on after you connect.
+                  Use in Chat and Use in Work, in Settings › Integrations, control where the model can use each account.
+                  Both are on after you connect an account.
                 </li>
                 <li>
                   The model cannot send mail. Portato sends a draft only when you click Send on it, after 5 seconds in
@@ -151,20 +154,20 @@ export default function PrivacyPage() {
               <p className={p.prose}>Portato stores Gmail data on your computer.</p>
               <ul className={p.list}>
                 <li>
-                  The sign-in (a refresh token) is stored only in your system's secret store: the macOS Keychain, the
-                  Windows Credential Manager, or the Secret Service on Linux. No file holds a Google token. The
-                  short-lived access token stays in memory. On Windows, if your account uses a roaming profile, Windows
-                  can copy the stored sign-in with your profile.
+                  The sign-in of each account (a refresh token) is stored only in your system's secret store, one item
+                  per account: the macOS Keychain, the Windows Credential Manager, or the Secret Service on Linux. No
+                  file holds a Google token. The short-lived access tokens stay in memory. On Windows, if your account
+                  uses a roaming profile, Windows can copy the stored sign-in with your profile.
                 </li>
                 <li>
-                  The account address, the permissions Google granted and your Gmail settings are in{' '}
+                  The address of each account, the permissions Google granted for it and your Gmail settings are in{' '}
                   <code className={s.code}>~/.mlx-node/chat/gmail.json</code>.
                 </li>
                 <li>Mail that the model reads becomes part of the conversation, which is stored on your computer.</li>
                 <li>
                   What became of each draft is in <code className={s.code}>~/.mlx-node/chat/gmail-drafts/</code>, one
-                  file per conversation. For a sent draft, this record keeps the To and Cc lines, the subject and the
-                  text that was sent.
+                  file per conversation. For a sent draft, this record keeps the account it was sent from, the To and Cc
+                  lines, the subject and the text that was sent.
                 </li>
               </ul>
 
@@ -203,9 +206,9 @@ export default function PrivacyPage() {
               <h3 className={s.subheading}>How to remove access and delete data</h3>
               <ul className={p.list}>
                 <li>
-                  Click Disconnect in Settings › Integrations. Portato turns Gmail off, asks Google to end its access,
-                  and deletes the sign-in from the secret store. If Google cannot be reached, Portato tries again later,
-                  and until then the sign-in stays in the secret store, unused.
+                  Click Disconnect next to an account in Settings › Integrations. Portato turns that account off, asks
+                  Google to end its access, and deletes its sign-in from the secret store. If Google cannot be reached,
+                  Portato tries again later, and until then the sign-in stays in the secret store, unused.
                 </li>
                 <li>
                   You can also remove Portato's access at any time on your{' '}
