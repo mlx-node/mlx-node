@@ -4883,7 +4883,7 @@ impl QuantizedLinear {
                 };
                 let k = x.shape_at(x.ndim()?.saturating_sub(1))?;
                 let rows = if k > 0 { x.size()? as i64 / k } else { 0 };
-                if (1..=16).contains(&rows)
+                if (1..=32).contains(&rows)
                     && k >= 32
                     && k % 32 == 0
                     && let Some(out) = crate::kernels::linear::affine_bf16_matmul_few(
@@ -5101,7 +5101,7 @@ impl QuantizedLinear {
         {
             let k = x.shape_at(x.ndim()?.saturating_sub(1))?;
             let rows = if k > 0 { x.size()? as i64 / k } else { 0 };
-            if (1..=8).contains(&rows)
+            if (1..=32).contains(&rows)
                 && k >= 1024
                 && k % 256 == 0
                 && let Some(out) = crate::kernels::linear::affine_q4_g64_matmul_few(

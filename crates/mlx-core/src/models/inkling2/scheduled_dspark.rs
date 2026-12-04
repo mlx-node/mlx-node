@@ -52,10 +52,36 @@ fn missing_draft() -> Error {
     Error::from_reason("scheduled Inkling2 speculation has no draft model")
 }
 
+/// Whether single-stream / async GPU graph submission is safe for scheduled
+/// Inkling2 speculation:
+/// - Metal (`supports_async_overlap()`): async eval across Metal command buffers.
+/// - CUDA (`cuda_ops_available()`): single-stream FIFO `async_eval_arrays_with_context`
+///   on `default_stream(Device::gpu)` (zero cross-stream `cu::AtomicEvent::wait`,
+///   matching `paged_forward.rs::maybe_submit_inkling2_prefill_visit` and
+///   `qwen3_5/dflash2_decode.rs::async_flush_cuda_*`).
+#[inline]
+fn scheduled_async_overlap_available() -> bool {
+    crate::accelerator::supports_async_overlap() || crate::accelerator::cuda_ops_available()
+}
+
+/// Submit unevaluated scheduled draft/window arrays non-blocking on Metal or CUDA's
+/// single default stream, falling back to blocking `eval_arrays_with_context` on CPU.
+#[inline]
+fn flush_scheduled_graph_with_context(arrays: &[&MxArray], context: &str) -> Result<()> {
+    if arrays.is_empty() {
+        return Ok(());
+    }
+    if scheduled_async_overlap_available() {
+        MxArray::async_eval_arrays_with_context(arrays, context)
+    } else {
+        MxArray::eval_arrays_with_context(arrays, context)
+    }
+}
+
 /// Collect unevaluated device proposal arrays (plus any unevaluated live 4-bit
 /// [`crate::models::qwen3_5::draft_context::DraftContextWindow`]) for a single
-/// post-propose Metal async overlap submission, allowing `prev_commit + draft`
-/// to execute in ONE continuous command buffer while CPU encodes target verify.
+/// post-propose Metal / single-stream CUDA async overlap submission, allowing
+/// `prev_commit + draft` to execute while CPU encodes target verify.
 fn collect_proposal_overlap_arrays<'a>(
     proposal: &'a DsparkProposal,
     draft_window: Option<&'a crate::models::qwen3_5::draft_context::DraftContextWindow>,
@@ -119,6 +145,50 @@ fn dflash2_adaptive_depth_enabled() -> bool {
     parse_dflash2_adaptive_depth_env(raw.as_deref())
 }
 
+/// Expected unique active experts (out of `E = 128`, `top_k = 8`) touched by a
+/// verify wave of `M = active_lanes * (k + 1)` total tokens under uniform routing:
+/// `U(M) = 128 * (1 - (120 / 128)^M)`.
+#[inline]
+fn inkling2_unique_experts(total_tokens: usize) -> f64 {
+    128.0 * (1.0 - (120.0_f64 / 128.0_f64).powi(total_tokens as i32))
+}
+
+/// Calibrated per-cycle cost (ms) for 1D DFlash2 speculative verification at
+/// `ctx_tokens`, `active_lanes` (`L >= 1`), and `drafts = k` (`M = L * (k + 1)`
+/// total tokens in the verify wave).
+///
+/// - Metal (M5 Max): unchanged linear model `(14.0 + 0.09 * ctx_k) + 2.3 * (k + 1)`.
+/// - CUDA (RTX Spark): wave-aware concave unique-expert roofline model:
+///   `36.0 + 0.09 * ctx_k * L + 3.0 * (L - 1) + 0.28 * U(M) + 0.68 * max(0, M - 8)`
+///   - At `L = 1`: `~38.4 ms` base (`k = 0`) + `~1.74 ms/draft` (`k = 0..7`), keeping
+///     moderate solo acceptance (`p ≈ 0.61..0.67`) at `k = 5..7`.
+///   - At `L = 4`: `~74.2 ms` at `k = 3` (`M = 16`) vs `~89.3 ms` at `k = 6` (`M = 28`),
+///     `~5.0 ms/draft` effective marginal slope, so `L = 4` drops to `k = 3..4` when
+///     acceptance `p <= 0.68` and stays at `k >= 6` when `p >= 0.75`.
+#[inline]
+fn dflash2_adaptive_depth_cycle_ms(
+    is_metal: bool,
+    ctx_tokens: u32,
+    active_lanes: usize,
+    drafts: usize,
+) -> f64 {
+    let ctx_k = f64::from(ctx_tokens) / 1000.0;
+    let m_per_lane = (drafts + 1) as f64;
+    if is_metal {
+        (14.0 + 0.09 * ctx_k) + 2.3 * m_per_lane
+    } else {
+        let lanes = active_lanes.max(1);
+        let lanes_f = lanes as f64;
+        let total_tokens = lanes.saturating_mul(drafts + 1);
+        let unique_experts = inkling2_unique_experts(total_tokens);
+        let excess_tokens = total_tokens.saturating_sub(8) as f64;
+        36.0 + 0.09 * ctx_k * lanes_f
+            + 3.0 * (lanes_f - 1.0)
+            + 0.28 * unique_experts
+            + 0.68 * excess_tokens
+    }
+}
+
 /// Cost-calibrated, F_{t-1}-measurable right-censored geometric survival
 /// estimator for scheduled 1D DFlash2 draft depth (`k in 3..=7`, i.e. `M = 4..=8`).
 ///
@@ -126,8 +196,9 @@ fn dflash2_adaptive_depth_enabled() -> bool {
 ///   uncensored measurement and 1-cycle tests see the full `M = 8` block.
 /// - On every completed DFlash2 cycle, updates discounted `(ema_success, ema_failure)`
 ///   with right-censoring (`fail = 0.0` when `accepted == drafted`, `1.0` otherwise).
-/// - Maximizes `(1 + sum_{j=1..=k} p^j) / ((14.0 + 0.09 * ctx_k) + 2.3 * (k + 1))`
-///   over `k in 3..=max_drafts.min(7)` with 1.5% hysteresis around `last_k`.
+/// - Maximizes `(1 + sum_{j=1..=k} p^j) / cycle_ms(k)` over `k in 3..=max_drafts.min(7)`
+///   with 1.5% hysteresis around `last_k` (using backend-calibrated per-depth cost from
+///   [`dflash2_adaptive_depth_cycle_ms`]).
 #[derive(Clone, Debug)]
 pub(crate) struct Dflash2AdaptiveDepth {
     enabled: bool,
@@ -169,15 +240,28 @@ impl Dflash2AdaptiveDepth {
         self.observations += 1;
     }
 
-    pub(crate) fn choose_drafts(&mut self, max_drafts: usize, ctx_tokens: u32) -> usize {
+    pub(crate) fn choose_drafts(
+        &mut self,
+        max_drafts: usize,
+        ctx_tokens: u32,
+        active_lanes: usize,
+    ) -> usize {
+        let is_metal = crate::accelerator::host_has_metal();
+        self.choose_drafts_with_cost_fn(max_drafts, |k| {
+            dflash2_adaptive_depth_cycle_ms(is_metal, ctx_tokens, active_lanes, k)
+        })
+    }
+
+    fn choose_drafts_with_cost_fn(
+        &mut self,
+        max_drafts: usize,
+        cost_ms_for_drafts: impl Fn(usize) -> f64,
+    ) -> usize {
         if !self.enabled || self.observations == 0 || max_drafts <= 3 {
             return max_drafts;
         }
         let upper = max_drafts.min(7);
         let p = (self.ema_success / (self.ema_success + self.ema_failure)).clamp(0.05, 0.995);
-        let ctx_k = f64::from(ctx_tokens) / 1000.0;
-        let base_ms = 14.0 + 0.09 * ctx_k;
-        let per_tok_ms = 2.3;
 
         let score_for = |k: usize| -> f64 {
             let mut expected_tokens = 1.0_f64;
@@ -186,7 +270,7 @@ impl Dflash2AdaptiveDepth {
                 expected_tokens += pj;
                 pj *= p;
             }
-            let cost_ms = base_ms + per_tok_ms * (k + 1) as f64;
+            let cost_ms = cost_ms_for_drafts(k);
             expected_tokens / cost_ms
         };
 
@@ -752,8 +836,11 @@ impl Inkling2Inner {
                     let draft = self.dflash2.as_ref().ok_or_else(missing_draft)?;
                     let effective_drafts =
                         if !confidence && params.mtp_depth >= draft.config.block_size {
-                            dflash2_adaptive_depth
-                                .choose_drafts(max_drafts, dctx.committed_len().max(0) as u32)
+                            dflash2_adaptive_depth.choose_drafts(
+                                max_drafts,
+                                dctx.committed_len().max(0) as u32,
+                                1,
+                            )
                         } else {
                             max_drafts
                         };
@@ -803,7 +890,7 @@ impl Inkling2Inner {
         };
         let res = match res {
             Ok(prop) => {
-                let flush_res = if crate::accelerator::supports_async_overlap() {
+                let flush_res = if scheduled_async_overlap_available() {
                     let mut submit_refs: Vec<&MxArray> = Vec::with_capacity(4);
                     let dw = self
                         .paged
@@ -813,7 +900,7 @@ impl Inkling2Inner {
                     if submit_refs.is_empty() {
                         Ok(())
                     } else {
-                        MxArray::flush_graph_barrier_with_context(
+                        MxArray::async_eval_arrays_with_context(
                             &submit_refs,
                             "inkling2_scheduled_propose",
                         )
@@ -921,6 +1008,7 @@ impl Inkling2Inner {
                                     dflash2_adaptive_depth.choose_drafts(
                                         req.max_drafts,
                                         dctx.committed_len().max(0) as u32,
+                                        1,
                                     )
                                 } else {
                                     req.max_drafts
@@ -936,7 +1024,7 @@ impl Inkling2Inner {
                                         req.confidence,
                                     )
                                     .and_then(|prop| {
-                                        if crate::accelerator::supports_async_overlap() {
+                                        if scheduled_async_overlap_available() {
                                             let mut submit_refs: Vec<&MxArray> =
                                                 Vec::with_capacity(4);
                                             let dw = self
@@ -949,7 +1037,7 @@ impl Inkling2Inner {
                                                 &mut submit_refs,
                                             );
                                             if !submit_refs.is_empty() {
-                                                MxArray::flush_graph_barrier_with_context(
+                                                MxArray::async_eval_arrays_with_context(
                                                     &submit_refs,
                                                     "inkling2_scheduled_propose_batch",
                                                 )?;
@@ -970,6 +1058,7 @@ impl Inkling2Inner {
                             chunk_reqs.push(req_slots[orig_idx].take());
                         }
                         let mut chunk_effective_drafts = vec![0usize; chunk.len()];
+                        let active_lanes = chunk.len();
                         {
                             let mut wave_indices = Vec::with_capacity(chunk.len());
                             let mut wave_lanes = Vec::with_capacity(chunk.len());
@@ -992,6 +1081,7 @@ impl Inkling2Inner {
                                         dflash2_adaptive_depth.choose_drafts(
                                             req.max_drafts,
                                             dctx.committed_len().max(0) as u32,
+                                            active_lanes,
                                         )
                                     } else {
                                         req.max_drafts
@@ -1018,7 +1108,7 @@ impl Inkling2Inner {
                                 results[idx] = Some(res);
                             }
                         }
-                        if crate::accelerator::supports_async_overlap() {
+                        if scheduled_async_overlap_available() {
                             let mut submitted_chunk_slots: Vec<usize> =
                                 Vec::with_capacity(chunk.len());
                             let flush_res = {
@@ -1040,7 +1130,7 @@ impl Inkling2Inner {
                                 if submit_refs.is_empty() {
                                     Ok(())
                                 } else {
-                                    MxArray::flush_graph_barrier_with_context(
+                                    MxArray::async_eval_arrays_with_context(
                                         &submit_refs,
                                         "inkling2_scheduled_propose_batch",
                                     )
@@ -1051,9 +1141,8 @@ impl Inkling2Inner {
                                 // submitted lane's pre-propose committed ring handles, and
                                 // invalidate any unevaluated optional `draft_window` before
                                 // retrying each lane independently so no array from the failed
-                                // Metal command buffer (including an optional draft-window
-                                // root) is ever re-evaluated and healthy peers stay alive in
-                                // `seq_lanes`.
+                                // command buffer (including an optional draft-window root) is
+                                // ever re-evaluated and healthy peers stay alive in `seq_lanes`.
                                 for &slot_idx in &submitted_chunk_slots {
                                     let (orig_idx, seq_id, lane) = &mut chunk[slot_idx];
                                     results[*orig_idx] =
@@ -1102,7 +1191,7 @@ impl Inkling2Inner {
                                                     &mut lane_refs,
                                                 );
                                                 if !lane_refs.is_empty() {
-                                                    MxArray::flush_graph_barrier_with_context(
+                                                    MxArray::async_eval_arrays_with_context(
                                                         &lane_refs,
                                                         "inkling2_scheduled_propose_solo_retry",
                                                     )?;
@@ -1219,7 +1308,7 @@ impl Inkling2Inner {
                     for (&idx, prop) in valid_indices.iter().zip(props) {
                         results[idx] = Some(Ok(prop));
                     }
-                    if crate::accelerator::supports_async_overlap() {
+                    if scheduled_async_overlap_available() {
                         let mut submitted_positions: Vec<usize> =
                             Vec::with_capacity(valid_indices.len());
                         let flush_res = {
@@ -1237,7 +1326,7 @@ impl Inkling2Inner {
                             if submit_refs.is_empty() {
                                 Ok(())
                             } else {
-                                MxArray::flush_graph_barrier_with_context(
+                                MxArray::async_eval_arrays_with_context(
                                     &submit_refs,
                                     "inkling2_scheduled_propose_batch",
                                 )
@@ -1273,7 +1362,7 @@ impl Inkling2Inner {
                                                 &mut lane_refs,
                                             );
                                             if !lane_refs.is_empty() {
-                                                MxArray::flush_graph_barrier_with_context(
+                                                MxArray::async_eval_arrays_with_context(
                                                     &lane_refs,
                                                     "inkling2_scheduled_propose_solo_retry",
                                                 )?;
@@ -1419,19 +1508,21 @@ impl Inkling2Inner {
         rows: &[ScheduledVerifyCommit],
     ) -> Result<Vec<Result<()>>> {
         let results = LaneVerify(self).commit_scheduled_rows(rows)?;
-        // On Metal (`supports_async_overlap()`), leave a SOLO continuing speculative lane's
-        // newly appended draft context & live DraftContextWindow lazy so `commit (append_taps +
-        // draft_window)` merges into the SAME Metal command buffer as the next cycle's `propose`
-        // and kicks together via the post-propose overlap flush (mirroring `dspark_decode.rs`).
+        // On Metal (`supports_async_overlap()`) and single-stream CUDA (`cuda_ops_available()`),
+        // leave a SOLO continuing speculative lane's newly appended draft context & live
+        // DraftContextWindow lazy so `commit (append_taps + draft_window)` merges with the next
+        // cycle's `propose` and kicks together via the post-propose async overlap flush.
         //
         // Multi-lane waves (`active_spec_commits >= 2`, or a partial wave where a peer failed)
         // run `append_taps_batched` over a shared `fused_all` graph across peers, so they MUST
         // flush here before the next wave's `propose_blocks_batched` — keeping every lane's ring
         // handles and `draft_window` independent if a subsequent batched propose fails and falls
-        // back to solo retry. Turn-ending / parking lanes flush in `park_scheduled_dspark`.
-        // Non-speculative AR peers (not in `seq_lanes`, so they never call `propose`) and
-        // non-overlap backends (CUDA/CPU) also flush here to bound lazy graph depth.
-        let async_overlap = crate::accelerator::supports_async_overlap();
+        // back to solo retry. On Metal and CUDA this flush is non-blocking single-stream
+        // `async_eval_arrays_with_context` (subsequent GPU ops execute in stream FIFO order, and
+        // any CPU read explicitly evaluates). Turn-ending / parking lanes flush in
+        // `park_scheduled_dspark`. Non-speculative AR peers and CPU-only hosts also flush here
+        // to bound lazy graph depth.
+        let async_overlap = scheduled_async_overlap_available();
         let active_spec_commits = rows
             .iter()
             .zip(&results)
@@ -1466,7 +1557,7 @@ impl Inkling2Inner {
         }
         arrays.retain(|arr| !arr.is_available());
         if !arrays.is_empty() {
-            MxArray::flush_graph_barrier_with_context(&arrays, "inkling2_scheduled_commit")?;
+            flush_scheduled_graph_with_context(&arrays, "inkling2_scheduled_commit")?;
         }
         Ok(results)
     }
@@ -1613,7 +1704,7 @@ impl Inkling2Inner {
         // `lattice_from_arrays` materialized any deferred solo commit `fused_kept` + draft
         // ring updates; kick any unevaluated optional `draft_window` non-blocking now so
         // consecutive solo tree cycles never accumulate unbounded lazy graph depth.
-        if crate::accelerator::supports_async_overlap() {
+        if scheduled_async_overlap_available() {
             let mut dw_refs: Vec<&MxArray> = Vec::with_capacity(2);
             if let Some(ref rt) = self.paged
                 && let Some(dw) = rt.draft_windows.get(&req.seq_id)
@@ -1622,7 +1713,7 @@ impl Inkling2Inner {
             }
             dw_refs.retain(|arr| !arr.is_available());
             if !dw_refs.is_empty()
-                && let Err(err) = MxArray::flush_graph_barrier_with_context(
+                && let Err(err) = MxArray::async_eval_arrays_with_context(
                     &dw_refs,
                     "inkling2_scheduled_solo_tree_draft_window",
                 )
@@ -2120,9 +2211,9 @@ impl Inkling2Inner {
         }
 
         // 12. Async overlap: leave solo continuing lane's dctx + draft_window lazy on Metal
-        //     (`supports_async_overlap()`) just like `commit_scheduled_dspark`; flush on
-        //     non-overlap backends (CUDA/CPU) to bound lazy graph depth.
-        if !crate::accelerator::supports_async_overlap() {
+        //     and single-stream CUDA (`scheduled_async_overlap_available()`) just like
+        //     `commit_scheduled_dspark`; flush on CPU-only hosts to bound lazy graph depth.
+        if !scheduled_async_overlap_available() {
             let mut arrays: Vec<&MxArray> = Vec::new();
             if let Some(ref rt) = self.paged
                 && let Some(dw) = rt.draft_windows.get(&seq_id)
@@ -2134,10 +2225,7 @@ impl Inkling2Inner {
             }
             arrays.retain(|arr| !arr.is_available());
             if !arrays.is_empty() {
-                MxArray::flush_graph_barrier_with_context(
-                    &arrays,
-                    "inkling2_scheduled_solo_tree_commit",
-                )?;
+                MxArray::eval_arrays_with_context(&arrays, "inkling2_scheduled_solo_tree_commit")?;
             }
         }
         Ok(())
@@ -2258,10 +2346,7 @@ impl Inkling2Inner {
                     if arrays.is_empty() {
                         Ok(())
                     } else {
-                        MxArray::flush_graph_barrier_with_context(
-                            &arrays,
-                            "inkling2_scheduled_park",
-                        )
+                        flush_scheduled_graph_with_context(&arrays, "inkling2_scheduled_park")
                     }
                 };
                 match flush_res {
@@ -3253,19 +3338,41 @@ mod unit_tests {
 
         // 2. Cycle 0 (`observations == 0`) always returns `max_drafts` (`M = 8` when `cap = 7`).
         let mut est = Dflash2AdaptiveDepth::new(7, true);
-        assert_eq!(est.choose_drafts(7, 2000), 7);
-        assert_eq!(est.choose_drafts(5, 2000), 5);
-        assert_eq!(est.choose_drafts(2, 2000), 2);
+        assert_eq!(est.choose_drafts(7, 2000, 1), 7);
+        assert_eq!(est.choose_drafts(5, 2000, 1), 5);
+        assert_eq!(est.choose_drafts(2, 2000, 1), 2);
 
-        // 3. Low acceptance (`p <= 0.70`, e.g. ~1.5-2.0 accepted out of 7) drops to `k = 3` (`M = 4`).
-        for _ in 0..8 {
-            est.observe(7, 2);
+        // 3. Low acceptance drops to `k = 3` (`M = 4`), then right-censoring climb-back
+        //    (`accepted == drafted == 3` records `fail = 0.0`) recovers full `k = 7` (`M = 8`).
+        if crate::accelerator::host_has_metal() {
+            for _ in 0..8 {
+                est.observe(7, 2);
+            }
+            assert_eq!(
+                est.choose_drafts(7, 2000, 1),
+                3,
+                "Metal: low acceptance (p <= 0.70) must drop to k=3 (M=4)"
+            );
+        } else {
+            // On CUDA (wave-aware concave unique-expert model), solo moderate acceptance
+            // `p ≈ 0.67` (2/7 accepted) stays in `5..=7` instead of under-drafting at `k = 3`.
+            let mut cuda_mod = Dflash2AdaptiveDepth::new(7, true);
+            for _ in 0..8 {
+                cuda_mod.observe(7, 2);
+            }
+            assert!(
+                (5..=7).contains(&cuda_mod.choose_drafts(7, 2000, 1)),
+                "CUDA solo: moderate acceptance (p ≈ 0.67) must draft k in 5..=7"
+            );
+            for _ in 0..8 {
+                est.observe(7, 0);
+            }
+            assert_eq!(
+                est.choose_drafts(7, 2000, 1),
+                3,
+                "CUDA solo: collapsed acceptance (p <= 0.45) must drop to k=3 (M=4)"
+            );
         }
-        assert_eq!(
-            est.choose_drafts(7, 2000),
-            3,
-            "low acceptance (p <= 0.70) must drop to k=3 (M=4)"
-        );
 
         // 4. Right-censoring climb-back: once at `k = 3`, observing `accepted == drafted == 3`
         //    records `fail = 0.0` so `p` climbs and recovers full `k = 7` (`M = 8`).
@@ -3273,10 +3380,98 @@ mod unit_tests {
             est.observe(3, 3);
         }
         assert_eq!(
-            est.choose_drafts(7, 2000),
+            est.choose_drafts(7, 2000, 1),
             7,
             "right-censored full 3/3 accepts must climb back to k=7 (M=8)"
         );
+
+        // 4b. Explicit cross-platform verification of Metal (unchanged, lane-invariant)
+        //     and CUDA wave-aware concave unique-expert cost curves at `L = 1` and `L = 4`.
+        {
+            let metal_l1 = |k: usize| dflash2_adaptive_depth_cycle_ms(true, 2000, 1, k);
+            let metal_l4 = |k: usize| dflash2_adaptive_depth_cycle_ms(true, 2000, 4, k);
+            let cuda_l1 = |k: usize| dflash2_adaptive_depth_cycle_ms(false, 2000, 1, k);
+            let cuda_l4 = |k: usize| dflash2_adaptive_depth_cycle_ms(false, 2000, 4, k);
+
+            // Metal cost curve is 100% unchanged and independent of `active_lanes`.
+            for k in 0..=7 {
+                assert!(
+                    (metal_l1(k) - metal_l4(k)).abs() < 1e-9,
+                    "Metal cost curve must stay unchanged across active_lanes (k={k})"
+                );
+            }
+
+            // CUDA RTX Spark calibration checkpoints (`ctx = 2000`):
+            // - Solo `L = 1`: `~38.4 ms` base (`k = 0`) + `~1.74 ms/draft` average slope (`k = 0..7`).
+            // - Batched `L = 4`: `~74.2 ms` at `k = 3` vs `~89.3 ms` at `k = 6` (`~5.0 ms/draft`).
+            assert!((cuda_l1(0) - 38.42).abs() < 0.2);
+            let solo_slope = (cuda_l1(7) - cuda_l1(0)) / 7.0;
+            assert!(
+                (1.5..=2.0).contains(&solo_slope),
+                "CUDA solo effective slope should be ~1.74 ms/draft, got {solo_slope:.3}"
+            );
+            assert!((cuda_l4(3) - 74.24).abs() < 0.5);
+            assert!((cuda_l4(6) - 89.28).abs() < 0.5);
+            let wave4_slope = (cuda_l4(6) - cuda_l4(3)) / 3.0;
+            assert!(
+                (4.7..=5.3).contains(&wave4_slope),
+                "CUDA L=4 effective slope (k=3..6) should be ~5.0 ms/draft, got {wave4_slope:.3}"
+            );
+
+            // Moderate acceptance `p ≈ 0.67` (2/7 accepted):
+            // - Metal -> `k = 3`
+            // - CUDA `L = 1` -> `k = 7`
+            // - CUDA `L = 4` -> drops to `k = 4` (`3..=4`) because `U(4*(k+1))` raises marginal cost
+            let mut metal_p67 = Dflash2AdaptiveDepth::new(7, true);
+            let mut cuda_l1_p67 = Dflash2AdaptiveDepth::new(7, true);
+            let mut cuda_l4_p67 = Dflash2AdaptiveDepth::new(7, true);
+            for _ in 0..8 {
+                metal_p67.observe(7, 2);
+                cuda_l1_p67.observe(7, 2);
+                cuda_l4_p67.observe(7, 2);
+            }
+            assert_eq!(metal_p67.choose_drafts_with_cost_fn(7, metal_l1), 3);
+            assert_eq!(cuda_l1_p67.choose_drafts_with_cost_fn(7, cuda_l1), 7);
+            assert_eq!(cuda_l4_p67.choose_drafts_with_cost_fn(7, cuda_l4), 4);
+
+            // Lower-moderate acceptance `p ≈ 0.61` (alternating 1/7 and 2/7):
+            // - Metal -> `k = 3`, CUDA `L = 1` -> `k = 5`, CUDA `L = 4` -> `k = 3`.
+            let mut metal_p61 = Dflash2AdaptiveDepth::new(7, true);
+            let mut cuda_l1_p61 = Dflash2AdaptiveDepth::new(7, true);
+            let mut cuda_l4_p61 = Dflash2AdaptiveDepth::new(7, true);
+            for _ in 0..6 {
+                metal_p61.observe(7, 1);
+                metal_p61.observe(7, 2);
+                cuda_l1_p61.observe(7, 1);
+                cuda_l1_p61.observe(7, 2);
+                cuda_l4_p61.observe(7, 1);
+                cuda_l4_p61.observe(7, 2);
+            }
+            assert_eq!(metal_p61.choose_drafts_with_cost_fn(7, metal_l1), 3);
+            assert_eq!(cuda_l1_p61.choose_drafts_with_cost_fn(7, cuda_l1), 5);
+            assert_eq!(cuda_l4_p61.choose_drafts_with_cost_fn(7, cuda_l4), 3);
+
+            // High-ish acceptance `p ≈ 0.75` (3/7 accepted): CUDA `L = 4` stays at `k = 6` (`max = 6`)
+            // and `k = 7` (`max = 7`).
+            let mut cuda_l4_p75_max6 = Dflash2AdaptiveDepth::new(6, true);
+            let mut cuda_l4_p75_max7 = Dflash2AdaptiveDepth::new(7, true);
+            for _ in 0..12 {
+                cuda_l4_p75_max6.observe(7, 3);
+                cuda_l4_p75_max7.observe(7, 3);
+            }
+            assert_eq!(cuda_l4_p75_max6.choose_drafts_with_cost_fn(6, cuda_l4), 6);
+            assert_eq!(cuda_l4_p75_max7.choose_drafts_with_cost_fn(7, cuda_l4), 7);
+
+            // Collapsed acceptance `p ≈ 0.05`: both `L = 1` and `L = 4` drop to `k = 3`.
+            let mut cuda_l1_zero = Dflash2AdaptiveDepth::new(7, true);
+            let mut cuda_l4_zero = Dflash2AdaptiveDepth::new(7, true);
+            for _ in 0..8 {
+                cuda_l1_zero.observe(7, 0);
+                cuda_l4_zero.observe(7, 0);
+            }
+            assert_eq!(cuda_l1_zero.choose_drafts_with_cost_fn(7, cuda_l1), 3);
+            assert_eq!(cuda_l4_zero.choose_drafts_with_cost_fn(7, cuda_l4), 3);
+        }
 
         // 5. High acceptance (`p >= 0.87`) stays at `k = 7` (`M = 8`).
         let mut high = Dflash2AdaptiveDepth::new(7, true);
@@ -3285,7 +3480,7 @@ mod unit_tests {
             high.observe(7, 7);
         }
         assert_eq!(
-            high.choose_drafts(7, 2000),
+            high.choose_drafts(7, 2000, 1),
             7,
             "high acceptance (p >= 0.87) must stay at k=7 (M=8)"
         );
@@ -3296,7 +3491,7 @@ mod unit_tests {
             disabled.observe(7, 0);
         }
         assert_eq!(
-            disabled.choose_drafts(7, 2000),
+            disabled.choose_drafts(7, 2000, 1),
             7,
             "disabled adaptive depth must stay pinned at max_drafts"
         );
@@ -3308,7 +3503,7 @@ mod unit_tests {
         for _ in 0..6 {
             env_disabled.observe(7, 0);
         }
-        assert_eq!(env_disabled.choose_drafts(7, 2000), 7);
+        assert_eq!(env_disabled.choose_drafts(7, 2000, 1), 7);
     }
 
     #[test]
@@ -4475,7 +4670,7 @@ mod unit_tests {
             "Dflash2AdaptiveDepth must observe only the 6 1D linear waves, never solo tree commits"
         );
         assert_eq!(
-            lane.dflash2_adaptive_depth.choose_drafts(7, 2000),
+            lane.dflash2_adaptive_depth.choose_drafts(7, 2000, 1),
             3,
             "interleaved strong solo tree hits + 0% 1D linear acceptance must drop 1D depth to k=3 (M=4)"
         );
@@ -4488,7 +4683,7 @@ mod unit_tests {
             contaminated.observe(7, 7);
         }
         assert_eq!(
-            contaminated.choose_drafts(7, 2000),
+            contaminated.choose_drafts(7, 2000, 1),
             7,
             "contaminated estimator stays pinned at k=7 (M=8), confirming the regression"
         );
@@ -4580,7 +4775,7 @@ mod unit_tests {
 
     #[test]
     fn dflash2_batch_propose_flush_failure_recovers_healthy_lanes_via_solo_retry() {
-        if !crate::accelerator::supports_async_overlap()
+        if !scheduled_async_overlap_available()
             || !crate::engine::persistence::paged_kv_backend_available()
         {
             return;
@@ -4666,11 +4861,8 @@ mod unit_tests {
             let p2 = MxArray::from_int32(&[2], &[1]).unwrap();
             let probe = p1.add(&p2).unwrap();
             assert!(!probe.is_available());
-            MxArray::flush_graph_barrier_with_context(
-                &[&probe],
-                "inkling2_scheduled_propose_batch",
-            )
-            .expect("armed batch flush failure must have been triggered and consumed");
+            flush_scheduled_graph_with_context(&[&probe], "inkling2_scheduled_propose_batch")
+                .expect("armed batch flush failure must have been triggered and consumed");
             out
         };
 
@@ -4736,7 +4928,7 @@ mod unit_tests {
 
     #[test]
     fn dspark_batch_propose_flush_failure_recovers_healthy_lanes_via_solo_retry() {
-        if !crate::accelerator::supports_async_overlap()
+        if !scheduled_async_overlap_available()
             || !crate::engine::persistence::paged_kv_backend_available()
         {
             return;
@@ -4883,11 +5075,8 @@ mod unit_tests {
             let p2 = MxArray::from_int32(&[2], &[1]).unwrap();
             let probe = p1.add(&p2).unwrap();
             assert!(!probe.is_available());
-            MxArray::flush_graph_barrier_with_context(
-                &[&probe],
-                "inkling2_scheduled_propose_batch",
-            )
-            .expect("armed DSpark batch flush failure must have been triggered and consumed");
+            flush_scheduled_graph_with_context(&[&probe], "inkling2_scheduled_propose_batch")
+                .expect("armed DSpark batch flush failure must have been triggered and consumed");
             out
         };
 
@@ -4910,7 +5099,7 @@ mod unit_tests {
 
     #[test]
     fn dflash2_multi_lane_commit_flushes_while_solo_commit_defers_on_metal() {
-        if !crate::accelerator::supports_async_overlap()
+        if !scheduled_async_overlap_available()
             || !crate::engine::persistence::paged_kv_backend_available()
         {
             return;
@@ -4947,7 +5136,8 @@ mod unit_tests {
         };
         let gen_stream = Stream::generation();
 
-        // 1. Solo 1-lane commit STILL defers on Metal so commit + next propose stay in 1 CB.
+        // 1. Solo 1-lane commit STILL defers on Metal & single-stream CUDA so commit + next
+        //    propose stay overlapped with zero host waits, and parking flushes non-blocking.
         {
             let mut inner =
                 super::super::scheduler::tests::build_synthetic_dflash2_inner_with_window(
@@ -4969,7 +5159,7 @@ mod unit_tests {
             prop.materialize_draft_ids().unwrap();
             let mut verify_tokens = vec![17u32];
             verify_tokens.extend(prop.draft_ids.iter().map(|&t| t as u32));
-            let _ = inner
+            let verify_logits = inner
                 .verify_scheduled_dspark(&[ScheduledVerifyRow {
                     seq_id: seq,
                     first_position: prompt.len() as u32,
@@ -4977,16 +5167,23 @@ mod unit_tests {
                     speculative: true,
                 }])
                 .expect("solo verify");
+            verify_logits.eval();
 
+            crate::array::host_waits::start();
             let commit_res = inner
                 .commit_scheduled_dspark(&[ScheduledVerifyCommit {
                     seq_id: seq,
                     keep: 2,
                 }])
                 .expect("solo commit");
+            let solo_commit_waits = crate::array::host_waits::take();
             assert!(commit_res.iter().all(Result::is_ok));
+            assert!(
+                solo_commit_waits.is_empty(),
+                "solo 1-lane commit must not trigger blocking host waits: {solo_commit_waits:?}"
+            );
             // `synchronize()` drains submitted work ONLY — unsubmitted lazy graphs remain
-            // `!is_available()`, proving solo commit deferred cleanly on Metal.
+            // `!is_available()`, proving solo commit deferred cleanly on Metal and CUDA.
             crate::array::synchronize();
             {
                 let mut ring_refs = Vec::new();
@@ -4999,7 +5196,7 @@ mod unit_tests {
                     .collect_arrays(&mut ring_refs);
                 assert!(
                     ring_refs.iter().any(|arr| !arr.is_available()),
-                    "solo 1-lane commit must defer draft ring flush on Metal for 1-CB commit+propose overlap"
+                    "solo 1-lane commit must defer draft ring flush for commit+propose overlap"
                 );
                 let mut dw_refs = Vec::new();
                 inner
@@ -5012,32 +5209,93 @@ mod unit_tests {
                     .collect_arrays(&mut dw_refs);
                 assert!(
                     dw_refs.iter().any(|arr| !arr.is_available()),
-                    "solo 1-lane commit must defer draft_window flush on Metal"
+                    "solo 1-lane commit must defer draft_window flush"
                 );
             }
 
-            // Next solo propose kicks the deferred commit + propose together cleanly.
-            let _ = inner
+            // Next solo propose kicks the deferred commit + propose together non-blocking.
+            crate::array::host_waits::start();
+            let mut prop2 = inner
                 .propose_scheduled_dspark(seq, 18, 7, &greedy_params, &mut rng, false)
                 .expect("solo follow-up propose");
-            crate::array::synchronize();
-            let mut ring_refs = Vec::new();
-            inner
-                .scheduled_dspark
-                .seq_lanes
-                .get(&seq)
-                .unwrap()
-                .ctx
-                .collect_arrays(&mut ring_refs);
+            let solo_propose_waits = crate::array::host_waits::take();
             assert!(
-                ring_refs.iter().all(|arr| arr.is_available()),
-                "post-propose flush must submit and materialize deferred solo ring arrays"
+                solo_propose_waits.is_empty(),
+                "solo follow-up propose must submit non-blocking with zero host waits: {solo_propose_waits:?}"
+            );
+            crate::array::synchronize();
+            {
+                let mut ring_refs = Vec::new();
+                inner
+                    .scheduled_dspark
+                    .seq_lanes
+                    .get(&seq)
+                    .unwrap()
+                    .ctx
+                    .collect_arrays(&mut ring_refs);
+                assert!(
+                    ring_refs.iter().all(|arr| arr.is_available()),
+                    "post-propose flush must submit and materialize deferred solo ring arrays"
+                );
+            }
+
+            // 1b. Parking after a deferred solo commit must flush both draft ring & draft_window
+            //     non-blocking so no unevaluated verify tap graph leaks into `dspark_turn_contexts`.
+            prop2.materialize_draft_ids().unwrap();
+            let mut verify_tokens2 = vec![18u32];
+            verify_tokens2.extend(prop2.draft_ids.iter().map(|&t| t as u32));
+            let verify_logits2 = inner
+                .verify_scheduled_dspark(&[ScheduledVerifyRow {
+                    seq_id: seq,
+                    first_position: (prompt.len() + 2) as u32,
+                    tokens: verify_tokens2,
+                    speculative: true,
+                }])
+                .expect("solo verify before park");
+            verify_logits2.eval();
+            let commit_res2 = inner
+                .commit_scheduled_dspark(&[ScheduledVerifyCommit {
+                    seq_id: seq,
+                    keep: 2,
+                }])
+                .expect("solo commit before park");
+            assert!(commit_res2.iter().all(Result::is_ok));
+            crate::array::host_waits::start();
+            inner.park_scheduled_dspark(seq);
+            let park_waits = crate::array::host_waits::take();
+            assert!(
+                park_waits.is_empty(),
+                "park_scheduled_dspark must flush deferred solo commit non-blocking: {park_waits:?}"
+            );
+            crate::array::synchronize();
+            let mut parked_ring_refs = Vec::new();
+            inner
+                .dspark_turn_contexts
+                .get(&seq)
+                .expect("parked solo draft context")
+                .collect_arrays(&mut parked_ring_refs);
+            assert!(
+                parked_ring_refs.iter().all(|arr| arr.is_available()),
+                "park_scheduled_dspark must submit and materialize deferred solo ring arrays"
+            );
+            let mut parked_dw_refs = Vec::new();
+            inner
+                .paged
+                .as_ref()
+                .unwrap()
+                .draft_windows
+                .get(&seq)
+                .expect("parked solo draft_window")
+                .collect_arrays(&mut parked_dw_refs);
+            assert!(
+                parked_dw_refs.iter().all(|arr| arr.is_available()),
+                "park_scheduled_dspark must submit and materialize deferred solo draft_window arrays"
             );
         }
 
-        // 2. Multi-lane (2-lane) commit MUST flush at commit so every lane's ring handles and
-        //    draft_window are decoupled from `append_taps_batched`'s shared `fused_all` graph
-        //    before the next batched propose.
+        // 2. Multi-lane (2-lane) commit MUST flush non-blocking at commit so every lane's ring
+        //    handles and draft_window are decoupled from `append_taps_batched`'s shared `fused_all`
+        //    graph before the next batched propose.
         {
             let mut inner =
                 super::super::scheduler::tests::build_synthetic_dflash2_inner_with_window(
@@ -5066,7 +5324,7 @@ mod unit_tests {
                     .expect("prefill");
             }
 
-            let _ = inner
+            let verify_logits = inner
                 .verify_scheduled_dspark(&[
                     ScheduledVerifyRow {
                         seq_id: seq_a,
@@ -5082,7 +5340,9 @@ mod unit_tests {
                     },
                 ])
                 .expect("2-lane verify");
+            verify_logits.eval();
 
+            crate::array::host_waits::start();
             let commit_res = inner
                 .commit_scheduled_dspark(&[
                     ScheduledVerifyCommit {
@@ -5095,7 +5355,12 @@ mod unit_tests {
                     },
                 ])
                 .expect("2-lane commit");
+            let batch_commit_waits = crate::array::host_waits::take();
             assert!(commit_res.iter().all(Result::is_ok));
+            assert!(
+                batch_commit_waits.is_empty(),
+                "2-lane commit must flush non-blocking with zero host waits: {batch_commit_waits:?}"
+            );
             // `synchronize()` only waits for work already submitted by `commit_scheduled_dspark`.
             crate::array::synchronize();
             for seq in [seq_a, seq_b] {
@@ -5163,7 +5428,7 @@ mod unit_tests {
 
     #[test]
     fn dflash2_batch_propose_solo_retry_invalidates_unevaluated_optional_draft_window() {
-        if !crate::accelerator::supports_async_overlap()
+        if !scheduled_async_overlap_available()
             || !crate::engine::persistence::paged_kv_backend_available()
         {
             return;
@@ -5292,11 +5557,8 @@ mod unit_tests {
             let p1 = MxArray::from_int32(&[1], &[1]).unwrap();
             let p2 = MxArray::from_int32(&[2], &[1]).unwrap();
             let probe = p1.add(&p2).unwrap();
-            MxArray::flush_graph_barrier_with_context(
-                &[&probe],
-                "inkling2_scheduled_propose_batch",
-            )
-            .expect("armed batch flush failure must have been triggered and consumed");
+            flush_scheduled_graph_with_context(&[&probe], "inkling2_scheduled_propose_batch")
+                .expect("armed batch flush failure must have been triggered and consumed");
             out
         };
 

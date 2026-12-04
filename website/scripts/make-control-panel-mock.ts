@@ -52,6 +52,7 @@ import { catalogWithState } from '../../packages/dashboard/src/catalog.ts';
 import { openDashboardDb } from '../../packages/dashboard/src/db/open.ts';
 import { ingestRuntime } from '../../packages/dashboard/src/ingest/runtime.ts';
 import { ingestTraces } from '../../packages/dashboard/src/ingest/traces.ts';
+import type { RuntimeLive } from '../../packages/dashboard/src/live.ts';
 import { formatCount, formatTps } from '../../packages/dashboard/ui/src/lib/format.ts';
 import { LANE_HOLD_SECONDS, RATE_WINDOW_SECONDS } from '../../packages/dashboard/ui/src/lib/metric-strings.ts';
 import { decodeSpeed, prefillSpeed, ratedSpeed } from '../../packages/dashboard/ui/src/lib/metrics-view.ts';
@@ -1004,6 +1005,12 @@ const MEM_CACHE = Math.round(0.2 * GIB);
 /** Resident set: about 2.4 GiB with Qwen3.8-27B, 1.2 GiB more with Inkling-2-Mini (MLX memory is not in it). */
 const rssAt = (t: number): number =>
   Math.round((t >= QWEN_LOAD.start ? 2.4 : 0.2) * GIB + (t >= INKLING_LOAD.start + INKLING_LOAD.ms ? 1.2 * GIB : 0));
+// The engine writes its live file every second while a turn runs (`runtime-sampler.ts` `HEARTBEAT_BUSY_MS`).
+const LIVE_INTERVAL_MS = 1000;
+// The engine's spare reserve on a 128 GB Mac: 7% of its memory, at most 7 GiB (`governor/host.rs` `spare_reserve_bytes`).
+const HOST_SPARE_RESERVE = 7 * GIB;
+// Spare host memory beside the engine's MLX memory and resident set, with about 14 GiB held by macOS and other apps.
+const HOST_SPARE = Math.round(128 * GIB - memActiveAt(NOW) - rssAt(NOW) - 14 * GIB);
 
 // The engine process of today: its counters are the calls it served since it started, and its lane time includes the
 // turn in flight.
@@ -1064,6 +1071,7 @@ const live = {
       pid: PID,
       startedAt: ENGINE_STARTED,
       ts: NOW - 400,
+      intervalMs: LIVE_INTERVAL_MS,
       host: 'desktop',
       version: '0.0.26',
       port: PORT,
@@ -1076,6 +1084,18 @@ const live = {
         cache: MEM_CACHE,
         wiredLimit: WIRED_LIMIT,
         rss: rssAt(NOW),
+      },
+      governor: {
+        pressure: 'normal',
+        hostPressure: 'normal',
+        growthAllowed: true,
+        hostSpareBytes: HOST_SPARE,
+        hostSpareReserveBytes: HOST_SPARE_RESERVE,
+        hostHeadroomBytes: HOST_SPARE - HOST_SPARE_RESERVE,
+        publicationsRefused: 0,
+        diskStatePublications: 0,
+        deniedReservations: 0,
+        metalOutOfMemory: 0,
       },
       work: { ms: workMs },
       rates: { windowMs: 10_000, outputTps: liveTps, prefillTps: null },
@@ -1108,6 +1128,7 @@ const live = {
             reclaimableBlocks: lastPool.reclaimableBlocks,
           },
           experts: null,
+          images: null,
         },
         {
           name: INKLING.id,
@@ -1122,12 +1143,13 @@ const live = {
           queueLimit: null,
           pool: null,
           experts: null,
+          images: null,
         },
       ],
       turns: [liveTurn],
     },
   ],
-};
+} satisfies RuntimeLive;
 
 /**
  * The two minutes before the frozen clock, one sample every 3 s: lanes by phase, for the Engine card's strip. A lane

@@ -2137,3 +2137,105 @@ __global__ __launch_bounds__(128, 2) void qwen4_qsa_sdpa_prefill_indep4w_cuda(
   }
 }
 )cuda"
+R"cuda(
+// ============================================================================
+// Fused Indexer K-Pool Compression (1 launch replacing 6-8 MLX ops x 12 layers):
+//   raw[blocks * 4, D] bf16 -> unweighted F32 mean of 4 rows -> BF16
+//   -> RMSNorm(k_layernorm, w + weight_offset, eps) -> BF16
+//   -> leading split-half NeoX partial RoPE (standard or YaRN) -> out[blocks, D] bf16
+// Grid: dim3(blocks, 1, 1), Block: dim3(128, 1, 1)
+// ============================================================================
+template <bool W_FP32, bool HAS_YARN>
+__global__ __launch_bounds__(128) void qwen4_index_kpool_compress_cuda(
+    const nv_bfloat16* __restrict__ raw,
+    const void* __restrict__ norm_w,
+    const float* __restrict__ inv_freq,
+    nv_bfloat16* __restrict__ out,
+    int blocks,
+    int D,
+    int rope_dims,
+    float log2_base,
+    float mscale,
+    float eps,
+    float weight_offset,
+    int start_pos,
+    int pos_stride) {
+  const int b = static_cast<int>(blockIdx.x);
+  if (b >= blocks) return;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+
+  __shared__ float s_warp[4];
+  __shared__ nv_bfloat16 s_buf[512];
+
+  const size_t base4 = static_cast<size_t>(b) * 4 * D;
+  float sq = 0.0f;
+  for (int d = tid; d < D; d += 128) {
+    const float v0 = __bfloat162float(raw[base4 + d]);
+    const float v1 = __bfloat162float(raw[base4 + D + d]);
+    const float v2 = __bfloat162float(raw[base4 + 2 * D + d]);
+    const float v3 = __bfloat162float(raw[base4 + 3 * D + d]);
+    const nv_bfloat16 m_bf =
+        __float2bfloat16_rn(0.25f * ((v0 + v1) + (v2 + v3)));
+    s_buf[d] = m_bf;
+    const float xf = __bfloat162float(m_bf);
+    sq += xf * xf;
+  }
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    sq += __shfl_xor_sync(0xffffffffu, sq, off);
+  }
+  if (lane == 0) {
+    s_warp[warp] = sq;
+  }
+  __syncthreads();
+
+  const float sum_sq = (s_warp[0] + s_warp[1]) + (s_warp[2] + s_warp[3]);
+  const float inv_rms = 1.0f / sqrtf(sum_sq / static_cast<float>(D) + eps);
+
+  nv_bfloat16* dst = out + static_cast<size_t>(b) * D;
+  for (int d = tid; d < D; d += 128) {
+    const float xf = __bfloat162float(s_buf[d]);
+    float wf;
+    if constexpr (W_FP32) {
+      wf = reinterpret_cast<const float*>(norm_w)[d] + weight_offset;
+    } else {
+      wf = __bfloat162float(reinterpret_cast<const nv_bfloat16*>(norm_w)[d]) +
+          weight_offset;
+    }
+    const nv_bfloat16 n = __float2bfloat16_rn((xf * inv_rms) * wf);
+    if (d < rope_dims) {
+      s_buf[d] = n;
+    } else {
+      dst[d] = n;
+    }
+  }
+
+  if (rope_dims > 0) {
+    __syncthreads();
+    const int half_rope = rope_dims >> 1;
+    const int pos = start_pos + b * pos_stride;
+    for (int i = tid; i < half_rope; i += 128) {
+      float costheta, sintheta;
+      if constexpr (HAS_YARN) {
+        const float theta = static_cast<float>(
+            static_cast<double>(pos) * static_cast<double>(inv_freq[i]));
+        costheta = cosf(theta) * mscale;
+        sintheta = sinf(theta) * mscale;
+      } else {
+        const float d_frac =
+            static_cast<float>(i) / static_cast<float>(half_rope);
+        const float theta =
+            static_cast<float>(pos) * exp2f(-d_frac * log2_base);
+        costheta = cosf(theta);
+        sintheta = sinf(theta);
+      }
+      const float x1 = __bfloat162float(s_buf[i]);
+      const float x2 = __bfloat162float(s_buf[i + half_rope]);
+      dst[i] = __float2bfloat16_rn(x1 * costheta - x2 * sintheta);
+      dst[i + half_rope] = __float2bfloat16_rn(x1 * sintheta + x2 * costheta);
+    }
+  }
+}
+)cuda"

@@ -45,9 +45,9 @@ struct KvStageDesc {
 };
 static_assert(sizeof(KvStageDesc) == 24, "KvStageDesc layout mismatch");
 
-constexpr size_t kKvStageMaxBytes = size_t{128} << 20;  // 128 MiB staging cap
+constexpr size_t kKvStageMaxBytes = size_t{8} << 20;    // 8 MiB staging cap (<= 16 MiB pinned+dev)
 constexpr size_t kKvStageAlignBytes = size_t{1} << 20;  // 1 MiB growth granularity
-constexpr size_t kKvMaxDescsPerChunk = 65536;
+constexpr size_t kKvMaxDescsPerChunk = 8192;            // 192 KiB pinned + 192 KiB dev descs
 constexpr size_t kKvCoalesceThreshold = 4;
 
 inline size_t align_up_stage(size_t n) noexcept {
@@ -1610,6 +1610,47 @@ bool mlx_cuda_kv_copy_h2d_batch(mlx_array* const* dsts,
   (void)nbytes;
   (void)count;
   return false;
+#endif
+}
+
+// Release reusable CUDA pinned/device KV transfer staging buffers.
+// Fast-paths out with zero CUDA calls when all four staging pointers are null
+// so CPU-only hosts or processes that never ran KV transfers never initialize
+// a CUDA context.
+void mlx_cuda_release_kv_staging() noexcept {
+#ifdef MLX_NODE_CUDA_ENABLED
+  try {
+    auto& s = cuda_alloc_stream();
+    std::lock_guard<std::mutex> lock(s.mu);
+    if (s.pinned_stage == nullptr && s.dev_stage == nullptr &&
+        s.pinned_descs == nullptr && s.dev_descs == nullptr) {
+      return;
+    }
+    if (s.dev >= 0) {
+      mlx::core::cu::device(s.dev).make_current();
+    }
+    s.release_staging_locked();
+  } catch (...) {
+  }
+#endif
+}
+
+// Return total bytes currently retained by the CUDA batched KV transfer
+// staging buffers (pinned host + device staging + pinned/device descriptors).
+// Returns 0 on non-CUDA builds or when released / unallocated (without
+// initializing a CUDA stream or context).
+size_t mlx_cuda_kv_staging_bytes() noexcept {
+#ifdef MLX_NODE_CUDA_ENABLED
+  try {
+    auto& s = cuda_alloc_stream();
+    std::lock_guard<std::mutex> lock(s.mu);
+    return s.pinned_stage_cap + s.dev_stage_cap +
+        (s.pinned_descs_cap + s.dev_descs_cap) * sizeof(KvStageDesc);
+  } catch (...) {
+    return 0;
+  }
+#else
+  return 0;
 #endif
 }
 

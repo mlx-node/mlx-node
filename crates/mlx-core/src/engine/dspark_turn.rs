@@ -614,9 +614,13 @@ pub(crate) fn submit_sampled_rows(
     let config = p.sampling_config.unwrap_or_default();
     let draws: Vec<f32> = (0..rows).map(|_| rng.random::<f32>()).collect();
     let coins: Vec<f64> = (0..draft_len).map(|_| rng.random::<f64>()).collect();
-    let logits = logits
-        .reshape(&[rows as i64, vocab])?
-        .astype(DType::Float32)?;
+    let logits_2d = logits.reshape(&[rows as i64, vocab])?;
+    let logits =
+        if crate::accelerator::cuda_ops_available() && logits_2d.dtype()? == DType::BFloat16 {
+            logits_2d
+        } else {
+            logits_2d.astype(DType::Float32)?
+        };
     let uniforms = MxArray::from_float32(&draws, &[rows as i64])?;
     let null = std::ptr::null_mut();
     let (ids, candidates, probabilities) = match &drafts {
@@ -2094,9 +2098,9 @@ pub(crate) fn run_dspark_turn<B: DsparkBackend, R: rand::Rng>(
             && p.repetition_penalty == 1.0
             && p.presence_penalty == 0.0
             && p.frequency_penalty == 0.0
-            && is_inkling2
+            && (step.supports_sampled_tree_verify() || is_inkling2)
             && step.device_sampled_rows()
-            && crate::models::inkling2::sampled_tree::sampled_tree_params_supported(p);
+            && crate::models::qwen3_5::verify_tree::sampled::sampled_tree_params_supported(p);
         let tree_suppressed_ok =
             suppressed_open.is_none() || !is_inkling2 || step.device_sampled_rows();
         let use_tree = step.supports_tree_verify()
@@ -7506,6 +7510,10 @@ mod tree_verify_tests {
 
         impl DsparkStepper for Inkling2SampledTreeMockStepper<'_> {
             fn supports_tree_verify(&self) -> bool {
+                true
+            }
+
+            fn supports_sampled_tree_verify(&self) -> bool {
                 true
             }
 

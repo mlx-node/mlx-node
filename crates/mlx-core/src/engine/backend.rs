@@ -2446,6 +2446,13 @@ pub(crate) trait DsparkStepper {
         false
     }
 
+    /// Whether this stepper supports exact `temp > 0` multi-child sampled tree
+    /// verification via [`Self::verify_tree_greedy`] under an active sampled
+    /// tree verify context.
+    fn supports_sampled_tree_verify(&self) -> bool {
+        false
+    }
+
     /// Feed prompt or emitted tokens into the stepper's lookup index.
     fn observe_emitted_tokens(&mut self, _tokens: &[u32]) {}
 

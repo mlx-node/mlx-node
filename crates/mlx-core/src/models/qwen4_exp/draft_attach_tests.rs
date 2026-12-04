@@ -113,11 +113,64 @@ fn a_draft_of_the_targets_width_attaches_and_a_wider_one_fails_the_load() {
         "an empty context holds nothing"
     );
     let row = memory::row_state_bytes(&c);
+    let expected_snapshots = inner.draft_verify_snapshot_bytes();
+    let cuda_zero_clone = !crate::accelerator::host_has_metal()
+        && super::super::cuda_paged_qsa_sm_supported()
+        && inner.decoder.weights.plan.direct
+        && inner.decoder.paged.is_some()
+        && inner.decoder.config.kv_format == crate::transformer::KvFormat::Bf16
+        && decoder::gdn_verify_batch_config_eligible(&inner.decoder.config)
+        && !inner.has_mtp;
+    if cuda_zero_clone && super::super::cuda_qwen4_fast_enabled() {
+        assert_eq!(
+            expected_snapshots, 0,
+            "direct paged BF16 CUDA fast DFlash2 uses zero-clone verify tickets"
+        );
+    } else {
+        assert_eq!(
+            expected_snapshots,
+            decoder::DRAFT_VERIFY_ROWS as u64 * row,
+            "non-zero-clone paths keep the 4-row verify snapshot charge"
+        );
+    }
+    let expected_verify = if crate::accelerator::host_has_metal() {
+        memory::verify_wave_scratch_bytes(&c, decoder::DRAFT_VERIFY_ROWS)
+    } else {
+        expected_snapshots
+    };
     assert_eq!(
         inner.scheduled_state_candidate_bytes(7, 64, true),
-        row + memory::verify_wave_scratch_bytes(&c, decoder::DRAFT_VERIFY_ROWS),
-        "a drafted turn's state: its row and zero-clone verify wave scratch"
+        row + expected_verify,
+        "a drafted turn's state: its row plus verify wave scratch / snapshot charge"
     );
+    // Disabling `MLX_QWEN4_CUDA_FAST` falls back to per-step snapshots, so
+    // `draft_verify_snapshot_bytes()` must retain the 4-row reservation.
+    super::super::with_cuda_qwen4_fast(false, || {
+        assert_eq!(
+            inner.draft_verify_snapshot_bytes(),
+            decoder::DRAFT_VERIFY_ROWS as u64 * row,
+            "MLX_QWEN4_CUDA_FAST=0 must keep the 4-row verify snapshot charge"
+        );
+    });
+    if cuda_zero_clone {
+        super::super::with_cuda_qwen4_fast(true, || {
+            assert_eq!(
+                inner.draft_verify_snapshot_bytes(),
+                0,
+                "MLX_QWEN4_CUDA_FAST=1 on direct paged BF16 CUDA must drop verify snapshot charge"
+            );
+        });
+    }
+    // Toggling off direct residency must restore the conservative 4-row
+    // verify-snapshot charge on non-zero-clone paths.
+    let saved_direct = inner.decoder.weights.plan.direct;
+    inner.decoder.weights.plan.direct = false;
+    assert_eq!(
+        inner.draft_verify_snapshot_bytes(),
+        decoder::DRAFT_VERIFY_ROWS as u64 * row,
+        "non-direct paths must keep the 4-row verify snapshot charge"
+    );
+    inner.decoder.weights.plan.direct = saved_direct;
 }
 
 /// A production load of the direct fixture with no draft reports none; the
@@ -1044,4 +1097,96 @@ fn a_drafted_turn_reports_its_cycles() {
         (kept_known..=kept_known + last).contains(&accepted),
         "the proposals kept: {accepted} against {kept_known} (+ up to {last} in the last cycle)"
     );
+}
+
+/// Codex Class-(b) regression (`task-1582`): `draft_verify_snapshot_bytes` must
+/// use the exact `gdn_verify_batch_config_eligible` predicate shared with
+/// `gdn_verify_lanes_layer` and `gdn_lanes_step_layer_cuda`, dropping the
+/// `4 * row_state_bytes` charge ONLY when the model geometry, gate type, and
+/// CUDA fast mode actually take the zero-clone deferred GDN verifier.
+#[test]
+fn draft_verify_snapshot_bytes_matches_gdn_verify_batch_config_eligibility() {
+    let mut flash = memory::flash_next_config();
+    flash.kv_format = crate::transformer::KvFormat::Bf16;
+    assert!(decoder::gdn_verify_batch_config_eligible(&flash));
+
+    let mut silu = flash.clone();
+    silu.output_gate_type = "silu".to_string();
+    assert!(!decoder::gdn_verify_batch_config_eligible(&silu));
+
+    let mut bad_heads = flash.clone();
+    bad_heads.linear_num_value_heads = 32;
+    assert!(!decoder::gdn_verify_batch_config_eligible(&bad_heads));
+
+    let mut bad_conv = flash.clone();
+    bad_conv.linear_conv_kernel_dim = 1;
+    assert!(!decoder::gdn_verify_batch_config_eligible(&bad_conv));
+
+    let mut bad_eps = flash.clone();
+    bad_eps.rms_norm_eps = 0.0;
+    assert!(!decoder::gdn_verify_batch_config_eligible(&bad_eps));
+
+    let _host = memory::scoped_fixture_host();
+    let mut inner = lanes::direct_inner();
+    let tiny_cfg = inner.decoder.config.clone();
+    assert!(
+        !decoder::gdn_verify_batch_config_eligible(&tiny_cfg),
+        "tiny synthetic fixture must fall back to per-row snapshots"
+    );
+    let temp = Temp::new();
+    let fits = temp.0.join("fits");
+    write_test_checkpoint(
+        &fits,
+        &draft_json(
+            tiny_cfg.hidden_size,
+            8,
+            tiny_cfg.vocab_size,
+            tiny_cfg.num_hidden_layers,
+        ),
+    )
+    .unwrap();
+    let draft = decoder::load_draft(&fits, &tiny_cfg).unwrap();
+    inner.set_draft(Some(draft)).unwrap();
+
+    let tiny_row = memory::row_state_bytes(&tiny_cfg);
+    assert_eq!(
+        inner.draft_verify_snapshot_bytes(),
+        decoder::DRAFT_VERIFY_ROWS as u64 * tiny_row,
+        "tiny fixture outside 16/48/128/128 geometry must keep 4-row snapshot reservation"
+    );
+
+    // Swap in full Flash Next BF16 config (16/48/128/128 + sigmoid) to exercise
+    // the production zero-clone eligibility boundary.
+    let flash_row = memory::row_state_bytes(&flash);
+    let saved_cfg = std::mem::replace(&mut inner.decoder.config, Arc::new(flash.clone()));
+    if !crate::accelerator::host_has_metal() && super::super::cuda_paged_qsa_sm_supported() {
+        super::super::with_cuda_qwen4_fast(true, || {
+            assert_eq!(
+                inner.draft_verify_snapshot_bytes(),
+                0,
+                "Flash Next BF16 on SM 8.0+ CUDA fast mode must drop 4-row snapshot charge"
+            );
+        });
+        super::super::with_cuda_qwen4_fast(false, || {
+            assert_eq!(
+                inner.draft_verify_snapshot_bytes(),
+                decoder::DRAFT_VERIFY_ROWS as u64 * flash_row,
+                "MLX_QWEN4_CUDA_FAST=0 must keep 4-row snapshot charge even on Flash Next"
+            );
+        });
+        inner.decoder.config = Arc::new(silu);
+        super::super::with_cuda_qwen4_fast(true, || {
+            assert_eq!(
+                inner.draft_verify_snapshot_bytes(),
+                decoder::DRAFT_VERIFY_ROWS as u64 * flash_row,
+                "non-sigmoid gate type must keep 4-row snapshot charge even on CUDA fast mode"
+            );
+        });
+    } else {
+        assert_eq!(
+            inner.draft_verify_snapshot_bytes(),
+            decoder::DRAFT_VERIFY_ROWS as u64 * flash_row
+        );
+    }
+    inner.decoder.config = saved_cfg;
 }

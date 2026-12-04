@@ -956,6 +956,11 @@ impl DFlash2Model {
         self.compiled.spanned_sliding_window = true;
     }
 
+    #[cfg(test)]
+    pub(crate) fn is_draft_af4g64_opt_in(&self) -> bool {
+        self.compiled.draft_af4g64_opt_in
+    }
+
     #[inline]
     pub(super) fn effective_spanned_layout(&self) -> Option<SpannedVocabLayout> {
         self.compiled.spanned_layout_override.or_else(|| {

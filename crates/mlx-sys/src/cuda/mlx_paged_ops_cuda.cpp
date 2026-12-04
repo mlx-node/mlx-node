@@ -35,11 +35,13 @@
 
 namespace mlx_node::inkling2_cuda {
 void record_kv_pool_read(
-    const mlx::core::cu::CommandEncoder& encoder,
+    mlx::core::cu::CommandEncoder& encoder,
     const mlx::core::array& k_pool,
     const mlx::core::array& v_pool,
     const mlx::core::array* k_scale,
     const mlx::core::array* v_scale);
+void record_pool_ptr_read(
+    mlx::core::cu::CommandEncoder& encoder, const mlx::core::array& buf);
 void clear_kv_pool_reads(const mlx::core::cu::CommandEncoder& encoder);
 void commit_if_kv_pool_read(
     mlx::core::cu::CommandEncoder& encoder,
@@ -47,6 +49,8 @@ void commit_if_kv_pool_read(
     const mlx::core::array& v_pool,
     const mlx::core::array* k_scale,
     const mlx::core::array* v_scale);
+void commit_if_pool_ptr_read(
+    mlx::core::cu::CommandEncoder& encoder, const mlx::core::array& buf);
 }  // namespace mlx_node::inkling2_cuda
 
 namespace {
@@ -2640,12 +2644,10 @@ class PagedIndexStoreCuda final : public Primitive {
       }
     }
 
-    if (cu::get_use_cuda_graphs()) {
-      // Flush any uncommitted reader node in the active CUDA graph onto the
-      // stream before encoding an in-place index plane overwrite (prevents WAR).
-      encoder.commit();
-      mlx_node::inkling2_cuda::clear_kv_pool_reads(encoder);
-    }
+    // Only flush uncommitted reader nodes in the active CUDA graph if this
+    // index plane was already read earlier in the current graph (prevents WAR
+    // without shattering per-layer writes into separate CUDA graphs).
+    mlx_node::inkling2_cuda::commit_if_pool_ptr_read(encoder, outputs[0]);
 
     encoder.set_input_array(rows);
     encoder.set_input_array(slots);

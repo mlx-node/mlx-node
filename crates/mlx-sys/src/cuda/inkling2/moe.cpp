@@ -561,7 +561,7 @@ class Inkling2MoeCuda final : public Primitive {
       out_pre_conv->set_data(cu::malloc_async(out_pre_conv->nbytes(), encoder));
     }
 
-    if (M <= 16) {
+    if (M <= 32) {
       eval_few(in, M, out_y, out_hist, out_pre_conv, encoder);
     } else {
       eval_prefill(in, M, out_y, out_hist, out_pre_conv, encoder);
@@ -592,9 +592,10 @@ class Inkling2MoeCuda final : public Primitive {
       const UnpackedInputs& in, int M, array& out_y, array* out_hist,
       array* out_pre_conv, cu::CommandEncoder& encoder) {
     const int P = M * kTopK;
+    const int max_unique = std::min(P, kNumExperts);
     const bool is_q5k = (cfg_.gu_mode == 3);
-    // Default to unified Tensor Core MMA across M in 1..=16 (m_bucket 1 for M<=8, 2 for M<=16)
-    // so M=1 AR and M=2..=16 speculative verification share 0-ULP batch-invariant reduction order.
+    // Default to unified Tensor Core MMA across M in 1..=32 (m_bucket 1 for M<=8, 2 for M<=32)
+    // so M=1 AR and M=2..=32 speculative verification share 0-ULP batch-invariant reduction order.
     static const bool force_gemv_m2 = [] {
       const char* v = std::getenv("MLX_INKLING2_MOE_GEMV");
       return v && v[0] == '1';
@@ -604,31 +605,68 @@ class Inkling2MoeCuda final : public Primitive {
     const int gu_sb_bf16 = (in.gu_scales.dtype() == bfloat16) ? 1 : 0;
     const int dn_sb_bf16 = (in.dn_scales.dtype() == bfloat16) ? 1 : 0;
 
-    array logits = alloc_temp({kNumExperts, 16}, float32, encoder);
-    array gamma = alloc_temp({P}, float32, encoder);
-    array unique_experts = alloc_temp({P}, int32, encoder);
-    array bucket_offsets = alloc_temp({P + 1}, int32, encoder);
-    array pair_indices = alloc_temp({P}, int32, encoder);
-    array num_unique = alloc_temp({1}, int32, encoder);
-    // 64B (>= small_block_size) so MLX places the arrival counter in device VRAM.
-    array arrive_counter = alloc_temp({16}, uint32, encoder);
-    array mid = alloc_temp({P, kInter}, bfloat16, encoder);
-    array down_pairs = alloc_temp({P, kHidden}, bfloat16, encoder);
-
-    std::optional<array> xq, x_scales, x_sums;
+    auto align256 = [](size_t n) -> size_t {
+      return (n + 255u) & ~size_t{255u};
+    };
+    size_t slab_bytes = 0;
+    auto suballoc = [&](size_t bytes) -> size_t {
+      const size_t off = slab_bytes;
+      slab_bytes += align256(bytes);
+      return off;
+    };
+    const size_t off_logits =
+        suballoc(static_cast<size_t>(kNumExperts) * 32u * sizeof(float));
+    const size_t off_gamma =
+        suballoc(static_cast<size_t>(P) * sizeof(float));
+    const size_t off_unique_experts =
+        suballoc(static_cast<size_t>(max_unique) * sizeof(int32_t));
+    const size_t off_bucket_offsets =
+        suballoc(static_cast<size_t>(max_unique + 1) * sizeof(int32_t));
+    const size_t off_pair_indices =
+        suballoc(static_cast<size_t>(P) * sizeof(int32_t));
+    const size_t off_num_unique = suballoc(sizeof(int32_t));
+    // Isolated 256B cache line inside VRAM slab for GPU-wide arrival counter.
+    const size_t off_arrive_counter = suballoc(16u * sizeof(uint32_t));
+    const size_t off_mid =
+        suballoc(static_cast<size_t>(P) * static_cast<size_t>(kInter) * sizeof(uint16_t));
+    const size_t off_down_pairs =
+        suballoc(static_cast<size_t>(P) * static_cast<size_t>(kHidden) * sizeof(uint16_t));
+    size_t off_xq = 0, off_x_scales = 0, off_x_sums = 0;
     if (is_q5k) {
-      xq = alloc_temp({M * kHidden}, uint8, encoder);
-      x_scales = alloc_temp({M * (kHidden / 32)}, float32, encoder);
-      x_sums = alloc_temp({M * (kHidden / 32)}, float32, encoder);
+      off_xq = suballoc(static_cast<size_t>(M) * static_cast<size_t>(kHidden));
+      off_x_scales = suballoc(
+          static_cast<size_t>(M) * static_cast<size_t>(kHidden / 32) * sizeof(float));
+      off_x_sums = suballoc(
+          static_cast<size_t>(M) * static_cast<size_t>(kHidden / 32) * sizeof(float));
     }
+
+    // Coalesce all per-layer scratch buffers into one 256B-aligned VRAM slab
+    // (cuts 8-11 cu::malloc_async calls/layer = 384-528 allocs/cycle).
+    // Tracking `scratch` across Stages 1A->1B->2->3->4 serializes them cleanly
+    // inside CUDA Graphs with zero intra-graph hazards.
+    array scratch = alloc_temp({static_cast<int>(slab_bytes)}, uint8, encoder);
+    const CUdeviceptr scratch_base =
+        reinterpret_cast<CUdeviceptr>(gpu_ptr<void>(scratch));
+    const CUdeviceptr logits_ptr = scratch_base + off_logits;
+    const CUdeviceptr gamma_ptr = scratch_base + off_gamma;
+    const CUdeviceptr unique_experts_ptr = scratch_base + off_unique_experts;
+    const CUdeviceptr bucket_offsets_ptr = scratch_base + off_bucket_offsets;
+    const CUdeviceptr pair_indices_ptr = scratch_base + off_pair_indices;
+    const CUdeviceptr num_unique_ptr = scratch_base + off_num_unique;
+    const CUdeviceptr arrive_counter_ptr = scratch_base + off_arrive_counter;
+    const CUdeviceptr mid_ptr = scratch_base + off_mid;
+    const CUdeviceptr down_pairs_ptr = scratch_base + off_down_pairs;
+    const CUdeviceptr xq_ptr = is_q5k ? (scratch_base + off_xq) : 0;
+    const CUdeviceptr x_scales_ptr = is_q5k ? (scratch_base + off_x_scales) : 0;
+    const CUdeviceptr x_sums_ptr = is_q5k ? (scratch_base + off_x_sums) : 0;
 
     // 1A. Zero CTA arrival counter (no inputs -> scheduled off critical path in CUDA graphs).
     {
-      encoder.set_output_array(arrive_counter);
+      encoder.set_output_array(scratch);
       auto k_zero = cu::jit_kernel(
           encoder.device(), inkling2_moe_few_source, "inkling2_moe_zero_u32");
       cu::KernelArgs args;
-      args.append(arrive_counter);
+      args.append<CUdeviceptr>(arrive_counter_ptr);
       encoder.add_kernel_node_raw(
           k_zero, dim3(1, 1, 1), dim3(1, 1, 1), {}, 0, args.args());
     }
@@ -639,19 +677,8 @@ class Inkling2MoeCuda final : public Primitive {
       encoder.set_input_array(in.router_w);
       if (in.router_bias) encoder.set_input_array(*in.router_bias);
       if (in.dn_outer_scale) encoder.set_input_array(*in.dn_outer_scale);
-      encoder.set_output_array(logits);
-      encoder.set_output_array(gamma);
-      encoder.set_output_array(unique_experts);
-      encoder.set_output_array(bucket_offsets);
-      encoder.set_output_array(pair_indices);
-      encoder.set_output_array(num_unique);
-      // set_output_array alone adds the dependency edge from k_zero above.
-      encoder.set_output_array(arrive_counter);
-      if (is_q5k) {
-        encoder.set_output_array(*xq);
-        encoder.set_output_array(*x_scales);
-        encoder.set_output_array(*x_sums);
-      }
+      // set_output_array(scratch) adds the dependency edge from k_zero above.
+      encoder.set_output_array(scratch);
       auto k_rp = cu::jit_kernel(
           encoder.device(), inkling2_moe_few_source,
           is_q5k ? "inkling2_moe_router_plan_few<true>"
@@ -663,22 +690,16 @@ class Inkling2MoeCuda final : public Primitive {
       else args.append<CUdeviceptr>(0);
       if (in.dn_outer_scale) args.append(*in.dn_outer_scale);
       else args.append<CUdeviceptr>(0);
-      args.append(logits);
-      args.append(gamma);
-      args.append(unique_experts);
-      args.append(bucket_offsets);
-      args.append(pair_indices);
-      args.append(num_unique);
-      args.append(arrive_counter);
-      if (is_q5k) {
-        args.append(*xq);
-        args.append(*x_scales);
-        args.append(*x_sums);
-      } else {
-        args.append<CUdeviceptr>(0);
-        args.append<CUdeviceptr>(0);
-        args.append<CUdeviceptr>(0);
-      }
+      args.append<CUdeviceptr>(logits_ptr);
+      args.append<CUdeviceptr>(gamma_ptr);
+      args.append<CUdeviceptr>(unique_experts_ptr);
+      args.append<CUdeviceptr>(bucket_offsets_ptr);
+      args.append<CUdeviceptr>(pair_indices_ptr);
+      args.append<CUdeviceptr>(num_unique_ptr);
+      args.append<CUdeviceptr>(arrive_counter_ptr);
+      args.append<CUdeviceptr>(xq_ptr);
+      args.append<CUdeviceptr>(x_scales_ptr);
+      args.append<CUdeviceptr>(x_sums_ptr);
       args.append<int32_t>(M);
       args.append<float>(cfg_.route_scale);
       encoder.add_kernel_node_raw(
@@ -691,14 +712,8 @@ class Inkling2MoeCuda final : public Primitive {
       encoder.set_input_array(in.gu_scales);
       encoder.set_input_array(*in.gu_biases);
       if (in.gu_outer_scale) encoder.set_input_array(*in.gu_outer_scale);
-      encoder.set_input_array(*xq);
-      encoder.set_input_array(*x_scales);
-      encoder.set_input_array(*x_sums);
-      encoder.set_input_array(unique_experts);
-      encoder.set_input_array(bucket_offsets);
-      encoder.set_input_array(pair_indices);
-      encoder.set_input_array(num_unique);
-      encoder.set_output_array(mid);
+      encoder.set_input_array(scratch);
+      encoder.set_output_array(scratch);
       static constexpr const char* kQ5kLinEntries[2][2] = {
           {"inkling2_moe_gate_up_situ_q5k_linear_few<false, false>",
            "inkling2_moe_gate_up_situ_q5k_linear_few<false, true>"},
@@ -715,29 +730,23 @@ class Inkling2MoeCuda final : public Primitive {
       args.append(*in.gu_biases);
       if (in.gu_outer_scale) args.append(*in.gu_outer_scale);
       else args.append<CUdeviceptr>(0);
-      args.append(*xq);
-      args.append(*x_scales);
-      args.append(*x_sums);
-      args.append(unique_experts);
-      args.append(bucket_offsets);
-      args.append(pair_indices);
-      args.append(num_unique);
-      args.append(mid);
+      args.append<CUdeviceptr>(xq_ptr);
+      args.append<CUdeviceptr>(x_scales_ptr);
+      args.append<CUdeviceptr>(x_sums_ptr);
+      args.append<CUdeviceptr>(unique_experts_ptr);
+      args.append<CUdeviceptr>(bucket_offsets_ptr);
+      args.append<CUdeviceptr>(pair_indices_ptr);
+      args.append<CUdeviceptr>(num_unique_ptr);
+      args.append<CUdeviceptr>(mid_ptr);
       encoder.add_kernel_node_raw(
-          k_gu, dim3(kInter / 16, P, 1), dim3(32, 9, 1), {}, 0, args.args());
+          k_gu, dim3(kInter / 16, max_unique, 1), dim3(32, 9, 1), {}, 0, args.args());
     } else if (is_q5k) {
       encoder.set_input_array(in.gu_w);
       encoder.set_input_array(in.gu_scales);
       encoder.set_input_array(*in.gu_biases);
       if (in.gu_outer_scale) encoder.set_input_array(*in.gu_outer_scale);
-      encoder.set_input_array(*xq);
-      encoder.set_input_array(*x_scales);
-      encoder.set_input_array(*x_sums);
-      encoder.set_input_array(unique_experts);
-      encoder.set_input_array(bucket_offsets);
-      encoder.set_input_array(pair_indices);
-      encoder.set_input_array(num_unique);
-      encoder.set_output_array(mid);
+      encoder.set_input_array(scratch);
+      encoder.set_output_array(scratch);
       static constexpr const char* kQ5kGuEntries[2][3] = {
           {"inkling2_moe_gate_up_situ_q5k_few<false, 0>",
            "inkling2_moe_gate_up_situ_q5k_few<false, 1>",
@@ -756,26 +765,23 @@ class Inkling2MoeCuda final : public Primitive {
       args.append(*in.gu_biases);
       if (in.gu_outer_scale) args.append(*in.gu_outer_scale);
       else args.append<CUdeviceptr>(0);
-      args.append(*xq);
-      args.append(*x_scales);
-      args.append(*x_sums);
-      args.append(unique_experts);
-      args.append(bucket_offsets);
-      args.append(pair_indices);
-      args.append(num_unique);
-      args.append(mid);
+      args.append<CUdeviceptr>(xq_ptr);
+      args.append<CUdeviceptr>(x_scales_ptr);
+      args.append<CUdeviceptr>(x_sums_ptr);
+      args.append<CUdeviceptr>(unique_experts_ptr);
+      args.append<CUdeviceptr>(bucket_offsets_ptr);
+      args.append<CUdeviceptr>(pair_indices_ptr);
+      args.append<CUdeviceptr>(num_unique_ptr);
+      args.append<CUdeviceptr>(mid_ptr);
       encoder.add_kernel_node_raw(
-          k_gu, dim3(kInter / 16, P, 1), dim3(32, 4, 1), {}, 0, args.args());
+          k_gu, dim3(kInter / 16, max_unique, 1), dim3(32, 4, 1), {}, 0, args.args());
     } else if (cfg_.gu_mode == 0 && m_bucket > 0) {
       encoder.set_input_array(in.gu_w);
       encoder.set_input_array(in.gu_scales);
       if (in.gu_outer_scale) encoder.set_input_array(*in.gu_outer_scale);
       encoder.set_input_array(in.x);
-      encoder.set_input_array(unique_experts);
-      encoder.set_input_array(bucket_offsets);
-      encoder.set_input_array(pair_indices);
-      encoder.set_input_array(num_unique);
-      encoder.set_output_array(mid);
+      encoder.set_input_array(scratch);
+      encoder.set_output_array(scratch);
       static constexpr const char* kNvfp4GuEntries[2][2] = {
           {"inkling2_moe_gate_up_situ_nvfp4_few<false, false>",
            "inkling2_moe_gate_up_situ_nvfp4_few<false, true>"},
@@ -792,23 +798,20 @@ class Inkling2MoeCuda final : public Primitive {
       if (in.gu_outer_scale) args.append(*in.gu_outer_scale);
       else args.append<CUdeviceptr>(0);
       args.append(in.x);
-      args.append(unique_experts);
-      args.append(bucket_offsets);
-      args.append(pair_indices);
-      args.append(num_unique);
-      args.append(mid);
+      args.append<CUdeviceptr>(unique_experts_ptr);
+      args.append<CUdeviceptr>(bucket_offsets_ptr);
+      args.append<CUdeviceptr>(pair_indices_ptr);
+      args.append<CUdeviceptr>(num_unique_ptr);
+      args.append<CUdeviceptr>(mid_ptr);
       encoder.add_kernel_node_raw(
-          k_gu, dim3(kInter / 16, P, 1), dim3(32, 9, 1), {}, 0, args.args());
+          k_gu, dim3(kInter / 16, max_unique, 1), dim3(32, 9, 1), {}, 0, args.args());
     } else if (cfg_.gu_mode == 1 && m_bucket > 0) {
       encoder.set_input_array(in.gu_w);
       encoder.set_input_array(in.gu_scales);
       if (in.gu_outer_scale) encoder.set_input_array(*in.gu_outer_scale);
       encoder.set_input_array(in.x);
-      encoder.set_input_array(unique_experts);
-      encoder.set_input_array(bucket_offsets);
-      encoder.set_input_array(pair_indices);
-      encoder.set_input_array(num_unique);
-      encoder.set_output_array(mid);
+      encoder.set_input_array(scratch);
+      encoder.set_output_array(scratch);
       static constexpr const char* kSymQ8GuEntries[2][2] = {
           {"inkling2_moe_gate_up_situ_symq8_few<false, false>",
            "inkling2_moe_gate_up_situ_symq8_few<false, true>"},
@@ -825,24 +828,21 @@ class Inkling2MoeCuda final : public Primitive {
       if (in.gu_outer_scale) args.append(*in.gu_outer_scale);
       else args.append<CUdeviceptr>(0);
       args.append(in.x);
-      args.append(unique_experts);
-      args.append(bucket_offsets);
-      args.append(pair_indices);
-      args.append(num_unique);
-      args.append(mid);
+      args.append<CUdeviceptr>(unique_experts_ptr);
+      args.append<CUdeviceptr>(bucket_offsets_ptr);
+      args.append<CUdeviceptr>(pair_indices_ptr);
+      args.append<CUdeviceptr>(num_unique_ptr);
+      args.append<CUdeviceptr>(mid_ptr);
       args.append<int32_t>(gu_sb_bf16);
       encoder.add_kernel_node_raw(
-          k_gu, dim3(kInter / 16, P, 1), dim3(32, 9, 1), {}, 0, args.args());
+          k_gu, dim3(kInter / 16, max_unique, 1), dim3(32, 9, 1), {}, 0, args.args());
     } else if (cfg_.gu_mode == 4 && m_bucket > 0) {
       encoder.set_input_array(in.gu_w);
       encoder.set_input_array(in.gu_scales);
       if (in.gu_outer_scale) encoder.set_input_array(*in.gu_outer_scale);
       encoder.set_input_array(in.x);
-      encoder.set_input_array(unique_experts);
-      encoder.set_input_array(bucket_offsets);
-      encoder.set_input_array(pair_indices);
-      encoder.set_input_array(num_unique);
-      encoder.set_output_array(mid);
+      encoder.set_input_array(scratch);
+      encoder.set_output_array(scratch);
       static constexpr const char* kMxfp8GuEntries[2][2] = {
           {"inkling2_moe_gate_up_situ_mxfp8_few<false, false>",
            "inkling2_moe_gate_up_situ_mxfp8_few<false, true>"},
@@ -859,24 +859,21 @@ class Inkling2MoeCuda final : public Primitive {
       if (in.gu_outer_scale) args.append(*in.gu_outer_scale);
       else args.append<CUdeviceptr>(0);
       args.append(in.x);
-      args.append(unique_experts);
-      args.append(bucket_offsets);
-      args.append(pair_indices);
-      args.append(num_unique);
-      args.append(mid);
+      args.append<CUdeviceptr>(unique_experts_ptr);
+      args.append<CUdeviceptr>(bucket_offsets_ptr);
+      args.append<CUdeviceptr>(pair_indices_ptr);
+      args.append<CUdeviceptr>(num_unique_ptr);
+      args.append<CUdeviceptr>(mid_ptr);
       encoder.add_kernel_node_raw(
-          k_gu, dim3(kInter / 16, P, 1), dim3(32, 9, 1), {}, 0, args.args());
+          k_gu, dim3(kInter / 16, max_unique, 1), dim3(32, 9, 1), {}, 0, args.args());
     } else {
       encoder.set_input_array(in.gu_w);
       encoder.set_input_array(in.gu_scales);
       if (in.gu_biases) encoder.set_input_array(*in.gu_biases);
       if (in.gu_outer_scale) encoder.set_input_array(*in.gu_outer_scale);
       encoder.set_input_array(in.x);
-      encoder.set_input_array(unique_experts);
-      encoder.set_input_array(bucket_offsets);
-      encoder.set_input_array(pair_indices);
-      encoder.set_input_array(num_unique);
-      encoder.set_output_array(mid);
+      encoder.set_input_array(scratch);
+      encoder.set_output_array(scratch);
       static constexpr const char* kGuEntries[4][2][3] = {
           {{"inkling2_moe_gate_up_situ_few<0, false, 0>",
             "inkling2_moe_gate_up_situ_few<0, false, 1>",
@@ -916,26 +913,22 @@ class Inkling2MoeCuda final : public Primitive {
       if (in.gu_outer_scale) args.append(*in.gu_outer_scale);
       else args.append<CUdeviceptr>(0);
       args.append(in.x);
-      args.append(unique_experts);
-      args.append(bucket_offsets);
-      args.append(pair_indices);
-      args.append(num_unique);
-      args.append(mid);
+      args.append<CUdeviceptr>(unique_experts_ptr);
+      args.append<CUdeviceptr>(bucket_offsets_ptr);
+      args.append<CUdeviceptr>(pair_indices_ptr);
+      args.append<CUdeviceptr>(num_unique_ptr);
+      args.append<CUdeviceptr>(mid_ptr);
       args.append<int32_t>(gu_sb_bf16);
       encoder.add_kernel_node_raw(
-          k_gu, dim3(kInter / 16, P, 1), dim3(32, 4, 1), {}, 0, args.args());
+          k_gu, dim3(kInter / 16, max_unique, 1), dim3(32, 4, 1), {}, 0, args.args());
     }
 
     // 3. Hybrid Grouped Down Projection -> down_pairs[P, 2304]
     if (cfg_.dn_mode == 0 && m_bucket > 0) {
       encoder.set_input_array(in.dn_w);
       encoder.set_input_array(in.dn_scales);
-      encoder.set_input_array(mid);
-      encoder.set_input_array(unique_experts);
-      encoder.set_input_array(bucket_offsets);
-      encoder.set_input_array(pair_indices);
-      encoder.set_input_array(num_unique);
-      encoder.set_output_array(down_pairs);
+      encoder.set_input_array(scratch);
+      encoder.set_output_array(scratch);
       const char* dn_entry = allow_hi
           ? "inkling2_moe_down_nvfp4_few<true>"
           : "inkling2_moe_down_nvfp4_few<false>";
@@ -945,23 +938,19 @@ class Inkling2MoeCuda final : public Primitive {
       cu::KernelArgs args;
       args.append(in.dn_w);
       args.append(in.dn_scales);
-      args.append(mid);
-      args.append(unique_experts);
-      args.append(bucket_offsets);
-      args.append(pair_indices);
-      args.append(num_unique);
-      args.append(down_pairs);
+      args.append<CUdeviceptr>(mid_ptr);
+      args.append<CUdeviceptr>(unique_experts_ptr);
+      args.append<CUdeviceptr>(bucket_offsets_ptr);
+      args.append<CUdeviceptr>(pair_indices_ptr);
+      args.append<CUdeviceptr>(num_unique_ptr);
+      args.append<CUdeviceptr>(down_pairs_ptr);
       encoder.add_kernel_node_raw(
-          k_dn, dim3(kHidden / 32, P, 1), dim3(32, 9, 1), {}, 0, args.args());
+          k_dn, dim3(kHidden / 32, max_unique, 1), dim3(32, 9, 1), {}, 0, args.args());
     } else if (cfg_.dn_mode == 1 && m_bucket > 0) {
       encoder.set_input_array(in.dn_w);
       encoder.set_input_array(in.dn_scales);
-      encoder.set_input_array(mid);
-      encoder.set_input_array(unique_experts);
-      encoder.set_input_array(bucket_offsets);
-      encoder.set_input_array(pair_indices);
-      encoder.set_input_array(num_unique);
-      encoder.set_output_array(down_pairs);
+      encoder.set_input_array(scratch);
+      encoder.set_output_array(scratch);
       const char* dn_entry = allow_hi
           ? "inkling2_moe_down_symq8_few<true>"
           : "inkling2_moe_down_symq8_few<false>";
@@ -971,24 +960,20 @@ class Inkling2MoeCuda final : public Primitive {
       cu::KernelArgs args;
       args.append(in.dn_w);
       args.append(in.dn_scales);
-      args.append(mid);
-      args.append(unique_experts);
-      args.append(bucket_offsets);
-      args.append(pair_indices);
-      args.append(num_unique);
-      args.append(down_pairs);
+      args.append<CUdeviceptr>(mid_ptr);
+      args.append<CUdeviceptr>(unique_experts_ptr);
+      args.append<CUdeviceptr>(bucket_offsets_ptr);
+      args.append<CUdeviceptr>(pair_indices_ptr);
+      args.append<CUdeviceptr>(num_unique_ptr);
+      args.append<CUdeviceptr>(down_pairs_ptr);
       args.append<int32_t>(dn_sb_bf16);
       encoder.add_kernel_node_raw(
-          k_dn, dim3(kHidden / 32, P, 1), dim3(32, 9, 1), {}, 0, args.args());
+          k_dn, dim3(kHidden / 32, max_unique, 1), dim3(32, 9, 1), {}, 0, args.args());
     } else if (cfg_.dn_mode == 4 && m_bucket > 0) {
       encoder.set_input_array(in.dn_w);
       encoder.set_input_array(in.dn_scales);
-      encoder.set_input_array(mid);
-      encoder.set_input_array(unique_experts);
-      encoder.set_input_array(bucket_offsets);
-      encoder.set_input_array(pair_indices);
-      encoder.set_input_array(num_unique);
-      encoder.set_output_array(down_pairs);
+      encoder.set_input_array(scratch);
+      encoder.set_output_array(scratch);
       const char* dn_entry = allow_hi
           ? "inkling2_moe_down_mxfp8_few<true>"
           : "inkling2_moe_down_mxfp8_few<false>";
@@ -998,24 +983,20 @@ class Inkling2MoeCuda final : public Primitive {
       cu::KernelArgs args;
       args.append(in.dn_w);
       args.append(in.dn_scales);
-      args.append(mid);
-      args.append(unique_experts);
-      args.append(bucket_offsets);
-      args.append(pair_indices);
-      args.append(num_unique);
-      args.append(down_pairs);
+      args.append<CUdeviceptr>(mid_ptr);
+      args.append<CUdeviceptr>(unique_experts_ptr);
+      args.append<CUdeviceptr>(bucket_offsets_ptr);
+      args.append<CUdeviceptr>(pair_indices_ptr);
+      args.append<CUdeviceptr>(num_unique_ptr);
+      args.append<CUdeviceptr>(down_pairs_ptr);
       encoder.add_kernel_node_raw(
-          k_dn, dim3(kHidden / 32, P, 1), dim3(32, 9, 1), {}, 0, args.args());
+          k_dn, dim3(kHidden / 32, max_unique, 1), dim3(32, 9, 1), {}, 0, args.args());
     } else {
       encoder.set_input_array(in.dn_w);
       encoder.set_input_array(in.dn_scales);
       if (in.dn_biases) encoder.set_input_array(*in.dn_biases);
-      encoder.set_input_array(mid);
-      encoder.set_input_array(unique_experts);
-      encoder.set_input_array(bucket_offsets);
-      encoder.set_input_array(pair_indices);
-      encoder.set_input_array(num_unique);
-      encoder.set_output_array(down_pairs);
+      encoder.set_input_array(scratch);
+      encoder.set_output_array(scratch);
       static constexpr const char* kDnEntries[4][3] = {
           {"inkling2_moe_down_few<0, 0>", "inkling2_moe_down_few<0, 1>",
            "inkling2_moe_down_few<0, 2>"},
@@ -1035,21 +1016,20 @@ class Inkling2MoeCuda final : public Primitive {
       args.append(in.dn_scales);
       if (in.dn_biases) args.append(*in.dn_biases);
       else args.append<CUdeviceptr>(0);
-      args.append(mid);
-      args.append(unique_experts);
-      args.append(bucket_offsets);
-      args.append(pair_indices);
-      args.append(num_unique);
-      args.append(down_pairs);
+      args.append<CUdeviceptr>(mid_ptr);
+      args.append<CUdeviceptr>(unique_experts_ptr);
+      args.append<CUdeviceptr>(bucket_offsets_ptr);
+      args.append<CUdeviceptr>(pair_indices_ptr);
+      args.append<CUdeviceptr>(num_unique_ptr);
+      args.append<CUdeviceptr>(down_pairs_ptr);
       args.append<int32_t>(dn_sb_bf16);
       encoder.add_kernel_node_raw(
-          k_dn, dim3(kHidden / 64, P, 1), dim3(32, 4, 1), {}, 0, args.args());
+          k_dn, dim3(kHidden / 64, max_unique, 1), dim3(32, 4, 1), {}, 0, args.args());
     }
 
     // 4. Fused Combine (+ Optional Static ShortConv k=4 Linear/Tree + Residual + Tape + Hist)
     if (!cfg_.has_post_conv) {
-      encoder.set_input_array(down_pairs);
-      encoder.set_input_array(gamma);
+      encoder.set_input_array(scratch);
       encoder.set_output_array(out_y);
       if (out_pre_conv) encoder.set_output_array(*out_pre_conv);
       auto k_comb = cu::jit_kernel(
@@ -1057,17 +1037,16 @@ class Inkling2MoeCuda final : public Primitive {
           cfg_.emit_pre_conv ? "inkling2_moe_combine_only_few<true>"
                              : "inkling2_moe_combine_only_few<false>");
       cu::KernelArgs args;
-      args.append(down_pairs);
-      args.append(gamma);
+      args.append<CUdeviceptr>(down_pairs_ptr);
+      args.append<CUdeviceptr>(gamma_ptr);
       args.append(out_y);
       if (out_pre_conv) args.append(*out_pre_conv);
       else args.append<CUdeviceptr>(0);
       args.append<int32_t>(M);
       encoder.add_kernel_node_raw(
-          k_comb, dim3(1, M, 1), dim3(288, 1, 1), {}, 0, args.args());
+          k_comb, dim3(3, M, 1), dim3(96, 1, 1), {}, 0, args.args());
     } else {
-      encoder.set_input_array(down_pairs);
-      encoder.set_input_array(gamma);
+      encoder.set_input_array(scratch);
       encoder.set_input_array(*in.post_conv_w);
       encoder.set_input_array(*in.hist_in);
       if (in.residual) encoder.set_input_array(*in.residual);
@@ -1090,8 +1069,8 @@ class Inkling2MoeCuda final : public Primitive {
           kCombConvEntries[cfg_.has_residual ? 1 : 0][cfg_.has_taps ? 1 : 0]
                           [cfg_.emit_pre_conv ? 1 : 0]);
       cu::KernelArgs args;
-      args.append(down_pairs);
-      args.append(gamma);
+      args.append<CUdeviceptr>(down_pairs_ptr);
+      args.append<CUdeviceptr>(gamma_ptr);
       args.append(*in.post_conv_w);
       args.append(*in.hist_in);
       if (in.residual) args.append(*in.residual);

@@ -9,7 +9,7 @@
 #include "mlx/allocator.h"
 #include "mlx/fast_primitives.h"
 #include "mlx/transforms_impl.h"
-#include "metal/sampling/abi.h"
+#include "common/dflash2_rows_abi.h"
 #include <cmath>
 #include <cstring>
 #include <memory>
@@ -22,6 +22,16 @@
 #endif
 
 namespace mlx::core::dflash2_rows {
+#if !defined(MLX_NODE_METAL_ENABLED) && defined(MLX_NODE_CUDA_ENABLED)
+bool cuda_launches();
+bool cuda_launches_tree();
+void eval_sampled_rows_cuda(
+    const Stream& s, const Dflash2RowsParams& params,
+    const std::vector<array>& inputs, std::vector<array>& outputs);
+void eval_sampled_tree_rows_cuda(
+    const Stream& s, const Dflash2RowsParams& params,
+    const std::vector<array>& inputs, std::vector<array>& outputs);
+#endif
 namespace {
 
 // MLX's sampler treats a temperature at or below this as greedy
@@ -81,13 +91,15 @@ bool launches() {
     }
   }();
   return launch;
+#elif defined(MLX_NODE_CUDA_ENABLED)
+  return cuda_launches();
 #else
   return false;
 #endif
 }
 
 bool available() {
-#ifdef MLX_NODE_METAL_ENABLED
+#if defined(MLX_NODE_METAL_ENABLED) || defined(MLX_NODE_CUDA_ENABLED)
   return !detail::in_grad_tracing() && default_device() == Device::gpu &&
       launches();
 #else
@@ -95,15 +107,27 @@ bool available() {
 #endif
 }
 
-// logits [R, V] f32, uniforms [R] f32, and for D > 0 drafted rows: draft ids
-// [D] i32, candidate ids [D, C] i32, candidate probabilities [D, C] f32.
+bool supported_logits_dtype(Dtype dtype) {
+#ifdef MLX_NODE_METAL_ENABLED
+  return dtype == float32;
+#elif defined(MLX_NODE_CUDA_ENABLED)
+  return dtype == float32 || dtype == bfloat16;
+#else
+  (void)dtype;
+  return false;
+#endif
+}
+
+// logits [R, V] f32 (or bf16 on CUDA), uniforms [R] f32, and for D > 0 drafted
+// rows: draft ids [D] i32, candidate ids [D, C] i32, candidate probabilities
+// [D, C] f32.
 bool supported(const std::vector<array>& a, int drafted, int top_k) {
   if (a.size() != (drafted > 0 ? 5 : 2)) return false;
   if (top_k < 0 || top_k > int(DFLASH2_ROWS_MAX_TOP_K)) return false;
   const auto& logits = a[0];
-  if (logits.ndim() != 2 || logits.dtype() != float32 || logits.shape(0) < 1 ||
-      logits.shape(0) > kMaximumRows || logits.shape(1) < 1 ||
-      logits.shape(1) > kMaximumVocabulary)
+  if (logits.ndim() != 2 || !supported_logits_dtype(logits.dtype()) ||
+      logits.shape(0) < 1 || logits.shape(0) > kMaximumRows ||
+      logits.shape(1) < 1 || logits.shape(1) > kMaximumVocabulary)
     return false;
   const int rows = logits.shape(0);
   if (a[1].dtype() != float32 || a[1].ndim() != 1 || a[1].shape(0) != rows) return false;
@@ -225,8 +249,15 @@ class Dflash2SampledRows : public fast::Custom {
       enc.dispatch_threadgroups(MTL::Size(rows, 1, 1),
                                 MTL::Size(DFLASH2_ROWS_FINALIZE_THREADS, 1, 1));
     }
+#elif defined(MLX_NODE_CUDA_ENABLED)
+    const int drafted = int(params_.drafted_rows);
+    if (!supported(a, drafted, int(params_.top_k)) ||
+        a[0].shape(0) != int(params_.rows) || a[0].shape(1) != int(params_.vocabulary) ||
+        (drafted > 0 && a[3].shape(1) != int(params_.candidates)))
+      throw std::invalid_argument("DFlash2 sampled rows replay changed its contract");
+    eval_sampled_rows_cuda(stream(), params_, a, outputs);
 #else
-    throw std::runtime_error("DFlash2 sampled rows require Metal");
+    throw std::runtime_error("DFlash2 sampled rows require Metal or CUDA");
 #endif
   }
  private:
@@ -253,13 +284,15 @@ bool launches_tree() {
     }
   }();
   return launch;
+#elif defined(MLX_NODE_CUDA_ENABLED)
+  return cuda_launches_tree();
 #else
   return false;
 #endif
 }
 
 bool available_tree() {
-#ifdef MLX_NODE_METAL_ENABLED
+#if defined(MLX_NODE_METAL_ENABLED) || defined(MLX_NODE_CUDA_ENABLED)
   return !detail::in_grad_tracing() && default_device() == Device::gpu &&
       launches_tree();
 #else
@@ -267,16 +300,16 @@ bool available_tree() {
 #endif
 }
 
-// logits [R, V] f32, candidate_ids [R, C] i32, candidate_probabilities [R, C]
-// f32, child_draws [R, 4] i32, child_uniforms [R, 4] f32, residual_uniforms
-// [R] f32.
+// logits [R, V] f32 (or bf16 on CUDA), candidate_ids [R, C] i32,
+// candidate_probabilities [R, C] f32, child_draws [R, 4] i32, child_uniforms
+// [R, 4] f32, residual_uniforms [R] f32.
 bool supported_tree(const std::vector<array>& a, int top_k) {
   if (a.size() != 6) return false;
   if (top_k < 0 || top_k > int(DFLASH2_ROWS_MAX_TOP_K)) return false;
   const auto& logits = a[0];
-  if (logits.ndim() != 2 || logits.dtype() != float32 || logits.shape(0) < 1 ||
-      logits.shape(0) > kMaximumRows || logits.shape(1) < 1 ||
-      logits.shape(1) > kMaximumVocabulary)
+  if (logits.ndim() != 2 || !supported_logits_dtype(logits.dtype()) ||
+      logits.shape(0) < 1 || logits.shape(0) > kMaximumRows ||
+      logits.shape(1) < 1 || logits.shape(1) > kMaximumVocabulary)
     return false;
   const int rows = logits.shape(0);
   if (a[1].dtype() != int32 || a[1].ndim() != 2 || a[1].shape(0) != rows ||
@@ -402,8 +435,16 @@ class Dflash2SampledTreeRows : public fast::Custom {
       enc.dispatch_threadgroups(MTL::Size(rows, 1, 1),
                                 MTL::Size(DFLASH2_ROWS_FINALIZE_THREADS, 1, 1));
     }
+#elif defined(MLX_NODE_CUDA_ENABLED)
+    if (!supported_tree(a, int(params_.top_k)) ||
+        a[0].shape(0) != int(params_.rows) ||
+        a[0].shape(1) != int(params_.vocabulary) ||
+        a[1].shape(1) != int(params_.candidates))
+      throw std::invalid_argument(
+          "DFlash2 sampled tree rows replay changed its contract");
+    eval_sampled_tree_rows_cuda(stream(), params_, a, outputs);
 #else
-    throw std::runtime_error("DFlash2 sampled tree rows require Metal");
+    throw std::runtime_error("DFlash2 sampled tree rows require Metal or CUDA");
 #endif
   }
  private:

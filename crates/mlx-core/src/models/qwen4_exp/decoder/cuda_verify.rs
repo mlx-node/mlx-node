@@ -113,6 +113,7 @@ impl Decoder {
             .row_caches
             .get(keep - 1)
             .ok_or_else(|| Error::from_reason("Qwen4 deferred verify ticket missing kept row"))?;
+        self.ensure_cuda_pending_gdn_len();
         let layers = self.config.num_hidden_layers;
         let conv_hist = (self.config.linear_conv_kernel_dim.saturating_sub(1)) as i64;
         for i in 0..layers {
@@ -195,15 +196,32 @@ impl Decoder {
                 views.tree_len
             )));
         }
-        if self.paged.is_some() || !super::super::cuda_qwen4_fast_enabled() {
+        if !super::super::cuda_qwen4_fast_enabled()
+            || (self.paged.is_some() && self.config.kv_format != crate::transformer::KvFormat::Bf16)
+        {
             return Err(Error::from_reason(
-                "Qwen4 deferred CUDA tree verification requires flat CUDA fast mode",
+                "Qwen4 deferred CUDA tree verification requires BF16 CUDA fast mode",
             ));
         }
+        self.settle_metal_pending_gdn()?;
         self.rotary_tables.get_mut().clear();
         let base_history_len = self.history.len();
         let layers = self.config.num_hidden_layers;
         let started = std::time::Instant::now();
+        let mut recorded_paged = false;
+        if let Some(adapter) = self.paged.as_mut() {
+            if adapter.request_tokens() != self.history.as_slice() {
+                return Err(Error::from_reason(format!(
+                    "Qwen4 paged tree verify token cursor ({}) != history ({})",
+                    adapter.request_tokens().len(),
+                    self.history.len()
+                )));
+            }
+            adapter
+                .record_tokens(&tree.tokens)
+                .map_err(Error::from_reason)?;
+            recorded_paged = true;
+        }
         self.verification = Some(Vec::new());
         let pass = std::mem::replace(&mut self.decode_pass, true);
         let result = (|| {
@@ -242,6 +260,11 @@ impl Decoder {
             let mut ple_tapes: Vec<Option<VerifyPleLayerTape>> = vec![None; layers];
             let mut attn_tapes: Vec<Option<VerifyAttnLayerTape>> = vec![None; layers];
             let mut attn_normed: Option<MxArray> = None;
+            let paged_tree_plan = if self.paged.is_some() {
+                Some(self.build_paged_tree_qsa_plan(tree)?)
+            } else {
+                None
+            };
 
             self.begin_taps();
             for i in 0..layers {
@@ -294,6 +317,7 @@ impl Decoder {
                         &projections,
                         tree,
                         views,
+                        paged_tree_plan.as_ref(),
                     )?;
                     attn_tapes[i] = Some(tape);
                     self.caches[i] = cache;
@@ -344,10 +368,10 @@ impl Decoder {
                 } else {
                     (Self::inject(&x_mid, &branch, &gate)?, None)
                 };
-                // Match linear `verify_chunk_deferred`: submit Layer 0 immediately so
-                // GPU overlaps with Layer-1 PLE reads, Layer 3 to keep GPU saturated
-                // while Layers 4..11 build, then every 12 layers (5 async waves).
-                if i == 0 || i == 3 || ((i + 1).is_multiple_of(12) && i + 1 < layers) {
+                // Match Solo AR (`device_routes.rs:383`): submit Layer 0 immediately so
+                // GPU overlaps with Layer-1 PLE reads, then Layer 23 (2 mid-pass waves +
+                // final logits wave = 3 commits total, avoiding unnecessary CUDA graph splits).
+                if i == 0 || (i == 23 && i + 1 < layers) {
                     if let Some(ref normed) = next_normed {
                         self.submit(&[&next_x, normed], "qwen4::decoder::verify")?;
                     } else {
@@ -372,11 +396,17 @@ impl Decoder {
                 .reshape(&[t as i64, -1])?;
             self.verification = None;
 
-            // Submit all caches, GDN/PLE/QSA tapes, hidden taps, and logits in
-            // one non-blocking CUDA async batch (logits LAST so `argmax` drains
-            // the entire tree verify wave in a single GPU sync).
+            // Submit all caches, pool writes, GDN/PLE/QSA tapes, hidden taps,
+            // and logits in one non-blocking CUDA async batch (logits LAST so
+            // `argmax`/sampler drains the entire tree verify wave in 1 GPU sync).
+            let pool_writes = self
+                .paged
+                .as_ref()
+                .map(crate::transformer::paged_kv_cache_adapter::PagedKVCacheAdapter::pending_pool_write_arrays_for_eval)
+                .unwrap_or_default();
             let mut completed: Vec<&MxArray> = Vec::new();
             completed.extend(self.caches.iter().flat_map(LayerCache::arrays));
+            completed.extend(pool_writes.iter());
             for tape in gdn_tapes.iter().flatten() {
                 completed.push(&tape.qkv);
                 completed.push(&tape.k);
@@ -394,7 +424,10 @@ impl Decoder {
                 completed.extend(taps.last_pass_arrays().iter());
             }
             completed.push(&logits);
-            Self::cuda_async_eval(&completed);
+            MxArray::async_eval_arrays_with_context(&completed, "qwen4::decoder::verify_tree")?;
+            if let Some(adapter) = self.paged.as_mut() {
+                adapter.mark_pending_pool_writes_submitted();
+            }
 
             Ok((
                 logits,
@@ -416,6 +449,13 @@ impl Decoder {
                 Ok(verified)
             }
             Err(error) => {
+                crate::array::synchronize();
+                if let Some(adapter) = self.paged.as_mut() {
+                    adapter.discard_pending_pool_writes();
+                    if recorded_paged {
+                        let _ = adapter.rollback_last_tokens(t as u32);
+                    }
+                }
                 self.reset();
                 Err(error)
             }
@@ -439,41 +479,295 @@ impl Decoder {
     ) -> Result<()> {
         let keep = accepted_nodes.len();
         let total = ticket.tree_tokens.len();
-        if keep == 0 || keep > total || accepted_nodes[0] != 0 {
+        if keep == 0
+            || keep > total
+            || accepted_nodes[0] != 0
+            || accepted_nodes.iter().any(|&node| node >= total)
+        {
+            self.abort_tree_deferred(ticket);
             return Err(Error::from_reason(format!(
                 "Qwen4 tree commit invalid accepted_nodes {accepted_nodes:?} for T={total}"
             )));
         }
         if self.history.len() != ticket.base_history_len {
+            let actual = self.history.len();
+            let base = ticket.base_history_len;
+            self.abort_tree_deferred(ticket);
             return Err(Error::from_reason(format!(
-                "Qwen4 tree commit history len {} != base {}",
-                self.history.len(),
-                ticket.base_history_len
+                "Qwen4 tree commit history len {actual} != base {base}"
             )));
         }
-        for &node in accepted_nodes {
-            if node >= total {
-                return Err(Error::from_reason(format!(
-                    "Qwen4 tree commit node {node} >= T={total}"
-                )));
+        let pre_len = self.history.len();
+        let saved_caches = self.caches.clone();
+        let saved_pending_gdn = self.cuda_pending_gdn.clone();
+        let pre_gdn_convs: Vec<Option<Option<MxArray>>> = ticket
+            .gdn_tapes
+            .iter()
+            .map(|t| t.as_ref().map(|tape| tape.pre_conv.clone()))
+            .collect();
+        let pre_attn_lens: Vec<Option<usize>> = ticket
+            .attn_tapes
+            .iter()
+            .map(|t| {
+                t.as_ref()
+                    .filter(|tape| tape.tree_slots.is_empty())
+                    .map(|tape| tape.pre_kv_len)
+            })
+            .collect();
+
+        let commit_res: Result<()> = (|| {
+            for &node in accepted_nodes {
+                self.history.push(ticket.tree_tokens[node]);
             }
-            self.history.push(ticket.tree_tokens[node]);
+
+            let accepted_i32 = if is_contiguous_prefix {
+                None
+            } else {
+                let idx: Vec<i32> = accepted_nodes.iter().map(|&n| n as i32).collect();
+                Some(MxArray::from_int32(&idx, &[keep as i64])?)
+            };
+
+            let layers = self.config.num_hidden_layers;
+            let conv_hist = self.config.linear_conv_kernel_dim.saturating_sub(1);
+            let conv_hist_i64 = conv_hist as i64;
+            // Pre-build the shared tail index array for non-contiguous GDN conv rebuild
+            // when `keep >= conv_hist` so all 36 GDN layers share one 12-byte tensor.
+            let gdn_tail_i32 = if !is_contiguous_prefix && keep >= conv_hist && conv_hist > 0 {
+                let tail_idx: Vec<i32> = accepted_nodes[keep - conv_hist..keep]
+                    .iter()
+                    .map(|&n| n as i32)
+                    .collect();
+                Some(MxArray::from_int32(&tail_idx, &[conv_hist_i64])?)
+            } else {
+                None
+            };
+            let ple_keep =
+                self.config.ple_conv_kernel_size.saturating_sub(1) * self.config.ngram_size;
+            let ple_keep_i64 = ple_keep as i64;
+
+            for i in 0..layers {
+                if let Some(ple_tape) = ticket.ple_tapes[i].take() {
+                    let keep_i64 = keep as i64;
+                    let new_ple_conv = if keep >= ple_keep {
+                        if is_contiguous_prefix {
+                            ple_tape
+                                .conv_in
+                                .slice_axis(0, keep_i64 - ple_keep_i64, keep_i64)?
+                        } else {
+                            let tail_idx: Vec<i32> = accepted_nodes[keep - ple_keep..keep]
+                                .iter()
+                                .map(|&n| n as i32)
+                                .collect();
+                            let idx_arr = MxArray::from_int32(&tail_idx, &[ple_keep_i64])?;
+                            ple_tape.conv_in.take(&idx_arr, 0)?
+                        }
+                    } else {
+                        let old_conv = match ple_tape.pre_conv {
+                            Some(prev) => prev,
+                            None => MxArray::zeros(
+                                &[ple_keep_i64, ple_tape.conv_in.shape_at(1)?],
+                                Some(ple_tape.conv_in.dtype()?),
+                            )?,
+                        };
+                        let kept_old = old_conv.slice_axis(0, keep_i64, ple_keep_i64)?;
+                        let kept_new = if is_contiguous_prefix {
+                            ple_tape.conv_in.slice_axis(0, 0, keep_i64)?
+                        } else {
+                            ple_tape.conv_in.take(
+                                accepted_i32.as_ref().ok_or_else(|| {
+                                    Error::from_reason("Qwen4 PLE tree commit missing accepted_i32")
+                                })?,
+                                0,
+                            )?
+                        };
+                        MxArray::concatenate(&kept_old, &kept_new, 0)?
+                    };
+                    self.caches[i].ple_conv = Some(new_ple_conv);
+                }
+
+                if self.config.linear(i) {
+                    let tape = ticket.gdn_tapes[i].take().ok_or_else(|| {
+                        Error::from_reason(format!(
+                            "Qwen4 tree commit missing GDN tape at layer {i}"
+                        ))
+                    })?;
+                    // `gdn::prepare_tree` already produced the exact `conv` state iff the
+                    // entire linear chain was accepted contiguously; otherwise rebuild from
+                    // `tape.pre_conv` + accepted rows of `tape.qkv`.
+                    if !(is_chain && is_contiguous_prefix && keep == total) {
+                        let qkv_2d = tape.qkv.squeeze(Some(&[0]))?;
+                        let keep_i64 = keep as i64;
+                        let new_conv = if keep >= conv_hist {
+                            if is_contiguous_prefix {
+                                qkv_2d.slice_axis(0, keep_i64 - conv_hist_i64, keep_i64)?
+                            } else {
+                                qkv_2d.take(
+                                    gdn_tail_i32.as_ref().ok_or_else(|| {
+                                        Error::from_reason("Qwen4 GDN tree commit missing tail_i32")
+                                    })?,
+                                    0,
+                                )?
+                            }
+                        } else {
+                            let old_conv = match tape.pre_conv {
+                                Some(prev) => prev,
+                                None => MxArray::zeros(
+                                    &[conv_hist_i64, qkv_2d.shape_at(1)?],
+                                    Some(qkv_2d.dtype()?),
+                                )?,
+                            };
+                            let kept_old = old_conv.slice_axis(0, keep_i64, conv_hist_i64)?;
+                            let kept_new = if is_contiguous_prefix {
+                                qkv_2d.slice_axis(0, 0, keep_i64)?
+                            } else {
+                                qkv_2d.take(
+                                    accepted_i32.as_ref().ok_or_else(|| {
+                                        Error::from_reason(
+                                            "Qwen4 GDN tree commit missing accepted_i32",
+                                        )
+                                    })?,
+                                    0,
+                                )?
+                            };
+                            MxArray::concatenate(&kept_old, &kept_new, 0)?
+                        };
+                        self.caches[i].conv = Some(new_conv);
+                    }
+                    self.ensure_cuda_pending_gdn_len();
+                    self.cuda_pending_gdn[i] = Some(CudaPendingGdn {
+                        k: tape.k,
+                        v: tape.v,
+                        g: tape.g,
+                        beta: tape.beta,
+                        keep,
+                        prev_indices: accepted_i32.clone(),
+                    });
+                } else {
+                    let tape = ticket.attn_tapes[i].take().ok_or_else(|| {
+                        Error::from_reason(format!(
+                            "Qwen4 tree commit missing attn tape at layer {i}"
+                        ))
+                    })?;
+                    let mut cache = std::mem::take(&mut self.caches[i]);
+                    let res = self.commit_attn_tree_layer(
+                        i,
+                        &mut cache,
+                        tape,
+                        accepted_nodes,
+                        keep,
+                        is_contiguous_prefix,
+                        accepted_i32.as_ref(),
+                    );
+                    self.caches[i] = cache;
+                    res?;
+                }
+            }
+            if let Some(adapter) = self.paged.as_mut() {
+                let drop_tokens = total - keep;
+                if !is_contiguous_prefix {
+                    let active_seq = adapter.active_seq_id().ok_or_else(|| {
+                        Error::from_reason("Qwen4 paged tree commit missing active seq_id")
+                    })?;
+                    adapter
+                        .compact_recorded_tree_tokens_for(active_seq, total, accepted_nodes)
+                        .map_err(Error::from_reason)?;
+                    if drop_tokens > 0 {
+                        let block_size = adapter.block_size() as usize;
+                        let cur_len = adapter.request_tokens().len();
+                        let frees_block = block_size == 0
+                            || cur_len.saturating_sub(drop_tokens).div_ceil(block_size)
+                                < cur_len.div_ceil(block_size);
+                        if frees_block {
+                            // WAR safety: finish in-place pool compaction reads from trailing
+                            // slots BEFORE rollback_last_tokens can recycle their blocks.
+                            adapter
+                                .eval_pending_pool_writes()
+                                .map_err(Error::from_reason)?;
+                        }
+                    }
+                }
+                if drop_tokens > 0 {
+                    adapter
+                        .rollback_last_tokens(drop_tokens as u32)
+                        .map_err(Error::from_reason)?;
+                }
+            }
+            Ok(())
+        })();
+
+        if let Err(err) = commit_res {
+            crate::array::synchronize();
+            self.history.truncate(pre_len);
+            self.caches = saved_caches;
+            for (i, pre_conv) in pre_gdn_convs.into_iter().enumerate() {
+                if let Some(conv) = pre_conv
+                    && i < self.caches.len()
+                {
+                    self.caches[i].conv = conv;
+                }
+            }
+            for (i, pre_kv_len) in pre_attn_lens.into_iter().enumerate() {
+                if let Some(kv_len) = pre_kv_len
+                    && i < self.caches.len()
+                {
+                    self.caches[i].flat_kv_rows = Some(kv_len);
+                }
+            }
+            self.cuda_pending_gdn = saved_pending_gdn;
+            if let Some(adapter) = self.paged.as_mut() {
+                adapter.discard_pending_pool_writes();
+                let excess = adapter.request_tokens().len().saturating_sub(pre_len);
+                if excess > 0 {
+                    let _ = adapter.rollback_last_tokens(excess as u32);
+                }
+            }
+            return Err(err);
         }
+        Ok(())
+    }
+
+    /// Capture a standalone `prefix_state::Cell` at a 32-token block boundary
+    /// strictly inside an accepted speculative tree branch (`accepted_prefix`
+    /// with `1 <= keep_b < keep` and `(base + keep_b) % 32 == 0`) WITHOUT
+    /// mutating `self.caches`. Must be called BEFORE `commit_tree_deferred`
+    /// consumes `ticket` (while `self.caches[i].recurrent` holds the settled
+    /// pre-tree state).
+    pub(in super::super) fn cell_from_tree_prefix(
+        &self,
+        ticket: &TreeVerifyTicket,
+        accepted_prefix: &[usize],
+        is_contiguous_prefix: bool,
+        grid: usize,
+    ) -> Result<Option<super::super::prefix_state::Cell>> {
+        use super::super::prefix_state::{BLOCK_ROWS, Cell, LayerCell};
+        let keep = accepted_prefix.len();
+        let boundary = ticket.base_history_len + keep;
+        if keep == 0
+            || keep > ticket.tree_tokens.len()
+            || !boundary.is_multiple_of(BLOCK_ROWS)
+            || accepted_prefix[0] != 0
+        {
+            return Ok(None);
+        }
+        let layers = self.config.num_hidden_layers;
+        let nh = self.config.linear_num_value_heads as i64;
+        let kd = self.config.linear_key_head_dim as i64;
+        let vd = self.config.linear_value_head_dim as i64;
+        let tiled = self.gguf();
+        let conv_hist = self.config.linear_conv_kernel_dim.saturating_sub(1);
+        let conv_hist_i64 = conv_hist as i64;
+        let ple_keep = self.config.ple_conv_kernel_size.saturating_sub(1) * self.config.ngram_size;
+        let ple_keep_i64 = ple_keep as i64;
+        let ratio = self.config.indexer_compress_ratio.max(1);
 
         let accepted_i32 = if is_contiguous_prefix {
             None
         } else {
-            let idx: Vec<i32> = accepted_nodes.iter().map(|&n| n as i32).collect();
+            let idx: Vec<i32> = accepted_prefix.iter().map(|&n| n as i32).collect();
             Some(MxArray::from_int32(&idx, &[keep as i64])?)
         };
-
-        let layers = self.config.num_hidden_layers;
-        let conv_hist = self.config.linear_conv_kernel_dim.saturating_sub(1);
-        let conv_hist_i64 = conv_hist as i64;
-        // Pre-build the shared tail index array for non-contiguous GDN conv rebuild
-        // when `keep >= conv_hist` so all 36 GDN layers share one 12-byte tensor.
         let gdn_tail_i32 = if !is_contiguous_prefix && keep >= conv_hist && conv_hist > 0 {
-            let tail_idx: Vec<i32> = accepted_nodes[keep - conv_hist..keep]
+            let tail_idx: Vec<i32> = accepted_prefix[keep - conv_hist..keep]
                 .iter()
                 .map(|&n| n as i32)
                 .collect();
@@ -481,19 +775,19 @@ impl Decoder {
         } else {
             None
         };
-        let ple_keep = self.config.ple_conv_kernel_size.saturating_sub(1) * self.config.ngram_size;
-        let ple_keep_i64 = ple_keep as i64;
 
+        let mut cells = Vec::with_capacity(layers);
         for i in 0..layers {
-            if let Some(ple_tape) = ticket.ple_tapes[i].take() {
+            let ple_conv = if let Some(ple_tape) = ticket.ple_tapes.get(i).and_then(Option::as_ref)
+            {
                 let keep_i64 = keep as i64;
-                let new_ple_conv = if keep >= ple_keep {
+                let rebuilt = if keep >= ple_keep {
                     if is_contiguous_prefix {
                         ple_tape
                             .conv_in
                             .slice_axis(0, keep_i64 - ple_keep_i64, keep_i64)?
                     } else {
-                        let tail_idx: Vec<i32> = accepted_nodes[keep - ple_keep..keep]
+                        let tail_idx: Vec<i32> = accepted_prefix[keep - ple_keep..keep]
                             .iter()
                             .map(|&n| n as i32)
                             .collect();
@@ -501,8 +795,8 @@ impl Decoder {
                         ple_tape.conv_in.take(&idx_arr, 0)?
                     }
                 } else {
-                    let old_conv = match ple_tape.pre_conv {
-                        Some(prev) => prev,
+                    let old_conv = match &ple_tape.pre_conv {
+                        Some(prev) => prev.clone(),
                         None => MxArray::zeros(
                             &[ple_keep_i64, ple_tape.conv_in.shape_at(1)?],
                             Some(ple_tape.conv_in.dtype()?),
@@ -512,87 +806,155 @@ impl Decoder {
                     let kept_new = if is_contiguous_prefix {
                         ple_tape.conv_in.slice_axis(0, 0, keep_i64)?
                     } else {
-                        ple_tape.conv_in.take(
-                            accepted_i32.as_ref().ok_or_else(|| {
-                                Error::from_reason("Qwen4 PLE tree commit missing accepted_i32")
-                            })?,
-                            0,
-                        )?
+                        let idx = accepted_i32.as_ref().ok_or_else(|| {
+                            Error::from_reason("Qwen4 tree checkpoint missing accepted_i32")
+                        })?;
+                        ple_tape.conv_in.take(idx, 0)?
                     };
                     MxArray::concatenate(&kept_old, &kept_new, 0)?
                 };
-                self.caches[i].ple_conv = Some(new_ple_conv);
-            }
+                Some(rebuilt.deep_copy()?)
+            } else {
+                match &self.caches[i].ple_conv {
+                    Some(a) => Some(a.deep_copy()?),
+                    None => None,
+                }
+            };
 
             if self.config.linear(i) {
-                let tape = ticket.gdn_tapes[i].take().ok_or_else(|| {
-                    Error::from_reason(format!("Qwen4 tree commit missing GDN tape at layer {i}"))
-                })?;
-                // `gdn::prepare_tree` already produced the exact `conv` state iff the
-                // entire linear chain was accepted contiguously; otherwise rebuild from
-                // `tape.pre_conv` + accepted rows of `tape.qkv`.
-                if !(is_chain && is_contiguous_prefix && keep == total) {
-                    let qkv_2d = tape.qkv.squeeze(Some(&[0]))?;
-                    let keep_i64 = keep as i64;
-                    let new_conv = if keep >= conv_hist {
-                        if is_contiguous_prefix {
-                            qkv_2d.slice_axis(0, keep_i64 - conv_hist_i64, keep_i64)?
-                        } else {
-                            qkv_2d.take(
-                                gdn_tail_i32.as_ref().ok_or_else(|| {
-                                    Error::from_reason("Qwen4 GDN tree commit missing tail_i32")
-                                })?,
-                                0,
-                            )?
-                        }
+                let Some(tape) = ticket.gdn_tapes.get(i).and_then(Option::as_ref) else {
+                    return Ok(None);
+                };
+                let qkv_2d = tape.qkv.squeeze(Some(&[0]))?;
+                let keep_i64 = keep as i64;
+                let rebuilt_conv = if keep >= conv_hist {
+                    if is_contiguous_prefix {
+                        qkv_2d.slice_axis(0, keep_i64 - conv_hist_i64, keep_i64)?
                     } else {
-                        let old_conv = match tape.pre_conv {
-                            Some(prev) => prev,
-                            None => MxArray::zeros(
-                                &[conv_hist_i64, qkv_2d.shape_at(1)?],
-                                Some(qkv_2d.dtype()?),
-                            )?,
-                        };
-                        let kept_old = old_conv.slice_axis(0, keep_i64, conv_hist_i64)?;
-                        let kept_new = if is_contiguous_prefix {
-                            qkv_2d.slice_axis(0, 0, keep_i64)?
-                        } else {
-                            qkv_2d.take(
-                                accepted_i32.as_ref().ok_or_else(|| {
-                                    Error::from_reason("Qwen4 GDN tree commit missing accepted_i32")
-                                })?,
-                                0,
-                            )?
-                        };
-                        MxArray::concatenate(&kept_old, &kept_new, 0)?
+                        let idx = gdn_tail_i32.as_ref().ok_or_else(|| {
+                            Error::from_reason("Qwen4 tree checkpoint missing gdn_tail_i32")
+                        })?;
+                        qkv_2d.take(idx, 0)?
+                    }
+                } else {
+                    let old_conv = match &tape.pre_conv {
+                        Some(prev) => prev.clone(),
+                        None => MxArray::zeros(
+                            &[conv_hist_i64, qkv_2d.shape_at(1)?],
+                            Some(qkv_2d.dtype()?),
+                        )?,
                     };
-                    self.caches[i].conv = Some(new_conv);
-                }
-                self.cuda_pending_gdn[i] = Some(CudaPendingGdn {
-                    k: tape.k,
-                    v: tape.v,
-                    g: tape.g,
-                    beta: tape.beta,
-                    keep,
-                    prev_indices: accepted_i32.clone(),
+                    let kept_old = old_conv.slice_axis(0, keep_i64, conv_hist_i64)?;
+                    let kept_new = if is_contiguous_prefix {
+                        qkv_2d.slice_axis(0, 0, keep_i64)?
+                    } else {
+                        let idx = accepted_i32.as_ref().ok_or_else(|| {
+                            Error::from_reason("Qwen4 tree checkpoint missing accepted_i32")
+                        })?;
+                        qkv_2d.take(idx, 0)?
+                    };
+                    MxArray::concatenate(&kept_old, &kept_new, 0)?
+                };
+                let start_state = match &self.caches[i].recurrent {
+                    Some(s) => s.clone(),
+                    None => MxArray::zeros(&[1, nh, vd, kd], Some(DType::Float32))?,
+                };
+                let (k, v, g, beta) = if let Some(ref idx) = accepted_i32 {
+                    (
+                        tape.k.take(idx, 1)?,
+                        tape.v.take(idx, 1)?,
+                        tape.g.take(idx, 1)?,
+                        tape.beta.take(idx, 1)?,
+                    )
+                } else {
+                    (
+                        tape.k.clone(),
+                        tape.v.clone(),
+                        tape.g.clone(),
+                        tape.beta.clone(),
+                    )
+                };
+                let Some(replayed) = crate::kernels::gdn::replay(
+                    &k,
+                    &v,
+                    &g,
+                    &beta,
+                    &start_state,
+                    keep as i32,
+                    tiled,
+                )?
+                else {
+                    return Ok(None);
+                };
+                let ndim = replayed.ndim()?;
+                let last = if ndim > 0 {
+                    replayed.shape_at(ndim - 1)? as usize
+                } else {
+                    0
+                };
+                let recurrent = if !super::prefix_state_fp32_enabled()
+                    && replayed.dtype()? == DType::Float32
+                    && last > 0
+                    && last.is_multiple_of(crate::array::state_codec::STATE_CODEC_BLOCK)
+                {
+                    let (codes, scales) =
+                        crate::array::state_codec::quantize_f32_block32(&replayed)?;
+                    Some(super::super::prefix_state::RecurrentCell::Int8 { codes, scales })
+                } else {
+                    Some(super::super::prefix_state::RecurrentCell::F32(
+                        replayed.deep_copy()?,
+                    ))
+                };
+                cells.push(LayerCell {
+                    conv: Some(rebuilt_conv.deep_copy()?),
+                    recurrent,
+                    ple_conv,
+                    index_blocks: 0,
                 });
             } else {
-                let tape = ticket.attn_tapes[i].take().ok_or_else(|| {
-                    Error::from_reason(format!("Qwen4 tree commit missing attn tape at layer {i}"))
-                })?;
-                let mut cache = std::mem::take(&mut self.caches[i]);
-                let res = self.commit_attn_tree_layer(
-                    i,
-                    &mut cache,
-                    tape,
-                    keep,
-                    is_contiguous_prefix,
-                    accepted_i32.as_ref(),
-                );
-                self.caches[i] = cache;
-                res?;
+                cells.push(LayerCell {
+                    conv: None,
+                    recurrent: None,
+                    ple_conv,
+                    index_blocks: boundary / ratio,
+                });
             }
         }
-        Ok(())
+        let cell = Cell {
+            grid,
+            layers: cells,
+            draft: None,
+            is_media: false,
+            rope_delta: 0,
+            media_digests: Vec::new(),
+            media_prompt_len: 0,
+        };
+        let refs: Vec<&MxArray> = cell.arrays().collect();
+        if !refs.is_empty() {
+            MxArray::eval_arrays_with_context(&refs, "qwen4::prefix::tree_checkpoint")?;
+        }
+        Ok(Some(cell))
+    }
+
+    /// Abort an uncommitted [`TreeVerifyTicket`] without destroying settled
+    /// pre-tree recurrent state: restores `cache.conv` (and `flat_kv_rows` on
+    /// flat KV) and rolls back speculative tokens from the paged adapter.
+    pub(in super::super) fn abort_tree_deferred(&mut self, mut ticket: TreeVerifyTicket) {
+        crate::array::synchronize();
+        let _ = self.take_hidden_taps();
+        for i in 0..self.caches.len() {
+            if let Some(tape) = ticket.gdn_tapes.get_mut(i).and_then(Option::take) {
+                self.caches[i].conv = tape.pre_conv;
+            }
+            if self.paged.is_none()
+                && let Some(tape) = ticket.attn_tapes.get(i).and_then(Option::as_ref)
+            {
+                self.caches[i].flat_kv_rows = Some(tape.pre_kv_len);
+            }
+        }
+        if let Some(adapter) = self.paged.as_mut() {
+            adapter.discard_pending_pool_writes();
+            let _ = adapter.rollback_last_tokens(ticket.tree_tokens.len() as u32);
+        }
     }
 }

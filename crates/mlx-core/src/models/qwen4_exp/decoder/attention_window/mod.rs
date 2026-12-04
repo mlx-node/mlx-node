@@ -3,6 +3,7 @@
 use super::*;
 
 mod cuda;
+pub(super) use cuda::SoloArQsaMeta;
 
 impl Decoder {
     pub(super) fn rope_window(&self, x: &MxArray, start: usize, count: usize) -> Result<MxArray> {
@@ -446,6 +447,7 @@ impl Decoder {
         let dtype = x.dtype()?;
         let sparse = base + t > c.indexer_budget;
         let use_metal_qsa = crate::engine::persistence::compiled_forward_backend_available();
+        let use_cuda_paged_qsa = self.can_use_cuda_paged_qsa(dtype);
         // F32 fixtures retain singleton SDPA accumulation (wide NAX uses TF32).
         if dtype == DType::Float32
             || self.verification.is_some()
@@ -456,7 +458,7 @@ impl Decoder {
                         && (!c.head_dim.is_multiple_of(32)
                             // The Metal kernel attends at most 32 incomplete-block tokens.
                             || c.indexer_compress_ratio > 33))
-                    || (!use_metal_qsa && self.paged.is_some())))
+                    || (!use_metal_qsa && !use_cuda_paged_qsa && self.paged.is_some())))
         {
             return Ok(None);
         }
@@ -467,6 +469,17 @@ impl Decoder {
         );
         let p = format!("layers.{i}.self_attn");
         let g = format!("blk.{i}");
+        // CUDA paged QSA prefill compresses `cache.index_tail` + `projections.ik`
+        // itself after committing its fused KV write, so dispatch it before the
+        // shared indexer compression block to avoid double-compressing `index_tail`.
+        if use_cuda_paged_qsa {
+            let qg = projections.qg.reshape(&[1, t as i64, nh, 2 * hd])?;
+            if let Some(gated) =
+                self.cuda_paged_attention_window(x, i, cache, projections, &qg, base, t, sparse)?
+            {
+                return Ok(Some(gated));
+            }
+        }
         // Keep the same complete-block compression and its physical first
         // position, including blocks split across windows or media positions.
         let id = c.indexer_head_dim as i64;
@@ -482,10 +495,10 @@ impl Decoder {
         let blocks = (tail + t) / ratio;
         let used = blocks * ratio;
         if blocks > 0 {
-            let rotated = if !super::super::cuda_qwen4_fast_enabled()
-                && use_metal_qsa
-                && dtype == DType::BFloat16
-            {
+            let rotated = if super::super::cuda_qwen4_fast_enabled() {
+                let raw_used = raw.slice_axis(0, 0, used as i64)?;
+                self.cuda_compress_index_blocks(&raw_used, i, base - tail)?
+            } else if use_metal_qsa && dtype == DType::BFloat16 {
                 let media = self.scope.is_empty() && self.has_media_rope();
                 if !media
                     && self.yarn.is_none()

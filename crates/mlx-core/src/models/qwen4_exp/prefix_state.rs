@@ -235,6 +235,16 @@ pub(super) fn pass_keys(tokens: &[u32], ends: &[usize], grid: usize) -> Vec<Vec<
     pass_keys_inner(tokens, ends, grid, &[])
 }
 
+/// Pass-invariant per-block extra keys for BF16 paged text pools:
+/// removes INT8-KV per-block quantization cut dependence and adopts
+/// pass-invariant empty text keys (matching `qwen3_5` / `inkling2`) so Design B
+/// rolling turn-end decode checkpoints hit across arbitrary chunk boundaries on
+/// follow-up turns, accepting the bounded numeric variance between INT8-act Q8
+/// prefill (`M >= 128` / MoE `M >= 17`) and BF16 decode (`M <= 16`).
+pub(super) fn bf16_text_keys(tokens: &[u32]) -> Vec<Vec<u64>> {
+    vec![Vec::new(); tokens.len() / BLOCK_ROWS]
+}
+
 fn pass_keys_inner(
     tokens: &[u32],
     ends: &[usize],
@@ -712,11 +722,27 @@ impl Turn {
     }
 }
 
+/// Per-sequence Design B rolling decode checkpoint tracker for lossless BF16
+/// paged text turns. Holds at most one unpromoted `StateClass::Checkpoint`
+/// `(id, publication, depth)` captured at the deepest 32-token decode boundary,
+/// promoted to durable `StateClass::Ordinary` + SSD write-behind on clean turn
+/// close or retired on abort/preemption without touching `BP1`/`BP2` anchors.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct DecodeTrack {
+    pub(super) salt: u64,
+    pub(super) reuse: bool,
+    pub(super) is_media: bool,
+    pub(super) checkpoint: Option<(EntryId, u64, usize)>,
+}
+
 /// One loaded model's stored states and the running turns' points. Model
 /// thread only.
 pub(super) struct States {
     pub(super) store: HybridStateStore<Cell>,
     pub(super) turns: HashMap<SeqId, Turn>,
+    /// Active Design B rolling decode trackers (also populated on `warm == true`
+    /// live continuations where `turns` has no prefill entry).
+    pub(super) decode_tracks: HashMap<SeqId, DecodeTrack>,
     /// The token ids that open an assistant message (`<|im_start|>`
     /// `assistant`), which cut the passes and place the replay point; empty
     /// when the tokenizer has no single `<|im_start|>` token.
@@ -746,6 +772,7 @@ impl States {
         Self {
             store: HybridStateStore::new(BLOCK_ROWS as u32),
             turns: HashMap::new(),
+            decode_tracks: HashMap::new(),
             open,
             user_open,
             interval: CHECKPOINT_INTERVAL,
@@ -793,6 +820,7 @@ impl States {
     /// disk keeps its disk copy alone when `keep_durable`, every other one
     /// goes.
     pub(super) fn reset(&mut self, keep_durable: bool) {
+        self.decode_tracks.clear();
         let seqs: Vec<SeqId> = self.turns.keys().copied().collect();
         for seq in seqs {
             self.end_turn(seq);

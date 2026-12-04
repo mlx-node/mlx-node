@@ -1,0 +1,2448 @@
+#include "cuda/qwen4/common.h"
+
+#ifdef MLX_NODE_CUDA_ENABLED
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <limits>
+#include <mutex>
+#include <optional>
+#include <stdexcept>
+#include <unordered_map>
+#include <vector>
+
+namespace mlx_node::inkling2_cuda {
+void record_kv_pool_read(
+    mlx::core::cu::CommandEncoder& encoder,
+    const mlx::core::array& k_pool,
+    const mlx::core::array& v_pool,
+    const mlx::core::array* k_scale,
+    const mlx::core::array* v_scale);
+void record_pool_ptr_read(
+    mlx::core::cu::CommandEncoder& encoder, const mlx::core::array& buf);
+void commit_if_kv_pool_read(
+    mlx::core::cu::CommandEncoder& encoder,
+    const mlx::core::array& k_pool,
+    const mlx::core::array& v_pool,
+    const mlx::core::array* k_scale,
+    const mlx::core::array* v_scale);
+}  // namespace mlx_node::inkling2_cuda
+
+namespace mlx::core::qwen4_ops {
+namespace {
+
+using namespace mlx_node::qwen4_cuda;
+
+constexpr char qwen4_qsa_paged_source[] =
+#include "cuda/ptx_helpers.cu.inc"
+#include "cuda/qwen4_qsa_paged.cu.inc"
+    ;
+
+// Persistent per-(device, stream) workspace for paged QSA prefill and batched
+// decode/verify/tree attention. OOM-safe staged reallocation + generation-gated
+// idle release when the stream completes so zero VRAM leaks after prefill.
+struct Qwen4QsaPagedWorkspace {
+  std::mutex mu;
+  uint64_t use_gen = 0;
+
+  int cap_q = 0;
+  std::optional<array> block_ids;     // [cap_q, 512] int32
+  std::optional<array> num_selected;  // [cap_q] int32
+  std::optional<array> row_is_dense;  // [cap_q] int32
+
+  size_t cap_scores_dec = 0;
+  std::optional<array> scores_dec;    // [cap_scores_dec] float32
+
+  size_t cap_part = 0;
+  std::optional<array> partial_o;     // [cap_part * 256] bfloat16
+  std::optional<array> partial_m;     // [cap_part] float32
+  std::optional<array> partial_l;     // [cap_part] float32
+
+  size_t cap_scores_pre = 0;
+  std::optional<array> scores_pre;    // [cap_scores_pre] float32
+
+  int cap_qt5 = 0;
+  std::optional<array> tile_blks;     // [cap_qt5, 152, 8] int32
+  std::optional<array> tile_cmask;    // [cap_qt5, 152, 5] uint32
+  std::optional<array> tile_counts;   // [cap_qt5] int32
+
+  static constexpr size_t kMaxResidentDecodeBytes = 16ull * 1024ull * 1024ull;
+
+  static int bucket_q(int q) {
+    if (q <= 16) return 16;
+    if (q <= 64) return 64;
+    if (q <= 512) return 512;
+    if (q <= 2048) return 2048;
+    if (q <= 4096) return 4096;
+    if (q <= 8192) return 8192;
+    return ((q + 1023) / 1024) * 1024;
+  }
+
+  static size_t bucket_elems(size_t need, size_t b0, size_t step) {
+    if (need <= b0) return b0;
+    return ((need + step - 1) / step) * step;
+  }
+
+  size_t allocated_bytes_locked() const {
+    size_t total = 0;
+    if (block_ids) total += block_ids->nbytes();
+    if (num_selected) total += num_selected->nbytes();
+    if (row_is_dense) total += row_is_dense->nbytes();
+    if (scores_dec) total += scores_dec->nbytes();
+    if (partial_o) total += partial_o->nbytes();
+    if (partial_m) total += partial_m->nbytes();
+    if (partial_l) total += partial_l->nbytes();
+    if (scores_pre) total += scores_pre->nbytes();
+    if (tile_blks) total += tile_blks->nbytes();
+    if (tile_cmask) total += tile_cmask->nbytes();
+    if (tile_counts) total += tile_counts->nbytes();
+    return total;
+  }
+
+  bool needs_idle_release_locked() const {
+    if (scores_pre || tile_blks || tile_cmask || tile_counts || cap_q > 16) {
+      return true;
+    }
+    return allocated_bytes_locked() > kMaxResidentDecodeBytes;
+  }
+
+  void reset_locked() {
+    block_ids.reset();
+    num_selected.reset();
+    row_is_dense.reset();
+    scores_dec.reset();
+    partial_o.reset();
+    partial_m.reset();
+    partial_l.reset();
+    scores_pre.reset();
+    tile_blks.reset();
+    tile_cmask.reset();
+    tile_counts.reset();
+    cap_q = 0;
+    cap_scores_dec = 0;
+    cap_part = 0;
+    cap_scores_pre = 0;
+    cap_qt5 = 0;
+  }
+
+  void release_idle_locked() {
+    // Always release prefill-only scratch on idle so prefill VRAM is returned.
+    scores_pre.reset();
+    tile_blks.reset();
+    tile_cmask.reset();
+    tile_counts.reset();
+    cap_scores_pre = 0;
+    cap_qt5 = 0;
+
+    // Release prefill-sized row metadata (cap_q > 16) so decode stays compact.
+    if (cap_q > 16) {
+      block_ids.reset();
+      num_selected.reset();
+      row_is_dense.reset();
+      cap_q = 0;
+    }
+
+    // Keep small decode workspaces (<= 16 MiB) resident so decode CUDA graphs
+    // observe stable addresses with zero cudaMallocAsync churn.
+    if (allocated_bytes_locked() > kMaxResidentDecodeBytes) {
+      reset_locked();
+    }
+  }
+
+  void ensure_locked(
+      int Q_len,
+      size_t need_scores_dec,
+      size_t need_part,
+      size_t need_scores_pre,
+      int need_qt5,
+      cu::CommandEncoder& encoder) {
+    const bool alloc_q =
+        (Q_len > 0 &&
+         (Q_len > cap_q || !block_ids || !num_selected || !row_is_dense));
+    const bool alloc_sdec =
+        (need_scores_dec > 0 && (need_scores_dec > cap_scores_dec || !scores_dec));
+    const bool alloc_part =
+        (need_part > 0 &&
+         (need_part > cap_part || !partial_o || !partial_m || !partial_l));
+    const bool alloc_spre =
+        (need_scores_pre > 0 && (need_scores_pre > cap_scores_pre || !scores_pre));
+    const bool alloc_qt5 =
+        (need_qt5 > 0 &&
+         (need_qt5 > cap_qt5 || !tile_blks || !tile_cmask || !tile_counts));
+    if (!alloc_q && !alloc_sdec && !alloc_part && !alloc_spre && !alloc_qt5) {
+      return;
+    }
+
+    int new_cap_q = cap_q;
+    size_t new_cap_sdec = cap_scores_dec;
+    size_t new_cap_part = cap_part;
+    size_t new_cap_spre = cap_scores_pre;
+    int new_cap_qt5 = cap_qt5;
+
+    std::optional<array> new_block_ids, new_num_selected, new_row_is_dense;
+    std::optional<array> new_scores_dec;
+    std::optional<array> new_partial_o, new_partial_m, new_partial_l;
+    std::optional<array> new_scores_pre;
+    std::optional<array> new_tile_blks, new_tile_cmask, new_tile_counts;
+
+    if (alloc_q) {
+      new_cap_q = bucket_q(Q_len);
+      new_block_ids.emplace(alloc_persistent({new_cap_q, 512}, int32, encoder));
+      new_num_selected.emplace(alloc_persistent({new_cap_q}, int32, encoder));
+      new_row_is_dense.emplace(alloc_persistent({new_cap_q}, int32, encoder));
+    }
+    if (alloc_sdec) {
+      new_cap_sdec = bucket_elems(need_scores_dec, 65536, 65536);
+      new_scores_dec.emplace(
+          alloc_persistent({static_cast<int>(new_cap_sdec)}, float32, encoder));
+    }
+    if (alloc_part) {
+      new_cap_part = bucket_elems(need_part, 2048, 2048);
+      new_partial_o.emplace(alloc_persistent(
+          {static_cast<int>(new_cap_part * 256)}, bfloat16, encoder));
+      new_partial_m.emplace(
+          alloc_persistent({static_cast<int>(new_cap_part)}, float32, encoder));
+      new_partial_l.emplace(
+          alloc_persistent({static_cast<int>(new_cap_part)}, float32, encoder));
+    }
+    if (alloc_spre) {
+      new_cap_spre = bucket_elems(need_scores_pre, 2 * 1024 * 1024, 1024 * 1024);
+      new_scores_pre.emplace(
+          alloc_persistent({static_cast<int>(new_cap_spre)}, float32, encoder));
+    }
+    if (alloc_qt5) {
+      new_cap_qt5 = need_qt5 <= 128 ? 128
+          : (need_qt5 <= 512 ? 512
+          : (need_qt5 <= 1024 ? 1024
+          : (need_qt5 <= 2048 ? 2048 : ((need_qt5 + 255) / 256) * 256)));
+      new_tile_blks.emplace(
+          alloc_persistent({new_cap_qt5, 152, 8}, int32, encoder));
+      new_tile_cmask.emplace(
+          alloc_persistent({new_cap_qt5, 152, 5}, uint32, encoder));
+      new_tile_counts.emplace(alloc_persistent({new_cap_qt5}, int32, encoder));
+    }
+
+    auto retire = [&](std::optional<array>& opt) {
+      if (opt) {
+        encoder.add_temporary(std::move(*opt));
+        opt.reset();
+      }
+    };
+    if (alloc_q) {
+      retire(block_ids);
+      retire(num_selected);
+      retire(row_is_dense);
+      block_ids = std::move(new_block_ids);
+      num_selected = std::move(new_num_selected);
+      row_is_dense = std::move(new_row_is_dense);
+      cap_q = new_cap_q;
+    }
+    if (alloc_sdec) {
+      retire(scores_dec);
+      scores_dec = std::move(new_scores_dec);
+      cap_scores_dec = new_cap_sdec;
+    }
+    if (alloc_part) {
+      retire(partial_o);
+      retire(partial_m);
+      retire(partial_l);
+      partial_o = std::move(new_partial_o);
+      partial_m = std::move(new_partial_m);
+      partial_l = std::move(new_partial_l);
+      cap_part = new_cap_part;
+    }
+    if (alloc_spre) {
+      retire(scores_pre);
+      scores_pre = std::move(new_scores_pre);
+      cap_scores_pre = new_cap_spre;
+    }
+    if (alloc_qt5) {
+      retire(tile_blks);
+      retire(tile_cmask);
+      retire(tile_counts);
+      tile_blks = std::move(new_tile_blks);
+      tile_cmask = std::move(new_tile_cmask);
+      tile_counts = std::move(new_tile_counts);
+      cap_qt5 = new_cap_qt5;
+    }
+  }
+};
+
+Qwen4QsaPagedWorkspace& get_qsa_paged_workspace(int dev, int stream_idx) {
+  static std::mutex mu;
+  static auto* map = new std::unordered_map<uint64_t, Qwen4QsaPagedWorkspace>();
+  uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(dev)) << 32) |
+      static_cast<uint32_t>(stream_idx);
+  std::lock_guard<std::mutex> lk(mu);
+  return map->try_emplace(key).first->second;
+}
+
+inline array ensure_pool_aligned16(
+    const array& a, Stream s, cu::CommandEncoder& encoder) {
+  if (a.flags().row_contiguous &&
+      (reinterpret_cast<uintptr_t>(gpu_ptr<void>(a)) % 16 == 0)) {
+    return a;
+  }
+  auto copy = contiguous_copy_gpu(a, s);
+  encoder.add_temporary(copy);
+  return copy;
+}
+
+inline bool is_int8_scales_valid(
+    const array& pool, const array& ks, const array& vs) {
+  return ks.dtype() == float32 && vs.dtype() == float32 && ks.ndim() == 3 &&
+      vs.ndim() == 3 && ks.shape(0) == pool.shape(0) &&
+      ks.shape(1) == pool.shape(1) && ks.shape(2) == pool.shape(2) &&
+      vs.shape() == ks.shape();
+}
+
+// ============================================================================
+// 1. Paged QK-Norm + RoPE + In-Place KV Pool Write
+// ============================================================================
+class Qwen4PagedQkNormRopeKvWriteCuda final : public Primitive {
+ public:
+  Qwen4PagedQkNormRopeKvWriteCuda(
+      Stream stream,
+      bool has_yarn,
+      int Hq,
+      int Hkv,
+      int q_head_stride,
+      float eps,
+      int rope_dims,
+      float rope_base,
+      float rope_scale,
+      float mscale,
+      float weight_offset)
+      : Primitive(stream),
+        has_yarn_(has_yarn),
+        Hq_(Hq),
+        Hkv_(Hkv),
+        q_head_stride_(q_head_stride),
+        eps_(eps),
+        rope_dims_(rope_dims),
+        rope_base_(rope_base),
+        rope_scale_(rope_scale),
+        mscale_(mscale),
+        weight_offset_(weight_offset) {}
+
+  void eval_cpu(const std::vector<array>&, std::vector<array>&) override {
+    throw std::runtime_error("Qwen4PagedQkNormRopeKvWriteCuda requires CUDA");
+  }
+
+  void eval_gpu(
+      const std::vector<array>& inputs,
+      std::vector<array>& outputs) override {
+    auto& encoder = cu::get_command_encoder(stream());
+    const array& q_raw = inputs[0];
+    const array& k_raw = inputs[1];
+    const array& v_raw = inputs[2];
+    const array& qw_raw = inputs[3];
+    const array& kw_raw = inputs[4];
+    const array& k_pool = inputs[5];
+    const array& v_pool = inputs[6];
+    const array& slots_raw = inputs[7];
+    const array& pos_raw = inputs[8];
+
+    const void* kp_buf = k_pool.buffer().ptr();
+    const void* vp_buf = v_pool.buffer().ptr();
+    if (kp_buf == vp_buf || kp_buf == q_raw.buffer().ptr() ||
+        kp_buf == k_raw.buffer().ptr() || kp_buf == v_raw.buffer().ptr() ||
+        vp_buf == q_raw.buffer().ptr() || vp_buf == k_raw.buffer().ptr() ||
+        vp_buf == v_raw.buffer().ptr()) {
+      throw std::invalid_argument(
+          "Qwen4PagedQkNormRopeKvWriteCuda: pool buffer aliases input");
+    }
+
+    // WAR safety: flush any pending CUDA graph that read k_pool / v_pool before
+    // mutating the pools in-place.
+    mlx_node::inkling2_cuda::commit_if_kv_pool_read(
+        encoder, k_pool, v_pool, nullptr, nullptr);
+
+    auto ensure_last_contig = [&](const array& a) -> array {
+      const int last = a.ndim() - 1;
+      if (a.strides(last) == 1 && a.strides(1) >= 0 &&
+          (a.ndim() == 3 || a.strides(2) >= 0)) {
+        return a;
+      }
+      auto copy = contiguous_copy_gpu(a, stream());
+      encoder.add_temporary(copy);
+      return copy;
+    };
+
+    array q_in = ensure_last_contig(q_raw);
+    array k_in = ensure_last_contig(k_raw);
+    array v_in = ensure_last_contig(v_raw);
+    array qw = cu::ensure_row_contiguous_aligned<4>(qw_raw, stream(), encoder);
+    array kw = cu::ensure_row_contiguous_aligned<4>(kw_raw, stream(), encoder);
+    array slots =
+        cu::ensure_row_contiguous_aligned<4>(slots_raw, stream(), encoder);
+    array positions =
+        cu::ensure_row_contiguous_aligned<4>(pos_raw, stream(), encoder);
+    std::optional<array> inv_freq_opt;
+    CUdeviceptr inv_freq_ptr = 0;
+    if (has_yarn_) {
+      inv_freq_opt.emplace(
+          cu::ensure_row_contiguous_aligned<4>(inputs[9], stream(), encoder));
+      inv_freq_ptr = reinterpret_cast<CUdeviceptr>(gpu_ptr<void>(*inv_freq_opt));
+    }
+
+    const int T = q_in.shape(1);
+    const int num_blocks = k_pool.shape(0);
+    const int block_size = k_pool.shape(2);
+    const int64_t pool_capacity =
+        static_cast<int64_t>(num_blocks) * static_cast<int64_t>(block_size);
+
+    const int64_t q_st = q_in.strides(1);
+    const int64_t q_sh =
+        (q_in.ndim() == 4) ? q_in.strides(2) : static_cast<int64_t>(q_head_stride_);
+    const int64_t k_st = k_in.strides(1);
+    const int64_t k_sh = (k_in.ndim() == 4) ? k_in.strides(2) : 256;
+    const int64_t v_st = v_in.strides(1);
+    const int64_t v_sh = (v_in.ndim() == 4) ? v_in.strides(2) : 256;
+
+    outputs[0].set_data(cu::malloc_async(outputs[0].nbytes(), encoder));
+    outputs[1].copy_shared_buffer(k_pool);
+    outputs[2].copy_shared_buffer(v_pool);
+
+    encoder.set_input_array(q_in);
+    encoder.set_input_array(k_in);
+    encoder.set_input_array(v_in);
+    encoder.set_input_array(qw);
+    encoder.set_input_array(kw);
+    encoder.set_input_array(slots);
+    encoder.set_input_array(positions);
+    if (inv_freq_opt) {
+      encoder.set_input_array(*inv_freq_opt);
+    }
+    encoder.set_output_array(outputs[0]);
+    encoder.set_output_array(outputs[1]);
+    encoder.set_output_array(outputs[2]);
+
+    const bool w_is_f32 = (qw.dtype() == float32);
+    static constexpr const char* kEntries[2][2] = {
+        {"qwen4_paged_qk_norm_rope_kv_write_cuda<false, false>",
+         "qwen4_paged_qk_norm_rope_kv_write_cuda<false, true>"},
+        {"qwen4_paged_qk_norm_rope_kv_write_cuda<true, false>",
+         "qwen4_paged_qk_norm_rope_kv_write_cuda<true, true>"},
+    };
+    auto kernel = cu::jit_kernel(
+        encoder.device(), qwen4_qsa_paged_source,
+        kEntries[w_is_f32 ? 1 : 0][has_yarn_ ? 1 : 0]);
+
+    const float log2_base = (rope_dims_ > 0 && !has_yarn_)
+        ? std::log2(rope_base_)
+        : 0.0f;
+    const int64_t total_warps =
+        static_cast<int64_t>(T) * static_cast<int64_t>(Hq_ + 2 * Hkv_);
+    const int warps_per_cta = (total_warps <= 64) ? 1 : 4;
+    const int64_t grid_x = (total_warps + warps_per_cta - 1) / warps_per_cta;
+    if (grid_x > static_cast<int64_t>(std::numeric_limits<uint32_t>::max())) {
+      throw std::runtime_error(
+          "Qwen4PagedQkNormRopeKvWriteCuda: grid size overflow");
+    }
+
+    cu::KernelArgs args;
+    args.append(q_in);
+    args.append(k_in);
+    args.append(v_in);
+    args.append(qw);
+    args.append(kw);
+    args.append(slots);
+    args.append(positions);
+    args.append<CUdeviceptr>(inv_freq_ptr);
+    args.append(outputs[0]);
+    args.append(outputs[1]);
+    args.append(outputs[2]);
+    args.append<int32_t>(T);
+    args.append<int32_t>(Hq_);
+    args.append<int32_t>(Hkv_);
+    args.append<int32_t>(block_size);
+    args.append<int64_t>(pool_capacity);
+    args.append<int32_t>(rope_dims_);
+    args.append<float>(eps_);
+    args.append<float>(log2_base);
+    args.append<float>(rope_scale_);
+    args.append<float>(mscale_);
+    args.append<float>(weight_offset_);
+    args.append<int64_t>(q_st);
+    args.append<int64_t>(q_sh);
+    args.append<int64_t>(k_st);
+    args.append<int64_t>(k_sh);
+    args.append<int64_t>(v_st);
+    args.append<int64_t>(v_sh);
+
+    encoder.add_kernel_node_raw(
+        kernel, dim3(static_cast<uint32_t>(grid_x), 1, 1),
+        dim3(warps_per_cta * 32, 1, 1), {}, 0, args.args());
+  }
+
+  DEFINE_NAME(Qwen4PagedQkNormRopeKvWriteCuda)
+
+  std::vector<Shape> output_shapes(const std::vector<array>& inputs) override {
+    const int T = inputs[0].shape(1);
+    return {Shape{1, Hq_, T, 256}, inputs[5].shape(), inputs[6].shape()};
+  }
+
+  bool is_equivalent(const Primitive& other) const override {
+    const auto* rhs =
+        dynamic_cast<const Qwen4PagedQkNormRopeKvWriteCuda*>(&other);
+    return rhs && has_yarn_ == rhs->has_yarn_ && Hq_ == rhs->Hq_ &&
+        Hkv_ == rhs->Hkv_ && q_head_stride_ == rhs->q_head_stride_ &&
+        eps_ == rhs->eps_ && rope_dims_ == rhs->rope_dims_ &&
+        rope_base_ == rhs->rope_base_ && rope_scale_ == rhs->rope_scale_ &&
+        mscale_ == rhs->mscale_ && weight_offset_ == rhs->weight_offset_;
+  }
+
+  std::vector<array> vjp(
+      const std::vector<array>&,
+      const std::vector<array>&,
+      const std::vector<int>&,
+      const std::vector<array>&) override {
+    throw std::runtime_error(
+        "Qwen4PagedQkNormRopeKvWriteCuda is inference-only");
+  }
+
+ private:
+  bool has_yarn_;
+  int Hq_;
+  int Hkv_;
+  int q_head_stride_;
+  float eps_;
+  int rope_dims_;
+  float rope_base_;
+  float rope_scale_;
+  float mscale_;
+  float weight_offset_;
+};
+
+// ============================================================================
+// 2. Paged QSA Prefill (Dense FlashAttention-2 + Sparse TC Indexer/qtiled5)
+// ============================================================================
+class Qwen4PagedQsaPrefillCuda final : public UnaryPrimitive {
+ public:
+  Qwen4PagedQsaPrefillCuda(
+      Stream stream,
+      int base_pos,
+      int num_index_blocks,
+      float scale,
+      int top_k_blocks,
+      bool sparse_mode,
+      bool has_iw,
+      bool iq_is_qhd)
+      : UnaryPrimitive(stream),
+        base_pos_(base_pos),
+        num_index_blocks_(num_index_blocks),
+        scale_(scale),
+        top_k_blocks_(top_k_blocks),
+        sparse_mode_(sparse_mode),
+        has_iw_(has_iw),
+        iq_is_qhd_(iq_is_qhd) {}
+
+  void eval_cpu(const std::vector<array>&, array&) override {
+    throw std::runtime_error("Qwen4PagedQsaPrefillCuda requires CUDA");
+  }
+
+  void eval_gpu(const std::vector<array>& inputs, array& out) override {
+    auto& encoder = cu::get_command_encoder(stream());
+    array q = cu::ensure_row_contiguous_aligned<16>(inputs[0], stream(), encoder);
+    array k_pool = ensure_pool_aligned16(inputs[1], stream(), encoder);
+    array v_pool = ensure_pool_aligned16(inputs[2], stream(), encoder);
+    array bt = cu::ensure_row_contiguous_aligned<4>(inputs[3], stream(), encoder);
+
+    mlx_node::inkling2_cuda::record_kv_pool_read(
+        encoder, k_pool, v_pool, nullptr, nullptr);
+
+    const int Hq = q.shape(1);
+    const int Q_len = q.shape(2);
+    const int num_pool_blocks = k_pool.shape(0);
+    const int Hkv = k_pool.shape(1);
+    const int gqa = Hq / Hkv;
+    const int max_pages = static_cast<int>(bt.size());
+    const float scale_log2 = scale_ * kLog2E;
+
+    out.set_data(cu::malloc_async(out.nbytes(), encoder));
+
+    if (!sparse_mode_) {
+      encoder.set_input_array(q);
+      encoder.set_input_array(k_pool);
+      encoder.set_input_array(v_pool);
+      encoder.set_input_array(bt);
+      encoder.set_output_array(out);
+
+      auto kernel = cu::jit_kernel(
+          encoder.device(), qwen4_qsa_paged_source,
+          "qwen4_paged_dense_prefill_d256_cuda");
+      const int num_q_blocks = (Q_len + 63) / 64;
+      cu::KernelArgs args;
+      args.append(q);
+      args.append(k_pool);
+      args.append(v_pool);
+      args.append(bt);
+      args.append(out);
+      args.append<int32_t>(Hkv);
+      args.append<int32_t>(gqa);
+      args.append<int32_t>(Q_len);
+      args.append<int32_t>(base_pos_);
+      args.append<int32_t>(max_pages);
+      args.append<int32_t>(num_pool_blocks);
+      args.append<float>(scale_log2);
+      encoder.add_kernel_node_raw(
+          kernel, dim3(num_q_blocks * gqa, Hkv, 1), dim3(128, 1, 1), {}, 0,
+          args.args());
+      return;
+    }
+
+    // Sparse path: inputs[4] = iq, inputs[5] = index_pool, optional inputs[6] = iw
+    array iq = cu::ensure_row_contiguous_aligned<16>(inputs[4], stream(), encoder);
+    array index_pool = ensure_pool_aligned16(inputs[5], stream(), encoder);
+    mlx_node::inkling2_cuda::record_pool_ptr_read(encoder, index_pool);
+    std::optional<array> iw_opt;
+    CUdeviceptr iw_ptr = 0;
+    int iw_is_f32 = 0;
+    if (has_iw_) {
+      iw_opt.emplace(
+          cu::ensure_row_contiguous_aligned<4>(inputs[6], stream(), encoder));
+      iw_ptr = reinterpret_cast<CUdeviceptr>(gpu_ptr<void>(*iw_opt));
+      iw_is_f32 = (iw_opt->dtype() == float32) ? 1 : 0;
+    }
+
+    const int K_len = base_pos_ + Q_len;
+    const int eff_nb = std::min(num_index_blocks_, max_pages * 8);
+    const int full_stride = (eff_nb + 7) & ~7;
+    constexpr size_t kTargetScratchFloats = 2 * 1024 * 1024;  // 8 MB L2-resident
+    int q_chunk = (full_stride > 0)
+        ? static_cast<int>(kTargetScratchFloats / static_cast<size_t>(full_stride))
+        : Q_len;
+    q_chunk = (q_chunk / 64) * 64;
+    if (q_chunk < 64) q_chunk = 64;
+    if (q_chunk > Q_len) q_chunk = Q_len;
+    const size_t need_scores_pre =
+        static_cast<size_t>(q_chunk) * static_cast<size_t>(std::max(8, full_stride));
+    const bool use_qtiled5 = (gqa == 12);
+    const int qt5 = use_qtiled5 ? ((Q_len + 4) / 5) : 0;
+
+    auto& ws = get_qsa_paged_workspace(
+        encoder.device().cuda_device(), stream().index);
+    uint64_t my_gen = 0;
+    std::optional<array> block_ids_ref;
+    std::optional<array> num_selected_ref;
+    std::optional<array> scores_pre_ref;
+    std::optional<array> tile_blks_ref;
+    std::optional<array> tile_cmask_ref;
+    std::optional<array> tile_counts_ref;
+    {
+      std::lock_guard<std::mutex> lk(ws.mu);
+      ws.ensure_locked(Q_len, 0, 0, need_scores_pre, qt5, encoder);
+      my_gen = ++ws.use_gen;
+      block_ids_ref = ws.block_ids;
+      num_selected_ref = ws.num_selected;
+      scores_pre_ref = ws.scores_pre;
+      if (qt5 > 0) {
+        tile_blks_ref = ws.tile_blks;
+        tile_cmask_ref = ws.tile_cmask;
+        tile_counts_ref = ws.tile_counts;
+      }
+    }
+    encoder.add_completed_handler([&ws, my_gen]() {
+      std::lock_guard<std::mutex> lk(ws.mu);
+      if (ws.use_gen == my_gen) {
+        ws.release_idle_locked();
+      }
+    });
+
+    const array& block_ids = *block_ids_ref;
+    const array& num_selected = *num_selected_ref;
+    const array& scores = *scores_pre_ref;
+
+    auto k_score = cu::jit_kernel(
+        encoder.device(), qwen4_qsa_paged_source,
+        "qwen4_qsa_paged_index_score_tc_cuda");
+    auto k_topk = cu::jit_kernel(
+        encoder.device(), qwen4_qsa_paged_source,
+        "qwen4_qsa_paged_topk_radix_cuda");
+
+    for (int q0 = 0; q0 < Q_len; q0 += q_chunk) {
+      const int q_cnt = std::min(q_chunk, Q_len - q0);
+      const int max_comp =
+          std::min((base_pos_ + q0 + q_cnt) >> 2, eff_nb);
+      const int s_stride = std::max(8, (max_comp + 7) & ~7);
+
+      if (max_comp > top_k_blocks_) {
+        encoder.set_input_array(iq);
+        if (iw_opt) encoder.set_input_array(*iw_opt);
+        encoder.set_input_array(index_pool);
+        encoder.set_input_array(bt);
+        encoder.set_output_array(scores);
+
+        cu::KernelArgs sargs;
+        sargs.append(iq);
+        sargs.append<CUdeviceptr>(iw_ptr);
+        sargs.append(index_pool);
+        sargs.append(bt);
+        sargs.append(scores);
+        sargs.append<int32_t>(Q_len);
+        sargs.append<int32_t>(q0);
+        sargs.append<int32_t>(q_cnt);
+        sargs.append<int32_t>(max_comp);
+        sargs.append<int32_t>(s_stride);
+        sargs.append<int32_t>(max_pages);
+        sargs.append<int32_t>(num_pool_blocks);
+        sargs.append<int32_t>(iq_is_qhd_ ? 1 : 0);
+        sargs.append<int32_t>(iw_is_f32);
+        encoder.add_kernel_node_raw(
+            k_score, dim3((max_comp + 63) / 64, (q_cnt + 63) / 64, 1),
+            dim3(256, 1, 1), {}, 0, sargs.args());
+      }
+
+      encoder.set_input_array(scores);
+      encoder.set_output_array(scores);
+      encoder.set_output_array(block_ids);
+      encoder.set_output_array(num_selected);
+
+      cu::KernelArgs targs;
+      targs.append(scores);
+      targs.append(block_ids);
+      targs.append(num_selected);
+      targs.append<int32_t>(q0);
+      targs.append<int32_t>(eff_nb);
+      targs.append<int32_t>(s_stride);
+      targs.append<int32_t>(base_pos_);
+      targs.append<int32_t>(top_k_blocks_);
+      encoder.add_kernel_node_raw(
+          k_topk, dim3(q_cnt, 1, 1), dim3(256, 1, 1), {}, 0, targs.args());
+    }
+
+    if (use_qtiled5) {
+      constexpr int kMaxTiles = 152;
+      const array& tile_blks = *tile_blks_ref;
+      const array& tile_cmask = *tile_cmask_ref;
+      const array& tile_counts = *tile_counts_ref;
+
+      encoder.set_input_array(block_ids);
+      encoder.set_input_array(num_selected);
+      encoder.set_output_array(tile_blks);
+      encoder.set_output_array(tile_cmask);
+      encoder.set_output_array(tile_counts);
+      auto k_pm = cu::jit_kernel(
+          encoder.device(), qwen4_qsa_paged_source,
+          "qwen4_qsa_paged_premerge_bq5_cuda");
+      cu::KernelArgs pargs;
+      pargs.append(block_ids);
+      pargs.append(num_selected);
+      pargs.append(tile_blks);
+      pargs.append(tile_cmask);
+      pargs.append(tile_counts);
+      pargs.append<int32_t>(Q_len);
+      pargs.append<int32_t>(top_k_blocks_);
+      pargs.append<int32_t>(kMaxTiles);
+      encoder.add_kernel_node_raw(
+          k_pm, dim3(qt5, 1, 1), dim3(256, 1, 1), {}, 0, pargs.args());
+
+      encoder.set_input_array(q);
+      encoder.set_input_array(k_pool);
+      encoder.set_input_array(v_pool);
+      encoder.set_input_array(bt);
+      encoder.set_input_array(tile_blks);
+      encoder.set_input_array(tile_cmask);
+      encoder.set_input_array(tile_counts);
+      encoder.set_output_array(out);
+      auto k_qt = cu::jit_kernel(
+          encoder.device(), qwen4_qsa_paged_source,
+          "qwen4_qsa_paged_sdpa_prefill_qtiled5_cuda");
+      cu::KernelArgs qargs;
+      qargs.append(q);
+      qargs.append(k_pool);
+      qargs.append(v_pool);
+      qargs.append(bt);
+      qargs.append(tile_blks);
+      qargs.append(tile_cmask);
+      qargs.append(tile_counts);
+      qargs.append(out);
+      qargs.append<int32_t>(Hkv);
+      qargs.append<int32_t>(Q_len);
+      qargs.append<int32_t>(K_len);
+      qargs.append<int32_t>(base_pos_);
+      qargs.append<int32_t>(eff_nb);
+      qargs.append<int32_t>(kMaxTiles);
+      qargs.append<int32_t>(max_pages);
+      qargs.append<int32_t>(num_pool_blocks);
+      qargs.append<float>(scale_log2);
+      encoder.add_kernel_node_raw(
+          k_qt, dim3(qt5, Hkv, 1), dim3(128, 1, 1), {}, 0, qargs.args());
+
+      encoder.set_input_array(q);
+      encoder.set_input_array(k_pool);
+      encoder.set_input_array(v_pool);
+      encoder.set_input_array(bt);
+      encoder.set_input_array(block_ids);
+      encoder.set_input_array(num_selected);
+      encoder.set_input_array(tile_counts);
+      encoder.set_output_array(out);
+      encoder.set_output_array(block_ids);
+      encoder.set_output_array(num_selected);
+      encoder.set_output_array(scores);
+      encoder.set_output_array(tile_blks);
+      encoder.set_output_array(tile_cmask);
+      encoder.set_output_array(tile_counts);
+      auto k_ind = cu::jit_kernel(
+          encoder.device(), qwen4_qsa_paged_source,
+          "qwen4_qsa_paged_sdpa_prefill_indep4w_cuda<4, 12>");
+      cu::KernelArgs iargs;
+      iargs.append(q);
+      iargs.append(k_pool);
+      iargs.append(v_pool);
+      iargs.append(bt);
+      iargs.append(block_ids);
+      iargs.append(num_selected);
+      iargs.append(tile_counts);
+      iargs.append(out);
+      iargs.append<int32_t>(Hkv);
+      iargs.append<int32_t>(gqa);
+      iargs.append<int32_t>(Q_len);
+      iargs.append<int32_t>(K_len);
+      iargs.append<int32_t>(top_k_blocks_);
+      iargs.append<int32_t>(base_pos_);
+      iargs.append<int32_t>(eff_nb);
+      iargs.append<int32_t>(max_pages);
+      iargs.append<int32_t>(num_pool_blocks);
+      iargs.append<float>(scale_log2);
+      encoder.add_kernel_node_raw(
+          k_ind, dim3((Q_len + 3) / 4, Hkv, 1), dim3(128, 1, 1), {}, 0,
+          iargs.args());
+    } else {
+      const bool gqa_le12 = (gqa <= 12);
+      const int bq = gqa_le12 ? 4 : 3;
+      const char* entry = gqa_le12
+          ? "qwen4_qsa_paged_sdpa_prefill_indep4w_cuda<4, 12>"
+          : "qwen4_qsa_paged_sdpa_prefill_indep4w_cuda<3, 16>";
+      encoder.set_input_array(q);
+      encoder.set_input_array(k_pool);
+      encoder.set_input_array(v_pool);
+      encoder.set_input_array(bt);
+      encoder.set_input_array(block_ids);
+      encoder.set_input_array(num_selected);
+      encoder.set_output_array(out);
+      encoder.set_output_array(block_ids);
+      encoder.set_output_array(num_selected);
+      encoder.set_output_array(scores);
+
+      auto k_ind = cu::jit_kernel(
+          encoder.device(), qwen4_qsa_paged_source, entry);
+      cu::KernelArgs iargs;
+      iargs.append(q);
+      iargs.append(k_pool);
+      iargs.append(v_pool);
+      iargs.append(bt);
+      iargs.append(block_ids);
+      iargs.append(num_selected);
+      iargs.append<CUdeviceptr>(0);
+      iargs.append(out);
+      iargs.append<int32_t>(Hkv);
+      iargs.append<int32_t>(gqa);
+      iargs.append<int32_t>(Q_len);
+      iargs.append<int32_t>(K_len);
+      iargs.append<int32_t>(top_k_blocks_);
+      iargs.append<int32_t>(base_pos_);
+      iargs.append<int32_t>(eff_nb);
+      iargs.append<int32_t>(max_pages);
+      iargs.append<int32_t>(num_pool_blocks);
+      iargs.append<float>(scale_log2);
+      encoder.add_kernel_node_raw(
+          k_ind, dim3((Q_len + bq - 1) / bq, Hkv, 1), dim3(bq * 32, 1, 1), {},
+          0, iargs.args());
+    }
+  }
+
+  DEFINE_NAME(Qwen4PagedQsaPrefillCuda)
+
+  bool is_equivalent(const Primitive& other) const override {
+    const auto* rhs = dynamic_cast<const Qwen4PagedQsaPrefillCuda*>(&other);
+    return rhs && base_pos_ == rhs->base_pos_ &&
+        num_index_blocks_ == rhs->num_index_blocks_ && scale_ == rhs->scale_ &&
+        top_k_blocks_ == rhs->top_k_blocks_ &&
+        sparse_mode_ == rhs->sparse_mode_ && has_iw_ == rhs->has_iw_ &&
+        iq_is_qhd_ == rhs->iq_is_qhd_;
+  }
+
+  std::vector<array> vjp(
+      const std::vector<array>&,
+      const std::vector<array>&,
+      const std::vector<int>&,
+      const std::vector<array>&) override {
+    throw std::runtime_error("Qwen4PagedQsaPrefillCuda is inference-only");
+  }
+
+ private:
+  int base_pos_;
+  int num_index_blocks_;
+  float scale_;
+  int top_k_blocks_;
+  bool sparse_mode_;
+  bool has_iw_;
+  bool iq_is_qhd_;
+};
+
+// ============================================================================
+// 3. Unified Paged QSA Batched Decode / Verify / Tree / Multi-Lane (T <= 16)
+// ============================================================================
+class Qwen4PagedQsaAttentionBatchCuda final : public UnaryPrimitive {
+ public:
+  Qwen4PagedQsaAttentionBatchCuda(
+      Stream stream,
+      int num_lanes,
+      int max_pages,
+      int mask_mode,
+      int tree_base_pos,
+      float scale,
+      int top_k_blocks,
+      bool all_dense,
+      bool has_iw,
+      bool iq_is_qhd,
+      bool has_tree_extra)
+      : UnaryPrimitive(stream),
+        num_lanes_(num_lanes),
+        max_pages_(max_pages),
+        mask_mode_(mask_mode),
+        tree_base_pos_(tree_base_pos),
+        scale_(scale),
+        top_k_blocks_(top_k_blocks),
+        all_dense_(all_dense),
+        has_iw_(has_iw),
+        iq_is_qhd_(iq_is_qhd),
+        has_tree_extra_(has_tree_extra) {}
+
+  void eval_cpu(const std::vector<array>&, array&) override {
+    throw std::runtime_error("Qwen4PagedQsaAttentionBatchCuda requires CUDA");
+  }
+
+  void eval_gpu(const std::vector<array>& inputs, array& out) override {
+    auto& encoder = cu::get_command_encoder(stream());
+    // Fixed prefix inputs:
+    //   0: q [1, Hq, T_tot, 256]
+    //   1: k_pool [num_blocks, Hkv, 32, 256]
+    //   2: v_pool [num_blocks, Hkv, 32, 256]
+    //   3: block_table [L, max_pages] (or [max_pages] when L==1)
+    //   4: row_to_lane [T_tot]
+    //   5: query_ends [T_tot]
+    //   6: lane_num_blocks [L]
+    // Optional tail inputs in order:
+    //   if !all_dense_: iq, index_pool
+    //   if !all_dense_ && has_iw_: iw
+    //   if mask_mode_ == 1: tree_mask
+    //   if has_tree_extra_: extra_index_keys, extra_kv_slots, row_extra_ids,
+    //                       row_extra_cnt, tail_mask
+    array q = cu::ensure_row_contiguous_aligned<16>(inputs[0], stream(), encoder);
+    array k_pool = ensure_pool_aligned16(inputs[1], stream(), encoder);
+    array v_pool = ensure_pool_aligned16(inputs[2], stream(), encoder);
+    array bt = cu::ensure_row_contiguous_aligned<4>(inputs[3], stream(), encoder);
+    array row_to_lane =
+        cu::ensure_row_contiguous_aligned<4>(inputs[4], stream(), encoder);
+    array query_ends =
+        cu::ensure_row_contiguous_aligned<4>(inputs[5], stream(), encoder);
+    array lane_nb =
+        cu::ensure_row_contiguous_aligned<4>(inputs[6], stream(), encoder);
+
+    mlx_node::inkling2_cuda::record_kv_pool_read(
+        encoder, k_pool, v_pool, nullptr, nullptr);
+
+    size_t idx = 7;
+    std::optional<array> iq_opt;
+    std::optional<array> index_pool_opt;
+    std::optional<array> iw_opt;
+    CUdeviceptr iw_ptr = 0;
+    int iw_is_f32 = 0;
+    if (!all_dense_) {
+      iq_opt.emplace(
+          cu::ensure_row_contiguous_aligned<16>(inputs[idx++], stream(), encoder));
+      index_pool_opt.emplace(
+          ensure_pool_aligned16(inputs[idx++], stream(), encoder));
+      mlx_node::inkling2_cuda::record_pool_ptr_read(encoder, *index_pool_opt);
+      if (has_iw_) {
+        iw_opt.emplace(
+            cu::ensure_row_contiguous_aligned<4>(inputs[idx++], stream(), encoder));
+        iw_ptr = reinterpret_cast<CUdeviceptr>(gpu_ptr<void>(*iw_opt));
+        iw_is_f32 = (iw_opt->dtype() == float32) ? 1 : 0;
+      }
+    }
+    std::optional<array> tree_mask_opt;
+    CUdeviceptr tree_mask_ptr = 0;
+    if (mask_mode_ == 1) {
+      tree_mask_opt.emplace(
+          cu::ensure_row_contiguous_aligned<4>(inputs[idx++], stream(), encoder));
+      tree_mask_ptr = reinterpret_cast<CUdeviceptr>(gpu_ptr<void>(*tree_mask_opt));
+    }
+
+    std::optional<array> extra_index_keys_opt;
+    std::optional<array> extra_kv_slots_opt;
+    std::optional<array> row_extra_ids_opt;
+    std::optional<array> row_extra_cnt_opt;
+    std::optional<array> tail_mask_opt;
+    CUdeviceptr extra_index_keys_ptr = 0;
+    CUdeviceptr extra_kv_slots_ptr = 0;
+    CUdeviceptr row_extra_ids_ptr = 0;
+    CUdeviceptr row_extra_cnt_ptr = 0;
+    CUdeviceptr tail_mask_ptr = 0;
+    int num_extra = 0;
+    if (has_tree_extra_) {
+      extra_index_keys_opt.emplace(
+          cu::ensure_row_contiguous_aligned<16>(inputs[idx++], stream(), encoder));
+      extra_kv_slots_opt.emplace(
+          cu::ensure_row_contiguous_aligned<4>(inputs[idx++], stream(), encoder));
+      row_extra_ids_opt.emplace(
+          cu::ensure_row_contiguous_aligned<4>(inputs[idx++], stream(), encoder));
+      row_extra_cnt_opt.emplace(
+          cu::ensure_row_contiguous_aligned<4>(inputs[idx++], stream(), encoder));
+      tail_mask_opt.emplace(
+          cu::ensure_row_contiguous_aligned<4>(inputs[idx++], stream(), encoder));
+      extra_index_keys_ptr =
+          reinterpret_cast<CUdeviceptr>(gpu_ptr<void>(*extra_index_keys_opt));
+      extra_kv_slots_ptr =
+          reinterpret_cast<CUdeviceptr>(gpu_ptr<void>(*extra_kv_slots_opt));
+      row_extra_ids_ptr =
+          reinterpret_cast<CUdeviceptr>(gpu_ptr<void>(*row_extra_ids_opt));
+      row_extra_cnt_ptr =
+          reinterpret_cast<CUdeviceptr>(gpu_ptr<void>(*row_extra_cnt_opt));
+      tail_mask_ptr =
+          reinterpret_cast<CUdeviceptr>(gpu_ptr<void>(*tail_mask_opt));
+      num_extra = extra_index_keys_opt->shape(0);
+    }
+
+    const int Hq = q.shape(1);
+    const int T_tot = q.shape(2);
+    const int num_pool_blocks = k_pool.shape(0);
+    const int Hkv = k_pool.shape(1);
+    const int gqa = Hq / Hkv;
+    const int max_nb = max_pages_ * 8 + (has_tree_extra_ ? 4 : 0);
+    const int score_stride = std::max(8, (max_nb + 7) & ~7);
+
+    const int est_tiles = all_dense_
+        ? (max_pages_ + (mask_mode_ == 1 ? 1 : 0))
+        : ((top_k_blocks_ + 7) / 8 + 1);
+    const int base_ctas = std::max(1, T_tot * Hkv);
+    int num_splits = 96 / base_ctas;
+    const int max_useful_splits = std::max(1, est_tiles / 2);
+    num_splits = std::max(1, std::min(32, std::min(num_splits, max_useful_splits)));
+
+    const size_t need_scores_dec = all_dense_
+        ? 0
+        : (static_cast<size_t>(T_tot) * static_cast<size_t>(score_stride));
+    const size_t need_part = (num_splits > 1)
+        ? (static_cast<size_t>(Hkv) * static_cast<size_t>(num_splits) *
+           static_cast<size_t>(T_tot) * static_cast<size_t>(gqa))
+        : 0;
+    const int need_q = all_dense_ ? 0 : T_tot;
+
+    out.set_data(cu::malloc_async(out.nbytes(), encoder));
+
+    auto& ws = get_qsa_paged_workspace(
+        encoder.device().cuda_device(), stream().index);
+    uint64_t my_gen = 0;
+    std::optional<array> block_ids_ref;
+    std::optional<array> num_selected_ref;
+    std::optional<array> row_is_dense_ref;
+    std::optional<array> scores_dec_ref;
+    std::optional<array> partial_o_ref;
+    std::optional<array> partial_m_ref;
+    std::optional<array> partial_l_ref;
+    const bool use_ws = (need_q > 0 || need_scores_dec > 0 || need_part > 0);
+    if (use_ws) {
+      bool schedule_release = false;
+      {
+        std::lock_guard<std::mutex> lk(ws.mu);
+        ws.ensure_locked(need_q, need_scores_dec, need_part, 0, 0, encoder);
+        my_gen = ++ws.use_gen;
+        if (need_q > 0) {
+          block_ids_ref = ws.block_ids;
+          num_selected_ref = ws.num_selected;
+          row_is_dense_ref = ws.row_is_dense;
+        }
+        if (need_scores_dec > 0) scores_dec_ref = ws.scores_dec;
+        if (need_part > 0) {
+          partial_o_ref = ws.partial_o;
+          partial_m_ref = ws.partial_m;
+          partial_l_ref = ws.partial_l;
+        }
+        schedule_release = ws.needs_idle_release_locked();
+      }
+      if (schedule_release) {
+        encoder.add_completed_handler([&ws, my_gen]() {
+          std::lock_guard<std::mutex> lk(ws.mu);
+          if (ws.use_gen == my_gen) {
+            ws.release_idle_locked();
+          }
+        });
+      }
+    }
+
+    auto mark_ws_outputs = [&]() {
+      if (block_ids_ref) {
+        encoder.set_output_array(*block_ids_ref);
+        encoder.set_output_array(*num_selected_ref);
+        encoder.set_output_array(*row_is_dense_ref);
+      }
+      if (scores_dec_ref) encoder.set_output_array(*scores_dec_ref);
+      if (partial_o_ref) {
+        encoder.set_output_array(*partial_o_ref);
+        encoder.set_output_array(*partial_m_ref);
+        encoder.set_output_array(*partial_l_ref);
+      }
+    };
+
+    CUdeviceptr block_ids_ptr = 0;
+    CUdeviceptr num_sel_ptr = 0;
+    CUdeviceptr row_dense_ptr = 0;
+    if (!all_dense_) {
+      const array& scores = *scores_dec_ref;
+      const array& block_ids = *block_ids_ref;
+      const array& num_selected = *num_selected_ref;
+      const array& row_is_dense = *row_is_dense_ref;
+      block_ids_ptr = reinterpret_cast<CUdeviceptr>(gpu_ptr<void>(block_ids));
+      num_sel_ptr = reinterpret_cast<CUdeviceptr>(gpu_ptr<void>(num_selected));
+      row_dense_ptr = reinterpret_cast<CUdeviceptr>(gpu_ptr<void>(row_is_dense));
+
+      encoder.set_input_array(*iq_opt);
+      if (iw_opt) encoder.set_input_array(*iw_opt);
+      encoder.set_input_array(*index_pool_opt);
+      encoder.set_input_array(bt);
+      encoder.set_input_array(row_to_lane);
+      encoder.set_input_array(lane_nb);
+      if (has_tree_extra_) {
+        encoder.set_input_array(*extra_index_keys_opt);
+        encoder.set_input_array(*row_extra_ids_opt);
+        encoder.set_input_array(*row_extra_cnt_opt);
+      }
+      encoder.set_output_array(scores);
+
+      auto k_score = cu::jit_kernel(
+          encoder.device(), qwen4_qsa_paged_source,
+          "qwen4_qsa_paged_batch_index_score_cuda");
+      cu::KernelArgs sargs;
+      sargs.append(*iq_opt);
+      sargs.append<CUdeviceptr>(iw_ptr);
+      sargs.append(*index_pool_opt);
+      sargs.append(bt);
+      sargs.append(row_to_lane);
+      sargs.append(lane_nb);
+      sargs.append<CUdeviceptr>(extra_index_keys_ptr);
+      sargs.append<CUdeviceptr>(row_extra_ids_ptr);
+      sargs.append<CUdeviceptr>(row_extra_cnt_ptr);
+      sargs.append(scores);
+      sargs.append<int32_t>(T_tot);
+      sargs.append<int32_t>(max_pages_);
+      sargs.append<int32_t>(num_pool_blocks);
+      sargs.append<int32_t>(num_extra);
+      sargs.append<int32_t>(score_stride);
+      sargs.append<int32_t>(top_k_blocks_);
+      sargs.append<int32_t>(iq_is_qhd_ ? 1 : 0);
+      sargs.append<int32_t>(iw_is_f32);
+      encoder.add_kernel_node_raw(
+          k_score, dim3((max_nb + 31) / 32, num_lanes_, 1), dim3(256, 1, 1),
+          {}, 0, sargs.args());
+
+      encoder.set_input_array(scores);
+      encoder.set_input_array(row_to_lane);
+      encoder.set_input_array(query_ends);
+      encoder.set_input_array(lane_nb);
+      if (has_tree_extra_) {
+        encoder.set_input_array(*row_extra_cnt_opt);
+      }
+      encoder.set_output_array(block_ids);
+      encoder.set_output_array(num_selected);
+      encoder.set_output_array(row_is_dense);
+      auto k_topk = cu::jit_kernel(
+          encoder.device(), qwen4_qsa_paged_source,
+          "qwen4_qsa_paged_batch_topk_cuda");
+      cu::KernelArgs targs;
+      targs.append(scores);
+      targs.append(row_to_lane);
+      targs.append(query_ends);
+      targs.append(lane_nb);
+      targs.append<CUdeviceptr>(row_extra_cnt_ptr);
+      targs.append(block_ids);
+      targs.append(num_selected);
+      targs.append(row_is_dense);
+      targs.append<int32_t>(num_lanes_);
+      targs.append<int32_t>(max_pages_);
+      targs.append<int32_t>(score_stride);
+      targs.append<int32_t>(top_k_blocks_);
+      targs.append<int32_t>(mask_mode_);
+      targs.append<int32_t>(tree_base_pos_);
+      encoder.add_kernel_node_raw(
+          k_topk, dim3(T_tot, 1, 1), dim3(256, 1, 1), {}, 0, targs.args());
+    }
+
+    const float scale_log2 = scale_ * kLog2E;
+    static constexpr const char* kSdpaEntries[2][2][2] = {
+        {{"qwen4_qsa_paged_batch_sdpa_cuda<false, 0, false>",
+          "qwen4_qsa_paged_batch_sdpa_cuda<false, 0, true>"},
+         {"qwen4_qsa_paged_batch_sdpa_cuda<false, 1, false>",
+          "qwen4_qsa_paged_batch_sdpa_cuda<false, 1, true>"}},
+        {{"qwen4_qsa_paged_batch_sdpa_cuda<true, 0, false>",
+          "qwen4_qsa_paged_batch_sdpa_cuda<true, 0, true>"},
+         {"qwen4_qsa_paged_batch_sdpa_cuda<true, 1, false>",
+          "qwen4_qsa_paged_batch_sdpa_cuda<true, 1, true>"}},
+    };
+    const bool split_k = (num_splits > 1);
+    auto k_sdpa = cu::jit_kernel(
+        encoder.device(), qwen4_qsa_paged_source,
+        kSdpaEntries[split_k ? 1 : 0][mask_mode_ == 1 ? 1 : 0][all_dense_ ? 1 : 0]);
+
+    encoder.set_input_array(q);
+    encoder.set_input_array(k_pool);
+    encoder.set_input_array(v_pool);
+    encoder.set_input_array(bt);
+    encoder.set_input_array(row_to_lane);
+    encoder.set_input_array(query_ends);
+    encoder.set_input_array(lane_nb);
+    if (!all_dense_) {
+      encoder.set_input_array(*block_ids_ref);
+      encoder.set_input_array(*num_selected_ref);
+      encoder.set_input_array(*row_is_dense_ref);
+    }
+    if (tree_mask_opt) {
+      encoder.set_input_array(*tree_mask_opt);
+    }
+    if (has_tree_extra_) {
+      encoder.set_input_array(*extra_kv_slots_opt);
+      encoder.set_input_array(*row_extra_ids_opt);
+      encoder.set_input_array(*row_extra_cnt_opt);
+      encoder.set_input_array(*tail_mask_opt);
+    }
+    if (split_k) {
+      encoder.set_output_array(*partial_o_ref);
+      encoder.set_output_array(*partial_m_ref);
+      encoder.set_output_array(*partial_l_ref);
+    } else {
+      encoder.set_output_array(out);
+      mark_ws_outputs();
+    }
+
+    cu::KernelArgs args;
+    args.append(q);
+    args.append(k_pool);
+    args.append(v_pool);
+    args.append(bt);
+    args.append(row_to_lane);
+    args.append(query_ends);
+    args.append(lane_nb);
+    args.append<CUdeviceptr>(block_ids_ptr);
+    args.append<CUdeviceptr>(num_sel_ptr);
+    args.append<CUdeviceptr>(row_dense_ptr);
+    args.append<CUdeviceptr>(tree_mask_ptr);
+    args.append<CUdeviceptr>(extra_kv_slots_ptr);
+    args.append<CUdeviceptr>(row_extra_ids_ptr);
+    args.append<CUdeviceptr>(row_extra_cnt_ptr);
+    args.append<CUdeviceptr>(tail_mask_ptr);
+    if (split_k) {
+      args.append(*partial_o_ref);
+      args.append(*partial_m_ref);
+      args.append(*partial_l_ref);
+    } else {
+      args.append(out);
+      args.append<CUdeviceptr>(0);
+      args.append<CUdeviceptr>(0);
+    }
+    args.append<int32_t>(Hkv);
+    args.append<int32_t>(gqa);
+    args.append<int32_t>(T_tot);
+    args.append<int32_t>(num_lanes_);
+    args.append<int32_t>(max_pages_);
+    args.append<int32_t>(num_pool_blocks);
+    args.append<int32_t>(num_extra);
+    args.append<int32_t>(top_k_blocks_);
+    args.append<int32_t>(tree_base_pos_);
+    args.append<float>(scale_log2);
+    args.append<int32_t>(num_splits);
+    encoder.add_kernel_node_raw(
+        k_sdpa, dim3(num_splits, T_tot, Hkv), dim3(32, 4, 1), {}, 0,
+        args.args());
+
+    if (split_k) {
+      encoder.set_input_array(*partial_o_ref);
+      encoder.set_input_array(*partial_m_ref);
+      encoder.set_input_array(*partial_l_ref);
+      encoder.set_output_array(out);
+      mark_ws_outputs();
+
+      auto k_red = cu::jit_kernel(
+          encoder.device(), qwen4_qsa_paged_source,
+          "qwen4_qsa_paged_batch_reduce_cuda");
+      cu::KernelArgs rargs;
+      rargs.append(*partial_o_ref);
+      rargs.append(*partial_m_ref);
+      rargs.append(*partial_l_ref);
+      rargs.append(out);
+      rargs.append<int32_t>(Hkv);
+      rargs.append<int32_t>(gqa);
+      rargs.append<int32_t>(T_tot);
+      rargs.append<int32_t>(num_splits);
+      encoder.add_kernel_node_raw(
+          k_red, dim3(T_tot * gqa, Hkv, 1), dim3(32, 1, 1), {}, 0,
+          rargs.args());
+    }
+  }
+
+  DEFINE_NAME(Qwen4PagedQsaAttentionBatchCuda)
+
+  bool is_equivalent(const Primitive& other) const override {
+    const auto* rhs =
+        dynamic_cast<const Qwen4PagedQsaAttentionBatchCuda*>(&other);
+    return rhs && num_lanes_ == rhs->num_lanes_ &&
+        max_pages_ == rhs->max_pages_ && mask_mode_ == rhs->mask_mode_ &&
+        tree_base_pos_ == rhs->tree_base_pos_ && scale_ == rhs->scale_ &&
+        top_k_blocks_ == rhs->top_k_blocks_ && all_dense_ == rhs->all_dense_ &&
+        has_iw_ == rhs->has_iw_ && iq_is_qhd_ == rhs->iq_is_qhd_ &&
+        has_tree_extra_ == rhs->has_tree_extra_;
+  }
+
+  std::vector<array> vjp(
+      const std::vector<array>&,
+      const std::vector<array>&,
+      const std::vector<int>&,
+      const std::vector<array>&) override {
+    throw std::runtime_error(
+        "Qwen4PagedQsaAttentionBatchCuda is inference-only");
+  }
+
+ private:
+  int num_lanes_;
+  int max_pages_;
+  int mask_mode_;
+  int tree_base_pos_;
+  float scale_;
+  int top_k_blocks_;
+  bool all_dense_;
+  bool has_iw_;
+  bool iq_is_qhd_;
+  bool has_tree_extra_;
+};
+
+// ============================================================================
+// 4. Paged Gather (`mlx_qwen4_gather_pages_cuda`)
+// ============================================================================
+class Qwen4GatherPagesCuda final : public Primitive {
+ public:
+  Qwen4GatherPagesCuda(
+      Stream stream, int heads, int dim, int block_size, bool is_int8)
+      : Primitive(stream),
+        heads_(heads),
+        dim_(dim),
+        block_size_(block_size),
+        is_int8_(is_int8) {}
+
+  void eval_cpu(const std::vector<array>&, std::vector<array>&) override {
+    throw std::runtime_error("Qwen4GatherPagesCuda requires CUDA");
+  }
+
+  void eval_gpu(
+      const std::vector<array>& inputs,
+      std::vector<array>& outputs) override {
+    auto& encoder = cu::get_command_encoder(stream());
+    array k_pool = ensure_pool_aligned16(inputs[0], stream(), encoder);
+    array v_pool = ensure_pool_aligned16(inputs[1], stream(), encoder);
+    array slots =
+        cu::ensure_row_contiguous_aligned<4>(inputs[2], stream(), encoder);
+    std::optional<array> ks_opt, vs_opt;
+    CUdeviceptr ks_ptr = 0, vs_ptr = 0;
+    if (is_int8_) {
+      ks_opt.emplace(
+          cu::ensure_row_contiguous_aligned<4>(inputs[3], stream(), encoder));
+      vs_opt.emplace(
+          cu::ensure_row_contiguous_aligned<4>(inputs[4], stream(), encoder));
+      ks_ptr = reinterpret_cast<CUdeviceptr>(gpu_ptr<void>(*ks_opt));
+      vs_ptr = reinterpret_cast<CUdeviceptr>(gpu_ptr<void>(*vs_opt));
+    }
+
+    mlx_node::inkling2_cuda::record_kv_pool_read(
+        encoder, k_pool, v_pool,
+        is_int8_ ? &(*ks_opt) : nullptr,
+        is_int8_ ? &(*vs_opt) : nullptr);
+
+    outputs[0].set_data(cu::malloc_async(outputs[0].nbytes(), encoder));
+    outputs[1].set_data(cu::malloc_async(outputs[1].nbytes(), encoder));
+
+    const int N = static_cast<int>(slots.shape(0));
+    if (N == 0) {
+      return;
+    }
+
+    encoder.set_input_array(k_pool);
+    encoder.set_input_array(v_pool);
+    encoder.set_input_array(slots);
+    if (is_int8_) {
+      encoder.set_input_array(*ks_opt);
+      encoder.set_input_array(*vs_opt);
+    }
+    encoder.set_output_array(outputs[0]);
+    encoder.set_output_array(outputs[1]);
+
+    const bool vec8 = (!is_int8_) && ((dim_ & 7) == 0) &&
+        ((reinterpret_cast<uintptr_t>(gpu_ptr<void>(k_pool)) & 15u) == 0) &&
+        ((reinterpret_cast<uintptr_t>(gpu_ptr<void>(v_pool)) & 15u) == 0) &&
+        ((reinterpret_cast<uintptr_t>(gpu_ptr<void>(outputs[0])) & 15u) == 0) &&
+        ((reinterpret_cast<uintptr_t>(gpu_ptr<void>(outputs[1])) & 15u) == 0);
+    const char* entry = is_int8_
+        ? "qwen4_gather_pages_cuda<true, false>"
+        : (vec8 ? "qwen4_gather_pages_cuda<false, true>"
+                : "qwen4_gather_pages_cuda<false, false>");
+    auto kernel = cu::jit_kernel(
+        encoder.device(), qwen4_qsa_paged_source, entry);
+
+    const size_t total = static_cast<size_t>(heads_) * static_cast<size_t>(N) *
+        static_cast<size_t>(vec8 ? (dim_ >> 3) : dim_);
+    const uint32_t grid_x = static_cast<uint32_t>((total + 255) / 256);
+
+    cu::KernelArgs args;
+    args.append(k_pool);
+    args.append(v_pool);
+    args.append<CUdeviceptr>(ks_ptr);
+    args.append<CUdeviceptr>(vs_ptr);
+    args.append(slots);
+    args.append(outputs[0]);
+    args.append(outputs[1]);
+    args.append<int32_t>(heads_);
+    args.append<int32_t>(N);
+    args.append<int32_t>(dim_);
+    args.append<int32_t>(block_size_);
+    args.append<int32_t>(k_pool.shape(0));
+    encoder.add_kernel_node_raw(
+        kernel, dim3(grid_x, 1, 1), dim3(256, 1, 1), {}, 0, args.args());
+  }
+
+  DEFINE_NAME(Qwen4GatherPagesCuda)
+
+  std::vector<Shape> output_shapes(const std::vector<array>& inputs) override {
+    const int N = inputs[2].shape(0);
+    return {Shape{1, heads_, N, dim_}, Shape{1, heads_, N, dim_}};
+  }
+
+  bool is_equivalent(const Primitive& other) const override {
+    const auto* rhs = dynamic_cast<const Qwen4GatherPagesCuda*>(&other);
+    return rhs && heads_ == rhs->heads_ && dim_ == rhs->dim_ &&
+        block_size_ == rhs->block_size_ && is_int8_ == rhs->is_int8_;
+  }
+
+  std::vector<array> vjp(
+      const std::vector<array>&,
+      const std::vector<array>&,
+      const std::vector<int>&,
+      const std::vector<array>&) override {
+    throw std::runtime_error("Qwen4GatherPagesCuda is inference-only");
+  }
+
+ private:
+  int heads_;
+  int dim_;
+  int block_size_;
+  bool is_int8_;
+};
+
+// ============================================================================
+// 5. Paged Window Gather (`mlx_qwen4_gather_window_cuda`)
+// ============================================================================
+class Qwen4GatherWindowCuda final : public Primitive {
+ public:
+  Qwen4GatherWindowCuda(
+      Stream stream, int heads, int dim, int base, int block_size, bool is_int8)
+      : Primitive(stream),
+        heads_(heads),
+        dim_(dim),
+        base_(base),
+        block_size_(block_size),
+        is_int8_(is_int8) {}
+
+  void eval_cpu(const std::vector<array>&, std::vector<array>&) override {
+    throw std::runtime_error("Qwen4GatherWindowCuda requires CUDA");
+  }
+
+  void eval_gpu(
+      const std::vector<array>& inputs,
+      std::vector<array>& outputs) override {
+    auto& encoder = cu::get_command_encoder(stream());
+    array k_pool = ensure_pool_aligned16(inputs[0], stream(), encoder);
+    array v_pool = ensure_pool_aligned16(inputs[1], stream(), encoder);
+    array table =
+        cu::ensure_row_contiguous_aligned<4>(inputs[2], stream(), encoder);
+    array tokens =
+        cu::ensure_row_contiguous_aligned<4>(inputs[3], stream(), encoder);
+    array fresh_k =
+        cu::ensure_row_contiguous_aligned<16>(inputs[4], stream(), encoder);
+    array fresh_v =
+        cu::ensure_row_contiguous_aligned<16>(inputs[5], stream(), encoder);
+    std::optional<array> ks_opt, vs_opt;
+    CUdeviceptr ks_ptr = 0, vs_ptr = 0;
+    if (is_int8_) {
+      ks_opt.emplace(
+          cu::ensure_row_contiguous_aligned<4>(inputs[6], stream(), encoder));
+      vs_opt.emplace(
+          cu::ensure_row_contiguous_aligned<4>(inputs[7], stream(), encoder));
+      ks_ptr = reinterpret_cast<CUdeviceptr>(gpu_ptr<void>(*ks_opt));
+      vs_ptr = reinterpret_cast<CUdeviceptr>(gpu_ptr<void>(*vs_opt));
+    }
+
+    mlx_node::inkling2_cuda::record_kv_pool_read(
+        encoder, k_pool, v_pool,
+        is_int8_ ? &(*ks_opt) : nullptr,
+        is_int8_ ? &(*vs_opt) : nullptr);
+
+    outputs[0].set_data(cu::malloc_async(outputs[0].nbytes(), encoder));
+    outputs[1].set_data(cu::malloc_async(outputs[1].nbytes(), encoder));
+
+    const int N = static_cast<int>(tokens.shape(0));
+    if (N == 0) {
+      return;
+    }
+
+    encoder.set_input_array(k_pool);
+    encoder.set_input_array(v_pool);
+    encoder.set_input_array(table);
+    encoder.set_input_array(tokens);
+    encoder.set_input_array(fresh_k);
+    encoder.set_input_array(fresh_v);
+    if (is_int8_) {
+      encoder.set_input_array(*ks_opt);
+      encoder.set_input_array(*vs_opt);
+    }
+    encoder.set_output_array(outputs[0]);
+    encoder.set_output_array(outputs[1]);
+
+    const bool vec8 = (!is_int8_) && ((dim_ & 7) == 0) &&
+        ((reinterpret_cast<uintptr_t>(gpu_ptr<void>(k_pool)) & 15u) == 0) &&
+        ((reinterpret_cast<uintptr_t>(gpu_ptr<void>(v_pool)) & 15u) == 0) &&
+        ((reinterpret_cast<uintptr_t>(gpu_ptr<void>(fresh_k)) & 15u) == 0) &&
+        ((reinterpret_cast<uintptr_t>(gpu_ptr<void>(fresh_v)) & 15u) == 0) &&
+        ((reinterpret_cast<uintptr_t>(gpu_ptr<void>(outputs[0])) & 15u) == 0) &&
+        ((reinterpret_cast<uintptr_t>(gpu_ptr<void>(outputs[1])) & 15u) == 0);
+    const char* entry = is_int8_
+        ? "qwen4_gather_window_cuda<true, false>"
+        : (vec8 ? "qwen4_gather_window_cuda<false, true>"
+                : "qwen4_gather_window_cuda<false, false>");
+    auto kernel = cu::jit_kernel(
+        encoder.device(), qwen4_qsa_paged_source, entry);
+
+    const size_t total = static_cast<size_t>(heads_) * static_cast<size_t>(N) *
+        static_cast<size_t>(vec8 ? (dim_ >> 3) : dim_);
+    const uint32_t grid_x = static_cast<uint32_t>((total + 255) / 256);
+
+    cu::KernelArgs args;
+    args.append(k_pool);
+    args.append(v_pool);
+    args.append<CUdeviceptr>(ks_ptr);
+    args.append<CUdeviceptr>(vs_ptr);
+    args.append(table);
+    args.append(tokens);
+    args.append(fresh_k);
+    args.append(fresh_v);
+    args.append(outputs[0]);
+    args.append(outputs[1]);
+    args.append<int32_t>(heads_);
+    args.append<int32_t>(N);
+    args.append<int32_t>(fresh_k.shape(2));
+    args.append<int32_t>(dim_);
+    args.append<int32_t>(base_);
+    args.append<int32_t>(block_size_);
+    args.append<int32_t>(table.shape(0));
+    args.append<int32_t>(k_pool.shape(0));
+    encoder.add_kernel_node_raw(
+        kernel, dim3(grid_x, 1, 1), dim3(256, 1, 1), {}, 0, args.args());
+  }
+
+  DEFINE_NAME(Qwen4GatherWindowCuda)
+
+  std::vector<Shape> output_shapes(const std::vector<array>& inputs) override {
+    const int N = inputs[3].shape(0);
+    return {Shape{1, heads_, N, dim_}, Shape{1, heads_, N, dim_}};
+  }
+
+  bool is_equivalent(const Primitive& other) const override {
+    const auto* rhs = dynamic_cast<const Qwen4GatherWindowCuda*>(&other);
+    return rhs && heads_ == rhs->heads_ && dim_ == rhs->dim_ &&
+        base_ == rhs->base_ && block_size_ == rhs->block_size_ &&
+        is_int8_ == rhs->is_int8_;
+  }
+
+  std::vector<array> vjp(
+      const std::vector<array>&,
+      const std::vector<array>&,
+      const std::vector<int>&,
+      const std::vector<array>&) override {
+    throw std::runtime_error("Qwen4GatherWindowCuda is inference-only");
+  }
+
+ private:
+  int heads_;
+  int dim_;
+  int base_;
+  int block_size_;
+  bool is_int8_;
+};
+
+// ============================================================================
+// 6. Paged KV Row Compaction (`mlx_qwen4_paged_kv_compact_rows_cuda`)
+// ============================================================================
+class Qwen4PagedKvCompactRowsCuda final : public Primitive {
+ public:
+  Qwen4PagedKvCompactRowsCuda(Stream stream, int keep)
+      : Primitive(stream), keep_(keep) {}
+
+  void eval_cpu(const std::vector<array>&, std::vector<array>&) override {
+    throw std::runtime_error("Qwen4PagedKvCompactRowsCuda requires CUDA");
+  }
+
+  void eval_gpu(
+      const std::vector<array>& inputs,
+      std::vector<array>& outputs) override {
+    auto& encoder = cu::get_command_encoder(stream());
+    const array& k_pool = inputs[0];
+    const array& v_pool = inputs[1];
+    const array& src_raw = inputs[2];
+    const array& dst_raw = inputs[3];
+
+    if (k_pool.buffer().ptr() == v_pool.buffer().ptr()) {
+      throw std::invalid_argument(
+          "Qwen4PagedKvCompactRowsCuda: k_pool and v_pool alias");
+    }
+
+    mlx_node::inkling2_cuda::commit_if_kv_pool_read(
+        encoder, k_pool, v_pool, nullptr, nullptr);
+
+    outputs[0].copy_shared_buffer(k_pool);
+    outputs[1].copy_shared_buffer(v_pool);
+    if (keep_ <= 0) {
+      return;
+    }
+
+    array src_slots =
+        cu::ensure_row_contiguous_aligned<4>(src_raw, stream(), encoder);
+    array dst_slots =
+        cu::ensure_row_contiguous_aligned<4>(dst_raw, stream(), encoder);
+
+    encoder.set_input_array(src_slots);
+    encoder.set_input_array(dst_slots);
+    encoder.set_output_array(outputs[0]);
+    encoder.set_output_array(outputs[1]);
+
+    const int num_blocks = k_pool.shape(0);
+    const int Hkv = k_pool.shape(1);
+    const int block_size = k_pool.shape(2);
+    const int D = k_pool.shape(3);
+    const int64_t pool_capacity =
+        static_cast<int64_t>(num_blocks) * static_cast<int64_t>(block_size);
+
+    int threads = 256;
+    if ((D & 7) == 0 && (D >> 3) <= 256) {
+      const int d_u4 = D >> 3;
+      threads = std::max(32, ((d_u4 + 31) / 32) * 32);
+    }
+
+    auto kernel = cu::jit_kernel(
+        encoder.device(), qwen4_qsa_paged_source,
+        "qwen4_paged_kv_compact_rows_cuda");
+    cu::KernelArgs args;
+    args.append(outputs[0]);
+    args.append(outputs[1]);
+    args.append(src_slots);
+    args.append(dst_slots);
+    args.append<int32_t>(keep_);
+    args.append<int32_t>(Hkv);
+    args.append<int32_t>(block_size);
+    args.append<int32_t>(D);
+    args.append<int64_t>(pool_capacity);
+    encoder.add_kernel_node_raw(
+        kernel, dim3(2 * Hkv, 1, 1), dim3(threads, 1, 1), {}, 0, args.args());
+  }
+
+  DEFINE_NAME(Qwen4PagedKvCompactRowsCuda)
+
+  std::vector<Shape> output_shapes(const std::vector<array>& inputs) override {
+    return {inputs[0].shape(), inputs[1].shape()};
+  }
+
+  bool is_equivalent(const Primitive& other) const override {
+    const auto* rhs = dynamic_cast<const Qwen4PagedKvCompactRowsCuda*>(&other);
+    return rhs && keep_ == rhs->keep_;
+  }
+
+  std::vector<array> vjp(
+      const std::vector<array>&,
+      const std::vector<array>&,
+      const std::vector<int>&,
+      const std::vector<array>&) override {
+    throw std::runtime_error("Qwen4PagedKvCompactRowsCuda is inference-only");
+  }
+
+ private:
+  int keep_;
+};
+
+// Helper: parse iq tensor layout -> sets iq_is_qhd and validates dims against Q.
+bool validate_iq_layout(const array& iq, int Q_len, bool& iq_is_qhd) {
+  if (iq.dtype() != bfloat16) return false;
+  if (iq.ndim() == 4 && iq.shape(0) == 1 && iq.shape(1) == 4 &&
+      iq.shape(2) == Q_len && iq.shape(3) == 128) {
+    iq_is_qhd = false;
+    return true;
+  }
+  if (iq.ndim() == 3 && iq.shape(0) == 4 && iq.shape(1) == Q_len &&
+      iq.shape(2) == 128) {
+    iq_is_qhd = false;
+    return true;
+  }
+  if (iq.ndim() == 3 && iq.shape(0) == Q_len && iq.shape(1) == 4 &&
+      iq.shape(2) == 128) {
+    iq_is_qhd = true;
+    return true;
+  }
+  if (iq.ndim() == 4 && iq.shape(0) == 1 && iq.shape(1) == Q_len &&
+      iq.shape(2) == 4 && iq.shape(3) == 128) {
+    iq_is_qhd = true;
+    return true;
+  }
+  return false;
+}
+
+bool validate_iw_layout(const array& iw, int Q_len) {
+  if (iw.dtype() != bfloat16 && iw.dtype() != float32) return false;
+  if (iw.ndim() == 2 && iw.shape(0) == Q_len && iw.shape(1) == 4) return true;
+  if (iw.ndim() == 3 && iw.shape(0) == 1 && iw.shape(1) == Q_len &&
+      iw.shape(2) == 4) {
+    return true;
+  }
+  return false;
+}
+
+}  // namespace
+}  // namespace mlx::core::qwen4_ops
+
+// ============================================================================
+// C ABI Exports
+// ============================================================================
+
+extern "C" bool mlx_qwen4_paged_qk_norm_rope_kv_write_cuda(
+    mlx_array* q_in_h,
+    mlx_array* k_in_h,
+    mlx_array* v_in_h,
+    mlx_array* q_norm_w_h,
+    mlx_array* k_norm_w_h,
+    mlx_array* k_pool_h,
+    mlx_array* v_pool_h,
+    mlx_array* slot_mapping_h,
+    mlx_array* positions_h,
+    mlx_array* inv_freq_h,
+    float eps,
+    int32_t rope_dims,
+    float rope_base,
+    float rope_scale,
+    float mscale,
+    int32_t q_head_stride,
+    float weight_offset,
+    mlx_array** out_q,
+    mlx_array** out_k_pool,
+    mlx_array** out_v_pool) {
+  if (out_q) *out_q = nullptr;
+  if (out_k_pool) *out_k_pool = nullptr;
+  if (out_v_pool) *out_v_pool = nullptr;
+  try {
+    using namespace mlx::core;
+    using namespace mlx::core::qwen4_ops;
+    if (!q_in_h || !k_in_h || !v_in_h || !q_norm_w_h || !k_norm_w_h ||
+        !k_pool_h || !v_pool_h || !slot_mapping_h || !positions_h ||
+        !out_q || !out_k_pool || !out_v_pool ||
+        default_device() != Device::gpu ||
+        !std::isfinite(eps) || eps < 0.0f ||
+        !std::isfinite(rope_scale) || !std::isfinite(weight_offset)) {
+      return false;
+    }
+    const auto& qa = *reinterpret_cast<array*>(q_in_h);
+    const auto& ka = *reinterpret_cast<array*>(k_in_h);
+    const auto& va = *reinterpret_cast<array*>(v_in_h);
+    const auto& qw = *reinterpret_cast<array*>(q_norm_w_h);
+    const auto& kw = *reinterpret_cast<array*>(k_norm_w_h);
+    const auto& kp = *reinterpret_cast<array*>(k_pool_h);
+    const auto& vp = *reinterpret_cast<array*>(v_pool_h);
+    const auto& slots = *reinterpret_cast<array*>(slot_mapping_h);
+    const auto& pos = *reinterpret_cast<array*>(positions_h);
+
+    const bool w_ok = (qw.dtype() == kw.dtype()) &&
+        (qw.dtype() == bfloat16 || qw.dtype() == float32);
+    if (qa.dtype() != bfloat16 || ka.dtype() != bfloat16 ||
+        va.dtype() != bfloat16 || !w_ok || kp.dtype() != bfloat16 ||
+        vp.dtype() != bfloat16 || slots.dtype() != int32 ||
+        pos.dtype() != int32) {
+      return false;
+    }
+    if (kp.ndim() != 4 || vp.ndim() != 4 || kp.shape() != vp.shape() ||
+        !kp.flags().row_contiguous || !vp.flags().row_contiguous ||
+        kp.shape(0) < 1 || kp.shape(1) < 1 || kp.shape(2) < 1 ||
+        kp.shape(3) != 256 || qw.ndim() != 1 || kw.ndim() != 1 ||
+        qw.shape(0) != 256 || kw.shape(0) != 256) {
+      return false;
+    }
+    const int Hkv = kp.shape(1);
+    int T = 0;
+    int Hq = 0;
+    int eff_q_head_stride = 256;
+    if (qa.ndim() == 3 && qa.shape(0) == 1 && qa.shape(1) >= 1) {
+      T = qa.shape(1);
+      eff_q_head_stride = (q_head_stride > 0) ? q_head_stride : 256;
+      if (eff_q_head_stride < 256 || qa.shape(2) % eff_q_head_stride != 0) {
+        return false;
+      }
+      Hq = qa.shape(2) / eff_q_head_stride;
+    } else if (qa.ndim() == 4 && qa.shape(0) == 1 && qa.shape(1) >= 1 &&
+               (qa.shape(3) == 256 ||
+                (q_head_stride >= 256 && qa.shape(3) == q_head_stride))) {
+      T = qa.shape(1);
+      Hq = qa.shape(2);
+      eff_q_head_stride = (q_head_stride > 0)
+          ? q_head_stride
+          : static_cast<int>(qa.strides(2));
+    } else {
+      return false;
+    }
+    if (Hq < 1) return false;
+
+    auto kv_ok = [&](const array& a) -> bool {
+      if (a.ndim() == 3) {
+        return a.shape(0) == 1 && a.shape(1) == T && a.shape(2) == Hkv * 256;
+      }
+      if (a.ndim() == 4) {
+        return a.shape(0) == 1 && a.shape(1) == T && a.shape(2) == Hkv &&
+            a.shape(3) == 256;
+      }
+      return false;
+    };
+    if (!kv_ok(ka) || !kv_ok(va) || slots.ndim() != 1 || slots.shape(0) != T ||
+        pos.ndim() != 1 || pos.shape(0) != T) {
+      return false;
+    }
+    if (rope_dims < 0 || rope_dims > 256 || (rope_dims & 1) != 0) {
+      return false;
+    }
+
+    const bool has_yarn = (inv_freq_h != nullptr);
+    std::vector<array> inputs{qa, ka, va, qw, kw, kp, vp, slots, pos};
+    if (has_yarn) {
+      if (rope_dims < 2 || !(mscale > 0.0f) || !std::isfinite(mscale)) {
+        return false;
+      }
+      const auto& inv_freq = *reinterpret_cast<array*>(inv_freq_h);
+      if (inv_freq.dtype() != float32 || inv_freq.ndim() != 1 ||
+          inv_freq.shape(0) != rope_dims / 2) {
+        return false;
+      }
+      inputs.push_back(inv_freq);
+    } else {
+      if (rope_dims > 0 && (!(rope_base > 0.0f) || !std::isfinite(rope_base))) {
+        return false;
+      }
+    }
+
+    auto stream = default_stream(Device::gpu);
+    auto outputs = array::make_arrays(
+        {Shape{1, Hq, T, 256}, kp.shape(), vp.shape()},
+        {bfloat16, bfloat16, bfloat16},
+        std::make_shared<Qwen4PagedQkNormRopeKvWriteCuda>(
+            stream, has_yarn, Hq, Hkv, eff_q_head_stride, eps, rope_dims,
+            rope_base, rope_scale, mscale, weight_offset),
+        std::move(inputs));
+    *out_q = reinterpret_cast<mlx_array*>(new array(std::move(outputs[0])));
+    *out_k_pool = reinterpret_cast<mlx_array*>(new array(std::move(outputs[1])));
+    *out_v_pool = reinterpret_cast<mlx_array*>(new array(std::move(outputs[2])));
+    return true;
+  } catch (const std::exception& e) {
+    std::fprintf(
+        stderr, "mlx_qwen4_paged_qk_norm_rope_kv_write_cuda: %s\n", e.what());
+    return false;
+  }
+}
+
+extern "C" mlx_array* mlx_qwen4_paged_qsa_prefill_cuda(
+    mlx_array* q_h,
+    mlx_array* iq_h,
+    mlx_array* iw_h,
+    mlx_array* k_pool_h,
+    mlx_array* v_pool_h,
+    mlx_array* index_pool_h,
+    mlx_array* block_table_h,
+    int32_t base_pos,
+    int32_t num_index_blocks,
+    float scale,
+    int32_t top_k_blocks) {
+  try {
+    using namespace mlx::core;
+    using namespace mlx::core::qwen4_ops;
+    if (!q_h || !k_pool_h || !v_pool_h || !block_table_h ||
+        default_device() != Device::gpu || base_pos < 0 ||
+        !std::isfinite(scale) || top_k_blocks < 1 || top_k_blocks > 512) {
+      return nullptr;
+    }
+    const auto& q = *reinterpret_cast<array*>(q_h);
+    const auto& kp = *reinterpret_cast<array*>(k_pool_h);
+    const auto& vp = *reinterpret_cast<array*>(v_pool_h);
+    const auto& bt = *reinterpret_cast<array*>(block_table_h);
+
+    if (q.dtype() != bfloat16 || kp.dtype() != bfloat16 ||
+        vp.dtype() != bfloat16 || bt.dtype() != int32) {
+      return nullptr;
+    }
+    if (q.ndim() != 4 || q.shape(0) != 1 || q.shape(2) < 1 ||
+        q.shape(3) != 256 || kp.ndim() != 4 || vp.ndim() != 4 ||
+        kp.shape() != vp.shape() || kp.shape(0) < 1 || kp.shape(1) < 1 ||
+        kp.shape(2) != 32 || kp.shape(3) != 256) {
+      return nullptr;
+    }
+    const int Hq = q.shape(1);
+    const int Q_len = q.shape(2);
+    const int Hkv = kp.shape(1);
+    if (Hq % Hkv != 0) return nullptr;
+    const int gqa = Hq / Hkv;
+    if (gqa < 1 || gqa > 16) return nullptr;
+
+    int max_pages = 0;
+    if (bt.ndim() == 1 && bt.shape(0) >= 1) {
+      max_pages = bt.shape(0);
+    } else if (bt.ndim() == 2 && bt.shape(0) == 1 && bt.shape(1) >= 1) {
+      max_pages = bt.shape(1);
+    } else {
+      return nullptr;
+    }
+
+    const int K_len = base_pos + Q_len;
+    const int eff_nb = (num_index_blocks < 0) ? (K_len >> 2) : num_index_blocks;
+    const bool sparse_mode =
+        (K_len > top_k_blocks * 4) && (eff_nb > top_k_blocks);
+
+    std::vector<array> inputs{q, kp, vp, bt};
+    bool has_iw = false;
+    bool iq_is_qhd = false;
+    if (sparse_mode) {
+      if (!iq_h || !index_pool_h) return nullptr;
+      const auto& iq = *reinterpret_cast<array*>(iq_h);
+      const auto& ip = *reinterpret_cast<array*>(index_pool_h);
+      if (!validate_iq_layout(iq, Q_len, iq_is_qhd) ||
+          ip.dtype() != bfloat16 || ip.ndim() != 3 ||
+          ip.shape(0) != kp.shape(0) || ip.shape(1) != 8 ||
+          ip.shape(2) != 128) {
+        return nullptr;
+      }
+      inputs.push_back(iq);
+      inputs.push_back(ip);
+      if (iw_h != nullptr) {
+        const auto& iw = *reinterpret_cast<array*>(iw_h);
+        if (!validate_iw_layout(iw, Q_len)) return nullptr;
+        inputs.push_back(iw);
+        has_iw = true;
+      }
+    }
+
+    auto result = array(
+        q.shape(),
+        bfloat16,
+        std::make_shared<Qwen4PagedQsaPrefillCuda>(
+            default_stream(Device::gpu),
+            base_pos,
+            eff_nb,
+            scale,
+            top_k_blocks,
+            sparse_mode,
+            has_iw,
+            iq_is_qhd),
+        std::move(inputs));
+    return reinterpret_cast<mlx_array*>(new array(std::move(result)));
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "mlx_qwen4_paged_qsa_prefill_cuda: %s\n", e.what());
+    return nullptr;
+  }
+}
+
+extern "C" mlx_array* mlx_qwen4_paged_qsa_attention_batch_cuda(
+    mlx_array* q_h,
+    mlx_array* iq_h,
+    mlx_array* iw_h,
+    mlx_array* k_pool_h,
+    mlx_array* v_pool_h,
+    mlx_array* index_pool_h,
+    mlx_array* block_table_h,
+    mlx_array* row_to_lane_h,
+    mlx_array* query_ends_h,
+    mlx_array* lane_num_blocks_h,
+    mlx_array* tree_mask_h,
+    int32_t tree_base_pos,
+    float scale,
+    int32_t top_k_blocks,
+    mlx_array* extra_index_keys_h,
+    mlx_array* extra_kv_slots_h,
+    mlx_array* row_extra_ids_h,
+    mlx_array* row_extra_cnt_h,
+    mlx_array* tail_mask_h) {
+  try {
+    using namespace mlx::core;
+    using namespace mlx::core::qwen4_ops;
+    if (!q_h || !k_pool_h || !v_pool_h || !block_table_h || !row_to_lane_h ||
+        !query_ends_h || !lane_num_blocks_h ||
+        default_device() != Device::gpu || !std::isfinite(scale) ||
+        top_k_blocks < 1 || top_k_blocks > 512) {
+      return nullptr;
+    }
+    const auto& q = *reinterpret_cast<array*>(q_h);
+    const auto& kp = *reinterpret_cast<array*>(k_pool_h);
+    const auto& vp = *reinterpret_cast<array*>(v_pool_h);
+    const auto& bt = *reinterpret_cast<array*>(block_table_h);
+    const auto& r2l = *reinterpret_cast<array*>(row_to_lane_h);
+    const auto& qends = *reinterpret_cast<array*>(query_ends_h);
+    const auto& lane_nb = *reinterpret_cast<array*>(lane_num_blocks_h);
+
+    if (q.dtype() != bfloat16 || kp.dtype() != bfloat16 ||
+        vp.dtype() != bfloat16 || bt.dtype() != int32 ||
+        r2l.dtype() != int32 || qends.dtype() != int32 ||
+        lane_nb.dtype() != int32) {
+      return nullptr;
+    }
+    if (q.ndim() != 4 || q.shape(0) != 1 || q.shape(2) < 1 ||
+        q.shape(2) > 16 || q.shape(3) != 256 || kp.ndim() != 4 ||
+        vp.ndim() != 4 || kp.shape() != vp.shape() || kp.shape(0) < 1 ||
+        kp.shape(1) < 1 || kp.shape(2) != 32 || kp.shape(3) != 256) {
+      return nullptr;
+    }
+    const int Hq = q.shape(1);
+    const int T_tot = q.shape(2);
+    const int Hkv = kp.shape(1);
+    if (Hq % Hkv != 0) return nullptr;
+    const int gqa = Hq / Hkv;
+    if (gqa < 1 || gqa > 16) return nullptr;
+
+    int num_lanes = 0;
+    int max_pages = 0;
+    if (bt.ndim() == 2 && bt.shape(0) >= 1 && bt.shape(0) <= 16 &&
+        bt.shape(1) >= 1) {
+      num_lanes = bt.shape(0);
+      max_pages = bt.shape(1);
+    } else if (bt.ndim() == 1 && bt.shape(0) >= 1) {
+      num_lanes = 1;
+      max_pages = bt.shape(0);
+    } else {
+      return nullptr;
+    }
+    if (r2l.ndim() != 1 || r2l.shape(0) != T_tot || qends.ndim() != 1 ||
+        qends.shape(0) != T_tot || lane_nb.ndim() != 1 ||
+        lane_nb.shape(0) != num_lanes) {
+      return nullptr;
+    }
+
+    const int mask_mode = (tree_mask_h != nullptr) ? 1 : 0;
+    if (mask_mode == 1 && tree_base_pos < 0) return nullptr;
+
+    const int extra_non_null =
+        (extra_index_keys_h != nullptr ? 1 : 0) +
+        (extra_kv_slots_h != nullptr ? 1 : 0) +
+        (row_extra_ids_h != nullptr ? 1 : 0) +
+        (row_extra_cnt_h != nullptr ? 1 : 0) +
+        (tail_mask_h != nullptr ? 1 : 0);
+    if (extra_non_null != 0 && extra_non_null != 5) {
+      return nullptr;
+    }
+    const bool has_tree_extra = (extra_non_null == 5);
+    if (has_tree_extra && mask_mode != 1) {
+      return nullptr;
+    }
+
+    const bool all_dense = !has_tree_extra && (max_pages * 8 <= top_k_blocks);
+    std::vector<array> inputs{q, kp, vp, bt, r2l, qends, lane_nb};
+    bool has_iw = false;
+    bool iq_is_qhd = true;
+    if (!all_dense) {
+      if (!iq_h || !index_pool_h) return nullptr;
+      const auto& iq = *reinterpret_cast<array*>(iq_h);
+      const auto& ip = *reinterpret_cast<array*>(index_pool_h);
+      if (!validate_iq_layout(iq, T_tot, iq_is_qhd) ||
+          ip.dtype() != bfloat16 || ip.ndim() != 3 ||
+          ip.shape(0) != kp.shape(0) || ip.shape(1) != 8 ||
+          ip.shape(2) != 128) {
+        return nullptr;
+      }
+      inputs.push_back(iq);
+      inputs.push_back(ip);
+      if (iw_h != nullptr) {
+        const auto& iw = *reinterpret_cast<array*>(iw_h);
+        if (!validate_iw_layout(iw, T_tot)) return nullptr;
+        inputs.push_back(iw);
+        has_iw = true;
+      }
+    }
+    if (mask_mode == 1) {
+      const auto& tm = *reinterpret_cast<array*>(tree_mask_h);
+      if ((tm.dtype() != uint32 && tm.dtype() != int32) || tm.ndim() != 1 ||
+          tm.shape(0) != T_tot) {
+        return nullptr;
+      }
+      inputs.push_back(tm);
+    }
+    if (has_tree_extra) {
+      const auto& eik = *reinterpret_cast<array*>(extra_index_keys_h);
+      const auto& eks = *reinterpret_cast<array*>(extra_kv_slots_h);
+      const auto& reid = *reinterpret_cast<array*>(row_extra_ids_h);
+      const auto& rcnt = *reinterpret_cast<array*>(row_extra_cnt_h);
+      const auto& tlm = *reinterpret_cast<array*>(tail_mask_h);
+      if (eik.dtype() != bfloat16 || eik.ndim() != 2 || eik.shape(0) < 1 ||
+          eik.shape(0) > 16 || eik.shape(1) != 128 || eks.dtype() != int32 ||
+          eks.ndim() != 2 || eks.shape(0) != eik.shape(0) ||
+          eks.shape(1) != 4 || reid.dtype() != int32 || reid.ndim() != 2 ||
+          reid.shape(0) != T_tot || reid.shape(1) != 4 ||
+          rcnt.dtype() != int32 || rcnt.ndim() != 1 ||
+          rcnt.shape(0) != T_tot ||
+          (tlm.dtype() != uint32 && tlm.dtype() != int32) || tlm.ndim() != 1 ||
+          tlm.shape(0) != T_tot) {
+        return nullptr;
+      }
+      inputs.push_back(eik);
+      inputs.push_back(eks);
+      inputs.push_back(reid);
+      inputs.push_back(rcnt);
+      inputs.push_back(tlm);
+    }
+
+    auto result = array(
+        q.shape(),
+        bfloat16,
+        std::make_shared<Qwen4PagedQsaAttentionBatchCuda>(
+            default_stream(Device::gpu),
+            num_lanes,
+            max_pages,
+            mask_mode,
+            tree_base_pos,
+            scale,
+            top_k_blocks,
+            all_dense,
+            has_iw,
+            iq_is_qhd,
+            has_tree_extra),
+        std::move(inputs));
+    return reinterpret_cast<mlx_array*>(new array(std::move(result)));
+  } catch (const std::exception& e) {
+    std::fprintf(
+        stderr, "mlx_qwen4_paged_qsa_attention_batch_cuda: %s\n", e.what());
+    return nullptr;
+  }
+}
+
+extern "C" bool mlx_qwen4_gather_pages_cuda(
+    mlx_array* keys_h,
+    mlx_array* values_h,
+    mlx_array* key_scales_h,
+    mlx_array* value_scales_h,
+    mlx_array* slots_h,
+    int32_t heads,
+    int32_t dim,
+    int32_t block_size,
+    mlx_array** out_keys,
+    mlx_array** out_values) {
+  if (out_keys) *out_keys = nullptr;
+  if (out_values) *out_values = nullptr;
+  try {
+    using namespace mlx::core;
+    using namespace mlx::core::qwen4_ops;
+    if (!keys_h || !values_h || !slots_h || !out_keys || !out_values ||
+        default_device() != Device::gpu || heads <= 0 || dim <= 0 ||
+        block_size <= 0) {
+      return false;
+    }
+    const auto& kp = *reinterpret_cast<array*>(keys_h);
+    const auto& vp = *reinterpret_cast<array*>(values_h);
+    const auto& slots = *reinterpret_cast<array*>(slots_h);
+    if (kp.ndim() != 4 || vp.ndim() != 4 || kp.shape() != vp.shape() ||
+        kp.dtype() != vp.dtype() || kp.shape(0) < 1 || kp.shape(1) != heads ||
+        kp.shape(2) != block_size || kp.shape(3) != dim ||
+        slots.ndim() != 1 || slots.dtype() != int32) {
+      return false;
+    }
+    const bool is_int8 = (kp.dtype() == int8);
+    if (!is_int8 && kp.dtype() != bfloat16) {
+      return false;
+    }
+    std::vector<array> inputs{kp, vp, slots};
+    if (is_int8) {
+      if (!key_scales_h || !value_scales_h) return false;
+      const auto& ks = *reinterpret_cast<array*>(key_scales_h);
+      const auto& vs = *reinterpret_cast<array*>(value_scales_h);
+      if (!is_int8_scales_valid(kp, ks, vs)) return false;
+      inputs.push_back(ks);
+      inputs.push_back(vs);
+    }
+
+    const int N = slots.shape(0);
+    auto stream = default_stream(Device::gpu);
+    auto outputs = array::make_arrays(
+        {Shape{1, heads, N, dim}, Shape{1, heads, N, dim}},
+        {bfloat16, bfloat16},
+        std::make_shared<Qwen4GatherPagesCuda>(
+            stream, heads, dim, block_size, is_int8),
+        std::move(inputs));
+    *out_keys = reinterpret_cast<mlx_array*>(new array(std::move(outputs[0])));
+    *out_values = reinterpret_cast<mlx_array*>(new array(std::move(outputs[1])));
+    return true;
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "mlx_qwen4_gather_pages_cuda: %s\n", e.what());
+    return false;
+  }
+}
+
+extern "C" bool mlx_qwen4_gather_window_cuda(
+    mlx_array* keys_h,
+    mlx_array* values_h,
+    mlx_array* key_scales_h,
+    mlx_array* value_scales_h,
+    mlx_array* table_h,
+    mlx_array* tokens_h,
+    mlx_array* fresh_k_h,
+    mlx_array* fresh_v_h,
+    int32_t base,
+    int32_t block_size,
+    mlx_array** out_keys,
+    mlx_array** out_values) {
+  if (out_keys) *out_keys = nullptr;
+  if (out_values) *out_values = nullptr;
+  try {
+    using namespace mlx::core;
+    using namespace mlx::core::qwen4_ops;
+    if (!keys_h || !values_h || !table_h || !tokens_h || !fresh_k_h ||
+        !fresh_v_h || !out_keys || !out_values ||
+        default_device() != Device::gpu || base < 0 || block_size <= 0) {
+      return false;
+    }
+    const auto& kp = *reinterpret_cast<array*>(keys_h);
+    const auto& vp = *reinterpret_cast<array*>(values_h);
+    const auto& table = *reinterpret_cast<array*>(table_h);
+    const auto& tokens = *reinterpret_cast<array*>(tokens_h);
+    const auto& fk = *reinterpret_cast<array*>(fresh_k_h);
+    const auto& fv = *reinterpret_cast<array*>(fresh_v_h);
+
+    if (kp.ndim() != 4 || vp.ndim() != 4 || kp.shape() != vp.shape() ||
+        kp.dtype() != vp.dtype() || kp.shape(0) < 1 || kp.shape(1) < 1 ||
+        kp.shape(2) != block_size || kp.shape(3) < 1 ||
+        table.ndim() != 1 || table.dtype() != int32 ||
+        tokens.ndim() != 1 || tokens.dtype() != int32 ||
+        fk.ndim() != 4 || fv.ndim() != 4 || fk.shape() != fv.shape() ||
+        fk.dtype() != bfloat16 || fv.dtype() != bfloat16 ||
+        fk.shape(0) != 1 || fk.shape(1) != kp.shape(1) ||
+        fk.shape(3) != kp.shape(3)) {
+      return false;
+    }
+    const bool is_int8 = (kp.dtype() == int8);
+    if (!is_int8 && kp.dtype() != bfloat16) {
+      return false;
+    }
+    std::vector<array> inputs{kp, vp, table, tokens, fk, fv};
+    if (is_int8) {
+      if (!key_scales_h || !value_scales_h) return false;
+      const auto& ks = *reinterpret_cast<array*>(key_scales_h);
+      const auto& vs = *reinterpret_cast<array*>(value_scales_h);
+      if (!is_int8_scales_valid(kp, ks, vs)) return false;
+      inputs.push_back(ks);
+      inputs.push_back(vs);
+    }
+
+    const int heads = kp.shape(1);
+    const int dim = kp.shape(3);
+    const int N = tokens.shape(0);
+    auto stream = default_stream(Device::gpu);
+    auto outputs = array::make_arrays(
+        {Shape{1, heads, N, dim}, Shape{1, heads, N, dim}},
+        {bfloat16, bfloat16},
+        std::make_shared<Qwen4GatherWindowCuda>(
+            stream, heads, dim, base, block_size, is_int8),
+        std::move(inputs));
+    *out_keys = reinterpret_cast<mlx_array*>(new array(std::move(outputs[0])));
+    *out_values = reinterpret_cast<mlx_array*>(new array(std::move(outputs[1])));
+    return true;
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "mlx_qwen4_gather_window_cuda: %s\n", e.what());
+    return false;
+  }
+}
+
+extern "C" bool mlx_qwen4_paged_kv_compact_rows_cuda(
+    mlx_array* k_pool_h,
+    mlx_array* v_pool_h,
+    mlx_array* src_slots_h,
+    mlx_array* dst_slots_h,
+    int32_t keep,
+    mlx_array** out_k_pool,
+    mlx_array** out_v_pool) {
+  if (out_k_pool) *out_k_pool = nullptr;
+  if (out_v_pool) *out_v_pool = nullptr;
+  try {
+    using namespace mlx::core;
+    using namespace mlx::core::qwen4_ops;
+    if (!k_pool_h || !v_pool_h || !src_slots_h || !dst_slots_h ||
+        !out_k_pool || !out_v_pool || default_device() != Device::gpu ||
+        keep < 0 || keep > 16) {
+      return false;
+    }
+    const auto& kp = *reinterpret_cast<array*>(k_pool_h);
+    const auto& vp = *reinterpret_cast<array*>(v_pool_h);
+    const auto& src = *reinterpret_cast<array*>(src_slots_h);
+    const auto& dst = *reinterpret_cast<array*>(dst_slots_h);
+
+    if (kp.dtype() != bfloat16 || vp.dtype() != bfloat16 ||
+        kp.ndim() != 4 || vp.ndim() != 4 || kp.shape() != vp.shape() ||
+        !kp.flags().row_contiguous || !vp.flags().row_contiguous ||
+        kp.shape(0) < 1 || kp.shape(1) < 1 || kp.shape(2) < 1 ||
+        kp.shape(3) < 1 || src.ndim() != 1 || dst.ndim() != 1 ||
+        src.dtype() != int32 || dst.dtype() != int32 ||
+        src.shape(0) < keep || dst.shape(0) < keep) {
+      return false;
+    }
+
+    auto stream = default_stream(Device::gpu);
+    auto outputs = array::make_arrays(
+        {kp.shape(), vp.shape()},
+        {bfloat16, bfloat16},
+        std::make_shared<Qwen4PagedKvCompactRowsCuda>(stream, keep),
+        {kp, vp, src, dst});
+    *out_k_pool = reinterpret_cast<mlx_array*>(new array(std::move(outputs[0])));
+    *out_v_pool = reinterpret_cast<mlx_array*>(new array(std::move(outputs[1])));
+    return true;
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "mlx_qwen4_paged_kv_compact_rows_cuda: %s\n", e.what());
+    return false;
+  }
+}
+
+#else
+
+extern "C" bool mlx_qwen4_paged_qk_norm_rope_kv_write_cuda(
+    mlx_array* q_in_h,
+    mlx_array* k_in_h,
+    mlx_array* v_in_h,
+    mlx_array* q_norm_w_h,
+    mlx_array* k_norm_w_h,
+    mlx_array* k_pool_h,
+    mlx_array* v_pool_h,
+    mlx_array* slot_mapping_h,
+    mlx_array* positions_h,
+    mlx_array* inv_freq_h,
+    float eps,
+    int32_t rope_dims,
+    float rope_base,
+    float rope_scale,
+    float mscale,
+    int32_t q_head_stride,
+    float weight_offset,
+    mlx_array** out_q,
+    mlx_array** out_k_pool,
+    mlx_array** out_v_pool) {
+  if (out_q) *out_q = nullptr;
+  if (out_k_pool) *out_k_pool = nullptr;
+  if (out_v_pool) *out_v_pool = nullptr;
+  (void)q_in_h; (void)k_in_h; (void)v_in_h; (void)q_norm_w_h; (void)k_norm_w_h;
+  (void)k_pool_h; (void)v_pool_h; (void)slot_mapping_h; (void)positions_h;
+  (void)inv_freq_h; (void)eps; (void)rope_dims; (void)rope_base;
+  (void)rope_scale; (void)mscale; (void)q_head_stride; (void)weight_offset;
+  return false;
+}
+
+extern "C" mlx_array* mlx_qwen4_paged_qsa_prefill_cuda(
+    mlx_array* q_h,
+    mlx_array* iq_h,
+    mlx_array* iw_h,
+    mlx_array* k_pool_h,
+    mlx_array* v_pool_h,
+    mlx_array* index_pool_h,
+    mlx_array* block_table_h,
+    int32_t base_pos,
+    int32_t num_index_blocks,
+    float scale,
+    int32_t top_k_blocks) {
+  (void)q_h; (void)iq_h; (void)iw_h; (void)k_pool_h; (void)v_pool_h;
+  (void)index_pool_h; (void)block_table_h; (void)base_pos;
+  (void)num_index_blocks; (void)scale; (void)top_k_blocks;
+  return nullptr;
+}
+
+extern "C" mlx_array* mlx_qwen4_paged_qsa_attention_batch_cuda(
+    mlx_array* q_h,
+    mlx_array* iq_h,
+    mlx_array* iw_h,
+    mlx_array* k_pool_h,
+    mlx_array* v_pool_h,
+    mlx_array* index_pool_h,
+    mlx_array* block_table_h,
+    mlx_array* row_to_lane_h,
+    mlx_array* query_ends_h,
+    mlx_array* lane_num_blocks_h,
+    mlx_array* tree_mask_h,
+    int32_t tree_base_pos,
+    float scale,
+    int32_t top_k_blocks,
+    mlx_array* extra_index_keys_h,
+    mlx_array* extra_kv_slots_h,
+    mlx_array* row_extra_ids_h,
+    mlx_array* row_extra_cnt_h,
+    mlx_array* tail_mask_h) {
+  (void)q_h; (void)iq_h; (void)iw_h; (void)k_pool_h; (void)v_pool_h;
+  (void)index_pool_h; (void)block_table_h; (void)row_to_lane_h;
+  (void)query_ends_h; (void)lane_num_blocks_h; (void)tree_mask_h;
+  (void)tree_base_pos; (void)scale; (void)top_k_blocks;
+  (void)extra_index_keys_h; (void)extra_kv_slots_h; (void)row_extra_ids_h;
+  (void)row_extra_cnt_h; (void)tail_mask_h;
+  return nullptr;
+}
+
+extern "C" bool mlx_qwen4_gather_pages_cuda(
+    mlx_array* keys_h,
+    mlx_array* values_h,
+    mlx_array* key_scales_h,
+    mlx_array* value_scales_h,
+    mlx_array* slots_h,
+    int32_t heads,
+    int32_t dim,
+    int32_t block_size,
+    mlx_array** out_keys,
+    mlx_array** out_values) {
+  if (out_keys) *out_keys = nullptr;
+  if (out_values) *out_values = nullptr;
+  (void)keys_h; (void)values_h; (void)key_scales_h; (void)value_scales_h;
+  (void)slots_h; (void)heads; (void)dim; (void)block_size;
+  return false;
+}
+
+extern "C" bool mlx_qwen4_gather_window_cuda(
+    mlx_array* keys_h,
+    mlx_array* values_h,
+    mlx_array* key_scales_h,
+    mlx_array* value_scales_h,
+    mlx_array* table_h,
+    mlx_array* tokens_h,
+    mlx_array* fresh_k_h,
+    mlx_array* fresh_v_h,
+    int32_t base,
+    int32_t block_size,
+    mlx_array** out_keys,
+    mlx_array** out_values) {
+  if (out_keys) *out_keys = nullptr;
+  if (out_values) *out_values = nullptr;
+  (void)keys_h; (void)values_h; (void)key_scales_h; (void)value_scales_h;
+  (void)table_h; (void)tokens_h; (void)fresh_k_h; (void)fresh_v_h;
+  (void)base; (void)block_size;
+  return false;
+}
+
+extern "C" bool mlx_qwen4_paged_kv_compact_rows_cuda(
+    mlx_array* k_pool_h,
+    mlx_array* v_pool_h,
+    mlx_array* src_slots_h,
+    mlx_array* dst_slots_h,
+    int32_t keep,
+    mlx_array** out_k_pool,
+    mlx_array** out_v_pool) {
+  if (out_k_pool) *out_k_pool = nullptr;
+  if (out_v_pool) *out_v_pool = nullptr;
+  (void)k_pool_h; (void)v_pool_h; (void)src_slots_h; (void)dst_slots_h;
+  (void)keep;
+  return false;
+}
+
+#endif

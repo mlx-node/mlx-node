@@ -382,10 +382,10 @@ class Inkling2LoopCtrlNormCuda final : public UnaryPrimitive {
     const bool down_bf16 = (down_w.dtype() == bfloat16);
     const bool gf_bf16 = (gf_w.dtype() == bfloat16);
 
-    // Prefill (T > 16, BF16 weights, SM >= 8.0): 2-stage fused TC MMA pipeline:
+    // Prefill (T > 32, BF16 weights, SM >= 8.0): 2-stage fused TC MMA pipeline:
     //   Stage 1: ink2_loop_pair_norm_down_mma_cuda (eliminates [G, T, 2*D] pair DRAM!)
     //   Stage 2: ink2_loop_up_blend_rms_norm_cuda (TILE_T=8, 256 thr, 2 CTAs/SM, direct __ldg)
-    const bool use_prefill_fused = T > 16 && down_bf16 && gf_bf16 && D >= 16 &&
+    const bool use_prefill_fused = T > 32 && down_bf16 && gf_bf16 && D >= 16 &&
         D <= 2304 && (D & 15) == 0 && ((T + 7) / 8) <= 65535 &&
         encoder.device().compute_capability_major() >= 8;
     if (use_prefill_fused) {
@@ -455,8 +455,25 @@ class Inkling2LoopCtrlNormCuda final : public UnaryPrimitive {
       return;
     }
 
-    array h_part = alloc_temp({2, g_count_, T, kLoopRank}, float32, encoder);
-    array blended = alloc_temp({g_count_, T, D}, float32, encoder);
+    // Coalesce `h_part` + `blended` into one 256B-aligned VRAM slab (saves 48
+    // cu::malloc_async calls/cycle across the 48 looped core-visit calls while
+    // keeping Steps 1->2->3 serialized in CUDA Graphs with 0-ULP parity).
+    const size_t h_part_bytes =
+        2u * static_cast<size_t>(g_count_) * static_cast<size_t>(T) *
+        static_cast<size_t>(kLoopRank) * sizeof(float);
+    const size_t off_blended = (h_part_bytes + 255u) & ~size_t{255u};
+    const size_t blended_bytes =
+        static_cast<size_t>(g_count_) * static_cast<size_t>(T) *
+        static_cast<size_t>(D) * sizeof(float);
+    const size_t slab_bytes = off_blended + blended_bytes;
+    if (slab_bytes > static_cast<size_t>(std::numeric_limits<int>::max())) {
+      throw std::overflow_error("Inkling2LoopCtrlNormCuda: scratch slab exceeds int32");
+    }
+    array scratch = alloc_temp({static_cast<int>(slab_bytes)}, uint8, encoder);
+    const CUdeviceptr scratch_base =
+        reinterpret_cast<CUdeviceptr>(gpu_ptr<void>(scratch));
+    const CUdeviceptr h_part_ptr = scratch_base;
+    const CUdeviceptr blended_ptr = scratch_base + off_blended;
     out.set_data(cu::malloc_async(out.nbytes(), encoder));
 
     // Step 1: Fused inv_rms + down projection -> h_part [2, G, T, 64] FP32
@@ -464,7 +481,7 @@ class Inkling2LoopCtrlNormCuda final : public UnaryPrimitive {
       encoder.set_input_array(dest);
       encoder.set_input_array(msg);
       encoder.set_input_array(down_w);
-      encoder.set_output_array(h_part);
+      encoder.set_output_array(scratch);
       static constexpr const char* kDownEntries[2][2][3] = {
           {
               {"ink2_loop_down_fused_cuda<false, false, 1, 3>",
@@ -497,7 +514,7 @@ class Inkling2LoopCtrlNormCuda final : public UnaryPrimitive {
       args.append(dest);
       args.append(msg);
       args.append(down_w);
-      args.append(h_part);
+      args.append<CUdeviceptr>(h_part_ptr);
       args.append<int32_t>(T);
       args.append<int32_t>(D);
       args.append<int32_t>(g_count_);
@@ -514,19 +531,19 @@ class Inkling2LoopCtrlNormCuda final : public UnaryPrimitive {
 
     // Step 2: up projection (2-term BF16 TC MMA on sm_80+) + tanh gate + no-FMA blend -> blended [G, T, D] FP32
     {
-      encoder.set_input_array(h_part);
+      encoder.set_input_array(scratch);
       encoder.set_input_array(gf_w);
       encoder.set_input_array(dest);
       encoder.set_input_array(msg);
-      encoder.set_output_array(blended);
+      encoder.set_output_array(scratch);
       const bool use_mma =
           gf_bf16 && encoder.device().compute_capability_major() >= 8;
       cu::KernelArgs args;
-      args.append(h_part);
+      args.append<CUdeviceptr>(h_part_ptr);
       args.append(gf_w);
       args.append(dest);
       args.append(msg);
-      args.append(blended);
+      args.append<CUdeviceptr>(blended_ptr);
       args.append<int32_t>(T);
       args.append<int32_t>(D);
       args.append<int32_t>(g_count_);
@@ -557,13 +574,13 @@ class Inkling2LoopCtrlNormCuda final : public UnaryPrimitive {
 
     // Step 3: sublayer RMSNorm -> out BF16
     {
-      encoder.set_input_array(blended);
+      encoder.set_input_array(scratch);
       encoder.set_input_array(norm_w);
       encoder.set_output_array(out);
       auto fn = cu::jit_kernel(
           encoder.device(), inkling2_ops_source, "ink2_rms_norm_f32_to_bf16_cuda");
       cu::KernelArgs args;
-      args.append(blended);
+      args.append<CUdeviceptr>(blended_ptr);
       args.append(norm_w);
       args.append(out);
       args.append<int32_t>(T);
@@ -1072,7 +1089,7 @@ class Inkling2LmHeadSoftcapCuda final : public UnaryPrimitive {
     const int K = x.shape(-1);
     const int M = (K > 0) ? static_cast<int>(x.size() / static_cast<size_t>(K)) : 0;
     const int V = unpadded_vocab_;
-    if (M < 1 || M > 16 || V < 1 || V > w.shape(0) ||
+    if (M < 1 || M > 32 || V < 1 || V > w.shape(0) ||
         (is_q8_ && (K < 32 || (K & 31) != 0)) ||
         (!is_q8_ && (K < 8 || (K & 7) != 0))) {
       throw std::invalid_argument("Inkling2LmHeadSoftcapCuda: unsupported shape");
@@ -1080,8 +1097,8 @@ class Inkling2LmHeadSoftcapCuda final : public UnaryPrimitive {
 
     out.set_data(cu::malloc_async(out.nbytes(), encoder));
 
-    // Always use the 2-stage cp.async.cg + BF16 Tensor Core MMA kernel across M in 1..=16
-    // so M=1 AR and M=2..=16 speculative verification share identical 0-ULP FP32 reduction order.
+    // Always use the 2-stage cp.async.cg + BF16 Tensor Core MMA kernel across M in 1..=32
+    // so M=1 AR and M=2..=32 speculative verification share identical 0-ULP FP32 reduction order.
     static const bool force_u4 = [] {
       const char* v = std::getenv("MLX_INKLING2_LM_HEAD_U4");
       return v && v[0] == '1';
@@ -1147,25 +1164,37 @@ class Inkling2LmHeadSoftcapCuda final : public UnaryPrimitive {
         };
         entry = kQ8U4[sym_idx][sb_dtype][M == 1 ? 0 : 1][out_mode_];
       } else {
-        static constexpr const char* kQ8Mma[2][3][2][3] = {
+        static constexpr const char* kQ8Mma[2][3][4][3] = {
             {
                 {{"ink2_lm_head_q8_mma<0, 1, false, 0>", "ink2_lm_head_q8_mma<0, 1, false, 1>", "ink2_lm_head_q8_mma<0, 1, false, 2>"},
-                 {"ink2_lm_head_q8_mma<0, 2, false, 0>", "ink2_lm_head_q8_mma<0, 2, false, 1>", "ink2_lm_head_q8_mma<0, 2, false, 2>"}},
+                 {"ink2_lm_head_q8_mma<0, 2, false, 0>", "ink2_lm_head_q8_mma<0, 2, false, 1>", "ink2_lm_head_q8_mma<0, 2, false, 2>"},
+                 {"ink2_lm_head_q8_mma<0, 3, false, 0>", "ink2_lm_head_q8_mma<0, 3, false, 1>", "ink2_lm_head_q8_mma<0, 3, false, 2>"},
+                 {"ink2_lm_head_q8_mma<0, 4, false, 0>", "ink2_lm_head_q8_mma<0, 4, false, 1>", "ink2_lm_head_q8_mma<0, 4, false, 2>"}},
                 {{"ink2_lm_head_q8_mma<1, 1, false, 0>", "ink2_lm_head_q8_mma<1, 1, false, 1>", "ink2_lm_head_q8_mma<1, 1, false, 2>"},
-                 {"ink2_lm_head_q8_mma<1, 2, false, 0>", "ink2_lm_head_q8_mma<1, 2, false, 1>", "ink2_lm_head_q8_mma<1, 2, false, 2>"}},
+                 {"ink2_lm_head_q8_mma<1, 2, false, 0>", "ink2_lm_head_q8_mma<1, 2, false, 1>", "ink2_lm_head_q8_mma<1, 2, false, 2>"},
+                 {"ink2_lm_head_q8_mma<1, 3, false, 0>", "ink2_lm_head_q8_mma<1, 3, false, 1>", "ink2_lm_head_q8_mma<1, 3, false, 2>"},
+                 {"ink2_lm_head_q8_mma<1, 4, false, 0>", "ink2_lm_head_q8_mma<1, 4, false, 1>", "ink2_lm_head_q8_mma<1, 4, false, 2>"}},
                 {{"ink2_lm_head_q8_mma<2, 1, false, 0>", "ink2_lm_head_q8_mma<2, 1, false, 1>", "ink2_lm_head_q8_mma<2, 1, false, 2>"},
-                 {"ink2_lm_head_q8_mma<2, 2, false, 0>", "ink2_lm_head_q8_mma<2, 2, false, 1>", "ink2_lm_head_q8_mma<2, 2, false, 2>"}},
+                 {"ink2_lm_head_q8_mma<2, 2, false, 0>", "ink2_lm_head_q8_mma<2, 2, false, 1>", "ink2_lm_head_q8_mma<2, 2, false, 2>"},
+                 {"ink2_lm_head_q8_mma<2, 3, false, 0>", "ink2_lm_head_q8_mma<2, 3, false, 1>", "ink2_lm_head_q8_mma<2, 3, false, 2>"},
+                 {"ink2_lm_head_q8_mma<2, 4, false, 0>", "ink2_lm_head_q8_mma<2, 4, false, 1>", "ink2_lm_head_q8_mma<2, 4, false, 2>"}},
             },
             {
                 {{"ink2_lm_head_q8_mma<0, 1, true, 0>", "ink2_lm_head_q8_mma<0, 1, true, 1>", "ink2_lm_head_q8_mma<0, 1, true, 2>"},
-                 {"ink2_lm_head_q8_mma<0, 2, true, 0>", "ink2_lm_head_q8_mma<0, 2, true, 1>", "ink2_lm_head_q8_mma<0, 2, true, 2>"}},
+                 {"ink2_lm_head_q8_mma<0, 2, true, 0>", "ink2_lm_head_q8_mma<0, 2, true, 1>", "ink2_lm_head_q8_mma<0, 2, true, 2>"},
+                 {"ink2_lm_head_q8_mma<0, 3, true, 0>", "ink2_lm_head_q8_mma<0, 3, true, 1>", "ink2_lm_head_q8_mma<0, 3, true, 2>"},
+                 {"ink2_lm_head_q8_mma<0, 4, true, 0>", "ink2_lm_head_q8_mma<0, 4, true, 1>", "ink2_lm_head_q8_mma<0, 4, true, 2>"}},
                 {{"ink2_lm_head_q8_mma<1, 1, true, 0>", "ink2_lm_head_q8_mma<1, 1, true, 1>", "ink2_lm_head_q8_mma<1, 1, true, 2>"},
-                 {"ink2_lm_head_q8_mma<1, 2, true, 0>", "ink2_lm_head_q8_mma<1, 2, true, 1>", "ink2_lm_head_q8_mma<1, 2, true, 2>"}},
+                 {"ink2_lm_head_q8_mma<1, 2, true, 0>", "ink2_lm_head_q8_mma<1, 2, true, 1>", "ink2_lm_head_q8_mma<1, 2, true, 2>"},
+                 {"ink2_lm_head_q8_mma<1, 3, true, 0>", "ink2_lm_head_q8_mma<1, 3, true, 1>", "ink2_lm_head_q8_mma<1, 3, true, 2>"},
+                 {"ink2_lm_head_q8_mma<1, 4, true, 0>", "ink2_lm_head_q8_mma<1, 4, true, 1>", "ink2_lm_head_q8_mma<1, 4, true, 2>"}},
                 {{"ink2_lm_head_q8_mma<2, 1, true, 0>", "ink2_lm_head_q8_mma<2, 1, true, 1>", "ink2_lm_head_q8_mma<2, 1, true, 2>"},
-                 {"ink2_lm_head_q8_mma<2, 2, true, 0>", "ink2_lm_head_q8_mma<2, 2, true, 1>", "ink2_lm_head_q8_mma<2, 2, true, 2>"}},
+                 {"ink2_lm_head_q8_mma<2, 2, true, 0>", "ink2_lm_head_q8_mma<2, 2, true, 1>", "ink2_lm_head_q8_mma<2, 2, true, 2>"},
+                 {"ink2_lm_head_q8_mma<2, 3, true, 0>", "ink2_lm_head_q8_mma<2, 3, true, 1>", "ink2_lm_head_q8_mma<2, 3, true, 2>"},
+                 {"ink2_lm_head_q8_mma<2, 4, true, 0>", "ink2_lm_head_q8_mma<2, 4, true, 1>", "ink2_lm_head_q8_mma<2, 4, true, 2>"}},
             },
         };
-        entry = kQ8Mma[sym_idx][sb_dtype][M <= 8 ? 0 : 1][out_mode_];
+        entry = kQ8Mma[sym_idx][sb_dtype][(M - 1) >> 3][out_mode_];
       }
 
       auto fn = cu::jit_kernel(encoder.device(), inkling2_lm_head_source, entry);
@@ -1201,11 +1230,13 @@ class Inkling2LmHeadSoftcapCuda final : public UnaryPrimitive {
         };
         entry = kBf16U4[M == 1 ? 0 : 1][out_mode_];
       } else {
-        static constexpr const char* kBf16Mma[2][3] = {
+        static constexpr const char* kBf16Mma[4][3] = {
             {"ink2_lm_head_bf16_mma<1, 0>", "ink2_lm_head_bf16_mma<1, 1>", "ink2_lm_head_bf16_mma<1, 2>"},
             {"ink2_lm_head_bf16_mma<2, 0>", "ink2_lm_head_bf16_mma<2, 1>", "ink2_lm_head_bf16_mma<2, 2>"},
+            {"ink2_lm_head_bf16_mma<3, 0>", "ink2_lm_head_bf16_mma<3, 1>", "ink2_lm_head_bf16_mma<3, 2>"},
+            {"ink2_lm_head_bf16_mma<4, 0>", "ink2_lm_head_bf16_mma<4, 1>", "ink2_lm_head_bf16_mma<4, 2>"},
         };
-        entry = kBf16Mma[M <= 8 ? 0 : 1][out_mode_];
+        entry = kBf16Mma[(M - 1) >> 3][out_mode_];
       }
 
       auto fn = cu::jit_kernel(encoder.device(), inkling2_lm_head_source, entry);
@@ -1343,6 +1374,7 @@ struct CublasLtPlanEntry {
   std::mutex subgraph_mu;
   std::string subgraph_key;
   bool is_updatable{true};
+  bool has_memset{false};
   std::atomic<bool> has_subgraph_key{false};
 
   CublasLtPlanEntry() = default;
@@ -1546,6 +1578,249 @@ cublasLtMatrixLayout_t create_bf16_col_layout(
   return desc;
 }
 
+void check_cuda_graph_err(cudaError_t err, const char* what) {
+  if (err != cudaSuccess) {
+    throw std::runtime_error(
+        std::string(what) + " failed: " + cudaGetErrorString(err));
+  }
+}
+
+void check_cu_graph_err(CUresult rc, const char* what) {
+  if (rc != CUDA_SUCCESS) {
+    const char* msg = nullptr;
+    cuGetErrorString(rc, &msg);
+    throw std::runtime_error(
+        std::string(what) + " failed: " +
+        (msg ? msg : std::to_string(static_cast<int>(rc))));
+  }
+}
+
+// Replace any `cudaGraphNodeTypeMemset` nodes inside a captured cuBLASLt child
+// graph with an equivalent compute kernel node (`ink2_cublaslt_memset_cuda`).
+// On Windows WDDM + Blackwell (CC 12.1 / Driver 617.69 / CUDA 13.4), large
+// async CUDA Graphs (>= ~90 ops) containing a nested child graph with a
+// `cudaGraphNodeTypeMemset` node (emitted by cuBLASLt Split-K algorithms to
+// zero semaphore workspaces) deadlock the GPU scheduler permanently with
+// `cudaStreamQuery == cudaErrorNotReady` and `cudaPeekAtLastError == cudaSuccess`.
+// Replacing those child-graph memset nodes with compute kernels avoids the
+// Copy-Engine/Compute-Engine child-graph deadlock while preserving exact
+// cuBLASLt workspace algorithms and `cudaGraphExecUpdate` topology caching.
+bool replace_child_graph_memsets_with_kernels(
+    cudaGraph_t graph,
+    cu::Device& device) {
+  size_t num_nodes = 0;
+  check_cuda_graph_err(
+      cudaGraphGetNodes(graph, nullptr, &num_nodes), "cudaGraphGetNodes(count)");
+  if (num_nodes == 0) {
+    return false;
+  }
+  std::vector<cudaGraphNode_t> nodes(num_nodes);
+  check_cuda_graph_err(
+      cudaGraphGetNodes(graph, nodes.data(), &num_nodes), "cudaGraphGetNodes");
+
+  bool replaced_any = false;
+  CUfunction memset_fn = nullptr;
+  for (size_t i = 0; i < num_nodes; ++i) {
+    cudaGraphNode_t node = nodes[i];
+    cudaGraphNodeType ty{};
+    check_cuda_graph_err(
+        cudaGraphNodeGetType(node, &ty), "cudaGraphNodeGetType");
+    if (ty == cudaGraphNodeTypeGraph) {
+      cudaGraph_t nested = nullptr;
+      check_cuda_graph_err(
+          cudaGraphChildGraphNodeGetGraph(node, &nested),
+          "cudaGraphChildGraphNodeGetGraph");
+      if (nested && replace_child_graph_memsets_with_kernels(nested, device)) {
+        replaced_any = true;
+      }
+      continue;
+    }
+    if (ty != cudaGraphNodeTypeMemset) {
+      continue;
+    }
+
+    cudaMemsetParams mp{};
+    check_cuda_graph_err(
+        cudaGraphMemsetNodeGetParams(node, &mp), "cudaGraphMemsetNodeGetParams");
+    if (mp.elementSize != 1 && mp.elementSize != 2 && mp.elementSize != 4) {
+      throw std::runtime_error(
+          "replace_child_graph_memsets_with_kernels: unsupported elementSize=" +
+          std::to_string(mp.elementSize));
+    }
+
+    size_t num_in = 0;
+    size_t num_out = 0;
+#if CUDART_VERSION >= 13000
+    check_cuda_graph_err(
+        cudaGraphNodeGetDependencies(node, nullptr, nullptr, &num_in),
+        "cudaGraphNodeGetDependencies(count)");
+    check_cuda_graph_err(
+        cudaGraphNodeGetDependentNodes(node, nullptr, nullptr, &num_out),
+        "cudaGraphNodeGetDependentNodes(count)");
+#else
+    check_cuda_graph_err(
+        cudaGraphNodeGetDependencies(node, nullptr, &num_in),
+        "cudaGraphNodeGetDependencies(count)");
+    check_cuda_graph_err(
+        cudaGraphNodeGetDependentNodes(node, nullptr, &num_out),
+        "cudaGraphNodeGetDependentNodes(count)");
+#endif
+
+    std::vector<cudaGraphNode_t> in_deps(num_in);
+    std::vector<cudaGraphNode_t> out_deps(num_out);
+#if CUDART_VERSION >= 13000
+    std::vector<cudaGraphEdgeData> in_edges(num_in);
+    std::vector<cudaGraphEdgeData> out_edges(num_out);
+    if (num_in > 0) {
+      check_cuda_graph_err(
+          cudaGraphNodeGetDependencies(
+              node, in_deps.data(), in_edges.data(), &num_in),
+          "cudaGraphNodeGetDependencies");
+    }
+    if (num_out > 0) {
+      check_cuda_graph_err(
+          cudaGraphNodeGetDependentNodes(
+              node, out_deps.data(), out_edges.data(), &num_out),
+          "cudaGraphNodeGetDependentNodes");
+    }
+#else
+    if (num_in > 0) {
+      check_cuda_graph_err(
+          cudaGraphNodeGetDependencies(node, in_deps.data(), &num_in),
+          "cudaGraphNodeGetDependencies");
+    }
+    if (num_out > 0) {
+      check_cuda_graph_err(
+          cudaGraphNodeGetDependentNodes(node, out_deps.data(), &num_out),
+          "cudaGraphNodeGetDependentNodes");
+    }
+#endif
+
+    const size_t height = mp.height;
+    const size_t width = mp.width;
+    if (height > 0 &&
+        width > std::numeric_limits<size_t>::max() / height) {
+      throw std::overflow_error(
+          "replace_child_graph_memsets_with_kernels: memset element count overflow");
+    }
+    const size_t total_elems = width * height;
+
+    cudaGraphNode_t replacement = nullptr;
+    if (total_elems == 0) {
+      check_cuda_graph_err(
+          cudaGraphAddEmptyNode(&replacement, graph, nullptr, 0),
+          "cudaGraphAddEmptyNode");
+    } else {
+      if (!memset_fn) {
+        static constexpr const char kMemsetKernelSrc[] = R"cuda(
+extern "C" __global__ void ink2_cublaslt_memset_cuda(
+    unsigned char* __restrict__ dst,
+    unsigned int value,
+    int elem_size,
+    unsigned long long width,
+    unsigned long long height,
+    unsigned long long pitch) {
+  const unsigned long long total = width * height;
+  const unsigned long long stride =
+      static_cast<unsigned long long>(gridDim.x) *
+      static_cast<unsigned long long>(blockDim.x);
+  for (unsigned long long idx =
+           static_cast<unsigned long long>(blockIdx.x) *
+               static_cast<unsigned long long>(blockDim.x) +
+           static_cast<unsigned long long>(threadIdx.x);
+       idx < total;
+       idx += stride) {
+    const unsigned long long row = (height > 1ULL) ? (idx / width) : 0ULL;
+    const unsigned long long col = (height > 1ULL) ? (idx - row * width) : idx;
+    unsigned char* row_ptr = dst + row * pitch;
+    if (elem_size == 4) {
+      reinterpret_cast<unsigned int*>(row_ptr)[col] = value;
+    } else if (elem_size == 2) {
+      reinterpret_cast<unsigned short*>(row_ptr)[col] =
+          static_cast<unsigned short>(value);
+    } else {
+      row_ptr[col] = static_cast<unsigned char>(value);
+    }
+  }
+}
+)cuda";
+        memset_fn = cu::jit_kernel(
+            device, kMemsetKernelSrc, "ink2_cublaslt_memset_cuda");
+      }
+
+      CUdeviceptr dst_ptr = reinterpret_cast<CUdeviceptr>(mp.dst);
+      unsigned int fill_val = mp.value;
+      int elem_size = static_cast<int>(mp.elementSize);
+      unsigned long long eff_width = static_cast<unsigned long long>(width);
+      unsigned long long eff_height = static_cast<unsigned long long>(height);
+      unsigned long long eff_pitch = static_cast<unsigned long long>(mp.pitch);
+      // Coalesce 4-byte-aligned 1D byte memsets (e.g. cuBLASLt's 820B/576B
+      // Split-K semaphore zeroing) into 32-bit stores.
+      if (elem_size == 1 && eff_height == 1ULL &&
+          (dst_ptr & 3ULL) == 0ULL && (eff_width & 3ULL) == 0ULL) {
+        fill_val = (fill_val & 0xFFu) * 0x01010101u;
+        elem_size = 4;
+        eff_width >>= 2;
+      }
+      const unsigned long long eff_total = eff_width * eff_height;
+      const unsigned int grid_x = static_cast<unsigned int>(
+          std::min<unsigned long long>((eff_total + 255ULL) / 256ULL, 65535ULL));
+
+      void* kargs[6] = {
+          &dst_ptr, &fill_val, &elem_size, &eff_width, &eff_height, &eff_pitch};
+      CUDA_KERNEL_NODE_PARAMS kp{};
+      kp.func = memset_fn;
+      kp.gridDimX = grid_x;
+      kp.gridDimY = 1;
+      kp.gridDimZ = 1;
+      kp.blockDimX = 256;
+      kp.blockDimY = 1;
+      kp.blockDimZ = 1;
+      kp.kernelParams = kargs;
+
+      CUgraphNode cu_node = nullptr;
+      check_cu_graph_err(
+          cuGraphAddKernelNode(
+              &cu_node, static_cast<CUgraph>(graph), nullptr, 0, &kp),
+          "cuGraphAddKernelNode(ink2_cublaslt_memset_cuda)");
+      replacement = reinterpret_cast<cudaGraphNode_t>(cu_node);
+    }
+
+    if (num_in > 0) {
+      std::vector<cudaGraphNode_t> to_vec(num_in, replacement);
+#if CUDART_VERSION >= 13000
+      check_cuda_graph_err(
+          cudaGraphAddDependencies(
+              graph, in_deps.data(), to_vec.data(), in_edges.data(), num_in),
+          "cudaGraphAddDependencies(in)");
+#else
+      check_cuda_graph_err(
+          cudaGraphAddDependencies(
+              graph, in_deps.data(), to_vec.data(), num_in),
+          "cudaGraphAddDependencies(in)");
+#endif
+    }
+    if (num_out > 0) {
+      std::vector<cudaGraphNode_t> from_vec(num_out, replacement);
+#if CUDART_VERSION >= 13000
+      check_cuda_graph_err(
+          cudaGraphAddDependencies(
+              graph, from_vec.data(), out_deps.data(), out_edges.data(), num_out),
+          "cudaGraphAddDependencies(out)");
+#else
+      check_cuda_graph_err(
+          cudaGraphAddDependencies(
+              graph, from_vec.data(), out_deps.data(), num_out),
+          "cudaGraphAddDependencies(out)");
+#endif
+    }
+
+    check_cuda_graph_err(cudaGraphDestroyNode(node), "cudaGraphDestroyNode");
+    replaced_any = true;
+  }
+  return replaced_any;
+}
+
 class Inkling2SmallBf16ProjCuda final : public UnaryPrimitive {
  public:
   explicit Inkling2SmallBf16ProjCuda(Stream stream) : UnaryPrimitive(stream) {}
@@ -1569,10 +1844,7 @@ class Inkling2SmallBf16ProjCuda final : public UnaryPrimitive {
     }
     const int32_t M = static_cast<int32_t>(M64);
 
-    if (!is_batched && M <= 16) {
-      if (N > 128 || (K & 7) != 0) {
-        throw std::invalid_argument("Inkling2SmallBf16ProjCuda: unsupported small-M shape");
-      }
+    if (!is_batched && M <= 32 && N <= 128 && (K & 7) == 0) {
       array x = cu::ensure_row_contiguous_aligned<16>(inputs[0], stream(), encoder);
       array w = cu::ensure_row_contiguous_aligned<16>(inputs[1], stream(), encoder);
 
@@ -1595,12 +1867,16 @@ class Inkling2SmallBf16ProjCuda final : public UnaryPrimitive {
       };
       const int m_bucket =
           (M == 1) ? 0 : (M == 2 ? 1 : (M <= 4 ? 2 : (M <= 8 ? 3 : 4)));
+      const uint32_t m_tiles =
+          (M <= 16) ? 1u : static_cast<uint32_t>((M + 15) / 16);
       const int kv_end = K >> 3;
       int nw_idx = 0;
       int num_warps = 4;
-      // Keep num_warps independent of M so M=1 AR and M=2..=16 speculative verify
+      // Keep num_warps independent of M so M=1 AR and M=2..=32 speculative verify
       // share identical 0-ULP FP32 warp-reduction order (at K=2304, kv_end=288=9*32
       // so 9 warps execute exactly 1 uint4 load per thread with zero loop overhead).
+      // Tiling M in 17..=32 across blockIdx.y with M_CAP=16 keeps register pressure
+      // low (zero spills) and doubles SM utilization on N=24/32 (48/64 CTAs on 48 SMs).
       if (kv_end >= 288 && (kv_end % 9) == 0) {
         nw_idx = 3;
         num_warps = 9;
@@ -1622,13 +1898,16 @@ class Inkling2SmallBf16ProjCuda final : public UnaryPrimitive {
       args.append<int32_t>(N);
       args.append<int32_t>(K);
       encoder.add_kernel_node_raw(
-          fn, dim3(static_cast<uint32_t>(N), 1, 1),
+          fn, dim3(static_cast<uint32_t>(N), m_tiles, 1),
           dim3(32, static_cast<uint32_t>(num_warps), 1), {}, 0, args.args());
       return;
     }
 
     if (M < 17) {
-      throw std::invalid_argument("Inkling2SmallBf16ProjCuda: batched path requires M >= 17");
+      throw std::invalid_argument(
+          is_batched
+              ? "Inkling2SmallBf16ProjCuda: batched path requires M >= 17"
+              : "Inkling2SmallBf16ProjCuda: unsupported small-M shape");
     }
 
     // Reusable-workspace cuBLASLt BF16 prefill path (M >= 17):
@@ -1826,27 +2105,41 @@ class Inkling2SmallBf16ProjCuda final : public UnaryPrimitive {
         encoder.stream());
     capture.discard = true;
     check_cublas_lt(st, "cublasLtMatmul");
-    if (entry->has_subgraph_key.load(std::memory_order_acquire)) {
+    if (!cu::get_use_cuda_graphs()) {
       bool has_key = true;
+      std::string dummy_key;
+      bool dummy_updatable = true;
       encoder.add_captured_graph_cached(
-          capture.graph,
-          entry->subgraph_key,
-          entry->is_updatable,
-          has_key);
+          capture.graph, dummy_key, dummy_updatable, has_key);
+      return;
+    }
+    if (entry->has_subgraph_key.load(std::memory_order_acquire)) {
+      if (entry->has_memset) {
+        capture.graph.end_capture(encoder.stream());
+        (void)replace_child_graph_memsets_with_kernels(
+            capture.graph, encoder.device());
+        encoder.add_graph_node(
+            capture.graph, entry->subgraph_key, entry->is_updatable);
+      } else {
+        bool has_key = true;
+        encoder.add_captured_graph_cached(
+            capture.graph,
+            entry->subgraph_key,
+            entry->is_updatable,
+            has_key);
+      }
     } else {
-      std::string key;
-      bool is_updatable = true;
-      bool has_key = false;
-      encoder.add_captured_graph_cached(
-          capture.graph,
-          key,
-          is_updatable,
-          has_key);
-      if (has_key) {
+      capture.graph.end_capture(encoder.stream());
+      const bool had_memset = replace_child_graph_memsets_with_kernels(
+          capture.graph, encoder.device());
+      auto [key, is_updatable] = cu::subgraph_to_key(capture.graph);
+      encoder.add_graph_node(capture.graph, key, is_updatable);
+      {
         std::lock_guard<std::mutex> lk(entry->subgraph_mu);
         if (!entry->has_subgraph_key.load(std::memory_order_relaxed)) {
           entry->subgraph_key = std::move(key);
           entry->is_updatable = is_updatable;
+          entry->has_memset = had_memset;
           entry->has_subgraph_key.store(true, std::memory_order_release);
         }
       }
@@ -3115,7 +3408,7 @@ extern "C" mlx_array* mlx_inkling2_lm_head_softcap_cuda(
     }
     const int64_t rows = static_cast<int64_t>(xa.size()) / K;
     const int V_pad = wa.shape(0);
-    if (rows < 1 || rows > 16 || unpadded_vocab < 1 || unpadded_vocab > V_pad) {
+    if (rows < 1 || rows > 32 || unpadded_vocab < 1 || unpadded_vocab > V_pad) {
       return nullptr;
     }
 

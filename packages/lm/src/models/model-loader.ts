@@ -134,7 +134,7 @@ const LOADER_BINDINGS = {
   },
   qwen4_exp: {
     load: (modelPath: string, options?: LoadModelOptions) => {
-      const filtered: Qwen4ExpLoadOptions & Pick<LoadModelOptions, 'autoDraftModelPath' | 'autoLoadDraft'> = {
+      const filtered: Qwen4ExpLoadOptions = {
         ...filterFamilyLoadOptions('qwen4_exp', options),
         ...(options?.autoDraftModelPath !== undefined ? { autoDraftModelPath: options.autoDraftModelPath } : {}),
         ...(options?.autoLoadDraft !== undefined ? { autoLoadDraft: options.autoLoadDraft } : {}),
@@ -225,9 +225,9 @@ function requireFamilyData(modelType: ModelType) {
 
 /**
  * Whether automatic draft companion discovery is supported for `modelType` on
- * the active native backend (Metal supports dense, MoE, Inkling2, and
- * Hy4-flash DFly2-B6; CUDA supports dense Qwen3.5/Qwen3.8 and Inkling2; CPU
- * disables auto-draft).
+ * the active native backend (Metal supports dense, MoE, Inkling2,
+ * Qwen3.8-Flash-Next, and Hy4-flash DFly2-B6; CUDA supports dense
+ * Qwen3.5/Qwen3.8, Inkling2, and Qwen3.8-Flash-Next; CPU disables auto-draft).
  */
 export function supportsAutomaticDFlash2(modelType: ModelType): boolean {
   const caps = getRuntimeCapabilities();

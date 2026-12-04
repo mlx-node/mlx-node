@@ -26,7 +26,8 @@ use crate::engine::governor::allocate::{
     KvAdmission, Refusal, UnitSources, allocate as governor_allocate,
 };
 use crate::engine::governor::governor::{
-    ClaimRef, DFlash2DiskStatus, DFlash2StateStatus, DiskMode, Governor, MemoryAccounts, ModelGuard,
+    ClaimHandle, ClaimRef, DFlash2DiskStatus, DFlash2StateStatus, DiskMode, Governor,
+    MemoryAccounts, ModelGuard, Scope,
 };
 use crate::engine::governor::ledger::{
     CertainReuse, ClaimClass, ClaimSpec, FreeOutcome, Need, Reserves, Stage, TakeRights,
@@ -57,6 +58,45 @@ use super::state_disk::{
     Inkling2RestorePhase, Inkling2StateAnchor, ReclaimOutcome, install_anchor_swa_and_conv,
     planned_rolling_checkpoints, poll_restore_ticket, start_global_chain_prefetch,
 };
+
+/// Minimum wall-clock interval between bounded `Tick::Full` StateDisk passes while a peer turn
+/// remains active on CUDA (~1 ms D2H capture per 1,000 ms = ~0.1% overhead, preventing mid-decode
+/// GPU bubbles while ensuring completed turns' due write-behind anchors and owed KV chains still
+/// advance steadily to SSD).
+pub(crate) const CUDA_ACTIVE_FULL_TICK_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Maximum synchronous KV block D2H captures per non-reclaim `Tick::Full` while
+/// another CUDA turn is actively decoding, bounding per-tick stall to ~1 ms
+/// instead of bursting all 32 idle queue slots mid-decode.
+pub(crate) const CUDA_ACTIVE_CHAIN_CAPTURES_PER_TICK: usize = 2;
+
+/// Resolve the effective StateDisk [`Tick`] for `Inkling2Inner::tick_state_disk`:
+/// - On Metal (`host_has_metal == true`), always preserve `tick`.
+/// - On CUDA (`host_has_metal == false`), while active scheduled or exclusive turns are
+///   running (`active_turns == true`) and `!allow_cuda_active_full`, downgrade `Tick::Full`
+///   to non-blocking `Tick::Poll` so `chain_step` D2H `cudaStreamSynchronize` never inserts
+///   mid-decode GPU bubbles.
+/// - Bounded periodic CUDA progress (at most once per [`CUDA_ACTIVE_FULL_TICK_INTERVAL`] when
+///   SSD work is due), turn-close (`allow_cuda_active_full == true`), idle ticks (`!active_turns`),
+///   and governor claim waits (`Tick::Wait`) run their full tick so SSD persistence never starves
+///   under saturated concurrency or long peer decodes, and memory reclaim never stalls.
+#[inline]
+fn effective_state_disk_tick(
+    tick: Tick,
+    host_has_metal: bool,
+    active_turns: bool,
+    allow_cuda_active_full: bool,
+) -> Tick {
+    if !host_has_metal
+        && !allow_cuda_active_full
+        && active_turns
+        && matches!(tick, Tick::Full { .. })
+    {
+        Tick::Poll
+    } else {
+        tick
+    }
+}
 
 /// Compute the mandatory Group 1 (SWA) lookahead rows needed by one scheduled decode
 /// `row` in `claim_step_rows` for its committed 1D wave (`<= 8` rows), capped by
@@ -762,6 +802,264 @@ impl Inkling2Inner {
             .as_ref()
             .map_or_else(crate::engine::governor::governor, ModelGuard::governor)
             .now()
+    }
+
+    /// Whether an active CUDA `Tick::Full { command_pages }` pass currently has actionable
+    /// StateDisk work (an owed/in-progress KV chain, a ready pending SSD upgrade/repair/promotion,
+    /// a temporary-tier copy-demand wakeup refresh, or a due write-behind anchor).
+    fn has_pending_cuda_active_disk_work(
+        &self,
+        command_pages: u64,
+        wall_now: Instant,
+        governor_now: f64,
+    ) -> bool {
+        let Some(rt) = self.paged.as_ref() else {
+            return false;
+        };
+        let Some(disk) = rt.state_store.disk.as_ref() else {
+            return false;
+        };
+        if disk
+            .engine
+            .has_ready_chain_work(&rt.state_store.store, wall_now)
+        {
+            return true;
+        }
+        if rt.state_store.has_ready_pending_disk_upgrade(wall_now) {
+            return true;
+        }
+        let governor = self
+            .memory_registration
+            .as_ref()
+            .map_or_else(crate::engine::governor::governor, ModelGuard::governor);
+        let claim_waiting = governor.ledger(|l| l.claim_waiting()) || disk.has_read_waiters();
+        if claim_waiting {
+            return false;
+        }
+        let persistent = disk.tier.persistent;
+        let page_bytes = rt.coordinator.full_adapter().bytes_per_block().unwrap_or(0);
+        let demand = copy_demand_bytes(governor, governor_now, command_pages, page_bytes);
+        if disk
+            .write_behind
+            .needs_step_to_arm_wakeup(&rt.state_store.store, persistent, demand)
+        {
+            return true;
+        }
+        let Some((id, due)) = disk
+            .write_behind
+            .next_due_entry(&rt.state_store.store, persistent)
+        else {
+            return false;
+        };
+        if due > governor_now || rt.state_store.is_spill_backed_off(id, wall_now) {
+            return false;
+        }
+        persistent || (demand > 0 && self.inkling2_write_behind_demanded(demand))
+    }
+
+    fn tick_state_disk_inner(&mut self, tick: Tick, allow_cuda_active_full: bool) -> bool {
+        self.tick_state_disk_with_host_metal(
+            tick,
+            allow_cuda_active_full,
+            crate::accelerator::host_has_metal(),
+        )
+    }
+
+    fn tick_state_disk_with_host_metal(
+        &mut self,
+        tick: Tick,
+        allow_cuda_active_full: bool,
+        host_has_metal: bool,
+    ) -> bool {
+        if self
+            .paged
+            .as_ref()
+            .is_none_or(|rt| rt.state_store.disk.is_none())
+        {
+            self.flush_state_disk_direct_failures();
+            return false;
+        }
+        let active_turns = self
+            .paged
+            .as_ref()
+            .is_some_and(|rt| !rt.active_scheduled_seqs.is_empty() || rt.exclusive_turn_active);
+        let bounded_cuda_full_due = if !host_has_metal
+            && !allow_cuda_active_full
+            && active_turns
+            && let Tick::Full { command_pages } = tick
+        {
+            let wall_now = Instant::now();
+            let gov_now = self.governor_now();
+            let interval_elapsed = self.paged.as_ref().is_some_and(|rt| {
+                rt.last_cuda_active_disk_tick.is_none_or(|last| {
+                    wall_now.saturating_duration_since(last) >= CUDA_ACTIVE_FULL_TICK_INTERVAL
+                })
+            });
+            interval_elapsed
+                && self.has_pending_cuda_active_disk_work(command_pages, wall_now, gov_now)
+        } else {
+            false
+        };
+        let effective_tick = effective_state_disk_tick(
+            tick,
+            host_has_metal,
+            active_turns,
+            allow_cuda_active_full || bounded_cuda_full_due,
+        );
+        let mut active_capture_budget =
+            (!host_has_metal && active_turns && matches!(effective_tick, Tick::Full { .. }))
+                .then_some(CUDA_ACTIVE_CHAIN_CAPTURES_PER_TICK);
+        let mut progressed = {
+            let Some(rt) = self.paged.as_mut() else {
+                return false;
+            };
+            rt.state_store.tick_with_chain_cap(
+                &rt.coordinator,
+                effective_tick,
+                &mut active_capture_budget,
+            )
+        };
+        if let Tick::Full { command_pages } = effective_tick {
+            let governor = self
+                .memory_registration
+                .as_ref()
+                .map_or_else(crate::engine::governor::governor, ModelGuard::governor);
+            let now = governor.now();
+            let (page_bytes, persistent, read_waiting) = match self.paged.as_ref() {
+                Some(rt) => (
+                    rt.coordinator.full_adapter().bytes_per_block().unwrap_or(0),
+                    rt.state_store
+                        .disk
+                        .as_ref()
+                        .is_some_and(|d| d.tier.persistent),
+                    rt.state_store
+                        .disk
+                        .as_ref()
+                        .is_some_and(|d| d.has_read_waiters()),
+                ),
+                None => (0, false, false),
+            };
+            let demand = copy_demand_bytes(governor, now, command_pages, page_bytes);
+            let claim_waiting = governor.ledger(|l| l.claim_waiting()) || read_waiting;
+            let taken_wb = self
+                .paged
+                .as_mut()
+                .and_then(|rt| rt.state_store.disk.as_mut())
+                .map(|disk| std::mem::take(&mut disk.write_behind));
+            if let Some(mut behind) = taken_wb {
+                let settled = behind.step(
+                    self,
+                    now,
+                    demand,
+                    claim_waiting,
+                    persistent,
+                    |inner, id| {
+                        inner
+                            .paged
+                            .as_ref()
+                            .is_some_and(|rt| point_in_use(&rt.state_store.store, persistent, id))
+                    },
+                    |inner, bytes| inner.inkling2_write_behind_demanded(bytes),
+                    |inner, id, head| {
+                        let Some(rt) = inner.paged.as_mut() else {
+                            return crate::disk_tier::state_disk::PersistStatus::Refused;
+                        };
+                        rt.state_store.persist_entry_with_chain_cap(
+                            &rt.coordinator,
+                            id,
+                            head,
+                            &mut active_capture_budget,
+                        )
+                    },
+                );
+                if let Some(disk) = self
+                    .paged
+                    .as_mut()
+                    .and_then(|rt| rt.state_store.disk.as_mut())
+                {
+                    disk.write_behind = behind;
+                }
+                progressed |= settled;
+            }
+            if !host_has_metal
+                && active_turns
+                && let Some(rt) = self.paged.as_mut()
+            {
+                rt.last_cuda_active_disk_tick = Some(Instant::now());
+            }
+        }
+        // Always refresh the pure-CPU monitor wakeup schedule on `Tick::Full`, even when CUDA
+        // downgraded the GPU/SSD work of this pass to `Tick::Poll`, so due write-behind / retry
+        // wakeups and throttled active-CUDA progress wakeups are never lost.
+        if let Tick::Full { command_pages } = tick
+            && let Some(guard) = self.memory_registration.as_ref()
+        {
+            let governor = guard.governor();
+            // Sample `wall_now` immediately before `governor.now()` so
+            // `wakeup_now + (deadline - wall_now)` never rounds earlier
+            // than `deadline` on the wall clock.
+            let wall_now = Instant::now();
+            let wakeup_now = governor.now();
+            let cuda_throttle_at = if !host_has_metal
+                && active_turns
+                && self.has_pending_cuda_active_disk_work(command_pages, wall_now, wakeup_now)
+            {
+                self.paged
+                    .as_ref()
+                    .and_then(|rt| rt.last_cuda_active_disk_tick)
+                    .map(|last| {
+                        let next_allowed = last + CUDA_ACTIVE_FULL_TICK_INTERVAL;
+                        let remaining = next_allowed.saturating_duration_since(wall_now);
+                        wakeup_now + remaining.as_secs_f64()
+                    })
+            } else {
+                None
+            };
+            let wakeup = self.paged.as_ref().and_then(|rt| {
+                let disk = rt.state_store.disk.as_ref()?;
+                let wb = disk
+                    .write_behind
+                    .next_wakeup(&rt.state_store.store, disk.tier.persistent)
+                    .map(|due| match cuda_throttle_at {
+                        Some(at) => due.max(at),
+                        None => due,
+                    });
+                let retry = disk
+                    .engine
+                    .next_retry_at(&rt.state_store.store)
+                    .map(|retry_after| {
+                        let remaining = retry_after.saturating_duration_since(wall_now);
+                        wakeup_now + remaining.as_secs_f64()
+                    });
+                [wb, retry, cuda_throttle_at]
+                    .into_iter()
+                    .flatten()
+                    .reduce(f64::min)
+            });
+            crate::engine::governor::monitor::set_next_wakeup(guard.model_id(), wakeup);
+        }
+        let pages = self.paged.as_ref().map_or(0, |rt| {
+            rt.state_store.disk.as_ref().map_or(0, |disk| {
+                disk.engine
+                    .landing_pages(&rt.state_store.store, Some(rt.coordinator.full_adapter()))
+            })
+        });
+        let changed = self
+            .paged
+            .as_mut()
+            .and_then(|rt| rt.state_store.disk.as_mut())
+            .is_some_and(|disk| std::mem::replace(&mut disk.published_landing, pages) != pages);
+        self.flush_state_disk_direct_failures();
+        if let Some(guard) = self.memory_registration.as_ref() {
+            let governor = guard.governor();
+            if changed {
+                governor.publish_landing_pages(guard.model_id(), pages);
+            }
+            if progressed {
+                governor.signal_progress(guard.model_id());
+            }
+        }
+        progressed
     }
 
     /// Reclaim the oldest **idle** Group 1 (SWA) owner for `active_seq` without touching
@@ -3617,126 +3915,7 @@ impl HybridSchedulerBackend for Inkling2Inner {
     }
 
     fn tick_state_disk(&mut self, tick: Tick) -> bool {
-        if self
-            .paged
-            .as_ref()
-            .is_none_or(|rt| rt.state_store.disk.is_none())
-        {
-            self.flush_state_disk_direct_failures();
-            return false;
-        }
-        let mut progressed = {
-            let Some(rt) = self.paged.as_mut() else {
-                return false;
-            };
-            rt.state_store.tick(&rt.coordinator, tick)
-        };
-        if let Tick::Full { command_pages } = tick {
-            let governor = self
-                .memory_registration
-                .as_ref()
-                .map_or_else(crate::engine::governor::governor, ModelGuard::governor);
-            let now = governor.now();
-            let (page_bytes, persistent, read_waiting) = match self.paged.as_ref() {
-                Some(rt) => (
-                    rt.coordinator.full_adapter().bytes_per_block().unwrap_or(0),
-                    rt.state_store
-                        .disk
-                        .as_ref()
-                        .is_some_and(|d| d.tier.persistent),
-                    rt.state_store
-                        .disk
-                        .as_ref()
-                        .is_some_and(|d| d.has_read_waiters()),
-                ),
-                None => (0, false, false),
-            };
-            let demand = copy_demand_bytes(governor, now, command_pages, page_bytes);
-            let claim_waiting = governor.ledger(|l| l.claim_waiting()) || read_waiting;
-            let taken_wb = self
-                .paged
-                .as_mut()
-                .and_then(|rt| rt.state_store.disk.as_mut())
-                .map(|disk| std::mem::take(&mut disk.write_behind));
-            if let Some(mut behind) = taken_wb {
-                let settled = behind.step(
-                    self,
-                    now,
-                    demand,
-                    claim_waiting,
-                    persistent,
-                    |inner, id| {
-                        inner
-                            .paged
-                            .as_ref()
-                            .is_some_and(|rt| point_in_use(&rt.state_store.store, persistent, id))
-                    },
-                    |inner, bytes| inner.inkling2_write_behind_demanded(bytes),
-                    |inner, id, head| {
-                        let Some(rt) = inner.paged.as_mut() else {
-                            return crate::disk_tier::state_disk::PersistStatus::Refused;
-                        };
-                        rt.state_store.persist_entry(&rt.coordinator, id, head)
-                    },
-                );
-                if let Some(disk) = self
-                    .paged
-                    .as_mut()
-                    .and_then(|rt| rt.state_store.disk.as_mut())
-                {
-                    disk.write_behind = behind;
-                }
-                progressed |= settled;
-            }
-            if let Some(guard) = self.memory_registration.as_ref() {
-                // Sample `wall_now` immediately before `governor.now()` so
-                // `wakeup_now + (retry_after - wall_now)` never rounds earlier
-                // than `retry_after` on the wall clock.
-                let wall_now = Instant::now();
-                let wakeup_now = governor.now();
-                let wakeup = self.paged.as_ref().and_then(|rt| {
-                    let disk = rt.state_store.disk.as_ref()?;
-                    let wb = disk
-                        .write_behind
-                        .next_wakeup(&rt.state_store.store, disk.tier.persistent);
-                    let retry =
-                        disk.engine
-                            .next_retry_at(&rt.state_store.store)
-                            .map(|retry_after| {
-                                let remaining = retry_after.saturating_duration_since(wall_now);
-                                wakeup_now + remaining.as_secs_f64()
-                            });
-                    match (wb, retry) {
-                        (Some(a), Some(b)) => Some(a.min(b)),
-                        (Some(a), None) | (None, Some(a)) => Some(a),
-                        (None, None) => None,
-                    }
-                });
-                crate::engine::governor::monitor::set_next_wakeup(guard.model_id(), wakeup);
-            }
-        }
-        let pages = self.paged.as_ref().map_or(0, |rt| {
-            rt.state_store.disk.as_ref().map_or(0, |disk| {
-                disk.engine
-                    .landing_pages(&rt.state_store.store, Some(rt.coordinator.full_adapter()))
-            })
-        });
-        let changed = self
-            .paged
-            .as_mut()
-            .and_then(|rt| rt.state_store.disk.as_mut())
-            .is_some_and(|disk| std::mem::replace(&mut disk.published_landing, pages) != pages);
-        self.flush_state_disk_direct_failures();
-        if let Some(guard) = self.memory_registration.as_ref() {
-            let governor = guard.governor();
-            if changed {
-                governor.publish_landing_pages(guard.model_id(), pages);
-            }
-            if progressed {
-                governor.signal_progress(guard.model_id());
-            }
-        }
-        progressed
+        self.tick_state_disk_inner(tick, false)
     }
 
     fn hold_state_tier(&mut self) -> Option<crate::disk_tier::state_disk::HeldTier> {
@@ -3886,7 +4065,7 @@ impl HybridSchedulerBackend for Inkling2Inner {
     }
 
     fn claim_step_rows(state: &mut HybridSchedulerState<Self>, plan: &StepPlan) -> StepClaims {
-        // Refresh `active_scheduled_seqs` with every planned row before step-level SWA reclaim
+        // Refresh `active_scheduled_seqs` with every planned row before step-level claims
         // (newly admitted waiting/running/SSD-parked lanes are also registered on prefix
         // admission and cleared on turn close/preempt/release).
         if let Some(rt) = state.inner.paged.as_mut() {
@@ -3894,11 +4073,19 @@ impl HybridSchedulerBackend for Inkling2Inner {
                 rt.active_scheduled_seqs.insert(row.seq_id);
             }
         }
-        // Proactively reclaim idle Group 1 (SWA) owners for planned rows BEFORE
-        // `claim_rows_in_order` (which only inspects Group 0) or `run_scheduled_prefill_pass`
-        // starts committing sub-slice 0.
-        for row in &plan.rows {
-            if row.cancel_snapshot {
+        // Claim Group 0 first so every non-cancelled, non-ending planned row opens its
+        // Governor `InService` claim (`turn.payload.claim`) and reclaims any idle owners
+        // (freeing their Group 1 SWA blocks too) before Group 1 considers growing.
+        let claims = if state.inner.reclaims_in_order() {
+            state.claim_rows_in_order(plan)
+        } else {
+            StepClaims::granted(plan)
+        };
+        // Proactively grow/reclaim Group 1 (SWA) headroom for each granted row INSIDE that
+        // row's Governor claim `Scope` so extent-backed SWA `try_grow_pool` never allocates
+        // outside a claim's scope (`Failure::OutsideScope`).
+        for (row, grant) in plan.rows.iter().zip(&claims.grants) {
+            if row.cancel_snapshot || grant.is_some() {
                 continue;
             }
             if row.kind == crate::engine::scheduler::StepKind::Decode
@@ -3928,15 +4115,30 @@ impl HybridSchedulerBackend for Inkling2Inner {
                     cur.saturating_add(lookahead)
                 }
             };
+            let row_claim = state
+                .running_turn(row.seq_id)
+                .and_then(|turn| turn.payload.claim.as_ref().map(ClaimHandle::claim));
+            let fallback_claim = if row_claim.is_none() {
+                state.inner.memory_registration.as_ref().and_then(|guard| {
+                    let gov = guard.governor();
+                    gov.scope_claim().is_none().then(|| {
+                        gov.open(
+                            crate::engine::governor::governor::whole_turn_spec(0),
+                            guard.model_id(),
+                        )
+                    })
+                })
+            } else {
+                None
+            };
+            let _scope = row_claim
+                .or_else(|| fallback_claim.as_ref().map(ClaimHandle::claim))
+                .map(Scope::enter);
             state
                 .inner
                 .ensure_swa_headroom_for_total(row.seq_id, target_total);
         }
-        if state.inner.reclaims_in_order() {
-            state.claim_rows_in_order(plan)
-        } else {
-            StepClaims::granted(plan)
-        }
+        claims
     }
 
     fn scheduler_books_on_demand(&self) -> bool {
@@ -3991,6 +4193,19 @@ impl HybridSchedulerBackend for Inkling2Inner {
             rt.state_store.clear_seq_checkpoint(seq_id);
             rt.seq_extra_capture_boundaries.remove(&seq_id);
         }
+        // On CUDA, mid-decode `tick_state_disk` downgrades `Tick::Full` to non-blocking
+        // `Tick::Poll` to prevent D2H sync bubbles; run a full tick at turn close so SSD
+        // persistence never starves under saturated multi-lane concurrency.
+        if !crate::accelerator::host_has_metal() {
+            let _ = self.tick_state_disk_inner(Tick::Full { command_pages: 0 }, true);
+        }
+    }
+
+    fn park_active_scheduled_recurrent(&mut self) -> Result<()> {
+        if !crate::accelerator::host_has_metal() {
+            let _ = self.tick_state_disk_inner(Tick::Full { command_pages: 0 }, true);
+        }
+        Ok(())
     }
 
     fn release_scheduled_recurrent_for(&mut self, seq_id: SeqId) {
@@ -4390,12 +4605,23 @@ impl HybridSchedulerBackend for Inkling2Inner {
             .paged
             .as_mut()
             .ok_or_else(|| Error::from_reason("Inkling2 batched decode lost its paged runtime"))?;
-        rt.coordinator
-            .eval_pending_pool_writes_all()
-            .map_err(Error::from_reason)?;
-        // Queue checked async evaluation of any unevaluated ShortConv + DraftContextWindow states
-        // in ONE non-blocking batch (same MLX stream guarantees materialization before the next
-        // step reads them; durable StateDisk capture explicitly syncs via `eval_conv_state_arrays`).
+        // On non-async-overlap backends (CUDA/CPU), `flush_graph_barrier_with_context` runs
+        // synchronous `eval_arrays_with_context`. Flushing `conv_arrays` (which includes the
+        // final visit's `mlp_post` ShortConv + `DraftContextWindow`) FIRST transitively
+        // materializes ALL 48 visits' Group 0 + Group 1 KV pool writes in ONE single MLX graph
+        // eval, so the subsequent `eval_pending_pool_writes_all()` sees already-available pool
+        // arrays and clears `dirty = false` without a second GPU sync (while still catching any
+        // layer whose write was not consumed by attention). On Metal (`supports_async_overlap`),
+        // preserve the existing synchronous pool-write flush + async ShortConv flush order.
+        let flush_conv_first = !crate::accelerator::supports_async_overlap();
+        if !flush_conv_first {
+            rt.coordinator
+                .eval_pending_pool_writes_all()
+                .map_err(Error::from_reason)?;
+        }
+        // Queue checked evaluation of any unevaluated ShortConv + DraftContextWindow states
+        // in ONE batch (same MLX stream guarantees materialization before the next step reads
+        // them; durable StateDisk capture explicitly syncs via `eval_conv_state_arrays`).
         let mut conv_arrays: Vec<&MxArray> = Vec::with_capacity(rows.len() * (48 * 4 + 1));
         for &(seq_id, _) in rows {
             if let Some(conv) = rt.conv_states.get(&seq_id) {
@@ -4416,6 +4642,11 @@ impl HybridSchedulerBackend for Inkling2Inner {
                 &conv_arrays,
                 "inkling2_finish_decode_batch",
             )?;
+        }
+        if flush_conv_first {
+            rt.coordinator
+                .eval_pending_pool_writes_all()
+                .map_err(Error::from_reason)?;
         }
         for &(seq_id, _) in rows {
             rt.coordinator
@@ -4719,6 +4950,9 @@ impl HybridSchedulerBackend for Inkling2Inner {
         execute_dual_lane_chat_barrier(self, command, owners);
         if let Some(rt) = self.paged.as_mut() {
             rt.exclusive_turn_active = prev;
+        }
+        if !prev {
+            let _ = self.tick_state_disk_inner(Tick::Full { command_pages: 0 }, true);
         }
     }
 }
@@ -26461,6 +26695,1010 @@ pub(crate) mod tests {
                 .close_cache(&rt.coordinator, Instant::now() + Duration::from_secs(5));
         }
         let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn cuda_tick_state_disk_defers_full_while_active_and_runs_at_turn_close_or_idle() {
+        use super::{Tick, effective_state_disk_tick};
+
+        let full = Tick::Full { command_pages: 4 };
+        let wait = Tick::Wait {
+            deadline: Instant::now() + Duration::from_millis(50),
+        };
+
+        // Metal always runs the requested tick unchanged.
+        assert_eq!(effective_state_disk_tick(full, true, true, false), full);
+        assert_eq!(effective_state_disk_tick(full, true, false, false), full);
+        assert_eq!(effective_state_disk_tick(wait, true, true, false), wait);
+
+        // CUDA downgrades `Tick::Full` -> `Tick::Poll` during active turns to avoid D2H sync bubbles,
+        // while keeping `Tick::Full` on turn close (`allow_cuda_active_full = true`) and idle ticks,
+        // and never downgrading `Tick::Wait` or `Tick::Poll`.
+        assert_eq!(
+            effective_state_disk_tick(full, false, true, false),
+            Tick::Poll
+        );
+        assert_eq!(effective_state_disk_tick(full, false, true, true), full);
+        assert_eq!(effective_state_disk_tick(full, false, false, false), full);
+        assert_eq!(effective_state_disk_tick(wait, false, true, false), wait);
+        assert_eq!(
+            effective_state_disk_tick(Tick::Poll, false, true, false),
+            Tick::Poll
+        );
+    }
+
+    #[test]
+    fn cuda_active_peer_turn_still_advances_due_write_behind_anchor_to_ssd() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
+            return;
+        }
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        use super::CUDA_ACTIVE_FULL_TICK_INTERVAL;
+        use crate::disk_tier::state_disk::DELAY_SECONDS;
+        use crate::disk_tier::{CacheDisk, DiskTierOptions};
+        use crate::engine::governor::governor::tests::{FakeIo, G, host, stats};
+        use crate::engine::governor::governor::{Governor, ModelRegistration};
+        use crate::engine::governor::host::Pressure;
+        use crate::engine::governor::monitor;
+        use crate::engine::hybrid_scheduler::HybridSchedulerBackend;
+
+        let temp_root = std::env::temp_dir().join(format!(
+            "inkling2-cuda-active-peer-ssd-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let cache_dir = temp_root.join("cache");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let disk_opts = DiskTierOptions {
+            cache_disk: CacheDisk::Bytes(128u64 << 20),
+            persistent: true,
+            cache_dir: Some(cache_dir),
+            temp_root: Some(temp_root.clone()),
+        };
+
+        let mut inner = build_synthetic_dflash2_inner(256, None);
+        let io = FakeIo::new(stats(G), host(32 * G, Pressure::Normal));
+        let governor: &'static Governor = Box::leak(Box::new(Governor::new(io.clone())));
+        let model_id = 0xC0DA_0005u64;
+        inner.memory_registration = Some(
+            governor
+                .register_model(ModelRegistration {
+                    model_id,
+                    hard_budget: 16 * G,
+                    untracked: 0,
+                    page_bytes: 4096,
+                })
+                .expect("register"),
+        );
+        let geom = super::super::state_disk::Inkling2StateGeometry::from_coordinator(
+            &inner.config,
+            &inner.paged.as_ref().unwrap().coordinator,
+        )
+        .unwrap();
+        let pid = super::super::state_disk::compute_path_identity(
+            &temp_root,
+            &inner.config,
+            &inner.paged.as_ref().unwrap().coordinator,
+            &geom,
+            Some(1024),
+            None,
+        );
+        assert!(inner.attach_state_disk(&disk_opts, move || pid).is_some());
+
+        let wakes = Arc::new(AtomicU32::new(0));
+        let counted = Arc::clone(&wakes);
+        monitor::register_waker(
+            model_id,
+            Box::new(move || {
+                counted.fetch_add(1, Ordering::AcqRel);
+                true
+            }),
+        );
+
+        // Turn A (seq 1) finishes and publishes a 64-token ordinary anchor (2 Global KV blocks)
+        // to WriteBehind at t = 0.0, while peer Turn B (seq 2) stays active throughout.
+        let tokens_a: Vec<u32> = (2000u32..2064u32).collect();
+        let tokens_b: Vec<u32> = (3000u32..3032u32).collect();
+        let peer_seq = 2u32;
+        let id_a = {
+            let rt = inner.paged.as_mut().unwrap();
+            let conv = super::super::short_conv::Inkling2ShortConvState::new(
+                inner.config.num_layer_visits(),
+                inner.config.sconv_kernel_size,
+                inner.config.num_key_value_heads * inner.config.head_dim,
+                inner.config.hidden_size,
+                crate::array::DType::BFloat16,
+            )
+            .unwrap();
+            rt.coordinator.reset_scheduled_request(1).unwrap();
+            rt.coordinator.record_tokens_all(1, &tokens_a).unwrap();
+            rt.coordinator.prune_sliding_all(1).unwrap();
+            let id_a = rt
+                .state_store
+                .capture_boundary_with_window_and_options(
+                    &mut rt.coordinator,
+                    &conv,
+                    1,
+                    &tokens_a,
+                    tokens_a.len() as u32,
+                    0,
+                    super::StateClass::Ordinary,
+                    None,
+                    None,
+                    super::CaptureOptions {
+                        keep_prev_checkpoint: true,
+                        enqueue_write_behind: true,
+                        is_head: false,
+                        allow_staging_wait: false,
+                        now: 0.0,
+                    },
+                )
+                .unwrap()
+                .unwrap();
+            let _ = rt.coordinator.release_request_all(1);
+
+            rt.coordinator.reset_scheduled_request(peer_seq).unwrap();
+            rt.coordinator
+                .record_tokens_all(peer_seq, &tokens_b)
+                .unwrap();
+            rt.active_scheduled_seqs.insert(peer_seq);
+            id_a
+        };
+
+        // 1. Before `DELAY_SECONDS`: CUDA active tick downgrades to `Tick::Poll` (no due work),
+        //    leaves `last_cuda_active_disk_tick == None`, and arms monitor wakeup at `DELAY_SECONDS`.
+        io.with(|s| s.now = 0.0);
+        inner.tick_state_disk_with_host_metal(super::Tick::Full { command_pages: 0 }, false, false);
+        {
+            let rt = inner.paged.as_ref().unwrap();
+            assert!(
+                rt.last_cuda_active_disk_tick.is_none(),
+                "pre-deadline active CUDA tick with no ready SSD work must downgrade to Tick::Poll"
+            );
+            assert!(
+                rt.state_store.store.get(id_a).unwrap().disk().is_none(),
+                "anchor must not start before DELAY_SECONDS"
+            );
+        }
+        io.with(|s| s.now = DELAY_SECONDS - 0.1);
+        monitor::tick(governor);
+        assert_eq!(wakes.load(Ordering::Acquire), 0);
+        io.with(|s| s.now = DELAY_SECONDS);
+        monitor::tick(governor);
+        assert_eq!(
+            wakes.load(Ordering::Acquire),
+            1,
+            "monitor wakeup must fire at DELAY_SECONDS even while a peer turn is active"
+        );
+        monitor::wake_taken(model_id);
+
+        // 2. Anti-bubble throttle check: when `last_cuda_active_disk_tick` is fresh (< 1s),
+        //    even a due WriteBehind entry is deferred to `Tick::Poll` AND `monitor::set_next_wakeup`
+        //    is pushed out to `now + remaining` (~1s) instead of spinning immediately or clearing.
+        inner.paged.as_mut().unwrap().last_cuda_active_disk_tick = Some(Instant::now());
+        inner.tick_state_disk_with_host_metal(super::Tick::Full { command_pages: 0 }, false, false);
+        assert!(
+            inner
+                .paged
+                .as_ref()
+                .unwrap()
+                .state_store
+                .store
+                .get(id_a)
+                .unwrap()
+                .disk()
+                .is_none(),
+            "fresh last_cuda_active_disk_tick must throttle mid-decode Tick::Full to Tick::Poll"
+        );
+        io.with(|s| s.now = DELAY_SECONDS + 0.25);
+        monitor::tick(governor);
+        assert_eq!(
+            wakes.load(Ordering::Acquire),
+            1,
+            "throttled active CUDA wakeup must not fire before CUDA_ACTIVE_FULL_TICK_INTERVAL"
+        );
+        io.with(|s| s.now = DELAY_SECONDS + CUDA_ACTIVE_FULL_TICK_INTERVAL.as_secs_f64() + 0.1);
+        monitor::tick(governor);
+        assert_eq!(
+            wakes.load(Ordering::Acquire),
+            2,
+            "throttled active CUDA wakeup must fire once CUDA_ACTIVE_FULL_TICK_INTERVAL elapses"
+        );
+        monitor::wake_taken(model_id);
+
+        // 3. Once the interval elapses, running ONLY `HybridSchedulerBackend::tick_state_disk`
+        //    (`Tick::Full { command_pages: 0 }`, without `allow_cuda_active_full`) while peer Turn B
+        //    stays active must start Turn A's state blob, advance its KV chain to landed, and make
+        //    Turn A restorable purely from SSD BEFORE Turn B closes.
+        let expired = Instant::now() - CUDA_ACTIVE_FULL_TICK_INTERVAL - Duration::from_millis(10);
+        inner.paged.as_mut().unwrap().last_cuda_active_disk_tick = Some(expired);
+        // Verify explicit CUDA-mode pass starts Turn A and stamps `last_cuda_active_disk_tick`.
+        inner.tick_state_disk_with_host_metal(super::Tick::Full { command_pages: 0 }, false, false);
+        {
+            let rt = inner.paged.as_ref().unwrap();
+            assert!(
+                rt.last_cuda_active_disk_tick.is_some_and(|t| t > expired),
+                "bounded CUDA active Tick::Full must refresh last_cuda_active_disk_tick"
+            );
+            assert!(
+                rt.state_store.store.get(id_a).unwrap().disk().is_some(),
+                "due anchor must start persisting while peer turn stays active"
+            );
+        }
+
+        // Drive the remaining landings and KV chain via the public `HybridSchedulerBackend::tick_state_disk`
+        // (backdating `last_cuda_active_disk_tick` each pass so the test completes without multi-second sleeps).
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            inner.paged.as_mut().unwrap().last_cuda_active_disk_tick =
+                Some(Instant::now() - CUDA_ACTIVE_FULL_TICK_INTERVAL - Duration::from_millis(10));
+            let _ = HybridSchedulerBackend::tick_state_disk(
+                &mut inner,
+                super::Tick::Full { command_pages: 0 },
+            );
+            let rt = inner.paged.as_ref().unwrap();
+            let disk = rt.state_store.disk.as_ref().unwrap();
+            let landed = rt
+                .state_store
+                .store
+                .get(id_a)
+                .and_then(|e| e.disk())
+                .is_some_and(|c| c.landed && !c.chain_owed);
+            if landed && disk.write_behind.snapshot().waiting == 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // Peer Turn B is STILL active! Turn A must now be durable and restorable purely from SSD.
+        {
+            let rt = inner.paged.as_mut().unwrap();
+            assert!(
+                rt.active_scheduled_seqs.contains(&peer_seq),
+                "peer Turn B must still be active when Turn A finishes landing to SSD"
+            );
+            let snap = rt
+                .state_store
+                .disk
+                .as_ref()
+                .unwrap()
+                .write_behind
+                .snapshot();
+            assert_eq!(snap.waiting, 0, "WriteBehind must settle Turn A");
+            assert_eq!(snap.durable, 1, "Turn A must settle as Durable");
+            assert!(
+                rt.state_store
+                    .store
+                    .get(id_a)
+                    .and_then(|e| e.disk())
+                    .is_some_and(|c| c.landed && !c.chain_owed),
+                "Turn A state blob and full KV chain must both be landed on SSD"
+            );
+
+            // Drop Turn A's RAM copy and evict hot blocks to verify pure-SSD restorability.
+            assert!(rt.state_store.store.drop_ram(id_a).is_some());
+            rt.state_store.sync_marks(&rt.coordinator);
+            rt.coordinator
+                .evict_all_hot_blocks_without_suppress()
+                .unwrap();
+            assert!(
+                rt.state_store.store.get(id_a).unwrap().ram().is_none(),
+                "RAM copy must be dropped before SSD restorability check"
+            );
+            assert!(
+                rt.state_store.is_restorable(&rt.coordinator, id_a),
+                "Turn A must be restorable purely from SSD before peer Turn B closes"
+            );
+        }
+
+        // 4. Once durable and settled, monitor wakeup clears to `None` even while peer Turn B stays active.
+        inner.tick_state_disk_with_host_metal(super::Tick::Full { command_pages: 0 }, false, false);
+        io.with(|s| s.now = DELAY_SECONDS + 100.0);
+        monitor::tick(governor);
+        assert_eq!(
+            wakes.load(Ordering::Acquire),
+            2,
+            "cleared wakeup must not trigger spurious wakes once Turn A is durable"
+        );
+
+        monitor::forget_waker(model_id);
+        let _ = inner.close_state_disk(Instant::now() + Duration::from_secs(5));
+        let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn cuda_active_peer_tick_caps_chain_captures_per_tick() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
+            return;
+        }
+        use super::{CUDA_ACTIVE_CHAIN_CAPTURES_PER_TICK, CUDA_ACTIVE_FULL_TICK_INTERVAL};
+        use crate::disk_tier::{CacheDisk, DiskTierOptions};
+
+        let temp_root =
+            std::env::temp_dir().join(format!("inkling2-cuda-active-cap-{}", uuid::Uuid::new_v4()));
+        let cache_dir = temp_root.join("cache");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let disk_opts = DiskTierOptions {
+            cache_disk: CacheDisk::Bytes(128u64 << 20),
+            persistent: true,
+            cache_dir: Some(cache_dir),
+            temp_root: Some(temp_root.clone()),
+        };
+
+        let mut inner = build_synthetic_dflash2_inner(512, None);
+        let geom = super::super::state_disk::Inkling2StateGeometry::from_coordinator(
+            &inner.config,
+            &inner.paged.as_ref().unwrap().coordinator,
+        )
+        .unwrap();
+        let pid = super::super::state_disk::compute_path_identity(
+            &temp_root,
+            &inner.config,
+            &inner.paged.as_ref().unwrap().coordinator,
+            &geom,
+            Some(1024),
+            None,
+        );
+        assert!(inner.attach_state_disk(&disk_opts, move || pid).is_some());
+
+        // Turn A publishes a 6-block (192-token) chain (> CUDA_ACTIVE_CHAIN_CAPTURES_PER_TICK == 2)
+        // and stages its state blob while peer Turn B (seq 2) stays active.
+        let tokens_a: Vec<u32> = (4000u32..4192u32).collect();
+        let tokens_b: Vec<u32> = (5000u32..5032u32).collect();
+        let id_a = {
+            let rt = inner.paged.as_mut().unwrap();
+            let conv = super::super::short_conv::Inkling2ShortConvState::new(
+                inner.config.num_layer_visits(),
+                inner.config.sconv_kernel_size,
+                inner.config.num_key_value_heads * inner.config.head_dim,
+                inner.config.hidden_size,
+                crate::array::DType::BFloat16,
+            )
+            .unwrap();
+            rt.coordinator.reset_scheduled_request(1).unwrap();
+            for chunk in tokens_a.chunks(32) {
+                rt.coordinator.record_tokens_all(1, chunk).unwrap();
+                rt.coordinator.prune_sliding_all(1).unwrap();
+            }
+            let id_a = rt
+                .state_store
+                .capture_boundary_with_window_and_options(
+                    &mut rt.coordinator,
+                    &conv,
+                    1,
+                    &tokens_a,
+                    tokens_a.len() as u32,
+                    0,
+                    super::StateClass::Ordinary,
+                    None,
+                    None,
+                    super::CaptureOptions {
+                        keep_prev_checkpoint: true,
+                        enqueue_write_behind: false,
+                        is_head: true,
+                        allow_staging_wait: false,
+                        now: 0.0,
+                    },
+                )
+                .unwrap()
+                .unwrap();
+            let _ = rt.coordinator.release_request_all(1);
+            assert!(rt.state_store.stage_entry(
+                &rt.coordinator,
+                id_a,
+                mlx_paged_attn::MakeRoom::Evict,
+                true,
+            ));
+            let dl = Instant::now() + Duration::from_secs(5);
+            while rt.state_store.disk.as_ref().unwrap().writing() {
+                let _ = rt.state_store.disk.as_ref().unwrap().await_landing(dl);
+                let _ = rt.state_store.poll_offload(&rt.coordinator);
+            }
+            rt.coordinator.reset_scheduled_request(2).unwrap();
+            rt.coordinator.record_tokens_all(2, &tokens_b).unwrap();
+            rt.active_scheduled_seqs.insert(2);
+            id_a
+        };
+
+        let enqueued_before = inner
+            .paged
+            .as_ref()
+            .unwrap()
+            .state_store
+            .disk
+            .as_ref()
+            .unwrap()
+            .tier
+            .manager
+            .stats()
+            .enqueued;
+
+        // One active CUDA tick must capture at most `CUDA_ACTIVE_CHAIN_CAPTURES_PER_TICK` blocks
+        // (leaving remaining blocks owed instead of bursting all 6 blocks mid-decode).
+        inner.paged.as_mut().unwrap().last_cuda_active_disk_tick =
+            Some(Instant::now() - CUDA_ACTIVE_FULL_TICK_INTERVAL - Duration::from_millis(10));
+        inner.tick_state_disk_with_host_metal(super::Tick::Full { command_pages: 0 }, false, false);
+
+        let rt = inner.paged.as_ref().unwrap();
+        let enqueued_delta = rt
+            .state_store
+            .disk
+            .as_ref()
+            .unwrap()
+            .tier
+            .manager
+            .stats()
+            .enqueued
+            .saturating_sub(enqueued_before);
+        assert_eq!(
+            enqueued_delta, CUDA_ACTIVE_CHAIN_CAPTURES_PER_TICK as u64,
+            "active CUDA peer tick must cap chain captures at CUDA_ACTIVE_CHAIN_CAPTURES_PER_TICK"
+        );
+        assert!(
+            rt.state_store
+                .store
+                .get(id_a)
+                .and_then(|e| e.disk())
+                .is_some_and(|c| c.chain_owed),
+            "remaining blocks must stay owed for subsequent ticks"
+        );
+
+        let _ = inner.close_state_disk(Instant::now() + Duration::from_secs(5));
+        let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn cuda_active_peer_tick_shares_capture_budget_with_write_behind_and_nonzero_command_pages() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
+            return;
+        }
+        use super::super::model::Inkling2Inner;
+        use super::{CUDA_ACTIVE_CHAIN_CAPTURES_PER_TICK, CUDA_ACTIVE_FULL_TICK_INTERVAL};
+        use crate::disk_tier::state_disk::DELAY_SECONDS;
+        use crate::disk_tier::{CacheDisk, DiskTierOptions};
+
+        let temp_root = std::env::temp_dir().join(format!(
+            "inkling2-cuda-active-shared-budget-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let cache_dir = temp_root.join("cache");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let disk_opts = DiskTierOptions {
+            cache_disk: CacheDisk::Bytes(128u64 << 20),
+            persistent: true,
+            cache_dir: Some(cache_dir),
+            temp_root: Some(temp_root.clone()),
+        };
+
+        let mut inner = build_synthetic_dflash2_inner(1024, None);
+        let geom = super::super::state_disk::Inkling2StateGeometry::from_coordinator(
+            &inner.config,
+            &inner.paged.as_ref().unwrap().coordinator,
+        )
+        .unwrap();
+        let pid = super::super::state_disk::compute_path_identity(
+            &temp_root,
+            &inner.config,
+            &inner.paged.as_ref().unwrap().coordinator,
+            &geom,
+            Some(1024),
+            None,
+        );
+        assert!(inner.attach_state_disk(&disk_opts, move || pid).is_some());
+
+        let due_now = inner.governor_now() - DELAY_SECONDS - 10.0;
+        let tokens_a: Vec<u32> = (6000u32..6192u32).collect(); // 6 blocks (owed chain A)
+        let tokens_wb1: Vec<u32> = (7000u32..7192u32).collect(); // 6 blocks (due WriteBehind B1)
+        let tokens_c: Vec<u32> = (8000u32..8032u32).collect(); // 1 block  (owed chain C for 1+1)
+        let tokens_wb2: Vec<u32> = (9000u32..9192u32).collect(); // 6 blocks (due WriteBehind B2)
+        let tokens_wb3: Vec<u32> = (10000u32..10192u32).collect(); // 6 blocks (due WriteBehind B3)
+        let tokens_peer: Vec<u32> = (11000u32..11032u32).collect();
+
+        let conv = super::super::short_conv::Inkling2ShortConvState::new(
+            inner.config.num_layer_visits(),
+            inner.config.sconv_kernel_size,
+            inner.config.num_key_value_heads * inner.config.head_dim,
+            inner.config.hidden_size,
+            crate::array::DType::BFloat16,
+        )
+        .unwrap();
+
+        let publish = |inner: &mut Inkling2Inner,
+                       seq: u32,
+                       tokens: &[u32],
+                       enqueue_wb: bool|
+         -> crate::disk_tier::store::EntryId {
+            let rt = inner.paged.as_mut().unwrap();
+            rt.coordinator.reset_scheduled_request(seq).unwrap();
+            for chunk in tokens.chunks(32) {
+                rt.coordinator.record_tokens_all(seq, chunk).unwrap();
+                rt.coordinator.prune_sliding_all(seq).unwrap();
+            }
+            let id = rt
+                .state_store
+                .capture_boundary_with_window_and_options(
+                    &mut rt.coordinator,
+                    &conv,
+                    seq,
+                    tokens,
+                    tokens.len() as u32,
+                    0,
+                    super::StateClass::Ordinary,
+                    None,
+                    None,
+                    super::CaptureOptions {
+                        keep_prev_checkpoint: true,
+                        enqueue_write_behind: enqueue_wb,
+                        is_head: true,
+                        allow_staging_wait: false,
+                        now: due_now,
+                    },
+                )
+                .unwrap()
+                .unwrap();
+            let _ = rt.coordinator.release_request_all(seq);
+            id
+        };
+
+        let stage_and_wait_blob = |inner: &mut Inkling2Inner, id| {
+            let rt = inner.paged.as_mut().unwrap();
+            assert!(rt.state_store.stage_entry(
+                &rt.coordinator,
+                id,
+                mlx_paged_attn::MakeRoom::Evict,
+                true,
+            ));
+            let dl = Instant::now() + Duration::from_secs(5);
+            while rt.state_store.disk.as_ref().unwrap().writing() {
+                let _ = rt.state_store.disk.as_ref().unwrap().await_landing(dl);
+                let _ = rt.state_store.poll_offload(&rt.coordinator);
+            }
+        };
+
+        let count_kv_on_disk = |inner: &Inkling2Inner, id| -> usize {
+            let rt = inner.paged.as_ref().unwrap();
+            let disk = rt.state_store.disk.as_ref().unwrap();
+            let entry = rt.state_store.store.get(id).unwrap();
+            disk.engine
+                .kv_chain_keys(entry)
+                .iter()
+                .filter(|k| {
+                    disk.tier
+                        .manager
+                        .contains_in(k, mlx_paged_attn::ColdGroup::Kv)
+                })
+                .count()
+        };
+
+        // Keep an active peer turn running throughout all 3 active-CUDA passes.
+        {
+            let rt = inner.paged.as_mut().unwrap();
+            rt.coordinator.reset_scheduled_request(99).unwrap();
+            rt.coordinator.record_tokens_all(99, &tokens_peer).unwrap();
+            rt.active_scheduled_seqs.insert(99);
+        }
+
+        // Case 1 (2 + 0 = 2) with nonzero `command_pages: 4`:
+        // `id_a` already owes 6 KV blocks AND `id_wb1` is a due WriteBehind point with 6 missing
+        // KV blocks. One active CUDA `Tick::Full { command_pages: 4 }` pass must capture 2 blocks
+        // in `engine.tick` (exhausting the budget to 0), stage `id_wb1`'s state blob in
+        // `WriteBehind::step`, and capture 0 additional KV blocks for `id_wb1`!
+        let id_a = publish(&mut inner, 1, &tokens_a, false);
+        stage_and_wait_blob(&mut inner, id_a);
+        let id_wb1 = publish(&mut inner, 2, &tokens_wb1, true);
+
+        let enqueued_before_1 = inner
+            .paged
+            .as_ref()
+            .unwrap()
+            .state_store
+            .disk
+            .as_ref()
+            .unwrap()
+            .tier
+            .manager
+            .stats()
+            .enqueued;
+        inner.paged.as_mut().unwrap().last_cuda_active_disk_tick =
+            Some(Instant::now() - CUDA_ACTIVE_FULL_TICK_INTERVAL - Duration::from_millis(10));
+        inner.tick_state_disk_with_host_metal(super::Tick::Full { command_pages: 4 }, false, false);
+        assert!(
+            inner
+                .paged
+                .as_ref()
+                .unwrap()
+                .state_store
+                .disk
+                .as_ref()
+                .unwrap()
+                .tier
+                .manager
+                .drain(Duration::from_secs(5))
+        );
+        {
+            let rt = inner.paged.as_ref().unwrap();
+            let enqueued_delta = rt
+                .state_store
+                .disk
+                .as_ref()
+                .unwrap()
+                .tier
+                .manager
+                .stats()
+                .enqueued
+                .saturating_sub(enqueued_before_1);
+            assert!(
+                rt.state_store
+                    .store
+                    .get(id_wb1)
+                    .is_some_and(|e| e.disk().is_some()),
+                "WriteBehind::step must run and stage id_wb1's state blob"
+            );
+            let kv_a = count_kv_on_disk(&inner, id_a);
+            let kv_wb1 = count_kv_on_disk(&inner, id_wb1);
+            assert_eq!(kv_a, CUDA_ACTIVE_CHAIN_CAPTURES_PER_TICK);
+            assert_eq!(
+                kv_wb1, 0,
+                "WriteBehind::step must capture 0 KV blocks once engine.tick exhausted the shared budget"
+            );
+            assert_eq!(
+                enqueued_delta,
+                CUDA_ACTIVE_CHAIN_CAPTURES_PER_TICK as u64 + 1,
+                "total enqueues must be exactly 2 KV captures + 1 state blob"
+            );
+        }
+
+        // Settle `id_a` and `id_wb1` cleanly before Case 2.
+        {
+            let dl = Instant::now() + Duration::from_secs(10);
+            let now = inner.governor_now();
+            let rt = inner.paged.as_mut().unwrap();
+            while rt
+                .state_store
+                .store
+                .get(id_a)
+                .and_then(|e| e.disk())
+                .is_some_and(|c| !c.landed || c.chain_owed)
+                || rt
+                    .state_store
+                    .store
+                    .get(id_wb1)
+                    .and_then(|e| e.disk())
+                    .is_some_and(|c| !c.landed || c.chain_owed)
+            {
+                let _ = rt
+                    .state_store
+                    .tick(&rt.coordinator, super::Tick::Wait { deadline: dl });
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            // Clear `id_wb1` from write_behind queue by running one idle poll/settle.
+            rt.state_store.disk.as_mut().unwrap().write_behind.step(
+                &mut (),
+                now,
+                0,
+                false,
+                true,
+                |_, _| false,
+                |_, _| false,
+                |_, _, _| crate::disk_tier::state_disk::PersistStatus::Durable,
+            );
+        }
+
+        // Case 2 (1 + 1 = 2) with nonzero `command_pages: 4`:
+        // `id_c` owes exactly 1 KV block AND `id_wb2` is a due WriteBehind point with 6 missing KV
+        // blocks. `engine.tick` uses 1 of the 2 budget on `id_c`, leaving exactly 1 for
+        // `WriteBehind::step` on `id_wb2` (total = 1 + 1 = 2 <= CUDA_ACTIVE_CHAIN_CAPTURES_PER_TICK).
+        let id_c = publish(&mut inner, 3, &tokens_c, false);
+        stage_and_wait_blob(&mut inner, id_c);
+        let id_wb2 = publish(&mut inner, 4, &tokens_wb2, true);
+
+        let enqueued_before_2 = inner
+            .paged
+            .as_ref()
+            .unwrap()
+            .state_store
+            .disk
+            .as_ref()
+            .unwrap()
+            .tier
+            .manager
+            .stats()
+            .enqueued;
+        inner.paged.as_mut().unwrap().last_cuda_active_disk_tick =
+            Some(Instant::now() - CUDA_ACTIVE_FULL_TICK_INTERVAL - Duration::from_millis(10));
+        inner.tick_state_disk_with_host_metal(super::Tick::Full { command_pages: 4 }, false, false);
+        assert!(
+            inner
+                .paged
+                .as_ref()
+                .unwrap()
+                .state_store
+                .disk
+                .as_ref()
+                .unwrap()
+                .tier
+                .manager
+                .drain(Duration::from_secs(5))
+        );
+        {
+            let rt = inner.paged.as_ref().unwrap();
+            let enqueued_delta = rt
+                .state_store
+                .disk
+                .as_ref()
+                .unwrap()
+                .tier
+                .manager
+                .stats()
+                .enqueued
+                .saturating_sub(enqueued_before_2);
+            let kv_c = count_kv_on_disk(&inner, id_c);
+            let kv_wb2 = count_kv_on_disk(&inner, id_wb2);
+            assert_eq!(
+                kv_c, 1,
+                "engine.tick must capture id_c's 1 missing KV block"
+            );
+            assert_eq!(
+                kv_wb2, 1,
+                "WriteBehind::step must capture only the remaining 1 KV block of the shared budget"
+            );
+            assert_eq!(
+                kv_c + kv_wb2,
+                CUDA_ACTIVE_CHAIN_CAPTURES_PER_TICK,
+                "combined KV captures across engine.tick + WriteBehind::step must equal budget (2)"
+            );
+            assert_eq!(
+                enqueued_delta,
+                CUDA_ACTIVE_CHAIN_CAPTURES_PER_TICK as u64 + 1,
+                "total enqueues must be 1 KV (id_c) + 1 state blob (id_wb2) + 1 KV (id_wb2)"
+            );
+        }
+
+        // Settle `id_c` and `id_wb2` before Case 3.
+        {
+            let dl = Instant::now() + Duration::from_secs(10);
+            let now = inner.governor_now();
+            let rt = inner.paged.as_mut().unwrap();
+            while rt
+                .state_store
+                .store
+                .get(id_c)
+                .and_then(|e| e.disk())
+                .is_some_and(|c| !c.landed || c.chain_owed)
+                || rt
+                    .state_store
+                    .store
+                    .get(id_wb2)
+                    .and_then(|e| e.disk())
+                    .is_some_and(|c| !c.landed || c.chain_owed)
+            {
+                let _ = rt
+                    .state_store
+                    .tick(&rt.coordinator, super::Tick::Wait { deadline: dl });
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            rt.state_store.disk.as_mut().unwrap().write_behind.step(
+                &mut (),
+                now,
+                0,
+                false,
+                true,
+                |_, _| false,
+                |_, _| false,
+                |_, _, _| crate::disk_tier::state_disk::PersistStatus::Durable,
+            );
+        }
+
+        // Case 3 (0 + 2 = 2) with nonzero `command_pages: 4`:
+        // No owed chain for `engine.tick`; only a due WriteBehind point `id_wb3` with 6 missing KV
+        // blocks. `WriteBehind::step` itself must still cap captures at 2 (not burst all 6).
+        let id_wb3 = publish(&mut inner, 5, &tokens_wb3, true);
+        inner.paged.as_mut().unwrap().last_cuda_active_disk_tick =
+            Some(Instant::now() - CUDA_ACTIVE_FULL_TICK_INTERVAL - Duration::from_millis(10));
+        inner.tick_state_disk_with_host_metal(super::Tick::Full { command_pages: 4 }, false, false);
+        assert!(
+            inner
+                .paged
+                .as_ref()
+                .unwrap()
+                .state_store
+                .disk
+                .as_ref()
+                .unwrap()
+                .tier
+                .manager
+                .drain(Duration::from_secs(5))
+        );
+        assert_eq!(
+            count_kv_on_disk(&inner, id_wb3),
+            CUDA_ACTIVE_CHAIN_CAPTURES_PER_TICK,
+            "WriteBehind::step alone under nonzero command_pages must still cap captures at 2"
+        );
+
+        let _ = inner.close_state_disk(Instant::now() + Duration::from_secs(5));
+        let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn claim_step_rows_grows_extent_backed_swa_pool_inside_governor_scope() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
+            return;
+        }
+        use crate::cache_limit::CacheLimitCoordinator;
+        use crate::disk_tier::CacheDisk;
+        use crate::engine::governor::governor::Governor;
+        use crate::engine::governor::host::Pressure;
+        use crate::engine::hybrid_scheduler::HybridSchedulerBackend;
+        use crate::engine::memory_plan::LiveMemory;
+        use crate::engine::scheduler::{StepKind, StepPlan, StepRow};
+        use crate::models::inkling2::kv_cache::{
+            Inkling2KVCacheCoordinator, default_inkling2_kv_format,
+        };
+        use crate::models::inkling2::memory::evaluate_inkling2_plan;
+        use crate::models::inkling2::model::Inkling2Inner;
+        use crate::models::inkling2::paged_forward::Inkling2PagedRuntime;
+        use crate::transformer::Activations;
+
+        let mut inner = build_synthetic_dflash2_inner_with_window(256, Some(20), 64, 4);
+        let recency = Arc::clone(&inner.cache_recency);
+        let plan_mem = evaluate_inkling2_plan(
+            "Inkling2-swa-scope-test",
+            &inner.config,
+            default_inkling2_kv_format(),
+            LiveMemory {
+                working_set_bytes: 4u64 << 30,
+                active_bytes: 64u64 << 20,
+                registered_pool_bytes: 0,
+            },
+            None,
+            Some(256),
+            4,
+            CacheDisk::Off,
+            None,
+        )
+        .expect("evaluate_inkling2_plan");
+        assert!(
+            plan_mem.swa_runway_blocks < plan_mem.swa_max_blocks,
+            "test requires extent-grown SWA runway ({}) < max ({})",
+            plan_mem.swa_runway_blocks,
+            plan_mem.swa_max_blocks
+        );
+
+        let hc = Arc::new(CacheLimitCoordinator::new_for_test());
+        let io = PressureGovernorIo::new(Arc::clone(&hc), 64 << 20, Pressure::Normal);
+        let gov: &'static Governor = Box::leak(Box::new(Governor::new(
+            Arc::clone(&io) as Arc<dyn crate::engine::governor::governor::GovernorIo>
+        )));
+        let model_id = 0x5A0A_0001u64;
+        let (guard, kv) = Inkling2KVCacheCoordinator::new_with_memory_plan(
+            &inner.config,
+            &plan_mem,
+            model_id,
+            gov,
+            Arc::clone(&recency),
+            Activations::Auto,
+        )
+        .expect("new_with_memory_plan");
+        inner.memory_plan = Some(plan_mem.memory_plan);
+        inner.memory_registration = Some(guard);
+        inner.paged = Some(Inkling2PagedRuntime::from_coordinator(
+            kv,
+            plan_mem.max_chunk,
+            recency,
+        ));
+
+        let mut sched = Inkling2SchedulerState::new(inner).expect("scheduler");
+        let (tx, mut rx) = mpsc::unbounded_channel::<Inkling2Cmd>();
+        let (reply, _done_rx) = tokio::sync::oneshot::channel();
+        let cfg = ChatConfig {
+            max_new_tokens: Some(32),
+            enable_mtp: Some(false),
+            reasoning_effort: Some("none".to_string()),
+            reuse_cache: Some(true),
+            cache_owner_id: Some("swa-scope-active".to_string()),
+            ..ChatConfig::default()
+        };
+        tx.send(Inkling2Cmd::Chat(Box::new(ChatCmd::SessionStart {
+            messages: vec![ChatMessage {
+                role: "user".to_string(),
+                content: "hi".to_string(),
+                tool_calls: None,
+                tool_call_id: None,
+                is_error: None,
+                reasoning_content: None,
+                thinking_enabled: None,
+                images: None,
+                audio: None,
+            }],
+            config: cfg,
+            reply,
+            cancelled: Arc::new(AtomicBool::new(false)),
+        })))
+        .expect("send SessionStart");
+        let _ = sched.drive(&mut rx);
+        let seq_active = *sched
+            .owner_sequences
+            .get("swa-scope-active")
+            .expect("active owner seq");
+        assert!(
+            sched.running_turn(seq_active).is_some(),
+            "test precondition: seq_active must remain running after prefill"
+        );
+
+        // Saturate all remaining free blocks in Group 1's initial runway with active peers so
+        // `ensure_swa_headroom_for_total` MUST call `swa.try_grow_pool(shortfall)` inside
+        // `claim_step_rows` when `seq_active` advances by 64 tokens.
+        let (swa_before, cur_pos) = {
+            let rt = sched.inner.paged.as_mut().unwrap();
+            let cur = rt.coordinator.request_token_count_all(seq_active).unwrap();
+            let swa_before = {
+                let swa = rt.coordinator.sliding_adapter_mut().unwrap();
+                let before = swa.block_telemetry().unwrap().total_blocks;
+                let fill_toks = vec![11u32; 32];
+                let mut next_peer = 500u32;
+                let mut peers = Vec::new();
+                while swa.block_telemetry().unwrap().free_blocks > 0 {
+                    assert!(next_peer < 1000, "SWA free_blocks did not drain");
+                    swa.begin_request(next_peer).unwrap();
+                    swa.record_tokens(&fill_toks).unwrap();
+                    peers.push(next_peer);
+                    next_peer += 1;
+                }
+                swa.activate_request(seq_active).unwrap();
+                (before, peers)
+            };
+            for peer in swa_before.1 {
+                rt.active_scheduled_seqs.insert(peer);
+            }
+            (swa_before.0, cur)
+        };
+
+        // Call `claim_step_rows` OUTSIDE any Governor `Scope` (matching `plan_and_claim`):
+        // SWA pool growth must enter `seq_active`'s Governor claim scope and grow cleanly with
+        // zero `Failure::OutsideScope` refusal!
+        assert!(
+            gov.scope_claim().is_none(),
+            "test precondition: claim_step_rows must start outside any Governor Scope"
+        );
+        let denied_before = gov.snapshot().denied_reservations;
+        let step_plan = StepPlan {
+            global_step: 2,
+            rows: vec![StepRow {
+                seq_id: seq_active,
+                kind: StepKind::Prefill,
+                token_start: cur_pos,
+                num_tokens: 64,
+                cancel_snapshot: false,
+            }],
+            contended: false,
+            leader_cut: None,
+            prefill_pass_ms: None,
+        };
+        let claims = Inkling2Inner::claim_step_rows(&mut sched, &step_plan);
+        assert!(
+            claims.grants.iter().all(Option::is_none),
+            "planned row must be granted"
+        );
+        let swa_after = sched
+            .inner
+            .paged
+            .as_ref()
+            .unwrap()
+            .coordinator
+            .sliding_adapter()
+            .unwrap()
+            .block_telemetry()
+            .unwrap()
+            .total_blocks;
+        assert!(
+            swa_after > swa_before,
+            "claim_step_rows must grow extent-backed SWA pool inside Governor Scope ({swa_before} -> {swa_after})"
+        );
+        assert_eq!(
+            gov.snapshot().denied_reservations,
+            denied_before,
+            "SWA pool growth inside claim_step_rows must not trigger Governor refusal / OutsideScope"
+        );
     }
 }
 

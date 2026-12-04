@@ -807,6 +807,25 @@ fn worker(shared: &Shared, src: &dyn ReadAt, path: &Path) {
     }
 }
 
+/// Open a GGUF file for large sequential reads. On Windows, passes
+/// `FILE_FLAG_SEQUENTIAL_SCAN` so the Cache Manager aggressively prefetches
+/// and recycles pages behind the read cursor.
+pub(crate) fn open_file(path: &Path) -> std::io::Result<std::fs::File> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_SEQUENTIAL_SCAN;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_SEQUENTIAL_SCAN)
+            .open(path)
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::File::open(path)
+    }
+}
+
 #[cfg(target_os = "macos")]
 pub(crate) fn set_nocache(file: &std::fs::File) -> std::io::Result<()> {
     use std::os::fd::AsRawFd;
@@ -1362,5 +1381,20 @@ mod tests {
         assert!(slow_disk_rate(8 << 30, 0.1).is_none());
         assert!(slow_disk_rate(8 << 30, 1.0).is_some());
         assert!(slow_disk_rate(8 << 30, 0.0).is_none());
+    }
+
+    #[test]
+    fn open_file_reads_contents() {
+        let data: Vec<u8> = (0..65_536u32)
+            .map(|i| ((i * 31 + 7) & 0xff) as u8)
+            .collect();
+        let path = std::env::temp_dir().join(format!("gguf-open-seq-{}.bin", uuid::Uuid::new_v4()));
+        std::fs::write(&path, &data).unwrap();
+        let file = open_file(&path).unwrap();
+        let mut got = vec![0u8; data.len()];
+        file.read_exact_at(&mut got, 0).unwrap();
+        drop(file);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(got, data);
     }
 }

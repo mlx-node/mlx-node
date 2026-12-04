@@ -1769,10 +1769,10 @@ __global__ __launch_bounds__(256, 4) void ink2_sconv_k4_residual_cuda(
 )cuda"
 R"cuda(
 // ============================================================================
-// 5. High-Occupancy Small-N BF16 Projection (N in 1..=128, M in 1..=16, K%8==0)
-//    Fixes sink_proj [24, 2304] and kv_conv_proj [32, 2304]: 1 CTA per output
-//    row with cache-streaming 128-bit weight loads and exact FP32 accumulation.
-//    Grid: dim3(N, 1, 1), Block: dim3(32, NUM_WARPS, 1).
+// 5. High-Occupancy Small-N BF16 Projection (N in 1..=128, M in 1..=32, K%8==0)
+//    Fixes sink_proj [24, 2304] and kv_conv_proj [32, 2304]: 1 CTA per (output row, M-tile)
+//    with cache-streaming 128-bit weight loads and exact FP32 accumulation.
+//    Grid: dim3(N, (M + M_CAP - 1) / M_CAP, 1), Block: dim3(32, NUM_WARPS, 1).
 // ============================================================================
 template <int M_CAP, int NUM_WARPS>
 __global__ __launch_bounds__(NUM_WARPS * 32, M_CAP <= 8 ? 4 : 2) void ink2_small_bf16_proj_cuda(
@@ -1783,9 +1783,12 @@ __global__ __launch_bounds__(NUM_WARPS * 32, M_CAP <= 8 ? 4 : 2) void ink2_small
     int N,
     int K) {
   const int n = static_cast<int>(blockIdx.x);
-  if (n >= N) {
+  const int m_base = static_cast<int>(blockIdx.y) * M_CAP;
+  const int m_rem = M - m_base;
+  if (n >= N || m_rem <= 0) {
     return;
   }
+  const int m_cnt = (m_rem < M_CAP) ? m_rem : M_CAP;
   const int lane = static_cast<int>(threadIdx.x);
   const int warp = static_cast<int>(threadIdx.y);
   const int kv_end = K >> 3;
@@ -1806,8 +1809,9 @@ __global__ __launch_bounds__(NUM_WARPS * 32, M_CAP <= 8 ? 4 : 2) void ink2_small
     const float2 w3 = __bfloat1622float2(wb[3]);
 #pragma unroll
     for (int m = 0; m < M_CAP; ++m) {
-      if (m < M) {
-        const uint4 xv = reinterpret_cast<const uint4*>(x + static_cast<size_t>(m) * K)[kv];
+      if (m < m_cnt) {
+        const uint4 xv =
+            reinterpret_cast<const uint4*>(x + static_cast<size_t>(m_base + m) * K)[kv];
         const __nv_bfloat162* xb = reinterpret_cast<const __nv_bfloat162*>(&xv);
         const float2 x0 = __bfloat1622float2(xb[0]);
         const float2 x1 = __bfloat1622float2(xb[1]);
@@ -1822,7 +1826,7 @@ __global__ __launch_bounds__(NUM_WARPS * 32, M_CAP <= 8 ? 4 : 2) void ink2_small
   __shared__ float s_acc[NUM_WARPS][M_CAP];
 #pragma unroll
   for (int m = 0; m < M_CAP; ++m) {
-    if (m < M) {
+    if (m < m_cnt) {
       const float v = ink2_warp_sum(acc[m]);
       if (lane == 0) {
         s_acc[warp][m] = v;
@@ -1831,13 +1835,13 @@ __global__ __launch_bounds__(NUM_WARPS * 32, M_CAP <= 8 ? 4 : 2) void ink2_small
   }
   __syncthreads();
 
-  if (warp == 0 && lane < M) {
+  if (warp == 0 && lane < m_cnt) {
     float sum = 0.0f;
 #pragma unroll
     for (int ww = 0; ww < NUM_WARPS; ++ww) {
       sum += s_acc[ww][lane];
     }
-    out[static_cast<size_t>(lane) * N + n] = __float2bfloat16_rn(sum);
+    out[static_cast<size_t>(m_base + lane) * N + n] = __float2bfloat16_rn(sum);
   }
 }
 

@@ -227,13 +227,15 @@ thread_local! {
 }
 
 /// The writer's queue depth and its free-space reserve over a volume whose
-/// floor is `floor`.
-fn writer_shape(floor: u64) -> (usize, u64) {
+/// floor is `floor`. `queue_depth` lets small-page families (e.g. Inkling2)
+/// opt into deeper write-behind pipelining without enlarging global staging
+/// budgets for large-page models.
+fn writer_shape(queue_depth: Option<usize>, floor: u64) -> (usize, u64) {
     #[cfg(test)]
     if let Some(shape) = TEST_WRITER.with(std::cell::Cell::get) {
         return shape;
     }
-    (DEFAULT_QUEUE_DEPTH, floor)
+    (queue_depth.unwrap_or(DEFAULT_QUEUE_DEPTH).max(1), floor)
 }
 
 #[cfg(target_os = "macos")]
@@ -1616,6 +1618,18 @@ pub(crate) fn open_disk_tier(
     identity: impl FnOnce() -> Option<PersistentIdentity>,
     state_bytes: u64,
 ) -> Option<Arc<DiskTier>> {
+    open_disk_tier_with_queue_depth(options, identity, state_bytes, None)
+}
+
+/// Like [`open_disk_tier`], allowing small-page families (e.g. Inkling2) to
+/// opt into a deeper cold-writer queue without altering `DEFAULT_QUEUE_DEPTH`
+/// for large-page models.
+pub(crate) fn open_disk_tier_with_queue_depth(
+    options: &DiskTierOptions,
+    identity: impl FnOnce() -> Option<PersistentIdentity>,
+    state_bytes: u64,
+    queue_depth: Option<usize>,
+) -> Option<Arc<DiskTier>> {
     // The cache root's caches nobody holds, looked at once: room an
     // automatic persistent tier may take; after the open, which holds this
     // start's own, the stale ones go whatever the tier, and the rest share a
@@ -1624,7 +1638,7 @@ pub(crate) fn open_disk_tier(
         .cache_root()
         .map_or_else(Vec::new, |root| idle_caches(&root));
     let tier = (options.cache_disk != CacheDisk::Off)
-        .then(|| open_tier(options, identity, state_bytes, &caches))
+        .then(|| open_tier(options, identity, state_bytes, &caches, queue_depth))
         .flatten();
     let mut others = remove_stale(caches);
     if let Some(tier) = tier.as_ref().filter(|tier| tier.persistent) {
@@ -1665,6 +1679,7 @@ fn open_tier(
     identity: impl FnOnce() -> Option<PersistentIdentity>,
     state_bytes: u64,
     caches: &[Idle],
+    queue_depth: Option<usize>,
 ) -> Option<Arc<DiskTier>> {
     let persistent = options.reads_identity().then(identity).flatten();
     let temp_root = options.temp_root();
@@ -1686,7 +1701,14 @@ fn open_tier(
                     .then(|| automatic_disk_refusal(root_volume.as_ref(), held, minimum))
                     .flatten();
                 if root_refusal.is_none() {
-                    match open_persistent(options, &root, identity, held, root_volume.as_ref()) {
+                    match open_persistent(
+                        options,
+                        &root,
+                        identity,
+                        held,
+                        root_volume.as_ref(),
+                        queue_depth,
+                    ) {
                         Ok(tier) => return Some(tier),
                         Err(line) => tracing::warn!("{line}"),
                     }
@@ -1716,7 +1738,7 @@ fn open_tier(
     if let Some(root) = root_refusal {
         tracing::warn!("Persistent cache off: {root}; the SSD cache keeps temporary files.");
     }
-    match open_temporary(options, &temp_root, temp_volume.as_ref()) {
+    match open_temporary(options, &temp_root, temp_volume.as_ref(), queue_depth) {
         Ok(tier) => Some(tier),
         Err(error) => {
             tracing::warn!(
@@ -1731,10 +1753,14 @@ fn open_temporary(
     options: &DiskTierOptions,
     temp_root: &Path,
     volume: Option<&Volume>,
+    queue_depth: Option<usize>,
 ) -> Result<Arc<DiskTier>, String> {
     let limit = tier_limit(options.cache_disk, volume, 0);
     let (dir, lock) = make_temp_dir(temp_root)?;
-    let (depth, reserve) = writer_shape(volume.map_or(0, |volume| disk_floor_bytes(volume.size)));
+    let (depth, reserve) = writer_shape(
+        queue_depth,
+        volume.map_or(0, |volume| disk_floor_bytes(volume.size)),
+    );
     let manager = match ColdCacheManager::open_at(dir.clone(), limit, reserve, depth) {
         Ok(manager) => manager,
         Err(error) => {
@@ -1768,6 +1794,7 @@ fn open_persistent(
     identity: PersistentIdentity,
     held: u64,
     volume: Option<&Volume>,
+    queue_depth: Option<usize>,
 ) -> Result<Arc<DiskTier>, String> {
     let (dir, lock) = match open_persistent_dir(root, &identity.namespace) {
         PersistentOpen::Open { dir, lock } => (dir, lock),
@@ -1785,7 +1812,10 @@ fn open_persistent(
         }
     };
     let limit = tier_limit(options.cache_disk, volume, held);
-    let (depth, reserve) = writer_shape(volume.map_or(0, |volume| disk_floor_bytes(volume.size)));
+    let (depth, reserve) = writer_shape(
+        queue_depth,
+        volume.map_or(0, |volume| disk_floor_bytes(volume.size)),
+    );
     let manager =
         ColdCacheManager::open_at(dir.clone(), limit, reserve, depth).map_err(|error| {
             format!("Persistent cache disabled ({error}); this process keeps a temporary cache.")
@@ -1916,6 +1946,17 @@ mod mode_tests {
         assert_eq!(drop_handle.mode(), "temp");
         drop(drop_tier);
         assert_eq!(drop_handle.mode(), "off");
+    }
+
+    #[test]
+    fn writer_shape_honors_default_and_override_queue_depth() {
+        let prev = TEST_WRITER.with(|cell| cell.replace(None));
+        let default_shape = writer_shape(None, 4096);
+        let custom_shape = writer_shape(Some(32), 4096);
+        TEST_WRITER.with(|cell| cell.set(prev));
+        assert_eq!(DEFAULT_QUEUE_DEPTH, 8);
+        assert_eq!(default_shape, (8, 4096));
+        assert_eq!(custom_shape, (32, 4096));
     }
 }
 

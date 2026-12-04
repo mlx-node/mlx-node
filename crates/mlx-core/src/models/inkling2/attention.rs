@@ -408,7 +408,7 @@ pub(crate) fn try_forward_q8_pair_cuda(
     }
     let m_k = x_k.size()? as i64 / k_dim;
     let m_v = x_v.size()? as i64 / k_dim;
-    if !(1..=16).contains(&m_k) || m_v != m_k {
+    if !(1..=32).contains(&m_k) || m_v != m_k {
         return Ok(None);
     }
     let n_k = qk.get_weight().shape_at(0)?;
@@ -431,7 +431,7 @@ pub(crate) fn try_forward_q8_pair_cuda(
 }
 
 /// Paired single-launch CUDA BF16 (`LinearProj::Standard`, bias-free) projection for
-/// independent `(x0 @ W0^T, x1 @ W1^T)` when `M in 1..=16`, matching `N`, and `K % 8 == 0`.
+/// independent `(x0 @ W0^T, x1 @ W1^T)` when `M in 1..=32`, matching `N`, and `K % 8 == 0`.
 pub(crate) fn try_forward_bf16_pair_cuda(
     x0: &MxArray,
     proj0: &LinearProj,
@@ -466,7 +466,7 @@ pub(crate) fn try_forward_bf16_pair_cuda(
     }
     let m0 = x0.size()? as i64 / k_dim;
     let m1 = x1.size()? as i64 / k_dim;
-    if !(1..=16).contains(&m0) || m1 != m0 {
+    if !(1..=32).contains(&m0) || m1 != m0 {
         return Ok(None);
     }
     let n0 = w0.shape_at(0)?;

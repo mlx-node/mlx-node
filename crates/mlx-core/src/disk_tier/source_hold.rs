@@ -65,7 +65,7 @@ pub(crate) fn open_disk_tier_with_source(
     let root = options.cache_root();
     let mut caches = root.as_deref().map_or_else(Vec::new, idle_caches);
     let tier = (options.cache_disk != CacheDisk::Off)
-        .then(|| open_tier(options, identity, state_bytes, &caches))
+        .then(|| open_tier(options, identity, state_bytes, &caches, None))
         .flatten();
     if let (Some(tier), Some(root)) = (tier.as_ref().filter(|tier| tier.persistent), root)
         && let Some(source) = source()

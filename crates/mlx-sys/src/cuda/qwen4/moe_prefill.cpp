@@ -60,22 +60,65 @@ class Qwen4MoePrefillCuda final : public UnaryPrimitive {
 
     out.set_data(cu::malloc_async(out.nbytes(), encoder));
 
-    auto& ws = get_prefill_workspace(
-        encoder.device().cuda_device(), stream().index);
-    ws.ensure(M, P, max_tiles, encoder);
-    const array& sorted_pairs = *ws.sorted_pairs;
-    const array& inv_perm = *ws.inv_perm;
-    const array& tile_expert = *ws.tile_expert;
-    const array& tile_begin = *ws.tile_begin;
-    const array& tile_end = *ws.tile_end;
-    const array& num_tiles = *ws.num_tiles;
-    const array& xq = *ws.xq;
-    const array& x_scales = *ws.x_scales;
-    const array& x_qsums = *ws.x_qsums;
-    const array& mid_q = *ws.mid_q;
-    const array& mid_sc = *ws.mid_sc;
-    const array& mid_qsum = *ws.mid_qsum;
-    const array& down_out = *ws.down_out;
+    const int cuda_dev = encoder.device().cuda_device();
+    auto& ws = get_prefill_workspace(cuda_dev, stream().index);
+    uint64_t my_gen = 0;
+    std::optional<array> sorted_pairs_ref;
+    std::optional<array> inv_perm_ref;
+    std::optional<array> tile_expert_ref;
+    std::optional<array> tile_begin_ref;
+    std::optional<array> tile_end_ref;
+    std::optional<array> num_tiles_ref;
+    std::optional<array> xq_ref;
+    std::optional<array> x_scales_ref;
+    std::optional<array> x_qsums_ref;
+    std::optional<array> mid_q_ref;
+    std::optional<array> mid_sc_ref;
+    std::optional<array> mid_qsum_ref;
+    std::optional<array> down_out_ref;
+    {
+      std::lock_guard<std::mutex> lk(ws.mu);
+      ws.ensure_locked(M, P, max_tiles, encoder);
+      my_gen = ++ws.use_gen;
+      sorted_pairs_ref = ws.sorted_pairs;
+      inv_perm_ref = ws.inv_perm;
+      tile_expert_ref = ws.tile_expert;
+      tile_begin_ref = ws.tile_begin;
+      tile_end_ref = ws.tile_end;
+      num_tiles_ref = ws.num_tiles;
+      xq_ref = ws.xq;
+      x_scales_ref = ws.x_scales;
+      x_qsums_ref = ws.x_qsums;
+      mid_q_ref = ws.mid_q;
+      mid_sc_ref = ws.mid_sc;
+      mid_qsum_ref = ws.mid_qsum;
+      down_out_ref = ws.down_out;
+    }
+    encoder.add_completed_handler([&ws, my_gen]() {
+      std::lock_guard<std::mutex> lk(ws.mu);
+      if (ws.use_gen == my_gen) {
+        ws.reset_locked();
+      }
+    });
+
+    const array& sorted_pairs = *sorted_pairs_ref;
+    const array& inv_perm = *inv_perm_ref;
+    const array& tile_expert = *tile_expert_ref;
+    const array& tile_begin = *tile_begin_ref;
+    const array& tile_end = *tile_end_ref;
+    const array& num_tiles = *num_tiles_ref;
+    const array& xq = *xq_ref;
+    const array& x_scales = *x_scales_ref;
+    const array& x_qsums = *x_qsums_ref;
+    const array& mid_q = *mid_q_ref;
+    const array& mid_sc = *mid_sc_ref;
+    const array& mid_qsum = *mid_qsum_ref;
+    const array& down_out = *down_out_ref;
+
+    const int max_hot_tiles = (P > kColdMax)
+        ? (std::min(num_experts_, P / (kColdMax + 1)) + P / kBmHot)
+        : 0;
+    const int max_cold_tiles = std::min(num_experts_, P);
 
     // 1. Counting-sort routes + build split hot (BM=64) / cold (BM=32) tile table
     {
@@ -127,8 +170,8 @@ class Qwen4MoePrefillCuda final : public UnaryPrimitive {
           k_quant, dim3(grid_x, 1, 1), dim3(256, 1, 1), {}, 0, args.args());
     }
 
-    // 3A. Grouped prefill gate + up + SwiGLU -- hot tiles [0, num_hot) (BM=64)
-    {
+    // 3A. Grouped prefill gate + up + SwiGLU -- hot tiles [0, num_hot) (BM=64, persistent)
+    if (max_hot_tiles > 0) {
       encoder.set_input_array(wg);
       encoder.set_input_array(sg);
       encoder.set_input_array(bg);
@@ -150,6 +193,9 @@ class Qwen4MoePrefillCuda final : public UnaryPrimitive {
           encoder.device(), qwen4_moe_prefill_source,
           mode_gu_ == 0 ? "qwen4_moe_prefill_gate_up_swiglu_bm64<0, true>"
                         : "qwen4_moe_prefill_gate_up_swiglu_bm64<1, true>");
+      ensure_smem_carveout(k_gu_hot, 100);
+      const uint32_t grid_x = moe_persistent_grid(
+          k_gu_hot, cuda_dev, max_hot_tiles * (kDff / 64), 128);
       cu::KernelArgs args;
       args.append(wg);
       args.append(sg);
@@ -172,12 +218,11 @@ class Qwen4MoePrefillCuda final : public UnaryPrimitive {
       args.append<int32_t>(kH);
       args.append<int32_t>(top_k_);
       encoder.add_kernel_node_raw(
-          k_gu_hot, dim3(kDff / 64, max_tiles, 1), dim3(32, 4, 1), {}, 0,
-          args.args());
+          k_gu_hot, dim3(grid_x, 1, 1), dim3(32, 4, 1), {}, 0, args.args());
     }
 
-    // 3B. Grouped prefill gate + up + SwiGLU -- cold tiles [num_hot, total) (BM=32)
-    {
+    // 3B. Grouped prefill gate + up + SwiGLU -- cold tiles [num_hot, total) (BM=32, persistent)
+    if (max_cold_tiles > 0) {
       encoder.set_input_array(wg);
       encoder.set_input_array(sg);
       encoder.set_input_array(bg);
@@ -199,6 +244,9 @@ class Qwen4MoePrefillCuda final : public UnaryPrimitive {
           encoder.device(), qwen4_moe_prefill_source,
           mode_gu_ == 0 ? "qwen4_moe_prefill_gate_up_swiglu_bm32<0, true>"
                         : "qwen4_moe_prefill_gate_up_swiglu_bm32<1, true>");
+      ensure_smem_carveout(k_gu_cold, 100);
+      const uint32_t grid_x = moe_persistent_grid(
+          k_gu_cold, cuda_dev, max_cold_tiles * (kDff / 64), 128);
       cu::KernelArgs args;
       args.append(wg);
       args.append(sg);
@@ -221,12 +269,11 @@ class Qwen4MoePrefillCuda final : public UnaryPrimitive {
       args.append<int32_t>(kH);
       args.append<int32_t>(top_k_);
       encoder.add_kernel_node_raw(
-          k_gu_cold, dim3(kDff / 64, num_experts_, 1), dim3(32, 4, 1), {}, 0,
-          args.args());
+          k_gu_cold, dim3(grid_x, 1, 1), dim3(32, 4, 1), {}, 0, args.args());
     }
 
-    // 4. Grouped prefill INT8 Tensor-Core down projection (BM=64 Q5_1 or Q8_0, BK=128)
-    {
+    // 4A. Hot INT8 Tensor-Core down projection -- hot tiles [0, num_hot) (BM=64, persistent)
+    if (max_hot_tiles > 0) {
       encoder.set_input_array(wd);
       encoder.set_input_array(sd);
       encoder.set_input_array(bd);
@@ -238,12 +285,14 @@ class Qwen4MoePrefillCuda final : public UnaryPrimitive {
       encoder.set_input_array(tile_end);
       encoder.set_input_array(num_tiles);
       encoder.set_output_array(down_out);
-      const char* dn_entry = (bits_dn_ == 5)
-          ? "qwen4_moe_prefill_down_bm64_i8<5>"
-          : "qwen4_moe_prefill_down_bm64_i8<8>";
-      const dim3 dn_block(32, 4, 1);
-      auto k_dn = cu::jit_kernel(
-          encoder.device(), qwen4_moe_prefill_source, dn_entry);
+      const char* dn_hot_entry = (bits_dn_ == 5)
+          ? "qwen4_moe_prefill_down_bm64_i8<5, true>"
+          : "qwen4_moe_prefill_down_bm64_i8<8, true>";
+      auto k_dn_hot = cu::jit_kernel(
+          encoder.device(), qwen4_moe_prefill_source, dn_hot_entry);
+      ensure_smem_carveout(k_dn_hot, 100);
+      const uint32_t grid_x = moe_persistent_grid(
+          k_dn_hot, cuda_dev, max_hot_tiles * (kH / 64), 128);
       cu::KernelArgs args;
       args.append(wd);
       args.append(sd);
@@ -259,11 +308,58 @@ class Qwen4MoePrefillCuda final : public UnaryPrimitive {
       args.append<int32_t>(kH);
       args.append<int32_t>(kDff);
       encoder.add_kernel_node_raw(
-          k_dn, dim3(kH / 64, max_tiles, 1), dn_block, {}, 0, args.args());
+          k_dn_hot, dim3(grid_x, 1, 1), dim3(32, 4, 1), {}, 0, args.args());
+    }
+
+    // 4B. Cold INT8 Tensor-Core down projection -- cold tiles [num_hot, total) (BM=32, persistent)
+    if (max_cold_tiles > 0) {
+      encoder.set_input_array(wd);
+      encoder.set_input_array(sd);
+      encoder.set_input_array(bd);
+      encoder.set_input_array(mid_q);
+      encoder.set_input_array(mid_sc);
+      encoder.set_input_array(mid_qsum);
+      encoder.set_input_array(tile_expert);
+      encoder.set_input_array(tile_begin);
+      encoder.set_input_array(tile_end);
+      encoder.set_input_array(num_tiles);
+      encoder.set_output_array(down_out);
+      const char* dn_cold_entry = (bits_dn_ == 5)
+          ? "qwen4_moe_prefill_down_bm32_i8<5, true>"
+          : "qwen4_moe_prefill_down_bm32_i8<8, true>";
+      auto k_dn_cold = cu::jit_kernel(
+          encoder.device(), qwen4_moe_prefill_source, dn_cold_entry);
+      ensure_smem_carveout(k_dn_cold, 100);
+      const uint32_t grid_x = moe_persistent_grid(
+          k_dn_cold, cuda_dev, max_cold_tiles * (kH / 64), 128);
+      cu::KernelArgs args;
+      args.append(wd);
+      args.append(sd);
+      args.append(bd);
+      args.append(mid_q);
+      args.append(mid_sc);
+      args.append(mid_qsum);
+      args.append(tile_expert);
+      args.append(tile_begin);
+      args.append(tile_end);
+      args.append(num_tiles);
+      args.append(down_out);
+      args.append<int32_t>(kH);
+      args.append<int32_t>(kDff);
+      encoder.add_kernel_node_raw(
+          k_dn_cold, dim3(grid_x, 1, 1), dim3(32, 4, 1), {}, 0, args.args());
     }
 
     // 5. Deterministic vectorized sorted combine v2 (+ optional shared add)
     {
+      std::optional<array> shared_out;
+      std::optional<array> shared_gate;
+      if (add_shared_) {
+        shared_out.emplace(
+            cu::ensure_row_contiguous_aligned<16>(inputs[12], stream(), encoder));
+        shared_gate.emplace(
+            cu::ensure_row_contiguous_aligned<2>(inputs[13], stream(), encoder));
+      }
       encoder.set_input_array(down_out);
       encoder.set_input_array(scores);
       encoder.set_input_array(inv_perm);
@@ -272,14 +368,10 @@ class Qwen4MoePrefillCuda final : public UnaryPrimitive {
       args.append(scores);
       args.append(inv_perm);
       if (add_shared_) {
-        array shared_out =
-            cu::ensure_row_contiguous_aligned<16>(inputs[12], stream(), encoder);
-        array shared_gate =
-            cu::ensure_row_contiguous_aligned<2>(inputs[13], stream(), encoder);
-        encoder.set_input_array(shared_out);
-        encoder.set_input_array(shared_gate);
-        args.append(shared_out);
-        args.append(shared_gate);
+        encoder.set_input_array(*shared_out);
+        encoder.set_input_array(*shared_gate);
+        args.append(*shared_out);
+        args.append(*shared_gate);
       } else {
         args.append<CUdeviceptr>(0);
         args.append<CUdeviceptr>(0);

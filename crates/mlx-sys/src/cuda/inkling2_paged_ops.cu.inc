@@ -2057,8 +2057,8 @@ extern "C" __global__ void ink2_paged_kv_path_commit_cuda(
 )cuda"
 R"cuda(
 // ============================================================================
-// 12. ink2_block_attn_res_cuda (1..=8 sources, 1..=4 queries, optional addend & norm)
-// Grid: dim3(rows, 1, 1), Block: dim3(256, 1, 1)
+// 12. ink2_block_attn_res_cuda (1..=8 sources, 1..=65535 queries, optional addend & norm)
+// Grid: dim3(rows, num_queries, 1), Block: dim3(288 or 256, 1, 1)
 // ============================================================================
 struct Ink2BlockAttnResParams {
   u32_t rows;
@@ -2174,9 +2174,10 @@ struct InkBarCache5<false> {
 };
 )cuda"
 R"cuda(
-// Fast 288-thread (9-warp) 1-pass uint4 Block AttnRes (D%8==0, D<=2304, Q<=4).
-// Grid: dim3(rows, 1, 1), Block: dim3(288, 1, 1).
-// Reads K sources ONCE across all Q queries and caches K<=5 in registers (0 Pass-2 reads!).
+// Fast 288-thread (9-warp) 1-pass uint4 Block AttnRes (D%8==0, D<=2304, Q in 1..=65535).
+// Grid: dim3(rows, num_queries, 1), Block: dim3(288, 1, 1).
+// Each CTA handles 1 (row, q_idx) pair, caching K<=5 sources in registers (0 Pass-2 reads!)
+// and keeping 0-ULP bit-for-bit parity between Q=1 and batched Q>1 (e.g. Q=48 cross-pass).
 template <bool OutF32, bool AllBf16>
 __global__ __launch_bounds__(288, AllBf16 ? 4 : 2) void ink2_block_attn_res_u8_cuda(
     const u8_t* __restrict__ s0,
@@ -2193,14 +2194,15 @@ __global__ __launch_bounds__(288, AllBf16 ? 4 : 2) void ink2_block_attn_res_u8_c
     void* __restrict__ out,
     Ink2BlockAttnResParams params) {
   __shared__ float tg_sq[8][9];
-  __shared__ float tg_dot[4][8][9];
+  __shared__ float tg_dot[8][9];
   __shared__ float tg_inv_rms[8];
-  __shared__ float tg_probs[4][8];
+  __shared__ float tg_probs[8];
   __shared__ float tg_msq[9];
   __shared__ float tg_mix_inv;
 
   const u32_t row = blockIdx.x;
-  if (row >= params.rows) {
+  const u32_t q_idx = blockIdx.y;
+  if (row >= params.rows || q_idx >= params.num_queries) {
     return;
   }
   const u32_t tid = threadIdx.x;
@@ -2211,14 +2213,21 @@ __global__ __launch_bounds__(288, AllBf16 ? 4 : 2) void ink2_block_attn_res_u8_c
   const u32_t D4 = D >> 2u;
   const u32_t D8 = D >> 3u;
   const u32_t K = params.num_sources;
-  const u32_t Q = params.num_queries;
   const bool active = (tid < D8);
   const bool cache_srcs = (K <= 5u);
   const bool has_norm = ((params.flags >> 2u) & 1u) != 0u;
   const u32_t weight_f32 = (params.flags >> 3u) & 1u;
   const bool weight_bcast = ((params.flags >> 4u) & 1u) != 0u;
 
-  const float4* q4_base = reinterpret_cast<const float4*>(queries);
+  const float4* q4_row =
+      reinterpret_cast<const float4*>(queries) + static_cast<u64_t>(q_idx) * D4;
+  float4 q_lo = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+  float4 q_hi = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+  if (active && K > 1u) {
+    const u64_t c0 = static_cast<u64_t>(tid) * 2ull;
+    q_lo = q4_row[c0];
+    q_hi = q4_row[c0 + 1ull];
+  }
   InkBarCache5<AllBf16> sc;
 
   auto dot8_rn = [](float4 a_lo, float4 a_hi, float4 b_lo, float4 b_hi) -> float {
@@ -2231,10 +2240,10 @@ __global__ __launch_bounds__(288, AllBf16 ? 4 : 2) void ink2_block_attn_res_u8_c
     return __fadd_rn(s_lo, s_hi);
   };
 
-  // Pass 1: read each source k ONCE across all Q queries (cache K<=5 in regs).
+  // Pass 1: read each source k ONCE (caching K<=5 in registers).
   for (u32_t k = 0u; k < K; ++k) {
     float sq = 0.0f;
-    float rd0 = 0.0f, rd1 = 0.0f, rd2 = 0.0f, rd3 = 0.0f;
+    float rd = 0.0f;
     if (active) {
       float4 lo, hi;
       if constexpr (AllBf16) {
@@ -2267,39 +2276,14 @@ __global__ __launch_bounds__(288, AllBf16 ? 4 : 2) void ink2_block_attn_res_u8_c
       }
       sq = dot8_rn(lo, hi, lo, hi);
       if (K > 1u) {
-        const u64_t c0 = static_cast<u64_t>(tid) * 2ull;
-        rd0 = dot8_rn(q4_base[c0], q4_base[c0 + 1ull], lo, hi);
-        if (Q > 1u) {
-          const float4* q1 = q4_base + static_cast<u64_t>(D4);
-          rd1 = dot8_rn(q1[c0], q1[c0 + 1ull], lo, hi);
-        }
-        if (Q > 2u) {
-          const float4* q2 = q4_base + 2ull * static_cast<u64_t>(D4);
-          rd2 = dot8_rn(q2[c0], q2[c0 + 1ull], lo, hi);
-        }
-        if (Q > 3u) {
-          const float4* q3 = q4_base + 3ull * static_cast<u64_t>(D4);
-          rd3 = dot8_rn(q3[c0], q3[c0 + 1ull], lo, hi);
-        }
+        rd = dot8_rn(q_lo, q_hi, lo, hi);
       }
     }
     const float ws = ink_warp_sum(sq);
     if (lane == 0u) tg_sq[k][warp] = ws;
     if (K > 1u) {
-      const float wd0 = ink_warp_sum(rd0);
-      if (lane == 0u) tg_dot[0][k][warp] = wd0;
-      if (Q > 1u) {
-        const float wd1 = ink_warp_sum(rd1);
-        if (lane == 0u) tg_dot[1][k][warp] = wd1;
-      }
-      if (Q > 2u) {
-        const float wd2 = ink_warp_sum(rd2);
-        if (lane == 0u) tg_dot[2][k][warp] = wd2;
-      }
-      if (Q > 3u) {
-        const float wd3 = ink_warp_sum(rd3);
-        if (lane == 0u) tg_dot[3][k][warp] = wd3;
-      }
+      const float wd = ink_warp_sum(rd);
+      if (lane == 0u) tg_dot[k][warp] = wd;
     }
   }
   __syncthreads();
@@ -2312,125 +2296,116 @@ __global__ __launch_bounds__(288, AllBf16 ? 4 : 2) void ink2_block_attn_res_u8_c
       tg_inv_rms[k] = rsqrtf(__fadd_rn(__fdiv_rn(s, static_cast<float>(D)), params.attn_res_eps));
     }
     if (K == 1u) {
-      for (u32_t q = 0u; q < Q; ++q) {
-        tg_probs[q][0] = 1.0f;
-      }
+      tg_probs[0] = 1.0f;
     } else {
-      for (u32_t q = 0u; q < Q; ++q) {
-        float max_s = ink_neg_inf();
-        for (u32_t k = 0u; k < K; ++k) {
-          float d = 0.0f;
+      float max_s = ink_neg_inf();
+      for (u32_t k = 0u; k < K; ++k) {
+        float d = 0.0f;
 #pragma unroll
-          for (u32_t w = 0u; w < 9u; ++w) d = __fadd_rn(d, tg_dot[q][k][w]);
-          const float sc_val = __fmul_rn(d, tg_inv_rms[k]);
-          tg_probs[q][k] = sc_val;
-          max_s = fmaxf(max_s, sc_val);
-        }
-        float denom = 0.0f;
-        for (u32_t k = 0u; k < K; ++k) {
-          const float e = expf(__fsub_rn(tg_probs[q][k], max_s));
-          tg_probs[q][k] = e;
-          denom = __fadd_rn(denom, e);
-        }
-        const float inv_denom = __fdiv_rn(1.0f, denom);
-        for (u32_t k = 0u; k < K; ++k) {
-          tg_probs[q][k] = __fmul_rn(tg_probs[q][k], inv_denom);
-        }
+        for (u32_t w = 0u; w < 9u; ++w) d = __fadd_rn(d, tg_dot[k][w]);
+        const float sc_val = __fmul_rn(d, tg_inv_rms[k]);
+        tg_probs[k] = sc_val;
+        max_s = fmaxf(max_s, sc_val);
+      }
+      float denom = 0.0f;
+      for (u32_t k = 0u; k < K; ++k) {
+        const float e = expf(__fsub_rn(tg_probs[k], max_s));
+        tg_probs[k] = e;
+        denom = __fadd_rn(denom, e);
+      }
+      const float inv_denom = __fdiv_rn(1.0f, denom);
+      for (u32_t k = 0u; k < K; ++k) {
+        tg_probs[k] = __fmul_rn(tg_probs[k], inv_denom);
       }
     }
   }
   __syncthreads();
 
-  // Pass 2: mix from cached registers (0 global source reads for K<=5!) for each q in 0..Q-1.
-  for (u32_t q = 0u; q < Q; ++q) {
-    float4 y_lo = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    float4 y_hi = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    if (active) {
-      for (u32_t k = 0u; k < K; ++k) {
-        float4 lo, hi;
-        if constexpr (AllBf16) {
-          uint4 raw;
-          if (cache_srcs) {
-            switch (k) {
-              case 0u: raw = sc.v0; break;
-              case 1u: raw = sc.v1; break;
-              case 2u: raw = sc.v2; break;
-              case 3u: raw = sc.v3; break;
-              default: raw = sc.v4; break;
-            }
-          } else {
-            const u8_t* p = ink_pick_src8(k, s0, s1, s2, s3, s4, s5, s6, s7);
-            const u64_t idx8 =
-                (static_cast<u64_t>(row) * params.src_strides[k] >> 3u) + tid;
-            raw = reinterpret_cast<const uint4*>(p)[idx8];
+  // Pass 2: mix from cached registers (0 global source reads for K<=5!).
+  float4 y_lo = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+  float4 y_hi = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+  if (active) {
+    for (u32_t k = 0u; k < K; ++k) {
+      float4 lo, hi;
+      if constexpr (AllBf16) {
+        uint4 raw;
+        if (cache_srcs) {
+          switch (k) {
+            case 0u: raw = sc.v0; break;
+            case 1u: raw = sc.v1; break;
+            case 2u: raw = sc.v2; break;
+            case 3u: raw = sc.v3; break;
+            default: raw = sc.v4; break;
           }
-          ink_unpack_bf16x8(raw, lo, hi);
         } else {
-          if (cache_srcs) {
-            switch (k) {
-              case 0u: lo = sc.lo0; hi = sc.hi0; break;
-              case 1u: lo = sc.lo1; hi = sc.hi1; break;
-              case 2u: lo = sc.lo2; hi = sc.hi2; break;
-              case 3u: lo = sc.lo3; hi = sc.hi3; break;
-              default: lo = sc.lo4; hi = sc.hi4; break;
-            }
-          } else {
-            ink_bar_read_src8(
-                s0, s1, s2, s3, s4, s5, s6, s7, addend, params, k, row, tid, lo, hi);
-          }
+          const u8_t* p = ink_pick_src8(k, s0, s1, s2, s3, s4, s5, s6, s7);
+          const u64_t idx8 =
+              (static_cast<u64_t>(row) * params.src_strides[k] >> 3u) + tid;
+          raw = reinterpret_cast<const uint4*>(p)[idx8];
         }
-        const float ir = tg_inv_rms[k];
-        const float pr = tg_probs[q][k];
-        y_lo.x = __fadd_rn(y_lo.x, __fmul_rn(pr, __fmul_rn(lo.x, ir)));
-        y_lo.y = __fadd_rn(y_lo.y, __fmul_rn(pr, __fmul_rn(lo.y, ir)));
-        y_lo.z = __fadd_rn(y_lo.z, __fmul_rn(pr, __fmul_rn(lo.z, ir)));
-        y_lo.w = __fadd_rn(y_lo.w, __fmul_rn(pr, __fmul_rn(lo.w, ir)));
-        y_hi.x = __fadd_rn(y_hi.x, __fmul_rn(pr, __fmul_rn(hi.x, ir)));
-        y_hi.y = __fadd_rn(y_hi.y, __fmul_rn(pr, __fmul_rn(hi.y, ir)));
-        y_hi.z = __fadd_rn(y_hi.z, __fmul_rn(pr, __fmul_rn(hi.z, ir)));
-        y_hi.w = __fadd_rn(y_hi.w, __fmul_rn(pr, __fmul_rn(hi.w, ir)));
+        ink_unpack_bf16x8(raw, lo, hi);
+      } else {
+        if (cache_srcs) {
+          switch (k) {
+            case 0u: lo = sc.lo0; hi = sc.hi0; break;
+            case 1u: lo = sc.lo1; hi = sc.hi1; break;
+            case 2u: lo = sc.lo2; hi = sc.hi2; break;
+            case 3u: lo = sc.lo3; hi = sc.hi3; break;
+            default: lo = sc.lo4; hi = sc.hi4; break;
+          }
+        } else {
+          ink_bar_read_src8(
+              s0, s1, s2, s3, s4, s5, s6, s7, addend, params, k, row, tid, lo, hi);
+        }
       }
+      const float ir = tg_inv_rms[k];
+      const float pr = tg_probs[k];
+      y_lo.x = __fadd_rn(y_lo.x, __fmul_rn(pr, __fmul_rn(lo.x, ir)));
+      y_lo.y = __fadd_rn(y_lo.y, __fmul_rn(pr, __fmul_rn(lo.y, ir)));
+      y_lo.z = __fadd_rn(y_lo.z, __fmul_rn(pr, __fmul_rn(lo.z, ir)));
+      y_lo.w = __fadd_rn(y_lo.w, __fmul_rn(pr, __fmul_rn(lo.w, ir)));
+      y_hi.x = __fadd_rn(y_hi.x, __fmul_rn(pr, __fmul_rn(hi.x, ir)));
+      y_hi.y = __fadd_rn(y_hi.y, __fmul_rn(pr, __fmul_rn(hi.y, ir)));
+      y_hi.z = __fadd_rn(y_hi.z, __fmul_rn(pr, __fmul_rn(hi.z, ir)));
+      y_hi.w = __fadd_rn(y_hi.w, __fmul_rn(pr, __fmul_rn(hi.w, ir)));
     }
+  }
 
-    const u64_t out_row_base8 = (static_cast<u64_t>(q) * params.rows + row) * D8;
-    if (!has_norm) {
-      if (active) {
-        ink_store_vec8<OutF32>(out, out_row_base8 + tid, y_lo, y_hi);
-      }
-      continue;
-    }
-
-    const float msq = active ? dot8_rn(y_lo, y_hi, y_lo, y_hi) : 0.0f;
-    const float wms = ink_warp_sum(msq);
-    if (lane == 0u) tg_msq[warp] = wms;
-    __syncthreads();
-    if (tid == 0u) {
-      float tot = 0.0f;
-#pragma unroll
-      for (u32_t w = 0u; w < 9u; ++w) tot = __fadd_rn(tot, tg_msq[w]);
-      tg_mix_inv = rsqrtf(__fadd_rn(__fdiv_rn(tot, static_cast<float>(D)), params.norm_eps));
-    }
-    __syncthreads();
+  const u64_t out_row_base8 = (static_cast<u64_t>(q_idx) * params.rows + row) * D8;
+  if (!has_norm) {
     if (active) {
-      const float mir = tg_mix_inv;
-      const u64_t w_base8 = weight_bcast ? 0ull : static_cast<u64_t>(q) * D8;
-      float4 w_lo, w_hi;
-      ink_read_f8(norm_weight, w_base8 + tid, weight_f32, w_lo, w_hi);
-      const float4 r_lo = make_float4(
-          __fmul_rn(__fmul_rn(y_lo.x, mir), w_lo.x),
-          __fmul_rn(__fmul_rn(y_lo.y, mir), w_lo.y),
-          __fmul_rn(__fmul_rn(y_lo.z, mir), w_lo.z),
-          __fmul_rn(__fmul_rn(y_lo.w, mir), w_lo.w));
-      const float4 r_hi = make_float4(
-          __fmul_rn(__fmul_rn(y_hi.x, mir), w_hi.x),
-          __fmul_rn(__fmul_rn(y_hi.y, mir), w_hi.y),
-          __fmul_rn(__fmul_rn(y_hi.z, mir), w_hi.z),
-          __fmul_rn(__fmul_rn(y_hi.w, mir), w_hi.w));
-      ink_store_vec8<OutF32>(out, out_row_base8 + tid, r_lo, r_hi);
+      ink_store_vec8<OutF32>(out, out_row_base8 + tid, y_lo, y_hi);
     }
-    if (q + 1u < Q) {
-      __syncthreads();
-    }
+    return;
+  }
+
+  const float msq = active ? dot8_rn(y_lo, y_hi, y_lo, y_hi) : 0.0f;
+  const float wms = ink_warp_sum(msq);
+  if (lane == 0u) tg_msq[warp] = wms;
+  __syncthreads();
+  if (tid == 0u) {
+    float tot = 0.0f;
+#pragma unroll
+    for (u32_t w = 0u; w < 9u; ++w) tot = __fadd_rn(tot, tg_msq[w]);
+    tg_mix_inv = rsqrtf(__fadd_rn(__fdiv_rn(tot, static_cast<float>(D)), params.norm_eps));
+  }
+  __syncthreads();
+  if (active) {
+    const float mir = tg_mix_inv;
+    const u64_t w_base8 = weight_bcast ? 0ull : static_cast<u64_t>(q_idx) * D8;
+    float4 w_lo, w_hi;
+    ink_read_f8(norm_weight, w_base8 + tid, weight_f32, w_lo, w_hi);
+    const float4 r_lo = make_float4(
+        __fmul_rn(__fmul_rn(y_lo.x, mir), w_lo.x),
+        __fmul_rn(__fmul_rn(y_lo.y, mir), w_lo.y),
+        __fmul_rn(__fmul_rn(y_lo.z, mir), w_lo.z),
+        __fmul_rn(__fmul_rn(y_lo.w, mir), w_lo.w));
+    const float4 r_hi = make_float4(
+        __fmul_rn(__fmul_rn(y_hi.x, mir), w_hi.x),
+        __fmul_rn(__fmul_rn(y_hi.y, mir), w_hi.y),
+        __fmul_rn(__fmul_rn(y_hi.z, mir), w_hi.z),
+        __fmul_rn(__fmul_rn(y_hi.w, mir), w_hi.w));
+    ink_store_vec8<OutF32>(out, out_row_base8 + tid, r_lo, r_hi);
   }
 }
 )cuda"
@@ -2458,7 +2433,8 @@ __global__ __launch_bounds__(256, 4) void ink2_block_attn_res_cuda(
   __shared__ float tg_mix_inv;
 
   const u32_t row = blockIdx.x;
-  if (row >= params.rows) {
+  const u32_t q_idx = blockIdx.y;
+  if (row >= params.rows || q_idx >= params.num_queries) {
     return;
   }
   const u32_t tid = threadIdx.x;
@@ -2467,7 +2443,6 @@ __global__ __launch_bounds__(256, 4) void ink2_block_attn_res_cuda(
 
   const u32_t D = params.dim;
   const u32_t K = params.num_sources;
-  const u32_t Q = params.num_queries;
   const bool has_norm = ((params.flags >> 2u) & 1u) != 0u;
   const u32_t weight_f32 = (params.flags >> 3u) & 1u;
   const bool weight_bcast = ((params.flags >> 4u) & 1u) != 0u;
@@ -2526,264 +2501,43 @@ __global__ __launch_bounds__(256, 4) void ink2_block_attn_res_cuda(
     }
     __syncthreads();
 
-    for (u32_t q = 0u; q < Q; ++q) {
-      const float4* q4_row = reinterpret_cast<const float4*>(queries) + static_cast<u64_t>(q) * D4;
+    const float4* q4_row = reinterpret_cast<const float4*>(queries) + static_cast<u64_t>(q_idx) * D4;
 
-      if (K > 1u) {
-        for (u32_t k = 0u; k < K; ++k) {
-          float rd = 0.0f;
-          if (fast3) {
-            if (tid < D4) {
-              const float4 v = cache_srcs
-                  ? ((k == 0u) ? sc0_0 : sc1_0)
-                  : ink_bar_read_src4(s0, s1, s2, s3, s4, s5, s6, s7, addend, params, k, row, tid);
-              const float4 qv = q4_row[tid];
-              rd = __fadd_rn(rd, __fadd_rn(__fadd_rn(__fmul_rn(qv.x, v.x), __fmul_rn(qv.y, v.y)),
-                                           __fadd_rn(__fmul_rn(qv.z, v.z), __fmul_rn(qv.w, v.w))));
-            }
-            if (tid + 256u < D4) {
-              const float4 v = cache_srcs
-                  ? ((k == 0u) ? sc0_1 : sc1_1)
-                  : ink_bar_read_src4(s0, s1, s2, s3, s4, s5, s6, s7, addend, params, k, row, tid + 256u);
-              const float4 qv = q4_row[tid + 256u];
-              rd = __fadd_rn(rd, __fadd_rn(__fadd_rn(__fmul_rn(qv.x, v.x), __fmul_rn(qv.y, v.y)),
-                                           __fadd_rn(__fmul_rn(qv.z, v.z), __fmul_rn(qv.w, v.w))));
-            }
-            if (tid + 512u < D4) {
-              const float4 v = cache_srcs
-                  ? ((k == 0u) ? sc0_2 : sc1_2)
-                  : ink_bar_read_src4(s0, s1, s2, s3, s4, s5, s6, s7, addend, params, k, row, tid + 512u);
-              const float4 qv = q4_row[tid + 512u];
-              rd = __fadd_rn(rd, __fadd_rn(__fadd_rn(__fmul_rn(qv.x, v.x), __fmul_rn(qv.y, v.y)),
-                                           __fadd_rn(__fmul_rn(qv.z, v.z), __fmul_rn(qv.w, v.w))));
-            }
-          } else {
-            for (u32_t i4 = tid; i4 < D4; i4 += kThreads) {
-              const float4 v = ink_bar_read_src4(s0, s1, s2, s3, s4, s5, s6, s7, addend, params, k, row, i4);
-              const float4 qv = q4_row[i4];
-              rd = __fadd_rn(rd, __fadd_rn(__fadd_rn(__fmul_rn(qv.x, v.x), __fmul_rn(qv.y, v.y)),
-                                           __fadd_rn(__fmul_rn(qv.z, v.z), __fmul_rn(qv.w, v.w))));
-            }
-          }
-          const float wd = ink_warp_sum(rd);
-          if (lane == 0u) tg_dot[k][warp] = wd;
-        }
-        __syncthreads();
-      }
-
-      if (tid == 0u) {
-        if (K == 1u) {
-          tg_probs[0] = 1.0f;
-        } else {
-          float max_s = ink_neg_inf();
-          for (u32_t k = 0u; k < K; ++k) {
-            float d = 0.0f;
-#pragma unroll
-            for (u32_t w = 0u; w < 8u; ++w) d = __fadd_rn(d, tg_dot[k][w]);
-            const float sc = __fmul_rn(d, tg_inv_rms[k]);
-            tg_probs[k] = sc;
-            max_s = fmaxf(max_s, sc);
-          }
-          float denom = 0.0f;
-          for (u32_t k = 0u; k < K; ++k) {
-            const float e = expf(__fsub_rn(tg_probs[k], max_s));
-            tg_probs[k] = e;
-            denom = __fadd_rn(denom, e);
-          }
-          const float inv_denom = __fdiv_rn(1.0f, denom);
-          for (u32_t k = 0u; k < K; ++k) {
-            tg_probs[k] = __fmul_rn(tg_probs[k], inv_denom);
-          }
-        }
-      }
-      __syncthreads();
-
-      const u64_t out_row_base = (static_cast<u64_t>(q) * params.rows + row) * D4;
-)cuda"
-R"cuda(
-      if (fast3) {
-        float4 y0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        float4 y1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        float4 y2 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        for (u32_t k = 0u; k < K; ++k) {
-          const float ir = tg_inv_rms[k];
-          const float pr = tg_probs[k];
-          if (tid < D4) {
-            const float4 raw_v = cache_srcs
-                ? ((k == 0u) ? sc0_0 : sc1_0)
-                : ink_bar_read_src4(s0, s1, s2, s3, s4, s5, s6, s7, addend, params, k, row, tid);
-            y0.x = __fadd_rn(y0.x, __fmul_rn(pr, __fmul_rn(raw_v.x, ir)));
-            y0.y = __fadd_rn(y0.y, __fmul_rn(pr, __fmul_rn(raw_v.y, ir)));
-            y0.z = __fadd_rn(y0.z, __fmul_rn(pr, __fmul_rn(raw_v.z, ir)));
-            y0.w = __fadd_rn(y0.w, __fmul_rn(pr, __fmul_rn(raw_v.w, ir)));
-          }
-          if (tid + 256u < D4) {
-            const float4 raw_v = cache_srcs
-                ? ((k == 0u) ? sc0_1 : sc1_1)
-                : ink_bar_read_src4(s0, s1, s2, s3, s4, s5, s6, s7, addend, params, k, row, tid + 256u);
-            y1.x = __fadd_rn(y1.x, __fmul_rn(pr, __fmul_rn(raw_v.x, ir)));
-            y1.y = __fadd_rn(y1.y, __fmul_rn(pr, __fmul_rn(raw_v.y, ir)));
-            y1.z = __fadd_rn(y1.z, __fmul_rn(pr, __fmul_rn(raw_v.z, ir)));
-            y1.w = __fadd_rn(y1.w, __fmul_rn(pr, __fmul_rn(raw_v.w, ir)));
-          }
-          if (tid + 512u < D4) {
-            const float4 raw_v = cache_srcs
-                ? ((k == 0u) ? sc0_2 : sc1_2)
-                : ink_bar_read_src4(s0, s1, s2, s3, s4, s5, s6, s7, addend, params, k, row, tid + 512u);
-            y2.x = __fadd_rn(y2.x, __fmul_rn(pr, __fmul_rn(raw_v.x, ir)));
-            y2.y = __fadd_rn(y2.y, __fmul_rn(pr, __fmul_rn(raw_v.y, ir)));
-            y2.z = __fadd_rn(y2.z, __fmul_rn(pr, __fmul_rn(raw_v.z, ir)));
-            y2.w = __fadd_rn(y2.w, __fmul_rn(pr, __fmul_rn(raw_v.w, ir)));
-          }
-        }
-        if (!has_norm) {
-          if (tid < D4) ink_store_vec4<OutF32>(out, out_row_base + tid, y0);
-          if (tid + 256u < D4) ink_store_vec4<OutF32>(out, out_row_base + tid + 256u, y1);
-          if (tid + 512u < D4) ink_store_vec4<OutF32>(out, out_row_base + tid + 512u, y2);
-          if (q + 1u < Q) __syncthreads();
-          continue;
-        }
-        float msq = 0.0f;
-        if (tid < D4) {
-          msq = __fadd_rn(msq, __fadd_rn(__fadd_rn(__fmul_rn(y0.x, y0.x), __fmul_rn(y0.y, y0.y)),
-                                         __fadd_rn(__fmul_rn(y0.z, y0.z), __fmul_rn(y0.w, y0.w))));
-        }
-        if (tid + 256u < D4) {
-          msq = __fadd_rn(msq, __fadd_rn(__fadd_rn(__fmul_rn(y1.x, y1.x), __fmul_rn(y1.y, y1.y)),
-                                         __fadd_rn(__fmul_rn(y1.z, y1.z), __fmul_rn(y1.w, y1.w))));
-        }
-        if (tid + 512u < D4) {
-          msq = __fadd_rn(msq, __fadd_rn(__fadd_rn(__fmul_rn(y2.x, y2.x), __fmul_rn(y2.y, y2.y)),
-                                         __fadd_rn(__fmul_rn(y2.z, y2.z), __fmul_rn(y2.w, y2.w))));
-        }
-        const float wms = ink_warp_sum(msq);
-        if (lane == 0u) tg_sq[0][warp] = wms;
-        __syncthreads();
-        if (tid == 0u) {
-          float tot = 0.0f;
-#pragma unroll
-          for (u32_t w = 0u; w < 8u; ++w) tot = __fadd_rn(tot, tg_sq[0][w]);
-          tg_mix_inv = rsqrtf(__fadd_rn(__fdiv_rn(tot, static_cast<float>(D)), params.norm_eps));
-        }
-        __syncthreads();
-        const float mir = tg_mix_inv;
-        const u64_t w_base = weight_bcast ? 0ull : static_cast<u64_t>(q) * D4;
-        if (tid < D4) {
-          const float4 w = ink_read_f4(norm_weight, w_base + tid, weight_f32);
-          ink_store_vec4<OutF32>(out, out_row_base + tid, make_float4(
-              __fmul_rn(__fmul_rn(y0.x, mir), w.x), __fmul_rn(__fmul_rn(y0.y, mir), w.y),
-              __fmul_rn(__fmul_rn(y0.z, mir), w.z), __fmul_rn(__fmul_rn(y0.w, mir), w.w)));
-        }
-        if (tid + 256u < D4) {
-          const float4 w = ink_read_f4(norm_weight, w_base + tid + 256u, weight_f32);
-          ink_store_vec4<OutF32>(out, out_row_base + tid + 256u, make_float4(
-              __fmul_rn(__fmul_rn(y1.x, mir), w.x), __fmul_rn(__fmul_rn(y1.y, mir), w.y),
-              __fmul_rn(__fmul_rn(y1.z, mir), w.z), __fmul_rn(__fmul_rn(y1.w, mir), w.w)));
-        }
-        if (tid + 512u < D4) {
-          const float4 w = ink_read_f4(norm_weight, w_base + tid + 512u, weight_f32);
-          ink_store_vec4<OutF32>(out, out_row_base + tid + 512u, make_float4(
-              __fmul_rn(__fmul_rn(y2.x, mir), w.x), __fmul_rn(__fmul_rn(y2.y, mir), w.y),
-              __fmul_rn(__fmul_rn(y2.z, mir), w.z), __fmul_rn(__fmul_rn(y2.w, mir), w.w)));
-        }
-        if (q + 1u < Q) __syncthreads();
-        continue;
-      }
-
-      // Large-D Vec4 fallback (D > 3072)
-      if (!has_norm) {
-        for (u32_t i4 = tid; i4 < D4; i4 += kThreads) {
-          float4 mv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-          for (u32_t k = 0u; k < K; ++k) {
-            const float4 raw_v = ink_bar_read_src4(s0, s1, s2, s3, s4, s5, s6, s7, addend, params, k, row, i4);
-            const float ir = tg_inv_rms[k];
-            const float pr = tg_probs[k];
-            mv.x = __fadd_rn(mv.x, __fmul_rn(pr, __fmul_rn(raw_v.x, ir)));
-            mv.y = __fadd_rn(mv.y, __fmul_rn(pr, __fmul_rn(raw_v.y, ir)));
-            mv.z = __fadd_rn(mv.z, __fmul_rn(pr, __fmul_rn(raw_v.z, ir)));
-            mv.w = __fadd_rn(mv.w, __fmul_rn(pr, __fmul_rn(raw_v.w, ir)));
-          }
-          ink_store_vec4<OutF32>(out, out_row_base + i4, mv);
-        }
-        if (q + 1u < Q) __syncthreads();
-        continue;
-      }
-      float msq = 0.0f;
-      for (u32_t i4 = tid; i4 < D4; i4 += kThreads) {
-        float4 mv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        for (u32_t k = 0u; k < K; ++k) {
-          const float4 raw_v = ink_bar_read_src4(s0, s1, s2, s3, s4, s5, s6, s7, addend, params, k, row, i4);
-          const float ir = tg_inv_rms[k];
-          const float pr = tg_probs[k];
-          mv.x = __fadd_rn(mv.x, __fmul_rn(pr, __fmul_rn(raw_v.x, ir)));
-          mv.y = __fadd_rn(mv.y, __fmul_rn(pr, __fmul_rn(raw_v.y, ir)));
-          mv.z = __fadd_rn(mv.z, __fmul_rn(pr, __fmul_rn(raw_v.z, ir)));
-          mv.w = __fadd_rn(mv.w, __fmul_rn(pr, __fmul_rn(raw_v.w, ir)));
-        }
-        msq = __fadd_rn(msq, __fadd_rn(__fadd_rn(__fmul_rn(mv.x, mv.x), __fmul_rn(mv.y, mv.y)),
-                                       __fadd_rn(__fmul_rn(mv.z, mv.z), __fmul_rn(mv.w, mv.w))));
-      }
-      const float wms = ink_warp_sum(msq);
-      if (lane == 0u) tg_sq[0][warp] = wms;
-      __syncthreads();
-      if (tid == 0u) {
-        float tot = 0.0f;
-#pragma unroll
-        for (u32_t w = 0u; w < 8u; ++w) tot = __fadd_rn(tot, tg_sq[0][w]);
-        tg_mix_inv = rsqrtf(__fadd_rn(__fdiv_rn(tot, static_cast<float>(D)), params.norm_eps));
-      }
-      __syncthreads();
-      const float mir = tg_mix_inv;
-      const u64_t w_base = weight_bcast ? 0ull : static_cast<u64_t>(q) * D4;
-      for (u32_t i4 = tid; i4 < D4; i4 += kThreads) {
-        float4 mv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        for (u32_t k = 0u; k < K; ++k) {
-          const float4 raw_v = ink_bar_read_src4(s0, s1, s2, s3, s4, s5, s6, s7, addend, params, k, row, i4);
-          const float ir = tg_inv_rms[k];
-          const float pr = tg_probs[k];
-          mv.x = __fadd_rn(mv.x, __fmul_rn(pr, __fmul_rn(raw_v.x, ir)));
-          mv.y = __fadd_rn(mv.y, __fmul_rn(pr, __fmul_rn(raw_v.y, ir)));
-          mv.z = __fadd_rn(mv.z, __fmul_rn(pr, __fmul_rn(raw_v.z, ir)));
-          mv.w = __fadd_rn(mv.w, __fmul_rn(pr, __fmul_rn(raw_v.w, ir)));
-        }
-        const float4 w = ink_read_f4(norm_weight, w_base + i4, weight_f32);
-        ink_store_vec4<OutF32>(out, out_row_base + i4, make_float4(
-            __fmul_rn(__fmul_rn(mv.x, mir), w.x), __fmul_rn(__fmul_rn(mv.y, mir), w.y),
-            __fmul_rn(__fmul_rn(mv.z, mir), w.z), __fmul_rn(__fmul_rn(mv.w, mir), w.w)));
-      }
-      if (q + 1u < Q) __syncthreads();
-    }
-  } else {
-)cuda"
-R"cuda(
-  // Scalar path (Vec4 = false: arbitrary dim / unaligned / non-multiple-of-4 strides)
-  for (u32_t k = 0u; k < K; ++k) {
-    float sq = 0.0f;
-    for (u32_t i = tid; i < D; i += kThreads) {
-      const float v = ink_bar_read_src(s0, s1, s2, s3, s4, s5, s6, s7, addend, params, k, row, i);
-      sq = __fadd_rn(sq, __fmul_rn(v, v));
-    }
-    const float ws = ink_warp_sum(sq);
-    if (lane == 0u) tg_sq[k][warp] = ws;
-  }
-  __syncthreads();
-
-  if (tid < K) {
-    float s = 0.0f;
-#pragma unroll
-    for (u32_t w = 0u; w < 8u; ++w) s = __fadd_rn(s, tg_sq[tid][w]);
-    tg_inv_rms[tid] = rsqrtf(__fadd_rn(__fdiv_rn(s, static_cast<float>(D)), params.attn_res_eps));
-  }
-  __syncthreads();
-
-  for (u32_t q = 0u; q < Q; ++q) {
-    const float* q_row = queries + static_cast<u64_t>(q) * D;
     if (K > 1u) {
       for (u32_t k = 0u; k < K; ++k) {
         float rd = 0.0f;
-        for (u32_t i = tid; i < D; i += kThreads) {
-          const float v = ink_bar_read_src(s0, s1, s2, s3, s4, s5, s6, s7, addend, params, k, row, i);
-          rd = __fadd_rn(rd, __fmul_rn(q_row[i], v));
+        if (fast3) {
+          if (tid < D4) {
+            const float4 v = cache_srcs
+                ? ((k == 0u) ? sc0_0 : sc1_0)
+                : ink_bar_read_src4(s0, s1, s2, s3, s4, s5, s6, s7, addend, params, k, row, tid);
+            const float4 qv = q4_row[tid];
+            rd = __fadd_rn(rd, __fadd_rn(__fadd_rn(__fmul_rn(qv.x, v.x), __fmul_rn(qv.y, v.y)),
+                                         __fadd_rn(__fmul_rn(qv.z, v.z), __fmul_rn(qv.w, v.w))));
+          }
+          if (tid + 256u < D4) {
+            const float4 v = cache_srcs
+                ? ((k == 0u) ? sc0_1 : sc1_1)
+                : ink_bar_read_src4(s0, s1, s2, s3, s4, s5, s6, s7, addend, params, k, row, tid + 256u);
+            const float4 qv = q4_row[tid + 256u];
+            rd = __fadd_rn(rd, __fadd_rn(__fadd_rn(__fmul_rn(qv.x, v.x), __fmul_rn(qv.y, v.y)),
+                                         __fadd_rn(__fmul_rn(qv.z, v.z), __fmul_rn(qv.w, v.w))));
+          }
+          if (tid + 512u < D4) {
+            const float4 v = cache_srcs
+                ? ((k == 0u) ? sc0_2 : sc1_2)
+                : ink_bar_read_src4(s0, s1, s2, s3, s4, s5, s6, s7, addend, params, k, row, tid + 512u);
+            const float4 qv = q4_row[tid + 512u];
+            rd = __fadd_rn(rd, __fadd_rn(__fadd_rn(__fmul_rn(qv.x, v.x), __fmul_rn(qv.y, v.y)),
+                                         __fadd_rn(__fmul_rn(qv.z, v.z), __fmul_rn(qv.w, v.w))));
+          }
+        } else {
+          for (u32_t i4 = tid; i4 < D4; i4 += kThreads) {
+            const float4 v = ink_bar_read_src4(s0, s1, s2, s3, s4, s5, s6, s7, addend, params, k, row, i4);
+            const float4 qv = q4_row[i4];
+            rd = __fadd_rn(rd, __fadd_rn(__fadd_rn(__fmul_rn(qv.x, v.x), __fmul_rn(qv.y, v.y)),
+                                         __fadd_rn(__fmul_rn(qv.z, v.z), __fmul_rn(qv.w, v.w))));
+          }
         }
         const float wd = ink_warp_sum(rd);
         if (lane == 0u) tg_dot[k][warp] = wd;
@@ -2818,32 +2572,127 @@ R"cuda(
     }
     __syncthreads();
 
-    const u64_t out_row_base = (static_cast<u64_t>(q) * params.rows + row) * D;
-    if (!has_norm) {
-      for (u32_t i = tid; i < D; i += kThreads) {
-        float mv = 0.0f;
-        for (u32_t k = 0u; k < K; ++k) {
-          const float vk = __fmul_rn(
-              ink_bar_read_src(s0, s1, s2, s3, s4, s5, s6, s7, addend, params, k, row, i),
-              tg_inv_rms[k]);
-          mv = __fadd_rn(mv, __fmul_rn(tg_probs[k], vk));
+    const u64_t out_row_base = (static_cast<u64_t>(q_idx) * params.rows + row) * D4;
+)cuda"
+R"cuda(
+    if (fast3) {
+      float4 y0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+      float4 y1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+      float4 y2 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+      for (u32_t k = 0u; k < K; ++k) {
+        const float ir = tg_inv_rms[k];
+        const float pr = tg_probs[k];
+        if (tid < D4) {
+          const float4 raw_v = cache_srcs
+              ? ((k == 0u) ? sc0_0 : sc1_0)
+              : ink_bar_read_src4(s0, s1, s2, s3, s4, s5, s6, s7, addend, params, k, row, tid);
+          y0.x = __fadd_rn(y0.x, __fmul_rn(pr, __fmul_rn(raw_v.x, ir)));
+          y0.y = __fadd_rn(y0.y, __fmul_rn(pr, __fmul_rn(raw_v.y, ir)));
+          y0.z = __fadd_rn(y0.z, __fmul_rn(pr, __fmul_rn(raw_v.z, ir)));
+          y0.w = __fadd_rn(y0.w, __fmul_rn(pr, __fmul_rn(raw_v.w, ir)));
         }
-        ink_store_elem<OutF32>(out, out_row_base + i, mv);
+        if (tid + 256u < D4) {
+          const float4 raw_v = cache_srcs
+              ? ((k == 0u) ? sc0_1 : sc1_1)
+              : ink_bar_read_src4(s0, s1, s2, s3, s4, s5, s6, s7, addend, params, k, row, tid + 256u);
+          y1.x = __fadd_rn(y1.x, __fmul_rn(pr, __fmul_rn(raw_v.x, ir)));
+          y1.y = __fadd_rn(y1.y, __fmul_rn(pr, __fmul_rn(raw_v.y, ir)));
+          y1.z = __fadd_rn(y1.z, __fmul_rn(pr, __fmul_rn(raw_v.z, ir)));
+          y1.w = __fadd_rn(y1.w, __fmul_rn(pr, __fmul_rn(raw_v.w, ir)));
+        }
+        if (tid + 512u < D4) {
+          const float4 raw_v = cache_srcs
+              ? ((k == 0u) ? sc0_2 : sc1_2)
+              : ink_bar_read_src4(s0, s1, s2, s3, s4, s5, s6, s7, addend, params, k, row, tid + 512u);
+          y2.x = __fadd_rn(y2.x, __fmul_rn(pr, __fmul_rn(raw_v.x, ir)));
+          y2.y = __fadd_rn(y2.y, __fmul_rn(pr, __fmul_rn(raw_v.y, ir)));
+          y2.z = __fadd_rn(y2.z, __fmul_rn(pr, __fmul_rn(raw_v.z, ir)));
+          y2.w = __fadd_rn(y2.w, __fmul_rn(pr, __fmul_rn(raw_v.w, ir)));
+        }
       }
-      if (q + 1u < Q) __syncthreads();
-      continue;
+      if (!has_norm) {
+        if (tid < D4) ink_store_vec4<OutF32>(out, out_row_base + tid, y0);
+        if (tid + 256u < D4) ink_store_vec4<OutF32>(out, out_row_base + tid + 256u, y1);
+        if (tid + 512u < D4) ink_store_vec4<OutF32>(out, out_row_base + tid + 512u, y2);
+        return;
+      }
+      float msq = 0.0f;
+      if (tid < D4) {
+        msq = __fadd_rn(msq, __fadd_rn(__fadd_rn(__fmul_rn(y0.x, y0.x), __fmul_rn(y0.y, y0.y)),
+                                       __fadd_rn(__fmul_rn(y0.z, y0.z), __fmul_rn(y0.w, y0.w))));
+      }
+      if (tid + 256u < D4) {
+        msq = __fadd_rn(msq, __fadd_rn(__fadd_rn(__fmul_rn(y1.x, y1.x), __fmul_rn(y1.y, y1.y)),
+                                       __fadd_rn(__fmul_rn(y1.z, y1.z), __fmul_rn(y1.w, y1.w))));
+      }
+      if (tid + 512u < D4) {
+        msq = __fadd_rn(msq, __fadd_rn(__fadd_rn(__fmul_rn(y2.x, y2.x), __fmul_rn(y2.y, y2.y)),
+                                       __fadd_rn(__fmul_rn(y2.z, y2.z), __fmul_rn(y2.w, y2.w))));
+      }
+      const float wms = ink_warp_sum(msq);
+      if (lane == 0u) tg_sq[0][warp] = wms;
+      __syncthreads();
+      if (tid == 0u) {
+        float tot = 0.0f;
+#pragma unroll
+        for (u32_t w = 0u; w < 8u; ++w) tot = __fadd_rn(tot, tg_sq[0][w]);
+        tg_mix_inv = rsqrtf(__fadd_rn(__fdiv_rn(tot, static_cast<float>(D)), params.norm_eps));
+      }
+      __syncthreads();
+      const float mir = tg_mix_inv;
+      const u64_t w_base = weight_bcast ? 0ull : static_cast<u64_t>(q_idx) * D4;
+      if (tid < D4) {
+        const float4 w = ink_read_f4(norm_weight, w_base + tid, weight_f32);
+        ink_store_vec4<OutF32>(out, out_row_base + tid, make_float4(
+            __fmul_rn(__fmul_rn(y0.x, mir), w.x), __fmul_rn(__fmul_rn(y0.y, mir), w.y),
+            __fmul_rn(__fmul_rn(y0.z, mir), w.z), __fmul_rn(__fmul_rn(y0.w, mir), w.w)));
+      }
+      if (tid + 256u < D4) {
+        const float4 w = ink_read_f4(norm_weight, w_base + tid + 256u, weight_f32);
+        ink_store_vec4<OutF32>(out, out_row_base + tid + 256u, make_float4(
+            __fmul_rn(__fmul_rn(y1.x, mir), w.x), __fmul_rn(__fmul_rn(y1.y, mir), w.y),
+            __fmul_rn(__fmul_rn(y1.z, mir), w.z), __fmul_rn(__fmul_rn(y1.w, mir), w.w)));
+      }
+      if (tid + 512u < D4) {
+        const float4 w = ink_read_f4(norm_weight, w_base + tid + 512u, weight_f32);
+        ink_store_vec4<OutF32>(out, out_row_base + tid + 512u, make_float4(
+            __fmul_rn(__fmul_rn(y2.x, mir), w.x), __fmul_rn(__fmul_rn(y2.y, mir), w.y),
+            __fmul_rn(__fmul_rn(y2.z, mir), w.z), __fmul_rn(__fmul_rn(y2.w, mir), w.w)));
+      }
+      return;
     }
 
-    float msq = 0.0f;
-    for (u32_t i = tid; i < D; i += kThreads) {
-      float mv = 0.0f;
-      for (u32_t k = 0u; k < K; ++k) {
-        const float vk = __fmul_rn(
-            ink_bar_read_src(s0, s1, s2, s3, s4, s5, s6, s7, addend, params, k, row, i),
-            tg_inv_rms[k]);
-        mv = __fadd_rn(mv, __fmul_rn(tg_probs[k], vk));
+    // Large-D Vec4 fallback (D > 3072)
+    if (!has_norm) {
+      for (u32_t i4 = tid; i4 < D4; i4 += kThreads) {
+        float4 mv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        for (u32_t k = 0u; k < K; ++k) {
+          const float4 raw_v = ink_bar_read_src4(s0, s1, s2, s3, s4, s5, s6, s7, addend, params, k, row, i4);
+          const float ir = tg_inv_rms[k];
+          const float pr = tg_probs[k];
+          mv.x = __fadd_rn(mv.x, __fmul_rn(pr, __fmul_rn(raw_v.x, ir)));
+          mv.y = __fadd_rn(mv.y, __fmul_rn(pr, __fmul_rn(raw_v.y, ir)));
+          mv.z = __fadd_rn(mv.z, __fmul_rn(pr, __fmul_rn(raw_v.z, ir)));
+          mv.w = __fadd_rn(mv.w, __fmul_rn(pr, __fmul_rn(raw_v.w, ir)));
+        }
+        ink_store_vec4<OutF32>(out, out_row_base + i4, mv);
       }
-      msq = __fadd_rn(msq, __fmul_rn(mv, mv));
+      return;
+    }
+    float msq = 0.0f;
+    for (u32_t i4 = tid; i4 < D4; i4 += kThreads) {
+      float4 mv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+      for (u32_t k = 0u; k < K; ++k) {
+        const float4 raw_v = ink_bar_read_src4(s0, s1, s2, s3, s4, s5, s6, s7, addend, params, k, row, i4);
+        const float ir = tg_inv_rms[k];
+        const float pr = tg_probs[k];
+        mv.x = __fadd_rn(mv.x, __fmul_rn(pr, __fmul_rn(raw_v.x, ir)));
+        mv.y = __fadd_rn(mv.y, __fmul_rn(pr, __fmul_rn(raw_v.y, ir)));
+        mv.z = __fadd_rn(mv.z, __fmul_rn(pr, __fmul_rn(raw_v.z, ir)));
+        mv.w = __fadd_rn(mv.w, __fmul_rn(pr, __fmul_rn(raw_v.w, ir)));
+      }
+      msq = __fadd_rn(msq, __fadd_rn(__fadd_rn(__fmul_rn(mv.x, mv.x), __fmul_rn(mv.y, mv.y)),
+                                     __fadd_rn(__fmul_rn(mv.z, mv.z), __fmul_rn(mv.w, mv.w))));
     }
     const float wms = ink_warp_sum(msq);
     if (lane == 0u) tg_sq[0][warp] = wms;
@@ -2855,9 +2704,90 @@ R"cuda(
       tg_mix_inv = rsqrtf(__fadd_rn(__fdiv_rn(tot, static_cast<float>(D)), params.norm_eps));
     }
     __syncthreads();
-
     const float mir = tg_mix_inv;
-    const u64_t w_base = weight_bcast ? 0ull : static_cast<u64_t>(q) * D;
+    const u64_t w_base = weight_bcast ? 0ull : static_cast<u64_t>(q_idx) * D4;
+    for (u32_t i4 = tid; i4 < D4; i4 += kThreads) {
+      float4 mv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+      for (u32_t k = 0u; k < K; ++k) {
+        const float4 raw_v = ink_bar_read_src4(s0, s1, s2, s3, s4, s5, s6, s7, addend, params, k, row, i4);
+        const float ir = tg_inv_rms[k];
+        const float pr = tg_probs[k];
+        mv.x = __fadd_rn(mv.x, __fmul_rn(pr, __fmul_rn(raw_v.x, ir)));
+        mv.y = __fadd_rn(mv.y, __fmul_rn(pr, __fmul_rn(raw_v.y, ir)));
+        mv.z = __fadd_rn(mv.z, __fmul_rn(pr, __fmul_rn(raw_v.z, ir)));
+        mv.w = __fadd_rn(mv.w, __fmul_rn(pr, __fmul_rn(raw_v.w, ir)));
+      }
+      const float4 w = ink_read_f4(norm_weight, w_base + i4, weight_f32);
+      ink_store_vec4<OutF32>(out, out_row_base + i4, make_float4(
+          __fmul_rn(__fmul_rn(mv.x, mir), w.x), __fmul_rn(__fmul_rn(mv.y, mir), w.y),
+          __fmul_rn(__fmul_rn(mv.z, mir), w.z), __fmul_rn(__fmul_rn(mv.w, mir), w.w)));
+    }
+  } else {
+)cuda"
+R"cuda(
+  // Scalar path (Vec4 = false: arbitrary dim / unaligned / non-multiple-of-4 strides)
+  for (u32_t k = 0u; k < K; ++k) {
+    float sq = 0.0f;
+    for (u32_t i = tid; i < D; i += kThreads) {
+      const float v = ink_bar_read_src(s0, s1, s2, s3, s4, s5, s6, s7, addend, params, k, row, i);
+      sq = __fadd_rn(sq, __fmul_rn(v, v));
+    }
+    const float ws = ink_warp_sum(sq);
+    if (lane == 0u) tg_sq[k][warp] = ws;
+  }
+  __syncthreads();
+
+  if (tid < K) {
+    float s = 0.0f;
+#pragma unroll
+    for (u32_t w = 0u; w < 8u; ++w) s = __fadd_rn(s, tg_sq[tid][w]);
+    tg_inv_rms[tid] = rsqrtf(__fadd_rn(__fdiv_rn(s, static_cast<float>(D)), params.attn_res_eps));
+  }
+  __syncthreads();
+
+  const float* q_row = queries + static_cast<u64_t>(q_idx) * D;
+  if (K > 1u) {
+    for (u32_t k = 0u; k < K; ++k) {
+      float rd = 0.0f;
+      for (u32_t i = tid; i < D; i += kThreads) {
+        const float v = ink_bar_read_src(s0, s1, s2, s3, s4, s5, s6, s7, addend, params, k, row, i);
+        rd = __fadd_rn(rd, __fmul_rn(q_row[i], v));
+      }
+      const float wd = ink_warp_sum(rd);
+      if (lane == 0u) tg_dot[k][warp] = wd;
+    }
+    __syncthreads();
+  }
+
+  if (tid == 0u) {
+    if (K == 1u) {
+      tg_probs[0] = 1.0f;
+    } else {
+      float max_s = ink_neg_inf();
+      for (u32_t k = 0u; k < K; ++k) {
+        float d = 0.0f;
+#pragma unroll
+        for (u32_t w = 0u; w < 8u; ++w) d = __fadd_rn(d, tg_dot[k][w]);
+        const float sc = __fmul_rn(d, tg_inv_rms[k]);
+        tg_probs[k] = sc;
+        max_s = fmaxf(max_s, sc);
+      }
+      float denom = 0.0f;
+      for (u32_t k = 0u; k < K; ++k) {
+        const float e = expf(__fsub_rn(tg_probs[k], max_s));
+        tg_probs[k] = e;
+        denom = __fadd_rn(denom, e);
+      }
+      const float inv_denom = __fdiv_rn(1.0f, denom);
+      for (u32_t k = 0u; k < K; ++k) {
+        tg_probs[k] = __fmul_rn(tg_probs[k], inv_denom);
+      }
+    }
+  }
+  __syncthreads();
+
+  const u64_t out_row_base = (static_cast<u64_t>(q_idx) * params.rows + row) * D;
+  if (!has_norm) {
     for (u32_t i = tid; i < D; i += kThreads) {
       float mv = 0.0f;
       for (u32_t k = 0u; k < K; ++k) {
@@ -2866,10 +2796,45 @@ R"cuda(
             tg_inv_rms[k]);
         mv = __fadd_rn(mv, __fmul_rn(tg_probs[k], vk));
       }
-      const float w = ink_read_f32(norm_weight, w_base + i, weight_f32);
-      ink_store_elem<OutF32>(out, out_row_base + i, __fmul_rn(__fmul_rn(mv, mir), w));
+      ink_store_elem<OutF32>(out, out_row_base + i, mv);
     }
-    if (q + 1u < Q) __syncthreads();
+    return;
+  }
+
+  float msq = 0.0f;
+  for (u32_t i = tid; i < D; i += kThreads) {
+    float mv = 0.0f;
+    for (u32_t k = 0u; k < K; ++k) {
+      const float vk = __fmul_rn(
+          ink_bar_read_src(s0, s1, s2, s3, s4, s5, s6, s7, addend, params, k, row, i),
+          tg_inv_rms[k]);
+      mv = __fadd_rn(mv, __fmul_rn(tg_probs[k], vk));
+    }
+    msq = __fadd_rn(msq, __fmul_rn(mv, mv));
+  }
+  const float wms = ink_warp_sum(msq);
+  if (lane == 0u) tg_sq[0][warp] = wms;
+  __syncthreads();
+  if (tid == 0u) {
+    float tot = 0.0f;
+#pragma unroll
+    for (u32_t w = 0u; w < 8u; ++w) tot = __fadd_rn(tot, tg_sq[0][w]);
+    tg_mix_inv = rsqrtf(__fadd_rn(__fdiv_rn(tot, static_cast<float>(D)), params.norm_eps));
+  }
+  __syncthreads();
+
+  const float mir = tg_mix_inv;
+  const u64_t w_base = weight_bcast ? 0ull : static_cast<u64_t>(q_idx) * D;
+  for (u32_t i = tid; i < D; i += kThreads) {
+    float mv = 0.0f;
+    for (u32_t k = 0u; k < K; ++k) {
+      const float vk = __fmul_rn(
+          ink_bar_read_src(s0, s1, s2, s3, s4, s5, s6, s7, addend, params, k, row, i),
+          tg_inv_rms[k]);
+      mv = __fadd_rn(mv, __fmul_rn(tg_probs[k], vk));
+    }
+    const float w = ink_read_f32(norm_weight, w_base + i, weight_f32);
+    ink_store_elem<OutF32>(out, out_row_base + i, __fmul_rn(__fmul_rn(mv, mir), w));
   }
   }
 }

@@ -1284,6 +1284,317 @@ fn the_head_and_a_draft_do_not_load_together() {
     assert!(refuse_head_with_draft("Qwen4Exp", false, Some("/draft")).is_ok());
 }
 
+/// Round-2 High #2 regression: on a tight memory budget where target-only fits
+/// at `max_context` but target + DFlash2 draft does not fit, an auto-discovered
+/// draft (`draft_is_auto = true`) falls back cleanly to target-only (both in
+/// `estimate_with_draft_policy` and `plan_store_with_draft_policy`), while an
+/// explicit `draftModelPath` (`draft_is_auto = false`) still fails with `Err`.
+#[test]
+fn auto_discovered_draft_falls_back_to_target_only_on_tight_memory() {
+    let c = flash_next_config();
+    let inv = inventory();
+    let live_base = live(0);
+    let margin = crate::engine::memory_plan::Margin::Unguarded;
+    let max_ctx = Some(65_536u32);
+
+    // Measure exact target-only budget that succeeds at 65_536 tokens.
+    let target_only_est = estimate_with_margin(
+        "Qwen4Exp",
+        &c,
+        &inv,
+        live_base,
+        None,
+        max_ctx,
+        false,
+        false,
+        DraftPrice::default(),
+        margin,
+    )
+    .unwrap();
+    assert_eq!(target_only_est.window_tokens, 65_536);
+
+    // Choose a tight `max_memory` (13 GiB) where target-only fits 65_536 tokens,
+    // while adding a 6 GiB draft pushes target + draft over the budget.
+    let draft = DraftPrice {
+        weights: 6 * GIB,
+        ring: 64 * MIB,
+        pass_taps: 128 * MIB,
+        kept_taps: 128 * MIB,
+    };
+    let tight_max_mem = Some(13 * GIB);
+    let target_only_tight = estimate_with_margin(
+        "Qwen4Exp",
+        &c,
+        &inv,
+        live_base,
+        tight_max_mem,
+        max_ctx,
+        false,
+        false,
+        DraftPrice::default(),
+        margin,
+    )
+    .expect("target-only must fit at tight_max_mem");
+    assert_eq!(target_only_tight.window_tokens, 65_536);
+
+    // Explicit draft (`draft_is_auto = false`) must fail strictly.
+    assert!(
+        estimate_with_draft_policy(
+            "Qwen4Exp",
+            &c,
+            &inv,
+            live_base,
+            tight_max_mem,
+            max_ctx,
+            false,
+            false,
+            draft,
+            false,
+            margin,
+        )
+        .is_err(),
+        "explicit draftModelPath must fail when draft exceeds tight max_memory"
+    );
+
+    // Auto-discovered draft (`draft_is_auto = true`) must fall back to target-only.
+    let auto_est = estimate_with_draft_policy(
+        "Qwen4Exp",
+        &c,
+        &inv,
+        live_base,
+        tight_max_mem,
+        max_ctx,
+        false,
+        false,
+        draft,
+        true,
+        margin,
+    )
+    .expect("auto-discovered draft must fall back to target-only on tight max_memory");
+    assert_eq!(auto_est, target_only_tight);
+
+    // Store planning must also drop the auto-discovered draft before shrinking
+    // target residency, returning the exact target-only StoreDecision.
+    let target_only_store = plan_store_with_margin(
+        "Qwen4Exp",
+        &c,
+        &inv,
+        live_base,
+        tight_max_mem,
+        max_ctx,
+        false,
+        false,
+        DraftPrice::default(),
+        margin,
+    )
+    .unwrap();
+    let (auto_store, keep_draft) = plan_store_with_draft_policy(
+        "Qwen4Exp",
+        &c,
+        &inv,
+        live_base,
+        tight_max_mem,
+        max_ctx,
+        false,
+        false,
+        draft,
+        true,
+        margin,
+    )
+    .expect("plan_store_with_draft_policy must succeed target-only when auto draft does not fit");
+    assert!(!keep_draft, "auto draft must be dropped on tight memory");
+    assert_eq!(auto_store, target_only_store);
+
+    // With ample memory (`WORKING_SET`, no `max_memory`), auto draft is kept.
+    let (_, kept_when_fits) = plan_store_with_draft_policy(
+        "Qwen4Exp", &c, &inv, live_base, None, max_ctx, false, false, draft, true, margin,
+    )
+    .expect("auto draft must be kept when it fits");
+    assert!(
+        kept_when_fits,
+        "auto draft should remain enabled when it fits"
+    );
+}
+
+/// Fix 3 regression: on live CUDA loads with a DFlash2 draft,
+/// `plan_engine_with_margin` reserves multi-lane working memory for lanes
+/// `2..=LANES` (`row_state + ring + kept_taps` each) beside the KV pool so
+/// `scheduled_state_budget` holds all 4 concurrent DFlash2 lanes plus
+/// `states_reserve` even at the worst-case `total_blocks = max_blocks - 1`
+/// growth-copy peak, while never shrinking served context on tight hosts and
+/// staying 0 on default Metal-calibrated plans.
+#[test]
+fn cuda_multilane_draft_reserve_protects_four_lanes_without_shrinking_tight_context() {
+    let mut c = flash_next_config();
+    c.kv_format = crate::transformer::KvFormat::Bf16;
+    c.activation_bf16 = true;
+    let draft = DraftPrice {
+        weights: 512 * MIB,
+        ring: 41 * MIB,
+        pass_taps: 320 * MIB,
+        kept_taps: 150 * MIB,
+    };
+
+    // Default Metal-calibrated unit-test mode keeps both CUDA reserves at 0.
+    assert_eq!(cuda_multilane_draft_reserve(&c, draft), 0);
+    assert_eq!(cuda_windows_wddm_commit_reserve(), 0);
+
+    if !crate::accelerator::cuda_ops_available() || crate::accelerator::host_has_metal() {
+        return;
+    }
+
+    super::super::memory::with_tiled_cuda_prefill_scratch(true, || {
+        super::super::with_cuda_qwen4_fast(true, || {
+            super::super::memory::with_cuda_planned_prefill_chunk(Some(4096), || {
+                let expected_extra = (super::super::LANES.saturating_sub(1) as u64)
+                    * (row_state_bytes(&c) + draft.ring + draft.kept_taps);
+                assert_eq!(cuda_multilane_draft_reserve(&c, draft), expected_extra);
+                assert_eq!(cuda_multilane_draft_reserve(&c, DraftPrice::default()), 0);
+                let expected_wddm = if cfg!(target_os = "windows") {
+                    3 * GIB
+                } else {
+                    0
+                };
+                assert_eq!(cuda_windows_wddm_commit_reserve(), expected_wddm);
+
+                // Spark-like 102 GiB unified host with ~80 GiB active weights.
+                let spark_live = LiveMemory {
+                    working_set_bytes: 102 * GIB,
+                    active_bytes: 80 * GIB,
+                    registered_pool_bytes: 0,
+                };
+                let states = states_reserve(&c, false, 65_536);
+                let plan = plan_engine_with_margin(
+                    "Qwen4Exp",
+                    &c,
+                    spark_live,
+                    0,
+                    None,
+                    false,
+                    true,
+                    draft,
+                    states,
+                    crate::engine::memory_plan::Margin::Ledger,
+                )
+                .expect("Spark plan with multi-lane DFlash2 reserve must succeed");
+                assert_eq!(
+                    plan.footprint.held_back_bytes, expected_wddm,
+                    "Windows CUDA Spark plan must hold back 3 GiB WDDM commit safety reserve"
+                );
+                let pool = plan.pool.unwrap();
+                assert_eq!(
+                    pool.lane.window.maximum(),
+                    262_144,
+                    "multi-lane + WDDM reserves must preserve the full 262,144 served context on Spark"
+                );
+
+                // At worst-case `total_blocks = max_blocks - 1` (growth copy active!),
+                // `scheduled_state_budget - reserved_draft_lane` must cover all 4
+                // concurrent DFlash2 lanes plus `states_reserve`.
+                let physical = flash_next_layout(&c).page_bytes();
+                let max_blocks = u64::from(pool.max_blocks);
+                let worst_total = max_blocks.saturating_sub(1);
+                let worst_pool = super::super::memory::PoolCharge {
+                    total_blocks: worst_total,
+                    max_blocks,
+                    physical_block_bytes: physical,
+                    growth_copy_bytes: worst_total.saturating_mul(physical)
+                        / full_attention_layers(&c).max(1) as u64,
+                };
+                let budget_after_reserved = super::super::memory::scheduled_state_budget(
+                    plan.dynamic_budget_bytes,
+                    transient(&c, pool.lane.window.maximum()),
+                    &worst_pool,
+                )
+                .saturating_sub(draft.lane());
+                let four_lanes_need = row_state_bytes(&c) + expected_extra;
+                assert!(
+                    budget_after_reserved >= four_lanes_need + states,
+                    "worst-case budget ({} MiB) must cover 4 DFlash2 lanes ({} MiB) + states ({} MiB)",
+                    budget_after_reserved >> 20,
+                    four_lanes_need >> 20,
+                    states >> 20,
+                );
+
+                // Tight host where `expected_wddm` reduces max context below the
+                // unreserved window AND `expected_extra` would shrink it further:
+                // 1. On Windows CUDA, `expected_wddm` MUST still be retained (never
+                //    silently dropped even though it reduces max context).
+                // 2. `expected_extra` MUST still be skipped so it never shrinks
+                //    served context below the WDDM-safe baseline.
+                let tight_live = LiveMemory {
+                    working_set_bytes: 102 * GIB,
+                    active_bytes: 90 * GIB,
+                    registered_pool_bytes: 0,
+                };
+                let tight_unreserved = MemoryPlan::evaluate(
+                    MemoryFootprint {
+                        working_set_bytes: tight_live.working_set_bytes,
+                        max_memory_bytes: None,
+                        active_bytes: tight_live.active_bytes,
+                        other_pool_bytes: 0,
+                        staging_bytes: 0,
+                        state_staging_bytes: state_staging(&c, false, false),
+                        draft_weights_bytes: draft.weights,
+                        held_back_bytes: 0,
+                        margin: crate::engine::memory_plan::Margin::Ledger,
+                    },
+                    Some(pool_input(&c, &|w| transient(&c, w), &|w| {
+                        lane_state(&c, false, draft)(w).saturating_add(states)
+                    })),
+                )
+                .expect("tight unreserved plan must fit");
+                let tight_base = MemoryPlan::evaluate(
+                    MemoryFootprint {
+                        working_set_bytes: tight_live.working_set_bytes,
+                        max_memory_bytes: None,
+                        active_bytes: tight_live.active_bytes,
+                        other_pool_bytes: 0,
+                        staging_bytes: 0,
+                        state_staging_bytes: state_staging(&c, false, false),
+                        draft_weights_bytes: draft.weights,
+                        held_back_bytes: expected_wddm,
+                        margin: crate::engine::memory_plan::Margin::Ledger,
+                    },
+                    Some(pool_input(&c, &|w| transient(&c, w), &|w| {
+                        lane_state(&c, false, draft)(w).saturating_add(states)
+                    })),
+                )
+                .expect("tight WDDM-safe baseline plan must fit");
+                let tight_plan = plan_engine_with_margin(
+                    "Qwen4Exp",
+                    &c,
+                    tight_live,
+                    0,
+                    None,
+                    false,
+                    false,
+                    draft,
+                    states,
+                    crate::engine::memory_plan::Margin::Ledger,
+                )
+                .expect("tight plan must succeed with WDDM reserve retained");
+                if expected_wddm > 0 {
+                    assert!(
+                        tight_base.pool.unwrap().lane.window.maximum()
+                            < tight_unreserved.pool.unwrap().lane.window.maximum(),
+                        "test fixture must exercise a tight host where 3 GiB WDDM reserve lowers max context"
+                    );
+                    assert!(
+                        tight_plan.footprint.held_back_bytes >= expected_wddm,
+                        "Windows CUDA WDDM reserve must be kept even when it lowers max context"
+                    );
+                }
+                assert_eq!(
+                    tight_plan.pool.unwrap().lane.window.maximum(),
+                    tight_base.pool.unwrap().lane.window.maximum(),
+                    "multi-lane reserve must never shrink served context below the WDDM-safe baseline"
+                );
+            });
+        });
+    });
+}
+
 #[test]
 fn auto_draft_discovery_and_soft_residency_gate_work_across_layouts() {
     assert_eq!(

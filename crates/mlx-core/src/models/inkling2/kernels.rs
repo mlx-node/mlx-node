@@ -9202,4 +9202,787 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn inkling2_paged_attention_mixed_width_one_token_lane_batch_invariant() {
+        if !gpu_paged_available() {
+            return;
+        }
+        let num_q_heads = 24usize;
+        let num_kv_heads = 8usize;
+        let head_dim = 128usize;
+        let block_size = 32usize;
+        let rel_extent = 1024usize;
+        let scale = 1.0_f32 / (head_dim as f32).sqrt();
+
+        // Real Inkling-2-Mini geometry (`head_dim = 128`, `block_size = 32`, `group = 3`,
+        // `num_kv_heads = 8`, `num_q_heads = 24`) across both BF16 and INT8-KTM KV pools,
+        // global (`swa = 0`) and sliding-window (`swa = 128`), and both short (Scalar V1 +
+        // TC splits=1) and long (Scalar V2 + TC Split-K splits>1) contexts.
+        // Verifies true per-lane dispatch: BOTH the 1-token AR lane AND the 4-token speculative
+        // lane stay 0-ULP bit-for-bit identical in BOTH attention output AND LSE (`write_lse=true`)
+        // whether executed solo or mixed together in either lane order.
+        let mut cases: Vec<(Inkling2KvDtype, usize, usize, usize, bool)> = vec![
+            (Inkling2KvDtype::Bf16, 0, 96, 160, true),
+            (Inkling2KvDtype::Int8, 0, 96, 160, true),
+            (Inkling2KvDtype::Bf16, 128, 96, 160, true),
+            (Inkling2KvDtype::Int8, 128, 96, 160, true),
+            (Inkling2KvDtype::Bf16, 0, 640, 640, false),
+            (Inkling2KvDtype::Int8, 0, 640, 640, false),
+        ];
+        if crate::accelerator::cuda_ops_available() {
+            // Cross-regime on CUDA: short 1-token AR lane (Scalar V1, <=512) beside a long
+            // 4-token speculative lane (TC Split-K, >512) must keep both lanes bit-exact to solo!
+            cases.push((Inkling2KvDtype::Bf16, 0, 96, 640, false));
+            cases.push((Inkling2KvDtype::Int8, 0, 96, 640, false));
+        }
+
+        for &(kv_dtype, swa, ctx_ar, ctx_spec, check_cpu_ref) in &cases {
+            let mut rng = Rng(0xBADC_0FFE
+                + (kv_dtype as u64) * 97
+                + swa as u64
+                + ctx_ar as u64 * 13
+                + ctx_spec as u64 * 31);
+            let nb_ar = ctx_ar.div_ceil(block_size);
+            let nb_spec = ctx_spec.div_ceil(block_size);
+            let max_blocks = nb_ar.max(nb_spec);
+            let num_blocks = nb_ar + nb_spec + 2; // block 0 and last block are NaN sentinels
+
+            let mut pool = build_pool(kv_dtype, block_size, num_kv_heads, head_dim, num_blocks);
+            let bt_ar: Vec<i32> = (1..=(nb_ar as i32)).collect();
+            let bt_spec: Vec<i32> =
+                ((nb_ar as i32 + 1)..=(nb_ar as i32 + nb_spec as i32)).collect();
+
+            let mut populate_lane = |ctx: usize, bt: &[i32]| -> (Vec<f32>, Vec<f32>) {
+                let mut slots = Vec::with_capacity(ctx);
+                for tok in 0..ctx {
+                    let phys = bt[tok / block_size] as usize;
+                    slots.push((phys * block_size + tok % block_size) as i64);
+                }
+                let k_arr = MxArray::from_float32(
+                    &rng.vec(ctx * num_kv_heads * head_dim, 0.4),
+                    &[ctx as i64, num_kv_heads as i64, head_dim as i64],
+                )
+                .unwrap()
+                .astype(DType::BFloat16)
+                .unwrap();
+                let v_arr = MxArray::from_float32(
+                    &rng.vec(ctx * num_kv_heads * head_dim, 0.4),
+                    &[ctx as i64, num_kv_heads as i64, head_dim as i64],
+                )
+                .unwrap()
+                .astype(DType::BFloat16)
+                .unwrap();
+                let k_ref = k_arr.to_float32().unwrap().to_vec();
+                let v_ref = v_arr.to_float32().unwrap().to_vec();
+                store_kv(
+                    &mut pool,
+                    &k_arr,
+                    &v_arr,
+                    &slots,
+                    block_size,
+                    num_kv_heads,
+                    head_dim,
+                    kv_dtype,
+                );
+                (k_ref, v_ref)
+            };
+            let (_k_ar, _v_ar) = populate_lane(ctx_ar, &bt_ar);
+            let (k_spec, v_spec) = populate_lane(ctx_spec, &bt_spec);
+
+            let q_ar = MxArray::from_float32(
+                &rng.vec(num_q_heads * head_dim, 0.45),
+                &[1, num_q_heads as i64, head_dim as i64],
+            )
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+            let q_spec = MxArray::from_float32(
+                &rng.vec(4 * num_q_heads * head_dim, 0.45),
+                &[4, num_q_heads as i64, head_dim as i64],
+            )
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+            let rel_ar = MxArray::from_float32(
+                &rng.vec(num_q_heads * rel_extent, 0.5),
+                &[1, num_q_heads as i64, rel_extent as i64],
+            )
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+            let rel_spec = MxArray::from_float32(
+                &rng.vec(4 * num_q_heads * rel_extent, 0.5),
+                &[4, num_q_heads as i64, rel_extent as i64],
+            )
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+
+            // 1a. Solo 1-token autoregressive lane (write_lse = true).
+            let mut bt_ar_solo_flat = vec![(num_blocks - 1) as i32; max_blocks];
+            bt_ar_solo_flat[..nb_ar].copy_from_slice(&bt_ar);
+            let bt_ar_solo =
+                MxArray::from_int32(&bt_ar_solo_flat, &[1, max_blocks as i64]).unwrap();
+            let sl_ar_solo = MxArray::from_int32(&[ctx_ar as i32], &[1]).unwrap();
+            let cu_ar_solo = MxArray::from_int32(&[0, 1], &[2]).unwrap();
+            let (solo_ar_out, solo_ar_lse) = inkling2_paged_attention(
+                &q_ar,
+                &pool.k_pool,
+                &pool.v_pool,
+                &bt_ar_solo,
+                &sl_ar_solo,
+                &cu_ar_solo,
+                &pool.k_scale,
+                &pool.v_scale,
+                Some(&rel_ar),
+                scale,
+                swa as i32,
+                rel_extent as i32,
+                block_size as i32,
+                num_q_heads as i32,
+                num_kv_heads as i32,
+                head_dim as i32,
+                kv_dtype,
+                None,
+            )
+            .unwrap();
+            let solo_ar_out_bits: Vec<u32> = solo_ar_out
+                .to_float32()
+                .unwrap()
+                .iter()
+                .map(|v| v.to_bits())
+                .collect();
+            let solo_ar_lse_bits: Vec<u32> = solo_ar_lse
+                .to_float32()
+                .unwrap()
+                .iter()
+                .map(|v| v.to_bits())
+                .collect();
+
+            // 1b. Solo 4-token speculative lane (write_lse = true).
+            let mut bt_spec_solo_flat = vec![(num_blocks - 1) as i32; max_blocks];
+            bt_spec_solo_flat[..nb_spec].copy_from_slice(&bt_spec);
+            let bt_spec_solo =
+                MxArray::from_int32(&bt_spec_solo_flat, &[1, max_blocks as i64]).unwrap();
+            let sl_spec_solo = MxArray::from_int32(&[ctx_spec as i32], &[1]).unwrap();
+            let cu_spec_solo = MxArray::from_int32(&[0, 4], &[2]).unwrap();
+            let (solo_spec_out, solo_spec_lse) = inkling2_paged_attention(
+                &q_spec,
+                &pool.k_pool,
+                &pool.v_pool,
+                &bt_spec_solo,
+                &sl_spec_solo,
+                &cu_spec_solo,
+                &pool.k_scale,
+                &pool.v_scale,
+                Some(&rel_spec),
+                scale,
+                swa as i32,
+                rel_extent as i32,
+                block_size as i32,
+                num_q_heads as i32,
+                num_kv_heads as i32,
+                head_dim as i32,
+                kv_dtype,
+                None,
+            )
+            .unwrap();
+            let solo_spec_out_bits: Vec<u32> = solo_spec_out
+                .to_float32()
+                .unwrap()
+                .iter()
+                .map(|v| v.to_bits())
+                .collect();
+            let solo_spec_lse_bits: Vec<u32> = solo_spec_lse
+                .to_float32()
+                .unwrap()
+                .iter()
+                .map(|v| v.to_bits())
+                .collect();
+
+            // 2. Mixed batch: [1-token AR lane, 4-token speculative lane] AND reversed order
+            //    [4-token speculative lane, 1-token AR lane].
+            //    BOTH directions must be 0-ULP bit-exact for BOTH attention output AND LSE!
+            for ar_first in [true, false] {
+                let (q_mix, rel_mix, seq_lens_mix, cu_mix, ar_row, spec_row, bt_mix_flat) =
+                    if ar_first {
+                        let mut bt = vec![(num_blocks - 1) as i32; 2 * max_blocks];
+                        bt[..nb_ar].copy_from_slice(&bt_ar);
+                        bt[max_blocks..max_blocks + nb_spec].copy_from_slice(&bt_spec);
+                        (
+                            MxArray::concatenate_many(vec![&q_ar, &q_spec], Some(0)).unwrap(),
+                            MxArray::concatenate_many(vec![&rel_ar, &rel_spec], Some(0)).unwrap(),
+                            [ctx_ar as i32, ctx_spec as i32],
+                            [0, 1, 5],
+                            0usize,
+                            1usize,
+                            bt,
+                        )
+                    } else {
+                        let mut bt = vec![(num_blocks - 1) as i32; 2 * max_blocks];
+                        bt[..nb_spec].copy_from_slice(&bt_spec);
+                        bt[max_blocks..max_blocks + nb_ar].copy_from_slice(&bt_ar);
+                        (
+                            MxArray::concatenate_many(vec![&q_spec, &q_ar], Some(0)).unwrap(),
+                            MxArray::concatenate_many(vec![&rel_spec, &rel_ar], Some(0)).unwrap(),
+                            [ctx_spec as i32, ctx_ar as i32],
+                            [0, 4, 5],
+                            4usize,
+                            0usize,
+                            bt,
+                        )
+                    };
+                let bt_mix = MxArray::from_int32(&bt_mix_flat, &[2, max_blocks as i64]).unwrap();
+                let sl_mix = MxArray::from_int32(&seq_lens_mix, &[2]).unwrap();
+                let cu_mix_arr = MxArray::from_int32(&cu_mix, &[3]).unwrap();
+
+                let (mix_out, mix_lse) = inkling2_paged_attention(
+                    &q_mix,
+                    &pool.k_pool,
+                    &pool.v_pool,
+                    &bt_mix,
+                    &sl_mix,
+                    &cu_mix_arr,
+                    &pool.k_scale,
+                    &pool.v_scale,
+                    Some(&rel_mix),
+                    scale,
+                    swa as i32,
+                    rel_extent as i32,
+                    block_size as i32,
+                    num_q_heads as i32,
+                    num_kv_heads as i32,
+                    head_dim as i32,
+                    kv_dtype,
+                    None,
+                )
+                .unwrap();
+
+                let out_stride = num_q_heads * head_dim;
+                let lse_stride = num_q_heads;
+                let mix_out_f32 = mix_out.to_float32().unwrap();
+                let mix_lse_f32 = mix_lse.to_float32().unwrap();
+
+                let ar_out_bits: Vec<u32> = mix_out_f32
+                    [ar_row * out_stride..(ar_row + 1) * out_stride]
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect();
+                let ar_lse_bits: Vec<u32> = mix_lse_f32
+                    [ar_row * lse_stride..(ar_row + 1) * lse_stride]
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect();
+                assert_eq!(
+                    ar_out_bits, solo_ar_out_bits,
+                    "1-token lane output must be 0-ULP bit-exact solo vs mixed with 4-token lane \
+                     (dtype={kv_dtype:?}, swa={swa}, ctx_ar={ctx_ar}, ctx_spec={ctx_spec}, ar_first={ar_first})"
+                );
+                assert_eq!(
+                    ar_lse_bits, solo_ar_lse_bits,
+                    "1-token lane LSE must be 0-ULP bit-exact solo vs mixed with 4-token lane \
+                     (dtype={kv_dtype:?}, swa={swa}, ctx_ar={ctx_ar}, ctx_spec={ctx_spec}, ar_first={ar_first})"
+                );
+
+                let spec_out_bits: Vec<u32> = mix_out_f32
+                    [spec_row * out_stride..(spec_row + 4) * out_stride]
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect();
+                let spec_lse_bits: Vec<u32> = mix_lse_f32
+                    [spec_row * lse_stride..(spec_row + 4) * lse_stride]
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect();
+                assert_eq!(
+                    spec_out_bits, solo_spec_out_bits,
+                    "4-token speculative lane output must be 0-ULP bit-exact solo vs mixed with 1-token lane \
+                     (dtype={kv_dtype:?}, swa={swa}, ctx_ar={ctx_ar}, ctx_spec={ctx_spec}, ar_first={ar_first})"
+                );
+                assert_eq!(
+                    spec_lse_bits, solo_spec_lse_bits,
+                    "4-token speculative lane LSE must be 0-ULP bit-exact solo vs mixed with 1-token lane \
+                     (dtype={kv_dtype:?}, swa={swa}, ctx_ar={ctx_ar}, ctx_spec={ctx_spec}, ar_first={ar_first})"
+                );
+            }
+
+            // 3. Homogeneous speculative verify (`span >= 4` on every active lane, plus an
+            //    inactive `span == 0` lane) must stay 0-ULP bit-exact with solo 4-token verify
+            //    and match CPU reference on short cases.
+            let mut bt_spec_only = vec![(num_blocks - 1) as i32; 2 * max_blocks];
+            bt_spec_only[..nb_spec].copy_from_slice(&bt_spec);
+            bt_spec_only[max_blocks..max_blocks + nb_ar].copy_from_slice(&bt_ar);
+            let bt_hom = MxArray::from_int32(&bt_spec_only, &[2, max_blocks as i64]).unwrap();
+            let sl_hom = MxArray::from_int32(&[ctx_spec as i32, ctx_ar as i32], &[2]).unwrap();
+            let cu_hom = MxArray::from_int32(&[0, 4, 4], &[3]).unwrap();
+            let (hom_out, hom_lse) = inkling2_paged_attention(
+                &q_spec,
+                &pool.k_pool,
+                &pool.v_pool,
+                &bt_hom,
+                &sl_hom,
+                &cu_hom,
+                &pool.k_scale,
+                &pool.v_scale,
+                Some(&rel_spec),
+                scale,
+                swa as i32,
+                rel_extent as i32,
+                block_size as i32,
+                num_q_heads as i32,
+                num_kv_heads as i32,
+                head_dim as i32,
+                kv_dtype,
+                None,
+            )
+            .unwrap();
+            let hom_out_f32 = hom_out.to_float32().unwrap();
+            let hom_lse_f32 = hom_lse.to_float32().unwrap();
+            let hom_out_bits: Vec<u32> = hom_out_f32.iter().map(|v| v.to_bits()).collect();
+            let hom_lse_bits: Vec<u32> = hom_lse_f32.iter().map(|v| v.to_bits()).collect();
+            assert_eq!(
+                hom_out_bits, solo_spec_out_bits,
+                "homogeneous span>=4 with inactive peer output must match solo 4-token bit-for-bit \
+                 (dtype={kv_dtype:?}, swa={swa}, ctx_ar={ctx_ar}, ctx_spec={ctx_spec})"
+            );
+            assert_eq!(
+                hom_lse_bits, solo_spec_lse_bits,
+                "homogeneous span>=4 with inactive peer LSE must match solo 4-token bit-for-bit \
+                 (dtype={kv_dtype:?}, swa={swa}, ctx_ar={ctx_ar}, ctx_spec={ctx_spec})"
+            );
+            if check_cpu_ref {
+                let (ref_spec_out, ref_spec_lse) = ref_varlen_attention(
+                    &q_spec.to_float32().unwrap(),
+                    &[k_spec],
+                    &[v_spec],
+                    &[0, 4],
+                    &[ctx_spec as i32],
+                    &rel_spec.to_float32().unwrap(),
+                    rel_extent,
+                    swa,
+                    num_q_heads,
+                    num_kv_heads,
+                    head_dim,
+                    scale,
+                );
+                let (out_tol, lse_tol) = match kv_dtype {
+                    Inkling2KvDtype::Bf16 => (1e-2_f32, 1e-2_f32),
+                    Inkling2KvDtype::Int8 => (2.5e-2_f32, 5e-2_f32),
+                };
+                let hom_out_diff = max_abs_diff(&hom_out_f32, &ref_spec_out);
+                let hom_lse_diff = max_abs_diff(&hom_lse_f32, &ref_spec_lse);
+                assert!(
+                    hom_out_diff <= out_tol,
+                    "homogeneous span>=4 with inactive peer out_diff={hom_out_diff} > {out_tol} (dtype={kv_dtype:?}, swa={swa})"
+                );
+                assert!(
+                    hom_lse_diff <= lse_tol,
+                    "homogeneous span>=4 with inactive peer lse_diff={hom_lse_diff} > {lse_tol} (dtype={kv_dtype:?}, swa={swa})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn inkling2_paged_attention_cuda_tc_varlen_masks_nonfinite_v_without_nan_leak() {
+        if !crate::accelerator::cuda_ops_available() {
+            return;
+        }
+        let num_q_heads = 24usize;
+        let num_kv_heads = 8usize;
+        let head_dim = 128usize;
+        let block_size = 32usize;
+        let rel_extent = 1024usize;
+        let scale = 1.0_f32 / (head_dim as f32).sqrt();
+        let span = 4usize;
+
+        // Helper: populate a BF16 pool, optionally poison specific V token slots with NaN/+Inf,
+        // run 4-token varlen attention (hitting CUDA TC varlen `ink2_paged_prefill_tc_cuda`),
+        // and verify every row that cannot attend to the poisoned slots stays finite and matches
+        // both the CPU reference and the clean GPU output.
+        let run_bf16_case = |seed: u64,
+                             ctx: usize,
+                             swa: usize,
+                             poison_toks: &[usize],
+                             clean_rows: &[usize],
+                             nan_rows: &[usize],
+                             label: &str| {
+            let mut rng = Rng(seed);
+            let nb = ctx.div_ceil(block_size);
+            let num_blocks = nb + 2;
+            let bt: Vec<i32> = (1..=(nb as i32)).collect();
+            let mut slots = Vec::with_capacity(ctx);
+            for tok in 0..ctx {
+                let phys = bt[tok / block_size] as usize;
+                slots.push((phys * block_size + tok % block_size) as i64);
+            }
+
+            let k_arr = MxArray::from_float32(
+                &rng.vec(ctx * num_kv_heads * head_dim, 0.4),
+                &[ctx as i64, num_kv_heads as i64, head_dim as i64],
+            )
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+            let v_clean_arr = MxArray::from_float32(
+                &rng.vec(ctx * num_kv_heads * head_dim, 0.4),
+                &[ctx as i64, num_kv_heads as i64, head_dim as i64],
+            )
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+            let k_ref = k_arr.to_float32().unwrap().to_vec();
+            let v_clean_ref = v_clean_arr.to_float32().unwrap().to_vec();
+
+            let mut v_poisoned = v_clean_ref.clone();
+            for &tok in poison_toks {
+                for kh in 0..num_kv_heads {
+                    let base = (tok * num_kv_heads + kh) * head_dim;
+                    for d in 0..head_dim {
+                        v_poisoned[base + d] = if d % 2 == 0 { f32::NAN } else { f32::INFINITY };
+                    }
+                }
+            }
+            let v_poison_arr = MxArray::from_float32(
+                &v_poisoned,
+                &[ctx as i64, num_kv_heads as i64, head_dim as i64],
+            )
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+
+            let mut clean_pool = build_pool(
+                Inkling2KvDtype::Bf16,
+                block_size,
+                num_kv_heads,
+                head_dim,
+                num_blocks,
+            );
+            store_kv(
+                &mut clean_pool,
+                &k_arr,
+                &v_clean_arr,
+                &slots,
+                block_size,
+                num_kv_heads,
+                head_dim,
+                Inkling2KvDtype::Bf16,
+            );
+            let mut poison_pool = build_pool(
+                Inkling2KvDtype::Bf16,
+                block_size,
+                num_kv_heads,
+                head_dim,
+                num_blocks,
+            );
+            store_kv(
+                &mut poison_pool,
+                &k_arr,
+                &v_poison_arr,
+                &slots,
+                block_size,
+                num_kv_heads,
+                head_dim,
+                Inkling2KvDtype::Bf16,
+            );
+
+            let q = MxArray::from_float32(
+                &rng.vec(span * num_q_heads * head_dim, 0.45),
+                &[span as i64, num_q_heads as i64, head_dim as i64],
+            )
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+            let rel = MxArray::from_float32(
+                &rng.vec(span * num_q_heads * rel_extent, 0.5),
+                &[span as i64, num_q_heads as i64, rel_extent as i64],
+            )
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+            let bt_arr = MxArray::from_int32(&bt, &[1, nb as i64]).unwrap();
+            let sl_arr = MxArray::from_int32(&[ctx as i32], &[1]).unwrap();
+            let cu_arr = MxArray::from_int32(&[0, span as i32], &[2]).unwrap();
+
+            let (clean_out, clean_lse) = inkling2_paged_attention(
+                &q,
+                &clean_pool.k_pool,
+                &clean_pool.v_pool,
+                &bt_arr,
+                &sl_arr,
+                &cu_arr,
+                &clean_pool.k_scale,
+                &clean_pool.v_scale,
+                Some(&rel),
+                scale,
+                swa as i32,
+                rel_extent as i32,
+                block_size as i32,
+                num_q_heads as i32,
+                num_kv_heads as i32,
+                head_dim as i32,
+                Inkling2KvDtype::Bf16,
+                None,
+            )
+            .unwrap();
+            let (poison_out, poison_lse) = inkling2_paged_attention(
+                &q,
+                &poison_pool.k_pool,
+                &poison_pool.v_pool,
+                &bt_arr,
+                &sl_arr,
+                &cu_arr,
+                &poison_pool.k_scale,
+                &poison_pool.v_scale,
+                Some(&rel),
+                scale,
+                swa as i32,
+                rel_extent as i32,
+                block_size as i32,
+                num_q_heads as i32,
+                num_kv_heads as i32,
+                head_dim as i32,
+                Inkling2KvDtype::Bf16,
+                None,
+            )
+            .unwrap();
+
+            let clean_out_f32 = clean_out.to_float32().unwrap();
+            let poison_out_f32 = poison_out.to_float32().unwrap();
+            let clean_lse_f32 = clean_lse.to_float32().unwrap();
+            let poison_lse_f32 = poison_lse.to_float32().unwrap();
+            let (ref_out, ref_lse) = ref_varlen_attention(
+                &q.to_float32().unwrap(),
+                &[k_ref],
+                &[v_clean_ref],
+                &[0, span as i32],
+                &[ctx as i32],
+                &rel.to_float32().unwrap(),
+                rel_extent,
+                swa,
+                num_q_heads,
+                num_kv_heads,
+                head_dim,
+                scale,
+            );
+
+            let out_stride = num_q_heads * head_dim;
+            let lse_stride = num_q_heads;
+            for &row in clean_rows {
+                let p_slice = &poison_out_f32[row * out_stride..(row + 1) * out_stride];
+                let c_slice = &clean_out_f32[row * out_stride..(row + 1) * out_stride];
+                let r_slice = &ref_out[row * out_stride..(row + 1) * out_stride];
+                assert!(
+                    p_slice.iter().all(|v| v.is_finite()),
+                    "{label}: masked non-finite V leaked into row {row}"
+                );
+                let ref_diff = max_abs_diff(p_slice, r_slice);
+                let gpu_diff = max_abs_diff(p_slice, c_slice);
+                assert!(
+                    ref_diff <= 1e-2,
+                    "{label}: row {row} ref_diff={ref_diff} > 1e-2"
+                );
+                assert!(
+                    gpu_diff <= 1e-2,
+                    "{label}: row {row} gpu_diff={gpu_diff} > 1e-2"
+                );
+                let p_lse = &poison_lse_f32[row * lse_stride..(row + 1) * lse_stride];
+                let c_lse = &clean_lse_f32[row * lse_stride..(row + 1) * lse_stride];
+                let r_lse = &ref_lse[row * lse_stride..(row + 1) * lse_stride];
+                assert!(
+                    p_lse.iter().all(|v| v.is_finite()),
+                    "{label}: non-finite LSE leaked into row {row}"
+                );
+                assert!(max_abs_diff(p_lse, c_lse) <= 1e-4);
+                assert!(max_abs_diff(p_lse, r_lse) <= 1e-2);
+            }
+            for &row in nan_rows {
+                let p_slice = &poison_out_f32[row * out_stride..(row + 1) * out_stride];
+                assert!(
+                    p_slice.iter().any(|v| v.is_nan()),
+                    "{label}: unmasked row {row} attending to NaN V slot must propagate NaN"
+                );
+            }
+        };
+
+        // 1. Causal masking: 4-token varlen query at positions 92..=95; future slot 95 holds
+        //    NaN / +Inf in BF16 V. Earlier rows 0..=2 cannot attend to 95 and must stay finite
+        //    and match the exact reference; row 3 attends to 95 and propagates NaN.
+        run_bf16_case(
+            0xC0DE_0001,
+            96,
+            0,
+            &[95],
+            &[0, 1, 2],
+            &[3],
+            "bf16-causal-future-v-nan",
+        );
+
+        // 2a. Sliding-window masking (swa = 128, ctx = 148, queries 144..=147): boundary tile
+        //     lb=0 loads tokens 0..64 where tokens 0..=16 are expired for all 4 queries.
+        //     Poisoned expired slots 5 and 10 must not corrupt any visible query row 0..=3.
+        run_bf16_case(
+            0xC0DE_0002,
+            148,
+            128,
+            &[5, 10],
+            &[0, 1, 2, 3],
+            &[],
+            "bf16-swa-expired-boundary-all-rows",
+        );
+
+        // 2b. Sliding-window partial boundary (swa = 128, ctx = 131, queries 127..=130):
+        //     token 0 is visible ONLY to row 0 (pos=127) and expired for rows 1..=3 (pos=128..=130).
+        //     Also exercises `cta_max_q_pos - k_start >= sliding_window` when `cta_min_q_pos`
+        //     itself has no expired tokens in the tile!
+        run_bf16_case(
+            0xC0DE_0003,
+            131,
+            128,
+            &[0],
+            &[1, 2, 3],
+            &[0],
+            "bf16-swa-expired-boundary-partial-rows",
+        );
+
+        // 3. INT8 KTM `v_scale` masking: non-finite `v_scale` on a causally-masked future slot
+        //    (pos=95) or an expired SWA slot (pos=5, swa=128, ctx=148) must not inject NaN into
+        //    earlier/visible query rows via `0.0 * NaN` in `p_frag`.
+        for &(ctx, swa, poison_tok, clean_rows) in &[
+            (96usize, 0usize, 95usize, &[0usize, 1, 2][..]),
+            (148usize, 128usize, 5usize, &[0usize, 1, 2, 3][..]),
+        ] {
+            let mut rng = Rng(0xC0DE_1000 + ctx as u64 + swa as u64);
+            let nb = ctx.div_ceil(block_size);
+            let num_blocks = nb + 2;
+            let bt: Vec<i32> = (1..=(nb as i32)).collect();
+            let mut slots = Vec::with_capacity(ctx);
+            for tok in 0..ctx {
+                let phys = bt[tok / block_size] as usize;
+                slots.push((phys * block_size + tok % block_size) as i64);
+            }
+            let k_arr = MxArray::from_float32(
+                &rng.vec(ctx * num_kv_heads * head_dim, 0.4),
+                &[ctx as i64, num_kv_heads as i64, head_dim as i64],
+            )
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+            let v_arr = MxArray::from_float32(
+                &rng.vec(ctx * num_kv_heads * head_dim, 0.4),
+                &[ctx as i64, num_kv_heads as i64, head_dim as i64],
+            )
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+            let mut pool = build_pool(
+                Inkling2KvDtype::Int8,
+                block_size,
+                num_kv_heads,
+                head_dim,
+                num_blocks,
+            );
+            store_kv(
+                &mut pool,
+                &k_arr,
+                &v_arr,
+                &slots,
+                block_size,
+                num_kv_heads,
+                head_dim,
+                Inkling2KvDtype::Int8,
+            );
+            let mut poisoned_v_scale = pool.v_scale.to_float32().unwrap().to_vec();
+            let phys = bt[poison_tok / block_size] as usize;
+            let off = poison_tok % block_size;
+            for kh in 0..num_kv_heads {
+                let idx = (phys * num_kv_heads + kh) * block_size + off;
+                poisoned_v_scale[idx] = if kh % 2 == 0 { f32::NAN } else { f32::INFINITY };
+            }
+            let poisoned_v_scale_arr = MxArray::from_float32(
+                &poisoned_v_scale,
+                &[num_blocks as i64, num_kv_heads as i64, block_size as i64],
+            )
+            .unwrap();
+
+            let q = MxArray::from_float32(
+                &rng.vec(span * num_q_heads * head_dim, 0.45),
+                &[span as i64, num_q_heads as i64, head_dim as i64],
+            )
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+            let rel = MxArray::from_float32(
+                &rng.vec(span * num_q_heads * rel_extent, 0.5),
+                &[span as i64, num_q_heads as i64, rel_extent as i64],
+            )
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+            let bt_arr = MxArray::from_int32(&bt, &[1, nb as i64]).unwrap();
+            let sl_arr = MxArray::from_int32(&[ctx as i32], &[1]).unwrap();
+            let cu_arr = MxArray::from_int32(&[0, span as i32], &[2]).unwrap();
+
+            let (clean_out, _) = inkling2_paged_attention(
+                &q,
+                &pool.k_pool,
+                &pool.v_pool,
+                &bt_arr,
+                &sl_arr,
+                &cu_arr,
+                &pool.k_scale,
+                &pool.v_scale,
+                Some(&rel),
+                scale,
+                swa as i32,
+                rel_extent as i32,
+                block_size as i32,
+                num_q_heads as i32,
+                num_kv_heads as i32,
+                head_dim as i32,
+                Inkling2KvDtype::Int8,
+                None,
+            )
+            .unwrap();
+            let (poison_out, _) = inkling2_paged_attention(
+                &q,
+                &pool.k_pool,
+                &pool.v_pool,
+                &bt_arr,
+                &sl_arr,
+                &cu_arr,
+                &pool.k_scale,
+                &poisoned_v_scale_arr,
+                Some(&rel),
+                scale,
+                swa as i32,
+                rel_extent as i32,
+                block_size as i32,
+                num_q_heads as i32,
+                num_kv_heads as i32,
+                head_dim as i32,
+                Inkling2KvDtype::Int8,
+                None,
+            )
+            .unwrap();
+            let clean_f32 = clean_out.to_float32().unwrap();
+            let poison_f32 = poison_out.to_float32().unwrap();
+            let out_stride = num_q_heads * head_dim;
+            for &row in clean_rows {
+                let p_slice = &poison_f32[row * out_stride..(row + 1) * out_stride];
+                let c_slice = &clean_f32[row * out_stride..(row + 1) * out_stride];
+                assert!(
+                    p_slice.iter().all(|v| v.is_finite()),
+                    "int8 masked v_scale NaN leaked into row {row} (ctx={ctx}, swa={swa})"
+                );
+                let p_bits: Vec<u32> = p_slice.iter().map(|v| v.to_bits()).collect();
+                let c_bits: Vec<u32> = c_slice.iter().map(|v| v.to_bits()).collect();
+                assert_eq!(
+                    p_bits, c_bits,
+                    "int8 masked v_scale NaN must leave visible row {row} bit-exact (ctx={ctx}, swa={swa})"
+                );
+            }
+        }
+    }
 }

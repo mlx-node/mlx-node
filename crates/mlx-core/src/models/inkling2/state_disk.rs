@@ -32,6 +32,8 @@ use crate::array::{DType, MxArray};
 use crate::cold_tier::{
     CheckpointFiles, CheckpointLoadGuard, ColdTierGeometry, build_model_fingerprint,
 };
+#[cfg(test)]
+use crate::disk_tier::open_disk_tier;
 use crate::disk_tier::state_disk::{
     EntryLiveCheck, KvPoolHandle, PendingWrite, PersistStatus, Reclaimed, Staged, StateDiskCodec,
     StateDiskEngine, Tick, WriteBehind, anchor_hold_keys, label_of, lineage_keys, missing_keys,
@@ -40,7 +42,9 @@ use crate::disk_tier::state_disk::{
 use crate::disk_tier::store::{
     DiskCopy, Entry, EntryId, HybridStateStore, Lineage, StateBytes, StateClass, StoreHit,
 };
-use crate::disk_tier::{DiskTier, DiskTierOptions, PersistentIdentity, open_disk_tier};
+use crate::disk_tier::{
+    DiskTier, DiskTierOptions, PersistentIdentity, open_disk_tier_with_queue_depth,
+};
 use crate::engine::governor::governor::{Failure, Governor, Scope};
 use crate::engine::governor::host::Pressure;
 use crate::engine::governor::ledger::{
@@ -118,6 +122,46 @@ fn spill_backoff_secs() -> f64 {
 
 fn upgrade_retry_after() -> Instant {
     Instant::now() + Duration::from_secs_f64(spill_backoff_secs().max(0.0))
+}
+
+/// True when any per-block `extra_keys` entry carries multimodal image digests.
+#[inline]
+fn has_image_extra_keys(extra_keys: &[Vec<u64>]) -> bool {
+    extra_keys.iter().any(|keys| !keys.is_empty())
+}
+
+/// Whether an `Ordinary` state should pass `head = true` to
+/// `WriteBehind::record_published`: explicit prompt heads always do, and
+/// image-bearing turns shorter than the write-behind text floor (`2048` in
+/// release) also do on persistent tiers because re-running the vision encoder
+/// and image prefill after restart is far costlier than reading one SSD blob.
+#[inline]
+fn write_behind_head_for_ordinary(
+    effective_is_head: bool,
+    extra_keys: &[Vec<u64>],
+    boundary: u32,
+) -> bool {
+    let min_tokens =
+        write_behind_min_tokens().max(crate::disk_tier::state_disk::MINIMUM_TOKENS as usize);
+    effective_is_head || (has_image_extra_keys(extra_keys) && (boundary as usize) < min_tokens)
+}
+
+/// Whether Tier 1a `Failure::EngineBudget` recovery inside `capture_boundary`
+/// may call `gov.clear_free_pool()`.
+///
+/// On Metal, clearing the free pool is cheap and always permitted. On CUDA
+/// (`!host_has_metal`), `clear_free_pool()` triggers `cudaMemPoolTrimTo(0)`
+/// which stalls in-flight compute kernels, so only uncontended turn-end
+/// `StateClass::Ordinary` captures (`allow_staging_wait == true`) may clear it;
+/// mid-turn checkpoints and contended captures skip directly to lossless
+/// store-RAM reclaim / Tier 2 direct-to-SSD.
+#[inline]
+fn should_clear_free_pool_on_engine_budget(
+    host_has_metal: bool,
+    class: StateClass,
+    opts: CaptureOptions,
+) -> bool {
+    host_has_metal || (class == StateClass::Ordinary && opts.allow_staging_wait)
 }
 
 /// Shared host-heap payload for one [`PackedDraftWindow`].
@@ -1183,7 +1227,17 @@ impl StateDiskCodec for Inkling2StateCodec {
     type State = Inkling2StateAnchor;
     type EncodeCtx<'a> = ();
 
-    const STOP_CHAIN_AT_DEADLINE: bool = true;
+    /// Allow `StateDiskEngine::chain_step` to fill available `ColdCacheManager`
+    /// block-writer queue slots per `Tick::Full` (breaking immediately once
+    /// `!manager.has_block_room() && Instant::now() >= deadline`, matching Qwen3.5)
+    /// instead of stopping after 1 block per tick, while capping single-tick work
+    /// via `MAX_CHAIN_CAPTURES_PER_TICK` once `deadline` has elapsed.
+    const STOP_CHAIN_AT_DEADLINE: bool = false;
+
+    /// Cap single-tick `chain_step` captures once `deadline` has elapsed to match
+    /// `INKLING2_COLD_QUEUE_DEPTH` (`32`), bounding idle `Tick::Full` latency while
+    /// letting `flush()` (future deadline) drain without throttling.
+    const MAX_CHAIN_CAPTURES_PER_TICK: Option<usize> = Some(32);
 
     fn encode_into(
         &self,
@@ -2387,8 +2441,14 @@ impl Inkling2StateStore {
         let Some(entry) = self.store.get(id) else {
             return false;
         };
-        let is_persistent_head =
-            self.is_prompt_head(id) && self.disk.as_ref().is_some_and(|d| d.tier.persistent);
+        let persistent = self.disk.as_ref().is_some_and(|d| d.tier.persistent);
+        let depth_u32 = u32::try_from(entry.depth()).unwrap_or(u32::MAX);
+        let is_persistent_head = persistent
+            && write_behind_head_for_ordinary(
+                self.is_prompt_head(id),
+                entry.extra_keys(),
+                depth_u32,
+            );
         !entry.checkpoint()
             && entry.ram().is_some()
             && entry.disk().is_none()
@@ -2457,10 +2517,12 @@ impl Inkling2StateStore {
                 let requeue = this.is_retryable_ordinary_wb(coordinator, id);
                 let is_head = this.is_prompt_head(id);
                 if requeue
-                    && let Some(depth) = this
-                        .store
-                        .get(id)
-                        .and_then(|e| u32::try_from(e.depth()).ok())
+                    && let Some((depth, wb_head)) = this.store.get(id).and_then(|e| {
+                        let depth = u32::try_from(e.depth()).ok()?;
+                        let wb_head =
+                            write_behind_head_for_ordinary(is_head, e.extra_keys(), depth);
+                        Some((depth, wb_head))
+                    })
                     && let Some(disk) = this.disk.as_mut()
                 {
                     let writable = disk.writable();
@@ -2472,7 +2534,7 @@ impl Inkling2StateStore {
                         id,
                         depth,
                         0.0,
-                        is_head,
+                        wb_head,
                     );
                 }
                 this.recent_failed_spills.insert(id);
@@ -2725,7 +2787,8 @@ impl Inkling2StateStore {
     /// Enforce [`Self::ram_cap`] by retiring checkpoints, dropping RAM on landed SSD copies,
     /// spilling unlanded ordinary entries to SSD, or removing LRU ordinary entries as a last
     /// resort. Never touches `protect`, entries whose block is `in_use`, an in-flight SSD state
-    /// write (`disk.pending`), or entries pinned by `pending_direct_publishes`.
+    /// write (`disk.pending`), an actively spilling KV chain (`disk.chain`), or entries pinned by
+    /// `pending_direct_publishes`.
     pub(crate) fn trim_ram_to_cap(
         &mut self,
         coordinator: &Inkling2KVCacheCoordinator,
@@ -2743,6 +2806,10 @@ impl Inkling2StateStore {
         let mut changed = false;
         while self.ram_len() > self.ram_cap {
             let pending_id = self.disk.as_ref().and_then(|d| d.pending_write_id());
+            let chain_id = self
+                .disk
+                .as_ref()
+                .and_then(|d| d.chain.as_ref().map(|c| c.id));
 
             // Priority 1: oldest Checkpoint with RAM copy -> retire completely.
             let cp_victim = self
@@ -2754,6 +2821,7 @@ impl Inkling2StateStore {
                         && Some(entry.id()) != protect
                         && !self.store.in_use(entry.mark())
                         && pending_id != Some(entry.id())
+                        && chain_id != Some(entry.id())
                         && !self.is_protected_by_pending_direct_publish(entry.id())
                 })
                 .min_by_key(|entry| (entry.last_used(), entry.id()))
@@ -2940,11 +3008,13 @@ impl Inkling2StateStore {
                         && Some(entry.id()) != protect
                         && !self.store.in_use(entry.mark())
                         && pending_id != Some(entry.id())
+                        && chain_id != Some(entry.id())
                         && !self.is_protected_by_pending_direct_publish(entry.id())
                 })
                 .min_by_key(|entry| {
                     (
                         self.is_prompt_head(entry.id()),
+                        entry.disk().is_some_and(|c| c.landed && c.chain_owed),
                         entry.last_used(),
                         entry.id(),
                     )
@@ -3550,19 +3620,25 @@ impl Inkling2StateStore {
                 if opts.enqueue_write_behind
                     && needs_write_behind
                     && !self.pending_disk_upgrades.contains_key(&old_id)
-                    && let Some(disk) = self.disk.as_mut()
                 {
-                    let writable = disk.writable();
-                    let persistent = disk.tier.persistent;
-                    disk.write_behind.record_published(
-                        &self.store,
-                        writable,
-                        persistent,
-                        old_id,
-                        boundary,
-                        opts.now,
+                    let wb_head = write_behind_head_for_ordinary(
                         effective_is_head,
+                        self.store.get(old_id).map_or(&[][..], Entry::extra_keys),
+                        boundary,
                     );
+                    if let Some(disk) = self.disk.as_mut() {
+                        let writable = disk.writable();
+                        let persistent = disk.tier.persistent;
+                        disk.write_behind.record_published(
+                            &self.store,
+                            writable,
+                            persistent,
+                            old_id,
+                            boundary,
+                            opts.now,
+                            wb_head,
+                        );
+                    }
                 }
             }
         }
@@ -4563,8 +4639,13 @@ impl Inkling2StateStore {
             };
             // Tier 1: `Failure::EngineBudget` RAM recovery (never on `HostPressure`).
             let mut reclaim_holds: Vec<ColdKeyHold> = Vec::new();
+            let allow_free_pool_clear = should_clear_free_pool_on_engine_budget(
+                crate::accelerator::host_has_metal(),
+                class,
+                opts,
+            );
             if matches!(res, Err(Failure::EngineBudget)) {
-                if gov.clear_free_pool() {
+                if allow_free_pool_clear && gov.clear_free_pool() {
                     let _opt_scope = Scope::enter(opt_claim.claim());
                     res = gov.try_reserve(peak_bytes);
                 }
@@ -4878,6 +4959,11 @@ impl Inkling2StateStore {
                         {
                             let writable = disk.writable();
                             let persistent = disk.tier.persistent;
+                            let wb_head = write_behind_head_for_ordinary(
+                                effective_is_head,
+                                boundary_extra_keys,
+                                boundary,
+                            );
                             disk.write_behind.record_published(
                                 &self.store,
                                 writable,
@@ -4885,7 +4971,7 @@ impl Inkling2StateStore {
                                 old_id,
                                 boundary,
                                 opts.now,
-                                effective_is_head,
+                                wb_head,
                             );
                         }
                     }
@@ -5041,6 +5127,11 @@ impl Inkling2StateStore {
                 {
                     let writable = disk.writable();
                     let persistent = disk.tier.persistent;
+                    let wb_head = write_behind_head_for_ordinary(
+                        effective_is_head,
+                        boundary_extra_keys,
+                        boundary,
+                    );
                     disk.write_behind.record_published(
                         &self.store,
                         writable,
@@ -5048,7 +5139,7 @@ impl Inkling2StateStore {
                         inserted.id,
                         boundary,
                         opts.now,
-                        effective_is_head,
+                        wb_head,
                     );
                 }
             }
@@ -5926,13 +6017,26 @@ impl Inkling2StateStore {
 
     /// Persist `id`'s RAM copy and Global KV chain via shared [`StateDiskEngine::persist`].
     /// When `head == true`, persists even after deeper ordinary turns supersede `id`.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn persist_entry(
         &mut self,
         coordinator: &Inkling2KVCacheCoordinator,
         id: EntryId,
         head: bool,
     ) -> PersistStatus {
-        self.persist_entry_inner(coordinator, id, head, false)
+        self.persist_entry_inner(coordinator, id, head, false, &mut None)
+    }
+
+    /// Persist `id`'s RAM copy and Global KV chain while drawing from a shared
+    /// per-tick KV block capture budget (`chain_budget`).
+    pub(crate) fn persist_entry_with_chain_cap(
+        &mut self,
+        coordinator: &Inkling2KVCacheCoordinator,
+        id: EntryId,
+        head: bool,
+        chain_budget: &mut Option<usize>,
+    ) -> PersistStatus {
+        self.persist_entry_inner(coordinator, id, head, false, chain_budget)
     }
 
     fn persist_entry_inner(
@@ -5941,6 +6045,7 @@ impl Inkling2StateStore {
         id: EntryId,
         head: bool,
         force: bool,
+        chain_budget: &mut Option<usize>,
     ) -> PersistStatus {
         // Queued or in-flight SSD upgrades/repairs are owned by `drive_pending_disk_upgrades_inner`
         // (which holds `ColdKeyHold` + rollback fallbacks via `stage_entry`).
@@ -5988,9 +6093,17 @@ impl Inkling2StateStore {
             let Some(disk) = self.disk.as_mut() else {
                 return PersistStatus::Refused;
             };
-            let step = disk
-                .engine
-                .persist(&mut self.store, Some(&kv), id, head, ());
+            let step = disk.engine.persist_with_chain_cap(
+                &mut self.store,
+                Some(&kv),
+                id,
+                head,
+                (),
+                *chain_budget,
+            );
+            if let Some(remaining) = chain_budget.as_mut() {
+                *remaining = remaining.saturating_sub(step.chain_enqueued);
+            }
             disk.counters.invalidations += step.invalidations;
             disk.counters.offload_failures += step.offload_failures;
             step
@@ -6370,6 +6483,58 @@ impl Inkling2StateStore {
             || demoted
     }
 
+    /// Whether `id` is currently waiting out a recent transient spill backoff.
+    pub(crate) fn is_spill_backed_off(&self, id: EntryId, now: Instant) -> bool {
+        self.spill_backoff
+            .get(&id)
+            .is_some_and(|&retry_after| now < retry_after)
+    }
+
+    /// Whether `drive_pending_disk_upgrades_inner` has at least one eligible upgrade/repair/promote
+    /// ready to start right now (respecting `retry_after` and `spill_backoff`).
+    pub(crate) fn has_ready_pending_disk_upgrade(&self, now: Instant) -> bool {
+        let Some(d) = self.disk.as_ref() else {
+            return false;
+        };
+        if !d.writable()
+            || d.writing()
+            || d.has_read_waiters()
+            || self.pending_disk_upgrades.is_empty()
+        {
+            return false;
+        }
+        let persistent = d.tier.persistent;
+        self.pending_disk_upgrades.iter().any(|(&id, &kind)| {
+            let Some(entry) = self.store.get(id) else {
+                return false;
+            };
+            match kind {
+                PendingDiskUpgrade::InPlace { .. } => {
+                    if entry.ram().is_none() {
+                        return false;
+                    }
+                }
+                PendingDiskUpgrade::Repair { .. } => {
+                    if entry.ram().is_none() || entry.disk().is_some() {
+                        return false;
+                    }
+                }
+                PendingDiskUpgrade::LabelPromote { .. } => {
+                    if !persistent || entry.checkpoint() {
+                        return false;
+                    }
+                    let Some(copy) = entry.disk() else {
+                        return false;
+                    };
+                    if !copy.landed || copy.chain_owed {
+                        return false;
+                    }
+                }
+            }
+            now >= kind.retry_after() && !self.is_spill_backed_off(id, now)
+        })
+    }
+
     /// Drive queued SSD upgrades/repairs (`PendingDiskUpgrade::InPlace` and `Repair`) whose
     /// backoff has elapsed (or unconditionally when `force == true`).
     ///
@@ -6478,6 +6643,15 @@ impl Inkling2StateStore {
     /// Governor-clocked `WriteBehind::step`, `monitor::set_next_wakeup`, `publish_landing_pages`,
     /// and `signal_progress` are driven by [`super::model::Inkling2Inner::tick_state_disk`].
     pub(crate) fn tick(&mut self, coordinator: &Inkling2KVCacheCoordinator, tick: Tick) -> bool {
+        self.tick_with_chain_cap(coordinator, tick, &mut None)
+    }
+
+    pub(crate) fn tick_with_chain_cap(
+        &mut self,
+        coordinator: &Inkling2KVCacheCoordinator,
+        tick: Tick,
+        chain_budget: &mut Option<usize>,
+    ) -> bool {
         let kv = KvPoolHandle::from_adapter(coordinator.full_adapter());
         let (pending_before, chain_before) = self.disk.as_ref().map_or((None, None), |d| {
             (d.pending_write_id(), d.chain.as_ref().map(|c| c.id))
@@ -6496,7 +6670,12 @@ impl Inkling2StateStore {
                 return false;
             };
             let kv_ref = (!disk.tier.is_closed()).then_some(&kv);
-            let out = disk.engine.tick(&mut self.store, kv_ref, tick);
+            let out = disk
+                .engine
+                .tick_with_chain_cap(&mut self.store, kv_ref, tick, *chain_budget);
+            if let Some(remaining) = chain_budget.as_mut() {
+                *remaining = remaining.saturating_sub(out.chain_enqueued);
+            }
             let relabel_out = disk.poll_relabel(&mut self.store);
             disk.counters.offloads += out.state_landed_ok + relabel_out.landed_ok;
             disk.counters.invalidations += out.invalidations;
@@ -6733,7 +6912,8 @@ impl Inkling2StateStore {
                         }
                         return PersistStatus::Refused;
                     }
-                    let status = store.persist_entry_inner(coordinator, id, effective_head, true);
+                    let status =
+                        store.persist_entry_inner(coordinator, id, effective_head, true, &mut None);
                     if status == PersistStatus::Refused
                         && store.is_retryable_ordinary_wb(coordinator, id)
                         && let Some(depth) = store
@@ -7084,6 +7264,15 @@ impl Inkling2Restore {
 ///   prefill, plus fused ShortConv+AttnRes / LoopCtrl+RMSNorm and NAX MoE kernels.
 const INKLING2_FORWARD_ARITH_VERSION: &str = "v7";
 
+/// CUDA-specific forward arithmetic epoch appended inside `ForwardArithmeticSettings::tag()`
+/// only when `cuda_active == true` so macOS Metal `v7` SSD caches are never invalidated.
+///
+/// - pre-PR (empty suffix): original CUDA scalar paged-attention and generic GEMM/norm paths.
+/// - `c2`: CUDA SM80+ Tensor Core varlen paged attention, M<=32 `bf16_gemm_few` /
+///   `affine_q4_few` / `affine_q8_few` / `ink2_small_bf16_proj_cuda`, `LoopCtrlNorm` T<=32,
+///   and batched `BlockAttnRes` Q=48.
+const INKLING2_CUDA_ARITH_VERSION: &str = "c2";
+
 fn query_precision_tag(int8_query_from: Option<u32>) -> String {
     match int8_query_from {
         Some(from) => format!("int8@{from}"),
@@ -7108,7 +7297,9 @@ struct ForwardArithmeticSettings {
     moe_max_rows: u32,
     moe_col_cutoff_override: i32,
     cuda_active: bool,
+    cuda_arith: &'static str,
     cuda_sm: Option<(i32, i32)>,
+    cuda_sm_count: u32,
     bf16_proj_q8_cuda: bool,
     cuda_fast: bool,
 }
@@ -7140,7 +7331,7 @@ impl ForwardArithmeticSettings {
             }
         };
         let cuda_active = crate::accelerator::cuda_ops_available();
-        let (cuda_sm, bf16_proj_q8_cuda, cuda_fast) = if cuda_active {
+        let (cuda_arith, cuda_sm, cuda_sm_count, bf16_proj_q8_cuda, cuda_fast) = if cuda_active {
             let mut major = 0i32;
             let mut minor = 0i32;
             // SAFETY: probe writes two i32 scalars through valid pointers.
@@ -7151,13 +7342,17 @@ impl ForwardArithmeticSettings {
             } else {
                 None
             };
+            // SAFETY: pure read-only FFI getter returning active CUDA device SM count (or 0).
+            let sm_count = unsafe { mlx_sys::mlx_cuda_sm_count() }.max(0) as u32;
             (
+                INKLING2_CUDA_ARITH_VERSION,
                 sm,
+                sm_count,
                 super::persistence::bf16_proj_q8_cuda_enabled(),
                 super::cuda_forward::cuda_fast_enabled(),
             )
         } else {
-            (None, false, false)
+            ("", None, 0u32, false, false)
         };
         let (lctrl_min, lctrl_max) = super::attn_res::fused_loop_ctrl_range();
         let (rtr_min, rtr_max) = super::moe::moe_router_proj_range();
@@ -7185,7 +7380,9 @@ impl ForwardArithmeticSettings {
             moe_max_rows,
             moe_col_cutoff_override,
             cuda_active,
+            cuda_arith,
             cuda_sm,
+            cuda_sm_count,
             bf16_proj_q8_cuda,
             cuda_fast,
         }
@@ -7208,12 +7405,20 @@ impl ForwardArithmeticSettings {
             self.moe_col_cutoff_override,
         );
         if self.cuda_active {
+            use std::fmt::Write as _;
             match self.cuda_sm {
                 Some((maj, min)) => {
-                    use std::fmt::Write as _;
                     let _ = write!(&mut tag, ":cuda=sm{maj}{min}");
                 }
                 None => tag.push_str(":cuda=unknown"),
+            }
+            if !self.cuda_arith.is_empty() {
+                let _ = write!(&mut tag, ":{}", self.cuda_arith);
+            }
+            if self.cuda_sm_count > 0 {
+                let _ = write!(&mut tag, ":sms={}", self.cuda_sm_count);
+            } else if !self.cuda_arith.is_empty() {
+                tag.push_str(":sms=0");
             }
             if self.bf16_proj_q8_cuda {
                 tag.push_str(":projq8=1");
@@ -7391,7 +7596,16 @@ pub(crate) fn open_inkling2_state_disk(
     if state_bytes == 0 {
         return None;
     }
-    let tier = open_disk_tier(options, identity, state_bytes)?;
+    /// Inkling2 INT8 Global KV blocks are ~542 KiB, so 32 writer queue slots
+    /// take only ~17 MiB of host staging while giving the background writer
+    /// ample pipelining slack across turn-close ticks.
+    const INKLING2_COLD_QUEUE_DEPTH: usize = 32;
+    let tier = open_disk_tier_with_queue_depth(
+        options,
+        identity,
+        state_bytes,
+        Some(INKLING2_COLD_QUEUE_DEPTH),
+    )?;
     let global_block_bytes = block_object_bytes(coordinator.full_adapter().layer_kv_pool());
     let disk = Inkling2StateDisk::new(Arc::clone(&tier), geometry, global_block_bytes).ok()?;
     disk.wake_model_on_landing(model_id);
@@ -11592,7 +11806,9 @@ mod tests {
             moe_max_rows: 8192,
             moe_col_cutoff_override: -1,
             cuda_active: false,
+            cuda_arith: "",
             cuda_sm: None,
+            cuda_sm_count: 0,
             bf16_proj_q8_cuda: false,
             cuda_fast: false,
         };
@@ -11607,7 +11823,9 @@ mod tests {
         // When `cuda_active == false`, CUDA fields must never leak into the Metal/CPU tag.
         let metal_with_stale_cuda_fields = ForwardArithmeticSettings {
             cuda_active: false,
+            cuda_arith: INKLING2_CUDA_ARITH_VERSION,
             cuda_sm: Some((12, 1)),
+            cuda_sm_count: 48,
             bf16_proj_q8_cuda: true,
             cuda_fast: false,
             ..base_settings
@@ -11618,25 +11836,43 @@ mod tests {
         // (never collapsing back to the bare Metal tag!).
         let cuda_unknown = ForwardArithmeticSettings {
             cuda_active: true,
+            cuda_arith: INKLING2_CUDA_ARITH_VERSION,
             cuda_sm: None,
+            cuda_sm_count: 0,
             bf16_proj_q8_cuda: false,
             cuda_fast: true,
             ..base_settings
         };
         let tag_unknown = cuda_unknown.tag();
-        assert_eq!(tag_unknown, format!("{metal_tag}:cuda=unknown"));
+        assert_eq!(
+            tag_unknown,
+            format!("{metal_tag}:cuda=unknown:{INKLING2_CUDA_ARITH_VERSION}:sms=0")
+        );
         assert_ne!(tag_unknown, metal_tag);
 
         let cuda_sm121 = ForwardArithmeticSettings {
             cuda_active: true,
+            cuda_arith: INKLING2_CUDA_ARITH_VERSION,
             cuda_sm: Some((12, 1)),
+            cuda_sm_count: 48,
             bf16_proj_q8_cuda: false,
             cuda_fast: true,
             ..base_settings
         };
+        let cuda_sm121_128sms = ForwardArithmeticSettings {
+            cuda_sm_count: 128,
+            ..cuda_sm121
+        };
+        let cuda_sm121_legacy = ForwardArithmeticSettings {
+            cuda_arith: "",
+            cuda_sm_count: 0,
+            ..cuda_sm121
+        };
         let cuda_sm89 = ForwardArithmeticSettings {
             cuda_active: true,
+            cuda_arith: INKLING2_CUDA_ARITH_VERSION,
             cuda_sm: Some((8, 9)),
+            cuda_sm_count: 128,
             bf16_proj_q8_cuda: false,
             cuda_fast: true,
             ..base_settings
@@ -11656,20 +11892,41 @@ mod tests {
         };
 
         let tag_121 = cuda_sm121.tag();
+        let tag_121_128sms = cuda_sm121_128sms.tag();
+        let tag_121_legacy = cuda_sm121_legacy.tag();
         let tag_89 = cuda_sm89.tag();
         let tag_projq8 = cuda_sm121_projq8.tag();
         let tag_lcfast0 = cuda_sm121_lcfast0.tag();
         let tag_both = cuda_sm121_both.tag();
-        assert_eq!(tag_121, format!("{metal_tag}:cuda=sm121"));
-        assert_eq!(tag_89, format!("{metal_tag}:cuda=sm89"));
-        assert_eq!(tag_projq8, format!("{metal_tag}:cuda=sm121:projq8=1"));
-        assert_eq!(tag_lcfast0, format!("{metal_tag}:cuda=sm121:lcfast=0"));
+        assert_eq!(
+            tag_121,
+            format!("{metal_tag}:cuda=sm121:{INKLING2_CUDA_ARITH_VERSION}:sms=48")
+        );
+        assert_eq!(
+            tag_121_128sms,
+            format!("{metal_tag}:cuda=sm121:{INKLING2_CUDA_ARITH_VERSION}:sms=128")
+        );
+        assert_eq!(tag_121_legacy, format!("{metal_tag}:cuda=sm121"));
+        assert_eq!(
+            tag_89,
+            format!("{metal_tag}:cuda=sm89:{INKLING2_CUDA_ARITH_VERSION}:sms=128")
+        );
+        assert_eq!(
+            tag_projq8,
+            format!("{metal_tag}:cuda=sm121:{INKLING2_CUDA_ARITH_VERSION}:sms=48:projq8=1")
+        );
+        assert_eq!(
+            tag_lcfast0,
+            format!("{metal_tag}:cuda=sm121:{INKLING2_CUDA_ARITH_VERSION}:sms=48:lcfast=0")
+        );
         assert_eq!(
             tag_both,
-            format!("{metal_tag}:cuda=sm121:projq8=1:lcfast=0")
+            format!(
+                "{metal_tag}:cuda=sm121:{INKLING2_CUDA_ARITH_VERSION}:sms=48:projq8=1:lcfast=0"
+            )
         );
 
-        // Verify all 7 distinct arithmetic modes isolate their persistent KV fingerprint,
+        // Verify all 9 distinct arithmetic modes isolate their persistent KV fingerprint,
         // state fingerprint, and 32-hex persistent identity namespace (runs unconditionally
         // without requiring a GPU coordinator).
         let cfg = tiny_inkling2_config();
@@ -11679,7 +11936,9 @@ mod tests {
         let all_modes = [
             ("metal", base_settings, &metal_tag),
             ("cuda_unknown", cuda_unknown, &tag_unknown),
-            ("cuda_sm121", cuda_sm121, &tag_121),
+            ("cuda_sm121_legacy", cuda_sm121_legacy, &tag_121_legacy),
+            ("cuda_sm121_48sms", cuda_sm121, &tag_121),
+            ("cuda_sm121_128sms", cuda_sm121_128sms, &tag_121_128sms),
             ("cuda_sm89", cuda_sm89, &tag_89),
             ("cuda_sm121_projq8", cuda_sm121_projq8, &tag_projq8),
             ("cuda_sm121_lcfast0", cuda_sm121_lcfast0, &tag_lcfast0),
@@ -11761,6 +12020,12 @@ mod tests {
                 current_tag.contains(":cuda=sm") || current_tag.contains(":cuda=unknown"),
                 "CUDA host tag must include :cuda=sm{{maj}}{{min}} or :cuda=unknown, got {current_tag}"
             );
+            let sm_count = unsafe { mlx_sys::mlx_cuda_sm_count() }.max(0) as u32;
+            let expected_epoch_sms = format!(":{INKLING2_CUDA_ARITH_VERSION}:sms={sm_count}");
+            assert!(
+                current_tag.contains(&expected_epoch_sms),
+                "CUDA host tag must include {expected_epoch_sms}, got {current_tag}"
+            );
             assert_eq!(
                 current_tag.contains(":projq8=1"),
                 super::super::persistence::bf16_proj_q8_cuda_enabled(),
@@ -11774,6 +12039,8 @@ mod tests {
         } else {
             assert!(
                 !current_tag.contains(":cuda=")
+                    && !current_tag.contains(&format!(":{INKLING2_CUDA_ARITH_VERSION}"))
+                    && !current_tag.contains(":sms=")
                     && !current_tag.contains(":projq8=")
                     && !current_tag.contains(":lcfast="),
                 "Non-CUDA host tag must not include CUDA suffixes, got {current_tag}"
@@ -11835,7 +12102,9 @@ mod tests {
             moe_max_rows: 8192,
             moe_col_cutoff_override: -1,
             cuda_active: false,
+            cuda_arith: "",
             cuda_sm: None,
+            cuda_sm_count: 0,
             bf16_proj_q8_cuda: false,
             cuda_fast: false,
         };
@@ -12120,7 +12389,9 @@ mod tests {
             moe_max_rows: 8192,
             moe_col_cutoff_override: -1,
             cuda_active: false,
+            cuda_arith: "",
             cuda_sm: None,
+            cuda_sm_count: 0,
             bf16_proj_q8_cuda: false,
             cuda_fast: false,
         };
@@ -12207,6 +12478,390 @@ mod tests {
             assert_ne!(id_10.kv, id_40.kv);
             assert_ne!(id_10.state, id_40.state);
             assert_ne!(id_10.namespace, id_40.namespace);
+        }
+    }
+
+    #[test]
+    fn forward_arith_cuda_c2_isolates_legacy_and_sm_counts() {
+        use crate::disk_tier::CacheDisk;
+        use crate::disk_tier::state_disk::lineage_keys;
+        use mlx_paged_attn::{ColdCacheBlock, ColdCacheLayout, ColdLayerBlock, ColdObject};
+
+        #[derive(Clone)]
+        struct CudaEpochDummyState(u64);
+
+        impl StateBytes for CudaEpochDummyState {
+            fn state_bytes(&self) -> u64 {
+                self.0
+            }
+        }
+
+        struct CudaEpochDummyCodec;
+
+        impl StateDiskCodec for CudaEpochDummyCodec {
+            type State = CudaEpochDummyState;
+            type EncodeCtx<'a> = ();
+
+            fn encode_into(
+                &self,
+                _ctx: (),
+                _spans: &[u64],
+                _entry: &Entry<CudaEpochDummyState>,
+                _state: &CudaEpochDummyState,
+                into: &mut [u8],
+            ) -> Option<u32> {
+                into.fill(0x5A);
+                Some(0)
+            }
+
+            fn adopt_copy(&self, spans: &[u64], _label: &ColdStateLabel) -> Option<(u64, u32)> {
+                Some((spans.iter().sum(), 0))
+            }
+        }
+
+        assert_eq!(INKLING2_FORWARD_ARITH_VERSION, "v7");
+        assert_eq!(INKLING2_CUDA_ARITH_VERSION, "c2");
+
+        let metal_base = ForwardArithmeticSettings {
+            nax: 0,
+            gpu_cores: 0,
+            loop_bf16: "auto",
+            lctrl_min: 1,
+            lctrl_max: 32,
+            rtr_min: 1,
+            rtr_max: 1024,
+            moe_fused: 1,
+            attn_res_vec4_max_t: 32,
+            moe_mode: 0,
+            moe_max_rows: 8192,
+            moe_col_cutoff_override: -1,
+            cuda_active: false,
+            cuda_arith: "",
+            cuda_sm: None,
+            cuda_sm_count: 0,
+            bf16_proj_q8_cuda: false,
+            cuda_fast: true,
+        };
+        let legacy_cuda = ForwardArithmeticSettings {
+            cuda_active: true,
+            cuda_arith: "",
+            cuda_sm: Some((12, 1)),
+            cuda_sm_count: 0,
+            ..metal_base
+        };
+        let c2_sm48 = ForwardArithmeticSettings {
+            cuda_active: true,
+            cuda_arith: INKLING2_CUDA_ARITH_VERSION,
+            cuda_sm: Some((12, 1)),
+            cuda_sm_count: 48,
+            ..metal_base
+        };
+        let c2_sm128 = ForwardArithmeticSettings {
+            cuda_sm_count: 128,
+            ..c2_sm48
+        };
+
+        let metal_tag = metal_base.tag();
+        let legacy_tag = legacy_cuda.tag();
+        let c2_sm48_tag = c2_sm48.tag();
+        let c2_sm128_tag = c2_sm128.tag();
+        assert_eq!(legacy_tag, format!("{metal_tag}:cuda=sm121"));
+        assert_eq!(c2_sm48_tag, format!("{metal_tag}:cuda=sm121:c2:sms=48"));
+        assert_eq!(c2_sm128_tag, format!("{metal_tag}:cuda=sm121:c2:sms=128"));
+
+        let cfg = tiny_inkling2_config();
+        let cfg_json = serde_json::to_vec(&cfg).expect("serialize tiny config");
+        let model_dir = Path::new("/tmp/inkling2-cuda-c2-epoch-test");
+        let block_size = 32u32;
+        let geom_desc = "inkling2-cuda-c2-epoch-geom";
+        let make_identity = |arith_tag: &str| -> PersistentIdentity {
+            let kv = ColdCacheFingerprint::from_components([
+                b"inkling2-path-kv:v2".as_slice(),
+                model_dir.to_string_lossy().as_bytes(),
+                cfg_json.as_slice(),
+                b"int8",
+                b"bf16",
+                arith_tag.as_bytes(),
+                &block_size.to_le_bytes(),
+            ]);
+            let state = ColdCacheFingerprint::from_components([
+                b"inkling2-path-state:v2".as_slice(),
+                kv.as_bytes().as_slice(),
+                geom_desc.as_bytes(),
+            ]);
+            let namespace = state.to_hex()[..32].to_string();
+            PersistentIdentity {
+                namespace,
+                state,
+                kv,
+            }
+        };
+
+        let legacy_id = make_identity(&legacy_tag);
+        let sm48_id = make_identity(&c2_sm48_tag);
+        let sm128_id = make_identity(&c2_sm128_tag);
+        for (a_name, a, b_name, b) in [
+            ("legacy", &legacy_id, "c2_sm48", &sm48_id),
+            ("legacy", &legacy_id, "c2_sm128", &sm128_id),
+            ("c2_sm48", &sm48_id, "c2_sm128", &sm128_id),
+        ] {
+            assert_ne!(
+                a.kv, b.kv,
+                "{a_name} vs {b_name} KV fingerprints must differ"
+            );
+            assert_ne!(
+                a.state, b.state,
+                "{a_name} vs {b_name} state fingerprints must differ"
+            );
+            assert_ne!(
+                a.namespace, b.namespace,
+                "{a_name} vs {b_name} SSD namespaces must not collide"
+            );
+        }
+
+        // Exercise real persistent DiskTier + StateDiskEngine + HybridStateStore on disk
+        // (pure CPU, no GPU required) for upgrade (legacy -> c2), rollback (c2 -> legacy),
+        // and distinct SM counts on the same compute capability (sm121 48 SMs vs 128 SMs).
+        let temp_root =
+            std::env::temp_dir().join(format!("inkling2-cuda-c2-{}", uuid::Uuid::new_v4()));
+        struct TempCleanup(std::path::PathBuf);
+        impl Drop for TempCleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = TempCleanup(temp_root.clone());
+
+        let tokens: Vec<u32> = (2000u32..(2000u32 + block_size)).collect();
+        let mut query_tokens = tokens.clone();
+        query_tokens.push(8888);
+
+        let open_persistent = |cache_dir: &Path, id: &PersistentIdentity| -> Arc<DiskTier> {
+            let opts = DiskTierOptions {
+                cache_disk: CacheDisk::Bytes(64u64 << 20),
+                persistent: true,
+                cache_dir: Some(cache_dir.to_path_buf()),
+                temp_root: Some(temp_root.clone()),
+            };
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let cloned = PersistentIdentity {
+                    namespace: id.namespace.clone(),
+                    state: id.state,
+                    kv: id.kv,
+                };
+                let tier = open_disk_tier(&opts, move || Some(cloned), 64)
+                    .expect("open persistent cuda epoch tier");
+                if tier.persistent {
+                    return tier;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "namespace lock for {} did not release in time",
+                    id.namespace
+                );
+                let _ = tier.close(Instant::now() + Duration::from_secs(1));
+                drop(tier);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+
+        let seed_prefix = |cache_dir: &Path, id: &PersistentIdentity| {
+            let tier = open_persistent(cache_dir, id);
+            let kv_keys = lineage_keys(
+                ColdGroup::Kv,
+                tier.kv_fingerprint,
+                Lineage::text(&tokens, 0),
+                block_size,
+            );
+            assert_eq!(kv_keys.len(), 1);
+            let block = ColdCacheBlock {
+                key: kv_keys[0],
+                fingerprint: tier.kv_fingerprint,
+                tokens: tokens.clone(),
+                layout: ColdCacheLayout {
+                    block_size,
+                    num_layers: 1,
+                    num_kv_heads: 1,
+                    head_size: 8,
+                    cache_dtype: "int8".to_string(),
+                    key_bytes_per_layer: 16,
+                    value_bytes_per_layer: 16,
+                },
+                layers: vec![ColdLayerBlock {
+                    keys: vec![0xA5; 16],
+                    values: vec![0x5A; 16],
+                }],
+            };
+            assert!(
+                tier.manager
+                    .offer(
+                        ColdObject::Block(block),
+                        Instant::now() + Duration::from_secs(5),
+                    )
+                    .expect("offer kv block")
+                    .is_none(),
+                "kv block must enqueue"
+            );
+
+            let mut store = HybridStateStore::<CudaEpochDummyState>::new(block_size);
+            let mut engine = StateDiskEngine::new(
+                Arc::clone(&tier),
+                vec![64],
+                geom_desc.to_string(),
+                64,
+                CudaEpochDummyCodec,
+            )
+            .expect("create state disk engine");
+            let entry_id = store
+                .insert(
+                    Lineage::text(&tokens, 0),
+                    CudaEpochDummyState(64),
+                    StateClass::Ordinary,
+                )
+                .expect("insert prefix entry")
+                .id;
+            let step = engine.persist(&mut store, None, entry_id, true, ());
+            assert!(
+                matches!(step.status, PersistStatus::Started | PersistStatus::Durable),
+                "expected state write to start/land, got {:?}",
+                step.status
+            );
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while engine.writing() {
+                assert!(engine.await_landing(deadline), "state write must land");
+                engine.poll_offload(&mut store);
+            }
+            assert!(
+                tier.close(Instant::now() + Duration::from_secs(5)),
+                "seed tier close must flush"
+            );
+            drop(engine);
+            drop(tier);
+        };
+
+        let probe_store = |cache_dir: &Path, id: &PersistentIdentity| -> (u64, bool) {
+            let tier = open_persistent(cache_dir, id);
+            let mut store = HybridStateStore::<CudaEpochDummyState>::new(block_size);
+            let mut engine = StateDiskEngine::new(
+                Arc::clone(&tier),
+                vec![64],
+                geom_desc.to_string(),
+                64,
+                CudaEpochDummyCodec,
+            )
+            .expect("create probe engine");
+            let adopted = engine.adopt_all(&mut store, false);
+            let hit = store
+                .lookup(Lineage::text(&query_tokens, 0))
+                .is_some_and(|h| h.depth == block_size as usize);
+            assert!(
+                tier.close(Instant::now() + Duration::from_secs(5)),
+                "probe tier close"
+            );
+            drop(engine);
+            drop(tier);
+            (adopted, hit)
+        };
+
+        // 1. Upgrade (`legacy v7 :cuda=sm121` -> `c2 :cuda=sm121:c2:sms=48`): rejected.
+        let upgrade_dir = temp_root.join("cuda-upgrade");
+        std::fs::create_dir_all(&upgrade_dir).expect("create upgrade dir");
+        seed_prefix(&upgrade_dir, &legacy_id);
+        assert_eq!(
+            probe_store(&upgrade_dir, &legacy_id),
+            (1, true),
+            "legacy CUDA store must adopt its own persisted prefix"
+        );
+        assert_eq!(
+            probe_store(&upgrade_dir, &sm48_id),
+            (0, false),
+            "upgrading to CUDA c2 must reject legacy pre-PR CUDA prefixes"
+        );
+        let c2_in_legacy_dir = PersistentIdentity {
+            namespace: legacy_id.namespace.clone(),
+            state: sm48_id.state,
+            kv: sm48_id.kv,
+        };
+        assert_eq!(
+            probe_store(&upgrade_dir, &c2_in_legacy_dir),
+            (0, false),
+            "CUDA c2 fingerprint must reject legacy objects even within the same namespace dir"
+        );
+
+        // 2. Rollback (`c2 :cuda=sm121:c2:sms=48` -> `legacy v7 :cuda=sm121`) AND
+        //    cross-SM-count isolation on same compute capability (`sms=48` -> `sms=128`): rejected.
+        let rollback_dir = temp_root.join("cuda-rollback");
+        std::fs::create_dir_all(&rollback_dir).expect("create rollback dir");
+        seed_prefix(&rollback_dir, &sm48_id);
+        assert_eq!(
+            probe_store(&rollback_dir, &sm48_id),
+            (1, true),
+            "CUDA c2 sm48 store must adopt its own persisted prefix"
+        );
+        assert_eq!(
+            probe_store(&rollback_dir, &legacy_id),
+            (0, false),
+            "rolling back to legacy CUDA must reject persisted c2 prefixes"
+        );
+        let legacy_in_c2_dir = PersistentIdentity {
+            namespace: sm48_id.namespace.clone(),
+            state: legacy_id.state,
+            kv: legacy_id.kv,
+        };
+        assert_eq!(
+            probe_store(&rollback_dir, &legacy_in_c2_dir),
+            (0, false),
+            "legacy CUDA fingerprint must reject c2 objects even within the same namespace dir"
+        );
+        assert_eq!(
+            probe_store(&rollback_dir, &sm128_id),
+            (0, false),
+            "distinct CUDA SM count on same sm121 must isolate namespaces and reject 48-SM prefix"
+        );
+        let sm128_in_sm48_dir = PersistentIdentity {
+            namespace: sm48_id.namespace.clone(),
+            state: sm128_id.state,
+            kv: sm128_id.kv,
+        };
+        assert_eq!(
+            probe_store(&rollback_dir, &sm128_in_sm48_dir),
+            (0, false),
+            "128-SM fingerprint must reject 48-SM objects even within the same namespace dir"
+        );
+
+        // Also verify `compute_path_identity_with_arith` directly when GPU backend is present.
+        if crate::engine::persistence::paged_kv_backend_available() {
+            let paged_cfg = Inkling2PagedConfig::default_for_config(&cfg)
+                .with_kv_format(KvFormat::Int8)
+                .with_max_model_len(512)
+                .with_max_concurrent_sequences(2);
+            let coord = Inkling2KVCacheCoordinator::new_for_config(&cfg, paged_cfg).expect("coord");
+            let geom = Inkling2StateGeometry::from_coordinator(&cfg, &coord).expect("geom");
+            let id_legacy = compute_path_identity_with_arith(
+                model_dir,
+                &cfg,
+                &coord,
+                &geom,
+                None,
+                legacy_cuda,
+                None,
+            )
+            .expect("legacy identity");
+            let id_48 = compute_path_identity_with_arith(
+                model_dir, &cfg, &coord, &geom, None, c2_sm48, None,
+            )
+            .expect("sm48 identity");
+            let id_128 = compute_path_identity_with_arith(
+                model_dir, &cfg, &coord, &geom, None, c2_sm128, None,
+            )
+            .expect("sm128 identity");
+            assert_ne!(id_legacy.kv, id_48.kv);
+            assert_ne!(id_legacy.state, id_48.state);
+            assert_ne!(id_legacy.namespace, id_48.namespace);
+            assert_ne!(id_48.kv, id_128.kv);
+            assert_ne!(id_48.state, id_128.state);
+            assert_ne!(id_48.namespace, id_128.namespace);
         }
     }
 
@@ -16202,7 +16857,7 @@ mod tests {
         assert!(budget_cache - (ACTIVE + (4 << 20)) < peak_64);
         let id_a = s
             .store
-            .capture_boundary_with_window(
+            .capture_boundary_with_window_and_options(
                 &mut s.coord,
                 &fx.conv,
                 1,
@@ -16212,6 +16867,10 @@ mod tests {
                 StateClass::Ordinary,
                 None,
                 Some((&gov_cache, 211)),
+                CaptureOptions {
+                    allow_staging_wait: true,
+                    ..CaptureOptions::default()
+                },
             )
             .expect("free-pool recovery")
             .expect("id_a");
@@ -21923,5 +22582,281 @@ mod tests {
         assert!(from_ssd_b);
         assert!(!s.manager().drain(Duration::from_secs(5)));
         assert!(s.close());
+    }
+
+    #[test]
+    fn inkling2_codec_does_not_stop_chain_after_one_block_at_deadline() {
+        const {
+            assert!(
+                !<Inkling2StateCodec as StateDiskCodec>::STOP_CHAIN_AT_DEADLINE,
+                "Inkling2StateCodec must fill available ColdCacheManager writer queue slots per Tick::Full"
+            );
+        }
+        assert_eq!(
+            <Inkling2StateCodec as StateDiskCodec>::MAX_CHAIN_CAPTURES_PER_TICK,
+            Some(32),
+            "Inkling2StateCodec must bound per-tick chain_step captures to 32 blocks once deadline elapses"
+        );
+    }
+
+    #[test]
+    fn cuda_free_pool_clear_policy_skips_mid_turn_captures_and_allows_uncontended_turn_end() {
+        let mid_turn_ord = CaptureOptions {
+            allow_staging_wait: false,
+            ..CaptureOptions::default()
+        };
+        let turn_end_ord = CaptureOptions {
+            allow_staging_wait: true,
+            ..CaptureOptions::default()
+        };
+        // Metal keeps legacy behavior on every capture class.
+        assert!(should_clear_free_pool_on_engine_budget(
+            true,
+            StateClass::Checkpoint,
+            mid_turn_ord
+        ));
+        assert!(should_clear_free_pool_on_engine_budget(
+            true,
+            StateClass::Ordinary,
+            mid_turn_ord
+        ));
+        assert!(should_clear_free_pool_on_engine_budget(
+            true,
+            StateClass::Ordinary,
+            turn_end_ord
+        ));
+
+        // CUDA skips mid-turn `clear_free_pool()` (rolling checkpoints & contended captures),
+        // allowing it only on uncontended turn-end `Ordinary` saves (`allow_staging_wait == true`).
+        assert!(!should_clear_free_pool_on_engine_budget(
+            false,
+            StateClass::Checkpoint,
+            mid_turn_ord
+        ));
+        assert!(!should_clear_free_pool_on_engine_budget(
+            false,
+            StateClass::Checkpoint,
+            turn_end_ord
+        ));
+        assert!(!should_clear_free_pool_on_engine_budget(
+            false,
+            StateClass::Ordinary,
+            mid_turn_ord
+        ));
+        assert!(should_clear_free_pool_on_engine_budget(
+            false,
+            StateClass::Ordinary,
+            turn_end_ord
+        ));
+    }
+
+    #[test]
+    fn priority_4_protects_actively_spilling_chain_entry_from_mid_spill_erasure() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
+            return;
+        }
+        let fx = StateDiskTestFixture::new("p4-chain-protect", b"p4-chain-protect-v1", Some(10.0))
+            .with_paged(1024, 6);
+        let mut s = fx.open(128u64 << 20, None);
+        s.store.set_ram_cap(2);
+
+        let toks = |seed: u32| -> Vec<u32> { (seed * 200..seed * 200 + 96).collect() };
+        let t1 = toks(1);
+        let t2 = toks(2);
+        let t3 = toks(3);
+        let t4 = toks(4);
+        let t5 = toks(5);
+
+        // Capture oldest ordinary entry `id1` and stage its state blob + start its KV chain cursor
+        // while the writer is paused so `id1` sits in `disk.chain` (oldest LRU in RAM!).
+        let id1 = s.capture_ord(&fx.conv, 1, &t1, 64, 101, None);
+        assert!(s.store.stage_entry(&s.coord, id1, MakeRoom::Evict, true));
+        s.await_writing("id1 state blob lands with chain_owed");
+        assert!(
+            s.entry(id1)
+                .disk()
+                .is_some_and(|c| c.landed && c.chain_owed)
+        );
+
+        let pause = s.manager().pause_writer_for_test().expect("pause writer");
+        assert!(
+            s.store.chain_step(&s.coord, Instant::now()),
+            "start active disk.chain cursor on id1"
+        );
+        assert_eq!(
+            s.disk().chain.as_ref().map(|c| c.id),
+            Some(id1),
+            "id1 must be the active disk.chain entry"
+        );
+
+        // Insert 4 more un-spilled Ordinary entries exceeding `ram_cap + 2 = 4`:
+        // - `id4` causes Priority 3 to stage `id2` (which becomes `pending_id` while paused).
+        // - `id5` pushes `ram_len = 5 > ram_cap + 2`, triggering Priority 4: it MUST protect
+        //   BOTH `id1` (active `disk.chain`) and `id2` (`pending_id`), erasing `id3` instead!
+        let id2 = s.capture_ord(&fx.conv, 2, &t2, 64, 102, None);
+        let id3 = s.capture_ord(&fx.conv, 3, &t3, 64, 103, None);
+        let _id4 = s.capture_ord(&fx.conv, 4, &t4, 64, 104, None);
+        let _id5 = s.capture_ord(&fx.conv, 5, &t5, 64, 105, None);
+
+        assert!(
+            s.store.store.get(id1).is_some(),
+            "Priority 4 must preserve actively spilling chain entry id1"
+        );
+        assert_eq!(
+            s.disk().chain.as_ref().map(|c| c.id),
+            Some(id1),
+            "Priority 4 must leave id1's active disk.chain cursor intact"
+        );
+        assert!(
+            s.store.store.get(id2).is_some(),
+            "Priority 4 must preserve in-flight state write entry id2"
+        );
+        assert!(
+            s.store.store.get(id3).is_none(),
+            "Priority 4 must evict eligible non-chaining LRU entry id3 instead of active chain id1"
+        );
+        assert!(s.store.ram_len() <= 4);
+
+        drop(pause);
+        assert!(
+            s.flush(10),
+            "id1 chain must finish cleanly once writer resumes"
+        );
+        assert!(s.disk().entry_disk_restorable(s.entry(id1)));
+        assert!(s.close());
+    }
+
+    #[test]
+    fn short_multimodal_image_turn_persists_below_text_min_tokens_and_adopts_on_restart() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
+            return;
+        }
+        let fx =
+            StateDiskTestFixture::new("short-img-restart", b"short-img-restart-v1", Some(10.0))
+                .with_paged(1024, 2);
+        // Simulate release-mode 2048-token text floor while capturing a short 192-token image turn
+        // (matching `ssd-restart-img1-followup`, 207 tokens, 1 image).
+        WRITE_BEHIND_MIN_TOKENS_OVERRIDE.with(|c| c.set(Some(2048)));
+
+        let img_tokens: Vec<u32> = (1000u32..1207u32).collect();
+        let text_tokens: Vec<u32> = (2000u32..2207u32).collect();
+        let img_extra_keys: Vec<Vec<u64>> = vec![
+            vec![0xDEAD_BEEF_CAFE_0001u64],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+        ];
+        let empty_extra_keys: Vec<Vec<u64>> = Vec::new();
+        assert!(write_behind_head_for_ordinary(false, &img_extra_keys, 192));
+        assert!(!write_behind_head_for_ordinary(
+            false,
+            &empty_extra_keys,
+            192
+        ));
+        assert!(!write_behind_head_for_ordinary(
+            false,
+            &img_extra_keys,
+            2048
+        ));
+        assert!(write_behind_head_for_ordinary(true, &empty_extra_keys, 192));
+
+        let mut s = fx.open(128u64 << 20, None);
+        s.coord.reset_scheduled_request(1).unwrap();
+        s.coord.record_tokens_all(1, &img_tokens).unwrap();
+        let img_id = s
+            .store
+            .capture_boundary_with_window_and_options_and_extra_keys(
+                &mut s.coord,
+                &fx.conv,
+                1,
+                &img_tokens,
+                192,
+                &img_extra_keys,
+                555,
+                StateClass::Ordinary,
+                None,
+                None,
+                CaptureOptions {
+                    keep_prev_checkpoint: true,
+                    enqueue_write_behind: true,
+                    is_head: false,
+                    allow_staging_wait: true,
+                    now: 0.0,
+                },
+            )
+            .expect("capture short image turn")
+            .expect("img_id");
+
+        assert!(
+            s.wb_waiting() >= 1,
+            "short image-bearing Ordinary turn (<2048 tokens) must queue into WriteBehind on persistent tier"
+        );
+        // Plain text turn at same depth (<2048) with is_head=false must still respect text floor in
+        // `write_behind_head_for_ordinary` (and `is_retryable_ordinary_wb`).
+        s.coord.reset_scheduled_request(2).unwrap();
+        s.coord.record_tokens_all(2, &text_tokens).unwrap();
+        let text_id = s
+            .store
+            .capture_boundary_with_window_and_options_and_extra_keys(
+                &mut s.coord,
+                &fx.conv,
+                2,
+                &text_tokens,
+                192,
+                &empty_extra_keys,
+                556,
+                StateClass::Ordinary,
+                None,
+                None,
+                CaptureOptions {
+                    keep_prev_checkpoint: true,
+                    enqueue_write_behind: true,
+                    is_head: false,
+                    allow_staging_wait: true,
+                    now: 0.0,
+                },
+            )
+            .expect("capture short text turn")
+            .expect("text_id");
+        assert!(
+            s.store.is_retryable_ordinary_wb(&s.coord, img_id),
+            "short image-bearing entry must be retryable on persistent tier"
+        );
+        assert!(
+            !s.store.is_retryable_ordinary_wb(&s.coord, text_id),
+            "short non-head text entry below 2048 must not bypass write_behind_min_tokens"
+        );
+
+        assert!(s.close(), "close_cache must flush short image turn to SSD");
+        drop(s);
+
+        // Session 2 (restart): reopen persistent tier, adopt, and verify follow-up hits with extra_keys.
+        let mut s2 = fx.open(128u64 << 20, None);
+        let adopted = s2.store.adopt_all_with_tokenizer(None);
+        assert!(
+            adopted >= 1,
+            "restart must adopt persisted short image-bearing state, got {adopted}"
+        );
+        let mut followup = img_tokens.clone();
+        followup.extend(9000u32..9020u32);
+        let hit = s2
+            .store
+            .lookup_deepest_restorable_with_extra_keys(&s2.coord, &followup, &img_extra_keys, 555)
+            .expect("follow-up with matching image extra_keys must hit adopted SSD state");
+        assert_eq!(hit.depth, 192);
+        assert!(
+            s2.store
+                .lookup_deepest_restorable_with_extra_keys(&s2.coord, &followup, &[], 555)
+                .is_none(),
+            "text-only lookup must not match image-keyed adopted SSD state"
+        );
+        let (_, from_ssd) = s2
+            .store
+            .load_anchor(&s2.coord, hit.id)
+            .expect("decode adopted short image anchor from SSD");
+        assert!(from_ssd);
+        assert!(s2.close());
     }
 }

@@ -2803,13 +2803,13 @@ mod tests {
                 generation_start: Some(generation_start),
                 first_token_instant: Some(first_token_instant),
                 reasoning: crate::engine::penalties::ReasoningOutcome::default(),
+                turn_history_pin: crate::tokenizer::turn_history::TurnHistoryPin::Ambient,
                 profiler: &profiler,
                 stream_skip_special: false,
                 streamed_text_len: 0,
                 last_is_reasoning: false,
                 sink: None,
                 emitter: None,
-                turn_history_pin: crate::tokenizer::turn_history::TurnHistoryPin::Ambient,
             },
         )
         .expect("finish_paged_turn");

@@ -448,10 +448,129 @@ pub(super) fn host_memory() -> Result<HostMemory> {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_TILED_CUDA_PREFILL_SCRATCH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static TEST_CUDA_PLANNED_PREFILL_CHUNK: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_tiled_cuda_prefill_scratch<R>(enabled: bool, f: impl FnOnce() -> R) -> R {
+    struct Guard(bool);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            TEST_TILED_CUDA_PREFILL_SCRATCH.with(|cell| cell.set(self.0));
+        }
+    }
+    let prev = TEST_TILED_CUDA_PREFILL_SCRATCH.with(|cell| {
+        let prev = cell.get();
+        cell.set(enabled);
+        prev
+    });
+    let _guard = Guard(prev);
+    f()
+}
+
+#[cfg(test)]
+pub(crate) fn with_cuda_planned_prefill_chunk<R>(chunk: Option<usize>, f: impl FnOnce() -> R) -> R {
+    struct Guard(Option<usize>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            TEST_CUDA_PLANNED_PREFILL_CHUNK.with(|cell| cell.set(self.0));
+        }
+    }
+    let prev = TEST_CUDA_PLANNED_PREFILL_CHUNK.with(|cell| {
+        let prev = cell.get();
+        cell.set(chunk);
+        prev
+    });
+    let _guard = Guard(prev);
+    f()
+}
+
+#[inline]
+pub(super) fn tiled_cuda_prefill_scratch_active() -> bool {
+    #[cfg(test)]
+    {
+        TEST_TILED_CUDA_PREFILL_SCRATCH.with(std::cell::Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        true
+    }
+}
+
+fn env_cuda_prefill_chunk() -> Option<usize> {
+    #[cfg(test)]
+    {
+        if let Some(chunk) = TEST_CUDA_PLANNED_PREFILL_CHUNK.with(std::cell::Cell::get) {
+            return Some(chunk);
+        }
+        std::env::var("MLX_QWEN4_PREFILL_CHUNK")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+    }
+    #[cfg(not(test))]
+    {
+        static ENV: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+        *ENV.get_or_init(|| {
+            std::env::var("MLX_QWEN4_PREFILL_CHUNK")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+        })
+    }
+}
+
+/// Effective CUDA prefill chunk limit: defaults to 4096 on paged BF16 (matching
+/// `CHECKPOINT_INTERVAL = 4096`) and 8192 on flat KV, overridden via
+/// `MLX_QWEN4_PREFILL_CHUNK`, clamped to `256..=8192` and aligned to
+/// `BLOCK_ROWS = 32` (minimum `256`).
+pub(crate) fn cuda_chunk_limit(paged: bool) -> usize {
+    let default_chunk = if paged { 4096 } else { 8192 };
+    let raw = env_cuda_prefill_chunk()
+        .map(|v| v.clamp(256, 8192))
+        .unwrap_or(default_chunk);
+    let aligned = (raw / super::prefix_state::BLOCK_ROWS) * super::prefix_state::BLOCK_ROWS;
+    aligned.max(256)
+}
+
+/// Unified prefill chunk size shared by load planning (`load_plan::transient`,
+/// `DraftPrice`, `lane_state`, `states_reserve`), disk staging, scheduler
+/// admission, and `Decoder::refresh_prefill_window` / `prefill_rows_at`.
+///
+/// On live CUDA fast direct BF16, returns [`cuda_chunk_limit`] (4096 paged /
+/// 8192 flat / `MLX_QWEN4_PREFILL_CHUNK`). Everywhere else (Metal, CPU,
+/// `MLX_QWEN4_CUDA_FAST=0`, Int8 KV, and default Metal-calibrated unit tests)
+/// returns [`super::MAX_PREFILL_CHUNK`] (1024).
+pub(crate) fn planned_prefill_chunk(c: &super::config::Config) -> usize {
+    if tiled_cuda_prefill_scratch_active()
+        && !crate::accelerator::host_has_metal()
+        && super::cuda_paged_qsa_sm_supported()
+        && super::cuda_qwen4_fast_enabled()
+        && c.kv_format == crate::transformer::KvFormat::Bf16
+        && c.activation_bf16
+    {
+        cuda_chunk_limit(super::paged_backend_enabled_for_config(c))
+    } else {
+        super::MAX_PREFILL_CHUNK
+    }
+}
+
 /// A layer's prompt scratch for a chunk of `tokens` rows of a sequence of up
 /// to `context` tokens, from checkpoint dimensions: the memory plan prices it
 /// as the lane's transient.
 pub(crate) fn prefill_scratch(c: &super::config::Config, tokens: usize, context: usize) -> u64 {
+    prefill_scratch_with_tiled(c, tokens, context, true)
+}
+
+/// Like [`prefill_scratch`], allowing runtime callers (e.g. media/MRoPE turns
+/// that bypass tiled CUDA QSA) to price full graph QSA scratch explicitly.
+pub(crate) fn prefill_scratch_with_tiled(
+    c: &super::config::Config,
+    tokens: usize,
+    context: usize,
+    allow_tiled: bool,
+) -> u64 {
     let h = c.hidden_size as u64;
     let hc = c.hc_count as u64;
     let qkv = (2 * c.linear_num_key_heads * c.linear_key_head_dim
@@ -466,21 +585,73 @@ pub(crate) fn prefill_scratch(c: &super::config::Config, tokens: usize, context:
     } else {
         c.ple_embed_dim as u64 + (8 + 2 * c.ple_conv_kernel_size as u64) * hc * h
     };
-    let per_token = 4
-        * (8 * hc * h
-            + ple.max(8 * qkv + experts + 6 * (c.num_attention_heads * c.head_dim) as u64));
     let t = tokens as u64;
-    let window = 4
-        * c.num_attention_heads as u64
-        * t
-        * c.indexer_budget.min(super::MAX_PREFILL_CHUNK * 2) as u64;
-    // Batched QSA past the budget: F32 per-head and summed block scores for
-    // every row against every block, plus the contiguous BF16 K/V prefix.
+    // Batched QSA past the budget: on legacy MLX-graph QSA (Metal/CPU or unit
+    // tests) price F32 per-head + summed block scores plus the contiguous BF16
+    // K/V prefix. On live CUDA tiled QSA (`qsa_paged.cpp`), the L2 score tile
+    // and top-k/premerge workspace are bounded without copying the KV prefix.
     let context = context as u64;
     let blocks = context / c.indexer_compress_ratio.max(1) as u64;
-    let qsa = (t * c.indexer_n_heads as u64 * blocks * 4 * 2)
-        .saturating_add(t * blocks * 4 * 6)
-        .saturating_add(2 * c.num_key_value_heads as u64 * context * c.head_dim as u64 * 2);
+    let paged = super::paged_backend_enabled_for_config(c);
+    let budget_ok = if paged {
+        (1..=512).contains(&(c.indexer_budget / 4))
+    } else {
+        c.indexer_budget == 2048
+    };
+    let tiled_cuda_qsa = allow_tiled
+        && tiled_cuda_prefill_scratch_active()
+        && !crate::accelerator::host_has_metal()
+        && super::cuda_paged_qsa_sm_supported()
+        && super::cuda_qwen4_fast_enabled()
+        && c.kv_format == crate::transformer::KvFormat::Bf16
+        && c.activation_bf16
+        && c.head_dim == 256
+        && c.num_key_value_heads > 0
+        && c.num_attention_heads.is_multiple_of(c.num_key_value_heads)
+        && (c.num_attention_heads / c.num_key_value_heads) <= 16
+        && c.indexer_compress_ratio == 4
+        && c.indexer_n_heads == 4
+        && c.indexer_head_dim == 128
+        && budget_ok;
+    let (per_token, window) = if tiled_cuda_qsa {
+        // Live CUDA fast tiled BF16/INT8 prefill:
+        // - Activations are BF16 (2 B/elem), not Metal FP32 (4 B/elem).
+        // - `Qwen4MoePrefillCuda` reuses one persistent INT8/BF16 workspace
+        //   (`moe_common.h`: ~61 KiB/tok); pricing 2x covers both bucketed
+        //   `Qwen4MoePrefillCuda` (~2x headroom) and BF16 `gather_mm` (~1.2x).
+        // - Tiled CUDA QSA is FlashAttention-style and never materializes an
+        //   `Hq * T * indexer_budget` F32 score grid (`window = 0`; its exact
+        //   bounded workspace is priced in `qsa`).
+        let ple_cuda = if c.ple_layer_ids.is_empty() {
+            0
+        } else {
+            c.ple_embed_dim as u64 + (4 + c.ple_conv_kernel_size as u64) * hc * h
+        };
+        let moe_cuda =
+            h + c.num_experts_per_tok as u64 * (c.moe_intermediate_size as u64 + 2 * h + 128);
+        let stage_cuda = ple_cuda.max(4 * qkv + 4 * (c.num_attention_heads * c.head_dim) as u64);
+        let per_tok = 2u64
+            .saturating_mul(4 * hc * h + stage_cuda)
+            .saturating_add(2u64.saturating_mul(moe_cuda));
+        (per_tok, 0u64)
+    } else {
+        let per_tok = 4
+            * (8 * hc * h
+                + ple.max(8 * qkv + experts + 6 * (c.num_attention_heads * c.head_dim) as u64));
+        let chunk = tokens.max(super::MAX_PREFILL_CHUNK);
+        let win = 4 * c.num_attention_heads as u64 * t * c.indexer_budget.min(chunk * 2) as u64;
+        (per_tok, win)
+    };
+    let qsa = if tiled_cuda_qsa {
+        let topk = (c.indexer_budget / c.indexer_compress_ratio.max(1)).clamp(1, 512) as u64;
+        (128u64.saturating_mul(blocks).saturating_mul(4))
+            .saturating_add(t.saturating_mul(topk).saturating_mul(4))
+            .saturating_add(t.saturating_mul(4096))
+    } else {
+        (t * c.indexer_n_heads as u64 * blocks * 4 * 2)
+            .saturating_add(t * blocks * 4 * 6)
+            .saturating_add(2 * c.num_key_value_heads as u64 * context * c.head_dim as u64 * 2)
+    };
     per_token.saturating_mul(t).saturating_add(window.max(qsa))
 }
 
@@ -670,6 +841,48 @@ pub(super) fn scheduled_state_budget(dynamic: u64, transient: u64, pool: &PoolCh
         .saturating_sub(pool.bytes())
 }
 
+/// Returns `(effective_want, min_positive_release)` bytes to request from
+/// `try_release_pool_extents` when reclaiming `shortfall` bytes for scheduled
+/// state.
+///
+/// While `total_blocks < max_blocks` (or `growth_copy_bytes == 0`), shrinking
+/// monotonically lowers `PoolCharge::bytes()`, so `(shortfall, 1)` suffices.
+///
+/// At `total_blocks >= max_blocks`, `PoolCharge::bytes()` omits the one-layer
+/// growth copy (`total * physical / full_layers`), so a small shrink that drops
+/// `total_blocks` below `max_blocks` re-enables that copy and *increases*
+/// `PoolCharge::bytes()` (reducing `scheduled_state_budget` instead of raising
+/// it). In that cliff regime:
+/// - `min_positive_release` is the smallest release `R` such that the
+///   post-shrink charge `(before - R) + (before - R) / L` is strictly `< before`;
+/// - `effective_want` is the release `R >= shortfall` needed to bring the
+///   post-shrink charge down to `<= before.saturating_sub(shortfall)`.
+pub(super) fn pool_release_requirements(
+    pool: &PoolCharge,
+    full_layers: usize,
+    shortfall: u64,
+) -> (u64, u64) {
+    if pool.total_blocks < pool.max_blocks || pool.growth_copy_bytes == 0 || shortfall == 0 {
+        return (shortfall, 1);
+    }
+    let before = pool.bytes();
+    let l = full_layers.max(1) as u128;
+    let x0 = (u128::from(before) * l) / (l + 1);
+    let max_new_positive = if x0 + x0 / l < u128::from(before) {
+        x0 as u64
+    } else {
+        (x0 as u64).saturating_sub(1)
+    };
+    let min_positive = before.saturating_sub(max_new_positive).max(1);
+    let target = before.saturating_sub(shortfall);
+    let max_new_target = ((u128::from(target) * l) / (l + 1)) as u64;
+    let effective_want = before
+        .saturating_sub(max_new_target)
+        .max(shortfall)
+        .max(min_positive);
+    (effective_want, min_positive)
+}
+
 /// Cached GDN recurrent storage across all linear layers: per-32 symmetric
 /// INT8 codes + BF16 scales (`1.0625 B/elem`) when `linear_key_head_dim` is
 /// a non-zero multiple of `STATE_CODEC_BLOCK` (32) and
@@ -704,7 +917,7 @@ const STATE_HEADER_BYTES: u64 = 1 << 16;
 /// and seed with the MTP head (its segments are objects of their own).
 pub(super) fn encoded_state_bytes(c: &super::config::Config, has_mtp: bool) -> u64 {
     let waiting = if has_mtp {
-        (super::MAX_PREFILL_CHUNK as u64 + 1) * draft_hidden_row_bytes(c)
+        (planned_prefill_chunk(c) as u64 + 1) * draft_hidden_row_bytes(c)
     } else {
         0
     };
@@ -717,7 +930,7 @@ pub(super) fn encoded_state_bytes(c: &super::config::Config, has_mtp: bool) -> u
 /// and segment copies (one copy past its bound), the writer's queue behind
 /// it and the copy the writer encodes.
 pub(super) fn disk_staging_bytes(c: &super::config::Config, has_mtp: bool) -> u64 {
-    let window = super::MAX_PREFILL_CHUNK as u64;
+    let window = planned_prefill_chunk(c) as u64;
     let linear = (0..c.num_hidden_layers).filter(|&i| c.linear(i)).count() as u64;
     let [conv, recurrent, ple, _] = row_state_parts(c);
     let mut largest = (conv / linear.max(1))
@@ -750,6 +963,15 @@ pub(super) fn state_room(dynamic: u64, transient: u64, pool: &PoolCharge, held: 
         .saturating_sub(held)
 }
 
+/// Minimum host available bytes required before admitting new stored state.
+pub(super) fn state_live_floor(host: &HostMemory, direct_gate: bool) -> u64 {
+    if direct_gate {
+        DIRECT_TURN_FLOOR
+    } else {
+        system_reserve(host.physical)
+    }
+}
+
 /// Whether a state of `bytes` leaves the host the headroom a pass checks
 /// for and keeps MLX's active memory within the SSD read limit: the plan's
 /// room is a ledger, these are the live readings the passes refuse on.
@@ -760,13 +982,45 @@ pub(super) fn state_fits_live(
     bytes: u64,
     direct_gate: bool,
 ) -> bool {
-    let floor = if direct_gate {
-        DIRECT_TURN_FLOOR
-    } else {
-        system_reserve(host.physical)
-    };
+    let floor = state_live_floor(host, direct_gate);
     host.available() >= floor.saturating_add(bytes)
         && limit.is_none_or(|limit| active + bytes as f64 <= limit as f64)
+}
+
+/// Cap `max_window` so a pass ending at up to `context` tokens fits within
+/// `budget` bytes of prefill scratch.
+///
+/// Above `MAX_PREFILL_CHUNK`, steps down by `BLOCK_ROWS` (32) to preserve KV
+/// page alignment; at or below `MAX_PREFILL_CHUNK`, halves down to `1`.
+pub(super) fn prefill_window_within_mode(
+    c: &super::config::Config,
+    max_window: usize,
+    budget: u64,
+    context: usize,
+    allow_tiled: bool,
+) -> usize {
+    let mut window = max_window.max(1);
+    while window > super::MAX_PREFILL_CHUNK
+        && prefill_scratch_with_tiled(c, window, context, allow_tiled) > budget
+    {
+        window = window
+            .saturating_sub(super::prefix_state::BLOCK_ROWS)
+            .max(super::MAX_PREFILL_CHUNK);
+    }
+    while window > 1 && prefill_scratch_with_tiled(c, window, context, allow_tiled) > budget {
+        window /= 2;
+    }
+    window
+}
+
+#[cfg(test)]
+pub(super) fn prefill_window_within(
+    c: &super::config::Config,
+    max_window: usize,
+    budget: u64,
+    context: usize,
+) -> usize {
+    prefill_window_within_mode(c, max_window, budget, context, true)
 }
 
 /// The rows of a prefill pass that ends at up to `context` tokens. Every
@@ -775,6 +1029,7 @@ pub(super) fn state_fits_live(
 /// store whose host gate refused the whole bank set holds its slots beside the
 /// `reserved` scratch that gate priced at the allowance context, so a longer
 /// sequence halves the pass until its scratch fits there.
+#[cfg(test)]
 pub(super) fn prefill_window(
     c: &super::config::Config,
     reserved: Option<u64>,
@@ -783,11 +1038,7 @@ pub(super) fn prefill_window(
     let Some(reserved) = reserved else {
         return super::MAX_PREFILL_CHUNK;
     };
-    let mut window = super::MAX_PREFILL_CHUNK;
-    while window > 1 && prefill_scratch(c, window, context) > reserved {
-        window /= 2;
-    }
-    window
+    prefill_window_within(c, super::MAX_PREFILL_CHUNK, reserved, context)
 }
 
 /// The released Flash Next geometry (Qwen3.8 Flash Next).

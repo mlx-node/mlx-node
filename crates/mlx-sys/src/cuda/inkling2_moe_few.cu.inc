@@ -3,7 +3,7 @@ R"cuda(
 #include <cuda_fp16.h>
 
 // ============================================================================
-// Inkling-2-Mini Grouped MoE Decode/Verify CUDA Kernels (M in 1..=16)
+// Inkling-2-Mini Grouped MoE Decode/Verify CUDA Kernels (M in 1..=32)
 //   E = 128, top_k = 8, H = 2304, I = 1152, route_scale = 8.0, no shared expert
 //   Modes: 0=NVFP4 (b4/g16), 1=SymQ8 (b8/g32), 2=AffineQ8 (b8/g32),
 //          3=Q5_K (b5/g32/QK256, gate_up only), 4=MXFP8 (b8/g32)
@@ -341,7 +341,7 @@ R"cuda(
 //    arrival barrier (last CTA runs 3-barrier 0-stack route_plan in-kernel).
 //    Grid: dim3(128, 1, 1), Block: dim3(288, 1, 1) -> 9 warps/expert,
 //    576 float4 / 288 = 2 exact coalesced ld.global.cs.v4.f32 sweeps!
-//    Transposed logits[128, 16] avoids cross-CTA L2 sector false sharing.
+//    Transposed logits[128, 32] avoids cross-CTA L2 sector false sharing.
 // ---------------------------------------------------------------------------
 __global__ void inkling2_moe_zero_u32(unsigned int* __restrict__ ptr) {
   ptr[0] = 0u;
@@ -421,7 +421,7 @@ __global__ __launch_bounds__(288, 3) void inkling2_moe_router_plan_few(
   const float4 w0 = i2_ld_cs_f4(erow + tid);
   const float4 w1 = i2_ld_cs_f4(erow + 288 + tid);
 
-  __shared__ float s_red[9][16];
+  __shared__ float s_red[9][32];
   auto dot4 = [](const uint2& xv, const float4& wv, float a) -> float {
     const __nv_bfloat162* p = reinterpret_cast<const __nv_bfloat162*>(&xv);
     const float2 f0 = __bfloat1622float2(p[0]);
@@ -468,7 +468,7 @@ __global__ __launch_bounds__(288, 3) void inkling2_moe_router_plan_few(
     float tot = 0.0f;
 #pragma unroll
     for (int ww = 0; ww < 9; ++ww) tot += s_red[ww][tid];
-    logits[e * 16 + tid] = tot;
+    logits[e * 32 + tid] = tot;
   }
 
   // GPU-wide release-acquire arrival barrier: last of the 128 CTAs resets counter & runs route_plan.
@@ -490,7 +490,7 @@ __global__ __launch_bounds__(288, 3) void inkling2_moe_router_plan_few(
   if (!s_is_last) return;
 
   const int P = M * 8;
-  __shared__ int s_ids[128];
+  __shared__ int s_ids[256];
   __shared__ int s_cnt[128];
   __shared__ int s_start[128];
 
@@ -502,7 +502,7 @@ __global__ __launch_bounds__(288, 3) void inkling2_moe_router_plan_few(
     int id0 = lane, id1 = lane + 32, id2 = lane + 64, id3 = lane + 96;
     auto load_e = [&](int ei, float& lp, float& ls) {
       // __ldcg bypasses stale L1 lines on reused workspace buffers -> L2 coherent.
-      const float lv = __ldcg(&logits[ei * 16 + t]);
+      const float lv = __ldcg(&logits[ei * 32 + t]);
       const float p = 1.0f / (1.0f + expf(-lv));
       const float b = router_bias ? router_bias[ei] : 0.0f;
       lp = p;
@@ -633,8 +633,8 @@ R"cuda(
 // 2A. Hybrid Grouped Gate + Up + SiTU(4, 25) for NVFP4 / SymQ8 / AffineQ8 / MXFP8
 //     MODE: 0=NVFP4, 1=SymQ8, 2=AffineQ8, 4=MXFP8
 //     M_BUCKET: 0 = M<=2 (pure streaming GEMV), 1 = M<=8 (hybrid ALLOW_HI=false),
-//               2 = M<=16 (hybrid ALLOW_HI=true)
-//     Grid: dim3(72, M * 8), Block: dim3(32, 4) -> BN = 16, K = 2304, I = 1152
+//               2 = M<=32 (hybrid ALLOW_HI=true)
+//     Grid: dim3(72, min(M * 8, 128)), Block: dim3(32, 4) -> BN = 16, K = 2304, I = 1152
 // ---------------------------------------------------------------------------
 template <int MODE, bool INTERLEAVED, int M_BUCKET>
 __global__ __launch_bounds__(128, M_BUCKET == 0 ? 6 : (M_BUCKET == 1 ? 4 : 3))
@@ -680,14 +680,15 @@ void inkling2_moe_gate_up_situ_few(
     } red;
   };
   __shared__ SharedGu smem;
-  __shared__ int s_tok[16];
-  __shared__ int s_pair[16];
+  constexpr int MAX_C = (M_BUCKET == 2) ? 32 : 16;
+  __shared__ int s_tok[MAX_C];
+  __shared__ int s_pair[MAX_C];
 
   if (tid < cnt) {
     const int p = pair_indices[first + tid];
     s_pair[tid] = p;
     s_tok[tid] = p >> 3;
-  } else if (tid < 16) {
+  } else if (tid < MAX_C) {
     s_pair[tid] = 0;
     s_tok[tid] = -1;
   }
@@ -823,16 +824,11 @@ void inkling2_moe_gate_up_situ_few(
   }
 )cuda"
 R"cuda(
-  // ---- Hot Branch: cnt >= 3 (3..16) -> 2-stage cp.async.cg + mma.m16n8k16.bf16 ----
+  // ---- Hot Branch: cnt >= 3 (3..32) -> 2-stage cp.async.cg + mma.m16n8k16.bf16 ----
   if constexpr (M_BUCKET > 0) {
     constexpr bool ALLOW_HI = (M_BUCKET == 2);
     const int g = lane >> 2;
     const int t = lane & 3;
-    const int tok_g_lo = s_tok[g];
-    const int tok_g_hi = ALLOW_HI ? s_tok[8 + g] : -1;
-    const bool do_hi = ALLOW_HI && (cnt > 8);
-    (void)tok_g_hi;
-    (void)do_hi;
 
     const uint4* w_u4 = reinterpret_cast<const uint4*>(gu_w);
     auto row_idx_of = [&](int r, bool is_up) -> size_t {
@@ -877,12 +873,24 @@ R"cuda(
       ptx_cp_commit();
     };
 
-    float g_tot_lo[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    float g_tot_hi[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    float u_tot_lo[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    float u_tot_hi[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const int c_limit = ALLOW_HI ? cnt : 1;
+    for (int c_base = 0; c_base < c_limit; c_base += 16) {
+      if constexpr (ALLOW_HI) {
+        if (c_base > 0) __syncthreads();
+      }
+      const int c_cnt = ALLOW_HI ? ((cnt - c_base < 16) ? (cnt - c_base) : 16) : cnt;
+      const int tok_g_lo = s_tok[c_base + g];
+      const int tok_g_hi = ALLOW_HI ? s_tok[c_base + 8 + g] : -1;
+      const bool do_hi = ALLOW_HI && (c_cnt > 8);
+      (void)tok_g_hi;
+      (void)do_hi;
 
-    load_chunk(0, 0, false);
+      float g_tot_lo[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+      float g_tot_hi[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+      float u_tot_lo[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+      float u_tot_hi[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+      load_chunk(0, 0, false);
 #pragma unroll 1
     for (int step = 0; step < 18; ++step) {
       const int cur = step & 1;
@@ -1050,7 +1058,7 @@ R"cuda(
     }
     __syncthreads();
 
-    const int total_out = cnt * 16;
+    const int total_out = c_cnt * 16;
     for (int idx = tid; idx < total_out; idx += 128) {
       const int c = idx >> 4;
       const int r = idx & 15;
@@ -1058,7 +1066,8 @@ R"cuda(
                        (smem.red.gate[2][c][r] + smem.red.gate[3][c][r]);
       const float uv = (smem.red.up[0][c][r] + smem.red.up[1][c][r]) +
                        (smem.red.up[2][c][r] + smem.red.up[3][c][r]);
-      mid[static_cast<size_t>(s_pair[c]) * I + row0 + r] = i2_situ_epilogue(gv, uv, outer_s);
+      mid[static_cast<size_t>(s_pair[c_base + c]) * I + row0 + r] = i2_situ_epilogue(gv, uv, outer_s);
+    }
     }
   }
 }
@@ -1115,8 +1124,9 @@ void inkling2_moe_gate_up_situ_nvfp4_few(
     } red;
   };
   __shared__ SharedNvfp4Gu smem;
-  __shared__ int s_tok[16];
-  __shared__ int s_pair[16];
+  constexpr int MAX_C = ALLOW_HI ? 32 : 16;
+  __shared__ int s_tok[MAX_C];
+  __shared__ int s_pair[MAX_C];
 #if !I2_HAS_HW_FP4_CVT
   __shared__ unsigned int s_e2m1_lut[256];
   if (tid < 256) s_e2m1_lut[tid] = i2_e2m1x2_to_bf16x2(static_cast<unsigned int>(tid));
@@ -1126,7 +1136,7 @@ void inkling2_moe_gate_up_situ_nvfp4_few(
     const int p = pair_indices[first + tid];
     s_pair[tid] = p;
     s_tok[tid] = p >> 3;
-  } else if (tid < 16) {
+  } else if (tid < MAX_C) {
     s_pair[tid] = 0;
     s_tok[tid] = -1;
   }
@@ -1175,16 +1185,22 @@ void inkling2_moe_gate_up_situ_nvfp4_few(
     }
   };
 
+  const int c_limit = ALLOW_HI ? cnt : 1;
+  for (int c_base = 0; c_base < c_limit; c_base += 16) {
+  if constexpr (ALLOW_HI) {
+    if (c_base > 0) __syncthreads();
+  }
+  const int c_cnt = ALLOW_HI ? ((cnt - c_base < 16) ? (cnt - c_base) : 16) : cnt;
   uint4 v0, v1, v2, v3, sv;
   fetch_pass(0, v0, v1, v2, v3, sv);
   store_pass(v0, v1, v2, v3, sv);
   __syncthreads();
 
-  const int tok_g_lo = s_tok[g];
+  const int tok_g_lo = s_tok[c_base + g];
   const uint2* x_lo_p = (tok_g_lo >= 0)
       ? reinterpret_cast<const uint2*>(x + static_cast<size_t>(tok_g_lo) * 2304) : nullptr;
-  [[maybe_unused]] const int tok_g_hi = ALLOW_HI ? s_tok[8 + g] : -1;
-  [[maybe_unused]] const bool do_hi = ALLOW_HI && (cnt > 8);
+  [[maybe_unused]] const int tok_g_hi = ALLOW_HI ? s_tok[c_base + 8 + g] : -1;
+  [[maybe_unused]] const bool do_hi = ALLOW_HI && (c_cnt > 8);
   [[maybe_unused]] const uint2* x_hi_p = (ALLOW_HI && tok_g_hi >= 0)
       ? reinterpret_cast<const uint2*>(x + static_cast<size_t>(tok_g_hi) * 2304) : nullptr;
 
@@ -1299,7 +1315,7 @@ void inkling2_moe_gate_up_situ_nvfp4_few(
   }
   __syncthreads();
 
-  const int total_out = cnt * 16;
+  const int total_out = c_cnt * 16;
   for (int idx = tid; idx < total_out; idx += 288) {
     const int c = idx >> 4;
     const int r = idx & 15;
@@ -1310,7 +1326,8 @@ void inkling2_moe_gate_up_situ_nvfp4_few(
       gv += smem.red.gate[ww][c][r];
       uv += smem.red.up[ww][c][r];
     }
-    mid[static_cast<size_t>(s_pair[c]) * I + row0 + r] = i2_situ_epilogue(gv, uv, outer_s);
+    mid[static_cast<size_t>(s_pair[c_base + c]) * I + row0 + r] = i2_situ_epilogue(gv, uv, outer_s);
+  }
   }
 }
 )cuda"
@@ -1366,14 +1383,15 @@ void inkling2_moe_gate_up_situ_symq8_few(
     } red;
   };
   __shared__ SharedSymQ8Gu smem;
-  __shared__ int s_tok[16];
-  __shared__ int s_pair[16];
+  constexpr int MAX_C = ALLOW_HI ? 32 : 16;
+  __shared__ int s_tok[MAX_C];
+  __shared__ int s_pair[MAX_C];
 
   if (tid < cnt) {
     const int p = pair_indices[first + tid];
     s_pair[tid] = p;
     s_tok[tid] = p >> 3;
-  } else if (tid < 16) {
+  } else if (tid < MAX_C) {
     s_pair[tid] = 0;
     s_tok[tid] = -1;
   }
@@ -1418,14 +1436,20 @@ void inkling2_moe_gate_up_situ_symq8_few(
     }
   };
 
+  const int c_limit = ALLOW_HI ? cnt : 1;
+  for (int c_base = 0; c_base < c_limit; c_base += 16) {
+  if constexpr (ALLOW_HI) {
+    if (c_base > 0) __syncthreads();
+  }
+  const int c_cnt = ALLOW_HI ? ((cnt - c_base < 16) ? (cnt - c_base) : 16) : cnt;
   load_kh(0, 0);
   __syncthreads();
 
-  const int tok_g_lo = s_tok[g];
+  const int tok_g_lo = s_tok[c_base + g];
   const uint4* x_lo_p = (tok_g_lo >= 0)
       ? reinterpret_cast<const uint4*>(x + static_cast<size_t>(tok_g_lo) * 2304) : nullptr;
-  [[maybe_unused]] const int tok_g_hi = ALLOW_HI ? s_tok[8 + g] : -1;
-  [[maybe_unused]] const bool do_hi = ALLOW_HI && (cnt > 8);
+  [[maybe_unused]] const int tok_g_hi = ALLOW_HI ? s_tok[c_base + 8 + g] : -1;
+  [[maybe_unused]] const bool do_hi = ALLOW_HI && (c_cnt > 8);
   [[maybe_unused]] const uint4* x_hi_p = (ALLOW_HI && tok_g_hi >= 0)
       ? reinterpret_cast<const uint4*>(x + static_cast<size_t>(tok_g_hi) * 2304) : nullptr;
 
@@ -1538,7 +1562,7 @@ void inkling2_moe_gate_up_situ_symq8_few(
   }
   __syncthreads();
 
-  const int total_out = cnt * 16;
+  const int total_out = c_cnt * 16;
   for (int idx = tid; idx < total_out; idx += 288) {
     const int c = idx >> 4;
     const int r = idx & 15;
@@ -1549,7 +1573,8 @@ void inkling2_moe_gate_up_situ_symq8_few(
       gv += smem.red.gate[ww][c][r];
       uv += smem.red.up[ww][c][r];
     }
-    mid[static_cast<size_t>(s_pair[c]) * I + row0 + r] = i2_situ_epilogue(gv, uv, outer_s);
+    mid[static_cast<size_t>(s_pair[c_base + c]) * I + row0 + r] = i2_situ_epilogue(gv, uv, outer_s);
+  }
   }
 }
 )cuda"
@@ -1604,14 +1629,15 @@ void inkling2_moe_gate_up_situ_mxfp8_few(
     } red;
   };
   __shared__ SharedMxfp8Gu smem;
-  __shared__ int s_tok[16];
-  __shared__ int s_pair[16];
+  constexpr int MAX_C = ALLOW_HI ? 32 : 16;
+  __shared__ int s_tok[MAX_C];
+  __shared__ int s_pair[MAX_C];
 
   if (tid < cnt) {
     const int p = pair_indices[first + tid];
     s_pair[tid] = p;
     s_tok[tid] = p >> 3;
-  } else if (tid < 16) {
+  } else if (tid < MAX_C) {
     s_pair[tid] = 0;
     s_tok[tid] = -1;
   }
@@ -1656,14 +1682,20 @@ void inkling2_moe_gate_up_situ_mxfp8_few(
     }
   };
 
+  const int c_limit = ALLOW_HI ? cnt : 1;
+  for (int c_base = 0; c_base < c_limit; c_base += 16) {
+  if constexpr (ALLOW_HI) {
+    if (c_base > 0) __syncthreads();
+  }
+  const int c_cnt = ALLOW_HI ? ((cnt - c_base < 16) ? (cnt - c_base) : 16) : cnt;
   load_kh(0, 0);
   __syncthreads();
 
-  const int tok_g_lo = s_tok[g];
+  const int tok_g_lo = s_tok[c_base + g];
   const uint4* x_lo_p = (tok_g_lo >= 0)
       ? reinterpret_cast<const uint4*>(x + static_cast<size_t>(tok_g_lo) * 2304) : nullptr;
-  [[maybe_unused]] const int tok_g_hi = ALLOW_HI ? s_tok[8 + g] : -1;
-  [[maybe_unused]] const bool do_hi = ALLOW_HI && (cnt > 8);
+  [[maybe_unused]] const int tok_g_hi = ALLOW_HI ? s_tok[c_base + 8 + g] : -1;
+  [[maybe_unused]] const bool do_hi = ALLOW_HI && (c_cnt > 8);
   [[maybe_unused]] const uint4* x_hi_p = (ALLOW_HI && tok_g_hi >= 0)
       ? reinterpret_cast<const uint4*>(x + static_cast<size_t>(tok_g_hi) * 2304) : nullptr;
 
@@ -1774,7 +1806,7 @@ void inkling2_moe_gate_up_situ_mxfp8_few(
   }
   __syncthreads();
 
-  const int total_out = cnt * 16;
+  const int total_out = c_cnt * 16;
   for (int idx = tid; idx < total_out; idx += 288) {
     const int c = idx >> 4;
     const int r = idx & 15;
@@ -1785,7 +1817,8 @@ void inkling2_moe_gate_up_situ_mxfp8_few(
       gv += smem.red.gate[ww][c][r];
       uv += smem.red.up[ww][c][r];
     }
-    mid[static_cast<size_t>(s_pair[c]) * I + row0 + r] = i2_situ_epilogue(gv, uv, outer_s);
+    mid[static_cast<size_t>(s_pair[c_base + c]) * I + row0 + r] = i2_situ_epilogue(gv, uv, outer_s);
+  }
   }
 }
 )cuda"
@@ -1848,14 +1881,15 @@ void inkling2_moe_gate_up_situ_q5k_few(
     } red;
   };
   __shared__ SharedQ5k smem;
-  __shared__ int s_tok[16];
-  __shared__ int s_pair[16];
+  constexpr int MAX_C = (M_BUCKET == 2) ? 32 : 16;
+  __shared__ int s_tok[MAX_C];
+  __shared__ int s_pair[MAX_C];
 
   if (tid < cnt) {
     const int p = pair_indices[first + tid];
     s_pair[tid] = p;
     s_tok[tid] = p >> 3;
-  } else if (tid < 16) {
+  } else if (tid < MAX_C) {
     s_pair[tid] = 0;
     s_tok[tid] = -1;
   }
@@ -1946,14 +1980,6 @@ R"cuda(
     constexpr bool ALLOW_HI = (M_BUCKET == 2);
     const int g = lane >> 2;
     const int t = lane & 3;
-    const int tok_g_lo = s_tok[g];
-    const int tok_c0_lo = s_tok[2 * t];
-    const int tok_c1_lo = s_tok[2 * t + 1];
-    const int tok_g_hi = ALLOW_HI ? s_tok[8 + g] : -1;
-    const int tok_c0_hi = ALLOW_HI ? s_tok[8 + 2 * t] : -1;
-    const int tok_c1_hi = ALLOW_HI ? s_tok[8 + 2 * t + 1] : -1;
-    const bool do_hi = ALLOW_HI && (cnt > 8);
-    (void)tok_g_hi; (void)tok_c0_hi; (void)tok_c1_hi; (void)do_hi;
 
     const uint4* w_u4 = reinterpret_cast<const uint4*>(gu_w);
     const uint4* sc_u4 = reinterpret_cast<const uint4*>(gu_scales);
@@ -1980,12 +2006,27 @@ R"cuda(
       ptx_cp_commit();
     };
 
-    float g_tot_lo[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    float g_tot_hi[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    float u_tot_lo[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    float u_tot_hi[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const int c_limit = ALLOW_HI ? cnt : 1;
+    for (int c_base = 0; c_base < c_limit; c_base += 16) {
+      if constexpr (ALLOW_HI) {
+        if (c_base > 0) __syncthreads();
+      }
+      const int c_cnt = ALLOW_HI ? ((cnt - c_base < 16) ? (cnt - c_base) : 16) : cnt;
+      const int tok_g_lo = s_tok[c_base + g];
+      const int tok_c0_lo = s_tok[c_base + 2 * t];
+      const int tok_c1_lo = s_tok[c_base + 2 * t + 1];
+      const int tok_g_hi = ALLOW_HI ? s_tok[c_base + 8 + g] : -1;
+      const int tok_c0_hi = ALLOW_HI ? s_tok[c_base + 8 + 2 * t] : -1;
+      const int tok_c1_hi = ALLOW_HI ? s_tok[c_base + 8 + 2 * t + 1] : -1;
+      const bool do_hi = ALLOW_HI && (c_cnt > 8);
+      (void)tok_g_hi; (void)tok_c0_hi; (void)tok_c1_hi; (void)do_hi;
 
-    load_unit(0, 0, false);
+      float g_tot_lo[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+      float g_tot_hi[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+      float u_tot_lo[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+      float u_tot_hi[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+      load_unit(0, 0, false);
 #pragma unroll 1
     for (int step = 0; step < 18; ++step) {
       const int cur = step & 1;
@@ -2117,7 +2158,7 @@ R"cuda(
     }
     __syncthreads();
 
-    const int total_out = cnt * 16;
+    const int total_out = c_cnt * 16;
     for (int idx = tid; idx < total_out; idx += 128) {
       const int c = idx >> 4;
       const int r = idx & 15;
@@ -2125,7 +2166,8 @@ R"cuda(
                        (smem.red.gate[2][c][r] + smem.red.gate[3][c][r]);
       const float uv = (smem.red.up[0][c][r] + smem.red.up[1][c][r]) +
                        (smem.red.up[2][c][r] + smem.red.up[3][c][r]);
-      mid[static_cast<size_t>(s_pair[c]) * I + row0 + r] = i2_situ_epilogue(gv, uv, outer_s);
+      mid[static_cast<size_t>(s_pair[c_base + c]) * I + row0 + r] = i2_situ_epilogue(gv, uv, outer_s);
+    }
     }
   }
 }
@@ -2186,14 +2228,15 @@ void inkling2_moe_gate_up_situ_q5k_linear_few(
     } red;
   };
   __shared__ SharedQ5kLin smem;
-  __shared__ int s_tok[16];
-  __shared__ int s_pair[16];
+  constexpr int MAX_C = ALLOW_HI ? 32 : 16;
+  __shared__ int s_tok[MAX_C];
+  __shared__ int s_pair[MAX_C];
 
   if (tid < cnt) {
     const int p = pair_indices[first + tid];
     s_pair[tid] = p;
     s_tok[tid] = p >> 3;
-  } else if (tid < 16) {
+  } else if (tid < MAX_C) {
     s_pair[tid] = 0;
     s_tok[tid] = -1;
   }
@@ -2226,16 +2269,22 @@ void inkling2_moe_gate_up_situ_q5k_linear_few(
     if (tid < 36) smem.buf.bi[tid] = bv;
   };
 
+  const int c_limit = ALLOW_HI ? cnt : 1;
+  for (int c_base = 0; c_base < c_limit; c_base += 16) {
+  if constexpr (ALLOW_HI) {
+    if (c_base > 0) __syncthreads();
+  }
+  const int c_cnt = ALLOW_HI ? ((cnt - c_base < 16) ? (cnt - c_base) : 16) : cnt;
   load_pass(0);
   __syncthreads();
 
-  const int tok_g_lo = s_tok[g];
-  const int tok_c0_lo = s_tok[2 * t];
-  const int tok_c1_lo = s_tok[2 * t + 1];
-  [[maybe_unused]] const int tok_g_hi = ALLOW_HI ? s_tok[8 + g] : -1;
-  [[maybe_unused]] const int tok_c0_hi = ALLOW_HI ? s_tok[8 + 2 * t] : -1;
-  [[maybe_unused]] const int tok_c1_hi = ALLOW_HI ? s_tok[8 + 2 * t + 1] : -1;
-  [[maybe_unused]] const bool do_hi = ALLOW_HI && (cnt > 8);
+  const int tok_g_lo = s_tok[c_base + g];
+  const int tok_c0_lo = s_tok[c_base + 2 * t];
+  const int tok_c1_lo = s_tok[c_base + 2 * t + 1];
+  [[maybe_unused]] const int tok_g_hi = ALLOW_HI ? s_tok[c_base + 8 + g] : -1;
+  [[maybe_unused]] const int tok_c0_hi = ALLOW_HI ? s_tok[c_base + 8 + 2 * t] : -1;
+  [[maybe_unused]] const int tok_c1_hi = ALLOW_HI ? s_tok[c_base + 8 + 2 * t + 1] : -1;
+  [[maybe_unused]] const bool do_hi = ALLOW_HI && (c_cnt > 8);
 
   const int r0_idx = INTERLEAVED ? (2 * g) : g;
   const int r1_idx = INTERLEAVED ? (2 * g + 1) : (g + 8);
@@ -2393,7 +2442,7 @@ void inkling2_moe_gate_up_situ_q5k_linear_few(
   }
   __syncthreads();
 
-  const int total_out = cnt * 16;
+  const int total_out = c_cnt * 16;
   for (int idx = tid; idx < total_out; idx += 288) {
     const int c = idx >> 4;
     const int r = idx & 15;
@@ -2404,7 +2453,8 @@ void inkling2_moe_gate_up_situ_q5k_linear_few(
       gv += smem.red.gate[ww][c][r];
       uv += smem.red.up[ww][c][r];
     }
-    mid[static_cast<size_t>(s_pair[c]) * I + row0 + r] = i2_situ_epilogue(gv, uv, outer_s);
+    mid[static_cast<size_t>(s_pair[c_base + c]) * I + row0 + r] = i2_situ_epilogue(gv, uv, outer_s);
+  }
   }
 }
 )cuda"
@@ -2455,10 +2505,11 @@ void inkling2_moe_down_few(
   };
   __shared__ SharedDn smem;
   __shared__ float s_red[M_BUCKET > 0 ? 4 : 1][16][17];
-  __shared__ int s_pair[16];
+  constexpr int MAX_C = (M_BUCKET == 2) ? 32 : 16;
+  __shared__ int s_pair[MAX_C];
 
   if (tid < cnt) s_pair[tid] = pair_indices[first + tid];
-  else if (tid < 16) s_pair[tid] = -1;
+  else if (tid < MAX_C) s_pair[tid] = -1;
   __syncthreads();
 
   // ---- Fast Branch: M_BUCKET == 0 -> FP32 staged mid + 0-barrier streaming uint4 GEMV ----
@@ -2569,16 +2620,11 @@ void inkling2_moe_down_few(
   }
 )cuda"
 R"cuda(
-  // ---- Hot Branch: cnt >= 3 (3..16) -> 4 tiles x 3 thirds cp.async.cg + bf16 MMA ----
+  // ---- Hot Branch: cnt >= 3 (3..32) -> 4 tiles x 3 thirds cp.async.cg + bf16 MMA ----
   if constexpr (M_BUCKET > 0) {
     constexpr bool ALLOW_HI = (M_BUCKET == 2);
     const int g = lane >> 2;
     const int t = lane & 3;
-    const int pair_g_lo = s_pair[g];
-    const int pair_g_hi = ALLOW_HI ? s_pair[8 + g] : -1;
-    const bool do_hi = ALLOW_HI && (cnt > 8);
-    (void)pair_g_hi;
-    (void)do_hi;
 
     const uint4* w_u4 = reinterpret_cast<const uint4*>(dn_w);
     auto load_third = [&](int st, int row0, int th) {
@@ -2632,9 +2678,18 @@ R"cuda(
       ptx_cp_commit();
     };
 
-    load_third(0, base_row, 0);
-    float tot_lo[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    float tot_hi[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const int c_limit = ALLOW_HI ? cnt : 1;
+    for (int c_base = 0; c_base < c_limit; c_base += 16) {
+      const int c_cnt = ALLOW_HI ? ((cnt - c_base < 16) ? (cnt - c_base) : 16) : cnt;
+      const int pair_g_lo = s_pair[c_base + g];
+      const int pair_g_hi = ALLOW_HI ? s_pair[c_base + 8 + g] : -1;
+      const bool do_hi = ALLOW_HI && (c_cnt > 8);
+      (void)pair_g_hi;
+      (void)do_hi;
+
+      load_third(0, base_row, 0);
+      float tot_lo[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+      float tot_hi[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 
 #pragma unroll 1
     for (int step = 0; step < 12; ++step) {
@@ -2786,18 +2841,19 @@ R"cuda(
           }
         }
         __syncthreads();
-        const int total_out = cnt * 16;
+        const int total_out = c_cnt * 16;
         for (int idx = tid; idx < total_out; idx += 128) {
           const int c = idx >> 4;
           const int r = idx & 15;
           const float val = (s_red[0][c][r] + s_red[1][c][r]) +
                             (s_red[2][c][r] + s_red[3][c][r]);
-          down_pairs[static_cast<size_t>(s_pair[c]) * N + row0 + r] = __float2bfloat16_rn(val);
+          down_pairs[static_cast<size_t>(s_pair[c_base + c]) * N + row0 + r] = __float2bfloat16_rn(val);
         }
         tot_lo[0] = tot_lo[1] = tot_lo[2] = tot_lo[3] = 0.0f;
         tot_hi[0] = tot_hi[1] = tot_hi[2] = tot_hi[3] = 0.0f;
       }
       __syncthreads();
+    }
     }
   }
 }
@@ -2850,14 +2906,15 @@ void inkling2_moe_down_nvfp4_few(
     } red;
   };
   __shared__ SharedNvfp4Dn smem;
-  __shared__ int s_pair[16];
+  constexpr int MAX_C = ALLOW_HI ? 32 : 16;
+  __shared__ int s_pair[MAX_C];
 #if !I2_HAS_HW_FP4_CVT
   __shared__ unsigned int s_e2m1_lut[256];
   if (tid < 256) s_e2m1_lut[tid] = i2_e2m1x2_to_bf16x2(static_cast<unsigned int>(tid));
 #endif
 
   if (tid < cnt) s_pair[tid] = pair_indices[first + tid];
-  else if (tid < 16) s_pair[tid] = -1;
+  else if (tid < MAX_C) s_pair[tid] = -1;
 
   // Division-free map tid in 0..287 -> (lr in 0..7, lc in 0..35)
   const int lr = (tid * 57) >> 11;
@@ -2865,6 +2922,12 @@ void inkling2_moe_down_nvfp4_few(
 
   const uint4* wp = reinterpret_cast<const uint4*>(dn_w) + base_r * 36;
   const uint4* sp = reinterpret_cast<const uint4*>(dn_scales + base_r * 72);
+  const int c_limit = ALLOW_HI ? cnt : 1;
+  for (int c_base = 0; c_base < c_limit; c_base += 16) {
+  if constexpr (ALLOW_HI) {
+    if (c_base > 0) __syncthreads();
+  }
+  const int c_cnt = ALLOW_HI ? ((cnt - c_base < 16) ? (cnt - c_base) : 16) : cnt;
   const uint4 v0 = ptx_ld_cs_u4(wp + tid);
   const uint4 v1 = ptx_ld_cs_u4(wp + 288 + tid);
   const uint4 v2 = ptx_ld_cs_u4(wp + 576 + tid);
@@ -2878,11 +2941,11 @@ void inkling2_moe_down_nvfp4_few(
   if (tid < 144) smem.buf.sc[tid] = sv;
   __syncthreads();
 
-  const int pair_g_lo = s_pair[g];
+  const int pair_g_lo = s_pair[c_base + g];
   const uint2* m_lo_p = (pair_g_lo >= 0)
       ? reinterpret_cast<const uint2*>(mid + static_cast<size_t>(pair_g_lo) * K) : nullptr;
-  [[maybe_unused]] const int pair_g_hi = ALLOW_HI ? s_pair[8 + g] : -1;
-  [[maybe_unused]] const bool do_hi = ALLOW_HI && (cnt > 8);
+  [[maybe_unused]] const int pair_g_hi = ALLOW_HI ? s_pair[c_base + 8 + g] : -1;
+  [[maybe_unused]] const bool do_hi = ALLOW_HI && (c_cnt > 8);
   [[maybe_unused]] const uint2* m_hi_p = (ALLOW_HI && pair_g_hi >= 0)
       ? reinterpret_cast<const uint2*>(mid + static_cast<size_t>(pair_g_hi) * K) : nullptr;
 
@@ -2997,7 +3060,7 @@ void inkling2_moe_down_nvfp4_few(
   }
   __syncthreads();
 
-  const int total_out = cnt * BN;
+  const int total_out = c_cnt * BN;
   for (int idx = tid; idx < total_out; idx += 288) {
     const int c = idx >> 5;
     const int r = idx & 31;
@@ -3009,7 +3072,8 @@ void inkling2_moe_down_nvfp4_few(
 #pragma unroll
       for (int ww = 0; ww < 9; ++ww) val += smem.red.t1[ww][c][r - 16];
     }
-    down_pairs[static_cast<size_t>(s_pair[c]) * N + row0 + r] = __float2bfloat16_rn(val);
+    down_pairs[static_cast<size_t>(s_pair[c_base + c]) * N + row0 + r] = __float2bfloat16_rn(val);
+  }
   }
 }
 )cuda"
@@ -3063,10 +3127,11 @@ void inkling2_moe_down_symq8_few(
     } red;
   };
   __shared__ SharedSymQ8Dn smem;
-  __shared__ int s_pair[16];
+  constexpr int MAX_C = ALLOW_HI ? 32 : 16;
+  __shared__ int s_pair[MAX_C];
 
   if (tid < cnt) s_pair[tid] = pair_indices[first + tid];
-  else if (tid < 16) s_pair[tid] = -1;
+  else if (tid < MAX_C) s_pair[tid] = -1;
 
   // Division-free mapping: tid in 0..287 -> (lr in 0..3, lc in 0..71)
   const int r_hi = (tid >= 144) ? 2 : 0;
@@ -3095,14 +3160,20 @@ void inkling2_moe_down_symq8_few(
     if (tid < 72) smem.buf.sc[tid] = sv;
   };
 
+  const int c_limit = ALLOW_HI ? cnt : 1;
+  for (int c_base = 0; c_base < c_limit; c_base += 16) {
+  if constexpr (ALLOW_HI) {
+    if (c_base > 0) __syncthreads();
+  }
+  const int c_cnt = ALLOW_HI ? ((cnt - c_base < 16) ? (cnt - c_base) : 16) : cnt;
   load_half(0);
   __syncthreads();
 
-  const int pair_g_lo = s_pair[g];
+  const int pair_g_lo = s_pair[c_base + g];
   const uint4* m_lo_p = (pair_g_lo >= 0)
       ? reinterpret_cast<const uint4*>(mid + static_cast<size_t>(pair_g_lo) * K) : nullptr;
-  [[maybe_unused]] const int pair_g_hi = ALLOW_HI ? s_pair[8 + g] : -1;
-  [[maybe_unused]] const bool do_hi = ALLOW_HI && (cnt > 8);
+  [[maybe_unused]] const int pair_g_hi = ALLOW_HI ? s_pair[c_base + 8 + g] : -1;
+  [[maybe_unused]] const bool do_hi = ALLOW_HI && (c_cnt > 8);
   [[maybe_unused]] const uint4* m_hi_p = (ALLOW_HI && pair_g_hi >= 0)
       ? reinterpret_cast<const uint4*>(mid + static_cast<size_t>(pair_g_hi) * K) : nullptr;
 
@@ -3185,7 +3256,7 @@ void inkling2_moe_down_symq8_few(
   }
   __syncthreads();
 
-  const int total_out = cnt * BN;
+  const int total_out = c_cnt * BN;
   for (int idx = tid; idx < total_out; idx += 288) {
     const int c = idx >> 5;
     const int r = idx & 31;
@@ -3197,7 +3268,8 @@ void inkling2_moe_down_symq8_few(
 #pragma unroll
       for (int ww = 0; ww < 9; ++ww) val += smem.red.t1[ww][c][r - 16];
     }
-    down_pairs[static_cast<size_t>(s_pair[c]) * N + row0 + r] = __float2bfloat16_rn(val);
+    down_pairs[static_cast<size_t>(s_pair[c_base + c]) * N + row0 + r] = __float2bfloat16_rn(val);
+  }
   }
 }
 )cuda"
@@ -3251,10 +3323,11 @@ void inkling2_moe_down_mxfp8_few(
     } red;
   };
   __shared__ SharedMxfp8Dn smem;
-  __shared__ int s_pair[16];
+  constexpr int MAX_C = ALLOW_HI ? 32 : 16;
+  __shared__ int s_pair[MAX_C];
 
   if (tid < cnt) s_pair[tid] = pair_indices[first + tid];
-  else if (tid < 16) s_pair[tid] = -1;
+  else if (tid < MAX_C) s_pair[tid] = -1;
 
   // Division-free mapping: tid in 0..287 -> (lr in 0..3, lc in 0..71)
   const int r_hi = (tid >= 144) ? 2 : 0;
@@ -3283,14 +3356,20 @@ void inkling2_moe_down_mxfp8_few(
     if (tid < 36) smem.buf.sc[tid] = sv;
   };
 
+  const int c_limit = ALLOW_HI ? cnt : 1;
+  for (int c_base = 0; c_base < c_limit; c_base += 16) {
+  if constexpr (ALLOW_HI) {
+    if (c_base > 0) __syncthreads();
+  }
+  const int c_cnt = ALLOW_HI ? ((cnt - c_base < 16) ? (cnt - c_base) : 16) : cnt;
   load_half(0);
   __syncthreads();
 
-  const int pair_g_lo = s_pair[g];
+  const int pair_g_lo = s_pair[c_base + g];
   const uint4* m_lo_p = (pair_g_lo >= 0)
       ? reinterpret_cast<const uint4*>(mid + static_cast<size_t>(pair_g_lo) * K) : nullptr;
-  [[maybe_unused]] const int pair_g_hi = ALLOW_HI ? s_pair[8 + g] : -1;
-  [[maybe_unused]] const bool do_hi = ALLOW_HI && (cnt > 8);
+  [[maybe_unused]] const int pair_g_hi = ALLOW_HI ? s_pair[c_base + 8 + g] : -1;
+  [[maybe_unused]] const bool do_hi = ALLOW_HI && (c_cnt > 8);
   [[maybe_unused]] const uint4* m_hi_p = (ALLOW_HI && pair_g_hi >= 0)
       ? reinterpret_cast<const uint4*>(mid + static_cast<size_t>(pair_g_hi) * K) : nullptr;
 
@@ -3373,7 +3452,7 @@ void inkling2_moe_down_mxfp8_few(
   }
   __syncthreads();
 
-  const int total_out = cnt * BN;
+  const int total_out = c_cnt * BN;
   for (int idx = tid; idx < total_out; idx += 288) {
     const int c = idx >> 5;
     const int r = idx & 31;
@@ -3385,28 +3464,30 @@ void inkling2_moe_down_mxfp8_few(
 #pragma unroll
       for (int ww = 0; ww < 9; ++ww) val += smem.red.t1[ww][c][r - 16];
     }
-    down_pairs[static_cast<size_t>(s_pair[c]) * N + row0 + r] = __float2bfloat16_rn(val);
+    down_pairs[static_cast<size_t>(s_pair[c_base + c]) * N + row0 + r] = __float2bfloat16_rn(val);
+  }
   }
 }
 )cuda"
 R"cuda(
 // ---------------------------------------------------------------------------
-// 4A. Combine-only (when post_conv_w == nullptr, M in 1..=16)
-//     Grid: dim3(1, M, 1), Block: 288 (288 * 8 = 2304 exact!).
+// 4A. Combine-only (when post_conv_w == nullptr, M in 1..=32)
+//     Grid: dim3(3, M, 1), Block: 96 (3 exact warps; 3 * 96 * 8 = 2304 exact -> 84 CTAs at L=4 M=28!).
 // ---------------------------------------------------------------------------
 template <bool EMIT_PRE_CONV>
-__global__ __launch_bounds__(288, 2) void inkling2_moe_combine_only_few(
+__global__ __launch_bounds__(96, 4) void inkling2_moe_combine_only_few(
     const nv_bfloat16* __restrict__ down_pairs,
     const float* __restrict__ gamma,
     nv_bfloat16* __restrict__ out_y,
     nv_bfloat16* __restrict__ out_pre_conv,
     int M) {
   const int tok = blockIdx.y;
-  const int col8 = threadIdx.x;
+  const int tid = threadIdx.x;
+  const int col8 = blockIdx.x * 96 + tid;
   if (tok >= M || col8 >= 288) return;
 
   __shared__ float s_g[8];
-  if (col8 < 8) s_g[col8] = gamma[tok * 8 + col8];
+  if (tid < 8) s_g[tid] = gamma[tok * 8 + tid];
   __syncthreads();
 
   float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
@@ -3459,10 +3540,10 @@ __global__ __launch_bounds__(128, 4) void inkling2_moe_combine_sconv_res_few(
   const int w_id = tid >> 4; // 0..7
   const int col = blockIdx.x * 16 + lc;
 
-  __shared__ nv_bfloat16 s_full[19][16];
-  __shared__ float s_gamma[128];
+  __shared__ nv_bfloat16 s_full[35][16];
+  __shared__ float s_gamma[256];
 
-  if (tid < M * 8) s_gamma[tid] = gamma[tid];
+  for (int i = tid; i < M * 8; i += 128) s_gamma[i] = gamma[i];
   if (w_id < 3) {
     s_full[w_id][lc] = hist_in[static_cast<size_t>(w_id) * D + col];
   }

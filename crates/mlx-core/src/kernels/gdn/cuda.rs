@@ -140,7 +140,7 @@ pub(super) fn fused_step_with_gate(
 
 #[inline]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn fused_step_deferred_with_gate(
+pub(super) fn fused_step_deferred_with_gate_inplace(
     q: &MxArray,
     k: &MxArray,
     v: &MxArray,
@@ -153,6 +153,7 @@ pub(super) fn fused_step_deferred_with_gate(
     eps: f32,
     tiled_heads: bool,
     sigmoid_gate: bool,
+    state_dst: Option<&MxArray>,
 ) -> Result<Option<(MxArray, MxArray)>> {
     let (prev_k, prev_v, prev_g, prev_beta, prev_keep) = match pending {
         Some((pk, pv, pg, pb, keep)) if keep > 0 => (
@@ -170,10 +171,11 @@ pub(super) fn fused_step_deferred_with_gate(
             0,
         ),
     };
+    let dst_ptr = state_dst.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
     let mut out_y = std::ptr::null_mut();
     let mut out_committed_state = std::ptr::null_mut();
     let ok = unsafe {
-        sys::mlx_gdn_fused_step_deferred_cuda_ex(
+        sys::mlx_gdn_fused_step_deferred_cuda_inplace(
             q.as_raw_ptr(),
             k.as_raw_ptr(),
             v.as_raw_ptr(),
@@ -190,6 +192,7 @@ pub(super) fn fused_step_deferred_with_gate(
             eps,
             i32::from(tiled_heads),
             sigmoid_gate,
+            dst_ptr,
             &mut out_y,
             &mut out_committed_state,
         )
@@ -205,7 +208,7 @@ pub(super) fn fused_step_deferred_with_gate(
 
 #[inline]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn tree_step_deferred_with_gate(
+pub(super) fn tree_step_deferred_with_gate_inplace(
     q: &MxArray,
     k: &MxArray,
     v: &MxArray,
@@ -226,6 +229,7 @@ pub(super) fn tree_step_deferred_with_gate(
     eps: f32,
     tiled_heads: bool,
     sigmoid_gate: bool,
+    state_dst: Option<&MxArray>,
 ) -> Result<Option<(MxArray, MxArray)>> {
     let (prev_k, prev_v, prev_g, prev_beta, prev_keep, prev_indices) = match pending {
         Some((pk, pv, pg, pb, keep, pidx)) if keep > 0 => (
@@ -245,10 +249,11 @@ pub(super) fn tree_step_deferred_with_gate(
             std::ptr::null_mut(),
         ),
     };
+    let dst_ptr = state_dst.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
     let mut out_y = std::ptr::null_mut();
     let mut out_committed_state = std::ptr::null_mut();
     let ok = unsafe {
-        sys::mlx_gdn_tree_step_cuda_ex(
+        sys::mlx_gdn_tree_step_cuda_inplace(
             q.as_raw_ptr(),
             k.as_raw_ptr(),
             v.as_raw_ptr(),
@@ -267,6 +272,7 @@ pub(super) fn tree_step_deferred_with_gate(
             eps,
             i32::from(tiled_heads),
             sigmoid_gate,
+            dst_ptr,
             &mut out_y,
             &mut out_committed_state,
         )

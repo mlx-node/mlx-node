@@ -82,14 +82,13 @@ use super::state_disk::{
 };
 use super::vision::{expand_image_tokens, expand_image_tokens_with_spans, probe_image_grid_bytes};
 
-/// Maximum token count for single-dispatch batched cross-pass `BlockAttnRes` (`[48, T, D]` FP32).
+/// Maximum token count for single-dispatch batched cross-pass `BlockAttnRes` (`[48, T, D]`).
 ///
 /// Decode and speculative verify waves (`T <= 32`) benefit from amortizing all 12 core layers'
-/// cross-pass reads into one `Q = 48` dispatch while bounding the transient FP32 buffer to at most
-/// `13.5 MiB` (`48 * 32 * 2304 * 4 B`). Larger prefill chunks (`T > 32`) use the per-layer
-/// 4-query `BlockAttnRes`, which already saturates the GPU (`4 * T >= 132..8192` TGs) without
-/// allocating an `864 MiB` transient buffer at `T = 2048`.
-#[cfg(target_os = "macos")]
+/// cross-pass reads into one `Q = 48` dispatch while bounding the transient buffer to at most
+/// `13.5 MiB` FP32 / `6.75 MiB` BF16 (`48 * 32 * 2304`). Larger prefill chunks (`T > 32`) use
+/// per-layer 4-query `BlockAttnRes`, which already saturates the GPU (`4 * T >= 132..8192` TGs)
+/// without allocating an `864 MiB` transient buffer at `T = 2048`.
 const MAX_BATCHED_CROSS_PASS_TOKENS: usize = 32;
 
 /// Per-run performance summary returned by [`Inkling2Model::generate_greedy_paged`].
@@ -264,8 +263,11 @@ pub struct Inkling2PagedRuntime {
     /// layers (`layers[core_start..core_end]`) plus each physical layer's starting stream offset
     /// (`Some(offset)` iff `layers[phys_idx].loop_ctrl.is_some()`). Built once on first Pass-1
     /// entry so Pass 1 and Pass 2 run ONE batched `BlockAttnRes` dispatch instead of 24!
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) batched_cross_pass_queries: Option<(MxArray, Vec<Option<usize>>)>,
+    /// Last wall-clock timestamp at which an active CUDA turn ran a `Tick::Full` StateDisk pass,
+    /// bounding mid-turn SSD progress to at most once per
+    /// [`super::scheduler::CUDA_ACTIVE_FULL_TICK_INTERVAL`].
+    pub(crate) last_cuda_active_disk_tick: Option<Instant>,
 }
 
 /// One image staged for a paged multimodal turn before prefix lookup decides whether its ViT
@@ -336,6 +338,7 @@ impl Inkling2PagedRuntime {
             pending_multimodal: None,
             dspark_ar_fallback_seqs: HashSet::new(),
             batched_cross_pass_queries: None,
+            last_cuda_active_disk_tick: None,
         })
     }
 
@@ -370,13 +373,13 @@ impl Inkling2PagedRuntime {
             pending_multimodal: None,
             dspark_ar_fallback_seqs: HashSet::new(),
             batched_cross_pass_queries: None,
+            last_cuda_active_disk_tick: None,
         }
     }
 
     /// Lazily concatenate all core layers' `[4, D]` FP32 `msg_queries` into one `[total_q, D]`
     /// FP32 tensor (with per-physical-layer starting stream offsets) for single-dispatch batched
-    /// cross-pass `BlockAttnRes` at Pass 1 and Pass 2 entry on Metal.
-    #[cfg(target_os = "macos")]
+    /// cross-pass `BlockAttnRes` at Pass 1 and Pass 2 entry on Metal and CUDA.
     pub(crate) fn ensure_batched_cross_pass_queries(
         &mut self,
         layers: &[Inkling2PhysicalLayer],
@@ -890,6 +893,11 @@ impl<'a> PagedWaveMode<'a> {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
+unsafe extern "C" {
+    fn mlx_inkling2_cuda_sm_count() -> i32;
+}
+
 #[inline]
 fn device_gpu_cores() -> u32 {
     #[cfg(target_os = "macos")]
@@ -899,7 +907,14 @@ fn device_gpu_cores() -> u32 {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        0
+        static CORES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        *CORES.get_or_init(|| {
+            if crate::accelerator::host_has_cuda() {
+                unsafe { mlx_inkling2_cuda_sm_count() }.max(0) as u32
+            } else {
+                0
+            }
+        })
     }
 }
 
@@ -932,6 +947,10 @@ pub(crate) fn device_int8_query_from() -> Option<u32> {
     }
     #[cfg(not(target_os = "macos"))]
     {
+        // On CUDA SM80+, both prefill and verify (`rows >= 4` solo and multi-lane varlen)
+        // execute on BF16 Tensor Cores (`ink2_paged_prefill_tc_cuda`) over INT8 KTM pages,
+        // which saturates DRAM bandwidth with higher precision than scalar `dp4a` INT8 queries
+        // (while keeping `dp4a` available for explicit `int8_queries = true` callers).
         None
     }
 }
@@ -1325,9 +1344,15 @@ thread_local! {
         const { std::cell::Cell::new(false) };
 }
 
-/// Queue periodic decode/verify visits onto Metal while the CPU builds later visits,
-/// hiding CPU graph-build latency behind GPU execution without excessive command-buffer splits.
+/// Queue periodic decode/verify visits onto Metal or CUDA's single default stream while the
+/// CPU builds later visits, hiding CPU graph-build latency behind GPU execution without
+/// excessive command-buffer splits or cross-stream `cu::AtomicEvent::wait`.
 /// Defaults to `Early2_16_32` (`visit_idx == 1, 15, 31`: 3 mid-forward flushes max).
+///
+/// CUDA single-stream safety: every Inkling2 paged decode/verify primitive runs on
+/// `default_stream(Device::gpu)` with all KV writes wired as direct dependencies of attention
+/// outputs (never calling Metal-only `async_eval_pending_pool_writes`), so single-stream
+/// `async_eval_arrays_with_context` executes strictly in FIFO order without blocking the CPU.
 #[inline]
 fn maybe_submit_paged_visit(visit_idx: usize, num_visits: usize, partial: &MxArray) -> Result<()> {
     if visit_idx + 1 >= num_visits {
@@ -1358,8 +1383,11 @@ fn maybe_submit_paged_visit(visit_idx: usize, num_visits: usize, partial: &MxArr
         }
         SubmitSchedule::Legacy => visit_idx < 4 || visit_idx % 8 == 3,
     };
-    if should_submit && crate::accelerator::supports_async_overlap() {
-        MxArray::flush_graph_barrier_with_context(&[partial], "inkling2_wave_early_flush")?;
+    if should_submit
+        && (crate::accelerator::supports_async_overlap()
+            || crate::accelerator::cuda_ops_available())
+    {
+        MxArray::async_eval_arrays_with_context(&[partial], "inkling2_wave_early_flush")?;
     }
     Ok(())
 }
@@ -1510,7 +1538,6 @@ struct PendingPrefillSubSlice {
 /// uncommitted KV rows in `[unit_start..committed)` cleanly.
 /// Cross-pass message state stored across visits of an [`Inkling2PrefillRun`] pass (1 or 2).
 enum PrefillCrossPass {
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     Batched {
         msgs: MxArray,
         offsets: Vec<Option<usize>>,
@@ -1521,7 +1548,6 @@ enum PrefillCrossPass {
 /// Cross-pass message input passed to `forward_physical_layer_paged` on passes 1 & 2.
 #[derive(Clone, Copy)]
 enum CrossPassInput<'a> {
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     Batched {
         msgs: &'a MxArray,
         stream_offset: usize,
@@ -2691,12 +2717,13 @@ impl Inkling2Inner {
                         if let Some(ref pp) = run.prelude_partial {
                             run.partial = pp.clone();
                         }
-                        #[cfg(target_os = "macos")]
                         let cross_pass_res: Result<PrefillCrossPass> = (|| {
-                            // Bound batched cross-pass `BlockAttnRes` (`[48, T, D]` FP32) to
-                            // `T <= 32` (`<= 13.5 MiB` vs `864 MiB` at `T = 2048`); larger
-                            // prefill chunks use per-layer 4-query `BlockAttnRes`.
-                            if super::kernels::metal_is_available()
+                            // Bound batched cross-pass `BlockAttnRes` (`[48, T, D]`) to
+                            // `T <= 32` (`<= 13.5 MiB` FP32 / `6.75 MiB` BF16 vs `864 MiB` at
+                            // `T = 2048`); larger prefill chunks use per-layer 4-query
+                            // `BlockAttnRes`.
+                            if (super::kernels::metal_is_available()
+                                || crate::accelerator::cuda_ops_available())
                                 && (run.rows as usize) <= MAX_BATCHED_CROSS_PASS_TOKENS
                             {
                                 let rt = self.paged.as_mut().ok_or_else(|| {
@@ -2710,6 +2737,13 @@ impl Inkling2Inner {
                                     )?
                                 {
                                     let bank_refs: Vec<&MxArray> = bank.iter().collect();
+                                    let loop_mix_dtype = if crate::kernels::inkling2::available()
+                                        && (run.rows as usize) > 16
+                                    {
+                                        DType::BFloat16
+                                    } else {
+                                        DType::Float32
+                                    };
                                     let msgs = inkling2_block_attn_res(
                                         &bank_refs,
                                         None,
@@ -2718,7 +2752,7 @@ impl Inkling2Inner {
                                         ATTN_RES_EPS,
                                         ATTN_RES_EPS,
                                         false,
-                                        DType::Float32,
+                                        loop_mix_dtype,
                                     )?;
                                     return Ok(PrefillCrossPass::Batched {
                                         msgs,
@@ -2728,9 +2762,6 @@ impl Inkling2Inner {
                             }
                             Ok(PrefillCrossPass::RawBank(bank))
                         })();
-                        #[cfg(not(target_os = "macos"))]
-                        let cross_pass_res: Result<PrefillCrossPass> =
-                            Ok(PrefillCrossPass::RawBank(bank));
                         match cross_pass_res {
                             Ok(cp) => run.current_cross_pass = Some(cp),
                             Err(err) => {
@@ -2837,11 +2868,15 @@ impl Inkling2Inner {
                 run.next_visit += 1;
                 visits_this_pass += 1;
 
-                // Check budget every 4 visits. On Metal (`supports_async_overlap()`), use a
-                // double-buffered 1-window overlap: submit each 4-visit window asynchronously,
-                // then wait on the *previous* window at the next 4-visit checkpoint so CPU graph
-                // building overlaps GPU execution while `pass_started.elapsed()` reflects real
-                // GPU time and at most one 4-visit window is ever in flight past `budget`.
+                // Check budget every 4 visits. On Metal (`supports_async_overlap()`) and CUDA
+                // (`cuda_ops_available()`), use a double-buffered 1-window overlap: submit each
+                // 4-visit window asynchronously, then wait on the *previous* window at the next
+                // 4-visit checkpoint so CPU graph building overlaps GPU execution while
+                // `pass_started.elapsed()` reflects real GPU time and at most one 4-visit window
+                // is ever in flight past `budget`. On CUDA single-stream, queue the current window
+                // via `async_eval_arrays_with_context` *before* waiting on `prev_barrier` so the
+                // GPU stream stays fed with zero idle bubbles (and never falls back to blocking
+                // `flush_graph_barrier_with_context` / `async_eval_pending_pool_writes`).
                 if let Some(budget) = budget_ms
                     && run.next_visit < num_visits
                     && visits_this_pass >= 4
@@ -2921,6 +2956,70 @@ impl Inkling2Inner {
                             break;
                         }
                         prev_barrier = Some(to_eval.iter().map(|&arr| arr.clone()).collect());
+                    } else if crate::accelerator::cuda_ops_available() {
+                        if prev_barrier.is_none()
+                            && pass_started.elapsed().as_secs_f64() * 1000.0 >= budget
+                        {
+                            if let Err(err) = MxArray::eval_arrays_with_context(
+                                &to_eval,
+                                "inkling2_prefill_pass_pause",
+                            ) {
+                                loop_outcome = Err(err);
+                                break;
+                            }
+                            if let Some(rt) = self.paged.as_mut()
+                                && let Err(err) = rt
+                                    .coordinator
+                                    .eval_pending_pool_writes_all()
+                                    .map_err(Error::from_reason)
+                            {
+                                loop_outcome = Err(err);
+                                break;
+                            }
+                            loop_outcome = Ok(true);
+                            break;
+                        }
+                        // Enqueue the current 4-visit window on the default CUDA stream BEFORE
+                        // waiting on `prev_barrier` so GPU execution continues seamlessly with
+                        // zero bubble (all KV writes are direct dependencies of `run.partial`).
+                        if let Err(err) = MxArray::async_eval_arrays_with_context(
+                            &to_eval,
+                            "inkling2_prefill_pass_barrier",
+                        ) {
+                            loop_outcome = Err(err);
+                            break;
+                        }
+                        if let Some(prev) = prev_barrier.take() {
+                            let prev_refs: Vec<&MxArray> = prev.iter().collect();
+                            if let Err(err) = MxArray::eval_arrays_with_context(
+                                &prev_refs,
+                                "inkling2_prefill_pass_prev_barrier",
+                            ) {
+                                loop_outcome = Err(err);
+                                break;
+                            }
+                        }
+                        if pass_started.elapsed().as_secs_f64() * 1000.0 >= budget {
+                            if let Err(err) = MxArray::eval_arrays_with_context(
+                                &to_eval,
+                                "inkling2_prefill_pass_pause",
+                            ) {
+                                loop_outcome = Err(err);
+                                break;
+                            }
+                            if let Some(rt) = self.paged.as_mut()
+                                && let Err(err) = rt
+                                    .coordinator
+                                    .eval_pending_pool_writes_all()
+                                    .map_err(Error::from_reason)
+                            {
+                                loop_outcome = Err(err);
+                                break;
+                            }
+                            loop_outcome = Ok(true);
+                            break;
+                        }
+                        prev_barrier = Some(to_eval.iter().map(|&arr| arr.clone()).collect());
                     } else {
                         if let Err(err) = MxArray::eval_arrays_with_context(
                             &to_eval,
@@ -2952,7 +3051,10 @@ impl Inkling2Inner {
             }
             match loop_outcome {
                 Err(err) => {
-                    if crate::accelerator::supports_async_overlap() && budget_ms.is_some() {
+                    if (crate::accelerator::supports_async_overlap()
+                        || crate::accelerator::cuda_ops_available())
+                        && budget_ms.is_some()
+                    {
                         // Drain any in-flight async window before aborting and freeing KV slots.
                         crate::array::synchronize();
                     }
@@ -3527,11 +3629,12 @@ impl Inkling2Inner {
             return Ok(());
         }
         let junction = (prompt_u32.saturating_sub(1) / bs) * bs;
+        let is_prompt_junction = junction > 0 && end_u32 == junction;
         let is_extra_head = rt
             .seq_extra_capture_boundaries
             .get(&seq_id)
             .is_some_and(|set| set.contains(&end_u32));
-        let class = if is_extra_head || (junction > 0 && end_u32 == junction) {
+        let class = if is_extra_head || is_prompt_junction {
             StateClass::Ordinary
         } else if planned_rolling_checkpoints(prompt_u32, 0, bs).contains(&end_u32) {
             StateClass::Checkpoint
@@ -3539,6 +3642,29 @@ impl Inkling2Inner {
             return Ok(());
         };
         let extra_keys = rt.seq_extra_keys(seq_id, source.len());
+        // Promote long prompt junctions (`>= 2048` tokens, matching
+        // `INKLING2_WRITE_BEHIND_MIN_TOKENS` and `qwen3_5/dflash2_turn.rs::resolve_turn_heads`)
+        // to `is_head = true` whenever no explicit structural breakpoint exists strictly below
+        // `junction`. This applies to both root prompts AND multi-turn continuation prompt
+        // junctions: once a turn finishes and captures its turn-end state deeper (including
+        // `<thinking>` tokens), the turn-end state becomes a child of this junction; marking
+        // the junction `is_head = true` prevents `WriteBehind` from skipping it as `Unneeded`
+        // and prevents `trim_ram_to_cap` Priority 2b from evicting it as "superseded", so
+        // follow-up turns after restart (which strip `<thinking>` and match up to the prompt
+        // junction) hit Turn N cleanly while short `< 2048`-token prompts and explicitly
+        // breakpointed prompts remain unaffected.
+        let is_fallback_prompt_head = if is_prompt_junction
+            && !is_extra_head
+            && (junction as usize) >= super::state_disk::INKLING2_WRITE_BEHIND_MIN_TOKENS
+        {
+            let has_extra_below_junction = rt
+                .seq_extra_capture_boundaries
+                .get(&seq_id)
+                .is_some_and(|set| set.iter().any(|&b| b < junction));
+            !has_extra_below_junction
+        } else {
+            false
+        };
         let draft_win = rt
             .block_boundary_draft_window
             .get(&seq_id)
@@ -3561,7 +3687,7 @@ impl Inkling2Inner {
                 CaptureOptions {
                     keep_prev_checkpoint: is_ordinary,
                     enqueue_write_behind: is_ordinary,
-                    is_head: is_extra_head,
+                    is_head: is_extra_head || is_fallback_prompt_head,
                     allow_staging_wait: false,
                     now,
                 },
@@ -3851,14 +3977,14 @@ impl Inkling2Inner {
         }
 
         // Fast CUDA single-pass LM head + unpadded vocab slice + softcap (or zero-DRAM argmax)
-        // for M <= 16 (SymQ8 / AffineQ8 / dense BF16); returns `Ok(None)` cleanly on M > 16 or
+        // for M <= 32 (SymQ8 / AffineQ8 / dense BF16); returns `Ok(None)` cleanly on M > 32 or
         // off-contract shapes/quant formats so we fall through to `forward_logits_keep_f32`.
         if crate::kernels::inkling2::sm80_available()
             && lm_in.dtype()? == DType::BFloat16
             && lm_in.ndim()? == 2
         {
             let m = lm_in.shape_at(0)?;
-            if (1..=16).contains(&m) {
+            if (1..=32).contains(&m) {
                 let out_mode = match logits_output {
                     LogitsOutput::FullSoftcap => crate::kernels::inkling2::LmHeadOutMode::LogitsF32,
                     LogitsOutput::GreedyArgmax => {
@@ -4823,15 +4949,35 @@ impl Inkling2Inner {
         // varlen `inkling2_paged_attention_ex_tree` launch (0 slices, 0 concats, 0 SWA workspaces),
         // while `MLX_INKLING2_SWA_MPP_VERIFY=1` (`ForceLowCtx`) still honors explicit per-lane override.
         //
-        // Eligibility on Global layers is decided PER LANE (`any` here triggers per-lane dispatch)
-        // so pairing a long-context lane with a short-context peer never alters either lane's
-        // attention kernel or INT8-query arithmetic!
+        // On CUDA SM80+, `Inkling2PagedAttentionCuda` runs a batched multi-lane Tensor Core
+        // FlashAttention-2 kernel (`ink2_paged_prefill_tc_cuda<..., IS_VARLEN=true>`) that shares
+        // K/V DRAM reads across all query rows x GQA-3 heads for every lane in ONE launch (zero
+        // per-lane slices, zero concats, zero per-lane workspaces, 48 fewer Global launches for
+        // L=4). Route non-tree `N >= 2` waves whose lanes all have `query_len >= 4` onto that
+        // batched varlen TC path (still honoring explicit `MLX_INKLING2_SWA_MPP_VERIFY=1`).
+        //
+        // On Metal (and mixed-span waves), eligibility on Global layers is decided PER LANE
+        // (`any` here triggers per-lane dispatch) so pairing a long-context lane with a
+        // short-context peer never alters either lane's attention kernel or INT8-query arithmetic!
         let mpp_supported = inkling2_paged_prefill_mpp_supported();
-        let use_mpp_verify = ragged_rows
-            .iter()
-            .any(|r| lane_uses_mpp_verify(r, mpp_supported));
-        let use_swa_mpp_verify =
-            wave_uses_swa_mpp_verify(ragged_rows, mpp_supported, swa_mpp_verify_mode());
+        let swa_mode = swa_mpp_verify_mode();
+        let cuda_batched_varlen_tc = crate::kernels::inkling2::sm80_available()
+            && self.config.head_dim == 128
+            && self.config.num_attention_heads == self.config.num_key_value_heads * 3
+            && self
+                .paged
+                .as_ref()
+                .is_some_and(|rt| rt.coordinator.block_size() == 32)
+            && ragged_rows.len() >= 2
+            && tree.is_none()
+            && ragged_rows.iter().all(|r| r.query_len >= 4);
+        let use_mpp_verify = !cuda_batched_varlen_tc
+            && ragged_rows
+                .iter()
+                .any(|r| lane_uses_mpp_verify(r, mpp_supported));
+        let use_swa_mpp_verify = (!cuda_batched_varlen_tc
+            || swa_mode == SwaMppVerifyMode::ForceLowCtx)
+            && wave_uses_swa_mpp_verify(ragged_rows, mpp_supported, swa_mode);
         let pages_per_split = device_pages_per_split();
         let int8_q_from = if self.activations == crate::transformer::Activations::Bf16 {
             None
@@ -5302,15 +5448,14 @@ impl Inkling2Inner {
 
         // Prepare lazily stacked `[48, D]` FP32 cross-pass queries ONCE before borrowing `rt`
         // inside the visit loop (any error leaves `rt.conv_states` untouched).
-        // Bound batched cross-pass `BlockAttnRes` (`[48, T, D]` FP32) strictly to decode/verify
-        // waves (`T <= 32`, `<= 13.5 MiB` vs `864 MiB` at `T = 2048`); prefill waves (`T > 32`)
-        // use per-layer 4-query `BlockAttnRes` (`4 * T >= 132..8192` TGs).
-        #[cfg(target_os = "macos")]
+        // Bound batched cross-pass `BlockAttnRes` (`[48, T, D]`) strictly to decode/verify
+        // waves (`T <= 32`, `<= 13.5 MiB` FP32 / `6.75 MiB` BF16 vs `864 MiB` at `T = 2048`);
+        // prefill waves (`T > 32`) use per-layer 4-query `BlockAttnRes` (`4 * T >= 132..8192` TGs).
         let batched_cross_pass_queries: Option<(MxArray, Vec<Option<usize>>)> = if let Some(lc) =
             loop_config
             && lc.num_passes > 1
             && t <= MAX_BATCHED_CROSS_PASS_TOKENS
-            && super::kernels::metal_is_available()
+            && (super::kernels::metal_is_available() || crate::accelerator::cuda_ops_available())
         {
             let rt = self.paged.as_mut().ok_or_else(|| {
                 Error::from_reason("Inkling2Model: paged runtime not initialized")
@@ -5320,8 +5465,6 @@ impl Inkling2Inner {
         } else {
             None
         };
-        #[cfg(not(target_os = "macos"))]
-        let batched_cross_pass_queries: Option<(MxArray, Vec<Option<usize>>)> = None;
 
         let mid_cap_off = mid_capture_offset
             .filter(|&off| off > 0 && off < t && seq_ids.len() == 1 && conv_tapes.is_none());
@@ -5568,14 +5711,13 @@ impl Inkling2Inner {
                     let prelude_block_count = prelude_blocks.len();
 
                     enum PassCrossPass {
-                        #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
                         Batched(MxArray),
                         RawBank(Vec<MxArray>),
                     }
 
                     for pass in 0..lc.num_passes {
-                        // Build cross-pass messages ONCE per pass (on Metal: ONE batched Q=48
-                        // BlockAttnRes dispatch instead of 12 per-layer dispatches + 36 Slice/Squeeze!).
+                        // Build cross-pass messages ONCE per pass (on Metal & CUDA: ONE batched
+                        // Q=48 BlockAttnRes dispatch instead of 12 per-layer dispatches!).
                         let pass_cp: Option<PassCrossPass> = if pass > 0 {
                             let mut b = Vec::with_capacity(
                                 blocks.len().saturating_sub(prelude_block_count + 1) + 1,
@@ -5586,6 +5728,12 @@ impl Inkling2Inner {
                             partial = prelude_partial.clone();
                             if let Some((ref all_q, _)) = batched_cross_pass_queries {
                                 let b_refs: Vec<&MxArray> = b.iter().collect();
+                                let loop_mix_dtype =
+                                    if crate::kernels::inkling2::available() && t > 16 {
+                                        DType::BFloat16
+                                    } else {
+                                        DType::Float32
+                                    };
                                 let msgs = inkling2_block_attn_res(
                                     &b_refs,
                                     None,
@@ -5594,7 +5742,7 @@ impl Inkling2Inner {
                                     ATTN_RES_EPS,
                                     ATTN_RES_EPS,
                                     false,
-                                    DType::Float32,
+                                    loop_mix_dtype,
                                 )?;
                                 Some(PassCrossPass::Batched(msgs))
                             } else {
@@ -12892,6 +13040,207 @@ mod dflash2_plan_tests {
             vec![(128, true, false), (160, false, true)],
             "aligned == junction must publish Ordinary with is_head = true and keep_prev_checkpoint = true"
         );
+    }
+
+    #[test]
+    fn fallback_prompt_junction_marks_is_head_only_for_long_root_prompts_without_prior_head() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
+            return;
+        }
+        let mut inner = super::super::scheduler::tests::build_synthetic_dflash2_inner(8192, None);
+        let conv = Inkling2ShortConvState::new(
+            inner.config.num_layer_visits(),
+            inner.config.sconv_kernel_size,
+            inner.config.num_key_value_heads * inner.config.head_dim,
+            inner.config.hidden_size,
+            DType::BFloat16,
+        )
+        .expect("conv");
+
+        let short_prompt: Vec<u32> = (0u32..192u32).map(|i| 10 + (i % 70)).collect();
+        let long_prompt: Vec<u32> = (0u32..2080u32).map(|i| 10 + (i % 70)).collect();
+        let mut cont_prompt = long_prompt.clone();
+        cont_prompt.extend((0u32..64u32).map(|i| 30 + (i % 50)));
+
+        let record_chunked =
+            |coord: &mut Inkling2KVCacheCoordinator, seq_id: u32, tokens: &[u32]| {
+                for chunk in tokens.chunks(32) {
+                    coord.record_tokens_all(seq_id, chunk)?;
+                    let _ = coord.prune_sliding_all(seq_id)?;
+                }
+                Ok::<(), String>(())
+            };
+
+        // 1. Short prompt (< 2048 tokens) without explicit breakpoints stays non-head.
+        {
+            let rt = inner.paged.as_mut().expect("paged");
+            rt.coordinator.reset_scheduled_request(1).expect("reset 1");
+            record_chunked(&mut rt.coordinator, 1, &short_prompt[..160]).expect("record 1");
+        }
+        inner
+            .maybe_capture_rolling_checkpoint_with_conv(1, &short_prompt, 160, &conv, 0xF101)
+            .expect("capture short junction");
+        {
+            let rt = inner.paged.as_mut().expect("paged");
+            let _ = rt.coordinator.release_request_all(1);
+        }
+
+        // 2. Long single-turn prompt (>= 2048 tokens) without explicit breakpoints promotes
+        //    its prompt junction (2048) to `is_head = true`.
+        {
+            let rt = inner.paged.as_mut().expect("paged");
+            rt.coordinator.reset_scheduled_request(2).expect("reset 2");
+            record_chunked(&mut rt.coordinator, 2, &long_prompt[..2048]).expect("record 2");
+        }
+        inner
+            .maybe_capture_rolling_checkpoint_with_conv(2, &long_prompt, 2048, &conv, 0xF102)
+            .expect("capture long root junction");
+        {
+            let rt = inner.paged.as_mut().expect("paged");
+            let _ = rt.coordinator.release_request_all(2);
+        }
+
+        // 3. Multi-turn continuation extending the same lineage ALSO promotes its deeper
+        //    prompt junction (2112) to `is_head = true` so subsequent turn-end capture
+        //    (containing `<thinking>` tokens) does not supersede and drop `2112` as
+        //    `Unneeded` in WriteBehind or Priority 2b RAM trimming.
+        {
+            let rt = inner.paged.as_mut().expect("paged");
+            rt.coordinator.reset_scheduled_request(3).expect("reset 3");
+            record_chunked(&mut rt.coordinator, 3, &cont_prompt[..2112]).expect("record 3");
+        }
+        inner
+            .maybe_capture_rolling_checkpoint_with_conv(3, &cont_prompt, 2112, &conv, 0xF102)
+            .expect("capture continuation junction");
+
+        {
+            let rt = inner.paged.as_ref().expect("paged");
+            let mut entries: Vec<(usize, bool, bool)> = rt
+                .state_store
+                .store
+                .entries()
+                .map(|e| {
+                    (
+                        e.depth(),
+                        e.checkpoint(),
+                        rt.state_store.is_prompt_head(e.id()),
+                    )
+                })
+                .collect();
+            entries.sort_unstable();
+            assert_eq!(
+                entries,
+                vec![
+                    (160, false, false),
+                    (2048, false, true),
+                    (2112, false, true),
+                ],
+                "both root (2048) and continuation (2112) long prompt junctions without breakpoints must receive fallback is_head=true"
+            );
+        }
+
+        // 3b. Capturing a deeper turn-end state (2240, extending `cont_prompt` with
+        //     `<thinking>` tokens) supersedes `2112`, yet `2112` remains protected as a
+        //     prompt head and survives `ram_cap = 3` trimming (evicting non-head `160`
+        //     instead of dropping `2112` as superseded).
+        {
+            let mut cont_turn_end = cont_prompt.clone();
+            cont_turn_end.extend((0u32..96u32).map(|i| 45 + (i % 40)));
+            assert_eq!(cont_turn_end.len(), 2240);
+            let rt = inner.paged.as_mut().expect("paged");
+            rt.state_store.ram_cap = 3;
+            rt.coordinator
+                .reset_scheduled_request(3)
+                .expect("reset 3 turn-end");
+            record_chunked(&mut rt.coordinator, 3, &cont_turn_end).expect("record 3 turn-end");
+            let turn_end_id = rt
+                .state_store
+                .capture_boundary_with_window_and_options_and_extra_keys(
+                    &mut rt.coordinator,
+                    &conv,
+                    3,
+                    &cont_turn_end,
+                    2240,
+                    &[],
+                    0xF102,
+                    StateClass::Ordinary,
+                    None,
+                    None,
+                    CaptureOptions {
+                        keep_prev_checkpoint: true,
+                        enqueue_write_behind: true,
+                        is_head: false,
+                        allow_staging_wait: false,
+                        now: 1.0,
+                    },
+                )
+                .expect("capture turn-end")
+                .expect("turn-end entry id");
+            assert!(
+                !rt.state_store.is_prompt_head(turn_end_id),
+                "turn-end state itself must stay non-head"
+            );
+            let mut entries: Vec<(usize, bool, bool)> = rt
+                .state_store
+                .store
+                .entries()
+                .map(|e| {
+                    (
+                        e.depth(),
+                        rt.state_store.store.superseded(e.id()),
+                        rt.state_store.is_prompt_head(e.id()),
+                    )
+                })
+                .collect();
+            entries.sort_unstable();
+            assert_eq!(
+                entries,
+                vec![(2048, true, true), (2112, true, true), (2240, false, false),],
+                "continuation prompt junction (2112) must remain a protected prompt head even when superseded by turn-end (2240)"
+            );
+        }
+
+        // 4. Long prompt WITH an explicit breakpoint strictly below junction (1024 < 2048)
+        //    keeps the explicit breakpoint as head and leaves junction (2048) non-head.
+        let mut inner_bp =
+            super::super::scheduler::tests::build_synthetic_dflash2_inner(2304, None);
+        inner_bp.set_seq_prefix_breakpoints_inner(4, 2080, &[1024]);
+        {
+            let rt = inner_bp.paged.as_mut().expect("paged");
+            rt.coordinator.reset_scheduled_request(4).expect("reset 4");
+            record_chunked(&mut rt.coordinator, 4, &long_prompt[..1024]).expect("record 4a");
+        }
+        inner_bp
+            .maybe_capture_rolling_checkpoint_with_conv(4, &long_prompt, 1024, &conv, 0xF103)
+            .expect("capture explicit breakpoint");
+        {
+            let rt = inner_bp.paged.as_mut().expect("paged");
+            record_chunked(&mut rt.coordinator, 4, &long_prompt[1024..2048]).expect("record 4b");
+        }
+        inner_bp
+            .maybe_capture_rolling_checkpoint_with_conv(4, &long_prompt, 2048, &conv, 0xF103)
+            .expect("capture junction below explicit breakpoint");
+        {
+            let rt = inner_bp.paged.as_ref().expect("paged");
+            let mut entries: Vec<(usize, bool, bool)> = rt
+                .state_store
+                .store
+                .entries()
+                .map(|e| {
+                    (
+                        e.depth(),
+                        e.checkpoint(),
+                        rt.state_store.is_prompt_head(e.id()),
+                    )
+                })
+                .collect();
+            entries.sort_unstable();
+            assert_eq!(
+                entries,
+                vec![(1024, false, true), (2048, false, false)],
+                "explicit breakpoint below junction must suppress fallback is_head on junction"
+            );
+        }
     }
 
     /// C2: Exclusive AR (`PagedBackend::paged_prefill`) splits single-chunk prefills at installed

@@ -5,8 +5,10 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
+#include <unordered_map>
 #include <vector>
 
 namespace mlx::core::qwen4_ops {
@@ -17,6 +19,84 @@ using namespace mlx_node::qwen4_cuda;
 constexpr char qwen4_ple_source[] =
 #include "cuda/qwen4_ple.cu.inc"
     ;
+
+// Persistent per-(device, stream) workspace for Qwen4PleGateConvCuda.
+// Eliminates 2 cudaMallocAsync calls per decode/prefill PLE step, keeps small
+// decode/verify buffers (<= 16 MiB) resident across inter-step idle for CUDA
+// Graph address stability, and releases large prefill buffers on stream idle.
+constexpr size_t kPleIdleResidentBytes = 16ULL << 20;
+
+struct Qwen4PleWorkspace {
+  std::mutex mu;
+  uint64_t use_gen = 0;
+  int cap_t = 0;
+  std::optional<array> gated_val;
+  std::optional<array> conv_in;
+
+  size_t allocated_bytes_locked() const {
+    return (gated_val ? gated_val->nbytes() : 0) +
+        (conv_in ? conv_in->nbytes() : 0);
+  }
+
+  static int bucket_t(int T) {
+    if (T <= 16) return 16;
+    if (T <= 64) return 64;
+    if (T <= 512) return 512;
+    if (T <= 2048) return 2048;
+    if (T <= 8192) return 8192;
+    return ((T + 1023) / 1024) * 1024;
+  }
+
+  void reset_locked() {
+    gated_val.reset();
+    conv_in.reset();
+    cap_t = 0;
+  }
+
+  void ensure_locked(int T, bool need_conv_in, cu::CommandEncoder& encoder) {
+    const bool grow = (T > cap_t || !gated_val);
+    const bool alloc_ci = need_conv_in && (grow || !conv_in);
+    if (!grow && !alloc_ci) {
+      return;
+    }
+    const int bt = grow ? bucket_t(T) : cap_t;
+
+    std::optional<array> new_gated_val;
+    std::optional<array> new_conv_in;
+    if (grow) {
+      new_gated_val.emplace(alloc_persistent({bt, kW}, bfloat16, encoder));
+    }
+    if (alloc_ci) {
+      new_conv_in.emplace(alloc_persistent({bt, kW}, bfloat16, encoder));
+    }
+
+    auto retire = [&](std::optional<array>& opt) {
+      if (opt) {
+        encoder.add_temporary(std::move(*opt));
+        opt.reset();
+      }
+    };
+    if (grow) {
+      retire(gated_val);
+      retire(conv_in);
+      gated_val = std::move(new_gated_val);
+      cap_t = bt;
+    }
+    if (alloc_ci) {
+      retire(conv_in);
+      conv_in = std::move(new_conv_in);
+    }
+  }
+};
+
+Qwen4PleWorkspace& get_ple_workspace(int dev, int stream_idx) {
+  static std::mutex mu;
+  static auto* map = new std::unordered_map<uint64_t, Qwen4PleWorkspace>();
+  uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(dev)) << 32) |
+      static_cast<uint32_t>(stream_idx);
+  std::lock_guard<std::mutex> lk(mu);
+  return map->try_emplace(key).first->second;
+}
 
 // ============================================================================
 // 5. PLE Layer-1 Fused Gate + Dilated Causal Conv1d
@@ -62,7 +142,33 @@ class Qwen4PleGateConvCuda final : public Primitive {
       throw std::invalid_argument("Qwen4PleGateConvCuda: unsupported T");
     }
 
-    array gated_val = alloc_temp({T, kW}, bfloat16, encoder);
+    auto& ws = get_ple_workspace(
+        encoder.device().cuda_device(), stream().index);
+    uint64_t my_gen = 0;
+    size_t ws_bytes = 0;
+    std::optional<array> gated_val_ref;
+    std::optional<array> conv_in_ws_ref;
+    {
+      std::lock_guard<std::mutex> lk(ws.mu);
+      ws.ensure_locked(T, !emit_conv_in_, encoder);
+      my_gen = ++ws.use_gen;
+      ws_bytes = ws.allocated_bytes_locked();
+      gated_val_ref = ws.gated_val;
+      if (!emit_conv_in_) {
+        conv_in_ws_ref = ws.conv_in;
+      }
+    }
+    if (ws_bytes > kPleIdleResidentBytes) {
+      encoder.add_completed_handler([&ws, my_gen]() {
+        std::lock_guard<std::mutex> lk(ws.mu);
+        if (ws.use_gen == my_gen &&
+            ws.allocated_bytes_locked() > kPleIdleResidentBytes) {
+          ws.reset_locked();
+        }
+      });
+    }
+
+    const array& gated_val = *gated_val_ref;
     auto& out_x = outputs[0];
     out_x.set_data(cu::malloc_async(out_x.nbytes(), encoder));
     size_t next_out = 1;
@@ -78,7 +184,7 @@ class Qwen4PleGateConvCuda final : public Primitive {
             out_ci.set_data(cu::malloc_async(out_ci.nbytes(), encoder));
             return out_ci;
           }()
-        : alloc_temp({T, kW}, bfloat16, encoder);
+        : *conv_in_ws_ref;
 
     // Kernel 1: 3x per-stream RMSNorm + signed-sqrt sigmoid gate + value broadcast
     {
@@ -113,6 +219,17 @@ class Qwen4PleGateConvCuda final : public Primitive {
 
     // Kernel 2: Dilated causal depthwise conv1d (k=4, d=3) + SiLU + add + history
     {
+      size_t next_in = 7;
+      std::optional<array> hist;
+      std::optional<array> taps;
+      if (has_history_) {
+        hist.emplace(
+            cu::ensure_row_contiguous_aligned<2>(inputs[next_in++], stream(), encoder));
+      }
+      if (has_taps_) {
+        taps.emplace(
+            cu::ensure_row_contiguous_aligned<16>(inputs[next_in++], stream(), encoder));
+      }
       encoder.set_input_array(conv_in);
       encoder.set_input_array(gated_val);
       if (fuse_residual_) {
@@ -122,26 +239,26 @@ class Qwen4PleGateConvCuda final : public Primitive {
       args.append(conv_in);
       args.append(gated_val);
       args.append(x);
-      size_t next_in = 7;
-      if (has_history_) {
-        array hist =
-            cu::ensure_row_contiguous_aligned<2>(inputs[next_in++], stream(), encoder);
-        encoder.set_input_array(hist);
-        args.append(hist);
+      if (hist) {
+        encoder.set_input_array(*hist);
+        args.append(*hist);
       } else {
         args.append<CUdeviceptr>(0);
       }
       encoder.set_input_array(conv_w);
       args.append(conv_w);
-      if (has_taps_) {
-        array taps =
-            cu::ensure_row_contiguous_aligned<16>(inputs[next_in++], stream(), encoder);
-        encoder.set_input_array(taps);
-        args.append(taps);
+      if (taps) {
+        encoder.set_input_array(*taps);
+        args.append(*taps);
       } else {
         args.append<CUdeviceptr>(0);
       }
       encoder.set_output_array(out_x);
+      // Mark workspace buffers as outputs of Kernel 2 for CUDA Graph ordering.
+      encoder.set_output_array(gated_val);
+      if (conv_in_ws_ref) {
+        encoder.set_output_array(*conv_in_ws_ref);
+      }
       args.append(out_x);
       if (hist_out_idx.has_value()) {
         auto& out_hist = outputs[*hist_out_idx];

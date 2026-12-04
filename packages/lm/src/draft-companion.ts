@@ -686,8 +686,38 @@ function findQwen4DFlash2Draft(modelPath: string, modelsDir?: string): string | 
     !isGguf || resolvedDirHasConfig || QWEN38_FLASH_NEXT_PATTERN.test(basename(resolvedDir)) || isModelDirRepo;
 
   const rawRoots: string[] = [];
-  if (modelsDir !== undefined) rawRoots.push(modelsDir);
-  if (isGguf) {
+  if (modelsDir !== undefined) {
+    rawRoots.push(modelsDir);
+    // Keep an explicit modelsDir authoritative for lexical paths (matching
+    // `findDFlash2Draft`), while still searching resolved symlink targets
+    // whose canonical directories live outside the lexical tree.
+    if (isGguf) {
+      if (dedupeKey(resolvedDir) !== dedupeKey(modelDir)) {
+        rawRoots.push(resolvedDir);
+      }
+      if (isResolvedDirRepo && dedupeKey(dirname(resolvedDir)) !== dedupeKey(dirname(modelDir))) {
+        rawRoots.push(dirname(resolvedDir));
+      }
+      if (resolvedRepoDir !== undefined) {
+        if (lexicalRepoDir === undefined || dedupeKey(resolvedRepoDir) !== dedupeKey(lexicalRepoDir)) {
+          rawRoots.push(resolvedRepoDir);
+        }
+        if (
+          lexicalRepoDir === undefined ||
+          dedupeKey(dirname(resolvedRepoDir)) !== dedupeKey(dirname(lexicalRepoDir))
+        ) {
+          rawRoots.push(dirname(resolvedRepoDir));
+        }
+      }
+    } else {
+      if (dedupeKey(resolvedDir) !== dedupeKey(modelDir)) {
+        rawRoots.push(resolvedDir);
+      }
+      if (dedupeKey(dirname(resolvedDir)) !== dedupeKey(dirname(modelDir))) {
+        rawRoots.push(dirname(resolvedDir));
+      }
+    }
+  } else if (isGguf) {
     rawRoots.push(modelDir);
     if (isModelDirRepo) rawRoots.push(dirname(modelDir));
     if (lexicalRepoDir !== undefined) {

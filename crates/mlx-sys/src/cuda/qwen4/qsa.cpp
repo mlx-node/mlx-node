@@ -3,10 +3,13 @@
 #ifdef MLX_NODE_CUDA_ENABLED
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
+#include <unordered_map>
 #include <vector>
 
 namespace mlx::core::qwen4_ops {
@@ -18,6 +21,191 @@ constexpr char qwen4_qsa_source[] =
 #include "cuda/ptx_helpers.cu.inc"
 #include "cuda/qwen4_qsa_cuda.cu.inc"
     ;
+
+constexpr char qwen4_qk_norm_rope_kv_source[] =
+#include "cuda/qk_norm_rope_kv.cu.inc"
+    ;
+
+// Persistent per-(device, stream) workspace for Qwen4QsaSparseSdpaCuda.
+// Eliminates 6 cudaMallocAsync calls x 12 layers during sparse decode/verify
+// and prefill scratch churn, releasing all buffers when the stream goes idle.
+struct Qwen4QsaWorkspace {
+  std::mutex mu;
+  uint64_t use_gen = 0;
+
+  int cap_q = 0;
+  std::optional<array> block_ids;     // [cap_q, 512] int32
+  std::optional<array> num_selected;  // [cap_q] int32
+
+  size_t cap_scores_dec = 0;
+  std::optional<array> scores_dec;    // [cap_scores_dec] float32
+
+  size_t cap_part = 0;
+  std::optional<array> partial_o;     // [cap_part * 256] bfloat16
+  std::optional<array> partial_m;     // [cap_part] float32
+  std::optional<array> partial_l;     // [cap_part] float32
+
+  size_t cap_scores_pre = 0;
+  std::optional<array> scores_pre;    // [cap_scores_pre] float32
+
+  int cap_qt5 = 0;
+  std::optional<array> tile_blks;     // [cap_qt5, 152, 8] int32
+  std::optional<array> tile_cmask;    // [cap_qt5, 152, 5] uint32
+  std::optional<array> tile_counts;   // [cap_qt5] int32
+
+  static int bucket_q(int q) {
+    if (q <= 16) return 16;
+    if (q <= 64) return 64;
+    if (q <= 512) return 512;
+    if (q <= 2048) return 2048;
+    if (q <= 8192) return 8192;
+    return ((q + 1023) / 1024) * 1024;
+  }
+
+  static size_t bucket_elems(size_t need, size_t b0, size_t step) {
+    if (need <= b0) return b0;
+    return ((need + step - 1) / step) * step;
+  }
+
+  void reset_locked() {
+    block_ids.reset();
+    num_selected.reset();
+    scores_dec.reset();
+    partial_o.reset();
+    partial_m.reset();
+    partial_l.reset();
+    scores_pre.reset();
+    tile_blks.reset();
+    tile_cmask.reset();
+    tile_counts.reset();
+    cap_q = 0;
+    cap_scores_dec = 0;
+    cap_part = 0;
+    cap_scores_pre = 0;
+    cap_qt5 = 0;
+  }
+
+  void ensure_locked(
+      int Q_len,
+      size_t need_scores_dec,
+      size_t need_part,
+      size_t need_scores_pre,
+      int need_qt5,
+      cu::CommandEncoder& encoder) {
+    const bool alloc_q = (Q_len > cap_q || !block_ids || !num_selected);
+    const bool alloc_sdec =
+        (need_scores_dec > 0 && (need_scores_dec > cap_scores_dec || !scores_dec));
+    const bool alloc_part =
+        (need_part > 0 &&
+         (need_part > cap_part || !partial_o || !partial_m || !partial_l));
+    const bool alloc_spre =
+        (need_scores_pre > 0 && (need_scores_pre > cap_scores_pre || !scores_pre));
+    const bool alloc_qt5 =
+        (need_qt5 > 0 &&
+         (need_qt5 > cap_qt5 || !tile_blks || !tile_cmask || !tile_counts));
+    if (!alloc_q && !alloc_sdec && !alloc_part && !alloc_spre && !alloc_qt5) {
+      return;
+    }
+
+    int new_cap_q = cap_q;
+    size_t new_cap_sdec = cap_scores_dec;
+    size_t new_cap_part = cap_part;
+    size_t new_cap_spre = cap_scores_pre;
+    int new_cap_qt5 = cap_qt5;
+
+    std::optional<array> new_block_ids, new_num_selected, new_scores_dec;
+    std::optional<array> new_partial_o, new_partial_m, new_partial_l;
+    std::optional<array> new_scores_pre;
+    std::optional<array> new_tile_blks, new_tile_cmask, new_tile_counts;
+
+    if (alloc_q) {
+      new_cap_q = bucket_q(Q_len);
+      new_block_ids.emplace(alloc_persistent({new_cap_q, 512}, int32, encoder));
+      new_num_selected.emplace(alloc_persistent({new_cap_q}, int32, encoder));
+    }
+    if (alloc_sdec) {
+      new_cap_sdec = bucket_elems(need_scores_dec, 65536, 65536);
+      new_scores_dec.emplace(
+          alloc_persistent({static_cast<int>(new_cap_sdec)}, float32, encoder));
+    }
+    if (alloc_part) {
+      new_cap_part = bucket_elems(need_part, 2048, 2048);
+      new_partial_o.emplace(alloc_persistent(
+          {static_cast<int>(new_cap_part * 256)}, bfloat16, encoder));
+      new_partial_m.emplace(
+          alloc_persistent({static_cast<int>(new_cap_part)}, float32, encoder));
+      new_partial_l.emplace(
+          alloc_persistent({static_cast<int>(new_cap_part)}, float32, encoder));
+    }
+    if (alloc_spre) {
+      new_cap_spre = bucket_elems(need_scores_pre, 2 * 1024 * 1024, 1024 * 1024);
+      new_scores_pre.emplace(
+          alloc_persistent({static_cast<int>(new_cap_spre)}, float32, encoder));
+    }
+    if (alloc_qt5) {
+      new_cap_qt5 = need_qt5 <= 128 ? 128
+          : (need_qt5 <= 512 ? 512
+          : (need_qt5 <= 1024 ? 1024
+          : (need_qt5 <= 2048 ? 2048 : ((need_qt5 + 255) / 256) * 256)));
+      new_tile_blks.emplace(
+          alloc_persistent({new_cap_qt5, 152, 8}, int32, encoder));
+      new_tile_cmask.emplace(
+          alloc_persistent({new_cap_qt5, 152, 5}, uint32, encoder));
+      new_tile_counts.emplace(alloc_persistent({new_cap_qt5}, int32, encoder));
+    }
+
+    auto retire = [&](std::optional<array>& opt) {
+      if (opt) {
+        encoder.add_temporary(std::move(*opt));
+        opt.reset();
+      }
+    };
+    if (alloc_q) {
+      retire(block_ids);
+      retire(num_selected);
+      block_ids = std::move(new_block_ids);
+      num_selected = std::move(new_num_selected);
+      cap_q = new_cap_q;
+    }
+    if (alloc_sdec) {
+      retire(scores_dec);
+      scores_dec = std::move(new_scores_dec);
+      cap_scores_dec = new_cap_sdec;
+    }
+    if (alloc_part) {
+      retire(partial_o);
+      retire(partial_m);
+      retire(partial_l);
+      partial_o = std::move(new_partial_o);
+      partial_m = std::move(new_partial_m);
+      partial_l = std::move(new_partial_l);
+      cap_part = new_cap_part;
+    }
+    if (alloc_spre) {
+      retire(scores_pre);
+      scores_pre = std::move(new_scores_pre);
+      cap_scores_pre = new_cap_spre;
+    }
+    if (alloc_qt5) {
+      retire(tile_blks);
+      retire(tile_cmask);
+      retire(tile_counts);
+      tile_blks = std::move(new_tile_blks);
+      tile_cmask = std::move(new_tile_cmask);
+      tile_counts = std::move(new_tile_counts);
+      cap_qt5 = new_cap_qt5;
+    }
+  }
+};
+
+Qwen4QsaWorkspace& get_qsa_workspace(int dev, int stream_idx) {
+  static std::mutex mu;
+  static auto* map = new std::unordered_map<uint64_t, Qwen4QsaWorkspace>();
+  uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(dev)) << 32) |
+      static_cast<uint32_t>(stream_idx);
+  std::lock_guard<std::mutex> lk(mu);
+  return map->try_emplace(key).first->second;
+}
 
 // ============================================================================
 // 4. QSA Sparse Indexer + Zero-KV-Gather Sparse SDPA
@@ -68,8 +256,6 @@ class Qwen4QsaSparseSdpaCuda final : public UnaryPrimitive {
       throw std::invalid_argument("Qwen4QsaSparseSdpaCuda: unsupported replay shape");
     }
 
-    array block_ids = alloc_temp({Q_len, 512}, int32, encoder);
-    array num_selected = alloc_temp({Q_len}, int32, encoder);
     out.set_data(cu::malloc_async(out.nbytes(), encoder));
 
     CUdeviceptr tree_mask_ptr = 0;
@@ -82,13 +268,104 @@ class Qwen4QsaSparseSdpaCuda final : public UnaryPrimitive {
     }
 
     const bool use_split_k = (Q_len <= 16);
+    const bool use_qt5 = (!use_split_k && gqa == 12 && mask_mode_ == 0);
+    const int qt5 = use_qt5 ? ((Q_len + 4) / 5) : 0;
+
+    int num_splits = 1;
+    size_t need_scores_dec = 0;
+    size_t need_part = 0;
+    size_t need_scores_pre = 0;
+    int full_stride = 0;
+    int q_chunk = 0;
+    if (use_split_k) {
+      if (num_blocks_ > 0) {
+        need_scores_dec =
+            static_cast<size_t>(Q_len) * static_cast<size_t>(num_blocks_);
+      }
+      const int target_splits = std::max(2, 24 / Q_len);
+      const int max_tiles_bound = (std::min(num_blocks_, 512) + 7) / 8 + 1;
+      num_splits = std::min(target_splits, std::max(1, max_tiles_bound));
+      need_part = static_cast<size_t>(B) * static_cast<size_t>(Hkv) *
+          static_cast<size_t>(num_splits) * static_cast<size_t>(Q_len) *
+          static_cast<size_t>(gqa);
+    } else if (num_blocks_ > 512) {
+      full_stride = (num_blocks_ + 7) & ~7;
+      constexpr size_t kTargetScratchFloats = 2 * 1024 * 1024;  // 8 MB L2-resident
+      q_chunk = static_cast<int>(
+          kTargetScratchFloats / static_cast<size_t>(full_stride));
+      q_chunk = (q_chunk / 64) * 64;
+      if (q_chunk < 64) q_chunk = 64;
+      if (q_chunk > Q_len) q_chunk = Q_len;
+      need_scores_pre =
+          static_cast<size_t>(q_chunk) * static_cast<size_t>(full_stride);
+    }
+
+    auto& ws = get_qsa_workspace(
+        encoder.device().cuda_device(), stream().index);
+    uint64_t my_gen = 0;
+    std::optional<array> block_ids_ref;
+    std::optional<array> num_selected_ref;
+    std::optional<array> scores_dec_ref;
+    std::optional<array> partial_o_ref;
+    std::optional<array> partial_m_ref;
+    std::optional<array> partial_l_ref;
+    std::optional<array> scores_pre_ref;
+    std::optional<array> tile_blks_ref;
+    std::optional<array> tile_cmask_ref;
+    std::optional<array> tile_counts_ref;
+    {
+      std::lock_guard<std::mutex> lk(ws.mu);
+      ws.ensure_locked(
+          Q_len, need_scores_dec, need_part, need_scores_pre, qt5, encoder);
+      my_gen = ++ws.use_gen;
+      block_ids_ref = ws.block_ids;
+      num_selected_ref = ws.num_selected;
+      if (need_scores_dec > 0) scores_dec_ref = ws.scores_dec;
+      if (need_part > 0) {
+        partial_o_ref = ws.partial_o;
+        partial_m_ref = ws.partial_m;
+        partial_l_ref = ws.partial_l;
+      }
+      if (need_scores_pre > 0) scores_pre_ref = ws.scores_pre;
+      if (qt5 > 0) {
+        tile_blks_ref = ws.tile_blks;
+        tile_cmask_ref = ws.tile_cmask;
+        tile_counts_ref = ws.tile_counts;
+      }
+    }
+    encoder.add_completed_handler([&ws, my_gen]() {
+      std::lock_guard<std::mutex> lk(ws.mu);
+      if (ws.use_gen == my_gen) {
+        ws.reset_locked();
+      }
+    });
+
+    const array& block_ids = *block_ids_ref;
+    const array& num_selected = *num_selected_ref;
+
+    auto mark_ws_outputs = [&]() {
+      encoder.set_output_array(block_ids);
+      encoder.set_output_array(num_selected);
+      if (scores_dec_ref) encoder.set_output_array(*scores_dec_ref);
+      if (partial_o_ref) {
+        encoder.set_output_array(*partial_o_ref);
+        encoder.set_output_array(*partial_m_ref);
+        encoder.set_output_array(*partial_l_ref);
+      }
+      if (scores_pre_ref) encoder.set_output_array(*scores_pre_ref);
+      if (tile_blks_ref) {
+        encoder.set_output_array(*tile_blks_ref);
+        encoder.set_output_array(*tile_cmask_ref);
+        encoder.set_output_array(*tile_counts_ref);
+      }
+    };
 
     // Stage 1: Indexer Top-512 selection
     if (use_split_k) {
       if (num_blocks_ > 0) {
         array pooled_k =
             cu::ensure_row_contiguous_aligned<16>(inputs[4], stream(), encoder);
-        array scores = alloc_temp({Q_len, num_blocks_}, float32, encoder);
+        const array& scores = *scores_dec_ref;
 
         encoder.set_input_array(iq);
         encoder.set_input_array(pooled_k);
@@ -155,15 +432,7 @@ class Qwen4QsaSparseSdpaCuda final : public UnaryPrimitive {
       } else {
         array pooled_k =
             cu::ensure_row_contiguous_aligned<16>(inputs[4], stream(), encoder);
-        const int full_stride = (num_blocks_ + 7) & ~7;
-        constexpr size_t kTargetScratchFloats = 2 * 1024 * 1024; // 8 MB L2-resident
-        int q_chunk = static_cast<int>(
-            kTargetScratchFloats / static_cast<size_t>(full_stride));
-        q_chunk = (q_chunk / 64) * 64;
-        if (q_chunk < 64) q_chunk = 64;
-        if (q_chunk > Q_len) q_chunk = Q_len;
-
-        array scores = alloc_temp({q_chunk, full_stride}, float32, encoder);
+        const array& scores = *scores_pre_ref;
         auto k_score = cu::jit_kernel(
             encoder.device(), qwen4_qsa_source,
             "qwen4_qsa_index_score_tc_cuda");
@@ -232,16 +501,9 @@ class Qwen4QsaSparseSdpaCuda final : public UnaryPrimitive {
     // Stage 2: Zero-gather Sparse SDPA (+ Split-K reduce for Q_len <= 16)
     const float scale_log2 = scale_ * kLog2E;
     if (use_split_k) {
-      const int target_splits = std::max(2, 24 / Q_len);
-      const int max_tiles_bound = (std::min(num_blocks_, 512) + 7) / 8 + 1;
-      const int num_splits = std::min(target_splits, std::max(1, max_tiles_bound));
-
-      array partial_o =
-          alloc_temp({B, Hkv, num_splits, Q_len, gqa, 256}, bfloat16, encoder);
-      array partial_m =
-          alloc_temp({B, Hkv, num_splits, Q_len, gqa}, float32, encoder);
-      array partial_l =
-          alloc_temp({B, Hkv, num_splits, Q_len, gqa}, float32, encoder);
+      const array& partial_o = *partial_o_ref;
+      const array& partial_m = *partial_m_ref;
+      const array& partial_l = *partial_l_ref;
 
       encoder.set_input_array(q);
       encoder.set_input_array(k);
@@ -291,6 +553,7 @@ class Qwen4QsaSparseSdpaCuda final : public UnaryPrimitive {
       encoder.set_input_array(partial_m);
       encoder.set_input_array(partial_l);
       encoder.set_output_array(out);
+      mark_ws_outputs();
       auto k_red = cu::jit_kernel(
           encoder.device(), qwen4_qsa_source, "qwen4_qsa_sparse_reduce_cuda");
       cu::KernelArgs rargs;
@@ -305,14 +568,13 @@ class Qwen4QsaSparseSdpaCuda final : public UnaryPrimitive {
       encoder.add_kernel_node_raw(
           k_red, dim3(Q_len * gqa, Hkv, B), dim3(32, 1, 1), {}, 0,
           rargs.args());
-    } else if (gqa == 12 && mask_mode_ == 0) {
+    } else if (use_qt5) {
       constexpr int kMaxUnionTiles = 152; // 1216 blocks adaptive cutoff
-      const int qt5 = (Q_len + 4) / 5;
       const int qt4 = (Q_len + 3) / 4;
 
-      array tile_blks = alloc_temp({qt5, kMaxUnionTiles, 8}, int32, encoder);
-      array tile_cmask = alloc_temp({qt5, kMaxUnionTiles, 5}, uint32, encoder);
-      array tile_counts = alloc_temp({qt5}, int32, encoder);
+      const array& tile_blks = *tile_blks_ref;
+      const array& tile_cmask = *tile_cmask_ref;
+      const array& tile_counts = *tile_counts_ref;
 
       // 2A: Parallel 5-way block union + adaptive disjoint detection
       encoder.set_input_array(block_ids);
@@ -374,6 +636,7 @@ class Qwen4QsaSparseSdpaCuda final : public UnaryPrimitive {
       encoder.set_input_array(num_selected);
       encoder.set_input_array(tile_counts);
       encoder.set_output_array(out);
+      mark_ws_outputs();
       auto k_ind = cu::jit_kernel(
           encoder.device(), qwen4_qsa_source,
           "qwen4_qsa_sdpa_prefill_indep4w_cuda");
@@ -408,6 +671,7 @@ class Qwen4QsaSparseSdpaCuda final : public UnaryPrimitive {
         encoder.set_input_array(*tree_mask_owned);
       }
       encoder.set_output_array(out);
+      mark_ws_outputs();
 
       const char* entry = (mask_mode_ == 1)
           ? "qwen4_qsa_sparse_sdpa_cuda<false, 1>"
@@ -457,6 +721,313 @@ class Qwen4QsaSparseSdpaCuda final : public UnaryPrimitive {
   int num_blocks_;
   float scale_;
   int mask_mode_;
+};
+
+// ============================================================================
+// 5. Fused Indexer K-Pool Compression (mean-of-4 -> RMSNorm -> partial RoPE)
+// ============================================================================
+class Qwen4IndexKpoolCompressCuda final : public UnaryPrimitive {
+ public:
+  Qwen4IndexKpoolCompressCuda(
+      Stream stream,
+      bool has_yarn,
+      int rope_dims,
+      float rope_base,
+      float mscale,
+      float eps,
+      float weight_offset,
+      int start_pos,
+      int pos_stride)
+      : UnaryPrimitive(stream),
+        has_yarn_(has_yarn),
+        rope_dims_(rope_dims),
+        rope_base_(rope_base),
+        mscale_(mscale),
+        eps_(eps),
+        weight_offset_(weight_offset),
+        start_pos_(start_pos),
+        pos_stride_(pos_stride) {}
+
+  void eval_cpu(const std::vector<array>&, array&) override {
+    throw std::runtime_error("Qwen4IndexKpoolCompressCuda requires CUDA");
+  }
+
+  void eval_gpu(const std::vector<array>& inputs, array& out) override {
+    auto& encoder = cu::get_command_encoder(stream());
+    array raw = cu::ensure_row_contiguous_aligned<4>(inputs[0], stream(), encoder);
+    array norm_w =
+        cu::ensure_row_contiguous_aligned<4>(inputs[1], stream(), encoder);
+    std::optional<array> inv_freq;
+    if (has_yarn_) {
+      inv_freq.emplace(
+          cu::ensure_row_contiguous_aligned<4>(inputs[2], stream(), encoder));
+    }
+
+    const int rows = raw.shape(0);
+    const int D = raw.shape(1);
+    const int blocks = rows / 4;
+    if (rows <= 0 || (rows % 4) != 0 || blocks > 65535 || D < 2 || D > 512) {
+      throw std::invalid_argument("Qwen4IndexKpoolCompressCuda: invalid shape");
+    }
+
+    out.set_data(cu::malloc_async(out.nbytes(), encoder));
+    encoder.set_input_array(raw);
+    encoder.set_input_array(norm_w);
+    if (has_yarn_) {
+      encoder.set_input_array(*inv_freq);
+    }
+    encoder.set_output_array(out);
+
+    const bool w_fp32 = (norm_w.dtype() == float32);
+    static constexpr const char* kEntries[2][2] = {
+        {"qwen4_index_kpool_compress_cuda<false, false>",
+         "qwen4_index_kpool_compress_cuda<false, true>"},
+        {"qwen4_index_kpool_compress_cuda<true, false>",
+         "qwen4_index_kpool_compress_cuda<true, true>"},
+    };
+    auto kernel = cu::jit_kernel(
+        encoder.device(), qwen4_qsa_source,
+        kEntries[w_fp32 ? 1 : 0][has_yarn_ ? 1 : 0]);
+    cu::KernelArgs args;
+    args.append(raw);
+    args.append(norm_w);
+    if (has_yarn_) {
+      args.append(*inv_freq);
+    } else {
+      args.append<CUdeviceptr>(0);
+    }
+    args.append(out);
+    args.append<int32_t>(blocks);
+    args.append<int32_t>(D);
+    args.append<int32_t>(rope_dims_);
+    args.append<float>(std::log2(rope_base_));
+    args.append<float>(mscale_);
+    args.append<float>(eps_);
+    args.append<float>(weight_offset_);
+    args.append<int32_t>(start_pos_);
+    args.append<int32_t>(pos_stride_);
+    encoder.add_kernel_node_raw(
+        kernel, dim3(blocks, 1, 1), dim3(128, 1, 1), {}, 0, args.args());
+  }
+
+  DEFINE_NAME(Qwen4IndexKpoolCompressCuda)
+  bool is_equivalent(const Primitive& other) const override {
+    const auto* rhs = dynamic_cast<const Qwen4IndexKpoolCompressCuda*>(&other);
+    return rhs && rhs->has_yarn_ == has_yarn_ &&
+        rhs->rope_dims_ == rope_dims_ && rhs->rope_base_ == rope_base_ &&
+        rhs->mscale_ == mscale_ && rhs->eps_ == eps_ &&
+        rhs->weight_offset_ == weight_offset_ &&
+        rhs->start_pos_ == start_pos_ && rhs->pos_stride_ == pos_stride_;
+  }
+  std::vector<Shape> output_shapes(const std::vector<array>& inputs) override {
+    return {Shape{inputs[0].shape(0) / 4, inputs[0].shape(1)}};
+  }
+
+ private:
+  bool has_yarn_;
+  int rope_dims_;
+  float rope_base_;
+  float mscale_;
+  float eps_;
+  float weight_offset_;
+  int start_pos_;
+  int pos_stride_;
+};
+
+// ============================================================================
+// 6. YaRN Fused QK-Norm + Non-Traditional Partial RoPE + In-Place KV Store
+// ============================================================================
+class Qwen4QkNormRopeKvStoreYarnCuda final : public Primitive {
+ public:
+  Qwen4QkNormRopeKvStoreYarnCuda(
+      Stream stream,
+      bool has_depths,
+      float eps,
+      int32_t rope_dims,
+      float rope_scale,
+      float mscale,
+      int32_t offset)
+      : Primitive(stream),
+        has_depths_(has_depths),
+        eps_(eps),
+        rope_dims_(rope_dims),
+        rope_scale_(rope_scale),
+        mscale_(mscale),
+        offset_(offset) {}
+
+  void eval_cpu(const std::vector<array>&, std::vector<array>&) override {
+    throw std::runtime_error("Qwen4QkNormRopeKvStoreYarnCuda requires CUDA");
+  }
+
+  void eval_gpu(
+      const std::vector<array>& inputs, std::vector<array>& outputs) override {
+    auto& encoder = cu::get_command_encoder(stream());
+    auto ensure_last_contiguous = [&](const array& x) {
+      if (x.strides(3) == 1) {
+        return x;
+      }
+      auto copy = contiguous_copy_gpu(x, stream());
+      encoder.add_temporary(copy);
+      return copy;
+    };
+
+    const array q_in = ensure_last_contiguous(inputs[0]);
+    const array k_in = ensure_last_contiguous(inputs[1]);
+    const array v_in = ensure_last_contiguous(inputs[2]);
+    const array q_w =
+        cu::ensure_row_contiguous_aligned<4>(inputs[3], stream(), encoder);
+    const array k_w =
+        cu::ensure_row_contiguous_aligned<4>(inputs[4], stream(), encoder);
+    const array inv_freq =
+        cu::ensure_row_contiguous_aligned<4>(inputs[5], stream(), encoder);
+    const array& k_cache = inputs[6];
+    const array& v_cache = inputs[7];
+    std::optional<array> depths;
+    if (has_depths_) {
+      depths.emplace(
+          cu::ensure_row_contiguous_aligned<4>(inputs[8], stream(), encoder));
+    }
+
+    const int B = q_in.shape(0);
+    const int T = q_in.shape(1);
+    const int Hq = q_in.shape(2);
+    const int D = q_in.shape(3);
+    const int Hkv = k_in.shape(2);
+    const int cap = k_cache.shape(2);
+    if (B < 1 || T < 1 || Hq < 1 || Hkv < 1 || D < 2 || D > 1024 ||
+        (D & 1) != 0 || k_in.shape() != Shape{B, T, Hkv, D} ||
+        v_in.shape() != Shape{B, T, Hkv, D} ||
+        k_cache.shape() != Shape{B, Hkv, cap, D} ||
+        v_cache.shape() != Shape{B, Hkv, cap, D} || k_cache.strides(3) != 1 ||
+        v_cache.strides(3) != 1 || offset_ < 0 || int64_t(offset_) + T > cap ||
+        rope_dims_ < 2 || rope_dims_ > D || (rope_dims_ & 1) != 0 ||
+        inv_freq.ndim() != 1 || inv_freq.shape(0) != rope_dims_ / 2 ||
+        inv_freq.dtype() != float32 ||
+        (has_depths_ &&
+         (depths->ndim() != 1 || depths->shape(0) != T ||
+          depths->dtype() != int32))) {
+      throw std::invalid_argument(
+          "Qwen4QkNormRopeKvStoreYarnCuda: invalid shape or bounds");
+    }
+
+    const void* kc_ptr = k_cache.buffer().ptr();
+    const void* vc_ptr = v_cache.buffer().ptr();
+    if (kc_ptr == vc_ptr || kc_ptr == q_in.buffer().ptr() ||
+        kc_ptr == k_in.buffer().ptr() || kc_ptr == v_in.buffer().ptr() ||
+        kc_ptr == inv_freq.buffer().ptr() || vc_ptr == q_in.buffer().ptr() ||
+        vc_ptr == k_in.buffer().ptr() || vc_ptr == v_in.buffer().ptr() ||
+        vc_ptr == inv_freq.buffer().ptr() ||
+        (has_depths_ &&
+         (kc_ptr == depths->buffer().ptr() || vc_ptr == depths->buffer().ptr()))) {
+      throw std::invalid_argument(
+          "Qwen4QkNormRopeKvStoreYarnCuda: cache buffer aliases input");
+    }
+
+    auto& q_out = outputs[0];
+    auto& k_cache_out = outputs[1];
+    auto& v_cache_out = outputs[2];
+    q_out.set_data(cu::malloc_async(q_out.nbytes(), encoder));
+    k_cache_out.copy_shared_buffer(k_cache);
+    v_cache_out.copy_shared_buffer(v_cache);
+
+    encoder.set_input_array(q_in);
+    encoder.set_input_array(k_in);
+    encoder.set_input_array(v_in);
+    encoder.set_input_array(q_w);
+    encoder.set_input_array(k_w);
+    encoder.set_input_array(inv_freq);
+    if (has_depths_) {
+      encoder.set_input_array(*depths);
+    }
+    encoder.set_output_array(q_out);
+    encoder.set_output_array(k_cache_out);
+    encoder.set_output_array(v_cache_out);
+
+    const bool w_is_f32 = (q_w.dtype() == float32);
+    const bool is_d256 = (D == 256);
+    static constexpr const char* kSeqEntries[2][2] = {
+        {"mlx_qk_norm_rope_kv_store_yarn_cuda_kernel<false, false>",
+         "mlx_qk_norm_rope_kv_store_yarn_cuda_kernel<false, true>"},
+        {"mlx_qk_norm_rope_kv_store_yarn_cuda_kernel<true, false>",
+         "mlx_qk_norm_rope_kv_store_yarn_cuda_kernel<true, true>"},
+    };
+    static constexpr const char* kTreeEntries[2][2] = {
+        {"mlx_qk_norm_rope_kv_store_tree_yarn_cuda_kernel<false, false>",
+         "mlx_qk_norm_rope_kv_store_tree_yarn_cuda_kernel<false, true>"},
+        {"mlx_qk_norm_rope_kv_store_tree_yarn_cuda_kernel<true, false>",
+         "mlx_qk_norm_rope_kv_store_tree_yarn_cuda_kernel<true, true>"},
+    };
+    const char* entry = has_depths_
+        ? kTreeEntries[is_d256 ? 1 : 0][w_is_f32 ? 1 : 0]
+        : kSeqEntries[is_d256 ? 1 : 0][w_is_f32 ? 1 : 0];
+    auto kernel = cu::jit_kernel(
+        encoder.device(), qwen4_qk_norm_rope_kv_source, entry);
+
+    cu::KernelArgs args;
+    args.append(q_in);
+    args.append(k_in);
+    args.append(v_in);
+    args.append(q_w);
+    args.append(k_w);
+    args.append(inv_freq);
+    if (has_depths_) {
+      args.append(*depths);
+    }
+    args.append(q_out);
+    args.append(k_cache_out);
+    args.append(v_cache_out);
+    args.append<int32_t>(T);
+    args.append<int32_t>(Hq);
+    args.append<int32_t>(D);
+    args.append<int32_t>(rope_dims_);
+    args.append<float>(rope_scale_);
+    args.append<float>(mscale_);
+    args.append<float>(eps_);
+    args.append<int32_t>(offset_);
+    args.append<int64_t>(q_in.strides(0));
+    args.append<int64_t>(q_in.strides(1));
+    args.append<int64_t>(q_in.strides(2));
+    args.append<int64_t>(k_in.strides(0));
+    args.append<int64_t>(k_in.strides(1));
+    args.append<int64_t>(k_in.strides(2));
+    args.append<int64_t>(v_in.strides(0));
+    args.append<int64_t>(v_in.strides(1));
+    args.append<int64_t>(v_in.strides(2));
+    args.append<int64_t>(k_cache.strides(0));
+    args.append<int64_t>(k_cache.strides(1));
+    args.append<int64_t>(k_cache.strides(2));
+    args.append<int64_t>(v_cache.strides(0));
+    args.append<int64_t>(v_cache.strides(1));
+    args.append<int64_t>(v_cache.strides(2));
+
+    encoder.add_kernel_node_raw(
+        kernel, dim3(T, Hq + Hkv, B), dim3(128, 1, 1), {}, 0, args.args());
+  }
+
+  DEFINE_NAME(Qwen4QkNormRopeKvStoreYarnCuda)
+  bool is_equivalent(const Primitive& other) const override {
+    const auto* rhs =
+        dynamic_cast<const Qwen4QkNormRopeKvStoreYarnCuda*>(&other);
+    return rhs && rhs->has_depths_ == has_depths_ && rhs->eps_ == eps_ &&
+        rhs->rope_dims_ == rope_dims_ && rhs->rope_scale_ == rope_scale_ &&
+        rhs->mscale_ == mscale_ && rhs->offset_ == offset_;
+  }
+  std::vector<Shape> output_shapes(const std::vector<array>& inputs) override {
+    const auto& q_in = inputs[0];
+    return {
+        Shape{q_in.shape(0), q_in.shape(2), q_in.shape(1), q_in.shape(3)},
+        inputs[6].shape(),
+        inputs[7].shape(),
+    };
+  }
+
+ private:
+  bool has_depths_;
+  float eps_;
+  int32_t rope_dims_;
+  float rope_scale_;
+  float mscale_;
+  int32_t offset_;
 };
 
 }  // namespace
@@ -541,6 +1112,169 @@ extern "C" mlx_array* mlx_qwen4_qsa_sparse_sdpa_cuda(
   }
 }
 
+extern "C" mlx_array* mlx_qwen4_index_kpool_compress_cuda(
+    mlx_array* raw_h,
+    mlx_array* norm_w_h,
+    mlx_array* inv_freq_h,
+    int32_t rope_dims,
+    float rope_base,
+    float mscale,
+    float eps,
+    float weight_offset,
+    int32_t start_pos,
+    int32_t pos_stride) {
+  try {
+    using namespace mlx::core;
+    using namespace mlx::core::qwen4_ops;
+    if (!raw_h || !norm_w_h || default_device() != Device::gpu ||
+        !(rope_base > 0.0f) || !(eps > 0.0f) || pos_stride < 0) {
+      return nullptr;
+    }
+    const auto& raw = *reinterpret_cast<array*>(raw_h);
+    const auto& norm_w = *reinterpret_cast<array*>(norm_w_h);
+    if (raw.dtype() != bfloat16 || raw.ndim() != 2 ||
+        (norm_w.dtype() != float32 && norm_w.dtype() != bfloat16) ||
+        norm_w.ndim() != 1) {
+      return nullptr;
+    }
+    const int rows = raw.shape(0);
+    const int D = raw.shape(1);
+    if (rows <= 0 || (rows % 4) != 0 || rows / 4 > 65535 || D < 2 || D > 512 ||
+        norm_w.shape(0) != D || rope_dims < 0 || rope_dims > D ||
+        (rope_dims & 1) != 0) {
+      return nullptr;
+    }
+    const bool has_yarn = (inv_freq_h != nullptr);
+    std::vector<array> inputs;
+    inputs.reserve(has_yarn ? 3 : 2);
+    inputs.push_back(raw);
+    inputs.push_back(norm_w);
+    if (has_yarn) {
+      const auto& inv_freq = *reinterpret_cast<array*>(inv_freq_h);
+      if (rope_dims < 2 || inv_freq.dtype() != float32 ||
+          inv_freq.ndim() != 1 || inv_freq.shape(0) != rope_dims / 2 ||
+          !(mscale > 0.0f) || !std::isfinite(mscale)) {
+        return nullptr;
+      }
+      inputs.push_back(inv_freq);
+    }
+
+    auto result = array(
+        Shape{rows / 4, D},
+        bfloat16,
+        std::make_shared<Qwen4IndexKpoolCompressCuda>(
+            default_stream(Device::gpu),
+            has_yarn,
+            rope_dims,
+            rope_base,
+            mscale,
+            eps,
+            weight_offset,
+            start_pos,
+            pos_stride),
+        std::move(inputs));
+    return reinterpret_cast<mlx_array*>(new array(std::move(result)));
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "mlx_qwen4_index_kpool_compress_cuda: %s\n", e.what());
+    return nullptr;
+  }
+}
+
+extern "C" bool mlx_qwen4_qk_norm_rope_kv_store_yarn_cuda(
+    mlx_array* q_in_h,
+    mlx_array* k_in_h,
+    mlx_array* v_in_h,
+    mlx_array* q_norm_w_h,
+    mlx_array* k_norm_w_h,
+    mlx_array* inv_freq_h,
+    mlx_array* depths_h,
+    mlx_array* k_cache_h,
+    mlx_array* v_cache_h,
+    float eps,
+    int32_t rope_dims,
+    float rope_scale,
+    float mscale,
+    int32_t offset,
+    mlx_array** out_q,
+    mlx_array** out_k_cache,
+    mlx_array** out_v_cache) {
+  if (out_q) *out_q = nullptr;
+  if (out_k_cache) *out_k_cache = nullptr;
+  if (out_v_cache) *out_v_cache = nullptr;
+  try {
+    using namespace mlx::core;
+    using namespace mlx::core::qwen4_ops;
+    if (!q_in_h || !k_in_h || !v_in_h || !q_norm_w_h || !k_norm_w_h ||
+        !inv_freq_h || !k_cache_h || !v_cache_h || !out_q || !out_k_cache ||
+        !out_v_cache || default_device() != Device::gpu ||
+        !(mscale > 0.0f) || !std::isfinite(mscale)) {
+      return false;
+    }
+    const auto& qa = *reinterpret_cast<array*>(q_in_h);
+    const auto& ka = *reinterpret_cast<array*>(k_in_h);
+    const auto& va = *reinterpret_cast<array*>(v_in_h);
+    const auto& qw = *reinterpret_cast<array*>(q_norm_w_h);
+    const auto& kw = *reinterpret_cast<array*>(k_norm_w_h);
+    const auto& inv_freq = *reinterpret_cast<array*>(inv_freq_h);
+    const auto& kc = *reinterpret_cast<array*>(k_cache_h);
+    const auto& vc = *reinterpret_cast<array*>(v_cache_h);
+    const bool w_ok = (qw.dtype() == kw.dtype()) &&
+        (qw.dtype() == bfloat16 || qw.dtype() == float32);
+    if (qa.dtype() != bfloat16 || ka.dtype() != bfloat16 ||
+        va.dtype() != bfloat16 || !w_ok || inv_freq.dtype() != float32 ||
+        kc.dtype() != bfloat16 || vc.dtype() != bfloat16) {
+      return false;
+    }
+    if (qa.ndim() != 4 || ka.ndim() != 4 || va.ndim() != 4 || qw.ndim() != 1 ||
+        kw.ndim() != 1 || inv_freq.ndim() != 1 || kc.ndim() != 4 ||
+        vc.ndim() != 4) {
+      return false;
+    }
+    const int B = qa.shape(0);
+    const int T = qa.shape(1);
+    const int Hq = qa.shape(2);
+    const int D = qa.shape(3);
+    const int Hkv = ka.shape(2);
+    const int cap = kc.shape(2);
+    if (B < 1 || T < 1 || Hq < 1 || Hkv < 1 || D < 2 || D > 1024 ||
+        (D & 1) != 0 || ka.shape() != Shape{B, T, Hkv, D} ||
+        va.shape() != Shape{B, T, Hkv, D} || qw.shape() != Shape{D} ||
+        kw.shape() != Shape{D} || kc.shape() != Shape{B, Hkv, cap, D} ||
+        vc.shape() != Shape{B, Hkv, cap, D} || kc.strides(3) != 1 ||
+        vc.strides(3) != 1 || offset < 0 || int64_t(offset) + T > cap ||
+        rope_dims < 2 || rope_dims > D || (rope_dims & 1) != 0 ||
+        inv_freq.shape(0) != rope_dims / 2) {
+      return false;
+    }
+    const bool has_depths = (depths_h != nullptr);
+    std::vector<array> inputs{qa, ka, va, qw, kw, inv_freq, kc, vc};
+    if (has_depths) {
+      const auto& depths = *reinterpret_cast<array*>(depths_h);
+      if (depths.dtype() != int32 || depths.ndim() != 1 ||
+          depths.shape(0) != T) {
+        return false;
+      }
+      inputs.push_back(depths);
+    }
+
+    auto stream = default_stream(Device::gpu);
+    auto outputs = array::make_arrays(
+        {Shape{B, Hq, T, D}, kc.shape(), vc.shape()},
+        {bfloat16, bfloat16, bfloat16},
+        std::make_shared<Qwen4QkNormRopeKvStoreYarnCuda>(
+            stream, has_depths, eps, rope_dims, rope_scale, mscale, offset),
+        std::move(inputs));
+    *out_q = reinterpret_cast<mlx_array*>(new array(std::move(outputs[0])));
+    *out_k_cache = reinterpret_cast<mlx_array*>(new array(std::move(outputs[1])));
+    *out_v_cache = reinterpret_cast<mlx_array*>(new array(std::move(outputs[2])));
+    return true;
+  } catch (const std::exception& e) {
+    std::fprintf(
+        stderr, "mlx_qwen4_qk_norm_rope_kv_store_yarn_cuda: %s\n", e.what());
+    return false;
+  }
+}
+
 #else
 
 extern "C" mlx_array* mlx_qwen4_qsa_sparse_sdpa_cuda(
@@ -552,6 +1286,50 @@ extern "C" mlx_array* mlx_qwen4_qsa_sparse_sdpa_cuda(
   (void)tree_mask_h; (void)kv_len; (void)num_blocks; (void)scale;
   (void)idx_scale; (void)mask_mode;
   return nullptr;
+}
+
+extern "C" mlx_array* mlx_qwen4_index_kpool_compress_cuda(
+    mlx_array* raw_h,
+    mlx_array* norm_w_h,
+    mlx_array* inv_freq_h,
+    int32_t rope_dims,
+    float rope_base,
+    float mscale,
+    float eps,
+    float weight_offset,
+    int32_t start_pos,
+    int32_t pos_stride) {
+  (void)raw_h; (void)norm_w_h; (void)inv_freq_h; (void)rope_dims;
+  (void)rope_base; (void)mscale; (void)eps; (void)weight_offset;
+  (void)start_pos; (void)pos_stride;
+  return nullptr;
+}
+
+extern "C" bool mlx_qwen4_qk_norm_rope_kv_store_yarn_cuda(
+    mlx_array* q_in_h,
+    mlx_array* k_in_h,
+    mlx_array* v_in_h,
+    mlx_array* q_norm_w_h,
+    mlx_array* k_norm_w_h,
+    mlx_array* inv_freq_h,
+    mlx_array* depths_h,
+    mlx_array* k_cache_h,
+    mlx_array* v_cache_h,
+    float eps,
+    int32_t rope_dims,
+    float rope_scale,
+    float mscale,
+    int32_t offset,
+    mlx_array** out_q,
+    mlx_array** out_k_cache,
+    mlx_array** out_v_cache) {
+  if (out_q) *out_q = nullptr;
+  if (out_k_cache) *out_k_cache = nullptr;
+  if (out_v_cache) *out_v_cache = nullptr;
+  (void)q_in_h; (void)k_in_h; (void)v_in_h; (void)q_norm_w_h; (void)k_norm_w_h;
+  (void)inv_freq_h; (void)depths_h; (void)k_cache_h; (void)v_cache_h;
+  (void)eps; (void)rope_dims; (void)rope_scale; (void)mscale; (void)offset;
+  return false;
 }
 
 #endif

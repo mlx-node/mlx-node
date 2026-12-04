@@ -10,6 +10,14 @@ use crate::array::{DType, MxArray};
 /// Values per quantization group (Splash `SPLASH_DRAFT_CONTEXT_GROUP`).
 pub(crate) const DRAFT_CONTEXT_GROUP: u32 = 64;
 
+/// Whether the GPU draft-context kernels (Metal or CUDA) are ready on the
+/// active default device.
+#[inline]
+fn draft_context_gpu_supported() -> bool {
+    // SAFETY: `mlx_draft_context_supported` catches all C++ exceptions.
+    unsafe { sys::mlx_draft_context_supported() }
+}
+
 #[cfg(test)]
 thread_local! {
     /// Context windows allocated on this thread.
@@ -107,7 +115,7 @@ impl DraftContextWindow {
             rows = rows.slice_axis(0, i64::from(n - self.slots), i64::from(n))?;
             at += n - self.slots;
         }
-        if unsafe { sys::mlx_metal_is_available() } {
+        if draft_context_gpu_supported() {
             // The kernel reads bf16 rows; an f16 or f32 draft's are cast.
             if rows.dtype()? != DType::BFloat16 {
                 rows = rows.astype(DType::BFloat16)?;
@@ -151,7 +159,7 @@ impl DraftContextWindow {
                 self.end
             )));
         }
-        if unsafe { sys::mlx_metal_is_available() } {
+        if draft_context_gpu_supported() {
             let mut out = std::ptr::null_mut();
             // SAFETY: the window handle is live for the call; `out`
             // receives an owned handle or stays null.
@@ -218,7 +226,7 @@ impl DraftContextWindow {
                 "draft context windows of different geometry",
             ));
         }
-        let copied = if unsafe { sys::mlx_metal_is_available() } {
+        let copied = if draft_context_gpu_supported() {
             let mut out = std::ptr::null_mut();
             // SAFETY: both handles are live for the call; `out` receives an
             // owned handle aliasing this window's buffer, or stays null.
@@ -292,7 +300,13 @@ impl DraftContextWindow {
         // Release the prior buffer first to bound peak memory, then upload
         // through MLX's host copy path.
         self.buffer = MxArray::zeros(&[0], Some(DType::Uint8))?;
-        let buffer = MxArray::from_uint8(bytes, &[bytes.len() as i64])?;
+        let mut buffer = MxArray::from_uint8(bytes, &[bytes.len() as i64])?;
+        if crate::accelerator::cuda_ops_available() {
+            // Stage into device memory once on restore so subsequent GPU
+            // `store_rows` / `load_rows` kernels never traverse host-pinned
+            // memory over PCIe (e.g. Windows WDDM).
+            buffer = buffer.deep_copy()?;
+        }
         MxArray::eval_arrays_with_context(&[&buffer], "draft_context_read")?;
         self.buffer = buffer;
         self.begin = begin;
@@ -402,7 +416,7 @@ mod tests {
     /// Mutation Q15 (the scale divides by 16) → red.
     #[test]
     fn context_window_quantizer_matches_the_kernel() -> Result<()> {
-        if !unsafe { sys::mlx_metal_is_available() } {
+        if !draft_context_gpu_supported() {
             return Ok(());
         }
         const WIDTH: u32 = 128;
@@ -469,7 +483,7 @@ mod tests {
     /// rows and bounds in place.
     #[test]
     fn window_keeps_the_newest_slots_and_copies_in_place() -> Result<()> {
-        if !unsafe { sys::mlx_metal_is_available() } {
+        if !draft_context_gpu_supported() {
             return Ok(());
         }
         let rows = MxArray::random_normal(&[1, 11, 64], 0.0, 1.0, Some(DType::BFloat16))?;
@@ -574,7 +588,7 @@ mod tests {
     /// kernel's dtype contract fails).
     #[test]
     fn rows_of_a_non_bf16_draft_store_as_bf16() -> Result<()> {
-        if !unsafe { sys::mlx_metal_is_available() } {
+        if !draft_context_gpu_supported() {
             return Ok(());
         }
         let rows = MxArray::random_normal(&[5, 64], 0.0, 1.0, Some(DType::Float32))?;
@@ -653,6 +667,176 @@ mod tests {
         copy.copy_from(&snap)?;
         assert_eq!((copy.begin(), copy.end()), (8, 16));
         assert_eq!(copy.load_rows(8, 8)?.to_uint16_native()?, expected_loaded);
+        Ok(())
+    }
+
+    /// GPU (`Metal` or `CUDA`) `DraftContextWindow` multi-row appends, 32-token
+    /// boundary straddles with `detach_snapshot()`, ring wrap-around, non-contiguous
+    /// input views, `load_rows`, and `copy_from`: matches the CPU host reference
+    /// byte-for-byte / bit-for-bit AND performs ZERO host syncs during `store_rows`,
+    /// `detach_snapshot`, and `load_rows`.
+    #[test]
+    fn gpu_store_boundary_straddle_wrap_and_zero_host_syncs() -> Result<()> {
+        if !draft_context_gpu_supported() {
+            return Ok(());
+        }
+        // Non-power-of-two group count (3 groups = 192, mirroring Inkling-2's 36 groups = 2304).
+        const WIDTH: u32 = 192;
+        const SLOTS: u32 = 64;
+        const TOTAL_ROWS: u32 = 100;
+
+        let bf = |v: f32| half::bf16::from_f32(v).to_bits();
+        let mut values = Vec::with_capacity((TOTAL_ROWS * WIDTH) as usize);
+        for row in 0..TOTAL_ROWS as usize {
+            for col in 0..WIDTH as usize {
+                let raw = ((row * 31 + col * 17) % 199) as f32 - 99.0;
+                values.push(bf(raw * 0.0625));
+            }
+        }
+        // Group 0 of row 0: constant values -> scale == 0 -> all 0 codes.
+        for v in &mut values[..64] {
+            *v = bf(-2.5);
+        }
+        // Group 1 of row 0: exact half-ties with low=0.0, high=15.0 (scale=1.0)
+        // to verify IEEE-754 round-ties-even (`rintf` vs `roundf`).
+        values[64] = bf(0.0);
+        values[65] = bf(15.0);
+        for i in 0..15usize {
+            values[66 + i] = bf(i as f32 + 0.5);
+        }
+        // Row 31 (straddle head end) and row 32 (straddle tail start): outlier + +-0.
+        values[31 * WIDTH as usize + 128 + 3] = bf(3500.0);
+        values[32 * WIDTH as usize] = bf(0.0);
+        values[32 * WIDTH as usize + 1] = half::bf16::NEG_ZERO.to_bits();
+
+        let all_rows =
+            MxArray::from_bfloat16(&values, &[1, i64::from(TOTAL_ROWS), i64::from(WIDTH)])?;
+        // Also prepare a non-row-contiguous transposed view for the final chunk [75..100).
+        let tail_start = 75usize;
+        let tail_rows = TOTAL_ROWS as usize - tail_start;
+        let mut tail_t = Vec::with_capacity(tail_rows * WIDTH as usize);
+        for col in 0..WIDTH as usize {
+            for r in 0..tail_rows {
+                tail_t.push(values[(tail_start + r) * WIDTH as usize + col]);
+            }
+        }
+        let tail_non_contig =
+            MxArray::from_bfloat16(&tail_t, &[i64::from(WIDTH), tail_rows as i64])?
+                .transpose(Some(&[1, 0]))?;
+
+        let mut window = DraftContextWindow::new(WIDTH, SLOTS)?;
+
+        // Measure host syncs across the entire lazy store / boundary detach / load pipeline.
+        crate::array::host_waits::start();
+
+        // 1. Store [0..28)
+        window.store_rows(&all_rows.slice_axis(1, 0, 28)?, 0)?;
+
+        // 2. 32-token boundary straddle [28..36): store head [28..32), detach snapshot
+        //    at 32, then store tail [32..36) into the detached live buffer.
+        window.store_rows(&all_rows.slice_axis(1, 28, 32)?, 28)?;
+        let snap32 = window.detach_snapshot()?;
+        window.store_rows(&all_rows.slice_axis(1, 32, 36)?, 32)?;
+
+        // 3. Multi-row append [36..60)
+        window.store_rows(&all_rows.slice_axis(1, 36, 60)?, 36)?;
+
+        // 4. Wrap-around boundary straddle at SLOTS=64: store [60..64), detach snapshot
+        //    at 64, then store [64..75) which wraps into slots 0..10.
+        window.store_rows(&all_rows.slice_axis(1, 60, 64)?, 60)?;
+        let snap64 = window.detach_snapshot()?;
+        window.store_rows(&all_rows.slice_axis(1, 64, 75)?, 64)?;
+
+        // 5. Final non-contiguous multi-row append [75..100) into slots 11..35.
+        window.store_rows(&tail_non_contig, 75)?;
+
+        // 6. Lazy GPU loads from both frozen snapshot and wrapped live window.
+        let loaded_snap32 = snap32.load_rows(0, 32)?;
+        let loaded_live = window.load_rows(36, 64)?;
+
+        let waits = crate::array::host_waits::take();
+        assert!(
+            waits.is_empty(),
+            "GPU DraftContextWindow store/detach/load must perform zero host syncs, got: {waits:?}"
+        );
+        assert!(
+            !window.buffer.is_available(),
+            "GPU store_rows must stay lazy until explicitly evaluated"
+        );
+        assert!(
+            !loaded_live.is_available(),
+            "GPU load_rows must stay lazy until explicitly evaluated"
+        );
+
+        assert_eq!((snap32.begin(), snap32.end()), (0, 32));
+        assert_eq!((snap64.begin(), snap64.end()), (0, 64));
+        assert_eq!((window.begin(), window.end()), (36, 100));
+
+        // Build CPU host references at rows 32, 64, and 100 and compare byte-for-byte.
+        let win_len = DraftContextWindow::bytes(WIDTH, SLOTS) as usize;
+        let mut want32 = vec![0u8; win_len];
+        store_rows_host(&mut want32, &values[..32 * WIDTH as usize], WIDTH, 0, SLOTS);
+
+        let mut want64 = want32.clone();
+        store_rows_host(
+            &mut want64,
+            &values[32 * WIDTH as usize..64 * WIDTH as usize],
+            WIDTH,
+            32,
+            SLOTS,
+        );
+
+        let mut want100 = want64.clone();
+        store_rows_host(
+            &mut want100,
+            &values[64 * WIDTH as usize..],
+            WIDTH,
+            64,
+            SLOTS,
+        );
+
+        // Evaluate the live window FIRST so the entire `P0 -> copy -> P1 -> copy -> P2`
+        // chain runs in a single GPU graph submission, proving neither snapshot is
+        // clobbered by subsequent in-place writes and both snapshots materialize transitively.
+        assert_eq!(
+            window.host_bytes()?,
+            want100,
+            "wrapped live window at row 100 must match host reference byte-for-byte"
+        );
+        assert!(
+            snap32.buffer.is_available() && snap64.buffer.is_available(),
+            "evaluating the live window must transitively materialize detached boundary snapshots"
+        );
+        assert_eq!(
+            snap32.host_bytes()?,
+            want32,
+            "detached snapshot at boundary 32 must match host reference and remain isolated from later stores"
+        );
+        assert_eq!(
+            snap64.host_bytes()?,
+            want64,
+            "detached snapshot at wrap boundary 64 must match host reference and remain isolated from wrapped stores"
+        );
+        assert_eq!(
+            loaded_snap32.to_uint16_native()?,
+            load_rows_host(&want32, WIDTH, 0, 32, SLOTS),
+            "GPU load_rows on detached snapshot 32 must match host reference bit-for-bit"
+        );
+        assert_eq!(
+            loaded_live.to_uint16_native()?,
+            load_rows_host(&want100, WIDTH, 36, 64, SLOTS),
+            "GPU load_rows on wrapped live window [36, 100) must match host reference bit-for-bit"
+        );
+
+        // Verify in-place GPU `copy_from` preserves exact wrapped bytes and dequantized rows.
+        let mut dst = DraftContextWindow::new(WIDTH, SLOTS)?;
+        dst.copy_from(&window)?;
+        assert_eq!((dst.begin(), dst.end()), (36, 100));
+        assert_eq!(dst.host_bytes()?, want100);
+        assert_eq!(
+            dst.load_rows(36, 64)?.to_uint16_native()?,
+            load_rows_host(&want100, WIDTH, 36, 64, SLOTS)
+        );
         Ok(())
     }
 }
