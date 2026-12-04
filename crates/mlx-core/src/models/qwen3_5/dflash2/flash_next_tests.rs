@@ -194,7 +194,7 @@ fn a_draft_of_the_flash_next_layout_is_accepted_and_loads() {
     assert_eq!(config.block_size, 7);
     assert_eq!(config.mask_token_id, 30);
     assert_eq!(config.target_layers, vec![1, 3]);
-    assert_eq!(config.target_num_layers, 4);
+    assert_eq!(config.target_num_layers, Some(4));
     assert_eq!(
         (
             config.hidden_size,
@@ -287,7 +287,7 @@ fn the_flash_next_draft_header_is_accepted() {
     let config = read_dflash2_header(&path).unwrap();
     assert_eq!(config.block_size, 7);
     assert_eq!(config.target_layers, vec![5, 15, 25, 35, 45]);
-    assert_eq!(config.target_num_layers, 48);
+    assert_eq!(config.target_num_layers, Some(48));
     assert_eq!(config.mask_token_id, 248_077);
     assert_eq!(
         (
@@ -329,4 +329,114 @@ fn the_flash_next_draft_header_is_accepted() {
     config.validate_target(FLASH_NEXT).unwrap();
     let qwen38_27b = DFlash2TargetShape::new(5120, 248_320, 64);
     assert!(config.validate_target(qwen38_27b).is_err());
+}
+
+/// Metal NAX `mlx_dflash2_attention_with_policy` parity vs reference MLX SDPA
+/// for BOTH `16Q/2KV/128D` (`RadixArk/Qwen4-35B-A3B-Dflash2`) and `32Q/8KV/128D`
+/// (`Qwen3.8-Flash-Next-DFlash2`) with explicit causal sliding masks across
+/// `key_rows = 8` (`BlockKeys::Alone`), `137` (partial second tile), and `2055`
+/// (full 2047-row sliding window + 8 proposals), plus status-0 rejection for
+/// unsupported head geometries.
+#[test]
+fn metal_nax_dflash2_attention_16q_2kv_and_32q_8kv_causal_parity() {
+    if !unsafe { sys::mlx_metal_is_available() && sys::mlx_metal_is_nax_available() } {
+        return;
+    }
+    let scale = 1.0_f32 / (128.0_f32).sqrt();
+    let window = 2048i64;
+    let query_rows = 8i64;
+
+    for (hq, hk) in [(16i64, 2i64), (32i64, 8i64)] {
+        for key_rows in [8i64, 137i64, 2055i64] {
+            let q =
+                MxArray::random_normal(&[1, hq, query_rows, 128], 0.0, 0.25, Some(DType::BFloat16))
+                    .unwrap();
+            let k =
+                MxArray::random_normal(&[1, hk, key_rows, 128], 0.0, 0.25, Some(DType::BFloat16))
+                    .unwrap();
+            let v =
+                MxArray::random_normal(&[1, hk, key_rows, 128], 0.0, 0.25, Some(DType::BFloat16))
+                    .unwrap();
+            let query_base = (key_rows - query_rows) as i32;
+            let mask = crate::engine::dspark_turn::sliding_window_mask(
+                query_base, query_rows, 0, key_rows, window, true,
+            )
+            .unwrap()
+            .expect("causal sliding mask must be materialized for query_rows=8");
+            MxArray::eval_arrays(&[&q, &k, &v, &mask]).unwrap();
+
+            let mut out_ptr = std::ptr::null_mut();
+            let status = unsafe {
+                sys::mlx_dflash2_attention_with_policy(
+                    q.as_raw_ptr(),
+                    k.as_raw_ptr(),
+                    v.as_raw_ptr(),
+                    mask.as_raw_ptr(),
+                    scale,
+                    true,
+                    &mut out_ptr,
+                )
+            };
+            assert_eq!(
+                status, 1,
+                "Metal NAX dflash2_attention must admit {hq}Q/{hk}KV/128D key_rows={key_rows}"
+            );
+            let nax_out = MxArray::from_handle(out_ptr, "nax_16q_2kv_test").unwrap();
+            assert_eq!(nax_out.shape().unwrap().as_ref(), &[1, hq, query_rows, 128]);
+            assert_eq!(nax_out.dtype().unwrap(), DType::BFloat16);
+
+            let ref_out = crate::array::scaled_dot_product_attention(
+                &q,
+                &k,
+                &v,
+                f64::from(scale),
+                Some(&mask),
+            )
+            .unwrap();
+            let nax_f32 = nax_out
+                .astype(DType::Float32)
+                .unwrap()
+                .to_float32()
+                .unwrap();
+            let ref_f32 = ref_out
+                .astype(DType::Float32)
+                .unwrap()
+                .to_float32()
+                .unwrap();
+            assert_eq!(nax_f32.len(), ref_f32.len());
+            let mut max_abs = 0.0_f32;
+            for (&a, &b) in nax_f32.iter().zip(ref_f32.iter()) {
+                assert!(a.is_finite() && b.is_finite());
+                max_abs = max_abs.max((a - b).abs());
+            }
+            assert!(
+                max_abs <= 2.5e-2,
+                "Metal NAX causal parity failed for {hq}Q/{hk}KV/128D key_rows={key_rows}: max_abs={max_abs}"
+            );
+        }
+    }
+
+    // Unsupported head ratios (`(HQ / HK) % 4 != 0` or `HQ % 4 != 0`) must cleanly return 0.
+    for (hq, hk) in [(16i64, 8i64), (6i64, 2i64)] {
+        let q = MxArray::zeros(&[1, hq, query_rows, 128], Some(DType::BFloat16)).unwrap();
+        let k = MxArray::zeros(&[1, hk, 8, 128], Some(DType::BFloat16)).unwrap();
+        let v = MxArray::zeros(&[1, hk, 8, 128], Some(DType::BFloat16)).unwrap();
+        let mut out_ptr = std::ptr::null_mut();
+        let status = unsafe {
+            sys::mlx_dflash2_attention_with_policy(
+                q.as_raw_ptr(),
+                k.as_raw_ptr(),
+                v.as_raw_ptr(),
+                std::ptr::null_mut(),
+                scale,
+                true,
+                &mut out_ptr,
+            )
+        };
+        assert_eq!(
+            status, 0,
+            "unsupported {hq}Q/{hk}KV geometry must decline cleanly (status 0)"
+        );
+        assert!(out_ptr.is_null());
+    }
 }

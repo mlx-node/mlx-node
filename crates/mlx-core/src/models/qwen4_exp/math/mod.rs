@@ -187,7 +187,7 @@ pub(super) fn gdn_prepare(
     }
     let old = match state {
         Some(s) => s.clone(),
-        None => MxArray::zeros(&[3, 10240], Some(DType::BFloat16))?,
+        None => MxArray::zeros(&[3, qkv.shape_at(2)?], Some(DType::BFloat16))?,
     };
     // qwen4 semantics: L2-style norm (`mean_eps = false`) and FP32 `beta`
     // (`beta_input_dtype = false`), matching `math::l2` + `math::gdn_gates`.
@@ -1018,8 +1018,10 @@ pub(super) fn conv_window(
     let input = MxArray::concatenate(&old, &x.reshape(&[tokens, width])?, 0)?;
     let ported = if kernel == 4
         && dilation == 3
-        && width == 10240
-        && (9..=1024).contains(&tokens)
+        && width > 0
+        && width <= 16384
+        && width % 256 == 0
+        && (9..=4096).contains(&tokens)
         && x.dtype()? == DType::BFloat16
         && weight.dtype()? == DType::Float32
         && crate::engine::persistence::compiled_forward_backend_available()

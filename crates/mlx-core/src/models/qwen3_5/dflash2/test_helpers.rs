@@ -41,7 +41,7 @@ pub(crate) fn tiny_dflash2_config() -> DFlash2Config {
         block_size: 2,
         mask_token_id: 0,
         target_layers: vec![0],
-        target_num_layers: 1,
+        target_num_layers: Some(1),
         hidden_size: 64,
         intermediate_size: 16,
         num_hidden_layers: 1,
@@ -52,6 +52,7 @@ pub(crate) fn tiny_dflash2_config() -> DFlash2Config {
         rms_norm_eps: 1e-6,
         max_position_embeddings: 64,
         sliding_window: 8,
+        is_causal: false,
         conv_group_size: 8,
         conv_kernel_size: 2,
         selector_rank: 8,
@@ -86,7 +87,7 @@ pub(crate) fn tiny_dflash2_model_with_block(
         block_size,
         mask_token_id: 0,
         target_layers: vec![1, 3],
-        target_num_layers: target.num_layers as usize,
+        target_num_layers: Some(target.num_layers as usize),
         hidden_size: hidden,
         intermediate_size: hidden * 2,
         num_hidden_layers: 1,
@@ -97,6 +98,7 @@ pub(crate) fn tiny_dflash2_model_with_block(
         rms_norm_eps: target.rms_norm_eps,
         max_position_embeddings: target.max_position_embeddings as usize,
         sliding_window: 8,
+        is_causal: false,
         conv_group_size: head_dim,
         conv_kernel_size: 2,
         selector_rank: 8,
@@ -111,7 +113,7 @@ pub(crate) fn tiny_dflash2_model_with_block(
     if config
         .target_layers
         .iter()
-        .any(|&layer| layer >= config.target_num_layers)
+        .any(|&layer| config.target_num_layers.is_some_and(|n| layer >= n))
         || !hidden.is_multiple_of(config.conv_group_size)
         || config.vocab_size < config.selector_top_k
     {

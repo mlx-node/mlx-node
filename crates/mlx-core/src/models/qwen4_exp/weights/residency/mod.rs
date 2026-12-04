@@ -14,6 +14,47 @@ pub(super) fn is_auxiliary(name: &str) -> bool {
         .any(|p| name.starts_with(p))
 }
 
+pub(super) fn is_inline_mtp_tensor(name: &str, inline_mtp_block: Option<usize>) -> bool {
+    let Some(block) = inline_mtp_block else {
+        return false;
+    };
+    let Some((layer, _)) = name
+        .strip_prefix("blk.")
+        .and_then(|rest| rest.split_once('.'))
+    else {
+        return false;
+    };
+    layer.parse::<usize>().ok() == Some(block)
+}
+
+pub(super) fn is_auxiliary_with_mtp(name: &str, inline_mtp_block: Option<usize>) -> bool {
+    is_auxiliary(name) || is_inline_mtp_tensor(name, inline_mtp_block)
+}
+
+pub(super) fn is_hc_inject_weight(name: &str) -> bool {
+    name.ends_with(".hc_attn_inject.weight") || name.ends_with(".hc_ffn_inject.weight")
+}
+
+pub(super) fn is_ssm_beta_alpha_weight(name: &str) -> bool {
+    name.ends_with(".ssm_beta_alpha.weight")
+}
+
+/// Real-geometry quantized `ssm_beta_alpha.weight` (`K >= 64, K % 64 == 0`,
+/// e.g. `[64, 2048]`) is dequantized once into BF16 at bank prepare time so
+/// Metal `small_dense_bf16(..., out_f32=true)` runs in 1 dispatch (64 TGs).
+/// Tiny non-64-aligned fixtures (`[8, 32]`) stay quantized to match unfused Q8.
+pub(super) fn is_ssm_beta_alpha_bf16_candidate(name: &str, tensor: &Tensor) -> bool {
+    is_ssm_beta_alpha_weight(name)
+        && tensor.is_gguf_quantized()
+        && tensor.shape.len() == 2
+        && tensor.shape[1] >= 64
+        && tensor.shape[1].is_multiple_of(64)
+}
+
+pub(super) fn is_ple_conv_weight(name: &str) -> bool {
+    name.ends_with(".ple_conv1d.weight")
+}
+
 fn is_hot(name: &str) -> bool {
     name != "token_embd.weight"
         && name != "embed_tokens.weight"
@@ -72,6 +113,7 @@ pub(super) fn is_tiled64_repack_candidate(name: &str, tensor: &Tensor) -> bool {
     }
     if name == "output.weight"
         || name == "lm_head.weight"
+        || is_ssm_beta_alpha_weight(name)
         || name.ends_with(".ffn_gate_shexp.weight")
         || name.ends_with(".ffn_up_shexp.weight")
         || name.ends_with(".ffn_down_shexp.weight")
@@ -85,6 +127,20 @@ pub(super) fn is_tiled64_repack_candidate(name: &str, tensor: &Tensor) -> bool {
     // Keep synthetic non-model unit-test tensors (`proj.weight`, `down.weight`,
     // `up.weight`) in row-major affine Q8_0 so legacy kernel unit tests stay exact.
     name.starts_with("blk.") || name.starts_with("output_hc_")
+}
+
+/// Whether `name` / `tensor` is a `Q6_K` vocabulary head (`output.weight` /
+/// `lm_head.weight`) eligible for `q6k@t64` (`OutLayout::Tiled64`) repacking.
+pub(super) fn is_q6k_t64_repack_candidate(name: &str, tensor: &Tensor) -> bool {
+    if !tiled64_enabled()
+        || (name != "output.weight" && name != "lm_head.weight")
+        || !matches!(tensor.encoding, Encoding::Gguf(GgufTensorType::Q6K))
+        || tensor.shape.len() != 2
+    {
+        return false;
+    }
+    let (rows, width) = (tensor.shape[0], tensor.shape[1]);
+    rows >= 64 && rows.is_multiple_of(64) && width >= 256 && width.is_multiple_of(256)
 }
 
 impl Tensor {
@@ -107,6 +163,38 @@ impl Tensor {
     }
 
     fn bank_bytes(&self, name: &str) -> Result<u64> {
+        // Quantized `hc_*_inject` (`[4, 4H]`, e.g. split from Q8_0
+        // `hc_*_down_inject`) and `ssm_beta_alpha` (`[64, H]`) are dequantized
+        // once into BF16 at bank prepare time so Metal `hc_down_inject_fused`
+        // and `small_dense_bf16(..., out_f32=true)` run in one dispatch.
+        if (is_hc_inject_weight(name) && self.is_gguf_quantized())
+            || is_ssm_beta_alpha_bf16_candidate(name, self)
+        {
+            let n = self
+                .shape
+                .iter()
+                .try_fold(1u64, |n, &d| n.checked_mul(d as u64))
+                .ok_or_else(|| err("Resident compute weight size overflow"))?;
+            return n
+                .checked_mul(2)
+                .ok_or_else(|| err("Resident compute weight size overflow"));
+        }
+        // F16/BF16 `ple_conv1d` is promoted once to F32 at bank prepare time.
+        if is_ple_conv_weight(name)
+            && matches!(
+                self.encoding,
+                Encoding::Gguf(GgufTensorType::F16 | GgufTensorType::BF16)
+            )
+        {
+            let n = self
+                .shape
+                .iter()
+                .try_fold(1u64, |n, &d| n.checked_mul(d as u64))
+                .ok_or_else(|| err("Resident compute weight size overflow"))?;
+            return n
+                .checked_mul(4)
+                .ok_or_else(|| err("Resident compute weight size overflow"));
+        }
         // Plan conservatively at row-major `runtime_bytes()` (36/32 B/weight for
         // Q8_0) even for `Tiled64Q8` repack candidates: if repack declines at
         // load (e.g. OOM or missing symbol), falling back to row-major must not
@@ -233,6 +321,60 @@ impl Weight {
                 q8_symmetric_128: false,
                 qlinear: None,
             });
+        }
+        if self.mode == "q6k@t64"
+            && let (Some(scales), Some(biases)) = (&self.scales, &self.biases)
+        {
+            let total = self.values.shape_at(0)? as usize;
+            if rows == 0 || start.checked_add(rows).is_none_or(|end| end > total) {
+                return Err(err("Tiled64 Q6_K slice_rows range is out of bounds"));
+            }
+            if start.is_multiple_of(64) && rows.is_multiple_of(64) {
+                let s = start as i64;
+                let e = (start + rows) as i64;
+                return Ok(Self {
+                    values: self.values.slice_axis(0, s, e)?,
+                    dense_bf16: None,
+                    scales: Some(scales.slice_axis(0, s, e)?),
+                    biases: Some(biases.slice_axis(0, s, e)?),
+                    qlinear: None,
+                    ..self.clone()
+                }
+                .with_cached_qlinear());
+            }
+            // Unaligned row slice (e.g. `Store::read` of single rows in tests):
+            // untile only the covering 64-row tile span back to row-major `"q6k"`
+            // so callers (including `.dense()`) work seamlessly.
+            let tile_start = (start / 64) * 64;
+            let tile_end = (start + rows).div_ceil(64) * 64;
+            let local_start = (start - tile_start) as i64;
+            let local_end = local_start + rows as i64;
+            let w_rm = crate::models::quant_dispatch::kquant_untile_rows(
+                &self
+                    .values
+                    .slice_axis(0, tile_start as i64, tile_end as i64)?,
+                6,
+            )?;
+            let s_rm = crate::models::quant_dispatch::kquant_untile_rows(
+                &scales.slice_axis(0, tile_start as i64, tile_end as i64)?,
+                16,
+            )?;
+            let b_rm = crate::models::quant_dispatch::kquant_untile_rows(
+                &biases.slice_axis(0, tile_start as i64, tile_end as i64)?,
+                1,
+            )?;
+            return Ok(Self {
+                values: w_rm.slice_axis(0, local_start, local_end)?,
+                dense_bf16: None,
+                scales: Some(s_rm.slice_axis(0, local_start, local_end)?),
+                biases: Some(b_rm.slice_axis(0, local_start, local_end)?),
+                group: self.group,
+                bits: self.bits,
+                mode: "q6k".into(),
+                q8_symmetric_128: false,
+                qlinear: None,
+            }
+            .with_cached_qlinear());
         }
         let slice = |a: &MxArray| a.slice_axis(0, start as i64, (start + rows) as i64);
         Ok(Self {
@@ -407,10 +549,25 @@ impl Weight {
 }
 
 impl Store {
+    pub(in super::super) fn is_auxiliary(&self, name: &str) -> bool {
+        is_auxiliary_with_mtp(name, self.inline_mtp_block)
+    }
+
+    pub(super) fn is_hot(&self, name: &str) -> bool {
+        is_hot(name) && !is_inline_mtp_tensor(name, self.inline_mtp_block)
+    }
+
+    pub(super) fn is_fixed_projection(&self, name: &str, tensor: &Tensor) -> bool {
+        self.is_hot(name)
+            && tensor.shape.len() <= 2
+            && !name.contains(".experts.")
+            && !name.contains("_exps.")
+    }
+
     pub(in super::super) fn hot_bytes(&self) -> Result<u64> {
         self.tensors
             .iter()
-            .filter(|(name, _)| is_hot(name))
+            .filter(|(name, _)| self.is_hot(name))
             .try_fold(0u64, |n, (name, t)| {
                 n.checked_add(t.bank_bytes(name)?)
                     .ok_or_else(|| err("Hot weight inventory overflow"))
@@ -536,7 +693,7 @@ impl Store {
             self.cache_limit / 4
         };
         for (name, tensor) in &self.tensors {
-            if !is_fixed_projection(name, tensor) {
+            if !self.is_fixed_projection(name, tensor) {
                 continue;
             }
             let size = tensor.bank_bytes(name)?;
@@ -546,6 +703,18 @@ impl Store {
             }
             bytes += size;
             names.push(name.clone());
+        }
+        // In full direct residency, also admit a quantized `token_embd.weight`
+        // (<= 1 GiB) so token lookups hit the zero-I/O in-RAM take+dequant path
+        // while keeping `is_hot("token_embd.weight") == false`.
+        if self.plan.direct
+            && let Some(tensor) = self.tensors.get("token_embd.weight")
+            && tensor.is_gguf_quantized()
+        {
+            let size = tensor.bank_bytes("token_embd.weight")?;
+            if size <= 1 << 30 && size <= cap.saturating_sub(bytes) {
+                names.push("token_embd.weight".to_owned());
+            }
         }
         if let Some(source) = &self.gguf_source {
             let shard_idx: HashMap<&Path, usize> = source
@@ -575,6 +744,80 @@ impl Store {
         }
         names.sort();
         Ok(names)
+    }
+
+    fn prepare_q6k_t64_direct(&mut self, name: &str, d: &Tensor) -> Result<Option<Weight>> {
+        use crate::array::alloc::OutLayout;
+        use crate::utils::gguf_gpu::{
+            GpuRepackKind, RepackDst, gpu_repack_available, gpu_repack_band,
+            gpu_repack_supports_kind,
+        };
+        if d.path.as_os_str().is_empty()
+            || !gpu_repack_available()
+            || !gpu_repack_supports_kind(GpuRepackKind::Q6K)
+        {
+            return Ok(None);
+        }
+        let rows = d.rows()?;
+        let width = d.width()?;
+        let row_bytes = d.row_bytes()? as usize;
+        let info = GgufTensorInfo {
+            name: name.to_owned(),
+            n_dims: 2,
+            dims: vec![width as u64, rows as u64],
+            tensor_type: GgufTensorType::Q6K,
+            offset: 0,
+        };
+        let (mut dst, _) =
+            RepackDst::alloc_for_kind(&info, GpuRepackKind::Q6K, OutLayout::Tiled64)?;
+        let max_band_rows = ((MAX_READ_BYTES as usize / row_bytes.max(1)) / 64).max(1) * 64;
+        let band_rows = max_band_rows.min(4096).min(rows);
+        let (staging, ptr, staging_cap) =
+            MxArray::alloc_uninit(&[(band_rows * row_bytes) as i64], DType::Uint8)?;
+        let file = self.file(&d.path)?;
+        for row0 in (0..rows).step_by(band_rows) {
+            let take = (rows - row0).min(band_rows);
+            let byte_len = take * row_bytes;
+            if byte_len > staging_cap {
+                return Err(err("Q6_K Tiled64 repack staging overflow"));
+            }
+            let file_off = d.offset + (row0 as u64) * (row_bytes as u64);
+            // SAFETY: `ptr.0` owns `staging_cap >= byte_len` writable bytes,
+            // and the previous band's GPU eval completed before reuse.
+            let buf = unsafe { std::slice::from_raw_parts_mut(ptr.0, byte_len) };
+            file.read_exact_at(buf, file_off).map_err(err)?;
+            self.count_bytes_read(byte_len as u64);
+            dst = gpu_repack_band(
+                &staging,
+                0,
+                GpuRepackKind::Q6K,
+                OutLayout::Tiled64,
+                width as u32,
+                row0 as u32,
+                take as u32,
+                dst,
+            )?;
+            let eval_list: Vec<&MxArray> =
+                [Some(&dst.weight), dst.scales.as_ref(), dst.biases.as_ref()]
+                    .into_iter()
+                    .flatten()
+                    .collect();
+            MxArray::eval_arrays_with_context(&eval_list, "Qwen4 Q6_K Tiled64 repack band")?;
+        }
+        Ok(Some(
+            Weight {
+                values: dst.weight,
+                dense_bf16: None,
+                scales: dst.scales,
+                biases: dst.biases,
+                group: 16,
+                bits: 6,
+                mode: "q6k@t64".into(),
+                q8_symmetric_128: false,
+                qlinear: None,
+            }
+            .with_cached_qlinear(),
+        ))
     }
 
     pub(super) fn prepare_banks(
@@ -611,6 +854,13 @@ impl Store {
             {
                 return Ok(false);
             }
+            if is_q6k_t64_repack_candidate(&name, &d)
+                && let Some(bank) = self.prepare_q6k_t64_direct(&name, &d)?
+            {
+                self.install_bank(name, bank)?;
+                super::super::memory::maintain_freelist(self.plan.physical_bytes);
+                continue;
+            }
             let staging_rows = (MAX_READ_BYTES as usize / (d.width()? * 4)).clamp(1, 4096);
             // Share exact prepared-cache keys with streamed expert reads.
             // Otherwise full-bank loading creates overlapping 4096-row files
@@ -630,9 +880,45 @@ impl Store {
                 chunks.extend(self.read_expert_batch(batch)?);
             }
             let mut bank = Weight::concatenate_rows(&chunks)?;
-            if d.dense_projection_cache_bytes(&name)? != 0 {
+            if self.is_fixed_projection(&name, &d) && d.dense_projection_cache_bytes(&name)? != 0 {
                 bank.dense_bf16 = Some(bank.values.astype(DType::BFloat16)?);
-            } else if is_tiled64_repack_candidate(&name, &d) {
+            } else if (is_hc_inject_weight(&name) || is_ssm_beta_alpha_bf16_candidate(&name, &d))
+                && bank.scales.is_some()
+            {
+                bank = Weight {
+                    values: bank.dense_pending()?,
+                    dense_bf16: None,
+                    scales: None,
+                    biases: None,
+                    group: 0,
+                    bits: 0,
+                    mode: String::new(),
+                    q8_symmetric_128: false,
+                    qlinear: None,
+                };
+            } else if is_ple_conv_weight(&name)
+                && bank.scales.is_none()
+                && bank.values.dtype()? != DType::Float32
+            {
+                bank.values = bank.values.astype(DType::Float32)?;
+            } else if is_q6k_t64_repack_candidate(&name, &d)
+                && bank.mode == "q6k"
+                && let (Some(scales), Some(biases)) = (&bank.scales, &bank.biases)
+            {
+                bank = Weight {
+                    values: crate::models::quant_dispatch::kquant_tile_rows(&bank.values, 6)?,
+                    dense_bf16: None,
+                    scales: Some(crate::models::quant_dispatch::kquant_tile_rows(scales, 16)?),
+                    biases: Some(crate::models::quant_dispatch::kquant_tile_rows(biases, 1)?),
+                    group: bank.group,
+                    bits: bank.bits,
+                    mode: "q6k@t64".into(),
+                    q8_symmetric_128: false,
+                    qlinear: None,
+                }
+                .with_cached_qlinear();
+            } else if self.is_fixed_projection(&name, &d) && is_tiled64_repack_candidate(&name, &d)
+            {
                 bank = bank.try_into_tiled64()?;
             }
             let arrays: Vec<_> = if let Some(t64) = bank.tiled64_q8()? {
@@ -777,7 +1063,19 @@ impl Store {
             let width = d.width()?;
             let row_bytes = d.row_bytes()?;
             let bank_bytes = d.bank_bytes(&name)?;
-            let cache_bf16 = d.dense_projection_cache_bytes(&name)? != 0;
+            let cache_bf16 =
+                self.is_fixed_projection(&name, &d) && d.dense_projection_cache_bytes(&name)? != 0;
+            if ((is_hc_inject_weight(&name) || is_ssm_beta_alpha_bf16_candidate(&name, &d))
+                && d.is_gguf_quantized())
+                || (is_ple_conv_weight(&name)
+                    && matches!(
+                        d.encoding,
+                        Encoding::Gguf(GgufTensorType::F16 | GgufTensorType::BF16)
+                    ))
+            {
+                fallback_names.push(name);
+                continue;
+            }
 
             let route = match d.encoding {
                 Encoding::Gguf(ty) if !cache_bf16 => {
@@ -1345,8 +1643,27 @@ impl Store {
             if promoted_lazy {
                 bank.qlinear = None;
             }
-            if d.dense_projection_cache_bytes(&name)? != 0 {
+            if self.is_fixed_projection(&name, &d) && d.dense_projection_cache_bytes(&name)? != 0 {
                 bank.dense_bf16 = Some(bank.values.astype(DType::BFloat16)?);
+            } else if (is_hc_inject_weight(&name) || is_ssm_beta_alpha_bf16_candidate(&name, &d))
+                && bank.scales.is_some()
+            {
+                bank = Weight {
+                    values: bank.dense_pending()?,
+                    dense_bf16: None,
+                    scales: None,
+                    biases: None,
+                    group: 0,
+                    bits: 0,
+                    mode: String::new(),
+                    q8_symmetric_128: false,
+                    qlinear: None,
+                };
+            } else if is_ple_conv_weight(&name)
+                && bank.scales.is_none()
+                && bank.values.dtype()? != DType::Float32
+            {
+                bank.values = bank.values.astype(DType::Float32)?;
             }
             pending.push((name, bank, chunks));
             pending_bytes = pending_bytes.saturating_add(bank_bytes);
@@ -1518,8 +1835,8 @@ const MTP_EXPERT_BANKS: [&str; 2] = [
 ];
 
 /// A draft bank as the admission builds it: name, descriptor, rows, width,
-/// Q8 side dtype (none for a dense gather bank), bytes.
-pub(super) type MtpBankSpec = (&'static str, Tensor, usize, usize, Option<DType>, u64);
+/// Q8 side dtype (none for a dense gather bank or native GGUF quant), bytes.
+pub(super) type MtpBankSpec = (String, Tensor, usize, usize, Option<DType>, u64);
 
 impl Weight {
     fn quantize_q8(values: &MxArray, sides: DType) -> Result<Self> {
@@ -1565,27 +1882,48 @@ impl Weight {
 }
 
 impl Store {
+    pub(super) fn mtp_expert_bank_names(&self) -> Vec<String> {
+        if let Some(block) = self.inline_mtp_block {
+            vec![
+                format!("blk.{block}.ffn_gate_exps.weight"),
+                format!("blk.{block}.ffn_up_exps.weight"),
+                format!("blk.{block}.ffn_down_exps.weight"),
+            ]
+        } else {
+            MTP_EXPERT_BANKS.iter().map(|&n| n.to_owned()).collect()
+        }
+    }
+
     pub(in super::super) fn mtp_bank_bytes(&self) -> Result<u64> {
-        MTP_EXPERT_BANKS
+        if self.mtp_disabled {
+            return Ok(0);
+        }
+        self.mtp_expert_bank_names()
             .iter()
-            .filter_map(|name| self.banks.get(*name))
+            .filter_map(|name| self.banks.get(name))
             .try_fold(0u64, |n, w| Ok(n + w.bytes()?))
     }
 
     /// The MTP head's routed-expert banks in one layout. `wide` gives a bank
-    /// the affine expert GEMV refuses f32 sides. Empty without the head.
+    /// the affine expert GEMV refuses f32 sides. Empty without the head or when
+    /// MTP is disabled by an active DFlash2 draft.
     fn mtp_bank_specs(&self, wide: bool) -> Result<Vec<MtpBankSpec>> {
-        if MTP_EXPERT_BANKS
-            .iter()
-            .any(|name| !self.tensors.contains_key(*name))
-        {
+        if self.mtp_disabled {
             return Ok(Vec::new());
         }
-        MTP_EXPERT_BANKS
-            .iter()
-            .map(|&name| {
-                let d = self.descriptor(name)?.clone();
+        let names = self.mtp_expert_bank_names();
+        if names.iter().any(|name| !self.tensors.contains_key(name)) {
+            return Ok(Vec::new());
+        }
+        names
+            .into_iter()
+            .map(|name| {
+                let d = self.descriptor(&name)?.clone();
                 let (rows, width) = (d.rows()?, d.width()?);
+                if d.is_gguf_quantized() {
+                    let bytes = d.runtime_bytes()?;
+                    return Ok((name, d, rows, width, None, bytes));
+                }
                 // MLX affine quantization needs K % 32 == 0; a narrower expert
                 // (fixtures) stays a dense gather bank.
                 let f32_sides = wide && !Weight::affine_gemv_takes(width);
@@ -1597,7 +1935,15 @@ impl Store {
                 // Eighths of a byte per weight: a code byte, and a scale and
                 // a bias per 32 weights.
                 let eighths = match sides {
-                    None => 16,
+                    None => {
+                        if matches!(d.encoding, Encoding::Gguf(GgufTensorType::F32))
+                            || matches!(&d.encoding, Encoding::Safe(t) if t == "F32")
+                        {
+                            32
+                        } else {
+                            16
+                        }
+                    }
                     Some(DType::Float32) => 10,
                     Some(_) => 9,
                 };
@@ -1661,9 +2007,10 @@ impl Store {
         if self.mtp_bank_specs(false)?.is_empty() {
             return Ok(0);
         }
-        if MTP_EXPERT_BANKS
+        if self
+            .mtp_expert_bank_names()
             .iter()
-            .all(|name| self.banks.contains_key(*name))
+            .all(|name| self.banks.contains_key(name))
         {
             return self.mtp_bank_bytes();
         }
@@ -1686,7 +2033,7 @@ impl Store {
             }
         };
         for (name, bank) in built {
-            self.install_bank(name.into(), bank)?;
+            self.install_bank(name, bank)?;
         }
         super::super::memory::maintain_freelist(self.plan.physical_bytes);
         self.mtp_bank_bytes()
@@ -1695,6 +2042,9 @@ impl Store {
     /// The layout the draft banks are built in now: the f32 sides when they
     /// fit, else the f16 ones, else none.
     pub(super) fn mtp_bank_admission(&self) -> Result<Option<Vec<MtpBankSpec>>> {
+        if self.mtp_disabled {
+            return Ok(None);
+        }
         let allowance = self.mtp_bank_allowance()?;
         let pinned = self.protected_bytes + self.bank_bytes + self.slot_bytes;
         let room = self.cache_limit.saturating_sub(pinned);
@@ -1727,7 +2077,7 @@ impl Store {
         &mut self,
         specs: &[MtpBankSpec],
         admit: &mut impl FnMut(u64) -> Result<()>,
-    ) -> Result<Vec<(&'static str, Weight)>> {
+    ) -> Result<Vec<(String, Weight)>> {
         let mut built = Vec::with_capacity(specs.len());
         let mut held = 0u64;
         for (name, d, rows, width, sides, bytes) in specs {
@@ -1740,20 +2090,25 @@ impl Store {
             let chunk = (MAX_READ_BYTES as usize / (width * 4)).clamp(1, rows);
             let mut chunks = Vec::with_capacity(rows.div_ceil(chunk));
             for start in (0..rows).step_by(chunk) {
-                let values = d.import_rows(start, (rows - start).min(chunk))?.values;
-                let weight = if let Some(sides) = sides {
-                    Weight::quantize_q8(&values, *sides)?
+                let take = (rows - start).min(chunk);
+                let weight = if d.is_gguf_quantized() {
+                    d.import_rows(start, take)?
                 } else {
-                    Weight {
-                        values,
-                        dense_bf16: None,
-                        scales: None,
-                        biases: None,
-                        group: 0,
-                        bits: 0,
-                        mode: String::new(),
-                        q8_symmetric_128: false,
-                        qlinear: None,
+                    let values = d.import_rows(start, take)?.values;
+                    if let Some(sides) = sides {
+                        Weight::quantize_q8(&values, *sides)?
+                    } else {
+                        Weight {
+                            values,
+                            dense_bf16: None,
+                            scales: None,
+                            biases: None,
+                            group: 0,
+                            bits: 0,
+                            mode: String::new(),
+                            q8_symmetric_128: false,
+                            qlinear: None,
+                        }
                     }
                 };
                 let arrays: Vec<_> = [
@@ -1779,7 +2134,7 @@ impl Store {
             MxArray::eval_arrays_with_context(&arrays, "Qwen4 MTP expert bank")?;
             drop(chunks);
             held += bank.bytes()?;
-            built.push((*name, bank));
+            built.push((name.clone(), bank));
         }
         Ok(built)
     }
@@ -1806,33 +2161,47 @@ impl Store {
             })?;
         let rows = x.size()? / width as u64;
         // mlxfast TrackFastModel.moeForwardShared, MLXFAST-SHAREDFUSE.
-        // N=640 and N=1280 both use one K partition for these windows. Each
-        // 64-column NAX tile retains its inputs and accumulation order.
-        let wide_shared = if (512..=1024).contains(&rows)
-            && shape.last() == Some(&2560)
+        // Generalize across `H % 64 == 0, I % 64 == 0` (e.g. `2560/640` and
+        // `2048/512`): each 64-column NAX tile retains its inputs and
+        // accumulation order when gate + up are concatenated.
+        let wide_shared = if (512..=4096).contains(&rows)
+            && width >= 64
+            && width % 64 == 0
             && x.dtype()? == DType::BFloat16
             && first.ends_with(".ffn_gate_shexp.weight")
             && second.ends_with(".ffn_up_shexp.weight")
             && super::super::tf32_enabled()
             && unsafe { mlx_sys::mlx_metal_is_nax_available() }
         {
-            let eligible = |w: &Weight| -> Result<bool> {
-                Ok(w.mode == "affine"
-                    && w.bits == 8
-                    && w.group == 32
-                    && w.values.dtype()? == DType::Uint32
-                    && *w.values.shape()? == [640, 640]
-                    && w.scales.as_ref().is_some_and(|s| {
-                        s.dtype().ok() == Some(DType::Float16)
-                            && s.shape().is_ok_and(|shape| *shape == [640, 80])
-                    })
-                    && w.biases.as_ref().is_some_and(|b| {
-                        b.dtype().ok() == Some(DType::Float16)
-                            && b.shape().is_ok_and(|shape| *shape == [640, 80])
-                    }))
+            let k_words = width / 4;
+            let k_groups = width / 32;
+            let eligible = |w: &Weight| -> Result<Option<i64>> {
+                if w.mode != "affine"
+                    || w.bits != 8
+                    || w.group != 32
+                    || w.values.dtype()? != DType::Uint32
+                {
+                    return Ok(None);
+                }
+                let ws = w.values.shape()?;
+                if ws.len() != 2 || ws[0] < 64 || ws[0] % 64 != 0 || ws[1] != k_words {
+                    return Ok(None);
+                }
+                let n = ws[0];
+                let ok_sides = w.scales.as_ref().is_some_and(|s| {
+                    s.dtype().ok() == Some(DType::Float16)
+                        && s.shape().is_ok_and(|shape| *shape == [n, k_groups])
+                }) && w.biases.as_ref().is_some_and(|b| {
+                    b.dtype().ok() == Some(DType::Float16)
+                        && b.shape().is_ok_and(|shape| *shape == [n, k_groups])
+                });
+                Ok(ok_sides.then_some(n))
             };
             match (self.banks.get(first), self.banks.get(second)) {
-                (Some(a), Some(b)) => eligible(a)? && eligible(b)?,
+                (Some(a), Some(b)) => match (eligible(a)?, eligible(b)?) {
+                    (Some(na), Some(nb)) => na == nb,
+                    _ => false,
+                },
                 _ => false,
             }
         } else {
@@ -1846,8 +2215,11 @@ impl Store {
         if first.ends_with(".ssm_alpha.weight") && second.ends_with(".ssm_beta.weight") {
             return Ok((self.linear(first, x)?, self.linear(second, x)?));
         }
+        let is_indexer_qk =
+            first.ends_with(".indexer.q_proj.weight") && second.ends_with(".indexer.k_proj.weight");
         if rows <= 8
             || wide_shared
+            || (is_indexer_qk && rows <= 16)
             || (crate::accelerator::cuda_ops_available() && rows <= 16)
             || (super::super::cuda_qwen4_fast_enabled() && rows >= 17)
         {
@@ -1860,6 +2232,9 @@ impl Store {
             {
                 let storage_compatible = match (&a.scales, &b.scales) {
                     (Some(a), Some(b)) => a.dtype()? == b.dtype()?,
+                    (None, None) if is_indexer_qk => {
+                        a.bf16_matrix()?.is_some() && b.bf16_matrix()?.is_some()
+                    }
                     _ => false,
                 };
                 let compatible = storage_compatible
@@ -1928,6 +2303,64 @@ impl Store {
             }
         }
         Ok((self.linear(first, x)?, self.linear(second, x)?))
+    }
+
+    /// Prepare or fetch a 3-way fused Splash Tiled64 Q8_0 bank (e.g. QSA
+    /// `attn_q` + `attn_k` + `attn_v` -> `[N_q + N_k + N_v, H]`). Original
+    /// bank entries become zero-copy 64-row-aligned slices into the joined
+    /// allocation so persistent weight bytes do not grow.
+    pub(super) fn ensure_tiled64_triple_bank(
+        &mut self,
+        first: &str,
+        second: &str,
+        third: &str,
+    ) -> Result<Option<Arc<Weight>>> {
+        let key = (first.to_owned(), format!("{second}+{third}"));
+        if let Some(bank) = self.paired_banks.get(&key) {
+            return Ok(Some(bank.clone()));
+        }
+        let (Some(a), Some(b), Some(c)) = (
+            self.banks.get(first).cloned(),
+            self.banks.get(second).cloned(),
+            self.banks.get(third).cloned(),
+        ) else {
+            return Ok(None);
+        };
+        let (Some(ta), Some(tb), Some(tc)) = (a.tiled64_q8()?, b.tiled64_q8()?, c.tiled64_q8()?)
+        else {
+            return Ok(None);
+        };
+        if ta.k != tb.k || ta.k != tc.k {
+            return Ok(None);
+        }
+        let bytes = a.bytes()? + b.bytes()? + c.bytes()?;
+        if bytes > MAX_READ_BYTES * 3 {
+            return Ok(None);
+        }
+        let admitted = if self.plan.direct || self.slot_bank_budget.is_some() {
+            super::super::memory::admit_direct(bytes)
+        } else {
+            super::super::memory::admit(bytes)
+        };
+        if admitted.is_err() {
+            return Ok(None);
+        }
+        let (na, nb, nc) = (ta.n, tb.n, tc.n);
+        let joined = Arc::new(Weight::concatenate_rows(&[a, b, c])?);
+        if let Some(t64) = joined.tiled64_q8()? {
+            MxArray::eval_arrays_with_context(
+                &[t64.plane0, t64.meta, &joined.values],
+                "Qwen4 paired triple Tiled64 projection preparation",
+            )?;
+        }
+        self.banks
+            .insert(first.into(), Arc::new(joined.slice_rows(0, na)?));
+        self.banks
+            .insert(second.into(), Arc::new(joined.slice_rows(na, nb)?));
+        self.banks
+            .insert(third.into(), Arc::new(joined.slice_rows(na + nb, nc)?));
+        self.paired_banks.insert(key, joined.clone());
+        Ok(Some(joined))
     }
 }
 

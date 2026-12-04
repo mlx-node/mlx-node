@@ -312,7 +312,7 @@ fn install_draft_banks(store: &mut Store) -> u64 {
         let (rows, width, sides) = (rows as i64, width as i64, sides.unwrap());
         let lazy = |columns: i64, dtype| MxArray::zeros(&[rows, columns], Some(dtype)).unwrap();
         store.banks.insert(
-            name.into(),
+            name,
             Arc::new(Weight {
                 values: lazy(width / 4, DType::Uint32),
                 dense_bf16: None,

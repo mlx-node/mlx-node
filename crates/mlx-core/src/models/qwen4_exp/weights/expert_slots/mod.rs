@@ -17,8 +17,8 @@ use crate::utils::gguf_gpu::{
     gpu_repack_band, gpu_repack_supports_kind,
 };
 use crate::utils::gguf_read::{
-    Batch, PageCacheMode, READ_THREADS, ReadQueue, Reader, ReaderPool, Span, open_file,
-    plan_ranges, plan_reads, set_nocache,
+    Batch, CHUNK_BYTES, PageCacheMode, READ_THREADS, ReadQueue, Reader, ReaderPool, Span,
+    open_file, plan_ranges, plan_reads, set_nocache,
 };
 #[cfg(not(target_os = "macos"))]
 use cuda::{StagingOwner, allocate_slot_banks, staging_buffer};
@@ -27,7 +27,7 @@ use metal::{StagingOwner, allocate_slot_banks, staging_buffer};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 /// Whether this host supports GPU-resident direct expert banks (Metal and CUDA
 /// both use GPU repack kernels for `Q4_K`, `Q5_K`, `Q5_1`, `Q8_0Bias`, falling
@@ -37,22 +37,20 @@ pub(in super::super) fn direct_residency_available() -> bool {
         || crate::accelerator::host_has_cuda()
 }
 
-const DIRECT_READ_BYTES: usize = 8 << 20;
+const DIRECT_READ_BYTES: usize = 64 << 20;
 #[cfg(not(target_os = "macos"))]
-const DIRECT_READ_BYTES_CUDA: usize = 64 << 20;
+const DIRECT_READ_CHUNK_BYTES_CUDA: usize = 8 << 20;
 const DIRECT_STAGING_SLOTS: usize = 4;
 
-/// Per-window staging size for whole-store direct expert fills: 64 MiB on
-/// CUDA (4 x 64 MiB = 256 MiB reusable ring) and 8 MiB on macOS Metal
-/// (untouched). Individual `gguf_read::Reader` worker chunks stay at
-/// `DIRECT_READ_BYTES` (8 MiB) so all 8 reader threads saturate NVMe queues
-/// in parallel within every 64 MiB window.
-fn direct_read_bytes() -> usize {
+/// Per-worker chunk size for `gguf_read::Reader` during direct expert fills:
+/// 8 MiB on CUDA so all 8 reader threads saturate NVMe queues in parallel
+/// within every 64 MiB window, and `CHUNK_BYTES` (16 MiB) on macOS Metal.
+fn direct_read_chunk_bytes() -> usize {
     #[cfg(not(target_os = "macos"))]
     if crate::accelerator::host_has_cuda() {
-        return DIRECT_READ_BYTES_CUDA;
+        return DIRECT_READ_CHUNK_BYTES_CUDA;
     }
-    DIRECT_READ_BYTES
+    CHUNK_BYTES
 }
 /// A slot fill's batch: the bytes of one staging buffer of its ring.
 const FILL_BATCH_BYTES: usize = 64 << 20;
@@ -65,15 +63,141 @@ fn slot_bank_budget_for(cap: u64, routed: u64, largest_layer: u64) -> u64 {
         as u64
 }
 
-/// The fused expert kernels' bank contract (K-quant gate/up, affine down).
+/// The fused expert kernels' bank contract: K-quant `gate`/`up` (`q4k`/`q5k`/`q6k`,
+/// matching mode/bits/group), and affine (`Q5_1`/`Q8_0`) or K-quant (`q4k`/`q5k`/`q6k`)
+/// `down`.
 fn fused_bank_modes(banks: &[Arc<Weight>; 3]) -> bool {
-    matches!(banks[0].mode.as_str(), "q4k" | "q5k")
+    let is_kquant = |w: &Weight| {
+        matches!(
+            (w.mode.as_str(), w.bits, w.group),
+            ("q4k", 4, 32) | ("q5k", 5, 32) | ("q6k", 6, 16)
+        )
+    };
+    let is_down = |w: &Weight| {
+        is_kquant(w) || matches!((w.mode.as_str(), w.bits, w.group), ("affine", 5 | 8, 32))
+    };
+    is_kquant(&banks[0])
         && banks[1].mode == banks[0].mode
-        && banks[2].mode == "affine"
-        && matches!(banks[2].bits, 5 | 8)
+        && banks[1].bits == banks[0].bits
+        && banks[1].group == banks[0].group
+        && is_down(&banks[2])
         && banks
             .iter()
-            .all(|w| w.group == 32 && w.scales.is_some() && w.biases.is_some())
+            .all(|w| w.scales.is_some() && w.biases.is_some())
+}
+
+fn moe_tiled64_env_enabled(legacy_env: Option<&str>) -> bool {
+    !legacy_env
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes" | "on"))
+}
+
+/// Whether Metal K-quant routed experts (`Q4_K`, `Q5_K`, `Q6_K`) should be
+/// GPU-repacked in Splash `OutLayout::Tiled64` and exposed via the 3D
+/// self-describing shape contract consumed by `Qwen4GroupedMoe` and
+/// `Qwen4PrefillMoe`.
+///
+/// Active by default on macOS Metal GPU unless `MLX_QWEN4_PREFILL_MOE_LEGACY=1`
+/// (legacy prefill fallback expects 2D row-major banks). Always disabled on
+/// CUDA and CPU-only builds.
+fn moe_tiled64_enabled() -> bool {
+    if !cfg!(target_os = "macos")
+        || !crate::accelerator::metal_ops_available()
+        || !crate::engine::persistence::compiled_forward_backend_available()
+        || !gpu_repack_available()
+    {
+        return false;
+    }
+    let legacy_env = std::env::var("MLX_QWEN4_PREFILL_MOE_LEGACY").ok();
+    moe_tiled64_env_enabled(legacy_env.as_deref())
+}
+
+fn is_kquant_tiled64_kind(kind: GpuRepackKind) -> bool {
+    matches!(
+        kind,
+        GpuRepackKind::Q4K | GpuRepackKind::Q5K | GpuRepackKind::Q6K
+    )
+}
+
+/// Zero-copy 3D reshape of a Metal `OutLayout::Tiled64` repacked K-quant
+/// routed-expert bank to match the self-describing 3D shape contract consumed
+/// by `Qwen4GroupedMoe` and `Qwen4PrefillMoe`:
+/// - `values` (`uint32`):  `[E * (N / 64), K / 32, 64 * unit_words]`
+/// - `scales` (`u8`/`i8`): `[E * (N / 64), K / 256, 64 * 16]`
+/// - `biases` (`float16`): `[E * (N / 64), K / 256, 64 * b_per_sb]`
+///
+/// `unit_words = 4` (Q4_K), `5` (Q5_K), `6` (Q6_K);
+/// `b_per_sb   = 2` (Q4_K/Q5_K), `1` (Q6_K).
+fn reshape_tiled64_bank(weight: &Weight, k: usize) -> Result<Weight> {
+    let (unit_words, b_per_sb): (i64, i64) = match weight.mode.as_str() {
+        "q4k" => (4, 2),
+        "q5k" => (5, 2),
+        "q6k" => (6, 1),
+        other => {
+            return Err(err(format!(
+                "Qwen4 Tiled64 routed bank requires K-quant mode (q4k/q5k/q6k), got '{other}'"
+            )));
+        }
+    };
+    if k == 0 || !k.is_multiple_of(256) {
+        return Err(err(format!(
+            "Qwen4 Tiled64 routed bank width {k} must be a positive multiple of 256"
+        )));
+    }
+    let val_shape = weight.values.shape()?;
+    if val_shape.len() != 2 {
+        return Err(err(format!(
+            "Qwen4 Tiled64 routed bank values must be 2D before publish, got {:?}",
+            &*val_shape
+        )));
+    }
+    let total_rows = val_shape[0];
+    if total_rows <= 0 || total_rows % 64 != 0 {
+        return Err(err(format!(
+            "Qwen4 Tiled64 routed bank rows {total_rows} must be a positive multiple of 64"
+        )));
+    }
+    let tiles = total_rows / 64;
+    let k_i64 = k as i64;
+    let expected_w_cols = (k_i64 / 32) * unit_words;
+    if val_shape[1] != expected_w_cols {
+        return Err(err(format!(
+            "Qwen4 Tiled64 routed bank values cols {} != expected {expected_w_cols}",
+            val_shape[1]
+        )));
+    }
+    let scales = weight
+        .scales
+        .as_ref()
+        .ok_or_else(|| err("Qwen4 Tiled64 routed bank missing scales"))?;
+    let biases = weight
+        .biases
+        .as_ref()
+        .ok_or_else(|| err("Qwen4 Tiled64 routed bank missing biases"))?;
+    let sc_shape = scales.shape()?;
+    let bi_shape = biases.shape()?;
+    if *sc_shape != [total_rows, k_i64 / 16] {
+        return Err(err(format!(
+            "Qwen4 Tiled64 routed bank scales shape {:?} != [{total_rows}, {}]",
+            &*sc_shape,
+            k_i64 / 16
+        )));
+    }
+    if *bi_shape != [total_rows, (k_i64 / 256) * b_per_sb] {
+        return Err(err(format!(
+            "Qwen4 Tiled64 routed bank biases shape {:?} != [{total_rows}, {}]",
+            &*bi_shape,
+            (k_i64 / 256) * b_per_sb
+        )));
+    }
+    let mut reshaped = weight.clone();
+    reshaped.values = weight
+        .values
+        .reshape(&[tiles, k_i64 / 32, 64 * unit_words])?;
+    reshaped.scales = Some(scales.reshape(&[tiles, k_i64 / 256, 64 * 16])?);
+    reshaped.biases = Some(biases.reshape(&[tiles, k_i64 / 256, 64 * b_per_sb])?);
+    Ok(reshaped)
 }
 
 pub(super) struct ExpertSlots {
@@ -224,6 +348,7 @@ struct DirectRequest {
     rows: usize,
     k: usize,
     kind: GpuRepackKind,
+    layout: OutLayout,
 }
 
 struct DirectRun<'r> {
@@ -243,17 +368,21 @@ struct DirectRun<'r> {
 
 impl DirectRun<'_> {
     fn admission(&self) -> Result<()> {
-        while self
+        if self.stop.is_some_and(|stop| stop.load(Ordering::Acquire)) {
+            return Err(err("Qwen4 direct GGUF fill stopped"));
+        }
+        // Yield briefly instead of sleeping until `rows_pending == 0`: on
+        // `plan.direct`, Turn 1 can queue tens of thousands of cold PLE rows
+        // upfront while actively blocked in `wait_direct_layer`, so sleeping
+        // until `rows_pending == 0` starves `DirectFill`.
+        if self
             .rows
             .is_some_and(|rows| rows.load(Ordering::Acquire) > 0)
         {
+            std::thread::yield_now();
             if self.stop.is_some_and(|stop| stop.load(Ordering::Acquire)) {
                 return Err(err("Qwen4 direct GGUF fill stopped"));
             }
-            std::thread::sleep(Duration::from_micros(100));
-        }
-        if self.stop.is_some_and(|stop| stop.load(Ordering::Acquire)) {
-            return Err(err("Qwen4 direct GGUF fill stopped"));
         }
         Ok(())
     }
@@ -363,7 +492,7 @@ impl DirectRun<'_> {
             return self.cpu_repack_batch(w);
         }
         let (staging, _) = &self.staging[w % self.staging.len()];
-        let mut outputs = Vec::new();
+        let mut touched = [false; 3];
         for band in &self.batches[w].bands {
             let request = &self.requests[band.tensor];
             let current = Arc::clone(&self.slots.banks[request.part]);
@@ -387,7 +516,7 @@ impl DirectRun<'_> {
                 staging,
                 band.src_off as u64,
                 request.kind,
-                OutLayout::RowMajor,
+                request.layout,
                 k,
                 row0,
                 rows,
@@ -399,14 +528,21 @@ impl DirectRun<'_> {
                     self.slots.names[request.part], request.slot, row0, rows
                 ))
             })?;
-            outputs.push(next.weight.clone());
-            outputs.extend(next.scales.iter().cloned());
-            outputs.extend(next.biases.iter().cloned());
             let mut weight = current.as_ref().clone();
             weight.values = next.weight;
             weight.scales = next.scales;
             weight.biases = next.biases;
             self.slots.banks[request.part] = Arc::new(weight);
+            touched[request.part] = true;
+        }
+        let mut outputs = Vec::with_capacity(9);
+        for (part, was_touched) in touched.into_iter().enumerate() {
+            if was_touched {
+                let bank = &self.slots.banks[part];
+                outputs.push(bank.values.clone());
+                outputs.extend(bank.scales.iter().cloned());
+                outputs.extend(bank.biases.iter().cloned());
+            }
         }
         Ok(outputs)
     }
@@ -439,6 +575,12 @@ impl DirectRun<'_> {
         for band in &batch.bands {
             let request = &self.requests[band.tensor];
             let part = request.part;
+            if request.layout == OutLayout::Tiled64 {
+                return Err(err(format!(
+                    "Qwen4 direct GGUF {} Tiled64 layout requires Metal GPU repack",
+                    self.slots.names[part]
+                )));
+            }
             let dst = match bank_ptrs[part] {
                 Some(ptrs) => ptrs,
                 None => {
@@ -611,11 +753,13 @@ struct DirectFillStats {
 struct DirectLayerJob {
     layer: usize,
     descriptors: [Tensor; 3],
+    layouts: [OutLayout; 3],
     slots: ExpertSlots,
 }
 
 struct DirectFillMessage {
     layer: usize,
+    layouts: [OutLayout; 3],
     stats: DirectFillStats,
     error: Option<String>,
 }
@@ -667,6 +811,7 @@ impl DirectFill {
                         Err(error) => {
                             let _ = sender.send(DirectFillMessage {
                                 layer: first_layer,
+                                layouts: [OutLayout::RowMajor; 3],
                                 stats: DirectFillStats::default(),
                                 error: Some(error.to_string()),
                             });
@@ -678,6 +823,7 @@ impl DirectFill {
                         Err(error) => {
                             let _ = sender.send(DirectFillMessage {
                                 layer: first_layer,
+                                layouts: [OutLayout::RowMajor; 3],
                                 stats: DirectFillStats::default(),
                                 error: Some(error.to_string()),
                             });
@@ -689,6 +835,7 @@ impl DirectFill {
                             if let Err(error) = set_nocache(file) {
                                 let _ = sender.send(DirectFillMessage {
                                     layer: first_layer,
+                                    layouts: [OutLayout::RowMajor; 3],
                                     stats: DirectFillStats::default(),
                                     error: Some(format!(
                                         "Failed to set GGUF page-cache policy on '{}': {error}",
@@ -702,67 +849,197 @@ impl DirectFill {
                     let file_refs: Vec<&File> = files.iter().collect();
                     #[cfg(test)]
                     worker_live.fill_hold.wait();
-                    #[cfg(not(target_os = "macos"))]
-                    {
-                        run_direct_fill_jobs(
-                            jobs,
-                            &source,
-                            &file_refs,
-                            &sender,
-                            &worker_stop,
-                            &rows,
-                            &worker_live,
-                        );
+                    if worker_stop.load(Ordering::Acquire) || jobs.is_empty() {
+                        return;
                     }
-                    #[cfg(target_os = "macos")]
-                    for mut job in jobs {
+                    if let Err(error) = source
+                        .verify_path()
+                        .and_then(|()| source.verify(&file_refs))
+                    {
+                        let _ = sender.send(DirectFillMessage {
+                            layer: first_layer,
+                            layouts: [OutLayout::RowMajor; 3],
+                            stats: DirectFillStats::default(),
+                            error: Some(error.to_string()),
+                        });
+                        return;
+                    }
+                    // Pre-plan all layers (3 coalesced tensors/layer) so we can size and
+                    // allocate ONE reusable staging ring and ONE Reader pool across all layers.
+                    let mut planned = Vec::with_capacity(jobs.len());
+                    for job in jobs {
                         if worker_stop.load(Ordering::Acquire) {
                             return;
                         }
                         let layer = job.layer;
                         let experts: Vec<u32> = (0..job.slots.occupants.len() as u32).collect();
                         let chosen: Vec<usize> = (0..experts.len()).collect();
-                        let result = fill_direct(
+                        match plan_direct_layer(
                             &source,
-                            &file_refs,
                             &job.descriptors,
-                            &mut job.slots,
+                            &job.slots,
                             &experts,
                             &chosen,
-                            Some(&worker_stop),
-                            Some(&rows),
-                        );
-                        let mut stats = DirectFillStats::default();
-                        let mut error = None;
-                        match result {
-                            Ok(filled) => {
-                                stats = filled;
-                                worker_live
-                                    .direct_filled_layers
-                                    .fetch_add(1, Ordering::AcqRel);
+                            &job.layouts,
+                            true,
+                        ) {
+                            Ok(plan) => planned.push((job, plan)),
+                            Err(error) => {
+                                let _ = sender.send(DirectFillMessage {
+                                    layer,
+                                    layouts: [OutLayout::RowMajor; 3],
+                                    stats: DirectFillStats::default(),
+                                    error: Some(error.to_string()),
+                                });
+                                return;
                             }
-                            Err(failure) => {
-                                if worker_stop.load(Ordering::Acquire) {
-                                    return;
-                                }
-                                error = Some(failure.to_string());
-                            }
-                        }
-                        let failed = error.is_some();
-                        if sender
-                            .send(DirectFillMessage {
-                                layer,
-                                stats,
-                                error,
-                            })
-                            .is_err()
-                        {
-                            return;
-                        }
-                        if failed {
-                            return;
                         }
                     }
+                    let ring_slot_len = planned
+                        .iter()
+                        .flat_map(|(_, plan)| plan.batches.iter().map(|b| b.len))
+                        .max()
+                        .unwrap_or(0);
+                    let ring_slots = planned
+                        .iter()
+                        .map(|(_, plan)| plan.batches.len())
+                        .max()
+                        .unwrap_or(0)
+                        .min(DIRECT_STAGING_SLOTS);
+                    if ring_slots == 0 || ring_slot_len == 0 {
+                        let _ = sender.send(DirectFillMessage {
+                            layer: first_layer,
+                            layouts: [OutLayout::RowMajor; 3],
+                            stats: DirectFillStats::default(),
+                            error: Some("Qwen4 direct GGUF fill has no read windows".into()),
+                        });
+                        return;
+                    }
+                    // Keep the aligned backing allocations alive until the scoped reader
+                    // threads exit and every GPU repack eval completes.
+                    let mut _staging_owners = Vec::with_capacity(ring_slots);
+                    let mut staging = Vec::with_capacity(ring_slots);
+                    for _ in 0..ring_slots {
+                        match staging_buffer(ring_slot_len) {
+                            Ok((bank, array, ptr)) => {
+                                _staging_owners.push(bank);
+                                staging.push((array, ptr));
+                            }
+                            Err(error) => {
+                                let _ = sender.send(DirectFillMessage {
+                                    layer: first_layer,
+                                    layouts: [OutLayout::RowMajor; 3],
+                                    stats: DirectFillStats::default(),
+                                    error: Some(error.to_string()),
+                                });
+                                return;
+                            }
+                        }
+                    }
+                    let read_at = match DirectGgufReader::new(&source, &file_refs) {
+                        Ok(read_at) => read_at,
+                        Err(error) => {
+                            let _ = sender.send(DirectFillMessage {
+                                layer: first_layer,
+                                layouts: [OutLayout::RowMajor; 3],
+                                stats: DirectFillStats::default(),
+                                error: Some(error.to_string()),
+                            });
+                            return;
+                        }
+                    };
+                    std::thread::scope(|scope| {
+                        let reader = Reader::start(
+                            scope,
+                            &read_at,
+                            &source.shards[0].path,
+                            READ_THREADS,
+                            direct_read_chunk_bytes(),
+                        );
+                        let mut next_ticket = 0u64;
+                        for (mut job, mut plan) in planned {
+                            if worker_stop.load(Ordering::Acquire) {
+                                reader.stop();
+                                reader.wait_all_issued();
+                                return;
+                            }
+                            let layer = job.layer;
+                            let slot_count = plan.batches.len().min(staging.len());
+                            let layer_result = (|| -> Result<DirectFillStats> {
+                                source.verify_path()?;
+                                source.verify(&file_refs)?;
+                                let first_ticket = next_ticket;
+                                next_ticket = next_ticket.wrapping_add(plan.batches.len() as u64);
+                                let mut run = DirectRun {
+                                    reader: &reader,
+                                    first_ticket,
+                                    source: &source,
+                                    requests: &plan.requests,
+                                    batches: &plan.batches,
+                                    staging: &staging[..slot_count],
+                                    slots: &mut job.slots,
+                                    stop: Some(&worker_stop),
+                                    rows: Some(&rows),
+                                    #[cfg(test)]
+                                    fail_batch: None,
+                                };
+                                let result = run.all();
+                                if result.is_err() {
+                                    // Drain pending reads and finish any already-encoded GPU bands
+                                    // before unpublishing or dropping staging.
+                                    reader.stop();
+                                    reader.wait_all_issued();
+                                    crate::array::memory::synchronize();
+                                }
+                                result?;
+                                source.verify(&file_refs)?;
+                                plan.stats.read_bytes =
+                                    plan.batches.iter().map(|b| b.len as u64).sum();
+                                #[cfg(test)]
+                                plan.stats.windows.extend(
+                                    plan.batches
+                                        .iter()
+                                        .flat_map(|b| b.reads.iter().map(|r| (r.file_off, r.len))),
+                                );
+                                Ok(plan.stats)
+                            })();
+                            let mut stats = DirectFillStats::default();
+                            let mut error = None;
+                            match layer_result {
+                                Ok(filled) => {
+                                    stats = filled;
+                                    worker_live
+                                        .direct_filled_layers
+                                        .fetch_add(1, Ordering::AcqRel);
+                                }
+                                Err(failure) => {
+                                    reader.stop();
+                                    reader.wait_all_issued();
+                                    if worker_stop.load(Ordering::Acquire) {
+                                        return;
+                                    }
+                                    error = Some(failure.to_string());
+                                }
+                            }
+                            let failed = error.is_some();
+                            if sender
+                                .send(DirectFillMessage {
+                                    layer,
+                                    layouts: job.layouts,
+                                    stats,
+                                    error,
+                                })
+                                .is_err()
+                            {
+                                reader.stop();
+                                reader.wait_all_issued();
+                                return;
+                            }
+                            if failed {
+                                return;
+                            }
+                        }
+                    });
                 };
                 run();
                 worker_live
@@ -799,15 +1076,105 @@ impl Drop for DirectFill {
 
 /// The repack requests of `experts` going to `chosen` slots, and the source
 /// range of each (its logical offset in `infos`).
+///
+/// When `coalesce_whole` is true (band-splitting `plan_reads` path) and
+/// `experts`/`chosen` are identity contiguous `0..n`, coalesces each part into
+/// ONE whole-tensor `GgufTensorInfo` + `DirectRequest` (3 tensors/layer instead
+/// of `3 * experts`), cutting Metal repack dispatches by ~250×.
 fn direct_requests(
     source: &DirectGgufSource,
     descriptors: &[Tensor; 3],
     slots: &ExpertSlots,
     experts: &[u32],
     chosen: &[usize],
+    layouts: &[OutLayout; 3],
+    coalesce_whole: bool,
 ) -> Result<(Vec<DirectRequest>, Vec<GgufTensorInfo>, DirectFillStats)> {
     if experts.len() != chosen.len() || experts.is_empty() {
         return Err(err("Qwen4 direct GGUF fill has an invalid expert batch"));
+    }
+    let is_identity_contiguous = coalesce_whole
+        && experts.iter().enumerate().all(|(i, &e)| e as usize == i)
+        && chosen.iter().enumerate().all(|(i, &s)| s == i)
+        && descriptors.iter().enumerate().all(|(part, tensor)| {
+            tensor.shape.len() >= 2
+                && tensor.shape[0] >= experts.len()
+                && slots.rows[part] > 0
+                && experts.len() <= slots.occupants.len()
+                && tensor.rows().is_ok_and(|total| {
+                    experts
+                        .len()
+                        .checked_mul(slots.rows[part])
+                        .is_some_and(|need| need <= total && u32::try_from(need).is_ok())
+                })
+        });
+    if is_identity_contiguous {
+        let mut requests = Vec::with_capacity(3);
+        let mut infos = Vec::with_capacity(3);
+        let mut stats = DirectFillStats::default();
+        for (part, tensor) in descriptors.iter().enumerate() {
+            let (ty, kind) = tensor
+                .direct_kind()
+                .ok_or_else(|| err("Qwen4 direct GGUF fill lost its repack route"))?;
+            let k = tensor.width()?;
+            let total_rows = experts
+                .len()
+                .checked_mul(slots.rows[part])
+                .ok_or_else(|| err("Qwen4 direct GGUF coalesced row count overflow"))?;
+            let row_bytes = tensor.row_bytes()?;
+            let bytes = row_bytes
+                .checked_mul(total_rows as u64)
+                .filter(|&b| b <= tensor.bytes)
+                .ok_or_else(|| err("Qwen4 direct GGUF coalesced byte range overflow"))?;
+            let shard = source
+                .shards
+                .iter()
+                .find(|shard| shard.path == tensor.path)
+                .ok_or_else(|| {
+                    err(format!(
+                        "Qwen4 direct GGUF tensor '{}' has no source shard",
+                        slots.names[part]
+                    ))
+                })?;
+            if tensor
+                .offset
+                .checked_add(bytes)
+                .is_none_or(|end| end > shard.len)
+            {
+                return Err(err(format!(
+                    "Qwen4 direct GGUF tensor '{}' exceeds shard bounds",
+                    slots.names[part]
+                )));
+            }
+            let offset = shard
+                .base
+                .checked_add(tensor.offset)
+                .ok_or_else(|| err("Qwen4 direct GGUF logical tensor offset overflow"))?;
+            stats.source_bytes = stats.source_bytes.saturating_add(bytes);
+            let bank_bytes = if experts.len() == tensor.shape[0] {
+                tensor.runtime_bytes()?
+            } else {
+                (tensor.runtime_bytes()? / tensor.shape[0] as u64)
+                    .saturating_mul(experts.len() as u64)
+            };
+            stats.bank_bytes = stats.bank_bytes.saturating_add(bank_bytes);
+            infos.push(GgufTensorInfo {
+                name: slots.names[part].clone(),
+                n_dims: 2,
+                dims: vec![k as u64, total_rows as u64],
+                tensor_type: ty,
+                offset,
+            });
+            requests.push(DirectRequest {
+                part,
+                slot: 0,
+                rows: total_rows,
+                k,
+                kind,
+                layout: layouts[part],
+            });
+        }
+        return Ok((requests, infos, stats));
     }
     let mut requests = Vec::with_capacity(experts.len() * 3);
     let mut infos = Vec::with_capacity(experts.len() * 3);
@@ -830,6 +1197,12 @@ fn direct_requests(
                         slots.names[part]
                     ))
                 })?;
+            if offset.checked_add(bytes).is_none_or(|end| end > shard.len) {
+                return Err(err(format!(
+                    "Qwen4 direct GGUF tensor '{}' exceeds shard bounds",
+                    slots.names[part]
+                )));
+            }
             let offset = shard
                 .base
                 .checked_add(offset)
@@ -851,10 +1224,60 @@ fn direct_requests(
                 rows,
                 k: tensor.width()?,
                 kind,
+                layout: layouts[part],
             });
         }
     }
     Ok((requests, infos, stats))
+}
+
+struct PlannedDirectLayer {
+    requests: Vec<DirectRequest>,
+    batches: Vec<Batch>,
+    stats: DirectFillStats,
+}
+
+fn plan_direct_layer(
+    source: &DirectGgufSource,
+    descriptors: &[Tensor; 3],
+    slots: &ExpertSlots,
+    experts: &[u32],
+    chosen: &[usize],
+    layouts: &[OutLayout; 3],
+    coalesce_whole: bool,
+) -> Result<PlannedDirectLayer> {
+    let (requests, infos, stats) = direct_requests(
+        source,
+        descriptors,
+        slots,
+        experts,
+        chosen,
+        layouts,
+        coalesce_whole,
+    )?;
+    let header = GgufFile {
+        version: 3,
+        tensor_count: infos.len() as u64,
+        metadata: HashMap::new(),
+        tensors: infos,
+        alignment: 32,
+        data_offset: 0,
+    };
+    let batches: Vec<Batch> = plan_reads(&header, source.len, DIRECT_READ_BYTES, &|index| {
+        if requests[index].layout == OutLayout::Tiled64 {
+            64
+        } else {
+            1
+        }
+    })?
+    .into_iter()
+    .map(Batch::from)
+    .collect();
+    Ok(PlannedDirectLayer {
+        requests,
+        batches,
+        stats,
+    })
 }
 
 /// Extract writable destination pointers for a settled expert bank allocated
@@ -890,315 +1313,10 @@ fn bank_dst_ptrs(bank: &Weight, k: usize) -> Result<DstPtrs> {
     })
 }
 
-/// True when `experts` / `chosen` fill every expert slot `0..num_experts` of
-/// `slots` in identity order from contiguous 3-D expert tensors.
-#[cfg(not(target_os = "macos"))]
-fn can_coalesce_whole_layer(
-    descriptors: &[Tensor; 3],
-    slots: &ExpertSlots,
-    experts: &[u32],
-    chosen: &[usize],
-) -> bool {
-    if experts.is_empty() || experts.len() != chosen.len() || experts.len() != slots.occupants.len()
-    {
-        return false;
-    }
-    if !experts
-        .iter()
-        .zip(chosen)
-        .enumerate()
-        .all(|(i, (&e, &s))| e as usize == i && s == i)
-    {
-        return false;
-    }
-    descriptors.iter().enumerate().all(|(part, tensor)| {
-        tensor.shape.len() == 3
-            && tensor.shape[0] == experts.len()
-            && tensor.shape[1] == slots.rows[part]
-            && experts
-                .len()
-                .checked_mul(slots.rows[part])
-                .is_some_and(|total| u32::try_from(total).is_ok())
-    })
-}
-
-/// Coalesce a contiguous whole-layer identity fill (`0..num_experts` into
-/// slots `0..num_experts`) into 3 whole-tensor `GgufTensorInfo` entries
-/// (gate, up, down) instead of `3 * num_experts` per-expert entries.
-/// Only used with `plan_reads` (which splits tensors into row bands across
-/// read windows); partial slot fills (`plan_ranges`) keep per-expert spans.
-#[cfg(not(target_os = "macos"))]
-fn direct_requests_coalesced(
-    source: &DirectGgufSource,
-    descriptors: &[Tensor; 3],
-    slots: &ExpertSlots,
-    experts: &[u32],
-    chosen: &[usize],
-) -> Result<(Vec<DirectRequest>, Vec<GgufTensorInfo>, DirectFillStats)> {
-    if !can_coalesce_whole_layer(descriptors, slots, experts, chosen) {
-        return direct_requests(source, descriptors, slots, experts, chosen);
-    }
-    let mut requests = Vec::with_capacity(3);
-    let mut infos = Vec::with_capacity(3);
-    let mut stats = DirectFillStats::default();
-    for (part, tensor) in descriptors.iter().enumerate() {
-        let (ty, kind) = tensor
-            .direct_kind()
-            .ok_or_else(|| err("Qwen4 direct GGUF fill lost its repack route"))?;
-        let total_rows = experts
-            .len()
-            .checked_mul(slots.rows[part])
-            .ok_or_else(|| err("Qwen4 direct GGUF whole-layer row count overflow"))?;
-        if tensor.rows()? != total_rows {
-            return direct_requests(source, descriptors, slots, experts, chosen);
-        }
-        let width = tensor.width()?;
-        let shard = source
-            .shards
-            .iter()
-            .find(|shard| shard.path == tensor.path)
-            .ok_or_else(|| {
-                err(format!(
-                    "Qwen4 direct GGUF tensor '{}' has no source shard",
-                    slots.names[part]
-                ))
-            })?;
-        if tensor
-            .offset
-            .checked_add(tensor.bytes)
-            .is_none_or(|end| end > shard.len)
-        {
-            return Err(err(format!(
-                "Qwen4 direct GGUF tensor '{}' exceeds shard bounds",
-                slots.names[part]
-            )));
-        }
-        let offset = shard
-            .base
-            .checked_add(tensor.offset)
-            .ok_or_else(|| err("Qwen4 direct GGUF logical tensor offset overflow"))?;
-        let info = GgufTensorInfo {
-            name: slots.names[part].clone(),
-            n_dims: 2,
-            dims: vec![width as u64, total_rows as u64],
-            tensor_type: ty,
-            offset,
-        };
-        if info.data_size()? != tensor.bytes {
-            return direct_requests(source, descriptors, slots, experts, chosen);
-        }
-        stats.source_bytes = stats.source_bytes.saturating_add(tensor.bytes);
-        stats.bank_bytes = stats.bank_bytes.saturating_add(tensor.runtime_bytes()?);
-        infos.push(info);
-        requests.push(DirectRequest {
-            part,
-            slot: 0,
-            rows: total_rows,
-            k: width,
-            kind,
-        });
-    }
-    Ok((requests, infos, stats))
-}
-
-/// Whole-store direct fill across all layers using ONE persistent 8-thread
-/// `gguf_read::Reader`, ONE reusable 4-slot aligned staging ring (up to 4 x 64
-/// MiB = 256 MiB on CUDA), coalesced 3-tensor identity requests per layer, and
-/// zero inter-layer `memory::synchronize()` stalls on success (`DirectRun::all`
-/// already completes each layer's final `eval_arrays_with_context`).
-#[cfg(not(target_os = "macos"))]
-fn run_direct_fill_jobs(
-    jobs: Vec<DirectLayerJob>,
-    source: &DirectGgufSource,
-    file_refs: &[&File],
-    sender: &mpsc::Sender<DirectFillMessage>,
-    worker_stop: &AtomicBool,
-    rows: &AtomicUsize,
-    worker_live: &super::super::live::Live,
-) {
-    let first_layer = jobs.first().map_or(0, |job| job.layer);
-    let send_error = |layer: usize, error: Error| {
-        if !worker_stop.load(Ordering::Acquire) {
-            let _ = sender.send(DirectFillMessage {
-                layer,
-                stats: DirectFillStats::default(),
-                error: Some(error.to_string()),
-            });
-        }
-    };
-    if jobs.is_empty() {
-        return;
-    }
-    if let Err(error) = source.verify_path().and_then(|()| source.verify(file_refs)) {
-        send_error(first_layer, error);
-        return;
-    }
-    let read_bytes = direct_read_bytes();
-    struct PlannedLayer {
-        job: DirectLayerJob,
-        requests: Vec<DirectRequest>,
-        batches: Vec<Batch>,
-        stats: DirectFillStats,
-    }
-    let mut planned = Vec::with_capacity(jobs.len());
-    let mut max_slot_len = 0usize;
-    let mut max_batches = 0usize;
-    for job in jobs {
-        if worker_stop.load(Ordering::Acquire) {
-            return;
-        }
-        let layer = job.layer;
-        let experts: Vec<u32> = (0..job.slots.occupants.len() as u32).collect();
-        let chosen: Vec<usize> = (0..experts.len()).collect();
-        let (requests, infos, stats) = match direct_requests_coalesced(
-            source,
-            &job.descriptors,
-            &job.slots,
-            &experts,
-            &chosen,
-        ) {
-            Ok(v) => v,
-            Err(error) => {
-                send_error(layer, error);
-                return;
-            }
-        };
-        let header = GgufFile {
-            version: 3,
-            tensor_count: infos.len() as u64,
-            metadata: HashMap::new(),
-            tensors: infos,
-            alignment: 32,
-            data_offset: 0,
-        };
-        let batches: Vec<Batch> = match plan_reads(&header, source.len, read_bytes, &|_| 1) {
-            Ok(windows) => windows.into_iter().map(Batch::from).collect(),
-            Err(error) => {
-                send_error(layer, error);
-                return;
-            }
-        };
-        for b in &batches {
-            max_slot_len = max_slot_len.max(b.len);
-        }
-        max_batches = max_batches.max(batches.len());
-        planned.push(PlannedLayer {
-            job,
-            requests,
-            batches,
-            stats,
-        });
-    }
-    let ring_slots = DIRECT_STAGING_SLOTS.min(max_batches);
-    if ring_slots == 0 || max_slot_len == 0 {
-        send_error(
-            first_layer,
-            err("Qwen4 direct GGUF fill has no read windows"),
-        );
-        return;
-    }
-    // Keep aligned staging owners alive until the scoped reader threads join
-    // and any in-flight GPU work completes.
-    let mut _staging_owners = Vec::with_capacity(ring_slots);
-    let mut staging = Vec::with_capacity(ring_slots);
-    for _ in 0..ring_slots {
-        match staging_buffer(max_slot_len) {
-            Ok((owner, array, ptr)) => {
-                _staging_owners.push(owner);
-                staging.push((array, ptr));
-            }
-            Err(error) => {
-                send_error(first_layer, error);
-                return;
-            }
-        }
-    }
-    let read_at = match DirectGgufReader::new(source, file_refs) {
-        Ok(r) => r,
-        Err(error) => {
-            send_error(first_layer, error);
-            return;
-        }
-    };
-    std::thread::scope(|scope| {
-        let reader = Reader::start(
-            scope,
-            &read_at,
-            &source.shards[0].path,
-            READ_THREADS,
-            DIRECT_READ_BYTES,
-        );
-        let mut next_ticket = 0u64;
-        for mut layer_plan in planned {
-            if worker_stop.load(Ordering::Acquire) {
-                reader.stop();
-                reader.wait_all_issued();
-                return;
-            }
-            let layer = layer_plan.job.layer;
-            let first_ticket = next_ticket;
-            next_ticket = next_ticket.saturating_add(layer_plan.batches.len() as u64);
-            let result = {
-                let mut run = DirectRun {
-                    reader: &reader,
-                    first_ticket,
-                    source,
-                    requests: &layer_plan.requests,
-                    batches: &layer_plan.batches,
-                    staging: &staging,
-                    slots: &mut layer_plan.job.slots,
-                    stop: Some(worker_stop),
-                    rows: Some(rows),
-                    #[cfg(test)]
-                    fail_batch: None,
-                };
-                run.all()
-            };
-            if let Err(failure) = result {
-                // Stop queued reads and drain any already-encoded GPU bands
-                // before dropping staging or reporting the transaction error.
-                reader.stop();
-                reader.wait_all_issued();
-                crate::array::memory::synchronize();
-                send_error(layer, failure);
-                return;
-            }
-            if let Err(error) = source.verify(file_refs) {
-                reader.stop();
-                reader.wait_all_issued();
-                send_error(layer, error);
-                return;
-            }
-            layer_plan.stats.read_bytes = layer_plan.batches.iter().map(|b| b.len as u64).sum();
-            #[cfg(test)]
-            layer_plan.stats.windows.extend(
-                layer_plan
-                    .batches
-                    .iter()
-                    .flat_map(|b| b.reads.iter().map(|r| (r.file_off, r.len))),
-            );
-            worker_live
-                .direct_filled_layers
-                .fetch_add(1, Ordering::AcqRel);
-            if sender
-                .send(DirectFillMessage {
-                    layer,
-                    stats: layer_plan.stats,
-                    error: None,
-                })
-                .is_err()
-            {
-                reader.stop();
-                reader.wait_all_issued();
-                return;
-            }
-        }
-    });
-}
-
 /// The whole-store fill of selected slots through its own bounded reader
 /// and staging.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 fn fill_direct(
     source: &DirectGgufSource,
     files: &[&File],
@@ -1211,20 +1329,19 @@ fn fill_direct(
 ) -> Result<DirectFillStats> {
     source.verify_path()?;
     source.verify(files)?;
-    let (requests, infos, mut stats) =
-        direct_requests(source, descriptors, slots, experts, chosen)?;
-    let header = GgufFile {
-        version: 3,
-        tensor_count: infos.len() as u64,
-        metadata: HashMap::new(),
-        tensors: infos,
-        alignment: 32,
-        data_offset: 0,
-    };
-    let batches: Vec<Batch> = plan_reads(&header, source.len, DIRECT_READ_BYTES, &|_| 1)?
-        .into_iter()
-        .map(Batch::from)
-        .collect();
+    let PlannedDirectLayer {
+        requests,
+        batches,
+        mut stats,
+    } = plan_direct_layer(
+        source,
+        descriptors,
+        slots,
+        experts,
+        chosen,
+        &[OutLayout::RowMajor; 3],
+        true,
+    )?;
     let slot_len = batches.iter().map(|b| b.len).max().unwrap_or(0);
     // Keep the aligned backing allocations alive until the GPU stream drains.
     let mut _staging_owners = Vec::with_capacity(DIRECT_STAGING_SLOTS.min(batches.len()));
@@ -1241,7 +1358,7 @@ fn fill_direct(
             &read_at,
             &source.shards[0].path,
             READ_THREADS,
-            DIRECT_READ_BYTES,
+            direct_read_chunk_bytes(),
         );
         let mut run = DirectRun {
             reader: &reader,
@@ -1258,9 +1375,11 @@ fn fill_direct(
         };
         run.all()
     });
-    // A failed window may already have encoded earlier bands. Finish them
-    // before the caller unpublishes every destination in this transaction.
-    crate::array::memory::synchronize();
+    if result.is_err() {
+        // A failed window may already have encoded earlier bands. Finish them
+        // before the caller unpublishes every destination in this transaction.
+        crate::array::memory::synchronize();
+    }
     result?;
     source.verify(files)?;
     stats.read_bytes = batches.iter().map(|b| b.len as u64).sum();
@@ -1290,7 +1409,7 @@ impl SlotFill {
             Arc::new(read_at),
             &source.shards[0].path,
             READ_THREADS,
-            DIRECT_READ_BYTES,
+            direct_read_chunk_bytes(),
         )
         .map_err(|error| err(format!("Qwen4 slot fill readers did not start: {error}")))?;
         Ok(Self {
@@ -1494,8 +1613,15 @@ impl Store {
     ) -> Result<(Vec<DirectRequest>, Vec<Batch>, DirectFillStats)> {
         let file_refs: Vec<&File> = fill.files.iter().map(AsRef::as_ref).collect();
         source.verify(&file_refs)?;
-        let (requests, infos, stats) =
-            direct_requests(source, descriptors, slots, experts, chosen)?;
+        let (requests, infos, stats) = direct_requests(
+            source,
+            descriptors,
+            slots,
+            experts,
+            chosen,
+            &[OutLayout::RowMajor; 3],
+            false,
+        )?;
         let spans = infos
             .iter()
             .map(|info| {
@@ -1601,18 +1727,29 @@ impl Store {
             .collect()
     }
 
-    pub(super) fn auxiliary_cache_allowance(&self) -> Result<u64> {
+    pub(in super::super) fn auxiliary_cache_allowance(&self) -> Result<u64> {
         let auxiliary = self
             .tensors
             .iter()
-            .filter(|(name, _)| super::residency::is_auxiliary(name))
+            .filter(|(name, _)| {
+                self.is_auxiliary(name)
+                    && !(self.mtp_disabled
+                        && (residency::is_inline_mtp_tensor(name, self.inline_mtp_block)
+                            || name.starts_with("mtp.")
+                            || name.starts_with("nextn.")))
+            })
             .try_fold(0u64, |bytes, (_, tensor)| {
                 tensor.runtime_bytes().map(|n| bytes.saturating_add(n))
             })?;
+        let draft_budget = if self.mtp_disabled {
+            0
+        } else {
+            self.draft_bank_budget
+        };
         Ok(auxiliary
             .min(self.cache_limit / 8)
             .max(MAX_READ_BYTES * 6)
-            .max(self.draft_bank_budget))
+            .max(draft_budget))
     }
 
     fn full_residency(&self) -> bool {
@@ -1754,7 +1891,7 @@ impl Store {
         self.slot_capacity = Some(experts);
         self.slot_bank_budget = None;
         let allocated = (|| -> Result<()> {
-            admit(bank_bytes.saturating_add((direct_read_bytes() * DIRECT_STAGING_SLOTS) as u64))?;
+            admit(bank_bytes.saturating_add((DIRECT_READ_BYTES * DIRECT_STAGING_SLOTS) as u64))?;
             for &layer in &layers {
                 let mut no_admit = |_| Ok(());
                 let slots = self
@@ -1798,7 +1935,7 @@ impl Store {
         let layers: std::collections::BTreeSet<usize> = self
             .tensors
             .keys()
-            .filter(|name| !super::residency::is_auxiliary(name))
+            .filter(|name| !self.is_auxiliary(name))
             .filter_map(|name| super::routed_expert_tensor(name).map(|(layer, _)| layer))
             .collect();
         if layers.is_empty() {
@@ -1972,6 +2109,20 @@ impl Store {
         self.cache_bytes = self.cache_bytes.saturating_sub(bytes);
     }
 
+    /// Resident bytes for a GGUF-quantized `token_embd.weight` (`<= 1 GiB`)
+    /// that `projection_bank_names` pins on direct loads instead of caching
+    /// decoded rows in the row LRU.
+    pub(super) fn resident_token_embd_bytes(&self) -> Result<u64> {
+        let Some(t) = self.tensors.get("token_embd.weight") else {
+            return Ok(0);
+        };
+        if !t.is_gguf_quantized() {
+            return Ok(0);
+        }
+        let bytes = t.runtime_bytes()?;
+        Ok(if bytes <= (1u64 << 30) { bytes } else { 0 })
+    }
+
     /// The load's inventory from the descriptors, before any payload read.
     pub(in super::super) fn load_inventory(
         &self,
@@ -1984,10 +2135,12 @@ impl Store {
         let minimum = (c.num_experts_per_tok as u128 * u128::from(routed.saturating_add(largest))
             / experts)
             .min(u128::from(routed)) as u64;
+        let resident_token_embd_bytes = self.resident_token_embd_bytes()?;
         let store_fixed_bytes = self
             .hot_bytes()?
             .saturating_sub(routed)
-            .saturating_add(self.mtp_bank_estimate()?);
+            .saturating_add(self.mtp_bank_estimate()?)
+            .saturating_add(resident_token_embd_bytes);
         let vision_bytes = if vision {
             self.tensors
                 .iter()
@@ -2005,7 +2158,11 @@ impl Store {
                 all: routed,
                 minimum,
             },
-            rows: super::super::load_plan::row_cache_share(c, MAX_READ_BYTES * 6),
+            rows: super::super::load_plan::row_cache_share_with_resident_token(
+                c,
+                MAX_READ_BYTES * 6,
+                resident_token_embd_bytes > 0,
+            ),
         })
     }
 
@@ -2033,7 +2190,8 @@ impl Store {
         let fixed = self
             .hot_bytes()?
             .saturating_sub(routed)
-            .saturating_add(self.mtp_bank_estimate()?);
+            .saturating_add(self.mtp_bank_estimate()?)
+            .saturating_add(self.resident_token_embd_bytes()?);
         self.set_store_plan(
             crate::engine::memory_plan::StorePlan {
                 whole: true,
@@ -2251,6 +2409,161 @@ impl Store {
         self.live.store(&self.plan);
     }
 
+    /// Decide per-part `OutLayout` (`[gate, up, down]`) for a full-residency
+    /// direct layer's `DirectFill`.
+    ///
+    /// Activates `OutLayout::Tiled64` on macOS Metal ONLY when:
+    /// - `self.plan.direct` and `moe_tiled64_enabled()` are true
+    /// - the layer's geometry and Affine Q8_0 shared experts are unconditionally
+    ///   admitted by both `Qwen4GroupedMoe` (`M = 1..=32`) and `Qwen4PrefillMoe`
+    ///   (`M = 33..=4096`), so no 2D-only fallback path can touch a 3D Tiled64 bank
+    /// - the legacy Flash-Next affine-down parity shape (`H=2560, I=640, top_k=10,
+    ///   affine down`) is excluded (`host_grouped_moe_fused` skips it to preserve
+    ///   0-ULP `HostGate <-> Direct` parity)
+    /// - each selected K-quant part (`Q4_K`/`Q5_K`/`Q6_K`) satisfies
+    ///   `n_per_expert % 64 == 0`, `k % 256 == 0`, and `64 * row_bytes <= DIRECT_READ_BYTES`.
+    fn direct_part_layouts(&self, layer: usize, descriptors: &[Tensor; 3]) -> [OutLayout; 3] {
+        let row_major = [OutLayout::RowMajor; 3];
+        if !self.plan.direct || !moe_tiled64_enabled() {
+            return row_major;
+        }
+        let top_k = self
+            .metadata
+            .get("qwen4exp.expert_used_count")
+            .and_then(GgufMetaValue::as_u64)
+            .unwrap_or(0) as usize;
+        if !(1..=16).contains(&top_k) {
+            return row_major;
+        }
+        let [gate, up, down] = descriptors;
+        if gate.shape.len() < 2 || up.shape.len() < 2 || down.shape.len() < 2 {
+            return row_major;
+        }
+        let experts = gate.shape[0];
+        let intermediate = gate.shape[1];
+        let Ok(hidden) = gate.width() else {
+            return row_major;
+        };
+        if !(1..=512).contains(&experts)
+            || hidden < 256
+            || !hidden.is_multiple_of(256)
+            || intermediate < 32
+            || !intermediate.is_multiple_of(32)
+            || up.shape[0] != experts
+            || up.shape[1] != intermediate
+            || up.width().ok() != Some(hidden)
+            || down.shape[0] != experts
+            || down.shape[1] != hidden
+            || down.width().ok() != Some(intermediate)
+        {
+            return row_major;
+        }
+        let (Some((_, k_gate)), Some((_, k_up)), Some((_, k_down))) =
+            (gate.direct_kind(), up.direct_kind(), down.direct_kind())
+        else {
+            return row_major;
+        };
+        if !is_kquant_tiled64_kind(k_gate)
+            || k_up != k_gate
+            || !(is_kquant_tiled64_kind(k_down)
+                || matches!(k_down, GpuRepackKind::Q5_1 | GpuRepackKind::Q8_0Bias))
+        {
+            return row_major;
+        }
+        // Preserve Flash-Next (`H=2560, I=640, top_k=10, affine down`) 2D banks:
+        // `host_grouped_moe_fused` intentionally skips that shape for `M <= 32`
+        // so `HostGate <-> Direct` promotion stays 0-ULP bit-exact.
+        if hidden == 2560 && intermediate == 640 && top_k == 10 && !is_kquant_tiled64_kind(k_down) {
+            return row_major;
+        }
+        // `Qwen4GroupedMoe` requires resident Affine Q8_0 shared experts matching
+        // `(I, H)` / `(H, I)`. Layers without Q8_0 shared experts fall back to
+        // 2D row-major kernels (`resident_experts` / `selected_experts`).
+        let shexp_ok = [
+            (
+                format!("blk.{layer}.ffn_gate_shexp.weight"),
+                [intermediate, hidden],
+            ),
+            (
+                format!("blk.{layer}.ffn_up_shexp.weight"),
+                [intermediate, hidden],
+            ),
+            (
+                format!("blk.{layer}.ffn_down_shexp.weight"),
+                [hidden, intermediate],
+            ),
+        ]
+        .iter()
+        .all(|(name, expected_shape)| {
+            self.tensors.get(name.as_str()).is_some_and(|t| {
+                matches!(t.encoding, Encoding::Gguf(GgufTensorType::Q8_0))
+                    && t.shape.as_slice() == expected_shape.as_slice()
+            })
+        });
+        if !shexp_ok {
+            return row_major;
+        }
+        let fits_tile_band = |t: &Tensor| {
+            t.row_bytes()
+                .is_ok_and(|rb| rb.saturating_mul(64) <= DIRECT_READ_BYTES as u64)
+        };
+        let gu_tiled64 = intermediate >= 64
+            && intermediate.is_multiple_of(64)
+            && hidden.is_multiple_of(256)
+            && fits_tile_band(gate)
+            && fits_tile_band(up);
+        let dn_tiled64 = is_kquant_tiled64_kind(k_down)
+            && hidden >= 64
+            && hidden.is_multiple_of(64)
+            && intermediate >= 256
+            && intermediate.is_multiple_of(256)
+            && fits_tile_band(down);
+        [
+            if gu_tiled64 {
+                OutLayout::Tiled64
+            } else {
+                OutLayout::RowMajor
+            },
+            if gu_tiled64 {
+                OutLayout::Tiled64
+            } else {
+                OutLayout::RowMajor
+            },
+            if dn_tiled64 {
+                OutLayout::Tiled64
+            } else {
+                OutLayout::RowMajor
+            },
+        ]
+    }
+
+    /// True when `layer` is a full-residency direct layer whose routed expert
+    /// banks are already published in 3D `Tiled64` layout or scheduled to
+    /// publish in 3D `Tiled64` once `DirectFill` finishes that layer.
+    pub(in super::super) fn direct_layer_may_use_tiled64(&self, layer: usize) -> bool {
+        if !self.plan.direct {
+            return false;
+        }
+        let Some(slots) = self.slots.get(&layer) else {
+            return false;
+        };
+        if slots.identity_ready() {
+            return slots
+                .banks
+                .iter()
+                .any(|w| w.values.ndim().is_ok_and(|d| d == 3));
+        }
+        let descriptors = slots
+            .names
+            .each_ref()
+            .map(|name| self.descriptor(name).cloned());
+        let [Ok(d0), Ok(d1), Ok(d2)] = descriptors else {
+            return false;
+        };
+        self.direct_part_layouts(layer, &[d0, d1, d2])
+            .contains(&OutLayout::Tiled64)
+    }
+
     fn accept_direct_message(&mut self, message: DirectFillMessage) {
         self.direct_fill_remaining = self.direct_fill_remaining.saturating_sub(1);
         self.account_direct_fill(&message.stats);
@@ -2258,6 +2571,31 @@ impl Store {
             self.direct_error = Some(error);
             return;
         }
+        let has_tiled64 = message.layouts.contains(&OutLayout::Tiled64);
+        let widths = if has_tiled64 {
+            let Some(slots) = self.slots.get(&message.layer) else {
+                self.direct_error = Some(format!(
+                    "Qwen4 direct fill completed unknown layer {}",
+                    message.layer
+                ));
+                return;
+            };
+            let mut widths = [0usize; 3];
+            for (part, &layout) in message.layouts.iter().enumerate() {
+                if layout == OutLayout::Tiled64 {
+                    match self.descriptor(&slots.names[part]).and_then(Tensor::width) {
+                        Ok(k) => widths[part] = k,
+                        Err(error) => {
+                            self.direct_error = Some(error.to_string());
+                            return;
+                        }
+                    }
+                }
+            }
+            widths
+        } else {
+            [0usize; 3]
+        };
         let Some(slots) = self.slots.get_mut(&message.layer) else {
             self.direct_error = Some(format!(
                 "Qwen4 direct fill completed unknown layer {}",
@@ -2265,6 +2603,45 @@ impl Store {
             ));
             return;
         };
+        if has_tiled64 {
+            let mut reshaped: [Option<Weight>; 3] = [None, None, None];
+            let mut pending_views: Vec<MxArray> = Vec::with_capacity(9);
+            for (part, (&layout, k)) in message.layouts.iter().zip(widths).enumerate() {
+                if layout != OutLayout::Tiled64 {
+                    continue;
+                }
+                match reshape_tiled64_bank(&slots.banks[part], k) {
+                    Ok(w) => {
+                        pending_views.push(w.values.clone());
+                        if let Some(s) = &w.scales {
+                            pending_views.push(s.clone());
+                        }
+                        if let Some(b) = &w.biases {
+                            pending_views.push(b.clone());
+                        }
+                        reshaped[part] = Some(w);
+                    }
+                    Err(error) => {
+                        self.direct_error = Some(error.to_string());
+                        return;
+                    }
+                }
+            }
+            if !pending_views.is_empty() {
+                let refs: Vec<&MxArray> = pending_views.iter().collect();
+                if let Err(error) =
+                    MxArray::eval_arrays_with_context(&refs, "qwen4::slots::tiled64_view")
+                {
+                    self.direct_error = Some(error.to_string());
+                    return;
+                }
+            }
+            for (part, bank) in reshaped.into_iter().enumerate() {
+                if let Some(bank) = bank {
+                    slots.banks[part] = Arc::new(bank);
+                }
+            }
+        }
         slots.publish_identity();
     }
 
@@ -2318,15 +2695,28 @@ impl Store {
                 .each_ref()
                 .map(|name| self.descriptor(name).cloned());
             let [d0, d1, d2] = descriptors;
+            let descriptors = [d0?, d1?, d2?];
+            let layouts = self.direct_part_layouts(layer, &descriptors);
             jobs.push(DirectLayerJob {
                 layer,
-                descriptors: [d0?, d1?, d2?],
+                descriptors,
+                layouts,
                 slots: slots.fill_clone(),
             });
         }
         jobs.sort_by_key(|job| job.layer);
         if jobs.is_empty() {
             return Ok(());
+        }
+        let tiled64_layers = jobs
+            .iter()
+            .filter(|job| job.layouts.contains(&OutLayout::Tiled64))
+            .count();
+        if tiled64_layers > 0 {
+            tracing::info!(
+                "qwen4 direct fill: repacking {tiled64_layers}/{} layers with Metal Tiled64 routed experts",
+                jobs.len(),
+            );
         }
         let source = self
             .gguf_source
@@ -2525,7 +2915,7 @@ impl Store {
     /// transformers `layers.N.mlp.experts.{gate_up_proj,down_proj}` (Splash
     /// `gguf::streamedExperts` makes both expert planes, never fixed bytes).
     fn routed_expert_layer<'a>(&self, name: &'a str) -> Option<&'a str> {
-        if super::residency::is_auxiliary(name) || self.banks.contains_key(name) {
+        if self.is_auxiliary(name) || self.banks.contains_key(name) {
             return None;
         }
         if let Some((layer, rest)) = name.split_once(".ffn_") {
@@ -2563,7 +2953,7 @@ impl Store {
         let mut layer_bytes = HashMap::<&str, u64>::new();
         for (name, tensor) in &self.tensors {
             if name.contains("_exps.weight")
-                && !super::residency::is_auxiliary(name)
+                && !self.is_auxiliary(name)
                 && !self.banks.contains_key(name)
             {
                 let layer = match name.split_once(".ffn_") {
@@ -2583,7 +2973,7 @@ impl Store {
             .iter()
             .filter(|(name, _)| {
                 name.contains("_exps.weight")
-                    && !super::residency::is_auxiliary(name)
+                    && !self.is_auxiliary(name)
                     && !self.banks.contains_key(*name)
             })
             .try_fold(0u64, |n, (_, t)| {
@@ -2610,7 +3000,7 @@ impl Store {
                         let rule = band_offset_rule(kind) as u64;
                         (!gpu_repack || tensor.offset.is_multiple_of(rule))
                             && tensor.row_bytes().is_ok_and(|n| {
-                                n <= direct_read_bytes() as u64
+                                n <= DIRECT_READ_BYTES as u64
                                     && (!gpu_repack || n.is_multiple_of(rule))
                             })
                     })
@@ -3324,5 +3714,623 @@ impl Store {
             self.deferred_reduction_layer = Some(layer);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod step5c_direct_fill_tests {
+    use super::*;
+
+    fn fake_bank(
+        mode: &str,
+        bits: i32,
+        group: i32,
+        has_scales: bool,
+        has_biases: bool,
+    ) -> Arc<Weight> {
+        let z = || MxArray::zeros(&[1, 1], Some(DType::Uint32)).unwrap();
+        Arc::new(Weight {
+            values: z(),
+            dense_bf16: None,
+            scales: has_scales.then(z),
+            biases: has_biases.then(z),
+            group,
+            bits,
+            mode: mode.into(),
+            q8_symmetric_128: false,
+            qlinear: None,
+        })
+    }
+
+    #[test]
+    fn fused_bank_modes_admits_kquant_gate_up_and_kquant_or_affine_down() {
+        for (gu_mode, gu_bits, gu_group) in [("q4k", 4, 32), ("q5k", 5, 32), ("q6k", 6, 16)] {
+            for (dn_mode, dn_bits, dn_group) in [
+                ("affine", 5, 32),
+                ("affine", 8, 32),
+                ("q4k", 4, 32),
+                ("q5k", 5, 32),
+                ("q6k", 6, 16),
+            ] {
+                let banks = [
+                    fake_bank(gu_mode, gu_bits, gu_group, true, true),
+                    fake_bank(gu_mode, gu_bits, gu_group, true, true),
+                    fake_bank(dn_mode, dn_bits, dn_group, true, true),
+                ];
+                assert!(
+                    fused_bank_modes(&banks),
+                    "expected fused_bank_modes to admit GU=({gu_mode},{gu_bits},{gu_group}) DN=({dn_mode},{dn_bits},{dn_group})"
+                );
+            }
+        }
+        // Reject mismatched gate/up modes.
+        assert!(!fused_bank_modes(&[
+            fake_bank("q4k", 4, 32, true, true),
+            fake_bank("q5k", 5, 32, true, true),
+            fake_bank("q6k", 6, 16, true, true),
+        ]));
+        // Reject affine gate/up.
+        assert!(!fused_bank_modes(&[
+            fake_bank("affine", 5, 32, true, true),
+            fake_bank("affine", 5, 32, true, true),
+            fake_bank("affine", 5, 32, true, true),
+        ]));
+        // Reject wrong group size for q6k or q5k.
+        assert!(!fused_bank_modes(&[
+            fake_bank("q6k", 6, 32, true, true),
+            fake_bank("q6k", 6, 32, true, true),
+            fake_bank("q6k", 6, 16, true, true),
+        ]));
+        // Reject missing scales/biases.
+        assert!(!fused_bank_modes(&[
+            fake_bank("q4k", 4, 32, true, true),
+            fake_bank("q4k", 4, 32, true, true),
+            fake_bank("q5k", 5, 32, true, false),
+        ]));
+    }
+
+    #[test]
+    fn coalesced_direct_fill_matches_cpu_import_across_layers_and_does_not_starve_on_rows_pending()
+    {
+        if !gpu_repack_available() {
+            return;
+        }
+        let _host = super::super::super::memory::scoped_fixture_host();
+        let dir =
+            std::env::temp_dir().join(format!("qwen4-step5c-coalesced-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+        let path = dir.join("q5k_q6k_experts.gguf");
+
+        // Build a 2-layer, 6-expert GGUF with Q5_K gate/up + Q6_K down (Qwen4-35B-A3B layout!).
+        const LAYERS: usize = 2;
+        const EXPERTS: usize = 6;
+        // (part, rows, k, gguf_type_id, row_bytes):
+        // Q5_K (13): 176 B / 256 vals; Q6_K (14): 210 B / 256 vals.
+        const PARTS: [(&str, usize, usize, u32, usize); 3] = [
+            ("gate", 32, 256, 13, 176),
+            ("up", 32, 256, 13, 176),
+            ("down", 64, 256, 14, 210),
+        ];
+        let string = |buf: &mut Vec<u8>, s: &str| {
+            buf.extend((s.len() as u64).to_le_bytes());
+            buf.extend(s.bytes());
+        };
+        let mut b = b"GGUF".to_vec();
+        b.extend(3u32.to_le_bytes());
+        b.extend(((LAYERS * PARTS.len()) as u64).to_le_bytes());
+        b.extend(3u64.to_le_bytes());
+        string(&mut b, "general.architecture");
+        b.extend(8u32.to_le_bytes());
+        string(&mut b, "qwen4exp");
+        string(&mut b, "qwen4exp.expert_count");
+        b.extend(4u32.to_le_bytes());
+        b.extend((EXPERTS as u32).to_le_bytes());
+        string(&mut b, "qwen4exp.expert_used_count");
+        b.extend(4u32.to_le_bytes());
+        b.extend(2u32.to_le_bytes());
+        let mut offset = 0u64;
+        for layer in 0..LAYERS {
+            for (part, rows, k, ty, row_bytes) in PARTS {
+                string(&mut b, &format!("blk.{layer}.ffn_{part}_exps.weight"));
+                b.extend(3u32.to_le_bytes());
+                for d in [k as u64, rows as u64, EXPERTS as u64] {
+                    b.extend(d.to_le_bytes());
+                }
+                b.extend(ty.to_le_bytes());
+                b.extend(offset.to_le_bytes());
+                offset += (EXPERTS * rows * row_bytes) as u64;
+            }
+        }
+        while !b.len().is_multiple_of(32) {
+            b.push(0);
+        }
+        let mut state = 0x51a7_9b3du32;
+        for _ in 0..offset {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            b.push((state >> 24) as u8);
+        }
+        std::fs::write(&path, b).unwrap();
+
+        let mut store = Store::open_fixture(&path, Some(&dir)).unwrap();
+        store.plan_fixture_store().unwrap();
+        assert!(
+            store
+                .select_direct_residency_with(
+                    EXPERTS,
+                    0,
+                    &mut super::super::super::memory::direct_gate,
+                    &mut |_| Ok(()),
+                )
+                .unwrap()
+        );
+        assert!(store.plan.direct);
+        assert!(
+            store.prefill_device_slots_ready(LAYERS),
+            "Q5_K GU + Q6_K DN direct banks must pass prefill_device_slots_ready"
+        );
+
+        // Verify coalescing produces 3 tensors/layer (not 3 * EXPERTS = 18).
+        let source = store.gguf_source.as_ref().unwrap();
+        let descs = [
+            store
+                .descriptor("blk.0.ffn_gate_exps.weight")
+                .unwrap()
+                .clone(),
+            store
+                .descriptor("blk.0.ffn_up_exps.weight")
+                .unwrap()
+                .clone(),
+            store
+                .descriptor("blk.0.ffn_down_exps.weight")
+                .unwrap()
+                .clone(),
+        ];
+        let experts: Vec<u32> = (0..EXPERTS as u32).collect();
+        let chosen: Vec<usize> = (0..EXPERTS).collect();
+        let row_major = [OutLayout::RowMajor; 3];
+        let (reqs_c, infos_c, stats_c) = direct_requests(
+            source,
+            &descs,
+            &store.slots[&0],
+            &experts,
+            &chosen,
+            &row_major,
+            true,
+        )
+        .unwrap();
+        let (reqs_u, infos_u, stats_u) = direct_requests(
+            source,
+            &descs,
+            &store.slots[&0],
+            &experts,
+            &chosen,
+            &row_major,
+            false,
+        )
+        .unwrap();
+        assert_eq!(reqs_c.len(), 3);
+        assert_eq!(infos_c.len(), 3);
+        assert_eq!(reqs_u.len(), 3 * EXPERTS);
+        assert_eq!(infos_u.len(), 3 * EXPERTS);
+        assert_eq!(stats_c.source_bytes, stats_u.source_bytes);
+        assert_eq!(stats_c.bank_bytes, stats_u.bank_bytes);
+
+        // Simulate 45,000 cold PLE rows pending during Turn 1: DirectFill MUST NOT starve!
+        store.rows_pending.store(45_000, Ordering::Release);
+        store.begin_turn().unwrap();
+        for layer in 0..LAYERS {
+            let (banks, local, capacity) = store
+                .expert_slots(layer, EXPERTS, 2, &experts)
+                .unwrap()
+                .unwrap();
+            assert_eq!(capacity, EXPERTS);
+            assert_eq!(local, experts);
+            for (part, (part_name, rows, ..)) in PARTS.iter().enumerate() {
+                let name = format!("blk.{layer}.ffn_{part_name}_exps.weight");
+                let chunks: Vec<_> = (0..EXPERTS)
+                    .map(|e| {
+                        store
+                            .descriptor(&name)
+                            .unwrap()
+                            .import_rows(e * rows, *rows)
+                            .map(Arc::new)
+                    })
+                    .collect::<Result<_>>()
+                    .unwrap();
+                let oracle = Weight::concatenate_rows(&chunks).unwrap();
+                assert_eq!(
+                    &*banks[part].values.to_uint32().unwrap(),
+                    &*oracle.values.to_uint32().unwrap(),
+                    "{name} values mismatch"
+                );
+                let f32_bits = |arr: &MxArray| -> Vec<u32> {
+                    arr.astype(DType::Float32)
+                        .unwrap()
+                        .to_float32()
+                        .unwrap()
+                        .iter()
+                        .map(|v| v.to_bits())
+                        .collect()
+                };
+                assert_eq!(
+                    f32_bits(banks[part].scales.as_ref().unwrap()),
+                    f32_bits(oracle.scales.as_ref().unwrap()),
+                    "{name} scales mismatch"
+                );
+                assert_eq!(
+                    f32_bits(banks[part].biases.as_ref().unwrap()),
+                    f32_bits(oracle.biases.as_ref().unwrap()),
+                    "{name} biases mismatch"
+                );
+            }
+        }
+        store.rows_pending.store(0, Ordering::Release);
+        assert!(store.device_slots_ready(LAYERS));
+    }
+
+    #[test]
+    fn moe_tiled64_env_toggle_and_legacy_override() {
+        assert!(moe_tiled64_env_enabled(None));
+        assert!(moe_tiled64_env_enabled(Some("0")));
+        assert!(moe_tiled64_env_enabled(Some("false")));
+        assert!(moe_tiled64_env_enabled(Some("OFF")));
+        assert!(moe_tiled64_env_enabled(Some("no")));
+        assert!(!moe_tiled64_env_enabled(Some("1")));
+        assert!(!moe_tiled64_env_enabled(Some(" true ")));
+        assert!(!moe_tiled64_env_enabled(Some("YES")));
+        assert!(!moe_tiled64_env_enabled(Some("on")));
+    }
+
+    #[test]
+    fn tiled64_direct_fill_repacks_3d_kquant_banks_and_gates_fallbacks() {
+        let _host = super::super::super::memory::scoped_fixture_host();
+        let dir =
+            std::env::temp_dir().join(format!("qwen4-tiled64-routed-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+        let path = dir.join("qwen4_35b_tiled64.gguf");
+
+        // Build a 2-layer, 2-expert GGUF with Q4_K/Q5_K/Q6_K routed experts
+        // and Q8_0 shared experts (H=256, I=256: both multiples of 64 and 256).
+        const LAYERS: usize = 2;
+        const EXPERTS: usize = 2;
+        const H: usize = 256;
+        const I: usize = 256;
+        // (part, n, k, gguf_type_id, row_bytes, unit_words, b_per_sb)
+        const LAYER_PARTS: [[(&str, usize, usize, u32, usize, i64, i64); 3]; LAYERS] = [
+            [
+                ("gate", I, H, 12, 144, 4, 2), // Q4_K
+                ("up", I, H, 12, 144, 4, 2),   // Q4_K
+                ("down", H, I, 13, 176, 5, 2), // Q5_K
+            ],
+            [
+                ("gate", I, H, 13, 176, 5, 2), // Q5_K
+                ("up", I, H, 13, 176, 5, 2),   // Q5_K
+                ("down", H, I, 14, 210, 6, 1), // Q6_K
+            ],
+        ];
+        // Q8_0 (type 8): 34 bytes per 32-value block -> 272 bytes/row for K=256.
+        const SHEXP_ROW_BYTES: usize = (H / 32) * 34;
+        const SHEXP_PARTS: [(&str, usize, usize); 3] =
+            [("gate", I, H), ("up", I, H), ("down", H, I)];
+
+        let string = |buf: &mut Vec<u8>, s: &str| {
+            buf.extend((s.len() as u64).to_le_bytes());
+            buf.extend(s.bytes());
+        };
+        let tensor_count = (LAYERS * (3 + SHEXP_PARTS.len())) as u64;
+        let mut b = b"GGUF".to_vec();
+        b.extend(3u32.to_le_bytes());
+        b.extend(tensor_count.to_le_bytes());
+        b.extend(3u64.to_le_bytes());
+        string(&mut b, "general.architecture");
+        b.extend(8u32.to_le_bytes());
+        string(&mut b, "qwen4exp");
+        string(&mut b, "qwen4exp.expert_count");
+        b.extend(4u32.to_le_bytes());
+        b.extend((EXPERTS as u32).to_le_bytes());
+        string(&mut b, "qwen4exp.expert_used_count");
+        b.extend(4u32.to_le_bytes());
+        b.extend(2u32.to_le_bytes());
+
+        let mut offset = 0u64;
+        for (layer, parts) in LAYER_PARTS.iter().enumerate() {
+            for &(part, rows, k, ty, row_bytes, ..) in parts {
+                string(&mut b, &format!("blk.{layer}.ffn_{part}_exps.weight"));
+                b.extend(3u32.to_le_bytes());
+                for d in [k as u64, rows as u64, EXPERTS as u64] {
+                    b.extend(d.to_le_bytes());
+                }
+                b.extend(ty.to_le_bytes());
+                b.extend(offset.to_le_bytes());
+                offset += (EXPERTS * rows * row_bytes) as u64;
+            }
+            for &(part, rows, k) in &SHEXP_PARTS {
+                string(&mut b, &format!("blk.{layer}.ffn_{part}_shexp.weight"));
+                b.extend(2u32.to_le_bytes());
+                for d in [k as u64, rows as u64] {
+                    b.extend(d.to_le_bytes());
+                }
+                b.extend(8u32.to_le_bytes()); // Q8_0
+                b.extend(offset.to_le_bytes());
+                offset += (rows * SHEXP_ROW_BYTES) as u64;
+            }
+        }
+        while !b.len().is_multiple_of(32) {
+            b.push(0);
+        }
+        let mut state = 0x71ed_6401u32;
+        for _ in 0..offset {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            b.push((state >> 24) as u8);
+        }
+        std::fs::write(&path, b).unwrap();
+
+        let mut store = Store::open_fixture(&path, Some(&dir)).unwrap();
+        store.plan_fixture_store().unwrap();
+        if !gpu_repack_available() {
+            return;
+        }
+        assert!(
+            store
+                .select_direct_residency_with(
+                    EXPERTS,
+                    0,
+                    &mut super::super::super::memory::direct_gate,
+                    &mut |_| Ok(()),
+                )
+                .unwrap()
+        );
+        assert!(store.plan.direct);
+
+        let descs0 = [
+            store
+                .descriptor("blk.0.ffn_gate_exps.weight")
+                .unwrap()
+                .clone(),
+            store
+                .descriptor("blk.0.ffn_up_exps.weight")
+                .unwrap()
+                .clone(),
+            store
+                .descriptor("blk.0.ffn_down_exps.weight")
+                .unwrap()
+                .clone(),
+        ];
+
+        // Verify fallback exclusions stay RowMajor even when Tiled64 is enabled.
+        store.plan.direct = false;
+        assert_eq!(
+            store.direct_part_layouts(0, &descs0),
+            [OutLayout::RowMajor; 3]
+        );
+        store.plan.direct = true;
+
+        let saved_shexp = store.tensors.remove("blk.0.ffn_down_shexp.weight").unwrap();
+        assert_eq!(
+            store.direct_part_layouts(0, &descs0),
+            [OutLayout::RowMajor; 3],
+            "layer missing Q8_0 shared expert must stay RowMajor"
+        );
+        let mut non_q8 = saved_shexp.clone();
+        non_q8.encoding = Encoding::Gguf(GgufTensorType::Q5K);
+        store
+            .tensors
+            .insert("blk.0.ffn_down_shexp.weight".into(), non_q8);
+        assert_eq!(
+            store.direct_part_layouts(0, &descs0),
+            [OutLayout::RowMajor; 3],
+            "layer with non-Q8_0 shared expert must stay RowMajor"
+        );
+        store
+            .tensors
+            .insert("blk.0.ffn_down_shexp.weight".into(), saved_shexp);
+
+        // Verify Flash-Next affine-down shape (H=2560, I=640, top_k=10, Q5_1 down) stays RowMajor.
+        {
+            let mut flash_descs = descs0.clone();
+            flash_descs[0].shape = vec![EXPERTS, 640, 2560];
+            flash_descs[1].shape = vec![EXPERTS, 640, 2560];
+            flash_descs[2].shape = vec![EXPERTS, 2560, 640];
+            flash_descs[2].encoding = Encoding::Gguf(GgufTensorType::Q5_1);
+            let old_top = store.metadata.insert(
+                "qwen4exp.expert_used_count".into(),
+                GgufMetaValue::Uint32(10),
+            );
+            let old_sg = store
+                .tensors
+                .get_mut("blk.0.ffn_gate_shexp.weight")
+                .unwrap()
+                .shape
+                .clone();
+            let old_su = store
+                .tensors
+                .get_mut("blk.0.ffn_up_shexp.weight")
+                .unwrap()
+                .shape
+                .clone();
+            let old_sd = store
+                .tensors
+                .get_mut("blk.0.ffn_down_shexp.weight")
+                .unwrap()
+                .shape
+                .clone();
+            store
+                .tensors
+                .get_mut("blk.0.ffn_gate_shexp.weight")
+                .unwrap()
+                .shape = vec![640, 2560];
+            store
+                .tensors
+                .get_mut("blk.0.ffn_up_shexp.weight")
+                .unwrap()
+                .shape = vec![640, 2560];
+            store
+                .tensors
+                .get_mut("blk.0.ffn_down_shexp.weight")
+                .unwrap()
+                .shape = vec![2560, 640];
+            assert_eq!(
+                store.direct_part_layouts(0, &flash_descs),
+                [OutLayout::RowMajor; 3],
+                "Flash-Next affine-down parity shape must stay RowMajor"
+            );
+            store
+                .tensors
+                .get_mut("blk.0.ffn_gate_shexp.weight")
+                .unwrap()
+                .shape = old_sg;
+            store
+                .tensors
+                .get_mut("blk.0.ffn_up_shexp.weight")
+                .unwrap()
+                .shape = old_su;
+            store
+                .tensors
+                .get_mut("blk.0.ffn_down_shexp.weight")
+                .unwrap()
+                .shape = old_sd;
+            if let Some(v) = old_top {
+                store
+                    .metadata
+                    .insert("qwen4exp.expert_used_count".into(), v);
+            }
+        }
+
+        if !moe_tiled64_enabled() {
+            return;
+        }
+        assert_eq!(
+            store.direct_part_layouts(0, &descs0),
+            [OutLayout::Tiled64; 3],
+            "eligible 35B-shaped K-quant direct layer must select Tiled64"
+        );
+        assert!(store.direct_layer_may_use_tiled64(0));
+        assert!(store.direct_layer_may_use_tiled64(1));
+
+        // Verify Tiled64 band planning aligns every band to 64 rows.
+        let experts: Vec<u32> = (0..EXPERTS as u32).collect();
+        let chosen: Vec<usize> = (0..EXPERTS).collect();
+        let source = store.gguf_source.as_ref().unwrap();
+        let planned = plan_direct_layer(
+            source,
+            &descs0,
+            &store.slots[&0],
+            &experts,
+            &chosen,
+            &[OutLayout::Tiled64; 3],
+            true,
+        )
+        .unwrap();
+        for batch in &planned.batches {
+            for band in &batch.bands {
+                assert_eq!(band.row0 % 64, 0, "Tiled64 band row0 must be 64-aligned");
+                assert_eq!(band.rows % 64, 0, "Tiled64 band rows must be 64-aligned");
+            }
+        }
+
+        // Run DirectFill and verify 3D shapes + bit-exact Tiled64 payload vs CPU oracle.
+        store.begin_turn().unwrap();
+        for (layer, parts) in LAYER_PARTS.iter().enumerate() {
+            let (banks, local, capacity) = store
+                .expert_slots(layer, EXPERTS, 2, &experts)
+                .unwrap()
+                .unwrap();
+            assert_eq!(capacity, EXPERTS);
+            assert_eq!(local, experts);
+            assert!(fused_bank_modes(&banks));
+            assert!(store.direct_layer_may_use_tiled64(layer));
+
+            let f32_bits = |arr: &MxArray| -> Vec<u32> {
+                arr.astype(DType::Float32)
+                    .unwrap()
+                    .to_float32()
+                    .unwrap()
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect()
+            };
+            for (part, &(part_name, rows, k, _, _, unit_words, b_per_sb)) in
+                parts.iter().enumerate()
+            {
+                let tiles = (EXPERTS * (rows / 64)) as i64;
+                let k_i64 = k as i64;
+                assert_eq!(
+                    &*banks[part].values.shape().unwrap(),
+                    &[tiles, k_i64 / 32, 64 * unit_words],
+                    "L{layer} {part_name} values 3D Tiled64 shape mismatch"
+                );
+                assert_eq!(
+                    &*banks[part].scales.as_ref().unwrap().shape().unwrap(),
+                    &[tiles, k_i64 / 256, 64 * 16],
+                    "L{layer} {part_name} scales 3D Tiled64 shape mismatch"
+                );
+                assert_eq!(
+                    &*banks[part].biases.as_ref().unwrap().shape().unwrap(),
+                    &[tiles, k_i64 / 256, 64 * b_per_sb],
+                    "L{layer} {part_name} biases 3D Tiled64 shape mismatch"
+                );
+
+                let name = format!("blk.{layer}.ffn_{part_name}_exps.weight");
+                let chunks: Vec<_> = (0..EXPERTS)
+                    .map(|e| {
+                        store
+                            .descriptor(&name)
+                            .unwrap()
+                            .import_rows(e * rows, rows)
+                            .map(Arc::new)
+                    })
+                    .collect::<Result<_>>()
+                    .unwrap();
+                let oracle = Weight::concatenate_rows(&chunks).unwrap();
+                assert_eq!(
+                    banks[part].bytes().unwrap(),
+                    oracle.bytes().unwrap(),
+                    "{name} zero-copy 3D Tiled64 bank must preserve exact byte size"
+                );
+                let exp_w =
+                    crate::models::quant_dispatch::kquant_tile_rows(&oracle.values, unit_words)
+                        .unwrap();
+                let exp_s = crate::models::quant_dispatch::kquant_tile_rows(
+                    oracle.scales.as_ref().unwrap(),
+                    16,
+                )
+                .unwrap();
+                let exp_b = crate::models::quant_dispatch::kquant_tile_rows(
+                    oracle.biases.as_ref().unwrap(),
+                    b_per_sb,
+                )
+                .unwrap();
+                assert_eq!(
+                    &*banks[part].values.to_uint32().unwrap(),
+                    &*exp_w.to_uint32().unwrap(),
+                    "{name} Tiled64 values mismatch vs kquant_tile_rows oracle"
+                );
+                assert_eq!(
+                    f32_bits(banks[part].scales.as_ref().unwrap()),
+                    f32_bits(&exp_s),
+                    "{name} Tiled64 scales mismatch vs kquant_tile_rows oracle"
+                );
+                assert_eq!(
+                    f32_bits(banks[part].biases.as_ref().unwrap()),
+                    f32_bits(&exp_b),
+                    "{name} Tiled64 biases mismatch vs kquant_tile_rows oracle"
+                );
+            }
+        }
+        assert!(store.device_slots_ready(LAYERS));
     }
 }

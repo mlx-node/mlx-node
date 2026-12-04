@@ -18,6 +18,49 @@ const ROW_READERS: usize = 32;
 /// gather tree so extreme warm-cache fragmentation never builds a wide concat.
 const MAX_CONCAT_FANIN: usize = 32;
 
+/// GGML 16-entry non-linear codebook for `IQ4_NL` (matches `kIQ4NLValues` in
+/// `crates/mlx-sys/src/metal/kquant/kquant.h` and `mlx_kquant.cpp`).
+#[cfg(unix)]
+const KVALUES_IQ4NL: [i8; 16] = [
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+];
+
+/// Decode one `IQ4_NL` row directly into IEEE BF16 raw `u16` bits.
+///
+/// Layout per 32-element (18-byte) block (`gguf_kquant.rs` `IQ4NL`):
+/// - `blk[0..2]`: little-endian `f16` block scale `d`
+/// - `blk[2..18]`: 16 bytes of packed 4-bit codes where byte `lane` stores
+///   element `lane` in the low nibble (`& 0x0f`) and element `lane + 16` in
+///   the high nibble (`>> 4`).
+///
+/// Building the 16-entry per-block BF16 LUT matches `kquant_dequantize`
+/// (`bfloat(float(d) * float(kIQ4NLValues[code]))`) bit-for-bit with half the
+/// multiply/round work and zero branches.
+#[cfg(unix)]
+#[inline]
+fn decode_iq4nl_row_bf16(src: &[u8], dst: &mut [u16]) {
+    debug_assert_eq!(dst.len() % 32, 0);
+    debug_assert_eq!(src.len(), (dst.len() / 32) * 18);
+    for (blk, out) in src
+        .as_chunks::<18>()
+        .0
+        .iter()
+        .zip(dst.as_chunks_mut::<32>().0.iter_mut())
+    {
+        let d = half::f16::from_le_bytes([blk[0], blk[1]]).to_f32();
+        let mut lut = [0u16; 16];
+        for (slot, &kv) in lut.iter_mut().zip(&KVALUES_IQ4NL) {
+            *slot = half::bf16::from_f32(d * (kv as f32)).to_bits();
+        }
+        let qs = &blk[2..18];
+        for lane in 0..16 {
+            let b = qs[lane];
+            out[lane] = lut[(b & 0x0f) as usize];
+            out[lane + 16] = lut[(b >> 4) as usize];
+        }
+    }
+}
+
 /// One lookup window's Metal buffer, shared by the rows it imported. It is
 /// released with its last row view, so it is charged whole until then.
 pub(super) struct WindowBank {
@@ -222,6 +265,139 @@ fn cache_contains(
 }
 
 impl Store {
+    /// True when `name` is an `mmap`-backed GGUF `IQ4_NL` table (not in
+    /// `self.banks`) whose rows decode inline into contiguous BF16 without
+    /// `Fetcher`, `KQuantRepacker`, GPU `mlx_dequantize`, or `WindowBank` LRU
+    /// churn.
+    #[cfg(unix)]
+    fn can_direct_mmap_iq4nl(&self, name: &str) -> bool {
+        !self.banks.contains_key(name)
+            && self.tensors.get(name).is_some_and(|d| {
+                matches!(
+                    d.encoding,
+                    super::Encoding::Gguf(crate::utils::gguf::GgufTensorType::IQ4NL)
+                ) && self.mapped_files.contains_key(&d.path)
+            })
+    }
+
+    #[cfg(not(unix))]
+    #[inline]
+    fn can_direct_mmap_iq4nl(&self, _name: &str) -> bool {
+        false
+    }
+
+    /// True when background `Fetcher` row prefetch is unnecessary for `name`
+    /// (already GPU-resident in `self.banks` or served by zero-churn inline
+    /// `mmap` `IQ4_NL -> BF16`).
+    pub(in super::super) fn skips_row_prefetch(&self, name: &str) -> bool {
+        self.banks.contains_key(name) || self.can_direct_mmap_iq4nl(name)
+    }
+
+    /// Zero-churn inline `IQ4_NL -> BF16` decode directly from the shard `mmap`.
+    /// Eliminates `HashMap` dedup, `KQuantRepacker`, 3 MLX staging allocs,
+    /// GPU `mlx_dequantize`, and `WindowBank` `slice_axis`/`HashMap`/`touch`
+    /// churn across both `M = 1` AR decode (~1.5 µs) and `M = 1024..8192`
+    /// prefill (< 1 ms parallel across up to 16 threads), with no 65,536-row cap.
+    #[cfg(unix)]
+    fn lookup_rows_mmap_iq4nl(
+        &mut self,
+        name: &str,
+        ids: &[usize],
+        total_rows: usize,
+        width: usize,
+    ) -> Result<Option<MxArray>> {
+        let Some(d) = self.tensors.get(name) else {
+            return Ok(None);
+        };
+        if !matches!(
+            d.encoding,
+            super::Encoding::Gguf(crate::utils::gguf::GgufTensorType::IQ4NL)
+        ) || !width.is_multiple_of(32)
+        {
+            return Ok(None);
+        }
+        let row_bytes = (width / 32) * 18;
+        if d.row_bytes()? as usize != row_bytes {
+            return Ok(None);
+        }
+        let Some(mapped) = self.mapped_files.get(&d.path).cloned() else {
+            return Ok(None);
+        };
+        let Some(table_len) = total_rows.checked_mul(row_bytes) else {
+            return Ok(None);
+        };
+        let Some(table_bytes) = mapped.slice(d.offset, table_len) else {
+            return Ok(None);
+        };
+        let total_elems = ids
+            .len()
+            .checked_mul(width)
+            .ok_or_else(|| err("IQ4_NL lookup output size overflow"))?;
+        let shape = [ids.len() as i64, width as i64];
+
+        self.lookup
+            .lookups
+            .fetch_add(ids.len() as u64, Ordering::Relaxed);
+        self.count_bytes_read((ids.len() as u64).saturating_mul(row_bytes as u64));
+
+        // Stack fast path for `M = 1` AR decode (16 rows x 128 = 2048 BF16 = 4 KiB):
+        // zero heap allocations, ~1.5 us end-to-end.
+        if ids.len() <= 256 && total_elems <= 2048 {
+            let mut stack_out = [0u16; 2048];
+            let dst = &mut stack_out[..total_elems];
+            for (i, &row_id) in ids.iter().enumerate() {
+                let src_off = row_id * row_bytes;
+                let dst_off = i * width;
+                decode_iq4nl_row_bf16(
+                    &table_bytes[src_off..src_off + row_bytes],
+                    &mut dst[dst_off..dst_off + width],
+                );
+            }
+            return MxArray::from_bfloat16(dst, &shape).map(Some);
+        }
+
+        #[cfg(not(test))]
+        let allow_workers = true;
+        #[cfg(test)]
+        let allow_workers = self.row_readers;
+
+        let mut out = vec![0u16; total_elems];
+        if ids.len() <= 256 || !allow_workers {
+            for (i, &row_id) in ids.iter().enumerate() {
+                let src_off = row_id * row_bytes;
+                let dst_off = i * width;
+                decode_iq4nl_row_bf16(
+                    &table_bytes[src_off..src_off + row_bytes],
+                    &mut out[dst_off..dst_off + width],
+                );
+            }
+        } else {
+            let max_workers = std::thread::available_parallelism()
+                .map_or(8, std::num::NonZeroUsize::get)
+                .min(16);
+            let workers = max_workers.min(ids.len().div_ceil(256)).max(1);
+            let chunk_rows = ids.len().div_ceil(workers);
+            std::thread::scope(|scope| {
+                for (id_chunk, out_chunk) in ids
+                    .chunks(chunk_rows)
+                    .zip(out.chunks_mut(chunk_rows * width))
+                {
+                    scope.spawn(move || {
+                        for (i, &row_id) in id_chunk.iter().enumerate() {
+                            let src_off = row_id * row_bytes;
+                            let dst_off = i * width;
+                            decode_iq4nl_row_bf16(
+                                &table_bytes[src_off..src_off + row_bytes],
+                                &mut out_chunk[dst_off..dst_off + width],
+                            );
+                        }
+                    });
+                }
+            });
+        }
+        MxArray::from_bfloat16(&out, &shape).map(Some)
+    }
+
     /// Gather a bounded lookup window, sharing duplicate rows. Decoded rows
     /// use the existing Store-owned LRU and its byte accounting, so no second
     /// cache is reserved. The gather stays lazy: the layer that consumes it
@@ -235,6 +411,12 @@ impl Store {
         if ids.is_empty() || ids.iter().any(|&id| id >= total_rows) {
             return Err(err("Lookup window exceeds tensor or staging bounds"));
         }
+        #[cfg(unix)]
+        if !self.banks.contains_key(name)
+            && let Some(arr) = self.lookup_rows_mmap_iq4nl(name, ids, total_rows, width)?
+        {
+            return Ok(arr);
+        }
         if super::super::cuda_qwen4_fast_enabled()
             && !self.banks.contains_key(name)
             && (self.plan.direct || total_rows > 1024)
@@ -247,15 +429,22 @@ impl Store {
                 .clamp(1, 65535);
             return self.lookup_rows_cuda_batched(name, ids, max_rows);
         }
-        if ids.len() > 65536
-            || (ids.len() as u64)
-                .saturating_mul(width as u64)
-                .saturating_mul(4)
-                > MAX_READ_BYTES
-        {
-            return Err(err("Lookup window exceeds tensor or staging bounds"));
+        // Automatically chunk large prefill windows (e.g. M = 4096..8192) so
+        // each staging batch respects `MAX_READ_BYTES` and 65,536 rows without
+        // failing large prefill chunks.
+        let max_rows =
+            ((MAX_READ_BYTES / ((width as u64).saturating_mul(4).max(1))) as usize).clamp(1, 65536);
+        if ids.len() > max_rows {
+            let mut parts = Vec::with_capacity(ids.len().div_ceil(max_rows));
+            for chunk in ids.chunks(max_rows) {
+                parts.push(self.lookup_rows_chunk(name, chunk)?);
+            }
+            return concatenate_bounded(parts);
         }
+        self.lookup_rows_chunk(name, ids)
+    }
 
+    fn lookup_rows_chunk(&mut self, name: &str, ids: &[usize]) -> Result<MxArray> {
         // Single-row warm-LRU fast path (e.g. decode `embed_token`): avoids
         // `Tensor::clone()`, `HashMap`, and `Vec` allocations while preserving
         // exact lookup stats and LRU touch semantics.
@@ -466,6 +655,67 @@ impl Store {
                 let allow_workers = true;
                 #[cfg(test)]
                 let allow_workers = self.row_readers;
+
+                // Fast zero-syscall mmap gather when the tensor's shard is mapped
+                // (e.g. `per_layer_token_embd.weight`): avoids `Fetcher` mutex /
+                // condvar wakeups, `Job` heap allocations, and `pread` syscalls.
+                #[cfg(unix)]
+                if let Some(mapped) = self.mapped_files.get(&d.path).cloned() {
+                    let mut fallback = Vec::new();
+                    if need_read.len() <= 256 || !allow_workers {
+                        for &(miss_idx, row_id) in &need_read {
+                            let (offset, len) = d.range(row_id, 1)?;
+                            if len as usize == row_bytes
+                                && let Some(src) = mapped.slice(offset, row_bytes)
+                            {
+                                let dst = miss_idx * row_bytes;
+                                raw_buf[dst..dst + row_bytes].copy_from_slice(src);
+                            } else {
+                                fallback.push((miss_idx, row_id));
+                            }
+                        }
+                    } else {
+                        let mut ranges: Vec<(usize, u64)> = Vec::with_capacity(need_read.len());
+                        for &(miss_idx, row_id) in &need_read {
+                            let (offset, len) = d.range(row_id, 1)?;
+                            if len as usize == row_bytes
+                                && mapped.slice(offset, row_bytes).is_some()
+                            {
+                                ranges.push((miss_idx, offset));
+                            } else {
+                                fallback.push((miss_idx, row_id));
+                            }
+                        }
+                        if !ranges.is_empty() {
+                            let mut scratch = vec![0u8; ranges.len().saturating_mul(row_bytes)];
+                            let workers = 16usize.min(ranges.len().div_ceil(64)).max(1);
+                            let chunk_rows = ranges.len().div_ceil(workers);
+                            let mapped_ref = &mapped;
+                            std::thread::scope(|scope| {
+                                for (r_chunk, s_chunk) in ranges
+                                    .chunks(chunk_rows)
+                                    .zip(scratch.chunks_mut(chunk_rows * row_bytes))
+                                {
+                                    scope.spawn(move || {
+                                        for (i, &(_, offset)) in r_chunk.iter().enumerate() {
+                                            if let Some(src) = mapped_ref.slice(offset, row_bytes) {
+                                                let off = i * row_bytes;
+                                                s_chunk[off..off + row_bytes].copy_from_slice(src);
+                                            }
+                                        }
+                                    });
+                                }
+                            });
+                            for (i, &(miss_idx, _)) in ranges.iter().enumerate() {
+                                let src = i * row_bytes;
+                                let dst = miss_idx * row_bytes;
+                                raw_buf[dst..dst + row_bytes]
+                                    .copy_from_slice(&scratch[src..src + row_bytes]);
+                            }
+                        }
+                    }
+                    need_read = fallback;
+                }
 
                 if allow_workers && need_read.len() >= 32 {
                     if self.rows.is_none() {
@@ -848,6 +1098,67 @@ impl Store {
                 let allow_workers = true;
                 #[cfg(test)]
                 let allow_workers = self.row_readers;
+
+                #[cfg(unix)]
+                if let Some(mapped) = self.mapped_files.get(&d.path).cloned() {
+                    let mut fallback = Vec::new();
+                    if need_read.len() <= 256 || !allow_workers {
+                        for (slot, row_id) in need_read {
+                            let (offset, len) = d.range(row_id, 1)?;
+                            if len as usize == row_bytes
+                                && let Some(src) = mapped.slice(offset, row_bytes)
+                            {
+                                ready_rows.push((slot, row_id, src.to_vec()));
+                            } else {
+                                fallback.push((slot, row_id));
+                            }
+                        }
+                    } else {
+                        let mut ranges: Vec<(usize, usize, u64)> =
+                            Vec::with_capacity(need_read.len());
+                        for (slot, row_id) in need_read {
+                            let (offset, len) = d.range(row_id, 1)?;
+                            if len as usize == row_bytes
+                                && mapped.slice(offset, row_bytes).is_some()
+                            {
+                                ranges.push((slot, row_id, offset));
+                            } else {
+                                fallback.push((slot, row_id));
+                            }
+                        }
+                        if !ranges.is_empty() {
+                            let mut scratch = vec![0u8; ranges.len().saturating_mul(row_bytes)];
+                            let workers = 16usize.min(ranges.len().div_ceil(64)).max(1);
+                            let chunk_rows = ranges.len().div_ceil(workers);
+                            let mapped_ref = &mapped;
+                            std::thread::scope(|scope| {
+                                for (r_chunk, s_chunk) in ranges
+                                    .chunks(chunk_rows)
+                                    .zip(scratch.chunks_mut(chunk_rows * row_bytes))
+                                {
+                                    scope.spawn(move || {
+                                        for (i, &(_, _, offset)) in r_chunk.iter().enumerate() {
+                                            if let Some(src) = mapped_ref.slice(offset, row_bytes) {
+                                                let off = i * row_bytes;
+                                                s_chunk[off..off + row_bytes].copy_from_slice(src);
+                                            }
+                                        }
+                                    });
+                                }
+                            });
+                            for (i, &(slot, row_id, _)) in ranges.iter().enumerate() {
+                                let src = i * row_bytes;
+                                ready_rows.push((
+                                    slot,
+                                    row_id,
+                                    scratch[src..src + row_bytes].to_vec(),
+                                ));
+                            }
+                        }
+                    }
+                    need_read = fallback;
+                }
+
                 if allow_workers && need_read.len() >= 8 {
                     if self.rows.is_none() {
                         self.rows = Some(
@@ -1016,7 +1327,7 @@ impl Store {
         if !self.row_readers {
             return Ok(());
         }
-        if rows.is_empty() || self.banks.contains_key(name) {
+        if rows.is_empty() || self.skips_row_prefetch(name) {
             return Ok(());
         }
         let has_cuda_raw = !self.cuda_raw_rows.is_empty();
@@ -1096,7 +1407,7 @@ impl Store {
         let has_cuda_raw = !self.cuda_raw_rows.is_empty();
         let mut first_miss = None;
         for (idx, (name, row)) in keys.iter().enumerate() {
-            if self.banks.contains_key(name)
+            if self.skips_row_prefetch(name)
                 || cache_contains(&self.cache, name, *row, 1)
                 || (has_cuda_raw && raw_row_contains(&self.cuda_raw_rows, name, *row))
             {
@@ -1119,7 +1430,7 @@ impl Store {
         )> = None;
         for (name, row) in rem {
             if !seen.insert((name.as_str(), *row))
-                || self.banks.contains_key(name)
+                || self.skips_row_prefetch(name)
                 || cache_contains(&self.cache, name, *row, 1)
                 || (has_cuda_raw && raw_row_contains(&self.cuda_raw_rows, name, *row))
             {
@@ -1469,5 +1780,288 @@ mod stage1d_lookup_tests {
             .to_float32()
             .unwrap();
         assert_eq!(&*refetched_f32, &*cold_f32);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mapped_file_handles_empty_bounds_and_lookup_rows_matches_pread_bit_for_bit() {
+        let dir = std::env::temp_dir().join(format!("qwen4-mmap-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+
+        // 0-length file returns Ok(None) safely.
+        let empty = dir.join("empty.bin");
+        std::fs::write(&empty, b"").unwrap();
+        assert!(super::super::MappedFile::open(&empty).unwrap().is_none());
+
+        // Bounds checks on a small file.
+        let small = dir.join("small.bin");
+        std::fs::write(&small, b"0123456789abcdef").unwrap();
+        let mapped = super::super::MappedFile::open(&small).unwrap().unwrap();
+        assert_eq!(mapped.len(), 16);
+        assert_eq!(mapped.slice(4, 6), Some(&b"456789"[..]));
+        assert_eq!(mapped.slice(12, 5), None);
+        assert_eq!(mapped.slice(u64::MAX, 1), None);
+
+        // Parity against `pread` on real GGUF PLE fixture: small decode batch (<=256)
+        // AND large prefill batch (>256) with zero Fetcher spawn.
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/qwen4-exp/model.gguf");
+        let mut mmap_store = Store::open_fixture(&path, None).unwrap();
+        let mut pread_store = Store::open_fixture(&path, None).unwrap();
+        let name = "per_layer_token_embd.weight";
+        let ple_path = mmap_store.descriptor(name).unwrap().path.clone();
+        assert!(
+            mmap_store.mapped_files.contains_key(&ple_path),
+            "PLE GGUF shard must be mmap-backed on Unix"
+        );
+        // Strip mmap on control store so it strictly uses Fetcher/pread.
+        pread_store.mapped_files.clear();
+
+        let total = mmap_store.descriptor(name).unwrap().rows().unwrap();
+        let small_ids: Vec<usize> = (0..16).map(|i| (i * 53 + 7) % total).collect();
+        let mmap_small = mmap_store.lookup_rows(name, &small_ids).unwrap();
+        let pread_small = pread_store.lookup_rows(name, &small_ids).unwrap();
+        assert!(
+            mmap_store.rows.is_none(),
+            "mmap small batch must not spawn Fetcher"
+        );
+        assert_eq!(
+            &*mmap_small
+                .astype(DType::Float32)
+                .unwrap()
+                .to_float32()
+                .unwrap(),
+            &*pread_small
+                .astype(DType::Float32)
+                .unwrap()
+                .to_float32()
+                .unwrap(),
+            "mmap small lookup_rows must match pread bit-for-bit"
+        );
+
+        // Explicit > 256 unique-row GGUF exercises the parallel mmap gather path (>256 rows)
+        // and verifies bit-for-bit parity against `pread` without spawning `Fetcher`.
+        let big_ple = dir.join("big-ple.gguf");
+        {
+            const ROWS: usize = 320;
+            const WIDTH: usize = 32;
+            let mut b = b"GGUF".to_vec();
+            b.extend(3u32.to_le_bytes());
+            b.extend(1u64.to_le_bytes());
+            b.extend(1u64.to_le_bytes());
+            let string = |buf: &mut Vec<u8>, s: &str| {
+                buf.extend((s.len() as u64).to_le_bytes());
+                buf.extend(s.bytes());
+            };
+            string(&mut b, "general.architecture");
+            b.extend(8u32.to_le_bytes());
+            string(&mut b, "qwen4exp");
+            string(&mut b, name);
+            b.extend(2u32.to_le_bytes());
+            b.extend((WIDTH as u64).to_le_bytes());
+            b.extend((ROWS as u64).to_le_bytes());
+            b.extend(7u32.to_le_bytes()); // Q5_1: 24 B / 32 vals
+            b.extend(0u64.to_le_bytes());
+            while !b.len().is_multiple_of(32) {
+                b.push(0);
+            }
+            for row in 0..ROWS as u32 {
+                b.extend(half::f16::from_f32(0.015625).to_bits().to_le_bytes());
+                b.extend(half::f16::from_f32(-0.25).to_bits().to_le_bytes());
+                b.extend((row.wrapping_mul(7919)).to_le_bytes());
+                b.extend([row as u8; 16]);
+            }
+            std::fs::write(&big_ple, b).unwrap();
+        }
+        let mut big_mmap = Store::open_fixture(&big_ple, Some(&dir)).unwrap();
+        let mut big_pread = Store::open_fixture(&big_ple, Some(&dir)).unwrap();
+        let big_path = big_mmap.descriptor(name).unwrap().path.clone();
+        assert!(big_mmap.mapped_files.contains_key(&big_path));
+        big_pread.mapped_files.clear();
+        // 300 distinct rows (> 256) in shuffled order with duplicates.
+        let mut big_ids: Vec<usize> = (0..300).map(|i| (i * 19 + 5) % 320).collect();
+        big_ids.push(big_ids[0]);
+        big_ids.push(big_ids[150]);
+        let got_big = big_mmap.lookup_rows(name, &big_ids).unwrap();
+        let want_big = big_pread.lookup_rows(name, &big_ids).unwrap();
+        assert!(
+            big_mmap.rows.is_none(),
+            "parallel mmap gather (>256 rows) must not spawn Fetcher"
+        );
+        assert_eq!(
+            &*got_big
+                .astype(DType::Float32)
+                .unwrap()
+                .to_float32()
+                .unwrap(),
+            &*want_big
+                .astype(DType::Float32)
+                .unwrap()
+                .to_float32()
+                .unwrap(),
+            "parallel mmap gather (>256 rows) must match pread bit-for-bit"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn direct_mmap_iq4nl_matches_kquant_dequantize_bit_for_bit_across_ar_and_prefill() {
+        let dir =
+            std::env::temp_dir().join(format!("qwen4-iq4nl-mmap-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+
+        const ROWS: usize = 512;
+        const WIDTH: usize = 128; // 4 IQ4_NL blocks * 18 B = 72 B/row (matches real Qwen4 PLE)
+        let name = "per_layer_token_embd.weight";
+        let gguf_path = dir.join("iq4nl-ple.gguf");
+        {
+            let mut b = b"GGUF".to_vec();
+            b.extend(3u32.to_le_bytes());
+            b.extend(1u64.to_le_bytes());
+            b.extend(1u64.to_le_bytes());
+            let string = |buf: &mut Vec<u8>, s: &str| {
+                buf.extend((s.len() as u64).to_le_bytes());
+                buf.extend(s.bytes());
+            };
+            string(&mut b, "general.architecture");
+            b.extend(8u32.to_le_bytes());
+            string(&mut b, "qwen4exp");
+            string(&mut b, name);
+            b.extend(2u32.to_le_bytes());
+            b.extend((WIDTH as u64).to_le_bytes());
+            b.extend((ROWS as u64).to_le_bytes());
+            b.extend((crate::utils::gguf::GgufTensorType::IQ4NL as u32).to_le_bytes());
+            b.extend(0u64.to_le_bytes());
+            while !b.len().is_multiple_of(32) {
+                b.push(0);
+            }
+            // Cover positive, negative, zero, -0.0, subnormal, and varied f16 scales
+            // plus every nibble combination (0..16 x 0..16).
+            let special_d: [u16; 8] = [
+                half::f16::from_f32(0.015625).to_bits(),
+                half::f16::from_f32(-0.0078125).to_bits(),
+                0x0000, // +0.0
+                0x8000, // -0.0
+                0x0001, // smallest f16 subnormal
+                half::f16::from_f32(0.12345).to_bits(),
+                half::f16::from_f32(-0.3333).to_bits(),
+                half::f16::from_f32(1.75).to_bits(),
+            ];
+            let mut state = 0x9E37_79B9_7F4A_7C15u64;
+            let mut next_u8 = || -> u8 {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (state >> 40) as u8
+            };
+            for row in 0..ROWS {
+                for blk in 0..(WIDTH / 32) {
+                    let d_bits = if row < 2 {
+                        special_d[(row * 4 + blk) % special_d.len()]
+                    } else {
+                        let s = (((row * 31 + blk * 17) % 199) as f32 - 99.0) * 0.0025;
+                        half::f16::from_f32(s).to_bits()
+                    };
+                    b.extend(d_bits.to_le_bytes());
+                    if row == 0 {
+                        // Exhaustive low & high nibble coverage across 0..16.
+                        for lane in 0..16u8 {
+                            let lo = (lane + blk as u8) & 0x0f;
+                            let hi = (15 - lane + blk as u8 * 3) & 0x0f;
+                            b.push(lo | (hi << 4));
+                        }
+                    } else {
+                        for _ in 0..16 {
+                            b.push(next_u8());
+                        }
+                    }
+                }
+            }
+            std::fs::write(&gguf_path, b).unwrap();
+        }
+
+        let mut direct_store = Store::open_fixture(&gguf_path, Some(&dir)).unwrap();
+        let mut ref_store = Store::open_fixture(&gguf_path, Some(&dir)).unwrap();
+        let ple_path = direct_store.descriptor(name).unwrap().path.clone();
+        assert!(
+            direct_store.mapped_files.contains_key(&ple_path),
+            "IQ4_NL PLE GGUF must be mmap-backed on Unix"
+        );
+        // Strip mmap on the reference store so it takes the KQuantRepacker +
+        // GPU `mlx_dequantize("iq4nl")` path.
+        ref_store.mapped_files.clear();
+
+        // Prefetch must be a zero-cost no-op (zero Fetcher spawn) for direct mmap IQ4_NL.
+        let ar_ids: Vec<usize> = (0..16).map(|i| (i * 29) % ROWS).collect();
+        direct_store.prefetch_table_rows(name, &ar_ids).unwrap();
+        let prefetch_keys: Vec<(String, usize)> =
+            ar_ids.iter().map(|&id| (name.to_string(), id)).collect();
+        direct_store.prefetch_rows(&prefetch_keys).unwrap();
+        assert!(
+            direct_store.rows.is_none(),
+            "prefetch must skip Fetcher for direct mmap IQ4_NL"
+        );
+
+        // 1. M = 1 AR decode (16 rows, stack buffer fast path): 0-ULP BF16 bit-exact.
+        let direct_ar = direct_store.lookup_rows(name, &ar_ids).unwrap();
+        let ref_ar = ref_store.lookup_rows(name, &ar_ids).unwrap();
+        assert_eq!(direct_ar.dtype().unwrap(), DType::BFloat16);
+        assert_eq!(direct_ar.shape().unwrap().as_ref(), &[16, WIDTH as i64]);
+        assert!(direct_store.rows.is_none());
+        assert!(
+            direct_store.cache.is_empty() && direct_store.window_banks.is_empty(),
+            "direct mmap IQ4_NL must not churn WindowBank / LRU cache"
+        );
+        assert_eq!(
+            direct_ar.to_uint16_native().unwrap(),
+            ref_ar.to_uint16_native().unwrap(),
+            "M=1 (16 rows) direct mmap IQ4_NL must match KQuantRepacker + mlx_dequantize bit-for-bit"
+        );
+
+        // 2. M = 1024 Prefill (16,384 rows, parallel std::thread::scope path): 0-ULP BF16 bit-exact.
+        let prefill_ids: Vec<usize> = (0..16_384).map(|i| (i * 73 + 11) % ROWS).collect();
+        let direct_pf = direct_store.lookup_rows(name, &prefill_ids).unwrap();
+        let ref_pf = ref_store.lookup_rows(name, &prefill_ids).unwrap();
+        assert_eq!(direct_pf.dtype().unwrap(), DType::BFloat16);
+        assert_eq!(direct_pf.shape().unwrap().as_ref(), &[16_384, WIDTH as i64]);
+        assert!(direct_store.rows.is_none());
+        assert!(
+            direct_store.cache.is_empty() && direct_store.window_banks.is_empty(),
+            "prefill direct mmap IQ4_NL must not churn WindowBank / LRU cache"
+        );
+        assert_eq!(
+            direct_pf.to_uint16_native().unwrap(),
+            ref_pf.to_uint16_native().unwrap(),
+            "M=1024 (16,384 rows) direct mmap IQ4_NL must match KQuantRepacker + mlx_dequantize bit-for-bit"
+        );
+
+        // 3. M > 4096 (70,000 rows > old 65,536 cap): succeeds on BOTH direct mmap IQ4_NL
+        //    and auto-chunked generic path, matching bit-for-bit.
+        let huge_ids: Vec<usize> = (0..70_000).map(|i| (i * 37 + 3) % ROWS).collect();
+        let direct_huge = direct_store.lookup_rows(name, &huge_ids).unwrap();
+        let ref_huge = ref_store.lookup_rows(name, &huge_ids).unwrap();
+        assert_eq!(
+            direct_huge.shape().unwrap().as_ref(),
+            &[70_000, WIDTH as i64]
+        );
+        assert_eq!(
+            direct_huge.to_uint16_native().unwrap(),
+            ref_huge.to_uint16_native().unwrap(),
+            ">65536 rows direct mmap IQ4_NL must match auto-chunked reference bit-for-bit"
+        );
     }
 }

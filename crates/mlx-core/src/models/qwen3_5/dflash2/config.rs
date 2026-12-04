@@ -15,6 +15,8 @@ struct RawDFlashConfig {
     selector_top_k: usize,
     target_layer_ids: Vec<usize>,
     #[serde(default)]
+    num_target_layers: Option<usize>,
+    #[serde(default)]
     final_logit_softcapping: Option<f32>,
     #[serde(default)]
     selector_softcap_mode: Option<String>,
@@ -28,6 +30,10 @@ struct RawDFlashConfig {
     capture_final_norm: Option<bool>,
     #[serde(default)]
     target_hidden_reduction: Option<String>,
+    #[serde(default)]
+    projector_type: Option<String>,
+    #[serde(default)]
+    attention_value_scale: Option<f32>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -36,7 +42,8 @@ pub(super) struct RawConfig {
     hidden_size: usize,
     intermediate_size: usize,
     num_hidden_layers: usize,
-    num_target_layers: usize,
+    #[serde(default)]
+    num_target_layers: Option<usize>,
     num_attention_heads: usize,
     num_key_value_heads: usize,
     head_dim: usize,
@@ -61,6 +68,10 @@ pub(super) struct RawConfig {
     unpadded_vocab_size: Option<usize>,
     #[serde(default)]
     capture_final_norm: Option<bool>,
+    #[serde(default)]
+    projector_type: Option<String>,
+    #[serde(default)]
+    attention_value_scale: Option<f32>,
     dflash_config: RawDFlashConfig,
 }
 
@@ -69,7 +80,7 @@ pub(crate) struct DFlash2Config {
     pub(crate) block_size: usize,
     pub(crate) mask_token_id: usize,
     pub(crate) target_layers: Vec<usize>,
-    pub(super) target_num_layers: usize,
+    pub(super) target_num_layers: Option<usize>,
     pub(crate) hidden_size: usize,
     pub(super) intermediate_size: usize,
     pub(crate) num_hidden_layers: usize,
@@ -81,6 +92,7 @@ pub(crate) struct DFlash2Config {
     #[cfg_attr(not(test), allow(dead_code))]
     pub(super) max_position_embeddings: usize,
     pub(crate) sliding_window: usize,
+    pub(crate) is_causal: bool,
     pub(super) conv_group_size: usize,
     pub(super) conv_kernel_size: usize,
     pub(super) selector_rank: usize,
@@ -154,7 +166,9 @@ impl DFlash2Config {
         if self.hidden_size != target.hidden_size
             || self.vocab_size != target.vocab_size
             || self.mask_token_id >= self.vocab_size
-            || self.target_num_layers != target.num_layers
+            || self
+                .target_num_layers
+                .is_some_and(|n| n != target.num_layers)
             || invalid_tap.is_some()
             || invalid_final_norm
             || invalid_embed_norm
@@ -208,6 +222,28 @@ impl DFlash2Config {
                 "unsupported DFlash2 target_hidden_reduction '{reduction}'"
             )));
         }
+        if let Some(pt) = draft
+            .projector_type
+            .as_deref()
+            .or(raw.projector_type.as_deref())
+        {
+            return Err(Error::from_reason(format!(
+                "unsupported DFlash2 projector_type '{pt}'"
+            )));
+        }
+        if let Some(scale) = draft.attention_value_scale.or(raw.attention_value_scale) {
+            return Err(Error::from_reason(format!(
+                "unsupported DFlash2 attention_value_scale {scale}"
+            )));
+        }
+        if let (Some(a), Some(b)) = (draft.num_target_layers, raw.num_target_layers)
+            && a != b
+        {
+            return Err(Error::from_reason(format!(
+                "conflicting DFlash2 num_target_layers values: {a} vs {b}"
+            )));
+        }
+        let target_num_layers = draft.num_target_layers.or(raw.num_target_layers);
         if let (Some(a), Some(b)) = (draft.final_logit_softcapping, raw.final_logit_softcapping)
             && (!a.is_finite() || !b.is_finite() || (a - b).abs() > 1e-4)
         {
@@ -286,10 +322,20 @@ impl DFlash2Config {
             )));
         }
         let capture_final_norm = draft.capture_final_norm.or(raw.capture_final_norm);
-        let max_tap_exclusive = if capture_final_norm == Some(false) {
-            raw.num_target_layers
-        } else {
-            raw.num_target_layers.saturating_add(1)
+        let target_layers_in_range = match target_num_layers {
+            Some(n) => {
+                let max_tap_exclusive = if capture_final_norm == Some(false) {
+                    n
+                } else {
+                    n.saturating_add(1)
+                };
+                n > 0
+                    && draft
+                        .target_layer_ids
+                        .iter()
+                        .all(|&layer| layer < max_tap_exclusive)
+            }
+            None => true,
         };
         let rope_theta = raw
             .rope_theta
@@ -316,7 +362,6 @@ impl DFlash2Config {
                 .layer_types
                 .iter()
                 .all(|kind| kind == "sliding_attention")
-            && !raw.is_causal
             && draft.conv_kernel_size == 2
             && draft.conv_group_size > 0
             && raw.hidden_size.is_multiple_of(draft.conv_group_size)
@@ -324,18 +369,14 @@ impl DFlash2Config {
             && draft.selector_top_k > 0
             && draft.selector_top_k <= raw.vocab_size
             && !draft.target_layer_ids.is_empty()
-            && raw.num_target_layers > 0
-            && draft
-                .target_layer_ids
-                .iter()
-                .all(|&layer| layer < max_tap_exclusive)
+            && target_layers_in_range
             && draft
                 .target_layer_ids
                 .windows(2)
                 .all(|pair| pair[0] < pair[1]);
         if !valid {
             return Err(Error::from_reason(
-                "unsupported DFlash2 configuration (requires non-causal sliding attention, two-tap grouped convolution, and a non-empty selector)",
+                "unsupported DFlash2 configuration (requires sliding attention, two-tap grouped convolution, and a non-empty selector)",
             ));
         }
         // Splash `DraftAttention::contextWindowBytes`: the 4-bit context
@@ -358,7 +399,7 @@ impl DFlash2Config {
             block_size: DFLASH2_DRAFT_PROPOSALS,
             mask_token_id: draft.mask_token_id,
             target_layers: draft.target_layer_ids,
-            target_num_layers: raw.num_target_layers,
+            target_num_layers,
             hidden_size: raw.hidden_size,
             intermediate_size: raw.intermediate_size,
             num_hidden_layers: raw.num_hidden_layers,
@@ -369,6 +410,7 @@ impl DFlash2Config {
             rms_norm_eps: raw.rms_norm_eps,
             max_position_embeddings: raw.max_position_embeddings,
             sliding_window: raw.sliding_window,
+            is_causal: raw.is_causal,
             conv_group_size: draft.conv_group_size,
             conv_kernel_size: draft.conv_kernel_size,
             selector_rank: draft.selector_rank,
@@ -437,7 +479,7 @@ impl DFlash2Config {
         target == [2048, 40, 256, 8, 512]
             && self.hidden_size == 2048
             && self.intermediate_size == 6144
-            && self.target_num_layers == 40
+            && self.target_num_layers == Some(40)
             && self.target_layers.len() == 8
             && self.num_hidden_layers == 6
             && self.num_attention_heads == 32
@@ -451,12 +493,14 @@ impl DFlash2Config {
             && self.selector_top_k == 16
     }
 
-    /// Geometry eligibility for Inkling-2-Mini DFlash2 Metal NAX attention and
-    /// compiled draft-body defaults (`32Q/8KV/128D`, 8-row block, 2048 window).
+    /// Geometry eligibility for DFlash2 Metal NAX attention and compiled
+    /// draft-body defaults (`32Q/8KV/128D` and `16Q/2KV/128D`, 8-row block,
+    /// 2048 window).
     pub(super) fn supports_inkling2_execution_defaults(&self) -> bool {
-        self.num_attention_heads == 32
-            && self.num_key_value_heads == 8
-            && self.head_dim == 128
+        matches!(
+            (self.num_attention_heads, self.num_key_value_heads),
+            (32, 8) | (16, 2)
+        ) && self.head_dim == 128
             && self.block_size == DFLASH2_DRAFT_PROPOSALS
             && self.sliding_window == 2048
     }
@@ -558,7 +602,7 @@ mod default_policy_tests {
             block_size: DFLASH2_DRAFT_PROPOSALS,
             mask_token_id: 248_070,
             target_layers: vec![1, 16, 31, 46, 61],
-            target_num_layers: 64,
+            target_num_layers: Some(64),
             hidden_size: 5120,
             intermediate_size: 17_408,
             num_hidden_layers: 5,
@@ -569,6 +613,7 @@ mod default_policy_tests {
             rms_norm_eps: 1e-6,
             max_position_embeddings: 262_144,
             sliding_window: 2048,
+            is_causal: false,
             conv_group_size: 16,
             conv_kernel_size: 2,
             selector_rank: 256,
@@ -585,5 +630,101 @@ mod default_policy_tests {
         let nax = metal && unsafe { sys::mlx_metal_is_nax_available() };
         assert_eq!(policy.compile_draft(), metal);
         assert_eq!(policy.tensor_attention(), nax);
+    }
+
+    #[test]
+    fn radixark_qwen4_35b_dflash2_json_config_parses_and_enables_metal_defaults() {
+        let json = serde_json::json!({
+            "architectures": ["DFlash2DraftModel"],
+            "attention_bias": false,
+            "attention_dropout": 0.0,
+            "attention_value_scale": null,
+            "dflash_config": {
+                "block_size": 8,
+                "conv_group_size": 16,
+                "conv_kernel_size": 2,
+                "mask_token_id": 248_070,
+                "num_target_layers": null,
+                "selector_rank": 256,
+                "selector_top_k": 16,
+                "target_layer_ids": [1, 8, 16, 24, 32]
+            },
+            "dtype": "bfloat16",
+            "head_dim": 128,
+            "hidden_act": "silu",
+            "hidden_size": 2048,
+            "intermediate_size": 6144,
+            "is_causal": true,
+            "layer_types": [
+                "sliding_attention",
+                "sliding_attention",
+                "sliding_attention",
+                "sliding_attention",
+                "sliding_attention"
+            ],
+            "max_position_embeddings": 262_144,
+            "model_type": "qwen3",
+            "num_attention_heads": 16,
+            "num_hidden_layers": 5,
+            "num_key_value_heads": 2,
+            "num_target_layers": null,
+            "projector_type": null,
+            "rms_norm_eps": 1e-6,
+            "rope_parameters": {"rope_theta": 10_000_000, "rope_type": "default"},
+            "sliding_window": 2048,
+            "vocab_size": 248_320
+        });
+        let raw: RawConfig = serde_json::from_value(json.clone()).unwrap();
+        let cfg = DFlash2Config::from_raw(raw).unwrap();
+        assert_eq!(cfg.target_num_layers, None);
+        assert!(cfg.is_causal);
+        assert_eq!(cfg.num_attention_heads, 16);
+        assert_eq!(cfg.num_key_value_heads, 2);
+        assert_eq!(cfg.head_dim, 128);
+        assert_eq!(cfg.target_layers, vec![1, 8, 16, 24, 32]);
+        assert!(cfg.supports_inkling2_execution_defaults());
+        cfg.validate_target(DFlash2TargetShape::new(2048, 248_320, 40))
+            .unwrap();
+        // Out-of-range layer still fails even when `target_num_layers` is `None`.
+        assert!(
+            cfg.validate_target(DFlash2TargetShape::new(2048, 248_320, 32))
+                .is_err()
+        );
+        assert!(
+            cfg.validate_target(DFlash2TargetShape::new(2560, 248_320, 40))
+                .is_err()
+        );
+
+        if std::env::var_os("MLX_DFLASH2_COMPILE_DRAFT").is_none()
+            && std::env::var_os("MLX_DFLASH2_ATTENTION_NAX").is_none()
+        {
+            let policy = DraftExecutionPolicy::default_for_config(&cfg);
+            let metal = unsafe { sys::mlx_metal_is_available() };
+            let nax = metal && unsafe { sys::mlx_metal_is_nax_available() };
+            assert_eq!(policy.compile_draft(), metal);
+            assert_eq!(policy.tensor_attention(), nax);
+        }
+
+        // Non-null `projector_type` and `attention_value_scale` must fail loudly.
+        let mut bad_proj = json.clone();
+        bad_proj["projector_type"] = serde_json::json!("mlp");
+        let err = DFlash2Config::from_raw(serde_json::from_value(bad_proj).unwrap()).unwrap_err();
+        assert!(err.reason.contains("projector_type"), "{}", err.reason);
+
+        let mut bad_scale = json.clone();
+        bad_scale["attention_value_scale"] = serde_json::json!(0.5);
+        let err = DFlash2Config::from_raw(serde_json::from_value(bad_scale).unwrap()).unwrap_err();
+        assert!(
+            err.reason.contains("attention_value_scale"),
+            "{}",
+            err.reason
+        );
+
+        // Conflicting `num_target_layers` must be rejected.
+        let mut conflict = json;
+        conflict["num_target_layers"] = serde_json::json!(40);
+        conflict["dflash_config"]["num_target_layers"] = serde_json::json!(48);
+        let err = DFlash2Config::from_raw(serde_json::from_value(conflict).unwrap()).unwrap_err();
+        assert!(err.reason.contains("conflicting"), "{}", err.reason);
     }
 }

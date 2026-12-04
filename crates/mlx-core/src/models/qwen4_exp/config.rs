@@ -88,9 +88,12 @@ fn silu() -> String {
 impl Config {
     pub fn parse(raw: &serde_json::Value) -> Result<Self> {
         let model_type = raw["model_type"].as_str().unwrap_or("");
-        if !matches!(model_type, "qwen4_exp" | "qwen4_exp_text") {
+        if !matches!(
+            model_type,
+            "qwen4_exp" | "qwen4_exp_text" | "qwen4_moe" | "qwen4_moe_text"
+        ) {
             return Err(Error::from_reason(
-                "Expected qwen4_exp or qwen4_exp_text config",
+                "Expected qwen4_exp, qwen4_exp_text, qwen4_moe, or qwen4_moe_text config",
             ));
         }
         let c: Self = serde_json::from_value(raw.get("text_config").unwrap_or(raw).clone())
@@ -219,6 +222,18 @@ impl Config {
             !(layer + 1).is_multiple_of(self.full_attention_interval),
             |kind| kind == "linear_attention",
         )
+    }
+    /// Whether the Metal GDN kernels (`complete_gdn`, `gdn_prepare`,
+    /// `gdn_prefill_fused`, `gdn_decode_batch`, `gdn_verify_batch_deferred`,
+    /// `gdn_verify_tree_deferred`, `gdn_replay_settle`) support this head layout.
+    pub(crate) fn gdn_metal_heads_supported(&self) -> bool {
+        self.linear_num_key_heads > 0
+            && self.linear_num_value_heads > 0
+            && self
+                .linear_num_value_heads
+                .is_multiple_of(self.linear_num_key_heads)
+            && self.linear_key_head_dim == 128
+            && self.linear_value_head_dim == 128
     }
     pub fn rope_dims(&self) -> usize {
         (self.head_dim as f64

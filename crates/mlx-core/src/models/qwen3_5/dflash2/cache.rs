@@ -317,13 +317,24 @@ impl DraftKvWindow {
         query_base: i32,
         rows: i64,
         window: i64,
+        causal: bool,
     ) -> Result<Option<MxArray>> {
         match self.block_keys(rows)? {
-            BlockKeys::Alone => memo_sliding_mask(memo, query_base, rows, query_base, rows, window),
+            BlockKeys::Alone => {
+                memo_sliding_mask(memo, query_base, rows, query_base, rows, window, causal)
+            }
             BlockKeys::Linear | BlockKeys::Copied => {
                 let start = i32::try_from(self.start)
                     .map_err(|_| Error::from_reason("DFlash2 draft window start exceeds i32"))?;
-                memo_sliding_mask(memo, query_base, rows, start, self.len() + rows, window)
+                memo_sliding_mask(
+                    memo,
+                    query_base,
+                    rows,
+                    start,
+                    self.len() + rows,
+                    window,
+                    causal,
+                )
             }
             BlockKeys::Ring => memo_ring_mask(
                 memo,
@@ -333,6 +344,7 @@ impl DraftKvWindow {
                 self.end,
                 self.slots,
                 window,
+                causal,
             ),
         }
     }
@@ -1191,7 +1203,7 @@ mod rollback_tests {
             block_size: 7,
             mask_token_id: 0,
             target_layers: vec![0, 1],
-            target_num_layers: 2,
+            target_num_layers: Some(2),
             hidden_size: hidden,
             intermediate_size: intermediate,
             num_hidden_layers: 2,
@@ -1202,6 +1214,7 @@ mod rollback_tests {
             rms_norm_eps: 1e-6,
             max_position_embeddings: 128,
             sliding_window,
+            is_causal: false,
             conv_group_size: head_dim,
             conv_kernel_size: 2,
             selector_rank: 8,
@@ -1846,5 +1859,138 @@ mod rollback_tests {
 
         cache.restore_append_rollback(rb_big).unwrap();
         assert_caches_bit_exact(&cache, &oracle, "oversized wrapped guard-slot rollback");
+    }
+
+    #[test]
+    fn causal_block_masks_cover_alone_linear_within_window_linear_overflow_and_ring() {
+        let mut memo = super::super::layers::SlidingMaskMemo::default();
+        let window_size = 16i64;
+        let rows = 8i64;
+
+        // 1. BlockKeys::Alone (empty cache, key_len == 8 <= window):
+        //    non-causal returns None; causal MUST build an 8x8 lower-triangular mask!
+        let empty = DraftKvWindow::new(window_size, rows);
+        assert_eq!(empty.block_keys(rows).unwrap(), BlockKeys::Alone);
+        assert!(
+            empty
+                .block_mask(&mut memo, 0, rows, window_size, false)
+                .unwrap()
+                .is_none()
+        );
+        let alone_mask = empty
+            .block_mask(&mut memo, 0, rows, window_size, true)
+            .unwrap()
+            .expect("causal BlockKeys::Alone with query_len=8 must return a mask");
+        assert_eq!(alone_mask.shape().unwrap().as_ref(), &[1, 1, rows, rows]);
+        let alone_vals = alone_mask.astype(DType::Int32).unwrap().to_int32().unwrap();
+        for r in 0..rows as usize {
+            for c in 0..rows as usize {
+                assert_eq!(
+                    alone_vals[r * rows as usize + c] != 0,
+                    c <= r,
+                    "Alone causal mask mismatch at ({r}, {c})"
+                );
+            }
+        }
+
+        // 2. BlockKeys::Linear with key_len <= window (4 context + 8 block = 12 <= 16):
+        //    non-causal returns None; causal MUST mask out future block keys!
+        let mut lin = DraftKvWindow::new(window_size, rows);
+        let k4 = MxArray::zeros(&[1, 2, 4, 8], Some(DType::BFloat16)).unwrap();
+        let v4 = MxArray::zeros(&[1, 2, 4, 8], Some(DType::BFloat16)).unwrap();
+        lin.append(0, &k4, &v4).unwrap();
+        assert_eq!(lin.block_keys(rows).unwrap(), BlockKeys::Linear);
+        assert!(
+            lin.block_mask(&mut memo, 4, rows, window_size, false)
+                .unwrap()
+                .is_none()
+        );
+        let lin_mask = lin
+            .block_mask(&mut memo, 4, rows, window_size, true)
+            .unwrap()
+            .expect("causal Linear mask with key_len <= window must not be None");
+        assert_eq!(lin_mask.shape().unwrap().as_ref(), &[1, 1, rows, 12]);
+        let lin_vals = lin_mask.astype(DType::Int32).unwrap().to_int32().unwrap();
+        for r in 0..rows as usize {
+            let q_pos = 4 + r as i64;
+            for c in 0..12usize {
+                let k_pos = c as i64;
+                let expected = k_pos <= q_pos && (q_pos - k_pos) < window_size;
+                assert_eq!(
+                    lin_vals[r * 12 + c] != 0,
+                    expected,
+                    "Linear (<=window) causal mask mismatch at ({r}, {c})"
+                );
+            }
+        }
+
+        // 3. BlockKeys::Linear with key_len > window (12 context + 8 block = 20 > 16):
+        let k8 = MxArray::zeros(&[1, 2, 8, 8], Some(DType::BFloat16)).unwrap();
+        let v8 = MxArray::zeros(&[1, 2, 8, 8], Some(DType::BFloat16)).unwrap();
+        lin.append(4, &k8, &v8).unwrap();
+        assert_eq!(lin.block_keys(rows).unwrap(), BlockKeys::Linear);
+        let lin_over = lin
+            .block_mask(&mut memo, 12, rows, window_size, true)
+            .unwrap()
+            .expect("causal Linear mask (>window)");
+        assert_eq!(lin_over.shape().unwrap().as_ref(), &[1, 1, rows, 20]);
+        let over_vals = lin_over.astype(DType::Int32).unwrap().to_int32().unwrap();
+        for r in 0..rows as usize {
+            let q_pos = 12 + r as i64;
+            for c in 0..20usize {
+                let k_pos = c as i64;
+                let expected = k_pos <= q_pos && (q_pos - k_pos) < window_size;
+                assert_eq!(
+                    over_vals[r * 20 + c] != 0,
+                    expected,
+                    "Linear (>window) causal mask mismatch at ({r}, {c})"
+                );
+            }
+        }
+
+        // 4. BlockKeys::Ring (wrapped past slots): verify exact causal + window visibility
+        //    for both gap = 0 (`query_base == end`) and negative gap (`query_base == end - 2`).
+        let mut ring = DraftKvWindow::new(window_size, rows);
+        let k20 = MxArray::zeros(&[1, 2, 20, 8], Some(DType::BFloat16)).unwrap();
+        let v20 = MxArray::zeros(&[1, 2, 20, 8], Some(DType::BFloat16)).unwrap();
+        ring.append(0, &k20, &v20).unwrap();
+        ring.append(20, &k20, &v20).unwrap();
+        assert_eq!(ring.block_keys(rows).unwrap(), BlockKeys::Ring);
+        let slots = ring.slots();
+        let cols = (slots + rows) as usize;
+        for query_base in [ring.end as i32, (ring.end - 2) as i32] {
+            let ring_mask = ring
+                .block_mask(&mut memo, query_base, rows, window_size, true)
+                .unwrap()
+                .expect("causal Ring mask");
+            assert_eq!(
+                ring_mask.shape().unwrap().as_ref(),
+                &[1, 1, rows, cols as i64]
+            );
+            let ring_vals = ring_mask.astype(DType::Int32).unwrap().to_int32().unwrap();
+            let gap = i64::from(query_base) - ring.end;
+            for r in 0..rows as usize {
+                let q_pos = i64::from(query_base) + r as i64;
+                for col in 0..cols {
+                    let expected = if (col as i64) < slots {
+                        // Ring slot `col` holds logical position `p` in `[ring.start, ring.end)`
+                        // with `p % slots == col` (if live).
+                        let d = (ring.end - 1 - col as i64).rem_euclid(slots);
+                        let p = ring.end - 1 - d;
+                        p >= ring.start && p <= q_pos && (q_pos - p) < window_size
+                    } else {
+                        let j = col as i64 - slots;
+                        let p = ring.end + j;
+                        let _ = gap;
+                        p <= q_pos && (q_pos - p) < window_size
+                    };
+                    assert_eq!(
+                        ring_vals[r * cols + col] != 0,
+                        expected,
+                        "Ring causal mask mismatch at query_base={query_base}, ({r}, {col})"
+                    );
+                }
+            }
+        }
     }
 }

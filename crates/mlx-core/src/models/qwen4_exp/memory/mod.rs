@@ -1041,6 +1041,75 @@ pub(super) fn prefill_window(
     prefill_window_within(c, super::MAX_PREFILL_CHUNK, reserved, context)
 }
 
+/// Pure core of [`preferred_prefill_chunk`]: resolves the preferred Metal
+/// prefill chunk size (`256..=4096`, aligned to 32-token KV blocks).
+///
+/// - Honours `env_override` (`MLX_QWEN4_PREFILL_CHUNK`) clamped to `256..=4096`.
+/// - On Metal for compact MoE geometries (`num_hidden_layers <= 48`,
+///   `hidden_size <= 2048`, `num_experts <= 256`, e.g. Qwen4-35B-A3B), upgrades
+///   `default_chunk` to `4096` on `>= 64 GiB` hosts (`2048` on smaller Macs)
+///   when live host memory has headroom for the chunk's scratch +
+///   `DIRECT_TURN_FLOOR`, falling back cleanly `4096 -> 2048 -> default_chunk`
+///   and keeping `1024` for Flash-Next (`48L/2560H/512E`).
+fn preferred_prefill_chunk_with(
+    c: &super::config::Config,
+    default_chunk: usize,
+    env_override: Option<usize>,
+    on_metal: bool,
+    physical_bytes: Option<u64>,
+    available_bytes: Option<u64>,
+) -> usize {
+    const MIN_CHUNK: usize = 256;
+    const MAX_CHUNK: usize = 4096;
+    const BLOCK_ALIGN: usize = 32;
+    const LARGE_HOST_RAM_BYTES: u64 = 64 << 30;
+    if let Some(raw) = env_override {
+        let clamped = raw.clamp(MIN_CHUNK, MAX_CHUNK);
+        return (clamped / BLOCK_ALIGN) * BLOCK_ALIGN;
+    }
+    if on_metal && c.num_hidden_layers <= 48 && c.hidden_size <= 2048 && c.num_experts <= 256 {
+        let probe_ctx = (c.served_context_tokens() as usize).min(65_536);
+        let target = if physical_bytes.is_some_and(|p| p >= LARGE_HOST_RAM_BYTES) {
+            4096
+        } else {
+            2048
+        };
+        for raw_cand in [target, 2048] {
+            let candidate = default_chunk.max(raw_cand).min(MAX_CHUNK);
+            let need = prefill_scratch(c, candidate, probe_ctx).saturating_add(DIRECT_TURN_FLOOR);
+            if available_bytes.is_none_or(|avail| need <= avail) {
+                return candidate;
+            }
+        }
+    }
+    default_chunk
+}
+
+/// Preferred prefill chunk size for checkpoint `c`, checking the
+/// `MLX_QWEN4_PREFILL_CHUNK` override (`256..=4096`) and defaulting to `4096`
+/// on `>= 64 GiB` Metal hosts (`2048` on smaller Macs) for compact MoE
+/// checkpoints (`L <= 48 && H <= 2048 && num_experts <= 256`) when memory
+/// allows (keeping `1024` for Flash-Next `48L/2560H/512E`).
+#[allow(dead_code)]
+pub(super) fn preferred_prefill_chunk(c: &super::config::Config, default_chunk: usize) -> usize {
+    let env_override = std::env::var("MLX_QWEN4_PREFILL_CHUNK")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok());
+    let on_metal =
+        crate::accelerator::host_has_metal() && !crate::accelerator::cuda_ops_available();
+    let host = host_memory().ok();
+    let physical_bytes = host.as_ref().map(|h| h.physical);
+    let available_bytes = host.as_ref().map(|h| h.available());
+    preferred_prefill_chunk_with(
+        c,
+        default_chunk,
+        env_override,
+        on_metal,
+        physical_bytes,
+        available_bytes,
+    )
+}
+
 /// The released Flash Next geometry (Qwen3.8 Flash Next).
 #[cfg(test)]
 pub(crate) fn flash_next_config() -> super::config::Config {
@@ -1080,4 +1149,114 @@ pub(crate) fn flash_next_config() -> super::config::Config {
         "eos_token_id": 248044
     }))
     .unwrap()
+}
+
+#[cfg(test)]
+mod preferred_chunk_tests {
+    use super::*;
+
+    fn compact_35b_config() -> super::super::config::Config {
+        let mut c = flash_next_config();
+        c.hidden_size = 2048;
+        c.num_hidden_layers = 40;
+        c.num_attention_heads = 16;
+        c.num_experts = 256;
+        c.num_experts_per_tok = 8;
+        c.moe_intermediate_size = 512;
+        c.shared_expert_intermediate_size = 512;
+        c.linear_num_value_heads = 32;
+        c.ple_embed_dim = 2048;
+        c
+    }
+
+    #[test]
+    fn preferred_prefill_chunk_policy_and_env_bounds() {
+        let flash = flash_next_config();
+        let compact = compact_35b_config();
+
+        // Flash-Next (48L / 2560H / 512E) stays at default 1024 on Metal.
+        assert_eq!(
+            preferred_prefill_chunk_with(&flash, 1024, None, true, Some(128 << 30), Some(64 << 30)),
+            1024
+        );
+        // 35B (L<=48, H<=2048, E<=256) upgrades to 4096 on >=64 GiB Metal hosts.
+        assert_eq!(
+            preferred_prefill_chunk_with(
+                &compact,
+                1024,
+                None,
+                true,
+                Some(64 << 30),
+                Some(48 << 30)
+            ),
+            4096
+        );
+        // Smaller Macs (<64 GiB physical RAM) stay at 2048 when memory allows.
+        assert_eq!(
+            preferred_prefill_chunk_with(
+                &compact,
+                1024,
+                None,
+                true,
+                Some(32 << 30),
+                Some(20 << 30)
+            ),
+            2048
+        );
+        // Tight host memory keeps default 1024.
+        assert_eq!(
+            preferred_prefill_chunk_with(&compact, 1024, None, true, Some(64 << 30), Some(2 << 30)),
+            1024
+        );
+        // Non-Metal keeps default 1024.
+        assert_eq!(
+            preferred_prefill_chunk_with(
+                &compact,
+                1024,
+                None,
+                false,
+                Some(128 << 30),
+                Some(64 << 30)
+            ),
+            1024
+        );
+        // Explicit env override clamps to 256..=4096 (32-aligned) for any geometry.
+        assert_eq!(
+            preferred_prefill_chunk_with(
+                &flash,
+                1024,
+                Some(4096),
+                true,
+                Some(32 << 30),
+                Some(2 << 30)
+            ),
+            4096
+        );
+        assert_eq!(
+            preferred_prefill_chunk_with(
+                &flash,
+                1024,
+                Some(8192),
+                true,
+                Some(128 << 30),
+                Some(64 << 30)
+            ),
+            4096
+        );
+        assert_eq!(
+            preferred_prefill_chunk_with(
+                &compact,
+                1024,
+                Some(64),
+                true,
+                Some(128 << 30),
+                Some(64 << 30)
+            ),
+            256
+        );
+        assert_eq!(
+            preferred_prefill_chunk_with(&compact, 1024, Some(2048), false, None, None),
+            2048
+        );
+    }
 }

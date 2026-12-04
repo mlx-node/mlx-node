@@ -50,7 +50,8 @@ fn dense_nax_worthwhile(n: i64, rows: i64) -> bool {
 
 impl Weight {
     pub(in crate::models::qwen4_exp) fn with_cached_qlinear(mut self) -> Self {
-        if crate::accelerator::host_has_cuda()
+        let cache_on_metal = crate::accelerator::host_has_metal() && self.mode != "affine";
+        if (crate::accelerator::host_has_cuda() || cache_on_metal)
             && !self.is_tiled64_q8()
             && let Some(scales) = &self.scales
         {
@@ -867,7 +868,7 @@ impl Store {
                 && x.dtype()? == DType::BFloat16
                 && let Some(t64) = w.tiled64_q8()?
             {
-                if count <= 4 {
+                if count <= 2 {
                     return w.tiled64_col_exact_rows(x);
                 }
                 if let Some(out) = crate::kernels::qwen4::metal::tiled64_q8_linear(
@@ -894,6 +895,13 @@ impl Store {
             }
             if let Some(out) = super::super::math::rows::dense_decode(w, x)? {
                 return Ok(out);
+            }
+            if !crate::accelerator::cuda_ops_available()
+                && w.mode == "q6k@t64"
+                && (2..=16).contains(&count)
+                && x.dtype()? == DType::BFloat16
+            {
+                return w.linear(x);
             }
             // For multi-lane verify (`count >= 5`), or Metal AOT `small_dense_bf16`
             // (`count = 2..=16`, `K % 64 == 0`, BF16), batch unquantized small
@@ -970,7 +978,7 @@ impl Store {
                 && x.dtype()? == DType::BFloat16
                 && let Some(t64) = bank.tiled64_q8()?
             {
-                if count <= 4 {
+                if count <= 2 {
                     Some(bank.tiled64_col_exact_rows(x)?)
                 } else {
                     crate::kernels::qwen4::metal::tiled64_q8_linear(
@@ -995,6 +1003,9 @@ impl Store {
             } else if let Some(output) = super::super::math::rows::dense_decode(bank, x)? {
                 Some(output)
             } else if (bank.scales.is_none()
+                && (!(first.ends_with(".indexer.q_proj.weight")
+                    && second.ends_with(".indexer.k_proj.weight"))
+                    || count <= 16)
                 && (count >= 5
                     || (!crate::accelerator::cuda_ops_available()
                         && crate::engine::persistence::compiled_forward_backend_available()
@@ -1025,7 +1036,7 @@ impl Store {
                     output.slice_axis(axis, n, output.shape()?[axis])?,
                 ));
             }
-        } else if crate::accelerator::cuda_ops_available() && (2..=16).contains(&count) && {
+        } else if (crate::accelerator::cuda_ops_available() && (2..=16).contains(&count) && {
             let x_dtype = x.dtype()?;
             let width = x.shape_at(x.ndim()?.saturating_sub(1))?;
             let eligible = |w: &Weight| -> Result<bool> {
@@ -1035,10 +1046,63 @@ impl Store {
                 (Some(a), Some(b)) => eligible(a)? && eligible(b)?,
                 _ => false,
             }
-        } {
+        }) || (!crate::accelerator::cuda_ops_available()
+            && first.ends_with(".indexer.q_proj.weight")
+            && second.ends_with(".indexer.k_proj.weight")
+            && (2..=16).contains(&count)
+            && x.dtype()? == DType::BFloat16)
+        {
             return self.linear_pair(x, first, second);
         }
         Ok((self.linear_rows(first, x)?, self.linear_rows(second, x)?))
+    }
+
+    /// 3-way fused Splash Tiled64 Q8_0 projection for QSA `attn_q` + `attn_k` +
+    /// `attn_v` (`[N_q + N_k + N_v, H]`), falling back cleanly to
+    /// `linear_rows(first)` + `linear_pair_rows(second, third)` when ineligible.
+    pub(in crate::models::qwen4_exp) fn linear_triple_rows(
+        &mut self,
+        x: &MxArray,
+        first: &str,
+        second: &str,
+        third: &str,
+    ) -> Result<(MxArray, MxArray, MxArray)> {
+        let count = x.shape_at(1)?;
+        if !crate::accelerator::cuda_ops_available()
+            && crate::engine::persistence::compiled_forward_backend_available()
+            && x.dtype()? == DType::BFloat16
+            && let Some(bank) = self.ensure_tiled64_triple_bank(first, second, third)?
+        {
+            let output = if count == 1 {
+                Some(bank.linear(x)?)
+            } else if count <= 2 {
+                Some(bank.tiled64_col_exact_rows(x)?)
+            } else if let Some(t64) = bank.tiled64_q8()? {
+                crate::kernels::qwen4::metal::tiled64_q8_linear(
+                    x,
+                    t64.plane0,
+                    t64.meta,
+                    None,
+                    crate::kernels::qwen4::metal::TILED64_EP_NONE,
+                )?
+            } else {
+                None
+            };
+            if let Some(output) = output {
+                let n0 = self.descriptor(first)?.rows()? as i64;
+                let n1 = self.descriptor(second)?.rows()? as i64;
+                let axis = output.ndim()? as usize - 1;
+                let total = output.shape()?[axis];
+                return Ok((
+                    output.slice_axis(axis, 0, n0)?,
+                    output.slice_axis(axis, n0, n0 + n1)?,
+                    output.slice_axis(axis, n0 + n1, total)?,
+                ));
+            }
+        }
+        let q = self.linear_rows(first, x)?;
+        let (k, v) = self.linear_pair_rows(x, second, third)?;
+        Ok((q, k, v))
     }
 
     /// Resident 2-D BF16 dense weight matrix for `name`, if available.
@@ -1087,6 +1151,31 @@ impl Store {
             return Ok(None);
         }
         Ok(Some((&bank.values, scales)))
+    }
+
+    /// Resident Tiled64 Q6_K `(values_u32, scales_i8, biases_f16)` bank for
+    /// `name`, if eligible for fused `mlx_qwen4_lm_head_q6k_argmax`.
+    pub(in crate::models::qwen4_exp) fn q6k_t64_bank(
+        &self,
+        name: &str,
+    ) -> Result<Option<(&MxArray, &MxArray, &MxArray)>> {
+        let Some(bank) = self.banks.get(name) else {
+            return Ok(None);
+        };
+        if bank.mode != "q6k@t64"
+            || bank.bits != 6
+            || bank.group != 16
+            || bank.values.dtype()? != DType::Uint32
+        {
+            return Ok(None);
+        }
+        let (Some(scales), Some(biases)) = (&bank.scales, &bank.biases) else {
+            return Ok(None);
+        };
+        if scales.dtype()? != DType::Int8 || biases.dtype()? != DType::Float16 {
+            return Ok(None);
+        }
+        Ok(Some((&bank.values, scales, biases)))
     }
 
     /// Fused Metal `gdn_ab_proj_f32` for paired small dense BF16->F32 projections
@@ -1349,5 +1438,879 @@ mod stage2b1_tiled64_tests {
             "blk.0.ffn_down_shexp.weight",
             &q8_desc(2560, 640),
         ));
+        assert!(!super::super::residency::is_tiled64_repack_candidate(
+            "blk.0.ssm_beta_alpha.weight",
+            &q8_desc(64, 2048),
+        ));
+        let q6k_desc = |n: usize, k: usize| {
+            super::super::Tensor::gguf_descriptor(vec![n, k], GgufTensorType::Q6K)
+        };
+        assert_eq!(
+            super::super::residency::is_q6k_t64_repack_candidate(
+                "output.weight",
+                &q6k_desc(248320, 2048),
+            ),
+            super::super::residency::tiled64_enabled()
+        );
+        assert!(!super::super::residency::is_q6k_t64_repack_candidate(
+            "blk.0.attn_q.weight",
+            &q6k_desc(2048, 2048),
+        ));
+    }
+
+    #[test]
+    fn q6k_t64_lm_head_argmax_and_slice_parity() {
+        if !cfg!(target_os = "macos")
+            || crate::accelerator::cuda_ops_available()
+            || !crate::engine::persistence::compiled_forward_backend_available()
+        {
+            return;
+        }
+        use crate::models::quant_dispatch::kquant_tile_rows;
+        use crate::utils::gguf_kquant::{KQuantFormat, KQuantScales, repack_kquant};
+
+        let make_q6k_t64_bank = |v: usize, k: usize, blocks: &[u8]| -> Weight {
+            let repacked = repack_kquant(KQuantFormat::Q6K, blocks, v, k).unwrap();
+            let w_rm =
+                MxArray::from_uint32(&repacked.weight, &[v as i64, (k / 32 * 6) as i64]).unwrap();
+            let s_rm = match repacked.scales {
+                KQuantScales::Signed(vals) => {
+                    MxArray::from_int8(&vals, &[v as i64, (k / 16) as i64]).unwrap()
+                }
+                _ => panic!("expected signed i8 scales for Q6K"),
+            };
+            let b_rm =
+                MxArray::from_float16(&repacked.biases, &[v as i64, (k / 256) as i64]).unwrap();
+            Weight {
+                values: kquant_tile_rows(&w_rm, 6).unwrap(),
+                dense_bf16: None,
+                scales: Some(kquant_tile_rows(&s_rm, 16).unwrap()),
+                biases: Some(kquant_tile_rows(&b_rm, 1).unwrap()),
+                group: 16,
+                bits: 6,
+                mode: "q6k@t64".into(),
+                q8_symmetric_128: false,
+                qlinear: None,
+            }
+            .with_cached_qlinear()
+        };
+
+        // Build deterministic Q6_K raw GGUF bytes (210 B per 256 values) with finite small f16 d.
+        let build_q6k_blocks = |v: usize, k: usize, seed: u64| -> Vec<u8> {
+            let n_sb = (v * k) / 256;
+            let mut out = vec![0u8; n_sb * 210];
+            let mut st = seed ^ 0x9E37_79B9_7F4A_7C15;
+            for sb in 0..n_sb {
+                let dst = &mut out[sb * 210..(sb + 1) * 210];
+                for byte in &mut dst[..208] {
+                    st ^= st << 13;
+                    st ^= st >> 7;
+                    st ^= st << 17;
+                    *byte = (st >> 24) as u8;
+                }
+                // Constrain int8 sub-scales (bytes 192..208) to [-8, 8] to keep dots well-conditioned.
+                for byte in &mut dst[192..208] {
+                    let s = ((*byte as i32) % 17) - 8;
+                    *byte = (s as i8) as u8;
+                }
+                // Finite small positive float16 d in [1/128, 1/32] (~0x2400..0x2C00).
+                let d_bits: u16 = 0x2400u16 + ((sb as u16 * 13) & 0x03FFu16);
+                dst[208] = (d_bits & 0xFF) as u8;
+                dst[209] = (d_bits >> 8) as u8;
+            }
+            out
+        };
+
+        // 1. Parity across M = 1, 3 (SIMD) and M = 8, 16 (NAX on Apple10+ / SIMD fallback)
+        //    for both K = 256 (1 SB) and K = 512 (2 SBs), V = 256 (4 tiles), round_bf16 = true/false.
+        for (v, k) in [(256usize, 256usize), (256usize, 512usize)] {
+            let blocks = build_q6k_blocks(v, k, (v as u64) * 31 + k as u64);
+            let bank = make_q6k_t64_bank(v, k, &blocks);
+            assert!(
+                bank.qlinear().is_some(),
+                "Metal must cache qlinear for q6k@t64 bank"
+            );
+
+            // Verify aligned & unaligned slice_rows + dense() parity against row-major Q6K.
+            let repacked = repack_kquant(KQuantFormat::Q6K, &blocks, v, k).unwrap();
+            let s_rm = match repacked.scales {
+                KQuantScales::Signed(vals) => {
+                    MxArray::from_int8(&vals, &[v as i64, (k / 16) as i64]).unwrap()
+                }
+                _ => unreachable!(),
+            };
+            let rm_bank = Weight {
+                values: MxArray::from_uint32(&repacked.weight, &[v as i64, (k / 32 * 6) as i64])
+                    .unwrap(),
+                dense_bf16: None,
+                scales: Some(s_rm),
+                biases: Some(
+                    MxArray::from_float16(&repacked.biases, &[v as i64, (k / 256) as i64]).unwrap(),
+                ),
+                group: 16,
+                bits: 6,
+                mode: "q6k".into(),
+                q8_symmetric_128: false,
+                qlinear: None,
+            };
+            let rm_dense = rm_bank.dense().unwrap();
+            let row13 = bank.slice_rows(13, 1).unwrap().dense().unwrap();
+            let want13 = rm_dense.slice_axis(0, 13, 14).unwrap();
+            assert_eq!(
+                &*row13.to_float32().unwrap(),
+                &*want13.to_float32().unwrap(),
+                "q6k@t64 unaligned slice_rows must match row-major dense bit-for-bit"
+            );
+            let aligned_tile = bank.slice_rows(64, 64).unwrap();
+            assert_eq!(aligned_tile.mode, "q6k@t64");
+            let tile_row = aligned_tile.slice_rows(5, 1).unwrap().dense().unwrap();
+            let want69 = rm_dense.slice_axis(0, 69, 70).unwrap();
+            assert_eq!(
+                &*tile_row.to_float32().unwrap(),
+                &*want69.to_float32().unwrap(),
+                "q6k@t64 aligned tile slice must preserve rows"
+            );
+
+            let (w_u32, scales_i8, biases_f16) = (
+                &bank.values,
+                bank.scales.as_ref().unwrap(),
+                bank.biases.as_ref().unwrap(),
+            );
+
+            for &m in &[1usize, 3, 8, 16] {
+                let x_vals: Vec<f32> = (0..(m * k))
+                    .map(|idx| (((idx * 29 + m * 7) % 101) as f32 - 50.0) * 0.03)
+                    .collect();
+                let x = MxArray::from_float32(&x_vals, &[1, m as i64, k as i64])
+                    .unwrap()
+                    .astype(DType::BFloat16)
+                    .unwrap();
+                let x_f32 = x.astype(DType::Float32).unwrap();
+                let ref_logits_f32 = rm_bank
+                    .linear(&x_f32)
+                    .unwrap()
+                    .reshape(&[m as i64, v as i64])
+                    .unwrap();
+                let ref_logits_bf16 = bank
+                    .linear(&x)
+                    .unwrap()
+                    .reshape(&[m as i64, v as i64])
+                    .unwrap();
+
+                let ref_f32_vals = ref_logits_f32.to_float32().unwrap();
+                let ref_bf16_vals = ref_logits_bf16
+                    .astype(DType::Float32)
+                    .unwrap()
+                    .to_float32()
+                    .unwrap();
+
+                for round_bf16 in [false, true] {
+                    let got = super::super::super::decoder::lm_head_q6k_argmax(
+                        &x, w_u32, scales_i8, biases_f16, round_bf16,
+                    )
+                    .unwrap()
+                    .expect("Metal q6k@t64 lm_head argmax must be available");
+                    let (want, ref_vals) = if round_bf16 {
+                        (
+                            ref_logits_bf16.argmax(-1, Some(false)).unwrap(),
+                            &ref_bf16_vals,
+                        )
+                    } else {
+                        (
+                            ref_logits_f32.argmax(-1, Some(false)).unwrap(),
+                            &ref_f32_vals,
+                        )
+                    };
+                    let got_ids = got.to_int32().unwrap();
+                    let want_ids = want.to_int32().unwrap();
+                    for r in 0..m {
+                        let g = got_ids[r] as usize;
+                        let w = want_ids[r] as usize;
+                        if g != w {
+                            let gap = (ref_vals[r * v + w] - ref_vals[r * v + g]).abs();
+                            assert!(
+                                gap <= 2e-3,
+                                "q6k@t64 argmax mismatch: V={v} K={k} M={m} r={r} round_bf16={round_bf16} got={g} want={w} gap={gap}"
+                            );
+                        }
+                    }
+                }
+            }
+
+            // Well-separated per-row targets: must match exact argmax IDs on BOTH SIMD and NAX!
+            let rm_dense_f32 = rm_dense
+                .astype(DType::Float32)
+                .unwrap()
+                .to_float32()
+                .unwrap();
+            for &m in &[1usize, 3, 8, 16] {
+                let mut x_vals = vec![0.0f32; m * k];
+                let mut expected_ids = Vec::with_capacity(m);
+                for r in 0..m {
+                    let target = (r * 19 + 7) % v;
+                    expected_ids.push(target as i32);
+                    for j in 0..k {
+                        x_vals[r * k + j] = rm_dense_f32[target * k + j];
+                    }
+                }
+                let x = MxArray::from_float32(&x_vals, &[1, m as i64, k as i64])
+                    .unwrap()
+                    .astype(DType::BFloat16)
+                    .unwrap();
+                for round_bf16 in [false, true] {
+                    let got = super::super::super::decoder::lm_head_q6k_argmax(
+                        &x, w_u32, scales_i8, biases_f16, round_bf16,
+                    )
+                    .unwrap()
+                    .unwrap()
+                    .to_int32()
+                    .unwrap();
+                    assert_eq!(
+                        &*got, &expected_ids,
+                        "exact-target q6k@t64 argmax mismatch: V={v} K={k} M={m} round_bf16={round_bf16}"
+                    );
+                }
+            }
+        }
+
+        // 2. Lowest-index tie-breaking across same half-tile (row 3 vs 29),
+        //    across SG 0 vs SG 1 (row 3 vs 42), and across tiles (row 3 vs 70).
+        {
+            let (v, k) = (128usize, 256usize);
+            let mut blocks = vec![0u8; v * 210];
+            // Make a single positive unit block (all codes = 63, all scales = +1, d = 1.0f16 = 0x3C00).
+            let mut pos_block = [0u8; 210];
+            pos_block[..128].fill(0xFF);
+            pos_block[128..192].fill(0xFF);
+            pos_block[192..208].fill(1u8);
+            pos_block[208] = 0x00;
+            pos_block[209] = 0x3C;
+            for &row in &[3usize, 29, 42, 70] {
+                blocks[row * 210..(row + 1) * 210].copy_from_slice(&pos_block);
+            }
+            let bank = make_q6k_t64_bank(v, k, &blocks);
+            for &m in &[1usize, 8] {
+                let x = MxArray::ones(&[1, m as i64, k as i64], Some(DType::BFloat16)).unwrap();
+                for round_bf16 in [false, true] {
+                    let ids = super::super::super::decoder::lm_head_q6k_argmax(
+                        &x,
+                        &bank.values,
+                        bank.scales.as_ref().unwrap(),
+                        bank.biases.as_ref().unwrap(),
+                        round_bf16,
+                    )
+                    .unwrap()
+                    .unwrap()
+                    .to_int32()
+                    .unwrap();
+                    assert_eq!(
+                        &*ids,
+                        &vec![3i32; m],
+                        "tie-break must pick lowest index 3 (M={m}, round_bf16={round_bf16})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn occupancy_c4_hc_down_and_col16_tiled64_parity() {
+        if !cfg!(target_os = "macos")
+            || crate::accelerator::cuda_ops_available()
+            || !crate::engine::persistence::compiled_forward_backend_available()
+            || !super::super::residency::tiled64_enabled()
+        {
+            return;
+        }
+        let max_abs_diff = |a: &MxArray, b: &MxArray| -> f32 {
+            let av = a.astype(DType::Float32).unwrap().to_float32().unwrap();
+            let bv = b.astype(DType::Float32).unwrap().to_float32().unwrap();
+            assert_eq!(av.len(), bv.len());
+            av.iter()
+                .zip(bv.iter())
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0f32, f32::max)
+        };
+        let make_rm_q8 = |n: i64, k: i64, seed: u32| -> Weight {
+            let w_vals: Vec<u32> = (0..(n * (k / 4)) as usize)
+                .map(|idx| {
+                    let mut x = (idx as u32).wrapping_mul(0x9E37_79B1).wrapping_add(seed);
+                    x ^= x >> 16;
+                    x.wrapping_mul(0x045D_9F3B)
+                })
+                .collect();
+            let s_vals: Vec<f32> = (0..(n * (k / 32)) as usize)
+                .map(|idx| 0.005 + (((idx as u32).wrapping_add(seed) % 13) as f32) * 0.002)
+                .collect();
+            let w = MxArray::from_uint32(&w_vals, &[n, k / 4]).unwrap();
+            let s = MxArray::from_float32(&s_vals, &[n, k / 32])
+                .unwrap()
+                .astype(DType::Float16)
+                .unwrap();
+            let b = s.mul_scalar(-128.0).unwrap();
+            Weight {
+                values: w,
+                dense_bf16: None,
+                scales: Some(s),
+                biases: Some(b),
+                group: 32,
+                bits: 8,
+                mode: "affine".into(),
+                q8_symmetric_128: true,
+                qlinear: None,
+            }
+        };
+
+        // 1. `qwen4_hc_down_inject_tiled64_c4` (`N_down = 256` -> 256/8 + 4 = 36 < 40 -> 68 TGs,
+        //    and `N_inj = 0` -> 64 TGs) across M = 1, 2, 3, 4, 5!
+        let (n_down, k_hc, n_inj) = (256i64, 512i64, 4i64);
+        let rm_down = make_rm_q8(n_down, k_hc, 77);
+        let t64_down = rm_down.clone().try_into_tiled64().unwrap();
+        let t64 = t64_down.tiled64_q8().unwrap().unwrap();
+        let down_f32_t = rm_down
+            .dense()
+            .unwrap()
+            .astype(DType::Float32)
+            .unwrap()
+            .transpose(None)
+            .unwrap();
+        let inj_vals: Vec<f32> = (0..(n_inj * k_hc) as usize)
+            .map(|i| (((i * 13 + 7) % 53) as f32 - 26.0) * 0.02)
+            .collect();
+        let w_inj = MxArray::from_float32(&inj_vals, &[n_inj, k_hc])
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+        let inj_f32_t = w_inj
+            .astype(DType::Float32)
+            .unwrap()
+            .transpose(None)
+            .unwrap();
+
+        for &m in &[1i64, 2, 3, 4, 5] {
+            let x_vals: Vec<f32> = (0..(m * k_hc) as usize)
+                .map(|i| (((i * 19 + 3) % 71) as f32 - 35.0) * 0.025)
+                .collect();
+            let x = MxArray::from_float32(&x_vals, &[1, m, k_hc])
+                .unwrap()
+                .astype(DType::BFloat16)
+                .unwrap();
+            let x_f32 = x.astype(DType::Float32).unwrap();
+
+            // Reference: exact BF16-rounded `silu(bfloat(x @ W^T) * 0.25)` and `2 * sigmoid(bfloat(x @ W_inj^T) * 0.25)`,
+            // plus direct comparison against `tiled64_q8_linear(..., TILED64_EP_SILU_DIV4)`.
+            let ref_down_lin = x_f32
+                .matmul(&down_f32_t)
+                .unwrap()
+                .astype(DType::BFloat16)
+                .unwrap()
+                .mul_scalar(0.25)
+                .unwrap();
+            let ref_down = crate::nn::Activations::silu(&ref_down_lin).unwrap();
+            let ref_t64_down = crate::kernels::qwen4::metal::tiled64_q8_linear(
+                &x,
+                t64.plane0,
+                t64.meta,
+                None,
+                crate::kernels::qwen4::metal::TILED64_EP_SILU_DIV4,
+            )
+            .unwrap()
+            .unwrap();
+            let ref_inj_lin = x_f32
+                .matmul(&inj_f32_t)
+                .unwrap()
+                .astype(DType::BFloat16)
+                .unwrap()
+                .mul_scalar(0.25)
+                .unwrap();
+            let ref_inj = crate::nn::Activations::sigmoid(&ref_inj_lin)
+                .unwrap()
+                .mul_scalar(2.0)
+                .unwrap();
+
+            // With inject (`N_inj = 4`, 68 TGs)
+            let (got_down, got_inj) = crate::kernels::qwen4::metal::hc_down_inject_fused(
+                &x,
+                t64.plane0,
+                t64.meta,
+                None,
+                true,
+                Some(&w_inj),
+                0.25,
+            )
+            .unwrap()
+            .expect("tiled64 c4 hc_down_inject_fused must dispatch");
+            assert!(
+                max_abs_diff(&got_down, &ref_down) <= 0.0625,
+                "c4 hc_down mismatch vs ref at M={m}: {}",
+                max_abs_diff(&got_down, &ref_down)
+            );
+            assert!(
+                max_abs_diff(&got_down, &ref_t64_down) <= 0.0625,
+                "c4 hc_down mismatch vs tiled64_q8_linear at M={m}: {}",
+                max_abs_diff(&got_down, &ref_t64_down)
+            );
+            assert!(
+                max_abs_diff(&got_inj.unwrap(), &ref_inj) <= 0.03,
+                "c4 hc_inject mismatch at M={m}"
+            );
+
+            // Without inject (`N_inj = 0`, 64 TGs)
+            let (got_down_only, got_none) = crate::kernels::qwen4::metal::hc_down_inject_fused(
+                &x, t64.plane0, t64.meta, None, true, None, 0.25,
+            )
+            .unwrap()
+            .expect("tiled64 c4 hc_down-only must dispatch");
+            assert!(got_none.is_none());
+            assert_eq!(
+                max_abs_diff(&got_down, &got_down_only),
+                0.0,
+                "c4 hc_down must be identical with/without inject"
+            );
+        }
+
+        // 2. `col_m1_16_*` (`N = 2048, K = 256`, splits == 1 -> 128 TGs) vs `col_m2_*` (32 cols/TG)
+        //    must be 0-ULP bit-exact identical on row 0 across all epilogues!
+        let (n16, k16) = (2048i64, 256i64);
+        let t64_w = make_rm_q8(n16, k16, 123).try_into_tiled64().unwrap();
+        let t64_p = t64_w.tiled64_q8().unwrap().unwrap();
+        let x2_vals: Vec<f32> = (0..(2 * k16) as usize)
+            .map(|i| (((i * 23 + 11) % 89) as f32 - 44.0) * 0.02)
+            .collect();
+        let x2 = MxArray::from_float32(&x2_vals, &[1, 2, k16])
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+        let x1 = x2.slice_axis(1, 0, 1).unwrap();
+        let aux2_vals: Vec<f32> = (0..(2 * n16) as usize)
+            .map(|i| (((i * 17 + 5) % 61) as f32 - 30.0) * 0.03)
+            .collect();
+        let aux2 = MxArray::from_float32(&aux2_vals, &[1, 2, n16])
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+        let aux1 = aux2.slice_axis(1, 0, 1).unwrap();
+
+        for (ep, use_aux) in [
+            (crate::kernels::qwen4::metal::TILED64_EP_NONE, false),
+            (crate::kernels::qwen4::metal::TILED64_EP_SILU_DIV4, false),
+            (crate::kernels::qwen4::metal::TILED64_EP_SWIGLU, true),
+            (crate::kernels::qwen4::metal::TILED64_EP_HCMIX, true),
+        ] {
+            let y1 = crate::kernels::qwen4::metal::tiled64_q8_linear(
+                &x1,
+                t64_p.plane0,
+                t64_p.meta,
+                use_aux.then_some(&aux1),
+                ep,
+            )
+            .unwrap()
+            .unwrap();
+            let y2 = crate::kernels::qwen4::metal::tiled64_q8_linear(
+                &x2,
+                t64_p.plane0,
+                t64_p.meta,
+                use_aux.then_some(&aux2),
+                ep,
+            )
+            .unwrap()
+            .unwrap();
+            let y2_row0 = y2.slice_axis(1, 0, 1).unwrap();
+            assert_eq!(
+                max_abs_diff(&y1, &y2_row0),
+                0.0,
+                "col_m1_16 ep={ep} must be 0-ULP bit-exact with col_m2"
+            );
+        }
+    }
+
+    #[test]
+    fn ssm_beta_alpha_bf16_paired_qkv_indexer_and_draft_rope_parity() {
+        if !cfg!(target_os = "macos")
+            || crate::accelerator::cuda_ops_available()
+            || !crate::engine::persistence::compiled_forward_backend_available()
+        {
+            return;
+        }
+        use crate::utils::gguf::GgufTensorType;
+        use std::path::Path;
+
+        let max_abs_diff = |a: &MxArray, b: &MxArray| -> f32 {
+            let av = a.astype(DType::Float32).unwrap().to_float32().unwrap();
+            let bv = b.astype(DType::Float32).unwrap().to_float32().unwrap();
+            assert_eq!(av.len(), bv.len());
+            av.iter()
+                .zip(bv.iter())
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0f32, f32::max)
+        };
+
+        // 1. `ssm_beta_alpha` BF16 `small_dense_bf16(..., out_f32=true)`: beta first, alpha second.
+        let (hv, k_ba) = (32i64, 256i64);
+        let w_ba = MxArray::from_float32(
+            &(0..(2 * hv * k_ba) as usize)
+                .map(|i| (((i * 11 + 3) % 73) as f32 - 36.0) * 0.02)
+                .collect::<Vec<_>>(),
+            &[2 * hv, k_ba],
+        )
+        .unwrap()
+        .astype(DType::BFloat16)
+        .unwrap();
+        let w_b_ref = w_ba
+            .slice_axis(0, 0, hv)
+            .unwrap()
+            .astype(DType::Float32)
+            .unwrap()
+            .transpose(None)
+            .unwrap();
+        let w_a_ref = w_ba
+            .slice_axis(0, hv, 2 * hv)
+            .unwrap()
+            .astype(DType::Float32)
+            .unwrap()
+            .transpose(None)
+            .unwrap();
+        for &rows in &[1i64, 4, 16] {
+            let x = MxArray::from_float32(
+                &(0..(rows * k_ba) as usize)
+                    .map(|i| (((i * 19 + 7) % 67) as f32 - 33.0) * 0.03)
+                    .collect::<Vec<_>>(),
+                &[1, rows, k_ba],
+            )
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+            let ba = crate::kernels::qwen4::metal::small_dense_bf16(&x, &w_ba, true)
+                .unwrap()
+                .expect("small_dense_bf16 out_f32=true must dispatch");
+            assert_eq!(ba.dtype().unwrap(), DType::Float32);
+            let got_b = ba.slice_axis(2, 0, hv).unwrap();
+            let got_a = ba.slice_axis(2, hv, 2 * hv).unwrap();
+            let x_f32 = x.astype(DType::Float32).unwrap();
+            let want_b = x_f32.matmul(&w_b_ref).unwrap();
+            let want_a = x_f32.matmul(&w_a_ref).unwrap();
+            assert!(
+                max_abs_diff(&got_b, &want_b) <= 1e-3,
+                "beta slice mismatch rows={rows}"
+            );
+            assert!(
+                max_abs_diff(&got_a, &want_a) <= 1e-3,
+                "alpha slice mismatch rows={rows}"
+            );
+        }
+
+        // 2. Paired 3-way Tiled64 `attn_qkv` + paired BF16 `indexer.{q,k}_proj` + generalized `wide_shared`.
+        let mut store = Store::open_metadata(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/qwen4-exp"),
+            None,
+        )
+        .unwrap();
+        let make_t64 = |n: i64, k: i64, seed: u32| -> Arc<Weight> {
+            let w_vals: Vec<u32> = (0..(n * (k / 4)) as usize)
+                .map(|idx| (idx as u32).wrapping_mul(0x9E37_79B1).wrapping_add(seed))
+                .collect();
+            let s_vals: Vec<f32> = (0..(n * (k / 32)) as usize)
+                .map(|idx| 0.004 + (((idx as u32).wrapping_add(seed) % 11) as f32) * 0.002)
+                .collect();
+            let s = MxArray::from_float32(&s_vals, &[n, k / 32])
+                .unwrap()
+                .astype(DType::Float16)
+                .unwrap();
+            let b = s.mul_scalar(-128.0).unwrap();
+            Arc::new(
+                Weight {
+                    values: MxArray::from_uint32(&w_vals, &[n, k / 4]).unwrap(),
+                    dense_bf16: None,
+                    scales: Some(s),
+                    biases: Some(b),
+                    group: 32,
+                    bits: 8,
+                    mode: "affine".into(),
+                    q8_symmetric_128: true,
+                    qlinear: None,
+                }
+                .try_into_tiled64()
+                .unwrap(),
+            )
+        };
+        let k_dim = 256i64;
+        let q_bank = make_t64(256, k_dim, 11);
+        let k_bank = make_t64(64, k_dim, 29);
+        let v_bank = make_t64(64, k_dim, 47);
+        for (name, n, bank) in [
+            ("blk.0.attn_q.weight", 256usize, &q_bank),
+            ("blk.0.attn_k.weight", 64usize, &k_bank),
+            ("blk.0.attn_v.weight", 64usize, &v_bank),
+        ] {
+            store.tensors.insert(
+                name.into(),
+                super::super::Tensor::gguf_descriptor(
+                    vec![n, k_dim as usize],
+                    GgufTensorType::Q8_0,
+                ),
+            );
+            store.banks.insert(name.into(), bank.clone());
+        }
+        for &rows in &[1i64, 2, 3, 8] {
+            let x = MxArray::from_float32(
+                &(0..(rows * k_dim) as usize)
+                    .map(|i| (((i * 17 + 5) % 97) as f32 - 48.0) * 0.02)
+                    .collect::<Vec<_>>(),
+                &[1, rows, k_dim],
+            )
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+            let (gq, gk, gv) = store
+                .linear_triple_rows(
+                    &x,
+                    "blk.0.attn_q.weight",
+                    "blk.0.attn_k.weight",
+                    "blk.0.attn_v.weight",
+                )
+                .unwrap();
+            let (wq, wk, wv) = if rows <= 2 {
+                (
+                    q_bank.tiled64_col_exact_rows(&x).unwrap(),
+                    k_bank.tiled64_col_exact_rows(&x).unwrap(),
+                    v_bank.tiled64_col_exact_rows(&x).unwrap(),
+                )
+            } else {
+                (
+                    q_bank.linear(&x).unwrap(),
+                    k_bank.linear(&x).unwrap(),
+                    v_bank.linear(&x).unwrap(),
+                )
+            };
+            let tol = if rows <= 2 { 0.0 } else { 0.05 };
+            assert!(
+                max_abs_diff(&gq, &wq) <= tol,
+                "triple Q mismatch rows={rows}"
+            );
+            assert!(
+                max_abs_diff(&gk, &wk) <= tol,
+                "triple K mismatch rows={rows}"
+            );
+            assert!(
+                max_abs_diff(&gv, &wv) <= tol,
+                "triple V mismatch rows={rows}"
+            );
+        }
+        assert!(
+            store.paired_banks.contains_key(&(
+                "blk.0.attn_q.weight".to_owned(),
+                "blk.0.attn_k.weight+blk.0.attn_v.weight".to_owned(),
+            )),
+            "3-way Tiled64 QKV bank must be cached in paired_banks"
+        );
+
+        // Paired dense BF16 `indexer.q_proj` + `indexer.k_proj`
+        let make_bf16 = |n: i64, k: i64, seed: usize| -> Arc<Weight> {
+            let vals = MxArray::from_float32(
+                &(0..(n * k) as usize)
+                    .map(|i| (((i * 13 + seed) % 79) as f32 - 39.0) * 0.02)
+                    .collect::<Vec<_>>(),
+                &[n, k],
+            )
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+            Arc::new(Weight {
+                values: vals,
+                dense_bf16: None,
+                scales: None,
+                biases: None,
+                group: 0,
+                bits: 0,
+                mode: String::new(),
+                q8_symmetric_128: false,
+                qlinear: None,
+            })
+        };
+        let iq_bank = make_bf16(512, k_dim, 5);
+        let ik_bank = make_bf16(128, k_dim, 37);
+        for (name, n, bank) in [
+            ("blk.0.indexer.q_proj.weight", 512usize, &iq_bank),
+            ("blk.0.indexer.k_proj.weight", 128usize, &ik_bank),
+        ] {
+            store.tensors.insert(
+                name.into(),
+                super::super::Tensor::gguf_descriptor(
+                    vec![n, k_dim as usize],
+                    GgufTensorType::BF16,
+                ),
+            );
+            store.banks.insert(name.into(), bank.clone());
+        }
+        for &rows in &[1i64, 4, 16] {
+            let x = MxArray::from_float32(
+                &(0..(rows * k_dim) as usize)
+                    .map(|i| (((i * 23 + 1) % 83) as f32 - 41.0) * 0.025)
+                    .collect::<Vec<_>>(),
+                &[1, rows, k_dim],
+            )
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+            let (giq, gik) = store
+                .linear_pair_rows(
+                    &x,
+                    "blk.0.indexer.q_proj.weight",
+                    "blk.0.indexer.k_proj.weight",
+                )
+                .unwrap();
+            let wiq = iq_bank.linear(&x).unwrap();
+            let wik = ik_bank.linear(&x).unwrap();
+            assert!(
+                max_abs_diff(&giq, &wiq) <= 0.02,
+                "indexer Q mismatch rows={rows}"
+            );
+            assert!(
+                max_abs_diff(&gik, &wik) <= 0.02,
+                "indexer K mismatch rows={rows}"
+            );
+        }
+        assert!(
+            store.paired_banks.contains_key(&(
+                "blk.0.indexer.q_proj.weight".to_owned(),
+                "blk.0.indexer.k_proj.weight".to_owned(),
+            )),
+            "paired indexer Q+K BF16 bank must be cached"
+        );
+
+        // Generalized `wide_shared` (`H = 2048, I = 512`, `rows = 512`)
+        {
+            let (n_sh, k_sh) = (512i64, 2048i64);
+            let make_affine_q8 = |seed: u32| -> Arc<Weight> {
+                let s = MxArray::from_float32(
+                    &(0..(n_sh * k_sh / 32) as usize)
+                        .map(|i| (((i as u32 + seed) % 19) as f32 + 1.0) / 4096.0)
+                        .collect::<Vec<_>>(),
+                    &[n_sh, k_sh / 32],
+                )
+                .unwrap()
+                .astype(DType::Float16)
+                .unwrap();
+                Arc::new(Weight {
+                    values: MxArray::from_uint32(
+                        &(0..(n_sh * k_sh / 4) as usize)
+                            .map(|i| (i as u32).wrapping_mul(2654435761).wrapping_add(seed))
+                            .collect::<Vec<_>>(),
+                        &[n_sh, k_sh / 4],
+                    )
+                    .unwrap(),
+                    dense_bf16: None,
+                    biases: Some(s.mul_scalar(-128.0).unwrap()),
+                    scales: Some(s),
+                    group: 32,
+                    bits: 8,
+                    mode: "affine".into(),
+                    q8_symmetric_128: true,
+                    qlinear: None,
+                })
+            };
+            let g_sh = make_affine_q8(17);
+            let u_sh = make_affine_q8(91);
+            for (name, bank) in [
+                ("blk.0.ffn_gate_shexp.weight", &g_sh),
+                ("blk.0.ffn_up_shexp.weight", &u_sh),
+            ] {
+                store.tensors.insert(
+                    name.into(),
+                    super::super::Tensor::gguf_descriptor(
+                        vec![n_sh as usize, k_sh as usize],
+                        GgufTensorType::Q8_0,
+                    ),
+                );
+                store.banks.insert(name.into(), bank.clone());
+            }
+            let x512 = MxArray::from_float32(
+                &(0..(512 * k_sh) as usize)
+                    .map(|i| (((i * 17) % 251) as f32 - 125.0) / 128.0)
+                    .collect::<Vec<_>>(),
+                &[1, 512, k_sh],
+            )
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+            let (got_g, got_u) = store
+                .linear_pair(
+                    &x512,
+                    "blk.0.ffn_gate_shexp.weight",
+                    "blk.0.ffn_up_shexp.weight",
+                )
+                .unwrap();
+            let want_g = g_sh.linear(&x512).unwrap();
+            let want_u = u_sh.linear(&x512).unwrap();
+            assert_eq!(
+                max_abs_diff(&got_g, &want_g),
+                0.0,
+                "wide_shared 2048/512 gate mismatch"
+            );
+            assert_eq!(
+                max_abs_diff(&got_u, &want_u),
+                0.0,
+                "wide_shared 2048/512 up mismatch"
+            );
+            if super::super::super::tf32_enabled()
+                && unsafe { mlx_sys::mlx_metal_is_nax_available() }
+            {
+                assert!(
+                    store.paired_banks.contains_key(&(
+                        "blk.0.ffn_gate_shexp.weight".to_owned(),
+                        "blk.0.ffn_up_shexp.weight".to_owned(),
+                    )),
+                    "generalized wide_shared must pair H=2048, I=512 on NAX"
+                );
+            }
+        }
+
+        // 3. Vectorized `extend_draft_history` RoPE parity against per-block `math::rope` loop.
+        let (num_blocks, id, dims, theta) = (12usize, 128i64, 64usize, 1_000_000.0f64);
+        let (position, tail, ratio) = (50usize, 2usize, 4usize);
+        let means = MxArray::from_float32(
+            &(0..(num_blocks as i64 * id) as usize)
+                .map(|i| (((i * 31 + 7) % 113) as f32 - 56.0) * 0.02)
+                .collect::<Vec<_>>(),
+            &[num_blocks as i64, id],
+        )
+        .unwrap()
+        .astype(DType::BFloat16)
+        .unwrap();
+        let ref_keys: Vec<MxArray> = (0..num_blocks)
+            .map(|block| {
+                super::super::super::math::rope(
+                    &means.slice_axis(0, block as i64, block as i64 + 1).unwrap(),
+                    position - tail + block * ratio,
+                    dims,
+                    theta,
+                    None,
+                )
+                .unwrap()
+            })
+            .collect();
+        let ref_cat = MxArray::concatenate_many(ref_keys.iter().collect(), Some(0)).unwrap();
+        let mut rotary = super::super::super::math::RotaryWindowCache::default();
+        let positions: Vec<[i64; 3]> = (0..num_blocks)
+            .map(|block| [(position - tail + block * ratio) as i64; 3])
+            .collect();
+        let vec_keys = rotary
+            .apply(
+                &means.reshape(&[1, 1, num_blocks as i64, id]).unwrap(),
+                positions,
+                dims,
+                theta,
+                [0; 3],
+                true,
+                None,
+            )
+            .unwrap()
+            .reshape(&[num_blocks as i64, id])
+            .unwrap();
+        assert_eq!(
+            max_abs_diff(&vec_keys, &ref_cat),
+            0.0,
+            "vectorized draft history RoPE must be 0-ULP bit-exact with per-block loop"
+        );
     }
 }

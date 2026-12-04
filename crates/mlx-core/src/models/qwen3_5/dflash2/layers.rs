@@ -4,7 +4,7 @@ use napi::bindgen_prelude::*;
 use super::cache::{DraftKvWindow, store_window_tail};
 use crate::array::MxArray;
 use crate::array::attention::scaled_dot_product_attention;
-use crate::engine::dspark_turn::non_causal_sliding_mask;
+use crate::engine::dspark_turn::sliding_window_mask;
 use crate::models::quantized_linear::LinearProj;
 use crate::models::qwen3_5::decoder_layer::DecoderLayer;
 use crate::nn::{Activations, RMSNorm, RoPE};
@@ -15,13 +15,14 @@ use crate::nn::{Activations, RMSNorm, RoPE};
 /// reuses the same array.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum MaskKey {
-    /// `(query_base - key_base) + i - j < window` over keys in logical
-    /// order.
+    /// `(query_base - key_base) + i - j < window` (and `>= 0` when `causal`)
+    /// over keys in logical order.
     Sliding {
         gap: i64,
         query_len: i64,
         key_len: i64,
         window: i64,
+        causal: bool,
     },
     /// The ring's slots in physical order, then the block.
     Ring {
@@ -31,6 +32,7 @@ pub(super) enum MaskKey {
         rows: i64,
         slots: i64,
         window: i64,
+        causal: bool,
     },
 }
 
@@ -43,12 +45,14 @@ pub(super) fn memo_sliding_mask(
     key_base: i32,
     key_len: i64,
     window: i64,
+    causal: bool,
 ) -> Result<Option<MxArray>> {
     let key = MaskKey::Sliding {
         gap: i64::from(query_base) - i64::from(key_base),
         query_len,
         key_len,
         window,
+        causal,
     };
     if let Some((cached, mask)) = memo.as_ref()
         && *cached == key
@@ -59,7 +63,7 @@ pub(super) fn memo_sliding_mask(
     // base the memo key is later matched at.
     let gap = i32::try_from(i64::from(query_base) - i64::from(key_base))
         .map_err(|_| Error::from_reason("DFlash2 sliding mask: query/key base gap overflows"))?;
-    let mask = non_causal_sliding_mask(gap, query_len, 0, key_len, window)?;
+    let mask = sliding_window_mask(gap, query_len, 0, key_len, window, causal)?;
     *memo = Some((key, mask.clone()));
     Ok(mask)
 }
@@ -67,7 +71,9 @@ pub(super) fn memo_sliding_mask(
 /// Splash `draft_attention_split_phase` over a wrapped ring: query row r
 /// (position `query_base + r`) sees the ring's live rows `[start, end)` no
 /// more than `window - 1` behind it, read in slot order, and every block
-/// row. Row p sits at slot p % slots.
+/// row (restricted to `key_pos <= query_pos` when `causal`). Row p sits at
+/// slot p % slots.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn memo_ring_mask(
     memo: &mut SlidingMaskMemo,
     query_base: i64,
@@ -76,6 +82,7 @@ pub(super) fn memo_ring_mask(
     end: i64,
     slots: i64,
     window: i64,
+    causal: bool,
 ) -> Result<Option<MxArray>> {
     let key = MaskKey::Ring {
         slot: end % slots,
@@ -84,6 +91,7 @@ pub(super) fn memo_ring_mask(
         rows,
         slots,
         window,
+        causal,
     };
     if let Some((cached, mask)) = memo.as_ref()
         && *cached == key
@@ -106,8 +114,10 @@ pub(super) fn memo_ring_mask(
     //   row < end                 <=> d >= 0 (always true)
     //   row >= start              <=> d < end - start = live
     //   (query_base + r) - row < window <=> d + r < window - gap - 1
+    //   (causal) (query_base + r) - row >= 0 <=> d + r >= -gap - 1 (nontrivial only if gap < 0)
     // and for each tail block column j in 0..rows:
-    //   (query_base + r) - (end + j) < window <=> r - j < window - gap.
+    //   (query_base + r) - (end + j) < window <=> r - j < window - gap
+    //   (causal) (query_base + r) - (end + j) >= 0 <=> j <= r + gap <=> r - j >= -gap.
     let head = (end - 1).rem_euclid(slots) as i32;
     let live_limit = (end - start).clamp(0, slots) as i32;
     let gap = query_base - end;
@@ -134,10 +144,14 @@ pub(super) fn memo_ring_mask(
     )?
     .reshape(&[rows, 1])?;
     let ring_live = d_row.less(&MxArray::scalar_int(live_limit)?)?;
-    let ring_win = d_row
-        .add(&r_col)?
-        .less(&MxArray::scalar_int(ring_win_limit)?)?;
-    let ring_mask = ring_live.logical_and(&ring_win)?;
+    let d_plus_r = d_row.add(&r_col)?;
+    let ring_win = d_plus_r.less(&MxArray::scalar_int(ring_win_limit)?)?;
+    let mut ring_mask = ring_live.logical_and(&ring_win)?;
+    if causal && gap < 0 {
+        let ring_causal_min = (-gap - 1).clamp(0, slots + rows) as i32;
+        let ring_causal = d_plus_r.greater_equal(&MxArray::scalar_int(ring_causal_min)?)?;
+        ring_mask = ring_mask.logical_and(&ring_causal)?;
+    }
     let j_row = MxArray::arange(
         0.0,
         rows as f64,
@@ -145,9 +159,13 @@ pub(super) fn memo_ring_mask(
         Some(crate::array::DType::Int32),
     )?
     .reshape(&[1, rows])?;
-    let tail_mask = r_col
-        .sub(&j_row)?
-        .less(&MxArray::scalar_int(tail_win_limit)?)?;
+    let r_minus_j = r_col.sub(&j_row)?;
+    let mut tail_mask = r_minus_j.less(&MxArray::scalar_int(tail_win_limit)?)?;
+    if causal {
+        let tail_causal_min = (-gap).clamp(-rows, rows) as i32;
+        let tail_causal = r_minus_j.greater_equal(&MxArray::scalar_int(tail_causal_min)?)?;
+        tail_mask = tail_mask.logical_and(&tail_causal)?;
+    }
     let _ = rows_i32;
     let mask =
         MxArray::concatenate(&ring_mask, &tail_mask, 1)?.reshape(&[1, 1, rows, slots + rows])?;
@@ -340,7 +358,15 @@ impl DFlash2Attention {
         masks: &mut SlidingMaskMemo,
     ) -> Result<MxArray> {
         let seq = queries.shape_at(2)?;
-        let mask = memo_sliding_mask(masks, query_base, seq, key_base, keys.shape_at(2)?, window)?;
+        let mask = memo_sliding_mask(
+            masks,
+            query_base,
+            seq,
+            key_base,
+            keys.shape_at(2)?,
+            window,
+            false,
+        )?;
         self.attend_masked(queries, keys, values, mask.as_ref())
     }
 
@@ -842,6 +868,7 @@ mod ring_mask_tests {
         end: i64,
         slots: i64,
         window: i64,
+        causal: bool,
     ) -> Vec<u8> {
         let key_len = slots + rows;
         let mut visible = Vec::with_capacity((rows * key_len) as usize);
@@ -849,10 +876,14 @@ mod ring_mask_tests {
             let query = query_base + r;
             for slot in 0..slots {
                 let row = end - 1 - (end - 1 - slot).rem_euclid(slots);
-                visible.push(u8::from(row >= start && row < end && query - row < window));
+                visible.push(u8::from(
+                    row >= start && row < end && query - row < window && (!causal || row <= query),
+                ));
             }
             for j in 0..rows {
-                visible.push(u8::from(query - (end + j) < window));
+                visible.push(u8::from(
+                    query - (end + j) < window && (!causal || end + j <= query),
+                ));
             }
         }
         visible
@@ -888,41 +919,48 @@ mod ring_mask_tests {
             (2048, 2048, 8, 2050, 4097, 6200),
         ];
 
-        for &(slots, window, rows, start, end, query_base) in cases {
-            let mut memo: SlidingMaskMemo = None;
-            let mask = memo_ring_mask(&mut memo, query_base, rows, start, end, slots, window)
+        for causal in [false, true] {
+            for &(slots, window, rows, start, end, query_base) in cases {
+                let mut memo: SlidingMaskMemo = None;
+                let mask = memo_ring_mask(
+                    &mut memo, query_base, rows, start, end, slots, window, causal,
+                )
                 .expect("memo_ring_mask")
                 .expect("Some(mask)");
-            assert_eq!(
-                mask.shape().unwrap().as_ref(),
-                &[1, 1, rows, slots + rows],
-                "shape mismatch for slots={slots} end={end} query_base={query_base}"
-            );
-            let bool_ref = MxArray::from_uint8(&[1], &[1])
-                .unwrap()
-                .not_equal(&MxArray::from_uint8(&[0], &[1]).unwrap())
-                .unwrap();
-            assert_eq!(
-                unsafe { sys::mlx_array_dtype(mask.as_raw_ptr()) },
-                unsafe { sys::mlx_array_dtype(bool_ref.as_raw_ptr()) },
-                "GPU ring mask must have exact MLX bool dtype"
-            );
-            let got: Vec<u8> = mask
-                .astype(crate::array::DType::Uint8)
-                .unwrap()
-                .to_uint8()
-                .unwrap();
-            let expected = cpu_ring_mask_reference(query_base, rows, start, end, slots, window);
-            assert_eq!(
-                got, expected,
-                "GPU ring mask diverged from CPU reference at slots={slots}, window={window}, rows={rows}, start={start}, end={end}, query_base={query_base}"
-            );
+                assert_eq!(
+                    mask.shape().unwrap().as_ref(),
+                    &[1, 1, rows, slots + rows],
+                    "shape mismatch for causal={causal} slots={slots} end={end} query_base={query_base}"
+                );
+                let bool_ref = MxArray::from_uint8(&[1], &[1])
+                    .unwrap()
+                    .not_equal(&MxArray::from_uint8(&[0], &[1]).unwrap())
+                    .unwrap();
+                assert_eq!(
+                    unsafe { sys::mlx_array_dtype(mask.as_raw_ptr()) },
+                    unsafe { sys::mlx_array_dtype(bool_ref.as_raw_ptr()) },
+                    "GPU ring mask must have exact MLX bool dtype"
+                );
+                let got: Vec<u8> = mask
+                    .astype(crate::array::DType::Uint8)
+                    .unwrap()
+                    .to_uint8()
+                    .unwrap();
+                let expected =
+                    cpu_ring_mask_reference(query_base, rows, start, end, slots, window, causal);
+                assert_eq!(
+                    got, expected,
+                    "GPU ring mask diverged from CPU reference at causal={causal}, slots={slots}, window={window}, rows={rows}, start={start}, end={end}, query_base={query_base}"
+                );
 
-            // Second call with same ring key must hit memo and return exact cached handle.
-            let hit = memo_ring_mask(&mut memo, query_base, rows, start, end, slots, window)
+                // Second call with same ring key must hit memo and return exact cached handle.
+                let hit = memo_ring_mask(
+                    &mut memo, query_base, rows, start, end, slots, window, causal,
+                )
                 .expect("memo hit")
                 .expect("Some(hit)");
-            assert_eq!(hit.as_raw_ptr(), mask.as_raw_ptr());
+                assert_eq!(hit.as_raw_ptr(), mask.as_raw_ptr());
+            }
         }
     }
 }

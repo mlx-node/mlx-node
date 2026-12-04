@@ -49,7 +49,109 @@ pub fn attach(store: &mut Store, config: &mut Config, path: &Path) -> Result<ser
 }
 
 pub fn validate_mtp(store: &Store, c: &Config) -> Result<bool> {
-    if !store.tensors.keys().any(|k| k.starts_with("mtp.")) {
+    let has_hf_mtp = store.tensors.keys().any(|k| k.starts_with("mtp."));
+    if let Some(block) = store.inline_mtp_block {
+        if has_hf_mtp {
+            return Err(Error::from_reason(
+                "Qwen4 checkpoint contains both inline GGUF MTP and mtp.* tensors",
+            ));
+        }
+        if block != c.num_hidden_layers {
+            return Err(Error::from_reason(format!(
+                "Qwen4 inline MTP block {block} does not match num_hidden_layers {}",
+                c.num_hidden_layers
+            )));
+        }
+        let h = c.hidden_size;
+        let hc = h * c.hc_count;
+        let q = c.num_attention_heads * c.head_dim;
+        let k = c.num_key_value_heads * c.head_dim;
+        let g = format!("blk.{block}");
+        let mut shapes = vec![
+            (format!("{g}.nextn.enorm.weight"), vec![h]),
+            (format!("{g}.nextn.hnorm.weight"), vec![hc]),
+            (format!("{g}.nextn.eh_proj.weight"), vec![h, 2 * h]),
+            (format!("{g}.nextn.hc_head_norm.weight"), vec![hc]),
+            (
+                format!("{g}.nextn.hc_head_down.weight"),
+                vec![c.hc_lowrank, hc],
+            ),
+            (
+                format!("{g}.nextn.hc_head_up.weight"),
+                vec![hc, c.hc_lowrank],
+            ),
+            (format!("{g}.attn_q.weight"), vec![2 * q, h]),
+            (format!("{g}.attn_k.weight"), vec![k, h]),
+            (format!("{g}.attn_v.weight"), vec![k, h]),
+            (format!("{g}.attn_output.weight"), vec![h, q]),
+            (format!("{g}.attn_q_norm.weight"), vec![c.head_dim]),
+            (format!("{g}.attn_k_norm.weight"), vec![c.head_dim]),
+            (
+                format!("{g}.indexer.q_proj.weight"),
+                vec![c.indexer_n_heads * c.indexer_head_dim, h],
+            ),
+            (
+                format!("{g}.indexer.k_proj.weight"),
+                vec![c.indexer_head_dim, h],
+            ),
+            (
+                format!("{g}.indexer.q_norm.weight"),
+                vec![c.indexer_head_dim],
+            ),
+            (
+                format!("{g}.indexer.k_norm.weight"),
+                vec![c.indexer_head_dim],
+            ),
+            (format!("{g}.ffn_gate_inp.weight"), vec![c.num_experts, h]),
+            (
+                format!("{g}.ffn_gate_exps.weight"),
+                vec![c.num_experts, c.moe_intermediate_size, h],
+            ),
+            (
+                format!("{g}.ffn_up_exps.weight"),
+                vec![c.num_experts, c.moe_intermediate_size, h],
+            ),
+            (
+                format!("{g}.ffn_down_exps.weight"),
+                vec![c.num_experts, h, c.moe_intermediate_size],
+            ),
+            (
+                format!("{g}.ffn_gate_shexp.weight"),
+                vec![c.shared_expert_intermediate_size, h],
+            ),
+            (
+                format!("{g}.ffn_up_shexp.weight"),
+                vec![c.shared_expert_intermediate_size, h],
+            ),
+            (
+                format!("{g}.ffn_down_shexp.weight"),
+                vec![h, c.shared_expert_intermediate_size],
+            ),
+            (format!("{g}.ffn_gate_inp_shexp.weight"), vec![h]),
+        ];
+        for hc_kind in ["hc_attn", "hc_ffn"] {
+            shapes.extend([
+                (format!("{g}.{hc_kind}_norm.weight"), vec![hc]),
+                (format!("{g}.{hc_kind}_down.weight"), vec![c.hc_lowrank, hc]),
+                (format!("{g}.{hc_kind}_up.weight"), vec![hc, c.hc_lowrank]),
+                (format!("{g}.{hc_kind}_inject.weight"), vec![c.hc_count, hc]),
+            ]);
+        }
+        for (key, shape) in shapes {
+            if store.descriptor(&key)?.shape != shape {
+                return Err(Error::from_reason(format!(
+                    "Qwen4 incompatible inline MTP tensor {key}"
+                )));
+            }
+        }
+        return Ok(true);
+    }
+    if store.tensors.keys().any(|k| k.contains(".nextn.")) {
+        return Err(Error::from_reason(
+            "Qwen4 GGUF contains .nextn. tensors without qwen4exp.nextn_predict_layers = 1",
+        ));
+    }
+    if !has_hf_mtp {
         return Ok(false);
     }
     let h = c.hidden_size;

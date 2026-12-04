@@ -72,24 +72,46 @@ pub fn config(store: &Store) -> Result<Config> {
         let n = integer(&key)?;
         text.insert(hf.into(), json!(n));
     }
+    let block_count = integer("qwen4exp.block_count")?;
+    let nextn = m
+        .get("qwen4exp.nextn_predict_layers")
+        .and_then(GgufMetaValue::as_u64)
+        .unwrap_or(0);
+    if nextn > 1 {
+        return Err(Error::from_reason(format!(
+            "Unsupported qwen4exp.nextn_predict_layers {nextn}; only 0 or 1 is supported"
+        )));
+    }
+    let trunk_layers = block_count
+        .checked_sub(nextn)
+        .filter(|&n| n > 0)
+        .ok_or_else(|| Error::from_reason("Invalid qwen4exp.block_count for inline MTP"))?;
+    text.insert("num_hidden_layers".into(), json!(trunk_layers));
     let ratios = integers(m, "qwen4exp.attention.compress_ratios")?;
     let ratio = ratios
         .iter()
         .find(|&&n| n > 0)
         .copied()
         .ok_or_else(|| Error::from_reason("Missing QSA compression ratio"))?;
-    if ratios.len() as u64 != integer("qwen4exp.block_count")?
-        || ratios.iter().any(|&r| r != 0 && r != ratio)
-    {
+    let expected_ratio_len = ratios.len() as u64 == block_count
+        || (nextn > 0 && store.inline_mtp_block.is_none() && ratios.len() as u64 == trunk_layers);
+    if !expected_ratio_len || ratios.iter().any(|&r| r != 0 && r != ratio) {
         return Err(Error::from_reason(
             "Unsupported per-layer QSA compression ratios",
+        ));
+    }
+    if let Some(mtp_block) = store.inline_mtp_block
+        && ratios.get(mtp_block).copied() != Some(ratio)
+    {
+        return Err(Error::from_reason(
+            "Inline MTP block must use the model QSA compression ratio",
         ));
     }
     text.insert("indexer_compress_ratio".into(), json!(ratio));
     text.insert(
         "layer_types".into(),
         json!(
-            ratios
+            ratios[..trunk_layers as usize]
                 .iter()
                 .map(|&r| if r == 0 {
                     "linear_attention"

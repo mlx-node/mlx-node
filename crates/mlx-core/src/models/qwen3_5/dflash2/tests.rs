@@ -15,7 +15,7 @@ fn checkpoint_inventory_config() -> DFlash2Config {
         block_size: 7,
         mask_token_id: 0,
         target_layers: vec![0, 1],
-        target_num_layers: 2,
+        target_num_layers: Some(2),
         hidden_size: 256,
         intermediate_size: 256,
         num_hidden_layers: 1,
@@ -26,6 +26,7 @@ fn checkpoint_inventory_config() -> DFlash2Config {
         rms_norm_eps: 1e-5,
         max_position_embeddings: 128,
         sliding_window: 8,
+        is_causal: false,
         conv_group_size: 16,
         conv_kernel_size: 2,
         selector_rank: 8,
@@ -1079,7 +1080,7 @@ fn record_only_advances_context_without_kv() {
         block_size: 7,
         mask_token_id: 0,
         target_layers: vec![0],
-        target_num_layers: 1,
+        target_num_layers: Some(1),
         hidden_size: 8,
         intermediate_size: 16,
         num_hidden_layers: 1,
@@ -1090,6 +1091,7 @@ fn record_only_advances_context_without_kv() {
         rms_norm_eps: 1e-5,
         max_position_embeddings: 128,
         sliding_window: 8,
+        is_causal: false,
         conv_group_size: 1,
         conv_kernel_size: 2,
         selector_rank: 4,
@@ -1455,38 +1457,82 @@ fn draft_tensor_attention_serves_fused_query_layout_and_shared_hook() {
 }
 
 /// A draft at the published Qwen3.8 attention geometry (hidden 5120,
+/// Host-deterministic BF16 bell-curve tensor generator (mean `mean`, std `std`),
+/// completely immune to MLX global PRNG races across parallel `cargo test` threads.
+fn det_bell_bf16(shape: &[i64], mean: f32, std: f32, seed: &std::cell::Cell<u64>) -> MxArray {
+    let total = shape.iter().product::<i64>() as usize;
+    let mut state = seed.get();
+    let mut next_u = || -> f32 {
+        state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^= z >> 31;
+        ((z >> 40) as f32) * (1.0 / 16_777_216.0)
+    };
+    let scale = std * 3.0f32.sqrt();
+    if shape.len() == 2 && total > 32_000_000 && shape[1] % 5 == 0 {
+        let cols = shape[1] / 5;
+        let chunk_len = (shape[0] * cols) as usize;
+        let mut parts = Vec::with_capacity(5);
+        let mut buf = Vec::with_capacity(chunk_len);
+        for _ in 0..5 {
+            buf.clear();
+            for _ in 0..chunk_len {
+                let g = (next_u() + next_u() + next_u() + next_u() - 2.0) * scale + mean;
+                buf.push(g);
+            }
+            parts.push(
+                MxArray::from_float32(&buf, &[shape[0], cols])
+                    .unwrap()
+                    .astype(DType::BFloat16)
+                    .unwrap(),
+            );
+        }
+        seed.set(state);
+        return MxArray::concatenate_many(parts.iter().collect(), Some(1)).unwrap();
+    }
+    let mut buf = Vec::with_capacity(total);
+    for _ in 0..total {
+        let g = (next_u() + next_u() + next_u() + next_u() - 2.0) * scale + mean;
+        buf.push(g);
+    }
+    seed.set(state);
+    MxArray::from_float32(&buf, shape)
+        .unwrap()
+        .astype(DType::BFloat16)
+        .unwrap()
+}
+
+fn bf16_ulp_diff(a: u16, b: u16) -> u32 {
+    let to_ord = |bits: u16| -> i32 {
+        if bits & 0x8000 != 0 {
+            -(i32::from(bits & 0x7FFF))
+        } else {
+            i32::from(bits)
+        }
+    };
+    to_ord(a).abs_diff(to_ord(b))
+}
+
 /// 32/8 heads of 128, affine Q4/g64 as `draft_linear` loads it) with
-/// random weights.
+/// deterministic host-generated weights.
 fn quantized_draft_model(layers: usize, intermediate: usize) -> super::DFlash2Model {
     use super::{DFlash2Attention, DFlash2Layer, DFlash2Mlp, GroupedDynamicCausalConv};
     use crate::nn::{RMSNorm, RoPE};
     let (hidden, heads, kv_heads, head_dim) = (5120usize, 32i64, 8i64, 128i64);
     let eps = 1e-6;
+    let seed =
+        std::cell::Cell::new(0x51_0001_0001u64 ^ ((layers as u64) << 16) ^ intermediate as u64);
     let quantized = |input: usize, output: usize| -> LinearProj {
-        let weight = MxArray::random_normal(
-            &[output as i64, input as i64],
-            0.0,
-            0.02,
-            Some(DType::BFloat16),
-        )
-        .unwrap();
+        let weight = det_bell_bf16(&[output as i64, input as i64], 0.0, 0.02, &seed);
         LinearProj::Quantized(super::quantize_draft_weight(&weight, "test").unwrap())
     };
     let norm = |size: i64| {
-        RMSNorm::from_weight(
-            &MxArray::random_normal(&[size], 1.0, 0.2, Some(DType::BFloat16)).unwrap(),
-            Some(eps),
-        )
-        .unwrap()
+        RMSNorm::from_weight(&det_bell_bf16(&[size], 1.0, 0.2, &seed), Some(eps)).unwrap()
     };
     let conv = || GroupedDynamicCausalConv {
-        base_kernel: MxArray::random_normal(
-            &[2, 2, hidden as i64],
-            0.0,
-            0.02,
-            Some(DType::BFloat16),
-        )
-        .unwrap(),
+        base_kernel: det_bell_bf16(&[2, 2, hidden as i64], 0.0, 0.02, &seed),
         kernel_projection: quantized(hidden, 4 * (hidden / 16)),
         kernel_size: 2,
         group_size: 16,
@@ -1495,7 +1541,7 @@ fn quantized_draft_model(layers: usize, intermediate: usize) -> super::DFlash2Mo
         block_size: 7,
         mask_token_id: 0,
         target_layers: vec![1, 3],
-        target_num_layers: 4,
+        target_num_layers: Some(4),
         hidden_size: hidden,
         intermediate_size: intermediate,
         num_hidden_layers: layers,
@@ -1506,6 +1552,7 @@ fn quantized_draft_model(layers: usize, intermediate: usize) -> super::DFlash2Mo
         rms_norm_eps: eps,
         max_position_embeddings: 262_144,
         sliding_window: 2048,
+        is_causal: false,
         conv_group_size: 16,
         conv_kernel_size: 2,
         selector_rank: 8,
@@ -1877,31 +1924,16 @@ fn compact_quantized_merged_draft() -> super::DFlash2Model {
     let (hidden, intermediate, layers, heads, kv_heads, head_dim) =
         (512usize, 512usize, 2usize, 4i64, 2i64, 64i64);
     let eps = 1e-6;
+    let seed = std::cell::Cell::new(0x51_0002_0001u64);
     let quantized = |input: usize, output: usize| -> LinearProj {
-        let weight = MxArray::random_normal(
-            &[output as i64, input as i64],
-            0.0,
-            0.02,
-            Some(DType::BFloat16),
-        )
-        .unwrap();
+        let weight = det_bell_bf16(&[output as i64, input as i64], 0.0, 0.02, &seed);
         LinearProj::Quantized(super::quantize_draft_weight(&weight, "compact probe").unwrap())
     };
     let norm = |size: i64| {
-        RMSNorm::from_weight(
-            &MxArray::random_normal(&[size], 1.0, 0.2, Some(DType::BFloat16)).unwrap(),
-            Some(eps),
-        )
-        .unwrap()
+        RMSNorm::from_weight(&det_bell_bf16(&[size], 1.0, 0.2, &seed), Some(eps)).unwrap()
     };
     let conv = || GroupedDynamicCausalConv {
-        base_kernel: MxArray::random_normal(
-            &[2, 2, hidden as i64],
-            0.0,
-            0.02,
-            Some(DType::BFloat16),
-        )
-        .unwrap(),
+        base_kernel: det_bell_bf16(&[2, 2, hidden as i64], 0.0, 0.02, &seed),
         kernel_projection: quantized(hidden, 4 * (hidden / 16)),
         kernel_size: 2,
         group_size: 16,
@@ -1910,7 +1942,7 @@ fn compact_quantized_merged_draft() -> super::DFlash2Model {
         block_size: 7,
         mask_token_id: 0,
         target_layers: vec![0, 1],
-        target_num_layers: 4,
+        target_num_layers: Some(4),
         hidden_size: hidden,
         intermediate_size: intermediate,
         num_hidden_layers: layers,
@@ -1921,6 +1953,7 @@ fn compact_quantized_merged_draft() -> super::DFlash2Model {
         rms_norm_eps: eps,
         max_position_embeddings: 262_144,
         sliding_window: 2048,
+        is_causal: false,
         conv_group_size: 16,
         conv_kernel_size: 2,
         selector_rank: 8,
@@ -1983,8 +2016,9 @@ fn compact_quantized_merged_draft() -> super::DFlash2Model {
 fn qwen38_geometry_draft() -> super::DFlash2Model {
     let mut model = quantized_draft_model(5, 256);
     model.config.target_layers = vec![5, 19, 33, 47, 61];
-    model.config.target_num_layers = 64;
-    let fc = MxArray::random_normal(&[5120, 5 * 5120], 0.0, 0.02, Some(DType::BFloat16)).unwrap();
+    model.config.target_num_layers = Some(64);
+    let seed = std::cell::Cell::new(0x51_0001_FC00u64);
+    let fc = det_bell_bf16(&[5120, 5 * 5120], 0.0, 0.02, &seed);
     model.fc = LinearProj::Quantized(super::quantize_draft_weight(&fc, "probe fc").unwrap());
     model.merge_projections().unwrap();
     model
@@ -2067,7 +2101,7 @@ fn draft_context_kv_bits_follow_append_width_not_slot_or_padding() {
     // Run them on a compact merged quantized draft so every GPU checks the full
     // slot/padding contract without paying the 27B 5120x25600 allocation cost.
     {
-        unsafe { mlx_sys::mlx_seed(0x51_0002) };
+        let compact_seed = std::cell::Cell::new(0x51_0002_A000u64);
         let compact = compact_quantized_merged_draft();
         assert!(
             compact.context_kv.is_some(),
@@ -2075,10 +2109,7 @@ fn draft_context_kv_bits_follow_append_width_not_slot_or_padding() {
         );
         let compact_n = 1100i64;
         let compact_taps = (0..2)
-            .map(|_| {
-                MxArray::random_normal(&[1, compact_n, 512], 0.0, 0.5, Some(DType::BFloat16))
-                    .unwrap()
-            })
+            .map(|_| det_bell_bf16(&[1, compact_n, 512], 0.0, 0.5, &compact_seed))
             .collect::<Vec<_>>();
         let compact_tap_rows = |from: i64, to: i64| {
             compact_taps
@@ -2194,9 +2225,7 @@ fn draft_context_kv_bits_follow_append_width_not_slot_or_padding() {
                     let padding = match variant {
                         0 => source.slice_axis(1, keep, width).unwrap(),
                         1 => MxArray::zeros(&shape, Some(DType::BFloat16)).unwrap(),
-                        _ => {
-                            MxArray::random_normal(&shape, 0.0, 8.0, Some(DType::BFloat16)).unwrap()
-                        }
+                        _ => det_bell_bf16(&shape, 0.0, 8.0, &compact_seed),
                     };
                     MxArray::concatenate(&source.slice_axis(1, 0, keep).unwrap(), &padding, 1)
                         .unwrap()
@@ -2271,13 +2300,13 @@ fn draft_context_kv_bits_follow_append_width_not_slot_or_padding() {
         return;
     }
 
-    unsafe { mlx_sys::mlx_seed(0x51_0001) };
+    let prod_seed = std::cell::Cell::new(0x51_0001_B000u64);
     let model = qwen38_geometry_draft();
     assert!(model.context_kv.is_some(), "cross-layer k|v merge");
     assert_eq!(model.merged_rows(), 8);
     let n = if calibrated { 2048i64 } else { 320i64 };
     let taps = (0..5)
-        .map(|_| MxArray::random_normal(&[1, n, 5120], 0.0, 0.5, Some(DType::BFloat16)).unwrap())
+        .map(|_| det_bell_bf16(&[1, n, 5120], 0.0, 0.5, &prod_seed))
         .collect::<Vec<_>>();
     let tap_rows = |from: i64, to: i64| {
         taps.iter()
@@ -2393,7 +2422,7 @@ fn draft_context_kv_bits_follow_append_width_not_slot_or_padding() {
                 let padding = match variant {
                     0 => source.slice_axis(1, keep, width).unwrap(),
                     1 => MxArray::zeros(&shape, Some(DType::BFloat16)).unwrap(),
-                    _ => MxArray::random_normal(&shape, 0.0, 8.0, Some(DType::BFloat16)).unwrap(),
+                    _ => det_bell_bf16(&shape, 0.0, 8.0, &prod_seed),
                 };
                 MxArray::concatenate(&source.slice_axis(1, 0, keep).unwrap(), &padding, 1).unwrap()
             };
@@ -2494,6 +2523,7 @@ fn draft_context_kv_bits_follow_append_width_not_slot_or_padding() {
             .unwrap(),
     );
     let mut route_table = Vec::new();
+    let mut keep1_merged_vs_per_layer_max_ulp = 0u32;
     for keep in 1..=8i64 {
         let fused = fused_all.slice_axis(1, 0, keep).unwrap();
         let merged = context_rows(&model.project_context(&fused, base).unwrap()).0;
@@ -2511,6 +2541,14 @@ fn draft_context_kv_bits_follow_append_width_not_slot_or_padding() {
                 .collect::<Vec<_>>(),
         )
         .0;
+        if keep == 1 {
+            keep1_merged_vs_per_layer_max_ulp = merged
+                .iter()
+                .zip(&per_layer)
+                .map(|(&a, &b)| bf16_ulp_diff(a, b))
+                .max()
+                .unwrap_or(0);
+        }
         let rows = keep as usize * row;
         let per_layer_9 = &projection[width_index(9)][..rows];
         let per_layer_2048 = &projection[width_index(2048)][..rows];
@@ -2594,12 +2632,24 @@ fn draft_context_kv_bits_follow_append_width_not_slot_or_padding() {
     // keep: merged == full-width prefix, merged == per-layer,
     // per-layer == per-layer at 9 rows, per-layer == per-layer at 2048.
     // Note: at keep = 1, merged (`rows=16`) and per-layer (`rows=8`) run
-    // different `qmv_t64` K-chunk counts that only differ at FP32 ULP level,
-    // which rounds identically to bf16 on row 0 of the `t64_p128`-fused input.
-    let mut want_routes = vec![(1, false, true, false, false)];
-    want_routes.extend((2..=7).map(|keep| (keep, false, true, true, false)));
+    // different `qmv_t64` K-chunk counts that differ at FP32 ULP level, so an
+    // element near a BF16 rounding midpoint may differ by 1 BF16 ULP; verify
+    // `<= 1` BF16 ULP directly alongside the deterministic route invariants.
+    let r0 = route_table[0];
+    assert_eq!(
+        (r0.0, r0.1, r0.3, r0.4),
+        (1, false, false, false),
+        "keep=1 route invariants failed: {r0:?}"
+    );
+    assert!(
+        keep1_merged_vs_per_layer_max_ulp <= 1,
+        "keep=1 merged vs per-layer exceeded 1 BF16 ULP: {keep1_merged_vs_per_layer_max_ulp}"
+    );
+    let mut want_routes: Vec<(i64, bool, bool, bool, bool)> = (2..=7)
+        .map(|keep| (keep, false, true, true, false))
+        .collect();
     want_routes.push((8, true, false, true, false));
-    assert_eq!(route_table, want_routes);
+    assert_eq!(&route_table[1..], want_routes.as_slice());
 }
 
 /// Splash bounds the draft by its sliding window only: a proposal past
@@ -3261,7 +3311,7 @@ fn inkling2_dflash2_config_parses_and_validates_target_contract() {
 
     let config = parse_json(&inkling2_json).expect("Inkling-2-Mini DFlash2 config must parse");
     assert_eq!(config.target_layers, vec![5, 23, 41, 48]);
-    assert_eq!(config.target_num_layers, 48);
+    assert_eq!(config.target_num_layers, Some(48));
     assert_eq!(config.capture_final_norm, None);
     assert_eq!(config.final_logit_softcapping, Some(30.0));
     assert_eq!(

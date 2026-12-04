@@ -215,7 +215,7 @@ pub(crate) struct ChatParams {
 /// drives it. This function maps the user-facing API to the template parameter.
 pub(crate) fn resolve_enable_thinking(config: &ChatConfig) -> Option<bool> {
     match config.reasoning_effort.as_deref() {
-        Some("none") => Some(false),
+        Some("none" | "off") => Some(false),
         Some("minimal" | "low" | "medium" | "high" | "xhigh" | "max") => Some(true),
         _ => None, // not set → default (template decides, typically true)
     }
@@ -225,7 +225,7 @@ pub(crate) fn resolve_enable_thinking(config: &ChatConfig) -> Option<bool> {
 /// (e.g. LFM2). None = unlimited. Qwen3.5 must NOT call this (its template honors enable_thinking).
 pub(crate) fn default_thinking_budget_for_effort(reasoning_effort: Option<&str>) -> Option<i32> {
     match reasoning_effort {
-        Some("none") => Some(0), // force </think> ASAP → minimal thinking
+        Some("none" | "off") => Some(0), // force </think> ASAP → minimal thinking
         Some("minimal" | "low") => Some(256), // small cap; short reasoning still leaves room to answer
         _ => None, // medium/high/unset → unlimited (preserves current default)
     }
@@ -336,11 +336,12 @@ pub(crate) fn resolve(
     }
 }
 
-/// Resolve `include_reasoning` from config, with `reasoning_effort: "none"` default.
+/// Resolve `include_reasoning` from config, with `reasoning_effort: "none" | "off"` default.
 pub(crate) fn resolve_include_reasoning(config: &ChatConfig) -> bool {
-    config
-        .include_reasoning
-        .unwrap_or(!matches!(config.reasoning_effort.as_deref(), Some("none")))
+    config.include_reasoning.unwrap_or(!matches!(
+        config.reasoning_effort.as_deref(),
+        Some("none" | "off")
+    ))
 }
 
 /// Extract ChatConfig fields into flat variables with defaults.
@@ -837,8 +838,9 @@ mod tests {
 
     #[test]
     fn test_default_thinking_budget_for_effort() {
-        // none → Some(0): force </think> ASAP (minimal thinking).
+        // none / off → Some(0): force </think> ASAP (minimal thinking).
         assert_eq!(default_thinking_budget_for_effort(Some("none")), Some(0));
+        assert_eq!(default_thinking_budget_for_effort(Some("off")), Some(0));
         // minimal / low → Some(256): small cap.
         assert_eq!(
             default_thinking_budget_for_effort(Some("minimal")),
@@ -850,6 +852,50 @@ mod tests {
         assert_eq!(default_thinking_budget_for_effort(Some("high")), None);
         assert_eq!(default_thinking_budget_for_effort(None), None);
         assert_eq!(default_thinking_budget_for_effort(Some("bogus")), None);
+    }
+
+    #[test]
+    fn reasoning_effort_off_matches_none_across_params_helpers() {
+        let off_cfg = ChatConfig {
+            reasoning_effort: Some("off".to_string()),
+            ..ChatConfig::default()
+        };
+        let none_cfg = ChatConfig {
+            reasoning_effort: Some("none".to_string()),
+            ..ChatConfig::default()
+        };
+
+        assert_eq!(resolve_enable_thinking(&off_cfg), Some(false));
+        assert_eq!(
+            resolve_enable_thinking(&off_cfg),
+            resolve_enable_thinking(&none_cfg)
+        );
+        assert!(!resolve_include_reasoning(&off_cfg));
+        assert_eq!(
+            resolve_include_reasoning(&off_cfg),
+            resolve_include_reasoning(&none_cfg)
+        );
+        assert!(is_open_token_thinking_disabled(&off_cfg));
+
+        let explicit_include = ChatConfig {
+            include_reasoning: Some(true),
+            ..off_cfg.clone()
+        };
+        assert!(resolve_include_reasoning(&explicit_include));
+
+        for policy in [
+            || ThinkingPolicy::None,
+            || ThinkingPolicy::TemplateHonoring,
+            || ThinkingPolicy::AlwaysOnBudgetFromEffort,
+            || ThinkingPolicy::OpenTokenHonoring,
+        ] {
+            assert!(!resolve_public_thinking_enabled(policy(), &off_cfg));
+            let off_setup = resolve(policy(), &off_cfg);
+            let none_setup = resolve(policy(), &none_cfg);
+            assert_eq!(off_setup.enabled, none_setup.enabled);
+            assert_eq!(off_setup.budget, none_setup.budget);
+            assert_eq!(off_setup.cycle_guard, none_setup.cycle_guard);
+        }
     }
 
     #[test]
