@@ -22,6 +22,7 @@ import {
   workGmailAnswer,
 } from '../src/chat/agent/permissions.js';
 import {
+  chatPrompt,
   chatSessionParams,
   GMAIL_CHAT_RULES,
   GMAIL_TOOL_KEYS,
@@ -82,13 +83,13 @@ describe('session params', () => {
     modelId: 'm',
     webServer: { command: '/app/exe', script: '/app/web/server.js' },
     web: NO_WEB,
-    prompt: 'P',
+    skills: { help: 'H', web: 'W' },
     about: 'A',
     pluginDir: '/r/plugins/chat-web',
     ledgerFile: '/r/web-ledger/a.json',
   };
 
-  it('Chat gets mlx_gmail with only the endpoint and its session key (no token), and the Gmail rules before About', () => {
+  it('Chat gets mlx_gmail with only the endpoint and its session key (no token), and the Gmail rules after the Chat prompt', () => {
     const params = chatSessionParams({ ...chatInput, gmail: GMAIL });
     const servers = params.mcpServers as Array<{
       name: string;
@@ -110,7 +111,8 @@ describe('session params', () => {
       ],
     });
     const meta = params._meta as { agentProfile: { promptBody: string } };
-    expect(meta.agentProfile.promptBody).toBe(`P\n\n${GMAIL_CHAT_RULES}\n\nA`);
+    const base = chatPrompt({ help: 'H', web: 'W' }, 'A');
+    expect(meta.agentProfile.promptBody).toBe(`${base}\n\n${GMAIL_CHAT_RULES}`);
     for (const key of GMAIL_TOOL_KEYS) expect(GMAIL_CHAT_RULES).toContain(key);
     expect(GMAIL_CHAT_RULES).toContain('You cannot send mail.');
   });
@@ -118,7 +120,9 @@ describe('session params', () => {
   it('Chat without Gmail is unchanged', () => {
     const params = chatSessionParams(chatInput);
     expect((params.mcpServers as unknown[]).length).toBe(1);
-    expect((params._meta as { agentProfile: { promptBody: string } }).agentProfile.promptBody).toBe('P\n\nA');
+    expect((params._meta as { agentProfile: { promptBody: string } }).agentProfile.promptBody).toBe(
+      chatPrompt({ help: 'H', web: 'W' }, 'A'),
+    );
   });
 
   it('Work gets mlx_gmail and the Gmail rules only while Gmail is on', () => {
