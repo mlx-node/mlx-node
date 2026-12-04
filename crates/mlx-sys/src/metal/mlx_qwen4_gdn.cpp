@@ -6,7 +6,6 @@
 #include "mlx/backend/gpu/copy.h"
 #include "mlx/backend/metal/device.h"
 #include "mlx/fast_primitives.h"
-#include "mlx_kquant.h"
 #include "mlx_paged_metallib.h"
 #endif
 
@@ -574,25 +573,50 @@ public:
       y_tmp.set_data(mlx::core::allocator::malloc(y_tmp.nbytes()));
       enc.add_temporary(y_tmp);
 
-      // Must precede set_compute_pipeline_state (first init runs fill_gpu on s).
-      array counters = mlx::core::kquant::tiled_projection_counters(
-          s, static_cast<int>(size_t(num_lanes) * hv_));
-
       auto *pipe_split =
           get_cached_gdn_verify_pipe(d, "qwen4_gdn_decode_batch_split");
       enc.set_compute_pipeline_state(pipe_split);
-      for (int i = 0; i < 10; ++i) {
-        enc.set_input_array(bound[i], i);
-      }
-      enc.set_output_array(outputs[0], 10);
-      enc.set_output_array(outputs[1], 11);
-      enc.set_output_array(outputs[2], 12);
-      enc.set_output_array(y_tmp, 13);
-      enc.set_output_array(counters, 14);
-      enc.set_bytes(params, 15);
+      enc.set_input_array(bound[0], 0);
+      enc.set_input_array(bound[2], 1);
+      enc.set_input_array(bound[3], 2);
+      enc.set_input_array(bound[4], 3);
+      enc.set_input_array(bound[5], 4);
+      enc.set_input_array(bound[6], 5);
+      enc.set_input_array(bound[8], 6);
+      enc.set_input_array(bound[9], 7);
+      enc.set_output_array(y_tmp, 8);
+      enc.set_output_array(outputs[1], 9);
+      enc.set_output_array(outputs[2], 10);
+      enc.set_bytes(params, 11);
       enc.dispatch_threadgroups(
           MTL::Size(1u, v_splits_, size_t(num_lanes) * hv_),
           MTL::Size(32u, 32u / v_splits_, 1u));
+
+      const GdnVerifyBatchParams gate_params{
+          num_lanes,
+          num_lanes,
+          0u,
+          kc,
+          tiled_heads_ ? 1u : 0u,
+          eps_,
+          v_splits_,
+          0u,
+          hk_,
+          hv_,
+          qkv_stride_t,
+          z_stride_t,
+          0u,
+          0u,
+      };
+      auto *pipe_norm = get_cached_gdn_verify_pipe(d, "qwen4_gdn_rms_gate");
+      enc.set_compute_pipeline_state(pipe_norm);
+      enc.set_input_array(y_tmp, 0);
+      enc.set_input_array(bound[1], 1);
+      enc.set_input_array(bound[7], 2);
+      enc.set_output_array(outputs[0], 3);
+      enc.set_bytes(gate_params, 4);
+      enc.dispatch_threadgroups(MTL::Size(1u, hv_, num_lanes),
+                                MTL::Size(32u, 1u, 1u));
     }
   }
 
@@ -724,25 +748,36 @@ public:
       y_tmp.set_data(mlx::core::allocator::malloc(y_tmp.nbytes()));
       enc.add_temporary(y_tmp);
 
-      // Must precede set_compute_pipeline_state (first init runs fill_gpu on s).
-      array counters = mlx::core::kquant::tiled_projection_counters(
-          s, static_cast<int>(size_t(num_lanes) * hv_));
-
       auto *pipe_split = get_cached_gdn_verify_pipe(
           d, "qwen4_gdn_verify_batch_deferred_split");
       enc.set_compute_pipeline_state(pipe_split);
-      for (int i = 0; i < 18; ++i) {
-        enc.set_input_array(bound[i], i);
+      enc.set_input_array(bound[0], 0);
+      enc.set_input_array(bound[2], 1);
+      enc.set_input_array(bound[3], 2);
+      enc.set_input_array(bound[4], 3);
+      enc.set_input_array(bound[5], 4);
+      enc.set_input_array(bound[6], 5);
+      for (int i = 0; i < 10; ++i) {
+        enc.set_input_array(bound[8 + i], 6 + i);
       }
-      for (int i = 0; i < 7; ++i) {
-        enc.set_output_array(outputs[i], 18 + i);
+      enc.set_output_array(y_tmp, 16);
+      for (int i = 1; i < 7; ++i) {
+        enc.set_output_array(outputs[i], 16 + i);
       }
-      enc.set_output_array(y_tmp, 25);
-      enc.set_output_array(counters, 26);
-      enc.set_bytes(params, 27);
+      enc.set_bytes(params, 23);
       enc.dispatch_threadgroups(
           MTL::Size(1u, v_splits_, size_t(num_lanes) * hv_),
           MTL::Size(32u, 32u / v_splits_, 1u));
+
+      auto *pipe_norm = get_cached_gdn_verify_pipe(d, "qwen4_gdn_rms_gate");
+      enc.set_compute_pipeline_state(pipe_norm);
+      enc.set_input_array(y_tmp, 0);
+      enc.set_input_array(bound[1], 1);
+      enc.set_input_array(bound[7], 2);
+      enc.set_output_array(outputs[0], 3);
+      enc.set_bytes(params, 4);
+      enc.dispatch_threadgroups(MTL::Size(1u, hv_, total_rows),
+                                MTL::Size(32u, 1u, 1u));
     }
   }
 
@@ -874,24 +909,35 @@ public:
       y_tmp.set_data(mlx::core::allocator::malloc(y_tmp.nbytes()));
       enc.add_temporary(y_tmp);
 
-      // Must precede set_compute_pipeline_state (first init runs fill_gpu on s).
-      array counters = mlx::core::kquant::tiled_projection_counters(
-          s, static_cast<int>(hv_));
-
       auto *pipe_split =
           get_cached_gdn_verify_pipe(d, "qwen4_gdn_verify_tree_deferred_split");
       enc.set_compute_pipeline_state(pipe_split);
-      for (int i = 0; i < 18; ++i) {
-        enc.set_input_array(bound[i], i);
+      enc.set_input_array(bound[0], 0);
+      enc.set_input_array(bound[2], 1);
+      enc.set_input_array(bound[3], 2);
+      enc.set_input_array(bound[4], 3);
+      enc.set_input_array(bound[5], 4);
+      enc.set_input_array(bound[6], 5);
+      for (int i = 0; i < 10; ++i) {
+        enc.set_input_array(bound[8 + i], 6 + i);
       }
-      for (int i = 0; i < 7; ++i) {
-        enc.set_output_array(outputs[i], 18 + i);
+      enc.set_output_array(y_tmp, 16);
+      for (int i = 1; i < 7; ++i) {
+        enc.set_output_array(outputs[i], 16 + i);
       }
-      enc.set_output_array(y_tmp, 25);
-      enc.set_output_array(counters, 26);
-      enc.set_bytes(params, 27);
+      enc.set_bytes(params, 23);
       enc.dispatch_threadgroups(MTL::Size(1u, v_splits_, hv_),
                                 MTL::Size(32u, 32u / v_splits_, 1u));
+
+      auto *pipe_norm = get_cached_gdn_verify_pipe(d, "qwen4_gdn_rms_gate");
+      enc.set_compute_pipeline_state(pipe_norm);
+      enc.set_input_array(y_tmp, 0);
+      enc.set_input_array(bound[1], 1);
+      enc.set_input_array(bound[7], 2);
+      enc.set_output_array(outputs[0], 3);
+      enc.set_bytes(params, 4);
+      enc.dispatch_threadgroups(MTL::Size(1u, hv_, total_rows),
+                                MTL::Size(32u, 1u, 1u));
     }
   }
 
@@ -1096,7 +1142,10 @@ extern "C" bool mlx_qwen4_gdn_decode_batch(
     } else {
       auto *pipe_split =
           get_cached_gdn_verify_pipe(dev, "qwen4_gdn_decode_batch_split");
-      if (!pipe_split || pipe_split->threadExecutionWidth() != 32) {
+      auto *pipe_norm = get_cached_gdn_verify_pipe(dev, "qwen4_gdn_rms_gate");
+      if (!pipe_split || pipe_split->threadExecutionWidth() != 32 ||
+          !pipe_norm || pipe_norm->threadExecutionWidth() != 32 ||
+          pipe_norm->maxTotalThreadsPerThreadgroup() < 32) {
         return false;
       }
       v_splits = choose_gdn_v_splits(
@@ -1296,7 +1345,10 @@ extern "C" bool mlx_qwen4_gdn_verify_batch_deferred(
     } else {
       auto *pipe_split = get_cached_gdn_verify_pipe(
           dev, "qwen4_gdn_verify_batch_deferred_split");
-      if (!pipe_split || pipe_split->threadExecutionWidth() != 32) {
+      auto *pipe_norm = get_cached_gdn_verify_pipe(dev, "qwen4_gdn_rms_gate");
+      if (!pipe_split || pipe_split->threadExecutionWidth() != 32 ||
+          !pipe_norm || pipe_norm->threadExecutionWidth() != 32 ||
+          pipe_norm->maxTotalThreadsPerThreadgroup() < 32) {
         return false;
       }
       v_splits = choose_gdn_v_splits(
@@ -1519,7 +1571,10 @@ extern "C" bool mlx_qwen4_gdn_verify_tree_deferred(
     } else {
       auto *pipe_split = get_cached_gdn_verify_pipe(
           dev, "qwen4_gdn_verify_tree_deferred_split");
-      if (!pipe_split || pipe_split->threadExecutionWidth() != 32) {
+      auto *pipe_norm = get_cached_gdn_verify_pipe(dev, "qwen4_gdn_rms_gate");
+      if (!pipe_split || pipe_split->threadExecutionWidth() != 32 ||
+          !pipe_norm || pipe_norm->threadExecutionWidth() != 32 ||
+          pipe_norm->maxTotalThreadsPerThreadgroup() < 32) {
         return false;
       }
       v_splits = choose_gdn_v_splits(

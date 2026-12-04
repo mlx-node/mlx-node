@@ -131,29 +131,6 @@ inline uint qwen4_path_row(uint mask, uint k) {
   return ctz(rem);
 }
 
-// Lock-free cross-threadgroup arrival for split-V GDN kernels (Splash `split_reduce.h` pattern).
-// True in every thread of the last-arriving threadgroup for a given head.
-inline bool gdn_split_arrive_last(device atomic_uint* counter, uint splits,
-                                  uint thread_index, threadgroup uint* arrival) {
-  threadgroup_barrier(mem_flags::mem_device);
-  if (thread_index == 0u) {
-    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst,
-                        thread_scope_device);
-    *arrival = atomic_fetch_add_explicit(counter, 1u, memory_order_relaxed);
-    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst,
-                        thread_scope_device);
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
-  return *arrival == (splits - 1u);
-}
-
-// Reset counter to zero for the next dispatch; called only by the last-arriving threadgroup.
-inline void gdn_split_release(device atomic_uint* counter, uint thread_index) {
-  if (thread_index == 0u) {
-    atomic_store_explicit(counter, 0u, memory_order_relaxed);
-  }
-}
-
 // ============================================================================
 // 1. AOT Multi-Lane / Solo Batched GDN Decode (`qwen4_gdn_decode_batch` + `_split`)
 //    Bit-exact match to `gdn_complete.metal.inc` across L >= 1 lanes & M1-M5+!
@@ -388,21 +365,17 @@ inline void gdn_split_release(device atomic_uint* counter, uint thread_index) {
 
 [[kernel]] void qwen4_gdn_decode_batch_split(
     const device bfloat* qkv [[buffer(0)]],
-    const device bfloat* z [[buffer(1)]],
-    const device float* a [[buffer(2)]],
-    const device float* b [[buffer(3)]],
-    const device float* conv_w [[buffer(4)]],
-    const device float* scale [[buffer(5)]],
-    const device float* dt [[buffer(6)]],
-    const device float* norm_w [[buffer(7)]],
-    const device float* state_in [[buffer(8)]],
-    const device bfloat* conv_in [[buffer(9)]],
-    device bfloat* out [[buffer(10)]],
-    device float* state_out [[buffer(11)]],
-    device bfloat* conv_out [[buffer(12)]],
-    device coherent(device) bfloat* y_tmp [[buffer(13)]],
-    device atomic_uint* counters [[buffer(14)]],
-    constant GdnDecodeBatchParams& params [[buffer(15)]],
+    const device float* a [[buffer(1)]],
+    const device float* b [[buffer(2)]],
+    const device float* conv_w [[buffer(3)]],
+    const device float* scale [[buffer(4)]],
+    const device float* dt [[buffer(5)]],
+    const device float* state_in [[buffer(6)]],
+    const device bfloat* conv_in [[buffer(7)]],
+    device bfloat* y_tmp [[buffer(8)]],
+    device float* state_out [[buffer(9)]],
+    device bfloat* conv_out [[buffer(10)]],
+    constant GdnDecodeBatchParams& params [[buffer(11)]],
     uint3 tg_pos [[threadgroup_position_in_grid]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
@@ -429,7 +402,6 @@ inline void gdn_split_release(device atomic_uint* counter, uint thread_index) {
   alignas(16) threadgroup float k_shared[128];
   alignas(16) threadgroup float v_shared[128];
   threadgroup float gates[2];
-  threadgroup uint arrival;
 
   const ulong conv_lane_base = ulong(l) * ulong(hist_len) * ulong(W);
   const ulong qkv_base = ulong(l) * ulong(params.qkv_stride_t);
@@ -543,43 +515,10 @@ inline void gdn_split_release(device atomic_uint* counter, uint thread_index) {
   for (uint r = 0u; r < 4u; ++r) {
     result[r] = simd_sum(result[r]);
   }
-  device coherent(device) bfloat4* y_tmp4 =
-      reinterpret_cast<device coherent(device) bfloat4*>(y_tmp);
   const ulong ybase4 = (ulong(l) * ulong(HV) + ulong(hv)) * 32ul;
   if (lane == 0u) {
-    y_tmp4[ybase4 + ulong((v_base >> 2u) + sg)] =
+    reinterpret_cast<device bfloat4*>(y_tmp)[ybase4 + ulong((v_base >> 2u) + sg)] =
         bfloat4(bfloat(result[0]), bfloat(result[1]), bfloat(result[2]), bfloat(result[3]));
-  }
-
-  // Single-dispatch inline RMSNorm + sigmoid gate in the last-arriving V-split TG.
-  const uint tid = sg * 32u + lane;
-  if (gdn_split_arrive_last(counters + gid, params.v_splits, tid, &arrival)) {
-    if (sg == 0u) {
-      const bfloat4 yv = y_tmp4[ybase4 + ulong(lane)];
-      const float values[4] = {float(yv.x), float(yv.y), float(yv.z), float(yv.w)};
-      float total = 0.0f;
-      total += values[0] * values[0];
-      total += values[1] * values[1];
-      total += values[2] * values[2];
-      total += values[3] * values[3];
-      total = simd_sum(total);
-      const float divisor = metal::precise::sqrt(total / 128.0f + params.eps);
-      const float4 nw = float4(reinterpret_cast<const device packed_float4*>(norm_w)[lane]);
-      const float nw_arr[4] = {nw.x, nw.y, nw.z, nw.w};
-      const ulong zbase =
-          ulong(l) * ulong(params.z_stride_t) + ulong(hv) * 128ul + ulong(lane) * 4ul;
-      bfloat out_vals[4];
-      #pragma unroll
-      for (uint i = 0u; i < 4u; ++i) {
-        bfloat normalized = bfloat((values[i] / divisor) * nw_arr[i]);
-        out_vals[i] =
-            bfloat(float(normalized) *
-                   qwen4_precise_sigmoid_f32(float(z[zbase + ulong(i)])));
-      }
-      reinterpret_cast<device bfloat4*>(out)[ybase4 + ulong(lane)] =
-          bfloat4(out_vals[0], out_vals[1], out_vals[2], out_vals[3]);
-    }
-    gdn_split_release(counters + gid, tid);
   }
 }
 
@@ -875,33 +814,29 @@ inline void gdn_split_release(device atomic_uint* counter, uint thread_index) {
 
 [[kernel]] void qwen4_gdn_verify_batch_deferred_split(
     const device bfloat* qkv [[buffer(0)]],
-    const device bfloat* z [[buffer(1)]],
-    const device float* a [[buffer(2)]],
-    const device float* b [[buffer(3)]],
-    const device float* conv_w [[buffer(4)]],
-    const device float* scale [[buffer(5)]],
-    const device float* dt [[buffer(6)]],
-    const device float* norm_w [[buffer(7)]],
-    const device float* state_in [[buffer(8)]],
-    const device bfloat* conv_in [[buffer(9)]],
-    const device bfloat* prev_qkv [[buffer(10)]],
-    const device bfloat* prev_k [[buffer(11)]],
-    const device bfloat* prev_v [[buffer(12)]],
-    const device float* prev_g [[buffer(13)]],
-    const device float* prev_beta [[buffer(14)]],
-    const device int* row_offsets [[buffer(15)]],
-    const device int* prev_row_offsets [[buffer(16)]],
-    const device int* prev_keep [[buffer(17)]],
-    device bfloat* out [[buffer(18)]],
-    device float* state_out [[buffer(19)]],
-    device bfloat* conv_out [[buffer(20)]],
-    device bfloat* k_tape [[buffer(21)]],
-    device bfloat* v_tape [[buffer(22)]],
-    device float* g_tape [[buffer(23)]],
-    device float* beta_tape [[buffer(24)]],
-    device coherent(device) bfloat* y_tmp [[buffer(25)]],
-    device atomic_uint* counters [[buffer(26)]],
-    constant GdnVerifyBatchParams& params [[buffer(27)]],
+    const device float* a [[buffer(1)]],
+    const device float* b [[buffer(2)]],
+    const device float* conv_w [[buffer(3)]],
+    const device float* scale [[buffer(4)]],
+    const device float* dt [[buffer(5)]],
+    const device float* state_in [[buffer(6)]],
+    const device bfloat* conv_in [[buffer(7)]],
+    const device bfloat* prev_qkv [[buffer(8)]],
+    const device bfloat* prev_k [[buffer(9)]],
+    const device bfloat* prev_v [[buffer(10)]],
+    const device float* prev_g [[buffer(11)]],
+    const device float* prev_beta [[buffer(12)]],
+    const device int* row_offsets [[buffer(13)]],
+    const device int* prev_row_offsets [[buffer(14)]],
+    const device int* prev_keep [[buffer(15)]],
+    device bfloat* y_tmp [[buffer(16)]],
+    device float* state_out [[buffer(17)]],
+    device bfloat* conv_out [[buffer(18)]],
+    device bfloat* k_tape [[buffer(19)]],
+    device bfloat* v_tape [[buffer(20)]],
+    device float* g_tape [[buffer(21)]],
+    device float* beta_tape [[buffer(22)]],
+    constant GdnVerifyBatchParams& params [[buffer(23)]],
     uint3 tg_pos [[threadgroup_position_in_grid]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
@@ -923,14 +858,12 @@ inline void gdn_split_release(device atomic_uint* counter, uint thread_index) {
   const uint v_chunk = 128u / params.v_splits;
   const uint v_base = tg_pos.y * v_chunk;
   const bool is_primary = (tg_pos.y == 0u);
-  const bool use_silu_gate = (params.flags & 2u) != 0u;
 
   alignas(16) threadgroup float q_shared[128];
   alignas(16) threadgroup float k_shared[128];
   alignas(16) threadgroup float v_shared[128];
   threadgroup float gates[2];
   threadgroup bfloat conv_ring[7][384];
-  threadgroup uint arrival;
 
   const device float4* s_in4 = reinterpret_cast<const device float4*>(state_in);
   device float4* s_out4 = reinterpret_cast<device float4*>(state_out);
@@ -1021,8 +954,6 @@ inline void gdn_split_release(device atomic_uint* counter, uint thread_index) {
     }
   }
 
-  device coherent(device) bfloat4* y_tmp4 =
-      reinterpret_cast<device coherent(device) bfloat4*>(y_tmp);
   const int row_start = row_offsets[l];
   const int row_end = row_offsets[l + 1u];
   for (int cur = row_start; cur < row_end; ++cur) {
@@ -1142,46 +1073,10 @@ inline void gdn_split_release(device atomic_uint* counter, uint thread_index) {
     }
     if (lane == 0u) {
       const ulong ybase4 = (cur_row * ulong(HV) + ulong(hv)) * 32ul;
-      y_tmp4[ybase4 + ulong((v_base >> 2u) + sg)] =
+      reinterpret_cast<device bfloat4*>(y_tmp)[ybase4 + ulong((v_base >> 2u) + sg)] =
           bfloat4(bfloat(acc[0]), bfloat(acc[1]), bfloat(acc[2]), bfloat(acc[3]));
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-  }
-
-  // Single-dispatch inline RMSNorm + gate across all rows of this lane in the last-arriving TG.
-  const uint tid = sg * 32u + lane;
-  if (gdn_split_arrive_last(counters + gid, params.v_splits, tid, &arrival)) {
-    const uint num_sgs = 32u / params.v_splits;
-    const float4 nw = float4(reinterpret_cast<const device packed_float4*>(norm_w)[lane]);
-    const float nw_arr[4] = {nw.x, nw.y, nw.z, nw.w};
-    device bfloat4* out4 = reinterpret_cast<device bfloat4*>(out);
-    for (int cur = row_start + int(sg); cur < row_end; cur += int(num_sgs)) {
-      const ulong cur_row = ulong(cur);
-      const ulong obase4 = (cur_row * ulong(HV) + ulong(hv)) * 32ul;
-      const bfloat4 yv = y_tmp4[obase4 + ulong(lane)];
-      const float values[4] = {float(yv.x), float(yv.y), float(yv.z), float(yv.w)};
-      float total = 0.0f;
-      total += values[0] * values[0];
-      total += values[1] * values[1];
-      total += values[2] * values[2];
-      total += values[3] * values[3];
-      total = simd_sum(total);
-      const float divisor = metal::precise::sqrt(total / 128.0f + params.eps);
-      const ulong zbase =
-          cur_row * ulong(params.z_stride_t) + ulong(hv) * 128ul + ulong(lane) * 4ul;
-      bfloat out_vals[4];
-      #pragma unroll
-      for (uint i = 0u; i < 4u; ++i) {
-        bfloat normalized = bfloat((values[i] / divisor) * nw_arr[i]);
-        const float zv = float(z[zbase + ulong(i)]);
-        const float sig = qwen4_precise_sigmoid_f32(zv);
-        const float g = use_silu_gate ? (zv * sig) : sig;
-        out_vals[i] = bfloat(float(normalized) * g);
-      }
-      out4[obase4 + ulong(lane)] =
-          bfloat4(out_vals[0], out_vals[1], out_vals[2], out_vals[3]);
-    }
-    gdn_split_release(counters + gid, tid);
   }
 }
 
@@ -1219,8 +1114,7 @@ inline void qwen4_gdn_verify_tree_impl(
     device bfloat* v_tape,
     device float* g_tape,
     device float* beta_tape,
-    device coherent(device) bfloat* y_tmp,
-    device atomic_uint* counters,
+    device bfloat* y_tmp,
     constant GdnVerifyBatchParams& params,
     threadgroup float* qk_buf,
     threadgroup bfloat* v_all,
@@ -1230,7 +1124,6 @@ inline void qwen4_gdn_verify_tree_impl(
     threadgroup float* beta_all,
     threadgroup uint* paths,
     threadgroup float* gates,
-    threadgroup uint* arrival,
     uint3 tg_pos,
     uint sg,
     uint lane) {
@@ -1253,7 +1146,6 @@ inline void qwen4_gdn_verify_tree_impl(
   const uint v_chunk = 128u / v_splits;
   const uint v_base = SPLIT ? (tg_pos.y * v_chunk) : 0u;
   const bool is_primary = !SPLIT || (tg_pos.y == 0u);
-  const bool use_silu_gate = (params.flags & 2u) != 0u;
 
   // Shared memory (~18.6 KB total, allocated by calling kernel):
   //   qk_buf holds q_all[16][128] + k_all[16][128] (bf16, 8 KB) during prologue
@@ -1516,7 +1408,7 @@ inline void qwen4_gdn_verify_tree_impl(
           bfloat4(bfloat(acc[0]), bfloat(acc[1]), bfloat(acc[2]), bfloat(acc[3]));
       if constexpr (SPLIT) {
         const ulong ybase4 = (ulong(token) * ulong(HV) + ulong(hv)) * 32ul;
-        reinterpret_cast<device coherent(device) bfloat4*>(y_tmp)[ybase4 + ulong((v_base >> 2u) + sg)] =
+        reinterpret_cast<device bfloat4*>(y_tmp)[ybase4 + ulong((v_base >> 2u) + sg)] =
             yvec;
       } else {
         reinterpret_cast<threadgroup bfloat4*>(y_all)[token * 32u + sg] = yvec;
@@ -1528,6 +1420,7 @@ inline void qwen4_gdn_verify_tree_impl(
     threadgroup_barrier(mem_flags::mem_threadgroup);
     // Parallel RMSNorm + sigmoid/silu gate across all T <= 16 tokens (1 SG/token!).
     if (sg < T) {
+      const bool use_silu_gate = (params.flags & 2u) != 0u;
       const uint token = sg;
       const bfloat4 yv =
           reinterpret_cast<const threadgroup bfloat4*>(y_all)[token * 32u + lane];
@@ -1555,42 +1448,6 @@ inline void qwen4_gdn_verify_tree_impl(
       }
       reinterpret_cast<device bfloat4*>(out)[obase4 + ulong(lane)] =
           bfloat4(out_vals[0], out_vals[1], out_vals[2], out_vals[3]);
-    }
-  } else {
-    // Single-dispatch inline RMSNorm + gate across all T <= 16 tokens in the last-arriving TG.
-    const uint tid = sg * 32u + lane;
-    if (gdn_split_arrive_last(counters + hv, v_splits, tid, arrival)) {
-      device coherent(device) bfloat4* y_tmp4 =
-          reinterpret_cast<device coherent(device) bfloat4*>(y_tmp);
-      const float4 nw = float4(reinterpret_cast<const device packed_float4*>(norm_w)[lane]);
-      const float nw_arr[4] = {nw.x, nw.y, nw.z, nw.w};
-      device bfloat4* out4 = reinterpret_cast<device bfloat4*>(out);
-      for (uint token = sg; token < T; token += num_sgs) {
-        const ulong obase4 = (ulong(token) * ulong(HV) + ulong(hv)) * 32ul;
-        const bfloat4 yv = y_tmp4[obase4 + ulong(lane)];
-        const float values[4] = {float(yv.x), float(yv.y), float(yv.z), float(yv.w)};
-        float total = 0.0f;
-        total += values[0] * values[0];
-        total += values[1] * values[1];
-        total += values[2] * values[2];
-        total += values[3] * values[3];
-        total = simd_sum(total);
-        const float divisor = metal::precise::sqrt(total / 128.0f + params.eps);
-        const ulong zbase =
-            ulong(token) * ulong(params.z_stride_t) + ulong(hv) * 128ul + ulong(lane) * 4ul;
-        bfloat out_vals[4];
-        #pragma unroll
-        for (uint i = 0u; i < 4u; ++i) {
-          bfloat normalized = bfloat((values[i] / divisor) * nw_arr[i]);
-          const float zv = float(z[zbase + ulong(i)]);
-          const float sig = qwen4_precise_sigmoid_f32(zv);
-          const float g = use_silu_gate ? (zv * sig) : sig;
-          out_vals[i] = bfloat(float(normalized) * g);
-        }
-        out4[obase4 + ulong(lane)] =
-            bfloat4(out_vals[0], out_vals[1], out_vals[2], out_vals[3]);
-      }
-      gdn_split_release(counters + hv, tid);
     }
   }
 }
@@ -1994,33 +1851,29 @@ inline void qwen4_gdn_verify_tree_impl(
 
 [[kernel]] void qwen4_gdn_verify_tree_deferred_split(
     const device bfloat* qkv [[buffer(0)]],
-    const device bfloat* z [[buffer(1)]],
-    const device float* a [[buffer(2)]],
-    const device float* b [[buffer(3)]],
-    const device float* conv_w [[buffer(4)]],
-    const device float* scale [[buffer(5)]],
-    const device float* dt [[buffer(6)]],
-    const device float* norm_w [[buffer(7)]],
-    const device float* state_in [[buffer(8)]],
-    const device bfloat* conv_in [[buffer(9)]],
-    const device bfloat* prev_qkv [[buffer(10)]],
-    const device bfloat* prev_k [[buffer(11)]],
-    const device bfloat* prev_v [[buffer(12)]],
-    const device float* prev_g [[buffer(13)]],
-    const device float* prev_beta [[buffer(14)]],
-    const device uint* prev_path_mask [[buffer(15)]],
-    const device uint* tree_ancestors [[buffer(16)]],
-    const device int* conv_taps [[buffer(17)]],
-    device bfloat* out [[buffer(18)]],
-    device float* state_out [[buffer(19)]],
-    device bfloat* conv_out [[buffer(20)]],
-    device bfloat* k_tape [[buffer(21)]],
-    device bfloat* v_tape [[buffer(22)]],
-    device float* g_tape [[buffer(23)]],
-    device float* beta_tape [[buffer(24)]],
-    device coherent(device) bfloat* y_tmp [[buffer(25)]],
-    device atomic_uint* counters [[buffer(26)]],
-    constant GdnVerifyBatchParams& params [[buffer(27)]],
+    const device float* a [[buffer(1)]],
+    const device float* b [[buffer(2)]],
+    const device float* conv_w [[buffer(3)]],
+    const device float* scale [[buffer(4)]],
+    const device float* dt [[buffer(5)]],
+    const device float* state_in [[buffer(6)]],
+    const device bfloat* conv_in [[buffer(7)]],
+    const device bfloat* prev_qkv [[buffer(8)]],
+    const device bfloat* prev_k [[buffer(9)]],
+    const device bfloat* prev_v [[buffer(10)]],
+    const device float* prev_g [[buffer(11)]],
+    const device float* prev_beta [[buffer(12)]],
+    const device uint* prev_path_mask [[buffer(13)]],
+    const device uint* tree_ancestors [[buffer(14)]],
+    const device int* conv_taps [[buffer(15)]],
+    device bfloat* y_tmp [[buffer(16)]],
+    device float* state_out [[buffer(17)]],
+    device bfloat* conv_out [[buffer(18)]],
+    device bfloat* k_tape [[buffer(19)]],
+    device bfloat* v_tape [[buffer(20)]],
+    device float* g_tape [[buffer(21)]],
+    device float* beta_tape [[buffer(22)]],
+    constant GdnVerifyBatchParams& params [[buffer(23)]],
     uint3 tg_pos [[threadgroup_position_in_grid]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
@@ -2032,18 +1885,17 @@ inline void qwen4_gdn_verify_tree_impl(
   threadgroup float beta_all[16];
   threadgroup uint paths[16];
   threadgroup float gates[2];
-  threadgroup uint arrival;
   qwen4_gdn_verify_tree_impl<true>(
-      qkv, z, a, b, conv_w, scale, dt, norm_w, state_in, conv_in,
+      qkv, nullptr, a, b, conv_w, scale, dt, nullptr, state_in, conv_in,
       prev_qkv, prev_k, prev_v, prev_g, prev_beta, prev_path_mask,
-      tree_ancestors, conv_taps, out, state_out, conv_out,
-      k_tape, v_tape, g_tape, beta_tape, y_tmp, counters, params,
+      tree_ancestors, conv_taps, nullptr, state_out, conv_out,
+      k_tape, v_tape, g_tape, beta_tape, y_tmp, params,
       qk_buf, v_all, conv_y_buf, coeff, decay_all, beta_all, paths, gates,
-      &arrival, tg_pos, sg, lane);
+      tg_pos, sg, lane);
 }
 
 // ============================================================================
-// 4. Pass 2 RMSNorm + Gate (`qwen4_gdn_rms_gate`, retained for ABI/metallib)
+// 4. Pass 2 RMSNorm + Gate for ALL Split-V Kernels (`qwen4_gdn_rms_gate`)
 // ============================================================================
 
 [[kernel]] void qwen4_gdn_rms_gate(
