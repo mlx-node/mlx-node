@@ -472,7 +472,27 @@ export interface McpInteraction extends AskBase {
    */
   run?: string;
 }
-export type Interaction = PermissionInteraction | PlanInteraction | QuestionInteraction | McpInteraction;
+/**
+ * Chat: a web call of a conversation that read mail waits for the user. Every value the tool receives is here whole
+ * (redacted, hidden characters shown as `\u{…}`): `main` is the search query or the fetch address when it is a text,
+ * `other` every other argument in the tool's order (a value that is not a text as its JSON text). `provider`: the
+ * `mlx_web` provider id the call goes to; `host`: the site a fetch opens, null for a search or an address no URL parser
+ * reads. The answer is Allow once, Always allow (the Gmail setting turns off), or Don't allow (the model is told).
+ */
+export interface WebInteraction extends AskBase {
+  kind: 'web';
+  tool: 'search' | 'fetch';
+  provider: string;
+  host: string | null;
+  main: string | null;
+  other: Array<{ name: string; value: string }>;
+}
+export type Interaction =
+  | PermissionInteraction
+  | PlanInteraction
+  | QuestionInteraction
+  | McpInteraction
+  | WebInteraction;
 
 /** Why the host refused one value of an MCP form; `n` is the bound a bound code names. */
 export type McpFieldError =

@@ -218,6 +218,30 @@ export class GmailService implements GmailSource {
     this.broker.revoke(key);
   }
 
+  asksBeforeWeb(): boolean {
+    return this.settings.askBeforeWeb;
+  }
+
+  /**
+   * Always allow on a Chat web card: the setting turns off and is saved, connected or not (Connect sets it on again).
+   * Throws when it could not be saved; the setting then stays on.
+   */
+  async allowWebAlways(): Promise<GmailState> {
+    await this.start();
+    return this.exclusive(async () => {
+      if (!this.settings.askBeforeWeb) return this.state();
+      const next: GmailSettings = { ...this.settings, askBeforeWeb: false };
+      try {
+        await writeGmailSettings(this.opts.paths.settings, next);
+      } catch {
+        throw new ApiError('E_INTERNAL', 'The Gmail setting could not be saved.');
+      }
+      this.settings = next;
+      this.hooks.stateChanged();
+      return this.state();
+    });
+  }
+
   serves(mode: ChatMode): boolean {
     if (this.closed) return false;
     if (this.status() !== 'connected' || this.refreshToken === null || !grants(this.settings.scopes).canRead) {
@@ -267,6 +291,7 @@ export class GmailService implements GmailSource {
       checkedAt: held ? s.checkedAt : null,
       useInChat: held && s.useInChat,
       useInWork: held && s.useInWork,
+      askBeforeWeb: s.askBeforeWeb,
       signIn:
         sign === null
           ? null
@@ -385,6 +410,7 @@ export class GmailService implements GmailSource {
       const previous = { ...this.settings };
       if (input.useInChat !== undefined) this.settings.useInChat = input.useInChat;
       if (input.useInWork !== undefined) this.settings.useInWork = input.useInWork;
+      if (input.askBeforeWeb !== undefined) this.settings.askBeforeWeb = input.askBeforeWeb;
       try {
         await writeGmailSettings(this.opts.paths.settings, this.settings);
       } catch {
@@ -791,6 +817,7 @@ export class GmailService implements GmailSource {
           checkedAt: this.now(),
           useInChat: true,
           useInWork: true,
+          askBeforeWeb: true,
           cleanup: false,
         }
       : { ...this.settings, scopes, checkedAt: this.now() };

@@ -1,10 +1,10 @@
 /**
  * Permission answers. A "reject" answer ends the agent's whole turn, so Chat approves every call that can only reach
  * the `mlx_web` and `mlx_gmail` servers and rejects only what must stop the answer. Once a Chat conversation has read
- * mail, its `mlx_web` calls are denied with {@link WEB_OFF_NOTE} instead, so no mail text can reach a search or fetch
- * provider; the turn goes on. Work allows the `mlx_gmail` reads and drafts with no card ({@link gmailCall}): there is
- * no send tool. Options are always chosen by exact `optionId`, never by kind: the agent offers
- * `enable-always-approve` with kind `allow_once`.
+ * mail, each of its `mlx_web` calls waits for the user ({@link WebAsk}) while the Gmail setting asks before web search:
+ * an email is untrusted text, and a call could carry mail text to a provider. Work allows the `mlx_gmail` reads and
+ * drafts with no card ({@link gmailCall}): there is no send tool. Options are always chosen by exact `optionId`, never
+ * by kind: the agent offers `enable-always-approve` with kind `allow_once`.
  */
 
 import { posix, win32 } from 'node:path';
@@ -13,7 +13,14 @@ import type { TranscriptEntry } from '../../agent-sessions/types.js';
 import type { PermissionRequest, PromptResultFacts } from '../acp/messages.js';
 import { parsePages, PDF_READER_PAGES } from '../attachment-rule.js';
 import { redactText } from '../redact.js';
-import type { ChatMode, CommandFlag, PermissionInteraction, PlanInteraction, TurnOutcome } from '../types.js';
+import type {
+  ChatMode,
+  CommandFlag,
+  PermissionInteraction,
+  PlanInteraction,
+  TurnOutcome,
+  WebInteraction,
+} from '../types.js';
 import { agentPath, commandFlags, landsOutside, pathFlags, type WorkPlace } from './command-flags.js';
 import { READ_PDF_WORKFLOW } from './pdf-tool.js';
 import {
@@ -37,10 +44,12 @@ export const CHAT_PERMISSIONS_PER_TURN_MAX = 8;
 export const CHAT_GMAIL_CALLS_PER_TURN_MAX = 32;
 
 /**
- * What the model is told, as the user's message, for a web call of a Chat conversation that read mail; the thread
- * shows it as its own row (the page keeps a copy in `gmail-strings.ts`).
+ * What the model is told, as the user's message, when the user did not allow a web call of a conversation that read
+ * mail. The page keeps copies (`gmail-strings.ts`): the web row reads "not sent" and the note gets no row of its own.
  */
-export const WEB_OFF_NOTE = 'Web search is off in this conversation because it read your mail.';
+export const WEB_SEARCH_DENIED_NOTE = 'The user did not allow this web search. Do not try it again. Answer without it.';
+export const WEB_FETCH_DENIED_NOTE =
+  'The user did not allow opening this page. Do not try it again. Answer without it.';
 
 /** The Gmail tools whose results hold mail text. */
 const MAIL_READ_TOOLS: readonly string[] = ['mlx_gmail__gmail_search', 'mlx_gmail__gmail_read'];
@@ -82,8 +91,15 @@ export type ChatPermissionDecision =
     }
   /** Answered `cancelled`, then `session/cancel`. */
   | { kind: 'cancel'; answer: PermissionAnswer; cause: 'tool-refused' | 'tool-loop'; cancelTurn: true; row: 1 | 2 | 4 }
-  /** A web call of a conversation that read mail: denied with {@link WEB_OFF_NOTE}, and the turn goes on. */
-  | { kind: 'web-off'; answer: Record<string, unknown>; row: 9 };
+  /** A web call of a conversation that read mail: the user allows it once, or not (the turn goes on with a note). */
+  | { kind: 'ask'; ask: WebAsk; row: 9 };
+
+/** A web call that waits for the user: the tool, the provider it reaches, and every argument the tool receives. */
+export interface WebAsk {
+  tool: 'search' | 'fetch';
+  provider: string;
+  input: Record<string, unknown>;
+}
 
 export interface ChatPermissionContext {
   /** The request names a Chat session of this host whose guard passed. */
@@ -94,6 +110,10 @@ export interface ChatPermissionContext {
   gmailApprovals: number;
   /** The conversation has Gmail search or read results in its context (this run or its history). */
   mailRead: boolean;
+  /** The Gmail setting: a web call after a mail read waits for the user. */
+  askBeforeWeb: boolean;
+  /** The providers of the session's `mlx_web`; `none` when it has no provider or no key (the tool sends nothing). */
+  web: { search: string; fetch: string };
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -175,7 +195,7 @@ export function mailReadCall(req: PermissionRequest): boolean {
 
 /**
  * Whether a conversation's entries hold mail: a Gmail search or read result, or a call of either (its result may be in
- * the context even when the entry has none). A false match only turns web search off.
+ * the context even when the entry has none). A false match only makes web calls ask first.
  */
 export function entriesReadMail(entries: readonly TranscriptEntry[]): boolean {
   for (const entry of entries) {
@@ -230,20 +250,78 @@ export function decideChatPermission(req: PermissionRequest, ctx: ChatPermission
   if (spent) {
     return { kind: 'cancel', answer: CANCELLED, cause: 'tool-loop', cancelTurn: true, row: 4 };
   }
-  const web = (WEB_TOOL_KEYS as readonly string[]).includes(call.toolName);
-  if (web && ctx.mailRead) {
-    const noted = canReject ? noteAnswer(REJECT_ONCE_OPTION_ID, WEB_OFF_NOTE) : null;
-    return noted === null
-      ? { kind: 'cancel', answer: CANCELLED, cause: 'tool-refused', cancelTurn: true, row: 2 }
-      : { kind: 'web-off', answer: noted, row: 9 };
-  }
   if (call.toolName === 'mlx_web__web_fetch' && call.input.kind === 'unreadable') {
     return refuse('arguments-unreadable', 8);
+  }
+  const web = (WEB_TOOL_KEYS as readonly string[]).includes(call.toolName);
+  if (web && ctx.mailRead && ctx.askBeforeWeb) {
+    const tool = call.toolName === 'mlx_web__web_fetch' ? 'fetch' : 'search';
+    const provider = tool === 'search' ? ctx.web.search : ctx.web.fetch;
+    if (provider !== 'none') {
+      // The card must show what the tool receives: anything it cannot show whole is refused, never asked.
+      if (call.input.kind !== 'object' || !webArgsShowable(call.input.value)) return refuse('arguments-unreadable', 8);
+      if (!canReject) return { kind: 'cancel', answer: CANCELLED, cause: 'tool-refused', cancelTurn: true, row: 2 };
+      return { kind: 'ask', ask: { tool, provider, input: call.input.value }, row: 9 };
+    }
   }
   if (web) {
     return { kind: 'approve', answer: selected(ALLOW_ONCE_OPTION_ID), row: 6 };
   }
   return { kind: 'approve', answer: selected(ALLOW_ONCE_OPTION_ID), row: 7 };
+}
+
+/** An argument as the card shows it: a text as it is, any other value as its JSON text. */
+function argText(value: unknown): string {
+  if (typeof value === 'string') return value;
+  try {
+    return JSON.stringify(value) ?? String(value);
+  } catch {
+    return String(value);
+  }
+}
+
+function webArgsShowable(input: Record<string, unknown>): boolean {
+  let total = 0;
+  for (const [name, value] of Object.entries(input)) total += name.length + argText(value).length;
+  return total <= SHOWN_COMMAND_MAX;
+}
+
+/** The note the model gets when the user did not allow the call. */
+export function webDeniedNote(tool: WebAsk['tool']): string {
+  return tool === 'search' ? WEB_SEARCH_DENIED_NOTE : WEB_FETCH_DENIED_NOTE;
+}
+
+/**
+ * The card of a {@link WebAsk}: the query (search) or address (fetch) when it is a text, then every other argument in
+ * the order the tool receives them, each whole, redacted, hidden characters shown. `host`: the site a fetch opens, as
+ * the URL parser reads the address; null for a search or an address it cannot read.
+ */
+export function webInteraction(
+  id: string,
+  toolCallId: string,
+  ask: WebAsk,
+  needles: readonly string[],
+): Omit<WebInteraction, 'openedAt'> {
+  const shown = (text: string): string => visibleText(redactText(text, needles));
+  const mainKey = ask.tool === 'search' ? 'query' : 'url';
+  const main = ask.input[mainKey];
+  const other: WebInteraction['other'] = [];
+  for (const [name, value] of Object.entries(ask.input)) {
+    if (name === mainKey && typeof main === 'string') continue;
+    other.push({ name: shown(name), value: shown(argText(value)) });
+  }
+  let host: string | null = null;
+  if (ask.tool === 'fetch' && typeof main === 'string' && URL.canParse(main)) host = new URL(main).hostname;
+  return {
+    id,
+    kind: 'web',
+    toolCallId,
+    tool: ask.tool,
+    provider: ask.provider,
+    host: host === null ? null : shown(host),
+    main: typeof main === 'string' ? shown(main) : null,
+    other,
+  };
 }
 
 /** The args of a `workflow` call that starts the PDF tool by name, as the model sent them. */

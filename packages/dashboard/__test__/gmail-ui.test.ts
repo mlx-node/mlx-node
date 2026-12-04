@@ -64,6 +64,7 @@ function state(change: Partial<GmailState> = {}): GmailState {
     checkedAt: 1,
     useInChat: true,
     useInWork: true,
+    askBeforeWeb: true,
     signIn: null,
     lastSignIn: null,
     cleanupPending: false,

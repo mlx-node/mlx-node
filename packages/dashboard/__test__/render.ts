@@ -141,6 +141,7 @@ export const READY_CHAT_HOST: ChatHostState = {
     checkedAt: null,
     useInChat: false,
     useInWork: false,
+    askBeforeWeb: true,
     signIn: null,
     lastSignIn: null,
     cleanupPending: false,

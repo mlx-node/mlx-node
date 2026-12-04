@@ -102,6 +102,13 @@ describe('Gmail routes', () => {
       code: 'E_CONFLICT',
       reason: 'not-connected',
     });
+    expect(await rt.call({ method: 'PUT', path: '/api/gmail/switches', body: { askBeforeWeb: 1 } })).toMatchObject({
+      code: 'E_BAD_REQUEST',
+    });
+    expect(await rt.call({ method: 'PUT', path: '/api/gmail/switches', body: { askBeforeWeb: false } })).toMatchObject({
+      code: 'E_CONFLICT',
+      reason: 'not-connected',
+    });
     expect(await rt.call({ method: 'POST', path: '/api/gmail/connect', body: { x: 1 } })).toMatchObject({
       code: 'E_BAD_REQUEST',
     });

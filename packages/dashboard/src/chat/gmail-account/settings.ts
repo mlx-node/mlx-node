@@ -1,6 +1,6 @@
 /**
  * `ROOT/gmail.json` (0600): whether Gmail is connected, the account email, the granted scopes, the last check and the
- * two switches. No token and no part of one. A missing or unreadable file reads as the defaults.
+ * switches. No token and no part of one. A missing or unreadable file reads as the defaults.
  */
 
 import { readFile } from 'node:fs/promises';
@@ -18,6 +18,11 @@ export interface GmailSettings {
   useInChat: boolean;
   useInWork: boolean;
   /**
+   * Chat: a web call of a conversation that read mail waits for the user. On by default; Connect, Disconnect and the
+   * end of access set it on again. Only the person turns it off (the switch, or Always allow on a web card).
+   */
+  askBeforeWeb: boolean;
+  /**
    * Disconnected, but the grant may still be live: Google has not confirmed the revoke, or the refresh token is still
    * in the secret store. Never set while connected.
    */
@@ -34,6 +39,7 @@ export function defaultGmailSettings(): GmailSettings {
     checkedAt: null,
     useInChat: false,
     useInWork: false,
+    askBeforeWeb: true,
     cleanup: false,
   };
 }
@@ -79,6 +85,7 @@ export function parseGmailSettings(text: string): GmailSettings {
   s.checkedAt = typeof r.checkedAt === 'number' && Number.isFinite(r.checkedAt) ? r.checkedAt : null;
   s.useInChat = s.connected && r.useInChat === true;
   s.useInWork = s.connected && r.useInWork === true;
+  s.askBeforeWeb = r.askBeforeWeb !== false;
   s.cleanup = !s.connected && r.cleanup === true;
   return s;
 }
@@ -101,6 +108,7 @@ export async function writeGmailSettings(path: string, settings: GmailSettings):
     checkedAt: settings.checkedAt,
     useInChat: settings.useInChat,
     useInWork: settings.useInWork,
+    askBeforeWeb: settings.askBeforeWeb,
     cleanup: settings.cleanup,
   };
   await writeFileAtomic(path, `${JSON.stringify(clean)}\n`);

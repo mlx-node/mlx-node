@@ -59,6 +59,8 @@ export interface GmailState {
   checkedAt: number | null;
   useInChat: boolean;
   useInWork: boolean;
+  /** Chat asks before each web search or page after it read mail (Settings and the web card's Always allow). */
+  askBeforeWeb: boolean;
   /** The browser sign-in in progress (Connect, or Allow sending while connected); null when none. */
   signIn: GmailSignIn | null;
   /** How the last sign-in ended; null before any in this app run. */
@@ -81,6 +83,7 @@ export interface GmailSignInReply {
 export interface GmailSwitchesInput {
   useInChat?: boolean;
   useInWork?: boolean;
+  askBeforeWeb?: boolean;
 }
 
 /** The draft the user sends: the card's fields as the user left them. */

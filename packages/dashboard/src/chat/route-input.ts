@@ -483,6 +483,8 @@ export function queuePatchInput(body: unknown): QueuePatchInput {
 
 export type InteractionAnswerInput =
   | { optionId: string; note?: string }
+  /** Chat: a web card's answer. `always` also turns the Gmail setting "Ask before web search" off. */
+  | { web: 'allow' | 'always' | 'deny' }
   /** "Never allow" on a command card: the scope of words the card offered. */
   | { never: 'short' | 'exact' }
   | { decision: 'approved' | 'rejected'; feedback?: string }
@@ -551,6 +553,13 @@ export function interactionInput(body: unknown): InteractionAnswerInput {
     const record = exactBody(body, { never: 'string' }, ['never']);
     if (record.never !== 'short' && record.never !== 'exact') throw bad('Field "never" must be "short" or "exact".');
     return { never: record.never };
+  }
+  if (typeof body === 'object' && body !== null && Object.hasOwn(body, 'web')) {
+    const record = exactBody(body, { web: 'string' }, ['web']);
+    if (record.web !== 'allow' && record.web !== 'always' && record.web !== 'deny') {
+      throw bad('Field "web" must be "allow", "always" or "deny".');
+    }
+    return { web: record.web };
   }
   if (typeof body === 'object' && body !== null && Object.hasOwn(body, 'mcp')) {
     const record = exactBody(body, { mcp: 'string', values: 'array' }, ['mcp']);
@@ -870,14 +879,15 @@ export function providerSelectionInput(body: unknown): ProviderSelectionInput {
   return input;
 }
 
-/** `PUT /api/gmail/switches`: `{useInChat?, useInWork?}`, each a boolean, at least one. */
+/** `PUT /api/gmail/switches`: `{useInChat?, useInWork?, askBeforeWeb?}`, each a boolean, at least one. */
 export function gmailSwitchesInput(body: unknown): GmailSwitchesInput {
-  const record = exactBody(body, { useInChat: 'boolean', useInWork: 'boolean' }, []);
+  const record = exactBody(body, { useInChat: 'boolean', useInWork: 'boolean', askBeforeWeb: 'boolean' }, []);
   const input: GmailSwitchesInput = {};
   if (Object.hasOwn(record, 'useInChat')) input.useInChat = record.useInChat as boolean;
   if (Object.hasOwn(record, 'useInWork')) input.useInWork = record.useInWork as boolean;
-  if (input.useInChat === undefined && input.useInWork === undefined) {
-    throw bad('Field "useInChat" or "useInWork" is required.');
+  if (Object.hasOwn(record, 'askBeforeWeb')) input.askBeforeWeb = record.askBeforeWeb as boolean;
+  if (input.useInChat === undefined && input.useInWork === undefined && input.askBeforeWeb === undefined) {
+    throw bad('Field "useInChat", "useInWork" or "askBeforeWeb" is required.');
   }
   return input;
 }

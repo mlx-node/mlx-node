@@ -44,6 +44,10 @@ export const GMAIL = {
   useInChatNote: 'Chat can search, read and draft mail.',
   useInWork: 'Use in Work',
   useInWorkNote: 'The Work agent can search, read and draft mail.',
+  askBeforeWeb: 'Ask before web search',
+  askBeforeWebOn: 'After Chat reads your mail, it shows each web search and page before it is sent.',
+  askBeforeWebOff:
+    'Off: Chat searches the web after reading mail with no check. A harmful email could make it send your mail text.',
   switchFailed: 'The Gmail setting could not be saved. Try again.',
   disconnect: 'Disconnect',
   disconnectTitle: 'Disconnect {email}?',
@@ -145,9 +149,38 @@ export const GMAIL = {
   unread: 'Unread',
   attachments: 'Attachments: {names}',
   noSubject: '(no subject)',
-  /** What the model is told for a web call after it read mail; pinned equal to `WEB_OFF_NOTE` of the host. */
-  webOffNote: 'Web search is off in this conversation because it read your mail.',
-  webOffLabel: 'Web search off',
+  /**
+   * What the model is told when the user did not allow a web search or a page after a mail read; pinned equal to the
+   * host's `WEB_SEARCH_DENIED_NOTE` and `WEB_FETCH_DENIED_NOTE`. The thread shows no row for them: the web row says it.
+   */
+  webDeniedNotes: [
+    'The user did not allow this web search. Do not try it again. Answer without it.',
+    'The user did not allow opening this page. Do not try it again. Answer without it.',
+  ],
+
+  // The card of a web call after a mail read (Chat).
+  webAsk: {
+    titleSearch: 'Search the web with {provider}',
+    titleFetch: 'Open a page on {host}',
+    titleFetchNoHost: 'Open a page with {provider}',
+    reasonSearch: 'This conversation read your mail. Check that nothing from your mail is in this search.',
+    reasonFetch: 'This conversation read your mail. Check that nothing from your mail is in this address.',
+    query: 'Query',
+    address: 'Address',
+    arguments: 'Also sent',
+    sentTo: 'Sent to {provider}',
+    note: 'Nothing is sent until you choose.',
+    deny: "Don't allow",
+    allowOnce: 'Allow once',
+    more: 'More ways to allow',
+    alwaysMenu: 'Always allow web search after mail…',
+    alwaysText:
+      'Always allow stops these checks in every conversation. A harmful email could then make the model put your mail text in a web search. You can turn the checks on again in Settings › Integrations › Gmail.',
+    back: 'Back',
+    always: 'Always allow',
+    status: 'Chat asks before it searches the web. Check what it will send.',
+    needs: 'Web search after mail',
+  },
   errors: {
     'needs-token': 'Gmail access ended. Connect again to use Gmail.',
     'no-access': 'Gmail refused this request. The model was told.',

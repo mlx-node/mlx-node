@@ -132,7 +132,7 @@ export interface FakeHostOptions {
   /** Work: what the host reads for the `pdf` of a `read-pdf` launch. */
   pdfFacts?: AgentHostOptions['pdfFacts'];
   onRuleDenied?: AgentHostListener['onRuleDenied'];
-  onWebOff?: AgentHostListener['onWebOff'];
+  onWebDenied?: AgentHostListener['onWebDenied'];
   /** Gmail: the source the host asks whether a session gets `mlx_gmail` (its server then is `gmailServer`). */
   gmail?: AgentHostOptions['gmail'];
   /** Added to the Work environment (`CDPATH`, …). */
@@ -303,7 +303,7 @@ export async function fakeHost(name: string, options: FakeHostOptions = {}): Pro
       ...(options.onModeMarked === undefined ? {} : { onModeMarked: options.onModeMarked }),
       ...(options.onModeWithdrawn === undefined ? {} : { onModeWithdrawn: options.onModeWithdrawn }),
       ...(options.onRuleDenied === undefined ? {} : { onRuleDenied: options.onRuleDenied }),
-      ...(options.onWebOff === undefined ? {} : { onWebOff: options.onWebOff }),
+      ...(options.onWebDenied === undefined ? {} : { onWebDenied: options.onWebDenied }),
       onState: (s) => events.states.push(s),
       onUpdate: (sessionId, line) => {
         events.updates.push({ sessionId, line });
@@ -422,6 +422,8 @@ export async function storedWhen(
 }
 
 export interface FakeServiceOptions {
+  /** Gmail of the service (default: none, Gmail reads as unavailable). */
+  gmail?: ChatServiceOptions['gmail'];
   mutate?: (scenario: Json) => void;
   /** Built over the service's own paths; default: the memory store with no key. */
   providers?: (paths: ChatPaths) => ProvidersService;
@@ -556,6 +558,7 @@ export function fakeService(name: string, options: FakeServiceOptions = {}): Fak
       ...(options.now === undefined ? {} : { now: options.now }),
       ...(options.readTraceCalls === undefined ? {} : { readTraceCalls: options.readTraceCalls }),
       ...(options.contextSizes === undefined ? {} : { contextSizes: options.contextSizes }),
+      ...(options.gmail === undefined ? {} : { gmail: options.gmail }),
     });
   const records = (): Json[] => {
     try {

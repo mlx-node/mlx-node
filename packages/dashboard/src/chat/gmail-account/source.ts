@@ -18,4 +18,9 @@ export interface GmailSource {
   fresh(): Promise<void>;
   /** Redaction needles: the refresh and access tokens, current and replaced, and the client secret. */
   secretNeedles(): string[];
+  /**
+   * Chat: a web call of a conversation that read mail waits for the user (the setting "Ask before web search"; on by
+   * default, and again after Disconnect).
+   */
+  asksBeforeWeb(): boolean;
 }

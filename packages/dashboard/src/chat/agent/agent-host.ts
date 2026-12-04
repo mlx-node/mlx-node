@@ -124,6 +124,7 @@ import {
   type ModelSwitch,
   type ModelThinking,
   type PermissionInteraction,
+  type WebInteraction,
   type RecapEnd,
   type RecapState,
   type RewindFileState,
@@ -198,6 +199,9 @@ import {
   shellCommand,
   showableWhole,
   shownCut,
+  webDeniedNote,
+  webInteraction,
+  type WebAsk,
   turnOutcome,
   workGmailAnswer,
   workInteraction,
@@ -648,8 +652,8 @@ export interface AgentHostListener {
   onModeWithdrawn?(sessionId: string, mark: AllowedMark): void;
   /** Work: a never-allow rule denied a call with no card; `noted`: the agent got the rule's note and goes on. */
   onRuleDenied?(sessionId: string, denied: RuleDeny): void;
-  /** Chat: a web call of a conversation that read mail was denied with `WEB_OFF_NOTE`; the agent goes on. */
-  onWebOff?(sessionId: string): void;
+  /** Chat: the user did not allow a web call of a conversation that read mail; the agent got `note` and goes on. */
+  onWebDenied?(sessionId: string, note: string): void;
 }
 
 export interface AgentHostOptions {
@@ -1099,6 +1103,8 @@ export class AgentHost {
   private readonly questionCalls = new WeakMap<TurnRecord | WakeRecord, number>();
   /** Work: the agent's own request behind each open question card; its texts are the reply's keys. */
   private readonly questionRequests = new WeakMap<Interaction, QuestionRequest>();
+  /** Chat: the call each open web card is about. */
+  private readonly webAsks = new WeakMap<Interaction, WebAsk>();
   /** Work: the words a never-allow answer to an open command card would keep, as the command holds them. */
   private readonly neverOffers = new WeakMap<Interaction, NeverOffer>();
   /** Work: never-allow rule hits of each typed turn, wake turn or run so far. */
@@ -2019,13 +2025,52 @@ export class AgentHost {
   }
 
   /**
+   * Chat: the user's answer to a web card. `allow`: `allow-once` (the `mlx_web` server still checks a fetch address
+   * against the ledger); `deny`: `reject-once` with the note that the user did not allow it, so the turn goes on.
+   */
+  answerWeb(sessionId: string, interactionId: string, choice: 'allow' | 'deny'): void {
+    const session = this.sessions.get(sessionId);
+    const open = session?.interactions.get(interactionId);
+    if (session === undefined || open === undefined || open.interaction.kind !== 'web') {
+      throw new InteractionError('not-found');
+    }
+    if (choice === 'deny') {
+      this.denyWeb(session, interactionId, open, 'answered');
+      return;
+    }
+    if (session.ledgerDirty) this.saveLedger(session);
+    this.settleInteraction(session, interactionId, ALLOW_ONCE_ANSWER, 'answered');
+  }
+
+  /** Chat: the web card is answered "not allowed": the agent skips the call, reads the note and goes on. */
+  private denyWeb(
+    session: HostSession,
+    interactionId: string,
+    open: OpenInteraction,
+    reason: 'answered' | 'expired',
+  ): void {
+    const ask = this.webAsks.get(open.interaction);
+    const note = ask === undefined ? null : webDeniedNote(ask.tool);
+    const answer = note === null ? null : noteAnswer(REJECT_ONCE_OPTION_ID, note);
+    if (note === null || answer === null) {
+      this.settleInteraction(session, interactionId, open.withdrawn, reason);
+      return;
+    }
+    this.settleInteraction(session, interactionId, answer, reason);
+    this.opts.listener?.onWebDenied?.(session.id, note);
+  }
+
+  /**
    * Nobody can answer (the window is gone): every open permission request is denied, which ends a typed turn that
-   * owns it as `denied`, and every open plan is withdrawn.
+   * owns it as `denied`, a Chat web card is denied with its note (the answer goes on without it), and every open plan
+   * is withdrawn.
    */
   denyOpen(): void {
     for (const session of this.sessions.values()) {
       for (const [id, open] of session.interactions) {
-        if (open.interaction.kind === 'permission') {
+        if (open.interaction.kind === 'web') {
+          this.denyWeb(session, id, open, 'expired');
+        } else if (open.interaction.kind === 'permission') {
           const deny = open.interaction.options.some((o) => o.optionId === REJECT_ONCE_OPTION_ID);
           this.recordDenied(session, open.owner);
           const result = deny ? { outcome: { outcome: 'selected', optionId: REJECT_ONCE_OPTION_ID } } : open.withdrawn;
@@ -4532,7 +4577,7 @@ export class AgentHost {
         this.cancelUnknownTurns();
         return { result: { outcome: { outcome: 'cancelled' } } };
       }
-      if (this.mode === 'chat') return { result: this.chatPermission(req) };
+      if (this.mode === 'chat') return { result: await this.chatPermission(req) };
       return { result: await this.workPermission(proc, req) };
     }
     if (method === '_x.ai/exit_plan_mode') {
@@ -4560,30 +4605,38 @@ export class AgentHost {
     queueMicrotask(() => queueMicrotask(() => this.cancelTurn(session, cause)));
   }
 
-  /** The reply to a Chat permission request: `{outcome}`, or a deny with a note the agent reads as the user's. */
-  private chatPermission(req: PermissionRequest): Record<string, unknown> {
+  /**
+   * The reply to a Chat permission request: `{outcome}`, or the user's answer to a web card ({@link chatWebAsk}).
+   */
+  private chatPermission(req: PermissionRequest): Record<string, unknown> | Promise<unknown> {
     const session = this.sessions.get(req.sessionId);
+    const web = session?.web;
     const decision = decideChatPermission(req, {
       sessionGuarded: session?.guarded === true && session.turn !== null,
       approvals: session?.turn?.approvals ?? 0,
       gmailApprovals: session?.turn?.gmailApprovals ?? 0,
       mailRead: session?.mailRead === true,
+      askBeforeWeb: this.opts.gmail?.asksBeforeWeb() ?? true,
+      web: {
+        search: web === undefined || web.searchKey === '' ? 'none' : web.searchProvider,
+        fetch: web === undefined || web.fetchKey === '' ? 'none' : web.fetchProvider,
+      },
     });
     if (decision.kind === 'approve') {
       if (session?.turn != null) {
         if (gmailCall(req) !== null) session.turn.gmailApprovals += 1;
         else session.turn.approvals += 1;
-        // From the approval on, the result can be in the context: no later web call may carry it out.
+        // From the approval on, the result can be in the context: no later web call may carry it out unasked.
         if (mailReadCall(req)) session.mailRead = true;
       }
       if (session?.ledgerDirty === true) this.saveLedger(session);
       return { outcome: decision.answer };
     }
-    if (decision.kind === 'web-off') {
-      if (session?.turn != null) session.turn.approvals += 1;
-      this.opts.listener?.onWebOff?.(req.sessionId);
-      return decision.answer;
+    if (decision.kind === 'ask' && session?.turn != null) {
+      session.turn.approvals += 1;
+      return this.chatWebAsk(session, session.turn, req, decision.ask);
     }
+    if (decision.kind === 'ask') return PERMISSION_CANCELLED;
     if (session?.turn != null) {
       if (session.turn.recorded === null) session.turn.recorded = decision.cause;
       if (decision.cancelTurn) this.cancelTurnLater(session, decision.cause);
@@ -4600,6 +4653,30 @@ export class AgentHost {
       );
     }
     return { outcome: decision.answer };
+  }
+
+  /**
+   * Chat: a web call of a conversation that read mail opens a card owned by the typed turn and waits for the user
+   * ({@link answerWeb}). Nothing allows it by default: Stop, the turn's cap, the session going, the process stopping
+   * and the agent no longer waiting withdraw it (`cancelled`); no window for {@link denyOpen} denies it with the note.
+   * Each call opens its own card.
+   */
+  private chatWebAsk(session: HostSession, turn: TurnRecord, req: PermissionRequest, ask: WebAsk): Promise<unknown> {
+    const interaction: WebInteraction = {
+      ...webInteraction(randomUUID(), req.toolCallId, ask, this.cardNeedles()),
+      openedAt: this.now(),
+    };
+    this.webAsks.set(interaction, ask);
+    return this.openInteraction(
+      session,
+      interaction,
+      PERMISSION_CANCELLED,
+      { kind: 'turn', turn },
+      {
+        session: session.id,
+        id: req.toolCallId,
+      },
+    );
   }
 
   /**

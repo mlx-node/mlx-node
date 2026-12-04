@@ -50,7 +50,7 @@ import {
   READ_PDF_WORKFLOW,
   readPdfCommand,
 } from './agent/pdf-tool.js';
-import { WEB_OFF_NOTE, type PdfFacts } from './agent/permissions.js';
+import type { PdfFacts } from './agent/permissions.js';
 import { ALLOW_ONCE_OPTION_ID, type ChatPromptSkills, REJECT_ONCE_OPTION_ID } from './agent/profiles.js';
 import { tempRoots, type AllowedRoot } from './agent/roots.js';
 import { UNLOAD_MAX_MS, unloadModels } from './agent/select-model.js';
@@ -473,6 +473,7 @@ const GMAIL_UNAVAILABLE: GmailState = {
   checkedAt: null,
   useInChat: false,
   useInWork: false,
+  askBeforeWeb: true,
   signIn: null,
   lastSignIn: null,
   cleanupPending: false,
@@ -2384,10 +2385,26 @@ export class ChatService {
     return {};
   }
 
-  /** An MCP form the host refused comes back as `fields`; its card stays open. */
+  /**
+   * An MCP form the host refused comes back as `fields`; its card stays open. Chat has only web cards: Always allow
+   * saves the Gmail setting first (a failed save leaves the card open), then allows the call.
+   */
   async answer(id: string, interactionId: string, input: InteractionAnswerInput): Promise<InteractionAnswerResult> {
     const conversation = await this.known(id);
-    if (conversation.info.mode === 'chat') throw ApiError.notFound('No such request.');
+    if (conversation.info.mode === 'chat') {
+      const host = this.hosts.chat;
+      if (!('web' in input) || !host.openInteractions(id).some((i) => i.id === interactionId && i.kind === 'web')) {
+        throw ApiError.notFound('No such request.');
+      }
+      if (input.web === 'always') {
+        const gmail = this.opts.gmail;
+        if (gmail === undefined) throw ApiError.notFound('No such request.');
+        await gmail.allowWebAlways();
+      }
+      host.answerWeb(id, interactionId, input.web === 'deny' ? 'deny' : 'allow');
+      return {};
+    }
+    if ('web' in input) throw ApiError.notFound('No such request.');
     if ('never' in input) return this.answerNever(conversation, interactionId, input.never);
     if ('mcp' in input) {
       const fields = this.hosts.work.answerElicit(id, interactionId, input);
@@ -3312,9 +3329,10 @@ export class ChatService {
     }
   }
 
-  /** Open Work requests while no window holds the host stream: denied once {@link PAGE_GONE_MS} passed. */
+  /** Open requests while no window holds the host stream: denied once {@link PAGE_GONE_MS} passed. */
   private watchPage(): void {
-    const waiting = this.hostSinks.size === 0 && !this.closed && this.hosts.work.hasOpenInteractions();
+    const open = this.hosts.work.hasOpenInteractions() || this.hosts.chat.hasOpenInteractions();
+    const waiting = this.hostSinks.size === 0 && !this.closed && open;
     if (!waiting) {
       if (this.pageGoneTimer !== null) clearTimeout(this.pageGoneTimer);
       this.pageGoneTimer = null;
@@ -3323,7 +3341,10 @@ export class ChatService {
     if (this.pageGoneTimer !== null) return;
     this.pageGoneTimer = setTimeout(() => {
       this.pageGoneTimer = null;
-      if (this.hostSinks.size === 0) this.hosts.work.denyOpen();
+      if (this.hostSinks.size === 0) {
+        this.hosts.work.denyOpen();
+        this.hosts.chat.denyOpen();
+      }
     }, this.opts.pageGoneMs ?? PAGE_GONE_MS);
     this.pageGoneTimer.unref?.();
   }
@@ -3891,8 +3912,9 @@ export class ChatService {
       onModeMarked: (id, mark) => this.modeMarked(id, mark),
       onModeWithdrawn: (id, mark) => this.modeWithdrawn(id, mark),
       onRuleDenied: (id, denied) => void this.ruleDenied(id, denied),
-      // Chat: the row of what the model was told; the agent keeps the note in the session and sends no live copy.
-      onWebOff: (id) => conv(id)?.noteSent(WEB_OFF_NOTE),
+      // Chat: what the model was told of a web call the user did not allow; the agent keeps the note in the session
+      // and sends no live copy.
+      onWebDenied: (id, note) => conv(id)?.noteSent(note),
       onCold: (ids) => {
         for (const id of ids) {
           const c = conv(id);

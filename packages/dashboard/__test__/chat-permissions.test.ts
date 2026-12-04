@@ -84,7 +84,15 @@ function bash(command: string): PermissionRequest {
 }
 
 function ctx(over: Partial<ChatPermissionContext> = {}): ChatPermissionContext {
-  return { sessionGuarded: true, approvals: 0, gmailApprovals: 0, mailRead: false, ...over };
+  return {
+    sessionGuarded: true,
+    approvals: 0,
+    gmailApprovals: 0,
+    mailRead: false,
+    askBeforeWeb: true,
+    web: { search: 'exa', fetch: 'firecrawl' },
+    ...over,
+  };
 }
 
 const allow = { outcome: 'selected', optionId: 'allow-once' };

@@ -4,7 +4,7 @@
  * Keychain that does not answer, Send with reply headers and its record, Discard, Disconnect, quit, and redaction.
  */
 
-import { lstatSync, mkdtempSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -171,9 +171,17 @@ function tokensOnDisk(root: string): string[] {
   const found: string[] = [];
   for (const name of readdirSync(root, { recursive: true }).map(String)) {
     const path = join(root, name);
-    const info = lstatSync(path);
     if (name.endsWith('access-token')) found.push(name);
-    else if (info.isFile() && readFileSync(path, 'utf8').includes('ya29.')) found.push(name);
+    // A settings write of a background refresh may rename its temp file away between the listing and the read.
+    if (!existsSync(path) || name.endsWith('access-token')) continue;
+    let text: string;
+    try {
+      if (!lstatSync(path).isFile()) continue;
+      text = readFileSync(path, 'utf8');
+    } catch {
+      continue;
+    }
+    if (text.includes('ya29.')) found.push(name);
   }
   return found;
 }
@@ -612,6 +620,56 @@ describe('Send, Discard, Disconnect', () => {
       email: null,
     });
     expect(await reason(h.service.send('c', 'k', { to: 'a@b.co', subject: 's', body: 'b' }))).toBe('not-connected');
+  });
+});
+
+describe('Ask before web search', () => {
+  it('is on by default; Always allow turns it off, saved, and a new run reads it', async () => {
+    const h = harness();
+    await connected(h);
+    expect((await h.service.read()).askBeforeWeb).toBe(true);
+    expect(h.service.asksBeforeWeb()).toBe(true);
+    expect((await h.service.allowWebAlways()).askBeforeWeb).toBe(false);
+    expect(h.service.asksBeforeWeb()).toBe(false);
+    expect(JSON.parse(readFileSync(join(h.root, 'gmail.json'), 'utf8'))).toMatchObject({ askBeforeWeb: false });
+    await h.service.close();
+
+    const again = harness({ secrets: h.secrets }, h.root);
+    expect((await again.service.read()).askBeforeWeb).toBe(false);
+    expect(again.service.asksBeforeWeb()).toBe(false);
+    await again.service.close();
+  });
+
+  it('the switch turns it on and off; Disconnect and a new Connect set it on again', async () => {
+    const h = harness();
+    await connected(h);
+    expect(await h.service.setSwitches({ askBeforeWeb: false })).toMatchObject({
+      askBeforeWeb: false,
+      useInChat: true,
+    });
+    expect(await h.service.setSwitches({ askBeforeWeb: true })).toMatchObject({ askBeforeWeb: true });
+    await h.service.allowWebAlways();
+    expect((await h.service.disconnect()).askBeforeWeb).toBe(true);
+    expect(h.service.asksBeforeWeb()).toBe(true);
+    expect(JSON.parse(readFileSync(join(h.root, 'gmail.json'), 'utf8'))).toMatchObject({ askBeforeWeb: true });
+
+    // Always allow while disconnected: the next Connect still starts with the checks on.
+    await h.service.allowWebAlways();
+    expect(h.service.asksBeforeWeb()).toBe(false);
+    await connected(h);
+    expect((await h.service.read()).askBeforeWeb).toBe(true);
+    await h.service.close();
+  });
+
+  it('a save that fails leaves it on', async () => {
+    const h = harness();
+    await connected(h);
+    const file = join(h.root, 'gmail.json');
+    rmSync(file);
+    mkdirSync(file);
+    await expect(h.service.allowWebAlways()).rejects.toBeInstanceOf(ApiError);
+    expect(h.service.asksBeforeWeb()).toBe(true);
+    await h.service.close();
   });
 });
 
