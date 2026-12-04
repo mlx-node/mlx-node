@@ -1,10 +1,11 @@
-import { GitBranch, RefreshCw } from 'lucide-react';
+import { Ellipsis, FileArchive, GitBranch, RefreshCw } from 'lucide-react';
 import { type ReactElement, useEffect, useMemo, useState } from 'react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 
 import { ButtonLink } from '../components/arc-x/button-link/button-link';
 import { IconButton } from '../components/arc-x/icon-button/icon-button';
 import { KeyValue, type KeyValueItem } from '../components/arc-x/key-value/key-value';
+import { Menu, MenuItem } from '../components/arc-x/menu/menu';
 import { ModelBadge } from '../components/arc-x/model-badge/model-badge';
 import { Panel } from '../components/arc-x/panel/panel';
 import { PathText } from '../components/arc-x/path-text/path-text';
@@ -12,6 +13,7 @@ import { Alert } from '../components/arc/alert/alert';
 import { Badge } from '../components/arc/badge/badge';
 import { ExpandableText } from '../components/arc/expandable-text/expandable-text';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '../components/arc/tabs/tabs';
+import { ExportSheet } from '../components/export-sheet';
 import {
   isAppConversation,
   locked,
@@ -22,6 +24,7 @@ import {
 } from '../components/session-dialogs';
 import { Transcript } from '../components/transcript';
 import { CHAT } from '../lib/chat-strings';
+import { EXPORT } from '../lib/export-strings';
 import { formatNumber, formatRelativeTime } from '../lib/format';
 import {
   AGENT_MESSAGES,
@@ -263,6 +266,8 @@ export default function SessionDetail(): ReactElement {
     },
   );
 
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [exportOpen, setExportOpen] = useState(false);
   const parent = session?.parent ?? null;
   const resumeCommand = data?.resumeCommand;
   const commands = useMemo((): AppCommand[] => {
@@ -282,6 +287,8 @@ export default function SessionDetail(): ReactElement {
         group: 'Session',
         run: () => void navigate(openInChatUrl(session.id)),
       });
+    if (isAppConversation(session.origin))
+      list.push({ id: 'session:export', label: EXPORT.palette, group: 'Session', run: () => setExportOpen(true) });
     if (!locked(session)) {
       list.push(
         { id: 'session:rename', label: 'Rename session…', group: 'Session', run: () => handles.rename() },
@@ -395,6 +402,29 @@ export default function SessionDetail(): ReactElement {
               onDeleted={onDeleted}
               onConflict={reload}
             />
+            {isAppConversation(session.origin) ? (
+              <Menu
+                label={EXPORT.sessionMenu}
+                open={menuOpen}
+                onOpenChange={setMenuOpen}
+                side="bottom"
+                align="end"
+                trigger={
+                  <IconButton
+                    label={EXPORT.sessionMenu}
+                    variant="secondary"
+                    icon={<Ellipsis size={16} strokeWidth={1.75} />}
+                  />
+                }
+              >
+                <MenuItem
+                  icon={<FileArchive size={14} strokeWidth={1.75} />}
+                  label={EXPORT.menu}
+                  note={EXPORT.menuNote}
+                  onSelect={() => setExportOpen(true)}
+                />
+              </Menu>
+            ) : null}
             <IconButton
               label="Refresh"
               variant="secondary"
@@ -405,6 +435,14 @@ export default function SessionDetail(): ReactElement {
           </>
         }
       />
+      {isAppConversation(session.origin) ? (
+        <ExportSheet
+          key={`export:${session.id}`}
+          sessionId={session.id}
+          open={exportOpen}
+          onOpenChange={setExportOpen}
+        />
+      ) : null}
 
       <Panel ariaLabel="Session details">
         <div className="grid min-w-0 gap-3">

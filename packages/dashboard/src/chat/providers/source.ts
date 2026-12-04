@@ -12,10 +12,14 @@ export interface ProviderSource {
   chatWeb(): ChatWebEnv;
   /** Key variables of the selected providers for the Work agent env (name → key). */
   workKeys(): Record<string, string>;
-  /** Installed and verified provider skill folders for Work sessions. */
+  /** Installed and verified skill folders for Work sessions: the Portato help bundle first, then the providers. */
   workPluginDirs(): string[];
   /** Redaction needles: every current and retired provider key. */
   secretNeedles(): string[];
+  /** Every provider's key store answered: `secretNeedles` misses no current key. */
+  keysKnown(): boolean;
+  /** While a key store is marked down, reads every provider again (each read bounded), as `GET /api/providers` does. */
+  refreshKeys(): Promise<void>;
   /** The same keys with their provider, for the printed-key check of Work tool output. */
   keyNeedles(): Array<{ provider: ProviderId; key: string }>;
   /** A web tool result said the provider rejected `key` or has no credit; ignored when `key` is no longer current. */

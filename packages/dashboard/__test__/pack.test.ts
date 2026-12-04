@@ -60,6 +60,10 @@ const JS_URL_PREFIXES = [
   'https://api-dashboard.search.brave.com',
   'https://www.firecrawl.dev/app',
   'https://cli.github.com',
+  // What's new: Full changelog.
+  'https://portato.si/changelog',
+  // Export for debug: Open an issue.
+  'https://github.com/mlx-node/mlx-node/issues/new',
 ];
 
 function endsWith(name: string, suffix: string): boolean {
@@ -288,6 +292,8 @@ describe('dashboard npm pack ships the SPA', () => {
     expect(packed).toContain('skills/manifest.json');
     expect(packed).toContain('skills/own/chat-web/skills/web-tools/SKILL.md');
     expect(packed).toContain('skills/own/deepseek/skills/deepseek-search/SKILL.md');
+    expect(packed).toContain('skills/own/portato/skills/portato-help/SKILL.md');
+    expect(packed.some((p) => p.startsWith('skills/own/portato/skills/portato-help/references/'))).toBe(true);
     for (const vendor of ['exa', 'brave', 'firecrawl']) {
       expect(packed).toContain(`skills/vendor/${vendor}/LICENSE`);
       expect(packed).toContain(`skills/vendor/${vendor}/PROVENANCE.md`);
@@ -352,6 +358,8 @@ describe('dashboard npm pack ships the SPA', () => {
       'tailwindcss',
       'Arc',
       'Arc Pro activity terrain',
+      'Arc Pro feature launch',
+      'Arc Pro trial banner',
       'TOML grammar',
       'YAML grammar',
     ]) {

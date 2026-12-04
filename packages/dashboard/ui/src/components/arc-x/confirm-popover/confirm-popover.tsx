@@ -54,7 +54,7 @@ export type ConfirmTrigger =
       label: string;
       icon?: ReactNode;
       size?: 'sm' | 'md';
-      variant?: 'secondary' | 'ghost' | 'danger';
+      variant?: 'primary' | 'secondary' | 'ghost' | 'danger';
       /** `aria-keyshortcuts`: the key that opens it from its place. */
       keys?: string;
     }

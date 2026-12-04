@@ -12,6 +12,7 @@ import {
   PanelLeft,
   RefreshCw,
   RotateCcw,
+  Sparkles,
   Scale,
   SquareTerminal,
   Sun,
@@ -30,6 +31,7 @@ import { tildePath } from '../lib/paths';
 import { isoMs, sessionTitle } from '../lib/sessions';
 import { SETTINGS } from '../lib/settings-strings';
 import type { LocalModel, SessionRow } from '../lib/types';
+import { WHATS_NEW } from '../lib/whats-new-strings';
 import type { ThemePreference } from '../theme/theme';
 import { NAV_ROUTES } from './routes';
 
@@ -90,6 +92,8 @@ export interface GlobalCommandDeps {
   setTheme: (preference: ThemePreference) => void;
   resetColors: () => void;
   resetFonts: () => void;
+  /** Opens the What's new window on the running version's notes. */
+  openWhatsNew: () => void;
 }
 
 const THEMES: ReadonlyArray<{ value: ThemePreference; label: string }> = [
@@ -216,6 +220,15 @@ export function globalCommands(deps: GlobalCommandDeps): AppCommand[] {
     keywords: [...FONTS.resetAction.keywords],
     icon: glyph(RotateCcw),
     run: () => deps.resetFonts(),
+  });
+  actions.push({
+    id: 'act:whats-new',
+    label: WHATS_NEW.command.label,
+    description: WHATS_NEW.command.description,
+    group: 'Actions',
+    keywords: [...WHATS_NEW.command.keywords],
+    icon: glyph(Sparkles),
+    run: () => deps.openWhatsNew(),
   });
   return [...goTo, ...actions];
 }

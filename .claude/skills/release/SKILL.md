@@ -1,0 +1,235 @@
+---
+name: release
+description: Release a new mlx-node / Portato version (npm packages + desktop app + website changelog). Use when the owner asks to cut, ship, publish or tag a release such as "release 0.0.28".
+---
+
+# Release a new version
+
+One release = ONE commit on `main` whose message is exactly the version (`0.0.28`), plus a signed tag `v0.0.28` on it.
+
+- The commit starts CI. CI's `Publish` job publishes the 14 public npm packages.
+- The tag starts `Desktop Release`. It signs, notarizes and publishes the macOS, Windows and Linux apps, and submits WinGet.
+- The commit also starts the `Website` workflow, because it changes `changelog.ts`. Its `deploy` job deploys
+  https://portato.si, so `/changelog` lists the version.
+
+Do every step in order. Do not skip a check because the last release passed it.
+
+## 1. Check before you start
+
+1. `main` CI is green on the commit you release:
+   `gh run list -R mlx-node/mlx-node --branch main --workflow ci.yml -L 3`
+2. The changelog has an entry for the new version in `packages/dashboard/ui/src/lib/changelog.ts`, with
+   `version` set to the new version and `date` still `null`. It must meet every rule in
+   [Write the What's new](#write-the-whats-new) below. If the entry is missing, short or plain, write it in a
+   normal PR first and wait for it to merge.
+3. A new public npm package (one never published before) blocks the run. npm uses trusted publishing per package.
+   The owner must publish it once and add the trusted publisher first. Until then keep it `private`.
+
+## 2. Make the release commit
+
+Work in a fresh detached worktree. Never use the shared main checkout.
+
+```bash
+git fetch origin main
+git worktree add --detach .worktrees/release-<new> origin/main
+cd .worktrees/release-<new>
+```
+
+Bump every version site. In zsh, pass the file list through `xargs` (zsh does not split `$FILES`):
+
+```bash
+OLD=0.0.27 NEW=0.0.28
+git ls-files '*package.json' | xargs grep -l "\"version\": \"$OLD\"" \
+  | xargs sed -i '' "s/\"version\": \"$OLD\"/\"version\": \"$NEW\"/"
+sed -i '' "s/${OLD//./\\.}/$NEW/g" packages/core/index.cjs   # dots escaped: match the exact version
+```
+
+Set the changelog date: in `packages/dashboard/ui/src/lib/changelog.ts`, change the new entry's `date: null` to
+today's date (`'YYYY-MM-DD'`).
+
+Check the shape against the last release. Expect 18 files: 16 `package.json`, `packages/core/index.cjs` (56 lines)
+and `changelog.ts`. A different count means a version site was added or missed: find out why before you go on.
+
+```bash
+git diff --stat
+git show --stat --format= v$OLD^{commit}     # the last release: 17 files, no changelog.ts
+grep -c "$OLD" packages/core/index.cjs       # must be 0
+grep -h '"version"' packages/desktop/package.json packages/dashboard/package.json   # both $NEW
+```
+
+`packages/desktop` and `packages/dashboard` are private, so `tools bump` skips them. The desktop release gate
+(`packages/desktop/scripts/check-release.ts resolve`) fails when either one differs from the tag. The dashboard
+version is what the Control Panel reports and what What's new compares.
+
+Commit, check the signature, and tag. The message is the bare version, with no trailer.
+
+```bash
+git commit -am "$NEW"
+git log -1 --format='%G? %s'                 # must be: G 0.0.28
+git tag -a "v$NEW" -m "v$NEW"               # tag.gpgSign is on, so the tag is signed
+```
+
+## 3. Push
+
+Push the commit first, then the tag:
+
+```bash
+git push origin HEAD:refs/heads/main
+git push origin "v$NEW"
+```
+
+If the commit push is refused because `main` moved, do not force. Fetch, rebase the one commit onto the new
+`origin/main`, run the checks in step 2 again, move the tag, and push again.
+
+## 4. Watch the two runs
+
+```bash
+gh run list -R mlx-node/mlx-node --workflow ci.yml -L 2
+gh run list -R mlx-node/mlx-node --workflow desktop-release.yml -L 2
+gh run watch <run-id> -R mlx-node/mlx-node --interval 60
+```
+
+Always pass `--interval 60`. The 3 s default used up the 5,000 requests per hour API limit.
+
+The release commit also runs the Windows ARM64 CUDA build, which PRs skip. It can fail only on a release.
+
+**CI `Publish` is done when:**
+
+- the job log has `Package archive published` 14 times, one for each public package.
+- every tarball answers 200. npm can show the new version in its metadata while the tarball still answers 404 for
+  up to about 12 minutes. A missing platform tarball makes `core` install with no addon, so check the tarballs:
+  ```bash
+  for p in agent asr cli core core-darwin-arm64 core-linux-arm64-gnu core-win32-arm64-msvc lm privacy rerank server trl tts vlm; do
+    printf '%s ' $p; curl -s -o /dev/null -w '%{http_code}\n' "https://registry.npmjs.org/@mlx-node/$p/-/$p-$NEW.tgz"
+  done
+  ```
+- a throwaway install loads the native addon. The parentheses run it in a subshell, so the shell stays in the
+  release worktree for step 6:
+  ```bash
+  (D=$(mktemp -d) && cd "$D" && npm init -y >/dev/null && npm install "@mlx-node/lm@$NEW" \
+    && node -e "require('@mlx-node/core'); console.log('core ok')")
+  ```
+
+**Desktop Release is done when:**
+
+- every job is green, WinGet included.
+- the GitHub release `v$NEW` has 7 assets: the `.dmg`, the macOS `.zip`, its `.blockmap`, the `.deb`, the Windows
+  `setup.exe`, `latest-mac.yml` and `latest-linux-arm64.yml`:
+  `gh release view "v$NEW" -R mlx-node/mlx-node --json assets -q '.assets[].name'`
+
+## 5. When a job fails
+
+- Desktop Release will not publish while CI for the release commit failed ("Release blocked: CI ... concluded
+  failure"). The macOS and Windows packages still build.
+- A flaky CI test: rerun the failed jobs, then the failed Desktop Release jobs. Do not cut a new version for this.
+  ```bash
+  gh run rerun <ci-run-id> --failed -R mlx-node/mlx-node
+  gh run rerun <desktop-run-id> --failed -R mlx-node/mlx-node
+  ```
+- A real defect: fix it in a PR. Then cut the next patch version with this skill. Never move a published tag.
+- `YN0033: No authentication configured for request` in Publish: a public package has no trusted publisher. See
+  step 1.3.
+
+## 6. Check the website deploy
+
+The release commit starts the `Website` workflow. Its `deploy` job runs after the checks pass:
+
+```bash
+gh run list -R mlx-node/mlx-node --workflow website.yml --branch main -L 2
+gh run watch <run-id> -R mlx-node/mlx-node --interval 60
+```
+
+- For about a minute after a deploy, the edge can still serve the old version. `void project status portato`
+  shows which deployment is live.
+- Check `https://portato.si/changelog` lists the new version with its date.
+
+If the `deploy` job fails on Void's side, deploy by hand from the release worktree, then find the cause:
+
+```bash
+yarn install
+cd website && CI=1 void deploy --platform void --project portato
+```
+
+Never deploy to the `mlx` project (mlx.void.app).
+
+## 7. Clean up and report
+
+1. Remove the release worktree: `git worktree remove .worktrees/release-<new>`.
+2. Report to the owner: the release commit and tag, the CI and Desktop Release run links, the 14 published packages,
+   the 7 release assets, and the Website deploy run.
+
+## Write the What's new
+
+The changelog entry is the release's face: the app shows it in the What's new window after an upgrade, and the
+website shows it on `/changelog`. Write it as a short story of the release, not a list of PR titles.
+
+### Gather
+
+1. List the PRs since the last tag: `git log --oneline v<prev>..origin/main`.
+2. Read each PR body (`gh pr view <n> -R mlx-node/mlx-node --json title,body`) for what a user sees.
+3. Drop chore, test, CI, dependency and refactor PRs, and anything a user cannot notice.
+
+### Shape
+
+```ts
+{
+  version: '0.0.28',
+  date: null,
+  highlights: [                       // 1 to 3, the best first
+    { title: 'Faster first answer',
+      text: 'Portato loads your model as soon as the window opens, so your first message no longer waits for it.',
+      demo: 'warm-start' },
+  ],
+  changes: [                          // everything else a user can notice
+    { type: 'improved', text: 'Model caches are kept in ~/.cache/mlx-node. The app leaves the old ~/.mlx-node/cache folder as it is.', pr: 469 },
+  ],
+}
+```
+
+**Highlights** (the dialog shows one per step, with step dots):
+
+- Pick the 1 to 3 changes a user feels most. Lead with the one that changes daily use.
+- `title`: what the user gets, in 3 to 7 words. Sentence case, no full stop, no product jargon. Good: "Faster
+  first answer". Bad: "Warm-up at load for Inkling2 paged scheduler".
+- `text`: one or two short sentences. Say what changed and what it means for the user, with "you" and
+  "your". End with a full stop.
+- If a highlight moves or removes something, say where it went ("The menu bar icon no longer has them.").
+
+**Changes** (the "Also in this update" list and the website's change list):
+
+- `type`: `new` (a thing the user did not have), `improved` (a thing that works better), `fixed` (a thing that was
+  wrong). Each change has exactly one type.
+- `text`: one sentence a user understands without the PR. Name the place in the app (Chat, Work, the Engine page,
+  Settings). End with a full stop.
+- `pr`: the PR number, so the website links it.
+- Do not repeat a highlight as a change.
+
+**Words:** plain words, sentence case, no em dashes, no internal names (no crate, kernel or scheduler names).
+Numbers only when the user can feel them ("+62% faster answers"), and only from a measured result in the PR.
+`packages/dashboard/__test__/whats-new.test.ts` checks the shape: versions newest first, a real date or `null`
+only on the newest entry, text on every item, no title full stop, a full stop on every text, no em dash.
+
+### Demos
+
+A highlight can have a live mini demo above its text. Give each highlight a demo when a picture shows the change
+better than words: a moved button, a new card, a list that changes order.
+
+- A demo is built from the app's **real components with example data**, never a screenshot.
+  It is a function of the loop time (0 to 6,400 ms per step) in `packages/dashboard/ui/src/shell/whats-new-demos.tsx`.
+- Tell the change as a short scene: the old state, the action, the new state. For example, `engine-control`
+  goes running → stopping → stopped → starting → running, and `recommended-model` moves Inkling-2-Mini to the top
+  and gives it the badge.
+- To add one:
+  1. Add the key to `DemoKey` in `packages/dashboard/ui/src/lib/changelog.ts`.
+  2. Add the scene component and its `demoFor` and `posterFor` cases in `whats-new-demos.tsx`. `posterFor` is
+     the still frame shown under reduced motion: pick the moment that shows the change best.
+  3. Put the demo's words in `packages/dashboard/ui/src/lib/whats-new-strings.ts` (`WHATS_NEW.demo`).
+  4. Add the key to `DEMOS` in `packages/dashboard/__test__/whats-new.test.ts`.
+- A highlight with no demo shows an icon tile. That is fine for older versions, not for the newest one.
+
+### Look at it before the PR
+
+1. Run the dev harness as an upgrade from the last release:
+   `MLX_DEV_WHATS_NEW=<prev> MLX_DEV_APP_VERSION=<new> yarn workspace @mlx-node/dashboard dev`
+2. Watch each step loop once, in light and dark, at 1440 and 390 wide, and once with reduced motion.
+3. Look for cut text, a stage that jumps in height between steps, and a demo that does not end on the new state.

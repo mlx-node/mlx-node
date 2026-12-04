@@ -19,6 +19,7 @@ import {
   MAX_BUNDLE_FILES,
   MAX_SKILL_FILE_BYTES,
   readChatSkill,
+  readHelpSkill,
 } from '../src/chat/skills/manifest.js';
 
 const SKILLS = defaultSkillsDir();
@@ -59,8 +60,15 @@ function fieldOf(lines: string[], name: string): string | null {
 }
 
 describe('skills bundle', () => {
-  it('ships the five bundles with the search and read subset of skills', () => {
-    expect(Object.keys(manifest.bundles).sort()).toEqual(['brave', 'chat-web', 'deepseek', 'exa', 'firecrawl']);
+  it("ships the six bundles: the app's own three and the search and read subset of skills", () => {
+    expect(Object.keys(manifest.bundles).sort()).toEqual([
+      'brave',
+      'chat-web',
+      'deepseek',
+      'exa',
+      'firecrawl',
+      'portato',
+    ]);
     expect(manifest.bundles.exa!.skills).toEqual(['exa-search', 'exa-contents']);
     expect(manifest.bundles.deepseek!.skills).toEqual(['deepseek-search']);
     expect(manifest.bundles.brave!.skills).toEqual(['web-search', 'llm-context', 'news-search']);
@@ -72,6 +80,8 @@ describe('skills bundle', () => {
       'firecrawl-map',
     ]);
     expect(manifest.bundles['chat-web']!.skills).toEqual(['web-tools']);
+    expect(manifest.bundles.portato!.skills).toEqual(['portato-help']);
+    expect(manifest.bundles.portato!.upstream).toBeNull();
     expect(manifest.bundles.exa!.upstream).toMatchObject({ repo: 'exa-labs/agent-skills', license: 'MIT' });
     expect(manifest.bundles.brave!.upstream).toMatchObject({ repo: 'brave/brave-search-skills', license: 'MIT' });
     expect(manifest.bundles.firecrawl!.upstream).toMatchObject({ repo: 'firecrawl/skills', license: 'ISC' });
@@ -148,8 +158,8 @@ describe('skills bundle', () => {
   });
 
   it('the Chat prompt ends with the web-tools skill body, byte for byte', () => {
-    const skill = readChatSkill(SKILLS);
-    expect(chatPrompt(skill).endsWith(skillBody(skill))).toBe(true);
+    const web = readChatSkill(SKILLS);
+    expect(chatPrompt({ help: readHelpSkill(SKILLS), web }).endsWith(skillBody(web))).toBe(true);
   });
 
   it('the DeepSeek skill sends the key only as $DEEPSEEK_API_KEY in a header', () => {

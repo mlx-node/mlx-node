@@ -38,6 +38,7 @@ import {
   workGuardHookName,
   workGuardManifest,
   workGuardName,
+  workRules,
   workSessionParams,
 } from '../src/chat/agent/profiles.js';
 import { chatPaths, writeWorkGuard } from '../src/chat/paths.js';
@@ -385,6 +386,7 @@ describe('session contract', () => {
       webServer: { command: '/app/exe', script: '/app/server.js' },
       web: { searchProvider: 'exa', searchKey: 'KEY-1', fetchProvider: 'exa', fetchKey: 'KEY-1' },
       prompt: 'P',
+      about: 'A',
       pluginDir: '/r/plugins/chat-web',
       extraCaCerts: '/ca.pem',
       ledgerFile: '/r/web-ledger/a.json',
@@ -417,7 +419,7 @@ describe('session contract', () => {
           name: 'mlx-chat',
           description: 'Portato Chat mode',
           promptMode: 'full',
-          promptBody: 'P',
+          promptBody: 'P\n\nA',
           tools: ['search_tool', 'use_tool'],
           discoverSkills: true,
         },
@@ -435,6 +437,7 @@ describe('session contract', () => {
       webServer: { command: 'n', script: 's' },
       web: NO_WEB,
       prompt: 'P',
+      about: 'A',
       pluginDir: '/p',
       ledgerFile: '/l.json',
     });
@@ -445,13 +448,20 @@ describe('session contract', () => {
 
   it('the Work session sends the rules, the guard and only the given plugin dirs, and no MCP server; questions on', () => {
     expect(
-      workSessionParams({ cwd: '/proj', modelId: 'm', guardDir: '/r/work-guard', pluginDirs: ['/r/plugins/exa'] }),
+      workSessionParams({
+        cwd: '/proj',
+        modelId: 'm',
+        guardDir: '/r/work-guard',
+        pluginDirs: ['/r/plugins/exa'],
+        about: 'A',
+        helpSkill: null,
+      }),
     ).toEqual({
       cwd: '/proj',
       mcpServers: [],
       _meta: {
         modelId: 'm',
-        rules: WORK_RULES,
+        rules: `A\n\n${WORK_RULES}`,
         yoloMode: false,
         autoMode: false,
         askUserQuestion: true,
@@ -497,7 +507,14 @@ describe('session contract', () => {
   });
 
   it('a load resends everything of a new session plus noReplay', () => {
-    const fresh = workSessionParams({ cwd: '/proj', modelId: 'm', guardDir: '/r/work-guard', pluginDirs: [] });
+    const fresh = workSessionParams({
+      cwd: '/proj',
+      modelId: 'm',
+      guardDir: '/r/work-guard',
+      pluginDirs: [],
+      about: 'A',
+      helpSkill: null,
+    });
     expect(loadSessionParams(fresh, 'sid')).toEqual({
       sessionId: 'sid',
       cwd: '/proj',
@@ -543,13 +560,34 @@ describe('session contract', () => {
     }
   });
 
-  it('the Chat prompt is the head, a blank line and the skill body without frontmatter', () => {
-    const skill = '---\nname: web-tools\ndescription: x\n---\n\n# Web tools\n\nbody\n';
-    expect(skillBody(skill)).toBe('# Web tools\n\nbody\n');
-    expect(chatPrompt(skill)).toBe(`${CHAT_PROMPT_HEAD}\n\n# Web tools\n\nbody\n`);
+  // Mutation: the help body after the web body, or either left out → red.
+  it('the Chat prompt is the head, then the help skill body, then the web skill body, each without frontmatter', () => {
+    const web = '---\nname: web-tools\ndescription: x\n---\n\n# Web tools\n\nbody\n';
+    const help = '---\nname: portato-help\ndescription: y\n---\n\n# Portato help\n\nhelp body\n';
+    expect(skillBody(web)).toBe('# Web tools\n\nbody\n');
+    expect(chatPrompt({ help, web })).toBe(
+      `${CHAT_PROMPT_HEAD}\n\n# Portato help\n\nhelp body\n\n# Web tools\n\nbody\n`,
+    );
     expect(
-      CHAT_PROMPT_HEAD.startsWith("You are the Chat assistant of Portato. You run on a local model on the user's Mac."),
+      CHAT_PROMPT_HEAD.startsWith('You are the Chat assistant of Portato. You run on a local model on this computer.'),
     ).toBe(true);
+    expect(CHAT_PROMPT_HEAD.includes('Mac')).toBe(false);
+  });
+
+  // Mutation: the help line left out, put after the first line's place, or given a relative path → red.
+  it("Work's rules start with the About block; the help line names the installed skill's absolute path", () => {
+    const skill = '/r/plugins/portato/skills/portato-help/SKILL.md';
+    const rules = workRules('## About this session\n\n- x', skill);
+    expect(rules.startsWith('## About this session\n\n- x\n\nThis session runs inside the Portato app')).toBe(true);
+    const lines = rules.split('\n');
+    const first = lines.indexOf(WORK_RULES.split('\n')[0]!);
+    expect(lines[first + 1]).toBe(
+      '- Questions about Portato itself (settings, folders, models, updates, a problem report): first read the' +
+        ` portato-help skill at ${skill}`,
+    );
+    expect(lines.slice(first + 2).join('\n')).toBe(WORK_RULES.split('\n').slice(1).join('\n'));
+    expect(workRules('A', null)).toBe(`A\n\n${WORK_RULES}`);
+    expect(workRules('A', null).includes('portato-help')).toBe(false);
   });
 
   // Mutation: the PDF lines left out of either mode's rules → red.

@@ -119,8 +119,21 @@ describe('the classes of the agent’s built-ins', () => {
 
   it('app commands by name and by the other names they are typed as', () => {
     expect(
-      ['compact', 'context', 'usage', 'cost', 'fork', 'plan', 'recap', 'rewind', 'undo'].map(appCommandOf),
-    ).toEqual(['compact', 'context', 'context', 'context', 'fork', 'plan', 'recap', 'rewind', 'rewind']);
+      ['compact', 'context', 'usage', 'cost', 'export-for-debug', 'fork', 'plan', 'recap', 'rewind', 'undo'].map(
+        appCommandOf,
+      ),
+    ).toEqual([
+      'compact',
+      'context',
+      'context',
+      'context',
+      'export-for-debug',
+      'fork',
+      'plan',
+      'recap',
+      'rewind',
+      'rewind',
+    ]);
     expect(appCommandOf('goal')).toBeNull();
   });
 });

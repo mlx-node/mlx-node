@@ -118,9 +118,14 @@ describe.skipIf(BIN === undefined)('Thinking levels on the real agent', () => {
       );
       const plainMain = mainOf(PLAIN);
       expect(plainMain).toHaveLength(main.length);
-      /** The body as sent, minus the model name and with the session id (a path in one tool's text) made equal. */
+      /**
+       * The body as sent, minus the model name, with the session id (a path in one tool's text) and the model ids (the
+       * About block names the session's) made equal.
+       */
       const sameShape = (body: Json, id: string): Json => {
-        const { model: _model, ...rest } = JSON.parse(JSON.stringify(body).split(id).join('<session>')) as Json;
+        let text = JSON.stringify(body).split(id).join('<session>');
+        for (const model of [MODEL, PLAIN]) text = text.split(model).join('<model>');
+        const { model: _model, ...rest } = JSON.parse(text) as Json;
         return rest;
       };
       main.forEach((q, i) => {

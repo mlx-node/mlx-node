@@ -23,6 +23,7 @@ import {
   type BrokerDeps,
   type BrokerEvent,
   type BrokerPort,
+  revealTarget,
 } from '../src/main/broker.js';
 import { createPanelLedger, readAppEnds, type LedgerRow } from '../src/panel-ledger.js';
 
@@ -46,6 +47,8 @@ interface TestPort extends BrokerPort {
 
 interface Spawn {
   child: ControlPanelChild;
+  /** App update states MAIN posted to this child, in order. */
+  states: unknown[];
   killed: number;
   forceKilled: number;
   ports: TestPort[];
@@ -76,6 +79,8 @@ interface Harness {
   clock: { now: number };
   /** Engine actions the broker handed to MAIN, in order. */
   engines: string[];
+  /** App update actions the broker handed to MAIN, in order. */
+  updates: string[];
 }
 
 function harness(
@@ -88,6 +93,7 @@ function harness(
   const rows: Array<LedgerRow & { id: string }> = [];
   const order: string[] = [];
   const engines: string[] = [];
+  const updates: string[] = [];
   const clock = { now: 1_000 };
   let nextPort = 0;
 
@@ -114,6 +120,7 @@ function harness(
     rows,
     order,
     engines,
+    updates,
     fire(): void {
       for (const timer of timers.splice(0)) {
         if (!timer.cancelled) timer.fn();
@@ -136,6 +143,7 @@ function harness(
           forceKilled: 0,
           ports: [],
           pings: [],
+          states: [],
           refuse: false,
           exit: (code) => handlers.onExit(code),
           say: (message) => handlers.onMessage(message),
@@ -155,6 +163,10 @@ function harness(
             ping(n: number): void {
               record.pings.push(n);
             },
+            sendAppUpdate(state: unknown): void {
+              if (record.refuse) throw new Error('channel closed');
+              record.states.push(state);
+            },
             pid: () => 4_242,
           },
         };
@@ -171,6 +183,7 @@ function harness(
       isRendererAlive: (target) => target.alive,
       report: (event) => events.push(event),
       engine: (action) => engines.push(action),
+      appUpdate: (action) => updates.push(action),
       record(row: LedgerRow): string | null {
         order.push(`row:${row.k}${'what' in row ? `:${row.what}` : ''}`);
         if (options.record !== undefined) return options.record(row);
@@ -921,5 +934,136 @@ describe('the engine message', () => {
     old.exit(1);
     old.say({ type: 'mlx-engine', action: 'start' });
     expect(h.engines).toEqual(['stop']);
+  });
+});
+
+describe('the app update messages', () => {
+  const STATE = { status: 'ready', version: '0.0.29', percent: null, mode: 'install', announce: null, checkedAt: 1 };
+
+  it('hands restart, check, download and seen from the live child to MAIN, in order', () => {
+    const h = harness();
+    createControlPanelBroker(h.deps).attach(renderer());
+    for (const action of ['restart', 'check', 'download', 'seen']) h.spawns[0].say({ type: 'mlx-app-update', action });
+    expect(h.updates).toEqual(['restart', 'check', 'download', 'seen']);
+    expect(h.engines).toEqual([]);
+    expect(h.events.filter((e) => e.type === 'app-update-message-ignored')).toEqual([]);
+  });
+
+  it.each<[string, unknown, string]>([
+    ['an unknown action', { type: 'mlx-app-update', action: 'install' }, 'install'],
+    ['no action', { type: 'mlx-app-update' }, 'none'],
+    ['an action that is not text', { type: 'mlx-app-update', action: ['restart'] }, 'object'],
+    ['a key too many', { type: 'mlx-app-update', action: 'restart', force: true }, 'restart'],
+    ['a state sent back', { type: 'mlx-app-update', state: STATE }, 'none'],
+  ])('drops and reports %s', (_name, message, action) => {
+    const h = harness();
+    createControlPanelBroker(h.deps).attach(renderer());
+    h.spawns[0].say(message);
+    expect(h.updates).toEqual([]);
+    expect(h.events.filter((e) => e.type === 'app-update-message-ignored')).toEqual([
+      { type: 'app-update-message-ignored', action },
+    ]);
+  });
+
+  it('drops an action from a child that is gone', () => {
+    const h = harness();
+    const broker = createControlPanelBroker(h.deps, { restart: { backoffBaseMs: 10 } });
+    broker.attach(renderer());
+    const old = h.spawns[0];
+    old.exit(1);
+    old.say({ type: 'mlx-app-update', action: 'restart' });
+    expect(h.updates).toEqual([]);
+  });
+
+  it('posts the state to the live child, and the last one again to a child forked after a crash', () => {
+    const h = harness();
+    const broker = createControlPanelBroker(h.deps, { restart: { backoffBaseMs: 10 } });
+    broker.publishAppUpdate({ ...STATE, status: 'checking' });
+    broker.attach(renderer());
+    expect(h.spawns[0].states).toEqual([{ ...STATE, status: 'checking' }]);
+    broker.publishAppUpdate(STATE);
+    expect(h.spawns[0].states.at(-1)).toEqual(STATE);
+
+    h.spawns[0].exit(1);
+    broker.publishAppUpdate({ ...STATE, announce: '0.0.29' });
+    h.fire();
+    expect(h.spawns).toHaveLength(2);
+    expect(h.spawns[1].states).toEqual([{ ...STATE, announce: '0.0.29' }]);
+  });
+
+  it('never throws when the child refuses the state, and posts nothing before the first state', () => {
+    const h = harness();
+    const broker = createControlPanelBroker(h.deps);
+    broker.attach(renderer());
+    expect(h.spawns[0].states).toEqual([]);
+    h.spawns[0].refuse = true;
+    expect(() => broker.publishAppUpdate(STATE)).not.toThrow();
+  });
+});
+
+describe('the reveal message', () => {
+  const DOWNLOADS = '/Users/u/Downloads';
+  const ZIP = `${DOWNLOADS}/portato-debug-20270115-0800-01b30000.zip`;
+
+  function withReveal(files: readonly string[]): { h: ReturnType<typeof harness>; shown: string[] } {
+    const h = harness();
+    const shown: string[] = [];
+    h.deps.reveal = {
+      downloadsDir: () => DOWNLOADS,
+      isFile: (path) => files.includes(path),
+      show: (path) => shown.push(path),
+    };
+    createControlPanelBroker(h.deps).attach(renderer());
+    return { h, shown };
+  }
+
+  it('shows an existing portato-debug zip directly in Downloads, from the live child', () => {
+    const { h, shown } = withReveal([ZIP]);
+    h.spawns[0].say({ type: 'mlx-reveal', path: ZIP });
+    expect(shown).toEqual([ZIP]);
+    expect(h.events.filter((e) => e.type === 'reveal-message-ignored')).toEqual([]);
+  });
+
+  it.each<[string, unknown, string]>([
+    ['a key too many', { type: 'mlx-reveal', path: ZIP, open: true }, 'shape'],
+    ['no path', { type: 'mlx-reveal' }, 'shape'],
+    ['a relative path', { type: 'mlx-reveal', path: 'portato-debug-x.zip' }, 'shape'],
+    ['a path with ..', { type: 'mlx-reveal', path: `${DOWNLOADS}/../Downloads/portato-debug-x.zip` }, 'shape'],
+    ['a sub folder of Downloads', { type: 'mlx-reveal', path: `${DOWNLOADS}/x/portato-debug-x.zip` }, 'place'],
+    ['another folder', { type: 'mlx-reveal', path: '/Users/u/Desktop/portato-debug-x.zip' }, 'place'],
+    ['another name', { type: 'mlx-reveal', path: `${DOWNLOADS}/secrets.zip` }, 'name'],
+    ['not a zip', { type: 'mlx-reveal', path: `${DOWNLOADS}/portato-debug-x.app` }, 'name'],
+    ['a file that is not there', { type: 'mlx-reveal', path: `${DOWNLOADS}/portato-debug-gone.zip` }, 'missing'],
+  ])('drops and reports %s', (_name, message, why) => {
+    const { h, shown } = withReveal([ZIP]);
+    h.spawns[0].say(message);
+    expect(shown).toEqual([]);
+    expect(h.events.filter((e) => e.type === 'reveal-message-ignored')).toEqual([
+      { type: 'reveal-message-ignored', why },
+    ]);
+  });
+
+  it('drops every reveal without the Electron half, and one from a child that is gone', () => {
+    const h = harness();
+    createControlPanelBroker(h.deps).attach(renderer());
+    h.spawns[0].say({ type: 'mlx-reveal', path: ZIP });
+    expect(h.events.filter((e) => e.type === 'reveal-message-ignored')).toEqual([
+      { type: 'reveal-message-ignored', why: 'shape' },
+    ]);
+    const shown: string[] = [];
+    const g = harness();
+    g.deps.reveal = { downloadsDir: () => DOWNLOADS, isFile: () => true, show: (path) => shown.push(path) };
+    createControlPanelBroker(g.deps, { restart: { backoffBaseMs: 10 } }).attach(renderer());
+    const old = g.spawns[0];
+    old.exit(1);
+    old.say({ type: 'mlx-reveal', path: ZIP });
+    expect(shown).toEqual([]);
+  });
+
+  it('revealTarget names the refusal', () => {
+    const deps = { downloadsDir: () => `${DOWNLOADS}/`, isFile: () => true };
+    expect(revealTarget(ZIP, deps)).toEqual({ ok: true, path: ZIP });
+    expect(revealTarget(`${DOWNLOADS}/portato-debug-.zip`, deps)).toEqual({ ok: false, why: 'name' });
+    expect(revealTarget(`${ZIP}\u0000`, deps)).toEqual({ ok: false, why: 'shape' });
   });
 });

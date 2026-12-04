@@ -89,6 +89,7 @@ import type {
   TurnOutcome,
   TurnState,
 } from '../lib/chat-types';
+import type { CodeLang } from '../lib/code-lang';
 import { formatBytes, formatClock, formatCount, formatNumber } from '../lib/format';
 import { type RowWords, rowWords } from '../lib/helper-words';
 import { truncateMiddle } from '../lib/labels';
@@ -103,6 +104,7 @@ import {
   subagentAllowedText,
   subagentDeniedText,
 } from '../lib/permission-text';
+import { commandLanguage, outputLanguage } from '../lib/run-code';
 import { countWords, runCounts, type RunsAt, runsAt, startedPdfs } from '../lib/run-view';
 import { wakeTitle } from '../lib/sessions';
 import type { TranscriptEntry, TurnMetric } from '../lib/types';
@@ -1007,14 +1009,15 @@ function WorkRow(props: {
           : done;
   const output = blocked === undefined && entry.output !== undefined && entry.output !== '' ? entry.output : null;
   const parts: ReactNode[] = [];
-  const field = (key: string, label: string, code: string, maxLines?: number): ReactNode => (
+  const field = (key: string, label: string, code: string, maxLines?: number, language?: CodeLang): ReactNode => (
     <ToolCallField key={key} label={label}>
-      <CodePanel code={code} label={label} maxLines={maxLines} wrap />
+      <CodePanel code={code} label={label} language={language} maxLines={maxLines} wrap />
     </ToolCallField>
   );
   const card = props.allowed?.card ?? null;
   if (card !== null) parts.push(<AllowedCard key="card" card={card} />);
-  else if (call.command !== undefined) parts.push(field('command', CHAT.command, call.command));
+  else if (call.command !== undefined)
+    parts.push(field('command', CHAT.command, call.command, undefined, commandLanguage(props.folder)));
   const edits = call.kind === 'edit' && entry.edits !== undefined && entry.edits.length > 0 ? entry.edits : null;
   if (edits !== null) {
     parts.push(<EditDiffs key="diff" edits={edits} state={diffStateOf(entry.status)} folder={props.folder} />);
@@ -1023,7 +1026,8 @@ function WorkRow(props: {
     // An edit shows the change as the agent wrote it; before it answers, the change its input asks for.
     const change = call.kind === 'edit' ? (output ?? call.change) : undefined;
     if (change !== undefined) parts.push(field('change', CHAT.change, change, 12));
-    if (output !== null && call.kind !== 'edit') parts.push(field('output', CHAT.output, output, 12));
+    if (output !== null && call.kind !== 'edit')
+      parts.push(field('output', CHAT.output, output, 12, call.kind === 'run' ? outputLanguage(output) : undefined));
   }
   if (entry.pictures !== undefined && entry.pictures.length > 0) {
     parts.push(<PictureStrip key="pictures" call={entry.id} pictures={entry.pictures} path={call.title} />);

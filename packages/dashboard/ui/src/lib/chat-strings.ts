@@ -1016,6 +1016,7 @@ export const CHAT = {
     about: {
       compact: 'Summarize older messages',
       context: 'Show context and usage',
+      exportForDebug: 'Export this conversation for a bug report',
       fork: 'Copy this conversation',
       plan: 'Plan first: the agent plans before it edits.',
       recap: 'Where things stand',
@@ -1853,6 +1854,7 @@ export const CHAT = {
     forkSameFolder: 'Both conversations work in {folder}.',
     forkError: 'Could not fork the conversation.',
     forkEmpty: 'Nothing to fork yet.',
+    exportEmpty: 'Nothing to export yet.',
     forkUnsent: 'This message is not a fork point.',
     forkChanged: 'The conversation changed. Pick the message again.',
     forkOf: 'Fork of {title}',

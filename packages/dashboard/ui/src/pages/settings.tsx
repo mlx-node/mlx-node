@@ -1,15 +1,22 @@
 import { type CSSProperties, type ReactElement, useCallback } from 'react';
 import { useSearchParams } from 'react-router-dom';
 
+import { Button } from '../components/arc/button/button';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '../components/arc/tabs/tabs';
+import type { WhatsNewAnswer } from '../lib/changelog';
+import { fill } from '../lib/chat-strings';
 import { SETTINGS } from '../lib/settings-strings';
+import { useJson } from '../lib/use-api';
+import { WHATS_NEW } from '../lib/whats-new-strings';
 import { Page, PageHeader } from '../shell/page';
+import { openWhatsNew } from '../shell/whats-new';
 import { stockTypeProperties } from '../theme/fonts';
 import { AppearanceTab } from './settings/appearance';
 import { CodingTab } from './settings/coding';
 import { DataTab } from './settings/data';
 import { LicensesTab } from './settings/licenses';
 import styles from './settings/settings.module.css';
+import { UpdatesRow } from './settings/updates';
 
 type Section = 'appearance' | 'coding' | 'data' | 'licenses';
 
@@ -44,6 +51,7 @@ export default function Settings(): ReactElement {
   const [params, setSearch] = useSearchParams();
   const raw = params.get('section');
   const section: Section = raw !== null && isSection(raw) ? raw : 'appearance';
+  const version = useJson<WhatsNewAnswer>('/app/whats-new').data?.current;
   const open = useCallback(
     (value: string) => {
       if (!isSection(value)) return;
@@ -62,7 +70,20 @@ export default function Settings(): ReactElement {
   return (
     <div className={styles.zone} style={ZONE_STYLE}>
       <Page width="reading">
-        <PageHeader title={SETTINGS.title} />
+        <PageHeader
+          title={SETTINGS.title}
+          meta={
+            version === undefined ? undefined : (
+              <span className={styles.version}>{fill(WHATS_NEW.settings.version, { version })}</span>
+            )
+          }
+          actions={
+            <Button variant="secondary" size="sm" onClick={openWhatsNew}>
+              {WHATS_NEW.settings.open}
+            </Button>
+          }
+        />
+        <UpdatesRow />
         <Tabs value={section} onValueChange={open}>
           <TabsList aria-label={SETTINGS.tabs.label}>
             {SECTIONS.map((item) => (

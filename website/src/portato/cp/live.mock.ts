@@ -7,7 +7,7 @@
 // At rest (before `watchFeed`, with reduced motion, off screen, in a hidden page) the store holds one snapshot and no
 // timer runs.
 import { recordLiveSnapshot, resetLiveHistory } from '@dashboard/lib/live-history';
-import type { RuntimeLive, TurnRow } from '@dashboard/lib/types';
+import type { AppUpdateState, RuntimeLive, TurnRow } from '@dashboard/lib/types';
 import { useSyncExternalStore } from 'react';
 
 import { cp } from './answers';
@@ -208,4 +208,13 @@ export function useRuntimeLive(): RuntimeLive | undefined {
 }
 export function useDataVersion(): number {
   return useSyncExternalStore(subscribeLiveStore, getDataVersion, getDataVersion);
+}
+
+/** The site's app is always up to date: no update card, toast or Settings row. */
+export function getAppUpdate(): AppUpdateState | undefined {
+  return undefined;
+}
+
+export function useAppUpdate(): AppUpdateState | undefined {
+  return undefined;
 }

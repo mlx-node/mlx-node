@@ -45,21 +45,40 @@
  * child and only with exactly that shape; any other `mlx-engine` message is
  * reported and dropped.
  *
+ * ## The app update messages
+ *
+ * MAIN posts `{type: 'mlx-app-update', state}` with {@link ControlPanelBroker.publishAppUpdate}: to the live child at
+ * once, and again to every child right after its fork, so a restarted panel is never blank. The child answers with
+ * `{type: 'mlx-app-update', action}`, the window's Restart, Check, Download or seen. Like the engine message it is
+ * handed to {@link BrokerDeps.appUpdate} only from the live child and only with exactly that shape; any other
+ * `mlx-app-update` message is reported and dropped.
+ *
+ * ## Show in Finder
+ *
+ * The Export for debug sheet's Show in Finder posts `{type: 'mlx-reveal', path}`. It is handed to
+ * {@link BrokerDeps.reveal} only from the live child, with exactly that shape, and only for an existing file directly in
+ * the user's Downloads folder named `portato-debug-*.zip` ({@link revealTarget}); anything else is reported and dropped.
+ *
  * Electron-free by construction: `MessageChannelMain`, `utilityProcess` and
  * `WebContents` all arrive through {@link BrokerDeps}, so every rule below is
  * reachable from a plain Node test. `control-panel-child.ts` is the Electron half and
  * makes no decisions.
  */
 
+import { basename, dirname, isAbsolute, normalize, resolve } from 'node:path';
+
 import {
   IDLE_SILENT_TICKS,
   PING_INTERVAL_MS,
+  readAppUpdateMessage,
   readEngineMessage,
+  readRevealMessage,
   readPanelMessage,
   SLOW_CALL_RECORD_MS,
   SLOW_LOOP_TICKS,
   TICK_LATE_TOLERANCE_MS,
   TURN_SILENT_TICKS,
+  type AppUpdateAction,
   type EngineAction,
   type PanelMessage,
   type SlowCall,
@@ -96,6 +115,8 @@ export interface ControlPanelChild {
   forceKill(): void;
   /** Post `{type: 'mlx-ping', n}` on the parent port. Throws if the channel is gone. */
   ping(n: number): void;
+  /** Post `{type: 'mlx-app-update', state}` on the parent port. Throws if the channel is gone. */
+  sendAppUpdate(state: unknown): void;
   /** The OS pid once the process started, else null. */
   pid(): number | null;
 }
@@ -109,7 +130,11 @@ export type BrokerEvent =
   /** Out of restart budget. The Control Panel window stays empty until the app restarts. */
   | { type: 'control-panel-gave-up'; message: string }
   /** An `mlx-engine` message whose shape or action is not known. Nothing was started or stopped. */
-  | { type: 'engine-message-ignored'; action: string };
+  | { type: 'engine-message-ignored'; action: string }
+  /** An `mlx-app-update` message whose shape or action is not known. Nothing was asked of the updater. */
+  | { type: 'app-update-message-ignored'; action: string }
+  /** An `mlx-reveal` message refused: its shape, its folder, its name, or no such file. Nothing was shown. */
+  | { type: 'reveal-message-ignored'; why: RevealRefusal };
 
 /**
  * Everything that touches Electron. `Target` is the renderer handle — a
@@ -133,6 +158,10 @@ export interface BrokerDeps<Target> {
   report(event: BrokerEvent): void;
   /** The Engine page asked to start or stop the inference engine. Called only for a valid message of the live child. */
   engine(action: EngineAction): void;
+  /** The window asked the app updater for something. Called only for a valid message of the live child. */
+  appUpdate(action: AppUpdateAction): void;
+  /** Show in Finder for a saved debug export. Absent: every `mlx-reveal` message is refused. */
+  reveal?: RevealDeps;
   /** Append one ledger row and return its row id. Never throws; a failed write changes nothing here. */
   record(row: LedgerRow): string | null;
   now(): number;
@@ -156,6 +185,8 @@ export interface ControlPanelBroker<Target> {
   running(): boolean;
   /** Number of open turns reported by the live CONTROL PANEL child's last pong, or 0. */
   openTurns(): number;
+  /** Keep `state` as the app update state, and post it to the live child and to every later one. Never throws. */
+  publishAppUpdate(state: unknown): void;
   /**
    * SIGTERM the child and resolve when it is gone, escalating after
    * `killGraceMs`. Awaited during quit: CONTROL PANEL owns the download manager, whose
@@ -204,6 +235,16 @@ export function createControlPanelBroker<Target>(
   let exitWaiters: (() => void)[] = [];
   /** Why the last `ensureChild` came back empty, for the one report `attach` makes. */
   let spawnFailure: string | null = null;
+  let appUpdateState: unknown = null;
+
+  function sendAppUpdate(target: ControlPanelChild): void {
+    if (appUpdateState === null) return;
+    try {
+      target.sendAppUpdate(appUpdateState);
+    } catch {
+      // A channel that is gone means an exit is on its way; the next child gets the state after its fork.
+    }
+  }
 
   function closeQuietly(port: BrokerPort | null): void {
     if (port === null) return;
@@ -239,6 +280,25 @@ export function createControlPanelBroker<Target>(
     }
     if (engine !== null) {
       deps.engine(engine.action);
+      return;
+    }
+    const update = readAppUpdateMessage(value);
+    if (update === 'invalid') {
+      deps.report({ type: 'app-update-message-ignored', action: actionOf(value) });
+      return;
+    }
+    if (update !== null) {
+      deps.appUpdate(update.action);
+      return;
+    }
+    const reveal = readRevealMessage(value);
+    if (reveal !== null) {
+      const target: ReturnType<typeof revealTarget> =
+        reveal === 'invalid' || deps.reveal === undefined
+          ? { ok: false, why: 'shape' }
+          : revealTarget(reveal.path, deps.reveal);
+      if (target.ok) deps.reveal?.show(target.path);
+      else deps.report({ type: 'reveal-message-ignored', why: target.why });
       return;
     }
     const message = readPanelMessage(value);
@@ -445,6 +505,7 @@ export function createControlPanelBroker<Target>(
     };
     watch = w;
     armTick(w);
+    sendAppUpdate(child);
     return child;
   }
 
@@ -569,6 +630,10 @@ export function createControlPanelBroker<Target>(
     generation: () => generation,
     running: () => child !== null,
     openTurns: () => watch?.open ?? 0,
+    publishAppUpdate(state: unknown): void {
+      appUpdateState = state;
+      if (child !== null && !disposed) sendAppUpdate(child);
+    },
     async dispose(): Promise<void> {
       if (disposed) return;
       disposed = true;
@@ -659,7 +724,7 @@ interface Watch {
   intent: Intent | null;
 }
 
-/** The `action` of a refused engine message, for the log: at most 40 characters. */
+/** The `action` of a refused engine or app update message, for the log: at most 40 characters. */
 function actionOf(value: unknown): string {
   const action = (value as Record<string, unknown>).action;
   const text = typeof action === 'string' ? action : action === undefined ? 'none' : typeof action;
@@ -672,4 +737,28 @@ function isMissingFile(error: unknown): boolean {
 
 function describe(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+/** What Show in Finder needs from Electron: the user's Downloads folder, a file check, and the Finder call. */
+export interface RevealDeps {
+  downloadsDir(): string;
+  /** A regular file, not a link, that exists now. */
+  isFile(path: string): boolean;
+  show(path: string): void;
+}
+
+export type RevealRefusal = 'shape' | 'place' | 'name' | 'missing';
+
+/** `path` when it names an existing `portato-debug-*.zip` directly in the Downloads folder; else why not. */
+export function revealTarget(
+  path: string,
+  deps: Pick<RevealDeps, 'downloadsDir' | 'isFile'>,
+): { ok: true; path: string } | { ok: false; why: RevealRefusal } {
+  if (!isAbsolute(path) || normalize(path) !== path || path.includes('\u0000')) return { ok: false, why: 'shape' };
+  if (dirname(path) !== resolve(deps.downloadsDir())) return { ok: false, why: 'place' };
+  const name = basename(path);
+  if (!name.startsWith('portato-debug-') || !name.endsWith('.zip') || name.length <= 'portato-debug-.zip'.length) {
+    return { ok: false, why: 'name' };
+  }
+  return deps.isFile(path) ? { ok: true, path } : { ok: false, why: 'missing' };
 }

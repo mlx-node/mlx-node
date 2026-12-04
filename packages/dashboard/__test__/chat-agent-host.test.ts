@@ -188,11 +188,15 @@ describe('launchFromProbe', () => {
     expect(launchFromProbe({ source: 'managed', path: '/m', effectiveTag: 'mlx-agent-v0.3.10' })).toEqual({
       failure: 'agent-too-old',
     });
+    // Mutation: the minimum left at v0.3.11 → Work starts an agent without the bundled resume-* skills and Distribution::MLX slimming.
     expect(launchFromProbe({ source: 'managed', path: '/m', effectiveTag: 'mlx-agent-v0.3.11' })).toEqual({
+      failure: 'agent-too-old',
+    });
+    expect(launchFromProbe({ source: 'managed', path: '/m', effectiveTag: 'mlx-agent-v0.4.0' })).toEqual({
       command: '/m',
       args: ['--disable-web-search', 'agent', '--no-leader', 'stdio'],
       source: 'managed',
-      tag: 'mlx-agent-v0.3.11',
+      tag: 'mlx-agent-v0.4.0',
       versionVerified: true,
     });
     expect(launchFromProbe({ source: 'env', path: '/e' })).toMatchObject({
@@ -672,6 +676,29 @@ describe('Chat host', () => {
       expect(fake.host.sessionModel(id)).toBe('qwen3.5-9b');
       await expect(fake.host.setModel(id, 'nope')).rejects.toMatchObject({ code: 'model-unavailable' });
     });
+  });
+
+  // Mutation: drop the set_model after a cold load → the guard refuses the turn as model-unavailable → red.
+  it('a model picked while the session is cold is set after its load: the agent restores the stored one there', async () => {
+    await withFake(
+      'chat-basic',
+      async (fake) => {
+        const { id } = await turn(fake, 'hi');
+        await fake.host.restart();
+        expect(fake.host.isHot(id)).toBe(false);
+        const next = await fake.host.startTurn(id, 'again', { modelId: 'qwen3.5-9b' }).done;
+        expect(next.outcome).toBe('completed');
+        const methods = fake.sent().map((m) => m.method);
+        const load = methods.lastIndexOf('session/load');
+        expect(methods.indexOf('session/set_model', load)).toBeGreaterThan(load);
+        expect(fake.sent().find((m) => m.method === 'session/set_model')?.params).toEqual({
+          sessionId: id,
+          modelId: 'qwen3.5-9b',
+        });
+        expect(fake.host.sessionModel(id)).toBe('qwen3.5-9b');
+      },
+      { endpointModels: ['qwen3.5-4b', 'qwen3.5-9b'].map((m) => endpointModel(m, `/models/${m}`)) },
+    );
   });
 
   it('passes a real model switch during a turn and drops one to the current model', async () => {

@@ -1657,10 +1657,40 @@ export interface RuntimeSeries {
   }>;
 }
 
+/** The desktop app's own update, as MAIN last told it (`src/app-update.ts`). */
+export type AppUpdateStatus =
+  | 'disabled'
+  | 'idle'
+  | 'checking'
+  | 'downloading'
+  | 'current'
+  | 'available'
+  | 'ready'
+  | 'installing'
+  | 'error';
+
+export interface AppUpdateState {
+  status: AppUpdateStatus;
+  /** The newer version the last check found. */
+  version: string | null;
+  /** 0 to 100 while `downloading`. */
+  percent: number | null;
+  /** `install`: macOS downloads and installs. `notify`: Linux only says a version is out. `none`: no updates. */
+  mode: 'install' | 'notify' | 'store' | 'none';
+  /** The version this window toasts once; null when there is none to toast. */
+  announce: string | null;
+  checkedAt: number | null;
+}
+
+export type AppUpdateAction = 'restart' | 'check' | 'download' | 'seen';
+/** `restart-anyway`: a restart the user confirmed while answers run; a plain `restart` is refused then. */
+export type AppUpdateRequest = AppUpdateAction | 'restart-anyway';
+
 // Push events
 export type LiveEvent =
   | { type: 'runtime'; snapshot: RuntimeLive }
-  | { type: 'data'; version: number; traces: boolean; runtime: boolean };
+  | { type: 'data'; version: number; traces: boolean; runtime: boolean }
+  | { type: 'app-update'; state: AppUpdateState };
 
 /** `/api/health`: the directories this Control Panel reads. */
 export interface HealthResponse {

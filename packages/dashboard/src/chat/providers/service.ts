@@ -14,7 +14,13 @@ import type { ChatWebEnv } from '../agent/profiles.js';
 import type { ChatPaths } from '../paths.js';
 import { findOnPath } from '../skills/cli-check.js';
 import { SkillsInstaller, type SyncResult } from '../skills/install.js';
-import { CHAT_SKILL_BUNDLE, defaultSkillsDir, loadManifest, type SkillsManifest } from '../skills/manifest.js';
+import {
+  CHAT_SKILL_BUNDLE,
+  defaultSkillsDir,
+  HELP_SKILL_BUNDLE,
+  loadManifest,
+  type SkillsManifest,
+} from '../skills/manifest.js';
 import type { ChatHostState } from '../types.js';
 import { PROVIDER_ORIGINS } from '../web/http.js';
 import { checkKeyFormat, type SecretStore } from './secrets.js';
@@ -51,6 +57,9 @@ const PROVIDER_NAMES: Readonly<Record<ProviderId, string>> = {
   brave: 'Brave',
   firecrawl: 'Firecrawl',
 };
+
+/** The bundles every sync keeps installed, whatever the provider selection. */
+const APP_BUNDLES = [CHAT_SKILL_BUNDLE, HELP_SKILL_BUNDLE] as const;
 
 const KEYCHAIN_MESSAGE = 'The Keychain cannot be reached.';
 const SETTINGS_UNSAVED_MESSAGE = 'The key changed, but the settings could not be saved.';
@@ -159,10 +168,22 @@ export class ProvidersService implements ProviderSource {
 
   workPluginDirs(): string[] {
     const dirs: string[] = [];
+    if (this.installed.get(HELP_SKILL_BUNDLE) === true) dirs.push(join(this.opts.paths.plugins, HELP_SKILL_BUNDLE));
     const search = this.selectedSearch();
     if (search !== null && this.installed.get(search) === true) dirs.push(join(this.opts.paths.plugins, search));
     if (this.firecrawlInWork()) dirs.push(join(this.opts.paths.plugins, 'firecrawl'));
     return dirs;
+  }
+
+  keysKnown(): boolean {
+    return !this.unknownKeys();
+  }
+
+  async refreshKeys(): Promise<void> {
+    await this.start();
+    if (!this.keychainDown) return;
+    const reread = await this.rereadAll();
+    await this.exclusive(async () => this.applyReread(reread));
   }
 
   secretNeedles(): string[] {
@@ -603,9 +624,12 @@ export class ProvidersService implements ProviderSource {
     return wanted;
   }
 
-  /** Installs the wanted bundles (the Chat skill, the selected providers) and removes every other folder. */
+  /**
+   * Installs the wanted bundles (the Chat skill, the Portato help skill, the selected providers) and removes every
+   * other folder.
+   */
   private async sync(): Promise<SyncResult> {
-    const wanted = [CHAT_SKILL_BUNDLE, ...this.wantedProviders()];
+    const wanted = [...APP_BUNDLES, ...this.wantedProviders()];
     let result: SyncResult;
     try {
       result = await this.installer.sync(wanted);
@@ -613,15 +637,15 @@ export class ProvidersService implements ProviderSource {
       for (const id of wanted) this.installed.set(id, false);
       throw error;
     }
-    for (const id of [CHAT_SKILL_BUNDLE, ...PROVIDER_IDS]) this.installed.set(id, result[id] === 'ok');
+    for (const id of [...APP_BUNDLES, ...PROVIDER_IDS]) this.installed.set(id, result[id] === 'ok');
     return result;
   }
 
   /** Only wanted bundles count: a folder a failed sync left behind is not installed. */
   private async verifyInstalled(): Promise<void> {
     const manifest = this.manifest();
-    const wanted = [CHAT_SKILL_BUNDLE, ...this.wantedProviders()];
-    for (const id of [CHAT_SKILL_BUNDLE, ...PROVIDER_IDS]) {
+    const wanted = [...APP_BUNDLES, ...this.wantedProviders()];
+    for (const id of [...APP_BUNDLES, ...PROVIDER_IDS]) {
       const ok =
         manifest !== null && wanted.includes(id) && (await this.installer.verified(id, manifest).catch(() => false));
       this.installed.set(id, ok);

@@ -1,0 +1,195 @@
+.stack {
+  display: grid;
+  min-width: 0;
+  gap: var(--space-3);
+}
+
+.muted {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+  line-height: var(--leading-body);
+}
+
+.error {
+  margin: 0;
+  color: var(--danger);
+  font-size: var(--text-sm);
+  line-height: var(--leading-body);
+  overflow-wrap: anywhere;
+}
+
+.contents {
+  display: grid;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.content {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: var(--space-4);
+  border-top: 1px solid var(--border-subtle);
+  padding: var(--space-2-5) 0;
+}
+
+.content:first-child {
+  border-top: 0;
+}
+
+.content[data-empty] .contentLabel {
+  color: var(--text-muted);
+}
+
+.contentText {
+  display: grid;
+  min-width: 0;
+}
+
+.contentLabel {
+  color: var(--foreground);
+  font-size: var(--text-sm);
+  font-weight: 500;
+  line-height: var(--leading-body);
+}
+
+.contentNote {
+  color: var(--text-muted);
+  font-size: var(--text-xs);
+  line-height: var(--leading-body);
+}
+
+.size {
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+/* The icon sits on the middle of the first line's cap height. */
+.warning {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+  margin: 0;
+  border-radius: var(--radius-control);
+  padding: var(--space-2-5) var(--space-3);
+  background: color-mix(in oklab, var(--warning) 12%, var(--surface-muted));
+  color: var(--foreground);
+  font-size: var(--text-sm);
+  font-weight: 500;
+  line-height: var(--leading-body);
+}
+
+.warningMore {
+  color: var(--text-secondary);
+  font-weight: 400;
+}
+
+.warningIcon {
+  flex: none;
+  margin-top: calc((var(--text-sm) * var(--leading-body) - 14px) / 2);
+  color: var(--warning);
+}
+
+.layers {
+  display: grid;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.layer {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  column-gap: var(--space-3);
+  border-top: 1px solid var(--border-subtle);
+  padding: var(--space-2) 0;
+}
+
+.layer:first-child {
+  border-top: 0;
+}
+
+.layerName {
+  grid-column: 1;
+  color: var(--foreground);
+  font-size: var(--text-sm);
+  line-height: var(--leading-body);
+}
+
+.layerState {
+  grid-column: 1;
+  color: var(--text-muted);
+  font-size: var(--text-xs);
+  line-height: var(--leading-body);
+}
+
+.layerState[data-warn] {
+  color: var(--warning);
+}
+
+.layerAction {
+  grid-column: 2;
+  grid-row: 1 / span 2;
+}
+
+.link {
+  border-radius: var(--radius-chip);
+  color: var(--foreground);
+  text-decoration: underline;
+  text-decoration-color: var(--border-strong);
+  text-underline-offset: 2px;
+  transition: text-decoration-color var(--duration-fast) var(--ease-standard);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .link:hover {
+    text-decoration-color: currentColor;
+  }
+}
+
+.link:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.saved {
+  display: grid;
+  gap: var(--space-1);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  padding: var(--space-3);
+}
+
+.savedLabel {
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+  line-height: var(--leading-body);
+}
+
+.savedPath {
+  color: var(--foreground);
+  font-size: var(--text-sm);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .link {
+    transition: none;
+  }
+}
+
+@media (max-width: 479px) {
+  .layer {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .layerAction {
+    grid-column: 1;
+    grid-row: auto;
+    margin-top: var(--space-1-5);
+  }
+}

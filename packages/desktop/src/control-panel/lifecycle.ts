@@ -83,3 +83,15 @@ export function onRuntimeLifecycle(
     open: open(),
   });
 }
+
+/**
+ * MAIN's `{type: 'mlx-app-update', state}`: the state, unchecked (the runtime validates it); `invalid` for another
+ * shape of that type; undefined for a message of another type.
+ */
+export function readAppUpdatePost(value: unknown): { state: unknown } | 'invalid' | undefined {
+  if (typeof value !== 'object' || value === null) return undefined;
+  const v = value as Record<string, unknown>;
+  if (v.type !== 'mlx-app-update') return undefined;
+  if (Object.keys(v).length !== 2 || !('state' in v)) return 'invalid';
+  return { state: v.state };
+}

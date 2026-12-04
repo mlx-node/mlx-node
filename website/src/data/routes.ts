@@ -29,6 +29,12 @@ export const routes: RouteMeta[] = [
       'A menu bar app for local models. Chat, let an agent work in a folder, and watch the engine. Built on mlx-node.',
   },
   {
+    path: '/changelog',
+    section: 'portato',
+    title: 'Changelog',
+    description: 'What changed in Portato and mlx-node, release by release.',
+  },
+  {
     path: '/docs',
     section: 'docs',
     title: 'Quickstart',

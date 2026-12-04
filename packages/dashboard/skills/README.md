@@ -11,6 +11,7 @@ every file matches the manifest, and hands that folder to the agent as a plugin 
 | `deepseek`  | `own/deepseek`     | Work, when DeepSeek is the search provider: `deepseek-search` (written by Portato; DeepSeek has no skill)                               |
 | `brave`     | `vendor/brave`     | Work, when Brave is the search provider: `web-search`, `llm-context`, `news-search` (`brave/brave-search-skills`, MIT)                  |
 | `firecrawl` | `vendor/firecrawl` | Work, when Firecrawl reads pages and the `firecrawl` CLI is found: the CLI, search, scrape, crawl, map skills (`firecrawl/skills`, ISC) |
+| `portato`   | `own/portato`      | Chat and Work: `portato-help`, help with Portato itself. Chat gets the `SKILL.md` body in its prompt; Work reads `references/`          |
 
 Only the search and read subset of each upstream repository is shipped. Not shipped: Brave `bx` (its install step
 pipes a download into a shell), Exa `lead-generation` / `company-research` / `build-with-exa`, Firecrawl `interact`,

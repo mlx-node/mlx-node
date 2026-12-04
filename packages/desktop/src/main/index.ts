@@ -16,7 +16,7 @@
  * debounced.
  */
 
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { lstatSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -31,6 +31,7 @@ import {
   clipboard,
   dialog,
   Menu,
+  Notification,
   screen,
   shell,
   utilityProcess,
@@ -99,6 +100,13 @@ import { prepareExtraCaBundle, securityText } from './system-ca.js';
 import { claudeConnectCommand, codexConnectCommand } from './tray-view.js';
 import { createTray, type TrayController } from './tray.js';
 import {
+  createUpdateNotice,
+  readAnnounced,
+  updateNoticeFile,
+  writeAnnounced,
+  type UpdateNotice,
+} from './update-notice.js';
+import {
   canAutoUpdate,
   createDesktopUpdater,
   createNoopUpdateClient,
@@ -127,6 +135,9 @@ let controlPanel: ControlPanelWindowManager | null = null;
 let broker: ControlPanelBroker<WebContents> | null = null;
 let panelLedger: PanelLedger | null = null;
 let updates: DesktopUpdater | null = null;
+let updateNotice: UpdateNotice | null = null;
+/** Held so a shown notification is not collected with its click handler. */
+let shownNotification: Notification | null = null;
 let agentUpdates: AgentUpdater | null = null;
 const launchVisibility = createLaunchVisibility();
 
@@ -792,6 +803,26 @@ async function bootstrap(): Promise<void> {
       const done = action === 'start' ? supervisor.start() : supervisor.stop();
       void done.catch(reportInferenceFailure);
     },
+    appUpdate: (action) => {
+      if (quitting) return;
+      if (action === 'seen') updateNotice?.seen();
+      else if (action === 'check') updates?.check();
+      else if (action === 'restart') updates?.restartAndInstall();
+      else openReleasePage();
+    },
+    reveal: {
+      downloadsDir: () => app.getPath('downloads'),
+      isFile: (path) => {
+        try {
+          return lstatSync(path).isFile();
+        } catch {
+          return false;
+        }
+      },
+      show: (path) => {
+        if (!quitting) shell.showItemInFolder(path);
+      },
+    },
     record: (row) => ledger.record(row),
   });
 
@@ -813,6 +844,33 @@ async function bootstrap(): Promise<void> {
     },
   });
   launchVisibility.ready(controlPanel);
+
+  const noticePath = updateNoticeFile(resolveMlxNodeHome());
+  updateNotice = createUpdateNotice({
+    mode: windowsStore ? 'store' : !updateEnabled ? 'none' : isLinux ? 'notify' : 'install',
+    read: () => ({
+      status: updates?.status() ?? 'disabled',
+      version: updates?.version() ?? null,
+      percent: updates?.progress() ?? null,
+    }),
+    load: () => readAnnounced(noticePath),
+    save: (version) => writeAnnounced(noticePath, version),
+    windowFocused: () => controlPanel?.current()?.isFocused() === true && broker?.running() === true,
+    systemSupported: () => Notification.isSupported(),
+    notify: ({ title, body }) => {
+      const notification = new Notification({ title, body });
+      notification.on('click', () => controlPanel?.show());
+      notification.on('close', () => {
+        if (shownNotification === notification) shownNotification = null;
+      });
+      shownNotification = notification;
+      notification.show();
+    },
+    publish: (state) => broker?.publishAppUpdate(state),
+    now: () => Date.now(),
+    report: (error) => console.error('[mlx] update notice:', error),
+  });
+  void updateNotice.start();
 
   const copyClientCommand = (build: (endpoint: string, token: string) => string): void => {
     const endpoint = supervisor?.snapshot().url;
@@ -935,6 +993,14 @@ function refreshTray(): void {
   tray?.update(supervisor.snapshot());
 }
 
+function openReleasePage(): void {
+  const available = updates?.status() === 'available' ? updates.availableVersion() : null;
+  if (available === null) return;
+  void shell.openExternal(releasePageUrl(available)).catch((error: unknown) => {
+    console.error('[mlx] update:', error);
+  });
+}
+
 function updateApp(): void {
   if (quitting) return;
   const available = updates?.status() === 'available' ? updates.availableVersion() : null;
@@ -960,6 +1026,7 @@ function refreshUpdates(): void {
     item.enabled = presentation.enabled;
   }
   refreshTray();
+  updateNotice?.changed();
 }
 
 function refreshAgentUpdates(): void {

@@ -16,6 +16,14 @@
  * `MLX_DEV_LOAD_KERNELS=<done>/<steps>`: the heartbeat reports a load as "Preparing GPU kernels", done of steps.
  * `MLX_DEV_DISK_CACHE=native|off|older`: the disk cache the heartbeat reports (default: on, whole prompt).
  * `MLX_DEV_APP_END=no-ping|crash|signal|user`: an earlier Control Panel end over every Work conversation of the fixture.
+ * `MLX_DEV_WHATS_NEW=<X.Y.Z>|none|fresh`: What's new after an update. A version is the last one seen (the window shows
+ * every newer one); `none` is an upgrade from before the window existed (it shows the running version's notes); `fresh`
+ * a first start (nothing). Unset: the fixture home's file as it is, and no file reads as a first start.
+ * `MLX_DEV_APP_VERSION=<X.Y.Z>`: the running app version (default this package's).
+ * `MLX_DEV_APP_UPDATE=ready:<X.Y.Z>|downloading:<percent>:<X.Y.Z>|available:<X.Y.Z>|current|checking|error|disabled`:
+ * the app update MAIN would post (unset: none, as outside the app). `available` is the Linux notify-only form. A ready or
+ * available version starts announced, so the window toasts it once. A download moves 4% a second to ready. Restart
+ * goes to `installing`, Check checks for 1.5 s and comes back as it was, Download and seen only log.
  * Compact now (the thread bar `⋯`) runs 6 s in the fake agent, then ends 41,000 to 9,000 tokens; Stop it within that.
  * Rewind to here: a sent message's `⋯` (or /rewind, /undo, "Rewind to the last message…" in the palette) shows what goes,
  * then rewinds in 3 s in the fake agent: the thread ends before the message and its text is back in the box. In Work
@@ -32,10 +40,14 @@
  * Recap (the thread bar `⋯`, /recap, "Recap conversation" in the palette) shows "Writing a recap…" for 4 s in the fake
  * agent, then a Recap row; before the first finished answer the agent has none ("No recap this time."). The live Work
  * session holds one stored recap after its third answer.
- * Thinking: the fake agent reports mlx-agent-v0.3.11 and lists levels, so the model menu has a Thinking row: Off · Low ·
+ * Thinking: the fake agent reports mlx-agent-v0.4.0 and lists levels, so the model menu has a Thinking row: Off · Low ·
  * Medium · High on qwen3.5-4b and the Qwen3.8-27B builds, Low · High on qwen3.5-9b, "This model has no levels." on the
  * long-named model. A pick shows on the chip ("· Low") and is set in the agent before the next answer; switching
  * qwen3.5-4b at Medium to qwen3.5-9b steps it to Low.
+ * Export for debug (/export-for-debug, a session's `⋯` on Sessions) saves into `<home>/Downloads`, or
+ * `MLX_DEV_EXPORT_DIR`. Show in Finder is hidden: only the app can reveal a file. Its "Ask the model to check" needs a
+ * loaded model (send a message first); the fake engine answers in 3 s with two rows. `MLX_DEV_CHECK=fail-first`: the
+ * first check fails. `MLX_DEV_KEYS_DOWN=1`: every Keychain read fails, so the sheet says it could not read the app's keys.
  * The context ring opens the Context panel (also "Show context and usage" in the palette). The live Work session reads
  * 61K; a conversation the agent holds shows the fake agent's parts, a cold one "Send a message to see the parts.".
  * Hooks: the live Work session's first answer has the session's failed start hook (`global/env`), `rm -rf build`
@@ -142,9 +154,10 @@ import { createServer } from 'vite-plus';
 
 import { HARNESS_LOAD_MS, startHarnessEngine } from '../__test__/helpers/fake-engine.js';
 import { startHarnessProviders } from '../__test__/helpers/fake-providers.js';
+import type { AppUpdateAction, AppUpdateState } from '../src/app-update.js';
 import { chatPaths } from '../src/chat/paths.js';
 import { takeNamespaceLock } from '../src/prefix-cache.js';
-import { createDashboardRuntime } from '../src/runtime.js';
+import { createDashboardRuntime, type DashboardRuntime } from '../src/runtime.js';
 import {
   assertFixtureTree,
   CATALOG_LOCATED,
@@ -199,6 +212,118 @@ function diskCacheValue(value: string | undefined): LiveProcess['diskCache'] {
   return value === 'native' || value === 'off' || value === 'older' ? value : 'whole-prompt';
 }
 
+/** `MLX_DEV_WHATS_NEW` and `MLX_DEV_APP_VERSION`: the runtime's What's new options; writes or removes the seen file. */
+function harnessWhatsNew(
+  value: string | undefined,
+  version: string | undefined,
+  path: string,
+): { path: string; version?: string; earlierData: boolean } {
+  const base = { path, ...(version === undefined || version === '' ? {} : { version }) };
+  if (value === undefined || value === '') return { ...base, earlierData: false };
+  rmSync(path, { force: true });
+  if (value === 'fresh') return { ...base, earlierData: false };
+  if (value !== 'none') {
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, `${JSON.stringify({ version: 1, seen: value })}\n`, { mode: 0o600 });
+  }
+  return { ...base, earlierData: true };
+}
+
+/** `MLX_DEV_APP_UPDATE`: the first fake app update state, or null for none. */
+function harnessAppUpdate(value: string | undefined): AppUpdateState | null {
+  if (value === undefined || value === '') return null;
+  const parts = value.split(':');
+  const base: AppUpdateState = {
+    status: 'current',
+    version: null,
+    percent: null,
+    mode: 'install',
+    announce: null,
+    checkedAt: Date.now() - 20 * 60_000,
+  };
+  switch (parts[0]) {
+    case 'ready':
+      return { ...base, status: 'ready', version: parts[1] ?? '0.0.29', announce: parts[1] ?? '0.0.29' };
+    case 'downloading': {
+      const percent = Number.parseInt(parts[1] ?? '', 10);
+      return {
+        ...base,
+        status: 'downloading',
+        percent: Number.isFinite(percent) ? Math.max(0, Math.min(100, percent)) : 0,
+        version: parts[2] ?? '0.0.29',
+      };
+    }
+    case 'available':
+      return {
+        ...base,
+        status: 'available',
+        mode: 'notify',
+        version: parts[1] ?? '0.0.29',
+        announce: parts[1] ?? '0.0.29',
+      };
+    case 'checking':
+    case 'error':
+    case 'current':
+      return { ...base, status: parts[0] };
+    case 'disabled':
+      return { ...base, status: 'disabled', mode: 'none', checkedAt: null };
+    default:
+      return null;
+  }
+}
+
+/** MAIN's side of the fake app update: each action logs and moves the state. */
+function fakeAppUpdate(first: AppUpdateState): {
+  control: (action: AppUpdateAction) => void;
+  attach: (runtime: DashboardRuntime) => void;
+  stop: () => void;
+} {
+  let state = first;
+  let runtime: DashboardRuntime | null = null;
+  const timers = new Set<ReturnType<typeof setTimeout>>();
+  const set = (next: AppUpdateState): void => {
+    state = next;
+    runtime?.setAppUpdate(state);
+  };
+  const later = (ms: number, fn: () => void): void => {
+    const timer = setTimeout(() => {
+      timers.delete(timer);
+      fn();
+    }, ms);
+    timers.add(timer);
+  };
+  const tick = (): void => {
+    if (state.status !== 'downloading') return;
+    const percent = Math.min(100, (state.percent ?? 0) + 4);
+    if (percent >= 100) set({ ...state, status: 'ready', percent: null, announce: state.version });
+    else {
+      set({ ...state, percent });
+      later(1_000, tick);
+    }
+  };
+  return {
+    control(action) {
+      process.stdout.write(`[harness] app update: ${action} (${state.status})\n`);
+      if (action === 'seen') set({ ...state, announce: null });
+      else if (action === 'restart' && state.status === 'ready') set({ ...state, status: 'installing' });
+      else if (action === 'check' && state.status !== 'checking') {
+        const before = state;
+        set({ ...state, status: 'checking' });
+        later(1_500, () => set({ ...before, checkedAt: Date.now() }));
+      }
+    },
+    attach(target) {
+      runtime = target;
+      target.setAppUpdate(state);
+      if (state.status === 'downloading') later(1_000, tick);
+    },
+    stop() {
+      for (const timer of timers) clearTimeout(timer);
+      timers.clear();
+    },
+  };
+}
+
 /** The Work folder's never-allow rules on the first start; later starts keep the rules the user changed. */
 function seedNeverRules(chatRoot: string, folder: string): void {
   const file = chatPaths(chatRoot).neverAllow;
@@ -250,6 +375,7 @@ async function main(): Promise<void> {
   const engine = await startHarnessEngine({
     loadMs: Number.isFinite(loadMs) && loadMs >= 0 ? loadMs : HARNESS_LOAD_MS,
     unloadBusy: process.env.MLX_DEV_UNLOAD_BUSY === '1',
+    ...(process.env.MLX_DEV_CHECK === 'fail-first' ? { check: 'fail-first' as const } : {}),
     onState: (state) => {
       live.loading =
         hidden || state.loading === null
@@ -274,11 +400,20 @@ async function main(): Promise<void> {
   mkdirSync(attachFolder, { recursive: true });
   seedNeverRules(chat.root ?? join(home, 'chat'), realpathSync(workFolder));
   const devTrash = join(dirname(paths.modelsDir), '.dev-trash');
+  const firstUpdate = harnessAppUpdate(process.env.MLX_DEV_APP_UPDATE);
+  const appUpdate = firstUpdate === null ? null : fakeAppUpdate(firstUpdate);
   const runtime = createDashboardRuntime({
     ...paths,
     codingAgents: { home, env: {} },
     prepareDelegation: async () => FIXTURE_COMMAND,
     chat,
+    whatsNew: harnessWhatsNew(
+      process.env.MLX_DEV_WHATS_NEW,
+      process.env.MLX_DEV_APP_VERSION,
+      join(home, 'desktop', 'whats-new.json'),
+    ),
+    ...(appUpdate === null ? {} : { appUpdateControl: appUpdate.control }),
+    exportDir: process.env.MLX_DEV_EXPORT_DIR ?? join(home, 'Downloads'),
     // The harness never reaches the real Trash: a cleanup's old entry moves into a folder beside the fixture models.
     moveToTrash: async (path) => {
       const into = join(devTrash, randomUUID());
@@ -286,6 +421,8 @@ async function main(): Promise<void> {
       await rename(path, join(into, basename(path)));
     },
   });
+
+  appUpdate?.attach(runtime);
 
   let server: Awaited<ReturnType<typeof createServer>>;
   try {
@@ -315,6 +452,7 @@ async function main(): Promise<void> {
     if (stopping) return;
     stopping = true;
     clearInterval(heartbeat);
+    appUpdate?.stop();
     if (prefixLock !== null) closeSync(prefixLock);
     try {
       await server.close();

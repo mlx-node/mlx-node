@@ -1,7 +1,14 @@
 name: Website
 
-# Builds the project website in `website/` and checks it: build and checks only,
-# nothing is deployed and no secret is read. The site is a root workspace with
+# Builds the project website in `website/` and checks it. On `main` (a push or
+# a manual run), the `deploy` job then deploys it to the Void project `portato`
+# (https://portato.si). It stores no token: `void deploy` exchanges the job's
+# GitHub OIDC token for a short-lived deploy token, which Void grants because
+# the repository is connected to `portato` with this file as its authorized
+# workflow (`void github connect portato --executor github_actions --workflow
+# .github/workflows/website.yml`). Pull requests only build and check, and read
+# no secret. A release commit sets the changelog date in
+# `packages/dashboard/ui/src/`, so it deploys the new /changelog. The site is a root workspace with
 # `installConfig.hoistingLimits: workspaces`: the root `yarn install` resolves it
 # in the one root `yarn.lock` and links its packages into `website/node_modules`
 # (its own React, typescript and tailwindcss copies, as the build expects), and
@@ -122,3 +129,45 @@ jobs:
 
       - name: Check code samples
         run: node scripts/check-samples.mjs
+
+  # Only after every check passed, and only for `main`. Never on a pull
+  # request: only this job can mint the OIDC token Void trusts.
+  deploy:
+    name: Deploy website
+    needs: build
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      VOID_API_URL: https://api.void.cloud
+      VOID_PROJECT: portato
+    defaults:
+      run:
+        working-directory: website
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: '26'
+          cache: 'yarn'
+
+      - name: Install dependencies
+        working-directory: .
+        run: yarn install --immutable
+
+      - name: Setup Vite+
+        uses: voidzero-dev/setup-vp@v1
+        with:
+          node-manager: false
+          run-install: false
+
+      # `void deploy` runs the site's own build script, which also writes
+      # `syntax.gen.css` (not kept in git).
+      - name: Deploy
+        run: |
+          yarn void connect "$VOID_API_URL" --no-login
+          yarn void deploy --platform void --project "$VOID_PROJECT"

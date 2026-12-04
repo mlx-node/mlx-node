@@ -74,12 +74,13 @@ export const AGENT_BUILTINS: readonly { name: string; aliases: readonly string[]
 ];
 
 /** The history ops a typed command runs in the app. */
-export type AppCommand = 'compact' | 'context' | 'fork' | 'plan' | 'recap' | 'rewind';
+export type AppCommand = 'compact' | 'context' | 'export-for-debug' | 'fork' | 'plan' | 'recap' | 'rewind';
 
 /** App commands and the other names they are typed as: run by the page, refused as prompt text in both modes. */
 export const APP_COMMANDS: Readonly<Record<AppCommand, readonly string[]>> = {
   compact: [],
   context: ['usage', 'cost'],
+  'export-for-debug': [],
   fork: [],
   plan: [],
   recap: [],

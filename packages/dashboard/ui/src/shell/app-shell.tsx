@@ -47,8 +47,10 @@ import { NAV_ROUTES } from './routes';
 import { ScrollRootContext, useScrollMemory } from './scroll-root';
 import { Sidebar } from './sidebar';
 import { TitleBar } from './title-bar';
+import { useUpdateToast } from './update-notice';
 import { usePreload } from './use-preload';
 import { useShellStatus } from './use-shell-status';
+import { openWhatsNew, WhatsNew } from './whats-new';
 
 export const SIDEBAR_STORAGE_KEY = 'mlx-node:sidebar:v1';
 /** Below this window width the sidebar is always the rail. */
@@ -273,6 +275,7 @@ export function AppShell(): ReactElement {
   const theme = useTheme();
   const status = useShellStatus();
   useModelColorSeed();
+  useUpdateToast();
 
   const narrow = useSyncExternalStore(subscribeResize, isNarrow, () => false);
   const [preference, setPreference] = useState<SidebarPreference>(readSidebarPreference);
@@ -321,6 +324,7 @@ export function AppShell(): ReactElement {
         setTheme: theme.setPreference,
         resetColors: resetColorsWithToast,
         resetFonts: resetFontsWithToast,
+        openWhatsNew,
       }),
     [navigate, refresh, narrow, toggleSidebar, theme.preference, theme.setPreference],
   );
@@ -418,6 +422,7 @@ export function AppShell(): ReactElement {
         </div>
       </motion.div>
       <CommandMenu open={paletteOpen} onOpenChange={setPaletteOpen} commands={commands} navigate={navigateTo} />
+      <WhatsNew paletteOpen={paletteOpen} />
     </ScrollRootContext.Provider>
   );
 }

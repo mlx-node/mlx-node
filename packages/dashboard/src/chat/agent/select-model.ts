@@ -5,7 +5,8 @@
  *   engine binds every later request (the agent's title helper included) to it. The engine sends the response headers
  *   only after the load, so the call has no header timeout of its own (`fetch` gives up after 300 s without headers);
  * - `POST /v1/models/unload`;
- * - `POST /v1/models/preload`: the engine loads the model only when nothing else uses it, decided inside the engine.
+ * - `POST /v1/models/preload`: the engine loads the model only when nothing else uses it, decided inside the engine;
+ * - `POST /v1/messages` of Export for debug's model check: one non-streamed answer, with no tools.
  */
 
 import { request } from 'node:http';
@@ -185,4 +186,47 @@ export async function preloadModel(
   const preloaded =
     typeof parsed === 'object' && parsed !== null ? (parsed as { preloaded?: unknown }).preloaded : null;
   return typeof preloaded === 'boolean' ? { preloaded } : 'failed';
+}
+
+const MESSAGE_BODY_MAX = 256 * 1024;
+
+/** One non-streamed answer: its text and why it stopped, or why there is none. */
+export type MessageAnswer =
+  | { text: string; stopReason: string | null }
+  | 'auth'
+  | 'busy'
+  | 'failed'
+  | 'socket'
+  | 'timeout'
+  | 'aborted';
+
+/** `POST /v1/messages` with `payload` (the caller's JSON body). Resolves; never rejects. */
+export async function createMessage(
+  target: Pick<SelectTarget, 'url' | 'token'>,
+  payload: string,
+  options: { maxMs: number; signal?: AbortSignal },
+): Promise<MessageAnswer> {
+  const url = engineUrl(target.url, '/v1/messages');
+  if (url === null) return 'socket';
+  const result = await post(url, target.token, payload, { ...options, bodyMax: MESSAGE_BODY_MAX });
+  if (typeof result === 'string') return result;
+  if (result.status === 401 || result.status === 403) return 'auth';
+  if (result.status === 409 || result.status === 429 || result.status === 503) return 'busy';
+  if (result.status !== 200) return 'failed';
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(result.body);
+  } catch {
+    return 'failed';
+  }
+  if (typeof parsed !== 'object' || parsed === null) return 'failed';
+  const { content, stop_reason: stop } = parsed as { content?: unknown; stop_reason?: unknown };
+  if (!Array.isArray(content)) return 'failed';
+  let text = '';
+  for (const block of content) {
+    if (typeof block !== 'object' || block === null) continue;
+    const b = block as { type?: unknown; text?: unknown };
+    if (b.type === 'text' && typeof b.text === 'string') text += b.text;
+  }
+  return { text, stopReason: typeof stop === 'string' ? stop : null };
 }

@@ -102,6 +102,13 @@ describe('assertVersionsAgree', () => {
     expect(() => assertVersionsAgree({ ...AGREED, bundleVersion: '0.0.8' })).toThrow(/CFBundleVersion/);
   });
 
+  it("fails on a stale dashboard manifest: the Control Panel would report the old version and hide What's new", () => {
+    expect(() => assertVersionsAgree({ ...AGREED, dashboard: '0.0.8' })).toThrow(
+      /packages\/dashboard\/package\.json version is 0\.0\.8/,
+    );
+    expect(assertVersionsAgree({ ...AGREED, dashboard: '0.0.9' })).toBe('0.0.9');
+  });
+
   it('fails when the DMG name disagrees with what it holds', () => {
     expect(() => assertVersionsAgree({ ...AGREED, dmg: '0.0.8' })).toThrow(/DMG filename/);
   });

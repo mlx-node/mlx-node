@@ -122,6 +122,7 @@ export default function Engine(): ReactElement {
             <CompactField>
               <Select
                 label="Process"
+                menuWidth="content"
                 options={choices.map((item) => ({
                   value: String(item.pid),
                   label: `${HOST_WORD[item.host]} · :${String(item.port)} · pid ${String(item.pid)}`,

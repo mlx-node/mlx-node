@@ -158,7 +158,7 @@ checkpoint templates kept in `crates/mlx-core/src/tokenizer/fixtures`). The defa
 that names it runs as one that names none. No level raises the 12,000 budget, so the caps above hold for every family
 whose engine enforces that budget. Inkling2's engine does not (`ThinkingPolicy::None`):
 its levels only set the effort number in its prompt (Off 0, Low 0.2, Medium 0.7, High 0.9), so at any level a long
-Inkling2 thought can use the answer room. The agent (the app and `mlx agent` need mlx-agent v0.3.11 or later,
+Inkling2 thought can use the answer room. The agent (the app and `mlx agent` need mlx-agent v0.4.0 or later,
 `MLX_AGENT_MIN_RELEASE`) builds its `reasoning_effort` session option from those rows and adds the level as
 `extra_body.reasoning_effort` (`none` for Off, never `minimal`) only for a model whose `/v1/models` row has
 `owned_by: "mlx-node"` and lists `reasoningEfforts` or `reasoning_efforts` (it reads `reasoningEfforts` first). There it goes beside `output_config.effort` and
@@ -953,7 +953,8 @@ deeper than the direct child folders, models that are not in the catalog, and up
 
 ### Settings
 
-`/settings` (`ui/src/pages/settings.tsx`) is the tenth sidebar item, last in Manage, and `⌘,` opens it. `⌘K` has
+`/settings` (`ui/src/pages/settings.tsx`) is the tenth sidebar item, last in Manage, and `⌘,` opens it. Its header
+shows "Portato {version}" and a **What's new** button (see [What's new](#whats-new)). `⌘K` has
 **Settings**, **Fonts** (the Appearance tab), **Coding settings** (`?section=coding`) and **Licenses**
 (`?section=licenses`). The sidebar footer holds only the engine status link: the gear and its popover are gone, and so
 is the `/fonts` route. Four tabs, the open one in `?section=`: `appearance` (the default, written as no param; any
@@ -1024,6 +1025,64 @@ native crate notices are not in it yet.
   `connect-src 'self'` allows it, and it is not under `/assets/`, so it is not cached for a year. A missing file falls
   back to `index.html` with 200, so the tab reads the content type, not the status, and shows "Could not load the
   license list" with Try again. The dev server serves the files of the last `build:ui`, or a 404.
+
+### What's new
+
+After an update the Control Panel opens a **What's new** window once (`ui/src/shell/whats-new.tsx`): the highlights of
+the new version as a short tour (a demo on top, step dots, the highlight's title and text), **Also in this update (n)**
+with the other changes, each tagged New, Improved or Fixed, **Full changelog** (opens `https://portato.si/changelog` in
+the browser) and **Got it**. With several versions since the last one seen, it shows the highlights of each, newest
+first, under the title of the running version. `⌘K` **What's new** and the **What's new** button in the Settings header
+(beside "Portato {version}") open it again on the running version's notes.
+
+The notes live in one file, `ui/src/lib/changelog.ts`, which the website's `/changelog` page reads too: per version
+`{version, date, highlights: [{title, text, demo?}], changes: [{type, text, pr?}]}`, newest first. `date: null` is a
+version not released yet: the website leaves it out, and the window shows it only when it is the running version. A
+`demo` key names a mini demo drawn from the app's own components with example data (`ui/src/shell/whats-new-demos.tsx`:
+the load card going from the weights to the GPU kernels, the Engine header's Stop and Start button, the model list with
+Inkling-2-Mini on top); a highlight without one shows an icon tile. The tour is adapted from the Arc Pro block
+`ai-feature-launch` (`ui/src/components/arc-x/feature-tour/`): one loop clock fills the active dot and pauses while
+the pointer is on the tour or the tour is off screen; a click on a dot or an arrow key stops the autoplay; under
+reduced motion nothing plays and each demo shows one still frame.
+
+The host decides when it opens by itself (`src/whats-new.ts`), from `~/.mlx-node/desktop/whats-new.json`
+(`{"version":1,"seen":"X.Y.Z"}`, 0600, beside the database) and whether `dashboard.db` was there before this start:
+
+| Last seen version    | Database before | Window                                         |
+| -------------------- | --------------- | ---------------------------------------------- |
+| none, or not `X.Y.Z` | no              | none; the running version is recorded at start |
+| none, or not `X.Y.Z` | yes             | the running version's notes                    |
+| older                | either          | every version after it, up to the running one  |
+| the same             | either          | none                                           |
+| newer (a downgrade)  | either          | none; the stored version stays                 |
+
+A running version that is not `X.Y.Z` (a dev build) never opens it. The version is the dashboard package's, which
+every release bumps with the app. Closing the window any way (Got it, ×, Esc, a click outside) posts
+`POST /api/app/whats-new/seen`, which records the running version unless a newer one is stored. The window waits until
+the page is visible, has had 700 ms to settle, and no other dialog (the palette, a confirmation) is open; it is mounted
+in the app shell, so it never opens over `/welcome`. With an in-memory database (tests) nothing is kept and it never
+opens by itself.
+
+### Update notice
+
+MAIN tells the user once per version when an update is ready (macOS `ready`, Linux notify-only `available`):
+`src/main/update-notice.ts` in the desktop package keeps the version told in `~/.mlx-node/desktop/update-notice.json`
+(`{"version":1,"announced":"X.Y.Z"}`, 0600), written only once the notice was delivered. With a Portato window focused
+the window toasts it ("Portato X is ready", Restart; Linux "Portato X is out", Download) and the file is written on its
+`seen`; otherwise MAIN shows a system notification whose click shows the window, and a notification that fails goes to
+the window instead.
+MAIN posts `{type:'mlx-app-update', state}` to the Control Panel on every updater change and after every fork; the
+runtime keeps it (`src/app-update.ts`), answers `GET /api/app/update`, and pushes it on the live channel as
+`{type:'app-update', state}`. `POST /api/app/update` `{action: restart|restart-anyway|check|download|seen}` goes back to
+MAIN as `{type:'mlx-app-update', action}` (`restart-anyway` as `restart`), checked by the broker like `mlx-engine`; outside
+the app it answers 503. A plain `restart` while a conversation is busy answers 409 `answers-running`, and the window asks
+before it sends `restart-anyway`.
+
+The sidebar shows a card above the status footer while a download runs, when an update is ready, or when a Linux
+version is out (`ui/src/shell/update-notice.tsx`, `ui/src/components/arc-x/update-card/`, adapted from the Arc Pro
+component trial-banner). × folds it into a pill until the app restarts; the rail shows an icon with a dot that opens the
+card in a popover. With answers running, Restart asks first. Settings shows an Updates row under its header. In the dev
+harness `MLX_DEV_APP_UPDATE` fakes the state (see `scripts/dev-dashboard.ts`).
 
 ### Fonts
 
@@ -2827,6 +2886,15 @@ The page is `ui/src/pages/chat.tsx` plus `ui/src/pages/chat/`.
   compaction always draws: a family switch makes the agent compact inside `session/set_model`, so the mark names the
   compaction's cause. A switch inside a turn always draws. One derive (`shownSwitches`, `ui/src/lib/chat-turns.ts`)
   serves the live thread and a page that syncs again.
+- **Model note** (Chat and Work). A typed prompt carries the current model's id, format, weights path and context window
+  as its last block (a `Portato model note 1` resource) when that model is not the one the model was last told of: the
+  About block's model, the last typed prompt's model, or after a finished compaction the About block's again; not known
+  counts as another model. Never on a `continue`. A note counts as read only once the agent stored its prompt (a prompt
+  a hook blocks and a built-in store none): the host reads that, and the told model after an app restart or a rewind,
+  from `updates.jsonl`. The thread, Sessions and the export show no chip for it. A model picked while the session was
+  cold is set with `session/set_model` after its `session/load` (the agent restores the stored model there), and again
+  before a turn's prompt when a load another caller started set another model. Both wait softly (10 min: a switch to
+  another family compacts first); a miss fails that turn as `agent-slow` and the agent lives on.
 - **Thinking** (the Thinking effort column of `ui/src/components/arc-x/model-picker/model-picker.tsx`, Chat and
   Work). The model menu's last column: the levels of the quantization in view, one row each ("Off · Low · Medium ·
   High" for the Qwen line, two rows for a model with two), with a check on the level a pick of that quantization keeps
@@ -3187,6 +3255,7 @@ All state lives on disk; SQLite is only an index.
 | Runtime series                                 | `~/.mlx-node/metrics/runtime/<date>-<pid>.jsonl`                                                    | inference process sampler       | 14 days                                    |
 | Heartbeat                                      | `~/.mlx-node/metrics/runtime/live-<pid>.json`                                                       | inference process sampler       | while the process runs                     |
 | Supervisor state                               | `~/.mlx-node/desktop/supervisor.json`                                                               | desktop MAIN process            | latest only                                |
+| What's new, last seen version                  | `~/.mlx-node/desktop/whats-new.json`                                                                | Control Panel                   | latest only                                |
 | Disposable SQLite index                        | `~/.mlx-node/dashboard.db`                                                                          | Control Panel database worker   | rebuilt when needed                        |
 | Local models                                   | `--models-dir` → `MLX_MODELS_DIR` → `modelsDir` in `~/.mlx-node/config.json` → `~/.mlx-node/models` | downloads, `mlx convert`        | —                                          |
 | Cold tier (paged prefix blocks)                | `~/.cache/mlx-node/paged/v1/` (`MLX_COLD_CACHE_DIR` override)                                       | inference process               | quota, LRU                                 |
@@ -3618,6 +3687,9 @@ yarn workspace @mlx-node/dashboard dev:shots         # PNGs, light/dark x 1180x8
   the failed update): the row reads "Blocked · by a hook" with the hook's words. The fixture's live session has that
   blocked command in its 1st turn, a stop hook failure on every turn (one row, "5 times"), and a hook's note in its 3rd.
   `MLX_DEV_LOAD_KERNELS=3/50` reports the harness engine's load as "Preparing GPU kernels", 3 of 50.
+  `MLX_DEV_WHATS_NEW=0.0.26 MLX_DEV_APP_VERSION=0.0.28` opens the What's new window with every version after 0.0.26
+  (the version is the last one seen); `none` plays an upgrade from before the window (the running version's notes),
+  `fresh` a first start (nothing). Unset, a missing file reads as a first start, so the window stays shut.
 - The fixture home holds three model caches under `prefix-cache/` (sparse files, last used 2 minutes, 3 days and 12
   days ago); the harness holds the lock of the newest one, so the Cache page shows one "In use", and the fixture
   heartbeat names its model. The runtime's roots all come from `fixturePaths(home)`, so it never lists the real
@@ -3938,6 +4010,8 @@ Common params of the metrics routes, parsed by hand: `from`, `to` (epoch ms), `m
 | `/api/github/auth`                    | GET          | transport | `GhAuthState`: `kind` (`signed-in`, `signed-out`, `not-installed`, `outdated`, `error`), `reason`, `login`, `path`, `version`, `checkedAt`; from the cache (30 min, 1 min for `error`) or a new check. 503 with no service. See [GitHub links](#github-links)                                                                                                                                                                                                   |
 | `/api/github/auth/recheck`            | POST         | transport | No body (400). A sign-in check that starts after the call (the token read again); the same answer                                                                                                                                                                                                                                                                                                                                                               |
 | `/api/github/refs`                    | GET          | transport | `?ref=<owner/repo/kind/id>` repeated, 1 to 12 (else 400) → `{auth, login, refs}`: `login` the account the answer was made under (null when not signed in); `refs` keyed by the exact strings sent, one entry per distinct string the scanner takes, a `GhRefResult` (`rich` with `info`, `missing`, `refused` with `resetAt`, `failed`, `unasked`); no entry: parse only                                                                                        |
+| `/api/app/whats-new`                  | GET          | transport | `{current, show, after}`: the running app version, whether the What's new window opens by itself, and the last seen version it shows the versions after (null: only `current`). A fresh install's start records `current`. See [What's new](#whats-new)                                                                                                                                                                                                         |
+| `/api/app/whats-new/seen`             | POST         | transport | No body (400). Records the running version as seen, unless a newer one is stored; the same answer as the GET with `show: false`                                                                                                                                                                                                                                                                                                                                 |
 
 `/api/sessions`, `/api/sessions/:id` and its timeline read both session homes. `origin` is `agent`, `chat` (the Chat
 home) or `work` (an agent-home session the Work index `~/.mlx-node/chat/conversations.json` names). `resumeCommand` is

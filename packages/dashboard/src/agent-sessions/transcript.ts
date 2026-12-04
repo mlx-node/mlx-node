@@ -11,6 +11,7 @@ import { readCompaction } from '../chat/acp/messages.js';
 import {
   base64Bytes,
   diskPicturesRef,
+  isModelNoteText,
   nameOfUri,
   readFolderNote,
   readPdfNote,
@@ -2017,6 +2018,7 @@ export class TranscriptReducer {
     if (!n.xai) {
       switch (tag) {
         case 'user_message_chunk': {
+          if (isModelNoteBlock(update.content)) break;
           const meta = isRecord(update._meta) ? update._meta : {};
           if (str(meta.modelId) !== null) this.model = meta.modelId as string;
           const wasOpen = this.openTurn;
@@ -2601,6 +2603,56 @@ export function promptPictureBlocks(
     found.set(meta.promptIndex, list);
   }
   return found;
+}
+
+/** A resource block that holds the app's model note: the model reads it, the user never sees it. */
+function isModelNoteBlock(block: unknown): boolean {
+  if (!isRecord(block) || block.type !== 'resource' || !isRecord(block.resource)) return false;
+  const text = str(block.resource.text);
+  return text !== null && isModelNoteText(text);
+}
+
+/**
+ * What the model of a stored session was told of its model. `start`: the model of the first typed prompt, null when
+ * there is none or that prompt carried a model note (the About block named another one). `heard`: the model of the
+ * last typed prompt, or `start` when a finished compaction comes after it; null when not known.
+ */
+export interface PromptModels {
+  start: string | null;
+  heard: string | null;
+}
+
+/** {@link PromptModels} of a whole `updates.jsonl` text, rewinds applied first. */
+export function promptModels(text: string): PromptModels {
+  let start: string | null = null;
+  let heard: string | null = null;
+  let firstIndex: number | null = null;
+  let lastIndex: number | null = null;
+  for (const line of filterRewindLines(splitCompleteLines(text))) {
+    const n = parseLine(line);
+    if (n === null) continue;
+    const update = n.update;
+    if (n.xai) {
+      if (readCompaction(update)?.kind === 'completed') heard = start;
+      continue;
+    }
+    if (update.sessionUpdate !== 'user_message_chunk') continue;
+    const meta = isRecord(update._meta) ? update._meta : {};
+    if (!isUsize(meta.promptIndex) || meta.hideFromScrollback === true || meta.interjection === true) continue;
+    if (isModelNoteBlock(update.content)) {
+      if (meta.promptIndex === firstIndex) start = null;
+      continue;
+    }
+    if (meta.promptIndex === lastIndex) continue;
+    const model = str(meta.modelId);
+    if (firstIndex === null) {
+      start = model;
+      firstIndex = meta.promptIndex;
+    }
+    lastIndex = meta.promptIndex;
+    heard = model;
+  }
+  return { start, heard };
 }
 
 export function parseUpdates(text: string, options: { helper?: boolean; sessionId?: string } = {}): ParsedUpdates {

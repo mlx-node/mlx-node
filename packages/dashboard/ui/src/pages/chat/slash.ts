@@ -23,6 +23,7 @@ import { matchCommands } from '../../lib/command-match';
 const APP_ROWS: ReadonlyArray<{ op: AppCommand; about: string; workOnly?: true }> = [
   { op: 'compact', about: CHAT.slash.about.compact },
   { op: 'context', about: CHAT.slash.about.context },
+  { op: 'export-for-debug', about: CHAT.slash.about.exportForDebug },
   { op: 'fork', about: CHAT.slash.about.fork },
   { op: 'plan', about: CHAT.slash.about.plan, workOnly: true },
   { op: 'recap', about: CHAT.slash.about.recap },

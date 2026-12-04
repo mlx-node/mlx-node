@@ -18,10 +18,12 @@ import { readRunState, type RunState } from '../../agent-sessions/run-state.js';
 import {
   findRun,
   NOTICE_TEXT_CHARS,
+  promptModels,
   runsNamed,
   truncateField,
   WAKE_PROMPT_ID,
   workflowCommand,
+  type PromptModels,
   type UpdateLine,
 } from '../../agent-sessions/transcript.js';
 import type { TranscriptEntry } from '../../agent-sessions/types.js';
@@ -96,6 +98,7 @@ import {
 import type { ProviderSource } from '../providers/source.js';
 import type { ProviderId } from '../providers/types.js';
 import { needleList } from '../redact.js';
+import { HELP_SKILL_BUNDLE, HELP_SKILL_FILE } from '../skills/manifest.js';
 import { stepLevel } from '../thinking-levels.js';
 import { EFFORT_CONFIG_ID, modelThinking } from '../thinking.js';
 import {
@@ -134,6 +137,7 @@ import {
 } from '../types.js';
 import { parseWebResultText, type WebResult } from '../web/result-text.js';
 import { editLanding, type WorkFolderCheck } from '../work-folder.js';
+import { aboutSession, machineFacts, modelSwitchNote, type MachineFacts, type ModelFacts } from './about.js';
 import { ActivityTracker, type ScheduleDeleting, wakeDueOf, type WakeDue } from './activity-tracker.js';
 import { AddressLedger, writeLedgerFile } from './address-ledger.js';
 import { type AgentEntriesEvent, AgentWatches, readAgentUpdates } from './agent-watch.js';
@@ -327,6 +331,13 @@ export const RECAP_WAIT_MS = 120_000;
  * miss ends that one `load-slow`, the agent and its background work live on, and the late load lands as a load does.
  */
 export const LOAD_SOFT_MS = ACP_TIMEOUTS['session/load'];
+/**
+ * The soft deadline of a turn's `session/set_model`: a switch to another model family compacts the conversation first,
+ * a model call. A miss leaves the agent alive.
+ */
+export const MODEL_SWITCH_MS = 600_000;
+/** A soft call's deadline passed. */
+const MISSED = Symbol('missed');
 
 /** The agent's name of each rewind mode. */
 const REWIND_MODES: Readonly<Record<RewindMode, string>> = {
@@ -504,6 +515,8 @@ export interface HostTimings {
   recapMs: number;
   /** {@link LOAD_SOFT_MS}. */
   loadSoftMs: number;
+  /** {@link MODEL_SWITCH_MS}. */
+  modelSwitchMs: number;
 }
 
 const DEFAULT_TIMINGS: HostTimings = {
@@ -533,6 +546,7 @@ const DEFAULT_TIMINGS: HostTimings = {
   recapAckMs: RECAP_ACK_MS,
   recapMs: RECAP_WAIT_MS,
   loadSoftMs: LOAD_SOFT_MS,
+  modelSwitchMs: MODEL_SWITCH_MS,
 };
 
 export interface TurnResult {
@@ -636,8 +650,10 @@ export interface AgentHostOptions {
   readEndpoint: EndpointReader;
   providers: ProviderSource;
   clientVersion: string;
-  /** Chat: the system prompt (`chatPrompt(skill)`). */
+  /** Chat: the system prompt (`chatPrompt(skills)`); each session adds its About block. */
   chatPrompt?: string;
+  /** The machine facts of the About block; read from `node:os` once when absent. */
+  machine?: MachineFacts;
   /** Chat: how the agent starts the web tool server. */
   webServer?: { command: string; script: string };
   extraCaCerts?: string;
@@ -649,9 +665,9 @@ export interface AgentHostOptions {
   claudeCode?: () => boolean;
   /** `GROK_HOME` of the Work agent: the runtime's agent home. Chat's is `paths.chatAgent`. */
   agentHome: string;
-  /** Work: the folder the agent stores a session in, as the sessions reader finds it; null when it finds none. */
+  /** The folder the agent stores a session in, as the sessions reader finds it; null when it finds none. */
   sessionDir?: (sessionId: string) => string | null;
-  /** Work: the user's home. */
+  /** The user's home: Work's folder rule, and the About block's `~`. */
   homeDir?: string;
   /** Work: the folder rule, applied again right before `session/new` and `session/load`. */
   checkCwd?: (path: string) => Promise<WorkFolderCheck>;
@@ -920,6 +936,13 @@ interface HostSession {
    */
   efforts: string[] | null;
   effort: string | null;
+  /** What the model was told of its model ({@link PromptModels}); null: read from the disk before the next prompt. */
+  models: PromptModels | null;
+  /**
+   * The model a sent note named. The agent stores a prompt only once it goes to the model (a blocked prompt or a
+   * built-in stores none), so the disk says before the next prompt whether the model read it.
+   */
+  noted: string | null;
 }
 
 /** The wait for one recap: its start, the watchdog, and the end its `done` resolves with. */
@@ -969,6 +992,8 @@ interface Running {
   guardHook: string | null;
   /** Work: this process answered `_x.ai/subagent/message` as not found (an agent without the feature on). */
   messagesOff: boolean;
+  /** The endpoint file's facts per model id at this start, for the About block: never the token or the url. */
+  catalog: ReadonlyMap<string, ModelFacts>;
 }
 
 export interface CreateInput {
@@ -1016,6 +1041,7 @@ export class AgentHost {
   private failure: ChatFailure | null = null;
   /** Work: the PDF tool's files were written at the last start (false: a file of the person's holds a name); null before one. */
   private pdfToolOpen: boolean | null = null;
+  private machine: MachineFacts | null = null;
   /** Work: the app's `read-pdf`, as the last agent start found it in the agent home; null when that file is not the app's. */
   private appWorkflow: AppWorkflow | null = null;
   private running: Running | null = null;
@@ -1660,7 +1686,7 @@ export class AgentHost {
     saveLedgerFile(ledgerFile, []);
     this.sessionsNew += 1;
     try {
-      const params = this.newParams(cwd, input.modelId, web, ledgerFile);
+      const params = this.newParams(running, cwd, input.modelId, web, ledgerFile);
       reply = readSessionReply(await this.call(running, 'session/new', params, ACP_TIMEOUTS['session/new']));
       if (reply.sessionId === null) throw new AgentHostError('agent-protocol-error');
     } catch (error) {
@@ -1671,6 +1697,7 @@ export class AgentHost {
       if (this.sessionsNew === 0) this.startedEarly.clear();
     }
     const session = this.register(reply.sessionId, cwd, input.modelId, false, ledgerFile);
+    session.models = { start: input.modelId, heard: input.modelId };
     session.web = web;
     session.efforts = reply.efforts;
     session.effort = reply.effort;
@@ -2581,6 +2608,9 @@ export class AgentHost {
         launch,
         guardHook: guardName === null ? null : workGuardHookName(guardName),
         messagesOff: false,
+        catalog: new Map(
+          endpoint.models.map((m) => [m.name, { format: m.format, variant: m.variant, path: m.path }] as const),
+        ),
       };
     } finally {
       if (this.launchingProcess === proc) this.launchingProcess = null;
@@ -2878,6 +2908,8 @@ export class AgentHost {
       goal: null,
       efforts: null,
       effort: null,
+      models: null,
+      noted: null,
     };
     this.sessions.set(id, session);
     return session;
@@ -2947,13 +2979,33 @@ export class AgentHost {
     return this.mode === 'chat' ? this.opts.providers.chatWeb() : NO_WEB;
   }
 
-  private newParams(cwd: string, modelId: string, web: ChatWebEnv, ledgerFile: string | null): Record<string, unknown> {
+  private newParams(
+    running: Running,
+    cwd: string,
+    modelId: string,
+    web: ChatWebEnv,
+    ledgerFile: string | null,
+  ): Record<string, unknown> {
+    this.machine ??= this.opts.machine ?? machineFacts();
+    const about = aboutSession({
+      appVersion: this.opts.clientVersion,
+      mode: this.mode,
+      machine: this.machine,
+      modelId,
+      model: running.catalog.get(modelId) ?? null,
+      contextTokens: running.models.find((m) => m.modelId === modelId)?.contextTokens ?? null,
+      home: this.opts.homeDir ?? homedir(),
+    });
     if (this.mode === 'work') {
+      const pluginDirs = this.opts.providers.workPluginDirs();
+      const help = join(this.opts.paths.plugins, HELP_SKILL_BUNDLE);
       return workSessionParams({
         cwd,
         modelId,
         guardDir: this.opts.paths.workGuard,
-        pluginDirs: this.opts.providers.workPluginDirs(),
+        pluginDirs,
+        about,
+        helpSkill: pluginDirs.includes(help) ? join(help, ...HELP_SKILL_FILE.split('/')) : null,
       });
     }
     if (this.opts.chatPrompt === undefined || this.opts.webServer === undefined || ledgerFile === null) {
@@ -2966,6 +3018,7 @@ export class AgentHost {
       web,
       extraCaCerts: this.opts.extraCaCerts,
       prompt: this.opts.chatPrompt,
+      about,
       pluginDir: pluginDir(this.opts.paths, CHAT_SKILL_PLUGIN),
       ledgerFile,
     });
@@ -3070,7 +3123,7 @@ export class AgentHost {
     const web = this.sessionWeb();
     session.web = web;
     this.saveLedger(session);
-    const params = loadSessionParams(this.newParams(cwd, load.modelId, web, session.ledgerFile), session.id);
+    const params = loadSessionParams(this.newParams(running, cwd, load.modelId, web, session.ledgerFile), session.id);
     let answer: unknown;
     if (soft) {
       const call = running.process.client.start('session/load', params, null);
@@ -3084,9 +3137,20 @@ export class AgentHost {
     } else {
       answer = await this.call(running, 'session/load', params, ACP_TIMEOUTS['session/load']);
     }
-    const reply = readSessionReply(answer);
+    let reply = readSessionReply(answer);
     session.efforts = reply.efforts;
     session.effort = reply.effort;
+    if (reply.currentModelId !== load.modelId) {
+      const switched = await this.switchModel(running, session, load.modelId).catch((error: unknown) => {
+        this.drop(session.id);
+        throw error;
+      });
+      if (switched === 'slow') {
+        this.drop(session.id);
+        throw new AgentHostError('agent-slow');
+      }
+      reply = { ...reply, currentModelId: switched === 'ok' ? load.modelId : null };
+    }
     const guard = await this.guard(running, session, { ...reply, sessionId: session.id }, load.modelId, false, soft);
     if (guard.ok && this.mode === 'work') {
       session.editsGranted = false;
@@ -3094,6 +3158,50 @@ export class AgentHost {
       this.opts.listener?.onSessionReady?.(session.id);
     }
     return guard;
+  }
+
+  /**
+   * `session/set_model`, then `_x.ai/session/info` to confirm it, both soft: a switch to another model family compacts
+   * the conversation before it answers, and a missed hard deadline would stop the agent with every session in it.
+   * `slow`: the agent did not confirm the model in {@link HostTimings.modelSwitchMs}; `refused`: it answered with
+   * another model or an error.
+   */
+  private async switchModel(
+    running: Running,
+    session: HostSession,
+    modelId: string,
+  ): Promise<'ok' | 'refused' | 'slow'> {
+    const soft = async (method: string, params: unknown, ms: number): Promise<unknown> => {
+      try {
+        return await running.process.client.requestSoft(method, params, ms);
+      } catch (error) {
+        if (!(error instanceof AcpSoftTimeoutError)) return this.replyOf(running, Promise.reject(error));
+        error.late.catch(() => {});
+        return MISSED;
+      }
+    };
+    session.efforts = null;
+    session.effort = null;
+    let late: boolean;
+    let info: unknown;
+    try {
+      late =
+        (await soft('session/set_model', { sessionId: session.id, modelId }, this.timings.modelSwitchMs)) === MISSED;
+    } catch (error) {
+      if (error instanceof AcpRpcError) return 'refused';
+      throw error;
+    }
+    try {
+      info = await soft('_x.ai/session/info', { sessionId: session.id }, this.timings.contextInfoMs);
+    } catch (error) {
+      if (error instanceof AcpRpcError) return late ? 'slow' : 'refused';
+      throw error;
+    }
+    if (info !== MISSED && readSessionInfo(info)?.model === modelId) {
+      session.modelId = modelId;
+      return 'ok';
+    }
+    return late || info === MISSED ? 'slow' : 'refused';
   }
 
   private loadOnce(running: Running, session: HostSession, load: LoadInput, soft: boolean): Promise<GuardResult> {
@@ -3192,7 +3300,16 @@ export class AgentHost {
             return unsent({ outcome: 'refused', failure: 'slash-text' });
           }
           const running = loaded.running;
+          if (session.modelId !== load.modelId) {
+            // A load another caller started (a recap) set its own model: the turn's pick is set here.
+            const switched = await this.switchModel(running, session, load.modelId);
+            if (turn.recorded !== null) return unsent({ outcome: causeOutcome(turn.recorded) });
+            if (switched === 'slow') return unsent({ failure: 'agent-slow' });
+            if (switched === 'refused') return unsent({ outcome: 'refused', failure: 'model-unavailable' });
+          }
           await this.applyEffort(running, session, load.thinking);
+          if (turn.recorded !== null) return unsent({ outcome: causeOutcome(turn.recorded) });
+          session.models = await this.toldModels(session);
           if (turn.recorded !== null) return unsent({ outcome: causeOutcome(turn.recorded) });
           const endpoint = await this.opts.readEndpoint();
           if (turn.recorded !== null) return unsent({ outcome: causeOutcome(turn.recorded) });
@@ -3245,16 +3362,18 @@ export class AgentHost {
       let prompt = text;
       let blocks = attachments;
       let promptMeta = meta;
+      const note = this.modelNote(running, session) ?? undefined;
       for (;;) {
         turn.between = false;
         turn.toolSeen = false;
         turn.endSeen = false;
         const sent = running.process.client.start(
           'session/prompt',
-          promptParams(session.id, prompt, blocks, promptMeta),
+          promptParams(session.id, prompt, blocks, promptMeta, turn.continues === 0 ? note : undefined),
           null,
         );
         turn.prompt = { client: running.process.client, id: sent.id };
+        if (note !== undefined && turn.continues === 0) session.noted = session.modelId;
         if (turn.continues > 0) this.opts.listener?.onAutoContinue?.(session.id, turn.continues);
         const end = await this.promptEnd(sent.reply, turn, running, () => exited);
         if (end.outcome !== 'output-limit' || this.mode !== 'work') return this.withContinues(turn, end);
@@ -3275,6 +3394,39 @@ export class AgentHost {
       turn.gap = null;
       this.exitWaiters.delete(onExit);
     }
+  }
+
+  /**
+   * What the model was told before this prompt: the host's own, else the session's stored updates (nothing known when
+   * they cannot be read). After a sent note the stored updates say whether the model read it; with none to read, it did.
+   */
+  private async toldModels(session: HostSession): Promise<PromptModels> {
+    const noted = session.noted;
+    session.noted = null;
+    if (session.models !== null && noted === null) return session.models;
+    let text = '';
+    try {
+      text = await readAgentUpdates(this.opts.sessionDir?.(session.id) ?? null);
+    } catch {
+      text = '';
+    }
+    if (session.models !== null && noted !== null && text === '') return { start: session.models.start, heard: noted };
+    return promptModels(text);
+  }
+
+  /**
+   * The note of the model's facts when the model answering is not the one the model was last told of; null when it is,
+   * and when the agent would drop the note (it takes no embedded resources).
+   */
+  private modelNote(running: Running, session: HostSession): string | null {
+    if (session.models?.heard === session.modelId || running.embeddedContext !== true) return null;
+    const modelId = session.modelId;
+    return modelSwitchNote({
+      modelId,
+      model: running.catalog.get(modelId) ?? null,
+      contextTokens: running.models.find((m) => m.modelId === modelId)?.contextTokens ?? null,
+      home: this.opts.homeDir ?? homedir(),
+    });
   }
 
   /** The end of one `session/prompt`: the reply, or the error it got. */
@@ -3398,6 +3550,9 @@ export class AgentHost {
   private onCompaction(session: HostSession, update: CompactionUpdate): void {
     const turn = session.turn;
     if (update.kind !== 'started') {
+      if (update.kind === 'completed' && session.models !== null) {
+        session.models = { start: session.models.start, heard: session.models.start };
+      }
       if (turn !== null) this.resumeCap(session, turn);
       this.endCompaction(session);
       return;
@@ -3507,6 +3662,7 @@ export class AgentHost {
         }
       }
       op.sent = true;
+      if (input.mode !== 'files') session.models = null;
       const reply = await execute(true);
       if (reply === null || !reply.success) return { outcome: 'refused' };
       const failed = restores.filter((path) => !reply.reverted.includes(path));

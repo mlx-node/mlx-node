@@ -46,6 +46,33 @@ Every other byte of every free file equals the registry JSON.
 
 `lib/media.ts` names sample images under `/media/` that this site does not ship. Nothing the site renders reads them.
 
+## Adapted free items (MIT)
+
+| Item | Files | Registry URL |
+| --- | --- | --- |
+| changelog-feed (block) | `blocks/changelog-feed/changelog-feed.tsx`, `blocks/changelog-feed/changelog-feed.module.css` | `https://uiarc.dev/r/changelog-feed.json` (fetched 2026-12-02) |
+
+The `/changelog` page's list. It was not installed with the CLI: the two files were written by hand from the registry
+JSON, and they differ from it on purpose, so they are not byte-comparable. Each starts with a comment that names the
+source. What changed, against the registry files:
+
+- One entry per release, not one per change: a release shows its highlights (title and text), and its change list,
+  each change with its type and an optional link, opens in place. The change list is a native `<details>` (the newest
+  one open), so it opens without a script; the block's button rows, `aria-controls` panels and height spring are gone,
+  and the open and close are a CSS transition on `::details-content` where the browser has `interpolate-size`.
+- The page scrolls, not a 560 px box: the filters, the count and the month links are one bar that sticks under the
+  page header (`stickyTop`), and the month tracking reads the window's scroll. The month label with its count above
+  the list is gone; every month keeps a visible heading.
+- The month links are `<a href="#month-...">`, so they jump without a script; with one, they scroll smoothly (none
+  under reduced motion), update the hash and move focus to the month's heading. No month is marked until the script
+  runs, so a page without one never shows a stale mark.
+- Filters keep the chips, their counts, the mark and tick motion and Show all. A filter shows only the matching
+  changes of each release, without the highlights, and hides releases and months with none. The chips sit in a
+  `data-js-only` box, so a page without a script does not show controls that cannot work.
+- The subscribe form, the photo and code media, `CopyButton`, `lib/media.ts`, the sample data and the `next/image`
+  import are removed. The props are new: `releases`, `months`, `endNote`, `defaultOpen`, `stickyTop`, `className`.
+- Every animation has a reduced-motion branch that is instant, as upstream.
+
 ## Arc Pro items (Arc Pro license, NOT MIT)
 
 These files are licensed under the Arc Pro license (https://uiarc.dev/license).

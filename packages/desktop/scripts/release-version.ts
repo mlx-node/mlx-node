@@ -210,6 +210,11 @@ export interface ReleaseVersions {
   dmg: string | null;
   /** Parsed out of the Squirrel.Mac update archive filename. */
   zip: string | null;
+  /**
+   * `packages/dashboard/package.json`: the version the Control Panel reports and the What's new window compares.
+   * Private like the desktop manifest, so `tools bump` skips it too.
+   */
+  dashboard?: string | null;
   /** Parsed out of the Windows NSIS installer filename, when that job has produced it. */
   windowsInstaller?: string | null;
   /** Parsed out of the Windows MSIX package, when that job has produced it. */
@@ -241,6 +246,13 @@ export function assertVersionsAgree(versions: ReleaseVersions): string {
       remedy:
         '`tools bump` skips private workspaces and @mlx-node/desktop is private — ' +
         'set packages/desktop/package.json "version" to match the tag, then re-tag',
+    },
+    {
+      label: 'packages/dashboard/package.json version',
+      value: versions.dashboard ?? null,
+      remedy:
+        "the Control Panel reports this version and What's new compares it, so a stale one hides the release notes — " +
+        'set packages/dashboard/package.json "version" to match the tag, then re-tag',
     },
     {
       label: 'CFBundleShortVersionString',

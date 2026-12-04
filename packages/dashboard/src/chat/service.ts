@@ -130,7 +130,7 @@ import {
   type QueuePatchInput,
   type RewindInput,
 } from './route-input.js';
-import { defaultSkillsDir, readChatSkill } from './skills/manifest.js';
+import { defaultSkillsDir, readChatSkill, readHelpSkill } from './skills/manifest.js';
 import { stepLevel } from './thinking-levels.js';
 import { agentTitle, promptTitle, resolveTitle } from './titles.js';
 import {
@@ -621,7 +621,7 @@ export class ChatService {
     const skillsDir = options.skillsDir ?? defaultSkillsDir();
     let prompt: string | undefined;
     try {
-      prompt = chatPrompt(readChatSkill(skillsDir));
+      prompt = chatPrompt({ help: readHelpSkill(skillsDir), web: readChatSkill(skillsDir) });
     } catch {
       prompt = undefined;
     }
@@ -659,6 +659,7 @@ export class ChatService {
       readEndpoint: this.readEndpoint,
       providers: this.providers,
       clientVersion: options.clientVersion,
+      homeDir: options.homeDir,
       now: this.now,
       timings: options.timings,
       needles: () => this.needles(),
@@ -671,6 +672,7 @@ export class ChatService {
         webServer: options.webServer ?? { command: process.execPath, script: webServerScript() },
         extraCaCerts: options.extraCaCerts,
         username: options.username,
+        sessionDir: (id) => this.sessionDir('chat', id),
         listener: this.listenerFor('chat'),
       }),
       work: new AgentHost({
@@ -679,7 +681,6 @@ export class ChatService {
         baseEnv: options.baseEnv,
         loginPath: options.workLoginPath,
         claudeCode: () => this.workSettings.claudeCode,
-        homeDir: options.homeDir,
         tempRoots: this.tempRoots,
         refused: this.folderRules.refused.map((f) => realFolder(f)),
         checkCwd: (path) => checkWorkFolder(path, this.folderRules),
@@ -748,6 +749,52 @@ export class ChatService {
       if (timer !== null) clearTimeout(timer);
     }
     return needleList(this.needles());
+  }
+
+  /**
+   * The app's keys and tokens for Export for debug, and whether every store answered in time: when one did not, or
+   * failed, a key may be missing from the list and the sheet says so.
+   */
+  async exportNeedles(): Promise<{ needles: string[]; complete: boolean }> {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const budget = new Promise<'late'>((resolve) => {
+      timer = setTimeout(() => resolve('late'), this.opts.needlesWaitMs ?? NEEDLES_WAIT_MS);
+    });
+    const read = Promise.all([
+      this.opts.readEndpoint(),
+      this.providers.settled().then(() => this.providers.refreshKeys()),
+    ]).then(
+      ([endpoint]) => {
+        if (endpoint !== null) this.inferenceToken = endpoint.token;
+        return 'read' as const;
+      },
+      () => 'failed' as const,
+    );
+    let how: 'read' | 'failed' | 'late';
+    try {
+      how = await Promise.race([read, budget]);
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+    }
+    return { needles: needleList(this.needles()), complete: how === 'read' && this.providers.keysKnown() };
+  }
+
+  /** The engine and the chat models it holds now, with their windows: what Export for debug's model check uses. */
+  async checkEngine(): Promise<{
+    url: string;
+    token: string;
+    resident: string[];
+    windows: Map<string, number | null>;
+  } | null> {
+    const endpoint = await this.endpoint();
+    if (endpoint === null) return null;
+    const state = await this.state();
+    return {
+      url: endpoint.url,
+      token: endpoint.token,
+      resident: state.resident.map((r) => r.modelId),
+      windows: new Map(state.models.map((m) => [m.id, m.contextTokens])),
+    };
   }
 
   /** A picture of a message conversation `id` sent in this app run, by its entry's `picturesRef` and its `block`. */

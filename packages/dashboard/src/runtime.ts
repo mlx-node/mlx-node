@@ -31,17 +31,26 @@ import type { EngineAction, IngestSummary, MainApiContext } from './api/context.
 import { dispatchMain, isApiPath, routePatternFor, splitSegments } from './api/dispatch.js';
 import { failure, toFailure, type ApiResponse } from './api/errors.js';
 import type { ContextCallsResponse } from './api/handlers/context-calls.js';
+import {
+  EXPORT_CHECK_TEXT_ROUTE,
+  EXPORT_SAVE_ROUTE,
+  EXPORT_SCAN_ROUTE,
+  readExportSaveBody,
+} from './api/handlers/export.js';
 import { probeHostGpu } from './api/handlers/host.js';
 import { answerPromptPictures, PROMPT_PICTURES_ROUTE } from './api/handlers/sessions.js';
+import { AppUpdateFeed, readAppUpdateState, type AppUpdateAction } from './app-update.js';
 import { launchFromProbe, type HostTimings } from './chat/agent/agent-host.js';
 import type { EndpointReader } from './chat/agent/endpoint.js';
 import { needsLoginPath, resolveLoginPath, withLoginPath } from './chat/agent/login-path.js';
 import type { AllowedRoot } from './chat/agent/roots.js';
+import { createMessage } from './chat/agent/select-model.js';
 import { chatPaths, defaultChatRoot } from './chat/paths.js';
 import { KeyringSecretStore, type SecretStore } from './chat/providers/secrets.js';
 import { ProvidersService } from './chat/providers/service.js';
 import type { ProviderId } from './chat/providers/types.js';
 import { redactDeep, redactEntry } from './chat/redact.js';
+import { noBody } from './chat/route-input.js';
 import { ChatService, webServerScript, type AgentResolution } from './chat/service.js';
 import { readPathEnv } from './chat/skills/cli-check.js';
 import type { AppEnd, ChatHostEvent, ConversationEvent } from './chat/types.js';
@@ -49,6 +58,9 @@ import type { GitDeps } from './chat/work-git.js';
 import { CodingAgentsService } from './coding-agents.js';
 import type { CodingAgentsOptions } from './coding-agents.js';
 import { DownloadManager, type DownloadEvent } from './download.js';
+import { exportHostInput, exportKeys } from './export/host.js';
+import { checkModel, ModelChecks } from './export/model-check.js';
+import { hostNames, type ScrubSystem } from './export/scrub.js';
 import { GithubService, type GithubDeps } from './github/service.js';
 import { createLiveWatcher, type LiveEvent } from './live.js';
 import { defaultModelsDir } from './models.js';
@@ -62,6 +74,7 @@ import {
 } from './paths.js';
 import type { ChatScope } from './rpc/protocol.js';
 import { SystemOneService, type SystemOneJobSnapshot } from './systemone.js';
+import { WhatsNewStore } from './whats-new.js';
 import { startDbWorker, type DbWorkerLifecycle, type WorkerQueue } from './worker/client.js';
 import { startInProcessDbWorker } from './worker/in-process.js';
 
@@ -173,6 +186,20 @@ export interface DashboardRuntimeOptions {
   github?: Partial<GithubDeps>;
   /** The desktop app's engine Start / Stop. Without it `POST /api/engine/*` answers 503 and the Engine page shows no button. */
   engineControl?: (action: EngineAction) => void;
+  /** The window's app update actions, for MAIN. Without it `POST /api/app/update` answers 503. */
+  appUpdateControl?: (action: AppUpdateAction) => void;
+  /**
+   * What's new after an update. `path`: the last seen version, default `desktop/whats-new.json` beside the database
+   * (none for an in-memory one). `version`: the running app version, default this package's. `earlierData`: whether app
+   * data was there before this start, default whether the database file existed.
+   */
+  whatsNew?: { path?: string; version?: string; earlierData?: boolean };
+  /** Where Export for debug saves its zip. Default `Downloads` in the Work home. Tests and the dev harness pass a temp folder. */
+  exportDir?: string;
+  /** Tests: this computer's names as Export for debug replaces them. Default: the real ones, with the Work home. */
+  exportNames?: Partial<ScrubSystem>;
+  /** Shows a saved export in Finder, through MAIN. Without it `POST /api/app/reveal` answers 503 and the page hides the button. */
+  revealControl?: (path: string) => void;
 }
 
 /** One API call, addressed the way `fetch` would address it. */
@@ -217,6 +244,11 @@ export interface DashboardRuntime {
   watchChat(scope: ChatScope, send: (event: ChatHostEvent | ConversationEvent) => void): () => void;
   /** Subscribe to a System One job's status/result updates. Returns the unsubscribe. */
   watchSystemOne(jobId: string, listener: (event: SystemOneJobSnapshot) => void): () => void;
+  /**
+   * Keep MAIN's app update state: answered by `GET /api/app/update` and pushed to every live watch. False, and nothing
+   * kept, when `state` is not a valid state.
+   */
+  setAppUpdate(state: unknown): boolean;
   /** The conversations with a turn running, both modes. Synchronous: no worker, no fs. */
   busyConversations(): string[];
   /** The running turns a close would stop: those not already stopping for another cause. Synchronous. */
@@ -330,6 +362,16 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
   const chatOpts = opts.chat ?? {};
   const paths = chatPaths(resolve(chatOpts.root ?? defaultChatRoot()));
 
+  // Read before the worker creates the database: an existing one is the proof of an earlier start of the app.
+  const dbExisted = dbPath !== ':memory:' && existsSync(dbPath);
+  const appVersion = opts.whatsNew?.version ?? dashboardVersion();
+  const whatsNew = new WhatsNewStore({
+    path: opts.whatsNew?.path ?? (dbPath === ':memory:' ? null : join(dirname(dbPath), 'desktop', 'whats-new.json')),
+    current: appVersion,
+    earlierData: opts.whatsNew?.earlierData ?? dbExisted,
+  });
+  void whatsNew.start();
+
   // Kept on this thread: one `mkdir` at construction is not the blocking problem,
   // and an unwritable location stays a synchronous, actionable throw from the
   // factory instead of an asynchronous worker death.
@@ -352,6 +394,7 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
     chatAgentHome: paths.chatAgent,
     chatIndexPath: paths.conversations,
     scratchFolders: paths.scratchFolders,
+    exportDir: opts.exportDir ?? join(chatOpts.homeDir ?? homedir(), 'Downloads'),
   };
   const worker = opts.inProcessWorker
     ? startInProcessDbWorker(workerBoot)
@@ -447,6 +490,7 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
     );
     return hostGpuPromise;
   };
+  const appUpdate = new AppUpdateFeed();
   const context: MainApiContext = {
     modelsDir,
     tracesDir,
@@ -462,7 +506,45 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
     github,
     hostGpu,
     engineControl: opts.engineControl,
+    whatsNew,
+    appUpdate,
+    appUpdateControl: opts.appUpdateControl,
+    revealControl: opts.revealControl,
   };
+  const keySources = {
+    needles: () => chat.exportNeedles(),
+    githubToken: () => github.heldToken(),
+    env: workBase,
+    home: workHome,
+  };
+  const exportNames = { ...hostNames(workHome), ...opts.exportNames };
+  const checkEngine = () => chat.checkEngine().catch(() => null);
+  const exportChecks = new ModelChecks({
+    engine: checkEngine,
+    text: async (id, snapshot) => {
+      const response = await worker.call({
+        method: 'POST',
+        path: `/api/sessions/${encodeURIComponent(id)}/export/check-text`,
+        body: { snapshot },
+        route: EXPORT_CHECK_TEXT_ROUTE,
+      });
+      if (!response.ok) return 'expired';
+      return response.body as { text: string; total: number; model: string | null };
+    },
+    send: (target, payload, options) => createMessage(target, payload, options),
+  });
+  context.exportChecks = exportChecks;
+  const exportHost = () =>
+    exportHostInput({
+      ...keySources,
+      live: () => live.readNow(),
+      names: exportNames,
+      version: appVersion,
+      chatState: async () => {
+        const state = await chat.state();
+        return { agent: { tag: state.agent.tag }, models: state.models };
+      },
+    });
 
   // The boot ingest runs inside the worker; only the periodic rescan is driven
   // from here. It is the backstop of the live watcher's ingest, and reports to it.
@@ -477,6 +559,7 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
     draining ??= (async () => {
       clearInterval(ingestTimer);
       hostGpuAbort.abort();
+      exportChecks.close();
       live.close();
       // Abort and drain in-flight downloads BEFORE anything else so a shutdown
       // (SIGINT/SIGTERM → `process.exit`) can't kill the process mid-write and
@@ -542,6 +625,39 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
               ),
           );
         }
+        if (route?.pattern === EXPORT_SCAN_ROUTE) {
+          // The worker holds no secret: the app's keys and tokens go with the call, and the page's body never does.
+          if (c.bodyError !== undefined) return failure('E_BAD_REQUEST', c.bodyError);
+          try {
+            noBody(c.body);
+          } catch {
+            return failure('E_BAD_REQUEST', 'This request takes no body.');
+          }
+          const host = await exportHost();
+          const response = await worker.call(
+            { method: c.method, path: c.path, body: { host }, route: route.pattern },
+            signal,
+          );
+          if (!response.ok) return response;
+          const model = (response.body as { model: string | null }).model;
+          const check = { model: checkModel(await checkEngine(), model) };
+          return { ...response, body: { ...(response.body as object), check } };
+        }
+        // Only the model check reads a scan's text; a page never does.
+        if (route?.pattern === EXPORT_CHECK_TEXT_ROUTE) return failure('E_NOT_FOUND', 'No such route.');
+        if (route?.pattern === EXPORT_SAVE_ROUTE) {
+          if (c.bodyError !== undefined) return failure('E_BAD_REQUEST', c.bodyError);
+          const body = readExportSaveBody(c.body);
+          if (typeof body === 'string') return failure('E_BAD_REQUEST', body);
+          // Read again: a key the scan could not read is taken out of the zip too.
+          const keys = await exportKeys(keySources);
+          const response = await worker.call(
+            { method: c.method, path: c.path, body: { choice: body, keys }, route: route.pattern },
+            signal,
+          );
+          if (!response.ok) return response;
+          return { ...response, body: { ...(response.body as object), canReveal: opts.revealControl !== undefined } };
+        }
         if (route?.thread === 'worker') {
           const text = c.method === 'GET' ? sessionTextRoute(url.pathname) : null;
           const needles = text === null ? null : chat.redactionNeedles();
@@ -579,7 +695,20 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
       return downloads.subscribe(jobId, listener);
     },
     watchLive(listener: (event: LiveEvent) => void): () => void {
-      return live.subscribe(listener);
+      const stopLive = live.subscribe(listener);
+      const current = appUpdate.get();
+      if (current !== null) listener({ type: 'app-update', state: current });
+      const stopUpdate = appUpdate.subscribe((state) => listener({ type: 'app-update', state }));
+      return () => {
+        stopLive();
+        stopUpdate();
+      };
+    },
+    setAppUpdate(value: unknown): boolean {
+      const state = readAppUpdateState(value);
+      if (state === null) return false;
+      appUpdate.set(state);
+      return true;
     },
     watchChat(scope: ChatScope, send: (event: ChatHostEvent | ConversationEvent) => void): () => void {
       return chat.watch(scope, send);
