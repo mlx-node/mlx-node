@@ -82,6 +82,97 @@ pub(super) fn cuda_qwen4_fast_enabled() -> bool {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_PAGED_CUDA_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn with_paged_cuda_enabled<R>(enabled: bool, f: impl FnOnce() -> R) -> R {
+    let prev = TEST_PAGED_CUDA_OVERRIDE.with(|c| c.replace(Some(enabled)));
+    let res = f();
+    TEST_PAGED_CUDA_OVERRIDE.with(|c| c.set(prev));
+    res
+}
+
+/// Whether native paged BF16 KV pool + prefix disk are enabled on CUDA.
+///
+/// Default on whenever CUDA is available; set `MLX_QWEN4_PAGED=0` (or `false`,
+/// `off`, `no`) to fall back to the legacy flat KV cache on CUDA.
+#[inline]
+pub(super) fn paged_cuda_enabled() -> bool {
+    let parse = || match std::env::var("MLX_QWEN4_PAGED") {
+        Ok(v) => {
+            let trimmed = v.trim();
+            !(trimmed.eq_ignore_ascii_case("0")
+                || trimmed.eq_ignore_ascii_case("false")
+                || trimmed.eq_ignore_ascii_case("off")
+                || trimmed.eq_ignore_ascii_case("no"))
+        }
+        Err(_) => true,
+    };
+    #[cfg(test)]
+    {
+        if let Some(v) = TEST_PAGED_CUDA_OVERRIDE.with(std::cell::Cell::get) {
+            return v;
+        }
+        parse()
+    }
+    #[cfg(not(test))]
+    {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ENABLED.get_or_init(parse)
+    }
+}
+
+/// Whether `c`'s pool and indexer page geometry is supported by the 32-token
+/// `LayerKVPool` (`PagedAttentionConfig::validate` + `32 % ratio == 0`).
+#[inline]
+pub(super) fn paged_config_supported(c: &config::Config) -> bool {
+    paged::supports_pool_config(c)
+}
+
+/// Whether a CUDA compute capability `(major, minor)` supports Ampere+ BF16
+/// `cp.async` / Tensor Core instructions used by `qwen4_qsa_paged.cu.inc`
+/// (SM 8.0+).
+#[inline]
+pub(super) fn cuda_sm_supports_paged_qsa(sm: Option<(u8, u8)>) -> bool {
+    sm.is_some_and(|(major, _)| major >= 8)
+}
+
+/// Whether the host CUDA GPU meets the SM 8.0+ requirement for native CUDA
+/// BF16 paged QSA kernels.
+#[inline]
+pub(super) fn cuda_paged_qsa_host_supported() -> bool {
+    crate::accelerator::host_has_cuda()
+        && cuda_sm_supports_paged_qsa(crate::accelerator::caps().cuda_sm)
+}
+
+/// Whether the active GPU backend is CUDA on SM 8.0+ (matching
+/// `crate::accelerator::cuda_sym8_available()`).
+#[inline]
+pub(super) fn cuda_paged_qsa_sm_supported() -> bool {
+    crate::accelerator::cuda_ops_available()
+        && cuda_sm_supports_paged_qsa(crate::accelerator::caps().cuda_sm)
+}
+
+/// Config-aware paged backend check: Metal preserves its existing behavior,
+/// while CUDA requires SM 8.0+ and a compatible paged indexer layout (falling
+/// back cleanly to flat KV on pre-Ampere GPUs or incompatible geometries such
+/// as `indexer_compress_ratio = 3`).
+#[inline]
+pub(super) fn paged_backend_enabled_for_config(c: &config::Config) -> bool {
+    crate::accelerator::host_has_metal()
+        || (cuda_paged_qsa_sm_supported() && paged_cuda_enabled() && paged_config_supported(c))
+}
+
+/// Host-level equivalent of [`paged_backend_enabled_for_config`].
+#[inline]
+pub(super) fn paged_host_enabled_for_config(c: &config::Config) -> bool {
+    crate::accelerator::host_has_metal()
+        || (cuda_paged_qsa_host_supported() && paged_cuda_enabled() && paged_config_supported(c))
+}
+
 use crate::array::MxArray;
 use crate::engine::backend::{ChatBackend, DecodeStep, ResetScope, SaveStateArgs, TurnSetup};
 use crate::engine::model_command::ModelCommand;
@@ -300,6 +391,9 @@ impl Inner {
         if let Err(error) = self.promote_store(&mut memory::admit_direct) {
             tracing::warn!("qwen4 residency: the partial store stays: {error}");
         }
+        if !cfg!(test) && !crate::accelerator::host_has_metal() && cuda_qwen4_fast_enabled() {
+            self.flush_disk_when_idle();
+        }
     }
     /// The bytes of this model the host holds that its ledgers count: the
     /// store's banks, slots and rows, the KV pool and the stored states.
@@ -349,14 +443,14 @@ impl DecodeStep for Step<'_> {
     }
     fn forward_with_token(&mut self, _ids: &MxArray, token: u32) -> Result<(MxArray, bool)> {
         self.0.ensure_barrier_kv_headroom_for_active(1)?;
-        let lazy = self.0.decoder.paged.is_none() && cuda_qwen4_fast_enabled();
+        let lazy = cuda_qwen4_fast_enabled();
         let prev = std::mem::replace(&mut self.0.decoder.cuda_ar_lazy_logits, lazy);
         let res = self.0.decoder.step(token);
         self.0.decoder.cuda_ar_lazy_logits = prev;
         Ok((res?, true))
     }
     fn eval_step(&mut self, next_token: &MxArray, logits: &MxArray, budget_forced: bool) {
-        if self.0.decoder.paged.is_none() && cuda_qwen4_fast_enabled() {
+        if cuda_qwen4_fast_enabled() {
             self.0
                 .decoder
                 .flush_cuda_ar_step(next_token, logits, budget_forced);
@@ -367,7 +461,7 @@ impl DecodeStep for Step<'_> {
         }
     }
     fn end_decode(&mut self) -> Result<()> {
-        if self.0.decoder.paged.is_none() && cuda_qwen4_fast_enabled() {
+        if cuda_qwen4_fast_enabled() {
             self.0.decoder.sync_cuda_pending_states()?;
         }
         Ok(())
@@ -404,7 +498,32 @@ impl PagedStepModel for Step<'_> {
 
     fn paged_step(&mut self, token_id: u32) -> Result<MxArray> {
         self.0.ensure_barrier_kv_headroom_for_active(1)?;
-        self.0.decoder.step(token_id)
+        let lazy = cuda_qwen4_fast_enabled();
+        let prev = std::mem::replace(&mut self.0.decoder.cuda_ar_lazy_logits, lazy);
+        let res = self.0.decoder.step(token_id);
+        self.0.decoder.cuda_ar_lazy_logits = prev;
+        let logits = res?;
+        if let Some(seq) = self.0.active_seq {
+            self.0.maybe_capture_bf16_decode_checkpoint(seq);
+        }
+        Ok(logits)
+    }
+
+    fn eval_step(&mut self, next_token: &MxArray, logits: &MxArray, budget_forced: bool) {
+        if cuda_qwen4_fast_enabled() {
+            self.0
+                .decoder
+                .flush_cuda_ar_step(next_token, logits, budget_forced);
+        } else {
+            Self::EVAL.eval_step(next_token, logits, budget_forced);
+        }
+    }
+
+    fn end_decode(&mut self) -> Result<()> {
+        if cuda_qwen4_fast_enabled() {
+            self.0.decoder.sync_cuda_pending_states()?;
+        }
+        Ok(())
     }
 
     fn supports_greedy_step(&self) -> bool {
@@ -418,12 +537,24 @@ impl PagedStepModel for Step<'_> {
 
     fn maintain_cache(&mut self, step: i32) {
         // The bare paged impl inherited the FLAT every-256-step
-        // `clear_cache` default — preserve that cadence exactly (NOT the
-        // paged helper's 1024-step cadence).
+        // `clear_cache` default — preserve that cadence on Metal, and use the
+        // CUDA threshold gate on CUDA to avoid unnecessary cache churn.
         if (step + 1) % 256 == 0 {
-            crate::array::clear_cache();
+            let should_clear = if crate::accelerator::cuda_ops_available() {
+                crate::array::get_cache_memory()
+                    > crate::accelerator::cuda_cache_clear_threshold_bytes()
+            } else {
+                true
+            };
+            if should_clear {
+                crate::array::clear_cache();
+            }
         }
-        self.0.top_up_disk();
+        if !cfg!(test) && !crate::accelerator::host_has_metal() && cuda_qwen4_fast_enabled() {
+            self.0.poll_disk_landings();
+        } else {
+            self.0.top_up_disk();
+        }
     }
 }
 impl ChatBackend for Inner {
@@ -1163,7 +1294,8 @@ impl Qwen4ExpModel {
                 );
                 let env = std::env::var(crate::cold_tier::PERSIST_PAGED_CACHE_ENV).ok();
                 let (tier_options, disk) = disk_plan(LABEL, &options, env.as_deref())?;
-                let disk = disk && crate::accelerator::host_has_metal();
+                let use_paged = paged_backend_enabled_for_config(&config);
+                let disk = disk && use_paged;
                 let vision = media::Vision::metadata(&raw, &weights, &config)?;
                 let supports_images = vision.available();
                 let tokenizer = Arc::new(Qwen3Tokenizer::load_from_file_sync(
@@ -1376,10 +1508,13 @@ impl Qwen4ExpModel {
                                     .unwrap_or_else(|e| e.into_inner());
                                 let held_back = decoder.weights.held_back_bytes();
                                 // Prebuild optional draft-only Q4 `a4g64@t64` lm_head (341 MiB on
-                                // Flash-Next) after `output.weight` is resident; auto-evict cleanly
-                                // to zero-RAM spanned Q8_0 if it shrinks `pool.lane.window` or
-                                // threatens `max_context` / `store.whole`.
-                                if let Some(ref mut arc_draft) = *draft_opt
+                                // Flash-Next, Metal-only — matches
+                                // `load_plan::estimated_draft_q4_head_bytes`) after `output.weight`
+                                // is resident; auto-evict cleanly to zero-RAM spanned Q8_0 if it
+                                // shrinks `pool.lane.window` or threatens `max_context` /
+                                // `store.whole`.
+                                if crate::accelerator::metal_ops_available()
+                                    && let Some(ref mut arc_draft) = *draft_opt
                                     && let Some(output_ql) = decoder.lm_head_qlinear()
                                     && let Some(draft_mut) = Arc::get_mut(arc_draft)
                                 {
@@ -1488,7 +1623,7 @@ impl Qwen4ExpModel {
                                         "{LABEL} memory plan: the load planned no pool"
                                     ))
                                 })?;
-                                if crate::accelerator::host_has_metal() {
+                                if use_paged {
                                     let adapter =
                                         paged::create(&config, &pool_plan, plan.ceiling_bytes())?;
                                     let pool_bytes = adapter

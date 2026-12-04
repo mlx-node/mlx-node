@@ -35,7 +35,8 @@ pub(super) use device_routes::RouteGuard;
 use device_routes::{DecodeHead, DeviceRouteMode};
 #[cfg(test)]
 pub(super) use draft_cycle::{
-    ChosenRows, DraftRecord, DraftStepper, draft_turn, follow_history, next_verify_rows,
+    ChosenRows, DraftRecord, DraftStepper, cuda_tree_capable, draft_turn, follow_history,
+    next_verify_rows,
 };
 pub(super) use draft_cycle::{DRAFT_VERIFY_ROWS, DraftSlot, load_draft};
 pub(super) use draft_view::{draft_target_shape_of, tapped_rows, tapped_tree_rows};
@@ -48,10 +49,11 @@ pub(super) use lanes::{LANE_ROWS, Lane, VERIFY_LANE_MAX_TOTAL_ROWS, VerifyLane};
 pub(super) use prefill::GroupLimit;
 #[allow(unused_imports)]
 pub(super) use prefill::{GroupPass, ResumablePrefill, ResumablePrefillOutcome};
-use qsa_batch::WaveQsaLayout;
 pub(super) use qsa_batch::{
     GdnVerifyTape, MetalPendingGdn, PleVerifyTape, QsaVerifyTape, VerifyLaneTicket,
+    gdn_verify_batch_config_eligible,
 };
+use qsa_batch::{WaveGdnLayout, WaveQsaLayout};
 
 #[cfg(test)]
 thread_local! {
@@ -282,6 +284,10 @@ pub struct DecoderState {
     /// Per-layer pending Metal deferred GDN updates carried across speculative
     /// verify waves so Wave `t+1` folds Wave `t`'s accepted prefix in registers.
     metal_pending_gdn: Vec<Option<MetalPendingGdn>>,
+    /// Per-layer pending CUDA deferred GDN updates preserved if `take_state`
+    /// encounters a settle failure instead of silently dropping uncommitted
+    /// GDN state.
+    cuda_pending_gdn: Vec<Option<CudaPendingGdn>>,
 }
 impl DecoderState {
     pub(super) fn last_chunk_hidden(&self) -> &[MxArray] {
@@ -297,6 +303,12 @@ impl DecoderState {
                     .iter()
                     .flatten()
                     .flat_map(MetalPendingGdn::arrays),
+            )
+            .chain(
+                self.cuda_pending_gdn
+                    .iter()
+                    .flatten()
+                    .flat_map(CudaPendingGdn::arrays),
             )
     }
     pub(super) fn history(&self) -> &[u32] {
@@ -358,6 +370,9 @@ pub struct Decoder {
     /// Cached `[head_dim]` BF16 Q/K norm weights for fused CUDA `qk_norm_rope_kv_store`
     /// (avoids per-step F32->BF16 casts without altering residency accounting).
     cuda_qk_norm_bf16: std::collections::HashMap<String, MxArray>,
+    /// Reusable per-step Int32 metadata for solo paged CUDA AR attention
+    /// (`cuda_paged_attention_single`), shared across all 12 QSA layers of a token.
+    cuda_solo_ar_qsa_meta: Option<attention_window::SoloArQsaMeta>,
     /// Cached FP32 `(scale, dt)` per GDN layer so `gdn_mix`/`gdn_batch` never
     /// repeat `dense().astype(F32)` on every token/verify cycle.
     cuda_gdn_scale_dt: std::collections::HashMap<usize, (MxArray, MxArray)>,
@@ -387,6 +402,9 @@ pub struct Decoder {
     pub(super) cuda_ar_lazy_logits: bool,
     /// The target's YaRN; `None` within the native window.
     pub(super) yarn: Option<math::Yarn>,
+    /// Precomputed `(inv_freq [rope_dims/2] F32, attention_mscale)` for fused
+    /// CUDA YaRN QK-Norm/RoPE/KV-store and indexer K-pool compression.
+    pub(super) cuda_yarn_params: Option<(MxArray, f32)>,
     verification: Option<Vec<DecoderState>>,
     device_routes: DeviceRouteMode,
     /// When set, every index-plane store pushes the plane it wrote.
@@ -510,7 +528,16 @@ impl Decoder {
 
     /// The prefill window is the chunk the memory plan prices.
     pub fn refresh_prefill_window(&mut self) {
-        let window = super::MAX_PREFILL_CHUNK;
+        let can_use_cuda_chunk = self.host_prefill_scratch.is_none()
+            && self.weights.plan.direct
+            && !self.weights.plan.partial_direct_gate
+            && self.weights.live.promotions.load(Ordering::Acquire) == 0;
+        let planned = super::memory::planned_prefill_chunk(&self.config);
+        let window = if can_use_cuda_chunk {
+            planned
+        } else {
+            planned.min(super::MAX_PREFILL_CHUNK)
+        };
         #[cfg(test)]
         let window = self.prefill_window_pin.unwrap_or(window);
         self.prefill_chunk_size = window;
@@ -525,12 +552,18 @@ impl Decoder {
     /// gate priced at `allowance_tokens`.
     pub(super) fn adopt_plan(&mut self, window: usize, allowance_tokens: u32) {
         self.context_window = window;
-        self.host_prefill_scratch = matches!(
+        let load_gate = matches!(
             self.weights.live.fallback(),
             Some(super::live::Fallback::LoadGate { .. })
-        )
-        .then(|| super::load_plan::transient(&self.config, allowance_tokens));
-        self.planned_scratch = Some(super::load_plan::transient(&self.config, allowance_tokens));
+        );
+        self.host_prefill_scratch =
+            load_gate.then(|| super::load_plan::transient(&self.config, allowance_tokens));
+        let scratch_context = if load_gate {
+            allowance_tokens
+        } else {
+            allowance_tokens.max(window.min(u32::MAX as usize) as u32)
+        };
+        self.planned_scratch = Some(super::load_plan::transient(&self.config, scratch_context));
         self.residency_changed();
     }
 
@@ -553,6 +586,12 @@ impl Decoder {
             return Ok(false);
         }
         self.host_prefill_scratch = None;
+        if self.planned_scratch.is_some() {
+            self.planned_scratch = Some(super::load_plan::transient(
+                &self.config,
+                self.context_window.min(u32::MAX as usize) as u32,
+            ));
+        }
         self.device_routes = DeviceRouteMode::Off;
         self.residency_changed();
         Ok(true)
@@ -575,6 +614,19 @@ impl Decoder {
         // Validate the checkpoint topology before the first tensor payload read.
         let context_window = config.served_context_tokens() as usize;
         let yarn = math::Yarn::of(&config)?;
+        let cuda_yarn_params = if yarn.is_some() && crate::accelerator::host_has_cuda() {
+            let half = (config.rope_dims() / 2) as u32;
+            let inv_freq = crate::nn::rope_scaling::rotary_inverse_frequencies(
+                config.rope_theta() as f32,
+                half,
+                &config.rope_scaling,
+            )?;
+            let mscale = config.rope_scaling.attention_factor();
+            let arr = MxArray::from_float32(&inv_freq, &[half as i64])?;
+            Some((arr, mscale))
+        } else {
+            None
+        };
         let mut d = Self {
             prefill_chunk_size: super::MAX_PREFILL_CHUNK,
             context_window,
@@ -612,7 +664,9 @@ impl Decoder {
             rotary_cos_sin_cache: Default::default(),
             gather_block_cache: Default::default(),
             cuda_qk_norm_bf16: Default::default(),
+            cuda_solo_ar_qsa_meta: None,
             yarn,
+            cuda_yarn_params,
             verification: None,
             device_routes: DeviceRouteMode::Off,
             index_planes: None,
@@ -709,6 +763,7 @@ impl Decoder {
             cancelled: self.cancelled.clone(),
             route_guard: self.route_guard.clone(),
             metal_pending_gdn: self.metal_pending_gdn.clone(),
+            cuda_pending_gdn: self.cuda_pending_gdn.clone(),
         }
     }
     #[cfg(test)]
@@ -801,7 +856,13 @@ impl Decoder {
         cache.active_index_keys()
     }
     pub fn take_state(&mut self) -> DecoderState {
-        let _ = self.settle_cuda_pending_gdn();
+        if let Err(err) = self.settle_cuda_pending_gdn() {
+            tracing::warn!(
+                target: "mlx_core::qwen4_exp",
+                error = %err,
+                "failed to settle pending CUDA deferred GDN state in take_state; preserving pending updates on DecoderState"
+            );
+        }
         let state = DecoderState {
             caches: std::mem::take(&mut self.caches),
             history: std::mem::take(&mut self.history),
@@ -812,7 +873,14 @@ impl Decoder {
             last_chunk_hidden: std::mem::take(&mut self.last_chunk_hidden),
             cancelled: self.cancelled.take(),
             route_guard: std::mem::take(&mut self.route_guard),
-            metal_pending_gdn: std::mem::take(&mut self.metal_pending_gdn),
+            metal_pending_gdn: std::mem::replace(
+                &mut self.metal_pending_gdn,
+                vec![None; self.config.num_hidden_layers],
+            ),
+            cuda_pending_gdn: std::mem::replace(
+                &mut self.cuda_pending_gdn,
+                vec![None; self.config.num_hidden_layers],
+            ),
         };
         // Preserve `gather_block_cache` across state parking / lane extraction
         // so consecutive solo `verify_mtp` waves (and row switches within a
@@ -839,6 +907,11 @@ impl Decoder {
         } else {
             vec![None; self.config.num_hidden_layers]
         };
+        self.cuda_pending_gdn = if state.cuda_pending_gdn.len() == self.config.num_hidden_layers {
+            state.cuda_pending_gdn
+        } else {
+            vec![None; self.config.num_hidden_layers]
+        };
     }
 
     /// Whether this sequence uses M-RoPE positions or a non-zero M-RoPE delta
@@ -849,7 +922,7 @@ impl Decoder {
         !self.positions.is_empty() || self.rope_delta != 0
     }
 
-    fn cell_from_caches(
+    pub(super) fn cell_from_caches(
         caches: &[LayerCache],
         grid: usize,
         is_media: bool,
@@ -926,6 +999,7 @@ impl Decoder {
         if self.paged.is_none() || self.has_media_rope() || !self.media_digests.is_empty() {
             return Ok(None);
         }
+        self.settle_cuda_pending_gdn()?;
         self.settle_metal_pending_gdn()?;
         Self::cell_from_caches(&self.caches, grid, false, 0, Vec::new(), 0)
     }
@@ -943,6 +1017,7 @@ impl Decoder {
         if self.paged.is_none() {
             return Ok(None);
         }
+        self.settle_cuda_pending_gdn()?;
         self.settle_metal_pending_gdn()?;
         Self::cell_from_caches(
             &self.caches,
@@ -994,6 +1069,53 @@ impl Decoder {
         Ok(())
     }
 
+    /// Zero-copy variant of [`Self::restore_cell`] for freshly SSD-decoded
+    /// cells promoted into `prefix_states.store`: shares the immutable `Arc`
+    /// handles without a second 115 MiB `deep_copy` + blocking `eval_arrays`.
+    /// Safe because `gdn_mix` only aliases `state_dst` when
+    /// `Arc::strong_count == 1`, so step 1 allocates out-of-place while the
+    /// RAM store holds its reference intact.
+    pub(super) fn restore_cell_shared(
+        &mut self,
+        cell: &super::prefix_state::Cell,
+        history: &[u32],
+    ) -> Result<()> {
+        if cell.layers.len() != self.config.num_hidden_layers {
+            return Err(Error::from_reason(format!(
+                "Qwen4 stored state holds {} layers for {}",
+                cell.layers.len(),
+                self.config.num_hidden_layers
+            )));
+        }
+        self.reset();
+        for (cache, layer) in self.caches.iter_mut().zip(&cell.layers) {
+            cache.conv = layer.conv.clone();
+            cache.recurrent = match &layer.recurrent {
+                Some(super::prefix_state::RecurrentCell::Int8 { codes, scales }) => Some(
+                    crate::array::state_codec::dequantize_f32_block32(codes, scales)?,
+                ),
+                Some(super::prefix_state::RecurrentCell::F32(arr)) => Some(arr.clone()),
+                None => None,
+            };
+            cache.ple_conv = layer.ple_conv.clone();
+            cache.index_blocks = layer.index_blocks;
+        }
+        self.history = history.to_vec();
+        self.rope_delta = cell.rope_delta;
+        self.media_digests = cell.media_digests.clone();
+        self.media_prompt_len = cell.media_prompt_len;
+        let pending: Vec<&MxArray> = self
+            .caches
+            .iter()
+            .flat_map(LayerCache::arrays)
+            .filter(|a| !a.is_available())
+            .collect();
+        if !pending.is_empty() {
+            MxArray::eval_arrays(&pending)?;
+        }
+        Ok(())
+    }
+
     /// Drop cached per-sequence GPU page tables (called on sequence release,
     /// preemption, or full decoder reset).
     pub(super) fn clear_gather_block_cache(&mut self) {
@@ -1004,6 +1126,7 @@ impl Decoder {
         self.rotary_tables.get_mut().clear();
         *self.rotary_cos_sin_cache.borrow_mut() = None;
         self.clear_cuda_deferred_gdn();
+        self.cuda_pending_gdn = vec![None; self.config.num_hidden_layers];
         self.metal_pending_gdn = vec![None; self.config.num_hidden_layers];
         self.verification = None;
         self.device_routes = DeviceRouteMode::Off;
@@ -1227,9 +1350,10 @@ impl Decoder {
                 let (state, can_alias) = match &cache.recurrent {
                     Some(s) => {
                         // In-place `state_dst` avoids 113.2 MB/tok allocation churn
-                        // and SM121 25 MB graph splits whenever no snapshot aliases `s`.
+                        // and SM121 25 MB graph splits whenever no snapshot aliases `s`
+                        // (prefix snapshots call `deep_copy()`, so live `cache.recurrent`
+                        // keeps `strong_count == 1` on both flat and paged CUDA AR decode).
                         let alias = self.verification.is_none()
-                            && self.paged.is_none()
                             && std::sync::Arc::strong_count(&s.handle) == 1
                             && unsafe { mlx_sys::mlx_array_is_available(s.as_raw_ptr()) }
                             && s.shape()?.as_ref() == [1, nh, vd, kd]
@@ -1368,6 +1492,21 @@ impl Decoder {
         let nh = c.num_attention_heads as i64;
         let kh = c.num_key_value_heads as i64;
         let qg = projections.qg.reshape(&[1, 1, nh, 2 * hd])?;
+        if self.paged.is_some()
+            && store
+            && cache.draft_rows.is_none()
+            && let Some(out) = self.cuda_paged_attention_single(
+                x,
+                i,
+                cache,
+                projections,
+                &qg,
+                pos,
+                project_output,
+            )?
+        {
+            return Ok(out);
+        }
         if self.paged.is_none()
             && cache.draft_rows.is_none()
             && let Some((q, k_buf, v_buf, kv_len)) = self.cuda_flat_qk_rope_store(
@@ -1384,18 +1523,27 @@ impl Decoder {
             let id = c.indexer_head_dim as i64;
             cache.index_tail.push(projections.ik.reshape(&[1, id])?);
             if cache.index_tail.len() == c.indexer_compress_ratio {
-                let raw = MxArray::concatenate_many(cache.index_tail.iter().collect(), Some(0))?
-                    .astype(DType::Float32)?
-                    .mean(Some(&[0]), Some(true))?
-                    .astype(x.dtype()?)?;
-                let raw = self.norm(
-                    &raw,
-                    &format!("{p}.indexer.k_layernorm.weight"),
-                    &format!("{g}.indexer.k_norm.weight"),
-                    c.indexer_head_dim,
-                    true,
-                )?;
-                let block = self.rope(&raw, pos + 1 - c.indexer_compress_ratio)?;
+                let raw_rows =
+                    MxArray::concatenate_many(cache.index_tail.iter().collect(), Some(0))?;
+                let start_pos = pos + 1 - c.indexer_compress_ratio;
+                let block = if let Some(fused) =
+                    self.cuda_compress_index_blocks(&raw_rows, i, start_pos)?
+                {
+                    fused
+                } else {
+                    let raw = raw_rows
+                        .astype(DType::Float32)?
+                        .mean(Some(&[0]), Some(true))?
+                        .astype(x.dtype()?)?;
+                    let raw = self.norm(
+                        &raw,
+                        &format!("{p}.indexer.k_layernorm.weight"),
+                        &format!("{g}.indexer.k_norm.weight"),
+                        c.indexer_head_dim,
+                        true,
+                    )?;
+                    self.rope(&raw, start_pos)?
+                };
                 let keys = self.append_index_blocks(i, cache, block)?;
                 self.submit_state(&[&keys], "qwen4::decoder::block")?;
                 cache.index_tail.clear();
@@ -1723,32 +1871,35 @@ impl Decoder {
         let c = self.config.clone();
         let tail_cat = MxArray::concatenate_many(cache.index_tail.iter().collect(), Some(0))?;
         let (p3, media) = self.single_rope_pos(block_start_pos);
-        let block = if let Some(fused) = self.metal_block_indexer_k_pool_explicit(
-            i,
-            &tail_cat,
-            None,
-            1,
-            c.indexer_compress_ratio,
-            &[p3],
-            media,
-        )? {
-            fused
-        } else {
-            let p = format!("layers.{i}.self_attn");
-            let g = format!("blk.{i}");
-            let raw = tail_cat
-                .astype(DType::Float32)?
-                .mean(Some(&[0]), Some(true))?
-                .astype(dtype)?;
-            let raw = self.norm(
-                &raw,
-                &format!("{p}.indexer.k_layernorm.weight"),
-                &format!("{g}.indexer.k_norm.weight"),
-                c.indexer_head_dim,
-                true,
-            )?;
-            self.rope(&raw, block_start_pos)?
-        };
+        let block =
+            if let Some(fused) = self.cuda_compress_index_blocks(&tail_cat, i, block_start_pos)? {
+                fused
+            } else if let Some(fused) = self.metal_block_indexer_k_pool_explicit(
+                i,
+                &tail_cat,
+                None,
+                1,
+                c.indexer_compress_ratio,
+                &[p3],
+                media,
+            )? {
+                fused
+            } else {
+                let p = format!("layers.{i}.self_attn");
+                let g = format!("blk.{i}");
+                let raw = tail_cat
+                    .astype(DType::Float32)?
+                    .mean(Some(&[0]), Some(true))?
+                    .astype(dtype)?;
+                let raw = self.norm(
+                    &raw,
+                    &format!("{p}.indexer.k_layernorm.weight"),
+                    &format!("{g}.indexer.k_norm.weight"),
+                    c.indexer_head_dim,
+                    true,
+                )?;
+                self.rope(&raw, block_start_pos)?
+            };
         let keys = self.append_index_blocks(i, cache, block)?;
         self.submit_state(&[&keys], "qwen4::decoder::block")?;
         cache.index_tail.clear();
@@ -2173,6 +2324,13 @@ impl Decoder {
         let ih = c.indexer_n_heads as i64;
         let id = c.indexer_head_dim as i64;
         let dtype = mixed.dtype()?;
+        if allow_batch_kernel
+            && rows <= 16
+            && let Some(out) =
+                self.cuda_paged_verify_qsa_rows(mixed, tokens, i, cache, projections, saved)?
+        {
+            return Ok(out);
+        }
         let layer = self.pool_layer(i);
         let fused_q_all = if !super::cuda_qwen4_fast_enabled()
             && crate::engine::persistence::compiled_forward_backend_available()
@@ -2735,9 +2893,13 @@ impl Decoder {
         self.decode_pass = pass;
         self.rotary_tables.get_mut().clear();
         // A read failure can happen after earlier layers have advanced.
-        // Drain any async GPU work before discarding partial state.
+        // Drain any async GPU work and discard dirty lazy pool writes before
+        // discarding partial state.
         if result.is_err() {
             crate::array::synchronize();
+            if let Some(adapter) = &mut self.paged {
+                adapter.discard_pending_pool_writes();
+            }
             self.reset();
         } else {
             self.observe_pass(1, started.elapsed());
@@ -3272,6 +3434,7 @@ impl Decoder {
             }
             if ((i + 1) % submit_span == 0 || last)
                 && !(defer_final && last)
+                && !(cuda_fast && (self.cuda_ar_lazy_logits || (cuda_defer_last && last)))
                 && let Some(adapter) = &mut self.paged
             {
                 adapter
@@ -3304,16 +3467,26 @@ impl Decoder {
             }
         };
         if !defer_final {
-            if cuda_fast && self.cuda_ar_lazy_logits && self.paged.is_none() {
-                // `Step::eval_step` submits pending states + taps + sampled token
-                // together via non-blocking `cuda_async_eval` so AR runs with 1 sync/tok.
+            if cuda_fast && self.cuda_ar_lazy_logits {
+                // `Step::eval_step` submits pending states + pending pool writes +
+                // taps + sampled token together via non-blocking `cuda_async_eval`
+                // so both flat and paged CUDA AR run with 1 sync/tok.
             } else if cuda_fast {
+                let pool_writes = self
+                    .paged
+                    .as_ref()
+                    .map(crate::transformer::paged_kv_cache_adapter::PagedKVCacheAdapter::pending_pool_write_arrays_for_eval)
+                    .unwrap_or_default();
                 let mut completed = vec![&out];
                 completed.extend(self.pending_state_arrays());
+                completed.extend(pool_writes.iter());
                 if let Some(taps) = &self.hidden_taps {
                     completed.extend(taps.last_pass_arrays().iter());
                 }
                 MxArray::eval_arrays_with_context(&completed, "qwen4::decoder::logits")?;
+                if let Some(adapter) = self.paged.as_mut() {
+                    adapter.mark_pending_pool_writes_submitted();
+                }
             } else {
                 let mut completed = vec![&out];
                 if let Some(taps) = &self.hidden_taps {

@@ -35,6 +35,14 @@ pub(in super::super) struct CudaPendingGdn {
     pub(in super::super) prev_indices: Option<MxArray>,
 }
 
+impl CudaPendingGdn {
+    pub(super) fn arrays(&self) -> impl Iterator<Item = &MxArray> {
+        [&self.k, &self.v, &self.g, &self.beta]
+            .into_iter()
+            .chain(self.prev_indices.iter())
+    }
+}
+
 /// Per-layer GDN tape captured during a deferred flat verify pass so
 /// `commit_deferred_verify` / `commit_tree_deferred` can roll back 2D
 /// `[3, 10240]` `cache.conv` and arm `cuda_pending_gdn[i]` without ever
@@ -59,13 +67,16 @@ pub(in super::super) struct VerifyPleLayerTape {
 }
 
 /// Per-layer QSA full-attention tape captured during a tree verify pass so
-/// `commit_tree_deferred` can trim or compact flat KV rows and append committed
-/// 4-token indexer blocks.
+/// `commit_tree_deferred` can trim or compact flat or paged KV rows and append
+/// committed 4-token indexer blocks.
 #[derive(Clone)]
 pub(in super::super) struct VerifyAttnLayerTape {
     pub(in super::super) pre_kv_len: usize,
     pub(in super::super) pre_index_tail: Vec<MxArray>,
     pub(in super::super) ik_rows: MxArray,
+    /// Per-node absolute physical KV slots (`len == T`) on paged BF16 CUDA,
+    /// empty on flat KV.
+    pub(in super::super) tree_slots: Vec<i32>,
 }
 
 /// Lightweight per-layer rollback snapshot for a flat CUDA deferred verify
@@ -91,17 +102,28 @@ pub(in super::super) struct TreeVerifyTicket {
 
 impl Decoder {
     pub(in super::super) fn clear_cuda_deferred_gdn(&mut self) {
-        for slot in &mut self.cuda_pending_gdn {
-            *slot = None;
-        }
+        self.cuda_pending_gdn.clear();
+        self.cuda_pending_gdn
+            .resize(self.config.num_hidden_layers, None);
         self.cuda_verify_gdn_tape = None;
         self.cuda_verify_row_caches = None;
         self.cuda_verify_final_window = None;
         self.cuda_verify_final_normed = None;
     }
 
+    #[inline]
+    pub(super) fn ensure_cuda_pending_gdn_len(&mut self) {
+        if self.cuda_pending_gdn.len() != self.config.num_hidden_layers {
+            self.cuda_pending_gdn
+                .resize(self.config.num_hidden_layers, None);
+        }
+    }
+
     /// Fold any remaining pending CUDA deferred GDN updates into
     /// `self.caches[i].recurrent` via `gdn::replay` and clear `cuda_pending_gdn`.
+    /// Atomic: borrows `cuda_pending_gdn` and evaluates every replayed state
+    /// FIRST; only commits `caches[i].recurrent` and clears `cuda_pending_gdn`
+    /// once `eval_arrays_with_context` returns `Ok(())`.
     /// Must be called on turn finish, `Drop`, or before any non-deferred step.
     pub(in super::super) fn settle_cuda_pending_gdn(&mut self) -> Result<()> {
         if !self.cuda_pending_gdn.iter().any(Option::is_some) {
@@ -111,9 +133,9 @@ impl Decoder {
         let kd = self.config.linear_key_head_dim as i64;
         let vd = self.config.linear_value_head_dim as i64;
         let tiled = self.gguf();
-        let mut settled_states = Vec::new();
-        for (i, slot) in self.cuda_pending_gdn.iter_mut().enumerate() {
-            let Some(p) = slot.take() else {
+        let mut settled_pairs: Vec<(usize, MxArray)> = Vec::new();
+        for (i, slot) in self.cuda_pending_gdn.iter().enumerate() {
+            let Some(p) = slot.as_ref() else {
                 continue;
             };
             if p.keep == 0 {
@@ -131,19 +153,24 @@ impl Decoder {
                     p.beta.take(idx, 1)?,
                 )
             } else {
-                (p.k, p.v, p.g, p.beta)
+                (p.k.clone(), p.v.clone(), p.g.clone(), p.beta.clone())
             };
             let settled =
                 crate::kernels::gdn::replay(&k, &v, &g, &beta, &start_state, p.keep as i32, tiled)?
                     .ok_or_else(|| {
                         Error::from_reason("Qwen4 CUDA deferred GDN settle replay failed")
                     })?;
-            self.caches[i].recurrent = Some(settled.clone());
-            settled_states.push(settled);
+            settled_pairs.push((i, settled));
         }
-        if !settled_states.is_empty() {
-            let refs: Vec<&MxArray> = settled_states.iter().collect();
+        if !settled_pairs.is_empty() {
+            let refs: Vec<&MxArray> = settled_pairs.iter().map(|(_, arr)| arr).collect();
             MxArray::eval_arrays_with_context(&refs, "qwen4::decoder::settle_gdn")?;
+        }
+        for (i, settled) in settled_pairs {
+            self.caches[i].recurrent = Some(settled);
+        }
+        for slot in &mut self.cuda_pending_gdn {
+            *slot = None;
         }
         Ok(())
     }
@@ -165,12 +192,18 @@ impl Decoder {
         }
     }
     pub(in super::super) fn flush_cuda_ar_step(
-        &self,
+        &mut self,
         next_token: &MxArray,
         logits: &MxArray,
         budget_forced: bool,
     ) {
+        let pool_writes = self
+            .paged
+            .as_ref()
+            .map(crate::transformer::paged_kv_cache_adapter::PagedKVCacheAdapter::pending_pool_write_arrays_for_eval)
+            .unwrap_or_default();
         let mut completed: Vec<&MxArray> = self.pending_state_arrays();
+        completed.extend(pool_writes.iter());
         if let Some(taps) = &self.hidden_taps {
             completed.extend(taps.last_pass_arrays().iter());
         }
@@ -178,15 +211,54 @@ impl Decoder {
             completed.push(logits);
         }
         completed.push(next_token);
-        Self::cuda_async_eval(&completed);
+        if MxArray::async_eval_arrays_with_context(&completed, "qwen4::decoder::ar_step").is_ok()
+            && let Some(adapter) = self.paged.as_mut()
+        {
+            adapter.mark_pending_pool_writes_submitted();
+        }
     }
-    pub(in super::super) fn sync_cuda_pending_states(&self) -> Result<()> {
+    /// Submit pending states + dirty KV/index pool writes + last hidden + taps +
+    /// `logits` (submitted LAST) asynchronously for solo scheduled CUDA AR
+    /// (`rows.len() == 1`), so `output_hc + lm_head` execute continuously inside
+    /// Wave 3 instead of splitting into a 4th wave inside `evaluate_pending_samples`.
+    pub(in super::super) fn flush_cuda_solo_scheduled_ar_step(
+        &mut self,
+        logits: &MxArray,
+    ) -> Result<()> {
+        let pool_writes = self
+            .paged
+            .as_ref()
+            .map(crate::transformer::paged_kv_cache_adapter::PagedKVCacheAdapter::pending_pool_write_arrays_for_eval)
+            .unwrap_or_default();
         let mut completed: Vec<&MxArray> = self.pending_state_arrays();
+        completed.extend(self.last_chunk_hidden.iter());
+        completed.extend(pool_writes.iter());
+        if let Some(taps) = &self.hidden_taps {
+            completed.extend(taps.last_pass_arrays().iter());
+        }
+        completed.push(logits);
+        MxArray::async_eval_arrays_with_context(&completed, "qwen4::decoder::solo_scheduled_ar")?;
+        if let Some(adapter) = self.paged.as_mut() {
+            adapter.mark_pending_pool_writes_submitted();
+        }
+        Ok(())
+    }
+    pub(in super::super) fn sync_cuda_pending_states(&mut self) -> Result<()> {
+        let pool_writes = self
+            .paged
+            .as_ref()
+            .map(crate::transformer::paged_kv_cache_adapter::PagedKVCacheAdapter::pending_pool_write_arrays_for_eval)
+            .unwrap_or_default();
+        let mut completed: Vec<&MxArray> = self.pending_state_arrays();
+        completed.extend(pool_writes.iter());
         if let Some(taps) = &self.hidden_taps {
             completed.extend(taps.last_pass_arrays().iter());
         }
         if !completed.is_empty() {
             MxArray::eval_arrays_with_context(&completed, "qwen4::decoder::end_decode")?;
+        }
+        if let Some(adapter) = self.paged.as_mut() {
+            adapter.mark_pending_pool_writes_submitted();
         }
         Ok(())
     }
@@ -229,6 +301,11 @@ impl Decoder {
             &format!("{p}.conv1d.weight"),
             &format!("{g}.ssm_conv1d.weight"),
         )?;
+        let conv = if conv.dtype()? != DType::Float32 {
+            conv.astype(DType::Float32)?
+        } else {
+            conv
+        };
         if conv.dtype()? != DType::Float32 {
             return Ok(None);
         }
@@ -248,49 +325,66 @@ impl Decoder {
             cache.conv = pre_conv;
             return Ok(None);
         };
-        let state_base = match &cache.recurrent {
-            Some(s) => s.clone(),
-            None => MxArray::zeros(&[1, nh, vd, kd], Some(DType::Float32))?,
+        // Move `cache.recurrent` out so `state_base` is uniquely owned (enabling
+        // in-place buffer donation via `mlx::core::is_donatable()` when supported).
+        let (had_recurrent, state_base) = match cache.recurrent.take() {
+            Some(s) => (true, s),
+            None => (
+                false,
+                MxArray::zeros(&[1, nh, vd, kd], Some(DType::Float32))?,
+            ),
         };
+        self.ensure_cuda_pending_gdn_len();
         let prev_pending = self.cuda_pending_gdn[i].take();
         let has_prev_indices = prev_pending
             .as_ref()
             .is_some_and(|p| p.keep > 0 && p.prev_indices.is_some());
+        let has_prev_keep = prev_pending.as_ref().is_some_and(|p| p.keep > 0);
+        let can_alias = had_recurrent
+            && has_prev_keep
+            && std::sync::Arc::strong_count(&state_base.handle) == 1
+            && unsafe { mlx_sys::mlx_array_is_available(state_base.as_raw_ptr()) }
+            && state_base.shape()?.as_ref() == [1, nh, vd, kd]
+            && state_base.dtype()? == DType::Float32;
+        let state_dst = can_alias.then_some(&state_base);
         let step_result = if has_prev_indices {
-            let rows = projections.qkv.shape_at(1)? as i32;
-            let chain_parent: Vec<i32> = (0..rows).map(|r| r - 1).collect();
-            let parent_arr = MxArray::from_int32(&chain_parent, &[rows as i64])?;
-            let pending_ref = prev_pending.as_ref().filter(|p| p.keep > 0).map(|p| {
-                (
-                    &p.k,
-                    &p.v,
-                    &p.g,
-                    &p.beta,
-                    p.keep as i32,
-                    p.prev_indices.as_ref(),
+            (|| -> Result<Option<(MxArray, MxArray)>> {
+                let rows = projections.qkv.shape_at(1)? as i32;
+                let chain_parent: Vec<i32> = (0..rows).map(|r| r - 1).collect();
+                let parent_arr = MxArray::from_int32(&chain_parent, &[rows as i64])?;
+                let pending_ref = prev_pending.as_ref().filter(|p| p.keep > 0).map(|p| {
+                    (
+                        &p.k,
+                        &p.v,
+                        &p.g,
+                        &p.beta,
+                        p.keep as i32,
+                        p.prev_indices.as_ref(),
+                    )
+                });
+                crate::kernels::gdn::tree_step_deferred_with_gate_inplace(
+                    &q,
+                    &k,
+                    &v,
+                    &decay,
+                    &beta,
+                    &state_base,
+                    pending_ref,
+                    &parent_arr,
+                    &projections.z,
+                    &norm_w,
+                    c.rms_norm_eps as f32,
+                    self.gguf(),
+                    c.output_gate_type == "sigmoid",
+                    state_dst,
                 )
-            });
-            crate::kernels::gdn::tree_step_deferred_with_gate(
-                &q,
-                &k,
-                &v,
-                &decay,
-                &beta,
-                &state_base,
-                pending_ref,
-                &parent_arr,
-                &projections.z,
-                &norm_w,
-                c.rms_norm_eps as f32,
-                self.gguf(),
-                c.output_gate_type == "sigmoid",
-            )?
+            })()
         } else {
             let pending_ref = prev_pending
                 .as_ref()
                 .filter(|p| p.keep > 0)
                 .map(|p| (&p.k, &p.v, &p.g, &p.beta, p.keep as i32));
-            crate::kernels::gdn::fused_step_deferred_with_gate(
+            crate::kernels::gdn::fused_step_deferred_with_gate_inplace(
                 &q,
                 &k,
                 &v,
@@ -303,9 +397,23 @@ impl Decoder {
                 c.rms_norm_eps as f32,
                 self.gguf(),
                 c.output_gate_type == "sigmoid",
-            )?
+                state_dst,
+            )
         };
-        let Some((out, next_state_base)) = step_result else {
+        let Some((out, next_state_base)) = (match step_result {
+            Ok(opt) => opt,
+            Err(err) => {
+                if had_recurrent {
+                    cache.recurrent = Some(state_base);
+                }
+                self.cuda_pending_gdn[i] = prev_pending;
+                cache.conv = pre_conv;
+                return Err(err);
+            }
+        }) else {
+            if had_recurrent {
+                cache.recurrent = Some(state_base);
+            }
             self.cuda_pending_gdn[i] = prev_pending;
             cache.conv = pre_conv;
             return Ok(None);
@@ -344,7 +452,6 @@ impl Decoder {
             c.linear_value_head_dim as i64,
         );
         if !super::super::cuda_qwen4_fast_enabled()
-            || self.paged.is_some()
             || (kh, nh, kd, vd) != (16, 48, 128, 128)
             || c.linear_conv_kernel_dim != 4
             || !c.rms_norm_eps.is_finite()
@@ -353,7 +460,7 @@ impl Decoder {
             || projections.z.dtype()? != DType::BFloat16
         {
             return Err(Error::from_reason(
-                "Qwen4 tree GDN verify requires flat CUDA BF16 (16/48/128/128, k=4)",
+                "Qwen4 tree GDN verify requires CUDA BF16 (16/48/128/128, k=4)",
             ));
         }
         let p = format!("layers.{i}.linear_attn");
@@ -362,6 +469,11 @@ impl Decoder {
             &format!("{p}.conv1d.weight"),
             &format!("{g}.ssm_conv1d.weight"),
         )?;
+        let conv = if conv.dtype()? != DType::Float32 {
+            conv.astype(DType::Float32)?
+        } else {
+            conv
+        };
         let (scale, dt) = self.gdn_scale_dt(i, &p, &g)?;
         let norm_w = self.dense(&format!("{p}.norm.weight"), &format!("{g}.ssm_norm.weight"))?;
         let pre_conv = cache.conv.clone();
@@ -382,10 +494,16 @@ impl Decoder {
             false,
         )?
         .ok_or_else(|| Error::from_reason("Qwen4 CUDA gdn::prepare_tree failed"))?;
-        let state_base = match &cache.recurrent {
-            Some(s) => s.clone(),
-            None => MxArray::zeros(&[1, nh, vd, kd], Some(DType::Float32))?,
+        // Move `cache.recurrent` out so `state_base` is uniquely owned (ready for
+        // in-place buffer donation via `tree_step_deferred_with_gate_inplace`).
+        let (had_recurrent, state_base) = match cache.recurrent.take() {
+            Some(s) => (true, s),
+            None => (
+                false,
+                MxArray::zeros(&[1, nh, vd, kd], Some(DType::Float32))?,
+            ),
         };
+        self.ensure_cuda_pending_gdn_len();
         let prev_pending = self.cuda_pending_gdn[i].take();
         let pending_ref = prev_pending.as_ref().filter(|p| p.keep > 0).map(|p| {
             (
@@ -397,7 +515,13 @@ impl Decoder {
                 p.prev_indices.as_ref(),
             )
         });
-        let Some((out, next_state_base)) = crate::kernels::gdn::tree_step_deferred_with_gate(
+        let can_alias = had_recurrent
+            && pending_ref.is_some()
+            && std::sync::Arc::strong_count(&state_base.handle) == 1
+            && unsafe { mlx_sys::mlx_array_is_available(state_base.as_raw_ptr()) }
+            && state_base.shape()?.as_ref() == [1, nh, vd, kd]
+            && state_base.dtype()? == DType::Float32;
+        let step_res = crate::kernels::gdn::tree_step_deferred_with_gate_inplace(
             &q,
             &k,
             &v,
@@ -411,8 +535,21 @@ impl Decoder {
             c.rms_norm_eps as f32,
             self.gguf(),
             c.output_gate_type == "sigmoid",
-        )?
-        else {
+            can_alias.then_some(&state_base),
+        );
+        let Some((out, next_state_base)) = (match step_res {
+            Ok(opt) => opt,
+            Err(err) => {
+                if had_recurrent {
+                    cache.recurrent = Some(state_base);
+                }
+                self.cuda_pending_gdn[i] = prev_pending;
+                return Err(err);
+            }
+        }) else {
+            if had_recurrent {
+                cache.recurrent = Some(state_base);
+            }
             self.cuda_pending_gdn[i] = prev_pending;
             return Err(Error::from_reason(
                 "Qwen4 CUDA gdn::tree_step_deferred_with_gate failed",

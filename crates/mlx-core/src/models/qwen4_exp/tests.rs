@@ -11880,3 +11880,852 @@ fn cuda_phase3b_tree_verify_noncontig_and_sparse_parity() {
         );
     }
 }
+
+/// Codex #1 regression: paged BF16 CUDA sparse QSA VerifyTree block-boundary
+/// parity across BOTH:
+/// - Case A (`base = topk * 4 + 3 = 2051`, `pre_index_blocks = 512 == topk`,
+///   `tail = 3`): root completes block `513 = topk + 1` (sparse) and depth-4
+///   children complete block `514 = topk + 2`.
+/// - Case B (`base = topk * 4 + 2 = 2050`, `pre_index_blocks = 512 == topk`,
+///   `tail = 2`): root is dense (`512 <= topk`), depth-1 children complete
+///   block `513 > topk` (mixed dense + sparse rows in the SAME tree!), and
+///   depth-5 children complete block `514`. Also commits a non-contiguous
+///   branch across both boundaries and verifies 2 follow-up sparse AR steps.
+#[test]
+fn cuda_sparse_qsa_paged_verify_tree_block_boundary_parity() {
+    use crate::models::qwen3_5::verify_tree::VerifyTree;
+    if !crate::accelerator::cuda_ops_available() {
+        return;
+    }
+    const VOCAB: usize = 64;
+    let (_dir, gguf_path) = build_cuda_full_geometry_fixture();
+    let open_paged_decoder = || {
+        let store = weights::Store::open_fixture(&gguf_path, None).unwrap();
+        let config = gguf::config(&store).unwrap();
+        assert_eq!(config.kv_format, crate::transformer::KvFormat::Bf16);
+        assert_eq!(config.head_dim, 256);
+        assert_eq!(config.indexer_compress_ratio, 4);
+        assert_eq!(config.indexer_n_heads, 4);
+        assert_eq!(config.indexer_head_dim, 128);
+        assert_eq!(config.indexer_budget, 2048);
+        let mut decoder = decoder::Decoder::new(config.clone(), store).unwrap();
+        go_live(&mut decoder, 0);
+        assert!(decoder.weights.plan.direct);
+        let mut adapter = paged::create_with_blocks(&config, 96, 96).unwrap();
+        adapter.begin_request(1).unwrap();
+        decoder.paged = Some(adapter);
+        decoder
+    };
+
+    let make_tree = |tokens: Vec<u32>, parent: Vec<i32>| -> VerifyTree {
+        let n = tokens.len();
+        let mut depth = vec![0i32; n];
+        let mut mask = vec![1u32; n];
+        let mut conv_taps = Vec::with_capacity(n);
+        let step_back = |idx: i32| -> i32 {
+            if idx >= 0 {
+                parent[idx as usize]
+            } else {
+                idx - 1
+            }
+        };
+        for i in 0..n {
+            if i > 0 {
+                let p = parent[i] as usize;
+                depth[i] = depth[p] + 1;
+                mask[i] = mask[p] | (1u32 << i);
+            }
+            let t3 = i as i32;
+            let t2 = step_back(t3);
+            let t1 = step_back(t2);
+            let t0 = step_back(t1);
+            conv_taps.push([t0, t1, t2, t3]);
+        }
+        VerifyTree {
+            tokens,
+            parent,
+            depth,
+            ancestors_mask: mask,
+            conv_taps,
+            draft_probs: vec![1.0; n],
+            estimates: vec![1.0; n],
+            caps: vec![1.0; n],
+            on_chain: vec![false; n],
+        }
+    };
+
+    let argmax_row = |row: &[f32]| -> usize {
+        row.iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| a.total_cmp(b))
+            .map_or(0, |(i, _)| i)
+    };
+
+    let assert_row_close = |label: &str, got: &[f32], want: &[f32], rel_tol: f32| {
+        assert_eq!(got.len(), want.len(), "{label}: len mismatch");
+        assert!(got.iter().all(|v| v.is_finite()), "{label}: non-finite");
+        let mut max_diff = 0.0f32;
+        let mut max_ref = 0.0f32;
+        let mut diff_sq = 0.0f64;
+        let mut ref_sq = 0.0f64;
+        for (&a, &b) in got.iter().zip(want.iter()) {
+            let d = (a - b).abs();
+            max_diff = max_diff.max(d);
+            max_ref = max_ref.max(b.abs());
+            diff_sq += f64::from(d) * f64::from(d);
+            ref_sq += f64::from(b) * f64::from(b);
+        }
+        let rel = (diff_sq / (ref_sq + 1e-12)).sqrt() as f32;
+        let norm_max = max_diff / max_ref.max(1.0);
+        assert!(
+            rel <= rel_tol && norm_max <= rel_tol * 2.0,
+            "{label}: max_diff={max_diff:.5} norm_max={norm_max:.5} rel={rel:.5} > {rel_tol}"
+        );
+        let ga = argmax_row(got);
+        let wa = argmax_row(want);
+        let tie_margin = (want[wa] - want[ga]).abs();
+        assert!(
+            ga == wa || tie_margin <= 2.0 * max_diff,
+            "{label}: argmax mismatch (got={ga} want={wa}, want[wa]={}, want[ga]={}, max_diff={max_diff:.5})",
+            want[wa],
+            want[ga],
+        );
+    };
+
+    let step_paged_tree_logits = |dec: &mut decoder::Decoder, tree: &VerifyTree| -> Vec<f32> {
+        let base_snap = dec.snapshot();
+        let mut out = vec![0.0f32; tree.len() * VOCAB];
+        for node in 0..tree.len() {
+            let mut path = Vec::new();
+            let mut cur = node as i32;
+            while cur >= 0 {
+                path.push(cur as usize);
+                cur = tree.parent[cur as usize];
+            }
+            path.reverse();
+            let mut last = None;
+            for &idx in &path {
+                last = Some(with_cuda_qwen4_fast(true, || dec.step(tree.tokens[idx])).unwrap());
+            }
+            let row = last.unwrap().to_float32().unwrap();
+            out[node * VOCAB..(node + 1) * VOCAB].copy_from_slice(&row);
+            dec.paged
+                .as_mut()
+                .unwrap()
+                .rollback_last_tokens(path.len() as u32)
+                .unwrap();
+            dec.restore_state(base_snap.clone());
+        }
+        out
+    };
+
+    let prefill_to = |dec: &mut decoder::Decoder, len: usize| {
+        let prompt: Vec<u32> = (0..len).map(|i| ((i * 11 + 5) % VOCAB) as u32).collect();
+        let mut start = 0usize;
+        while start < len {
+            let end = (start + 1024).min(len);
+            let _ = with_cuda_qwen4_fast(true, || {
+                dec.prefill_chunk(&prompt[start..end], None, end == len)
+            })
+            .unwrap();
+            start = end;
+        }
+        assert_eq!(dec.history.len(), len);
+    };
+
+    // --- Case A: base = 2051 = topk(512) * 4 + 3 (root completes block 513 = topk + 1) ---
+    {
+        let mut fast = open_paged_decoder();
+        let mut fast_ar = open_paged_decoder();
+        prefill_to(&mut fast, 2051);
+        prefill_to(&mut fast_ar, 2051);
+        // Tree: 0 -> 1 -> 2 -> 3 -> 4 (depth 4 completes block 514);
+        //       0 -> 5 -> 6 -> 7 -> 8 (second branch also completes block 514 with different keys);
+        //       5 -> 9
+        let tree_a = make_tree(
+            vec![3, 11, 19, 27, 35, 7, 15, 23, 31, 47],
+            vec![-1, 0, 1, 2, 3, 0, 5, 6, 7, 5],
+        );
+        let views_a = tree_a.to_device_views().unwrap();
+        let (fl_a, ticket_a) =
+            with_cuda_qwen4_fast(true, || fast.verify_tree_deferred(&tree_a, &views_a)).unwrap();
+        let got_a = fl_a.to_float32().unwrap();
+        let want_a = step_paged_tree_logits(&mut fast_ar, &tree_a);
+        for node in 0..tree_a.len() {
+            assert_row_close(
+                &format!(
+                    "paged sparse tree base=2051 node {node} (depth={})",
+                    tree_a.depth[node]
+                ),
+                &got_a[node * VOCAB..(node + 1) * VOCAB],
+                &want_a[node * VOCAB..(node + 1) * VOCAB],
+                0.015,
+            );
+        }
+        fast.abort_tree_deferred(ticket_a);
+    }
+
+    // --- Case B: base = 2050 = topk(512) * 4 + 2 (root dense 512, depth-1+ sparse 513, depth-5 sparse 514) ---
+    {
+        let mut fast = open_paged_decoder();
+        let mut fast_ar = open_paged_decoder();
+        prefill_to(&mut fast, 2050);
+        prefill_to(&mut fast_ar, 2050);
+        // Tree: 0 -> 1 -> 2 -> 3 -> 4 -> 5;
+        //       0 -> 6 -> 7 -> 8 -> 9 -> 10;
+        //       6 -> 11
+        let tree_b = make_tree(
+            vec![4, 10, 16, 22, 28, 34, 9, 17, 25, 33, 41, 53],
+            vec![-1, 0, 1, 2, 3, 4, 0, 6, 7, 8, 9, 6],
+        );
+        let views_b = tree_b.to_device_views().unwrap();
+        let (fl_b, ticket_b) =
+            with_cuda_qwen4_fast(true, || fast.verify_tree_deferred(&tree_b, &views_b)).unwrap();
+        let got_b = fl_b.to_float32().unwrap();
+        let want_b = step_paged_tree_logits(&mut fast_ar, &tree_b);
+        for node in 0..tree_b.len() {
+            assert_row_close(
+                &format!(
+                    "paged mixed dense+sparse tree base=2050 node {node} (depth={})",
+                    tree_b.depth[node]
+                ),
+                &got_b[node * VOCAB..(node + 1) * VOCAB],
+                &want_b[node * VOCAB..(node + 1) * VOCAB],
+                0.015,
+            );
+        }
+        // Commit non-contiguous branch crossing BOTH block 513 and block 514!
+        let branch = [0usize, 6, 7, 8, 9, 10];
+        with_cuda_qwen4_fast(true, || {
+            fast.commit_tree_deferred(ticket_b, &branch, false, false)
+        })
+        .unwrap();
+        for &idx in &branch {
+            let _ = with_cuda_qwen4_fast(true, || fast_ar.step(tree_b.tokens[idx])).unwrap();
+        }
+        with_cuda_qwen4_fast(true, || fast.settle_cuda_pending_gdn()).unwrap();
+        assert_eq!(fast.history, fast_ar.history);
+        assert_eq!(
+            fast.paged.as_ref().unwrap().request_tokens(),
+            fast_ar.paged.as_ref().unwrap().request_tokens()
+        );
+        for step_tok in [13u32, 49u32] {
+            let fl_ar = with_cuda_qwen4_fast(true, || fast.step(step_tok)).unwrap();
+            let fa_ar = with_cuda_qwen4_fast(true, || fast_ar.step(step_tok)).unwrap();
+            assert_row_close(
+                &format!("post-paged-sparse-tree AR tok={step_tok}"),
+                &fl_ar.to_float32().unwrap(),
+                &fa_ar.to_float32().unwrap(),
+                0.015,
+            );
+        }
+    }
+}
+
+/// Round-2 Medium #3 regression: BF16 paged CUDA QSA kernels reject
+/// `top_k_blocks > 512` even in dense mode. A valid full-geometry BF16
+/// checkpoint with `indexer_budget = 4096, ratio = 4` (`top_k = 1024 > 512`)
+/// must be rejected up front by `can_use_cuda_paged_qsa` and
+/// `can_use_paged_qsa_batch`, falling back cleanly before any fused KV pool
+/// write so both short dense prefill and single-token AR decode succeed and
+/// match the generic reference logits.
+#[test]
+fn cuda_paged_qsa_topk_over_512_falls_back_cleanly_for_dense_prefill_and_decode() {
+    if !crate::accelerator::cuda_ops_available() {
+        return;
+    }
+    let (_dir, gguf_path) = build_cuda_full_geometry_fixture();
+    let open_overbudget_paged = || {
+        let store = weights::Store::open_fixture(&gguf_path, None).unwrap();
+        let mut config = gguf::config(&store).unwrap();
+        assert_eq!(config.kv_format, crate::transformer::KvFormat::Bf16);
+        assert_eq!(config.head_dim, 256);
+        assert_eq!(config.indexer_compress_ratio, 4);
+        config.indexer_budget = 4096; // topk = 1024 > 512
+        let mut decoder = decoder::Decoder::new(config.clone(), store).unwrap();
+        go_live(&mut decoder, 0);
+        let mut adapter = paged::create_with_blocks(&config, 8, 8).unwrap();
+        adapter.begin_request(1).unwrap();
+        decoder.paged = Some(adapter);
+        decoder
+    };
+
+    let mut fast = open_overbudget_paged();
+    let mut reference = open_overbudget_paged();
+
+    with_cuda_qwen4_fast(true, || {
+        assert!(
+            !fast.can_use_cuda_paged_qsa(crate::array::DType::BFloat16),
+            "can_use_cuda_paged_qsa must reject topk = 1024 > 512 up front"
+        );
+        assert!(
+            !fast.can_use_paged_qsa_batch(crate::array::DType::BFloat16),
+            "can_use_paged_qsa_batch CUDA arm must reject topk = 1024 > 512 up front"
+        );
+    });
+
+    let assert_close = |label: &str, got: &[f32], want: &[f32]| {
+        assert_eq!(got.len(), want.len(), "{label}: len mismatch");
+        assert!(got.iter().all(|v| v.is_finite()), "{label}: non-finite");
+        let mut max_diff = 0.0f32;
+        let mut diff_sq = 0.0f64;
+        let mut ref_sq = 0.0f64;
+        for (&a, &b) in got.iter().zip(want.iter()) {
+            let d = (a - b).abs();
+            max_diff = max_diff.max(d);
+            diff_sq += f64::from(d) * f64::from(d);
+            ref_sq += f64::from(b) * f64::from(b);
+        }
+        let rel = (diff_sq / (ref_sq + 1e-12)).sqrt() as f32;
+        assert!(
+            rel <= 0.015,
+            "{label}: rel={rel:.5} max_diff={max_diff:.5} > 0.015"
+        );
+        let argmax = |row: &[f32]| {
+            row.iter()
+                .enumerate()
+                .max_by(|(_, a), (_, b)| a.total_cmp(b))
+                .map_or(0, |(i, _)| i)
+        };
+        let ga = argmax(got);
+        let wa = argmax(want);
+        assert!(
+            ga == wa || (want[wa] - want[ga]).abs() <= 2.0 * max_diff,
+            "{label}: argmax mismatch got={ga} want={wa}"
+        );
+    };
+
+    // 1. Short dense prefill (16 tokens << 4096) must fall back cleanly.
+    let prompt: Vec<u32> = (0..16).map(|i| ((i * 7 + 3) % 64) as u32).collect();
+    let fast_prefill = with_cuda_qwen4_fast(true, || fast.prefill_prompt(&prompt))
+        .expect("dense prefill with topk=1024 must fall back cleanly without error");
+    let ref_prefill = with_cuda_qwen4_fast(false, || reference.prefill_prompt(&prompt)).unwrap();
+    assert_close(
+        "topk=1024 dense prefill",
+        &fast_prefill.to_float32().unwrap(),
+        &ref_prefill.to_float32().unwrap(),
+    );
+
+    // 2. Two single-token AR decode steps must also fall back cleanly.
+    for tok in [11u32, 29u32] {
+        let fl = with_cuda_qwen4_fast(true, || fast.step(tok))
+            .expect("single-token decode with topk=1024 must fall back cleanly without error");
+        let rl = with_cuda_qwen4_fast(false, || reference.step(tok)).unwrap();
+        assert_close(
+            &format!("topk=1024 single-token AR tok={tok}"),
+            &fl.to_float32().unwrap(),
+            &rl.to_float32().unwrap(),
+        );
+    }
+
+    // 3. Round-4 #1: exclusive & scheduled shared `cuda_tree_capable` MUST
+    //    reject `indexer_budget = 4096` (`topk = 1024 > 512`) so exclusive
+    //    DFlash2 turns fall back to the linear verifier instead of hitting the
+    //    tree kernel.
+    assert!(
+        !with_cuda_qwen4_fast(true, || decoder::cuda_tree_capable(&fast)),
+        "exclusive CUDA VerifyTree eligibility must decline indexer_budget=4096 (topk=1024 > 512)"
+    );
+}
+
+/// Round-3 #2 regression: default CUDA paged `gather_window` must support
+/// FP32 and FP16 activations cleanly against the BF16 paged KV pool without
+/// falling through to the Metal stub.
+#[test]
+fn cuda_paged_gather_window_supports_fp32_and_fp16_activations() {
+    use crate::array::DType;
+    if !crate::accelerator::cuda_ops_available() || crate::accelerator::host_has_metal() {
+        return;
+    }
+    let path = fixture().join("bf16/paged");
+    let raw = serde_json::from_slice(&std::fs::read(path.join("config.json")).unwrap()).unwrap();
+    let mut c = config::Config::parse(&raw).unwrap();
+    c.kv_format = crate::transformer::KvFormat::Bf16;
+    let kh = c.num_key_value_heads;
+    let hd = c.head_dim;
+    let mut adapter = paged::create_fixture(&c).unwrap();
+    adapter.begin_request(1).unwrap();
+    let prefix_len = 40usize;
+    let dummy_toks: Vec<u32> = (0..prefix_len as u32).collect();
+    adapter.record_tokens(&dummy_toks).unwrap();
+    let k_pre = MxArray::from_float32(
+        &(0..kh * prefix_len * hd)
+            .map(|i| ((i % 29) as f32 - 14.0) * 0.0625)
+            .collect::<Vec<_>>(),
+        &[1, kh as i64, prefix_len as i64, hd as i64],
+    )
+    .unwrap()
+    .astype(DType::BFloat16)
+    .unwrap();
+    let v_pre = MxArray::from_float32(
+        &(0..kh * prefix_len * hd)
+            .map(|i| ((i % 23) as f32 - 11.0) * 0.0625)
+            .collect::<Vec<_>>(),
+        &[1, kh as i64, prefix_len as i64, hd as i64],
+    )
+    .unwrap()
+    .astype(DType::BFloat16)
+    .unwrap();
+    let k_store = k_pre
+        .transpose(Some(&[0, 2, 1, 3]))
+        .unwrap()
+        .reshape(&[prefix_len as i64, kh as i64, hd as i64])
+        .unwrap();
+    let v_store = v_pre
+        .transpose(Some(&[0, 2, 1, 3]))
+        .unwrap()
+        .reshape(&[prefix_len as i64, kh as i64, hd as i64])
+        .unwrap();
+    paged::write_rows(&mut adapter, 0, &k_store, &v_store, 0, 0).unwrap();
+    adapter.eval_pending_pool_writes().unwrap();
+
+    let fresh_len = 4usize;
+    let selected = MxArray::from_int32(&[0, 31, 32, 39, 40, 43], &[6]).unwrap();
+    for dtype in [DType::Float32, DType::Float16] {
+        let fk = MxArray::from_float32(
+            &(0..kh * fresh_len * hd)
+                .map(|i| ((i % 19) as f32 - 9.0) * 0.125)
+                .collect::<Vec<_>>(),
+            &[1, kh as i64, fresh_len as i64, hd as i64],
+        )
+        .unwrap()
+        .astype(dtype)
+        .unwrap();
+        let fv = MxArray::from_float32(
+            &(0..kh * fresh_len * hd)
+                .map(|i| ((i % 17) as f32 - 8.0) * 0.125)
+                .collect::<Vec<_>>(),
+            &[1, kh as i64, fresh_len as i64, hd as i64],
+        )
+        .unwrap()
+        .astype(dtype)
+        .unwrap();
+        let (gk, gv) = paged::gather_window(&adapter, 0, &selected, &fk, &fv, prefix_len)
+            .expect("CUDA paged gather_window must succeed for FP32/FP16 activations");
+        assert_eq!(gk.dtype().unwrap(), dtype);
+        assert_eq!(gv.dtype().unwrap(), dtype);
+        assert_eq!(gk.shape().unwrap().as_ref(), &[1, kh as i64, 6, hd as i64]);
+        assert_eq!(gv.shape().unwrap().as_ref(), &[1, kh as i64, 6, hd as i64]);
+        let got_k = gk.astype(DType::Float32).unwrap().to_float32().unwrap();
+        let got_v = gv.astype(DType::Float32).unwrap().to_float32().unwrap();
+        assert!(got_k.iter().all(|v| v.is_finite()));
+        assert!(got_v.iter().all(|v| v.is_finite()));
+    }
+}
+
+/// Round-4 #2 regression: rolling BF16 decode checkpoints must preflight room
+/// and live headroom BEFORE calling `decoder.cell()` (avoiding a 115 MiB alloc
+/// + sync eval when memory is tight) while allowing generation to continue.
+#[test]
+fn cuda_rolling_bf16_checkpoint_preflights_before_allocating_cell() {
+    use crate::engine::backend::PagedBackend;
+    use crate::engine::hybrid_scheduler::HybridSchedulerBackend;
+    if !crate::accelerator::cuda_ops_available() || crate::accelerator::host_has_metal() {
+        return;
+    }
+    let mut inner = lanes::direct_inner();
+    assert_eq!(
+        inner.decoder.config.kv_format,
+        crate::transformer::KvFormat::Bf16
+    );
+    assert!(inner.design_b_bf16_enabled());
+    inner.activate_paged_seq(1).unwrap();
+    let prompt: Vec<u32> = (0..32).map(|i| ((i * 5 + 1) % 64) as u32).collect();
+    let prefix = inner.prime_prefix_state(&prompt, true, 32, &[], 0).unwrap();
+    let _ = inner
+        .paged_prefill(
+            &prompt,
+            &prefix,
+            crate::stream::Stream::default(crate::stream::DeviceType::Gpu),
+        )
+        .unwrap();
+    assert_eq!(inner.decoder.history.len(), 32);
+
+    // Tight host memory: zero free bytes -> preflight MUST refuse before
+    // constructing `Cell` (incrementing `refused_live`, no checkpoint stored).
+    let tight = memory::HostMemory {
+        physical: 128 << 30,
+        free: 0,
+        file: 0,
+        ..memory::HostMemory::default()
+    };
+    let before_refused = inner.prefix_states.counters.refused_live;
+    let before_pub = inner.prefix_states.counters.published;
+    {
+        let _host = memory::scoped_test_host(tight);
+        assert!(
+            !inner.preflight_bf16_decode_checkpoint(1, 32),
+            "preflight must reject rolling BF16 checkpoint under tight host memory"
+        );
+        inner.maybe_capture_bf16_decode_checkpoint(1);
+    }
+    assert!(
+        inner.prefix_states.counters.refused_live > before_refused,
+        "tight host memory must increment refused_live"
+    );
+    assert_eq!(
+        inner.prefix_states.counters.published, before_pub,
+        "tight host memory must not publish a rolling checkpoint"
+    );
+    // Generation still continues cleanly after refused checkpoint.
+    let next = inner.decoder.step(7).unwrap();
+    assert!(next.to_float32().unwrap().iter().all(|v| v.is_finite()));
+}
+
+/// Fix 4 regression: on CUDA, `state_fits_live_for_store` and
+/// `preflight_bf16_decode_checkpoint` must not black out on `prefixRefusedLive`
+/// when `active <= limit` and `host.available()` dips slightly below
+/// `DIRECT_TURN_FLOOR` (`> 0`):
+/// 1. Replacing an existing rolling decode checkpoint (`host_net == 0`) passes
+///    with zero `refused_live`.
+/// 2. Positive net growth recovers when MLX's CUDA freelist (`cache_memory_bytes`)
+///    covers the shortfall via `clear_cache()`, and refuses when cache is empty.
+/// 3. Synthetic OOM (`free == 0, file == 0`) and `active + active_need > limit`
+///    remain strictly refused.
+#[test]
+fn cuda_state_fits_live_for_store_handles_zero_net_and_freelist_reclaim() {
+    use crate::engine::backend::PagedBackend;
+    use crate::engine::hybrid_scheduler::HybridSchedulerBackend;
+    if !crate::accelerator::cuda_ops_available() || crate::accelerator::host_has_metal() {
+        return;
+    }
+    let mut inner = lanes::direct_inner();
+    assert!(inner.design_b_bf16_enabled());
+    inner.activate_paged_seq(1).unwrap();
+    let prompt: Vec<u32> = (0..32).map(|i| ((i * 5 + 1) % 64) as u32).collect();
+    let prefix = inner.prime_prefix_state(&prompt, true, 32, &[], 0).unwrap();
+    let _ = inner
+        .paged_prefill(
+            &prompt,
+            &prefix,
+            crate::stream::Stream::default(crate::stream::DeviceType::Gpu),
+        )
+        .unwrap();
+
+    // Capture an initial rolling BF16 checkpoint at depth 32 under ample host memory.
+    {
+        let _host = memory::scoped_fixture_host();
+        assert!(inner.preflight_bf16_decode_checkpoint(1, 32));
+        inner.maybe_capture_bf16_decode_checkpoint(1);
+    }
+    assert_eq!(inner.prefix_states.counters.published, 1);
+
+    // Advance 32 decoded tokens to depth 64 so seq 1 replaces its own depth-32 checkpoint.
+    for step in 0..32u32 {
+        let tok = (step * 3 + 7) % 64;
+        let _ = inner.decoder.step(tok).unwrap();
+    }
+    assert_eq!(inner.decoder.history.len(), 64);
+
+    // 1. Host available dips 256 MiB below `DIRECT_TURN_FLOOR` (still > 0), while
+    //    `active <= limit`: replacing seq 1's own rolling checkpoint (`host_net == 0`)
+    //    must succeed with zero `refused_live`.
+    let dipped = memory::HostMemory {
+        physical: 128 << 30,
+        free: memory::DIRECT_TURN_FLOOR - (256 << 20),
+        file: 0,
+        ..memory::HostMemory::default()
+    };
+    let refused_before = inner.prefix_states.counters.refused_live;
+    {
+        let _host = memory::scoped_test_host(dipped);
+        assert!(
+            inner.preflight_bf16_decode_checkpoint(1, 64),
+            "zero-net rolling checkpoint replacement must pass when host.available() > 0 and active <= limit"
+        );
+        inner.maybe_capture_bf16_decode_checkpoint(1);
+    }
+    assert_eq!(
+        inner.prefix_states.counters.refused_live, refused_before,
+        "zero-net replacement must not increment refused_live"
+    );
+    assert_eq!(inner.prefix_states.counters.published, 2);
+
+    // 2. Synthetic OOM (`free == 0, file == 0`) and low-RAM (`free < 1 GiB`) stay
+    //    strictly refused even at `cell_net == 0`.
+    let oom = memory::HostMemory {
+        physical: 128 << 30,
+        free: 0,
+        file: 0,
+        ..memory::HostMemory::default()
+    };
+    {
+        let _host = memory::scoped_test_host(oom);
+        assert!(
+            !inner.state_fits_live_for_store(0, 0, 0),
+            "free == 0, file == 0 must still refuse even for zero-net stores"
+        );
+    }
+    let below_one_gib = memory::HostMemory {
+        physical: 128 << 30,
+        free: (1 << 30) - (1 << 20),
+        file: 0,
+        ..memory::HostMemory::default()
+    };
+    {
+        let _host = memory::scoped_test_host(below_one_gib);
+        assert!(
+            !inner.state_fits_live_for_store(0, 0, 0),
+            "host.available() < 1 GiB must refuse even for cell_net == 0"
+        );
+    }
+
+    // 3. Positive cell growth below `DIRECT_TURN_FLOOR`: refuses when CUDA cache is
+    //    empty, credits MLX's reusable CUDA freelist WITHOUT calling `clear_cache()`
+    //    when `host.available() >= 1 GiB`, and still refuses when `host.available() < 1 GiB`.
+    crate::array::memory::synchronize_and_clear_cache();
+    {
+        let _host = memory::scoped_test_host(dipped);
+        assert!(
+            !inner.state_fits_live_for_store(1 << 20, 1 << 20, 1 << 20),
+            "positive cell growth with empty CUDA freelist below floor must still refuse"
+        );
+    }
+    // Seed MLX's CUDA freelist with a materialized & dropped 32 MiB buffer.
+    {
+        let scratch =
+            MxArray::zeros(&[8 * 1024 * 1024], Some(crate::array::DType::Float32)).unwrap();
+        scratch.eval();
+    }
+    let seeded_cache = crate::array::memory::cache_memory_bytes();
+    if seeded_cache >= (16 << 20) {
+        let near_floor = memory::HostMemory {
+            physical: 128 << 30,
+            free: memory::DIRECT_TURN_FLOOR.saturating_sub(seeded_cache / 2),
+            file: 0,
+            ..memory::HostMemory::default()
+        };
+        let clears_before = crate::array::memory::TEST_CLEAR_CACHE_CALLS.with(|c| c.get());
+        {
+            let _host = memory::scoped_test_host(near_floor);
+            assert!(
+                inner.state_fits_live_for_store(1 << 20, 1 << 20, 1 << 20),
+                "positive cell growth must credit MLX CUDA freelist when host.available() >= 1 GiB"
+            );
+        }
+        let clears_after = crate::array::memory::TEST_CLEAR_CACHE_CALLS.with(|c| c.get());
+        assert_eq!(
+            clears_after, clears_before,
+            "state_fits_live_for_store must NEVER call clear_cache() mid-prefill on CUDA"
+        );
+        // Even with a seeded CUDA freelist, `< 1 GiB` physical RAM stays refused.
+        {
+            let _host = memory::scoped_test_host(below_one_gib);
+            assert!(
+                !inner.state_fits_live_for_store(1 << 20, 1 << 20, 1 << 20),
+                "host.available() < 1 GiB must refuse positive cell growth even with cached freelist"
+            );
+        }
+    }
+
+    // 4. `active + active_need > limit` stays strictly refused even with ample host RAM.
+    inner.decoder.weights.set_active_ceiling(1);
+    {
+        let _host = memory::scoped_fixture_host();
+        assert!(
+            !inner.state_fits_live_for_store(1024, 0, 0),
+            "active_limit violation must never be bypassed"
+        );
+    }
+}
+
+/// Codex Class-(b) regression (`task-1607`): two overlapping live Design B
+/// turns (`seq_a`, `seq_b`) with identical tokens and cache salt can share the
+/// same rolling decode checkpoint `(id, pub_id, depth)`:
+/// (a) when `seq_a` aborts (`discard_bf16_decode_checkpoint`), `id` stays alive
+///     and `seq_b` promotes it to durable `Ordinary` on close;
+/// (b) when `seq_a` advances to a deeper checkpoint, `preflight` does NOT
+///     credit `id` as `own_retired` while `seq_b` still references it, and
+///     storing `seq_a`'s deeper checkpoint keeps `id` alive for `seq_b` to
+///     promote on close;
+/// (c) when both `seq_a` and `seq_b` abort (or both advance), `id` IS retired
+///     and removed from `store` with zero leak.
+#[test]
+fn cuda_shared_rolling_bf16_checkpoint_survives_peer_abort_and_advance_until_last_ref_drops() {
+    use crate::engine::backend::PagedBackend;
+    use crate::engine::hybrid_scheduler::HybridSchedulerBackend;
+    if !crate::accelerator::cuda_ops_available() || crate::accelerator::host_has_metal() {
+        return;
+    }
+    let prompt: Vec<u32> = (0..32).map(|i| ((i * 5 + 3) % 64) as u32).collect();
+
+    let setup_shared = || {
+        let mut inner = lanes::direct_inner();
+        assert!(inner.design_b_bf16_enabled());
+        let _host = memory::scoped_fixture_host();
+        for seq in [1u32, 2u32] {
+            inner.activate_paged_seq(seq).unwrap();
+            let prefix = inner.prime_prefix_state(&prompt, true, 32, &[], 0).unwrap();
+            let _ = inner
+                .paged_prefill(
+                    &prompt,
+                    &prefix,
+                    crate::stream::Stream::default(crate::stream::DeviceType::Gpu),
+                )
+                .unwrap();
+            inner.maybe_capture_bf16_decode_checkpoint(seq);
+        }
+        let cp_1 = inner
+            .prefix_states
+            .decode_tracks
+            .get(&1)
+            .and_then(|t| t.checkpoint)
+            .expect("seq 1 must hold a rolling checkpoint at depth 32");
+        let cp_2 = inner
+            .prefix_states
+            .decode_tracks
+            .get(&2)
+            .and_then(|t| t.checkpoint)
+            .expect("seq 2 must share the same rolling checkpoint at depth 32");
+        assert_eq!(
+            cp_1, cp_2,
+            "identical overlapping turns must share (id, pub, depth)"
+        );
+        assert_eq!(
+            inner.prefix_states.counters.published, 1,
+            "sharing an existing RAM checkpoint must not double-count published"
+        );
+        assert!(inner.prefix_states.store.get(cp_1.0).unwrap().checkpoint());
+        (inner, cp_1.0)
+    };
+
+    // (a) `seq 1` aborts -> shared checkpoint stays alive and `seq 2` promotes it on close.
+    {
+        let (mut inner, cp_id) = setup_shared();
+        let _host = memory::scoped_fixture_host();
+        inner.discard_bf16_decode_checkpoint(1);
+        assert_eq!(
+            inner.prefix_states.counters.retired, 0,
+            "aborting seq 1 must not retire checkpoint still referenced by seq 2"
+        );
+        assert!(
+            inner
+                .prefix_states
+                .store
+                .get(cp_id)
+                .is_some_and(|e| e.checkpoint()),
+            "shared checkpoint must stay live for seq 2"
+        );
+        inner.activate_paged_seq(2).unwrap();
+        inner.finalize_paged_turn(true, 0);
+        assert_eq!(inner.prefix_states.counters.retired, 0);
+        let promoted = inner
+            .prefix_states
+            .store
+            .get(cp_id)
+            .expect("seq 2 must promote shared checkpoint on turn close");
+        assert!(
+            !promoted.checkpoint(),
+            "promoted checkpoint must become durable Ordinary"
+        );
+    }
+
+    // (b) `seq 1` advances to depth 64 -> preflight must not credit shared `cp_32` as
+    //     `own_retired`, and storing `cp_64` must keep `cp_32` alive for `seq 2` to promote.
+    {
+        let (mut inner, cp_32) = setup_shared();
+        inner.activate_paged_seq(1).unwrap();
+        for step in 0..32u32 {
+            let tok = (step * 7 + 11) % 64;
+            let _ = inner.decoder.step(tok).unwrap();
+        }
+        assert_eq!(inner.decoder.history.len(), 64);
+
+        // Under dipped RAM (< DIRECT_TURN_FLOOR) with empty CUDA cache, preflight MUST
+        // refuse because `cp_32` is shared with `seq 2` and therefore NOT freed!
+        crate::array::memory::synchronize_and_clear_cache();
+        let dipped = memory::HostMemory {
+            physical: 128 << 30,
+            free: memory::DIRECT_TURN_FLOOR - (256 << 20),
+            file: 0,
+            ..memory::HostMemory::default()
+        };
+        {
+            let _host = memory::scoped_test_host(dipped);
+            assert!(
+                !inner.preflight_bf16_decode_checkpoint(1, 64),
+                "preflight must not credit shared checkpoint bytes as own_retired while peer seq 2 holds it"
+            );
+        }
+
+        // Under ample RAM, advancing `seq 1` to depth 64 must keep `cp_32` alive for `seq 2`.
+        {
+            let _host = memory::scoped_fixture_host();
+            inner.maybe_capture_bf16_decode_checkpoint(1);
+        }
+        let cp_64 = inner
+            .prefix_states
+            .decode_tracks
+            .get(&1)
+            .and_then(|t| t.checkpoint)
+            .expect("seq 1 must advance to depth-64 checkpoint")
+            .0;
+        assert_ne!(cp_64, cp_32);
+        assert_eq!(
+            inner.prefix_states.counters.retired, 0,
+            "advancing seq 1 must not retire cp_32 while seq 2 still references it"
+        );
+        assert!(
+            inner
+                .prefix_states
+                .store
+                .get(cp_32)
+                .is_some_and(|e| e.checkpoint())
+        );
+
+        {
+            let _host = memory::scoped_fixture_host();
+            inner.activate_paged_seq(2).unwrap();
+            inner.finalize_paged_turn(true, 0);
+        }
+        assert!(
+            inner
+                .prefix_states
+                .store
+                .get(cp_32)
+                .is_some_and(|e| !e.checkpoint()),
+            "seq 2 must still promote cp_32 to Ordinary after seq 1 advanced"
+        );
+    }
+
+    // (c1) Both `seq 1` and `seq 2` abort -> `cp_32` IS retired once the last reference drops.
+    {
+        let (mut inner, cp_32) = setup_shared();
+        inner.discard_bf16_decode_checkpoint(1);
+        assert_eq!(inner.prefix_states.counters.retired, 0);
+        assert!(inner.prefix_states.store.get(cp_32).is_some());
+
+        inner.discard_bf16_decode_checkpoint(2);
+        assert_eq!(
+            inner.prefix_states.counters.retired, 1,
+            "dropping the final reference must retire the shared checkpoint"
+        );
+        assert!(
+            inner.prefix_states.store.get(cp_32).is_none(),
+            "retired checkpoint must be removed from store with zero leak"
+        );
+    }
+
+    // (c2) Both `seq 1` and `seq 2` advance past depth 32 -> `cp_32` IS retired when the
+    //      second turn advances.
+    {
+        let (mut inner, cp_32) = setup_shared();
+        let _host = memory::scoped_fixture_host();
+        for (seq, seed) in [(1u32, 13u32), (2u32, 17u32)] {
+            inner.activate_paged_seq(seq).unwrap();
+            for step in 0..32u32 {
+                let tok = (step * seed + 1) % 64;
+                let _ = inner.decoder.step(tok).unwrap();
+            }
+            inner.maybe_capture_bf16_decode_checkpoint(seq);
+        }
+        assert_eq!(
+            inner.prefix_states.counters.retired, 1,
+            "cp_32 must be retired once both sharing turns advance past depth 32"
+        );
+        assert!(
+            inner.prefix_states.store.get(cp_32).is_none(),
+            "cp_32 must be removed from store once no turn references it"
+        );
+    }
+}

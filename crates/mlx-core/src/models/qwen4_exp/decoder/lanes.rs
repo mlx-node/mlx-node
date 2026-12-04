@@ -95,6 +95,7 @@ impl Decoder {
         std::mem::swap(&mut self.cancelled, &mut state.cancelled);
         std::mem::swap(&mut self.route_guard, &mut state.route_guard);
         std::mem::swap(&mut self.metal_pending_gdn, &mut state.metal_pending_gdn);
+        std::mem::swap(&mut self.cuda_pending_gdn, &mut state.cuda_pending_gdn);
     }
 
     /// `run` with `state` in the decoder and, with `pages`, `seq`'s page table active.
@@ -167,6 +168,11 @@ impl Decoder {
             )));
         }
         self.settle_lanes_metal_pending_gdn(lanes)?;
+        for lane in lanes.iter_mut() {
+            if lane.state.cuda_pending_gdn.iter().any(Option::is_some) {
+                self.as_lane(lane, false, Decoder::settle_cuda_pending_gdn)?;
+            }
+        }
         self.rotary_tables.get_mut().clear();
         self.verification = Some(Vec::new());
         if self.verify_routes_on_device() {
@@ -237,14 +243,26 @@ impl Decoder {
             }
             _ => None,
         };
+        let wave_gdn_layout = WaveGdnLayout::from_step_lanes(lanes.len())?;
         let direct_metal = self
             .weights
             .direct_identity_ready(self.config.num_hidden_layers)
             && crate::engine::persistence::compiled_forward_backend_available();
+        let direct_cuda = self
+            .weights
+            .direct_identity_ready(self.config.num_hidden_layers)
+            && super::super::cuda_qwen4_fast_enabled();
+        let layers = self.config.num_hidden_layers;
         let mut next_normed: Option<MxArray> = None;
-        for i in 0..self.config.num_hidden_layers {
-            let (next, carried_normed) =
-                self.lanes_layer(&x, lanes, i, wave_qsa_layout.as_ref(), next_normed.as_ref())?;
+        for i in 0..layers {
+            let (next, carried_normed) = self.lanes_layer(
+                &x,
+                lanes,
+                i,
+                wave_qsa_layout.as_ref(),
+                Some(&wave_gdn_layout),
+                next_normed.as_ref(),
+            )?;
             if !tap_layers.is_empty()
                 && let Some(slot) = tap_layers.iter().position(|&l| l == i)
             {
@@ -254,7 +272,14 @@ impl Decoder {
                     buf[slot] = Some(mean.slice_axis(1, j as i64, j as i64 + 1)?);
                 }
             }
-            if !direct_metal || matches!(i, 0 | 23) {
+            let should_submit = if direct_metal {
+                matches!(i, 0 | 23)
+            } else if direct_cuda {
+                i == 0 || i == 3 || ((i + 1).is_multiple_of(12) && i + 1 < layers)
+            } else {
+                true
+            };
+            if should_submit {
                 if let Some(ref normed) = carried_normed {
                     self.submit(&[&next, normed], "qwen4::decoder::lanes_layer")?;
                 } else {
@@ -329,6 +354,30 @@ impl Decoder {
                 .ok_or_else(|| Error::from_reason("Qwen4 lane step has no paged cache"))?
                 .async_eval_pending_pool_writes()
                 .map_err(Error::from_reason)?;
+        } else if routes.is_none() && direct_cuda {
+            // Direct-mode CUDA: bundle dirty KV/index pool writes + lane states +
+            // taps + planes into one non-blocking async eval batch, returning
+            // lazy `logits` so sampling drains the wave in ONE sync. Mark pool
+            // writes clean ONLY after submission returns `Ok(())`.
+            let pool_writes = self
+                .paged
+                .as_ref()
+                .ok_or_else(|| Error::from_reason("Qwen4 lane step has no paged cache"))?
+                .pending_pool_write_arrays_for_eval();
+            let state_and_planes: Vec<_> = std::iter::once(&x)
+                .chain(pool_writes.iter())
+                .chain(
+                    lanes
+                        .iter()
+                        .flat_map(|lane| lane.state.caches.iter().flat_map(LayerCache::arrays)),
+                )
+                .chain(lane_taps.iter().flatten().flat_map(|t| t.hidden.iter()))
+                .chain(planes.iter())
+                .collect();
+            MxArray::async_eval_arrays_with_context(&state_and_planes, "qwen4::decoder::lanes")?;
+            if let Some(adapter) = self.paged.as_mut() {
+                adapter.mark_pending_pool_writes_submitted();
+            }
         } else {
             let tape = routes
                 .as_ref()
@@ -420,6 +469,16 @@ impl Decoder {
             )));
         }
         self.settle_cuda_pending_gdn()?;
+        for lane in lanes.iter_mut() {
+            if lane.state.cuda_pending_gdn.iter().any(Option::is_some) {
+                self.as_seq_state(
+                    lane.seq,
+                    &mut lane.state,
+                    false,
+                    Decoder::settle_cuda_pending_gdn,
+                )?;
+            }
+        }
         self.rotary_tables.get_mut().clear();
         let started = std::time::Instant::now();
         self.verification = Some(Vec::new());
@@ -531,8 +590,12 @@ impl Decoder {
             }
             _ => None,
         };
+        let first_linear = (0..layers).find(|&l| self.config.linear(l));
+        let wave_gdn_layout = WaveGdnLayout::from_verify_lanes(lanes, first_linear)?;
         let direct_metal = self.weights.direct_identity_ready(layers)
             && crate::engine::persistence::compiled_forward_backend_available();
+        let direct_cuda =
+            self.weights.direct_identity_ready(layers) && super::super::cuda_qwen4_fast_enabled();
         let mut next_normed: Option<MxArray> = None;
         for i in 0..layers {
             let (next, carried_normed) = self.verify_lanes_layer_with_layout(
@@ -540,6 +603,7 @@ impl Decoder {
                 lanes,
                 i,
                 wave_qsa_layout.as_ref(),
+                Some(&wave_gdn_layout),
                 next_normed.as_ref(),
             )?;
             if !tap_layers.is_empty()
@@ -558,7 +622,14 @@ impl Decoder {
                     offset += len;
                 }
             }
-            if !direct_metal || matches!(i, 0 | 23) {
+            let should_submit = if direct_metal {
+                matches!(i, 0 | 23)
+            } else if direct_cuda {
+                i == 0 || i == 3 || ((i + 1).is_multiple_of(12) && i + 1 < layers)
+            } else {
+                true
+            };
+            if should_submit {
                 if let Some(ref normed) = carried_normed {
                     self.submit(&[&next, normed], layer_ctx)?;
                 } else {
@@ -642,6 +713,33 @@ impl Decoder {
                 .ok_or_else(|| Error::from_reason("Qwen4 verify_lanes has no paged cache"))?
                 .async_eval_pending_pool_writes()
                 .map_err(Error::from_reason)?;
+        } else if routes.is_none() && direct_cuda {
+            // Direct-mode CUDA: submit dirty KV/index pool writes + settled
+            // states + tiny tapes + taps + planes + logits (LAST, matching
+            // `verify_tree_deferred`) in one non-blocking async batch so
+            // `output_hc + lm_head` execute continuously without splitting into
+            // a separate GPU batch. Mark pool writes clean ONLY after
+            // submission returns `Ok(())`.
+            let pool_writes = self
+                .paged
+                .as_ref()
+                .ok_or_else(|| Error::from_reason("Qwen4 verify_lanes has no paged cache"))?
+                .pending_pool_write_arrays_for_eval();
+            let mut state_and_taps: Vec<&MxArray> = Vec::new();
+            state_and_taps.push(&x);
+            state_and_taps.extend(pool_writes.iter());
+            for lane in lanes.iter() {
+                state_and_taps.extend(lane.state.caches.iter().flat_map(LayerCache::arrays));
+                if let Some(ticket) = lane.ticket.as_ref() {
+                    state_and_taps.extend(ticket.arrays());
+                }
+            }
+            state_and_taps.extend(planes.iter());
+            state_and_taps.push(&logits);
+            MxArray::async_eval_arrays_with_context(&state_and_taps, finish_ctx)?;
+            if let Some(adapter) = self.paged.as_mut() {
+                adapter.mark_pending_pool_writes_submitted();
+            }
         } else {
             let tape = routes
                 .as_ref()
@@ -732,16 +830,18 @@ impl Decoder {
         i: usize,
     ) -> Result<MxArray> {
         Ok(self
-            .verify_lanes_layer_with_layout(x, lanes, i, None, None)?
+            .verify_lanes_layer_with_layout(x, lanes, i, None, None, None)?
             .0)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn verify_lanes_layer_with_layout(
         &mut self,
         x: &MxArray,
         lanes: &mut [VerifyLane],
         i: usize,
         wave_qsa_layout: Option<&WaveQsaLayout>,
+        wave_gdn_layout: Option<&WaveGdnLayout>,
         attn_normed: Option<&MxArray>,
     ) -> Result<(MxArray, Option<MxArray>)> {
         let has_ple = self.config.ple_layer_ids.contains(&(i + 1));
@@ -761,40 +861,127 @@ impl Decoder {
                 MxArray::concatenate_many(embeddings.iter().collect(), Some(1))?
             };
             let (key, value) = self.ple_projections(&embeddings, i)?;
-            // Token-independent PLE pre-conv stage ONCE across all [1, T_tot, 4H] rows.
-            let (gated_value, conv_in) = self.ple_pre_conv(x, &key, &value, i)?;
             let is_single_lane = lanes.len() == 1;
-            let mut parts = Vec::with_capacity(lanes.len());
-            let mut offset = 0i64;
-            for lane in lanes.iter_mut() {
-                let r_l = lane.tokens.len() as i64;
-                let lo = offset;
-                let hi = offset + r_l;
-                let (lane_x, lane_val, lane_conv_in) = if is_single_lane {
-                    (x.clone(), gated_value.clone(), conv_in.clone())
-                } else {
-                    (
-                        x.slice_axis(1, lo, hi)?,
-                        gated_value.slice_axis(1, lo, hi)?,
-                        conv_in.slice_axis(1, lo, hi)?,
-                    )
-                };
-                let pre_conv = lane.state.caches[i].ple_conv.clone();
-                let convolved = self.ple_conv_stateless(&lane_conv_in, pre_conv.as_ref(), i)?;
-                let out = lane_x.add(&lane_val.add(&convolved)?)?;
-                if let Some(ticket) = lane.ticket.as_mut() {
-                    ticket.ple_tapes[i] = Some(PleVerifyTape {
-                        pre_conv,
-                        conv_in: lane_conv_in.reshape(&[r_l, width])?,
-                    });
+            let cuda_fused_ple = super::super::cuda_qwen4_fast_enabled()
+                && self.config.hidden_size == 2560
+                && self.config.hc_count == 4
+                && self.config.ple_conv_kernel_size == 4
+                && self.config.ngram_size == 3
+                && dtype == DType::BFloat16
+                && key.dtype()? == DType::BFloat16
+                && value.dtype()? == DType::BFloat16;
+            let mut fused_result: Option<(Vec<MxArray>, Vec<(Option<MxArray>, MxArray)>)> = None;
+            if cuda_fused_ple {
+                let p = format!("layers.{i}.ple");
+                let g = format!("blk.{i}");
+                let norm_key_w = self.dense(
+                    &format!("{p}.norm_key.weight"),
+                    &format!("{g}.ple_norm_key.weight"),
+                )?;
+                let norm_query_w = self.dense(
+                    &format!("{p}.norm_query.weight"),
+                    &format!("{g}.ple_norm_query.weight"),
+                )?;
+                let norm_conv_w = self.dense(
+                    &format!("{p}.norm_conv.weight"),
+                    &format!("{g}.ple_norm_conv.weight"),
+                )?;
+                let conv_w = self.dense(
+                    &format!("{p}.conv1d.weight"),
+                    &format!("{g}.ple_conv1d.weight"),
+                )?;
+                let eps = self.config.rms_norm_eps as f32;
+                let weight_offset = if self.gguf() { 0.0 } else { 1.0 };
+                let mut parts = Vec::with_capacity(lanes.len());
+                let mut tapes = Vec::with_capacity(lanes.len());
+                let mut offset = 0i64;
+                let mut all_ok = true;
+                for lane in lanes.iter() {
+                    let r_l = lane.tokens.len() as i64;
+                    let lo = offset;
+                    let hi = offset + r_l;
+                    let (lane_x, lane_key, lane_value) = if is_single_lane {
+                        (x.clone(), key.clone(), value.clone())
+                    } else {
+                        (
+                            x.slice_axis(1, lo, hi)?,
+                            key.slice_axis(1, lo, hi)?,
+                            value.slice_axis(1, lo, hi)?,
+                        )
+                    };
+                    let pre_conv = lane.state.caches[i].ple_conv.clone();
+                    if let Some((out, conv_in)) = crate::kernels::qwen4::ple_gate_conv_tree_cuda(
+                        &lane_x,
+                        &lane_key,
+                        &lane_value,
+                        &norm_key_w,
+                        &norm_query_w,
+                        &norm_conv_w,
+                        &conv_w,
+                        pre_conv.as_ref(),
+                        None,
+                        eps,
+                        weight_offset,
+                        true,
+                    )? {
+                        parts.push(out);
+                        tapes.push((pre_conv, conv_in));
+                    } else {
+                        all_ok = false;
+                        break;
+                    }
+                    offset = hi;
                 }
-                parts.push(out);
-                offset = hi;
+                if all_ok {
+                    fused_result = Some((parts, tapes));
+                }
             }
-            if parts.len() == 1 {
-                parts.remove(0)
+            if let Some((mut parts, tapes)) = fused_result {
+                for (lane, (pre_conv, conv_in)) in lanes.iter_mut().zip(tapes) {
+                    if let Some(ticket) = lane.ticket.as_mut() {
+                        ticket.ple_tapes[i] = Some(PleVerifyTape { pre_conv, conv_in });
+                    }
+                }
+                if parts.len() == 1 {
+                    parts.remove(0)
+                } else {
+                    MxArray::concatenate_many(parts.iter().collect(), Some(1))?
+                }
             } else {
-                MxArray::concatenate_many(parts.iter().collect(), Some(1))?
+                // Token-independent PLE pre-conv stage ONCE across all [1, T_tot, 4H] rows.
+                let (gated_value, conv_in) = self.ple_pre_conv(x, &key, &value, i)?;
+                let mut parts = Vec::with_capacity(lanes.len());
+                let mut offset = 0i64;
+                for lane in lanes.iter_mut() {
+                    let r_l = lane.tokens.len() as i64;
+                    let lo = offset;
+                    let hi = offset + r_l;
+                    let (lane_x, lane_val, lane_conv_in) = if is_single_lane {
+                        (x.clone(), gated_value.clone(), conv_in.clone())
+                    } else {
+                        (
+                            x.slice_axis(1, lo, hi)?,
+                            gated_value.slice_axis(1, lo, hi)?,
+                            conv_in.slice_axis(1, lo, hi)?,
+                        )
+                    };
+                    let pre_conv = lane.state.caches[i].ple_conv.clone();
+                    let convolved = self.ple_conv_stateless(&lane_conv_in, pre_conv.as_ref(), i)?;
+                    let out = lane_x.add(&lane_val.add(&convolved)?)?;
+                    if let Some(ticket) = lane.ticket.as_mut() {
+                        ticket.ple_tapes[i] = Some(PleVerifyTape {
+                            pre_conv,
+                            conv_in: lane_conv_in.reshape(&[r_l, width])?,
+                        });
+                    }
+                    parts.push(out);
+                    offset = hi;
+                }
+                if parts.len() == 1 {
+                    parts.remove(0)
+                } else {
+                    MxArray::concatenate_many(parts.iter().collect(), Some(1))?
+                }
             }
         } else {
             x.clone()
@@ -811,7 +998,8 @@ impl Decoder {
             let g = format!("blk.{i}");
             let projections = self.gdn_projections(&mixed, &p, &g)?;
             let dtype = mixed.dtype()?;
-            let out = self.gdn_verify_lanes_layer(dtype, &projections, lanes, i)?;
+            let out =
+                self.gdn_verify_lanes_layer(dtype, &projections, lanes, i, wave_gdn_layout)?;
             self.linear_rows(
                 &out,
                 &format!("{p}.out_proj.weight"),
@@ -867,7 +1055,8 @@ impl Decoder {
                     true,
                 );
             }
-        } else if fuse_fast && next_layer == self.config.num_hidden_layers {
+        } else if fuse_fast && next_layer == self.config.num_hidden_layers && self.scope.is_empty()
+        {
             return self.inject_for_hyper(
                 x,
                 branch,
@@ -1015,12 +1204,14 @@ impl Decoder {
     }
 
     /// Layer `i` over the lanes' `[1, rows, 4H]` streams.
+    #[allow(clippy::too_many_arguments)]
     fn lanes_layer(
         &mut self,
         x: &MxArray,
         lanes: &mut [Lane],
         i: usize,
         wave_qsa_layout: Option<&WaveQsaLayout>,
+        wave_gdn_layout: Option<&WaveGdnLayout>,
         attn_normed: Option<&MxArray>,
     ) -> Result<(MxArray, Option<MxArray>)> {
         let row = |a: &MxArray, j: usize| a.slice_axis(1, j as i64, j as i64 + 1);
@@ -1063,22 +1254,27 @@ impl Decoder {
             let g = format!("blk.{i}");
             let projections = self.gdn_projections(&mixed, &p, &g)?;
             let dtype = mixed.dtype()?;
-            let out =
-                if let Some(batched) = self.gdn_lanes_step_layer(dtype, &projections, lanes, i)? {
-                    batched
-                } else {
-                    let mut outputs = Vec::with_capacity(lanes.len());
-                    for (j, lane) in lanes.iter_mut().enumerate() {
-                        let projections = projections.row(j)?;
-                        outputs.push(self.as_lane(lane, false, |d| {
-                            let mut cache = std::mem::take(&mut d.caches[i]);
-                            let out = d.gdn_mix(dtype, &projections, i, &mut cache);
-                            d.caches[i] = cache;
-                            out
-                        })?);
-                    }
-                    MxArray::concatenate_many(outputs.iter().collect(), Some(1))?
-                };
+            let out = if let Some(batched) =
+                self.gdn_lanes_step_layer_cuda(&projections, lanes, i, wave_gdn_layout)?
+            {
+                batched
+            } else if let Some(batched) =
+                self.gdn_lanes_step_layer(dtype, &projections, lanes, i)?
+            {
+                batched
+            } else {
+                let mut outputs = Vec::with_capacity(lanes.len());
+                for (j, lane) in lanes.iter_mut().enumerate() {
+                    let projections = projections.row(j)?;
+                    outputs.push(self.as_lane(lane, false, |d| {
+                        let mut cache = std::mem::take(&mut d.caches[i]);
+                        let out = d.gdn_mix(dtype, &projections, i, &mut cache);
+                        d.caches[i] = cache;
+                        out
+                    })?);
+                }
+                MxArray::concatenate_many(outputs.iter().collect(), Some(1))?
+            };
             self.linear_rows(
                 &out,
                 &format!("{p}.out_proj.weight"),

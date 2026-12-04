@@ -453,7 +453,7 @@ impl DFlash2TargetView for Inkling2TargetView<'_> {
             }
         }
 
-        if crate::kernels::inkling2::sm80_available() && (1..=16).contains(&total_rows) {
+        if crate::kernels::inkling2::sm80_available() && (1..=32).contains(&total_rows) {
             let fast = match self.lm_head {
                 LinearProj::Quantized(ql)
                     if ql.grouped_moe_plain_projection()
@@ -1769,7 +1769,12 @@ impl Inkling2Inner {
                             "inkling2_dflash2_prefill_chunk",
                         )?;
                     }
-                    crate::array::clear_cache();
+                    if !crate::accelerator::cuda_ops_available()
+                        || crate::array::get_cache_memory()
+                            > crate::accelerator::cuda_cache_clear_threshold_bytes()
+                    {
+                        crate::array::clear_cache();
+                    }
                 }
                 abs_sub_start = abs_sub_end;
             }

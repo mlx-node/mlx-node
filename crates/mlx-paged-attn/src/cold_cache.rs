@@ -23,7 +23,7 @@ use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError, TrySendError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use safetensors::tensor::{Dtype, TensorView};
@@ -45,15 +45,15 @@ const OBJECT_SUFFIX: &str = ".safetensors";
 /// How many captured blocks may sit in host memory waiting for the writer.
 ///
 /// This is a MEMORY bound and nothing else: `queue_depth * block_bytes` is the
-/// worst-case host footprint of the write-behind queue (8 x 1.84 MB = 15 MB on
-/// qwen3-0.6b). It used to double as the per-turn capture rate, because
-/// `ColdTierWalk::capture_chain` stopped at the first refusal, so a turn
-/// persisted `(Q + 1) / (1 - Tc/Tw)` blocks — a number nobody chose, that
-/// moved with the speed of the filesystem, and that went UNBOUNDED on a RAM
-/// disk. Capture depth is now the walk's own explicit budget
-/// (`MLX_COLD_CAPTURE_BLOCKS_PER_TURN`), which waits for a slot rather than
-/// giving up on one, so raising this constant no longer buys reach — it only
-/// buys queue slack, at the cost of host memory.
+/// worst-case host footprint of the write-behind queue. It used to double as
+/// the per-turn capture rate, because `ColdTierWalk::capture_chain` stopped at
+/// the first refusal, so a turn persisted `(Q + 1) / (1 - Tc/Tw)` blocks — a
+/// number nobody chose, that moved with the speed of the filesystem, and that
+/// went UNBOUNDED on a RAM disk. Capture depth is now bounded explicitly by the
+/// caller (`MLX_COLD_CAPTURE_BLOCKS_PER_TURN`), while 8 slots give the
+/// background writer enough pipelining slack without inflating staging budgets
+/// on large-page models. Models with small pages (e.g., Inkling2's 542 KiB INT8
+/// blocks) may request a deeper queue explicitly when opening their tier.
 pub const DEFAULT_QUEUE_DEPTH: usize = 8;
 const GIB: u64 = 1024 * 1024 * 1024;
 const MAX_DEFAULT_QUOTA: u64 = 100 * GIB;
@@ -1833,6 +1833,15 @@ fn space_windows(path: &Path) -> Result<(u64, u64), String> {
 
 #[cfg(windows)]
 fn rename_replace_windows(src: &Path, dst: &Path) -> std::io::Result<()> {
+    rename_replace_windows_inner(src, dst, false)
+}
+
+#[cfg(windows)]
+fn rename_replace_windows_inner(
+    src: &Path,
+    dst: &Path,
+    src_known_file: bool,
+) -> std::io::Result<()> {
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
@@ -1846,12 +1855,16 @@ fn rename_replace_windows(src: &Path, dst: &Path) -> std::io::Result<()> {
     const FILE_RENAME_FLAG_POSIX_SEMANTICS: u32 = 2;
 
     let dst_wide = to_verbatim_windows_path(dst)?;
-    let src_is_dir = fs::symlink_metadata(src)
-        .map(|meta| {
-            let attrs = meta.file_attributes();
-            attrs & FILE_ATTRIBUTE_DIRECTORY != 0 && attrs & FILE_ATTRIBUTE_REPARSE_POINT == 0
-        })
-        .unwrap_or(false);
+    let src_is_dir = if src_known_file {
+        false
+    } else {
+        fs::symlink_metadata(src)
+            .map(|meta| {
+                let attrs = meta.file_attributes();
+                attrs & FILE_ATTRIBUTE_DIRECTORY != 0 && attrs & FILE_ATTRIBUTE_REPARSE_POINT == 0
+            })
+            .unwrap_or(false)
+    };
 
     // Pre-build the `FILE_RENAME_INFO` payload once when `src` is a file so
     // retries on transient AV/indexer sharing violations reuse the buffer.
@@ -2185,6 +2198,11 @@ struct Shared {
     /// Dropped only once the writer has returned (Splash `~SlotFile` joins
     /// its worker before `~CacheDirectory` closes the lock).
     keep: Mutex<Option<Box<dyn Send>>>,
+    /// Flipped to `true` by the writer thread's exit guard after dropping
+    /// `keep` (and joining any Windows flush workers), so [`ColdCacheManager::close`]
+    /// can wait up to its remaining timeout budget for the lock guard to close
+    /// before returning.
+    writer_exited: (Mutex<bool>, Condvar),
     /// DFlash2 state objects a quota or room eviction cleared, oldest
     /// first, until [`ColdCacheManager::take_evicted`].
     evicted: Mutex<Vec<ColdCacheKey>>,
@@ -2421,6 +2439,7 @@ impl ColdCacheManager {
             tracked_failed: AtomicBool::new(false),
             landing_wake: Mutex::new(None),
             keep: Mutex::new(None),
+            writer_exited: (Mutex::new(false), Condvar::new()),
             evicted: Mutex::new(Vec::new()),
             held: Mutex::new(HashMap::new()),
         });
@@ -2727,11 +2746,40 @@ impl ColdCacheManager {
 
     /// One `try_send` onto the block lane, keeping the queued-jobs count and
     /// waking the writer. A stopped manager reports the writer gone.
+    ///
+    /// Data jobs (`Block`, `Tracked`, `Sidecar`) enforce
+    /// `queued_blocks < queue_depth` atomically so live host staging memory
+    /// (queued channel jobs + in-flight Windows batch jobs) never exceeds
+    /// `queue_depth` blocks. Control jobs (`Barrier`, `PauseForTest`) bypass
+    /// the staging cap and rely on the bounded channel so `drain()` can never
+    /// deadlock while an in-flight batch holds all `queue_depth` slots.
     fn try_send_block_lane(&self, job: WriteJob) -> Result<(), Box<TrySendError<WriteJob>>> {
         if self.shared.stopped.load(Ordering::Acquire) {
             return Err(Box::new(TrySendError::Disconnected(job)));
         }
-        self.shared.queued_blocks.fetch_add(1, Ordering::AcqRel);
+        let is_data_job = matches!(
+            job,
+            WriteJob::Block(_) | WriteJob::Tracked(_) | WriteJob::Sidecar(_)
+        );
+        if is_data_job {
+            let mut cur = self.shared.queued_blocks.load(Ordering::Acquire);
+            loop {
+                if cur >= self.shared.queue_depth {
+                    return Err(Box::new(TrySendError::Full(job)));
+                }
+                match self.shared.queued_blocks.compare_exchange_weak(
+                    cur,
+                    cur + 1,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => break,
+                    Err(actual) => cur = actual,
+                }
+            }
+        } else {
+            self.shared.queued_blocks.fetch_add(1, Ordering::AcqRel);
+        }
         match self.sender.try_send(job) {
             Ok(()) => {
                 let _ = self.wake.try_send(());
@@ -2870,6 +2918,18 @@ impl ColdCacheManager {
         if let Ok(mut slot) = self.shared.keep.lock() {
             *slot = Some(guard);
         }
+        // If the writer already exited and drained `keep`, drop `guard` now so
+        // it never outlives `close()` on a closed manager.
+        let (lock, _) = &self.shared.writer_exited;
+        if *lock.lock().unwrap_or_else(|e| e.into_inner()) {
+            let kept = self
+                .shared
+                .keep
+                .lock()
+                .ok()
+                .and_then(|mut slot| slot.take());
+            drop(kept);
+        }
     }
 
     /// The DFlash2 state objects evictions cleared since the last call
@@ -2886,9 +2946,16 @@ impl ColdCacheManager {
     /// admission is refused as gone, and jobs still queued land as failed.
     /// Returns the drain's verdict.
     pub fn close(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
         let flushed = self.drain(timeout);
         self.shared.stopped.store(true, Ordering::Release);
         let _ = self.wake.try_send(());
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if !remaining.is_zero() {
+            let (lock, cvar) = &self.shared.writer_exited;
+            let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = cvar.wait_timeout_while(guard, remaining, |exited| !*exited);
+        }
         flushed
     }
 
@@ -4884,19 +4951,42 @@ fn refuse_unless_room_for(
     replace_key: Option<ColdCacheKey>,
     incoming: u64,
 ) -> Result<(), String> {
+    refuse_unless_room_with_reserved(shared, replace_key, incoming, &[])
+}
+
+fn refuse_unless_room_with_reserved(
+    shared: &Shared,
+    replace_key: Option<ColdCacheKey>,
+    incoming: u64,
+    batch_reserved: &[(ColdCacheKey, u64)],
+) -> Result<(), String> {
     let (_, available) = shared.space()?;
     let index = shared
         .index
         .lock()
         .map_err(|_| "cold-cache index mutex poisoned".to_string())?;
-    let existing_size = replace_key
+    let self_existing = replace_key
         .and_then(|key| index.entries.get(&key))
         .map_or(0, |entry| entry.size);
+    let mut reserved_growth = 0u64;
+    let mut incoming_total = incoming;
+    for &(pk, psize) in batch_reserved {
+        let existing = index.entries.get(&pk).map_or(0, |entry| entry.size);
+        // Reserve only positive quota growth from earlier uncommitted
+        // replacements: if a shrinking replacement fails in Phase 2/3, the
+        // larger old file stays indexed and any later write admitted on its
+        // paper savings would push `total_bytes` past `quota_bytes`.
+        reserved_growth = reserved_growth.saturating_add(psize.saturating_sub(existing));
+        incoming_total = incoming_total.saturating_add(psize);
+    }
     let projected = index
         .total_bytes
-        .saturating_sub(existing_size)
-        .saturating_add(incoming);
-    if projected > shared.quota_bytes || available < shared.reserve_bytes.saturating_add(incoming) {
+        .saturating_sub(self_existing)
+        .saturating_add(incoming)
+        .saturating_add(reserved_growth);
+    if projected > shared.quota_bytes
+        || available < shared.reserve_bytes.saturating_add(incoming_total)
+    {
         return Err(format!(
             "cold-cache write of {incoming} bytes does not fit and may not make room"
         ));
@@ -4904,24 +4994,1121 @@ fn refuse_unless_room_for(
     Ok(())
 }
 
+/// RAII charge holding one slot in `Shared::queued_blocks` while a popped
+/// Windows block-lane job's host staging memory (raw `ColdCacheBlock` or
+/// encoded `Vec<u8>`) is still live. Dropping releases the slot exactly once,
+/// preventing leaks or underflow on any error/stop/early-return path.
+#[cfg(windows)]
+struct QueuedSlotGuard {
+    shared: Arc<Shared>,
+}
+
+#[cfg(windows)]
+impl QueuedSlotGuard {
+    fn new(shared: Arc<Shared>) -> Self {
+        Self { shared }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for QueuedSlotGuard {
+    fn drop(&mut self) {
+        self.shared.queued_blocks.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 enum NextJob {
     State(StateJob),
+    #[cfg(not(windows))]
     Lane(WriteJob),
+    #[cfg(windows)]
+    Lane(WriteJob, QueuedSlotGuard),
+}
+
+/// Peeked jobs held back by the Windows batch collector so neither a state job
+/// nor a non-batchable block-lane job (Barrier, Sidecar, PauseForTest, or
+/// duplicate key) is ever reordered, lost, or miscounted in `queued_blocks`.
+#[derive(Default)]
+struct PendingJobs {
+    #[cfg(windows)]
+    state: Option<StateJob>,
+    #[cfg(windows)]
+    lane: Option<(WriteJob, QueuedSlotGuard)>,
+}
+
+impl PendingJobs {
+    fn take_state(&mut self) -> Option<StateJob> {
+        #[cfg(windows)]
+        {
+            self.state.take()
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
+    }
+
+    #[cfg(windows)]
+    fn take_lane(&mut self) -> Option<(WriteJob, QueuedSlotGuard)> {
+        self.lane.take()
+    }
+}
+
+/// Single dequeue site for the block lane on non-Windows targets so
+/// `queued_blocks` stays in exact 1-to-1 correspondence with items inside the
+/// `blocks` channel.
+#[cfg(not(windows))]
+fn recv_block_lane(shared: &Shared, blocks: &Receiver<WriteJob>) -> Option<WriteJob> {
+    let job = blocks.try_recv().ok()?;
+    shared.queued_blocks.fetch_sub(1, Ordering::AcqRel);
+    Some(job)
+}
+
+/// Single dequeue site for the block lane on Windows, transferring ownership of
+/// the job's `queued_blocks` charge into a [`QueuedSlotGuard`] so batched jobs
+/// keep their staging slot charged until their host buffers are released.
+#[cfg(windows)]
+fn recv_block_lane_guarded(
+    shared: &Arc<Shared>,
+    blocks: &Receiver<WriteJob>,
+) -> Option<(WriteJob, QueuedSlotGuard)> {
+    let job = blocks.try_recv().ok()?;
+    Some((job, QueuedSlotGuard::new(Arc::clone(shared))))
 }
 
 /// The state lane first: a queued state never waits behind a queued KV
 /// chain (Splash keeps the state write ahead of its chain, `Cache::persist`).
 fn next_job(
-    shared: &Shared,
+    shared: &Arc<Shared>,
     blocks: &Receiver<WriteJob>,
     states: &Receiver<StateJob>,
+    pending: &mut PendingJobs,
 ) -> Option<NextJob> {
+    if let Some(job) = pending.take_state() {
+        return Some(NextJob::State(job));
+    }
     if let Ok(job) = states.try_recv() {
         return Some(NextJob::State(job));
     }
-    let job = blocks.try_recv().ok()?;
-    shared.queued_blocks.fetch_sub(1, Ordering::AcqRel);
-    Some(NextJob::Lane(job))
+    #[cfg(windows)]
+    {
+        if let Some((job, slot)) = pending.take_lane() {
+            return Some(NextJob::Lane(job, slot));
+        }
+        let (job, slot) = recv_block_lane_guarded(shared, blocks)?;
+        Some(NextJob::Lane(job, slot))
+    }
+    #[cfg(not(windows))]
+    {
+        let job = recv_block_lane(shared, blocks)?;
+        Some(NextJob::Lane(job))
+    }
+}
+
+#[cfg(windows)]
+const WINDOWS_FLUSH_BATCH: usize = 16;
+
+/// Cancel-safe barrier that aligns a batch's workers right before calling
+/// `FlushFileBuffers` so NTFS/NVMe group-commit flushes all files together.
+/// Calling [`Self::abort`] immediately releases any waiting workers if task
+/// dispatch fails unexpectedly, making deadlock impossible.
+#[cfg(windows)]
+struct SyncGroupGate {
+    state: Mutex<(usize, bool)>,
+    cv: std::sync::Condvar,
+}
+
+#[cfg(windows)]
+impl SyncGroupGate {
+    fn new(count: usize) -> Self {
+        Self {
+            state: Mutex::new((count, false)),
+            cv: std::sync::Condvar::new(),
+        }
+    }
+
+    fn arrive_and_wait(&self) {
+        let Ok(mut guard) = self.state.lock() else {
+            return;
+        };
+        guard.0 = guard.0.saturating_sub(1);
+        if guard.0 == 0 {
+            self.cv.notify_all();
+            return;
+        }
+        while guard.0 > 0 && !guard.1 {
+            let Ok(next) = self.cv.wait(guard) else {
+                return;
+            };
+            guard = next;
+        }
+    }
+
+    fn abort(&self) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.1 = true;
+            self.cv.notify_all();
+        }
+    }
+}
+
+#[cfg(windows)]
+enum WindowsPoolTask {
+    Encode {
+        index: usize,
+        meta: BatchJobMeta,
+        block: ColdCacheBlock,
+        done: SyncSender<(usize, BatchJobMeta, Result<Vec<u8>, String>)>,
+    },
+    WriteAndSync {
+        index: usize,
+        temp_path: PathBuf,
+        bytes: Vec<u8>,
+        size: u64,
+        sync_gate: Option<Arc<SyncGroupGate>>,
+        #[cfg(test)]
+        sync_fault: std::io::Result<()>,
+        done: SyncSender<(usize, Result<(), PersistError>)>,
+    },
+}
+
+#[cfg(windows)]
+fn create_exclusive_windows_path(path: &Path) -> std::io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    let mut opts = OpenOptions::new();
+    opts.create_new(true).write(true);
+    opts.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
+    opts.open(path)
+}
+
+#[cfg(windows)]
+fn create_write_and_sync_temp(
+    temp_path: PathBuf,
+    bytes: Vec<u8>,
+    size: u64,
+    sync_gate: Option<Arc<SyncGroupGate>>,
+    #[cfg(test)] sync_fault: std::io::Result<()>,
+) -> Result<(), PersistError> {
+    let prep: Result<File, PersistError> = (|| {
+        let mut file = create_exclusive_windows_path(&temp_path)
+            .map_err(|e| PersistError::io("create cold-cache temp file", e))?;
+        file.write_all(&bytes)
+            .map_err(|e| PersistError::io("write cold-cache file", e))?;
+        let written = file
+            .metadata()
+            .map_err(|e| PersistError::io("stat cold-cache file", e))?
+            .len();
+        if written != size {
+            return Err(format!("cold-cache object is {written} bytes, charged {size}").into());
+        }
+        Ok(file)
+    })();
+    // Release the encoded staging buffer as soon as `write_all` finishes,
+    // before waiting on sibling threads or calling `FlushFileBuffers`.
+    drop(bytes);
+    // Always participate in the gate even on prep error so sibling threads
+    // in the batch never block waiting on us.
+    if let Some(gate) = sync_gate {
+        gate.arrive_and_wait();
+    }
+    let file = prep?;
+    #[cfg(test)]
+    if let Err(e) = sync_fault {
+        drop(file);
+        return Err(PersistError::io("sync cold-cache file", e));
+    }
+    let res = sync_payload(&file).map_err(|e| PersistError::io("sync cold-cache file", e));
+    // Close the Win32 HANDLE before signaling Phase 3 so rename/unlink never
+    // encounters a sharing violation.
+    drop(file);
+    res
+}
+
+/// Persistent worker pool used on Windows to parallelize CPU block encoding
+/// (safetensors + SHA-256 checksum) and `CreateFileW` + `WriteFile` +
+/// `FlushFileBuffers` (`sync_payload`) across a batch of temp files without
+/// spawning OS threads per batch. Dropped (and joined) before `ReleaseOnExit`
+/// releases `shared.keep`.
+#[cfg(windows)]
+struct WindowsFlushPool {
+    workers: Vec<SyncSender<WindowsPoolTask>>,
+    handles: Vec<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(windows)]
+impl WindowsFlushPool {
+    fn new(worker_count: usize) -> Self {
+        let mut workers = Vec::with_capacity(worker_count);
+        let mut handles = Vec::with_capacity(worker_count);
+        for i in 0..worker_count {
+            let (tx, rx) = mpsc::sync_channel::<WindowsPoolTask>(WINDOWS_FLUSH_BATCH);
+            match std::thread::Builder::new()
+                .name(format!("mlx-cold-flush-{i}"))
+                .spawn(move || {
+                    while let Ok(task) = rx.recv() {
+                        match task {
+                            WindowsPoolTask::Encode {
+                                index,
+                                meta,
+                                block,
+                                done,
+                            } => {
+                                let res = block.validate().and_then(|()| encode_block(&block));
+                                // Drop the raw `ColdCacheBlock` immediately so
+                                // raw + encoded buffers are never retained
+                                // together across the batch.
+                                drop(block);
+                                let _ = done.send((index, meta, res));
+                            }
+                            WindowsPoolTask::WriteAndSync {
+                                index,
+                                temp_path,
+                                bytes,
+                                size,
+                                sync_gate,
+                                #[cfg(test)]
+                                sync_fault,
+                                done,
+                            } => {
+                                let res = create_write_and_sync_temp(
+                                    temp_path,
+                                    bytes,
+                                    size,
+                                    sync_gate,
+                                    #[cfg(test)]
+                                    sync_fault,
+                                );
+                                let _ = done.send((index, res));
+                            }
+                        }
+                    }
+                }) {
+                Ok(handle) => {
+                    workers.push(tx);
+                    handles.push(handle);
+                }
+                Err(_) => break,
+            }
+        }
+        Self { workers, handles }
+    }
+
+    fn encode_all(
+        &self,
+        items: Vec<(usize, BatchJobMeta, ColdCacheBlock)>,
+    ) -> Vec<(usize, BatchJobMeta, Result<Vec<u8>, String>)> {
+        let total = items.len();
+        if total == 0 {
+            return Vec::new();
+        }
+        if total == 1 || self.workers.is_empty() {
+            return items
+                .into_iter()
+                .map(|(index, meta, block)| {
+                    let res = block.validate().and_then(|()| encode_block(&block));
+                    drop(block);
+                    (index, meta, res)
+                })
+                .collect();
+        }
+        let (done_tx, done_rx) =
+            mpsc::sync_channel::<(usize, BatchJobMeta, Result<Vec<u8>, String>)>(total);
+        let mut iter = items.into_iter();
+        let first = iter.next();
+        let mut dispatched = 0usize;
+        let mut inline = Vec::new();
+        for (slot, (index, meta, block)) in iter.enumerate() {
+            let worker = &self.workers[slot % self.workers.len()];
+            let task = WindowsPoolTask::Encode {
+                index,
+                meta,
+                block,
+                done: done_tx.clone(),
+            };
+            match worker.send(task) {
+                Ok(()) => dispatched += 1,
+                Err(mpsc::SendError(WindowsPoolTask::Encode {
+                    index, meta, block, ..
+                })) => {
+                    inline.push((index, meta, block));
+                }
+                Err(_) => unreachable!(),
+            }
+        }
+        drop(done_tx);
+
+        let mut results = Vec::with_capacity(total);
+        if let Some((index, meta, block)) = first {
+            let res = block.validate().and_then(|()| encode_block(&block));
+            drop(block);
+            results.push((index, meta, res));
+        }
+        for (index, meta, block) in inline {
+            let res = block.validate().and_then(|()| encode_block(&block));
+            drop(block);
+            results.push((index, meta, res));
+        }
+        for _ in 0..dispatched {
+            if let Ok(item) = done_rx.recv() {
+                results.push(item);
+            }
+        }
+        results
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::type_complexity)]
+    fn write_and_sync_all(
+        &self,
+        items: Vec<(usize, PathBuf, Vec<u8>, u64, std::io::Result<()>)>,
+    ) -> Vec<(usize, Result<(), PersistError>)> {
+        let total = items.len();
+        if total == 0 {
+            return Vec::new();
+        }
+        if total == 1 || self.workers.is_empty() {
+            return items
+                .into_iter()
+                .map(|(index, temp_path, bytes, size, sync_fault)| {
+                    (
+                        index,
+                        create_write_and_sync_temp(temp_path, bytes, size, None, sync_fault),
+                    )
+                })
+                .collect();
+        }
+        // Only install the group-commit gate when every item has its own
+        // dedicated thread (1 writer + `self.workers.len()` workers >= `total`)
+        // so one worker can never wait on a second item queued behind itself.
+        let gate = (total <= self.workers.len() + 1).then(|| Arc::new(SyncGroupGate::new(total)));
+        let (done_tx, done_rx) = mpsc::sync_channel::<(usize, Result<(), PersistError>)>(total);
+        let mut iter = items.into_iter();
+        let first = iter.next();
+        let mut dispatched = 0usize;
+        let mut inline = Vec::new();
+        for (slot, (index, temp_path, bytes, size, sync_fault)) in iter.enumerate() {
+            let worker = &self.workers[slot % self.workers.len()];
+            let task = WindowsPoolTask::WriteAndSync {
+                index,
+                temp_path,
+                bytes,
+                size,
+                sync_gate: gate.clone(),
+                sync_fault,
+                done: done_tx.clone(),
+            };
+            match worker.send(task) {
+                Ok(()) => dispatched += 1,
+                Err(mpsc::SendError(WindowsPoolTask::WriteAndSync {
+                    index,
+                    temp_path,
+                    bytes,
+                    size,
+                    sync_fault,
+                    ..
+                })) => {
+                    if let Some(g) = &gate {
+                        g.abort();
+                    }
+                    inline.push((index, temp_path, bytes, size, sync_fault));
+                }
+                Err(_) => unreachable!(),
+            }
+        }
+        drop(done_tx);
+
+        let mut results = Vec::with_capacity(total);
+        if let Some((index, temp_path, bytes, size, sync_fault)) = first {
+            let g = if inline.is_empty() { gate } else { None };
+            results.push((
+                index,
+                create_write_and_sync_temp(temp_path, bytes, size, g, sync_fault),
+            ));
+        }
+        for (index, temp_path, bytes, size, sync_fault) in inline {
+            results.push((
+                index,
+                create_write_and_sync_temp(temp_path, bytes, size, None, sync_fault),
+            ));
+        }
+        for _ in 0..dispatched {
+            if let Ok(item) = done_rx.recv() {
+                results.push(item);
+            }
+        }
+        results
+    }
+
+    #[cfg(not(test))]
+    fn write_and_sync_all(
+        &self,
+        items: Vec<(usize, PathBuf, Vec<u8>, u64)>,
+    ) -> Vec<(usize, Result<(), PersistError>)> {
+        let total = items.len();
+        if total == 0 {
+            return Vec::new();
+        }
+        if total == 1 || self.workers.is_empty() {
+            return items
+                .into_iter()
+                .map(|(index, temp_path, bytes, size)| {
+                    (
+                        index,
+                        create_write_and_sync_temp(temp_path, bytes, size, None),
+                    )
+                })
+                .collect();
+        }
+        let gate = (total <= self.workers.len() + 1).then(|| Arc::new(SyncGroupGate::new(total)));
+        let (done_tx, done_rx) = mpsc::sync_channel::<(usize, Result<(), PersistError>)>(total);
+        let mut iter = items.into_iter();
+        let first = iter.next();
+        let mut dispatched = 0usize;
+        let mut inline = Vec::new();
+        for (slot, (index, temp_path, bytes, size)) in iter.enumerate() {
+            let worker = &self.workers[slot % self.workers.len()];
+            let task = WindowsPoolTask::WriteAndSync {
+                index,
+                temp_path,
+                bytes,
+                size,
+                sync_gate: gate.clone(),
+                done: done_tx.clone(),
+            };
+            match worker.send(task) {
+                Ok(()) => dispatched += 1,
+                Err(mpsc::SendError(WindowsPoolTask::WriteAndSync {
+                    index,
+                    temp_path,
+                    bytes,
+                    size,
+                    ..
+                })) => {
+                    if let Some(g) = &gate {
+                        g.abort();
+                    }
+                    inline.push((index, temp_path, bytes, size));
+                }
+                Err(_) => unreachable!(),
+            }
+        }
+        drop(done_tx);
+
+        let mut results = Vec::with_capacity(total);
+        if let Some((index, temp_path, bytes, size)) = first {
+            let g = if inline.is_empty() { gate } else { None };
+            results.push((index, create_write_and_sync_temp(temp_path, bytes, size, g)));
+        }
+        for (index, temp_path, bytes, size) in inline {
+            results.push((
+                index,
+                create_write_and_sync_temp(temp_path, bytes, size, None),
+            ));
+        }
+        for _ in 0..dispatched {
+            if let Ok(item) = done_rx.recv() {
+                results.push(item);
+            }
+        }
+        results
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WindowsFlushPool {
+    fn drop(&mut self) {
+        self.workers.clear();
+        for handle in self.handles.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[cfg(windows)]
+struct BatchJobMeta {
+    key: ColdCacheKey,
+    room: MakeRoom,
+    tracked_done: Option<Sender<Landed>>,
+    slot: Option<QueuedSlotGuard>,
+}
+
+#[cfg(windows)]
+impl BatchJobMeta {
+    fn key(&self) -> ColdCacheKey {
+        self.key
+    }
+
+    fn room(&self) -> MakeRoom {
+        self.room
+    }
+
+    fn is_tracked(&self) -> bool {
+        self.tracked_done.is_some()
+    }
+
+    fn release_slot(&mut self) {
+        self.slot.take();
+    }
+
+    fn finish_tracked(mut self, ok: bool) -> bool {
+        self.release_slot();
+        match self.tracked_done.take() {
+            None => false,
+            Some(done) => {
+                let _ = done.send(Landed::Block { key: self.key, ok });
+                true
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+enum BatchBlockJob {
+    Untracked {
+        block: ColdCacheBlock,
+        slot: QueuedSlotGuard,
+    },
+    Tracked {
+        job: Box<TrackedBlock>,
+        slot: QueuedSlotGuard,
+    },
+}
+
+#[cfg(windows)]
+impl BatchBlockJob {
+    fn key(&self) -> ColdCacheKey {
+        match self {
+            Self::Untracked { block, .. } => block.key,
+            Self::Tracked { job, .. } => job.block.key,
+        }
+    }
+
+    fn is_tracked(&self) -> bool {
+        matches!(self, Self::Tracked { .. })
+    }
+
+    fn into_parts(self) -> (BatchJobMeta, ColdCacheBlock) {
+        match self {
+            Self::Untracked { block, slot } => (
+                BatchJobMeta {
+                    key: block.key,
+                    room: MakeRoom::Evict,
+                    tracked_done: None,
+                    slot: Some(slot),
+                },
+                block,
+            ),
+            Self::Tracked { job, slot } => {
+                let TrackedBlock { block, room, done } = *job;
+                (
+                    BatchJobMeta {
+                        key: block.key,
+                        room,
+                        tracked_done: Some(done),
+                        slot: Some(slot),
+                    },
+                    block,
+                )
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn commit_synced_temp(
+    shared: &Shared,
+    key: ColdCacheKey,
+    group: ColdGroup,
+    temp: &str,
+    destination: &str,
+    size: u64,
+) -> Result<(), PersistError> {
+    let mut index = shared
+        .index
+        .lock()
+        .map_err(|_| "cold-cache index mutex poisoned".to_string())?;
+    {
+        #[cfg(test)]
+        let injected = shared.maybe_fail_persist(PersistFaultStage::Rename);
+        #[cfg(not(test))]
+        let injected: std::io::Result<()> = Ok(());
+        injected
+            .and_then(|()| {
+                rename_replace_windows_inner(
+                    &shared.root.path.join(temp),
+                    &shared.root.path.join(destination),
+                    true,
+                )
+            })
+            .map_err(|e| PersistError::io("commit cold-cache file", e))?;
+    }
+    #[cfg(test)]
+    if let Ok(mut log) = shared.commit_log.lock() {
+        log.push(key);
+    }
+    if let Some(old) = index.entries.insert(
+        key,
+        IndexEntry {
+            group,
+            file_name: destination.to_string(),
+            size,
+            last_access: now_tick(),
+        },
+    ) {
+        index.total_bytes = index.total_bytes.saturating_sub(old.size);
+    }
+    index.total_bytes = index.total_bytes.saturating_add(size);
+    drop(index);
+    {
+        #[cfg(test)]
+        let injected = shared.maybe_fail_persist(PersistFaultStage::SyncDir);
+        #[cfg(not(test))]
+        let injected: std::io::Result<()> = Ok(());
+        injected
+            .and_then(|()| shared.sync())
+            .map_err(|e| PersistError::io("sync cold-cache directory", e))?;
+    }
+    shared
+        .stats
+        .bytes_written
+        .fetch_add(size, Ordering::Relaxed);
+    Ok(())
+}
+
+/// On Windows, greedily batch contiguous distinct-key `Block`/`Tracked` jobs
+/// already sitting in `blocks` (up to [`WINDOWS_FLUSH_BATCH`]), encode and
+/// immediately drop raw `ColdCacheBlock`s in Phase 0, reserve room/temps in
+/// Phase 1, run `CreateFileW` + `WriteFile` + `FlushFileBuffers` (`sync_payload`)
+/// in parallel across [`WindowsFlushPool`] in Phase 2 (closing every handle
+/// before returning), and commit (rename + index publish + ack) in exact FIFO
+/// order in Phase 3. Every batched job keeps its `queued_blocks` slot charged
+/// via [`QueuedSlotGuard`] until its staging buffer is released, bounding live
+/// host staging memory to `queue_depth` blocks. Single-item batches run the
+/// existing single-job path directly.
+#[cfg(windows)]
+fn persist_block_or_batch_windows(
+    shared: &Arc<Shared>,
+    blocks: &Receiver<WriteJob>,
+    states: &Receiver<StateJob>,
+    pending: &mut PendingJobs,
+    flush_pool: &mut Option<WindowsFlushPool>,
+    first: BatchBlockJob,
+    failed: &mut bool,
+) {
+    use std::collections::VecDeque;
+
+    debug_assert!(pending.state.is_none() && pending.lane.is_none());
+
+    let mut seen_keys = HashSet::with_capacity(WINDOWS_FLUSH_BATCH);
+    seen_keys.insert(first.key());
+    let mut jobs = VecDeque::with_capacity(WINDOWS_FLUSH_BATCH);
+    jobs.push_back(first);
+
+    while jobs.len() < WINDOWS_FLUSH_BATCH {
+        if shared.stopped.load(Ordering::Acquire) {
+            break;
+        }
+        if let Ok(state_job) = states.try_recv() {
+            pending.state = Some(state_job);
+            break;
+        }
+        let Some((next, slot)) = recv_block_lane_guarded(shared, blocks) else {
+            break;
+        };
+        match next {
+            WriteJob::Block(block) if seen_keys.insert(block.key) => {
+                jobs.push_back(BatchBlockJob::Untracked { block, slot });
+            }
+            WriteJob::Tracked(job) if seen_keys.insert(job.block.key) => {
+                jobs.push_back(BatchBlockJob::Tracked { job, slot });
+            }
+            other => {
+                pending.lane = Some((other, slot));
+                break;
+            }
+        }
+    }
+
+    if jobs.len() == 1 {
+        let Some(job) = jobs.pop_front() else {
+            return;
+        };
+        match job {
+            BatchBlockJob::Untracked { block, slot } => {
+                // Single-job path matches Unix/macOS dequeue semantics before
+                // persisting the one block.
+                drop(slot);
+                if persist_block(shared, &block).is_err() {
+                    shared.stats.write_errors.fetch_add(1, Ordering::Relaxed);
+                    *failed = true;
+                }
+            }
+            BatchBlockJob::Tracked { job, slot } => {
+                drop(slot);
+                let ok = persist_tracked(shared, || persist_block_in(shared, &job.block, job.room));
+                if !ok {
+                    shared.stats.write_errors.fetch_add(1, Ordering::Relaxed);
+                    *failed = true;
+                }
+                let _ = job.done.send(Landed::Block {
+                    key: job.block.key,
+                    ok,
+                });
+                wake_after_landing(shared);
+            }
+        }
+        return;
+    }
+
+    struct EncodedBatchJob {
+        meta: BatchJobMeta,
+        encoded: Option<Result<Vec<u8>, String>>,
+    }
+
+    // Phase 0 (parallel CPU validate + safetensors/SHA-256 encode on the
+    // worker pool): pure host computation with zero disk or index access.
+    // Raw `ColdCacheBlock` payloads are dropped immediately after encoding so
+    // raw and encoded buffers are never retained together.
+    let initial_tracked_failed = shared.tracked_failed.load(Ordering::Acquire);
+    let total_jobs = jobs.len();
+    let mut encoded_slots: Vec<Option<EncodedBatchJob>> = (0..total_jobs).map(|_| None).collect();
+    let mut to_encode: Vec<(usize, BatchJobMeta, ColdCacheBlock)> = Vec::with_capacity(total_jobs);
+    for (idx, job) in jobs.into_iter().enumerate() {
+        let is_tracked = job.is_tracked();
+        let (mut meta, block) = job.into_parts();
+        if is_tracked && initial_tracked_failed {
+            drop(block);
+            meta.release_slot();
+            encoded_slots[idx] = Some(EncodedBatchJob {
+                meta,
+                encoded: None,
+            });
+        } else {
+            to_encode.push((idx, meta, block));
+        }
+    }
+    let pool_workers = shared
+        .queue_depth
+        .min(WINDOWS_FLUSH_BATCH)
+        .saturating_sub(1);
+    if !to_encode.is_empty() {
+        let pool = flush_pool.get_or_insert_with(|| WindowsFlushPool::new(pool_workers));
+        for (idx, meta, res) in pool.encode_all(to_encode) {
+            encoded_slots[idx] = Some(EncodedBatchJob {
+                meta,
+                encoded: Some(res),
+            });
+        }
+    }
+    let mut encoded_jobs: VecDeque<EncodedBatchJob> = encoded_slots.into_iter().flatten().collect();
+
+    enum Phase1Item {
+        Prepared {
+            meta: BatchJobMeta,
+            temp: String,
+            destination: String,
+            size: u64,
+            payload: Option<(PathBuf, Vec<u8>)>,
+            sync_result: Result<(), PersistError>,
+        },
+        Failed {
+            meta: BatchJobMeta,
+            poison_tracked: bool,
+        },
+    }
+
+    while !encoded_jobs.is_empty() {
+        // Phase 1 (sequential, writer thread): check room/evict across
+        // uncommitted temps and reserve temp filenames in exact FIFO order.
+        // Track `batch_tracked_failed` locally so a Phase-1 failure on a LATER
+        // tracked job never poisons an EARLIER tracked job in the same
+        // sub-batch before Phase 3 commits FIFO.
+        let mut sub_batch: Vec<Phase1Item> = Vec::with_capacity(encoded_jobs.len());
+        let mut batch_reserved: Vec<(ColdCacheKey, u64)> = Vec::with_capacity(encoded_jobs.len());
+        let mut batch_tracked_failed = shared.tracked_failed.load(Ordering::Acquire);
+
+        while let Some(EncodedBatchJob {
+            mut meta,
+            encoded: pre_encoded,
+        }) = encoded_jobs.pop_front()
+        {
+            if meta.is_tracked() && batch_tracked_failed {
+                drop(pre_encoded);
+                meta.release_slot();
+                sub_batch.push(Phase1Item::Failed {
+                    meta,
+                    poison_tracked: false,
+                });
+                continue;
+            }
+            let encoded = pre_encoded
+                .unwrap_or_else(|| Err("skipped tracked block after earlier failure".to_string()));
+            let bytes = match encoded {
+                Ok(bytes) => bytes,
+                Err(_) => {
+                    let poison = meta.is_tracked();
+                    if poison {
+                        batch_tracked_failed = true;
+                    }
+                    meta.release_slot();
+                    sub_batch.push(Phase1Item::Failed {
+                        meta,
+                        poison_tracked: poison,
+                    });
+                    continue;
+                }
+            };
+            let key = meta.key();
+            let size = bytes.len() as u64;
+            let mut ran_eviction = false;
+            let room_res = match meta.room() {
+                MakeRoom::Evict => {
+                    // Only batch writes that already fit without eviction. If
+                    // this write needs eviction:
+                    //  - When earlier uncommitted items are already in
+                    //    `sub_batch`, defer this write so the preceding batch
+                    //    settles (syncs, commits, and updates
+                    //    `shared.tracked_failed`) before any eviction runs.
+                    //  - Otherwise (`batch_reserved.is_empty()`), run eviction
+                    //    and execute this write solo so a failed tracked write
+                    //    never causes evictions for later discarded writes.
+                    if refuse_unless_room_with_reserved(shared, Some(key), size, &batch_reserved)
+                        .is_ok()
+                    {
+                        Ok(())
+                    } else if !batch_reserved.is_empty() {
+                        encoded_jobs.push_front(EncodedBatchJob {
+                            meta,
+                            encoded: Some(Ok(bytes)),
+                        });
+                        break;
+                    } else {
+                        ran_eviction = true;
+                        evict_for_write_for(shared, Some(key), size).map_err(PersistError::space)
+                    }
+                }
+                MakeRoom::Refuse => {
+                    refuse_unless_room_with_reserved(shared, Some(key), size, &batch_reserved)
+                        .map_err(PersistError::space)
+                }
+            };
+            if room_res.is_err() {
+                if !batch_reserved.is_empty() {
+                    // Uncommitted earlier items in this sub-batch consumed
+                    // quota/reserve headroom; flush & commit them first, then
+                    // retry this job with zero batch overhead (reusing its
+                    // encoded buffer).
+                    encoded_jobs.push_front(EncodedBatchJob {
+                        meta,
+                        encoded: Some(Ok(bytes)),
+                    });
+                    break;
+                }
+                // Genuine space/quota refusal on the first item (`space == true`,
+                // so never poisons `tracked_failed`).
+                drop(bytes);
+                meta.release_slot();
+                sub_batch.push(Phase1Item::Failed {
+                    meta,
+                    poison_tracked: false,
+                });
+                continue;
+            }
+
+            let destination = object_file_name(&key, ColdGroup::Kv);
+            let temp = format!(
+                ".{}.{}.{}.tmp",
+                key.to_hex(),
+                std::process::id(),
+                now_tick()
+            );
+            #[cfg(test)]
+            if let Err(err) = shared.maybe_fail_persist(PersistFaultStage::CreateTemp) {
+                let error = PersistError::io("create cold-cache temp file", err);
+                let poison = meta.is_tracked() && !error.space;
+                if poison {
+                    batch_tracked_failed = true;
+                }
+                drop(bytes);
+                meta.release_slot();
+                sub_batch.push(Phase1Item::Failed {
+                    meta,
+                    poison_tracked: poison,
+                });
+                continue;
+            }
+
+            let temp_path = shared.root.path.join(&temp);
+            batch_reserved.push((key, size));
+            sub_batch.push(Phase1Item::Prepared {
+                meta,
+                temp,
+                destination,
+                size,
+                payload: Some((temp_path, bytes)),
+                sync_result: Err(PersistError::from(
+                    "flush worker exited before completing sync".to_string(),
+                )),
+            });
+            if ran_eviction {
+                // Execute an evicting write solo through Phase 2 & Phase 3 so
+                // `shared.tracked_failed` is settled before any subsequent
+                // write is checked or allowed to evict.
+                break;
+            }
+        }
+
+        // Phase 2 (parallel `create_exclusive` + `write_all` + `stat` +
+        // `FlushFileBuffers` across `WindowsFlushPool`): evaluate test
+        // `SyncPayload` fault hooks in deterministic FIFO order up front, then
+        // create, write, sync, and close every Win32 file handle concurrently
+        // before entering Phase 3.
+        #[cfg(test)]
+        let flush_results = {
+            let mut to_write = Vec::with_capacity(sub_batch.len());
+            for (idx, item) in sub_batch.iter_mut().enumerate() {
+                if let Phase1Item::Prepared { payload, size, .. } = item {
+                    let sync_fault = shared.maybe_fail_persist(PersistFaultStage::SyncPayload);
+                    if let Some((temp_path, bytes)) = payload.take() {
+                        to_write.push((idx, temp_path, bytes, *size, sync_fault));
+                    }
+                }
+            }
+            if to_write.len() >= 2 {
+                let pool = flush_pool.get_or_insert_with(|| WindowsFlushPool::new(pool_workers));
+                pool.write_and_sync_all(to_write)
+            } else {
+                to_write
+                    .into_iter()
+                    .map(|(idx, temp_path, bytes, size, sync_fault)| {
+                        (
+                            idx,
+                            create_write_and_sync_temp(temp_path, bytes, size, None, sync_fault),
+                        )
+                    })
+                    .collect()
+            }
+        };
+        #[cfg(not(test))]
+        let flush_results = {
+            let mut to_write = Vec::with_capacity(sub_batch.len());
+            for (idx, item) in sub_batch.iter_mut().enumerate() {
+                if let Phase1Item::Prepared { payload, size, .. } = item
+                    && let Some((temp_path, bytes)) = payload.take()
+                {
+                    to_write.push((idx, temp_path, bytes, *size));
+                }
+            }
+            if to_write.len() >= 2 {
+                let pool = flush_pool.get_or_insert_with(|| WindowsFlushPool::new(pool_workers));
+                pool.write_and_sync_all(to_write)
+            } else {
+                to_write
+                    .into_iter()
+                    .map(|(idx, temp_path, bytes, size)| {
+                        (
+                            idx,
+                            create_write_and_sync_temp(temp_path, bytes, size, None),
+                        )
+                    })
+                    .collect()
+            }
+        };
+        for (idx, res) in flush_results {
+            if let Some(Phase1Item::Prepared { sync_result, .. }) = sub_batch.get_mut(idx) {
+                *sync_result = res;
+            }
+        }
+
+        // Phase 3 (sequential, writer thread, exact FIFO order):
+        // Rename + publish synced temps, unlink failed/poisoned temps, update
+        // `write_errors` / `failed` / `tracked_failed`, release each item's
+        // staging slot guard, and send `Landed` acks.
+        let mut any_tracked = false;
+        for item in sub_batch {
+            match item {
+                Phase1Item::Failed {
+                    meta,
+                    poison_tracked,
+                } => {
+                    if poison_tracked {
+                        shared.tracked_failed.store(true, Ordering::Release);
+                    }
+                    shared.stats.write_errors.fetch_add(1, Ordering::Relaxed);
+                    *failed = true;
+                    any_tracked |= meta.finish_tracked(false);
+                }
+                Phase1Item::Prepared {
+                    meta,
+                    temp,
+                    destination,
+                    size,
+                    sync_result,
+                    ..
+                } => match sync_result {
+                    Err(error) => {
+                        let _ = shared.root.unlink(&temp);
+                        if meta.is_tracked() && !error.space {
+                            shared.tracked_failed.store(true, Ordering::Release);
+                        }
+                        shared.stats.write_errors.fetch_add(1, Ordering::Relaxed);
+                        *failed = true;
+                        any_tracked |= meta.finish_tracked(false);
+                    }
+                    Ok(())
+                        if meta.is_tracked() && shared.tracked_failed.load(Ordering::Acquire) =>
+                    {
+                        let _ = shared.root.unlink(&temp);
+                        shared.stats.write_errors.fetch_add(1, Ordering::Relaxed);
+                        *failed = true;
+                        any_tracked |= meta.finish_tracked(false);
+                    }
+                    Ok(()) => {
+                        let key = meta.key();
+                        match commit_synced_temp(
+                            shared,
+                            key,
+                            ColdGroup::Kv,
+                            &temp,
+                            &destination,
+                            size,
+                        ) {
+                            Ok(()) => {
+                                any_tracked |= meta.finish_tracked(true);
+                            }
+                            Err(error) => {
+                                let _ = shared.root.unlink(&temp);
+                                if meta.is_tracked() && !error.space {
+                                    shared.tracked_failed.store(true, Ordering::Release);
+                                }
+                                shared.stats.write_errors.fetch_add(1, Ordering::Relaxed);
+                                *failed = true;
+                                any_tracked |= meta.finish_tracked(false);
+                            }
+                        }
+                    }
+                },
+            }
+        }
+        if any_tracked {
+            wake_after_landing(shared);
+        }
+
+        if !encoded_jobs.is_empty() && shared.stopped.load(Ordering::Acquire) {
+            let mut refused_tracked = false;
+            while let Some(EncodedBatchJob { meta, encoded }) = encoded_jobs.pop_front() {
+                drop(encoded);
+                refused_tracked |= meta.finish_tracked(false);
+            }
+            if refused_tracked {
+                wake_after_landing(shared);
+            }
+            return;
+        }
+    }
 }
 
 fn wake_after_landing(shared: &Shared) {
@@ -4945,7 +6132,7 @@ fn wake_after_landing(shared: &Shared) {
 /// fail-silent one), fails a covering drain barrier, and reaches a tracked
 /// job's caller as `ok: false`.
 fn writer_loop(
-    shared: &Shared,
+    shared: &Arc<Shared>,
     blocks: &Receiver<WriteJob>,
     states: &Receiver<StateJob>,
     wake: &Receiver<()>,
@@ -4955,9 +6142,19 @@ fn writer_loop(
         fn drop(&mut self) {
             let kept = self.0.keep.lock().ok().and_then(|mut slot| slot.take());
             drop(kept);
+            let (lock, cvar) = &self.0.writer_exited;
+            let mut exited = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *exited = true;
+            cvar.notify_all();
         }
     }
     let _release = ReleaseOnExit(shared);
+    // Declared AFTER `_release` so on writer exit `flush_pool` is dropped
+    // (stopping and joining all flush workers) strictly BEFORE `ReleaseOnExit`
+    // drops `shared.keep`.
+    #[cfg(windows)]
+    let mut flush_pool: Option<WindowsFlushPool> = None;
+    let mut pending = PendingJobs::default();
     // Whether any write since the last barrier failed to persist; reset after
     // each barrier so every drain reports only on its own window.
     let mut failed = false;
@@ -4970,10 +6167,10 @@ fn writer_loop(
     };
     loop {
         if shared.stopped.load(Ordering::Acquire) {
-            refuse_queued(shared, blocks, states);
+            refuse_queued(shared, blocks, states, &mut pending);
             return;
         }
-        match next_job(shared, blocks, states) {
+        match next_job(shared, blocks, states, &mut pending) {
             Some(NextJob::State(StateJob::Write { object, room, done })) => {
                 let object = *object;
                 let ok = persist_tracked(shared, || persist_state(shared, &object, room));
@@ -5026,33 +6223,81 @@ fn writer_loop(
                 });
                 wake_after_landing(shared);
             }
-            Some(NextJob::Lane(WriteJob::Block(block))) => {
-                record(persist_block(shared, &block).is_ok(), &mut failed);
-            }
-            Some(NextJob::Lane(WriteJob::Tracked(job))) => {
-                let ok = persist_tracked(shared, || persist_block_in(shared, &job.block, job.room));
-                record(ok, &mut failed);
-                let _ = job.done.send(Landed::Block {
-                    key: job.block.key,
-                    ok,
-                });
-                wake_after_landing(shared);
-            }
-            Some(NextJob::Lane(WriteJob::Sidecar(sidecar))) => {
-                record(persist_sidecar(shared, &sidecar).is_ok(), &mut failed);
-            }
-            // Every earlier job has already been persisted (FIFO lane, state
-            // lane first, single consumer), so the ack reports whether all of
-            // them succeeded. A gone receiver (drain timed out) is fine.
-            Some(NextJob::Lane(WriteJob::Barrier(ack))) => {
-                let _ = ack.send(!failed);
-                failed = false;
-            }
-            #[cfg(any(test, feature = "test-hooks"))]
-            Some(NextJob::Lane(WriteJob::PauseForTest { entered, release })) => {
-                let _ = entered.send(());
-                let _ = release.recv();
-            }
+            #[cfg(windows)]
+            Some(NextJob::Lane(lane_job, slot)) => match lane_job {
+                WriteJob::Block(block) => {
+                    persist_block_or_batch_windows(
+                        shared,
+                        blocks,
+                        states,
+                        &mut pending,
+                        &mut flush_pool,
+                        BatchBlockJob::Untracked { block, slot },
+                        &mut failed,
+                    );
+                }
+                WriteJob::Tracked(job) => {
+                    persist_block_or_batch_windows(
+                        shared,
+                        blocks,
+                        states,
+                        &mut pending,
+                        &mut flush_pool,
+                        BatchBlockJob::Tracked { job, slot },
+                        &mut failed,
+                    );
+                }
+                WriteJob::Sidecar(sidecar) => {
+                    record(persist_sidecar(shared, &sidecar).is_ok(), &mut failed);
+                    drop(slot);
+                }
+                // Every earlier job has already been persisted (FIFO lane, state
+                // lane first, single consumer), so the ack reports whether all of
+                // them succeeded. Drop the slot guard BEFORE acking so `drain()`
+                // observers immediately see `queued_blocks == 0`.
+                WriteJob::Barrier(ack) => {
+                    drop(slot);
+                    let _ = ack.send(!failed);
+                    failed = false;
+                }
+                #[cfg(any(test, feature = "test-hooks"))]
+                WriteJob::PauseForTest { entered, release } => {
+                    drop(slot);
+                    let _ = entered.send(());
+                    let _ = release.recv();
+                }
+            },
+            #[cfg(not(windows))]
+            Some(NextJob::Lane(lane_job)) => match lane_job {
+                WriteJob::Block(block) => {
+                    record(persist_block(shared, &block).is_ok(), &mut failed);
+                }
+                WriteJob::Tracked(job) => {
+                    let ok =
+                        persist_tracked(shared, || persist_block_in(shared, &job.block, job.room));
+                    record(ok, &mut failed);
+                    let _ = job.done.send(Landed::Block {
+                        key: job.block.key,
+                        ok,
+                    });
+                    wake_after_landing(shared);
+                }
+                WriteJob::Sidecar(sidecar) => {
+                    record(persist_sidecar(shared, &sidecar).is_ok(), &mut failed);
+                }
+                // Every earlier job has already been persisted (FIFO lane, state
+                // lane first, single consumer), so the ack reports whether all of
+                // them succeeded. A gone receiver (drain timed out) is fine.
+                WriteJob::Barrier(ack) => {
+                    let _ = ack.send(!failed);
+                    failed = false;
+                }
+                #[cfg(any(test, feature = "test-hooks"))]
+                WriteJob::PauseForTest { entered, release } => {
+                    let _ = entered.send(());
+                    let _ = release.recv();
+                }
+            },
             None if disconnected => return,
             None => disconnected = wake.recv().is_err(),
         }
@@ -5079,9 +6324,14 @@ fn persist_tracked(shared: &Shared, persist: impl FnOnce() -> Result<(), Persist
 
 /// A stopped writer lands every queued tracked job as failed (a state hands
 /// its payload back) and fails every queued barrier.
-fn refuse_queued(shared: &Shared, blocks: &Receiver<WriteJob>, states: &Receiver<StateJob>) {
+fn refuse_queued(
+    shared: &Arc<Shared>,
+    blocks: &Receiver<WriteJob>,
+    states: &Receiver<StateJob>,
+    pending: &mut PendingJobs,
+) {
     let mut landed = false;
-    while let Some(job) = next_job(shared, blocks, states) {
+    while let Some(job) = next_job(shared, blocks, states, pending) {
         match job {
             NextJob::State(StateJob::Write { object, done, .. }) => {
                 let _ = done.send(Landed::State {
@@ -5102,19 +6352,41 @@ fn refuse_queued(shared: &Shared, blocks: &Receiver<WriteJob>, states: &Receiver
                 });
                 landed = true;
             }
-            NextJob::Lane(WriteJob::Tracked(job)) => {
-                let _ = job.done.send(Landed::Block {
-                    key: job.block.key,
-                    ok: false,
-                });
-                landed = true;
+            #[cfg(windows)]
+            NextJob::Lane(lane_job, slot) => {
+                drop(slot);
+                match lane_job {
+                    WriteJob::Tracked(job) => {
+                        let _ = job.done.send(Landed::Block {
+                            key: job.block.key,
+                            ok: false,
+                        });
+                        landed = true;
+                    }
+                    WriteJob::Barrier(ack) => {
+                        let _ = ack.send(false);
+                    }
+                    WriteJob::Block(_) | WriteJob::Sidecar(_) => {}
+                    #[cfg(any(test, feature = "test-hooks"))]
+                    WriteJob::PauseForTest { .. } => {}
+                }
             }
-            NextJob::Lane(WriteJob::Barrier(ack)) => {
-                let _ = ack.send(false);
-            }
-            NextJob::Lane(WriteJob::Block(_) | WriteJob::Sidecar(_)) => {}
-            #[cfg(any(test, feature = "test-hooks"))]
-            NextJob::Lane(WriteJob::PauseForTest { .. }) => {}
+            #[cfg(not(windows))]
+            NextJob::Lane(lane_job) => match lane_job {
+                WriteJob::Tracked(job) => {
+                    let _ = job.done.send(Landed::Block {
+                        key: job.block.key,
+                        ok: false,
+                    });
+                    landed = true;
+                }
+                WriteJob::Barrier(ack) => {
+                    let _ = ack.send(false);
+                }
+                WriteJob::Block(_) | WriteJob::Sidecar(_) => {}
+                #[cfg(any(test, feature = "test-hooks"))]
+                WriteJob::PauseForTest { .. } => {}
+            },
         }
     }
     if landed {
@@ -5891,10 +7163,19 @@ fn sync_payload(file: &File) -> std::io::Result<()> {
     rustix::fs::fsync(file).map_err(std::io::Error::from)
 }
 
-/// Non-unix keeps `sync_all`. The measurement above is a macOS/APFS result,
-/// and this platform's [`RootDir::sync`] is already a no-op, so it is not the
-/// platform this trade-off was made for.
-#[cfg(not(unix))]
+/// On Windows, [`File::sync_all`] issues Win32 `FlushFileBuffers` so committed
+/// payloads leave the OS file cache before rename, preserving `drain()`'s
+/// durability guarantee and surfacing flush errors. Sequential per-file flushes
+/// cap throughput around ~205-257 blks/s on NVMe, so [`writer_loop`] batches
+/// queued KV blocks on Windows and runs `sync_payload` concurrently across a
+/// small persistent worker pool before FIFO atomic rename and index publish.
+#[cfg(windows)]
+fn sync_payload(file: &File) -> std::io::Result<()> {
+    file.sync_all()
+}
+
+/// Other non-unix platforms keep `sync_all`.
+#[cfg(not(any(unix, windows)))]
 fn sync_payload(file: &File) -> std::io::Result<()> {
     file.sync_all()
 }
@@ -6917,7 +8198,7 @@ mod write_decomposition_bench {
     const WARMUP_ROUNDS: usize = 8;
 
     /// [`DEFAULT_QUEUE_DEPTH`].
-    const QUEUE_DEPTH: f64 = 8.0;
+    const QUEUE_DEPTH: f64 = DEFAULT_QUEUE_DEPTH as f64;
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum SyncMode {
@@ -15544,6 +16825,758 @@ mod tests {
         assert!(!path2.exists());
         assert!(!manager.contains_in(&key2, ColdGroup::DFlash2State));
         assert_eq!(manager.total_bytes(), 0);
+
+        drop(manager);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn batched_blocks_commit_in_fifo_order_and_drain_after_flush() {
+        let root = temp_root("batched-fifo-drain");
+        let manager = ColdCacheManager::open_at(root.clone(), GIB, 0, 32).unwrap();
+
+        let pause = manager.pause_writer_for_test().unwrap();
+        let mut expected_keys = Vec::new();
+        for i in 0..12u32 {
+            let toks = vec![i, i + 1000, i + 2000, i + 3000];
+            let key = ColdCacheKey::chain(ColdGroup::Kv, fingerprint(), None, &toks, &[], 0, 0);
+            let mut candidate = block(key);
+            candidate.tokens = toks;
+            assert!(manager.enqueue(candidate).unwrap());
+            expected_keys.push(key);
+        }
+        drop(pause);
+
+        assert!(
+            manager.drain(Duration::from_secs(10)),
+            "drain must return true only after all batched blocks are flushed and committed"
+        );
+        let log = manager.shared.commit_log.lock().unwrap().clone();
+        assert_eq!(
+            log, expected_keys,
+            "batched blocks must commit in exact FIFO order"
+        );
+        for key in &expected_keys {
+            assert!(manager.contains(key));
+            let loaded = manager
+                .load(*key, fingerprint())
+                .expect("load committed block");
+            assert_eq!(loaded.key, *key);
+        }
+        let stats = manager.stats();
+        assert_eq!(stats.write_errors, 0);
+        assert!(stats.bytes_written > 0);
+        assert_eq!(manager.shared.queued_blocks.load(Ordering::Acquire), 0);
+
+        drop(manager);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn batched_sync_payload_fault_fails_block_and_aborts_subsequent_tracked_writes() {
+        let root = temp_root("batched-sync-fault");
+        let manager = ColdCacheManager::open_at(root.clone(), GIB, 0, 32).unwrap();
+
+        let assert_no_tmp_files = |label: &str| {
+            let leftovers: Vec<String> = fs::read_dir(&root)
+                .unwrap()
+                .flatten()
+                .filter_map(|e| e.file_name().into_string().ok())
+                .filter(|name| is_cold_cache_temp_file(name))
+                .collect();
+            assert!(
+                leftovers.is_empty(),
+                "{label}: failed batched sync must unlink all temp files, found {leftovers:?}"
+            );
+        };
+
+        // 1. Untracked multi-block batch: inject SyncPayload failure on the 2nd block (idx 1).
+        //    Block 0 and blocks 2..4 commit; block 1 fails, bumps write_errors, fails drain(),
+        //    and leaves no temp file or published entry for block 1.
+        let mut sync_calls = 0usize;
+        *manager.shared.persist_fault_hook.lock().unwrap() = Some(Box::new(move |stage| {
+            if stage == PersistFaultStage::SyncPayload {
+                sync_calls += 1;
+                if sync_calls == 2 {
+                    return Err(std::io::Error::other("injected batched sync_payload EIO"));
+                }
+            }
+            Ok(())
+        }));
+
+        let pause = manager.pause_writer_for_test().unwrap();
+        let mut untracked_keys = Vec::new();
+        for i in 0..4u32 {
+            let toks = vec![i + 10, i + 110, i + 210, i + 310];
+            let key = ColdCacheKey::chain(ColdGroup::Kv, fingerprint(), None, &toks, &[], 0, 0);
+            let mut candidate = block(key);
+            candidate.tokens = toks;
+            assert!(manager.enqueue(candidate).unwrap());
+            untracked_keys.push(key);
+        }
+        drop(pause);
+
+        assert!(
+            !manager.drain(Duration::from_secs(10)),
+            "drain must return false when a block in the batch fails sync_payload"
+        );
+        *manager.shared.persist_fault_hook.lock().unwrap() = None;
+
+        assert_eq!(manager.stats().write_errors, 1);
+        assert!(manager.contains(&untracked_keys[0]));
+        assert!(
+            !manager.contains(&untracked_keys[1]),
+            "block whose sync_payload failed must not be published"
+        );
+        assert!(manager.contains(&untracked_keys[2]));
+        assert!(manager.contains(&untracked_keys[3]));
+        assert_no_tmp_files("untracked batch sync fault");
+
+        // 2. Tracked multi-block batch: inject non-space SyncPayload failure on the 2nd tracked
+        //    block (idx 1). Block 0 must commit (`ok == true`), block 1 must fail (`ok == false`)
+        //    and poison `tracked_failed`, and blocks 2 & 3 in the SAME batch must fail (`ok == false`)
+        //    WITHOUT publishing or leaving temp files!
+        let mut tracked_sync_calls = 0usize;
+        *manager.shared.persist_fault_hook.lock().unwrap() = Some(Box::new(move |stage| {
+            if stage == PersistFaultStage::SyncPayload {
+                tracked_sync_calls += 1;
+                if tracked_sync_calls == 2 {
+                    return Err(std::io::Error::other(
+                        "injected tracked batched sync_payload EIO",
+                    ));
+                }
+            }
+            Ok(())
+        }));
+
+        let (tx, rx) = mpsc::channel();
+        let pause = manager.pause_writer_for_test().unwrap();
+        let mut tracked_keys = Vec::new();
+        for i in 0..4u32 {
+            let toks = vec![i + 50, i + 150, i + 250, i + 350];
+            let key = ColdCacheKey::chain(ColdGroup::Kv, fingerprint(), None, &toks, &[], 0, 0);
+            let mut candidate = block(key);
+            candidate.tokens = toks;
+            assert!(
+                manager
+                    .send_before(
+                        WriteJob::Tracked(Box::new(TrackedBlock {
+                            block: candidate,
+                            room: MakeRoom::Evict,
+                            done: tx.clone(),
+                        })),
+                        Instant::now() + Duration::from_secs(5),
+                    )
+                    .unwrap()
+            );
+            tracked_keys.push(key);
+        }
+        drop(pause);
+
+        let mut landings = Vec::new();
+        for _ in 0..4 {
+            match landed(&rx) {
+                Landed::Block { key, ok } => landings.push((key, ok)),
+                other => panic!("expected Landed::Block, got {other:?}"),
+            }
+        }
+        assert!(
+            !manager.drain(Duration::from_secs(10)),
+            "drain must return false after tracked batch sync failure"
+        );
+        *manager.shared.persist_fault_hook.lock().unwrap() = None;
+
+        assert_eq!(
+            landings,
+            vec![
+                (tracked_keys[0], true),
+                (tracked_keys[1], false),
+                (tracked_keys[2], false),
+                (tracked_keys[3], false),
+            ],
+            "tracked batch must commit blocks before the fault and fail the faulted + all subsequent tracked blocks in FIFO order"
+        );
+        assert!(manager.contains(&tracked_keys[0]));
+        assert!(!manager.contains(&tracked_keys[1]));
+        assert!(
+            !manager.contains(&tracked_keys[2]),
+            "subsequent tracked block in same batch must not be published after non-space sync fault"
+        );
+        assert!(
+            !manager.contains(&tracked_keys[3]),
+            "subsequent tracked block in same batch must not be published after non-space sync fault"
+        );
+        assert!(
+            !manager.takes_tracked_writes(),
+            "non-space sync_payload fault in batch must set tracked_failed"
+        );
+        assert_eq!(
+            manager.stats().write_errors,
+            1 + 3,
+            "1 untracked + 3 tracked failures must be counted in write_errors"
+        );
+        assert_no_tmp_files("tracked batch sync fault");
+
+        drop(manager);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn batched_tracked_sync_fault_at_full_quota_preserves_entries_for_later_discarded_writes() {
+        let fp = fingerprint();
+        let make_block = |base: u32| {
+            let toks = vec![base, base + 100, base + 200, base + 300];
+            let key = ColdCacheKey::chain(ColdGroup::Kv, fp, None, &toks, &[], 0, 0);
+            let mut candidate = block(key);
+            candidate.tokens = toks;
+            (key, candidate)
+        };
+        let (_, sample) = make_block(1);
+        let block_bytes = encode_block(&sample).unwrap().len() as u64;
+
+        let assert_no_tmp_files = |root: &Path, label: &str| {
+            let leftovers: Vec<String> = fs::read_dir(root)
+                .unwrap()
+                .flatten()
+                .filter_map(|e| e.file_name().into_string().ok())
+                .filter(|name| is_cold_cache_temp_file(name))
+                .collect();
+            assert!(
+                leftovers.is_empty(),
+                "{label}: leftover temp files found: {leftovers:?}"
+            );
+        };
+
+        // Case 1: Cache is 100% full at quota (3/3 blocks). Enqueue 3 tracked `MakeRoom::Evict`
+        // writes in a single queued burst and fail the 1st write's `SyncPayload` with a non-space
+        // error. Only the 1st write may evict 1 LRU entry (`seed[0]`); the 2nd and 3rd tracked
+        // writes must see `tracked_failed` BEFORE evicting `seed[1]` or `seed[2]`.
+        {
+            let root = temp_root("batched-full-quota-no-spurious-evict");
+            let manager = ColdCacheManager::open_at(root.clone(), block_bytes * 3, 0, 32).unwrap();
+
+            let mut seed_keys = Vec::new();
+            for i in 0..3u32 {
+                let (key, blk) = make_block(10 + i);
+                assert_eq!(encode_block(&blk).unwrap().len() as u64, block_bytes);
+                assert!(manager.enqueue(blk).unwrap());
+                assert!(manager.drain(Duration::from_secs(10)));
+                seed_keys.push(key);
+                // Ensure strictly increasing `last_access` so `seed_keys[0]` is strictly LRU.
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(manager.total_bytes(), block_bytes * 3);
+            assert_eq!(manager.stats().evictions, 0);
+
+            let mut sync_calls = 0usize;
+            *manager.shared.persist_fault_hook.lock().unwrap() = Some(Box::new(move |stage| {
+                if stage == PersistFaultStage::SyncPayload {
+                    sync_calls += 1;
+                    if sync_calls == 1 {
+                        return Err(std::io::Error::other(
+                            "injected first tracked sync_payload EIO at full quota",
+                        ));
+                    }
+                }
+                Ok(())
+            }));
+
+            let (tx, rx) = mpsc::channel();
+            let pause = manager.pause_writer_for_test().unwrap();
+            let mut tracked_keys = Vec::new();
+            for i in 0..3u32 {
+                let (key, blk) = make_block(50 + i);
+                assert_eq!(encode_block(&blk).unwrap().len() as u64, block_bytes);
+                assert!(
+                    manager
+                        .send_before(
+                            WriteJob::Tracked(Box::new(TrackedBlock {
+                                block: blk,
+                                room: MakeRoom::Evict,
+                                done: tx.clone(),
+                            })),
+                            Instant::now() + Duration::from_secs(5),
+                        )
+                        .unwrap()
+                );
+                tracked_keys.push(key);
+            }
+            drop(pause);
+
+            let mut landings = Vec::new();
+            for _ in 0..3 {
+                match landed(&rx) {
+                    Landed::Block { key, ok } => landings.push((key, ok)),
+                    other => panic!("expected Landed::Block, got {other:?}"),
+                }
+            }
+            assert!(!manager.drain(Duration::from_secs(10)));
+            *manager.shared.persist_fault_hook.lock().unwrap() = None;
+
+            assert_eq!(
+                landings,
+                vec![
+                    (tracked_keys[0], false),
+                    (tracked_keys[1], false),
+                    (tracked_keys[2], false),
+                ],
+                "first write fails sync and poisons tracked_failed; later tracked writes must fail"
+            );
+            assert!(!manager.takes_tracked_writes());
+            for key in &tracked_keys {
+                assert!(
+                    !manager.contains(key),
+                    "failed/discarded tracked write must not be published"
+                );
+            }
+            assert_eq!(
+                manager.stats().evictions,
+                1,
+                "only the first attempted write may evict; later discarded tracked writes must evict nothing"
+            );
+            assert!(!manager.contains(&seed_keys[0]));
+            for surviving in &seed_keys[1..] {
+                assert!(
+                    manager.contains(surviving),
+                    "durable entry needed only for later discarded writes must remain indexed"
+                );
+                let loaded = manager.load(*surviving, fp).expect(
+                    "durable entry needed only for later discarded writes must stay readable",
+                );
+                assert_eq!(loaded.key, *surviving);
+            }
+            assert_eq!(manager.total_bytes(), block_bytes * 2);
+            assert_no_tmp_files(&root, "full-quota batch sync fault");
+
+            drop(manager);
+            let _ = fs::remove_dir_all(root);
+        }
+
+        // Case 2: Cache has 1 free slot (2/3 blocks). Enqueue 3 tracked `MakeRoom::Evict` writes
+        // in one burst: the 1st fits WITHOUT eviction while the 2nd & 3rd would require eviction.
+        // Inject a non-space `SyncPayload` error on the 1st write; the 1st sub-batch must settle
+        // and poison `tracked_failed` before the 2nd/3rd ever attempt eviction, leaving BOTH
+        // pre-existing durable entries intact with 0 evictions.
+        {
+            let root = temp_root("batched-partial-quota-no-spurious-evict");
+            let manager = ColdCacheManager::open_at(root.clone(), block_bytes * 3, 0, 32).unwrap();
+
+            let mut seed_keys = Vec::new();
+            for i in 0..2u32 {
+                let (key, blk) = make_block(100 + i);
+                assert!(manager.enqueue(blk).unwrap());
+                assert!(manager.drain(Duration::from_secs(10)));
+                seed_keys.push(key);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(manager.total_bytes(), block_bytes * 2);
+
+            let mut sync_calls = 0usize;
+            *manager.shared.persist_fault_hook.lock().unwrap() = Some(Box::new(move |stage| {
+                if stage == PersistFaultStage::SyncPayload {
+                    sync_calls += 1;
+                    if sync_calls == 1 {
+                        return Err(std::io::Error::other(
+                            "injected first tracked sync_payload EIO before deferred evictions",
+                        ));
+                    }
+                }
+                Ok(())
+            }));
+
+            let (tx, rx) = mpsc::channel();
+            let pause = manager.pause_writer_for_test().unwrap();
+            let mut tracked_keys = Vec::new();
+            for i in 0..3u32 {
+                let (key, blk) = make_block(150 + i);
+                assert!(
+                    manager
+                        .send_before(
+                            WriteJob::Tracked(Box::new(TrackedBlock {
+                                block: blk,
+                                room: MakeRoom::Evict,
+                                done: tx.clone(),
+                            })),
+                            Instant::now() + Duration::from_secs(5),
+                        )
+                        .unwrap()
+                );
+                tracked_keys.push(key);
+            }
+            drop(pause);
+
+            let mut landings = Vec::new();
+            for _ in 0..3 {
+                match landed(&rx) {
+                    Landed::Block { key, ok } => landings.push((key, ok)),
+                    other => panic!("expected Landed::Block, got {other:?}"),
+                }
+            }
+            assert!(!manager.drain(Duration::from_secs(10)));
+            *manager.shared.persist_fault_hook.lock().unwrap() = None;
+
+            assert_eq!(
+                landings,
+                vec![
+                    (tracked_keys[0], false),
+                    (tracked_keys[1], false),
+                    (tracked_keys[2], false),
+                ]
+            );
+            assert!(!manager.takes_tracked_writes());
+            assert_eq!(
+                manager.stats().evictions,
+                0,
+                "deferred evicting writes must see tracked_failed before evicting any durable entry"
+            );
+            for surviving in &seed_keys {
+                assert!(manager.contains(surviving));
+                let loaded = manager
+                    .load(*surviving, fp)
+                    .expect("pre-existing durable entry must stay readable");
+                assert_eq!(loaded.key, *surviving);
+            }
+            assert_eq!(manager.total_bytes(), block_bytes * 2);
+            assert_no_tmp_files(&root, "partial-quota batch sync fault");
+
+            drop(manager);
+            let _ = fs::remove_dir_all(root);
+        }
+    }
+
+    #[test]
+    fn batched_shrinking_replacement_fault_cannot_exceed_quota() {
+        let root = temp_root("batch-shrinking-replace-quota");
+        let fp = fingerprint();
+
+        let make_sized_block =
+            |key: ColdCacheKey, toks: Vec<u32>, layer_bytes: usize| ColdCacheBlock {
+                key,
+                fingerprint: fp,
+                tokens: toks,
+                layout: ColdCacheLayout {
+                    block_size: 4,
+                    num_layers: 1,
+                    num_kv_heads: 1,
+                    head_size: 4,
+                    cache_dtype: "f16".to_string(),
+                    key_bytes_per_layer: layer_bytes,
+                    value_bytes_per_layer: layer_bytes,
+                },
+                layers: vec![ColdLayerBlock {
+                    keys: vec![0x33u8; layer_bytes],
+                    values: vec![0x44u8; layer_bytes],
+                }],
+            };
+
+        let k_big = ColdCacheKey::chain(ColdGroup::Kv, fp, None, &[810, 811, 812, 813], &[], 0, 0);
+        let k_pad = ColdCacheKey::chain(ColdGroup::Kv, fp, None, &[820, 821, 822, 823], &[], 0, 0);
+        let k_new = ColdCacheKey::chain(ColdGroup::Kv, fp, None, &[830, 831, 832, 833], &[], 0, 0);
+
+        let big_blk = make_sized_block(k_big, vec![810, 811, 812, 813], 4096);
+        let small_replace_blk = make_sized_block(k_big, vec![810, 811, 812, 813], 512);
+        let pad_blk = make_sized_block(k_pad, vec![820, 821, 822, 823], 1024);
+        let new_blk = make_sized_block(k_new, vec![830, 831, 832, 833], 2560);
+
+        let big_bytes = encode_block(&big_blk).unwrap().len() as u64;
+        let small_bytes = encode_block(&small_replace_blk).unwrap().len() as u64;
+        let pad_bytes = encode_block(&pad_blk).unwrap().len() as u64;
+        let new_bytes = encode_block(&new_blk).unwrap().len() as u64;
+        assert!(small_bytes + new_bytes <= big_bytes);
+
+        // Quota fits `big + pad` exactly, so `new_blk` only fits without eviction if
+        // `small_replace_blk`'s uncommitted savings were prematurely spent.
+        let quota = big_bytes + pad_bytes;
+        let manager = ColdCacheManager::open_at(root.clone(), quota, 0, 8).unwrap();
+        assert!(manager.enqueue(big_blk).unwrap());
+        assert!(manager.enqueue(pad_blk).unwrap());
+        assert!(manager.drain(Duration::from_secs(5)));
+        assert_eq!(manager.total_bytes(), quota);
+
+        // Hold both seeded entries so `MakeRoom::Evict` on `k_new` cannot evict them;
+        // if `k_new` is wrongly admitted on `small_replace_blk`'s uncommitted savings,
+        // `total_bytes` would exceed `quota` after `small_replace_blk` fails `SyncPayload`.
+        let _hold = manager.hold_keys(vec![k_big, k_pad]);
+
+        let sync_calls = Arc::new(AtomicUsize::new(0));
+        let sync_calls_hook = Arc::clone(&sync_calls);
+        *manager.shared.persist_fault_hook.lock().unwrap() = Some(Box::new(move |stage| {
+            if stage == PersistFaultStage::SyncPayload
+                && sync_calls_hook.fetch_add(1, Ordering::AcqRel) == 0
+            {
+                return Err(std::io::Error::other(
+                    "injected shrinking-replacement sync fail",
+                ));
+            }
+            Ok(())
+        }));
+
+        let pause = manager.pause_writer_for_test().unwrap();
+        assert!(manager.enqueue(small_replace_blk).unwrap());
+        assert!(manager.enqueue(new_blk).unwrap());
+        drop(pause);
+
+        assert!(!manager.drain(Duration::from_secs(5)));
+        *manager.shared.persist_fault_hook.lock().unwrap() = None;
+        assert!(
+            manager.total_bytes() <= quota,
+            "cache total_bytes ({}) must never exceed quota ({quota}) after a failed shrinking replacement",
+            manager.total_bytes()
+        );
+        assert!(
+            !manager.contains(&k_new),
+            "new write must not commit over quota using uncommitted replacement savings"
+        );
+        assert_eq!(manager.total_bytes(), quota);
+        assert!(manager.load(k_big, fp).is_some());
+        assert!(manager.load(k_pad, fp).is_some());
+        let leftovers: Vec<_> = fs::read_dir(&root)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "no .tmp leftovers expected after shrinking replacement fault: {leftovers:?}"
+        );
+
+        drop(_hold);
+        drop(manager);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_batched_flush_542kib_throughput_and_durability() {
+        // Measure real Windows NVMe throughput of 64 × ~542 KiB KV blocks with genuine
+        // `FlushFileBuffers` (`file.sync_all()`) batched across `WindowsFlushPool`.
+        const NUM_BLOCKS: usize = 64;
+        const NUM_LAYERS: u32 = 4;
+        const LAYER_BYTES: usize = 68 * 1024; // 4 layers × 2 × 68 KiB = 544 KiB (~542 KiB Inkling2 block)
+
+        let root = temp_root("windows-batched-flush-bench");
+        let manager = ColdCacheManager::open_at(root.clone(), GIB, 0, NUM_BLOCKS).unwrap();
+        let fp = fingerprint();
+
+        let mut blocks_to_write = Vec::with_capacity(NUM_BLOCKS);
+        let mut keys = Vec::with_capacity(NUM_BLOCKS);
+        for i in 0..NUM_BLOCKS {
+            let toks: Vec<u32> = (0..16u32).map(|t| (i as u32) * 100 + t).collect();
+            let key = ColdCacheKey::chain(ColdGroup::Kv, fp, None, &toks, &[], 0, i);
+            let layout = ColdCacheLayout {
+                block_size: 16,
+                num_layers: NUM_LAYERS,
+                num_kv_heads: 4,
+                head_size: 128,
+                cache_dtype: "Int8".to_string(),
+                key_bytes_per_layer: LAYER_BYTES,
+                value_bytes_per_layer: LAYER_BYTES,
+            };
+            let layers = (0..NUM_LAYERS)
+                .map(|l| ColdLayerBlock {
+                    keys: vec![((i + l as usize) & 0xFF) as u8; LAYER_BYTES],
+                    values: vec![((i * 3 + l as usize) & 0xFF) as u8; LAYER_BYTES],
+                })
+                .collect();
+            keys.push(key);
+            blocks_to_write.push(ColdCacheBlock {
+                key,
+                fingerprint: fp,
+                tokens: toks,
+                layout,
+                layers,
+            });
+        }
+
+        // Warm up the lazy Windows flush worker pool with a tiny 2-block batch so
+        // the timed 64-block measurement reflects steady-state chain persistence.
+        {
+            let pause = manager.pause_writer_for_test().unwrap();
+            for w in 0..2u32 {
+                let toks = vec![900_000 + w, 900_100 + w, 900_200 + w, 900_300 + w];
+                let key = ColdCacheKey::chain(ColdGroup::Kv, fp, None, &toks, &[], 0, 0);
+                let mut candidate = block(key);
+                candidate.tokens = toks;
+                assert!(manager.enqueue(candidate).unwrap());
+            }
+            drop(pause);
+            assert!(manager.drain(Duration::from_secs(10)));
+        }
+
+        let pause = manager.pause_writer_for_test().unwrap();
+        for blk in blocks_to_write {
+            assert!(
+                manager
+                    .send_before(
+                        WriteJob::Block(blk),
+                        Instant::now() + Duration::from_secs(10)
+                    )
+                    .unwrap()
+            );
+        }
+        let start = Instant::now();
+        drop(pause);
+        assert!(
+            manager.drain(Duration::from_secs(30)),
+            "all 64 blocks must flush and commit cleanly"
+        );
+        let elapsed = start.elapsed();
+        let blks_per_sec = NUM_BLOCKS as f64 / elapsed.as_secs_f64();
+        eprintln!(
+            "[bench] Windows batched FlushFileBuffers ({NUM_BLOCKS} × ~544 KiB blocks): {:.2} ms ({:.1} blks/s)",
+            elapsed.as_secs_f64() * 1000.0,
+            blks_per_sec
+        );
+
+        let stats = manager.stats();
+        assert_eq!(stats.write_errors, 0);
+        assert_eq!(stats.enqueued, (NUM_BLOCKS + 2) as u64);
+        assert!(manager.load(keys[0], fp).is_some());
+        assert!(manager.load(keys[NUM_BLOCKS - 1], fp).is_some());
+
+        drop(manager);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_in_flight_batch_bounds_live_staging_to_queue_depth() {
+        let root = temp_root("windows-batch-staging-bound");
+        let queue_depth = 4usize;
+        let manager = ColdCacheManager::open_at(root.clone(), GIB, 0, queue_depth).unwrap();
+        let fp = fingerprint();
+
+        let make_block = |id: u32| {
+            let toks = vec![id, id + 10_000, id + 20_000, id + 30_000];
+            let key = ColdCacheKey::chain(ColdGroup::Kv, fp, None, &toks, &[], 0, 0);
+            let mut candidate = block(key);
+            candidate.tokens = toks;
+            (key, candidate)
+        };
+
+        // Case 1: 3-block batch in flight out of queue_depth=4 -> producer can
+        // refill at most 1 block (3 + 1 == 4); the next enqueue must return
+        // Ok(false) (Full) and succeed again once the batch finishes.
+        let (entered_tx, entered_rx) = mpsc::sync_channel::<()>(1);
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let gate = Mutex::new(Some((entered_tx, release_rx)));
+        *manager.shared.persist_fault_hook.lock().unwrap() = Some(Box::new(move |stage| {
+            if stage == PersistFaultStage::SyncPayload
+                && let Some((entered, release)) = gate.lock().unwrap().take()
+            {
+                let _ = entered.send(());
+                let _ = release.recv();
+            }
+            Ok(())
+        }));
+
+        let pause = manager.pause_writer_for_test().unwrap();
+        let mut keys = Vec::new();
+        for i in 0..3u32 {
+            let (key, blk) = make_block(100 + i);
+            assert!(manager.enqueue(blk).unwrap());
+            keys.push(key);
+        }
+        drop(pause);
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("3-block Windows batch must reach SyncPayload");
+        assert_eq!(
+            manager.shared.queued_blocks.load(Ordering::Acquire),
+            3,
+            "all 3 in-flight batched blocks must remain charged to queued_blocks"
+        );
+        assert!(manager.has_block_room());
+
+        // 1 queued block fills the remaining slot (3 in-flight + 1 queued == 4).
+        let (k3, b3) = make_block(103);
+        assert!(
+            manager.enqueue(b3).unwrap(),
+            "4th live block (3 in-flight + 1 queued) must fit queue_depth=4"
+        );
+        keys.push(k3);
+        assert!(!manager.has_block_room());
+        assert_eq!(manager.shared.queued_blocks.load(Ordering::Acquire), 4);
+
+        // 5th live block would exceed queue_depth and must be refused immediately.
+        let drops_before = manager.stats().queue_drops;
+        let (k4, b4) = make_block(104);
+        assert!(
+            !manager.enqueue(b4).unwrap(),
+            "enqueue must return Ok(false) once in_flight + queued == queue_depth"
+        );
+        assert_eq!(manager.stats().queue_drops, drops_before + 1);
+
+        // Unblock the batch; once drained, queued_blocks returns to 0 and k4 fits.
+        drop(release_tx);
+        assert!(manager.drain(Duration::from_secs(10)));
+        *manager.shared.persist_fault_hook.lock().unwrap() = None;
+        assert_eq!(manager.shared.queued_blocks.load(Ordering::Acquire), 0);
+        assert!(manager.has_block_room());
+
+        let (_, b4_retry) = make_block(104);
+        assert!(
+            manager.enqueue(b4_retry).unwrap(),
+            "enqueue must succeed again after the in-flight batch completes"
+        );
+        keys.push(k4);
+        assert!(manager.drain(Duration::from_secs(10)));
+        assert_eq!(manager.shared.queued_blocks.load(Ordering::Acquire), 0);
+
+        // Case 2: full-depth 4-block batch in flight out of queue_depth=4 ->
+        // even the very first refill enqueue returns Ok(false), while `drain()`
+        // still admits its Barrier without deadlocking once the batch finishes.
+        let (entered2_tx, entered2_rx) = mpsc::sync_channel::<()>(1);
+        let (release2_tx, release2_rx) = mpsc::channel::<()>();
+        let gate2 = Mutex::new(Some((entered2_tx, release2_rx)));
+        *manager.shared.persist_fault_hook.lock().unwrap() = Some(Box::new(move |stage| {
+            if stage == PersistFaultStage::SyncPayload
+                && let Some((entered, release)) = gate2.lock().unwrap().take()
+            {
+                let _ = entered.send(());
+                let _ = release.recv();
+            }
+            Ok(())
+        }));
+
+        let pause2 = manager.pause_writer_for_test().unwrap();
+        for i in 0..4u32 {
+            let (key, blk) = make_block(200 + i);
+            assert!(manager.enqueue(blk).unwrap());
+            keys.push(key);
+        }
+        drop(pause2);
+
+        entered2_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("4-block Windows batch must reach SyncPayload");
+        assert_eq!(
+            manager.shared.queued_blocks.load(Ordering::Acquire),
+            queue_depth
+        );
+        assert!(!manager.has_block_room());
+        let (_, overflow) = make_block(204);
+        assert!(
+            !manager.enqueue(overflow).unwrap(),
+            "full-depth in-flight batch must reject any refill block"
+        );
+
+        // Release from a background thread while `drain()` admits its Barrier
+        // against `queued_blocks == queue_depth`.
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            drop(release2_tx);
+        });
+        assert!(
+            manager.drain(Duration::from_secs(10)),
+            "drain barrier must never deadlock while an in-flight batch holds queue_depth slots"
+        );
+        *manager.shared.persist_fault_hook.lock().unwrap() = None;
+        assert_eq!(manager.shared.queued_blocks.load(Ordering::Acquire), 0);
+        for key in &keys {
+            assert!(manager.load(*key, fp).is_some());
+        }
 
         drop(manager);
         let _ = fs::remove_dir_all(root);

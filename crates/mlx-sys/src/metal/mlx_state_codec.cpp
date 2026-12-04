@@ -258,6 +258,9 @@ extern "C" int mlx_state_codec_quantize_f32(mlx_array *x,
   } catch (const std::exception &e) {
     std::fprintf(stderr, "mlx_state_codec_quantize_f32: %s\n", e.what());
     return -1;
+  } catch (...) {
+    std::fprintf(stderr, "mlx_state_codec_quantize_f32: unknown exception\n");
+    return -1;
   }
 }
 
@@ -280,6 +283,10 @@ extern "C" int mlx_state_codec_quantize_f32_reference(mlx_array *x,
     std::fprintf(stderr, "mlx_state_codec_quantize_f32_reference: %s\n",
                  e.what());
     return -1;
+  } catch (...) {
+    std::fprintf(stderr,
+                 "mlx_state_codec_quantize_f32_reference: unknown exception\n");
+    return -1;
   }
 }
 
@@ -298,6 +305,9 @@ extern "C" mlx_array *mlx_state_codec_dequantize_f32(mlx_array *codes,
     return reinterpret_cast<mlx_array *>(new array(std::move(out)));
   } catch (const std::exception &e) {
     std::fprintf(stderr, "mlx_state_codec_dequantize_f32: %s\n", e.what());
+    return nullptr;
+  } catch (...) {
+    std::fprintf(stderr, "mlx_state_codec_dequantize_f32: unknown exception\n");
     return nullptr;
   }
 }

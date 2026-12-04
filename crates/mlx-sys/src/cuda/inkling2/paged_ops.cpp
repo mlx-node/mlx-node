@@ -2754,7 +2754,7 @@ class Inkling2BlockAttnResCuda final : public Primitive {
         is_ptr_aligned(queries, 16u) &&
         is_ptr_aligned(out, out_align);
     bool vec8_ok = (rows <= vec4_max_t) && ((dim % 8u) == 0u) &&
-        (dim <= 2304u) && (num_queries_ <= 4u) &&
+        (dim <= 2304u) &&
         is_ptr_aligned(queries, 16u) &&
         is_ptr_aligned(out, 16u);
     if (vec4_ok || vec8_ok) {
@@ -2829,7 +2829,7 @@ class Inkling2BlockAttnResCuda final : public Primitive {
 
     const uint32_t threads = vec8_ok ? 288u : 256u;
     encoder.add_kernel_node_raw(
-        fn, dim3(rows, 1, 1), dim3(threads, 1, 1), {}, 0, args.args());
+        fn, dim3(rows, num_queries_, 1), dim3(threads, 1, 1), {}, 0, args.args());
   }
 
  private:
@@ -4090,7 +4090,7 @@ mlx_array* block_attn_res_cuda(
     }
     const auto& queries = *reinterpret_cast<array*>(queries_ptr);
     if (queries.ndim() != 2 || queries.dtype() != float32 ||
-        queries.shape(0) <= 0 || queries.shape(0) > 4 || queries.shape(1) <= 0) {
+        queries.shape(0) <= 0 || queries.shape(0) > 65535 || queries.shape(1) <= 0) {
       return nullptr;
     }
     const uint32_t num_queries = static_cast<uint32_t>(queries.shape(0));

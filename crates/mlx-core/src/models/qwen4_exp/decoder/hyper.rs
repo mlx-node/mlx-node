@@ -191,7 +191,7 @@ impl Decoder {
             && c.hc_count == 4
             && c.hidden_size == 2560
             && c.hc_lowrank == 320
-            && (rows <= 16 || rows > 512)
+            && (rows <= 16 || rows >= 129)
             && rows >= 1
             && n.dtype()? == DType::BFloat16
         {

@@ -799,8 +799,7 @@ impl Decoder {
         if crate::engine::persistence::compiled_forward_backend_available() {
             MxArray::flush_graph_barrier_with_context(arrays, context)
         } else if super::super::cuda_qwen4_fast_enabled() {
-            Self::cuda_async_eval(arrays);
-            Ok(())
+            MxArray::async_eval_arrays_with_context(arrays, context)
         } else {
             MxArray::eval_arrays_with_context(arrays, context)
         }

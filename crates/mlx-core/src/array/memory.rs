@@ -236,6 +236,11 @@ pub fn paged_decode_cache_clear_interval() -> i32 {
 #[inline]
 pub fn maybe_clear_cache_for_paged_step(step: i32) {
     if (step + 1) % paged_decode_cache_clear_interval() == 0 {
+        if crate::accelerator::cuda_ops_available()
+            && get_cache_memory() <= crate::accelerator::cuda_cache_clear_threshold_bytes()
+        {
+            return;
+        }
         clear_cache();
     }
 }

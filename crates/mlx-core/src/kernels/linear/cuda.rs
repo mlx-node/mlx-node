@@ -23,7 +23,7 @@ pub(super) fn bf16_matmul_few(
     }
     let k = input.shape_at(ndim - 1)?;
     let rows = if k > 0 { input.size()? as i64 / k } else { 0 };
-    if !(1..=16).contains(&rows) || k < 1024 || k % 8 != 0 || out_features < 1 {
+    if !(1..=32).contains(&rows) || k < 1024 || k % 8 != 0 || out_features < 1 {
         return Ok(None);
     }
     let handle = unsafe { sys::mlx_bf16_gemm_few_cuda(input.as_raw_ptr(), weight.as_raw_ptr()) };
@@ -62,7 +62,7 @@ pub(super) fn bf16_gemm_few_pair(
     }
     let m0 = x0.size()? as i64 / k;
     let m1 = x1.size()? as i64 / k;
-    if !(1..=16).contains(&m0) || m1 != m0 {
+    if !(1..=32).contains(&m0) || m1 != m0 {
         return Ok(None);
     }
     let n0 = w0.shape_at(0)?;
@@ -839,7 +839,7 @@ mod tests {
             .unwrap()
             .is_none()
         );
-        let x_big = make_bf16_input(&mut rng, 17, k);
+        let x_big = make_bf16_input(&mut rng, 33, k);
         assert!(
             affine_bf16_matmul_few_pair_cuda(
                 &x_big, &w0, &s0_f16, None, &x_big, &w1, &s1_f16, None, 32, 8,
@@ -988,7 +988,7 @@ mod tests {
             }
         }
 
-        // Guard checks: M > 16, mismatched N, mismatched M, and FP32 input decline cleanly.
+        // Guard checks: M > 32, mismatched N, mismatched M, and FP32 input decline cleanly.
         let w_a = make_bf16_weight(&mut rng, 1024, 2304, 0.05);
         let w_b = make_bf16_weight(&mut rng, 1056, 2304, 0.05);
         let x4 = make_bf16_input(&mut rng, 4, 2304)
@@ -997,12 +997,12 @@ mod tests {
         let x8 = make_bf16_input(&mut rng, 8, 2304)
             .reshape(&[8, 2304])
             .unwrap();
-        let x17 = make_bf16_input(&mut rng, 17, 2304)
-            .reshape(&[17, 2304])
+        let x33 = make_bf16_input(&mut rng, 33, 2304)
+            .reshape(&[33, 2304])
             .unwrap();
         let x4_f32 = x4.astype(DType::Float32).unwrap();
         assert!(
-            bf16_gemm_few_pair_cuda(&x17, &w_a, &x17, &w_a)
+            bf16_gemm_few_pair_cuda(&x33, &w_a, &x33, &w_a)
                 .unwrap()
                 .is_none()
         );

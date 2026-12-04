@@ -63,6 +63,11 @@ pub struct Config {
     /// (`kvFormat`); never saved.
     #[serde(skip)]
     pub kv_format: crate::transformer::KvFormat,
+    /// True when checkpoint activations are BF16 (GGUF quantized/BF16 or
+    /// safetensors BF16); false for FP16/FP32 checkpoints so CUDA tiled QSA
+    /// scratch pricing matches runtime activation-dtype guards.
+    #[serde(skip, default = "yes")]
+    pub activation_bf16: bool,
 }
 fn seed() -> u64 {
     1234

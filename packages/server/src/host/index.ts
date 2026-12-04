@@ -52,6 +52,7 @@ import {
   sweepCacheLeftovers as sweepCacheLeftoversNative,
   type Qwen35ContextEstimate,
   type Qwen35LoadOptions,
+  type Qwen4ExpLoadOptions,
 } from '@mlx-node/core';
 import {
   loadModel as loadModelNative,
@@ -66,6 +67,7 @@ import {
   findExternalInkling2DFlash2Draft,
   findExternalQwen4DFlash2Draft,
   findHy4Dfly2Draft,
+  isDFlash2Companion,
 } from '@mlx-node/lm/draft-companion';
 import { familyDataFor, filterFamilyLoadOptions } from '@mlx-node/lm/family-data';
 import { discoverRerankers, type DiscoveredReranker } from '@mlx-node/rerank/catalog';
@@ -583,9 +585,9 @@ export async function createInferenceHost(opts: InferenceHostOptions = {}): Prom
     const entry = models.find((model) => model.path === path)!;
     // Resolve against the source directory before creating the paged config overlay.
     // The host's explicit draft option would otherwise bypass automatic-DFlash2 capability gating.
-    // Inkling2 and Hy4-flash discover colocated/sibling companions natively with soft
-    // fallback on bad drafts. Forward ONLY a companion found in an external
-    // `modelsDir != parent(modelPath)` that native load cannot see via
+    // Inkling2, Hy4-flash, and Qwen3.8-Flash-Next (`qwen4_exp`) discover colocated/sibling
+    // companions natively with soft fallback on bad drafts. Forward ONLY a companion found in an
+    // external `modelsDir != parent(modelPath)` that native load cannot see via
     // `autoDraftModelPath` (or any source-dir companion if `pagedConfigOverrides`
     // cloned the model into a temp dir), keeping explicit `draftModelPath` strictly user-supplied.
     const nativeAutoDraftFamily =
@@ -606,11 +608,16 @@ export async function createInferenceHost(opts: InferenceHostOptions = {}): Prom
     const autoDraftModelPath =
       externalAutoDraft ??
       (autoDraftSupported && resolvedPath !== path
-        ? entry.modelType === 'hy_v4_flash'
-          ? findHy4Dfly2Draft(path, modelsDir)
-          : entry.modelType === 'qwen4_exp'
-            ? findDFlash2Draft(path, 'qwen4_exp', modelsDir)
-            : undefined
+        ? entry.modelType === 'inkling2'
+          ? (() => {
+              const discovered = findDFlash2Draft(path, 'inkling2', modelsDir);
+              return discovered !== undefined && isDFlash2Companion(discovered) ? discovered : undefined;
+            })()
+          : entry.modelType === 'hy_v4_flash'
+            ? findHy4Dfly2Draft(path, modelsDir)
+            : entry.modelType === 'qwen4_exp'
+              ? findDFlash2Draft(path, 'qwen4_exp', modelsDir)
+              : undefined
         : undefined);
     // A muse_glimmer .gguf resolve leased the prepared asset dir; that
     // reference is this attempt's. A successful load keeps the lazy
@@ -937,8 +944,7 @@ export function nativeContextEstimate(
   return async (path, modelType, options) => {
     if (modelType === 'qwen3_5' || modelType === 'qwen3_5_moe') return qwen35(path, modelType, options);
     if (modelType !== 'qwen4_exp') return null;
-    const qwen4Options: Parameters<typeof estimateQwen4ExpContextWindow>[1] &
-      Pick<LoadModelOptions, 'autoDraftModelPath' | 'autoLoadDraft'> = {
+    const qwen4Options: Qwen4ExpLoadOptions = {
       ...filterFamilyLoadOptions('qwen4_exp', options),
       ...(options?.autoDraftModelPath !== undefined ? { autoDraftModelPath: options.autoDraftModelPath } : {}),
       ...(options?.autoLoadDraft !== undefined ? { autoLoadDraft: options.autoLoadDraft } : {}),

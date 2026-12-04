@@ -10,7 +10,7 @@ use std::fs;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use mlx_paged_attn::{
@@ -710,9 +710,20 @@ pub(crate) fn resolve_persist_cold(
 /// whole snapshot — plus the list of `files` the snapshot contains.
 const DOWNLOAD_COMPLETE_MARKER: &str = ".mlx-download-complete.json";
 
-/// Read-buffer size for the streaming full-shard digest. Bounds peak memory
-/// during the O(weight-bytes) fallback hash regardless of shard size.
+/// Read-buffer size for the single-threaded streaming shard digest (`<= 16 MiB`).
+/// Bounds peak memory regardless of shard size.
 const FULL_DIGEST_CHUNK: usize = 1024 * 1024;
+
+/// Shard size threshold above which `full_shard_digest` overlaps disk reads
+/// with SHA-256 hashing via a bounded 2-slot ping-pong buffer channel.
+const DOUBLE_BUFFER_THRESHOLD_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Chunk size for the double-buffered large-shard reader (`4 MiB` × 2 buffers =
+/// `8 MiB` bounded peak host memory per shard).
+const DOUBLE_BUFFER_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+
+/// Upper bound on concurrent shard hashing threads in `push_dir_identity`.
+const PARALLEL_SHARD_MAX_WORKERS: usize = 8;
 
 /// Cache geometry whose drift must invalidate persisted blocks.
 pub(crate) struct ColdTierGeometry {
@@ -884,11 +895,70 @@ pub(crate) fn push_dir_identity(dir: &Path, components: &mut Vec<Vec<u8>>) -> Op
         // single shard that cannot be read to completion disables persistence.
         None => {
             components.push(b"cold-identity:full-digest:v1\0".to_vec());
-            for name in &shard_names {
+            if shard_names.len() == 1 {
+                let name = &shard_names[0];
                 let (size, digest) = full_shard_digest(&dir.join(name))?;
                 components.push(name.as_bytes().to_vec());
                 components.push(size.to_le_bytes().to_vec());
                 components.push(digest.to_vec());
+            } else {
+                let next_idx = AtomicUsize::new(0);
+                let failed = AtomicBool::new(false);
+                let mut results: Vec<Option<(u64, [u8; 32])>> = vec![None; shard_names.len()];
+                let worker_count = std::thread::available_parallelism()
+                    .map_or(4, |n| n.get())
+                    .clamp(1, PARALLEL_SHARD_MAX_WORKERS)
+                    .min(shard_names.len());
+                let per_worker = std::thread::scope(|scope| {
+                    let mut handles = Vec::with_capacity(worker_count);
+                    for _ in 0..worker_count {
+                        let next_idx = &next_idx;
+                        let failed = &failed;
+                        let shard_names = &shard_names;
+                        handles.push(scope.spawn(move || {
+                            let mut local = Vec::new();
+                            loop {
+                                if failed.load(Ordering::Acquire) {
+                                    break;
+                                }
+                                let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                                if idx >= shard_names.len() {
+                                    break;
+                                }
+                                match full_shard_digest(&dir.join(&shard_names[idx])) {
+                                    Some(res) => local.push((idx, res)),
+                                    None => {
+                                        failed.store(true, Ordering::Release);
+                                        break;
+                                    }
+                                }
+                            }
+                            local
+                        }));
+                    }
+                    let mut collected = Vec::with_capacity(handles.len());
+                    for handle in handles {
+                        match handle.join() {
+                            Ok(local) => collected.push(local),
+                            Err(_) => failed.store(true, Ordering::Release),
+                        }
+                    }
+                    collected
+                });
+                if failed.load(Ordering::Acquire) {
+                    return None;
+                }
+                for local in per_worker {
+                    for (idx, res) in local {
+                        results[idx] = Some(res);
+                    }
+                }
+                for (name, res) in shard_names.iter().zip(results) {
+                    let (size, digest) = res?;
+                    components.push(name.as_bytes().to_vec());
+                    components.push(size.to_le_bytes().to_vec());
+                    components.push(digest.to_vec());
+                }
             }
             // A present-but-incomplete marker still contributes its revision
             // additively; a stronger identity than the bytes alone never hurts.
@@ -921,29 +991,270 @@ fn shard_file_names(dir: &Path) -> Option<Vec<String>> {
     Some(names)
 }
 
-/// Streaming SHA-256 over a shard's ENTIRE bytes (domain-separated, size
-/// prefixed), read in bounded chunks so peak memory is independent of shard
-/// size. `File::open` follows symlinks so symlinked checkpoints digest the
-/// real weight bytes. `None` on any hard I/O error — a shard whose complete
-/// identity cannot be established must disable persistence, not weaken it.
+#[cfg(windows)]
+struct CngSha256 {
+    alg: windows_sys::Win32::Security::Cryptography::BCRYPT_ALG_HANDLE,
+    hash: windows_sys::Win32::Security::Cryptography::BCRYPT_HASH_HANDLE,
+    _hash_object: Box<[u8]>,
+    failed: bool,
+}
+
+#[cfg(windows)]
+impl Drop for CngSha256 {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Security::Cryptography::{
+            BCryptCloseAlgorithmProvider, BCryptDestroyHash,
+        };
+        // Destroy the hash handle BEFORE `_hash_object` is freed by field drop,
+        // and close the algorithm provider last so handles never leak on early
+        // return or unwind.
+        unsafe {
+            if !self.hash.is_null() {
+                let _ = BCryptDestroyHash(self.hash);
+                self.hash = std::ptr::null_mut();
+            }
+            if !self.alg.is_null() {
+                let _ = BCryptCloseAlgorithmProvider(self.alg, 0);
+                self.alg = std::ptr::null_mut();
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+impl CngSha256 {
+    fn new() -> Option<Self> {
+        use windows_sys::Win32::Security::Cryptography::{
+            BCRYPT_OBJECT_LENGTH, BCRYPT_SHA256_ALGORITHM, BCryptCreateHash, BCryptGetProperty,
+            BCryptOpenAlgorithmProvider,
+        };
+        let mut alg = std::ptr::null_mut();
+        let status = unsafe {
+            BCryptOpenAlgorithmProvider(&mut alg, BCRYPT_SHA256_ALGORITHM, std::ptr::null(), 0)
+        };
+        if status < 0 || alg.is_null() {
+            return None;
+        }
+        let mut state = Self {
+            alg,
+            hash: std::ptr::null_mut(),
+            _hash_object: Box::new([]),
+            failed: false,
+        };
+        let mut obj_len: u32 = 0;
+        let mut cb_result: u32 = 0;
+        let status = unsafe {
+            BCryptGetProperty(
+                state.alg,
+                BCRYPT_OBJECT_LENGTH,
+                (&mut obj_len as *mut u32).cast::<u8>(),
+                std::mem::size_of::<u32>() as u32,
+                &mut cb_result,
+                0,
+            )
+        };
+        if status < 0 || obj_len == 0 {
+            return None;
+        }
+        state._hash_object = vec![0u8; obj_len as usize].into_boxed_slice();
+        let status = unsafe {
+            BCryptCreateHash(
+                state.alg,
+                &mut state.hash,
+                state._hash_object.as_mut_ptr(),
+                obj_len,
+                std::ptr::null(),
+                0,
+                0,
+            )
+        };
+        if status < 0 || state.hash.is_null() {
+            return None;
+        }
+        Some(state)
+    }
+
+    fn update(&mut self, data: &[u8]) {
+        use windows_sys::Win32::Security::Cryptography::BCryptHashData;
+        if self.failed || data.is_empty() {
+            return;
+        }
+        // `BCryptHashData` takes a `u32` byte length; chunk to stay well within bounds.
+        for chunk in data.chunks(1 << 30) {
+            let status =
+                unsafe { BCryptHashData(self.hash, chunk.as_ptr(), chunk.len() as u32, 0) };
+            if status < 0 {
+                self.failed = true;
+                return;
+            }
+        }
+    }
+
+    fn finalize(self) -> Option<[u8; 32]> {
+        use windows_sys::Win32::Security::Cryptography::BCryptFinishHash;
+        if self.failed {
+            return None;
+        }
+        let mut digest = [0u8; 32];
+        let status =
+            unsafe { BCryptFinishHash(self.hash, digest.as_mut_ptr(), digest.len() as u32, 0) };
+        (status >= 0).then_some(digest)
+    }
+}
+
+/// Streaming SHA-256 over arbitrary shard bytes.
+///
+/// On Windows, uses hardware-accelerated Win32 CNG (`bcrypt.dll`, which leverages
+/// ARMv8 SHA-256 / x86 SHA-NI instructions where `sha2` falls back to software on
+/// Windows ARM64) and transparently falls back to `sha2::Sha256` if CNG init fails.
+enum StreamingSha256 {
+    #[cfg(windows)]
+    Cng(CngSha256),
+    Fallback(Sha256),
+}
+
+impl StreamingSha256 {
+    fn new() -> Self {
+        #[cfg(windows)]
+        {
+            if let Some(cng) = CngSha256::new() {
+                return Self::Cng(cng);
+            }
+        }
+        Self::Fallback(Sha256::new())
+    }
+
+    fn update(&mut self, data: &[u8]) {
+        match self {
+            #[cfg(windows)]
+            Self::Cng(cng) => cng.update(data),
+            Self::Fallback(hasher) => hasher.update(data),
+        }
+    }
+
+    fn finalize(self) -> Option<[u8; 32]> {
+        match self {
+            #[cfg(windows)]
+            Self::Cng(cng) => cng.finalize(),
+            Self::Fallback(hasher) => Some(hasher.finalize().into()),
+        }
+    }
+
+    #[cfg(all(test, windows))]
+    fn is_cng(&self) -> bool {
+        matches!(self, Self::Cng(_))
+    }
+}
+
+/// Content digest for one `.safetensors` shard on the non-manifest fallback path.
+///
+/// Streams SHA-256 over the ENTIRE file with the stable legacy prefix
+/// `b"mlx-node:cold-shard-full:v1\0" || size.to_le_bytes() || file_bytes` for
+/// every shard size, preserving bit-for-bit cache identity compatibility across
+/// upgrades. Shards larger than [`DOUBLE_BUFFER_THRESHOLD_BYTES`] (`16 MiB`)
+/// overlap disk reads with hashing via a bounded 2-slot `4 MiB` ping-pong
+/// channel (`8 MiB` peak memory per shard).
+///
+/// `File::open` follows symlinks so symlinked checkpoints digest the real bytes.
+/// Returns `None` on any hard I/O error, unreadable metadata, or concurrent
+/// file-length change (fail-safe).
 fn full_shard_digest(path: &Path) -> Option<(u64, [u8; 32])> {
+    full_shard_digest_with_params(
+        path,
+        DOUBLE_BUFFER_THRESHOLD_BYTES,
+        DOUBLE_BUFFER_CHUNK_BYTES,
+    )
+}
+
+fn full_shard_digest_with_params(
+    path: &Path,
+    double_buffer_threshold: u64,
+    double_buffer_chunk_bytes: usize,
+) -> Option<(u64, [u8; 32])> {
     let mut file = File::open(path).ok()?;
     let size = file.metadata().ok()?.len();
 
-    let mut hasher = Sha256::new();
+    let mut hasher = StreamingSha256::new();
     hasher.update(b"mlx-node:cold-shard-full:v1\0");
-    hasher.update(size.to_le_bytes());
+    hasher.update(&size.to_le_bytes());
 
-    let mut buf = vec![0u8; FULL_DIGEST_CHUNK];
-    loop {
-        match file.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => hasher.update(&buf[..n]),
-            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => return None,
+    if size <= double_buffer_threshold {
+        let mut buf = vec![0u8; FULL_DIGEST_CHUNK];
+        let mut total_read = 0u64;
+        loop {
+            match file.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    hasher.update(&buf[..n]);
+                    total_read = total_read.checked_add(n as u64)?;
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return None,
+            }
         }
+        if total_read != size {
+            return None;
+        }
+        return Some((size, hasher.finalize()?));
     }
-    Some((size, hasher.finalize().into()))
+
+    let chunk_bytes = double_buffer_chunk_bytes.max(1);
+    let (full_tx, full_rx) = std::sync::mpsc::sync_channel::<(Vec<u8>, usize)>(2);
+    let (empty_tx, empty_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(2);
+    empty_tx.send(vec![0u8; chunk_bytes]).ok()?;
+    empty_tx.send(vec![0u8; chunk_bytes]).ok()?;
+
+    let reader_ok = std::thread::scope(|scope| {
+        let reader = scope.spawn(move || -> bool {
+            let mut total_read = 0u64;
+            while let Ok(mut buf) = empty_rx.recv() {
+                let mut filled = 0usize;
+                let mut hit_eof = false;
+                while filled < buf.len() {
+                    match file.read(&mut buf[filled..]) {
+                        Ok(0) => {
+                            hit_eof = true;
+                            break;
+                        }
+                        Ok(n) => {
+                            filled += n;
+                            let Some(next_total) = total_read.checked_add(n as u64) else {
+                                return false;
+                            };
+                            total_read = next_total;
+                            if total_read > size {
+                                return false;
+                            }
+                        }
+                        Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => return false,
+                    }
+                }
+                if filled == 0 {
+                    return total_read == size;
+                }
+                if full_tx.send((buf, filled)).is_err() {
+                    return false;
+                }
+                if hit_eof {
+                    return total_read == size;
+                }
+            }
+            false
+        });
+
+        for (buf, filled) in full_rx {
+            hasher.update(&buf[..filled]);
+            let _ = empty_tx.send(buf);
+        }
+        drop(empty_tx);
+        reader.join().unwrap_or(false)
+    });
+
+    if !reader_ok {
+        return None;
+    }
+    Some((size, hasher.finalize()?))
 }
 
 /// The dashboard download manifest's trusted fields: the pinned commit
@@ -1565,6 +1876,244 @@ mod tests {
             "a byte differing only OUTSIDE the sampled windows must still split the fingerprint"
         );
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Reference legacy shard digest computed directly with `sha2::Sha256` over
+    /// `b"mlx-node:cold-shard-full:v1\0" || size.to_le_bytes() || file_bytes`.
+    fn legacy_shard_digest_ref(path: &Path) -> (u64, [u8; 32]) {
+        let bytes = std::fs::read(path).expect("read shard for legacy reference digest");
+        let size = bytes.len() as u64;
+        let mut hasher = Sha256::new();
+        hasher.update(b"mlx-node:cold-shard-full:v1\0");
+        hasher.update(size.to_le_bytes());
+        hasher.update(&bytes);
+        (size, hasher.finalize().into())
+    }
+
+    #[test]
+    fn full_shard_digest_matches_legacy_sha256_for_small_and_double_buffered_shards() {
+        const THRESHOLD: u64 = 64 * 1024;
+        const CHUNK: usize = 32 * 1024;
+
+        let base = unique_tmp("cold-fp-legacy-parity");
+        std::fs::create_dir_all(&base).unwrap();
+
+        // 1. Small shard (single-threaded path <= threshold).
+        let small = base.join("small.safetensors");
+        let small_data: Vec<u8> = (0..16_384usize)
+            .map(|i| (i.wrapping_mul(31) & 0xFF) as u8)
+            .collect();
+        write_safetensors(&small, SHARED_HEADER, &small_data);
+        assert_eq!(
+            full_shard_digest(&small).expect("small digest"),
+            legacy_shard_digest_ref(&small),
+            "small shard digest must be bit-for-bit identical to legacy SHA-256"
+        );
+
+        // 2. Double-buffered path on both exact chunk-multiple and non-multiple lengths.
+        for (name, len) in [
+            ("exact.safetensors", 256 * 1024usize),
+            ("odd.safetensors", 256 * 1024 + 77),
+        ] {
+            let path = base.join(name);
+            let data: Vec<u8> = (0..len)
+                .map(|i| (i.wrapping_mul(17) ^ (i >> 8)) as u8)
+                .collect();
+            let header =
+                format!(r#"{{"w":{{"dtype":"U8","shape":[{len}],"data_offsets":[0,{len}]}}}}"#);
+            write_safetensors(&path, &header, &data);
+            let expected = legacy_shard_digest_ref(&path);
+            let actual = full_shard_digest_with_params(&path, THRESHOLD, CHUNK).expect(name);
+            assert_eq!(
+                actual, expected,
+                "double-buffered digest ({name}) must be bit-for-bit identical to legacy SHA-256"
+            );
+        }
+
+        // 3. Real >16 MiB shard exercising production double-buffered path + 1-byte mutations.
+        const DATA_LEN: usize = 17 * 1024 * 1024;
+        let large = base.join("large.safetensors");
+        let header = r#"{"w":{"dtype":"U8","shape":[17825792],"data_offsets":[0,17825792]}}"#;
+        let pinned_mtime = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let mut data = vec![0x42u8; DATA_LEN];
+        write_safetensors(&large, header, &data);
+        set_shard_mtime(&large, pinned_mtime);
+        let orig_len = std::fs::metadata(&large).unwrap().len();
+        assert!(
+            orig_len > DOUBLE_BUFFER_THRESHOLD_BYTES,
+            "fixture must exceed DOUBLE_BUFFER_THRESHOLD_BYTES ({orig_len} <= {DOUBLE_BUFFER_THRESHOLD_BYTES})"
+        );
+        let dig_orig = full_shard_digest(&large).expect("original >16 MiB digest");
+        assert_eq!(
+            dig_orig,
+            legacy_shard_digest_ref(&large),
+            ">16 MiB shard digest must be bit-for-bit identical to legacy SHA-256"
+        );
+
+        // Mutate 1 byte mid-file and restore exact mtime.
+        let mid_offset = 8 * 1024 * 1024 + 12345;
+        data[mid_offset] ^= 0x01;
+        write_safetensors(&large, header, &data);
+        set_shard_mtime(&large, pinned_mtime);
+        assert_eq!(std::fs::metadata(&large).unwrap().len(), orig_len);
+        let dig_mid = full_shard_digest(&large).expect("mutated mid-file digest");
+        assert_ne!(
+            dig_orig, dig_mid,
+            "mutating 1 mid-file byte in a >16 MiB shard with identical size/header/mtime must split digest"
+        );
+        assert_eq!(dig_mid, legacy_shard_digest_ref(&large));
+
+        // Restore mid byte and mutate 1 byte past 16 MiB, restoring exact mtime.
+        data[mid_offset] ^= 0x01;
+        let tail_offset = 16 * 1024 * 1024 + 4096;
+        data[tail_offset] ^= 0x80;
+        write_safetensors(&large, header, &data);
+        set_shard_mtime(&large, pinned_mtime);
+        assert_eq!(std::fs::metadata(&large).unwrap().len(), orig_len);
+        let dig_tail = full_shard_digest(&large).expect("mutated >16 MiB tail digest");
+        assert_ne!(
+            dig_orig, dig_tail,
+            "mutating 1 byte past 16 MiB with identical size/header/mtime must split digest"
+        );
+        assert_eq!(dig_tail, legacy_shard_digest_ref(&large));
+
+        // Missing file fails safe to None.
+        assert!(full_shard_digest(&base.join("missing.safetensors")).is_none());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn fingerprint_preserves_legacy_cache_identity_for_large_local_checkpoint() {
+        // Prove zero cache invalidation across upgrade for unchanged local checkpoints
+        // (>16 MiB shard without a download manifest): `build_model_fingerprint` must
+        // reproduce the exact legacy `ColdCacheFingerprint` built with `sha2::Sha256`.
+        const DATA_LEN: usize = 17 * 1024 * 1024;
+        let dir = unique_tmp("cold-fp-legacy-upgrade");
+        std::fs::create_dir_all(&dir).unwrap();
+        let shard_name = "model.safetensors";
+        let shard_path = dir.join(shard_name);
+        let header = r#"{"w":{"dtype":"U8","shape":[17825792],"data_offsets":[0,17825792]}}"#;
+        let data = vec![0x5Au8; DATA_LEN];
+        write_safetensors(&shard_path, header, &data);
+
+        let (size, legacy_digest) = legacy_shard_digest_ref(&shard_path);
+        let config = br#"{"model_type":"qwen3","hidden_size":1024}"#;
+        let geom = geometry();
+        let legacy_components: Vec<Vec<u8>> = vec![
+            b"qwen3".to_vec(),
+            config.to_vec(),
+            b"cold-identity:full-digest:v1\0".to_vec(),
+            shard_name.as_bytes().to_vec(),
+            size.to_le_bytes().to_vec(),
+            legacy_digest.to_vec(),
+            geom.block_size.to_le_bytes().to_vec(),
+            geom.num_layers.to_le_bytes().to_vec(),
+            geom.num_kv_heads.to_le_bytes().to_vec(),
+            geom.head_size.to_le_bytes().to_vec(),
+            geom.cache_dtype.clone().into_bytes(),
+        ];
+        let legacy_fp =
+            ColdCacheFingerprint::from_components(legacy_components.iter().map(Vec::as_slice));
+
+        let actual_fp = build(&dir).expect("current fingerprint for >16 MiB checkpoint");
+        assert_eq!(
+            actual_fp, legacy_fp,
+            "upgraded fingerprint must match legacy cold-shard-full:v1 identity bit-for-bit"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multi_shard_parallel_dir_identity_matches_sequential_legacy_fingerprint() {
+        let dir = unique_tmp("cold-fp-multi-shard");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Create 4 shards out of sorted order with distinct sizes and contents.
+        let shards = [
+            ("model-00003-of-00004.safetensors", 32 * 1024usize, 0x33u8),
+            ("model-00001-of-00004.safetensors", 16 * 1024usize, 0x11u8),
+            ("model-00004-of-00004.safetensors", 48 * 1024usize, 0x44u8),
+            ("model-00002-of-00004.safetensors", 24 * 1024usize, 0x22u8),
+        ];
+        for (name, len, fill) in shards {
+            let header =
+                format!(r#"{{"w":{{"dtype":"U8","shape":[{len}],"data_offsets":[0,{len}]}}}}"#);
+            write_safetensors(&dir.join(name), &header, &vec![fill; len]);
+        }
+
+        // Compute the sequential legacy fingerprint in sorted shard-name order.
+        let mut sorted_names: Vec<&str> = shards.iter().map(|(n, _, _)| *n).collect();
+        sorted_names.sort();
+        let config = br#"{"model_type":"qwen3","hidden_size":1024}"#;
+        let geom = geometry();
+        let mut expected_components: Vec<Vec<u8>> = vec![
+            b"qwen3".to_vec(),
+            config.to_vec(),
+            b"cold-identity:full-digest:v1\0".to_vec(),
+        ];
+        for name in &sorted_names {
+            let (size, digest) = legacy_shard_digest_ref(&dir.join(name));
+            expected_components.push(name.as_bytes().to_vec());
+            expected_components.push(size.to_le_bytes().to_vec());
+            expected_components.push(digest.to_vec());
+        }
+        expected_components.push(geom.block_size.to_le_bytes().to_vec());
+        expected_components.push(geom.num_layers.to_le_bytes().to_vec());
+        expected_components.push(geom.num_kv_heads.to_le_bytes().to_vec());
+        expected_components.push(geom.head_size.to_le_bytes().to_vec());
+        expected_components.push(geom.cache_dtype.clone().into_bytes());
+        let expected_fp =
+            ColdCacheFingerprint::from_components(expected_components.iter().map(Vec::as_slice));
+
+        let actual_fp = build(&dir).expect("parallel multi-shard fingerprint");
+        assert_eq!(
+            actual_fp, expected_fp,
+            "parallel multi-shard push_dir_identity must match sequential legacy fingerprint exactly"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn streaming_sha256_matches_sha2_reference_and_reports_throughput() {
+        // Verify empty, small, and chunked inputs match `sha2::Sha256` exactly.
+        for sample in [&[][..], b"a", b"mlx-node:cold-shard-full:v1\0hello-world"] {
+            let mut streaming = StreamingSha256::new();
+            #[cfg(windows)]
+            assert!(
+                streaming.is_cng(),
+                "Windows StreamingSha256 must initialize Win32 CNG provider"
+            );
+            streaming.update(sample);
+            let actual = streaming.finalize().expect("streaming finalize");
+            let expected: [u8; 32] = Sha256::digest(sample).into();
+            assert_eq!(actual, expected);
+        }
+
+        // Verify 64 MiB streaming digest across 4 MiB chunks and measure throughput.
+        const BUF_LEN: usize = 64 * 1024 * 1024;
+        let data = vec![0xA5u8; BUF_LEN];
+        let start = std::time::Instant::now();
+        let mut streaming = StreamingSha256::new();
+        for chunk in data.chunks(DOUBLE_BUFFER_CHUNK_BYTES) {
+            streaming.update(chunk);
+        }
+        let actual = streaming.finalize().expect("64 MiB streaming finalize");
+        let elapsed = start.elapsed();
+        let gb_per_sec = (BUF_LEN as f64 / (1024.0 * 1024.0 * 1024.0)) / elapsed.as_secs_f64();
+        eprintln!(
+            "[bench] StreamingSha256 64 MiB: {:.2} ms ({:.2} GB/s)",
+            elapsed.as_secs_f64() * 1000.0,
+            gb_per_sec
+        );
+
+        let expected: [u8; 32] = Sha256::digest(&data).into();
+        assert_eq!(
+            actual, expected,
+            "64 MiB StreamingSha256 digest must match sha2::Sha256 bit-for-bit"
+        );
     }
 
     #[test]

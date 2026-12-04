@@ -6045,6 +6045,60 @@ impl PagedKVCacheAdapter {
         Ok(())
     }
 
+    /// Collect all dirty native pool-write arrays WITHOUT clearing their `dirty`
+    /// marks so a caller can submit them in a single `eval` / `async_eval` batch
+    /// alongside recurrent states and sampled tokens, and only clear `dirty` via
+    /// [`Self::mark_pending_pool_writes_submitted`] once submission succeeds.
+    pub(crate) fn pending_pool_write_arrays_for_eval(&self) -> Vec<MxArray> {
+        let mut arrays: Vec<MxArray> = Vec::new();
+        let pool_generation = self.layer_kv_pool.generation();
+        for (layer_idx, slot) in self.native_pool_arrays.iter().enumerate() {
+            let Some(state) = slot.as_ref() else {
+                continue;
+            };
+            if state.generation != pool_generation {
+                if state.dirty {
+                    tracing::warn!(
+                        target: "mlx_core::paged_kv",
+                        "paged KV pool grow invalidated an unevaluated native write for layer \
+                         {layer_idx}: the pool was grown while the write was still lazy, so its \
+                         tokens were never copied into the new buffers"
+                    );
+                }
+                continue;
+            }
+            if state.dirty {
+                for arr in [&state.key, &state.value, &state.k_scale, &state.v_scale]
+                    .into_iter()
+                    .chain(state.index.iter())
+                {
+                    if !arr.is_available() {
+                        arrays.push(arr.clone());
+                    }
+                }
+            }
+        }
+        arrays
+    }
+
+    /// Clear `dirty` marks on all live-generation native pool-write entries
+    /// AFTER their `eval` / `async_eval` submission has returned `Ok(())`
+    /// (and drop any stale pre-grow entries).
+    pub(crate) fn mark_pending_pool_writes_submitted(&mut self) {
+        let pool_generation = self.layer_kv_pool.generation();
+        for slot in &mut self.native_pool_arrays {
+            match slot.as_mut() {
+                Some(state) if state.generation != pool_generation => {
+                    *slot = None;
+                }
+                Some(state) => {
+                    state.dirty = false;
+                }
+                None => {}
+            }
+        }
+    }
+
     pub(crate) fn discard_pending_pool_writes(&mut self) {
         for slot in &mut self.native_pool_arrays {
             if slot.as_ref().is_some_and(|s| s.dirty) {

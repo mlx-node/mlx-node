@@ -207,10 +207,39 @@ bool metal_ready() {
 
 }  // namespace
 
+#if !defined(MLX_NODE_METAL_ENABLED) && defined(MLX_NODE_CUDA_ENABLED)
+namespace mlx_node_internal {
+bool draft_context_cuda_ready() noexcept;
+bool draft_context_store_cuda(mlx_array* window, mlx_array* rows,
+                              uint32_t first_row, uint32_t width,
+                              uint32_t slots, mlx_array** out);
+bool draft_context_load_cuda(mlx_array* window, uint32_t first_row,
+                             uint32_t rows, uint32_t width, uint32_t slots,
+                             mlx_array** out);
+bool draft_context_copy_cuda(mlx_array* dst, mlx_array* src, mlx_array** out);
+}  // namespace mlx_node_internal
+#endif
+
+// Whether GPU draft-context kernels (Metal or CUDA) are ready on the active
+// default device.
+extern "C" bool mlx_draft_context_supported() {
+#ifdef MLX_NODE_METAL_ENABLED
+  try {
+    return metal_ready();
+  } catch (...) {
+    return false;
+  }
+#elif defined(MLX_NODE_CUDA_ENABLED)
+  return mlx_node_internal::draft_context_cuda_ready();
+#else
+  return false;
+#endif
+}
+
 // Store bf16 `rows` `[n, width]` (rows `first_row..first_row + n`) into
 // `window` at slots `p % slots`, in place; `out` is the window handle to
-// adopt. `n` is at most `slots`. False (message on stderr) without Metal or
-// on a contract violation.
+// adopt. `n` is at most `slots`. False (message on stderr) without Metal/CUDA
+// or on a contract violation.
 extern "C" bool mlx_draft_context_store(mlx_array* window, mlx_array* rows,
                                         uint32_t first_row, uint32_t width,
                                         uint32_t slots, mlx_array** out) {
@@ -236,6 +265,9 @@ extern "C" bool mlx_draft_context_store(mlx_array* window, mlx_array* rows,
     std::fprintf(stderr, "mlx_draft_context_store: %s\n", e.what());
     return false;
   }
+#elif defined(MLX_NODE_CUDA_ENABLED)
+  return mlx_node_internal::draft_context_store_cuda(
+      window, rows, first_row, width, slots, out);
 #else
   (void)window; (void)rows; (void)first_row; (void)width; (void)slots;
   return false;
@@ -265,6 +297,9 @@ extern "C" bool mlx_draft_context_load(mlx_array* window, uint32_t first_row,
     std::fprintf(stderr, "mlx_draft_context_load: %s\n", e.what());
     return false;
   }
+#elif defined(MLX_NODE_CUDA_ENABLED)
+  return mlx_node_internal::draft_context_load_cuda(
+      window, first_row, rows, width, slots, out);
 #else
   (void)window; (void)first_row; (void)rows; (void)width; (void)slots;
   return false;
@@ -295,6 +330,8 @@ extern "C" bool mlx_draft_context_copy(mlx_array* dst, mlx_array* src,
     std::fprintf(stderr, "mlx_draft_context_copy: %s\n", e.what());
     return false;
   }
+#elif defined(MLX_NODE_CUDA_ENABLED)
+  return mlx_node_internal::draft_context_copy_cuda(dst, src, out);
 #else
   (void)dst; (void)src;
   return false;

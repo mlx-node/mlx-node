@@ -2864,6 +2864,422 @@ fn structural_prefix_anchors_persist_across_restart_and_superseding() {
     }
 }
 
+/// Fix 1 regression: `HybridStateStore::push_entry` trims trailing empty
+/// per-block extra keys so Design B BF16 text entries store `extra_keys == &[]`.
+/// `promote_bf16_decode_checkpoint_on_close` must re-pad `extra_keys` to
+/// `depth / BLOCK_ROWS` before registering KV blocks and handing the chain to
+/// `PrefixDisk`, and `Disk::entry_ssd_intact` must pass `pad_keys = true` so
+/// landed Design B entries report intact on SSD and restore cleanly after restart.
+#[test]
+fn design_b_bf16_decode_checkpoint_promotes_and_lands_ssd_intact_despite_trimmed_extra_keys() {
+    use crate::engine::backend::PagedBackend;
+    use crate::engine::hybrid_scheduler::HybridSchedulerBackend;
+    if !crate::accelerator::cuda_ops_available() || crate::accelerator::host_has_metal() {
+        return;
+    }
+    let _host = memory::scoped_fixture_host();
+    let root = Root::new();
+    let tokens: Vec<u32> = (0..32).map(|i| ((i * 7 + 3) % 64) as u32).collect();
+
+    {
+        let mut inner = on_disk(super::lanes::direct_inner(), &root);
+        assert!(inner.design_b_bf16_enabled());
+        inner.activate_paged_seq(1).unwrap();
+        let prefix = inner.prime_prefix_state(&tokens, true, 32, &[], 0).unwrap();
+        let _ = inner
+            .paged_prefill(
+                &tokens,
+                &prefix,
+                crate::stream::Stream::default(crate::stream::DeviceType::Gpu),
+            )
+            .unwrap();
+        assert_eq!(inner.decoder.history.len(), 32);
+
+        // Capture a Design B rolling decode checkpoint at depth 32.
+        inner.maybe_capture_bf16_decode_checkpoint(1);
+        let cp_id = {
+            let entry = inner
+                .prefix_states
+                .store
+                .entries()
+                .find(|e| e.depth() == 32 && e.checkpoint())
+                .expect("rolling Design B checkpoint at depth 32 must be stored");
+            assert!(
+                entry.extra_keys().is_empty(),
+                "HybridStateStore::push_entry trims all-empty BF16 extra_keys to &[]"
+            );
+            entry.id()
+        };
+
+        // Promote on turn close: must NOT retire, must register blocks & land on SSD.
+        let retired_before = inner.prefix_states.counters.retired;
+        inner.finalize_paged_turn(true, 0);
+        assert_eq!(
+            inner.prefix_states.counters.retired, retired_before,
+            "turn-close promotion must not retire the Design B checkpoint"
+        );
+        let promoted = inner
+            .prefix_states
+            .store
+            .get(cp_id)
+            .expect("promoted Design B entry must remain in the store");
+        assert!(
+            !promoted.checkpoint(),
+            "promoted Design B entry must become durable Ordinary"
+        );
+        let adapter = inner.decoder.paged.as_ref().unwrap();
+        assert!(
+            promoted.chain().iter().all(|&h| adapter.prefix_cached(h)),
+            "all promoted Design B KV blocks must be registered in the prefix cache"
+        );
+
+        settle(&mut inner);
+
+        let landed = inner.prefix_states.store.get(cp_id).unwrap();
+        let copy = landed
+            .disk()
+            .expect("promoted Design B entry must have a disk copy after settle");
+        assert!(copy.landed && !copy.chain_owed);
+        assert!(
+            inner.disk.as_ref().unwrap().entry_ssd_intact(landed),
+            "entry_ssd_intact must return true for landed Design B entries with trimmed extra_keys"
+        );
+        assert_eq!(files(&root, "dflash2_state").len(), 1);
+    }
+
+    // Restart from SSD and verify a follow-up turn hits the promoted Design B state.
+    let mut follow_up = tokens.clone();
+    follow_up.extend_from_slice(&[5, 9, 13, 17]);
+    let mut restarted = on_disk(super::lanes::direct_inner(), &root);
+    assert_eq!(count(&restarted.telemetry.adopted), 1);
+    restarted.activate_paged_seq(2).unwrap();
+    let resumed = restarted
+        .prime_prefix_state(&follow_up, true, 32, &[], 0)
+        .unwrap();
+    assert_eq!(
+        resumed.cached, 32,
+        "follow-up turn after restart must hit the promoted Design B SSD state"
+    );
+    assert_eq!(count(&restarted.telemetry.disk_restored), 1);
+}
+
+/// Wave 5c regression: under saturated multi-worker concurrency (`open_turns`
+/// stays non-empty because peer `seq 2` remains open while `seq 1` finishes),
+/// `finalize_paged_turn` -> `close_prefix_turn_with_final` must:
+/// 1. expedite `seq 1`'s final state past `DELAY = 10s` on a persistent tier,
+/// 2. run `disk.step_now` immediately at turn close (never starving behind
+///    `open_turns`), so `DFlash2State` lands on SSD well before `DELAY`,
+/// 3. let `seq 1`'s state survive RAM eviction (demoting to disk-only instead
+///    of being deleted) and restore from SSD on a follow-up turn.
+#[test]
+fn saturated_concurrency_expedites_and_persists_final_state_without_waiting_for_idle_or_delay() {
+    use crate::engine::backend::PagedBackend;
+    use crate::engine::hybrid_scheduler::HybridSchedulerBackend;
+    if !crate::accelerator::cuda_ops_available() || crate::accelerator::host_has_metal() {
+        return;
+    }
+    let _host = memory::scoped_fixture_host();
+    let root = Root::new();
+    let mut inner = on_disk(super::lanes::direct_inner(), &root);
+    assert!(inner.design_b_bf16_enabled());
+    assert_eq!(
+        disk(&inner).delay,
+        prefix_disk::DELAY,
+        "test must keep the full 10s DELAY to verify expedite_point bypasses it"
+    );
+
+    // Open two concurrent scheduled turns so `open_turns` stays non-empty
+    // throughout `seq 1`'s close (simulating saturated conc=4 workers).
+    inner.scheduled_turn_opened(1);
+    inner.scheduled_turn_opened(2);
+    assert_eq!(inner.open_turns.len(), 2);
+
+    let tokens: Vec<u32> = (0..32).map(|i| ((i * 11 + 5) % 64) as u32).collect();
+    inner.activate_paged_seq(1).unwrap();
+    let prefix = inner.prime_prefix_state(&tokens, true, 32, &[], 0).unwrap();
+    let _ = inner
+        .paged_prefill(
+            &tokens,
+            &prefix,
+            crate::stream::Stream::default(crate::stream::DeviceType::Gpu),
+        )
+        .unwrap();
+    inner.maybe_capture_bf16_decode_checkpoint(1);
+    let cp_id = inner
+        .prefix_states
+        .store
+        .entries()
+        .find(|e| e.depth() == 32 && e.checkpoint())
+        .expect("rolling Design B checkpoint at depth 32 must exist")
+        .id();
+
+    // Close `seq 1` while peer `seq 2` stays open.
+    let started = Instant::now();
+    inner.scheduled_turn_closed(1);
+    assert!(
+        inner.open_turns.contains(&2) && !inner.open_turns.is_empty(),
+        "peer seq 2 must remain open while seq 1 closes"
+    );
+    inner.finalize_paged_turn(true, 0);
+
+    // Final state must be expedited and encoded immediately on turn close —
+    // without waiting 10s DELAY and without waiting for `open_turns` to empty.
+    assert!(
+        disk(&inner).encoded >= 1,
+        "turn close under active peer concurrency must expedite and start writing seq 1's final state immediately"
+    );
+
+    // Poll `step_disk_now` (NOT `flush_disk`) while `seq 2` remains open until
+    // the background writer lands both the state object and its KV chain.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut landed = false;
+    while Instant::now() < deadline {
+        inner.step_disk_now();
+        if let Some(entry) = inner.prefix_states.store.get(cp_id)
+            && entry
+                .disk()
+                .is_some_and(|copy| copy.landed && !copy.chain_owed)
+        {
+            landed = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        landed,
+        "seq 1's expedited final state must land on SSD without waiting for idle or flush_disk"
+    );
+    assert!(
+        started.elapsed() < prefix_disk::DELAY,
+        "state must land well before DELAY ({:?}), took {:?}",
+        prefix_disk::DELAY,
+        started.elapsed()
+    );
+    assert!(
+        !inner.open_turns.is_empty(),
+        "peer seq 2 must still be open when seq 1's state lands"
+    );
+    assert_eq!(files(&root, "dflash2_state").len(), 1);
+    assert!(
+        inner
+            .disk
+            .as_ref()
+            .unwrap()
+            .entry_ssd_intact(inner.prefix_states.store.get(cp_id).unwrap()),
+        "landed state must report intact on SSD"
+    );
+
+    // Evict `cp_id` from RAM (simulating peer pressure) and release seq 1's live row.
+    inner.prefix_states.release(cp_id);
+    inner.release_scheduled_recurrent_for(1);
+    let demoted = inner.prefix_states.store.get(cp_id).expect(
+        "SSD-landed state must demote to disk-only on RAM eviction instead of being deleted",
+    );
+    assert!(demoted.ram().is_none() && demoted.disk().is_some());
+
+    // Follow-up turn `seq 3` (still while `seq 2` is open!) must restore from SSD.
+    let mut follow_up = tokens.clone();
+    follow_up.extend_from_slice(&[5, 9, 13, 17]);
+    inner.activate_paged_seq(3).unwrap();
+    let resumed = inner
+        .prime_prefix_state(&follow_up, true, 32, &[], 0)
+        .unwrap();
+    assert_eq!(
+        resumed.cached, 32,
+        "follow-up turn after RAM eviction must restore seq 1's state from SSD"
+    );
+    assert_eq!(count(&inner.telemetry.disk_restored), 1);
+
+    inner.scheduled_turn_closed(2);
+}
+
+/// Codex Fix 2 regression: when Turn 2 closes while Turn 1's state write still
+/// owns `PrefixDisk`'s single staging buffer (and peer Turn 3 stays open
+/// decoding), Turn 2's expedited checkpoint stays queued at the front of
+/// `points` (`due <= now`). Once Turn 1 lands and returns `staging`, driving
+/// ONLY the active-CUDA `poll_disk_landings()` tick (without `step_disk_now`,
+/// `flush_disk`, or Turn 3 closing) must immediately dispatch Turn 2's queued
+/// checkpoint, land it intact on SSD, and let a follow-up turn restore from SSD.
+#[test]
+fn poll_landings_dispatches_queued_expedited_checkpoint_when_staging_returns() {
+    use crate::engine::backend::PagedBackend;
+    use crate::engine::hybrid_scheduler::HybridSchedulerBackend;
+    if !crate::accelerator::cuda_ops_available() || crate::accelerator::host_has_metal() {
+        return;
+    }
+    let _host = memory::scoped_fixture_host();
+    let root = Root::new();
+    let mut inner = on_disk(super::lanes::direct_inner(), &root);
+    assert!(inner.design_b_bf16_enabled());
+    assert_eq!(disk(&inner).delay, prefix_disk::DELAY);
+
+    // Three concurrent scheduled turns; peer `seq 3` stays open throughout.
+    inner.scheduled_turn_opened(1);
+    inner.scheduled_turn_opened(2);
+    inner.scheduled_turn_opened(3);
+
+    let tokens_1: Vec<u32> = (0..32).map(|i| ((i * 5 + 3) % 64) as u32).collect();
+    let tokens_2: Vec<u32> = (0..32).map(|i| ((i * 13 + 9) % 64) as u32).collect();
+
+    inner.activate_paged_seq(1).unwrap();
+    let p1 = inner
+        .prime_prefix_state(&tokens_1, true, 32, &[], 0)
+        .unwrap();
+    let _ = inner
+        .paged_prefill(
+            &tokens_1,
+            &p1,
+            crate::stream::Stream::default(crate::stream::DeviceType::Gpu),
+        )
+        .unwrap();
+    inner.maybe_capture_bf16_decode_checkpoint(1);
+    let cp_1 = inner
+        .prefix_states
+        .store
+        .entries()
+        .find(|e| e.depth() == 32 && e.checkpoint() && e.tokens() == tokens_1.as_slice())
+        .expect("Turn 1 rolling checkpoint must exist")
+        .id();
+
+    inner.activate_paged_seq(2).unwrap();
+    let p2 = inner
+        .prime_prefix_state(&tokens_2, true, 32, &[], 0)
+        .unwrap();
+    let _ = inner
+        .paged_prefill(
+            &tokens_2,
+            &p2,
+            crate::stream::Stream::default(crate::stream::DeviceType::Gpu),
+        )
+        .unwrap();
+    inner.maybe_capture_bf16_decode_checkpoint(2);
+    let cp_2 = inner
+        .prefix_states
+        .store
+        .entries()
+        .find(|e| e.depth() == 32 && e.checkpoint() && e.tokens() == tokens_2.as_slice())
+        .expect("Turn 2 rolling checkpoint must exist")
+        .id();
+
+    // Hold state landings so Turn 1 keeps `self.lane.staging` busy while Turn 2 closes.
+    disk_mut(&mut inner).hold_landings(true);
+
+    // Close Turn 1: encodes & starts writing `cp_1`, claiming `staging`.
+    inner.activate_paged_seq(1).unwrap();
+    inner.scheduled_turn_closed(1);
+    inner.finalize_paged_turn(true, 0);
+    assert_eq!(
+        disk(&inner).encoded,
+        1,
+        "Turn 1 close must claim staging and start writing cp_1"
+    );
+
+    // Close Turn 2 while `staging` is still held by Turn 1 and peer `seq 3` is open:
+    // `cp_2` must be expedited and queued at the front of `points` (`waiting == 1`).
+    inner.activate_paged_seq(2).unwrap();
+    inner.scheduled_turn_closed(2);
+    inner.finalize_paged_turn(true, 0);
+    assert_eq!(
+        disk(&inner).encoded,
+        1,
+        "Turn 2 close must leave cp_2 queued while Turn 1 holds staging"
+    );
+    assert_eq!(
+        count(&inner.telemetry.waiting),
+        2,
+        "waiting must account for in-flight cp_1 plus queued cp_2 in `points`"
+    );
+    assert!(
+        inner
+            .prefix_states
+            .store
+            .get(cp_2)
+            .unwrap()
+            .disk()
+            .is_none(),
+        "cp_2 must not have started writing while cp_1 holds staging"
+    );
+
+    // Wait until Turn 1's state + both KV blocks have finished writing to disk so
+    // releasing `hold_landings` delivers Turn 1's landing cleanly.
+    let kv_deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < kv_deadline && objects(&root) < 3 {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        objects(&root) >= 3,
+        "expected Turn 1 state + 2 KV blocks on disk before releasing landing"
+    );
+
+    // Release landings and drive ONLY `poll_disk_landings()` (the active-CUDA
+    // mid-decode tick path while peer `seq 3` remains open!).
+    disk_mut(&mut inner).hold_landings(false);
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(5);
+    let mut cp2_intact = false;
+    while Instant::now() < deadline {
+        inner.poll_disk_landings();
+        if let Some(entry) = inner.prefix_states.store.get(cp_2)
+            && entry
+                .disk()
+                .is_some_and(|copy| copy.landed && !copy.chain_owed)
+            && inner.disk.as_ref().unwrap().entry_ssd_intact(entry)
+        {
+            cp2_intact = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        cp2_intact,
+        "poll_disk_landings must dispatch queued cp_2 when Turn 1 returns staging and land it intact on SSD"
+    );
+    assert!(
+        started.elapsed() < prefix_disk::DELAY,
+        "cp_2 must dispatch and land well before DELAY ({:?}), took {:?}",
+        prefix_disk::DELAY,
+        started.elapsed()
+    );
+    assert_eq!(disk(&inner).encoded, 2);
+    assert_eq!(files(&root, "dflash2_state").len(), 2);
+    assert!(
+        inner.open_turns.contains(&3),
+        "peer seq 3 must remain open throughout"
+    );
+    assert!(
+        inner
+            .disk
+            .as_ref()
+            .unwrap()
+            .entry_ssd_intact(inner.prefix_states.store.get(cp_1).unwrap()),
+        "Turn 1's checkpoint must also report intact on SSD"
+    );
+
+    // Evict Turn 2 from RAM and verify a follow-up turn restores it from SSD.
+    inner.prefix_states.release(cp_2);
+    inner.release_scheduled_recurrent_for(2);
+    let demoted = inner
+        .prefix_states
+        .store
+        .get(cp_2)
+        .expect("Turn 2 SSD-landed state must demote to disk-only on RAM eviction");
+    assert!(demoted.ram().is_none() && demoted.disk().is_some());
+
+    let mut follow_up_2 = tokens_2.clone();
+    follow_up_2.extend_from_slice(&[7, 11, 15, 19]);
+    inner.activate_paged_seq(4).unwrap();
+    let resumed = inner
+        .prime_prefix_state(&follow_up_2, true, 32, &[], 0)
+        .unwrap();
+    assert_eq!(
+        resumed.cached, 32,
+        "follow-up turn must restore Turn 2's checkpoint from SSD after RAM eviction"
+    );
+    assert_eq!(count(&inner.telemetry.disk_restored), 1);
+
+    inner.scheduled_turn_closed(3);
+}
+
 /// Derive a `bf16/paged` safetensors fixture widened to production-width
 /// `linear_key_head_dim = 32` (divisible by `STATE_CODEC_BLOCK = 32`) so
 /// `cell_from_caches` exercises real block-32 symmetric INT8 + BF16 scale

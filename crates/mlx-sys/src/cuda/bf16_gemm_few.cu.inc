@@ -1,20 +1,20 @@
 R"cuda(
 #include <cuda_bf16.h>
 
-// High-bandwidth BF16 -> BF16 small-row (M in 1..=16) GEMM kernels.
+// High-bandwidth BF16 -> BF16 small-row (M in 1..=32) GEMM kernels.
 // Computes Y[M, N] = X[M, K] @ W[N, K]^T in FP32 accumulation, BF16 output.
 //
-// Three specialized paths cover the full M in 1..=16 range near the DRAM ceiling:
+// Three specialized paths cover the full M in 1..=32 range near the DRAM ceiling:
 // 1. M in 1..=3:
 //    `mlx_node_bf16_gemm_few_u4_2row<M_CAP, SPLIT_K>` (+ `_pair`)
 //    2-rows-per-warp, 4-warp/CTA (8 rows/CTA, 0 B SMEM) streaming uint4
 //    (ld.global.cs.v4.u32) sharing L1-cached X across both rows per warp,
 //    with 2x pipelined weight loads and optional Split-K for tiny N.
-// 2. M in 4..=8 (and fallback for sm < 80, K < 128, or K % 16 != 0):
+// 2. M == 4 (and fallback for sm < 80, K < 128, or K % 16 != 0):
 //    `mlx_node_bf16_gemm_few_u4<M_CAP, NUM_WARPS, SPLIT_K>` (+ `_pair`)
 //    1-row-per-warp streaming uint4 (0 B SMEM, 0 barriers) with optional Split-K.
-// 3. M in 9..=16 on sm_80+ with K >= 128 && K % 16 == 0:
-//    `mlx_node_bf16_gemm_few_mma<2, SPLIT_K>` (+ `_pair`)
+// 3. M in 5..=32 on sm_80+ with K >= 128 && K % 16 == 0:
+//    `mlx_node_bf16_gemm_few_mma<M_TILES, SPLIT_K>` (+ `_pair`)
 //    2-stage cp.async.cg + XOR-swizzled SMEM + m16n8k16 BF16 Tensor Cores
 //    with deterministic Split-K (+ vectorized float4->bf16x4 reduce kernel).
 
@@ -401,7 +401,7 @@ __global__ __launch_bounds__(128, 6) void mlx_node_bf16_gemm_few_u4_2row_pair(
 )cuda"
 R"cuda(
 // 2-stage cp.async.cg + XOR-swizzled SMEM + BF16 Tensor Core MMA (m16n8k16)
-// for M in 4..=16, sm_80+, K >= 128 && K % 16 == 0.
+// for M in 5..=32 (M_TILES in 1..=4), sm_80+, K >= 128 && K % 16 == 0.
 // BN = 16, K_TILE = 128 (8192 B SMEM for pipe, <= 8704 B for reduce).
 template <int M_TILES, bool SPLIT_K>
 __device__ __forceinline__ void bf16_gemm_few_mma_impl(
@@ -428,9 +428,10 @@ __device__ __forceinline__ void bf16_gemm_few_mma_impl(
   const int n_tiles_mine = tile_end - tile_start;
   const size_t w_stride_u4 = static_cast<size_t>(K) >> 3;
 
+  constexpr int REDUCE_M = (M_TILES == 1) ? 8 : 16;
   union SharedBuf {
     uint4 w[2][16][16];  // 8192 B (XOR swizzled, 0 bank conflicts)
-    float reduce[8][M_TILES * 8][17];
+    float reduce[8][REDUCE_M][17];
   };
   __shared__ SharedBuf sh;
 
@@ -441,19 +442,19 @@ __device__ __forceinline__ void bf16_gemm_few_mma_impl(
   const uint4* w_load_ptr =
       reinterpret_cast<const uint4*>(W) + static_cast<size_t>(ld_r) * w_stride_u4 + ld_col;
 
-  const bool valid_m0 = (g < M);
-  [[maybe_unused]] const bool valid_m1 = (M_TILES == 2) && (g + 8 < M);
-  const nv_bfloat16* x0_row = X + static_cast<size_t>(valid_m0 ? g : 0) * static_cast<size_t>(K);
-  [[maybe_unused]] const nv_bfloat16* x1_row =
-      X + static_cast<size_t>(valid_m1 ? (g + 8) : 0) * static_cast<size_t>(K);
-
   const int col_u4 = warp * 2 + (t >> 1);
   const int half_u2 = t & 1;
   const int swz_r0 = col_u4 ^ g;
   const int swz_r1 = col_u4 ^ (g + 8);
 
-  float total0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-  [[maybe_unused]] float total1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  float total[M_TILES][4];
+#pragma unroll
+  for (int mt = 0; mt < M_TILES; ++mt) {
+    total[mt][0] = 0.0f;
+    total[mt][1] = 0.0f;
+    total[mt][2] = 0.0f;
+    total[mt][3] = 0.0f;
+  }
 
   if (n_tiles_mine > 0) {
     bf16f_cp_async16_cg(
@@ -477,19 +478,16 @@ __device__ __forceinline__ void bf16_gemm_few_mma_impl(
       const uint2 w1 =
           reinterpret_cast<const uint2*>(&sh.w[cur][g + 8][swz_r1])[half_u2];
       const int k_off = (tile_start + i) * 128 + warp * 16 + t * 4;
-      const uint2 xb0 = valid_m0
-          ? *reinterpret_cast<const uint2*>(x0_row + k_off)
-          : make_uint2(0, 0);
-      bf16f_mma_m16n8k16(
-          total0[0], total0[1], total0[2], total0[3],
-          w0.x, w1.x, w0.y, w1.y, xb0.x, xb0.y);
-      if constexpr (M_TILES == 2) {
-        const uint2 xb1 = valid_m1
-            ? *reinterpret_cast<const uint2*>(x1_row + k_off)
+#pragma unroll
+      for (int mt = 0; mt < M_TILES; ++mt) {
+        const int m_idx = mt * 8 + g;
+        const uint2 xb = (m_idx < M)
+            ? *reinterpret_cast<const uint2*>(
+                  X + static_cast<size_t>(m_idx) * static_cast<size_t>(K) + k_off)
             : make_uint2(0, 0);
         bf16f_mma_m16n8k16(
-            total1[0], total1[1], total1[2], total1[3],
-            w0.x, w1.x, w0.y, w1.y, xb1.x, xb1.y);
+            total[mt][0], total[mt][1], total[mt][2], total[mt][3],
+            w0.x, w1.x, w0.y, w1.y, xb.x, xb.y);
       }
 
       if (i + 1 < n_tiles_mine) {
@@ -510,52 +508,60 @@ __device__ __forceinline__ void bf16_gemm_few_mma_impl(
           *reinterpret_cast<const uint2*>(W + static_cast<size_t>(r0) * K + k_off);
       const uint2 w1 =
           *reinterpret_cast<const uint2*>(W + static_cast<size_t>(r1) * K + k_off);
-      const uint2 xb0 = valid_m0
-          ? *reinterpret_cast<const uint2*>(x0_row + k_off)
-          : make_uint2(0, 0);
-      bf16f_mma_m16n8k16(
-          total0[0], total0[1], total0[2], total0[3],
-          w0.x, w1.x, w0.y, w1.y, xb0.x, xb0.y);
-      if constexpr (M_TILES == 2) {
-        const uint2 xb1 = valid_m1
-            ? *reinterpret_cast<const uint2*>(x1_row + k_off)
+#pragma unroll
+      for (int mt = 0; mt < M_TILES; ++mt) {
+        const int m_idx = mt * 8 + g;
+        const uint2 xb = (m_idx < M)
+            ? *reinterpret_cast<const uint2*>(
+                  X + static_cast<size_t>(m_idx) * static_cast<size_t>(K) + k_off)
             : make_uint2(0, 0);
         bf16f_mma_m16n8k16(
-            total1[0], total1[1], total1[2], total1[3],
-            w0.x, w1.x, w0.y, w1.y, xb1.x, xb1.y);
+            total[mt][0], total[mt][1], total[mt][2], total[mt][3],
+            w0.x, w1.x, w0.y, w1.y, xb.x, xb.y);
       }
     }
   }
   __syncthreads();
 
-  sh.reduce[warp][2 * t][g] = total0[0];
-  sh.reduce[warp][2 * t + 1][g] = total0[1];
-  sh.reduce[warp][2 * t][g + 8] = total0[2];
-  sh.reduce[warp][2 * t + 1][g + 8] = total0[3];
-  if constexpr (M_TILES == 2) {
-    sh.reduce[warp][8 + 2 * t][g] = total1[0];
-    sh.reduce[warp][8 + 2 * t + 1][g] = total1[1];
-    sh.reduce[warp][8 + 2 * t][g + 8] = total1[2];
-    sh.reduce[warp][8 + 2 * t + 1][g + 8] = total1[3];
-  }
-  __syncthreads();
-
-  for (int idx = tid; idx < M * 16; idx += 256) {
-    const int m = idx >> 4;
-    const int n_local = idx & 15;
-    const int n_col = row0 + n_local;
-    if (n_col < N) {
-      float sum = 0.0f;
 #pragma unroll
-      for (int ww = 0; ww < 8; ++ww) {
-        sum += sh.reduce[ww][m][n_local];
+  for (int mt_base = 0; mt_base < M_TILES; mt_base += 2) {
+    if (mt_base > 0) {
+      __syncthreads();
+    }
+    sh.reduce[warp][2 * t][g] = total[mt_base][0];
+    sh.reduce[warp][2 * t + 1][g] = total[mt_base][1];
+    sh.reduce[warp][2 * t][g + 8] = total[mt_base][2];
+    sh.reduce[warp][2 * t + 1][g + 8] = total[mt_base][3];
+    if constexpr (M_TILES > 1) {
+      if (mt_base + 1 < M_TILES) {
+        sh.reduce[warp][8 + 2 * t][g] = total[mt_base + 1][0];
+        sh.reduce[warp][8 + 2 * t + 1][g] = total[mt_base + 1][1];
+        sh.reduce[warp][8 + 2 * t][g + 8] = total[mt_base + 1][2];
+        sh.reduce[warp][8 + 2 * t + 1][g + 8] = total[mt_base + 1][3];
       }
-      if constexpr (SPLIT_K) {
-        reinterpret_cast<float*>(Y)[(static_cast<size_t>(split_idx) * M + m) * N + n_col] =
-            sum;
-      } else {
-        reinterpret_cast<nv_bfloat16*>(Y)[static_cast<size_t>(m) * N + n_col] =
-            __float2bfloat16_rn(sum);
+    }
+    __syncthreads();
+
+    const int m_base = mt_base * 8;
+    const int m_chunk = (M - m_base < 16) ? (M - m_base) : 16;
+    for (int idx = tid; idx < m_chunk * 16; idx += 256) {
+      const int ml = idx >> 4;
+      const int m = m_base + ml;
+      const int n_local = idx & 15;
+      const int n_col = row0 + n_local;
+      if (n_col < N) {
+        float sum = 0.0f;
+#pragma unroll
+        for (int ww = 0; ww < 8; ++ww) {
+          sum += sh.reduce[ww][ml][n_local];
+        }
+        if constexpr (SPLIT_K) {
+          reinterpret_cast<float*>(Y)[(static_cast<size_t>(split_idx) * M + m) * N + n_col] =
+              sum;
+        } else {
+          reinterpret_cast<nv_bfloat16*>(Y)[static_cast<size_t>(m) * N + n_col] =
+              __float2bfloat16_rn(sum);
+        }
       }
     }
   }
@@ -563,7 +569,8 @@ __device__ __forceinline__ void bf16_gemm_few_mma_impl(
 
 // Grid: dim3((N + 15) / 16, split_k), Block: dim3(32, 8).
 template <int M_TILES, bool SPLIT_K>
-__global__ __launch_bounds__(256, M_TILES == 1 ? 4 : 3) void mlx_node_bf16_gemm_few_mma(
+__global__ __launch_bounds__(256, M_TILES == 1 ? 4 : (M_TILES == 2 ? 3 : 2))
+void mlx_node_bf16_gemm_few_mma(
     const nv_bfloat16* __restrict__ X,
     const nv_bfloat16* __restrict__ W,
     void* __restrict__ Y,
@@ -577,7 +584,8 @@ __global__ __launch_bounds__(256, M_TILES == 1 ? 4 : 3) void mlx_node_bf16_gemm_
 // Batched 2-matrix BF16 Tensor Core MMA kernel.
 // Grid: dim3((N + 15) / 16, split_k, 2), Block: dim3(32, 8).
 template <int M_TILES, bool SPLIT_K>
-__global__ __launch_bounds__(256, M_TILES == 1 ? 4 : 3) void mlx_node_bf16_gemm_few_mma_pair(
+__global__ __launch_bounds__(256, M_TILES == 1 ? 4 : (M_TILES == 2 ? 3 : 2))
+void mlx_node_bf16_gemm_few_mma_pair(
     const nv_bfloat16* __restrict__ X0,
     const nv_bfloat16* __restrict__ W0,
     void* __restrict__ Y0,

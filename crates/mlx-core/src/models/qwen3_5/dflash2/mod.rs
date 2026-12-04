@@ -1371,8 +1371,19 @@ impl DFlash2Model {
             && (has_traced || compile_embedded)
             && is_greedy_temperature(temperature)
             && gpu_compile;
-        let compile_body = !has_traced && !compile_embedded && gpu_compile;
-        let compile = compile_full || compile_body;
+        let compile_sampled_lattice = !compile_full
+            && gpu_compile
+            && crate::accelerator::cuda_ops_available()
+            && !is_greedy_temperature(temperature)
+            && (has_traced || compile_embedded)
+            && head_len == max_len
+            && confidence.is_none();
+        let compile_body = if crate::accelerator::cuda_ops_available() {
+            !compile_full && !compile_sampled_lattice && gpu_compile
+        } else {
+            !has_traced && !compile_embedded && gpu_compile
+        };
+        let compile = compile_full || compile_sampled_lattice || compile_body;
         // Only full proposals compile: a budget-limited tail would otherwise
         // pay for a new graph used once. The first full proposal runs eager
         // and is explicitly evaluated below before prepared becomes true, so
@@ -1431,13 +1442,75 @@ impl DFlash2Model {
                     }
                 }
             }
+        } else if compile_sampled_lattice && self.compiled.prepared.load(Ordering::Relaxed) {
+            if let Some((target_embedding, target_lm_head)) = target.traced() {
+                match self.propose_tree_lattice_compiled(
+                    target_embedding,
+                    target_lm_head,
+                    draft_head.as_ref(),
+                    context,
+                    &block,
+                ) {
+                    Ok(Some((candidates, scores))) => {
+                        return self.selector.select_from_lattice(
+                            &candidates,
+                            &scores,
+                            head_len,
+                            temperature,
+                            device_path,
+                            None,
+                            rng,
+                        );
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        self.compiled.disabled.store(true, Ordering::Relaxed);
+                        return Err(error);
+                    }
+                }
+            } else if compile_embedded {
+                let embedded = self.apply_mask_embedding(target.embed(&block, &ids)?)?;
+                let compiled_res = if let Some(head) = EmbeddedLmHead::from_target(target) {
+                    self.propose_tree_lattice_compiled_embedded(
+                        &embedded,
+                        anchor,
+                        head,
+                        draft_head.as_ref(),
+                        context,
+                    )
+                } else {
+                    Ok(None)
+                };
+                match compiled_res {
+                    Ok(Some((candidates, scores))) => {
+                        return self.selector.select_from_lattice(
+                            &candidates,
+                            &scores,
+                            head_len,
+                            temperature,
+                            device_path,
+                            None,
+                            rng,
+                        );
+                    }
+                    Ok(None) => {
+                        pre_embedded = Some(embedded);
+                    }
+                    Err(error) => {
+                        self.compiled.disabled.store(true, Ordering::Relaxed);
+                        return Err(error);
+                    }
+                }
+            }
         }
         let query_base = context.logical_len;
         let embedded = match pre_embedded {
             Some(e) => e,
             None => self.apply_mask_embedding(target.embed(&block, &ids)?)?,
         };
-        let compiled_hidden = if compile_body && self.compiled.prepared.load(Ordering::Relaxed) {
+        let compiled_hidden = if (compile_body || compile_sampled_lattice)
+            && self.compiled.prepared.load(Ordering::Relaxed)
+        {
             match self.forward_embedded_compiled(&embedded, context) {
                 Ok(h) => h,
                 Err(error) => {
@@ -1494,7 +1567,7 @@ impl DFlash2Model {
                     MxArray::eval_arrays(&[ids])?;
                     self.compiled.prepared.store(true, Ordering::Relaxed);
                 }
-                SelectorPath::Host(_) if compile_body => {
+                SelectorPath::Host(_) if compile_body || compile_sampled_lattice => {
                     self.compiled.prepared.store(true, Ordering::Relaxed);
                 }
                 SelectorPath::Host(_) => {}

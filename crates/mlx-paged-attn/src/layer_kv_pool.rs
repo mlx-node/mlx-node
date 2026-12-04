@@ -578,8 +578,11 @@ fn plan_block_moves(moves: &[(u32, u32)]) -> Result<(Vec<MoveStep>, bool), Strin
 pub type BlockUpload<'a> = (u32, Vec<(&'a [u8], &'a [u8])>);
 
 /// Maximum retained Metal staging allocation per pool, across both K and V
-/// buffers. Zero off macOS: CUDA restores directly via `mlx_cuda_kv_copy_h2d_batch`
-/// without retaining a dedicated device staging buffer.
+/// buffers. Zero off macOS: CUDA's batched KV copier (`mlx_cuda_kv_copy_d2h_batch`
+/// / `mlx_cuda_kv_copy_h2d_batch`) uses a single process-shared bounded chunk
+/// staging buffer (`<= 8 MiB` pinned host + `<= 8 MiB` device, `<= 16 MiB` total,
+/// plus `<= 384 KiB` descriptors, released on `mlx_clear_cache()`), which is
+/// covered by the runtime reserve rather than a per-pool staging allocation.
 #[cfg(target_os = "macos")]
 pub const RESTORE_STAGING_BYTES: u64 = 64 << 20;
 #[cfg(not(target_os = "macos"))]
@@ -7918,6 +7921,12 @@ mod ktm_tests;
 mod cuda_tests {
     use super::*;
 
+    static CUDA_TEST_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn cuda_test_guard() -> std::sync::MutexGuard<'static, ()> {
+        CUDA_TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn cuda() -> bool {
         unsafe { mlx_sys::mlx_cuda_is_available() }
     }
@@ -8104,6 +8113,7 @@ mod cuda_tests {
 
     #[test]
     fn cuda_alloc_shapes_dtypes_and_zero_init_all_layouts() {
+        let _serial = cuda_test_guard();
         if !cuda() {
             eprintln!(
                 "skipping cuda_alloc_shapes_dtypes_and_zero_init_all_layouts: CUDA unavailable"
@@ -8306,6 +8316,7 @@ mod cuda_tests {
 
     #[test]
     fn cuda_host_io_roundtrip_and_validation() {
+        let _serial = cuda_test_guard();
         if !cuda() {
             eprintln!("skipping cuda_host_io_roundtrip_and_validation: CUDA unavailable");
             return;
@@ -8447,6 +8458,7 @@ mod cuda_tests {
 
     #[test]
     fn cuda_grow_to_preserves_old_zeroes_new_and_recovers_partial_failure() {
+        let _serial = cuda_test_guard();
         if !cuda() {
             eprintln!(
                 "skipping cuda_grow_to_preserves_old_zeroes_new_and_recovers_partial_failure: CUDA unavailable"
@@ -8531,6 +8543,7 @@ mod cuda_tests {
 
     #[test]
     fn cuda_move_blocks_handles_chains_cycles_and_shrink_to() {
+        let _serial = cuda_test_guard();
         if !cuda() {
             eprintln!(
                 "skipping cuda_move_blocks_handles_chains_cycles_and_shrink_to: CUDA unavailable"
@@ -8635,6 +8648,7 @@ mod cuda_tests {
 
     #[test]
     fn cuda_raw_handles_survive_grow_shrink_and_pool_drop() {
+        let _serial = cuda_test_guard();
         if !cuda() {
             eprintln!(
                 "skipping cuda_raw_handles_survive_grow_shrink_and_pool_drop: CUDA unavailable"
@@ -8711,6 +8725,7 @@ mod cuda_tests {
 
     #[test]
     fn cuda_external_pool_does_not_inflate_mlx_active_memory() {
+        let _serial = cuda_test_guard();
         if !cuda() {
             eprintln!(
                 "skipping cuda_external_pool_does_not_inflate_mlx_active_memory: CUDA unavailable"
@@ -8763,6 +8778,7 @@ mod cuda_tests {
 
     #[test]
     fn cuda_grow_and_shrink_stay_within_governor_admitted_peak() {
+        let _serial = cuda_test_guard();
         if !cuda() {
             eprintln!(
                 "skipping cuda_grow_and_shrink_stay_within_governor_admitted_peak: CUDA unavailable"
@@ -8887,6 +8903,7 @@ mod cuda_tests {
 
     #[test]
     fn cuda_batched_resize_partial_failure_and_mid_batch_oom_recovery() {
+        let _serial = cuda_test_guard();
         if !cuda() {
             eprintln!(
                 "skipping cuda_batched_resize_partial_failure_and_mid_batch_oom_recovery: CUDA unavailable"
@@ -8994,5 +9011,177 @@ mod cuda_tests {
         for (b, seed) in seeds.iter().enumerate() {
             assert_eq!(&pool.read_block_all_layers(b as u32).unwrap(), seed);
         }
+    }
+
+    #[test]
+    fn cuda_kv_staging_bounded_multi_chunk_and_released_on_clear_cache() {
+        let _serial = cuda_test_guard();
+        if !cuda() {
+            eprintln!(
+                "skipping cuda_kv_staging_bounded_multi_chunk_and_released_on_clear_cache: CUDA unavailable"
+            );
+            return;
+        }
+
+        // Start from a clean state.
+        unsafe { mlx_sys::mlx_clear_cache() };
+        assert_eq!(
+            unsafe { mlx_sys::mlx_cuda_kv_staging_bytes() },
+            0,
+            "staging bytes must be 0 after mlx_clear_cache()"
+        );
+
+        // 12 layers x 32 blocks x 2 sides x 2 kv_heads x 32 block_size x 256 head_size x 2 B
+        // = 24 MiB total across 768 ops (> 16 MiB, forcing 3x 8 MiB chunks in both H2D & D2H).
+        const LAYERS: usize = 12;
+        const BLOCKS: usize = 32;
+        const STAGING_LIMIT: usize = (16 << 20) + (1 << 20);
+
+        let pool = LayerKVPool::new(
+            vllm_config(LAYERS as u32, 32, 2, 256),
+            BLOCKS as u32,
+            BLOCKS as u32,
+            MetalDtype::BFloat16,
+        )
+        .unwrap();
+        assert_eq!(pool.total_bytes(), 24 << 20);
+        let (k_len, v_len) = pool.block_blob_bytes().unwrap();
+        let (k_len, v_len) = (k_len as usize, v_len as usize);
+        let block_total = LAYERS * (k_len + v_len);
+        assert_eq!(BLOCKS * block_total, 24 << 20);
+
+        let seeds: Vec<Vec<BlockLayerBytes>> = (0..BLOCKS)
+            .map(|b| distinct_block(b, LAYERS, k_len, v_len))
+            .collect();
+        let uploads: Vec<BlockUpload<'_>> = seeds
+            .iter()
+            .enumerate()
+            .map(|(b, p)| upload(b as u32, p))
+            .collect();
+
+        // 1. Multi-chunk 24 MiB H2D upload.
+        pool.write_blocks_all_layers(&uploads).unwrap();
+        let staging_after_h2d = unsafe { mlx_sys::mlx_cuda_kv_staging_bytes() };
+        assert!(
+            staging_after_h2d > 0 && staging_after_h2d <= STAGING_LIMIT,
+            "H2D staging bytes {staging_after_h2d} must be in (0, {STAGING_LIMIT}]"
+        );
+
+        // 2. Multi-chunk 24 MiB D2H readback and bit-exact verification.
+        let all_ids: Vec<u32> = (0..BLOCKS as u32).collect();
+        let mut expected_flat = Vec::with_capacity(24 << 20);
+        for block in &seeds {
+            for (k, v) in block {
+                expected_flat.extend_from_slice(k);
+                expected_flat.extend_from_slice(v);
+            }
+        }
+        let mut actual_flat = vec![0x5Au8; expected_flat.len()];
+        pool.read_blocks_all_layers_into(&all_ids, &mut actual_flat)
+            .unwrap();
+        assert_eq!(
+            actual_flat, expected_flat,
+            "24 MiB multi-chunk H2D -> D2H round-trip mismatch"
+        );
+        let staging_after_d2h = unsafe { mlx_sys::mlx_cuda_kv_staging_bytes() };
+        assert!(
+            staging_after_d2h > 0 && staging_after_d2h <= STAGING_LIMIT,
+            "D2H staging bytes {staging_after_d2h} must be in (0, {STAGING_LIMIT}]"
+        );
+
+        // 3. Multi-chunk descriptor cap check (> kKvMaxDescsPerChunk = 8192 ops).
+        //    Layer 0 K plane is 32 * 32 KiB = 1 MiB; copy 9000 distinct 64-byte slices (576 KiB).
+        const DESC_OPS: usize = 9_000;
+        const SLICE_LEN: usize = 64;
+        let k0_raw = pool.key_cache_array_raw(0).unwrap();
+        let src_buf: Vec<u8> = (0..DESC_OPS * SLICE_LEN)
+            .map(|i| ((i * 29 + 17) % 251) as u8)
+            .collect();
+        let mut dst_buf = vec![0xA5u8; DESC_OPS * SLICE_LEN];
+        let dsts = vec![k0_raw; DESC_OPS];
+        let srcs_const = vec![k0_raw as *const mlx_sys::mlx_array; DESC_OPS];
+        let offsets: Vec<usize> = (0..DESC_OPS).map(|i| i * SLICE_LEN).collect();
+        let lens = vec![SLICE_LEN; DESC_OPS];
+        let host_srcs: Vec<*const std::ffi::c_void> = (0..DESC_OPS)
+            .map(|i| unsafe { src_buf.as_ptr().add(i * SLICE_LEN) as *const std::ffi::c_void })
+            .collect();
+        let host_dsts: Vec<*mut std::ffi::c_void> = (0..DESC_OPS)
+            .map(|i| unsafe { dst_buf.as_mut_ptr().add(i * SLICE_LEN) as *mut std::ffi::c_void })
+            .collect();
+        let ok_h2d = unsafe {
+            mlx_sys::mlx_cuda_kv_copy_h2d_batch(
+                dsts.as_ptr(),
+                offsets.as_ptr(),
+                host_srcs.as_ptr(),
+                lens.as_ptr(),
+                DESC_OPS,
+            )
+        };
+        assert!(ok_h2d, "9000-op H2D descriptor-chunked copy failed");
+        let ok_d2h = unsafe {
+            mlx_sys::mlx_cuda_kv_copy_d2h_batch(
+                srcs_const.as_ptr(),
+                offsets.as_ptr(),
+                host_dsts.as_ptr(),
+                lens.as_ptr(),
+                DESC_OPS,
+            )
+        };
+        assert!(ok_d2h, "9000-op D2H descriptor-chunked copy failed");
+        unsafe { mlx_sys::mlx_array_delete(k0_raw) };
+        assert_eq!(
+            dst_buf, src_buf,
+            "9000-op descriptor-chunked round-trip mismatch"
+        );
+        let staging_after_descs = unsafe { mlx_sys::mlx_cuda_kv_staging_bytes() };
+        assert!(
+            staging_after_descs <= STAGING_LIMIT,
+            "staging bytes after 9000-op batch ({staging_after_descs}) exceeded {STAGING_LIMIT}"
+        );
+
+        // 4. mlx_clear_cache() must release all staging buffers back to 0.
+        unsafe { mlx_sys::mlx_clear_cache() };
+        assert_eq!(
+            unsafe { mlx_sys::mlx_cuda_kv_staging_bytes() },
+            0,
+            "mlx_clear_cache() must release CUDA KV staging buffers"
+        );
+
+        // 5. Re-allocation after release must still pass bit-exact round-trip.
+        let check_ids = [31u32, 15, 7, 0];
+        let fresh: Vec<Vec<BlockLayerBytes>> = check_ids
+            .iter()
+            .enumerate()
+            .map(|(i, _)| distinct_block(100 + i, LAYERS, k_len, v_len))
+            .collect();
+        let fresh_uploads: Vec<BlockUpload<'_>> = check_ids
+            .iter()
+            .zip(fresh.iter())
+            .map(|(&id, p)| upload(id, p))
+            .collect();
+        pool.write_blocks_all_layers(&fresh_uploads).unwrap();
+
+        let mut expected_post = Vec::with_capacity(check_ids.len() * block_total);
+        for block in &fresh {
+            for (k, v) in block {
+                expected_post.extend_from_slice(k);
+                expected_post.extend_from_slice(v);
+            }
+        }
+        let mut actual_post = vec![0x3Cu8; expected_post.len()];
+        pool.read_blocks_all_layers_into(&check_ids, &mut actual_post)
+            .unwrap();
+        assert_eq!(
+            actual_post, expected_post,
+            "post-clear H2D -> D2H round-trip mismatch"
+        );
+        let staging_post = unsafe { mlx_sys::mlx_cuda_kv_staging_bytes() };
+        assert!(
+            staging_post > 0 && staging_post <= STAGING_LIMIT,
+            "post-clear staging bytes {staging_post} must be in (0, {STAGING_LIMIT}]"
+        );
+
+        unsafe { mlx_sys::mlx_clear_cache() };
+        assert_eq!(unsafe { mlx_sys::mlx_cuda_kv_staging_bytes() }, 0);
     }
 }

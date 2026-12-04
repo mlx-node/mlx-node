@@ -5,6 +5,7 @@
 #include "mlx/primitives.h"
 
 #include <mutex>
+#include <optional>
 #include <unordered_map>
 
 namespace mlx::core {
@@ -665,12 +666,14 @@ private:
 class GdnDeferredStepCuda : public Primitive {
 public:
   GdnDeferredStepCuda(
-      Stream stream, int prev_keep, float eps, bool tiled, bool sigmoid_gate)
+      Stream stream, int prev_keep, float eps, bool tiled, bool sigmoid_gate,
+      bool has_dst = false)
       : Primitive(stream),
         prev_keep_(prev_keep),
         eps_(eps),
         tiled_(tiled),
-        sigmoid_gate_(sigmoid_gate) {}
+        sigmoid_gate_(sigmoid_gate),
+        has_dst_(has_dst) {}
 
   void eval_cpu(const std::vector<array>&, std::vector<array>&) override {
     throw std::runtime_error("GDN deferred step CUDA requires a GPU");
@@ -699,6 +702,8 @@ public:
         ? cu::ensure_row_contiguous_aligned<2>(inputs[7], stream(), encoder)
         : cu::ensure_row_contiguous_aligned<4>(inputs[7], stream(), encoder);
 
+    std::vector<const array*> non_state_prepared{&q, &k, &v, &g, &beta, &z, &w};
+
     encoder.set_input_array(q);
     encoder.set_input_array(k);
     encoder.set_input_array(v);
@@ -723,23 +728,29 @@ public:
 
     int prev_stride = 0;
     bool prev_beta_bf16 = true;
+    std::optional<array> pk_opt, pv_opt, pg_opt, pbeta_opt;
     if (prev_keep_ > 0) {
-      array pk = cu::ensure_row_contiguous_aligned<8>(inputs[8], stream(), encoder);
-      array pv = cu::ensure_row_contiguous_aligned<8>(inputs[9], stream(), encoder);
-      array pg = cu::ensure_row_contiguous_aligned<4>(inputs[10], stream(), encoder);
-      array pbeta = inputs[11].dtype() == bfloat16
-          ? cu::ensure_row_contiguous_aligned<2>(inputs[11], stream(), encoder)
-          : cu::ensure_row_contiguous_aligned<4>(inputs[11], stream(), encoder);
-      encoder.set_input_array(pk);
-      encoder.set_input_array(pv);
-      encoder.set_input_array(pg);
-      encoder.set_input_array(pbeta);
-      args.append(pk);
-      args.append(pv);
-      args.append(pg);
-      args.append(pbeta);
-      prev_stride = pv.shape(1);
-      prev_beta_bf16 = (pbeta.dtype() == bfloat16);
+      pk_opt.emplace(cu::ensure_row_contiguous_aligned<8>(inputs[8], stream(), encoder));
+      pv_opt.emplace(cu::ensure_row_contiguous_aligned<8>(inputs[9], stream(), encoder));
+      pg_opt.emplace(cu::ensure_row_contiguous_aligned<4>(inputs[10], stream(), encoder));
+      pbeta_opt.emplace(
+          inputs[11].dtype() == bfloat16
+              ? cu::ensure_row_contiguous_aligned<2>(inputs[11], stream(), encoder)
+              : cu::ensure_row_contiguous_aligned<4>(inputs[11], stream(), encoder));
+      non_state_prepared.push_back(&*pk_opt);
+      non_state_prepared.push_back(&*pv_opt);
+      non_state_prepared.push_back(&*pg_opt);
+      non_state_prepared.push_back(&*pbeta_opt);
+      encoder.set_input_array(*pk_opt);
+      encoder.set_input_array(*pv_opt);
+      encoder.set_input_array(*pg_opt);
+      encoder.set_input_array(*pbeta_opt);
+      args.append(*pk_opt);
+      args.append(*pv_opt);
+      args.append(*pg_opt);
+      args.append(*pbeta_opt);
+      prev_stride = pv_opt->shape(1);
+      prev_beta_bf16 = (pbeta_opt->dtype() == bfloat16);
     } else {
       args.append<CUdeviceptr>(0);
       args.append<CUdeviceptr>(0);
@@ -757,7 +768,49 @@ public:
 
     if (prev_keep_ > 0) {
       auto& out_state = outputs[1];
-      out_state.set_data(cu::malloc_async(out_state.nbytes(), encoder));
+      if (has_dst_) {
+        constexpr size_t dst_idx = 12;
+        if (inputs.size() <= dst_idx) {
+          throw std::invalid_argument(
+              "GdnDeferredStepCuda: missing state_dst input");
+        }
+        const auto& dst_in = inputs[dst_idx];
+        if (!dst_in.flags().row_contiguous ||
+            dst_in.shape() != inputs[5].shape() ||
+            dst_in.dtype() != float32 || dst_in.buffer().ptr() == nullptr ||
+            (reinterpret_cast<uintptr_t>(gpu_ptr<void>(dst_in)) & 15) != 0) {
+          throw std::invalid_argument(
+              "GdnDeferredStepCuda: state_dst must be row-contiguous and 16B-aligned");
+        }
+        const void* dst_buf = dst_in.buffer().ptr();
+        for (size_t i = 0; i < dst_idx; ++i) {
+          if (i == 5) {
+            continue;
+          }
+          if (dst_buf == inputs[i].buffer().ptr()) {
+            throw std::invalid_argument(
+                "GdnDeferredStepCuda: state_dst aliases a non-state input buffer");
+          }
+        }
+        for (const array* prepared : non_state_prepared) {
+          if (dst_buf == prepared->buffer().ptr()) {
+            throw std::invalid_argument(
+                "GdnDeferredStepCuda: state_dst aliases a non-state input buffer");
+          }
+        }
+        if ((dst_buf == state_base.buffer().ptr() &&
+             gpu_ptr<void>(dst_in) != gpu_ptr<void>(state_base)) ||
+            (dst_buf == inputs[5].buffer().ptr() &&
+             gpu_ptr<void>(dst_in) != gpu_ptr<void>(inputs[5]))) {
+          throw std::invalid_argument(
+              "GdnDeferredStepCuda: state_dst partially overlaps state_base buffer");
+        }
+        // `out_state` aliases `dst_in`; set_output_array tracks the dependency
+        // without double-counting the state buffer in bytes_in_graph_.
+        out_state.copy_shared_buffer(dst_in);
+      } else {
+        out_state.set_data(cu::malloc_async(out_state.nbytes(), encoder));
+      }
       encoder.set_output_array(out_state);
       args.append(out_state);
     } else {
@@ -796,7 +849,8 @@ public:
   bool is_equivalent(const Primitive& other) const override {
     const auto* rhs = dynamic_cast<const GdnDeferredStepCuda*>(&other);
     return rhs && rhs->prev_keep_ == prev_keep_ && rhs->eps_ == eps_ &&
-        rhs->tiled_ == tiled_ && rhs->sigmoid_gate_ == sigmoid_gate_;
+        rhs->tiled_ == tiled_ && rhs->sigmoid_gate_ == sigmoid_gate_ &&
+        rhs->has_dst_ == has_dst_;
   }
   std::vector<Shape> output_shapes(const std::vector<array>& inputs) override {
     const auto& v = inputs[2];
@@ -812,19 +866,21 @@ private:
   float eps_;
   bool tiled_;
   bool sigmoid_gate_;
+  bool has_dst_;
 };
 
 class GdnTreeStepCuda : public Primitive {
 public:
   GdnTreeStepCuda(
       Stream stream, int prev_keep, bool has_prev_indices, float eps,
-      bool tiled, bool sigmoid_gate)
+      bool tiled, bool sigmoid_gate, bool has_dst = false)
       : Primitive(stream),
         prev_keep_(prev_keep),
         has_prev_indices_(has_prev_indices),
         eps_(eps),
         tiled_(tiled),
-        sigmoid_gate_(sigmoid_gate) {}
+        sigmoid_gate_(sigmoid_gate),
+        has_dst_(has_dst) {}
 
   void eval_cpu(const std::vector<array>&, std::vector<array>&) override {
     throw std::runtime_error("GDN tree step CUDA requires a GPU");
@@ -854,6 +910,9 @@ public:
         : cu::ensure_row_contiguous_aligned<4>(inputs[7], stream(), encoder);
     array parent = cu::ensure_row_contiguous_aligned<4>(inputs[8], stream(), encoder);
 
+    std::vector<const array*> non_state_prepared{
+        &q, &k, &v, &g, &beta, &z, &w, &parent};
+
     encoder.set_input_array(q);
     encoder.set_input_array(k);
     encoder.set_input_array(v);
@@ -879,28 +938,35 @@ public:
 
     int prev_stride = 0;
     bool prev_beta_bf16 = true;
+    std::optional<array> pk_opt, pv_opt, pg_opt, pbeta_opt, pidx_opt;
     if (prev_keep_ > 0) {
-      array pk = cu::ensure_row_contiguous_aligned<8>(inputs[9], stream(), encoder);
-      array pv = cu::ensure_row_contiguous_aligned<8>(inputs[10], stream(), encoder);
-      array pg = cu::ensure_row_contiguous_aligned<4>(inputs[11], stream(), encoder);
-      array pbeta = inputs[12].dtype() == bfloat16
-          ? cu::ensure_row_contiguous_aligned<2>(inputs[12], stream(), encoder)
-          : cu::ensure_row_contiguous_aligned<4>(inputs[12], stream(), encoder);
-      encoder.set_input_array(pk);
-      encoder.set_input_array(pv);
-      encoder.set_input_array(pg);
-      encoder.set_input_array(pbeta);
-      args.append(pk);
-      args.append(pv);
-      args.append(pg);
-      args.append(pbeta);
-      prev_stride = pv.shape(1);
-      prev_beta_bf16 = (pbeta.dtype() == bfloat16);
+      pk_opt.emplace(cu::ensure_row_contiguous_aligned<8>(inputs[9], stream(), encoder));
+      pv_opt.emplace(cu::ensure_row_contiguous_aligned<8>(inputs[10], stream(), encoder));
+      pg_opt.emplace(cu::ensure_row_contiguous_aligned<4>(inputs[11], stream(), encoder));
+      pbeta_opt.emplace(
+          inputs[12].dtype() == bfloat16
+              ? cu::ensure_row_contiguous_aligned<2>(inputs[12], stream(), encoder)
+              : cu::ensure_row_contiguous_aligned<4>(inputs[12], stream(), encoder));
+      non_state_prepared.push_back(&*pk_opt);
+      non_state_prepared.push_back(&*pv_opt);
+      non_state_prepared.push_back(&*pg_opt);
+      non_state_prepared.push_back(&*pbeta_opt);
+      encoder.set_input_array(*pk_opt);
+      encoder.set_input_array(*pv_opt);
+      encoder.set_input_array(*pg_opt);
+      encoder.set_input_array(*pbeta_opt);
+      args.append(*pk_opt);
+      args.append(*pv_opt);
+      args.append(*pg_opt);
+      args.append(*pbeta_opt);
+      prev_stride = pv_opt->shape(1);
+      prev_beta_bf16 = (pbeta_opt->dtype() == bfloat16);
       if (has_prev_indices_) {
-        array pidx =
-            cu::ensure_row_contiguous_aligned<4>(inputs[13], stream(), encoder);
-        encoder.set_input_array(pidx);
-        args.append(pidx);
+        pidx_opt.emplace(
+            cu::ensure_row_contiguous_aligned<4>(inputs[13], stream(), encoder));
+        non_state_prepared.push_back(&*pidx_opt);
+        encoder.set_input_array(*pidx_opt);
+        args.append(*pidx_opt);
       } else {
         args.append<CUdeviceptr>(0);
       }
@@ -923,7 +989,49 @@ public:
 
     if (prev_keep_ > 0) {
       auto& out_state = outputs[1];
-      out_state.set_data(cu::malloc_async(out_state.nbytes(), encoder));
+      if (has_dst_) {
+        const size_t dst_idx = has_prev_indices_ ? 14 : 13;
+        if (inputs.size() <= dst_idx) {
+          throw std::invalid_argument(
+              "GdnTreeStepCuda: missing state_dst input");
+        }
+        const auto& dst_in = inputs[dst_idx];
+        if (!dst_in.flags().row_contiguous ||
+            dst_in.shape() != inputs[5].shape() ||
+            dst_in.dtype() != float32 || dst_in.buffer().ptr() == nullptr ||
+            (reinterpret_cast<uintptr_t>(gpu_ptr<void>(dst_in)) & 15) != 0) {
+          throw std::invalid_argument(
+              "GdnTreeStepCuda: state_dst must be row-contiguous and 16B-aligned");
+        }
+        const void* dst_buf = dst_in.buffer().ptr();
+        for (size_t i = 0; i < dst_idx; ++i) {
+          if (i == 5) {
+            continue;
+          }
+          if (dst_buf == inputs[i].buffer().ptr()) {
+            throw std::invalid_argument(
+                "GdnTreeStepCuda: state_dst aliases a non-state input buffer");
+          }
+        }
+        for (const array* prepared : non_state_prepared) {
+          if (dst_buf == prepared->buffer().ptr()) {
+            throw std::invalid_argument(
+                "GdnTreeStepCuda: state_dst aliases a non-state input buffer");
+          }
+        }
+        if ((dst_buf == state_base.buffer().ptr() &&
+             gpu_ptr<void>(dst_in) != gpu_ptr<void>(state_base)) ||
+            (dst_buf == inputs[5].buffer().ptr() &&
+             gpu_ptr<void>(dst_in) != gpu_ptr<void>(inputs[5]))) {
+          throw std::invalid_argument(
+              "GdnTreeStepCuda: state_dst partially overlaps state_base buffer");
+        }
+        // `out_state` aliases `dst_in`; set_output_array tracks the dependency
+        // without double-counting the state buffer in bytes_in_graph_.
+        out_state.copy_shared_buffer(dst_in);
+      } else {
+        out_state.set_data(cu::malloc_async(out_state.nbytes(), encoder));
+      }
       encoder.set_output_array(out_state);
       args.append(out_state);
     } else {
@@ -964,7 +1072,7 @@ public:
     return rhs && rhs->prev_keep_ == prev_keep_ &&
         rhs->has_prev_indices_ == has_prev_indices_ &&
         rhs->eps_ == eps_ && rhs->tiled_ == tiled_ &&
-        rhs->sigmoid_gate_ == sigmoid_gate_;
+        rhs->sigmoid_gate_ == sigmoid_gate_ && rhs->has_dst_ == has_dst_;
   }
   std::vector<Shape> output_shapes(const std::vector<array>& inputs) override {
     const auto& v = inputs[2];
@@ -981,6 +1089,7 @@ private:
   float eps_;
   bool tiled_;
   bool sigmoid_gate_;
+  bool has_dst_;
 };
 
 } // namespace
@@ -1460,13 +1569,13 @@ extern "C" bool mlx_gdn_prefill_chain_gated_cuda(
       out_y, out_state);
 }
 
-extern "C" bool mlx_gdn_fused_step_deferred_cuda_ex(
+extern "C" bool mlx_gdn_fused_step_deferred_cuda_inplace(
     mlx_array* q, mlx_array* k, mlx_array* v, mlx_array* g, mlx_array* beta,
     mlx_array* state_base,
     mlx_array* prev_k, mlx_array* prev_v, mlx_array* prev_g, mlx_array* prev_beta,
     int32_t prev_keep,
     mlx_array* z, mlx_array* norm_weight, float eps, int32_t tiled_heads,
-    bool sigmoid_gate,
+    bool sigmoid_gate, mlx_array* state_dst,
     mlx_array** out_y, mlx_array** out_committed_state) {
 #ifdef MLX_NODE_CUDA_ENABLED
   if (out_y) {
@@ -1522,6 +1631,7 @@ extern "C" bool mlx_gdn_fused_step_deferred_cuda_ex(
       return false;
     }
     std::vector<array> inputs{qa, ka, va, ga, ba, sa, za, wa};
+    bool has_dst = false;
     if (prev_keep > 0) {
       if (!prev_k || !prev_v || !prev_g || !prev_beta) {
         return false;
@@ -1548,6 +1658,38 @@ extern "C" bool mlx_gdn_fused_step_deferred_cuda_ex(
       inputs.push_back(pva);
       inputs.push_back(pga);
       inputs.push_back(pba);
+      if (state_dst) {
+        const auto& dst = *reinterpret_cast<array*>(state_dst);
+        if (dst.shape() != sa.shape() || dst.dtype() != float32 ||
+            !dst.flags().row_contiguous) {
+          return false;
+        }
+        auto has_buffer = [](const array& a) {
+          return a.status() != array::Status::unscheduled &&
+              a.data_shared_ptr() != nullptr && a.buffer().ptr() != nullptr;
+        };
+        if (has_buffer(dst)) {
+          const void* dst_ptr = gpu_ptr<void>(dst);
+          if ((reinterpret_cast<uintptr_t>(dst_ptr) & 15) != 0) {
+            return false;
+          }
+          const void* dst_buf = dst.buffer().ptr();
+          for (size_t i = 0; i < inputs.size(); ++i) {
+            if (i == 5 || !has_buffer(inputs[i])) {
+              continue;
+            }
+            if (dst_buf == inputs[i].buffer().ptr()) {
+              return false;
+            }
+          }
+          if (has_buffer(sa) && dst_buf == sa.buffer().ptr() &&
+              dst_ptr != gpu_ptr<void>(sa)) {
+            return false;
+          }
+        }
+        inputs.push_back(dst);
+        has_dst = true;
+      }
     }
     auto stream = default_stream(Device::gpu);
     Shape y_shape{B, T, Hv * Dv};
@@ -1555,7 +1697,7 @@ extern "C" bool mlx_gdn_fused_step_deferred_cuda_ex(
       auto results = array::make_arrays(
           {y_shape, sa.shape()}, {bfloat16, float32},
           std::make_shared<GdnDeferredStepCuda>(
-              stream, prev_keep, eps, tiled_heads != 0, sigmoid_gate),
+              stream, prev_keep, eps, tiled_heads != 0, sigmoid_gate, has_dst),
           std::move(inputs));
       *out_y = reinterpret_cast<mlx_array*>(new array(std::move(results[0])));
       *out_committed_state =
@@ -1564,25 +1706,39 @@ extern "C" bool mlx_gdn_fused_step_deferred_cuda_ex(
       auto results = array::make_arrays(
           {y_shape}, {bfloat16},
           std::make_shared<GdnDeferredStepCuda>(
-              stream, 0, eps, tiled_heads != 0, sigmoid_gate),
+              stream, 0, eps, tiled_heads != 0, sigmoid_gate, false),
           std::move(inputs));
       *out_y = reinterpret_cast<mlx_array*>(new array(std::move(results[0])));
       *out_committed_state = reinterpret_cast<mlx_array*>(new array(sa));
     }
     return true;
   } catch (const std::exception& error) {
-    std::fprintf(stderr, "mlx_gdn_fused_step_deferred_cuda_ex: %s\n", error.what());
+    std::fprintf(stderr, "mlx_gdn_fused_step_deferred_cuda_inplace: %s\n", error.what());
     return false;
   }
 #else
   (void)q; (void)k; (void)v; (void)g; (void)beta; (void)state_base;
   (void)prev_k; (void)prev_v; (void)prev_g; (void)prev_beta;
   (void)prev_keep; (void)z; (void)norm_weight; (void)eps; (void)tiled_heads;
-  (void)sigmoid_gate;
+  (void)sigmoid_gate; (void)state_dst;
   if (out_y) { *out_y = nullptr; }
   if (out_committed_state) { *out_committed_state = nullptr; }
   return false;
 #endif
+}
+
+extern "C" bool mlx_gdn_fused_step_deferred_cuda_ex(
+    mlx_array* q, mlx_array* k, mlx_array* v, mlx_array* g, mlx_array* beta,
+    mlx_array* state_base,
+    mlx_array* prev_k, mlx_array* prev_v, mlx_array* prev_g, mlx_array* prev_beta,
+    int32_t prev_keep,
+    mlx_array* z, mlx_array* norm_weight, float eps, int32_t tiled_heads,
+    bool sigmoid_gate,
+    mlx_array** out_y, mlx_array** out_committed_state) {
+  return mlx_gdn_fused_step_deferred_cuda_inplace(
+      q, k, v, g, beta, state_base, prev_k, prev_v, prev_g, prev_beta,
+      prev_keep, z, norm_weight, eps, tiled_heads, sigmoid_gate, nullptr,
+      out_y, out_committed_state);
 }
 
 extern "C" bool mlx_gdn_fused_step_deferred_cuda(
@@ -1592,13 +1748,13 @@ extern "C" bool mlx_gdn_fused_step_deferred_cuda(
     int32_t prev_keep,
     mlx_array* z, mlx_array* norm_weight, float eps, int32_t tiled_heads,
     mlx_array** out_y, mlx_array** out_committed_state) {
-  return mlx_gdn_fused_step_deferred_cuda_ex(
+  return mlx_gdn_fused_step_deferred_cuda_inplace(
       q, k, v, g, beta, state_base, prev_k, prev_v, prev_g, prev_beta,
-      prev_keep, z, norm_weight, eps, tiled_heads, false, out_y,
+      prev_keep, z, norm_weight, eps, tiled_heads, false, nullptr, out_y,
       out_committed_state);
 }
 
-extern "C" bool mlx_gdn_tree_step_cuda_ex(
+extern "C" bool mlx_gdn_tree_step_cuda_inplace(
     mlx_array* q, mlx_array* k, mlx_array* v, mlx_array* g, mlx_array* beta,
     mlx_array* state_base,
     mlx_array* prev_k, mlx_array* prev_v, mlx_array* prev_g, mlx_array* prev_beta,
@@ -1606,7 +1762,7 @@ extern "C" bool mlx_gdn_tree_step_cuda_ex(
     mlx_array* prev_indices,
     mlx_array* parent,
     mlx_array* z, mlx_array* norm_weight, float eps, int32_t tiled_heads,
-    bool sigmoid_gate,
+    bool sigmoid_gate, mlx_array* state_dst,
     mlx_array** out_y, mlx_array** out_committed_state) {
 #ifdef MLX_NODE_CUDA_ENABLED
   if (out_y) {
@@ -1664,6 +1820,7 @@ extern "C" bool mlx_gdn_tree_step_cuda_ex(
     }
     std::vector<array> inputs{qa, ka, va, ga, ba, sa, za, wa, pa};
     bool has_prev_indices = false;
+    bool has_dst = false;
     if (prev_keep > 0) {
       if (!prev_k || !prev_v || !prev_g || !prev_beta) {
         return false;
@@ -1699,6 +1856,38 @@ extern "C" bool mlx_gdn_tree_step_cuda_ex(
         inputs.push_back(pidxa);
         has_prev_indices = true;
       }
+      if (state_dst) {
+        const auto& dst = *reinterpret_cast<array*>(state_dst);
+        if (dst.shape() != sa.shape() || dst.dtype() != float32 ||
+            !dst.flags().row_contiguous) {
+          return false;
+        }
+        auto has_buffer = [](const array& a) {
+          return a.status() != array::Status::unscheduled &&
+              a.data_shared_ptr() != nullptr && a.buffer().ptr() != nullptr;
+        };
+        if (has_buffer(dst)) {
+          const void* dst_ptr = gpu_ptr<void>(dst);
+          if ((reinterpret_cast<uintptr_t>(dst_ptr) & 15) != 0) {
+            return false;
+          }
+          const void* dst_buf = dst.buffer().ptr();
+          for (size_t i = 0; i < inputs.size(); ++i) {
+            if (i == 5 || !has_buffer(inputs[i])) {
+              continue;
+            }
+            if (dst_buf == inputs[i].buffer().ptr()) {
+              return false;
+            }
+          }
+          if (has_buffer(sa) && dst_buf == sa.buffer().ptr() &&
+              dst_ptr != gpu_ptr<void>(sa)) {
+            return false;
+          }
+        }
+        inputs.push_back(dst);
+        has_dst = true;
+      }
     }
     auto stream = default_stream(Device::gpu);
     Shape y_shape{B, T, Hv * Dv};
@@ -1707,7 +1896,7 @@ extern "C" bool mlx_gdn_tree_step_cuda_ex(
           {y_shape, sa.shape()}, {bfloat16, float32},
           std::make_shared<GdnTreeStepCuda>(
               stream, prev_keep, has_prev_indices, eps, tiled_heads != 0,
-              sigmoid_gate),
+              sigmoid_gate, has_dst),
           std::move(inputs));
       *out_y = reinterpret_cast<mlx_array*>(new array(std::move(results[0])));
       *out_committed_state =
@@ -1716,14 +1905,14 @@ extern "C" bool mlx_gdn_tree_step_cuda_ex(
       auto results = array::make_arrays(
           {y_shape}, {bfloat16},
           std::make_shared<GdnTreeStepCuda>(
-              stream, 0, false, eps, tiled_heads != 0, sigmoid_gate),
+              stream, 0, false, eps, tiled_heads != 0, sigmoid_gate, false),
           std::move(inputs));
       *out_y = reinterpret_cast<mlx_array*>(new array(std::move(results[0])));
       *out_committed_state = reinterpret_cast<mlx_array*>(new array(sa));
     }
     return true;
   } catch (const std::exception& error) {
-    std::fprintf(stderr, "mlx_gdn_tree_step_cuda_ex: %s\n", error.what());
+    std::fprintf(stderr, "mlx_gdn_tree_step_cuda_inplace: %s\n", error.what());
     return false;
   }
 #else
@@ -1731,10 +1920,27 @@ extern "C" bool mlx_gdn_tree_step_cuda_ex(
   (void)prev_k; (void)prev_v; (void)prev_g; (void)prev_beta;
   (void)prev_keep; (void)prev_indices; (void)parent;
   (void)z; (void)norm_weight; (void)eps; (void)tiled_heads; (void)sigmoid_gate;
+  (void)state_dst;
   if (out_y) { *out_y = nullptr; }
   if (out_committed_state) { *out_committed_state = nullptr; }
   return false;
 #endif
+}
+
+extern "C" bool mlx_gdn_tree_step_cuda_ex(
+    mlx_array* q, mlx_array* k, mlx_array* v, mlx_array* g, mlx_array* beta,
+    mlx_array* state_base,
+    mlx_array* prev_k, mlx_array* prev_v, mlx_array* prev_g, mlx_array* prev_beta,
+    int32_t prev_keep,
+    mlx_array* prev_indices,
+    mlx_array* parent,
+    mlx_array* z, mlx_array* norm_weight, float eps, int32_t tiled_heads,
+    bool sigmoid_gate,
+    mlx_array** out_y, mlx_array** out_committed_state) {
+  return mlx_gdn_tree_step_cuda_inplace(
+      q, k, v, g, beta, state_base, prev_k, prev_v, prev_g, prev_beta,
+      prev_keep, prev_indices, parent, z, norm_weight, eps, tiled_heads,
+      sigmoid_gate, nullptr, out_y, out_committed_state);
 }
 
 extern "C" bool mlx_gdn_tree_step_cuda(
@@ -1746,8 +1952,8 @@ extern "C" bool mlx_gdn_tree_step_cuda(
     mlx_array* parent,
     mlx_array* z, mlx_array* norm_weight, float eps, int32_t tiled_heads,
     mlx_array** out_y, mlx_array** out_committed_state) {
-  return mlx_gdn_tree_step_cuda_ex(
+  return mlx_gdn_tree_step_cuda_inplace(
       q, k, v, g, beta, state_base, prev_k, prev_v, prev_g, prev_beta,
       prev_keep, prev_indices, parent, z, norm_weight, eps, tiled_heads, false,
-      out_y, out_committed_state);
+      nullptr, out_y, out_committed_state);
 }

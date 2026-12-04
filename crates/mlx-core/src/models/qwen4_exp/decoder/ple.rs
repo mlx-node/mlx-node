@@ -651,13 +651,15 @@ impl Decoder {
         i: usize,
         dtype: DType,
     ) -> Result<MxArray> {
-        let c = self.config.clone();
+        let ple_embed_dim = self.config.ple_embed_dim as i64;
         if self.gguf() {
+            // Single GGUF PLE table: pass `&[usize]` straight to deduplicated
+            // lookup without allocating `16 * M` owned Strings or a BTreeMap.
             let rows: Vec<usize> = ids.iter().map(|&id| id as usize).collect();
             return self
                 .weights
                 .lookup_rows(GGUF_PLE_KEY, &rows)?
-                .reshape(&[1, t, c.ple_embed_dim as i64])?
+                .reshape(&[1, t, ple_embed_dim])?
                 .astype(dtype);
         }
         let mut groups: std::collections::BTreeMap<String, (Vec<usize>, Vec<usize>)> =
@@ -689,7 +691,7 @@ impl Decoder {
                 .collect::<Result<Vec<_>>>()?;
             MxArray::concatenate_many(rows, Some(0))?
         };
-        emb.reshape(&[1, t, c.ple_embed_dim as i64])?.astype(dtype)
+        emb.reshape(&[1, t, ple_embed_dim])?.astype(dtype)
     }
 
     /// The PLE key and value projections of a `[1, T, ple_embed_dim]` window.

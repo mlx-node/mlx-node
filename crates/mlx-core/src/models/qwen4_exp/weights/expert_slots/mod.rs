@@ -17,8 +17,8 @@ use crate::utils::gguf_gpu::{
     gpu_repack_band, gpu_repack_supports_kind,
 };
 use crate::utils::gguf_read::{
-    Batch, PageCacheMode, READ_THREADS, ReadQueue, Reader, ReaderPool, Span, plan_ranges,
-    plan_reads, set_nocache,
+    Batch, PageCacheMode, READ_THREADS, ReadQueue, Reader, ReaderPool, Span, open_file,
+    plan_ranges, plan_reads, set_nocache,
 };
 #[cfg(not(target_os = "macos"))]
 use cuda::{StagingOwner, allocate_slot_banks, staging_buffer};
@@ -38,7 +38,22 @@ pub(in super::super) fn direct_residency_available() -> bool {
 }
 
 const DIRECT_READ_BYTES: usize = 8 << 20;
+#[cfg(not(target_os = "macos"))]
+const DIRECT_READ_BYTES_CUDA: usize = 64 << 20;
 const DIRECT_STAGING_SLOTS: usize = 4;
+
+/// Per-window staging size for whole-store direct expert fills: 64 MiB on
+/// CUDA (4 x 64 MiB = 256 MiB reusable ring) and 8 MiB on macOS Metal
+/// (untouched). Individual `gguf_read::Reader` worker chunks stay at
+/// `DIRECT_READ_BYTES` (8 MiB) so all 8 reader threads saturate NVMe queues
+/// in parallel within every 64 MiB window.
+fn direct_read_bytes() -> usize {
+    #[cfg(not(target_os = "macos"))]
+    if crate::accelerator::host_has_cuda() {
+        return DIRECT_READ_BYTES_CUDA;
+    }
+    DIRECT_READ_BYTES
+}
 /// A slot fill's batch: the bytes of one staging buffer of its ring.
 const FILL_BATCH_BYTES: usize = 64 << 20;
 const FILL_RING: usize = 4;
@@ -635,7 +650,19 @@ impl DirectFill {
             .name("mlx-qwen4-direct-fill".into())
             .spawn(move || {
                 let run = || {
-                    let files = match source.open_files() {
+                    let files = match source
+                        .shards
+                        .iter()
+                        .map(|shard| {
+                            open_file(&shard.path).map_err(|error| {
+                                err(format!(
+                                    "Failed to open GGUF '{}': {error}",
+                                    shard.path.display()
+                                ))
+                            })
+                        })
+                        .collect::<Result<Vec<File>>>()
+                    {
                         Ok(files) => files,
                         Err(error) => {
                             let _ = sender.send(DirectFillMessage {
@@ -675,6 +702,19 @@ impl DirectFill {
                     let file_refs: Vec<&File> = files.iter().collect();
                     #[cfg(test)]
                     worker_live.fill_hold.wait();
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        run_direct_fill_jobs(
+                            jobs,
+                            &source,
+                            &file_refs,
+                            &sender,
+                            &worker_stop,
+                            &rows,
+                            &worker_live,
+                        );
+                    }
+                    #[cfg(target_os = "macos")]
                     for mut job in jobs {
                         if worker_stop.load(Ordering::Acquire) {
                             return;
@@ -850,8 +890,315 @@ fn bank_dst_ptrs(bank: &Weight, k: usize) -> Result<DstPtrs> {
     })
 }
 
+/// True when `experts` / `chosen` fill every expert slot `0..num_experts` of
+/// `slots` in identity order from contiguous 3-D expert tensors.
+#[cfg(not(target_os = "macos"))]
+fn can_coalesce_whole_layer(
+    descriptors: &[Tensor; 3],
+    slots: &ExpertSlots,
+    experts: &[u32],
+    chosen: &[usize],
+) -> bool {
+    if experts.is_empty() || experts.len() != chosen.len() || experts.len() != slots.occupants.len()
+    {
+        return false;
+    }
+    if !experts
+        .iter()
+        .zip(chosen)
+        .enumerate()
+        .all(|(i, (&e, &s))| e as usize == i && s == i)
+    {
+        return false;
+    }
+    descriptors.iter().enumerate().all(|(part, tensor)| {
+        tensor.shape.len() == 3
+            && tensor.shape[0] == experts.len()
+            && tensor.shape[1] == slots.rows[part]
+            && experts
+                .len()
+                .checked_mul(slots.rows[part])
+                .is_some_and(|total| u32::try_from(total).is_ok())
+    })
+}
+
+/// Coalesce a contiguous whole-layer identity fill (`0..num_experts` into
+/// slots `0..num_experts`) into 3 whole-tensor `GgufTensorInfo` entries
+/// (gate, up, down) instead of `3 * num_experts` per-expert entries.
+/// Only used with `plan_reads` (which splits tensors into row bands across
+/// read windows); partial slot fills (`plan_ranges`) keep per-expert spans.
+#[cfg(not(target_os = "macos"))]
+fn direct_requests_coalesced(
+    source: &DirectGgufSource,
+    descriptors: &[Tensor; 3],
+    slots: &ExpertSlots,
+    experts: &[u32],
+    chosen: &[usize],
+) -> Result<(Vec<DirectRequest>, Vec<GgufTensorInfo>, DirectFillStats)> {
+    if !can_coalesce_whole_layer(descriptors, slots, experts, chosen) {
+        return direct_requests(source, descriptors, slots, experts, chosen);
+    }
+    let mut requests = Vec::with_capacity(3);
+    let mut infos = Vec::with_capacity(3);
+    let mut stats = DirectFillStats::default();
+    for (part, tensor) in descriptors.iter().enumerate() {
+        let (ty, kind) = tensor
+            .direct_kind()
+            .ok_or_else(|| err("Qwen4 direct GGUF fill lost its repack route"))?;
+        let total_rows = experts
+            .len()
+            .checked_mul(slots.rows[part])
+            .ok_or_else(|| err("Qwen4 direct GGUF whole-layer row count overflow"))?;
+        if tensor.rows()? != total_rows {
+            return direct_requests(source, descriptors, slots, experts, chosen);
+        }
+        let width = tensor.width()?;
+        let shard = source
+            .shards
+            .iter()
+            .find(|shard| shard.path == tensor.path)
+            .ok_or_else(|| {
+                err(format!(
+                    "Qwen4 direct GGUF tensor '{}' has no source shard",
+                    slots.names[part]
+                ))
+            })?;
+        if tensor
+            .offset
+            .checked_add(tensor.bytes)
+            .is_none_or(|end| end > shard.len)
+        {
+            return Err(err(format!(
+                "Qwen4 direct GGUF tensor '{}' exceeds shard bounds",
+                slots.names[part]
+            )));
+        }
+        let offset = shard
+            .base
+            .checked_add(tensor.offset)
+            .ok_or_else(|| err("Qwen4 direct GGUF logical tensor offset overflow"))?;
+        let info = GgufTensorInfo {
+            name: slots.names[part].clone(),
+            n_dims: 2,
+            dims: vec![width as u64, total_rows as u64],
+            tensor_type: ty,
+            offset,
+        };
+        if info.data_size()? != tensor.bytes {
+            return direct_requests(source, descriptors, slots, experts, chosen);
+        }
+        stats.source_bytes = stats.source_bytes.saturating_add(tensor.bytes);
+        stats.bank_bytes = stats.bank_bytes.saturating_add(tensor.runtime_bytes()?);
+        infos.push(info);
+        requests.push(DirectRequest {
+            part,
+            slot: 0,
+            rows: total_rows,
+            k: width,
+            kind,
+        });
+    }
+    Ok((requests, infos, stats))
+}
+
+/// Whole-store direct fill across all layers using ONE persistent 8-thread
+/// `gguf_read::Reader`, ONE reusable 4-slot aligned staging ring (up to 4 x 64
+/// MiB = 256 MiB on CUDA), coalesced 3-tensor identity requests per layer, and
+/// zero inter-layer `memory::synchronize()` stalls on success (`DirectRun::all`
+/// already completes each layer's final `eval_arrays_with_context`).
+#[cfg(not(target_os = "macos"))]
+fn run_direct_fill_jobs(
+    jobs: Vec<DirectLayerJob>,
+    source: &DirectGgufSource,
+    file_refs: &[&File],
+    sender: &mpsc::Sender<DirectFillMessage>,
+    worker_stop: &AtomicBool,
+    rows: &AtomicUsize,
+    worker_live: &super::super::live::Live,
+) {
+    let first_layer = jobs.first().map_or(0, |job| job.layer);
+    let send_error = |layer: usize, error: Error| {
+        if !worker_stop.load(Ordering::Acquire) {
+            let _ = sender.send(DirectFillMessage {
+                layer,
+                stats: DirectFillStats::default(),
+                error: Some(error.to_string()),
+            });
+        }
+    };
+    if jobs.is_empty() {
+        return;
+    }
+    if let Err(error) = source.verify_path().and_then(|()| source.verify(file_refs)) {
+        send_error(first_layer, error);
+        return;
+    }
+    let read_bytes = direct_read_bytes();
+    struct PlannedLayer {
+        job: DirectLayerJob,
+        requests: Vec<DirectRequest>,
+        batches: Vec<Batch>,
+        stats: DirectFillStats,
+    }
+    let mut planned = Vec::with_capacity(jobs.len());
+    let mut max_slot_len = 0usize;
+    let mut max_batches = 0usize;
+    for job in jobs {
+        if worker_stop.load(Ordering::Acquire) {
+            return;
+        }
+        let layer = job.layer;
+        let experts: Vec<u32> = (0..job.slots.occupants.len() as u32).collect();
+        let chosen: Vec<usize> = (0..experts.len()).collect();
+        let (requests, infos, stats) = match direct_requests_coalesced(
+            source,
+            &job.descriptors,
+            &job.slots,
+            &experts,
+            &chosen,
+        ) {
+            Ok(v) => v,
+            Err(error) => {
+                send_error(layer, error);
+                return;
+            }
+        };
+        let header = GgufFile {
+            version: 3,
+            tensor_count: infos.len() as u64,
+            metadata: HashMap::new(),
+            tensors: infos,
+            alignment: 32,
+            data_offset: 0,
+        };
+        let batches: Vec<Batch> = match plan_reads(&header, source.len, read_bytes, &|_| 1) {
+            Ok(windows) => windows.into_iter().map(Batch::from).collect(),
+            Err(error) => {
+                send_error(layer, error);
+                return;
+            }
+        };
+        for b in &batches {
+            max_slot_len = max_slot_len.max(b.len);
+        }
+        max_batches = max_batches.max(batches.len());
+        planned.push(PlannedLayer {
+            job,
+            requests,
+            batches,
+            stats,
+        });
+    }
+    let ring_slots = DIRECT_STAGING_SLOTS.min(max_batches);
+    if ring_slots == 0 || max_slot_len == 0 {
+        send_error(
+            first_layer,
+            err("Qwen4 direct GGUF fill has no read windows"),
+        );
+        return;
+    }
+    // Keep aligned staging owners alive until the scoped reader threads join
+    // and any in-flight GPU work completes.
+    let mut _staging_owners = Vec::with_capacity(ring_slots);
+    let mut staging = Vec::with_capacity(ring_slots);
+    for _ in 0..ring_slots {
+        match staging_buffer(max_slot_len) {
+            Ok((owner, array, ptr)) => {
+                _staging_owners.push(owner);
+                staging.push((array, ptr));
+            }
+            Err(error) => {
+                send_error(first_layer, error);
+                return;
+            }
+        }
+    }
+    let read_at = match DirectGgufReader::new(source, file_refs) {
+        Ok(r) => r,
+        Err(error) => {
+            send_error(first_layer, error);
+            return;
+        }
+    };
+    std::thread::scope(|scope| {
+        let reader = Reader::start(
+            scope,
+            &read_at,
+            &source.shards[0].path,
+            READ_THREADS,
+            DIRECT_READ_BYTES,
+        );
+        let mut next_ticket = 0u64;
+        for mut layer_plan in planned {
+            if worker_stop.load(Ordering::Acquire) {
+                reader.stop();
+                reader.wait_all_issued();
+                return;
+            }
+            let layer = layer_plan.job.layer;
+            let first_ticket = next_ticket;
+            next_ticket = next_ticket.saturating_add(layer_plan.batches.len() as u64);
+            let result = {
+                let mut run = DirectRun {
+                    reader: &reader,
+                    first_ticket,
+                    source,
+                    requests: &layer_plan.requests,
+                    batches: &layer_plan.batches,
+                    staging: &staging,
+                    slots: &mut layer_plan.job.slots,
+                    stop: Some(worker_stop),
+                    rows: Some(rows),
+                    #[cfg(test)]
+                    fail_batch: None,
+                };
+                run.all()
+            };
+            if let Err(failure) = result {
+                // Stop queued reads and drain any already-encoded GPU bands
+                // before dropping staging or reporting the transaction error.
+                reader.stop();
+                reader.wait_all_issued();
+                crate::array::memory::synchronize();
+                send_error(layer, failure);
+                return;
+            }
+            if let Err(error) = source.verify(file_refs) {
+                reader.stop();
+                reader.wait_all_issued();
+                send_error(layer, error);
+                return;
+            }
+            layer_plan.stats.read_bytes = layer_plan.batches.iter().map(|b| b.len as u64).sum();
+            #[cfg(test)]
+            layer_plan.stats.windows.extend(
+                layer_plan
+                    .batches
+                    .iter()
+                    .flat_map(|b| b.reads.iter().map(|r| (r.file_off, r.len))),
+            );
+            worker_live
+                .direct_filled_layers
+                .fetch_add(1, Ordering::AcqRel);
+            if sender
+                .send(DirectFillMessage {
+                    layer,
+                    stats: layer_plan.stats,
+                    error: None,
+                })
+                .is_err()
+            {
+                reader.stop();
+                reader.wait_all_issued();
+                return;
+            }
+        }
+    });
+}
+
 /// The whole-store fill of selected slots through its own bounded reader
 /// and staging.
+#[cfg(any(target_os = "macos", test))]
 fn fill_direct(
     source: &DirectGgufSource,
     files: &[&File],
@@ -1407,7 +1754,7 @@ impl Store {
         self.slot_capacity = Some(experts);
         self.slot_bank_budget = None;
         let allocated = (|| -> Result<()> {
-            admit(bank_bytes.saturating_add((DIRECT_READ_BYTES * DIRECT_STAGING_SLOTS) as u64))?;
+            admit(bank_bytes.saturating_add((direct_read_bytes() * DIRECT_STAGING_SLOTS) as u64))?;
             for &layer in &layers {
                 let mut no_admit = |_| Ok(());
                 let slots = self
@@ -2263,7 +2610,7 @@ impl Store {
                         let rule = band_offset_rule(kind) as u64;
                         (!gpu_repack || tensor.offset.is_multiple_of(rule))
                             && tensor.row_bytes().is_ok_and(|n| {
-                                n <= DIRECT_READ_BYTES as u64
+                                n <= direct_read_bytes() as u64
                                     && (!gpu_repack || n.is_multiple_of(rule))
                             })
                     })

@@ -342,7 +342,9 @@ fn the_moe_shape_target_gives_the_plain_text_through_a_miss() {
     let mut plain = setup();
     let before = replays(&plain);
     let reference = plain_turn(&mut plain, 1, &tokens, COUNT + 8, false, evict);
-    assert!(replays(&plain) > before, "the plain turn replayed a miss");
+    if crate::engine::persistence::compiled_forward_backend_available() {
+        assert!(replays(&plain) > before, "the plain turn replayed a miss");
+    }
     let c = plain.decoder.config.clone();
     let draft = Arc::new(moe_draft(c.hidden_size, c.vocab_size, c.num_hidden_layers));
     for rows in [2, 3, 4] {

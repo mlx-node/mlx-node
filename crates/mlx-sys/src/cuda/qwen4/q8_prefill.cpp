@@ -35,8 +35,11 @@ namespace {
 using namespace mlx_node::qwen4_cuda;
 
 // Persistent per-(device, stream) workspace for direct Q8_0 prefill GEMM.
-// Eliminates per-projection cudaMallocAsync churn across 325+ projections/chunk.
+// Eliminates per-projection cudaMallocAsync churn across 325+ projections/chunk,
+// and releases all buffers back to the allocator when the stream goes idle.
 struct Qwen4Q8PrefillWorkspace {
+  std::mutex mu;
+  uint64_t use_gen = 0;
   size_t cap_mk = 0;
   size_t cap_sc = 0;
   size_t cap_qs = 0;
@@ -53,30 +56,71 @@ struct Qwen4Q8PrefillWorkspace {
     return ((need + step - 1) / step) * step;
   }
 
-  void ensure(
+  void reset_locked() {
+    xq.reset();
+    x_sc.reset();
+    x_qsum.reset();
+    cap_mk = 0;
+    cap_sc = 0;
+    cap_qs = 0;
+  }
+
+  void ensure_locked(
       size_t need_mk, size_t need_sc, size_t need_qs,
       cu::CommandEncoder& encoder) {
+    const bool alloc_mk = (need_mk > cap_mk || !xq);
+    const bool alloc_sc = (need_sc > cap_sc || !x_sc);
+    const bool alloc_qs = (need_qs > 0 && (need_qs > cap_qs || !x_qsum));
+    if (!alloc_mk && !alloc_sc && !alloc_qs) {
+      return;
+    }
+
+    // Allocate into locals first so OOM leaves existing workspace intact.
+    size_t new_cap_mk = cap_mk;
+    size_t new_cap_sc = cap_sc;
+    size_t new_cap_qs = cap_qs;
+    std::optional<array> new_xq;
+    std::optional<array> new_x_sc;
+    std::optional<array> new_x_qsum;
+
+    if (alloc_mk) {
+      new_cap_mk = bucket_size(
+          need_mk, 4u << 20, 16u << 20, 48u << 20, 96u << 20, 16u << 20);
+      new_xq.emplace(
+          alloc_persistent({static_cast<int>(new_cap_mk)}, int8, encoder));
+    }
+    if (alloc_sc) {
+      new_cap_sc = bucket_size(need_sc, 65536, 262144, 524288, 1048576, 262144);
+      new_x_sc.emplace(
+          alloc_persistent({static_cast<int>(new_cap_sc)}, float32, encoder));
+    }
+    if (alloc_qs) {
+      new_cap_qs =
+          bucket_size(need_qs, 262144, 1048576, 2097152, 4194304, 1048576);
+      new_x_qsum.emplace(
+          alloc_persistent({static_cast<int>(new_cap_qs)}, int16, encoder));
+    }
+
     auto retire = [&](std::optional<array>& opt) {
       if (opt) {
         encoder.add_temporary(std::move(*opt));
         opt.reset();
       }
     };
-    if (need_mk > cap_mk) {
+    if (alloc_mk) {
       retire(xq);
-      cap_mk = bucket_size(
-          need_mk, 4u << 20, 16u << 20, 48u << 20, 96u << 20, 16u << 20);
-      xq = alloc_persistent({static_cast<int>(cap_mk)}, int8, encoder);
+      xq = std::move(new_xq);
+      cap_mk = new_cap_mk;
     }
-    if (need_sc > cap_sc) {
+    if (alloc_sc) {
       retire(x_sc);
-      cap_sc = bucket_size(need_sc, 65536, 262144, 524288, 1048576, 262144);
-      x_sc = alloc_persistent({static_cast<int>(cap_sc)}, float32, encoder);
+      x_sc = std::move(new_x_sc);
+      cap_sc = new_cap_sc;
     }
-    if (need_qs > cap_qs) {
+    if (alloc_qs) {
       retire(x_qsum);
-      cap_qs = bucket_size(need_qs, 262144, 1048576, 2097152, 4194304, 1048576);
-      x_qsum = alloc_persistent({static_cast<int>(cap_qs)}, int16, encoder);
+      x_qsum = std::move(new_x_qsum);
+      cap_qs = new_cap_qs;
     }
   }
 };
@@ -88,7 +132,7 @@ Qwen4Q8PrefillWorkspace& get_q8_prefill_workspace(int dev, int stream_idx) {
   uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(dev)) << 32) |
       static_cast<uint32_t>(stream_idx);
   std::lock_guard<std::mutex> lk(mu);
-  return (*map)[key];
+  return map->try_emplace(key).first->second;
 }
 
 // ============================================================================
@@ -164,9 +208,28 @@ class Qwen4Q8PrefillCuda final : public Primitive {
         : 0;
     auto& ws = get_q8_prefill_workspace(
         encoder.device().cuda_device(), stream().index);
-    ws.ensure(need_mk, need_sc, need_qs, encoder);
-    const array& xq = *ws.xq;
-    const array& x_sc = *ws.x_sc;
+    uint64_t my_gen = 0;
+    std::optional<array> xq_ref;
+    std::optional<array> x_sc_ref;
+    std::optional<array> x_qsum_ref;
+    {
+      std::lock_guard<std::mutex> lk(ws.mu);
+      ws.ensure_locked(need_mk, need_sc, need_qs, encoder);
+      my_gen = ++ws.use_gen;
+      xq_ref = ws.xq;
+      x_sc_ref = ws.x_sc;
+      if (general_bias_) {
+        x_qsum_ref = ws.x_qsum;
+      }
+    }
+    encoder.add_completed_handler([&ws, my_gen]() {
+      std::lock_guard<std::mutex> lk(ws.mu);
+      if (ws.use_gen == my_gen) {
+        ws.reset_locked();
+      }
+    });
+    const array& xq = *xq_ref;
+    const array& x_sc = *x_sc_ref;
 
     const int gs_idx = (gs_shift_ == 0) ? 0 : (gs_shift_ == 7 ? 1 : 2);
     const int gb_idx = general_bias_ ? 1 : 0;
@@ -182,7 +245,7 @@ class Qwen4Q8PrefillCuda final : public Primitive {
       encoder.set_output_array(xq);
       encoder.set_output_array(x_sc);
       if (general_bias_) {
-        encoder.set_output_array(*ws.x_qsum);
+        encoder.set_output_array(*x_qsum_ref);
       }
       auto k_quant = cu::jit_kernel(
           encoder.device(), qwen4_q8_prefill_source(),
@@ -192,7 +255,7 @@ class Qwen4Q8PrefillCuda final : public Primitive {
       args.append(xq);
       args.append(x_sc);
       if (general_bias_) {
-        args.append(*ws.x_qsum);
+        args.append(*x_qsum_ref);
       } else {
         args.append<CUdeviceptr>(0);
       }
@@ -242,7 +305,7 @@ class Qwen4Q8PrefillCuda final : public Primitive {
       encoder.set_input_array(xq);
       encoder.set_input_array(x_sc);
       if (general_bias_) {
-        encoder.set_input_array(*ws.x_qsum);
+        encoder.set_input_array(*x_qsum_ref);
       }
       encoder.set_input_array(w);
       encoder.set_input_array(sc);
@@ -255,14 +318,14 @@ class Qwen4Q8PrefillCuda final : public Primitive {
       encoder.set_output_array(xq);
       encoder.set_output_array(x_sc);
       if (general_bias_) {
-        encoder.set_output_array(*ws.x_qsum);
+        encoder.set_output_array(*x_qsum_ref);
       }
 
       cu::KernelArgs args;
       args.append(xq);
       args.append(x_sc);
       if (general_bias_) {
-        args.append(*ws.x_qsum);
+        args.append(*x_qsum_ref);
       } else {
         args.append<CUdeviceptr>(0);
       }

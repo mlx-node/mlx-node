@@ -1,5 +1,57 @@
 use super::super::*;
 
+/// Cached per-step Int32 metadata for solo paged CUDA AR attention
+/// (`cuda_paged_attention_single`), built once on the first QSA layer of a
+/// decode token and reused across all 12 QSA layers (eliminating 60 fresh H2D
+/// `from_int32` allocations per token).
+pub(in super::super) struct SoloArQsaMeta {
+    pos: usize,
+    slot_i32: i32,
+    index_blocks: usize,
+    slot_arr: MxArray,
+    pos_arr: MxArray,
+    r2l: MxArray,
+    qends: MxArray,
+    lane_nb: MxArray,
+}
+
+#[derive(Clone, Copy)]
+enum TreeBlockSource {
+    TreeNode(usize),
+    CommittedTail(usize),
+}
+
+struct TreeSparseBlockPlan {
+    start_pos: usize,
+    sources: [TreeBlockSource; 4],
+}
+
+struct PagedTreeSparsePlan {
+    blocks: Vec<TreeSparseBlockPlan>,
+    extra_kv_slots: MxArray,
+    row_extra_ids: MxArray,
+    row_extra_cnt: MxArray,
+    tail_mask: MxArray,
+}
+
+/// Layer-invariant paged BF16 CUDA tree QSA metadata built ONCE per
+/// `verify_tree_deferred` pass and shared across all 12 QSA layers (eliminating
+/// ~100-120 redundant H2D metadata allocations and 12x CPU tree-path walks).
+pub(in super::super) struct PagedTreeQsaPlan {
+    base: usize,
+    expected_index_blocks: usize,
+    any_sparse_row: bool,
+    need_indexer: bool,
+    tree_slots: Vec<i32>,
+    slot_arr: MxArray,
+    pos_arr: MxArray,
+    bt: MxArray,
+    r2l: MxArray,
+    qends: MxArray,
+    lane_nb: MxArray,
+    sparse: Option<PagedTreeSparsePlan>,
+}
+
 impl Decoder {
     /// Cached `[head_dim]` BF16 Q/K RMSNorm weight for fused CUDA `qk_norm_rope_kv_store`
     /// (with `+1.0` baked in for non-GGUF / HF weights).
@@ -29,10 +81,57 @@ impl Decoder {
         Ok(bf16)
     }
 
-    /// Fused CUDA QK-Norm + partial RoPE + in-place flat BF16 KV cache store.
+    /// Single-launch CUDA indexer K-pool compression:
+    /// `raw [blocks * 4, D]` BF16 -> unweighted F32 mean of 4 rows -> BF16 ->
+    /// RMSNorm(`k_layernorm`) -> partial RoPE (standard or YaRN) -> `[blocks, D]` BF16.
+    pub(in super::super) fn cuda_compress_index_blocks(
+        &mut self,
+        raw: &MxArray,
+        i: usize,
+        start_pos: usize,
+    ) -> Result<Option<MxArray>> {
+        let c = self.config.clone();
+        if !super::super::super::cuda_qwen4_fast_enabled()
+            || c.indexer_compress_ratio != 4
+            || self.has_media_rope()
+            || raw.dtype()? != DType::BFloat16
+        {
+            return Ok(None);
+        }
+        let p = format!("layers.{i}.self_attn");
+        let g = format!("blk.{i}");
+        let w = self.dense(
+            &format!("{p}.indexer.k_layernorm.weight"),
+            &format!("{g}.indexer.k_norm.weight"),
+        )?;
+        if !matches!(w.dtype()?, DType::Float32 | DType::BFloat16) {
+            return Ok(None);
+        }
+        let weight_offset = if self.gguf() { 0.0f32 } else { 1.0f32 };
+        let (inv_freq, mscale) = match &self.cuda_yarn_params {
+            Some((arr, ms)) => (Some(arr), *ms),
+            None if self.yarn.is_some() => return Ok(None),
+            None => (None, 1.0f32),
+        };
+        crate::kernels::qwen4::index_kpool_compress_cuda(
+            raw,
+            &w,
+            inv_freq,
+            c.rope_dims(),
+            c.rope_theta() as f32,
+            mscale,
+            c.rms_norm_eps as f32,
+            weight_offset,
+            start_pos,
+            c.indexer_compress_ratio,
+        )
+    }
+
+    /// Fused CUDA QK-Norm + partial RoPE + in-place flat BF16 KV cache store
+    /// (supports both standard RoPE and YaRN).
     ///
     /// Returns `(q_sdpa [1, Hq, T, D], k_buf [1, Hkv, cap, D], v_buf [1, Hkv, cap, D], kv_len)`
-    /// when admitted, or `Ok(None)` when disabled / off-contract (e.g. MRoPE, YaRN, paged, draft).
+    /// when admitted, or `Ok(None)` when disabled / off-contract (e.g. MRoPE, paged, draft).
     #[allow(clippy::too_many_arguments)]
     pub(in super::super) fn cuda_flat_qk_rope_store(
         &mut self,
@@ -49,7 +148,7 @@ impl Decoder {
             || self.paged.is_some()
             || cache.draft_rows.is_some()
             || self.has_media_rope()
-            || self.yarn.is_some()
+            || (self.yarn.is_some() && self.cuda_yarn_params.is_none())
             || qg.dtype()? != DType::BFloat16
             || k_proj.dtype()? != DType::BFloat16
             || v_proj.dtype()? != DType::BFloat16
@@ -80,21 +179,40 @@ impl Decoder {
         let q_in = qg.slice_axis(3, 0, hd)?;
         let k_in = k_proj.reshape(&[1, t as i64, kh, hd])?;
         let v_in = v_proj.reshape(&[1, t as i64, kh, hd])?;
-        let Some((q_out, new_k, new_v)) = crate::kernels::kv::qk_norm_rope_kv_store(
-            &q_in,
-            &k_in,
-            &v_in,
-            &qw,
-            &kw,
-            &k_buf,
-            &v_buf,
-            c.rms_norm_eps as f32,
-            c.rope_dims() as i32,
-            c.rope_theta() as f32,
-            1.0,
-            offset as i32,
-        )?
-        else {
+        let fused = if let Some((inv_freq, mscale)) = self.cuda_yarn_params.clone() {
+            crate::kernels::qwen4::qk_norm_rope_kv_store_yarn_cuda(
+                &q_in,
+                &k_in,
+                &v_in,
+                &qw,
+                &kw,
+                &inv_freq,
+                None,
+                &k_buf,
+                &v_buf,
+                c.rms_norm_eps as f32,
+                c.rope_dims(),
+                1.0,
+                mscale,
+                offset,
+            )?
+        } else {
+            crate::kernels::kv::qk_norm_rope_kv_store(
+                &q_in,
+                &k_in,
+                &v_in,
+                &qw,
+                &kw,
+                &k_buf,
+                &v_buf,
+                c.rms_norm_eps as f32,
+                c.rope_dims() as i32,
+                c.rope_theta() as f32,
+                1.0,
+                offset as i32,
+            )?
+        };
+        let Some((q_out, new_k, new_v)) = fused else {
             return Ok(None);
         };
         let kv_len = offset + t;
@@ -200,7 +318,7 @@ impl Decoder {
             || self.paged.is_some()
             || cache.draft_rows.is_some()
             || self.has_media_rope()
-            || self.yarn.is_some()
+            || (self.yarn.is_some() && self.cuda_yarn_params.is_none())
             || self.position_override.is_some()
             || x.dtype()? != DType::BFloat16
             || !(1..=16).contains(&t)
@@ -240,25 +358,29 @@ impl Decoder {
         let total_new_blocks = (tail + t) / ratio;
         let used = total_new_blocks * ratio;
         if total_new_blocks > 0 {
-            let means = raw
-                .slice_axis(0, 0, used as i64)?
-                .reshape(&[total_new_blocks as i64, ratio as i64, id])?
-                .astype(DType::Float32)?
-                .mean(Some(&[1]), Some(false))?
-                .astype(x.dtype()?)?;
-            let norms = self.norm(
-                &means,
-                &format!("{p}.indexer.k_layernorm.weight"),
-                &format!("{g}.indexer.k_norm.weight"),
-                c.indexer_head_dim,
-                true,
-            )?;
-            let rotated = self
-                .rope_window_positions(
-                    &norms.reshape(&[1, 1, total_new_blocks as i64, id])?,
-                    (0..total_new_blocks).map(|b| base - tail + b * ratio),
-                )?
-                .reshape(&[total_new_blocks as i64, id])?;
+            let raw_used = raw.slice_axis(0, 0, used as i64)?;
+            let rotated =
+                if let Some(fused) = self.cuda_compress_index_blocks(&raw_used, i, base - tail)? {
+                    fused
+                } else {
+                    let means = raw_used
+                        .reshape(&[total_new_blocks as i64, ratio as i64, id])?
+                        .astype(DType::Float32)?
+                        .mean(Some(&[1]), Some(false))?
+                        .astype(x.dtype()?)?;
+                    let norms = self.norm(
+                        &means,
+                        &format!("{p}.indexer.k_layernorm.weight"),
+                        &format!("{g}.indexer.k_norm.weight"),
+                        c.indexer_head_dim,
+                        true,
+                    )?;
+                    self.rope_window_positions(
+                        &norms.reshape(&[1, 1, total_new_blocks as i64, id])?,
+                        (0..total_new_blocks).map(|b| base - tail + b * ratio),
+                    )?
+                    .reshape(&[total_new_blocks as i64, id])?
+                };
             let keys = self.append_index_blocks(i, cache, rotated)?;
             self.submit_state(&[&keys], "qwen4::decoder::block")?;
         }
@@ -322,15 +444,944 @@ impl Decoder {
         Ok(Some(gated))
     }
 
-    /// Tree-verify CUDA flat-KV attention (`T in 1..=16`):
-    /// 1. Fused QK-Norm + tree-depth RoPE (`pre_kv_len + depths[j]`) + flat BF16 KV store
-    ///    at `pre_kv_len..pre_kv_len + T`.
-    /// 2. Dense (`sdpa_tree_few`) when `pre_index_blocks <= topk`, or zero-gather sparse QSA
-    ///    (`qsa_sparse_sdpa_cuda` with `mask_mode = 1` and tree-depth RoPE'd `iq`) when
-    ///    `pre_index_blocks > topk`.
-    /// 3. Does NOT mutate `index_keys`/`index_tail` yet; returns [`VerifyAttnLayerTape`]
-    ///    so `commit_tree_deferred` compacts non-contiguous branches and appends committed
-    ///    4-token indexer blocks cleanly.
+    /// Whether the native CUDA BF16 paged QSA kernels (`paged_qk_norm_rope_kv_write_cuda`,
+    /// `paged_qsa_prefill_cuda`, `paged_qsa_attention_batch_cuda`) can serve this decoder.
+    pub(in crate::models::qwen4_exp) fn can_use_cuda_paged_qsa(&self, dtype: DType) -> bool {
+        let c = &self.config;
+        self.paged.is_some()
+            && super::super::super::cuda_paged_qsa_sm_supported()
+            && super::super::super::cuda_qwen4_fast_enabled()
+            && c.kv_format == crate::transformer::KvFormat::Bf16
+            && c.head_dim == 256
+            && c.num_key_value_heads > 0
+            && c.num_attention_heads.is_multiple_of(c.num_key_value_heads)
+            && (c.num_attention_heads / c.num_key_value_heads) <= 16
+            && c.indexer_compress_ratio == 4
+            && (1..=512).contains(&(c.indexer_budget / c.indexer_compress_ratio))
+            && !self.has_media_rope()
+            && (self.yarn.is_none() || self.cuda_yarn_params.is_some())
+            && self.position_override.is_none()
+            && dtype == DType::BFloat16
+    }
+
+    /// Zero-copy CUDA paged QSA prefill (`T >= 1`, `D = 256`, BF16 `LayerKVPool`):
+    /// 1. `paged_qk_norm_rope_kv_write_cuda` writes K/V directly into `k_pool`/`v_pool`
+    ///    and commits the dependency-carrying pool views on `PagedKVCacheAdapter`.
+    /// 2. Compresses complete 4-token `index_keys` into `index_pool` via
+    ///    `cuda_compress_index_blocks` + `append_index_blocks`.
+    /// 3. Runs `paged_qsa_prefill_cuda` directly over `k_pool`/`v_pool`/`index_pool`
+    ///    (both dense `base + t <= budget` and sparse `base + t > budget`, both
+    ///    `base == 0` and incremental prefix-cached `base > 0`).
+    /// 4. Applies `math::attention_output` and leaves `cache.keys`/`cache.values` as `None`
+    ///    so `write_window_kv` skips any redundant `paged::write_rows`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn cuda_paged_attention_window(
+        &mut self,
+        x: &MxArray,
+        i: usize,
+        cache: &mut LayerCache,
+        projections: &AttentionProjections,
+        qg: &MxArray,
+        base: usize,
+        t: usize,
+        sparse: bool,
+    ) -> Result<Option<MxArray>> {
+        let dtype = x.dtype()?;
+        if !self.can_use_cuda_paged_qsa(dtype) || cache.draft_rows.is_some() || t == 0 {
+            return Ok(None);
+        }
+        let c = self.config.clone();
+        let topk = c.indexer_budget / c.indexer_compress_ratio;
+        if sparse
+            && (c.indexer_n_heads != 4 || c.indexer_head_dim != 128 || !(1..=512).contains(&topk))
+        {
+            return Ok(None);
+        }
+        let layer = self.pool_layer(i);
+        let (slot_mapping, bt, k_pool, v_pool, k_scale, v_scale) = {
+            let Some(adapter) = self.paged.as_mut() else {
+                return Ok(None);
+            };
+            let page_size = adapter.block_size() as usize;
+            if page_size != 32 {
+                return Ok(None);
+            }
+            let Some(table) = adapter.block_table() else {
+                return Ok(None);
+            };
+            let mut slots = Vec::with_capacity(t);
+            for j in 0..t {
+                let Some(slot) = u32::try_from(base + j)
+                    .ok()
+                    .and_then(|p| table.absolute_slot_index(p))
+                else {
+                    return Ok(None);
+                };
+                let Ok(slot_i32) = i32::try_from(slot) else {
+                    return Ok(None);
+                };
+                slots.push(slot_i32);
+            }
+            let bt = self.gather_block_cache.borrow_mut().get_or_build_row(
+                table,
+                page_size,
+                base + t,
+            )?;
+            let (kp, vp, ks, vs, kv_mode) = adapter
+                .native_fused_write_pool_arrays(layer)
+                .map_err(Error::from_reason)?;
+            if kv_mode != 2 {
+                return Ok(None);
+            }
+            let slot_arr = MxArray::from_int32(&slots, &[t as i64])?;
+            (slot_arr, bt, kp, vp, ks, vs)
+        };
+
+        let p = format!("layers.{i}.self_attn");
+        let g = format!("blk.{i}");
+        let qw = self.cuda_qk_norm_weight_bf16(
+            &format!("{p}.q_norm.weight"),
+            &format!("{g}.attn_q_norm.weight"),
+        )?;
+        let kw = self.cuda_qk_norm_weight_bf16(
+            &format!("{p}.k_norm.weight"),
+            &format!("{g}.attn_k_norm.weight"),
+        )?;
+        let (kh, hd) = (c.num_key_value_heads as i64, c.head_dim as i64);
+        let k_in = projections.k.reshape(&[1, t as i64, kh, hd])?;
+        let v_in = projections.v.reshape(&[1, t as i64, kh, hd])?;
+        let positions: Vec<i32> = (0..t).map(|j| (base + j) as i32).collect();
+        let pos_arr = MxArray::from_int32(&positions, &[t as i64])?;
+        let (inv_freq, mscale) = match self.cuda_yarn_params.clone() {
+            Some((inv, ms)) => (Some(inv), ms),
+            None => (None, 1.0f32),
+        };
+        let Some((q, k_pool_out, v_pool_out)) =
+            crate::kernels::qwen4::paged_qk_norm_rope_kv_write_cuda(
+                qg,
+                &k_in,
+                &v_in,
+                &qw,
+                &kw,
+                &k_pool,
+                &v_pool,
+                &slot_mapping,
+                &pos_arr,
+                inv_freq.as_ref(),
+                c.rms_norm_eps as f32,
+                c.rope_dims(),
+                c.rope_theta() as f32,
+                1.0,
+                mscale,
+                2 * c.head_dim,
+                0.0,
+            )?
+        else {
+            return Ok(None);
+        };
+        if let Some(adapter) = self.paged.as_mut() {
+            adapter
+                .commit_native_fused_write(
+                    layer,
+                    k_pool_out.clone(),
+                    v_pool_out.clone(),
+                    k_scale,
+                    v_scale,
+                )
+                .map_err(Error::from_reason)?;
+        }
+
+        // Compress complete 4-token indexer blocks into `index_pool`.
+        let id = c.indexer_head_dim as i64;
+        let tail = cache.index_tail.len();
+        let mut raw = cache.index_tail.clone();
+        raw.push(projections.ik.reshape(&[t as i64, id])?);
+        let raw = MxArray::concatenate_many(raw.iter().collect(), Some(0))?;
+        let ratio = c.indexer_compress_ratio;
+        let blocks = (tail + t) / ratio;
+        let used = blocks * ratio;
+        if blocks > 0 {
+            let raw_used = raw.slice_axis(0, 0, used as i64)?;
+            let rotated =
+                if let Some(fast) = self.cuda_compress_index_blocks(&raw_used, i, base - tail)? {
+                    fast
+                } else {
+                    let means = raw_used
+                        .reshape(&[blocks as i64, ratio as i64, id])?
+                        .astype(DType::Float32)?
+                        .mean(Some(&[1]), Some(false))?
+                        .astype(dtype)?;
+                    let norms = self.norm(
+                        &means,
+                        &format!("{p}.indexer.k_layernorm.weight"),
+                        &format!("{g}.indexer.k_norm.weight"),
+                        c.indexer_head_dim,
+                        true,
+                    )?;
+                    self.rope_window_positions(
+                        &norms.reshape(&[1, 1, blocks as i64, id])?,
+                        (0..blocks).map(|b| base - tail + b * ratio),
+                    )?
+                    .reshape(&[blocks as i64, id])?
+                };
+            let keys = self.append_index_blocks(i, cache, rotated)?;
+            self.submit_state(&[&keys], "qwen4::window::index_keys")?;
+        }
+        cache.index_tail = (used..tail + t)
+            .map(|r| raw.slice_axis(0, r as i64, r as i64 + 1))
+            .collect::<Result<_>>()?;
+
+        let use_sparse = sparse && cache.index_blocks > topk;
+        let iq_rot = if use_sparse {
+            Some(self.qsa_query(i, &projections.iq, base, t)?)
+        } else {
+            None
+        };
+        let index_pool = if use_sparse {
+            let adapter = self
+                .paged
+                .as_ref()
+                .ok_or_else(|| Error::from_reason("Qwen4 paged prefill lost paged cache"))?;
+            Some(
+                adapter
+                    .index_pool_array(layer)
+                    .map_err(Error::from_reason)?,
+            )
+        } else {
+            None
+        };
+        let scale = (c.head_dim as f32).powf(-0.5);
+        let out = crate::kernels::qwen4::paged_qsa_prefill_cuda(
+            &q,
+            iq_rot.as_ref(),
+            None,
+            &k_pool_out,
+            &v_pool_out,
+            index_pool.as_ref(),
+            &bt,
+            base,
+            Some(cache.index_blocks),
+            scale,
+            topk,
+        )?
+        .ok_or_else(|| Error::from_reason("Qwen4 CUDA paged_qsa_prefill_cuda failed"))?;
+
+        cache.keys = None;
+        cache.values = None;
+        let gated = math::attention_output(&out, qg)?;
+        Ok(Some(gated))
+    }
+
+    /// Single-row zero-copy CUDA paged QSA decode (`T = 1`, `L = 1`, `D = 256`,
+    /// BF16 `LayerKVPool`) for `attention_projected`:
+    /// `paged_qk_norm_rope_kv_write_cuda` -> `commit_native_fused_write` ->
+    /// `cuda_compress_index_blocks` + `append_index_blocks` ->
+    /// `paged_qsa_attention_batch_cuda` -> `math::attention_output` -> optional `o_proj`.
+    #[allow(clippy::too_many_arguments)]
+    pub(in super::super) fn cuda_paged_attention_single(
+        &mut self,
+        x: &MxArray,
+        i: usize,
+        cache: &mut LayerCache,
+        projections: &AttentionProjections,
+        qg: &MxArray,
+        pos: usize,
+        project_output: bool,
+    ) -> Result<Option<MxArray>> {
+        let dtype = x.dtype()?;
+        if !self.can_use_cuda_paged_qsa(dtype) || cache.draft_rows.is_some() {
+            return Ok(None);
+        }
+        let c = self.config.clone();
+        let topk = c.indexer_budget / c.indexer_compress_ratio;
+        let layer = self.pool_layer(i);
+        let (slot_i32, bt, max_pages, k_pool, v_pool, k_scale, v_scale) = {
+            let Some(adapter) = self.paged.as_mut() else {
+                return Ok(None);
+            };
+            let page_size = adapter.block_size() as usize;
+            if page_size != 32 {
+                return Ok(None);
+            }
+            let Some(table) = adapter.block_table() else {
+                return Ok(None);
+            };
+            let Some(slot) = u32::try_from(pos)
+                .ok()
+                .and_then(|p| table.absolute_slot_index(p))
+            else {
+                return Ok(None);
+            };
+            let Ok(slot_i32) = i32::try_from(slot) else {
+                return Ok(None);
+            };
+            let bt =
+                self.gather_block_cache
+                    .borrow_mut()
+                    .get_or_build_row(table, page_size, pos + 1)?;
+            let max_pages = bt.shape_at(1)? as usize;
+            let (kp, vp, ks, vs, kv_mode) = adapter
+                .native_fused_write_pool_arrays(layer)
+                .map_err(Error::from_reason)?;
+            if kv_mode != 2 {
+                return Ok(None);
+            }
+            (slot_i32, bt, max_pages, kp, vp, ks, vs)
+        };
+        let need_indexer = max_pages * 8 > topk;
+        if need_indexer
+            && (c.indexer_n_heads != 4 || c.indexer_head_dim != 128 || !(1..=512).contains(&topk))
+        {
+            return Ok(None);
+        }
+
+        let (slot_mapping, pos_arr, r2l, qends) = {
+            let reuse = self
+                .cuda_solo_ar_qsa_meta
+                .as_ref()
+                .is_some_and(|m| m.pos == pos && m.slot_i32 == slot_i32);
+            if !reuse {
+                let r2l = match self.cuda_solo_ar_qsa_meta.as_ref() {
+                    Some(prev) => prev.r2l.clone(),
+                    None => MxArray::from_int32(&[0], &[1])?,
+                };
+                let (prev_nb_val, prev_nb_arr) = match self.cuda_solo_ar_qsa_meta.as_ref() {
+                    Some(prev) => (prev.index_blocks, prev.lane_nb.clone()),
+                    None => (0, MxArray::from_int32(&[0], &[1])?),
+                };
+                self.cuda_solo_ar_qsa_meta = Some(SoloArQsaMeta {
+                    pos,
+                    slot_i32,
+                    index_blocks: prev_nb_val,
+                    slot_arr: MxArray::from_int32(&[slot_i32], &[1])?,
+                    pos_arr: MxArray::from_int32(&[pos as i32], &[1])?,
+                    r2l,
+                    qends: MxArray::from_int32(&[(pos + 1) as i32], &[1])?,
+                    lane_nb: prev_nb_arr,
+                });
+            }
+            let m = self
+                .cuda_solo_ar_qsa_meta
+                .as_ref()
+                .ok_or_else(|| Error::from_reason("Qwen4 solo AR QSA metadata missing"))?;
+            (
+                m.slot_arr.clone(),
+                m.pos_arr.clone(),
+                m.r2l.clone(),
+                m.qends.clone(),
+            )
+        };
+
+        let p = format!("layers.{i}.self_attn");
+        let g = format!("blk.{i}");
+        let qw = self.cuda_qk_norm_weight_bf16(
+            &format!("{p}.q_norm.weight"),
+            &format!("{g}.attn_q_norm.weight"),
+        )?;
+        let kw = self.cuda_qk_norm_weight_bf16(
+            &format!("{p}.k_norm.weight"),
+            &format!("{g}.attn_k_norm.weight"),
+        )?;
+        let (kh, hd) = (c.num_key_value_heads as i64, c.head_dim as i64);
+        let k_in = projections.k.reshape(&[1, 1, kh, hd])?;
+        let v_in = projections.v.reshape(&[1, 1, kh, hd])?;
+        let (inv_freq, mscale) = match self.cuda_yarn_params.clone() {
+            Some((inv, ms)) => (Some(inv), ms),
+            None => (None, 1.0f32),
+        };
+        let Some((q, k_pool_out, v_pool_out)) =
+            crate::kernels::qwen4::paged_qk_norm_rope_kv_write_cuda(
+                qg,
+                &k_in,
+                &v_in,
+                &qw,
+                &kw,
+                &k_pool,
+                &v_pool,
+                &slot_mapping,
+                &pos_arr,
+                inv_freq.as_ref(),
+                c.rms_norm_eps as f32,
+                c.rope_dims(),
+                c.rope_theta() as f32,
+                1.0,
+                mscale,
+                2 * c.head_dim,
+                0.0,
+            )?
+        else {
+            return Ok(None);
+        };
+        if let Some(adapter) = self.paged.as_mut() {
+            adapter
+                .commit_native_fused_write(
+                    layer,
+                    k_pool_out.clone(),
+                    v_pool_out.clone(),
+                    k_scale,
+                    v_scale,
+                )
+                .map_err(Error::from_reason)?;
+        }
+
+        let id = c.indexer_head_dim as i64;
+        cache.index_tail.push(projections.ik.reshape(&[1, id])?);
+        if cache.index_tail.len() == c.indexer_compress_ratio {
+            let raw_rows = MxArray::concatenate_many(cache.index_tail.iter().collect(), Some(0))?;
+            let start_pos = pos + 1 - c.indexer_compress_ratio;
+            let block =
+                if let Some(fused) = self.cuda_compress_index_blocks(&raw_rows, i, start_pos)? {
+                    fused
+                } else {
+                    let raw = raw_rows
+                        .astype(DType::Float32)?
+                        .mean(Some(&[0]), Some(true))?
+                        .astype(dtype)?;
+                    let raw = self.norm(
+                        &raw,
+                        &format!("{p}.indexer.k_layernorm.weight"),
+                        &format!("{g}.indexer.k_norm.weight"),
+                        c.indexer_head_dim,
+                        true,
+                    )?;
+                    self.rope(&raw, start_pos)?
+                };
+            let keys = self.append_index_blocks(i, cache, block)?;
+            self.submit_state(&[&keys], "qwen4::decoder::block")?;
+            cache.index_tail.clear();
+        }
+
+        let iq_rot = if need_indexer {
+            Some(self.qsa_query(i, &projections.iq, pos, 1)?)
+        } else {
+            None
+        };
+        let index_pool = if need_indexer {
+            let adapter = self
+                .paged
+                .as_ref()
+                .ok_or_else(|| Error::from_reason("Qwen4 paged decode lost paged cache"))?;
+            Some(
+                adapter
+                    .index_pool_array(layer)
+                    .map_err(Error::from_reason)?,
+            )
+        } else {
+            None
+        };
+        let lane_nb = {
+            let m = self
+                .cuda_solo_ar_qsa_meta
+                .as_mut()
+                .ok_or_else(|| Error::from_reason("Qwen4 solo AR QSA metadata missing"))?;
+            if m.index_blocks != cache.index_blocks {
+                m.lane_nb = MxArray::from_int32(&[cache.index_blocks as i32], &[1])?;
+                m.index_blocks = cache.index_blocks;
+            }
+            m.lane_nb.clone()
+        };
+        let scale = (c.head_dim as f32).powf(-0.5);
+        let out = crate::kernels::qwen4::paged_qsa_attention_batch_cuda(
+            &q,
+            iq_rot.as_ref(),
+            None,
+            &k_pool_out,
+            &v_pool_out,
+            index_pool.as_ref(),
+            &bt,
+            &r2l,
+            &qends,
+            &lane_nb,
+            None,
+            0,
+            scale,
+            topk,
+        )?
+        .ok_or_else(|| Error::from_reason("Qwen4 CUDA paged_qsa_attention_batch_cuda failed"))?;
+
+        let gated = math::attention_output(&out, qg)?;
+        if project_output {
+            self.linear(
+                &gated,
+                &format!("{p}.o_proj.weight"),
+                &format!("{g}.attn_output.weight"),
+            )
+            .map(Some)
+        } else {
+            Ok(Some(gated))
+        }
+    }
+
+    /// Multi-row causal paged CUDA QSA verification for solo `verify_qsa_rows`
+    /// (`rows in 1..=16`, `D = 256`, BF16 `LayerKVPool`).
+    #[allow(clippy::too_many_arguments)]
+    pub(in super::super) fn cuda_paged_verify_qsa_rows(
+        &mut self,
+        mixed: &MxArray,
+        tokens: &[u32],
+        i: usize,
+        cache: &mut LayerCache,
+        projections: &AttentionProjections,
+        saved: &mut [LayerCache],
+    ) -> Result<Option<MxArray>> {
+        let rows = tokens.len();
+        let dtype = mixed.dtype()?;
+        if !self.can_use_cuda_paged_qsa(dtype)
+            || cache.draft_rows.is_some()
+            || !(1..=16).contains(&rows)
+        {
+            return Ok(None);
+        }
+        let c = self.config.clone();
+        let base = self.history.len();
+        let topk = c.indexer_budget / c.indexer_compress_ratio;
+        let layer = self.pool_layer(i);
+        let (slot_mapping, bt, max_pages, k_pool, v_pool, k_scale, v_scale) = {
+            let Some(adapter) = self.paged.as_mut() else {
+                return Ok(None);
+            };
+            let page_size = adapter.block_size() as usize;
+            if page_size != 32 {
+                return Ok(None);
+            }
+            let Some(table) = adapter.block_table() else {
+                return Ok(None);
+            };
+            let mut slots = Vec::with_capacity(rows);
+            for j in 0..rows {
+                let Some(slot) = u32::try_from(base + j)
+                    .ok()
+                    .and_then(|p| table.absolute_slot_index(p))
+                else {
+                    return Ok(None);
+                };
+                let Ok(slot_i32) = i32::try_from(slot) else {
+                    return Ok(None);
+                };
+                slots.push(slot_i32);
+            }
+            let bt = self.gather_block_cache.borrow_mut().get_or_build_row(
+                table,
+                page_size,
+                base + rows,
+            )?;
+            let max_pages = bt.shape_at(1)? as usize;
+            let (kp, vp, ks, vs, kv_mode) = adapter
+                .native_fused_write_pool_arrays(layer)
+                .map_err(Error::from_reason)?;
+            if kv_mode != 2 {
+                return Ok(None);
+            }
+            let slot_arr = MxArray::from_int32(&slots, &[rows as i64])?;
+            (slot_arr, bt, max_pages, kp, vp, ks, vs)
+        };
+        let need_indexer = max_pages * 8 > topk;
+        if need_indexer
+            && (c.indexer_n_heads != 4 || c.indexer_head_dim != 128 || !(1..=512).contains(&topk))
+        {
+            return Ok(None);
+        }
+
+        let p = format!("layers.{i}.self_attn");
+        let g = format!("blk.{i}");
+        let (nh, kh, hd) = (
+            c.num_attention_heads as i64,
+            c.num_key_value_heads as i64,
+            c.head_dim as i64,
+        );
+        let qg_all = projections.qg.reshape(&[1, rows as i64, nh, 2 * hd])?;
+        let k_in = projections.k.reshape(&[1, rows as i64, kh, hd])?;
+        let v_in = projections.v.reshape(&[1, rows as i64, kh, hd])?;
+        let qw = self.cuda_qk_norm_weight_bf16(
+            &format!("{p}.q_norm.weight"),
+            &format!("{g}.attn_q_norm.weight"),
+        )?;
+        let kw = self.cuda_qk_norm_weight_bf16(
+            &format!("{p}.k_norm.weight"),
+            &format!("{g}.attn_k_norm.weight"),
+        )?;
+        let positions: Vec<i32> = (0..rows).map(|j| (base + j) as i32).collect();
+        let pos_arr = MxArray::from_int32(&positions, &[rows as i64])?;
+        let (inv_freq, mscale) = match self.cuda_yarn_params.clone() {
+            Some((inv, ms)) => (Some(inv), ms),
+            None => (None, 1.0f32),
+        };
+        let Some((q_all, k_pool_out, v_pool_out)) =
+            crate::kernels::qwen4::paged_qk_norm_rope_kv_write_cuda(
+                &qg_all,
+                &k_in,
+                &v_in,
+                &qw,
+                &kw,
+                &k_pool,
+                &v_pool,
+                &slot_mapping,
+                &pos_arr,
+                inv_freq.as_ref(),
+                c.rms_norm_eps as f32,
+                c.rope_dims(),
+                c.rope_theta() as f32,
+                1.0,
+                mscale,
+                2 * c.head_dim,
+                0.0,
+            )?
+        else {
+            return Ok(None);
+        };
+        if let Some(adapter) = self.paged.as_mut() {
+            adapter
+                .commit_native_fused_write(
+                    layer,
+                    k_pool_out.clone(),
+                    v_pool_out.clone(),
+                    k_scale,
+                    v_scale,
+                )
+                .map_err(Error::from_reason)?;
+        }
+
+        let id = c.indexer_head_dim as i64;
+        let pre_index_blocks = cache.index_blocks;
+        let pre_index_tail = cache.index_tail.clone();
+        let mut query_ends = Vec::with_capacity(rows);
+        let loop_res: Result<()> = (|| {
+            for (j, (&token, saved_j)) in tokens.iter().zip(saved.iter_mut()).enumerate() {
+                self.check_cancelled()?;
+                let pos = base + j;
+                query_ends.push((pos + 1) as i32);
+                let ik = projections.ik.slice_axis(1, j as i64, j as i64 + 1)?;
+                cache.index_tail.push(ik.reshape(&[1, id])?);
+                if cache.index_tail.len() == c.indexer_compress_ratio {
+                    let raw_rows =
+                        MxArray::concatenate_many(cache.index_tail.iter().collect(), Some(0))?;
+                    let start_pos = pos + 1 - c.indexer_compress_ratio;
+                    let block = if let Some(fused) =
+                        self.cuda_compress_index_blocks(&raw_rows, i, start_pos)?
+                    {
+                        fused
+                    } else {
+                        let raw = raw_rows
+                            .astype(DType::Float32)?
+                            .mean(Some(&[0]), Some(true))?
+                            .astype(dtype)?;
+                        let raw = self.norm(
+                            &raw,
+                            &format!("{p}.indexer.k_layernorm.weight"),
+                            &format!("{g}.indexer.k_norm.weight"),
+                            c.indexer_head_dim,
+                            true,
+                        )?;
+                        self.rope(&raw, start_pos)?
+                    };
+                    let keys = self.append_index_blocks(i, cache, block)?;
+                    self.submit_state(&[&keys], "qwen4::decoder::block")?;
+                    cache.index_tail.clear();
+                }
+                self.history.push(token);
+                saved_j.index_tail = cache.index_tail.clone();
+                saved_j.index_keys = cache.index_keys.clone();
+                saved_j.flat_index_blocks = cache.flat_index_blocks;
+                saved_j.index_blocks = cache.index_blocks;
+            }
+            Ok(())
+        })();
+        self.history.truncate(base);
+        if let Err(err) = loop_res {
+            cache.index_blocks = pre_index_blocks;
+            cache.index_tail = pre_index_tail;
+            return Err(err);
+        }
+
+        let iq_rot = if need_indexer {
+            Some(self.qsa_query(i, &projections.iq, base, rows)?)
+        } else {
+            None
+        };
+        let index_pool = if need_indexer {
+            let adapter = self
+                .paged
+                .as_ref()
+                .ok_or_else(|| Error::from_reason("Qwen4 verify QSA lost paged cache"))?;
+            Some(
+                adapter
+                    .index_pool_array(layer)
+                    .map_err(Error::from_reason)?,
+            )
+        } else {
+            None
+        };
+        let r2l = MxArray::zeros(&[rows as i64], Some(DType::Int32))?;
+        let qends = MxArray::from_int32(&query_ends, &[rows as i64])?;
+        let lane_nb = MxArray::from_int32(&[cache.index_blocks as i32], &[1])?;
+        let scale = (c.head_dim as f32).powf(-0.5);
+        let out = crate::kernels::qwen4::paged_qsa_attention_batch_cuda(
+            &q_all,
+            iq_rot.as_ref(),
+            None,
+            &k_pool_out,
+            &v_pool_out,
+            index_pool.as_ref(),
+            &bt,
+            &r2l,
+            &qends,
+            &lane_nb,
+            None,
+            0,
+            scale,
+            topk,
+        )?
+        .ok_or_else(|| Error::from_reason("Qwen4 CUDA paged_qsa_attention_batch_cuda failed"))?;
+        math::attention_output(&out, &qg_all).map(Some)
+    }
+
+    /// Tree-verify CUDA attention (`T in 1..=16`) supporting BOTH paged BF16
+    /// `LayerKVPool` and flat BF16 KV caches:
+    /// - Paged BF16 CUDA: fused `paged_qk_norm_rope_kv_write_cuda` with tree-depth
+    ///   positions `base + depths[j]` -> `commit_native_fused_write` -> unified
+    ///   `paged_qsa_attention_batch_tree_cuda` (`tree_mask = Some(...)`,
+    ///   `tree_base_pos = base`, and exact 4-token `PagedQsaTreeExtra` blocks when
+    ///   any tree row crosses `complete > topk`).
+    /// - Flat BF16 CUDA: fused `qk_norm_rope_kv_store_tree` / `_yarn_cuda` ->
+    ///   `sdpa_tree_few` (dense) or `qsa_sparse_sdpa_cuda(mask_mode = 1)` (sparse).
+    /// - Does NOT mutate `index_keys`/`index_tail`/`index_blocks` yet; returns
+    ///   [`VerifyAttnLayerTape`] so `commit_tree_deferred` compacts non-contiguous
+    ///   branches and appends committed 4-token indexer blocks cleanly.
+    ///
+    /// Build layer-invariant paged BF16 CUDA tree QSA metadata ONCE per
+    /// `verify_tree_deferred` pass (shared across all 12 QSA layers).
+    pub(in super::super) fn build_paged_tree_qsa_plan(
+        &self,
+        tree: &crate::models::qwen3_5::verify_tree::VerifyTree,
+    ) -> Result<PagedTreeQsaPlan> {
+        let t = tree.len();
+        let c = &self.config;
+        let ratio = c.indexer_compress_ratio;
+        if ratio != 4 {
+            return Err(Error::from_reason(format!(
+                "Qwen4 paged CUDA tree attention expects indexer_compress_ratio=4, got {ratio}"
+            )));
+        }
+        let topk = c.indexer_budget / ratio;
+        let scale = (c.head_dim as f32).powf(-0.5);
+        let gqa = if c.num_key_value_heads > 0
+            && c.num_attention_heads.is_multiple_of(c.num_key_value_heads)
+        {
+            c.num_attention_heads / c.num_key_value_heads
+        } else {
+            0
+        };
+        if !(1..=16).contains(&gqa) || !(1..=512).contains(&topk) || !scale.is_finite() {
+            return Err(Error::from_reason(format!(
+                "Qwen4 paged CUDA tree QSA requires gqa in 1..=16 and topk in 1..=512 (got gqa={gqa}, topk={topk})"
+            )));
+        }
+        if tree.depth.iter().any(|&d| d < 0) {
+            return Err(Error::from_reason(
+                "Qwen4 paged CUDA tree QSA received negative tree depth",
+            ));
+        }
+        let base = self.history.len();
+        let max_depth = tree.depth.iter().copied().max().unwrap_or(0).max(0) as usize;
+        let any_sparse_row = (base + max_depth + 1) / ratio > topk;
+        let tail_base = (base / ratio) * ratio;
+
+        let adapter = self
+            .paged
+            .as_ref()
+            .ok_or_else(|| Error::from_reason("Qwen4 paged tree attention lost paged cache"))?;
+        let page_size = adapter.block_size() as usize;
+        if page_size != 32 {
+            return Err(Error::from_reason(format!(
+                "Qwen4 paged CUDA tree attention expects block_size=32, got {page_size}"
+            )));
+        }
+        let table = adapter
+            .block_table()
+            .ok_or_else(|| Error::from_reason("Qwen4 paged tree attention missing block table"))?;
+        let mut tree_slots = Vec::with_capacity(t);
+        for j in 0..t {
+            let slot = u32::try_from(base + j)
+                .ok()
+                .and_then(|pos| table.absolute_slot_index(pos))
+                .and_then(|s| i32::try_from(s).ok())
+                .ok_or_else(|| {
+                    Error::from_reason(format!(
+                        "Qwen4 paged tree attention missing physical slot for pos {}",
+                        base + j
+                    ))
+                })?;
+            tree_slots.push(slot);
+        }
+        let mut committed_tail_slots = Vec::new();
+        if any_sparse_row {
+            committed_tail_slots.reserve(base - tail_base);
+            for p_tok in tail_base..base {
+                let slot = u32::try_from(p_tok)
+                    .ok()
+                    .and_then(|pos| table.absolute_slot_index(pos))
+                    .and_then(|s| i32::try_from(s).ok())
+                    .ok_or_else(|| {
+                        Error::from_reason(format!(
+                            "Qwen4 paged tree attention missing committed tail slot for pos {p_tok}"
+                        ))
+                    })?;
+                committed_tail_slots.push(slot);
+            }
+        }
+        let bt =
+            self.gather_block_cache
+                .borrow_mut()
+                .get_or_build_row(table, page_size, base + t)?;
+        let max_pages = bt.shape_at(1)? as usize;
+        if max_pages == 0 {
+            return Err(Error::from_reason(
+                "Qwen4 paged CUDA tree attention has empty block table",
+            ));
+        }
+        let need_indexer = max_pages * 8 > topk || any_sparse_row;
+        let slot_arr = MxArray::from_int32(&tree_slots, &[t as i64])?;
+        let positions: Vec<i32> = tree
+            .depth
+            .iter()
+            .map(|&d| (base + d as usize) as i32)
+            .collect();
+        let pos_arr = MxArray::from_int32(&positions, &[t as i64])?;
+        let r2l = MxArray::zeros(&[t as i64], Some(DType::Int32))?;
+        let qends = MxArray::from_int32(&vec![(base + t) as i32; t], &[t as i64])?;
+        let expected_index_blocks = base / ratio;
+        let lane_nb = MxArray::from_int32(&[expected_index_blocks as i32], &[1])?;
+
+        let sparse = if any_sparse_row {
+            let mut node_extra_id: Vec<Option<i32>> = vec![None; t];
+            let mut blocks = Vec::new();
+            let mut extra_kv_slots_host: Vec<i32> = Vec::new();
+            for u in 0..t {
+                let pos_u = base + tree.depth[u] as usize;
+                if !(pos_u + 1).is_multiple_of(ratio) {
+                    continue;
+                }
+                let start_pos = pos_u - (ratio - 1);
+                let mut blk_src: [Option<TreeBlockSource>; 4] = [None; 4];
+                let mut blk_slots: [i32; 4] = [-1; 4];
+                let mut cur = u as i32;
+                while cur >= 0 {
+                    let v = cur as usize;
+                    let pos_v = base + tree.depth[v] as usize;
+                    if pos_v < start_pos {
+                        break;
+                    }
+                    let k = pos_v - start_pos;
+                    if k < 4 {
+                        blk_src[k] = Some(TreeBlockSource::TreeNode(v));
+                        blk_slots[k] = tree_slots[v];
+                    }
+                    cur = tree.parent[v];
+                }
+                for k in 0..4 {
+                    if blk_src[k].is_none() {
+                        let p_tok = start_pos + k;
+                        if p_tok < tail_base || p_tok >= base {
+                            return Err(Error::from_reason(format!(
+                                "Qwen4 paged CUDA sparse tree block pos {p_tok} outside committed tail [{tail_base}, {base})"
+                            )));
+                        }
+                        let tail_idx = p_tok - tail_base;
+                        blk_src[k] = Some(TreeBlockSource::CommittedTail(tail_idx));
+                        blk_slots[k] = committed_tail_slots[tail_idx];
+                    }
+                }
+                let sources = [
+                    blk_src[0].ok_or_else(|| {
+                        Error::from_reason("Qwen4 paged CUDA sparse tree missing block row")
+                    })?,
+                    blk_src[1].ok_or_else(|| {
+                        Error::from_reason("Qwen4 paged CUDA sparse tree missing block row")
+                    })?,
+                    blk_src[2].ok_or_else(|| {
+                        Error::from_reason("Qwen4 paged CUDA sparse tree missing block row")
+                    })?,
+                    blk_src[3].ok_or_else(|| {
+                        Error::from_reason("Qwen4 paged CUDA sparse tree missing block row")
+                    })?,
+                ];
+                let eid = blocks.len() as i32;
+                node_extra_id[u] = Some(eid);
+                blocks.push(TreeSparseBlockPlan { start_pos, sources });
+                extra_kv_slots_host.extend_from_slice(&blk_slots);
+            }
+            let num_extra = blocks.len();
+            if num_extra > 0 {
+                let extra_kv_slots =
+                    MxArray::from_int32(&extra_kv_slots_host, &[num_extra as i64, 4])?;
+                let mut row_extra_ids_host = vec![-1i32; t * 4];
+                let mut row_extra_cnt_host = vec![0i32; t];
+                let mut tail_mask_host = vec![0u32; t];
+                let mut path = Vec::with_capacity(t);
+                for q_idx in 0..t {
+                    path.clear();
+                    let mut cur = q_idx as i32;
+                    while cur >= 0 {
+                        let v = cur as usize;
+                        path.push(v);
+                        cur = tree.parent[v];
+                    }
+                    path.reverse();
+                    let mut cnt = 0usize;
+                    for &v in &path {
+                        if let Some(eid) = node_extra_id[v] {
+                            if cnt >= 4 {
+                                return Err(Error::from_reason(
+                                    "Qwen4 paged CUDA sparse tree exceeded 4 extra blocks on one path",
+                                ));
+                            }
+                            row_extra_ids_host[q_idx * 4 + cnt] = eid;
+                            cnt += 1;
+                        }
+                    }
+                    row_extra_cnt_host[q_idx] = cnt as i32;
+                    let tail_cut_pos = ((base + tree.depth[q_idx] as usize + 1) / ratio) * ratio;
+                    let mut tmask = 0u32;
+                    for &v in &path {
+                        if base + tree.depth[v] as usize >= tail_cut_pos {
+                            tmask |= 1u32 << v;
+                        }
+                    }
+                    tail_mask_host[q_idx] = tmask;
+                }
+                let row_extra_ids = MxArray::from_int32(&row_extra_ids_host, &[t as i64, 4])?;
+                let row_extra_cnt = MxArray::from_int32(&row_extra_cnt_host, &[t as i64])?;
+                let tail_mask = MxArray::from_uint32(&tail_mask_host, &[t as i64])?;
+                Some(PagedTreeSparsePlan {
+                    blocks,
+                    extra_kv_slots,
+                    row_extra_ids,
+                    row_extra_cnt,
+                    tail_mask,
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        Ok(PagedTreeQsaPlan {
+            base,
+            expected_index_blocks,
+            any_sparse_row,
+            need_indexer,
+            tree_slots,
+            slot_arr,
+            pos_arr,
+            bt,
+            r2l,
+            qends,
+            lane_nb,
+            sparse,
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(in super::super) fn cuda_verify_attention_tree(
         &mut self,
@@ -340,35 +1391,30 @@ impl Decoder {
         projections: &AttentionProjections,
         tree: &crate::models::qwen3_5::verify_tree::VerifyTree,
         views: &crate::models::qwen3_5::verify_tree::TreeDeviceViews,
+        paged_plan: Option<&PagedTreeQsaPlan>,
     ) -> Result<(MxArray, VerifyAttnLayerTape)> {
         let t = tree.len();
+        let c = self.config.clone();
         if !super::super::super::cuda_qwen4_fast_enabled()
-            || self.paged.is_some()
+            || (self.paged.is_some() && c.kv_format != crate::transformer::KvFormat::Bf16)
             || cache.draft_rows.is_some()
             || self.has_media_rope()
-            || self.yarn.is_some()
+            || (self.yarn.is_some() && self.cuda_yarn_params.is_none())
             || self.position_override.is_some()
             || x.dtype()? != DType::BFloat16
             || !(1..=16).contains(&t)
         {
             return Err(Error::from_reason(
-                "Qwen4 tree attention verify requires flat CUDA BF16 (T in 1..=16, no MRoPE/YaRN)",
+                "Qwen4 tree attention verify requires CUDA BF16 (T in 1..=16, no MRoPE)",
             ));
         }
-        let c = self.config.clone();
         if c.head_dim != 256 {
             return Err(Error::from_reason(format!(
                 "Qwen4 tree attention verify expects head_dim=256, got {}",
                 c.head_dim
             )));
         }
-        let pre_kv_len = cache.flat_kv_len()?;
         let base = self.history.len();
-        if pre_kv_len != base {
-            return Err(Error::from_reason(format!(
-                "Qwen4 tree attention flat_kv_len ({pre_kv_len}) != history.len() ({base})"
-            )));
-        }
         let (nh, kh, hd) = (
             c.num_attention_heads as i64,
             c.num_key_value_heads as i64,
@@ -384,41 +1430,292 @@ impl Decoder {
             &format!("{p}.k_norm.weight"),
             &format!("{g}.attn_k_norm.weight"),
         )?;
-        let (offset, k_buf, v_buf) = cache.ensure_flat_kv_capacity(kh, hd, t, DType::BFloat16)?;
-        debug_assert_eq!(offset, pre_kv_len);
         let qg = projections.qg.reshape(&[1, t as i64, nh, 2 * hd])?;
-        let q_in = qg.slice_axis(3, 0, hd)?;
         let k_in = projections.k.reshape(&[1, t as i64, kh, hd])?;
         let v_in = projections.v.reshape(&[1, t as i64, kh, hd])?;
-        let (q, new_k, new_v) = crate::kernels::kv::qk_norm_rope_kv_store_tree(
-            &q_in,
-            &k_in,
-            &v_in,
-            &qw,
-            &kw,
-            &k_buf,
-            &v_buf,
-            &views.depths_i32,
-            c.rms_norm_eps as f32,
-            c.rope_dims() as i32,
-            c.rope_theta() as f32,
-            1.0,
-            offset as i32,
-        )?
-        .ok_or_else(|| Error::from_reason("Qwen4 CUDA qk_norm_rope_kv_store_tree failed"))?;
+        let id = c.indexer_head_dim as i64;
+        let ratio = c.indexer_compress_ratio;
+        let topk = c.indexer_budget / ratio;
+        let pre_index_tail = cache.index_tail.clone();
+        let ik_rows = projections.ik.reshape(&[t as i64, id])?;
+        let scale = (c.head_dim as f32).powf(-0.5);
+
+        if self.paged.is_some() {
+            let owned_plan;
+            let plan = match paged_plan {
+                Some(p) if p.base == base => p,
+                _ => {
+                    owned_plan = self.build_paged_tree_qsa_plan(tree)?;
+                    &owned_plan
+                }
+            };
+            if plan.any_sparse_row
+                && (cache.index_blocks != base / ratio || pre_index_tail.len() != base % ratio)
+            {
+                return Err(Error::from_reason(format!(
+                    "Qwen4 paged CUDA sparse tree QSA index state mismatch: base={base}, index_blocks={}, index_tail={}",
+                    cache.index_blocks,
+                    pre_index_tail.len(),
+                )));
+            }
+            if plan.need_indexer
+                && (c.indexer_n_heads != 4
+                    || c.indexer_head_dim != 128
+                    || projections.iq.dtype()? != DType::BFloat16)
+            {
+                return Err(Error::from_reason(
+                    "Qwen4 paged CUDA sparse tree QSA requires ih=4, id=128, BF16 iq",
+                ));
+            }
+            let layer = self.pool_layer(i);
+            let (k_pool, v_pool, k_scale, v_scale, index_pool) = {
+                let adapter = self.paged.as_mut().ok_or_else(|| {
+                    Error::from_reason("Qwen4 paged tree attention lost paged cache")
+                })?;
+                let (kp, vp, ks, vs, kv_mode) = adapter
+                    .native_fused_write_pool_arrays(layer)
+                    .map_err(Error::from_reason)?;
+                if kv_mode != 2
+                    || kp.dtype()? != DType::BFloat16
+                    || vp.dtype()? != DType::BFloat16
+                    || kp.ndim()? != 4
+                    || vp.ndim()? != 4
+                    || kp.shape_at(0)? < 1
+                    || kp.shape_at(1)? != kh
+                    || kp.shape_at(2)? != 32
+                    || kp.shape_at(3)? != 256
+                    || vp.shape_at(0)? != kp.shape_at(0)?
+                    || vp.shape_at(1)? != kh
+                    || vp.shape_at(2)? != 32
+                    || vp.shape_at(3)? != 256
+                {
+                    return Err(Error::from_reason(format!(
+                        "Qwen4 paged CUDA tree attention requires [B, Hkv, 32, 256] BF16 pool (kv_mode={kv_mode})"
+                    )));
+                }
+                let index_pool = if plan.need_indexer {
+                    let ip = adapter
+                        .index_pool_array(layer)
+                        .map_err(Error::from_reason)?;
+                    if ip.dtype()? != DType::BFloat16
+                        || ip.ndim()? != 3
+                        || ip.shape_at(0)? != kp.shape_at(0)?
+                        || ip.shape_at(1)? != 8
+                        || ip.shape_at(2)? != 128
+                    {
+                        return Err(Error::from_reason(
+                            "Qwen4 paged CUDA sparse tree QSA requires [B, 8, 128] BF16 index pool",
+                        ));
+                    }
+                    Some(ip)
+                } else {
+                    None
+                };
+                (kp, vp, ks, vs, index_pool)
+            };
+            let (inv_freq, mscale) = match self.cuda_yarn_params.clone() {
+                Some((inv, ms)) => (Some(inv), ms),
+                None => (None, 1.0f32),
+            };
+            let (q, k_pool_out, v_pool_out) =
+                crate::kernels::qwen4::paged_qk_norm_rope_kv_write_cuda(
+                    &qg,
+                    &k_in,
+                    &v_in,
+                    &qw,
+                    &kw,
+                    &k_pool,
+                    &v_pool,
+                    &plan.slot_arr,
+                    &plan.pos_arr,
+                    inv_freq.as_ref(),
+                    c.rms_norm_eps as f32,
+                    c.rope_dims(),
+                    c.rope_theta() as f32,
+                    1.0,
+                    mscale,
+                    2 * c.head_dim,
+                    0.0,
+                )?
+                .ok_or_else(|| {
+                    Error::from_reason("Qwen4 CUDA paged_qk_norm_rope_kv_write_cuda(tree) failed")
+                })?;
+            if let Some(adapter) = self.paged.as_mut() {
+                adapter
+                    .commit_native_fused_write(
+                        layer,
+                        k_pool_out.clone(),
+                        v_pool_out.clone(),
+                        k_scale,
+                        v_scale,
+                    )
+                    .map_err(Error::from_reason)?;
+            }
+            let iq_rot = if plan.need_indexer {
+                Some(self.qsa_query_positions(
+                    i,
+                    &projections.iq,
+                    t,
+                    tree.depth.iter().map(|&d| base + d as usize),
+                )?)
+            } else {
+                None
+            };
+            let extra_index_keys_owned = if let Some(sp) = plan.sparse.as_ref() {
+                let mut extra_keys_rows: Vec<MxArray> = Vec::with_capacity(sp.blocks.len());
+                for blk in &sp.blocks {
+                    let mut raw_parts: Vec<MxArray> = Vec::with_capacity(4);
+                    for src in blk.sources {
+                        match src {
+                            TreeBlockSource::TreeNode(v) => {
+                                raw_parts.push(ik_rows.slice_axis(0, v as i64, v as i64 + 1)?);
+                            }
+                            TreeBlockSource::CommittedTail(tail_idx) => {
+                                let row = pre_index_tail.get(tail_idx).ok_or_else(|| {
+                                    Error::from_reason(
+                                        "Qwen4 paged CUDA sparse tree missing committed tail row",
+                                    )
+                                })?;
+                                raw_parts.push(row.clone());
+                            }
+                        }
+                    }
+                    let raw_rows = MxArray::concatenate_many(raw_parts.iter().collect(), Some(0))?;
+                    let key_row = if let Some(fused) =
+                        self.cuda_compress_index_blocks(&raw_rows, i, blk.start_pos)?
+                    {
+                        fused
+                    } else {
+                        let raw = raw_rows
+                            .astype(DType::Float32)?
+                            .mean(Some(&[0]), Some(true))?
+                            .astype(DType::BFloat16)?;
+                        let raw = self.norm(
+                            &raw,
+                            &format!("{p}.indexer.k_layernorm.weight"),
+                            &format!("{g}.indexer.k_norm.weight"),
+                            c.indexer_head_dim,
+                            true,
+                        )?;
+                        self.rope(&raw, blk.start_pos)?
+                    };
+                    extra_keys_rows.push(key_row);
+                }
+                if extra_keys_rows.len() == 1 {
+                    Some(extra_keys_rows.remove(0))
+                } else {
+                    Some(MxArray::concatenate_many(
+                        extra_keys_rows.iter().collect(),
+                        Some(0),
+                    )?)
+                }
+            } else {
+                None
+            };
+            let tree_extra = match (extra_index_keys_owned.as_ref(), plan.sparse.as_ref()) {
+                (Some(extra_index_keys), Some(sp)) => {
+                    Some(crate::kernels::qwen4::PagedQsaTreeExtra {
+                        extra_index_keys,
+                        extra_kv_slots: &sp.extra_kv_slots,
+                        row_extra_ids: &sp.row_extra_ids,
+                        row_extra_cnt: &sp.row_extra_cnt,
+                        tail_mask: &sp.tail_mask,
+                    })
+                }
+                _ => None,
+            };
+            let fallback_lane_nb;
+            let lane_nb = if cache.index_blocks == plan.expected_index_blocks {
+                &plan.lane_nb
+            } else {
+                fallback_lane_nb = MxArray::from_int32(&[cache.index_blocks as i32], &[1])?;
+                &fallback_lane_nb
+            };
+            let out = crate::kernels::qwen4::paged_qsa_attention_batch_tree_cuda(
+                &q,
+                iq_rot.as_ref(),
+                None,
+                &k_pool_out,
+                &v_pool_out,
+                index_pool.as_ref(),
+                &plan.bt,
+                &plan.r2l,
+                &plan.qends,
+                lane_nb,
+                Some(&views.mask_u32),
+                base,
+                scale,
+                topk,
+                tree_extra,
+            )?
+            .ok_or_else(|| {
+                Error::from_reason("Qwen4 CUDA paged_qsa_attention_batch_tree_cuda(tree) failed")
+            })?;
+            let branch = math::attention_output(&out, &qg)?;
+            return Ok((
+                branch,
+                VerifyAttnLayerTape {
+                    pre_kv_len: base,
+                    pre_index_tail,
+                    ik_rows,
+                    tree_slots: plan.tree_slots.clone(),
+                },
+            ));
+        }
+
+        let pre_kv_len = cache.flat_kv_len()?;
+        if pre_kv_len != base {
+            return Err(Error::from_reason(format!(
+                "Qwen4 tree attention flat_kv_len ({pre_kv_len}) != history.len() ({base})"
+            )));
+        }
+        let (offset, k_buf, v_buf) = cache.ensure_flat_kv_capacity(kh, hd, t, DType::BFloat16)?;
+        debug_assert_eq!(offset, pre_kv_len);
+        let q_in = qg.slice_axis(3, 0, hd)?;
+        let (q, new_k, new_v) = if let Some((inv_freq, mscale)) = self.cuda_yarn_params.clone() {
+            crate::kernels::qwen4::qk_norm_rope_kv_store_yarn_cuda(
+                &q_in,
+                &k_in,
+                &v_in,
+                &qw,
+                &kw,
+                &inv_freq,
+                Some(&views.depths_i32),
+                &k_buf,
+                &v_buf,
+                c.rms_norm_eps as f32,
+                c.rope_dims(),
+                1.0,
+                mscale,
+                offset,
+            )?
+            .ok_or_else(|| {
+                Error::from_reason("Qwen4 CUDA qk_norm_rope_kv_store_yarn_cuda(tree) failed")
+            })?
+        } else {
+            crate::kernels::kv::qk_norm_rope_kv_store_tree(
+                &q_in,
+                &k_in,
+                &v_in,
+                &qw,
+                &kw,
+                &k_buf,
+                &v_buf,
+                &views.depths_i32,
+                c.rms_norm_eps as f32,
+                c.rope_dims() as i32,
+                c.rope_theta() as f32,
+                1.0,
+                offset as i32,
+            )?
+            .ok_or_else(|| Error::from_reason("Qwen4 CUDA qk_norm_rope_kv_store_tree failed"))?
+        };
         let kv_len = pre_kv_len + t;
         cache.keys = Some(new_k.clone());
         cache.values = Some(new_v.clone());
         cache.flat_kv_rows = Some(kv_len);
 
-        let id = c.indexer_head_dim as i64;
-        let ratio = c.indexer_compress_ratio;
         let pre_index_blocks = cache.index_block_count()?;
-        let pre_index_tail = cache.index_tail.clone();
-        let ik_rows = projections.ik.reshape(&[t as i64, id])?;
-
-        let topk = c.indexer_budget / ratio;
-        let scale = (c.head_dim as f32).powf(-0.5);
         let gqa = (c.num_attention_heads / c.num_key_value_heads) as i64;
         let out = if pre_index_blocks > topk {
             if c.indexer_n_heads != 4
@@ -486,25 +1783,60 @@ impl Decoder {
                 pre_kv_len,
                 pre_index_tail,
                 ik_rows,
+                tree_slots: Vec::new(),
             },
         ))
     }
 
     /// Commit `keep` accepted nodes on full-attention layer `i` after tree verify:
-    /// trims flat KV in zero-copy when `is_contiguous_prefix`, otherwise compacts
-    /// accepted KV rows via `kernels::kv::kv_compact_rows` and reassigns handles;
-    /// then updates `index_keys` and `index_tail` from the `keep` accepted `ik` rows.
+    /// trims flat/paged KV in zero-copy when `is_contiguous_prefix`, otherwise
+    /// compacts accepted KV rows via `paged_kv_compact_rows_cuda` (paged) or
+    /// `kernels::kv::kv_compact_rows` (flat); then updates `index_keys` /
+    /// `index_pool` and `index_tail` from the `keep` accepted `ik` rows.
     #[allow(clippy::too_many_arguments)]
     pub(in super::super) fn commit_attn_tree_layer(
         &mut self,
         i: usize,
         cache: &mut LayerCache,
         tape: VerifyAttnLayerTape,
+        accepted_nodes: &[usize],
         keep: usize,
         is_contiguous_prefix: bool,
         accepted_i32: Option<&MxArray>,
     ) -> Result<()> {
-        if is_contiguous_prefix {
+        if !tape.tree_slots.is_empty() {
+            if !is_contiguous_prefix {
+                let layer = self.pool_layer(i);
+                let src: Vec<i32> = accepted_nodes.iter().map(|&n| tape.tree_slots[n]).collect();
+                let dst: Vec<i32> = tape.tree_slots[..keep].to_vec();
+                let src_arr = MxArray::from_int32(&src, &[keep as i64])?;
+                let dst_arr = MxArray::from_int32(&dst, &[keep as i64])?;
+                let (k_pool, v_pool, k_scale, v_scale, kv_mode) = {
+                    let adapter = self.paged.as_mut().ok_or_else(|| {
+                        Error::from_reason("Qwen4 paged tree commit lost paged cache")
+                    })?;
+                    adapter
+                        .native_fused_write_pool_arrays(layer)
+                        .map_err(Error::from_reason)?
+                };
+                if kv_mode != 2 {
+                    return Err(Error::from_reason(format!(
+                        "Qwen4 paged tree compact requires BF16 pool (kv_mode=2), got {kv_mode}"
+                    )));
+                }
+                let (new_k, new_v) = crate::kernels::qwen4::paged_kv_compact_rows_cuda(
+                    &k_pool, &v_pool, &src_arr, &dst_arr, keep,
+                )?
+                .ok_or_else(|| {
+                    Error::from_reason("Qwen4 CUDA paged_kv_compact_rows_cuda failed")
+                })?;
+                if let Some(adapter) = self.paged.as_mut() {
+                    adapter
+                        .commit_native_fused_write(layer, new_k, new_v, k_scale, v_scale)
+                        .map_err(Error::from_reason)?;
+                }
+            }
+        } else if is_contiguous_prefix {
             cache.flat_kv_rows = Some(tape.pre_kv_len + keep);
         } else {
             let idx = accepted_i32.ok_or_else(|| {
@@ -550,36 +1882,42 @@ impl Decoder {
         let used = total_new_blocks * ratio;
         let p = format!("layers.{i}.self_attn");
         let g = format!("blk.{i}");
-        let means = raw
-            .slice_axis(0, 0, used as i64)?
-            .reshape(&[total_new_blocks as i64, ratio as i64, id])?
-            .astype(DType::Float32)?
-            .mean(Some(&[1]), Some(false))?
-            .astype(raw.dtype()?)?;
-        let norms = self.norm(
-            &means,
-            &format!("{p}.indexer.k_layernorm.weight"),
-            &format!("{g}.indexer.k_norm.weight"),
-            c.indexer_head_dim,
-            true,
-        )?;
-        let rotated = if self.scope.is_empty() && !self.has_media_rope() && self.yarn.is_none() {
-            if total_new_blocks == 1 {
-                self.rope(&norms, tape.pre_kv_len - tail)?
-            } else {
-                let mut rows = Vec::with_capacity(total_new_blocks);
-                for b in 0..total_new_blocks {
-                    let row = norms.slice_axis(0, b as i64, b as i64 + 1)?;
-                    rows.push(self.rope(&row, tape.pre_kv_len - tail + b * ratio)?);
-                }
-                MxArray::concatenate_many(rows.iter().collect(), Some(0))?
-            }
+        let raw_used = raw.slice_axis(0, 0, used as i64)?;
+        let rotated = if let Some(fused) =
+            self.cuda_compress_index_blocks(&raw_used, i, tape.pre_kv_len - tail)?
+        {
+            fused
         } else {
-            self.rope_window_positions(
-                &norms.reshape(&[1, 1, total_new_blocks as i64, id])?,
-                (0..total_new_blocks).map(|b| tape.pre_kv_len - tail + b * ratio),
-            )?
-            .reshape(&[total_new_blocks as i64, id])?
+            let means = raw_used
+                .reshape(&[total_new_blocks as i64, ratio as i64, id])?
+                .astype(DType::Float32)?
+                .mean(Some(&[1]), Some(false))?
+                .astype(raw.dtype()?)?;
+            let norms = self.norm(
+                &means,
+                &format!("{p}.indexer.k_layernorm.weight"),
+                &format!("{g}.indexer.k_norm.weight"),
+                c.indexer_head_dim,
+                true,
+            )?;
+            if self.scope.is_empty() && !self.has_media_rope() && self.yarn.is_none() {
+                if total_new_blocks == 1 {
+                    self.rope(&norms, tape.pre_kv_len - tail)?
+                } else {
+                    let mut rows = Vec::with_capacity(total_new_blocks);
+                    for b in 0..total_new_blocks {
+                        let row = norms.slice_axis(0, b as i64, b as i64 + 1)?;
+                        rows.push(self.rope(&row, tape.pre_kv_len - tail + b * ratio)?);
+                    }
+                    MxArray::concatenate_many(rows.iter().collect(), Some(0))?
+                }
+            } else {
+                self.rope_window_positions(
+                    &norms.reshape(&[1, 1, total_new_blocks as i64, id])?,
+                    (0..total_new_blocks).map(|b| tape.pre_kv_len - tail + b * ratio),
+                )?
+                .reshape(&[total_new_blocks as i64, id])?
+            }
         };
         let _ = self.append_index_blocks(i, cache, rotated)?;
         cache.index_tail = (used..tail + keep)

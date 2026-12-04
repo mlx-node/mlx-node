@@ -194,13 +194,14 @@ pub(super) fn rope_fast(
         return Ok(None);
     }
     let shape = x.shape()?;
+    // `mlx_fast_rope` computes `exp2f(-d * log2f(base))` in FP32, which drifts by
+    // ~1 FP32 ULP at large `theta` and scales linearly with `position` (reaching
+    // ~5.5e-5 at pos=1024 on F32). Keep `DType::Float32` on the exact f64
+    // `cached_1d_cos_sin_chunk` path while BF16/FP16 inference uses `mlx_fast_rope`.
     if let Some(&width) = shape.last()
         && dims > 0
         && (dims as i64) <= width
-        && matches!(
-            x.dtype()?,
-            DType::BFloat16 | DType::Float16 | DType::Float32
-        )
+        && matches!(x.dtype()?, DType::BFloat16 | DType::Float16)
         && (shape.len() == 2 || shape.len() == 3 || (shape.len() == 4 && shape[2] == 1))
     {
         // Fast single-kernel CUDA RoPE (replaces 14-op mrope + H2D angle upload
@@ -231,6 +232,47 @@ pub(super) fn rope_fast(
         } else {
             out.reshape(&shape)?
         };
+        return Ok(Some(out));
+    }
+    Ok(None)
+}
+
+/// Fast single-kernel CUDA RoPE for a contiguous 1D window `[B, H, T, D]` starting at `first`.
+/// Matches per-row `rope_fast` (`mlx_fast_rope`, FP32 rotation) bit-for-bit across `T >= 1`.
+pub(super) fn rope_window_fast(
+    x: &MxArray,
+    first: usize,
+    count: usize,
+    dims: usize,
+    theta: f64,
+) -> Result<Option<MxArray>> {
+    if !super::super::cuda_qwen4_fast_enabled() {
+        return Ok(None);
+    }
+    let Ok(offset) = i32::try_from(first) else {
+        return Ok(None);
+    };
+    let shape = x.shape()?;
+    if shape.len() == 4
+        && count >= 1
+        && shape[2] == count as i64
+        && dims > 0
+        && (dims as i64) <= shape[3]
+        && matches!(x.dtype()?, DType::BFloat16 | DType::Float16)
+    {
+        let out = MxArray::from_handle(
+            unsafe {
+                mlx_sys::mlx_fast_rope(
+                    x.as_raw_ptr(),
+                    dims as i32,
+                    false,
+                    theta as f32,
+                    1.0,
+                    offset,
+                )
+            },
+            "qwen4::math::rope_window_fast",
+        )?;
         return Ok(Some(out));
     }
     Ok(None)

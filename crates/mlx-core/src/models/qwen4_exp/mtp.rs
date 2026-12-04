@@ -590,16 +590,25 @@ impl Inner {
             self.note_verify_wave_start(rows.len(), total_rows);
             let mut lanes = Vec::with_capacity(rows.len());
             let mut bases = Vec::with_capacity(rows.len());
-            for row in rows {
-                self.activate_paged_seq(row.seq_id)?;
-                self.active_seq = None;
-                let state = self.decoder.take_state();
-                bases.push(state.clone());
-                lanes.push(super::decoder::Lane {
-                    seq: row.seq_id,
-                    token: row.tokens[0],
-                    state,
-                });
+            let setup = (|| -> Result<()> {
+                for row in rows {
+                    self.activate_paged_seq(row.seq_id)?;
+                    self.active_seq = None;
+                    let state = self.decoder.take_state();
+                    bases.push(state.clone());
+                    lanes.push(super::decoder::Lane {
+                        seq: row.seq_id,
+                        token: row.tokens[0],
+                        state,
+                    });
+                }
+                Ok(())
+            })();
+            if let Err(error) = setup {
+                for (lane, base) in lanes.into_iter().zip(bases) {
+                    self.rows.insert(lane.seq, base);
+                }
+                return Err(error);
             }
             let result = if greedy_argmax {
                 self.decoder
@@ -667,16 +676,25 @@ impl Inner {
             }
             self.note_verify_wave_start(rows.len(), total_rows);
             let mut vlanes = Vec::with_capacity(rows.len());
-            for row in rows {
-                self.activate_paged_seq(row.seq_id)?;
-                self.active_seq = None;
-                let state = self.decoder.take_state();
-                vlanes.push(super::decoder::VerifyLane {
-                    seq: row.seq_id,
-                    tokens: row.tokens.clone(),
-                    state,
-                    ticket: None,
-                });
+            let setup = (|| -> Result<()> {
+                for row in rows {
+                    self.activate_paged_seq(row.seq_id)?;
+                    self.active_seq = None;
+                    let state = self.decoder.take_state();
+                    vlanes.push(super::decoder::VerifyLane {
+                        seq: row.seq_id,
+                        tokens: row.tokens.clone(),
+                        state,
+                        ticket: None,
+                    });
+                }
+                Ok(())
+            })();
+            if let Err(error) = setup {
+                for lane in vlanes {
+                    self.rows.insert(lane.seq, lane.state);
+                }
+                return Err(error);
             }
             let result = if greedy_argmax {
                 self.decoder.verify_lanes_greedy(&mut vlanes, capture_taps)
@@ -820,6 +838,31 @@ impl Inner {
                 // Phase 2: fallible staging (+ non-direct frontier evaluation)
                 // BEFORE mutating `self.decoder`, rolling back paged KV, or
                 // removing `pending` from `self.mtp.pending`.
+                let mut boundary_capture: Option<(usize, super::prefix_state::Cell)> = None;
+                let boundary_plan: Option<(usize, usize)> =
+                    if row.keep > 0 && self.design_b_bf16_enabled() {
+                        match self.mtp.pending.get(&row.seq_id).map(|p| &p.target) {
+                            Some(PendingTarget::Ticket(ticket)) => {
+                                let base_len = ticket.base_history_len;
+                                let end_len = base_len + row.keep;
+                                let stride = Self::bf16_decode_checkpoint_stride();
+                                if base_len / stride < end_len / stride
+                                    && !end_len.is_multiple_of(stride)
+                                {
+                                    let boundary = (end_len / stride) * stride;
+                                    Some((boundary, boundary - base_len))
+                                } else {
+                                    None
+                                }
+                            }
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                let boundary_allowed = boundary_plan.filter(|&(boundary, _)| {
+                    self.preflight_bf16_decode_checkpoint(row.seq_id, boundary)
+                });
                 let prepared_ticket = match &self
                     .mtp
                     .pending
@@ -829,6 +872,18 @@ impl Inner {
                 {
                     PendingTarget::SingleStep { .. } => None,
                     PendingTarget::Ticket(ticket) => {
+                        if let Some((boundary, keep_b)) = boundary_allowed {
+                            let grid = self.decoder.prefill_slice_size();
+                            if let Ok(prep_b) = ticket.prepare_commit(
+                                &self.decoder.caches,
+                                keep_b,
+                                &self.decoder.config,
+                            ) && let Ok(Some(cell)) =
+                                self.decoder.cell_from_prepared_commit(prep_b, grid)
+                            {
+                                boundary_capture = Some((boundary, cell));
+                            }
+                        }
                         let prepared = ticket.prepare_commit(
                             &self.decoder.caches,
                             row.keep,
@@ -888,6 +943,11 @@ impl Inner {
                     _ => unreachable!("Qwen4 pending target changed during commit_mtp"),
                 }
                 self.saved_history = self.decoder.history.clone();
+                if let Some((boundary, cell)) = boundary_capture {
+                    self.store_bf16_decode_checkpoint(row.seq_id, boundary, cell);
+                } else {
+                    self.maybe_capture_bf16_decode_checkpoint(row.seq_id);
+                }
                 if row.keep > 0
                     && let Some(taps) = pending.taps
                 {

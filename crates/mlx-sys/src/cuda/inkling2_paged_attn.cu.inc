@@ -15,12 +15,14 @@ R"cuda(
 //   3. ink2_paged_prefill_split_cuda<IsInt8Ktm, Int8Queries, HasTree>
 //      Warp-tiled split-K prefill/verify (G=3, D=128) with SWA active-block
 //      skip, zero-bias distant-block fast path, optional dp4a INT8 queries,
+//      padded V SMEM stride (132/130) to eliminate transpose bank conflicts,
 //      rel_mode in {0, 1, 2}, tree_rows, direct writeout when splits == 1.
 //   4. ink2_paged_prefill_reduce_cuda
 //      FP32 split reducer emitting BF16 out (+ optional gate+sink) + optional LSE.
-//   5. ink2_paged_prefill_tc_cuda<IS_INT8, LOCAL, HAS_REL_W, HAS_GATE_SINK, WANT_LSE>
-//      SM80+ Tensor Core FlashAttention-2 paged prefill Turbo (GQA-3 BQ=128 pairs,
-//      BK=64, D=128, 8 warps, TC R @ W_rel^T + Toeplitz warp-shuffle).
+//   5. ink2_paged_prefill_tc_cuda<IS_INT8, LOCAL, HAS_REL_W, HAS_GATE_SINK, WANT_LSE, IS_VARLEN>
+//      SM80+ Tensor Core FlashAttention-2 paged prefill & verify Turbo (GQA-3
+//      BQ=128 pairs, BK=64, D=128, 8 warps, TC R @ W_rel^T + Toeplitz warp-shuffle,
+//      supporting both single-sequence and batched multi-lane varlen verify).
 
 typedef signed char i8_t;
 typedef unsigned char u8_t;
@@ -242,7 +244,8 @@ __global__ void ink2_paged_attention_cuda(
     i32_t sliding_window,
     i32_t rel_extent,
     float scale,
-    Ink2AttnExtra extra) {
+    Ink2AttnExtra extra,
+    i32_t max_q_span) {
   __shared__ float s_q[kInk2HeadDim];
   __shared__ float s_r[16];
   __shared__ float s_logits[kInk2PartitionSize];
@@ -261,6 +264,9 @@ __global__ void ink2_paged_attention_cuda(
   const i32_t seq_idx = ink2_find_seq_varlen(cu_seqlens_q, q_row, num_seqs);
   const i32_t q_start = cu_seqlens_q[seq_idx];
   const i32_t q_len = cu_seqlens_q[seq_idx + 1] - q_start;
+  if (q_len > max_q_span) {
+    return;
+  }
   const i32_t anchor = seq_lens[seq_idx] - q_len;
   const i32_t eff_len = anchor + (q_row - q_start) + 1;
 
@@ -675,7 +681,8 @@ extern "C" __global__ void ink2_paged_attention_v2_reduce_cuda(
     i32_t num_seqs,
     i32_t num_q_heads,
     i32_t max_num_partitions,
-    Ink2AttnExtra extra) {
+    Ink2AttnExtra extra,
+    i32_t max_q_span) {
   __shared__ float s_weights[512];
   __shared__ float s_red[kInk2AttnWarps];
   __shared__ float s_max_val;
@@ -690,6 +697,9 @@ extern "C" __global__ void ink2_paged_attention_v2_reduce_cuda(
   const i32_t seq_idx = ink2_find_seq_varlen(cu_seqlens_q, q_row, num_seqs);
   const i32_t q_start = cu_seqlens_q[seq_idx];
   const i32_t q_len = cu_seqlens_q[seq_idx + 1] - q_start;
+  if (q_len > max_q_span) {
+    return;
+  }
   const i32_t eff_len = seq_lens[seq_idx] - q_len + (q_row - q_start) + 1;
 
   const i64_t qh_idx = static_cast<i64_t>(q_row) * num_q_heads + q_head;
@@ -814,7 +824,7 @@ R"cuda(
 //   IsInt8Ktm == false: K [nb, Hkv, 16, bs, 8] bf16, V [nb, Hkv, 128, bs] bf16
 //   Int8Queries: exact dp4a.s32.s32 INT8 query scoring (only with IsInt8Ktm)
 // Grid:  dim3((rows * group + 7) / 8, num_kv_heads, splits)
-// Block: dim3(256, 1, 1), Dynamic SMEM: block_size * 128 * (IsInt8Ktm ? 1 : 2)
+// Block: dim3(256, 1, 1), Dynamic SMEM: block_size * (IsInt8Ktm ? 132 : 130) * (IsInt8Ktm ? 1 : 2)
 // =============================================================================
 template <bool IsInt8Ktm, bool Int8Queries, bool HasTree>
 __global__ void ink2_paged_prefill_split_cuda(
@@ -992,9 +1002,10 @@ __global__ void ink2_paged_prefill_split_cuda(
           static_cast<u8_t>(static_cast<i8_t>(ink2_clamp_i8_q(qf[3] * inv))));
       q_i8 = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
     } else {
+      const i32_t d0 = lane_id * 4;
       #pragma unroll
       for (i32_t k = 0; k < 4; ++k) {
-        q_reg[k] = ink2_bf16_to_f32(q[q_base + lane_id + k * 32]);
+        q_reg[k] = ink2_bf16_to_f32(q[q_base + d0 + k]);
       }
     }
     if (extra.rel_mode == 2u && rel_extent > 0 && lane_id < 16) {
@@ -1015,6 +1026,7 @@ __global__ void ink2_paged_prefill_split_cuda(
   const uint4* v_pool_u4 = reinterpret_cast<const uint4*>(v_pool_raw);
 
   constexpr i32_t kKChunks = IsInt8Ktm ? 8 : 16;
+  constexpr i32_t kVStride = IsInt8Ktm ? 132 : 130;
   const i32_t k_total_vecs = kKChunks * block_size;
   const i32_t v_chunks = IsInt8Ktm ? 2 : (block_size >> 3);
   const i32_t v_total_vecs = kInk2HeadDim * v_chunks;
@@ -1068,16 +1080,20 @@ R"cuda(
           dot_f = static_cast<float>(ink2_warp_sum_i32(idot));
         } else {
           float dot = 0.0f;
-          #pragma unroll
-          for (i32_t k = 0; k < 4; ++k) {
-            const i32_t d = lane_id + k * 32;
-            float kf;
-            if constexpr (IsInt8Ktm) {
-              kf = static_cast<float>(s_kv_i8[t * kInk2HeadDim + d]);
-            } else {
-              kf = ink2_bf16_to_f32(s_kv_u16[t * kInk2HeadDim + d]);
-            }
-            dot = fmaf(q_reg[k], kf, dot);
+          if constexpr (IsInt8Ktm) {
+            const u32_t kw = reinterpret_cast<const u32_t*>(
+                s_kv_i8 + t * kInk2HeadDim)[lane_id];
+            dot = fmaf(q_reg[0], static_cast<float>(static_cast<i8_t>(kw & 0xffu)), dot);
+            dot = fmaf(q_reg[1], static_cast<float>(static_cast<i8_t>((kw >> 8) & 0xffu)), dot);
+            dot = fmaf(q_reg[2], static_cast<float>(static_cast<i8_t>((kw >> 16) & 0xffu)), dot);
+            dot = fmaf(q_reg[3], static_cast<float>(static_cast<i8_t>((kw >> 24) & 0xffu)), dot);
+          } else {
+            const uint2 kw = reinterpret_cast<const uint2*>(
+                s_kv_u16 + t * kInk2HeadDim)[lane_id];
+            dot = fmaf(q_reg[0], ink2_bf16_to_f32(static_cast<u16_t>(kw.x & 0xffffu)), dot);
+            dot = fmaf(q_reg[1], ink2_bf16_to_f32(static_cast<u16_t>(kw.x >> 16)), dot);
+            dot = fmaf(q_reg[2], ink2_bf16_to_f32(static_cast<u16_t>(kw.y & 0xffffu)), dot);
+            dot = fmaf(q_reg[3], ink2_bf16_to_f32(static_cast<u16_t>(kw.y >> 16)), dot);
           }
           dot_f = ink2_warp_sum(dot);
         }
@@ -1130,7 +1146,7 @@ R"cuda(
     }
     __syncthreads();
 
-    // 3. All 256 threads cooperatively stage V transposed to [block_size, 128].
+    // 3. All 256 threads cooperatively stage V transposed to [block_size, kVStride].
     for (i32_t idx = tid; idx < v_total_vecs; idx += kInk2AttnThreads) {
       const i32_t d = idx / v_chunks;
       const i32_t vc = idx % v_chunks;
@@ -1141,9 +1157,9 @@ R"cuda(
         #pragma unroll
         for (i32_t w = 0; w < 4; ++w) {
           const u32_t ww = words[w];
-          s_kv_u16[(t0 + 2 * w) * kInk2HeadDim + d] =
+          s_kv_u16[(t0 + 2 * w) * kVStride + d] =
               static_cast<u16_t>(ww & 0xffffu);
-          s_kv_u16[(t0 + 2 * w + 1) * kInk2HeadDim + d] =
+          s_kv_u16[(t0 + 2 * w + 1) * kVStride + d] =
               static_cast<u16_t>(ww >> 16);
         }
       } else {
@@ -1151,13 +1167,13 @@ R"cuda(
         #pragma unroll
         for (i32_t w = 0; w < 4; ++w) {
           const u32_t ww = words[w];
-          s_kv_i8[(t0 + 4 * w + 0) * kInk2HeadDim + d] =
+          s_kv_i8[(t0 + 4 * w + 0) * kVStride + d] =
               static_cast<i8_t>(ww & 0xffu);
-          s_kv_i8[(t0 + 4 * w + 1) * kInk2HeadDim + d] =
+          s_kv_i8[(t0 + 4 * w + 1) * kVStride + d] =
               static_cast<i8_t>((ww >> 8) & 0xffu);
-          s_kv_i8[(t0 + 4 * w + 2) * kInk2HeadDim + d] =
+          s_kv_i8[(t0 + 4 * w + 2) * kVStride + d] =
               static_cast<i8_t>((ww >> 16) & 0xffu);
-          s_kv_i8[(t0 + 4 * w + 3) * kInk2HeadDim + d] =
+          s_kv_i8[(t0 + 4 * w + 3) * kVStride + d] =
               static_cast<i8_t>((ww >> 24) & 0xffu);
         }
       }
@@ -1182,9 +1198,9 @@ R"cuda(
           const i32_t d = lane_id + k * 32;
           float vf;
           if constexpr (IsInt8Ktm) {
-            vf = static_cast<float>(s_kv_i8[t * kInk2HeadDim + d]);
+            vf = static_cast<float>(s_kv_i8[t * kVStride + d]);
           } else {
-            vf = ink2_bf16_to_f32(s_kv_u16[t * kInk2HeadDim + d]);
+            vf = ink2_bf16_to_f32(s_kv_u16[t * kVStride + d]);
           }
           o_acc[k] = fmaf(pt, vf, o_acc[k]);
         }
@@ -1259,7 +1275,10 @@ extern "C" __global__ void ink2_paged_prefill_reduce_cuda(
     i32_t rows,
     i32_t splits,
     i32_t num_q_heads,
-    Ink2AttnExtra extra) {
+    Ink2AttnExtra extra,
+    const i32_t* __restrict__ cu_seqlens_q,
+    i32_t num_seqs,
+    i32_t min_q_span) {
   __shared__ float s_weights[128];
   __shared__ float s_red[kInk2AttnWarps];
   __shared__ float s_max_val;
@@ -1272,6 +1291,13 @@ extern "C" __global__ void ink2_paged_prefill_reduce_cuda(
   const i32_t lane_id = tid & 31;
   if (row >= rows || q_head >= num_q_heads) {
     return;
+  }
+  if (cu_seqlens_q != nullptr && min_q_span > 1) {
+    const i32_t seq_idx = ink2_find_seq_varlen(cu_seqlens_q, row, num_seqs);
+    const i32_t q_len = cu_seqlens_q[seq_idx + 1] - cu_seqlens_q[seq_idx];
+    if (q_len < min_q_span) {
+      return;
+    }
   }
 
   const i64_t qh_idx = static_cast<i64_t>(row) * num_q_heads + q_head;
@@ -1708,7 +1734,7 @@ __device__ __forceinline__ void ink2_tc_apply_relw_tile_nt(
   }
 }
 
-template <bool IS_INT8, bool LOCAL, bool HAS_REL_W, bool HAS_GATE_SINK, bool WANT_LSE>
+template <bool IS_INT8, bool LOCAL, bool HAS_REL_W, bool HAS_GATE_SINK, bool WANT_LSE, bool IS_VARLEN>
 __global__ __launch_bounds__(256, 1)
 void ink2_paged_prefill_tc_cuda(
     const u16_t* __restrict__ q,
@@ -1733,16 +1759,51 @@ void ink2_paged_prefill_tc_cuda(
     i32_t sliding_window,
     i32_t rel_extent,
     float scale,
-    Ink2AttnExtra extra) {
+    Ink2AttnExtra extra,
+    const i32_t* __restrict__ seq_lens,
+    const i32_t* __restrict__ cu_seqlens_q,
+    i32_t max_blocks_per_seq,
+    i32_t q_blocks_per_seq,
+    i32_t min_q_span) {
   constexpr i32_t GQA = 3;
   constexpr i32_t BQ_PAIRS = 128;
   constexpr i32_t BK = 64;
   constexpr i32_t D = 128;
   constexpr i32_t D_TILES = 16;
 
-  const i32_t total_pairs = rows * GQA;
-  const i32_t num_q_blocks = (total_pairs + BQ_PAIRS - 1) / BQ_PAIRS;
-  const i32_t q_block = num_q_blocks - 1 - static_cast<i32_t>(blockIdx.x);
+  i32_t q_row_base = 0;
+  i32_t seq_rows = rows;
+  i32_t seq_committed = committed_tokens;
+  const i32_t* seq_bt = block_table;
+  i32_t total_pairs = 0;
+  i32_t q_block = 0;
+  if constexpr (IS_VARLEN) {
+    const i32_t seq_idx = static_cast<i32_t>(blockIdx.x) / q_blocks_per_seq;
+    const i32_t q_blk_rev =
+        static_cast<i32_t>(blockIdx.x) - seq_idx * q_blocks_per_seq;
+    q_row_base = cu_seqlens_q[seq_idx];
+    seq_rows = cu_seqlens_q[seq_idx + 1] - q_row_base;
+    if (seq_rows < min_q_span) {
+      return;
+    }
+    total_pairs = seq_rows * GQA;
+    const i32_t seq_num_q_blocks = (total_pairs + BQ_PAIRS - 1) / BQ_PAIRS;
+    if (q_blk_rev >= seq_num_q_blocks) {
+      return;
+    }
+    q_block = seq_num_q_blocks - 1 - q_blk_rev;
+    seq_committed = seq_lens[seq_idx] - seq_rows;
+    seq_bt = block_table + static_cast<i64_t>(seq_idx) * max_blocks_per_seq;
+  } else {
+    (void)seq_lens;
+    (void)cu_seqlens_q;
+    (void)max_blocks_per_seq;
+    (void)q_blocks_per_seq;
+    (void)min_q_span;
+    total_pairs = seq_rows * GQA;
+    const i32_t num_q_blocks = (total_pairs + BQ_PAIRS - 1) / BQ_PAIRS;
+    q_block = num_q_blocks - 1 - static_cast<i32_t>(blockIdx.x);
+  }
   const i32_t kv_head = static_cast<i32_t>(blockIdx.y);
   const i32_t split = static_cast<i32_t>(blockIdx.z);
 
@@ -1759,8 +1820,8 @@ void ink2_paged_prefill_tc_cuda(
           : (total_pairs - 1);
   const i32_t cta_first_tok = cta_pair_start / GQA;
   const i32_t cta_last_tok = cta_pair_last / GQA;
-  const i32_t cta_min_q_pos = committed_tokens + cta_first_tok;
-  const i32_t cta_max_q_pos = committed_tokens + cta_last_tok;
+  const i32_t cta_min_q_pos = seq_committed + cta_first_tok;
+  const i32_t cta_max_q_pos = seq_committed + cta_last_tok;
   const i32_t tile_visible_tokens = cta_max_q_pos + 1;
 
   const i32_t w0 = cta_pair_start + warp * 16;
@@ -1769,8 +1830,8 @@ void ink2_paged_prefill_tc_cuda(
       (w0 + 15 < total_pairs - 1) ? (w0 + 15) : (total_pairs - 1);
   const i32_t w_first_tok = warp_active ? (w0 / GQA) : 0;
   const i32_t w_last_tok = warp_active ? (w_last_pair / GQA) : 0;
-  const i32_t w_min_q_pos = committed_tokens + w_first_tok;
-  const i32_t w_max_q_pos = committed_tokens + w_last_tok;
+  const i32_t w_min_q_pos = seq_committed + w_first_tok;
+  const i32_t w_max_q_pos = seq_committed + w_last_tok;
   const i32_t w_idx_base = cta_last_tok - w_last_tok;
 
   const i32_t pair0 = w0 + group_id;
@@ -1779,10 +1840,12 @@ void ink2_paged_prefill_tc_cuda(
   const bool ok1 = (pair1 < total_pairs);
   const i32_t row0 = ok0 ? (pair0 / GQA) : w_last_tok;
   const i32_t row1 = ok1 ? (pair1 / GQA) : w_last_tok;
+  const i32_t g_row0 = q_row_base + row0;
+  const i32_t g_row1 = q_row_base + row1;
   const i32_t q_head0 = ok0 ? (kv_head * GQA + (pair0 - row0 * GQA)) : (kv_head * GQA);
   const i32_t q_head1 = ok1 ? (kv_head * GQA + (pair1 - row1 * GQA)) : (kv_head * GQA);
-  const i32_t q_pos0 = committed_tokens + row0;
-  const i32_t q_pos1 = committed_tokens + row1;
+  const i32_t q_pos0 = seq_committed + row0;
+  const i32_t q_pos1 = seq_committed + row1;
 
   i32_t first_blk = 0;
   if constexpr (LOCAL) {
@@ -1805,7 +1868,7 @@ void ink2_paged_prefill_tc_cuda(
   if (active_blks == 0 || blk_begin >= blk_end) {
     if (splits == 1) {
       if (ok0) {
-        const i64_t qh_idx0 = static_cast<i64_t>(row0) * num_q_heads + q_head0;
+        const i64_t qh_idx0 = static_cast<i64_t>(g_row0) * num_q_heads + q_head0;
         if constexpr (WANT_LSE) {
           if (tid_in_grp == 0) lse_out[qh_idx0] = ink2_neg_inf();
         }
@@ -1816,7 +1879,7 @@ void ink2_paged_prefill_tc_cuda(
         }
       }
       if (ok1) {
-        const i64_t qh_idx1 = static_cast<i64_t>(row1) * num_q_heads + q_head1;
+        const i64_t qh_idx1 = static_cast<i64_t>(g_row1) * num_q_heads + q_head1;
         if constexpr (WANT_LSE) {
           if (tid_in_grp == 0) lse_out[qh_idx1] = ink2_neg_inf();
         }
@@ -1828,7 +1891,7 @@ void ink2_paged_prefill_tc_cuda(
       }
     } else {
       if (ok0) {
-        const i64_t qh_idx0 = static_cast<i64_t>(row0) * num_q_heads + q_head0;
+        const i64_t qh_idx0 = static_cast<i64_t>(g_row0) * num_q_heads + q_head0;
         const i64_t slot0 = qh_idx0 * splits + split;
         if (tid_in_grp == 0) {
           stats[slot0 * 2 + 0] = ink2_neg_inf();
@@ -1842,7 +1905,7 @@ void ink2_paged_prefill_tc_cuda(
         }
       }
       if (ok1) {
-        const i64_t qh_idx1 = static_cast<i64_t>(row1) * num_q_heads + q_head1;
+        const i64_t qh_idx1 = static_cast<i64_t>(g_row1) * num_q_heads + q_head1;
         const i64_t slot1 = qh_idx1 * splits + split;
         if (tid_in_grp == 0) {
           stats[slot1 * 2 + 0] = ink2_neg_inf();
@@ -1881,14 +1944,14 @@ R"cuda(
   if constexpr (HAS_REL_W) {
     const float* R_base = reinterpret_cast<const float*>(rel_bias_raw);
     if (ok0) {
-      const float* rp0 = R_base + (static_cast<i64_t>(row0) * num_q_heads + q_head0) * 16;
+      const float* rp0 = R_base + (static_cast<i64_t>(g_row0) * num_q_heads + q_head0) * 16;
       const float2 r0a = __ldg(reinterpret_cast<const float2*>(rp0 + 2 * tid_in_grp));
       const float2 r0b = __ldg(reinterpret_cast<const float2*>(rp0 + 8 + 2 * tid_in_grp));
       a_r[0] = ink2_tc_pack_bf16x2(r0a.x, r0a.y);
       a_r[2] = ink2_tc_pack_bf16x2(r0b.x, r0b.y);
     }
     if (ok1) {
-      const float* rp1 = R_base + (static_cast<i64_t>(row1) * num_q_heads + q_head1) * 16;
+      const float* rp1 = R_base + (static_cast<i64_t>(g_row1) * num_q_heads + q_head1) * 16;
       const float2 r1a = __ldg(reinterpret_cast<const float2*>(rp1 + 2 * tid_in_grp));
       const float2 r1b = __ldg(reinterpret_cast<const float2*>(rp1 + 8 + 2 * tid_in_grp));
       a_r[1] = ink2_tc_pack_bf16x2(r1a.x, r1a.y);
@@ -1897,10 +1960,10 @@ R"cuda(
   }
 
   const u16_t* q_ptr0 = ok0
-      ? (q + (static_cast<i64_t>(row0) * num_q_heads + q_head0) * D)
+      ? (q + (static_cast<i64_t>(g_row0) * num_q_heads + q_head0) * D)
       : nullptr;
   const u16_t* q_ptr1 = ok1
-      ? (q + (static_cast<i64_t>(row1) * num_q_heads + q_head1) * D)
+      ? (q + (static_cast<i64_t>(g_row1) * num_q_heads + q_head1) * D)
       : nullptr;
 
   u32_t q_lo[8][4];
@@ -1938,9 +2001,9 @@ R"cuda(
   const uint4* v_pool_u4 = reinterpret_cast<const uint4*>(v_pool_raw);
   const float4* w4_base = reinterpret_cast<const float4*>(rel_bias_w);
   const float scale_log2 = scale * kInk2Log2E;
-  const i64_t rb_base0 = (static_cast<i64_t>(row0) * num_q_heads + q_head0) *
+  const i64_t rb_base0 = (static_cast<i64_t>(g_row0) * num_q_heads + q_head0) *
       static_cast<i64_t>(rel_extent);
-  const i64_t rb_base1 = (static_cast<i64_t>(row1) * num_q_heads + q_head1) *
+  const i64_t rb_base1 = (static_cast<i64_t>(g_row1) * num_q_heads + q_head1) *
       static_cast<i64_t>(rel_extent);
   (void)w4_base;
   (void)rb_base0;
@@ -1949,12 +2012,12 @@ R"cuda(
   const i32_t ld_r0 = ((lane >> 4) * 8) + (lane & 7);
   const i32_t ld_c8 = (lane >> 3) & 1;
 
-  i64_t bh0 = static_cast<i64_t>(block_table[blk_begin]) * num_kv_heads + kv_head;
+  i64_t bh0 = static_cast<i64_t>(seq_bt[blk_begin]) * num_kv_heads + kv_head;
   i32_t blk_tokens0 = tile_visible_tokens - (blk_begin << 5);
   if (blk_tokens0 > 32) blk_tokens0 = 32;
   bool has_b1 = (blk_begin + 1 < blk_end);
   i64_t bh1 = has_b1
-      ? (static_cast<i64_t>(block_table[blk_begin + 1]) * num_kv_heads + kv_head)
+      ? (static_cast<i64_t>(seq_bt[blk_begin + 1]) * num_kv_heads + kv_head)
       : 0;
   i32_t blk_tokens1 = 0;
   if (has_b1) {
@@ -2003,6 +2066,9 @@ R"cuda(
     const bool warp_tile_active = warp_active &&
         (k_start <= w_max_q_pos) &&
         (!LOCAL || (w_min_q_pos - tile_last_k < sliding_window));
+    const bool warp_is_full = (tile_tokens == BK) &&
+        (w_min_q_pos >= k_start + (BK - 1)) &&
+        (!LOCAL || (w_max_q_pos - k_start < sliding_window));
 
     u32_t p_frag[4][4];
     if (warp_tile_active) {
@@ -2034,9 +2100,6 @@ R"cuda(
         }
       }
 
-      const bool warp_is_full = (tile_tokens == BK) &&
-          (w_min_q_pos >= k_start + (BK - 1)) &&
-          (!LOCAL || (w_max_q_pos - k_start < sliding_window));
       const bool warp_needs_rel = (rel_extent > 0) &&
           (HAS_REL_W || extra.rel_mode != 0u) &&
           ((w_min_q_pos - tile_last_k) < rel_extent);
@@ -2297,10 +2360,21 @@ R"cuda(
           const float vs1 = sVScale[c0 + 1];
           const float vs2 = sVScale[c0 + 8];
           const float vs3 = sVScale[c0 + 9];
-          p_frag[ks][0] = ink2_tc_pack_bf16x2(p00 * vs0, p01 * vs1);
-          p_frag[ks][1] = ink2_tc_pack_bf16x2(p10 * vs0, p11 * vs1);
-          p_frag[ks][2] = ink2_tc_pack_bf16x2(p02 * vs2, p03 * vs3);
-          p_frag[ks][3] = ink2_tc_pack_bf16x2(p12 * vs2, p13 * vs3);
+          if (warp_is_full) {
+            p_frag[ks][0] = ink2_tc_pack_bf16x2(p00 * vs0, p01 * vs1);
+            p_frag[ks][1] = ink2_tc_pack_bf16x2(p10 * vs0, p11 * vs1);
+            p_frag[ks][2] = ink2_tc_pack_bf16x2(p02 * vs2, p03 * vs3);
+            p_frag[ks][3] = ink2_tc_pack_bf16x2(p12 * vs2, p13 * vs3);
+          } else {
+            p_frag[ks][0] = ink2_tc_pack_bf16x2(
+                (p00 != 0.0f ? p00 * vs0 : 0.0f), (p01 != 0.0f ? p01 * vs1 : 0.0f));
+            p_frag[ks][1] = ink2_tc_pack_bf16x2(
+                (p10 != 0.0f ? p10 * vs0 : 0.0f), (p11 != 0.0f ? p11 * vs1 : 0.0f));
+            p_frag[ks][2] = ink2_tc_pack_bf16x2(
+                (p02 != 0.0f ? p02 * vs2 : 0.0f), (p03 != 0.0f ? p03 * vs3 : 0.0f));
+            p_frag[ks][3] = ink2_tc_pack_bf16x2(
+                (p12 != 0.0f ? p12 * vs2 : 0.0f), (p13 != 0.0f ? p13 * vs3 : 0.0f));
+          }
         } else {
           p_frag[ks][0] = ink2_tc_pack_bf16x2(p00, p01);
           p_frag[ks][1] = ink2_tc_pack_bf16x2(p10, p11);
@@ -2326,6 +2400,7 @@ R"cuda(
       m_row1 = new_m1;
     }
 
+    bool v_has_nonfinite = false;
     if constexpr (IS_INT8) {
       ink2_tc_store_v64_i8_to_bf16(sV_bf, v_pref0, v_pref1, tid);
       __syncthreads();
@@ -2345,6 +2420,21 @@ R"cuda(
           __syncthreads();
         }
       }
+      const bool cta_has_masked = (tile_tokens < BK) ||
+          (k_start + (BK - 1) > cta_min_q_pos) ||
+          (LOCAL && (cta_max_q_pos - k_start >= sliding_window));
+      if (cta_has_masked) {
+        const u32_t* sV_u32 = reinterpret_cast<const u32_t*>(sV_bf);
+        i32_t local_nf = 0;
+        #pragma unroll
+        for (i32_t i = 0; i < 16; ++i) {
+          const u32_t w = sV_u32[i * 256 + tid];
+          if (((w & 0x7f80u) == 0x7f80u) || ((w & 0x7f800000u) == 0x7f800000u)) {
+            local_nf = 1;
+          }
+        }
+        v_has_nonfinite = (__syncthreads_or(local_nf) != 0);
+      }
     }
 
     i64_t next_bh0 = 0, next_bh1 = 0;
@@ -2354,12 +2444,12 @@ R"cuda(
     float4 w_pref0 = {}, w_pref1 = {};
     if (lb + 2 < blk_end) {
       const i32_t nlb = lb + 2;
-      next_bh0 = static_cast<i64_t>(block_table[nlb]) * num_kv_heads + kv_head;
+      next_bh0 = static_cast<i64_t>(seq_bt[nlb]) * num_kv_heads + kv_head;
       next_bt0 = tile_visible_tokens - (nlb << 5);
       if (next_bt0 > 32) next_bt0 = 32;
       next_has_b1 = (nlb + 1 < blk_end);
       if (next_has_b1) {
-        next_bh1 = static_cast<i64_t>(block_table[nlb + 1]) * num_kv_heads + kv_head;
+        next_bh1 = static_cast<i64_t>(seq_bt[nlb + 1]) * num_kv_heads + kv_head;
         next_bt1 = tile_visible_tokens - ((nlb + 1) << 5);
         if (next_bt1 > 32) next_bt1 = 32;
       }
@@ -2383,22 +2473,74 @@ R"cuda(
     }
 
     if (warp_tile_active) {
-      #pragma unroll
-      for (i32_t ks = 0; ks < 4; ++ks) {
-        const i32_t c8 = ld_c8 + ks * 2;
+      bool ran_masked_v = false;
+      if constexpr (!IS_INT8) {
+        if (!warp_is_full && v_has_nonfinite) {
+          ran_masked_v = true;
+          const i32_t grp_base = group_id << 2;
+          #pragma unroll
+          for (i32_t ks = 0; ks < 4; ++ks) {
+            #pragma unroll 1
+            for (i32_t src_g = 0; src_g < 4; ++src_g) {
+              const i32_t src_lane = grp_base | src_g;
+              const u32_t pf0 = __shfl_sync(0xffffffffu, p_frag[ks][0], src_lane);
+              const u32_t pf1 = __shfl_sync(0xffffffffu, p_frag[ks][1], src_lane);
+              const u32_t pf2 = __shfl_sync(0xffffffffu, p_frag[ks][2], src_lane);
+              const u32_t pf3 = __shfl_sync(0xffffffffu, p_frag[ks][3], src_lane);
+              #pragma unroll 1
+              for (i32_t j = 0; j < 4; ++j) {
+                const u32_t r0w = (j < 2) ? pf0 : pf2;
+                const u32_t r1w = (j < 2) ? pf1 : pf3;
+                const float pv0 = ink2_bf16_to_f32(
+                    static_cast<u16_t>((j & 1) ? (r0w >> 16) : (r0w & 0xffffu)));
+                const float pv1 = ink2_bf16_to_f32(
+                    static_cast<u16_t>((j & 1) ? (r1w >> 16) : (r1w & 0xffffu)));
+                const bool nz0 = (pv0 != 0.0f);
+                const bool nz1 = (pv1 != 0.0f);
+                if (!nz0 && !nz1) continue;
+                const i32_t c = ks * 16 + ((j & 2) << 2) + 2 * src_g + (j & 1);
+                const i32_t c8 = c >> 3;
+                const i32_t c_off = c & 7;
+                #pragma unroll
+                for (i32_t t = 0; t < D_TILES; ++t) {
+                  const i32_t col0 = t * 8 + 2 * tid_in_grp;
+                  const i32_t col1 = col0 + 1;
+                  const float v0 = ink2_bf16_to_f32(
+                      sV_bf[ink2_tc_swiz_v64_bf16(col0, c8) + c_off]);
+                  const float v1 = ink2_bf16_to_f32(
+                      sV_bf[ink2_tc_swiz_v64_bf16(col1, c8) + c_off]);
+                  if (nz0) {
+                    accO[t][0] = fmaf(pv0, v0, accO[t][0]);
+                    accO[t][1] = fmaf(pv0, v1, accO[t][1]);
+                  }
+                  if (nz1) {
+                    accO[t][2] = fmaf(pv1, v0, accO[t][2]);
+                    accO[t][3] = fmaf(pv1, v1, accO[t][3]);
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+      if (!ran_masked_v) {
         #pragma unroll
-        for (i32_t dt = 0; dt < D_TILES / 2; ++dt) {
-          u32_t b0, b1, b2, b3;
-          ptx_ldmatrix_x4(
-              b0, b1, b2, b3, &sV_bf[ink2_tc_swiz_v64_bf16(dt * 16 + ld_r0, c8)]);
-          const i32_t nt0 = dt * 2;
-          const i32_t nt1 = dt * 2 + 1;
-          ptx_mma_m16n8k16_bf16(
-              accO[nt0][0], accO[nt0][1], accO[nt0][2], accO[nt0][3],
-              p_frag[ks][0], p_frag[ks][1], p_frag[ks][2], p_frag[ks][3], b0, b1);
-          ptx_mma_m16n8k16_bf16(
-              accO[nt1][0], accO[nt1][1], accO[nt1][2], accO[nt1][3],
-              p_frag[ks][0], p_frag[ks][1], p_frag[ks][2], p_frag[ks][3], b2, b3);
+        for (i32_t ks = 0; ks < 4; ++ks) {
+          const i32_t c8 = ld_c8 + ks * 2;
+          #pragma unroll
+          for (i32_t dt = 0; dt < D_TILES / 2; ++dt) {
+            u32_t b0, b1, b2, b3;
+            ptx_ldmatrix_x4(
+                b0, b1, b2, b3, &sV_bf[ink2_tc_swiz_v64_bf16(dt * 16 + ld_r0, c8)]);
+            const i32_t nt0 = dt * 2;
+            const i32_t nt1 = dt * 2 + 1;
+            ptx_mma_m16n8k16_bf16(
+                accO[nt0][0], accO[nt0][1], accO[nt0][2], accO[nt0][3],
+                p_frag[ks][0], p_frag[ks][1], p_frag[ks][2], p_frag[ks][3], b0, b1);
+            ptx_mma_m16n8k16_bf16(
+                accO[nt1][0], accO[nt1][1], accO[nt1][2], accO[nt1][3],
+                p_frag[ks][0], p_frag[ks][1], p_frag[ks][2], p_frag[ks][3], b2, b3);
+          }
         }
       }
     }
@@ -2425,7 +2567,7 @@ R"cuda(
   // or FP32 partials + natural-log stats into workspace when splits > 1.
   if (splits == 1) {
     if (ok0) {
-      const i64_t qh_idx0 = static_cast<i64_t>(row0) * num_q_heads + q_head0;
+      const i64_t qh_idx0 = static_cast<i64_t>(g_row0) * num_q_heads + q_head0;
       const bool has_sum0 = (l_row0 > 0.0f || l_row0 != l_row0);
       const float inv_l0 = has_sum0 ? __fdiv_rn(1.0f, l_row0) : 0.0f;
       const float lse0 =
@@ -2437,12 +2579,12 @@ R"cuda(
       if constexpr (HAS_GATE_SINK) {
         const float sink_val0 = ink2_read_bf16_or_f32(
             sink_raw,
-            static_cast<i64_t>(row0) * extra.sink_row_stride + q_head0,
+            static_cast<i64_t>(g_row0) * extra.sink_row_stride + q_head0,
             extra.sink_is_f32);
         sink_scale0 = ink2_precise_sigmoid(__fsub_rn(lse0, sink_val0));
       }
       const i64_t gate_base0 = HAS_GATE_SINK
-          ? (static_cast<i64_t>(row0) * extra.gate_row_stride +
+          ? (static_cast<i64_t>(g_row0) * extra.gate_row_stride +
              static_cast<i64_t>(q_head0) * D)
           : 0;
       u16_t* dst0 = out + qh_idx0 * D;
@@ -2463,7 +2605,7 @@ R"cuda(
       }
     }
     if (ok1) {
-      const i64_t qh_idx1 = static_cast<i64_t>(row1) * num_q_heads + q_head1;
+      const i64_t qh_idx1 = static_cast<i64_t>(g_row1) * num_q_heads + q_head1;
       const bool has_sum1 = (l_row1 > 0.0f || l_row1 != l_row1);
       const float inv_l1 = has_sum1 ? __fdiv_rn(1.0f, l_row1) : 0.0f;
       const float lse1 =
@@ -2475,12 +2617,12 @@ R"cuda(
       if constexpr (HAS_GATE_SINK) {
         const float sink_val1 = ink2_read_bf16_or_f32(
             sink_raw,
-            static_cast<i64_t>(row1) * extra.sink_row_stride + q_head1,
+            static_cast<i64_t>(g_row1) * extra.sink_row_stride + q_head1,
             extra.sink_is_f32);
         sink_scale1 = ink2_precise_sigmoid(__fsub_rn(lse1, sink_val1));
       }
       const i64_t gate_base1 = HAS_GATE_SINK
-          ? (static_cast<i64_t>(row1) * extra.gate_row_stride +
+          ? (static_cast<i64_t>(g_row1) * extra.gate_row_stride +
              static_cast<i64_t>(q_head1) * D)
           : 0;
       u16_t* dst1 = out + qh_idx1 * D;
@@ -2502,7 +2644,7 @@ R"cuda(
     }
   } else {
     if (ok0) {
-      const i64_t qh_idx0 = static_cast<i64_t>(row0) * num_q_heads + q_head0;
+      const i64_t qh_idx0 = static_cast<i64_t>(g_row0) * num_q_heads + q_head0;
       const i64_t slot0 = qh_idx0 * splits + split;
       if (tid_in_grp == 0) {
         const bool has_sum0 = (l_row0 > 0.0f || l_row0 != l_row0);
@@ -2517,7 +2659,7 @@ R"cuda(
       }
     }
     if (ok1) {
-      const i64_t qh_idx1 = static_cast<i64_t>(row1) * num_q_heads + q_head1;
+      const i64_t qh_idx1 = static_cast<i64_t>(g_row1) * num_q_heads + q_head1;
       const i64_t slot1 = qh_idx1 * splits + split;
       if (tid_in_grp == 0) {
         const bool has_sum1 = (l_row1 > 0.0f || l_row1 != l_row1);

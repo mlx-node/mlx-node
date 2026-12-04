@@ -58,27 +58,85 @@ class Qwen4MoeFewCuda final : public UnaryPrimitive {
 
     out.set_data(cu::malloc_async(out.nbytes(), encoder));
 
-    array xq = alloc_temp({M * kH}, uint8, encoder);
-    array x_scales = alloc_temp({M * (kH / 32)}, float32, encoder);
-    array x_sums = alloc_temp({M * (kH / 32)}, float32, encoder);
-    array mid = alloc_temp({P, kDff}, bfloat16, encoder);
-    array down_pairs = alloc_temp({P, kH}, bfloat16, encoder);
+    // Keep M in 1..=4 on the exact FP32 streaming path (0 intermediate BF16
+    // down_pairs rounding) so solo 1..4-row speculative verify and 2..4-lane
+    // AR decode match M=1 bit-for-bit; M in 5..=16 uses grouped Tensor Core MMA.
+    const bool exact_streaming = (M <= 4);
+    const bool direct_q4k = (exact_streaming && mode_gu_ == 0);
+    const bool need_down_pairs = !exact_streaming;
+    const bool need_grouping = !direct_q4k;
 
-    const bool m1_direct_q4k = (M == 1 && mode_gu_ == 0);
-    // Only allocate grouping buffers when a grouped kernel runs.
-    std::optional<array> unique_experts;
-    std::optional<array> bucket_offsets;
-    std::optional<array> pair_indices;
-    std::optional<array> num_unique;
-    if (!m1_direct_q4k) {
-      unique_experts = alloc_temp({P}, int32, encoder);
-      bucket_offsets = alloc_temp({P + 1}, int32, encoder);
-      pair_indices = alloc_temp({P}, int32, encoder);
-      num_unique = alloc_temp({1}, int32, encoder);
+    auto& ws = get_few_workspace(
+        encoder.device().cuda_device(), stream().index);
+    uint64_t my_gen = 0;
+    size_t ws_bytes = 0;
+    std::optional<array> xq_ref;
+    std::optional<array> x_scales_ref;
+    std::optional<array> x_sums_ref;
+    std::optional<array> mid_ref;
+    std::optional<array> down_pairs_ref;
+    std::optional<array> shared_mid_ref;
+    std::optional<array> unique_experts_ref;
+    std::optional<array> bucket_offsets_ref;
+    std::optional<array> pair_indices_ref;
+    std::optional<array> num_unique_ref;
+    {
+      std::lock_guard<std::mutex> lk(ws.mu);
+      ws.ensure_locked(
+          M, P, need_down_pairs, has_shared_, need_grouping, encoder);
+      my_gen = ++ws.use_gen;
+      ws_bytes = ws.allocated_bytes_locked();
+      xq_ref = ws.xq;
+      x_scales_ref = ws.x_scales;
+      x_sums_ref = ws.x_sums;
+      mid_ref = ws.mid;
+      if (need_down_pairs) {
+        down_pairs_ref = ws.down_pairs;
+      }
+      if (has_shared_) {
+        shared_mid_ref = ws.shared_mid;
+      }
+      if (need_grouping) {
+        unique_experts_ref = ws.unique_experts;
+        bucket_offsets_ref = ws.bucket_offsets;
+        pair_indices_ref = ws.pair_indices;
+        num_unique_ref = ws.num_unique;
+      }
     }
+    schedule_idle_release(ws, my_gen, ws_bytes, encoder);
+
+    const array& xq = *xq_ref;
+    const array& x_scales = *x_scales_ref;
+    const array& x_sums = *x_sums_ref;
+    const array& mid = *mid_ref;
+    const std::optional<array>& unique_experts = unique_experts_ref;
+    const std::optional<array>& bucket_offsets = bucket_offsets_ref;
+    const std::optional<array>& pair_indices = pair_indices_ref;
+    const std::optional<array>& num_unique = num_unique_ref;
+
+    // Mark every persistent workspace buffer as an output of the final node so
+    // MLX's CUDA Graph DAG preserves strict happens-before across layers.
+    auto mark_ws_outputs = [&]() {
+      encoder.set_output_array(xq);
+      encoder.set_output_array(x_scales);
+      encoder.set_output_array(x_sums);
+      encoder.set_output_array(mid);
+      if (down_pairs_ref) {
+        encoder.set_output_array(*down_pairs_ref);
+      }
+      if (shared_mid_ref) {
+        encoder.set_output_array(*shared_mid_ref);
+      }
+      if (unique_experts_ref) {
+        encoder.set_output_array(*unique_experts_ref);
+        encoder.set_output_array(*bucket_offsets_ref);
+        encoder.set_output_array(*pair_indices_ref);
+        encoder.set_output_array(*num_unique_ref);
+      }
+    };
 
     // 1. Plan unique experts (when needed) + quantize X[M, 2560] to g32 Q8_1
-    if (m1_direct_q4k) {
+    if (direct_q4k) {
       encoder.set_input_array(x);
       encoder.set_output_array(xq);
       encoder.set_output_array(x_scales);
@@ -90,9 +148,10 @@ class Qwen4MoeFewCuda final : public UnaryPrimitive {
       args.append(xq);
       args.append(x_scales);
       args.append(x_sums);
+      args.append<int32_t>(M);
       args.append<int32_t>(kH);
       const uint32_t grid_x =
-          static_cast<uint32_t>(((kH / 32) * 8 + 255) / 256);
+          static_cast<uint32_t>((M * (kH / 32) * 8 + 255) / 256);
       encoder.add_kernel_node_raw(
           k_qx, dim3(grid_x, 1, 1), dim3(256, 1, 1), {}, 0, args.args());
     } else {
@@ -131,7 +190,7 @@ class Qwen4MoeFewCuda final : public UnaryPrimitive {
     const bool allow_hi = (M > 8);
 
     // 2. Routed gate + up + SwiGLU (Q4_K or Q5_K) -> mid[P, 640]
-    if (mode_gu_ == 0 && M == 1) {
+    if (direct_q4k) {
       encoder.set_input_array(wg);
       encoder.set_input_array(sg);
       encoder.set_input_array(bg);
@@ -145,7 +204,8 @@ class Qwen4MoeFewCuda final : public UnaryPrimitive {
       encoder.set_output_array(mid);
       auto k_gu = cu::jit_kernel(
           encoder.device(), qwen4_moe_few_source,
-          "qwen4_moe_gate_up_swiglu_q4k_m1");
+          (M == 1) ? "qwen4_moe_gate_up_swiglu_q4k_m1<true>"
+                   : "qwen4_moe_gate_up_swiglu_q4k_m1<false>");
       cu::KernelArgs args;
       args.append(wg);
       args.append(sg);
@@ -160,8 +220,9 @@ class Qwen4MoeFewCuda final : public UnaryPrimitive {
       args.append(mid);
       args.append<int32_t>(kDff);
       args.append<int32_t>(kH);
+      args.append<int32_t>(top_k_);
       encoder.add_kernel_node_raw(
-          k_gu, dim3(kDff / 16, top_k_, 1), dim3(128, 1, 1), {}, 0,
+          k_gu, dim3(kDff / 16, P, 1), dim3(128, 1, 1), {}, 0,
           args.args());
     } else {
       encoder.set_input_array(wg);
@@ -207,81 +268,58 @@ class Qwen4MoeFewCuda final : public UnaryPrimitive {
           k_gu, dim3(grid_x, P, 1), dim3(32, 5, 1), {}, 0, args.args());
     }
 
-    // 3. Routed down projection (Q5_1 or Q8_0) -> down_pairs[P, 2560]
-    if (M == 1) {
-      encoder.set_input_array(wd);
-      encoder.set_input_array(sd);
-      encoder.set_input_array(bd);
-      encoder.set_input_array(mid);
-      encoder.set_input_array(ids);
-      encoder.set_output_array(down_pairs);
-      const char* entry = (bits_dn_ == 5)
-          ? "qwen4_moe_down_m1<5>"
-          : "qwen4_moe_down_m1<8>";
-      auto k_dn = cu::jit_kernel(encoder.device(), qwen4_moe_few_source, entry);
-      cu::KernelArgs args;
-      args.append(wd);
-      args.append(sd);
-      args.append(bd);
-      args.append(mid);
-      args.append(ids);
-      args.append(down_pairs);
-      args.append<int32_t>(kH);
-      args.append<int32_t>(kDff);
-      const uint32_t grid_x = (bits_dn_ == 5) ? (kH / 16) : (kH / 4);
-      encoder.add_kernel_node_raw(
-          k_dn, dim3(grid_x, top_k_, 1), dim3(32, 4, 1), {}, 0, args.args());
-    } else {
-      encoder.set_input_array(wd);
-      encoder.set_input_array(sd);
-      encoder.set_input_array(bd);
-      encoder.set_input_array(mid);
-      encoder.set_input_array(scores);
-      encoder.set_input_array(*unique_experts);
-      encoder.set_input_array(*bucket_offsets);
-      encoder.set_input_array(*pair_indices);
-      encoder.set_input_array(*num_unique);
-      encoder.set_output_array(down_pairs);
-      const char* entry = (bits_dn_ == 5)
-          ? (allow_hi ? "qwen4_moe_down_few<5, 4, true, false>"
-                      : "qwen4_moe_down_few<5, 4, false, false>")
-          : (allow_hi ? "qwen4_moe_down_few<8, 4, true, false>"
-                      : "qwen4_moe_down_few<8, 4, false, false>");
-      auto k_dn = cu::jit_kernel(encoder.device(), qwen4_moe_few_source, entry);
-      cu::KernelArgs args;
-      args.append(wd);
-      args.append(sd);
-      args.append(bd);
-      args.append(mid);
-      args.append(scores);
-      args.append(*unique_experts);
-      args.append(*bucket_offsets);
-      args.append(*pair_indices);
-      args.append(*num_unique);
-      args.append(down_pairs);
-      args.append<int32_t>(kH);
-      args.append<int32_t>(kDff);
-      args.append<int32_t>(top_k_);
-      encoder.add_kernel_node_raw(
-          k_dn, dim3(kH / 64, P, 1), dim3(32, 5, 1), {}, 0, args.args());
-    }
+    // 3 & 4. Routed down + optional shared expert + weighted combine -> out[M, 2560]
+    if (exact_streaming) {
+      static constexpr const char* kSharedGuEntries[4] = {
+          "qwen4_shared_gate_up_swiglu_m1<1>",
+          "qwen4_shared_gate_up_swiglu_m1<2>",
+          "qwen4_shared_gate_up_swiglu_m1<3>",
+          "qwen4_shared_gate_up_swiglu_m1<4>",
+      };
+      static constexpr const char* kDownCombineEntries[2][2][4] = {
+          {
+              {"qwen4_moe_down_combine_m1<5, false, 1>",
+               "qwen4_moe_down_combine_m1<5, false, 2>",
+               "qwen4_moe_down_combine_m1<5, false, 3>",
+               "qwen4_moe_down_combine_m1<5, false, 4>"},
+              {"qwen4_moe_down_combine_m1<5, true, 1>",
+               "qwen4_moe_down_combine_m1<5, true, 2>",
+               "qwen4_moe_down_combine_m1<5, true, 3>",
+               "qwen4_moe_down_combine_m1<5, true, 4>"},
+          },
+          {
+              {"qwen4_moe_down_combine_m1<8, false, 1>",
+               "qwen4_moe_down_combine_m1<8, false, 2>",
+               "qwen4_moe_down_combine_m1<8, false, 3>",
+               "qwen4_moe_down_combine_m1<8, false, 4>"},
+              {"qwen4_moe_down_combine_m1<8, true, 1>",
+               "qwen4_moe_down_combine_m1<8, true, 2>",
+               "qwen4_moe_down_combine_m1<8, true, 3>",
+               "qwen4_moe_down_combine_m1<8, true, 4>"},
+          },
+      };
+      const int bits_idx = (bits_dn_ == 5) ? 0 : 1;
+      const int m_idx = M - 1;
+      const uint32_t dn_grid_x = (bits_dn_ == 5)
+          ? static_cast<uint32_t>((kH + 7) / 8)
+          : static_cast<uint32_t>((kH + 3) / 4);
 
-    // 4. Shared expert (optional) + deterministic weighted combine -> out[M, 2560]
-    if (has_shared_) {
-      array swg = cu::ensure_row_contiguous_aligned<16>(inputs[12], stream(), encoder);
-      array ssg = cu::ensure_row_contiguous_aligned<16>(inputs[13], stream(), encoder);
-      array sbg = cu::ensure_row_contiguous_aligned<16>(inputs[14], stream(), encoder);
-      array swu = cu::ensure_row_contiguous_aligned<16>(inputs[15], stream(), encoder);
-      array ssu = cu::ensure_row_contiguous_aligned<16>(inputs[16], stream(), encoder);
-      array sbu = cu::ensure_row_contiguous_aligned<16>(inputs[17], stream(), encoder);
-      array swd = cu::ensure_row_contiguous_aligned<16>(inputs[18], stream(), encoder);
-      array ssd = cu::ensure_row_contiguous_aligned<16>(inputs[19], stream(), encoder);
-      array sbd = cu::ensure_row_contiguous_aligned<16>(inputs[20], stream(), encoder);
-      array shared_gate =
-          cu::ensure_row_contiguous_aligned<2>(inputs[21], stream(), encoder);
-      array shared_mid = alloc_temp({M, kDff}, bfloat16, encoder);
+      if (has_shared_) {
+        array swg = cu::ensure_row_contiguous_aligned<16>(inputs[12], stream(), encoder);
+        array ssg = cu::ensure_row_contiguous_aligned<16>(inputs[13], stream(), encoder);
+        array sbg = cu::ensure_row_contiguous_aligned<16>(inputs[14], stream(), encoder);
+        array swu = cu::ensure_row_contiguous_aligned<16>(inputs[15], stream(), encoder);
+        array ssu = cu::ensure_row_contiguous_aligned<16>(inputs[16], stream(), encoder);
+        array sbu = cu::ensure_row_contiguous_aligned<16>(inputs[17], stream(), encoder);
+        array swd = cu::ensure_row_contiguous_aligned<16>(inputs[18], stream(), encoder);
+        array ssd = cu::ensure_row_contiguous_aligned<16>(inputs[19], stream(), encoder);
+        array sbd = cu::ensure_row_contiguous_aligned<16>(inputs[20], stream(), encoder);
+        array shared_gate =
+            cu::ensure_row_contiguous_aligned<2>(inputs[21], stream(), encoder);
+        const array& shared_mid = *shared_mid_ref;
 
-      if (M == 1) {
+        // 3a. Shared expert Q8_0 gate + up + SwiGLU -> shared_mid[M, 640]
+        //     Reads shared gate/up weights ONCE across all M in 1..=4 rows.
         {
           encoder.set_input_array(swg);
           encoder.set_input_array(ssg);
@@ -292,8 +330,7 @@ class Qwen4MoeFewCuda final : public UnaryPrimitive {
           encoder.set_input_array(x);
           encoder.set_output_array(shared_mid);
           auto k_sgu = cu::jit_kernel(
-              encoder.device(), qwen4_moe_few_source,
-              "qwen4_shared_gate_up_swiglu_m1");
+              encoder.device(), qwen4_moe_few_source, kSharedGuEntries[m_idx]);
           cu::KernelArgs args;
           args.append(swg);
           args.append(ssg);
@@ -308,34 +345,134 @@ class Qwen4MoeFewCuda final : public UnaryPrimitive {
           encoder.add_kernel_node_raw(
               k_sgu, dim3(kDff, 1, 1), dim3(32, 4, 1), {}, 0, args.args());
         }
+
+        // 3b. Fused routed down + weighted combine + shared down -> out[M, 2560]
+        //     Reads shared down weights ONCE across M in 1..=4 and uses L2-cached
+        //     loads for colliding routed experts when M >= 2.
         {
+          encoder.set_input_array(wd);
+          encoder.set_input_array(sd);
+          encoder.set_input_array(bd);
+          encoder.set_input_array(mid);
+          encoder.set_input_array(ids);
+          encoder.set_input_array(scores);
           encoder.set_input_array(swd);
           encoder.set_input_array(ssd);
           encoder.set_input_array(sbd);
           encoder.set_input_array(shared_mid);
           encoder.set_input_array(shared_gate);
-          encoder.set_input_array(down_pairs);
-          encoder.set_input_array(scores);
           encoder.set_output_array(out);
-          auto k_sdn = cu::jit_kernel(
+          mark_ws_outputs();
+          auto k_dn = cu::jit_kernel(
               encoder.device(), qwen4_moe_few_source,
-              "qwen4_shared_down_combine_m1");
+              kDownCombineEntries[bits_idx][1][m_idx]);
+          if (M >= 3) {
+            ensure_smem_carveout(k_dn, 50);
+          }
           cu::KernelArgs args;
+          args.append(wd);
+          args.append(sd);
+          args.append(bd);
+          args.append(mid);
+          args.append(ids);
+          args.append(scores);
           args.append(swd);
           args.append(ssd);
           args.append(sbd);
           args.append(shared_mid);
           args.append(shared_gate);
-          args.append(down_pairs);
-          args.append(scores);
           args.append(out);
           args.append<int32_t>(kH);
           args.append<int32_t>(kDff);
           args.append<int32_t>(top_k_);
           encoder.add_kernel_node_raw(
-              k_sdn, dim3(kH / 4, 1, 1), dim3(32, 4, 1), {}, 0, args.args());
+              k_dn, dim3(dn_grid_x, 1, 1), dim3(32, 4, 1), {}, 0, args.args());
         }
       } else {
+        // Fused routed down + weighted combine (no shared expert) -> out[M, 2560]
+        encoder.set_input_array(wd);
+        encoder.set_input_array(sd);
+        encoder.set_input_array(bd);
+        encoder.set_input_array(mid);
+        encoder.set_input_array(ids);
+        encoder.set_input_array(scores);
+        encoder.set_output_array(out);
+        mark_ws_outputs();
+        auto k_dn = cu::jit_kernel(
+            encoder.device(), qwen4_moe_few_source,
+            kDownCombineEntries[bits_idx][0][m_idx]);
+        cu::KernelArgs args;
+        args.append(wd);
+        args.append(sd);
+        args.append(bd);
+        args.append(mid);
+        args.append(ids);
+        args.append(scores);
+        args.append<CUdeviceptr>(0);
+        args.append<CUdeviceptr>(0);
+        args.append<CUdeviceptr>(0);
+        args.append<CUdeviceptr>(0);
+        args.append<CUdeviceptr>(0);
+        args.append(out);
+        args.append<int32_t>(kH);
+        args.append<int32_t>(kDff);
+        args.append<int32_t>(top_k_);
+        encoder.add_kernel_node_raw(
+            k_dn, dim3(dn_grid_x, 1, 1), dim3(32, 4, 1), {}, 0, args.args());
+      }
+    } else {
+      const array& down_pairs = *down_pairs_ref;
+      // 3. Routed down projection (Q5_1 or Q8_0) -> down_pairs[P, 2560]
+      {
+        encoder.set_input_array(wd);
+        encoder.set_input_array(sd);
+        encoder.set_input_array(bd);
+        encoder.set_input_array(mid);
+        encoder.set_input_array(scores);
+        encoder.set_input_array(*unique_experts);
+        encoder.set_input_array(*bucket_offsets);
+        encoder.set_input_array(*pair_indices);
+        encoder.set_input_array(*num_unique);
+        encoder.set_output_array(down_pairs);
+        const char* entry = (bits_dn_ == 5)
+            ? (allow_hi ? "qwen4_moe_down_few<5, 4, true, false>"
+                        : "qwen4_moe_down_few<5, 4, false, false>")
+            : (allow_hi ? "qwen4_moe_down_few<8, 4, true, false>"
+                        : "qwen4_moe_down_few<8, 4, false, false>");
+        auto k_dn = cu::jit_kernel(encoder.device(), qwen4_moe_few_source, entry);
+        cu::KernelArgs args;
+        args.append(wd);
+        args.append(sd);
+        args.append(bd);
+        args.append(mid);
+        args.append(scores);
+        args.append(*unique_experts);
+        args.append(*bucket_offsets);
+        args.append(*pair_indices);
+        args.append(*num_unique);
+        args.append(down_pairs);
+        args.append<int32_t>(kH);
+        args.append<int32_t>(kDff);
+        args.append<int32_t>(top_k_);
+        encoder.add_kernel_node_raw(
+            k_dn, dim3(kH / 64, P, 1), dim3(32, 5, 1), {}, 0, args.args());
+      }
+
+      // 4. Shared expert (optional) + deterministic weighted combine -> out[M, 2560]
+      if (has_shared_) {
+        array swg = cu::ensure_row_contiguous_aligned<16>(inputs[12], stream(), encoder);
+        array ssg = cu::ensure_row_contiguous_aligned<16>(inputs[13], stream(), encoder);
+        array sbg = cu::ensure_row_contiguous_aligned<16>(inputs[14], stream(), encoder);
+        array swu = cu::ensure_row_contiguous_aligned<16>(inputs[15], stream(), encoder);
+        array ssu = cu::ensure_row_contiguous_aligned<16>(inputs[16], stream(), encoder);
+        array sbu = cu::ensure_row_contiguous_aligned<16>(inputs[17], stream(), encoder);
+        array swd = cu::ensure_row_contiguous_aligned<16>(inputs[18], stream(), encoder);
+        array ssd = cu::ensure_row_contiguous_aligned<16>(inputs[19], stream(), encoder);
+        array sbd = cu::ensure_row_contiguous_aligned<16>(inputs[20], stream(), encoder);
+        array shared_gate =
+            cu::ensure_row_contiguous_aligned<2>(inputs[21], stream(), encoder);
+        const array& shared_mid = *shared_mid_ref;
+
         {
           encoder.set_input_array(swg);
           encoder.set_input_array(ssg);
@@ -373,6 +510,7 @@ class Qwen4MoeFewCuda final : public UnaryPrimitive {
           encoder.set_input_array(down_pairs);
           encoder.set_input_array(scores);
           encoder.set_output_array(out);
+          mark_ws_outputs();
           auto k_sdn = cu::jit_kernel(
               encoder.device(), qwen4_moe_few_source,
               allow_hi ? "qwen4_shared_down_combine_few<2, true>"
@@ -393,26 +531,27 @@ class Qwen4MoeFewCuda final : public UnaryPrimitive {
           encoder.add_kernel_node_raw(
               k_sdn, dim3(kH / 32, 1, 1), dim3(32, 5, 1), {}, 0, args.args());
         }
+      } else {
+        encoder.set_input_array(down_pairs);
+        encoder.set_input_array(scores);
+        encoder.set_output_array(out);
+        mark_ws_outputs();
+        auto k_comb = cu::jit_kernel(
+            encoder.device(), qwen4_moe_few_source,
+            "qwen4_moe_combine_few<false>");
+        cu::KernelArgs args;
+        args.append(down_pairs);
+        args.append(scores);
+        args.append<CUdeviceptr>(0);
+        args.append<CUdeviceptr>(0);
+        args.append(out);
+        args.append<int32_t>(M);
+        args.append<int32_t>(kH);
+        args.append<int32_t>(top_k_);
+        encoder.add_kernel_node_raw(
+            k_comb, dim3((kH / 8 + 255) / 256, M, 1), dim3(256, 1, 1), {}, 0,
+            args.args());
       }
-    } else {
-      encoder.set_input_array(down_pairs);
-      encoder.set_input_array(scores);
-      encoder.set_output_array(out);
-      auto k_comb = cu::jit_kernel(
-          encoder.device(), qwen4_moe_few_source,
-          "qwen4_moe_combine_few<false>");
-      cu::KernelArgs args;
-      args.append(down_pairs);
-      args.append(scores);
-      args.append<CUdeviceptr>(0);
-      args.append<CUdeviceptr>(0);
-      args.append(out);
-      args.append<int32_t>(M);
-      args.append<int32_t>(kH);
-      args.append<int32_t>(top_k_);
-      encoder.add_kernel_node_raw(
-          k_comb, dim3((kH / 8 + 255) / 256, M, 1), dim3(256, 1, 1), {}, 0,
-          args.args());
     }
   }
 
