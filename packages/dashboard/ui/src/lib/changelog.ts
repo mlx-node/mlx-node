@@ -47,7 +47,7 @@ export const CHANGELOG: readonly ChangelogEntry[] = [
     changes: [
       {
         type: 'new',
-        text: 'Connect Gmail from the Tools menu or the new Gmail page. You sign in once in your browser, and nothing needs to be typed.',
+        text: 'Connect Gmail from the Tools menu or Settings › Integrations. You sign in once in your browser, and nothing needs to be typed.',
       },
       {
         type: 'new',
