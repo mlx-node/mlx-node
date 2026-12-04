@@ -1,7 +1,7 @@
 /** Shared, native-free discovery of local chat checkpoints. */
 
-import type { Dirent } from 'node:fs';
-import { readdir, realpath, stat } from 'node:fs/promises';
+import { constants, type Dirent } from 'node:fs';
+import { open, readdir, realpath, stat } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 
 import { isDraftOnlyConfig, isDraftOnlyDirectory } from './draft-companion.js';
@@ -153,6 +153,7 @@ interface ModelFileInventory {
   targetGgufs: string[];
   hasGguf: boolean;
   hasPrimarySafetensors: boolean;
+  primarySafetensors: string[];
   /** A link named like weights (`.gguf`, `.safetensors`) whose target cannot be reached: a disk that is away. */
   hasDeadWeightLink: boolean;
 }
@@ -207,12 +208,16 @@ async function modelFileInventory(modelDir: string): Promise<ModelFileInventory>
     );
   };
   const deadPrimarySafetensors = deadWeightLinks.some((name) => PRIMARY_SAFETENSORS.test(name));
+  const primarySafetensors = deadPrimarySafetensors
+    ? []
+    : files.filter((name) => PRIMARY_SAFETENSORS.test(name)).sort();
   return {
     targetGgufs: files
       .filter((name) => name.toLowerCase().endsWith('.gguf') && !isGgufCompanionName(name) && !deadSplitPart(name))
       .sort(),
     hasGguf: files.some((name) => name.toLowerCase().endsWith('.gguf')),
-    hasPrimarySafetensors: !deadPrimarySafetensors && files.some((name) => PRIMARY_SAFETENSORS.test(name)),
+    hasPrimarySafetensors: primarySafetensors.length > 0,
+    primarySafetensors,
     hasDeadWeightLink: deadWeightLinks.length > 0,
   };
 }
@@ -223,6 +228,91 @@ function positiveInteger(value: unknown): number | undefined {
 
 function nonEmptyRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value) && Object.keys(value).length > 0;
+}
+
+const MAX_SAFETENSORS_HEADER_BYTES = 16 * 1024 * 1024;
+const UNSUPPORTED_QWEN4_SAFETENSORS_DTYPES = new Set(['F8_E4M3', 'F8_E5M2']);
+
+function isFp8QuantizationConfig(value: unknown): boolean {
+  if (!nonEmptyRecord(value)) return false;
+  const method = typeof value.quant_method === 'string' ? value.quant_method.toLowerCase() : undefined;
+  if (method === 'fp8' || method === 'float8' || method === 'f8_e4m3' || method === 'f8_e5m2') return true;
+  if (method === 'compressed-tensors') {
+    if (typeof value.format === 'string' && value.format.toLowerCase() === 'float-quantized') return true;
+    if (nonEmptyRecord(value.config_groups)) {
+      for (const group of Object.values(value.config_groups)) {
+        if (!nonEmptyRecord(group)) continue;
+        const weights = group.weights;
+        if (nonEmptyRecord(weights) && weights.type === 'float' && weights.num_bits === 8) return true;
+      }
+    }
+  }
+  if (method === 'modelopt') {
+    const algo = typeof value.quant_algo === 'string' ? value.quant_algo.toLowerCase() : undefined;
+    if (algo !== undefined && algo.includes('fp8')) return true;
+  }
+  return false;
+}
+
+function isUnsupportedQwen4SafetensorsConfig(config: unknown): boolean {
+  if (!nonEmptyRecord(config)) return false;
+  if (isFp8QuantizationConfig(config.quantization_config)) return true;
+  const textConfig = config.text_config;
+  return nonEmptyRecord(textConfig) && isFp8QuantizationConfig(textConfig.quantization_config);
+}
+
+/**
+ * Inspect a safetensors header for FP8 (`F8_E4M3` / `F8_E5M2`) tensors rejected by
+ * native `Qwen4ExpModel`'s safetensors store (`weights/mod.rs::index_safe`).
+ * Non-safetensors stubs (where the 8-byte header length exceeds file bounds or
+ * JSON fails to parse) return `false` so metadata-only fixtures remain discoverable.
+ */
+async function safetensorsHeaderHasUnsupportedQwen4Dtype(filePath: string): Promise<boolean> {
+  let handle: Awaited<ReturnType<typeof open>> | undefined;
+  try {
+    handle = await open(filePath, constants.O_RDONLY | constants.O_NONBLOCK);
+    const info = await handle.stat();
+    if (!info.isFile() || info.size < 8) return false;
+    const lenBuf = Buffer.allocUnsafe(8);
+    const { bytesRead } = await handle.read(lenBuf, 0, 8, 0);
+    if (bytesRead < 8) return false;
+    const rawLen = lenBuf.readBigUInt64LE(0);
+    if (rawLen === 0n || rawLen > BigInt(MAX_SAFETENSORS_HEADER_BYTES)) return false;
+    const headerLen = Number(rawLen);
+    if (8 + headerLen > info.size) return false;
+    const hdrBuf = Buffer.allocUnsafe(headerLen);
+    let filled = 0;
+    while (filled < headerLen) {
+      const read = await handle.read(hdrBuf, filled, headerLen - filled, 8 + filled);
+      if (read.bytesRead <= 0) return false;
+      filled += read.bytesRead;
+    }
+    const parsed = JSON.parse(hdrBuf.toString('utf8')) as unknown;
+    if (!nonEmptyRecord(parsed)) return false;
+    for (const [key, entry] of Object.entries(parsed)) {
+      if (key === '__metadata__' || !nonEmptyRecord(entry)) continue;
+      if (typeof entry.dtype === 'string' && UNSUPPORTED_QWEN4_SAFETENSORS_DTYPES.has(entry.dtype)) {
+        return true;
+      }
+    }
+    return false;
+  } catch {
+    return false;
+  } finally {
+    if (handle !== undefined) {
+      await handle.close().catch(() => undefined);
+    }
+  }
+}
+
+async function hasUnsupportedQwen4SafetensorsWeights(
+  modelDir: string,
+  primarySafetensors: readonly string[],
+): Promise<boolean> {
+  for (const file of primarySafetensors) {
+    if (await safetensorsHeaderHasUnsupportedQwen4Dtype(join(modelDir, file))) return true;
+  }
+  return false;
 }
 
 /**
@@ -480,6 +570,7 @@ export async function discoverLocalChatModels(
       'chatTemplate' | 'hasEmbeddedGpt2Tokenizer' | 'embeddingLength' | 'contextLength'
     >,
     ggufProjectorDirs?: readonly string[],
+    primarySafetensors?: readonly string[],
   ): Promise<void> => {
     const decision = familyDataFor(modelType)?.kind === 'decision' && opts?.includeDecisions === true;
     if (NON_GENERATIVE_FAMILY_IDS.has(modelType) && !decision) return;
@@ -503,22 +594,30 @@ export async function discoverLocalChatModels(
 
     // Qwen3.5/3.6 and Qwen3.8 share `qwen3_5` (and potentially `qwen3_5_moe`);
     // Qwen3.8-Flash-Next and Qwen4-35B-A3B share `qwen4_exp`.
-    // Mirror native GGUF preparation (`gguf_plan.rs` + `write_embedded_gpt2_tokenizer`):
-    // native only materializes the GGUF's embedded `tokenizer.chat_template` when
-    // `tokenizer.json` is absent and embedded GPT-2 tokenizer metadata is present
-    // (overwriting any sidecar template). When `tokenizer.json` exists or embedded
-    // reconstruction cannot run, native never extracts the GGUF template and only
-    // reads directory sidecars.
+    // For `qwen3_5`/`qwen3_5_moe` GGUFs, mirror native GGUF preparation
+    // (`gguf_plan.rs` + `write_embedded_gpt2_tokenizer`): native only
+    // materializes the GGUF's embedded `tokenizer.chat_template` when
+    // `tokenizer.json` is absent and embedded GPT-2 tokenizer metadata is
+    // present.
+    // For `qwen4_exp` GGUFs, native `Qwen4ExpModel::load`
+    // (`qwen4_exp/gguf.rs::assets_in`) ALWAYS builds its tokenizer and chat
+    // template strictly from embedded GGUF metadata and ignores adjacent
+    // `tokenizer.json`/`tokenizer_config.json`/`chat_template.jinja` sidecars.
     let traits = baseTraits;
     if (!decision && (modelType === 'qwen3_5' || modelType === 'qwen3_5_moe' || modelType === 'qwen4_exp')) {
-      const ggufMaterializesTemplate =
-        format === 'gguf' &&
-        ggufMetadata?.hasEmbeddedGpt2Tokenizer === true &&
-        ggufMetadata.chatTemplate !== undefined &&
-        !(await hasRegularFile(join(metadataRoot, 'tokenizer.json')));
-      const chatTemplate = ggufMaterializesTemplate
-        ? ggufMetadata.chatTemplate
-        : await readDirectoryChatTemplate(metadataRoot);
+      let chatTemplate: string | undefined;
+      if (modelType === 'qwen4_exp' && format === 'gguf') {
+        chatTemplate = ggufMetadata?.hasEmbeddedGpt2Tokenizer === true ? ggufMetadata.chatTemplate : undefined;
+      } else {
+        const ggufMaterializesTemplate =
+          format === 'gguf' &&
+          ggufMetadata?.hasEmbeddedGpt2Tokenizer === true &&
+          ggufMetadata.chatTemplate !== undefined &&
+          !(await hasRegularFile(join(metadataRoot, 'tokenizer.json')));
+        chatTemplate = ggufMaterializesTemplate
+          ? ggufMetadata.chatTemplate
+          : await readDirectoryChatTemplate(metadataRoot);
+      }
       const resolvedEfforts = reasoningEffortsFor(modelType, { chatTemplate });
       if (resolvedEfforts !== baseTraits.reasoningEfforts) {
         traits = { ...baseTraits, reasoningEfforts: resolvedEfforts };
@@ -535,6 +634,15 @@ export async function discoverLocalChatModels(
     const metadata = await readDiscoveryMetadata(metadataRoot, modelType, fallbackContextWindow);
     if (metadata.draftOnly) {
       if (debug) console.warn(`[mlx] skip ${path}: companion draft checkpoint is not a chat model`);
+      return;
+    }
+    if (
+      format === 'mlx' &&
+      modelType === 'qwen4_exp' &&
+      (isUnsupportedQwen4SafetensorsConfig(metadata.config) ||
+        (await hasUnsupportedQwen4SafetensorsWeights(metadataRoot, primarySafetensors ?? [])))
+    ) {
+      if (debug) console.warn(`[mlx] skip ${path}: unsupported FP8 safetensors weights for qwen4_exp`);
       return;
     }
 
@@ -571,6 +679,12 @@ export async function discoverLocalChatModels(
         metadata.supportsImages ||
         (format === 'gguf' && modelType === 'clairic' && (await hasSiblingMmprojGguf(metadataRoot)));
 
+    const contextWindow = decision
+      ? Math.min(decisionContextCap, metadata.contextWindow)
+      : format === 'gguf' && modelType === 'qwen4_exp' && ggufContextLength !== undefined
+        ? ggufContextLength
+        : metadata.contextWindow;
+
     // Automatic companions can be installed or removed after this startup
     // scan. The host resolves them on each load; draftModelPath is reserved
     // for caller-supplied paths that the loader must treat as authoritative.
@@ -580,7 +694,7 @@ export async function discoverLocalChatModels(
         modelType,
         preset,
         traits,
-        contextWindow: decision ? Math.min(decisionContextCap, metadata.contextWindow) : metadata.contextWindow,
+        contextWindow,
         supportsImages,
         format,
       },
@@ -743,8 +857,22 @@ export async function discoverLocalChatModels(
         continue;
       }
       const modelType = await detectModelType(full);
-      await append(entry.name, full, full, modelType, entry.name, 'mlx', undefined, (config) =>
-        folderVariant(entry.name, config),
+      if (modelType === 'qwen4_exp' && !inventory.hasPrimarySafetensors) {
+        if (debug) console.warn(`[mlx] skip ${full}: qwen4_exp directory has no primary safetensors weights`);
+        continue;
+      }
+      await append(
+        entry.name,
+        full,
+        full,
+        modelType,
+        entry.name,
+        'mlx',
+        undefined,
+        (config) => folderVariant(entry.name, config),
+        undefined,
+        undefined,
+        inventory.primarySafetensors,
       );
     } catch (err) {
       reportFailure(err, full);

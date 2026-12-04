@@ -309,14 +309,14 @@ extern "C" bool mlx_test_bridge_metallib_check(const char *family,
         for (const auto& name : names) {
           const bool is_mpp_sparse_qsa =
               name == "qwen4_sparse_attn_q8_split_kv2_g12_d256" ||
-              name == "qwen4_sparse_attn_bf16_split_kv2_g12_d256" ||
-              name == "qwen4_sparse_attn_q8_split_kv2_g8_d256" ||
-              name == "qwen4_sparse_attn_bf16_split_kv2_g8_d256";
+              name == "qwen4_sparse_attn_bf16_split_kv2_g12_d256";
           if (lacks && is_mpp_sparse_qsa) continue;
           const bool is_nax_only =
               name.find("_nax") != std::string::npos ||
               name == "qwen4_prefill_int8_quantize" ||
-              name == "qwen4_moe_plan_m16";
+              name == "qwen4_moe_plan_m16" ||
+              name == "qwen4_sparse_attn_q8_split_kv2_g8_d256" ||
+              name == "qwen4_sparse_attn_bf16_split_kv2_g8_d256";
           if ((!nax_ok || !apple10) && is_nax_only) continue;
           fast::paged::get_prebuilt_kernel(d, "qwen4", "qwen4", name);
           ++built;

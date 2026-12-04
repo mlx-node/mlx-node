@@ -333,6 +333,8 @@ impl Inner {
             return;
         };
         let window = self.decoder.prefill_slice_size();
+        let state_span =
+            memory::encoded_state_bytes_for(&self.decoder.config, window, self.has_mtp);
         let scratch = self.decoder.host_prefill_scratch;
         let tier = crate::disk_tier::open_disk_tier(
             options,
@@ -354,14 +356,14 @@ impl Inner {
                     kv: fingerprint,
                 })
             },
-            memory::encoded_state_bytes(&self.decoder.config, self.has_mtp),
+            state_span,
         );
         let Some(tier) = tier else {
             tracing::warn!("qwen4_exp: stored states stay in memory: the SSD cache did not open");
             return;
         };
         let shape = prefix_disk::LaneShape {
-            span: memory::encoded_state_bytes(&self.decoder.config, self.has_mtp),
+            span: state_span,
             layers: self.decoder.caches.len(),
             grid: window,
             has_mtp: self.has_mtp,

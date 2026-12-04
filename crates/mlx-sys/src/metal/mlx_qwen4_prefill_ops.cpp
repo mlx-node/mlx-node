@@ -1257,18 +1257,18 @@ class Qwen4GdnPrefill final : public fast::Custom {
       enc.add_temporary(copy);
       return copy;
     };
-    auto strided_row = [&](const array& x, bool require_align4) -> array {
+    auto strided_row = [&](const array& x, bool require_align8) -> array {
       if (x.strides(2) == 1 && (T == 1 || x.strides(1) >= 0) &&
-          (!require_align4 || (x.offset() & 3) == 0)) {
+          (!require_align8 || (x.offset() & 7) == 0)) {
         return x;
       }
       return copy_contiguous(x);
     };
 
-    const array bound_qkv = strided_row(inputs[0], /*require_align4=*/true);
-    const array bound_z = strided_row(inputs[1], /*require_align4=*/true);
-    const array bound_a = strided_row(inputs[2], /*require_align4=*/false);
-    const array bound_b = strided_row(inputs[3], /*require_align4=*/false);
+    const array bound_qkv = strided_row(inputs[0], /*require_align8=*/true);
+    const array bound_z = strided_row(inputs[1], /*require_align8=*/true);
+    const array bound_a = strided_row(inputs[2], /*require_align8=*/false);
+    const array bound_b = strided_row(inputs[3], /*require_align8=*/false);
     const array bound_conv_w =
         metal_helpers::ensure_aligned_contiguous(inputs[4], s, enc);
     const array bound_scale =
@@ -1296,7 +1296,7 @@ class Qwen4GdnPrefill final : public fast::Custom {
       const int r_axis = (h.ndim() == 3) ? 1 : 0;
       const int c_axis = (h.ndim() == 3) ? 2 : 1;
       const array bh =
-          (h.strides(c_axis) == 1 && h.strides(r_axis) >= 0 && (h.offset() & 3) == 0)
+          (h.strides(c_axis) == 1 && h.strides(r_axis) >= 0 && (h.offset() & 7) == 0)
           ? h
           : copy_contiguous(h);
       hist_stride_r = static_cast<uint32_t>(bh.strides(r_axis));

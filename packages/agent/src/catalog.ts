@@ -290,12 +290,13 @@ export const MODEL_CATALOG: readonly CatalogEntry[] = [
         sizeGb: 37.1,
         source: 'Unsloth GGUF',
         included: 'Vision and MTP fallback included · Engram streams from SSD',
+        platforms: ['darwin'],
       },
     ],
     // Shared RadixArk DFlash2 draft pairs with Qwen4-35B-A3B on macOS and
     // takes precedence over the inline MTP head; downloaded alongside any
     // build install.
-    draft: { ...QWEN4_35B_DFLASH2, autoInstall: true },
+    draft: { ...QWEN4_35B_DFLASH2, autoInstall: true, platforms: ['darwin'] },
   },
   {
     label: 'Qwen3.8-Flash-Next',
@@ -692,11 +693,13 @@ export function catalogTargetForSlug(
  */
 export function catalogSharesRepo(build: CatalogBuild, platform: NodeJS.Platform = process.platform): boolean {
   const repo = catalogBuildRepo(build, platform);
-  return MODEL_CATALOG.some((entry) =>
-    entry.builds.some(
-      (other) =>
-        other !== build && catalogSupportedOnPlatform(other, platform) && catalogBuildRepo(other, platform) === repo,
-    ),
+  return MODEL_CATALOG.some(
+    (entry) =>
+      catalogSupportedOnPlatform(entry, platform) &&
+      entry.builds.some(
+        (other) =>
+          other !== build && catalogSupportedOnPlatform(other, platform) && catalogBuildRepo(other, platform) === repo,
+      ),
   );
 }
 

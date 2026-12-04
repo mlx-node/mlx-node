@@ -1026,12 +1026,31 @@ impl Decoder {
     ) -> Result<AttentionProjections> {
         let rows = x.shape_at(1)? as usize;
         // Skip `indexer.q_proj` when non-verification, non-MTP, non-override
-        // context fits inside `indexer_budget` (`!sparse`), while still
+        // context fits inside `indexer_budget` (`!sparse`) and paged CUDA
+        // page-table sizing will not trigger indexer scoring, while still
         // computing `indexer.k_proj` to populate the paged/flat index plane.
+        let paged_needs_indexer = self.paged.as_ref().is_some_and(|adapter| {
+            let ratio = self.config.indexer_compress_ratio.max(1);
+            let topk = self.config.indexer_budget / ratio;
+            let bs = adapter.block_size() as usize;
+            let blocks_per_page = bs / ratio;
+            let table_blocks = adapter
+                .block_table()
+                .map_or(0, |t| t.num_blocks().saturating_mul(blocks_per_page));
+            let needed_blocks = if bs > 0 {
+                (self.history.len() + rows)
+                    .div_ceil(bs)
+                    .saturating_mul(blocks_per_page)
+            } else {
+                0
+            };
+            table_blocks > topk || needed_blocks > topk
+        });
         let need_indexer_q = self.verification.is_some()
             || self.position_override.is_some()
             || self.in_mtp()
-            || self.history.len() + rows > self.config.indexer_budget;
+            || self.history.len() + rows > self.config.indexer_budget
+            || paged_needs_indexer;
         self.attention_projections_with_indexer_q(x, i, need_indexer_q)
     }
 
@@ -2130,6 +2149,115 @@ mod step6a_tests {
                 .is_err(),
             "sparse attention_window must error if given empty iq"
         );
+    }
+
+    #[test]
+    fn paged_indexer_q_proj_accounts_for_page_table_and_unaligned_budget() {
+        let fixture = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/qwen4-exp/bf16/paged/model.gguf");
+
+        // Case 1: non-page-aligned `indexer_budget = 1028`, `ratio = 4` (`topk = 257`),
+        // 32-token pages (`blocks_per_page = 8`).
+        // At pos=1024 (`history.len() = 1024`, `rows = 1`), `1025 <= 1028` (`!sparse`),
+        // yet `1025.div_ceil(32) = 33` pages (`33 * 8 = 264 > 257 = topk`), so CUDA's
+        // page-table predicate triggers indexer scoring and `iq` must be populated.
+        {
+            let store =
+                crate::models::qwen4_exp::weights::Store::open_fixture(&fixture, None).unwrap();
+            let mut c = crate::models::qwen4_exp::gguf::config(&store).unwrap();
+            c.indexer_compress_ratio = 4;
+            c.indexer_budget = 1028;
+            c.max_position_embeddings = 2048;
+            let mut adapter = crate::models::qwen4_exp::paged::create_with_blocks(&c, 64, 64)
+                .expect("paged adapter");
+            assert_eq!(adapter.block_size(), 32);
+            adapter.begin_request(1).unwrap();
+            adapter.record_tokens(&vec![0u32; 1024]).unwrap(); // 32 pages -> 256 blocks <= 257
+            let mut decoder = Decoder::new(c, store).unwrap();
+            decoder.paged = Some(adapter);
+            let qsa_layer = (0..decoder.config.num_hidden_layers)
+                .find(|&i| !decoder.config.linear(i))
+                .expect("fixture must contain at least one QSA layer");
+            let h = decoder.config.hidden_size as i64;
+            let expected_iq_dim =
+                (decoder.config.indexer_n_heads * decoder.config.indexer_head_dim) as i64;
+            let x = MxArray::from_float32(&det_f32(h as usize, 709, 0.3), &[1, 1, h])
+                .unwrap()
+                .astype(DType::BFloat16)
+                .unwrap();
+
+            // At pos=1023 (`history.len() = 1023`, `rows = 1`), 32 pages fit within topk=257.
+            decoder.history.resize(1023, 0u32);
+            let proj_fit = decoder.attention_projections(&x, qsa_layer).unwrap();
+            assert_eq!(
+                proj_fit.iq.shape_at(2).unwrap(),
+                0,
+                "32 pages (256 blocks <= 257) should still skip indexer.q_proj"
+            );
+
+            // At pos=1024 (`history.len() = 1024`, `rows = 1`), 1025 <= 1028 (!sparse)
+            // still needs 33 pages (264 blocks > 257).
+            decoder.history.resize(1024, 0u32);
+            let proj_page_spill = decoder.attention_projections(&x, qsa_layer).unwrap();
+            assert_eq!(
+                proj_page_spill.iq.shape_at(2).unwrap(),
+                expected_iq_dim,
+                "unaligned budget 1028 at pos=1024 spills onto page 33 (264 > 257) and must populate iq"
+            );
+        }
+
+        // Case 2: page-aligned `indexer_budget = 1024`, `ratio = 4` (`topk = 256`),
+        // with reserved lookahead pages (`t.num_blocks() = 33` -> `264 > 256`) while
+        // `history.len() + 1 = 1021 <= 1024`.
+        {
+            let store =
+                crate::models::qwen4_exp::weights::Store::open_fixture(&fixture, None).unwrap();
+            let mut c = crate::models::qwen4_exp::gguf::config(&store).unwrap();
+            c.indexer_compress_ratio = 4;
+            c.indexer_budget = 1024;
+            c.max_position_embeddings = 2048;
+            let mut adapter = crate::models::qwen4_exp::paged::create_with_blocks(&c, 96, 96)
+                .expect("paged adapter");
+            assert_eq!(adapter.block_size(), 32);
+            // Seq 1: 32 blocks (no lookahead spill)
+            adapter.begin_request(1).unwrap();
+            adapter.record_tokens(&vec![0u32; 1024]).unwrap();
+            // Seq 2: 33 blocks (reserved lookahead page past 1024)
+            adapter.begin_request(2).unwrap();
+            adapter.record_tokens(&vec![0u32; 1025]).unwrap();
+            assert_eq!(adapter.block_table().unwrap().num_blocks(), 33);
+
+            let mut decoder = Decoder::new(c, store).unwrap();
+            decoder.paged = Some(adapter);
+            let qsa_layer = (0..decoder.config.num_hidden_layers)
+                .find(|&i| !decoder.config.linear(i))
+                .expect("fixture must contain at least one QSA layer");
+            let h = decoder.config.hidden_size as i64;
+            let expected_iq_dim =
+                (decoder.config.indexer_n_heads * decoder.config.indexer_head_dim) as i64;
+            let x = MxArray::from_float32(&det_f32(h as usize, 711, 0.3), &[1, 1, h])
+                .unwrap()
+                .astype(DType::BFloat16)
+                .unwrap();
+
+            decoder.history.resize(1020, 0u32);
+            // Seq 2 is active with 33 allocated blocks -> must populate iq despite history=1020.
+            let proj_lookahead = decoder.attention_projections(&x, qsa_layer).unwrap();
+            assert_eq!(
+                proj_lookahead.iq.shape_at(2).unwrap(),
+                expected_iq_dim,
+                "33 reserved lookahead pages (264 > 256) must populate iq even at history=1020"
+            );
+
+            // Switching to seq 1 (32 allocated blocks) skips iq again.
+            decoder.paged.as_mut().unwrap().activate_request(1).unwrap();
+            let proj_exact = decoder.attention_projections(&x, qsa_layer).unwrap();
+            assert_eq!(
+                proj_exact.iq.shape_at(2).unwrap(),
+                0,
+                "32 pages (256 <= 256) at history=1020 should skip indexer.q_proj"
+            );
+        }
     }
 
     #[test]

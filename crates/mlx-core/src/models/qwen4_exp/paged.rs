@@ -2883,6 +2883,12 @@ impl HybridSchedulerBackend for Inner {
     fn restore_scheduled_draft_handles(&mut self, seq_id: SeqId) {
         self.restore_draft_handles(seq_id);
     }
+    fn finish_scheduled_propose_eval(&mut self) {
+        self.note_propose_wave_complete();
+    }
+    fn abort_scheduled_propose_eval(&mut self) {
+        self.clear_pending_propose();
+    }
     fn validate_scheduled_verify_row(
         &mut self,
         row: &crate::engine::hybrid_scheduler::ScheduledVerifyRow,
@@ -2969,6 +2975,7 @@ impl HybridSchedulerBackend for Inner {
         self.abort_scheduled_solo_verify_tree_metal(seq_id);
     }
     fn release_scheduled_speculation(&mut self, seq: SeqId) {
+        self.clear_pending_propose();
         self.abort_scheduled_solo_verify_tree_impl(seq);
         self.abort_scheduled_solo_verify_tree_metal(seq);
         self.end_draft_turn(seq);

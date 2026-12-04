@@ -223,6 +223,7 @@ pub(super) struct WaveCostModel {
     lane1_propose_ema_ms: f64,
     lane1_propose_count: u32,
     pending_verify: Option<PendingVerifyWave>,
+    pending_propose: Option<(usize, Instant)>,
 }
 
 impl Default for WaveCostModel {
@@ -276,6 +277,7 @@ impl WaveCostModel {
             lane1_propose_ema_ms: 0.0,
             lane1_propose_count: 0,
             pending_verify: None,
+            pending_propose: None,
         }
     }
 
@@ -698,6 +700,31 @@ impl WaveCostModel {
         }
     }
 
+    /// Record the start of a lazy batched proposal wave whose GPU evaluation
+    /// completes at the scheduler's `eval_scheduled_draft_arrays` boundary.
+    pub(super) fn start_propose_wave(&mut self, lanes: usize, now: Instant) {
+        if (1..=MAX_LANES).contains(&lanes) {
+            self.pending_propose = Some((lanes, now));
+        } else {
+            self.pending_propose = None;
+        }
+    }
+
+    /// Clear any pending proposal timer (e.g. on eval error, retry, release, or reset).
+    pub(super) fn clear_pending_propose(&mut self) {
+        self.pending_propose = None;
+    }
+
+    /// Complete the in-flight lazy proposal wave at the scheduler's draft eval
+    /// boundary and fold its elapsed wall time into `propose_ms[lanes]`.
+    pub(super) fn complete_propose_wave(&mut self, now: Instant) {
+        let Some((lanes, started_at)) = self.pending_propose.take() else {
+            return;
+        };
+        let elapsed_ms = now.saturating_duration_since(started_at).as_secs_f64() * 1e3;
+        self.observe_propose(lanes, elapsed_ms);
+    }
+
     /// Record the start of an actual executed verify wave (`verify_mtp`) with
     /// its true lane count (including anchor-only peers) and total verified rows.
     pub(super) fn start_verify_wave(
@@ -706,6 +733,7 @@ impl WaveCostModel {
         actual_total_rows: usize,
         now: Instant,
     ) {
+        self.pending_propose = None;
         let max_rows = (actual_lanes * MAX_ROWS_PER_LANE).min(MAX_WAVE_ROWS);
         if (1..=MAX_LANES).contains(&actual_lanes)
             && (actual_lanes..=max_rows).contains(&actual_total_rows)
@@ -720,9 +748,10 @@ impl WaveCostModel {
         }
     }
 
-    /// Clear any pending verify timer (e.g. on fallback or reset).
+    /// Clear any pending verify and proposal timers (e.g. on fallback or reset).
     pub(super) fn clear_pending_verify(&mut self) {
         self.pending_verify = None;
+        self.pending_propose = None;
     }
 
     /// Complete the in-flight verify wave at the `commit_mtp` host boundary and
@@ -1885,6 +1914,86 @@ mod tests {
         assert!(
             sunk.iter().all(|&r| r >= 2),
             "post-propose sunk-cost selection must keep already-computed drafts that beat L/verify[L][L], got {sunk:?}"
+        );
+    }
+
+    #[test]
+    fn lazy_sampled_propose_wave_updates_propose_ms_and_affects_select_wave_rows() {
+        let mut model = WaveCostModel::with_moe(256, 8);
+        let initial_p3 = model.propose_cost(3);
+        let borderline = [0.35, 0.30, 0.25, 0.20, 0.15, 0.10, 0.05];
+        let wave = [
+            WaveLaneSpec {
+                kept: borderline,
+                confidence: None,
+                cap: 7,
+                adaptive: true,
+            },
+            WaveLaneSpec {
+                kept: borderline,
+                confidence: None,
+                cap: 7,
+                adaptive: true,
+            },
+            WaveLaneSpec {
+                kept: borderline,
+                confidence: None,
+                cap: 7,
+                adaptive: true,
+            },
+        ];
+
+        // Aborted/cleared lazy propose waves must never pollute `propose_ms[3]`.
+        let t0 = Instant::now();
+        model.start_propose_wave(3, t0);
+        model.clear_pending_propose();
+        model.complete_propose_wave(t0 + std::time::Duration::from_millis(500));
+        assert_eq!(model.propose_cost(3), initial_p3);
+
+        model.start_propose_wave(3, t0);
+        model.clear_pending_verify();
+        model.complete_propose_wave(t0 + std::time::Duration::from_millis(500));
+        assert_eq!(model.propose_cost(3), initial_p3);
+
+        // Fast completed lazy sampled waves (`1.0 ms`) pull `propose_ms[3]` down
+        // enough for `select_wave_rows` to speculate on the borderline wave.
+        assert_eq!(
+            model.select_wave_rows(&wave),
+            vec![1, 1, 1],
+            "cold prior propose_ms[3] ({initial_p3:.2} ms) should skip borderline wave"
+        );
+        for _ in 0..20 {
+            let start = Instant::now();
+            model.start_propose_wave(3, start);
+            model.complete_propose_wave(start + std::time::Duration::from_millis(1));
+        }
+        let fast_p3 = model.propose_cost(3);
+        assert!(
+            fast_p3 < 1.5,
+            "completed lazy sampled propose waves must lower propose_ms[3], got {fast_p3:.2}"
+        );
+        let fast_rows = model.select_wave_rows(&wave);
+        assert!(
+            fast_rows.iter().all(|&r| r >= 2),
+            "lowered propose_ms[3] ({fast_p3:.2} ms) must enable speculation on borderline wave, got {fast_rows:?}"
+        );
+
+        // Slow completed lazy sampled waves (`25.0 ms`) raise `propose_ms[3]` back
+        // up so `select_wave_rows` returns to `[1, 1, 1]`.
+        for _ in 0..20 {
+            let start = Instant::now();
+            model.start_propose_wave(3, start);
+            model.complete_propose_wave(start + std::time::Duration::from_millis(25));
+        }
+        let slow_p3 = model.propose_cost(3);
+        assert!(
+            slow_p3 > 20.0,
+            "slow lazy sampled propose waves must raise propose_ms[3], got {slow_p3:.2}"
+        );
+        assert_eq!(
+            model.select_wave_rows(&wave),
+            vec![1, 1, 1],
+            "elevated propose_ms[3] ({slow_p3:.2} ms) must return borderline wave to [1, 1, 1]"
         );
     }
 }

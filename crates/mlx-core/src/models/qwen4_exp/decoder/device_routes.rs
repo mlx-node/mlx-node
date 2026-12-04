@@ -262,6 +262,7 @@ impl Decoder {
             .any(|tokens| !(256..=4096).contains(&tokens.len()))
             || embeddings.is_some()
             || !self.gguf()
+            || !self.weights.embedding_is_bf16()
             || self.verification.is_some()
             || self.device_routes.is_active()
             || !prefill_shape_ok

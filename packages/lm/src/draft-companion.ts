@@ -421,11 +421,22 @@ export function isHy4Dfly2Companion(dirPath: string): boolean {
 
 /**
  * Whether `dirPath` is a complete speculative draft companion for `modelType`
- * (or any supported companion family when `modelType` is omitted).
+ * (or any supported companion family when `modelType` is omitted). When
+ * `companionRepo` names a released `qwen4_exp` companion (`QWEN4_35B_DFLASH2`
+ * or `QWEN38_FLASH_NEXT_DFLASH2`), enforces its target-specific geometry so
+ * Flash-Next (2560x48 non-causal) and Qwen4-35B-A3B (2048x40 causal) drafts
+ * never satisfy each other.
  */
-export function isDraftCompanion(dirPath: string, modelType?: string): boolean {
+export function isDraftCompanion(dirPath: string, modelType?: string, companionRepo?: string): boolean {
   if (modelType === 'hy_v4_flash') return isHy4Dfly2Companion(dirPath);
-  if (modelType === 'qwen3_5' || modelType === 'qwen3_5_moe' || modelType === 'inkling2' || modelType === 'qwen4_exp') {
+  if (modelType === 'qwen4_exp') {
+    if (companionRepo === QWEN4_35B_DFLASH2.hfRepo) return isEmbeddedDFlash2Companion(dirPath, 'qwen4_35b');
+    if (companionRepo === QWEN38_FLASH_NEXT_DFLASH2.hfRepo) {
+      return isEmbeddedDFlash2Companion(dirPath, 'qwen4_flash_next');
+    }
+    return isDFlash2Companion(dirPath);
+  }
+  if (modelType === 'qwen3_5' || modelType === 'qwen3_5_moe' || modelType === 'inkling2') {
     return isDFlash2Companion(dirPath);
   }
   if (modelType === undefined) return isDFlash2Companion(dirPath) || isHy4Dfly2Companion(dirPath);
@@ -624,14 +635,18 @@ export function findHy4Dfly2Draft(modelPath: string, modelsDir?: string): string
   return undefined;
 }
 
-function findDFlash2InRoot(root: string, slug: string): string | undefined {
+function findDFlash2InRoot(
+  root: string,
+  slug: string,
+  requiredGeometry: 'none' | 'moe' | 'inkling2' | 'qwen4_flash_next' | 'qwen4_35b' = 'none',
+): string | undefined {
   try {
     const candidates = readdirSync(root, { withFileTypes: true })
       .filter((entry) => direntKind(root, entry) === 'dir' && entry.name.toLowerCase() === slug)
       .sort((a, b) => a.name.localeCompare(b.name));
     for (const candidate of candidates) {
       const path = join(root, candidate.name);
-      if (isDFlash2Companion(path)) return path;
+      if (isEmbeddedDFlash2Companion(path, requiredGeometry)) return path;
     }
   } catch {
     // An absent/unreadable companion leaves ordinary target loading available.
@@ -708,10 +723,13 @@ function findQwen4DFlash2Draft(modelPath: string, modelsDir?: string): string | 
 
   // Check colocated `draft/` in `<modelDir>/draft/`, `<resolvedDir>/draft/`,
   // and (for quant subfolders) `<repoDir>/draft/` / `<resolvedRepoDir>/draft/`.
-  // Require target-specific geometry (`2560x48` non-causal for Flash-Next;
-  // `2048x(null|40)` causal for Qwen4-35B-A3B) whenever `isGguf` and the dir
-  // has no `config.json` so a shared flat store's generic `draft/` for another
-  // family or sibling Qwen4 target cannot hijack.
+  // Whenever the target identifies a released Qwen4 checkpoint (`Qwen3.8-Flash-Next`
+  // or `Qwen4-35B-A3B`), enforce its target-specific geometry (`2560x48` non-causal
+  // vs `2048x(null|40)` causal) for ALL embedded `draft/` candidates (directory
+  // targets, configured repos, and configless GGUFs alike) so an incompatible
+  // Flash-Next draft inside a Qwen4-35B-A3B folder never hijacks or suppresses the
+  // RadixArk companion. Renamed directory/configured targets without a released
+  // companion name still accept any valid embedded DFlash2 draft.
   const embeddedDirs: Array<{ dir: string; hasConfig: boolean }> = [
     { dir: modelDir, hasConfig: modelDirHasConfig },
     ...(resolvedDir !== modelDir ? [{ dir: resolvedDir, hasConfig: resolvedDirHasConfig }] : []),
@@ -728,9 +746,8 @@ function findQwen4DFlash2Draft(modelPath: string, modelsDir?: string): string | 
     if (seenEmbedded.has(key)) continue;
     seenEmbedded.add(key);
     const candidate = join(dir, 'draft');
-    if (!isGguf || hasConfig) {
-      if (isEmbeddedDFlash2Companion(candidate, 'none')) return candidate;
-    } else if (companionGeometry !== undefined && isEmbeddedDFlash2Companion(candidate, companionGeometry)) {
+    const requiredGeometry = companionGeometry ?? (!isGguf || hasConfig ? 'none' : undefined);
+    if (requiredGeometry !== undefined && isEmbeddedDFlash2Companion(candidate, requiredGeometry)) {
       return candidate;
     }
   }
@@ -794,7 +811,7 @@ function findQwen4DFlash2Draft(modelPath: string, modelsDir?: string): string | 
     const key = dedupeKey(root);
     if (seenRoots.has(key)) continue;
     seenRoots.add(key);
-    const found = findDFlash2InRoot(root, slug);
+    const found = findDFlash2InRoot(root, slug, companionGeometry);
     if (found !== undefined) return found;
   }
   return undefined;
@@ -1004,5 +1021,6 @@ export function findExternalQwen4DFlash2Draft(modelPath: string, modelsDir?: str
   }
   if (nativeRoots.has(modelsDir) || nativeRoots.has(resolvedModelsDir)) return undefined;
   const slug = companion.hfRepo.split('/')[1].toLowerCase();
-  return findDFlash2InRoot(modelsDir, slug);
+  const requiredGeometry = companion === QWEN4_35B_DFLASH2 ? 'qwen4_35b' : 'qwen4_flash_next';
+  return findDFlash2InRoot(modelsDir, slug, requiredGeometry);
 }

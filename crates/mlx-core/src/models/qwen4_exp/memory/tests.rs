@@ -813,3 +813,108 @@ fn cuda_sm_supports_paged_qsa_requires_ampere_or_newer() {
     assert!(cuda_sm_supports_paged_qsa(Some((9, 0))));
     assert!(cuda_sm_supports_paged_qsa(Some((12, 1))));
 }
+
+/// On Metal, compact Qwen4-35B-A3B (`H=2048, num_experts=256`) uses a 2048- or
+/// 4096-token prefill window (`LaneShape.grid`). With native MTP enabled, the
+/// encoded checkpoint `DraftCell` can carry up to `window` waiting BF16 hidden
+/// rows plus 1 seed row. `encoded_state_bytes_for(c, window, true)` must cover
+/// that full encoded `Cell` without overflowing `span` (unlike the legacy fixed
+/// 1024-row span).
+#[test]
+fn encoded_state_bytes_for_covers_compact_2048_and_4096_mtp_draft_cells() {
+    use super::super::prefix_disk;
+    use super::super::prefix_state::{Cell, DraftCell, LayerCell, RecurrentCell};
+    use crate::array::{DType, MxArray};
+
+    let mut c = flash_next_config();
+    c.hidden_size = 2048;
+    c.num_hidden_layers = 40;
+    c.num_experts = 256;
+    c.num_experts_per_tok = 8;
+    c.moe_intermediate_size = 512;
+    c.shared_expert_intermediate_size = 512;
+    c.ple_layer_ids = vec![1];
+
+    let width = (c.hc_count * c.hidden_size) as i64;
+    let qkv_width = (2 * c.linear_num_key_heads * c.linear_key_head_dim
+        + c.linear_num_value_heads * c.linear_value_head_dim) as i64;
+    let conv_hist = (c.linear_conv_kernel_dim.saturating_sub(1)) as i64;
+    let nh = c.linear_num_value_heads as i64;
+    let vd = c.linear_value_head_dim as i64;
+    let kd = c.linear_key_head_dim as i64;
+    let block = crate::array::state_codec::STATE_CODEC_BLOCK as i64;
+    let ple_hist = (c.ple_conv_kernel_size.saturating_sub(1)) as i64;
+
+    let conv_template = MxArray::zeros(&[conv_hist, qkv_width], Some(DType::BFloat16)).unwrap();
+    let rec_template = if !super::super::decoder::prefix_state_fp32_enabled()
+        && c.linear_key_head_dim > 0
+        && c.linear_key_head_dim
+            .is_multiple_of(crate::array::state_codec::STATE_CODEC_BLOCK)
+    {
+        RecurrentCell::Int8 {
+            codes: MxArray::zeros(&[1, nh, vd, kd], Some(DType::Int8)).unwrap(),
+            scales: MxArray::zeros(&[1, nh, vd, kd / block], Some(DType::BFloat16)).unwrap(),
+        }
+    } else {
+        RecurrentCell::F32(MxArray::zeros(&[1, nh, vd, kd], Some(DType::Float32)).unwrap())
+    };
+    let ple_template = MxArray::zeros(&[ple_hist, width], Some(DType::BFloat16)).unwrap();
+    let seed = MxArray::zeros(&[1, 1, width], Some(DType::BFloat16)).unwrap();
+
+    let span_1024 = encoded_state_bytes_for(&c, 1024, true) as usize;
+    let staging_1024 = disk_staging_bytes_for(&c, 1024, true);
+
+    for window in [2048usize, 4096usize] {
+        let layers: Vec<LayerCell> = (0..c.num_hidden_layers)
+            .map(|i| LayerCell {
+                conv: c.linear(i).then(|| conv_template.clone()),
+                recurrent: c.linear(i).then(|| rec_template.clone()),
+                ple_conv: c.ple_layer_ids.contains(&i).then(|| ple_template.clone()),
+                index_blocks: if c.linear(i) {
+                    0
+                } else {
+                    window / c.indexer_compress_ratio
+                },
+            })
+            .collect();
+        let waiting = MxArray::zeros(&[1, window as i64, width], Some(DType::BFloat16)).unwrap();
+        let cell = Cell {
+            grid: window,
+            layers,
+            draft: Some(DraftCell {
+                segments: Vec::new(),
+                waiting: Some(waiting),
+                seed: seed.clone(),
+            }),
+            is_media: false,
+            rope_delta: 0,
+            media_digests: Vec::new(),
+            media_prompt_len: 0,
+        };
+
+        let encoded = prefix_disk::encoded_len(&cell);
+        let span = encoded_state_bytes_for(&c, window, true) as usize;
+        assert!(
+            encoded > span_1024,
+            "window={window} MTP DraftCell ({encoded} B) must exceed legacy 1024-row span ({span_1024} B)"
+        );
+        assert!(
+            encoded <= span,
+            "window={window} MTP DraftCell ({encoded} B) must fit inside encoded_state_bytes_for ({span} B)"
+        );
+        let mut legacy_buf = vec![0u8; span_1024];
+        assert!(
+            !prefix_disk::encode_cell_into(&cell, &mut legacy_buf).unwrap(),
+            "legacy 1024-row span must overflow on window={window} MTP DraftCell"
+        );
+        let mut sized_buf = vec![0u8; span];
+        assert!(
+            prefix_disk::encode_cell_into(&cell, &mut sized_buf).unwrap(),
+            "encoded_state_bytes_for span ({span} B) must encode window={window} MTP DraftCell without overflow"
+        );
+        assert!(
+            disk_staging_bytes_for(&c, window, true) > staging_1024,
+            "disk_staging_bytes_for must scale up for window={window} MTP"
+        );
+    }
+}

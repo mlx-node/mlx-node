@@ -2096,7 +2096,8 @@ impl Decoder {
         let cuda_indexer_ok = !need_indexer
             || (c.indexer_n_heads == 4
                 && c.indexer_head_dim == 128
-                && projections.iq.dtype()? == DType::BFloat16);
+                && projections.iq.dtype()? == DType::BFloat16
+                && projections.iq.shape_at(2)? > 0);
         if !crate::engine::persistence::compiled_forward_backend_available()
             && super::super::cuda_qwen4_fast_enabled()
         {
@@ -2970,7 +2971,8 @@ impl Decoder {
         let cuda_indexer_ok = !need_indexer
             || (c.indexer_n_heads == 4
                 && c.indexer_head_dim == 128
-                && projections.iq.dtype()? == DType::BFloat16);
+                && projections.iq.dtype()? == DType::BFloat16
+                && projections.iq.shape_at(2)? > 0);
         if !crate::engine::persistence::compiled_forward_backend_available()
             && super::super::cuda_qwen4_fast_enabled()
         {

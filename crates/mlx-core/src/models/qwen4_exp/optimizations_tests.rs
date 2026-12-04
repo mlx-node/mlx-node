@@ -451,6 +451,7 @@ fn p0_3_multilane_dflash2_batched_propose_and_verify_matches_solo_bit_for_bit() 
 
     // Second batched propose wave consumes the ragged [2, 1, 3] committed taps
     // via `DFlash2ContextCache::append_batched` and advances every lane's context!
+    let p3_before_sampled_wave = batched.draft_slot().unwrap().propose_cost_for_test(3);
     let wave2_proposals = {
         let (r0, rest) = rngs.split_at_mut(1);
         let (r1, r2) = rest.split_at_mut(1);
@@ -487,11 +488,20 @@ fn p0_3_multilane_dflash2_batched_propose_and_verify_matches_solo_bit_for_bit() 
         2,
         "second propose_scheduled_batch must execute a second batched DFlash2 wave"
     );
+    assert_eq!(
+        batched.draft_slot().unwrap().propose_cost_for_test(3),
+        p3_before_sampled_wave,
+        "lazy sampled wave must defer propose_ms[3] update until finish_scheduled_propose_eval"
+    );
     for (j, prop_res) in wave2_proposals.into_iter().enumerate() {
         let prop = prop_res.unwrap();
         assert_eq!(prop.draft_len().unwrap(), if j == 1 { 2 } else { 3 });
-        assert!(prop.device_draft_ids.is_some());
+        let dev_ids = prop
+            .device_draft_ids
+            .as_ref()
+            .expect("sampled wave must return device_draft_ids");
         assert!(prop.device_draft_sparse.is_some());
+        MxArray::eval_arrays(&[dev_ids]).unwrap();
         let ctx = batched
             .draft_lane_context(seqs[j])
             .expect("lane must keep its per-SeqId DFlash2 context");
@@ -507,6 +517,13 @@ fn p0_3_multilane_dflash2_batched_propose_and_verify_matches_solo_bit_for_bit() 
             "lane {j} DFlash2 provenance length"
         );
     }
+    std::thread::sleep(std::time::Duration::from_millis(1));
+    batched.finish_scheduled_propose_eval();
+    assert_ne!(
+        batched.draft_slot().unwrap().propose_cost_for_test(3),
+        p3_before_sampled_wave,
+        "finish_scheduled_propose_eval must fold sampled wave wall time into propose_ms[3]"
+    );
 
     // Part C: 0-draft multi-lane `verify_mtp` (all tokens.len() == 1) dispatches via `lanes_step`!
     let lane_steps_before = batched.decoder.lane_steps;

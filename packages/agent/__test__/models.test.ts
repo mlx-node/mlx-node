@@ -228,6 +228,7 @@ describe('discoverMlxModels', () => {
     try {
       const model = join(root, 'model');
       await mkdir(model);
+      await writeFile(join(model, 'model.safetensors'), 'weights');
       for (const vision_config of [{ hidden_size: 16 }, {}, null]) {
         await writeFile(join(model, 'config.json'), JSON.stringify({ model_type, vision_config }));
         const [entry] = await discoverMlxModels(root);

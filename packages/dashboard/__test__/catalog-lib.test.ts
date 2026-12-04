@@ -5,7 +5,8 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vite-plus/test';
 
 import { catalogBuildSlug, catalogTargetForSlug, MODEL_CATALOG } from '../../agent/src/catalog.js';
-import { catalogWithState, heldByOtherBuild } from '../src/catalog.js';
+import { catalogBlocker, catalogWithState, heldByOtherBuild } from '../src/catalog.js';
+import { recommendedCatalogMeta } from '../src/chat/service.js';
 import { DOWNLOAD_COMPLETE_MARKER } from '../src/models.js';
 import {
   buildOfferedOnHost,
@@ -335,10 +336,11 @@ describe('catalogWithState filters platform-specific builds to match catalogTarg
           platform,
           ...(gpu === undefined ? {} : { gpu }),
         };
-        const qwen4Item = items.find((item) => item.label === 'Qwen4-35B-A3B')!;
-        expect(offeredOnHost(qwen4Item, supportedHost), `${platform} qwen4`).toBe(platform === 'darwin');
+        const qwen4Item = items.find((item) => item.label === 'Qwen4-35B-A3B');
         if (platform === 'darwin') {
-          expect(qwen4Item.draft).toMatchObject({
+          expect(qwen4Item).toBeDefined();
+          expect(offeredOnHost(qwen4Item!, supportedHost), `${platform} qwen4`).toBe(true);
+          expect(qwen4Item!.draft).toMatchObject({
             label: 'Qwen4-35B-A3B DFlash2',
             hfRepo: 'RadixArk/Qwen4-35B-A3B-Dflash2',
             sizeGb: 0.79,
@@ -349,7 +351,16 @@ describe('catalogWithState filters platform-specific builds to match catalogTarg
           });
           expect(catalogTargetForSlug('qwen4-35b-a3b-dflash2', 'darwin')?.repo).toBe('RadixArk/Qwen4-35B-A3B-Dflash2');
         } else {
+          // Linux (DGX Spark) and Windows (RTX Spark) must never serialize Qwen4-35B-A3B, its build, or its draft.
+          expect(qwen4Item, `${platform} omits Qwen4-35B-A3B`).toBeUndefined();
+          expect(items.flatMap((i) => i.builds).map((b) => b.slug), platform).not.toContain('qwen4-35b-a3b-gguf');
+          expect(items.map((i) => i.draft?.slug).filter(Boolean), platform).not.toContain('qwen4-35b-a3b-dflash2');
+          expect(catalogTargetForSlug('qwen4-35b-a3b-gguf', platform)).toBeUndefined();
           expect(catalogTargetForSlug('qwen4-35b-a3b-dflash2', platform)).toBeUndefined();
+          // Qwen3.8-Flash-Next remains eligible on Linux/Windows.
+          const flashNext = items.find((item) => item.label === 'Qwen3.8-Flash-Next');
+          expect(flashNext, `${platform} keeps Qwen3.8-Flash-Next`).toBeDefined();
+          expect(offeredOnHost(flashNext!, supportedHost), `${platform} flashNext`).toBe(true);
         }
         expect(offeredOnHost(hy4, supportedHost), `${platform} supported`).toBe(true);
         if (platform !== 'darwin') {
@@ -473,14 +484,51 @@ describe('catalogWithState filters platform-specific builds to match catalogTarg
       );
       writeFileSync(join(flashDraftDir, 'model.safetensors'), 'flash-next-draft');
 
-      const before = catalogWithState(modelsDir, 'darwin').find((item) => item.label === 'Qwen4-35B-A3B')!;
-      expect(before.draft?.slug).toBe('qwen4-35b-a3b-dflash2');
-      expect(before.draft?.present).toBe(false);
-      expect(before.draft?.installed).toBe(false);
+      // An incompatible Flash-Next 2560-wide `draft/` inside `qwen4-35b-a3b-gguf/`
+      // (both configless and with `config.json`) must NOT suppress RadixArk download.
+      const qwen4RepoDir = join(modelsDir, 'qwen4-35b-a3b-gguf');
+      const embeddedIncompatible = join(qwen4RepoDir, 'draft');
+      mkdirSync(embeddedIncompatible, { recursive: true });
+      writeFileSync(
+        join(embeddedIncompatible, 'config.json'),
+        JSON.stringify({
+          architectures: ['DFlash2DraftModel'],
+          hidden_size: 2560,
+          num_target_layers: 48,
+          is_causal: false,
+        }),
+      );
+      writeFileSync(join(embeddedIncompatible, 'model.safetensors'), 'wrong-2560-draft');
 
-      // Installing the real RadixArk Qwen4-35B-A3B-Dflash2 companion marks Qwen4-35B-A3B's draft present + installed.
+      const beforeConfigless = catalogWithState(modelsDir, 'darwin').find((item) => item.label === 'Qwen4-35B-A3B')!;
+      expect(beforeConfigless.draft?.slug).toBe('qwen4-35b-a3b-dflash2');
+      expect(beforeConfigless.draft?.present).toBe(false);
+      expect(beforeConfigless.draft?.installed).toBe(false);
+
+      writeFileSync(join(qwen4RepoDir, 'config.json'), JSON.stringify({ model_type: 'qwen4_moe' }));
+      const beforeConfigured = catalogWithState(modelsDir, 'darwin').find((item) => item.label === 'Qwen4-35B-A3B')!;
+      expect(beforeConfigured.draft?.present).toBe(false);
+      expect(beforeConfigured.draft?.installed).toBe(false);
+
+      // A Flash-Next 2560-wide draft planted at the canonical RadixArk slug must NOT count as present either.
       const qwen4DraftDir = join(modelsDir, 'qwen4-35b-a3b-dflash2');
       mkdirSync(qwen4DraftDir, { recursive: true });
+      writeFileSync(
+        join(qwen4DraftDir, 'config.json'),
+        JSON.stringify({
+          architectures: ['DFlash2DraftModel'],
+          hidden_size: 2560,
+          num_target_layers: 48,
+          is_causal: false,
+        }),
+      );
+      writeFileSync(join(qwen4DraftDir, 'model.safetensors'), 'wrong-canonical-draft');
+      const wrongCanonical = catalogWithState(modelsDir, 'darwin').find((item) => item.label === 'Qwen4-35B-A3B')!;
+      expect(wrongCanonical.draft?.present).toBe(false);
+      expect(wrongCanonical.draft?.installed).toBe(false);
+      expect(wrongCanonical.draft?.blockedByForeignDir).toBe(true);
+
+      // Installing the real RadixArk Qwen4-35B-A3B-Dflash2 companion marks Qwen4-35B-A3B's draft present + installed.
       writeFileSync(
         join(qwen4DraftDir, 'config.json'),
         JSON.stringify({
@@ -506,6 +554,44 @@ describe('catalogWithState filters platform-specific builds to match catalogTarg
       expect(after.draft?.present).toBe(true);
       expect(after.draft?.installed).toBe(true);
       expect(after.draft?.localRevision).toBe('abcdef01');
+    } finally {
+      rmSync(modelsDir, { recursive: true, force: true });
+    }
+  });
+
+  it('never returns Qwen4-35B-A3B, its blockers, or Chat picker recommendations on linux/win32 while keeping Flash-Next', () => {
+    const modelsDir = mkdtempSync(join(tmpdir(), 'mlx-dashboard-linux-no-qwen4-'));
+    try {
+      mkdirSync(join(modelsDir, 'qwen4-35b-a3b-gguf'), { recursive: true });
+      mkdirSync(join(modelsDir, 'qwen4-35b-a3b-dflash2'), { recursive: true });
+      const qwen4Model = {
+        name: 'Qwen4-35B-A3B-UD-Q4_K_XL',
+        base: 'Qwen4-35B-A3B',
+        path: join(modelsDir, 'qwen4-35b-a3b-gguf', 'UD-Q4_K_XL', 'Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf'),
+      };
+      const flashNextModel = {
+        name: 'Qwen3.8-Flash-Next-UD-Q4_K_XL',
+        base: 'Qwen3.8-Flash-Next',
+        path: join(
+          modelsDir,
+          'qwen3.8-flash-next-gguf',
+          'UD-Q4_K_XL',
+          'Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf',
+        ),
+      };
+
+      expect(recommendedCatalogMeta(qwen4Model, 'darwin')?.recommended).toBe(true);
+      expect(recommendedCatalogMeta(flashNextModel, 'darwin')?.recommended).toBe(true);
+
+      for (const platform of ['linux', 'win32'] as const) {
+        const items = catalogWithState(modelsDir, platform);
+        expect(items.find((item) => item.label === 'Qwen4-35B-A3B'), platform).toBeUndefined();
+        expect(items.find((item) => item.label === 'Qwen3.8-Flash-Next'), platform).toBeDefined();
+        expect(catalogBlocker(modelsDir, 'qwen4-35b-a3b-gguf', platform), platform).toBeNull();
+        expect(catalogBlocker(modelsDir, 'qwen4-35b-a3b-dflash2', platform), platform).toBeNull();
+        expect(recommendedCatalogMeta(qwen4Model, platform), `${platform} qwen4 rec`).toBeUndefined();
+        expect(recommendedCatalogMeta(flashNextModel, platform)?.recommended, `${platform} flash rec`).toBe(true);
+      }
     } finally {
       rmSync(modelsDir, { recursive: true, force: true });
     }

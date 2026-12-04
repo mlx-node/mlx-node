@@ -1941,7 +1941,11 @@ inline void qwen4_moe_nax_gu_unified_run(
     }
   }
 
-  simdgroup_barrier(mem_flags::mem_threadgroup);
+  if constexpr (TileRows < 16) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  } else {
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+  }
   // Reuse `stage_w` as FP32 partial table `[2 * KParts][TileRows * 32]`.
   threadgroup float* part_f32 = reinterpret_cast<threadgroup float*>(stage_w);
   constexpr uint kTileElems = uint(TileRows) * 32u;

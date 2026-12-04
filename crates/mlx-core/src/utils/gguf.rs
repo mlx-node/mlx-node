@@ -7220,9 +7220,9 @@ fn native_gguf_entry_is_current(
 /// fresher than this may belong to a concurrent load on another machine's
 /// clock or a writer that has not published its marker yet.
 const NATIVE_GGUF_SWEEP_MIN_AGE: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
-pub(crate) const NATIVE_GGUF_ASSETS_PREFIX: &str = ".mlx-qwen4-assets-v3-";
+pub(crate) const NATIVE_GGUF_ASSETS_PREFIX: &str = ".mlx-qwen4-assets-v4-";
 
-/// `.mlx-qwen4-assets-v3-{identity}`: the identity hashes the prefix with the
+/// `.mlx-qwen4-assets-v4-{identity}`: the identity hashes the prefix with the
 /// source identity, so a `-live-` dir an older sidecar version left under a
 /// reused pid never matches this version's name.
 pub(crate) fn native_gguf_assets_dir_name(source_identity: &str) -> String {
@@ -7292,7 +7292,7 @@ fn native_gguf_pid_dead(_pid: u32) -> bool {
 /// Lock file for a cache object keyed by `key`. Plain entry keys live beside
 /// their `.{key}.lock`; keys that already carry a leading dot (asset
 /// sidecars) append the suffix directly so readers and the sweep agree on one
-/// name — `.mlx-qwen4-assets-v3-{identity}.lock`, never a double dot.
+/// name — `.mlx-qwen4-assets-v4-{identity}.lock`, never a double dot.
 fn native_gguf_lock_name(key: &str) -> String {
     if key.starts_with('.') {
         format!("{key}{NATIVE_GGUF_LOCK_SUFFIX}")
@@ -7490,7 +7490,7 @@ fn native_gguf_try_entry_lock(cache_root: &Path, key: &str) -> Option<Option<fs:
 }
 
 // ── In-use sidecar leases ──────────────────────────────────────────────────
-// A published `.mlx-qwen4-assets-v3-*` dir handed to a loaded model stays in
+// A published `.mlx-qwen4-assets-v4-*` dir handed to a loaded model stays in
 // use for the process lifetime: the model opens `tokenizer.json` lazily on
 // first request, possibly days after `assets_in` returned. The registry and
 // shared flock below keep that live model's directory protected. The registry is the

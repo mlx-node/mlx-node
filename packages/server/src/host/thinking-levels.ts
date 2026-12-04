@@ -41,11 +41,30 @@ export function levelsFor(family: string): FamilyLevels | null {
   return { levels, default: defaults[0]! };
 }
 
-/** The `reasoningEfforts` of a `/v1/models` row of the family; `undefined` when it offers no levels. */
-export function reasoningEffortsFor(family: string): ReasoningEffortRow[] | undefined {
+/**
+ * The `reasoningEfforts` of a `/v1/models` row of the family; `undefined` when it offers no levels.
+ *
+ * When `checkpointEfforts` is supplied for a family hosting checkpoints with distinct native effort
+ * sets (`qwen4_exp`: Flash-Next 5-level with `medium` vs Qwen4-35B-A3B 4-level without `medium`),
+ * levels absent from that checkpoint's protocol (such as `medium` on Qwen4-35B-A3B) are omitted
+ * while keeping every advertised value within {@link THINKING_LEVELS}.
+ */
+export function reasoningEffortsFor(
+  family: string,
+  checkpointEfforts?: readonly { value: string }[],
+): ReasoningEffortRow[] | undefined {
   const levels = levelsFor(family);
   if (levels === null) return undefined;
-  return levels.levels.map((value) => ({
+  let selected = levels.levels;
+  if (
+    family === 'qwen4_exp' &&
+    checkpointEfforts !== undefined &&
+    checkpointEfforts.length > 0 &&
+    !checkpointEfforts.some((option) => option.value === 'medium')
+  ) {
+    selected = selected.filter((value) => value !== 'medium');
+  }
+  return selected.map((value) => ({
     value,
     label: LABELS[value],
     ...(value === levels.default ? { default: true as const } : {}),

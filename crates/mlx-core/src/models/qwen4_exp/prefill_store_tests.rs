@@ -2251,3 +2251,267 @@ fn a_newcomer_waits_at_most_one_group() {
     assert_eq!(got_a, want_a, "the first turn's text");
     assert_eq!(got_b, want_b, "the newcomer's text");
 }
+
+/// A compact MoE GGUF (`H=256, I=256, E=4, top_k=2`) with ready fused-mode
+/// expert banks (`Q4_K` gate/up + `Q8_0` down) and `F32` `token_embd.weight`
+/// produces F32 activations, so `prefill_group_with_device_routes` must decline
+/// device-routed prefill and stay on ordinary prefill instead of failing in
+/// BF16-only fused/indirect prefill kernels.
+#[test]
+fn compact_f32_embedding_gguf_stays_on_ordinary_prefill_with_ready_expert_banks() {
+    use crate::utils::gguf::{GgufMetaValue, GgufTensorType, parse_gguf};
+    use crate::utils::gguf_test_fixtures::build_minimal_gguf;
+
+    let _host = memory::scoped_fixture_host();
+    let temp = Temp::new();
+    let path = temp.0.join("compact_f32_embd.gguf");
+
+    let source_path = fixture().join("bf16/paged/model.gguf");
+    let source = parse_gguf(&source_path).unwrap();
+    let source_bytes = std::fs::read(&source_path).unwrap();
+    let mut metadata: Vec<(String, GgufMetaValue)> = source
+        .metadata
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    for (key, value) in [
+        ("embedding_length", 256u32),
+        ("attention.key_length", 128),
+        ("rope.dimension_count", 8),
+        ("expert_count", 4),
+        ("expert_used_count", 2),
+        ("expert_feed_forward_length", 256),
+        ("expert_shared_feed_forward_length", 256),
+        ("context_length", 256),
+        ("attention.head_count", 4),
+        ("attention.head_count_kv", 2),
+    ] {
+        let full = format!("qwen4exp.{key}");
+        let (_, current) = metadata
+            .iter_mut()
+            .find(|(name, _)| *name == full)
+            .unwrap_or_else(|| panic!("fixture missing {full}"));
+        *current = GgufMetaValue::Uint32(value);
+    }
+
+    let h = 256usize;
+    let hc_count = metadata
+        .iter()
+        .find(|(k, _)| k == "qwen4exp.hyper_connection.count")
+        .and_then(|(_, v)| v.as_u64())
+        .unwrap() as usize;
+    let hc = h * hc_count;
+    let lowrank = metadata
+        .iter()
+        .find(|(k, _)| k == "qwen4exp.hyper_connection.low_rank")
+        .and_then(|(_, v)| v.as_u64())
+        .unwrap() as usize;
+    let (experts, width, shared, heads, kv_heads, head_dim) = (4usize, 256, 256, 4, 2, 128);
+
+    struct SplitMix(u64);
+    impl SplitMix {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+        fn uniform(&mut self, bound: f32) -> f32 {
+            ((self.next() >> 40) as f32 / (1u64 << 24) as f32 * 2.0 - 1.0) * bound
+        }
+    }
+    let mut rng = SplitMix(0xF32E_0001);
+
+    let mut tensors: Vec<(String, Vec<u64>, GgufTensorType, Vec<u8>)> = Vec::new();
+    for tensor in &source.tensors {
+        let local = tensor
+            .name
+            .strip_prefix("blk.")
+            .and_then(|rest| rest.split_once('.'))
+            .map_or(tensor.name.as_str(), |(_, l)| l);
+        let tiny: Vec<usize> = tensor.dims.iter().rev().map(|&d| d as usize).collect();
+        let hc_wide = local.starts_with("hc_") || local.starts_with("output_hc_");
+        let hc_tensor = |part: &str| hc_wide && local.ends_with(part);
+        let (shape, ty, data) = if matches!(
+            local,
+            "ssm_conv1d.weight"
+                | "ssm_dt.bias"
+                | "ssm_a"
+                | "ssm_norm.weight"
+                | "indexer.q_norm.weight"
+                | "indexer.k_norm.weight"
+                | "per_layer_token_embd.weight"
+        ) {
+            let start = (source.data_offset + tensor.offset) as usize;
+            let end = start + tensor.data_size().unwrap() as usize;
+            (tiny, tensor.tensor_type, source_bytes[start..end].to_vec())
+        } else if local == "ffn_gate_exps.weight" || local == "ffn_up_exps.weight" {
+            let mut out = Vec::new();
+            let k_scales = [1u8, 1, 1, 1, 1, 1, 1, 1, 0x11, 0x11, 0x11, 0x11];
+            let bound = 1.0 / (h as f32).sqrt();
+            for _ in 0..(experts * width) {
+                for _ in 0..(h / 256) {
+                    out.extend(
+                        half::f16::from_f32(2.0 * bound / 15.0)
+                            .to_bits()
+                            .to_le_bytes(),
+                    );
+                    out.extend(half::f16::from_f32(bound).to_bits().to_le_bytes());
+                    out.extend(k_scales);
+                    for _ in 0..16 {
+                        out.extend(rng.next().to_le_bytes());
+                    }
+                }
+            }
+            (vec![experts, width, h], GgufTensorType::Q4K, out)
+        } else if local == "ffn_down_exps.weight" {
+            let mut out = Vec::new();
+            let bound = 1.0 / (width as f32).sqrt();
+            for _ in 0..(experts * h) {
+                for _ in 0..(width / 32) {
+                    out.extend(half::f16::from_f32(bound / 127.0).to_bits().to_le_bytes());
+                    for _ in 0..32 {
+                        out.push(((rng.next() % 255) as i32 - 127) as i8 as u8);
+                    }
+                }
+            }
+            (vec![experts, h, width], GgufTensorType::Q8_0, out)
+        } else if local == "ffn_gate_shexp.weight" || local == "ffn_up_shexp.weight" {
+            let mut out = Vec::new();
+            let bound = 1.0 / (h as f32).sqrt();
+            for _ in 0..shared {
+                for _ in 0..(h / 32) {
+                    out.extend(half::f16::from_f32(bound / 127.0).to_bits().to_le_bytes());
+                    for _ in 0..32 {
+                        out.push(((rng.next() % 255) as i32 - 127) as i8 as u8);
+                    }
+                }
+            }
+            (vec![shared, h], GgufTensorType::Q8_0, out)
+        } else if local == "ffn_down_shexp.weight" {
+            let mut out = Vec::new();
+            let bound = 1.0 / (shared as f32).sqrt();
+            for _ in 0..h {
+                for _ in 0..(shared / 32) {
+                    out.extend(half::f16::from_f32(bound / 127.0).to_bits().to_le_bytes());
+                    for _ in 0..32 {
+                        out.push(((rng.next() % 255) as i32 - 127) as i8 as u8);
+                    }
+                }
+            }
+            (vec![h, shared], GgufTensorType::Q8_0, out)
+        } else if local == "token_embd.weight" {
+            // F32 token embedding: produces Float32 activations (`!embedding_is_bf16()`).
+            let shape = vec![tiny[0], h];
+            let data: Vec<u8> = (0..shape.iter().product::<usize>())
+                .flat_map(|_| rng.uniform(0.3).to_le_bytes())
+                .collect();
+            (shape, GgufTensorType::F32, data)
+        } else if tensor.tensor_type == GgufTensorType::F32 && tiny.len() == 1 {
+            let len = if hc_wide || local.starts_with("ple_norm_") {
+                hc
+            } else {
+                head_dim
+            };
+            let data: Vec<u8> = (0..len).flat_map(|_| 1f32.to_le_bytes()).collect();
+            (vec![len], GgufTensorType::F32, data)
+        } else {
+            let shape = match local {
+                "output.weight" => vec![tiny[0], h],
+                "attn_qkv.weight"
+                | "attn_gate.weight"
+                | "ssm_beta.weight"
+                | "ssm_alpha.weight"
+                | "indexer.q_proj.weight"
+                | "indexer.k_proj.weight" => vec![tiny[0], h],
+                "ssm_out.weight" => vec![h, tiny[1]],
+                "ffn_gate_inp.weight" => vec![experts, h],
+                "ffn_gate_inp_shexp.weight" => vec![h],
+                "attn_q.weight" => vec![2 * heads * head_dim, h],
+                "attn_k.weight" | "attn_v.weight" => vec![kv_heads * head_dim, h],
+                "attn_output.weight" => vec![h, heads * head_dim],
+                "ple_key.weight" => vec![hc, tiny[1]],
+                "ple_value.weight" => vec![h, tiny[1]],
+                "ple_conv1d.weight" => vec![hc, tiny[1]],
+                _ if hc_tensor("_down.weight") => vec![lowrank, hc],
+                _ if hc_tensor("_up.weight") => vec![hc, lowrank],
+                _ if hc_tensor("_inject.weight") => vec![tiny[0], hc],
+                _ => panic!("unexpected tensor {local}"),
+            };
+            let bound = if local == "ple_conv1d.weight" {
+                0.0625
+            } else {
+                1.0 / (*shape.last().unwrap() as f32).sqrt()
+            };
+            let data: Vec<u8> = (0..shape.iter().product::<usize>())
+                .flat_map(|_| {
+                    half::bf16::from_f32(rng.uniform(bound))
+                        .to_bits()
+                        .to_le_bytes()
+                })
+                .collect();
+            (shape, GgufTensorType::BF16, data)
+        };
+        let dims = shape.iter().rev().map(|&d| d as u64).collect();
+        tensors.push((tensor.name.clone(), dims, ty, data));
+    }
+    let meta_refs: Vec<_> = metadata
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.clone()))
+        .collect();
+    let desc_refs: Vec<_> = tensors
+        .iter()
+        .map(|(n, dims, ty, data)| (n.as_str(), dims.as_slice(), *ty, data.as_slice()))
+        .collect();
+    std::fs::write(&path, build_minimal_gguf(&meta_refs, &desc_refs)).unwrap();
+
+    let store = weights::Store::open_fixture(&path, None).unwrap();
+    let mut c = gguf::config(&store).unwrap();
+    c.kv_format = load_plan::resolve_kv_format("compact f32 fixture", None, &c).unwrap();
+    let mut decoder = decoder::Decoder::new(c.clone(), store).unwrap();
+    assert!(!decoder.weights.embedding_is_bf16());
+    decoder.paged = Some(paged::create_fixture(&c).unwrap());
+    decoder.weights.plan_fixture_store().unwrap();
+    decoder.weights.select_residency(0).unwrap();
+    decoder.weights.prepare_fixture_hot().unwrap();
+    decoder.weights.finish_fixture_load().unwrap();
+    assert!(
+        decoder.weights.plan.direct,
+        "compact F32 fixture should admit direct expert residency"
+    );
+    let probe = MxArray::from_uint32(&[0], &[1]).unwrap();
+    for layer in 0..c.num_hidden_layers {
+        decoder
+            .weights
+            .device_expert_slots(layer, &probe)
+            .unwrap()
+            .expect("direct layer banks must be filled");
+        assert!(
+            !decoder.weights.direct_layer_may_use_tiled64(layer),
+            "F32-embedding compact GGUF must keep direct banks 2D RowMajor"
+        );
+    }
+    assert!(
+        decoder
+            .weights
+            .prefill_device_slots_ready(c.num_hidden_layers),
+        "compact F32 fixture must have ready fused-mode expert banks"
+    );
+    decoder.paged.as_mut().unwrap().begin_request(1).unwrap();
+    decoder.tentative_commits.clear();
+    let tokens = prompt(256);
+    let logits = decoder
+        .prefill_chunk(&tokens, None, true)
+        .expect("F32-embedding compact GGUF prefill must stay on ordinary path without error");
+    assert!(
+        decoder.tentative_commits.is_empty(),
+        "F32-embedding compact GGUF must not enter device-routed prefill"
+    );
+    assert_eq!(decoder.history, tokens);
+    let vals = logits.to_float32().unwrap();
+    assert!(
+        vals.iter().all(|v| v.is_finite()),
+        "ordinary prefill logits must be finite"
+    );
+}

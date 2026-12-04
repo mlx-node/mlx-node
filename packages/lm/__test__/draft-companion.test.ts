@@ -1203,6 +1203,45 @@ describe('Qwen4-35B-A3B (qwen4_exp) DFlash2 companion discovery', () => {
     expect(findExternalQwen4DFlash2Draft(directGguf, externalStore)).toBe(externalCompanion);
   });
 
+  it('rejects an incompatible Flash-Next 2560-wide embedded draft inside Qwen4-35B-A3B directory and configured repo targets', () => {
+    const repoDraft = join(repoDir, 'draft');
+    writeFlashNextDFlash2(repoDraft);
+
+    // 1. Directory target (as queried by catalogWithState) with absent RadixArk sibling -> undefined.
+    expect(findDFlash2Draft(repoDir, 'qwen4_exp')).toBeUndefined();
+    expect(findDFlash2Draft(repoDir, 'qwen4_exp', modelsStore)).toBeUndefined();
+
+    // 2. Configured repo directory (`config.json` beside `draft/`) -> still rejects 2560-wide draft for both dir and GGUF targets.
+    writeFileSync(join(repoDir, 'config.json'), JSON.stringify({ model_type: 'qwen4_moe' }));
+    expect(findDFlash2Draft(repoDir, 'qwen4_exp')).toBeUndefined();
+    expect(findDFlash2Draft(repoDir, 'qwen4_exp', modelsStore)).toBeUndefined();
+    expect(findDFlash2Draft(shardGguf, 'qwen4_exp')).toBeUndefined();
+    expect(findDFlash2Draft(shardGguf, 'qwen4_exp', modelsStore)).toBeUndefined();
+
+    // 3. HF directory target `qwen4-35b-a3b/` with incompatible 2560-wide `draft/` -> undefined.
+    const hfDir = join(modelsStore, 'qwen4-35b-a3b');
+    mkdirSync(hfDir, { recursive: true });
+    writeFileSync(join(hfDir, 'config.json'), JSON.stringify({ model_type: 'qwen4_moe' }));
+    writeFlashNextDFlash2(join(hfDir, 'draft'));
+    expect(findDFlash2Draft(hfDir, 'qwen4_exp')).toBeUndefined();
+    expect(findDFlash2Draft(hfDir, 'qwen4_exp', modelsStore)).toBeUndefined();
+
+    // 4. Misnamed 2560-wide draft at canonical `qwen4-35b-a3b-dflash2/` is also rejected.
+    writeFlashNextDFlash2(siblingDflash2);
+    expect(isDraftCompanion(siblingDflash2, 'qwen4_exp', QWEN4_35B_DFLASH2.hfRepo)).toBe(false);
+    expect(findDFlash2Draft(repoDir, 'qwen4_exp', modelsStore)).toBeUndefined();
+    expect(findDFlash2Draft(shardGguf, 'qwen4_exp', modelsStore)).toBeUndefined();
+    expect(findExternalQwen4DFlash2Draft(shardGguf, modelsStore)).toBeUndefined();
+
+    // 5. Once the real RadixArk sibling is installed, it is discovered despite the incompatible embedded `draft/`.
+    writeQwen435BDFlash2(siblingDflash2);
+    expect(isDraftCompanion(siblingDflash2, 'qwen4_exp', QWEN4_35B_DFLASH2.hfRepo)).toBe(true);
+    expect(findDFlash2Draft(repoDir, 'qwen4_exp', modelsStore)).toBe(siblingDflash2);
+    expect(findDFlash2Draft(shardGguf, 'qwen4_exp', modelsStore)).toBe(siblingDflash2);
+    expect(findDFlash2Draft(hfDir, 'qwen4_exp', modelsStore)).toBe(siblingDflash2);
+    expect(findExternalQwen4DFlash2Draft(shardGguf, modelsStore)).toBe(siblingDflash2);
+  });
+
   it('discovers the real on-disk qwen4-35b-a3b-dflash2 companion when present', () => {
     const modelsRoot = join(homedir(), '.mlx-node', 'models');
     const realShard = join(

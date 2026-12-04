@@ -944,6 +944,7 @@ describe('MODEL_CATALOG', () => {
       hfRepo: 'RadixArk/Qwen4-35B-A3B-Dflash2',
       sizeGb: 0.79,
       autoInstall: true,
+      platforms: ['darwin'],
     });
     const hy4 = MODEL_CATALOG.find((entry) => entry.label === 'Hy4-flash');
     expect(hy4?.draft).toEqual({
@@ -1008,6 +1009,8 @@ describe('visibleCatalog', () => {
   it('offers Qwen4-35B-A3B only on darwin (>=32 GiB), and Qwen3.8-Flash-Next / Hy4-flash from 96 GiB on darwin', () => {
     const qwen4 = MODEL_CATALOG.find((entry) => entry.label === 'Qwen4-35B-A3B')!;
     expect(qwen4.platforms).toEqual(['darwin']);
+    expect(qwen4.builds.every((build) => build.platforms?.length === 1 && build.platforms[0] === 'darwin')).toBe(true);
+    expect(qwen4.draft?.platforms).toEqual(['darwin']);
     expect(catalogSupportedOnPlatform(qwen4, 'darwin')).toBe(true);
     expect(catalogSupportedOnPlatform(qwen4, 'linux')).toBe(false);
     expect(catalogSupportedOnPlatform(qwen4, 'win32')).toBe(false);

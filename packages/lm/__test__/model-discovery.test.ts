@@ -7,6 +7,7 @@ import { dirname, join, relative } from 'node:path';
 import { afterAll, describe, expect, it } from 'vite-plus/test';
 
 import { MODEL_FAMILY_DATA } from '../src/family-data.js';
+import { readModelChatTemplateSync } from '../src/model-detection.js';
 import { bareGgufFamily, discoverLocalChatModels, ggufSplitPart } from '../src/model-discovery.js';
 
 const tmp = mkdtempSync(join(tmpdir(), 'mlx-discovery-'));
@@ -281,7 +282,11 @@ describe('discoverLocalChatModels — GGUF variant folders', () => {
       ],
       [
         'v2 repo beside a v1 MLX folder',
-        { 'Qwen4-8B-v2-GGUF/Qwen4-8B-Q4_K_M.gguf': G, 'Qwen4-8B-4bit/config.json': MLX },
+        {
+          'Qwen4-8B-v2-GGUF/Qwen4-8B-Q4_K_M.gguf': G,
+          'Qwen4-8B-4bit/config.json': MLX,
+          'Qwen4-8B-4bit/model.safetensors': 'x',
+        },
         [
           { name: 'Qwen4-8B-4bit', base: 'Qwen4-8B', variant: '4-bit' },
           { name: 'Qwen4-8B-Q4_K_M', base: 'Qwen4-8B-Q4_K_M', variant: 'Q4_K_M' },
@@ -313,7 +318,11 @@ describe('discoverLocalChatModels — GGUF variant folders', () => {
       ],
       [
         'active-parameter word: joins the MLX folder',
-        { 'Foo-35B-A3B-GGUF/Foo-35B-Q4_K_M.gguf': G, 'foo-35b-a3b/config.json': MLX },
+        {
+          'Foo-35B-A3B-GGUF/Foo-35B-Q4_K_M.gguf': G,
+          'foo-35b-a3b/config.json': MLX,
+          'foo-35b-a3b/model.safetensors': 'x',
+        },
         [
           { name: 'Foo-35B-Q4_K_M', base: 'Foo-35B-A3B', variant: 'Q4_K_M' },
           { name: 'foo-35b-a3b', base: 'Foo-35B-A3B', variant: 'MLX' },
@@ -469,7 +478,9 @@ describe('discoverLocalChatModels — GGUF variant folders', () => {
         model_type: 'qwen4_exp',
         quantization: { group_size: 16, bits: 4, mode: 'nvfp4', 'model.embed_tokens': { bits: 8, group_size: 64 } },
       }),
+      'qwen3.8-27b-nvfp4/model.safetensors': 'x',
       'qwen3.8-27b-mlx/config.json': JSON.stringify({ model_type: 'qwen4_exp', torch_dtype: 'bfloat16' }),
+      'qwen3.8-27b-mlx/model.safetensors': 'x',
     });
     expect(
       (await discoverLocalChatModels(dir)).map(({ name, base, variant, format }) => ({ name, base, variant, format })),
@@ -1859,6 +1870,7 @@ describe('discoverLocalChatModels — per-checkpoint Qwen3.5/3.6 vs Qwen3.8 reas
         text_config: { model_type: 'qwen4_moe_text', max_position_embeddings: 1_048_576 },
         vision_config: { depth: 27 },
       }),
+      'qwen4-35b-a3b-hf/model.safetensors': 'bf16-stub',
       'qwen4-35b-a3b-hf/chat_template.jinja': QWEN4_TEMPLATE,
     });
 
@@ -1881,5 +1893,141 @@ describe('discoverLocalChatModels — per-checkpoint Qwen3.5/3.6 vs Qwen3.8 reas
       supportsImages: true,
       traits: expect.objectContaining({ reasoningEfforts: QWEN4_FOUR_LEVEL }),
     });
+  });
+
+  it('ignores adjacent tokenizer.json / tokenizer_config.json / config.json overrides for qwen4_exp GGUFs', async () => {
+    const QWEN4_TEMPLATE = "{%- if reasoning_effort not in ('xhigh', 'high', 'low', 'off') -%}{%- endif -%}";
+    const FLASH_NEXT_TEMPLATE = "{%- set resolved_reasoning_effort = reasoning_effort|default('xhigh') -%}";
+    const QWEN4_FOUR_LEVEL = [
+      { value: 'none', label: 'Off' },
+      { value: 'low', label: 'Low' },
+      { value: 'high', label: 'High', default: true },
+      { value: 'xhigh', label: 'X-High' },
+    ];
+    const FLASH_FIVE_LEVEL = [
+      { value: 'none', label: 'Off' },
+      { value: 'low', label: 'Low' },
+      { value: 'medium', label: 'Medium' },
+      { value: 'high', label: 'High' },
+      { value: 'xhigh', label: 'X-High', default: true },
+    ];
+
+    const gpt2GgufWithContext = (architecture: string, chatTemplate: string, contextLength: number): Buffer => {
+      const base = gpt2Gguf(architecture, { chatTemplate });
+      const key = Buffer.from(`${architecture}.context_length`, 'utf8');
+      const keyLen = Buffer.alloc(8);
+      keyLen.writeBigUInt64LE(BigInt(key.length));
+      const kvType = Buffer.alloc(4);
+      kvType.writeUInt32LE(4);
+      const kvVal = Buffer.alloc(4);
+      kvVal.writeUInt32LE(contextLength);
+      const patched = Buffer.from(base);
+      patched.writeBigUInt64LE(patched.readBigUInt64LE(16) + 1n, 16);
+      return Buffer.concat([patched, keyLen, key, kvType, kvVal]);
+    };
+
+    const dir = modelsDir('qwen4-gguf-ignores-adjacent-tokenizer', {
+      'qwen4-with-conflicting-sidecars/Qwen4-35B-A3B-UD-Q4_K_XL.gguf': gpt2GgufWithContext(
+        'qwen4exp',
+        QWEN4_TEMPLATE,
+        1_048_576,
+      ),
+      'qwen4-with-conflicting-sidecars/config.json': JSON.stringify({
+        model_type: 'qwen4_moe',
+        text_config: { model_type: 'qwen4_moe_text', max_position_embeddings: 262_144 },
+      }),
+      'qwen4-with-conflicting-sidecars/tokenizer.json': '{}',
+      'qwen4-with-conflicting-sidecars/tokenizer_config.json': JSON.stringify({ chat_template: FLASH_NEXT_TEMPLATE }),
+      'qwen4-with-conflicting-sidecars/chat_template.jinja': FLASH_NEXT_TEMPLATE,
+      'flash-with-conflicting-sidecars/Qwen3.8-Flash-Next-UD-Q4_K_XL.gguf': gpt2GgufWithContext(
+        'qwen4exp',
+        FLASH_NEXT_TEMPLATE,
+        262_144,
+      ),
+      'flash-with-conflicting-sidecars/tokenizer.json': '{}',
+      'flash-with-conflicting-sidecars/tokenizer_config.json': JSON.stringify({ chat_template: QWEN4_TEMPLATE }),
+    });
+
+    const found = await discoverLocalChatModels(dir);
+    const byName = new Map(found.map((model) => [model.name, model]));
+
+    expect(byName.get('Qwen4-35B-A3B-UD-Q4_K_XL')).toMatchObject({
+      modelType: 'qwen4_exp',
+      contextWindow: 1_048_576,
+      traits: expect.objectContaining({ reasoningEfforts: QWEN4_FOUR_LEVEL }),
+    });
+    expect(byName.get('Qwen3.8-Flash-Next-UD-Q4_K_XL')).toMatchObject({
+      modelType: 'qwen4_exp',
+      contextWindow: 262_144,
+      traits: expect.objectContaining({ reasoningEfforts: FLASH_FIVE_LEVEL }),
+    });
+    expect(readModelChatTemplateSync(join(dir, 'qwen4-with-conflicting-sidecars', 'Qwen4-35B-A3B-UD-Q4_K_XL.gguf'))).toBe(
+      QWEN4_TEMPLATE,
+    );
+    expect(
+      readModelChatTemplateSync(join(dir, 'flash-with-conflicting-sidecars', 'Qwen3.8-Flash-Next-UD-Q4_K_XL.gguf')),
+    ).toBe(FLASH_NEXT_TEMPLATE);
+  });
+
+  it('excludes qwen4_moe FP8 safetensors and config-only directories while keeping BF16, MLX-quantized, and GGUF sidecars', async () => {
+    const safetensorsWithDtype = (dtype: string, byteLen: number): Buffer => {
+      const header = Buffer.from(
+        JSON.stringify({
+          'model.language_model.layers.0.self_attn.q_proj.weight': {
+            dtype,
+            shape: [1, byteLen],
+            data_offsets: [0, byteLen],
+          },
+        }),
+        'utf8',
+      );
+      const len = Buffer.alloc(8);
+      len.writeBigUInt64LE(BigInt(header.length));
+      return Buffer.concat([len, header, Buffer.alloc(byteLen)]);
+    };
+
+    const qwen4MoeBase = {
+      architectures: ['Qwen4MoeForConditionalGeneration'],
+      model_type: 'qwen4_moe',
+      text_config: { model_type: 'qwen4_moe_text', max_position_embeddings: 1_048_576 },
+    };
+
+    const dir = modelsDir('qwen4-moe-safetensors-filter', {
+      // 1. Official FP8 checkpoint (quant_method: "fp8" + F8_E4M3 shards) -> excluded.
+      'qwen4-35b-a3b-fp8/config.json': JSON.stringify({
+        ...qwen4MoeBase,
+        quantization_config: { quant_method: 'fp8', activation_scheme: 'dynamic' },
+      }),
+      'qwen4-35b-a3b-fp8/model-00001-of-00002.safetensors': safetensorsWithDtype('F8_E4M3', 4),
+      'qwen4-35b-a3b-fp8/model-00002-of-00002.safetensors': safetensorsWithDtype('BF16', 8),
+      // 2. FP8 safetensors WITHOUT quantization_config -> still excluded by safetensors header dtype check.
+      'qwen4-35b-a3b-fp8-raw/config.json': JSON.stringify(qwen4MoeBase),
+      'qwen4-35b-a3b-fp8-raw/model.safetensors': safetensorsWithDtype('F8_E4M3', 4),
+      // 3. Config-only qwen4_moe directory (no primary safetensors, no GGUF) -> excluded.
+      'qwen4-35b-a3b-config-only/config.json': JSON.stringify(qwen4MoeBase),
+      'qwen4-35b-a3b-config-only/tokenizer_config.json': JSON.stringify({ chat_template: 'x' }),
+      // 4. Supported BF16 safetensors directory -> discovered.
+      'qwen4-35b-a3b-bf16/config.json': JSON.stringify(qwen4MoeBase),
+      'qwen4-35b-a3b-bf16/model.safetensors': safetensorsWithDtype('BF16', 8),
+      // 5. Supported MLX-quantized safetensors directory -> discovered.
+      'qwen4-35b-a3b-mlx-4bit/config.json': JSON.stringify({
+        ...qwen4MoeBase,
+        quantization: { bits: 4, group_size: 64, mode: 'affine' },
+      }),
+      'qwen4-35b-a3b-mlx-4bit/model.safetensors': safetensorsWithDtype('U32', 8),
+      // 6. GGUF repo with qwen4_moe sidecar config.json -> discovered as GGUF.
+      'qwen4-35b-a3b-gguf/config.json': JSON.stringify(qwen4MoeBase),
+      'qwen4-35b-a3b-gguf/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf': minimalGguf('qwen4exp'),
+      'qwen4-35b-a3b-gguf/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf': 'engram',
+    });
+
+    const failures: string[] = [];
+    const found = await discoverLocalChatModels(dir, { onEntryFailure: (_e, path) => failures.push(path) });
+    expect(failures).toEqual([]);
+    expect(found.map((m) => [m.name, m.modelType, m.format])).toEqual([
+      ['Qwen4-35B-A3B-UD-Q4_K_XL', 'qwen4_exp', 'gguf'],
+      ['qwen4-35b-a3b-bf16', 'qwen4_exp', 'mlx'],
+      ['qwen4-35b-a3b-mlx-4bit', 'qwen4_exp', 'mlx'],
+    ]);
   });
 });

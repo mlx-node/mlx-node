@@ -247,16 +247,17 @@ fn every_inkling2_kernel_builds_a_pipeline() {
 /// + 26 Qwen4 unified MoE prefill kernels (6 universal + 20 NAX, incl. 10 bm64)
 /// + 98 Qwen4 decode/verify/indexer/QSA(ungated+gated)/LM-head/MoE/HC-prologue kernels (`qwen4_*` prefix).
 const QWEN4_PREFIX_NAMES: i64 = 26 + 43 + 26 + 98;
-/// 4 Apple7+ MPP sparse QSA split kernels (`qwen4_sparse_attn_{q8,bf16}_split_kv2_{g12,g8}_d256`).
-const QWEN4_MPP_SPARSE_QSA_PIPELINES: i64 = 4;
-/// 77 Apple10+ NAX-only kernels: 1 GDN prefill WY NAX (`qwen4_gdn_prefill_wy_scan_nax`), 4 dense
-/// INT8 NAX (`qwen4_prefill_int8_quantize` + 3 `qwen4_q8_prefill_int8_nax_*`), 24 Tiled64 Q8_0 NAX
+/// 2 Apple7+ MPP sparse QSA split kernels (`qwen4_sparse_attn_{q8,bf16}_split_kv2_g12_d256`).
+const QWEN4_MPP_SPARSE_QSA_PIPELINES: i64 = 2;
+/// 79 Apple10+ NAX-only kernels: 1 GDN prefill WY NAX (`qwen4_gdn_prefill_wy_scan_nax`), 2 G8 MPP
+/// sparse QSA split kernels (`qwen4_sparse_attn_{q8,bf16}_split_kv2_g8_d256`), 4 dense INT8 NAX
+/// (`qwen4_prefill_int8_quantize` + 3 `qwen4_q8_prefill_int8_nax_*`), 24 Tiled64 Q8_0 NAX
 /// (`qwen4_tiled64_q8_mat_nax_*` + `qwen4_tiled64_q8_prefill_int8_nax_*`), 20 MoE prefill NAX
 /// (`qwen4_prefill_moe_{gu,dn}_nax_*` incl. `bm64`), 1 HC down-act NAX (`qwen4_hc_down_act_q8_splitk_nax`),
 /// 1 paged indexer score NAX (`qwen4_paged_indexer_score_nax`), 2 LM head argmax stage1 NAX
 /// (`qwen4_lm_head_{q6k_t64,q8}_argmax_stage1_nax`), 3 dense Q8 NAX (`qwen4_q8_nax_*`), 20 MoE NAX
 /// (`qwen4_moe_nax_*`), and `qwen4_moe_plan_m16`.
-const QWEN4_NAX_ONLY_PIPELINES: i64 = 1 + 4 + 24 + 20 + 1 + 1 + 2 + 3 + 20 + 1;
+const QWEN4_NAX_ONLY_PIPELINES: i64 = 1 + 2 + 4 + 24 + 20 + 1 + 1 + 2 + 3 + 20 + 1;
 
 #[test]
 fn every_qwen4_kernel_is_in_the_metallib() {

@@ -1428,6 +1428,22 @@ impl DraftSlot {
         self.cost_model.complete_verify_wave(Instant::now());
     }
 
+    /// Record completion of an in-flight lazy batched proposal wave once the
+    /// scheduler's `eval_scheduled_draft_arrays` succeeds.
+    pub(in super::super) fn note_propose_wave_complete(&mut self) {
+        self.cost_model.complete_propose_wave(Instant::now());
+    }
+
+    /// Clear any pending lazy proposal timer on eval failure, retry, or release.
+    pub(in super::super) fn clear_pending_propose(&mut self) {
+        self.cost_model.clear_pending_propose();
+    }
+
+    #[cfg(test)]
+    pub(in super::super) fn propose_cost_for_test(&self, lanes: usize) -> f64 {
+        self.cost_model.propose_cost(lanes)
+    }
+
     /// Bound `self.lanes` to `LANES` by evicting an inactive lane before
     /// inserting `seq`.
     fn evict_inactive_lane_if_full(&mut self, seq: SeqId) {
@@ -1763,10 +1779,13 @@ impl super::super::Inner {
     /// pending taps from an async `follow_batch`) for `seq` after a failed
     /// batched proposal before retrying solo.
     pub(in super::super) fn restore_draft_handles(&mut self, seq: SeqId) {
-        let failed = if let Some(slot) = self.draft.as_mut()
-            && let Some(lane) = slot.lanes.get_mut(&seq)
-        {
-            lane.restore_rollback().err()
+        let failed = if let Some(slot) = self.draft.as_mut() {
+            slot.clear_pending_propose();
+            if let Some(lane) = slot.lanes.get_mut(&seq) {
+                lane.restore_rollback().err()
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -2038,6 +2057,21 @@ impl super::super::Inner {
     pub(in super::super) fn note_verify_wave_complete(&mut self) {
         if let Some(slot) = self.draft.as_mut() {
             slot.note_verify_wave_complete();
+        }
+    }
+
+    /// Record completion of an in-flight lazy batched proposal wave at the
+    /// scheduler's `eval_scheduled_draft_arrays` boundary.
+    pub(in super::super) fn note_propose_wave_complete(&mut self) {
+        if let Some(slot) = self.draft.as_mut() {
+            slot.note_propose_wave_complete();
+        }
+    }
+
+    /// Clear any pending lazy proposal timer on eval failure, retry, or release.
+    pub(in super::super) fn clear_pending_propose(&mut self) {
+        if let Some(slot) = self.draft.as_mut() {
+            slot.clear_pending_propose();
         }
     }
 
@@ -2720,6 +2754,9 @@ impl super::super::Inner {
                 .collect();
 
             if !any_adaptive_device {
+                let wave_lanes = extracted.len();
+                let mut any_device_output = false;
+                let mut any_ok_host = false;
                 let any_adaptive = extracted
                     .iter()
                     .zip(&raw_results)
@@ -2801,6 +2838,7 @@ impl super::super::Inner {
                                         lane.record.offer_count(pos, anchor, 0);
                                         (empty_proposal(), 0)
                                     } else {
+                                        any_device_output = true;
                                         let mut prop = DsparkProposal {
                                             draft_ids: Vec::new(),
                                             device_draft_ids: Some(ids),
@@ -2831,6 +2869,7 @@ impl super::super::Inner {
                                         lane.record.offer_count(pos, anchor, 0);
                                         (empty_proposal(), 0)
                                     } else {
+                                        any_device_output = true;
                                         let mut prop = DsparkProposal {
                                             draft_ids: Vec::new(),
                                             device_draft_ids: Some(ids),
@@ -2850,6 +2889,7 @@ impl super::super::Inner {
                                     }
                                 }
                                 SelectorPath::Host(ids) => {
+                                    any_ok_host = true;
                                     let ids_u32: Vec<u32> =
                                         ids.iter().map(|&id| id as u32).collect();
                                     let rows = if rule {
@@ -2922,6 +2962,19 @@ impl super::super::Inner {
                         slot.lanes.insert(seq, lane);
                     }
                     results[idx] = Some(res);
+                }
+                if let Some(slot) = self.draft.as_mut() {
+                    if any_device_output {
+                        // Lazy device proposals evaluate in `speculative.rs`;
+                        // complete the timer right after `eval_scheduled_draft_arrays`.
+                        slot.cost_model
+                            .start_propose_wave(wave_lanes, propose_started);
+                    } else if any_ok_host {
+                        // Host-path proposals already synced inside `propose_with_batched`.
+                        let propose_elapsed_ms = propose_started.elapsed().as_secs_f64() * 1e3;
+                        slot.cost_model
+                            .observe_propose(wave_lanes, propose_elapsed_ms);
+                    }
                 }
             } else {
                 // At least one lane requires adaptive-depth confidence readback

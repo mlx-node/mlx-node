@@ -2413,10 +2413,13 @@ impl Store {
     /// direct layer's `DirectFill`.
     ///
     /// Activates `OutLayout::Tiled64` on macOS Metal ONLY when:
-    /// - `self.plan.direct` and `moe_tiled64_enabled()` are true
-    /// - the layer's geometry and Affine Q8_0 shared experts are unconditionally
-    ///   admitted by both `Qwen4GroupedMoe` (`M = 1..=32`) and `Qwen4PrefillMoe`
-    ///   (`M = 33..=4096`), so no 2D-only fallback path can touch a 3D Tiled64 bank
+    /// - `self.plan.direct`, `moe_tiled64_enabled()`, and `self.embedding_is_bf16()`
+    ///   are true (both `Qwen4GroupedMoe` and `Qwen4PrefillMoe` require BF16
+    ///   activations, and fallback 2D kernels reject rank-3 Tiled64 banks)
+    /// - the layer's geometry and resident 2D Affine Q8_0 shared experts are
+    ///   unconditionally admitted by both `Qwen4GroupedMoe` (`M = 1..=32`) and
+    ///   `Qwen4PrefillMoe` (`M = 33..=4096`), so no 2D-only fallback path can
+    ///   touch a 3D Tiled64 bank
     /// - the legacy Flash-Next affine-down parity shape (`H=2560, I=640, top_k=10,
     ///   affine down`) is excluded (`host_grouped_moe_fused` skips it to preserve
     ///   0-ULP `HostGate <-> Direct` parity)
@@ -2424,7 +2427,7 @@ impl Store {
     ///   `n_per_expert % 64 == 0`, `k % 256 == 0`, and `64 * row_bytes <= DIRECT_READ_BYTES`.
     fn direct_part_layouts(&self, layer: usize, descriptors: &[Tensor; 3]) -> [OutLayout; 3] {
         let row_major = [OutLayout::RowMajor; 3];
-        if !self.plan.direct || !moe_tiled64_enabled() {
+        if !self.plan.direct || !moe_tiled64_enabled() || !self.embedding_is_bf16() {
             return row_major;
         }
         let top_k = self
@@ -2476,9 +2479,10 @@ impl Store {
         if hidden == 2560 && intermediate == 640 && top_k == 10 && !is_kquant_tiled64_kind(k_down) {
             return row_major;
         }
-        // `Qwen4GroupedMoe` requires resident Affine Q8_0 shared experts matching
-        // `(I, H)` / `(H, I)`. Layers without Q8_0 shared experts fall back to
-        // 2D row-major kernels (`resident_experts` / `selected_experts`).
+        // `Qwen4GroupedMoe` and `Qwen4PrefillMoe` require resident 2D Affine Q8_0
+        // shared experts matching `(I, H)` / `(H, I)`. Layers without resident
+        // Q8_0 shared experts fall back to 2D row-major kernels
+        // (`resident_experts` / `selected_experts`).
         let shexp_ok = [
             (
                 format!("blk.{layer}.ffn_gate_shexp.weight"),
@@ -2498,6 +2502,13 @@ impl Store {
             self.tensors.get(name.as_str()).is_some_and(|t| {
                 matches!(t.encoding, Encoding::Gguf(GgufTensorType::Q8_0))
                     && t.shape.as_slice() == expected_shape.as_slice()
+            }) && self.banks.get(name.as_str()).is_some_and(|w| {
+                !w.is_tiled64_q8()
+                    && w.mode == "affine"
+                    && w.bits == 8
+                    && w.group == 32
+                    && w.scales.is_some()
+                    && w.biases.is_some()
             })
         });
         if !shexp_ok {
@@ -4031,7 +4042,7 @@ mod step5c_direct_fill_tests {
             buf.extend((s.len() as u64).to_le_bytes());
             buf.extend(s.bytes());
         };
-        let tensor_count = (LAYERS * (3 + SHEXP_PARTS.len())) as u64;
+        let tensor_count = (1 + LAYERS * (3 + SHEXP_PARTS.len())) as u64;
         let mut b = b"GGUF".to_vec();
         b.extend(3u32.to_le_bytes());
         b.extend(tensor_count.to_le_bytes());
@@ -4047,6 +4058,15 @@ mod step5c_direct_fill_tests {
         b.extend(2u32.to_le_bytes());
 
         let mut offset = 0u64;
+        // Quantized `token_embd.weight` (`[4, H]`, Q8_0) so `embedding_is_bf16()` is true.
+        string(&mut b, "token_embd.weight");
+        b.extend(2u32.to_le_bytes());
+        for d in [H as u64, 4u64] {
+            b.extend(d.to_le_bytes());
+        }
+        b.extend(8u32.to_le_bytes()); // Q8_0
+        b.extend(offset.to_le_bytes());
+        offset += (4 * SHEXP_ROW_BYTES) as u64;
         for (layer, parts) in LAYER_PARTS.iter().enumerate() {
             for &(part, rows, k, ty, row_bytes, ..) in parts {
                 string(&mut b, &format!("blk.{layer}.ffn_{part}_exps.weight"));
@@ -4111,6 +4131,14 @@ mod step5c_direct_fill_tests {
                 .clone(),
         ];
 
+        // Verify non-resident shared experts stay RowMajor before `prepare_fixture_hot`.
+        assert_eq!(
+            store.direct_part_layouts(0, &descs0),
+            [OutLayout::RowMajor; 3],
+            "layer with non-resident shared experts must stay RowMajor"
+        );
+        store.prepare_fixture_hot().unwrap();
+
         // Verify fallback exclusions stay RowMajor even when Tiled64 is enabled.
         store.plan.direct = false;
         assert_eq!(
@@ -4118,6 +4146,43 @@ mod step5c_direct_fill_tests {
             [OutLayout::RowMajor; 3]
         );
         store.plan.direct = true;
+
+        // F32 / F16 `token_embd.weight` produces non-BF16 activations, so Tiled64 must stay off.
+        {
+            let saved_embd = store
+                .tensors
+                .get("token_embd.weight")
+                .unwrap()
+                .encoding
+                .clone();
+            store.tensors.get_mut("token_embd.weight").unwrap().encoding =
+                Encoding::Gguf(GgufTensorType::F32);
+            assert_eq!(
+                store.direct_part_layouts(0, &descs0),
+                [OutLayout::RowMajor; 3],
+                "F32 token_embd must keep direct expert banks RowMajor"
+            );
+            store.tensors.get_mut("token_embd.weight").unwrap().encoding =
+                Encoding::Gguf(GgufTensorType::F16);
+            assert_eq!(
+                store.direct_part_layouts(0, &descs0),
+                [OutLayout::RowMajor; 3],
+                "F16 token_embd must keep direct expert banks RowMajor"
+            );
+            store.tensors.get_mut("token_embd.weight").unwrap().encoding = saved_embd;
+        }
+
+        // Removing a resident shared-expert bank must keep the layer RowMajor even when
+        // its descriptor is valid Q8_0.
+        let saved_bank = store.banks.remove("blk.0.ffn_down_shexp.weight").unwrap();
+        assert_eq!(
+            store.direct_part_layouts(0, &descs0),
+            [OutLayout::RowMajor; 3],
+            "layer with non-resident shared expert bank must stay RowMajor"
+        );
+        store
+            .banks
+            .insert("blk.0.ffn_down_shexp.weight".into(), saved_bank);
 
         let saved_shexp = store.tensors.remove("blk.0.ffn_down_shexp.weight").unwrap();
         assert_eq!(

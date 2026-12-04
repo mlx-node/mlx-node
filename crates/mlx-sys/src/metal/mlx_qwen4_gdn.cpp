@@ -397,7 +397,6 @@ inline array ensure_gdn_contiguous(const array &input,
     return input;
   }
   array copy(input.shape(), input.dtype(), nullptr, {});
-  copy.set_data(mlx::core::allocator::malloc(copy.nbytes()));
   mlx::core::copy_gpu(
       input, copy,
       input.ndim() == 0 ? mlx::core::CopyType::Scalar
@@ -407,14 +406,14 @@ inline array ensure_gdn_contiguous(const array &input,
   return copy;
 }
 
-inline array ensure_gdn_aligned16(const array &input,
-                                  mlx::core::Stream s,
-                                  mlx::core::metal::CommandEncoder &enc) {
-  if (input.flags().row_contiguous && (input.offset() % 16u) == 0u) {
+inline array ensure_gdn_aligned(const array &input,
+                                size_t align,
+                                mlx::core::Stream s,
+                                mlx::core::metal::CommandEncoder &enc) {
+  if (input.flags().row_contiguous && (input.offset() % align) == 0u) {
     return input;
   }
   array copy(input.shape(), input.dtype(), nullptr, {});
-  copy.set_data(mlx::core::allocator::malloc(copy.nbytes()));
   mlx::core::copy_gpu(
       input, copy,
       input.ndim() == 0 ? mlx::core::CopyType::Scalar
@@ -422,6 +421,18 @@ inline array ensure_gdn_aligned16(const array &input,
       s);
   enc.add_temporary(copy);
   return copy;
+}
+
+inline array ensure_gdn_aligned8(const array &input,
+                                 mlx::core::Stream s,
+                                 mlx::core::metal::CommandEncoder &enc) {
+  return ensure_gdn_aligned(input, 8u, s, enc);
+}
+
+inline array ensure_gdn_aligned16(const array &input,
+                                  mlx::core::Stream s,
+                                  mlx::core::metal::CommandEncoder &enc) {
+  return ensure_gdn_aligned(input, 16u, s, enc);
 }
 
 inline array ensure_gdn_strided_2d(const array &input,
@@ -429,12 +440,13 @@ inline array ensure_gdn_strided_2d(const array &input,
                                    mlx::core::metal::CommandEncoder &enc,
                                    uint32_t &out_stride_t) {
   if (input.ndim() == 2 && input.strides(1) == 1 &&
-      (input.shape(0) <= 1 || input.strides(0) >= input.shape(1))) {
+      (input.shape(0) <= 1 || input.strides(0) >= input.shape(1)) &&
+      (input.offset() & 7u) == 0u) {
     out_stride_t = static_cast<uint32_t>(
         input.shape(0) <= 1 ? input.shape(1) : input.strides(0));
     return input;
   }
-  array copy = ensure_gdn_contiguous(input, s, enc);
+  array copy = ensure_gdn_aligned8(input, s, enc);
   out_stride_t = static_cast<uint32_t>(copy.shape(1));
   return copy;
 }
@@ -517,8 +529,10 @@ public:
         bound.push_back(ensure_gdn_strided_2d(inputs[i], s, enc, qkv_stride_t));
       } else if (i == 1) {
         bound.push_back(ensure_gdn_strided_2d(inputs[i], s, enc, z_stride_t));
-      } else if (i == 8) {
+      } else if (i == 4 || i == 8) {
         bound.push_back(ensure_gdn_aligned16(inputs[i], s, enc));
+      } else if (i == 9) {
+        bound.push_back(ensure_gdn_aligned8(inputs[i], s, enc));
       } else {
         bound.push_back(ensure_gdn_contiguous(inputs[i], s, enc));
       }
@@ -805,8 +819,10 @@ public:
         bound.push_back(ensure_gdn_strided_2d(inputs[i], s, enc, qkv_stride_t));
       } else if (i == 1) {
         bound.push_back(ensure_gdn_strided_2d(inputs[i], s, enc, z_stride_t));
-      } else if (i == 8) {
+      } else if (i == 4 || i == 8) {
         bound.push_back(ensure_gdn_aligned16(inputs[i], s, enc));
+      } else if (i == 9 || i == 11 || i == 12) {
+        bound.push_back(ensure_gdn_aligned8(inputs[i], s, enc));
       } else if (i == 10) {
         bound.push_back(
             ensure_gdn_strided_2d(inputs[i], s, enc, prev_qkv_stride_t));

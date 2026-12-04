@@ -913,24 +913,45 @@ pub(super) fn state_cell_bytes(c: &super::config::Config) -> u64 {
 /// An encoded state's header (shapes, dtypes, index blocks) at most.
 const STATE_HEADER_BYTES: u64 = 1 << 16;
 
-/// One state as the disk tier encodes it: the cell, the draft's waiting rows
-/// and seed with the MTP head (its segments are objects of their own).
-pub(super) fn encoded_state_bytes(c: &super::config::Config, has_mtp: bool) -> u64 {
+/// One state as the disk tier encodes it for a given prefill `window`: the
+/// cell, the draft's waiting rows and seed with the MTP head (its segments are
+/// objects of their own).
+pub(super) fn encoded_state_bytes_for(
+    c: &super::config::Config,
+    window: usize,
+    has_mtp: bool,
+) -> u64 {
     let waiting = if has_mtp {
-        (planned_prefill_chunk(c) as u64 + 1) * draft_hidden_row_bytes(c)
+        (window.max(1) as u64 + 1) * draft_hidden_row_bytes(c)
     } else {
         0
     };
     state_cell_bytes(c) + waiting + STATE_HEADER_BYTES
 }
 
-/// Host bytes the disk tier holds on a load with it on: the one staging
-/// buffer every state record is written and read through; one array's host
-/// copy while the model thread encodes a state; the parker's queue of block
-/// and segment copies (one copy past its bound), the writer's queue behind
-/// it and the copy the writer encodes.
-pub(super) fn disk_staging_bytes(c: &super::config::Config, has_mtp: bool) -> u64 {
-    let window = planned_prefill_chunk(c) as u64;
+/// One state as the disk tier encodes it: the cell, the draft's waiting rows
+/// and seed with the MTP head (its segments are objects of their own).
+#[cfg(test)]
+pub(super) fn encoded_state_bytes(c: &super::config::Config, has_mtp: bool) -> u64 {
+    encoded_state_bytes_for(
+        c,
+        planned_prefill_chunk(c).max(super::prefill_chunk_for(c)),
+        has_mtp,
+    )
+}
+
+/// Host bytes the disk tier holds on a load with it on for a given prefill
+/// `window`: the one staging buffer every state record is written and read
+/// through; one array's host copy while the model thread encodes a state; the
+/// parker's queue of block and segment copies (one copy past its bound), the
+/// writer's queue behind it and the copy the writer encodes.
+pub(super) fn disk_staging_bytes_for(
+    c: &super::config::Config,
+    window: usize,
+    has_mtp: bool,
+) -> u64 {
+    let window = window.max(1);
+    let window_u64 = window as u64;
     let linear = (0..c.num_hidden_layers).filter(|&i| c.linear(i)).count() as u64;
     let [conv, recurrent, ple, _] = row_state_parts(c);
     let mut largest = (conv / linear.max(1))
@@ -938,13 +959,23 @@ pub(super) fn disk_staging_bytes(c: &super::config::Config, has_mtp: bool) -> u6
         .max(ple);
     let mut item = super::load_plan::flash_next_layout(c).page_bytes();
     if has_mtp {
-        largest = largest.max(window * draft_hidden_row_bytes(c));
-        item = item.max(window * (draft_kv_bytes_per_token(c) + draft_index_bytes_per_token(c)));
+        largest = largest.max(window_u64 * draft_hidden_row_bytes(c));
+        item =
+            item.max(window_u64 * (draft_kv_bytes_per_token(c) + draft_index_bytes_per_token(c)));
     }
-    encoded_state_bytes(c, has_mtp)
+    encoded_state_bytes_for(c, window, has_mtp)
         + largest
         + super::prefix_disk::QUEUE_BYTES
         + (mlx_paged_attn::DEFAULT_QUEUE_DEPTH as u64 + 3) * item
+}
+
+/// Host bytes the disk tier holds on a load with it on.
+pub(super) fn disk_staging_bytes(c: &super::config::Config, has_mtp: bool) -> u64 {
+    disk_staging_bytes_for(
+        c,
+        planned_prefill_chunk(c).max(super::prefill_chunk_for(c)),
+        has_mtp,
+    )
 }
 
 /// What stored states may hold: the dynamic budget less one pass's transient

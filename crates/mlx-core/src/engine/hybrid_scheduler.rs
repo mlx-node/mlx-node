@@ -716,6 +716,12 @@ pub(crate) trait HybridSchedulerBackend: PagedBackend + Sized {
     /// Restore any pre-proposal draft ring handles mutated by a failed batched
     /// proposal before retrying `seq_id` solo via [`Self::propose_scheduled`].
     fn restore_scheduled_draft_handles(&mut self, _seq_id: SeqId) {}
+    /// Notify the backend that batched GPU evaluation of device-resident
+    /// scheduled draft proposals succeeded cleanly.
+    fn finish_scheduled_propose_eval(&mut self) {}
+    /// Notify the backend that batched GPU evaluation of scheduled draft
+    /// proposals failed so any pending proposal timer is cleared.
+    fn abort_scheduled_propose_eval(&mut self) {}
     /// Pre-validate a single row before submitting a packed speculative verify
     /// wave so one lane's frontier or draft-owner mismatch fails only that
     /// lane instead of aborting healthy peers in the same wave.
