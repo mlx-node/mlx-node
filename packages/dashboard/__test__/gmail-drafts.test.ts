@@ -1,11 +1,23 @@
 /**
  * The draft records file of a conversation: a sent record keeps To, Cc, Subject and body as they were sent, reads
- * back whole, and past the byte budget the oldest sent records give their text up but keep their state and ids.
+ * back whole, and past the byte budget the oldest sent records give their text up but keep their state and ids. No
+ * record is ever dropped: past the most records a conversation keeps, a new one is refused.
  */
+
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 import { describe, expect, it } from 'vite-plus/test';
 
-import { draftsFileText, parseDraftsFile } from '../src/chat/gmail-account/drafts.js';
+import {
+  DRAFTS_MAX,
+  DraftsFullError,
+  draftsFileText,
+  FILE_TEXT_BUDGET,
+  GmailDraftStore,
+  parseDraftsFile,
+} from '../src/chat/gmail-account/drafts.js';
 import type { GmailDraftRecord } from '../src/chat/gmail-account/types.js';
 
 function sent(n: number, body: string): GmailDraftRecord {
@@ -44,5 +56,41 @@ describe('the draft records file', () => {
     expect(back.a).toEqual({ state: 'sent', messageId: 'm1', threadId: 't1', to: 'sam@example.com', at: 1 });
     expect(back.c).toEqual(drafts.c);
     expect(drafts.a).toEqual(sent(1, big));
+  });
+
+  it('keeps every record at the most a conversation holds, with To at its longest, inside the budget', () => {
+    // A lone surrogate is written as `\ud800`: six bytes for one character.
+    const to = '\ud800'.repeat(2000);
+    const drafts: Record<string, GmailDraftRecord> = {};
+    for (let i = 0; i < DRAFTS_MAX; i++)
+      drafts[`call_${'x'.repeat(118)}${String(i).padStart(4, '0')}`] = { state: 'unknown', to, at: i };
+    const text = draftsFileText(drafts);
+    expect(Buffer.byteLength(text)).toBeLessThanOrEqual(FILE_TEXT_BUDGET);
+    expect(Object.keys(parseDraftsFile(text))).toHaveLength(DRAFTS_MAX);
+  });
+});
+
+describe('the draft store at its most records', () => {
+  it('never drops the oldest record: a new call is refused, a call it holds is still written', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'mlx-gmail-drafts-'));
+    const drafts: Record<string, GmailDraftRecord> = { call_0: sent(0, 'first') };
+    for (let i = 1; i < DRAFTS_MAX; i++) drafts[`call_${i}`] = { state: 'discarded', at: i };
+    writeFileSync(join(dir, 'conv.json'), draftsFileText(drafts));
+    const store = new GmailDraftStore(dir);
+
+    await expect(store.put('conv', 'call_new', { state: 'discarded', at: 1 })).rejects.toBeInstanceOf(DraftsFullError);
+    const after = await store.read('conv');
+    expect(Object.keys(after)).toHaveLength(DRAFTS_MAX);
+    expect(after.call_0).toEqual(sent(0, 'first'));
+    expect(after.call_new).toBeUndefined();
+
+    await store.put('conv', 'call_1', { state: 'unknown', to: 'a@b.co', at: 2 });
+    expect((await store.read('conv')).call_1?.state).toBe('unknown');
+
+    await store.delete('conv', 'call_2');
+    await store.put('conv', 'call_new', { state: 'discarded', at: 3 });
+    const back = parseDraftsFile(readFileSync(join(dir, 'conv.json'), 'utf8'));
+    expect(back.call_new?.state).toBe('discarded');
+    expect(back.call_0?.state).toBe('sent');
   });
 });

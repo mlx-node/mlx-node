@@ -4,19 +4,29 @@
  * Keychain that does not answer, Send with reply headers and its record, Discard, Disconnect, quit, and redaction.
  */
 
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { describe, expect, it, vi } from 'vite-plus/test';
 
 import { ApiError } from '../src/api/errors.js';
-import { GmailDraftStore } from '../src/chat/gmail-account/drafts.js';
+import { DRAFTS_MAX, draftsFileText, GmailDraftStore } from '../src/chat/gmail-account/drafts.js';
 import { SCOPE_READ, SCOPE_SEND } from '../src/chat/gmail-account/oauth.js';
 import { MemoryGmailSecretStore, type GmailSecretStore } from '../src/chat/gmail-account/secrets.js';
 import { GmailService, type GmailServiceOptions } from '../src/chat/gmail-account/service.js';
 import { writeGmailSettings, defaultGmailSettings } from '../src/chat/gmail-account/settings.js';
-import type { GmailDraftsResponse } from '../src/chat/gmail-account/types.js';
+import type { GmailDraftRecord, GmailDraftsResponse } from '../src/chat/gmail-account/types.js';
 import { redactText, REDACTED } from '../src/chat/redact.js';
 
 const OAUTH = 'http://127.0.0.1:9';
@@ -827,6 +837,35 @@ describe('Send that may have reached Gmail', () => {
     } finally {
       spy.mockRestore();
     }
+    await h.service.close();
+  });
+});
+
+describe('A conversation at the most draft records', () => {
+  it('keeps a sent draft from being sent again, and sends or discards no draft without a record', async () => {
+    const h = harness();
+    await connected(h);
+    const drafts: Record<string, GmailDraftRecord> = {
+      call_0: { state: 'sent', messageId: 'm0', threadId: 't0', to: 'sam@example.com', at: 1 },
+      call_1: { state: 'unknown', to: 'sam@example.com', at: 2 },
+    };
+    for (let i = 2; i < DRAFTS_MAX; i++) drafts[`call_${i}`] = { state: 'discarded', at: i };
+    mkdirSync(join(h.root, 'drafts'), { recursive: true });
+    writeFileSync(join(h.root, 'drafts', 'conv-f.json'), draftsFileText(drafts));
+    const input = { to: 'sam@example.com', subject: 's', body: 'b' };
+
+    expect(await reason(h.service.send('conv-f', 'call_new', input))).toBe('drafts-full');
+    expect(await reason(h.service.discard('conv-f', 'call_new'))).toBe('drafts-full');
+    expect(h.google.sends()).toBe(0);
+    expect(await reason(h.service.send('conv-f', 'call_0', input))).toBe('already-sent');
+    const records = (await h.service.draftsOf('conv-f')).drafts;
+    expect(Object.keys(records)).toHaveLength(DRAFTS_MAX);
+    expect(records.call_0?.state).toBe('sent');
+
+    // Mark as not sent frees a record: a draft that has none can be sent again.
+    await h.service.markNotSent('conv-f', 'call_1');
+    expect((await h.service.send('conv-f', 'call_new', input)).draft.state).toBe('sent');
+    expect(h.google.sends()).toBe(1);
     await h.service.close();
   });
 });

@@ -241,6 +241,7 @@ export const GMAIL = {
     'rate-limited': 'Gmail asked Portato to slow down',
     unreachable: 'Gmail could not be reached',
     'keychain-unavailable': 'the {store} cannot be reached',
+    'drafts-full': 'this conversation has too many drafts. Copy this draft into Gmail to send it',
     failed: 'Portato could not finish',
   },
   discardFailed: 'The draft could not be discarded. Try again.',

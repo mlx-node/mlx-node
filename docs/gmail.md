@@ -167,14 +167,15 @@ sees `connecting → connected` with no polling):
   it did not take the message: the record goes and the draft is open again. A sent record keeps To, Cc, Subject and body exactly as the send route got them, so a
   reload shows what was sent, not the model's draft. The file of a conversation stays under 8 MiB: past it, the oldest
   sent records lose `cc`, `subject` and `body` (never their state and ids), and the card shows the model's draft for
-  them. A reload reads the records with the drafts route, and reads them again when `sendsEnded` (Sends of this run that
+  them. No record is ever dropped: a conversation keeps at most 500, and past that a draft with no record
+  is not sent or discarded (`drafts-full`); Mark as not sent frees one. A reload reads the records with the drafts route, and reads them again when `sendsEnded` (Sends of this run that
   ended) changes, so a card that read `sending` shows how the Send ended. Gmail's "Open in Gmail" link:
   `https://mail.google.com/mail/u/0/#all/<messageId>`.
 - Send, Discard and Mark as not sent of one draft hold it one at a time; the hold is taken before anything is awaited,
   so of two that race one runs and the other is refused (`sending`, `discarding`).
 - A refused Send or Discard is an `ApiError` whose `reason` is a `GmailSendFailure` (`read-only`, `already-sent`,
   `discarded`, `sending`, `discarding`, `delivery-unknown`, `bad-address`, `not-connected`, `access-ended`, `keychain-unavailable`, `refused`,
-  `rate-limited`, `unreachable`, `gmail-unavailable`) and whose message is a fixed sentence ("Not sent: {message}").
+  `rate-limited`, `unreachable`, `gmail-unavailable`, `drafts-full`) and whose message is a fixed sentence ("Not sent: {message}").
   Other routes: `connected` / `send-allowed` / `no-sign-in` / `sign-in-failed` / `cleanup-pending` (`E_CONFLICT` /
   `E_UNAVAILABLE`).
 - Send replies in the thread (`threadId`, `In-Reply-To`, `References` from the thread's last message) when `threadId`

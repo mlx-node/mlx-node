@@ -6,7 +6,8 @@
  *
  * A file holds at most {@link FILE_TEXT_BUDGET} bytes: past it, the oldest sent and unknown records give up their Cc,
  * Subject and body (never their state and ids, which keep a draft from being sent again). A file past
- * {@link FILE_READ_MAX} reads as empty.
+ * {@link FILE_READ_MAX} reads as empty. No record is ever dropped to make room: a conversation holds at most
+ * {@link DRAFTS_MAX} records, and past that a new one is refused ({@link DraftsFullError}), so its draft is not sent.
  */
 
 import { chmod, lstat, mkdir, readFile, unlink } from 'node:fs/promises';
@@ -19,9 +20,18 @@ import type { GmailDraftRecord } from './types.js';
 
 export const FILE_TEXT_BUDGET = 8 * 1024 * 1024;
 const FILE_READ_MAX = 16 * 1024 * 1024;
-const DRAFTS_MAX = 500;
+/** 500 records with To at its longest still fit {@link FILE_TEXT_BUDGET} once their text is gone. */
+export const DRAFTS_MAX = 500;
 const FIELD_MAX = 2000;
 const BODY_MAX = 100_000;
+
+/** A conversation holds {@link DRAFTS_MAX} records: a record for one more call is not written. */
+export class DraftsFullError extends Error {
+  constructor() {
+    super('too many draft records');
+    this.name = 'DraftsFullError';
+  }
+}
 
 /** A tool call id as a draft record is keyed: printable ASCII without spaces, at most 128 characters. */
 export function isCallId(value: string): boolean {
@@ -67,9 +77,7 @@ function readRecord(value: unknown): GmailDraftRecord | null {
 
 /** The file's text for these records, oldest sent records stripped of their text until it fits the budget. */
 export function draftsFileText(drafts: Record<string, GmailDraftRecord>, budget = FILE_TEXT_BUDGET): string {
-  const kept = Object.entries(drafts)
-    .slice(-DRAFTS_MAX)
-    .map(([call, record]): [string, GmailDraftRecord] => [call, { ...record }]);
+  const kept = Object.entries(drafts).map(([call, record]): [string, GmailDraftRecord] => [call, { ...record }]);
   const text = (): string => `${JSON.stringify({ v: 1, drafts: Object.fromEntries(kept) })}\n`;
   let out = text();
   for (const [, record] of kept) {
@@ -150,12 +158,16 @@ export class GmailDraftStore {
     }
   }
 
-  /** Writes the record of one call; rejects when the conversation was removed or the file could not be written. */
+  /**
+   * Writes the record of one call; rejects when the conversation was removed, it holds {@link DRAFTS_MAX} records and
+   * this call has none ({@link DraftsFullError}), or the file could not be written.
+   */
   put(id: string, call: string, record: GmailDraftRecord): Promise<void> {
     return this.serial(id, async () => {
       if (this.removed.has(id)) throw new Error('conversation deleted');
       if (!isCallId(call)) throw new Error('bad call id');
       const drafts = await this.readNow(id);
+      if (!(call in drafts) && Object.keys(drafts).length >= DRAFTS_MAX) throw new DraftsFullError();
       drafts[call] = record;
       await mkdir(this.dir, { recursive: true, mode: 0o700 });
       await chmod(this.dir, 0o700);

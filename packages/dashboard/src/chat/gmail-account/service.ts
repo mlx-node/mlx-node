@@ -15,7 +15,7 @@ import { isGmailId } from '../gmail/result-text.js';
 import { formatErrorText } from '../gmail/result-text.js';
 import type { ChatMode } from '../types.js';
 import { GmailBroker } from './broker.js';
-import { GmailDraftStore } from './drafts.js';
+import { DRAFTS_MAX, DraftsFullError, GmailDraftStore } from './drafts.js';
 import { startLoopback, type CallbackAnswer, type Loopback } from './loopback.js';
 import { isMessageId, parseMailboxes, rawMessage, type ReplyTo } from './mime.js';
 import {
@@ -151,6 +151,10 @@ const SEND_FAILURES: Readonly<Record<GmailSendFailure, { code: ApiErrorCode; mes
   'rate-limited': { code: 'E_UNAVAILABLE', message: 'Gmail asked Portato to slow down. Try again in a minute.' },
   unreachable: { code: 'E_UNAVAILABLE', message: 'Gmail could not be reached.' },
   'keychain-unavailable': { code: 'E_UNAVAILABLE', message: `${secretStoreName()} cannot be reached.` },
+  'drafts-full': {
+    code: 'E_CONFLICT',
+    message: `This conversation has ${DRAFTS_MAX} drafts, the most Portato keeps. Copy this draft into Gmail to send it.`,
+  },
 };
 
 /** A refused Send or Discard: its API code, its fixed sentence, and the failure as `reason`. */
@@ -550,7 +554,8 @@ export class GmailService implements GmailSource {
     if (existing?.state === 'sent') throw sendError('already-sent');
     if (existing?.state === 'unknown') throw sendError('delivery-unknown');
     const draft = { state: 'discarded' as const, at: this.now() };
-    await this.drafts.put(conversationId, callId, draft).catch(() => {
+    await this.drafts.put(conversationId, callId, draft).catch((error: unknown) => {
+      if (error instanceof DraftsFullError) throw sendError('drafts-full');
       throw new ApiError('E_INTERNAL', 'The draft could not be marked discarded.');
     });
     return { draft, gmail: this.state() };
@@ -588,9 +593,12 @@ export class GmailService implements GmailSource {
     const body = replyTo === null ? { raw } : { raw, threadId: replyTo.threadId };
     const fields = { to: input.to, cc: input.cc ?? '', subject: input.subject, body: input.body };
     if (this.closed) throw sendError('unreachable');
-    await this.drafts.put(conversationId, callId, { state: 'unknown', ...fields, at: this.now() }).catch(() => {
-      throw new ApiError('E_INTERNAL', 'The draft could not be saved, so it was not sent.');
-    });
+    await this.drafts
+      .put(conversationId, callId, { state: 'unknown', ...fields, at: this.now() })
+      .catch((error: unknown) => {
+        if (error instanceof DraftsFullError) throw sendError('drafts-full');
+        throw new ApiError('E_INTERNAL', 'The draft could not be saved, so it was not sent.');
+      });
     const post = (bearer: string): Promise<GoogleReply> =>
       this.gmailCall(bearer, 'POST', '/gmail/v1/users/me/messages/send', [], body);
     let reply = await post(token);
