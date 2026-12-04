@@ -5,8 +5,9 @@
  * draft stays in the agent's session file. Removed with the conversation.
  *
  * A file holds at most {@link FILE_TEXT_BUDGET} bytes: past it, the oldest sent and unknown records give up their Cc,
- * Subject and body (never their state and ids, which keep a draft from being sent again). A file past
- * {@link FILE_READ_MAX} reads as empty. No record is ever dropped to make room: a conversation holds at most
+ * Subject and body (never their state and ids, which keep a draft from being sent again). Only a missing file reads
+ * as no records: a file that does not read whole (not a file, past {@link FILE_READ_MAX}, bad JSON, one entry that
+ * does not read) is {@link DraftsUnreadableError}, and nothing writes over it. No record is ever dropped to make room: a conversation holds at most
  * {@link DRAFTS_MAX} records, and past that a new one is refused ({@link DraftsFullError}), so its draft is not sent.
  */
 
@@ -30,6 +31,14 @@ export class DraftsFullError extends Error {
   constructor() {
     super('too many draft records');
     this.name = 'DraftsFullError';
+  }
+}
+
+/** The records file is there but does not read whole: what it holds is not known, so nothing is sent or written. */
+export class DraftsUnreadableError extends Error {
+  constructor() {
+    super('draft records unreadable');
+    this.name = 'DraftsUnreadableError';
   }
 }
 
@@ -91,24 +100,36 @@ export function draftsFileText(drafts: Record<string, GmailDraftRecord>, budget 
   return out;
 }
 
-/** The records a file's text holds; entries that do not read are dropped. */
+function noRecords(): Record<string, GmailDraftRecord> {
+  return Object.create(null) as Record<string, GmailDraftRecord>;
+}
+
+/**
+ * The records a file's text holds. Text that is not a records file, or any entry that does not read, is
+ * {@link DraftsUnreadableError}: a dropped entry could be the sent record that keeps a draft from going again.
+ */
 export function parseDraftsFile(text: string): Record<string, GmailDraftRecord> {
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);
   } catch {
-    return {};
+    throw new DraftsUnreadableError();
   }
-  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return {};
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) throw new DraftsUnreadableError();
   const p = parsed as Record<string, unknown>;
-  if (p.v !== 1 || typeof p.drafts !== 'object' || p.drafts === null || Array.isArray(p.drafts)) return {};
-  const out: Record<string, GmailDraftRecord> = Object.create(null) as Record<string, GmailDraftRecord>;
+  if (p.v !== 1 || typeof p.drafts !== 'object' || p.drafts === null || Array.isArray(p.drafts))
+    throw new DraftsUnreadableError();
+  const out = noRecords();
   for (const [call, value] of Object.entries(p.drafts as Record<string, unknown>)) {
-    if (!isCallId(call)) continue;
-    const record = readRecord(value);
-    if (record !== null) out[call] = record;
+    const record = isCallId(call) ? readRecord(value) : null;
+    if (record === null) throw new DraftsUnreadableError();
+    out[call] = record;
   }
   return out;
+}
+
+function missing(error: unknown): boolean {
+  return (error as NodeJS.ErrnoException).code === 'ENOENT';
 }
 
 /** One file per conversation; reads, writes and removes of one conversation run in the order they were asked for. */
@@ -143,24 +164,29 @@ export class GmailDraftStore {
     await Promise.all(this.chains.values());
   }
 
+  /** The records of a conversation; none when it has no file. Rejects with {@link DraftsUnreadableError}. */
   read(id: string): Promise<Record<string, GmailDraftRecord>> {
     return this.serial(id, () => this.readNow(id));
   }
 
   private async readNow(id: string): Promise<Record<string, GmailDraftRecord>> {
+    const path = this.path(id);
+    let text: string;
     try {
-      const path = this.path(id);
       const info = await lstat(path);
-      if (!info.isFile() || info.size > FILE_READ_MAX) return {};
-      return parseDraftsFile(await readFile(path, 'utf8'));
-    } catch {
-      return {};
+      if (!info.isFile() || info.size > FILE_READ_MAX) throw new DraftsUnreadableError();
+      text = await readFile(path, 'utf8');
+    } catch (error) {
+      if (missing(error)) return noRecords();
+      throw error instanceof DraftsUnreadableError ? error : new DraftsUnreadableError();
     }
+    return parseDraftsFile(text);
   }
 
   /**
    * Writes the record of one call; rejects when the conversation was removed, it holds {@link DRAFTS_MAX} records and
-   * this call has none ({@link DraftsFullError}), or the file could not be written.
+   * this call has none ({@link DraftsFullError}), the file did not read ({@link DraftsUnreadableError}: it stays as it
+   * is), or the file could not be written.
    */
   put(id: string, call: string, record: GmailDraftRecord): Promise<void> {
     return this.serial(id, async () => {
@@ -175,7 +201,7 @@ export class GmailDraftStore {
     });
   }
 
-  /** Deletes the record of one call (the draft is open again); rejects when the file could not be written. */
+  /** Deletes the record of one call (the draft is open again); rejects when the file did not read or was not written. */
   delete(id: string, call: string): Promise<void> {
     return this.serial(id, async () => {
       if (this.removed.has(id)) return;
@@ -186,14 +212,14 @@ export class GmailDraftStore {
     });
   }
 
-  /** Deletes the file; every later write of this conversation is refused for the rest of the run. */
+  /** Deletes the file whatever it holds; every later write of this conversation is refused for the rest of the run. */
   remove(id: string): Promise<void> {
     return this.serial(id, async () => {
       this.removed.add(id);
       try {
         await unlink(this.path(id));
       } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+        if (!missing(error)) throw error;
       }
     });
   }

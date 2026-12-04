@@ -242,9 +242,12 @@ export const GMAIL = {
     unreachable: 'Gmail could not be reached',
     'keychain-unavailable': 'the {store} cannot be reached',
     'drafts-full': 'this conversation has too many drafts. Copy this draft into Gmail to send it',
+    'drafts-unreadable': "Portato cannot read this conversation's draft records. Copy this draft into Gmail to send it",
     failed: 'Portato could not finish',
   },
   discardFailed: 'The draft could not be discarded. Try again.',
+  draftRecordsUnreadable:
+    "Portato cannot read this conversation's draft records, so it cannot tell if this draft was sent. Check in Gmail, and copy the draft into Gmail to send it.",
   undoStatus: 'Sending stopped. The draft is kept.',
   sentStatus: 'Sent to {to}.',
 } as const;

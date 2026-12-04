@@ -4,7 +4,7 @@
  * record is ever dropped: past the most records a conversation keeps, a new one is refused.
  */
 
-import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -14,6 +14,7 @@ import {
   DRAFTS_MAX,
   DraftsFullError,
   draftsFileText,
+  DraftsUnreadableError,
   FILE_TEXT_BUDGET,
   GmailDraftStore,
   parseDraftsFile,
@@ -92,5 +93,55 @@ describe('the draft store at its most records', () => {
     const back = parseDraftsFile(readFileSync(join(dir, 'conv.json'), 'utf8'));
     expect(back.call_new?.state).toBe('discarded');
     expect(back.call_0?.state).toBe('sent');
+  });
+});
+
+/** A records file that is there but does not read: bad JSON, past the read limit, a folder. */
+const UNREADABLE: Array<[string, (path: string) => void]> = [
+  ['bad JSON', (path) => writeFileSync(path, '{"v":1,"drafts":{"call_0":{"state":"sent"')],
+  ['too big', (path) => writeFileSync(path, Buffer.alloc(16 * 1024 * 1024 + 1, 0x20))],
+  ['a folder', (path) => mkdirSync(path)],
+];
+
+describe('a records file that does not read', () => {
+  it('is unreadable, never no records: bad JSON, another shape, or one entry that does not read', () => {
+    const good = sent(1, 'b');
+    for (const text of [
+      '',
+      'not json',
+      '[]',
+      JSON.stringify({ v: 2, drafts: {} }),
+      JSON.stringify({ v: 1, drafts: [] }),
+      JSON.stringify({ v: 1, drafts: { call_1: good, call_2: { state: 'sent', at: 2 } } }),
+      JSON.stringify({ v: 1, drafts: { call_1: good, 'bad id': { state: 'discarded', at: 2 } } }),
+    ])
+      expect(() => parseDraftsFile(text), text).toThrow(DraftsUnreadableError);
+  });
+
+  it('reads a missing file as no records', async () => {
+    const store = new GmailDraftStore(join(mkdtempSync(join(tmpdir(), 'mlx-gmail-drafts-')), 'none'));
+    expect(await store.read('conv')).toEqual({});
+  });
+
+  it.each(UNREADABLE)('%s: read, put and delete reject and the file stays as it is', async (_, make) => {
+    const dir = mkdtempSync(join(tmpdir(), 'mlx-gmail-drafts-'));
+    const path = join(dir, 'conv.json');
+    make(path);
+    const before = statSync(path).isFile() ? readFileSync(path) : null;
+    const store = new GmailDraftStore(dir);
+    await expect(store.read('conv')).rejects.toBeInstanceOf(DraftsUnreadableError);
+    await expect(store.put('conv', 'call_9', { state: 'discarded', at: 9 })).rejects.toBeInstanceOf(
+      DraftsUnreadableError,
+    );
+    await expect(store.delete('conv', 'call_0')).rejects.toBeInstanceOf(DraftsUnreadableError);
+    if (before === null) expect(statSync(path).isDirectory()).toBe(true);
+    else expect(readFileSync(path).equals(before)).toBe(true);
+  });
+
+  it('is still removed with its conversation', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'mlx-gmail-drafts-'));
+    writeFileSync(join(dir, 'conv.json'), 'not json');
+    await new GmailDraftStore(dir).remove('conv');
+    expect(existsSync(join(dir, 'conv.json'))).toBe(false);
   });
 });

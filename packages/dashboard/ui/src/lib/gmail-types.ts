@@ -169,4 +169,6 @@ export type GmailSendFailure =
   | 'unreachable'
   | 'keychain-unavailable'
   /** The conversation holds the most draft records Portato keeps: a draft with no record is not sent or discarded. */
-  | 'drafts-full';
+  | 'drafts-full'
+  /** The conversation's records file is there but does not read: no draft of it is sent, discarded or opened again. */
+  | 'drafts-unreadable';

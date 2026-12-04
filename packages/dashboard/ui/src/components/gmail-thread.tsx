@@ -195,6 +195,8 @@ export interface ThreadDrafts {
   conversationId: string | null;
   /** By tool call id; null before the first read. */
   records: Readonly<Record<string, GmailDraftRecord>> | null;
+  /** The host cannot read the records (`drafts-unreadable`): no draft of this conversation can be sent from here. */
+  unreadable: boolean;
   put: (callId: string, record: GmailDraftRecord) => void;
   /** The record of a call is gone (Mark as not sent): the draft is open again. */
   drop: (callId: string) => void;
@@ -204,6 +206,7 @@ export interface ThreadDrafts {
 const NO_DRAFTS: ThreadDrafts = {
   conversationId: null,
   records: null,
+  unreadable: false,
   put: () => {},
   drop: () => {},
   reload: () => {},
@@ -216,7 +219,11 @@ export const GmailDraftsContext = createContext<ThreadDrafts>(NO_DRAFTS);
  * any window ends (`sendsEnded`, pushed with the host state), so a draft read as `sending` shows how it ended.
  */
 export function useThreadDrafts(conversationId: string | null, hasDraft: boolean): ThreadDrafts {
-  const [records, setRecords] = useState<{ id: string; drafts: Record<string, GmailDraftRecord> } | null>(null);
+  const [records, setRecords] = useState<{
+    id: string;
+    drafts: Record<string, GmailDraftRecord>;
+    unreadable?: true;
+  } | null>(null);
   const [nonce, setNonce] = useState(0);
   const sendsEnded = useChatHost().state?.gmail.sendsEnded ?? 0;
   const want = hasDraft && conversationId !== null ? conversationId : null;
@@ -228,8 +235,10 @@ export function useThreadDrafts(conversationId: string | null, hasDraft: boolean
       (reply) => {
         if (live) setRecords({ id: want, drafts: reply.drafts });
       },
-      () => {
-        if (live) setRecords((was) => (was?.id === want ? was : { id: want, drafts: {} }));
+      (error: unknown) => {
+        if (!live) return;
+        if (draftFailureOf(error) === 'drafts-unreadable') setRecords({ id: want, drafts: {}, unreadable: true });
+        else setRecords((was) => (was?.id === want ? was : { id: want, drafts: {} }));
       },
     );
     return () => {
@@ -260,10 +269,12 @@ export function useThreadDrafts(conversationId: string | null, hasDraft: boolean
     [conversationId],
   );
   const reload = useCallback((): void => setNonce((n) => n + 1), []);
-  const shown = records !== null && records.id === conversationId ? records.drafts : null;
+  const mine = records !== null && records.id === conversationId ? records : null;
+  const shown = mine?.drafts ?? null;
+  const unreadable = mine?.unreadable === true;
   return useMemo(
-    () => ({ conversationId, records: shown, put, drop, reload }),
-    [conversationId, shown, put, drop, reload],
+    () => ({ conversationId, records: shown, unreadable, put, drop, reload }),
+    [conversationId, shown, unreadable, put, drop, reload],
   );
 }
 
@@ -493,9 +504,13 @@ export function GmailDraftCard({ entry, draft }: { entry: ToolEntry; draft: Gmai
   const busy = counting || phase.kind === 'sending' || phase.kind === 'discarding';
   const warnings: string[] = [];
   if (block !== null) warnings.push(blockText(block));
+  if (drafts.unreadable) warnings.push(GMAIL.draftRecordsUnreadable);
   if (phase.kind === 'editing' && phase.failure !== null) {
     const shown = failedOn === 'send' ? failureText(phase.failure) : GMAIL.discardFailed;
-    if (!(block?.kind === 'read-only' && phase.failure === 'read-only')) warnings.push(shown);
+    const said =
+      (block?.kind === 'read-only' && phase.failure === 'read-only') ||
+      (drafts.unreadable && phase.failure === 'drafts-unreadable');
+    if (!said) warnings.push(shown);
   }
   const noTo = fields.to.trim() === '';
 
@@ -525,7 +540,7 @@ export function GmailDraftCard({ entry, draft }: { entry: ToolEntry; draft: Gmai
       </span>
     );
   } else {
-    const blocked = block !== null;
+    const blocked = block !== null || drafts.unreadable;
     const primary =
       block?.kind === 'read-only' ? (
         <Button type="button" variant="primary" size="sm" onClick={() => void startGmailSignIn('allow-send')}>
@@ -553,7 +568,7 @@ export function GmailDraftCard({ entry, draft }: { entry: ToolEntry; draft: Gmai
           variant="ghost"
           size="sm"
           loading={phase.kind === 'discarding'}
-          disabled={phase.kind === 'discarding' || conversationId === null}
+          disabled={phase.kind === 'discarding' || conversationId === null || drafts.unreadable}
           onClick={() => dispatch({ type: 'discard' })}
         >
           {GMAIL.discard}

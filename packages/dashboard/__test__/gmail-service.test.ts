@@ -870,6 +870,46 @@ describe('A conversation at the most draft records', () => {
   });
 });
 
+describe('A records file that does not read', () => {
+  const cases: Array<[string, (path: string) => void]> = [
+    ['bad JSON', (path) => writeFileSync(path, '{"v":1,"drafts":{"call_0":{"state":"sent"')],
+    ['too big', (path) => writeFileSync(path, Buffer.alloc(16 * 1024 * 1024 + 1, 0x20))],
+    ['a folder', (path) => mkdirSync(path)],
+  ];
+
+  it.each(cases)('%s: no Send, Discard, Mark as not sent or drafts read, and the file stays', async (_, make) => {
+    const h = harness();
+    await connected(h);
+    mkdirSync(join(h.root, 'drafts'), { recursive: true });
+    const path = join(h.root, 'drafts', 'conv-b.json');
+    make(path);
+    const before = statSync(path).isFile() ? readFileSync(path) : null;
+    const input = { to: 'sam@example.com', subject: 's', body: 'b' };
+
+    expect(await reason(h.service.send('conv-b', 'call_0', input))).toBe('drafts-unreadable');
+    expect(await reason(h.service.discard('conv-b', 'call_0'))).toBe('drafts-unreadable');
+    expect(await reason(h.service.markNotSent('conv-b', 'call_0'))).toBe('drafts-unreadable');
+    expect(await reason(h.service.draftsOf('conv-b'))).toBe('drafts-unreadable');
+    expect(h.google.sends()).toBe(0);
+    if (before === null) expect(statSync(path).isDirectory()).toBe(true);
+    else expect(readFileSync(path).equals(before)).toBe(true);
+    // The send hold of the refused Send is gone: nothing holds the draft.
+    expect(await reason(h.service.send('conv-b', 'call_0', input))).toBe('drafts-unreadable');
+    await h.service.close();
+  });
+
+  it('a missing file is no records, and a deleted conversation takes an unreadable file with it', async () => {
+    const h = harness();
+    await connected(h);
+    expect((await h.service.draftsOf('conv-n')).drafts).toEqual({});
+    mkdirSync(join(h.root, 'drafts'), { recursive: true });
+    writeFileSync(join(h.root, 'drafts', 'conv-n.json'), 'not json');
+    await h.service.forgetConversation('conv-n');
+    expect(existsSync(join(h.root, 'drafts', 'conv-n.json'))).toBe(false);
+    await h.service.close();
+  });
+});
+
 describe('Send and Discard of one draft', () => {
   it("a Discard in the same moment as a Send loses with a conflict, and the record is the Send's", async () => {
     const h = harness();

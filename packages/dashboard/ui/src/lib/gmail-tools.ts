@@ -249,6 +249,7 @@ const SEND_FAILURES: readonly GmailSendFailure[] = [
   'unreachable',
   'keychain-unavailable',
   'drafts-full',
+  'drafts-unreadable',
 ];
 
 /** The refused Send or Discard's `reason`, or `failed` for anything else (the channel, an unknown reason). */

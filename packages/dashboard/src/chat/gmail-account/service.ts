@@ -15,7 +15,7 @@ import { isGmailId } from '../gmail/result-text.js';
 import { formatErrorText } from '../gmail/result-text.js';
 import type { ChatMode } from '../types.js';
 import { GmailBroker } from './broker.js';
-import { DRAFTS_MAX, DraftsFullError, GmailDraftStore } from './drafts.js';
+import { DRAFTS_MAX, DraftsFullError, DraftsUnreadableError, GmailDraftStore } from './drafts.js';
 import { startLoopback, type CallbackAnswer, type Loopback } from './loopback.js';
 import { isMessageId, parseMailboxes, rawMessage, type ReplyTo } from './mime.js';
 import {
@@ -155,12 +155,23 @@ const SEND_FAILURES: Readonly<Record<GmailSendFailure, { code: ApiErrorCode; mes
     code: 'E_CONFLICT',
     message: `This conversation has ${DRAFTS_MAX} drafts, the most Portato keeps. Copy this draft into Gmail to send it.`,
   },
+  'drafts-unreadable': {
+    code: 'E_CONFLICT',
+    message: 'Portato cannot read the sent-mail records of this conversation. Copy this draft into Gmail to send it.',
+  },
 };
 
 /** A refused Send or Discard: its API code, its fixed sentence, and the failure as `reason`. */
 export function sendError(reason: GmailSendFailure): ApiError {
   const { code, message } = SEND_FAILURES[reason];
   return new ApiError(code, message, reason);
+}
+
+/** A draft store failure as the route answers it: full and unreadable by their reason, else `otherwise`. */
+function draftStoreError(error: unknown, otherwise: () => Error): Error {
+  if (error instanceof DraftsFullError) return sendError('drafts-full');
+  if (error instanceof DraftsUnreadableError) return sendError('drafts-unreadable');
+  return otherwise();
 }
 
 export class GmailService implements GmailSource {
@@ -468,9 +479,12 @@ export class GmailService implements GmailSource {
     });
   }
 
-  /** `GET /api/gmail/conversations/:id/drafts`. A draft a Send of this run holds reads `sending`. */
+  /**
+   * `GET /api/gmail/conversations/:id/drafts`. A draft a Send of this run holds reads `sending`. A records file that
+   * does not read is refused (`drafts-unreadable`), never answered as no records.
+   */
   async draftsOf(conversationId: string): Promise<GmailDraftsResponse> {
-    const drafts = await this.drafts.read(conversationId);
+    const drafts = await this.records(conversationId);
     const head = `${conversationId}\n`;
     for (const [key, hold] of this.drafting) {
       if (hold.kind === 'send' && key.startsWith(head))
@@ -491,12 +505,12 @@ export class GmailService implements GmailSource {
   markNotSent(conversationId: string, callId: string): Promise<GmailDraftReopenReply> {
     return this.track(
       this.holding(conversationId, callId, 'reopen', async () => {
-        const existing = (await this.drafts.read(conversationId))[callId];
+        const existing = (await this.records(conversationId))[callId];
         if (existing?.state === 'sent') throw sendError('already-sent');
         if (existing?.state === 'discarded') throw sendError('discarded');
         if (existing !== undefined) {
-          await this.drafts.delete(conversationId, callId).catch(() => {
-            throw new ApiError('E_INTERNAL', 'The draft could not be opened again.');
+          await this.drafts.delete(conversationId, callId).catch((error: unknown) => {
+            throw draftStoreError(error, () => new ApiError('E_INTERNAL', 'The draft could not be opened again.'));
           });
         }
         return { gmail: this.state() };
@@ -549,14 +563,20 @@ export class GmailService implements GmailSource {
     return running.finally(release);
   }
 
+  /** The draft records of a conversation; a file that does not read is `drafts-unreadable`. */
+  private records(conversationId: string): Promise<Record<string, GmailDraftRecord>> {
+    return this.drafts.read(conversationId).catch((error: unknown) => {
+      throw draftStoreError(error, () => error as Error);
+    });
+  }
+
   private async discardNow(conversationId: string, callId: string): Promise<GmailDraftReply> {
-    const existing = (await this.drafts.read(conversationId))[callId];
+    const existing = (await this.records(conversationId))[callId];
     if (existing?.state === 'sent') throw sendError('already-sent');
     if (existing?.state === 'unknown') throw sendError('delivery-unknown');
     const draft = { state: 'discarded' as const, at: this.now() };
     await this.drafts.put(conversationId, callId, draft).catch((error: unknown) => {
-      if (error instanceof DraftsFullError) throw sendError('drafts-full');
-      throw new ApiError('E_INTERNAL', 'The draft could not be marked discarded.');
+      throw draftStoreError(error, () => new ApiError('E_INTERNAL', 'The draft could not be marked discarded.'));
     });
     return { draft, gmail: this.state() };
   }
@@ -569,7 +589,7 @@ export class GmailService implements GmailSource {
    */
   private async sendNow(conversationId: string, callId: string, input: GmailSendInput): Promise<GmailDraftReply> {
     await this.start();
-    const existing = (await this.drafts.read(conversationId))[callId];
+    const existing = (await this.records(conversationId))[callId];
     if (existing?.state === 'sent') throw sendError('already-sent');
     if (existing?.state === 'discarded') throw sendError('discarded');
     if (existing?.state === 'unknown') throw sendError('delivery-unknown');
@@ -596,8 +616,10 @@ export class GmailService implements GmailSource {
     await this.drafts
       .put(conversationId, callId, { state: 'unknown', ...fields, at: this.now() })
       .catch((error: unknown) => {
-        if (error instanceof DraftsFullError) throw sendError('drafts-full');
-        throw new ApiError('E_INTERNAL', 'The draft could not be saved, so it was not sent.');
+        throw draftStoreError(
+          error,
+          () => new ApiError('E_INTERNAL', 'The draft could not be saved, so it was not sent.'),
+        );
       });
     const post = (bearer: string): Promise<GoogleReply> =>
       this.gmailCall(bearer, 'POST', '/gmail/v1/users/me/messages/send', [], body);
