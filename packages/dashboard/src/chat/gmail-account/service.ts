@@ -1,10 +1,12 @@
 /**
- * Gmail in Portato: the sign-in, the tokens, the two switches, Send and Disconnect. Mail and tokens go only between
- * this computer and Google. The refresh token lives only in the OS secret store, called the Keychain here on every
- * platform (`secrets.ts`), and in memory; the one-hour access token only in memory. `mlx_gmail` holds no token: it
- * asks this process for a search or a read over a local socket with its session's key (`broker.ts`), and this process
- * makes the Google call. The model never sends: Send is a route the user's button calls. Changes run one at a time; every Google and Keychain failure ends in a state, never in a throw
- * out of a timer. Every request to Google ends at once when the app quits.
+ * Gmail in Portato: up to five accounts, each with its sign-in, tokens, two switches, Send and Disconnect. Mail and
+ * tokens go only between this computer and Google. Each refresh token lives only in the OS secret store, called the
+ * Keychain here on every platform (`secrets.ts`, one item per account), and in memory; the one-hour access tokens only
+ * in memory. `mlx_gmail` holds no token: it asks this process for a search, a read or a draft's account over a local
+ * socket with its session's key (`broker.ts`), and this process picks the accounts that are on for the session's mode
+ * at that moment and makes the Google calls. The model never sends: Send is a route the user's button calls. Changes
+ * run one at a time; every Google and Keychain failure ends in a state, never in a throw out of a timer. Every request
+ * to Google ends at once when the app quits.
  */
 
 import { ApiError, type ApiErrorCode } from '../../api/errors.js';
@@ -12,9 +14,9 @@ import type { BrokerRequest } from '../gmail/broker-wire.js';
 import { GMAIL_ORIGIN, googleRequest, list, record, text, type GoogleReply } from '../gmail/http.js';
 import { header } from '../gmail/message.js';
 import { isGmailId } from '../gmail/result-text.js';
-import { formatErrorText } from '../gmail/result-text.js';
+import { formatDraftText, formatErrorText, type GmailErrorCode } from '../gmail/result-text.js';
 import type { ChatMode } from '../types.js';
-import { GmailBroker } from './broker.js';
+import { GmailBroker, type BrokerSession } from './broker.js';
 import { DRAFTS_MAX, DraftsFullError, DraftsUnreadableError, GmailDraftStore } from './drafts.js';
 import { startLoopback, type CallbackAnswer, type Loopback } from './loopback.js';
 import { isMessageId, parseMailboxes, rawMessage, type ReplyTo } from './mime.js';
@@ -29,31 +31,37 @@ import {
   type GoogleClient,
   type OAuthDeps,
   type Pkce,
+  type TokenGrant,
 } from './oauth.js';
-import { readMail } from './reader.js';
-import { secretStoreName, type GmailSecretStore } from './secrets.js';
+import { readThreadText, searchAccount, searchText, type SearchHit } from './reader.js';
+import { GMAIL_LEGACY_ACCOUNT, gmailKeychainAccount, secretStoreName, type GmailSecretStore } from './secrets.js';
 import {
+  accountId,
   defaultGmailSettings,
-  isEmailText,
+  isAccount,
   readGmailSettings,
   writeGmailSettings,
+  type GmailAccountSettings,
   type GmailSettings,
 } from './settings.js';
 import type { GmailSource } from './source.js';
-import type {
-  GmailDraftRecord,
-  GmailDraftReopenReply,
-  GmailDraftReply,
-  GmailDraftsResponse,
-  GmailSendFailure,
-  GmailSendInput,
-  GmailSignInEnd,
-  GmailSignInOutcome,
-  GmailSignInPurpose,
-  GmailSignInReply,
-  GmailState,
-  GmailStatus,
-  GmailSwitchesInput,
+import {
+  GMAIL_ACCOUNTS_MAX,
+  type GmailAccount,
+  type GmailAccountStatus,
+  type GmailDraftRecord,
+  type GmailDraftReopenReply,
+  type GmailDraftReply,
+  type GmailDraftsResponse,
+  type GmailSendFailure,
+  type GmailSendInput,
+  type GmailSignInEnd,
+  type GmailSignInOutcome,
+  type GmailSignInPurpose,
+  type GmailSignInReply,
+  type GmailState,
+  type GmailStatus,
+  type GmailSwitchesInput,
 } from './types.js';
 
 export const KEYCHAIN_CALL_MS = 8_000;
@@ -108,6 +116,8 @@ export interface GmailHooks {
 
 interface ActiveSignIn {
   purpose: GmailSignInPurpose;
+  /** Allow sending or a sign-in again: the account it must come back with. Null: an Add, any account. */
+  account: string | null;
   url: string;
   pkce: Pkce;
   loopback: Loopback;
@@ -132,6 +142,19 @@ type SendVerdict =
   | { kind: 'unknown' };
 
 type Raced<T> = { kind: 'value'; value: T } | { kind: 'timeout' } | { kind: 'error' };
+
+/** What this run holds of one account besides its settings entry: tokens, the Keychain's answer, its refresh timer. */
+interface AccountLive {
+  refreshToken: string | null;
+  access: { token: string; expiresAt: number } | null;
+  keychain: 'unknown' | 'ok' | 'down';
+  refreshTimer: ReturnType<typeof setTimeout> | null;
+}
+
+/** A refused Add: Portato holds the most accounts it connects. */
+function accountsFullError(): ApiError {
+  return ApiError.conflict(`Portato connects up to ${GMAIL_ACCOUNTS_MAX} Gmail accounts.`, 'accounts-full');
+}
 
 const SEND_FAILURES: Readonly<Record<GmailSendFailure, { code: ApiErrorCode; message: string }>> = {
   'gmail-unavailable': { code: 'E_UNAVAILABLE', message: 'Gmail is not available in this build.' },
@@ -180,14 +203,12 @@ export class GmailService implements GmailSource {
   private readonly drafts: GmailDraftStore;
   private readonly broker: GmailBroker;
   private settings: GmailSettings = defaultGmailSettings();
-  private refreshToken: string | null = null;
-  private access: { token: string; expiresAt: number } | null = null;
+  /** By account id: the run's part of every account the settings hold (not of a pending cleanup). */
+  private readonly live = new Map<string, AccountLive>();
   /** Replaced tokens: redaction needles until the Control Panel exits. */
   private readonly retired = new Set<string>();
-  private keychain: 'unknown' | 'ok' | 'down' = 'unknown';
   private signIn: ActiveSignIn | null = null;
   private lastSignIn: GmailSignInEnd | null = null;
-  private refreshTimer: ReturnType<typeof setTimeout> | null = null;
   private keychainTimer: ReturnType<typeof setTimeout> | null = null;
   /** By `conversation\ncall`: the Send, Discard or Mark as not sent that holds the draft. */
   private readonly drafting = new Map<string, DraftHold>();
@@ -210,7 +231,7 @@ export class GmailService implements GmailSource {
     this.broker = new GmailBroker({
       dir: options.paths.brokerDir,
       platform: options.platform,
-      answer: (mode, request, signal) => this.answerRead(mode, request, signal),
+      answer: (session, request, signal) => this.answer(session, request, signal),
     });
   }
 
@@ -240,8 +261,8 @@ export class GmailService implements GmailSource {
   }
 
   /**
-   * Always allow on a Chat web card: the setting turns off and is saved, connected or not (Connect sets it on again).
-   * Throws when it could not be saved; the setting then stays on.
+   * Always allow on a Chat web card: the setting turns off and is saved, connected or not (the first account added
+   * sets it on again). Throws when it could not be saved; the setting then stays on.
    */
   async allowWebAlways(): Promise<GmailState> {
     await this.start();
@@ -260,24 +281,28 @@ export class GmailService implements GmailSource {
   }
 
   serves(mode: ChatMode): boolean {
-    if (this.closed) return false;
-    if (this.status() !== 'connected' || this.refreshToken === null || !grants(this.settings.scopes).canRead) {
-      return false;
-    }
-    return mode === 'chat' ? this.settings.useInChat : this.settings.useInWork;
+    return this.accounts(mode).length > 0;
+  }
+
+  /** The accounts a session of `mode` reaches now: connected, a token in memory, can read, and on for the mode. */
+  accounts(mode: ChatMode): string[] {
+    if (this.closed) return [];
+    return this.held()
+      .filter((entry) => this.isOn(entry, mode))
+      .map((entry) => entry.email);
   }
 
   async fresh(): Promise<void> {
     await this.start().catch(() => {});
     if (!this.servesAny()) return;
     await this.broker.listen();
-    if (this.accessLeft() > FRESH_MARGIN_MS) return;
+    if (this.dueAccounts(FRESH_MARGIN_MS).length === 0) return;
     let timer: ReturnType<typeof setTimeout> | null = null;
     const budget = new Promise<void>((resolve) => {
       timer = setTimeout(resolve, FRESH_WAIT_MS);
     });
     const refresh = this.exclusive(async () => {
-      if (this.servesAny() && this.accessLeft() <= FRESH_MARGIN_MS) await this.refreshNow();
+      for (const email of this.dueAccounts(FRESH_MARGIN_MS)) await this.refreshNow(email);
     }).catch(() => {});
     try {
       await Promise.race([refresh, budget]);
@@ -288,72 +313,81 @@ export class GmailService implements GmailSource {
 
   secretNeedles(): string[] {
     const needles = new Set([...this.retired, ...this.broker.liveKeys()]);
-    if (this.refreshToken !== null) needles.add(this.refreshToken);
-    if (this.access !== null) needles.add(this.access.token);
+    for (const live of this.live.values()) {
+      if (live.refreshToken !== null) needles.add(live.refreshToken);
+      if (live.access !== null) needles.add(live.access.token);
+    }
     if (this.opts.client !== null) needles.add(this.opts.client.secret);
     return [...needles];
   }
 
   state(): GmailState {
-    const status = this.status();
-    const s = this.settings;
-    const held = status === 'connected' || status === 'keychain-error';
-    const g = grants(s.scopes);
     const sign = this.signIn;
+    const available = this.opts.client !== null;
     return {
-      status,
-      email: held || status === 'access-ended' ? s.email : null,
-      canRead: held && g.canRead,
-      canSend: held && g.canSend,
-      checkedAt: held ? s.checkedAt : null,
-      useInChat: held && s.useInChat,
-      useInWork: held && s.useInWork,
-      askBeforeWeb: s.askBeforeWeb,
+      status: this.status(),
+      accounts: available ? this.held().map((entry) => this.accountState(entry)) : [],
+      askBeforeWeb: this.settings.askBeforeWeb,
       signIn:
         sign === null
           ? null
-          : { purpose: sign.purpose, authUrl: sign.url, startedAt: sign.startedAt, expiresAt: sign.expiresAt },
+          : {
+              purpose: sign.purpose,
+              account: sign.account,
+              authUrl: sign.url,
+              startedAt: sign.startedAt,
+              expiresAt: sign.expiresAt,
+            },
       lastSignIn: this.lastSignIn === null ? null : { ...this.lastSignIn },
-      cleanupPending: s.cleanup,
+      cleanupPending: this.settings.accounts.some((entry) => entry.cleanup),
       sendsEnded: this.sendsEnded,
     };
   }
 
   // ── routes ────────────────────────────────────────────────────────────────────────────────────────────────────
 
-  /** `GET /api/gmail`. While the Keychain is marked down, it is read again first (bounded). */
+  /** `GET /api/gmail`. While the Keychain is marked down for an account, it is read again first (bounded). */
   async read(): Promise<GmailState> {
     await this.start();
-    if (this.keychain === 'down' && this.settings.connected) {
-      await this.exclusive(() => this.loadRefreshToken());
+    if (this.keychainDown().length > 0) {
+      await this.exclusive(async () => {
+        for (const email of this.keychainDown()) await this.loadRefreshToken(email);
+      });
     }
     return this.state();
   }
 
-  /** `POST /api/gmail/connect` and `POST /api/gmail/allow-send`: opens a sign-in, or the one already open. */
-  async connect(purpose: GmailSignInPurpose): Promise<GmailSignInReply> {
+  /**
+   * `POST /api/gmail/connect` (Add, or `account`: sign that account in again) and `POST /api/gmail/allow-send`
+   * (`account`): opens a sign-in, or the one already open.
+   */
+  async connect(purpose: GmailSignInPurpose, account: string | null = null): Promise<GmailSignInReply> {
     await this.start();
     const client = this.opts.client;
     if (client === null) throw sendError('gmail-unavailable');
     return this.exclusive(async () => {
       if (purpose === 'allow-send') {
-        if (this.status() !== 'connected') throw sendError('not-connected');
-        if (grants(this.settings.scopes).canSend) throw ApiError.conflict('Gmail can send already.', 'send-allowed');
-      } else if (this.settings.connected) {
-        throw ApiError.conflict('Gmail is connected already.', 'connected');
-      } else if (this.settings.cleanup && !(await this.runCleanup(null))) {
-        // The new sign-in would take the Keychain item that still holds the last account's grant.
-        throw new ApiError(
-          'E_UNAVAILABLE',
-          'Portato could not finish disconnecting the last Gmail account. Try again.',
-          'cleanup-pending',
-        );
+        const entry = account === null ? undefined : this.entry(account);
+        if (entry === undefined || this.accountStatus(entry) !== 'connected') throw sendError('not-connected');
+        if (grants(entry.scopes).canSend) throw ApiError.conflict('Gmail can send already.', 'send-allowed');
+      } else if (account !== null) {
+        if (this.entry(account) === undefined) throw sendError('not-connected');
+      } else {
+        if (this.held().length >= GMAIL_ACCOUNTS_MAX) throw accountsFullError();
+        // An Add may come back with an account whose Disconnect is still pending: its revoke would end the new grant.
+        if (!(await this.runCleanups())) {
+          throw new ApiError(
+            'E_UNAVAILABLE',
+            'Portato could not finish disconnecting a Gmail account. Try again.',
+            'cleanup-pending',
+          );
+        }
       }
-      if (this.signIn?.purpose === purpose) return this.reply(this.signIn);
+      if (this.signIn?.purpose === purpose && this.signIn.account === account) return this.reply(this.signIn);
       // The store must take the token before Google is asked for one: with no store (Linux without a Secret
       // Service, a locked or missing default collection) the sign-in ends here, and the browser never opens.
       if ((await this.race(() => this.opts.secrets.probe())).kind !== 'value') {
-        this.lastSignIn = { purpose, outcome: 'keychain', at: this.now() };
+        this.lastSignIn = { purpose, outcome: 'keychain', account, at: this.now() };
         this.hooks.stateChanged();
         throw sendError('keychain-unavailable');
       }
@@ -370,13 +404,8 @@ export class GmailService implements GmailSource {
       const signInMs = this.opts.signInMs ?? SIGN_IN_MS;
       const sign: ActiveSignIn = {
         purpose,
-        url: authUrl({
-          clientId: client.id,
-          redirectUri: loopback.redirectUri,
-          pkce,
-          purpose,
-          loginHint: purpose === 'allow-send' ? this.settings.email : null,
-        }),
+        account,
+        url: authUrl({ clientId: client.id, redirectUri: loopback.redirectUri, pkce, purpose, loginHint: account }),
         pkce,
         loopback,
         startedAt,
@@ -419,15 +448,23 @@ export class GmailService implements GmailSource {
     });
   }
 
-  /** `PUT /api/gmail/switches`. */
+  /** `PUT /api/gmail/switches`: one account's switches, every account's (no `account`), and the web setting. */
   async setSwitches(input: GmailSwitchesInput): Promise<GmailState> {
     await this.start();
     return this.exclusive(async () => {
-      if (!this.settings.connected) throw sendError('not-connected');
-      const before = { chat: this.serves('chat'), work: this.serves('work') };
-      const previous = { ...this.settings };
-      if (input.useInChat !== undefined) this.settings.useInChat = input.useInChat;
-      if (input.useInWork !== undefined) this.settings.useInWork = input.useInWork;
+      if (this.held().length === 0) throw sendError('not-connected');
+      let targets = this.held().filter((entry) => !entry.ended);
+      if (input.account !== undefined) {
+        const entry = this.entry(input.account);
+        if (entry === undefined) throw sendError('not-connected');
+        targets = entry.ended ? [] : [entry];
+      }
+      const before = this.servedKey();
+      const previous = this.snapshot();
+      for (const entry of targets) {
+        if (input.useInChat !== undefined) entry.useInChat = input.useInChat;
+        if (input.useInWork !== undefined) entry.useInWork = input.useInWork;
+      }
       if (input.askBeforeWeb !== undefined) this.settings.askBeforeWeb = input.askBeforeWeb;
       try {
         await writeGmailSettings(this.opts.paths.settings, this.settings);
@@ -435,45 +472,45 @@ export class GmailService implements GmailSource {
         this.settings = previous;
         throw new ApiError('E_INTERNAL', 'The Gmail setting could not be saved.');
       }
-      if (this.servesAny() && this.accessLeft() <= FRESH_MARGIN_MS) await this.refreshNow();
-      else {
-        this.syncKeys();
-        this.scheduleRefresh(this.opts.refreshEveryMs ?? REFRESH_EVERY_MS);
-      }
-      if (before.chat !== this.serves('chat') || before.work !== this.serves('work')) this.servedChanged();
+      for (const email of this.dueAccounts(FRESH_MARGIN_MS)) await this.refreshNow(email);
+      for (const entry of this.held()) this.scheduleRefresh(entry.email, this.opts.refreshEveryMs ?? REFRESH_EVERY_MS);
+      this.afterServed(before);
       this.hooks.stateChanged();
       return this.state();
     });
   }
 
   /**
-   * `POST /api/gmail/disconnect`: Gmail turns off and that is saved first (with a pending cleanup), and the token
-   * file goes; then Google is asked to end the grant and the Keychain item is deleted. What of that could not finish
-   * stays pending (`cleanupPending`) and is tried again at start and on the next Disconnect or Connect; the refresh
+   * `POST /api/gmail/disconnect`: the account turns off and that is saved first (as a pending cleanup), and its keys
+   * stop reaching it; then Google is asked to end its grant and its Keychain item is deleted. What of that could not
+   * finish stays pending (`cleanupPending`) and is tried again at start and on the next Disconnect or Add; the refresh
    * token stays in the Keychain until Google has ended the grant, and is never used again. Mail the conversations
-   * show stays.
+   * show stays. Without `account`, only the pending cleanups run.
    */
-  async disconnect(): Promise<GmailState> {
+  async disconnect(account: string | null): Promise<GmailState> {
     await this.start();
     return this.exclusive(async () => {
-      if (this.signIn !== null) this.finish(this.signIn, 'cancelled', true);
-      let token: string | null = null;
-      if (this.settings.connected) {
-        token = this.refreshToken;
-        const wasServed = this.servesAny();
-        this.clearTimers();
-        this.setRefresh(null);
-        this.setAccess(null, 0);
-        this.settings = { ...defaultGmailSettings(), cleanup: true };
-        await writeGmailSettings(this.opts.paths.settings, this.settings).catch(() => {});
-        this.broker.revokeWhere(() => true);
-        if (wasServed) this.servedChanged();
-        this.hooks.stateChanged();
-      } else if (this.settings.ended) {
-        this.settings = { ...this.settings, ended: false, email: null };
-        await writeGmailSettings(this.opts.paths.settings, this.settings).catch(() => {});
+      const id = account === null ? null : accountId(account);
+      if (account !== null && (id === null || !this.settings.accounts.some((a) => a.email === id))) {
+        throw sendError('not-connected');
       }
-      if (this.settings.cleanup) await this.runCleanup(token);
+      if (this.signIn !== null) this.finish(this.signIn, 'cancelled', true);
+      const entry = id === null ? undefined : this.entry(id);
+      let token: string | null = null;
+      if (entry !== undefined) {
+        const before = this.servedKey();
+        token = this.live.get(entry.email)?.refreshToken ?? null;
+        this.forget(entry.email);
+        this.settings.accounts = this.settings.accounts.map((a) =>
+          a.email === entry.email ? { ...a, cleanup: true, ended: false, useInChat: false, useInWork: false } : a,
+        );
+        if (this.held().length === 0) this.settings.askBeforeWeb = true;
+        await writeGmailSettings(this.opts.paths.settings, this.settings).catch(() => {});
+        this.afterServed(before);
+        this.hooks.stateChanged();
+      }
+      if (id !== null) await this.runCleanup(id, token);
+      await this.runCleanups();
       this.hooks.stateChanged();
       return this.state();
     });
@@ -519,8 +556,9 @@ export class GmailService implements GmailSource {
   }
 
   /**
-   * `POST …/drafts/:call/send`, after the page's own Undo countdown: one `messages.send`, as a reply when the draft
-   * names a thread Portato can read. The result is recorded against the conversation and the call.
+   * `POST …/drafts/:call/send`, after the page's own Undo countdown: one `messages.send` from the draft's account, as
+   * a reply when the draft names a thread that account can read. The result is recorded against the conversation and
+   * the call, with the account.
    */
   send(conversationId: string, callId: string, input: GmailSendInput): Promise<GmailDraftReply> {
     return this.track(this.holding(conversationId, callId, 'send', () => this.sendNow(conversationId, callId, input)));
@@ -593,16 +631,18 @@ export class GmailService implements GmailSource {
     if (existing?.state === 'sent') throw sendError('already-sent');
     if (existing?.state === 'discarded') throw sendError('discarded');
     if (existing?.state === 'unknown') throw sendError('delivery-unknown');
-    this.assertCanSend();
+    const account = accountId(input.account);
+    if (account === null) throw sendError('not-connected');
+    this.assertCanSend(account);
     const to = parseMailboxes(input.to);
     const cc = parseMailboxes(input.cc ?? '');
     if (to === null || to.length === 0 || cc === null) throw sendError('bad-address');
-    const token = await this.exclusive(() => this.accessNow());
+    const token = await this.exclusive(() => this.accessNow(account));
     const threadId = input.threadId !== undefined && isGmailId(input.threadId) ? input.threadId : null;
-    const replyTo =
-      threadId !== null && grants(this.settings.scopes).canRead ? await this.replyTo(token, threadId) : null;
+    const canRead = grants(this.entry(account)?.scopes ?? []).canRead;
+    const replyTo = threadId !== null && canRead ? await this.replyTo(token, threadId) : null;
     const raw = rawMessage({
-      from: this.settings.email,
+      from: account,
       to,
       cc,
       subject: input.subject,
@@ -611,7 +651,7 @@ export class GmailService implements GmailSource {
       date: new Date(this.now()),
     });
     const body = replyTo === null ? { raw } : { raw, threadId: replyTo.threadId };
-    const fields = { to: input.to, cc: input.cc ?? '', subject: input.subject, body: input.body };
+    const fields = { account, to: input.to, cc: input.cc ?? '', subject: input.subject, body: input.body };
     if (this.closed) throw sendError('unreachable');
     await this.drafts
       .put(conversationId, callId, { state: 'unknown', ...fields, at: this.now() })
@@ -628,8 +668,9 @@ export class GmailService implements GmailSource {
       let again: string;
       try {
         again = await this.exclusive(async () => {
-          this.setAccess(null, 0);
-          return this.accessNow();
+          const live = this.live.get(account);
+          if (live !== undefined) this.setAccess(live, null, 0);
+          return this.accessNow(account);
         });
       } catch (error) {
         await this.reopenRefused(conversationId, callId);
@@ -666,7 +707,7 @@ export class GmailService implements GmailSource {
   }
 
   /**
-   * The app quits. First the token file goes and no session is handed it again; then every request to Google is
+   * The app quits. First the endpoint closes and no session is handed a key again; then every request to Google is
    * aborted (a refresh, a token exchange, a revoke, a Send), so the queue ends at once, not after Google's 20 s; then
    * the queued steps, the routes and the draft writes end. Nothing of Gmail writes after this resolves.
    */
@@ -695,35 +736,130 @@ export class GmailService implements GmailSource {
     return this.drafts.remove(conversationId).catch(() => {});
   }
 
-  /** First use: settings, then (when connected) the refresh token from the Keychain and a fresh access token. */
+  /**
+   * First use: settings, then each connected account's refresh token from the Keychain and a fresh access token. A
+   * settings file of the single-account build ends that build's sign-in first (best effort) and starts empty.
+   */
   start(): Promise<void> {
     this.started ??= this.exclusive(async () => {
-      this.settings = await readGmailSettings(this.opts.paths.settings);
-      if (this.opts.client === null || !this.settings.connected) {
-        if (this.settings.cleanup) void this.exclusive(() => this.runCleanup(null)).catch(() => {});
-        return;
+      const read = await readGmailSettings(this.opts.paths.settings);
+      this.settings = read.settings;
+      if (read.legacy) await this.resetLegacy();
+      for (const entry of this.held()) this.live.set(entry.email, newLive());
+      if (this.settings.accounts.some((entry) => entry.cleanup)) {
+        void this.exclusive(() => this.runCleanups()).catch(() => {});
       }
-      await this.loadRefreshToken();
+      if (this.opts.client === null) return;
+      for (const entry of this.held()) if (!entry.ended) await this.loadRefreshToken(entry.email);
     });
     return this.started;
   }
 
   // ── internals ─────────────────────────────────────────────────────────────────────────────────────────────────
 
+  /**
+   * Under the lock: the single-account build's sign-in is asked to end at Google and its Keychain item is deleted, each
+   * once and best effort, and the file starts over empty. Nothing of it is kept or tried again.
+   */
+  private async resetLegacy(): Promise<void> {
+    const read = await this.race(() => this.opts.secrets.get(GMAIL_LEGACY_ACCOUNT));
+    if (read.kind === 'value' && read.value !== null) {
+      const token = read.value;
+      this.retired.add(token);
+      await revokeToken(token, this.oauthDeps()).catch(() => false);
+    }
+    await this.race(() => this.opts.secrets.delete(GMAIL_LEGACY_ACCOUNT));
+    this.settings = defaultGmailSettings();
+    await writeGmailSettings(this.opts.paths.settings, this.settings).catch(() => {});
+  }
+
+  /** Every entry that is an account (not only a pending cleanup), in add order. */
+  private held(): GmailAccountSettings[] {
+    return this.settings.accounts.filter(isAccount);
+  }
+
+  private entry(email: string): GmailAccountSettings | undefined {
+    const id = accountId(email);
+    return id === null ? undefined : this.held().find((entry) => entry.email === id);
+  }
+
+  private accountStatus(entry: GmailAccountSettings): GmailAccountStatus {
+    if (entry.ended) return 'access-ended';
+    const live = this.live.get(entry.email);
+    return live !== undefined && live.keychain === 'down' && live.refreshToken === null
+      ? 'keychain-error'
+      : 'connected';
+  }
+
+  private accountState(entry: GmailAccountSettings): GmailAccount {
+    const status = this.accountStatus(entry);
+    const g = grants(entry.scopes);
+    const held = status !== 'access-ended';
+    return {
+      email: entry.email,
+      status,
+      canRead: held && g.canRead,
+      canSend: held && g.canSend,
+      checkedAt: held ? entry.checkedAt : null,
+      useInChat: held && entry.useInChat,
+      useInWork: held && entry.useInWork,
+      addedAt: entry.addedAt,
+    };
+  }
+
+  private isOn(entry: GmailAccountSettings, mode: ChatMode): boolean {
+    if (this.opts.client === null || this.accountStatus(entry) !== 'connected') return false;
+    if ((this.live.get(entry.email)?.refreshToken ?? null) === null || !grants(entry.scopes).canRead) return false;
+    return mode === 'chat' ? entry.useInChat : entry.useInWork;
+  }
+
   private status(): GmailStatus {
     if (this.opts.client === null) return 'unavailable';
-    if (this.settings.connected)
-      return this.keychain === 'down' && this.refreshToken === null ? 'keychain-error' : 'connected';
+    const statuses = this.held().map((entry) => this.accountStatus(entry));
+    if (statuses.includes('connected')) return 'connected';
     if (this.signIn?.purpose === 'connect') return 'connecting';
-    return this.settings.ended ? 'access-ended' : 'not-connected';
+    if (statuses.includes('keychain-error')) return 'keychain-error';
+    if (statuses.includes('access-ended')) return 'access-ended';
+    return 'not-connected';
   }
 
   private servesAny(): boolean {
     return this.serves('chat') || this.serves('work');
   }
 
-  private accessLeft(): number {
-    return this.access === null ? 0 : this.access.expiresAt - this.now();
+  /** Which accounts each mode reaches: when it changes, sessions are told (keys, then a restart when idle). */
+  private servedKey(): string {
+    return `${this.accounts('chat').join(',')}\n${this.accounts('work').join(',')}`;
+  }
+
+  private afterServed(before: string): void {
+    if (this.servedKey() !== before) this.servedChanged();
+    else this.syncKeys();
+  }
+
+  /** The accounts on for a mode whose access token has `margin` or less left. */
+  private dueAccounts(margin: number): string[] {
+    const on = new Set([...this.accounts('chat'), ...this.accounts('work')]);
+    return [...on].filter((email) => this.accessLeft(email) <= margin);
+  }
+
+  private keychainDown(): string[] {
+    return this.held()
+      .filter((entry) => !entry.ended && this.live.get(entry.email)?.keychain === 'down')
+      .map((entry) => entry.email);
+  }
+
+  private accessLeft(email: string): number {
+    const access = this.live.get(email)?.access ?? null;
+    return access === null ? 0 : access.expiresAt - this.now();
+  }
+
+  /** A deep copy of the settings, to put back when a write fails. */
+  private snapshot(): GmailSettings {
+    return {
+      ...this.settings,
+      accounts: this.settings.accounts.map((a) => ({ ...a, scopes: [...a.scopes] })),
+    };
   }
 
   private reply(sign: ActiveSignIn): GmailSignInReply {
@@ -748,13 +884,18 @@ export class GmailService implements GmailSource {
   }
 
   /** Ends a sign-in with its outcome. `close`: the listener is dropped (a cancel, a timeout); else it ends itself. */
-  private finish(sign: ActiveSignIn, outcome: GmailSignInOutcome, close: boolean): void {
+  private finish(
+    sign: ActiveSignIn,
+    outcome: GmailSignInOutcome,
+    close: boolean,
+    account: string | null = sign.account,
+  ): void {
     if (this.signIn !== sign) return;
     this.signIn = null;
     if (sign.timer !== null) clearTimeout(sign.timer);
     sign.abort.abort();
     if (close) sign.loopback.close();
-    this.lastSignIn = { purpose: sign.purpose, outcome, at: this.now() };
+    this.lastSignIn = { purpose: sign.purpose, outcome, account, at: this.now() };
     this.hooks.stateChanged();
   }
 
@@ -765,27 +906,56 @@ export class GmailService implements GmailSource {
     return this.exclusive(async (): Promise<CallbackAnswer> => {
       if (sign === null || this.signIn !== sign) return 'failed';
       if (sign.timer !== null) clearTimeout(sign.timer);
-      const outcome = query.kind === 'error' ? query.outcome : await this.complete(sign, query.code);
-      this.finish(sign, outcome, false);
-      if (outcome !== 'connected' && outcome !== 'send-allowed') return 'failed';
+      const ended =
+        query.kind === 'error'
+          ? { outcome: query.outcome, account: sign.account }
+          : await this.complete(sign, query.code);
+      this.finish(sign, ended.outcome, false, ended.account);
+      if (ended.outcome !== 'connected' && ended.outcome !== 'send-allowed') return 'failed';
       try {
         this.opts.focusApp?.();
       } catch {
         // MAIN is gone; the page shows the state when it comes back.
       }
-      return outcome;
+      return ended.outcome;
     });
   }
 
   /**
-   * The code for tokens, the account, the Keychain, the settings. Anything that fails changes nothing that was. The
-   * granted scopes are the ones Google's answer names, never the ones asked for. Allow sending asks for both scopes
-   * again (Google has no incremental authorization for desktop apps) and keeps the new grant only when its profile is
-   * the connected account. A sign-in that a Cancel, a timeout or quit ended while Google answered writes nothing.
+   * A grant this sign-in got and does not keep is asked to end at Google, in the background. Revoking ends the whole
+   * grant of this client and Google account, so a grant of an account Portato holds is never revoked: when the
+   * account is not known yet, its profile is read first, and a grant whose account cannot be told is left alone
+   * while any account is held.
    */
-  private async complete(sign: ActiveSignIn, code: string): Promise<GmailSignInOutcome> {
+  private dropGrant(grant: TokenGrant, email: string | null): void {
+    const token = grant.refreshToken ?? grant.accessToken;
+    void (async () => {
+      let who = email;
+      if (who === null && this.held().length > 0) {
+        const answered = await this.profile(grant.accessToken, this.life.signal);
+        who = answered === null ? null : accountId(answered.email);
+        if (who === null) return;
+      }
+      if (who !== null && this.entry(who) !== undefined) return;
+      await revokeToken(token, this.oauthDeps());
+    })().catch(() => {});
+  }
+
+  /**
+   * The code for tokens, the account, the Keychain, the settings. Anything that fails changes nothing that was. The
+   * granted scopes are the ones Google's answer names, never the ones asked for. Allow sending and a sign-in again
+   * keep the new grant only when its profile is the account they were for; an Add of an account Portato holds
+   * replaces that account's tokens and scopes. A sign-in that a Cancel, a timeout or quit ended while Google answered
+   * writes nothing.
+   */
+  private async complete(
+    sign: ActiveSignIn,
+    code: string,
+  ): Promise<{ outcome: GmailSignInOutcome; account: string | null }> {
+    const target = sign.account;
+    const end = (outcome: GmailSignInOutcome, account: string | null = target) => ({ outcome, account });
     const client = this.opts.client;
-    if (client === null) return 'failed';
+    if (client === null) return end('failed');
     const live = (): boolean => this.signIn === sign && !this.closed;
     const signal = AbortSignal.any([sign.abort.signal, this.life.signal]);
     const result = await exchangeCode(
@@ -793,110 +963,126 @@ export class GmailService implements GmailSource {
       this.oauthDeps(signal),
     );
     const connect = sign.purpose === 'connect';
-    if (result.kind !== 'ok') return live() ? 'failed' : 'cancelled';
+    if (result.kind !== 'ok') return end(live() ? 'failed' : 'cancelled');
     const grant = result.grant;
-    // Revoking ends the whole grant of this client and account: never done for Allow sending on the connected one.
-    const revokeNew = (): void => {
-      void revokeToken(grant.refreshToken ?? grant.accessToken, this.oauthDeps()).catch(() => false);
-    };
     if (!live()) {
-      if (connect) revokeNew();
-      return 'cancelled';
+      this.dropGrant(grant, null);
+      return end('cancelled');
     }
     if (grant.scopes === null) {
-      if (connect) revokeNew();
-      return 'failed';
+      this.dropGrant(grant, null);
+      return end('failed');
     }
     const scopes = grant.scopes;
     const g = grants(scopes);
-    if (connect && !g.canRead && !g.canSend) {
-      revokeNew();
-      return 'refused';
+    if (connect && !g.canRead) {
+      this.dropGrant(grant, null);
+      return end('refused');
     }
-    if (!connect && (!g.canSend || !g.canRead)) return 'refused';
-    if (grant.refreshToken === null) return 'failed';
+    if (!connect && (!g.canSend || !g.canRead)) return end('refused');
+    if (grant.refreshToken === null) return end('failed');
     const answered = await this.profile(grant.accessToken, signal);
     if (!live()) {
-      if (connect) revokeNew();
-      return 'cancelled';
+      this.dropGrant(grant, null);
+      return end('cancelled');
     }
-    if (answered === null) {
-      if (connect) revokeNew();
-      return 'failed';
+    const email = answered === null ? null : accountId(answered.email);
+    if (email === null) {
+      this.dropGrant(grant, null);
+      return end('failed');
     }
-    const profile = answered.email;
-    const known = this.settings.email;
-    if (!connect) {
-      if (profile === null || known === null) return 'failed';
-      if (profile.toLowerCase() !== known.toLowerCase()) {
-        revokeNew();
-        return 'wrong-account';
-      }
+    if (target !== null && email !== target) {
+      this.dropGrant(grant, email);
+      return end('wrong-account');
+    }
+    const existing = this.entry(email);
+    if (existing === undefined && this.held().length >= GMAIL_ACCOUNTS_MAX) {
+      this.dropGrant(grant, email);
+      return end('failed', email);
     }
     // From here only local writes: a Cancel waits for them.
     sign.committing = true;
+    const before = this.servedKey();
+    const item = gmailKeychainAccount(email);
     const newToken = grant.refreshToken;
-    const write = await this.race(() => this.opts.secrets.set(newToken));
+    const write = await this.race(() => this.opts.secrets.set(item, newToken));
     if (write.kind !== 'value') {
-      this.keychain = 'down';
-      if (connect) revokeNew();
-      return 'keychain';
+      const known = this.live.get(email);
+      if (known !== undefined) known.keychain = 'down';
+      if (existing === undefined) this.dropGrant(grant, email);
+      return end('keychain', email);
     }
-    this.keychain = 'ok';
-    const previous = { ...this.settings };
-    this.settings = connect
-      ? {
-          version: 1,
-          connected: true,
-          ended: false,
-          email: profile,
-          scopes,
-          checkedAt: this.now(),
-          useInChat: true,
-          useInWork: true,
-          askBeforeWeb: true,
-          cleanup: false,
-        }
-      : { ...this.settings, scopes, checkedAt: this.now() };
+    const previous = this.snapshot();
+    const now = this.now();
+    if (existing === undefined) {
+      if (this.held().length === 0) this.settings.askBeforeWeb = true;
+      this.settings.accounts.push({
+        email,
+        scopes,
+        checkedAt: now,
+        useInChat: true,
+        useInWork: true,
+        ended: false,
+        cleanup: false,
+        addedAt: now,
+      });
+    } else {
+      const wasEnded = existing.ended;
+      existing.scopes = scopes;
+      existing.checkedAt = now;
+      existing.ended = false;
+      if (wasEnded) {
+        existing.useInChat = true;
+        existing.useInWork = true;
+      }
+    }
     try {
       await writeGmailSettings(this.opts.paths.settings, this.settings);
     } catch {
       this.settings = previous;
-      if (connect) {
-        await this.race(() => this.opts.secrets.delete());
-        revokeNew();
-      } else if (this.refreshToken !== null) {
-        const old = this.refreshToken;
-        await this.race(() => this.opts.secrets.set(old));
+      const old = this.live.get(email)?.refreshToken ?? null;
+      if (existing === undefined) {
+        await this.race(() => this.opts.secrets.delete(item));
+        this.dropGrant(grant, email);
+      } else if (old !== null) {
+        await this.race(() => this.opts.secrets.set(item, old));
       }
-      return 'failed';
+      return end('failed', email);
     }
-    this.setRefresh(newToken);
-    this.setAccess(grant.accessToken, grant.expiresAt);
-    this.syncKeys();
-    this.scheduleRefresh(this.opts.refreshEveryMs ?? REFRESH_EVERY_MS);
-    this.servedChanged();
-    return connect ? 'connected' : 'send-allowed';
+    const account = this.live.get(email) ?? newLive();
+    this.live.set(email, account);
+    account.keychain = 'ok';
+    this.setRefresh(account, newToken);
+    this.setAccess(account, grant.accessToken, grant.expiresAt);
+    this.scheduleRefresh(email, this.opts.refreshEveryMs ?? REFRESH_EVERY_MS);
+    this.afterServed(before);
+    return end(connect ? 'connected' : 'send-allowed', email);
   }
 
   /**
-   * Under the lock: the cleanup a Disconnect left. Google is asked to end the grant of `known` or of the token the
-   * Keychain still holds, then the item is deleted, then the settings say it is done. True when nothing is pending.
+   * Under the lock: the cleanup a Disconnect left for one address. Google is asked to end the grant of `known` or of
+   * the token the Keychain still holds, then the item is deleted, then the settings drop the entry. True when nothing
+   * is pending for it.
    */
-  private async runCleanup(known: string | null): Promise<boolean> {
-    if (!this.settings.cleanup) return true;
+  private async runCleanup(email: string, known: string | null): Promise<boolean> {
+    const pending = this.settings.accounts.find((a) => a.email === email && a.cleanup);
+    if (pending === undefined) return true;
     if (this.closed) return false;
+    const item = gmailKeychainAccount(email);
     let token = known;
     if (token === null) {
-      const read = await this.race(() => this.opts.secrets.get());
+      const read = await this.race(() => this.opts.secrets.get(item));
       if (read.kind !== 'value') return false;
       token = read.value;
     }
     if (token !== null) {
       if (!(await revokeToken(token, this.oauthDeps()).catch(() => false))) return false;
-      if ((await this.race(() => this.opts.secrets.delete())).kind !== 'value') return false;
+      if ((await this.race(() => this.opts.secrets.delete(item))).kind !== 'value') return false;
     }
-    const next: GmailSettings = { ...this.settings, cleanup: false };
+    const next: GmailSettings = {
+      ...this.settings,
+      accounts: this.settings.accounts.filter((a) => a !== pending),
+    };
     try {
       await writeGmailSettings(this.opts.paths.settings, next);
     } catch {
@@ -907,6 +1093,15 @@ export class GmailService implements GmailSource {
     return true;
   }
 
+  /** Under the lock: every pending cleanup. True when none is left. */
+  private async runCleanups(): Promise<boolean> {
+    let done = true;
+    for (const entry of this.settings.accounts.filter((a) => a.cleanup)) {
+      if (!(await this.runCleanup(entry.email, null))) done = false;
+    }
+    return done;
+  }
+
   /** The account's address (null when Gmail refused it: no read scope), or null when Gmail did not answer. */
   private async profile(token: string, signal: AbortSignal): Promise<{ email: string | null } | null> {
     const reply = await this.gmailCall(token, 'GET', '/gmail/v1/users/me/profile', [], undefined, signal);
@@ -914,79 +1109,86 @@ export class GmailService implements GmailSource {
     if (reply.status === 403) return { email: null };
     if (reply.status !== 200) return null;
     const email = record(reply.json)?.emailAddress;
-    return { email: isEmailText(email) ? email : null };
+    return { email: typeof email === 'string' ? email : null };
   }
 
-  /** Under the lock: the Keychain read of a connected account. */
-  private async loadRefreshToken(): Promise<void> {
-    const read = await this.race(() => this.opts.secrets.get());
+  /** Under the lock: the Keychain read of one connected account. */
+  private async loadRefreshToken(email: string): Promise<void> {
+    const account = this.live.get(email);
+    if (account === undefined || this.entry(email) === undefined) return;
+    const before = this.servedKey();
+    const read = await this.race(() => this.opts.secrets.get(gmailKeychainAccount(email)));
     if (read.kind !== 'value') {
-      this.keychain = 'down';
+      account.keychain = 'down';
       this.scheduleKeychainRetry();
       this.hooks.stateChanged();
       return;
     }
-    this.keychain = 'ok';
-    if (this.keychainTimer !== null) clearTimeout(this.keychainTimer);
-    this.keychainTimer = null;
+    account.keychain = 'ok';
     if (read.value === null) {
-      await this.endAccess(false);
+      await this.endAccess(email, false);
       return;
     }
-    this.setRefresh(read.value);
-    this.servedChanged();
+    this.setRefresh(account, read.value);
+    this.afterServed(before);
     this.hooks.stateChanged();
-    this.scheduleRefresh(0);
+    this.scheduleRefresh(email, 0);
   }
 
-  /** Under the lock: a new access token, or the end of access. */
-  private async refreshNow(): Promise<'ok' | 'ended' | 'failed'> {
+  /** Under the lock: a new access token for one account, or the end of its access. */
+  private async refreshNow(email: string): Promise<'ok' | 'ended' | 'failed'> {
     const client = this.opts.client;
-    const refresh = this.refreshToken;
-    if (this.closed || client === null || refresh === null || !this.settings.connected) return 'failed';
+    const account = this.live.get(email);
+    const entry = this.entry(email);
+    const refresh = account?.refreshToken ?? null;
+    if (this.closed || client === null || account === undefined || entry === undefined || entry.ended) return 'failed';
+    if (refresh === null) return 'failed';
     const result = await refreshAccess(client, refresh, this.oauthDeps());
+    if (this.entry(email) !== entry || account.refreshToken !== refresh) return 'failed';
     if (result.kind === 'invalid-grant') {
-      await this.endAccess(true);
+      await this.endAccess(email, true);
       return 'ended';
     }
     if (result.kind === 'failed') {
-      this.scheduleRefresh(this.opts.retryMs ?? RETRY_MS);
+      this.scheduleRefresh(email, this.opts.retryMs ?? RETRY_MS);
       return 'failed';
     }
-    const before = { chat: this.serves('chat'), work: this.serves('work') };
-    this.setAccess(result.grant.accessToken, result.grant.expiresAt);
-    if (result.grant.scopes !== null) this.settings.scopes = result.grant.scopes;
-    this.settings.checkedAt = this.now();
+    const before = this.servedKey();
+    this.setAccess(account, result.grant.accessToken, result.grant.expiresAt);
+    if (result.grant.scopes !== null) entry.scopes = result.grant.scopes;
+    entry.checkedAt = this.now();
     await writeGmailSettings(this.opts.paths.settings, this.settings).catch(() => {});
-    this.syncKeys();
-    this.scheduleRefresh(this.opts.refreshEveryMs ?? REFRESH_EVERY_MS);
-    if (before.chat !== this.serves('chat') || before.work !== this.serves('work')) this.servedChanged();
+    this.scheduleRefresh(email, this.opts.refreshEveryMs ?? REFRESH_EVERY_MS);
+    this.afterServed(before);
     this.hooks.stateChanged();
     return 'ok';
   }
 
-  /** Under the lock: a token for Send, refreshed when less than two minutes are left. */
-  private async accessNow(): Promise<string> {
-    this.assertCanSend();
-    if (this.access === null || this.accessLeft() < 2 * 60_000) {
-      const result = await this.refreshNow();
+  /** Under the lock: a token of `email` for Send, refreshed when less than two minutes are left. */
+  private async accessNow(email: string): Promise<string> {
+    this.assertCanSend(email);
+    const account = this.live.get(email);
+    if (account === undefined) throw sendError('not-connected');
+    if (account.access === null || this.accessLeft(email) < 2 * 60_000) {
+      const result = await this.refreshNow(email);
       if (result === 'ended') throw sendError('access-ended');
-      if (result === 'failed' || this.access === null) throw sendError('unreachable');
+      if (result === 'failed' || account.access === null) throw sendError('unreachable');
     }
-    return this.access.token;
+    return account.access.token;
   }
 
-  private assertCanSend(): void {
+  private assertCanSend(email: string): void {
     if (this.opts.client === null) throw sendError('gmail-unavailable');
-    const status = this.status();
+    const entry = this.entry(email);
+    if (entry === undefined) throw sendError('not-connected');
+    const status = this.accountStatus(entry);
     if (status === 'access-ended') throw sendError('access-ended');
     if (status === 'keychain-error') throw sendError('keychain-unavailable');
-    if (status !== 'connected' || this.refreshToken === null) {
-      throw sendError(
-        this.keychain === 'unknown' && this.settings.connected ? 'keychain-unavailable' : 'not-connected',
-      );
+    const account = this.live.get(email);
+    if (account === undefined || account.refreshToken === null) {
+      throw sendError(account?.keychain === 'unknown' ? 'keychain-unavailable' : 'not-connected');
     }
-    if (!grants(this.settings.scopes).canSend) throw sendError('read-only');
+    if (!grants(entry.scopes).canSend) throw sendError('read-only');
   }
 
   /**
@@ -1033,89 +1235,175 @@ export class GmailService implements GmailSource {
     });
   }
 
-  /** Under the lock: Google ended the grant. Gmail turns off; `dropKeychain` deletes the Keychain item. */
-  private async endAccess(dropKeychain: boolean): Promise<void> {
-    if (dropKeychain) await this.race(() => this.opts.secrets.delete());
-    const email = this.settings.email;
-    await this.clearAccount(true);
-    this.settings.email = email;
+  /**
+   * Under the lock: Google ended one account's grant. That account turns off and stays listed as ended until it is
+   * signed in again or disconnected; `dropKeychain` deletes its Keychain item. When no account is connected after it,
+   * "Ask before web search" is on again.
+   */
+  private async endAccess(email: string, dropKeychain: boolean): Promise<void> {
+    if (dropKeychain) await this.race(() => this.opts.secrets.delete(gmailKeychainAccount(email)));
+    const entry = this.entry(email);
+    if (entry === undefined) return;
+    const before = this.servedKey();
+    this.forget(email);
+    this.live.set(email, newLive());
+    entry.ended = true;
+    entry.useInChat = false;
+    entry.useInWork = false;
+    if (!this.held().some((a) => this.accountStatus(a) === 'connected')) this.settings.askBeforeWeb = true;
     await writeGmailSettings(this.opts.paths.settings, this.settings).catch(() => {});
+    this.afterServed(before);
     this.hooks.stateChanged();
   }
 
-  /** Under the lock: tokens forgotten (kept as needles), every key revoked, the settings back to their defaults. */
-  private async clearAccount(ended: boolean): Promise<void> {
-    const wasServed = this.servesAny();
-    this.clearTimers();
-    this.setRefresh(null);
-    this.setAccess(null, 0);
-    this.broker.revokeWhere(() => true);
-    this.settings = { ...defaultGmailSettings(), ended };
-    await writeGmailSettings(this.opts.paths.settings, this.settings).catch(() => {});
-    if (wasServed) this.servedChanged();
-    this.hooks.stateChanged();
+  /** One account's tokens forgotten (kept as needles) and its timer stopped. */
+  private forget(email: string): void {
+    const account = this.live.get(email);
+    if (account === undefined) return;
+    if (account.refreshTimer !== null) clearTimeout(account.refreshTimer);
+    account.refreshTimer = null;
+    this.setRefresh(account, null);
+    this.setAccess(account, null, 0);
+    this.live.delete(email);
   }
 
-  private setRefresh(token: string | null): void {
-    if (this.refreshToken !== null && this.refreshToken !== token) this.retired.add(this.refreshToken);
-    this.refreshToken = token;
+  private setRefresh(account: AccountLive, token: string | null): void {
+    if (account.refreshToken !== null && account.refreshToken !== token) this.retired.add(account.refreshToken);
+    account.refreshToken = token;
   }
 
-  private setAccess(token: string | null, expiresAt: number): void {
-    if (this.access !== null && this.access.token !== token) this.retired.add(this.access.token);
-    this.access = token === null ? null : { token, expiresAt };
+  private setAccess(account: AccountLive, token: string | null, expiresAt: number): void {
+    if (account.access !== null && account.access.token !== token) this.retired.add(account.access.token);
+    account.access = token === null ? null : { token, expiresAt };
   }
 
-  /** The keys of a mode Gmail is no longer on for are revoked: its sessions' `mlx_gmail` reads nothing more. */
+  /** The keys of a mode no account is on for any more are revoked: its sessions' `mlx_gmail` reads nothing more. */
   private syncKeys(): void {
     this.broker.revokeWhere((mode) => !this.serves(mode));
   }
 
-  /** Which modes get `mlx_gmail` changed: keys follow at once, then both agent hosts restart when idle. */
+  /** Which accounts a mode reaches changed: keys follow at once, then both agent hosts restart when idle. */
   private servedChanged(): void {
     this.syncKeys();
     this.hooks.servedChanged();
   }
 
   /**
-   * One read for a live key of `mode`, with the token in memory (refreshed first when less than two minutes are
-   * left). `signal` ends its Google calls: the client went, the budget ended, or the app quits.
+   * One call of a live key. The accounts are the ones on for the session's mode now, never the ones its prompt
+   * listed: an account turned off, ended or disconnected is not reached, also when the model names it, and every
+   * answer that has to pick one lists the accounts that are on. `signal` ends its Google calls.
    */
-  private async answerRead(mode: ChatMode, request: BrokerRequest, signal: AbortSignal): Promise<string> {
+  private async answer(session: BrokerSession, request: BrokerRequest, signal: AbortSignal): Promise<string> {
     await this.start().catch(() => {});
-    if (!this.serves(mode)) return formatErrorText('needs-token');
-    if (this.access === null || this.accessLeft() < READ_MARGIN_MS) {
-      const result = await this.exclusive(async () =>
-        this.servesAny() && (this.access === null || this.accessLeft() < READ_MARGIN_MS) ? this.refreshNow() : 'ok',
-      ).catch(() => 'failed' as const);
-      if (result === 'ended') return formatErrorText('needs-token');
-      if (result === 'failed') return formatErrorText('offline');
+    const on = this.accounts(session.mode);
+    if (on.length === 0) return formatErrorText('needs-token');
+    const several = on.length > 1;
+    if (request.tool === 'gmail_draft') return this.draftAccount(session, request, on);
+    const deps = { fetch: this.fetchFn(), baseUrl: this.opts.gmailBase ?? GMAIL_ORIGIN };
+    const callSignal = AbortSignal.any([signal, this.life.signal]);
+    if (request.tool === 'gmail_read') {
+      const account = request.account ?? (several ? null : on[0]!);
+      if (account === null) return formatErrorText('needs-account', on);
+      if (!on.includes(account)) return formatErrorText('unknown-account', on);
+      const token = await this.readToken(account);
+      if (typeof token !== 'string') return formatErrorText(token.error);
+      const text = await readThreadText(token, request.threadId, several ? account : null, {
+        ...deps,
+        signal: callSignal,
+      });
+      if (!this.accounts(session.mode).includes(account)) return formatErrorText('needs-token');
+      if (text.startsWith('GMAIL_THREAD ')) session.remember(request.threadId, account);
+      return text;
     }
-    const token = this.access?.token ?? null;
-    if (token === null || !this.serves(mode)) return formatErrorText('needs-token');
-    return readMail(request, token, {
-      fetch: this.fetchFn(),
-      baseUrl: this.opts.gmailBase ?? GMAIL_ORIGIN,
-      signal: AbortSignal.any([signal, this.life.signal]),
-    });
+    if (request.account !== null && !on.includes(request.account)) return formatErrorText('unknown-account', on);
+    const targets = request.account === null ? on : [request.account];
+    const each = Math.ceil(request.max / targets.length);
+    const answers = await Promise.all(
+      targets.map(async (account): Promise<{ account: string; hits: SearchHit[] | { error: GmailErrorCode } }> => {
+        const token = await this.readToken(account);
+        if (typeof token !== 'string') return { account, hits: token };
+        return { account, hits: await searchAccount(token, request.query, each, { ...deps, signal: callSignal }) };
+      }),
+    );
+    const still = this.accounts(session.mode);
+    const found: Array<{ account: string; hit: SearchHit }> = [];
+    const unsearched: Array<{ account: string; code: GmailErrorCode }> = [];
+    for (const answer of answers) {
+      if (!still.includes(answer.account)) unsearched.push({ account: answer.account, code: 'needs-token' });
+      else if (Array.isArray(answer.hits)) for (const hit of answer.hits) found.push({ account: answer.account, hit });
+      else unsearched.push({ account: answer.account, code: answer.hits.error });
+    }
+    if (unsearched.length === answers.length) return formatErrorText(unsearched[0]!.code);
+    // Newest first across accounts; the date text sorts as its time, an unknown date last.
+    if (targets.length > 1) found.sort((a, b) => (a.hit.date < b.hit.date ? 1 : a.hit.date > b.hit.date ? -1 : 0));
+    const kept = found.slice(0, request.max);
+    for (const { account, hit } of kept) session.remember(hit.threadId, account);
+    return searchText(
+      request.query,
+      kept.map(({ account, hit }) => ({ ...hit, account: several ? account : null })),
+      several ? on : [],
+      several ? unsearched : [],
+    );
   }
 
-  /** The next refresh, while Gmail is connected and on for a mode. */
-  private scheduleRefresh(ms: number): void {
-    if (this.refreshTimer !== null) clearTimeout(this.refreshTimer);
-    this.refreshTimer = null;
-    if (this.closed || !this.servesAny()) return;
-    this.refreshTimer = setTimeout(() => {
-      this.refreshTimer = null;
+  /**
+   * The account a draft goes out from. A reply: the account its thread was found in by this session (a `from` that
+   * names another is refused), else `from`, else the only account on; with several and none known, the model must
+   * name one. A new email: `from`, else the only account on, else none: the card asks the user.
+   */
+  private draftAccount(
+    session: BrokerSession,
+    request: Extract<BrokerRequest, { tool: 'gmail_draft' }>,
+    on: readonly string[],
+  ): string {
+    const from = request.from;
+    if (from !== null && !on.includes(from)) return formatErrorText('unknown-account', on);
+    if (request.threadId !== null) {
+      const known = session.threadAccount(request.threadId);
+      if (known !== null) {
+        if (from !== null && from !== known) return formatErrorText('other-account', [known]);
+        if (!on.includes(known)) return formatErrorText('unknown-account', on);
+        return formatDraftText(known);
+      }
+    }
+    if (from !== null) return formatDraftText(from);
+    if (on.length === 1) return formatDraftText(on[0]!);
+    return request.threadId === null ? formatDraftText(null) : formatErrorText('needs-account', on);
+  }
+
+  /** A read token of `email`, refreshed first when less than two minutes are left, or the tool's error code. */
+  private async readToken(email: string): Promise<string | { error: GmailErrorCode }> {
+    const due = (): boolean =>
+      (this.live.get(email)?.access ?? null) === null || this.accessLeft(email) < READ_MARGIN_MS;
+    if (due()) {
+      const result = await this.exclusive(async () => (due() ? this.refreshNow(email) : 'ok')).catch(
+        () => 'failed' as const,
+      );
+      if (result === 'ended') return { error: 'needs-token' };
+      if (result === 'failed') return { error: 'offline' };
+    }
+    return this.live.get(email)?.access?.token ?? { error: 'needs-token' };
+  }
+
+  /** The next refresh of one account, while it is on for a mode. */
+  private scheduleRefresh(email: string, ms: number): void {
+    const account = this.live.get(email);
+    if (account === undefined) return;
+    if (account.refreshTimer !== null) clearTimeout(account.refreshTimer);
+    account.refreshTimer = null;
+    const isServed = (): boolean => this.accounts('chat').includes(email) || this.accounts('work').includes(email);
+    if (this.closed || !isServed()) return;
+    account.refreshTimer = setTimeout(() => {
+      account.refreshTimer = null;
       void this.exclusive(async () => {
-        if (!this.servesAny()) return;
+        if (this.live.get(email) !== account || !isServed()) return;
         // A token another path just got is kept until it nears its end.
-        const left = this.accessLeft() - FRESH_MARGIN_MS;
-        if (left > 60_000) this.scheduleRefresh(left);
-        else await this.refreshNow();
+        const left = this.accessLeft(email) - FRESH_MARGIN_MS;
+        if (left > 60_000) this.scheduleRefresh(email, left);
+        else await this.refreshNow(email);
       }).catch(() => {});
     }, ms);
-    this.refreshTimer.unref?.();
+    account.refreshTimer.unref?.();
   }
 
   private scheduleKeychainRetry(): void {
@@ -1123,16 +1411,20 @@ export class GmailService implements GmailSource {
     this.keychainTimer = setTimeout(() => {
       this.keychainTimer = null;
       void this.exclusive(async () => {
-        if (this.settings.connected && this.refreshToken === null) await this.loadRefreshToken();
+        for (const email of this.keychainDown()) {
+          if (this.live.get(email)?.refreshToken === null) await this.loadRefreshToken(email);
+        }
       }).catch(() => {});
     }, this.opts.retryMs ?? RETRY_MS);
     this.keychainTimer.unref?.();
   }
 
   private clearTimers(): void {
-    if (this.refreshTimer !== null) clearTimeout(this.refreshTimer);
+    for (const account of this.live.values()) {
+      if (account.refreshTimer !== null) clearTimeout(account.refreshTimer);
+      account.refreshTimer = null;
+    }
     if (this.keychainTimer !== null) clearTimeout(this.keychainTimer);
-    this.refreshTimer = null;
     this.keychainTimer = null;
   }
 
@@ -1177,6 +1469,10 @@ export class GmailService implements GmailSource {
     );
     return next;
   }
+}
+
+function newLive(): AccountLive {
+  return { refreshToken: null, access: null, keychain: 'unknown', refreshTimer: null };
 }
 
 /** Gmail's statuses that mean it did not take the message; any other answer, or none, may hide a sent one. */

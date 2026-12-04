@@ -1,9 +1,9 @@
 /**
  * The wire between `mlx_gmail` and the Portato host that reads mail for it: one connection per tool call to a local
  * socket (a Unix domain socket in a 0700 folder, a named pipe on Windows), one JSON line each way. The request names
- * the session's key and one of the two read operations; the reply is the tool's result text. There is no operation
- * that sends, drafts or changes anything in Gmail, and no reply ever holds a Google token. No imports: both sides
- * use it.
+ * the session's key and one of the three tools; the reply is the tool's result text. A draft asks only which account
+ * it goes out from: the host calls no Google host for it. There is no operation that sends or changes anything in
+ * Gmail, and no reply ever holds a Google token. No imports: both sides use it.
  */
 
 /** A request line is at most this many bytes, newline included; a longer one ends the connection. */
@@ -19,9 +19,11 @@ export const CLIENT_WAIT_MS = 75_000;
 /** A session key: 32 random bytes as 64 lowercase hex characters. */
 export const KEY_HEX_CHARS = 64;
 
+/** `account` and `from` are the model's account address (lowercased), or null when it named none. */
 export type BrokerRequest =
-  | { tool: 'gmail_search'; query: string; max: number }
-  | { tool: 'gmail_read'; threadId: string };
+  | { tool: 'gmail_search'; query: string; max: number; account: string | null }
+  | { tool: 'gmail_read'; threadId: string; account: string | null }
+  | { tool: 'gmail_draft'; threadId: string | null; from: string | null };
 
 export interface BrokerAsk {
   v: 1;

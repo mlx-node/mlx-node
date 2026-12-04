@@ -11,6 +11,7 @@ import {
   formatDraftText,
   formatErrorText,
   formatSearchText,
+  GMAIL_ERROR_SENTENCES,
   parseGmailResultText,
   UNTRUSTED_NOTE,
   type GmailThreadMessage,
@@ -108,6 +109,7 @@ describe('the thread text', () => {
     expect(parsed).toEqual({
       kind: 'thread',
       threadId: 't1',
+      account: null,
       subject: 'Design review',
       total: 2,
       messages: msgs,
@@ -139,6 +141,7 @@ describe('the result text', () => {
   it('reads search, draft and error texts back, and refuses anything else', () => {
     const search = formatSearchText('is:unread', [
       {
+        account: null,
         id: 'a1',
         threadId: 't1',
         unread: true,
@@ -155,6 +158,7 @@ describe('the result text', () => {
       results: [
         {
           n: 1,
+          account: null,
           id: 'a1',
           threadId: 't1',
           unread: true,
@@ -165,12 +169,71 @@ describe('the result text', () => {
           snippet: 'Does Thursday work?',
         },
       ],
+      accounts: [],
+      unsearched: [],
     });
-    expect(parseGmailResultText(formatSearchText('none', []))).toEqual({ kind: 'search', query: 'none', results: [] });
-    expect(parseGmailResultText(formatDraftText())).toEqual({ kind: 'draft' });
+    expect(parseGmailResultText(formatSearchText('none', []))).toEqual({
+      kind: 'search',
+      query: 'none',
+      results: [],
+      accounts: [],
+      unsearched: [],
+    });
+    expect(parseGmailResultText(formatDraftText())).toEqual({ kind: 'draft', from: null });
+    expect(parseGmailResultText(formatDraftText('dana@example.com'))).toEqual({
+      kind: 'draft',
+      from: 'dana@example.com',
+    });
     expect(formatDraftText()).toContain('The draft is shown to the user. Only the user can send it.');
     expect(parseGmailResultText(formatErrorText('needs-token'))).toMatchObject({ kind: 'error', code: 'needs-token' });
     expect(parseGmailResultText('WEB_SEARCH provider=exa results=0')).toBeNull();
     expect(parseGmailResultText(`${search}\nextra`)).toBeNull();
+  });
+
+  it('names the account of each email, the accounts searched and the ones that failed, when several are on', () => {
+    const item = {
+      id: 'a1',
+      threadId: 't1',
+      unread: false,
+      from: 'Sam <s@x.com>',
+      to: 'd@x.com',
+      date: '2026-12-03 14:02',
+      subject: 'Hi',
+      snippet: 'x',
+    };
+    const text = formatSearchText(
+      'hi',
+      [
+        { ...item, account: 'dana@example.com' },
+        { ...item, id: 'b1', threadId: 't2', account: 'work@example.com' },
+      ],
+      ['dana@example.com', 'work@example.com', 'old@example.com'],
+      [{ account: 'old@example.com', code: 'offline' }],
+    );
+    expect(text.split('\n').slice(0, 4)).toEqual([
+      'GMAIL_SEARCH results=2',
+      'query: hi',
+      'accounts: dana@example.com, work@example.com, old@example.com',
+      'not searched: old@example.com (offline)',
+    ]);
+    expect(parseGmailResultText(text)).toMatchObject({
+      kind: 'search',
+      accounts: ['dana@example.com', 'work@example.com', 'old@example.com'],
+      unsearched: [{ account: 'old@example.com', code: 'offline' }],
+      results: [
+        { n: 1, account: 'dana@example.com', id: 'a1' },
+        { n: 2, account: 'work@example.com', id: 'b1' },
+      ],
+    });
+    const thread = threadText('t1', 'Hi', [message('m1', 'body')], THREAD_MAX_CHARS, 'work@example.com');
+    expect(parseGmailResultText(thread)).toMatchObject({ kind: 'thread', account: 'work@example.com' });
+    expect(parseGmailResultText(threadText('t1', 'Hi', [message('m1', 'body')]))).toMatchObject({ account: null });
+    const error = formatErrorText('needs-account', ['dana@example.com', 'work@example.com']);
+    expect(parseGmailResultText(error)).toEqual({
+      kind: 'error',
+      code: 'needs-account',
+      sentence: GMAIL_ERROR_SENTENCES['needs-account'],
+      accounts: ['dana@example.com', 'work@example.com'],
+    });
   });
 });

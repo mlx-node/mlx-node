@@ -3,8 +3,13 @@
 import type { ChatMode } from '../types.js';
 
 export interface GmailSource {
-  /** `mlx_gmail` goes into this mode's new and loaded sessions: connected, can read, and on for the mode. */
+  /** `mlx_gmail` goes into this mode's new and loaded sessions: at least one account is connected, can read, and is on for the mode. */
   serves(mode: ChatMode): boolean;
+  /**
+   * The accounts a session of `mode` reaches now, in add order. Each call of `mlx_gmail` is checked against this list
+   * as it is then, so a session started with another list never reaches an account that is off.
+   */
+  accounts(mode: ChatMode): string[];
   /** The host's socket path or pipe `mlx_gmail` asks for reads; '' until it is listening. */
   readonly endpoint: string;
   /** A new key for one session of `mode` (its `mlx_gmail` env), or null while Gmail is off for it. */
@@ -20,7 +25,7 @@ export interface GmailSource {
   secretNeedles(): string[];
   /**
    * Chat: a web call of a conversation that read mail waits for the user (the setting "Ask before web search"; on by
-   * default, and again after Disconnect).
+   * default, and again after the last account is disconnected).
    */
   asksBeforeWeb(): boolean;
 }

@@ -83,6 +83,8 @@ export function authUrl(input: {
   purpose: GmailSignInPurpose;
   loginHint?: string | null;
 }): string {
+  // `consent` makes Google give a refresh token on every sign-in; `select_account` lets an Add pick another account.
+  const prompt = input.loginHint === undefined || input.loginHint === null ? 'consent select_account' : 'consent';
   const params = new URLSearchParams([
     ['client_id', input.clientId],
     ['redirect_uri', input.redirectUri],
@@ -92,7 +94,7 @@ export function authUrl(input: {
     ['code_challenge_method', 'S256'],
     ['state', input.pkce.state],
     ['access_type', 'offline'],
-    ['prompt', 'consent'],
+    ['prompt', prompt],
     ['include_granted_scopes', 'true'],
   ]);
   if (input.loginHint !== undefined && input.loginHint !== null) params.set('login_hint', input.loginHint);

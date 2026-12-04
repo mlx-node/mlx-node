@@ -50,7 +50,12 @@ import {
 } from './attachment-rule.js';
 import { parseSlash, refusedName, startsWithSlash } from './commands.js';
 import { isCallId } from './gmail-account/drafts.js';
-import type { GmailSendInput, GmailSwitchesInput } from './gmail-account/types.js';
+import type {
+  GmailAccountInput,
+  GmailConnectInput,
+  GmailSendInput,
+  GmailSwitchesInput,
+} from './gmail-account/types.js';
 import { safeId } from './permission-log.js';
 import { isProviderId, isSearchProviderId } from './providers/settings.js';
 import type { ProviderId, ProviderSelectionInput } from './providers/types.js';
@@ -879,10 +884,38 @@ export function providerSelectionInput(body: unknown): ProviderSelectionInput {
   return input;
 }
 
-/** `PUT /api/gmail/switches`: `{useInChat?, useInWork?, askBeforeWeb?}`, each a boolean, at least one. */
+/** An account address in a Gmail body: a string of at most 320 characters; the service checks it names an account. */
+function gmailAccountField(value: unknown): string {
+  if (typeof value !== 'string' || value.trim() === '' || value.length > 320)
+    throw bad('Field "account" is not an account.');
+  return value;
+}
+
+/** `POST /api/gmail/connect`: no body (Add), or `{account}` (sign that account in again). */
+export function gmailConnectInput(body: unknown): GmailConnectInput {
+  if (body === undefined || body === null) return {};
+  const record = exactBody(body, { account: 'string' }, []);
+  return Object.hasOwn(record, 'account') ? { account: gmailAccountField(record.account) } : {};
+}
+
+/** `POST /api/gmail/allow-send` and `POST /api/gmail/disconnect`: `{account}`. */
+export function gmailAccountInput(body: unknown): GmailAccountInput {
+  const record = exactBody(body, { account: 'string' }, ['account']);
+  return { account: gmailAccountField(record.account) };
+}
+
+/**
+ * `PUT /api/gmail/switches`: `{account?, useInChat?, useInWork?, askBeforeWeb?}`, each switch a boolean, at least one
+ * switch.
+ */
 export function gmailSwitchesInput(body: unknown): GmailSwitchesInput {
-  const record = exactBody(body, { useInChat: 'boolean', useInWork: 'boolean', askBeforeWeb: 'boolean' }, []);
+  const record = exactBody(
+    body,
+    { account: 'string', useInChat: 'boolean', useInWork: 'boolean', askBeforeWeb: 'boolean' },
+    [],
+  );
   const input: GmailSwitchesInput = {};
+  if (Object.hasOwn(record, 'account')) input.account = gmailAccountField(record.account);
   if (Object.hasOwn(record, 'useInChat')) input.useInChat = record.useInChat as boolean;
   if (Object.hasOwn(record, 'useInWork')) input.useInWork = record.useInWork as boolean;
   if (Object.hasOwn(record, 'askBeforeWeb')) input.askBeforeWeb = record.askBeforeWeb as boolean;
@@ -895,20 +928,24 @@ export function gmailSwitchesInput(body: unknown): GmailSwitchesInput {
 const GMAIL_FIELD_MAX = 2_000;
 const GMAIL_BODY_MAX = 100_000;
 
-/** `POST …/drafts/:call/send`: `{to, cc?, subject, body, threadId?}`; the addresses are checked by the Gmail service. */
+/**
+ * `POST …/drafts/:call/send`: `{account, to, cc?, subject, body, threadId?}`; the account and the addresses are
+ * checked by the Gmail service.
+ */
 export function gmailSendInput(body: unknown): GmailSendInput {
   const record = exactBody(
     body,
-    { to: 'string', cc: 'string', subject: 'string', body: 'string', threadId: 'string' },
-    ['to', 'subject', 'body'],
+    { account: 'string', to: 'string', cc: 'string', subject: 'string', body: 'string', threadId: 'string' },
+    ['account', 'to', 'subject', 'body'],
   );
+  const account = gmailAccountField(record.account);
   const to = record.to as string;
   const subject = record.subject as string;
   const text = record.body as string;
   if (to.trim() === '') throw bad('Field "to" is empty.');
   if (to.length > GMAIL_FIELD_MAX || subject.length > GMAIL_FIELD_MAX) throw bad('A field is too long.');
   if (text.length > GMAIL_BODY_MAX) throw new ApiError('E_PAYLOAD_TOO_LARGE', 'Too long. 100,000 characters at most.');
-  const input: GmailSendInput = { to, subject, body: text };
+  const input: GmailSendInput = { account, to, subject, body: text };
   if (Object.hasOwn(record, 'cc')) {
     const cc = record.cc as string;
     if (cc.length > GMAIL_FIELD_MAX) throw bad('A field is too long.');

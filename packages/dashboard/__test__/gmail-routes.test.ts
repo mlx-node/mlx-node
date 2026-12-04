@@ -56,7 +56,7 @@ describe('Gmail routes', () => {
   it('answer unavailable with no client, also in the host state', async () => {
     const rt = start(null);
     const state = await rt.call({ method: 'GET', path: '/api/gmail' });
-    expect(state).toMatchObject({ ok: true, body: { status: 'unavailable', email: null, signIn: null } });
+    expect(state).toMatchObject({ ok: true, body: { status: 'unavailable', accounts: [], signIn: null } });
     const connect = await rt.call({ method: 'POST', path: '/api/gmail/connect' });
     expect(connect).toMatchObject({ ok: false, code: 'E_UNAVAILABLE', reason: 'gmail-unavailable' });
     expect((await rt.context.chat!.state()).gmail.status).toBe('unavailable');
@@ -112,15 +112,37 @@ describe('Gmail routes', () => {
     expect(await rt.call({ method: 'POST', path: '/api/gmail/connect', body: { x: 1 } })).toMatchObject({
       code: 'E_BAD_REQUEST',
     });
+    expect(
+      await rt.call({ method: 'POST', path: '/api/gmail/connect', body: { account: 'sam@example.com' } }),
+    ).toMatchObject({ code: 'E_CONFLICT', reason: 'not-connected' });
+    expect(await rt.call({ method: 'POST', path: '/api/gmail/allow-send' })).toMatchObject({ code: 'E_BAD_REQUEST' });
+    expect(
+      await rt.call({ method: 'POST', path: '/api/gmail/allow-send', body: { account: 'sam@example.com' } }),
+    ).toMatchObject({ code: 'E_CONFLICT', reason: 'not-connected' });
+    expect(
+      await rt.call({
+        method: 'PUT',
+        path: '/api/gmail/switches',
+        body: { account: 'sam@example.com', useInChat: true },
+      }),
+    ).toMatchObject({ code: 'E_CONFLICT', reason: 'not-connected' });
     const send = '/api/gmail/conversations/conv-1/drafts/call_1/send';
-    expect(await rt.call({ method: 'POST', path: send, body: { to: 'a@b.co', subject: 's' } })).toMatchObject({
+    const from = { account: 'dana@example.com' };
+    expect(await rt.call({ method: 'POST', path: send, body: { ...from, to: 'a@b.co', subject: 's' } })).toMatchObject({
       code: 'E_BAD_REQUEST',
     });
     expect(
-      await rt.call({ method: 'POST', path: send, body: { to: 'a@b.co', subject: 's', body: 'b', bcc: 'x@y.co' } }),
+      await rt.call({ method: 'POST', path: send, body: { to: 'a@b.co', subject: 's', body: 'b' } }),
     ).toMatchObject({ code: 'E_BAD_REQUEST' });
     expect(
-      await rt.call({ method: 'POST', path: send, body: { to: 'a@b.co', subject: 's', body: 'b' } }),
+      await rt.call({
+        method: 'POST',
+        path: send,
+        body: { ...from, to: 'a@b.co', subject: 's', body: 'b', bcc: 'x@y.co' },
+      }),
+    ).toMatchObject({ code: 'E_BAD_REQUEST' });
+    expect(
+      await rt.call({ method: 'POST', path: send, body: { ...from, to: 'a@b.co', subject: 's', body: 'b' } }),
     ).toMatchObject({
       code: 'E_CONFLICT',
       reason: 'not-connected',
@@ -132,9 +154,9 @@ describe('Gmail routes', () => {
       ok: true,
       body: { drafts: {} },
     });
-    expect(await rt.call({ method: 'POST', path: '/api/gmail/disconnect' })).toMatchObject({
-      ok: true,
-      body: { status: 'not-connected' },
-    });
+    expect(await rt.call({ method: 'POST', path: '/api/gmail/disconnect' })).toMatchObject({ code: 'E_BAD_REQUEST' });
+    expect(
+      await rt.call({ method: 'POST', path: '/api/gmail/disconnect', body: { account: 'dana@example.com' } }),
+    ).toMatchObject({ code: 'E_CONFLICT', reason: 'not-connected' });
   });
 });

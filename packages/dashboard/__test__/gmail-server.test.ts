@@ -16,6 +16,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vite-plus/test';
 
 import { GmailBroker } from '../src/chat/gmail-account/broker.js';
 import { readMail } from '../src/chat/gmail-account/reader.js';
+import type { BrokerRequest } from '../src/chat/gmail/broker-wire.js';
 import { formatDraftText, parseGmailResultText } from '../src/chat/gmail/result-text.js';
 import { readGmailConfig, scrubEnv, TOOL_DEFINITIONS } from '../src/chat/gmail/tools.js';
 
@@ -96,10 +97,14 @@ const server = createServer((req: IncomingMessage, res: ServerResponse) => {
   return json(404, { error: { message: 'Not Found' } });
 });
 
+const asked: BrokerRequest[] = [];
 const broker = new GmailBroker({
   dir: DIR,
-  answer: (_mode, request, signal) =>
-    readMail(request, hostToken, { fetch: (input, init) => fetch(input, init), baseUrl: base, signal }),
+  answer: (_session, request, signal) => {
+    asked.push(request);
+    if (request.tool === 'gmail_draft') return Promise.resolve(formatDraftText('dana@example.com'));
+    return readMail(request, hostToken, { fetch: (input, init) => fetch(input, init), baseUrl: base, signal });
+  },
 });
 let endpoint = '';
 let key = '';
@@ -185,6 +190,7 @@ describe('mlx_gmail over stdio', () => {
 
   it('searches, reads and drafts through the host, which alone holds the token', async () => {
     hits.length = 0;
+    asked.length = 0;
     const out = await run(
       [
         callTool(1, 'gmail_search', { query: 'is:unread', max: '50' }),
@@ -194,6 +200,7 @@ describe('mlx_gmail over stdio', () => {
           subject: 'Re: Design review',
           body: 'Thursday works.',
           threadId: 't1',
+          from: ' Dana@Example.com ',
         }),
         callTool(4, 'gmail_send', { to: 'x@y.com' }),
       ],
@@ -222,7 +229,12 @@ describe('mlx_gmail over stdio', () => {
     expect(thread?.kind === 'thread' && thread.messages[0]!.text).toBe(
       'Does Thursday work?\n\n[earlier quoted text trimmed]',
     );
-    expect(textOf(replies.get(3))).toBe(formatDraftText());
+    expect(textOf(replies.get(3))).toBe(formatDraftText('dana@example.com'));
+    expect(asked.find((r) => r.tool === 'gmail_draft')).toEqual({
+      tool: 'gmail_draft',
+      threadId: 't1',
+      from: 'dana@example.com',
+    });
     expect(parseGmailResultText(textOf(replies.get(4)))).toMatchObject({ kind: 'error', code: 'bad-request' });
     const listCall = hits.find((h) => h.path.startsWith('/gmail/v1/users/me/messages?'));
     expect(listCall?.path).toContain('maxResults=25');

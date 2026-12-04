@@ -59,7 +59,8 @@ describe('the consent page address', () => {
     expect(p.get('code_challenge_method')).toBe('S256');
     expect(p.get('state')).toBe('state123');
     expect(p.get('access_type')).toBe('offline');
-    expect(p.get('prompt')).toBe('consent');
+    // An Add lets the person pick another Google account; consent keeps a refresh token coming.
+    expect(p.get('prompt')).toBe('consent select_account');
     expect(p.get('include_granted_scopes')).toBe('true');
     expect(p.get('response_type')).toBe('code');
     expect(p.has('login_hint')).toBe(false);
@@ -77,6 +78,7 @@ describe('the consent page address', () => {
     );
     expect(url.searchParams.get('scope')).toBe(`${SCOPE_READ} ${SCOPE_SEND}`);
     expect(url.searchParams.get('login_hint')).toBe('dana@example.com');
+    expect(url.searchParams.get('prompt')).toBe('consent');
   });
 });
 
