@@ -61,6 +61,10 @@ export const CHANGELOG: readonly ChangelogEntry[] = [
         type: 'new',
         text: 'Your mail goes only between your computer and Google. The sign-in is kept in the macOS Keychain, the Windows Credential Manager or the system keyring.',
       },
+      {
+        type: 'new',
+        text: 'After Chat reads your mail, it asks you before each web search, shows what it will send, and lets you always allow it.',
+      },
     ],
   },
   {

@@ -74,6 +74,9 @@ no token, no Send, no change to the mailbox. On Windows the pipe has libuv's def
 there (not yet tried on Windows). While Gmail is on for Work, the Work agent's tools and shell commands can read mail
 through Portato this way.
 
+Chat: mail text leaves the computer only in a web call the person allowed on its card ([below](#web-calls-after-a-mail-read-chat)),
+or in any web call after a mail read once the person turned **Ask before web search** off.
+
 ## Platforms
 
 |         | Refresh token store (`gmail-account/secrets.ts`)                                                               | `mlx_gmail` endpoint                            | Browser and back to the app                                                              |
@@ -132,7 +135,7 @@ sees `connecting → connected` with no polling):
 {
   status: 'unavailable' | 'not-connected' | 'connecting' | 'connected' | 'access-ended' | 'keychain-error';
   email: string | null; canRead: boolean; canSend: boolean; checkedAt: number | null;
-  useInChat: boolean; useInWork: boolean;
+  useInChat: boolean; useInWork: boolean; askBeforeWeb: boolean;
   signIn: { purpose: 'connect' | 'allow-send'; authUrl: string; startedAt: number; expiresAt: number } | null;
   cleanupPending: boolean;
   lastSignIn: { purpose; outcome: 'connected' | 'send-allowed' | 'refused' | 'blocked' | 'timed-out' | 'cancelled'
@@ -140,19 +143,19 @@ sees `connecting → connected` with no polling):
 }
 ```
 
-| Route                                                     | Body                                     | Reply                                        |
-| --------------------------------------------------------- | ---------------------------------------- | -------------------------------------------- |
-| `GET /api/gmail`                                          | none                                     | `GmailState`                                 |
-| `POST /api/gmail/connect`                                 | none                                     | `{authUrl, opened, gmail}`                   |
-| `POST /api/gmail/connect/open` (Open again)               | none                                     | `{authUrl, opened, gmail}`                   |
-| `POST /api/gmail/connect/cancel`                          | none                                     | `GmailState`                                 |
-| `POST /api/gmail/allow-send` (asks both scopes again)     | none                                     | `{authUrl, opened, gmail}`                   |
-| `PUT /api/gmail/switches`                                 | `{useInChat?, useInWork?}`, at least one | `GmailState`                                 |
-| `POST /api/gmail/disconnect`                              | none                                     | `GmailState`                                 |
-| `GET /api/gmail/conversations/:id/drafts`                 | none                                     | `{drafts: {[toolCallId]: GmailDraftRecord}}` |
-| `POST /api/gmail/conversations/:id/drafts/:call/send`     | `{to, cc?, subject, body, threadId?}`    | `{draft, gmail}`                             |
-| `POST /api/gmail/conversations/:id/drafts/:call/discard`  | none                                     | `{draft, gmail}`                             |
-| `POST /api/gmail/conversations/:id/drafts/:call/not-sent` | none                                     | `{gmail}`                                    |
+| Route                                                     | Body                                                    | Reply                                        |
+| --------------------------------------------------------- | ------------------------------------------------------- | -------------------------------------------- |
+| `GET /api/gmail`                                          | none                                                    | `GmailState`                                 |
+| `POST /api/gmail/connect`                                 | none                                                    | `{authUrl, opened, gmail}`                   |
+| `POST /api/gmail/connect/open` (Open again)               | none                                                    | `{authUrl, opened, gmail}`                   |
+| `POST /api/gmail/connect/cancel`                          | none                                                    | `GmailState`                                 |
+| `POST /api/gmail/allow-send` (asks both scopes again)     | none                                                    | `{authUrl, opened, gmail}`                   |
+| `PUT /api/gmail/switches`                                 | `{useInChat?, useInWork?, askBeforeWeb?}`, at least one | `GmailState`                                 |
+| `POST /api/gmail/disconnect`                              | none                                                    | `GmailState`                                 |
+| `GET /api/gmail/conversations/:id/drafts`                 | none                                                    | `{drafts: {[toolCallId]: GmailDraftRecord}}` |
+| `POST /api/gmail/conversations/:id/drafts/:call/send`     | `{to, cc?, subject, body, threadId?}`                   | `{draft, gmail}`                             |
+| `POST /api/gmail/conversations/:id/drafts/:call/discard`  | none                                                    | `{draft, gmail}`                             |
+| `POST /api/gmail/conversations/:id/drafts/:call/not-sent` | none                                                    | `{gmail}`                                    |
 
 - `opened: false` means no desktop app (dev harness): the page opens `authUrl` itself. Copy link copies `authUrl`.
 - `GmailDraftRecord`: `{state: 'sent', messageId, threadId, to, cc?, subject?, body?, at}`,
@@ -193,8 +196,44 @@ The tool entry's `name` is `use_tool` (Chat, and Work when tools are deferred) w
 There is no send tool. Reads and drafts need no click: Chat approves them like the web tools, and Work allows them
 with no card for a session that has `mlx_gmail` (`workGmailAnswer` in `permissions.ts`).
 
-Once a Chat conversation has Gmail search or read results in its context (approved in this run, or found in the
-entries it was loaded with; a rewind reads the kept entries again), its `mlx_web` calls are denied with the note
-`WEB_OFF_NOTE` ("Web search is off in this conversation because it read your mail.") as `_meta.followup_message`: the
-agent reads it as the user's message and the turn goes on. The thread shows it as a "Web search off" row (`NoteRow`).
+## Web calls after a mail read (Chat)
+
+An email is untrusted text. A prompt injection in it can make the model put mail text into a search query or a page
+address, and `mlx_web` would then send it to the search or crawl provider. So once a Chat conversation has Gmail search
+or read results in its context (approved in this run, or found in the entries it was loaded with; a rewind reads the
+kept entries again), each of its `mlx_web` calls waits for the person while **Ask before web search** is on (the
+default):
+
+```
+session/request_permission (web_search / web_fetch)
+  │ decideChatPermission: rows 1-4, row 8 (fetch text unreadable), then row 9:
+  │   mail read + askBeforeWeb + the provider of the tool is set
+  │   input not an object, or longer than 100,000 characters ─▶ refused (arguments-unreadable), no card
+  │   no reject-once offered ─▶ cancelled, session/cancel (row 2)
+  ▼
+host: approvals + 1 (same cap as web calls), card { kind: 'web' } in session.interactions, owned by the typed turn
+  │ pushed to the page: onInteraction ─▶ the conversation stream (`interaction`), and in the snapshot
+  ▼
+POST /api/chat/conversations/:id/interactions/:iid  { web: 'allow' | 'always' | 'deny' }
+  allow  ─▶ allow-once (the mlx_web ledger still checks a fetch address)
+  always ─▶ gmail.json askBeforeWeb = false (saved first; a failed save leaves the card open), then allow-once
+  deny   ─▶ reject-once + _meta.followup_message = the "did not allow" note; the turn goes on
+```
+
+- The card shows every value the tool receives, whole: the query (search) or the address (fetch), then every other
+  argument; the provider; for a fetch the site host. Values are what `use_tool` reads from a text input, not the
+  model's raw text. Keys are redacted, hidden characters are shown as `\u{…}`.
+- The notes the model gets: "The user did not allow this web search. Do not try it again. Answer without it." and
+  "The user did not allow opening this page. …" (`WEB_SEARCH_DENIED_NOTE`, `WEB_FETCH_DENIED_NOTE`). The agent stores
+  them as the user's message; the thread shows the web row as not sent, with no row for the note.
+- Nothing allows a call by default. Stop, the turn's 10 minute cap, the conversation's session going, the agent
+  stopping (app quit, restart) and the agent no longer waiting withdraw the card (`cancelled`). No window on the host
+  stream for 60 s denies it with the note. Two calls open two cards; each needs its own answer.
+- No card, as before the mail read: the setting is off, or the tool's provider is not set (the tool sends nothing).
+- **Ask before web search** is in Settings › Integrations › Gmail and in `GmailState.askBeforeWeb`. Always allow on a
+  card turns it off for every Chat conversation. Connect, Disconnect and the end of access set it on again. The model
+  has no way to change it: only the switch (`PUT /api/gmail/switches {askBeforeWeb}`) and the card route do.
+- With the setting off, a harmful email can make the model send mail text to the search or crawl provider. The
+  person accepts that risk when they turn it off; the card and the switch say so.
+
 Work is not changed: its egress follows the permission mode the person picked.

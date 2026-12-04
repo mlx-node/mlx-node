@@ -169,8 +169,8 @@
       "files": [
         {
           "path": "skills/portato-help/SKILL.md",
-          "sha256": "f22c3cab8a6f500807457c91babfadb5d67e324f2bd90b57f936b789c8494313",
-          "bytes": 8320
+          "sha256": "e2c0dfd432db888ded43af5720b94bb556c8b8afd0bdc8ce0a3216ddbc7229a5",
+          "bytes": 8507
         },
         {
           "path": "skills/portato-help/references/about.md",
@@ -184,8 +184,8 @@
         },
         {
           "path": "skills/portato-help/references/configure.md",
-          "sha256": "caec4e1010d228f8d51f11fc2bc2afdf9beb9e45f449f4544aa8ab05ebc014ec",
-          "bytes": 9030
+          "sha256": "d8965859c6bfcd4d8cc8fd66e8a5e3bd4a4f1313711fac8d174d2366e69242cd",
+          "bytes": 9037
         },
         {
           "path": "skills/portato-help/references/debug-report.md",
