@@ -524,7 +524,40 @@ function gmailAction(
           }}
         />
       );
+    case 'finish-disconnect':
+      return (
+        <ConnectorAction
+          tone="accent"
+          label={INTEGRATIONS.retry}
+          ariaLabel={INTEGRATIONS.gmail.finishAria}
+          onClick={finishDisconnect}
+        />
+      );
   }
+}
+
+/** Finish the Disconnects still pending: the route with no account touches no connected account. */
+function finishDisconnect(): void {
+  void mutate<GmailState>('POST', '/gmail/disconnect').catch(() => toast.error(GMAIL.disconnectFailed));
+}
+
+/** The notice of a Disconnect still pending; while accounts are connected its Retry sits in the notice. */
+function gmailNotice(model: GmailRowModel, state: GmailState): ReactNode {
+  if (model.notice === undefined) return undefined;
+  if (model.action.kind === 'finish-disconnect' || state.accounts.length === 0) return model.notice;
+  return (
+    <>
+      {model.notice}{' '}
+      <button
+        type="button"
+        className={styles.noticeRetry}
+        aria-label={INTEGRATIONS.gmail.finishAria}
+        onClick={finishDisconnect}
+      >
+        {INTEGRATIONS.retry}
+      </button>
+    </>
+  );
 }
 
 const GMAIL_MARK = <Mail size={18} strokeWidth={1.75} />;
@@ -579,7 +612,7 @@ function GmailRow(): ReactElement {
       line={model.line}
       actionKey={model.key}
       action={gmailAction(model, open, detailsId, setToggled)}
-      notice={model.notice}
+      notice={gmailNotice(model, state)}
       progress={model.progress}
       detailsId={detailsId}
       open={open}

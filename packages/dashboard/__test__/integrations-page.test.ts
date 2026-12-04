@@ -153,11 +153,15 @@ describe('Settings, Integrations', () => {
     await waitFor(() => calls.some((call) => call.method === 'POST' && call.path === '/api/gmail/disconnect'));
   });
 
-  it('shows a Disconnect that could not finish, and keeps Connect, which finishes it first', async () => {
+  it('shows a Disconnect that could not finish, and Retry asks the disconnect route again with no account', async () => {
+    const calls: ApiCall[] = [];
     const pending = gmail({ status: 'not-connected', cleanupPending: true });
-    const shown = await mount(pending, SIGNED_IN);
+    const shown = await mount(pending, SIGNED_IN, calls, { 'POST /gmail/disconnect': NOT_CONNECTED });
     expect(shown.text()).toContain('Disconnect is not finished');
-    expect(byRole(shown.container, 'button', 'Connect Gmail')).not.toBeNull();
+    expect(byRole(shown.container, 'button', 'Connect Gmail')).toBeNull();
+    click(byRole(shown.container, 'button', 'Finish disconnecting Gmail'));
+    await waitFor(() => calls.some((call) => call.method === 'POST' && call.path === '/api/gmail/disconnect'));
+    expect(calls.find((call) => call.path === '/api/gmail/disconnect')?.body).toBeUndefined();
   });
 
   it('opens the GitHub fix on its own when signed out, with the command to run', async () => {

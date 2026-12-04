@@ -9,6 +9,7 @@ import { guarded } from '../../chat/route-errors.js';
 import {
   gmailAccountInput,
   gmailConnectInput,
+  gmailDisconnectInput,
   gmailConversationParam,
   gmailDraftParams,
   gmailSendInput,
@@ -59,7 +60,7 @@ export function handleGmailSwitches(ctx: MainApiContext, req: ApiRequest): Promi
 }
 
 export function handleGmailDisconnect(ctx: MainApiContext, req: ApiRequest): Promise<unknown> {
-  return guarded('gmail', () => service(ctx).disconnect(gmailAccountInput(requireBody(req)).account));
+  return guarded('gmail', () => service(ctx).disconnect(gmailDisconnectInput(requireBody(req)).account ?? null));
 }
 
 export function handleGmailDrafts(ctx: MainApiContext, req: ApiRequest): Promise<unknown> {

@@ -485,7 +485,8 @@ export class GmailService implements GmailSource {
    * stop reaching it; then Google is asked to end its grant and its Keychain item is deleted. What of that could not
    * finish stays pending (`cleanupPending`) and is tried again at start and on the next Disconnect or Add; the refresh
    * token stays in the Keychain until Google has ended the grant, and is never used again. Mail the conversations
-   * show stays. Without `account`, only the pending cleanups run.
+   * show stays. Without `account` (Finish disconnecting), only the pending cleanups run: no account and no sign-in
+   * is touched, and with none pending it changes nothing.
    */
   async disconnect(account: string | null): Promise<GmailState> {
     await this.start();
@@ -494,7 +495,7 @@ export class GmailService implements GmailSource {
       if (account !== null && (id === null || !this.settings.accounts.some((a) => a.email === id))) {
         throw sendError('not-connected');
       }
-      if (this.signIn !== null) this.finish(this.signIn, 'cancelled', true);
+      if (id !== null && this.signIn !== null) this.finish(this.signIn, 'cancelled', true);
       const entry = id === null ? undefined : this.entry(id);
       let token: string | null = null;
       if (entry !== undefined) {

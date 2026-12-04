@@ -154,7 +154,14 @@ describe('Gmail routes', () => {
       ok: true,
       body: { drafts: {} },
     });
-    expect(await rt.call({ method: 'POST', path: '/api/gmail/disconnect' })).toMatchObject({ code: 'E_BAD_REQUEST' });
+    // No body: only the Disconnects still pending are finished; with none it changes nothing.
+    expect(await rt.call({ method: 'POST', path: '/api/gmail/disconnect' })).toMatchObject({
+      ok: true,
+      body: { status: 'not-connected', cleanupPending: false },
+    });
+    expect(await rt.call({ method: 'POST', path: '/api/gmail/disconnect', body: { x: 1 } })).toMatchObject({
+      code: 'E_BAD_REQUEST',
+    });
     expect(
       await rt.call({ method: 'POST', path: '/api/gmail/disconnect', body: { account: 'dana@example.com' } }),
     ).toMatchObject({ code: 'E_CONFLICT', reason: 'not-connected' });

@@ -154,3 +154,15 @@
   flex: none;
   margin-top: 3px;
 }
+
+/* Retry of a Disconnect still pending, inline in its notice while accounts are connected. */
+.noticeRetry {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}

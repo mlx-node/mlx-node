@@ -998,7 +998,9 @@ focus:
 | the secret store does not answer                     | "The {store} cannot be reached"                                                                                                                                            | Details ▾            | the account with its switches off, "Portato tries again on its own", Disconnect; no Connect, which would fail the same way                                                                                                                                                                                                                                              |
 
 Disconnect asks in place ("Remove access?", Keep / Disconnect, and that Portato deletes the sign-in from the secret store
-and asks Google to end access) and posts `POST /api/gmail/disconnect {account}` for that account only. A Connect, Retry, Connect again or Allow sending
+and asks Google to end access) and posts `POST /api/gmail/disconnect {account}` for that account only. A Disconnect
+that could not finish shows its notice with Retry (the row's action when no account is left, else inside the notice),
+which posts the route with no body: only the pending cleanups run. A Connect, Retry, Connect again or Allow sending
 started from this row runs `startGmailSignIn(…, 'inline')` (`ui/src/lib/gmail-connect.ts`): the row shows its progress
 and outcome, and the shell's "Finish in your browser" dialog stays closed (`dialogShows` in `ui/src/lib/gmail-view.ts`).
 One started from the composer's Tools menu, the palette or a draft card opens the dialog as before. The success toast

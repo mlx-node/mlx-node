@@ -44,6 +44,8 @@ class FakeGoogle {
   readonly mail = new Map<string, Mail[]>();
   readonly ended = new Set<string>();
   readonly revoked: string[] = [];
+  /** While true, `/revoke` fails as with no network. */
+  revokeDown = false;
   readonly sends: Array<{ email: string; raw: string; threadId: unknown }> = [];
   /** Every Gmail API call: the account of its token and its path. */
   readonly gmailCalls: Array<{ email: string | undefined; path: string; max: string | null }> = [];
@@ -63,6 +65,7 @@ class FakeGoogle {
 
   private oauth(path: string, form: URLSearchParams): Response {
     if (path === '/revoke') {
+      if (this.revokeDown) throw new TypeError('fetch failed');
       this.revoked.push(form.get('token') ?? '');
       return reply(200, {});
     }
@@ -400,6 +403,54 @@ async function expireAndRefresh(h: Harness): Promise<void> {
   for (const live of service.live.values()) if (live.access !== null) live.access.expiresAt = 0;
   await h.service.fresh();
 }
+
+describe('Finish disconnecting (no account named)', () => {
+  it('finishes a pending Disconnect and leaves the connected account, its tokens and an open sign-in alone', async () => {
+    const h = await twoAccounts();
+    const workToken = h.secrets.items.get(`gmail:${WORK}`)!;
+    const danaToken = h.secrets.items.get(`gmail:${DANA}`)!;
+    h.google.revokeDown = true;
+    expect(await h.service.disconnect(WORK)).toMatchObject({ cleanupPending: true });
+    expect(h.secrets.items.get(`gmail:${WORK}`)).toBe(workToken);
+    const chat = key(h);
+    // A sign-in again of Dana is open (an Add waits for the pending Disconnect).
+    const add = await h.service.connect('connect', DANA);
+    h.google.revokeDown = false;
+
+    const state = await h.service.disconnect(null);
+    expect(state).toMatchObject({ status: 'connected', cleanupPending: false, signIn: { authUrl: add.authUrl } });
+    expect(state.accounts.map((a) => [a.email, a.status, a.useInChat])).toEqual([[DANA, 'connected', true]]);
+    expect(h.google.revoked).toEqual([workToken]);
+    expect(h.secrets.items.has(`gmail:${WORK}`)).toBe(false);
+    expect(h.secrets.items.get(`gmail:${DANA}`)).toBe(danaToken);
+    expect(h.service.accounts('chat')).toEqual([DANA]);
+    expect(h.service.secretNeedles()).toContain(chat);
+    expect(
+      JSON.parse(readFileSync(join(h.root, 'gmail.json'), 'utf8')).accounts.map((a: { email: string }) => a.email),
+    ).toEqual([DANA]);
+    await h.service.cancel();
+    await h.service.close();
+  });
+
+  it('with nothing pending changes nothing and asks Google nothing', async () => {
+    const h = await twoAccounts();
+    const file = readFileSync(join(h.root, 'gmail.json'), 'utf8');
+    const before = h.service.state();
+    const served = h.served;
+    const state = await h.service.disconnect(null);
+    expect(state).toEqual(before);
+    expect(h.google.revoked).toEqual([]);
+    expect(h.secrets.items.size).toBe(2);
+    expect(readFileSync(join(h.root, 'gmail.json'), 'utf8')).toBe(file);
+    expect(h.served).toBe(served);
+
+    const empty = harness();
+    expect(await empty.service.disconnect(null)).toMatchObject({ status: 'not-connected', accounts: [] });
+    expect(empty.google.revoked).toEqual([]);
+    await h.service.close();
+    await empty.service.close();
+  });
+});
 
 describe('the calls of mlx_gmail with several accounts on', () => {
   it('a search covers every account on, tags each email with its account, newest first, within max', async () => {

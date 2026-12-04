@@ -116,9 +116,14 @@ export interface GmailConnectInput {
   account?: string;
 }
 
-/** `POST /api/gmail/allow-send` and `POST /api/gmail/disconnect`. */
+/** `POST /api/gmail/allow-send`. */
 export interface GmailAccountInput {
   account: string;
+}
+
+/** `POST /api/gmail/disconnect`: `account` disconnects it; no body only finishes the Disconnects still pending. */
+export interface GmailDisconnectInput {
+  account?: string;
 }
 
 /**

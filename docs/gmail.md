@@ -47,7 +47,9 @@ Send button (after the page's 5 s Undo) ─▶ POST …/drafts/:call/send {accou
 - Disconnect (one account): it turns off and `gmail.json` says so (its entry gets `cleanup: true`) first, and no call
   reaches it any more; then revoke at `oauth2.googleapis.com/revoke`, then its Keychain item is deleted, then the entry
   goes. What fails stays pending (`cleanupPending` in the state; the refresh token stays in the Keychain, unused, until
-  Google ended the grant) and is tried again at start and on the next Disconnect or Add. An Add refuses
+  Google ended the grant) and is tried again at start, on the next Disconnect or Add, and by Retry on the page's
+  notice (`POST /api/gmail/disconnect` with no body: only the pending cleanups run; no connected account and no open
+  sign-in is touched, and with none pending nothing changes). An Add refuses
   (`cleanup-pending`) while one cannot finish: the new sign-in may be the same account, and the old revoke would end
   its new grant. Conversations keep the mail they show.
 - Cancel (and the dialog's close) ends the sign-in at once and aborts its token exchange and profile read; the commit
@@ -186,7 +188,7 @@ sees `connecting → connected` with no polling):
 | `POST /api/gmail/connect/cancel`                          | none                                                | `GmailState`                                 |
 | `POST /api/gmail/allow-send` (asks both scopes again)     | `{account}`                                         | `{authUrl, opened, gmail}`                   |
 | `PUT /api/gmail/switches` (no `account`: every account)   | `{account?, useInChat?, useInWork?, askBeforeWeb?}` | `GmailState`                                 |
-| `POST /api/gmail/disconnect`                              | `{account}`                                         | `GmailState`                                 |
+| `POST /api/gmail/disconnect` (none: Finish disconnecting) | `{account}`, or none                                | `GmailState`                                 |
 | `GET /api/gmail/conversations/:id/drafts`                 | none                                                | `{drafts: {[toolCallId]: GmailDraftRecord}}` |
 | `POST /api/gmail/conversations/:id/drafts/:call/send`     | `{account, to, cc?, subject, body, threadId?}`      | `{draft, gmail}`                             |
 | `POST /api/gmail/conversations/:id/drafts/:call/discard`  | none                                                | `{draft, gmail}`                             |

@@ -36,6 +36,7 @@ export const INTEGRATIONS = {
     connectAgainAria: 'Connect Gmail again',
     disconnectAria: "Disconnect {email} and remove Portato's access",
     cleanupPending: "Disconnect is not finished: Portato could not end Google's access yet. It tries again on its own.",
+    finishAria: 'Finish disconnecting Gmail',
     stateError: 'not working',
   },
   github: {

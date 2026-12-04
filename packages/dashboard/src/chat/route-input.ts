@@ -53,6 +53,7 @@ import { isCallId } from './gmail-account/drafts.js';
 import type {
   GmailAccountInput,
   GmailConnectInput,
+  GmailDisconnectInput,
   GmailSendInput,
   GmailSwitchesInput,
 } from './gmail-account/types.js';
@@ -898,7 +899,14 @@ export function gmailConnectInput(body: unknown): GmailConnectInput {
   return Object.hasOwn(record, 'account') ? { account: gmailAccountField(record.account) } : {};
 }
 
-/** `POST /api/gmail/allow-send` and `POST /api/gmail/disconnect`: `{account}`. */
+/** `POST /api/gmail/disconnect`: `{account}` disconnects it; no body only finishes the pending Disconnects. */
+export function gmailDisconnectInput(body: unknown): GmailDisconnectInput {
+  if (body === undefined || body === null) return {};
+  const record = exactBody(body, { account: 'string' }, []);
+  return Object.hasOwn(record, 'account') ? { account: gmailAccountField(record.account) } : {};
+}
+
+/** `POST /api/gmail/allow-send`: `{account}`. */
 export function gmailAccountInput(body: unknown): GmailAccountInput {
   const record = exactBody(body, { account: 'string' }, ['account']);
   return { account: gmailAccountField(record.account) };

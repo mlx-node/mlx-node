@@ -27,7 +27,9 @@ export type GmailRowAction =
   | { kind: 'cancel' }
   | { kind: 'retry'; purpose: GmailSignInPurpose }
   /** `ok`: an account works (a check before "Connected"); else the toggle reads "Details". */
-  | { kind: 'toggle'; ok: boolean };
+  | { kind: 'toggle'; ok: boolean }
+  /** No account, but a Disconnect could not end Google's access or delete the sign-in yet: finish it. */
+  | { kind: 'finish-disconnect' };
 
 export interface GmailSignInView {
   purpose: GmailSignInPurpose;
@@ -191,7 +193,16 @@ export function gmailRowModel(state: GmailState, flow: ConnectFlow, origin: Flow
     );
   if (state.status === 'connecting')
     return connecting({ purpose: 'connect', account: null, authUrl: null, local: false }, false);
-  // An Add first finishes a Disconnect that is still pending, so Connect stays; the notice says it is not finished.
+  // Connect would wait for the Disconnect still pending, so the row finishes it first.
+  if (state.cleanupPending)
+    return {
+      key: 'cleanup-pending',
+      line: { text: INTEGRATIONS.gmail.notConnected, tone: 'quiet' },
+      action: { kind: 'finish-disconnect' },
+      details: 'none',
+      ...none,
+      ...notice,
+    };
   return {
     key: 'not-connected',
     line: { text: INTEGRATIONS.gmail.notConnected, tone: 'quiet' },
