@@ -130,16 +130,15 @@ describe('the draft slot under a default', () => {
     expect(draft.claim('d2', '/other', 'c2', 'auto')).toEqual({ mode: 'auto', by: 'user' });
   });
 
-  it('a pick below the default is a ceiling: a lowered default lowers it, a raised one does not lift it', () => {
+  it('a pick below the default is fixed: the default moving later does not move it', () => {
     const { draft, set } = slot('bypass');
     draft.lower('d1', 'auto');
     set('ask');
-    expect(draft.modeOf('d1')).toBe('ask');
-    expect(draft.shown()).toEqual({ draft: 'd1', mode: 'ask' });
+    expect(draft.modeOf('d1')).toBe('auto');
+    expect(draft.shown()).toEqual({ draft: 'd1', mode: 'auto' });
     set('bypass');
     expect(draft.modeOf('d1')).toBe('auto');
-    set('auto');
-    expect(draft.claim('d1', '/p', 'c1', 'auto')).toEqual({ mode: 'auto', by: 'default' });
+    expect(draft.claim('d1', '/p', 'c1', 'auto')).toEqual({ mode: 'auto', by: 'user' });
   });
 
   it('a confirmed pick beats the default and keeps its folder law', () => {
@@ -158,14 +157,17 @@ describe('the draft slot under a default', () => {
     expect(draft.shown()).toBeNull();
   });
 
-  it('with no pick the default never passes the mode the page showed; a pick of the draft ignores it', () => {
+  it('no grant passes the mode the page showed: the default, a pick below it, or a confirmed pick', () => {
     const { draft } = slot('bypass');
     expect(draft.claim('d1', '/p', 'c1', 'ask')).toBeNull();
+    expect(draft.spent('d1')).toBeNull();
     expect(draft.claim('d2', '/p', 'c2', 'auto')).toEqual({ mode: 'auto', by: 'default' });
     draft.lower('d3', 'auto');
-    expect(draft.claim('d3', '/p', 'c3', 'ask')).toEqual({ mode: 'auto', by: 'user' });
-    draft.set('d4', 'auto', '/p');
-    expect(draft.claim('d4', '/p', 'c4', 'ask')).toEqual({ mode: 'auto', by: 'user' });
+    expect(draft.claim('d3', '/p', 'c3', 'ask')).toBeNull();
+    draft.set('d4', 'bypass', '/p');
+    expect(draft.claim('d4', '/p', 'c4', 'auto')).toEqual({ mode: 'auto', by: 'user' });
+    draft.set('d5', 'bypass', '/p');
+    expect(draft.claim('d5', '/p', 'c5', 'ask')).toBeNull();
   });
 
   it('one slot: a pick of another draft replaces it, and that draft shows the default again', () => {
@@ -179,17 +181,17 @@ describe('the draft slot under a default', () => {
   });
 });
 
-describe('create body: shownDefault', () => {
+describe('create body: shownMode', () => {
   it('goes with a draft; a value that is not a mode is Ask', () => {
     const base = { mode: 'work', text: 'hi', cwd: '/p', draft: 'd1' };
-    expect(createConversationInput({ ...base, shownDefault: 'bypass' }).shownDefault).toBe('bypass');
-    expect(createConversationInput({ ...base, shownDefault: 'auto' }).shownDefault).toBe('auto');
+    expect(createConversationInput({ ...base, shownMode: 'bypass' }).shownMode).toBe('bypass');
+    expect(createConversationInput({ ...base, shownMode: 'auto' }).shownMode).toBe('auto');
     for (const bad of ['Bypass', 'yolo', '']) {
-      expect(createConversationInput({ ...base, shownDefault: bad }).shownDefault).toBe('ask');
+      expect(createConversationInput({ ...base, shownMode: bad }).shownMode).toBe('ask');
     }
-    expect(createConversationInput(base).shownDefault).toBeUndefined();
-    expect(() => createConversationInput({ mode: 'work', text: 'hi', cwd: '/p', shownDefault: 'ask' })).toThrow();
-    expect(() => createConversationInput({ mode: 'chat', text: 'hi', shownDefault: 'ask' })).toThrow();
+    expect(createConversationInput(base).shownMode).toBeUndefined();
+    expect(() => createConversationInput({ mode: 'work', text: 'hi', cwd: '/p', shownMode: 'ask' })).toThrow();
+    expect(() => createConversationInput({ mode: 'chat', text: 'hi', shownMode: 'ask' })).toThrow();
   });
 });
 

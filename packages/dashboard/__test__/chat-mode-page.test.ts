@@ -2100,7 +2100,7 @@ describe('the New Work screen: a mode picked before the first message', () => {
     expect(new Set(made).size).toBe(made.length);
   });
 
-  it('the create carries the draft id and no mode; while it is on its way only a move down posts; a lower reply is a toast', async () => {
+  it('the create carries the draft id and the mode it showed, never a grant; while it is on its way only a move down posts; a lower reply is a toast', async () => {
     const create = deferred({ conversation: info('pm-made', { permissionMode: 'ask' }), turnId: 't1' });
     const error = vi.spyOn(toast, 'error');
     await openNew({
@@ -2118,6 +2118,7 @@ describe('the New Work screen: a mode picked before the first message', () => {
       modelId: 'qwen3.5-4b',
       cwd: FOLDER,
       draft: 'd1',
+      shownMode: 'bypass',
       plan: false,
     });
     for (const key of ['permissionMode', 'bypass', 'up']) expect(Object.hasOwn(creates()[0]!, key)).toBe(false);

@@ -565,6 +565,8 @@ export class ChatService {
   private savedWorkSettings: WorkSettings;
   /** Each request that names the default adds 1: a raise of the default that waited is refused when it changed. */
   private defaultEpoch = 0;
+  /** Each request that names `claudeCode` adds 1: an older save never puts its value back into memory. */
+  private claudeCodeEpoch = 0;
   private readonly gitDeps: GitDeps;
   /** The git binary found, kept for the app run; a miss is looked for again at the next read. */
   private gitBin: string | null = null;
@@ -995,7 +997,7 @@ export class ChatService {
     const place = input.noFolder === true ? null : cwd;
     const grant =
       mode === 'work' && place !== undefined
-        ? this.draft.claim(input.draft, place, session.sessionId, input.shownDefault ?? 'ask')
+        ? this.draft.claim(input.draft, place, session.sessionId, input.shownMode ?? 'ask')
         : null;
     if (input.draft !== undefined) this.scheduleState();
     if (grant !== null) await this.applyDraft(conversation, grant.mode, grant.by);
@@ -1102,9 +1104,11 @@ export class ChatService {
    * Saves the Work settings. A change of `claudeCode` marks the Work host stale: an idle agent stops at once, a
    * running answer keeps the agent it started with, and the next start reads the new value. Chat is not touched.
    * `defaultPermissionMode` keeps the laws of a conversation's mode: a move down is in memory in this tick (the New
-   * screen and the next create see it at once) and calls back a raise that waits; a raise needs `up` (the confirm's
-   * answer), is written before memory takes it, and is refused when another request named the default meanwhile.
-   * No open conversation changes.
+   * screen and the next create see it at once), calls back a raise that waits, and answers once it is on disk; a raise
+   * needs `up` (the confirm's answer), is written before memory takes it, and is refused when another request named
+   * the default meanwhile. Memory is the truth: a save takes into memory only the fields it changed that no newer
+   * request named, and a raise refused after its write landed writes the live value back before its 409, so the file
+   * equals memory once the saves are done. No open conversation changes.
    */
   async setWorkSettings(patch: WorkSettingsPatch): Promise<WorkSettings> {
     this.assertOpen();
@@ -1122,34 +1126,51 @@ export class ChatService {
         raise = target;
       }
     }
-    const epoch = this.defaultEpoch;
+    if (patch.claudeCode !== undefined) this.claudeCodeEpoch += 1;
+    const defaultEpoch = this.defaultEpoch;
+    const claudeCodeEpoch = this.claudeCodeEpoch;
     const run = this.workSettingsChain.then(async () => {
       this.assertOpen();
-      if (raise !== null && this.defaultEpoch !== epoch) throw modeChanged();
+      if (raise !== null && this.defaultEpoch !== defaultEpoch) throw modeChanged();
+      const code = patch.claudeCode !== undefined && this.claudeCodeEpoch === claudeCodeEpoch ? patch.claudeCode : null;
       const next: WorkSettings = { ...this.workSettings };
-      if (patch.claudeCode !== undefined) next.claudeCode = patch.claudeCode;
+      if (code !== null) next.claudeCode = code;
       if (raise !== null) next.defaultPermissionMode = raise;
-      const saved = this.savedWorkSettings;
-      if (next.claudeCode !== saved.claudeCode || next.defaultPermissionMode !== saved.defaultPermissionMode) {
-        await writeWorkSettings(this.opts.paths.workSettings, next);
-        this.savedWorkSettings = { ...next };
-      }
-      if (raise !== null && this.defaultEpoch !== epoch) {
-        // A move down came while the line was written: it is in memory and its own save follows on this chain.
-        throw modeChanged();
-      }
-      const stale = next.claudeCode !== this.workSettings.claudeCode;
-      const moved = next.defaultPermissionMode !== this.workSettings.defaultPermissionMode;
-      this.workSettings = { claudeCode: next.claudeCode, defaultPermissionMode: next.defaultPermissionMode };
+      await this.saveWorkSettings(next);
+      // Only what this save changed, and only where no newer request named the field since.
+      const live: WorkSettings = { ...this.workSettings };
+      if (code !== null && this.claudeCodeEpoch === claudeCodeEpoch) live.claudeCode = code;
+      const raised = raise !== null && this.defaultEpoch === defaultEpoch ? raise : null;
+      if (raised !== null) live.defaultPermissionMode = raised;
+      const stale = live.claudeCode !== this.workSettings.claudeCode;
+      const moved = live.defaultPermissionMode !== this.workSettings.defaultPermissionMode;
+      this.workSettings = live;
       if (stale) this.hosts.work.markStale();
       if (moved) {
         this.draft.epoch += 1;
         this.scheduleState();
       }
+      if (raise !== null && raised === null) {
+        // Refused after its write landed: the file goes back to the live value before the 409.
+        await this.saveWorkSettings({ ...this.workSettings });
+        throw modeChanged();
+      }
       return { ...this.workSettings };
     });
     this.workSettingsChain = run.catch(() => {});
     return run;
+  }
+
+  /** Writes `next` when it differs from the file. */
+  private async saveWorkSettings(next: WorkSettings): Promise<void> {
+    const saved = this.savedWorkSettings;
+    if (next.claudeCode === saved.claudeCode && next.defaultPermissionMode === saved.defaultPermissionMode) return;
+    await this.writeSettingsFile(next);
+    this.savedWorkSettings = { ...next };
+  }
+
+  private writeSettingsFile(next: WorkSettings): Promise<void> {
+    return writeWorkSettings(this.opts.paths.workSettings, next);
   }
 
   /** Whether the user has tool hooks for a Work folder, or (null) for a folder of the scratch root; a read error says yes. */
@@ -2622,8 +2643,11 @@ export class ChatService {
     }
     if (gone()) throw ApiError.notFound('No such conversation.');
     this.logged.set(id, target);
+    // A refused move up keeps its line in the file; its mark is a plain one, as a refused move up of the user shows,
+    // never "Started in", which the conversation did not.
+    const refusedMark = markOf(line.by === 'default' ? { ...line, by: 'user' } : line, place);
     if (this.epochOf(id) !== epoch) {
-      conversation.permissionMark(markOf(line, place));
+      conversation.permissionMark(refusedMark);
       throw modeChanged();
     }
     const opened = cardOpen();
@@ -2631,7 +2655,7 @@ export class ChatService {
       // A card opened while the line was written: it offers "always" answers, so Auto is refused and the record closed.
       const back: PermissionLine = { kind: 'mode', at: this.now(), mode: 'ask', from: target, by: 'user' };
       this.logged.set(id, 'ask');
-      conversation.permissionMark(markOf(line, place));
+      conversation.permissionMark(refusedMark);
       conversation.permissionMark(markOf(back, place));
       await this.permissionLog.append(id, back).catch(() => {});
       throw opened;

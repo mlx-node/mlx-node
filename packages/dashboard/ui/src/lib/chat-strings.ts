@@ -879,6 +879,8 @@ export const CHAT = {
     failed: 'The permission mode could not be changed.',
     /** The first message's conversation did not get the default in Settings. */
     defaultFailed: 'This conversation could not start in {mode}, your default. It is in Ask.',
+    /** As `defaultFailed`, when the conversation got a mode above Ask; `{now}` is that mode. */
+    defaultLower: 'This conversation could not start in {mode}, your default. It is in {now}.',
     draftFoot: 'For this new conversation only. It goes back to Ask when you change the folder or leave this screen.',
     /** The draft foot when the default in Settings is above Ask. */
     draftFootDefault:

@@ -250,10 +250,10 @@ export interface CreateConversationInput {
   /** Work: the New screen's draft id. The mode picked for it is the Control Panel's record, never the page's word. */
   draft?: string;
   /**
-   * Work with a draft: the mode the New screen's chip showed at Send when it showed the default in Settings. With no
-   * pick of the draft, the default never starts the conversation above it; absent or not a mode, it is Ask.
+   * Work with a draft: the mode the New screen's chip showed at Send. The conversation never starts above it, from the
+   * draft's pick or the default in Settings; absent or not a mode, it is Ask.
    */
-  shownDefault?: PermissionMode;
+  shownMode?: PermissionMode;
   attachments?: AttachmentInput[];
   /** Work: the first message asks for plan mode. */
   plan?: boolean;
@@ -274,7 +274,7 @@ export function createConversationInput(body: unknown): CreateConversationInput 
       cwd: 'string',
       noFolder: 'boolean',
       draft: 'string',
-      shownDefault: 'string',
+      shownMode: 'string',
       attachments: 'array',
       plan: 'boolean',
       thinking: 'string',
@@ -289,9 +289,7 @@ export function createConversationInput(body: unknown): CreateConversationInput 
     if (record.cwd !== undefined) throw bad(PLACE_TWICE);
   }
   if (record.draft !== undefined && mode !== 'work') throw bad('Field "draft" is only accepted in Work mode.');
-  if (record.shownDefault !== undefined && record.draft === undefined) {
-    throw bad('Field "shownDefault" goes with "draft".');
-  }
+  if (record.shownMode !== undefined && record.draft === undefined) throw bad('Field "shownMode" goes with "draft".');
   if (record.plan !== undefined && mode !== 'work') throw bad(PLAN_WORK_ONLY);
   const input: CreateConversationInput = { mode, text: checkText(record.text as string) };
   if (record.plan !== undefined) input.plan = record.plan as boolean;
@@ -308,9 +306,9 @@ export function createConversationInput(body: unknown): CreateConversationInput 
     if (!isIdShape(draft)) throw bad('Field "draft" is not a draft id.');
     input.draft = draft;
   }
-  if (record.shownDefault !== undefined) {
-    const shown = record.shownDefault;
-    input.shownDefault = shown === 'auto' || shown === 'bypass' ? shown : 'ask';
+  if (record.shownMode !== undefined) {
+    const shown = record.shownMode;
+    input.shownMode = shown === 'auto' || shown === 'bypass' ? shown : 'ask';
   }
   const attachments = attachmentsOf(record.attachments, input.text);
   if (attachments !== undefined) input.attachments = attachments;

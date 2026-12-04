@@ -13,7 +13,7 @@ interface Slot {
   mode: PermissionMode;
   /**
    * True: a confirm's move up made it, for `cwd`, the folder `checkWorkFolder` returned (null: no folder, which only
-   * a `noFolder` create claims). False: a move down below the default, a ceiling the default never passes.
+   * a `noFolder` create claims). False: a move down below the default, which needs no folder.
    */
   confirmed: boolean;
   cwd: string | null;
@@ -27,7 +27,8 @@ export interface DraftGrant {
 
 /**
  * The mode picked on the New Work screen before a conversation exists. One at a time; never on disk. A draft with no
- * pick of its own shows the default (`defaultMode`, read at each call), and its create starts in it.
+ * pick of its own shows the default (`defaultMode`, read at each call), and its create starts in it. A pick, up or
+ * down, is that mode whatever the default does later.
  */
 export class PermissionDraft {
   /** Every draft route call and every claim adds 1: a move up that waited is refused when it changed. */
@@ -38,14 +39,10 @@ export class PermissionDraft {
 
   constructor(private readonly defaultMode: () => PermissionMode) {}
 
-  private shownMode(slot: Slot): PermissionMode {
-    return slot.confirmed ? slot.mode : lowest(slot.mode, this.defaultMode());
-  }
-
   /** The slot's mode when it is this draft's, else the default. */
   modeOf(draft: string): PermissionMode {
     const slot = this.slot;
-    return slot !== null && slot.draft === draft ? this.shownMode(slot) : this.defaultMode();
+    return slot !== null && slot.draft === draft ? slot.mode : this.defaultMode();
   }
 
   /** The conversation that took this draft's pick, else null. */
@@ -59,8 +56,8 @@ export class PermissionDraft {
   }
 
   /**
-   * A move down. A confirmed pick keeps its folder; with no pick of this draft it becomes a ceiling below the
-   * default, which replaces another draft's slot. Ask with an Ask default empties the slot.
+   * A move down. A confirmed pick keeps its folder; with no pick of this draft it becomes this draft's pick, which
+   * replaces another draft's slot. Ask with an Ask default empties the slot.
    */
   lower(draft: string, target: PermissionMode): void {
     const slot = this.slot;
@@ -75,29 +72,27 @@ export class PermissionDraft {
 
   /**
    * The mode the conversation just made from this draft in `cwd` starts in (null: made without a folder); the slot
-   * empties. A confirmed pick made for another folder gives Ask, as does no draft. Null for Ask. `shown`: the mode the
-   * page's chip showed at Send when it showed the default (Ask when the page sent none); with no pick the default never
-   * passes it, so a default raised after the page drew its chip does not start the conversation higher than the user
-   * saw. A pick of the draft keeps its own rules.
+   * empties. The draft's pick, else the default; a confirmed pick made for another folder gives Ask, as does no draft.
+   * `shown`: the mode the page's chip showed at Send (Ask when the page sent none); no grant passes it, so a default
+   * or a pick that changed after the page drew its chip never starts the conversation higher than the user saw. Null
+   * for Ask.
    */
   claim(draft: string | undefined, cwd: string | null, conversation: string, shown: PermissionMode): DraftGrant | null {
     if (draft === undefined) return null;
     this.epoch += 1;
     if (this.taken.has(draft)) return null;
-    const current = this.defaultMode();
     const slot = this.slot;
-    let grant: DraftGrant | null;
+    let base: { mode: PermissionMode; by: DraftGrant['by'] };
     if (slot === null || slot.draft !== draft) {
-      const mode = lowest(current, shown);
-      grant = mode === 'ask' ? null : { mode, by: 'default' };
+      base = { mode: this.defaultMode(), by: 'default' };
     } else {
       this.slot = null;
-      const mode = this.shownMode(slot);
-      if (mode === 'ask' || (slot.confirmed && slot.cwd !== cwd)) grant = null;
-      else grant = { mode, by: !slot.confirmed && mode === current ? 'default' : 'user' };
+      base = { mode: slot.confirmed && slot.cwd !== cwd ? 'ask' : slot.mode, by: 'user' };
     }
-    if (grant !== null) this.taken.set(draft, conversation);
-    return grant;
+    const mode = lowest(base.mode, shown);
+    if (mode === 'ask') return null;
+    this.taken.set(draft, conversation);
+    return { mode, by: base.by };
   }
 
   /** The conversation was deleted: its draft goes. */
@@ -113,9 +108,9 @@ export class PermissionDraft {
     return was;
   }
 
-  /** The slot's draft and the mode it shows; null when empty. */
+  /** The slot's draft and its mode; null when empty. */
   shown(): { draft: string; mode: PermissionMode } | null {
     const slot = this.slot;
-    return slot === null ? null : { draft: slot.draft, mode: this.shownMode(slot) };
+    return slot === null ? null : { draft: slot.draft, mode: slot.mode };
   }
 }

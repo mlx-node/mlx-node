@@ -1629,6 +1629,7 @@ describe('Chat service — attachments', () => {
               modelId: model,
               attachments: [tool(stage, 3)],
               draft,
+              shownMode: mode,
             });
             expect(conversation.permissionMode).toBe(mode);
             const page = new Page(svc, conversation.id);

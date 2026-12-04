@@ -1289,7 +1289,7 @@ export default function Chat(): ReactElement {
           cwd?: string;
           noFolder?: true;
           draft?: string;
-          shownDefault?: PermissionMode;
+          shownMode?: PermissionMode;
           attachments?: AttachmentInput[];
           plan?: boolean;
           thinking?: ThinkingLevel;
@@ -1302,8 +1302,8 @@ export default function Chat(): ReactElement {
           if (next.permission.cwd === null) body.noFolder = true;
           else body.cwd = next.permission.cwd;
           body.draft = next.permission.draft;
-          // The default in Settings never starts the conversation above the mode the chip showed.
-          if (next.permission.fromDefault) body.shownDefault = next.permission.shown;
+          // The conversation never starts above the mode the chip showed.
+          body.shownMode = next.permission.shown;
           draftSent.current = next.permission.draft;
         }
         let reply: CreateReply;
@@ -1323,7 +1323,12 @@ export default function Chat(): ReactElement {
           if (modeRank(answered) < modeRank(startShown.current)) {
             const p = CHAT.permission;
             const shown = startShown.current;
-            toast.error(next.permission.fromDefault ? fill(p.defaultFailed, { mode: p.modes[shown] }) : p.failed);
+            const words = { mode: p.modes[shown], now: p.modes[answered] };
+            toast.error(
+              !next.permission.fromDefault
+                ? p.failed
+                : fill(answered === 'ask' ? p.defaultFailed : p.defaultLower, words),
+            );
           }
           lowerStart(next.ts, answered);
           setBorn({ conversation: id, draft: next.permission.draft });

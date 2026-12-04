@@ -3080,14 +3080,18 @@ The page is `ui/src/pages/chat.tsx` plus `ui/src/pages/chat/`.
 
   _The default._ Settings, Coding, Work has **Default permission mode** (three cards, Ask/Auto/Bypass;
   `defaultPermissionMode` in `work-settings.json`). It keeps the mode laws: a raise needs `up: true` from its confirm
-  dialog (else 409 `mode-changed`, which also calls back a raise that waits), a move down is in memory at once and
-  saved after. A draft with no pick of its own shows the default (`ChatHostState.permissionDefault`); a pick on the
-  New screen beats it, and a move down below it (Ask too) is kept as the draft's pick, a ceiling the default never
-  passes. With no pick, the create of a draft (only a Work create from the New screen names one) applies the default
-  through the same move up as a pick, its Auto temp folder named by the host itself; the mode line and the thread mark
-  carry `by: 'default'` ("Started in Bypass, your default in Settings."). A default that cannot apply leaves Ask, the
-  turn starts, and the page's toast says so. Chat, forks, rewinds, restarts, creates with no draft and open
-  conversations never take it.
+  dialog (a trusted click 600 ms after the text, as in a conversation; else 409 `mode-changed`, which also calls back a
+  raise that waits), a move down is in memory at once and answers once it is on disk. Memory is the truth: a save
+  takes into memory only the fields it changed that no newer request named, and a raise refused after its write landed
+  writes the live value back first, so the file equals memory once the saves are done. A draft with no pick of its own
+  shows the default (`ChatHostState.permissionDefault`); a pick on the New screen, up or down (Ask too), is that mode
+  whatever the default does later. With no pick, the create of a draft (only a Work create from the New screen names
+  one) applies the default through the same move up as a pick, its Auto temp folder named by the host itself; the mode
+  line and the thread mark carry `by: 'default'` ("Started in Bypass, your default in Settings."). Every create from the
+  New screen sends `shownMode`, the mode its chip showed (none or not a mode: Ask), and no pick or default starts the
+  conversation above it. A start that cannot apply leaves Ask, the turn starts, and the page's toast names the mode the
+  conversation got; a start refused after its line was written keeps the line but shows a plain mode mark. Chat,
+  forks, rewinds, restarts, creates with no draft and open conversations never take the default.
 
   _On the page._ The chip shows the mode the stream says, never its own click: Ask is a plain chip, Auto has a quiet
   fill, Bypass the danger border, tint and ink, and keeps its word where a narrow row drops the words of the other

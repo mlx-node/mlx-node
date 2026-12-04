@@ -16,6 +16,7 @@ import { PermissionLog, type PermissionLine } from '../src/chat/permission-log.j
 import { routeError } from '../src/chat/route-errors.js';
 import type { ChatService } from '../src/chat/service.js';
 import type { ChatHostEvent, ConversationEvent, Interaction, PermissionMark } from '../src/chat/types.js';
+import { readWorkSettingsSync } from '../src/chat/work-settings.js';
 import { applyConversationEvent, type ConversationState } from '../ui/src/lib/chat-store.js';
 import { fakeService, until, type FakeService, type Json } from './helpers/chat-fake.js';
 
@@ -225,7 +226,7 @@ describe('the default at the first message of the New Work screen', () => {
         text: 'printf',
         cwd: project,
         draft: 'd1',
-        shownDefault: 'bypass',
+        shownMode: 'bypass',
       });
       const id = made.conversation.id;
       expect([made.conversation.permissionMode, svc.modeOf(id)]).toEqual(['bypass', 'bypass']);
@@ -252,7 +253,7 @@ describe('the default at the first message of the New Work screen', () => {
         async (fake, project) => {
           const svc = fake.service;
           await svc.setWorkSettings({ defaultPermissionMode: 'auto', up: true });
-          const made = await svc.create({ mode: 'work', text: 'ls', cwd: project, draft: 'd1', shownDefault: 'auto' });
+          const made = await svc.create({ mode: 'work', text: 'ls', cwd: project, draft: 'd1', shownMode: 'auto' });
           expect(made.conversation.permissionMode).toBe('auto');
           expect(logLines(fake, made.conversation.id)[0]).toMatchObject({
             kind: 'mode',
@@ -274,18 +275,18 @@ describe('the default at the first message of the New Work screen', () => {
     }
   }, 30_000);
 
-  it('never above the mode the page showed: a default raised or lowered after the chip was drawn, or no value', async () => {
+  it('never above the mode the page showed: a default raised or lowered after the chip was drawn, a pick, or no value', async () => {
     await withWork(async (fake, project) => {
       const svc = fake.service;
       // The page drew Ask; the default went to Bypass before the first message arrived.
       await svc.setWorkSettings({ defaultPermissionMode: 'bypass', up: true });
-      const a = await svc.create({ mode: 'work', text: 'ls', cwd: project, draft: 'd1', shownDefault: 'ask' });
+      const a = await svc.create({ mode: 'work', text: 'ls', cwd: project, draft: 'd1', shownMode: 'ask' });
       expect([a.conversation.permissionMode, svc.modeOf(a.conversation.id)]).toEqual(['ask', 'ask']);
       expect(logLines(fake, a.conversation.id)).toEqual([]);
       await rejectCard(svc, a.conversation.id);
       // The page drew Bypass; the default went down to Auto: Auto, the lower of the two.
       await svc.setWorkSettings({ defaultPermissionMode: 'auto' });
-      const b = await svc.create({ mode: 'work', text: 'ls', cwd: project, draft: 'd2', shownDefault: 'bypass' });
+      const b = await svc.create({ mode: 'work', text: 'ls', cwd: project, draft: 'd2', shownMode: 'bypass' });
       expect(b.conversation.permissionMode).toBe('auto');
       expect(modeLines(fake, b.conversation.id)).toEqual(['ask>auto:default']);
       await svc.cancel(b.conversation.id);
@@ -294,11 +295,12 @@ describe('the default at the first message of the New Work screen', () => {
       const c = await svc.create({ mode: 'work', text: 'ls', cwd: project, draft: 'd3' });
       expect([c.conversation.permissionMode, svc.modeOf(c.conversation.id)]).toEqual(['ask', 'ask']);
       await rejectCard(svc, c.conversation.id);
-      // A confirmed pick keeps its own rules.
+      // A confirmed pick too: the page still showed Auto.
       await svc.setWorkSettings({ defaultPermissionMode: 'ask' });
       await svc.setDraftPermissionMode('d4', 'bypass', true, project, null);
-      const d = await svc.create({ mode: 'work', text: 'printf', cwd: project, draft: 'd4', shownDefault: 'ask' });
-      expect(d.conversation.permissionMode).toBe('bypass');
+      const d = await svc.create({ mode: 'work', text: 'ls', cwd: project, draft: 'd4', shownMode: 'auto' });
+      expect(d.conversation.permissionMode).toBe('auto');
+      expect(modeLines(fake, d.conversation.id)).toEqual(['ask>auto:user']);
       await svc.cancel(d.conversation.id);
     });
   }, 30_000);
@@ -309,13 +311,13 @@ describe('the default at the first message of the New Work screen', () => {
       await svc.setWorkSettings({ defaultPermissionMode: 'bypass', up: true });
       expect(await svc.setDraftPermissionMode('d1', 'ask', false, null, null)).toEqual({ mode: 'ask' });
       expect((await svc.state()).permissionDraft).toEqual({ draft: 'd1', mode: 'ask' });
-      const a = await svc.create({ mode: 'work', text: 'ls', cwd: project, draft: 'd1' });
+      const a = await svc.create({ mode: 'work', text: 'ls', cwd: project, draft: 'd1', shownMode: 'ask' });
       expect(a.conversation.permissionMode).toBe('ask');
       expect(logLines(fake, a.conversation.id)).toEqual([]);
       await rejectCard(svc, a.conversation.id);
 
       expect(await svc.setDraftPermissionMode('d2', 'auto', false, null, null)).toEqual({ mode: 'auto' });
-      const b = await svc.create({ mode: 'work', text: 'ls', cwd: project, draft: 'd2' });
+      const b = await svc.create({ mode: 'work', text: 'ls', cwd: project, draft: 'd2', shownMode: 'auto' });
       expect(b.conversation.permissionMode).toBe('auto');
       expect(modeLines(fake, b.conversation.id)).toEqual(['ask>auto:user']);
       await svc.cancel(b.conversation.id);
@@ -324,7 +326,7 @@ describe('the default at the first message of the New Work screen', () => {
       const stale = await apiError(svc.setDraftPermissionMode('d3', 'auto', false, null, null));
       expect(stale.reason).toBe('mode-changed');
       expect(await svc.setDraftPermissionMode('d3', 'auto', true, project, null)).toEqual({ mode: 'auto' });
-      const c = await svc.create({ mode: 'work', text: 'ls', cwd: project, draft: 'd3' });
+      const c = await svc.create({ mode: 'work', text: 'ls', cwd: project, draft: 'd3', shownMode: 'auto' });
       expect(modeLines(fake, c.conversation.id)).toEqual(['ask>auto:user']);
       await svc.cancel(c.conversation.id);
     });
@@ -341,7 +343,7 @@ describe('the default at the first message of the New Work screen', () => {
           await original();
         },
         async () => {
-          made = await svc.create({ mode: 'work', text: 'ls', cwd: project, draft: 'd1', shownDefault: 'bypass' });
+          made = await svc.create({ mode: 'work', text: 'ls', cwd: project, draft: 'd1', shownMode: 'bypass' });
         },
       );
       const id = made!.conversation.id;
@@ -364,7 +366,7 @@ describe('the default at the first message of the New Work screen', () => {
       };
       let made: Awaited<ReturnType<ChatService['create']>>;
       try {
-        made = await svc.create({ mode: 'work', text: 'ls', cwd: project, draft: 'd1', shownDefault: 'bypass' });
+        made = await svc.create({ mode: 'work', text: 'ls', cwd: project, draft: 'd1', shownMode: 'bypass' });
       } finally {
         target.folderState = original;
       }
@@ -414,7 +416,7 @@ describe('the default at the first message of the New Work screen', () => {
         text: 'printf',
         cwd: project,
         draft: 'd1',
-        shownDefault: 'bypass',
+        shownMode: 'bypass',
       });
       await svc.setWorkSettings({ defaultPermissionMode: 'ask' });
       expect(svc.modeOf(made.conversation.id)).toBe('bypass');
@@ -422,6 +424,146 @@ describe('the default at the first message of the New Work screen', () => {
       await until(() => page.ended(), 8_000);
       page.detach();
       expect(modeLines(fake, made.conversation.id)).toEqual(['ask>bypass:default']);
+    });
+  }, 30_000);
+});
+
+/** Holds the service's next write of `work-settings.json` until released; later writes run at once. */
+function holdSettingsWrite(svc: ChatService): { waiting: () => boolean; release: () => void } {
+  const target = svc as unknown as { writeSettingsFile: (next: unknown) => Promise<void> };
+  const original = target.writeSettingsFile.bind(svc);
+  let release = (): void => {};
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let waiting = false;
+  let held = false;
+  target.writeSettingsFile = async (next: unknown) => {
+    if (!held) {
+      held = true;
+      waiting = true;
+      await gate;
+      waiting = false;
+    }
+    return original(next);
+  };
+  return { waiting: () => waiting, release };
+}
+
+function settled(promise: Promise<unknown>): () => boolean {
+  let done = false;
+  promise.then(
+    () => (done = true),
+    () => (done = true),
+  );
+  return () => done;
+}
+
+describe('the default in Settings: an older save never undoes a newer one', () => {
+  it('a claudeCode save mid write, then Ask: Ask is live and on disk', async () => {
+    await withWork(async (fake) => {
+      const svc = fake.service;
+      await svc.setWorkSettings({ defaultPermissionMode: 'bypass', up: true });
+      const hold = holdSettingsWrite(svc);
+      const code = svc.setWorkSettings({ claudeCode: false });
+      await until(() => hold.waiting());
+      const ask = svc.setWorkSettings({ defaultPermissionMode: 'ask' });
+      expect(svc.getWorkSettings().defaultPermissionMode).toBe('ask');
+      hold.release();
+      expect(await code).toMatchObject({ claudeCode: false });
+      expect(await ask).toEqual({ claudeCode: false, defaultPermissionMode: 'ask' });
+      expect(svc.getWorkSettings()).toEqual({ claudeCode: false, defaultPermissionMode: 'ask' });
+      expect(readWorkSettingsSync(fake.paths.workSettings)).toEqual({
+        claudeCode: false,
+        defaultPermissionMode: 'ask',
+      });
+    });
+  }, 30_000);
+
+  it('a raise refused after its write landed writes back the live value before its 409', async () => {
+    await withWork(async (fake) => {
+      const svc = fake.service;
+      const hold = holdSettingsWrite(svc);
+      const up = apiError(svc.setWorkSettings({ defaultPermissionMode: 'bypass', up: true }));
+      await until(() => hold.waiting());
+      const stale = await apiError(svc.setWorkSettings({ defaultPermissionMode: 'auto' }));
+      expect([stale.code, stale.reason]).toEqual(['E_CONFLICT', 'mode-changed']);
+      hold.release();
+      const refused = await up;
+      expect([refused.code, refused.reason]).toEqual(['E_CONFLICT', 'mode-changed']);
+      expect(svc.getWorkSettings().defaultPermissionMode).toBe('ask');
+      expect(readWorkSettingsSync(fake.paths.workSettings).defaultPermissionMode).toBe('ask');
+    });
+  }, 30_000);
+
+  it('a move down answers only once its value is on disk', async () => {
+    await withWork(async (fake) => {
+      const svc = fake.service;
+      await svc.setWorkSettings({ defaultPermissionMode: 'bypass', up: true });
+      const hold = holdSettingsWrite(svc);
+      const down = svc.setWorkSettings({ defaultPermissionMode: 'ask' });
+      const done = settled(down);
+      await until(() => hold.waiting());
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(done()).toBe(false);
+      expect(svc.getWorkSettings().defaultPermissionMode).toBe('ask');
+      hold.release();
+      expect((await down).defaultPermissionMode).toBe('ask');
+      expect(readWorkSettingsSync(fake.paths.workSettings).defaultPermissionMode).toBe('ask');
+    });
+  }, 30_000);
+});
+
+describe('the default at the first message: a refused start and a fixed pick', () => {
+  it('the draft moved to Ask while the start line was written: Ask, and no "Started in" mark', async () => {
+    await withWork(async (fake, project) => {
+      const svc = fake.service;
+      await svc.setWorkSettings({ defaultPermissionMode: 'bypass', up: true });
+      let release = (): void => {};
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let writing = false;
+      let made: Awaited<ReturnType<ChatService['create']>> | null = null;
+      await patchAppend(
+        async (line, original) => {
+          if (line.kind === 'mode' && line.mode === 'bypass') {
+            writing = true;
+            await gate;
+          }
+          await original();
+        },
+        async () => {
+          const making = svc.create({ mode: 'work', text: 'ls', cwd: project, draft: 'd1', shownMode: 'bypass' });
+          await until(() => writing, 5_000);
+          expect(await svc.setDraftPermissionMode('d1', 'ask', false, null, null)).toEqual({ mode: 'ask' });
+          release();
+          made = await making;
+        },
+      );
+      const id = made!.conversation.id;
+      expect([made!.conversation.permissionMode, svc.modeOf(id)]).toEqual(['ask', 'ask']);
+      const page = new Page(svc, id);
+      await until(() => page.marks().filter((m) => m.kind === 'mode').length === 2, 5_000);
+      const marks = page.marks().filter((m): m is Extract<PermissionMark, { kind: 'mode' }> => m.kind === 'mode');
+      expect(marks.map((m) => `${m.from}>${m.mode}:${m.by}`)).toEqual(['ask>bypass:user', 'bypass>ask:user']);
+      page.detach();
+      await rejectCard(svc, id);
+    });
+  }, 30_000);
+
+  it('a pick below the default is fixed: a default lowered then raised again does not move it', async () => {
+    await withWork(async (_fake, project) => {
+      const svc = _fake.service;
+      await svc.setWorkSettings({ defaultPermissionMode: 'bypass', up: true });
+      await svc.setDraftPermissionMode('d1', 'auto', false, null, null);
+      await svc.setWorkSettings({ defaultPermissionMode: 'ask' });
+      expect((await svc.state()).permissionDraft).toEqual({ draft: 'd1', mode: 'auto' });
+      await svc.setWorkSettings({ defaultPermissionMode: 'bypass', up: true });
+      expect((await svc.state()).permissionDraft).toEqual({ draft: 'd1', mode: 'auto' });
+      const made = await svc.create({ mode: 'work', text: 'ls', cwd: project, draft: 'd1', shownMode: 'auto' });
+      expect(made.conversation.permissionMode).toBe('auto');
+      await svc.cancel(made.conversation.id);
     });
   }, 30_000);
 });
