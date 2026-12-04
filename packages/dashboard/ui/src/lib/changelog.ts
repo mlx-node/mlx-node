@@ -48,22 +48,32 @@ export const CHANGELOG: readonly ChangelogEntry[] = [
       {
         type: 'new',
         text: 'Connect Gmail from the Tools menu or Settings › Integrations. You sign in once in your browser, and nothing needs to be typed.',
+        pr: 486,
       },
       {
         type: 'new',
         text: 'The model searches and reads your mail, and each search and read shows in the conversation. It writes replies as drafts that you can edit.',
+        pr: 486,
       },
       {
         type: 'new',
         text: 'A draft is sent only when you click Send, and you have 5 seconds to undo it.',
+        pr: 486,
       },
       {
         type: 'new',
         text: 'Your mail goes only between your computer and Google. The sign-in is kept in the macOS Keychain, the Windows Credential Manager or the system keyring.',
+        pr: 486,
       },
       {
         type: 'new',
         text: 'After Chat reads your mail, it asks you before each web search, shows what it will send, and lets you always allow it.',
+        pr: 486,
+      },
+      {
+        type: 'improved',
+        text: 'Settings has a new Integrations tab for Gmail and GitHub. The GitHub sign-in moved there from Coding.',
+        pr: 486,
       },
     ],
   },
