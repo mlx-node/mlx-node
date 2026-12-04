@@ -64,6 +64,8 @@ const JS_URL_PREFIXES = [
   'https://portato.si/changelog',
   // Export for debug: Open an issue.
   'https://github.com/mlx-node/mlx-node/issues/new',
+  // Gmail: Open in Gmail on a sent draft (a link the person opens, not a request).
+  'https://mail.google.com/mail/u/0/#all/',
 ];
 
 function endsWith(name: string, suffix: string): boolean {

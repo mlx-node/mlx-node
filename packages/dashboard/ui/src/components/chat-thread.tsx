@@ -91,6 +91,7 @@ import type {
 } from '../lib/chat-types';
 import type { CodeLang } from '../lib/code-lang';
 import { formatBytes, formatClock, formatCount, formatNumber } from '../lib/format';
+import { draftOf, gmailCallOf } from '../lib/gmail-tools';
 import { type RowWords, rowWords } from '../lib/helper-words';
 import { truncateMiddle } from '../lib/labels';
 import { hostStartWords, pdfNames, pdfRunName, pdfUnread } from '../lib/pdf-run';
@@ -163,6 +164,7 @@ import { AllowedCard, HelperMarkLists, MarkLine } from './chat-permission-marks'
 import { MessageText, SENT_TEXT_STYLE } from './command-text';
 import { CompactionMark } from './compaction-mark';
 import { GithubText } from './github-text';
+import { GmailActivityRow, GmailDraftCard, GmailDraftsContext, useThreadDrafts } from './gmail-thread';
 import { RecapRow } from './history-mark';
 import { NoteRow } from './note-row';
 import { NoticeRow } from './notice-row';
@@ -1330,6 +1332,7 @@ function sameToolRow(a: ToolRowProps, b: ToolRowProps): boolean {
 
 const ToolRow = memo(function ToolRow(props: ToolRowProps): ReactElement {
   const { entry, at, mode, refusal, folder, names } = props;
+  const gmail = useMemo(() => gmailCallOf(entry), [entry]);
   const web = useMemo(() => (mode === 'chat' ? webCallOf(entry) : null), [mode, entry]);
   const work = useMemo(() => (mode === 'work' ? workCallOf(entry, folder) : null), [mode, entry, folder]);
   const form = useMemo(
@@ -1340,6 +1343,12 @@ const ToolRow = memo(function ToolRow(props: ToolRowProps): ReactElement {
     return (
       <EntryAnchor at={at}>
         <WorkflowToolRow entry={entry} form={form} />
+      </EntryAnchor>
+    );
+  if (gmail !== null)
+    return (
+      <EntryAnchor at={at}>
+        <GmailActivityRow entry={entry} call={gmail.call} result={gmail.result} live={props.live} />
       </EntryAnchor>
     );
   if (work !== null)
@@ -1742,6 +1751,16 @@ const TurnView = memo(function TurnView(props: TurnViewProps): ReactElement | nu
       pushBlock(at, launchRun, entry);
       continue;
     }
+    const draft = entry.kind === 'tool' ? draftOf(entry) : null;
+    if (entry.kind === 'tool' && draft !== null) {
+      i += 1;
+      items.push(
+        <EntryAnchor key={at} at={at}>
+          <GmailDraftCard entry={entry} draft={draft} />
+        </EntryAnchor>,
+      );
+      continue;
+    }
     if (entry.kind === 'tool' && entry.ask !== undefined) {
       i += 1;
       items.push(
@@ -1763,6 +1782,7 @@ const TurnView = memo(function TurnView(props: TurnViewProps): ReactElement | nu
         if (
           next.entry.kind !== 'tool' ||
           next.entry.ask !== undefined ||
+          draftOf(next.entry) !== null ||
           (rows.length > 0 && before?.has(next.at) === true) ||
           (mode === 'work' && launchBlock(next.entry, next.at) !== undefined)
         )
@@ -2725,6 +2745,8 @@ export const ChatThread = memo(function ChatThread(props: ChatThreadProps): Reac
     () => ({ names: pdfNamesKept, started: pdfStarted, running: pdfRunning, session: pdfSession, onRead: onReadPdf }),
     [pdfNamesKept, pdfStarted, pdfRunning, pdfSession, onReadPdf],
   );
+  const hasDraft = useMemo(() => entries.some((entry) => entry.kind === 'tool' && draftOf(entry) !== null), [entries]);
+  const threadDrafts = useThreadDrafts(pdfSession, hasDraft);
   const agentHandlers = props.agentHandlers;
   const openAgent = props.openAgent ?? null;
   const marksOpen = props.agentMarksOpen ?? null;
@@ -2877,7 +2899,9 @@ export const ChatThread = memo(function ChatThread(props: ChatThreadProps): Reac
         <JumpContext.Provider value={threadJump}>
           <SubagentRowsContext.Provider value={subagentsById}>
             <RunHelpersContext.Provider value={helpersByRun}>
-              <PdfContext.Provider value={threadPdf}>{thread}</PdfContext.Provider>
+              <PdfContext.Provider value={threadPdf}>
+                <GmailDraftsContext.Provider value={threadDrafts}>{thread}</GmailDraftsContext.Provider>
+              </PdfContext.Provider>
             </RunHelpersContext.Provider>
           </SubagentRowsContext.Provider>
         </JumpContext.Provider>

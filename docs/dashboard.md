@@ -3484,7 +3484,8 @@ whose day has not turned yet). The Chat
 load card and the thread's wait line (`components/wait-clock.tsx`) have a 1 s clock while they are shown, and so do a
 running helper's rows (the rail, the thread row and the run card: `useNow` in the same file); it changes only their
 elapsed-time and quiet-time text (the kernel step count, the engine's request phases and the helper's numbers come
-with the live snapshot and the host state).
+with the live snapshot and the host state). A Gmail draft card's Send countdown (`components/send-countdown.tsx`) ticks
+for its 5 s and reads nothing; the send route runs only when it ends.
 
 ```
  SPA  ── { kind: 'watch', id, topic: 'live' } ──▶  service

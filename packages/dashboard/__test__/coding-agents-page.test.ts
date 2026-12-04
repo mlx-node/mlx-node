@@ -208,10 +208,15 @@ it('its status re-read is the one timer in the SPA, and the docs say so', () => 
   walk(ui);
   expect(timers.sort()).toEqual([
     'components/arc-x/load-card/load-card.tsx',
+    'components/send-countdown.tsx',
     'components/wait-clock.tsx',
     'pages/coding-agents.tsx',
   ]);
-  for (const clock of ['components/arc-x/load-card/load-card.tsx', 'components/wait-clock.tsx']) {
+  for (const clock of [
+    'components/arc-x/load-card/load-card.tsx',
+    'components/send-countdown.tsx',
+    'components/wait-clock.tsx',
+  ]) {
     const source = readFileSync(join(ui, clock), 'utf8');
     for (const reader of ['lib/api', 'lib/use-api', 'fetch(']) expect(source).not.toContain(reader);
   }
