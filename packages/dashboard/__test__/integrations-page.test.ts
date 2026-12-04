@@ -38,12 +38,18 @@ function gmail(change: Partial<GmailState>): GmailState {
 const NOT_CONNECTED = gmail({ status: 'not-connected' });
 const CONNECTED = gmail({
   status: 'connected',
-  email: 'dana.lee@gmail.com',
-  canRead: true,
-  canSend: false,
-  checkedAt: Date.now(),
-  useInChat: true,
-  useInWork: false,
+  accounts: [
+    {
+      email: 'dana.lee@gmail.com',
+      status: 'connected',
+      canRead: true,
+      canSend: false,
+      checkedAt: Date.now(),
+      useInChat: true,
+      useInWork: false,
+      addedAt: Date.now(),
+    },
+  ],
 });
 const SIGNED_IN: GhAuthState = {
   kind: 'signed-in',
@@ -106,7 +112,7 @@ describe('Settings, Integrations', () => {
         opened: true,
         gmail: gmail({
           status: 'connecting',
-          signIn: { purpose: 'connect', authUrl: AUTH_URL, startedAt: 10, expiresAt: 300_010 },
+          signIn: { purpose: 'connect', account: null, authUrl: AUTH_URL, startedAt: 10, expiresAt: 300_010 },
         }),
       },
     });
@@ -137,9 +143,9 @@ describe('Settings, Integrations', () => {
     const toggles = [...shown.container.querySelectorAll('button[aria-expanded]')];
     click(toggles.find((button) => button.getAttribute('aria-label')?.startsWith('Gmail')) ?? null);
     await waitFor(() => shown.text().includes('Use in Work'));
-    expect(shown.text()).toContain('Search and read your mail');
-    expect(shown.text()).not.toContain('Send mail after you click Send');
-    expect(byRole(shown.container, 'button', 'Allow sending')).not.toBeNull();
+    expect(shown.text()).toContain('Search and read');
+    expect(shown.text()).not.toContain('Send after you click Send');
+    expect(byRole(shown.container, 'button', 'Allow sending from dana.lee@gmail.com')).not.toBeNull();
     click(byRole(shown.container, 'button', 'Disconnect'));
     await waitFor(() => shown.text().includes('Remove access?'));
     expect(shown.text()).toContain('Portato deletes the sign-in from the');
@@ -147,14 +153,11 @@ describe('Settings, Integrations', () => {
     await waitFor(() => calls.some((call) => call.method === 'POST' && call.path === '/api/gmail/disconnect'));
   });
 
-  it('shows a Disconnect that could not finish, and Retry asks the disconnect route again', async () => {
-    const calls: ApiCall[] = [];
+  it('shows a Disconnect that could not finish, and keeps Connect, which finishes it first', async () => {
     const pending = gmail({ status: 'not-connected', cleanupPending: true });
-    const shown = await mount(pending, SIGNED_IN, calls, { 'POST /gmail/disconnect': NOT_CONNECTED });
+    const shown = await mount(pending, SIGNED_IN);
     expect(shown.text()).toContain('Disconnect is not finished');
-    expect(byRole(shown.container, 'button', 'Connect Gmail')).toBeNull();
-    click(byRole(shown.container, 'button', 'Finish disconnecting Gmail'));
-    await waitFor(() => calls.some((call) => call.method === 'POST' && call.path === '/api/gmail/disconnect'));
+    expect(byRole(shown.container, 'button', 'Connect Gmail')).not.toBeNull();
   });
 
   it('opens the GitHub fix on its own when signed out, with the command to run', async () => {

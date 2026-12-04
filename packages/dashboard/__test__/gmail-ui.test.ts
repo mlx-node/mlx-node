@@ -28,7 +28,7 @@ import {
   senderName,
   UNDO_MS,
 } from '../ui/src/lib/gmail-tools.js';
-import type { GmailState } from '../ui/src/lib/gmail-types.js';
+import type { GmailAccount, GmailState } from '../ui/src/lib/gmail-types.js';
 import {
   type ConnectFlow,
   gmailPageView,
@@ -55,15 +55,26 @@ function tool(name: string, input: unknown, output?: string, status = 'completed
   } as ToolEntry;
 }
 
-function state(change: Partial<GmailState> = {}): GmailState {
+const DANA = 'dana.lee@gmail.com';
+
+function account(change: Partial<GmailAccount> = {}): GmailAccount {
   return {
+    email: DANA,
     status: 'connected',
-    email: 'dana.lee@gmail.com',
     canRead: true,
     canSend: true,
     checkedAt: 1,
     useInChat: true,
     useInWork: true,
+    addedAt: 1,
+    ...change,
+  };
+}
+
+function state(change: Partial<GmailState> = {}, one: Partial<GmailAccount> = {}): GmailState {
+  return {
+    status: 'connected',
+    accounts: [account(one)],
     askBeforeWeb: true,
     signIn: null,
     lastSignIn: null,
@@ -129,6 +140,7 @@ describe('parseGmailCall: both call shapes', () => {
   it('keeps a result only when it answers the call', () => {
     const search = formatSearchText('is:unread', [
       {
+        account: null,
         id: 'm1',
         threadId: 't1',
         unread: true,
@@ -146,11 +158,16 @@ describe('parseGmailCall: both call shapes', () => {
       kind: 'error',
       code: 'offline',
       sentence: expect.any(String),
+      accounts: [],
     });
   });
 
   it('draws a draft card only for a draft call that did not fail', () => {
-    expect(draftOf(tool('mlx_gmail__gmail_draft', DRAFT, formatDraftText()))).toEqual({ ...DRAFT, cc: '' });
+    expect(draftOf(tool('mlx_gmail__gmail_draft', DRAFT, formatDraftText()))).toEqual({
+      fields: { ...DRAFT, cc: '' },
+      from: null,
+    });
+    expect(draftOf(tool('mlx_gmail__gmail_draft', DRAFT, formatDraftText(DANA)))?.from).toBe(DANA);
     expect(draftOf(tool('mlx_gmail__gmail_draft', DRAFT))).not.toBeNull();
     expect(draftOf(tool('mlx_gmail__gmail_draft', DRAFT, formatErrorText('needs-token')))).toBeNull();
     expect(draftOf(tool('mlx_gmail__gmail_draft', DRAFT, undefined, 'failed'))).toBeNull();
@@ -170,7 +187,7 @@ describe('the draft card: Send, 5 s Undo, then the route', () => {
 
   it('a sent card shows what was sent, not the model draft', () => {
     const model = { to: 'sam@example.com', cc: '', subject: 'Draft', body: 'Model text', threadId: 't1' };
-    const sent = { state: 'sent' as const, messageId: 'm1', threadId: 't1', at: 1 };
+    const sent = { state: 'sent' as const, account: DANA, messageId: 'm1', threadId: 't1', at: 1 };
     expect(
       doneFields(model, { ...sent, to: 'kim@example.com', cc: 'lee@example.com', subject: 'Mine', body: 'My text' }),
     ).toEqual({ to: 'kim@example.com', cc: 'lee@example.com', subject: 'Mine', body: 'My text', threadId: 't1' });
@@ -210,7 +227,14 @@ describe('the draft card: Send, 5 s Undo, then the route', () => {
   });
 
   it('a record from the server wins over any local phase', () => {
-    const record = { state: 'sent', messageId: 'm', threadId: 't', to: 'sam@example.com', at: 5 } as const;
+    const record = {
+      state: 'sent',
+      account: DANA,
+      messageId: 'm',
+      threadId: 't',
+      to: 'sam@example.com',
+      at: 5,
+    } as const;
     expect(
       run([
         { type: 'send', now: 0 },
@@ -230,7 +254,15 @@ describe('the draft card: Send, 5 s Undo, then the route', () => {
   });
 
   it('a Send that may have reached Gmail is never sent again from the card; only Mark as not sent opens it', () => {
-    const unknown = { state: 'unknown', to: 'sam@example.com', cc: '', subject: 'S', body: 'B', at: 5 } as const;
+    const unknown = {
+      state: 'unknown',
+      account: DANA,
+      to: 'sam@example.com',
+      cc: '',
+      subject: 'S',
+      body: 'B',
+      at: 5,
+    } as const;
     // The lost answer: the card reads the records, and the unknown record is its state.
     const lost = run([
       { type: 'send', now: 0 },
@@ -250,7 +282,7 @@ describe('the draft card: Send, 5 s Undo, then the route', () => {
     expect(draftStep(reopening, { type: 'failed', failure: 'failed' })).toEqual(done);
     expect(draftStep(reopening, { type: 'reopened' })).toEqual(DRAFT_START);
     // Mark as not sent is only for an unknown record.
-    const sent = { state: 'sent', messageId: 'm', threadId: 't', to: 'sam@example.com', at: 5 } as const;
+    const sent = { state: 'sent', account: DANA, messageId: 'm', threadId: 't', to: 'sam@example.com', at: 5 } as const;
     expect(draftStep({ kind: 'done', record: sent }, { type: 'reopen' })).toEqual({ kind: 'done', record: sent });
     expect(doneFields({ ...DRAFT, cc: '', subject: 'model' }, unknown)).toMatchObject({ subject: 'S', body: 'B' });
   });
@@ -277,14 +309,16 @@ describe('the draft card: Send, 5 s Undo, then the route', () => {
     expect(draftFailureOf(new Error('port closed'))).toBe('failed');
   });
 
-  it('sends the fields as the person left them', () => {
-    expect(sendBody({ ...DRAFT, cc: '  ', to: ' sam@example.com ' })).toEqual({
+  it('sends the fields as the person left them, from the account of the draft', () => {
+    expect(sendBody(DANA, { ...DRAFT, cc: '  ', to: ' sam@example.com ' })).toEqual({
+      account: DANA,
       to: 'sam@example.com',
       subject: DRAFT.subject,
       body: DRAFT.body,
       threadId: 'abc123',
     });
-    expect(sendBody({ ...DRAFT, cc: 'pat@example.com', threadId: null })).toEqual({
+    expect(sendBody(DANA, { ...DRAFT, cc: 'pat@example.com', threadId: null })).toEqual({
+      account: DANA,
       to: 'sam@example.com',
       cc: 'pat@example.com',
       subject: DRAFT.subject,
@@ -292,74 +326,98 @@ describe('the draft card: Send, 5 s Undo, then the route', () => {
     });
   });
 
-  it('blocks Send by the live state: read only asks for sending, access ended for Connect', () => {
-    expect(draftBlock(null)).toBeNull();
-    expect(draftBlock(state())).toBeNull();
-    expect(draftBlock(state({ canSend: false }))).toEqual({ kind: 'read-only' });
-    expect(draftBlock(state({ status: 'access-ended' }))).toEqual({ kind: 'ended' });
-    expect(draftBlock(state({ status: 'connecting' }))).toEqual({ kind: 'not-connected' });
-    expect(draftBlock(state({ status: 'keychain-error' }))).toEqual({ kind: 'keychain' });
+  it('blocks Send by the live state of the draft account: read only asks for sending, access ended for Connect', () => {
+    expect(draftBlock(null, DANA)).toBeNull();
+    expect(draftBlock(state(), DANA)).toBeNull();
+    expect(draftBlock(state({}, { canSend: false }), DANA)).toEqual({ kind: 'read-only', account: DANA });
+    expect(draftBlock(state({ status: 'access-ended' }, { status: 'access-ended' }), DANA)).toEqual({
+      kind: 'ended',
+      account: DANA,
+    });
+    expect(draftBlock(state({ status: 'connecting', accounts: [] }), null)).toEqual({
+      kind: 'not-connected',
+      account: null,
+    });
+    expect(draftBlock(state({ status: 'keychain-error' }, { status: 'keychain-error' }), DANA)).toEqual({
+      kind: 'keychain',
+    });
   });
 });
 
 describe('the page and the Tools row', () => {
-  it('splits connected into read only and no read access', () => {
+  it('splits connected into readable and no read access', () => {
     expect(gmailPageView(state())).toBe('connected');
-    expect(gmailPageView(state({ canSend: false }))).toBe('read-only');
-    expect(gmailPageView(state({ canRead: false }))).toBe('no-read');
-    expect(gmailPageView(state({ status: 'access-ended' }))).toBe('access-ended');
+    expect(gmailPageView(state({}, { canSend: false }))).toBe('connected');
+    expect(gmailPageView(state({}, { canRead: false }))).toBe('no-read');
+    expect(gmailPageView(state({ status: 'access-ended' }, { status: 'access-ended' }))).toBe('access-ended');
   });
 
   it('shows the switch of the composer mode, and hides the row with no Google sign-in', () => {
-    expect(gmailRow(state({ useInChat: true, useInWork: false }), 'chat')).toMatchObject({ end: 'On', on: true });
-    expect(gmailRow(state({ useInChat: true, useInWork: false }), 'work')).toMatchObject({ end: 'Off', on: false });
-    expect(gmailRow(state({ status: 'not-connected' }), 'chat')).toMatchObject({
+    expect(gmailRow(state({}, { useInChat: true, useInWork: false }), 'chat')).toMatchObject({ end: 'On', on: true });
+    expect(gmailRow(state({}, { useInChat: true, useInWork: false }), 'work')).toMatchObject({ end: 'Off', on: false });
+    expect(gmailRow(state({ status: 'not-connected', accounts: [] }), 'chat')).toMatchObject({
       end: GMAIL.endNotConnected,
       switchable: false,
     });
-    expect(gmailRow(state({ canRead: false }), 'chat')).toMatchObject({ endTone: 'warning', switchable: false });
+    expect(gmailRow(state({}, { canRead: false }), 'chat')).toMatchObject({ endTone: 'warning', switchable: false });
     expect(gmailRow(state({ status: 'unavailable' }), 'chat')).toBeNull();
   });
 });
 
 describe('a browser sign-in ends only on its own outcome', () => {
-  const waiting: ConnectFlow = { phase: 'waiting', purpose: 'connect', authUrl: 'https://a', startedAt: 100 };
+  const waiting: ConnectFlow = {
+    phase: 'waiting',
+    purpose: 'connect',
+    account: null,
+    authUrl: 'https://a',
+    startedAt: 100,
+  };
 
   it('closes on connected and names the account', () => {
-    const next = settleFlow(waiting, state({ lastSignIn: { purpose: 'connect', outcome: 'connected', at: 150 } }));
-    expect(next).toEqual({ flow: { phase: 'closed' }, done: { kind: 'connected', email: 'dana.lee@gmail.com' } });
+    const next = settleFlow(
+      waiting,
+      state({ lastSignIn: { purpose: 'connect', outcome: 'connected', account: DANA, at: 150 } }),
+    );
+    expect(next).toEqual({ flow: { phase: 'closed' }, done: { kind: 'connected', email: DANA } });
   });
 
   it('keeps waiting while the sign-in is open, or the last end is older or of the other purpose', () => {
-    const open = state({ signIn: { purpose: 'connect', authUrl: 'https://a', startedAt: 100, expiresAt: 400 } });
+    const open = state({
+      signIn: { purpose: 'connect', account: null, authUrl: 'https://a', startedAt: 100, expiresAt: 400 },
+    });
     expect(settleFlow(waiting, open).flow).toBe(waiting);
-    const older = state({ lastSignIn: { purpose: 'connect', outcome: 'timed-out', at: 99 } });
+    const older = state({ lastSignIn: { purpose: 'connect', outcome: 'timed-out', account: null, at: 99 } });
     expect(settleFlow(waiting, older).flow).toBe(waiting);
-    const other = state({ lastSignIn: { purpose: 'allow-send', outcome: 'refused', at: 200 } });
+    const other = state({ lastSignIn: { purpose: 'allow-send', outcome: 'refused', account: DANA, at: 200 } });
     expect(settleFlow(waiting, other).flow).toBe(waiting);
   });
 
   it('shows timed out, refused and blocked in place, and closes on cancelled', () => {
     for (const outcome of ['timed-out', 'refused', 'blocked', 'failed'] as const) {
-      const next = settleFlow(waiting, state({ lastSignIn: { purpose: 'connect', outcome, at: 100 } }));
-      expect(next).toEqual({ flow: { phase: 'ended', purpose: 'connect', outcome }, done: null });
+      const next = settleFlow(waiting, state({ lastSignIn: { purpose: 'connect', outcome, account: null, at: 100 } }));
+      expect(next).toEqual({ flow: { phase: 'ended', purpose: 'connect', account: null, outcome }, done: null });
     }
-    const cancelled = settleFlow(waiting, state({ lastSignIn: { purpose: 'connect', outcome: 'cancelled', at: 100 } }));
+    const cancelled = settleFlow(
+      waiting,
+      state({ lastSignIn: { purpose: 'connect', outcome: 'cancelled', account: null, at: 100 } }),
+    );
     expect(cancelled).toEqual({ flow: { phase: 'closed' }, done: { kind: 'cancelled' } });
   });
 
   it('follows a newer sign-in of the same purpose', () => {
-    const newer = state({ signIn: { purpose: 'connect', authUrl: 'https://b', startedAt: 300, expiresAt: 600 } });
+    const newer = state({
+      signIn: { purpose: 'connect', account: null, authUrl: 'https://b', startedAt: 300, expiresAt: 600 },
+    });
     expect(settleFlow(waiting, newer).flow).toEqual({ ...waiting, authUrl: 'https://b', startedAt: 300 });
   });
 
   it('takes its start from the reply, or else only a newer end than the last known one', () => {
     const reply = state({
-      signIn: { purpose: 'allow-send', authUrl: 'https://c', startedAt: 500, expiresAt: 800 },
-      lastSignIn: { purpose: 'allow-send', outcome: 'refused', at: 400 },
+      signIn: { purpose: 'allow-send', account: DANA, authUrl: 'https://c', startedAt: 500, expiresAt: 800 },
+      lastSignIn: { purpose: 'allow-send', outcome: 'refused', account: DANA, at: 400 },
     });
-    expect(startedFlow('allow-send', 'https://c', reply)).toMatchObject({ startedAt: 500 });
-    expect(startedFlow('connect', 'https://c', reply)).toMatchObject({ startedAt: 401 });
+    expect(startedFlow('allow-send', DANA, 'https://c', reply)).toMatchObject({ startedAt: 500 });
+    expect(startedFlow('connect', null, 'https://c', reply)).toMatchObject({ startedAt: 401 });
   });
 });
 

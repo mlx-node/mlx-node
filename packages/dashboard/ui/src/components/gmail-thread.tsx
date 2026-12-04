@@ -29,10 +29,12 @@ import {
   type DraftPhase,
   draftStep,
   failureNeedsRecords,
+  fromChoices,
   type GmailCall,
   type GmailDraftFields,
+  type GmailDraftOf,
   gmailMessageUrl,
-  GMAIL_SENT_URL,
+  gmailSentUrl,
   sendBody,
   senderName,
   UNDO_MS,
@@ -43,11 +45,13 @@ import type { TranscriptEntry } from '../lib/types';
 import { useChatHost } from '../pages/chat/use-chat-host';
 import { ButtonLink } from './arc-x/button-link/button-link';
 import { CodePanel } from './arc-x/code-panel/code-panel';
+import { CompactField } from './arc-x/compact-field/compact-field';
 import { InteractionCard } from './arc-x/interaction-card/interaction-card';
 import { MorphLoader } from './arc-x/morph-loader/morph-loader';
 import { ToolCall, type ToolStatus } from './arc-x/tool-call/tool-call';
 import { Badge } from './arc/badge/badge';
 import { Button } from './arc/button/button';
+import { Select } from './arc/select/select';
 import styles from './gmail-thread.module.css';
 import { SendCountdown } from './send-countdown';
 import { toolStatus } from './transcript';
@@ -67,7 +71,7 @@ function MailList({ items }: { items: readonly GmailSearchItem[] }): ReactElemen
   return (
     <ul className={styles.mailList}>
       {items.map((item) => (
-        <li key={item.id} className={styles.mail}>
+        <li key={item.id} className={styles.mail} data-account={item.account === null ? undefined : ''}>
           <span className={styles.sender} data-unread={item.unread ? '' : undefined} title={item.from}>
             {item.unread ? <span className="sr-only">{GMAIL.unread}, </span> : null}
             {senderName(item.from)}
@@ -75,6 +79,11 @@ function MailList({ items }: { items: readonly GmailSearchItem[] }): ReactElemen
           <span className={styles.subjectText} title={item.subject}>
             {item.subject === '' ? GMAIL.noSubject : item.subject}
           </span>
+          {item.account === null ? null : (
+            <span className={styles.account} title={item.account}>
+              {item.account}
+            </span>
+          )}
           <span className={styles.date}>{item.date}</span>
         </li>
       ))}
@@ -82,9 +91,24 @@ function MailList({ items }: { items: readonly GmailSearchItem[] }): ReactElemen
   );
 }
 
+function SearchBody({ result }: { result: Extract<GmailResult, { kind: 'search' }> }): ReactElement {
+  const missed = result.unsearched.map((u) => u.account);
+  return (
+    <div className="grid gap-2">
+      {missed.length > 0 ? (
+        <p className="m-0 text-caption text-secondary">{fill(GMAIL.unsearched, { accounts: missed.join(', ') })}</p>
+      ) : null}
+      {result.results.length > 0 ? <MailList items={result.results} /> : null}
+    </div>
+  );
+}
+
 function ThreadBody({ result }: { result: Extract<GmailResult, { kind: 'thread' }> }): ReactElement {
   return (
     <div className="grid gap-3">
+      {result.account === null ? null : (
+        <p className="m-0 text-caption text-secondary">{fill(GMAIL.inAccount, { account: result.account })}</p>
+      )}
       {result.cut ? <p className="m-0 text-caption text-secondary">{GMAIL.cutNote}</p> : null}
       {result.messages.map((message) => (
         <div key={message.id} className="grid gap-1">
@@ -164,7 +188,7 @@ export function GmailActivityRow(props: {
     if (entry.output !== undefined) body = <CodePanel code={entry.output} label={name} maxLines={8} wrap />;
   } else if (result.kind === 'search') {
     detail = countText(result.results.length, GMAIL.emails, GMAIL.oneEmail, GMAIL.noEmails);
-    if (result.results.length > 0) body = <MailList items={result.results} />;
+    if (result.results.length > 0 || result.unsearched.length > 0) body = <SearchBody result={result} />;
   } else if (result.kind === 'thread') {
     detail =
       result.messages.length < result.total
@@ -280,18 +304,23 @@ export function useThreadDrafts(conversationId: string | null, hasDraft: boolean
 
 // ── the draft card ─────────────────────────────────────────────────────────────────────────────────────────────
 
+/** The account a sent or unknown record went out from; null for any other record. */
+function recordAccount(record: GmailDraftRecord): string | null {
+  return record.state === 'sent' || record.state === 'unknown' ? record.account : null;
+}
+
 function blockText(block: DraftBlock): string {
   switch (block.kind) {
     case 'unavailable':
       return GMAIL.draftUnavailable;
     case 'not-connected':
-      return GMAIL.draftNotConnected;
+      return block.account === null ? GMAIL.draftNotConnected : fill(GMAIL.draftAccountGone, { email: block.account });
     case 'ended':
-      return GMAIL.draftEnded;
+      return fill(GMAIL.draftEnded, { email: block.account });
     case 'keychain':
       return storeText(GMAIL.draftKeychain);
     case 'read-only':
-      return GMAIL.draftReadOnly;
+      return fill(GMAIL.draftReadOnly, { email: block.account });
   }
 }
 
@@ -299,8 +328,11 @@ function failureText(failure: DraftFailure): string {
   return fill(GMAIL.notSent, { reason: storeText(GMAIL.sendReasons[failure]) });
 }
 
-function StaticDraft({ fields, discarded }: { fields: GmailDraftFields; discarded: boolean }): ReactElement {
-  const rows: Array<[string, string]> = [[GMAIL.to, fields.to]];
+function StaticDraft(props: { fields: GmailDraftFields; from: string | null; discarded: boolean }): ReactElement {
+  const { fields, from, discarded } = props;
+  const rows: Array<[string, string]> = [];
+  if (from !== null) rows.push([GMAIL.from, from]);
+  rows.push([GMAIL.to, fields.to]);
   if (fields.cc.trim() !== '') rows.push([GMAIL.cc, fields.cc]);
   rows.push([GMAIL.subject, fields.subject]);
   return (
@@ -321,11 +353,15 @@ function StaticDraft({ fields, discarded }: { fields: GmailDraftFields; discarde
  * it calls the send route, so a card that is gone before then (the window closed, the conversation changed) sends
  * nothing and the draft stays. The record of a sent or discarded draft comes back with the drafts route.
  */
-export function GmailDraftCard({ entry, draft }: { entry: ToolEntry; draft: GmailDraftFields }): ReactElement {
+export function GmailDraftCard({ entry, draft }: { entry: ToolEntry; draft: GmailDraftOf }): ReactElement {
   const drafts = use(GmailDraftsContext);
   const record = drafts.records?.[entry.id];
   const gmail = useChatHost().state?.gmail ?? null;
-  const [fields, setFields] = useState<GmailDraftFields>(draft);
+  const [fields, setFields] = useState<GmailDraftFields>(draft.fields);
+  // The From the person picked when the host left it open (several accounts on, a new mail with no `from`).
+  const [picked, setPicked] = useState<string | null>(null);
+  const choices = fromChoices(gmail);
+  const account = draft.from ?? picked ?? (choices.length === 1 ? choices[0]! : null);
   const [phase, dispatch] = useReducer(draftStep, DRAFT_START);
   const [failedOn, setFailedOn] = useState<'send' | 'discard'>('send');
   const [reopenFailed, setReopenFailed] = useState(false);
@@ -353,6 +389,7 @@ export function GmailDraftCard({ entry, draft }: { entry: ToolEntry; draft: Gmai
         () => {
           // What was tried is what the person edits next.
           setFields((was) => doneFields(was, phase.record));
+          if (phase.record.state === 'unknown') setPicked(phase.record.account);
           drop(entry.id);
           dispatch({ type: 'reopened' });
           setStatus(GMAIL.reopenedStatus);
@@ -365,9 +402,14 @@ export function GmailDraftCard({ entry, draft }: { entry: ToolEntry; draft: Gmai
       );
       return;
     }
+    if (phase.kind === 'sending' && account === null) {
+      setFailedOn('send');
+      dispatch({ type: 'failed', failure: 'failed' });
+      return;
+    }
     const request =
-      phase.kind === 'sending'
-        ? mutate<GmailDraftReply>('POST', `${base}/send`, sendBody(fields))
+      phase.kind === 'sending' && account !== null
+        ? mutate<GmailDraftReply>('POST', `${base}/send`, sendBody(account, fields))
         : mutate<GmailDraftReply>('POST', `${base}/discard`);
     request.then(
       (reply) => {
@@ -382,10 +424,10 @@ export function GmailDraftCard({ entry, draft }: { entry: ToolEntry; draft: Gmai
         if (failureNeedsRecords(failure)) reload();
       },
     );
-  }, [phase, conversationId, entry.id, fields, put, drop, reload]);
+  }, [phase, conversationId, entry.id, fields, account, put, drop, reload]);
 
-  const block = draftBlock(gmail);
-  const reply = draft.threadId !== null;
+  const block = draftBlock(gmail, account);
+  const reply = draft.fields.threadId !== null;
   const title = reply ? GMAIL.draftReply : GMAIL.draftNew;
   const icon = <Mail size={14} strokeWidth={1.75} />;
 
@@ -412,7 +454,12 @@ export function GmailDraftCard({ entry, draft }: { entry: ToolEntry; draft: Gmai
         warnings={[GMAIL.unknownLine, ...(reopenFailed ? [GMAIL.markNotSentFailed] : [])]}
         actions={
           <>
-            <a className="link text-caption" href={GMAIL_SENT_URL} target="_blank" rel="noreferrer">
+            <a
+              className="link text-caption"
+              href={gmailSentUrl(unknown === null ? account : recordAccount(unknown))}
+              target="_blank"
+              rel="noreferrer"
+            >
               {GMAIL.checkInGmail}
             </a>
             <Button
@@ -429,7 +476,11 @@ export function GmailDraftCard({ entry, draft }: { entry: ToolEntry; draft: Gmai
         }
         busy={reopening}
       >
-        <StaticDraft fields={unknown === null ? fields : doneFields(fields, unknown)} discarded={false} />
+        <StaticDraft
+          fields={unknown === null ? fields : doneFields(fields, unknown)}
+          from={unknown === null ? account : recordAccount(unknown)}
+          discarded={false}
+        />
         <span role="status" className="sr-only">
           {status}
         </span>
@@ -455,7 +506,7 @@ export function GmailDraftCard({ entry, draft }: { entry: ToolEntry; draft: Gmai
         }
         busy
       >
-        <StaticDraft fields={fields} discarded={false} />
+        <StaticDraft fields={fields} from={account} discarded={false} />
       </InteractionCard>
     );
   }
@@ -483,7 +534,7 @@ export function GmailDraftCard({ entry, draft }: { entry: ToolEntry; draft: Gmai
             <p className="m-0 text-caption text-secondary">
               {fill(GMAIL.sentLine, { to: done.to, time: formatClock(done.at) })}
               {' · '}
-              <a className="link" href={gmailMessageUrl(done.messageId)} target="_blank" rel="noreferrer">
+              <a className="link" href={gmailMessageUrl(done.messageId, done.account)} target="_blank" rel="noreferrer">
                 {GMAIL.openInGmail}
               </a>
             </p>
@@ -492,7 +543,7 @@ export function GmailDraftCard({ entry, draft }: { entry: ToolEntry; draft: Gmai
           )
         }
       >
-        <StaticDraft fields={doneFields(fields, done)} discarded={!sent} />
+        <StaticDraft fields={doneFields(fields, done)} from={recordAccount(done) ?? account} discarded={!sent} />
         <span role="status" className="sr-only">
           {status}
         </span>
@@ -513,6 +564,7 @@ export function GmailDraftCard({ entry, draft }: { entry: ToolEntry; draft: Gmai
     if (!said) warnings.push(shown);
   }
   const noTo = fields.to.trim() === '';
+  const noFrom = account === null && choices.length > 1;
 
   const edit = (change: Partial<GmailDraftFields>): void => setFields((was) => ({ ...was, ...change }));
   const send = (): void => {
@@ -543,19 +595,33 @@ export function GmailDraftCard({ entry, draft }: { entry: ToolEntry; draft: Gmai
     const blocked = block !== null || drafts.unreadable;
     const primary =
       block?.kind === 'read-only' ? (
-        <Button type="button" variant="primary" size="sm" onClick={() => void startGmailSignIn('allow-send')}>
+        <Button
+          type="button"
+          variant="primary"
+          size="sm"
+          onClick={() => void startGmailSignIn('allow-send', block.account)}
+        >
           {GMAIL.allowSending}
         </Button>
-      ) : block?.kind === 'not-connected' || block?.kind === 'ended' ? (
+      ) : block?.kind === 'ended' ? (
+        <Button
+          type="button"
+          variant="primary"
+          size="sm"
+          onClick={() => void startGmailSignIn('connect', block.account)}
+        >
+          {GMAIL.connectAgain}
+        </Button>
+      ) : block?.kind === 'not-connected' ? (
         <Button type="button" variant="primary" size="sm" onClick={() => void startGmailSignIn('connect')}>
-          {block.kind === 'ended' ? GMAIL.connectAgain : GMAIL.connect}
+          {GMAIL.connect}
         </Button>
       ) : (
         <Button
           type="button"
           variant="primary"
           size="sm"
-          disabled={blocked || noTo || conversationId === null}
+          disabled={blocked || noTo || noFrom || account === null || conversationId === null}
           onClick={send}
         >
           {phase.kind === 'editing' && phase.failure !== null && failedOn === 'send' ? GMAIL.tryAgain : GMAIL.send}
@@ -591,10 +657,33 @@ export function GmailDraftCard({ entry, draft }: { entry: ToolEntry; draft: Gmai
       meta={meta}
       warnings={warnings}
       actions={actions}
-      notes={[noTo && !busy ? GMAIL.needTo : GMAIL.onlyYou]}
+      notes={[noTo && !busy ? GMAIL.needTo : noFrom && !busy ? GMAIL.needFrom : GMAIL.onlyYou]}
       busy={phase.kind === 'sending' || phase.kind === 'discarding'}
     >
       <div className={styles.fields}>
+        {draft.from === null && choices.length > 1 ? (
+          <div className={styles.from}>
+            <span aria-hidden="true">{GMAIL.from}</span>
+            <CompactField>
+              <Select
+                label={GMAIL.from}
+                placeholder={GMAIL.fromPlaceholder}
+                className={styles.fromTrigger}
+                options={(picked === null || choices.includes(picked) ? choices : [...choices, picked]).map(
+                  (email) => ({ value: email, label: email }),
+                )}
+                value={picked ?? ''}
+                disabled={busy}
+                onValueChange={setPicked}
+              />
+            </CompactField>
+          </div>
+        ) : account !== null ? (
+          <div className={styles.from}>
+            <span>{GMAIL.from}</span>
+            <span className={styles.fromValue}>{account}</span>
+          </div>
+        ) : null}
         <label className={styles.label}>
           {GMAIL.to}
           <input

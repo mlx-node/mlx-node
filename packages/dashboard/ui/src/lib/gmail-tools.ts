@@ -135,13 +135,19 @@ export function gmailCallOf(entry: ToolEntry): GmailEntry | null {
   return value;
 }
 
+export interface GmailDraftOf {
+  fields: GmailDraftFields;
+  /** The account the host fixed as its From; null when the person picks it on the card (or before the result). */
+  from: string | null;
+}
+
 /** The draft card's fields for an entry, when it is a `gmail_draft` call that did not end in an error. */
-export function draftOf(entry: ToolEntry): GmailDraftFields | null {
+export function draftOf(entry: ToolEntry): GmailDraftOf | null {
   const gmail = gmailCallOf(entry);
   if (gmail === null || gmail.call.kind !== 'draft') return null;
   if (gmail.result?.kind === 'error') return null;
   if (entry.status === 'failed') return null;
-  return gmail.call.draft;
+  return { fields: gmail.call.draft, from: gmail.result?.kind === 'draft' ? gmail.result.from : null };
 }
 
 /** "Sam Ortiz <sam@example.com>" reads "Sam Ortiz"; a bare address stays. */
@@ -287,43 +293,75 @@ export function doneFields(fields: GmailDraftFields, record: GmailDraftRecord): 
   return { ...shown, cc: record.cc, subject: record.subject, body: record.body };
 }
 
-/** The body of the send route: the card's fields as the person left them. */
-export function sendBody(fields: GmailDraftFields): GmailSendInput {
-  const body: GmailSendInput = { to: fields.to.trim(), subject: fields.subject, body: fields.body };
+/** The body of the send route: the account it goes out from, and the card's fields as the person left them. */
+export function sendBody(account: string, fields: GmailDraftFields): GmailSendInput {
+  const body: GmailSendInput = { account, to: fields.to.trim(), subject: fields.subject, body: fields.body };
   if (fields.cc.trim() !== '') body.cc = fields.cc.trim();
   if (fields.threadId !== null) body.threadId = fields.threadId;
   return body;
 }
 
+/** The accounts a draft may go out from: connected and allowed to send; else every connected one (read only). */
+export function fromChoices(gmail: GmailState | null): string[] {
+  if (gmail === null) return [];
+  const connected = gmail.accounts.filter((account) => account.status === 'connected');
+  const sendable = connected.filter((account) => account.canSend);
+  return (sendable.length > 0 ? sendable : connected).map((account) => account.email);
+}
+
+/** `account`: what Allow sending or Connect again is for; null for a Connect that adds an account. */
 export type DraftBlock =
   | { kind: 'unavailable' }
-  | { kind: 'not-connected' }
-  | { kind: 'ended' }
+  | { kind: 'not-connected'; account: string | null }
+  | { kind: 'ended'; account: string }
   | { kind: 'keychain' }
-  | { kind: 'read-only' };
+  | { kind: 'read-only'; account: string };
 
-/** What keeps Send from working now, from the live Gmail state; null when Send may run (or the state is not known). */
-export function draftBlock(gmail: GmailState | null): DraftBlock | null {
+/**
+ * What keeps Send from `account` from working now, from the live Gmail state; null when Send may run (or the state is
+ * not known). With no account picked yet, only a Gmail with no connected account blocks.
+ */
+export function draftBlock(gmail: GmailState | null, account: string | null): DraftBlock | null {
   if (gmail === null) return null;
-  switch (gmail.status) {
-    case 'unavailable':
-      return { kind: 'unavailable' };
-    case 'not-connected':
-    case 'connecting':
-      return { kind: 'not-connected' };
+  if (gmail.status === 'unavailable') return { kind: 'unavailable' };
+  if (account === null) {
+    switch (gmail.status) {
+      case 'not-connected':
+      case 'connecting':
+        return { kind: 'not-connected', account: null };
+      case 'access-ended': {
+        const ended = gmail.accounts.find((a) => a.status === 'access-ended');
+        return ended === undefined ? { kind: 'not-connected', account: null } : { kind: 'ended', account: ended.email };
+      }
+      case 'keychain-error':
+        return { kind: 'keychain' };
+      case 'connected':
+        return null;
+    }
+  }
+  const held = gmail.accounts.find((a) => a.email === account);
+  if (held === undefined) return { kind: 'not-connected', account };
+  switch (held.status) {
     case 'access-ended':
-      return { kind: 'ended' };
+      return { kind: 'ended', account };
     case 'keychain-error':
       return { kind: 'keychain' };
     case 'connected':
-      return gmail.canSend ? null : { kind: 'read-only' };
+      return held.canSend ? null : { kind: 'read-only', account };
   }
 }
 
+/** Gmail's web pages open in the draft's account: Google takes the address in place of the account number. */
+function gmailWeb(account: string | null): string {
+  return `https://mail.google.com/mail/u/${account === null ? '0' : encodeURIComponent(account)}/`;
+}
+
 /** Gmail's Sent mail: where the person checks a draft whose delivery is unknown. */
-export const GMAIL_SENT_URL = 'https://mail.google.com/mail/u/0/#sent';
+export function gmailSentUrl(account: string | null): string {
+  return `${gmailWeb(account)}#sent`;
+}
 
 /** Gmail's web page for a sent message. */
-export function gmailMessageUrl(messageId: string): string {
-  return `https://mail.google.com/mail/u/0/#all/${encodeURIComponent(messageId)}`;
+export function gmailMessageUrl(messageId: string, account: string | null): string {
+  return `${gmailWeb(account)}#all/${encodeURIComponent(messageId)}`;
 }

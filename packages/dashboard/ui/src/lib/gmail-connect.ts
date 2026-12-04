@@ -9,7 +9,7 @@ import { useSyncExternalStore } from 'react';
 import { DashboardApiError, mutate } from './api';
 import { fill } from './chat-strings';
 import { GMAIL } from './gmail-strings';
-import type { GmailSignInPurpose, GmailSignInReply, GmailState } from './gmail-types';
+import { GMAIL_ACCOUNTS_MAX, type GmailSignInPurpose, type GmailSignInReply, type GmailState } from './gmail-types';
 import { type ConnectFlow, type FlowOrigin, settleFlow, startedFlow, storeText } from './gmail-view';
 import { toast } from './toast';
 
@@ -65,29 +65,31 @@ function reasonOf(error: unknown): string | undefined {
 }
 
 /**
- * Opens a sign-in: `connect`, or `allow-send` (asks `gmail.send` only). `reconnect`: the account is connected without
- * read access, so it is disconnected first and connected again. `inline`: the Gmail row shows it, not the dialog.
+ * Opens a sign-in: `connect` with no `account` adds an account; with one it signs that account in again (access
+ * ended, or reading was not allowed). `allow-send` asks `gmail.send` for `account`. `inline`: the Gmail row shows it,
+ * not the dialog.
  */
 export async function startGmailSignIn(
   purpose: GmailSignInPurpose,
-  reconnect = false,
+  account: string | null = null,
   origin: FlowOrigin = 'dialog',
 ): Promise<void> {
   if (starting()) return;
-  set({ flow: { phase: 'starting', purpose }, origin, note: null });
+  set({ flow: { phase: 'starting', purpose, account }, origin, note: null });
   try {
-    if (reconnect) await mutate('POST', '/gmail/disconnect');
-    const reply = await mutate<GmailSignInReply>(
-      'POST',
-      purpose === 'connect' ? '/gmail/connect' : '/gmail/allow-send',
-    );
+    const reply =
+      purpose === 'allow-send'
+        ? await mutate<GmailSignInReply>('POST', '/gmail/allow-send', { account: account ?? '' })
+        : account === null
+          ? await mutate<GmailSignInReply>('POST', '/gmail/connect')
+          : await mutate<GmailSignInReply>('POST', '/gmail/connect', { account });
     if (!starting()) {
       // Cancelled while the request ran: the sign-in it opened ends too.
       await mutate('POST', '/gmail/connect/cancel').catch(() => {});
       return;
     }
     const opened = reply.opened || openHere(reply.authUrl);
-    set({ flow: startedFlow(purpose, reply.authUrl, reply.gmail), note: opened ? null : GMAIL.openFailed });
+    set({ flow: startedFlow(purpose, account, reply.authUrl, reply.gmail), note: opened ? null : GMAIL.openFailed });
     observeGmail(reply.gmail);
   } catch (error) {
     if (!starting()) return;
@@ -104,8 +106,10 @@ export async function startGmailSignIn(
           ? storeText(GMAIL.startKeychain)
           : reason === 'cleanup-pending'
             ? GMAIL.startCleanup
-            : GMAIL.startFailed;
-    set({ flow: { phase: 'refused', purpose, message } });
+            : reason === 'accounts-full'
+              ? fill(GMAIL.accountsFull, { max: GMAIL_ACCOUNTS_MAX })
+              : GMAIL.startFailed;
+    set({ flow: { phase: 'refused', purpose, account, message } });
   }
 }
 

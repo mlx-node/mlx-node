@@ -196,7 +196,9 @@ export function threadHead(
 
 /** `from`: the account the draft goes out from, or null when the user picks it on the card. */
 export function formatDraftText(from: string | null = null): string {
-  return from === null ? `GMAIL_DRAFT shown\n${DRAFT_SENTENCE}` : `GMAIL_DRAFT shown\n${FROM_PREFIX}${from}\n${DRAFT_SENTENCE}`;
+  return from === null
+    ? `GMAIL_DRAFT shown\n${DRAFT_SENTENCE}`
+    : `GMAIL_DRAFT shown\n${FROM_PREFIX}${from}\n${DRAFT_SENTENCE}`;
 }
 
 /** `accounts`: the accounts the sentence points to (account codes only). */

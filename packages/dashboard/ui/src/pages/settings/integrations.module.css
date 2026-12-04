@@ -96,3 +96,61 @@
   margin-top: 3px;
   color: var(--warning);
 }
+
+/* Gmail accounts: one block each, a hairline closing each block. Blocks open and close with a height spring, so they
+   space themselves with padding, not the details' gap. */
+.accounts {
+  display: grid;
+  margin-bottom: -12px;
+}
+
+.collapse {
+  overflow: hidden;
+}
+
+.account {
+  display: grid;
+  gap: 12px;
+  padding-bottom: 12px;
+}
+
+.accountEmail {
+  display: block;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--foreground);
+  font-size: var(--text-sm);
+  font-weight: 500;
+  line-height: 20px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.addSlot {
+  display: grid;
+  gap: 8px;
+}
+
+.addAction {
+  display: flex;
+  margin-inline-start: -12px;
+}
+
+/* How a sign-in of an account or of Add ended: the mark takes the danger tone, the text stays readable. */
+.errorCaption {
+  display: flex;
+  min-width: 0;
+  flex: 1 1 12rem;
+  margin: 0;
+  align-items: flex-start;
+  gap: 6px;
+  color: var(--danger);
+  font-size: var(--text-xs);
+  line-height: 18px;
+  text-wrap: pretty;
+}
+
+.errorCaption svg {
+  flex: none;
+  margin-top: 3px;
+}

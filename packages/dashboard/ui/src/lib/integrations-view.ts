@@ -3,12 +3,12 @@
 import { fill } from './chat-strings';
 import type { GhAuthState } from './github-types';
 import { GMAIL } from './gmail-strings';
-import type { GmailSignInPurpose, GmailState } from './gmail-types';
-import { type ConnectFlow, type FlowOrigin, gmailPageView, outcomeText, storeText } from './gmail-view';
+import type { GmailAccount, GmailSignInPurpose, GmailState } from './gmail-types';
+import { accountsText, attentionText, type ConnectFlow, type FlowOrigin, outcomeText } from './gmail-view';
 import { INTEGRATIONS } from './integrations-strings';
 import { SETTINGS } from './settings-strings';
 
-export type RowTone = 'quiet' | 'live' | 'error';
+export type RowTone = 'quiet' | 'live' | 'warning' | 'error';
 
 export interface RowLine {
   text: string;
@@ -26,19 +26,26 @@ export type GmailRowAction =
   | { kind: 'connect' }
   | { kind: 'cancel' }
   | { kind: 'retry'; purpose: GmailSignInPurpose }
-  /** `reconnect`: connected without read access, so it is disconnected first. */
-  | { kind: 'connect-again'; reconnect: boolean }
-  /** `ok`: the account works (a check before "Connected"); else the toggle reads "Details". */
-  | { kind: 'toggle'; ok: boolean }
-  /** Gmail is off, but Disconnect could not end Google's access or delete the sign-in yet: Disconnect again. */
-  | { kind: 'finish-disconnect' };
+  /** `ok`: an account works (a check before "Connected"); else the toggle reads "Details". */
+  | { kind: 'toggle'; ok: boolean };
 
 export interface GmailSignInView {
   purpose: GmailSignInPurpose;
+  /** The account Allow sending or a sign-in again is for; null for an Add. */
+  account: string | null;
   /** What Copy link copies; null while the request that opens it runs. */
   authUrl: string | null;
   /** This window's flow is waiting on it, so Open again can reopen the same page. */
   local: boolean;
+}
+
+/** A sign-in shown in the details: in an account's block (`account`), or in the Add place (`account` null). */
+export interface GmailSlot {
+  account: string | null;
+  /** Open, or starting; null once it ended. */
+  signIn: GmailSignInView | null;
+  /** How this window's sign-in ended, with Retry of `purpose`; null while it runs. */
+  outcome: { text: string; purpose: GmailSignInPurpose } | null;
 }
 
 export interface GmailRowModel {
@@ -47,9 +54,12 @@ export interface GmailRowModel {
   line: RowLine;
   action: GmailRowAction;
   progress: number | null;
-  /** `connecting` is open on its own; `account` opens with the toggle. */
-  details: 'none' | 'connecting' | 'account';
+  /** `connecting` (the first account) is open on its own; `accounts` opens with the toggle, or on its own with a slot. */
+  details: 'none' | 'connecting' | 'accounts';
+  /** The first account's sign-in, shown as the whole row. */
   signIn: GmailSignInView | null;
+  /** With accounts: the sign-in or its outcome, shown in the details. */
+  slot: GmailSlot | null;
   /** A note under the row (role alert): Disconnect is not finished. */
   notice?: string;
 }
@@ -62,40 +72,108 @@ function connecting(signIn: GmailSignInView, starting: boolean): GmailRowModel {
     progress: starting ? PROGRESS_STARTING : PROGRESS_WAITING,
     details: 'connecting',
     signIn,
+    slot: null,
   };
 }
 
-/**
- * The Gmail row. A flow started from the row (`inline`) shows in it, outcomes included; a flow the dialog shows leaves
- * the row to the live state, which still shows an open sign-in as connecting.
- */
-export function gmailRowModel(state: GmailState, flow: ConnectFlow, origin: FlowOrigin): GmailRowModel {
-  const none = { progress: null, signIn: null } as const;
-  const unavailable: GmailRowModel = {
-    key: 'unavailable',
-    line: { text: INTEGRATIONS.gmail.unavailable, tone: 'quiet' },
-    action: { kind: 'none' },
-    details: 'none',
-    ...none,
-  };
-  if (state.status === 'unavailable') return unavailable;
+/** The sign-in or outcome the details show: this window's inline flow first, else a sign-in open anywhere. */
+function slotOf(state: GmailState, flow: ConnectFlow, origin: FlowOrigin): GmailSlot | null {
   if (origin === 'inline') {
     switch (flow.phase) {
       case 'starting':
-        return connecting({ purpose: flow.purpose, authUrl: null, local: true }, true);
+        return {
+          account: flow.account,
+          signIn: { purpose: flow.purpose, account: flow.account, authUrl: null, local: true },
+          outcome: null,
+        };
       case 'waiting':
-        return connecting({ purpose: flow.purpose, authUrl: flow.authUrl, local: true }, false);
+        return {
+          account: flow.account,
+          signIn: { purpose: flow.purpose, account: flow.account, authUrl: flow.authUrl, local: true },
+          outcome: null,
+        };
+      case 'ended':
+      case 'refused':
+        return {
+          account: flow.account,
+          signIn: null,
+          outcome: {
+            text: flow.phase === 'ended' ? outcomeText(flow.outcome, flow.account) : flow.message,
+            purpose: flow.purpose,
+          },
+        };
+      case 'closed':
+        break;
+    }
+  }
+  const open = state.signIn;
+  if (open === null) return null;
+  return {
+    account: open.account,
+    signIn: { purpose: open.purpose, account: open.account, authUrl: open.authUrl, local: flow.phase === 'waiting' },
+    outcome: null,
+  };
+}
+
+/** The row's line with accounts: what needs the person first, else the account (or the first and how many more). */
+function accountsLine(state: GmailState): RowLine {
+  const attention = attentionText(state);
+  if (attention !== null) return { text: attention, tone: 'warning' };
+  const emails = state.accounts.map((account) => account.email);
+  const only = state.accounts.length === 1 ? state.accounts[0]! : null;
+  const text = accountsText(emails);
+  return { text: only !== null && !only.canSend ? `${text} · ${GMAIL.menuReadOnly}` : text, tone: 'quiet' };
+}
+
+/**
+ * The Gmail row. With no account it is the first connect: a flow started from the row (`inline`) shows in it,
+ * outcomes included, and a flow the dialog shows leaves the row to the live state. With accounts the row keeps its
+ * account line and toggle; a sign-in shows in the details, in the block of its account or in the Add place.
+ */
+export function gmailRowModel(state: GmailState, flow: ConnectFlow, origin: FlowOrigin): GmailRowModel {
+  const none = { progress: null, signIn: null, slot: null } as const;
+  const notice = state.cleanupPending ? { notice: INTEGRATIONS.gmail.cleanupPending } : {};
+  if (state.status === 'unavailable')
+    return {
+      key: 'unavailable',
+      line: { text: INTEGRATIONS.gmail.unavailable, tone: 'quiet' },
+      action: { kind: 'none' },
+      details: 'none',
+      ...none,
+    };
+  if (state.accounts.length > 0) {
+    const slot = slotOf(state, flow, origin);
+    const signIn = slot === null ? null : slot.signIn;
+    const progress = signIn === null ? null : signIn.authUrl === null ? PROGRESS_STARTING : PROGRESS_WAITING;
+    return {
+      key: 'accounts',
+      line: accountsLine(state),
+      action: { kind: 'toggle', ok: state.status === 'connected' },
+      progress,
+      details: 'accounts',
+      signIn: null,
+      slot,
+      ...notice,
+    };
+  }
+  if (origin === 'inline') {
+    switch (flow.phase) {
+      case 'starting':
+        return connecting({ purpose: flow.purpose, account: flow.account, authUrl: null, local: true }, true);
+      case 'waiting':
+        return connecting({ purpose: flow.purpose, account: flow.account, authUrl: flow.authUrl, local: true }, false);
       case 'ended':
       case 'refused':
         return {
           key: 'outcome',
           line: {
-            text: flow.phase === 'ended' ? outcomeText(flow.outcome, state.email) : flow.message,
+            text: flow.phase === 'ended' ? outcomeText(flow.outcome, flow.account) : flow.message,
             tone: 'error',
           },
           action: { kind: 'retry', purpose: flow.purpose },
           details: 'none',
           ...none,
+          ...notice,
         };
       case 'closed':
         break;
@@ -103,83 +181,32 @@ export function gmailRowModel(state: GmailState, flow: ConnectFlow, origin: Flow
   }
   if (state.signIn !== null)
     return connecting(
-      { purpose: state.signIn.purpose, authUrl: state.signIn.authUrl, local: flow.phase === 'waiting' },
+      {
+        purpose: state.signIn.purpose,
+        account: state.signIn.account,
+        authUrl: state.signIn.authUrl,
+        local: flow.phase === 'waiting',
+      },
       false,
     );
-  const view = gmailPageView(state);
-  const email = state.email ?? '';
-  switch (view) {
-    case 'unavailable':
-      return unavailable;
-    case 'not-connected':
-      // Connect would take the store item that still holds the last grant, so the row finishes Disconnect first.
-      if (state.cleanupPending)
-        return {
-          key: 'cleanup-pending',
-          line: { text: INTEGRATIONS.gmail.notConnected, tone: 'quiet' },
-          action: { kind: 'finish-disconnect' },
-          details: 'none',
-          notice: INTEGRATIONS.gmail.cleanupPending,
-          ...none,
-        };
-      return {
-        key: 'not-connected',
-        line: { text: INTEGRATIONS.gmail.notConnected, tone: 'quiet' },
-        action: { kind: 'connect' },
-        details: 'none',
-        ...none,
-      };
-    case 'connecting':
-      return connecting({ purpose: 'connect', authUrl: null, local: false }, false);
-    case 'access-ended':
-      return {
-        key: 'access-ended',
-        line: { text: GMAIL.endedTitle, tone: 'error' },
-        action: { kind: 'connect-again', reconnect: false },
-        details: 'none',
-        ...none,
-      };
-    case 'no-read':
-      return {
-        key: 'no-read',
-        line: { text: GMAIL.noReadTitle, tone: 'error' },
-        action: { kind: 'connect-again', reconnect: true },
-        details: 'none',
-        ...none,
-      };
-    case 'keychain-error':
-      // Connect would fail the same way, so the row keeps the account and its Disconnect; the app retries on its own.
-      return {
-        key: 'keychain-error',
-        line: { text: storeText(GMAIL.keychainTitle), tone: 'error' },
-        action: { kind: 'toggle', ok: false },
-        details: 'account',
-        ...none,
-      };
-    case 'read-only':
-      return {
-        key: 'connected',
-        line: { text: `${email} · ${GMAIL.menuReadOnly}`, tone: 'quiet' },
-        action: { kind: 'toggle', ok: true },
-        details: 'account',
-        ...none,
-      };
-    case 'connected':
-      return {
-        key: 'connected',
-        line: { text: email, tone: 'quiet' },
-        action: { kind: 'toggle', ok: true },
-        details: 'account',
-        ...none,
-      };
-  }
+  if (state.status === 'connecting')
+    return connecting({ purpose: 'connect', account: null, authUrl: null, local: false }, false);
+  // An Add first finishes a Disconnect that is still pending, so Connect stays; the notice says it is not finished.
+  return {
+    key: 'not-connected',
+    line: { text: INTEGRATIONS.gmail.notConnected, tone: 'quiet' },
+    action: { kind: 'connect' },
+    details: 'none',
+    ...none,
+    ...notice,
+  };
 }
 
-/** What the connected account may do, as checks. */
-export function gmailChecks(state: GmailState): string[] {
+/** What an account may do, as short checks. */
+export function gmailChecks(account: GmailAccount): string[] {
   const checks: string[] = [];
-  if (state.canRead) checks.push(INTEGRATIONS.gmail.canRead);
-  if (state.canSend) checks.push(INTEGRATIONS.gmail.canSend);
+  if (account.canRead) checks.push(INTEGRATIONS.gmail.checkRead);
+  if (account.canSend) checks.push(INTEGRATIONS.gmail.checkSend);
   return checks;
 }
 

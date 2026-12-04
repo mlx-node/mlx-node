@@ -135,12 +135,7 @@ export const READY_CHAT_HOST: ChatHostState = {
   providers: { search: null, searchCheck: null, firecrawl: false, fetch: null, applyPending: false },
   gmail: {
     status: 'unavailable',
-    email: null,
-    canRead: false,
-    canSend: false,
-    checkedAt: null,
-    useInChat: false,
-    useInWork: false,
+    accounts: [],
     askBeforeWeb: true,
     signIn: null,
     lastSignIn: null,

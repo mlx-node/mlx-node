@@ -1,5 +1,5 @@
 // Adapted from the Arc Pro component connector-setup (uiarc.dev). Arc Pro source, not MIT; see components/arc/PROVENANCE.md.
-import { Check, ChevronDown, CircleAlert } from 'lucide-react';
+import { Check, ChevronDown, CircleAlert, TriangleAlert } from 'lucide-react';
 import { AnimatePresence, motion, useIsPresent, type Transition } from 'motion/react';
 import { type KeyboardEvent, type ReactElement, type ReactNode, useState } from 'react';
 
@@ -11,8 +11,11 @@ import styles from './connector-list.module.css';
 
 const cx = (...names: (string | false | null | undefined)[]): string => names.filter(Boolean).join(' ');
 
-/** quiet: what the app does or who is connected. live: work in flight, with a shimmer. error: something to fix. */
-export type ConnectorLineTone = 'quiet' | 'live' | 'error';
+/**
+ * quiet: what the app does or who is connected. live: work in flight, with a shimmer. warning: one part needs the
+ * person while the rest works. error: something to fix.
+ */
+export type ConnectorLineTone = 'quiet' | 'live' | 'warning' | 'error';
 
 export interface ConnectorLine {
   text: string;
@@ -58,6 +61,13 @@ function SwapItem({ children }: { children: ReactNode }): ReactElement {
 
 function LineBody({ line }: { line: ConnectorLine }): ReactElement {
   if (line.tone === 'live') return <LiveLabel active>{line.text}</LiveLabel>;
+  if (line.tone === 'warning')
+    return (
+      <span className={styles.errorLine}>
+        <TriangleAlert className={styles.warnIcon} size={14} strokeWidth={1.75} aria-hidden="true" />
+        <span className={styles.lineText}>{line.text}</span>
+      </span>
+    );
   if (line.tone === 'error')
     return (
       <span className={styles.errorLine}>
@@ -210,6 +220,8 @@ export interface ConnectorActionProps {
   ariaLabel?: string;
   /** accent: Connect and Retry. quiet: everything else. */
   tone?: 'accent' | 'quiet';
+  /** A 16px mark before the label. */
+  icon?: ReactNode;
   loading?: boolean;
   disabled?: boolean;
   onClick: () => void;
@@ -220,6 +232,7 @@ export function ConnectorAction({
   label,
   ariaLabel,
   tone = 'quiet',
+  icon,
   loading,
   disabled,
   onClick,
@@ -235,6 +248,7 @@ export function ConnectorAction({
       disabled={disabled}
       onClick={onClick}
     >
+      {icon}
       {label}
     </Button>
   );
@@ -285,14 +299,27 @@ export function ConnectorToggle({
 }
 
 export interface ConnectorChecksProps {
-  /** "Portato can". */
+  /** "Portato can". With `layout="line"` it names the list for a screen reader only. */
   label: string;
   checks: readonly string[];
+  /** list: the label over one check per line. line: the checks on one line, the label unseen. Default list. */
+  layout?: 'list' | 'line';
 }
 
 /** What the app may do there, one check each. Nothing when the list is empty. */
-export function ConnectorChecks({ label, checks }: ConnectorChecksProps): ReactElement | null {
+export function ConnectorChecks({ label, checks, layout = 'list' }: ConnectorChecksProps): ReactElement | null {
   if (checks.length === 0) return null;
+  if (layout === 'line')
+    return (
+      <ul className={styles.checkLine} aria-label={label}>
+        {checks.map((check) => (
+          <li key={check} className={styles.check}>
+            <Check size={16} strokeWidth={1.75} aria-hidden="true" />
+            <span className={styles.checkText}>{check}</span>
+          </li>
+        ))}
+      </ul>
+    );
   return (
     <div className={styles.can}>
       <span className={styles.canLabel}>{label}</span>
@@ -328,10 +355,15 @@ export interface ConnectorFootProps {
   actions?: ReactNode;
   /** Disconnect, with the inline Keep / Disconnect question. */
   remove?: ConnectorRemove;
+  /**
+   * foot: the last row of the details, under a hairline, Disconnect outlined. head: the first row of one account in
+   * the details, no hairline, Disconnect quiet. Default foot.
+   */
+  placement?: 'foot' | 'head';
 }
 
-/** The last row of the details: a status text, the actions, and Disconnect that asks first, in place. */
-export function ConnectorFoot({ text, actions, remove }: ConnectorFootProps): ReactElement {
+/** A row of the details: a status text, the actions, and Disconnect that asks first, in place. */
+export function ConnectorFoot({ text, actions, remove, placement = 'foot' }: ConnectorFootProps): ReactElement {
   const [asking, setAsking] = useState(false);
   const [working, setWorking] = useState(false);
   const confirm = (): void => {
@@ -351,7 +383,7 @@ export function ConnectorFoot({ text, actions, remove }: ConnectorFootProps): Re
     setAsking(false);
   };
   return (
-    <div className={styles.foot}>
+    <div className={placement === 'head' ? styles.head : styles.foot}>
       <Swap swapKey={asking ? 'ask' : 'idle'} className={styles.footSwap}>
         {asking && remove !== undefined ? (
           <div onKeyDown={onKeyDown}>
@@ -394,7 +426,7 @@ export function ConnectorFoot({ text, actions, remove }: ConnectorFootProps): Re
                 <Button
                   type="button"
                   size="sm"
-                  variant="secondary"
+                  variant={placement === 'head' ? 'ghost' : 'secondary'}
                   className={styles.action}
                   onClick={() => setAsking(true)}
                 >

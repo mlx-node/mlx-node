@@ -1,4 +1,5 @@
-import { ExternalLink, Info, Lock, Mail, TriangleAlert } from 'lucide-react';
+import { CircleAlert, ExternalLink, Info, Lock, Mail, Plus, TriangleAlert } from 'lucide-react';
+import { AnimatePresence, motion, type Transition } from 'motion/react';
 import { type ReactElement, type ReactNode, useCallback, useEffect, useId, useRef, useState } from 'react';
 
 import { GithubMark } from '../../components/arc-x/brand-mark/brand-mark';
@@ -11,7 +12,10 @@ import {
   ConnectorToggle,
 } from '../../components/arc-x/connector-list/connector-list';
 import { KeyValue, type KeyValueItem } from '../../components/arc-x/key-value/key-value';
+import { motionX } from '../../components/arc-x/motion/motion';
+import { useStaticMotion } from '../../components/arc-x/motion/use-static-motion';
 import { PathText } from '../../components/arc-x/path-text/path-text';
+import { Rule } from '../../components/arc-x/rule/rule';
 import { Alert } from '../../components/arc/alert/alert';
 import { Button } from '../../components/arc/button/button';
 import { CopyButton } from '../../components/arc/copy-button/copy-button';
@@ -29,8 +33,8 @@ import {
   useGmailConnect,
 } from '../../lib/gmail-connect';
 import { GMAIL } from '../../lib/gmail-strings';
-import type { GmailState, GmailSwitchesInput } from '../../lib/gmail-types';
-import { gmailPageView, SHOW_UNVERIFIED_NOTE, storeText } from '../../lib/gmail-view';
+import { GMAIL_ACCOUNTS_MAX, type GmailAccount, type GmailState, type GmailSwitchesInput } from '../../lib/gmail-types';
+import { SHOW_UNVERIFIED_NOTE, storeText } from '../../lib/gmail-view';
 import { INTEGRATIONS } from '../../lib/integrations-strings';
 import {
   type GithubExtra,
@@ -41,6 +45,7 @@ import {
   type GmailRowModel,
   gmailRowModel,
   type GmailSignInView,
+  type GmailSlot,
   signInChecks,
 } from '../../lib/integrations-view';
 import { SETTINGS } from '../../lib/settings-strings';
@@ -63,7 +68,7 @@ function useDetailsOpen(details: string): [boolean, (open: boolean) => void] {
   const [was, setWas] = useState(details);
   if (was !== details) {
     setWas(details);
-    setOpen(was === 'connecting' && details === 'account');
+    setOpen(was === 'connecting' && (details === 'account' || details === 'accounts'));
   }
   return [open, setOpen];
 }
@@ -74,6 +79,8 @@ function useDetailsOpen(details: string): [boolean, (open: boolean) => void] {
 function SwitchRow(props: {
   title: string;
   note: string;
+  /** The switch's own name when the title repeats (one per account). */
+  ariaLabel?: string;
   /** The note says what risk the switch's position takes: it leads with a warning mark. */
   warning?: boolean;
   checked: boolean;
@@ -100,7 +107,8 @@ function SwitchRow(props: {
         )}
       </div>
       <Switch
-        aria-labelledby={titleId}
+        aria-label={props.ariaLabel}
+        aria-labelledby={props.ariaLabel === undefined ? titleId : undefined}
         aria-describedby={noteId}
         checked={props.checked}
         disabled={props.disabled}
@@ -119,13 +127,8 @@ function WorkNotice(): ReactElement {
   );
 }
 
-/**
- * The account: what it may do, Allow sending when read only, the switches, when Google last answered, Disconnect. Ask
- * before web search follows the host state, so a card's Always allow shows here at once.
- */
-function GmailAccount({ state }: { state: GmailState }): ReactElement {
-  const view = gmailPageView(state);
-  const email = state.email ?? '';
+/** A switch write: busy until the reply, a toast when it fails. */
+function useSwitchWrite(): [GmailSwitchesInput | null, (input: GmailSwitchesInput) => void] {
   const [pending, setPending] = useState<GmailSwitchesInput | null>(null);
   const active = useRef(true);
   useEffect(() => {
@@ -134,96 +137,51 @@ function GmailAccount({ state }: { state: GmailState }): ReactElement {
       active.current = false;
     };
   }, []);
-
-  const write = async (input: GmailSwitchesInput): Promise<void> => {
+  const write = (input: GmailSwitchesInput): void => {
     setPending(input);
-    try {
-      await mutate<GmailState>('PUT', '/gmail/switches', input);
-    } catch {
-      toast.error(GMAIL.switchFailed);
-    } finally {
-      if (active.current) setPending(null);
-    }
+    mutate<GmailState>('PUT', '/gmail/switches', input).then(
+      () => {
+        if (active.current) setPending(null);
+      },
+      () => {
+        toast.error(GMAIL.switchFailed);
+        if (active.current) setPending(null);
+      },
+    );
   };
+  return [pending, write];
+}
 
-  const off = pending !== null || view === 'keychain-error' || view === 'no-read';
-  const chat = pending?.useInChat ?? state.useInChat;
-  const work = pending?.useInWork ?? state.useInWork;
-  const askWeb = pending?.askBeforeWeb ?? state.askBeforeWeb;
-  const checked =
-    state.checkedAt === null ? GMAIL.notChecked : fill(GMAIL.checked, { when: formatRelativeTime(state.checkedAt) });
-
+/** Opens and closes with the height spring; its content rises in with the reveal motion. */
+function Collapse({ children }: { children: ReactNode }): ReactElement {
+  const still = useStaticMotion();
+  const height: Transition = still
+    ? { duration: 0 }
+    : {
+        height: motionX.spring.expand,
+        opacity: { duration: motionX.reveal.duration, ease: [...motionX.reveal.ease] },
+        y: { duration: motionX.reveal.duration, ease: [...motionX.reveal.ease] },
+      };
   return (
-    <>
-      <ConnectorChecks label={INTEGRATIONS.can} checks={gmailChecks(state)} />
-      {view === 'read-only' ? (
-        <div className={styles.inlineAction}>
-          <span className={styles.caption}>{GMAIL.readOnlyText}</span>
-          <Button
-            type="button"
-            variant="secondary"
-            size="sm"
-            onClick={() => void startGmailSignIn('allow-send', false, 'inline')}
-          >
-            {GMAIL.allowSending}
-          </Button>
-        </div>
-      ) : null}
-      {view === 'keychain-error' ? <p className={styles.caption}>{GMAIL.keychainText}</p> : null}
-      <div className={styles.switches}>
-        <SwitchRow
-          title={GMAIL.useInChat}
-          note={GMAIL.useInChatNote}
-          checked={chat}
-          disabled={off}
-          onChange={(useInChat) => void write({ useInChat })}
-        />
-        <SwitchRow
-          title={GMAIL.useInWork}
-          note={GMAIL.useInWorkNote}
-          checked={work}
-          disabled={off}
-          onChange={(useInWork) => void write({ useInWork })}
-        />
-        <SwitchRow
-          title={GMAIL.askBeforeWeb}
-          note={askWeb ? GMAIL.askBeforeWebOn : GMAIL.askBeforeWebOff}
-          warning={!askWeb}
-          checked={askWeb}
-          disabled={off}
-          onChange={(askBeforeWeb) => void write({ askBeforeWeb })}
-        />
-        <WorkNotice />
-      </div>
-      <ConnectorFoot
-        text={checked}
-        remove={{
-          label: GMAIL.disconnect,
-          question: INTEGRATIONS.removeAccess,
-          note: storeText(GMAIL.disconnectText),
-          keepLabel: INTEGRATIONS.keep,
-          confirmAriaLabel: fill(INTEGRATIONS.gmail.disconnectAria, { email }),
-          onConfirm: async () => {
-            try {
-              await mutate<GmailState>('POST', '/gmail/disconnect');
-            } catch (error) {
-              toast.error(GMAIL.disconnectFailed);
-              throw error;
-            }
-          },
-        }}
-      />
-    </>
+    <motion.div
+      className={styles.collapse}
+      initial={{ height: 0, opacity: 0, y: still ? 0 : motionX.reveal.rise }}
+      animate={{ height: 'auto', opacity: 1, y: 0 }}
+      exit={{ height: 0, opacity: 0, y: 0 }}
+      transition={height}
+    >
+      {children}
+    </motion.div>
   );
 }
 
 /** A sign-in is open in the browser: what it asks for, Google's unverified-app warning, Copy link and Open again. */
-function GmailConnecting({ signIn }: { signIn: GmailSignInView }): ReactElement {
+function GmailConnecting({ signIn, cancel }: { signIn: GmailSignInView; cancel?: ReactNode }): ReactElement {
   const { reopening, note } = useGmailConnect();
   const reopen = (): void => {
     // Without this window's flow (another window, or a reload) Open again starts the sign-in over, as Connect does.
     if (signIn.local) void reopenGmailSignIn();
-    else void startGmailSignIn(signIn.purpose, false, 'inline');
+    else void startGmailSignIn(signIn.purpose, signIn.account, 'inline');
   };
   return (
     <>
@@ -249,9 +207,261 @@ function GmailConnecting({ signIn }: { signIn: GmailSignInView }): ReactElement 
             >
               {GMAIL.openAgain}
             </Button>
+            {cancel}
           </>
         }
       />
+    </>
+  );
+}
+
+function cancelSignIn(signIn: GmailSignInView): void {
+  if (signIn.local) cancelGmailSignIn();
+  else void mutate('POST', '/gmail/connect/cancel').catch(() => {});
+}
+
+/** The sign-in of a slot, or how it ended with Retry. */
+function SlotBody({ slot }: { slot: GmailSlot }): ReactElement | null {
+  if (slot.signIn !== null) {
+    const signIn = slot.signIn;
+    return (
+      <GmailConnecting
+        signIn={signIn}
+        cancel={
+          <ConnectorAction
+            label={INTEGRATIONS.cancel}
+            ariaLabel={INTEGRATIONS.gmail.cancelAria}
+            onClick={() => cancelSignIn(signIn)}
+          />
+        }
+      />
+    );
+  }
+  if (slot.outcome === null) return null;
+  const { purpose } = slot.outcome;
+  return (
+    <div className={styles.inlineAction}>
+      <p className={styles.errorCaption} role="alert">
+        <CircleAlert size={12} strokeWidth={1.75} aria-hidden="true" />
+        <span>{slot.outcome.text}</span>
+      </p>
+      <ConnectorAction
+        tone="accent"
+        label={INTEGRATIONS.retry}
+        ariaLabel={INTEGRATIONS.gmail.retryAria}
+        onClick={() => void startGmailSignIn(purpose, slot.account, 'inline')}
+      />
+    </div>
+  );
+}
+
+/** A caption with one action on its right: Allow sending, Connect again. */
+function InlineAction(props: {
+  text: string;
+  label: string;
+  ariaLabel: string;
+  disabled: boolean;
+  onClick: () => void;
+}): ReactElement {
+  return (
+    <div className={styles.inlineAction}>
+      <span className={styles.caption}>{props.text}</span>
+      <Button
+        type="button"
+        variant="secondary"
+        size="sm"
+        aria-label={props.ariaLabel}
+        disabled={props.disabled}
+        onClick={props.onClick}
+      >
+        {props.label}
+      </Button>
+    </div>
+  );
+}
+
+/**
+ * One account: its address and Disconnect, what it may do (or what keeps it off, with its action), its switches and
+ * when Google last answered for it. A sign-in for it shows here in place of its action.
+ */
+function GmailAccountBlock(props: {
+  account: GmailAccount;
+  /** The slot's sign-in or outcome is this account's. */
+  slot: GmailSlot | null;
+  /** A sign-in is open: no other may start here. */
+  signingIn: boolean;
+}): ReactElement {
+  const { account, slot, signingIn } = props;
+  const { email } = account;
+  const [pending, write] = useSwitchWrite();
+  const ended = account.status === 'access-ended';
+  const keychain = account.status === 'keychain-error';
+  const noRead = account.status === 'connected' && !account.canRead;
+  const off = pending !== null || keychain || noRead;
+  const chat = pending?.useInChat ?? account.useInChat;
+  const work = pending?.useInWork ?? account.useInWork;
+  const signInAgain = (): void => void startGmailSignIn('connect', email, 'inline');
+
+  let state: ReactNode;
+  if (slot !== null) state = <SlotBody slot={slot} />;
+  else if (ended)
+    state = (
+      <InlineAction
+        text={GMAIL.accountEndedText}
+        label={INTEGRATIONS.connectAgain}
+        ariaLabel={fill(INTEGRATIONS.gmail.accountConnectAgainAria, { email })}
+        disabled={signingIn}
+        onClick={signInAgain}
+      />
+    );
+  else if (keychain) state = <p className={styles.caption}>{storeText(GMAIL.accountKeychainText)}</p>;
+  else if (noRead)
+    state = (
+      <InlineAction
+        text={GMAIL.accountNoReadText}
+        label={INTEGRATIONS.connectAgain}
+        ariaLabel={fill(INTEGRATIONS.gmail.accountConnectAgainAria, { email })}
+        disabled={signingIn}
+        onClick={signInAgain}
+      />
+    );
+  else
+    state = (
+      <>
+        <ConnectorChecks
+          label={fill(INTEGRATIONS.gmail.checksAria, { email })}
+          checks={gmailChecks(account)}
+          layout="line"
+        />
+        {account.canSend ? null : (
+          <InlineAction
+            text={GMAIL.readOnlyText}
+            label={GMAIL.allowSending}
+            ariaLabel={fill(INTEGRATIONS.gmail.allowSendingAria, { email })}
+            disabled={signingIn}
+            onClick={() => void startGmailSignIn('allow-send', email, 'inline')}
+          />
+        )}
+      </>
+    );
+
+  return (
+    <div className={styles.account}>
+      <ConnectorFoot
+        placement="head"
+        text={<span className={styles.accountEmail}>{email}</span>}
+        remove={{
+          label: GMAIL.disconnect,
+          question: INTEGRATIONS.removeAccess,
+          note: storeText(GMAIL.disconnectText),
+          keepLabel: INTEGRATIONS.keep,
+          confirmAriaLabel: fill(INTEGRATIONS.gmail.disconnectAria, { email }),
+          onConfirm: async () => {
+            try {
+              await mutate<GmailState>('POST', '/gmail/disconnect', { account: email });
+            } catch (error) {
+              toast.error(GMAIL.disconnectFailed);
+              throw error;
+            }
+          },
+        }}
+      />
+      {state}
+      {ended ? null : (
+        <>
+          <div className={styles.switches}>
+            <SwitchRow
+              title={GMAIL.useInChat}
+              note={GMAIL.useInChatNote}
+              ariaLabel={fill(INTEGRATIONS.gmail.useInChatAria, { email })}
+              checked={chat}
+              disabled={off}
+              onChange={(useInChat) => write({ account: email, useInChat })}
+            />
+            <SwitchRow
+              title={GMAIL.useInWork}
+              note={GMAIL.useInWorkNote}
+              ariaLabel={fill(INTEGRATIONS.gmail.useInWorkAria, { email })}
+              checked={work}
+              disabled={off}
+              onChange={(useInWork) => write({ account: email, useInWork })}
+            />
+          </div>
+          <p className={styles.caption}>
+            {account.checkedAt === null
+              ? GMAIL.notChecked
+              : fill(GMAIL.checked, { when: formatRelativeTime(account.checkedAt) })}
+          </p>
+        </>
+      )}
+      <Rule />
+    </div>
+  );
+}
+
+const ADD_MARK = <Plus size={16} strokeWidth={1.75} aria-hidden="true" />;
+
+/**
+ * The details with accounts: one block per account, then Add another account (or its sign-in), then Ask before web
+ * search for all accounts. Ask before web search follows the host state, so a card's Always allow shows here at once.
+ */
+function GmailAccounts({ state, slot }: { state: GmailState; slot: GmailSlot | null }): ReactElement {
+  const [pending, write] = useSwitchWrite();
+  const signingIn = slot !== null && slot.signIn !== null;
+  const full = state.accounts.length >= GMAIL_ACCOUNTS_MAX;
+  const askWeb = pending?.askBeforeWeb ?? state.askBeforeWeb;
+  const addSlot = slot !== null && (slot.account === null || !state.accounts.some((a) => a.email === slot.account));
+  return (
+    <>
+      <div className={styles.accounts}>
+        <AnimatePresence initial={false}>
+          {state.accounts.map((account) => (
+            <Collapse key={account.email}>
+              <GmailAccountBlock
+                account={account}
+                slot={slot !== null && slot.account === account.email ? slot : null}
+                signingIn={signingIn}
+              />
+            </Collapse>
+          ))}
+        </AnimatePresence>
+      </div>
+      <AnimatePresence initial={false}>
+        {addSlot ? (
+          <Collapse key="signing-in">
+            <div className={styles.addSlot}>
+              <SlotBody slot={slot} />
+            </div>
+          </Collapse>
+        ) : (
+          <Collapse key="add">
+            <div className={styles.addSlot}>
+              <span className={styles.addAction}>
+                <ConnectorAction
+                  label={GMAIL.addAccount}
+                  ariaLabel={INTEGRATIONS.gmail.addAria}
+                  icon={ADD_MARK}
+                  disabled={full || signingIn}
+                  onClick={() => void startGmailSignIn('connect', null, 'inline')}
+                />
+              </span>
+              {full ? <p className={styles.caption}>{fill(GMAIL.accountsFull, { max: GMAIL_ACCOUNTS_MAX })}</p> : null}
+            </div>
+          </Collapse>
+        )}
+      </AnimatePresence>
+      <div className={styles.switches}>
+        <Rule />
+        <SwitchRow
+          title={GMAIL.askBeforeWeb}
+          note={askWeb ? GMAIL.askBeforeWebOn : GMAIL.askBeforeWebOff}
+          warning={!askWeb}
+          checked={askWeb}
+          disabled={pending !== null || state.status !== 'connected'}
+          onChange={(askBeforeWeb) => write({ askBeforeWeb })}
+        />
+        <WorkNotice />
+      </div>
     </>
   );
 }
@@ -272,7 +482,7 @@ function gmailAction(
           tone="accent"
           label={INTEGRATIONS.connect}
           ariaLabel={INTEGRATIONS.gmail.connectAria}
-          onClick={() => void startGmailSignIn('connect', false, 'inline')}
+          onClick={() => void startGmailSignIn('connect', null, 'inline')}
         />
       );
     case 'cancel':
@@ -281,7 +491,7 @@ function gmailAction(
           label={INTEGRATIONS.cancel}
           ariaLabel={INTEGRATIONS.gmail.cancelAria}
           onClick={() => {
-            if (model.signIn?.local === true) cancelGmailSignIn();
+            if (model.signIn !== null) cancelSignIn(model.signIn);
             else void mutate('POST', '/gmail/connect/cancel').catch(() => {});
           }}
         />
@@ -292,27 +502,7 @@ function gmailAction(
           tone="accent"
           label={INTEGRATIONS.retry}
           ariaLabel={INTEGRATIONS.gmail.retryAria}
-          onClick={() => void startGmailSignIn(action.purpose, false, 'inline')}
-        />
-      );
-    case 'connect-again':
-      return (
-        <ConnectorAction
-          tone="accent"
-          label={INTEGRATIONS.connectAgain}
-          ariaLabel={INTEGRATIONS.gmail.connectAgainAria}
-          onClick={() => void startGmailSignIn('connect', action.reconnect, 'inline')}
-        />
-      );
-    case 'finish-disconnect':
-      return (
-        <ConnectorAction
-          tone="accent"
-          label={INTEGRATIONS.retry}
-          ariaLabel={INTEGRATIONS.gmail.finishAria}
-          onClick={() =>
-            void mutate<GmailState>('POST', '/gmail/disconnect').catch(() => toast.error(GMAIL.disconnectFailed))
-          }
+          onClick={() => void startGmailSignIn(action.purpose, null, 'inline')}
         />
       );
     case 'toggle':
@@ -327,7 +517,11 @@ function gmailAction(
           ok={action.ok}
           open={open}
           controls={detailsId}
-          onToggle={() => setOpen(!open)}
+          onToggle={() => {
+            // An outcome shown in the details holds them open; closing lets it go.
+            if (open) releaseInlineOutcome();
+            setOpen(!open);
+          }}
         />
       );
   }
@@ -370,12 +564,13 @@ function GmailRow(): ReactElement {
     );
   }
 
-  const open = model.details === 'connecting' || (model.details === 'account' && toggled);
+  // A sign-in or its outcome in the details keeps them open, also when it started elsewhere.
+  const open = model.details === 'connecting' || (model.details === 'accounts' && (toggled || model.slot !== null));
   const details =
     model.details === 'connecting' && model.signIn !== null ? (
       <GmailConnecting signIn={model.signIn} />
-    ) : model.details === 'account' ? (
-      <GmailAccount state={state} />
+    ) : model.details === 'accounts' ? (
+      <GmailAccounts state={state} slot={model.slot} />
     ) : undefined;
   return (
     <ConnectorRow
