@@ -38,7 +38,7 @@ import {
   UNDO_MS,
 } from '../lib/gmail-tools';
 import type { GmailDraftRecord, GmailDraftReopenReply, GmailDraftReply, GmailDraftsResponse } from '../lib/gmail-types';
-import { storeText } from '../lib/gmail-view';
+import { GMAIL_SETTINGS_PATH, storeText } from '../lib/gmail-view';
 import type { TranscriptEntry } from '../lib/types';
 import { useChatHost } from '../pages/chat/use-chat-host';
 import { ButtonLink } from './arc-x/button-link/button-link';
@@ -112,7 +112,7 @@ function ErrorBody({ code }: { code: Extract<GmailResult, { kind: 'error' }>['co
       <p className="m-0 text-body text-secondary">{GMAIL.errors[code]}</p>
       {code === 'needs-token' ? (
         <span>
-          <ButtonLink to="/gmail" size="sm" variant="ghost">
+          <ButtonLink to={GMAIL_SETTINGS_PATH} size="sm" variant="ghost">
             {GMAIL.settings}
           </ButtonLink>
         </span>
