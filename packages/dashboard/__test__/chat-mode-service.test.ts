@@ -1420,7 +1420,7 @@ describe('the mode picked on the New Work screen', () => {
           expect(svc.modeOf(c.info.id)).toBe('bypass');
         },
         async () => {
-          made = await svc.create({ mode: 'work', text: 'printf', cwd: project, draft: 'd1' });
+          made = await svc.create({ mode: 'work', text: 'printf', cwd: project, draft: 'd1', shownMode: 'bypass' });
         },
       );
       const id = made!.conversation.id;
@@ -1443,7 +1443,13 @@ describe('the mode picked on the New Work screen', () => {
       const other = join(fake.root, 'home', 'code', 'other');
       mkdirSync(other, { recursive: true });
       await svc.setDraftPermissionMode('d1', 'bypass', true, project, null);
-      const { conversation } = await svc.create({ mode: 'work', text: 'ls', cwd: other, draft: 'd1' });
+      const { conversation } = await svc.create({
+        mode: 'work',
+        text: 'ls',
+        cwd: other,
+        draft: 'd1',
+        shownMode: 'bypass',
+      });
       expect([conversation.permissionMode, svc.modeOf(conversation.id)]).toEqual(['ask', 'ask']);
       expect((await svc.state()).permissionDraft).toBeNull();
       const page = new Page(svc, conversation.id);
@@ -1458,8 +1464,8 @@ describe('the mode picked on the New Work screen', () => {
     await withWork(async (fake, project) => {
       const svc = fake.service;
       await svc.setDraftPermissionMode('d1', 'auto', true, project, null);
-      const a = await svc.create({ mode: 'work', text: 'ls', cwd: project, draft: 'd1' });
-      const b = await svc.create({ mode: 'work', text: 'ls', cwd: project, draft: 'd1' });
+      const a = await svc.create({ mode: 'work', text: 'ls', cwd: project, draft: 'd1', shownMode: 'bypass' });
+      const b = await svc.create({ mode: 'work', text: 'ls', cwd: project, draft: 'd1', shownMode: 'bypass' });
       expect([a.conversation.permissionMode, b.conversation.permissionMode]).toEqual(['auto', 'ask']);
       const up = await apiError(svc.setDraftPermissionMode('d1', 'bypass', true, project, null));
       expect([up.code, up.reason]).toEqual(['E_CONFLICT', 'mode-changed']);
@@ -1481,14 +1487,14 @@ describe('the mode picked on the New Work screen', () => {
           const svc = fake.service;
           await svc.setDraftPermissionMode('d1', 'bypass', true, project, null);
           expect(await svc.setDraftPermissionMode('d1', 'ask', false, null, null)).toEqual({ mode: 'ask' });
-          expect((await svc.state()).permissionDraft).toBeNull();
-          const a = await svc.create({ mode: 'work', text: 'printf', cwd: project, draft: 'd1' });
+          expect((await svc.state()).permissionDraft).toEqual({ draft: 'd1', mode: 'ask' });
+          const a = await svc.create({ mode: 'work', text: 'printf', cwd: project, draft: 'd1', shownMode: 'bypass' });
           expect(a.conversation.permissionMode).toBe('ask');
           await svc.cancel(a.conversation.id);
           await svc.setDraftPermissionMode('d2', 'bypass', true, project, null);
           expect(await svc.setDraftPermissionMode('d2', 'auto', false, null, null)).toEqual({ mode: 'auto' });
           expect((await svc.state()).permissionDraft).toEqual({ draft: 'd2', mode: 'auto' });
-          const b = await svc.create({ mode: 'work', text: 'ls', cwd: project, draft: 'd2' });
+          const b = await svc.create({ mode: 'work', text: 'ls', cwd: project, draft: 'd2', shownMode: 'bypass' });
           expect(b.conversation.permissionMode).toBe('auto');
           expect(logLines(fake, b.conversation.id)[0]).toMatchObject({
             kind: 'mode',
@@ -1514,11 +1520,13 @@ describe('the mode picked on the New Work screen', () => {
           .work;
         const original = host.createSession;
         host.createSession = () => new Promise(() => {});
-        const slow = await apiError(svc.create({ mode: 'work', text: 'printf', cwd: project, draft: 'd1' }));
+        const slow = await apiError(
+          svc.create({ mode: 'work', text: 'printf', cwd: project, draft: 'd1', shownMode: 'bypass' }),
+        );
         host.createSession = original;
         expect(slow.reason).toBe('agent-slow');
         expect((await svc.state()).permissionDraft).toEqual({ draft: 'd1', mode: 'bypass' });
-        const made = await svc.create({ mode: 'work', text: 'printf', cwd: project, draft: 'd1' });
+        const made = await svc.create({ mode: 'work', text: 'printf', cwd: project, draft: 'd1', shownMode: 'bypass' });
         expect(made.conversation.permissionMode).toBe('bypass');
         (await settledTurn(svc, made.conversation.id)).detach();
       },
@@ -1537,7 +1545,7 @@ describe('the mode picked on the New Work screen', () => {
           await original();
         },
         async () => {
-          made = await svc.create({ mode: 'work', text: 'ls', cwd: project, draft: 'd1' });
+          made = await svc.create({ mode: 'work', text: 'ls', cwd: project, draft: 'd1', shownMode: 'bypass' });
         },
       );
       const id = made!.conversation.id;
@@ -1603,7 +1611,7 @@ describe('the mode picked on the New Work screen', () => {
       const svc = fake.service;
       await svc.setDraftPermissionMode('d1', 'bypass', true, project, null);
       const held = holdFolderCheck(svc);
-      const making = svc.create({ mode: 'work', text: 'ls', cwd: project, draft: 'd1' });
+      const making = svc.create({ mode: 'work', text: 'ls', cwd: project, draft: 'd1', shownMode: 'bypass' });
       await until(() => held.entered(), 5_000);
       expect(await svc.setDraftPermissionMode('d1', 'auto', false, null, null)).toEqual({ mode: 'ask' });
       held.release();
@@ -1615,7 +1623,7 @@ describe('the mode picked on the New Work screen', () => {
       page.detach();
 
       await svc.setDraftPermissionMode('d2', 'bypass', true, project, null);
-      const b = await svc.create({ mode: 'work', text: 'printf', cwd: project, draft: 'd2' });
+      const b = await svc.create({ mode: 'work', text: 'printf', cwd: project, draft: 'd2', shownMode: 'bypass' });
       expect(b.conversation.permissionMode).toBe('bypass');
       expect(await svc.setDraftPermissionMode('d2', 'auto', false, null, null)).toEqual({ mode: 'auto' });
       expect(svc.modeOf(b.conversation.id)).toBe('auto');
@@ -1632,7 +1640,7 @@ describe('the mode picked on the New Work screen', () => {
       const svc = fake.service;
       await svc.setDraftPermissionMode('d1', 'bypass', true, project, null);
       const held = holdFolderCheck(svc);
-      const making = svc.create({ mode: 'work', text: 'ls', cwd: project, draft: 'd1' });
+      const making = svc.create({ mode: 'work', text: 'ls', cwd: project, draft: 'd1', shownMode: 'bypass' });
       await until(() => held.entered(), 5_000);
       await svc.setDraftPermissionMode('d2', 'auto', true, project, null);
       expect(await svc.setDraftPermissionMode('d1', 'ask', false, null, null)).toEqual({ mode: 'ask' });
@@ -1657,7 +1665,7 @@ describe('the mode picked on the New Work screen', () => {
       const window = hostState(svc);
       await svc.setDraftPermissionMode('d1', 'bypass', true, project, null);
       const held = holdFolderCheck(svc);
-      const making = svc.create({ mode: 'work', text: 'ls', cwd: project, draft: 'd1' });
+      const making = svc.create({ mode: 'work', text: 'ls', cwd: project, draft: 'd1', shownMode: 'bypass' });
       await until(() => held.entered(), 5_000);
       window.off();
       expect(await svc.setDraftPermissionMode('d1', 'ask', false, null, null)).toEqual({ mode: 'ask' });
@@ -1683,7 +1691,7 @@ describe('the mode picked on the New Work screen', () => {
         throw routeError('chat', new Error('no turn'));
       };
       try {
-        await apiError(svc.create({ mode: 'work', text: 'printf', cwd: project, draft: 'd1' }));
+        await apiError(svc.create({ mode: 'work', text: 'printf', cwd: project, draft: 'd1', shownMode: 'bypass' }));
       } finally {
         target.startTurn = original;
       }
@@ -1710,7 +1718,7 @@ describe('the mode picked on the New Work screen', () => {
       await fake.service.close();
       const next = fake.restart();
       expect((await next.state()).permissionDraft).toBeNull();
-      const made = await next.create({ mode: 'work', text: 'ls', cwd: project, draft: 'd2' });
+      const made = await next.create({ mode: 'work', text: 'ls', cwd: project, draft: 'd2', shownMode: 'bypass' });
       expect(made.conversation.permissionMode).toBe('ask');
       await next.cancel(made.conversation.id);
       c.off();
@@ -1725,7 +1733,7 @@ describe('the mode picked on the New Work screen', () => {
       await svc.setDraftPermissionMode('d1', 'bypass', true, project, null);
       await svc.setDraftPermissionMode('d2', 'auto', true, project, null);
       expect((await svc.state()).permissionDraft).toEqual({ draft: 'd2', mode: 'auto' });
-      const made = await svc.create({ mode: 'work', text: 'ls', cwd: project, draft: 'd1' });
+      const made = await svc.create({ mode: 'work', text: 'ls', cwd: project, draft: 'd1', shownMode: 'bypass' });
       expect(made.conversation.permissionMode).toBe('ask');
       const page = new Page(svc, made.conversation.id);
       await until(() => page.cards().length === 1, 5_000);
@@ -1757,11 +1765,11 @@ describe('Work without a folder: the mode', () => {
     await withWork(async (fake, project) => {
       const svc = fake.service;
       await svc.setDraftPermissionMode('d1', 'auto', true, null, null);
-      const a = await svc.create({ mode: 'work', text: 'printf', noFolder: true, draft: 'd1' });
+      const a = await svc.create({ mode: 'work', text: 'printf', noFolder: true, draft: 'd1', shownMode: 'bypass' });
       await svc.setDraftPermissionMode('d2', 'auto', true, null, null);
-      const b = await svc.create({ mode: 'work', text: 'printf', cwd: project, draft: 'd2' });
+      const b = await svc.create({ mode: 'work', text: 'printf', cwd: project, draft: 'd2', shownMode: 'bypass' });
       await svc.setDraftPermissionMode('d3', 'auto', true, project, null);
-      const c = await svc.create({ mode: 'work', text: 'printf', noFolder: true, draft: 'd3' });
+      const c = await svc.create({ mode: 'work', text: 'printf', noFolder: true, draft: 'd3', shownMode: 'bypass' });
       expect([a, b, c].map((made) => made.conversation.permissionMode)).toEqual(['auto', 'ask', 'ask']);
       for (const made of [a, b, c]) await svc.cancel(made.conversation.id);
     });

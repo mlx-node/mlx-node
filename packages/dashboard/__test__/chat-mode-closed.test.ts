@@ -314,6 +314,7 @@ describe('nothing else moves the mode up', () => {
       text: 'ls',
       cwd: folder,
       draft: 'd-new',
+      shownMode: 'bypass',
     });
     if (!made.ok) throw new Error(made.message);
     const id = (made.body as { conversation: ConversationInfo }).conversation.id;

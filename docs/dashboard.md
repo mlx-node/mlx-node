@@ -102,9 +102,9 @@ killed) leaves the inherited `PATH`, with one `[work] login shell …` line in t
 
 Work also loads the user's Claude Code setup, as `mlx agent` in a terminal does. Settings, Coding has one switch for
 it, **Claude Code in Work** (default on; `ui/src/pages/settings/coding.tsx`), kept in
-`~/.mlx-node/chat/work-settings.json` (`{"version":1,"claudeCode":bool}`, 0600; anything else reads as on) and read
-through `GET`/`PUT /api/chat/work/settings`. Off sets `CLAUDE_CODE_OFF_ENV` (`src/chat/agent/env.ts`) over any
-inherited value, each `false`: `GROK_CLAUDE_HOOKS_ENABLED`, `_SKILLS_` (skills and commands), `_AGENTS_`
+`~/.mlx-node/chat/work-settings.json` (`{"version":1,"claudeCode":bool,"defaultPermissionMode":"ask"|"auto"|"bypass"}`,
+0600; anything else reads as on and Ask) and read through `GET`/`PUT /api/chat/work/settings` (one field per
+request). Off sets `CLAUDE_CODE_OFF_ENV` (`src/chat/agent/env.ts`) over any inherited value, each `false`: `GROK_CLAUDE_HOOKS_ENABLED`, `_SKILLS_` (skills and commands), `_AGENTS_`
 (`~/.claude/CLAUDE.md`, not subagents), `_RULES_`, `_MCPS_` (`~/.claude.json`) and `_PLUGINS_` (mlx-agent v0.3.6:
 every Claude plugin source, so their hooks, skills, commands, MCP servers and agents, plus `.claude/agents` and
 `~/.claude/agents`). A project's own `.mcp.json` and `CLAUDE.md` have no switch and still load. The app's guard plugin
@@ -962,15 +962,15 @@ unknown value reads as it), `coding`, `data`, `licenses`. Only the open tab is m
 with no Save. The page draws its labels and controls in the stock interface font and size, so a font change never
 moves them.
 
-| Tab        | Group  | Setting                                                                                  | Kept in                                                      |
-| ---------- | ------ | ---------------------------------------------------------------------------------------- | ------------------------------------------------------------ |
-| Appearance | Colors | **Theme**: System, Light, Dark                                                           | `localStorage` `mlx-node:theme:v1`                           |
-| Appearance | Colors | **Model colors**: Reset colors (the row then reads "Model colors reset")                 | `localStorage` `mlx-node:model-colors:v1`                    |
-| Appearance | Fonts  | Reading text, Code, Interface: a font and a size each; Reset fonts (see [Fonts](#fonts)) | `localStorage` `mlx-node:fonts:v1`                           |
-| Coding     | GitHub | The GitHub CLI sign-in state and **Recheck** (below); what the GitHub links use          | the host's memory only                                       |
-| Coding     | Work   | **Claude Code in Work** (see [Where it runs](#where-it-runs))                            | `~/.mlx-node/chat/work-settings.json`, `/chat/work/settings` |
-| Data       | Data   | The Models, Traces and Runtime folders, read only, each with a copy button               | `GET /health`                                                |
-| Licenses   | Groups | Five groups of packages, each with its license text, read only (below)                   | `third-party-licenses.json` in the built UI                  |
+| Tab        | Group  | Setting                                                                                    | Kept in                                                      |
+| ---------- | ------ | ------------------------------------------------------------------------------------------ | ------------------------------------------------------------ |
+| Appearance | Colors | **Theme**: System, Light, Dark                                                             | `localStorage` `mlx-node:theme:v1`                           |
+| Appearance | Colors | **Model colors**: Reset colors (the row then reads "Model colors reset")                   | `localStorage` `mlx-node:model-colors:v1`                    |
+| Appearance | Fonts  | Reading text, Code, Interface: a font and a size each; Reset fonts (see [Fonts](#fonts))   | `localStorage` `mlx-node:fonts:v1`                           |
+| Coding     | GitHub | The GitHub CLI sign-in state and **Recheck** (below); what the GitHub links use            | the host's memory only                                       |
+| Coding     | Work   | **Claude Code in Work** (see [Where it runs](#where-it-runs)), **Default permission mode** | `~/.mlx-node/chat/work-settings.json`, `/chat/work/settings` |
+| Data       | Data   | The Models, Traces and Runtime folders, read only, each with a copy button                 | `GET /health`                                                |
+| Licenses   | Groups | Five groups of packages, each with its license text, read only (below)                     | `third-party-licenses.json` in the built UI                  |
 
 Coding, GitHub (`ui/src/pages/settings/coding.tsx`) reads `GET /api/github/auth`: the host's cached state, or a new
 check when it has none. The section says what the data is for: Portato asks `gh` for the title and state of pull
@@ -3041,8 +3041,8 @@ The page is `ui/src/pages/chat.tsx` plus `ui/src/pages/chat/`.
   **Bypass** (the app answers every request itself). These are the app's modes: the agent's own modes
   (`--permission-mode` and its always-approve switch) stay off, and the agent is told nothing in any mode. It
   asks as always, the app's guard hook still makes every shell call ask, and the app answers allow-once (never an
-  "always" answer). A new conversation starts in Ask. A move up (Ask → Auto, Ask → Bypass, Auto → Bypass) needs a
-  confirm text in the chip's menu or the palette's "Permission mode: Auto…" / "Permission mode: Bypass…" dialog, and
+  "always" answer). A new conversation starts in Ask unless Settings sets a default (below). A move up (Ask → Auto,
+  Ask → Bypass, Auto → Bypass) needs a confirm text in the chip's menu or the palette's "Permission mode: Auto…" / "Permission mode: Bypass…" dialog, and
   counts only a trusted click made 600 ms or more after the text it confirms was shown. A move down is one click (chip,
   header chip, palette), also during a turn, and wins over a move up sent before it (that one is refused with
   `mode-changed`). A move up is refused while the agent cannot run, while the folder has a problem (on the New screen:
@@ -3069,7 +3069,7 @@ The page is `ui/src/pages/chat.tsx` plus `ui/src/pages/chat/`.
   folder match, writes the mode line (`from: ask`) and only then starts the turn, so the first turn shows the mode
   line before its first call. A pick it cannot apply leaves the conversation in Ask, and the page shows a toast when the
   reply's mode is below the one the chip showed. The pick goes back to Ask when the folder changes, the page goes to
-  Chat or leaves the New screen (the page posts `{mode: 'ask', up: false}` for the old id), the last window closes or
+  Chat or leaves the New screen (the page sends `DELETE` for the old id), the last window closes or
   the Control Panel restarts. A send that fails before the conversation exists keeps it. While the first message is on
   its way the chip keeps the mode it showed and only a move down is sent, always to the draft id the first message
   named (a folder picked meanwhile does not change it); one that arrives after the pick was taken is applied to the new
@@ -3077,6 +3077,23 @@ The page is `ui/src/pages/chat.tsx` plus `ui/src/pages/chat/`.
   the last window closing does not drop it; it goes when the conversation is deleted. The confirm reads the hooks line from `GET /api/chat/work/hooks?cwd=` (No folder: `?noFolder=1`, read for a
   folder of `~/Portato` that is not made yet) and starts its
   arm clock when that answers; its last line says the pick is for this new conversation only.
+
+  _The default._ Settings, Coding, Work has **Default permission mode** (three cards, Ask/Auto/Bypass;
+  `defaultPermissionMode` in `work-settings.json`). It keeps the mode laws: a raise needs `up: true` from its confirm
+  dialog (a trusted click 600 ms after the text, as in a conversation; else 409 `mode-changed`, which also calls back a
+  raise that waits; a raise to Auto names the temp root, else 409 `temp-unnamed`), a move down is in memory at once
+  and answers once it is on disk; a write that failed is written again by the next save or the same pick. Memory is the truth: a save
+  takes into memory only the fields it changed that no newer request named, and a raise refused after its write landed
+  writes the live value back first, so the file equals memory once the saves are done. A draft with no pick of its own
+  shows the default (`ChatHostState.permissionDefault`); a pick on the New screen, up or down (Ask too), is that mode
+  whatever the default does later; a draft that leaves (`DELETE /api/chat/drafts/:draft/permission-mode`) drops
+  only its own pick. With no pick, the create of a draft (only a Work create from the New screen names
+  one) applies the default through the same move up as a pick, its Auto temp folder named by the host itself; the mode
+  line and the thread mark carry `by: 'default'` ("Moved to Bypass, your default in Settings."). Every create from the
+  New screen sends `shownMode`, the mode its chip showed (none or not a mode: Ask), and no pick or default starts the
+  conversation above it. A start that cannot apply leaves Ask, the turn starts, and the page's toast names the mode the
+  conversation got; a start refused after its line was written shows that mark and then the move back to Ask. Chat,
+  forks, rewinds, restarts, creates with no draft and open conversations never take the default.
 
   _On the page._ The chip shows the mode the stream says, never its own click: Ask is a plain chip, Auto has a quiet
   fill, Bypass the danger border, tint and ink, and keeps its word where a narrow row drops the words of the other
@@ -3270,7 +3287,7 @@ Chat and Work add, under `~/.mlx-node/chat` (0700):
 | `web-ledger/<uuid>.json`                               | Chat: the normal forms of the addresses `web_fetch` may read; 0600 in a 0700 folder (see Web search providers) |
 | `never-allow.json`                                     | Work: the never-allow rules, the command words and the Work folder's real path; 0600                           |
 | `permission/<id>.jsonl`                                | Work: one conversation's permission record, metadata only; removed with the conversation                       |
-| `work-settings.json`                                   | Work: the app-wide Work settings, `{"version":1,"claudeCode":bool}`; 0600                                      |
+| `work-settings.json`                                   | Work: the app-wide Work settings, `{"version":1,"claudeCode":bool,"defaultPermissionMode":mode}`; 0600         |
 
 Work sessions are the agent's own, in `~/.mlx-agent/sessions/`, as from a terminal. Keys live in the Keychain only.
 

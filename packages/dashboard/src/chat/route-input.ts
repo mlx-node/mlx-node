@@ -61,7 +61,6 @@ import {
   type RewindMode,
   type ThinkingLevel,
 } from './types.js';
-import type { WorkSettings } from './work-settings.js';
 
 export const MAX_TEXT_CHARS = 100_000;
 const MAX_ID_CHARS = 128;
@@ -250,6 +249,11 @@ export interface CreateConversationInput {
   noFolder?: true;
   /** Work: the New screen's draft id. The mode picked for it is the Control Panel's record, never the page's word. */
   draft?: string;
+  /**
+   * Work with a draft: the mode the New screen's chip showed at Send. The conversation never starts above it, from the
+   * draft's pick or the default in Settings; absent or not a mode, it is Ask.
+   */
+  shownMode?: PermissionMode;
   attachments?: AttachmentInput[];
   /** Work: the first message asks for plan mode. */
   plan?: boolean;
@@ -270,6 +274,7 @@ export function createConversationInput(body: unknown): CreateConversationInput 
       cwd: 'string',
       noFolder: 'boolean',
       draft: 'string',
+      shownMode: 'string',
       attachments: 'array',
       plan: 'boolean',
       thinking: 'string',
@@ -284,6 +289,7 @@ export function createConversationInput(body: unknown): CreateConversationInput 
     if (record.cwd !== undefined) throw bad(PLACE_TWICE);
   }
   if (record.draft !== undefined && mode !== 'work') throw bad('Field "draft" is only accepted in Work mode.');
+  if (record.shownMode !== undefined && record.draft === undefined) throw bad('Field "shownMode" goes with "draft".');
   if (record.plan !== undefined && mode !== 'work') throw bad(PLAN_WORK_ONLY);
   const input: CreateConversationInput = { mode, text: checkText(record.text as string) };
   if (record.plan !== undefined) input.plan = record.plan as boolean;
@@ -299,6 +305,10 @@ export function createConversationInput(body: unknown): CreateConversationInput 
     const draft = record.draft as string;
     if (!isIdShape(draft)) throw bad('Field "draft" is not a draft id.');
     input.draft = draft;
+  }
+  if (record.shownMode !== undefined) {
+    const shown = record.shownMode;
+    input.shownMode = shown === 'auto' || shown === 'bypass' ? shown : 'ask';
   }
   const attachments = attachmentsOf(record.attachments, input.text);
   if (attachments !== undefined) input.attachments = attachments;
@@ -792,18 +802,49 @@ export function providerKeyInput(body: unknown): { key: string } {
   return { key: record.key as string };
 }
 
-/** `{search?, firecrawl?}`, at least one; `search` is a search provider id or null. */
-/** `PUT /api/chat/work/settings`: exactly `{claudeCode: boolean}`. */
-export function workSettingsInput(body: unknown): WorkSettings {
-  if (typeof body !== 'object' || body === null || Array.isArray(body)) throw bad('The body must be an object.');
-  const record = body as Record<string, unknown>;
-  for (const key of Object.keys(record)) {
-    if (key !== 'claudeCode') throw bad(`Unknown field "${fieldName(key)}".`);
-  }
-  if (typeof record.claudeCode !== 'boolean') throw bad('Field "claudeCode" must be true or false.');
-  return { claudeCode: record.claudeCode };
+/**
+ * A change to the Work settings, one field at a time: `up` is the confirm's answer to a raise of
+ * `defaultPermissionMode`, `temp` the temp folder its Auto text named.
+ */
+export interface WorkSettingsPatch {
+  claudeCode?: boolean;
+  defaultPermissionMode?: PermissionMode;
+  up?: boolean;
+  temp?: string;
 }
 
+/**
+ * `PUT /api/chat/work/settings`: `{claudeCode}` or `{defaultPermissionMode, up?, temp?}`, never both; `up` and
+ * `temp` only with `defaultPermissionMode`.
+ */
+export function workSettingsInput(body: unknown): WorkSettingsPatch {
+  const record = exactBody(
+    body,
+    { claudeCode: 'boolean', defaultPermissionMode: 'string', up: 'boolean', temp: 'string' },
+    [],
+  );
+  const mode = record.defaultPermissionMode;
+  if ((mode === undefined) === (record.claudeCode === undefined)) {
+    throw bad('Name one setting: "claudeCode" or "defaultPermissionMode".');
+  }
+  if (record.claudeCode !== undefined) {
+    if (record.up !== undefined || record.temp !== undefined)
+      throw bad('Fields "up" and "temp" go with "defaultPermissionMode".');
+    return { claudeCode: record.claudeCode as boolean, up: false };
+  }
+  if (mode !== 'ask' && mode !== 'auto' && mode !== 'bypass') {
+    throw bad('Field "defaultPermissionMode" must be "ask", "auto" or "bypass".');
+  }
+  const patch: WorkSettingsPatch = { defaultPermissionMode: mode, up: record.up === true };
+  if (record.temp !== undefined) {
+    const temp = record.temp as string;
+    if (temp === '' || temp.length > 4096) throw bad('Field "temp" must be a path.');
+    patch.temp = temp;
+  }
+  return patch;
+}
+
+/** `{search?, firecrawl?}`, at least one; `search` is a search provider id or null. */
 export function providerSelectionInput(body: unknown): ProviderSelectionInput {
   if (typeof body !== 'object' || body === null || Array.isArray(body)) throw bad('The body must be an object.');
   const record = body as Record<string, unknown>;

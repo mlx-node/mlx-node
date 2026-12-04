@@ -201,6 +201,7 @@ describe('Chat routes — threads', () => {
       'main DELETE /api/chat/conversations/:id/never/:ruleId',
       'main POST /api/chat/conversations/:id/permission-mode',
       'main POST /api/chat/drafts/:draft/permission-mode',
+      'main DELETE /api/chat/drafts/:draft/permission-mode',
       'main POST /api/chat/pdf-stage',
       'main DELETE /api/chat/pdf-stage/:stage',
       'main GET /api/chat/work/hooks',
@@ -278,34 +279,57 @@ describe('Chat routes — the New Work screen', () => {
 
 describe('Chat routes — the Work settings', () => {
   // Mutations: the parser takes an extra field or a value that is not a boolean; the value kept in memory only.
-  it('takes exactly {claudeCode: boolean}, saves it and reads it back after a restart', async () => {
+  it('takes {claudeCode} or {defaultPermissionMode, up?, temp?}, saves it and reads it back after a restart', async () => {
     start('chat-basic');
     const path = '/api/chat/work/settings';
     const read = async (): Promise<unknown> => {
       const reply = await call('GET', path);
       return reply.ok && reply.body;
     };
-    expect(await read()).toEqual({ claudeCode: true });
+    expect(await read()).toEqual({ claudeCode: true, defaultPermissionMode: 'ask' });
     for (const body of [
       {},
       { claudeCode: 'false' },
       { claudeCode: null },
       { claudeCode: false, mode: 'work' },
+      { claudeCode: false, up: true },
+      { claudeCode: false, defaultPermissionMode: 'ask' },
+      { defaultPermissionMode: 'yolo', up: true },
       [],
       null,
     ]) {
       expect([body, failureOf(await call('PUT', path, body)).code]).toEqual([body, 'E_BAD_REQUEST']);
     }
-    expect(await read()).toEqual({ claudeCode: true });
+    expect(await read()).toEqual({ claudeCode: true, defaultPermissionMode: 'ask' });
     const put = await call('PUT', path, { claudeCode: false });
-    expect(put.ok && put.body).toEqual({ claudeCode: false });
+    expect(put.ok && put.body).toEqual({ claudeCode: false, defaultPermissionMode: 'ask' });
     expect(JSON.parse(readFileSync(join(base, 'chat', 'work-settings.json'), 'utf8'))).toEqual({
       version: 1,
       claudeCode: false,
+      defaultPermissionMode: 'ask',
     });
     await runtime.close();
     start('chat-basic');
-    expect(await read()).toEqual({ claudeCode: false });
+    expect(await read()).toEqual({ claudeCode: false, defaultPermissionMode: 'ask' });
+  });
+
+  // Mutation: a raise of the default saved without the confirm's `up`.
+  it('raises the default only with up: true; a move down needs none', async () => {
+    start('chat-basic');
+    const path = '/api/chat/work/settings';
+    for (const body of [{ defaultPermissionMode: 'bypass' }, { defaultPermissionMode: 'auto', up: false }]) {
+      const refused = failureOf(await call('PUT', path, body));
+      expect([body, refused.code, refused.reason]).toEqual([body, 'E_CONFLICT', 'mode-changed']);
+    }
+    const up = await call('PUT', path, { defaultPermissionMode: 'bypass', up: true });
+    expect(up.ok && up.body).toEqual({ claudeCode: true, defaultPermissionMode: 'bypass' });
+    const down = await call('PUT', path, { defaultPermissionMode: 'auto' });
+    expect(down.ok && down.body).toEqual({ claudeCode: true, defaultPermissionMode: 'auto' });
+    expect(JSON.parse(readFileSync(join(base, 'chat', 'work-settings.json'), 'utf8'))).toEqual({
+      version: 1,
+      claudeCode: true,
+      defaultPermissionMode: 'auto',
+    });
   });
 });
 

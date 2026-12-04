@@ -873,9 +873,18 @@ export const CHAT = {
     },
     nameOf: 'Permission mode: {mode}. {note}',
     menuFoot: 'A new conversation starts in Ask.',
+    /** The menu foot when the default in Settings is above Ask. */
+    menuFootDefault: 'A new conversation starts in {mode}, your default in Settings.',
     back: 'Back',
     failed: 'The permission mode could not be changed.',
+    /** The first message's conversation did not get the default in Settings. */
+    defaultFailed: 'This conversation could not start in {mode}, your default. It is in Ask.',
+    /** As `defaultFailed`, when the conversation got a mode above Ask; `{now}` is that mode. */
+    defaultLower: 'This conversation could not start in {mode}, your default. It is in {now}.',
     draftFoot: 'For this new conversation only. It goes back to Ask when you change the folder or leave this screen.',
+    /** The draft foot when the default in Settings is above Ask. */
+    draftFootDefault:
+      'For this new conversation only. It goes back to {mode}, your default, when you change the folder or leave this screen.',
     cardOpen: 'Answer the open request first.',
     theFolder: 'the work folder',
     theTemp: 'the temp folder',
@@ -883,6 +892,9 @@ export const CHAT = {
     orTemp: '{folder} or {temp}',
     command: 'Permission mode: {mode}',
     ends: '{mode} ends when you switch back, when the Control Panel restarts (quitting the app does that), or when the app cannot write its record. A new conversation starts in Ask.',
+    /** `ends` when the default in Settings is above Ask: `{start}` is that default. */
+    endsDefault:
+      '{mode} ends when you switch back, when the Control Panel restarts (quitting the app does that), or when the app cannot write its record. A new conversation starts in {start}, your default in Settings.',
     auto: {
       title: 'Switch to Auto in this conversation?',
       line1:
@@ -984,6 +996,8 @@ export const CHAT = {
     subagentDenied: '{n} calls denied',
     line: { ask: 'Mode: Ask', auto: 'Mode: Auto', bypass: 'Mode: Bypass' },
     lineAuto: 'Edits in the folder and known commands run without asking.',
+    /** A mode mark of a conversation that started in the default in Settings. */
+    lineDefault: 'Moved to {mode}, your default in Settings.',
     lineAutoTemp: 'Edits in the folder or {temp} and known commands run without asking.',
     lineAutoDown: 'Everything else asks again. Running commands are not stopped.',
     lineEditsUnasked: 'You allowed all edits before: edits do not ask at all, also outside the folder.',

@@ -279,6 +279,7 @@ describe('dashboard runtime — route ownership', () => {
       'DELETE /api/chat/conversations/:id/never/:ruleId',
       'POST /api/chat/conversations/:id/permission-mode',
       'POST /api/chat/drafts/:draft/permission-mode',
+      'DELETE /api/chat/drafts/:draft/permission-mode',
       'POST /api/chat/pdf-stage',
       'DELETE /api/chat/pdf-stage/:stage',
       'GET /api/chat/work/hooks',

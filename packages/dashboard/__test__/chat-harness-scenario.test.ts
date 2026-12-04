@@ -392,6 +392,7 @@ describe('chat-harness scenario', () => {
         text: 'everything',
         cwd: project,
         draft: 'd1',
+        shownMode: 'bypass',
       });
       expect(conversation.permissionMode).toBe('bypass');
       let state: ConversationState | null = null;

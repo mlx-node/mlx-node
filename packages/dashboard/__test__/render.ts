@@ -137,6 +137,7 @@ export const READY_CHAT_HOST: ChatHostState = {
   unlisted: [],
   permissionRaised: [],
   permissionDraft: null,
+  permissionDefault: 'ask',
   tempRoot: null,
   tempTop: null,
   scratchRoot: '/Users/me/Portato',

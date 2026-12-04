@@ -53,7 +53,8 @@ export type PermissionLine =
       at: number;
       mode: PermissionMode;
       from: PermissionMode;
-      by: 'user' | 'restart' | 'record-failed';
+      /** `default`: a new conversation's first move up, from the default in Settings. */
+      by: 'user' | 'restart' | 'record-failed' | 'default';
       prints?: SettingsPrints;
       editsUnasked?: true;
       userHooks?: true;
@@ -222,7 +223,8 @@ export function readPermissionLine(text: string): PermissionLine | null {
   if (r.kind === 'mode') {
     if (!onlyKeys(r, ['kind', 'at', 'mode', 'from', 'by', 'prints', 'editsUnasked', 'userHooks', 'temp'])) return null;
     if (!isMode(r.mode) || !isMode(r.from)) return null;
-    if (r.by !== 'user' && r.by !== 'restart' && r.by !== 'record-failed') return null;
+    if (r.by !== 'user' && r.by !== 'restart' && r.by !== 'record-failed' && r.by !== 'default') return null;
+    if (r.by === 'default' && (r.mode === 'ask' || r.from !== 'ask')) return null;
     const prints = r.prints === undefined ? undefined : readPrints(r.prints);
     if (prints === null) return null;
     if (r.editsUnasked !== undefined && r.editsUnasked !== true) return null;
