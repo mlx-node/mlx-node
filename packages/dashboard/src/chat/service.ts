@@ -50,7 +50,7 @@ import {
   READ_PDF_WORKFLOW,
   readPdfCommand,
 } from './agent/pdf-tool.js';
-import type { PdfFacts } from './agent/permissions.js';
+import { WEB_OFF_NOTE, type PdfFacts } from './agent/permissions.js';
 import { ALLOW_ONCE_OPTION_ID, type ChatPromptSkills, REJECT_ONCE_OPTION_ID } from './agent/profiles.js';
 import { tempRoots, type AllowedRoot } from './agent/roots.js';
 import { UNLOAD_MAX_MS, unloadModels } from './agent/select-model.js';
@@ -3890,6 +3890,8 @@ export class ChatService {
       onModeMarked: (id, mark) => this.modeMarked(id, mark),
       onModeWithdrawn: (id, mark) => this.modeWithdrawn(id, mark),
       onRuleDenied: (id, denied) => void this.ruleDenied(id, denied),
+      // Chat: the row of what the model was told; the agent keeps the note in the session and sends no live copy.
+      onWebOff: (id) => conv(id)?.noteSent(WEB_OFF_NOTE),
       onCold: (ids) => {
         for (const id of ids) {
           const c = conv(id);

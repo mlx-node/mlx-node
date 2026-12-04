@@ -183,6 +183,8 @@ import {
 import { appReadPdfPaths, installPdfTool, READ_PDF_WORKFLOW } from './pdf-tool.js';
 import {
   decideChatPermission,
+  entriesReadMail,
+  mailReadCall,
   noteAnswer,
   pdfLaunchRow,
   planAnswer,
@@ -200,7 +202,6 @@ import {
   workGmailAnswer,
   workInteraction,
   type PdfFacts,
-  type PermissionAnswer,
   type TurnEndCause,
 } from './permissions.js';
 import {
@@ -647,6 +648,8 @@ export interface AgentHostListener {
   onModeWithdrawn?(sessionId: string, mark: AllowedMark): void;
   /** Work: a never-allow rule denied a call with no card; `noted`: the agent got the rule's note and goes on. */
   onRuleDenied?(sessionId: string, denied: RuleDeny): void;
+  /** Chat: a web call of a conversation that read mail was denied with `WEB_OFF_NOTE`; the agent goes on. */
+  onWebOff?(sessionId: string): void;
 }
 
 export interface AgentHostOptions {
@@ -891,6 +894,8 @@ interface HostSession {
   web: ChatWebEnv;
   /** The session was started or loaded with `mlx_gmail`: its calls are allowed with no card. */
   gmail: boolean;
+  /** Chat: Gmail search or read results are in the session's context (this run, or its entries on disk). */
+  mailRead: boolean;
   turn: TurnRecord | null;
   interactions: Map<string, OpenInteraction>;
   /** Work: providers whose key was already reported printed in this session. */
@@ -2465,6 +2470,7 @@ export class AgentHost {
     const session = this.sessions.get(sessionId);
     if (this.mode !== 'chat' || session === undefined) return;
     session.ledger = new AddressLedger();
+    session.mailRead = false;
     this.seedLedger(session, entries);
   }
 
@@ -2906,6 +2912,7 @@ export class AgentHost {
       ledgerDirty: false,
       web: NO_WEB,
       gmail: false,
+      mailRead: false,
       turn: null,
       interactions: new Map(),
       printed: new Set(),
@@ -2974,6 +2981,7 @@ export class AgentHost {
 
   private seedLedger(session: HostSession, entries: readonly TranscriptEntry[] | undefined): void {
     if (this.mode !== 'chat' || entries === undefined) return;
+    if (entriesReadMail(entries)) session.mailRead = true;
     for (const entry of entries) {
       if (entry.kind === 'user') session.ledger.addUserText(entry.text);
       else if (entry.kind === 'tool' && entry.output !== undefined && isWebToolName(entry.name)) {
@@ -4507,7 +4515,7 @@ export class AgentHost {
         this.cancelUnknownTurns();
         return { result: { outcome: { outcome: 'cancelled' } } };
       }
-      if (this.mode === 'chat') return { result: { outcome: this.chatPermission(req) } };
+      if (this.mode === 'chat') return { result: this.chatPermission(req) };
       return { result: await this.workPermission(proc, req) };
     }
     if (method === '_x.ai/exit_plan_mode') {
@@ -4535,19 +4543,28 @@ export class AgentHost {
     queueMicrotask(() => queueMicrotask(() => this.cancelTurn(session, cause)));
   }
 
-  private chatPermission(req: PermissionRequest): PermissionAnswer {
+  /** The reply to a Chat permission request: `{outcome}`, or a deny with a note the agent reads as the user's. */
+  private chatPermission(req: PermissionRequest): Record<string, unknown> {
     const session = this.sessions.get(req.sessionId);
     const decision = decideChatPermission(req, {
       sessionGuarded: session?.guarded === true && session.turn !== null,
       approvals: session?.turn?.approvals ?? 0,
       gmailApprovals: session?.turn?.gmailApprovals ?? 0,
+      mailRead: session?.mailRead === true,
     });
     if (decision.kind === 'approve') {
       if (session?.turn != null) {
         if (gmailCall(req) !== null) session.turn.gmailApprovals += 1;
         else session.turn.approvals += 1;
+        // From the approval on, the result can be in the context: no later web call may carry it out.
+        if (mailReadCall(req)) session.mailRead = true;
       }
       if (session?.ledgerDirty === true) this.saveLedger(session);
+      return { outcome: decision.answer };
+    }
+    if (decision.kind === 'web-off') {
+      if (session?.turn != null) session.turn.approvals += 1;
+      this.opts.listener?.onWebOff?.(req.sessionId);
       return decision.answer;
     }
     if (session?.turn != null) {
@@ -4565,7 +4582,7 @@ export class AgentHost {
         }),
       );
     }
-    return decision.answer;
+    return { outcome: decision.answer };
   }
 
   /**

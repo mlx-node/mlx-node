@@ -6,6 +6,7 @@
 
 import { describe, expect, it } from 'vite-plus/test';
 
+import type { TranscriptEntry } from '../src/agent-sessions/types.js';
 import { readPermissionRequest, type PermissionRequest } from '../src/chat/acp/messages.js';
 import { workInherited } from '../src/chat/agent/env.js';
 import { checkSession, type GuardInput } from '../src/chat/agent/guard.js';
@@ -13,7 +14,9 @@ import {
   CHAT_GMAIL_CALLS_PER_TURN_MAX,
   CHAT_PERMISSIONS_PER_TURN_MAX,
   decideChatPermission,
+  entriesReadMail,
   gmailCall,
+  WEB_OFF_NOTE,
   workGmailAnswer,
 } from '../src/chat/agent/permissions.js';
 import {
@@ -25,6 +28,9 @@ import {
   workSessionParams,
 } from '../src/chat/agent/profiles.js';
 import { readToolInputText, webInputKeys } from '../src/chat/agent/tool-input.js';
+import type { GmailSource } from '../src/chat/gmail-account/source.js';
+import { GMAIL as PAGE_GMAIL } from '../ui/src/lib/gmail-strings.js';
+import { fakeHost, type Json } from './helpers/chat-fake.js';
 
 const GMAIL = {
   command: '/app/exe',
@@ -161,7 +167,7 @@ describe('the Chat guard', () => {
 
 describe('permissions', () => {
   it('Chat approves the three Gmail tools in both shapes', () => {
-    const ctx = { sessionGuarded: true, approvals: 0, gmailApprovals: 0 };
+    const ctx = { sessionGuarded: true, approvals: 0, gmailApprovals: 0, mailRead: false };
     for (const name of GMAIL_TOOL_KEYS) {
       expect(decideChatPermission(direct(name, { query: 'x' }), ctx)).toMatchObject({ kind: 'approve' });
       expect(decideChatPermission(useTool(name, { query: 'x' }), ctx)).toMatchObject({ kind: 'approve' });
@@ -172,10 +178,10 @@ describe('permissions', () => {
   it('Chat counts Gmail calls apart from web calls, with their own cap', () => {
     const read = direct('mlx_gmail__gmail_read', { threadId: 't1' });
     const web = direct('mlx_web__web_search', { query: 'x' });
-    const ctx = { sessionGuarded: true, approvals: CHAT_PERMISSIONS_PER_TURN_MAX, gmailApprovals: 0 };
+    const ctx = { sessionGuarded: true, approvals: CHAT_PERMISSIONS_PER_TURN_MAX, gmailApprovals: 0, mailRead: false };
     expect(decideChatPermission(read, ctx)).toMatchObject({ kind: 'approve' });
     expect(decideChatPermission(web, ctx)).toMatchObject({ kind: 'cancel', cause: 'tool-loop' });
-    const full = { sessionGuarded: true, approvals: 0, gmailApprovals: CHAT_GMAIL_CALLS_PER_TURN_MAX };
+    const full = { sessionGuarded: true, approvals: 0, gmailApprovals: CHAT_GMAIL_CALLS_PER_TURN_MAX, mailRead: false };
     expect(decideChatPermission(read, full)).toMatchObject({ kind: 'cancel', cause: 'tool-loop' });
     expect(decideChatPermission(web, full)).toMatchObject({ kind: 'approve' });
   });
@@ -197,6 +203,129 @@ describe('permissions', () => {
       value: Object.assign(Object.create(null), { threadId: 't1' }),
     });
     expect(webInputKeys('toString')).toEqual([]);
+  });
+});
+
+describe('web after mail in Chat', () => {
+  const mailRead = { sessionGuarded: true, approvals: 0, gmailApprovals: 0, mailRead: true };
+  const deny = { outcome: { outcome: 'selected', optionId: 'reject-once' }, _meta: { followup_message: WEB_OFF_NOTE } };
+
+  it('denies both web tools in both shapes with the fixed note, and the turn goes on', () => {
+    for (const name of ['mlx_web__web_search', 'mlx_web__web_fetch']) {
+      for (const req of [direct(name, { query: 'x' }), useTool(name, { url: 'https://x.com' })]) {
+        expect(decideChatPermission(req, mailRead)).toEqual({ kind: 'web-off', answer: deny, row: 9 });
+      }
+    }
+    expect(decideChatPermission(direct('mlx_gmail__gmail_read', { threadId: 't' }), mailRead)).toMatchObject({
+      kind: 'approve',
+    });
+    expect(
+      decideChatPermission(direct('mlx_web__web_search', { query: 'x' }), { ...mailRead, mailRead: false }),
+    ).toMatchObject({
+      kind: 'approve',
+    });
+  });
+
+  it('the page shows the same sentence the model is told', () => {
+    expect(PAGE_GMAIL.webOffNote).toBe(WEB_OFF_NOTE);
+  });
+
+  it('finds mail in reloaded entries: a result, or a search or read call in either shape', () => {
+    const tool = (over: Partial<Extract<TranscriptEntry, { kind: 'tool' }>>): TranscriptEntry => ({
+      kind: 'tool',
+      ts: 1,
+      id: 't',
+      name: 'use_tool',
+      title: 't',
+      status: 'completed',
+      ...over,
+    });
+    expect(entriesReadMail([tool({ output: 'GMAIL_SEARCH results=0\nquery: x' })])).toBe(true);
+    expect(entriesReadMail([tool({ output: 'GMAIL_THREAD thread=t1 messages=1' })])).toBe(true);
+    expect(entriesReadMail([tool({ name: 'mlx_gmail__gmail_read', status: 'failed' })])).toBe(true);
+    expect(
+      entriesReadMail([tool({ input: '{"variant":"UseTool","tool_name":"mlx_gmail__gmail_search","tool_input":{}}' })]),
+    ).toBe(true);
+    expect(entriesReadMail([tool({ output: 'GMAIL_DRAFT shown' }), tool({ output: 'WEB_SEARCH provider=exa' })])).toBe(
+      false,
+    );
+    expect(entriesReadMail([{ kind: 'user', ts: 1, text: 'GMAIL_THREAD', promptIndex: 0 }])).toBe(false);
+  });
+
+  const gmail: GmailSource = {
+    serves: (mode) => mode === 'chat',
+    tokenFile: '/r/gmail/access-token',
+    fresh: () => Promise.resolve(),
+    secretNeedles: () => [],
+  };
+
+  function answers(sent: Json[]): unknown[] {
+    return sent
+      .filter(
+        (m) =>
+          m.method === undefined &&
+          typeof m.result === 'object' &&
+          m.result !== null &&
+          'outcome' in (m.result as Json),
+      )
+      .map((m) => m.result);
+  }
+
+  it('a web call after a Gmail search in the same turn is denied with the note; the answer goes on', async () => {
+    const offs: string[] = [];
+    const fake = await fakeHost('chat-gmail-web', { gmail, onWebOff: (id) => offs.push(id) });
+    try {
+      const { sessionId } = await fake.host.createSession({ modelId: 'qwen3.5-4b' });
+      const turn = fake.host.startTurn(sessionId, 'mail then web', { modelId: 'qwen3.5-4b' });
+      expect((await turn.done).outcome).toBe('completed');
+      expect(answers(fake.sent())).toEqual([{ outcome: { outcome: 'selected', optionId: 'allow-once' } }, deny]);
+      expect(offs).toEqual([sessionId]);
+      expect(fake.events.web).toEqual([]);
+      const said = fake.events.updates
+        .map((u) => {
+          const content = u.line.update.content as Json | undefined;
+          return typeof content?.text === 'string' ? content.text : '';
+        })
+        .join('');
+      expect(said).toContain('FCHK-AFTER-WEB-OFF');
+
+      // The next turn of the same conversation: web stays off.
+      const next = fake.host.startTurn(sessionId, 'web only', { modelId: 'qwen3.5-4b' });
+      expect((await next.done).outcome).toBe('completed');
+      expect(answers(fake.sent()).at(-1)).toEqual(deny);
+    } finally {
+      await fake.close();
+    }
+  });
+
+  it('a conversation loaded with mail in its history gets no web call; one without gets it', async () => {
+    const fake = await fakeHost('chat-gmail-web', { gmail });
+    try {
+      const { sessionId } = await fake.host.createSession({ modelId: 'qwen3.5-4b' });
+      await fake.host.restart();
+      const entries: TranscriptEntry[] = [
+        { kind: 'user', ts: 1, text: 'any mail from sam?', promptIndex: 0 },
+        {
+          kind: 'tool',
+          ts: 2,
+          id: 'g1',
+          name: 'use_tool',
+          title: 'mlx_gmail__gmail_search',
+          status: 'completed',
+          output: 'GMAIL_SEARCH results=0\nquery: from:sam',
+        },
+      ];
+      const turn = fake.host.startTurn(sessionId, 'web only', { modelId: 'qwen3.5-4b', entries });
+      expect((await turn.done).outcome).toBe('completed');
+      expect(answers(fake.sent())).toEqual([deny]);
+
+      fake.host.rebuildLedger(sessionId, entries.slice(0, 1));
+      const after = fake.host.startTurn(sessionId, 'web only', { modelId: 'qwen3.5-4b' });
+      expect((await after.done).outcome).toBe('completed');
+      expect(answers(fake.sent()).at(-1)).toEqual({ outcome: { outcome: 'selected', optionId: 'allow-once' } });
+    } finally {
+      await fake.close();
+    }
   });
 });
 

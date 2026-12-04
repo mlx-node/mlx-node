@@ -144,6 +144,9 @@ export const GMAIL = {
   unread: 'Unread',
   attachments: 'Attachments: {names}',
   noSubject: '(no subject)',
+  /** What the model is told for a web call after it read mail; pinned equal to `WEB_OFF_NOTE` of the host. */
+  webOffNote: 'Web search is off in this conversation because it read your mail.',
+  webOffLabel: 'Web search off',
   errors: {
     'needs-token': 'Gmail access ended. Connect again to use Gmail.',
     'no-access': 'Gmail refused this request. The model was told.',

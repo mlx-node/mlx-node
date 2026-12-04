@@ -792,19 +792,16 @@ function scheduleReady(session, mcpServers) {
   const hasWeb = Array.isArray(mcpServers) && mcpServers.some((s) => s && s.name === 'mlx_web');
   const after = sess.mcpReadyAfterMs === undefined ? 70 : sess.mcpReadyAfterMs;
   if (!hasWeb || after === null) return;
+  // Every app server it was given (`mlx_web`, and `mlx_gmail` when the session has Gmail) reports ready.
+  const names = mcpServers.filter((s) => s && (s.name === 'mlx_web' || s.name === 'mlx_gmail')).map((s) => s.name);
   setTimeout(() => {
     session.mcpReady = true;
-    send({
-      method: '_x.ai/mcp/server_status',
-      params: {
-        sessionId: session.id,
-        name: 'mlx_web',
-        source: 'local',
-        status: 'ready',
-        reason: 'initialized',
-        tools: null,
-      },
-    });
+    for (const name of names) {
+      send({
+        method: '_x.ai/mcp/server_status',
+        params: { sessionId: session.id, name, source: 'local', status: 'ready', reason: 'initialized', tools: null },
+      });
+    }
   }, after);
 }
 
@@ -3211,8 +3208,18 @@ async function runPrompt(id, params) {
         options,
       );
       if (allowed === undefined) return;
+      // As the agent: a deny once with a note skips the call, adds the note as the user's message and goes on.
+      if (allowed === null && session.turn.note) {
+        noteDenied(session, toolCallId, call.tool_name, session.turn.note);
+        continue;
+      }
       if (allowed === null) return rejected(id, session, toolCallId, call.tool_name);
-      const webTool = call.tool_name === 'mlx_web__web_search' || call.tool_name === 'mlx_web__web_fetch';
+      const server = call.tool_name.startsWith('mlx_gmail__') ? 'mlx_gmail' : 'mlx_web';
+      const webTool =
+        call.tool_name === 'mlx_web__web_search' ||
+        call.tool_name === 'mlx_web__web_fetch' ||
+        call.tool_name === 'mlx_gmail__gmail_search' ||
+        call.tool_name === 'mlx_gmail__gmail_read';
       const failed = (text, message) =>
         update(session, 'tool_call_update', {
           toolCallId,
@@ -3234,8 +3241,8 @@ async function runPrompt(id, params) {
           status: 'completed',
           rawOutput: {
             type: 'MCP',
-            tool_name: call.tool_name.slice('mlx_web__'.length),
-            server_name: 'mlx_web',
+            tool_name: call.tool_name.slice(`${server}__`.length),
+            server_name: server,
             output: { OkayOutput: step.onAllow?.okayOutput ?? '' },
           },
         });
