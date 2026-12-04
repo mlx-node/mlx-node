@@ -1,18 +1,20 @@
 /**
  * Gmail in Portato: the sign-in, the tokens, the two switches, Send and Disconnect. Mail and tokens go only between
  * this computer and Google. The refresh token lives only in the OS secret store, called the Keychain here on every
- * platform (`secrets.ts`), and in memory; the one-hour access token is also written to one 0600 file, which
- * `mlx_gmail` reads at every call, while Gmail is on for Chat or Work. The model never sends: Send is a route the
- * user's button calls. Changes run one at a time; every Google and Keychain failure ends in a state, never in a throw
+ * platform (`secrets.ts`), and in memory; the one-hour access token only in memory. `mlx_gmail` holds no token: it
+ * asks this process for a search or a read over a local socket with its session's key (`broker.ts`), and this process
+ * makes the Google call. The model never sends: Send is a route the user's button calls. Changes run one at a time; every Google and Keychain failure ends in a state, never in a throw
  * out of a timer. Every request to Google ends at once when the app quits.
  */
 
 import { ApiError, type ApiErrorCode } from '../../api/errors.js';
+import type { BrokerRequest } from '../gmail/broker-wire.js';
 import { GMAIL_ORIGIN, googleRequest, list, record, text, type GoogleReply } from '../gmail/http.js';
 import { header } from '../gmail/message.js';
 import { isGmailId } from '../gmail/result-text.js';
-import { removeTokenFile, writeTokenFile } from '../gmail/token-file.js';
+import { formatErrorText } from '../gmail/result-text.js';
 import type { ChatMode } from '../types.js';
+import { GmailBroker } from './broker.js';
 import { GmailDraftStore } from './drafts.js';
 import { startLoopback, type CallbackAnswer, type Loopback } from './loopback.js';
 import { isMessageId, parseMailboxes, rawMessage, type ReplyTo } from './mime.js';
@@ -28,6 +30,7 @@ import {
   type OAuthDeps,
   type Pkce,
 } from './oauth.js';
+import { readMail } from './reader.js';
 import { secretStoreName, type GmailSecretStore } from './secrets.js';
 import {
   defaultGmailSettings,
@@ -61,14 +64,14 @@ export const FRESH_MARGIN_MS = 10 * 60_000;
 /** How long a session start waits for that new token. */
 export const FRESH_WAIT_MS = 10_000;
 export const RETRY_MS = 60_000;
-const TOKEN_WRITE_TRIES = 3;
-const TOKEN_WRITE_PAUSE_MS = 100;
+/** A read for `mlx_gmail` refreshes the token first when less than this is left. */
+const READ_MARGIN_MS = 2 * 60_000;
 
 export interface GmailPaths {
   /** `ROOT/gmail.json`. */
   settings: string;
-  /** The access token file. */
-  tokenFile: string;
+  /** The 0700 folder of the local socket `mlx_gmail` asks (`broker.ts`); no token is ever written there. */
+  brokerDir: string;
   /** `ROOT/gmail-drafts/`. */
   drafts: string;
 }
@@ -87,6 +90,8 @@ export interface GmailServiceOptions {
   /** Brings the Portato window to the front (MAIN). */
   focusApp?: () => void;
   now?: () => number;
+  /** The platform of the socket (tests: a named pipe path on win32). */
+  platform?: NodeJS.Platform;
   keychainCallMs?: number;
   signInMs?: number;
   refreshEveryMs?: number;
@@ -158,6 +163,7 @@ export class GmailService implements GmailSource {
   private readonly opts: GmailServiceOptions;
   private readonly now: () => number;
   private readonly drafts: GmailDraftStore;
+  private readonly broker: GmailBroker;
   private settings: GmailSettings = defaultGmailSettings();
   private refreshToken: string | null = null;
   private access: { token: string; expiresAt: number } | null = null;
@@ -184,6 +190,11 @@ export class GmailService implements GmailSource {
     this.opts = options;
     this.now = options.now ?? Date.now;
     this.drafts = new GmailDraftStore(options.paths.drafts);
+    this.broker = new GmailBroker({
+      dir: options.paths.brokerDir,
+      platform: options.platform,
+      answer: (mode, request, signal) => this.answerRead(mode, request, signal),
+    });
   }
 
   attach(hooks: GmailHooks): void {
@@ -192,8 +203,19 @@ export class GmailService implements GmailSource {
 
   // ── what the hosts read (memory only, but `fresh`) ────────────────────────────────────────────────────────────
 
-  get tokenFile(): string {
-    return this.opts.paths.tokenFile;
+  /** The socket path or pipe `mlx_gmail` asks; '' until it is listening. */
+  get endpoint(): string {
+    return this.broker.endpoint ?? '';
+  }
+
+  /** A key for a session of `mode` that gets `mlx_gmail` now, or null (Gmail off for it, no endpoint). */
+  issueKey(mode: ChatMode): string | null {
+    return this.serves(mode) ? this.broker.issue(mode) : null;
+  }
+
+  /** The session's `mlx_gmail` is gone (the session ended or loaded again, the agent exited). */
+  revokeKey(key: string | null): void {
+    this.broker.revoke(key);
   }
 
   serves(mode: ChatMode): boolean {
@@ -206,7 +228,9 @@ export class GmailService implements GmailSource {
 
   async fresh(): Promise<void> {
     await this.start().catch(() => {});
-    if (!this.servesAny() || this.accessLeft() > FRESH_MARGIN_MS) return;
+    if (!this.servesAny()) return;
+    await this.broker.listen();
+    if (this.accessLeft() > FRESH_MARGIN_MS) return;
     let timer: ReturnType<typeof setTimeout> | null = null;
     const budget = new Promise<void>((resolve) => {
       timer = setTimeout(resolve, FRESH_WAIT_MS);
@@ -222,7 +246,7 @@ export class GmailService implements GmailSource {
   }
 
   secretNeedles(): string[] {
-    const needles = new Set(this.retired);
+    const needles = new Set([...this.retired, ...this.broker.liveKeys()]);
     if (this.refreshToken !== null) needles.add(this.refreshToken);
     if (this.access !== null) needles.add(this.access.token);
     if (this.opts.client !== null) needles.add(this.opts.client.secret);
@@ -369,10 +393,10 @@ export class GmailService implements GmailSource {
       }
       if (this.servesAny() && this.accessLeft() <= FRESH_MARGIN_MS) await this.refreshNow();
       else {
-        await this.syncTokenFile();
+        this.syncKeys();
         this.scheduleRefresh(this.opts.refreshEveryMs ?? REFRESH_EVERY_MS);
       }
-      if (before.chat !== this.serves('chat') || before.work !== this.serves('work')) this.hooks.servedChanged();
+      if (before.chat !== this.serves('chat') || before.work !== this.serves('work')) this.servedChanged();
       this.hooks.stateChanged();
       return this.state();
     });
@@ -398,8 +422,8 @@ export class GmailService implements GmailSource {
         this.setAccess(null, 0);
         this.settings = { ...defaultGmailSettings(), cleanup: true };
         await writeGmailSettings(this.opts.paths.settings, this.settings).catch(() => {});
-        await removeTokenFile(this.opts.paths.tokenFile).catch(() => {});
-        if (wasServed) this.hooks.servedChanged();
+        this.broker.revokeWhere(() => true);
+        if (wasServed) this.servedChanged();
         this.hooks.stateChanged();
       } else if (this.settings.ended) {
         this.settings = { ...this.settings, ended: false, email: null };
@@ -591,7 +615,7 @@ export class GmailService implements GmailSource {
   private async closeNow(): Promise<void> {
     this.closed = true;
     this.clearTimers();
-    await removeTokenFile(this.opts.paths.tokenFile).catch(() => {});
+    await this.broker.close();
     this.life.abort();
     if (this.signIn !== null && !this.signIn.committing) this.finish(this.signIn, 'cancelled', true);
     for (let chain = this.chain; ; chain = this.chain) {
@@ -599,8 +623,6 @@ export class GmailService implements GmailSource {
       if (this.chain === chain) break;
     }
     this.clearTimers();
-    // A write that was under way when the file was first deleted ends inside the queue.
-    await removeTokenFile(this.opts.paths.tokenFile).catch(() => {});
     await Promise.allSettled(this.routes);
     await this.drafts.settled();
   }
@@ -615,7 +637,6 @@ export class GmailService implements GmailSource {
     this.started ??= this.exclusive(async () => {
       this.settings = await readGmailSettings(this.opts.paths.settings);
       if (this.opts.client === null || !this.settings.connected) {
-        await removeTokenFile(this.opts.paths.tokenFile).catch(() => {});
         if (this.settings.cleanup) void this.exclusive(() => this.runCleanup(null)).catch(() => {});
         return;
       }
@@ -788,9 +809,9 @@ export class GmailService implements GmailSource {
     }
     this.setRefresh(newToken);
     this.setAccess(grant.accessToken, grant.expiresAt);
-    await this.syncTokenFile();
+    this.syncKeys();
     this.scheduleRefresh(this.opts.refreshEveryMs ?? REFRESH_EVERY_MS);
-    this.hooks.servedChanged();
+    this.servedChanged();
     return connect ? 'connected' : 'send-allowed';
   }
 
@@ -801,7 +822,6 @@ export class GmailService implements GmailSource {
   private async runCleanup(known: string | null): Promise<boolean> {
     if (!this.settings.cleanup) return true;
     if (this.closed) return false;
-    await removeTokenFile(this.opts.paths.tokenFile).catch(() => {});
     let token = known;
     if (token === null) {
       const read = await this.race(() => this.opts.secrets.get());
@@ -850,7 +870,7 @@ export class GmailService implements GmailSource {
       return;
     }
     this.setRefresh(read.value);
-    this.hooks.servedChanged();
+    this.servedChanged();
     this.hooks.stateChanged();
     this.scheduleRefresh(0);
   }
@@ -874,9 +894,9 @@ export class GmailService implements GmailSource {
     if (result.grant.scopes !== null) this.settings.scopes = result.grant.scopes;
     this.settings.checkedAt = this.now();
     await writeGmailSettings(this.opts.paths.settings, this.settings).catch(() => {});
-    await this.syncTokenFile();
+    this.syncKeys();
     this.scheduleRefresh(this.opts.refreshEveryMs ?? REFRESH_EVERY_MS);
-    if (before.chat !== this.serves('chat') || before.work !== this.serves('work')) this.hooks.servedChanged();
+    if (before.chat !== this.serves('chat') || before.work !== this.serves('work')) this.servedChanged();
     this.hooks.stateChanged();
     return 'ok';
   }
@@ -959,16 +979,16 @@ export class GmailService implements GmailSource {
     this.hooks.stateChanged();
   }
 
-  /** Under the lock: tokens forgotten (kept as needles), the file deleted, the settings back to their defaults. */
+  /** Under the lock: tokens forgotten (kept as needles), every key revoked, the settings back to their defaults. */
   private async clearAccount(ended: boolean): Promise<void> {
     const wasServed = this.servesAny();
     this.clearTimers();
     this.setRefresh(null);
     this.setAccess(null, 0);
-    await removeTokenFile(this.opts.paths.tokenFile).catch(() => {});
+    this.broker.revokeWhere(() => true);
     this.settings = { ...defaultGmailSettings(), ended };
     await writeGmailSettings(this.opts.paths.settings, this.settings).catch(() => {});
-    if (wasServed) this.hooks.servedChanged();
+    if (wasServed) this.servedChanged();
     this.hooks.stateChanged();
   }
 
@@ -982,29 +1002,38 @@ export class GmailService implements GmailSource {
     this.access = token === null ? null : { token, expiresAt };
   }
 
+  /** The keys of a mode Gmail is no longer on for are revoked: its sessions' `mlx_gmail` reads nothing more. */
+  private syncKeys(): void {
+    this.broker.revokeWhere((mode) => !this.serves(mode));
+  }
+
+  /** Which modes get `mlx_gmail` changed: keys follow at once, then both agent hosts restart when idle. */
+  private servedChanged(): void {
+    this.syncKeys();
+    this.hooks.servedChanged();
+  }
+
   /**
-   * The token file holds the access token exactly while `mlx_gmail` is served in some mode. A failed write is tried
-   * twice more: on Windows a scanner that holds the new file can fail the rename for a moment, and the old token
-   * would stay in the file until the next refresh, up to 50 minutes on.
+   * One read for a live key of `mode`, with the token in memory (refreshed first when less than two minutes are
+   * left). `signal` ends its Google calls: the client went, the budget ended, or the app quits.
    */
-  private async syncTokenFile(): Promise<void> {
-    const path = this.opts.paths.tokenFile;
-    if (this.servesAny() && this.access !== null && !this.closed) {
-      const token = this.access.token;
-      for (let attempt = 1; attempt <= TOKEN_WRITE_TRIES && !this.closed; attempt++) {
-        if (
-          await writeTokenFile(path, token).then(
-            () => true,
-            () => false,
-          )
-        )
-          return;
-        if (attempt < TOKEN_WRITE_TRIES)
-          await new Promise((resolve) => setTimeout(resolve, TOKEN_WRITE_PAUSE_MS * attempt));
-      }
-    } else {
-      await removeTokenFile(path).catch(() => {});
+  private async answerRead(mode: ChatMode, request: BrokerRequest, signal: AbortSignal): Promise<string> {
+    await this.start().catch(() => {});
+    if (!this.serves(mode)) return formatErrorText('needs-token');
+    if (this.access === null || this.accessLeft() < READ_MARGIN_MS) {
+      const result = await this.exclusive(async () =>
+        this.servesAny() && (this.access === null || this.accessLeft() < READ_MARGIN_MS) ? this.refreshNow() : 'ok',
+      ).catch(() => 'failed' as const);
+      if (result === 'ended') return formatErrorText('needs-token');
+      if (result === 'failed') return formatErrorText('offline');
     }
+    const token = this.access?.token ?? null;
+    if (token === null || !this.serves(mode)) return formatErrorText('needs-token');
+    return readMail(request, token, {
+      fetch: this.fetchFn(),
+      baseUrl: this.opts.gmailBase ?? GMAIL_ORIGIN,
+      signal: AbortSignal.any([signal, this.life.signal]),
+    });
   }
 
   /** The next refresh, while Gmail is connected and on for a mode. */

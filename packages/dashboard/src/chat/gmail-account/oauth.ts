@@ -7,8 +7,20 @@
 import { createHash, randomBytes } from 'node:crypto';
 
 import { googleRequest, OAUTH_ORIGIN, record, text } from '../gmail/http.js';
-import { isTokenText } from '../gmail/token-file.js';
 import type { GmailSignInOutcome, GmailSignInPurpose } from './types.js';
+
+/** A token longer than this is not one Google gave. */
+export const TOKEN_MAX_CHARS = 4096;
+
+/** Printable ASCII without spaces, 1 to {@link TOKEN_MAX_CHARS} characters. */
+export function isTokenText(value: string): boolean {
+  if (value.length === 0 || value.length > TOKEN_MAX_CHARS) return false;
+  for (let i = 0; i < value.length; i++) {
+    const c = value.charCodeAt(i);
+    if (c <= 0x20 || c >= 0x7f) return false;
+  }
+  return true;
+}
 
 export const AUTH_ENDPOINT = 'https://accounts.google.com/o/oauth2/v2/auth';
 export const SCOPE_READ = 'https://www.googleapis.com/auth/gmail.readonly';

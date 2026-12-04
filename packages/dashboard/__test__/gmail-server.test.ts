@@ -1,11 +1,12 @@
 /**
- * The `mlx_gmail` server as the agent runs it (a child process on stdio) against a fake Gmail on 127.0.0.1: the MCP
- * methods, the three tools (draft makes no Google call), the token read from its file at each call, 401 and a missing
- * token, one retry after a 429, a stderr that only ever holds the fixed lines, and the source rules.
+ * The `mlx_gmail` server as the agent runs it (a child process on stdio), asking a real host endpoint (`GmailBroker`
+ * on a Unix socket in a temp folder) that reads a fake Gmail on 127.0.0.1: the MCP methods, the three tools (draft
+ * makes no Google call), a 401, a key the host does not know and no endpoint, one retry after a 429, a stderr that
+ * only ever holds the fixed lines, and the source rules (the server holds no token and reaches no Google host).
  */
 
 import { spawn } from 'node:child_process';
-import { mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -13,15 +14,17 @@ import { fileURLToPath } from 'node:url';
 
 import { afterAll, beforeAll, describe, expect, it } from 'vite-plus/test';
 
-import { GMAIL_ORIGIN } from '../src/chat/gmail/http.js';
+import { GmailBroker } from '../src/chat/gmail-account/broker.js';
+import { readMail } from '../src/chat/gmail-account/reader.js';
 import { formatDraftText, parseGmailResultText } from '../src/chat/gmail/result-text.js';
-import { readTokenFile, removeTokenFile, writeTokenFile } from '../src/chat/gmail/token-file.js';
 import { readGmailConfig, scrubEnv, TOOL_DEFINITIONS } from '../src/chat/gmail/tools.js';
 
 const GMAIL_DIR = fileURLToPath(new URL('../src/chat/gmail/', import.meta.url));
 const BOOTSTRAP = join(GMAIL_DIR, 'server-ts-bootstrap.ts');
-const DIR = mkdtempSync(join(tmpdir(), 'mlx-gmail-server-'));
+const DIR = mkdtempSync(join(tmpdir(), 'mlxgs-'));
 const TOKEN = 'ya29.access-token-0123456789';
+/** The token the host reads with; a test sets it to a stale one for the 401. */
+let hostToken = TOKEN;
 
 const b64 = (text: string): string => Buffer.from(text, 'utf8').toString('base64url');
 
@@ -93,14 +96,25 @@ const server = createServer((req: IncomingMessage, res: ServerResponse) => {
   return json(404, { error: { message: 'Not Found' } });
 });
 
+const broker = new GmailBroker({
+  dir: DIR,
+  answer: (_mode, request, signal) =>
+    readMail(request, hostToken, { fetch: (input, init) => fetch(input, init), baseUrl: base, signal }),
+});
+let endpoint = '';
+let key = '';
+
 beforeAll(async () => {
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   const address = server.address();
   if (address === null || typeof address === 'string') throw new Error('no port');
   base = `http://127.0.0.1:${address.port}`;
+  endpoint = (await broker.listen()) ?? '';
+  key = broker.issue('chat') ?? '';
 });
 
 afterAll(async () => {
+  await broker.close();
   server.closeAllConnections();
   await new Promise<void>((resolve) => server.close(() => resolve()));
 });
@@ -169,9 +183,7 @@ describe('mlx_gmail over stdio', () => {
     expect(replies.get(3)!.error).toEqual({ code: -32601, message: 'Method not found' });
   });
 
-  it('searches, reads and drafts against a fake Gmail, reading the token file at each call', async () => {
-    const tokenFile = join(DIR, 'search-token');
-    await writeTokenFile(tokenFile, TOKEN);
+  it('searches, reads and drafts through the host, which alone holds the token', async () => {
     hits.length = 0;
     const out = await run(
       [
@@ -185,7 +197,7 @@ describe('mlx_gmail over stdio', () => {
         }),
         callTool(4, 'gmail_send', { to: 'x@y.com' }),
       ],
-      { MLX_GMAIL_TOKEN_FILE: tokenFile, MLX_GMAIL_API_BASE: base },
+      { MLX_GMAIL_ENDPOINT: endpoint, MLX_GMAIL_KEY: key },
     );
     expect(out.stderr).toBe('');
     const replies = byId(out);
@@ -219,53 +231,33 @@ describe('mlx_gmail over stdio', () => {
     expect(hits.filter((h) => h.path.includes('/threads/'))).toHaveLength(1);
   });
 
-  it('says the token needs renewing on 401 and with no token file, and retries a 429 once', async () => {
-    const stale = join(DIR, 'stale-token');
-    await writeTokenFile(stale, 'ya29.expired-token');
-    const good = join(DIR, 'good-token');
-    await writeTokenFile(good, TOKEN);
+  it('says the token needs renewing on 401, for a key the host does not know and with no endpoint; retries a 429', async () => {
+    hostToken = 'ya29.expired-token';
+    const expired = await run([callTool(1, 'gmail_search', { query: 'x' })], {
+      MLX_GMAIL_ENDPOINT: endpoint,
+      MLX_GMAIL_KEY: key,
+    });
+    hostToken = TOKEN;
     throttleOnce = true;
-    const [expired, missing, throttled] = await Promise.all([
-      run([callTool(1, 'gmail_search', { query: 'x' })], { MLX_GMAIL_TOKEN_FILE: stale, MLX_GMAIL_API_BASE: base }),
+    const [unknown, missing, throttled] = await Promise.all([
       run([callTool(1, 'gmail_read', { threadId: 't1' })], {
-        MLX_GMAIL_TOKEN_FILE: join(DIR, 'none'),
-        MLX_GMAIL_API_BASE: base,
+        MLX_GMAIL_ENDPOINT: endpoint,
+        MLX_GMAIL_KEY: 'f'.repeat(64),
       }),
-      run([callTool(1, 'gmail_search', { query: 'x' })], { MLX_GMAIL_TOKEN_FILE: good, MLX_GMAIL_API_BASE: base }),
+      run([callTool(1, 'gmail_read', { threadId: 't1' })], { MLX_GMAIL_KEY: key }),
+      run([callTool(1, 'gmail_search', { query: 'x' })], { MLX_GMAIL_ENDPOINT: endpoint, MLX_GMAIL_KEY: key }),
     ]);
-    for (const out of [expired, missing]) {
+    for (const out of [expired, unknown, missing]) {
       expect(parseGmailResultText(textOf(out.replies[0]))).toMatchObject({ kind: 'error', code: 'needs-token' });
       expect(out.stderr).toBe('');
     }
-    expect(textOf(expired.replies[0])).toContain('Gmail access needs a new token');
     expect(parseGmailResultText(textOf(throttled.replies[0]))).toMatchObject({ kind: 'search' });
   });
 
-  it('takes an API base only when it is a loopback test origin', () => {
-    expect(readGmailConfig({ MLX_GMAIL_API_BASE: 'http://evil.example.com' }).apiBase).toBe(GMAIL_ORIGIN);
-    expect(readGmailConfig({ MLX_GMAIL_API_BASE: 'https://gmail.googleapis.com.evil.io' }).apiBase).toBe(GMAIL_ORIGIN);
-    expect(readGmailConfig({ MLX_GMAIL_API_BASE: base }).apiBase).toBe(base);
-    expect(readGmailConfig({}).tokenFile).toBe('');
-  });
-});
-
-describe('the token file', () => {
-  it('is written 0600 in a 0700 folder by rename, read back, replaced and removed', async () => {
-    const path = join(DIR, 'nested', 'access-token');
-    await writeTokenFile(path, 'tok-1');
-    expect(statSync(path).mode & 0o777).toBe(0o600);
-    expect(statSync(join(DIR, 'nested')).mode & 0o777).toBe(0o700);
-    expect(readTokenFile(path)).toBe('tok-1');
-    await writeTokenFile(path, 'tok-2');
-    expect(readTokenFile(path)).toBe('tok-2');
-    expect(readdirSync(join(DIR, 'nested'))).toEqual(['access-token']);
-    await expect(writeTokenFile(path, 'has space')).rejects.toThrow();
-    expect(readTokenFile(path)).toBe('tok-2');
-    writeFileSync(path, 'two words');
-    expect(readTokenFile(path)).toBeNull();
-    await removeTokenFile(path);
-    await removeTokenFile(path);
-    expect(readTokenFile(path)).toBeNull();
+  it('takes a key only when it reads as one', () => {
+    expect(readGmailConfig({ MLX_GMAIL_ENDPOINT: '/s', MLX_GMAIL_KEY: 'short' })).toEqual({ endpoint: '/s', key: '' });
+    expect(readGmailConfig({ MLX_GMAIL_KEY: 'a'.repeat(64) }).key).toBe('a'.repeat(64));
+    expect(readGmailConfig({})).toEqual({ endpoint: '', key: '' });
   });
 });
 
@@ -276,7 +268,8 @@ describe('mlx_gmail source', () => {
 
   it('scrubs its secrets from the env', () => {
     const env: NodeJS.ProcessEnv = {
-      MLX_GMAIL_TOKEN_FILE: 'x',
+      MLX_GMAIL_ENDPOINT: 'x',
+      MLX_GMAIL_KEY: 'k',
       PORTATO_GOOGLE_CLIENT_SECRET: 's',
       XAI_API_KEY: 'k',
       GITHUB_TOKEN: 't',
@@ -291,6 +284,35 @@ describe('mlx_gmail source', () => {
       const text = readFileSync(join(GMAIL_DIR, file), 'utf8');
       expect([file, text.includes('console')]).toEqual([file, false]);
       expect([file, text.includes('messages/send')]).toEqual([file, false]);
+    }
+  });
+
+  it('holds no token and reaches no Google host: nothing the server loads imports the HTTP client', () => {
+    const loaded = new Set<string>();
+    const visit = (file: string): void => {
+      if (loaded.has(file)) return;
+      loaded.add(file);
+      const text = readFileSync(join(GMAIL_DIR, file), 'utf8');
+      for (const line of text.split('\n')) {
+        const at = line.indexOf("from './");
+        if (at === -1) continue;
+        const spec = line.slice(at + "from './".length, line.indexOf("'", at + 6));
+        visit(spec.endsWith('.js') ? `${spec.slice(0, -3)}.ts` : spec);
+      }
+    };
+    visit('server.ts');
+    expect([...loaded].sort()).toEqual([
+      'broker-client.ts',
+      'broker-wire.ts',
+      'errors.ts',
+      'mcp.ts',
+      'result-text.ts',
+      'server.ts',
+      'tools.ts',
+    ]);
+    for (const file of loaded) {
+      const text = readFileSync(join(GMAIL_DIR, file), 'utf8');
+      expect([file, text.includes('googleapis') || text.includes('Authorization')]).toEqual([file, false]);
     }
   });
 

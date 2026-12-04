@@ -5,6 +5,7 @@
 
 import { describe, expect, it } from 'vite-plus/test';
 
+import { THREAD_MAX_CHARS, threadText } from '../src/chat/gmail-account/reader.js';
 import { decodeEntities, htmlToText, messageText, trimQuoted, TRIMMED_NOTE } from '../src/chat/gmail/message.js';
 import {
   formatDraftText,
@@ -14,7 +15,6 @@ import {
   UNTRUSTED_NOTE,
   type GmailThreadMessage,
 } from '../src/chat/gmail/result-text.js';
-import { THREAD_MAX_CHARS, threadText } from '../src/chat/gmail/tools.js';
 
 const b64 = (text: string): string => Buffer.from(text, 'utf8').toString('base64url');
 

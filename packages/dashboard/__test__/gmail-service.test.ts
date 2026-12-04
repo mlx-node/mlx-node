@@ -4,7 +4,7 @@
  * Keychain that does not answer, Send with reply headers and its record, Discard, Disconnect, quit, and redaction.
  */
 
-import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { lstatSync, mkdtempSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -16,7 +16,6 @@ import { SCOPE_READ, SCOPE_SEND } from '../src/chat/gmail-account/oauth.js';
 import { MemoryGmailSecretStore, type GmailSecretStore } from '../src/chat/gmail-account/secrets.js';
 import { GmailService, type GmailServiceOptions } from '../src/chat/gmail-account/service.js';
 import { writeGmailSettings, defaultGmailSettings } from '../src/chat/gmail-account/settings.js';
-import { readTokenFile } from '../src/chat/gmail/token-file.js';
 import { redactText, REDACTED } from '../src/chat/redact.js';
 
 const OAUTH = 'http://127.0.0.1:9';
@@ -167,6 +166,18 @@ async function until(check: () => boolean): Promise<void> {
   expect(check()).toBe(true);
 }
 
+/** Every file under `root` that holds a Google token, or is named like the old token file. */
+function tokensOnDisk(root: string): string[] {
+  const found: string[] = [];
+  for (const name of readdirSync(root, { recursive: true }).map(String)) {
+    const path = join(root, name);
+    const info = lstatSync(path);
+    if (name.endsWith('access-token')) found.push(name);
+    else if (info.isFile() && readFileSync(path, 'utf8').includes('ya29.')) found.push(name);
+  }
+  return found;
+}
+
 /** Resolves `promise`, or rejects when it takes longer than `ms`. */
 function within<T>(promise: Promise<T>, ms: number): Promise<T> {
   return Promise.race([
@@ -203,7 +214,7 @@ function harness(
   h.service = new GmailService({
     paths: {
       settings: join(root, 'gmail.json'),
-      tokenFile: join(root, 'gmail', 'access-token'),
+      brokerDir: join(root, 'gmail'),
       drafts: join(root, 'drafts'),
     },
     client: CLIENT,
@@ -288,15 +299,20 @@ describe('Connect', () => {
     expect(exchange.form?.get('redirect_uri')).toBe(new URL(reply.authUrl).searchParams.get('redirect_uri'));
 
     expect(await h.secrets.get()).toBe('1//refresh-1');
-    const tokenFile = h.service.tokenFile;
-    expect(readTokenFile(tokenFile)).toBe('ya29.access-1');
-    expect(statSync(tokenFile).mode & 0o777).toBe(0o600);
+    // No file holds the token: the host keeps it in memory and reads mail for mlx_gmail over its socket.
+    await h.service.fresh();
+    const endpoint = h.service.endpoint;
+    expect(statSync(endpoint).isSocket()).toBe(true);
+    expect(statSync(endpoint).mode & 0o777).toBe(0o600);
+    expect(statSync(join(h.root, 'gmail')).mode & 0o777).toBe(0o700);
+    expect(tokensOnDisk(h.root)).toEqual([]);
     const settings = readFileSync(join(h.root, 'gmail.json'), 'utf8');
     expect(settings).not.toContain('ya29');
     expect(settings).not.toContain('refresh');
     expect(settings).toContain('dana@example.com');
     await h.service.close();
-    expect(readTokenFile(tokenFile)).toBeNull();
+    expect(h.service.endpoint).toBe('');
+    expect(readdirSync(join(h.root, 'gmail'))).toEqual([]);
   });
 
   it('reads the granted scopes: read only, then Allow sending asks both scopes again', async () => {
@@ -409,13 +425,14 @@ describe('tokens', () => {
     return { root, secrets };
   }
 
-  it('refreshes at start and before a session, and writes only the access token', async () => {
+  it('refreshes at start and before a session, and writes no token anywhere', async () => {
     const { root, secrets } = await connectedRoot();
     const h = harness({ secrets }, root);
     await h.service.fresh();
     expect(h.service.serves('chat')).toBe(true);
     expect(h.service.serves('work')).toBe(false);
-    expect(readTokenFile(h.service.tokenFile)).toBe('ya29.access-1');
+    expect(h.service.secretNeedles()).toContain('ya29.access-1');
+    expect(tokensOnDisk(root)).toEqual([]);
     const refresh = h.google.calls.find((c) => c.form?.get('grant_type') === 'refresh_token');
     expect(refresh?.form?.get('refresh_token')).toBe('1//stored-refresh');
     expect(refresh?.form?.get('client_secret')).toBe(CLIENT.secret);
@@ -424,12 +441,13 @@ describe('tokens', () => {
     await h.service.close();
   });
 
-  it('close deletes the token file first and aborts a stalled refresh, well inside the desktop exit deadline', async () => {
+  it('close revokes every key and aborts a stalled refresh, well inside the desktop exit deadline', async () => {
     const { root, secrets } = await connectedRoot();
     let clock = Date.now();
     const h = harness({ secrets, now: () => clock }, root);
     await h.service.fresh();
-    expect(readTokenFile(h.service.tokenFile)).toBe('ya29.access-1');
+    const key = h.service.issueKey('chat');
+    expect(key).not.toBeNull();
     // Google stalls the next refresh for good; only the abort ends it.
     h.google.refreshGate = new Promise(() => {});
     clock += 55 * 60_000;
@@ -441,17 +459,18 @@ describe('tokens', () => {
     // The Control Panel exits 10 s after it asks; close must be done long before that.
     await within(closing, 1_000);
     await starting;
-    expect(readTokenFile(h.service.tokenFile)).toBeNull();
+    expect(h.service.secretNeedles()).not.toContain(key);
+    expect(h.service.issueKey('chat')).toBeNull();
 
     clock += 2 * 60 * 60_000;
     await h.service.fresh();
     await new Promise((resolve) => setTimeout(resolve, 50));
     expect(h.google.calls.filter((c) => c.form?.get('grant_type') === 'refresh_token')).toHaveLength(2);
     expect(statSync(join(root, 'gmail.json')).mtimeMs).toBe(atClose);
-    expect(readTokenFile(h.service.tokenFile)).toBeNull();
+    expect(tokensOnDisk(root)).toEqual([]);
   });
 
-  it('ends access on invalid_grant: Gmail off, Keychain item and token file gone', async () => {
+  it('ends access on invalid_grant: Gmail off, Keychain item gone, no key issued', async () => {
     const { root, secrets } = await connectedRoot();
     const h = harness({ secrets }, root);
     h.google.refresh = 'invalid_grant';
@@ -462,7 +481,7 @@ describe('tokens', () => {
       useInChat: false,
     });
     expect(secrets.value).toBeNull();
-    expect(readTokenFile(h.service.tokenFile)).toBeNull();
+    expect(h.service.issueKey('chat')).toBeNull();
     expect(h.service.serves('chat')).toBe(false);
   });
 
@@ -556,41 +575,38 @@ describe('Send, Discard, Disconnect', () => {
     await h.service.close();
   });
 
-  it('tries the token file write again when it fails for a moment', async () => {
-    const root = mkdtempSync(join(tmpdir(), 'mlx-gmail-svc-'));
-    const h = harness({}, root);
-    // The token folder's name is taken by a file for the first write: mkdir fails, as a held file fails the rename.
-    writeFileSync(join(root, 'gmail'), 'in the way');
-    setTimeout(() => rmSync(join(root, 'gmail')), 30);
-    await connected(h);
-    expect(readTokenFile(h.service.tokenFile)).toBe('ya29.access-1');
-    await h.service.close();
-  });
-
-  it('turns the switches, and the token file follows them', async () => {
+  it('turns the switches, and the keys of a mode turned off are revoked at once', async () => {
     const h = harness();
     await connected(h);
+    await h.service.fresh();
+    const chat = h.service.issueKey('chat')!;
+    const work = h.service.issueKey('work')!;
     const served = h.served;
-    const off = await h.service.setSwitches({ useInChat: false, useInWork: false });
-    expect(off).toMatchObject({ useInChat: false, useInWork: false });
+    await h.service.setSwitches({ useInChat: false });
     expect(h.served).toBe(served + 1);
-    expect(readTokenFile(h.service.tokenFile)).toBeNull();
+    expect(h.service.secretNeedles()).not.toContain(chat);
+    expect(h.service.secretNeedles()).toContain(work);
+    expect(h.service.issueKey('chat')).toBeNull();
+    const off = await h.service.setSwitches({ useInWork: false });
+    expect(off).toMatchObject({ useInChat: false, useInWork: false });
+    expect(h.service.secretNeedles()).not.toContain(work);
     await h.service.setSwitches({ useInWork: true });
-    expect(h.service.serves('work')).toBe(true);
-    expect(h.service.serves('chat')).toBe(false);
-    expect(readTokenFile(h.service.tokenFile)).not.toBeNull();
+    expect(h.service.issueKey('work')).not.toBeNull();
+    expect(h.service.issueKey('chat')).toBeNull();
     await h.service.close();
   });
 
-  it('disconnects: revoke, Keychain item, token file and settings go', async () => {
+  it('disconnects: revoke, Keychain item, keys and settings go', async () => {
     const h = harness();
     await connected(h);
+    await h.service.fresh();
+    const key = h.service.issueKey('chat')!;
     const state = await h.service.disconnect();
+    expect(h.service.secretNeedles()).not.toContain(key);
     expect(state).toMatchObject({ status: 'not-connected', email: null, useInChat: false });
     const revoke = h.google.calls.find((c) => c.path === '/revoke');
     expect(revoke?.form?.get('token')).toBe('1//refresh-1');
     expect(await h.secrets.get()).toBeNull();
-    expect(readTokenFile(h.service.tokenFile)).toBeNull();
     expect(JSON.parse(readFileSync(join(h.root, 'gmail.json'), 'utf8'))).toMatchObject({
       connected: false,
       email: null,
@@ -671,7 +687,7 @@ describe('Cancel while Google answers', () => {
     await new Promise((resolve) => setTimeout(resolve, 60));
     expect(h.service.state()).toMatchObject({ status: 'not-connected', lastSignIn: { outcome: 'cancelled' } });
     expect(await h.secrets.get()).toBeNull();
-    expect(readTokenFile(h.service.tokenFile)).toBeNull();
+    expect(tokensOnDisk(h.root)).toEqual([]);
     expect(h.service.serves('chat')).toBe(false);
     await h.service.close();
   });
@@ -808,7 +824,7 @@ describe('Disconnect that cannot finish', () => {
     const state = await h.service.disconnect();
     expect(state).toMatchObject({ status: 'not-connected', useInChat: false, cleanupPending: true });
     expect(h.service.serves('chat')).toBe(false);
-    expect(readTokenFile(h.service.tokenFile)).toBeNull();
+    expect(h.service.issueKey('chat')).toBeNull();
     expect(JSON.parse(readFileSync(join(h.root, 'gmail.json'), 'utf8'))).toMatchObject({
       connected: false,
       cleanup: true,

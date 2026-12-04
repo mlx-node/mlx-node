@@ -460,7 +460,7 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
   const gmailOpts = chatOpts.gmail ?? {};
   const gmailControl = opts.gmailControl;
   const gmail = new GmailService({
-    paths: { settings: paths.gmail, tokenFile: paths.gmailToken, drafts: paths.gmailDrafts },
+    paths: { settings: paths.gmail, brokerDir: paths.gmailBroker, drafts: paths.gmailDrafts },
     client: gmailOpts.client === undefined ? readGoogleClient(process.env) : gmailOpts.client,
     secrets: gmailOpts.secrets ?? new KeyringGmailSecretStore(),
     oauthBase: gmailOpts.oauthBase,

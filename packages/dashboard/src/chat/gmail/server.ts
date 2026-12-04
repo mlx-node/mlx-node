@@ -1,8 +1,9 @@
 /**
  * `mlx_gmail`: the stdio MCP server the agent starts once per Chat or Work session while Gmail is on. It imports only
- * Node built-ins and its own folder; it reads exactly one file, the access token file (`MLX_GMAIL_TOKEN_FILE`, at every
- * call); it never spawns a process, writes a file, opens a listening socket or follows a redirect; and it writes only
- * the fixed lines of `errors.ts` to stderr, because the agent saves stderr to disk.
+ * Node built-ins and its own folder; it holds no Google token and calls no Google host: each search or read is asked
+ * of the Portato host over its local socket (`MLX_GMAIL_ENDPOINT`) with the session's key (`MLX_GMAIL_KEY`), both
+ * read once and scrubbed from the env. It reads no file, never spawns a process, writes no file and opens no
+ * listening socket; it writes only the fixed lines of `errors.ts` to stderr, because the agent saves stderr to disk.
  */
 
 import { writeStderrLine } from './errors.js';

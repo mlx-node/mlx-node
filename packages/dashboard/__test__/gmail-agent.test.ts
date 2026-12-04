@@ -4,6 +4,8 @@
  * session that has the server, and the Google client kept out of Work's env.
  */
 
+import { realpathSync } from 'node:fs';
+
 import { describe, expect, it } from 'vite-plus/test';
 
 import type { TranscriptEntry } from '../src/agent-sessions/types.js';
@@ -35,7 +37,8 @@ import { fakeHost, type Json } from './helpers/chat-fake.js';
 const GMAIL = {
   command: '/app/exe',
   script: '/app/gmail/server.js',
-  tokenFile: '/r/gmail/access-token',
+  endpoint: '/r/gmail/g-0123456789abcdef.sock',
+  key: 'a'.repeat(64),
   extraCaCerts: '/ca.pem',
 };
 
@@ -85,7 +88,7 @@ describe('session params', () => {
     ledgerFile: '/r/web-ledger/a.json',
   };
 
-  it('Chat gets mlx_gmail with only the token file path, and the Gmail rules before the About block', () => {
+  it('Chat gets mlx_gmail with only the endpoint and its session key (no token), and the Gmail rules before About', () => {
     const params = chatSessionParams({ ...chatInput, gmail: GMAIL });
     const servers = params.mcpServers as Array<{
       name: string;
@@ -99,7 +102,8 @@ describe('session params', () => {
       command: '/app/exe',
       args: ['/app/gmail/server.js'],
       env: [
-        { name: 'MLX_GMAIL_TOKEN_FILE', value: '/r/gmail/access-token' },
+        { name: 'MLX_GMAIL_ENDPOINT', value: '/r/gmail/g-0123456789abcdef.sock' },
+        { name: 'MLX_GMAIL_KEY', value: 'a'.repeat(64) },
         { name: 'NODE_NO_WARNINGS', value: '1' },
         { name: 'ELECTRON_RUN_AS_NODE', value: '1' },
         { name: 'NODE_EXTRA_CA_CERTS', value: '/ca.pem' },
@@ -254,7 +258,9 @@ describe('web after mail in Chat', () => {
 
   const gmail: GmailSource = {
     serves: (mode) => mode === 'chat',
-    tokenFile: '/r/gmail/access-token',
+    endpoint: '/r/gmail/g.sock',
+    issueKey: () => 'b'.repeat(64),
+    revokeKey: () => {},
     fresh: () => Promise.resolve(),
     secretNeedles: () => [],
   };
@@ -323,6 +329,57 @@ describe('web after mail in Chat', () => {
       const after = fake.host.startTurn(sessionId, 'web only', { modelId: 'qwen3.5-4b' });
       expect((await after.done).outcome).toBe('completed');
       expect(answers(fake.sent()).at(-1)).toEqual({ outcome: { outcome: 'selected', optionId: 'allow-once' } });
+    } finally {
+      await fake.close();
+    }
+  });
+});
+
+describe('session keys of mlx_gmail', () => {
+  it('each session gets its own key in its env; the agent exiting and the session going revoke it', async () => {
+    let n = 0;
+    const issued: string[] = [];
+    const revoked: string[] = [];
+    const source: GmailSource = {
+      serves: (mode) => mode === 'chat',
+      endpoint: '/r/gmail/g.sock',
+      issueKey: () => {
+        n += 1;
+        const key = String(n).repeat(64).slice(0, 64);
+        issued.push(key);
+        return key;
+      },
+      revokeKey: (key) => {
+        if (key !== null) revoked.push(key);
+      },
+      fresh: () => Promise.resolve(),
+      secretNeedles: () => [],
+    };
+    const fake = await fakeHost('chat-gmail-web', { gmail: source });
+    try {
+      const keyOf = (m: Json): string | undefined => {
+        const servers = (m.params as Json).mcpServers as Array<{
+          name: string;
+          env: Array<{ name: string; value: string }>;
+        }>;
+        return servers.find((x) => x.name === 'mlx_gmail')?.env.find((e) => e.name === 'MLX_GMAIL_KEY')?.value;
+      };
+      const { sessionId } = await fake.host.createSession({ modelId: 'qwen3.5-4b' });
+      const second = await fake.host.createSession({ modelId: 'qwen3.5-4b' });
+      const created = fake.sent().filter((m) => m.method === 'session/new');
+      expect(created.map(keyOf)).toEqual(issued);
+      expect(new Set(issued).size).toBe(2);
+      await fake.host.restart();
+      expect(revoked.sort()).toEqual([...issued].sort());
+      const turn = fake.host.startTurn(sessionId, 'web only', { modelId: 'qwen3.5-4b' });
+      await turn.done;
+      const loaded = fake.sent().find((m) => m.method === 'session/load')!;
+      const third = keyOf(loaded)!;
+      expect(issued.at(-1)).toBe(third);
+      expect(revoked).not.toContain(third);
+      await fake.host.deleteSession(sessionId, realpathSync(fake.paths.chatWorkspace));
+      expect(revoked).toContain(third);
+      expect(second.sessionId).not.toBe(sessionId);
     } finally {
       await fake.close();
     }

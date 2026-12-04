@@ -894,6 +894,8 @@ interface HostSession {
   web: ChatWebEnv;
   /** The session was started or loaded with `mlx_gmail`: its calls are allowed with no card. */
   gmail: boolean;
+  /** The key of this session's `mlx_gmail`; revoked when the session goes, loads again, or the agent exits. */
+  gmailKey: string | null;
   /** Chat: Gmail search or read results are in the session's context (this run, or its entries on disk). */
   mailRead: boolean;
   turn: TurnRecord | null;
@@ -1689,7 +1691,7 @@ export class AgentHost {
       for (const runId of s.runs.keys()) void this.stopRunAs(s.id, runId, 'engine');
   }
 
-  /** The provider keys are known and, while Gmail is on for this mode, the Gmail access token is fresh. */
+  /** The provider keys are known and, while Gmail is on for this mode, its endpoint is up and its token fresh. */
   private async prepared(): Promise<void> {
     await this.opts.providers.settled();
     await this.opts.gmail?.fresh();
@@ -1718,6 +1720,7 @@ export class AgentHost {
       if (reply.sessionId === null) throw new AgentHostError('agent-protocol-error');
     } catch (error) {
       removeLedgerFile(ledgerFile);
+      this.opts.gmail?.revokeKey(gmail?.key ?? null);
       throw error;
     } finally {
       this.sessionsNew -= 1;
@@ -1727,6 +1730,7 @@ export class AgentHost {
     session.models = { start: input.modelId, heard: input.modelId };
     session.web = web;
     session.gmail = gmail !== null;
+    session.gmailKey = gmail?.key ?? null;
     session.efforts = reply.efforts;
     session.effort = reply.effort;
     session.creating = true;
@@ -2679,6 +2683,8 @@ export class AgentHost {
     const crashed = !exit.asked || protocolError;
     if (this.running === null) this.engineLost = false;
     for (const s of this.sessions.values()) {
+      // Its `mlx_gmail` went with the agent.
+      this.setGmailKey(s, null);
       this.endCompaction(s);
       this.endHookRun(s);
       if (s.recap !== null) this.endRecap(s, s.recap, 'failed');
@@ -2912,6 +2918,7 @@ export class AgentHost {
       ledgerDirty: false,
       web: NO_WEB,
       gmail: false,
+      gmailKey: null,
       mailRead: false,
       turn: null,
       interactions: new Map(),
@@ -2955,6 +2962,7 @@ export class AgentHost {
       if (session.recap?.timer != null) clearTimeout(session.recap.timer);
       clearStopTimers(session);
       clearRunStateTimers(session);
+      this.setGmailKey(session, null);
     }
     for (const [child, parent] of this.children) if (parent === session) this.children.delete(child);
     this.watches?.dropSession(sessionId);
@@ -3012,12 +3020,20 @@ export class AgentHost {
     return this.mode === 'chat' ? this.opts.providers.chatWeb() : NO_WEB;
   }
 
-  /** `mlx_gmail` for a session that starts or loads now, or null while Gmail is off for this mode. */
+  /** `mlx_gmail` for a session that starts or loads now, with a new key, or null while Gmail is off for this mode. */
   private sessionGmail(): GmailServerInput | null {
     const gmail = this.opts.gmail;
     const server = this.opts.gmailServer;
-    if (gmail === undefined || server === undefined || !gmail.serves(this.mode)) return null;
-    return { ...server, tokenFile: gmail.tokenFile, extraCaCerts: this.opts.extraCaCerts };
+    if (gmail === undefined || server === undefined || !gmail.serves(this.mode) || gmail.endpoint === '') return null;
+    const key = gmail.issueKey(this.mode);
+    if (key === null) return null;
+    return { ...server, endpoint: gmail.endpoint, key, extraCaCerts: this.opts.extraCaCerts };
+  }
+
+  /** The session's `mlx_gmail` key now; the one it had is revoked. */
+  private setGmailKey(session: HostSession, key: string | null): void {
+    if (session.gmailKey !== key) this.opts.gmail?.revokeKey(session.gmailKey);
+    session.gmailKey = key;
   }
 
   private newParams(
@@ -3174,6 +3190,7 @@ export class AgentHost {
     session.web = web;
     const gmail = this.sessionGmail();
     session.gmail = gmail !== null;
+    this.setGmailKey(session, gmail?.key ?? null);
     this.saveLedger(session);
     const params = loadSessionParams(
       this.newParams(running, cwd, load.modelId, web, session.ledgerFile, gmail),
