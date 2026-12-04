@@ -5360,6 +5360,7 @@ impl WindowsFlushPool {
     }
 
     #[cfg(test)]
+    #[allow(clippy::type_complexity)]
     fn write_and_sync_all(
         &self,
         items: Vec<(usize, PathBuf, Vec<u8>, u64, std::io::Result<()>)>,

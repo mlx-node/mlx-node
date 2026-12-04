@@ -22586,10 +22586,12 @@ mod tests {
 
     #[test]
     fn inkling2_codec_does_not_stop_chain_after_one_block_at_deadline() {
-        assert!(
-            !<Inkling2StateCodec as StateDiskCodec>::STOP_CHAIN_AT_DEADLINE,
-            "Inkling2StateCodec must fill available ColdCacheManager writer queue slots per Tick::Full"
-        );
+        const {
+            assert!(
+                !<Inkling2StateCodec as StateDiskCodec>::STOP_CHAIN_AT_DEADLINE,
+                "Inkling2StateCodec must fill available ColdCacheManager writer queue slots per Tick::Full"
+            );
+        }
         assert_eq!(
             <Inkling2StateCodec as StateDiskCodec>::MAX_CHAIN_CAPTURES_PER_TICK,
             Some(32),
