@@ -537,6 +537,7 @@ describe('catalogWithState filters platform-specific builds to match catalogTarg
           hidden_size: 2048,
           num_target_layers: null,
           is_causal: true,
+          dflash_config: { block_size: 8 },
         }),
       );
       writeFileSync(join(qwen4DraftDir, 'model.safetensors'), 'qwen4-35b-draft');

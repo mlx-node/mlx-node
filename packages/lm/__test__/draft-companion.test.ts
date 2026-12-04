@@ -804,6 +804,15 @@ describe('Qwen3.8-Flash-Next (qwen4_exp) DFlash2 companion discovery', () => {
         architectures: ['DFlash2DraftModel'],
         hidden_size: 2560,
         num_target_layers: 48,
+        dflash_config: {
+          block_size: 8,
+          target_layer_ids: [1, 12, 23, 34, 45],
+          mask_token_id: 248070,
+          conv_kernel_size: 2,
+          conv_group_size: 16,
+          selector_rank: 256,
+          selector_top_k: 16,
+        },
         ...overrides,
       }),
     );
@@ -992,6 +1001,16 @@ describe('Qwen3.8-Flash-Next (qwen4_exp) DFlash2 companion discovery', () => {
     expect(findExternalQwen4DFlash2Draft(shardGguf, modelsStore)).toBeUndefined();
   });
 
+  it('rejects a Flash-Next draft with matching hidden_size and weights but missing or non-object dflash_config', () => {
+    for (const badConfig of [undefined, null, [], 'invalid']) {
+      writeFlashNextDFlash2(siblingDflash2, { dflash_config: badConfig });
+      expect(isDraftCompanion(siblingDflash2, 'qwen4_exp', QWEN38_FLASH_NEXT_DFLASH2.hfRepo)).toBe(false);
+      expect(isDraftCompanion(siblingDflash2, 'qwen4_exp')).toBe(false);
+      expect(findExternalQwen4DFlash2Draft(shardGguf, modelsStore)).toBeUndefined();
+      expect(findDFlash2Draft(shardGguf, 'qwen4_exp', modelsStore)).toBeUndefined();
+    }
+  });
+
   it('discovers the real on-disk qwen3.8-flash-next-dflash2 companion when present', () => {
     const modelsRoot = join(homedir(), '.mlx-node', 'models');
     const realShard = join(
@@ -1064,6 +1083,15 @@ describe('Qwen4-35B-A3B (qwen4_exp) DFlash2 companion discovery', () => {
         hidden_size: 2560,
         num_target_layers: 48,
         is_causal: false,
+        dflash_config: {
+          block_size: 8,
+          target_layer_ids: [1, 12, 23, 34, 45],
+          mask_token_id: 248070,
+          conv_kernel_size: 2,
+          conv_group_size: 16,
+          selector_rank: 256,
+          selector_top_k: 16,
+        },
       }),
     );
     writeFileSync(join(path, 'model.safetensors'), 'dflash2-weights');
@@ -1317,6 +1345,16 @@ describe('Qwen4-35B-A3B (qwen4_exp) DFlash2 companion discovery', () => {
     });
     expect(isDraftCompanion(siblingDflash2, 'qwen4_exp', QWEN4_35B_DFLASH2.hfRepo)).toBe(false);
     expect(findExternalQwen4DFlash2Draft(shardGguf, modelsStore)).toBeUndefined();
+  });
+
+  it('rejects a Qwen4-35B-A3B draft with matching hidden_size and weights but missing or non-object dflash_config', () => {
+    for (const badConfig of [undefined, null, [], 'invalid']) {
+      writeQwen435BDFlash2(siblingDflash2, { dflash_config: badConfig });
+      expect(isDraftCompanion(siblingDflash2, 'qwen4_exp', QWEN4_35B_DFLASH2.hfRepo)).toBe(false);
+      expect(isDraftCompanion(siblingDflash2, 'qwen4_exp')).toBe(false);
+      expect(findExternalQwen4DFlash2Draft(shardGguf, modelsStore)).toBeUndefined();
+      expect(findDFlash2Draft(shardGguf, 'qwen4_exp', modelsStore)).toBeUndefined();
+    }
   });
 
   it('discovers the real on-disk qwen4-35b-a3b-dflash2 companion when present', () => {

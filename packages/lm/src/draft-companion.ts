@@ -419,6 +419,15 @@ export function isHy4Dfly2Companion(dirPath: string): boolean {
   return isHy4Dfly2DraftDirectory(dirPath) && regularFile(join(dirPath, 'model.safetensors'));
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function hasDFlash2ConfigObject(path: string): boolean {
+  const config = readDraftConfigSync(path);
+  return isPlainObject(config) && isPlainObject(config.dflash_config);
+}
+
 /**
  * Whether `dirPath` is a complete speculative draft companion for `modelType`
  * (or any supported companion family when `modelType` is omitted). When
@@ -434,7 +443,7 @@ export function isDraftCompanion(dirPath: string, modelType?: string, companionR
     if (companionRepo === QWEN38_FLASH_NEXT_DFLASH2.hfRepo) {
       return isEmbeddedDFlash2Companion(dirPath, 'qwen4_flash_next');
     }
-    return isDFlash2Companion(dirPath);
+    return isDFlash2Companion(dirPath) && hasDFlash2ConfigObject(dirPath);
   }
   if (modelType === 'qwen3_5' || modelType === 'qwen3_5_moe' || modelType === 'inkling2') {
     return isDFlash2Companion(dirPath);
@@ -481,29 +490,22 @@ function parseOptionalLayerCount(value: unknown): { valid: true; value: number |
 
 /**
  * Resolve `num_target_layers` matching Rust `DFlash2Config::from_raw`:
- * read both top-level `num_target_layers` and nested `dflash_config.num_target_layers`,
- * reject malformed values or disagreement when both are present, and otherwise return whichever is set.
+ * require `dflash_config` to be a non-null plain object, read both top-level
+ * `num_target_layers` and nested `dflash_config.num_target_layers`, reject
+ * malformed values or disagreement when both are present, and otherwise
+ * return whichever is set.
  */
 function resolveDFlash2NumTargetLayers(
   record: Record<string, unknown>,
 ): { valid: true; value: number | undefined } | { valid: false } {
   const top = parseOptionalLayerCount(record.num_target_layers);
   if (!top.valid) return { valid: false };
-  let nested: number | undefined;
-  if (record.dflash_config !== undefined) {
-    if (
-      typeof record.dflash_config !== 'object' ||
-      record.dflash_config === null ||
-      Array.isArray(record.dflash_config)
-    ) {
-      return { valid: false };
-    }
-    const parsedNested = parseOptionalLayerCount(
-      (record.dflash_config as { num_target_layers?: unknown }).num_target_layers,
-    );
-    if (!parsedNested.valid) return { valid: false };
-    nested = parsedNested.value;
+  if (!isPlainObject(record.dflash_config)) {
+    return { valid: false };
   }
+  const parsedNested = parseOptionalLayerCount(record.dflash_config.num_target_layers);
+  if (!parsedNested.valid) return { valid: false };
+  const nested = parsedNested.value;
   if (top.value !== undefined && nested !== undefined && top.value !== nested) {
     return { valid: false };
   }

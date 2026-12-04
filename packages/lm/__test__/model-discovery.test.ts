@@ -2064,4 +2064,145 @@ describe('discoverLocalChatModels — per-checkpoint Qwen3.5/3.6 vs Qwen3.8 reas
       ['qwen4-35b-a3b-mlx-4bit', 'qwen4_exp', 'mlx'],
     ]);
   });
+
+  it('does not let an unsupported FP8 safetensors index hide working direct or variant-subfolder GGUFs', async () => {
+    const safetensorsWithDtype = (dtype: string, byteLen: number): Buffer => {
+      const header = Buffer.from(
+        JSON.stringify({
+          'model.language_model.layers.0.self_attn.q_proj.weight': {
+            dtype,
+            shape: [1, byteLen],
+            data_offsets: [0, byteLen],
+          },
+        }),
+        'utf8',
+      );
+      const len = Buffer.alloc(8);
+      len.writeBigUInt64LE(BigInt(header.length));
+      return Buffer.concat([len, header, Buffer.alloc(byteLen)]);
+    };
+
+    const qwen4MoeBase = {
+      architectures: ['Qwen4MoeForConditionalGeneration'],
+      model_type: 'qwen4_moe',
+      text_config: { model_type: 'qwen4_moe_text', max_position_embeddings: 1_048_576 },
+    };
+    const fp8Index = JSON.stringify({
+      weight_map: { 'model.language_model.layers.0.self_attn.q_proj.weight': 'custom-fp8.safetensors' },
+    });
+
+    const dir = modelsDir('qwen4-fp8-index-keeps-gguf', {
+      // (a) FP8 model.safetensors.index.json alongside a direct GGUF shard -> GGUF discovered, FP8 MLX excluded.
+      'fp8-with-direct-gguf/config.json': JSON.stringify({
+        ...qwen4MoeBase,
+        quantization_config: { quant_method: 'fp8', activation_scheme: 'dynamic' },
+      }),
+      'fp8-with-direct-gguf/model.safetensors.index.json': fp8Index,
+      'fp8-with-direct-gguf/custom-fp8.safetensors': safetensorsWithDtype('F8_E4M3', 4),
+      'fp8-with-direct-gguf/Qwen4-Direct-UD-Q4_K_XL.gguf': minimalGguf('qwen4exp'),
+
+      // (b) FP8 model.safetensors.index.json (raw F8_E4M3 header, no quantization_config) alongside a variant-subfolder GGUF -> variant GGUF discovered, FP8 MLX excluded.
+      'fp8-with-variant-gguf/config.json': JSON.stringify(qwen4MoeBase),
+      'fp8-with-variant-gguf/model.safetensors.index.json': fp8Index,
+      'fp8-with-variant-gguf/custom-fp8.safetensors': safetensorsWithDtype('F8_E4M3', 4),
+      'fp8-with-variant-gguf/UD-Q4_K_XL/Qwen4-Variant-UD-Q4_K_XL-00001-of-00002.gguf': minimalGguf('qwen4exp'),
+      'fp8-with-variant-gguf/UD-Q4_K_XL/Qwen4-Variant-UD-Q4_K_XL-00002-of-00002.gguf': 'engram',
+
+      // (c) Configless FP8 model.safetensors.index.json beside a direct GGUF -> GGUF still discovered.
+      'fp8-configless-direct/model.safetensors.index.json': fp8Index,
+      'fp8-configless-direct/custom-fp8.safetensors': safetensorsWithDtype('F8_E4M3', 4),
+      'fp8-configless-direct/Qwen4-Configless-UD-Q4_K_XL.gguf': minimalGguf('qwen4exp'),
+
+      // (d) Variant subfolder itself holding an FP8 index beside its GGUF -> variant GGUF still discovered.
+      'fp8-inside-variant/UD-Q4_K_XL/config.json': JSON.stringify(qwen4MoeBase),
+      'fp8-inside-variant/UD-Q4_K_XL/model.safetensors.index.json': fp8Index,
+      'fp8-inside-variant/UD-Q4_K_XL/custom-fp8.safetensors': safetensorsWithDtype('F8_E4M3', 4),
+      'fp8-inside-variant/UD-Q4_K_XL/Qwen4-Nested-UD-Q4_K_XL-00001-of-00002.gguf': minimalGguf('qwen4exp'),
+      'fp8-inside-variant/UD-Q4_K_XL/Qwen4-Nested-UD-Q4_K_XL-00002-of-00002.gguf': 'engram',
+    });
+
+    const failures: string[] = [];
+    const found = await discoverLocalChatModels(dir, { onEntryFailure: (_e, path) => failures.push(path) });
+    expect(failures).toEqual([]);
+    expect(found.map((m) => [m.name, m.modelType, m.format, relative(dir, m.path)])).toEqual([
+      [
+        'Qwen4-Configless-UD-Q4_K_XL',
+        'qwen4_exp',
+        'gguf',
+        join('fp8-configless-direct', 'Qwen4-Configless-UD-Q4_K_XL.gguf'),
+      ],
+      ['Qwen4-Direct-UD-Q4_K_XL', 'qwen4_exp', 'gguf', join('fp8-with-direct-gguf', 'Qwen4-Direct-UD-Q4_K_XL.gguf')],
+      [
+        'Qwen4-Nested-UD-Q4_K_XL',
+        'qwen4_exp',
+        'gguf',
+        join('fp8-inside-variant', 'UD-Q4_K_XL', 'Qwen4-Nested-UD-Q4_K_XL-00001-of-00002.gguf'),
+      ],
+      [
+        'Qwen4-Variant-UD-Q4_K_XL',
+        'qwen4_exp',
+        'gguf',
+        join('fp8-with-variant-gguf', 'UD-Q4_K_XL', 'Qwen4-Variant-UD-Q4_K_XL-00001-of-00002.gguf'),
+      ],
+    ]);
+  });
+
+  it.skipIf(!canChmod)(
+    'propagates non-ENOENT I/O errors from unreadable model.safetensors.index.json and safetensors shards to onEntryFailure',
+    async () => {
+      const safetensorsWithDtype = (dtype: string, byteLen: number): Buffer => {
+        const header = Buffer.from(
+          JSON.stringify({
+            'model.language_model.layers.0.self_attn.q_proj.weight': {
+              dtype,
+              shape: [1, byteLen],
+              data_offsets: [0, byteLen],
+            },
+          }),
+          'utf8',
+        );
+        const len = Buffer.alloc(8);
+        len.writeBigUInt64LE(BigInt(header.length));
+        return Buffer.concat([len, header, Buffer.alloc(byteLen)]);
+      };
+
+      const qwen4MoeBase = {
+        architectures: ['Qwen4MoeForConditionalGeneration'],
+        model_type: 'qwen4_moe',
+        text_config: { model_type: 'qwen4_moe_text', max_position_embeddings: 1_048_576 },
+      };
+
+      const dir = modelsDir('qwen4-unreadable-index-and-shard', {
+        'unreadable-index/config.json': JSON.stringify(qwen4MoeBase),
+        'unreadable-index/model.safetensors.index.json': JSON.stringify({
+          weight_map: { 'model.language_model.layers.0.self_attn.q_proj.weight': 'custom.safetensors' },
+        }),
+        'unreadable-index/custom.safetensors': safetensorsWithDtype('BF16', 8),
+        'unreadable-shard/config.json': JSON.stringify(qwen4MoeBase),
+        'unreadable-shard/model.safetensors.index.json': JSON.stringify({
+          weight_map: { 'model.language_model.layers.0.self_attn.q_proj.weight': 'locked.safetensors' },
+        }),
+        'unreadable-shard/locked.safetensors': safetensorsWithDtype('BF16', 8),
+      });
+
+      const lockedIndex = join(dir, 'unreadable-index', 'model.safetensors.index.json');
+      const lockedShard = join(dir, 'unreadable-shard', 'locked.safetensors');
+      chmodSync(lockedIndex, 0o000);
+      chmodSync(lockedShard, 0o000);
+      const failures: string[] = [];
+      try {
+        expect(await discoverLocalChatModels(dir, { onEntryFailure: (_e, path) => failures.push(path) })).toEqual([]);
+        expect(failures).toEqual([join(dir, 'unreadable-index'), join(dir, 'unreadable-shard')]);
+      } finally {
+        chmodSync(lockedIndex, 0o600);
+        chmodSync(lockedShard, 0o600);
+      }
+
+      const recovered = await discoverLocalChatModels(dir);
+      expect(recovered.map((m) => [m.name, m.modelType, m.format])).toEqual([
+        ['unreadable-index', 'qwen4_exp', 'mlx'],
+        ['unreadable-shard', 'qwen4_exp', 'mlx'],
+      ]);
+    },
+  );
 });
