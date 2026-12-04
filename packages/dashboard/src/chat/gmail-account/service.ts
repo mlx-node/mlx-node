@@ -1,9 +1,10 @@
 /**
  * Gmail in Portato: the sign-in, the tokens, the two switches, Send and Disconnect. Mail and tokens go only between
- * this Mac and Google. The refresh token lives only in the Keychain (and in memory); the one-hour access token is also
- * written to one 0600 file, which `mlx_gmail` reads at every call, while Gmail is on for Chat or Work. The model never
- * sends: Send is a route the user's button calls. Changes run one at a time; every Google and Keychain failure ends
- * in a state, never in a throw out of a timer.
+ * this computer and Google. The refresh token lives only in the OS secret store, called the Keychain here on every
+ * platform (`secrets.ts`), and in memory; the one-hour access token is also written to one 0600 file, which
+ * `mlx_gmail` reads at every call, while Gmail is on for Chat or Work. The model never sends: Send is a route the
+ * user's button calls. Changes run one at a time; every Google and Keychain failure ends in a state, never in a throw
+ * out of a timer.
  */
 
 import { ApiError, type ApiErrorCode } from '../../api/errors.js';
@@ -28,7 +29,7 @@ import {
   type OAuthDeps,
   type Pkce,
 } from './oauth.js';
-import type { GmailSecretStore } from './secrets.js';
+import { secretStoreName, type GmailSecretStore } from './secrets.js';
 import {
   defaultGmailSettings,
   isEmailText,
@@ -59,6 +60,8 @@ export const FRESH_MARGIN_MS = 10 * 60_000;
 /** How long a session start waits for that new token. */
 export const FRESH_WAIT_MS = 10_000;
 export const RETRY_MS = 60_000;
+const TOKEN_WRITE_TRIES = 3;
+const TOKEN_WRITE_PAUSE_MS = 100;
 
 export interface GmailPaths {
   /** `ROOT/gmail.json`. */
@@ -121,7 +124,7 @@ const SEND_FAILURES: Readonly<Record<GmailSendFailure, { code: ApiErrorCode; mes
   refused: { code: 'E_UNAVAILABLE', message: 'Gmail did not accept the message.' },
   'rate-limited': { code: 'E_UNAVAILABLE', message: 'Gmail asked Portato to slow down. Try again in a minute.' },
   unreachable: { code: 'E_UNAVAILABLE', message: 'Gmail could not be reached.' },
-  'keychain-unavailable': { code: 'E_UNAVAILABLE', message: 'The Keychain cannot be reached.' },
+  'keychain-unavailable': { code: 'E_UNAVAILABLE', message: `${secretStoreName()} cannot be reached.` },
 };
 
 /** A refused Send or Discard: its API code, its fixed sentence, and the failure as `reason`. */
@@ -243,10 +246,15 @@ export class GmailService implements GmailSource {
       } else if (this.settings.connected) {
         throw ApiError.conflict('Gmail is connected already.', 'connected');
       }
-      if (this.signIn !== null) {
-        if (this.signIn.purpose === purpose) return this.reply(this.signIn);
-        this.finish(this.signIn, 'cancelled', true);
+      if (this.signIn?.purpose === purpose) return this.reply(this.signIn);
+      // The store must take the token before Google is asked for one: with no store (Linux without a Secret
+      // Service, a locked or missing default collection) the sign-in ends here, and the browser never opens.
+      if ((await this.race(() => this.opts.secrets.probe())).kind !== 'value') {
+        this.lastSignIn = { purpose, outcome: 'keychain', at: this.now() };
+        this.hooks.stateChanged();
+        throw sendError('keychain-unavailable');
       }
+      if (this.signIn !== null) this.finish(this.signIn, 'cancelled', true);
       const pkce = newPkce();
       const holder: { sign: ActiveSignIn | null } = { sign: null };
       let loopback: Loopback;
@@ -764,11 +772,26 @@ export class GmailService implements GmailSource {
     this.access = token === null ? null : { token, expiresAt };
   }
 
-  /** The token file holds the access token exactly while `mlx_gmail` is served in some mode. */
+  /**
+   * The token file holds the access token exactly while `mlx_gmail` is served in some mode. A failed write is tried
+   * twice more: on Windows a scanner that holds the new file can fail the rename for a moment, and the old token
+   * would stay in the file until the next refresh, up to 50 minutes on.
+   */
   private async syncTokenFile(): Promise<void> {
     const path = this.opts.paths.tokenFile;
     if (this.servesAny() && this.access !== null && !this.closed) {
-      await writeTokenFile(path, this.access.token).catch(() => {});
+      const token = this.access.token;
+      for (let attempt = 1; attempt <= TOKEN_WRITE_TRIES; attempt++) {
+        if (
+          await writeTokenFile(path, token).then(
+            () => true,
+            () => false,
+          )
+        )
+          return;
+        if (attempt < TOKEN_WRITE_TRIES)
+          await new Promise((resolve) => setTimeout(resolve, TOKEN_WRITE_PAUSE_MS * attempt));
+      }
     } else {
       await removeTokenFile(path).catch(() => {});
     }

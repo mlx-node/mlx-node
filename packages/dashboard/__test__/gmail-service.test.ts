@@ -4,7 +4,7 @@
  * Keychain that does not answer, Send with reply headers and its record, Discard, Disconnect, quit, and redaction.
  */
 
-import { mkdtempSync, readFileSync, statSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -266,6 +266,60 @@ describe('Connect', () => {
   });
 });
 
+describe('Connect with no store to keep the token', () => {
+  // Linux with no Secret Service on the session bus: every keyring call fails (`secrets.ts` pins the Secret Service).
+  it('ends before the browser opens, as a keychain sign-in, and works once the store is back', async () => {
+    const h = harness();
+    const store = h.secrets as MemoryGmailSecretStore;
+    store.down = true;
+    const error = await h.service.connect('connect').then(
+      () => null,
+      (e: unknown) => e as ApiError,
+    );
+    expect(error).toBeInstanceOf(ApiError);
+    expect([error?.code, error?.reason]).toEqual(['E_UNAVAILABLE', 'keychain-unavailable']);
+    expect(h.opened).toEqual([]);
+    expect(h.google.calls).toEqual([]);
+    expect(await h.service.read()).toMatchObject({
+      status: 'not-connected',
+      signIn: null,
+      lastSignIn: { purpose: 'connect', outcome: 'keychain' },
+    });
+
+    store.down = false;
+    await connected(h);
+    expect((await h.service.read()).status).toBe('connected');
+    expect(store.probes).toBe(2);
+    await h.service.close();
+  });
+
+  it('keeps a connected account as it is when Allow sending finds no store', async () => {
+    const h = harness();
+    h.google.scope = SCOPE_READ;
+    await connected(h);
+    (h.secrets as MemoryGmailSecretStore).down = true;
+    expect(await reason(h.service.connect('allow-send'))).toBe('keychain-unavailable');
+    expect(h.opened).toHaveLength(1);
+    expect(h.service.state()).toMatchObject({
+      status: 'connected',
+      canRead: true,
+      canSend: false,
+      signIn: null,
+      lastSignIn: { purpose: 'allow-send', outcome: 'keychain' },
+    });
+    expect(h.service.serves('chat')).toBe(true);
+    await h.service.close();
+  });
+
+  it('ends a store that does not answer within the bound the same way', async () => {
+    const secrets = new MemoryGmailSecretStore();
+    secrets.probe = () => new Promise(() => {});
+    const h = harness({ secrets });
+    expect(await reason(h.service.connect('connect'))).toBe('keychain-unavailable');
+    expect(h.opened).toEqual([]);
+  });
+});
+
 describe('tokens', () => {
   async function connectedRoot(): Promise<{ root: string; secrets: MemoryGmailSecretStore }> {
     const root = mkdtempSync(join(tmpdir(), 'mlx-gmail-svc-'));
@@ -318,6 +372,7 @@ describe('tokens', () => {
       get: () => new Promise(() => {}),
       set: () => Promise.resolve(),
       delete: () => Promise.resolve(),
+      probe: () => Promise.resolve(),
     };
     const h = harness({ secrets: stuck, retryMs: 60_000 }, root);
     expect((await h.service.read()).status).toBe('keychain-error');
@@ -383,6 +438,17 @@ describe('Send, Discard, Disconnect', () => {
 
     await h.service.forgetConversation('conv-1');
     expect(await h.service.draftsOf('conv-1')).toEqual({ drafts: {} });
+    await h.service.close();
+  });
+
+  it('tries the token file write again when it fails for a moment', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'mlx-gmail-svc-'));
+    const h = harness({}, root);
+    // The token folder's name is taken by a file for the first write: mkdir fails, as a held file fails the rename.
+    writeFileSync(join(root, 'gmail'), 'in the way');
+    setTimeout(() => rmSync(join(root, 'gmail')), 30);
+    await connected(h);
+    expect(readTokenFile(h.service.tokenFile)).toBe('ya29.access-1');
     await h.service.close();
   });
 
