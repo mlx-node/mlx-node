@@ -47,6 +47,8 @@ const COLUMNS: SiteFooterColumn[] = [
 const LEGAL = [
   { label: 'MIT license for our own code', href: LICENSE, external: true },
   { label: 'Third-party notices', href: '/third-party-notices.txt' },
+  { label: 'Privacy policy', href: '/privacy' },
+  { label: 'Terms of service', href: '/terms' },
 ];
 
 /** GitHub is the social link beside these, so it is not repeated here or in the Project column. */

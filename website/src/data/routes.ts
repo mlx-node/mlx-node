@@ -35,6 +35,19 @@ export const routes: RouteMeta[] = [
     description: 'What changed in Portato and mlx-node, release by release.',
   },
   {
+    path: '/privacy',
+    section: 'portato',
+    title: 'Privacy policy',
+    description:
+      'What Portato keeps on your computer, what leaves it, and how it accesses, uses, stores and shares Gmail data.',
+  },
+  {
+    path: '/terms',
+    section: 'portato',
+    title: 'Terms of service',
+    description: 'The terms for using Portato and this website.',
+  },
+  {
     path: '/docs',
     section: 'docs',
     title: 'Quickstart',

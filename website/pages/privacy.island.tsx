@@ -1,0 +1,282 @@
+import { REPO } from '../src/data/links';
+import c from '../src/sections/Changelog.module.css';
+import s from '../src/sections/Legal.module.css';
+import p from '../src/sections/portato/portato.module.css';
+import SiteBottom from '../src/sections/SiteBottom' with { island: 'idle' };
+import SiteTop from '../src/sections/SiteTop' with { island: 'load' };
+
+const USER_DATA_POLICY = 'https://developers.google.com/terms/api-services-user-data-policy';
+const GOOGLE_PERMISSIONS = 'https://myaccount.google.com/permissions';
+const CONTACT = 'feedback@portato.si';
+
+/**
+ * The privacy policy. Static HTML, no island but the header and footer. Every line states only what the code does
+ * (packages/dashboard/src/chat, docs/gmail.md, website/routes/download.ts); the Gmail part is what Google's OAuth
+ * review reads, and its Limited Use sentence is Google's wording, word for word.
+ */
+export default function PrivacyPage() {
+  return (
+    <>
+      <SiteTop current="portato" />
+      <main id="content" className={c.page}>
+        <div className={c.column}>
+          <header className={c.header}>
+            <h1 className={c.heading}>Privacy policy</h1>
+            <p className={c.lead}>Last updated: December 4, 2026</p>
+          </header>
+          <div className={s.body}>
+            <section className={s.section}>
+              <p className={p.prose}>
+                This policy covers Portato, the desktop app, and this website, portato.si. Portato runs AI models on
+                your own computer. It runs on Apple Silicon Macs, with preview builds for Windows ARM64 and Linux arm64.
+                Portato is free, and its code is open source under the MIT license. Its source code is on{' '}
+                <a className={c.link} href={REPO}>
+                  GitHub
+                </a>
+                .
+              </p>
+            </section>
+
+            <section className={s.section} aria-labelledby="short">
+              <h2 id="short" className={s.heading}>
+                In short
+              </h2>
+              <ul className={p.list}>
+                <li>
+                  The models run on your computer. Your prompts, files and conversations are kept on your computer.
+                </li>
+                <li>There is no Portato account. There is no Portato server that receives your content.</li>
+                <li>The app has no analytics and no crash reporting.</li>
+                <li>
+                  Gmail is optional. If you connect it, your mail goes between your computer and Google. It goes to
+                  another service only in a web search or a command that you allow, as this policy tells below.
+                </li>
+                <li>We do not sell your data, show you ads or use your data to train models.</li>
+              </ul>
+            </section>
+
+            <section className={s.section} aria-labelledby="stays">
+              <h2 id="stays" className={s.heading}>
+                What stays on your computer
+              </h2>
+              <ul className={p.list}>
+                <li>The models, and every prompt, file and answer. The model runs on your computer.</li>
+                <li>
+                  Your conversations and settings. Portato keeps them in folders on your computer, most of them in the{' '}
+                  <code className={s.code}>.mlx-node</code> folder of your home folder.
+                </li>
+                <li>
+                  The inference server listens on 127.0.0.1 only, and every inference request needs a token. The Control
+                  Panel opens no port.
+                </li>
+                <li>On a Mac, the keys you enter for web search are stored in the Keychain.</li>
+                <li>
+                  Export for debug makes a zip file in your Downloads folder. Portato does not send it anywhere. You
+                  read it and decide if you share it.
+                </li>
+              </ul>
+            </section>
+
+            <section className={s.section} aria-labelledby="leaves">
+              <h2 id="leaves" className={s.heading}>
+                What leaves your computer
+              </h2>
+              <p className={p.prose}>
+                Portato connects to these services. Each one receives your IP address and the request, and handles them
+                under its own privacy policy.
+              </p>
+              <ul className={p.list}>
+                <li>Hugging Face, when you download a model.</li>
+                <li>GitHub Releases, when the app checks for updates on macOS and Linux.</li>
+                <li>The agent's update check, at launch and every 6 hours.</li>
+                <li>
+                  A web search provider (Brave, Exa, DeepSeek or Firecrawl), only if you pick one and enter your own
+                  key. The search words and page addresses go to that provider. Web search is off until you do this.
+                </li>
+                <li>
+                  GitHub, for link previews. A preview sends only the repository and the issue, pull request, commit or
+                  advisory id, never message text.
+                </li>
+                <li>Google, if you connect Gmail. The next section tells what Portato does with Gmail.</li>
+              </ul>
+              <p className={p.prose}>
+                In Work, the agent runs commands in a folder that you pick. Work starts in Ask mode, where commands wait
+                for you. A command that you allow, or that your allow rules let run, can send data to other places.
+              </p>
+              <p className={p.prose}>
+                The app has no analytics and no crash reporting of its own, and it starts its agent with telemetry
+                turned off.
+              </p>
+            </section>
+
+            <section className={s.section} aria-labelledby="google">
+              <h2 id="google" className={s.heading}>
+                Google user data (Gmail)
+              </h2>
+              <p className={p.prose}>
+                Gmail is optional. Portato can access your Gmail only after you connect it in Settings › Integrations.
+              </p>
+
+              <h3 className={s.subheading}>What Portato accesses</h3>
+              <ul className={p.list}>
+                <li>
+                  You sign in at Google in your own browser (OAuth with PKCE). Portato never sees your Google password.
+                </li>
+                <li>
+                  Portato asks for two permissions: <code className={s.code}>gmail.readonly</code>, to search your mail
+                  and read threads, and <code className={s.code}>gmail.send</code>, to send a draft after you click
+                  Send.
+                </li>
+                <li>Portato reads the email address of the account, to show which account is connected.</li>
+              </ul>
+
+              <h3 className={s.subheading}>How Portato uses it</h3>
+              <ul className={p.list}>
+                <li>
+                  The model runs on your computer. When you ask, it searches your mail, reads threads and writes drafts.
+                  Each search and read shows in the conversation.
+                </li>
+                <li>
+                  Use in Chat and Use in Work, in Settings › Integrations, control where the model can use Gmail. Both
+                  are on after you connect.
+                </li>
+                <li>
+                  The model cannot send mail. Portato sends a draft only when you click Send on it, after 5 seconds in
+                  which you can click Undo.
+                </li>
+                <li>Portato uses Gmail data only to search, read, draft and send mail for you.</li>
+              </ul>
+
+              <h3 className={s.subheading}>Where it is stored</h3>
+              <p className={p.prose}>Portato stores Gmail data on your computer.</p>
+              <ul className={p.list}>
+                <li>
+                  The sign-in (a refresh token) is stored only in your system's secret store: the macOS Keychain, the
+                  Windows Credential Manager, or the Secret Service on Linux. No file holds a Google token. The
+                  short-lived access token stays in memory. On Windows, if your account uses a roaming profile, Windows
+                  can copy the stored sign-in with your profile.
+                </li>
+                <li>
+                  The account address, the permissions Google granted and your Gmail settings are in{' '}
+                  <code className={s.code}>~/.mlx-node/chat/gmail.json</code>.
+                </li>
+                <li>Mail that the model reads becomes part of the conversation, which is stored on your computer.</li>
+                <li>
+                  What became of each draft is in <code className={s.code}>~/.mlx-node/chat/gmail-drafts/</code>, one
+                  file per conversation. For a sent draft, this record keeps the To and Cc lines, the subject and the
+                  text that was sent.
+                </li>
+              </ul>
+
+              <h3 className={s.subheading}>Who it is shared with</h3>
+              <ul className={p.list}>
+                <li>
+                  Portato gets your mail from Google directly. Portato and its developers never receive it. There is no
+                  Portato server.
+                </li>
+                <li>
+                  Web search after a mail read, in Chat. After a conversation has read mail, each web search or page
+                  read waits for you. A card shows exactly what will be sent and the provider it goes to. If you click
+                  Allow, it goes to the web provider that you picked. If you click Always allow, these checks stop for
+                  every Chat conversation. You can turn them on again with Ask before web search in Settings ›
+                  Integrations › Gmail. With the checks off, a harmful email could make the model put mail text in a web
+                  search.
+                </li>
+                <li>
+                  Work. If Use in Work is on, the Work agent can search and read mail. Its commands follow the
+                  permission mode that you pick, and a command that you allow can send data, mail text included, to
+                  other places.
+                </li>
+                <li>Portato does not sell, give or transfer Gmail data to anyone.</li>
+              </ul>
+
+              <h3 className={s.subheading}>What Portato does not do with it</h3>
+              <ul className={p.list}>
+                <li>It does not use Gmail data to train any model.</li>
+                <li>It does not use Gmail data for ads, and it does not sell it.</li>
+                <li>No person at Portato reads your mail. We never receive it.</li>
+              </ul>
+
+              <h3 className={s.subheading}>How to remove access and delete data</h3>
+              <ul className={p.list}>
+                <li>
+                  Click Disconnect in Settings › Integrations. Portato turns Gmail off, asks Google to end its access,
+                  and deletes the sign-in from the secret store. If Google cannot be reached, Portato tries again later,
+                  and until then the sign-in stays in the secret store, unused.
+                </li>
+                <li>
+                  You can also remove Portato's access at any time on your{' '}
+                  <a className={c.link} href={GOOGLE_PERMISSIONS}>
+                    Google Account permissions page
+                  </a>
+                  .
+                </li>
+                <li>
+                  Disconnect does not delete conversations: they keep the mail they show. Deleting a conversation in
+                  Portato deletes it and its draft records from your computer.
+                </li>
+              </ul>
+
+              <h3 className={s.subheading}>Limited Use</h3>
+              <p className={p.prose}>
+                Portato's use and transfer of information received from Google APIs to any other app will adhere to the{' '}
+                <a className={c.link} href={USER_DATA_POLICY}>
+                  Google API Services User Data Policy
+                </a>
+                , including the Limited Use requirements.
+              </p>
+            </section>
+
+            <section className={s.section} aria-labelledby="website">
+              <h2 id="website" className={s.heading}>
+                This website
+              </h2>
+              <ul className={p.list}>
+                <li>The site has no analytics, and its own code sets no cookies.</li>
+                <li>It keeps your light or dark theme choice in your browser's local storage.</li>
+                <li>It loads its fonts, images and scripts from portato.si only.</li>
+                <li>
+                  The Download button picks the build for your system from what your browser sends (the user agent and
+                  platform hints). For each click it records the time, the system (Mac, Windows or Linux), the release
+                  and whether it sent you to a file or to the releases page. It does not record your IP address or your
+                  user agent. The file then downloads from GitHub.
+                </li>
+                <li>
+                  Like most hosting providers, the provider that runs this site can keep request logs, such as IP
+                  addresses, to run and protect the service.
+                </li>
+              </ul>
+            </section>
+
+            <section className={s.section} aria-labelledby="changes">
+              <h2 id="changes" className={s.heading}>
+                Changes to this policy
+              </h2>
+              <p className={p.prose}>
+                If this policy changes, we post the new text on this page and change the date at the top.
+              </p>
+            </section>
+
+            <section className={s.section} aria-labelledby="contact">
+              <h2 id="contact" className={s.heading}>
+                Contact
+              </h2>
+              <p className={p.prose}>
+                Write to{' '}
+                <a className={c.link} href={`mailto:${CONTACT}`}>
+                  {CONTACT}
+                </a>
+                . The{' '}
+                <a className={c.link} href="/terms">
+                  terms of service
+                </a>{' '}
+                tell the rules for using Portato.
+              </p>
+            </section>
+          </div>
+        </div>
+      </main>
+      <SiteBottom variant="columns" />
+    </>
+  );
+}
