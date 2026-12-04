@@ -12,6 +12,7 @@ import { neverNoteWords } from '../lib/permission-text';
 import { type RunsAt, runsAt, startedPdfs } from '../lib/run-view';
 import { groupTurns, turnTitle, wakeTitle, type TurnGroup } from '../lib/sessions';
 import type { TranscriptEntry, TurnMetric } from '../lib/types';
+import { isWebDeniedNote } from '../lib/web-tools';
 import { visibleText, workCallOf } from '../lib/work-tools';
 import { AgentRow } from './arc-x/agent-row/agent-row';
 import { AttachmentStrip, sentChips } from './arc-x/attachment-strip/attachment-strip';
@@ -378,6 +379,8 @@ function GroupBody(props: BodyProps): ReactElement {
     i += 1;
     switch (entry.kind) {
       case 'user':
+        // The note of a web call the user did not allow: the call's own row shows it was not run.
+        if (entry.note === true && isWebDeniedNote(entry.text)) break;
         if (entry.note === true) {
           const rule = neverNoteWords(entry.text);
           items.push(

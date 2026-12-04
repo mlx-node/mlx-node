@@ -9,6 +9,7 @@ import { agentLiveOf, agentsNow, runAgents } from './agents';
 import { CHAT, fill } from './chat-strings';
 import type { AgentLive, HelperProgress, Interaction, LiveActivity, RunView, TaskLive } from './chat-types';
 import { formatCount } from './format';
+import { GMAIL } from './gmail-strings';
 import { goalOf, type GoalView } from './goal';
 import { runCounts, stepOf } from './run-view';
 import type { TranscriptEntry } from './types';
@@ -338,6 +339,10 @@ function askTitle(item: Interaction): { title: string; path: boolean } {
   if (item.kind === 'mcp-input') {
     const words = item.mode === 'url' ? CHAT.mcp.linkTitle : CHAT.mcp.formTitle;
     return { title: cutTitle(fill(words, { server: oneLine(item.server) })), path: false };
+  }
+  if (item.kind === 'web') {
+    const main = item.main === null ? '' : oneLine(item.main).trim();
+    return { title: main === '' ? GMAIL.webAsk.needs : cutTitle(main), path: false };
   }
   if (item.access === 'bash' && item.command !== null && item.command.trim() !== '') {
     return { title: firstLine(item.command), path: false };

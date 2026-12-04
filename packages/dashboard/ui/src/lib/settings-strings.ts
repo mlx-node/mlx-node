@@ -5,6 +5,7 @@ export const SETTINGS = {
     label: 'Settings sections',
     appearance: 'Appearance',
     coding: 'Coding',
+    integrations: 'Integrations',
     data: 'Data',
     licenses: 'Licenses',
   },
@@ -98,7 +99,7 @@ export const SETTINGS = {
   },
   goToCoding: {
     label: 'Coding settings',
-    description: 'GitHub CLI sign-in and Claude Code in Work',
-    keywords: ['settings', 'github', 'gh', 'sign in', 'pull request', 'security advisory', 'claude code'],
+    description: 'Claude Code in Work',
+    keywords: ['settings', 'claude code', 'work', 'plugins', 'hooks', 'skills', 'mcp'],
   },
 } as const;

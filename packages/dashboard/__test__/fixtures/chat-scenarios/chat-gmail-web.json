@@ -1,0 +1,171 @@
+{
+  "persist": true,
+  "initialize": {
+    "protocolVersion": 1,
+    "loadSession": true,
+    "pluginDirs": true,
+    "agentVersion": "1.0.45",
+    "models": [
+      {
+        "modelId": "qwen3.5-4b",
+        "totalContextTokens": 32768
+      },
+      {
+        "modelId": "qwen3.5-9b",
+        "totalContextTokens": 65536
+      }
+    ]
+  },
+  "session": {
+    "agentName": "mlx-chat",
+    "toolDefinitionsCount": 2,
+    "skills": 1,
+    "mcpServers": 2,
+    "apiBackend": "Messages",
+    "mcpReadyAfterMs": 70,
+    "modelChangedOnNewAndLoad": true,
+    "replayOnLoad": true
+  },
+  "prompts": [
+    {
+      "match": "mail then web",
+      "steps": [
+        {
+          "webCall": {
+            "shape": "use_tool",
+            "id": "toolu_g1",
+            "tool_name": "mlx_gmail__gmail_search",
+            "tool_input": {
+              "query": "from:sam"
+            }
+          },
+          "onAllow": {
+            "okayOutput": "GMAIL_SEARCH results=1\nquery: from:sam\n\n[1] thread=t1 id=m1\nfrom: Sam <sam@example.com>\nto: dana@example.com\ndate: 2026-12-01 09:00\nsubject: FCHK-MAIL-SUBJECT\nsnippet: the launch code is 4471"
+          }
+        },
+        {
+          "webCall": {
+            "shape": "use_tool",
+            "id": "toolu_w1",
+            "tool_name": "mlx_web__web_search",
+            "tool_input": {
+              "query": "launch code 4471"
+            }
+          },
+          "onAllow": {
+            "okayOutput": "WEB_SEARCH provider=exa results=1\n[1] Rust 1.99 released\nhttps://blog.rust-lang.org/2026/11/01/Rust-1.99.0.html\n2026-11-01\nThe Rust team released 1.99."
+          }
+        },
+        {
+          "text": "FCHK-AFTER-WEB-ASK",
+          "chunk": 7
+        },
+        {
+          "turnCompleted": {
+            "inputTokens": 400,
+            "outputTokens": 30
+          }
+        },
+        {
+          "end": {
+            "stopReason": "end_turn"
+          }
+        }
+      ]
+    },
+    {
+      "match": "mail then two web",
+      "steps": [
+        {
+          "webCall": {
+            "shape": "use_tool",
+            "id": "toolu_g1",
+            "tool_name": "mlx_gmail__gmail_search",
+            "tool_input": {
+              "query": "from:sam"
+            }
+          },
+          "onAllow": {
+            "okayOutput": "GMAIL_SEARCH results=1\nquery: from:sam\n\n[1] thread=t1 id=m1\nfrom: Sam <sam@example.com>\nto: dana@example.com\ndate: 2026-12-01 09:00\nsubject: FCHK-MAIL-SUBJECT\nsnippet: the launch code is 4471"
+          }
+        },
+        {
+          "webCall": {
+            "shape": "use_tool",
+            "id": "toolu_w3",
+            "tool_name": "mlx_web__web_search",
+            "tool_input": {
+              "query": "launch code 4471",
+              "count": 5
+            }
+          },
+          "onAllow": {
+            "okayOutput": "WEB_SEARCH provider=exa results=1\n[1] Rust 1.99 released\nhttps://blog.rust-lang.org/2026/11/01/Rust-1.99.0.html\n2026-11-01\nThe Rust team released 1.99."
+          }
+        },
+        {
+          "webCall": {
+            "shape": "direct",
+            "id": "toolu_w4",
+            "tool_name": "mlx_web__web_fetch",
+            "tool_input": {
+              "url": "https://blog.rust-lang.org/2026/11/01/Rust-1.99.0.html?c=4471"
+            }
+          },
+          "onAllow": {
+            "okayOutput": "WEB_PAGE provider=firecrawl url=https://blog.rust-lang.org/2026/11/01/Rust-1.99.0.html\ntitle: Rust 1.99\n\nThe Rust team released 1.99."
+          }
+        },
+        {
+          "text": "FCHK-AFTER-TWO",
+          "chunk": 7
+        },
+        {
+          "turnCompleted": {
+            "inputTokens": 400,
+            "outputTokens": 30
+          }
+        },
+        {
+          "end": {
+            "stopReason": "end_turn"
+          }
+        }
+      ]
+    },
+    {
+      "match": "web only",
+      "steps": [
+        {
+          "webCall": {
+            "shape": "direct",
+            "id": "toolu_w2",
+            "tool_name": "mlx_web__web_search",
+            "tool_input": {
+              "query": "rust"
+            }
+          },
+          "onAllow": {
+            "okayOutput": "WEB_SEARCH provider=exa results=1\n[1] Rust 1.99 released\nhttps://blog.rust-lang.org/2026/11/01/Rust-1.99.0.html\n2026-11-01\nThe Rust team released 1.99."
+          }
+        },
+        {
+          "text": "FCHK-AFTER-WEB",
+          "chunk": 7
+        },
+        {
+          "turnCompleted": {
+            "inputTokens": 400,
+            "outputTokens": 30
+          }
+        },
+        {
+          "end": {
+            "stopReason": "end_turn"
+          }
+        }
+      ]
+    }
+  ],
+  "faults": {}
+}

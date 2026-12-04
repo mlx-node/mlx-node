@@ -146,12 +146,13 @@ type CardAnswer =
   | { optionId: string }
   | { decision: 'approved' | 'rejected'; feedback?: string }
   | { reply: 'skip' }
-  | { mcp: 'decline' };
+  | { mcp: 'decline' }
+  | { web: 'deny' };
 
 /**
  * The only commands the smoke ever allows, by exact shown text: `ls`, `ls -la`, `ls -a`, `ls .`, `pwd`, and the three
  * `ls` forms with the work folder (as given or real path, bare or quoted) as the only argument. Every other card, every
- * edit included, is denied once; a plan is rejected; a question is skipped; an MCP request is declined. "Always" is
+ * edit included, is denied once; a plan is rejected; a question is skipped; an MCP request is declined; a web card is denied. "Always" is
  * never chosen.
  */
 function allowList(folder: string): Set<string> {
@@ -168,6 +169,7 @@ function answerByList(card: Interaction, allow: ReadonlySet<string>): CardAnswer
   if (card.kind === 'plan') answer = { decision: 'rejected', feedback: 'Stop here.' };
   else if (card.kind === 'question') answer = { reply: 'skip' };
   else if (card.kind === 'mcp-input') answer = { mcp: 'decline' };
+  else if (card.kind === 'web') answer = { web: 'deny' };
   else if (
     card.access === 'bash' &&
     card.command !== null &&
@@ -183,15 +185,17 @@ function answerByList(card: Interaction, allow: ReadonlySet<string>): CardAnswer
         ? { kind: 'question', questions: card.questions.map((q) => q.text) }
         : card.kind === 'mcp-input'
           ? { kind: 'mcp-input', server: card.server, mode: card.mode }
-          : {
-              access: card.access,
-              toolName: card.toolName,
-              title: card.title,
-              command: card.command,
-              path: card.path,
-              options: card.options.map((o) => `${o.optionId}/${o.kind}/${o.name}`),
-              flags: card.flags,
-            };
+          : card.kind === 'web'
+            ? { kind: 'web', tool: card.tool, provider: card.provider, main: card.main }
+            : {
+                access: card.access,
+                toolName: card.toolName,
+                title: card.title,
+                command: card.command,
+                path: card.path,
+                options: card.options.map((o) => `${o.optionId}/${o.kind}/${o.name}`),
+                flags: card.flags,
+              };
   row('INFO', 'Work card', `${JSON.stringify(text)} → ${JSON.stringify(answer)}`);
   return answer;
 }

@@ -190,6 +190,8 @@ runtime = createDashboardRuntime({
   appUpdateControl: (action) => post({ type: 'mlx-app-update', action }),
   // The export sheet's Show in Finder; MAIN's broker checks the path and the file before Finder opens.
   revealControl: (path) => post({ type: 'mlx-reveal', path }),
+  // Gmail's sign-in: MAIN's broker checks that the page is Google's before the browser opens it.
+  gmailControl: (message) => post({ type: 'mlx-gmail', ...message }),
   // A worker restart is told to MAIN; it never ends this process or a turn.
   onLifecycle: (event) => onRuntimeLifecycle(event, post, () => runtime?.busyConversations().length ?? 0, logError),
 });

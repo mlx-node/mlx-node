@@ -1,0 +1,50 @@
+/* The privacy policy and the terms of service: the changelog's reading column (Changelog.module.css) with prose
+   sections. Lists and paragraphs take their roles from portato/portato.module.css. */
+.body {
+  display: grid;
+  gap: var(--space-12);
+}
+
+.section {
+  display: grid;
+  gap: var(--space-4);
+  min-width: 0;
+}
+
+.heading {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: var(--text-2xl);
+  font-weight: 500;
+  letter-spacing: var(--tracking-display);
+  line-height: var(--leading-display);
+  text-wrap: balance;
+}
+
+.subheading {
+  margin: var(--space-4) 0 0;
+  font-family: var(--font-body);
+  font-size: var(--text-lg);
+  font-weight: 500;
+  line-height: var(--leading-body);
+}
+
+.quote {
+  max-width: 72ch;
+  margin: 0;
+  padding-left: var(--space-4);
+  border-left: 2px solid var(--border);
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+  line-height: var(--leading-body);
+}
+
+.quote p {
+  margin: 0;
+}
+
+.code {
+  font-family: var(--font-code);
+  font-size: 0.92em;
+  overflow-wrap: anywhere;
+}

@@ -37,7 +37,13 @@ export default function Local() {
               Inference runs on your machine. Models download from Hugging Face, and the app checks GitHub Releases for
               updates on macOS and Linux. It also checks for a new version of the agent at launch and every 6 hours. Web
               search uses the provider you pick with your own key, or stays off. GitHub link previews send only the
-              repository and the issue, pull request, commit or advisory id, never message text.
+              repository and the issue, pull request, commit or advisory id, never message text. If you connect Gmail,
+              the app gets your mail from Google directly, with no server of ours between, and the model reads it on
+              your machine. After Chat reads mail, each web search shows what it sends and waits for you, until you pick
+              Always allow.{' '}
+              <a className={l.link} href="/privacy#google">
+                How Portato uses Gmail data
+              </a>
             </p>
           </div>
         </div>

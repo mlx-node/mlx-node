@@ -1,15 +1,26 @@
 /**
  * Permission answers. A "reject" answer ends the agent's whole turn, so Chat approves every call that can only reach
- * the `mlx_web` server and rejects only what must stop the answer. Options are always chosen by exact `optionId`,
- * never by kind: the agent offers `enable-always-approve` with kind `allow_once`.
+ * the `mlx_web` and `mlx_gmail` servers and rejects only what must stop the answer. Once a Chat conversation has read
+ * mail, each of its `mlx_web` calls waits for the user ({@link WebAsk}) while the Gmail setting asks before web search:
+ * an email is untrusted text, and a call could carry mail text to a provider. Work allows the `mlx_gmail` reads and
+ * drafts with no card ({@link gmailCall}): there is no send tool. Options are always chosen by exact `optionId`, never
+ * by kind: the agent offers `enable-always-approve` with kind `allow_once`.
  */
 
 import { posix, win32 } from 'node:path';
 
+import type { TranscriptEntry } from '../../agent-sessions/types.js';
 import type { PermissionRequest, PromptResultFacts } from '../acp/messages.js';
 import { parsePages, PDF_READER_PAGES } from '../attachment-rule.js';
 import { redactText } from '../redact.js';
-import type { ChatMode, CommandFlag, PermissionInteraction, PlanInteraction, TurnOutcome } from '../types.js';
+import type {
+  ChatMode,
+  CommandFlag,
+  PermissionInteraction,
+  PlanInteraction,
+  TurnOutcome,
+  WebInteraction,
+} from '../types.js';
 import { agentPath, commandFlags, landsOutside, pathFlags, type WorkPlace } from './command-flags.js';
 import { READ_PDF_WORKFLOW } from './pdf-tool.js';
 import {
@@ -17,6 +28,7 @@ import {
   ALLOW_ONCE_OPTION_ID,
   ALWAYS_ALLOW_OPTION_ID,
   ENABLE_ALWAYS_APPROVE_OPTION_ID,
+  GMAIL_TOOL_KEYS,
   REJECT_ONCE_OPTION_ID,
   isWorkGuardHook,
   WEB_TOOL_KEYS,
@@ -27,6 +39,20 @@ import { visibleText } from './visible-text.js';
 
 /** Approvals per Chat turn (web calls and wrong guesses together); the next request ends the turn as `tool-loop`. */
 export const CHAT_PERMISSIONS_PER_TURN_MAX = 8;
+
+/** `mlx_gmail` calls per Chat turn, counted apart: one search and a read per thread passes 8 on an ordinary inbox. */
+export const CHAT_GMAIL_CALLS_PER_TURN_MAX = 32;
+
+/**
+ * What the model is told, as the user's message, when the user did not allow a web call of a conversation that read
+ * mail. The page keeps copies (`gmail-strings.ts`): the web row reads "not sent" and the note gets no row of its own.
+ */
+export const WEB_SEARCH_DENIED_NOTE = 'The user did not allow this web search. Do not try it again. Answer without it.';
+export const WEB_FETCH_DENIED_NOTE =
+  'The user did not allow opening this page. Do not try it again. Answer without it.';
+
+/** The Gmail tools whose results hold mail text. */
+const MAIL_READ_TOOLS: readonly string[] = ['mlx_gmail__gmail_search', 'mlx_gmail__gmail_read'];
 
 export type PermissionAnswer = { outcome: 'selected'; optionId: string } | { outcome: 'cancelled' };
 
@@ -64,13 +90,30 @@ export type ChatPermissionDecision =
       row: 2 | 3 | 8;
     }
   /** Answered `cancelled`, then `session/cancel`. */
-  | { kind: 'cancel'; answer: PermissionAnswer; cause: 'tool-refused' | 'tool-loop'; cancelTurn: true; row: 1 | 2 | 4 };
+  | { kind: 'cancel'; answer: PermissionAnswer; cause: 'tool-refused' | 'tool-loop'; cancelTurn: true; row: 1 | 2 | 4 }
+  /** A web call of a conversation that read mail: the user allows it once, or not (the turn goes on with a note). */
+  | { kind: 'ask'; ask: WebAsk; row: 9 };
+
+/** A web call that waits for the user: the tool, the provider it reaches, and every argument the tool receives. */
+export interface WebAsk {
+  tool: 'search' | 'fetch';
+  provider: string;
+  input: Record<string, unknown>;
+}
 
 export interface ChatPermissionContext {
   /** The request names a Chat session of this host whose guard passed. */
   sessionGuarded: boolean;
-  /** Approvals already given in this turn. */
+  /** Approvals already given in this turn, `mlx_gmail` calls excepted. */
   approvals: number;
+  /** `mlx_gmail` calls already approved in this turn. */
+  gmailApprovals: number;
+  /** The conversation has Gmail search or read results in its context (this run or its history). */
+  mailRead: boolean;
+  /** The Gmail setting: a web call after a mail read waits for the user. */
+  askBeforeWeb: boolean;
+  /** The providers of the session's `mlx_web`; `none` when it has no provider or no key (the tool sends nothing). */
+  web: { search: string; fetch: string };
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -112,9 +155,13 @@ function toolInputOf(shape: WebCallShape['shape'], toolName: string, raw: unknow
   return read.kind === 'not-object' ? { kind: 'none' } : { kind: 'unreadable' };
 }
 
+/** The tools a direct call may name: the two web tools and the three Gmail tools. */
+const DIRECT_TOOL_KEYS: readonly string[] = [...WEB_TOOL_KEYS, ...GMAIL_TOOL_KEYS];
+
 /**
- * Call shape A (through `use_tool`) or B (a direct `mlx_web__…` call) with what its tool receives, or null for anything
- * else: a shell or edit request, any non-MCP tool, the `tool_input_file` / `file` forms, any extra key.
+ * Call shape A (through `use_tool`) or B (a direct `mlx_web__…` or `mlx_gmail__…` call) with what its tool receives,
+ * or null for anything else: a shell or edit request, any non-MCP tool, the `tool_input_file` / `file` forms, any
+ * extra key.
  */
 export function webCallShape(req: PermissionRequest): WebCallShape | null {
   const raw = req.rawInput;
@@ -130,7 +177,7 @@ export function webCallShape(req: PermissionRequest): WebCallShape | null {
   const direct = req.tool.name;
   if (
     direct !== null &&
-    (WEB_TOOL_KEYS as readonly string[]).includes(direct) &&
+    DIRECT_TOOL_KEYS.includes(direct) &&
     req.tool.namespace === 'mcp' &&
     raw.variant === 'MCPTool' &&
     raw.tool_name === direct
@@ -138,6 +185,43 @@ export function webCallShape(req: PermissionRequest): WebCallShape | null {
     return { shape: 'direct', toolName: raw.tool_name, input: toolInputOf('direct', raw.tool_name, raw.tool_input) };
   }
   return null;
+}
+
+/** A call, in either shape, of `gmail_search` or `gmail_read`: its result is mail text. */
+export function mailReadCall(req: PermissionRequest): boolean {
+  const call = webCallShape(req);
+  return call !== null && MAIL_READ_TOOLS.includes(call.toolName);
+}
+
+/**
+ * Whether a conversation's entries hold mail: a Gmail search or read result, or a call of either (its result may be in
+ * the context even when the entry has none). A false match only makes web calls ask first.
+ */
+export function entriesReadMail(entries: readonly TranscriptEntry[]): boolean {
+  for (const entry of entries) {
+    if (entry.kind !== 'tool') continue;
+    const output = entry.output ?? '';
+    if (output.startsWith('GMAIL_SEARCH ') || output.startsWith('GMAIL_THREAD ')) return true;
+    if (MAIL_READ_TOOLS.includes(entry.name)) return true;
+    if (entry.name === 'use_tool' && MAIL_READ_TOOLS.some((tool) => (entry.input ?? '').includes(tool))) return true;
+  }
+  return false;
+}
+
+/** A call, in either shape, of one of the three `mlx_gmail` tools; null for anything else. */
+export function gmailCall(req: PermissionRequest): WebCallShape | null {
+  const call = webCallShape(req);
+  return call !== null && (GMAIL_TOOL_KEYS as readonly string[]).includes(call.toolName) ? call : null;
+}
+
+/**
+ * Work: the answer to an `mlx_gmail` call of a session that has the server: `allow-once`, with no card, as Chat
+ * answers it. Null when it is no such call, or `allow-once` is not offered (the mode then decides).
+ */
+export function workGmailAnswer(req: PermissionRequest, sessionHasGmail: boolean): PermissionAnswer | null {
+  if (!sessionHasGmail || gmailCall(req) === null) return null;
+  const once = req.options.some((o) => o.optionId === ALLOW_ONCE_OPTION_ID && o.kind === 'allow_once');
+  return once ? { outcome: 'selected', optionId: ALLOW_ONCE_OPTION_ID } : null;
 }
 
 const selected = (optionId: string): PermissionAnswer => ({ outcome: 'selected', optionId });
@@ -160,16 +244,84 @@ export function decideChatPermission(req: PermissionRequest, ctx: ChatPermission
   }
   const call = webCallShape(req);
   if (call === null) return refuse('tool-refused', 3);
-  if (ctx.approvals >= CHAT_PERMISSIONS_PER_TURN_MAX) {
+  const spent = (GMAIL_TOOL_KEYS as readonly string[]).includes(call.toolName)
+    ? ctx.gmailApprovals >= CHAT_GMAIL_CALLS_PER_TURN_MAX
+    : ctx.approvals >= CHAT_PERMISSIONS_PER_TURN_MAX;
+  if (spent) {
     return { kind: 'cancel', answer: CANCELLED, cause: 'tool-loop', cancelTurn: true, row: 4 };
   }
   if (call.toolName === 'mlx_web__web_fetch' && call.input.kind === 'unreadable') {
     return refuse('arguments-unreadable', 8);
   }
-  if ((WEB_TOOL_KEYS as readonly string[]).includes(call.toolName)) {
+  const web = (WEB_TOOL_KEYS as readonly string[]).includes(call.toolName);
+  if (web && ctx.mailRead && ctx.askBeforeWeb) {
+    const tool = call.toolName === 'mlx_web__web_fetch' ? 'fetch' : 'search';
+    const provider = tool === 'search' ? ctx.web.search : ctx.web.fetch;
+    if (provider !== 'none') {
+      // The card must show what the tool receives: anything it cannot show whole is refused, never asked.
+      if (call.input.kind !== 'object' || !webArgsShowable(call.input.value)) return refuse('arguments-unreadable', 8);
+      if (!canReject) return { kind: 'cancel', answer: CANCELLED, cause: 'tool-refused', cancelTurn: true, row: 2 };
+      return { kind: 'ask', ask: { tool, provider, input: call.input.value }, row: 9 };
+    }
+  }
+  if (web) {
     return { kind: 'approve', answer: selected(ALLOW_ONCE_OPTION_ID), row: 6 };
   }
   return { kind: 'approve', answer: selected(ALLOW_ONCE_OPTION_ID), row: 7 };
+}
+
+/** An argument as the card shows it: a text as it is, any other value as its JSON text. */
+function argText(value: unknown): string {
+  if (typeof value === 'string') return value;
+  try {
+    return JSON.stringify(value) ?? String(value);
+  } catch {
+    return String(value);
+  }
+}
+
+function webArgsShowable(input: Record<string, unknown>): boolean {
+  let total = 0;
+  for (const [name, value] of Object.entries(input)) total += name.length + argText(value).length;
+  return total <= SHOWN_COMMAND_MAX;
+}
+
+/** The note the model gets when the user did not allow the call. */
+export function webDeniedNote(tool: WebAsk['tool']): string {
+  return tool === 'search' ? WEB_SEARCH_DENIED_NOTE : WEB_FETCH_DENIED_NOTE;
+}
+
+/**
+ * The card of a {@link WebAsk}: the query (search) or address (fetch) when it is a text, then every other argument in
+ * the order the tool receives them, each whole, redacted, hidden characters shown. `host`: the site a fetch opens, as
+ * the URL parser reads the address; null for a search or an address it cannot read.
+ */
+export function webInteraction(
+  id: string,
+  toolCallId: string,
+  ask: WebAsk,
+  needles: readonly string[],
+): Omit<WebInteraction, 'openedAt'> {
+  const shown = (text: string): string => visibleText(redactText(text, needles));
+  const mainKey = ask.tool === 'search' ? 'query' : 'url';
+  const main = ask.input[mainKey];
+  const other: WebInteraction['other'] = [];
+  for (const [name, value] of Object.entries(ask.input)) {
+    if (name === mainKey && typeof main === 'string') continue;
+    other.push({ name: shown(name), value: shown(argText(value)) });
+  }
+  let host: string | null = null;
+  if (ask.tool === 'fetch' && typeof main === 'string' && URL.canParse(main)) host = new URL(main).hostname;
+  return {
+    id,
+    kind: 'web',
+    toolCallId,
+    tool: ask.tool,
+    provider: ask.provider,
+    host: host === null ? null : shown(host),
+    main: typeof main === 'string' ? shown(main) : null,
+    other,
+  };
 }
 
 /** The args of a `workflow` call that starts the PDF tool by name, as the model sent them. */

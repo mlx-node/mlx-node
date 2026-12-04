@@ -152,6 +152,45 @@ export function readRevealMessage(value: unknown): RevealMessage | 'invalid' | n
   return { type: 'mlx-reveal', path: v.path };
 }
 
+/** Gmail's sign-in, posted by the panel on the parent port: the Google page in the system browser, or the window up. */
+export type GmailMessage = { type: 'mlx-gmail'; action: 'open'; url: string } | { type: 'mlx-gmail'; action: 'focus' };
+
+/** The one page `open` may name: Google's OAuth consent page over https, nothing else. */
+export function isGoogleAuthUrl(text: string): boolean {
+  if (text.length > 4096) return false;
+  let url: URL;
+  try {
+    url = new URL(text);
+  } catch {
+    return false;
+  }
+  return (
+    url.protocol === 'https:' &&
+    url.hostname === 'accounts.google.com' &&
+    url.port === '' &&
+    url.username === '' &&
+    url.password === '' &&
+    url.pathname === '/o/oauth2/v2/auth' &&
+    url.hash === ''
+  );
+}
+
+/**
+ * `{type: 'mlx-gmail', action: 'open', url}` with a Google consent page, or `{type: 'mlx-gmail', action: 'focus'}`,
+ * with exactly those keys; `invalid` for any other message of that type; null for a message of another type.
+ */
+export function readGmailMessage(value: unknown): GmailMessage | 'invalid' | null {
+  if (typeof value !== 'object' || value === null) return null;
+  const v = value as Record<string, unknown>;
+  if (v.type !== 'mlx-gmail') return null;
+  const keys = Object.keys(v).length;
+  if (v.action === 'focus' && keys === 2) return { type: 'mlx-gmail', action: 'focus' };
+  if (v.action === 'open' && keys === 3 && typeof v.url === 'string' && isGoogleAuthUrl(v.url)) {
+    return { type: 'mlx-gmail', action: 'open', url: v.url };
+  }
+  return 'invalid';
+}
+
 /** MAIN's ping, as the child reads it. */
 export function readPing(value: unknown): PingMessage | null {
   if (typeof value !== 'object' || value === null) return null;

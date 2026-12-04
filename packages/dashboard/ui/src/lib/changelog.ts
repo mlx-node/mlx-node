@@ -36,6 +36,48 @@ export const CHANGE_TYPE_LABEL: Record<ChangeType, string> = { new: 'New', impro
 
 export const CHANGELOG: readonly ChangelogEntry[] = [
   {
+    version: '0.0.29',
+    date: null,
+    highlights: [
+      {
+        title: 'Gmail in Chat and Work',
+        text: 'Connect Gmail with a few clicks and ask what needs your reply. The model searches, reads and drafts. Only you can send.',
+      },
+    ],
+    changes: [
+      {
+        type: 'new',
+        text: 'Connect Gmail from the Tools menu or Settings › Integrations. You sign in once in your browser, and nothing needs to be typed.',
+        pr: 486,
+      },
+      {
+        type: 'new',
+        text: 'The model searches and reads your mail, and each search and read shows in the conversation. It writes replies as drafts that you can edit.',
+        pr: 486,
+      },
+      {
+        type: 'new',
+        text: 'A draft is sent only when you click Send, and you have 5 seconds to undo it.',
+        pr: 486,
+      },
+      {
+        type: 'new',
+        text: 'Your mail goes only between your computer and Google. The sign-in is kept in the macOS Keychain, the Windows Credential Manager or the system keyring.',
+        pr: 486,
+      },
+      {
+        type: 'new',
+        text: 'After Chat reads your mail, it asks you before each web search, shows what it will send, and lets you always allow it.',
+        pr: 486,
+      },
+      {
+        type: 'improved',
+        text: 'Settings has a new Integrations tab for Gmail and GitHub. The GitHub sign-in moved there from Coding.',
+        pr: 486,
+      },
+    ],
+  },
+  {
     version: '0.0.28',
     date: '2026-12-04',
     highlights: [

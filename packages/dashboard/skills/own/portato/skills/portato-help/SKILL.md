@@ -40,7 +40,8 @@ Pages are in the sidebar of the Control Panel window. The menu bar icon (the tra
 - Engine page -> start and stop the engine, see its state and errors.
 - Web Search page -> Search provider (Exa, DeepSeek, Brave or Off) and Crawler (Firecrawl or Off). Keys are kept in the system keychain.
 - Settings > Appearance -> theme, model colors, fonts.
-- Settings > Coding > GitHub CLI -> shows the gh sign-in; Recheck after signing in.
+- Settings > Integrations > GitHub -> shows the gh sign-in; Recheck after signing in.
+- Settings > Integrations > Gmail -> Connect signs in to Google in the browser; Use in Chat and Use in Work turn Gmail on or off; Ask before web search (on by default) makes Chat show each web search or page after it read mail, before anything is sent: Allow once, Always allow (turns the switch off) or Don't allow; Disconnect removes the sign-in. Tools > Gmail in the composer has Connect Gmail… too. The model searches, reads and drafts mail. Only the user sends a draft, with Send, and can undo it for 5 seconds.
 - Settings > Coding > Work -> Claude Code in Work: load or skip the user's Claude Code plugins, hooks, skills and MCP servers. It applies from the next Work answer.
 - Settings > Data -> the Models, Traces and Runtime folders.
 - `/export-for-debug` in a conversation, or Export for debug… in a session's ⋯ menu on the Sessions page -> a zip of that conversation for a bug report, saved in Downloads.

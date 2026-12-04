@@ -37,3 +37,17 @@ export function isMacPlatform(nav: PlatformNavigator | undefined = defaultNaviga
 export function hasInsetTrafficLights(nav?: PlatformNavigator): boolean {
   return isMacPlatform(nav);
 }
+
+export type HostOs = 'mac' | 'windows' | 'linux';
+
+/** The host OS, by the same signals as {@link isMacPlatform}; anything not macOS or Windows reads as Linux. */
+export function hostOs(nav: PlatformNavigator | undefined = defaultNavigator()): HostOs {
+  if (isMacPlatform(nav)) return 'mac';
+  const hint = nav?.userAgentData?.platform;
+  if (typeof hint === 'string' && hint.length > 0) return hint.toLowerCase() === 'windows' ? 'windows' : 'linux';
+  const platform = nav?.platform;
+  if (typeof platform === 'string' && platform.length > 0) {
+    return platform.toLowerCase().startsWith('win') ? 'windows' : 'linux';
+  }
+  return (nav?.userAgent ?? '').includes('Windows') ? 'windows' : 'linux';
+}

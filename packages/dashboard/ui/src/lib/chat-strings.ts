@@ -609,6 +609,11 @@ export const CHAT = {
   reading: 'Reading',
   read: 'Read',
   readFailed: 'Could not read',
+  /** A web call that did not run because of a decision: never a failure. */
+  searchNotSent: 'Search not sent',
+  pageNotOpened: 'Page not opened',
+  notAllowed: 'You did not allow it',
+  webWaiting: 'Waiting for you',
   results: '{n} results',
   oneResult: '1 result',
   noResults: 'No results',

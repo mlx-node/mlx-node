@@ -96,6 +96,8 @@ import {
 } from './context-sources.js';
 import { Conversation, type ConversationSink, type HostView } from './conversation.js';
 import { PermissionDraft } from './draft-mode.js';
+import type { GmailService } from './gmail-account/service.js';
+import type { GmailState } from './gmail-account/types.js';
 import { readWorkIndexSync, writeWorkIndex, type WorkIndex } from './index-file.js';
 import { type LiveAnswer, LivePictures } from './live-pictures.js';
 import { readModelWindowsSync, writeModelWindows } from './model-windows.js';
@@ -404,6 +406,10 @@ export interface ChatServiceOptions {
   clientVersion: string;
   /** How the agent starts the web tool server. Default: this Node binary and the server entry next to this file. */
   webServer?: { command: string; script: string };
+  /** Gmail; without it Gmail reads as unavailable and no session gets `mlx_gmail`. */
+  gmail?: GmailService;
+  /** How the agent starts `mlx_gmail`. Default: the web server's command and the Gmail server entry next to this file. */
+  gmailServer?: { command: string; script: string };
   skillsDir?: string;
   /** Runs `mlx agent update`; without it the install action reports `failed`. */
   installAgent?: () => Promise<void>;
@@ -451,6 +457,28 @@ export function webServerScript(): string {
   if (existsSync(fileURLToPath(built))) return fileURLToPath(built);
   return fileURLToPath(new URL('./web/server-ts-bootstrap.ts', import.meta.url));
 }
+
+/** The Gmail server entry: the built `server.js` when it exists, else the source bootstrap. */
+export function gmailServerScript(): string {
+  const built = new URL('./gmail/server.js', import.meta.url);
+  if (existsSync(fileURLToPath(built))) return fileURLToPath(built);
+  return fileURLToPath(new URL('./gmail/server-ts-bootstrap.ts', import.meta.url));
+}
+
+const GMAIL_UNAVAILABLE: GmailState = {
+  status: 'unavailable',
+  email: null,
+  canRead: false,
+  canSend: false,
+  checkedAt: null,
+  useInChat: false,
+  useInWork: false,
+  askBeforeWeb: true,
+  signIn: null,
+  lastSignIn: null,
+  cleanupPending: false,
+  sendsEnded: 0,
+};
 
 function epochOf(iso: string): number {
   const ms = Date.parse(iso);
@@ -624,6 +652,14 @@ export class ChatService {
           return state.stale && (state.turnsInFlight > 0 || state.background > 0 || state.tasks > 0);
         }),
     });
+    options.gmail?.attach({
+      servedChanged: () => {
+        this.hosts.chat.markStale();
+        this.hosts.work.markStale();
+        this.scheduleState();
+      },
+      stateChanged: () => this.scheduleState(),
+    });
     const skillsDir = options.skillsDir ?? defaultSkillsDir();
     let chatSkills: ChatPromptSkills | undefined;
     try {
@@ -669,6 +705,11 @@ export class ChatService {
       now: this.now,
       timings: options.timings,
       needles: () => this.needles(),
+      gmail: options.gmail,
+      gmailServer: options.gmailServer ?? {
+        command: (options.webServer ?? { command: process.execPath }).command,
+        script: gmailServerScript(),
+      },
     };
     this.hosts = {
       chat: new AgentHost({
@@ -2345,10 +2386,26 @@ export class ChatService {
     return {};
   }
 
-  /** An MCP form the host refused comes back as `fields`; its card stays open. */
+  /**
+   * An MCP form the host refused comes back as `fields`; its card stays open. Chat has only web cards: Always allow
+   * saves the Gmail setting first (a failed save leaves the card open), then allows the call.
+   */
   async answer(id: string, interactionId: string, input: InteractionAnswerInput): Promise<InteractionAnswerResult> {
     const conversation = await this.known(id);
-    if (conversation.info.mode === 'chat') throw ApiError.notFound('No such request.');
+    if (conversation.info.mode === 'chat') {
+      const host = this.hosts.chat;
+      if (!('web' in input) || !host.openInteractions(id).some((i) => i.id === interactionId && i.kind === 'web')) {
+        throw ApiError.notFound('No such request.');
+      }
+      if (input.web === 'always') {
+        const gmail = this.opts.gmail;
+        if (gmail === undefined) throw ApiError.notFound('No such request.');
+        await gmail.allowWebAlways();
+      }
+      host.answerWeb(id, interactionId, input.web === 'deny' ? 'deny' : 'allow');
+      return {};
+    }
+    if ('web' in input) throw ApiError.notFound('No such request.');
     if ('never' in input) return this.answerNever(conversation, interactionId, input.never);
     if ('mcp' in input) {
       const fields = this.hosts.work.answerElicit(id, interactionId, input);
@@ -2979,6 +3036,7 @@ export class ChatService {
       await removeChatPromptHistory(this.opts.paths);
       await this.forgetQueue(id);
       await this.contextStore.remove(id).catch(() => {});
+      await this.opts.gmail?.forgetConversation(id);
       await this.removeSizes(id);
       conversation.gone('deleted');
       this.conversations.delete(id);
@@ -3063,6 +3121,7 @@ export class ChatService {
       await removeSessionPdfs(this.opts.paths.workPdf, id).catch(() => {});
       await this.forgetQueue(id);
       await this.contextStore.remove(id).catch(() => {});
+      await this.opts.gmail?.forgetConversation(id);
       await this.removeSizes(id);
       conversation.gone('deleted');
       this.conversations.delete(id);
@@ -3271,9 +3330,10 @@ export class ChatService {
     }
   }
 
-  /** Open Work requests while no window holds the host stream: denied once {@link PAGE_GONE_MS} passed. */
+  /** Open requests while no window holds the host stream: denied once {@link PAGE_GONE_MS} passed. */
   private watchPage(): void {
-    const waiting = this.hostSinks.size === 0 && !this.closed && this.hosts.work.hasOpenInteractions();
+    const open = this.hosts.work.hasOpenInteractions() || this.hosts.chat.hasOpenInteractions();
+    const waiting = this.hostSinks.size === 0 && !this.closed && open;
     if (!waiting) {
       if (this.pageGoneTimer !== null) clearTimeout(this.pageGoneTimer);
       this.pageGoneTimer = null;
@@ -3282,7 +3342,10 @@ export class ChatService {
     if (this.pageGoneTimer !== null) return;
     this.pageGoneTimer = setTimeout(() => {
       this.pageGoneTimer = null;
-      if (this.hostSinks.size === 0) this.hosts.work.denyOpen();
+      if (this.hostSinks.size === 0) {
+        this.hosts.work.denyOpen();
+        this.hosts.chat.denyOpen();
+      }
     }, this.opts.pageGoneMs ?? PAGE_GONE_MS);
     this.pageGoneTimer.unref?.();
   }
@@ -3312,7 +3375,7 @@ export class ChatService {
   }
 
   private needles(): string[] {
-    const needles = [...this.providers.secretNeedles()];
+    const needles = [...this.providers.secretNeedles(), ...(this.opts.gmail?.secretNeedles() ?? [])];
     if (this.inferenceToken !== null) needles.push(this.inferenceToken);
     return needles;
   }
@@ -3850,6 +3913,9 @@ export class ChatService {
       onModeMarked: (id, mark) => this.modeMarked(id, mark),
       onModeWithdrawn: (id, mark) => this.modeWithdrawn(id, mark),
       onRuleDenied: (id, denied) => void this.ruleDenied(id, denied),
+      // Chat: what the model was told of a web call the user did not allow; the agent keeps the note in the session
+      // and sends no live copy.
+      onWebDenied: (id, note) => conv(id)?.noteSent(note),
       onCold: (ids) => {
         for (const id of ids) {
           const c = conv(id);
@@ -4159,6 +4225,7 @@ export class ChatService {
       agent,
       modes: { chat: this.modeState('chat'), work: this.modeState('work') },
       providers: this.providers.summary(),
+      gmail: this.opts.gmail?.state() ?? GMAIL_UNAVAILABLE,
       active,
       unlisted: [...this.unstored].flatMap((id) => {
         const c = this.conversations.get(id);

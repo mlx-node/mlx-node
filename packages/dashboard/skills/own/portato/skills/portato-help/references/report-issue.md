@@ -64,7 +64,7 @@ Title: short and plain, for example "Engine stops when a long PDF is attached in
 - Never use a gist or a paste site.
 - If the body is longer than about 6,000 characters, the browser link can fail. Then make it shorter: the zip holds the details.
 
-If gh is missing or signed out (Settings > Coding > GitHub CLI shows it), or the command fails, do not sign in for the user. Give the link below instead.
+If gh is missing or signed out (Settings > Integrations > GitHub shows it), or the command fails, do not sign in for the user. Give the link below instead.
 
 ## File it in Chat, or without gh
 

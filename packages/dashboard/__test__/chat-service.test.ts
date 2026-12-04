@@ -29,6 +29,8 @@ import { CLAUDE_CODE_OFF_ENV } from '../src/chat/agent/env.js';
 import { readPdfCommand, readPdfScript } from '../src/chat/agent/pdf-tool.js';
 import { promptParams } from '../src/chat/agent/profiles.js';
 import { type AttachmentInput, pdfToolId, readPdfNote, sentViews } from '../src/chat/attachment-rule.js';
+import { MemoryGmailSecretStore } from '../src/chat/gmail-account/secrets.js';
+import { GmailService } from '../src/chat/gmail-account/service.js';
 import { readWorkIndexSync } from '../src/chat/index-file.js';
 import type { ChatPaths } from '../src/chat/paths.js';
 import { MemorySecretStore, type SecretStore } from '../src/chat/providers/secrets.js';
@@ -572,6 +574,57 @@ describe('Chat service — refusals and typed failures', () => {
       const error = await apiError(fake.service.answer(conversation.id, 'i1', { optionId: 'allow-once' }));
       expect(error.code).toBe('E_NOT_FOUND');
     });
+  });
+
+  it('Chat web card: Always allow saves the Gmail setting off, then allows the call; the next asks no more', async () => {
+    const secrets = new MemorySecretStore();
+    await secrets.set('exa', 'exa-key-0123456789abcdef');
+    let providers: ProvidersService | null = null;
+    const groot = mkdtempSync(join(tmpdir(), 'mlx-gmail-ask-'));
+    const settings = join(groot, 'gmail.json');
+    const gmail = new GmailService({
+      paths: { settings, brokerDir: join(groot, 'gmail'), drafts: join(groot, 'drafts') },
+      client: null,
+      secrets: new MemoryGmailSecretStore(),
+    });
+    const fake = fakeService('chat-gmail-web', {
+      providers: (paths) => (providers = memoryProviders(paths, { secrets })),
+      gmail,
+      // No Google client: the session has `mlx_web` only; the fake agent still plays the Gmail call.
+      mutate: (scenario) => {
+        (scenario.session as Json).mcpServers = 1;
+      },
+    });
+    try {
+      await providers!.select({ search: 'exa' });
+      const svc = fake.service;
+      const { conversation } = await svc.create({ mode: 'chat', text: 'mail then web' });
+      const page = new Page(svc, conversation.id);
+      await until(() => interactionsOf(page).length === 1, 10_000);
+      const card = interactionsOf(page)[0]!;
+      expect(card).toMatchObject({ kind: 'web', tool: 'search', provider: 'exa', main: 'launch code 4471' });
+      expect((await apiError(svc.answer(conversation.id, card.id, { optionId: 'allow-once' }))).code).toBe(
+        'E_NOT_FOUND',
+      );
+      expect((await apiError(svc.answer(conversation.id, 'other', { web: 'allow' }))).code).toBe('E_NOT_FOUND');
+      await svc.answer(conversation.id, card.id, { web: 'always' });
+      expect(gmail.asksBeforeWeb()).toBe(false);
+      expect(JSON.parse(readFileSync(settings, 'utf8'))).toMatchObject({ askBeforeWeb: false });
+      await until(() => page.ends().length > 0, 10_000);
+      const allowed = fake
+        .sent()
+        .filter((m) => m.method === undefined && typeof m.result === 'object' && m.result !== null)
+        .map((m) => m.result)
+        .filter((r) => 'outcome' in (r as Json));
+      expect(allowed).toEqual([
+        { outcome: { outcome: 'selected', optionId: 'allow-once' } },
+        { outcome: { outcome: 'selected', optionId: 'allow-once' } },
+      ]);
+      page.detach();
+    } finally {
+      await fake.close();
+      await gmail.close();
+    }
   });
 
   it('gives an unknown conversation one gone event', async () => {

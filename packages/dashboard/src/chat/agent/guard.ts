@@ -53,8 +53,10 @@ export interface GuardInput {
   reply: SessionReplyFacts;
   /** null when `_x.ai/session/info` failed or had another shape. */
   info: SessionInfoFacts | null;
-  /** `_x.ai/mcp/server_status {name: "mlx_web", status: "ready"}` was seen for this session (Chat only). */
+  /** `_x.ai/mcp/server_status … status: "ready"` was seen for every server of this session (Chat only). */
   mcpReady: boolean;
+  /** Chat: the MCP servers the session was given (`mlx_web`, plus `mlx_gmail` while Gmail is on). Default 1. */
+  mcpServers?: number;
   requestedModelId: string;
   /** realpath of the requested cwd. */
   cwd: string;
@@ -78,7 +80,8 @@ export function checkSession(input: GuardInput): GuardResult {
   if (mode === 'chat') {
     if (info.toolDefinitionsCount !== CHAT_TOOL_COUNT) return fail(2);
     if (categoryCount(info, 'Skills') !== CHAT_SKILL_COUNT) return fail(3);
-    if (!input.mcpReady || categoryCount(info, 'MCP servers') !== CHAT_MCP_SERVER_COUNT) return fail(4);
+    const servers = input.mcpServers ?? CHAT_MCP_SERVER_COUNT;
+    if (!input.mcpReady || categoryCount(info, 'MCP servers') !== servers) return fail(4);
   } else if (info.toolDefinitionsCount === null) {
     return fail(2);
   }

@@ -108,7 +108,7 @@ export default function PortatoBento() {
   return (
     <FeatureBento
       title="Chat, coding work and a control panel in one app"
-      description="Portato bundles the engine, the mlx command and a coding agent. You need no Node.js and no terminal to start. Each picture is Portato's own interface replaying data recorded from real sessions, not a benchmark. The answer arrives at its recorded speed; the thinking time and the download are shortened."
+      description="Portato bundles the engine, the mlx command and a coding agent. You need no Node.js and no terminal to start. Connect Gmail, and the local model can search, read and draft your mail; only you can send it. Each picture is Portato's own interface replaying data recorded from real sessions, not a benchmark. The answer arrives at its recorded speed; the thinking time and the download are shortened."
       features={FEATURES}
       visuals={VISUALS}
       animateIn={false}

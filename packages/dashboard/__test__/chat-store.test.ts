@@ -10,6 +10,7 @@
 
 import { afterEach, describe, expect, expectTypeOf, it } from 'vite-plus/test';
 
+import type * as ServerGmail from '../src/chat/gmail-account/types.js';
 import type * as ServerProviders from '../src/chat/providers/types.js';
 import type * as Server from '../src/chat/types.js';
 import { DashboardApiError, mutate } from '../ui/src/lib/api.js';
@@ -21,6 +22,7 @@ import {
 } from '../ui/src/lib/chat-store.js';
 import type * as Page from '../ui/src/lib/chat-types.js';
 import type { ConversationInfo } from '../ui/src/lib/chat-types.js';
+import type * as PageGmail from '../ui/src/lib/gmail-types.js';
 import type * as PageProviders from '../ui/src/lib/providers-types.js';
 import { runView } from './helpers/run-views.js';
 import { READY_CHAT_HOST, stubApi, stubError, type ChatSync, type StubbedApi } from './render.js';
@@ -622,5 +624,13 @@ describe('the page copies of the Chat types', () => {
     expectTypeOf<PageProviders.ProviderState>().toEqualTypeOf<ServerProviders.ProviderState>();
     expectTypeOf<PageProviders.ProvidersResponse>().toEqualTypeOf<ServerProviders.ProvidersResponse>();
     expectTypeOf<PageProviders.ProviderSelectionInput>().toEqualTypeOf<ServerProviders.ProviderSelectionInput>();
+    expectTypeOf<PageGmail.GmailState>().toEqualTypeOf<ServerGmail.GmailState>();
+    expectTypeOf<PageGmail.GmailSignInReply>().toEqualTypeOf<ServerGmail.GmailSignInReply>();
+    expectTypeOf<PageGmail.GmailSwitchesInput>().toEqualTypeOf<ServerGmail.GmailSwitchesInput>();
+    expectTypeOf<PageGmail.GmailSendInput>().toEqualTypeOf<ServerGmail.GmailSendInput>();
+    expectTypeOf<PageGmail.GmailDraftRecord>().toEqualTypeOf<ServerGmail.GmailDraftRecord>();
+    expectTypeOf<PageGmail.GmailDraftsResponse>().toEqualTypeOf<ServerGmail.GmailDraftsResponse>();
+    expectTypeOf<PageGmail.GmailDraftReply>().toEqualTypeOf<ServerGmail.GmailDraftReply>();
+    expectTypeOf<PageGmail.GmailSendFailure>().toEqualTypeOf<ServerGmail.GmailSendFailure>();
   });
 });

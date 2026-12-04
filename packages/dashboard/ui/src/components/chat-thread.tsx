@@ -1,4 +1,4 @@
-import { BellRing, CircleHelp, Cpu, FilePen, FileText, Folder, RotateCw, Search, Workflow } from 'lucide-react';
+import { Ban, BellRing, CircleHelp, Cpu, FilePen, FileText, Folder, RotateCw, Search, Workflow } from 'lucide-react';
 import {
   createContext,
   memo,
@@ -91,6 +91,7 @@ import type {
 } from '../lib/chat-types';
 import type { CodeLang } from '../lib/code-lang';
 import { formatBytes, formatClock, formatCount, formatNumber } from '../lib/format';
+import { draftOf, gmailCallOf } from '../lib/gmail-tools';
 import { type RowWords, rowWords } from '../lib/helper-words';
 import { truncateMiddle } from '../lib/labels';
 import { hostStartWords, pdfNames, pdfRunName, pdfUnread } from '../lib/pdf-run';
@@ -116,6 +117,8 @@ import {
   matchCitations,
   oneLine,
   providerName,
+  isWebDeniedNote,
+  notAllowedCalls,
   refusedCall,
   resultCountText,
   splitAnswerSources,
@@ -163,6 +166,7 @@ import { AllowedCard, HelperMarkLists, MarkLine } from './chat-permission-marks'
 import { MessageText, SENT_TEXT_STYLE } from './command-text';
 import { CompactionMark } from './compaction-mark';
 import { GithubText } from './github-text';
+import { GmailActivityRow, GmailDraftCard, GmailDraftsContext, useThreadDrafts } from './gmail-thread';
 import { RecapRow } from './history-mark';
 import { NoteRow } from './note-row';
 import { NoticeRow } from './notice-row';
@@ -570,12 +574,16 @@ const OFFSCREEN = { contentVisibility: 'auto', containIntrinsicSize: 'auto 160px
 function isDrawn(entry: TranscriptEntry, at: number, mode: ChatMode, places: RunsAt): boolean {
   if (entry.kind === 'subagent') return entry.run === undefined || places.blocks.get(at) === entry.run;
   if (entry.kind === 'workflow') return !places.dataOnly.has(at);
+  // The note of a web call the user did not allow: its web row says so.
+  if (entry.kind === 'user' && entry.note === true && isWebDeniedNote(entry.text)) return false;
   return !(mode === 'chat' && entry.kind === 'tool' && entry.name === 'search_tool');
 }
 
 function durationOf(entry: { ts: number; endTs?: number }): number | null {
   return entry.endTs !== undefined && entry.ts > 0 ? entry.endTs - entry.ts : null;
 }
+
+const NONE_NOT_ALLOWED: ReadonlySet<TranscriptEntry> = new Set();
 
 function webTitle(call: WebCall): string {
   return call.kind === 'search' ? `"${oneLine(call.query)}"` : call.host;
@@ -650,20 +658,35 @@ function WebRow(props: {
   live: boolean;
   /** Why the app refused this call, when it did. */
   refusal: Refusal | null;
+  /** The user did not allow the call on its card. */
+  notAllowed: boolean;
+  /** Its card is open: nothing was sent yet. */
+  asking: boolean;
 }): ReactElement {
   const { entry, call, result } = props;
   const mapped = toolStatus(entry.status);
   const search = call.kind === 'search';
   const words = search
-    ? { running: CHAT.searching, done: CHAT.searched, failed: CHAT.searchFailed }
-    : { running: CHAT.reading, done: CHAT.read, failed: CHAT.readFailed };
-  const icon = search ? <Search size={14} strokeWidth={1.75} /> : <FileText size={14} strokeWidth={1.75} />;
+    ? { running: CHAT.searching, done: CHAT.searched, failed: CHAT.searchFailed, notSent: CHAT.searchNotSent }
+    : { running: CHAT.reading, done: CHAT.read, failed: CHAT.readFailed, notSent: CHAT.pageNotOpened };
+  let icon = search ? <Search size={14} strokeWidth={1.75} /> : <FileText size={14} strokeWidth={1.75} />;
   let status: ToolStatus = mapped.status;
+  let statusText: string | undefined;
   let name: string = words.done;
   let detail: string | undefined;
   let body: ReactNode = undefined;
-  if (mapped.status === 'running' || mapped.status === 'pending') {
+  // A call that did not run because of a decision is never a failure: a quiet row, not a red one.
+  const notSent = props.notAllowed ? CHAT.notAllowed : props.refusal !== null ? CHAT.refusedCall[props.refusal] : null;
+  if (props.asking && (mapped.status === 'running' || mapped.status === 'pending')) {
+    status = 'pending';
+    name = CHAT.webWaiting;
+  } else if (mapped.status === 'running' || mapped.status === 'pending') {
     name = words.running;
+  } else if (notSent !== null && result === null) {
+    status = 'other';
+    statusText = notSent;
+    name = words.notSent;
+    icon = <Ban size={14} strokeWidth={1.75} />;
   } else if (entry.blocked !== undefined) {
     status = 'failed';
     name = CHAT.hook.blockedWord;
@@ -677,7 +700,7 @@ function WebRow(props: {
   } else if (mapped.status === 'failed' || mapped.status === 'other') {
     status = 'failed';
     name = words.failed;
-    detail = props.refusal === null ? CHAT.webErrors['provider-error'] : CHAT.refusedCall[props.refusal];
+    detail = CHAT.webErrors['provider-error'];
   } else if (result === null) {
     body = <WebBody result={null} raw={entry.output} />;
   } else if (result.kind === 'search') {
@@ -703,6 +726,7 @@ function WebRow(props: {
       icon={icon}
       title={webTitle(call)}
       status={status}
+      statusText={statusText}
       detail={detail}
       durationMs={status === 'running' || status === 'pending' ? null : durationOf(entry)}
       ts={entry.ts}
@@ -1304,6 +1328,8 @@ interface ToolRowProps {
   tempRoot: string | null;
   /** Why the app refused this call; null for any call but the turn's refused one. */
   refusal: Refusal | null;
+  /** Chat: the user did not allow this web call on its card. */
+  notAllowed: boolean;
   allowed: AllowedMark | undefined;
   denied: DeniedMark | undefined;
   /** The call's request is open now. */
@@ -1321,6 +1347,7 @@ function sameToolRow(a: ToolRowProps, b: ToolRowProps): boolean {
     a.folder === b.folder &&
     a.tempRoot === b.tempRoot &&
     a.refusal === b.refusal &&
+    a.notAllowed === b.notAllowed &&
     a.asking === b.asking &&
     a.names === b.names &&
     sameMark(a.allowed, b.allowed) &&
@@ -1330,6 +1357,7 @@ function sameToolRow(a: ToolRowProps, b: ToolRowProps): boolean {
 
 const ToolRow = memo(function ToolRow(props: ToolRowProps): ReactElement {
   const { entry, at, mode, refusal, folder, names } = props;
+  const gmail = useMemo(() => gmailCallOf(entry), [entry]);
   const web = useMemo(() => (mode === 'chat' ? webCallOf(entry) : null), [mode, entry]);
   const work = useMemo(() => (mode === 'work' ? workCallOf(entry, folder) : null), [mode, entry, folder]);
   const form = useMemo(
@@ -1340,6 +1368,12 @@ const ToolRow = memo(function ToolRow(props: ToolRowProps): ReactElement {
     return (
       <EntryAnchor at={at}>
         <WorkflowToolRow entry={entry} form={form} />
+      </EntryAnchor>
+    );
+  if (gmail !== null)
+    return (
+      <EntryAnchor at={at}>
+        <GmailActivityRow entry={entry} call={gmail.call} result={gmail.result} live={props.live} />
       </EntryAnchor>
     );
   if (work !== null)
@@ -1360,7 +1394,15 @@ const ToolRow = memo(function ToolRow(props: ToolRowProps): ReactElement {
   return (
     <EntryAnchor at={at}>
       {web !== null ? (
-        <WebRow entry={entry} call={web.call} result={web.result} live={props.live} refusal={refusal} />
+        <WebRow
+          entry={entry}
+          call={web.call}
+          result={web.result}
+          live={props.live}
+          refusal={refusal}
+          notAllowed={props.notAllowed}
+          asking={props.asking}
+        />
       ) : (
         <GenericRow
           entry={entry}
@@ -1676,6 +1718,10 @@ const TurnView = memo(function TurnView(props: TurnViewProps): ReactElement | nu
   );
 
   const refused = useMemo(() => refusedCall(turn.entries, props.endOutcome), [props.endOutcome, turn.entries]);
+  const notAllowed = useMemo(
+    () => (mode === 'chat' ? notAllowedCalls(turn.entries) : NONE_NOT_ALLOWED),
+    [mode, turn.entries],
+  );
   const places = useContext(RunsAtContext);
   const pdfThread = useContext(PdfContext);
   // Each drawn entry with its index in the conversation's entries.
@@ -1727,6 +1773,7 @@ const TurnView = memo(function TurnView(props: TurnViewProps): ReactElement | nu
     folder: props.folder,
     tempRoot: props.tempRoot,
     refusal: tool === refused?.entry ? refused.refusal : null,
+    notAllowed: notAllowed.has(tool),
     allowed: props.turnMarks?.allowed.get(tool.id),
     denied: props.turnMarks?.denied.get(tool.id),
     asking: props.askCalls?.has(tool.id) === true,
@@ -1740,6 +1787,16 @@ const TurnView = memo(function TurnView(props: TurnViewProps): ReactElement | nu
     if (launchRun !== undefined && entry.kind === 'tool') {
       i += 1;
       pushBlock(at, launchRun, entry);
+      continue;
+    }
+    const draft = entry.kind === 'tool' ? draftOf(entry) : null;
+    if (entry.kind === 'tool' && draft !== null) {
+      i += 1;
+      items.push(
+        <EntryAnchor key={at} at={at}>
+          <GmailDraftCard entry={entry} draft={draft} />
+        </EntryAnchor>,
+      );
       continue;
     }
     if (entry.kind === 'tool' && entry.ask !== undefined) {
@@ -1763,6 +1820,7 @@ const TurnView = memo(function TurnView(props: TurnViewProps): ReactElement | nu
         if (
           next.entry.kind !== 'tool' ||
           next.entry.ask !== undefined ||
+          draftOf(next.entry) !== null ||
           (rows.length > 0 && before?.has(next.at) === true) ||
           (mode === 'work' && launchBlock(next.entry, next.at) !== undefined)
         )
@@ -2725,6 +2783,8 @@ export const ChatThread = memo(function ChatThread(props: ChatThreadProps): Reac
     () => ({ names: pdfNamesKept, started: pdfStarted, running: pdfRunning, session: pdfSession, onRead: onReadPdf }),
     [pdfNamesKept, pdfStarted, pdfRunning, pdfSession, onReadPdf],
   );
+  const hasDraft = useMemo(() => entries.some((entry) => entry.kind === 'tool' && draftOf(entry) !== null), [entries]);
+  const threadDrafts = useThreadDrafts(pdfSession, hasDraft);
   const agentHandlers = props.agentHandlers;
   const openAgent = props.openAgent ?? null;
   const marksOpen = props.agentMarksOpen ?? null;
@@ -2877,7 +2937,9 @@ export const ChatThread = memo(function ChatThread(props: ChatThreadProps): Reac
         <JumpContext.Provider value={threadJump}>
           <SubagentRowsContext.Provider value={subagentsById}>
             <RunHelpersContext.Provider value={helpersByRun}>
-              <PdfContext.Provider value={threadPdf}>{thread}</PdfContext.Provider>
+              <PdfContext.Provider value={threadPdf}>
+                <GmailDraftsContext.Provider value={threadDrafts}>{thread}</GmailDraftsContext.Provider>
+              </PdfContext.Provider>
             </RunHelpersContext.Provider>
           </SubagentRowsContext.Provider>
         </JumpContext.Provider>

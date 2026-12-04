@@ -49,6 +49,9 @@ import {
   type AttachmentInput,
 } from './attachment-rule.js';
 import { parseSlash, refusedName, startsWithSlash } from './commands.js';
+import { isCallId } from './gmail-account/drafts.js';
+import type { GmailSendInput, GmailSwitchesInput } from './gmail-account/types.js';
+import { safeId } from './permission-log.js';
 import { isProviderId, isSearchProviderId } from './providers/settings.js';
 import type { ProviderId, ProviderSelectionInput } from './providers/types.js';
 import { chatRouteError } from './route-errors.js';
@@ -480,6 +483,8 @@ export function queuePatchInput(body: unknown): QueuePatchInput {
 
 export type InteractionAnswerInput =
   | { optionId: string; note?: string }
+  /** Chat: a web card's answer. `always` also turns the Gmail setting "Ask before web search" off. */
+  | { web: 'allow' | 'always' | 'deny' }
   /** "Never allow" on a command card: the scope of words the card offered. */
   | { never: 'short' | 'exact' }
   | { decision: 'approved' | 'rejected'; feedback?: string }
@@ -548,6 +553,13 @@ export function interactionInput(body: unknown): InteractionAnswerInput {
     const record = exactBody(body, { never: 'string' }, ['never']);
     if (record.never !== 'short' && record.never !== 'exact') throw bad('Field "never" must be "short" or "exact".');
     return { never: record.never };
+  }
+  if (typeof body === 'object' && body !== null && Object.hasOwn(body, 'web')) {
+    const record = exactBody(body, { web: 'string' }, ['web']);
+    if (record.web !== 'allow' && record.web !== 'always' && record.web !== 'deny') {
+      throw bad('Field "web" must be "allow", "always" or "deny".');
+    }
+    return { web: record.web };
   }
   if (typeof body === 'object' && body !== null && Object.hasOwn(body, 'mcp')) {
     const record = exactBody(body, { mcp: 'string', values: 'array' }, ['mcp']);
@@ -865,4 +877,57 @@ export function providerSelectionInput(body: unknown): ProviderSelectionInput {
   if (input.search === undefined && input.firecrawl === undefined)
     throw bad('Field "search" or "firecrawl" is required.');
   return input;
+}
+
+/** `PUT /api/gmail/switches`: `{useInChat?, useInWork?, askBeforeWeb?}`, each a boolean, at least one. */
+export function gmailSwitchesInput(body: unknown): GmailSwitchesInput {
+  const record = exactBody(body, { useInChat: 'boolean', useInWork: 'boolean', askBeforeWeb: 'boolean' }, []);
+  const input: GmailSwitchesInput = {};
+  if (Object.hasOwn(record, 'useInChat')) input.useInChat = record.useInChat as boolean;
+  if (Object.hasOwn(record, 'useInWork')) input.useInWork = record.useInWork as boolean;
+  if (Object.hasOwn(record, 'askBeforeWeb')) input.askBeforeWeb = record.askBeforeWeb as boolean;
+  if (input.useInChat === undefined && input.useInWork === undefined && input.askBeforeWeb === undefined) {
+    throw bad('Field "useInChat", "useInWork" or "askBeforeWeb" is required.');
+  }
+  return input;
+}
+
+const GMAIL_FIELD_MAX = 2_000;
+const GMAIL_BODY_MAX = 100_000;
+
+/** `POST …/drafts/:call/send`: `{to, cc?, subject, body, threadId?}`; the addresses are checked by the Gmail service. */
+export function gmailSendInput(body: unknown): GmailSendInput {
+  const record = exactBody(
+    body,
+    { to: 'string', cc: 'string', subject: 'string', body: 'string', threadId: 'string' },
+    ['to', 'subject', 'body'],
+  );
+  const to = record.to as string;
+  const subject = record.subject as string;
+  const text = record.body as string;
+  if (to.trim() === '') throw bad('Field "to" is empty.');
+  if (to.length > GMAIL_FIELD_MAX || subject.length > GMAIL_FIELD_MAX) throw bad('A field is too long.');
+  if (text.length > GMAIL_BODY_MAX) throw new ApiError('E_PAYLOAD_TOO_LARGE', 'Too long. 100,000 characters at most.');
+  const input: GmailSendInput = { to, subject, body: text };
+  if (Object.hasOwn(record, 'cc')) {
+    const cc = record.cc as string;
+    if (cc.length > GMAIL_FIELD_MAX) throw bad('A field is too long.');
+    input.cc = cc;
+  }
+  if (Object.hasOwn(record, 'threadId') && (record.threadId as string) !== '')
+    input.threadId = record.threadId as string;
+  return input;
+}
+
+/** A Gmail draft route's `:id` and `:call`: a conversation id and a tool call id, else they name nothing. */
+export function gmailDraftParams(id: string | undefined, call: string | undefined): { id: string; call: string } {
+  if (id === undefined || !safeId(id)) throw ApiError.notFound('No such conversation.');
+  if (call === undefined || !isCallId(call)) throw ApiError.notFound('No such draft.');
+  return { id, call };
+}
+
+/** A conversation id that can name a file, else it names nothing. */
+export function gmailConversationParam(id: string | undefined): string {
+  if (id === undefined || !safeId(id)) throw ApiError.notFound('No such conversation.');
+  return id;
 }

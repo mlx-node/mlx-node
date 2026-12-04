@@ -84,6 +84,7 @@ import {
   type AgentCommand,
   type AppWorkflow,
 } from '../commands.js';
+import type { GmailSource } from '../gmail-account/source.js';
 import {
   ensureChatDirs,
   ensureWorkProcessDir,
@@ -123,6 +124,7 @@ import {
   type ModelSwitch,
   type ModelThinking,
   type PermissionInteraction,
+  type WebInteraction,
   type RecapEnd,
   type RecapState,
   type RewindFileState,
@@ -182,6 +184,8 @@ import {
 import { appReadPdfPaths, installPdfTool, READ_PDF_WORKFLOW } from './pdf-tool.js';
 import {
   decideChatPermission,
+  entriesReadMail,
+  mailReadCall,
   noteAnswer,
   pdfLaunchRow,
   planAnswer,
@@ -191,13 +195,17 @@ import {
   requestTarget,
   accessOf,
   causeOutcome,
+  gmailCall,
   shellCommand,
   showableWhole,
   shownCut,
+  webDeniedNote,
+  webInteraction,
+  type WebAsk,
   turnOutcome,
+  workGmailAnswer,
   workInteraction,
   type PdfFacts,
-  type PermissionAnswer,
   type TurnEndCause,
 } from './permissions.js';
 import {
@@ -211,6 +219,8 @@ import {
   type ChatPromptSkills,
   type ChatWebEnv,
   chatSessionParams,
+  GMAIL_SERVER_NAME,
+  type GmailServerInput,
   initializeParams,
   loadSessionParams,
   NO_WEB,
@@ -642,6 +652,8 @@ export interface AgentHostListener {
   onModeWithdrawn?(sessionId: string, mark: AllowedMark): void;
   /** Work: a never-allow rule denied a call with no card; `noted`: the agent got the rule's note and goes on. */
   onRuleDenied?(sessionId: string, denied: RuleDeny): void;
+  /** Chat: the user did not allow a web call of a conversation that read mail; the agent got `note` and goes on. */
+  onWebDenied?(sessionId: string, note: string): void;
 }
 
 export interface AgentHostOptions {
@@ -657,6 +669,10 @@ export interface AgentHostOptions {
   machine?: MachineFacts;
   /** Chat: how the agent starts the web tool server. */
   webServer?: { command: string; script: string };
+  /** Gmail: whether a session of this mode gets `mlx_gmail`, its token file, and a fresh token before a start. */
+  gmail?: GmailSource;
+  /** How the agent starts `mlx_gmail` (the app's Node and the server script). */
+  gmailServer?: { command: string; script: string };
   extraCaCerts?: string;
   /** Work: the Control Panel's environment. */
   baseEnv?: NodeJS.ProcessEnv;
@@ -814,6 +830,8 @@ interface TurnRecord {
   model: ModelSwitch | null;
   /** Calls allowed in this turn since the user's last allow; Auto counts a call at its decision. */
   approvals: number;
+  /** Chat: `mlx_gmail` calls approved in this turn, apart from `approvals`. */
+  gmailApprovals: number;
   /** Goes up at each allow by the user: a count given back after it would be counted twice. */
   approvalEpoch: number;
   /** Chat only. */
@@ -878,6 +896,12 @@ interface HostSession {
   ledgerDirty: boolean;
   /** The `mlx_web` keys this session's server was started with: a key failure it reports is about these keys. */
   web: ChatWebEnv;
+  /** The session was started or loaded with `mlx_gmail`: its calls are allowed with no card. */
+  gmail: boolean;
+  /** The key of this session's `mlx_gmail`; revoked when the session goes, loads again, or the agent exits. */
+  gmailKey: string | null;
+  /** Chat: Gmail search or read results are in the session's context (this run, or its entries on disk). */
+  mailRead: boolean;
   turn: TurnRecord | null;
   interactions: Map<string, OpenInteraction>;
   /** Work: providers whose key was already reported printed in this session. */
@@ -1057,7 +1081,8 @@ export class AgentHost {
   private readonly sessions = new Map<string, HostSession>();
   /** Every `server_status ready` seen, keyed by session id, from before the session reply on. */
   private readonly readyServers = new Map<string, Set<string>>();
-  private readonly readyWaiters = new Map<string, Array<() => void>>();
+  /** Each waiter answers whether it is done; one not done yet stays for the next server. */
+  private readonly readyWaiters = new Map<string, Array<() => boolean>>();
   private readonly exitWaiters = new Set<ExitWaiter>();
   /**
    * Work: by folder (its path with each part folded), the calls that run there. Every session and turn on the folder
@@ -1078,6 +1103,8 @@ export class AgentHost {
   private readonly questionCalls = new WeakMap<TurnRecord | WakeRecord, number>();
   /** Work: the agent's own request behind each open question card; its texts are the reply's keys. */
   private readonly questionRequests = new WeakMap<Interaction, QuestionRequest>();
+  /** Chat: the call each open web card is about. */
+  private readonly webAsks = new WeakMap<Interaction, WebAsk>();
   /** Work: the words a never-allow answer to an open command card would keep, as the command holds them. */
   private readonly neverOffers = new WeakMap<Interaction, NeverOffer>();
   /** Work: never-allow rule hits of each typed turn, wake turn or run so far. */
@@ -1620,7 +1647,7 @@ export class AgentHost {
     this.clearIdle();
     this.activityNow(session);
     try {
-      await this.opts.providers.settled();
+      await this.prepared();
       const ready = await this.ensureLoaded(session, load, record, () => false);
       if (ready === null) return 'failed';
       if ('refused' in ready) throw new AgentHostError(ready.refused);
@@ -1670,28 +1697,36 @@ export class AgentHost {
       for (const runId of s.runs.keys()) void this.stopRunAs(s.id, runId, 'engine');
   }
 
+  /** The provider keys are known and, while Gmail is on for this mode, its endpoint is up and its token fresh. */
+  private async prepared(): Promise<void> {
+    await this.opts.providers.settled();
+    await this.opts.gmail?.fresh();
+  }
+
   /** Starts the process if needed. Resolves when the self-check passed. */
   async start(): Promise<void> {
     await this.ensureRunning();
   }
 
   async createSession(input: CreateInput): Promise<CreatedSession> {
-    await this.opts.providers.settled();
+    await this.prepared();
     const running = await this.ensureRunning(undefined, true);
     this.clearIdle();
     if (!running.models.some((m) => m.modelId === input.modelId)) throw new AgentHostError('model-unavailable');
     const cwd = await this.sessionCwd(input.cwd);
     const web = this.sessionWeb();
+    const gmail = this.sessionGmail();
     const ledgerFile = this.newLedgerFile();
     let reply: ReturnType<typeof readSessionReply>;
     saveLedgerFile(ledgerFile, []);
     this.sessionsNew += 1;
     try {
-      const params = this.newParams(running, cwd, input.modelId, web, ledgerFile);
+      const params = this.newParams(running, cwd, input.modelId, web, ledgerFile, gmail);
       reply = readSessionReply(await this.call(running, 'session/new', params, ACP_TIMEOUTS['session/new']));
       if (reply.sessionId === null) throw new AgentHostError('agent-protocol-error');
     } catch (error) {
       removeLedgerFile(ledgerFile);
+      this.opts.gmail?.revokeKey(gmail?.key ?? null);
       throw error;
     } finally {
       this.sessionsNew -= 1;
@@ -1700,6 +1735,8 @@ export class AgentHost {
     const session = this.register(reply.sessionId, cwd, input.modelId, false, ledgerFile);
     session.models = { start: input.modelId, heard: input.modelId };
     session.web = web;
+    session.gmail = gmail !== null;
+    session.gmailKey = gmail?.key ?? null;
     session.efforts = reply.efforts;
     session.effort = reply.effort;
     session.creating = true;
@@ -1752,6 +1789,7 @@ export class AgentHost {
       recorded: null,
       model: null,
       approvals: 0,
+      gmailApprovals: 0,
       approvalEpoch: 0,
       capTimer: null,
       capLeft: null,
@@ -1987,13 +2025,52 @@ export class AgentHost {
   }
 
   /**
+   * Chat: the user's answer to a web card. `allow`: `allow-once` (the `mlx_web` server still checks a fetch address
+   * against the ledger); `deny`: `reject-once` with the note that the user did not allow it, so the turn goes on.
+   */
+  answerWeb(sessionId: string, interactionId: string, choice: 'allow' | 'deny'): void {
+    const session = this.sessions.get(sessionId);
+    const open = session?.interactions.get(interactionId);
+    if (session === undefined || open === undefined || open.interaction.kind !== 'web') {
+      throw new InteractionError('not-found');
+    }
+    if (choice === 'deny') {
+      this.denyWeb(session, interactionId, open, 'answered');
+      return;
+    }
+    if (session.ledgerDirty) this.saveLedger(session);
+    this.settleInteraction(session, interactionId, ALLOW_ONCE_ANSWER, 'answered');
+  }
+
+  /** Chat: the web card is answered "not allowed": the agent skips the call, reads the note and goes on. */
+  private denyWeb(
+    session: HostSession,
+    interactionId: string,
+    open: OpenInteraction,
+    reason: 'answered' | 'expired',
+  ): void {
+    const ask = this.webAsks.get(open.interaction);
+    const note = ask === undefined ? null : webDeniedNote(ask.tool);
+    const answer = note === null ? null : noteAnswer(REJECT_ONCE_OPTION_ID, note);
+    if (note === null || answer === null) {
+      this.settleInteraction(session, interactionId, open.withdrawn, reason);
+      return;
+    }
+    this.settleInteraction(session, interactionId, answer, reason);
+    this.opts.listener?.onWebDenied?.(session.id, note);
+  }
+
+  /**
    * Nobody can answer (the window is gone): every open permission request is denied, which ends a typed turn that
-   * owns it as `denied`, and every open plan is withdrawn.
+   * owns it as `denied`, a Chat web card is denied with its note (the answer goes on without it), and every open plan
+   * is withdrawn.
    */
   denyOpen(): void {
     for (const session of this.sessions.values()) {
       for (const [id, open] of session.interactions) {
-        if (open.interaction.kind === 'permission') {
+        if (open.interaction.kind === 'web') {
+          this.denyWeb(session, id, open, 'expired');
+        } else if (open.interaction.kind === 'permission') {
           const deny = open.interaction.options.some((o) => o.optionId === REJECT_ONCE_OPTION_ID);
           this.recordDenied(session, open.owner);
           const result = deny ? { outcome: { outcome: 'selected', optionId: REJECT_ONCE_OPTION_ID } } : open.withdrawn;
@@ -2320,7 +2397,7 @@ export class AgentHost {
     const caller: OpRecord = { kind: 'rewind', sent: false, stopping: false };
     this.clearIdle();
     try {
-      await this.opts.providers.settled();
+      await this.prepared();
       const loaded = await this.ensureLoaded(session, load, caller, () => false);
       if (loaded === null) throw new AgentHostError('agent-crashed');
       if ('refused' in loaded) throw new AgentHostError(loaded.refused);
@@ -2370,7 +2447,7 @@ export class AgentHost {
     this.clearIdle();
     this.emitState();
     try {
-      await this.opts.providers.settled();
+      await this.prepared();
       const running = await this.ensureRunning(op);
       const cwd = session.cwd !== '' ? session.cwd : await this.sessionCwd(this.mode === 'chat' ? undefined : '');
       const params = {
@@ -2442,6 +2519,7 @@ export class AgentHost {
     const session = this.sessions.get(sessionId);
     if (this.mode !== 'chat' || session === undefined) return;
     session.ledger = new AddressLedger();
+    session.mailRead = false;
     this.seedLedger(session, entries);
   }
 
@@ -2650,6 +2728,8 @@ export class AgentHost {
     const crashed = !exit.asked || protocolError;
     if (this.running === null) this.engineLost = false;
     for (const s of this.sessions.values()) {
+      // Its `mlx_gmail` went with the agent.
+      this.setGmailKey(s, null);
       this.endCompaction(s);
       this.endHookRun(s);
       if (s.recap !== null) this.endRecap(s, s.recap, 'failed');
@@ -2882,6 +2962,9 @@ export class AgentHost {
       ledgerFile,
       ledgerDirty: false,
       web: NO_WEB,
+      gmail: false,
+      gmailKey: null,
+      mailRead: false,
       turn: null,
       interactions: new Map(),
       printed: new Set(),
@@ -2924,6 +3007,7 @@ export class AgentHost {
       if (session.recap?.timer != null) clearTimeout(session.recap.timer);
       clearStopTimers(session);
       clearRunStateTimers(session);
+      this.setGmailKey(session, null);
     }
     for (const [child, parent] of this.children) if (parent === session) this.children.delete(child);
     this.watches?.dropSession(sessionId);
@@ -2950,6 +3034,7 @@ export class AgentHost {
 
   private seedLedger(session: HostSession, entries: readonly TranscriptEntry[] | undefined): void {
     if (this.mode !== 'chat' || entries === undefined) return;
+    if (entriesReadMail(entries)) session.mailRead = true;
     for (const entry of entries) {
       if (entry.kind === 'user') session.ledger.addUserText(entry.text);
       else if (entry.kind === 'tool' && entry.output !== undefined && isWebToolName(entry.name)) {
@@ -2980,12 +3065,29 @@ export class AgentHost {
     return this.mode === 'chat' ? this.opts.providers.chatWeb() : NO_WEB;
   }
 
+  /** `mlx_gmail` for a session that starts or loads now, with a new key, or null while Gmail is off for this mode. */
+  private sessionGmail(): GmailServerInput | null {
+    const gmail = this.opts.gmail;
+    const server = this.opts.gmailServer;
+    if (gmail === undefined || server === undefined || !gmail.serves(this.mode) || gmail.endpoint === '') return null;
+    const key = gmail.issueKey(this.mode);
+    if (key === null) return null;
+    return { ...server, endpoint: gmail.endpoint, key, extraCaCerts: this.opts.extraCaCerts };
+  }
+
+  /** The session's `mlx_gmail` key now; the one it had is revoked. */
+  private setGmailKey(session: HostSession, key: string | null): void {
+    if (session.gmailKey !== key) this.opts.gmail?.revokeKey(session.gmailKey);
+    session.gmailKey = key;
+  }
+
   private newParams(
     running: Running,
     cwd: string,
     modelId: string,
     web: ChatWebEnv,
     ledgerFile: string | null,
+    gmail: GmailServerInput | null,
   ): Record<string, unknown> {
     this.machine ??= this.opts.machine ?? machineFacts();
     const about = aboutSession({
@@ -3007,6 +3109,7 @@ export class AgentHost {
         pluginDirs,
         about,
         helpSkill: pluginDirs.includes(help) ? join(help, ...HELP_SKILL_FILE.split('/')) : null,
+        gmail,
       });
     }
     if (this.opts.chatSkills === undefined || this.opts.webServer === undefined || ledgerFile === null) {
@@ -3022,6 +3125,7 @@ export class AgentHost {
       about,
       pluginDir: pluginDir(this.opts.paths, CHAT_SKILL_PLUGIN),
       ledgerFile,
+      gmail,
     });
   }
 
@@ -3039,7 +3143,7 @@ export class AgentHost {
     soft = false,
   ): Promise<GuardResult> {
     let mcpReady = false;
-    if (this.mode === 'chat') mcpReady = await this.waitReady(session.id);
+    if (this.mode === 'chat') mcpReady = await this.waitReady(session.id, sessionServers(session));
     let info: SessionInfoFacts | null = null;
     try {
       const params = { sessionId: session.id };
@@ -3060,6 +3164,7 @@ export class AgentHost {
       reply,
       info,
       mcpReady,
+      mcpServers: sessionServers(session).length,
       requestedModelId: modelId,
       cwd: session.cwd,
     });
@@ -3091,8 +3196,9 @@ export class AgentHost {
     return result;
   }
 
-  private waitReady(sessionId: string): Promise<boolean> {
-    if (this.readyServers.get(sessionId)?.has(WEB_SERVER_NAME)) return Promise.resolve(true);
+  private waitReady(sessionId: string, names: readonly string[]): Promise<boolean> {
+    const ready = (): boolean => names.every((name) => this.readyServers.get(sessionId)?.has(name) === true);
+    if (ready()) return Promise.resolve(true);
     return new Promise((resolve) => {
       let finished = false;
       const finish = (value: boolean): void => {
@@ -3106,7 +3212,11 @@ export class AgentHost {
       const onExit = (): void => finish(false);
       this.exitWaiters.add(onExit);
       const waiters = this.readyWaiters.get(sessionId) ?? [];
-      waiters.push(() => finish(true));
+      waiters.push(() => {
+        if (!ready()) return false;
+        finish(true);
+        return true;
+      });
       this.readyWaiters.set(sessionId, waiters);
     });
   }
@@ -3123,8 +3233,14 @@ export class AgentHost {
     if (!running.models.some((m) => m.modelId === load.modelId)) throw new AgentHostError('model-unavailable');
     const web = this.sessionWeb();
     session.web = web;
+    const gmail = this.sessionGmail();
+    session.gmail = gmail !== null;
+    this.setGmailKey(session, gmail?.key ?? null);
     this.saveLedger(session);
-    const params = loadSessionParams(this.newParams(running, cwd, load.modelId, web, session.ledgerFile), session.id);
+    const params = loadSessionParams(
+      this.newParams(running, cwd, load.modelId, web, session.ledgerFile, gmail),
+      session.id,
+    );
     let answer: unknown;
     if (soft) {
       const call = running.process.client.start('session/load', params, null);
@@ -3287,7 +3403,7 @@ export class AgentHost {
     });
     const prepare = async (): Promise<Running | TurnResult> => {
       try {
-        await this.opts.providers.settled();
+        await this.prepared();
         for (let attempt = 0; ; attempt++) {
           const loaded = await this.ensureLoaded(session, load, turn, () => turn.recorded !== null);
           if (loaded === null || turn.recorded !== null) return unsent({ outcome: causeOutcome(turn.recorded!) });
@@ -3583,7 +3699,7 @@ export class AgentHost {
 
   private async runCompact(session: HostSession, op: OpRecord, load: LoadInput): Promise<CompactOutcome> {
     try {
-      await this.opts.providers.settled();
+      await this.prepared();
       let running: Running | null = null;
       for (let attempt = 0; running === null; attempt++) {
         const loaded = await this.ensureLoaded(session, load, op, () => op.stopping);
@@ -3617,7 +3733,7 @@ export class AgentHost {
     input: RewindInput,
   ): Promise<RewindHostEnd> {
     try {
-      await this.opts.providers.settled();
+      await this.prepared();
       const loaded = await this.ensureLoaded(session, load, op, () => false);
       if (loaded === null) return { outcome: 'stopped' };
       if ('refused' in loaded) return { outcome: 'failed', failure: loaded.refused };
@@ -3679,7 +3795,7 @@ export class AgentHost {
   private async runRecap(session: HostSession, wait: RecapWait, load: LoadInput): Promise<void> {
     const gone = (): boolean => session.recap !== wait;
     try {
-      await this.opts.providers.settled();
+      await this.prepared();
       let running: Running | null = null;
       for (let attempt = 0; running === null; attempt++) {
         if (gone()) return;
@@ -4219,10 +4335,11 @@ export class AgentHost {
         this.readyServers.set(status.sessionId, set);
       }
       set.add(status.name);
-      if (status.name === WEB_SERVER_NAME) {
-        const waiters = this.readyWaiters.get(status.sessionId) ?? [];
-        this.readyWaiters.delete(status.sessionId);
-        for (const w of waiters) w();
+      const waiters = this.readyWaiters.get(status.sessionId);
+      if (waiters !== undefined) {
+        const left = waiters.filter((w) => !w());
+        if (left.length === 0) this.readyWaiters.delete(status.sessionId);
+        else this.readyWaiters.set(status.sessionId, left);
       }
       return;
     }
@@ -4441,11 +4558,11 @@ export class AgentHost {
   }
 
   /**
-   * `mlx_web` of a Chat session stopped after it was ready. The agent never restarts it inside the process, so every
+   * `mlx_web` (or `mlx_gmail`) of a Chat session stopped after it was ready. The agent never restarts it inside the process, so every
    * later web call of that session would fail: the host goes stale, and the new process gets `mlx_web` back at load.
    */
   private webServerLost(sessionId: string, name: string): void {
-    if (this.mode !== 'chat' || name !== WEB_SERVER_NAME) return;
+    if (this.mode !== 'chat' || !sessionServers(this.sessions.get(sessionId)).includes(name)) return;
     const ready = this.readyServers.get(sessionId);
     if (ready?.has(name) !== true) return;
     ready.delete(name);
@@ -4460,7 +4577,7 @@ export class AgentHost {
         this.cancelUnknownTurns();
         return { result: { outcome: { outcome: 'cancelled' } } };
       }
-      if (this.mode === 'chat') return { result: { outcome: this.chatPermission(req) } };
+      if (this.mode === 'chat') return { result: await this.chatPermission(req) };
       return { result: await this.workPermission(proc, req) };
     }
     if (method === '_x.ai/exit_plan_mode') {
@@ -4488,17 +4605,38 @@ export class AgentHost {
     queueMicrotask(() => queueMicrotask(() => this.cancelTurn(session, cause)));
   }
 
-  private chatPermission(req: PermissionRequest): PermissionAnswer {
+  /**
+   * The reply to a Chat permission request: `{outcome}`, or the user's answer to a web card ({@link chatWebAsk}).
+   */
+  private chatPermission(req: PermissionRequest): Record<string, unknown> | Promise<unknown> {
     const session = this.sessions.get(req.sessionId);
+    const web = session?.web;
     const decision = decideChatPermission(req, {
       sessionGuarded: session?.guarded === true && session.turn !== null,
       approvals: session?.turn?.approvals ?? 0,
+      gmailApprovals: session?.turn?.gmailApprovals ?? 0,
+      mailRead: session?.mailRead === true,
+      askBeforeWeb: this.opts.gmail?.asksBeforeWeb() ?? true,
+      web: {
+        search: web === undefined || web.searchKey === '' ? 'none' : web.searchProvider,
+        fetch: web === undefined || web.fetchKey === '' ? 'none' : web.fetchProvider,
+      },
     });
     if (decision.kind === 'approve') {
-      if (session?.turn != null) session.turn.approvals += 1;
+      if (session?.turn != null) {
+        if (gmailCall(req) !== null) session.turn.gmailApprovals += 1;
+        else session.turn.approvals += 1;
+        // From the approval on, the result can be in the context: no later web call may carry it out unasked.
+        if (mailReadCall(req)) session.mailRead = true;
+      }
       if (session?.ledgerDirty === true) this.saveLedger(session);
-      return decision.answer;
+      return { outcome: decision.answer };
     }
+    if (decision.kind === 'ask' && session?.turn != null) {
+      session.turn.approvals += 1;
+      return this.chatWebAsk(session, session.turn, req, decision.ask);
+    }
+    if (decision.kind === 'ask') return PERMISSION_CANCELLED;
     if (session?.turn != null) {
       if (session.turn.recorded === null) session.turn.recorded = decision.cause;
       if (decision.cancelTurn) this.cancelTurnLater(session, decision.cause);
@@ -4514,7 +4652,31 @@ export class AgentHost {
         }),
       );
     }
-    return decision.answer;
+    return { outcome: decision.answer };
+  }
+
+  /**
+   * Chat: a web call of a conversation that read mail opens a card owned by the typed turn and waits for the user
+   * ({@link answerWeb}). Nothing allows it by default: Stop, the turn's cap, the session going, the process stopping
+   * and the agent no longer waiting withdraw it (`cancelled`); no window for {@link denyOpen} denies it with the note.
+   * Each call opens its own card.
+   */
+  private chatWebAsk(session: HostSession, turn: TurnRecord, req: PermissionRequest, ask: WebAsk): Promise<unknown> {
+    const interaction: WebInteraction = {
+      ...webInteraction(randomUUID(), req.toolCallId, ask, this.cardNeedles()),
+      openedAt: this.now(),
+    };
+    this.webAsks.set(interaction, ask);
+    return this.openInteraction(
+      session,
+      interaction,
+      PERMISSION_CANCELLED,
+      { kind: 'turn', turn },
+      {
+        session: session.id,
+        id: req.toolCallId,
+      },
+    );
   }
 
   /**
@@ -4528,6 +4690,8 @@ export class AgentHost {
     if (session === undefined || owner === null || !this.asks(proc, session, owner)) {
       return Promise.resolve(PERMISSION_CANCELLED);
     }
+    const gmail = workGmailAnswer(req, session.gmail);
+    if (gmail !== null) return Promise.resolve({ outcome: gmail });
     const requester = req.requester;
     const elsewhere = requester !== null && folderKey(requester.cwd) !== folderKey(session.cwd);
     // A helper in another folder names its paths from there.
@@ -5498,6 +5662,11 @@ function keyOf(web: ChatWebEnv, provider: ProviderId): string {
   if (web.searchProvider === provider) return web.searchKey;
   if (web.fetchProvider === provider) return web.fetchKey;
   return '';
+}
+
+/** The MCP servers a Chat session was given: `mlx_web`, and `mlx_gmail` while Gmail was on. */
+function sessionServers(session: HostSession | undefined): string[] {
+  return session?.gmail === true ? [WEB_SERVER_NAME, GMAIL_SERVER_NAME] : [WEB_SERVER_NAME];
 }
 
 function isWebToolName(name: string): boolean {

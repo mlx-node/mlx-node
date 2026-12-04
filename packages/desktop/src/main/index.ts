@@ -16,7 +16,7 @@
  * debounced.
  */
 
-import { lstatSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -43,6 +43,7 @@ import electronUpdater from 'electron-updater';
 import { APP_ID, APP_NAME, DATA_DIR_NAME } from '../app-name.js';
 import { createCliLauncher, type DesktopCliConfig } from '../cli-launcher.js';
 import { DESKTOP_QUIT_DEADLINE_MS } from '../control-panel/shutdown-timings.js';
+import { GOOGLE_CLIENT_FILE, googleClientEnv, parseGoogleClientFile } from '../google-client.js';
 import { createPanelLedger, ledgerFileName, sweepLedger, type PanelLedger } from '../panel-ledger.js';
 import {
   collectAgentUpdateResult,
@@ -528,6 +529,17 @@ function wire(): void {
   );
 }
 
+/** The packaged app's Gmail client (`google-client.ts`); null in dev, where the shell's variables pass through. */
+function bundledGoogleClient(): Record<string, string> | null {
+  if (!app.isPackaged) return null;
+  try {
+    const values = parseGoogleClientFile(readFileSync(join(process.resourcesPath, GOOGLE_CLIENT_FILE), 'utf8'));
+    return values === null ? null : googleClientEnv(values);
+  } catch {
+    return null;
+  }
+}
+
 async function bootstrap(): Promise<void> {
   const isDarwin = process.platform === 'darwin';
   const isLinux = process.platform === 'linux';
@@ -787,6 +799,7 @@ async function bootstrap(): Promise<void> {
         windowsStore,
         extraCaBundlePath,
         desktopCli: JSON.stringify(cliConfig),
+        googleClient: bundledGoogleClient(),
       }),
       onLog: (stream, line) => {
         if (stream === 'stderr') console.error(`[mlx] control panel: ${line}`);
@@ -821,6 +834,17 @@ async function bootstrap(): Promise<void> {
       },
       show: (path) => {
         if (!quitting) shell.showItemInFolder(path);
+      },
+    },
+    gmail: {
+      open: (url) => {
+        if (quitting) return;
+        void shell.openExternal(url).catch((error: unknown) => {
+          console.error('[mlx] could not open the Google sign-in page:', error);
+        });
+      },
+      focus: () => {
+        if (!quitting) controlPanel?.show();
       },
     },
     record: (row) => ledger.record(row),

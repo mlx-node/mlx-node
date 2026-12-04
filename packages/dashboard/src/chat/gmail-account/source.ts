@@ -1,0 +1,26 @@
+/** What the agent hosts need from Gmail. Every member but `fresh` reads memory only. */
+
+import type { ChatMode } from '../types.js';
+
+export interface GmailSource {
+  /** `mlx_gmail` goes into this mode's new and loaded sessions: connected, can read, and on for the mode. */
+  serves(mode: ChatMode): boolean;
+  /** The host's socket path or pipe `mlx_gmail` asks for reads; '' until it is listening. */
+  readonly endpoint: string;
+  /** A new key for one session of `mode` (its `mlx_gmail` env), or null while Gmail is off for it. */
+  issueKey(mode: ChatMode): string | null;
+  /** The session's `mlx_gmail` is gone: its key reads nothing more. */
+  revokeKey(key: string | null): void;
+  /**
+   * Before a session starts or loads: the endpoint is up, and a token with less than 10 minutes left is replaced
+   * first (bounded, never throws).
+   */
+  fresh(): Promise<void>;
+  /** Redaction needles: the refresh and access tokens, current and replaced, and the client secret. */
+  secretNeedles(): string[];
+  /**
+   * Chat: a web call of a conversation that read mail waits for the user (the setting "Ask before web search"; on by
+   * default, and again after Disconnect).
+   */
+  asksBeforeWeb(): boolean;
+}

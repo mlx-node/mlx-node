@@ -1667,7 +1667,12 @@ describe('the interaction answer input', () => {
     });
     expect(interactionInput({ never: 'short' })).toEqual({ never: 'short' });
     expect(interactionInput({ never: 'exact' })).toEqual({ never: 'exact' });
+    for (const web of ['allow', 'always', 'deny'] as const) expect(interactionInput({ web })).toEqual({ web });
     for (const body of [
+      { web: 'once' },
+      { web: true },
+      { web: 'allow', optionId: 'allow-once' },
+      { web: 'deny', note: 'x' },
       { never: 'all' },
       { never: 1 },
       { never: 'short', optionId: 'reject-once' },

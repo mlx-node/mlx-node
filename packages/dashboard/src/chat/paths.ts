@@ -3,8 +3,10 @@
  * text, except `web-ledger/`, which holds the web addresses of live Chat sessions, `composer/<id>.json`, which holds
  * the messages the user queued (with their files) until they are sent, `never-allow.json`, which holds the words of
  * the commands the user never allows in a Work folder, `scratch-folders.json`, which holds the paths of the folders
- * Work without a folder made, and `pdf-stage/` and `work-pdf/`, which hold the page images of the PDFs the PDF tool
- * reads; any other chat text is written only by the agent, into its own home `chat-agent/`.
+ * Work without a folder made, `pdf-stage/` and `work-pdf/`, which hold the page images of the PDFs the PDF tool
+ * reads, `gmail.json`, which holds the Gmail account address, and `gmail-drafts/`, which holds the To line of each
+ * draft the user sent, with what was sent; any other chat text is written only by the agent, into its own home
+ * `chat-agent/`. No Google token is ever written here: `gmail/` holds only the local socket `mlx_gmail` asks.
  */
 
 import { randomUUID } from 'node:crypto';
@@ -57,6 +59,12 @@ export interface ChatPaths {
   pdfStage: string;
   /** Work: the pages the PDF tool reads, one folder per PDF id with its `meta.json`. */
   workPdf: string;
+  /** Gmail: the account, its scopes and the two switches (`gmail-account/settings.ts`). */
+  gmail: string;
+  /** Gmail: the 0700 folder of the local socket `mlx_gmail` asks for reads (`gmail-account/broker.ts`); no token. */
+  gmailBroker: string;
+  /** Gmail: one file per conversation with what became of its drafts (`gmail-account/drafts.ts`), mode 0600. */
+  gmailDrafts: string;
 }
 
 export function chatPaths(root: string = defaultChatRoot()): ChatPaths {
@@ -85,6 +93,9 @@ export function chatPaths(root: string = defaultChatRoot()): ChatPaths {
     scratchFolders: join(root, 'scratch-folders.json'),
     pdfStage: join(root, 'pdf-stage'),
     workPdf: join(root, 'work-pdf'),
+    gmail: join(root, 'gmail.json'),
+    gmailBroker: join(root, 'gmail'),
+    gmailDrafts: join(root, 'gmail-drafts'),
   };
 }
 

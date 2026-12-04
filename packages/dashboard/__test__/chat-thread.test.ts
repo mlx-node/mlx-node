@@ -343,7 +343,8 @@ describe('ChatThread: web call rows', () => {
     const toggles = allByRole(container, 'button').filter((b) => b.getAttribute('aria-expanded') === 'false');
     for (const toggle of toggles) act(() => toggle.click());
     let text = container.textContent ?? '';
-    expect(text).toContain(CHAT.readFailed);
+    expect(text).toContain(CHAT.pageNotOpened);
+    expect(text).not.toContain(CHAT.readFailed);
     expect(text).toContain(CHAT.refusedCall.arguments);
     expect(text).toContain(CHAT.outcomes['arguments-unreadable']);
     expect(text).not.toContain('User rejected');

@@ -82,6 +82,19 @@ import {
   handleReveal,
 } from './handlers/export.js';
 import { handleGithubAuth, handleGithubAuthRecheck, handleGithubRefs } from './handlers/github.js';
+import {
+  handleGmailAllowSend,
+  handleGmailConnect,
+  handleGmailConnectCancel,
+  handleGmailConnectOpen,
+  handleGmailDisconnect,
+  handleGmailDraftDiscard,
+  handleGmailDraftNotSent,
+  handleGmailDrafts,
+  handleGmailDraftSend,
+  handleGmailState,
+  handleGmailSwitches,
+} from './handlers/gmail.js';
 import { handleHealth } from './handlers/health.js';
 import { handleHost } from './handlers/host.js';
 import { handleIngest } from './handlers/ingest.js';
@@ -296,6 +309,18 @@ export const ROUTES: Route[] = [
   mainRoute('PUT', '/api/providers/:id/key', handleProviderKeyPut),
   mainRoute('DELETE', '/api/providers/:id/key', handleProviderKeyDelete),
   mainRoute('POST', '/api/providers/:id/validate', handleProviderValidate),
+  // Gmail routes call the Keychain, Google and a loopback listener, and hold the Gmail lock.
+  mainRoute('GET', '/api/gmail', handleGmailState),
+  mainRoute('POST', '/api/gmail/connect', handleGmailConnect),
+  mainRoute('POST', '/api/gmail/connect/open', handleGmailConnectOpen),
+  mainRoute('POST', '/api/gmail/connect/cancel', handleGmailConnectCancel),
+  mainRoute('POST', '/api/gmail/allow-send', handleGmailAllowSend),
+  mainRoute('PUT', '/api/gmail/switches', handleGmailSwitches),
+  mainRoute('POST', '/api/gmail/disconnect', handleGmailDisconnect),
+  mainRoute('GET', '/api/gmail/conversations/:id/drafts', handleGmailDrafts),
+  mainRoute('POST', '/api/gmail/conversations/:id/drafts/:call/send', handleGmailDraftSend),
+  mainRoute('POST', '/api/gmail/conversations/:id/drafts/:call/discard', handleGmailDraftDiscard),
+  mainRoute('POST', '/api/gmail/conversations/:id/drafts/:call/not-sent', handleGmailDraftNotSent),
   // gh runs as a child process and talks to the network, so its routes stay with the transport.
   mainRoute('GET', '/api/github/auth', handleGithubAuth),
   mainRoute('POST', '/api/github/auth/recheck', handleGithubAuthRecheck),

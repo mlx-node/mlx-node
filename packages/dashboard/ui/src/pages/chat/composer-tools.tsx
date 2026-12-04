@@ -1,4 +1,4 @@
-import { FileText, Folder, Globe, NotebookPen, Paperclip, Plus, SquareSlash } from 'lucide-react';
+import { FileText, Folder, Globe, Mail, NotebookPen, Paperclip, Plus, SquareSlash } from 'lucide-react';
 import { type ReactElement, useCallback, useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 
@@ -24,6 +24,11 @@ import { DashboardApiError, getJson, mutate } from '../../lib/api';
 import { CHAT, fill } from '../../lib/chat-strings';
 import type { ChatHostState, ChatMode, ThinkingLevel } from '../../lib/chat-types';
 import { formatBytes } from '../../lib/format';
+import { startGmailSignIn } from '../../lib/gmail-connect';
+import { GMAIL } from '../../lib/gmail-strings';
+import type { GmailState } from '../../lib/gmail-types';
+import { GMAIL_SETTINGS_PATH } from '../../lib/gmail-view';
+import { gmailPageView, gmailRow, type GmailRowView, storeText } from '../../lib/gmail-view';
 import { PROVIDERS } from '../../lib/providers-strings';
 import type { ProviderId, ProvidersResponse, ProviderState, SearchProviderId } from '../../lib/providers-types';
 import { CRAWLER_BODIES, type CrawlerValue, crawlerValue, SEARCH_IDS } from '../../lib/providers-view';
@@ -800,6 +805,84 @@ function CrawlerPanelView({ choices, work, pick }: CrawlerPanel & { choices: Cra
   );
 }
 
+/** A caption over the Gmail panel: what is wrong, or the switch that failed. */
+function gmailCaption(gmail: GmailState, error: string | null): Caption {
+  if (error !== null) return { text: error, tone: 'danger' };
+  const view = gmailPageView(gmail);
+  if (view === 'access-ended') return { text: GMAIL.endedText, tone: 'warning' };
+  if (view === 'keychain-error') return { text: storeText(GMAIL.draftKeychain), tone: 'warning' };
+  if (view === 'no-read') return { text: GMAIL.noReadTitle, tone: 'warning' };
+  return null;
+}
+
+/**
+ * The Gmail panel. Connected: On and Off for the whole app (both switches), the account, Gmail settings. Else Connect
+ * (or Connect again) and Gmail settings. A pick is busy until the live state shows it.
+ */
+function GmailPanel({ gmail, row, open }: { gmail: GmailState; row: GmailRowView; open: boolean }): ReactElement {
+  const navigate = useNavigate();
+  const [busy, setBusy] = useState<boolean | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const mounted = useMounted();
+  const both = gmail.useInChat && gmail.useInWork;
+  const neither = !gmail.useInChat && !gmail.useInWork;
+
+  useEffect(() => {
+    if (busy !== null && (busy ? both : neither)) setBusy(null);
+  }, [busy, both, neither]);
+  useEffect(() => {
+    if (!open) setError(null);
+  }, [open]);
+
+  const pick = (on: boolean): void => {
+    if (busy !== null || (on ? both : neither)) return;
+    setBusy(on);
+    setError(null);
+    mutate<GmailState>('PUT', '/gmail/switches', { useInChat: on, useInWork: on }).catch(() => {
+      if (!mounted.current) return;
+      setBusy(null);
+      setError(GMAIL.switchFailed);
+    });
+  };
+
+  const view = gmailPageView(gmail);
+  const connectLabel = view === 'access-ended' || view === 'no-read' ? GMAIL.connectAgainMenu : GMAIL.connectMenu;
+  return (
+    <>
+      <PanelCaption caption={gmailCaption(gmail, error)} />
+      <MenuList>
+        {row.switchable ? (
+          <>
+            <MenuGroup label={GMAIL.menuWholeApp}>
+              {[true, false].map((on) => (
+                <MenuRadio
+                  key={on ? 'on' : 'off'}
+                  label={on ? GMAIL.endOn : GMAIL.endOff}
+                  name={on ? GMAIL.endOn : GMAIL.endOff}
+                  checked={busy === null ? row.on === on : busy === on}
+                  disabled={busy !== null && busy !== on}
+                  end={busy === on ? GMAIL.switching : undefined}
+                  onSelect={() => pick(on)}
+                />
+              ))}
+            </MenuGroup>
+            <MenuSeparator />
+            <MenuItem
+              label={gmail.email ?? ''}
+              note={gmail.canSend ? undefined : GMAIL.menuReadOnly}
+              onSelect={() => navigate(GMAIL_SETTINGS_PATH)}
+            />
+          </>
+        ) : view === 'keychain-error' ? null : (
+          <MenuItem label={connectLabel} onSelect={() => void startGmailSignIn('connect', view === 'no-read')} />
+        )}
+        <MenuSeparator />
+        <MenuItem label={GMAIL.settings} note={GMAIL.settingsNote} onSelect={() => navigate(GMAIL_SETTINGS_PATH)} />
+      </MenuList>
+    </>
+  );
+}
+
 /** The conversation's last mode line: its key (index and time) and the mode; null when it has none. */
 export function lastModeLine(entries: readonly TranscriptEntry[]): { key: string; mode: PlanMode } | null {
   for (let i = entries.length - 1; i >= 0; i -= 1) {
@@ -902,12 +985,15 @@ function modalOpen(): boolean {
  */
 export function ComposerMenu({
   providers,
+  gmail = null,
   mode,
   attach,
   folder,
   onCommands,
 }: {
   providers: ChatHostState['providers'] | null;
+  /** The live Gmail state; null or absent before the host's first state. */
+  gmail?: GmailState | null;
   mode: ChatMode;
   attach: AttachRow;
   folder?: FolderRow;
@@ -921,6 +1007,7 @@ export function ComposerMenu({
   const web = useWebPanel(providersRead, shown, providers, mode);
   const crawler = useCrawlerPanel(providersRead, shown, providers, mode);
   const crawl = providers === null ? null : crawlerRow(providers, providersRead.body);
+  const mail = gmail === null ? null : gmailRow(gmail, mode);
   useHotkeys([
     {
       key: 'u',
@@ -997,6 +1084,17 @@ export function ComposerMenu({
           >
             {crawler.choices !== null ? <CrawlerPanelView {...crawler} choices={crawler.choices} /> : null}
           </MenuSub>
+          {gmail !== null && mail !== null ? (
+            <MenuSub
+              icon={<Mail size={14} strokeWidth={1.75} />}
+              label={GMAIL.row}
+              end={mail.end}
+              endTone={mail.endTone}
+              name={mail.name}
+            >
+              <GmailPanel gmail={gmail} row={mail} open={shown} />
+            </MenuSub>
+          ) : null}
         </>
       ) : null}
     </Menu>

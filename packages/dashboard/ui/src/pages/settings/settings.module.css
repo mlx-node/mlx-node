@@ -152,49 +152,6 @@
   line-height: var(--leading-body);
 }
 
-.groupHeadRow {
-  display: flex;
-  min-width: 0;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--space-2);
-}
-
-.groupHeadRow > .groupBadge {
-  margin-inline-start: auto;
-}
-
-.mark {
-  display: inline-flex;
-  flex: none;
-  color: var(--foreground);
-}
-
-.groupAlert {
-  margin: 0;
-  padding: 0 var(--space-5) var(--space-4);
-  color: var(--danger);
-  font-size: var(--text-sm);
-  line-height: var(--leading-body);
-}
-
-.command {
-  display: flex;
-  min-width: 0;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--space-2);
-  padding: 0 var(--space-5) var(--space-4);
-}
-
-.command code {
-  min-width: 0;
-  color: var(--foreground);
-  font-family: var(--font-code);
-  font-size: var(--text-code);
-  overflow-wrap: anywhere;
-}
-
 .rowsBody {
   border-top: 1px solid var(--border-subtle);
   padding: var(--space-1) var(--space-5) var(--space-2);

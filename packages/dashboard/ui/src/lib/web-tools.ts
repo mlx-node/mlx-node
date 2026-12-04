@@ -6,6 +6,7 @@
 
 import { CHAT } from './chat-strings';
 import type { TurnOutcome } from './chat-types';
+import { GMAIL } from './gmail-strings';
 import type { TranscriptEntry } from './types';
 import { parseWebResultText, type WebErrorCode, type WebResult } from './web-result-text';
 
@@ -191,14 +192,16 @@ const REFUSALS: Partial<Record<TurnOutcome, Refusal>> = {
 
 /**
  * In a turn that ended on a refusal, the call the app refused: the agent ends the turn on that rejection, so it is the
- * turn's last tool call (for `arguments-unreadable`, a `use_tool` read whose input is a text, whatever that text
- * holds), ended without a result. Null when that call has a result or is not over.
+ * turn's last tool call (for `arguments-unreadable`, a web call whose input is a text, or no object at all, whatever
+ * it holds), ended without a result. Null when that call has a result or is not over.
  */
-function fetchText(entry: ToolEntry): boolean {
+function textInput(entry: ToolEntry): boolean {
   const raw = parseJson(entry.input);
-  return (
-    entry.name === 'use_tool' && isRecord(raw) && raw.tool_name === WEB_FETCH_TOOL && typeof raw.tool_input === 'string'
-  );
+  if (!isRecord(raw)) return entry.name === WEB_SEARCH_TOOL || entry.name === WEB_FETCH_TOOL;
+  const tool = entry.name === 'use_tool' ? raw.tool_name : entry.name;
+  if (tool !== WEB_SEARCH_TOOL && tool !== WEB_FETCH_TOOL) return false;
+  const input = entry.name === 'use_tool' || raw.variant !== undefined ? raw.tool_input : raw;
+  return !isRecord(input);
 }
 
 export function refusedCall(
@@ -211,11 +214,35 @@ export function refusedCall(
     const entry = entries[i]!;
     if (entry.kind !== 'tool') continue;
     const web = webCallOf(entry);
-    if (refusal === 'arguments' && !fetchText(entry)) continue;
+    if (refusal === 'arguments' && !textInput(entry)) continue;
     const over = entry.status !== 'completed' && entry.status !== 'in_progress' && entry.status !== 'pending';
     return over && (web?.result ?? null) === null ? { entry, refusal } : null;
   }
   return null;
+}
+
+/** A note the host sent for a web call the user did not allow: the thread shows it on the web row, not as its own. */
+export function isWebDeniedNote(text: string): boolean {
+  return (GMAIL.webDeniedNotes as readonly string[]).includes(text);
+}
+
+/**
+ * The web calls among `entries` the user did not allow: the last web call with no result before each note the host
+ * sent for one.
+ */
+export function notAllowedCalls(entries: readonly TranscriptEntry[]): ReadonlySet<TranscriptEntry> {
+  const out = new Set<TranscriptEntry>();
+  let last: TranscriptEntry | null = null;
+  for (const entry of entries) {
+    if (entry.kind === 'tool') {
+      const web = webCallOf(entry);
+      last = web !== null && web.result === null ? entry : null;
+    } else if (entry.kind === 'user' && entry.note === true && isWebDeniedNote(entry.text) && last !== null) {
+      out.add(last);
+      last = null;
+    }
+  }
+  return out;
 }
 
 /** Page titles as one plain line: a bidi override in a title could make a host or a name read in another order. */

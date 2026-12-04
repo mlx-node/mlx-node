@@ -9,13 +9,14 @@ import { ApiError, type ApiErrorCode } from '../api/errors.js';
 import { AgentHostError, FAILURE_MESSAGES, InteractionError } from './agent/agent-host.js';
 import type { ChatFailureCode, WorkGitErrorCode } from './types.js';
 
-export type GuardedRoute = 'chat' | 'provider-key' | 'provider-validate' | 'provider-selection';
+export type GuardedRoute = 'chat' | 'provider-key' | 'provider-validate' | 'provider-selection' | 'gmail';
 
 const ROUTE_FAILURES: Readonly<Record<GuardedRoute, string>> = {
   chat: 'The agent could not be reached.',
   'provider-key': 'The Keychain cannot be reached.',
   'provider-validate': 'The provider could not be reached.',
   'provider-selection': 'Skills could not be installed.',
+  gmail: 'Gmail could not be reached.',
 };
 
 const CODE_OF_FAILURE: Readonly<Record<ChatFailureCode, ApiErrorCode>> = {
