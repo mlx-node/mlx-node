@@ -73,6 +73,7 @@ export const CHANGELOG: readonly ChangelogEntry[] = [
       {
         type: 'new',
         text: 'Connect up to 5 Gmail accounts. A search covers all of them, and each draft shows the account it is sent from.',
+        pr: 487,
       },
       {
         type: 'improved',
