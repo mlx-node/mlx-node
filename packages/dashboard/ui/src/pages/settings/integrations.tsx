@@ -283,6 +283,17 @@ function gmailAction(
           onClick={() => void startGmailSignIn('connect', action.reconnect, 'inline')}
         />
       );
+    case 'finish-disconnect':
+      return (
+        <ConnectorAction
+          tone="accent"
+          label={INTEGRATIONS.retry}
+          ariaLabel={INTEGRATIONS.gmail.finishAria}
+          onClick={() =>
+            void mutate<GmailState>('POST', '/gmail/disconnect').catch(() => toast.error(GMAIL.disconnectFailed))
+          }
+        />
+      );
     case 'toggle':
       return (
         <ConnectorToggle
@@ -352,6 +363,7 @@ function GmailRow(): ReactElement {
       line={model.line}
       actionKey={model.key}
       action={gmailAction(model, open, detailsId, setToggled)}
+      notice={model.notice}
       progress={model.progress}
       detailsId={detailsId}
       open={open}

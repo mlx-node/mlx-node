@@ -168,7 +168,15 @@ describe('the Gmail row', () => {
     expect(gmailChecks(gmail())).toEqual([INTEGRATIONS.gmail.canRead, INTEGRATIONS.gmail.canSend]);
     expect(gmailChecks(gmail({ canSend: false }))).toEqual([INTEGRATIONS.gmail.canRead]);
     expect(signInChecks('connect')).toEqual([INTEGRATIONS.gmail.canRead, INTEGRATIONS.gmail.canSend]);
-    expect(signInChecks('allow-send')).toEqual([INTEGRATIONS.gmail.canSend]);
+    expect(signInChecks('allow-send')).toEqual([INTEGRATIONS.gmail.canRead, INTEGRATIONS.gmail.canSend]);
+  });
+
+  it('says Disconnect is not finished, and offers to finish it in place of Connect', () => {
+    const off = { status: 'not-connected', email: null, canRead: false, canSend: false } as const;
+    const row = gmailRowModel(gmail({ ...off, cleanupPending: true }), CLOSED, 'dialog');
+    expect(row.action).toEqual({ kind: 'finish-disconnect' });
+    expect(row.notice).toBe(INTEGRATIONS.gmail.cleanupPending);
+    expect(gmailRowModel(gmail(off), CLOSED, 'dialog').notice).toBeUndefined();
   });
 });
 

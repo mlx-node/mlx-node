@@ -147,6 +147,16 @@ describe('Settings, Integrations', () => {
     await waitFor(() => calls.some((call) => call.method === 'POST' && call.path === '/api/gmail/disconnect'));
   });
 
+  it('shows a Disconnect that could not finish, and Retry asks the disconnect route again', async () => {
+    const calls: ApiCall[] = [];
+    const pending = gmail({ status: 'not-connected', cleanupPending: true });
+    const shown = await mount(pending, SIGNED_IN, calls, { 'POST /gmail/disconnect': NOT_CONNECTED });
+    expect(shown.text()).toContain('Disconnect is not finished');
+    expect(byRole(shown.container, 'button', 'Connect Gmail')).toBeNull();
+    click(byRole(shown.container, 'button', 'Finish disconnecting Gmail'));
+    await waitFor(() => calls.some((call) => call.method === 'POST' && call.path === '/api/gmail/disconnect'));
+  });
+
   it('opens the GitHub fix on its own when signed out, with the command to run', async () => {
     const shown = await mount(NOT_CONNECTED, SIGNED_OUT);
     expect(shown.text()).toContain('No account is signed in for github.com');

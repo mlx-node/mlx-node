@@ -29,7 +29,9 @@ export type GmailRowAction =
   /** `reconnect`: connected without read access, so it is disconnected first. */
   | { kind: 'connect-again'; reconnect: boolean }
   /** `ok`: the account works (a check before "Connected"); else the toggle reads "Details". */
-  | { kind: 'toggle'; ok: boolean };
+  | { kind: 'toggle'; ok: boolean }
+  /** Gmail is off, but Disconnect could not end Google's access or delete the sign-in yet: Disconnect again. */
+  | { kind: 'finish-disconnect' };
 
 export interface GmailSignInView {
   purpose: GmailSignInPurpose;
@@ -48,6 +50,8 @@ export interface GmailRowModel {
   /** `connecting` is open on its own; `account` opens with the toggle. */
   details: 'none' | 'connecting' | 'account';
   signIn: GmailSignInView | null;
+  /** A note under the row (role alert): Disconnect is not finished. */
+  notice?: string;
 }
 
 function connecting(signIn: GmailSignInView, starting: boolean): GmailRowModel {
@@ -108,6 +112,16 @@ export function gmailRowModel(state: GmailState, flow: ConnectFlow, origin: Flow
     case 'unavailable':
       return unavailable;
     case 'not-connected':
+      // Connect would take the store item that still holds the last grant, so the row finishes Disconnect first.
+      if (state.cleanupPending)
+        return {
+          key: 'cleanup-pending',
+          line: { text: INTEGRATIONS.gmail.notConnected, tone: 'quiet' },
+          action: { kind: 'finish-disconnect' },
+          details: 'none',
+          notice: INTEGRATIONS.gmail.cleanupPending,
+          ...none,
+        };
       return {
         key: 'not-connected',
         line: { text: INTEGRATIONS.gmail.notConnected, tone: 'quiet' },
@@ -169,11 +183,9 @@ export function gmailChecks(state: GmailState): string[] {
   return checks;
 }
 
-/** What a sign-in asks Google for, as checks. */
-export function signInChecks(purpose: GmailSignInPurpose): string[] {
-  return purpose === 'connect'
-    ? [INTEGRATIONS.gmail.canRead, INTEGRATIONS.gmail.canSend]
-    : [INTEGRATIONS.gmail.canSend];
+/** What a sign-in asks Google for, as checks: Allow sending asks for both again, as Connect does. */
+export function signInChecks(_purpose: GmailSignInPurpose): string[] {
+  return [INTEGRATIONS.gmail.canRead, INTEGRATIONS.gmail.canSend];
 }
 
 // ── GitHub ────────────────────────────────────────────────────────────────────────────────────────────────────────
