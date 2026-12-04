@@ -95,4 +95,11 @@ describe('mlx agent help — --no-persist-cache', () => {
       `(up to ${WHOLE_PROMPT_CAPTURE_BLOCKS} blocks within\n                            ${WHOLE_PROMPT_CAPTURE_BUDGET_MS} ms) before it ends.`,
     );
   });
+
+  it('describes the binary as MLX Agent rather than Grok Build', () => {
+    const help = agentPreambleText();
+    expect(help).toContain('mlx agent — MLX Agent');
+    expect(help).toContain('The agent binary is MLX Agent');
+    expect(help).not.toContain('Grok Build');
+  });
 });

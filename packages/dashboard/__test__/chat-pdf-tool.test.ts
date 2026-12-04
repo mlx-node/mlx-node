@@ -100,13 +100,14 @@ describe('the script', () => {
     }
   });
 
-  it('the reader agent has read_file alone, and its marker inside its frontmatter', () => {
+  it('the reader agent has read_file alone, promptMode full, and its marker inside its frontmatter', () => {
     const lines = PDF_READER_TEXT.split('\n');
-    expect(lines.slice(0, 8)).toEqual([
+    expect(lines.slice(0, 9)).toEqual([
       '---',
       PDF_READER_MARKER,
       'name: pdf-reader',
       'description: Reads PDF page images for the read-pdf workflow.',
+      'promptMode: full',
       'tools: read_file',
       'disallowedTools: search_tool, use_tool',
       'injectDefaultTools: false',

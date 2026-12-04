@@ -24,13 +24,13 @@ export type WebErrorCode = (typeof WEB_ERROR_CODES)[number];
 /** The fixed sentence the model reads after each error code. Provider bodies are never passed through. */
 export const WEB_ERROR_SENTENCES: Readonly<Record<WebErrorCode, string>> = {
   'not-configured':
-    'Web search is off in this app. Answer from what you know and tell the user to add a search provider in Settings.',
+    'Web search is off in this app. Answer from what you know and tell the user to add a search provider on the Web Search page.',
   'key-rejected':
-    'The search provider rejected the API key. Tell the user to check the key in Settings. Do not call the tool again.',
+    'The search provider rejected the API key. Tell the user to check the key on the Web Search page. Do not call the tool again.',
   'no-credit': 'The search provider account has no credit left. Tell the user. Do not call the tool again.',
   'rate-limited': 'The search provider is busy. Do not call the tool again in this answer.',
   timeout: 'The request took too long. You may try once more with a shorter query or another address.',
-  offline: 'The Mac seems to be offline. Tell the user. Do not call the tool again.',
+  offline: 'This computer seems to be offline. Tell the user. Do not call the tool again.',
   blocked: 'That address cannot be read. Use another address from the search results.',
   'no-content': 'That page has no readable text. Use another address or answer from the search results.',
   'bad-request': 'The tool input was wrong. Call it again with {"query": "<words>"} or {"url": "<https address>"}.',

@@ -155,7 +155,7 @@ export async function run(argv: string[], deps: AgentRunDeps = {}): Promise<void
     console.log(`Usage: mlx delegate [--caller-approved] [agent options] 'PROMPT'
        mlx delegate github [--repo OWNER/REPO] [--pr NUMBER] [--caller-approved] [--allow-write] [agent options] 'TASK'
 
-Uses the mlx agent runtime (grok build) against a locally spawned mlx serve.
+Uses MLX Agent (the local coding agent for mlx-node) against a locally spawned mlx serve.
 The worker runs headless (-p) with a focused prompt and read_file +
 run_terminal_command tools. Explicit agent prompt/tool options still apply.
 Without --caller-approved, tool calls are auto-reviewed

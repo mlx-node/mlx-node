@@ -208,6 +208,7 @@ import {
   CHAT_CONFIG_TOML,
   CHAT_REQUIREMENTS_TOML,
   CHAT_SKILL_PLUGIN,
+  type ChatPromptSkills,
   type ChatWebEnv,
   chatSessionParams,
   initializeParams,
@@ -650,8 +651,8 @@ export interface AgentHostOptions {
   readEndpoint: EndpointReader;
   providers: ProviderSource;
   clientVersion: string;
-  /** Chat: the system prompt (`chatPrompt(skills)`); each session adds its About block. */
-  chatPrompt?: string;
+  /** Chat: the verified help and web skills, assembled per session with the About block (`chatPrompt`). */
+  chatSkills?: ChatPromptSkills;
   /** The machine facts of the About block; read from `node:os` once when absent. */
   machine?: MachineFacts;
   /** Chat: how the agent starts the web tool server. */
@@ -3008,7 +3009,7 @@ export class AgentHost {
         helpSkill: pluginDirs.includes(help) ? join(help, ...HELP_SKILL_FILE.split('/')) : null,
       });
     }
-    if (this.opts.chatPrompt === undefined || this.opts.webServer === undefined || ledgerFile === null) {
+    if (this.opts.chatSkills === undefined || this.opts.webServer === undefined || ledgerFile === null) {
       throw new AgentHostError('skill-bundle-corrupt');
     }
     return chatSessionParams({
@@ -3017,7 +3018,7 @@ export class AgentHost {
       webServer: this.opts.webServer,
       web,
       extraCaCerts: this.opts.extraCaCerts,
-      prompt: this.opts.chatPrompt,
+      skills: this.opts.chatSkills,
       about,
       pluginDir: pluginDir(this.opts.paths, CHAT_SKILL_PLUGIN),
       ledgerFile,

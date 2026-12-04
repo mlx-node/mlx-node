@@ -359,6 +359,7 @@ export const PDF_READER_TEXT = `---
 ${PDF_READER_MARKER}
 name: ${PDF_READER_AGENT}
 description: Reads PDF page images for the read-pdf workflow.
+promptMode: full
 tools: read_file
 disallowedTools: search_tool, use_tool
 injectDefaultTools: false

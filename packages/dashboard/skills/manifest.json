@@ -10,8 +10,8 @@
       "files": [
         {
           "path": "skills/web-tools/SKILL.md",
-          "sha256": "f1880d64a75e5e2d1df01b509590d967036bfe857e3971828c6efc2c99b5c9ad",
-          "bytes": 1735
+          "sha256": "faf54484a81186548fe7740b406be53a0a892e78607b884ca513cf3a14a24f1f",
+          "bytes": 1717
         }
       ]
     },
@@ -58,8 +58,8 @@
       "files": [
         {
           "path": "skills/deepseek-search/SKILL.md",
-          "sha256": "1351ddea9bb4c04d2b780770b99a672c4eb8cfd2c65b15fa102a5d0d75076947",
-          "bytes": 2766
+          "sha256": "390791e74f363a29f86f43c81bf3656c982250b00cce5dba6bf238e2ba446577",
+          "bytes": 2777
         }
       ]
     },
@@ -169,13 +169,18 @@
       "files": [
         {
           "path": "skills/portato-help/SKILL.md",
-          "sha256": "1316ca223c6b4a498752076cd84630880459dcd0a95ab7cc6a9490b41594db82",
-          "bytes": 7990
+          "sha256": "ccd0466bd1c4d5e27269d5219285ee48c711a28a56644f75d7e05989d9a868e7",
+          "bytes": 7986
         },
         {
           "path": "skills/portato-help/references/about.md",
-          "sha256": "009b8d040499731bf7b4a00b74ca4737711e415ccdb8fd4f669c800eec0e6097",
-          "bytes": 4502
+          "sha256": "8ecaa44663c8ea8b033f7f095e3b50c572c23f62bd0bfddf833020ca8bb18409",
+          "bytes": 4551
+        },
+        {
+          "path": "skills/portato-help/references/chat.md",
+          "sha256": "45a27125b418f032626cef9529f80634891c00d51e94b92adbfbccbff5589f88",
+          "bytes": 2779
         },
         {
           "path": "skills/portato-help/references/configure.md",
@@ -184,8 +189,8 @@
         },
         {
           "path": "skills/portato-help/references/debug-report.md",
-          "sha256": "ec5ef92fa405405234cdebadf43d3baf21f8294024a9d45b0244e8d0f1d19338",
-          "bytes": 6186
+          "sha256": "cb887e9c156f7b6efe7d9e74136e7374bd343ee4209055291ad4df210cd03145",
+          "bytes": 6191
         },
         {
           "path": "skills/portato-help/references/paths.md",

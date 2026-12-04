@@ -274,7 +274,7 @@ export async function fakeHost(name: string, options: FakeHostOptions = {}): Pro
       options.readEndpoint === undefined ? async () => endpoint.current : () => options.readEndpoint!(endpoint),
     providers: options.providers ?? noProviders(),
     clientVersion: '0.0.0-test',
-    chatPrompt: 'TEST CHAT PROMPT',
+    chatSkills: { help: 'TEST CHAT HELP', web: 'TEST CHAT WEB' },
     webServer: { command: process.execPath, script: join(root, 'no-server.js') },
     baseEnv: { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: userHome, ...options.env },
     agentHome,

@@ -597,7 +597,7 @@ export function chooseDefaultModel(
 
 export function agentPreambleText(): string {
   return `
-mlx agent — Grok Build coding agent running fully offline on MLX
+mlx agent — MLX Agent, the local coding agent running fully offline on mlx-node
 
 Usage:
   mlx agent [options]
@@ -672,9 +672,10 @@ Environment:
   MLX_NODE_LOG_FILE         Override the Rust tracing log file used by --trace.
 
 Notes:
-  The agent binary is the forked Grok Build TUI. It discovers models from the
-  spawned inference host's /v1/models and speaks the Anthropic Messages wire
-  protocol (/v1/messages) — the same path 'mlx launch claude' uses.
+  The agent binary is MLX Agent (the local coding agent TUI for mlx-node). It
+  discovers models from the spawned inference host's /v1/models and speaks the
+  Anthropic Messages wire protocol (/v1/messages) — the same path
+  'mlx launch claude' uses.
   'mlx agent update' downloads the newest mlx-agent release into
   ~/.mlx-node/bin (shadowed by MLX_AGENT_BIN or a vendored build; --check
   reports status as JSON). Subcommands (models, sessions, export, doctor, mcp, plugin,

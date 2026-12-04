@@ -55,7 +55,7 @@ page as Markdown. Long pages are long: save them with `-o page.json` and read pa
 
 | Status | Meaning | What to do |
 |---|---|---|
-| 401 | the key is not valid | tell the user to check the DeepSeek key in Settings; do not retry |
+| 401 | the key is not valid | tell the user to check the DeepSeek key on the Web Search page; do not retry |
 | 402 | the account has no balance | tell the user; do not retry |
 | 403 (fetch) | the page may not be read | use another address |
 | 404 (fetch) | the page has no usable text | use another address |
