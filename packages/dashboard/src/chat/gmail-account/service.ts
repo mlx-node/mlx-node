@@ -148,6 +148,8 @@ export class GmailService implements GmailSource {
   private refreshTimer: ReturnType<typeof setTimeout> | null = null;
   private keychainTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly sending = new Set<string>();
+  /** Send and Discard in flight: their draft records are written outside the lock. */
+  private readonly routes = new Set<Promise<unknown>>();
   private chain: Promise<void> = Promise.resolve();
   private started: Promise<void> | null = null;
   private closed = false;
@@ -357,7 +359,19 @@ export class GmailService implements GmailSource {
   }
 
   /** `POST …/drafts/:call/discard`. */
-  async discard(conversationId: string, callId: string): Promise<GmailDraftReply> {
+  discard(conversationId: string, callId: string): Promise<GmailDraftReply> {
+    return this.track(this.discardNow(conversationId, callId));
+  }
+
+  /**
+   * `POST …/drafts/:call/send`, after the page's own Undo countdown: one `messages.send`, as a reply when the draft
+   * names a thread Portato can read. The result is recorded against the conversation and the call.
+   */
+  send(conversationId: string, callId: string, input: GmailSendInput): Promise<GmailDraftReply> {
+    return this.track(this.sendNow(conversationId, callId, input));
+  }
+
+  private async discardNow(conversationId: string, callId: string): Promise<GmailDraftReply> {
     const key = `${conversationId}\n${callId}`;
     if (this.sending.has(key)) throw sendError('sending');
     const existing = (await this.drafts.read(conversationId))[callId];
@@ -369,11 +383,7 @@ export class GmailService implements GmailSource {
     return { draft, gmail: this.state() };
   }
 
-  /**
-   * `POST …/drafts/:call/send`, after the page's own Undo countdown: one `messages.send`, as a reply when the draft
-   * names a thread Portato can read. The result is recorded against the conversation and the call.
-   */
-  async send(conversationId: string, callId: string, input: GmailSendInput): Promise<GmailDraftReply> {
+  private async sendNow(conversationId: string, callId: string, input: GmailSendInput): Promise<GmailDraftReply> {
     await this.start();
     const key = `${conversationId}\n${callId}`;
     if (this.sending.has(key)) throw sendError('sending');
@@ -417,13 +427,21 @@ export class GmailService implements GmailSource {
     }
   }
 
-  /** The app quits: timers and the sign-in end, and the token file is deleted. */
+  /**
+   * The app quits: timers and the sign-in end, every queued step ends (one that is queued later refreshes nothing),
+   * the token file is deleted, and the draft writes end. Nothing of Gmail writes after this resolves.
+   */
   async close(): Promise<void> {
     this.closed = true;
     if (this.signIn !== null) this.finish(this.signIn, 'cancelled', true);
     this.clearTimers();
-    await this.chain;
+    for (let chain = this.chain; ; chain = this.chain) {
+      await chain;
+      if (this.chain === chain) break;
+    }
+    this.clearTimers();
     await removeTokenFile(this.opts.paths.tokenFile).catch(() => {});
+    await Promise.allSettled(this.routes);
     await this.drafts.settled();
   }
 
@@ -638,7 +656,7 @@ export class GmailService implements GmailSource {
   private async refreshNow(): Promise<'ok' | 'ended' | 'failed'> {
     const client = this.opts.client;
     const refresh = this.refreshToken;
-    if (client === null || refresh === null || !this.settings.connected) return 'failed';
+    if (this.closed || client === null || refresh === null || !this.settings.connected) return 'failed';
     const result = await refreshAccess(client, refresh, this.oauthDeps());
     if (result.kind === 'invalid-grant') {
       await this.endAccess(true);
@@ -781,7 +799,7 @@ export class GmailService implements GmailSource {
     const path = this.opts.paths.tokenFile;
     if (this.servesAny() && this.access !== null && !this.closed) {
       const token = this.access.token;
-      for (let attempt = 1; attempt <= TOKEN_WRITE_TRIES; attempt++) {
+      for (let attempt = 1; attempt <= TOKEN_WRITE_TRIES && !this.closed; attempt++) {
         if (
           await writeTokenFile(path, token).then(
             () => true,
@@ -855,6 +873,15 @@ export class GmailService implements GmailSource {
         },
       );
     });
+  }
+
+  private track<T>(work: Promise<T>): Promise<T> {
+    this.routes.add(work);
+    const done = (): void => {
+      this.routes.delete(work);
+    };
+    work.then(done, done);
+    return work;
   }
 
   private exclusive<T>(run: () => Promise<T>): Promise<T> {

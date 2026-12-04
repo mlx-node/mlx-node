@@ -605,8 +605,8 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
       // orphan a partial, potentially multi-GB `.staging` tree, nor let a
       // background job publish a model after the runtime is considered closed.
       await Promise.all([downloads.shutdown(), codingAgents.close(), chat.close(), systemone.close()]);
-      // After the agents: the token file goes with the app.
-      await gmail.close();
+      // After the agents: the token file goes with the app, and no provider step (the skill sync) is left writing.
+      await Promise.all([gmail.close(), providers.close()]);
       // `clearInterval` only stops FUTURE ticks: a rescan already in flight kept
       // running while the database closed underneath it, which only ever looked
       // harmless because the ingest catch swallowed the resulting "database is

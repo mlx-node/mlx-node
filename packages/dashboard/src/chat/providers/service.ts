@@ -207,6 +207,18 @@ export class ProvidersService implements ProviderSource {
     }).catch(() => {});
   }
 
+  /**
+   * The app closes: every queued step ends first, the start-up skill sync among them. A route that only reads (a
+   * session text route waits for the needles at most until its own reply) can start that sync and leave it running;
+   * without this it would write `plugins/` after the runtime closed.
+   */
+  async close(): Promise<void> {
+    for (let chain = this.chain; ; chain = this.chain) {
+      await chain;
+      if (this.chain === chain) return;
+    }
+  }
+
   /** Never waits for the shell: a Work host that starts before the answer is restarted by it. */
   async settled(): Promise<void> {
     await this.start();

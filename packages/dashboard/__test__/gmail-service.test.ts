@@ -34,6 +34,8 @@ class FakeGoogle {
   scope = `${SCOPE_READ} ${SCOPE_SEND}`;
   email = 'dana@example.com';
   refresh: 'ok' | 'invalid_grant' | 'down' = 'ok';
+  /** While set, a refresh waits for it. */
+  refreshGate: Promise<void> | null = null;
   issued = 0;
   readonly fetch: typeof fetch = async (input, init) => {
     const url = new URL(input instanceof URL ? input.href : typeof input === 'string' ? input : input.url);
@@ -47,6 +49,7 @@ class FakeGoogle {
       auth: headers.get('authorization'),
     };
     this.calls.push(call);
+    if (call.form?.get('grant_type') === 'refresh_token' && this.refreshGate !== null) await this.refreshGate;
     return this.answer(url, call);
   };
 
@@ -349,6 +352,40 @@ describe('tokens', () => {
     await h.service.fresh();
     expect(h.google.issued).toBe(1);
     await h.service.close();
+  });
+
+  it('close waits for a refresh in flight, and nothing writes after it', async () => {
+    const { root, secrets } = await connectedRoot();
+    let clock = Date.now();
+    const h = harness({ secrets, now: () => clock }, root);
+    let open = (): void => {};
+    h.google.refreshGate = new Promise((resolve) => {
+      open = resolve;
+    });
+    const before = statSync(join(root, 'gmail.json')).mtimeMs;
+    const starting = h.service.fresh();
+    while (!h.google.calls.some((c) => c.form?.get('grant_type') === 'refresh_token')) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    let closed = false;
+    const closing = h.service.close().then(() => {
+      closed = true;
+    });
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(closed).toBe(false);
+    open();
+    await Promise.all([closing, starting]);
+    const atClose = statSync(join(root, 'gmail.json')).mtimeMs;
+    expect(atClose).toBeGreaterThanOrEqual(before);
+    expect(readTokenFile(h.service.tokenFile)).toBeNull();
+
+    h.google.refreshGate = null;
+    clock += 2 * 60 * 60_000;
+    await h.service.fresh();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(h.google.calls.filter((c) => c.form?.get('grant_type') === 'refresh_token')).toHaveLength(1);
+    expect(statSync(join(root, 'gmail.json')).mtimeMs).toBe(atClose);
+    expect(readTokenFile(h.service.tokenFile)).toBeNull();
   });
 
   it('ends access on invalid_grant: Gmail off, Keychain item and token file gone', async () => {
