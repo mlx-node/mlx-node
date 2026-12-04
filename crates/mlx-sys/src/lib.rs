@@ -5135,6 +5135,7 @@ unsafe extern "C" {
         eps: f32,
         tiled_heads: bool,
         sigmoid_gate: bool,
+        force_non_nax: bool,
         out_y: *mut *mut mlx_array,
         out_state: *mut *mut mlx_array,
         out_history: *mut *mut mlx_array,
@@ -5187,6 +5188,22 @@ unsafe extern "C" {
     ) -> bool;
 
     pub fn mlx_qwen4_hc_inject_scale_bf16(w: *mut mlx_array, inv_hc: f32) -> *mut mlx_array;
+
+    pub fn mlx_qwen4_hc_prefill_prologue(
+        x: *mut mlx_array,
+        branch: *mut mlx_array,
+        prev_inj: *mut mlx_array,
+        norm_w: *mut mlx_array,
+        w_inject: *mut mlx_array,
+        eps: f64,
+        inv_hc: f32,
+        emit_quant: bool,
+        out_stream: *mut *mut mlx_array,
+        out_normed: *mut *mut mlx_array,
+        out_xq: *mut *mut mlx_array,
+        out_x_sa: *mut *mut mlx_array,
+        out_inject: *mut *mut mlx_array,
+    ) -> bool;
 
     pub fn mlx_qwen4_paged_qsa_attention_gated_batch(
         queries: *mut mlx_array,

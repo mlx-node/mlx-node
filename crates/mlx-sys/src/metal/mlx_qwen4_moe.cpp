@@ -143,27 +143,47 @@ const std::vector<array>* try_qwen4_moe_workspace(
 }
 #endif
 
+enum class GuFmt : uint8_t {
+  Q4K = 0,
+  Q5K = 1,
+  Q6K = 2,
+};
+
+enum class DownFmt : uint8_t {
+  Affine5 = 0,
+  Affine8 = 1,
+  Q4K = 2,
+  Q5K = 3,
+  Q6K = 4,
+};
+
 class Qwen4GroupedMoe : public UnaryPrimitive {
  public:
   Qwen4GroupedMoe(
       Stream s,
       Q4MoeParams params,
-      int gate_bits,
-      int down_bits,
-      bool scores_f32)
+      GuFmt gu_fmt,
+      DownFmt down_fmt,
+      bool scores_f32,
+      bool gu_t64,
+      bool dn_t64)
       : UnaryPrimitive(s),
         p_(params),
-        gate_bits_(gate_bits),
-        down_bits_(down_bits),
-        scores_f32_(scores_f32) {}
+        gu_fmt_(gu_fmt),
+        down_fmt_(down_fmt),
+        scores_f32_(scores_f32),
+        gu_t64_(gu_t64),
+        dn_t64_(dn_t64) {}
 
   DEFINE_NAME(Qwen4GroupedMoe)
 
   bool is_equivalent(const Primitive& other) const override {
     const auto& rhs = static_cast<const Qwen4GroupedMoe&>(other);
-    return gate_bits_ == rhs.gate_bits_ &&
-        down_bits_ == rhs.down_bits_ &&
+    return gu_fmt_ == rhs.gu_fmt_ &&
+        down_fmt_ == rhs.down_fmt_ &&
         scores_f32_ == rhs.scores_f32_ &&
+        gu_t64_ == rhs.gu_t64_ &&
+        dn_t64_ == rhs.dn_t64_ &&
         std::memcmp(&p_, &rhs.p_, sizeof(p_)) == 0;
   }
 
@@ -179,9 +199,11 @@ class Qwen4GroupedMoe : public UnaryPrimitive {
 
  private:
   Q4MoeParams p_;
-  int gate_bits_;
-  int down_bits_;
+  GuFmt gu_fmt_;
+  DownFmt down_fmt_;
   bool scores_f32_;
+  bool gu_t64_;
+  bool dn_t64_;
 };
 
 #ifdef MLX_NODE_METAL_ENABLED
@@ -197,16 +219,38 @@ void Qwen4GroupedMoe::eval_gpu(const std::vector<array>& inputs, array& out) {
   p.rows = static_cast<uint32_t>(a[0].shape(1));
   const bool use_nax = nax_enabled(d);
 
-  // M = 1..=4 (or non-NAX) runs the bit-exact AOT direct-gather COL unified
-  // kernel matching `kquant.h` + host MoE bit-for-bit with identical arithmetic
-  // for every row across M = 1..=4.
-  // M >= 5 on NAX runs the single m16_unified NAX pipeline (warmed once at R=5,
-  // zero new pipelines across R = 7..32).
-  const bool use_m16_nax = use_nax && p.rows >= 5u;
+  const bool is_kquant_down =
+      down_fmt_ == DownFmt::Q4K ||
+      down_fmt_ == DownFmt::Q5K ||
+      down_fmt_ == DownFmt::Q6K;
+  // Flash-Next legacy Affine5/8 down (with RowMajor Q4K/Q5K gate/up) keeps
+  // 0-ULP bit-exact parity across M = 1..=4 against host `kquant.h` scalar qdot.
+  // Qwen4-35B-A3B K-quant / Tiled64 MoE uses direct_m1 COL at M = 1 and NAX
+  // from M >= 2 (empirically fastest on M5 Max across M = 1..=16).
+  const bool exact_legacy =
+      !is_kquant_down && gu_fmt_ != GuFmt::Q6K && !gu_t64_ && !dn_t64_;
+  const uint32_t nax_min_rows = exact_legacy ? 5u : 2u;
+  const bool use_m16_nax = use_nax && p.rows >= nax_min_rows;
+  const bool direct_m1 = (p.rows == 1u) && !use_m16_nax;
+  const bool fast_vec = !use_m16_nax && !exact_legacy;
+  const bool gu_k16 = direct_m1 && fast_vec && !gu_t64_ && (p.hidden >= 512u);
+
   p.tile_rows = use_m16_nax ? 16u : ((p.rows >= 9u) ? 16u : 8u);
   p.col_cutoff = use_m16_nax ? 3u : p.tile_rows;
   p.shared_active = 1u;
-  p.flags = use_m16_nax ? 1u : 0u; // bit 0 = enable_lpt_sort
+  // p.flags:
+  //   bit 0 (1):  enable_lpt_sort (m16 planner)
+  //   bit 1 (2):  direct_m1 (skip plan_m16 & indirect dispatch, read selected directly)
+  //   bit 2 (4):  fast_vec (vectorized group-32 uint4/uint/uint2 + float4 dot() COL path)
+  //   bit 3 (8):  gu_k16 (16 k-lanes x 2 rows/SG = 8 rows/TG for 576-TG GU saturation)
+  //   bit 4 (16): gu_t64 (routed gate/up are 3D OutLayout::Tiled64)
+  //   bit 5 (32): dn_t64 (routed down is 3D OutLayout::Tiled64)
+  p.flags = (use_m16_nax ? 1u : 0u) |
+      (direct_m1 ? 2u : 0u) |
+      (fast_vec ? 4u : 0u) |
+      (gu_k16 ? 8u : 0u) |
+      (gu_t64_ ? 16u : 0u) |
+      (dn_t64_ ? 32u : 0u);
   p.k_part_gu = use_m16_nax ? 2u : 1u;
   p.k_part_dn = use_m16_nax ? 2u : 1u;
 
@@ -241,14 +285,107 @@ void Qwen4GroupedMoe::eval_gpu(const std::vector<array>& inputs, array& out) {
   };
 
   const int proj_rows = static_cast<int>(total_routes + p.rows);
+  auto hidden = scratch(5, {proj_rows, static_cast<int>(p.intermediate)}, bfloat16);
+  auto projected = scratch(6, {proj_rows, static_cast<int>(p.hidden)}, bfloat16);
+
+  // Direct M = 1 Fast Path: ZERO planner dispatch, ZERO indirect command buffer!
+  // Tiles 0..top_k-1 map directly to selected[0..top_k-1], tile top_k = shared.
+  if (direct_m1) {
+    const uint32_t m1_tiles = p.top_k + 1u;
+    std::string gu_kernel;
+    switch (gu_fmt_) {
+      case GuFmt::Q4K:
+        gu_kernel = "qwen4_moe_col_gu_q4k_unified";
+        break;
+      case GuFmt::Q5K:
+        gu_kernel = "qwen4_moe_col_gu_q5k_unified";
+        break;
+      case GuFmt::Q6K:
+        gu_kernel = "qwen4_moe_col_gu_q6k_unified";
+        break;
+    }
+    set_kernel(gu_kernel);
+    enc.set_input_array(a[0], 0);
+    enc.set_input_array(a[1], 1); // selected[0..top_k-1]
+    enc.set_input_array(a[22], 2);
+    enc.set_input_array(a[1], 3); // unused in direct_m1
+    enc.set_input_array(a[1], 4); // unused in direct_m1
+    bind_routed(a[3], 5);
+    bind_routed(a[4], 6);
+    bind_routed(a[5], 7);
+    bind_routed(a[6], 8);
+    bind_routed(a[7], 9);
+    bind_routed(a[8], 10);
+    enc.set_input_array(a[1], 11); // unused in direct_m1
+    enc.set_output_array(hidden, 12);
+    enc.set_bytes(p, 13);
+    enc.set_input_array(a[12], 14);
+    enc.set_input_array(a[13], 15);
+    enc.set_input_array(a[14], 16);
+    enc.set_input_array(a[15], 17);
+    enc.set_input_array(a[16], 18);
+    enc.set_input_array(a[17], 19);
+    const uint32_t gu_grid_x = gu_t64_
+        ? ((p.intermediate + 31u) / 32u)
+        : (gu_k16 ? ((p.intermediate + 7u) / 8u) : ((p.intermediate + 15u) / 16u));
+    enc.dispatch_threadgroups(
+        MTL::Size(gu_grid_x, m1_tiles, 1u), MTL::Size(128u, 1u, 1u));
+
+    std::string dn_kernel;
+    switch (down_fmt_) {
+      case DownFmt::Affine5:
+        dn_kernel = "qwen4_moe_col_dn_a5_unified";
+        break;
+      case DownFmt::Affine8:
+        dn_kernel = "qwen4_moe_col_dn_a8_unified";
+        break;
+      case DownFmt::Q4K:
+        dn_kernel = "qwen4_moe_col_dn_q4k_unified";
+        break;
+      case DownFmt::Q5K:
+        dn_kernel = "qwen4_moe_col_dn_q5k_unified";
+        break;
+      case DownFmt::Q6K:
+        dn_kernel = "qwen4_moe_col_dn_q6k_unified";
+        break;
+    }
+    set_kernel(dn_kernel);
+    enc.set_input_array(hidden, 0);
+    enc.set_input_array(a[1], 1); // unused in direct_m1
+    enc.set_input_array(a[1], 2); // selected[0..top_k-1]
+    enc.set_input_array(a[1], 3); // unused in direct_m1
+    bind_routed(a[9], 4);
+    bind_routed(a[10], 5);
+    bind_routed(a[11], 6);
+    enc.set_output_array(projected, 7);
+    enc.set_bytes(p, 8);
+    enc.set_input_array(a[18], 9);
+    enc.set_input_array(a[19], 10);
+    enc.set_input_array(a[20], 11);
+    enc.dispatch_threadgroups(
+        MTL::Size((p.hidden + 31u) / 32u, m1_tiles, 1u),
+        MTL::Size(128u, 1u, 1u));
+
+    set_kernel(scores_f32_ ? "qwen4_moe_combine_f32" : "qwen4_moe_combine_bf16");
+    enc.set_input_array(projected, 0);
+    enc.set_input_array(a[1], 1); // selected[0..top_k-1]
+    enc.set_input_array(a[2], 2);
+    enc.set_input_array(a[21], 3);
+    enc.set_input_array(a[22], 4);
+    enc.set_output_array(out, 5);
+    enc.set_bytes(p, 6);
+    // 32 threads x bfloat2 = 64 elems/TG -> 32 TGs (H=2048) or 40 TGs (H=2560).
+    enc.dispatch_threadgroups(
+        MTL::Size(1u, (p.hidden + 63u) / 64u, 1u), MTL::Size(32u, 1u, 1u));
+    return;
+  }
+
   auto tiles = scratch(0, {static_cast<int>(max_tiles), 4}, uint32);
   auto count = scratch(
       1, {static_cast<int>(sizeof(Q4MoeTileCount) / sizeof(uint32_t))}, uint32);
   auto routes = scratch(2, {proj_rows}, uint32);
   auto inverse = scratch(3, {proj_rows}, uint32);
   auto tile_lists = scratch(4, {static_cast<int>(max_tiles)}, uint32);
-  auto hidden = scratch(5, {proj_rows, static_cast<int>(p.intermediate)}, bfloat16);
-  auto projected = scratch(6, {proj_rows, static_cast<int>(p.hidden)}, bfloat16);
 
   // Stage 1: GPU unified planner (1 TG x 512 threads, E <= 512, optional LPT sort).
   set_kernel("qwen4_moe_plan_m16");
@@ -266,14 +403,30 @@ void Qwen4GroupedMoe::eval_gpu(const std::vector<array>& inputs, array& out) {
   MTL::Size gu_tg(128u, 1u, 1u);
   size_t gu_grid_off;
   if (use_m16_nax) {
-    gu_kernel = gate_bits_ == 4
-        ? "qwen4_moe_nax_gu_q4k_m16_unified"
-        : "qwen4_moe_nax_gu_q5k_m16_unified";
+    switch (gu_fmt_) {
+      case GuFmt::Q4K:
+        gu_kernel = "qwen4_moe_nax_gu_q4k_m16_unified";
+        break;
+      case GuFmt::Q5K:
+        gu_kernel = "qwen4_moe_nax_gu_q5k_m16_unified";
+        break;
+      case GuFmt::Q6K:
+        gu_kernel = "qwen4_moe_nax_gu_q6k_m16_unified";
+        break;
+    }
     gu_grid_off = offsetof(Q4MoeTileCount, nax_gu_grid);
   } else {
-    gu_kernel = gate_bits_ == 4
-        ? "qwen4_moe_col_gu_q4k_unified"
-        : "qwen4_moe_col_gu_q5k_unified";
+    switch (gu_fmt_) {
+      case GuFmt::Q4K:
+        gu_kernel = "qwen4_moe_col_gu_q4k_unified";
+        break;
+      case GuFmt::Q5K:
+        gu_kernel = "qwen4_moe_col_gu_q5k_unified";
+        break;
+      case GuFmt::Q6K:
+        gu_kernel = "qwen4_moe_col_gu_q6k_unified";
+        break;
+    }
     gu_grid_off = offsetof(Q4MoeTileCount, col_gu_grid);
   }
   set_kernel(gu_kernel);
@@ -307,14 +460,42 @@ void Qwen4GroupedMoe::eval_gpu(const std::vector<array>& inputs, array& out) {
   MTL::Size dn_tg(128u, 1u, 1u);
   size_t dn_grid_off;
   if (use_m16_nax) {
-    dn_kernel = down_bits_ == 5
-        ? "qwen4_moe_nax_dn_a5_m16_unified"
-        : "qwen4_moe_nax_dn_a8_m16_unified";
+    switch (down_fmt_) {
+      case DownFmt::Affine5:
+        dn_kernel = "qwen4_moe_nax_dn_a5_m16_unified";
+        break;
+      case DownFmt::Affine8:
+        dn_kernel = "qwen4_moe_nax_dn_a8_m16_unified";
+        break;
+      case DownFmt::Q4K:
+        dn_kernel = "qwen4_moe_nax_dn_q4k_m16_unified";
+        break;
+      case DownFmt::Q5K:
+        dn_kernel = "qwen4_moe_nax_dn_q5k_m16_unified";
+        break;
+      case DownFmt::Q6K:
+        dn_kernel = "qwen4_moe_nax_dn_q6k_m16_unified";
+        break;
+    }
     dn_grid_off = offsetof(Q4MoeTileCount, nax_dn_grid);
   } else {
-    dn_kernel = down_bits_ == 5
-        ? "qwen4_moe_col_dn_a5_unified"
-        : "qwen4_moe_col_dn_a8_unified";
+    switch (down_fmt_) {
+      case DownFmt::Affine5:
+        dn_kernel = "qwen4_moe_col_dn_a5_unified";
+        break;
+      case DownFmt::Affine8:
+        dn_kernel = "qwen4_moe_col_dn_a8_unified";
+        break;
+      case DownFmt::Q4K:
+        dn_kernel = "qwen4_moe_col_dn_q4k_unified";
+        break;
+      case DownFmt::Q5K:
+        dn_kernel = "qwen4_moe_col_dn_q5k_unified";
+        break;
+      case DownFmt::Q6K:
+        dn_kernel = "qwen4_moe_col_dn_q6k_unified";
+        break;
+    }
     dn_grid_off = offsetof(Q4MoeTileCount, col_dn_grid);
   }
   set_kernel(dn_kernel);
@@ -335,7 +516,8 @@ void Qwen4GroupedMoe::eval_gpu(const std::vector<array>& inputs, array& out) {
       count.offset() + dn_grid_off,
       dn_tg);
 
-  // Stage 4: Atomic-free exact 8-lane fold + shared sigmoid combine.
+  // Stage 4: Atomic-free vectorized bfloat4 exact 8-lane fold + shared sigmoid combine.
+  // M >= 2: 32 threads x bfloat4 = 128 elems/TG -> 16*M (H=2048) or 20*M (H=2560) TGs.
   set_kernel(scores_f32_ ? "qwen4_moe_combine_f32" : "qwen4_moe_combine_bf16");
   enc.set_input_array(projected, 0);
   enc.set_input_array(inverse, 1);
@@ -345,8 +527,8 @@ void Qwen4GroupedMoe::eval_gpu(const std::vector<array>& inputs, array& out) {
   enc.set_output_array(out, 5);
   enc.set_bytes(p, 6);
   enc.dispatch_threadgroups(
-      MTL::Size(p.rows, (p.hidden + 255u) / 256u, 1u),
-      MTL::Size(256u, 1u, 1u));
+      MTL::Size(p.rows, (p.hidden + 127u) / 128u, 1u),
+      MTL::Size(32u, 1u, 1u));
 }
 #else
 void Qwen4GroupedMoe::eval_gpu(const std::vector<array>&, array&) {
@@ -391,41 +573,168 @@ std::optional<array> grouped_routed_shared(const std::vector<array>& a) {
   if (a[21].shape() != Shape{1, rows, 1} || a[21].dtype() != bfloat16) {
     return std::nullopt;
   }
-  // Infer runtime intermediate I from shared gate weight [I, H/4] and E from routed gate [E*I, ...].
-  if (a[12].ndim() != 2 || a[3].ndim() != 2 || a[9].ndim() != 2) {
+  // Infer runtime intermediate I from shared gate weight [I, H/4] and E from routed gate.
+  // Routed gate/up (`a[3..8]`) and routed down (`a[9..11]`) independently accept:
+  //   - 2D RowMajor: w [E*N, K*bits/32], s [E*N, K/16], b [E*N, K/128 or K/256]
+  //   - 3D Tiled64:  w [E*(N/64), K/32, 64*bits], s [E*(N/64), K/256, 1024], b [E*(N/64), K/256, 64*b_per_sb]
+  if (a[12].ndim() != 2 ||
+      (a[3].ndim() != 2 && a[3].ndim() != 3) ||
+      (a[9].ndim() != 2 && a[9].ndim() != 3)) {
     return std::nullopt;
   }
   const int intermediate = a[12].shape(0);
-  if (intermediate < 32 || (intermediate % 32) != 0 ||
-      (a[3].shape(0) % intermediate) != 0) {
+  if (intermediate < 32 || (intermediate % 32) != 0) {
     return std::nullopt;
   }
-  const int experts = a[3].shape(0) / intermediate;
-  if (experts < 1 || experts > 512) {
-    return std::nullopt;
-  }
-  const int gate_bits = a[3].shape(1) * 32 / hidden;
-  const int down_bits = a[9].shape(1) * 32 / intermediate;
-  if ((gate_bits != 4 && gate_bits != 5) || (down_bits != 5 && down_bits != 8)) {
-    return std::nullopt;
-  }
-  for (int base : {3, 6}) {
-    if (a[base].shape() != Shape{experts * intermediate, hidden * gate_bits / 32} ||
-        a[base].dtype() != uint32 ||
-        a[base + 1].shape() != Shape{experts * intermediate, hidden / 16} ||
-        a[base + 1].dtype() != uint8 ||
-        a[base + 2].shape() != Shape{experts * intermediate, hidden / 128} ||
-        a[base + 2].dtype() != float16) {
+
+  const bool gu_t64 = (a[3].ndim() == 3);
+  const bool dn_t64 = (a[9].ndim() == 3);
+  int experts = 0;
+  int gate_bits = 0;
+  GuFmt gu_fmt;
+
+  if (gu_t64) {
+    if ((intermediate % 64) != 0) {
       return std::nullopt;
     }
+    const int gu_tiles_per_expert = intermediate / 64;
+    if ((a[3].shape(0) % gu_tiles_per_expert) != 0 ||
+        a[3].shape(1) != hidden / 32 ||
+        a[3].shape(2) <= 0 ||
+        (a[3].shape(2) % 64) != 0) {
+      return std::nullopt;
+    }
+    experts = a[3].shape(0) / gu_tiles_per_expert;
+    if (experts < 1 || experts > 512) {
+      return std::nullopt;
+    }
+    gate_bits = a[3].shape(2) / 64;
+    if (gate_bits == 4) {
+      gu_fmt = GuFmt::Q4K;
+    } else if (gate_bits == 5) {
+      gu_fmt = GuFmt::Q5K;
+    } else if (gate_bits == 6) {
+      gu_fmt = GuFmt::Q6K;
+    } else {
+      return std::nullopt;
+    }
+    const int gu_b_per_sb = (gu_fmt == GuFmt::Q6K) ? 1 : 2;
+    const int gu_tiles = experts * gu_tiles_per_expert;
+    for (int base : {3, 6}) {
+      const Dtype s_dt = a[base + 1].dtype();
+      const bool s_ok = (gu_fmt == GuFmt::Q6K)
+          ? (s_dt == int8 || s_dt == uint8)
+          : (s_dt == uint8);
+      if (a[base].shape() != Shape{gu_tiles, hidden / 32, 64 * gate_bits} ||
+          a[base].dtype() != uint32 ||
+          a[base + 1].shape() != Shape{gu_tiles, hidden / 256, 64 * 16} ||
+          !s_ok ||
+          a[base + 2].shape() != Shape{gu_tiles, hidden / 256, 64 * gu_b_per_sb} ||
+          a[base + 2].dtype() != float16) {
+        return std::nullopt;
+      }
+    }
+  } else {
+    if ((a[3].shape(0) % intermediate) != 0) {
+      return std::nullopt;
+    }
+    experts = a[3].shape(0) / intermediate;
+    if (experts < 1 || experts > 512 || (a[3].shape(1) * 32) % hidden != 0) {
+      return std::nullopt;
+    }
+    gate_bits = a[3].shape(1) * 32 / hidden;
+    if (gate_bits == 4) {
+      gu_fmt = GuFmt::Q4K;
+    } else if (gate_bits == 5) {
+      gu_fmt = GuFmt::Q5K;
+    } else if (gate_bits == 6) {
+      gu_fmt = GuFmt::Q6K;
+    } else {
+      return std::nullopt;
+    }
+    const int gu_b_cols = (gu_fmt == GuFmt::Q6K) ? (hidden / 256) : (hidden / 128);
+    for (int base : {3, 6}) {
+      const Dtype s_dt = a[base + 1].dtype();
+      const bool s_ok = (gu_fmt == GuFmt::Q6K)
+          ? (s_dt == int8 || s_dt == uint8)
+          : (s_dt == uint8);
+      if (a[base].shape() != Shape{experts * intermediate, hidden * gate_bits / 32} ||
+          a[base].dtype() != uint32 ||
+          a[base + 1].shape() != Shape{experts * intermediate, hidden / 16} ||
+          !s_ok ||
+          a[base + 2].shape() != Shape{experts * intermediate, gu_b_cols} ||
+          a[base + 2].dtype() != float16) {
+        return std::nullopt;
+      }
+    }
   }
-  if (a[9].shape() != Shape{experts * hidden, intermediate * down_bits / 32} ||
-      a[9].dtype() != uint32 ||
-      a[10].shape() != Shape{experts * hidden, intermediate / 32} ||
-      a[10].dtype() != float16 ||
-      a[11].shape() != a[10].shape() ||
-      a[11].dtype() != float16) {
-    return std::nullopt;
+
+  DownFmt down_fmt;
+  if (dn_t64) {
+    if ((intermediate % 256) != 0) {
+      return std::nullopt;
+    }
+    const int dn_tiles = experts * (hidden / 64);
+    if (a[9].shape(0) != dn_tiles ||
+        a[9].shape(1) != intermediate / 32 ||
+        a[9].shape(2) <= 0 ||
+        (a[9].shape(2) % 64) != 0 ||
+        a[9].dtype() != uint32 ||
+        a[11].dtype() != float16 ||
+        a[10].shape() != Shape{dn_tiles, intermediate / 256, 64 * 16} ||
+        (a[10].dtype() != uint8 && a[10].dtype() != int8)) {
+      return std::nullopt;
+    }
+    const int down_bits = a[9].shape(2) / 64;
+    if (down_bits == 4 && a[10].dtype() == uint8 &&
+        a[11].shape() == Shape{dn_tiles, intermediate / 256, 64 * 2}) {
+      down_fmt = DownFmt::Q4K;
+    } else if (down_bits == 5 && a[10].dtype() == uint8 &&
+               a[11].shape() == Shape{dn_tiles, intermediate / 256, 64 * 2}) {
+      down_fmt = DownFmt::Q5K;
+    } else if (down_bits == 6 &&
+               a[11].shape() == Shape{dn_tiles, intermediate / 256, 64 * 1}) {
+      down_fmt = DownFmt::Q6K;
+    } else {
+      return std::nullopt;
+    }
+  } else {
+    if ((a[9].shape(1) * 32) % intermediate != 0) {
+      return std::nullopt;
+    }
+    const int down_bits = a[9].shape(1) * 32 / intermediate;
+    if (a[9].shape() != Shape{experts * hidden, intermediate * down_bits / 32} ||
+        a[9].dtype() != uint32 ||
+        a[11].dtype() != float16) {
+      return std::nullopt;
+    }
+    if (a[10].dtype() == float16) {
+      if ((down_bits != 5 && down_bits != 8) ||
+          a[10].shape() != Shape{experts * hidden, intermediate / 32} ||
+          a[11].shape() != a[10].shape()) {
+        return std::nullopt;
+      }
+      down_fmt = (down_bits == 5) ? DownFmt::Affine5 : DownFmt::Affine8;
+    } else if (a[10].dtype() == uint8 || a[10].dtype() == int8) {
+      if ((intermediate % 256) != 0 ||
+          a[10].shape() != Shape{experts * hidden, intermediate / 16}) {
+        return std::nullopt;
+      }
+      if (down_bits == 4 && a[10].dtype() == uint8 &&
+          a[11].shape() == Shape{experts * hidden, intermediate / 128}) {
+        down_fmt = DownFmt::Q4K;
+      } else if (down_bits == 5 && a[10].dtype() == uint8 &&
+                 a[11].shape() == Shape{experts * hidden, intermediate / 128}) {
+        down_fmt = DownFmt::Q5K;
+      } else if (down_bits == 6 &&
+                 a[11].shape() == Shape{experts * hidden, intermediate / 256}) {
+        down_fmt = DownFmt::Q6K;
+      } else {
+        return std::nullopt;
+      }
+    } else {
+      return std::nullopt;
+    }
   }
   for (int base : {12, 15, 18}) {
     const int n = base == 18 ? hidden : intermediate;
@@ -440,16 +749,23 @@ std::optional<array> grouped_routed_shared(const std::vector<array>& a) {
     }
   }
 
+  const bool is_kquant_down =
+      down_fmt == DownFmt::Q4K || down_fmt == DownFmt::Q5K || down_fmt == DownFmt::Q6K;
+  const bool exact_legacy =
+      !is_kquant_down && gu_fmt != GuFmt::Q6K && !gu_t64 && !dn_t64;
+  const uint32_t nax_min_rows = exact_legacy ? 5u : 2u;
   Q4MoeParams p{};
   p.rows = static_cast<uint32_t>(rows);
   p.hidden = static_cast<uint32_t>(hidden);
   p.intermediate = static_cast<uint32_t>(intermediate);
   p.experts = static_cast<uint32_t>(experts);
   p.top_k = static_cast<uint32_t>(top_k);
-  p.tile_rows = (p.rows >= 5u) ? 16u : 8u;
-  p.col_cutoff = (p.rows >= 5u) ? 3u : 8u;
+  p.tile_rows = (p.rows >= nax_min_rows) ? 16u : 8u;
+  p.col_cutoff = (p.rows >= nax_min_rows) ? 3u : 8u;
   p.shared_active = 1u;
-  p.flags = (p.rows >= 5u) ? 1u : 0u;
+  p.flags = ((p.rows >= nax_min_rows) ? 1u : 0u) |
+      (gu_t64 ? 16u : 0u) |
+      (dn_t64 ? 32u : 0u);
   const uint32_t total_routes = p.rows * p.top_k;
   const uint32_t shared_tiles = (p.rows + p.tile_rows - 1u) / p.tile_rows;
   p.max_tiles = std::min(
@@ -469,7 +785,7 @@ std::optional<array> grouped_routed_shared(const std::vector<array>& a) {
       a[0].shape(),
       bfloat16,
       std::make_shared<Qwen4GroupedMoe>(
-          to_stream(Device::gpu), p, gate_bits, down_bits, scores_f32),
+          to_stream(Device::gpu), p, gu_fmt, down_fmt, scores_f32, gu_t64, dn_t64),
       std::move(full));
 #else
   (void)a;

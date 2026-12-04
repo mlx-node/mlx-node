@@ -51,6 +51,10 @@ const std::vector<std::string>& universal_kernel_names() {
       "qwen4_tiled64_q8_col_m1_silu_div4",
       "qwen4_tiled64_q8_col_m1_swiglu",
       "qwen4_tiled64_q8_col_m1_hcmix",
+      "qwen4_tiled64_q8_col_m1_16_bf16",
+      "qwen4_tiled64_q8_col_m1_16_silu_div4",
+      "qwen4_tiled64_q8_col_m1_16_swiglu",
+      "qwen4_tiled64_q8_col_m1_16_hcmix",
       "qwen4_tiled64_q8_col_m2_bf16",
       "qwen4_tiled64_q8_col_m2_silu_div4",
       "qwen4_tiled64_q8_col_m2_swiglu",
@@ -86,6 +90,10 @@ const std::vector<std::string>& nax_kernel_names() {
       "qwen4_tiled64_q8_prefill_int8_nax_bf16_silu_div4",
       "qwen4_tiled64_q8_prefill_int8_nax_bf16_swiglu",
       "qwen4_tiled64_q8_prefill_int8_nax_bf16_hcmix",
+      "qwen4_tiled64_q8_prefill_int8_nax_bm64_bf16",
+      "qwen4_tiled64_q8_prefill_int8_nax_bm64_bf16_silu_div4",
+      "qwen4_tiled64_q8_prefill_int8_nax_bm64_bf16_swiglu",
+      "qwen4_tiled64_q8_prefill_int8_nax_bm64_bf16_hcmix",
   };
   return names;
 }
@@ -125,8 +133,11 @@ Int8ActMode int8_act_env_mode() {
 }
 
 bool force_non_nax_env() {
-  const char* v = std::getenv("MLX_QWEN4_FORCE_NON_NAX");
-  return v && v[0] != '\0' && v[0] != '0';
+  static const bool force_non_nax = [] {
+    const char* v = std::getenv("MLX_QWEN4_FORCE_NON_NAX");
+    return v && v[0] != '\0' && v[0] != '0';
+  }();
+  return force_non_nax;
 }
 
 bool metal_gpu_ready() {
@@ -513,10 +524,15 @@ class Qwen4Tiled64Q8Linear final : public UnaryPrimitive {
       const bool is_m2 = (M == 2u);
       if (epilogue_ == 3) {
         const uint32_t H = N / 4u;
-        const char* kname = is_m2 ? "qwen4_tiled64_q8_col_m2_hcmix"
-                                  : "qwen4_tiled64_q8_col_m1_hcmix";
+        const bool use_col16 = !is_m2 && H <= 2048u && (H % 16u) == 0u &&
+            metallib_has_symbol(d, "qwen4_tiled64_q8_col_m1_16_hcmix");
+        const char* kname = use_col16
+            ? "qwen4_tiled64_q8_col_m1_16_hcmix"
+            : (is_m2 ? "qwen4_tiled64_q8_col_m2_hcmix"
+                     : "qwen4_tiled64_q8_col_m1_hcmix");
+        const uint32_t tg_threads = use_col16 ? 128u : 256u;
         auto* pipe = get_cached_pipe(d, kname);
-        require_tg_threads(pipe, 256u, kname);
+        require_tg_threads(pipe, tg_threads, kname);
         Qwen4Tiled64LinearParams lp{M, 0u, N, K, 1u, 3u, 0u, 0u};
         enc.set_compute_pipeline_state(pipe);
         enc.set_input_array(x, 0);
@@ -526,7 +542,8 @@ class Qwen4Tiled64Q8Linear final : public UnaryPrimitive {
         enc.set_output_array(out, 4);
         enc.set_bytes(lp, 5);
         enc.dispatch_threadgroups(
-            MTL::Size(H / 32u, 1u, 1u), MTL::Size(256u, 1u, 1u));
+            MTL::Size(use_col16 ? (H / 16u) : (H / 32u), 1u, 1u),
+            MTL::Size(tg_threads, 1u, 1u));
         return;
       }
 
@@ -534,9 +551,14 @@ class Qwen4Tiled64Q8Linear final : public UnaryPrimitive {
       Qwen4Tiled64LinearParams lp{
           M, 0u, N, K, splits, static_cast<uint32_t>(epilogue_), 0u, 0u};
       if (splits == 1u) {
-        const char* kname = col_kernel_name(is_m2, epilogue_);
+        const bool use_col16 = !is_m2 && N <= 2048u && (N % 16u) == 0u &&
+            metallib_has_symbol(d, "qwen4_tiled64_q8_col_m1_16_bf16");
+        const char* kname = use_col16
+            ? col16_m1_kernel_name(epilogue_)
+            : col_kernel_name(is_m2, epilogue_);
+        const uint32_t tg_threads = use_col16 ? 128u : 256u;
         auto* pipe = get_cached_pipe(d, kname);
-        require_tg_threads(pipe, 256u, kname);
+        require_tg_threads(pipe, tg_threads, kname);
         enc.set_compute_pipeline_state(pipe);
         enc.set_input_array(x, 0);
         enc.set_input_array_with_budget(plane0, 1, 0);
@@ -550,7 +572,8 @@ class Qwen4Tiled64Q8Linear final : public UnaryPrimitive {
         enc.set_bytes(dummy_u32, 5);
         enc.set_bytes(lp, 6);
         enc.dispatch_threadgroups(
-            MTL::Size(N / 32u, 1u, 1u), MTL::Size(256u, 1u, 1u));
+            MTL::Size(use_col16 ? (N / 16u) : (N / 32u), 1u, 1u),
+            MTL::Size(tg_threads, 1u, 1u));
       } else {
         array partials = make_temp_array(
             enc,
@@ -733,6 +756,14 @@ class Qwen4Tiled64Q8Linear final : public UnaryPrimitive {
     }
   }
 
+  static const char* col16_m1_kernel_name(int epilogue) {
+    switch (epilogue) {
+      case 1: return "qwen4_tiled64_q8_col_m1_16_silu_div4";
+      case 2: return "qwen4_tiled64_q8_col_m1_16_swiglu";
+      default: return "qwen4_tiled64_q8_col_m1_16_bf16";
+    }
+  }
+
   static const char* mat_simd_kernel_name(int epilogue) {
     switch (epilogue) {
       case 1: return "qwen4_tiled64_q8_mat_simd_silu_div4";
@@ -776,7 +807,15 @@ class Qwen4Tiled64Q8Linear final : public UnaryPrimitive {
     return kNames[bi][ei];
   }
 
-  static const char* prefill_int8_kernel_name(int epilogue) {
+  static const char* prefill_int8_kernel_name(int epilogue, bool bm64) {
+    if (bm64) {
+      switch (epilogue) {
+        case 1: return "qwen4_tiled64_q8_prefill_int8_nax_bm64_bf16_silu_div4";
+        case 2: return "qwen4_tiled64_q8_prefill_int8_nax_bm64_bf16_swiglu";
+        case 3: return "qwen4_tiled64_q8_prefill_int8_nax_bm64_bf16_hcmix";
+        default: return "qwen4_tiled64_q8_prefill_int8_nax_bm64_bf16";
+      }
+    }
     switch (epilogue) {
       case 1: return "qwen4_tiled64_q8_prefill_int8_nax_bf16_silu_div4";
       case 2: return "qwen4_tiled64_q8_prefill_int8_nax_bf16_swiglu";
@@ -825,17 +864,22 @@ class Qwen4Tiled64Q8Linear final : public UnaryPrimitive {
       uint32_t M_pad,
       uint32_t N,
       uint32_t K) const {
-    const char* kname = prefill_int8_kernel_name(epilogue_);
+    const char* bm64_name = prefill_int8_kernel_name(epilogue_, true);
+    const bool use_bm64 = (M >= 64u) && metallib_has_symbol(d, bm64_name);
+    const char* kname = use_bm64 ? bm64_name : prefill_int8_kernel_name(epilogue_, false);
+    const uint32_t tg_threads = use_bm64 ? 128u : 64u;
+    const uint32_t bm = use_bm64 ? 64u : 32u;
+    const uint32_t kWalk = use_bm64 ? 32u : 16u;
+
     auto* g_pipe = get_cached_pipe(d, kname);
-    require_tg_threads(g_pipe, 64u, kname);
+    require_tg_threads(g_pipe, tg_threads, kname);
 
     Qwen4Tiled64LinearParams lp{
         M, M_pad, N, K, 1u, static_cast<uint32_t>(epilogue_), 0u, 0u};
     const uint32_t out_cols = (epilogue_ == 3) ? (N / 4u) : N;
     const uint32_t col_tiles = out_cols / 64u;
-    const uint32_t row_tiles = (M + 31u) / 32u;
+    const uint32_t row_tiles = (M + bm - 1u) / bm;
     const uint32_t total_tiles = col_tiles * row_tiles;
-    constexpr uint32_t kWalk = 16u;
     const uint32_t grid_y = (total_tiles + kWalk - 1u) / kWalk;
     const uint32_t dummy_u32 = 0u;
 
@@ -852,7 +896,7 @@ class Qwen4Tiled64Q8Linear final : public UnaryPrimitive {
     }
     enc.set_bytes(lp, 6);
     enc.dispatch_threadgroups(
-        MTL::Size(kWalk, grid_y, 1u), MTL::Size(64u, 1u, 1u));
+        MTL::Size(kWalk, grid_y, 1u), MTL::Size(tg_threads, 1u, 1u));
   }
 
   bool prequantized_;

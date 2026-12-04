@@ -65,6 +65,7 @@ const std::vector<std::string>& gdn_prefill_kernel_names() {
   static const std::vector<std::string> names = {
       "qwen4_gdn_prefill_prologue_conv",
       "qwen4_gdn_prefill_scan",
+      "qwen4_gdn_prefill_wy_scan_nax",
       "qwen4_gdn_prefill_tail",
   };
   return names;
@@ -82,6 +83,11 @@ const std::vector<std::string>& sparse_qsa_kernel_names() {
       "qwen4_sparse_attn_reduce_kv2_g12_d256",
       "qwen4_sparse_attn_q8_simd_kv2_g12_d256",
       "qwen4_sparse_attn_bf16_simd_kv2_g12_d256",
+      "qwen4_sparse_attn_q8_split_kv2_g8_d256",
+      "qwen4_sparse_attn_bf16_split_kv2_g8_d256",
+      "qwen4_sparse_attn_reduce_kv2_g8_d256",
+      "qwen4_sparse_attn_q8_simd_kv2_g8_d256",
+      "qwen4_sparse_attn_bf16_simd_kv2_g8_d256",
   };
   return names;
 }
@@ -137,8 +143,11 @@ Int8ActMode int8_act_env_mode() {
 }
 
 bool force_non_nax_env() {
-  const char* v = std::getenv("MLX_QWEN4_FORCE_NON_NAX");
-  return v && v[0] != '\0' && v[0] != '0';
+  static const bool force_non_nax = [] {
+    const char* v = std::getenv("MLX_QWEN4_FORCE_NON_NAX");
+    return v && v[0] != '\0' && v[0] != '0';
+  }();
+  return force_non_nax;
 }
 
 bool metal_gpu_ready() {
@@ -322,19 +331,40 @@ inline bool int8_nax_admitted(metal::Device& d, uint32_t M, uint32_t N, uint32_t
   return (M >= 128u) || (row_tiles * col_tiles >= cores);
 }
 
-inline bool sparse_qsa_mpp_supported(metal::Device& d) {
+inline bool sparse_qsa_mpp_supported(metal::Device& d, uint32_t group) {
   if (force_non_nax_env()) {
     return false;
   }
-  if (!d.mtl_device()->supportsFamily(MTL::GPUFamilyApple7)) {
+  if (group == 8u) {
+    // G8 V2 split kernels use Apple10 NAX register-direct layout (M=32, 4-row tiles);
+    // Apple7-9 devices use the pure-SIMD G8 fallback (also 4-row tiles).
+    if (!metal::is_nax_available() || d.get_architecture_gen() < 17 ||
+        !d.mtl_device()->supportsFamily(MTL::GPUFamilyApple10)) {
+      return false;
+    }
+  } else if (!d.mtl_device()->supportsFamily(MTL::GPUFamilyApple7)) {
     return false;
   }
-  if (!metallib_has_symbol(d, "qwen4_sparse_attn_q8_split_kv2_g12_d256")) {
+  const char* probe = (group == 8u)
+      ? "qwen4_sparse_attn_q8_split_kv2_g8_d256"
+      : "qwen4_sparse_attn_q8_split_kv2_g12_d256";
+  if (!metallib_has_symbol(d, probe)) {
     return false;
   }
   // Probe pipeline build once; gracefully degrade to SIMD fallback if rejected.
-  return try_get_cached_pipe(
-             d, "sparse_qsa", "qwen4_sparse_attn_q8_split_kv2_g12_d256") !=
+  return try_get_cached_pipe(d, "sparse_qsa", probe) != nullptr;
+}
+
+inline bool gdn_wy_nax_supported(metal::Device& d) {
+  if (force_non_nax_env() || !metal::is_nax_available() ||
+      d.get_architecture_gen() < 17 ||
+      !d.mtl_device()->supportsFamily(MTL::GPUFamilyApple10)) {
+    return false;
+  }
+  if (!metallib_has_symbol(d, "qwen4_gdn_prefill_wy_scan_nax")) {
+    return false;
+  }
+  return try_get_cached_pipe(d, "gdn_prefill", "qwen4_gdn_prefill_wy_scan_nax") !=
       nullptr;
 }
 
@@ -490,6 +520,7 @@ class Qwen4SparseQsaQkvPrepStore final : public fast::Custom {
       uint32_t base,
       uint32_t page_size,
       uint32_t rope_dims,
+      uint32_t num_q_heads,
       bool is_int8,
       float eps,
       float weight_offset)
@@ -502,6 +533,7 @@ class Qwen4SparseQsaQkvPrepStore final : public fast::Custom {
         base_(base),
         page_size_(page_size),
         rope_dims_(rope_dims),
+        num_q_heads_(num_q_heads),
         is_int8_(is_int8),
         eps_(eps),
         weight_offset_(weight_offset) {}
@@ -511,15 +543,17 @@ class Qwen4SparseQsaQkvPrepStore final : public fast::Custom {
   bool is_equivalent(const Primitive& other) const override {
     const auto& o = static_cast<const Qwen4SparseQsaQkvPrepStore&>(other);
     return base_ == o.base_ && page_size_ == o.page_size_ &&
-        rope_dims_ == o.rope_dims_ && is_int8_ == o.is_int8_ &&
-        eps_ == o.eps_ && weight_offset_ == o.weight_offset_;
+        rope_dims_ == o.rope_dims_ && num_q_heads_ == o.num_q_heads_ &&
+        is_int8_ == o.is_int8_ && eps_ == o.eps_ &&
+        weight_offset_ == o.weight_offset_;
   }
 
   std::vector<Shape> output_shapes(const std::vector<array>& inputs) override {
     const int rows = static_cast<int>(inputs[1].size() / 512);
     const int chunk_stride = ((rows + 7) / 8) * 8;
+    const int group = static_cast<int>(num_q_heads_ / 2u);
     std::vector<Shape> out{
-        Shape{2, chunk_stride, 12, 256},
+        Shape{2, chunk_stride, group, 256},
         inputs[8].shape(),
         inputs[9].shape(),
     };
@@ -580,7 +614,8 @@ class Qwen4SparseQsaQkvPrepStore final : public fast::Custom {
     p.weight_offset = weight_offset_;
     p.pool_blocks = pool_blocks;
     p.max_pages = max_pages;
-    p.qg_stride = 12288u;
+    p.qg_stride = num_q_heads_ * 512u;
+    p.num_q_heads = num_q_heads_;
 
     auto* pipe =
         get_cached_pipe(d, "sparse_qsa", "qwen4_qsa_qkv_prep_and_store");
@@ -609,7 +644,7 @@ class Qwen4SparseQsaQkvPrepStore final : public fast::Custom {
     }
     enc.set_bytes(p, 13);
     enc.dispatch_threadgroups(
-        MTL::Size(chunk_stride, 28, 1), MTL::Size(tg_threads, 1, 1));
+        MTL::Size(chunk_stride, num_q_heads_ + 4u, 1), MTL::Size(tg_threads, 1, 1));
   }
 
   std::vector<array> vjp(
@@ -624,6 +659,7 @@ class Qwen4SparseQsaQkvPrepStore final : public fast::Custom {
   uint32_t base_;
   uint32_t page_size_;
   uint32_t rope_dims_;
+  uint32_t num_q_heads_;
   bool is_int8_;
   float eps_;
   float weight_offset_;
@@ -639,6 +675,7 @@ class Qwen4SparseQsaPrefill final : public UnaryPrimitive {
       Stream stream,
       uint32_t base,
       uint32_t rows,
+      uint32_t group,
       uint32_t page_size,
       uint32_t ratio,
       uint32_t topk,
@@ -649,6 +686,7 @@ class Qwen4SparseQsaPrefill final : public UnaryPrimitive {
       : UnaryPrimitive(stream),
         base_(base),
         rows_(rows),
+        group_(group),
         page_size_(page_size),
         ratio_(ratio),
         topk_(topk),
@@ -661,14 +699,14 @@ class Qwen4SparseQsaPrefill final : public UnaryPrimitive {
 
   bool is_equivalent(const Primitive& other) const override {
     const auto& o = static_cast<const Qwen4SparseQsaPrefill&>(other);
-    return base_ == o.base_ && rows_ == o.rows_ && page_size_ == o.page_size_ &&
-        ratio_ == o.ratio_ && topk_ == o.topk_ && is_int8_ == o.is_int8_ &&
-        is_sparse_ == o.is_sparse_ && has_gate_ == o.has_gate_ &&
-        scale_ == o.scale_;
+    return base_ == o.base_ && rows_ == o.rows_ && group_ == o.group_ &&
+        page_size_ == o.page_size_ && ratio_ == o.ratio_ && topk_ == o.topk_ &&
+        is_int8_ == o.is_int8_ && is_sparse_ == o.is_sparse_ &&
+        has_gate_ == o.has_gate_ && scale_ == o.scale_;
   }
 
   std::vector<Shape> output_shapes(const std::vector<array>&) override {
-    return {Shape{1, static_cast<int>(rows_), 24 * 256}};
+    return {Shape{1, static_cast<int>(rows_), static_cast<int>(2u * group_ * 256u)}};
   }
 
   void eval_cpu(const std::vector<array>&, array&) override {
@@ -710,10 +748,11 @@ class Qwen4SparseQsaPrefill final : public UnaryPrimitive {
     out.set_data(allocator::malloc(out.nbytes()));
 
     const uint32_t chunk_stride = static_cast<uint32_t>(q_staged.shape(1));
-    const uint32_t total_tiles = (rows_ + 7u) / 8u;
+    const uint32_t tile_rows = (group_ == 8u) ? 4u : 8u;
+    const uint32_t total_tiles = (rows_ + tile_rows - 1u) / tile_rows;
     const uint32_t total_blocks = (base_ + rows_ + ratio_ - 1u) / ratio_;
     const uint32_t block_stride = is_sparse_
-        ? std::min(total_blocks, 8u * (topk_ + 1u))
+        ? std::min(total_blocks, tile_rows * (topk_ + 1u))
         : 0u;
     const uint32_t pool_blocks = static_cast<uint32_t>(k_pool.shape(0));
     const uint32_t max_pages = static_cast<uint32_t>(block_table.size());
@@ -737,6 +776,7 @@ class Qwen4SparseQsaPrefill final : public UnaryPrimitive {
       bp.total_blocks = total_blocks;
       bp.block_stride = std::max(1u, block_stride);
       bp.ratio = ratio_;
+      bp.tile_rows = tile_rows;
 
       auto* bl_pipe =
           get_cached_pipe(d, "sparse_qsa", "qwen4_sparse_block_lists");
@@ -752,7 +792,9 @@ class Qwen4SparseQsaPrefill final : public UnaryPrimitive {
           MTL::Size(total_tiles, 1, 1), MTL::Size(bl_threads, 1, 1));
     }
 
-    const bool use_mpp = sparse_qsa_mpp_supported(d);
+    const bool use_mpp = sparse_qsa_mpp_supported(d, group_);
+    const uint32_t num_q_heads = 2u * group_;
+    const uint32_t tile_m = tile_rows * group_;
     uint32_t splits = 1u;
     if (use_mpp) {
       const uint32_t cores = dynamic_gpu_cores();
@@ -777,16 +819,18 @@ class Qwen4SparseQsaPrefill final : public UnaryPrimitive {
     ap.split_count = splits;
     ap.total_tiles = total_tiles;
     ap.has_gate = has_gate_ ? 1u : 0u;
-    ap.gate_stride = 12288u;
+    ap.gate_stride = num_q_heads * 512u;
     ap.scale = scale_;
     ap.pool_blocks = pool_blocks;
     ap.max_pages = max_pages;
 
     if (!use_mpp) {
       // Non-NAX / non-Apple7 pure-SIMD fallback.
-      const char* simd_name = is_int8_
-          ? "qwen4_sparse_attn_q8_simd_kv2_g12_d256"
-          : "qwen4_sparse_attn_bf16_simd_kv2_g12_d256";
+      const char* simd_name = (group_ == 8u)
+          ? (is_int8_ ? "qwen4_sparse_attn_q8_simd_kv2_g8_d256"
+                      : "qwen4_sparse_attn_bf16_simd_kv2_g8_d256")
+          : (is_int8_ ? "qwen4_sparse_attn_q8_simd_kv2_g12_d256"
+                      : "qwen4_sparse_attn_bf16_simd_kv2_g12_d256");
       auto* simd_pipe = get_cached_pipe(d, "sparse_qsa", simd_name);
       const uint32_t simd_threads =
           require_tg_threads(simd_pipe, 256u, simd_name);
@@ -812,16 +856,20 @@ class Qwen4SparseQsaPrefill final : public UnaryPrimitive {
       enc.set_output_array(out, 9);
       enc.set_bytes(ap, 10);
       enc.dispatch_threadgroups(
-          MTL::Size(24, rows_, 1), MTL::Size(simd_threads, 1, 1));
+          MTL::Size(num_q_heads, rows_, 1), MTL::Size(simd_threads, 1, 1));
       return;
     }
 
-    const char* split_name = is_int8_
-        ? "qwen4_sparse_attn_q8_split_kv2_g12_d256"
-        : "qwen4_sparse_attn_bf16_split_kv2_g12_d256";
+    const char* split_name = (group_ == 8u)
+        ? (is_int8_ ? "qwen4_sparse_attn_q8_split_kv2_g8_d256"
+                    : "qwen4_sparse_attn_bf16_split_kv2_g8_d256")
+        : (is_int8_ ? "qwen4_sparse_attn_q8_split_kv2_g12_d256"
+                    : "qwen4_sparse_attn_bf16_split_kv2_g12_d256");
     auto* split_pipe = get_cached_pipe(d, "sparse_qsa", split_name);
+    const uint32_t desired_split_threads =
+        (group_ == 8u && is_int8_) ? 128u : 256u;
     const uint32_t split_threads =
-        require_tg_threads(split_pipe, 256u, split_name);
+        require_tg_threads(split_pipe, desired_split_threads, split_name);
 
     if (splits == 1u) {
       // Direct-store fast path: skips partials, stats, and reduce dispatch.
@@ -854,10 +902,10 @@ class Qwen4SparseQsaPrefill final : public UnaryPrimitive {
     }
 
     const int total_slots = static_cast<int>(2u * total_tiles * splits);
-    array partials =
-        make_temp_array(enc, Shape{total_slots, 96, 256}, float32);
-    array statistics =
-        make_temp_array(enc, Shape{total_slots, 96, 2}, float32);
+    array partials = make_temp_array(
+        enc, Shape{total_slots, static_cast<int>(tile_m), 256}, float32);
+    array statistics = make_temp_array(
+        enc, Shape{total_slots, static_cast<int>(tile_m), 2}, float32);
 
     enc.set_compute_pipeline_state(split_pipe);
     enc.set_input_array(q_staged, 0);
@@ -881,10 +929,12 @@ class Qwen4SparseQsaPrefill final : public UnaryPrimitive {
     enc.dispatch_threadgroups(
         MTL::Size(2, total_tiles, splits), MTL::Size(split_threads, 1, 1));
 
-    auto* reduce_pipe = get_cached_pipe(
-        d, "sparse_qsa", "qwen4_sparse_attn_reduce_kv2_g12_d256");
-    const uint32_t reduce_threads = require_tg_threads(
-        reduce_pipe, 256u, "qwen4_sparse_attn_reduce_kv2_g12_d256");
+    const char* reduce_name = (group_ == 8u)
+        ? "qwen4_sparse_attn_reduce_kv2_g8_d256"
+        : "qwen4_sparse_attn_reduce_kv2_g12_d256";
+    auto* reduce_pipe = get_cached_pipe(d, "sparse_qsa", reduce_name);
+    const uint32_t reduce_threads =
+        require_tg_threads(reduce_pipe, 256u, reduce_name);
     enc.set_compute_pipeline_state(reduce_pipe);
     enc.set_input_array(partials, 0);
     enc.set_input_array(statistics, 1);
@@ -897,12 +947,13 @@ class Qwen4SparseQsaPrefill final : public UnaryPrimitive {
     enc.set_output_array(out, 4);
     enc.set_bytes(ap, 5);
     enc.dispatch_threadgroups(
-        MTL::Size(2, 96, total_tiles), MTL::Size(reduce_threads, 1, 1));
+        MTL::Size(2, tile_m, total_tiles), MTL::Size(reduce_threads, 1, 1));
   }
 
  private:
   uint32_t base_;
   uint32_t rows_;
+  uint32_t group_;
   uint32_t page_size_;
   uint32_t ratio_;
   uint32_t topk_;
@@ -1140,7 +1191,8 @@ class Qwen4GdnPrefill final : public fast::Custom {
       bool has_history,
       bool sigmoid_gate,
       bool a_is_bf16,
-      float eps)
+      float eps,
+      bool force_non_nax = false)
       : Custom(
             stream,
             [](std::vector<array>) -> std::vector<array> {
@@ -1153,7 +1205,8 @@ class Qwen4GdnPrefill final : public fast::Custom {
         has_history_(has_history),
         sigmoid_gate_(sigmoid_gate),
         a_is_bf16_(a_is_bf16),
-        eps_(eps) {}
+        eps_(eps),
+        force_non_nax_(force_non_nax) {}
 
   DEFINE_NAME(Qwen4GdnPrefill)
 
@@ -1162,7 +1215,7 @@ class Qwen4GdnPrefill final : public fast::Custom {
     return hk_ == o.hk_ && hv_ == o.hv_ && tiled_heads_ == o.tiled_heads_ &&
         has_state_ == o.has_state_ && has_history_ == o.has_history_ &&
         sigmoid_gate_ == o.sigmoid_gate_ && a_is_bf16_ == o.a_is_bf16_ &&
-        eps_ == o.eps_;
+        eps_ == o.eps_ && force_non_nax_ == o.force_non_nax_;
   }
 
   std::vector<Shape> output_shapes(const std::vector<array>& inputs) override {
@@ -1204,17 +1257,18 @@ class Qwen4GdnPrefill final : public fast::Custom {
       enc.add_temporary(copy);
       return copy;
     };
-    auto strided_row = [&](const array& x) -> array {
-      if (x.strides(2) == 1 && (T == 1 || x.strides(1) >= 0)) {
+    auto strided_row = [&](const array& x, bool require_align4) -> array {
+      if (x.strides(2) == 1 && (T == 1 || x.strides(1) >= 0) &&
+          (!require_align4 || (x.offset() & 3) == 0)) {
         return x;
       }
       return copy_contiguous(x);
     };
 
-    const array bound_qkv = strided_row(inputs[0]);
-    const array bound_z = strided_row(inputs[1]);
-    const array bound_a = strided_row(inputs[2]);
-    const array bound_b = strided_row(inputs[3]);
+    const array bound_qkv = strided_row(inputs[0], /*require_align4=*/true);
+    const array bound_z = strided_row(inputs[1], /*require_align4=*/true);
+    const array bound_a = strided_row(inputs[2], /*require_align4=*/false);
+    const array bound_b = strided_row(inputs[3], /*require_align4=*/false);
     const array bound_conv_w =
         metal_helpers::ensure_aligned_contiguous(inputs[4], s, enc);
     const array bound_scale =
@@ -1241,7 +1295,8 @@ class Qwen4GdnPrefill final : public fast::Custom {
       const array& h = inputs[opt_idx++];
       const int r_axis = (h.ndim() == 3) ? 1 : 0;
       const int c_axis = (h.ndim() == 3) ? 2 : 1;
-      const array bh = (h.strides(c_axis) == 1 && h.strides(r_axis) >= 0)
+      const array bh =
+          (h.strides(c_axis) == 1 && h.strides(r_axis) >= 0 && (h.offset() & 3) == 0)
           ? h
           : copy_contiguous(h);
       hist_stride_r = static_cast<uint32_t>(bh.strides(r_axis));
@@ -1263,6 +1318,9 @@ class Qwen4GdnPrefill final : public fast::Custom {
     array beta = make_temp_array(
         enc, Shape{T, static_cast<int>(hv_)}, float32);
 
+    const bool use_wy_nax =
+        !force_non_nax_ && (T >= 64) && gdn_wy_nax_supported(d);
+
     Qwen4GdnPrefillParams p{};
     p.T = static_cast<uint32_t>(T);
     p.hk = hk_;
@@ -1278,16 +1336,20 @@ class Qwen4GdnPrefill final : public fast::Custom {
     p.z_stride_t = static_cast<uint32_t>(bound_z.strides(1));
     p.a_is_bf16 = a_is_bf16_ ? 1u : 0u;
     p.eps = eps_;
+    p.pad[0] = use_wy_nax ? 1u : 0u;
 
     const size_t Tu = static_cast<size_t>(T);
     const size_t Hku = static_cast<size_t>(hk_);
     const size_t Hvu = static_cast<size_t>(hv_);
 
-    // Stage 1: prologue_conv
+    // Stage 1: prologue_conv (16-token rolling bfloat4 tile per simdgroup)
+    constexpr size_t kGdnPrologueTileT = 16;
     auto* pro_pipe = get_cached_pipe(
         d, "gdn_prefill", "qwen4_gdn_prefill_prologue_conv");
     const uint32_t pro_threads = clamp_tg_threads(pro_pipe, 256u);
-    const size_t pro_total = std::max((2 * Hku + Hvu) * Tu * 32, Tu * Hvu);
+    const size_t num_t_tiles = (Tu + kGdnPrologueTileT - 1) / kGdnPrologueTileT;
+    const size_t pro_total =
+        std::max((2 * Hku + Hvu) * num_t_tiles * 32, Tu * Hvu);
     enc.set_compute_pipeline_state(pro_pipe);
     enc.set_input_array(bound_qkv, 0);
     enc.set_input_array(bound_conv_w, 1);
@@ -1307,23 +1369,44 @@ class Qwen4GdnPrefill final : public fast::Custom {
         MTL::Size((pro_total + pro_threads - 1) / pro_threads, 1, 1),
         MTL::Size(pro_threads, 1, 1));
 
-    // Stage 2: 16-row TG Block=16 scan
-    auto* scan_pipe =
-        get_cached_pipe(d, "gdn_prefill", "qwen4_gdn_prefill_scan");
-    const uint32_t scan_threads =
-        require_tg_threads(scan_pipe, 128u, "qwen4_gdn_prefill_scan");
-    enc.set_compute_pipeline_state(scan_pipe);
-    enc.set_input_array(qn, 0);
-    enc.set_input_array(kn, 1);
-    enc.set_input_array(v_out, 2);
-    enc.set_input_array(g, 3);
-    enc.set_input_array(beta, 4);
-    enc.set_input_array(bound_state, 5);
-    enc.set_output_array(outputs[0], 6);
-    enc.set_output_array(outputs[1], 7);
-    enc.set_bytes(p, 8);
-    enc.dispatch_threadgroups(
-        MTL::Size(Hvu * 8, 1, 1), MTL::Size(scan_threads, 1, 1));
+    // Stage 2: Single-kernel 4-SG Associative K-Split WY NAX (BT=16, v_slices=4
+    // -> 128 TGs for Hv=32, 192 TGs for Hv=48, fused 32x32x32 / 32x32x16 NAX,
+    // zero K_sh/W_sh/temp DRAM) on Apple10+ for T >= 64; sequential scan otherwise.
+    if (use_wy_nax) {
+      auto* wy_scan_pipe = get_cached_pipe(
+          d, "gdn_prefill", "qwen4_gdn_prefill_wy_scan_nax");
+      require_tg_threads(
+          wy_scan_pipe, 128u, "qwen4_gdn_prefill_wy_scan_nax");
+      enc.set_compute_pipeline_state(wy_scan_pipe);
+      enc.set_input_array(qn, 0);
+      enc.set_input_array(kn, 1);
+      enc.set_input_array(v_out, 2);
+      enc.set_input_array(g, 3);
+      enc.set_input_array(beta, 4);
+      enc.set_input_array(bound_state, 5);
+      enc.set_output_array(outputs[0], 6);
+      enc.set_output_array(outputs[1], 7);
+      enc.set_bytes(p, 8);
+      enc.dispatch_threadgroups(
+          MTL::Size(1, 4, Hvu), MTL::Size(32, 4, 1));
+    } else {
+      auto* scan_pipe =
+          get_cached_pipe(d, "gdn_prefill", "qwen4_gdn_prefill_scan");
+      const uint32_t scan_threads =
+          require_tg_threads(scan_pipe, 128u, "qwen4_gdn_prefill_scan");
+      enc.set_compute_pipeline_state(scan_pipe);
+      enc.set_input_array(qn, 0);
+      enc.set_input_array(kn, 1);
+      enc.set_input_array(v_out, 2);
+      enc.set_input_array(g, 3);
+      enc.set_input_array(beta, 4);
+      enc.set_input_array(bound_state, 5);
+      enc.set_output_array(outputs[0], 6);
+      enc.set_output_array(outputs[1], 7);
+      enc.set_bytes(p, 8);
+      enc.dispatch_threadgroups(
+          MTL::Size(Hvu * 8, 1, 1), MTL::Size(scan_threads, 1, 1));
+    }
 
     // Stage 3: in-place RMSNorm (FP32 norm_w) + sigmoid/silu gate
     auto* tail_pipe =
@@ -1357,6 +1440,7 @@ class Qwen4GdnPrefill final : public fast::Custom {
   bool sigmoid_gate_;
   bool a_is_bf16_;
   float eps_;
+  bool force_non_nax_;
 };
 
 // ============================================================================
@@ -2355,9 +2439,15 @@ extern "C" bool mlx_qwen4_sparse_qsa_qkv_prep_store(
     }
     const int64_t rows = static_cast<int64_t>(k_in.size()) / 512;
     const int64_t half_rope = rope_dims / 2;
-    if (rows < 1 || rows > 65535 ||
-        qg.size() != static_cast<size_t>(rows) * 12288 ||
-        v_in.size() != static_cast<size_t>(rows) * 512 ||
+    if (rows < 1 || rows > 65535 || (qg.size() % (static_cast<size_t>(rows) * 512)) != 0) {
+      return false;
+    }
+    const uint32_t num_q_heads =
+        static_cast<uint32_t>(qg.size() / (static_cast<size_t>(rows) * 512));
+    if (num_q_heads != 16u && num_q_heads != 24u) {
+      return false;
+    }
+    if (v_in.size() != static_cast<size_t>(rows) * 512 ||
         qnw_raw.size() != 256 || knw_raw.size() != 256 ||
         (half_rope > 0 &&
          (cos_tbl.size() != static_cast<size_t>(rows) * half_rope ||
@@ -2391,8 +2481,9 @@ extern "C" bool mlx_qwen4_sparse_qsa_qkv_prep_store(
         v_pool,
     };
     const int chunk_stride = static_cast<int>(((rows + 7) / 8) * 8);
+    const int group = static_cast<int>(num_q_heads / 2u);
     std::vector<Shape> shapes{
-        Shape{2, chunk_stride, 12, 256},
+        Shape{2, chunk_stride, group, 256},
         k_pool.shape(),
         v_pool.shape(),
     };
@@ -2427,6 +2518,7 @@ extern "C" bool mlx_qwen4_sparse_qsa_qkv_prep_store(
             static_cast<uint32_t>(base),
             static_cast<uint32_t>(page_size),
             static_cast<uint32_t>(rope_dims),
+            num_q_heads,
             is_int8,
             eps,
             weight_offset),
@@ -2493,12 +2585,6 @@ extern "C" mlx_array* mlx_qwen4_sparse_qsa_prefill(
     if (base < 0 || rows < 1 || rows > 65535 || page_size != 32 || ratio != 4) {
       return nullptr;
     }
-    auto& d = metal::device(Device::gpu);
-    if (!metallib_has_symbol(d, "qwen4_sparse_block_lists") ||
-        !metallib_has_symbol(d, "qwen4_sparse_attn_q8_simd_kv2_g12_d256")) {
-      return nullptr;
-    }
-
     const auto& q_staged = *reinterpret_cast<array*>(q_staged_h);
     const auto& k_pool = *reinterpret_cast<array*>(k_pool_h);
     const auto& v_pool = *reinterpret_cast<array*>(v_pool_h);
@@ -2507,7 +2593,18 @@ extern "C" mlx_array* mlx_qwen4_sparse_qsa_prefill(
     const int chunk_stride = ((rows + 7) / 8) * 8;
     if (q_staged.dtype() != bfloat16 || q_staged.ndim() != 4 ||
         q_staged.shape(0) != 2 || q_staged.shape(1) < chunk_stride ||
-        q_staged.shape(2) != 12 || q_staged.shape(3) != 256) {
+        (q_staged.shape(2) != 8 && q_staged.shape(2) != 12) ||
+        q_staged.shape(3) != 256) {
+      return nullptr;
+    }
+    const uint32_t group = static_cast<uint32_t>(q_staged.shape(2));
+    const uint32_t num_q_heads = 2u * group;
+    auto& d = metal::device(Device::gpu);
+    const char* simd_probe = (group == 8u)
+        ? "qwen4_sparse_attn_q8_simd_kv2_g8_d256"
+        : "qwen4_sparse_attn_q8_simd_kv2_g12_d256";
+    if (!metallib_has_symbol(d, "qwen4_sparse_block_lists") ||
+        !metallib_has_symbol(d, simd_probe)) {
       return nullptr;
     }
     const bool is_int8 = (k_pool.dtype() == int8);
@@ -2565,19 +2662,20 @@ extern "C" mlx_array* mlx_qwen4_sparse_qsa_prefill(
     if (has_gate) {
       const auto& qg = *reinterpret_cast<array*>(qg_h);
       if (qg.dtype() != bfloat16 ||
-          qg.size() != static_cast<size_t>(rows) * 12288) {
+          qg.size() != static_cast<size_t>(rows) * static_cast<size_t>(num_q_heads) * 512) {
         return nullptr;
       }
       inputs.push_back(qg);
     }
 
     auto out = array(
-        Shape{1, rows, 24 * 256},
+        Shape{1, rows, static_cast<int>(num_q_heads * 256u)},
         bfloat16,
         std::make_shared<Qwen4SparseQsaPrefill>(
             to_stream(Device::gpu),
             static_cast<uint32_t>(base),
             static_cast<uint32_t>(rows),
+            group,
             static_cast<uint32_t>(page_size),
             static_cast<uint32_t>(ratio),
             topk,
@@ -2860,6 +2958,7 @@ extern "C" bool mlx_qwen4_gdn_prefill_fused(
     float eps,
     bool tiled_heads,
     bool sigmoid_gate,
+    bool force_non_nax,
     mlx_array** out_y,
     mlx_array** out_state,
     mlx_array** out_history) {
@@ -2963,7 +3062,8 @@ extern "C" bool mlx_qwen4_gdn_prefill_fused(
             has_history,
             sigmoid_gate,
             a_is_bf16,
-            eps),
+            eps,
+            force_non_nax),
         std::move(inputs));
     *out_y = reinterpret_cast<mlx_array*>(new array(std::move(results[0])));
     *out_state = reinterpret_cast<mlx_array*>(new array(std::move(results[1])));
@@ -2986,6 +3086,7 @@ extern "C" bool mlx_qwen4_gdn_prefill_fused(
   (void)eps;
   (void)tiled_heads;
   (void)sigmoid_gate;
+  (void)force_non_nax;
 #endif
   return false;
 }

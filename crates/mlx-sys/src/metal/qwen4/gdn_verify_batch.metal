@@ -1,5 +1,5 @@
 // AOT Batched Multi-Lane GDN Decode, Deferred-Fold Chain Verify & Tree Verify
-// kernels for Qwen3.8-Flash-Next (qwen4_exp).
+// kernels for Qwen4 (`qwen4_exp`: Flash-Next `(16, 48)` & Qwen4-35B `(16, 32)`).
 // Compiled into `paged_attn.metallib` with `-fno-fast-math` (0 JIT).
 //
 // Bit-exact Qwen4 GDN math contract (matches `gdn_complete.metal.inc` bit-for-bit):
@@ -10,11 +10,11 @@
 //     `normalized = bfloat(v / divisor)`;
 //     `q = float(bfloat(normalized * bfloat(0.08838834764831845f)))`;
 //     `k = float(normalized)`.
-//   - Key-head map: `hk = tiled_heads ? (hv % 16) : (hv / 3)`.
+//   - Key-head map: `hk = tiled_heads ? (hv % HK) : (hv / (HV / HK))`.
 //   - Gates (FP32): `softplus = max(ax, 0) + log1p(precise::exp(-abs(ax)))`;
 //     `decay = precise::exp(softplus * scale[hv])`;
 //     `beta = precise_sigmoid_f32(b[hv])` (FP32, NOT BF16).
-//   - Recurrence: FP32 state [L, 48, 128, 128], 4 value rows per SIMD group.
+//   - Recurrence: FP32 state [L, HV, 128, 128], 4 value rows per SIMD group.
 //   - Output norm + gate: `divisor = metal::precise::sqrt(total / 128.0f + eps)`;
 //     `n = bfloat((v / divisor) * norm_w[d])`;
 //     `out = bfloat(float(n) * gate(z))` (sigmoid gate for Flash-Next; silu optional).
@@ -45,6 +45,12 @@ struct GdnVerifyBatchParams {
   float    eps;
   uint32_t v_splits;
   uint32_t flags; // bit 0: prev_is_mask (1=u32 bitmask, 0=i32 count); bit 1: silu_gate (0=sigmoid, 1=silu)
+  uint32_t hk;
+  uint32_t hv;
+  uint32_t qkv_stride_t;
+  uint32_t z_stride_t;
+  uint32_t prev_qkv_stride_t;
+  uint32_t _pad0;
 };
 
 struct GdnReplaySettleParams {
@@ -54,6 +60,10 @@ struct GdnReplaySettleParams {
   uint32_t tiled_heads;
   uint32_t v_splits;
   uint32_t flags; // bit 0: prev_is_mask (1=u32 bitmask, 0=i32 count)
+  uint32_t hk;
+  uint32_t hv;
+  uint32_t prev_qkv_stride_t;
+  uint32_t _pad0;
 };
 
 struct GdnDecodeBatchParams {
@@ -62,6 +72,10 @@ struct GdnDecodeBatchParams {
   uint32_t tiled_heads;
   float    eps;
   uint32_t v_splits;
+  uint32_t hk;
+  uint32_t hv;
+  uint32_t qkv_stride_t;
+  uint32_t z_stride_t;
   uint32_t _pad0;
 };
 
@@ -117,6 +131,29 @@ inline uint qwen4_path_row(uint mask, uint k) {
   return ctz(rem);
 }
 
+// Lock-free cross-threadgroup arrival for split-V GDN kernels (Splash `split_reduce.h` pattern).
+// True in every thread of the last-arriving threadgroup for a given head.
+inline bool gdn_split_arrive_last(device atomic_uint* counter, uint splits,
+                                  uint thread_index, threadgroup uint* arrival) {
+  threadgroup_barrier(mem_flags::mem_device);
+  if (thread_index == 0u) {
+    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst,
+                        thread_scope_device);
+    *arrival = atomic_fetch_add_explicit(counter, 1u, memory_order_relaxed);
+    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst,
+                        thread_scope_device);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+  return *arrival == (splits - 1u);
+}
+
+// Reset counter to zero for the next dispatch; called only by the last-arriving threadgroup.
+inline void gdn_split_release(device atomic_uint* counter, uint thread_index) {
+  if (thread_index == 0u) {
+    atomic_store_explicit(counter, 0u, memory_order_relaxed);
+  }
+}
+
 // ============================================================================
 // 1. AOT Multi-Lane / Solo Batched GDN Decode (`qwen4_gdn_decode_batch` + `_split`)
 //    Bit-exact match to `gdn_complete.metal.inc` across L >= 1 lanes & M1-M5+!
@@ -140,9 +177,10 @@ inline uint qwen4_path_row(uint mask, uint k) {
     uint3 tg_pos [[threadgroup_position_in_grid]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
-  constexpr uint W = 10240u;
-  constexpr uint HV = 48u;
-  constexpr uint HK = 16u;
+  const uint HK = params.hk;
+  const uint HV = params.hv;
+  const uint W = (2u * HK + HV) * 128u;
+  const uint kv_ratio = HV / HK;
 
   const uint gid = tg_pos.z;
   const uint l = gid / HV;
@@ -150,73 +188,123 @@ inline uint qwen4_path_row(uint mask, uint k) {
     return;
   }
   const uint hv = gid - l * HV;
-  const uint hk = params.tiled_heads ? (hv % HK) : (hv / 3u);
-  const bool owns_hk = params.tiled_heads ? (hv < HK) : ((hv % 3u) == 0u);
+  const uint hk = params.tiled_heads ? (hv % HK) : (hv / kv_ratio);
+  const bool owns_hk = params.tiled_heads ? (hv < HK) : ((hv % kv_ratio) == 0u);
   const uint kc = params.kc;
   const uint hist_len = kc - 1u;
 
-  threadgroup float q_shared[128];
-  threadgroup float k_shared[128];
-  threadgroup float v_shared[128];
+  const device float4* s_in4 = reinterpret_cast<const device float4*>(state_in);
+  device float4* s_out4 = reinterpret_cast<device float4*>(state_out);
+  const ulong state_base4 = (ulong(l) * ulong(HV) + ulong(hv)) * 4096ul;
+  // Prefetch all 4 FP32 state rows before conv1d so DRAM latency overlaps conv + Q/K/V/L2Norm.
+  float4 sv0 = s_in4[state_base4 + ulong(sg * 4u + 0u) * 32ul + ulong(lane)];
+  float4 sv1 = s_in4[state_base4 + ulong(sg * 4u + 1u) * 32ul + ulong(lane)];
+  float4 sv2 = s_in4[state_base4 + ulong(sg * 4u + 2u) * 32ul + ulong(lane)];
+  float4 sv3 = s_in4[state_base4 + ulong(sg * 4u + 3u) * 32ul + ulong(lane)];
+
+  alignas(16) threadgroup float q_shared[128];
+  alignas(16) threadgroup float k_shared[128];
+  alignas(16) threadgroup float v_shared[128];
   threadgroup float gates[2];
-  threadgroup bfloat y_shared[128];
+  alignas(16) threadgroup bfloat y_shared[128];
 
   const ulong conv_lane_base = ulong(l) * ulong(hist_len) * ulong(W);
-  const ulong qkv_base = ulong(l) * ulong(W);
+  const ulong qkv_base = ulong(l) * ulong(params.qkv_stride_t);
 
   if (sg < 3u) {
     const uint vec = sg == 0u ? hk : (sg == 1u ? (HK + hk) : (2u * HK + hv));
+    const uint ch0 = vec * 128u + lane * 4u;
     float values[4];
     float total = 0.0f;
-    for (uint i = 0u; i < 4u; ++i) {
-      const uint ch = vec * 128u + lane * 4u + i;
-      const bfloat x_new = qkv[qkv_base + ulong(ch)];
-      float c = 0.0f;
-      {
-        #pragma clang fp contract(off)
-        #pragma clang fp reassociate(off)
-        for (uint j = 0u; j < kc; ++j) {
-          float x_val = float(j + 1u == kc
-                                  ? x_new
-                                  : conv_in[conv_lane_base + ulong(j) * ulong(W) + ulong(ch)]);
-          float product = x_val * conv_w[ulong(ch) * ulong(kc) + ulong(j)];
-          c = product + c;
-        }
-      }
-      bfloat raw = bfloat(c);
-      bfloat sig = qwen4_precise_sigmoid_bf16(raw);
-      bfloat activated = raw * sig;
-      values[i] = float(activated);
-      total += values[i] * values[i];
+    if (kc == 4u && (params.qkv_stride_t & 3u) == 0u) {
+      const bfloat4 x_new4 =
+          *reinterpret_cast<const device bfloat4*>(qkv + qkv_base + ulong(ch0));
+      const bfloat4 h0 =
+          *reinterpret_cast<const device bfloat4*>(conv_in + conv_lane_base + ulong(ch0));
+      const bfloat4 h1 =
+          *reinterpret_cast<const device bfloat4*>(conv_in + conv_lane_base + ulong(W) + ulong(ch0));
+      const bfloat4 h2 =
+          *reinterpret_cast<const device bfloat4*>(conv_in + conv_lane_base + 2ul * ulong(W) + ulong(ch0));
       if (sg == 2u || owns_hk) {
-        for (uint j = 0u; j < hist_len; ++j) {
-          conv_out[conv_lane_base + ulong(j) * ulong(W) + ulong(ch)] =
-              (j + 1u == hist_len)
-                  ? x_new
-                  : conv_in[conv_lane_base + ulong(j + 1u) * ulong(W) + ulong(ch)];
+        *reinterpret_cast<device bfloat4*>(conv_out + conv_lane_base + ulong(ch0)) = h1;
+        *reinterpret_cast<device bfloat4*>(conv_out + conv_lane_base + ulong(W) + ulong(ch0)) = h2;
+        *reinterpret_cast<device bfloat4*>(conv_out + conv_lane_base + 2ul * ulong(W) + ulong(ch0)) = x_new4;
+      }
+      const device float4* cw4 = reinterpret_cast<const device float4*>(conv_w) + ulong(ch0);
+      const float4 w_arr[4] = {cw4[0], cw4[1], cw4[2], cw4[3]};
+      const float h0a[4] = {float(h0.x), float(h0.y), float(h0.z), float(h0.w)};
+      const float h1a[4] = {float(h1.x), float(h1.y), float(h1.z), float(h1.w)};
+      const float h2a[4] = {float(h2.x), float(h2.y), float(h2.z), float(h2.w)};
+      const float xna[4] = {float(x_new4.x), float(x_new4.y), float(x_new4.z), float(x_new4.w)};
+      #pragma unroll
+      for (uint i = 0u; i < 4u; ++i) {
+        float c = 0.0f;
+        {
+          #pragma clang fp contract(off)
+          #pragma clang fp reassociate(off)
+          c = (h0a[i] * w_arr[i].x) + c;
+          c = (h1a[i] * w_arr[i].y) + c;
+          c = (h2a[i] * w_arr[i].z) + c;
+          c = (xna[i] * w_arr[i].w) + c;
+        }
+        bfloat raw = bfloat(c);
+        bfloat sig = qwen4_precise_sigmoid_bf16(raw);
+        bfloat activated = raw * sig;
+        values[i] = float(activated);
+        total += values[i] * values[i];
+      }
+    } else {
+      for (uint i = 0u; i < 4u; ++i) {
+        const uint ch = ch0 + i;
+        const bfloat x_new = qkv[qkv_base + ulong(ch)];
+        float c = 0.0f;
+        {
+          #pragma clang fp contract(off)
+          #pragma clang fp reassociate(off)
+          for (uint j = 0u; j < kc; ++j) {
+            float x_val = float(j + 1u == kc
+                                    ? x_new
+                                    : conv_in[conv_lane_base + ulong(j) * ulong(W) + ulong(ch)]);
+            float product = x_val * conv_w[ulong(ch) * ulong(kc) + ulong(j)];
+            c = product + c;
+          }
+        }
+        bfloat raw = bfloat(c);
+        bfloat sig = qwen4_precise_sigmoid_bf16(raw);
+        bfloat activated = raw * sig;
+        values[i] = float(activated);
+        total += values[i] * values[i];
+        if (sg == 2u || owns_hk) {
+          for (uint j = 0u; j < hist_len; ++j) {
+            conv_out[conv_lane_base + ulong(j) * ulong(W) + ulong(ch)] =
+                (j + 1u == hist_len)
+                    ? x_new
+                    : conv_in[conv_lane_base + ulong(j + 1u) * ulong(W) + ulong(ch)];
+          }
         }
       }
     }
     if (sg < 2u) {
       total = simd_sum(total);
       float divisor = metal::precise::sqrt(total + 1e-6f);
+      float4 out4;
+      #pragma unroll
       for (uint i = 0u; i < 4u; ++i) {
         bfloat normalized = bfloat(values[i] / divisor);
-        if (sg == 0u) {
-          q_shared[lane * 4u + i] =
-              float(bfloat(normalized * bfloat(0.08838834764831845f)));
-        } else {
-          k_shared[lane * 4u + i] = float(normalized);
-        }
+        out4[i] = (sg == 0u)
+            ? float(bfloat(normalized * bfloat(0.08838834764831845f)))
+            : float(normalized);
+      }
+      if (sg == 0u) {
+        reinterpret_cast<threadgroup float4*>(q_shared)[lane] = out4;
+      } else {
+        reinterpret_cast<threadgroup float4*>(k_shared)[lane] = out4;
       }
     } else {
-      for (uint i = 0u; i < 4u; ++i) {
-        v_shared[lane * 4u + i] = values[i];
-      }
+      reinterpret_cast<threadgroup float4*>(v_shared)[lane] =
+          float4(values[0], values[1], values[2], values[3]);
     }
-  }
-
-  if (sg == 0u && lane == 0u) {
+  } else if (sg == 3u && lane == 0u) {
     float ax = a[ulong(l) * ulong(HV) + ulong(hv)] + dt[hv];
     float softplus =
         metal::max(ax, 0.0f) + qwen4_log1p(metal::precise::exp(-metal::abs(ax)));
@@ -225,79 +313,103 @@ inline uint qwen4_path_row(uint mask, uint k) {
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  const ulong state_base = (ulong(l) * ulong(HV) + ulong(hv)) * 16384ul;
-  float s[4][4];
-  float memory[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-  for (uint i = 0u; i < 4u; ++i) {
-    const uint k = lane * 4u + i;
-    for (uint r = 0u; r < 4u; ++r) {
-      const uint v = sg * 4u + r;
-      s[r][i] = state_in[state_base + ulong(v) * 128ul + ulong(k)] * gates[0];
-      memory[r] += s[r][i] * k_shared[k];
-    }
+  const float decay = gates[0];
+  const float beta = gates[1];
+  const float4 k4 = reinterpret_cast<const threadgroup float4*>(k_shared)[lane];
+  const float4 q4 = reinterpret_cast<const threadgroup float4*>(q_shared)[lane];
+
+  float4 sv[4] = {sv0, sv1, sv2, sv3};
+  float memory[4];
+  #pragma unroll
+  for (uint r = 0u; r < 4u; ++r) {
+    sv[r] = sv[r] * decay;
+    float m = 0.0f;
+    m += sv[r].x * k4.x;
+    m += sv[r].y * k4.y;
+    m += sv[r].z * k4.z;
+    m += sv[r].w * k4.w;
+    memory[r] = m;
   }
   float delta[4];
+  #pragma unroll
   for (uint r = 0u; r < 4u; ++r) {
     memory[r] = simd_sum(memory[r]);
-    delta[r] = (v_shared[sg * 4u + r] - memory[r]) * gates[1];
+    delta[r] = (v_shared[sg * 4u + r] - memory[r]) * beta;
   }
-  float result[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-  for (uint i = 0u; i < 4u; ++i) {
-    const uint k = lane * 4u + i;
-    for (uint r = 0u; r < 4u; ++r) {
-      const uint v = sg * 4u + r;
-      s[r][i] = s[r][i] + k_shared[k] * delta[r];
-      result[r] += s[r][i] * q_shared[k];
-      state_out[state_base + ulong(v) * 128ul + ulong(k)] = s[r][i];
-    }
+  float result[4];
+  #pragma unroll
+  for (uint r = 0u; r < 4u; ++r) {
+    const uint v = sg * 4u + r;
+    sv[r] = sv[r] + k4 * delta[r];
+    float acc = 0.0f;
+    acc += sv[r].x * q4.x;
+    acc += sv[r].y * q4.y;
+    acc += sv[r].z * q4.z;
+    acc += sv[r].w * q4.w;
+    result[r] = acc;
+    s_out4[state_base4 + ulong(v) * 32ul + ulong(lane)] = sv[r];
   }
+  #pragma unroll
   for (uint r = 0u; r < 4u; ++r) {
     result[r] = simd_sum(result[r]);
-    if (lane == 0u) {
-      y_shared[sg * 4u + r] = bfloat(result[r]);
-    }
+  }
+  if (lane == 0u) {
+    reinterpret_cast<threadgroup bfloat4*>(y_shared)[sg] =
+        bfloat4(bfloat(result[0]), bfloat(result[1]), bfloat(result[2]), bfloat(result[3]));
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
   if (sg == 0u) {
-    float values[4];
+    const bfloat4 yv = reinterpret_cast<const threadgroup bfloat4*>(y_shared)[lane];
+    const float values[4] = {float(yv.x), float(yv.y), float(yv.z), float(yv.w)};
     float total = 0.0f;
-    for (uint i = 0u; i < 4u; ++i) {
-      values[i] = float(y_shared[lane * 4u + i]);
-      total += values[i] * values[i];
-    }
+    total += values[0] * values[0];
+    total += values[1] * values[1];
+    total += values[2] * values[2];
+    total += values[3] * values[3];
     total = simd_sum(total);
-    float divisor = metal::precise::sqrt(total / 128.0f + params.eps);
-    const ulong obase = (ulong(l) * ulong(HV) + ulong(hv)) * 128ul;
+    const float divisor = metal::precise::sqrt(total / 128.0f + params.eps);
+    const float4 nw = float4(reinterpret_cast<const device packed_float4*>(norm_w)[lane]);
+    const float nw_arr[4] = {nw.x, nw.y, nw.z, nw.w};
+    const ulong obase4 = (ulong(l) * ulong(HV) + ulong(hv)) * 32ul;
+    const ulong zbase = ulong(l) * ulong(params.z_stride_t) + ulong(hv) * 128ul + ulong(lane) * 4ul;
+    bfloat out_vals[4];
+    #pragma unroll
     for (uint i = 0u; i < 4u; ++i) {
-      const uint d = lane * 4u + i;
-      bfloat normalized = bfloat((values[i] / divisor) * norm_w[d]);
-      out[obase + ulong(d)] =
+      bfloat normalized = bfloat((values[i] / divisor) * nw_arr[i]);
+      out_vals[i] =
           bfloat(float(normalized) *
-                 qwen4_precise_sigmoid_f32(float(z[obase + ulong(d)])));
+                 qwen4_precise_sigmoid_f32(float(z[zbase + ulong(i)])));
     }
+    reinterpret_cast<device bfloat4*>(out)[obase4 + ulong(lane)] =
+        bfloat4(out_vals[0], out_vals[1], out_vals[2], out_vals[3]);
   }
 }
 
 [[kernel]] void qwen4_gdn_decode_batch_split(
     const device bfloat* qkv [[buffer(0)]],
-    const device float* a [[buffer(1)]],
-    const device float* b [[buffer(2)]],
-    const device float* conv_w [[buffer(3)]],
-    const device float* scale [[buffer(4)]],
-    const device float* dt [[buffer(5)]],
-    const device float* state_in [[buffer(6)]],
-    const device bfloat* conv_in [[buffer(7)]],
-    device bfloat* y_tmp [[buffer(8)]],
-    device float* state_out [[buffer(9)]],
-    device bfloat* conv_out [[buffer(10)]],
-    constant GdnDecodeBatchParams& params [[buffer(11)]],
+    const device bfloat* z [[buffer(1)]],
+    const device float* a [[buffer(2)]],
+    const device float* b [[buffer(3)]],
+    const device float* conv_w [[buffer(4)]],
+    const device float* scale [[buffer(5)]],
+    const device float* dt [[buffer(6)]],
+    const device float* norm_w [[buffer(7)]],
+    const device float* state_in [[buffer(8)]],
+    const device bfloat* conv_in [[buffer(9)]],
+    device bfloat* out [[buffer(10)]],
+    device float* state_out [[buffer(11)]],
+    device bfloat* conv_out [[buffer(12)]],
+    device coherent(device) bfloat* y_tmp [[buffer(13)]],
+    device atomic_uint* counters [[buffer(14)]],
+    constant GdnDecodeBatchParams& params [[buffer(15)]],
     uint3 tg_pos [[threadgroup_position_in_grid]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
-  constexpr uint W = 10240u;
-  constexpr uint HV = 48u;
-  constexpr uint HK = 16u;
+  const uint HK = params.hk;
+  const uint HV = params.hv;
+  const uint W = (2u * HK + HV) * 128u;
+  const uint kv_ratio = HV / HK;
 
   const uint gid = tg_pos.z;
   const uint l = gid / HV;
@@ -305,21 +417,22 @@ inline uint qwen4_path_row(uint mask, uint k) {
     return;
   }
   const uint hv = gid - l * HV;
-  const uint hk = params.tiled_heads ? (hv % HK) : (hv / 3u);
-  const bool owns_hk = params.tiled_heads ? (hv < HK) : ((hv % 3u) == 0u);
+  const uint hk = params.tiled_heads ? (hv % HK) : (hv / kv_ratio);
+  const bool owns_hk = params.tiled_heads ? (hv < HK) : ((hv % kv_ratio) == 0u);
   const uint kc = params.kc;
   const uint hist_len = kc - 1u;
   const uint v_chunk = 128u / params.v_splits;
   const uint v_base = tg_pos.y * v_chunk;
   const bool is_primary = (tg_pos.y == 0u);
 
-  threadgroup float q_shared[128];
-  threadgroup float k_shared[128];
-  threadgroup float v_shared[128];
+  alignas(16) threadgroup float q_shared[128];
+  alignas(16) threadgroup float k_shared[128];
+  alignas(16) threadgroup float v_shared[128];
   threadgroup float gates[2];
+  threadgroup uint arrival;
 
   const ulong conv_lane_base = ulong(l) * ulong(hist_len) * ulong(W);
-  const ulong qkv_base = ulong(l) * ulong(W);
+  const ulong qkv_base = ulong(l) * ulong(params.qkv_stride_t);
 
   if (sg < 3u) {
     const uint vec = sg == 0u ? hk : (sg == 1u ? (HK + hk) : (2u * HK + hv));
@@ -382,38 +495,91 @@ inline uint qwen4_path_row(uint mask, uint k) {
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  const ulong state_base = (ulong(l) * ulong(HV) + ulong(hv)) * 16384ul;
-  float s[4][4];
-  float memory[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-  for (uint i = 0u; i < 4u; ++i) {
-    const uint k = lane * 4u + i;
-    for (uint r = 0u; r < 4u; ++r) {
-      const uint v = v_base + sg * 4u + r;
-      s[r][i] = state_in[state_base + ulong(v) * 128ul + ulong(k)] * gates[0];
-      memory[r] += s[r][i] * k_shared[k];
-    }
+  const device float4* s_in4 = reinterpret_cast<const device float4*>(state_in);
+  device float4* s_out4 = reinterpret_cast<device float4*>(state_out);
+  const ulong state_base4 = (ulong(l) * ulong(HV) + ulong(hv)) * 4096ul;
+  const float decay = gates[0];
+  const float beta = gates[1];
+  const float4 k4 = reinterpret_cast<const threadgroup float4*>(k_shared)[lane];
+  const float4 q4 = reinterpret_cast<const threadgroup float4*>(q_shared)[lane];
+
+  float4 sv[4];
+  #pragma unroll
+  for (uint r = 0u; r < 4u; ++r) {
+    const uint v = v_base + sg * 4u + r;
+    sv[r] = s_in4[state_base4 + ulong(v) * 32ul + ulong(lane)];
+  }
+  float memory[4];
+  #pragma unroll
+  for (uint r = 0u; r < 4u; ++r) {
+    sv[r] = sv[r] * decay;
+    float m = 0.0f;
+    m += sv[r].x * k4.x;
+    m += sv[r].y * k4.y;
+    m += sv[r].z * k4.z;
+    m += sv[r].w * k4.w;
+    memory[r] = m;
   }
   float delta[4];
+  #pragma unroll
   for (uint r = 0u; r < 4u; ++r) {
     memory[r] = simd_sum(memory[r]);
-    delta[r] = (v_shared[v_base + sg * 4u + r] - memory[r]) * gates[1];
+    delta[r] = (v_shared[v_base + sg * 4u + r] - memory[r]) * beta;
   }
-  float result[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-  for (uint i = 0u; i < 4u; ++i) {
-    const uint k = lane * 4u + i;
-    for (uint r = 0u; r < 4u; ++r) {
-      const uint v = v_base + sg * 4u + r;
-      s[r][i] = s[r][i] + k_shared[k] * delta[r];
-      result[r] += s[r][i] * q_shared[k];
-      state_out[state_base + ulong(v) * 128ul + ulong(k)] = s[r][i];
-    }
+  float result[4];
+  #pragma unroll
+  for (uint r = 0u; r < 4u; ++r) {
+    const uint v = v_base + sg * 4u + r;
+    sv[r] = sv[r] + k4 * delta[r];
+    float acc = 0.0f;
+    acc += sv[r].x * q4.x;
+    acc += sv[r].y * q4.y;
+    acc += sv[r].z * q4.z;
+    acc += sv[r].w * q4.w;
+    result[r] = acc;
+    s_out4[state_base4 + ulong(v) * 32ul + ulong(lane)] = sv[r];
   }
-  const ulong ybase = (ulong(l) * ulong(HV) + ulong(hv)) * 128ul;
+  #pragma unroll
   for (uint r = 0u; r < 4u; ++r) {
     result[r] = simd_sum(result[r]);
-    if (lane == 0u) {
-      y_tmp[ybase + ulong(v_base + sg * 4u + r)] = bfloat(result[r]);
+  }
+  device coherent(device) bfloat4* y_tmp4 =
+      reinterpret_cast<device coherent(device) bfloat4*>(y_tmp);
+  const ulong ybase4 = (ulong(l) * ulong(HV) + ulong(hv)) * 32ul;
+  if (lane == 0u) {
+    y_tmp4[ybase4 + ulong((v_base >> 2u) + sg)] =
+        bfloat4(bfloat(result[0]), bfloat(result[1]), bfloat(result[2]), bfloat(result[3]));
+  }
+
+  // Single-dispatch inline RMSNorm + sigmoid gate in the last-arriving V-split TG.
+  const uint tid = sg * 32u + lane;
+  if (gdn_split_arrive_last(counters + gid, params.v_splits, tid, &arrival)) {
+    if (sg == 0u) {
+      const bfloat4 yv = y_tmp4[ybase4 + ulong(lane)];
+      const float values[4] = {float(yv.x), float(yv.y), float(yv.z), float(yv.w)};
+      float total = 0.0f;
+      total += values[0] * values[0];
+      total += values[1] * values[1];
+      total += values[2] * values[2];
+      total += values[3] * values[3];
+      total = simd_sum(total);
+      const float divisor = metal::precise::sqrt(total / 128.0f + params.eps);
+      const float4 nw = float4(reinterpret_cast<const device packed_float4*>(norm_w)[lane]);
+      const float nw_arr[4] = {nw.x, nw.y, nw.z, nw.w};
+      const ulong zbase =
+          ulong(l) * ulong(params.z_stride_t) + ulong(hv) * 128ul + ulong(lane) * 4ul;
+      bfloat out_vals[4];
+      #pragma unroll
+      for (uint i = 0u; i < 4u; ++i) {
+        bfloat normalized = bfloat((values[i] / divisor) * nw_arr[i]);
+        out_vals[i] =
+            bfloat(float(normalized) *
+                   qwen4_precise_sigmoid_f32(float(z[zbase + ulong(i)])));
+      }
+      reinterpret_cast<device bfloat4*>(out)[ybase4 + ulong(lane)] =
+          bfloat4(out_vals[0], out_vals[1], out_vals[2], out_vals[3]);
     }
+    gdn_split_release(counters + gid, tid);
   }
 }
 
@@ -451,9 +617,10 @@ inline uint qwen4_path_row(uint mask, uint k) {
     uint3 tg_pos [[threadgroup_position_in_grid]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
-  constexpr uint W = 10240u;
-  constexpr uint HV = 48u;
-  constexpr uint HK = 16u;
+  const uint HK = params.hk;
+  const uint HV = params.hv;
+  const uint W = (2u * HK + HV) * 128u;
+  const uint kv_ratio = HV / HK;
 
   const uint gid = tg_pos.z;
   const uint l = gid / HV;
@@ -461,26 +628,26 @@ inline uint qwen4_path_row(uint mask, uint k) {
     return;
   }
   const uint hv = gid - l * HV;
-  const uint hk = params.tiled_heads ? (hv % HK) : (hv / 3u);
-  const bool owns_hk = params.tiled_heads ? (hv < HK) : ((hv % 3u) == 0u);
+  const uint hk = params.tiled_heads ? (hv % HK) : (hv / kv_ratio);
+  const bool owns_hk = params.tiled_heads ? (hv < HK) : ((hv % kv_ratio) == 0u);
   const uint kc = params.kc;
   const uint hist_len = kc - 1u;
 
-  threadgroup float q_shared[128];
-  threadgroup float k_shared[128];
-  threadgroup float v_shared[128];
+  alignas(16) threadgroup float q_shared[128];
+  alignas(16) threadgroup float k_shared[128];
+  alignas(16) threadgroup float v_shared[128];
   threadgroup float gates[2];
-  threadgroup bfloat y_shared[128];
+  alignas(16) threadgroup bfloat y_shared[128];
   threadgroup bfloat conv_ring[7][384];
 
-  float s[4][4];
-  const ulong state_base = (ulong(l) * ulong(HV) + ulong(hv)) * 16384ul;
-  for (uint i = 0; i < 4u; ++i) {
-    const uint k = lane * 4u + i;
-    for (uint r = 0; r < 4u; ++r) {
-      const uint v = sg * 4u + r;
-      s[r][i] = state_in[state_base + ulong(v) * 128ul + ulong(k)];
-    }
+  const device float4* s_in4 = reinterpret_cast<const device float4*>(state_in);
+  device float4* s_out4 = reinterpret_cast<device float4*>(state_out);
+  const ulong state_base4 = (ulong(l) * ulong(HV) + ulong(hv)) * 4096ul;
+  float4 sv[4];
+  #pragma unroll
+  for (uint r = 0u; r < 4u; ++r) {
+    const uint v = sg * 4u + r;
+    sv[r] = s_in4[state_base4 + ulong(v) * 32ul + ulong(lane)];
   }
 
   // Phase 1: Fold arbitrary prior accepted path (`prev_path_mask` or contiguous `prev_keep`).
@@ -507,33 +674,36 @@ inline uint qwen4_path_row(uint mask, uint k) {
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    float memory[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    for (uint i = 0; i < 4u; ++i) {
-      const uint k = lane * 4u + i;
-      for (uint r = 0; r < 4u; ++r) {
-        s[r][i] = s[r][i] * gates[0];
-        memory[r] += s[r][i] * k_shared[k];
-      }
+    const float decay = gates[0];
+    const float beta = gates[1];
+    const float4 k4 = reinterpret_cast<const threadgroup float4*>(k_shared)[lane];
+    float memory[4];
+    #pragma unroll
+    for (uint r = 0u; r < 4u; ++r) {
+      sv[r] = sv[r] * decay;
+      float m = 0.0f;
+      m += sv[r].x * k4.x;
+      m += sv[r].y * k4.y;
+      m += sv[r].z * k4.z;
+      m += sv[r].w * k4.w;
+      memory[r] = m;
     }
-    for (uint r = 0; r < 4u; ++r) {
+    #pragma unroll
+    for (uint r = 0u; r < 4u; ++r) {
       memory[r] = simd_sum(memory[r]);
-      memory[r] = (v_shared[sg * 4u + r] - memory[r]) * gates[1];
+      memory[r] = (v_shared[sg * 4u + r] - memory[r]) * beta;
     }
-    for (uint i = 0; i < 4u; ++i) {
-      const uint k = lane * 4u + i;
-      for (uint r = 0; r < 4u; ++r) {
-        s[r][i] = s[r][i] + k_shared[k] * memory[r];
-      }
+    #pragma unroll
+    for (uint r = 0u; r < 4u; ++r) {
+      sv[r] = sv[r] + k4 * memory[r];
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 
-  for (uint i = 0; i < 4u; ++i) {
-    const uint k = lane * 4u + i;
-    for (uint r = 0; r < 4u; ++r) {
-      const uint v = sg * 4u + r;
-      state_out[state_base + ulong(v) * 128ul + ulong(k)] = s[r][i];
-    }
+  #pragma unroll
+  for (uint r = 0u; r < 4u; ++r) {
+    const uint v = sg * 4u + r;
+    s_out4[state_base4 + ulong(v) * 32ul + ulong(lane)] = sv[r];
   }
 
   if (sg < 3u) {
@@ -550,7 +720,7 @@ inline uint qwen4_path_row(uint mask, uint k) {
         } else {
           const uint rel = qwen4_path_row(pmask, src - hist_len);
           const ulong prow = ulong(p_start) + ulong(rel);
-          val = prev_qkv[prow * ulong(W) + ulong(ch)];
+          val = prev_qkv[prow * ulong(params.prev_qkv_stride_t) + ulong(ch)];
         }
         conv_ring[j][col] = val;
         if (sg == 2u || owns_hk) {
@@ -571,7 +741,7 @@ inline uint qwen4_path_row(uint mask, uint k) {
       for (uint i = 0; i < 4u; ++i) {
         const uint col = sg * 128u + lane * 4u + i;
         const uint ch = vec * 128u + lane * 4u + i;
-        const bfloat x_new = qkv[cur_row * ulong(W) + ulong(ch)];
+        const bfloat x_new = qkv[cur_row * ulong(params.qkv_stride_t) + ulong(ch)];
         float c = 0.0f;
         {
           #pragma clang fp contract(off)
@@ -633,52 +803,71 @@ inline uint qwen4_path_row(uint mask, uint k) {
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    for (uint i = 0; i < 4u; ++i) {
-      const uint k = lane * 4u + i;
-      for (uint r = 0; r < 4u; ++r) {
-        s[r][i] = s[r][i] * gates[0];
-        acc[r] += s[r][i] * k_shared[k];
-      }
+    const float decay = gates[0];
+    const float beta = gates[1];
+    const float4 k4 = reinterpret_cast<const threadgroup float4*>(k_shared)[lane];
+    const float4 q4 = reinterpret_cast<const threadgroup float4*>(q_shared)[lane];
+    float acc[4];
+    #pragma unroll
+    for (uint r = 0u; r < 4u; ++r) {
+      sv[r] = sv[r] * decay;
+      float m = 0.0f;
+      m += sv[r].x * k4.x;
+      m += sv[r].y * k4.y;
+      m += sv[r].z * k4.z;
+      m += sv[r].w * k4.w;
+      acc[r] = m;
     }
     float delta[4];
-    for (uint r = 0; r < 4u; ++r) {
+    #pragma unroll
+    for (uint r = 0u; r < 4u; ++r) {
       acc[r] = simd_sum(acc[r]);
-      delta[r] = (v_shared[sg * 4u + r] - acc[r]) * gates[1];
-      acc[r] = 0.0f;
+      delta[r] = (v_shared[sg * 4u + r] - acc[r]) * beta;
     }
-    for (uint i = 0; i < 4u; ++i) {
-      const uint k = lane * 4u + i;
-      for (uint r = 0; r < 4u; ++r) {
-        s[r][i] = s[r][i] + k_shared[k] * delta[r];
-        acc[r] += s[r][i] * q_shared[k];
-      }
+    #pragma unroll
+    for (uint r = 0u; r < 4u; ++r) {
+      sv[r] = sv[r] + k4 * delta[r];
+      float yacc = 0.0f;
+      yacc += sv[r].x * q4.x;
+      yacc += sv[r].y * q4.y;
+      yacc += sv[r].z * q4.z;
+      yacc += sv[r].w * q4.w;
+      acc[r] = yacc;
     }
-    for (uint r = 0; r < 4u; ++r) {
+    #pragma unroll
+    for (uint r = 0u; r < 4u; ++r) {
       acc[r] = simd_sum(acc[r]);
-      if (lane == 0u) {
-        y_shared[sg * 4u + r] = bfloat(acc[r]);
-      }
+    }
+    if (lane == 0u) {
+      reinterpret_cast<threadgroup bfloat4*>(y_shared)[sg] =
+          bfloat4(bfloat(acc[0]), bfloat(acc[1]), bfloat(acc[2]), bfloat(acc[3]));
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     if (sg == 0u) {
-      float values[4];
+      const bfloat4 yv = reinterpret_cast<const threadgroup bfloat4*>(y_shared)[lane];
+      const float values[4] = {float(yv.x), float(yv.y), float(yv.z), float(yv.w)};
       float total = 0.0f;
-      for (uint i = 0; i < 4u; ++i) {
-        values[i] = float(y_shared[lane * 4u + i]);
-        total += values[i] * values[i];
-      }
+      total += values[0] * values[0];
+      total += values[1] * values[1];
+      total += values[2] * values[2];
+      total += values[3] * values[3];
       total = simd_sum(total);
-      float divisor = metal::precise::sqrt(total / 128.0f + params.eps);
-      const ulong obase = (cur_row * ulong(HV) + ulong(hv)) * 128ul;
-      for (uint i = 0; i < 4u; ++i) {
-        const uint d = lane * 4u + i;
-        bfloat normalized = bfloat((values[i] / divisor) * norm_w[d]);
-        out[obase + ulong(d)] =
+      const float divisor = metal::precise::sqrt(total / 128.0f + params.eps);
+      const float4 nw = float4(reinterpret_cast<const device packed_float4*>(norm_w)[lane]);
+      const float nw_arr[4] = {nw.x, nw.y, nw.z, nw.w};
+      const ulong obase4 = (cur_row * ulong(HV) + ulong(hv)) * 32ul;
+      const ulong zbase = cur_row * ulong(params.z_stride_t) + ulong(hv) * 128ul + ulong(lane) * 4ul;
+      bfloat out_vals[4];
+      #pragma unroll
+      for (uint i = 0u; i < 4u; ++i) {
+        bfloat normalized = bfloat((values[i] / divisor) * nw_arr[i]);
+        out_vals[i] =
             bfloat(float(normalized) *
-                   qwen4_precise_sigmoid_f32(float(z[obase + ulong(d)])));
+                   qwen4_precise_sigmoid_f32(float(z[zbase + ulong(i)])));
       }
+      reinterpret_cast<device bfloat4*>(out)[obase4 + ulong(lane)] =
+          bfloat4(out_vals[0], out_vals[1], out_vals[2], out_vals[3]);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
@@ -686,35 +875,40 @@ inline uint qwen4_path_row(uint mask, uint k) {
 
 [[kernel]] void qwen4_gdn_verify_batch_deferred_split(
     const device bfloat* qkv [[buffer(0)]],
-    const device float* a [[buffer(1)]],
-    const device float* b [[buffer(2)]],
-    const device float* conv_w [[buffer(3)]],
-    const device float* scale [[buffer(4)]],
-    const device float* dt [[buffer(5)]],
-    const device float* state_in [[buffer(6)]],
-    const device bfloat* conv_in [[buffer(7)]],
-    const device bfloat* prev_qkv [[buffer(8)]],
-    const device bfloat* prev_k [[buffer(9)]],
-    const device bfloat* prev_v [[buffer(10)]],
-    const device float* prev_g [[buffer(11)]],
-    const device float* prev_beta [[buffer(12)]],
-    const device int* row_offsets [[buffer(13)]],
-    const device int* prev_row_offsets [[buffer(14)]],
-    const device int* prev_keep [[buffer(15)]],
-    device bfloat* y_tmp [[buffer(16)]],
-    device float* state_out [[buffer(17)]],
-    device bfloat* conv_out [[buffer(18)]],
-    device bfloat* k_tape [[buffer(19)]],
-    device bfloat* v_tape [[buffer(20)]],
-    device float* g_tape [[buffer(21)]],
-    device float* beta_tape [[buffer(22)]],
-    constant GdnVerifyBatchParams& params [[buffer(23)]],
+    const device bfloat* z [[buffer(1)]],
+    const device float* a [[buffer(2)]],
+    const device float* b [[buffer(3)]],
+    const device float* conv_w [[buffer(4)]],
+    const device float* scale [[buffer(5)]],
+    const device float* dt [[buffer(6)]],
+    const device float* norm_w [[buffer(7)]],
+    const device float* state_in [[buffer(8)]],
+    const device bfloat* conv_in [[buffer(9)]],
+    const device bfloat* prev_qkv [[buffer(10)]],
+    const device bfloat* prev_k [[buffer(11)]],
+    const device bfloat* prev_v [[buffer(12)]],
+    const device float* prev_g [[buffer(13)]],
+    const device float* prev_beta [[buffer(14)]],
+    const device int* row_offsets [[buffer(15)]],
+    const device int* prev_row_offsets [[buffer(16)]],
+    const device int* prev_keep [[buffer(17)]],
+    device bfloat* out [[buffer(18)]],
+    device float* state_out [[buffer(19)]],
+    device bfloat* conv_out [[buffer(20)]],
+    device bfloat* k_tape [[buffer(21)]],
+    device bfloat* v_tape [[buffer(22)]],
+    device float* g_tape [[buffer(23)]],
+    device float* beta_tape [[buffer(24)]],
+    device coherent(device) bfloat* y_tmp [[buffer(25)]],
+    device atomic_uint* counters [[buffer(26)]],
+    constant GdnVerifyBatchParams& params [[buffer(27)]],
     uint3 tg_pos [[threadgroup_position_in_grid]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
-  constexpr uint W = 10240u;
-  constexpr uint HV = 48u;
-  constexpr uint HK = 16u;
+  const uint HK = params.hk;
+  const uint HV = params.hv;
+  const uint W = (2u * HK + HV) * 128u;
+  const uint kv_ratio = HV / HK;
 
   const uint gid = tg_pos.z;
   const uint l = gid / HV;
@@ -722,28 +916,30 @@ inline uint qwen4_path_row(uint mask, uint k) {
     return;
   }
   const uint hv = gid - l * HV;
-  const uint hk = params.tiled_heads ? (hv % HK) : (hv / 3u);
-  const bool owns_hk = params.tiled_heads ? (hv < HK) : ((hv % 3u) == 0u);
+  const uint hk = params.tiled_heads ? (hv % HK) : (hv / kv_ratio);
+  const bool owns_hk = params.tiled_heads ? (hv < HK) : ((hv % kv_ratio) == 0u);
   const uint kc = params.kc;
   const uint hist_len = kc - 1u;
   const uint v_chunk = 128u / params.v_splits;
   const uint v_base = tg_pos.y * v_chunk;
   const bool is_primary = (tg_pos.y == 0u);
+  const bool use_silu_gate = (params.flags & 2u) != 0u;
 
-  threadgroup float q_shared[128];
-  threadgroup float k_shared[128];
-  threadgroup float v_shared[128];
+  alignas(16) threadgroup float q_shared[128];
+  alignas(16) threadgroup float k_shared[128];
+  alignas(16) threadgroup float v_shared[128];
   threadgroup float gates[2];
   threadgroup bfloat conv_ring[7][384];
+  threadgroup uint arrival;
 
-  float s[4][4];
-  const ulong state_base = (ulong(l) * ulong(HV) + ulong(hv)) * 16384ul;
-  for (uint i = 0; i < 4u; ++i) {
-    const uint k = lane * 4u + i;
-    for (uint r = 0; r < 4u; ++r) {
-      const uint v = v_base + sg * 4u + r;
-      s[r][i] = state_in[state_base + ulong(v) * 128ul + ulong(k)];
-    }
+  const device float4* s_in4 = reinterpret_cast<const device float4*>(state_in);
+  device float4* s_out4 = reinterpret_cast<device float4*>(state_out);
+  const ulong state_base4 = (ulong(l) * ulong(HV) + ulong(hv)) * 4096ul;
+  float4 sv[4];
+  #pragma unroll
+  for (uint r = 0u; r < 4u; ++r) {
+    const uint v = v_base + sg * 4u + r;
+    sv[r] = s_in4[state_base4 + ulong(v) * 32ul + ulong(lane)];
   }
 
   const uint pmask = qwen4_decode_prev_mask(prev_keep[l], params.flags);
@@ -769,33 +965,36 @@ inline uint qwen4_path_row(uint mask, uint k) {
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    float memory[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    for (uint i = 0; i < 4u; ++i) {
-      const uint k = lane * 4u + i;
-      for (uint r = 0; r < 4u; ++r) {
-        s[r][i] = s[r][i] * gates[0];
-        memory[r] += s[r][i] * k_shared[k];
-      }
+    const float decay = gates[0];
+    const float beta = gates[1];
+    const float4 k4 = reinterpret_cast<const threadgroup float4*>(k_shared)[lane];
+    float memory[4];
+    #pragma unroll
+    for (uint r = 0u; r < 4u; ++r) {
+      sv[r] = sv[r] * decay;
+      float m = 0.0f;
+      m += sv[r].x * k4.x;
+      m += sv[r].y * k4.y;
+      m += sv[r].z * k4.z;
+      m += sv[r].w * k4.w;
+      memory[r] = m;
     }
-    for (uint r = 0; r < 4u; ++r) {
+    #pragma unroll
+    for (uint r = 0u; r < 4u; ++r) {
       memory[r] = simd_sum(memory[r]);
-      memory[r] = (v_shared[v_base + sg * 4u + r] - memory[r]) * gates[1];
+      memory[r] = (v_shared[v_base + sg * 4u + r] - memory[r]) * beta;
     }
-    for (uint i = 0; i < 4u; ++i) {
-      const uint k = lane * 4u + i;
-      for (uint r = 0; r < 4u; ++r) {
-        s[r][i] = s[r][i] + k_shared[k] * memory[r];
-      }
+    #pragma unroll
+    for (uint r = 0u; r < 4u; ++r) {
+      sv[r] = sv[r] + k4 * memory[r];
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 
-  for (uint i = 0; i < 4u; ++i) {
-    const uint k = lane * 4u + i;
-    for (uint r = 0; r < 4u; ++r) {
-      const uint v = v_base + sg * 4u + r;
-      state_out[state_base + ulong(v) * 128ul + ulong(k)] = s[r][i];
-    }
+  #pragma unroll
+  for (uint r = 0u; r < 4u; ++r) {
+    const uint v = v_base + sg * 4u + r;
+    s_out4[state_base4 + ulong(v) * 32ul + ulong(lane)] = sv[r];
   }
 
   if (sg < 3u) {
@@ -812,7 +1011,7 @@ inline uint qwen4_path_row(uint mask, uint k) {
         } else {
           const uint rel = qwen4_path_row(pmask, src - hist_len);
           const ulong prow = ulong(p_start) + ulong(rel);
-          val = prev_qkv[prow * ulong(W) + ulong(ch)];
+          val = prev_qkv[prow * ulong(params.prev_qkv_stride_t) + ulong(ch)];
         }
         conv_ring[j][col] = val;
         if (is_primary && (sg == 2u || owns_hk)) {
@@ -822,6 +1021,8 @@ inline uint qwen4_path_row(uint mask, uint k) {
     }
   }
 
+  device coherent(device) bfloat4* y_tmp4 =
+      reinterpret_cast<device coherent(device) bfloat4*>(y_tmp);
   const int row_start = row_offsets[l];
   const int row_end = row_offsets[l + 1u];
   for (int cur = row_start; cur < row_end; ++cur) {
@@ -833,7 +1034,7 @@ inline uint qwen4_path_row(uint mask, uint k) {
       for (uint i = 0; i < 4u; ++i) {
         const uint col = sg * 128u + lane * 4u + i;
         const uint ch = vec * 128u + lane * 4u + i;
-        const bfloat x_new = qkv[cur_row * ulong(W) + ulong(ch)];
+        const bfloat x_new = qkv[cur_row * ulong(params.qkv_stride_t) + ulong(ch)];
         float c = 0.0f;
         {
           #pragma clang fp contract(off)
@@ -860,6 +1061,7 @@ inline uint qwen4_path_row(uint mask, uint k) {
       if (sg < 2u) {
         total = simd_sum(total);
         float divisor = metal::precise::sqrt(total + 1e-6f);
+        bfloat knorm[4];
         for (uint i = 0; i < 4u; ++i) {
           bfloat normalized = bfloat(values[i] / divisor);
           if (sg == 0u) {
@@ -867,19 +1069,23 @@ inline uint qwen4_path_row(uint mask, uint k) {
                 float(bfloat(normalized * bfloat(0.08838834764831845f)));
           } else {
             k_shared[lane * 4u + i] = float(normalized);
-            if (is_primary && owns_hk) {
-              k_tape[(cur_row * ulong(HK) + ulong(hk)) * 128ul +
-                     ulong(lane * 4u + i)] = normalized;
-            }
+            knorm[i] = normalized;
           }
+        }
+        if (sg == 1u && is_primary && owns_hk) {
+          reinterpret_cast<device bfloat4*>(k_tape)[(cur_row * ulong(HK) + ulong(hk)) * 32ul +
+                                                    ulong(lane)] =
+              bfloat4(knorm[0], knorm[1], knorm[2], knorm[3]);
         }
       } else {
         for (uint i = 0; i < 4u; ++i) {
           v_shared[lane * 4u + i] = values[i];
-          if (is_primary) {
-            v_tape[(cur_row * ulong(HV) + ulong(hv)) * 128ul +
-                   ulong(lane * 4u + i)] = bfloat(values[i]);
-          }
+        }
+        if (is_primary) {
+          reinterpret_cast<device bfloat4*>(v_tape)[(cur_row * ulong(HV) + ulong(hv)) * 32ul +
+                                                    ulong(lane)] =
+              bfloat4(bfloat(values[0]), bfloat(values[1]), bfloat(values[2]),
+                      bfloat(values[3]));
         }
       }
     }
@@ -899,35 +1105,83 @@ inline uint qwen4_path_row(uint mask, uint k) {
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    for (uint i = 0; i < 4u; ++i) {
-      const uint k = lane * 4u + i;
-      for (uint r = 0; r < 4u; ++r) {
-        s[r][i] = s[r][i] * gates[0];
-        acc[r] += s[r][i] * k_shared[k];
-      }
+    const float decay = gates[0];
+    const float beta = gates[1];
+    const float4 k4 = reinterpret_cast<const threadgroup float4*>(k_shared)[lane];
+    const float4 q4 = reinterpret_cast<const threadgroup float4*>(q_shared)[lane];
+    float acc[4];
+    #pragma unroll
+    for (uint r = 0u; r < 4u; ++r) {
+      sv[r] = sv[r] * decay;
+      float m = 0.0f;
+      m += sv[r].x * k4.x;
+      m += sv[r].y * k4.y;
+      m += sv[r].z * k4.z;
+      m += sv[r].w * k4.w;
+      acc[r] = m;
     }
     float delta[4];
-    for (uint r = 0; r < 4u; ++r) {
+    #pragma unroll
+    for (uint r = 0u; r < 4u; ++r) {
       acc[r] = simd_sum(acc[r]);
-      delta[r] = (v_shared[v_base + sg * 4u + r] - acc[r]) * gates[1];
-      acc[r] = 0.0f;
+      delta[r] = (v_shared[v_base + sg * 4u + r] - acc[r]) * beta;
     }
-    for (uint i = 0; i < 4u; ++i) {
-      const uint k = lane * 4u + i;
-      for (uint r = 0; r < 4u; ++r) {
-        s[r][i] = s[r][i] + k_shared[k] * delta[r];
-        acc[r] += s[r][i] * q_shared[k];
-      }
+    #pragma unroll
+    for (uint r = 0u; r < 4u; ++r) {
+      sv[r] = sv[r] + k4 * delta[r];
+      float yacc = 0.0f;
+      yacc += sv[r].x * q4.x;
+      yacc += sv[r].y * q4.y;
+      yacc += sv[r].z * q4.z;
+      yacc += sv[r].w * q4.w;
+      acc[r] = yacc;
     }
-    const ulong ybase = (cur_row * ulong(HV) + ulong(hv)) * 128ul;
-    for (uint r = 0; r < 4u; ++r) {
+    #pragma unroll
+    for (uint r = 0u; r < 4u; ++r) {
       acc[r] = simd_sum(acc[r]);
-      if (lane == 0u) {
-        y_tmp[ybase + ulong(v_base + sg * 4u + r)] = bfloat(acc[r]);
-      }
+    }
+    if (lane == 0u) {
+      const ulong ybase4 = (cur_row * ulong(HV) + ulong(hv)) * 32ul;
+      y_tmp4[ybase4 + ulong((v_base >> 2u) + sg)] =
+          bfloat4(bfloat(acc[0]), bfloat(acc[1]), bfloat(acc[2]), bfloat(acc[3]));
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  // Single-dispatch inline RMSNorm + gate across all rows of this lane in the last-arriving TG.
+  const uint tid = sg * 32u + lane;
+  if (gdn_split_arrive_last(counters + gid, params.v_splits, tid, &arrival)) {
+    const uint num_sgs = 32u / params.v_splits;
+    const float4 nw = float4(reinterpret_cast<const device packed_float4*>(norm_w)[lane]);
+    const float nw_arr[4] = {nw.x, nw.y, nw.z, nw.w};
+    device bfloat4* out4 = reinterpret_cast<device bfloat4*>(out);
+    for (int cur = row_start + int(sg); cur < row_end; cur += int(num_sgs)) {
+      const ulong cur_row = ulong(cur);
+      const ulong obase4 = (cur_row * ulong(HV) + ulong(hv)) * 32ul;
+      const bfloat4 yv = y_tmp4[obase4 + ulong(lane)];
+      const float values[4] = {float(yv.x), float(yv.y), float(yv.z), float(yv.w)};
+      float total = 0.0f;
+      total += values[0] * values[0];
+      total += values[1] * values[1];
+      total += values[2] * values[2];
+      total += values[3] * values[3];
+      total = simd_sum(total);
+      const float divisor = metal::precise::sqrt(total / 128.0f + params.eps);
+      const ulong zbase =
+          cur_row * ulong(params.z_stride_t) + ulong(hv) * 128ul + ulong(lane) * 4ul;
+      bfloat out_vals[4];
+      #pragma unroll
+      for (uint i = 0u; i < 4u; ++i) {
+        bfloat normalized = bfloat((values[i] / divisor) * nw_arr[i]);
+        const float zv = float(z[zbase + ulong(i)]);
+        const float sig = qwen4_precise_sigmoid_f32(zv);
+        const float g = use_silu_gate ? (zv * sig) : sig;
+        out_vals[i] = bfloat(float(normalized) * g);
+      }
+      out4[obase4 + ulong(lane)] =
+          bfloat4(out_vals[0], out_vals[1], out_vals[2], out_vals[3]);
+    }
+    gdn_split_release(counters + gid, tid);
   }
 }
 
@@ -958,13 +1212,15 @@ inline void qwen4_gdn_verify_tree_impl(
     const device uint* prev_path_mask,
     const device uint* tree_ancestors,
     const device int* conv_taps,
-    device bfloat* out_or_ytmp,
+    device bfloat* out,
     device float* state_out,
     device bfloat* conv_out,
     device bfloat* k_tape,
     device bfloat* v_tape,
     device float* g_tape,
     device float* beta_tape,
+    device coherent(device) bfloat* y_tmp,
+    device atomic_uint* counters,
     constant GdnVerifyBatchParams& params,
     threadgroup float* qk_buf,
     threadgroup bfloat* v_all,
@@ -974,19 +1230,21 @@ inline void qwen4_gdn_verify_tree_impl(
     threadgroup float* beta_all,
     threadgroup uint* paths,
     threadgroup float* gates,
+    threadgroup uint* arrival,
     uint3 tg_pos,
     uint sg,
     uint lane) {
-  constexpr uint W = 10240u;
-  constexpr uint HV = 48u;
-  constexpr uint HK = 16u;
+  const uint HK = params.hk;
+  const uint HV = params.hv;
+  const uint W = (2u * HK + HV) * 128u;
+  const uint kv_ratio = HV / HK;
 
   const uint hv = tg_pos.z;
   if (hv >= HV) {
     return;
   }
-  const uint hk = params.tiled_heads ? (hv % HK) : (hv / 3u);
-  const bool owns_hk = params.tiled_heads ? (hv < HK) : ((hv % 3u) == 0u);
+  const uint hk = params.tiled_heads ? (hv % HK) : (hv / kv_ratio);
+  const bool owns_hk = params.tiled_heads ? (hv < HK) : ((hv % kv_ratio) == 0u);
   const uint kc = params.kc;
   const uint hist_len = kc - 1u;
   const uint T = params.total_rows; // 1..=16
@@ -1010,14 +1268,14 @@ inline void qwen4_gdn_verify_tree_impl(
   // -------------------------------------------------------------------------
   // Phase 1: Settle prior accepted tree path (`prev_path_mask[0]`) into S & conv.
   // -------------------------------------------------------------------------
-  float s[4][4];
-  const ulong state_base = ulong(hv) * 16384ul;
-  for (uint i = 0u; i < 4u; ++i) {
-    const uint k = lane * 4u + i;
-    for (uint r = 0u; r < 4u; ++r) {
-      const uint v = v_base + sg * 4u + r;
-      s[r][i] = state_in[state_base + ulong(v) * 128ul + ulong(k)];
-    }
+  const device float4* s_in4 = reinterpret_cast<const device float4*>(state_in);
+  device float4* s_out4 = reinterpret_cast<device float4*>(state_out);
+  const ulong state_base4 = ulong(hv) * 4096ul;
+  float4 sv[4];
+  #pragma unroll
+  for (uint r = 0u; r < 4u; ++r) {
+    const uint v = v_base + sg * 4u + r;
+    sv[r] = s_in4[state_base4 + ulong(v) * 32ul + ulong(lane)];
   }
 
   const uint pmask = prev_path_mask[0];
@@ -1041,34 +1299,37 @@ inline void qwen4_gdn_verify_tree_impl(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    float memory[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    for (uint i = 0u; i < 4u; ++i) {
-      const uint k = lane * 4u + i;
-      for (uint r = 0u; r < 4u; ++r) {
-        s[r][i] = s[r][i] * gates[0];
-        memory[r] += s[r][i] * qk_buf[k];
-      }
+    const float decay = gates[0];
+    const float beta = gates[1];
+    const float4 k4 = reinterpret_cast<const threadgroup float4*>(qk_buf)[lane];
+    float memory[4];
+    #pragma unroll
+    for (uint r = 0u; r < 4u; ++r) {
+      sv[r] = sv[r] * decay;
+      float m = 0.0f;
+      m += sv[r].x * k4.x;
+      m += sv[r].y * k4.y;
+      m += sv[r].z * k4.z;
+      m += sv[r].w * k4.w;
+      memory[r] = m;
     }
+    #pragma unroll
     for (uint r = 0u; r < 4u; ++r) {
       memory[r] = simd_sum(memory[r]);
-      memory[r] = (qk_buf[128u + v_base + sg * 4u + r] - memory[r]) * gates[1];
+      memory[r] = (qk_buf[128u + v_base + sg * 4u + r] - memory[r]) * beta;
     }
-    for (uint i = 0u; i < 4u; ++i) {
-      const uint k = lane * 4u + i;
-      for (uint r = 0u; r < 4u; ++r) {
-        s[r][i] = s[r][i] + qk_buf[k] * memory[r];
-      }
+    #pragma unroll
+    for (uint r = 0u; r < 4u; ++r) {
+      sv[r] = sv[r] + k4 * memory[r];
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 
   // Write settled recurrent state ONCE (never touched again by tree speculation!).
-  for (uint i = 0u; i < 4u; ++i) {
-    const uint k = lane * 4u + i;
-    for (uint r = 0u; r < 4u; ++r) {
-      const uint v = v_base + sg * 4u + r;
-      state_out[state_base + ulong(v) * 128ul + ulong(k)] = s[r][i];
-    }
+  #pragma unroll
+  for (uint r = 0u; r < 4u; ++r) {
+    const uint v = v_base + sg * 4u + r;
+    s_out4[state_base4 + ulong(v) * 32ul + ulong(lane)] = sv[r];
   }
 
   // Advance conv history by `pmask` into `conv_y_buf` and write settled `conv_out` ONCE.
@@ -1084,7 +1345,7 @@ inline void qwen4_gdn_verify_tree_impl(
           val = conv_in[ulong(src) * ulong(W) + ulong(ch)];
         } else {
           const uint rel = qwen4_path_row(pmask, src - hist_len);
-          val = prev_qkv[ulong(rel) * ulong(W) + ulong(ch)];
+          val = prev_qkv[ulong(rel) * ulong(params.prev_qkv_stride_t) + ulong(ch)];
         }
         conv_y_buf[j * 384u + col] = val;
         if (is_primary && (sg == 2u || owns_hk)) {
@@ -1129,7 +1390,7 @@ inline void qwen4_gdn_verify_tree_impl(
             const int tap = conv_taps[row * kc + j];
             bfloat xv = bfloat(0.0f);
             if (tap >= 0) {
-              xv = qkv[ulong(tap) * ulong(W) + ulong(ch)];
+              xv = qkv[ulong(tap) * ulong(params.qkv_stride_t) + ulong(ch)];
             } else {
               const int h_idx = int(hist_len) + tap;
               if (h_idx >= 0 && h_idx < int(hist_len)) {
@@ -1223,33 +1484,42 @@ inline void qwen4_gdn_verify_tree_impl(
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
   // -------------------------------------------------------------------------
-  // Phase 2C: Single-Pass Scan over Settled `s[4][4]` in Registers (ZERO copy!)
+  // Phase 2C: Single-Pass Scan over Settled `sv[4]` in Registers (ZERO copy!)
   //           y[token][v] = S_settled[v] . z_trans[token] + sum_anc c * v_all[anc][v]
   // -------------------------------------------------------------------------
+  const threadgroup float4* z_trans4 =
+      reinterpret_cast<const threadgroup float4*>(z_trans);
   for (uint token = 0u; token < T; ++token) {
     const uint anc_mask = paths[token];
     const bool on_path = (lane < T) && (((anc_mask >> lane) & 1u) != 0u);
     const float c_lane = (lane < 16u) ? coeff[token * 16u + lane] : 0.0f;
     float acc[4];
+    #pragma unroll
     for (uint r = 0u; r < 4u; ++r) {
       const uint v = v_base + sg * 4u + r;
       acc[r] = on_path ? (c_lane * float(v_all[lane * 128u + v])) : 0.0f;
     }
-    for (uint i = 0u; i < 4u; ++i) {
-      const float zv = z_trans[token * 128u + lane * 4u + i];
-      for (uint r = 0u; r < 4u; ++r) {
-        acc[r] += s[r][i] * zv;
-      }
+    const float4 zv4 = z_trans4[token * 32u + lane];
+    #pragma unroll
+    for (uint r = 0u; r < 4u; ++r) {
+      acc[r] += sv[r].x * zv4.x;
+      acc[r] += sv[r].y * zv4.y;
+      acc[r] += sv[r].z * zv4.z;
+      acc[r] += sv[r].w * zv4.w;
     }
-    const ulong ybase = (ulong(token) * ulong(HV) + ulong(hv)) * 128ul;
+    #pragma unroll
     for (uint r = 0u; r < 4u; ++r) {
       acc[r] = simd_sum(acc[r]);
-      if (lane == 0u) {
-        if constexpr (SPLIT) {
-          out_or_ytmp[ybase + ulong(v_base + sg * 4u + r)] = bfloat(acc[r]);
-        } else {
-          y_all[token * 128u + sg * 4u + r] = bfloat(acc[r]);
-        }
+    }
+    if (lane == 0u) {
+      const bfloat4 yvec =
+          bfloat4(bfloat(acc[0]), bfloat(acc[1]), bfloat(acc[2]), bfloat(acc[3]));
+      if constexpr (SPLIT) {
+        const ulong ybase4 = (ulong(token) * ulong(HV) + ulong(hv)) * 32ul;
+        reinterpret_cast<device coherent(device) bfloat4*>(y_tmp)[ybase4 + ulong((v_base >> 2u) + sg)] =
+            yvec;
+      } else {
+        reinterpret_cast<threadgroup bfloat4*>(y_all)[token * 32u + sg] = yvec;
       }
     }
   }
@@ -1259,23 +1529,68 @@ inline void qwen4_gdn_verify_tree_impl(
     // Parallel RMSNorm + sigmoid/silu gate across all T <= 16 tokens (1 SG/token!).
     if (sg < T) {
       const uint token = sg;
-      float values[4];
+      const bfloat4 yv =
+          reinterpret_cast<const threadgroup bfloat4*>(y_all)[token * 32u + lane];
+      const float values[4] = {float(yv.x), float(yv.y), float(yv.z), float(yv.w)};
       float total = 0.0f;
-      for (uint i = 0u; i < 4u; ++i) {
-        values[i] = float(y_all[token * 128u + lane * 4u + i]);
-        total += values[i] * values[i];
-      }
+      total += values[0] * values[0];
+      total += values[1] * values[1];
+      total += values[2] * values[2];
+      total += values[3] * values[3];
       total = simd_sum(total);
-      float divisor = metal::precise::sqrt(total / 128.0f + params.eps);
-      const ulong obase = (ulong(token) * ulong(HV) + ulong(hv)) * 128ul;
+      const float divisor = metal::precise::sqrt(total / 128.0f + params.eps);
+      const float4 nw = float4(reinterpret_cast<const device packed_float4*>(norm_w)[lane]);
+      const float nw_arr[4] = {nw.x, nw.y, nw.z, nw.w};
+      const ulong obase4 = (ulong(token) * ulong(HV) + ulong(hv)) * 32ul;
+      const ulong zbase =
+          ulong(token) * ulong(params.z_stride_t) + ulong(hv) * 128ul + ulong(lane) * 4ul;
+      bfloat out_vals[4];
+      #pragma unroll
       for (uint i = 0u; i < 4u; ++i) {
-        const uint d = lane * 4u + i;
-        bfloat normalized = bfloat((values[i] / divisor) * norm_w[d]);
-        const float zv = float(z[obase + ulong(d)]);
+        bfloat normalized = bfloat((values[i] / divisor) * nw_arr[i]);
+        const float zv = float(z[zbase + ulong(i)]);
         const float sig = qwen4_precise_sigmoid_f32(zv);
         const float g = use_silu_gate ? (zv * sig) : sig;
-        out_or_ytmp[obase + ulong(d)] = bfloat(float(normalized) * g);
+        out_vals[i] = bfloat(float(normalized) * g);
       }
+      reinterpret_cast<device bfloat4*>(out)[obase4 + ulong(lane)] =
+          bfloat4(out_vals[0], out_vals[1], out_vals[2], out_vals[3]);
+    }
+  } else {
+    // Single-dispatch inline RMSNorm + gate across all T <= 16 tokens in the last-arriving TG.
+    const uint tid = sg * 32u + lane;
+    if (gdn_split_arrive_last(counters + hv, v_splits, tid, arrival)) {
+      device coherent(device) bfloat4* y_tmp4 =
+          reinterpret_cast<device coherent(device) bfloat4*>(y_tmp);
+      const float4 nw = float4(reinterpret_cast<const device packed_float4*>(norm_w)[lane]);
+      const float nw_arr[4] = {nw.x, nw.y, nw.z, nw.w};
+      device bfloat4* out4 = reinterpret_cast<device bfloat4*>(out);
+      for (uint token = sg; token < T; token += num_sgs) {
+        const ulong obase4 = (ulong(token) * ulong(HV) + ulong(hv)) * 32ul;
+        const bfloat4 yv = y_tmp4[obase4 + ulong(lane)];
+        const float values[4] = {float(yv.x), float(yv.y), float(yv.z), float(yv.w)};
+        float total = 0.0f;
+        total += values[0] * values[0];
+        total += values[1] * values[1];
+        total += values[2] * values[2];
+        total += values[3] * values[3];
+        total = simd_sum(total);
+        const float divisor = metal::precise::sqrt(total / 128.0f + params.eps);
+        const ulong zbase =
+            ulong(token) * ulong(params.z_stride_t) + ulong(hv) * 128ul + ulong(lane) * 4ul;
+        bfloat out_vals[4];
+        #pragma unroll
+        for (uint i = 0u; i < 4u; ++i) {
+          bfloat normalized = bfloat((values[i] / divisor) * nw_arr[i]);
+          const float zv = float(z[zbase + ulong(i)]);
+          const float sig = qwen4_precise_sigmoid_f32(zv);
+          const float g = use_silu_gate ? (zv * sig) : sig;
+          out_vals[i] = bfloat(float(normalized) * g);
+        }
+        out4[obase4 + ulong(lane)] =
+            bfloat4(out_vals[0], out_vals[1], out_vals[2], out_vals[3]);
+      }
+      gdn_split_release(counters + hv, tid);
     }
   }
 }
@@ -1310,48 +1625,402 @@ inline void qwen4_gdn_verify_tree_impl(
     uint3 tg_pos [[threadgroup_position_in_grid]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
+  // Optimized 32-SG (1024-thread) solo verify tree kernel:
+  //   - Parallel conv history carry across `3 * hist_len` SGs + parallel gates in SG 31.
+  //   - Parallel Phase 2A conv1d + SiLU + L2 norm across `3 * T` SGs with `kc == 4` unrolled fast path.
+  //   - Transposed `v_all[v * 16 + row]` (0 bank conflicts, 1 register `lv` per state row).
+  //   - 1-pass Phase 2B (`sg < T`) overlapped with parallel pending `prev_k`/`prev_v` prefetch (`sg 16..31`).
+  //   - 2-row state streaming (`sv0`, `sv1`) halving register pressure at 1024 threads/TG.
+  const uint HK = params.hk;
+  const uint HV = params.hv;
+  const uint W = (2u * HK + HV) * 128u;
+  const uint kv_ratio = HV / HK;
+  const uint hv = tg_pos.z;
+  if (hv >= HV) {
+    return;
+  }
+  const uint hk = params.tiled_heads ? (hv % HK) : (hv / kv_ratio);
+  const bool owns_hk = params.tiled_heads ? (hv < HK) : ((hv % kv_ratio) == 0u);
+  const uint kc = params.kc;
+  const uint hist_len = kc - 1u;
+  const uint T = params.total_rows; // 1..=16
+  const bool use_silu_gate = (params.flags & 2u) != 0u;
+
   alignas(16) threadgroup float qk_buf[16 * 128];
-  alignas(16) threadgroup bfloat v_all[16 * 128];
+  alignas(16) threadgroup bfloat v_all[128 * 16];
   alignas(16) threadgroup bfloat conv_y_buf[7 * 384];
+  alignas(16) threadgroup bfloat y_all[16 * 128];
   threadgroup float coeff[16 * 16];
   threadgroup float decay_all[16];
   threadgroup float beta_all[16];
   threadgroup uint paths[16];
-  threadgroup float gates[2];
-  qwen4_gdn_verify_tree_impl<false>(
-      qkv, z, a, b, conv_w, scale, dt, norm_w, state_in, conv_in,
-      prev_qkv, prev_k, prev_v, prev_g, prev_beta, prev_path_mask,
-      tree_ancestors, conv_taps, out, state_out, conv_out,
-      k_tape, v_tape, g_tape, beta_tape, params,
-      qk_buf, v_all, conv_y_buf, coeff, decay_all, beta_all, paths, gates,
-      tg_pos, sg, lane);
+  threadgroup float pend_g[8];
+  threadgroup float pend_b[8];
+
+  threadgroup bfloat* q_all = reinterpret_cast<threadgroup bfloat*>(qk_buf);
+  threadgroup bfloat* k_all = q_all + 16u * 128u;
+  threadgroup float* z_trans = qk_buf;
+
+  const uint pmask = prev_path_mask[0];
+  const uint pk = popcount(pmask);
+
+  // Parallel conv history carry across `3 * hist_len` SGs (<= 21 SGs for kc <= 8).
+  if (sg < 3u * hist_len) {
+    const uint j = sg / 3u;
+    const uint kind = sg - j * 3u;
+    const uint vec = kind == 0u ? hk : (kind == 1u ? (HK + hk) : (2u * HK + hv));
+    const uint col0 = kind * 128u + lane * 4u;
+    const uint ch0 = vec * 128u + lane * 4u;
+    const uint src = pk + j;
+    bfloat4 val4;
+    if (src < hist_len) {
+      val4 = *reinterpret_cast<const device bfloat4*>(
+          conv_in + ulong(src) * ulong(W) + ulong(ch0));
+    } else {
+      const uint rel = qwen4_path_row(pmask, src - hist_len);
+      const ulong p_off = ulong(rel) * ulong(params.prev_qkv_stride_t) + ulong(ch0);
+      if ((params.prev_qkv_stride_t & 3u) == 0u) {
+        val4 = *reinterpret_cast<const device bfloat4*>(prev_qkv + p_off);
+      } else {
+        val4 = bfloat4(
+            prev_qkv[p_off], prev_qkv[p_off + 1ul],
+            prev_qkv[p_off + 2ul], prev_qkv[p_off + 3ul]);
+      }
+    }
+    *reinterpret_cast<threadgroup bfloat4*>(conv_y_buf + j * 384u + col0) = val4;
+    if (kind == 2u || owns_hk) {
+      *reinterpret_cast<device bfloat4*>(conv_out + ulong(j) * ulong(W) + ulong(ch0)) = val4;
+    }
+  } else if (sg == 31u && lane < T) {
+    paths[lane] = tree_ancestors[lane];
+    float ax = a[ulong(lane) * ulong(HV) + ulong(hv)] + dt[hv];
+    float softplus =
+        metal::max(ax, 0.0f) + qwen4_log1p(metal::precise::exp(-metal::abs(ax)));
+    float dec = metal::precise::exp(softplus * scale[hv]);
+    float bet = qwen4_precise_sigmoid_f32(b[ulong(lane) * ulong(HV) + ulong(hv)]);
+    decay_all[lane] = dec;
+    beta_all[lane] = bet;
+    g_tape[ulong(lane) * ulong(HV) + ulong(hv)] = dec;
+    beta_tape[ulong(lane) * ulong(HV) + ulong(hv)] = bet;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  // Phase 2A: Parallel tree conv1d + SiLU + Q/K L2 norm across `3 * T` SGs.
+  const bool fast_kc4 = (kc == 4u) && ((params.qkv_stride_t & 3u) == 0u);
+  for (uint task = sg; task < 3u * T; task += 32u) {
+    const uint row = task / 3u;
+    const uint kind = task - row * 3u;
+    const uint vec = kind == 0u ? hk : (kind == 1u ? (HK + hk) : (2u * HK + hv));
+    const uint col0 = kind * 128u + lane * 4u;
+    const uint ch0 = vec * 128u + lane * 4u;
+    float values[4];
+    float total = 0.0f;
+    if (fast_kc4) {
+      auto load_tap4 = [&](int tap) -> bfloat4 {
+        if (tap >= 0) {
+          return *reinterpret_cast<const device bfloat4*>(
+              qkv + ulong(tap) * ulong(params.qkv_stride_t) + ulong(ch0));
+        }
+        const int h_idx = 3 + tap;
+        return (h_idx >= 0 && h_idx < 3)
+            ? *reinterpret_cast<const threadgroup bfloat4*>(conv_y_buf + uint(h_idx) * 384u + col0)
+            : bfloat4(bfloat(0.0f));
+      };
+      const bfloat4 t0 = load_tap4(conv_taps[row * 4u + 0u]);
+      const bfloat4 t1 = load_tap4(conv_taps[row * 4u + 1u]);
+      const bfloat4 t2 = load_tap4(conv_taps[row * 4u + 2u]);
+      const bfloat4 t3 = load_tap4(conv_taps[row * 4u + 3u]);
+      const device float4* cw4 = reinterpret_cast<const device float4*>(conv_w) + ulong(ch0);
+      const float4 w_arr[4] = {cw4[0], cw4[1], cw4[2], cw4[3]};
+      const float a0[4] = {float(t0.x), float(t0.y), float(t0.z), float(t0.w)};
+      const float a1[4] = {float(t1.x), float(t1.y), float(t1.z), float(t1.w)};
+      const float a2[4] = {float(t2.x), float(t2.y), float(t2.z), float(t2.w)};
+      const float a3[4] = {float(t3.x), float(t3.y), float(t3.z), float(t3.w)};
+      #pragma unroll
+      for (uint i = 0u; i < 4u; ++i) {
+        float c = 0.0f;
+        {
+          #pragma clang fp contract(off)
+          #pragma clang fp reassociate(off)
+          c = (a0[i] * w_arr[i].x) + c;
+          c = (a1[i] * w_arr[i].y) + c;
+          c = (a2[i] * w_arr[i].z) + c;
+          c = (a3[i] * w_arr[i].w) + c;
+        }
+        bfloat raw = bfloat(c);
+        bfloat activated = raw * qwen4_precise_sigmoid_bf16(raw);
+        values[i] = float(activated);
+        total += values[i] * values[i];
+      }
+    } else {
+      for (uint i = 0u; i < 4u; ++i) {
+        const uint ch = ch0 + i;
+        float c = 0.0f;
+        {
+          #pragma clang fp contract(off)
+          #pragma clang fp reassociate(off)
+          for (uint j = 0u; j < kc; ++j) {
+            const int tap = conv_taps[row * kc + j];
+            bfloat xv = bfloat(0.0f);
+            if (tap >= 0) {
+              xv = qkv[ulong(tap) * ulong(params.qkv_stride_t) + ulong(ch)];
+            } else {
+              const int h_idx = int(hist_len) + tap;
+              if (h_idx >= 0 && h_idx < int(hist_len)) {
+                xv = conv_y_buf[uint(h_idx) * 384u + col0 + i];
+              }
+            }
+            c = (float(xv) * conv_w[ulong(ch) * ulong(kc) + ulong(j)]) + c;
+          }
+        }
+        bfloat raw = bfloat(c);
+        bfloat activated = raw * qwen4_precise_sigmoid_bf16(raw);
+        values[i] = float(activated);
+        total += values[i] * values[i];
+      }
+    }
+    if (kind < 2u) {
+      total = simd_sum(total);
+      float divisor = metal::precise::sqrt(total + 1e-6f);
+      bfloat4 out4;
+      #pragma unroll
+      for (uint i = 0u; i < 4u; ++i) {
+        bfloat normalized = bfloat(values[i] / divisor);
+        out4[i] = (kind == 0u)
+            ? bfloat(normalized * bfloat(0.08838834764831845f))
+            : normalized;
+      }
+      if (kind == 0u) {
+        *reinterpret_cast<threadgroup bfloat4*>(q_all + row * 128u + lane * 4u) = out4;
+      } else {
+        *reinterpret_cast<threadgroup bfloat4*>(k_all + row * 128u + lane * 4u) = out4;
+        if (owns_hk) {
+          *reinterpret_cast<device bfloat4*>(
+              k_tape + (ulong(row) * ulong(HK) + ulong(hk)) * 128ul + ulong(lane * 4u)) = out4;
+        }
+      }
+    } else {
+      bfloat4 v4 = bfloat4(
+          bfloat(values[0]), bfloat(values[1]), bfloat(values[2]), bfloat(values[3]));
+      *reinterpret_cast<device bfloat4*>(
+          v_tape + (ulong(row) * ulong(HV) + ulong(hv)) * 128ul + ulong(lane * 4u)) = v4;
+      // Store transposed `v_all[v * 16 + row]` for bank-conflict-free Phase 2C lane loads.
+      #pragma unroll
+      for (uint i = 0u; i < 4u; ++i) {
+        v_all[(lane * 4u + i) * 16u + row] = v4[i];
+      }
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  // Phase 2B (SG 0..T-1) overlapped with parallel pending prev_k/prev_v prefetch (SG 16..31).
+  // `conv_y_buf` (2688 bf16) is no longer needed after Phase 2A and holds up to 8 pending steps (2048 bf16).
+  float4 z_reg = float4(0.0f);
+  float c_reg = 0.0f;
+  const uint n_first = min(pk, 8u);
+  threadgroup bfloat* pk_tg = conv_y_buf;
+  threadgroup bfloat* pv_tg = conv_y_buf + 8u * 128u;
+  if (sg < T) {
+    z_reg = float4(*reinterpret_cast<const threadgroup bfloat4*>(q_all + sg * 128u + lane * 4u));
+    uint up = paths[sg];
+    while (up != 0u) {
+      const uint anc = 31u - clz(up);
+      up ^= (1u << anc);
+      const float4 kv =
+          float4(*reinterpret_cast<const threadgroup bfloat4*>(k_all + anc * 128u + lane * 4u));
+      float prod = 0.0f;
+      prod += kv.x * z_reg.x;
+      prod += kv.y * z_reg.y;
+      prod += kv.z * z_reg.z;
+      prod += kv.w * z_reg.w;
+      const float c = beta_all[anc] * simd_sum(prod);
+      const float d = decay_all[anc];
+      z_reg.x = d * (z_reg.x - c * kv.x);
+      z_reg.y = d * (z_reg.y - c * kv.y);
+      z_reg.z = d * (z_reg.z - c * kv.z);
+      z_reg.w = d * (z_reg.w - c * kv.w);
+      if (lane == anc) {
+        c_reg = c;
+      }
+    }
+  } else if (sg >= 16u && sg < 16u + n_first) {
+    const uint idx = sg - 16u;
+    const uint prow = qwen4_path_row(pmask, idx);
+    *reinterpret_cast<threadgroup bfloat4*>(pk_tg + idx * 128u + lane * 4u) =
+        *reinterpret_cast<const device bfloat4*>(
+            prev_k + (ulong(prow) * ulong(HK) + ulong(hk)) * 128ul + ulong(lane) * 4ul);
+    if (lane == 0u) {
+      pend_g[idx] = prev_g[ulong(prow) * ulong(HV) + ulong(hv)];
+      pend_b[idx] = prev_beta[ulong(prow) * ulong(HV) + ulong(hv)];
+    }
+  } else if (sg >= 24u && sg < 24u + n_first) {
+    const uint idx = sg - 24u;
+    const uint prow = qwen4_path_row(pmask, idx);
+    *reinterpret_cast<threadgroup bfloat4*>(pv_tg + idx * 128u + lane * 4u) =
+        *reinterpret_cast<const device bfloat4*>(
+            prev_v + (ulong(prow) * ulong(HV) + ulong(hv)) * 128ul + ulong(lane) * 4ul);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  if (sg < T) {
+    reinterpret_cast<threadgroup float4*>(z_trans)[sg * 32u + lane] = z_reg;
+    if (lane < 16u) {
+      coeff[sg * 16u + lane] = c_reg;
+    }
+  }
+
+  // Phase 1 + Phase 2C fused via 2-row state streaming (`sv0`, `sv1`).
+  const device float4* s_in4 = reinterpret_cast<const device float4*>(state_in);
+  device float4* s_out4 = reinterpret_cast<device float4*>(state_out);
+  const ulong state_base4 = ulong(hv) * 4096ul;
+  const threadgroup float4* z_trans4 = reinterpret_cast<const threadgroup float4*>(z_trans);
+
+  float4 sv0 = s_in4[state_base4 + ulong(sg * 4u + 0u) * 32ul + ulong(lane)];
+  float4 sv1 = s_in4[state_base4 + ulong(sg * 4u + 1u) * 32ul + ulong(lane)];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  for (uint half_r = 0u; half_r < 2u; ++half_r) {
+    const uint v0 = sg * 4u + half_r * 2u;
+    const uint v1 = v0 + 1u;
+    if (half_r == 1u) {
+      sv0 = s_in4[state_base4 + ulong(v0) * 32ul + ulong(lane)];
+      sv1 = s_in4[state_base4 + ulong(v1) * 32ul + ulong(lane)];
+    }
+    for (uint c_idx = 0u; c_idx < n_first; ++c_idx) {
+      const float decay = pend_g[c_idx];
+      const float beta = pend_b[c_idx];
+      const float4 k4 =
+          float4(*reinterpret_cast<const threadgroup bfloat4*>(pk_tg + c_idx * 128u + lane * 4u));
+      const float v_a = float(pv_tg[c_idx * 128u + v0]);
+      const float v_b = float(pv_tg[c_idx * 128u + v1]);
+      sv0 = sv0 * decay;
+      sv1 = sv1 * decay;
+      float m0 = 0.0f;
+      m0 += sv0.x * k4.x;
+      m0 += sv0.y * k4.y;
+      m0 += sv0.z * k4.z;
+      m0 += sv0.w * k4.w;
+      float m1 = 0.0f;
+      m1 += sv1.x * k4.x;
+      m1 += sv1.y * k4.y;
+      m1 += sv1.z * k4.z;
+      m1 += sv1.w * k4.w;
+      sv0 = sv0 + k4 * ((v_a - simd_sum(m0)) * beta);
+      sv1 = sv1 + k4 * ((v_b - simd_sum(m1)) * beta);
+    }
+    for (uint c_idx = 8u; c_idx < pk; ++c_idx) {
+      const uint prow = qwen4_path_row(pmask, c_idx);
+      const float decay = prev_g[ulong(prow) * ulong(HV) + ulong(hv)];
+      const float beta = prev_beta[ulong(prow) * ulong(HV) + ulong(hv)];
+      const float4 k4 = float4(*reinterpret_cast<const device bfloat4*>(
+          prev_k + (ulong(prow) * ulong(HK) + ulong(hk)) * 128ul + ulong(lane) * 4ul));
+      const float v_a = float(prev_v[(ulong(prow) * ulong(HV) + ulong(hv)) * 128ul + ulong(v0)]);
+      const float v_b = float(prev_v[(ulong(prow) * ulong(HV) + ulong(hv)) * 128ul + ulong(v1)]);
+      sv0 = sv0 * decay;
+      sv1 = sv1 * decay;
+      float m0 = 0.0f;
+      m0 += sv0.x * k4.x;
+      m0 += sv0.y * k4.y;
+      m0 += sv0.z * k4.z;
+      m0 += sv0.w * k4.w;
+      float m1 = 0.0f;
+      m1 += sv1.x * k4.x;
+      m1 += sv1.y * k4.y;
+      m1 += sv1.z * k4.z;
+      m1 += sv1.w * k4.w;
+      sv0 = sv0 + k4 * ((v_a - simd_sum(m0)) * beta);
+      sv1 = sv1 + k4 * ((v_b - simd_sum(m1)) * beta);
+    }
+
+    s_out4[state_base4 + ulong(v0) * 32ul + ulong(lane)] = sv0;
+    s_out4[state_base4 + ulong(v1) * 32ul + ulong(lane)] = sv1;
+
+    const float lv0 = (lane < T) ? float(v_all[v0 * 16u + lane]) : 0.0f;
+    const float lv1 = (lane < T) ? float(v_all[v1 * 16u + lane]) : 0.0f;
+    for (uint token = 0u; token < T; ++token) {
+      const uint anc_mask = paths[token];
+      const bool on_path = (lane < T) && (((anc_mask >> lane) & 1u) != 0u);
+      const float c_lane = (lane < 16u) ? coeff[token * 16u + lane] : 0.0f;
+      const float4 zv4 = z_trans4[token * 32u + lane];
+      float a0 = on_path ? (c_lane * lv0) : 0.0f;
+      a0 += sv0.x * zv4.x;
+      a0 += sv0.y * zv4.y;
+      a0 += sv0.z * zv4.z;
+      a0 += sv0.w * zv4.w;
+      float a1 = on_path ? (c_lane * lv1) : 0.0f;
+      a1 += sv1.x * zv4.x;
+      a1 += sv1.y * zv4.y;
+      a1 += sv1.z * zv4.z;
+      a1 += sv1.w * zv4.w;
+      a0 = simd_sum(a0);
+      a1 = simd_sum(a1);
+      if (lane == 0u) {
+        y_all[token * 128u + v0] = bfloat(a0);
+        y_all[token * 128u + v1] = bfloat(a1);
+      }
+    }
+  }
+
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg < T) {
+    const uint token = sg;
+    const bfloat4 yv = reinterpret_cast<const threadgroup bfloat4*>(y_all)[token * 32u + lane];
+    const float values[4] = {float(yv.x), float(yv.y), float(yv.z), float(yv.w)};
+    float total = 0.0f;
+    total += values[0] * values[0];
+    total += values[1] * values[1];
+    total += values[2] * values[2];
+    total += values[3] * values[3];
+    total = simd_sum(total);
+    const float divisor = metal::precise::sqrt(total / 128.0f + params.eps);
+    const float4 nw = float4(reinterpret_cast<const device packed_float4*>(norm_w)[lane]);
+    const float nw_arr[4] = {nw.x, nw.y, nw.z, nw.w};
+    const ulong obase4 = (ulong(token) * ulong(HV) + ulong(hv)) * 32ul;
+    const ulong zbase =
+        ulong(token) * ulong(params.z_stride_t) + ulong(hv) * 128ul + ulong(lane) * 4ul;
+    bfloat out_vals[4];
+    #pragma unroll
+    for (uint i = 0u; i < 4u; ++i) {
+      bfloat normalized = bfloat((values[i] / divisor) * nw_arr[i]);
+      const float zv = float(z[zbase + ulong(i)]);
+      const float sig = qwen4_precise_sigmoid_f32(zv);
+      const float g = use_silu_gate ? (zv * sig) : sig;
+      out_vals[i] = bfloat(float(normalized) * g);
+    }
+    reinterpret_cast<device bfloat4*>(out)[obase4 + ulong(lane)] =
+        bfloat4(out_vals[0], out_vals[1], out_vals[2], out_vals[3]);
+  }
 }
 
 [[kernel]] void qwen4_gdn_verify_tree_deferred_split(
     const device bfloat* qkv [[buffer(0)]],
-    const device float* a [[buffer(1)]],
-    const device float* b [[buffer(2)]],
-    const device float* conv_w [[buffer(3)]],
-    const device float* scale [[buffer(4)]],
-    const device float* dt [[buffer(5)]],
-    const device float* state_in [[buffer(6)]],
-    const device bfloat* conv_in [[buffer(7)]],
-    const device bfloat* prev_qkv [[buffer(8)]],
-    const device bfloat* prev_k [[buffer(9)]],
-    const device bfloat* prev_v [[buffer(10)]],
-    const device float* prev_g [[buffer(11)]],
-    const device float* prev_beta [[buffer(12)]],
-    const device uint* prev_path_mask [[buffer(13)]],
-    const device uint* tree_ancestors [[buffer(14)]],
-    const device int* conv_taps [[buffer(15)]],
-    device bfloat* y_tmp [[buffer(16)]],
-    device float* state_out [[buffer(17)]],
-    device bfloat* conv_out [[buffer(18)]],
-    device bfloat* k_tape [[buffer(19)]],
-    device bfloat* v_tape [[buffer(20)]],
-    device float* g_tape [[buffer(21)]],
-    device float* beta_tape [[buffer(22)]],
-    constant GdnVerifyBatchParams& params [[buffer(23)]],
+    const device bfloat* z [[buffer(1)]],
+    const device float* a [[buffer(2)]],
+    const device float* b [[buffer(3)]],
+    const device float* conv_w [[buffer(4)]],
+    const device float* scale [[buffer(5)]],
+    const device float* dt [[buffer(6)]],
+    const device float* norm_w [[buffer(7)]],
+    const device float* state_in [[buffer(8)]],
+    const device bfloat* conv_in [[buffer(9)]],
+    const device bfloat* prev_qkv [[buffer(10)]],
+    const device bfloat* prev_k [[buffer(11)]],
+    const device bfloat* prev_v [[buffer(12)]],
+    const device float* prev_g [[buffer(13)]],
+    const device float* prev_beta [[buffer(14)]],
+    const device uint* prev_path_mask [[buffer(15)]],
+    const device uint* tree_ancestors [[buffer(16)]],
+    const device int* conv_taps [[buffer(17)]],
+    device bfloat* out [[buffer(18)]],
+    device float* state_out [[buffer(19)]],
+    device bfloat* conv_out [[buffer(20)]],
+    device bfloat* k_tape [[buffer(21)]],
+    device bfloat* v_tape [[buffer(22)]],
+    device float* g_tape [[buffer(23)]],
+    device float* beta_tape [[buffer(24)]],
+    device coherent(device) bfloat* y_tmp [[buffer(25)]],
+    device atomic_uint* counters [[buffer(26)]],
+    constant GdnVerifyBatchParams& params [[buffer(27)]],
     uint3 tg_pos [[threadgroup_position_in_grid]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
@@ -1363,17 +2032,18 @@ inline void qwen4_gdn_verify_tree_impl(
   threadgroup float beta_all[16];
   threadgroup uint paths[16];
   threadgroup float gates[2];
+  threadgroup uint arrival;
   qwen4_gdn_verify_tree_impl<true>(
-      qkv, nullptr, a, b, conv_w, scale, dt, nullptr, state_in, conv_in,
+      qkv, z, a, b, conv_w, scale, dt, norm_w, state_in, conv_in,
       prev_qkv, prev_k, prev_v, prev_g, prev_beta, prev_path_mask,
-      tree_ancestors, conv_taps, y_tmp, state_out, conv_out,
-      k_tape, v_tape, g_tape, beta_tape, params,
+      tree_ancestors, conv_taps, out, state_out, conv_out,
+      k_tape, v_tape, g_tape, beta_tape, y_tmp, counters, params,
       qk_buf, v_all, conv_y_buf, coeff, decay_all, beta_all, paths, gates,
-      tg_pos, sg, lane);
+      &arrival, tg_pos, sg, lane);
 }
 
 // ============================================================================
-// 4. Pass 2 RMSNorm + Gate for ALL Split-V Kernels (`qwen4_gdn_rms_gate`)
+// 4. Pass 2 RMSNorm + Gate (`qwen4_gdn_rms_gate`, retained for ABI/metallib)
 // ============================================================================
 
 [[kernel]] void qwen4_gdn_rms_gate(
@@ -1384,30 +2054,38 @@ inline void qwen4_gdn_verify_tree_impl(
     constant GdnVerifyBatchParams& params [[buffer(4)]],
     uint3 tg_pos [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]]) {
-  constexpr uint HV = 48u;
+  const uint HV = params.hv;
   const uint hv = tg_pos.y;
   const uint cur_row = tg_pos.z;
   if (cur_row >= params.total_rows || hv >= HV) {
     return;
   }
   const bool use_silu_gate = (params.flags & 2u) != 0u;
-  const ulong obase = (ulong(cur_row) * ulong(HV) + ulong(hv)) * 128ul;
-  float values[4];
+  const ulong obase4 = (ulong(cur_row) * ulong(HV) + ulong(hv)) * 32ul;
+  const ulong zbase =
+      ulong(cur_row) * ulong(params.z_stride_t) + ulong(hv) * 128ul + ulong(lane) * 4ul;
+  const bfloat4 yv = reinterpret_cast<const device bfloat4*>(y_tmp)[obase4 + ulong(lane)];
+  const float values[4] = {float(yv.x), float(yv.y), float(yv.z), float(yv.w)};
   float total = 0.0f;
-  for (uint i = 0; i < 4u; ++i) {
-    values[i] = float(y_tmp[obase + ulong(lane * 4u + i)]);
-    total += values[i] * values[i];
-  }
+  total += values[0] * values[0];
+  total += values[1] * values[1];
+  total += values[2] * values[2];
+  total += values[3] * values[3];
   total = simd_sum(total);
-  float divisor = metal::precise::sqrt(total / 128.0f + params.eps);
-  for (uint i = 0; i < 4u; ++i) {
-    const uint d = lane * 4u + i;
-    bfloat normalized = bfloat((values[i] / divisor) * norm_w[d]);
-    const float zv = float(z[obase + ulong(d)]);
+  const float divisor = metal::precise::sqrt(total / 128.0f + params.eps);
+  const float4 nw = float4(reinterpret_cast<const device packed_float4*>(norm_w)[lane]);
+  const float nw_arr[4] = {nw.x, nw.y, nw.z, nw.w};
+  bfloat out_vals[4];
+  #pragma unroll
+  for (uint i = 0u; i < 4u; ++i) {
+    bfloat normalized = bfloat((values[i] / divisor) * nw_arr[i]);
+    const float zv = float(z[zbase + ulong(i)]);
     const float sig = qwen4_precise_sigmoid_f32(zv);
     const float g = use_silu_gate ? (zv * sig) : sig;
-    out[obase + ulong(d)] = bfloat(float(normalized) * g);
+    out_vals[i] = bfloat(float(normalized) * g);
   }
+  reinterpret_cast<device bfloat4*>(out)[obase4 + ulong(lane)] =
+      bfloat4(out_vals[0], out_vals[1], out_vals[2], out_vals[3]);
 }
 
 // ============================================================================
@@ -1430,9 +2108,10 @@ inline void qwen4_gdn_verify_tree_impl(
     uint3 tg_pos [[threadgroup_position_in_grid]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
-  constexpr uint W = 10240u;
-  constexpr uint HV = 48u;
-  constexpr uint HK = 16u;
+  const uint HK = params.hk;
+  const uint HV = params.hv;
+  const uint W = (2u * HK + HV) * 128u;
+  const uint kv_ratio = HV / HK;
 
   const uint gid = tg_pos.z;
   const uint l = gid / HV;
@@ -1440,25 +2119,25 @@ inline void qwen4_gdn_verify_tree_impl(
     return;
   }
   const uint hv = gid - l * HV;
-  const uint hk = params.tiled_heads ? (hv % HK) : (hv / 3u);
-  const bool owns_hk = params.tiled_heads ? (hv < HK) : ((hv % 3u) == 0u);
+  const uint hk = params.tiled_heads ? (hv % HK) : (hv / kv_ratio);
+  const bool owns_hk = params.tiled_heads ? (hv < HK) : ((hv % kv_ratio) == 0u);
   const uint hist_len = params.kc - 1u;
   const uint v_chunk = 128u / params.v_splits;
   const uint v_base = tg_pos.y * v_chunk;
   const bool is_primary = (tg_pos.y == 0u);
 
-  threadgroup float k_shared[128];
-  threadgroup float v_shared[128];
+  alignas(16) threadgroup float k_shared[128];
+  alignas(16) threadgroup float v_shared[128];
   threadgroup float gates[2];
 
-  float s[4][4];
-  const ulong state_base = (ulong(l) * ulong(HV) + ulong(hv)) * 16384ul;
-  for (uint i = 0; i < 4u; ++i) {
-    const uint k = lane * 4u + i;
-    for (uint r = 0; r < 4u; ++r) {
-      const uint v = v_base + sg * 4u + r;
-      s[r][i] = state_in[state_base + ulong(v) * 128ul + ulong(k)];
-    }
+  const device float4* s_in4 = reinterpret_cast<const device float4*>(state_in);
+  device float4* s_out4 = reinterpret_cast<device float4*>(state_out);
+  const ulong state_base4 = (ulong(l) * ulong(HV) + ulong(hv)) * 4096ul;
+  float4 sv[4];
+  #pragma unroll
+  for (uint r = 0u; r < 4u; ++r) {
+    const uint v = v_base + sg * 4u + r;
+    sv[r] = s_in4[state_base4 + ulong(v) * 32ul + ulong(lane)];
   }
 
   const uint pmask = qwen4_decode_prev_mask(prev_keep[l], params.flags);
@@ -1484,33 +2163,36 @@ inline void qwen4_gdn_verify_tree_impl(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    float memory[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    for (uint i = 0; i < 4u; ++i) {
-      const uint k = lane * 4u + i;
-      for (uint r = 0; r < 4u; ++r) {
-        s[r][i] = s[r][i] * gates[0];
-        memory[r] += s[r][i] * k_shared[k];
-      }
+    const float decay = gates[0];
+    const float beta = gates[1];
+    const float4 k4 = reinterpret_cast<const threadgroup float4*>(k_shared)[lane];
+    float memory[4];
+    #pragma unroll
+    for (uint r = 0u; r < 4u; ++r) {
+      sv[r] = sv[r] * decay;
+      float m = 0.0f;
+      m += sv[r].x * k4.x;
+      m += sv[r].y * k4.y;
+      m += sv[r].z * k4.z;
+      m += sv[r].w * k4.w;
+      memory[r] = m;
     }
-    for (uint r = 0; r < 4u; ++r) {
+    #pragma unroll
+    for (uint r = 0u; r < 4u; ++r) {
       memory[r] = simd_sum(memory[r]);
-      memory[r] = (v_shared[v_base + sg * 4u + r] - memory[r]) * gates[1];
+      memory[r] = (v_shared[v_base + sg * 4u + r] - memory[r]) * beta;
     }
-    for (uint i = 0; i < 4u; ++i) {
-      const uint k = lane * 4u + i;
-      for (uint r = 0; r < 4u; ++r) {
-        s[r][i] = s[r][i] + k_shared[k] * memory[r];
-      }
+    #pragma unroll
+    for (uint r = 0u; r < 4u; ++r) {
+      sv[r] = sv[r] + k4 * memory[r];
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 
-  for (uint i = 0; i < 4u; ++i) {
-    const uint k = lane * 4u + i;
-    for (uint r = 0; r < 4u; ++r) {
-      const uint v = v_base + sg * 4u + r;
-      state_out[state_base + ulong(v) * 128ul + ulong(k)] = s[r][i];
-    }
+  #pragma unroll
+  for (uint r = 0u; r < 4u; ++r) {
+    const uint v = v_base + sg * 4u + r;
+    s_out4[state_base4 + ulong(v) * 32ul + ulong(lane)] = sv[r];
   }
 
   if (is_primary && sg < 3u) {
@@ -1527,7 +2209,7 @@ inline void qwen4_gdn_verify_tree_impl(
           } else {
             const uint rel = qwen4_path_row(pmask, src - hist_len);
             const ulong prow = ulong(p_start) + ulong(rel);
-            val = prev_qkv[prow * ulong(W) + ulong(ch)];
+            val = prev_qkv[prow * ulong(params.prev_qkv_stride_t) + ulong(ch)];
           }
           conv_out[conv_lane_base + ulong(j) * ulong(W) + ulong(ch)] = val;
         }

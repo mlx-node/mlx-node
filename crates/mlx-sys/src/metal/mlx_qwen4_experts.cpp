@@ -474,29 +474,30 @@ extern "C" mlx_array *mlx_qwen4_prefill_hc_mix(mlx_array *up,
     const auto &w = *reinterpret_cast<array *>(up);
     const auto &n = *reinterpret_cast<array *>(normed);
     if (w.ndim() != 3 || w.shape(0) != 1 || w.shape(1) <= 8 ||
-        w.shape(1) > 1024 || w.shape(2) != 10240 ||
+        w.shape(1) > 1024 || w.shape(2) <= 0 || (w.shape(2) % 1024) != 0 ||
         w.dtype() != mlx::core::bfloat16 || n.shape() != w.shape() ||
         n.dtype() != w.dtype())
       return nullptr;
     static auto fn = mlx::core::compile([](const std::vector<array> &a) {
+      const int h = a[0].shape(2) / 4;
       static auto kernel = mlx::core::fast::metal_kernel(
           "qwen4_prefill_hc_mix", {"w", "normed", "sigmoid_table"}, {"out"},
           R"(
         const uint d = thread_position_in_grid.x;
         const uint row = thread_position_in_grid.y;
-        if (d >= 2560) return;
+        if (d >= H) return;
         T acc = T(0);
         for (int s = 0; s < 4; ++s) {
-          const uint i = row * 10240 + s * 2560 + d;
+          const uint i = row * (4 * H) + s * H + d;
           T sg = sigmoid_table[as_type<ushort>(w[i])];
           T p = sg * normed[i];
           acc = acc + p;
         }
-        out[row * 2560 + d] = acc / T(4);
+        out[row * H + d] = acc / T(4);
       )");
-      return kernel(a, {{1, a[0].shape(1), 2560}}, {a[0].dtype()},
-                    {2560, a[0].shape(1), 1}, {256, 1, 1},
-                    {{"T", a[0].dtype()}}, std::nullopt, false,
+      return kernel(a, {{1, a[0].shape(1), h}}, {a[0].dtype()},
+                    {h, a[0].shape(1), 1}, {256, 1, 1},
+                    {{"T", a[0].dtype()}, {"H", h}}, std::nullopt, false,
                     mlx::core::default_stream(mlx::core::Device::gpu));
     });
     auto result = fn({w, n, native_bf16_sigmoid_table()});
@@ -765,14 +766,17 @@ extern "C" mlx_array *mlx_qwen4_routed_shared_experts(mlx_array *const *inputs,
 #ifdef MLX_NODE_METAL_ENABLED
   try {
     std::vector<array> a;
-    if (count != 22 || !collect_arrays(inputs, count, a) ||
-        !routed_shared_admits(a, 1))
+    if (count != 22 || !collect_arrays(inputs, count, a))
+      return nullptr;
+    if (a[0].ndim() != 3 || a[0].shape(0) != 1 || a[0].shape(1) != 1)
       return nullptr;
     if (mlx::core::qwen4_moe::available()) {
       if (auto grouped = mlx::core::qwen4_moe::grouped_routed_shared(a)) {
         return reinterpret_cast<mlx_array *>(new array(std::move(*grouped)));
       }
     }
+    if (!routed_shared_admits(a, 1))
+      return nullptr;
     a.push_back(native_bf16_sigmoid_table());
     return reinterpret_cast<mlx_array *>(
         new array(routed_shared_default()(a)[0]));
@@ -783,23 +787,23 @@ extern "C" mlx_array *mlx_qwen4_routed_shared_experts(mlx_array *const *inputs,
   return nullptr;
 }
 
-// Same inputs for up to thirty-two rows: x [1,R,2560], ids [10R], scores 10R,
+// Same inputs for up to thirty-two rows: x [1,R,H], ids [top_k*R], scores top_k*R,
 // gate [1,R,1]. Routes M = 1..=32 directly through AOT `Qwen4GroupedMoe`
-// (zero JIT CB-size splits on both NAX and non-NAX Apple GPUs).
+// (zero JIT CB-size splits on both NAX and non-NAX Apple GPUs), falling back to
+// the legacy Flash-Next JIT kernel only if AOT declines.
 extern "C" mlx_array *
 mlx_qwen4_routed_shared_experts_rows(mlx_array *const *inputs, size_t count) {
 #ifdef MLX_NODE_METAL_ENABLED
   try {
     std::vector<array> a;
-    if (count != 22 || !collect_arrays(inputs, count, a) ||
-        !routed_shared_admits(a, 32))
+    if (count != 22 || !collect_arrays(inputs, count, a))
       return nullptr;
     if (mlx::core::qwen4_moe::available()) {
       if (auto grouped = mlx::core::qwen4_moe::grouped_routed_shared(a)) {
         return reinterpret_cast<mlx_array *>(new array(std::move(*grouped)));
       }
     }
-    if (a[0].shape(1) > 16)
+    if (!routed_shared_admits(a, 16))
       return nullptr;
     a.push_back(native_bf16_sigmoid_table());
     return reinterpret_cast<mlx_array *>(

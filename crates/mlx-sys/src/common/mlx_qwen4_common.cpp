@@ -52,7 +52,8 @@ mlx_array *mlx_qwen4_norm(mlx_array *x, mlx_array *w, int group, double eps,
     if (input.shape(-1) % group || weight.size() != input.shape(-1))
       return nullptr;
 #ifdef MLX_NODE_METAL_ENABLED
-    if (group == 2560 && !centered) {
+    if (!centered && group > 0 && group <= 4096 && (group % 128) == 0 &&
+        input.ndim() == 3 && input.shape(2) == 4 * group) {
       if (auto result = mlx_qwen4_prefill_norm(x, w, eps))
         return result;
       if (auto result = mlx_qwen4_decode_norm(x, w, eps))

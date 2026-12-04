@@ -30,12 +30,16 @@
 //      and/or in-place paged index plane store.
 
 #include "qwen4_sparse_qsa_abi.h"
+#if __METAL_VERSION__ >= 400
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+#endif
 #include <metal_simdgroup>
 #include <metal_stdlib>
 
 using namespace metal;
+#if __METAL_VERSION__ >= 400
 using namespace mpp::tensor_ops;
+#endif
 
 // Shared ABI for Wave-3 Stage 1C decode/tree QKV prep & block-indexer kernels
 // (identical layouts verified via static_assert in mlx_qwen4_prefill_ops.cpp).
@@ -102,21 +106,21 @@ static_assert(sizeof(Qwen4BlockIndexerKPoolParams) == 1088, "Qwen4BlockIndexerKP
 
 namespace {
 
+#if __METAL_VERSION__ >= 400
 constant constexpr uint kSparseNoEntry = 0xffffffffu;
+#endif
 constant constexpr uint kSparseBlockTokens = 4u;
 constant constexpr uint kSparsePageTokens = 32u;
 constant constexpr uint kSparsePageBlocks = kSparsePageTokens / kSparseBlockTokens; // 8
 constant constexpr uint kSparseTileRows = 8u;
 constant constexpr uint kSparseKvHeads = 2u;
-constant constexpr uint kSparseGroup = 12u;
-constant constexpr uint kSparseM = kSparseTileRows * kSparseGroup; // 96
 constant constexpr uint kSparseHeadDim = 256u;
 constant constexpr uint kSparseMaxSplits = 32u;
 constant constexpr uint kSparseSlabBlocks = 16384u;
 constant constexpr uint kSparseSlabWords = kSparseSlabBlocks / 4u; // 4096 (16 KiB)
 
 // Bit-exact match for MLX's `unary_ops.h::Sigmoid` on `bfloat16_t`.
-inline bfloat qwen4_qsa_sigmoid_bf16(bfloat x) {
+__attribute__((always_inline)) inline bfloat qwen4_qsa_sigmoid_bf16(bfloat x) {
   #pragma clang fp reassociate(off)
   #pragma clang fp contract(off)
   const bfloat ax = bfloat(abs(float(x)));
@@ -128,7 +132,7 @@ inline bfloat qwen4_qsa_sigmoid_bf16(bfloat x) {
 
 // Partition `count` list entries across `split_count` splits in whole 8-block
 // units (1 Int8 step / 2 BF16 steps). Shared by split & reduce kernels.
-inline uint qwen4_sparse_per_split(uint count, uint split_count) {
+__attribute__((always_inline)) inline uint qwen4_sparse_per_split(uint count, uint split_count) {
   if (count == 0u || split_count <= 1u) {
     return count;
   }
@@ -147,7 +151,7 @@ inline uint qwen4_sparse_written_splits(uint count, uint split_count) {
   return (count + per - 1u) / per;
 }
 
-inline uint qwen4_sparse_tile_count(
+__attribute__((always_inline)) inline uint qwen4_sparse_tile_count(
     device const uint* counts,
     constant Qwen4SparseAttnParams& p,
     uint tile,
@@ -158,26 +162,28 @@ inline uint qwen4_sparse_tile_count(
   return (p.block_stride == 0u) ? tile_history : min(counts[tile], p.block_stride);
 }
 
+#if __METAL_VERSION__ >= 400
 template <typename CacheElement>
 struct Qwen4SparseStep {
   static constexpr constant uint Blocks = is_same<CacheElement, int8_t>::value ? 8u : 4u;
   static constexpr constant uint Tokens = Blocks * kSparseBlockTokens; // 32 or 16
 };
 
-template <typename CacheElement>
+template <typename CacheElement, uint Group>
 struct Qwen4SparseScratch {
   static constexpr constant uint Blocks = Qwen4SparseStep<CacheElement>::Blocks;
   static constexpr constant uint Tokens = Qwen4SparseStep<CacheElement>::Tokens;
+  static constexpr constant uint M = kSparseTileRows * Group;
   uint entries[Blocks];
   uint pages[Blocks];
   alignas(16) CacheElement stage[Tokens * kSparseHeadDim];
   alignas(16) float key_scales[Tokens];
   alignas(16) float value_scales[Tokens];
-  alignas(16) float scores[kSparseM * Tokens];
-  alignas(16) bfloat probabilities[kSparseM * Tokens];
-  float row_max[kSparseM];
-  float row_sum[kSparseM];
-  float previous_scale[kSparseM];
+  alignas(16) float scores[M * Tokens];
+  alignas(16) bfloat probabilities[M * Tokens];
+  float row_max[M];
+  float row_sum[M];
+  float previous_scale[M];
   atomic_uint rescale;
 };
 
@@ -211,7 +217,7 @@ inline void qwen4_sparse_gather_kv(
   }
 }
 
-template <uint Tokens, bool Quantized>
+template <uint Tokens, bool Quantized, uint Group>
 inline void qwen4_sparse_softmax_lane(
     threadgroup const float* scores,
     threadgroup bfloat* probabilities,
@@ -232,7 +238,7 @@ inline void qwen4_sparse_softmax_lane(
 
   const uint fused_row = lane_index / LanesPerRow;
   const uint column = (lane_index % LanesPerRow) * TokensPerLane;
-  const uint local_row = min(fused_row / kSparseGroup, active_rows - 1u);
+  const uint local_row = min(fused_row / Group, active_rows - 1u);
   const uint causal_end = first_position + local_row + 1u;
 
   uint allowed = 0u;
@@ -314,7 +320,7 @@ inline void qwen4_sparse_softmax_lane(
   }
 }
 
-template <typename CacheElement>
+template <typename CacheElement, uint Group>
 inline void qwen4_sparse_attn_split_impl(
     device bfloat* q_staged,
     device const CacheElement* k_pool,
@@ -329,10 +335,10 @@ inline void qwen4_sparse_attn_split_impl(
     device float* partials,
     device float* statistics,
     constant Qwen4SparseAttnParams& p,
-    threadgroup Qwen4SparseScratch<CacheElement>& scratch,
+    threadgroup Qwen4SparseScratch<CacheElement, Group>& scratch,
     uint3 group,
     uint thread_index) {
-  constexpr ushort M = kSparseM;
+  constexpr ushort M = ushort(kSparseTileRows * Group);
   constexpr ushort N = Qwen4SparseStep<CacheElement>::Tokens;
   constexpr uint Blocks = Qwen4SparseStep<CacheElement>::Blocks;
   constexpr ushort D = kSparseHeadDim;
@@ -371,7 +377,7 @@ inline void qwen4_sparse_attn_split_impl(
 
   device bfloat* tile_queries = q_staged +
       (ulong(kv_head) * ulong(p.chunk_stride) + ulong(tile_row0)) *
-          ulong(kSparseGroup) * ulong(D);
+          ulong(Group) * ulong(D);
   device const uint* list =
       (p.block_stride > 0u) ? (entries_buf + ulong(tile) * ulong(p.block_stride)) : nullptr;
 
@@ -467,7 +473,7 @@ inline void qwen4_sparse_attn_split_impl(
     qwen4_sparse_gather_kv<CacheElement, N>(
         scratch.stage, scratch.entries, scratch.pages, v_pool, kv_head, p.page_size, thread_index);
     for (uint sm_lane = thread_index; sm_lane < uint(M) * uint(N) / 8u; sm_lane += 256u) {
-      qwen4_sparse_softmax_lane<N, Quantized>(
+      qwen4_sparse_softmax_lane<N, Quantized, Group>(
           scratch.scores, scratch.probabilities, scratch.row_max, scratch.row_sum,
           scratch.previous_scale, &scratch.rescale, scratch.key_scales,
           scratch.value_scales, scratch.entries, first_position, active_rows,
@@ -491,7 +497,7 @@ inline void qwen4_sparse_attn_split_impl(
 
   // Direct-store fast path when `split_count == 1`: zero partials/reduce!
   if (p.split_count == 1u) {
-    const uint query_heads = p.kv_heads * kSparseGroup;
+    const uint query_heads = p.kv_heads * Group;
     const bool has_gate = (p.has_gate != 0u);
     #pragma unroll
     for (ushort index = 0; index < running.get_capacity(); ++index) {
@@ -501,14 +507,14 @@ inline void qwen4_sparse_attn_split_impl(
       auto coords = running.get_multidimensional_index(index);
       const uint d = uint(coords[0]);
       const uint fused_row = uint(coords[1]);
-      const uint local_row = fused_row / kSparseGroup;
+      const uint local_row = fused_row / Group;
       if (local_row >= active_rows) {
         continue;
       }
       const float denom = scratch.row_sum[fused_row];
       bfloat out_val = bfloat(denom > 0.0f ? (running[index] / denom) : 0.0f);
       const uint row = tile_row0 + local_row;
-      const uint q_head = kv_head * kSparseGroup + (fused_row % kSparseGroup);
+      const uint q_head = kv_head * Group + (fused_row % Group);
       if (has_gate) {
         const ulong gate_idx = ulong(row) * ulong(p.gate_stride) +
             ulong(q_head) * 512ul + 256ul + ulong(d);
@@ -536,7 +542,1160 @@ inline void qwen4_sparse_attn_split_impl(
   }
 }
 
-template <typename CacheElement>
+// ============================================================================
+// G=8 V2 Sparse QSA Attention (`TileRows = 4`, `M = 32 = 4 rows x 8 Q-heads`)
+//   - Q8 KV:   4 SGs (128 th), N=32, 15.2 KiB (< 16 KiB -> 2 TGs/core!),
+//              per-row INT8 Q x INT8 K -> INT32 NAX + normalized FP16 P x INT8 V.
+//   - BF16 KV: 8 SGs (256 th), N=64, D_split=128, Q in regs, register softmax,
+//              native BF16 NAX (`relaxed_precision=true`).
+//   - Both include portable Apple7-9 MPP fallback when `p.use_nax_fast == 0`.
+// ============================================================================
+constant constexpr uint kSparseG8TileRows = 4u;
+constant constexpr uint kSparseG8Group = 8u;
+constant constexpr uint kSparseG8M = kSparseG8TileRows * kSparseG8Group; // 32
+
+__attribute__((always_inline)) inline ushort2 qwen4_sparse_nax_coord(ushort lane) {
+  const ushort qid = lane >> 2u;
+  return ushort2(((qid & 2u) | (lane & 1u)) * 4u, (qid & 4u) | ((lane >> 1u) & 3u));
+}
+
+template <typename T, uint Tokens, uint DSlice, uint Threads>
+__attribute__((always_inline)) inline void qwen4_sparse_g8_gather_kv(
+    threadgroup T* stage,
+    threadgroup const uint* entries,
+    threadgroup const uint* pages,
+    device const T* pool,
+    uint kv_head,
+    uint page_size,
+    uint d_offset,
+    uint tid) {
+  constexpr uint RowChunks = (DSlice * sizeof(T)) / 16u;
+  for (uint chunk = tid; chunk < Tokens * RowChunks; chunk += Threads) {
+    const uint token = chunk / RowChunks;
+    const uint slot = token / kSparseBlockTokens;
+    uint4 data = uint4(0u);
+    const uint entry = entries[slot];
+    if (entry != kSparseNoEntry) {
+      const uint block = entry >> 8u;
+      const uint page_token =
+          (block % kSparsePageBlocks) * kSparseBlockTokens + (token % kSparseBlockTokens);
+      const ulong row_idx =
+          (ulong(pages[slot]) * ulong(kSparseKvHeads) + ulong(kv_head)) * ulong(page_size) +
+          ulong(page_token);
+      device const T* src = pool + row_idx * ulong(kSparseHeadDim) + ulong(d_offset);
+      data = reinterpret_cast<device const uint4*>(src)[chunk % RowChunks];
+    }
+    reinterpret_cast<threadgroup uint4*>(stage + token * DSlice)[chunk % RowChunks] = data;
+  }
+}
+
+template <uint Blocks>
+__attribute__((always_inline)) inline void qwen4_sparse_g8_load_entries(
+    threadgroup uint* entries,
+    threadgroup uint* pages,
+    device const uint* list,
+    device const int* block_table,
+    uint step,
+    uint end,
+    uint tile_history,
+    uint max_pages,
+    uint pool_blocks,
+    uint tid) {
+  if (tid < Blocks) {
+    const uint idx = step + tid;
+    uint entry = (idx < end) ? (list ? list[idx] : ((idx << 8u) | 0xFu)) : kSparseNoEntry;
+    uint phys_page = 0u;
+    if (entry != kSparseNoEntry) {
+      const uint block = entry >> 8u;
+      const uint page_idx = block / kSparsePageBlocks;
+      if (block >= tile_history || page_idx >= max_pages) {
+        entry = kSparseNoEntry;
+      } else {
+        const int pp = block_table[page_idx];
+        if (pp < 0 || uint(pp) >= pool_blocks) {
+          entry = kSparseNoEntry;
+        } else {
+          phys_page = uint(pp);
+        }
+      }
+    }
+    entries[tid] = entry;
+    pages[tid] = phys_page;
+  }
+}
+
+__attribute__((always_inline)) inline void qwen4_sparse_g8_store_tile_direct(
+    thread float (&rt)[16],
+    uint d_base,
+    uint fn0,
+    uint lr0,
+    uint lr1,
+    uint qh0,
+    uint qh1,
+    uint tile_row0,
+    uint active_rows,
+    uint query_heads,
+    float inv_s0,
+    float inv_s1,
+    bool has_gate,
+    uint gate_stride,
+    device const bfloat* qg,
+    device bfloat* out) {
+  #pragma unroll
+  for (uint hh = 0u; hh < 2u; ++hh) {
+    const uint d0 = d_base + hh * 16u + fn0;
+    if (lr0 < active_rows) {
+      const uint r = tile_row0 + lr0;
+      bfloat4 o4 = bfloat4(
+          float4(rt[hh * 8u + 0u], rt[hh * 8u + 1u], rt[hh * 8u + 2u], rt[hh * 8u + 3u]) *
+          inv_s0);
+      if (has_gate) {
+        const ulong gi =
+            ulong(r) * ulong(gate_stride) + ulong(qh0) * 512ul + 256ul + ulong(d0);
+        const bfloat4 g4 = *reinterpret_cast<const device bfloat4*>(qg + gi);
+        o4 = bfloat4(
+            bfloat(float(o4.x) * float(qwen4_qsa_sigmoid_bf16(g4.x))),
+            bfloat(float(o4.y) * float(qwen4_qsa_sigmoid_bf16(g4.y))),
+            bfloat(float(o4.z) * float(qwen4_qsa_sigmoid_bf16(g4.z))),
+            bfloat(float(o4.w) * float(qwen4_qsa_sigmoid_bf16(g4.w))));
+      }
+      *reinterpret_cast<device bfloat4*>(
+          out + (ulong(r) * ulong(query_heads) + ulong(qh0)) * ulong(kSparseHeadDim) + ulong(d0)) =
+          o4;
+    }
+    if (lr1 < active_rows) {
+      const uint r = tile_row0 + lr1;
+      bfloat4 o4 = bfloat4(
+          float4(rt[hh * 8u + 4u], rt[hh * 8u + 5u], rt[hh * 8u + 6u], rt[hh * 8u + 7u]) *
+          inv_s1);
+      if (has_gate) {
+        const ulong gi =
+            ulong(r) * ulong(gate_stride) + ulong(qh1) * 512ul + 256ul + ulong(d0);
+        const bfloat4 g4 = *reinterpret_cast<const device bfloat4*>(qg + gi);
+        o4 = bfloat4(
+            bfloat(float(o4.x) * float(qwen4_qsa_sigmoid_bf16(g4.x))),
+            bfloat(float(o4.y) * float(qwen4_qsa_sigmoid_bf16(g4.y))),
+            bfloat(float(o4.z) * float(qwen4_qsa_sigmoid_bf16(g4.z))),
+            bfloat(float(o4.w) * float(qwen4_qsa_sigmoid_bf16(g4.w))));
+      }
+      *reinterpret_cast<device bfloat4*>(
+          out + (ulong(r) * ulong(query_heads) + ulong(qh1)) * ulong(kSparseHeadDim) + ulong(d0)) =
+          o4;
+    }
+  }
+}
+
+__attribute__((always_inline)) inline void qwen4_sparse_g8_store_tile_partial(
+    thread float (&rt)[16],
+    uint d_base,
+    uint fn0,
+    uint row0_fused,
+    uint row1_fused,
+    ulong slot,
+    device float* partials) {
+  device float* base_ptr = partials + slot * ulong(kSparseG8M) * ulong(kSparseHeadDim);
+  #pragma unroll
+  for (uint hh = 0u; hh < 2u; ++hh) {
+    const uint d0 = d_base + hh * 16u + fn0;
+    *reinterpret_cast<device float4*>(base_ptr + ulong(row0_fused) * ulong(kSparseHeadDim) + ulong(d0)) =
+        float4(rt[hh * 8u + 0u], rt[hh * 8u + 1u], rt[hh * 8u + 2u], rt[hh * 8u + 3u]);
+    *reinterpret_cast<device float4*>(base_ptr + ulong(row1_fused) * ulong(kSparseHeadDim) + ulong(d0)) =
+        float4(rt[hh * 8u + 4u], rt[hh * 8u + 5u], rt[hh * 8u + 6u], rt[hh * 8u + 7u]);
+  }
+}
+
+struct Qwen4SparseG8Q8NaxScratch {
+  uint entries[2][8];
+  uint pages[2][8];
+  alignas(16) int8_t stage[32 * 256];   // 8192 B
+  alignas(16) int32_t red[2][32 * 16];  // 4096 B
+  alignas(16) half p_sh[2][32 * 16];    // 2048 B
+  alignas(16) float resc_sh[2][16];     // 128 B
+  alignas(16) float pscale_sh[2][16];   // 128 B
+  alignas(16) float k_scales[32];       // 128 B
+  alignas(16) float v_scales[32];       // 128 B
+  alignas(16) float rsum_sh[2][16];     // 128 B
+  alignas(16) float q_amax_sh[2][16];   // 128 B
+}; // 15,232 B (< 16 KiB -> 2 TGs/core on Apple10)
+
+__attribute__((always_inline)) inline void qwen4_sparse_attn_q8_g8_nax_impl(
+    device bfloat* q_staged,
+    device const int8_t* k_pool,
+    device const int8_t* v_pool,
+    device const float* k_scales,
+    device const float* v_scales,
+    device const int* block_table,
+    device const uint* entries_buf,
+    device const uint* counts_buf,
+    device const bfloat* qg,
+    device bfloat* out,
+    device float* partials,
+    device float* statistics,
+    constant Qwen4SparseAttnParams& p,
+    threadgroup Qwen4SparseG8Q8NaxScratch& s,
+    uint3 group,
+    uint tid,
+    uint sg,
+    uint lane) {
+  const uint kv_head = group.x;
+  const uint tile = group.y;
+  const uint split = group.z;
+  if (kv_head >= p.kv_heads || tile >= p.total_tiles || split >= p.split_count) {
+    return;
+  }
+  const uint tile_row0 = tile * kSparseG8TileRows;
+  if (tile_row0 >= p.rows) {
+    return;
+  }
+  const uint active_rows = min(kSparseG8TileRows, p.rows - tile_row0);
+  const uint first_position = p.base + tile_row0;
+  const uint tile_history =
+      min(p.total_blocks, (first_position + active_rows + 3u) / 4u);
+  const uint count = qwen4_sparse_tile_count(counts_buf, p, tile, tile_row0, active_rows);
+
+  const uint per_split = qwen4_sparse_per_split(count, p.split_count);
+  const uint begin = split * per_split;
+  if (p.split_count > 1u && begin >= count) {
+    return;
+  }
+  const uint end = min(count, begin + per_split);
+
+  const uint sg_m = sg >> 1u; // 0 or 1 (16 rows each)
+  const uint sg_d = sg & 1u;  // 0 (d=0..127) or 1 (d=128..255)
+  const ushort2 coord = qwen4_sparse_nax_coord(ushort(lane));
+  const uint fm0 = uint(coord.y);
+  const uint fm1 = fm0 + 8u;
+  const uint fn0 = uint(coord.x);
+  const uint row0_fused = sg_m * 16u + fm0;
+  const uint row1_fused = sg_m * 16u + fm1;
+  const uint local_r0 = min(row0_fused / kSparseG8Group, active_rows - 1u);
+  const uint local_r1 = min(row1_fused / kSparseG8Group, active_rows - 1u);
+  const uint causal0 = first_position + local_r0 + 1u;
+  const uint causal1 = first_position + local_r1 + 1u;
+
+  device const bfloat* tile_q = q_staged +
+      (ulong(kv_head) * ulong(p.chunk_stride) + ulong(tile_row0)) *
+          ulong(kSparseG8Group) * ulong(kSparseHeadDim);
+  const device bfloat* q0_base =
+      tile_q + ulong(row0_fused) * ulong(kSparseHeadDim) + ulong(sg_d * 128u);
+  const device bfloat* q1_base =
+      tile_q + ulong(row1_fused) * ulong(kSparseHeadDim) + ulong(sg_d * 128u);
+
+  float amax0 = 0.0f;
+  float amax1 = 0.0f;
+  #pragma unroll
+  for (uint kc = 0u; kc < 4u; ++kc) {
+    const uint d0 = kc * 32u + fn0;
+    const float4 ma = max(
+        abs(float4(*reinterpret_cast<const device bfloat4*>(q0_base + d0))),
+        abs(float4(*reinterpret_cast<const device bfloat4*>(q0_base + d0 + 16u))));
+    const float4 mb = max(
+        abs(float4(*reinterpret_cast<const device bfloat4*>(q1_base + d0))),
+        abs(float4(*reinterpret_cast<const device bfloat4*>(q1_base + d0 + 16u))));
+    amax0 = max(amax0, max(max(ma.x, ma.y), max(ma.z, ma.w)));
+    amax1 = max(amax1, max(max(mb.x, mb.y), max(mb.z, mb.w)));
+  }
+  amax0 = max(amax0, simd_shuffle_xor(amax0, ushort(1)));
+  amax0 = max(amax0, simd_shuffle_xor(amax0, ushort(8)));
+  amax1 = max(amax1, simd_shuffle_xor(amax1, ushort(1)));
+  amax1 = max(amax1, simd_shuffle_xor(amax1, ushort(8)));
+
+  if (sg_d == 1u && fn0 == 0u) {
+    s.q_amax_sh[sg_m][fm0] = amax0;
+    s.q_amax_sh[sg_m][fm1] = amax1;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg_d == 0u && fn0 == 0u) {
+    s.q_amax_sh[sg_m][fm0] = max(amax0, s.q_amax_sh[sg_m][fm0]);
+    s.q_amax_sh[sg_m][fm1] = max(amax1, s.q_amax_sh[sg_m][fm1]);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  amax0 = s.q_amax_sh[sg_m][fm0];
+  amax1 = s.q_amax_sh[sg_m][fm1];
+
+  const float inv0 = (amax0 > 0.0f) ? (127.0f / amax0) : 0.0f;
+  const float inv1 = (amax1 > 0.0f) ? (127.0f / amax1) : 0.0f;
+  const float qs0 = (amax0 > 0.0f) ? ((amax0 / 127.0f) * p.scale) : 0.0f;
+  const float qs1 = (amax1 > 0.0f) ? ((amax1 / 127.0f) * p.scale) : 0.0f;
+
+  char4 q_reg[4][4];
+  #pragma unroll
+  for (uint kc = 0u; kc < 4u; ++kc) {
+    const uint d0 = kc * 32u + fn0;
+    const float4 r0a = float4(*reinterpret_cast<const device bfloat4*>(q0_base + d0));
+    const float4 r1a = float4(*reinterpret_cast<const device bfloat4*>(q1_base + d0));
+    const float4 r0b = float4(*reinterpret_cast<const device bfloat4*>(q0_base + d0 + 16u));
+    const float4 r1b = float4(*reinterpret_cast<const device bfloat4*>(q1_base + d0 + 16u));
+    q_reg[kc][0] = char4(int4(clamp(rint(r0a * inv0), -127.0f, 127.0f)));
+    q_reg[kc][1] = char4(int4(clamp(rint(r1a * inv1), -127.0f, 127.0f)));
+    q_reg[kc][2] = char4(int4(clamp(rint(r0b * inv0), -127.0f, 127.0f)));
+    q_reg[kc][3] = char4(int4(clamp(rint(r1b * inv1), -127.0f, 127.0f)));
+  }
+
+  constexpr auto qk_mul_d = matmul2d_descriptor(
+      16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply);
+  constexpr auto qk_acc_d = matmul2d_descriptor(
+      16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+  constexpr auto pv_d = matmul2d_descriptor(
+      16, 32, 32, false, false, true, matmul2d_descriptor::mode::multiply);
+  matmul2d<qk_mul_d, execution_simdgroup> qk_mul;
+  matmul2d<qk_acc_d, execution_simdgroup> qk_acc;
+  matmul2d<pv_d, execution_simdgroup> pv;
+
+  tensor<threadgroup int8_t, dextents<int, 2>, tensor_inline> kv_full(
+      s.stage, dextents<int, 2>{256, 32}, array<int, 2>{1, 256});
+  auto ct_qa = qk_mul.get_left_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+
+  float run0[16] = {};
+  float run1[16] = {};
+  float run2[16] = {};
+  float run3[16] = {};
+  float rmax0 = -INFINITY;
+  float rmax1 = -INFINITY;
+  float rsum0 = 0.0f;
+  float rsum1 = 0.0f;
+
+  device const uint* list =
+      (p.block_stride > 0u) ? (entries_buf + ulong(tile) * ulong(p.block_stride)) : nullptr;
+
+  uint buf = 0u;
+  if (begin < end) {
+    qwen4_sparse_g8_load_entries<8u>(
+        s.entries[0], s.pages[0], list, block_table, begin, end, tile_history,
+        p.max_pages, p.pool_blocks, tid);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  for (uint step = begin; step < end; step += 8u) {
+    const uint next_buf = buf ^ 1u;
+    qwen4_sparse_g8_gather_kv<int8_t, 32u, 256u, 128u>(
+        s.stage, s.entries[buf], s.pages[buf], k_pool, kv_head, p.page_size, 0u, tid);
+    if (tid < 32u) {
+      const uint sl = tid / kSparseBlockTokens;
+      const uint entry = s.entries[buf][sl];
+      float ks = 0.0f;
+      float vs = 0.0f;
+      if (entry != kSparseNoEntry) {
+        const uint blk = entry >> 8u;
+        const ulong sci =
+            (ulong(s.pages[buf][sl]) * ulong(kSparseKvHeads) + ulong(kv_head)) *
+                ulong(p.page_size) +
+            ulong((blk % kSparsePageBlocks) * kSparseBlockTokens + (tid % kSparseBlockTokens));
+        ks = k_scales[sci];
+        vs = v_scales[sci];
+      }
+      s.k_scales[tid] = ks;
+      s.v_scales[tid] = vs;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    auto k_proto = kv_full.slice<32, 32>(0, 0);
+    auto acc = qk_mul.get_destination_cooperative_tensor<
+        decltype(ct_qa), decltype(k_proto), int32_t>();
+    const int kd_base = int(sg_d * 128u);
+    #pragma unroll
+    for (uint kc = 0u; kc < 4u; ++kc) {
+      ct_qa[0] = q_reg[kc][0].x; ct_qa[1] = q_reg[kc][0].y;
+      ct_qa[2] = q_reg[kc][0].z; ct_qa[3] = q_reg[kc][0].w;
+      ct_qa[4] = q_reg[kc][1].x; ct_qa[5] = q_reg[kc][1].y;
+      ct_qa[6] = q_reg[kc][1].z; ct_qa[7] = q_reg[kc][1].w;
+      ct_qa[8] = q_reg[kc][2].x; ct_qa[9] = q_reg[kc][2].y;
+      ct_qa[10] = q_reg[kc][2].z; ct_qa[11] = q_reg[kc][2].w;
+      ct_qa[12] = q_reg[kc][3].x; ct_qa[13] = q_reg[kc][3].y;
+      ct_qa[14] = q_reg[kc][3].z; ct_qa[15] = q_reg[kc][3].w;
+      auto ks_slice = kv_full.slice<32, 32>(kd_base + int(kc * 32u), 0);
+      if (kc == 0u) {
+        qk_mul.run(ct_qa, ks_slice, acc);
+      } else {
+        qk_acc.run(ct_qa, ks_slice, acc);
+      }
+    }
+    if (sg_d == 1u) {
+      threadgroup int4* dst = reinterpret_cast<threadgroup int4*>(s.red[sg_m] + lane * 16u);
+      dst[0] = int4(acc[0], acc[1], acc[2], acc[3]);
+      dst[1] = int4(acc[4], acc[5], acc[6], acc[7]);
+      dst[2] = int4(acc[8], acc[9], acc[10], acc[11]);
+      dst[3] = int4(acc[12], acc[13], acc[14], acc[15]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Overlap V gather + next-step entry prefetch with sg_d==0 register softmax.
+    qwen4_sparse_g8_gather_kv<int8_t, 32u, 256u, 128u>(
+        s.stage, s.entries[buf], s.pages[buf], v_pool, kv_head, p.page_size, 0u, tid);
+    if (step + 8u < end) {
+      qwen4_sparse_g8_load_entries<8u>(
+          s.entries[next_buf], s.pages[next_buf], list, block_table, step + 8u, end,
+          tile_history, p.max_pages, p.pool_blocks, tid);
+    }
+
+    float resc0 = 1.0f;
+    float resc1 = 1.0f;
+    float psc0 = 0.0f;
+    float psc1 = 0.0f;
+    half p_local[16];
+    if (sg_d == 0u) {
+      const threadgroup int4* src =
+          reinterpret_cast<const threadgroup int4*>(s.red[sg_m] + lane * 16u);
+      const int4 a0 = int4(acc[0], acc[1], acc[2], acc[3]) + src[0];
+      const int4 a1 = int4(acc[4], acc[5], acc[6], acc[7]) + src[1];
+      const int4 a2 = int4(acc[8], acc[9], acc[10], acc[11]) + src[2];
+      const int4 a3 = int4(acc[12], acc[13], acc[14], acc[15]) + src[3];
+
+      const uint e_lo = s.entries[buf][fn0 >> 2u];
+      const uint e_hi = s.entries[buf][(fn0 + 16u) >> 2u];
+      const bool ok0_lo = (e_lo != kSparseNoEntry) && (((e_lo >> local_r0) & 1u) != 0u);
+      const bool ok1_lo = (e_lo != kSparseNoEntry) && (((e_lo >> local_r1) & 1u) != 0u);
+      const bool ok0_hi = (e_hi != kSparseNoEntry) && (((e_hi >> local_r0) & 1u) != 0u);
+      const bool ok1_hi = (e_hi != kSparseNoEntry) && (((e_hi >> local_r1) & 1u) != 0u);
+      const uint tok_lo = (e_lo != kSparseNoEntry) ? ((e_lo >> 8u) * kSparseBlockTokens) : 0xffffffffu;
+      const uint tok_hi = (e_hi != kSparseNoEntry) ? ((e_hi >> 8u) * kSparseBlockTokens) : 0xffffffffu;
+
+      float sc0[8];
+      float sc1[8];
+      uint al0 = 0u;
+      uint al1 = 0u;
+      #pragma unroll
+      for (uint j = 0u; j < 4u; ++j) {
+        const float ks_l = s.k_scales[fn0 + j];
+        const float ks_h = s.k_scales[fn0 + 16u + j];
+        const bool a0l = ok0_lo && (tok_lo + j < causal0);
+        const bool a1l = ok1_lo && (tok_lo + j < causal1);
+        const bool a0h = ok0_hi && (tok_hi + j < causal0);
+        const bool a1h = ok1_hi && (tok_hi + j < causal1);
+        if (a0l) al0 |= (1u << j);
+        if (a0h) al0 |= (1u << (4u + j));
+        if (a1l) al1 |= (1u << j);
+        if (a1h) al1 |= (1u << (4u + j));
+        sc0[j] = a0l ? (float(a0[j]) * ks_l * qs0) : -INFINITY;
+        sc0[4u + j] = a0h ? (float(a2[j]) * ks_h * qs0) : -INFINITY;
+        sc1[j] = a1l ? (float(a1[j]) * ks_l * qs1) : -INFINITY;
+        sc1[4u + j] = a1h ? (float(a3[j]) * ks_h * qs1) : -INFINITY;
+      }
+
+      float lmax0 = max(
+          max(max(sc0[0], sc0[1]), max(sc0[2], sc0[3])),
+          max(max(sc0[4], sc0[5]), max(sc0[6], sc0[7])));
+      float lmax1 = max(
+          max(max(sc1[0], sc1[1]), max(sc1[2], sc1[3])),
+          max(max(sc1[4], sc1[5]), max(sc1[6], sc1[7])));
+      lmax0 = max(lmax0, simd_shuffle_xor(lmax0, ushort(1)));
+      lmax0 = max(lmax0, simd_shuffle_xor(lmax0, ushort(8)));
+      lmax1 = max(lmax1, simd_shuffle_xor(lmax1, ushort(1)));
+      lmax1 = max(lmax1, simd_shuffle_xor(lmax1, ushort(8)));
+
+      const float nmax0 = max(rmax0, lmax0);
+      const float nmax1 = max(rmax1, lmax1);
+      resc0 = (nmax0 == -INFINITY || rmax0 == -INFINITY || nmax0 == rmax0)
+          ? 1.0f
+          : metal::exp2((rmax0 - nmax0) * M_LOG2E_F);
+      resc1 = (nmax1 == -INFINITY || rmax1 == -INFINITY || nmax1 == rmax1)
+          ? 1.0f
+          : metal::exp2((rmax1 - nmax1) * M_LOG2E_F);
+
+      float lsum0 = 0.0f;
+      float lsum1 = 0.0f;
+      float w0l[4];
+      float w0h[4];
+      float w1l[4];
+      float w1h[4];
+      float wmax0 = 0.0f;
+      float wmax1 = 0.0f;
+      #pragma unroll
+      for (uint j = 0u; j < 4u; ++j) {
+        const float vs_l = s.v_scales[fn0 + j];
+        const float vs_h = s.v_scales[fn0 + 16u + j];
+        const float p0l = ((al0 >> j) & 1u) ? metal::exp2((sc0[j] - nmax0) * M_LOG2E_F) : 0.0f;
+        const float p0h =
+            ((al0 >> (4u + j)) & 1u) ? metal::exp2((sc0[4u + j] - nmax0) * M_LOG2E_F) : 0.0f;
+        const float p1l = ((al1 >> j) & 1u) ? metal::exp2((sc1[j] - nmax1) * M_LOG2E_F) : 0.0f;
+        const float p1h =
+            ((al1 >> (4u + j)) & 1u) ? metal::exp2((sc1[4u + j] - nmax1) * M_LOG2E_F) : 0.0f;
+        lsum0 += p0l + p0h;
+        lsum1 += p1l + p1h;
+        w0l[j] = p0l * vs_l;
+        w0h[j] = p0h * vs_h;
+        w1l[j] = p1l * vs_l;
+        w1h[j] = p1h * vs_h;
+        wmax0 = max(wmax0, max(w0l[j], w0h[j]));
+        wmax1 = max(wmax1, max(w1l[j], w1h[j]));
+      }
+      lsum0 += simd_shuffle_xor(lsum0, ushort(1));
+      lsum0 += simd_shuffle_xor(lsum0, ushort(8));
+      lsum1 += simd_shuffle_xor(lsum1, ushort(1));
+      lsum1 += simd_shuffle_xor(lsum1, ushort(8));
+      wmax0 = max(wmax0, simd_shuffle_xor(wmax0, ushort(1)));
+      wmax0 = max(wmax0, simd_shuffle_xor(wmax0, ushort(8)));
+      wmax1 = max(wmax1, simd_shuffle_xor(wmax1, ushort(1)));
+      wmax1 = max(wmax1, simd_shuffle_xor(wmax1, ushort(8)));
+      rmax0 = nmax0;
+      rmax1 = nmax1;
+      rsum0 = rsum0 * resc0 + lsum0;
+      rsum1 = rsum1 * resc1 + lsum1;
+
+      const float iw0 = (wmax0 > 1e-30f) ? (1.0f / wmax0) : 0.0f;
+      const float iw1 = (wmax1 > 1e-30f) ? (1.0f / wmax1) : 0.0f;
+      psc0 = (wmax0 > 1e-30f) ? wmax0 : 0.0f;
+      psc1 = (wmax1 > 1e-30f) ? wmax1 : 0.0f;
+      #pragma unroll
+      for (uint j = 0u; j < 4u; ++j) {
+        p_local[j] = half(w0l[j] * iw0);
+        p_local[4u + j] = half(w1l[j] * iw1);
+        p_local[8u + j] = half(w0h[j] * iw0);
+        p_local[12u + j] = half(w1h[j] * iw1);
+      }
+
+      threadgroup half4* pdst = reinterpret_cast<threadgroup half4*>(s.p_sh[sg_m] + lane * 16u);
+      pdst[0] = half4(p_local[0], p_local[1], p_local[2], p_local[3]);
+      pdst[1] = half4(p_local[4], p_local[5], p_local[6], p_local[7]);
+      pdst[2] = half4(p_local[8], p_local[9], p_local[10], p_local[11]);
+      pdst[3] = half4(p_local[12], p_local[13], p_local[14], p_local[15]);
+      if (fn0 == 0u) {
+        s.resc_sh[sg_m][fm0] = resc0;
+        s.resc_sh[sg_m][fm1] = resc1;
+        s.pscale_sh[sg_m][fm0] = psc0;
+        s.pscale_sh[sg_m][fm1] = psc1;
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg_d == 1u) {
+      const threadgroup half4* psrc =
+          reinterpret_cast<const threadgroup half4*>(s.p_sh[sg_m] + lane * 16u);
+      const half4 u0 = psrc[0];
+      const half4 u1 = psrc[1];
+      const half4 u2 = psrc[2];
+      const half4 u3 = psrc[3];
+      p_local[0] = u0.x; p_local[1] = u0.y; p_local[2] = u0.z; p_local[3] = u0.w;
+      p_local[4] = u1.x; p_local[5] = u1.y; p_local[6] = u1.z; p_local[7] = u1.w;
+      p_local[8] = u2.x; p_local[9] = u2.y; p_local[10] = u2.z; p_local[11] = u2.w;
+      p_local[12] = u3.x; p_local[13] = u3.y; p_local[14] = u3.z; p_local[15] = u3.w;
+      resc0 = s.resc_sh[sg_m][fm0];
+      resc1 = s.resc_sh[sg_m][fm1];
+      psc0 = s.pscale_sh[sg_m][fm0];
+      psc1 = s.pscale_sh[sg_m][fm1];
+    }
+
+    if (resc0 != 1.0f || resc1 != 1.0f) {
+      #pragma unroll
+      for (ushort j = 0; j < 4; ++j) {
+        run0[j] *= resc0; run0[8 + j] *= resc0; run0[4 + j] *= resc1; run0[12 + j] *= resc1;
+        run1[j] *= resc0; run1[8 + j] *= resc0; run1[4 + j] *= resc1; run1[12 + j] *= resc1;
+        run2[j] *= resc0; run2[8 + j] *= resc0; run2[4 + j] *= resc1; run2[12 + j] *= resc1;
+        run3[j] *= resc0; run3[8 + j] *= resc0; run3[4 + j] *= resc1; run3[12 + j] *= resc1;
+      }
+    }
+
+    const int vd0 = int(sg_d * 128u);
+    auto vs0 = kv_full.slice<32, 32>(vd0 + 0, 0);
+    auto vs1 = kv_full.slice<32, 32>(vd0 + 32, 0);
+    auto vs2 = kv_full.slice<32, 32>(vd0 + 64, 0);
+    auto vs3 = kv_full.slice<32, 32>(vd0 + 96, 0);
+    auto ct_p = pv.get_left_input_cooperative_tensor<half, int8_t, float>();
+    #pragma unroll
+    for (ushort i = 0; i < 16; ++i) {
+      ct_p[i] = p_local[i];
+    }
+    auto o0 = pv.get_destination_cooperative_tensor<decltype(ct_p), decltype(vs0), float>();
+    auto o1 = pv.get_destination_cooperative_tensor<decltype(ct_p), decltype(vs0), float>();
+    auto o2 = pv.get_destination_cooperative_tensor<decltype(ct_p), decltype(vs0), float>();
+    auto o3 = pv.get_destination_cooperative_tensor<decltype(ct_p), decltype(vs0), float>();
+    pv.run(ct_p, vs0, o0);
+    pv.run(ct_p, vs1, o1);
+    pv.run(ct_p, vs2, o2);
+    pv.run(ct_p, vs3, o3);
+    #pragma unroll
+    for (ushort j = 0; j < 4; ++j) {
+      run0[j] += o0[j] * psc0; run0[8 + j] += o0[8 + j] * psc0;
+      run0[4 + j] += o0[4 + j] * psc1; run0[12 + j] += o0[12 + j] * psc1;
+      run1[j] += o1[j] * psc0; run1[8 + j] += o1[8 + j] * psc0;
+      run1[4 + j] += o1[4 + j] * psc1; run1[12 + j] += o1[12 + j] * psc1;
+      run2[j] += o2[j] * psc0; run2[8 + j] += o2[8 + j] * psc0;
+      run2[4 + j] += o2[4 + j] * psc1; run2[12 + j] += o2[12 + j] * psc1;
+      run3[j] += o3[j] * psc0; run3[8 + j] += o3[8 + j] * psc0;
+      run3[4 + j] += o3[4 + j] * psc1; run3[12 + j] += o3[12 + j] * psc1;
+    }
+
+    buf = next_buf;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  const uint vd_u = sg_d * 128u;
+  const uint query_heads = p.kv_heads * kSparseG8Group;
+  if (p.split_count > 1u) {
+    const ulong head_slot =
+        (ulong(kv_head) * ulong(p.total_tiles) + ulong(tile)) * ulong(p.split_count);
+    const ulong slot = head_slot + ulong(split);
+    qwen4_sparse_g8_store_tile_partial(run0, vd_u + 0u, fn0, row0_fused, row1_fused, slot, partials);
+    qwen4_sparse_g8_store_tile_partial(run1, vd_u + 32u, fn0, row0_fused, row1_fused, slot, partials);
+    qwen4_sparse_g8_store_tile_partial(run2, vd_u + 64u, fn0, row0_fused, row1_fused, slot, partials);
+    qwen4_sparse_g8_store_tile_partial(run3, vd_u + 96u, fn0, row0_fused, row1_fused, slot, partials);
+    if (sg_d == 0u && fn0 == 0u) {
+      statistics[(slot * ulong(kSparseG8M) + ulong(row0_fused)) * 2ul] = rmax0;
+      statistics[(slot * ulong(kSparseG8M) + ulong(row0_fused)) * 2ul + 1ul] = rsum0;
+      statistics[(slot * ulong(kSparseG8M) + ulong(row1_fused)) * 2ul] = rmax1;
+      statistics[(slot * ulong(kSparseG8M) + ulong(row1_fused)) * 2ul + 1ul] = rsum1;
+    }
+    return;
+  }
+
+  if (sg_d == 0u && fn0 == 0u) {
+    s.rsum_sh[sg_m][fm0] = rsum0;
+    s.rsum_sh[sg_m][fm1] = rsum1;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  rsum0 = s.rsum_sh[sg_m][fm0];
+  rsum1 = s.rsum_sh[sg_m][fm1];
+
+  const bool has_gate = (p.has_gate != 0u);
+  const float inv_s0 = (rsum0 > 0.0f) ? (1.0f / rsum0) : 0.0f;
+  const float inv_s1 = (rsum1 > 0.0f) ? (1.0f / rsum1) : 0.0f;
+  const uint lr0 = row0_fused / kSparseG8Group;
+  const uint qh0 = kv_head * kSparseG8Group + (row0_fused % kSparseG8Group);
+  const uint lr1 = row1_fused / kSparseG8Group;
+  const uint qh1 = kv_head * kSparseG8Group + (row1_fused % kSparseG8Group);
+  qwen4_sparse_g8_store_tile_direct(
+      run0, vd_u + 0u, fn0, lr0, lr1, qh0, qh1, tile_row0, active_rows, query_heads,
+      inv_s0, inv_s1, has_gate, p.gate_stride, qg, out);
+  qwen4_sparse_g8_store_tile_direct(
+      run1, vd_u + 32u, fn0, lr0, lr1, qh0, qh1, tile_row0, active_rows, query_heads,
+      inv_s0, inv_s1, has_gate, p.gate_stride, qg, out);
+  qwen4_sparse_g8_store_tile_direct(
+      run2, vd_u + 64u, fn0, lr0, lr1, qh0, qh1, tile_row0, active_rows, query_heads,
+      inv_s0, inv_s1, has_gate, p.gate_stride, qg, out);
+  qwen4_sparse_g8_store_tile_direct(
+      run3, vd_u + 96u, fn0, lr0, lr1, qh0, qh1, tile_row0, active_rows, query_heads,
+      inv_s0, inv_s1, has_gate, p.gate_stride, qg, out);
+}
+
+struct Qwen4SparseG8Bf16NaxScratch {
+  uint entries[2][16];
+  uint pages[2][16];
+  alignas(16) bfloat stage[64 * 128];     // 16384 B
+  alignas(16) float red[2][2][32 * 16];   // 8192 B
+  alignas(16) bfloat p_sh[2][2][32 * 16]; // 4096 B
+  alignas(16) float lmax_sh[2][2][16];    // 256 B
+  alignas(16) float lsum_sh[2][2][16];    // 256 B
+  alignas(16) float resc_sh[2][16];       // 128 B
+  alignas(16) float rsum_sh[2][16];       // 128 B
+}; // 29,696 B
+
+__attribute__((always_inline)) inline void qwen4_sparse_attn_bf16_g8_nax_impl(
+    device bfloat* q_staged,
+    device const bfloat* k_pool,
+    device const bfloat* v_pool,
+    device const int* block_table,
+    device const uint* entries_buf,
+    device const uint* counts_buf,
+    device const bfloat* qg,
+    device bfloat* out,
+    device float* partials,
+    device float* statistics,
+    constant Qwen4SparseAttnParams& p,
+    threadgroup Qwen4SparseG8Bf16NaxScratch& s,
+    uint3 group,
+    uint tid,
+    uint sg,
+    uint lane) {
+  const uint kv_head = group.x;
+  const uint tile = group.y;
+  const uint split = group.z;
+  if (kv_head >= p.kv_heads || tile >= p.total_tiles || split >= p.split_count) {
+    return;
+  }
+  const uint tile_row0 = tile * kSparseG8TileRows;
+  if (tile_row0 >= p.rows) {
+    return;
+  }
+  const uint active_rows = min(kSparseG8TileRows, p.rows - tile_row0);
+  const uint first_position = p.base + tile_row0;
+  const uint tile_history =
+      min(p.total_blocks, (first_position + active_rows + 3u) / 4u);
+  const uint count = qwen4_sparse_tile_count(counts_buf, p, tile, tile_row0, active_rows);
+
+  const uint per_split = qwen4_sparse_per_split(count, p.split_count);
+  const uint begin = split * per_split;
+  if (p.split_count > 1u && begin >= count) {
+    return;
+  }
+  const uint end = min(count, begin + per_split);
+
+  const uint sg_m = sg >> 2u;        // 0..1 (16 rows)
+  const uint sg_d = sg & 3u;         // 0..3 (PV: 32 D-cols per D-half)
+  const uint sg_n = (sg >> 1u) & 1u; // 0..1 (QK: 32 N-tokens out of 64)
+  const uint sg_k = sg & 1u;         // 0..1 (QK: 64 D-cols out of 128)
+
+  const ushort2 coord = qwen4_sparse_nax_coord(ushort(lane));
+  const uint fm0 = uint(coord.y);
+  const uint fm1 = fm0 + 8u;
+  const uint fn0 = uint(coord.x);
+  const uint row0_fused = sg_m * 16u + fm0;
+  const uint row1_fused = sg_m * 16u + fm1;
+  const uint local_r0 = min(row0_fused / kSparseG8Group, active_rows - 1u);
+  const uint local_r1 = min(row1_fused / kSparseG8Group, active_rows - 1u);
+  const uint causal0 = first_position + local_r0 + 1u;
+  const uint causal1 = first_position + local_r1 + 1u;
+
+  device const bfloat* tile_q = q_staged +
+      (ulong(kv_head) * ulong(p.chunk_stride) + ulong(tile_row0)) *
+          ulong(kSparseG8Group) * ulong(kSparseHeadDim);
+  const device bfloat* q0_base =
+      tile_q + ulong(row0_fused) * ulong(kSparseHeadDim) + ulong(sg_k * 64u);
+  const device bfloat* q1_base =
+      tile_q + ulong(row1_fused) * ulong(kSparseHeadDim) + ulong(sg_k * 64u);
+
+  constexpr auto qk_mul_d = matmul2d_descriptor(
+      16, 32, 32, false, true, true, matmul2d_descriptor::mode::multiply);
+  constexpr auto qk_acc_d = matmul2d_descriptor(
+      16, 32, 32, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
+  constexpr auto pv_d = matmul2d_descriptor(
+      16, 32, 32, false, false, true, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<qk_mul_d, execution_simdgroup> qk_mul;
+  matmul2d<qk_acc_d, execution_simdgroup> qk_acc;
+  matmul2d<pv_d, execution_simdgroup> pv;
+
+  bfloat4 q_reg[4][4];
+  const uint q_offs[4] = {0u, 32u, 128u, 160u};
+  #pragma unroll
+  for (uint i = 0u; i < 4u; ++i) {
+    const uint d0 = q_offs[i] + fn0;
+    q_reg[i][0] = *reinterpret_cast<const device bfloat4*>(q0_base + d0);
+    q_reg[i][1] = *reinterpret_cast<const device bfloat4*>(q1_base + d0);
+    q_reg[i][2] = *reinterpret_cast<const device bfloat4*>(q0_base + d0 + 16u);
+    q_reg[i][3] = *reinterpret_cast<const device bfloat4*>(q1_base + d0 + 16u);
+  }
+
+  tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline> kv_half(
+      s.stage, dextents<int, 2>{128, 64}, array<int, 2>{1, 128});
+  auto ct_q = qk_mul.get_left_input_cooperative_tensor<bfloat, bfloat, float>();
+  auto ct_p0 = pv.get_left_input_cooperative_tensor<bfloat, bfloat, float>();
+  auto ct_p1 = pv.get_left_input_cooperative_tensor<bfloat, bfloat, float>();
+  auto v_sl0 = kv_half.slice<32, 32>(int(sg_d * 32u), 0);
+  auto v_sl1 = kv_half.slice<32, 32>(int(sg_d * 32u), 32);
+  auto run0 = pv.get_destination_cooperative_tensor<decltype(ct_p0), decltype(v_sl0), float>();
+  auto run1 = pv.get_destination_cooperative_tensor<decltype(ct_p0), decltype(v_sl0), float>();
+  #pragma unroll
+  for (ushort i = 0; i < 16; ++i) {
+    run0[i] = 0.0f;
+    run1[i] = 0.0f;
+  }
+
+  float rmax0 = -INFINITY;
+  float rmax1 = -INFINITY;
+  float rsum0 = 0.0f;
+  float rsum1 = 0.0f;
+
+  device const uint* list =
+      (p.block_stride > 0u) ? (entries_buf + ulong(tile) * ulong(p.block_stride)) : nullptr;
+  uint buf = 0u;
+  if (begin < end) {
+    qwen4_sparse_g8_load_entries<16u>(
+        s.entries[0], s.pages[0], list, block_table, begin, end, tile_history,
+        p.max_pages, p.pool_blocks, tid);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  for (uint step = begin; step < end; step += 16u) {
+    const uint next_buf = buf ^ 1u;
+    qwen4_sparse_g8_gather_kv<bfloat, 64u, 128u, 256u>(
+        s.stage, s.entries[buf], s.pages[buf], k_pool, kv_head, p.page_size, 0u, tid);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    auto k_sl0 = kv_half.slice<32, 32>(int(sg_k * 64u), int(sg_n * 32u));
+    auto k_sl1 = kv_half.slice<32, 32>(int(sg_k * 64u + 32u), int(sg_n * 32u));
+    auto acc = qk_mul.get_destination_cooperative_tensor<
+        decltype(ct_q), decltype(k_sl0), float>();
+    auto load_q = [&](uint idx) __attribute__((always_inline)) {
+      ct_q[0] = q_reg[idx][0].x; ct_q[1] = q_reg[idx][0].y;
+      ct_q[2] = q_reg[idx][0].z; ct_q[3] = q_reg[idx][0].w;
+      ct_q[4] = q_reg[idx][1].x; ct_q[5] = q_reg[idx][1].y;
+      ct_q[6] = q_reg[idx][1].z; ct_q[7] = q_reg[idx][1].w;
+      ct_q[8] = q_reg[idx][2].x; ct_q[9] = q_reg[idx][2].y;
+      ct_q[10] = q_reg[idx][2].z; ct_q[11] = q_reg[idx][2].w;
+      ct_q[12] = q_reg[idx][3].x; ct_q[13] = q_reg[idx][3].y;
+      ct_q[14] = q_reg[idx][3].z; ct_q[15] = q_reg[idx][3].w;
+    };
+    load_q(0u);
+    qk_mul.run(ct_q, k_sl0, acc);
+    load_q(1u);
+    qk_acc.run(ct_q, k_sl1, acc);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    qwen4_sparse_g8_gather_kv<bfloat, 64u, 128u, 256u>(
+        s.stage, s.entries[buf], s.pages[buf], k_pool, kv_head, p.page_size, 128u, tid);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    load_q(2u);
+    qk_acc.run(ct_q, k_sl0, acc);
+    load_q(3u);
+    qk_acc.run(ct_q, k_sl1, acc);
+    if (sg_k == 1u) {
+      threadgroup float4* dst = reinterpret_cast<threadgroup float4*>(s.red[sg_m][sg_n] + lane * 16u);
+      dst[0] = float4(acc[0], acc[1], acc[2], acc[3]);
+      dst[1] = float4(acc[4], acc[5], acc[6], acc[7]);
+      dst[2] = float4(acc[8], acc[9], acc[10], acc[11]);
+      dst[3] = float4(acc[12], acc[13], acc[14], acc[15]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    qwen4_sparse_g8_gather_kv<bfloat, 64u, 128u, 256u>(
+        s.stage, s.entries[buf], s.pages[buf], v_pool, kv_head, p.page_size, 0u, tid);
+    if (step + 16u < end) {
+      qwen4_sparse_g8_load_entries<16u>(
+          s.entries[next_buf], s.pages[next_buf], list, block_table, step + 16u, end,
+          tile_history, p.max_pages, p.pool_blocks, tid);
+    }
+
+    float sc0[8];
+    float sc1[8];
+    uint al0 = 0u;
+    uint al1 = 0u;
+    if (sg_k == 0u) {
+      const threadgroup float4* r1 =
+          reinterpret_cast<const threadgroup float4*>(s.red[sg_m][sg_n] + lane * 16u);
+      const float4 a0 = float4(acc[0], acc[1], acc[2], acc[3]) + r1[0];
+      const float4 a1 = float4(acc[4], acc[5], acc[6], acc[7]) + r1[1];
+      const float4 a2 = float4(acc[8], acc[9], acc[10], acc[11]) + r1[2];
+      const float4 a3 = float4(acc[12], acc[13], acc[14], acc[15]) + r1[3];
+
+      const uint n_off = sg_n * 8u;
+      const uint e_lo = s.entries[buf][n_off + (fn0 >> 2u)];
+      const uint e_hi = s.entries[buf][n_off + ((fn0 + 16u) >> 2u)];
+      const bool ok0_lo = (e_lo != kSparseNoEntry) && (((e_lo >> local_r0) & 1u) != 0u);
+      const bool ok1_lo = (e_lo != kSparseNoEntry) && (((e_lo >> local_r1) & 1u) != 0u);
+      const bool ok0_hi = (e_hi != kSparseNoEntry) && (((e_hi >> local_r0) & 1u) != 0u);
+      const bool ok1_hi = (e_hi != kSparseNoEntry) && (((e_hi >> local_r1) & 1u) != 0u);
+      const uint tok_lo = (e_lo != kSparseNoEntry) ? ((e_lo >> 8u) * kSparseBlockTokens) : 0xffffffffu;
+      const uint tok_hi = (e_hi != kSparseNoEntry) ? ((e_hi >> 8u) * kSparseBlockTokens) : 0xffffffffu;
+
+      #pragma unroll
+      for (uint j = 0u; j < 4u; ++j) {
+        const bool a0l = ok0_lo && (tok_lo + j < causal0);
+        const bool a1l = ok1_lo && (tok_lo + j < causal1);
+        const bool a0h = ok0_hi && (tok_hi + j < causal0);
+        const bool a1h = ok1_hi && (tok_hi + j < causal1);
+        if (a0l) al0 |= (1u << j);
+        if (a0h) al0 |= (1u << (4u + j));
+        if (a1l) al1 |= (1u << j);
+        if (a1h) al1 |= (1u << (4u + j));
+        sc0[j] = a0l ? (a0[j] * p.scale) : -INFINITY;
+        sc0[4u + j] = a0h ? (a2[j] * p.scale) : -INFINITY;
+        sc1[j] = a1l ? (a1[j] * p.scale) : -INFINITY;
+        sc1[4u + j] = a1h ? (a3[j] * p.scale) : -INFINITY;
+      }
+      float lmax0 = max(
+          max(max(sc0[0], sc0[1]), max(sc0[2], sc0[3])),
+          max(max(sc0[4], sc0[5]), max(sc0[6], sc0[7])));
+      float lmax1 = max(
+          max(max(sc1[0], sc1[1]), max(sc1[2], sc1[3])),
+          max(max(sc1[4], sc1[5]), max(sc1[6], sc1[7])));
+      lmax0 = max(lmax0, simd_shuffle_xor(lmax0, ushort(1)));
+      lmax0 = max(lmax0, simd_shuffle_xor(lmax0, ushort(8)));
+      lmax1 = max(lmax1, simd_shuffle_xor(lmax1, ushort(1)));
+      lmax1 = max(lmax1, simd_shuffle_xor(lmax1, ushort(8)));
+      if (fn0 == 0u) {
+        s.lmax_sh[sg_m][sg_n][fm0] = lmax0;
+        s.lmax_sh[sg_m][sg_n][fm1] = lmax1;
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg_k == 0u) {
+      const float lmax0 = max(s.lmax_sh[sg_m][0][fm0], s.lmax_sh[sg_m][1][fm0]);
+      const float lmax1 = max(s.lmax_sh[sg_m][0][fm1], s.lmax_sh[sg_m][1][fm1]);
+      const float nmax0 = max(rmax0, lmax0);
+      const float nmax1 = max(rmax1, lmax1);
+      const float resc0 = (nmax0 == -INFINITY || rmax0 == -INFINITY || nmax0 == rmax0)
+          ? 1.0f
+          : metal::exp2((rmax0 - nmax0) * M_LOG2E_F);
+      const float resc1 = (nmax1 == -INFINITY || rmax1 == -INFINITY || nmax1 == rmax1)
+          ? 1.0f
+          : metal::exp2((rmax1 - nmax1) * M_LOG2E_F);
+
+      float lsum0 = 0.0f;
+      float lsum1 = 0.0f;
+      bfloat pl[16];
+      #pragma unroll
+      for (uint j = 0u; j < 4u; ++j) {
+        const float p0l = ((al0 >> j) & 1u) ? metal::exp2((sc0[j] - nmax0) * M_LOG2E_F) : 0.0f;
+        const float p0h =
+            ((al0 >> (4u + j)) & 1u) ? metal::exp2((sc0[4u + j] - nmax0) * M_LOG2E_F) : 0.0f;
+        const float p1l = ((al1 >> j) & 1u) ? metal::exp2((sc1[j] - nmax1) * M_LOG2E_F) : 0.0f;
+        const float p1h =
+            ((al1 >> (4u + j)) & 1u) ? metal::exp2((sc1[4u + j] - nmax1) * M_LOG2E_F) : 0.0f;
+        lsum0 += p0l + p0h;
+        lsum1 += p1l + p1h;
+        pl[j] = bfloat(p0l);
+        pl[4u + j] = bfloat(p1l);
+        pl[8u + j] = bfloat(p0h);
+        pl[12u + j] = bfloat(p1h);
+      }
+      lsum0 += simd_shuffle_xor(lsum0, ushort(1));
+      lsum0 += simd_shuffle_xor(lsum0, ushort(8));
+      lsum1 += simd_shuffle_xor(lsum1, ushort(1));
+      lsum1 += simd_shuffle_xor(lsum1, ushort(8));
+      rmax0 = nmax0;
+      rmax1 = nmax1;
+
+      threadgroup bfloat4* pdst =
+          reinterpret_cast<threadgroup bfloat4*>(s.p_sh[sg_m][sg_n] + lane * 16u);
+      pdst[0] = bfloat4(pl[0], pl[1], pl[2], pl[3]);
+      pdst[1] = bfloat4(pl[4], pl[5], pl[6], pl[7]);
+      pdst[2] = bfloat4(pl[8], pl[9], pl[10], pl[11]);
+      pdst[3] = bfloat4(pl[12], pl[13], pl[14], pl[15]);
+      if (fn0 == 0u) {
+        s.lsum_sh[sg_m][sg_n][fm0] = lsum0;
+        s.lsum_sh[sg_m][sg_n][fm1] = lsum1;
+        if (sg_n == 0u) {
+          s.resc_sh[sg_m][fm0] = resc0;
+          s.resc_sh[sg_m][fm1] = resc1;
+        }
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg_k == 0u && sg_n == 0u) {
+      const float resc0 = s.resc_sh[sg_m][fm0];
+      const float resc1 = s.resc_sh[sg_m][fm1];
+      rsum0 = rsum0 * resc0 + s.lsum_sh[sg_m][0][fm0] + s.lsum_sh[sg_m][1][fm0];
+      rsum1 = rsum1 * resc1 + s.lsum_sh[sg_m][0][fm1] + s.lsum_sh[sg_m][1][fm1];
+    }
+
+    const float resc0 = s.resc_sh[sg_m][fm0];
+    const float resc1 = s.resc_sh[sg_m][fm1];
+    if (resc0 != 1.0f || resc1 != 1.0f) {
+      #pragma unroll
+      for (ushort j = 0; j < 4; ++j) {
+        run0[j] *= resc0; run0[8 + j] *= resc0; run0[4 + j] *= resc1; run0[12 + j] *= resc1;
+        run1[j] *= resc0; run1[8 + j] *= resc0; run1[4 + j] *= resc1; run1[12 + j] *= resc1;
+      }
+    }
+    {
+      const threadgroup bfloat4* p0 =
+          reinterpret_cast<const threadgroup bfloat4*>(s.p_sh[sg_m][0] + lane * 16u);
+      const threadgroup bfloat4* p1 =
+          reinterpret_cast<const threadgroup bfloat4*>(s.p_sh[sg_m][1] + lane * 16u);
+      const bfloat4 u0 = p0[0];
+      const bfloat4 u1 = p0[1];
+      const bfloat4 u2 = p0[2];
+      const bfloat4 u3 = p0[3];
+      const bfloat4 v0 = p1[0];
+      const bfloat4 v1 = p1[1];
+      const bfloat4 v2 = p1[2];
+      const bfloat4 v3 = p1[3];
+      ct_p0[0] = u0.x; ct_p0[1] = u0.y; ct_p0[2] = u0.z; ct_p0[3] = u0.w;
+      ct_p0[4] = u1.x; ct_p0[5] = u1.y; ct_p0[6] = u1.z; ct_p0[7] = u1.w;
+      ct_p0[8] = u2.x; ct_p0[9] = u2.y; ct_p0[10] = u2.z; ct_p0[11] = u2.w;
+      ct_p0[12] = u3.x; ct_p0[13] = u3.y; ct_p0[14] = u3.z; ct_p0[15] = u3.w;
+      ct_p1[0] = v0.x; ct_p1[1] = v0.y; ct_p1[2] = v0.z; ct_p1[3] = v0.w;
+      ct_p1[4] = v1.x; ct_p1[5] = v1.y; ct_p1[6] = v1.z; ct_p1[7] = v1.w;
+      ct_p1[8] = v2.x; ct_p1[9] = v2.y; ct_p1[10] = v2.z; ct_p1[11] = v2.w;
+      ct_p1[12] = v3.x; ct_p1[13] = v3.y; ct_p1[14] = v3.z; ct_p1[15] = v3.w;
+    }
+    pv.run(ct_p0, v_sl0, run0);
+    pv.run(ct_p1, v_sl1, run0);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    qwen4_sparse_g8_gather_kv<bfloat, 64u, 128u, 256u>(
+        s.stage, s.entries[buf], s.pages[buf], v_pool, kv_head, p.page_size, 128u, tid);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    pv.run(ct_p0, v_sl0, run1);
+    pv.run(ct_p1, v_sl1, run1);
+    buf = next_buf;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  float r0a[16];
+  float r1a[16];
+  #pragma unroll
+  for (ushort i = 0; i < 16; ++i) {
+    r0a[i] = run0[i];
+    r1a[i] = run1[i];
+  }
+
+  if (p.split_count == 1u) {
+    if (sg_k == 0u && sg_n == 0u && fn0 == 0u) {
+      s.rsum_sh[sg_m][fm0] = rsum0;
+      s.rsum_sh[sg_m][fm1] = rsum1;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    rsum0 = s.rsum_sh[sg_m][fm0];
+    rsum1 = s.rsum_sh[sg_m][fm1];
+
+    const uint query_heads = p.kv_heads * kSparseG8Group;
+    const bool has_gate = (p.has_gate != 0u);
+    const float inv_s0 = (rsum0 > 0.0f) ? (1.0f / rsum0) : 0.0f;
+    const float inv_s1 = (rsum1 > 0.0f) ? (1.0f / rsum1) : 0.0f;
+    const uint lr0 = row0_fused / kSparseG8Group;
+    const uint qh0 = kv_head * kSparseG8Group + (row0_fused % kSparseG8Group);
+    const uint lr1 = row1_fused / kSparseG8Group;
+    const uint qh1 = kv_head * kSparseG8Group + (row1_fused % kSparseG8Group);
+    qwen4_sparse_g8_store_tile_direct(
+        r0a, sg_d * 32u, fn0, lr0, lr1, qh0, qh1, tile_row0, active_rows, query_heads,
+        inv_s0, inv_s1, has_gate, p.gate_stride, qg, out);
+    qwen4_sparse_g8_store_tile_direct(
+        r1a, 128u + sg_d * 32u, fn0, lr0, lr1, qh0, qh1, tile_row0, active_rows, query_heads,
+        inv_s0, inv_s1, has_gate, p.gate_stride, qg, out);
+    return;
+  }
+
+  const ulong head_slot =
+      (ulong(kv_head) * ulong(p.total_tiles) + ulong(tile)) * ulong(p.split_count);
+  const ulong slot = head_slot + ulong(split);
+  qwen4_sparse_g8_store_tile_partial(r0a, sg_d * 32u, fn0, row0_fused, row1_fused, slot, partials);
+  qwen4_sparse_g8_store_tile_partial(
+      r1a, 128u + sg_d * 32u, fn0, row0_fused, row1_fused, slot, partials);
+  if (sg_k == 0u && sg_n == 0u && fn0 == 0u) {
+    statistics[(slot * ulong(kSparseG8M) + ulong(row0_fused)) * 2ul] = rmax0;
+    statistics[(slot * ulong(kSparseG8M) + ulong(row0_fused)) * 2ul + 1ul] = rsum0;
+    statistics[(slot * ulong(kSparseG8M) + ulong(row1_fused)) * 2ul] = rmax1;
+    statistics[(slot * ulong(kSparseG8M) + ulong(row1_fused)) * 2ul + 1ul] = rsum1;
+  }
+}
+#endif // __METAL_VERSION__ >= 400
+
+template <uint Group, uint TileRows>
+inline void qwen4_sparse_attn_reduce_impl(
+    device const float* partials,
+    device const float* statistics,
+    device const uint* counts,
+    device const bfloat* qg,
+    device bfloat* out,
+    constant Qwen4SparseAttnParams& p,
+    threadgroup float* weights,
+    threadgroup float* group_max,
+    uint3 group,
+    uint thread_index) {
+  constexpr uint M = TileRows * Group;
+  const uint kv_head = group.x;
+  const uint fused_row = group.y;
+  const uint tile = group.z;
+  if (kv_head >= p.kv_heads || fused_row >= M || tile >= p.total_tiles ||
+      thread_index >= kSparseHeadDim) {
+    return;
+  }
+  const uint tile_row0 = tile * TileRows;
+  const uint local_row = fused_row / Group;
+  const uint row = tile_row0 + local_row;
+  if (row >= p.rows) {
+    return;
+  }
+
+  const uint active_rows = min(TileRows, p.rows - tile_row0);
+  const uint count = qwen4_sparse_tile_count(counts, p, tile, tile_row0, active_rows);
+  const uint written = min(qwen4_sparse_written_splits(count, p.split_count), kSparseMaxSplits);
+
+  const uint query_heads = p.kv_heads * Group;
+  const uint q_head = kv_head * Group + (fused_row % Group);
+  const ulong out_idx =
+      (ulong(row) * ulong(query_heads) + ulong(q_head)) * ulong(kSparseHeadDim) +
+      ulong(thread_index);
+
+  if (written == 0u) {
+    out[out_idx] = bfloat(0.0f);
+    return;
+  }
+
+  const ulong head_slot =
+      (ulong(kv_head) * ulong(p.total_tiles) + ulong(tile)) * ulong(p.split_count);
+  const uint lane = thread_index & 31u;
+  const uint sg = thread_index >> 5u;
+
+  const ulong stat_idx = ((head_slot + ulong(thread_index)) * ulong(M) + ulong(fused_row)) * 2ul;
+  const float maximum = (thread_index < written) ? statistics[stat_idx] : -INFINITY;
+  const float sum_split = (thread_index < written) ? statistics[stat_idx + 1ul] : 0.0f;
+  const float sg_max = simd_max(maximum);
+  if (lane == 0u) {
+    group_max[sg] = sg_max;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const float row_maximum = simd_max(lane < 8u ? group_max[lane] : -INFINITY);
+  if (thread_index < written) {
+    weights[thread_index] =
+        (maximum == -INFINITY || row_maximum == -INFINITY || sum_split <= 0.0f)
+            ? 0.0f
+            : ((maximum == row_maximum)
+                   ? 1.0f
+                   : metal::exp2((maximum - row_maximum) * M_LOG2E_F));
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  float numerator = 0.0f;
+  float denominator = 0.0f;
+  for (uint s = 0u; s < written; ++s) {
+    const float w = weights[s];
+    if (w == 0.0f) {
+      continue;
+    }
+    const ulong slot = (head_slot + ulong(s)) * ulong(M) + ulong(fused_row);
+    numerator += w * partials[slot * ulong(kSparseHeadDim) + ulong(thread_index)];
+    denominator += w * statistics[slot * 2ul + 1ul];
+  }
+
+  bfloat out_val = bfloat(denominator > 0.0f ? (numerator / denominator) : 0.0f);
+  if (p.has_gate != 0u) {
+    const ulong gate_idx = ulong(row) * ulong(p.gate_stride) +
+        ulong(q_head) * 512ul + 256ul + ulong(thread_index);
+    const bfloat g_sig = qwen4_qsa_sigmoid_bf16(qg[gate_idx]);
+    out_val = bfloat(float(out_val) * float(g_sig));
+  }
+  out[out_idx] = out_val;
+}
+
+template <typename CacheElement, uint PerLane>
+struct Qwen4SparseSimdDotV;
+
+template <uint PerLane>
+struct Qwen4SparseSimdDotV<int8_t, PerLane> {
+  static inline float eval(
+      thread const float* q_reg,
+      thread float* v_reg,
+      device const int8_t* k_pool,
+      device const int8_t* v_pool,
+      device const float* k_scales,
+      device const float* v_scales,
+      ulong sc_idx,
+      ulong kv_off) {
+    const float ks = k_scales[sc_idx];
+    const float vs = v_scales[sc_idx];
+    float dot = 0.0f;
+    #pragma unroll
+    for (uint i = 0u; i < PerLane; ++i) {
+      const float kv = float(bfloat(float(k_pool[kv_off + ulong(i)]) * ks));
+      v_reg[i] = float(bfloat(float(v_pool[kv_off + ulong(i)]) * vs));
+      dot += q_reg[i] * kv;
+    }
+    return dot;
+  }
+};
+
+template <uint PerLane>
+struct Qwen4SparseSimdDotV<bfloat, PerLane> {
+  static inline float eval(
+      thread const float* q_reg,
+      thread float* v_reg,
+      device const bfloat* k_pool,
+      device const bfloat* v_pool,
+      device const float* k_scales,
+      device const float* v_scales,
+      ulong sc_idx,
+      ulong kv_off) {
+    (void)k_scales;
+    (void)v_scales;
+    (void)sc_idx;
+    float dot = 0.0f;
+    #pragma unroll
+    for (uint i = 0u; i < PerLane; ++i) {
+      const float kv = float(k_pool[kv_off + ulong(i)]);
+      v_reg[i] = float(v_pool[kv_off + ulong(i)]);
+      dot += q_reg[i] * kv;
+    }
+    return dot;
+  }
+};
+
+template <typename CacheElement, uint Group, uint TileRows>
 inline void qwen4_sparse_attn_simd_impl(
     device const bfloat* q_staged,
     device const CacheElement* k_pool,
@@ -555,27 +1714,27 @@ inline void qwen4_sparse_attn_simd_impl(
     uint2 group,
     uint sg,
     uint lane) {
-  constexpr bool Quantized = is_same<CacheElement, int8_t>::value;
   constexpr uint D = kSparseHeadDim;
   constexpr uint PerLane = D / 32u; // 8
+  constexpr uint AllRows = (1u << TileRows) - 1u;
 
   const uint q_head = group.x;
   const uint row = group.y;
-  const uint query_heads = p.kv_heads * kSparseGroup;
+  const uint query_heads = p.kv_heads * Group;
   if (q_head >= query_heads || row >= p.rows) {
     return;
   }
-  const uint kv_head = q_head / kSparseGroup;
-  const uint g_idx = q_head % kSparseGroup;
-  const uint tile = row / kSparseTileRows;
-  const uint local_row = row % kSparseTileRows;
-  const uint tile_row0 = tile * kSparseTileRows;
-  const uint active_rows = min(kSparseTileRows, p.rows - tile_row0);
+  const uint kv_head = q_head / Group;
+  const uint g_idx = q_head % Group;
+  const uint tile = row / TileRows;
+  const uint local_row = row % TileRows;
+  const uint tile_row0 = tile * TileRows;
+  const uint active_rows = min(TileRows, p.rows - tile_row0);
   const uint causal_end = p.base + row + 1u;
   const uint count = qwen4_sparse_tile_count(counts_buf, p, tile, tile_row0, active_rows);
 
   device const bfloat* q_ptr = q_staged +
-      ((ulong(kv_head) * ulong(p.chunk_stride) + ulong(row)) * ulong(kSparseGroup) +
+      ((ulong(kv_head) * ulong(p.chunk_stride) + ulong(row)) * ulong(Group) +
        ulong(g_idx)) * ulong(D) + ulong(lane * PerLane);
   float q_reg[PerLane];
   #pragma unroll
@@ -591,7 +1750,7 @@ inline void qwen4_sparse_attn_simd_impl(
       (p.block_stride > 0u) ? (entries_buf + ulong(tile) * ulong(p.block_stride)) : nullptr;
 
   for (uint idx = sg; idx < count; idx += 8u) {
-    const uint entry = list ? list[idx] : ((idx << 8u) | 0xFFu);
+    const uint entry = list ? list[idx] : ((idx << 8u) | AllRows);
     if (!((entry >> local_row) & 1u)) {
       continue;
     }
@@ -615,25 +1774,9 @@ inline void qwen4_sparse_attn_simd_impl(
           (ulong(phys_page) * ulong(kSparseKvHeads) + ulong(kv_head)) * ulong(p.page_size) +
           ulong(page_tok0 + off);
       const ulong kv_off = sc_idx * ulong(D) + ulong(lane * PerLane);
-      float dot = 0.0f;
       float v_reg[PerLane];
-      if constexpr (Quantized) {
-        const float ks = k_scales[sc_idx];
-        const float vs = v_scales[sc_idx];
-        #pragma unroll
-        for (uint i = 0u; i < PerLane; ++i) {
-          const float kv = float(bfloat(float(k_pool[kv_off + ulong(i)]) * ks));
-          v_reg[i] = float(bfloat(float(v_pool[kv_off + ulong(i)]) * vs));
-          dot += q_reg[i] * kv;
-        }
-      } else {
-        #pragma unroll
-        for (uint i = 0u; i < PerLane; ++i) {
-          const float kv = float(k_pool[kv_off + ulong(i)]);
-          v_reg[i] = float(v_pool[kv_off + ulong(i)]);
-          dot += q_reg[i] * kv;
-        }
-      }
+      const float dot = Qwen4SparseSimdDotV<CacheElement, PerLane>::eval(
+          q_reg, v_reg, k_pool, v_pool, k_scales, v_scales, sc_idx, kv_off);
       const float score = simd_sum(dot);
       const float new_max = max(max_s, score);
       const float factor = (max_s == -INFINITY)
@@ -819,10 +1962,10 @@ inline void qwen4_qsa_store_kv_row(
 } // namespace
 
 // Kernel 1: Fused Q/K RMSNorm + partial RoPE + Q staging + Paged Int8/BF16 KV write.
-// Grid: (chunk_stride, 28, 1), TG: (256, 1, 1).
-//   head in 0..23  -> Q heads -> q_staged[head/12, t, head%12, d] (zeros t in rows..chunk_stride)
-//   head in 24..25 -> K heads -> k_pool[phys_page, kv, page_off, d] (+ k_scales)
-//   head in 26..27 -> V heads -> v_pool[phys_page, kv, page_off, d] (+ v_scales)
+// Grid: (chunk_stride, num_q_heads + 4, 1), TG: (256, 1, 1).
+//   head in 0..num_q_heads-1             -> Q heads -> q_staged[head/G, t, head%G, d]
+//   head in num_q_heads..num_q_heads+1   -> K heads -> k_pool[phys_page, kv, page_off, d] (+ k_scales)
+//   head in num_q_heads+2..num_q_heads+3 -> V heads -> v_pool[phys_page, kv, page_off, d] (+ v_scales)
 [[kernel, max_total_threads_per_threadgroup(256)]] void
 qwen4_qsa_qkv_prep_and_store(
     const device bfloat* qg [[buffer(0)]],
@@ -843,19 +1986,22 @@ qwen4_qsa_qkv_prep_and_store(
     uint tid [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
     uint sg [[simdgroup_index_in_threadgroup]]) {
+  const uint num_q_heads = (p.num_q_heads != 0u) ? p.num_q_heads : 24u;
+  const uint group_size = num_q_heads / kSparseKvHeads;
+  const uint total_heads = num_q_heads + 2u * kSparseKvHeads;
   const uint t = tg_pos.x;
   const uint head = tg_pos.y;
   const uint d = tid;
-  if (t >= p.chunk_stride || head >= 28u) {
+  if (t >= p.chunk_stride || head >= total_heads) {
     return;
   }
 
   // Pad rows [rows .. chunk_stride) of q_staged to 0; skip KV write for pad rows.
   if (t >= p.rows) {
-    if (head < 24u) {
-      const uint kv_h = head / kSparseGroup;
-      const uint g_h = head % kSparseGroup;
-      q_staged[((ulong(kv_h) * ulong(p.chunk_stride) + ulong(t)) * ulong(kSparseGroup) +
+    if (head < num_q_heads) {
+      const uint kv_h = head / group_size;
+      const uint g_h = head % group_size;
+      q_staged[((ulong(kv_h) * ulong(p.chunk_stride) + ulong(t)) * ulong(group_size) +
                 ulong(g_h)) * ulong(kSparseHeadDim) + ulong(d)] = bfloat(0.0f);
     }
     return;
@@ -867,7 +2013,7 @@ qwen4_qsa_qkv_prep_and_store(
   const uint rope_dims = p.rope_dims;
   const uint half_rope = rope_dims >> 1u;
 
-  if (head < 24u) {
+  if (head < num_q_heads) {
     const float val =
         float(qg[ulong(t) * ulong(p.qg_stride) + ulong(head) * 512ul + ulong(d)]);
     float sq = simd_sum(val * val);
@@ -898,14 +2044,14 @@ qwen4_qsa_qkv_prep_and_store(
       const bfloat s_v = sin_tbl[ulong(t) * ulong(half_rope) + ulong(j)];
       out_val = (d < half_rope) ? (a_v * c_v - b_v * s_v) : (b_v * c_v + a_v * s_v);
     }
-    const uint kv_h = head / kSparseGroup;
-    const uint g_h = head % kSparseGroup;
-    q_staged[((ulong(kv_h) * ulong(p.chunk_stride) + ulong(t)) * ulong(kSparseGroup) +
+    const uint kv_h = head / group_size;
+    const uint g_h = head % group_size;
+    q_staged[((ulong(kv_h) * ulong(p.chunk_stride) + ulong(t)) * ulong(group_size) +
               ulong(g_h)) * ulong(kSparseHeadDim) + ulong(d)] = out_val;
     return;
   }
 
-  // Paged KV store for K (head 24..25) and V (head 26..27).
+  // Paged KV store for K (head num_q_heads..+1) and V (head num_q_heads+2..+3).
   const uint pos = p.base + t;
   const uint page_idx = pos / p.page_size;
   if (page_idx >= p.max_pages) {
@@ -917,8 +2063,10 @@ qwen4_qsa_qkv_prep_and_store(
   }
   const uint phys_page = uint(phys_page_raw);
   const uint page_off = pos % p.page_size;
-  const bool is_value = (head >= 26u);
-  const uint kv = is_value ? (head - 26u) : (head - 24u);
+  const bool is_value = (head >= num_q_heads + kSparseKvHeads);
+  const uint kv = is_value
+      ? (head - num_q_heads - kSparseKvHeads)
+      : (head - num_q_heads);
   const ulong scale_idx =
       (ulong(phys_page) * ulong(kSparseKvHeads) + ulong(kv)) * ulong(p.page_size) +
       ulong(page_off);
@@ -989,7 +2137,7 @@ qwen4_qsa_qkv_prep_and_store(
   }
 }
 
-// Kernel 2: Context-unbounded 8-row union + tail block parity via 16 KiB TG slab bitmap.
+// Kernel 2: Context-unbounded tile_rows-row union + tail block parity via 16 KiB TG slab bitmap.
 // Grid: (total_tiles, 1, 1), TG: (256, 1, 1).
 [[kernel, max_total_threads_per_threadgroup(256)]] void qwen4_sparse_block_lists(
     const device int* selected [[buffer(0)]],
@@ -1001,11 +2149,12 @@ qwen4_qsa_qkv_prep_and_store(
     uint tid [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
     uint sg [[simdgroup_index_in_threadgroup]]) {
-  const uint tile_row0 = tile * kSparseTileRows;
+  const uint tile_rows = (p.tile_rows != 0u) ? p.tile_rows : kSparseTileRows;
+  const uint tile_row0 = tile * tile_rows;
   if (tile_row0 >= p.rows) {
     return;
   }
-  const uint rows_in_tile = min(kSparseTileRows, p.rows - tile_row0);
+  const uint rows_in_tile = min(tile_rows, p.rows - tile_row0);
 
   threadgroup atomic_uint tg_mask[kSparseSlabWords];
   threadgroup uint sg_totals[8];
@@ -1124,8 +2273,11 @@ qwen4_qsa_qkv_prep_and_store(
   }
 }
 
-// Kernel 3A: MPP Sparse/Dense Paged QSA Attention (Int8 KV, N=32, 27.4 KiB TG).
-// Grid: (kv_heads=2, total_tiles, split_count), TG: (256, 1, 1).
+#if __METAL_VERSION__ >= 400
+// Kernel 3A: MPP Sparse/Dense Paged QSA Attention (Int8 KV).
+//   G=12: 8 rows x 12 heads (M=96), N=32, 256 th, 27.4 KiB TG.
+//   G=8:  4 rows x 8 heads  (M=32), N=32, 128 th, 15.2 KiB TG (2 TGs/core on Apple10).
+// Grid: (kv_heads=2, total_tiles, split_count).
 [[kernel, max_total_threads_per_threadgroup(256)]] void
 qwen4_sparse_attn_q8_split_kv2_g12_d256(
     device bfloat* q_staged [[buffer(0)]],
@@ -1143,13 +2295,40 @@ qwen4_sparse_attn_q8_split_kv2_g12_d256(
     constant Qwen4SparseAttnParams& p [[buffer(12)]],
     uint3 group [[threadgroup_position_in_grid]],
     uint thread_index [[thread_index_in_threadgroup]]) {
-  threadgroup Qwen4SparseScratch<int8_t> scratch;
-  qwen4_sparse_attn_split_impl<int8_t>(
+  threadgroup Qwen4SparseScratch<int8_t, 12u> scratch;
+  qwen4_sparse_attn_split_impl<int8_t, 12u>(
       q_staged, k_pool, v_pool, k_scales, v_scales, block_table, entries, counts,
       qg, out, partials, statistics, p, scratch, group, thread_index);
 }
 
-// Kernel 3B: MPP Sparse/Dense Paged QSA Attention (BF16 KV, N=16, 18.2 KiB TG).
+[[kernel, max_total_threads_per_threadgroup(128)]] void
+qwen4_sparse_attn_q8_split_kv2_g8_d256(
+    device bfloat* q_staged [[buffer(0)]],
+    device const int8_t* k_pool [[buffer(1)]],
+    device const int8_t* v_pool [[buffer(2)]],
+    device const float* k_scales [[buffer(3)]],
+    device const float* v_scales [[buffer(4)]],
+    device const int* block_table [[buffer(5)]],
+    device const uint* entries [[buffer(6)]],
+    device const uint* counts [[buffer(7)]],
+    device const bfloat* qg [[buffer(8)]],
+    device bfloat* out [[buffer(9)]],
+    device float* partials [[buffer(10)]],
+    device float* statistics [[buffer(11)]],
+    constant Qwen4SparseAttnParams& p [[buffer(12)]],
+    uint3 group [[threadgroup_position_in_grid]],
+    uint thread_index [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup Qwen4SparseG8Q8NaxScratch scratch;
+  qwen4_sparse_attn_q8_g8_nax_impl(
+      q_staged, k_pool, v_pool, k_scales, v_scales, block_table, entries, counts,
+      qg, out, partials, statistics, p, scratch, group, thread_index, sg, lane);
+}
+
+// Kernel 3B: MPP Sparse/Dense Paged QSA Attention (BF16 KV).
+//   G=12: 8 rows x 12 heads (M=96), N=16, 256 th, 18.2 KiB TG.
+//   G=8:  4 rows x 8 heads  (M=32), N=64, D_split=128, 256 th, 29.7 KiB TG.
 // Grid: (kv_heads=2, total_tiles, split_count), TG: (256, 1, 1).
 [[kernel, max_total_threads_per_threadgroup(256)]] void
 qwen4_sparse_attn_bf16_split_kv2_g12_d256(
@@ -1168,14 +2347,42 @@ qwen4_sparse_attn_bf16_split_kv2_g12_d256(
     constant Qwen4SparseAttnParams& p [[buffer(12)]],
     uint3 group [[threadgroup_position_in_grid]],
     uint thread_index [[thread_index_in_threadgroup]]) {
-  threadgroup Qwen4SparseScratch<bfloat> scratch;
-  qwen4_sparse_attn_split_impl<bfloat>(
+  threadgroup Qwen4SparseScratch<bfloat, 12u> scratch;
+  qwen4_sparse_attn_split_impl<bfloat, 12u>(
       q_staged, k_pool, v_pool, k_scales, v_scales, block_table, entries, counts,
       qg, out, partials, statistics, p, scratch, group, thread_index);
 }
 
+[[kernel, max_total_threads_per_threadgroup(256)]] void
+qwen4_sparse_attn_bf16_split_kv2_g8_d256(
+    device bfloat* q_staged [[buffer(0)]],
+    device const bfloat* k_pool [[buffer(1)]],
+    device const bfloat* v_pool [[buffer(2)]],
+    device const float* k_scales [[buffer(3)]],
+    device const float* v_scales [[buffer(4)]],
+    device const int* block_table [[buffer(5)]],
+    device const uint* entries [[buffer(6)]],
+    device const uint* counts [[buffer(7)]],
+    device const bfloat* qg [[buffer(8)]],
+    device bfloat* out [[buffer(9)]],
+    device float* partials [[buffer(10)]],
+    device float* statistics [[buffer(11)]],
+    constant Qwen4SparseAttnParams& p [[buffer(12)]],
+    uint3 group [[threadgroup_position_in_grid]],
+    uint thread_index [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  (void)k_scales;
+  (void)v_scales;
+  threadgroup Qwen4SparseG8Bf16NaxScratch scratch;
+  qwen4_sparse_attn_bf16_g8_nax_impl(
+      q_staged, k_pool, v_pool, block_table, entries, counts,
+      qg, out, partials, statistics, p, scratch, group, thread_index, sg, lane);
+}
+#endif // __METAL_VERSION__ >= 400
+
 // Kernel 4: Split-K online-softmax reducer + fused `sigmoid(gate)` (`split_count > 1`).
-// Grid: (kv_heads=2, 96, total_tiles), TG: (256, 1, 1).
+// Grid: (kv_heads=2, M=tile_rows*G, total_tiles), TG: (256, 1, 1).
 [[kernel, max_total_threads_per_threadgroup(256)]] void
 qwen4_sparse_attn_reduce_kv2_g12_d256(
     device const float* partials [[buffer(0)]],
@@ -1186,87 +2393,30 @@ qwen4_sparse_attn_reduce_kv2_g12_d256(
     constant Qwen4SparseAttnParams& p [[buffer(5)]],
     uint3 group [[threadgroup_position_in_grid]],
     uint thread_index [[thread_index_in_threadgroup]]) {
-  const uint kv_head = group.x;
-  const uint fused_row = group.y;
-  const uint tile = group.z;
-  if (kv_head >= p.kv_heads || fused_row >= kSparseM || tile >= p.total_tiles ||
-      thread_index >= kSparseHeadDim) {
-    return;
-  }
-  const uint tile_row0 = tile * kSparseTileRows;
-  const uint local_row = fused_row / kSparseGroup;
-  const uint row = tile_row0 + local_row;
-  if (row >= p.rows) {
-    return;
-  }
-
-  const uint active_rows = min(kSparseTileRows, p.rows - tile_row0);
-  const uint count = qwen4_sparse_tile_count(counts, p, tile, tile_row0, active_rows);
-  const uint written = min(qwen4_sparse_written_splits(count, p.split_count), kSparseMaxSplits);
-
-  const uint query_heads = p.kv_heads * kSparseGroup;
-  const uint q_head = kv_head * kSparseGroup + (fused_row % kSparseGroup);
-  const ulong out_idx =
-      (ulong(row) * ulong(query_heads) + ulong(q_head)) * ulong(kSparseHeadDim) +
-      ulong(thread_index);
-
-  if (written == 0u) {
-    out[out_idx] = bfloat(0.0f);
-    return;
-  }
-
   threadgroup float weights[kSparseMaxSplits];
   threadgroup float group_max[8];
+  qwen4_sparse_attn_reduce_impl<12u, 8u>(
+      partials, statistics, counts, qg, out, p, weights, group_max, group, thread_index);
+}
 
-  const ulong head_slot =
-      (ulong(kv_head) * ulong(p.total_tiles) + ulong(tile)) * ulong(p.split_count);
-  const uint lane = thread_index & 31u;
-  const uint sg = thread_index >> 5u;
-
-  const ulong stat_idx = ((head_slot + ulong(thread_index)) * ulong(kSparseM) + ulong(fused_row)) * 2ul;
-  const float maximum = (thread_index < written) ? statistics[stat_idx] : -INFINITY;
-  const float sum_split = (thread_index < written) ? statistics[stat_idx + 1ul] : 0.0f;
-  const float sg_max = simd_max(maximum);
-  if (lane == 0u) {
-    group_max[sg] = sg_max;
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-
-  const float row_maximum = simd_max(lane < 8u ? group_max[lane] : -INFINITY);
-  if (thread_index < written) {
-    weights[thread_index] =
-        (maximum == -INFINITY || row_maximum == -INFINITY || sum_split <= 0.0f)
-            ? 0.0f
-            : ((maximum == row_maximum)
-                   ? 1.0f
-                   : metal::exp2((maximum - row_maximum) * M_LOG2E_F));
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-
-  float numerator = 0.0f;
-  float denominator = 0.0f;
-  for (uint s = 0u; s < written; ++s) {
-    const float w = weights[s];
-    if (w == 0.0f) {
-      continue;
-    }
-    const ulong slot = (head_slot + ulong(s)) * ulong(kSparseM) + ulong(fused_row);
-    numerator += w * partials[slot * ulong(kSparseHeadDim) + ulong(thread_index)];
-    denominator += w * statistics[slot * 2ul + 1ul];
-  }
-
-  bfloat out_val = bfloat(denominator > 0.0f ? (numerator / denominator) : 0.0f);
-  if (p.has_gate != 0u) {
-    const ulong gate_idx = ulong(row) * ulong(p.gate_stride) +
-        ulong(q_head) * 512ul + 256ul + ulong(thread_index);
-    const bfloat g_sig = qwen4_qsa_sigmoid_bf16(qg[gate_idx]);
-    out_val = bfloat(float(out_val) * float(g_sig));
-  }
-  out[out_idx] = out_val;
+[[kernel, max_total_threads_per_threadgroup(256)]] void
+qwen4_sparse_attn_reduce_kv2_g8_d256(
+    device const float* partials [[buffer(0)]],
+    device const float* statistics [[buffer(1)]],
+    device const uint* counts [[buffer(2)]],
+    device const bfloat* qg [[buffer(3)]],
+    device bfloat* out [[buffer(4)]],
+    constant Qwen4SparseAttnParams& p [[buffer(5)]],
+    uint3 group [[threadgroup_position_in_grid]],
+    uint thread_index [[thread_index_in_threadgroup]]) {
+  threadgroup float weights[kSparseMaxSplits];
+  threadgroup float group_max[8];
+  qwen4_sparse_attn_reduce_impl<8u, 4u>(
+      partials, statistics, counts, qg, out, p, weights, group_max, group, thread_index);
 }
 
 // Kernel 5A: Pure-SIMD fallback (Int8 KV) for non-NAX / non-Apple7 devices.
-// Grid: (24, T, 1), TG: (256, 1, 1).
+// Grid: (2*G, T, 1), TG: (256, 1, 1).
 [[kernel, max_total_threads_per_threadgroup(256)]] void
 qwen4_sparse_attn_q8_simd_kv2_g12_d256(
     device const bfloat* q_staged [[buffer(0)]],
@@ -1286,13 +2436,37 @@ qwen4_sparse_attn_q8_simd_kv2_g12_d256(
   threadgroup float tg_max[8];
   threadgroup float tg_sum[8];
   threadgroup float tg_o[8][kSparseHeadDim];
-  qwen4_sparse_attn_simd_impl<int8_t>(
+  qwen4_sparse_attn_simd_impl<int8_t, 12u, 8u>(
+      q_staged, k_pool, v_pool, k_scales, v_scales, block_table, entries, counts,
+      qg, out, p, tg_max, tg_sum, tg_o, group, sg, lane);
+}
+
+[[kernel, max_total_threads_per_threadgroup(256)]] void
+qwen4_sparse_attn_q8_simd_kv2_g8_d256(
+    device const bfloat* q_staged [[buffer(0)]],
+    device const int8_t* k_pool [[buffer(1)]],
+    device const int8_t* v_pool [[buffer(2)]],
+    device const float* k_scales [[buffer(3)]],
+    device const float* v_scales [[buffer(4)]],
+    device const int* block_table [[buffer(5)]],
+    device const uint* entries [[buffer(6)]],
+    device const uint* counts [[buffer(7)]],
+    device const bfloat* qg [[buffer(8)]],
+    device bfloat* out [[buffer(9)]],
+    constant Qwen4SparseAttnParams& p [[buffer(10)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup float tg_max[8];
+  threadgroup float tg_sum[8];
+  threadgroup float tg_o[8][kSparseHeadDim];
+  qwen4_sparse_attn_simd_impl<int8_t, 8u, 4u>(
       q_staged, k_pool, v_pool, k_scales, v_scales, block_table, entries, counts,
       qg, out, p, tg_max, tg_sum, tg_o, group, sg, lane);
 }
 
 // Kernel 5B: Pure-SIMD fallback (BF16 KV) for non-NAX / non-Apple7 devices.
-// Grid: (24, T, 1), TG: (256, 1, 1).
+// Grid: (2*G, T, 1), TG: (256, 1, 1).
 [[kernel, max_total_threads_per_threadgroup(256)]] void
 qwen4_sparse_attn_bf16_simd_kv2_g12_d256(
     device const bfloat* q_staged [[buffer(0)]],
@@ -1312,7 +2486,31 @@ qwen4_sparse_attn_bf16_simd_kv2_g12_d256(
   threadgroup float tg_max[8];
   threadgroup float tg_sum[8];
   threadgroup float tg_o[8][kSparseHeadDim];
-  qwen4_sparse_attn_simd_impl<bfloat>(
+  qwen4_sparse_attn_simd_impl<bfloat, 12u, 8u>(
+      q_staged, k_pool, v_pool, k_scales, v_scales, block_table, entries, counts,
+      qg, out, p, tg_max, tg_sum, tg_o, group, sg, lane);
+}
+
+[[kernel, max_total_threads_per_threadgroup(256)]] void
+qwen4_sparse_attn_bf16_simd_kv2_g8_d256(
+    device const bfloat* q_staged [[buffer(0)]],
+    device const bfloat* k_pool [[buffer(1)]],
+    device const bfloat* v_pool [[buffer(2)]],
+    device const float* k_scales [[buffer(3)]],
+    device const float* v_scales [[buffer(4)]],
+    device const int* block_table [[buffer(5)]],
+    device const uint* entries [[buffer(6)]],
+    device const uint* counts [[buffer(7)]],
+    device const bfloat* qg [[buffer(8)]],
+    device bfloat* out [[buffer(9)]],
+    constant Qwen4SparseAttnParams& p [[buffer(10)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup float tg_max[8];
+  threadgroup float tg_sum[8];
+  threadgroup float tg_o[8][kSparseHeadDim];
+  qwen4_sparse_attn_simd_impl<bfloat, 8u, 4u>(
       q_staged, k_pool, v_pool, k_scales, v_scales, block_table, entries, counts,
       qg, out, p, tg_max, tg_sum, tg_o, group, sg, lane);
 }

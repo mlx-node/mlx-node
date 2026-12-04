@@ -18,8 +18,8 @@ struct Qwen4QsaQkvPrepParams {
   float weight_offset;    // 0.0f (GGUF) or 1.0f (HF)
   uint32_t pool_blocks;   // total physical blocks in k_pool/v_pool
   uint32_t max_pages;     // entries in block_table
-  uint32_t qg_stride;     // row stride of qg in elements (typically 12288)
-  uint32_t pad0;
+  uint32_t qg_stride;     // row stride of qg in elements (num_q_heads * 512)
+  uint32_t num_q_heads;   // 16 or 24 (0 defaults to 24 for compatibility)
 };
 static_assert(sizeof(Qwen4QsaQkvPrepParams) == 48, "Qwen4QsaQkvPrepParams ABI");
 
@@ -27,9 +27,10 @@ struct Qwen4SparseBlockListParams {
   uint32_t rows;          // T
   uint32_t topk;          // 512 (selected.shape(-1))
   uint32_t total_blocks;  // ceil((base + T) / ratio)
-  uint32_t block_stride;  // max entries per 8-row tile: min(total_blocks, 8 * (topk + 1))
+  uint32_t block_stride;  // max entries per tile: min(total_blocks, tile_rows * (topk + 1))
   uint32_t ratio;         // 4 (indexer_compress_ratio)
-  uint32_t pad[3];
+  uint32_t tile_rows;     // 4 for G=8, 8 for G=12 (0 defaults to 8 for compatibility)
+  uint32_t pad[2];
 };
 static_assert(sizeof(Qwen4SparseBlockListParams) == 32, "Qwen4SparseBlockListParams ABI");
 
@@ -42,9 +43,9 @@ struct Qwen4SparseAttnParams {
   uint32_t total_blocks;  // ceil((base + T) / 4)
   uint32_t block_stride;  // 0 = dense causal over 0..total_blocks; >0 = sparse list stride
   uint32_t split_count;   // S >= 1 (1 = direct-store fast path, skips reduce!)
-  uint32_t total_tiles;   // ceil(T / 8)
+  uint32_t total_tiles;   // ceil(T / tile_rows)
   uint32_t has_gate;      // 1 = fuse sigmoid(gate) * out into store/reduce
-  uint32_t gate_stride;   // row stride of qg (= 12288; head h gate at h*512 + 256..511)
+  uint32_t gate_stride;   // row stride of qg (= num_q_heads * 512; head h gate at h*512 + 256..511)
   float scale;            // 1.0f / sqrt(256.0f) = 0.0625f
   uint32_t pool_blocks;   // physical pool block count for bounds safety
   uint32_t max_pages;     // block_table length for bounds safety

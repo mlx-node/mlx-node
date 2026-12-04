@@ -26,9 +26,14 @@ bool available() {
 
 bool supported(const std::vector<array>& a) {
   if (a.size() != 3 && a.size() != 4) return false;
-  if (a[0].shape() != Shape{1, 32, 8, 128} || a[1].ndim() != 4 ||
-      a[1].shape(0) != 1 || a[1].shape(1) != 8 || a[1].shape(2) < 8 ||
-      a[1].shape(2) > 2056 || a[1].shape(3) != 128 || a[2].shape() != a[1].shape())
+  if (a[0].ndim() != 4 || a[1].ndim() != 4) return false;
+  int hq = a[0].shape(1);
+  int hk = a[1].shape(1);
+  if (a[0].shape(0) != 1 || hq <= 0 || (hq % 4) != 0 ||
+      a[0].shape(2) != 8 || a[0].shape(3) != 128 ||
+      a[1].shape(0) != 1 || hk <= 0 || (hq % hk) != 0 ||
+      ((hq / hk) % 4) != 0 || a[1].shape(2) < 8 ||
+      a[1].shape(2) > 2112 || a[1].shape(3) != 128 || a[2].shape() != a[1].shape())
     return false;
   // MPP operands retain 16-byte row/base alignment. Arbitrary element-offset
   // views use generic SDPA instead of relying on undocumented tensor alignment.
@@ -57,7 +62,7 @@ class DraftAttention : public fast::Custom {
     return scale_ == rhs.scale_ && has_mask_ == rhs.has_mask_;
   }
   std::vector<Shape> output_shapes(const std::vector<array>& a) override {
-    return {{1, 8, 32, 128}};
+    return {{1, 8, a[0].shape(1), 128}};
   }
   void eval_cpu(const std::vector<array>&, std::vector<array>&) override {
     throw std::runtime_error("DFlash2 tensor-op attention requires Metal");
@@ -71,9 +76,13 @@ class DraftAttention : public fast::Custom {
     auto& enc = metal::get_command_encoder(s);
     auto& out = outputs[0];
     out.set_data(allocator::malloc(out.nbytes()));
-    // Four splits x eight KV heads. Unlike vector SDPA's large split grid,
-    // every partial remains FP32 and occupies only 0.51 MiB at this shape.
-    array partials({8, 4, 32 * 128 + 2 * 32}, float32, nullptr, {});
+    const unsigned num_heads = static_cast<unsigned>(a[0].shape(1));
+    const unsigned num_kv_heads = static_cast<unsigned>(a[1].shape(1));
+    const unsigned num_q_groups = num_heads / 4;
+    const unsigned q_groups_per_kv = (num_heads / num_kv_heads) / 4;
+    // Four splits x num_q_groups (4 query heads per group). Unlike vector SDPA's
+    // large split grid, every partial remains FP32 (0.51 MiB for 32Q, 0.25 MiB for 16Q).
+    array partials({static_cast<int>(num_q_groups), 4, 32 * 128 + 2 * 32}, float32, nullptr, {});
     partials.set_data(allocator::malloc(partials.nbytes()));
     enc.add_temporary(partials);
     array mask = has_mask_ ? a[3] : a[0];
@@ -94,18 +103,22 @@ class DraftAttention : public fast::Custom {
     p.key_rows = a[1].shape(2);
     p.has_mask = has_mask_;
     p.scale = scale_;
+    p.num_heads = num_heads;
+    p.q_groups_per_kv = q_groups_per_kv;
+    p.reserved = 0;
     enc.set_compute_pipeline_state(fast::paged::get_prebuilt_kernel(
         device, "dflash2_attention", "split", "dflash2_attention_split"));
     for (unsigned i = 0; i < 3; ++i) enc.set_input_array(a[i], i);
     enc.set_input_array(mask, 3);
     enc.set_output_array(partials, 4);
     enc.set_bytes(p, 5);
-    enc.dispatch_threadgroups(MTL::Size(8, 4, 1), MTL::Size(256, 1, 1));
+    enc.dispatch_threadgroups(MTL::Size(num_q_groups, 4, 1), MTL::Size(256, 1, 1));
     enc.set_compute_pipeline_state(fast::paged::get_prebuilt_kernel(
         device, "dflash2_attention", "reduce", "dflash2_attention_reduce"));
     enc.set_input_array(partials, 0);
     enc.set_output_array(out, 1);
-    enc.dispatch_threadgroups(MTL::Size(8, 1, 1), MTL::Size(256, 1, 1));
+    enc.set_bytes(p, 2);
+    enc.dispatch_threadgroups(MTL::Size(num_q_groups, 1, 1), MTL::Size(256, 1, 1));
 #else
     throw std::runtime_error("DFlash2 tensor-op attention requires Metal");
 #endif
@@ -130,7 +143,8 @@ extern "C" int mlx_dflash2_attention_with_policy(mlx_array* queries, mlx_array* 
                          *reinterpret_cast<array*>(keys), *reinterpret_cast<array*>(values)};
     if (mask) a.push_back(*reinterpret_cast<array*>(mask));
     if (!dflash2_attention::supported(a)) return 0;
-    auto result = array(Shape{1, 8, 32, 128}, bfloat16,
+    const int hq = a[0].shape(1);
+    auto result = array(Shape{1, 8, hq, 128}, bfloat16,
         std::make_shared<dflash2_attention::DraftAttention>(to_stream(Device::gpu), scale, mask != nullptr),
         std::move(a));
     // Reduce writes token-major storage so the shared Rust BHQD -> BQHD
