@@ -2,14 +2,14 @@ R"cuda(
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 
-// High-bandwidth BF16 -> BF16 small-row (M in 1..=16) kernels for affine 8-bit
+// High-bandwidth BF16 -> BF16 small-row (M in 1..=32) kernels for affine 8-bit
 // group_size=32 quantization (GGUF Q8_0) with FP32, BF16, or FP16 scales/biases,
 // plus bias-free symmetric Q8_0 (`SYM=true`, `q_s8 = int8(w_byte ^ 0x80)`).
 //
-// Two specialized paths cover the full M in 1..=16 range near the DRAM ceiling:
+// Two specialized paths cover the full M in 1..=32 range near the DRAM ceiling:
 // 1. M in 1..=4 (and 5..=8): `mlx_node_affine_q8_u4_1row<SB_DTYPE, M_CAP, NUM_WARPS, SYM>`
 //    Single-launch, 1 row/CTA, 512B/warp coalesced uint4 cache-streaming loads.
-// 2. M in 9..=16: `mlx_node_affine_q8_mma<SB_DTYPE, M_TILES, SPLIT_K, SYM>`
+// 2. M in 3..=32: `mlx_node_affine_q8_mma<SB_DTYPE, M_TILES, SPLIT_K, SYM>`
 //    Coalesced 256B/row SMEM-staged BF16 Tensor Core MMA (m16n8k16) with
 //    XOR-swizzled bank-conflict-free SMEM and deterministic Split-K (+ reduce
 //    kernel `mlx_node_affine_q8_g32_reduce` when split_k > 1) to saturate all
@@ -146,62 +146,53 @@ __device__ __forceinline__ void aq8_load_x_g32(
   }
 }
 
-template <int M_TILES, bool SYM>
-__device__ __forceinline__ void aq8_mma_g32(
+template <bool SYM>
+__device__ __forceinline__ void aq8_unpack_w_g32(
     unsigned int r0_u0, unsigned int r0_u1,
     unsigned int r1_u0, unsigned int r1_u1,
-    const uint4& x0, const uint4& x1,
-    float d0[4], float d1[4]) {
+    unsigned int a_lo[4], unsigned int a_hi[4]) {
   if constexpr (SYM) {
-    {
-      const unsigned int s0 = r0_u0 ^ 0x80808080u;
-      const unsigned int s1 = r1_u0 ^ 0x80808080u;
-      const unsigned int a0 = aq8_s8x2_to_bf16x2(s0);
-      const unsigned int a1 = aq8_s8x2_to_bf16x2(s1);
-      const unsigned int a2 = aq8_s8x2_to_bf16x2(s0 >> 16);
-      const unsigned int a3 = aq8_s8x2_to_bf16x2(s1 >> 16);
-      aq8_mma_m16n8k16_bf16_z(d0[0], d0[1], d0[2], d0[3], a0, a1, a2, a3, x0.x, x0.y);
-      if constexpr (M_TILES == 2) {
-        aq8_mma_m16n8k16_bf16_z(d1[0], d1[1], d1[2], d1[3], a0, a1, a2, a3, x1.x, x1.y);
-      }
-    }
-    {
-      const unsigned int s0 = r0_u1 ^ 0x80808080u;
-      const unsigned int s1 = r1_u1 ^ 0x80808080u;
-      const unsigned int a0 = aq8_s8x2_to_bf16x2(s0);
-      const unsigned int a1 = aq8_s8x2_to_bf16x2(s1);
-      const unsigned int a2 = aq8_s8x2_to_bf16x2(s0 >> 16);
-      const unsigned int a3 = aq8_s8x2_to_bf16x2(s1 >> 16);
-      aq8_mma_m16n8k16_bf16_nv(d0[0], d0[1], d0[2], d0[3], a0, a1, a2, a3, x0.z, x0.w);
-      if constexpr (M_TILES == 2) {
-        aq8_mma_m16n8k16_bf16_nv(d1[0], d1[1], d1[2], d1[3], a0, a1, a2, a3, x1.z, x1.w);
-      }
-    }
+    const unsigned int s00 = r0_u0 ^ 0x80808080u;
+    const unsigned int s10 = r1_u0 ^ 0x80808080u;
+    a_lo[0] = aq8_s8x2_to_bf16x2(s00);
+    a_lo[1] = aq8_s8x2_to_bf16x2(s10);
+    a_lo[2] = aq8_s8x2_to_bf16x2(s00 >> 16);
+    a_lo[3] = aq8_s8x2_to_bf16x2(s10 >> 16);
+
+    const unsigned int s01 = r0_u1 ^ 0x80808080u;
+    const unsigned int s11 = r1_u1 ^ 0x80808080u;
+    a_hi[0] = aq8_s8x2_to_bf16x2(s01);
+    a_hi[1] = aq8_s8x2_to_bf16x2(s11);
+    a_hi[2] = aq8_s8x2_to_bf16x2(s01 >> 16);
+    a_hi[3] = aq8_s8x2_to_bf16x2(s11 >> 16);
   } else {
-    d0[0] = d0[1] = d0[2] = d0[3] = 0.0f;
-    if constexpr (M_TILES == 2) {
-      d1[0] = d1[1] = d1[2] = d1[3] = 0.0f;
-    }
-    {
-      const unsigned int a0 = aq8_unpack_pair<0, false>(r0_u0);
-      const unsigned int a1 = aq8_unpack_pair<0, false>(r1_u0);
-      const unsigned int a2 = aq8_unpack_pair<1, false>(r0_u0);
-      const unsigned int a3 = aq8_unpack_pair<1, false>(r1_u0);
-      aq8_mma_m16n8k16_bf16(d0[0], d0[1], d0[2], d0[3], a0, a1, a2, a3, x0.x, x0.y);
-      if constexpr (M_TILES == 2) {
-        aq8_mma_m16n8k16_bf16(d1[0], d1[1], d1[2], d1[3], a0, a1, a2, a3, x1.x, x1.y);
-      }
-    }
-    {
-      const unsigned int a0 = aq8_unpack_pair<0, false>(r0_u1);
-      const unsigned int a1 = aq8_unpack_pair<0, false>(r1_u1);
-      const unsigned int a2 = aq8_unpack_pair<1, false>(r0_u1);
-      const unsigned int a3 = aq8_unpack_pair<1, false>(r1_u1);
-      aq8_mma_m16n8k16_bf16(d0[0], d0[1], d0[2], d0[3], a0, a1, a2, a3, x0.z, x0.w);
-      if constexpr (M_TILES == 2) {
-        aq8_mma_m16n8k16_bf16(d1[0], d1[1], d1[2], d1[3], a0, a1, a2, a3, x1.z, x1.w);
-      }
-    }
+    a_lo[0] = aq8_unpack_pair<0, false>(r0_u0);
+    a_lo[1] = aq8_unpack_pair<0, false>(r1_u0);
+    a_lo[2] = aq8_unpack_pair<1, false>(r0_u0);
+    a_lo[3] = aq8_unpack_pair<1, false>(r1_u0);
+
+    a_hi[0] = aq8_unpack_pair<0, false>(r0_u1);
+    a_hi[1] = aq8_unpack_pair<0, false>(r1_u1);
+    a_hi[2] = aq8_unpack_pair<1, false>(r0_u1);
+    a_hi[3] = aq8_unpack_pair<1, false>(r1_u1);
+  }
+}
+
+template <bool SYM>
+__device__ __forceinline__ void aq8_mma_g32_1tile(
+    const unsigned int a_lo[4], const unsigned int a_hi[4],
+    const uint4& xv, float d[4]) {
+  if constexpr (SYM) {
+    aq8_mma_m16n8k16_bf16_z(
+        d[0], d[1], d[2], d[3], a_lo[0], a_lo[1], a_lo[2], a_lo[3], xv.x, xv.y);
+    aq8_mma_m16n8k16_bf16_nv(
+        d[0], d[1], d[2], d[3], a_hi[0], a_hi[1], a_hi[2], a_hi[3], xv.z, xv.w);
+  } else {
+    d[0] = d[1] = d[2] = d[3] = 0.0f;
+    aq8_mma_m16n8k16_bf16(
+        d[0], d[1], d[2], d[3], a_lo[0], a_lo[1], a_lo[2], a_lo[3], xv.x, xv.y);
+    aq8_mma_m16n8k16_bf16(
+        d[0], d[1], d[2], d[3], a_hi[0], a_hi[1], a_hi[2], a_hi[3], xv.z, xv.w);
   }
 }
 
@@ -561,6 +552,7 @@ __device__ __forceinline__ void aq8_mma_impl(
   [[maybe_unused]] const bool sc_aligned16 =
       kSymSc16 && ((K & 255) == 0) && ((reinterpret_cast<unsigned long long>(scales) & 15u) == 0);
 
+  constexpr int REDUCE_M = (M_TILES == 1) ? 8 : 16;
   union SharedBuf {
     struct {
       alignas(16) uint4 w[2][16][16]; // 8192 B (XOR swizzled for 0 bank conflicts)
@@ -568,7 +560,7 @@ __device__ __forceinline__ void aq8_mma_impl(
       float sc[kSymSc16 ? 1 : 2][kSymSc16 ? 1 : 16][kSymSc16 ? 1 : 9];
       float bi[SYM ? 1 : 2][SYM ? 1 : 16][SYM ? 1 : 9];
     } pipe;
-    float reduce[8][M_TILES * 8][17];
+    float reduce[8][REDUCE_M][17];
   };
   __shared__ SharedBuf sh;
 
@@ -588,15 +580,16 @@ __device__ __forceinline__ void aq8_mma_impl(
   const int sb_grp = tid & 7;             // 0..7
   [[maybe_unused]] const void* sb_src = SYM ? scales : (sb_is_bias ? biases : scales);
 
-  const bool valid_m0 = (g < M);
-  const uint4* x0_row_u4 = reinterpret_cast<const uint4*>(x) +
-      static_cast<size_t>(valid_m0 ? g : 0) * x_stride_u4 + t;
-  const bool valid_m1 = (M_TILES == 2) && (g + 8 < M);
-  [[maybe_unused]] const uint4* x1_row_u4 = reinterpret_cast<const uint4*>(x) +
-      static_cast<size_t>(valid_m1 ? (g + 8) : 0) * x_stride_u4 + t;
+  const uint4* x_base_u4 = reinterpret_cast<const uint4*>(x) + t;
 
-  float total0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-  [[maybe_unused]] float total1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  float total[M_TILES][4];
+#pragma unroll
+  for (int mt = 0; mt < M_TILES; ++mt) {
+    total[mt][0] = 0.0f;
+    total[mt][1] = 0.0f;
+    total[mt][2] = 0.0f;
+    total[mt][3] = 0.0f;
+  }
 
   const int col_u4 = warp * 2 + (t >> 1);
   const int half_u2 = t & 1;
@@ -674,19 +667,8 @@ __device__ __forceinline__ void aq8_mma_impl(
           reinterpret_cast<const uint2*>(&sh.pipe.w[cur][g + 8][swz_r1])[half_u2];
 
       const int grp_idx = tile_idx * 8 + warp;
-      uint4 xv0, xv1;
-      float xs00, xs01;
-      [[maybe_unused]] float xs10 = 0.0f;
-      [[maybe_unused]] float xs11 = 0.0f;
-      aq8_load_x_g32<SYM>(
-          x0_row_u4, static_cast<size_t>(grp_idx) * 4, valid_m0, t, xv0, xs00, xs01);
-      if constexpr (M_TILES == 2) {
-        aq8_load_x_g32<SYM>(
-            x1_row_u4, static_cast<size_t>(grp_idx) * 4, valid_m1, t, xv1, xs10, xs11);
-      }
-
-      float d0[4], d1[4];
-      aq8_mma_g32<M_TILES, SYM>(w0.x, w0.y, w1.x, w1.y, xv0, xv1, d0, d1);
+      unsigned int a_lo[4], a_hi[4];
+      aq8_unpack_w_g32<SYM>(w0.x, w0.y, w1.x, w1.y, a_lo, a_hi);
 
       float sc0, sc1;
       if constexpr (kSymSc16 && SB_DTYPE == 2) {
@@ -699,30 +681,35 @@ __device__ __forceinline__ void aq8_mma_impl(
         sc0 = sh.pipe.sc[cur][g][warp];
         sc1 = sh.pipe.sc[cur][g + 8][warp];
       }
+      [[maybe_unused]] float bi0 = 0.0f;
+      [[maybe_unused]] float bi1 = 0.0f;
+      if constexpr (!SYM) {
+        bi0 = sh.pipe.bi[cur][g][warp];
+        bi1 = sh.pipe.bi[cur][g + 8][warp];
+      }
 
-      if constexpr (SYM) {
-        total0[0] = fmaf(sc0, d0[0], total0[0]);
-        total0[1] = fmaf(sc0, d0[1], total0[1]);
-        total0[2] = fmaf(sc1, d0[2], total0[2]);
-        total0[3] = fmaf(sc1, d0[3], total0[3]);
-        if constexpr (M_TILES == 2) {
-          total1[0] = fmaf(sc0, d1[0], total1[0]);
-          total1[1] = fmaf(sc0, d1[1], total1[1]);
-          total1[2] = fmaf(sc1, d1[2], total1[2]);
-          total1[3] = fmaf(sc1, d1[3], total1[3]);
-        }
-      } else {
-        const float bi0 = sh.pipe.bi[cur][g][warp];
-        const float bi1 = sh.pipe.bi[cur][g + 8][warp];
-        total0[0] = fmaf(sc0, d0[0], fmaf(bi0, xs00, total0[0]));
-        total0[1] = fmaf(sc0, d0[1], fmaf(bi0, xs01, total0[1]));
-        total0[2] = fmaf(sc1, d0[2], fmaf(bi1, xs00, total0[2]));
-        total0[3] = fmaf(sc1, d0[3], fmaf(bi1, xs01, total0[3]));
-        if constexpr (M_TILES == 2) {
-          total1[0] = fmaf(sc0, d1[0], fmaf(bi0, xs10, total1[0]));
-          total1[1] = fmaf(sc0, d1[1], fmaf(bi0, xs11, total1[1]));
-          total1[2] = fmaf(sc1, d1[2], fmaf(bi1, xs10, total1[2]));
-          total1[3] = fmaf(sc1, d1[3], fmaf(bi1, xs11, total1[3]));
+#pragma unroll
+      for (int mt = 0; mt < M_TILES; ++mt) {
+        const int m_idx = mt * 8 + g;
+        const bool valid_m = (m_idx < M);
+        const uint4* xm_row_u4 =
+            x_base_u4 + static_cast<size_t>(valid_m ? m_idx : 0) * x_stride_u4;
+        uint4 xv;
+        float xs0, xs1;
+        aq8_load_x_g32<SYM>(
+            xm_row_u4, static_cast<size_t>(grp_idx) * 4, valid_m, t, xv, xs0, xs1);
+        float d[4];
+        aq8_mma_g32_1tile<SYM>(a_lo, a_hi, xv, d);
+        if constexpr (SYM) {
+          total[mt][0] = fmaf(sc0, d[0], total[mt][0]);
+          total[mt][1] = fmaf(sc0, d[1], total[mt][1]);
+          total[mt][2] = fmaf(sc1, d[2], total[mt][2]);
+          total[mt][3] = fmaf(sc1, d[3], total[mt][3]);
+        } else {
+          total[mt][0] = fmaf(sc0, d[0], fmaf(bi0, xs0, total[mt][0]));
+          total[mt][1] = fmaf(sc0, d[1], fmaf(bi0, xs1, total[mt][1]));
+          total[mt][2] = fmaf(sc1, d[2], fmaf(bi1, xs0, total[mt][2]));
+          total[mt][3] = fmaf(sc1, d[3], fmaf(bi1, xs1, total[mt][3]));
         }
       }
 
@@ -744,82 +731,86 @@ __device__ __forceinline__ void aq8_mma_impl(
     const uint2 w1 = reinterpret_cast<const uint2*>(
         w)[static_cast<size_t>(r1) * w_stride_u2 + static_cast<size_t>(grp_idx) * 4 + t];
 
-    uint4 xv0, xv1;
-    float xs00, xs01;
-    [[maybe_unused]] float xs10 = 0.0f;
-    [[maybe_unused]] float xs11 = 0.0f;
-    aq8_load_x_g32<SYM>(
-        x0_row_u4, static_cast<size_t>(grp_idx) * 4, valid_m0, t, xv0, xs00, xs01);
-    if constexpr (M_TILES == 2) {
-      aq8_load_x_g32<SYM>(
-          x1_row_u4, static_cast<size_t>(grp_idx) * 4, valid_m1, t, xv1, xs10, xs11);
-    }
-
-    float d0[4], d1[4];
-    aq8_mma_g32<M_TILES, SYM>(w0.x, w0.y, w1.x, w1.y, xv0, xv1, d0, d1);
+    unsigned int a_lo[4], a_hi[4];
+    aq8_unpack_w_g32<SYM>(w0.x, w0.y, w1.x, w1.y, a_lo, a_hi);
 
     const float sc0 =
         aq8_load_sb1<SB_DTYPE>(scales, static_cast<size_t>(r0) * num_groups + grp_idx);
     const float sc1 =
         aq8_load_sb1<SB_DTYPE>(scales, static_cast<size_t>(r1) * num_groups + grp_idx);
-    if constexpr (SYM) {
-      total0[0] = fmaf(sc0, d0[0], total0[0]);
-      total0[1] = fmaf(sc0, d0[1], total0[1]);
-      total0[2] = fmaf(sc1, d0[2], total0[2]);
-      total0[3] = fmaf(sc1, d0[3], total0[3]);
-      if constexpr (M_TILES == 2) {
-        total1[0] = fmaf(sc0, d1[0], total1[0]);
-        total1[1] = fmaf(sc0, d1[1], total1[1]);
-        total1[2] = fmaf(sc1, d1[2], total1[2]);
-        total1[3] = fmaf(sc1, d1[3], total1[3]);
-      }
-    } else {
-      const float bi0 =
-          aq8_load_sb1<SB_DTYPE>(biases, static_cast<size_t>(r0) * num_groups + grp_idx);
-      const float bi1 =
-          aq8_load_sb1<SB_DTYPE>(biases, static_cast<size_t>(r1) * num_groups + grp_idx);
-      total0[0] = fmaf(sc0, d0[0], fmaf(bi0, xs00, total0[0]));
-      total0[1] = fmaf(sc0, d0[1], fmaf(bi0, xs01, total0[1]));
-      total0[2] = fmaf(sc1, d0[2], fmaf(bi1, xs00, total0[2]));
-      total0[3] = fmaf(sc1, d0[3], fmaf(bi1, xs01, total0[3]));
-      if constexpr (M_TILES == 2) {
-        total1[0] = fmaf(sc0, d1[0], fmaf(bi0, xs10, total1[0]));
-        total1[1] = fmaf(sc0, d1[1], fmaf(bi0, xs11, total1[1]));
-        total1[2] = fmaf(sc1, d1[2], fmaf(bi1, xs10, total1[2]));
-        total1[3] = fmaf(sc1, d1[3], fmaf(bi1, xs11, total1[3]));
+    [[maybe_unused]] float bi0 = 0.0f;
+    [[maybe_unused]] float bi1 = 0.0f;
+    if constexpr (!SYM) {
+      bi0 = aq8_load_sb1<SB_DTYPE>(biases, static_cast<size_t>(r0) * num_groups + grp_idx);
+      bi1 = aq8_load_sb1<SB_DTYPE>(biases, static_cast<size_t>(r1) * num_groups + grp_idx);
+    }
+
+#pragma unroll
+    for (int mt = 0; mt < M_TILES; ++mt) {
+      const int m_idx = mt * 8 + g;
+      const bool valid_m = (m_idx < M);
+      const uint4* xm_row_u4 =
+          x_base_u4 + static_cast<size_t>(valid_m ? m_idx : 0) * x_stride_u4;
+      uint4 xv;
+      float xs0, xs1;
+      aq8_load_x_g32<SYM>(
+          xm_row_u4, static_cast<size_t>(grp_idx) * 4, valid_m, t, xv, xs0, xs1);
+      float d[4];
+      aq8_mma_g32_1tile<SYM>(a_lo, a_hi, xv, d);
+      if constexpr (SYM) {
+        total[mt][0] = fmaf(sc0, d[0], total[mt][0]);
+        total[mt][1] = fmaf(sc0, d[1], total[mt][1]);
+        total[mt][2] = fmaf(sc1, d[2], total[mt][2]);
+        total[mt][3] = fmaf(sc1, d[3], total[mt][3]);
+      } else {
+        total[mt][0] = fmaf(sc0, d[0], fmaf(bi0, xs0, total[mt][0]));
+        total[mt][1] = fmaf(sc0, d[1], fmaf(bi0, xs1, total[mt][1]));
+        total[mt][2] = fmaf(sc1, d[2], fmaf(bi1, xs0, total[mt][2]));
+        total[mt][3] = fmaf(sc1, d[3], fmaf(bi1, xs1, total[mt][3]));
       }
     }
   }
   __syncthreads();
 
-  sh.reduce[warp][2 * t][g] = total0[0];
-  sh.reduce[warp][2 * t + 1][g] = total0[1];
-  sh.reduce[warp][2 * t][g + 8] = total0[2];
-  sh.reduce[warp][2 * t + 1][g + 8] = total0[3];
-  if constexpr (M_TILES == 2) {
-    sh.reduce[warp][8 + 2 * t][g] = total1[0];
-    sh.reduce[warp][8 + 2 * t + 1][g] = total1[1];
-    sh.reduce[warp][8 + 2 * t][g + 8] = total1[2];
-    sh.reduce[warp][8 + 2 * t + 1][g + 8] = total1[3];
-  }
-  __syncthreads();
-
-  for (int idx = tid; idx < M * 16; idx += 256) {
-    const int m = idx >> 4;
-    const int n_local = idx & 15;
-    const int n_col = row0 + n_local;
-    if (n_col < N) {
-      float sum = 0.0f;
 #pragma unroll
-      for (int ww = 0; ww < 8; ++ww) {
-        sum += sh.reduce[ww][m][n_local];
+  for (int mt_base = 0; mt_base < M_TILES; mt_base += 2) {
+    if (mt_base > 0) {
+      __syncthreads();
+    }
+    sh.reduce[warp][2 * t][g] = total[mt_base][0];
+    sh.reduce[warp][2 * t + 1][g] = total[mt_base][1];
+    sh.reduce[warp][2 * t][g + 8] = total[mt_base][2];
+    sh.reduce[warp][2 * t + 1][g + 8] = total[mt_base][3];
+    if constexpr (M_TILES > 1) {
+      if (mt_base + 1 < M_TILES) {
+        sh.reduce[warp][8 + 2 * t][g] = total[mt_base + 1][0];
+        sh.reduce[warp][8 + 2 * t + 1][g] = total[mt_base + 1][1];
+        sh.reduce[warp][8 + 2 * t][g + 8] = total[mt_base + 1][2];
+        sh.reduce[warp][8 + 2 * t + 1][g + 8] = total[mt_base + 1][3];
       }
-      if constexpr (SPLIT_K) {
-        reinterpret_cast<float*>(out)[(static_cast<size_t>(split_idx) * M + m) * N + n_col] =
-            sum;
-      } else {
-        reinterpret_cast<nv_bfloat16*>(out)[static_cast<size_t>(m) * N + n_col] =
-            __float2bfloat16(sum);
+    }
+    __syncthreads();
+
+    const int m_base = mt_base * 8;
+    const int m_chunk = (M - m_base < 16) ? (M - m_base) : 16;
+    for (int idx = tid; idx < m_chunk * 16; idx += 256) {
+      const int ml = idx >> 4;
+      const int m = m_base + ml;
+      const int n_local = idx & 15;
+      const int n_col = row0 + n_local;
+      if (n_col < N) {
+        float sum = 0.0f;
+#pragma unroll
+        for (int ww = 0; ww < 8; ++ww) {
+          sum += sh.reduce[ww][ml][n_local];
+        }
+        if constexpr (SPLIT_K) {
+          reinterpret_cast<float*>(out)[(static_cast<size_t>(split_idx) * M + m) * N + n_col] =
+              sum;
+        } else {
+          reinterpret_cast<nv_bfloat16*>(out)[static_cast<size_t>(m) * N + n_col] =
+              __float2bfloat16(sum);
+        }
       }
     }
   }
@@ -865,11 +856,11 @@ __global__ __launch_bounds__(
       is1 ? biases1 : biases0, is1 ? out1 : out0, M, N, K);
 }
 
-// Batched 2-matrix BF16 Tensor Core MMA kernel for M in 3..=16 (ZERO Split-K, ZERO reduce!).
+// Batched 2-matrix BF16 Tensor Core MMA kernel for M in 3..=32 (ZERO Split-K, ZERO reduce!).
 // Grid: dim3((N + 15) / 16, 2), Block: dim3(32, 8).
 // blockIdx.y == 0 computes x0 @ W0^T -> out0; blockIdx.y == 1 computes x1 @ W1^T -> out1.
 template <int SB_DTYPE, int M_TILES, bool SYM>
-__global__ __launch_bounds__(256, 3) void mlx_node_affine_q8_mma_pair(
+__global__ __launch_bounds__(256, M_TILES <= 2 ? 3 : 2) void mlx_node_affine_q8_mma_pair(
     const nv_bfloat16* __restrict__ x0,
     const unsigned int* __restrict__ w0,
     const void* __restrict__ scales0,

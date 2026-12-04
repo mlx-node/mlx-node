@@ -46,13 +46,20 @@ public:
     const int K = x.shape(-1);
     const int64_t M64 = (K > 0) ? (static_cast<int64_t>(x.size()) / K) : 0;
     const int N = w.shape(0);
-    if (M64 < 1 || M64 > 8 || N <= 0 || N % 16 != 0 || K < 1024 || K % 256 != 0) {
+    if (M64 < 1 || M64 > 32 || N <= 0 || N % 16 != 0 || K < 1024 || K % 256 != 0) {
       throw std::invalid_argument("AffineQ4G64FewCuda: unsupported shape");
     }
     const int M = static_cast<int>(M64);
 
+    static constexpr const char* kEntries[4] = {
+        "mlx_node_affine_q4_g64_few<1>",
+        "mlx_node_affine_q4_g64_few<2>",
+        "mlx_node_affine_q4_g64_few<3>",
+        "mlx_node_affine_q4_g64_few<4>",
+    };
+    const int m_tile_idx = (M - 1) >> 3;
     auto kernel = cu::jit_kernel(
-        encoder.device(), affine_q4_few_source, "mlx_node_affine_q4_g64_few");
+        encoder.device(), affine_q4_few_source, kEntries[m_tile_idx]);
     cu::KernelArgs args;
     args.append(x);
     args.append(w);
@@ -103,7 +110,7 @@ extern "C" mlx_array* mlx_affine_q4_g64_few_cuda(
     const int K = x.shape(-1);
     const int64_t M64 = (K > 0) ? (static_cast<int64_t>(x.size()) / K) : 0;
     const int N = (w.ndim() == 2) ? w.shape(0) : 0;
-    if (M64 < 1 || M64 > 8 || K < 1024 || K % 256 != 0 ||
+    if (M64 < 1 || M64 > 32 || K < 1024 || K % 256 != 0 ||
         w.ndim() != 2 || N <= 0 || N % 16 != 0 || w.dtype() != uint32 ||
         w.shape(1) != K / 8 ||
         scales.ndim() != 2 || scales.dtype() != bfloat16 ||

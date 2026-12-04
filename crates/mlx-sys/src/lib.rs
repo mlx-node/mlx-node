@@ -737,6 +737,7 @@ unsafe extern "C-unwind" {
     pub fn mlx_cuda_set_use_graphs(enable: bool) -> bool;
     pub fn mlx_cuda_get_use_graphs() -> bool;
     pub fn mlx_cuda_compute_capability(out_major: *mut i32, out_minor: *mut i32) -> bool;
+    pub fn mlx_cuda_sm_count() -> i32;
     pub fn mlx_device_static_memory_info(out_total: *mut u64, out_is_unified: *mut bool) -> i32;
     pub fn mlx_device_free_memory(out_free: *mut u64) -> i32;
     pub fn mlx_metal_is_nax_available() -> bool;
@@ -3924,8 +3925,9 @@ unsafe extern "C-unwind" {
     // `[n, width]` (n <= slots) starting at row `first_row` in place, and
     // the copy writes `src`'s bytes into `dst` in place; `out` is the window
     // handle to adopt. The load reads rows `[first_row, first_row + rows)`
-    // as bf16 `[rows, width]`. All return false without Metal or on a
+    // as bf16 `[rows, width]`. All return false without Metal/CUDA or on a
     // contract violation.
+    pub fn mlx_draft_context_supported() -> bool;
     pub fn mlx_draft_context_store(
         window: *mut mlx_array,
         rows: *mut mlx_array,

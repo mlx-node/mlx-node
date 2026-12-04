@@ -991,4 +991,310 @@ mod tests {
             );
         }
     }
+
+    /// Reference IEEE-754 f32 host walk matching `dflash2_sampled_path.metal.inc`
+    /// and `mlx_dflash2_sampled_path_cuda.cpp` line-for-line.
+    fn host_sampled_path_f32(
+        candidates: &[i32],
+        scores: &[f32],
+        uniforms: &[f32],
+        temperature: f32,
+        length: usize,
+        width: usize,
+    ) -> (Vec<i32>, Vec<f32>) {
+        let scale = temperature.max(f32::MIN_POSITIVE);
+        let mut path = vec![0i32; length];
+        let mut q = vec![0.0f32; length * width];
+        let mut predecessor = 0usize;
+        let mut failed = false;
+        for position in 0..length {
+            let row = (position * width + predecessor) * width;
+            let out = position * width;
+            let mut maximum = f32::NEG_INFINITY;
+            let mut invalid = false;
+            for candidate in 0..width {
+                let value = scores[row + candidate];
+                if value.is_finite() {
+                    maximum = maximum.max(value);
+                } else if value.is_nan() || value > 0.0 {
+                    invalid = true;
+                }
+            }
+            if failed || invalid || !maximum.is_finite() {
+                failed = true;
+                for candidate in 0..width {
+                    q[out + candidate] = 0.0;
+                }
+                path[position] = -1;
+                continue;
+            }
+            let mut sum = 0.0f32;
+            for candidate in 0..width {
+                let value = scores[row + candidate];
+                let weight = if value.is_finite() {
+                    ((value - maximum) / scale).exp()
+                } else {
+                    0.0
+                };
+                q[out + candidate] = weight;
+                sum += weight;
+            }
+            let uniform = uniforms[position];
+            let mut cumulative = 0.0f32;
+            let mut selected = width;
+            let mut last = 0usize;
+            for candidate in 0..width {
+                let probability = q[out + candidate] / sum;
+                q[out + candidate] = probability;
+                if probability <= 0.0 {
+                    continue;
+                }
+                cumulative += probability;
+                last = candidate;
+                if selected == width && uniform < cumulative {
+                    selected = candidate;
+                }
+            }
+            if selected == width {
+                selected = last;
+            }
+            path[position] = candidates[out + selected];
+            predecessor = selected;
+        }
+        (path, q)
+    }
+
+    fn run_raw_sampled_path(
+        candidates: &MxArray,
+        scores: &MxArray,
+        uniforms: &[f32],
+        temperature: f32,
+    ) -> (Vec<i32>, Vec<f32>) {
+        let uniforms_arr = MxArray::from_float32(uniforms, &[uniforms.len() as i64]).unwrap();
+        let temp_arr = MxArray::from_float32(&[temperature], &[1]).unwrap();
+        let (path_arr, q_arr) =
+            crate::kernels::dflash2::sampled_path(candidates, scores, &uniforms_arr, &temp_arr)
+                .expect("sampled_path unexpectedly declined");
+        MxArray::eval_arrays(&[&path_arr, &q_arr]).unwrap();
+        (
+            path_arr.to_int32().unwrap().to_vec(),
+            q_arr.to_float32().unwrap().to_vec(),
+        )
+    }
+
+    #[test]
+    fn device_sampled_path_matches_host_walk_across_edge_cases_with_zero_host_waits() {
+        if !unsafe { sys::mlx_metal_is_available() } && !crate::accelerator::cuda_ops_available() {
+            return;
+        }
+        let length = 7usize;
+        let width = 16usize;
+        let vocab_size = 512usize;
+
+        let mut cand_vals = Vec::with_capacity(length * width);
+        for pos in 0..length {
+            for k in 0..width {
+                cand_vals.push(((pos * 31 + k * 7 + 5) % vocab_size) as i32);
+            }
+        }
+        let mut state = 0x5EED_CAFE_1234_5678u64;
+        let mut base_scores = Vec::with_capacity(length * width * width);
+        for _ in 0..(length * width * width) {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let u = ((state >> 33) as f32) / ((1u64 << 31) as f32) - 1.0;
+            base_scores.push(u * 2.5);
+        }
+
+        // 1. Normal finite scores + zero host waits on lazy inputs via `device_sampled_path`.
+        {
+            let candidates =
+                MxArray::from_int32(&cand_vals, &[1, length as i64, width as i64]).unwrap();
+            let raw_scores =
+                MxArray::from_float32(&base_scores, &[length as i64, width as i64, width as i64])
+                    .unwrap();
+            let zero = MxArray::from_float32(&[0.0], &[1]).unwrap();
+            let lazy_scores = raw_scores.add(&zero).unwrap();
+            assert!(!lazy_scores.is_available());
+
+            let mut rng_dev = rand::rngs::StdRng::seed_from_u64(0xD5A1_0042);
+            let mut rng_ref = rand::rngs::StdRng::seed_from_u64(0xD5A1_0042);
+            let ref_uniforms: Vec<f32> = (0..length).map(|_| rng_ref.random::<f32>()).collect();
+            let (want_path, want_q) =
+                host_sampled_path_f32(&cand_vals, &base_scores, &ref_uniforms, 0.7, length, width);
+
+            crate::array::host_waits::start();
+            let path =
+                device_sampled_path(&candidates, &lazy_scores, vocab_size, 0.7, &mut rng_dev)
+                    .expect("device_sampled_path must succeed on GPU");
+            let waits = crate::array::host_waits::take();
+            assert!(
+                waits.is_empty(),
+                "device_sampled_path must incur zero host waits, got: {waits:?}"
+            );
+
+            let SelectorPath::Sampled { ids, rows } = path else {
+                panic!("expected SelectorPath::Sampled");
+            };
+            assert!(
+                !ids.is_available() && !rows.probs.is_available(),
+                "device_sampled_path outputs must stay lazy until caller eval"
+            );
+            assert_eq!(rows.vocab_size, vocab_size);
+            MxArray::eval_arrays(&[&ids, &rows.probs]).unwrap();
+            let got_path = ids.to_int32().unwrap().to_vec();
+            let got_q = rows.probs.to_float32().unwrap().to_vec();
+            assert_eq!(got_path, want_path, "normal path mismatch");
+            assert_eq!(got_q.len(), want_q.len());
+            for (idx, (&g, &w)) in got_q.iter().zip(&want_q).enumerate() {
+                assert!(
+                    (g - w).abs() <= 1e-6,
+                    "normal q[{idx}] mismatch: got {g} want {w}"
+                );
+            }
+        }
+
+        // 2. Non-contiguous sliced `[1, L, K]` candidates view + partial `-inf` +
+        //    edge uniforms (`0.0`, `1.0 - EPSILON`, `1.0`, `selected == K` fallback
+        //    with trailing `-inf` slots so `last < K - 1`).
+        {
+            let mut double_cands = Vec::with_capacity(2 * length * width);
+            double_cands.extend((0..length * width).map(|i| (i as i32) + 1000));
+            double_cands.extend_from_slice(&cand_vals);
+            let sliced_cands =
+                MxArray::from_int32(&double_cands, &[2, length as i64, width as i64])
+                    .unwrap()
+                    .slice_axis(0, 1, 2)
+                    .unwrap();
+
+            let mut scores = base_scores.clone();
+            // Mask leading and trailing candidates with `-inf` in every row so
+            // `uniform = 0.0` picks first positive slot and `uniform = 1.0` falls
+            // back to `last < K - 1`.
+            for pos in 0..length {
+                for pred in 0..width {
+                    let row = (pos * width + pred) * width;
+                    scores[row] = f32::NEG_INFINITY;
+                    scores[row + width - 1] = f32::NEG_INFINITY;
+                    scores[row + width - 2] = f32::NEG_INFINITY;
+                }
+            }
+            let scores_arr =
+                MxArray::from_float32(&scores, &[length as i64, width as i64, width as i64])
+                    .unwrap();
+            let edge_uniforms = [
+                0.0f32,
+                1.0 - f32::EPSILON,
+                1.0f32,
+                0.5f32,
+                0.0f32,
+                1.0f32,
+                0.999_999_94f32,
+            ];
+            for temp in [0.6f32, 1e-45f32] {
+                let (want_path, want_q) =
+                    host_sampled_path_f32(&cand_vals, &scores, &edge_uniforms, temp, length, width);
+                let (got_path, got_q) =
+                    run_raw_sampled_path(&sliced_cands, &scores_arr, &edge_uniforms, temp);
+                assert_eq!(
+                    got_path, want_path,
+                    "edge/-inf path mismatch at temp={temp}"
+                );
+                for (idx, (&g, &w)) in got_q.iter().zip(&want_q).enumerate() {
+                    if w == 0.0 {
+                        assert_eq!(
+                            g.to_bits(),
+                            0.0f32.to_bits(),
+                            "edge/-inf q[{idx}] must be exact +0.0 at temp={temp}"
+                        );
+                    } else {
+                        assert!(
+                            (g - w).abs() <= 1e-6,
+                            "edge/-inf q[{idx}] mismatch at temp={temp}: got {g} want {w}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // 3. Failure semantics: NaN, +inf, and all-(-inf) in a reached row at
+        //    position 2 must write `path = -1` and `q = 0.0` from position 2 onward,
+        //    while preserving valid positions 0..2 bit-for-bit; an unreached NaN row
+        //    must NOT poison the walk.
+        {
+            let candidates =
+                MxArray::from_int32(&cand_vals, &[1, length as i64, width as i64]).unwrap();
+            let uniforms = [0.25f32, 0.5, 0.75, 0.1, 0.9, 0.4, 0.6];
+            let (clean_path, _) =
+                host_sampled_path_f32(&cand_vals, &base_scores, &uniforms, 0.8, length, width);
+            let pred_at_2 = cand_vals[width..2 * width]
+                .iter()
+                .position(|&id| id == clean_path[1])
+                .unwrap();
+            let unreached_pred = (pred_at_2 + 1) % width;
+
+            // Unreached NaN at position 2 must not fail.
+            let mut unreached_scores = base_scores.clone();
+            unreached_scores[(2 * width + unreached_pred) * width + 3] = f32::NAN;
+            let unreached_arr = MxArray::from_float32(
+                &unreached_scores,
+                &[length as i64, width as i64, width as i64],
+            )
+            .unwrap();
+            let (got_ok_path, _) =
+                run_raw_sampled_path(&candidates, &unreached_arr, &uniforms, 0.8);
+            assert_eq!(
+                got_ok_path, clean_path,
+                "NaN in unreached predecessor row must not affect sampled path"
+            );
+
+            // Reached NaN, +inf, and all-(-inf) at position 2.
+            for (label, poison) in [
+                ("nan", Some(f32::NAN)),
+                ("pos_inf", Some(f32::INFINITY)),
+                ("all_neg_inf", None),
+            ] {
+                let mut scores = base_scores.clone();
+                let row = (2 * width + pred_at_2) * width;
+                match poison {
+                    Some(bad) => scores[row + 4] = bad,
+                    None => {
+                        for k in 0..width {
+                            scores[row + k] = f32::NEG_INFINITY;
+                        }
+                    }
+                }
+                let scores_arr =
+                    MxArray::from_float32(&scores, &[length as i64, width as i64, width as i64])
+                        .unwrap();
+                let (want_path, want_q) =
+                    host_sampled_path_f32(&cand_vals, &scores, &uniforms, 0.8, length, width);
+                let (got_path, got_q) =
+                    run_raw_sampled_path(&candidates, &scores_arr, &uniforms, 0.8);
+                assert_eq!(got_path, want_path, "{label}: path mismatch");
+                assert_eq!(&got_path[..2], &clean_path[..2], "{label}: prefix damaged");
+                assert!(
+                    got_path[2..].iter().all(|&id| id == -1),
+                    "{label}: failed tail must be -1, got {:?}",
+                    &got_path[2..]
+                );
+                for pos in 2..length {
+                    for k in 0..width {
+                        assert_eq!(
+                            got_q[pos * width + k].to_bits(),
+                            0.0f32.to_bits(),
+                            "{label}: failed tail q[{pos},{k}] must be exact 0.0"
+                        );
+                    }
+                }
+                for idx in 0..(2 * width) {
+                    assert!(
+                        (got_q[idx] - want_q[idx]).abs() <= 1e-6,
+                        "{label}: prefix q[{idx}] mismatch"
+                    );
+                }
+            }
+        }
+    }
 }

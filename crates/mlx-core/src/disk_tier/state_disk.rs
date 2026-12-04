@@ -239,6 +239,7 @@ pub(crate) struct PollOutcome {
 pub(crate) struct EngineTickOutcome {
     pub(crate) progressed: bool,
     pub(crate) resync: bool,
+    pub(crate) chain_enqueued: usize,
     pub(crate) state_landed_ok: u64,
     pub(crate) invalidations: u64,
     pub(crate) offload_failures: u64,
@@ -283,6 +284,7 @@ pub(crate) struct PersistStep {
     pub(crate) status: PersistStatus,
     pub(crate) staged: bool,
     pub(crate) resync: bool,
+    pub(crate) chain_enqueued: usize,
     pub(crate) invalidations: u64,
     pub(crate) offload_failures: u64,
 }
@@ -635,8 +637,15 @@ pub(crate) trait StateDiskCodec {
     /// Whether [`StateDiskEngine::chain_step`] breaks immediately when the
     /// block writer has no room or once `deadline` elapses after enqueuing a
     /// block. Models that allow a reclaim chain to wait for block room up to
-    /// `deadline` (e.g. Qwen3.5) leave this `false`; Inkling2 sets `true`.
+    /// `deadline` (e.g. Qwen3.5) leave this `false`; Inkling2 also leaves this
+    /// `false` and bounds per-tick work via [`Self::MAX_CHAIN_CAPTURES_PER_TICK`].
     const STOP_CHAIN_AT_DEADLINE: bool = false;
+
+    /// Optional cap on how many KV blocks `chain_step` may capture and enqueue
+    /// in a single tick once `deadline` has already elapsed (`Instant::now() >= deadline`).
+    /// Keeps `Tick::Full` bounded when `STOP_CHAIN_AT_DEADLINE == false` while
+    /// allowing `flush()` (future deadline) to drain without throttling.
+    const MAX_CHAIN_CAPTURES_PER_TICK: Option<usize> = None;
 
     /// Key of `entry`'s state object on `tier`. Defaults to the last whole-block
     /// key in `ColdGroup::DFlash2State`.
@@ -1906,6 +1915,26 @@ impl<C: StateDiskCodec> StateDiskEngine<C> {
         out
     }
 
+    /// Whether `chain_step` currently has an active cursor or at least one
+    /// non-backed-off entry whose KV chain is still owed to disk.
+    pub(crate) fn has_ready_chain_work(
+        &self,
+        store: &HybridStateStore<C::State>,
+        now: Instant,
+    ) -> bool {
+        if self.tier.is_closed() {
+            return false;
+        }
+        self.chain.as_ref().is_some_and(|cursor| {
+            store
+                .get(cursor.id)
+                .is_some_and(|entry| entry.disk().is_some_and(|copy| copy.chain_owed))
+        }) || store.entries().any(|entry| {
+            entry.disk().is_some_and(|copy| copy.chain_owed)
+                && !self.verify_backed_off(entry.id(), now)
+        })
+    }
+
     /// Splash `Cache::persist` for the chain under a disk state, on the model
     /// thread: a reclaim's chain (the cursor's, else the oldest), else the
     /// cursor's copy ahead, else the oldest owed chain.
@@ -1914,6 +1943,16 @@ impl<C: StateDiskCodec> StateDiskEngine<C> {
         store: &mut HybridStateStore<C::State>,
         kv: &KvPoolHandle,
         deadline: Instant,
+    ) -> EngineChainStep {
+        self.chain_step_with_cap(store, kv, deadline, C::MAX_CHAIN_CAPTURES_PER_TICK)
+    }
+
+    pub(crate) fn chain_step_with_cap(
+        &mut self,
+        store: &mut HybridStateStore<C::State>,
+        kv: &KvPoolHandle,
+        deadline: Instant,
+        max_captures_at_deadline: Option<usize>,
     ) -> EngineChainStep {
         let mut out = EngineChainStep::default();
         self.verify_backoff.retain(|&id, _| {
@@ -2031,6 +2070,11 @@ impl<C: StateDiskCodec> StateDiskEngine<C> {
                         failed = true;
                         break 'walk;
                     }
+                    if max_captures_at_deadline.is_some_and(|cap| out.step.enqueued >= cap)
+                        && Instant::now() >= deadline
+                    {
+                        break 'walk;
+                    }
                     if !manager.has_block_room()
                         && (C::STOP_CHAIN_AT_DEADLINE || Instant::now() >= deadline)
                     {
@@ -2063,7 +2107,11 @@ impl<C: StateDiskCodec> StateDiskEngine<C> {
                             cursor.in_flight.insert(key);
                             in_flight = true;
                             out.step.enqueued += 1;
-                            if C::STOP_CHAIN_AT_DEADLINE && Instant::now() >= deadline {
+                            if (C::STOP_CHAIN_AT_DEADLINE
+                                || max_captures_at_deadline
+                                    .is_some_and(|cap| out.step.enqueued >= cap))
+                                && Instant::now() >= deadline
+                            {
                                 break 'walk;
                             }
                         }
@@ -2142,6 +2190,16 @@ impl<C: StateDiskCodec> StateDiskEngine<C> {
         kv: Option<&KvPoolHandle>,
         tick: Tick,
     ) -> EngineTickOutcome {
+        self.tick_with_chain_cap(store, kv, tick, None)
+    }
+
+    pub(crate) fn tick_with_chain_cap(
+        &mut self,
+        store: &mut HybridStateStore<C::State>,
+        kv: Option<&KvPoolHandle>,
+        tick: Tick,
+        chain_cap_override: Option<usize>,
+    ) -> EngineTickOutcome {
         let mut out = EngineTickOutcome::default();
         let first = self.poll_offload(store);
         out.progressed |= first.landed;
@@ -2160,10 +2218,12 @@ impl<C: StateDiskCodec> StateDiskEngine<C> {
         };
         if let Some(deadline) = deadline {
             if let Some(kv) = kv {
-                let step = self.chain_step(store, kv, deadline);
+                let cap = chain_cap_override.or(C::MAX_CHAIN_CAPTURES_PER_TICK);
+                let step = self.chain_step_with_cap(store, kv, deadline, cap);
                 let settled = step.step.landed_all || step.step.failed;
                 out.progressed |= settled;
                 out.resync |= settled;
+                out.chain_enqueued += step.step.enqueued;
                 out.invalidations += step.invalidations;
                 out.offload_failures += step.offload_failures;
                 out.record_chain_failed(step.failed_id);
@@ -2229,10 +2289,23 @@ impl<C: StateDiskCodec> StateDiskEngine<C> {
         head: bool,
         ctx: C::EncodeCtx<'_>,
     ) -> PersistStep {
+        self.persist_with_chain_cap(store, kv, id, head, ctx, None)
+    }
+
+    pub(crate) fn persist_with_chain_cap(
+        &mut self,
+        store: &mut HybridStateStore<C::State>,
+        kv: Option<&KvPoolHandle>,
+        id: EntryId,
+        head: bool,
+        ctx: C::EncodeCtx<'_>,
+        chain_cap_override: Option<usize>,
+    ) -> PersistStep {
         let mut result = PersistStep {
             status: PersistStatus::Refused,
             staged: false,
             resync: false,
+            chain_enqueued: 0,
             invalidations: 0,
             offload_failures: 0,
         };
@@ -2364,9 +2437,13 @@ impl<C: StateDiskCodec> StateDiskEngine<C> {
             self.chain = Some(self.new_chain_cursor(id, entry, copy.key, room));
         }
         let step = match kv {
-            Some(kv) => self.chain_step(store, kv, Instant::now()),
+            Some(kv) => {
+                let cap = chain_cap_override.or(C::MAX_CHAIN_CAPTURES_PER_TICK);
+                self.chain_step_with_cap(store, kv, Instant::now(), cap)
+            }
             None => EngineChainStep::default(),
         };
+        result.chain_enqueued = step.step.enqueued;
         result.invalidations += step.invalidations;
         result.offload_failures += step.offload_failures;
         result.resync |= step.step.failed || step.step.landed_all;
@@ -2680,6 +2757,41 @@ impl WriteBehind {
             .and_then(|point| (!stalled).then_some(point.due))
     }
 
+    /// Earliest waiting point not currently in use, regardless of `Stop::Stalled`
+    /// (so throttled CUDA active ticks still observe due work waiting to start or settle).
+    pub(crate) fn next_due_entry<S: StateBytes>(
+        &self,
+        store: &HybridStateStore<S>,
+        persistent: bool,
+    ) -> Option<(EntryId, f64)> {
+        self.waiting
+            .iter()
+            .find(|point| !point_in_use(store, persistent, point.id))
+            .map(|point| (point.id, point.due))
+    }
+
+    /// Whether `step` needs to run to enable `copying` or clear a prior
+    /// `Stop::ClaimWaiting` / `Stop::Covered` so `next_wakeup` arms for queued
+    /// points even before the earliest point falls due.
+    pub(crate) fn needs_step_to_arm_wakeup<S: StateBytes>(
+        &self,
+        store: &HybridStateStore<S>,
+        persistent: bool,
+        demand_bytes: u64,
+    ) -> bool {
+        if !(persistent || demand_bytes > 0) {
+            return false;
+        }
+        let needs_state_refresh = !self.copying
+            || self.stopped == Stop::ClaimWaiting
+            || (!persistent && self.stopped == Stop::Covered && demand_bytes > self.demand_bytes);
+        needs_state_refresh
+            && self
+                .waiting
+                .iter()
+                .any(|point| !point_in_use(store, persistent, point.id))
+    }
+
     /// Splash `WriteBehind::published`: queues an ordinary point published or
     /// reused `tokens` deep at `now`. Persistent prompt heads (`head && persistent`)
     /// are queued even below `MINIMUM_TOKENS` and survive superseding turns.
@@ -2942,7 +3054,7 @@ mod tests {
         );
         assert!(store.get(head_id).unwrap().disk().is_some());
 
-        // 3. Verify `WriteBehind::step` forwards `(id, head)` accurately.
+        // 3. Verify `WriteBehind::step` forwards `(id, head)` accurately (oldest due first / FIFO).
         let mut seen = Vec::new();
         wb.step(
             &mut seen,
@@ -6112,5 +6224,283 @@ mod tests {
         assert_eq!(engine.next_verify_retry_at(&store), None);
 
         let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    struct CappedCodec;
+
+    impl StateDiskCodec for CappedCodec {
+        type State = DummyState;
+        type EncodeCtx<'a> = ();
+
+        const STOP_CHAIN_AT_DEADLINE: bool = false;
+        const MAX_CHAIN_CAPTURES_PER_TICK: Option<usize> = Some(3);
+
+        fn encode_into(
+            &self,
+            _ctx: (),
+            _spans: &[u64],
+            _entry: &Entry<DummyState>,
+            _state: &DummyState,
+            into: &mut [u8],
+        ) -> Option<u32> {
+            into.fill(0x5A);
+            Some(0)
+        }
+
+        fn adopt_copy(&self, spans: &[u64], _label: &ColdStateLabel) -> Option<(u64, u32)> {
+            Some((spans.iter().sum(), 0))
+        }
+    }
+
+    #[test]
+    fn chain_step_respects_max_captures_per_tick_at_deadline_and_drains_past_cap_on_future_deadline()
+     {
+        let block_size = 16u32;
+        let total_blocks = 8u32;
+        let (pool, _cfg) = test_kv_pool(16, block_size);
+        let blk_bytes = probe_kv_block_disk_bytes(&pool, block_size);
+
+        let temp_root =
+            std::env::temp_dir().join(format!("state-disk-chain-cap-{}", uuid::Uuid::new_v4()));
+        let cache_dir = temp_root.join("cache");
+        std::fs::create_dir_all(&cache_dir).expect("create cache dir");
+
+        let fp = ColdCacheFingerprint::from_components([b"state-disk-chain-cap".as_slice()]);
+        let id_fn = move || {
+            Some(PersistentIdentity {
+                namespace: fp.to_hex()[..32].to_string(),
+                state: fp,
+                kv: fp,
+            })
+        };
+        let opts = DiskTierOptions {
+            cache_disk: CacheDisk::Bytes(64u64 << 20),
+            persistent: true,
+            cache_dir: Some(cache_dir),
+            temp_root: Some(temp_root.clone()),
+        };
+        let tier = open_disk_tier(&opts, id_fn, 256).expect("open persistent tier");
+        let mut engine = StateDiskEngine::new(
+            Arc::clone(&tier),
+            vec![256],
+            "dummy:v1".to_string(),
+            blk_bytes,
+            CappedCodec,
+        )
+        .expect("engine");
+
+        let mut store = HybridStateStore::<DummyState>::new(block_size);
+        let tokens: Vec<u32> = (500u32..500u32 + total_blocks * block_size).collect();
+        let id = store
+            .insert(
+                Lineage::text(&tokens, 0),
+                DummyState(256),
+                StateClass::Ordinary,
+            )
+            .expect("insert entry")
+            .id;
+
+        let alloc = Arc::new(Mutex::new(BlockAllocator::new(16, 16, block_size)));
+        let _pins = seed_cached_blocks(&pool, &alloc, &tokens, block_size);
+        let kv = KvPoolHandle {
+            pool: Arc::clone(&pool),
+            allocator: Arc::clone(&alloc),
+        };
+
+        // 1. Stage ONLY the state blob (pass `kv: None`) and wait for it to land so all 8 KV
+        //    blocks remain owed while the writer queue is completely free.
+        let started = engine.persist(&mut store, None, id, true, ());
+        assert_eq!(started.status, PersistStatus::Started);
+        let wait_dl = Instant::now() + Duration::from_secs(5);
+        while engine.writing() {
+            assert!(engine.await_landing(wait_dl));
+            let _ = engine.poll_offload(&mut store);
+        }
+        assert!(
+            store
+                .get(id)
+                .and_then(Entry::disk)
+                .is_some_and(|c| c.landed && c.chain_owed),
+            "state blob must have landed with full KV chain still owed"
+        );
+        assert!(tier.manager.has_block_room());
+
+        // 2. With `deadline = Instant::now()`, `chain_step` must enqueue at most
+        //    `MAX_CHAIN_CAPTURES_PER_TICK` (3) blocks even though writer slots stay free.
+        let capped = engine.chain_step(&mut store, &kv, Instant::now());
+        assert_eq!(
+            capped.step.enqueued, 3,
+            "elapsed deadline must stop chain_step at MAX_CHAIN_CAPTURES_PER_TICK"
+        );
+        assert!(!capped.step.landed_all && !capped.step.failed);
+
+        // Drain those 3 blocks so 5 blocks (> cap 3) remain owed and writer slots are free again.
+        assert!(tier.manager.drain(Duration::from_secs(5)));
+        let _ = engine.poll_offload(&mut store);
+        assert!(tier.manager.has_block_room());
+
+        // 3. With a future deadline (e.g. `flush()`), `chain_step` must drain all 5 remaining
+        //    blocks in a single tick without throttling at the cap.
+        let unthrottled =
+            engine.chain_step(&mut store, &kv, Instant::now() + Duration::from_secs(5));
+        assert_eq!(
+            unthrottled.step.enqueued, 5,
+            "future deadline must enqueue all remaining blocks past MAX_CHAIN_CAPTURES_PER_TICK"
+        );
+        assert!(!unthrottled.step.failed);
+
+        assert!(tier.manager.drain(Duration::from_secs(5)));
+        let _ = engine.poll_offload(&mut store);
+        let done = engine.chain_step(&mut store, &kv, Instant::now());
+        assert!(done.step.landed_all && !done.step.failed);
+        assert!(
+            store
+                .get(id)
+                .and_then(Entry::disk)
+                .is_some_and(|c| c.landed && !c.chain_owed)
+        );
+
+        let _ = tier.close(Instant::now() + Duration::from_secs(5));
+        let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn write_behind_step_drains_due_points_oldest_first_skipping_in_use_and_stopping_at_future() {
+        let mut store = HybridStateStore::<DummyState>::new(16);
+        let insert = |store: &mut HybridStateStore<DummyState>, base: u32| -> EntryId {
+            let tokens: Vec<u32> = (base..base + 32).collect();
+            store
+                .insert(
+                    Lineage::text(&tokens, 0),
+                    DummyState(64),
+                    StateClass::Ordinary,
+                )
+                .expect("insert")
+                .id
+        };
+        let p_in_use = insert(&mut store, 100);
+        let p_old = insert(&mut store, 200);
+        let p_mid = insert(&mut store, 300);
+        let p_future = insert(&mut store, 400);
+
+        let mut wb = WriteBehind::new(true);
+        wb.record_published(&store, true, true, p_in_use, 32, 0.0, false); // due at 10.0
+        wb.record_published(&store, true, true, p_old, 32, 1.0, false); // due at 11.0
+        wb.record_published(&store, true, true, p_mid, 32, 2.0, false); // due at 12.0
+        wb.record_published(&store, true, true, p_future, 32, 15.0, false); // due at 25.0
+        assert_eq!(wb.snapshot().waiting, 4);
+
+        // 1. At t = 20.0: `p_in_use` is skipped, so the oldest eligible due point is `p_old`.
+        //    If `p_old` stalls (`Started`), `p_mid` must wait behind it.
+        let mut seen = Vec::new();
+        let settled = wb.step(
+            &mut seen,
+            20.0,
+            0,
+            false,
+            true,
+            |_, id| id == p_in_use,
+            |_, _| true,
+            |log, id, _| {
+                log.push(id);
+                PersistStatus::Started
+            },
+        );
+        assert!(!settled);
+        assert_eq!(
+            seen,
+            vec![p_old],
+            "oldest due non-in-use point must run first"
+        );
+        assert_eq!(wb.stopped(), Stop::Stalled);
+        assert_eq!(wb.snapshot().waiting, 4);
+
+        // 2. Once `persist` settles points immediately, due points drain oldest-first (`p_old`
+        //    before `p_mid`), while `p_in_use` and `p_future` remain queued.
+        seen.clear();
+        let settled = wb.step(
+            &mut seen,
+            20.0,
+            0,
+            false,
+            true,
+            |_, id| id == p_in_use,
+            |_, _| true,
+            |log, id, _| {
+                log.push(id);
+                PersistStatus::Durable
+            },
+        );
+        assert!(settled);
+        assert_eq!(seen, vec![p_old, p_mid]);
+        assert_eq!(wb.stopped(), Stop::None);
+        assert_eq!(wb.snapshot().durable, 2);
+        assert_eq!(wb.snapshot().waiting, 2);
+    }
+
+    #[test]
+    fn write_behind_step_does_not_starve_older_persistent_head_under_continuous_arrivals() {
+        let mut store = HybridStateStore::<DummyState>::new(16);
+        let insert = |store: &mut HybridStateStore<DummyState>, base: u32| -> EntryId {
+            let tokens: Vec<u32> = (base..base + 32).collect();
+            store
+                .insert(
+                    Lineage::text(&tokens, 0),
+                    DummyState(64),
+                    StateClass::Ordinary,
+                )
+                .expect("insert")
+                .id
+        };
+        let older_head = insert(&mut store, 100);
+        let initial_newer = insert(&mut store, 200);
+
+        let mut wb = WriteBehind::new(true);
+        // Queue an older persistent prompt head followed by a newer point.
+        wb.record_published(&store, true, true, older_head, 32, 0.0, true); // due at 10.0
+        wb.record_published(&store, true, true, initial_newer, 32, 1.0, false); // due at 11.0
+
+        // Simulate a 1-slot writer that settles at most one point per tick (returning `Busy`
+        // for any second attempt in the same tick) while a brand-new point keeps arriving
+        // every tick and becoming due. Under newest-first order, `older_head` would starve
+        // indefinitely; under FIFO publication order, it lands immediately.
+        let mut landed: Vec<(EntryId, bool)> = Vec::new();
+        for tick in 0..8u32 {
+            let publish_t = 2.0 + tick as f64;
+            let arrival = insert(&mut store, 300 + tick * 64);
+            wb.record_published(&store, true, true, arrival, 32, publish_t, false);
+
+            let now = publish_t + DELAY_SECONDS;
+            let mut slot_used = false;
+            wb.step(
+                &mut landed,
+                now,
+                0,
+                false,
+                true,
+                |_, _| false,
+                |_, _| true,
+                |log, id, head| {
+                    if slot_used {
+                        PersistStatus::Busy
+                    } else {
+                        slot_used = true;
+                        log.push((id, head));
+                        PersistStatus::Durable
+                    }
+                },
+            );
+        }
+
+        assert_eq!(
+            landed.first().copied(),
+            Some((older_head, true)),
+            "older due persistent prompt head must land first instead of starving behind newer arrivals"
+        );
+        assert_eq!(
+            landed.get(1).copied(),
+            Some((initial_newer, false)),
+            "subsequent due points must continue draining in FIFO publication order"
+        );
     }
 }

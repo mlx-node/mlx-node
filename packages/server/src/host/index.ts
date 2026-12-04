@@ -67,6 +67,7 @@ import {
   findExternalInkling2DFlash2Draft,
   findExternalQwen4DFlash2Draft,
   findHy4Dfly2Draft,
+  isDFlash2Companion,
 } from '@mlx-node/lm/draft-companion';
 import { familyDataFor, filterFamilyLoadOptions } from '@mlx-node/lm/family-data';
 import { discoverRerankers, type DiscoveredReranker } from '@mlx-node/rerank/catalog';
@@ -607,11 +608,16 @@ export async function createInferenceHost(opts: InferenceHostOptions = {}): Prom
     const autoDraftModelPath =
       externalAutoDraft ??
       (autoDraftSupported && resolvedPath !== path
-        ? entry.modelType === 'hy_v4_flash'
-          ? findHy4Dfly2Draft(path, modelsDir)
-          : entry.modelType === 'qwen4_exp'
-            ? findDFlash2Draft(path, 'qwen4_exp', modelsDir)
-            : undefined
+        ? entry.modelType === 'inkling2'
+          ? (() => {
+              const discovered = findDFlash2Draft(path, 'inkling2', modelsDir);
+              return discovered !== undefined && isDFlash2Companion(discovered) ? discovered : undefined;
+            })()
+          : entry.modelType === 'hy_v4_flash'
+            ? findHy4Dfly2Draft(path, modelsDir)
+            : entry.modelType === 'qwen4_exp'
+              ? findDFlash2Draft(path, 'qwen4_exp', modelsDir)
+              : undefined
         : undefined);
     // A muse_glimmer .gguf resolve leased the prepared asset dir; that
     // reference is this attempt's. A successful load keeps the lazy

@@ -2,7 +2,7 @@ R"cuda(
 #include <cuda_bf16.h>
 
 // High-bandwidth BF16 x row-major affine 4-bit (group_size=64, BF16 scales/biases)
-// GEMM for small M (1..=8), K >= 1024 (K % 256 == 0), N > 0 (N % 16 == 0).
+// GEMM for small M (1..=32, M_TILES in 1..=4), K >= 1024 (K % 256 == 0), N > 0 (N % 16 == 0).
 // Grid: dim3(N / 16), Block: dim3(32, 8).
 // Each CTA computes 16 output rows x M batch rows via 8-warp split-K over 128-weight
 // chunks (2 groups of 64). Weights stream via 128-bit ld.global.cs (cache-streaming)
@@ -104,10 +104,11 @@ __device__ __forceinline__ void aq4_mma_group64(
   }
 }
 
+template <int M_TILES>
 __device__ __forceinline__ void aq4_process_chunk128(
     int ch, const uint4& wl0, const uint4& wl1, unsigned int sb_raw,
-    const uint4* __restrict__ x_row_u4, bool valid_m,
-    int g, int t, bool is_hi, float total[4]) {
+    const uint4* __restrict__ x_base_u4, size_t x_stride_u4, int M,
+    int g, int t, bool is_hi, float total[M_TILES][4]) {
   // Exchange half-chunks between t in {0,1} and t in {2,3} so all 4 lanes in
   // group g hold Group 0 (k=0..63) then Group 1 (k=64..127) in permutation
   // t_perm = ((t & 1) << 1) | (t >> 1).
@@ -121,41 +122,56 @@ __device__ __forceinline__ void aq4_process_chunk128(
   const unsigned int s1_raw = __shfl_sync(0xffffffffu, sb_raw, g * 4 + 2);
   const unsigned int b1_raw = __shfl_sync(0xffffffffu, sb_raw, g * 4 + 3);
 
-  uint4 x_lo, x_hi;
-  float xsum_c0, xsum_c1;
-  float d0, d1, d2, d3;
-
-  // Group 0
-  aq4_load_x_group64(x_row_u4, ch * 16, valid_m, t, x_lo, x_hi, xsum_c0, xsum_c1);
-  aq4_mma_group64(
-      is_hi ? r0_sw0 : wl0.x, is_hi ? r0_sw1 : wl0.y,
-      is_hi ? r1_sw0 : wl1.x, is_hi ? r1_sw1 : wl1.y,
-      x_lo, x_hi, d0, d1, d2, d3);
-
   const float2 sc0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&s0_raw));
   const float2 bi0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&b0_raw));
   const float2 sc1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&s1_raw));
   const float2 bi1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&b1_raw));
 
-  total[0] = fmaf(sc0.x, d0, fmaf(bi0.x, xsum_c0, total[0]));
-  total[1] = fmaf(sc0.x, d1, fmaf(bi0.x, xsum_c1, total[1]));
-  total[2] = fmaf(sc1.x, d2, fmaf(bi1.x, xsum_c0, total[2]));
-  total[3] = fmaf(sc1.x, d3, fmaf(bi1.x, xsum_c1, total[3]));
+  uint4 x_lo, x_hi;
+  float xsum_c0, xsum_c1;
+  float d0, d1, d2, d3;
+
+  // Group 0
+  const unsigned int g0_r0_w0 = is_hi ? r0_sw0 : wl0.x;
+  const unsigned int g0_r0_w1 = is_hi ? r0_sw1 : wl0.y;
+  const unsigned int g0_r1_w0 = is_hi ? r1_sw0 : wl1.x;
+  const unsigned int g0_r1_w1 = is_hi ? r1_sw1 : wl1.y;
+#pragma unroll
+  for (int mt = 0; mt < M_TILES; ++mt) {
+    const int m_idx = mt * 8 + g;
+    const bool valid_m = (m_idx < M);
+    const uint4* xm_row_u4 =
+        x_base_u4 + static_cast<size_t>(valid_m ? m_idx : 0) * x_stride_u4;
+    aq4_load_x_group64(xm_row_u4, ch * 16, valid_m, t, x_lo, x_hi, xsum_c0, xsum_c1);
+    aq4_mma_group64(g0_r0_w0, g0_r0_w1, g0_r1_w0, g0_r1_w1, x_lo, x_hi, d0, d1, d2, d3);
+    total[mt][0] = fmaf(sc0.x, d0, fmaf(bi0.x, xsum_c0, total[mt][0]));
+    total[mt][1] = fmaf(sc0.x, d1, fmaf(bi0.x, xsum_c1, total[mt][1]));
+    total[mt][2] = fmaf(sc1.x, d2, fmaf(bi1.x, xsum_c0, total[mt][2]));
+    total[mt][3] = fmaf(sc1.x, d3, fmaf(bi1.x, xsum_c1, total[mt][3]));
+  }
 
   // Group 1
-  aq4_load_x_group64(x_row_u4, ch * 16 + 8, valid_m, t, x_lo, x_hi, xsum_c0, xsum_c1);
-  aq4_mma_group64(
-      is_hi ? wl0.z : r0_sw0, is_hi ? wl0.w : r0_sw1,
-      is_hi ? wl1.z : r1_sw0, is_hi ? wl1.w : r1_sw1,
-      x_lo, x_hi, d0, d1, d2, d3);
-
-  total[0] = fmaf(sc0.y, d0, fmaf(bi0.y, xsum_c0, total[0]));
-  total[1] = fmaf(sc0.y, d1, fmaf(bi0.y, xsum_c1, total[1]));
-  total[2] = fmaf(sc1.y, d2, fmaf(bi1.y, xsum_c0, total[2]));
-  total[3] = fmaf(sc1.y, d3, fmaf(bi1.y, xsum_c1, total[3]));
+  const unsigned int g1_r0_w0 = is_hi ? wl0.z : r0_sw0;
+  const unsigned int g1_r0_w1 = is_hi ? wl0.w : r0_sw1;
+  const unsigned int g1_r1_w0 = is_hi ? wl1.z : r1_sw0;
+  const unsigned int g1_r1_w1 = is_hi ? wl1.w : r1_sw1;
+#pragma unroll
+  for (int mt = 0; mt < M_TILES; ++mt) {
+    const int m_idx = mt * 8 + g;
+    const bool valid_m = (m_idx < M);
+    const uint4* xm_row_u4 =
+        x_base_u4 + static_cast<size_t>(valid_m ? m_idx : 0) * x_stride_u4;
+    aq4_load_x_group64(xm_row_u4, ch * 16 + 8, valid_m, t, x_lo, x_hi, xsum_c0, xsum_c1);
+    aq4_mma_group64(g1_r0_w0, g1_r0_w1, g1_r1_w0, g1_r1_w1, x_lo, x_hi, d0, d1, d2, d3);
+    total[mt][0] = fmaf(sc0.y, d0, fmaf(bi0.y, xsum_c0, total[mt][0]));
+    total[mt][1] = fmaf(sc0.y, d1, fmaf(bi0.y, xsum_c1, total[mt][1]));
+    total[mt][2] = fmaf(sc1.y, d2, fmaf(bi1.y, xsum_c0, total[mt][2]));
+    total[mt][3] = fmaf(sc1.y, d3, fmaf(bi1.y, xsum_c1, total[mt][3]));
+  }
 }
 
-extern "C" __global__ __launch_bounds__(256, 2) void mlx_node_affine_q4_g64_few(
+template <int M_TILES>
+__global__ __launch_bounds__(256, 2) void mlx_node_affine_q4_g64_few(
     const nv_bfloat16* __restrict__ x,
     const unsigned int* __restrict__ w,
     const nv_bfloat16* __restrict__ scales,
@@ -188,12 +204,17 @@ extern "C" __global__ __launch_bounds__(256, 2) void mlx_node_affine_q4_g64_few(
       (t == 2) ? (reinterpret_cast<const unsigned int*>(scales) + static_cast<size_t>(r1) * s_stride_u2) :
                  (reinterpret_cast<const unsigned int*>(biases) + static_cast<size_t>(r1) * s_stride_u2);
 
-  const bool valid_m = (g < M);
-  const uint4* x_row_u4 =
-      reinterpret_cast<const uint4*>(x) + static_cast<size_t>(valid_m ? g : 0) * x_stride_u4 + t_perm * 2;
+  const uint4* x_base_u4 = reinterpret_cast<const uint4*>(x) + t_perm * 2;
 
   const int num_chunks = K >> 7;
-  float total[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  float total[M_TILES][4];
+#pragma unroll
+  for (int mt = 0; mt < M_TILES; ++mt) {
+    total[mt][0] = 0.0f;
+    total[mt][1] = 0.0f;
+    total[mt][2] = 0.0f;
+    total[mt][3] = 0.0f;
+  }
 
   if (warp < num_chunks) {
     uint4 wl0 = aq4_ld_cs_u4(w0_u4 + static_cast<size_t>(warp) * 4);
@@ -208,8 +229,8 @@ extern "C" __global__ __launch_bounds__(256, 2) void mlx_node_affine_q4_g64_few(
         n_wl1 = aq4_ld_cs_u4(w1_u4 + static_cast<size_t>(ch + 8) * 4);
         n_sb = sb_ptr[ch + 8];
       }
-      aq4_process_chunk128(
-          ch, wl0, wl1, sb_raw, x_row_u4, valid_m, g, t, is_hi, total);
+      aq4_process_chunk128<M_TILES>(
+          ch, wl0, wl1, sb_raw, x_base_u4, x_stride_u4, M, g, t, is_hi, total);
       wl0 = n_wl0;
       wl1 = n_wl1;
       sb_raw = n_sb;
@@ -217,28 +238,37 @@ extern "C" __global__ __launch_bounds__(256, 2) void mlx_node_affine_q4_g64_few(
   }
 
   __shared__ float smem[8][8][16];
-  smem[warp][2 * t][g] = total[0];
-  smem[warp][2 * t + 1][g] = total[1];
-  smem[warp][2 * t][g + 8] = total[2];
-  smem[warp][2 * t + 1][g + 8] = total[3];
-  __syncthreads();
-
   const int tid = warp * 32 + lane;
-  if (tid < M * 8) {
-    const int m = tid >> 3;
-    const int c2 = tid & 7;
-    const int n0 = c2 * 2;
-    const int n1 = n0 + 1;
-    float sum0 = 0.0f;
-    float sum1 = 0.0f;
+  __nv_bfloat162* out_b2 = reinterpret_cast<__nv_bfloat162*>(out);
 #pragma unroll
-    for (int ww = 0; ww < 8; ++ww) {
-      sum0 += smem[ww][m][n0];
-      sum1 += smem[ww][m][n1];
+  for (int mt = 0; mt < M_TILES; ++mt) {
+    if (mt > 0) {
+      __syncthreads();
     }
-    __nv_bfloat162* out_b2 = reinterpret_cast<__nv_bfloat162*>(out);
-    out_b2[static_cast<size_t>(m) * (static_cast<size_t>(N) >> 1) +
-           (static_cast<size_t>(row0) >> 1) + c2] = __floats2bfloat162_rn(sum0, sum1);
+    smem[warp][2 * t][g] = total[mt][0];
+    smem[warp][2 * t + 1][g] = total[mt][1];
+    smem[warp][2 * t][g + 8] = total[mt][2];
+    smem[warp][2 * t + 1][g + 8] = total[mt][3];
+    __syncthreads();
+
+    const int m_base = mt * 8;
+    const int m_chunk = (M - m_base < 8) ? (M - m_base) : 8;
+    if (tid < m_chunk * 8) {
+      const int ml = tid >> 3;
+      const int m = m_base + ml;
+      const int c2 = tid & 7;
+      const int n0 = c2 * 2;
+      const int n1 = n0 + 1;
+      float sum0 = 0.0f;
+      float sum1 = 0.0f;
+#pragma unroll
+      for (int ww = 0; ww < 8; ++ww) {
+        sum0 += smem[ww][ml][n0];
+        sum1 += smem[ww][ml][n1];
+      }
+      out_b2[static_cast<size_t>(m) * (static_cast<size_t>(N) >> 1) +
+             (static_cast<size_t>(row0) >> 1) + c2] = __floats2bfloat162_rn(sum0, sum1);
+    }
   }
 }
 )cuda"

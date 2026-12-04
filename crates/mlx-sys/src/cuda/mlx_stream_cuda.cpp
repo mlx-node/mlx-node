@@ -133,6 +133,37 @@ bool mlx_cuda_compute_capability(int32_t* out_major, int32_t* out_minor) {
 #endif
 }
 
+// Query active CUDA device multiprocessor (SM) count without constructing a
+// primary context. Returns 0 on non-CUDA builds or when no CUDA GPU is visible.
+int32_t mlx_cuda_sm_count() {
+#ifdef MLX_NODE_CUDA_ENABLED
+  try {
+    int count = 0;
+    if (cudaGetDeviceCount(&count) != cudaSuccess || count <= 0) {
+      cudaGetLastError();
+      return 0;
+    }
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= count) {
+      cudaGetLastError();
+      dev = 0;
+    }
+    int val = 0;
+    if (cudaDeviceGetAttribute(&val, cudaDevAttrMultiProcessorCount, dev) ==
+            cudaSuccess &&
+        val > 0) {
+      return static_cast<int32_t>(val);
+    }
+    cudaGetLastError();
+    return 0;
+  } catch (...) {
+    return 0;
+  }
+#else
+  return 0;
+#endif
+}
+
 // Query dynamic free GPU memory (NVML-first on discrete CUDA via MLX device_info;
 // falls back to cudaMemGetInfo when NVML only reports a WDDM dedicated carveout
 // on integrated/unified GPUs like RTX Spark N1X). Returns 0 on success, -1 otherwise.

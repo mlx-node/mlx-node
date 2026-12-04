@@ -66,6 +66,30 @@ use crate::models::qwen3_5::dflash2::{DFlash2TargetShape, load_dflash2, read_dfl
 
 const FAMILY_NAME: &str = "inkling2";
 
+/// Minimal warmup prefill slice rows for non-Metal (CUDA) loads: exercises
+/// multi-block prefill (`2 * block_size = 64`), batched decode widths, and
+/// optional speculative draft/verify without running the 56 Metal shader-bucket
+/// row classes (`pipelines=0, compile_ms=0.0` on CUDA).
+const INKLING2_CUDA_WARMUP_SLICE_ROWS: u32 = 64;
+
+/// Compute the host-RAM anchor cap for [`super::state_disk::Inkling2StateStore`]
+/// from planned concurrent decode lanes, dynamic engine headroom
+/// (`memory_plan.dynamic_budget_bytes`), and single-anchor blob size.
+///
+/// - Low-headroom hosts stay at the legacy `(lanes * 4).clamp(8, 32)` floor.
+/// - Generous-headroom hosts (e.g. 64–256 GB unified memory) scale up to ~8% of
+///   `dynamic_budget_bytes` (capped at `96` anchors) so multi-round concurrent
+///   turns stay hot in RAM without thrashing SSD spills, while the Governor
+///   still reclaims anchors on demand whenever KV or host memory tightens.
+fn planned_ram_state_cap(lanes: u32, dynamic_budget_bytes: u64, state_bytes: u64) -> usize {
+    let lane_floor = (lanes.max(1) as usize).saturating_mul(4).clamp(8, 32);
+    if state_bytes == 0 {
+        return lane_floor;
+    }
+    let budget_cap = ((dynamic_budget_bytes / 12) / state_bytes).min(usize::MAX as u64) as usize;
+    budget_cap.clamp(lane_floor, 96)
+}
+
 /// Load an Inkling2 / Inkling-2-Mini inner model from a directory or GGUF file path
 /// (including optional companion `mmproj-BF16.gguf` vision encoder and embedded tokenizer).
 ///
@@ -479,7 +503,16 @@ pub(crate) async fn load_model_with_options(
                     Some(model_id),
                 );
                 let max_chunk = pool_plan.max_chunk;
-                let ram_cap = (pool_plan.lanes.max(1) as usize * 4).clamp(8, 32);
+                let dynamic_budget_bytes = pool_plan.memory_plan.dynamic_budget_bytes;
+                let state_bytes = super::memory::state_blob_bytes_with_draft(
+                    &inner.config,
+                    pool_plan.kv_format,
+                    pool_plan.block_size,
+                    inner.dflash2.as_ref().map(|d| &d.config),
+                )
+                .unwrap_or(0);
+                let ram_cap =
+                    planned_ram_state_cap(pool_plan.lanes, dynamic_budget_bytes, state_bytes);
                 inner.memory_plan = Some(pool_plan.memory_plan);
                 inner.memory_registration = Some(guard);
                 inner.wired = Some(WiredResidency::new(WiredResidency::working_set_minus_pools));
@@ -549,8 +582,16 @@ pub(crate) async fn load_model_with_options(
                 weight_guard,
                 pool_guards,
             };
-            let (scheduler_state, warmup) =
-                crate::engine::warmup::serving_scheduler(inner, &progress, true)?;
+            let (scheduler_state, warmup) = if crate::accelerator::host_has_metal() {
+                crate::engine::warmup::serving_scheduler(inner, &progress, true)?
+            } else {
+                crate::engine::warmup::serving_scheduler_minimal(
+                    inner,
+                    &progress,
+                    true,
+                    INKLING2_CUDA_WARMUP_SLICE_ROWS,
+                )?
+            };
             meta.warmup = warmup;
             Ok((scheduler_state, meta))
         },
@@ -9785,5 +9826,33 @@ mod tests {
             false,
             Some("yes")
         ));
+    }
+
+    #[test]
+    fn planned_ram_state_cap_scales_with_headroom_and_preserves_low_ram_floor() {
+        // ~86.8 MiB per Inkling-2-Mini INT8+DFlash2 state anchor.
+        let state_bytes = 91_000_000u64;
+        let gib = 1u64 << 30;
+
+        // Low-RAM / tight VRAM hosts stay at the legacy `(lanes * 4).clamp(8, 32)` floor.
+        assert_eq!(planned_ram_state_cap(1, 4 * gib, state_bytes), 8);
+        assert_eq!(planned_ram_state_cap(2, 6 * gib, state_bytes), 8);
+        assert_eq!(planned_ram_state_cap(4, 12 * gib, state_bytes), 16);
+
+        // Zero state_bytes falls back safely to the lane floor without dividing by zero.
+        assert_eq!(planned_ram_state_cap(4, 100 * gib, 0), 16);
+        assert_eq!(planned_ram_state_cap(8, 200 * gib, 0), 32);
+
+        // Mid-sized unified-memory hosts scale proportionally above the floor.
+        let cap_40g = planned_ram_state_cap(4, 40 * gib, state_bytes);
+        assert!(
+            (32..=48).contains(&cap_40g),
+            "40 GiB dynamic headroom should scale smoothly above 16, got {cap_40g}"
+        );
+
+        // High-headroom hosts (e.g. 128 GB RTX Spark with ~103 GiB free, 256 GB Mac)
+        // scale up to the 96-anchor ceiling.
+        assert_eq!(planned_ram_state_cap(4, 103 * gib, state_bytes), 96);
+        assert_eq!(planned_ram_state_cap(8, 220 * gib, state_bytes), 96);
     }
 }
