@@ -192,6 +192,7 @@ import {
   requestTarget,
   accessOf,
   causeOutcome,
+  gmailCall,
   shellCommand,
   showableWhole,
   shownCut,
@@ -822,6 +823,8 @@ interface TurnRecord {
   model: ModelSwitch | null;
   /** Calls allowed in this turn since the user's last allow; Auto counts a call at its decision. */
   approvals: number;
+  /** Chat: `mlx_gmail` calls approved in this turn, apart from `approvals`. */
+  gmailApprovals: number;
   /** Goes up at each allow by the user: a count given back after it would be counted twice. */
   approvalEpoch: number;
   /** Chat only. */
@@ -1771,6 +1774,7 @@ export class AgentHost {
       recorded: null,
       model: null,
       approvals: 0,
+      gmailApprovals: 0,
       approvalEpoch: 0,
       capTimer: null,
       capLeft: null,
@@ -4536,9 +4540,13 @@ export class AgentHost {
     const decision = decideChatPermission(req, {
       sessionGuarded: session?.guarded === true && session.turn !== null,
       approvals: session?.turn?.approvals ?? 0,
+      gmailApprovals: session?.turn?.gmailApprovals ?? 0,
     });
     if (decision.kind === 'approve') {
-      if (session?.turn != null) session.turn.approvals += 1;
+      if (session?.turn != null) {
+        if (gmailCall(req) !== null) session.turn.gmailApprovals += 1;
+        else session.turn.approvals += 1;
+      }
       if (session?.ledgerDirty === true) this.saveLedger(session);
       return decision.answer;
     }

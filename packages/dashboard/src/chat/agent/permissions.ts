@@ -30,6 +30,9 @@ import { visibleText } from './visible-text.js';
 /** Approvals per Chat turn (web calls and wrong guesses together); the next request ends the turn as `tool-loop`. */
 export const CHAT_PERMISSIONS_PER_TURN_MAX = 8;
 
+/** `mlx_gmail` calls per Chat turn, counted apart: one search and a read per thread passes 8 on an ordinary inbox. */
+export const CHAT_GMAIL_CALLS_PER_TURN_MAX = 32;
+
 export type PermissionAnswer = { outcome: 'selected'; optionId: string } | { outcome: 'cancelled' };
 
 /** Why the host ended or will end a turn; mapped to the outcome when the prompt reply arrives. */
@@ -71,8 +74,10 @@ export type ChatPermissionDecision =
 export interface ChatPermissionContext {
   /** The request names a Chat session of this host whose guard passed. */
   sessionGuarded: boolean;
-  /** Approvals already given in this turn. */
+  /** Approvals already given in this turn, `mlx_gmail` calls excepted. */
   approvals: number;
+  /** `mlx_gmail` calls already approved in this turn. */
+  gmailApprovals: number;
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -182,7 +187,10 @@ export function decideChatPermission(req: PermissionRequest, ctx: ChatPermission
   }
   const call = webCallShape(req);
   if (call === null) return refuse('tool-refused', 3);
-  if (ctx.approvals >= CHAT_PERMISSIONS_PER_TURN_MAX) {
+  const spent = (GMAIL_TOOL_KEYS as readonly string[]).includes(call.toolName)
+    ? ctx.gmailApprovals >= CHAT_GMAIL_CALLS_PER_TURN_MAX
+    : ctx.approvals >= CHAT_PERMISSIONS_PER_TURN_MAX;
+  if (spent) {
     return { kind: 'cancel', answer: CANCELLED, cause: 'tool-loop', cancelTurn: true, row: 4 };
   }
   if (call.toolName === 'mlx_web__web_fetch' && call.input.kind === 'unreadable') {

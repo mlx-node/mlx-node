@@ -9,7 +9,13 @@ import { describe, expect, it } from 'vite-plus/test';
 import { readPermissionRequest, type PermissionRequest } from '../src/chat/acp/messages.js';
 import { workInherited } from '../src/chat/agent/env.js';
 import { checkSession, type GuardInput } from '../src/chat/agent/guard.js';
-import { decideChatPermission, gmailCall, workGmailAnswer } from '../src/chat/agent/permissions.js';
+import {
+  CHAT_GMAIL_CALLS_PER_TURN_MAX,
+  CHAT_PERMISSIONS_PER_TURN_MAX,
+  decideChatPermission,
+  gmailCall,
+  workGmailAnswer,
+} from '../src/chat/agent/permissions.js';
 import {
   chatSessionParams,
   GMAIL_CHAT_RULES,
@@ -155,12 +161,23 @@ describe('the Chat guard', () => {
 
 describe('permissions', () => {
   it('Chat approves the three Gmail tools in both shapes', () => {
-    const ctx = { sessionGuarded: true, approvals: 0 };
+    const ctx = { sessionGuarded: true, approvals: 0, gmailApprovals: 0 };
     for (const name of GMAIL_TOOL_KEYS) {
       expect(decideChatPermission(direct(name, { query: 'x' }), ctx)).toMatchObject({ kind: 'approve' });
       expect(decideChatPermission(useTool(name, { query: 'x' }), ctx)).toMatchObject({ kind: 'approve' });
     }
     expect(decideChatPermission(direct('mlx_gmail__gmail_send', { to: 'x' }), ctx)).toMatchObject({ kind: 'reject' });
+  });
+
+  it('Chat counts Gmail calls apart from web calls, with their own cap', () => {
+    const read = direct('mlx_gmail__gmail_read', { threadId: 't1' });
+    const web = direct('mlx_web__web_search', { query: 'x' });
+    const ctx = { sessionGuarded: true, approvals: CHAT_PERMISSIONS_PER_TURN_MAX, gmailApprovals: 0 };
+    expect(decideChatPermission(read, ctx)).toMatchObject({ kind: 'approve' });
+    expect(decideChatPermission(web, ctx)).toMatchObject({ kind: 'cancel', cause: 'tool-loop' });
+    const full = { sessionGuarded: true, approvals: 0, gmailApprovals: CHAT_GMAIL_CALLS_PER_TURN_MAX };
+    expect(decideChatPermission(read, full)).toMatchObject({ kind: 'cancel', cause: 'tool-loop' });
+    expect(decideChatPermission(web, full)).toMatchObject({ kind: 'approve' });
   });
 
   it('Work allows a Gmail call with no card only for a session that has mlx_gmail', () => {
