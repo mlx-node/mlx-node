@@ -1264,11 +1264,16 @@ jobs:
       # the PLATFORM directory (out/Portato-darwin-arm64) and puts the bundle
       # inside it, so every hand-written `out/Portato.app` was one level too high
       # and this workflow could not get past its first gate.
+      # The Google client of Gmail goes into the bundle here and nowhere else (package.ts writes
+      # Contents/Resources/google-oauth.json). Without the two secrets the app still builds and Gmail
+      # reads as unavailable in this build.
       - name: Package and sign
         id: package
         env:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           APP_VERSION: ${{ steps.version.outputs.version }}
+          PORTATO_GOOGLE_CLIENT_ID: ${{ secrets.PORTATO_GOOGLE_CLIENT_ID }}
+          PORTATO_GOOGLE_CLIENT_SECRET: ${{ secrets.PORTATO_GOOGLE_CLIENT_SECRET }}
         run: |
           set -euo pipefail
           yarn oxnode packages/desktop/scripts/package.ts --sign --app-version "$APP_VERSION"

@@ -115,6 +115,8 @@ export interface ControlPanelEnvInput {
   windowsStore?: boolean;
   extraCaBundlePath?: string | null;
   desktopCli?: string;
+  /** Gmail's Google client from the bundle (`google-client.ts`); set over an inherited value. */
+  googleClient?: Record<string, string> | null;
 }
 
 function setEnvCaseInsensitive(env: Record<string, string>, key: string, value: string): void {
@@ -156,6 +158,7 @@ export function buildControlPanelEnv(input: ControlPanelEnvInput): Record<string
   if (input.desktopCli !== undefined) {
     setEnvCaseInsensitive(env, 'MLX_DESKTOP_CLI', input.desktopCli);
   }
+  for (const [key, value] of Object.entries(input.googleClient ?? {})) setEnvCaseInsensitive(env, key, value);
   return env;
 }
 

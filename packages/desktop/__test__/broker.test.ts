@@ -1067,3 +1067,43 @@ describe('the reveal message', () => {
     expect(revealTarget(`${ZIP}\u0000`, deps)).toEqual({ ok: false, why: 'shape' });
   });
 });
+
+describe('Gmail sign-in messages', () => {
+  const AUTH = 'https://accounts.google.com/o/oauth2/v2/auth?client_id=x&state=s';
+
+  function withGmail(): { h: ReturnType<typeof harness>; opened: string[]; focused: number[] } {
+    const h = harness();
+    const opened: string[] = [];
+    const focused: number[] = [];
+    h.deps.gmail = { open: (url) => opened.push(url), focus: () => focused.push(1) };
+    createControlPanelBroker(h.deps).attach(renderer());
+    return { h, opened, focused };
+  }
+
+  it('opens only the Google consent page and brings the window up', () => {
+    const { h, opened, focused } = withGmail();
+    h.spawns[0].say({ type: 'mlx-gmail', action: 'open', url: AUTH });
+    h.spawns[0].say({ type: 'mlx-gmail', action: 'focus' });
+    expect(opened).toEqual([AUTH]);
+    expect(focused).toEqual([1]);
+    expect(h.events.filter((e) => e.type === 'gmail-message-ignored')).toEqual([]);
+  });
+
+  it.each<[string, unknown]>([
+    ['another host', { type: 'mlx-gmail', action: 'open', url: 'https://evil.example.com/o/oauth2/v2/auth' }],
+    ['http', { type: 'mlx-gmail', action: 'open', url: 'http://accounts.google.com/o/oauth2/v2/auth' }],
+    ['another path', { type: 'mlx-gmail', action: 'open', url: 'https://accounts.google.com/logout' }],
+    [
+      'a user in the address',
+      { type: 'mlx-gmail', action: 'open', url: 'https://x@accounts.google.com/o/oauth2/v2/auth' },
+    ],
+    ['a key too many', { type: 'mlx-gmail', action: 'focus', url: AUTH }],
+    ['an unknown action', { type: 'mlx-gmail', action: 'send' }],
+  ])('drops and reports %s', (_name, message) => {
+    const { h, opened, focused } = withGmail();
+    h.spawns[0].say(message);
+    expect(opened).toEqual([]);
+    expect(focused).toEqual([]);
+    expect(h.events.filter((e) => e.type === 'gmail-message-ignored')).toHaveLength(1);
+  });
+});

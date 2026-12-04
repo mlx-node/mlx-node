@@ -59,6 +59,12 @@
  * {@link BrokerDeps.reveal} only from the live child, with exactly that shape, and only for an existing file directly in
  * the user's Downloads folder named `portato-debug-*.zip` ({@link revealTarget}); anything else is reported and dropped.
  *
+ * ## Gmail's sign-in
+ *
+ * Gmail's Connect posts `{type: 'mlx-gmail', action: 'open', url}` (only Google's consent page over https passes) and,
+ * once the sign-in is done, `{type: 'mlx-gmail', action: 'focus'}`. Handed to {@link BrokerDeps.gmail} only from the
+ * live child; anything else is reported and dropped.
+ *
  * Electron-free by construction: `MessageChannelMain`, `utilityProcess` and
  * `WebContents` all arrive through {@link BrokerDeps}, so every rule below is
  * reachable from a plain Node test. `control-panel-child.ts` is the Electron half and
@@ -72,6 +78,7 @@ import {
   PING_INTERVAL_MS,
   readAppUpdateMessage,
   readEngineMessage,
+  readGmailMessage,
   readRevealMessage,
   readPanelMessage,
   SLOW_CALL_RECORD_MS,
@@ -134,7 +141,9 @@ export type BrokerEvent =
   /** An `mlx-app-update` message whose shape or action is not known. Nothing was asked of the updater. */
   | { type: 'app-update-message-ignored'; action: string }
   /** An `mlx-reveal` message refused: its shape, its folder, its name, or no such file. Nothing was shown. */
-  | { type: 'reveal-message-ignored'; why: RevealRefusal };
+  | { type: 'reveal-message-ignored'; why: RevealRefusal }
+  /** An `mlx-gmail` message of another shape or address. Nothing was opened. */
+  | { type: 'gmail-message-ignored' };
 
 /**
  * Everything that touches Electron. `Target` is the renderer handle — a
@@ -162,6 +171,8 @@ export interface BrokerDeps<Target> {
   appUpdate(action: AppUpdateAction): void;
   /** Show in Finder for a saved debug export. Absent: every `mlx-reveal` message is refused. */
   reveal?: RevealDeps;
+  /** Gmail's sign-in: the system browser, and the window to the front. Absent: every `mlx-gmail` message is dropped. */
+  gmail?: { open(url: string): void; focus(): void };
   /** Append one ledger row and return its row id. Never throws; a failed write changes nothing here. */
   record(row: LedgerRow): string | null;
   now(): number;
@@ -299,6 +310,13 @@ export function createControlPanelBroker<Target>(
           : revealTarget(reveal.path, deps.reveal);
       if (target.ok) deps.reveal?.show(target.path);
       else deps.report({ type: 'reveal-message-ignored', why: target.why });
+      return;
+    }
+    const gmail = readGmailMessage(value);
+    if (gmail !== null) {
+      if (gmail === 'invalid' || deps.gmail === undefined) deps.report({ type: 'gmail-message-ignored' });
+      else if (gmail.action === 'open') deps.gmail.open(gmail.url);
+      else deps.gmail.focus();
       return;
     }
     const message = readPanelMessage(value);
