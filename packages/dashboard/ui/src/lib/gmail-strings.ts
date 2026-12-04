@@ -67,7 +67,7 @@ export const GMAIL = {
   leavesTitle: 'What leaves this Mac',
   leavesText: 'Portato has no server. Mail goes only between this Mac and Google. The local model reads it here.',
   workNotice:
-    "In Work, the agent's shell commands can read a one-hour access token. The sign-in itself stays in the {store}.",
+    "While Gmail is on for Work, the Work agent's tools and shell commands can read your mail through Portato. No file holds a Google token; the sign-in stays in the {store}.",
 
   // The Tools menu of the composer.
   row: 'Gmail',
