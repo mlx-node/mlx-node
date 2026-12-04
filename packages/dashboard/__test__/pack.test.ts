@@ -66,6 +66,8 @@ const JS_URL_PREFIXES = [
   'https://github.com/mlx-node/mlx-node/issues/new',
   // Gmail: Open in Gmail on a sent draft (a link the person opens, not a request).
   'https://mail.google.com/mail/u/0/#all/',
+  // A draft whose delivery is unknown: the person's own Sent mail, opened by Check in Gmail.
+  'https://mail.google.com/mail/u/0/#sent',
 ];
 
 function endsWith(name: string, suffix: string): boolean {
