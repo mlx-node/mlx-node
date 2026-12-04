@@ -3144,7 +3144,10 @@ describe('Chat service — Claude Code in Work', () => {
         expect(starts()).toHaveLength(2);
         expect(starts()[1]!.claudeSwitches).toEqual({});
 
-        expect(await svc.setWorkSettings({ claudeCode: false })).toEqual({ claudeCode: false });
+        expect(await svc.setWorkSettings({ claudeCode: false })).toEqual({
+          claudeCode: false,
+          defaultPermissionMode: 'ask',
+        });
         for (const end = Date.now() + 5_000; (await svc.state()).modes.work.state !== 'stopped';) {
           if (Date.now() > end) throw new Error('the Work agent did not stop');
           await new Promise((resolve) => setTimeout(resolve, 10));
@@ -3156,7 +3159,7 @@ describe('Chat service — Claude Code in Work', () => {
         expect(starts()[2]!.claudeSwitches).toEqual(CLAUDE_CODE_OFF_ENV);
 
         await fake.service.close();
-        expect(fake.restart().getWorkSettings()).toEqual({ claudeCode: false });
+        expect(fake.restart().getWorkSettings()).toEqual({ claudeCode: false, defaultPermissionMode: 'ask' });
       },
       {
         mutate: (scenario) => {

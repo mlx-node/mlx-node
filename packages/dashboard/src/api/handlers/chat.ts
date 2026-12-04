@@ -467,7 +467,10 @@ export function handleChatWorkSettings(ctx: MainApiContext, req: ApiRequest): Pr
   });
 }
 
-/** `PUT /api/chat/work/settings`: saves them; the Work agent gets them at its next start. */
+/**
+ * `PUT /api/chat/work/settings {claudeCode?, defaultPermissionMode?, up?}`: saves them; the Work agent gets
+ * `claudeCode` at its next start. A raise of the default needs `up: true` (its confirm), else 409 `mode-changed`.
+ */
 export function handleChatWorkSettingsPut(ctx: MainApiContext, req: ApiRequest): Promise<unknown> {
   return guarded('chat', () => service(ctx).setWorkSettings(workSettingsInput(requireBody(req))));
 }

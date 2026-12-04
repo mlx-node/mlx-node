@@ -144,11 +144,14 @@ export function markLine(mark: LineMark, temp: string | null = null): MarkLine {
   const p = CHAT.permission;
   if (mark.kind === 'settings') return { label: p.settingsLabel, fact: p.settingsLine, detail: [], tone: 'warning' };
   const label = p.line[mark.mode];
+  const byDefault =
+    mark.by === 'default' && mark.mode !== 'ask' ? [fill(p.lineDefault, { mode: p.modes[mark.mode] })] : [];
   if (mark.mode === 'bypass') {
-    return { label, fact: p.bypass.line, detail: mark.userHooks === true ? [p.bypass.lineHooks] : [], tone: 'danger' };
+    const detail = mark.userHooks === true ? [...byDefault, p.bypass.lineHooks] : byDefault;
+    return { label, fact: p.bypass.line, detail, tone: 'danger' };
   }
   if (mark.mode === 'auto') {
-    const detail: string[] = [];
+    const detail: string[] = [...byDefault];
     if (modeRank(mark.from) > modeRank('auto')) detail.push(p.lineAutoDown);
     if (mark.editsUnasked === true) detail.push(p.lineEditsUnasked);
     if (mark.userHooks === true) detail.push(p.lineHooks);

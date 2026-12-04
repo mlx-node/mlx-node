@@ -129,6 +129,7 @@ import {
   PLAN_WORK_ONLY,
   type QueuePatchInput,
   type RewindInput,
+  type WorkSettingsPatch,
 } from './route-input.js';
 import { defaultSkillsDir, readChatHelp, readChatSkill } from './skills/manifest.js';
 import { stepLevel } from './thinking-levels.js';
@@ -543,7 +544,7 @@ export class ChatService {
   /** Moves up, and the record of every move, one at a time. */
   private permissionChain: Promise<unknown> = Promise.resolve();
   /** The mode picked on the New Work screen, before its conversation exists. */
-  private readonly draft = new PermissionDraft();
+  private readonly draft = new PermissionDraft(() => this.workSettings.defaultPermissionMode);
   private readonly home: string;
   private readonly workHome: string;
   /** Where Work without a folder makes each conversation's own folder. */
@@ -560,6 +561,10 @@ export class ChatService {
   private workSettings: WorkSettings;
   /** Saves of the Work settings, one at a time. */
   private workSettingsChain: Promise<unknown> = Promise.resolve();
+  /** What `work-settings.json` holds: a move down of the default is in `workSettings` before it is written. */
+  private savedWorkSettings: WorkSettings;
+  /** Each request that names the default adds 1: a raise of the default that waited is refused when it changed. */
+  private defaultEpoch = 0;
   private readonly gitDeps: GitDeps;
   /** The git binary found, kept for the app run; a miss is looked for again at the next read. */
   private gitBin: string | null = null;
@@ -589,6 +594,7 @@ export class ChatService {
     this.gitDeps = { ...GIT_DEPS, ...options.gitDeps };
     this.windows = readModelWindowsSync(options.paths.modelWindows);
     this.workSettings = readWorkSettingsSync(options.paths.workSettings);
+    this.savedWorkSettings = { ...this.workSettings };
     this.appEnds = (options.appEnds ?? Promise.resolve([])).catch(() => []);
     this.now = options.now ?? Date.now;
     this.pdfStore = new PdfStore(options.paths.pdfStage, this.now);
@@ -988,9 +994,11 @@ export class ChatService {
     this.early.delete(session.sessionId);
     const place = input.noFolder === true ? null : cwd;
     const grant =
-      mode === 'work' && place !== undefined ? this.draft.claim(input.draft, place, session.sessionId) : null;
+      mode === 'work' && place !== undefined
+        ? this.draft.claim(input.draft, place, session.sessionId, input.shownDefault ?? 'ask')
+        : null;
     if (input.draft !== undefined) this.scheduleState();
-    if (grant !== null) await this.applyDraft(conversation, grant);
+    if (grant !== null) await this.applyDraft(conversation, grant.mode, grant.by);
     let turnId: string;
     try {
       await this.placePdfs(conversation, input.attachments ?? []);
@@ -1006,14 +1014,20 @@ export class ChatService {
   }
 
   /**
-   * The mode picked on the New screen, for the conversation just made from it: the same move up as the conversation's
-   * own route, before its first turn. A failure leaves the conversation in Ask; a mode line it wrote is closed.
+   * The mode picked on the New screen, or the default in Settings when the draft has no pick, for the conversation
+   * just made from it: the same move up as the conversation's own route, before its first turn. Its confirm was the
+   * pick's or the default's, so Auto names the temp folder the host computes. A failure leaves the conversation in
+   * Ask; a mode line it wrote is closed.
    */
-  private async applyDraft(conversation: Conversation, grant: 'auto' | 'bypass'): Promise<void> {
+  private async applyDraft(
+    conversation: Conversation,
+    grant: 'auto' | 'bypass',
+    by: 'user' | 'default',
+  ): Promise<void> {
     const id = conversation.info.id;
     const epoch = this.epochOf(id);
     const temp = grant === 'auto' ? this.tempOf(conversation) : null;
-    const run = (): Promise<{ mode: PermissionMode }> => this.raise(id, grant, epoch, temp);
+    const run = (): Promise<{ mode: PermissionMode }> => this.raise(id, grant, epoch, temp, by);
     const next = this.permissionChain.then(run, run);
     this.permissionChain = next.catch(() => {});
     try {
@@ -1054,7 +1068,7 @@ export class ChatService {
     const epoch = this.draft.epoch;
     const mode = this.draft.modeOf(draft);
     if (MODE_RANK[target] < MODE_RANK[mode]) {
-      this.draft.lower(draft, target === 'auto' ? 'auto' : 'ask');
+      this.draft.lower(draft, target);
       this.scheduleState();
       return { mode: target };
     }
@@ -1085,16 +1099,52 @@ export class ChatService {
   }
 
   /**
-   * Saves the Work settings. A change marks the Work host stale: an idle agent stops at once, a running answer keeps
-   * the agent it started with, and the next start reads the new value. Chat is not touched.
+   * Saves the Work settings. A change of `claudeCode` marks the Work host stale: an idle agent stops at once, a
+   * running answer keeps the agent it started with, and the next start reads the new value. Chat is not touched.
+   * `defaultPermissionMode` keeps the laws of a conversation's mode: a move down is in memory in this tick (the New
+   * screen and the next create see it at once) and calls back a raise that waits; a raise needs `up` (the confirm's
+   * answer), is written before memory takes it, and is refused when another request named the default meanwhile.
+   * No open conversation changes.
    */
-  async setWorkSettings(next: WorkSettings): Promise<WorkSettings> {
+  async setWorkSettings(patch: WorkSettingsPatch): Promise<WorkSettings> {
     this.assertOpen();
+    const target = patch.defaultPermissionMode;
+    let raise: PermissionMode | null = null;
+    if (target !== undefined) {
+      this.defaultEpoch += 1;
+      const from = this.workSettings.defaultPermissionMode;
+      if (MODE_RANK[target] < MODE_RANK[from]) {
+        this.workSettings = { ...this.workSettings, defaultPermissionMode: target };
+        this.draft.epoch += 1;
+        this.scheduleState();
+      } else if (MODE_RANK[target] > MODE_RANK[from]) {
+        if (patch.up !== true) throw modeChanged();
+        raise = target;
+      }
+    }
+    const epoch = this.defaultEpoch;
     const run = this.workSettingsChain.then(async () => {
-      if (next.claudeCode !== this.workSettings.claudeCode) {
+      this.assertOpen();
+      if (raise !== null && this.defaultEpoch !== epoch) throw modeChanged();
+      const next: WorkSettings = { ...this.workSettings };
+      if (patch.claudeCode !== undefined) next.claudeCode = patch.claudeCode;
+      if (raise !== null) next.defaultPermissionMode = raise;
+      const saved = this.savedWorkSettings;
+      if (next.claudeCode !== saved.claudeCode || next.defaultPermissionMode !== saved.defaultPermissionMode) {
         await writeWorkSettings(this.opts.paths.workSettings, next);
-        this.workSettings = { ...next };
-        this.hosts.work.markStale();
+        this.savedWorkSettings = { ...next };
+      }
+      if (raise !== null && this.defaultEpoch !== epoch) {
+        // A move down came while the line was written: it is in memory and its own save follows on this chain.
+        throw modeChanged();
+      }
+      const stale = next.claudeCode !== this.workSettings.claudeCode;
+      const moved = next.defaultPermissionMode !== this.workSettings.defaultPermissionMode;
+      this.workSettings = { claudeCode: next.claudeCode, defaultPermissionMode: next.defaultPermissionMode };
+      if (stale) this.hosts.work.markStale();
+      if (moved) {
+        this.draft.epoch += 1;
+        this.scheduleState();
       }
       return { ...this.workSettings };
     });
@@ -2517,6 +2567,7 @@ export class ChatService {
     target: PermissionMode,
     epoch: number,
     temp: string | null,
+    by: 'user' | 'default' = 'user',
   ): Promise<{ mode: PermissionMode }> {
     this.assertOpen();
     const conversation = await this.known(id);
@@ -2557,7 +2608,7 @@ export class ChatService {
       at: this.now(),
       mode: target,
       from: this.logged.get(id) ?? 'ask',
-      by: 'user',
+      by,
       prints,
     };
     if (target === 'auto' && this.hosts.work.editsGranted(id)) line.editsUnasked = true;
@@ -4083,6 +4134,7 @@ export class ChatService {
       }),
       permissionRaised: [...this.permissionModes].map(([id, mode]) => ({ id, mode })),
       permissionDraft: this.draft.shown(),
+      permissionDefault: this.workSettings.defaultPermissionMode,
       tempRoot: typedTop(this.tempRoots[0]),
       tempTop: this.tempRoots[0]?.top ?? null,
       scratchRoot: this.scratch,

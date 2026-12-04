@@ -33,7 +33,8 @@ type Raised = Exclude<PermissionMode, 'ask'>;
 
 const MODES: readonly PermissionMode[] = ['ask', 'auto', 'bypass'];
 
-const ICONS: Record<PermissionMode, ReactElement> = {
+/** The shield of each mode: the chip, and the default's cards in Settings. */
+export const ICONS: Record<PermissionMode, ReactElement> = {
   ask: <Shield size={14} strokeWidth={1.75} />,
   auto: <ShieldCheck size={14} strokeWidth={1.75} />,
   bypass: <ShieldOff size={14} strokeWidth={1.75} />,
@@ -52,6 +53,15 @@ export interface PermissionFacts {
   openAllowOnce: number;
   /** The temp folder Auto covers beside the Work folder, as people type it (`/tmp`); null when none. */
   temp: string | null;
+  /** The mode a new conversation starts in: the default in Settings. */
+  start: PermissionMode;
+}
+
+/** The menu's last line: what a new conversation starts in, or (New screen) what the pick goes back to. */
+export function menuFoot(draft: boolean, start: PermissionMode): string {
+  const p = CHAT.permission;
+  if (start === 'ask') return draft ? p.draftFoot : p.menuFoot;
+  return fill(draft ? p.draftFootDefault : p.menuFootDefault, { mode: p.modes[start] });
 }
 
 /** The mode the stream says: the host's list wins over the conversation's own field when both are known. */
@@ -290,7 +300,10 @@ function ConfirmView(props: {
     if (shownAt.current === null || event.timeStamp - shownAt.current < CARD_ARM_MS) return;
     props.onConfirm();
   };
-  const ends = fill(p.ends, { mode: p.modes[target] });
+  const ends =
+    facts.start === 'ask'
+      ? fill(p.ends, { mode: p.modes[target] })
+      : fill(p.endsDefault, { mode: p.modes[target], start: p.modes[facts.start] });
   const lines: ReactElement[] = [];
   const line = (id: string, text: string | null): void => {
     if (text !== null)
@@ -326,7 +339,7 @@ function ConfirmView(props: {
     line('ends', ends);
     line('open', open === 0 ? null : open === 1 ? b.cardOpen : fill(b.cardsOpen, { n: open }));
   }
-  line('draft', facts.draft ? p.draftFoot : null);
+  line('draft', facts.draft ? menuFoot(true, facts.start) : null);
   return (
     <div className={styles.confirm} data-permission-confirm={target}>
       <div ref={props.textRef} tabIndex={-1} className={styles.text} data-permission-text="">
@@ -517,7 +530,7 @@ export function PermissionModeChip(props: PermissionModeChipProps): ReactElement
           <div className={styles.menu}>
             <OptionList label={p.name} value={mode} onValueChange={pick} options={options} wrap />
             {never === undefined ? null : <NeverChipRow count={never.count} onOpen={() => setRulesOpen(true)} />}
-            <p className={styles.foot}>{props.facts.draft ? p.draftFoot : p.menuFoot}</p>
+            <p className={styles.foot}>{menuFoot(props.facts.draft, props.facts.start)}</p>
           </div>
         ) : (
           <ConfirmView

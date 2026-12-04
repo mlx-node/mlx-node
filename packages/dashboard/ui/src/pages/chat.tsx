@@ -267,8 +267,8 @@ interface Sending {
   lastEnd: ConversationState['lastEnd'];
   ts: number;
   /** A Work create: the mode the chip showed when Send was pressed, and the draft and folder the create named. */
-  /** Work from New: the mode shown, the draft, and its place (null: no folder). */
-  permission: { shown: PermissionMode; draft: string; cwd: string | null } | null;
+  /** Work from New: the mode shown, the draft, its place (null: no folder), and whether the mode was the default. */
+  permission: { shown: PermissionMode; draft: string; cwd: string | null; fromDefault: boolean } | null;
 }
 
 /** The last message sent: Send again sends it with its files. */
@@ -1247,7 +1247,10 @@ export default function Chat(): ReactElement {
       base,
       lastEnd: fromNew ? null : (conv?.lastEnd ?? null),
       ts: Date.now(),
-      permission: fromNew && mode === 'work' ? { shown: permissionMode, draft: modeDraft.id, cwd: newFolder } : null,
+      permission:
+        fromNew && mode === 'work'
+          ? { shown: permissionMode, draft: modeDraft.id, cwd: newFolder, fromDefault: draftFromDefault }
+          : null,
     };
     setSending(next);
     // A Retry of a failed message leaves text typed and files attached since then in the composer.
@@ -1286,6 +1289,7 @@ export default function Chat(): ReactElement {
           cwd?: string;
           noFolder?: true;
           draft?: string;
+          shownDefault?: PermissionMode;
           attachments?: AttachmentInput[];
           plan?: boolean;
           thinking?: ThinkingLevel;
@@ -1298,6 +1302,8 @@ export default function Chat(): ReactElement {
           if (next.permission.cwd === null) body.noFolder = true;
           else body.cwd = next.permission.cwd;
           body.draft = next.permission.draft;
+          // The default in Settings never starts the conversation above the mode the chip showed.
+          if (next.permission.fromDefault) body.shownDefault = next.permission.shown;
           draftSent.current = next.permission.draft;
         }
         let reply: CreateReply;
@@ -1314,7 +1320,11 @@ export default function Chat(): ReactElement {
         setLastSent({ place: id, text, files });
         const answered = reply.conversation.permissionMode;
         if (next.permission !== null) {
-          if (modeRank(answered) < modeRank(startShown.current)) toast.error(CHAT.permission.failed);
+          if (modeRank(answered) < modeRank(startShown.current)) {
+            const p = CHAT.permission;
+            const shown = startShown.current;
+            toast.error(next.permission.fromDefault ? fill(p.defaultFailed, { mode: p.modes[shown] }) : p.failed);
+          }
           lowerStart(next.ts, answered);
           setBorn({ conversation: id, draft: next.permission.draft });
         }
@@ -2604,7 +2614,10 @@ export default function Chat(): ReactElement {
   const subjectId = subject?.id ?? null;
   // The chip keeps its menu when its first message lands: the conversation takes the key of the draft that made it.
   const chipKey = born !== null && subjectId === born.conversation ? born.draft : (subjectId ?? '');
-  const draftMode = host?.permissionDraft?.draft === modeDraft.id ? host.permissionDraft.mode : 'ask';
+  const draftOwn = host?.permissionDraft?.draft === modeDraft.id ? host.permissionDraft.mode : null;
+  const defaultMode = host?.permissionDefault ?? 'ask';
+  const draftMode = draftOwn ?? defaultMode;
+  const draftFromDefault = draftOwn === null && defaultMode !== 'ask';
   const startMode =
     startedWith === null || sending === null
       ? null
@@ -2653,6 +2666,7 @@ export default function Chat(): ReactElement {
     draft: onDraft,
     openAllowOnce,
     temp: tempFor(host, openFolder ?? newFolder),
+    start: defaultMode,
   };
   const neverId = sent === null && workInfo !== null && workInfo.cwd !== null ? workInfo.id : null;
   const neverFolder = workInfo?.cwd ?? null;

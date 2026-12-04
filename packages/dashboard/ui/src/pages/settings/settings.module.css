@@ -229,6 +229,37 @@
   line-height: var(--leading-body);
 }
 
+.choiceRow {
+  display: grid;
+  min-width: 0;
+  gap: var(--space-3);
+  border-top: 1px solid var(--border);
+  padding: var(--space-4) var(--space-5);
+}
+
+.choiceGrid {
+  display: grid;
+  min-width: 0;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 11rem), 1fr));
+  gap: var(--space-3);
+}
+
+.confirmLines {
+  display: grid;
+  gap: var(--space-2);
+}
+
+.confirmBody {
+  display: grid;
+  gap: var(--space-3);
+}
+
+.confirmFooter {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--space-2);
+}
+
 .body {
   display: grid;
   min-width: 0;

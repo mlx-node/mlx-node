@@ -1,6 +1,7 @@
 /**
  * `ROOT/work-settings.json` (0600): the app-wide Work settings. `claudeCode`: Work loads the user's Claude Code setup,
- * as `mlx agent` in a terminal does (on by default). A missing or unreadable file reads as the defaults.
+ * as `mlx agent` in a terminal does (on by default). `defaultPermissionMode`: the mode a Work conversation made from
+ * the New Work screen starts in (Ask by default). A missing or unreadable file reads as the defaults.
  */
 
 import { readFileSync } from 'node:fs';
@@ -8,16 +9,25 @@ import { chmod, mkdir } from 'node:fs/promises';
 import { dirname } from 'node:path';
 
 import { writeFileAtomic } from './paths.js';
+import type { PermissionMode } from './types.js';
 
 export interface WorkSettings {
   claudeCode: boolean;
+  defaultPermissionMode: PermissionMode;
 }
 
 export function defaultWorkSettings(): WorkSettings {
-  return { claudeCode: true };
+  return { claudeCode: true, defaultPermissionMode: 'ask' };
 }
 
-/** Only `version: 1` with a boolean `claudeCode` is read; anything else is the defaults. */
+function permissionModeOf(value: unknown): PermissionMode | null {
+  return value === 'ask' || value === 'auto' || value === 'bypass' ? value : null;
+}
+
+/**
+ * Only `version: 1` with a boolean `claudeCode` is read; anything else is the defaults. A missing or unknown
+ * `defaultPermissionMode` reads as Ask on its own.
+ */
 export function parseWorkSettings(text: string): WorkSettings {
   let raw: unknown;
   try {
@@ -28,7 +38,7 @@ export function parseWorkSettings(text: string): WorkSettings {
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return defaultWorkSettings();
   const r = raw as Record<string, unknown>;
   if (r.version !== 1 || typeof r.claudeCode !== 'boolean') return defaultWorkSettings();
-  return { claudeCode: r.claudeCode };
+  return { claudeCode: r.claudeCode, defaultPermissionMode: permissionModeOf(r.defaultPermissionMode) ?? 'ask' };
 }
 
 export function readWorkSettingsSync(path: string): WorkSettings {
@@ -42,5 +52,6 @@ export function readWorkSettingsSync(path: string): WorkSettings {
 export async function writeWorkSettings(path: string, settings: WorkSettings): Promise<void> {
   await mkdir(dirname(path), { recursive: true, mode: 0o700 });
   await chmod(dirname(path), 0o700);
-  await writeFileAtomic(path, `${JSON.stringify({ version: 1, claudeCode: settings.claudeCode })}\n`);
+  const body = { version: 1, claudeCode: settings.claudeCode, defaultPermissionMode: settings.defaultPermissionMode };
+  await writeFileAtomic(path, `${JSON.stringify(body)}\n`);
 }

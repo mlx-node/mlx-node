@@ -1,0 +1,209 @@
+/**
+ * The Work settings file (`defaultPermissionMode` beside `claudeCode`), the body of its route, and the New screen's
+ * draft slot under a default: the default shows when the draft has no pick, a pick below it (Ask too) is kept and
+ * wins at create, and a pick above it needs its own confirm.
+ */
+
+import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import { describe, expect, it } from 'vite-plus/test';
+
+import { PermissionDraft } from '../src/chat/draft-mode.js';
+import { markOf, readPermissionLine, type ShownLine } from '../src/chat/permission-log.js';
+import { createConversationInput, workSettingsInput } from '../src/chat/route-input.js';
+import type { PermissionMode } from '../src/chat/types.js';
+import { parseWorkSettings, readWorkSettingsSync, writeWorkSettings } from '../src/chat/work-settings.js';
+
+describe('work-settings.json', () => {
+  it('reads the default mode; a missing or bad value is Ask and keeps claudeCode', () => {
+    const read = (body: unknown): unknown => parseWorkSettings(JSON.stringify(body));
+    expect(read({ version: 1, claudeCode: false, defaultPermissionMode: 'bypass' })).toEqual({
+      claudeCode: false,
+      defaultPermissionMode: 'bypass',
+    });
+    expect(read({ version: 1, claudeCode: true, defaultPermissionMode: 'auto' })).toEqual({
+      claudeCode: true,
+      defaultPermissionMode: 'auto',
+    });
+    for (const bad of [undefined, null, 'Bypass', 'yolo', 2, true, ['auto'], { mode: 'auto' }]) {
+      expect([bad, read({ version: 1, claudeCode: false, defaultPermissionMode: bad })]).toEqual([
+        bad,
+        { claudeCode: false, defaultPermissionMode: 'ask' },
+      ]);
+    }
+    // The file of an older build: no default.
+    expect(read({ version: 1, claudeCode: false })).toEqual({ claudeCode: false, defaultPermissionMode: 'ask' });
+    for (const body of [
+      { version: 2, claudeCode: false, defaultPermissionMode: 'bypass' },
+      { defaultPermissionMode: 'bypass' },
+    ]) {
+      expect(read(body)).toEqual({ claudeCode: true, defaultPermissionMode: 'ask' });
+    }
+    expect(parseWorkSettings('{')).toEqual({ claudeCode: true, defaultPermissionMode: 'ask' });
+  });
+
+  it('writes version 1 with both fields, 0600, and reads it back', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'mlx-work-settings-'));
+    try {
+      const path = join(root, 'chat', 'work-settings.json');
+      expect(readWorkSettingsSync(path)).toEqual({ claudeCode: true, defaultPermissionMode: 'ask' });
+      await writeWorkSettings(path, { claudeCode: false, defaultPermissionMode: 'auto' });
+      expect(JSON.parse(readFileSync(path, 'utf8'))).toEqual({
+        version: 1,
+        claudeCode: false,
+        defaultPermissionMode: 'auto',
+      });
+      expect(statSync(path).mode & 0o777).toBe(0o600);
+      expect(readWorkSettingsSync(path)).toEqual({ claudeCode: false, defaultPermissionMode: 'auto' });
+      writeFileSync(path, 'not json');
+      expect(readWorkSettingsSync(path)).toEqual({ claudeCode: true, defaultPermissionMode: 'ask' });
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('PUT /api/chat/work/settings body', () => {
+  it('takes either field, `up` only with the default', () => {
+    expect(workSettingsInput({ claudeCode: false })).toEqual({ claudeCode: false, up: false });
+    expect(workSettingsInput({ defaultPermissionMode: 'ask' })).toEqual({ defaultPermissionMode: 'ask', up: false });
+    expect(workSettingsInput({ defaultPermissionMode: 'bypass', up: true })).toEqual({
+      defaultPermissionMode: 'bypass',
+      up: true,
+    });
+    expect(workSettingsInput({ claudeCode: true, defaultPermissionMode: 'auto', up: false })).toEqual({
+      claudeCode: true,
+      defaultPermissionMode: 'auto',
+      up: false,
+    });
+    for (const body of [
+      {},
+      { up: true },
+      { claudeCode: false, up: true },
+      { defaultPermissionMode: 'Bypass' },
+      { defaultPermissionMode: null },
+      { defaultPermissionMode: 'auto', up: 'true' },
+      { defaultPermissionMode: 'auto', mode: 'work' },
+      [],
+      null,
+    ]) {
+      expect(() => workSettingsInput(body)).toThrow();
+    }
+  });
+});
+
+describe('the draft slot under a default', () => {
+  const slot = (initial: PermissionMode): { draft: PermissionDraft; set: (mode: PermissionMode) => void } => {
+    let mode = initial;
+    return { draft: new PermissionDraft(() => mode), set: (next) => (mode = next) };
+  };
+
+  it('no pick: the draft shows the default and a create takes it, marked as the default', () => {
+    const { draft } = slot('bypass');
+    expect(draft.modeOf('d1')).toBe('bypass');
+    expect(draft.shown()).toBeNull();
+    expect(draft.claim('d1', '/p', 'c1', 'bypass')).toEqual({ mode: 'bypass', by: 'default' });
+    // The draft made its conversation: a later move down goes there (`spent`), and a second create gets nothing.
+    expect(draft.spent('d1')).toBe('c1');
+    expect(draft.claim('d1', '/p', 'c2', 'bypass')).toBeNull();
+  });
+
+  it('an Ask default gives nothing to a draft with no pick, and no create without a draft', () => {
+    const { draft, set } = slot('ask');
+    expect(draft.claim('d1', '/p', 'c1', 'ask')).toBeNull();
+    expect(draft.spent('d1')).toBeNull();
+    set('bypass');
+    expect(draft.claim(undefined, '/p', 'c2', 'bypass')).toBeNull();
+  });
+
+  it('a pick below the default, Ask too, is kept and wins at create', () => {
+    const { draft } = slot('bypass');
+    draft.lower('d1', 'ask');
+    expect(draft.modeOf('d1')).toBe('ask');
+    expect(draft.shown()).toEqual({ draft: 'd1', mode: 'ask' });
+    expect(draft.claim('d1', '/p', 'c1', 'ask')).toBeNull();
+    draft.lower('d2', 'auto');
+    expect(draft.shown()).toEqual({ draft: 'd2', mode: 'auto' });
+    // Made in any folder: a move down needs no folder check.
+    expect(draft.claim('d2', '/other', 'c2', 'auto')).toEqual({ mode: 'auto', by: 'user' });
+  });
+
+  it('a pick below the default is a ceiling: a lowered default lowers it, a raised one does not lift it', () => {
+    const { draft, set } = slot('bypass');
+    draft.lower('d1', 'auto');
+    set('ask');
+    expect(draft.modeOf('d1')).toBe('ask');
+    expect(draft.shown()).toEqual({ draft: 'd1', mode: 'ask' });
+    set('bypass');
+    expect(draft.modeOf('d1')).toBe('auto');
+    set('auto');
+    expect(draft.claim('d1', '/p', 'c1', 'auto')).toEqual({ mode: 'auto', by: 'default' });
+  });
+
+  it('a confirmed pick beats the default and keeps its folder law', () => {
+    const { draft, set } = slot('bypass');
+    draft.lower('d1', 'ask');
+    draft.set('d1', 'auto', '/p');
+    expect(draft.modeOf('d1')).toBe('auto');
+    set('ask');
+    expect(draft.modeOf('d1')).toBe('auto');
+    expect(draft.claim('d1', '/p', 'c1', 'auto')).toEqual({ mode: 'auto', by: 'user' });
+    draft.set('d2', 'bypass', '/p');
+    expect(draft.claim('d2', '/other', 'c2', 'bypass')).toBeNull();
+    // Moved down to Ask: under an Ask default the slot empties, as before the default existed.
+    draft.set('d3', 'bypass', '/p');
+    draft.lower('d3', 'ask');
+    expect(draft.shown()).toBeNull();
+  });
+
+  it('with no pick the default never passes the mode the page showed; a pick of the draft ignores it', () => {
+    const { draft } = slot('bypass');
+    expect(draft.claim('d1', '/p', 'c1', 'ask')).toBeNull();
+    expect(draft.claim('d2', '/p', 'c2', 'auto')).toEqual({ mode: 'auto', by: 'default' });
+    draft.lower('d3', 'auto');
+    expect(draft.claim('d3', '/p', 'c3', 'ask')).toEqual({ mode: 'auto', by: 'user' });
+    draft.set('d4', 'auto', '/p');
+    expect(draft.claim('d4', '/p', 'c4', 'ask')).toEqual({ mode: 'auto', by: 'user' });
+  });
+
+  it('one slot: a pick of another draft replaces it, and that draft shows the default again', () => {
+    const { draft } = slot('bypass');
+    draft.lower('d1', 'ask');
+    draft.lower('d2', 'auto');
+    expect(draft.modeOf('d1')).toBe('bypass');
+    expect(draft.modeOf('d2')).toBe('auto');
+    expect(draft.clear()).toBe(true);
+    expect(draft.modeOf('d2')).toBe('bypass');
+  });
+});
+
+describe('create body: shownDefault', () => {
+  it('goes with a draft; a value that is not a mode is Ask', () => {
+    const base = { mode: 'work', text: 'hi', cwd: '/p', draft: 'd1' };
+    expect(createConversationInput({ ...base, shownDefault: 'bypass' }).shownDefault).toBe('bypass');
+    expect(createConversationInput({ ...base, shownDefault: 'auto' }).shownDefault).toBe('auto');
+    for (const bad of ['Bypass', 'yolo', '']) {
+      expect(createConversationInput({ ...base, shownDefault: bad }).shownDefault).toBe('ask');
+    }
+    expect(createConversationInput(base).shownDefault).toBeUndefined();
+    expect(() => createConversationInput({ mode: 'work', text: 'hi', cwd: '/p', shownDefault: 'ask' })).toThrow();
+    expect(() => createConversationInput({ mode: 'chat', text: 'hi', shownDefault: 'ask' })).toThrow();
+  });
+});
+
+describe('a mode line by the default', () => {
+  it('is read only as the first move up from Ask, and reaches the mark', () => {
+    const read = (line: object): unknown => readPermissionLine(JSON.stringify(line));
+    for (const mode of ['auto', 'bypass'] as const) {
+      const line = { kind: 'mode', at: 1, mode, from: 'ask', by: 'default' } as const;
+      expect(read(line)).toEqual(line);
+      const place = { home: '/h', agentHome: '/h', cwd: '/h/p' };
+      expect(markOf(line as ShownLine, place)).toEqual(line);
+    }
+    expect(read({ kind: 'mode', at: 1, mode: 'ask', from: 'ask', by: 'default' })).toBeNull();
+    expect(read({ kind: 'mode', at: 1, mode: 'bypass', from: 'auto', by: 'default' })).toBeNull();
+    expect(read({ kind: 'mode', at: 1, mode: 'bypass', from: 'ask', by: 'settings' })).toBeNull();
+  });
+});

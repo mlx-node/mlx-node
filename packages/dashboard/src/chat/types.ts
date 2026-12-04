@@ -543,7 +543,8 @@ export type PermissionMark =
       at: number;
       mode: PermissionMode;
       from: PermissionMode;
-      by: 'user' | 'restart' | 'record-failed';
+      /** `default`: the first move up of a new Work conversation, from the default in Settings. */
+      by: 'user' | 'restart' | 'record-failed' | 'default';
       /** To Auto: "Allow all edits" was picked before, so the agent does not ask for edits. */
       editsUnasked?: true;
       /** Up: a hook of the user can ask. Auto: its requests for the calls Auto allows are not seen. Bypass: allowed. */
@@ -1105,8 +1106,13 @@ export interface ChatHostState {
   unlisted: ConversationInfo[];
   /** The Work conversations not in Ask, with their mode (the list has no other source). */
   permissionRaised: Array<{ id: string; mode: 'auto' | 'bypass' }>;
-  /** The mode picked on the New Work screen for the draft `draft`, before its conversation exists. */
-  permissionDraft: { draft: string; mode: 'auto' | 'bypass' } | null;
+  /**
+   * The mode picked on the New Work screen for the draft `draft`, before its conversation exists, as it shows now (a
+   * pick below the default can be Ask). A draft not named here shows `permissionDefault`.
+   */
+  permissionDraft: { draft: string; mode: PermissionMode } | null;
+  /** The mode a Work conversation made from the New Work screen starts in when its draft has no pick (Settings). */
+  permissionDefault: PermissionMode;
   /** The temp root Auto covers, as people type it (`/tmp`); null when Auto covers the Work folder only. */
   tempRoot: string | null;
   /** The real top of that temp root: a Work folder that holds or equals it gets no temp root. */

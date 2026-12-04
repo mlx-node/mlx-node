@@ -76,6 +76,20 @@ export const SETTINGS = {
     off: 'Work skips your Claude Code plugins, hooks, skills, agents, rules and MCP servers.',
     unavailable: 'Work settings are not available right now.',
     saveFailed: 'Could not save the Claude Code setting',
+    defaultMode: 'Default permission mode',
+    defaultModeNote: 'Each new Work conversation starts in this mode. You can still change it in each conversation.',
+    /** The folder words of the mode notes and the confirm: no conversation, so no folder name. */
+    theFolder: 'the Work folder',
+    defaultSaveFailed: 'Could not save the default permission mode',
+    defaultConfirm: {
+      title: 'Start new Work conversations in {mode}?',
+      lead: 'Every new Work conversation will start in {mode}, with no confirm of its own.',
+      after: 'You can still change the mode in each conversation. Open conversations do not change.',
+      confirm: 'Start in {mode}',
+      working: 'Saving',
+      changed: 'The default changed meanwhile. Pick it again.',
+      failed: 'Could not change the default',
+    },
   },
   data: {
     title: 'Data',
