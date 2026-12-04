@@ -142,6 +142,21 @@ describe('thinking levels: the family table', () => {
     ]);
     expect(reasoningEffortsFor('hy_v4_flash')!.map((row) => row.label)).toEqual(['Off', 'Low', 'High', 'Max']);
     expect(
+      levelsFor('qwen4_exp', [{ value: 'none' }, { value: 'low' }, { value: 'high' }, { value: 'xhigh' }]),
+    ).toEqual({
+      levels: ['none', 'low', 'high', 'max'],
+      default: 'high',
+    });
+    expect(
+      levelsFor('qwen4_exp', [
+        { value: 'none' },
+        { value: 'low' },
+        { value: 'medium' },
+        { value: 'high' },
+        { value: 'xhigh' },
+      ]),
+    ).toEqual(levelsFor('qwen4_exp'));
+    expect(
       reasoningEffortsFor('qwen4_exp', [
         { value: 'none' },
         { value: 'low' },

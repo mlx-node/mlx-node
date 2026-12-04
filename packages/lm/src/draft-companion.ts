@@ -473,44 +473,65 @@ function hasInkling2DFlash2Geometry(path: string): boolean {
   }
 }
 
-function hasQwen4FlashNextDFlash2Geometry(path: string): boolean {
-  try {
-    const config = JSON.parse(readFileSync(join(path, 'config.json'), 'utf8')) as {
-      hidden_size?: unknown;
-      num_target_layers?: unknown;
-      is_causal?: unknown;
-    } | null;
-    return config?.hidden_size === 2560 && config.num_target_layers === 48 && config.is_causal !== true;
-  } catch {
-    return false;
-  }
+function parseOptionalLayerCount(value: unknown): { valid: true; value: number | undefined } | { valid: false } {
+  if (value === undefined || value === null) return { valid: true, value: undefined };
+  if (typeof value === 'number' && Number.isInteger(value) && value >= 0) return { valid: true, value };
+  return { valid: false };
 }
 
-function hasQwen435BDFlash2Geometry(path: string): boolean {
-  const config = readDraftConfigSync(path);
-  if (typeof config !== 'object' || config === null || Array.isArray(config)) return false;
-  const record = config as {
-    architectures?: unknown;
-    hidden_size?: unknown;
-    num_target_layers?: unknown;
-    is_causal?: unknown;
-    dflash_config?: unknown;
-  };
-  if (!Array.isArray(record.architectures) || !record.architectures.includes('DFlash2DraftModel')) return false;
-  if (record.hidden_size !== 2048 || record.is_causal !== true) return false;
-  if (record.num_target_layers != null && record.num_target_layers !== 40) return false;
+/**
+ * Resolve `num_target_layers` matching Rust `DFlash2Config::from_raw`:
+ * read both top-level `num_target_layers` and nested `dflash_config.num_target_layers`,
+ * reject malformed values or disagreement when both are present, and otherwise return whichever is set.
+ */
+function resolveDFlash2NumTargetLayers(
+  record: Record<string, unknown>,
+): { valid: true; value: number | undefined } | { valid: false } {
+  const top = parseOptionalLayerCount(record.num_target_layers);
+  if (!top.valid) return { valid: false };
+  let nested: number | undefined;
   if (record.dflash_config !== undefined) {
     if (
       typeof record.dflash_config !== 'object' ||
       record.dflash_config === null ||
       Array.isArray(record.dflash_config)
     ) {
-      return false;
+      return { valid: false };
     }
-    const dflashConfig = record.dflash_config as { num_target_layers?: unknown };
-    if (dflashConfig.num_target_layers != null && dflashConfig.num_target_layers !== 40) return false;
+    const parsedNested = parseOptionalLayerCount(
+      (record.dflash_config as { num_target_layers?: unknown }).num_target_layers,
+    );
+    if (!parsedNested.valid) return { valid: false };
+    nested = parsedNested.value;
   }
-  return true;
+  if (top.value !== undefined && nested !== undefined && top.value !== nested) {
+    return { valid: false };
+  }
+  return { valid: true, value: nested ?? top.value };
+}
+
+function hasQwen4DFlash2Geometry(
+  path: string,
+  expected: { hiddenSize: number; numTargetLayers: number; causal: boolean },
+): boolean {
+  const config = readDraftConfigSync(path);
+  if (typeof config !== 'object' || config === null || Array.isArray(config)) return false;
+  const record = config as Record<string, unknown>;
+  if (!Array.isArray(record.architectures) || !record.architectures.includes('DFlash2DraftModel')) return false;
+  if (record.hidden_size !== expected.hiddenSize) return false;
+  if (record.is_causal !== undefined && typeof record.is_causal !== 'boolean') return false;
+  if ((record.is_causal === true) !== expected.causal) return false;
+  const targetLayers = resolveDFlash2NumTargetLayers(record);
+  if (!targetLayers.valid) return false;
+  return targetLayers.value === undefined || targetLayers.value === expected.numTargetLayers;
+}
+
+function hasQwen4FlashNextDFlash2Geometry(path: string): boolean {
+  return hasQwen4DFlash2Geometry(path, { hiddenSize: 2560, numTargetLayers: 48, causal: false });
+}
+
+function hasQwen435BDFlash2Geometry(path: string): boolean {
+  return hasQwen4DFlash2Geometry(path, { hiddenSize: 2048, numTargetLayers: 40, causal: true });
 }
 
 function isEmbeddedDFlash2Companion(

@@ -21,6 +21,8 @@ export interface InferenceEndpoint {
     kind?: 'chat' | 'decision';
     /** Discovery's word that the files on disk take pictures. */
     images?: boolean;
+    /** Discovery's checkpoint-specific reasoning efforts, when resolved. */
+    reasoningEfforts?: ReadonlyArray<{ value: string; label?: string; default?: true }>;
   }>;
 }
 

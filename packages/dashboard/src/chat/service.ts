@@ -4041,12 +4041,12 @@ export class ChatService {
   }
 
   /**
-   * A served model's levels: an agent's list, else the levels of its family, which the engine lists as the model's
-   * `reasoningEfforts` (the endpoint's `modelType` is the row's `model_family`); none when the endpoint names no family.
+   * A served model's levels: an agent's list, else the levels of its family (narrowed by the checkpoint's discovered
+   * `reasoningEfforts` to match `/v1/models`); none when the endpoint names no family.
    */
   private thinkingOf(model: InferenceEndpoint['models'][number]): ModelThinking | null | undefined {
     if (this.levels.has(model.name)) return this.levels.get(model.name);
-    return model.modelType === undefined ? undefined : levelsFor(model.modelType);
+    return model.modelType === undefined ? undefined : levelsFor(model.modelType, model.reasoningEfforts);
   }
 
   /** A running agent's list replaces each listed model's window (a null drops it); other models keep theirs. */

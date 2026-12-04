@@ -2,7 +2,7 @@
 
 import { constants, type Dirent } from 'node:fs';
 import { open, readdir, realpath, stat } from 'node:fs/promises';
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 
 import { isDraftOnlyConfig, isDraftOnlyDirectory } from './draft-companion.js';
 import {
@@ -153,7 +153,6 @@ interface ModelFileInventory {
   targetGgufs: string[];
   hasGguf: boolean;
   hasPrimarySafetensors: boolean;
-  primarySafetensors: string[];
   /** A link named like weights (`.gguf`, `.safetensors`) whose target cannot be reached: a disk that is away. */
   hasDeadWeightLink: boolean;
 }
@@ -211,13 +210,16 @@ async function modelFileInventory(modelDir: string): Promise<ModelFileInventory>
   const primarySafetensors = deadPrimarySafetensors
     ? []
     : files.filter((name) => PRIMARY_SAFETENSORS.test(name)).sort();
+  const hasIndexedSafetensors =
+    primarySafetensors.length === 0 &&
+    files.includes('model.safetensors.index.json') &&
+    (await resolveIndexedSafetensorsShards(modelDir)) !== null;
   return {
     targetGgufs: files
       .filter((name) => name.toLowerCase().endsWith('.gguf') && !isGgufCompanionName(name) && !deadSplitPart(name))
       .sort(),
     hasGguf: files.some((name) => name.toLowerCase().endsWith('.gguf')),
-    hasPrimarySafetensors: primarySafetensors.length > 0,
-    primarySafetensors,
+    hasPrimarySafetensors: primarySafetensors.length > 0 || hasIndexedSafetensors,
     hasDeadWeightLink: deadWeightLinks.length > 0,
   };
 }
@@ -305,12 +307,112 @@ async function safetensorsHeaderHasUnsupportedQwen4Dtype(filePath: string): Prom
   }
 }
 
-async function hasUnsupportedQwen4SafetensorsWeights(
-  modelDir: string,
-  primarySafetensors: readonly string[],
-): Promise<boolean> {
-  for (const file of primarySafetensors) {
-    if (await safetensorsHeaderHasUnsupportedQwen4Dtype(join(modelDir, file))) return true;
+function isPathWithinRoot(canonicalRoot: string, canonicalTarget: string): boolean {
+  const rel = relative(canonicalRoot, canonicalTarget);
+  return rel !== '' && rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+}
+
+async function readBoundedRegularFile(filePath: string, maxBytes: number): Promise<Buffer | null> {
+  let handle: Awaited<ReturnType<typeof open>> | undefined;
+  try {
+    handle = await open(filePath, constants.O_RDONLY | constants.O_NONBLOCK);
+    const info = await handle.stat();
+    if (!info.isFile() || info.size <= 0 || info.size > maxBytes) return null;
+    const buf = Buffer.allocUnsafe(info.size);
+    let filled = 0;
+    while (filled < info.size) {
+      const read = await handle.read(buf, filled, info.size - filled, filled);
+      if (read.bytesRead <= 0) return null;
+      filled += read.bytesRead;
+    }
+    return buf;
+  } catch {
+    return null;
+  } finally {
+    if (handle !== undefined) {
+      await handle.close().catch(() => undefined);
+    }
+  }
+}
+
+async function resolveShardWithinRoot(canonicalRoot: string, shardPath: string): Promise<string | null> {
+  try {
+    const canonicalShard = await realpath(shardPath);
+    if (!isPathWithinRoot(canonicalRoot, canonicalShard)) return null;
+    const info = await stat(canonicalShard);
+    return info.isFile() ? canonicalShard : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Parse `model.safetensors.index.json` matching native `Qwen4Exp` (`weights/mod.rs::index_safe`):
+ * deduplicate `weight_map` shard filenames, reject malformed entries, missing shards, or any
+ * path/symlink escaping `modelDir`, and return the canonical shard paths.
+ */
+async function resolveIndexedSafetensorsShards(modelDir: string): Promise<string[] | null> {
+  let canonicalRoot: string;
+  try {
+    canonicalRoot = await realpath(modelDir);
+  } catch {
+    return null;
+  }
+  const raw = await readBoundedRegularFile(join(modelDir, 'model.safetensors.index.json'), MAX_SAFETENSORS_HEADER_BYTES);
+  if (raw === null) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw.toString('utf8')) as unknown;
+  } catch {
+    return null;
+  }
+  if (!nonEmptyRecord(parsed) || !nonEmptyRecord(parsed.weight_map)) return null;
+  const uniqueNames = new Set<string>();
+  for (const value of Object.values(parsed.weight_map)) {
+    if (typeof value !== 'string' || value.length === 0) return null;
+    uniqueNames.add(value);
+  }
+  const shards: string[] = [];
+  for (const name of [...uniqueNames].sort()) {
+    const resolved = await resolveShardWithinRoot(canonicalRoot, resolve(modelDir, name));
+    if (resolved === null) return null;
+    shards.push(resolved);
+  }
+  return shards.length > 0 ? shards : null;
+}
+
+/**
+ * Resolve the exact safetensors shard set native `Qwen4Exp` (`weights/mod.rs::index_safe`)
+ * opens for `modelDir`: when `model.safetensors.index.json` exists, use strictly its
+ * `weight_map` shards (never falling back to an unused `model.safetensors`); otherwise
+ * inspect single-file `model.safetensors`. Returns `null` when no loadable shard set exists.
+ */
+async function resolveQwen4SafetensorsShards(modelDir: string): Promise<string[] | null> {
+  const indexPath = join(modelDir, 'model.safetensors.index.json');
+  let indexExists = false;
+  try {
+    await stat(indexPath);
+    indexExists = true;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code !== 'ENOENT' && code !== 'ENOTDIR') return null;
+  }
+  if (indexExists) {
+    return resolveIndexedSafetensorsShards(modelDir);
+  }
+  let canonicalRoot: string;
+  try {
+    canonicalRoot = await realpath(modelDir);
+  } catch {
+    return null;
+  }
+  const single = await resolveShardWithinRoot(canonicalRoot, join(modelDir, 'model.safetensors'));
+  return single === null ? null : [single];
+}
+
+async function hasUnsupportedQwen4SafetensorsWeights(shardPaths: readonly string[]): Promise<boolean> {
+  for (const filePath of shardPaths) {
+    if (await safetensorsHeaderHasUnsupportedQwen4Dtype(filePath)) return true;
   }
   return false;
 }
@@ -570,7 +672,7 @@ export async function discoverLocalChatModels(
       'chatTemplate' | 'hasEmbeddedGpt2Tokenizer' | 'embeddingLength' | 'contextLength'
     >,
     ggufProjectorDirs?: readonly string[],
-    primarySafetensors?: readonly string[],
+    qwen4SafetensorsShards?: readonly string[],
   ): Promise<void> => {
     const decision = familyDataFor(modelType)?.kind === 'decision' && opts?.includeDecisions === true;
     if (NON_GENERATIVE_FAMILY_IDS.has(modelType) && !decision) return;
@@ -640,7 +742,7 @@ export async function discoverLocalChatModels(
       format === 'mlx' &&
       modelType === 'qwen4_exp' &&
       (isUnsupportedQwen4SafetensorsConfig(metadata.config) ||
-        (await hasUnsupportedQwen4SafetensorsWeights(metadataRoot, primarySafetensors ?? [])))
+        (await hasUnsupportedQwen4SafetensorsWeights(qwen4SafetensorsShards ?? [])))
     ) {
       if (debug) console.warn(`[mlx] skip ${path}: unsupported FP8 safetensors weights for qwen4_exp`);
       return;
@@ -857,9 +959,14 @@ export async function discoverLocalChatModels(
         continue;
       }
       const modelType = await detectModelType(full);
-      if (modelType === 'qwen4_exp' && !inventory.hasPrimarySafetensors) {
-        if (debug) console.warn(`[mlx] skip ${full}: qwen4_exp directory has no primary safetensors weights`);
-        continue;
+      let qwen4SafetensorsShards: string[] | undefined;
+      if (modelType === 'qwen4_exp') {
+        const shards = await resolveQwen4SafetensorsShards(full);
+        if (shards === null) {
+          if (debug) console.warn(`[mlx] skip ${full}: qwen4_exp directory has no loadable safetensors weights`);
+          continue;
+        }
+        qwen4SafetensorsShards = shards;
       }
       await append(
         entry.name,
@@ -872,7 +979,7 @@ export async function discoverLocalChatModels(
         (config) => folderVariant(entry.name, config),
         undefined,
         undefined,
-        inventory.primarySafetensors,
+        qwen4SafetensorsShards,
       );
     } catch (err) {
       reportFailure(err, full);

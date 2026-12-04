@@ -949,6 +949,49 @@ describe('Qwen3.8-Flash-Next (qwen4_exp) DFlash2 companion discovery', () => {
     expect(findExternalQwen4DFlash2Draft(directGguf, externalStore)).toBe(externalCompanion);
   });
 
+  it('resolves nested dflash_config.num_target_layers and rejects conflicts for Flash-Next external discovery and isDraftCompanion', () => {
+    // Nested `dflash_config.num_target_layers: 48` with top-level omitted/null is valid.
+    writeFlashNextDFlash2(siblingDflash2, {
+      num_target_layers: null,
+      dflash_config: { num_target_layers: 48 },
+    });
+    expect(isDraftCompanion(siblingDflash2, 'qwen4_exp', QWEN38_FLASH_NEXT_DFLASH2.hfRepo)).toBe(true);
+    expect(findExternalQwen4DFlash2Draft(shardGguf, modelsStore)).toBe(siblingDflash2);
+    expect(findDFlash2Draft(shardGguf, 'qwen4_exp', modelsStore)).toBe(siblingDflash2);
+
+    // Matching top-level and nested values (48 == 48) is valid.
+    writeFlashNextDFlash2(siblingDflash2, {
+      num_target_layers: 48,
+      dflash_config: { num_target_layers: 48 },
+    });
+    expect(isDraftCompanion(siblingDflash2, 'qwen4_exp', QWEN38_FLASH_NEXT_DFLASH2.hfRepo)).toBe(true);
+    expect(findExternalQwen4DFlash2Draft(shardGguf, modelsStore)).toBe(siblingDflash2);
+
+    // Conflicting top-level vs nested `num_target_layers` (48 vs 40, or 40 vs 48) is rejected.
+    writeFlashNextDFlash2(siblingDflash2, {
+      num_target_layers: 48,
+      dflash_config: { num_target_layers: 40 },
+    });
+    expect(isDraftCompanion(siblingDflash2, 'qwen4_exp', QWEN38_FLASH_NEXT_DFLASH2.hfRepo)).toBe(false);
+    expect(findExternalQwen4DFlash2Draft(shardGguf, modelsStore)).toBeUndefined();
+    expect(findDFlash2Draft(shardGguf, 'qwen4_exp', modelsStore)).toBeUndefined();
+
+    writeFlashNextDFlash2(siblingDflash2, {
+      num_target_layers: 40,
+      dflash_config: { num_target_layers: 48 },
+    });
+    expect(isDraftCompanion(siblingDflash2, 'qwen4_exp', QWEN38_FLASH_NEXT_DFLASH2.hfRepo)).toBe(false);
+    expect(findExternalQwen4DFlash2Draft(shardGguf, modelsStore)).toBeUndefined();
+
+    // Nested-only wrong layer count (40 instead of 48) is rejected.
+    writeFlashNextDFlash2(siblingDflash2, {
+      num_target_layers: null,
+      dflash_config: { num_target_layers: 40 },
+    });
+    expect(isDraftCompanion(siblingDflash2, 'qwen4_exp', QWEN38_FLASH_NEXT_DFLASH2.hfRepo)).toBe(false);
+    expect(findExternalQwen4DFlash2Draft(shardGguf, modelsStore)).toBeUndefined();
+  });
+
   it('discovers the real on-disk qwen3.8-flash-next-dflash2 companion when present', () => {
     const modelsRoot = join(homedir(), '.mlx-node', 'models');
     const realShard = join(
@@ -1240,6 +1283,40 @@ describe('Qwen4-35B-A3B (qwen4_exp) DFlash2 companion discovery', () => {
     expect(findDFlash2Draft(shardGguf, 'qwen4_exp', modelsStore)).toBe(siblingDflash2);
     expect(findDFlash2Draft(hfDir, 'qwen4_exp', modelsStore)).toBe(siblingDflash2);
     expect(findExternalQwen4DFlash2Draft(shardGguf, modelsStore)).toBe(siblingDflash2);
+  });
+
+  it('resolves nested dflash_config.num_target_layers and rejects conflicts for Qwen4-35B-A3B external discovery and isDraftCompanion', () => {
+    // Nested `dflash_config.num_target_layers: 40` with top-level null is valid.
+    writeQwen435BDFlash2(siblingDflash2, {
+      num_target_layers: null,
+      dflash_config: { num_target_layers: 40 },
+    });
+    expect(isDraftCompanion(siblingDflash2, 'qwen4_exp', QWEN4_35B_DFLASH2.hfRepo)).toBe(true);
+    expect(findExternalQwen4DFlash2Draft(shardGguf, modelsStore)).toBe(siblingDflash2);
+
+    // Matching top-level and nested values (40 == 40) is valid.
+    writeQwen435BDFlash2(siblingDflash2, {
+      num_target_layers: 40,
+      dflash_config: { num_target_layers: 40 },
+    });
+    expect(isDraftCompanion(siblingDflash2, 'qwen4_exp', QWEN4_35B_DFLASH2.hfRepo)).toBe(true);
+    expect(findExternalQwen4DFlash2Draft(shardGguf, modelsStore)).toBe(siblingDflash2);
+
+    // Conflicting top-level vs nested `num_target_layers` (40 vs 48, or 48 vs 40) is rejected.
+    writeQwen435BDFlash2(siblingDflash2, {
+      num_target_layers: 40,
+      dflash_config: { num_target_layers: 48 },
+    });
+    expect(isDraftCompanion(siblingDflash2, 'qwen4_exp', QWEN4_35B_DFLASH2.hfRepo)).toBe(false);
+    expect(findExternalQwen4DFlash2Draft(shardGguf, modelsStore)).toBeUndefined();
+    expect(findDFlash2Draft(shardGguf, 'qwen4_exp', modelsStore)).toBeUndefined();
+
+    writeQwen435BDFlash2(siblingDflash2, {
+      num_target_layers: 48,
+      dflash_config: { num_target_layers: 40 },
+    });
+    expect(isDraftCompanion(siblingDflash2, 'qwen4_exp', QWEN4_35B_DFLASH2.hfRepo)).toBe(false);
+    expect(findExternalQwen4DFlash2Draft(shardGguf, modelsStore)).toBeUndefined();
   });
 
   it('discovers the real on-disk qwen4-35b-a3b-dflash2 companion when present', () => {

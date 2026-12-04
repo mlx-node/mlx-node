@@ -2019,6 +2019,39 @@ describe('discoverLocalChatModels — per-checkpoint Qwen3.5/3.6 vs Qwen3.8 reas
       'qwen4-35b-a3b-gguf/config.json': JSON.stringify(qwen4MoeBase),
       'qwen4-35b-a3b-gguf/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf': minimalGguf('qwen4exp'),
       'qwen4-35b-a3b-gguf/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf': 'engram',
+      // 7. Loadable BF16 qwen4_moe checkpoint whose model.safetensors.index.json references custom.safetensors -> discovered.
+      'qwen4-35b-a3b-custom-index/config.json': JSON.stringify(qwen4MoeBase),
+      'qwen4-35b-a3b-custom-index/model.safetensors.index.json': JSON.stringify({
+        weight_map: {
+          'model.language_model.layers.0.self_attn.q_proj.weight': 'custom.safetensors',
+        },
+      }),
+      'qwen4-35b-a3b-custom-index/custom.safetensors': safetensorsWithDtype('BF16', 8),
+      // 8. FP8 qwen4_moe checkpoint with an unused BF16 model.safetensors beside model.safetensors.index.json pointing to F8_E4M3 -> excluded.
+      'qwen4-35b-a3b-index-overrides-bf16/config.json': JSON.stringify(qwen4MoeBase),
+      'qwen4-35b-a3b-index-overrides-bf16/model.safetensors': safetensorsWithDtype('BF16', 8),
+      'qwen4-35b-a3b-index-overrides-bf16/model.safetensors.index.json': JSON.stringify({
+        weight_map: {
+          'model.language_model.layers.0.self_attn.q_proj.weight': 'custom-fp8.safetensors',
+        },
+      }),
+      'qwen4-35b-a3b-index-overrides-bf16/custom-fp8.safetensors': safetensorsWithDtype('F8_E4M3', 4),
+      // 9. qwen4_moe checkpoint whose index references a missing shard (despite unused model.safetensors) -> excluded.
+      'qwen4-35b-a3b-index-missing-shard/config.json': JSON.stringify(qwen4MoeBase),
+      'qwen4-35b-a3b-index-missing-shard/model.safetensors': safetensorsWithDtype('BF16', 8),
+      'qwen4-35b-a3b-index-missing-shard/model.safetensors.index.json': JSON.stringify({
+        weight_map: {
+          'model.language_model.layers.0.self_attn.q_proj.weight': 'missing.safetensors',
+        },
+      }),
+      // 10. qwen4_moe checkpoint whose index escapes model directory via path traversal -> excluded.
+      'outside.safetensors': safetensorsWithDtype('BF16', 8),
+      'qwen4-35b-a3b-index-traversal/config.json': JSON.stringify(qwen4MoeBase),
+      'qwen4-35b-a3b-index-traversal/model.safetensors.index.json': JSON.stringify({
+        weight_map: {
+          'model.language_model.layers.0.self_attn.q_proj.weight': '../outside.safetensors',
+        },
+      }),
     });
 
     const failures: string[] = [];
@@ -2027,6 +2060,7 @@ describe('discoverLocalChatModels — per-checkpoint Qwen3.5/3.6 vs Qwen3.8 reas
     expect(found.map((m) => [m.name, m.modelType, m.format])).toEqual([
       ['Qwen4-35B-A3B-UD-Q4_K_XL', 'qwen4_exp', 'gguf'],
       ['qwen4-35b-a3b-bf16', 'qwen4_exp', 'mlx'],
+      ['qwen4-35b-a3b-custom-index', 'qwen4_exp', 'mlx'],
       ['qwen4-35b-a3b-mlx-4bit', 'qwen4_exp', 'mlx'],
     ]);
   });

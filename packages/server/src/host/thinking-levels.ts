@@ -30,41 +30,45 @@ function isLevel(value: string): value is ThinkingLevel {
   return (THINKING_LEVELS as readonly string[]).includes(value);
 }
 
-/** The family's levels; `null` when it offers none or is not a chat family. */
-export function levelsFor(family: string): FamilyLevels | null {
-  const row = familyTraitsFor(family)?.thinkingLevels;
-  if (row === undefined) return null;
-  const levels = THINKING_LEVELS.filter((level) => row[level] !== undefined);
-  if (levels.length === 0) return null;
-  const defaults = levels.filter((level) => row[level] === 'default');
-  if (defaults.length !== 1) throw new Error(`Thinking levels of "${family}" need exactly one default level.`);
-  return { levels, default: defaults[0]! };
-}
-
 /**
- * The `reasoningEfforts` of a `/v1/models` row of the family; `undefined` when it offers no levels.
+ * The family's levels; `null` when it offers none or is not a chat family.
  *
  * When `checkpointEfforts` is supplied for a family hosting checkpoints with distinct native effort
  * sets (`qwen4_exp`: Flash-Next 5-level with `medium` vs Qwen4-35B-A3B 4-level without `medium`),
  * levels absent from that checkpoint's protocol (such as `medium` on Qwen4-35B-A3B) are omitted
  * while keeping every advertised value within {@link THINKING_LEVELS}.
  */
-export function reasoningEffortsFor(
+export function levelsFor(
   family: string,
   checkpointEfforts?: readonly { value: string }[],
-): ReasoningEffortRow[] | undefined {
-  const levels = levelsFor(family);
-  if (levels === null) return undefined;
-  let selected = levels.levels;
+): FamilyLevels | null {
+  const row = familyTraitsFor(family)?.thinkingLevels;
+  if (row === undefined) return null;
+  let levels = THINKING_LEVELS.filter((level) => row[level] !== undefined);
+  if (levels.length === 0) return null;
+  const defaults = levels.filter((level) => row[level] === 'default');
+  if (defaults.length !== 1) throw new Error(`Thinking levels of "${family}" need exactly one default level.`);
   if (
     family === 'qwen4_exp' &&
     checkpointEfforts !== undefined &&
     checkpointEfforts.length > 0 &&
     !checkpointEfforts.some((option) => option.value === 'medium')
   ) {
-    selected = selected.filter((value) => value !== 'medium');
+    levels = levels.filter((value) => value !== 'medium');
   }
-  return selected.map((value) => ({
+  return { levels, default: defaults[0]! };
+}
+
+/**
+ * The `reasoningEfforts` of a `/v1/models` row of the family; `undefined` when it offers no levels.
+ */
+export function reasoningEffortsFor(
+  family: string,
+  checkpointEfforts?: readonly { value: string }[],
+): ReasoningEffortRow[] | undefined {
+  const levels = levelsFor(family, checkpointEfforts);
+  if (levels === null) return undefined;
+  return levels.levels.map((value) => ({
     value,
     label: LABELS[value],
     ...(value === levels.default ? { default: true as const } : {}),

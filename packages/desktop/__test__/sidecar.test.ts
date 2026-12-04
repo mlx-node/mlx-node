@@ -434,6 +434,44 @@ describe('endpointModels', () => {
       },
     ]);
   });
+
+  it('carries checkpoint reasoningEfforts field by field when discovery resolved them', () => {
+    const models = [
+      {
+        name: 'Qwen4-35B-A3B-UD-Q4_K_XL',
+        path: '/models/qwen4-35b-a3b.gguf',
+        modelType: 'qwen4_exp',
+        base: 'Qwen4-35B-A3B',
+        variant: 'UD-Q4_K_XL',
+        format: 'gguf',
+        supportsImages: false,
+        reasoningEfforts: [
+          { value: 'none', label: 'Off', extra: 'dropped' },
+          { value: 'low', label: 'Low' },
+          { value: 'high', label: 'High', default: true },
+          { value: 'xhigh', label: 'X-High' },
+        ],
+      },
+    ] as unknown as SidecarHost['models'];
+    expect(endpointModels(models)).toEqual([
+      {
+        name: 'Qwen4-35B-A3B-UD-Q4_K_XL',
+        path: '/models/qwen4-35b-a3b.gguf',
+        base: 'Qwen4-35B-A3B',
+        variant: 'UD-Q4_K_XL',
+        format: 'gguf',
+        modelType: 'qwen4_exp',
+        kind: 'chat',
+        images: false,
+        reasoningEfforts: [
+          { value: 'none', label: 'Off' },
+          { value: 'low', label: 'Low' },
+          { value: 'high', label: 'High', default: true },
+          { value: 'xhigh', label: 'X-High' },
+        ],
+      },
+    ]);
+  });
 });
 
 describe('shutdown', () => {

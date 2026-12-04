@@ -165,6 +165,7 @@ export interface SidecarHost {
     variant: string;
     format: 'gguf' | 'mlx';
     supportsImages: boolean;
+    reasoningEfforts?: readonly { readonly value: string; readonly label: string; readonly default?: true }[];
   }[];
   logDir: string | null;
   close(opts?: { timeoutMs?: number }): Promise<void>;
@@ -180,8 +181,9 @@ export function endpointModels(models: SidecarHost['models']): {
   modelType: string;
   kind: 'chat' | 'decision';
   images: boolean;
+  reasoningEfforts?: { value: string; label: string; default?: true }[];
 }[] {
-  return models.map(({ name, path, base, variant, format, modelType, supportsImages }) => ({
+  return models.map(({ name, path, base, variant, format, modelType, supportsImages, reasoningEfforts }) => ({
     name,
     path,
     base,
@@ -190,6 +192,15 @@ export function endpointModels(models: SidecarHost['models']): {
     modelType,
     kind: familyDataFor(modelType)?.kind === 'decision' ? 'decision' : 'chat',
     images: supportsImages,
+    ...(reasoningEfforts !== undefined
+      ? {
+          reasoningEfforts: reasoningEfforts.map(({ value, label, default: isDefault }) => ({
+            value,
+            label,
+            ...(isDefault === true ? { default: true as const } : {}),
+          })),
+        }
+      : {}),
   }));
 }
 
