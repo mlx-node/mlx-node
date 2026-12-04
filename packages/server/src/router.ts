@@ -8,13 +8,7 @@ import type { AudioService } from './audio-service.js';
 import { handleMemoryRelease, type MemoryReleaseAnswer } from './endpoints/memory-release.js';
 import { handleCountMessageTokens } from './endpoints/messages-count-tokens.js';
 import { handleCreateMessage } from './endpoints/messages.js';
-import {
-  handleListModels,
-  handlePreloadModel,
-  handleUnloadModels,
-  listedFamily,
-  type ModelPreloader,
-} from './endpoints/models.js';
+import { handleListModels, handleUnloadModels, listedFamily } from './endpoints/models.js';
 import { handleCreateResponse } from './endpoints/responses.js';
 import { handleSystemOne } from './endpoints/systemone.js';
 import {
@@ -41,8 +35,6 @@ import type { ResponsesAPIRequest } from './types.js';
 const MAX_BODY_BYTES = 10 * 1024 * 1024;
 /** Max request body size for /v1/systemone (16 MiB — accommodates Clairic embedded media). */
 const MAX_SYSTEMONE_BODY_BYTES = 16 * 1024 * 1024;
-/** Max request body size for /v1/models/preload: one model name. */
-const PRELOAD_MAX_BODY_BYTES = 64 * 1024;
 /**
  * Bounded discard window after a request crosses `maxBytes`.
  *
@@ -207,8 +199,6 @@ export interface RouteExtras {
   releaseMemory?: () => Promise<MemoryReleaseAnswer>;
   /** Backs `POST /v1/models/unload`; the route answers 404 without it. */
   unloadModels?: () => Promise<string[]>;
-  /** Backs `POST /v1/models/preload`; the route answers 404 without it. */
-  preloadModel?: ModelPreloader;
   /** See `ServerConfig.bindLoadedModel`. */
   bindLoadedModel?: (name: string) => boolean;
 }
@@ -327,25 +317,6 @@ export async function routeRequest(
       return;
     }
     await handleUnloadModels(res, extras.unloadModels, registry, modelWorkCoordinator, idleSweeper);
-    return;
-  }
-
-  if (path === '/v1/models/preload' && extras?.preloadModel && modelWorkCoordinator) {
-    if (req.method !== 'POST') {
-      sendMethodNotAllowed(res, 'POST');
-      return;
-    }
-    let body: unknown;
-    try {
-      body = JSON.parse(await readBody(req, res, PRELOAD_MAX_BODY_BYTES));
-    } catch (err) {
-      sendBadRequest(
-        res,
-        err instanceof Error && err.message === 'Request body too large' ? err.message : 'Invalid JSON in request body',
-      );
-      return;
-    }
-    await handlePreloadModel(res, body, extras.preloadModel, registry, modelWorkCoordinator, idleSweeper);
     return;
   }
 

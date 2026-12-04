@@ -213,7 +213,6 @@ describe('Chat routes — threads', () => {
       'main DELETE /api/chat/conversations/:id',
       'main POST /api/chat/agent',
       'main POST /api/chat/engine/unload',
-      'main POST /api/chat/engine/preload',
     ]);
     expect(routeThreadFor('POST', '/api/chat/conversations/abc/prompt')).toBe('main');
   });

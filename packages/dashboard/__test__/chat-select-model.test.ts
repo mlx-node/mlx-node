@@ -5,15 +5,9 @@
 
 import { afterEach, beforeEach, describe, expect, it } from 'vite-plus/test';
 
-import {
-  answerOfStatus,
-  preloadModel,
-  selectModel,
-  selectUrl,
-  type SelectTarget,
-} from '../src/chat/agent/select-model.js';
+import { answerOfStatus, selectModel, selectUrl, type SelectTarget } from '../src/chat/agent/select-model.js';
 import { until } from './helpers/chat-fake.js';
-import { gate, PRELOAD_PATH, SELECT_PATH, startFakeEngine, type FakeEngine } from './helpers/fake-engine.js';
+import { gate, SELECT_PATH, startFakeEngine, type FakeEngine } from './helpers/fake-engine.js';
 
 const TOKEN = 'tok-SELECT-0123456789';
 const MODEL = 'qwen3.5-4b';
@@ -108,33 +102,5 @@ describe('selectModel', () => {
     await engine.close();
     engine = await startFakeEngine();
     expect(await selectModel(target(url), MODEL, { maxMs: 5_000 })).toBe('socket');
-  });
-});
-
-describe('preloadModel', () => {
-  it('posts only the model name, with the token in the header only', async () => {
-    expect(await preloadModel(target(), MODEL, { maxMs: 5_000 })).toEqual({ preloaded: true });
-    const [request] = engine.requests;
-    expect(request).toMatchObject({ method: 'POST', path: PRELOAD_PATH });
-    expect(request!.headers['x-api-key']).toBe(TOKEN);
-    expect(JSON.parse(request!.body)).toEqual({ model: MODEL });
-    expect(engine.selects()).toHaveLength(0);
-  });
-
-  it.each([
-    [200, { preloaded: false }, { preloaded: false }],
-    [200, { preloaded: 'yes' }, 'failed'],
-    [404, {}, 'unknown'],
-    [401, {}, 'auth'],
-    [403, {}, 'auth'],
-    [500, {}, 'failed'],
-  ] as const)('engine status %i with %j is %j', async (status, json, answer) => {
-    engine.script(() => ({ status, json }));
-    expect(await preloadModel(target(), MODEL, { maxMs: 5_000 })).toEqual(answer);
-  });
-
-  it('a name the endpoint file does not list is unknown, with no request', async () => {
-    expect(await preloadModel(target(), 'mlx-local', { maxMs: 5_000 })).toBe('unknown');
-    expect(engine.requests).toHaveLength(0);
   });
 });
