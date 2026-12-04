@@ -78,10 +78,23 @@ pub(super) fn full_attention_layers(c: &Config) -> usize {
     (0..c.num_hidden_layers).filter(|&i| !c.linear(i)).count()
 }
 
+/// Planned prefill chunk for `c`: honours CUDA's live tiled-prefill chunk
+/// (`memory::planned_prefill_chunk`) when active, and otherwise uses Metal's
+/// checkpoint-aware `prefill_chunk_for` (e.g. 4096/2048 for Qwen4-35B-A3B,
+/// 1024 for Flash-Next).
+fn planned_chunk_for(c: &Config) -> usize {
+    let cuda = super::memory::planned_prefill_chunk(c);
+    if cuda != super::MAX_PREFILL_CHUNK {
+        cuda
+    } else {
+        super::prefill_chunk_for(c)
+    }
+}
+
 /// One lane's transient for a `window`-token turn: one prefill chunk's
 /// scratch at that context.
 pub(super) fn transient(c: &Config, window: u32) -> u64 {
-    prefill_scratch(c, super::memory::planned_prefill_chunk(c), window as usize)
+    prefill_scratch(c, planned_chunk_for(c), window as usize)
 }
 
 /// Splash `servedFor` on `c`: YaRN past the native window, with the
@@ -158,7 +171,7 @@ pub(super) struct DraftPrice {
 impl DraftPrice {
     pub(super) fn of(c: &Config, draft: &DFlash2Config, weights: u64) -> Self {
         let taps = draft.target_layers.len() as u64;
-        let pass = super::memory::planned_prefill_chunk(c) as u64;
+        let pass = planned_chunk_for(c) as u64;
         let ring_rows = draft.sliding_window.saturating_sub(1) as u64;
         Self {
             weights,
@@ -188,24 +201,20 @@ impl DraftPrice {
         draft
             .validate_target(super::decoder::draft_target_shape_of(c))
             .map_err(|error| refused(error.reason))?;
+        if super::decoder::draft_reads_next_mix(c)
+            && let Some(&bad) = draft
+                .target_layers
+                .iter()
+                .find(|&&layer| layer + 1 >= c.num_hidden_layers)
+        {
+            return Err(refused(format!(
+                "NextAttnMix tap layer {bad} requires layer {} which is out of range for {}-layer target",
+                bad + 1,
+                c.num_hidden_layers
+            )));
+        }
         let weights = dflash2_file_bytes(dir).map_err(|error| refused(error.reason))?;
         Ok(Self::of(c, &draft, weights))
-    }
-}
-
-/// A load serves one speculation source: the MTP head of its checkpoint or
-/// a DFlash2 draft.
-pub(super) fn refuse_head_with_draft(
-    label: &str,
-    has_mtp: bool,
-    draft: Option<&str>,
-) -> Result<()> {
-    match draft {
-        Some(dir) if has_mtp => Err(Error::from_reason(format!(
-            "{label}: the DFlash2 draft at {dir} cannot load beside the MTP head of this checkpoint: \
-             drop draftModelPath to use the head, or load the model without the head to use the draft"
-        ))),
-        _ => Ok(()),
     }
 }
 
@@ -220,7 +229,7 @@ pub(super) fn lane_state(c: &Config, has_mtp: bool, draft: DraftPrice) -> impl F
         let mtp = if has_mtp {
             draft_state_bytes(c, u64::from(window))
                 + u64::from(window) * draft_index_bytes_per_token(c)
-                + super::memory::planned_prefill_chunk(c) as u64 * draft_hidden_row_bytes(c)
+                + planned_chunk_for(c) as u64 * draft_hidden_row_bytes(c)
         } else {
             0
         };
@@ -241,7 +250,19 @@ pub(super) fn state_staging(c: &Config, has_mtp: bool, disk: bool) -> u64 {
 /// The rows a decoded-row cache holds for a 128K-token prompt (Splash
 /// `tableShareBytes`): the PLE ids of every token and the token rows, decoded
 /// BF16, beside the read staging.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn row_cache_share(c: &Config, read_staging: u64) -> StreamedPart {
+    row_cache_share_with_resident_token(c, read_staging, false)
+}
+
+/// [`row_cache_share`] when `token_embd.weight` is pinned as a resident
+/// quantized bank (`resident_token_embd = true`), dropping the 512 MiB decoded
+/// token-row LRU share.
+pub(super) fn row_cache_share_with_resident_token(
+    c: &Config,
+    read_staging: u64,
+    resident_token_embd: bool,
+) -> StreamedPart {
     let ple = if c.ple_layer_ids.is_empty() {
         0
     } else {
@@ -249,7 +270,11 @@ pub(super) fn row_cache_share(c: &Config, read_staging: u64) -> StreamedPart {
         let row_bytes = (c.ple_embed_dim as u64 / ids.max(1)) * 2;
         table_share_bytes(ids, c.ngram_vocab_size_base, row_bytes)
     };
-    let token = table_share_bytes(1, c.vocab_size as u64, c.hidden_size as u64 * 2);
+    let token = if resident_token_embd {
+        0
+    } else {
+        table_share_bytes(1, c.vocab_size as u64, c.hidden_size as u64 * 2)
+    };
     StreamedPart {
         all: ple.saturating_add(token).saturating_add(read_staging),
         minimum: read_staging,
@@ -294,7 +319,7 @@ pub(super) const STORED_STATES: u64 = 10;
 pub(super) fn states_reserve(c: &Config, has_mtp: bool, tokens: u32) -> u64 {
     let rows = tokens as usize;
     let state = |chunk: usize| state_bytes(c, rows as u64, chunk as u64, has_mtp);
-    let one = state(super::memory::planned_prefill_chunk(c))
+    let one = state(planned_chunk_for(c))
         .max(state(1))
         .saturating_add(lineage_bytes(rows, rows / super::prefix_state::BLOCK_ROWS));
     STORED_STATES.saturating_mul(one)
@@ -889,6 +914,9 @@ pub(super) fn plan_store_with_draft_policy(
 /// Sibling directory slug for Qwen3.8-Flash-Next DFlash2 companion discovery.
 pub(super) const QWEN4_DFLASH2_SIBLING_SLUG: &str = "qwen3.8-flash-next-dflash2";
 
+/// Sibling directory slug for Qwen4-35B-A3B DFlash2 companion discovery.
+pub(super) const QWEN4_35B_DFLASH2_SIBLING_SLUG: &str = "qwen4-35b-a3b-dflash2";
+
 /// Draft model loading intent resolved from [`super::Qwen4ExpLoadOptions`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum DraftRequest {
@@ -959,6 +987,16 @@ fn matches_qwen38_flash_next_name(name: &str) -> bool {
         && (lower.contains("next") || lower.contains("qwen4"))
 }
 
+fn matches_qwen4_35b_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let is_qwen4 = lower.contains("qwen4") || lower.contains("qwen-4") || lower.contains("qwen_4");
+    is_qwen4 && lower.contains("35b") && !lower.contains("flash")
+}
+
+fn matches_qwen4_family_name(name: &str) -> bool {
+    matches_qwen38_flash_next_name(name) || matches_qwen4_35b_name(name)
+}
+
 fn is_quant_subdir_name(name: &str) -> bool {
     let upper = name.to_ascii_uppercase();
     let stripped = upper.strip_prefix("UD-").unwrap_or(&upper);
@@ -971,15 +1009,18 @@ fn is_quant_subdir_name(name: &str) -> bool {
         || stripped.starts_with("NVFP")
 }
 
-/// Discover candidate DFlash2 draft directories for a Qwen3.8-Flash-Next model,
-/// mirroring `packages/lm/src/draft-companion.ts` and `hy_v4_flash/dfly2/mod.rs`:
+/// Discover candidate DFlash2 draft directories for a Qwen4 / Qwen3.8-Flash-Next
+/// model, mirroring `packages/lm/src/draft-companion.ts` and
+/// `hy_v4_flash/dfly2/mod.rs`:
 /// 1. Colocated `<modelDir>/draft/`, `<resolvedDir>/draft/`, and (for configless
-///    quant subfolders like `.../qwen3.8-flash-next-gguf/UD-Q4_K_XL/*.gguf`)
-///    `<repoDir>/draft/` and `<resolvedRepoDir>/draft/`.
+///    quant subfolders like `.../qwen3.8-flash-next-gguf/UD-Q4_K_XL/*.gguf` or
+///    `.../Qwen4-35B-A3B-GGUF/UD-Q4_K_XL/*.gguf`) `<repoDir>/draft/` and
+///    `<resolvedRepoDir>/draft/`.
 /// 2. Host-supplied `auto_draft_model_path`.
-/// 3. Case-insensitive sibling `qwen3.8-flash-next-dflash2/` across deduplicated
-///    lexical & canonical roots (without wandering above a bare flat store for
-///    standalone `.gguf` files).
+/// 3. Case-insensitive matching sibling slug (`qwen3.8-flash-next-dflash2/` for
+///    Flash-Next, `qwen4-35b-a3b-dflash2/` for Qwen4-35B-A3B, never cross-pairing)
+///    across deduplicated lexical & canonical roots (without wandering above a
+///    bare flat store for standalone `.gguf` files).
 pub(super) fn discover_qwen4_dflash2_candidates(
     model_path: &Path,
     auto_draft_model_path: Option<&str>,
@@ -1008,7 +1049,7 @@ pub(super) fn discover_qwen4_dflash2_candidates(
         && model_path
             .file_name()
             .and_then(|n| n.to_str())
-            .is_some_and(matches_qwen38_flash_next_name);
+            .is_some_and(matches_qwen4_family_name);
 
     let quant_repo_dir_for = |dir: &Path, has_config: bool| -> Option<PathBuf> {
         if !is_gguf || has_config {
@@ -1021,7 +1062,7 @@ pub(super) fn discover_qwen4_dflash2_candidates(
         let parent_matches = parent
             .file_name()
             .and_then(|n| n.to_str())
-            .is_some_and(matches_qwen38_flash_next_name);
+            .is_some_and(matches_qwen4_family_name);
         let dir_is_quant = dir
             .file_name()
             .and_then(|n| n.to_str())
@@ -1086,21 +1127,45 @@ pub(super) fn discover_qwen4_dflash2_candidates(
         }
     }
 
-    // 3. Case-insensitive sibling `qwen3.8-flash-next-dflash2/` across deduplicated roots.
+    // 3. Case-insensitive matching sibling slug across deduplicated roots.
     let is_model_dir_repo = !is_gguf
         || model_dir_has_config
         || model_dir
             .file_name()
             .and_then(|n| n.to_str())
-            .is_some_and(matches_qwen38_flash_next_name);
+            .is_some_and(matches_qwen4_family_name);
     let is_resolved_dir_repo = !is_gguf
         || resolved_dir_has_config
         || resolved_dir
             .as_deref()
             .and_then(|d| d.file_name())
             .and_then(|n| n.to_str())
-            .is_some_and(matches_qwen38_flash_next_name)
+            .is_some_and(matches_qwen4_family_name)
         || is_model_dir_repo;
+
+    let name_probes = [
+        Some(model_path),
+        Some(model_dir.as_path()),
+        resolved.as_deref(),
+        resolved_dir.as_deref(),
+        lexical_repo_dir.as_deref(),
+        resolved_repo_dir.as_deref(),
+    ];
+    let has_35b_name = name_probes
+        .iter()
+        .flatten()
+        .filter_map(|p| p.file_name().and_then(|n| n.to_str()))
+        .any(matches_qwen4_35b_name);
+    let has_flash_next_name = name_probes
+        .iter()
+        .flatten()
+        .filter_map(|p| p.file_name().and_then(|n| n.to_str()))
+        .any(matches_qwen38_flash_next_name);
+    let sibling_slugs: &[&str] = match (has_35b_name, has_flash_next_name) {
+        (true, false) => &[QWEN4_35B_DFLASH2_SIBLING_SLUG],
+        (false, true) => &[QWEN4_DFLASH2_SIBLING_SLUG],
+        _ => &[QWEN4_DFLASH2_SIBLING_SLUG, QWEN4_35B_DFLASH2_SIBLING_SLUG],
+    };
 
     let mut raw_roots = Vec::new();
     if is_gguf {
@@ -1162,7 +1227,10 @@ pub(super) fn discover_qwen4_dflash2_candidates(
         let mut matched: Vec<(String, PathBuf)> = Vec::new();
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
-            if name.eq_ignore_ascii_case(QWEN4_DFLASH2_SIBLING_SLUG) {
+            if sibling_slugs
+                .iter()
+                .any(|slug| name.eq_ignore_ascii_case(slug))
+            {
                 let p = entry.path();
                 if p.is_dir() && is_qwen4_dflash2_dir(&p) {
                     matched.push((name, p));
@@ -1179,14 +1247,11 @@ pub(super) fn discover_qwen4_dflash2_candidates(
 }
 
 /// Estimated resident bytes for the optional draft-only Q4 `a4g64@t64` `lm_head`
-/// on Metal for Qwen3.8-Flash-Next (`248_320 x 2560`, 4.5 bits/param = 341.0 MiB).
+/// on Metal (`248_320 x hidden_size`, 4.5 bits/param = 9/16 bytes/param).
 /// Returns `0` when disabled via `MLX_DFLASH2_DRAFT_LM_HEAD_Q4=0`, on non-Metal,
-/// or on non-Flash-Next geometries.
+/// or on non-248,320-vocab / zero-hidden geometries.
 pub(super) fn estimated_draft_q4_head_bytes(c: &Config) -> u64 {
-    if !crate::accelerator::metal_ops_available()
-        || c.vocab_size != 248_320
-        || c.hidden_size != 2560
-    {
+    if !crate::accelerator::metal_ops_available() || c.vocab_size != 248_320 || c.hidden_size == 0 {
         return 0;
     }
     let disabled = matches!(
@@ -1208,16 +1273,19 @@ pub(super) fn estimated_draft_q4_head_bytes(c: &Config) -> u64 {
 
 /// Soft residency/direct-gate admission check for an auto-discovered DFlash2
 /// draft: returns `Ok(())` only when the draft keeps `store.whole == true` AND
-/// does not degrade the host `direct_gate` compared to a draftless load.
+/// does not degrade the host `direct_gate` compared to a draftless load (which
+/// uses inline/auxiliary MTP when `base_has_mtp` is true; attaching DFlash2
+/// disables MTP so the candidate uses `cand_inventory` with `has_mtp = false`).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn check_auto_draft_residency(
     label: &str,
     c: &Config,
-    inventory: &LoadInventory,
+    base_inventory: &LoadInventory,
+    cand_inventory: &LoadInventory,
     live: LiveMemory,
     max_memory: Option<u64>,
     max_context: Option<u32>,
-    has_mtp: bool,
+    base_has_mtp: bool,
     disk: bool,
     cand_price: DraftPrice,
     margin: crate::engine::memory_plan::Margin,
@@ -1226,11 +1294,11 @@ pub(super) fn check_auto_draft_residency(
     let base_decision = plan_store_with_margin(
         label,
         c,
-        inventory,
+        base_inventory,
         live,
         max_memory,
         max_context,
-        has_mtp,
+        base_has_mtp,
         disk,
         DraftPrice::default(),
         margin,
@@ -1243,11 +1311,11 @@ pub(super) fn check_auto_draft_residency(
     let cand_decision = plan_store_with_margin(
         label,
         c,
-        inventory,
+        cand_inventory,
         cand_live,
         max_memory,
         max_context,
-        has_mtp,
+        false,
         disk,
         cand_price,
         margin,
@@ -1260,26 +1328,27 @@ pub(super) fn check_auto_draft_residency(
     }
     if base_decision.store.whole
         && let Some(host) = host
-        && inventory.experts.all > 0
+        && base_inventory.experts.all > 0
     {
-        let staging = state_staging(c, has_mtp, disk);
-        let base_anon = inventory
+        let base_staging = state_staging(c, base_has_mtp, disk);
+        let cand_staging = state_staging(c, false, disk);
+        let base_anon = base_inventory
             .store_fixed_bytes
             .saturating_add(base_decision.store.row_cache_bytes)
             .saturating_add(base_decision.allowance)
-            .saturating_add(staging);
-        let cand_anon = inventory
+            .saturating_add(base_staging);
+        let cand_anon = cand_inventory
             .store_fixed_bytes
             .saturating_add(cand_decision.store.row_cache_bytes)
             .saturating_add(cand_decision.allowance)
-            .saturating_add(staging)
+            .saturating_add(cand_staging)
             .saturating_add(cand_price.weights);
         let base_direct_ok =
             super::memory::bank_gate(host, base_anon, super::memory::DIRECT_MARGIN).bank_budget
-                >= inventory.experts.all;
+                >= base_inventory.experts.all;
         let cand_direct_ok =
             super::memory::bank_gate(host, cand_anon, super::memory::DIRECT_MARGIN).bank_budget
-                >= inventory.experts.all;
+                >= cand_inventory.experts.all;
         if base_direct_ok && !cand_direct_ok {
             return Err("auto-draft would degrade direct expert residency gate".into());
         }
@@ -1310,14 +1379,22 @@ pub(super) fn estimate_context_window_with_live(
     )?;
     serve_context(LABEL, &mut config, max_context)?;
     config.kv_format = resolve_kv_format(LABEL, options.kv_format.as_deref(), &config)?;
-    let has_mtp = super::auxiliary::validate_mtp(&weights, &config)?;
+    let checkpoint_has_mtp = super::auxiliary::validate_mtp(&weights, &config)?;
     let draft_req = DraftRequest::from_options(
         options.draft_model_path.as_deref(),
         options.auto_draft_model_path.clone(),
         options.auto_load_draft,
     );
     let vision = super::media::Vision::metadata(&raw, &weights, &config)?.available();
-    let inventory = weights.load_inventory(&config, vision)?;
+    let base_inventory = weights.load_inventory(&config, vision)?;
+    let cand_inventory = if checkpoint_has_mtp {
+        weights.set_mtp_disabled(true);
+        let inv = weights.load_inventory(&config, vision)?;
+        weights.set_mtp_disabled(false);
+        inv
+    } else {
+        base_inventory
+    };
     let env = std::env::var(crate::cold_tier::PERSIST_PAGED_CACHE_ENV).ok();
     let disk = if super::paged_host_enabled_for_config(&config) {
         super::disk_plan(LABEL, options, env.as_deref())?.1
@@ -1326,71 +1403,71 @@ pub(super) fn estimate_context_window_with_live(
     };
     let margin = host_margin();
     let draft_is_auto = matches!(draft_req, DraftRequest::Auto { .. });
-    let draft = match draft_req {
-        DraftRequest::Disabled => DraftPrice::default(),
-        DraftRequest::Explicit(dir) => {
-            refuse_head_with_draft(LABEL, has_mtp, dir.to_str())?;
-            DraftPrice::of_checkpoint(LABEL, &config, &dir)?
-        }
+    let (draft, has_draft) = match draft_req {
+        DraftRequest::Disabled => (DraftPrice::default(), false),
+        DraftRequest::Explicit(dir) => (DraftPrice::of_checkpoint(LABEL, &config, &dir)?, true),
         DraftRequest::Auto {
             auto_draft_model_path,
         } => {
-            if has_mtp {
-                DraftPrice::default()
+            let host = if cfg!(any(
+                target_os = "macos",
+                target_os = "linux",
+                target_os = "windows"
+            )) {
+                super::memory::host_memory().ok()
             } else {
-                let host = if cfg!(any(
-                    target_os = "macos",
-                    target_os = "linux",
-                    target_os = "windows"
-                )) {
-                    super::memory::host_memory().ok()
-                } else {
-                    None
+                None
+            };
+            let mut picked = (DraftPrice::default(), false);
+            for cand in
+                discover_qwen4_dflash2_candidates(model_path, auto_draft_model_path.as_deref())
+            {
+                let Ok(price) = DraftPrice::of_checkpoint(LABEL, &config, &cand) else {
+                    continue;
                 };
-                let mut picked = DraftPrice::default();
-                for cand in
-                    discover_qwen4_dflash2_candidates(model_path, auto_draft_model_path.as_deref())
+                if check_auto_draft_residency(
+                    LABEL,
+                    &config,
+                    &base_inventory,
+                    &cand_inventory,
+                    live,
+                    max_memory,
+                    max_context,
+                    checkpoint_has_mtp,
+                    disk,
+                    price,
+                    margin,
+                    host.as_ref(),
+                )
+                .is_ok()
                 {
-                    let Ok(price) = DraftPrice::of_checkpoint(LABEL, &config, &cand) else {
-                        continue;
-                    };
-                    if check_auto_draft_residency(
-                        LABEL,
-                        &config,
-                        &inventory,
-                        live,
-                        max_memory,
-                        max_context,
-                        has_mtp,
-                        disk,
-                        price,
-                        margin,
-                        host.as_ref(),
-                    )
-                    .is_ok()
-                    {
-                        picked = price;
-                        break;
-                    }
+                    picked = (price, true);
+                    break;
                 }
-                picked
             }
+            picked
         }
     };
-    let (base_est, draft) = match estimate_with_margin(
+    let effective_has_mtp = checkpoint_has_mtp && !has_draft;
+    let effective_inventory = if has_draft {
+        &cand_inventory
+    } else {
+        &base_inventory
+    };
+    let (base_est, draft, has_draft) = match estimate_with_margin(
         LABEL,
         &config,
-        &inventory,
+        effective_inventory,
         live,
         max_memory,
         max_context,
-        has_mtp,
+        effective_has_mtp,
         disk,
         draft,
         margin,
     ) {
-        Ok(est) => (est, draft),
-        Err(err) if draft_is_auto && draft != DraftPrice::default() => {
+        Ok(est) => (est, draft, has_draft),
+        Err(err) if draft_is_auto && has_draft => {
             tracing::warn!(
                 "{LABEL} estimate skipping auto-discovered DFlash2 draft: {err}; retrying target-only"
             );
@@ -1398,21 +1475,22 @@ pub(super) fn estimate_context_window_with_live(
                 estimate_with_margin(
                     LABEL,
                     &config,
-                    &inventory,
+                    &base_inventory,
                     live,
                     max_memory,
                     max_context,
-                    has_mtp,
+                    checkpoint_has_mtp,
                     disk,
                     DraftPrice::default(),
                     margin,
                 )?,
                 DraftPrice::default(),
+                false,
             )
         }
         Err(err) => return Err(err),
     };
-    if draft.weights > 0 {
+    if has_draft && draft.weights > 0 {
         let q4_bytes = estimated_draft_q4_head_bytes(&config);
         if q4_bytes > 0 {
             let with_q4 = DraftPrice {
@@ -1422,11 +1500,11 @@ pub(super) fn estimate_context_window_with_live(
             if let Ok(q4_est) = estimate_with_margin(
                 LABEL,
                 &config,
-                &inventory,
+                effective_inventory,
                 live,
                 max_memory,
                 max_context,
-                has_mtp,
+                effective_has_mtp,
                 disk,
                 with_q4,
                 margin,
@@ -1464,3 +1542,80 @@ pub async fn estimate_qwen4_exp_context_window(
 
 #[cfg(test)]
 pub(super) mod tests;
+
+#[cfg(test)]
+mod step5c_load_plan_tests {
+    use super::*;
+    use crate::models::qwen4_exp::memory::flash_next_config;
+    use crate::models::qwen4_exp::weights::{Store, Tensor};
+    use crate::utils::gguf::GgufTensorType;
+
+    #[test]
+    fn row_cache_share_drops_token_share_when_token_embd_is_resident() {
+        let c = flash_next_config();
+        let staging = 6 * (64 << 20);
+        let cold = row_cache_share(&c, staging);
+        let resident = row_cache_share_with_resident_token(&c, staging, true);
+        let token_only = table_share_bytes(1, c.vocab_size as u64, c.hidden_size as u64 * 2);
+        assert!(token_only > 0);
+        assert_eq!(cold.all - resident.all, token_only);
+        assert_eq!(cold.minimum, resident.minimum);
+    }
+
+    #[test]
+    fn load_inventory_budgets_quantized_token_embd_and_drops_token_row_share() {
+        let c = flash_next_config();
+        let mut store = Store::open_descriptors(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/qwen4-exp/bf16"),
+        )
+        .unwrap();
+        store.tensors.clear();
+        let base_inv = store.load_inventory(&c, false).unwrap();
+        assert_eq!(base_inv.store_fixed_bytes, 0);
+        assert_eq!(
+            base_inv.rows,
+            row_cache_share(&c, 6 * (64 << 20)),
+            "without GGUF-quantized token_embd, row_cache_share keeps token share"
+        );
+
+        // Insert a GGUF-quantized IQ4_NL token_embd.weight (`248_320 x 2048` ~= 288 MiB <= 1 GiB).
+        let token_desc = Tensor::gguf_descriptor(vec![248_320, 2048], GgufTensorType::IQ4NL);
+        let expected_token_bytes = 248_320u64 * 2048 * 19 / 32;
+        store.tensors.insert("token_embd.weight".into(), token_desc);
+        let quant_inv = store.load_inventory(&c, false).unwrap();
+        assert_eq!(quant_inv.store_fixed_bytes, expected_token_bytes);
+        assert_eq!(
+            quant_inv.rows,
+            row_cache_share_with_resident_token(&c, 6 * (64 << 20), true)
+        );
+        // Net planned RAM (fixed + rows) drops compared to the 512 MiB BF16 token row share.
+        assert!(
+            quant_inv.store_fixed_bytes + quant_inv.rows.all
+                < base_inv.store_fixed_bytes + base_inv.rows.all
+        );
+
+        // Unquantized F16/BF16 or >1 GiB token_embd stays out of resident budgeting.
+        store.tensors.insert(
+            "token_embd.weight".into(),
+            Tensor::gguf_descriptor(vec![248_320, 2048], GgufTensorType::BF16),
+        );
+        let bf16_inv = store.load_inventory(&c, false).unwrap();
+        assert_eq!(bf16_inv.store_fixed_bytes, 0);
+        assert_eq!(bf16_inv.rows, base_inv.rows);
+    }
+
+    #[test]
+    fn estimated_draft_q4_head_bytes_supports_qwen4_35b_hidden_size() {
+        let mut c = flash_next_config();
+        c.vocab_size = 248_320;
+        c.hidden_size = 2048;
+        let expected = if crate::accelerator::metal_ops_available() {
+            248_320u64 * 2048 * 9 / 16
+        } else {
+            0
+        };
+        assert_eq!(estimated_draft_q4_head_bytes(&c), expected);
+        c.hidden_size = 0;
+        assert_eq!(estimated_draft_q4_head_bytes(&c), 0);
+    }
+}

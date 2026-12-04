@@ -1270,18 +1270,287 @@ fn a_load_with_no_draft_plans_as_before() {
     }
 }
 
-/// A load with the MTP head and a draft fails, naming both; either alone
-/// loads.
+/// The released Qwen4-35B-A3B DFlash2 config (`RadixArk/Qwen4-35B-A3B-Dflash2`),
+/// with `num_target_layers: null`, `is_causal: true`, `16Q/2KV/128D`.
+fn qwen4_35b_draft_config() -> DFlash2Config {
+    let dir = std::env::temp_dir().join(format!(
+        "mlx-qwen4-35b-draft-price-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("config.json"),
+        serde_json::json!({
+            "architectures": ["DFlash2DraftModel"],
+            "attention_value_scale": null,
+            "dflash_config": {
+                "block_size": 8,
+                "conv_group_size": 16,
+                "conv_kernel_size": 2,
+                "mask_token_id": 248_070,
+                "num_target_layers": null,
+                "selector_rank": 256,
+                "selector_top_k": 16,
+                "target_layer_ids": [1, 8, 16, 24, 32]
+            },
+            "head_dim": 128,
+            "hidden_size": 2048,
+            "intermediate_size": 6144,
+            "is_causal": true,
+            "layer_types": [
+                "sliding_attention", "sliding_attention", "sliding_attention",
+                "sliding_attention", "sliding_attention"
+            ],
+            "max_position_embeddings": 262_144,
+            "num_attention_heads": 16,
+            "num_hidden_layers": 5,
+            "num_key_value_heads": 2,
+            "num_target_layers": null,
+            "projector_type": null,
+            "rms_norm_eps": 1e-6,
+            "rope_parameters": {"rope_theta": 10_000_000, "rope_type": "default"},
+            "sliding_window": 2048,
+            "vocab_size": 248_320
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let config = read_dflash2_config(&dir);
+    std::fs::remove_dir_all(&dir).unwrap();
+    config.unwrap()
+}
+
+fn qwen4_35b_config() -> Config {
+    let mut c = flash_next_config();
+    c.hidden_size = 2048;
+    c.num_hidden_layers = 40;
+    c.num_attention_heads = 16;
+    c.num_experts = 256;
+    c.num_experts_per_tok = 8;
+    c.moe_intermediate_size = 512;
+    c.shared_expert_intermediate_size = 512;
+    c.linear_num_value_heads = 32;
+    c.ple_embed_dim = 2048;
+    c
+}
+
+/// A DFlash2 draft takes precedence over an inline `blk.{L}` or auxiliary MTP
+/// head instead of refusing to load: `check_auto_draft_residency` compares the
+/// base MTP inventory against the MTP-disabled candidate inventory without
+/// double-charging MTP alongside DFlash2.
 #[test]
 fn the_head_and_a_draft_do_not_load_together() {
-    let error = refuse_head_with_draft("Qwen4Exp", true, Some("/draft")).unwrap_err();
-    assert!(
-        error.reason.contains("/draft") && error.reason.contains("MTP head"),
-        "{}",
-        error.reason
+    let c = qwen4_35b_config();
+
+    let mut store = super::super::weights::Store::open_descriptors(
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/qwen4-exp/bf16"),
+    )
+    .unwrap();
+    store.tensors.clear();
+    store.inline_mtp_block = Some(40);
+    for part in ["ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"] {
+        store.tensors.insert(
+            format!("blk.40.{part}.weight"),
+            super::super::weights::Tensor::gguf_descriptor(
+                vec![256 * 512, 2048],
+                crate::utils::gguf::GgufTensorType::Q4K,
+            ),
+        );
+    }
+    store.tensors.insert(
+        "visual.patch_embed.weight".into(),
+        super::super::weights::Tensor::safe_descriptor(vec![1024, 1024], "BF16", 2 << 20),
     );
-    assert!(refuse_head_with_draft("Qwen4Exp", true, None).is_ok());
-    assert!(refuse_head_with_draft("Qwen4Exp", false, Some("/draft")).is_ok());
+    let base_inv = store.load_inventory(&c, true).unwrap();
+    let mtp_est = store.mtp_bank_estimate().unwrap();
+    assert!(
+        mtp_est > 0,
+        "inline blk.40 MTP banks must be estimated when enabled"
+    );
+    assert_eq!(base_inv.store_fixed_bytes, mtp_est);
+    let aux_with_mtp = store.auxiliary_cache_allowance().unwrap();
+
+    // Enabling DFlash2 disables inline MTP budgeting while preserving
+    // `inline_mtp_block` (so blk.40 stays non-hot) and keeping vision.
+    store.set_mtp_disabled(true);
+    let cand_inv = store.load_inventory(&c, true).unwrap();
+    assert_eq!(store.inline_mtp_block, Some(40));
+    assert_eq!(
+        store.hot_bytes().unwrap(),
+        0,
+        "blk.40 must stay excluded from trunk hot_bytes even when mtp_disabled is true"
+    );
+    assert!(store.is_auxiliary("blk.40.ffn_gate_exps.weight"));
+    assert_eq!(store.mtp_bank_estimate().unwrap(), 0);
+    assert_eq!(store.mtp_bank_bytes().unwrap(), 0);
+    assert!(!store.mtp_banks_ready());
+    assert_eq!(cand_inv.store_fixed_bytes, 0);
+    assert_eq!(cand_inv.vision_bytes, base_inv.vision_bytes);
+    assert!(
+        store.auxiliary_cache_allowance().unwrap() <= aux_with_mtp,
+        "disabling MTP must not increase auxiliary_cache_allowance"
+    );
+
+    // Fallback re-enables inline blk.40 MTP cleanly.
+    store.set_mtp_disabled(false);
+    let restored_inv = store.load_inventory(&c, true).unwrap();
+    assert_eq!(restored_inv.store_fixed_bytes, base_inv.store_fixed_bytes);
+    assert_eq!(store.mtp_bank_estimate().unwrap(), mtp_est);
+
+    let draft_cfg = qwen4_35b_draft_config();
+    assert!(draft_cfg.is_causal);
+    let price = DraftPrice::of(&c, &draft_cfg, 1_100_000_000);
+    assert!(
+        check_auto_draft_residency(
+            "Qwen4Exp",
+            &c,
+            &base_inv,
+            &cand_inv,
+            live(0),
+            None,
+            None,
+            true,
+            false,
+            price,
+            crate::engine::memory_plan::Margin::Unguarded,
+            None,
+        )
+        .is_ok(),
+        "DFlash2 must take precedence over inline blk.40 MTP when residency fits"
+    );
+}
+
+#[test]
+fn auto_draft_discovery_pairs_qwen4_35b_without_cross_pairing_flash_next() {
+    let root = std::env::temp_dir().join(format!("mlx-qwen4-disc-{}", uuid::Uuid::new_v4()));
+    let make_draft = |dir: &Path| {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("config.json"), "{}").unwrap();
+        std::fs::write(dir.join("model.safetensors"), "x").unwrap();
+    };
+
+    // Place BOTH sibling companion directories side-by-side under `root`.
+    let flash_sibling = root.join("Qwen3.8-Flash-Next-DFlash2");
+    let qwen4_35b_sibling = root.join("Qwen4-35B-A3B-DFlash2");
+    make_draft(&flash_sibling);
+    make_draft(&qwen4_35b_sibling);
+
+    // 1. Qwen4-35B-A3B quant subfolder pairs ONLY with `qwen4-35b-a3b-dflash2`.
+    let quant_35b = root.join("Qwen4-35B-A3B-GGUF").join("UD-Q4_K_XL");
+    std::fs::create_dir_all(&quant_35b).unwrap();
+    let shard_35b = quant_35b.join("Qwen4-35B-A3B-UD-Q4_K_XL.gguf");
+    std::fs::write(&shard_35b, "gguf").unwrap();
+    assert_eq!(
+        discover_qwen4_dflash2_candidates(&shard_35b, None),
+        vec![qwen4_35b_sibling.clone()],
+        "Qwen4-35B-A3B must pair ONLY with qwen4-35b-a3b-dflash2, never Flash-Next"
+    );
+
+    // 2. Qwen3.8-Flash-Next quant subfolder pairs ONLY with `qwen3.8-flash-next-dflash2`.
+    let quant_fn = root.join("qwen3.8-flash-next-gguf").join("UD-Q4_K_XL");
+    std::fs::create_dir_all(&quant_fn).unwrap();
+    let shard_fn = quant_fn.join("Qwen3.8-Flash-Next-UD-Q4_K_XL.gguf");
+    std::fs::write(&shard_fn, "gguf").unwrap();
+    assert_eq!(
+        discover_qwen4_dflash2_candidates(&shard_fn, None),
+        vec![flash_sibling.clone()],
+        "Qwen3.8-Flash-Next must pair ONLY with qwen3.8-flash-next-dflash2, never 35B"
+    );
+
+    // 3. Colocated `<repoDir>/draft/` outranks sibling `Qwen4-35B-A3B-DFlash2`.
+    let repo_draft = root.join("Qwen4-35B-A3B-GGUF").join("draft");
+    make_draft(&repo_draft);
+    let found = discover_qwen4_dflash2_candidates(&shard_35b, None);
+    assert_eq!(found, vec![repo_draft, qwen4_35b_sibling]);
+
+    // 4. Flat standalone `.gguf` in a bare dir does NOT wander into parent.
+    let flat = root.join("bare-store");
+    std::fs::create_dir_all(&flat).unwrap();
+    let flat_shard = flat.join("model.gguf");
+    std::fs::write(&flat_shard, "gguf").unwrap();
+    assert!(discover_qwen4_dflash2_candidates(&flat_shard, None).is_empty());
+
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn draft_price_of_checkpoint_rejects_out_of_range_next_attn_mix_layer() {
+    let c = qwen4_35b_config();
+    let dir = std::env::temp_dir().join(format!("mlx-qwen4-35b-bad-tap-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("config.json"),
+        serde_json::json!({
+            "architectures": ["DFlash2DraftModel"],
+            "dflash_config": {
+                "block_size": 8,
+                "conv_group_size": 16,
+                "conv_kernel_size": 2,
+                "mask_token_id": 248_070,
+                "selector_rank": 256,
+                "selector_top_k": 16,
+                "target_layer_ids": [1, 8, 16, 24, 39]
+            },
+            "head_dim": 128,
+            "hidden_size": 2048,
+            "intermediate_size": 6144,
+            "is_causal": true,
+            "layer_types": ["sliding_attention"],
+            "max_position_embeddings": 262_144,
+            "num_attention_heads": 16,
+            "num_hidden_layers": 1,
+            "num_key_value_heads": 2,
+            "num_target_layers": null,
+            "rms_norm_eps": 1e-6,
+            "sliding_window": 2048,
+            "vocab_size": 248_320
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(dir.join("model.safetensors"), "x").unwrap();
+    let err = DraftPrice::of_checkpoint("Qwen4Exp", &c, &dir).unwrap_err();
+    assert!(
+        err.reason.contains("NextAttnMix"),
+        "expected NextAttnMix range error, got: {}",
+        err.reason
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn metal_prefill_chunk_defaults_2048_for_35b_and_1024_for_flash_next() {
+    if std::env::var_os("MLX_QWEN4_PREFILL_CHUNK").is_some() {
+        return;
+    }
+    let flash = flash_next_config();
+    let c35b = qwen4_35b_config();
+    assert_eq!(
+        super::super::prefill_chunk_for(&flash),
+        super::super::MAX_PREFILL_CHUNK
+    );
+    if crate::accelerator::host_has_metal() && !crate::accelerator::cuda_ops_available() {
+        let want_35b = super::super::prefill_chunk_for(&c35b);
+        assert!(
+            matches!(want_35b, 4096 | 2048 | 1024),
+            "unexpected 35B chunk {want_35b}"
+        );
+        // Verify `Decoder::prefill_rows_at` does NOT clamp `4096` back down to `1024`
+        // when `host_prefill_scratch` is `None`, and halves cleanly when set.
+        let (mut decoder, _) = super::super::tests::tiny_decoder();
+        decoder.config = std::sync::Arc::new(c35b.clone());
+        decoder.prefill_chunk_size = 4096;
+        decoder.host_prefill_scratch = None;
+        assert_eq!(decoder.prefill_rows_at(0), 4096);
+        assert_eq!(decoder.prefill_rows_at(32_768), 4096);
+        let tiny_budget = super::super::memory::prefill_scratch(&c35b, 512, 4096);
+        decoder.host_prefill_scratch = Some(tiny_budget);
+        let halved = decoder.prefill_rows_at(2048);
+        assert!(
+            (1..=512).contains(&halved),
+            "host_prefill_scratch must halve 4096 chunk cleanly, got {halved}"
+        );
+    }
 }
 
 /// Round-2 High #2 regression: on a tight memory budget where target-only fits
@@ -1664,6 +1933,7 @@ fn auto_draft_discovery_and_soft_residency_gate_work_across_layouts() {
         check_auto_draft_residency(
             "Qwen4Exp",
             &c,
+            &inventory(),
             &inventory(),
             studio_live,
             None,

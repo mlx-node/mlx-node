@@ -13,7 +13,161 @@ use crate::engine::hybrid_scheduler::{
 };
 use crate::engine::params::ChatParams;
 use napi::{Error, Result};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+
+/// Maximum inputs per `MxArray::concatenate_many` node so prefill windows
+/// never build a 1024..4096-input concat op in MLX.
+const MAX_MTP_CONCAT_FANIN: usize = 32;
+
+fn concatenate_bounded_axis1(parts: &[MxArray]) -> Result<MxArray> {
+    if parts.len() == 1 {
+        return Ok(parts[0].clone());
+    }
+    if parts.len() <= MAX_MTP_CONCAT_FANIN {
+        return MxArray::concatenate_many(parts.iter().collect(), Some(1));
+    }
+    let mut current: Vec<MxArray> = parts
+        .chunks(MAX_MTP_CONCAT_FANIN)
+        .map(|chunk| {
+            if chunk.len() == 1 {
+                Ok(chunk[0].clone())
+            } else {
+                MxArray::concatenate_many(chunk.iter().collect(), Some(1))
+            }
+        })
+        .collect::<Result<_>>()?;
+    while current.len() > MAX_MTP_CONCAT_FANIN {
+        let mut next = Vec::with_capacity(current.len().div_ceil(MAX_MTP_CONCAT_FANIN));
+        for chunk in current.chunks(MAX_MTP_CONCAT_FANIN) {
+            if chunk.len() == 1 {
+                next.push(chunk[0].clone());
+            } else {
+                next.push(MxArray::concatenate_many(chunk.iter().collect(), Some(1))?);
+            }
+        }
+        current = next;
+    }
+    if current.len() == 1 {
+        current
+            .pop()
+            .ok_or_else(|| Error::from_reason("Qwen4 MTP hidden concat lost its window"))
+    } else {
+        MxArray::concatenate_many(current.iter().collect(), Some(1))
+    }
+}
+
+/// Contiguous chunk-backed queue of trusted `(target hidden, next token)` rows
+/// waiting for the next `draft_prefill_window` / `propose_mtp` pass. Keeps
+/// prefill chunks as 1-2 contiguous `[1, k, 4H]` tensors instead of slicing
+/// into thousands of per-row handles and re-concatenating them.
+#[derive(Default)]
+struct WaitingRows {
+    hidden: VecDeque<MxArray>,
+    lens: VecDeque<usize>,
+    tokens: Vec<u32>,
+}
+
+impl WaitingRows {
+    fn len(&self) -> usize {
+        self.tokens.len()
+    }
+
+    fn clear(&mut self) {
+        self.hidden.clear();
+        self.lens.clear();
+        self.tokens.clear();
+    }
+
+    fn push_chunk(&mut self, hidden: MxArray, tokens: &[u32]) {
+        if tokens.is_empty() {
+            return;
+        }
+        self.hidden.push_back(hidden);
+        self.lens.push_back(tokens.len());
+        self.tokens.extend_from_slice(tokens);
+    }
+
+    fn take_prefix(&mut self, n: usize) -> Result<(MxArray, Vec<u32>)> {
+        if n == 0 || n > self.tokens.len() {
+            return Err(Error::from_reason(
+                "Qwen4 MTP waiting-row drain exceeds buffered rows",
+            ));
+        }
+        let mut taken = Vec::new();
+        let mut remaining = n;
+        while remaining > 0 {
+            let Some(chunk_len) = self.lens.front().copied() else {
+                return Err(Error::from_reason(
+                    "Qwen4 MTP waiting-row length desynchronized",
+                ));
+            };
+            if chunk_len <= remaining {
+                self.lens.pop_front();
+                if let Some(chunk) = self.hidden.pop_front() {
+                    taken.push(chunk);
+                }
+                remaining -= chunk_len;
+            } else {
+                let chunk = self
+                    .hidden
+                    .front()
+                    .ok_or_else(|| Error::from_reason("Qwen4 MTP waiting-row chunk missing"))?;
+                let head = chunk.slice_axis(1, 0, remaining as i64)?;
+                let tail = chunk.slice_axis(1, remaining as i64, chunk_len as i64)?;
+                taken.push(head);
+                if let Some(slot) = self.hidden.front_mut() {
+                    *slot = tail;
+                }
+                if let Some(len_slot) = self.lens.front_mut() {
+                    *len_slot = chunk_len - remaining;
+                }
+                remaining = 0;
+            }
+        }
+        let tokens: Vec<u32> = self.tokens.drain(..n).collect();
+        let window = concatenate_bounded_axis1(&taken)?;
+        Ok((window, tokens))
+    }
+
+    fn as_window(&self) -> Result<Option<MxArray>> {
+        if self.hidden.is_empty() {
+            return Ok(None);
+        }
+        let parts: Vec<MxArray> = self.hidden.iter().cloned().collect();
+        concatenate_bounded_axis1(&parts).map(Some)
+    }
+
+    fn as_window_with_tail(&self, tail: &MxArray) -> Result<MxArray> {
+        if self.hidden.is_empty() {
+            return Ok(tail.clone());
+        }
+        let mut parts = Vec::with_capacity(self.hidden.len() + 1);
+        parts.extend(self.hidden.iter().cloned());
+        parts.push(tail.clone());
+        concatenate_bounded_axis1(&parts)
+    }
+
+    #[cfg(test)]
+    fn to_row_pairs(&self) -> Vec<(MxArray, u32)> {
+        let mut out = Vec::with_capacity(self.tokens.len());
+        let mut tok_idx = 0usize;
+        for (chunk, &len) in self.hidden.iter().zip(&self.lens) {
+            if len == 1 {
+                out.push((chunk.clone(), self.tokens[tok_idx]));
+                tok_idx += 1;
+            } else {
+                for j in 0..len {
+                    out.push((
+                        chunk.slice_axis(1, j as i64, j as i64 + 1).unwrap(),
+                        self.tokens[tok_idx],
+                    ));
+                    tok_idx += 1;
+                }
+            }
+        }
+        out
+    }
+}
 
 #[derive(Default)]
 struct Owner {
@@ -21,7 +175,7 @@ struct Owner {
     hidden: Option<MxArray>,
     /// Trusted (target hidden, next token) rows not yet in `cache`, ending at
     /// position `frontier - 2`.
-    rows: Vec<(MxArray, u32)>,
+    rows: WaitingRows,
     frontier: usize,
     tracking: bool,
     /// The first draft passes, cut out of `cache` once a state takes them:
@@ -97,7 +251,7 @@ impl State {
         self.owners.get(&seq).map(|owner| {
             (
                 owner.cache.arrays().cloned().collect(),
-                owner.rows.clone(),
+                owner.rows.to_row_pairs(),
                 owner.frontier,
             )
         })
@@ -132,8 +286,8 @@ impl State {
         Some(DraftBits {
             rows,
             cached,
-            waiting: owner.rows.iter().flat_map(|(h, _)| bits(h)).collect(),
-            tokens: owner.rows.iter().map(|(_, t)| *t).collect(),
+            waiting: owner.rows.hidden.iter().flat_map(bits).collect(),
+            tokens: owner.rows.tokens.clone(),
             seed: owner.hidden.as_ref().map(bits),
             frontier: owner.frontier,
         })
@@ -161,6 +315,11 @@ impl State {
     }
     pub fn owner_frontier(&self, seq: u32) -> Option<usize> {
         self.owners.get(&seq).map(|owner| owner.frontier)
+    }
+    /// True when `seq` currently has a live MTP owner record (tracking or
+    /// parked for AR teardown).
+    pub(super) fn has_owner(&self, seq: u32) -> bool {
+        self.owners.contains_key(&seq)
     }
     /// A cold text prefill on a load with the MTP head records its draft
     /// history from row 0: an owner already there stays, any other is
@@ -198,17 +357,12 @@ impl State {
                 "Qwen4 stored draft history does not match its row",
             ));
         }
-        let rows = match &draft.waiting {
-            Some(hidden) => (0..waiting)
-                .map(|j| {
-                    Ok((
-                        hidden.slice_axis(1, j as i64, j as i64 + 1)?,
-                        lineage[cached + 1 + j],
-                    ))
-                })
-                .collect::<Result<Vec<_>>>()?,
-            None => Vec::new(),
-        };
+        let mut rows = WaitingRows::default();
+        if let Some(hidden) = &draft.waiting
+            && waiting > 0
+        {
+            rows.push_chunk(hidden.clone(), &lineage[cached + 1..cached + 1 + waiting]);
+        }
         self.pending.remove(&seq);
         self.owners.insert(
             seq,
@@ -264,13 +418,10 @@ impl State {
             };
             owner.segments.push(segment);
         }
-        let waiting = if owner.rows.is_empty() {
-            None
+        let waiting = if let Some(window) = owner.rows.as_window()? {
+            Some(window.deep_copy()?)
         } else {
-            Some(
-                MxArray::concatenate_many(owner.rows.iter().map(|(h, _)| h).collect(), Some(1))?
-                    .deep_copy()?,
-            )
+            None
         };
         let seed = seed.deep_copy()?;
         let mut ready = vec![&seed];
@@ -375,7 +526,7 @@ impl Inner {
             .is_some_and(|owner| owner.tracking)
     }
     pub fn observe_mtp(&mut self, seq: u32, tokens: &[u32], hidden: &[MxArray]) -> Result<()> {
-        let Some(mut owner) = self.mtp.owners.remove(&seq) else {
+        let Some(owner) = self.mtp.owners.remove(&seq) else {
             return Ok(());
         };
         if !owner.tracking {
@@ -386,18 +537,75 @@ impl Inner {
                 "Qwen4 MTP target hidden alignment mismatch",
             ));
         }
-        // Prefill hands over lazy views of its hidden window, and a verifier
-        // restore must not reinstate a frontier that still holds them.
-        let lazy: Vec<_> = hidden
-            .iter()
-            .filter(|h| !unsafe { mlx_sys::mlx_array_is_available(h.as_raw_ptr()) })
-            .collect();
-        MxArray::eval_arrays_with_context(&lazy, "qwen4::mtp::target_rows")?;
-        for (&token, target_hidden) in tokens.iter().zip(hidden) {
-            if let Some(previous) = owner.hidden.replace(target_hidden.clone()) {
-                owner.rows.push((previous, token));
+        if tokens.is_empty() {
+            self.mtp.owners.insert(seq, owner);
+            return Ok(());
+        }
+        let window = if hidden.len() == 1 {
+            hidden[0].clone()
+        } else {
+            concatenate_bounded_axis1(hidden)?
+        };
+        self.observe_mtp_owner(seq, owner, tokens, &window)
+    }
+
+    /// Contiguous-window variant of [`observe_mtp`]: accepts a single
+    /// `[1, tokens.len(), 4H]` hidden window directly without slicing into
+    /// per-row arrays and re-concatenating.
+    pub fn observe_mtp_window(
+        &mut self,
+        seq: u32,
+        tokens: &[u32],
+        hidden_window: &MxArray,
+    ) -> Result<()> {
+        let Some(owner) = self.mtp.owners.remove(&seq) else {
+            return Ok(());
+        };
+        if !owner.tracking {
+            return Ok(());
+        }
+        if tokens.is_empty() {
+            self.mtp.owners.insert(seq, owner);
+            return Ok(());
+        }
+        if hidden_window.ndim()? != 3
+            || hidden_window.shape_at(0)? != 1
+            || hidden_window.shape_at(1)? as usize != tokens.len()
+        {
+            return Err(Error::from_reason(
+                "Qwen4 MTP target hidden alignment mismatch",
+            ));
+        }
+        self.observe_mtp_owner(seq, owner, tokens, hidden_window)
+    }
+
+    fn observe_mtp_owner(
+        &mut self,
+        seq: u32,
+        mut owner: Owner,
+        tokens: &[u32],
+        window: &MxArray,
+    ) -> Result<()> {
+        // Prefill hands over a lazy hidden window: flush asynchronously on
+        // Metal (no blocking GPU drain!) to break graph retention without
+        // stalling prefill between chunks.
+        if !unsafe { mlx_sys::mlx_array_is_available(window.as_raw_ptr()) } {
+            MxArray::flush_graph_barrier_with_context(&[window], "qwen4::mtp::target_rows")?;
+        }
+        let n = tokens.len();
+        if n == 1 {
+            if let Some(previous) = owner.hidden.replace(window.clone()) {
+                owner.rows.push_chunk(previous, tokens);
             }
             owner.frontier += 1;
+        } else {
+            let last = window.slice_axis(1, (n - 1) as i64, n as i64)?;
+            let init = window.slice_axis(1, 0, (n - 1) as i64)?;
+            if let Some(previous) = owner.hidden.replace(last) {
+                owner.rows.push_chunk(previous, &tokens[..1]);
+            }
+            owner.rows.push_chunk(init, &tokens[1..]);
+            owner.frontier += n;
         }
         let width = self.decoder.prefill_chunk_size;
         let result = (|| {
@@ -408,9 +616,9 @@ impl Inner {
                     owner.aligned = false;
                     owner.segments.clear();
                 }
-                let (h, t): (Vec<_>, Vec<_>) = owner.rows.drain(..width).unzip();
+                let (h, t) = owner.rows.take_prefix(width)?;
                 self.decoder
-                    .draft_prefill(&h, &t, position, &mut owner.cache)?;
+                    .draft_prefill_window(&h, &t, position, &mut owner.cache)?;
             }
             Ok(())
         })();
@@ -442,8 +650,9 @@ impl Inner {
             .checked_sub(1)
             .ok_or_else(|| Error::from_reason("Qwen4 MTP empty frontier"))?;
         let mut cache = owner.cache.clone();
-        let (mut hidden, mut tokens): (Vec<_>, Vec<_>) = owner.rows.iter().cloned().unzip();
-        hidden.push(seed);
+        let mut hidden = owner.rows.as_window_with_tail(&seed)?;
+        let mut tokens = Vec::with_capacity(owner.rows.len() + 1);
+        tokens.extend_from_slice(&owner.rows.tokens);
         tokens.push(anchor);
         let mut position = start + 1 - tokens.len();
         let mut draft_ids = Vec::new();
@@ -454,27 +663,36 @@ impl Inner {
         let cfg = crate::engine::mtp_decode::mtp_draft_sampling_config(cfg);
         for i in 0..cap.min(3) {
             self.decoder.check_cancelled()?;
-            let (next, logits, draft) = self
-                .decoder
-                .draft_step(&hidden, &tokens, position, &mut cache)?;
-            let logits = logits.reshape(&[-1])?;
-            let id = if greedy {
-                logits.argmax(-1, None)?.astype(DType::Int32)?
-            } else {
-                let dist = crate::sampling::sampling_distribution(&logits, Some(cfg))?
-                    .astype(DType::Float32)?;
-                let id = crate::sampling::sample_dense_distribution_array(&dist, rng)?;
-                draft_dists.push(dist);
-                id
-            };
-            let probabilities = if confidence {
-                Some(crate::nn::Activations::softmax_precise(
-                    &logits.astype(DType::Float32)?,
-                    Some(-1),
-                )?)
-            } else {
-                None
-            };
+            let (next, id, draft, probabilities) =
+                if greedy && !confidence && self.decoder.supports_lm_head_greedy() {
+                    let (next, id, draft) = self
+                        .decoder
+                        .draft_step_greedy_window(&hidden, &tokens, position, &mut cache)?;
+                    (next, id, draft, None)
+                } else {
+                    let (next, logits, draft) = self
+                        .decoder
+                        .draft_step_window(&hidden, &tokens, position, &mut cache)?;
+                    let logits = logits.reshape(&[-1])?;
+                    let id = if greedy {
+                        logits.argmax(-1, None)?.astype(DType::Int32)?
+                    } else {
+                        let dist = crate::sampling::sampling_distribution(&logits, Some(cfg))?
+                            .astype(DType::Float32)?;
+                        let id = crate::sampling::sample_dense_distribution_array(&dist, rng)?;
+                        draft_dists.push(dist);
+                        id
+                    };
+                    let probabilities = if confidence {
+                        Some(crate::nn::Activations::softmax_precise(
+                            &logits.astype(DType::Float32)?,
+                            Some(-1),
+                        )?)
+                    } else {
+                        None
+                    };
+                    (next, id, draft, probabilities)
+                };
             let mut ready = vec![&id, &next];
             ready.extend(probabilities.iter());
             if i == 0 {
@@ -500,7 +718,7 @@ impl Inner {
                 keep_probabilities.push(probabilities.item_at_float32(token as usize)?);
             }
             draft_ids.push(token as i32);
-            hidden = vec![next];
+            hidden = next;
             tokens = vec![token];
             position = start + i + 1;
             cache = draft;
@@ -967,5 +1185,61 @@ impl Inner {
             self.record_committed_draft_taps(committed_taps)?;
         }
         Ok(results)
+    }
+}
+
+#[cfg(test)]
+mod mtp_window_tests {
+    use super::*;
+
+    #[test]
+    fn waiting_rows_take_prefix_splits_mixed_chunks_without_drift() {
+        let mut q = WaitingRows::default();
+        let make = |start: usize, count: usize| -> (MxArray, Vec<u32>) {
+            let vals: Vec<f32> = (start..start + count)
+                .flat_map(|r| {
+                    [
+                        r as f32,
+                        (r * 10 + 1) as f32,
+                        (r * 10 + 2) as f32,
+                        (r * 10 + 3) as f32,
+                    ]
+                })
+                .collect();
+            let arr = MxArray::from_float32(&vals, &[1, count as i64, 4]).unwrap();
+            let toks: Vec<u32> = (start..start + count).map(|r| (r + 100) as u32).collect();
+            (arr, toks)
+        };
+        let (a, ta) = make(0, 3);
+        let (b, tb) = make(3, 1);
+        let (c, tc) = make(4, 5);
+        q.push_chunk(a, &ta);
+        q.push_chunk(b, &tb);
+        q.push_chunk(c, &tc);
+        assert_eq!(q.len(), 9);
+
+        // Drain 6 rows (spanning chunk a(3), b(1), and prefix 2 of c(5)).
+        let (win1, toks1) = q.take_prefix(6).unwrap();
+        assert_eq!(toks1, vec![100, 101, 102, 103, 104, 105]);
+        assert_eq!(win1.shape().unwrap().as_ref(), &[1, 6, 4]);
+        let flat1 = win1.to_float32().unwrap();
+        for r in 0..6 {
+            assert_eq!(flat1[r * 4], r as f32);
+            assert_eq!(flat1[r * 4 + 3], (r * 10 + 3) as f32);
+        }
+        assert_eq!(q.len(), 3);
+
+        // Drain remaining 3 rows from the split tail of c.
+        let (win2, toks2) = q.take_prefix(3).unwrap();
+        assert_eq!(toks2, vec![106, 107, 108]);
+        assert_eq!(win2.shape().unwrap().as_ref(), &[1, 3, 4]);
+        let flat2 = win2.to_float32().unwrap();
+        for i in 0..3 {
+            let r = 6 + i;
+            assert_eq!(flat2[i * 4], r as f32);
+            assert_eq!(flat2[i * 4 + 3], (r * 10 + 3) as f32);
+        }
+        assert_eq!(q.len(), 0);
+        assert!(q.as_window().unwrap().is_none());
     }
 }

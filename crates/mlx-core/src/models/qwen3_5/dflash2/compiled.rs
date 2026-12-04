@@ -18,9 +18,9 @@ use crate::nn::Embedding;
 const COMPILED_DRAFT_TAG: u64 = 0xDFA2_0000_0000_0000;
 const COMPILED_DRAFT_BATCHED_TAG: u64 = 0xDFA3_0000_0000_0000;
 /// Bit 15 in non-embedded `COMPILED_DRAFT_TAG` graph IDs: distinguishes
-/// attention key views that exceed Metal NAX draft attention's 2,056-row
-/// contract (`mlx_dflash2_attention.cpp::supported`) from `<= 2056`-row views
-/// so a pre-wrap NAX tape is never replayed on a wrapped guarded ring.
+/// attention key views that exceed Metal NAX draft attention's 2,112-row
+/// contract (`mlx_dflash2_attention.cpp::supported`) from `<= 2112`-row views
+/// so a pre-wrap NAX tape is never replayed on a ring exceeding the NAX cap.
 const COMPILED_OVER_NAX_BIT: u64 = 1u64 << 15;
 /// Erase mask covering `COMPILED_DRAFT_BATCHED_TAG` (bits 48..64) and the
 /// 21-bit model id (bits 27..48), leaving bits 0..27 for `(n_lanes, nax_bitmask,
@@ -28,7 +28,10 @@ const COMPILED_OVER_NAX_BIT: u64 = 1u64 << 15;
 const COMPILED_DRAFT_BATCHED_ERASE_MASK: u64 = 0xffff_ffff_f800_0000;
 /// Upper bound on attention key rows admitted by Metal NAX draft attention
 /// (`crates/mlx-sys/src/metal/mlx_dflash2_attention.cpp::supported`).
-const METAL_DRAFT_NAX_MAX_KEY_ROWS: i64 = 2056;
+/// Covers the production `2048 + 8 + DRAFT_RING_GUARD_SLOTS (16) = 2072` ring
+/// plus 8 appended query rows (`2080`) with headroom so wrapped long-context
+/// sessions stay on Metal NAX without falling back to generic SDPA.
+const METAL_DRAFT_NAX_MAX_KEY_ROWS: i64 = 2112;
 static NEXT_COMPILED_DRAFT: AtomicU64 = AtomicU64::new(1);
 
 #[inline]
@@ -177,18 +180,24 @@ fn build_bucketed_linear_mask(
     end: i64,
     bucket_ctx: i64,
     window: i64,
+    is_causal: bool,
 ) -> Result<MxArray> {
     let key_len = bucket_ctx + rows;
     let mut visible = vec![0u8; (rows * key_len) as usize];
     for r in 0..rows {
         let query = query_base + r;
         let row_off = (r * key_len) as usize;
-        let lo = start.max(query - window + 1).clamp(0, end);
-        if lo < end {
-            visible[row_off + lo as usize..row_off + end as usize].fill(1);
+        let hi = if is_causal {
+            end.min(query + 1).max(0)
+        } else {
+            end
+        };
+        let lo = start.max(query - window + 1).clamp(0, hi);
+        if lo < hi {
+            visible[row_off + lo as usize..row_off + hi as usize].fill(1);
         }
         for j in 0..rows {
-            if query - (end + j) < window {
+            if query - (end + j) < window && (!is_causal || end + j <= query) {
                 visible[row_off + (bucket_ctx + j) as usize] = 1;
             }
         }
@@ -328,6 +337,7 @@ impl DFlash2Model {
                 end,
                 bctx,
                 window_size,
+                self.config.is_causal,
             )?)
         } else {
             context.layers[0].block_mask(
@@ -335,6 +345,7 @@ impl DFlash2Model {
                 context.logical_len,
                 rows,
                 window_size,
+                self.config.is_causal,
             )?
         };
         let has_mask = mask.is_some();
@@ -1121,8 +1132,8 @@ impl DFlash2Model {
     /// Cache key `(n_lanes, mask_bitmask, nax_bitmask, rows)` under
     /// `COMPILED_DRAFT_BATCHED_TAG` allows varying per-lane context lengths
     /// `end_i` to reuse the exact same compiled graph with zero recompilation
-    /// and zero extra `eval` barriers while separating lanes `<= 2056` key rows
-    /// (Metal NAX draft attention) from `> 2056` key rows (generic SDPA).
+    /// and zero extra `eval` barriers while separating lanes `<= 2112` key rows
+    /// (Metal NAX draft attention) from `> 2112` key rows (generic SDPA).
     pub(super) fn forward_embedded_compiled_batched(
         &self,
         embedded: &MxArray,
@@ -1203,9 +1214,16 @@ impl DFlash2Model {
                     end,
                     bctx,
                     window_size,
+                    self.config.is_causal,
                 )?)
             } else {
-                ctx.layers[0].block_mask(&mut ctx.mask_memo, ctx.logical_len, rows, window_size)?
+                ctx.layers[0].block_mask(
+                    &mut ctx.mask_memo,
+                    ctx.logical_len,
+                    rows,
+                    window_size,
+                    self.config.is_causal,
+                )?
             };
             if mask.is_some() {
                 if !uniform_heads {
@@ -1386,7 +1404,7 @@ mod tests {
     #[test]
     fn bucketed_linear_mask_matches_exact_visibility_and_masks_gap() {
         // Unwrapped window near sliding boundary: start=1, end=2048, bucket=2048, rows=8.
-        let mask = build_bucketed_linear_mask(2048, 8, 1, 2048, 2048, 2048).unwrap();
+        let mask = build_bucketed_linear_mask(2048, 8, 1, 2048, 2048, 2048, false).unwrap();
         assert_eq!(mask.shape().unwrap().as_ref(), [1, 1, 8, 2056]);
         let vals = mask.astype(DType::Int32).unwrap().to_int32().unwrap();
         for r in 0..8usize {
@@ -1401,22 +1419,68 @@ mod tests {
             }
         }
 
-        // Smaller bucket with gap slots [100..256) masked out.
-        let mask2 = build_bucketed_linear_mask(100, 8, 0, 100, 256, 2048).unwrap();
-        assert_eq!(mask2.shape().unwrap().as_ref(), [1, 1, 8, 264]);
-        let vals2 = mask2.astype(DType::Int32).unwrap().to_int32().unwrap();
+        // Causal mode on the same boundary: tail columns are strictly lower-triangular.
+        let causal_mask = build_bucketed_linear_mask(2048, 8, 1, 2048, 2048, 2048, true).unwrap();
+        assert_eq!(causal_mask.shape().unwrap().as_ref(), [1, 1, 8, 2056]);
+        let cvals = causal_mask
+            .astype(DType::Int32)
+            .unwrap()
+            .to_int32()
+            .unwrap();
         for r in 0..8usize {
-            let row = &vals2[r * 264..(r + 1) * 264];
-            assert!(row[..100].iter().all(|&v| v == 1));
-            assert!(row[100..256].iter().all(|&v| v == 0));
-            assert!(row[256..264].iter().all(|&v| v == 1));
+            let query = 2048 + r as i64;
+            let row = &cvals[r * 2056..(r + 1) * 2056];
+            for (k, &val) in row.iter().enumerate().take(2048usize) {
+                let expected = i32::from(k >= 1 && (query - k as i64) < 2048);
+                assert_eq!(val, expected, "causal r={r} k={k}");
+            }
+            for j in 0..8usize {
+                let expected = i32::from(j <= r);
+                assert_eq!(row[2048 + j], expected, "causal r={r} tail j={j}");
+            }
+        }
+
+        // Smaller bucket with gap slots [100..256) masked out, both non-causal and causal.
+        for is_causal in [false, true] {
+            let mask2 = build_bucketed_linear_mask(100, 8, 0, 100, 256, 2048, is_causal).unwrap();
+            assert_eq!(mask2.shape().unwrap().as_ref(), [1, 1, 8, 264]);
+            let vals2 = mask2.astype(DType::Int32).unwrap().to_int32().unwrap();
+            for r in 0..8usize {
+                let row = &vals2[r * 264..(r + 1) * 264];
+                assert!(row[..100].iter().all(|&v| v == 1));
+                assert!(row[100..256].iter().all(|&v| v == 0));
+                for j in 0..8usize {
+                    let expected = i32::from(!is_causal || j <= r);
+                    assert_eq!(
+                        row[256 + j],
+                        expected,
+                        "causal={is_causal} r={r} tail j={j}"
+                    );
+                }
+            }
+        }
+
+        // Negative gap in causal mode (`query_base < end`): future context rows are also masked.
+        let neg_gap = build_bucketed_linear_mask(98, 8, 0, 100, 256, 2048, true).unwrap();
+        let nvals = neg_gap.astype(DType::Int32).unwrap().to_int32().unwrap();
+        for r in 0..8usize {
+            let query = 98 + r as i64;
+            let row = &nvals[r * 264..(r + 1) * 264];
+            for (k, &val) in row[..256].iter().enumerate() {
+                let expected = i32::from(k < 100 && (k as i64) <= query);
+                assert_eq!(val, expected, "neg_gap r={r} k={k}");
+            }
+            for j in 0..8usize {
+                let expected = i32::from(100 + j as i64 <= query);
+                assert_eq!(row[256 + j], expected, "neg_gap r={r} tail j={j}");
+            }
         }
     }
 
     #[test]
     fn compiled_fn_ids_separate_metal_nax_admission_tier_and_match_erase_masks() {
         let model_id = 0x1_2345u64;
-        // Solo body IDs separate `<= 2056` vs `> 2056` key rows and remain under
+        // Solo body IDs separate `<= 2112` vs `> 2112` key rows and remain under
         // `COMPILED_DRAFT_TAG` erase mask `0xffff_ffff_ffff_0000`.
         let solo_nax = compiled_body_fn_id(model_id, true, false, 8);
         let solo_sdpa = compiled_body_fn_id(model_id, true, true, 8);

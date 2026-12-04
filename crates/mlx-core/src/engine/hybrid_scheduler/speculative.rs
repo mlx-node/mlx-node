@@ -842,6 +842,7 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
                 }
             };
             if let Some(batch_err) = batch_eval_err {
+                self.inner.abort_scheduled_propose_eval();
                 let mut solo_retry_indices = Vec::new();
                 for (wi, res) in proposals.iter_mut().enumerate() {
                     if !evaluated_in_batch[wi] {
@@ -871,6 +872,8 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
                         profiling,
                     );
                 }
+            } else {
+                self.inner.finish_scheduled_propose_eval();
             }
             for (mut item, proposal) in work.into_iter().zip(proposals) {
                 let turn = &mut running[item.turn_index];

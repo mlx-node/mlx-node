@@ -1485,7 +1485,11 @@ fn one_staging_buffer_serves_every_lane() {
     assert_eq!(disk(&inner).encoded, lanes as usize);
     // The stalling write's own record lies beside them.
     assert_eq!(files(&root, "dflash2_state").len(), lanes as usize + 1);
-    let span = memory::encoded_state_bytes(&inner.decoder.config, inner.has_mtp);
+    let span = memory::encoded_state_bytes_for(
+        &inner.decoder.config,
+        inner.decoder.prefill_slice_size(),
+        inner.has_mtp,
+    );
     assert_eq!(disk(&inner).spans(), &[span]);
     let fingerprint = disk(&inner).tier().state_fingerprint;
     for key in want {

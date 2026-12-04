@@ -1038,9 +1038,13 @@ type ReplayCaptureStreamEvent = ChatStreamEvent & {
   textAuthoritative?: boolean;
 };
 
+function isThinkingOffEffort(effort: string | undefined): boolean {
+  return effort === 'none' || effort === 'off';
+}
+
 /** Mirror the native default used by `resolve_include_reasoning`. */
 function includesReasoning(config: ChatConfig): boolean {
-  return config.includeReasoning ?? config.reasoningEffort !== 'none';
+  return config.includeReasoning ?? !isThinkingOffEffort(config.reasoningEffort);
 }
 
 /**
@@ -1051,10 +1055,10 @@ function includesReasoning(config: ChatConfig): boolean {
 function withReplayReasoning(config: ChatConfig, model: SessionCapableModel): ChatConfig {
   if (includesReasoning(config)) return config;
   if (model.supportsReplayReasoningCapture?.() !== true) return config;
-  // A zero-budget "none" turn cannot produce a reasoning body worth
+  // A zero-budget "none"/"off" turn cannot produce a reasoning body worth
   // replaying. Preserve the caller's native suppression flag for this common
   // short-generation path (for example title generation).
-  if (config.reasoningEffort === 'none' && (config.thinkingTokenBudget ?? 0) <= 0) {
+  if (isThinkingOffEffort(config.reasoningEffort) && (config.thinkingTokenBudget ?? 0) <= 0) {
     return config;
   }
   return { ...config, includeReasoning: true };
@@ -1494,7 +1498,7 @@ export async function countPromptTokens(
     throw new Error('countPromptTokens: the model has no applyChatTemplate()');
   }
   const effort = config.reasoningEffort;
-  const enableThinking = effort === undefined ? null : effort !== 'none';
+  const enableThinking = effort === undefined ? null : !isThinkingOffEffort(effort);
   const tokens = await model.applyChatTemplate(messages, true, config.tools ?? null, enableThinking, effort ?? null);
   const hasImages = messages.some((message) => (message.images?.length ?? 0) > 0);
   if (!hasImages || typeof model.expandedPromptTokenCount !== 'function') {

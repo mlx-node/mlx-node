@@ -72,24 +72,46 @@ pub fn config(store: &Store) -> Result<Config> {
         let n = integer(&key)?;
         text.insert(hf.into(), json!(n));
     }
+    let block_count = integer("qwen4exp.block_count")?;
+    let nextn = m
+        .get("qwen4exp.nextn_predict_layers")
+        .and_then(GgufMetaValue::as_u64)
+        .unwrap_or(0);
+    if nextn > 1 {
+        return Err(Error::from_reason(format!(
+            "Unsupported qwen4exp.nextn_predict_layers {nextn}; only 0 or 1 is supported"
+        )));
+    }
+    let trunk_layers = block_count
+        .checked_sub(nextn)
+        .filter(|&n| n > 0)
+        .ok_or_else(|| Error::from_reason("Invalid qwen4exp.block_count for inline MTP"))?;
+    text.insert("num_hidden_layers".into(), json!(trunk_layers));
     let ratios = integers(m, "qwen4exp.attention.compress_ratios")?;
     let ratio = ratios
         .iter()
         .find(|&&n| n > 0)
         .copied()
         .ok_or_else(|| Error::from_reason("Missing QSA compression ratio"))?;
-    if ratios.len() as u64 != integer("qwen4exp.block_count")?
-        || ratios.iter().any(|&r| r != 0 && r != ratio)
-    {
+    let expected_ratio_len = ratios.len() as u64 == block_count
+        || (nextn > 0 && store.inline_mtp_block.is_none() && ratios.len() as u64 == trunk_layers);
+    if !expected_ratio_len || ratios.iter().any(|&r| r != 0 && r != ratio) {
         return Err(Error::from_reason(
             "Unsupported per-layer QSA compression ratios",
+        ));
+    }
+    if let Some(mtp_block) = store.inline_mtp_block
+        && ratios.get(mtp_block).copied() != Some(ratio)
+    {
+        return Err(Error::from_reason(
+            "Inline MTP block must use the model QSA compression ratio",
         ));
     }
     text.insert("indexer_compress_ratio".into(), json!(ratio));
     text.insert(
         "layer_types".into(),
         json!(
-            ratios
+            ratios[..trunk_layers as usize]
                 .iter()
                 .map(|&r| if r == 0 {
                     "linear_attention"
@@ -526,7 +548,7 @@ mod tests {
         let (store, config) = tokenizer_fixture();
 
         // Hold the same lock file the sweep would hold while deleting the
-        // sidecar: `.mlx-qwen4-assets-v3-{identity}.lock`. flock is
+        // sidecar: `.mlx-qwen4-assets-v4-{identity}.lock`. flock is
         // per-open-description, so this fd blocks assets_sidecar_lock.
         let canonical = source.canonicalize().unwrap();
         let metadata = fs::metadata(&canonical).unwrap();
@@ -765,12 +787,13 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
-    /// A completed sidecar of the previous version (special USER_DEFINED
-    /// rows), published or as this pid's live fallback, is never served:
-    /// the load rebuilds and the tags come back not special.
+    /// Completed sidecars of previous versions (v2 and v3, both published and
+    /// as this pid's live fallback) are never served: the load rebuilds a fresh
+    /// v4 sidecar and the tags come back not special.
     #[test]
     fn asset_cache_never_reuses_an_older_sidecar_version() {
         use crate::utils::gguf::sweep_env_lock;
+        use sha2::{Digest, Sha256};
         let _env_guard = sweep_env_lock().lock().unwrap();
         let root = std::env::temp_dir().join(format!("qwen4-assets-{}", uuid::Uuid::new_v4()));
         let cache = root.join("cache");
@@ -786,17 +809,36 @@ mod tests {
             fs::write(dir.join("tokenizer.json"), b"{\"stale\":true}").unwrap();
             fs::write(dir.join("complete"), b"1").unwrap();
         };
-        let published = cache.join(format!(".mlx-qwen4-assets-v2-{identity}"));
-        let live = cache.join(format!(
+        let published_v2 = cache.join(format!(".mlx-qwen4-assets-v2-{identity}"));
+        let live_v2 = cache.join(format!(
             ".mlx-qwen4-assets-live-{identity}-{}",
             std::process::id()
         ));
-        stale(&published);
-        stale(&live);
+        let v3_identity: String = Sha256::digest(format!(".mlx-qwen4-assets-v3-{identity}"))
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let published_v3 = cache.join(format!(".mlx-qwen4-assets-v3-{v3_identity}"));
+        let live_v3 = cache.join(format!(
+            ".mlx-qwen4-assets-live-{v3_identity}-{}",
+            std::process::id()
+        ));
+        stale(&published_v2);
+        stale(&live_v2);
+        stale(&published_v3);
+        stale(&live_v3);
 
         let dir = assets_in(&source, &store, &config, &cache).unwrap();
-        assert_ne!(dir, published);
-        assert_ne!(dir, live);
+        assert_ne!(dir, published_v2);
+        assert_ne!(dir, live_v2);
+        assert_ne!(dir, published_v3);
+        assert_ne!(dir, live_v3);
+        let dir_name = dir.file_name().unwrap().to_string_lossy();
+        assert!(
+            dir_name.starts_with(".mlx-qwen4-assets-v4-"),
+            "fresh sidecar must use v4 prefix, got {dir_name}"
+        );
+        assert_eq!(dir, cache.join(native_gguf_assets_dir_name(&identity)));
         let tokenizer: Value =
             serde_json::from_slice(&fs::read(dir.join("tokenizer.json")).unwrap()).unwrap();
         let special = |content: &str| {

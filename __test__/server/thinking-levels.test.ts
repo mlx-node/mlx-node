@@ -38,7 +38,13 @@ const TABLE: Record<string, { levels: string[]; settings: Record<string, LevelSe
   qwen3_moe: BUDGET_FAMILY,
   qwen3_5: BUDGET_EFFORT_FAMILY,
   qwen3_5_moe: BUDGET_FAMILY,
-  qwen4_exp: BUDGET_EFFORT_FAMILY,
+  qwen4_exp: {
+    levels: ['none', 'low', 'medium', 'high', 'max'],
+    settings: {
+      ...BUDGET_EFFORT_FAMILY.settings,
+      max: { reasoningEffort: 'max' },
+    },
+  },
   nemotron_h: BUDGET_FAMILY,
   deepseek_v41: BUDGET_EFFORT_FAMILY,
   hy_v4_flash: {
@@ -135,6 +141,43 @@ describe('thinking levels: the family table', () => {
       { value: 'high', label: 'High', default: true },
     ]);
     expect(reasoningEffortsFor('hy_v4_flash')!.map((row) => row.label)).toEqual(['Off', 'Low', 'High', 'Max']);
+    expect(
+      levelsFor('qwen4_exp', [{ value: 'none' }, { value: 'low' }, { value: 'high' }, { value: 'xhigh' }]),
+    ).toEqual({
+      levels: ['none', 'low', 'high', 'max'],
+      default: 'high',
+    });
+    expect(
+      levelsFor('qwen4_exp', [
+        { value: 'none' },
+        { value: 'low' },
+        { value: 'medium' },
+        { value: 'high' },
+        { value: 'xhigh' },
+      ]),
+    ).toEqual(levelsFor('qwen4_exp'));
+    expect(
+      reasoningEffortsFor('qwen4_exp', [
+        { value: 'none' },
+        { value: 'low' },
+        { value: 'high' },
+        { value: 'xhigh' },
+      ]),
+    ).toEqual([
+      { value: 'none', label: 'Off' },
+      { value: 'low', label: 'Low' },
+      { value: 'high', label: 'High', default: true },
+      { value: 'max', label: 'Max' },
+    ]);
+    expect(
+      reasoningEffortsFor('qwen4_exp', [
+        { value: 'none' },
+        { value: 'low' },
+        { value: 'medium' },
+        { value: 'high' },
+        { value: 'xhigh' },
+      ]),
+    ).toEqual(reasoningEffortsFor('qwen4_exp'));
     for (const id of CHAT_FAMILY_IDS) {
       const rows = reasoningEffortsFor(id);
       if (rows === undefined) continue;

@@ -730,7 +730,10 @@ impl Decoder {
         };
         let need_indexer = max_pages * 8 > topk;
         if need_indexer
-            && (c.indexer_n_heads != 4 || c.indexer_head_dim != 128 || !(1..=512).contains(&topk))
+            && (c.indexer_n_heads != 4
+                || c.indexer_head_dim != 128
+                || !(1..=512).contains(&topk)
+                || projections.iq.shape_at(2)? <= 0)
         {
             return Ok(None);
         }
@@ -977,7 +980,10 @@ impl Decoder {
         };
         let need_indexer = max_pages * 8 > topk;
         if need_indexer
-            && (c.indexer_n_heads != 4 || c.indexer_head_dim != 128 || !(1..=512).contains(&topk))
+            && (c.indexer_n_heads != 4
+                || c.indexer_head_dim != 128
+                || !(1..=512).contains(&topk)
+                || projections.iq.shape_at(2)? <= 0)
         {
             return Ok(None);
         }
@@ -1900,7 +1906,7 @@ impl Decoder {
                 c.indexer_head_dim,
                 true,
             )?;
-            if self.scope.is_empty() && !self.has_media_rope() && self.yarn.is_none() {
+            if !self.in_mtp() && !self.has_media_rope() && self.yarn.is_none() {
                 if total_new_blocks == 1 {
                     self.rope(&norms, tape.pre_kv_len - tail)?
                 } else {

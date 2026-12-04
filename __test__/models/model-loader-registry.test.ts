@@ -31,7 +31,7 @@ const RAW_MODEL_TYPE_ALIASES = {
   qwen3_moe: ['qwen3_moe'],
   qwen3_5: ['qwen3_5'],
   qwen3_5_moe: ['qwen3_5_moe'],
-  qwen4_exp: ['qwen4_exp', 'qwen4_exp_text'],
+  qwen4_exp: ['qwen4_exp', 'qwen4_exp_text', 'qwen4_moe', 'qwen4_moe_text'],
   deepseek_v41: ['deepseek_v41'],
   hy_v4_flash: ['hy_v4_flash'],
   inkling2: ['inkling2', 'inkling2_loop', 'inkling2_text', 'inkling2_loop_text'],
@@ -383,5 +383,32 @@ describe('declarative model loader registry', () => {
       { value: 'high', label: 'High', default: true },
       { value: 'xhigh', label: 'X-High' },
     ]);
+
+    // Qwen4-35B-A3B under qwen4_exp advertises 4-level efforts (High default);
+    // Qwen3.8-Flash-Next keeps 5-level efforts (X-High default).
+    expect(reasoningEffortsFor('qwen4_exp')).toEqual([
+      { value: 'none', label: 'Off' },
+      { value: 'low', label: 'Low' },
+      { value: 'medium', label: 'Medium' },
+      { value: 'high', label: 'High' },
+      { value: 'xhigh', label: 'X-High', default: true },
+    ]);
+    expect(
+      reasoningEffortsFor('qwen4_exp', {
+        chatTemplate: "{%- if reasoning_effort not in ('xhigh', 'high', 'low', 'off') -%}{%- endif -%}",
+      }),
+    ).toEqual([
+      { value: 'none', label: 'Off' },
+      { value: 'low', label: 'Low' },
+      { value: 'high', label: 'High', default: true },
+      { value: 'xhigh', label: 'X-High' },
+    ]);
+  });
+
+  it('detects Qwen4MoeForConditionalGeneration and Qwen4MoeForCausalLM architectures as qwen4_exp', async () => {
+    for (const arch of ['Qwen4MoeForConditionalGeneration', 'Qwen4MoeForCausalLM']) {
+      await writeConfig({ architectures: [arch] });
+      await expect(detectModelType(tempDir)).resolves.toBe('qwen4_exp');
+    }
   });
 });

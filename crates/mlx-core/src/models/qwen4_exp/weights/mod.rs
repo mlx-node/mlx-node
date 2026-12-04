@@ -130,6 +130,16 @@ impl Tensor {
             Encoding::Safe(_) => None,
         }
     }
+    pub(super) fn is_gguf_quantized(&self) -> bool {
+        matches!(
+            self.encoding,
+            Encoding::Gguf(ty)
+                if !matches!(
+                    ty,
+                    GgufTensorType::F32 | GgufTensorType::F16 | GgufTensorType::BF16
+                )
+        )
+    }
     pub fn width(&self) -> Result<usize> {
         self.shape
             .last()
@@ -753,11 +763,105 @@ fn array_bytes(a: &MxArray) -> Result<u64> {
         })
 }
 
+/// Read-only memory-mapped checkpoint shard (`PROT_READ | MAP_PRIVATE`).
+///
+/// Unmapped automatically on drop. Safe to share across threads (`Send + Sync`)
+/// because the mapping is strictly read-only and stays live for the lifetime of
+/// its owning `Arc<MappedFile>`.
+#[cfg(unix)]
+pub(super) struct MappedFile {
+    ptr: *const u8,
+    len: usize,
+}
+
+// SAFETY: `MappedFile` owns a read-only (`PROT_READ`, `MAP_PRIVATE`) OS
+// mapping that is never written through `ptr` and is unmapped only in `Drop`.
+#[cfg(unix)]
+unsafe impl Send for MappedFile {}
+#[cfg(unix)]
+unsafe impl Sync for MappedFile {}
+
+#[cfg(unix)]
+impl MappedFile {
+    pub(super) fn open(path: &Path) -> std::io::Result<Option<Self>> {
+        use std::os::unix::io::AsRawFd;
+        let file = File::open(path)?;
+        let len_u64 = file.metadata()?.len();
+        if len_u64 == 0 {
+            return Ok(None);
+        }
+        let Ok(len) = usize::try_from(len_u64) else {
+            return Ok(None);
+        };
+        // SAFETY: `fd` is a valid open read-only file descriptor, `len > 0`,
+        // `addr` is null, and `PROT_READ | MAP_PRIVATE` creates a read-only
+        // private mapping backed by the file.
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ,
+                libc::MAP_PRIVATE,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED || ptr.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(Some(Self {
+            ptr: ptr.cast::<u8>().cast_const(),
+            len,
+        }))
+    }
+
+    #[inline]
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Borrow `[offset .. offset + len)` if fully within the mapped file.
+    #[inline]
+    pub(super) fn slice(&self, offset: u64, len: usize) -> Option<&[u8]> {
+        let start = usize::try_from(offset).ok()?;
+        let end = start.checked_add(len)?;
+        if end > self.len {
+            return None;
+        }
+        // SAFETY: `start + len <= self.len`, and `self.ptr` points to a live
+        // read-only mapping of `self.len` bytes for the lifetime of `&self`.
+        Some(unsafe { std::slice::from_raw_parts(self.ptr.add(start), len) })
+    }
+}
+
+#[cfg(unix)]
+impl Drop for MappedFile {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() && self.len > 0 {
+            // SAFETY: `self.ptr` and `self.len` came directly from `libc::mmap`
+            // and have not been unmapped yet.
+            unsafe {
+                let _ = libc::munmap(self.ptr as *mut libc::c_void, self.len);
+            }
+        }
+    }
+}
+
 pub struct Store {
     #[cfg(test)]
     fixture: bool,
     pub tensors: HashMap<String, Tensor>,
     pub gguf: bool,
+    /// Block index of an inline GGUF MTP layer (`blk.{L}.*` + `blk.{L}.nextn.*`),
+    /// detected from `qwen4exp.nextn_predict_layers = 1`. Treated as auxiliary
+    /// so trunk hot/direct/slot residency never counts it as a main layer.
+    pub(super) inline_mtp_block: Option<usize>,
+    /// True when an external DFlash2 draft supersedes this checkpoint's inline
+    /// or auxiliary MTP head. `inline_mtp_block` is intentionally preserved so
+    /// trunk hot/routed/slot residency still excludes `blk.{L}.*`, while MTP
+    /// expert banks and MTP cache allowances are disabled cleanly.
+    mtp_disabled: bool,
     pub metadata: HashMap<String, GgufMetaValue>,
     cache: HashMap<(String, usize, usize), Arc<Weight>>,
     order: VecDeque<((String, usize, usize), u64)>,
@@ -847,6 +951,10 @@ pub struct Store {
     pub(in super::super) expert_fills: HashMap<(usize, u32), u32>,
     /// One open descriptor per checkpoint file; row reads `pread` through it.
     files: HashMap<PathBuf, Arc<File>>,
+    /// Read-only `mmap` handles for shard file(s) containing demand-fetched PLE
+    /// tables (`per_layer_token_embd.weight`) for zero-syscall row gathers.
+    #[cfg(unix)]
+    mapped_files: HashMap<PathBuf, Arc<MappedFile>>,
     rows: Option<Fetcher>,
     /// Rows the reader threads or the model thread still have to read;
     /// direct expert fills yield while it is above zero.
@@ -1128,6 +1236,8 @@ impl Store {
             fixture: self.fixture,
             tensors: self.tensors.clone(),
             gguf: self.gguf,
+            inline_mtp_block: self.inline_mtp_block,
+            mtp_disabled: self.mtp_disabled,
             metadata: self.metadata.clone(),
             cache: HashMap::new(),
             order: VecDeque::new(),
@@ -1179,6 +1289,8 @@ impl Store {
             layer_leases: HashMap::new(),
             expert_fills: HashMap::new(),
             files: HashMap::new(),
+            #[cfg(unix)]
+            mapped_files: self.mapped_files.clone(),
             rows: None,
             rows_pending: Arc::default(),
             row_readers: self.row_readers,
@@ -1203,14 +1315,67 @@ impl Store {
     /// Auxiliary source checkpoints contribute only descriptors, so their
     /// unrelated target tensors must not participate in residency admission.
     pub(super) fn open_metadata(path: &Path, _root: Option<&Path>) -> Result<Self> {
-        let s = Self::open_descriptors(path)?;
+        let mut s = Self::open_descriptors(path)?;
         #[cfg(unix)]
         if s.gguf {
+            s.map_ple_files();
             let root =
                 _root.map_or_else(|| super::packed_cache::cache_root(path), Path::to_path_buf);
             super::packed_cache::sweep_old_packs(&root);
         }
         Ok(s)
+    }
+
+    #[cfg(unix)]
+    fn map_ple_files(&mut self) {
+        let Some(ple_path) = self
+            .tensors
+            .get("per_layer_token_embd.weight")
+            .map(|t| t.path.clone())
+        else {
+            return;
+        };
+        if ple_path.as_os_str().is_empty() {
+            return;
+        }
+        if let std::collections::hash_map::Entry::Vacant(entry) = self.mapped_files.entry(ple_path)
+        {
+            match MappedFile::open(entry.key()) {
+                Ok(Some(mapped)) => {
+                    entry.insert(Arc::new(mapped));
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::debug!(
+                        path = %entry.key().display(),
+                        %error,
+                        "Qwen4 PLE mmap unavailable; falling back to pread"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Disable or re-enable MTP expert-bank budgeting, building, and readiness
+    /// without clearing `inline_mtp_block`. Used when DFlash2 takes precedence
+    /// over an inline `blk.{L}` or auxiliary MTP head (and toggled back to
+    /// `false` if auto-draft fallback drops the draft).
+    pub(in super::super) fn set_mtp_disabled(&mut self, disabled: bool) {
+        self.mtp_disabled = disabled;
+    }
+
+    /// True when every MTP routed-expert bank expected by this checkpoint
+    /// (inline `blk.{L}.ffn_*_exps.weight` or auxiliary `mtp.layers.0.mlp.experts.*`)
+    /// is installed and resident in `self.banks`.
+    pub(in super::super) fn mtp_banks_ready(&self) -> bool {
+        if self.mtp_disabled {
+            return false;
+        }
+        let names = self.mtp_expert_bank_names();
+        !names.is_empty()
+            && names
+                .iter()
+                .all(|name| self.tensors.contains_key(name) && self.banks.contains_key(name))
     }
 
     /// The tensors' descriptors and nothing else: no pack sweep, no payload.
@@ -1224,6 +1389,8 @@ impl Store {
                 .extension()
                 .and_then(|e| e.to_str())
                 .is_some_and(|e| e.eq_ignore_ascii_case("gguf")),
+            inline_mtp_block: None,
+            mtp_disabled: false,
             metadata: HashMap::new(),
             cache: HashMap::new(),
             order: VecDeque::new(),
@@ -1300,6 +1467,8 @@ impl Store {
             #[cfg(test)]
             expert_fills: HashMap::new(),
             files: HashMap::new(),
+            #[cfg(unix)]
+            mapped_files: HashMap::new(),
             rows: None,
             rows_pending: Arc::default(),
             #[cfg(test)]
@@ -1605,12 +1774,140 @@ impl Store {
         {
             return Err(err("GGUF split tensor count mismatch"));
         }
+        self.split_fused_hc_down_inject()?;
+        self.detect_inline_mtp_block()?;
         let source = DirectGgufSource::new(&paths)?;
         source.verify_path()?;
         let files = source.open_files()?;
         let file_refs: Vec<&File> = files.iter().collect();
         source.verify(&file_refs)?;
         self.gguf_source = Some(source);
+        Ok(())
+    }
+
+    /// Split fused `blk.{b}.hc_{attn,ffn}_down_inject.weight` (`[hc_lowrank + hc_count, 4H]`)
+    /// into separate `blk.{b}.hc_{attn,ffn}_down.weight` (`[hc_lowrank, 4H]`) and
+    /// `blk.{b}.hc_{attn,ffn}_inject.weight` (`[hc_count, 4H]`) descriptors on the
+    /// exact GGUF row byte boundary. Splitting keeps `hc_*_down` 64-aligned for
+    /// Tiled64 Q8_0 repacking and fused Metal `hc_down_inject`, while preserving
+    /// demand-read support for every quantization (e.g. Q8_0 trunk and Q5_K MTP).
+    fn split_fused_hc_down_inject(&mut self) -> Result<()> {
+        let mut fused_keys: Vec<String> = self
+            .tensors
+            .keys()
+            .filter(|name| {
+                name.starts_with("blk.")
+                    && (name.ends_with(".hc_attn_down_inject.weight")
+                        || name.ends_with(".hc_ffn_down_inject.weight"))
+            })
+            .cloned()
+            .collect();
+        if fused_keys.is_empty() {
+            return Ok(());
+        }
+        fused_keys.sort();
+        let lowrank = self
+            .metadata
+            .get("qwen4exp.hyper_connection.low_rank")
+            .and_then(GgufMetaValue::as_u64)
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|&n| n > 0)
+            .ok_or_else(|| {
+                err("Missing/invalid GGUF metadata qwen4exp.hyper_connection.low_rank")
+            })?;
+        let hc_count = self
+            .metadata
+            .get("qwen4exp.hyper_connection.count")
+            .and_then(GgufMetaValue::as_u64)
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|&n| n > 0)
+            .ok_or_else(|| err("Missing/invalid GGUF metadata qwen4exp.hyper_connection.count"))?;
+        let expected_rows = lowrank
+            .checked_add(hc_count)
+            .ok_or_else(|| err("Overflow computing fused HC down+inject row count"))?;
+        for key in fused_keys {
+            let tensor = self
+                .tensors
+                .remove(&key)
+                .ok_or_else(|| err(format!("Missing fused HC tensor {key}")))?;
+            if tensor.shape.len() != 2 || tensor.shape[0] != expected_rows {
+                return Err(err(format!(
+                    "Invalid fused HC tensor {key}: expected [{expected_rows}, W], got {:?}",
+                    tensor.shape
+                )));
+            }
+            let width = tensor.shape[1];
+            let row_bytes = tensor.row_bytes()?;
+            let down_bytes = row_bytes
+                .checked_mul(lowrank as u64)
+                .ok_or_else(|| err("Fused HC down byte size overflow"))?;
+            let inject_bytes = row_bytes
+                .checked_mul(hc_count as u64)
+                .ok_or_else(|| err("Fused HC inject byte size overflow"))?;
+            if down_bytes.checked_add(inject_bytes) != Some(tensor.bytes) {
+                return Err(err(format!("Unaligned fused HC tensor {key}")));
+            }
+            let inject_offset = tensor
+                .offset
+                .checked_add(down_bytes)
+                .ok_or_else(|| err("Fused HC inject offset overflow"))?;
+            let prefix = key
+                .strip_suffix("_down_inject.weight")
+                .ok_or_else(|| err(format!("Unexpected fused HC tensor name {key}")))?;
+            let down_name = format!("{prefix}_down.weight");
+            let inject_name = format!("{prefix}_inject.weight");
+            self.insert(
+                down_name,
+                Tensor {
+                    path: tensor.path.clone(),
+                    shape: vec![lowrank, width],
+                    offset: tensor.offset,
+                    bytes: down_bytes,
+                    encoding: tensor.encoding.clone(),
+                },
+            )?;
+            self.insert(
+                inject_name,
+                Tensor {
+                    path: tensor.path,
+                    shape: vec![hc_count, width],
+                    offset: inject_offset,
+                    bytes: inject_bytes,
+                    encoding: tensor.encoding,
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    fn detect_inline_mtp_block(&mut self) -> Result<()> {
+        let nextn = self
+            .metadata
+            .get("qwen4exp.nextn_predict_layers")
+            .and_then(GgufMetaValue::as_u64)
+            .unwrap_or(0);
+        if nextn == 0 {
+            return Ok(());
+        }
+        if nextn > 1 {
+            return Err(err(format!(
+                "Unsupported qwen4exp.nextn_predict_layers {nextn}; only 0 or 1 is supported"
+            )));
+        }
+        let block_count = self
+            .metadata
+            .get("qwen4exp.block_count")
+            .and_then(GgufMetaValue::as_u64)
+            .ok_or_else(|| err("Missing GGUF metadata qwen4exp.block_count"))?;
+        let mtp_block = block_count
+            .checked_sub(nextn)
+            .filter(|&n| n > 0)
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or_else(|| err("Invalid qwen4exp.block_count for inline MTP"))?;
+        let prefix = format!("blk.{mtp_block}.");
+        if self.tensors.keys().any(|k| k.starts_with(&prefix)) {
+            self.inline_mtp_block = Some(mtp_block);
+        }
         Ok(())
     }
     #[cfg(test)]
@@ -1758,10 +2055,10 @@ impl Store {
                     || name.starts_with("vision_tower.")
             })
             .collect::<Vec<_>>();
-        if additions
-            .iter()
-            .any(|(name, _)| self.tensors.contains_key(name))
-        {
+        if additions.iter().any(|(name, _)| {
+            self.tensors.contains_key(name)
+                || (self.inline_mtp_block.is_some() && name.starts_with("mtp."))
+        }) {
             return Err(err(
                 "Auxiliary checkpoint duplicates embedded Qwen4 tensors",
             ));
@@ -2187,7 +2484,10 @@ impl Store {
         let d = self.descriptor(name)?;
         let shape = d.shape.iter().map(|&i| i as i64).collect::<Vec<_>>();
         let rows = d.rows()?;
-        let out = self.read(name, 0, rows)?.dense()?.reshape(&shape)?;
+        let mut out = self.read(name, 0, rows)?.dense()?.reshape(&shape)?;
+        if residency::is_ple_conv_weight(name) && out.dtype()? != DType::Float32 {
+            out = out.astype(DType::Float32)?;
+        }
         if self.banks.contains_key(name) {
             self.dense_cache.insert(name.to_owned(), out.clone());
         }

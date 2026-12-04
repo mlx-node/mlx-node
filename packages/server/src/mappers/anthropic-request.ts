@@ -18,7 +18,7 @@ import { anthropicToolUseIdToInternal } from './anthropic-response.js';
 import {
   applyExtraBodyMtpOverrides,
   disableThinkingForForcedToolCall,
-  VALID_REASONING_EFFORTS,
+  normalizeReasoningEffort,
   validateCacheSalt,
 } from './request.js';
 
@@ -660,12 +660,13 @@ export function mapAnthropicRequest(
 
   const effort = req.extra_body?.reasoning_effort;
   if (effort !== undefined) {
-    if (typeof effort !== 'string' || !VALID_REASONING_EFFORTS.has(effort)) {
+    const normalizedEffort = normalizeReasoningEffort(effort);
+    if (normalizedEffort === undefined) {
       throw new Error('Invalid extra_body.reasoning_effort');
     }
-    const level = levelsFamily === undefined ? null : thinkingFor(levelsFamily, effort);
+    const level = levelsFamily === undefined ? null : thinkingFor(levelsFamily, normalizedEffort);
     if (level === null) {
-      config.reasoningEffort = effort as ChatConfig['reasoningEffort'];
+      config.reasoningEffort = normalizedEffort;
     } else {
       if (level.reasoningEffort !== undefined) config.reasoningEffort = level.reasoningEffort;
       if (level.thinkingTokenBudget !== undefined) config.thinkingTokenBudget = level.thinkingTokenBudget;

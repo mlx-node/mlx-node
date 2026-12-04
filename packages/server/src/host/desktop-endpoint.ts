@@ -500,6 +500,13 @@ export interface DesktopEndpoint {
   models: DesktopEndpointModel[];
 }
 
+/** One checkpoint reasoning-effort entry carried in the desktop endpoint file. */
+export interface DesktopEndpointReasoningEffort {
+  value: string;
+  label?: string;
+  default?: true;
+}
+
 /** A served model: its id, its path, and the base and build the app's model picker groups by. */
 export interface DesktopEndpointModel {
   name: string;
@@ -511,11 +518,27 @@ export interface DesktopEndpointModel {
   kind?: 'chat' | 'decision';
   /** Discovery's image support: before a load, the best guess the app has. */
   images?: boolean;
+  /** Discovery's checkpoint-specific reasoning efforts, when resolved. */
+  reasoningEfforts?: DesktopEndpointReasoningEffort[];
+}
+
+function validReasoningEffort(entry: unknown): boolean {
+  if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) return false;
+  const { value, label, default: isDefault } = entry as Record<string, unknown>;
+  return (
+    typeof value === 'string' &&
+    value !== '' &&
+    (label === undefined || (typeof label === 'string' && label !== '')) &&
+    (isDefault === undefined || isDefault === true)
+  );
 }
 
 function validModel(model: unknown): boolean {
   if (typeof model !== 'object' || model === null) return false;
-  const { name, path, base, variant, format, modelType, kind, images } = model as Record<string, unknown>;
+  const { name, path, base, variant, format, modelType, kind, images, reasoningEfforts } = model as Record<
+    string,
+    unknown
+  >;
   return (
     typeof name === 'string' &&
     typeof path === 'string' &&
@@ -527,7 +550,8 @@ function validModel(model: unknown): boolean {
     (format === 'gguf' || format === 'mlx') &&
     (modelType === undefined || (typeof modelType === 'string' && modelType !== '')) &&
     (kind === undefined || kind === 'chat' || kind === 'decision') &&
-    (images === undefined || typeof images === 'boolean')
+    (images === undefined || typeof images === 'boolean') &&
+    (reasoningEfforts === undefined || (Array.isArray(reasoningEfforts) && reasoningEfforts.every(validReasoningEffort)))
   );
 }
 

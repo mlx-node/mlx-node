@@ -8,7 +8,7 @@
 
 import { totalmem } from 'node:os';
 
-import { HY4_FLASH_DFLY2_B6, INKLING2_DFLASH2, QWEN38_DFLASH2 } from '@mlx-node/lm/draft-companion';
+import { HY4_FLASH_DFLY2_B6, INKLING2_DFLASH2, QWEN38_DFLASH2, QWEN4_35B_DFLASH2 } from '@mlx-node/lm/draft-companion';
 
 const GIB = 2 ** 30;
 
@@ -268,6 +268,35 @@ export const MODEL_CATALOG: readonly CatalogEntry[] = [
     // precedence over the inline MTP layer; downloaded alongside any build
     // install.
     draft: { ...QWEN38_DFLASH2, autoInstall: true },
+  },
+  {
+    label: 'Qwen4-35B-A3B',
+    description: '35B MoE (3B active) with vision and DFlash2 draft, 1M context · streams Engram from SSD',
+    minMemoryGb: 32,
+    // macOS / Apple Silicon only for now: CUDA is not supported yet.
+    platforms: ['darwin'],
+    ggufFamily: 'qwen4_exp',
+    builds: [
+      {
+        // Two split shards live under `UD-Q4_K_XL/` (shard 1: weights + inline MTP,
+        // shard 2: IQ4_NL Engram table streamed from SSD), and `mmproj-BF16.gguf`
+        // sits at the repo root (paired by parent search, BF16 before F16).
+        // The separate `MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf` is not globbed because
+        // the inline MTP head is carried in shard 1.
+        id: 'UD-Q4_K_XL',
+        hfRepo: 'unsloth/Qwen4-35B-A3B-GGUF',
+        globs: ['*UD-Q4_K_XL*', 'mmproj-BF16.gguf'],
+        assetsRepo: 'Qwen/Qwen4-35B-A3B',
+        sizeGb: 37.1,
+        source: 'Unsloth GGUF',
+        included: 'Vision and MTP fallback included · Engram streams from SSD',
+        platforms: ['darwin'],
+      },
+    ],
+    // Shared RadixArk DFlash2 draft pairs with Qwen4-35B-A3B on macOS and
+    // takes precedence over the inline MTP head; downloaded alongside any
+    // build install.
+    draft: { ...QWEN4_35B_DFLASH2, autoInstall: true, platforms: ['darwin'] },
   },
   {
     label: 'Qwen3.8-Flash-Next',
@@ -664,11 +693,13 @@ export function catalogTargetForSlug(
  */
 export function catalogSharesRepo(build: CatalogBuild, platform: NodeJS.Platform = process.platform): boolean {
   const repo = catalogBuildRepo(build, platform);
-  return MODEL_CATALOG.some((entry) =>
-    entry.builds.some(
-      (other) =>
-        other !== build && catalogSupportedOnPlatform(other, platform) && catalogBuildRepo(other, platform) === repo,
-    ),
+  return MODEL_CATALOG.some(
+    (entry) =>
+      catalogSupportedOnPlatform(entry, platform) &&
+      entry.builds.some(
+        (other) =>
+          other !== build && catalogSupportedOnPlatform(other, platform) && catalogBuildRepo(other, platform) === repo,
+      ),
   );
 }
 

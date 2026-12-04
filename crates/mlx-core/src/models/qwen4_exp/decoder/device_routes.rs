@@ -247,16 +247,25 @@ impl Decoder {
         project: bool,
         keep_hidden_views: bool,
     ) -> Result<MxArray> {
+        let prefill_shape_ok = (self.config.hidden_size == 2560
+            && self.config.moe_intermediate_size == 640
+            && self.config.num_experts_per_tok == 10)
+            || (super::batch::prefill_moe_fused_enabled()
+                && self.config.hidden_size >= 32
+                && self.config.hidden_size.is_multiple_of(32)
+                && self.config.moe_intermediate_size >= 32
+                && self.config.moe_intermediate_size.is_multiple_of(32)
+                && self.config.num_experts <= 512
+                && (1..=16).contains(&self.config.num_experts_per_tok));
         if windows
             .iter()
-            .any(|tokens| !(256..=1024).contains(&tokens.len()))
+            .any(|tokens| !(256..=4096).contains(&tokens.len()))
             || embeddings.is_some()
             || !self.gguf()
+            || !self.weights.embedding_is_bf16()
             || self.verification.is_some()
             || self.device_routes.is_active()
-            || self.config.hidden_size != 2560
-            || self.config.moe_intermediate_size != 640
-            || self.config.num_experts_per_tok != 10
+            || !prefill_shape_ok
             || !crate::engine::persistence::compiled_forward_backend_available()
             || !unsafe { mlx_sys::mlx_metal_is_nax_available() }
             || !super::super::tf32_enabled()
@@ -454,14 +463,13 @@ impl Decoder {
         {
             return completed_layers == 1 || completed_layers == 24;
         }
-        // On Metal direct identity-ready decode: submit right after Layer 0 so
-        // GPU starts immediately while CPU processes Layer 1 PLE + L1..L3,
-        // then after Layer 3 (4 completed layers) so L1..L3 hide L4..L23 graph
-        // build (eliminating the post-L0 host bubble), then once at the
-        // midpoint (Layer 23 / 24 completed layers) before the merged
-        // end-of-step barrier.
-        if self.device_routes.is_direct_identity() {
-            return matches!(completed_layers, 1 | 4 | 24);
+        // On Metal direct identity-ready decode (all weights GPU-resident and
+        // DirectFill finished): submit early overlap flushes after Layer 0 and
+        // Layer 3 (matching CUDA's L0+L3 schedule) so Metal starts executing
+        // immediately while CPU builds Layer 1 (PLE)..Layer 39 in parallel, and
+        // skip all later mid-pass flushes until the unified end-of-step barrier.
+        if self.device_routes.is_direct_identity() && !self.weights.direct_fill_pass() {
+            return matches!(completed_layers, 1 | 4);
         }
         // Match the upstream overlap schedule for partial-slot tentative passes:
         // start the first two layers, then submit groups of three while building
@@ -478,7 +486,8 @@ impl Decoder {
         layer: usize,
         precomputed_shared_gate: Option<&MxArray>,
     ) -> Result<Option<MxArray>> {
-        if self.device_routes.is_off() {
+        let off = self.device_routes.is_off();
+        if off && !self.weights.direct_layer_may_use_tiled64(layer) {
             return Ok(None);
         }
         let shared = ["gate", "up", "down"].map(|part| {
@@ -492,6 +501,9 @@ impl Decoder {
         let Some((banks, local)) = self.weights.device_expert_slots(layer, selected)? else {
             return Ok(None);
         };
+        if off && !banks.iter().any(|w| w.values.ndim().is_ok_and(|d| d == 3)) {
+            return Ok(None);
+        }
         let shared_gate_owned;
         let shared_gate = match precomputed_shared_gate {
             Some(g) => g,
@@ -510,14 +522,16 @@ impl Decoder {
             return Ok(None);
         };
         self.weights.finish_expert_slots(layer, &out)?;
-        self.device_routes.record(
-            layer,
-            selected,
-            "Qwen4 tentative decode lost its route tape",
-        )?;
-        #[cfg(test)]
-        {
-            self.fused_shared_layers += 1;
+        if !off {
+            self.device_routes.record(
+                layer,
+                selected,
+                "Qwen4 tentative decode lost its route tape",
+            )?;
+            #[cfg(test)]
+            {
+                self.fused_shared_layers += 1;
+            }
         }
         Ok(Some(out))
     }
@@ -528,16 +542,16 @@ impl Decoder {
     /// row kernels': a layer whose rows fall back to the one-row MoE would
     /// put one-row routes on the R-row tape.
     pub(super) fn verify_routes_on_device(&self) -> bool {
+        let c = &self.config;
         self.gguf()
             && crate::engine::persistence::compiled_forward_backend_available()
             && self.weights.plan.direct
-            && self.config.hidden_size == 2560
-            && self.config.moe_intermediate_size == 640
-            && self.config.num_experts == 512
-            && self.config.num_experts_per_tok == 10
-            && self
-                .weights
-                .direct_identity_ready(self.config.num_hidden_layers)
+            && c.hidden_size >= 32
+            && c.hidden_size.is_multiple_of(32)
+            && c.moe_intermediate_size >= 32
+            && c.moe_intermediate_size.is_multiple_of(32)
+            && matches!((c.num_experts, c.num_experts_per_tok), (512, 10) | (256, 8))
+            && self.weights.direct_identity_ready(c.num_hidden_layers)
     }
 
     /// `tentative_shared_experts` over the `[1, R, H]` verify rows.
@@ -549,7 +563,10 @@ impl Decoder {
         layer: usize,
         precomputed_shared_gate: Option<&MxArray>,
     ) -> Result<Option<MxArray>> {
-        if self.device_routes.is_off() || x.dtype()? != DType::BFloat16 {
+        let off = self.device_routes.is_off();
+        if (off && !self.weights.direct_layer_may_use_tiled64(layer))
+            || x.dtype()? != DType::BFloat16
+        {
             return Ok(None);
         }
         let shared = ["gate", "up", "down"].map(|part| {
@@ -563,6 +580,9 @@ impl Decoder {
         let Some((banks, local)) = self.weights.device_expert_slots(layer, selected)? else {
             return Ok(None);
         };
+        if off && !banks.iter().any(|w| w.values.ndim().is_ok_and(|d| d == 3)) {
+            return Ok(None);
+        }
         let shared_gate_owned;
         let shared_gate = match precomputed_shared_gate {
             Some(g) => g,
@@ -581,11 +601,13 @@ impl Decoder {
             return Ok(None);
         };
         self.weights.finish_expert_slots(layer, &out)?;
-        self.device_routes.record(
-            layer,
-            selected,
-            "Qwen4 tentative verify lost its route tape",
-        )?;
+        if !off {
+            self.device_routes.record(
+                layer,
+                selected,
+                "Qwen4 tentative verify lost its route tape",
+            )?;
+        }
         Ok(Some(out))
     }
 
@@ -631,12 +653,20 @@ impl Decoder {
         if self.route_guard.host_token() {
             return self.ordinary_token(token, head);
         }
+        let decode_shape_ok = (self.config.hidden_size == 2560
+            && self.config.moe_intermediate_size == 640
+            && self.config.num_experts_per_tok == 10)
+            || (self.config.hidden_size >= 256
+                && self.config.hidden_size.is_multiple_of(256)
+                && self.config.moe_intermediate_size >= 32
+                && self.config.moe_intermediate_size.is_multiple_of(32)
+                && self.config.num_experts >= 1
+                && self.config.num_experts <= 512
+                && (1..=16).contains(&self.config.num_experts_per_tok));
         if !self.gguf()
             || !crate::engine::persistence::compiled_forward_backend_available()
             || self.verification.is_some()
-            || self.config.hidden_size != 2560
-            || self.config.moe_intermediate_size != 640
-            || self.config.num_experts_per_tok != 10
+            || !decode_shape_ok
             || !self
                 .weights
                 .device_slots_ready(self.config.num_hidden_layers)
@@ -1140,7 +1170,7 @@ mod stage1d_device_routes_tests {
     use std::path::Path;
 
     #[test]
-    fn direct_identity_decode_submit_schedule_flushes_at_1_4_24() {
+    fn direct_identity_decode_submit_schedule_skips_mid_pass_flushes() {
         let path =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/qwen4-exp/model.gguf");
         let store = super::super::super::weights::Store::open_fixture(&path, None).unwrap();
@@ -1150,6 +1180,16 @@ mod stage1d_device_routes_tests {
         let submitted: Vec<usize> = (1..=48)
             .filter(|&completed| decoder.decode_should_submit(completed))
             .collect();
-        assert_eq!(submitted, vec![1, 4, 24]);
+        assert_eq!(
+            submitted,
+            vec![1, 4],
+            "direct identity decode should submit only early L0+L3 overlap flushes, got {submitted:?}"
+        );
+        // Partial-slot tentative passes retain the 2, 5, 8, ... overlap cadence.
+        decoder.device_routes = DeviceRouteMode::Tentative(Vec::new());
+        let tentative: Vec<usize> = (1..=11)
+            .filter(|&completed| decoder.decode_should_submit(completed))
+            .collect();
+        assert_eq!(tentative, vec![2, 5, 8, 11]);
     }
 }

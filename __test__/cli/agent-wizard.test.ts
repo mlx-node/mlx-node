@@ -30,9 +30,9 @@ function shellSplit(renderedArgs: string): string[] {
 const MODELS_DIR = '/custom/models';
 
 const GIB = 2 ** 30;
-/** RAM at which all four chat models are offered (Flash Next and Hy4-flash need 96 GiB). */
+/** RAM at which all five chat models are offered (Flash Next and Hy4-flash need 96 GiB). */
 const LARGE_MAC = 128 * GIB;
-/** RAM at which only Qwen3.8-27B and Inkling-2-Mini are offered. */
+/** RAM at which Inkling-2-Mini, Qwen3.8-27B, and Qwen4-35B-A3B (32 GiB floor) are offered. */
 const SMALL_MAC = 64 * GIB;
 
 /** The platform-resolved repo of the first build of `entry`, the build the non-TTY hint names. */
@@ -113,12 +113,14 @@ describe('runFirstRunWizard', () => {
     expect(question.choices.map((c) => c.value)).toEqual([
       'Inkling-2-Mini',
       'Qwen3.8-27B',
+      'Qwen4-35B-A3B',
       'Qwen3.8-Flash-Next',
       'Hy4-flash',
     ]);
     expect(question.choices.map((c) => c.name)).toEqual([
       'Inkling-2-Mini (~18.7 GB) — Looped MoE with vision and DFlash2 draft, 1M context — recommended default',
       'Qwen3.8-27B (~18.6 GB) — Dense 27B with vision and DFlash2 draft',
+      'Qwen4-35B-A3B (~37.1 GB) — 35B MoE (3B active) with vision and DFlash2 draft, 1M context · streams Engram from SSD',
       'Qwen3.8-Flash-Next (~112.2 GB) — 125B MoE, 512 experts streamed from SSD',
       'Hy4-flash (~169.4 GB) — 512-expert MoE streamed from SSD, 256K context',
     ]);
@@ -132,13 +134,38 @@ describe('runFirstRunWizard', () => {
     }
   });
 
-  it('offers only the models that fit the memory it is given', async () => {
+  it('offers only the models that fit the memory and platform it is given', async () => {
     const { io, selectCalls } = makeIO();
     const { download } = makeDownload();
 
-    await runFirstRunWizard({ io, download, modelsDir: MODELS_DIR, totalMemBytes: SMALL_MAC });
+    await runFirstRunWizard({ io, download, modelsDir: MODELS_DIR, totalMemBytes: SMALL_MAC, platform: 'darwin' });
+    expect(selectCalls[0]!.choices.map((c) => c.value)).toEqual(['Inkling-2-Mini', 'Qwen3.8-27B', 'Qwen4-35B-A3B']);
 
-    expect(selectCalls[0]!.choices.map((c) => c.value)).toEqual(['Inkling-2-Mini', 'Qwen3.8-27B']);
+    const { io: smallIo, selectCalls: smallSelectCalls } = makeIO();
+    await runFirstRunWizard({
+      io: smallIo,
+      download,
+      modelsDir: MODELS_DIR,
+      totalMemBytes: 24 * GIB,
+      platform: 'darwin',
+    });
+    expect(smallSelectCalls[0]!.choices.map((c) => c.value)).toEqual(['Inkling-2-Mini', 'Qwen3.8-27B']);
+
+    for (const platform of ['linux', 'win32'] as const) {
+      const { io: sparkIo, selectCalls: sparkCalls } = makeIO();
+      await runFirstRunWizard({
+        io: sparkIo,
+        download,
+        modelsDir: MODELS_DIR,
+        totalMemBytes: LARGE_MAC,
+        platform,
+        gpu: { backend: 'cuda', totalMemoryBytes: 128 * GIB },
+      });
+      expect(
+        sparkCalls[0]!.choices.map((c) => c.value),
+        platform,
+      ).not.toContain('Qwen4-35B-A3B');
+    }
   });
 
   it('Enter, Enter installs the first build of the default model to its folder', async () => {
@@ -271,6 +298,38 @@ describe('runFirstRunWizard', () => {
     expect(calls).toEqual([
       ['-m', 'thinkingmachines/Inkling-2-Mini', '--complete', '-o', '/custom/models/inkling-2-mini'],
       ['-m', 'incoai/Inkling-2-Mini-DFlash2', '--complete', '-o', '/custom/models/inkling-2-mini-dflash2'],
+    ]);
+  });
+
+  it('asks a one-build model one question and installs Qwen4-35B-A3B with its DFlash2 companion on darwin', async () => {
+    const { io, selectCalls } = makeIO({ answers: ['Qwen4-35B-A3B'] });
+    const { download, calls } = makeDownload();
+
+    const folder = await runFirstRunWizard({
+      io,
+      download,
+      modelsDir: '/other/models',
+      totalMemBytes: SMALL_MAC,
+      platform: 'darwin',
+    });
+
+    expect(selectCalls.map((call) => call.message)).toEqual(['Model to download']);
+    expect(folder).toBe('qwen4-35b-a3b-gguf');
+    expect(calls).toEqual([
+      [
+        '-m',
+        'unsloth/Qwen4-35B-A3B-GGUF',
+        '-g',
+        '*UD-Q4_K_XL*',
+        '-g',
+        'mmproj-BF16.gguf',
+        '--assets-repo',
+        'Qwen/Qwen4-35B-A3B',
+        '--complete',
+        '-o',
+        '/other/models/qwen4-35b-a3b-gguf',
+      ],
+      ['-m', 'RadixArk/Qwen4-35B-A3B-Dflash2', '--complete', '-o', '/other/models/qwen4-35b-a3b-dflash2'],
     ]);
   });
 

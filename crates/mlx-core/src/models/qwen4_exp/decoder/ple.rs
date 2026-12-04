@@ -112,6 +112,37 @@ fn append_hash_ids(
     Ok(())
 }
 
+/// True when `name` is a resident Q8_0 bank eligible for Metal 4 NAX INT8-act
+/// prefill (`Tiled64 Q8_0` or row-major symmetric `Q8_0`).
+fn is_prefill_int8_weight(weights: &super::super::weights::Store, name: &str) -> Result<bool> {
+    if weights
+        .resident_bank(name)
+        .is_some_and(|w| w.is_tiled64_q8())
+    {
+        return Ok(true);
+    }
+    Ok(weights.q8_symmetric_bank(name)?.is_some())
+}
+
+/// Project paired PLE `(key_proj, value_proj)` for prefill: only run shared
+/// `QuantizedPrefillInput` quantization when at least one weight is Q8_0,
+/// avoiding wasted `qwen4_prefill_int8_quantize` dispatches on BF16 PLE banks.
+fn ple_pair_linear(
+    weights: &mut super::super::weights::Store,
+    emb: &MxArray,
+    key_name: &str,
+    value_name: &str,
+) -> Result<(MxArray, MxArray)> {
+    if is_prefill_int8_weight(weights, key_name)? || is_prefill_int8_weight(weights, value_name)? {
+        weights.linear_pair_quantized(emb, key_name, value_name)
+    } else {
+        Ok((
+            weights.linear(key_name, emb)?,
+            weights.linear(value_name, emb)?,
+        ))
+    }
+}
+
 impl Decoder {
     /// Populate cached per-layer PLE constants, shard bounds, and formatted
     /// weight keys once during `Decoder::new`.
@@ -178,7 +209,7 @@ impl Decoder {
 
     #[inline]
     fn ple_meta_for(&self, i: usize) -> Option<&PleLayerMeta> {
-        if !self.scope.is_empty() {
+        if self.in_mtp() {
             return None;
         }
         self.ple_meta.get(i).and_then(Option::as_ref)
@@ -358,6 +389,9 @@ impl Decoder {
 
     /// Prefetch tree-aware PLE rows across every PLE layer before Layer 0 runs.
     pub(super) fn prefetch_tree_ple_rows(&mut self, tokens: &[u32], parent: &[i32]) -> Result<()> {
+        if self.gguf() && self.weights.skips_row_prefetch(GGUF_PLE_KEY) {
+            return Ok(());
+        }
         let history =
             HistoryTail::from_slice(&self.history, self.config.ngram_size.saturating_sub(1));
         if self.gguf() {
@@ -439,6 +473,9 @@ impl Decoder {
             return Ok(());
         }
         if self.gguf() {
+            if self.weights.skips_row_prefetch(GGUF_PLE_KEY) {
+                return Ok(());
+            }
             let per_tok = self.config.ngram_size.saturating_sub(1) * self.config.heads_per_ngram;
             let total_rows = tokens
                 .len()
@@ -511,12 +548,14 @@ impl Decoder {
     ) -> Result<()> {
         if embed && !tokens.is_empty() {
             let embedding = self.embed_key();
-            if tokens.len() == 1 {
-                self.weights
-                    .prefetch_table_rows(&embedding, &[tokens[0] as usize])?;
-            } else {
-                let rows: Vec<usize> = tokens.iter().map(|&t| t as usize).collect();
-                self.weights.prefetch_table_rows(&embedding, &rows)?;
+            if !self.weights.skips_row_prefetch(&embedding) {
+                if tokens.len() == 1 {
+                    self.weights
+                        .prefetch_table_rows(&embedding, &[tokens[0] as usize])?;
+                } else {
+                    let rows: Vec<usize> = tokens.iter().map(|&t| t as usize).collect();
+                    self.weights.prefetch_table_rows(&embedding, &rows)?;
+                }
             }
         }
         let history =
@@ -539,12 +578,14 @@ impl Decoder {
         }
         if embed {
             let embedding = self.embed_key();
-            if next.len() == 1 {
-                self.weights
-                    .prefetch_table_rows(&embedding, &[next[0] as usize])?;
-            } else {
-                let rows: Vec<usize> = next.iter().map(|&t| t as usize).collect();
-                self.weights.prefetch_table_rows(&embedding, &rows)?;
+            if !self.weights.skips_row_prefetch(&embedding) {
+                if next.len() == 1 {
+                    self.weights
+                        .prefetch_table_rows(&embedding, &[next[0] as usize])?;
+                } else {
+                    let rows: Vec<usize> = next.iter().map(|&t| t as usize).collect();
+                    self.weights.prefetch_table_rows(&embedding, &rows)?;
+                }
             }
         }
         let through = HistoryTail::from_concat(
@@ -702,13 +743,11 @@ impl Decoder {
     ) -> Result<(MxArray, MxArray)> {
         let pair_mode = self.verification.is_none()
             && (super::super::cuda_qwen4_fast_enabled() || emb.shape_at(1)? > 16);
-        if self.scope.is_empty()
+        if !self.in_mtp()
             && let Some(Some(meta)) = self.ple_meta.get(i)
         {
             if pair_mode {
-                return self
-                    .weights
-                    .linear_pair_quantized(emb, &meta.key_proj, &meta.value_proj);
+                return ple_pair_linear(&mut self.weights, emb, &meta.key_proj, &meta.value_proj);
             }
             let key = self.weights.linear_ple_window(&meta.key_proj, emb)?;
             let value = self.weights.linear_ple_window(&meta.value_proj, emb)?;
@@ -725,12 +764,11 @@ impl Decoder {
             &format!("{g}.ple_value.weight"),
         );
         if pair_mode {
-            // On prefill (`M > 16`), run full-window projections directly
-            // (sharing one INT8 activation quantization across key/value on
-            // Metal 4 NAX) instead of slicing into 16-row `linear_ple_window` calls.
-            return self
-                .weights
-                .linear_pair_quantized(emb, &key_name, &value_name);
+            // On prefill (`M > 16`), run full-window projections directly: only
+            // quantize `emb` to INT8 when at least one projection is a Q8_0
+            // bank (skipping wasted `qwen4_prefill_int8_quantize` on BF16 PLE
+            // `ple_key` / `ple_value` matrices).
+            return ple_pair_linear(&mut self.weights, emb, &key_name, &value_name);
         }
         let key = self.weights.linear_ple_window(&key_name, emb)?;
         let value = self.weights.linear_ple_window(&value_name, emb)?;
@@ -750,11 +788,13 @@ impl Decoder {
     ) -> Result<MxArray> {
         let c = self.config.clone();
         let t = x.shape_at(1)?;
-        let use_cuda_ple = super::super::cuda_qwen4_fast_enabled();
-        let use_metal_ple =
-            !use_cuda_ple && crate::engine::persistence::compiled_forward_backend_available();
+        let use_cuda_ple = super::super::cuda_qwen4_fast_enabled() && c.hidden_size == 2560;
+        let use_metal_ple = !super::super::cuda_qwen4_fast_enabled()
+            && crate::engine::persistence::compiled_forward_backend_available()
+            && c.hidden_size > 0
+            && c.hidden_size <= 4096
+            && c.hidden_size.is_multiple_of(64);
         if (use_cuda_ple || use_metal_ple)
-            && c.hidden_size == 2560
             && c.hc_count == 4
             && c.ple_conv_kernel_size == 4
             && c.ngram_size == 3
@@ -762,7 +802,7 @@ impl Decoder {
             && key.dtype()? == DType::BFloat16
             && value.dtype()? == DType::BFloat16
         {
-            let (norm_key_w, norm_query_w, norm_conv_w, conv_w) = if self.scope.is_empty()
+            let (norm_key_w, norm_query_w, norm_conv_w, conv_w) = if !self.in_mtp()
                 && let Some(Some(meta)) = self.ple_meta.get(i)
             {
                 (
@@ -1065,7 +1105,9 @@ impl Decoder {
         let c = self.config.clone();
         if super::super::cuda_qwen4_fast_enabled()
             || !crate::engine::persistence::compiled_forward_backend_available()
-            || c.hidden_size != 2560
+            || c.hidden_size == 0
+            || c.hidden_size > 4096
+            || !c.hidden_size.is_multiple_of(64)
             || c.hc_count != 4
             || c.ple_conv_kernel_size != 4
             || c.ngram_size != 3
@@ -1075,7 +1117,7 @@ impl Decoder {
         {
             return Ok(None);
         }
-        let (norm_key_w, norm_query_w, norm_conv_w, conv_w) = if self.scope.is_empty()
+        let (norm_key_w, norm_query_w, norm_conv_w, conv_w) = if !self.in_mtp()
             && let Some(Some(meta)) = self.ple_meta.get(i)
         {
             (

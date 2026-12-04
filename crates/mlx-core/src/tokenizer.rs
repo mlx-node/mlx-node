@@ -2616,6 +2616,7 @@ impl Qwen3Tokenizer {
         // alone does not.
         let ds41 = template_str.contains("effort_map") && template_str.contains("｜DSML｜");
         let hy4 = template_str.contains("reasoning_effort:") && template_str.contains("hy_start");
+        let qwen4 = template_str.contains("('xhigh', 'high', 'low', 'off')");
         if ds41 {
             env.add_filter("tojson", |value: minijinja::Value| -> String {
                 to_json_cpython_floats(&value).unwrap_or_else(|| "null".to_string())
@@ -2756,7 +2757,7 @@ impl Qwen3Tokenizer {
         if let Some(effort) = render_ctx.reasoning_effort.as_deref() {
             if !matches!(
                 effort,
-                "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
+                "none" | "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
             ) {
                 return Err(format!("Unsupported reasoning effort: {effort}"));
             }
@@ -2766,17 +2767,20 @@ impl Qwen3Tokenizer {
                 && template_str.contains("xhigh");
             // DeepSeek-V4.1 scores efforts 50 / 75 / 100 (deepseek-recipe:
             // minimal|low, medium|high|xhigh, max); the template's own
-            // `medium` = 62 is not the model's. `none` is its chat mode, which
-            // `enable_thinking` below already selects.
+            // `medium` = 62 is not the model's. `none`/`off` is its chat mode,
+            // which `enable_thinking` below already selects.
             let effort = if qwen38 {
                 Some(match effort {
+                    "off" => "none",
                     "minimal" => "low",
                     "high" | "max" => "xhigh",
                     value => value,
                 })
+            } else if qwen4 {
+                Some(qwen4_reasoning_effort(effort))
             } else if ds41 {
                 match effort {
-                    "none" => None,
+                    "none" | "off" => None,
                     "minimal" | "low" => Some("low"),
                     "max" => Some("max"),
                     _ => Some("high"),
@@ -2784,7 +2788,10 @@ impl Qwen3Tokenizer {
             } else if hy4 {
                 Some(hy4_reasoning_effort(effort))
             } else {
-                Some(effort)
+                Some(match effort {
+                    "off" => "none",
+                    value => value,
+                })
             };
             if let Some(effort) = effort {
                 ctx_map.insert("reasoning_effort".into(), minijinja::Value::from(effort));
@@ -2804,11 +2811,17 @@ impl Qwen3Tokenizer {
                 ctx_map.insert("preserved_thinking".into(), minijinja::Value::from(true));
             }
         }
+        // Qwen4's template raises on any effort outside xhigh|high|low|off and
+        // rejects conflicting (enable_thinking=false, reasoning_effort != 'off').
+        if qwen4 && enable_thinking == Some(false) {
+            ctx_map.insert("reasoning_effort".into(), minijinja::Value::from("off"));
+        }
         ctx_map.insert(
             "enable_thinking".to_string(),
-            minijinja::Value::from(
-                enable_thinking.unwrap_or(render_ctx.reasoning_effort.as_deref() != Some("none")),
-            ),
+            minijinja::Value::from(enable_thinking.unwrap_or(!matches!(
+                render_ctx.reasoning_effort.as_deref(),
+                Some("none" | "off")
+            ))),
         );
         ctx_map.insert(
             "preserve_thinking".to_string(),
@@ -4308,9 +4321,20 @@ fn python_str_of(value: &minijinja::Value) -> Option<String> {
 /// Hy4-flash's template accepts only `max`, `high`, `low` and `no_think`.
 fn hy4_reasoning_effort(effort: &str) -> &'static str {
     match effort {
-        "none" => "no_think",
+        "none" | "off" => "no_think",
         "minimal" | "low" => "low",
         "max" => "max",
+        _ => "high",
+    }
+}
+
+/// Qwen4's template accepts only `xhigh`, `high`, `low`, and `off`.
+fn qwen4_reasoning_effort(effort: &str) -> &'static str {
+    match effort {
+        "none" | "off" => "off",
+        "minimal" | "low" => "low",
+        "medium" | "high" => "high",
+        "xhigh" | "max" => "xhigh",
         _ => "high",
     }
 }
@@ -4876,7 +4900,440 @@ mod tests {
         assert_eq!(render(Some("high"), None).unwrap(), xhigh);
         assert_eq!(render(Some("max"), None).unwrap(), xhigh);
         assert_eq!(render(Some("low"), Some(false)).unwrap(), off);
+        assert_eq!(render(Some("off"), None).unwrap(), off);
         assert!(render(Some("invalid"), None).is_err());
+    }
+
+    #[test]
+    fn qwen4_chat_template_reasoning_effort_preserve_thinking_and_tools() {
+        // Exact Qwen4-35B-A3B GGUF `tokenizer.chat_template`.
+        const QWEN4_TEMPLATE: &str = r#"{#- Qwen4 Jinja chat template for compatibility only. -#}
+{%- macro render_content(content) -%}
+    {%- if content is string -%}
+        {{- content -}}
+    {%- elif content is iterable and content is not mapping -%}
+        {%- for item in content -%}
+            {%- if item is string -%}
+                {{- item -}}
+            {%- elif item.get('type') == 'text' -%}
+                {{- item.get('text', '') | default('', true) -}}
+            {%- elif item.get('type') in ('image', 'image_url') -%}
+                {{- '<|vision_start|><|image_pad|><|vision_end|>' -}}
+            {%- elif item.get('type') in ('video', 'video_url') -%}
+                {{- '<|vision_start|><|video_pad|><|vision_end|>' -}}
+            {%- elif item.get('type') in ('audio', 'audio_url') -%}
+                {{- '<|audio_start|><|audio_pad|><|audio_end|>' -}}
+            {%- else -%}
+                {{- raise_exception('Unexpected content part type ' ~ item.get('type') ~ '. Supported types are text, image, image_url, video, video_url, audio and audio_url.') -}}
+            {%- endif -%}
+        {%- endfor -%}
+    {%- elif content is not none -%}
+        {{- content | tojson -}}
+    {%- endif -%}
+{%- endmacro -%}
+{%- macro render_reasoning(reasoning) -%}
+    {%- if reasoning is string -%}
+        {{- reasoning -}}
+    {%- elif reasoning is iterable and reasoning is not mapping -%}
+        {%- for item in reasoning -%}
+            {%- if item is string -%}
+                {{- item -}}
+            {%- elif item.get('type') in (none, 'text') -%}
+                {{- item.get('text', '') | default('', true) -}}
+            {%- else -%}
+                {{- item | tojson -}}
+            {%- endif -%}
+        {%- endfor -%}
+    {%- elif reasoning is not none -%}
+        {{- reasoning | tojson -}}
+    {%- endif -%}
+{%- endmacro -%}
+{%- macro render_tools(tools) -%}
+    {{- '# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n' -}}
+    {%- for tool in tools -%}
+        {%- if tool is not mapping -%}
+            {{- raise_exception('Unexpected tool spec ' ~ tool ~ '. Expected a function schema dict.') -}}
+        {%- elif tool.get('type') == 'function' and 'function' in tool -%}
+            {{- tool | tojson -}}
+        {%- elif 'function' in tool -%}
+            {{- ({'type': 'function', 'function': tool['function']}) | tojson -}}
+        {%- else -%}
+            {{- ({'type': 'function', 'function': tool}) | tojson -}}
+        {%- endif -%}
+        {{- '\n' -}}
+    {%- endfor -%}
+    {{- '</tools>\n\nIf you choose to call a function, use exactly this format:\n' -}}
+    {{- '<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>' -}}
+{%- endmacro -%}
+{%- macro render_tool_calls(tool_calls) -%}
+    {%- for tool_call in tool_calls -%}
+        {%- if tool_call.function is mapping -%}
+            {%- set name = tool_call.function.get('name', '') -%}
+            {%- set arguments = tool_call.function.get('arguments') -%}
+        {%- else -%}
+            {%- set name = tool_call.get('name', '') -%}
+            {%- set arguments = tool_call.get('arguments') -%}
+        {%- endif -%}
+        {{- '<tool_call>\n<function=' ~ name ~ '>\n' -}}
+        {%- if arguments is mapping -%}
+            {%- for arg_name, arg_value in arguments | items -%}
+                {{- '<parameter=' ~ (arg_name if arg_name is string else arg_name | tojson) ~ '>\n' -}}
+                {{- arg_value if arg_value is string else arg_value | tojson -}}
+                {{- '\n</parameter>\n' -}}
+            {%- endfor -%}
+        {%- elif arguments is not none and (arguments is not string or (arguments | trim) != '')  -%}
+            {{- raise_exception('Unexpected argument types. Expected dict.') -}}
+        {%- endif -%}
+        {{- '</function>\n</tool_call>' -}}
+    {%- endfor -%}
+{%- endmacro -%}
+{%- set enable_thinking = enable_thinking | default(none) -%}
+{%- if enable_thinking is not none and enable_thinking is not boolean -%}
+    {{- raise_exception('Unexpected enable_thinking ' ~ enable_thinking ~ '. Expected true, false or none.') -}}
+{%- endif -%}
+{%- set reasoning_effort = reasoning_effort | default(none) -%}
+{%- if reasoning_effort is not none and reasoning_effort not in ('xhigh', 'high', 'low', 'off') -%}
+    {{- raise_exception('Unexpected reasoning effort ' ~ reasoning_effort ~ '. Supported efforts are xhigh, high, low and off.') -}}
+{%- endif -%}
+{%- if enable_thinking is none -%}
+    {%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}
+{%- elif enable_thinking -%}
+    {%- if reasoning_effort == 'off' -%}
+        {{- raise_exception('Conflicting thinking settings: enable_thinking=true with reasoning_effort=off.') -}}
+    {%- endif -%}
+    {%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}
+{%- else -%}
+    {%- if reasoning_effort is not none and reasoning_effort != 'off' -%}
+        {{- raise_exception('Conflicting thinking settings: enable_thinking=false with reasoning_effort=' ~ reasoning_effort ~ '.') -}}
+    {%- endif -%}
+    {%- set effort = 'off' -%}
+{%- endif -%}
+{%- set preserve_thinking = preserve_thinking | default(true) -%}
+{%- if preserve_thinking is not none and preserve_thinking is not boolean -%}
+    {{- raise_exception('Unexpected preserve_thinking ' ~ preserve_thinking ~ '. Expected true, false or none.') -}}
+{%- endif -%}
+{%- set preserve_thinking = true if preserve_thinking is none else preserve_thinking -%}
+{{- '<|im_start|>system\n' + 'Reasoning effort is set to ' + effort + '.' -}}
+{%- if tools -%}
+    {{- '\n\n' -}}
+    {{- render_tools(tools) -}}
+{%- endif -%}
+{{- '<|im_end|>\n' -}}
+{%- set order = namespace(messages=[], call_ids=[], pending=[], unresolved=false) -%}
+{%- for message in messages + [none] -%}
+    {%- if message is none or message.get('role') != 'tool' -%}
+        {%- if not order.unresolved -%}
+            {%- set order.pending = order.pending | sort(attribute='position') -%}
+        {%- endif -%}
+        {%- for item in order.pending -%}
+            {%- set order.messages = order.messages + [item.message] -%}
+        {%- endfor -%}
+        {%- set order.pending = [] -%}
+        {%- set order.unresolved = false -%}
+        {%- if message is not none -%}
+            {%- if message.get('role') == 'assistant' -%}
+                {%- set order.call_ids = [] -%}
+                {%- for call in message.get('tool_calls') or [] -%}
+                    {%- if call is mapping and call.get('id') is not none -%}
+                        {%- set order.call_ids = order.call_ids + [call.id | string] -%}
+                    {%- endif -%}
+                {%- endfor -%}
+            {%- endif -%}
+            {%- set order.messages = order.messages + [message] -%}
+        {%- endif -%}
+    {%- else -%}
+        {%- set content = message.get('content') -%}
+        {%- if content is iterable and content is not string and content is not mapping -%}
+            {%- for part in content -%}
+                {%- if part is not string and (part is not mapping or part.get('type') != 'text') -%}
+                    {%- set order.unresolved = true -%}
+                {%- endif -%}
+            {%- endfor -%}
+        {%- elif content is not none and content is not string -%}
+            {%- set order.unresolved = true -%}
+        {%- endif -%}
+        {%- set cid = message.get('tool_call_id') -%}
+        {%- set match = namespace(position=none) -%}
+        {%- for call_id in order.call_ids -%}
+            {%- if cid is not none and call_id == (cid | string) and match.position is none -%}
+                {%- set match.position = loop.index0 -%}
+            {%- endif -%}
+        {%- endfor -%}
+        {%- if match.position is none -%}
+            {%- set order.unresolved = true -%}
+        {%- endif -%}
+        {%- set order.pending = order.pending + [{'position': match.position, 'message': message}] -%}
+    {%- endif -%}
+{%- endfor -%}
+{%- set messages = order.messages -%}
+{%- set ns = namespace(last_user=-1) -%}
+{%- if not preserve_thinking -%}
+    {%- for message in messages -%}
+        {%- if message.get('role') == 'user' -%}
+            {%- set ns.last_user = loop.index0 -%}
+        {%- endif -%}
+    {%- endfor -%}
+{%- endif -%}
+{%- for message in messages -%}
+    {%- set role = 'system' if message.get('role') == 'developer' else message.get('role') -%}
+    {%- if role in ('system', 'user') -%}
+        {{- '<|im_start|>' + role + '\n' + render_content(message.get('content')) + '<|im_end|>\n' -}}
+    {%- elif role == 'assistant' -%}
+        {%- if not preserve_thinking and loop.index0 < ns.last_user -%}
+            {%- set reasoning = '' -%}
+        {%- elif 'reasoning_content' in message -%}
+            {%- set reasoning = render_reasoning(message['reasoning_content']) | trim -%}
+        {%- elif 'reasoning' in message -%}
+            {%- set reasoning = render_reasoning(message['reasoning']) | trim -%}
+        {%- else -%}
+            {%- set reasoning = '' -%}
+        {%- endif -%}
+        {%- set content = render_content(message.get('content')) | trim -%}
+        {{- '<|im_start|>assistant\n' -}}
+        {%- generation -%}
+        {{- '<think>' + reasoning + '</think>' + content -}}
+        {%- if message.get('tool_calls') -%}
+            {{- render_tool_calls(message['tool_calls']) -}}
+        {%- endif -%}
+        {{- '<|im_end|>' -}}
+        {%- endgeneration -%}
+        {{- '\n' -}}
+    {%- elif role == 'tool' -%}
+        {{- '<|im_start|>tool\n' + render_content(message.get('content')) + '\n<|im_end|>\n' -}}
+    {%- else -%}
+        {{- raise_exception('Unexpected message role ' ~ message.get('role') ~ '. Supported roles are system, developer, user, assistant and tool.') -}}
+    {%- endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt -%}
+    {{- '<|im_start|>assistant\n' -}}
+    {{- '<think>' -}}
+    {%- if effort == 'off' -%}
+        {{- '</think>' -}}
+    {%- endif -%}
+{%- endif -%}"#;
+
+        let render = |messages: &[ChatMessage],
+                      tools: Option<&[ToolDefinition]>,
+                      effort: Option<&str>,
+                      enabled: Option<bool>,
+                      preserve_thinking: bool| {
+            Qwen3Tokenizer::render_chat_template_jinja2_with_content_order(
+                QWEN4_TEMPLATE,
+                messages,
+                tools,
+                true,
+                enabled,
+                "",
+                "<|im_end|>",
+                MultimodalContentOrder::TextThenMedia,
+                None,
+                RenderContextOptions {
+                    reasoning_effort: effort.map(str::to_owned),
+                    preserve_thinking,
+                    ..Default::default()
+                },
+            )
+        };
+
+        let hello = [user_msg("Hello", 0)];
+
+        // Default: high effort, no newline after <think>.
+        let default_out = render(&hello, None, None, None, false).unwrap();
+        assert_eq!(
+            default_out,
+            "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n\
+             <|im_start|>user\nHello<|im_end|>\n\
+             <|im_start|>assistant\n<think>"
+        );
+
+        // All effort mappings: none/off -> off, minimal/low -> low,
+        // medium/high -> high, xhigh/max -> xhigh.
+        for (input, expected_effort, expected_suffix) in [
+            ("none", "off", "<|im_start|>assistant\n<think></think>"),
+            ("off", "off", "<|im_start|>assistant\n<think></think>"),
+            ("minimal", "low", "<|im_start|>assistant\n<think>"),
+            ("low", "low", "<|im_start|>assistant\n<think>"),
+            ("medium", "high", "<|im_start|>assistant\n<think>"),
+            ("high", "high", "<|im_start|>assistant\n<think>"),
+            ("xhigh", "xhigh", "<|im_start|>assistant\n<think>"),
+            ("max", "xhigh", "<|im_start|>assistant\n<think>"),
+        ] {
+            let out = render(&hello, None, Some(input), None, false)
+                .unwrap_or_else(|e| panic!("effort={input} failed: {e}"));
+            assert!(
+                out.starts_with(&format!(
+                    "<|im_start|>system\nReasoning effort is set to {expected_effort}.<|im_end|>\n"
+                )),
+                "effort={input}: {out:?}"
+            );
+            assert!(
+                out.ends_with(expected_suffix),
+                "effort={input} suffix mismatch: {out:?}"
+            );
+        }
+
+        // enable_thinking=Some(false) overrides reasoning_effort=Some("high")
+        // (and None) without hitting Qwen4's conflict raise_exception.
+        let off_expected = render(&hello, None, Some("off"), None, false).unwrap();
+        assert_eq!(
+            render(&hello, None, Some("high"), Some(false), false).unwrap(),
+            off_expected
+        );
+        assert_eq!(
+            render(&hello, None, None, Some(false), false).unwrap(),
+            off_expected
+        );
+        // Explicit conflicting (enable_thinking=true, reasoning_effort="off")
+        // surfaces the template's conflict error.
+        let conflict = render(&hello, None, Some("off"), Some(true), false).unwrap_err();
+        assert!(
+            conflict.contains("Conflicting thinking settings"),
+            "unexpected error: {conflict}"
+        );
+        assert!(render(&hello, None, Some("invalid"), None, false).is_err());
+
+        // preserve_thinking=false vs preserve_thinking=true across turns, with
+        // Qwen4's no-newline <think>...</think>content spelling.
+        let multi_turn = vec![
+            user_msg("First question", 0),
+            ChatMessage {
+                role: "assistant".to_string(),
+                content: "First answer".to_string(),
+                tool_calls: None,
+                tool_call_id: None,
+                is_error: None,
+                reasoning_content: Some("Prior thought".to_string()),
+                thinking_enabled: None,
+                images: None,
+                audio: None,
+            },
+            user_msg("Second question", 0),
+        ];
+        let dropped = render(&multi_turn, None, Some("high"), None, false).unwrap();
+        assert!(
+            dropped.contains("<|im_start|>assistant\n<think></think>First answer<|im_end|>\n"),
+            "preserve_thinking=false must strip prior reasoning: {dropped:?}"
+        );
+        let preserved = render(&multi_turn, None, Some("high"), None, true).unwrap();
+        assert!(
+            preserved.contains(
+                "<|im_start|>assistant\n<think>Prior thought</think>First answer<|im_end|>\n"
+            ),
+            "preserve_thinking=true must keep prior reasoning: {preserved:?}"
+        );
+
+        // Tools + assistant tool_calls with dict arguments + out-of-order tool
+        // responses (sorted by tool_call_id).
+        let tools = [ToolDefinition {
+            r#type: "function".to_string(),
+            function: FunctionDefinition {
+                name: "get_weather".to_string(),
+                description: Some("Look up weather.".to_string()),
+                parameters: Some(FunctionParameters {
+                    r#type: "object".to_string(),
+                    properties: Some(
+                        r#"{"city":{"type":"string"},"days":{"type":"integer"}}"#.to_string(),
+                    ),
+                    required: Some(vec!["city".to_string()]),
+                }),
+            },
+        }];
+        let tool_msgs = vec![
+            user_msg("Weather in Tokyo and Paris?", 0),
+            ChatMessage {
+                role: "assistant".to_string(),
+                content: String::new(),
+                tool_calls: Some(vec![
+                    ToolCall {
+                        id: Some("call_1".to_string()),
+                        name: "get_weather".to_string(),
+                        arguments: r#"{"city":"Tokyo","days":2}"#.to_string(),
+                    },
+                    ToolCall {
+                        id: Some("call_2".to_string()),
+                        name: "get_weather".to_string(),
+                        arguments: r#"{"city":"Paris","days":3}"#.to_string(),
+                    },
+                ]),
+                tool_call_id: None,
+                is_error: None,
+                reasoning_content: Some("Need both cities.".to_string()),
+                thinking_enabled: None,
+                images: None,
+                audio: None,
+            },
+            ChatMessage {
+                role: "tool".to_string(),
+                content: "Paris: 18C".to_string(),
+                tool_calls: None,
+                tool_call_id: Some("call_2".to_string()),
+                is_error: None,
+                reasoning_content: None,
+                thinking_enabled: None,
+                images: None,
+                audio: None,
+            },
+            ChatMessage {
+                role: "tool".to_string(),
+                content: "Tokyo: 22C".to_string(),
+                tool_calls: None,
+                tool_call_id: Some("call_1".to_string()),
+                is_error: None,
+                reasoning_content: None,
+                thinking_enabled: None,
+                images: None,
+                audio: None,
+            },
+        ];
+        let tool_out = render(&tool_msgs, Some(&tools), Some("low"), None, false).unwrap();
+        assert!(tool_out.contains("# Tools\n\nYou may call one or more functions"));
+        assert!(
+            tool_out.contains(
+                "<think>Need both cities.</think>\
+             <tool_call>\n<function=get_weather>\n\
+             <parameter=city>\nTokyo\n</parameter>\n\
+             <parameter=days>\n2\n</parameter>\n\
+             </function>\n</tool_call>\
+             <tool_call>\n<function=get_weather>\n\
+             <parameter=city>\nParis\n</parameter>\n\
+             <parameter=days>\n3\n</parameter>\n\
+             </function>\n</tool_call><|im_end|>\n"
+            ),
+            "tool calls mismatch: {tool_out:?}"
+        );
+        // Tool responses reordered to match call_1 then call_2.
+        let tokyo_pos = tool_out
+            .find("<|im_start|>tool\nTokyo: 22C\n<|im_end|>\n")
+            .unwrap();
+        let paris_pos = tool_out
+            .find("<|im_start|>tool\nParis: 18C\n<|im_end|>\n")
+            .unwrap();
+        assert!(
+            tokyo_pos < paris_pos,
+            "tool results must sort by tool_call_id: {tool_out:?}"
+        );
+        assert!(tool_out.ends_with("<|im_start|>assistant\n<think>"));
+
+        // Non-Qwen4 fallback maps "off" -> "none" and sets enable_thinking=false,
+        // and Hy4 maps "off" -> "no_think".
+        assert_eq!(hy4_reasoning_effort("off"), "no_think");
+        let generic = Qwen3Tokenizer::render_chat_template_jinja2_with_content_order(
+            "{{ reasoning_effort }}|{{ enable_thinking }}",
+            &hello,
+            None,
+            true,
+            None,
+            "",
+            "",
+            MultimodalContentOrder::TextThenMedia,
+            None,
+            RenderContextOptions {
+                reasoning_effort: Some("off".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(generic, "none|False");
     }
 
     #[test]

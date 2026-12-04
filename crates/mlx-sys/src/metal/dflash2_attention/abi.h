@@ -15,5 +15,7 @@ struct DraftAttentionParams {
   unsigned key_rows;
   unsigned has_mask;
   float scale;
+  unsigned num_heads;
+  unsigned q_groups_per_kv;
   unsigned reserved;
 };

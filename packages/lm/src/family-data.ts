@@ -198,6 +198,14 @@ const FIVE_LEVEL_XHIGH_DEFAULT_EFFORTS: readonly ReasoningEffortOption[] = Objec
   EFFORT_XHIGH_DEFAULT,
 ]);
 
+/** Four-level Qwen4 checkpoints under `qwen4_exp` (`off`/`none`, `low`, `high` default, `xhigh`). */
+const FOUR_LEVEL_QWEN4_EFFORTS: readonly ReasoningEffortOption[] = Object.freeze([
+  EFFORT_OFF,
+  EFFORT_LOW,
+  EFFORT_HIGH_DEFAULT,
+  EFFORT_XHIGH,
+]);
+
 /**
  * Whether a Jinja chat template implements the Qwen3.8 multi-level
  * `reasoning_effort` protocol (`low` / `medium` / `xhigh`). Matches the native
@@ -209,6 +217,16 @@ export function hasQwen38ReasoningEffortTemplate(chatTemplate: string | undefine
     chatTemplate.includes('resolved_reasoning_effort') &&
     chatTemplate.includes('xhigh')
   );
+}
+
+/**
+ * Whether a Jinja chat template implements the Qwen4 4-level
+ * `reasoning_effort` protocol (`xhigh` / `high` default / `low` / `off`),
+ * distinguishing Qwen4 checkpoints (such as `Qwen4-35B-A3B`) from
+ * `Qwen3.8-Flash-Next` within the shared `qwen4_exp` family.
+ */
+export function hasQwen4ReasoningEffortTemplate(chatTemplate: string | undefined): boolean {
+  return typeof chatTemplate === 'string' && chatTemplate.includes("('xhigh', 'high', 'low', 'off')");
 }
 
 /** Optional checkpoint context for resolving per-checkpoint reasoning efforts. */
@@ -756,7 +774,11 @@ export const MODEL_FAMILY_DATA = [
     id: 'qwen4_exp',
     visionConfigKeys: ['vision_config'],
     kind: 'loadable',
-    match: { rawModelTypes: ['qwen4_exp', 'qwen4_exp_text'] },
+    match: {
+      rawModelTypes: ['qwen4_exp', 'qwen4_exp_text', 'qwen4_moe', 'qwen4_moe_text'],
+      architectureProbe: ({ architectures }) =>
+        architectures.has('Qwen4MoeForConditionalGeneration') || architectures.has('Qwen4MoeForCausalLM'),
+    },
     acceptsAuxiliaryModel: true,
     acceptsDraftModel: true,
     acceptsKvFormat: true,
@@ -770,10 +792,13 @@ export const MODEL_FAMILY_DATA = [
     traits: {
       reasoning: true,
       reasoningEfforts: FIVE_LEVEL_XHIGH_DEFAULT_EFFORTS,
-      thinkingLevels: BUDGET_EFFORT_THINKING_LEVELS,
+      thinkingLevels: {
+        ...BUDGET_EFFORT_THINKING_LEVELS,
+        max: { reasoningEffort: 'max' },
+      },
       fallbackContextWindow: 262144,
     },
-    launchPreset: { sampling: QWEN4_EXP_SAMPLING_DEFAULTS, maxOutputTokens: 8192 },
+    launchPreset: { sampling: QWEN4_EXP_SAMPLING_DEFAULTS, maxOutputTokens: 32768 },
   },
   {
     id: 'deepseek_v41',
@@ -1135,12 +1160,17 @@ export function defaultThinkingBudgetForEffort(
 ): number | undefined {
   if (family === undefined || reasoningEffort === undefined) return undefined;
   if (family === 'lfm2' || family === 'lfm2_moe' || family === 'muse_glimmer') {
-    if (reasoningEffort === 'none') return 0;
+    if (reasoningEffort === 'none' || reasoningEffort === 'off') return 0;
     if (reasoningEffort === 'minimal' || reasoningEffort === 'low') return 256;
     return undefined;
   }
   if (family === 'k2_horizon') {
-    if (reasoningEffort === 'none' || reasoningEffort === 'minimal' || reasoningEffort === 'low') {
+    if (
+      reasoningEffort === 'none' ||
+      reasoningEffort === 'off' ||
+      reasoningEffort === 'minimal' ||
+      reasoningEffort === 'low'
+    ) {
       return 256;
     }
     return undefined;
@@ -1175,6 +1205,9 @@ export function reasoningEffortsFor(
     hasQwen38ReasoningEffortTemplate(opts?.chatTemplate)
   ) {
     return FIVE_LEVEL_HIGH_DEFAULT_EFFORTS;
+  }
+  if (modelType === 'qwen4_exp' && hasQwen4ReasoningEffortTemplate(opts?.chatTemplate)) {
+    return FOUR_LEVEL_QWEN4_EFFORTS;
   }
   return traits.reasoningEfforts;
 }

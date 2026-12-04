@@ -2621,6 +2621,20 @@ impl Inner {
         result
     }
 
+    /// Routes either a single contiguous `[1, tokens.len(), 4H]` window or a
+    /// slice of per-row `[1, 1, 4H]` views to the MTP observer.
+    fn observe_mtp_chunk(&mut self, seq: SeqId, tokens: &[u32], hidden: &[MxArray]) -> Result<()> {
+        if hidden.len() == 1
+            && hidden[0].ndim()? == 3
+            && hidden[0].shape_at(0)? == 1
+            && hidden[0].shape_at(1)? as usize == tokens.len()
+        {
+            self.observe_mtp_window(seq, tokens, &hidden[0])
+        } else {
+            self.observe_mtp(seq, tokens, hidden)
+        }
+    }
+
     /// Layer-major groups of at most `limit`'s windows over `tokens`, the
     /// last with the tail, observed by the MTP owner per window: a prompt
     /// without a text turn.
@@ -2644,13 +2658,13 @@ impl Inner {
             logits = Some(group_logits);
             if tracking {
                 for (window, hidden) in group.iter().zip(&views) {
-                    self.observe_mtp(seq, window, hidden)?;
+                    self.observe_mtp_chunk(seq, window, hidden)?;
                 }
             }
         }
         if tracking && !tail.is_empty() {
             let hidden = self.decoder.last_chunk_hidden.clone();
-            self.observe_mtp(seq, tail, &hidden)?;
+            self.observe_mtp_chunk(seq, tail, &hidden)?;
         }
         logits.ok_or_else(|| Error::from_reason("Qwen4 empty paged prefill"))
     }
@@ -2662,7 +2676,7 @@ impl Inner {
         let (logits, views) = self.decoder.prefill_group(windows, &[], last, tracking)?;
         if tracking {
             for (window, hidden) in windows.iter().zip(&views) {
-                self.observe_mtp(seq, window, hidden)?;
+                self.observe_mtp_chunk(seq, window, hidden)?;
             }
         }
         Ok(logits)
@@ -2734,8 +2748,8 @@ impl Inner {
             )?);
             if self.mtp_tracking(seq) {
                 let hidden = self.decoder.last_chunk_hidden.clone();
-                self.observe_mtp(seq, chunk, &hidden)?;
-            } else {
+                self.observe_mtp_chunk(seq, chunk, &hidden)?;
+            } else if self.mtp.has_owner(seq) {
                 self.observe_mtp(seq, chunk, &[])?;
             }
             let reached = base + chunk.len();
@@ -2869,6 +2883,12 @@ impl HybridSchedulerBackend for Inner {
     fn restore_scheduled_draft_handles(&mut self, seq_id: SeqId) {
         self.restore_draft_handles(seq_id);
     }
+    fn finish_scheduled_propose_eval(&mut self) {
+        self.note_propose_wave_complete();
+    }
+    fn abort_scheduled_propose_eval(&mut self) {
+        self.clear_pending_propose();
+    }
     fn validate_scheduled_verify_row(
         &mut self,
         row: &crate::engine::hybrid_scheduler::ScheduledVerifyRow,
@@ -2955,6 +2975,7 @@ impl HybridSchedulerBackend for Inner {
         self.abort_scheduled_solo_verify_tree_metal(seq_id);
     }
     fn release_scheduled_speculation(&mut self, seq: SeqId) {
+        self.clear_pending_propose();
         self.abort_scheduled_solo_verify_tree_impl(seq);
         self.abort_scheduled_solo_verify_tree_metal(seq);
         self.end_draft_turn(seq);
@@ -3157,8 +3178,8 @@ impl HybridSchedulerBackend for Inner {
                         let chunk = &source[start..end];
                         if self.mtp_tracking(seq) {
                             let hidden = self.decoder.last_chunk_hidden.clone();
-                            self.observe_mtp(seq, chunk, &hidden)?;
-                        } else {
+                            self.observe_mtp_chunk(seq, chunk, &hidden)?;
+                        } else if self.mtp.has_owner(seq) {
                             self.observe_mtp(seq, chunk, &[])?;
                         }
                         let cut_ok = self
@@ -4043,8 +4064,10 @@ impl Inner {
         let (seq, token) = rows[0];
         self.activate_paged_seq(seq)?;
         let tok = self.decoder.step_greedy(token)?;
-        let hidden = self.decoder.last_chunk_hidden.clone();
-        self.observe_mtp(seq, &[token], &hidden)?;
+        if self.mtp.has_owner(seq) {
+            let hidden = self.decoder.last_chunk_hidden.clone();
+            self.observe_mtp(seq, &[token], &hidden)?;
+        }
         Ok(tok)
     }
     fn decode_lanes_greedy(&mut self, rows: &[(SeqId, u32)]) -> Result<MxArray> {
@@ -4152,8 +4175,10 @@ impl Inner {
             self.decoder.reset();
             return Err(err);
         }
-        let hidden = self.decoder.last_chunk_hidden.clone();
-        self.observe_mtp(seq, &[token], &hidden)?;
+        if self.mtp.has_owner(seq) {
+            let hidden = self.decoder.last_chunk_hidden.clone();
+            self.observe_mtp(seq, &[token], &hidden)?;
+        }
         self.maybe_capture_bf16_decode_checkpoint(seq);
         Ok(logits)
     }

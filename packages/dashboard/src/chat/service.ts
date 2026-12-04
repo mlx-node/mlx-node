@@ -11,7 +11,7 @@ import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { MLX_AGENT_MIN_RELEASE } from '@mlx-node/agent/binary';
-import { catalogTargetForSlug, MODEL_CATALOG } from '@mlx-node/agent/catalog';
+import { catalogSupportedOnPlatform, catalogTargetForSlug, MODEL_CATALOG } from '@mlx-node/agent/catalog';
 import { agentConfigDir } from '@mlx-node/agent/paths';
 import { ggufSplitPartNames, parseGgufFileName } from '@mlx-node/lm/model-discovery';
 import { levelsFor } from '@mlx-node/server/host/thinking-levels';
@@ -4041,12 +4041,12 @@ export class ChatService {
   }
 
   /**
-   * A served model's levels: an agent's list, else the levels of its family, which the engine lists as the model's
-   * `reasoningEfforts` (the endpoint's `modelType` is the row's `model_family`); none when the endpoint names no family.
+   * A served model's levels: an agent's list, else the levels of its family (narrowed by the checkpoint's discovered
+   * `reasoningEfforts` to match `/v1/models`); none when the endpoint names no family.
    */
   private thinkingOf(model: InferenceEndpoint['models'][number]): ModelThinking | null | undefined {
     if (this.levels.has(model.name)) return this.levels.get(model.name);
-    return model.modelType === undefined ? undefined : levelsFor(model.modelType);
+    return model.modelType === undefined ? undefined : levelsFor(model.modelType, model.reasoningEfforts);
   }
 
   /** A running agent's list replaces each listed model's window (a null drops it); other models keep theirs. */
@@ -4274,18 +4274,28 @@ interface RecommendedCatalogMeta {
   description: string;
 }
 
-const RECOMMENDED_CHAT_BY_LABEL = new Map<string, RecommendedCatalogMeta>(
-  MODEL_CATALOG.filter((entry) => !entry.hidden && (entry.category ?? 'chat') === 'chat').map((entry, index) => [
-    entry.label.toLowerCase(),
-    { recommended: true, recommendedOrder: index, description: entry.description },
-  ]),
-);
+function recommendedChatByLabel(platform: NodeJS.Platform = process.platform): Map<string, RecommendedCatalogMeta> {
+  return new Map<string, RecommendedCatalogMeta>(
+    MODEL_CATALOG.filter(
+      (entry) => !entry.hidden && (entry.category ?? 'chat') === 'chat' && catalogSupportedOnPlatform(entry, platform),
+    ).map((entry, index) => [
+      entry.label.toLowerCase(),
+      { recommended: true, recommendedOrder: index, description: entry.description },
+    ]),
+  );
+}
 
-function recommendedCatalogMeta(model: {
-  name: string;
-  base: string;
-  path: string;
-}): RecommendedCatalogMeta | undefined {
+const RECOMMENDED_CHAT_BY_LABEL = recommendedChatByLabel();
+
+export function recommendedCatalogMeta(
+  model: {
+    name: string;
+    base: string;
+    path: string;
+  },
+  platform: NodeJS.Platform = process.platform,
+): RecommendedCatalogMeta | undefined {
+  const byLabel = platform === process.platform ? RECOMMENDED_CHAT_BY_LABEL : recommendedChatByLabel(platform);
   const pathBase = basename(model.path);
   const parentDir = dirname(model.path);
   const slugs = [
@@ -4296,19 +4306,19 @@ function recommendedCatalogMeta(model: {
   for (const raw of slugs) {
     const slug = raw.trim().toLowerCase();
     if (slug === '' || slug === '.' || slug === '..') continue;
-    const target = catalogTargetForSlug(slug);
+    const target = catalogTargetForSlug(slug, platform);
     if (
       target !== undefined &&
       target.kind === 'build' &&
       !target.entry.hidden &&
       (target.entry.category ?? 'chat') === 'chat'
     ) {
-      const meta = RECOMMENDED_CHAT_BY_LABEL.get(target.entry.label.toLowerCase());
+      const meta = byLabel.get(target.entry.label.toLowerCase());
       if (meta !== undefined) return meta;
     }
   }
   const baseKey = model.base.trim().toLowerCase();
-  return baseKey === '' ? undefined : RECOMMENDED_CHAT_BY_LABEL.get(baseKey);
+  return baseKey === '' ? undefined : byLabel.get(baseKey);
 }
 
 /**

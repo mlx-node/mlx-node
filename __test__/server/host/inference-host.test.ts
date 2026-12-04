@@ -1068,7 +1068,12 @@ describe('createInferenceHost — out-of-band loadModel', () => {
     await mkdir(flashDraft);
     await writeFile(
       join(flashDraft, 'config.json'),
-      JSON.stringify({ architectures: ['DFlash2DraftModel'], hidden_size: 2560, num_target_layers: 48 }),
+      JSON.stringify({
+        architectures: ['DFlash2DraftModel'],
+        hidden_size: 2560,
+        num_target_layers: 48,
+        dflash_config: { block_size: 8 },
+      }),
     );
     await writeFile(join(flashDraft, 'model.safetensors'), 'weights');
     return { modelsDir, draft27b };
@@ -1127,7 +1132,12 @@ describe('createInferenceHost — out-of-band loadModel', () => {
     await mkdir(siblingDraft);
     await writeFile(
       join(siblingDraft, 'config.json'),
-      JSON.stringify({ architectures: ['DFlash2DraftModel'], hidden_size: 2560, num_target_layers: 48 }),
+      JSON.stringify({
+        architectures: ['DFlash2DraftModel'],
+        hidden_size: 2560,
+        num_target_layers: 48,
+        dflash_config: { block_size: 8 },
+      }),
     );
     await writeFile(join(siblingDraft, 'model.safetensors'), 'dflash2-weights');
 

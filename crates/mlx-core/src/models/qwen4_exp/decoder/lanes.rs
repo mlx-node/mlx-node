@@ -216,12 +216,16 @@ impl Decoder {
         recorded: &mut Vec<(SeqId, usize)>,
     ) -> Result<(MxArray, Vec<Option<TappedRows>>)> {
         let rows = lanes.len();
-        let tap_layers: Vec<usize> = if capture_taps {
-            self.hidden_tap_layers()
-                .map(<[usize]>::to_vec)
-                .unwrap_or_default()
+        let (tap_layers, tap_mode): (Vec<usize>, hidden_taps::TapMode) = if capture_taps {
+            (
+                self.hidden_tap_layers()
+                    .map(<[usize]>::to_vec)
+                    .unwrap_or_default(),
+                self.hidden_tap_mode()
+                    .unwrap_or(hidden_taps::TapMode::StreamMean),
+            )
         } else {
-            Vec::new()
+            (Vec::new(), hidden_taps::TapMode::StreamMean)
         };
         let mut tap_buffers: Vec<Vec<Option<MxArray>>> = if tap_layers.is_empty() {
             Vec::new()
@@ -255,25 +259,50 @@ impl Decoder {
         let layers = self.config.num_hidden_layers;
         let mut next_normed: Option<MxArray> = None;
         for i in 0..layers {
-            let (next, carried_normed) = self.lanes_layer(
+            let want_mix = !tap_layers.is_empty()
+                && tap_mode == hidden_taps::TapMode::NextAttnMix
+                && i > 0
+                && tap_layers.contains(&(i - 1));
+            let (next, carried_normed, tapped_mix) = self.lanes_layer(
                 &x,
                 lanes,
                 i,
                 wave_qsa_layout.as_ref(),
                 Some(&wave_gdn_layout),
                 next_normed.as_ref(),
+                want_mix,
             )?;
-            if !tap_layers.is_empty()
-                && let Some(slot) = tap_layers.iter().position(|&l| l == i)
-            {
-                let mean =
-                    hidden_taps::stream_mean(&next, self.config.hc_count, self.config.hidden_size)?;
-                for (j, buf) in tap_buffers.iter_mut().enumerate() {
-                    buf[slot] = Some(mean.slice_axis(1, j as i64, j as i64 + 1)?);
+            if !tap_layers.is_empty() {
+                match tap_mode {
+                    hidden_taps::TapMode::StreamMean => {
+                        if let Some(slot) = tap_layers.iter().position(|&l| l == i) {
+                            let mean = hidden_taps::stream_mean(
+                                &next,
+                                self.config.hc_count,
+                                self.config.hidden_size,
+                            )?;
+                            for (j, buf) in tap_buffers.iter_mut().enumerate() {
+                                buf[slot] = Some(mean.slice_axis(1, j as i64, j as i64 + 1)?);
+                            }
+                        }
+                    }
+                    hidden_taps::TapMode::NextAttnMix => {
+                        if let Some(mixed) = tapped_mix
+                            && i > 0
+                            && let Some(slot) = tap_layers.iter().position(|&l| l + 1 == i)
+                        {
+                            let mixed_bf16 = hidden_taps::to_bf16(&mixed)?;
+                            for (j, buf) in tap_buffers.iter_mut().enumerate() {
+                                buf[slot] =
+                                    Some(mixed_bf16.slice_axis(1, j as i64, j as i64 + 1)?);
+                            }
+                        }
+                    }
                 }
             }
+            let mid_layer = if layers >= 8 { layers / 2 } else { 24 };
             let should_submit = if direct_metal {
-                matches!(i, 0 | 23)
+                i == 0 || i + 1 == mid_layer
             } else if direct_cuda {
                 i == 0 || i == 3 || ((i + 1).is_multiple_of(12) && i + 1 < layers)
             } else {
@@ -547,12 +576,16 @@ impl Decoder {
         } else {
             "qwen4::decoder::verify_lanes"
         };
-        let tap_layers: Vec<usize> = if capture_taps {
-            self.hidden_tap_layers()
-                .map(<[usize]>::to_vec)
-                .unwrap_or_default()
+        let (tap_layers, tap_mode): (Vec<usize>, hidden_taps::TapMode) = if capture_taps {
+            (
+                self.hidden_tap_layers()
+                    .map(<[usize]>::to_vec)
+                    .unwrap_or_default(),
+                self.hidden_tap_mode()
+                    .unwrap_or(hidden_taps::TapMode::StreamMean),
+            )
         } else {
-            Vec::new()
+            (Vec::new(), hidden_taps::TapMode::StreamMean)
         };
         let mut tap_buffers: Vec<Vec<Option<MxArray>>> = if tap_layers.is_empty() {
             Vec::new()
@@ -598,32 +631,63 @@ impl Decoder {
             self.weights.direct_identity_ready(layers) && super::super::cuda_qwen4_fast_enabled();
         let mut next_normed: Option<MxArray> = None;
         for i in 0..layers {
-            let (next, carried_normed) = self.verify_lanes_layer_with_layout(
+            let want_mix = !tap_layers.is_empty()
+                && tap_mode == hidden_taps::TapMode::NextAttnMix
+                && i > 0
+                && tap_layers.contains(&(i - 1));
+            let (next, carried_normed, tapped_mix) = self.verify_lanes_layer_with_layout(
                 &x,
                 lanes,
                 i,
                 wave_qsa_layout.as_ref(),
                 Some(&wave_gdn_layout),
                 next_normed.as_ref(),
+                want_mix,
             )?;
-            if !tap_layers.is_empty()
-                && let Some(slot) = tap_layers.iter().position(|&l| l == i)
-            {
-                let mean =
-                    hidden_taps::stream_mean(&next, self.config.hc_count, self.config.hidden_size)?;
-                let mut offset = 0i64;
-                for (lane_idx, lane) in lanes.iter().enumerate() {
-                    let len = lane.tokens.len() as i64;
-                    tap_buffers[lane_idx][slot] = if is_solo {
-                        Some(mean.clone())
-                    } else {
-                        Some(mean.slice_axis(1, offset, offset + len)?)
-                    };
-                    offset += len;
+            if !tap_layers.is_empty() {
+                match tap_mode {
+                    hidden_taps::TapMode::StreamMean => {
+                        if let Some(slot) = tap_layers.iter().position(|&l| l == i) {
+                            let mean = hidden_taps::stream_mean(
+                                &next,
+                                self.config.hc_count,
+                                self.config.hidden_size,
+                            )?;
+                            let mut offset = 0i64;
+                            for (lane_idx, lane) in lanes.iter().enumerate() {
+                                let len = lane.tokens.len() as i64;
+                                tap_buffers[lane_idx][slot] = if is_solo {
+                                    Some(mean.clone())
+                                } else {
+                                    Some(mean.slice_axis(1, offset, offset + len)?)
+                                };
+                                offset += len;
+                            }
+                        }
+                    }
+                    hidden_taps::TapMode::NextAttnMix => {
+                        if let Some(mixed) = tapped_mix
+                            && i > 0
+                            && let Some(slot) = tap_layers.iter().position(|&l| l + 1 == i)
+                        {
+                            let mixed_bf16 = hidden_taps::to_bf16(&mixed)?;
+                            let mut offset = 0i64;
+                            for (lane_idx, lane) in lanes.iter().enumerate() {
+                                let len = lane.tokens.len() as i64;
+                                tap_buffers[lane_idx][slot] = if is_solo {
+                                    Some(mixed_bf16.clone())
+                                } else {
+                                    Some(mixed_bf16.slice_axis(1, offset, offset + len)?)
+                                };
+                                offset += len;
+                            }
+                        }
+                    }
                 }
             }
+            let mid_layer = if layers >= 8 { layers / 2 } else { 24 };
             let should_submit = if direct_metal {
-                matches!(i, 0 | 23)
+                i == 0 || i + 1 == mid_layer
             } else if direct_cuda {
                 i == 0 || i == 3 || ((i + 1).is_multiple_of(12) && i + 1 < layers)
             } else {
@@ -829,9 +893,9 @@ impl Decoder {
         lanes: &mut [VerifyLane],
         i: usize,
     ) -> Result<MxArray> {
-        Ok(self
-            .verify_lanes_layer_with_layout(x, lanes, i, None, None, None)?
-            .0)
+        let (out, _, _) =
+            self.verify_lanes_layer_with_layout(x, lanes, i, None, None, None, false)?;
+        Ok(out)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -843,7 +907,8 @@ impl Decoder {
         wave_qsa_layout: Option<&WaveQsaLayout>,
         wave_gdn_layout: Option<&WaveGdnLayout>,
         attn_normed: Option<&MxArray>,
-    ) -> Result<(MxArray, Option<MxArray>)> {
+        want_mix: bool,
+    ) -> Result<(MxArray, Option<MxArray>, Option<MxArray>)> {
         let has_ple = self.config.ple_layer_ids.contains(&(i + 1));
         let x = if has_ple {
             let dtype = x.dtype()?;
@@ -993,6 +1058,7 @@ impl Decoder {
             true,
             if has_ple { None } else { attn_normed },
         )?;
+        let tapped_mix = want_mix.then(|| mixed.clone());
         let branch = if self.config.linear(i) {
             let p = format!("layers.{i}.linear_attn");
             let g = format!("blk.{i}");
@@ -1028,7 +1094,8 @@ impl Decoder {
         let branch = self.moe_rows(&mixed, i)?;
         let gate =
             gate.ok_or_else(|| Error::from_reason("Qwen4 MLP is missing its injection gate"))?;
-        self.inject_for_next_layer_or_output(&x, &branch, &gate, i)
+        let (next, next_normed) = self.inject_for_next_layer_or_output(&x, &branch, &gate, i)?;
+        Ok((next, next_normed, tapped_mix))
     }
 
     /// Inject `branch` into `x` and fuse the next layer's `hc_attn_norm` (when
@@ -1055,8 +1122,7 @@ impl Decoder {
                     true,
                 );
             }
-        } else if fuse_fast && next_layer == self.config.num_hidden_layers && self.scope.is_empty()
-        {
+        } else if fuse_fast && next_layer == self.config.num_hidden_layers && !self.in_mtp() {
             return self.inject_for_hyper(
                 x,
                 branch,
@@ -1089,7 +1155,7 @@ impl Decoder {
             || super::super::cuda_qwen4_fast_enabled()
             || !crate::engine::persistence::compiled_forward_backend_available()
             || dtype != DType::BFloat16
-            || (kh, nh, kd, vd) != (16, 48, 128, 128)
+            || !c.gdn_metal_heads_supported()
             || !(2..=8).contains(&c.linear_conv_kernel_dim)
             || c.output_gate_type != "sigmoid"
             || projections.qkv.dtype()? != DType::BFloat16
@@ -1213,7 +1279,8 @@ impl Decoder {
         wave_qsa_layout: Option<&WaveQsaLayout>,
         wave_gdn_layout: Option<&WaveGdnLayout>,
         attn_normed: Option<&MxArray>,
-    ) -> Result<(MxArray, Option<MxArray>)> {
+        want_mix: bool,
+    ) -> Result<(MxArray, Option<MxArray>, Option<MxArray>)> {
         let row = |a: &MxArray, j: usize| a.slice_axis(1, j as i64, j as i64 + 1);
         let has_ple = self.config.ple_layer_ids.contains(&(i + 1));
         let x = if has_ple {
@@ -1249,6 +1316,7 @@ impl Decoder {
             true,
             if has_ple { None } else { attn_normed },
         )?;
+        let tapped_mix = want_mix.then(|| mixed.clone());
         let branch = if self.config.linear(i) {
             let p = format!("layers.{i}.linear_attn");
             let g = format!("blk.{i}");
@@ -1321,6 +1389,7 @@ impl Decoder {
         let branch = self.moe_rows(&mixed, i)?;
         let gate =
             gate.ok_or_else(|| Error::from_reason("Qwen4 MLP is missing its injection gate"))?;
-        self.inject_for_next_layer_or_output(&x, &branch, &gate, i)
+        let (next, next_normed) = self.inject_for_next_layer_or_output(&x, &branch, &gate, i)?;
+        Ok((next, next_normed, tapped_mix))
     }
 }

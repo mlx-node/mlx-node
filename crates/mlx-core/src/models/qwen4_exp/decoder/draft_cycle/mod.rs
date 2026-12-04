@@ -48,6 +48,13 @@ const MINIMUM_SPEEDUP: f64 = 1.05;
 const KEPT_PRIOR: [f64; DRAFT_VERIFY_ROWS - 1] = [0.981, 0.952, 0.941, 0.930, 0.920, 0.910, 0.900];
 const KEPT_ALPHA: f64 = 0.12;
 const CONFIDENCE_WEIGHT: f64 = 0.25;
+/// Number of consecutive unobserved 1-row AR cycles (`offer_count(..., 0)`)
+/// before gently relaxing `kept` back toward [`KEPT_PRIOR`] so a lane that
+/// legitimately dropped to AR during a high-entropy span probes speculation
+/// again once entropy drops.
+const AR_RECOVERY_STREAK: usize = 8;
+/// Upward blend weight toward [`KEPT_PRIOR`] when an AR recovery probe fires.
+const AR_RECOVERY_BLEND: f64 = 0.45;
 
 /// What a drafted cycle offered after `anchor`.
 #[derive(Clone, Debug, PartialEq)]
@@ -75,6 +82,7 @@ struct Offer {
 pub(in super::super) struct DraftRecord {
     kept: [f64; DRAFT_VERIFY_ROWS - 1],
     last: Option<Offer>,
+    zero_draft_streak: usize,
 }
 
 impl DraftRecord {
@@ -82,12 +90,17 @@ impl DraftRecord {
         Self {
             kept: KEPT_PRIOR,
             last: None,
+            zero_draft_streak: 0,
         }
     }
 
     #[cfg(test)]
     pub(in super::super) fn with_kept(kept: [f64; DRAFT_VERIFY_ROWS - 1]) -> Self {
-        Self { kept, last: None }
+        Self {
+            kept,
+            last: None,
+            zero_draft_streak: 0,
+        }
     }
 
     #[cfg(test)]
@@ -97,6 +110,7 @@ impl DraftRecord {
 
     /// The cycle at `row` proposed `block` after `anchor`.
     pub(in super::super) fn offer(&mut self, row: usize, anchor: u32, block: &[u32]) {
+        self.zero_draft_streak = 0;
         self.last = Some(Offer {
             row,
             anchor,
@@ -104,16 +118,36 @@ impl DraftRecord {
         });
     }
 
-    /// The cycle at `row` offered `offered_drafts` lazy device drafts after
-    /// `anchor` (used by fixed-depth device lanes so mixed waves track observed
-    /// acceptance rates without any GPU->CPU readback).
+    /// The cycle at `row` offered `offered_drafts` lazy device or sampled
+    /// drafts after `anchor` (labeled from committed `keep = history.len() - row`
+    /// with zero GPU readbacks and without exact-equality scoring on independent
+    /// stochastic bonus/AR draws).
+    ///
+    /// When `offered_drafts == 0` (1-row AR), leaves `self.last = None` so
+    /// `observe()` never records a draft rejection, and tracks consecutive AR
+    /// cycles to gently relax depressed `kept` rates toward [`KEPT_PRIOR`]
+    /// after [`AR_RECOVERY_STREAK`] cycles so lanes automatically recover
+    /// speculation when entropy drops.
     pub(in super::super) fn offer_count(&mut self, row: usize, anchor: u32, offered_drafts: usize) {
         let count = offered_drafts.min(self.kept.len());
-        self.last = (count > 0).then_some(Offer {
-            row,
-            anchor,
-            payload: OfferPayload::Count(count),
-        });
+        if count > 0 {
+            self.zero_draft_streak = 0;
+            self.last = Some(Offer {
+                row,
+                anchor,
+                payload: OfferPayload::Count(count),
+            });
+        } else {
+            self.last = None;
+            self.zero_draft_streak = self.zero_draft_streak.saturating_add(1);
+            if self.zero_draft_streak >= AR_RECOVERY_STREAK {
+                self.zero_draft_streak = 0;
+                for (rate, &prior) in self.kept.iter_mut().zip(KEPT_PRIOR.iter()) {
+                    let relaxed = (1.0 - AR_RECOVERY_BLEND) * *rate + AR_RECOVERY_BLEND * prior;
+                    *rate = rate.max(relaxed);
+                }
+            }
+        }
     }
 
     /// The last offer's labels, read when the next cycle starts: `history`
@@ -230,6 +264,9 @@ pub(in super::super) struct Proposed {
 impl Proposed {
     /// The engine's proposal: the block's first `proposals`.
     fn proposal(self, proposals: usize) -> DsparkProposal {
+        if proposals == 0 {
+            return empty_proposal();
+        }
         let mut proposal = DsparkProposal {
             draft_ids: self.ids.iter().map(|&id| id as i32).collect(),
             device_draft_ids: None,
@@ -317,11 +354,14 @@ impl Decoder {
     /// Taps the draft's layers on every pass from here on, the finished
     /// passes bounded to the draft's ring.
     pub(in super::super) fn draft_taps_on(&mut self, draft: &DFlash2Model) -> Result<()> {
-        if self.hidden_tap_layers() == Some(draft.config.target_layers.as_slice()) {
+        let mode = hidden_taps::TapMode::for_config(&self.config);
+        if self.hidden_tap_layers() == Some(draft.config.target_layers.as_slice())
+            && self.hidden_tap_mode() == Some(mode)
+        {
             self.bound_hidden_taps(Some(ring_rows(draft)));
             return Ok(());
         }
-        self.set_hidden_taps(Some(&draft.config.target_layers))?;
+        self.set_hidden_taps_with_mode(Some(&draft.config.target_layers), mode)?;
         self.bound_hidden_taps(Some(ring_rows(draft)));
         Ok(())
     }
@@ -597,7 +637,10 @@ impl<'a> DraftStepper<'a> {
                 "Qwen4 draft verifies 1-{DRAFT_VERIFY_ROWS} rows, not {rows}"
             )));
         }
-        if decoder.hidden_tap_layers() != Some(draft.config.target_layers.as_slice()) {
+        let expected_mode = hidden_taps::TapMode::for_config(&decoder.config);
+        if decoder.hidden_tap_layers() != Some(draft.config.target_layers.as_slice())
+            || decoder.hidden_tap_mode() != Some(expected_mode)
+        {
             return Err(Error::from_reason(
                 "Qwen4 draft: the target does not tap the draft's layers",
             ));
@@ -1112,6 +1155,17 @@ pub(in super::super) fn load_draft(dir: &Path, c: &Config) -> Result<Arc<DFlash2
     config
         .validate_target(shape)
         .map_err(|error| refused(error.reason))?;
+    if hidden_taps::draft_reads_next_mix(c)
+        && config
+            .target_layers
+            .iter()
+            .any(|&layer| layer + 1 >= c.num_hidden_layers)
+    {
+        return Err(refused(format!(
+            "target_layer_ids {:?} requires layer + 1 < {} for NextAttnMix taps",
+            config.target_layers, c.num_hidden_layers
+        )));
+    }
     let (mut model, _) = load_dflash2(dir).map_err(|error| refused(error.reason))?;
     model
         .validate_target(shape)
@@ -1374,6 +1428,22 @@ impl DraftSlot {
         self.cost_model.complete_verify_wave(Instant::now());
     }
 
+    /// Record completion of an in-flight lazy batched proposal wave once the
+    /// scheduler's `eval_scheduled_draft_arrays` succeeds.
+    pub(in super::super) fn note_propose_wave_complete(&mut self) {
+        self.cost_model.complete_propose_wave(Instant::now());
+    }
+
+    /// Clear any pending lazy proposal timer on eval failure, retry, or release.
+    pub(in super::super) fn clear_pending_propose(&mut self) {
+        self.cost_model.clear_pending_propose();
+    }
+
+    #[cfg(test)]
+    pub(in super::super) fn propose_cost_for_test(&self, lanes: usize) -> f64 {
+        self.cost_model.propose_cost(lanes)
+    }
+
     /// Bound `self.lanes` to `LANES` by evicting an inactive lane before
     /// inserting `seq`.
     fn evict_inactive_lane_if_full(&mut self, seq: SeqId) {
@@ -1410,7 +1480,7 @@ impl super::super::Inner {
             solo_seq: None,
             pending_candidate_speculative: std::sync::Mutex::new(std::collections::HashMap::new()),
             open_draft_turns: std::collections::HashSet::new(),
-            cost_model: WaveCostModel::new(),
+            cost_model: WaveCostModel::for_config(&self.decoder.config),
             lookup_acceptance: LookupAcceptance::new(),
             verify_budget: VerifyBudget::new(),
             pending_solo_tree: None,
@@ -1709,10 +1779,13 @@ impl super::super::Inner {
     /// pending taps from an async `follow_batch`) for `seq` after a failed
     /// batched proposal before retrying solo.
     pub(in super::super) fn restore_draft_handles(&mut self, seq: SeqId) {
-        let failed = if let Some(slot) = self.draft.as_mut()
-            && let Some(lane) = slot.lanes.get_mut(&seq)
-        {
-            lane.restore_rollback().err()
+        let failed = if let Some(slot) = self.draft.as_mut() {
+            slot.clear_pending_propose();
+            if let Some(lane) = slot.lanes.get_mut(&seq) {
+                lane.restore_rollback().err()
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -1987,6 +2060,21 @@ impl super::super::Inner {
         }
     }
 
+    /// Record completion of an in-flight lazy batched proposal wave at the
+    /// scheduler's `eval_scheduled_draft_arrays` boundary.
+    pub(in super::super) fn note_propose_wave_complete(&mut self) {
+        if let Some(slot) = self.draft.as_mut() {
+            slot.note_propose_wave_complete();
+        }
+    }
+
+    /// Clear any pending lazy proposal timer on eval failure, retry, or release.
+    pub(in super::super) fn clear_pending_propose(&mut self) {
+        if let Some(slot) = self.draft.as_mut() {
+            slot.clear_pending_propose();
+        }
+    }
+
     /// Retain the accepted `[0..keep]` slice of verified target taps on each
     /// active lane's `pending_taps` (dropping rejected rows immediately without
     /// mutating `lane.context` until the next `propose` or `end_draft_turn`).
@@ -2132,8 +2220,20 @@ impl super::super::Inner {
         } else {
             cap + 1
         };
-        lane.record.offer(row, anchor, &block.ids);
+        let temp = params
+            .sampling_config
+            .unwrap_or_default()
+            .temperature
+            .unwrap_or(1.0);
+        let greedy = is_greedy_temperature(temp);
+        if greedy {
+            lane.record.offer(row, anchor, &block.ids);
+        }
         let proposal = block.proposal(rows - 1);
+        if !greedy {
+            lane.record
+                .offer_count(row, anchor, proposal.draft_ids.len());
+        }
         if proposal.draft_ids.is_empty() {
             self.decoder
                 .weights
@@ -2516,6 +2616,73 @@ impl super::super::Inner {
                     }
                 }
             }
+            // Pre-propose `[1; n]` gate: when no lane in this wave uses
+            // per-step draft confidence (e.g., all sampled lanes or host-walk
+            // lanes), run `select_wave_rows` from `lane.record.kept` BEFORE
+            // launching `propose_with_batched`. If every lane selects 1 row
+            // (0 drafts), skip `propose_with_batched` completely!
+            let any_lane_adaptive = extracted.iter().any(|(_, _, _, _, rule, _, _)| *rule);
+            let any_lane_uses_confidence =
+                extracted.iter().any(|(idx, _, _, _, rule, greedy, _)| {
+                    if !*rule || !*greedy {
+                        return false;
+                    }
+                    let p = requests[*idx].params;
+                    p.repetition_penalty == 1.0
+                        && p.presence_penalty == 0.0
+                        && p.frequency_penalty == 0.0
+                });
+            let pre_rows: Option<Vec<usize>> = if any_lane_adaptive && !any_lane_uses_confidence {
+                let specs: Vec<WaveLaneSpec<'_>> = extracted
+                    .iter()
+                    .map(|(_, _, _, cap, rule, _, lane)| WaveLaneSpec {
+                        kept: lane.record.kept,
+                        confidence: None,
+                        cap: *cap,
+                        adaptive: *rule,
+                    })
+                    .collect();
+                self.draft
+                    .as_ref()
+                    .map(|slot| slot.cost_model.select_wave_rows(&specs))
+            } else {
+                None
+            };
+            if pre_rows
+                .as_ref()
+                .is_some_and(|rows| !rows.is_empty() && rows.iter().all(|&r| r <= 1))
+            {
+                for (idx, seq, pos, cap, rule, _, mut lane) in extracted {
+                    let anchor = requests[idx].anchor;
+                    lane.pre_propose_rollback = None;
+                    lane.context.clear_pre_propose_handles();
+                    #[cfg(test)]
+                    if rule && let Some(slot) = self.draft.as_mut() {
+                        slot.chosen.push((seq, None, lane.record.kept, cap + 1, 1));
+                    }
+                    #[cfg(not(test))]
+                    let _ = (cap, rule);
+                    lane.record.offer_count(pos, anchor, 0);
+                    self.decoder
+                        .weights
+                        .live
+                        .draft_one_row_cycles
+                        .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                    #[cfg(test)]
+                    if let Some(slot) = self.draft.as_mut() {
+                        slot.offered.push((seq, pos, 0));
+                    }
+                    if let Some(slot) = self.draft.as_mut() {
+                        slot.lanes.insert(seq, lane);
+                    }
+                    results[idx] = Some(Ok(empty_proposal()));
+                }
+                return results
+                    .into_iter()
+                    .map(|r| r.unwrap_or_else(|| Ok(empty_proposal())))
+                    .collect();
+            }
+
             let mut req_slots: Vec<Option<&mut ScheduledProposalRequest<'_>>> =
                 requests.iter_mut().map(Some).collect();
             let mut batch_lanes = Vec::with_capacity(extracted.len());
@@ -2541,7 +2708,12 @@ impl super::super::Inner {
                     batch_rngs.push(req.rng);
                 }
             }
-            let limit = (max_cap > 0 && max_cap < DFLASH2_DRAFT_PROPOSALS).then_some(max_cap);
+            let eff_max_cap = pre_rows
+                .as_ref()
+                .and_then(|rows| rows.iter().map(|&r| r.saturating_sub(1)).max())
+                .map_or(max_cap, |pre_max| pre_max.min(max_cap));
+            let limit =
+                (eff_max_cap > 0 && eff_max_cap < DFLASH2_DRAFT_PROPOSALS).then_some(eff_max_cap);
             let propose_started = Instant::now();
             let raw_results = model.propose_with_batched(
                 &mut self.decoder.draft_view_with_limit(limit),
@@ -2557,12 +2729,13 @@ impl super::super::Inner {
             }
 
             // When no lane in this wave needs adaptive-depth host confidence
-            // readback (`rule == true` with device outputs), return lazy
-            // `device_draft_ids` + `device_draft_sparse` directly to
-            // `speculative.rs` without an internal blocking eval, and keep each
-            // lane's saved `pre_propose_handles` intact so `speculative.rs`'s
-            // `eval_scheduled_draft_arrays` + `restore_scheduled_draft_handles`
-            // + solo-retry path handles any batch eval failure cleanly.
+            // readback (`rule == true` with greedy `SelectorPath::Device` or
+            // an explicit `Some(conf_arr)`), return lazy `device_draft_ids` +
+            // `device_draft_sparse` directly to `speculative.rs` without an
+            // internal blocking eval. Sampled device lanes (`SelectorPath::Sampled`
+            // with `conf_arr == None`) NEVER trigger a blocking sync here: their
+            // adaptive depth uses prior-cycle `DraftRecord::kept` (zero-sync GPU
+            // slicing) so `propose_ms[L]` is not inflated by prior async work.
             let any_adaptive_device =
                 extracted
                     .iter()
@@ -2571,8 +2744,7 @@ impl super::super::Inner {
                         *rule
                             && matches!(
                                 raw,
-                                Ok((SelectorPath::Device(_) | SelectorPath::Sampled { .. }, _, _))
-                                    | Ok((_, _, Some(_)))
+                                Ok((SelectorPath::Device(_), _, _)) | Ok((_, _, Some(_)))
                             )
                     });
 
@@ -2582,29 +2754,35 @@ impl super::super::Inner {
                 .collect();
 
             if !any_adaptive_device {
-                let any_host_adaptive =
-                    extracted
-                        .iter()
-                        .zip(&raw_results)
-                        .any(|((_, _, _, _, rule, _, _), raw)| {
-                            *rule && matches!(raw, Ok((SelectorPath::Host(_), _, _)))
-                        });
-                let joint_rows: Option<Vec<usize>> = if any_host_adaptive {
-                    let specs: Vec<WaveLaneSpec<'_>> = extracted
-                        .iter()
-                        .zip(&raw_results)
-                        .filter_map(|((_, _, _, cap, rule, _, lane), raw)| {
-                            raw.is_ok().then_some(WaveLaneSpec {
-                                kept: lane.record.kept,
-                                confidence: None,
-                                cap: *cap,
-                                adaptive: *rule,
+                let wave_lanes = extracted.len();
+                let mut any_device_output = false;
+                let mut any_ok_host = false;
+                let any_adaptive = extracted
+                    .iter()
+                    .zip(&raw_results)
+                    .any(|((_, _, _, _, rule, _, _), raw)| *rule && raw.is_ok());
+                let joint_rows: Option<Vec<usize>> = if any_adaptive {
+                    if raw_results.iter().all(Result::is_ok)
+                        && let Some(rows) = pre_rows
+                    {
+                        Some(rows)
+                    } else {
+                        let specs: Vec<WaveLaneSpec<'_>> = extracted
+                            .iter()
+                            .zip(&raw_results)
+                            .filter_map(|((_, _, _, cap, rule, _, lane), raw)| {
+                                raw.is_ok().then_some(WaveLaneSpec {
+                                    kept: lane.record.kept,
+                                    confidence: None,
+                                    cap: *cap,
+                                    adaptive: *rule,
+                                })
                             })
-                        })
-                        .collect();
-                    self.draft
-                        .as_ref()
-                        .map(|slot| slot.cost_model.select_wave_rows(&specs))
+                            .collect();
+                        self.draft
+                            .as_ref()
+                            .map(|slot| slot.cost_model.select_wave_rows_sunk(&specs))
+                    }
                 } else {
                     // Enforce total wave rows <= VERIFY_LANE_MAX_TOTAL_ROWS (16) even when
                     // multiple fixed-depth lanes have `cap > 3` (e.g. 4 lanes at M=8 -> [4,4,4,4]).
@@ -2645,34 +2823,73 @@ impl super::super::Inner {
                                 selected_rows.map_or(cap, |r| r.saturating_sub(1).min(cap));
                             let (proposal, draft_len) = match path {
                                 SelectorPath::Device(ids) => {
-                                    let mut prop = DsparkProposal {
-                                        draft_ids: Vec::new(),
-                                        device_draft_ids: Some(ids),
-                                        device_draft_sparse: None,
-                                        draft_dists: Vec::new(),
-                                        draft_sparse_dists: Vec::new(),
-                                        keep_probabilities: None,
-                                    };
-                                    prop.truncate(eff_cap);
-                                    let len = prop.draft_len().unwrap_or(0);
-                                    lane.record.offer_count(pos, anchor, len);
-                                    (prop, len)
+                                    #[cfg(test)]
+                                    if rule && let Some(slot) = self.draft.as_mut() {
+                                        slot.chosen.push((
+                                            seq,
+                                            None,
+                                            lane.record.kept,
+                                            cap + 1,
+                                            eff_cap + 1,
+                                        ));
+                                    }
+                                    if eff_cap == 0 {
+                                        lane.context.restore_pre_propose_handles();
+                                        lane.record.offer_count(pos, anchor, 0);
+                                        (empty_proposal(), 0)
+                                    } else {
+                                        any_device_output = true;
+                                        let mut prop = DsparkProposal {
+                                            draft_ids: Vec::new(),
+                                            device_draft_ids: Some(ids),
+                                            device_draft_sparse: None,
+                                            draft_dists: Vec::new(),
+                                            draft_sparse_dists: Vec::new(),
+                                            keep_probabilities: None,
+                                        };
+                                        prop.truncate(eff_cap);
+                                        let len = prop.draft_len().unwrap_or(0);
+                                        lane.record.offer_count(pos, anchor, len);
+                                        (prop, len)
+                                    }
                                 }
                                 SelectorPath::Sampled { ids, rows } => {
-                                    let mut prop = DsparkProposal {
-                                        draft_ids: Vec::new(),
-                                        device_draft_ids: Some(ids),
-                                        device_draft_sparse: if greedy { None } else { Some(rows) },
-                                        draft_dists: Vec::new(),
-                                        draft_sparse_dists: Vec::new(),
-                                        keep_probabilities: None,
-                                    };
-                                    prop.truncate(eff_cap);
-                                    let len = prop.draft_len().unwrap_or(0);
-                                    lane.record.offer_count(pos, anchor, len);
-                                    (prop, len)
+                                    #[cfg(test)]
+                                    if rule && let Some(slot) = self.draft.as_mut() {
+                                        slot.chosen.push((
+                                            seq,
+                                            None,
+                                            lane.record.kept,
+                                            cap + 1,
+                                            eff_cap + 1,
+                                        ));
+                                    }
+                                    if eff_cap == 0 {
+                                        lane.context.restore_pre_propose_handles();
+                                        lane.record.offer_count(pos, anchor, 0);
+                                        (empty_proposal(), 0)
+                                    } else {
+                                        any_device_output = true;
+                                        let mut prop = DsparkProposal {
+                                            draft_ids: Vec::new(),
+                                            device_draft_ids: Some(ids),
+                                            device_draft_sparse: if greedy {
+                                                None
+                                            } else {
+                                                Some(rows)
+                                            },
+                                            draft_dists: Vec::new(),
+                                            draft_sparse_dists: Vec::new(),
+                                            keep_probabilities: None,
+                                        };
+                                        prop.truncate(eff_cap);
+                                        let len = prop.draft_len().unwrap_or(0);
+                                        lane.record.offer_count(pos, anchor, len);
+                                        (prop, len)
+                                    }
                                 }
                                 SelectorPath::Host(ids) => {
+                                    any_ok_host = true;
                                     let ids_u32: Vec<u32> =
                                         ids.iter().map(|&id| id as u32).collect();
                                     let rows = if rule {
@@ -2693,7 +2910,6 @@ impl super::super::Inner {
                                     } else {
                                         eff_cap + 1
                                     };
-                                    lane.record.offer(pos, anchor, &ids_u32);
                                     let mut prop = DsparkProposal {
                                         draft_ids: ids,
                                         device_draft_ids: None,
@@ -2708,6 +2924,11 @@ impl super::super::Inner {
                                     };
                                     prop.truncate(rows - 1);
                                     let len = prop.draft_ids.len();
+                                    if greedy {
+                                        lane.record.offer(pos, anchor, &ids_u32);
+                                    } else {
+                                        lane.record.offer_count(pos, anchor, len);
+                                    }
                                     (prop, len)
                                 }
                             };
@@ -2741,6 +2962,19 @@ impl super::super::Inner {
                         slot.lanes.insert(seq, lane);
                     }
                     results[idx] = Some(res);
+                }
+                if let Some(slot) = self.draft.as_mut() {
+                    if any_device_output {
+                        // Lazy device proposals evaluate in `speculative.rs`;
+                        // complete the timer right after `eval_scheduled_draft_arrays`.
+                        slot.cost_model
+                            .start_propose_wave(wave_lanes, propose_started);
+                    } else if any_ok_host {
+                        // Host-path proposals already synced inside `propose_with_batched`.
+                        let propose_elapsed_ms = propose_started.elapsed().as_secs_f64() * 1e3;
+                        slot.cost_model
+                            .observe_propose(wave_lanes, propose_elapsed_ms);
+                    }
                 }
             } else {
                 // At least one lane requires adaptive-depth confidence readback
@@ -2826,7 +3060,6 @@ impl super::super::Inner {
                                 } else {
                                     cap + 1
                                 };
-                                lane.record.offer(pos, anchor, &ids_u32);
                                 let mut prop = DsparkProposal {
                                     draft_ids: ids,
                                     device_draft_ids: None,
@@ -2841,6 +3074,11 @@ impl super::super::Inner {
                                 };
                                 prop.truncate(rows - 1);
                                 let draft_len = prop.draft_ids.len();
+                                if greedy {
+                                    lane.record.offer(pos, anchor, &ids_u32);
+                                } else {
+                                    lane.record.offer_count(pos, anchor, draft_len);
+                                }
                                 if draft_len == 0 {
                                     self.decoder
                                         .weights
@@ -2931,6 +3169,7 @@ impl super::super::Inner {
                         pos: usize,
                         cap: usize,
                         rule: bool,
+                        greedy: bool,
                         anchor: u32,
                         lane: DraftLane,
                         payload: DecodedPayload,
@@ -3030,6 +3269,7 @@ impl super::super::Inner {
                                     pos,
                                     cap,
                                     rule,
+                                    greedy,
                                     anchor,
                                     lane,
                                     payload,
@@ -3068,9 +3308,12 @@ impl super::super::Inner {
                                 adaptive: item.rule,
                             })
                             .collect();
+                        // `propose_with_batched` has already executed, so treat
+                        // proposal time as sunk (`propose_ms = 0.0`) when
+                        // comparing `rows > 1` against `[1; n]`.
                         self.draft
                             .as_ref()
-                            .map(|slot| slot.cost_model.select_wave_rows(&specs))
+                            .map(|slot| slot.cost_model.select_wave_rows_sunk(&specs))
                             .unwrap_or_else(|| vec![1; specs.len()])
                     };
 
@@ -3092,7 +3335,9 @@ impl super::super::Inner {
                                         rows,
                                     ));
                                 }
-                                item.lane.record.offer(item.pos, item.anchor, &ids);
+                                if item.greedy {
+                                    item.lane.record.offer(item.pos, item.anchor, &ids);
+                                }
                                 let block = Proposed {
                                     ids,
                                     sparse,
@@ -3101,21 +3346,28 @@ impl super::super::Inner {
                                 };
                                 let prop = block.proposal(rows - 1);
                                 let len = prop.draft_len().unwrap_or(0);
+                                if !item.greedy {
+                                    item.lane.record.offer_count(item.pos, item.anchor, len);
+                                }
                                 (prop, len)
                             }
                             DecodedPayload::Fixed {
                                 mut proposal,
                                 host_ids,
                             } => {
-                                proposal.truncate(rows.saturating_sub(1));
+                                let target_len = rows.saturating_sub(1);
+                                if target_len == 0 {
+                                    proposal = empty_proposal();
+                                } else {
+                                    proposal.truncate(target_len);
+                                }
                                 let len = proposal.draft_len().unwrap_or(0);
-                                match host_ids {
-                                    Some(ids) => {
-                                        item.lane.record.offer(item.pos, item.anchor, &ids)
-                                    }
-                                    None => {
-                                        item.lane.record.offer_count(item.pos, item.anchor, len)
-                                    }
+                                if item.greedy
+                                    && let Some(ids) = host_ids
+                                {
+                                    item.lane.record.offer(item.pos, item.anchor, &ids);
+                                } else {
+                                    item.lane.record.offer_count(item.pos, item.anchor, len);
                                 }
                                 (proposal, len)
                             }
@@ -3377,5 +3629,172 @@ impl crate::engine::backend::DsparkBackend for super::super::Inner {
         self.draft_stepper(rows)?.ok_or_else(|| {
             Error::from_reason("qwen4_exp flat DFlash2 turn requires an attached draft")
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sampled_offer_count_does_not_ratchet_down_on_full_accept_bonus_or_ar() {
+        let initial = [0.60, 0.58, 0.55, 0.50, 0.45, 0.40, 0.35];
+        let mut record = DraftRecord::with_kept(initial);
+        let mut history = vec![10u32, 11, 12];
+
+        // 20 full-accept cycles of 3 drafts (`keep = 4`): the target's bonus
+        // next_anchor is an independent stochastic draw (`999_000 + cycle`)
+        // that never collides with any draft token. `OfferPayload::Count` must
+        // move `kept[0..3]` strictly UP and leave `kept[3..]` untouched!
+        for cycle in 0..20u32 {
+            let row = history.len();
+            let anchor = 100 + cycle;
+            record.offer_count(row, anchor, 3);
+            history.push(anchor);
+            history.extend_from_slice(&[200 + cycle, 300 + cycle, 400 + cycle]);
+            let before = record.kept();
+            record.observe(&history, 999_000 + cycle);
+            let after = record.kept();
+            for k in 0..3 {
+                assert!(
+                    after[k] > before[k],
+                    "cycle {cycle} pos {k}: full accept must increase kept[{k}]: {} -> {}",
+                    before[k],
+                    after[k]
+                );
+            }
+            for k in 3..initial.len() {
+                assert_eq!(
+                    after[k], before[k],
+                    "cycle {cycle} pos {k}: full-accept bonus draw must never touch unverified pos {k}"
+                );
+            }
+        }
+
+        // Partial accept (`offered = 3`, `accepted = 1` -> `keep = 2`): pos 0
+        // rises, pos 1 drops, pos 2.. stay untouched.
+        let before_partial = record.kept();
+        let row = history.len();
+        let anchor = 500;
+        record.offer_count(row, anchor, 3);
+        history.push(anchor);
+        history.push(501);
+        record.observe(&history, 999_500);
+        let after_partial = record.kept();
+        assert!(after_partial[0] > before_partial[0]);
+        assert!(after_partial[1] < before_partial[1]);
+        assert_eq!(after_partial[2..], before_partial[2..]);
+
+        // 1-row AR (`draft_len == 0`) cycles (< AR_RECOVERY_STREAK): must NEVER
+        // score independent target draws as draft rejections!
+        let before_ar = record.kept();
+        for cycle in 0..(AR_RECOVERY_STREAK as u32 - 1) {
+            let row = history.len();
+            let anchor = 700 + cycle;
+            record.offer_count(row, anchor, 0);
+            history.push(anchor);
+            record.observe(&history, 888_000 + cycle);
+            assert_eq!(
+                record.kept(),
+                before_ar,
+                "1-row AR cycle {cycle} must not count as a draft rejection"
+            );
+        }
+    }
+
+    #[test]
+    fn ar_recovery_probe_re_enables_speculation_after_consecutive_one_row_cycles() {
+        let model = WaveCostModel::with_moe(256, 8);
+        let make_specs = |kept: [f64; DRAFT_VERIFY_ROWS - 1]| {
+            [
+                WaveLaneSpec {
+                    kept,
+                    confidence: None,
+                    cap: 7,
+                    adaptive: true,
+                },
+                WaveLaneSpec {
+                    kept,
+                    confidence: None,
+                    cap: 7,
+                    adaptive: true,
+                },
+                WaveLaneSpec {
+                    kept,
+                    confidence: None,
+                    cap: 7,
+                    adaptive: true,
+                },
+            ]
+        };
+
+        for start in [[0.15; DRAFT_VERIFY_ROWS - 1], [0.0; DRAFT_VERIFY_ROWS - 1]] {
+            let mut record = DraftRecord::with_kept(start);
+            assert_eq!(
+                model.select_wave_rows(&make_specs(record.kept())),
+                vec![1, 1, 1],
+                "depressed kept={start:?} must initially settle at [1, 1, 1]"
+            );
+
+            let mut history = vec![1u32, 2, 3];
+            // First `AR_RECOVERY_STREAK - 1` 1-row cycles stay untouched in AR.
+            for cycle in 0..(AR_RECOVERY_STREAK - 1) {
+                let row = history.len();
+                let anchor = 100 + cycle as u32;
+                record.offer_count(row, anchor, 0);
+                history.push(anchor);
+                record.observe(&history, 200 + cycle as u32);
+                assert_eq!(
+                    record.kept(),
+                    start,
+                    "before AR_RECOVERY_STREAK (cycle {cycle}), kept must stay unchanged"
+                );
+            }
+
+            // The `AR_RECOVERY_STREAK`-th consecutive 1-row cycle gently relaxes
+            // `kept` toward `KEPT_PRIOR` so the next wave probes `draft_len >= 2`.
+            let row = history.len();
+            let anchor = 300;
+            record.offer_count(row, anchor, 0);
+            history.push(anchor);
+            record.observe(&history, 301);
+
+            for (k, &rate) in record.kept().iter().enumerate() {
+                assert!(
+                    rate > start[k] && rate <= KEPT_PRIOR[k],
+                    "pos {k}: recovery must relax {0:.3} upward toward prior {1:.3}, got {rate:.3}",
+                    start[k],
+                    KEPT_PRIOR[k]
+                );
+            }
+            let recovered = model.select_wave_rows(&make_specs(record.kept()));
+            assert!(
+                recovered.iter().all(|&r| r >= 3),
+                "after {AR_RECOVERY_STREAK} 1-row AR cycles from {start:?}, 3-lane wave must re-enable speculation (rows >= 3, draft_len >= 2), got {recovered:?}"
+            );
+        }
+
+        // Intermittent non-zero draft resets the streak; rates above KEPT_PRIOR
+        // are never pulled downward by recovery; greedy `offer` resets streak.
+        let mut mixed = DraftRecord::with_kept([0.995, 0.10, 0.10, 0.10, 0.10, 0.10, 0.10]);
+        for i in 0..(AR_RECOVERY_STREAK - 1) {
+            mixed.offer_count(i, 10, 0);
+        }
+        mixed.offer_count(100, 10, 2); // resets streak
+        for i in 0..(AR_RECOVERY_STREAK - 1) {
+            mixed.offer_count(101 + i, 10, 0);
+        }
+        assert!(
+            (mixed.kept()[1] - 0.10).abs() < 1e-12,
+            "non-zero offer_count must reset consecutive AR streak"
+        );
+        // One more zero-draft cycle triggers recovery; pos 0 (> KEPT_PRIOR) stays 0.995.
+        mixed.offer_count(200, 10, 0);
+        assert_eq!(
+            mixed.kept()[0],
+            0.995,
+            "recovery must never reduce kept rates already above KEPT_PRIOR"
+        );
+        assert!(mixed.kept()[1] > 0.40);
     }
 }

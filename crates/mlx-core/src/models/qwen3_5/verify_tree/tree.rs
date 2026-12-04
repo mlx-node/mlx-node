@@ -591,6 +591,17 @@ impl TreeCostModel {
         bucketed: true,
     };
 
+    /// Calibrated from live 35B-A3B (`qwen4_exp`) 256-expert top-8 MoE
+    /// `M in {5, 8, 9, 12}` sweeps on Apple Silicon Metal (`T=5: 17.75 ms`,
+    /// `T=8: 18.38 ms`, `T=9: 19.35 ms`, `T=12: 20.64 ms` -> `base = 15.7 ms`,
+    /// `slope = 0.41 ms/node`, `slope / base ≈ 0.026`, `min_nodes = 6`).
+    pub(crate) const QWEN4_COMPACT_METAL_DEFAULT: Self = Self {
+        base_ms: 15.7,
+        slope_ms: 0.41,
+        min_nodes: 6,
+        bucketed: false,
+    };
+
     #[inline]
     pub(crate) fn cost_ms(&self, nodes: usize) -> f64 {
         (self.base_ms + self.slope_ms * (nodes as f64)).max(1.0e-3)

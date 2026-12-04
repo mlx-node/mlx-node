@@ -682,6 +682,8 @@ describe('ModelRegistry.servedContext', () => {
   it('emits api_backend, model_family, and reasoning_efforts in registry.list() from identity/class/template, and omits efforts when unsupported', () => {
     const qwen36Dir = mkdtempSync(join(tmpdir(), 'mlx-reg-qwen36-'));
     const qwen38Dir = mkdtempSync(join(tmpdir(), 'mlx-reg-qwen38-'));
+    const qwen4Dir = mkdtempSync(join(tmpdir(), 'mlx-reg-qwen4-'));
+    const flashNextDir = mkdtempSync(join(tmpdir(), 'mlx-reg-flash-next-'));
     try {
       writeFileSync(
         join(qwen36Dir, 'chat_template.jinja'),
@@ -689,6 +691,14 @@ describe('ModelRegistry.servedContext', () => {
       );
       writeFileSync(
         join(qwen38Dir, 'chat_template.jinja'),
+        "{%- set resolved_reasoning_effort = reasoning_effort|default('xhigh') -%}",
+      );
+      writeFileSync(
+        join(qwen4Dir, 'chat_template.jinja'),
+        "{%- if reasoning_effort not in ('xhigh', 'high', 'low', 'off') -%}{%- endif -%}",
+      );
+      writeFileSync(
+        join(flashNextDir, 'chat_template.jinja'),
         "{%- set resolved_reasoning_effort = reasoning_effort|default('xhigh') -%}",
       );
 
@@ -700,6 +710,18 @@ describe('ModelRegistry.servedContext', () => {
         identity: { modelId: 'Qwen3.8-27B-UD-Q4_K_XL', modelType: 'qwen3_5', contextWindow: 262144 },
       });
       registry.register('claude-sonnet-4-5', qwen38Mock);
+
+      // Qwen4-35B-A3B checkpoint under qwen4_exp → 4-level efforts (High default).
+      const qwen4Mock = Object.assign(createMockSessionModel(), { modelAssetsPath: () => qwen4Dir });
+      registry.register('Qwen4-35B-A3B-UD-Q4_K_XL', qwen4Mock, {
+        identity: { modelId: 'Qwen4-35B-A3B-UD-Q4_K_XL', modelType: 'qwen4_exp', contextWindow: 1048576 },
+      });
+
+      // Qwen3.8-Flash-Next checkpoint under qwen4_exp → 5-level efforts (X-High default).
+      const flashNextMock = Object.assign(createMockSessionModel(), { modelAssetsPath: () => flashNextDir });
+      registry.register('Qwen3.8-Flash-Next-UD-Q4_K_XL', flashNextMock, {
+        identity: { modelId: 'Qwen3.8-Flash-Next-UD-Q4_K_XL', modelType: 'qwen4_exp', contextWindow: 262144 },
+      });
 
       // Qwen3.6 checkpoint (binary enable_thinking template) → binary [Off, High] efforts.
       class Qwen35Model {}
@@ -761,6 +783,29 @@ describe('ModelRegistry.servedContext', () => {
           { value: 'high', label: 'High', default: true },
         ],
       });
+      expect(byId.get('Qwen4-35B-A3B-UD-Q4_K_XL')).toMatchObject({
+        owned_by: 'mlx-node',
+        api_backend: 'messages',
+        model_family: 'qwen4_exp',
+        reasoning_efforts: [
+          { value: 'none', label: 'Off' },
+          { value: 'low', label: 'Low' },
+          { value: 'high', label: 'High', default: true },
+          { value: 'xhigh', label: 'X-High' },
+        ],
+      });
+      expect(byId.get('Qwen3.8-Flash-Next-UD-Q4_K_XL')).toMatchObject({
+        owned_by: 'mlx-node',
+        api_backend: 'messages',
+        model_family: 'qwen4_exp',
+        reasoning_efforts: [
+          { value: 'none', label: 'Off' },
+          { value: 'low', label: 'Low' },
+          { value: 'medium', label: 'Medium' },
+          { value: 'high', label: 'High' },
+          { value: 'xhigh', label: 'X-High', default: true },
+        ],
+      });
       expect(byId.get('hy4-direct')).toMatchObject({
         owned_by: 'mlx-node',
         api_backend: 'messages',
@@ -800,6 +845,8 @@ describe('ModelRegistry.servedContext', () => {
     } finally {
       rmSync(qwen36Dir, { recursive: true, force: true });
       rmSync(qwen38Dir, { recursive: true, force: true });
+      rmSync(qwen4Dir, { recursive: true, force: true });
+      rmSync(flashNextDir, { recursive: true, force: true });
     }
   });
 

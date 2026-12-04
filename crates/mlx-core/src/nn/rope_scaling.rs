@@ -4,8 +4,12 @@
 use napi::bindgen_prelude::*;
 
 /// Splash `QwenTargetDimensions::yarnContextTokens` of the families YaRN
-/// stretches; Splash `parse_max_context` takes no more.
+/// stretches; YaRN does not stretch past this window.
 pub(crate) const MAX_YARN_CONTEXT_TOKENS: u32 = 1_010_000;
+
+/// Largest native context window accepted by `maxContextTokens` without YaRN
+/// (e.g. Qwen4-35B-A3B's native 1M = 1,048,576 token window).
+pub(crate) const MAX_NATIVE_CONTEXT_TOKENS: u32 = 1_048_576;
 
 /// Splash `nativeContextTokens` of every layout with a YaRN window.
 const YARN_NATIVE_CONTEXT_TOKENS: u32 = 262_144;
@@ -190,16 +194,17 @@ pub(crate) fn refuse_scaled_rope(label: &str, rope: Option<&serde_json::Value>) 
     }
 }
 
-/// The `maxContextTokens` load option (Splash `parse_max_context`'s range).
+/// The `maxContextTokens` load option (accepts up to native 1M context;
+/// `RopeScaling::served_for` still enforces each target's native / YaRN bound).
 pub(crate) fn max_context_option(label: &str, value: Option<i64>) -> Result<Option<u32>> {
     match value {
         None => Ok(None),
-        Some(tokens) if (1..=i64::from(MAX_YARN_CONTEXT_TOKENS)).contains(&tokens) => {
+        Some(tokens) if (1..=i64::from(MAX_NATIVE_CONTEXT_TOKENS)).contains(&tokens) => {
             Ok(Some(tokens as u32))
         }
         Some(_) => Err(Error::from_reason(format!(
             "{label} load: maxContextTokens must be a token count from 1 to \
-             {MAX_YARN_CONTEXT_TOKENS}"
+             {MAX_NATIVE_CONTEXT_TOKENS}"
         ))),
     }
 }

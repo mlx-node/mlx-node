@@ -180,7 +180,7 @@ mlx_array *mlx_qwen4_sorted_combine(mlx_array *values, mlx_array *scores,
                                     mlx_array *inverse, int top) {
 #ifdef MLX_NODE_METAL_ENABLED
   try {
-    if (!values || !scores || !inverse || top != 10)
+    if (!values || !scores || !inverse || top < 1 || top > 16)
       return nullptr;
     auto v = *reinterpret_cast<array *>(values),
          s = *reinterpret_cast<array *>(scores),

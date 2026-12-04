@@ -2838,7 +2838,7 @@ export class DownloadManager {
         installed.revision === revision &&
         files.every((file) => installed.files.includes(file.path)) &&
         isModelInstalled(finalDir, configlessOf(job.target)) &&
-        (job.target.kind !== 'draft' || isDraftCompanion(finalDir, job.target.entry.ggufFamily)) &&
+        (job.target.kind !== 'draft' || isDraftCompanion(finalDir, job.target.entry.ggufFamily, job.target.repo)) &&
         (sidecarPlan === null || (await this.refreshInstalledAssets(sidecarPlan, finalDir, files, installed)));
       // `refreshInstalledAssets` is the one pre-publish path that mutates the
       // live install (stale-sidecar deletes, marker rewrite) — and only on a
@@ -2956,7 +2956,7 @@ export class DownloadManager {
       // `committing`, `cancel()`'s `state !== 'running'` gate rejects it (the route
       // 404s) and publish runs to completion.
       if (job.cancelled) throw new Error('Download cancelled');
-      if (job.target.kind === 'draft' && !isDraftCompanion(stagingDir, job.target.entry.ggufFamily)) {
+      if (job.target.kind === 'draft' && !isDraftCompanion(stagingDir, job.target.entry.ggufFamily, job.target.repo)) {
         throw new Error(draftCompanionErrorMessage(job.target.entry.ggufFamily));
       }
       job.state = 'committing';
@@ -3169,7 +3169,7 @@ export class DownloadManager {
         const path = item.file.path;
         await linkInto(target, slug, path, join(stagingDir, path), staged.get(path)!, added, madeDirs);
       }
-      if (job.target.kind === 'draft' && !isDraftCompanion(target, job.target.entry.ggufFamily)) {
+      if (job.target.kind === 'draft' && !isDraftCompanion(target, job.target.entry.ggufFamily, job.target.repo)) {
         throw new Error(draftCompanionErrorMessage(job.target.entry.ggufFamily));
       }
       // The adds and the fsync above take milliseconds; a checked file changed in that time must not get a marker.

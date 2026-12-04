@@ -236,7 +236,7 @@ impl Decoder {
         selected: &MxArray,
         tokens: i64,
     ) -> Result<Option<(Banks, MxArray, usize)>> {
-        if tokens >= 2
+        if (tokens >= 2 || self.device_routes.is_direct_identity())
             && self.weights.plan.direct
             && crate::engine::persistence::compiled_forward_backend_available()
         {
@@ -710,22 +710,15 @@ impl Decoder {
         Ok(Some(reduced))
     }
 
-    /// The MTP head's experts live in two resident banks (gate|up fused, down)
-    /// built at load; route them on the device like the target's.
+    /// The MTP head's experts live in resident banks (2-bank HF `gate_up|down`
+    /// or 3-bank inline GGUF `gate|up|down`) built at load; route them on the
+    /// device like the target's.
     pub(super) fn mtp_resident_experts(
         &self,
         x: &MxArray,
         selected: &MxArray,
         scores: &MxArray,
     ) -> Result<Option<MxArray>> {
-        let prefix = format!("{}layers.0.mlp.experts", self.scope);
-        let (Some(gate_up), Some(down)) = (
-            self.weights
-                .resident_bank(&format!("{prefix}.gate_up_proj")),
-            self.weights.resident_bank(&format!("{prefix}.down_proj")),
-        ) else {
-            return Ok(None);
-        };
         let c = &self.config;
         let tokens = x.shape_at(1)?;
         let (h, m, top) = (
@@ -734,15 +727,47 @@ impl Decoder {
             c.num_experts_per_tok as i64,
         );
         let rows = tokens * top;
-        let token_rows = MxArray::arange(0.0, tokens as f64, None, Some(DType::Int32))?
-            .reshape(&[tokens, 1])?
-            .broadcast_to(&[tokens, top])?
-            .reshape(&[-1])?;
-        let input = x
-            .reshape(&[tokens, h])?
-            .take(&token_rows, 0)?
-            .reshape(&[rows, 1, h])?;
-        let ids = selected.reshape(&[-1])?;
+        let build_input = || -> Result<(MxArray, MxArray)> {
+            let token_rows = MxArray::arange(0.0, tokens as f64, None, Some(DType::Int32))?
+                .reshape(&[tokens, 1])?
+                .broadcast_to(&[tokens, top])?
+                .reshape(&[-1])?;
+            let input = x
+                .reshape(&[tokens, h])?
+                .take(&token_rows, 0)?
+                .reshape(&[rows, 1, h])?;
+            let ids = selected.reshape(&[-1])?;
+            Ok((input, ids))
+        };
+        if let Some(block) = self.inline_mtp_active {
+            let (Some(gate), Some(up), Some(down)) = (
+                self.weights
+                    .resident_bank(&format!("blk.{block}.ffn_gate_exps.weight")),
+                self.weights
+                    .resident_bank(&format!("blk.{block}.ffn_up_exps.weight")),
+                self.weights
+                    .resident_bank(&format!("blk.{block}.ffn_down_exps.weight")),
+            ) else {
+                return Ok(None);
+            };
+            let (input, ids) = build_input()?;
+            let gate_out = gate.expert_rows(&input, &ids, c.num_experts, false)?;
+            let up_out = up.expert_rows(&input, &ids, c.num_experts, false)?;
+            let hidden = math::swiglu(&gate_out, &up_out)?;
+            let out = down
+                .expert_rows(&hidden, &ids, c.num_experts, false)?
+                .reshape(&[rows, h])?;
+            return math::combine_expert_rows(&out, scores, None, top as usize).map(Some);
+        }
+        let prefix = format!("{}layers.0.mlp.experts", self.scope);
+        let (Some(gate_up), Some(down)) = (
+            self.weights
+                .resident_bank(&format!("{prefix}.gate_up_proj")),
+            self.weights.resident_bank(&format!("{prefix}.down_proj")),
+        ) else {
+            return Ok(None);
+        };
+        let (input, ids) = build_input()?;
         let both = gate_up.expert_rows(&input, &ids, c.num_experts, false)?;
         let hidden = math::swiglu(&both.slice_axis(2, 0, m)?, &both.slice_axis(2, m, 2 * m)?)?;
         let out = down
@@ -758,9 +783,14 @@ impl Decoder {
         selected: &MxArray,
         scores: &MxArray,
     ) -> Result<Option<MxArray>> {
-        self.scope = "mtp.".into();
+        if let Some(block) = self.weights.inline_mtp_block {
+            self.inline_mtp_active = Some(block);
+        } else {
+            self.scope = "mtp.".into();
+        }
         let out = self.mtp_resident_experts(x, selected, scores);
         self.scope.clear();
+        self.inline_mtp_active = None;
         out
     }
 
@@ -834,7 +864,7 @@ impl Decoder {
         cache: &mut LayerCache,
         normalize: bool,
         attn_normed: Option<&MxArray>,
-    ) -> Result<(MxArray, Option<MxArray>)> {
+    ) -> Result<(MxArray, Option<MxArray>, Option<MxArray>)> {
         let base = self.history.len();
         let has_ple = self.config.ple_layer_ids.contains(&(i + 1));
         let x = if has_ple {
@@ -850,6 +880,7 @@ impl Decoder {
             true,
             if has_ple { None } else { attn_normed },
         )?;
+        let tapped_mix = self.needs_next_mix_tap(i).then(|| mixed.clone());
 
         let branch = if self.config.linear(i) {
             self.gdn_batch(&mixed, i, cache)?
@@ -890,7 +921,7 @@ impl Decoder {
             self.submit(&[&out], "qwen4::batch::attention")?;
         }
 
-        Ok((out, normed))
+        Ok((out, normed, tapped_mix))
     }
 
     fn gdn_batch(&mut self, x: &MxArray, i: usize, cache: &mut LayerCache) -> Result<MxArray> {
@@ -915,7 +946,7 @@ impl Decoder {
         if !super::super::cuda_qwen4_fast_enabled()
             && crate::engine::persistence::compiled_forward_backend_available()
             && c.linear_conv_kernel_dim == 4
-            && (kh, nh, kd, vd) == (16, 48, 128, 128)
+            && c.gdn_metal_heads_supported()
             && qkv.dtype()? == DType::BFloat16
             && z.dtype()? == DType::BFloat16
             && conv.dtype()? == DType::Float32
@@ -966,9 +997,11 @@ impl Decoder {
         } else {
             (a, b)
         };
-        let prepared = if (self.gguf() || super::super::cuda_qwen4_fast_enabled())
+        let prepared = if ((self.gguf()
+            && !super::super::cuda_qwen4_fast_enabled()
+            && c.gdn_metal_heads_supported())
+            || (super::super::cuda_qwen4_fast_enabled() && (kh, nh, kd, vd) == (16, 48, 128, 128)))
             && c.linear_conv_kernel_dim == 4
-            && (kh, nh, kd, vd) == (16, 48, 128, 128)
             && qkv.dtype()? == DType::BFloat16
             && conv.dtype()? == DType::Float32
         {
@@ -1105,6 +1138,40 @@ impl Decoder {
         Ok(self.mlp_matrix_for_attention_next(x, i, normed, false)?.0)
     }
 
+    /// Whether layer `i`'s prefill MLP should flush a mid-pass async graph barrier.
+    ///
+    /// - CUDA direct prefill: every 6 layers to bound transient activation memory.
+    /// - Metal direct identity-ready prefill (`!direct_fill_pass`): relaxed
+    ///   memory-aware cadence (every 20 layers on >= 64 GiB unified memory,
+    ///   every 6 layers on < 64 GiB Macs), skipping the final layer (already
+    ///   flushed at the chunk barrier).
+    /// - Partial-slot / `DirectFill` / non-async prefill: preserves the existing
+    ///   `i = 0, 1, 4, 7, ...` overlap schedule.
+    fn prefill_should_submit_mlp(&self, i: usize) -> bool {
+        if self.cuda_deferred_state() {
+            return (i + 1).is_multiple_of(6);
+        }
+        if self.device_routes.is_direct_identity() && !self.weights.direct_fill_pass() {
+            let last_layer = i + 1 >= self.config.num_hidden_layers;
+            if last_layer {
+                return false;
+            }
+            const LARGE_RAM_BYTES: u64 = 64 << 30;
+            let cadence = if self
+                .weights
+                .plan
+                .physical_bytes
+                .is_some_and(|p| p >= LARGE_RAM_BYTES)
+            {
+                20
+            } else {
+                6
+            };
+            return (i + 1).is_multiple_of(cadence);
+        }
+        !self.async_device_prefill() || i == 0 || (i >= 1 && (i - 1).is_multiple_of(3))
+    }
+
     pub(super) fn mlp_matrix_for_attention_next(
         &mut self,
         x: &MxArray,
@@ -1124,31 +1191,30 @@ impl Decoder {
             && next_layer < self.config.num_hidden_layers
             && !self.config.ple_layer_ids.contains(&(next_layer + 1));
         let (out, next_normed) = if can_fuse_next {
-            self.inject_for_hyper(
+            self.inject_for_hc_prologue(
                 x,
                 &branch,
                 &gate,
-                &format!("layers.{next_layer}.attn_hyper_connection.hc_norm.weight"),
-                &format!("blk.{next_layer}.hc_attn_norm.weight"),
+                &format!("layers.{next_layer}.attn_hyper_connection"),
+                &format!("blk.{next_layer}.hc_attn"),
+                true,
                 true,
             )?
         } else {
             (Self::inject(x, &branch, &gate)?, None)
         };
-        if self.cuda_deferred_state() {
-            // Submit every 6 layers on CUDA direct prefill to keep transient
-            // activation footprint bounded without triggering per-layer WDDM
-            // CUDA graph instantiation stalls.
-            if (i + 1).is_multiple_of(6) {
-                if let Some(ref n) = next_normed {
+        if self.prefill_should_submit_mlp(i) {
+            if let Some(ref n) = next_normed {
+                let extra = Self::carried_hc_prologue_arrays(n);
+                if extra.is_empty() {
                     self.submit(&[&out, n], "qwen4::batch::mlp")?;
                 } else {
-                    self.submit(&[&out], "qwen4::batch::mlp")?;
+                    let mut submit_refs: Vec<&MxArray> = Vec::with_capacity(2 + extra.len());
+                    submit_refs.push(&out);
+                    submit_refs.push(n);
+                    submit_refs.extend(extra.iter());
+                    self.submit(&submit_refs, "qwen4::batch::mlp")?;
                 }
-            }
-        } else if !self.async_device_prefill() || i == 0 || (i >= 1 && (i - 1).is_multiple_of(3)) {
-            if let Some(ref n) = next_normed {
-                self.submit(&[&out, n], "qwen4::batch::mlp")?;
             } else {
                 self.submit(&[&out], "qwen4::batch::mlp")?;
             }
@@ -1188,11 +1254,7 @@ impl Decoder {
         // graph. Slot-bank readers remain retained until their own fence.
         // Submit Layer 0 immediately so GPU overlaps with Layer 1 PLE, then
         // groups of three.
-        if self.cuda_deferred_state() {
-            if (i + 1).is_multiple_of(6) {
-                self.submit(&[&out], "qwen4::batch::mlp")?;
-            }
-        } else if !self.async_device_prefill() || i == 0 || (i >= 1 && (i - 1).is_multiple_of(3)) {
+        if self.prefill_should_submit_mlp(i) {
             self.submit(&[&out], "qwen4::batch::mlp")?;
         }
 
@@ -1428,15 +1490,113 @@ impl Decoder {
         self.with_shared_expert(x, &routed_sum, layer).map(Some)
     }
 
-    /// Host-routed prefill path (`device_routes.is_off()`, `64 <= M <= 4096`)
+    /// Host-routed small-batch MoE path (`device_routes.is_off()`, `1 <= M <= 32`)
+    /// through AOT `Qwen4GroupedMoe` (`rows::routed_shared_experts`) when routed
+    /// and shared expert banks are resident, direct-resident, or full-capacity
+    /// partial-slot banks (e.g. warm cache suffix passes of `1..=32` tokens on
+    /// `Qwen4-35B-A3B` and K-quant down models).
+    fn host_grouped_moe_fused(
+        &mut self,
+        x: &MxArray,
+        selected: &MxArray,
+        scores: &MxArray,
+        i: usize,
+    ) -> Result<Option<MxArray>> {
+        if !prefill_moe_fused_enabled() || !self.gguf() || x.dtype()? != DType::BFloat16 {
+            return Ok(None);
+        }
+        let tokens = x.shape_at(1)?;
+        if !(1..=32).contains(&tokens) {
+            return Ok(None);
+        }
+        let shared = ["gate", "up", "down"].map(|part| {
+            self.weights
+                .resident_bank(&format!("blk.{i}.ffn_{part}_shexp.weight"))
+        });
+        let [Some(sg), Some(su), Some(sd)] = shared else {
+            return Ok(None);
+        };
+        let shared = [sg, su, sd];
+        enum SlotFinish {
+            None,
+            Direct,
+            DeferReduction,
+        }
+        let c = self.config.clone();
+        let (banks, local, slot_finish) = if let Some(banks) = self.resident_banks(i) {
+            (banks, selected.reshape(&[-1])?, SlotFinish::None)
+        } else if let Some((banks, local, _)) =
+            self.metal_direct_resident_banks(i, selected, tokens)?
+        {
+            (banks, local, SlotFinish::Direct)
+        } else if tokens == 1
+            && self.weights.plan.direct
+            && crate::engine::persistence::compiled_forward_backend_available()
+            && let Some((banks, local)) = self.weights.device_expert_slots(i, selected)?
+        {
+            (banks, local, SlotFinish::Direct)
+        } else if self.verification.is_none() && !self.weights.plan.direct {
+            let capacity = self
+                .weights
+                .expert_slot_capacity(c.num_experts, c.num_experts_per_tok)?;
+            if capacity >= c.num_experts && capacity <= 512 {
+                let ids = selected.to_uint32()?;
+                let order = super::super::route_plan::expert_order(&ids, c.num_experts)
+                    .map_err(Error::from_reason)?;
+                if order.len() <= capacity {
+                    self.check_cancelled()?;
+                    if let Some((banks, slots, _)) =
+                        self.weights
+                            .expert_slots(i, c.num_experts, c.num_experts_per_tok, &ids)?
+                    {
+                        let local = MxArray::from_uint32(&slots, &[slots.len() as i64])?;
+                        (banks, local, SlotFinish::DeferReduction)
+                    } else {
+                        return Ok(None);
+                    }
+                } else {
+                    return Ok(None);
+                }
+            } else {
+                return Ok(None);
+            }
+        } else {
+            return Ok(None);
+        };
+        // Preserve bit-exact `HostGate` (< E partial slots) <-> `Direct`
+        // prefix-state promotion parity on the legacy Qwen3.8-Flash-Next
+        // affine-down shape (`H=2560, I=640, top_k=10`) for `M <= 32`, where
+        // `routed_experts` (`M <= 8`) and `window_expert_rows` (`M = 9..=32`)
+        // already run on both sides (AR decode & MTP verify still take
+        // `Qwen4GroupedMoe` via `device_routes`).
+        if c.hidden_size == 2560
+            && c.moe_intermediate_size == 640
+            && c.num_experts_per_tok == 10
+            && banks[2].mode == "affine"
+        {
+            return Ok(None);
+        }
+        let shared_gate = self.linear(
+            x,
+            &format!("layers.{i}.mlp.shared_expert_gate.weight"),
+            &format!("blk.{i}.ffn_gate_inp_shexp.weight"),
+        )?;
+        let Some(out) =
+            math::rows::routed_shared_experts(x, &local, scores, &banks, &shared, &shared_gate)?
+        else {
+            return Ok(None);
+        };
+        match slot_finish {
+            SlotFinish::None => {}
+            SlotFinish::Direct => self.weights.finish_expert_slots(i, &out)?,
+            SlotFinish::DeferReduction => self.weights.defer_expert_reduction(i, &out)?,
+        }
+        Ok(Some(out))
+    }
+
+    /// Host-routed prefill path (`device_routes.is_off()`, `33 <= M <= 4096`)
     /// through AOT `Qwen4PrefillMoe` for resident, direct-resident, and
     /// full-capacity single-window partial-slot banks.
-    ///
-    /// Starting at `M >= 64` (matching `QuantizedPrefillInput` and the 32-row
-    /// `Qwen4PrefillMoe` tile geometry) preserves bit-exact parity across
-    /// `HostGate` -> `Direct` prefix-state promotion at small checkpoint
-    /// intervals (`M = 32`) where partial-capacity stores must split experts
-    /// into multiple slot groups.
     fn host_prefill_moe_fused(
         &mut self,
         x: &MxArray,
@@ -1448,7 +1608,7 @@ impl Decoder {
             return Ok(None);
         }
         let tokens = x.shape_at(1)?;
-        if !(64..=4096).contains(&tokens) {
+        if !(33..=4096).contains(&tokens) {
             return Ok(None);
         }
         if let Some(banks) = self.resident_banks(i) {
@@ -1561,6 +1721,11 @@ impl Decoder {
         }
         if self.device_routes.is_off()
             && let Some(out) = self.cuda_fused_moe(x, &selected, &scores, i)?
+        {
+            return Ok(out);
+        }
+        if self.device_routes.is_off()
+            && let Some(out) = self.host_grouped_moe_fused(x, &selected, &scores, i)?
         {
             return Ok(out);
         }

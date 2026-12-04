@@ -104,6 +104,33 @@ it('reads a model whose images flag is true, false or missing, and refuses one t
   expect(await readDesktopEndpoint(path)).toBeNull();
 });
 
+it('reads a model with valid reasoningEfforts and refuses malformed entries', async () => {
+  const path = await location();
+  const model = endpoint.models[0]!;
+  const valid = {
+    ...endpoint,
+    models: [
+      {
+        ...model,
+        modelType: 'qwen4_exp',
+        reasoningEfforts: [
+          { value: 'none', label: 'Off' },
+          { value: 'low', label: 'Low' },
+          { value: 'high', label: 'High', default: true as const },
+          { value: 'xhigh', label: 'X-High' },
+        ],
+      },
+    ],
+  };
+  await publishDesktopEndpoint(valid, path);
+  expect(await readDesktopEndpoint(path)).toEqual(valid);
+
+  for (const bad of ['high', [null], [{ value: '' }], [{ value: 'high', default: false }], [{ value: 'high', label: 1 }]]) {
+    await writeRaw(path, JSON.stringify({ ...endpoint, models: [{ ...model, reasoningEfforts: bad }] }));
+    expect(await readDesktopEndpoint(path)).toBeNull();
+  }
+});
+
 it.skipIf(windows)('reads null when group or other may read the file', async () => {
   const path = await location();
   await writeRaw(path, JSON.stringify(endpoint), 0o640);

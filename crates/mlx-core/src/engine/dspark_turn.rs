@@ -3054,30 +3054,60 @@ pub(crate) fn non_causal_sliding_mask(
     key_len: i64,
     window: i64,
 ) -> Result<Option<MxArray>> {
-    if key_len <= window {
+    sliding_window_mask(query_base, query_len, key_base, key_len, window, false)
+}
+
+/// Sliding-window attention mask `[1, 1, query_len, key_len]` for DFlash2
+/// drafters whose keys span `key_base..key_base+key_len`.
+///
+/// - Non-causal (`causal == false`): visible iff `query_pos - key_pos < window`;
+///   returns `Ok(None)` when `key_len <= window`.
+/// - Causal (`causal == true`): visible iff `0 <= query_pos - key_pos < window`.
+///   Whenever `query_len > 1`, an explicit lower-triangular causal sliding mask
+///   is ALWAYS built, even when `key_len <= window` or the window is empty
+///   (`BlockKeys::Alone`, `key_len = 8`).
+pub(crate) fn sliding_window_mask(
+    query_base: i32,
+    query_len: i64,
+    key_base: i32,
+    key_len: i64,
+    window: i64,
+    causal: bool,
+) -> Result<Option<MxArray>> {
+    if !causal {
+        if key_len <= window {
+            return Ok(None);
+        }
+    } else if query_len <= 1
+        && i64::from(query_base) - i64::from(key_base) < window
+        && i64::from(key_base) + key_len - 1 <= i64::from(query_base)
+    {
         return Ok(None);
     }
     let queries = MxArray::arange(
         f64::from(query_base),
         f64::from(query_base) + query_len as f64,
-        None,
-        None,
+        Some(1.0),
+        Some(crate::array::DType::Int32),
     )?
     .reshape(&[query_len, 1])?;
     let keys = MxArray::arange(
         f64::from(key_base),
         f64::from(key_base) + key_len as f64,
-        None,
-        None,
+        Some(1.0),
+        Some(crate::array::DType::Int32),
     )?
     .reshape(&[1, key_len])?;
     let distance = queries.sub(&keys)?;
-    let window = MxArray::scalar_int(window as i32)?;
-    Ok(Some(
-        distance
-            .less(&window)?
-            .reshape(&[1, 1, query_len, key_len])?,
-    ))
+    let window_i32 = i32::try_from(window).unwrap_or(i32::MAX);
+    let window = MxArray::scalar_int(window_i32)?;
+    let in_window = distance.less(&window)?;
+    let visible = if causal {
+        in_window.logical_and(&distance.greater_equal(&MxArray::scalar_int(0)?)?)?
+    } else {
+        in_window
+    };
+    Ok(Some(visible.reshape(&[1, 1, query_len, key_len])?))
 }
 
 /// Per-turn prefix plan returned by [`FlatDsparkBackend::prepare_flat_dspark_turn`].

@@ -15,15 +15,15 @@ using namespace metal;
 using namespace mpp::tensor_ops;
 
 struct PagedIndexerParams {
-  uint32_t total_rows;           // rows in this tile (decode/verify: 1..16; prefill tile: <= 64)
+  uint32_t total_rows;           // rows in this tile (decode/verify: 1..16; prefill tile: <= 256)
   uint32_t num_heads;            // 4 (indexer_n_heads)
   uint32_t head_dim;             // 128 (indexer_head_dim)
   uint32_t topk;                 // 512 (sparse_top_k)
   uint32_t max_blocks;           // max(nb_per_row) across batch/tile
   uint32_t max_pages_per_lane;   // stride of block_tables[lane, page_idx]
-  uint32_t index_rows_per_page;  // page_size / compress_ratio (e.g. 64 / 4 = 16)
+  uint32_t index_rows_per_page;  // page_size / compress_ratio (e.g. 32 / 4 = 8, 64 / 4 = 16)
   uint32_t score_stride;         // max_blocks rounded up to 32
-  uint32_t row_offset;           // base row index when tiling prefill T > 64
+  uint32_t row_offset;           // base row index when tiling prefill T > 256
   float    scale;                // 1.0f / sqrt(float(head_dim))
   uint32_t num_pages;            // plane.shape(0) bounds guard
   uint32_t tg_threads;           // dynamic tg_threads for radix11 select (power of 2 <= 1024)
@@ -245,8 +245,47 @@ inline bool load_paged_index_key_ptr(
   const float4 q2 = float4(*reinterpret_cast<const device bfloat4*>(qbase + 2u * kIdxDim + lane * 4u));
   const float4 q3 = float4(*reinterpret_cast<const device bfloat4*>(qbase + 3u * kIdxDim + lane * 4u));
 
+  const uint blk0 = block0 + sg * 4u;
+  const ulong out_row_base = ulong(r_local) * ulong(p.score_stride);
+  if (blk0 + 4u <= nb && p.index_rows_per_page >= 4u &&
+      (p.index_rows_per_page & 3u) == 0u) {
+    // Fast path: blk0 is 4-aligned and index_rows_per_page is a multiple of 4,
+    // so all 4 blocks reside contiguously in the same physical page -> 1 page
+    // lookup, 4x in-flight key loads, and 1 coalesced float4 score store.
+    const device bfloat* kptr = nullptr;
+    float4 out4 = float4(0.0f);
+    if (load_paged_index_key_ptr(blk0, row_lane, plane, block_tables, p, kptr)) {
+      const float4 kf0 = float4(*reinterpret_cast<const device bfloat4*>(kptr + 0u * kIdxDim + lane * 4u));
+      const float4 kf1 = float4(*reinterpret_cast<const device bfloat4*>(kptr + 1u * kIdxDim + lane * 4u));
+      const float4 kf2 = float4(*reinterpret_cast<const device bfloat4*>(kptr + 2u * kIdxDim + lane * 4u));
+      const float4 kf3 = float4(*reinterpret_cast<const device bfloat4*>(kptr + 3u * kIdxDim + lane * 4u));
+
+      const float s0 = (max(simd_sum(dot(q0, kf0)), 0.0f) +
+                        max(simd_sum(dot(q1, kf0)), 0.0f) +
+                        max(simd_sum(dot(q2, kf0)), 0.0f) +
+                        max(simd_sum(dot(q3, kf0)), 0.0f)) * p.scale;
+      const float s1 = (max(simd_sum(dot(q0, kf1)), 0.0f) +
+                        max(simd_sum(dot(q1, kf1)), 0.0f) +
+                        max(simd_sum(dot(q2, kf1)), 0.0f) +
+                        max(simd_sum(dot(q3, kf1)), 0.0f)) * p.scale;
+      const float s2 = (max(simd_sum(dot(q0, kf2)), 0.0f) +
+                        max(simd_sum(dot(q1, kf2)), 0.0f) +
+                        max(simd_sum(dot(q2, kf2)), 0.0f) +
+                        max(simd_sum(dot(q3, kf2)), 0.0f)) * p.scale;
+      const float s3 = (max(simd_sum(dot(q0, kf3)), 0.0f) +
+                        max(simd_sum(dot(q1, kf3)), 0.0f) +
+                        max(simd_sum(dot(q2, kf3)), 0.0f) +
+                        max(simd_sum(dot(q3, kf3)), 0.0f)) * p.scale;
+      out4 = float4(s0, s1, s2, s3);
+    }
+    if (lane == 0u) {
+      *reinterpret_cast<device float4*>(scores + out_row_base + ulong(blk0)) = out4;
+    }
+    return;
+  }
+
   for (uint bi = 0u; bi < 4u; ++bi) {
-    const uint blk = block0 + sg * 4u + bi;
+    const uint blk = blk0 + bi;
     if (blk >= nb) continue;
     const device bfloat* kptr = nullptr;
     float score = 0.0f;
@@ -260,7 +299,7 @@ inline bool load_paged_index_key_ptr(
       score = (max(d0, 0.0f) + max(d1, 0.0f) + max(d2, 0.0f) + max(d3, 0.0f)) * p.scale;
     }
     if (lane == 0u) {
-      scores[ulong(r_local) * ulong(p.score_stride) + ulong(blk)] = score;
+      scores[out_row_base + ulong(blk)] = score;
     }
   }
 }
@@ -275,9 +314,49 @@ inline bool load_paged_index_key_ptr(
 constant constexpr uint kRadixBits = 11u;
 constant constexpr uint kRadixBins = 1u << kRadixBits; // 2048
 constant constexpr uint kRadixCandidates = 4096u;
+constant constexpr uint kPass1CacheElems = 4u;
+constant constexpr uint kScatterCacheWords = 12u;
 
 inline uint indexer_score_key(float v) {
   return (v > 0.0f) ? as_type<uint>(v) : 0u;
+}
+
+// SIMD-aggregated histogram increment (uniform across all 32 lanes of an SG):
+// collapses ReLU-zero bin (`bin == 0`) and up to 4 shared exponent/mantissa bins
+// per simdgroup into single TG atomics, cutting Pass-1 contention by 10-32x.
+inline void radix11_hist_add_simd(
+    threadgroup atomic_uint* hist,
+    bool active,
+    uint bin,
+    uint lane) {
+  const uint z_mask =
+      uint(static_cast<simd_vote::vote_t>(simd_ballot(active && (bin == 0u))));
+  if (z_mask != 0u) {
+    if (lane == ctz(z_mask)) {
+      atomic_fetch_add_explicit(&hist[0], popcount(z_mask), memory_order_relaxed);
+    }
+    if (bin == 0u) {
+      active = false;
+    }
+  }
+  uint rem = uint(static_cast<simd_vote::vote_t>(simd_ballot(active)));
+#pragma unroll
+  for (uint peel = 0u; peel < 4u && rem != 0u; ++peel) {
+    const uint leader = ctz(rem);
+    const uint leader_bin = simd_shuffle(bin, ushort(leader));
+    const bool hit = active && (bin == leader_bin);
+    const uint h_mask = uint(static_cast<simd_vote::vote_t>(simd_ballot(hit)));
+    if (lane == leader) {
+      atomic_fetch_add_explicit(&hist[leader_bin], popcount(h_mask), memory_order_relaxed);
+    }
+    if (hit) {
+      active = false;
+    }
+    rem &= ~h_mask;
+  }
+  if (active) {
+    atomic_fetch_add_explicit(&hist[bin], 1u, memory_order_relaxed);
+  }
 }
 
 [[kernel]] void qwen4_paged_indexer_select_radix11(
@@ -316,6 +395,8 @@ inline uint indexer_score_key(float v) {
   threadgroup uint thresh_meta[3];                // [bin, rem_wanted, all_flag]
 
   const device float* s = scores + ulong(r_local) * ulong(p.score_stride);
+  uint pass1_keys[kPass1CacheElems];
+  const bool cache_pass1 = nb <= (kPass1CacheElems * tg_threads);
 
   uint prefix = 0u;
   uint prefix_mask = 0u;
@@ -336,18 +417,29 @@ inline uint indexer_score_key(float v) {
 
     if (gathered) {
       const uint count = atomic_load_explicit(&cand_count, memory_order_relaxed);
-      for (uint i = tid; i < count; i += tg_threads) {
-        const uint v = candidates[i];
-        if ((v & prefix_mask) == prefix) {
-          atomic_fetch_add_explicit(&hist[(v >> shift) & bin_mask], 1u, memory_order_relaxed);
-        }
+      for (uint base = 0u; base < count; base += tg_threads) {
+        const uint idx = base + tid;
+        const bool in_range = idx < count;
+        const uint v = in_range ? candidates[idx] : 0u;
+        const bool active = in_range && ((v & prefix_mask) == prefix);
+        radix11_hist_add_simd(hist, active, (v >> shift) & bin_mask, lane);
+      }
+    } else if (high == 30 && cache_pass1) {
+      uint slot = 0u;
+      for (uint base = 0u; base < nb; base += tg_threads, ++slot) {
+        const uint b = base + tid;
+        const bool in_range = b < nb;
+        const uint v = in_range ? indexer_score_key(s[b]) : 0u;
+        pass1_keys[slot] = v;
+        radix11_hist_add_simd(hist, in_range, (v >> shift) & bin_mask, lane);
       }
     } else {
-      for (uint b = tid; b < nb; b += tg_threads) {
-        const uint v = indexer_score_key(s[b]);
-        if ((v & prefix_mask) == prefix) {
-          atomic_fetch_add_explicit(&hist[(v >> shift) & bin_mask], 1u, memory_order_relaxed);
-        }
+      for (uint base = 0u; base < nb; base += tg_threads) {
+        const uint b = base + tid;
+        const bool in_range = b < nb;
+        const uint v = in_range ? indexer_score_key(s[b]) : 0u;
+        const bool active = in_range && ((v & prefix_mask) == prefix);
+        radix11_hist_add_simd(hist, active, (v >> shift) & bin_mask, lane);
       }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -366,10 +458,15 @@ inline uint indexer_score_key(float v) {
       sg_counts_a[sg] = inclusive;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    uint above = inclusive - local;
-    for (uint g = 0u; g < sg; ++g) {
-      above += sg_counts_a[g];
+    if (sg == 0u) {
+      const uint c = (lane < num_sgs) ? sg_counts_a[lane] : 0u;
+      const uint exc = simd_prefix_exclusive_sum(c);
+      if (lane < num_sgs) {
+        sg_counts_a[lane] = exc;
+      }
     }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint above = (inclusive - local) + sg_counts_a[sg];
     if (above < wanted && above + local >= wanted) {
       for (uint j = 0u; j < run_len; ++j) {
         const uint below = tid * run_len + j;
@@ -393,19 +490,36 @@ inline uint indexer_score_key(float v) {
     wanted = thresh_meta[1];
     all = thresh_meta[2] != 0u;
 
-    // After Pass 1, compact matching threshold-bin keys into TG SRAM if <= 4096.
+    // After Pass 1, compact matching threshold-bin keys into TG SRAM if <= 4096
+    // using SIMD-aggregated `cand_count` atomics (32x less atomic contention).
     if (high == 30 && !all &&
         atomic_load_explicit(&hist[t_bin], memory_order_relaxed) <= kRadixCandidates) {
       if (tid == 0u) {
         atomic_store_explicit(&cand_count, 0u, memory_order_relaxed);
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
-      for (uint b = tid; b < nb; b += tg_threads) {
-        const uint v = indexer_score_key(s[b]);
-        if ((v & prefix_mask) == prefix) {
-          const uint pos = atomic_fetch_add_explicit(&cand_count, 1u, memory_order_relaxed);
-          if (pos < kRadixCandidates) {
-            candidates[pos] = v;
+      uint slot = 0u;
+      for (uint base = 0u; base < nb; base += tg_threads, ++slot) {
+        const uint b = base + tid;
+        const bool in_range = b < nb;
+        const uint v = in_range
+            ? (cache_pass1 ? pass1_keys[slot] : indexer_score_key(s[b]))
+            : 0u;
+        const bool match = in_range && ((v & prefix_mask) == prefix);
+        const uint m_mask = uint(static_cast<simd_vote::vote_t>(simd_ballot(match)));
+        if (m_mask != 0u) {
+          const uint leader = ctz(m_mask);
+          uint sg_pos = 0u;
+          if (lane == leader) {
+            sg_pos = atomic_fetch_add_explicit(
+                &cand_count, popcount(m_mask), memory_order_relaxed);
+          }
+          sg_pos = simd_shuffle(sg_pos, ushort(leader));
+          if (match) {
+            const uint pos = sg_pos + popcount(m_mask & ((1u << lane) - 1u));
+            if (pos < kRadixCandidates) {
+              candidates[pos] = v;
+            }
           }
         }
       }
@@ -416,47 +530,74 @@ inline uint indexer_score_key(float v) {
 
   // Final ascending scatter: each SG owns a contiguous ascending range of
   // 32-block words -> strictly ascending `out_row[0..topk]` with earliest-ID
-  // tie-breaking and ZERO sort kernel!
+  // tie-breaking and ZERO sort kernel! Caches gt/eq ballots in registers when
+  // `w1 - w0 <= 12` (covers up to 196K ctx at 1024 threads with 0 re-reads!).
   const uint num_words = (nb + 31u) >> 5u;
   const uint per = (num_words + num_sgs - 1u) / num_sgs;
   const uint w0 = min(sg * per, num_words);
   const uint w1 = min(w0 + per, num_words);
+  const uint n_words = w1 - w0;
+  const bool cache_scatter = n_words <= kScatterCacheWords;
 
+  uint gt_masks[kScatterCacheWords];
+  uint eq_masks[kScatterCacheWords];
   uint sg_gt = 0u;
   uint sg_eq = 0u;
-  for (uint w = w0; w < w1; ++w) {
-    const uint b = (w << 5u) + lane;
-    if (b < nb) {
-      const uint v = indexer_score_key(s[b]) & prefix_mask;
-      sg_gt += (v > prefix) ? 1u : 0u;
-      sg_eq += (v == prefix) ? 1u : 0u;
+  for (uint wi = 0u; wi < n_words; ++wi) {
+    const uint b = ((w0 + wi) << 5u) + lane;
+    const bool valid = b < nb;
+    const uint v = valid ? (indexer_score_key(s[b]) & prefix_mask) : 0u;
+    const bool is_gt = valid && (v > prefix);
+    const bool is_eq = valid && (v == prefix);
+    const uint g_m = uint(static_cast<simd_vote::vote_t>(simd_ballot(is_gt)));
+    const uint e_m = uint(static_cast<simd_vote::vote_t>(simd_ballot(is_eq)));
+    sg_gt += popcount(g_m);
+    sg_eq += popcount(e_m);
+    if (cache_scatter) {
+      gt_masks[wi] = g_m;
+      eq_masks[wi] = e_m;
     }
   }
-  sg_gt = simd_sum(sg_gt);
-  sg_eq = simd_sum(sg_eq);
   if (lane == 0u) {
     sg_counts_a[sg] = sg_gt;
     sg_counts_b[sg] = sg_eq;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-
-  uint gt_before = 0u;
-  uint eq_before = 0u;
-  for (uint g = 0u; g < sg; ++g) {
-    gt_before += sg_counts_a[g];
-    eq_before += sg_counts_b[g];
+  if (sg == 0u) {
+    const uint ca = (lane < num_sgs) ? sg_counts_a[lane] : 0u;
+    const uint cb = (lane < num_sgs) ? sg_counts_b[lane] : 0u;
+    const uint exc_a = simd_prefix_exclusive_sum(ca);
+    const uint exc_b = simd_prefix_exclusive_sum(cb);
+    if (lane < num_sgs) {
+      sg_counts_a[lane] = exc_a;
+      sg_counts_b[lane] = exc_b;
+    }
   }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const uint gt_before = sg_counts_a[sg];
+  const uint eq_before = sg_counts_b[sg];
   const uint eq_taken_before = all ? eq_before : min(eq_before, wanted);
   uint out_pos = gt_before + eq_taken_before;
   uint eq_seen = eq_before;
 
-  for (uint w = w0; w < w1; ++w) {
-    const uint b = (w << 5u) + lane;
-    const bool valid = b < nb;
-    const uint v = valid ? (indexer_score_key(s[b]) & prefix_mask) : 0u;
-    const bool is_gt = valid && (v > prefix);
-    const bool is_eq = valid && (v == prefix);
-    const uint eq_mask = uint(static_cast<simd_vote::vote_t>(simd_ballot(is_eq)));
+  for (uint wi = 0u; wi < n_words; ++wi) {
+    const uint b = ((w0 + wi) << 5u) + lane;
+    bool is_gt;
+    bool is_eq;
+    uint eq_mask;
+    if (cache_scatter) {
+      const uint g_m = gt_masks[wi];
+      eq_mask = eq_masks[wi];
+      is_gt = ((g_m >> lane) & 1u) != 0u;
+      is_eq = ((eq_mask >> lane) & 1u) != 0u;
+    } else {
+      const bool valid = b < nb;
+      const uint v = valid ? (indexer_score_key(s[b]) & prefix_mask) : 0u;
+      is_gt = valid && (v > prefix);
+      is_eq = valid && (v == prefix);
+      eq_mask = uint(static_cast<simd_vote::vote_t>(simd_ballot(is_eq)));
+    }
     const uint eq_rank = popcount(eq_mask & ((1u << lane) - 1u));
     const bool take = is_gt || (is_eq && (all || (eq_seen + eq_rank < wanted)));
     const uint take_mask = uint(static_cast<simd_vote::vote_t>(simd_ballot(take)));

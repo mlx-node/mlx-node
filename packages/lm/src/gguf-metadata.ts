@@ -218,6 +218,7 @@ const GGUF_TYPE_ARRAY = 9;
 const GGUF_TYPE_UINT64 = 10;
 const GGUF_TYPE_INT64 = 11;
 const EMBEDDING_LENGTH_SUFFIX = '.embedding_length';
+const CONTEXT_LENGTH_SUFFIX = '.context_length';
 /** Maximum split shard count accepted by the native GGUF loader (`resolve_gguf_shards`). */
 const MAX_SPLIT_SHARDS = 1024;
 const SPLIT_DIGITS = 5;
@@ -442,6 +443,8 @@ export interface GgufDiscoveryMetadata {
   projectionDim?: number;
   /** `${architecture}.embedding_length` of the backbone GGUF. */
   embeddingLength?: number;
+  /** `${architecture}.context_length` of the backbone GGUF. */
+  contextLength?: number;
 }
 
 interface DiscoveryReadResult {
@@ -574,6 +577,7 @@ async function readGgufSourceDiscoveryMetadataInternal(
   let splitCount: bigint | undefined;
   let splitNo: bigint | undefined;
   const embeddingLengths = new Map<string, number>();
+  const contextLengths = new Map<string, number>();
   let tokensCount: number | undefined;
   let tokenTypeCount: number | undefined;
   let hasMerges = false;
@@ -627,6 +631,9 @@ async function readGgufSourceDiscoveryMetadataInternal(
     } else if (key.endsWith(EMBEDDING_LENGTH_SUFFIX)) {
       const value = await readUnsignedIntValue(reader, type);
       if (value !== undefined) embeddingLengths.set(key.slice(0, -EMBEDDING_LENGTH_SUFFIX.length), value);
+    } else if (key.endsWith(CONTEXT_LENGTH_SUFFIX)) {
+      const value = await readUnsignedIntValue(reader, type);
+      if (value !== undefined && value > 0) contextLengths.set(key.slice(0, -CONTEXT_LENGTH_SUFFIX.length), value);
     } else if (key === 'tokenizer.ggml.tokens' && type === GGUF_TYPE_ARRAY) {
       const element = await reader.u32();
       const length = await reader.length();
@@ -662,6 +669,7 @@ async function readGgufSourceDiscoveryMetadataInternal(
     }
   }
   const embeddingLength = embeddingLengths.get(architecture);
+  const contextLength = contextLengths.get(architecture);
   const hasEmbeddedGpt2Tokenizer =
     tokenizerModel === 'gpt2' &&
     tokensCount !== undefined &&
@@ -679,6 +687,7 @@ async function readGgufSourceDiscoveryMetadataInternal(
       ...(hasVisionEncoder !== undefined ? { hasVisionEncoder } : {}),
       ...(projectionDim !== undefined ? { projectionDim } : {}),
       ...(embeddingLength !== undefined ? { embeddingLength } : {}),
+      ...(contextLength !== undefined ? { contextLength } : {}),
     },
     splitCount,
     splitNo,
@@ -870,6 +879,7 @@ function readGgufSingleDiscoveryMetadataSync(path: string): DiscoveryReadResult 
     let splitCount: bigint | undefined;
     let splitNo: bigint | undefined;
     const embeddingLengths = new Map<string, number>();
+    const contextLengths = new Map<string, number>();
     let tokensCount: number | undefined;
     let tokenTypeCount: number | undefined;
     let hasMerges = false;
@@ -923,6 +933,9 @@ function readGgufSingleDiscoveryMetadataSync(path: string): DiscoveryReadResult 
       } else if (key.endsWith(EMBEDDING_LENGTH_SUFFIX)) {
         const value = readUnsignedIntValueSync(reader, type);
         if (value !== undefined) embeddingLengths.set(key.slice(0, -EMBEDDING_LENGTH_SUFFIX.length), value);
+      } else if (key.endsWith(CONTEXT_LENGTH_SUFFIX)) {
+        const value = readUnsignedIntValueSync(reader, type);
+        if (value !== undefined && value > 0) contextLengths.set(key.slice(0, -CONTEXT_LENGTH_SUFFIX.length), value);
       } else if (key === 'tokenizer.ggml.tokens' && type === GGUF_TYPE_ARRAY) {
         const element = reader.u32();
         const length = reader.length();
@@ -958,6 +971,7 @@ function readGgufSingleDiscoveryMetadataSync(path: string): DiscoveryReadResult 
       }
     }
     const embeddingLength = embeddingLengths.get(architecture);
+    const contextLength = contextLengths.get(architecture);
     const hasEmbeddedGpt2Tokenizer =
       tokenizerModel === 'gpt2' &&
       tokensCount !== undefined &&
@@ -975,6 +989,7 @@ function readGgufSingleDiscoveryMetadataSync(path: string): DiscoveryReadResult 
         ...(hasVisionEncoder !== undefined ? { hasVisionEncoder } : {}),
         ...(projectionDim !== undefined ? { projectionDim } : {}),
         ...(embeddingLength !== undefined ? { embeddingLength } : {}),
+        ...(contextLength !== undefined ? { contextLength } : {}),
       },
       splitCount,
       splitNo,

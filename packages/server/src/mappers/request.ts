@@ -12,6 +12,7 @@ export const MAX_CACHE_SALT_BYTES = 256;
 
 export const VALID_REASONING_EFFORTS: ReadonlySet<string> = new Set([
   'none',
+  'off',
   'minimal',
   'low',
   'medium',
@@ -19,6 +20,19 @@ export const VALID_REASONING_EFFORTS: ReadonlySet<string> = new Set([
   'xhigh',
   'max',
 ]);
+
+/**
+ * Normalize an incoming wire `reasoning_effort` / `reasoning.effort` value to
+ * the canonical internal `ChatConfig['reasoningEffort']`, or `undefined` when
+ * invalid. Maps Qwen4's `'off'` alias to `'none'` at the HTTP boundary so all
+ * downstream `=== 'none'` checks and thinking-level lookups stay uniform.
+ */
+export function normalizeReasoningEffort(effort: unknown): ChatConfig['reasoningEffort'] | undefined {
+  if (typeof effort !== 'string' || !VALID_REASONING_EFFORTS.has(effort)) {
+    return undefined;
+  }
+  return (effort === 'off' ? 'none' : effort) as ChatConfig['reasoningEffort'];
+}
 
 /**
  * A forced tool call (named function, `required`, or Anthropic `any`) is
@@ -394,10 +408,11 @@ export function mapRequest(req: ResponsesAPIRequest, priorMessages?: ChatMessage
     config.topP = req.top_p;
   }
   if (req.reasoning?.effort != null) {
-    if (typeof req.reasoning.effort !== 'string' || !VALID_REASONING_EFFORTS.has(req.reasoning.effort)) {
+    const normalizedEffort = normalizeReasoningEffort(req.reasoning.effort);
+    if (normalizedEffort === undefined) {
       throw new Error('Invalid reasoning.effort');
     }
-    config.reasoningEffort = req.reasoning.effort as ChatConfig['reasoningEffort'];
+    config.reasoningEffort = normalizedEffort;
   }
   validateToolChoice(req);
   if (req.tools && req.tools.length > 0) {

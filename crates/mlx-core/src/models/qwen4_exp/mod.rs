@@ -26,6 +26,22 @@ const MAX_PREFILL_CHUNK: usize = 1024;
 /// Sequences the continuous-batching scheduler runs at once.
 const LANES: usize = 4;
 
+/// Preferred prefill chunk size for checkpoint `c`: honours
+/// `MLX_QWEN4_PREFILL_CHUNK` (`256..=4096`, multiple of 32) and defaults to
+/// `4096` on `>= 64 GiB` Metal hosts (`2048` on smaller Macs) for compact MoE
+/// checkpoints (`num_hidden_layers <= 48 && hidden_size <= 2048 &&
+/// num_experts <= 256`, e.g. `Qwen4-35B-A3B`) when host memory allows, while
+/// keeping `MAX_PREFILL_CHUNK = 1024` for Flash-Next (`48L/2560H/512E`).
+pub(super) fn prefill_chunk_for(c: &config::Config) -> usize {
+    let has_env = std::env::var("MLX_QWEN4_PREFILL_CHUNK")
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty());
+    if !has_env && (c.served_context_tokens() as usize) < 2048 {
+        return MAX_PREFILL_CHUNK;
+    }
+    memory::preferred_prefill_chunk(c, MAX_PREFILL_CHUNK)
+}
+
 pub use load_plan::{Qwen4ExpContextEstimate, estimate_qwen4_exp_context_window};
 
 #[cfg(test)]
@@ -317,6 +333,8 @@ impl Inner {
             return;
         };
         let window = self.decoder.prefill_slice_size();
+        let state_span =
+            memory::encoded_state_bytes_for(&self.decoder.config, window, self.has_mtp);
         let scratch = self.decoder.host_prefill_scratch;
         let tier = crate::disk_tier::open_disk_tier(
             options,
@@ -338,14 +356,14 @@ impl Inner {
                     kv: fingerprint,
                 })
             },
-            memory::encoded_state_bytes(&self.decoder.config, self.has_mtp),
+            state_span,
         );
         let Some(tier) = tier else {
             tracing::warn!("qwen4_exp: stored states stay in memory: the SSD cache did not open");
             return;
         };
         let shape = prefix_disk::LaneShape {
-            span: memory::encoded_state_bytes(&self.decoder.config, self.has_mtp),
+            span: state_span,
             layers: self.decoder.caches.len(),
             grid: window,
             has_mtp: self.has_mtp,
@@ -734,9 +752,13 @@ impl ChatBackend for Inner {
             3
         };
         let unset_depth = if drafted { max_depth } else { 2 };
+        // Clamp from the RAW `config.mtp_depth` (not `params.mtp_depth`, which
+        // `extract_chat_params` caps at 5 for native MTP verify-FFI), matching
+        // `gemma4`, `inkling2`, and `hy_v4_flash` so DFlash2 `mtpDepth = 7`
+        // reaches `max_depth = 7` and passes solo verify-tree gating.
         params.mtp_depth = config
             .mtp_depth
-            .map_or(unset_depth, |_| params.mtp_depth.min(max_depth));
+            .map_or(unset_depth, |d| (d.max(1) as usize).min(max_depth));
         // Native MTP stays fixed-depth on stochastic turns; DFlash2's adaptive
         // verify length uses only prior-cycle `DraftRecord::kept` on sampled
         // turns (strictly F_{t-1}-measurable -> zero distribution bias).
@@ -1227,6 +1249,9 @@ pub struct Qwen4ExpModel {
     config: config::Config,
     assets_path: String,
     has_mtp: bool,
+    /// Full direct residency is active and every MTP expert bank is resident in RAM
+    /// (e.g. Qwen4-35B-A3B inline `blk.40` on 64–128 GB Macs).
+    mtp_banks_resident: bool,
     /// A DFlash2 draft is attached.
     has_draft: bool,
     /// Whether this load owns a Metal block-paged KV pool (`false` on CUDA/CPU
@@ -1286,7 +1311,7 @@ impl Qwen4ExpModel {
                 load_plan::serve_context(LABEL, &mut config, max_context)?;
                 config.kv_format =
                     load_plan::resolve_kv_format(LABEL, options.kv_format.as_deref(), &config)?;
-                let has_mtp = auxiliary::validate_mtp(&weights, &config)?;
+                let checkpoint_has_mtp = auxiliary::validate_mtp(&weights, &config)?;
                 let draft_req = load_plan::DraftRequest::from_options(
                     options.draft_model_path.as_deref(),
                     options.auto_draft_model_path.clone(),
@@ -1327,38 +1352,47 @@ impl Qwen4ExpModel {
                 let defaults =
                     crate::engine::persistence::parse_generation_defaults(Path::new(&assets));
                 let margin = load_plan::host_margin();
-                let inventory = weights.load_inventory(&config, supports_images)?;
+                let base_inventory = weights.load_inventory(&config, supports_images)?;
+                let cand_inventory = if checkpoint_has_mtp {
+                    weights.set_mtp_disabled(true);
+                    let inv = weights.load_inventory(&config, supports_images)?;
+                    weights.set_mtp_disabled(false);
+                    inv
+                } else {
+                    base_inventory
+                };
                 let auto_draft = matches!(draft_req, load_plan::DraftRequest::Auto { .. });
                 let draft = match draft_req {
                     load_plan::DraftRequest::Disabled => None,
                     load_plan::DraftRequest::Explicit(dir) => {
-                        load_plan::refuse_head_with_draft(LABEL, has_mtp, dir.to_str())?;
+                        if checkpoint_has_mtp {
+                            tracing::info!(
+                                "{LABEL} draft: DFlash2 draft at {} takes precedence over checkpoint MTP head",
+                                dir.display()
+                            );
+                        }
                         Some(decoder::load_draft(&dir, &config)?)
                     }
                     load_plan::DraftRequest::Auto {
                         auto_draft_model_path,
                     } => {
-                        if has_mtp {
-                            None
+                        let pre_live = memory::live_memory().ok_or_else(|| {
+                            Error::from_reason(format!(
+                                "{LABEL} memory plan: the device working set is unreadable; refusing an unplanned load"
+                            ))
+                        })?;
+                        let host = if weights.plan.physical_bytes.is_some() {
+                            memory::host_memory().ok()
                         } else {
-                            let pre_live = memory::live_memory().ok_or_else(|| {
-                                Error::from_reason(format!(
-                                    "{LABEL} memory plan: the device working set is unreadable; refusing an unplanned load"
-                                ))
-                            })?;
-                            let host = if weights.plan.physical_bytes.is_some() {
-                                memory::host_memory().ok()
-                            } else {
-                                None
-                            };
-                            let mut loaded_auto = None;
-                            for cand in load_plan::discover_qwen4_dflash2_candidates(
-                                &path,
-                                auto_draft_model_path.as_deref(),
-                            ) {
-                                let cand_price = match load_plan::DraftPrice::of_checkpoint(
-                                    LABEL, &config, &cand,
-                                ) {
+                            None
+                        };
+                        let mut loaded_auto = None;
+                        for cand in load_plan::discover_qwen4_dflash2_candidates(
+                            &path,
+                            auto_draft_model_path.as_deref(),
+                        ) {
+                            let cand_price =
+                                match load_plan::DraftPrice::of_checkpoint(LABEL, &config, &cand) {
                                     Ok(price) => price,
                                     Err(err) => {
                                         tracing::warn!(
@@ -1369,46 +1403,53 @@ impl Qwen4ExpModel {
                                         continue;
                                     }
                                 };
-                                if let Err(reason) = load_plan::check_auto_draft_residency(
-                                    LABEL,
-                                    &config,
-                                    &inventory,
-                                    pre_live,
-                                    max_memory,
-                                    max_context,
-                                    has_mtp,
-                                    disk,
-                                    cand_price,
-                                    margin,
-                                    host.as_ref(),
-                                ) {
-                                    tracing::warn!(
-                                        "{LABEL} auto-draft: skipping {}: {reason}",
-                                        cand.display()
-                                    );
-                                    continue;
-                                }
-                                match decoder::load_draft(&cand, &config) {
-                                    Ok(d) => {
+                            if let Err(reason) = load_plan::check_auto_draft_residency(
+                                LABEL,
+                                &config,
+                                &base_inventory,
+                                &cand_inventory,
+                                pre_live,
+                                max_memory,
+                                max_context,
+                                checkpoint_has_mtp,
+                                disk,
+                                cand_price,
+                                margin,
+                                host.as_ref(),
+                            ) {
+                                tracing::warn!(
+                                    "{LABEL} auto-draft: skipping {}: {reason}",
+                                    cand.display()
+                                );
+                                continue;
+                            }
+                            match decoder::load_draft(&cand, &config) {
+                                Ok(d) => {
+                                    if checkpoint_has_mtp {
+                                        tracing::info!(
+                                            "{LABEL} auto-draft: loaded DFlash2 draft from {} (takes precedence over checkpoint MTP head)",
+                                            cand.display()
+                                        );
+                                    } else {
                                         tracing::info!(
                                             "{LABEL} auto-draft: loaded DFlash2 draft from {}",
                                             cand.display()
                                         );
-                                        loaded_auto = Some(d);
-                                        break;
                                     }
-                                    Err(err) => {
-                                        tracing::warn!(
-                                            "{LABEL} auto-draft: failed to load {}: {}; soft-skipping",
-                                            cand.display(),
-                                            err.reason
-                                        );
-                                        crate::array::memory::clear_cache();
-                                    }
+                                    loaded_auto = Some(d);
+                                    break;
+                                }
+                                Err(err) => {
+                                    tracing::warn!(
+                                        "{LABEL} auto-draft: failed to load {}: {}; soft-skipping",
+                                        cand.display(),
+                                        err.reason
+                                    );
+                                    crate::array::memory::clear_cache();
                                 }
                             }
-                            loaded_auto
                         }
+                        loaded_auto
                     }
                 };
                 let mut initial_weights = Some(weights);
@@ -1432,6 +1473,9 @@ impl Qwen4ExpModel {
                                     reopened
                                 }
                             };
+                            weights.set_mtp_disabled(draft_opt.is_some());
+                            let inventory = weights.load_inventory(&config, supports_images)?;
+                            let effective_has_mtp = checkpoint_has_mtp && draft_opt.is_none();
                             let mut draft_price = draft_opt
                                 .as_ref()
                                 .map_or_else(load_plan::DraftPrice::default, |d| {
@@ -1453,7 +1497,7 @@ impl Qwen4ExpModel {
                                 live,
                                 max_memory,
                                 max_context,
-                                has_mtp,
+                                effective_has_mtp,
                                 disk,
                                 draft_price,
                                 margin,
@@ -1483,7 +1527,9 @@ impl Qwen4ExpModel {
                                     .saturating_add(decision.store.row_cache_bytes)
                                     .saturating_add(decision.allowance)
                                     .saturating_add(load_plan::state_staging(
-                                        &config, has_mtp, disk,
+                                        &config,
+                                        effective_has_mtp,
+                                        disk,
                                     )),
                             )?;
                             // Only treat `plan.direct == false` as a degraded residency when
@@ -1526,7 +1572,7 @@ impl Qwen4ExpModel {
                                                 live_before,
                                                 held_back.saturating_add(inventory.vision_bytes),
                                                 max_memory,
-                                                has_mtp,
+                                                effective_has_mtp,
                                                 disk,
                                                 draft_price,
                                                 decision.states,
@@ -1553,7 +1599,7 @@ impl Qwen4ExpModel {
                                                     held_back
                                                         .saturating_add(inventory.vision_bytes),
                                                     max_memory,
-                                                    has_mtp,
+                                                    effective_has_mtp,
                                                     disk,
                                                     with_q4_price,
                                                     decision.states,
@@ -1603,7 +1649,7 @@ impl Qwen4ExpModel {
                                         live,
                                         held_back.saturating_add(inventory.vision_bytes),
                                         max_memory,
-                                        has_mtp,
+                                        effective_has_mtp,
                                         disk,
                                         draft_price,
                                         decision.states,
@@ -1694,7 +1740,10 @@ impl Qwen4ExpModel {
                             crate::array::memory::synchronize_and_clear_cache();
                         },
                     )?;
+                let has_mtp = checkpoint_has_mtp && draft.is_none();
                 let residency = decoder.weights.plan.clone();
+                let mtp_banks_resident =
+                    has_mtp && decoder.weights.plan.direct && decoder.weights.mtp_banks_ready();
                 let live = Arc::clone(&decoder.weights.live);
                 let lookup = Arc::clone(&decoder.weights.lookup);
                 let assets = assets.to_string_lossy().into_owned();
@@ -1762,6 +1811,7 @@ impl Qwen4ExpModel {
                         config,
                         assets,
                         has_mtp,
+                        mtp_banks_resident,
                         has_draft,
                         has_paged_cache,
                         context_limits,
@@ -1781,6 +1831,7 @@ impl Qwen4ExpModel {
             config,
             assets_path,
             has_mtp,
+            mtp_banks_resident,
             has_draft,
             has_paged_cache,
             context_limits,
@@ -1832,6 +1883,7 @@ impl Qwen4ExpModel {
             config,
             assets_path,
             has_mtp,
+            mtp_banks_resident,
             has_draft,
             has_paged_cache,
             context_limits,
@@ -2006,13 +2058,13 @@ impl Qwen4ExpModel {
     pub fn has_mtp_weights(&self) -> bool {
         self.has_mtp || self.has_draft
     }
-    /// Auto-enable speculation when a DFlash2 draft model is attached; actual
-    /// drafting stays gated on direct bank residency inside `draft_turn`.
-    /// SSD-backed inline MTP without DFlash2 stays opt-in because head
-    /// availability alone does not guarantee a latency benefit.
+    /// Auto-enable speculation only when a DFlash2 draft model is attached.
+    /// Native / inline MTP (`blk.40`) remains opt-in via `enableMtp: true` so
+    /// non-DFlash2 loads stay at peak AR throughput and preserve full
+    /// multimodal (`MediaCapabilities::IMAGES`) capability.
     #[napi]
     pub fn mtp_auto_enabled(&self) -> bool {
-        self.has_draft
+        Self::should_auto_enable_mtp(self.has_draft, self.has_mtp, self.mtp_banks_resident)
     }
     #[napi]
     pub fn has_block_paged_cache(&self) -> bool {
@@ -2045,6 +2097,12 @@ crate::models::chat_napi::chat_napi_surface! {
     ts_stream_continue_tool: "messages: ChatMessage[], config: ChatConfig | null, callback: (err: Error | null, chunk: ChatStreamChunk) => void",
 }
 
+impl Qwen4ExpModel {
+    fn should_auto_enable_mtp(has_draft: bool, _has_mtp: bool, _mtp_banks_resident: bool) -> bool {
+        has_draft
+    }
+}
+
 fn scheduler_capacity() -> u32 {
     if crate::engine::hybrid_scheduler::HybridSchedulerState::<Inner>::force_serial() {
         1
@@ -2055,3 +2113,160 @@ fn scheduler_capacity() -> u32 {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod step5c_mtp_auto_tests {
+    use super::*;
+    use crate::array::DType;
+
+    #[test]
+    fn mtp_auto_enabled_requires_draft_and_keeps_inline_mtp_opt_in() {
+        // Draft attached always auto-enables regardless of native MTP state.
+        assert!(Qwen4ExpModel::should_auto_enable_mtp(true, false, false));
+        assert!(Qwen4ExpModel::should_auto_enable_mtp(true, true, false));
+        assert!(Qwen4ExpModel::should_auto_enable_mtp(true, true, true));
+        // Native / inline MTP stays opt-in even when direct resident.
+        assert!(!Qwen4ExpModel::should_auto_enable_mtp(false, true, true));
+        assert!(!Qwen4ExpModel::should_auto_enable_mtp(false, true, false));
+        // Without draft or MTP weights, never auto-enables.
+        assert!(!Qwen4ExpModel::should_auto_enable_mtp(false, false, true));
+        assert!(!Qwen4ExpModel::should_auto_enable_mtp(false, false, false));
+    }
+
+    #[test]
+    fn store_mtp_banks_ready_tracks_inline_and_aux_residency() {
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/qwen4-exp/model.gguf");
+        let mut store = weights::Store::open_fixture(&path, None).unwrap();
+        assert!(
+            !store.mtp_banks_ready(),
+            "store without MTP tensors must report mtp_banks_ready() == false"
+        );
+        // Simulate inline MTP block 40 with 3 expert tensors.
+        store.inline_mtp_block = Some(40);
+        let dummy_weight = || weights::Weight {
+            values: MxArray::zeros(&[4, 4], Some(DType::Float32)).unwrap(),
+            dense_bf16: None,
+            scales: None,
+            biases: None,
+            group: 0,
+            bits: 0,
+            mode: String::new(),
+            q8_symmetric_128: false,
+            qlinear: None,
+        };
+        let names = [
+            "blk.40.ffn_gate_exps.weight",
+            "blk.40.ffn_up_exps.weight",
+            "blk.40.ffn_down_exps.weight",
+        ];
+        for name in names {
+            store.tensors.insert(
+                name.to_owned(),
+                weights::Tensor::gguf_descriptor(
+                    vec![2, 2, 32],
+                    crate::utils::gguf::GgufTensorType::Q4K,
+                ),
+            );
+        }
+        assert!(
+            !store.mtp_banks_ready(),
+            "inline MTP descriptors without resident banks must report false"
+        );
+        store.install_test_bank(names[0], vec![2, 2, 32], dummy_weight());
+        store.install_test_bank(names[1], vec![2, 2, 32], dummy_weight());
+        assert!(
+            !store.mtp_banks_ready(),
+            "partially installed MTP banks must report false"
+        );
+        store.install_test_bank(names[2], vec![2, 2, 32], dummy_weight());
+        assert!(
+            store.mtp_banks_ready(),
+            "all 3 inline MTP banks resident must report true"
+        );
+        // Native / inline MTP remains opt-in even under direct residency.
+        assert!(!Qwen4ExpModel::should_auto_enable_mtp(
+            false,
+            true,
+            store.plan.direct && store.mtp_banks_ready()
+        ));
+        store.plan.direct = true;
+        assert!(!Qwen4ExpModel::should_auto_enable_mtp(
+            false,
+            true,
+            store.plan.direct && store.mtp_banks_ready()
+        ));
+        assert!(Qwen4ExpModel::should_auto_enable_mtp(
+            true,
+            true,
+            store.plan.direct && store.mtp_banks_ready()
+        ));
+
+        // Disabling MTP for an active DFlash2 draft forces `mtp_banks_ready() == false`
+        // without clearing `inline_mtp_block`; re-enabling restores it immediately.
+        store.set_mtp_disabled(true);
+        assert_eq!(store.inline_mtp_block, Some(40));
+        assert!(!store.mtp_banks_ready());
+        store.set_mtp_disabled(false);
+        assert!(store.mtp_banks_ready());
+    }
+
+    #[test]
+    fn auto_draft_fallback_reenables_inline_blk40_mtp() {
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/qwen4-exp/model.gguf");
+        let mut store = weights::Store::open_fixture(&path, None).unwrap();
+        store.inline_mtp_block = Some(40);
+        for name in [
+            "blk.40.ffn_gate_exps.weight",
+            "blk.40.ffn_up_exps.weight",
+            "blk.40.ffn_down_exps.weight",
+        ] {
+            store.tensors.insert(
+                name.to_owned(),
+                weights::Tensor::gguf_descriptor(
+                    vec![2, 2, 32],
+                    crate::utils::gguf::GgufTensorType::Q4K,
+                ),
+            );
+        }
+        let checkpoint_has_mtp = true;
+        let mut initial_store = Some(store);
+        let mut observed_attempts: Vec<(bool, u64)> = Vec::new();
+        let mut dropped = 0usize;
+        let ((final_store, effective_has_mtp), draft) = load_target_with_auto_draft_fallback(
+            "Qwen4Exp",
+            Some(()),
+            true,
+            |draft_opt, is_auto_attached| {
+                let mut s = initial_store.take().unwrap();
+                s.set_mtp_disabled(draft_opt.is_some());
+                let mtp_est = s.mtp_bank_estimate()?;
+                let eff_mtp = checkpoint_has_mtp && draft_opt.is_none();
+                observed_attempts.push((eff_mtp, mtp_est));
+                if is_auto_attached {
+                    initial_store = Some(s);
+                    return Ok(TargetLoadOutcome::DegradedResidency(
+                        "simulated residency degradation with auto-draft".into(),
+                    ));
+                }
+                Ok(TargetLoadOutcome::Ready((s, eff_mtp)))
+            },
+            |_| {
+                dropped += 1;
+            },
+        )
+        .unwrap();
+        assert_eq!(dropped, 1);
+        assert!(draft.is_none());
+        assert!(effective_has_mtp);
+        assert_eq!(observed_attempts.len(), 2);
+        // Attempt 1 (auto-draft attached): MTP disabled, estimate == 0.
+        assert_eq!(observed_attempts[0], (false, 0));
+        // Attempt 2 (fallback target-only): inline blk.40 MTP cleanly re-enabled, estimate > 0.
+        assert!(observed_attempts[1].0);
+        assert!(observed_attempts[1].1 > 0);
+        assert_eq!(final_store.inline_mtp_block, Some(40));
+        assert!(final_store.mtp_bank_estimate().unwrap() > 0);
+    }
+}

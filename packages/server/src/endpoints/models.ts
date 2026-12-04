@@ -31,12 +31,15 @@ export function handleListModels(
 function listedRows(
   registry: ModelRegistry,
   listModels?: () => PublicModelEntry[],
-): Array<{ id: string; model_family?: string }> {
+): Array<{ id: string; model_family?: string; reasoning_efforts?: readonly { value: string }[] }> {
   return listModels ? listModels() : registry.list();
 }
 
-function withReasoningEfforts<T extends { model_family?: string }>(entry: T): T {
-  const efforts = entry.model_family === undefined ? undefined : reasoningEffortsFor(entry.model_family);
+function withReasoningEfforts<
+  T extends { model_family?: string; reasoning_efforts?: readonly { value: string }[] },
+>(entry: T): T {
+  const efforts =
+    entry.model_family === undefined ? undefined : reasoningEffortsFor(entry.model_family, entry.reasoning_efforts);
   return efforts === undefined ? entry : { ...entry, reasoningEfforts: efforts };
 }
 

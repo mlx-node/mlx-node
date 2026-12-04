@@ -1603,7 +1603,7 @@ pub(crate) struct QuantizedPrefillInput {
 }
 
 impl QuantizedPrefillInput {
-    /// Quantize a BF16 prefill activation tensor `[..., K]` (`rows > 64`,
+    /// Quantize a BF16 prefill activation tensor `[..., K]` (`rows >= 33`,
     /// `K >= 64 && K % 64 == 0`, `rows <= 65536`) on Metal 4 NAX hosts.
     /// Returns `Ok(None)` when ineligible (CUDA, non-NAX, small M, wrong dtype/shape).
     pub(crate) fn try_new(x: &MxArray) -> Result<Option<Self>> {
@@ -1623,7 +1623,7 @@ impl QuantizedPrefillInput {
             return Ok(None);
         }
         let rows = (x.size()? as i64) / k;
-        if !(65..=65536).contains(&rows) {
+        if !(33..=65536).contains(&rows) {
             return Ok(None);
         }
         let flat;
@@ -1729,12 +1729,9 @@ pub(crate) fn q8_prefill_int8(
     }
 }
 
-/// AOT 3-dispatch Metal fused GDN prefill (`mlx_qwen4_gdn_prefill_fused`),
-/// returning `(out_y [1, T, hv*128] bf16, out_state [1, hv, 128, 128] f32,
-/// out_history [3, qkv_width] bf16)`.
 #[inline]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn gdn_prefill_fused(
+fn gdn_prefill_fused_inner(
     qkv: &MxArray,
     z: &MxArray,
     a: &MxArray,
@@ -1748,6 +1745,7 @@ pub(crate) fn gdn_prefill_fused(
     eps: f32,
     tiled_heads: bool,
     sigmoid_gate: bool,
+    force_non_nax: bool,
 ) -> Result<Option<(MxArray, MxArray, MxArray)>> {
     let (mut out_y, mut out_state, mut out_history) = (
         std::ptr::null_mut(),
@@ -1771,6 +1769,7 @@ pub(crate) fn gdn_prefill_fused(
             eps,
             tiled_heads,
             sigmoid_gate,
+            force_non_nax,
             &mut out_y,
             &mut out_state,
             &mut out_history,
@@ -1784,6 +1783,83 @@ pub(crate) fn gdn_prefill_fused(
         MxArray::from_handle(out_state, "Qwen4 GDN prefill fused state")?,
         MxArray::from_handle(out_history, "Qwen4 GDN prefill fused history")?,
     )))
+}
+
+/// AOT 3-dispatch Metal fused GDN prefill (`mlx_qwen4_gdn_prefill_fused`),
+/// returning `(out_y [1, T, hv*128] bf16, out_state [1, hv, 128, 128] f32,
+/// out_history [3, qkv_width] bf16)`.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gdn_prefill_fused(
+    qkv: &MxArray,
+    z: &MxArray,
+    a: &MxArray,
+    b: &MxArray,
+    conv_w: &MxArray,
+    scale: &MxArray,
+    dt: &MxArray,
+    norm_w: &MxArray,
+    state_in: Option<&MxArray>,
+    history_in: Option<&MxArray>,
+    eps: f32,
+    tiled_heads: bool,
+    sigmoid_gate: bool,
+) -> Result<Option<(MxArray, MxArray, MxArray)>> {
+    gdn_prefill_fused_inner(
+        qkv,
+        z,
+        a,
+        b,
+        conv_w,
+        scale,
+        dt,
+        norm_w,
+        state_in,
+        history_in,
+        eps,
+        tiled_heads,
+        sigmoid_gate,
+        false,
+    )
+}
+
+/// Test-only variant of [`gdn_prefill_fused`] that forces the sequential
+/// non-NAX scan path on the `Qwen4GdnPrefill` primitive without mutating
+/// process-wide environment variables.
+#[cfg(test)]
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gdn_prefill_fused_force_non_nax(
+    qkv: &MxArray,
+    z: &MxArray,
+    a: &MxArray,
+    b: &MxArray,
+    conv_w: &MxArray,
+    scale: &MxArray,
+    dt: &MxArray,
+    norm_w: &MxArray,
+    state_in: Option<&MxArray>,
+    history_in: Option<&MxArray>,
+    eps: f32,
+    tiled_heads: bool,
+    sigmoid_gate: bool,
+) -> Result<Option<(MxArray, MxArray, MxArray)>> {
+    gdn_prefill_fused_inner(
+        qkv,
+        z,
+        a,
+        b,
+        conv_w,
+        scale,
+        dt,
+        norm_w,
+        state_in,
+        history_in,
+        eps,
+        tiled_heads,
+        sigmoid_gate,
+        true,
+    )
 }
 
 // ---------------------------------------------------------------------------

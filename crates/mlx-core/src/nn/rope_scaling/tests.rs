@@ -133,17 +133,31 @@ fn served_for_bounds() {
             .yarn()
     );
 
+    let native_1m = MAX_NATIVE_CONTEXT_TOKENS;
+    let served_1m = RopeScaling::served_for("Qwen4", native_1m, none, Some(native_1m)).unwrap();
+    assert!(!served_1m.yarn());
+    assert_eq!(served_1m.served_context_tokens(native_1m), native_1m);
+    let error = RopeScaling::served_for("Qwen4", native_1m, none, Some(native_1m + 1)).unwrap_err();
+    assert_eq!(
+        error.reason,
+        "Qwen4 serves at most 1048576 tokens of context"
+    );
+
     assert_eq!(max_context_option("Qwen3.5", None).unwrap(), None);
     assert_eq!(max_context_option("Qwen3.5", Some(1)).unwrap(), Some(1));
     assert_eq!(
         max_context_option("Qwen3.5", Some(1_010_000)).unwrap(),
         Some(1_010_000)
     );
-    for bad in [0, -1, 1_010_001, (1 << 32) + 100] {
+    assert_eq!(
+        max_context_option("Qwen4", Some(1_048_576)).unwrap(),
+        Some(1_048_576)
+    );
+    for bad in [0, -1, 1_048_577, (1 << 32) + 100] {
         let error = max_context_option("Qwen3.5", Some(bad)).unwrap_err();
         assert_eq!(
             error.reason,
-            "Qwen3.5 load: maxContextTokens must be a token count from 1 to 1010000"
+            "Qwen3.5 load: maxContextTokens must be a token count from 1 to 1048576"
         );
     }
 }

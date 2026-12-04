@@ -66,13 +66,27 @@ const std::vector<std::string>& kernel_names() {
       "qwen4_prefill_moe_combine_bf16",
       "qwen4_prefill_moe_gu_simd_any",
       "qwen4_prefill_moe_dn_simd_any",
-      // Metal 4.0 NAX kernels (6)
+      // Metal 4.0 NAX kernels (20: 10 BM=32 + 10 BM=64)
       "qwen4_prefill_moe_gu_nax_q4k",
       "qwen4_prefill_moe_gu_nax_q5k",
+      "qwen4_prefill_moe_gu_nax_q6k",
       "qwen4_prefill_moe_gu_nax_any",
       "qwen4_prefill_moe_dn_nax_a5",
       "qwen4_prefill_moe_dn_nax_a8",
+      "qwen4_prefill_moe_dn_nax_q4k",
+      "qwen4_prefill_moe_dn_nax_q5k",
+      "qwen4_prefill_moe_dn_nax_q6k",
       "qwen4_prefill_moe_dn_nax_any",
+      "qwen4_prefill_moe_gu_nax_bm64_q4k",
+      "qwen4_prefill_moe_gu_nax_bm64_q5k",
+      "qwen4_prefill_moe_gu_nax_bm64_q6k",
+      "qwen4_prefill_moe_gu_nax_bm64_any",
+      "qwen4_prefill_moe_dn_nax_bm64_a5",
+      "qwen4_prefill_moe_dn_nax_bm64_a8",
+      "qwen4_prefill_moe_dn_nax_bm64_q4k",
+      "qwen4_prefill_moe_dn_nax_bm64_q5k",
+      "qwen4_prefill_moe_dn_nax_bm64_q6k",
+      "qwen4_prefill_moe_dn_nax_bm64_any",
   };
   return names;
 }
@@ -112,11 +126,15 @@ struct InputSlots {
 constexpr uint32_t kMaxPrefillRows = 4096u;
 constexpr uint32_t kMaxTopK = 16u;
 constexpr uint32_t kMaxPhysicalExperts = 512u;
+constexpr uint32_t kQ4PfFlagBm64 = 1u << 8;  // Local flags in Q4PrefillMoeParams::flags
+constexpr uint32_t kQ4PfFlagGuT64 = 1u << 9; // Routed gate/up are 3D OutLayout::Tiled64
+constexpr uint32_t kQ4PfFlagDnT64 = 1u << 10; // Routed down is 3D OutLayout::Tiled64
 constexpr size_t kSlabAlign = 256u;
-// Persistent per-stream slab cap (128 MiB covers up to M=1536 on Flash-Next with
-// 0 per-layer allocations; larger one-off prefills up to M=4096 use a per-call
-// temporary slab so VRAM returns immediately on CB completion).
-constexpr size_t kPersistentSlabCapBytes = size_t(128) << 20;
+// Persistent per-stream slab cap (256 MiB covers up to M=4096 on 35B ~170 MiB
+// and M=2048 on Flash-Next with 0 per-layer allocations; larger one-off
+// prefills use a per-call temporary slab so VRAM returns immediately on CB
+// completion).
+constexpr size_t kPersistentSlabCapBytes = size_t(256) << 20;
 
 inline size_t align_up(size_t n, size_t align) {
   return (n + align - 1u) & ~(align - 1u);
@@ -137,6 +155,7 @@ struct ScratchLayout {
 ScratchLayout compute_scratch_layout(const Q4PrefillMoeParams& p) {
   const size_t R = size_t(p.rows) * size_t(p.top_k);
   const bool has_shared = (p.flags & Q4_PF_FLAG_HAS_SHARED) != 0u;
+  const size_t tile_bm = (p.flags & kQ4PfFlagBm64) != 0u ? 64u : 32u;
 
   ScratchLayout l{};
   size_t cur = 0;
@@ -154,14 +173,14 @@ ScratchLayout compute_scratch_layout(const Q4PrefillMoeParams& p) {
   cur = align_up(cur + std::max<size_t>(1u, R) * sizeof(uint32_t), kSlabAlign);
 
   l.off_x_or_down = cur;
-  cur = align_up(cur + (R + 64u) * size_t(p.hidden) * sizeof(uint16_t), kSlabAlign);
+  cur = align_up(cur + (R + 2u * tile_bm) * size_t(p.hidden) * sizeof(uint16_t), kSlabAlign);
 
   l.off_mid_routed = cur;
-  cur = align_up(cur + (R + 32u) * size_t(p.intermediate) * sizeof(uint16_t), kSlabAlign);
+  cur = align_up(cur + (R + tile_bm) * size_t(p.intermediate) * sizeof(uint16_t), kSlabAlign);
 
   l.off_mid_shared = cur;
   const size_t mid_shared_bytes = has_shared
-      ? (size_t(p.rows) + 32u) * size_t(p.shared_intermediate) * sizeof(uint16_t)
+      ? (size_t(p.rows) + tile_bm) * size_t(p.shared_intermediate) * sizeof(uint16_t)
       : kSlabAlign;
   cur = align_up(cur + mid_shared_bytes, kSlabAlign);
 
@@ -309,14 +328,39 @@ MTL::ComputePipelineState* get_cached_pipe(
 }
 
 bool nax_enabled(metal::Device& d) {
-  const char* v = std::getenv("MLX_QWEN4_FORCE_NON_NAX");
-  if (v && v[0] != '\0' && v[0] != '0') {
+  static const bool force_non_nax = [] {
+    const char* v = std::getenv("MLX_QWEN4_FORCE_NON_NAX");
+    return v && v[0] != '\0' && v[0] != '0';
+  }();
+  if (force_non_nax) {
     return false;
   }
   return metal::is_nax_available() &&
       d.get_architecture_gen() >= 17 &&
       metallib_has_symbol(d, "qwen4_prefill_moe_gu_nax_q4k") &&
       metallib_has_symbol(d, "qwen4_prefill_moe_dn_nax_a5");
+}
+
+bool nax_bm64_available(metal::Device& d) {
+  return metallib_has_symbol(d, "qwen4_prefill_moe_gu_nax_bm64_q4k") &&
+      metallib_has_symbol(d, "qwen4_prefill_moe_dn_nax_bm64_a5");
+}
+
+bool select_bm64(
+    metal::Device& d,
+    const Q4PrefillMoeParams& p,
+    uint32_t R,
+    bool use_nax) {
+  if (!use_nax || !nax_bm64_available(d)) {
+    return false;
+  }
+  const char* env = std::getenv("MLX_QWEN4_MOE_BM64");
+  if (env && env[0] != '\0') {
+    return env[0] != '0';
+  }
+  // Enable 2-SG asynchronous BM=64 when average routes/expert >= 16
+  // (e.g. M>=512 on E=256/K=8, M>=1024 on E=512/K=8, and M>=64 on E=8/K=2 test shapes).
+  return (p.rows >= 64u) && (R >= p.physical_experts * 16u);
 }
 
 inline void require_tg_threads(
@@ -347,6 +391,17 @@ inline void bind_weight_budget(
   }
 }
 
+// 3D Tiled64 has w: [E*(N/64), K/32, 64*bits] and s: [E*(N/64), K/256, 1024],
+// so w.shape(1) == 8 * s.shape(1), whereas 3D RowMajor [E, N, ...] has
+// w.shape(1) == s.shape(1) == N (100% unambiguous for any N, K).
+inline bool is_tiled64_triple(const array& w, const array& s) {
+  return w.ndim() == 3 &&
+      s.ndim() == 3 &&
+      w.shape(0) == s.shape(0) &&
+      s.shape(1) > 0 &&
+      w.shape(1) == 8 * s.shape(1);
+}
+
 bool validate_weight_triple(
     const array& w,
     const array& s,
@@ -354,10 +409,53 @@ bool validate_weight_triple(
     int64_t expected_rows,
     int64_t K,
     int32_t requested_fmt,
-    uint32_t& out_fmt_word) {
+    uint32_t& out_fmt_word,
+    bool allow_t64,
+    bool& out_is_t64) {
+  out_is_t64 = false;
   if (w.dtype() != uint32 || w.ndim() < 2 || w.ndim() > 3) {
     return false;
   }
+
+  if (allow_t64 && is_tiled64_triple(w, s)) {
+    if ((expected_rows % 64) != 0 || (K % 256) != 0 || !b ||
+        b->ndim() != 3 || b->dtype() != float16) {
+      return false;
+    }
+    const int64_t expected_tiles = expected_rows / 64;
+    const int64_t ku = K / 32;
+    const int64_t kb = K / 256;
+    if (w.shape(0) != expected_tiles || w.shape(1) != ku ||
+        w.shape(2) <= 0 || (w.shape(2) % 64) != 0) {
+      return false;
+    }
+    const int64_t bits = w.shape(2) / 64;
+    if (s.shape() != Shape{static_cast<int>(expected_tiles), static_cast<int>(kb), 64 * 16} ||
+        (s.dtype() != uint8 && s.dtype() != int8) ||
+        b->shape(0) != expected_tiles || b->shape(1) != kb) {
+      return false;
+    }
+    uint32_t detected_fmt = Q4_PF_FMT_COUNT;
+    if (bits == 4 && s.dtype() == uint8 && b->shape(2) == 64 * 2) {
+      detected_fmt = Q4_PF_FMT_Q4K;
+    } else if (bits == 5 && s.dtype() == uint8 && b->shape(2) == 64 * 2) {
+      detected_fmt = Q4_PF_FMT_Q5K;
+    } else if (bits == 6 && b->shape(2) == 64 * 1) {
+      detected_fmt = Q4_PF_FMT_Q6K;
+    } else {
+      return false;
+    }
+    if (requested_fmt >= 0) {
+      const uint32_t req = static_cast<uint32_t>(requested_fmt) & Q4_PF_FMT_MASK;
+      if (req != detected_fmt) {
+        return false;
+      }
+    }
+    out_fmt_word = detected_fmt;
+    out_is_t64 = true;
+    return true;
+  }
+
   const int64_t w_rows = (w.ndim() == 3) ? (int64_t(w.shape(0)) * w.shape(1)) : int64_t(w.shape(0));
   const int64_t w_cols = w.shape(-1);
   if (w_rows != expected_rows || w_cols <= 0 || (w_cols * 32) % K != 0) {
@@ -383,8 +481,9 @@ bool validate_weight_triple(
   uint32_t detected_fmt = Q4_PF_FMT_COUNT;
   bool scale_bf16 = false;
 
-  if (s.dtype() == uint8) {
-    // K-quant family: Q4_K, Q5_K, Q6_K (all require K % 256 == 0 and float16 super-scales).
+  if (s.dtype() == uint8 || s.dtype() == int8) {
+    // K-quant family: Q4_K / Q5_K (uint8 scales), Q6_K (int8 scales, also
+    // accepting raw uint8 bytes). All require K % 256 == 0 and float16 super-scales.
     if ((K % 256) != 0 || s_cols != K / 16 || !b || b->ndim() != w.ndim() ||
         b->dtype() != float16) {
       return false;
@@ -398,9 +497,9 @@ bool validate_weight_triple(
     if (w.ndim() == 3 && (b->shape(0) != w.shape(0) || b->shape(1) != w.shape(1))) {
       return false;
     }
-    if (bits == 4 && b_cols == K / 128) {
+    if (bits == 4 && s.dtype() == uint8 && b_cols == K / 128) {
       detected_fmt = Q4_PF_FMT_Q4K;
-    } else if (bits == 5 && b_cols == K / 128) {
+    } else if (bits == 5 && s.dtype() == uint8 && b_cols == K / 128) {
       detected_fmt = Q4_PF_FMT_Q5K;
     } else if (bits == 6 && b_cols == K / 256) {
       detected_fmt = Q4_PF_FMT_Q6K;
@@ -520,11 +619,19 @@ void Qwen4PrefillMoe::eval_gpu(const std::vector<array>& inputs, array& out) {
 
   const uint32_t R = p.rows * p.top_k;
   const bool has_shared = (p.flags & Q4_PF_FLAG_HAS_SHARED) != 0u;
-  const uint32_t shared_tiles = has_shared ? ((p.rows + 31u) / 32u) : 0u;
+  const bool use_nax = nax_enabled(d);
+  const bool use_bm64 = select_bm64(d, p, R, use_nax);
+  if (use_bm64) {
+    p.flags |= kQ4PfFlagBm64;
+  } else {
+    p.flags &= ~kQ4PfFlagBm64;
+  }
+  const uint32_t tile_bm = use_bm64 ? 64u : 32u;
+  const uint32_t shared_tiles = has_shared ? ((p.rows + tile_bm - 1u) / tile_bm) : 0u;
   const uint32_t max_routed_tiles = std::min(
-      R, (R + 31u) / 32u + p.physical_experts - 1u);
+      R, (R + tile_bm - 1u) / tile_bm + p.physical_experts - 1u);
   p.max_tiles = std::max(1u, max_routed_tiles + shared_tiles);
-  p.shared_tail_base = R + 32u;
+  p.shared_tail_base = R + tile_bm;
 
   const ScratchLayout layout = compute_scratch_layout(p);
   array slab = acquire_scratch_slab(s, enc, layout.total_bytes);
@@ -581,28 +688,31 @@ void Qwen4PrefillMoe::eval_gpu(const std::vector<array>& inputs, array& out) {
         MTL::Size(256, 1, 1));
   }
 
-  const bool use_nax = nax_enabled(d);
   const bool shared_is_a8_f16_gu =
       !has_shared || (p.shared_gu_fmt == Q4_PF_FMT_AFFINE_Q8_G32);
   const bool shared_is_a8_f16_dn =
       !has_shared || (p.shared_dn_fmt == Q4_PF_FMT_AFFINE_Q8_G32);
+  const uint32_t expert_tg_threads = 64u;
 
   // ---- Dispatch 2: Indirect Unified Gate/Up + SwiGLU ----
   {
     std::string gu_name;
     if (use_nax) {
+      const char* prefix = use_bm64 ? "qwen4_prefill_moe_gu_nax_bm64_" : "qwen4_prefill_moe_gu_nax_";
       if (p.routed_gu_fmt == Q4_PF_FMT_Q4K && shared_is_a8_f16_gu) {
-        gu_name = "qwen4_prefill_moe_gu_nax_q4k";
+        gu_name = std::string(prefix) + "q4k";
       } else if (p.routed_gu_fmt == Q4_PF_FMT_Q5K && shared_is_a8_f16_gu) {
-        gu_name = "qwen4_prefill_moe_gu_nax_q5k";
+        gu_name = std::string(prefix) + "q5k";
+      } else if (p.routed_gu_fmt == Q4_PF_FMT_Q6K && shared_is_a8_f16_gu) {
+        gu_name = std::string(prefix) + "q6k";
       } else {
-        gu_name = "qwen4_prefill_moe_gu_nax_any";
+        gu_name = std::string(prefix) + "any";
       }
     } else {
       gu_name = "qwen4_prefill_moe_gu_simd_any";
     }
     auto* pipe = get_cached_pipe(d, gu_name);
-    require_tg_threads(pipe, 64u, gu_name);
+    require_tg_threads(pipe, expert_tg_threads, gu_name);
     enc.set_compute_pipeline_state(pipe);
     enc.set_input_array(a[slots_.x], 0);
     enc.set_input_array(slab, 1, static_cast<int64_t>(layout.off_x_or_down));
@@ -627,25 +737,32 @@ void Qwen4PrefillMoe::eval_gpu(const std::vector<array>& inputs, array& out) {
     enc.dispatch_threadgroups_indirect(
         slab_buf,
         slab.offset() + layout.off_count + offsetof(Q4PrefillMoeTileCount, gu_grid),
-        MTL::Size(64, 1, 1));
+        MTL::Size(expert_tg_threads, 1, 1));
   }
 
   // ---- Dispatch 3: Indirect Unified Down (aliases down_routed onto dead grouped_x) ----
   {
     std::string dn_name;
     if (use_nax) {
+      const char* prefix = use_bm64 ? "qwen4_prefill_moe_dn_nax_bm64_" : "qwen4_prefill_moe_dn_nax_";
       if (p.routed_dn_fmt == Q4_PF_FMT_AFFINE_Q5_G32 && shared_is_a8_f16_dn) {
-        dn_name = "qwen4_prefill_moe_dn_nax_a5";
+        dn_name = std::string(prefix) + "a5";
       } else if (p.routed_dn_fmt == Q4_PF_FMT_AFFINE_Q8_G32 && shared_is_a8_f16_dn) {
-        dn_name = "qwen4_prefill_moe_dn_nax_a8";
+        dn_name = std::string(prefix) + "a8";
+      } else if (p.routed_dn_fmt == Q4_PF_FMT_Q4K && shared_is_a8_f16_dn) {
+        dn_name = std::string(prefix) + "q4k";
+      } else if (p.routed_dn_fmt == Q4_PF_FMT_Q5K && shared_is_a8_f16_dn) {
+        dn_name = std::string(prefix) + "q5k";
+      } else if (p.routed_dn_fmt == Q4_PF_FMT_Q6K && shared_is_a8_f16_dn) {
+        dn_name = std::string(prefix) + "q6k";
       } else {
-        dn_name = "qwen4_prefill_moe_dn_nax_any";
+        dn_name = std::string(prefix) + "any";
       }
     } else {
       dn_name = "qwen4_prefill_moe_dn_simd_any";
     }
     auto* pipe = get_cached_pipe(d, dn_name);
-    require_tg_threads(pipe, 64u, dn_name);
+    require_tg_threads(pipe, expert_tg_threads, dn_name);
     enc.set_compute_pipeline_state(pipe);
     enc.set_input_array(slab, 0, static_cast<int64_t>(layout.off_mid_routed));
     enc.set_buffer(slab_buf, 1, static_cast<int64_t>(slab.offset() + layout.off_mid_shared));
@@ -663,10 +780,10 @@ void Qwen4PrefillMoe::eval_gpu(const std::vector<array>& inputs, array& out) {
     enc.dispatch_threadgroups_indirect(
         slab_buf,
         slab.offset() + layout.off_count + offsetof(Q4PrefillMoeTileCount, dn_grid),
-        MTL::Size(64, 1, 1));
+        MTL::Size(expert_tg_threads, 1, 1));
   }
 
-  // ---- Dispatch 4: Exact 8-lane weighted combine + inline shared sigmoid add ----
+  // ---- Dispatch 4: Vectorized bfloat4 8-lane weighted combine + inline shared sigmoid add ----
   {
     const std::string comb_name =
         scores_f32_ ? "qwen4_prefill_moe_combine_f32" : "qwen4_prefill_moe_combine_bf16";
@@ -682,7 +799,7 @@ void Qwen4PrefillMoe::eval_gpu(const std::vector<array>& inputs, array& out) {
     enc.set_output_array(out, 6);
     enc.set_bytes(p, 7);
     enc.dispatch_threadgroups(
-        MTL::Size(p.rows, (p.hidden + 255u) / 256u, 1u),
+        MTL::Size(p.rows, (p.hidden + 1023u) / 1024u, 1u),
         MTL::Size(256u, 1u, 1u));
   }
 }
@@ -822,7 +939,7 @@ extern "C" mlx_array* mlx_qwen4_prefill_moe_fused(
       logical_experts = static_cast<uint32_t>(slot_table->shape(0));
     }
 
-    // Infer routed intermediate D_ff (separate vs fused gate_up).
+    // Infer routed intermediate D_ff (separate vs fused gate_up, RowMajor vs Tiled64).
     const bool routed_fused_gu = (ru_w == nullptr);
     if (routed_fused_gu && (ru_s != nullptr || ru_b != nullptr)) {
       return nullptr;
@@ -834,7 +951,23 @@ extern "C" mlx_array* mlx_qwen4_prefill_moe_fused(
       return nullptr;
     }
     int64_t D_ff = 0;
-    if (rg_w->ndim() == 3) {
+    const bool rg_looks_t64 = is_tiled64_triple(*rg_w, *rg_s);
+    if (rg_looks_t64) {
+      if ((rg_w->shape(0) % num_experts) != 0) {
+        return nullptr;
+      }
+      const int64_t rows_per_e = (rg_w->shape(0) / num_experts) * 64;
+      if (routed_fused_gu) {
+        if ((rows_per_e % 2) != 0) return nullptr;
+        D_ff = rows_per_e / 2;
+      } else {
+        D_ff = rows_per_e;
+      }
+      // Every expert's gate & up halves must align on a 64-row Tiled64 boundary.
+      if ((D_ff % 64) != 0) {
+        return nullptr;
+      }
+    } else if (rg_w->ndim() == 3) {
       if (rg_w->shape(0) != num_experts) {
         return nullptr;
       }
@@ -855,32 +988,38 @@ extern "C" mlx_array* mlx_qwen4_prefill_moe_fused(
       return nullptr;
     }
 
-    // Validate routed gate/up/down formats & shapes.
+    // Validate routed gate/up/down formats & shapes (independently supporting Tiled64).
     uint32_t resolved_r_gu_fmt = 0u;
+    bool routed_gu_t64 = false;
     const int64_t rg_expected_rows =
         int64_t(num_experts) * (routed_fused_gu ? (2 * D_ff) : D_ff);
     if (!validate_weight_triple(
-            *rg_w, *rg_s, rg_b, rg_expected_rows, H, routed_gu_fmt, resolved_r_gu_fmt)) {
+            *rg_w, *rg_s, rg_b, rg_expected_rows, H, routed_gu_fmt,
+            resolved_r_gu_fmt, /*allow_t64=*/true, routed_gu_t64)) {
       return nullptr;
     }
     if (!routed_fused_gu) {
       uint32_t resolved_ru_fmt = 0u;
+      bool routed_ru_t64 = false;
       if (!validate_weight_triple(
               *ru_w, *ru_s, ru_b, int64_t(num_experts) * D_ff, H,
-              routed_gu_fmt, resolved_ru_fmt) ||
-          resolved_ru_fmt != resolved_r_gu_fmt) {
+              routed_gu_fmt, resolved_ru_fmt, /*allow_t64=*/true, routed_ru_t64) ||
+          resolved_ru_fmt != resolved_r_gu_fmt ||
+          routed_ru_t64 != routed_gu_t64) {
         return nullptr;
       }
     }
 
     uint32_t resolved_r_dn_fmt = 0u;
+    bool routed_dn_t64 = false;
     if (!validate_weight_triple(
             *rd_w, *rd_s, rd_b, int64_t(num_experts) * H, D_ff,
-            routed_dn_fmt, resolved_r_dn_fmt)) {
+            routed_dn_fmt, resolved_r_dn_fmt, /*allow_t64=*/true, routed_dn_t64) ||
+        (routed_dn_t64 && (H % 64) != 0)) {
       return nullptr;
     }
 
-    // Optional unified shared expert validation.
+    // Optional unified shared expert validation (always 2D RowMajor).
     const bool has_shared = (sg_w != nullptr);
     bool shared_fused_gu = false;
     int64_t D_shexp = 0;
@@ -910,20 +1049,24 @@ extern "C" mlx_array* mlx_qwen4_prefill_moe_fused(
         return nullptr;
       }
       const int64_t sg_expected_rows = shared_fused_gu ? (2 * D_shexp) : D_shexp;
+      bool unused_t64 = false;
       if (!validate_weight_triple(
-              *sg_w, *sg_s, sg_b, sg_expected_rows, H, shared_gu_fmt, resolved_s_gu_fmt)) {
+              *sg_w, *sg_s, sg_b, sg_expected_rows, H, shared_gu_fmt,
+              resolved_s_gu_fmt, /*allow_t64=*/false, unused_t64)) {
         return nullptr;
       }
       if (!shared_fused_gu) {
         uint32_t resolved_su_fmt = 0u;
         if (!validate_weight_triple(
-                *su_w, *su_s, su_b, D_shexp, H, shared_gu_fmt, resolved_su_fmt) ||
+                *su_w, *su_s, su_b, D_shexp, H, shared_gu_fmt,
+                resolved_su_fmt, /*allow_t64=*/false, unused_t64) ||
             resolved_su_fmt != resolved_s_gu_fmt) {
           return nullptr;
         }
       }
       if (!validate_weight_triple(
-              *sd_w, *sd_s, sd_b, H, D_shexp, shared_dn_fmt, resolved_s_dn_fmt)) {
+              *sd_w, *sd_s, sd_b, H, D_shexp, shared_dn_fmt,
+              resolved_s_dn_fmt, /*allow_t64=*/false, unused_t64)) {
         return nullptr;
       }
       if (shared_gate) {
@@ -945,6 +1088,8 @@ extern "C" mlx_array* mlx_qwen4_prefill_moe_fused(
     if (slot_table) flags |= Q4_PF_FLAG_HAS_SLOT_TABLE;
     if (routed_fused_gu) flags |= Q4_PF_FLAG_ROUTED_FUSED_GU;
     if (shared_fused_gu) flags |= Q4_PF_FLAG_SHARED_FUSED_GU;
+    if (routed_gu_t64) flags |= kQ4PfFlagGuT64;
+    if (routed_dn_t64) flags |= kQ4PfFlagDnT64;
 
     Q4PrefillMoeParams p{};
     p.rows = static_cast<uint32_t>(M);

@@ -38,6 +38,7 @@ describe('classifyModel', () => {
     expect(Object.fromEntries(MODEL_CATALOG.map((entry) => [entry.label, classifyModel(entry.label)]))).toEqual({
       'Qwen3.8-27B': 'qwen',
       'Inkling-2-Mini': 'generic',
+      'Qwen4-35B-A3B': 'qwen',
       'Qwen3.8-Flash-Next': 'qwen',
       'Hy4-flash': 'hy',
       'Gemma-4-12B': 'gemma',
@@ -60,6 +61,7 @@ describe('classifyModel', () => {
     ['ornith-7b', 'ornith'],
     ['Agents-A1-35B', 'internscience'],
     ['qwen-agentworld-35b-a3b-gguf', 'qwen'],
+    ['Qwen4-35B-A3B-UD-Q4_K_XL', 'qwen'],
     ['Qwen3.8-Flash-Next-UD-Q4_K_XL', 'qwen'],
     ['Llama-3.2-3B-Instruct-4bit', 'generic'],
   ])('%s is %s', (name, family) => {

@@ -6302,6 +6302,24 @@ pub(crate) fn embedded_gpt2_tokenizer_json(
         )));
     }
 
+    let pre = metadata
+        .get("tokenizer.ggml.pre")
+        .and_then(GgufMetaValue::as_str);
+    let is_qwen4 = pre == Some("qwen4");
+    // Qwen4 GGUFs store its six reasoning/tool XML tags as
+    // GGML_TOKEN_TYPE_CONTROL (3) rather than USER_DEFINED (4). Emit them as
+    // non-special so skip-special decode preserves them for reasoning/tool
+    // parsing, while true control tokens (<|im_start|>, <|im_end|>,
+    // <|endoftext|>, vision/audio, FIM) stay special.
+    const QWEN4_NON_SPECIAL_CONTROL_TAGS: &[&str] = &[
+        "<think>",
+        "</think>",
+        "<tool_call>",
+        "</tool_call>",
+        "<tool_response>",
+        "</tool_response>",
+    ];
+
     let mut vocab = serde_json::Map::new();
     let mut added = Vec::new();
     // `tokenizers` gives an added token absent from the model vocab the next
@@ -6324,26 +6342,30 @@ pub(crate) fn embedded_gpt2_tokenizer_json(
             // USER_DEFINED rows (`<think>`, `</think>`, `<tool_call>`) must
             // survive a skip-special decode, or the reasoning split and the
             // tool-call parser never see them.
-            3 | 4 => added.push(serde_json::json!({
-                "id": id,
-                "content": token,
-                "single_word": false,
-                "lstrip": false,
-                "rstrip": false,
-                "normalized": false,
-                "special": *token_type == 3
-            })),
+            3 | 4 => {
+                let special = *token_type == 3
+                    && !(is_qwen4 && QWEN4_NON_SPECIAL_CONTROL_TAGS.contains(&token.as_str()));
+                added.push(serde_json::json!({
+                    "id": id,
+                    "content": token,
+                    "single_word": false,
+                    "lstrip": false,
+                    "rstrip": false,
+                    "normalized": false,
+                    "special": special
+                }));
+            }
             _ => {}
         }
     }
 
-    let pre_tokenizer = match metadata.get("tokenizer.ggml.pre") {
-        Some(GgufMetaValue::String(pre)) if pre == "joyai-llm" || pre == "hy_v4" => {
+    let pre_tokenizer = match pre {
+        Some("joyai-llm" | "hy_v4") => {
             serde_json::from_str(JOYAI_LLM_PRE_TOKENIZER).map_err(|error| {
                 Error::from_reason(format!("joyai-llm pre-tokenizer JSON: {error}"))
             })?
         }
-        Some(GgufMetaValue::String(pre)) if matches!(pre.as_str(), "inkling2" | "gpt-4o") => {
+        Some("inkling2" | "gpt-4o") => {
             serde_json::from_str(GPT4O_PRE_TOKENIZER).map_err(|error| {
                 Error::from_reason(format!("gpt-4o/inkling2 pre-tokenizer JSON: {error}"))
             })?
@@ -6396,7 +6418,7 @@ pub(crate) fn embedded_gpt2_tokenizer_json(
             "end_of_word_suffix": "",
             "fuse_unk": false,
             "byte_fallback": false,
-            "ignore_merges": false,
+            "ignore_merges": is_qwen4,
             "vocab": vocab,
             "merges": merges
         }
@@ -7198,9 +7220,9 @@ fn native_gguf_entry_is_current(
 /// fresher than this may belong to a concurrent load on another machine's
 /// clock or a writer that has not published its marker yet.
 const NATIVE_GGUF_SWEEP_MIN_AGE: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
-pub(crate) const NATIVE_GGUF_ASSETS_PREFIX: &str = ".mlx-qwen4-assets-v3-";
+pub(crate) const NATIVE_GGUF_ASSETS_PREFIX: &str = ".mlx-qwen4-assets-v4-";
 
-/// `.mlx-qwen4-assets-v3-{identity}`: the identity hashes the prefix with the
+/// `.mlx-qwen4-assets-v4-{identity}`: the identity hashes the prefix with the
 /// source identity, so a `-live-` dir an older sidecar version left under a
 /// reused pid never matches this version's name.
 pub(crate) fn native_gguf_assets_dir_name(source_identity: &str) -> String {
@@ -7270,7 +7292,7 @@ fn native_gguf_pid_dead(_pid: u32) -> bool {
 /// Lock file for a cache object keyed by `key`. Plain entry keys live beside
 /// their `.{key}.lock`; keys that already carry a leading dot (asset
 /// sidecars) append the suffix directly so readers and the sweep agree on one
-/// name — `.mlx-qwen4-assets-v3-{identity}.lock`, never a double dot.
+/// name — `.mlx-qwen4-assets-v4-{identity}.lock`, never a double dot.
 fn native_gguf_lock_name(key: &str) -> String {
     if key.starts_with('.') {
         format!("{key}{NATIVE_GGUF_LOCK_SUFFIX}")
@@ -7468,7 +7490,7 @@ fn native_gguf_try_entry_lock(cache_root: &Path, key: &str) -> Option<Option<fs:
 }
 
 // ── In-use sidecar leases ──────────────────────────────────────────────────
-// A published `.mlx-qwen4-assets-v3-*` dir handed to a loaded model stays in
+// A published `.mlx-qwen4-assets-v4-*` dir handed to a loaded model stays in
 // use for the process lifetime: the model opens `tokenizer.json` lazily on
 // first request, possibly days after `assets_in` returned. The registry and
 // shared flock below keep that live model's directory protected. The registry is the
@@ -10905,6 +10927,150 @@ mod tests {
                 )
                 .unwrap(),
             "r</think><tool_call>x</tool_call>"
+        );
+    }
+
+    #[test]
+    fn embedded_gpt2_tokenizer_qwen4_control_tags_and_ignore_merges() {
+        let mut alphabet: Vec<char> = tokenizers::pre_tokenizers::byte_level::ByteLevel::alphabet()
+            .into_iter()
+            .collect();
+        alphabet.sort_unstable();
+        let mut tokens: Vec<String> = alphabet.iter().map(char::to_string).collect();
+        // Multi-byte vocab entry with NO merge rule "a b" so we can verify
+        // `ignore_merges: true` matches whole vocab words directly.
+        tokens.push("ab".to_string());
+        let mut types = vec![1; tokens.len()];
+        for token in [
+            "<|endoftext|>",
+            "<|im_start|>",
+            "<|im_end|>",
+            "<|vision_start|>",
+            "<|fim_prefix|>",
+            "<tool_call>",
+            "</tool_call>",
+            "<tool_response>",
+            "</tool_response>",
+            "<think>",
+            "</think>",
+        ] {
+            tokens.push(token.to_string());
+            types.push(3); // GGML_TOKEN_TYPE_CONTROL — matches Qwen4-35B-A3B GGUF
+        }
+        let make_metadata = |pre: &str| {
+            HashMap::from([
+                (
+                    "tokenizer.ggml.model".to_string(),
+                    GgufMetaValue::String("gpt2".to_string()),
+                ),
+                (
+                    "tokenizer.ggml.pre".to_string(),
+                    GgufMetaValue::String(pre.to_string()),
+                ),
+                (
+                    "tokenizer.ggml.tokens".to_string(),
+                    GgufMetaValue::ArrayString(tokens.clone()),
+                ),
+                (
+                    "tokenizer.ggml.token_type".to_string(),
+                    GgufMetaValue::ArrayI32(types.clone()),
+                ),
+                (
+                    "tokenizer.ggml.merges".to_string(),
+                    GgufMetaValue::ArrayString(Vec::new()),
+                ),
+            ])
+        };
+
+        let qwen4_json = embedded_gpt2_tokenizer_json(&make_metadata("qwen4"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(qwen4_json["model"]["ignore_merges"], true);
+
+        let flags: HashMap<&str, bool> = qwen4_json["added_tokens"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| {
+                (
+                    t["content"].as_str().unwrap(),
+                    t["special"].as_bool().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            flags,
+            HashMap::from([
+                ("<|endoftext|>", true),
+                ("<|im_start|>", true),
+                ("<|im_end|>", true),
+                ("<|vision_start|>", true),
+                ("<|fim_prefix|>", true),
+                ("<tool_call>", false),
+                ("</tool_call>", false),
+                ("<tool_response>", false),
+                ("</tool_response>", false),
+                ("<think>", false),
+                ("</think>", false),
+            ])
+        );
+
+        let qwen4_tok =
+            tokenizers::Tokenizer::from_bytes(serde_json::to_vec(&qwen4_json).unwrap()).unwrap();
+        let id = |tok: &tokenizers::Tokenizer, s: &str| tok.token_to_id(s).unwrap();
+        for tag in [
+            "<think>",
+            "</think>",
+            "<tool_call>",
+            "</tool_call>",
+            "<tool_response>",
+            "</tool_response>",
+        ] {
+            let ids = qwen4_tok.encode(tag, false).unwrap().get_ids().to_vec();
+            assert_eq!(ids.len(), 1, "{tag} must encode as a single token");
+            assert_eq!(
+                qwen4_tok.decode(&ids, true).unwrap(),
+                tag,
+                "{tag} must survive skip-special decode"
+            );
+        }
+        for special in [
+            "<|endoftext|>",
+            "<|im_start|>",
+            "<|im_end|>",
+            "<|vision_start|>",
+            "<|fim_prefix|>",
+        ] {
+            assert_eq!(
+                qwen4_tok.decode(&[id(&qwen4_tok, special)], true).unwrap(),
+                "",
+                "{special} must stay special"
+            );
+        }
+        // `ignore_merges: true` emits the direct vocab entry "ab" without a merge.
+        assert_eq!(
+            qwen4_tok.encode("ab", false).unwrap().get_ids(),
+            &[id(&qwen4_tok, "ab")]
+        );
+
+        // Non-qwen4 pre-tokenizers keep `ignore_merges: false` and all CONTROL
+        // tokens special (unchanged behavior).
+        let qwen35_json = embedded_gpt2_tokenizer_json(&make_metadata("qwen35"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(qwen35_json["model"]["ignore_merges"], false);
+        for token in qwen35_json["added_tokens"].as_array().unwrap() {
+            assert!(
+                token["special"].as_bool().unwrap(),
+                "non-qwen4 CONTROL token {:?} must remain special",
+                token["content"]
+            );
+        }
+        let qwen35_tok =
+            tokenizers::Tokenizer::from_bytes(serde_json::to_vec(&qwen35_json).unwrap()).unwrap();
+        assert_eq!(
+            qwen35_tok.encode("ab", false).unwrap().get_ids(),
+            &[id(&qwen35_tok, "a"), id(&qwen35_tok, "b")]
         );
     }
 

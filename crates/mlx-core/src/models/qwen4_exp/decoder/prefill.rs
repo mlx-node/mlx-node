@@ -92,7 +92,7 @@ impl Decoder {
         allow_tiled: bool,
     ) -> usize {
         let mut window = self.prefill_slice_size().max(1);
-        if !self.scope.is_empty() {
+        if self.in_mtp() {
             window = window.min(super::super::MAX_PREFILL_CHUNK);
         }
         let budget = match (self.host_prefill_scratch, self.planned_scratch) {
@@ -154,6 +154,7 @@ impl Decoder {
         }
         self.rotary_tables.get_mut().clear();
         *self.rotary_cos_sin_cache.borrow_mut() = None;
+        *self.sparse_qsa_meta_cache.borrow_mut() = None;
         let started = std::time::Instant::now();
         let result = self.count_prefill(|decoder| {
             decoder.prefill_group_with_device_routes(
@@ -166,6 +167,7 @@ impl Decoder {
         });
         self.rotary_tables.get_mut().clear();
         *self.rotary_cos_sin_cache.borrow_mut() = None;
+        *self.sparse_qsa_meta_cache.borrow_mut() = None;
         if result.is_err() {
             if let Some(adapter) = &mut self.paged {
                 super::super::paged::drain_paged_writes_before_release(adapter);
@@ -233,7 +235,7 @@ impl Decoder {
             let need = 22_400 * suffix as u64
                 + super::super::memory::prefill_scratch(
                     &self.config,
-                    self.prefill_chunk_size,
+                    slice.max(super::super::MAX_PREFILL_CHUNK),
                     self.context_window,
                 )
                 + super::super::memory::DIRECT_TURN_FLOOR;
@@ -338,7 +340,7 @@ impl Decoder {
             }
             let balance_tail = crate::accelerator::cuda_ops_available()
                 && self.weights.plan.direct
-                && self.scope.is_empty()
+                && !self.in_mtp()
                 && super::super::cuda_qwen4_fast_enabled();
             let mut logits = None;
             let mut start = 0;
@@ -387,6 +389,7 @@ impl Decoder {
         let total: usize = rows.iter().sum();
         self.rotary_tables.get_mut().clear();
         *self.rotary_cos_sin_cache.borrow_mut() = None;
+        *self.sparse_qsa_meta_cache.borrow_mut() = None;
         self.rotary_tables.get_mut().reserve(windows.len());
         if windows.len() > 1 {
             // Writes a failed turn left lazy would otherwise ride on this
@@ -410,6 +413,7 @@ impl Decoder {
         });
         self.rotary_tables.get_mut().clear();
         *self.rotary_cos_sin_cache.borrow_mut() = None;
+        *self.sparse_qsa_meta_cache.borrow_mut() = None;
         let logits = match result {
             Ok(logits) => logits,
             Err(error) => {
@@ -643,6 +647,11 @@ impl Decoder {
                     && crate::engine::persistence::compiled_forward_backend_available()));
         let mut routed = Vec::new();
         let mut inputs = Vec::new();
+        let mut mix_taps = if self.needs_next_mix_tap(i) {
+            Vec::with_capacity(windows.len())
+        } else {
+            Vec::new()
+        };
         for (w, tokens_w) in windows.iter().enumerate() {
             if group {
                 if w > 0 {
@@ -669,7 +678,7 @@ impl Decoder {
             } else {
                 None
             };
-            let (stream, normed) = self.attention_matrix_for_mlp_with_norm(
+            let (stream, normed, mixed_tap) = self.attention_matrix_for_mlp_with_norm(
                 &input,
                 tokens_w,
                 i,
@@ -677,6 +686,9 @@ impl Decoder {
                 true,
                 carried_in.as_ref(),
             )?;
+            if let Some(mixed) = mixed_tap {
+                mix_taps.push(mixed);
+            }
             if !union {
                 let (next_stream, next_norm) = self.mlp_matrix_for_attention_next(
                     &stream,
@@ -699,6 +711,14 @@ impl Decoder {
             let ids = selected.to_uint32()?.to_vec();
             routed.push((stream, gate, selected));
             inputs.push((mixed, ids, scores));
+        }
+        if !mix_taps.is_empty() {
+            let concat_mix = if mix_taps.len() == 1 {
+                mix_taps.remove(0)
+            } else {
+                MxArray::concatenate_many(mix_taps.iter().collect(), Some(1))?
+            };
+            self.tap_layer_mix(i, &concat_mix)?;
         }
         if !union {
             return Ok(());
@@ -1259,6 +1279,7 @@ impl Decoder {
         let _cuda_graphs_guard = Self::cuda_prefill_graphs_guard(run.tokens.len() > 16);
         self.rotary_tables.get_mut().clear();
         *self.rotary_cos_sin_cache.borrow_mut() = None;
+        *self.sparse_qsa_meta_cache.borrow_mut() = None;
         self.paged_chunk_start = run.start;
         self.resume_taps(run.running_taps.take());
 
@@ -1375,6 +1396,7 @@ impl Decoder {
 
         self.rotary_tables.get_mut().clear();
         *self.rotary_cos_sin_cache.borrow_mut() = None;
+        *self.sparse_qsa_meta_cache.borrow_mut() = None;
         if result.is_err() {
             if let Some(adapter) = &mut self.paged {
                 super::super::paged::drain_paged_writes_before_release(adapter);

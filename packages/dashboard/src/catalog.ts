@@ -273,8 +273,13 @@ function crossPlatformSiblingIds(build: CatalogBuild, platform: NodeJS.Platform)
   const hfRepo = catalogBuildRepo(build, platform);
   const ids = new Set<string>();
   for (const candidate of MODEL_CATALOG) {
+    const entrySupported = catalogSupportedOnPlatform(candidate, platform);
     for (const other of candidate.builds) {
-      if (other !== build && !catalogSupportedOnPlatform(other, platform) && other.hfRepo === hfRepo) {
+      if (
+        other !== build &&
+        (!entrySupported || !catalogSupportedOnPlatform(other, platform)) &&
+        other.hfRepo === hfRepo
+      ) {
         ids.add(other.id);
       }
     }
@@ -338,7 +343,9 @@ function buildWithState(
     // The folder is the build it HOLDS, never the build its name suggests: a
     // marker names only the repository, and multiple builds on this platform share it.
     const holds = (name: string): boolean => holdsBuild(modelsDir, name, build, family, configless !== undefined, true);
-    const siblings = MODEL_CATALOG.flatMap((candidate) => candidate.builds).filter(
+    const siblings = MODEL_CATALOG.flatMap((candidate) =>
+      catalogSupportedOnPlatform(candidate, platform) ? candidate.builds : [],
+    ).filter(
       (other) =>
         other !== build && catalogSupportedOnPlatform(other, platform) && catalogBuildRepo(other, platform) === hfRepo,
     );
@@ -412,7 +419,13 @@ function draftWithState(
   entry: CatalogEntry,
   platform: NodeJS.Platform = process.platform,
 ): CatalogDraftItem | undefined {
-  if (entry.draft === undefined || !catalogSupportedOnPlatform(entry.draft, platform)) return undefined;
+  if (
+    entry.draft === undefined ||
+    !catalogSupportedOnPlatform(entry, platform) ||
+    !catalogSupportedOnPlatform(entry.draft, platform)
+  ) {
+    return undefined;
+  }
   const draftSlug = catalogDraftSlug(entry.draft);
   const canonicalDraftDir = join(modelsDir, draftSlug);
   let found: string | undefined;
@@ -425,14 +438,14 @@ function draftWithState(
         modelsDir,
       );
       // `findDFlash2Draft` falls back to bundled DSpark files for `inkling2`; only a real companion counts here.
-      if (candidate !== undefined && isDraftCompanion(candidate, entry.ggufFamily)) {
+      if (candidate !== undefined && isDraftCompanion(candidate, entry.ggufFamily, entry.draft.hfRepo)) {
         found = candidate;
         break;
       }
     }
   }
   const draftDir = found ?? canonicalDraftDir;
-  const draftPresent = isModelPresent(draftDir) && isDraftCompanion(draftDir, entry.ggufFamily);
+  const draftPresent = isModelPresent(draftDir) && isDraftCompanion(draftDir, entry.ggufFamily, entry.draft.hfRepo);
   const draftInstalled = draftPresent && draftDir === canonicalDraftDir && isModelInstalled(draftDir);
   const draftBlocker = blockerAt(
     canonicalDraftDir,
@@ -453,26 +466,33 @@ function draftWithState(
 }
 
 /**
- * The full catalog with each platform-supported build tagged by its install folder and that folder's state under
- * `modelsDir`. Hidden and entry-level platform-restricted entries are retained here (the UI decides what to show via
- * `offeredOnHost`), while build-level `platforms` are filtered for `platform` so `builds[0]` and every selectable
- * build match `catalogTargets(platform)`.
+ * The catalog entries supported on `platform`, with each platform-supported build tagged by its install folder and that
+ * folder's state under `modelsDir`. Hidden entries are retained here (the UI decides what to show via `offeredOnHost`),
+ * while entry-level and build-level `platforms` are filtered for `platform` so `builds[0]`, every selectable build,
+ * and every companion draft match `catalogTargets(platform)`.
  */
 export function catalogWithState(modelsDir: string, platform: NodeJS.Platform = process.platform): CatalogItem[] {
   const downloaded = downloadedRepos(modelsDir);
-  return MODEL_CATALOG.map((entry) => ({
-    label: entry.label,
-    description: entry.description,
-    category: entry.category ?? 'chat',
-    ...(entry.minMemoryGb !== undefined ? { minMemoryGb: entry.minMemoryGb } : {}),
-    ...(entry.isDefault !== undefined ? { isDefault: entry.isDefault } : {}),
-    ...(entry.hidden !== undefined ? { hidden: entry.hidden } : {}),
-    ...(entry.platforms !== undefined ? { platforms: entry.platforms } : {}),
-    builds: entry.builds
+  return MODEL_CATALOG.flatMap((entry) => {
+    if (!catalogSupportedOnPlatform(entry, platform)) return [];
+    const builds = entry.builds
       .filter((build) => catalogSupportedOnPlatform(build, platform))
-      .map((build) => buildWithState(modelsDir, entry, build, downloaded, platform)),
-    draft: draftWithState(modelsDir, entry, platform),
-  }));
+      .map((build) => buildWithState(modelsDir, entry, build, downloaded, platform));
+    if (builds.length === 0) return [];
+    return [
+      {
+        label: entry.label,
+        description: entry.description,
+        category: entry.category ?? 'chat',
+        ...(entry.minMemoryGb !== undefined ? { minMemoryGb: entry.minMemoryGb } : {}),
+        ...(entry.isDefault !== undefined ? { isDefault: entry.isDefault } : {}),
+        ...(entry.hidden !== undefined ? { hidden: entry.hidden } : {}),
+        ...(entry.platforms !== undefined ? { platforms: entry.platforms } : {}),
+        builds,
+        draft: draftWithState(modelsDir, entry, platform),
+      },
+    ];
+  });
 }
 
 /** The blocker of the catalog build or draft that installs to `slug`, read the same way the card reads it. */

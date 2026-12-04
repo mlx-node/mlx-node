@@ -113,6 +113,12 @@ export function readModelChatTemplateSync(modelPath: string): string | undefined
     } catch {
       ggufMetadata = undefined;
     }
+    if (ggufMetadata?.architecture === 'qwen4exp') {
+      // Native `Qwen4ExpModel::load` (`qwen4_exp/gguf.rs::assets_in`) always
+      // builds its tokenizer and chat template strictly from embedded GGUF
+      // metadata and ignores adjacent tokenizer sidecars.
+      return ggufMetadata.hasEmbeddedGpt2Tokenizer === true ? ggufMetadata.chatTemplate : undefined;
+    }
     if (
       ggufMetadata?.hasEmbeddedGpt2Tokenizer === true &&
       ggufMetadata.chatTemplate !== undefined &&

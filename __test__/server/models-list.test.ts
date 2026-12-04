@@ -133,6 +133,53 @@ describe('GET /v1/models: thinking levels', () => {
     expect('reasoningEfforts' in on.get('loaded')!).toBe(false);
     expect('reasoningEfforts' in off.get('q35-loaded')!).toBe(false);
   });
+
+  it('omits medium from reasoningEfforts for 4-level Qwen4-35B-A3B rows while keeping 5-level Flash-Next rows intact', async () => {
+    const qwen4Rows: PublicModelEntry[] = [
+      row('Qwen4-35B-A3B-UD-Q4_K_XL', {
+        api_backend: 'messages',
+        model_family: 'qwen4_exp',
+        reasoning_efforts: [
+          { value: 'none', label: 'Off' },
+          { value: 'low', label: 'Low' },
+          { value: 'high', label: 'High', default: true },
+          { value: 'xhigh', label: 'X-High' },
+        ],
+      }),
+      row('Qwen3.8-Flash-Next-UD-Q4_K_XL', {
+        api_backend: 'messages',
+        model_family: 'qwen4_exp',
+        reasoning_efforts: [
+          { value: 'none', label: 'Off' },
+          { value: 'low', label: 'Low' },
+          { value: 'medium', label: 'Medium' },
+          { value: 'high', label: 'High' },
+          { value: 'xhigh', label: 'X-High', default: true },
+        ],
+      }),
+      row('qwen4-bare', {
+        api_backend: 'messages',
+        model_family: 'qwen4_exp',
+      }),
+    ];
+    const data = dataOf(await listOf({ thinkingLevels: true }, () => qwen4Rows));
+    const byId = new Map(data.map((entry) => [entry.id, entry]));
+
+    expect(byId.get('Qwen4-35B-A3B-UD-Q4_K_XL')!.reasoningEfforts).toEqual([
+      { value: 'none', label: 'Off' },
+      { value: 'low', label: 'Low' },
+      { value: 'high', label: 'High', default: true },
+      { value: 'max', label: 'Max' },
+    ]);
+    expect(agentReads(byId.get('Qwen4-35B-A3B-UD-Q4_K_XL')!.reasoningEfforts).map((o) => o.value)).toEqual([
+      'none',
+      'low',
+      'high',
+      'max',
+    ]);
+    expect(byId.get('Qwen3.8-Flash-Next-UD-Q4_K_XL')!.reasoningEfforts).toEqual(reasoningEffortsFor('qwen4_exp'));
+    expect(byId.get('qwen4-bare')!.reasoningEfforts).toEqual(reasoningEffortsFor('qwen4_exp'));
+  });
 });
 
 describe('GET /v1/models: the host option', () => {

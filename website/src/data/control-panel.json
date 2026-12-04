@@ -18153,6 +18153,46 @@
         }
       },
       {
+        "label": "Qwen4-35B-A3B",
+        "description": "35B MoE (3B active) with vision and DFlash2 draft, 1M context · streams Engram from SSD",
+        "category": "chat",
+        "minMemoryGb": 32,
+        "platforms": ["darwin"],
+        "builds": [
+          {
+            "id": "UD-Q4_K_XL",
+            "hfRepo": "unsloth/Qwen4-35B-A3B-GGUF",
+            "sizeGb": 37.1,
+            "source": "Unsloth GGUF",
+            "included": "Vision and MTP fallback included · Engram streams from SSD",
+            "assetsRepo": "Qwen/Qwen4-35B-A3B",
+            "slug": "qwen4-35b-a3b-gguf",
+            "installed": false,
+            "present": false,
+            "heldBy": null,
+            "blockedByForeignDir": false,
+            "blocker": null,
+            "localRevision": null,
+            "localAssetsRepo": null,
+            "localAssetsRevision": null,
+            "located": null,
+            "listed": false
+          }
+        ],
+        "draft": {
+          "label": "Qwen4-35B-A3B DFlash2",
+          "hfRepo": "RadixArk/Qwen4-35B-A3B-Dflash2",
+          "sizeGb": 0.79,
+          "autoInstall": true,
+          "slug": "qwen4-35b-a3b-dflash2",
+          "present": false,
+          "installed": false,
+          "blockedByForeignDir": false,
+          "blocker": null,
+          "localRevision": null
+        }
+      },
+      {
         "label": "Qwen3.8-Flash-Next",
         "description": "125B MoE, 512 experts streamed from SSD",
         "category": "chat",

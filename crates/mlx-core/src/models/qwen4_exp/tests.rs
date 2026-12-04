@@ -6809,7 +6809,7 @@ fn reference_prefill_router_preserves_probability_order_and_scores() {
             }
         }
     }
-    let x = MxArray::zeros(&[1, 1025, 512], Some(DType::BFloat16)).unwrap();
+    let x = MxArray::zeros(&[1, 4097, 512], Some(DType::BFloat16)).unwrap();
     let (mut ids, mut scores) = (std::ptr::null_mut(), std::ptr::null_mut());
     assert!(!unsafe { mlx_sys::mlx_qwen4_prefill_routes(x.as_raw_ptr(), &mut ids, &mut scores) });
     assert!(ids.is_null() && scores.is_null());
@@ -12726,6 +12726,3035 @@ fn cuda_shared_rolling_bf16_checkpoint_survives_peer_abort_and_advance_until_las
         assert!(
             inner.prefix_states.store.get(cp_32).is_none(),
             "cp_32 must be removed from store once no turn references it"
+        );
+    }
+}
+
+// === Qwen4-35B-A3B: qwen4_moe config, native 1M context, fused GGUF weights, inline MTP ===
+
+fn encode_q8_0_matrix(values: &[f32]) -> Vec<u8> {
+    assert_eq!(values.len() % 32, 0, "Q8_0 requires width multiple of 32");
+    let mut out = Vec::with_capacity((values.len() / 32) * 34);
+    for block in values.as_chunks::<32>().0 {
+        let max_abs = block.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+        let scale = if max_abs == 0.0 {
+            0.0f32
+        } else {
+            max_abs / 127.0
+        };
+        let d_f16 = half::f16::from_f32(scale);
+        let d = d_f16.to_f32();
+        out.extend_from_slice(&d_f16.to_bits().to_le_bytes());
+        let inv = if d == 0.0 { 0.0 } else { 1.0 / d };
+        for &v in block {
+            let q = (v * inv).round().clamp(-127.0, 127.0) as i8;
+            out.push(q as u8);
+        }
+    }
+    out
+}
+
+fn make_q5k_bytes(rows: usize, width: usize, seed: u64) -> Vec<u8> {
+    assert_eq!(width % 256, 0, "Q5_K requires width multiple of 256");
+    let blocks = rows * (width / 256);
+    let mut out = Vec::with_capacity(blocks * 176);
+    let mut state = seed;
+    let mut next_u8 = || -> u8 {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (state >> 56) as u8
+    };
+    for b in 0..blocks {
+        let d = half::f16::from_f32(0.01 + ((b % 7) as f32) * 0.002);
+        let dmin = half::f16::from_f32(0.005 + ((b % 5) as f32) * 0.001);
+        out.extend_from_slice(&d.to_bits().to_le_bytes());
+        out.extend_from_slice(&dmin.to_bits().to_le_bytes());
+        for _ in 0..172 {
+            out.push(next_u8());
+        }
+    }
+    out
+}
+
+#[test]
+fn qwen4_moe_config_and_native_1m_context() {
+    let base: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(fixture().join("bf16/paged/config.json")).unwrap())
+            .unwrap();
+    for model_type in ["qwen4_moe", "qwen4_moe_text"] {
+        let mut raw = base.clone();
+        raw["model_type"] = serde_json::json!(model_type);
+        raw["text_config"]["max_position_embeddings"] = serde_json::json!(1_048_576);
+        let mut cfg = config::Config::parse(&raw).unwrap();
+        assert_eq!(cfg.max_position_embeddings, 1_048_576);
+        let parsed =
+            crate::nn::rope_scaling::max_context_option("Qwen4Exp", Some(1_048_576)).unwrap();
+        assert_eq!(parsed, Some(1_048_576));
+        load_plan::serve_context("Qwen4Exp", &mut cfg, parsed).unwrap();
+        assert!(!cfg.rope_scaling.yarn());
+        assert_eq!(cfg.served_context_tokens(), 1_048_576);
+        let err = load_plan::serve_context("Qwen4Exp", &mut cfg, Some(1_048_577)).unwrap_err();
+        assert!(
+            err.reason.contains("1048576"),
+            "unexpected error for >1M context: {}",
+            err.reason
+        );
+    }
+    let mut bad = base;
+    bad["model_type"] = serde_json::json!("qwen4_unknown");
+    assert!(config::Config::parse(&bad).is_err());
+}
+
+#[test]
+fn qwen4exp_gguf_config_with_block_count_41_and_inline_mtp_40() {
+    use crate::utils::gguf::{GgufMetaValue, GgufTensorType};
+    use crate::utils::gguf_test_fixtures::build_minimal_gguf;
+
+    let root = std::env::temp_dir().join(format!("qwen4-blk41-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&root).unwrap();
+
+    let mut ratios = Vec::with_capacity(41);
+    for _ in 0..10 {
+        ratios.extend([0u32, 0, 0, 4]);
+    }
+    ratios.push(4);
+    assert_eq!(ratios.len(), 41);
+
+    let base_meta = |nextn: u32| -> Vec<(&str, GgufMetaValue)> {
+        vec![
+            (
+                "general.architecture",
+                GgufMetaValue::String("qwen4exp".into()),
+            ),
+            ("qwen4exp.embedding_length", GgufMetaValue::Uint32(32)),
+            ("qwen4exp.block_count", GgufMetaValue::Uint32(41)),
+            (
+                "qwen4exp.nextn_predict_layers",
+                GgufMetaValue::Uint32(nextn),
+            ),
+            ("qwen4exp.attention.head_count", GgufMetaValue::Uint32(4)),
+            ("qwen4exp.attention.head_count_kv", GgufMetaValue::Uint32(2)),
+            ("qwen4exp.attention.key_length", GgufMetaValue::Uint32(32)),
+            ("qwen4exp.expert_count", GgufMetaValue::Uint32(4)),
+            ("qwen4exp.expert_used_count", GgufMetaValue::Uint32(2)),
+            (
+                "qwen4exp.expert_feed_forward_length",
+                GgufMetaValue::Uint32(16),
+            ),
+            (
+                "qwen4exp.expert_shared_feed_forward_length",
+                GgufMetaValue::Uint32(16),
+            ),
+            ("qwen4exp.ssm.group_count", GgufMetaValue::Uint32(2)),
+            ("qwen4exp.ssm.time_step_rank", GgufMetaValue::Uint32(4)),
+            ("qwen4exp.ssm.state_size", GgufMetaValue::Uint32(8)),
+            ("qwen4exp.ssm.inner_size", GgufMetaValue::Uint32(32)),
+            ("qwen4exp.ssm.conv_kernel", GgufMetaValue::Uint32(4)),
+            ("qwen4exp.hyper_connection.count", GgufMetaValue::Uint32(4)),
+            (
+                "qwen4exp.hyper_connection.low_rank",
+                GgufMetaValue::Uint32(8),
+            ),
+            ("qwen4exp.context_length", GgufMetaValue::Uint32(1_048_576)),
+            ("qwen4exp.full_attention_interval", GgufMetaValue::Uint32(4)),
+            (
+                "qwen4exp.attention.indexer.head_count",
+                GgufMetaValue::Uint32(2),
+            ),
+            (
+                "qwen4exp.attention.indexer.key_length",
+                GgufMetaValue::Uint32(16),
+            ),
+            ("qwen4exp.attention.indexer.top_k", GgufMetaValue::Uint32(8)),
+            (
+                "qwen4exp.attention.compress_ratios",
+                GgufMetaValue::ArrayU32(ratios.clone()),
+            ),
+            (
+                "qwen4exp.attention.layer_norm_rms_epsilon",
+                GgufMetaValue::Float32(1e-6),
+            ),
+            ("qwen4exp.rope.dimension_count", GgufMetaValue::Uint32(8)),
+            ("qwen4exp.rope.freq_base", GgufMetaValue::Float32(1e7)),
+            ("qwen4exp.ple.layers", GgufMetaValue::ArrayU32(vec![1])),
+            ("qwen4exp.ple.conv_kernel", GgufMetaValue::Uint32(4)),
+            ("qwen4exp.ple.ngram_size", GgufMetaValue::Uint32(3)),
+            ("qwen4exp.ple.heads_per_ngram", GgufMetaValue::Uint32(2)),
+            ("qwen4exp.ple.eos_token_id", GgufMetaValue::Uint32(2)),
+            (
+                "qwen4exp.ple.head_vocab_sizes",
+                GgufMetaValue::ArrayU32(vec![19, 19, 19, 19]),
+            ),
+        ]
+    };
+
+    let tok_bytes = vec![0u8; 64 * 32 * 4];
+    let ple_bytes = vec![0u8; 76 * 8 * 4];
+    let eh_bytes = vec![0u8; 32 * 64 * 4];
+    let q5k_hc_bytes = make_q5k_bytes(12, 256, 7);
+    let q5k_exp_bytes = make_q5k_bytes(2 * 4, 256, 13);
+
+    // 1. With inline blk.40 tensors (including Q5_K hc_attn_down_inject + Q5_K experts).
+    let with_mtp = root.join("with_mtp.gguf");
+    let meta1 = base_meta(1);
+    std::fs::write(
+        &with_mtp,
+        build_minimal_gguf(
+            &meta1,
+            &[
+                (
+                    "token_embd.weight",
+                    &[32, 64],
+                    GgufTensorType::F32,
+                    &tok_bytes,
+                ),
+                (
+                    "per_layer_token_embd.weight",
+                    &[8, 76],
+                    GgufTensorType::F32,
+                    &ple_bytes,
+                ),
+                (
+                    "blk.40.nextn.eh_proj.weight",
+                    &[64, 32],
+                    GgufTensorType::F32,
+                    &eh_bytes,
+                ),
+                (
+                    "blk.40.hc_attn_down_inject.weight",
+                    &[256, 12],
+                    GgufTensorType::Q5K,
+                    &q5k_hc_bytes,
+                ),
+                (
+                    "blk.40.ffn_gate_exps.weight",
+                    &[256, 4, 2],
+                    GgufTensorType::Q5K,
+                    &q5k_exp_bytes,
+                ),
+                (
+                    "blk.40.ffn_up_exps.weight",
+                    &[256, 4, 2],
+                    GgufTensorType::Q5K,
+                    &q5k_exp_bytes,
+                ),
+                (
+                    "blk.40.ffn_down_exps.weight",
+                    &[256, 4, 2],
+                    GgufTensorType::Q5K,
+                    &q5k_exp_bytes,
+                ),
+            ],
+        ),
+    )
+    .unwrap();
+
+    let mut store = weights::Store::open_fixture(&with_mtp, None).unwrap();
+    assert_eq!(store.inline_mtp_block, Some(40));
+    let cfg = gguf::config(&store).unwrap();
+    assert_eq!(cfg.num_hidden_layers, 40);
+    assert_eq!(cfg.layer_types.len(), 40);
+    assert_eq!(cfg.max_position_embeddings, 1_048_576);
+    assert!(cfg.linear(0) && cfg.linear(1) && cfg.linear(2) && !cfg.linear(3));
+    assert!(cfg.linear(38) && !cfg.linear(39));
+
+    // Q5_K blk.40.hc_attn_down_inject split cleanly into down [8, 256] + inject [4, 256].
+    assert!(
+        !store
+            .tensors
+            .contains_key("blk.40.hc_attn_down_inject.weight")
+    );
+    assert_eq!(
+        store
+            .descriptor("blk.40.hc_attn_down.weight")
+            .unwrap()
+            .shape,
+        vec![8, 256]
+    );
+    assert_eq!(
+        store
+            .descriptor("blk.40.hc_attn_inject.weight")
+            .unwrap()
+            .shape,
+        vec![4, 256]
+    );
+    // Demand reads on the split Q5_K descriptors succeed without hot banks.
+    assert_eq!(
+        store
+            .dense("blk.40.hc_attn_down.weight")
+            .unwrap()
+            .shape()
+            .unwrap()
+            .as_ref(),
+        &[8, 256]
+    );
+    assert_eq!(
+        store
+            .dense("blk.40.hc_attn_inject.weight")
+            .unwrap()
+            .shape()
+            .unwrap()
+            .as_ref(),
+        &[4, 256]
+    );
+
+    // Auxiliary isolation: blk.40.* excluded from trunk hot_bytes, projection banks, and direct sets.
+    assert!(store.is_auxiliary("blk.40.nextn.eh_proj.weight"));
+    assert!(store.is_auxiliary("blk.40.hc_attn_down.weight"));
+    assert!(store.is_auxiliary("blk.40.ffn_gate_exps.weight"));
+    assert!(!store.is_auxiliary("blk.39.ffn_gate_exps.weight"));
+    assert_eq!(store.hot_bytes().unwrap(), 0);
+
+    // Native Q5_K MTP expert banks install without re-quantizing to affine Q8_0.
+    let est = store.mtp_bank_estimate().unwrap();
+    let built = store.prepare_fixture_mtp_expert_banks().unwrap();
+    assert!(built > 0);
+    assert_eq!(built, est);
+    assert_eq!(store.mtp_bank_bytes().unwrap(), built);
+    let gate_bank = store.resident_bank("blk.40.ffn_gate_exps.weight").unwrap();
+    assert_eq!(gate_bank.mode, "q5k");
+    assert_eq!(gate_bank.bits, 5);
+    assert_eq!(gate_bank.group, 32);
+
+    // 2. Stripped GGUF (metadata block_count=41, nextn=1, no blk.40.* tensors): valid text-only.
+    let stripped = root.join("stripped.gguf");
+    std::fs::write(
+        &stripped,
+        build_minimal_gguf(
+            &meta1,
+            &[
+                (
+                    "token_embd.weight",
+                    &[32, 64],
+                    GgufTensorType::F32,
+                    &tok_bytes,
+                ),
+                (
+                    "per_layer_token_embd.weight",
+                    &[8, 76],
+                    GgufTensorType::F32,
+                    &ple_bytes,
+                ),
+            ],
+        ),
+    )
+    .unwrap();
+    let stripped_store = weights::Store::open_fixture(&stripped, None).unwrap();
+    assert_eq!(stripped_store.inline_mtp_block, None);
+    let stripped_cfg = gguf::config(&stripped_store).unwrap();
+    assert_eq!(stripped_cfg.num_hidden_layers, 40);
+    assert!(!auxiliary::validate_mtp(&stripped_store, &stripped_cfg).unwrap());
+
+    // 3. Unsupported nextn_predict_layers = 2 is rejected.
+    let bad_nextn = root.join("bad_nextn.gguf");
+    let meta2 = base_meta(2);
+    std::fs::write(
+        &bad_nextn,
+        build_minimal_gguf(
+            &meta2,
+            &[(
+                "token_embd.weight",
+                &[32, 64],
+                GgufTensorType::F32,
+                &tok_bytes,
+            )],
+        ),
+    )
+    .unwrap();
+    assert!(weights::Store::open_fixture(&bad_nextn, None).is_err());
+
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn qwen4_fused_gguf_weights_split_order_and_forward_parity() {
+    use crate::array::DType;
+    use crate::utils::gguf::{GgufMetaValue, GgufTensorType, parse_gguf};
+    use crate::utils::gguf_test_fixtures::build_minimal_gguf;
+
+    let root = std::env::temp_dir().join(format!("qwen4-fused-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&root).unwrap();
+
+    // Part A: 64-aligned Q8_0 hc_attn_down_inject ([68, 128]) splits into
+    // Tiled64-eligible down ([64, 128]) + dense BF16 inject ([4, 128]).
+    let hc_rows_down = 64usize;
+    let hc_rows_inj = 4usize;
+    let hc_width = 128usize;
+    let down_f32: Vec<f32> = (0..hc_rows_down * hc_width)
+        .map(|i| ((i % 29) as f32 - 14.0) * 0.03)
+        .collect();
+    let inj_f32: Vec<f32> = (0..hc_rows_inj * hc_width)
+        .map(|i| ((i % 19) as f32 - 9.0) * 0.05)
+        .collect();
+    let mut fused_hc_q8 = encode_q8_0_matrix(&down_f32);
+    fused_hc_q8.extend_from_slice(&encode_q8_0_matrix(&inj_f32));
+    let hc_path = root.join("hc_split.gguf");
+    std::fs::write(
+        &hc_path,
+        build_minimal_gguf(
+            &[
+                (
+                    "general.architecture",
+                    GgufMetaValue::String("qwen4exp".into()),
+                ),
+                ("qwen4exp.hyper_connection.count", GgufMetaValue::Uint32(4)),
+                (
+                    "qwen4exp.hyper_connection.low_rank",
+                    GgufMetaValue::Uint32(64),
+                ),
+            ],
+            &[(
+                "blk.0.hc_attn_down_inject.weight",
+                &[hc_width as u64, (hc_rows_down + hc_rows_inj) as u64],
+                GgufTensorType::Q8_0,
+                &fused_hc_q8,
+            )],
+        ),
+    )
+    .unwrap();
+    let mut hc_store = weights::Store::open_fixture(&hc_path, None).unwrap();
+    assert!(
+        !hc_store
+            .tensors
+            .contains_key("blk.0.hc_attn_down_inject.weight")
+    );
+    assert_eq!(
+        hc_store
+            .descriptor("blk.0.hc_attn_down.weight")
+            .unwrap()
+            .shape,
+        vec![64, 128]
+    );
+    assert_eq!(
+        hc_store
+            .descriptor("blk.0.hc_attn_inject.weight")
+            .unwrap()
+            .shape,
+        vec![4, 128]
+    );
+    // Demand read before prepare_fixture_hot matches source values.
+    let uncached_inj = hc_store
+        .dense("blk.0.hc_attn_inject.weight")
+        .unwrap()
+        .astype(DType::Float32)
+        .unwrap()
+        .to_float32()
+        .unwrap();
+    for (&got, &want) in uncached_inj.iter().zip(inj_f32.iter()) {
+        assert!((got - want).abs() < 0.02, "got={got} want={want}");
+    }
+    hc_store.prepare_fixture_hot().unwrap();
+    let inj_bank = hc_store
+        .resident_bank("blk.0.hc_attn_inject.weight")
+        .unwrap();
+    assert!(
+        inj_bank.bf16_matrix().unwrap().is_some(),
+        "quantized hc_*_inject must be dequantized once to BF16 for fused hc_down_inject"
+    );
+    let down_bank = hc_store.resident_bank("blk.0.hc_attn_down.weight").unwrap();
+    if weights::residency::tiled64_enabled() {
+        assert!(
+            down_bank.is_tiled64_q8(),
+            "split 64-aligned Q8_0 hc_*_down must repack into Tiled64 Q8_0"
+        );
+    }
+
+    // Part B: Full 4-layer model parity between unfused GGUF and fused GGUF
+    // (`hc_*_down_inject`, `attn_qkv_gate`, `ssm_beta_alpha` [beta FIRST, alpha SECOND],
+    // `F16` `ple_conv1d.weight`).
+    let source_path = fixture().join("bf16/paged/model.gguf");
+    let source = parse_gguf(&source_path).unwrap();
+    let source_bytes = std::fs::read(&source_path).unwrap();
+
+    let raw_bytes = |name: &str| -> (Vec<u64>, GgufTensorType, Vec<u8>) {
+        let t = source
+            .tensors
+            .iter()
+            .find(|t| t.name == name)
+            .unwrap_or_else(|| panic!("missing {name} in fixture"));
+        let start = usize::try_from(source.data_offset + t.offset).unwrap();
+        let end = start + usize::try_from(t.data_size().unwrap()).unwrap();
+        (
+            t.dims.clone(),
+            t.tensor_type,
+            source_bytes[start..end].to_vec(),
+        )
+    };
+    let read_f32 = |name: &str| -> (Vec<u64>, Vec<f32>) {
+        let (dims, ty, bytes) = raw_bytes(name);
+        let vals: Vec<f32> = match ty {
+            GgufTensorType::F32 => bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| f32::from_le_bytes(*c))
+                .collect(),
+            GgufTensorType::BF16 => bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| half::bf16::from_bits(u16::from_le_bytes(*c)).to_f32())
+                .collect(),
+            other => panic!("unexpected fixture dtype {other:?} for {name}"),
+        };
+        (dims, vals)
+    };
+
+    // Asymmetric alpha vs beta values so swapping [beta, alpha] fails loudly.
+    let alpha_f32: Vec<f32> = (0..4 * 32)
+        .map(|i| 0.35 + ((i % 13) as f32) * 0.04)
+        .collect();
+    let beta_f32: Vec<f32> = (0..4 * 32)
+        .map(|i| -0.95 - ((i % 11) as f32) * 0.07)
+        .collect();
+    let alpha_q8 = encode_q8_0_matrix(&alpha_f32);
+    let beta_q8 = encode_q8_0_matrix(&beta_f32);
+    let mut beta_alpha_q8 = Vec::with_capacity(beta_q8.len() + alpha_q8.len());
+    beta_alpha_q8.extend_from_slice(&beta_q8);
+    beta_alpha_q8.extend_from_slice(&alpha_q8);
+    let mut swapped_alpha_beta_q8 = Vec::with_capacity(beta_q8.len() + alpha_q8.len());
+    swapped_alpha_beta_q8.extend_from_slice(&alpha_q8);
+    swapped_alpha_beta_q8.extend_from_slice(&beta_q8);
+
+    let meta_owned: Vec<(String, GgufMetaValue)> = source
+        .metadata
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    let meta_refs: Vec<(&str, GgufMetaValue)> = meta_owned
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.clone()))
+        .collect();
+
+    let mut unfused_tensors: Vec<(String, Vec<u64>, GgufTensorType, Vec<u8>)> = Vec::new();
+    let mut fused_tensors: Vec<(String, Vec<u64>, GgufTensorType, Vec<u8>)> = Vec::new();
+    let mut swapped_tensors: Vec<(String, Vec<u64>, GgufTensorType, Vec<u8>)> = Vec::new();
+
+    for t in &source.tensors {
+        let name = t.name.as_str();
+        if name.ends_with(".hc_attn_down.weight") || name.ends_with(".hc_ffn_down.weight") {
+            let inject_name = name.replace("_down.weight", "_inject.weight");
+            let fused_name = name.replace("_down.weight", "_down_inject.weight");
+            let (d_dims, d_vals) = read_f32(name);
+            let (i_dims, i_vals) = read_f32(&inject_name);
+            let d_q8 = encode_q8_0_matrix(&d_vals);
+            let i_q8 = encode_q8_0_matrix(&i_vals);
+            let mut both = Vec::with_capacity(d_q8.len() + i_q8.len());
+            both.extend_from_slice(&d_q8);
+            both.extend_from_slice(&i_q8);
+            unfused_tensors.push((name.into(), d_dims.clone(), GgufTensorType::Q8_0, d_q8));
+            unfused_tensors.push((inject_name, i_dims.clone(), GgufTensorType::Q8_0, i_q8));
+            fused_tensors.push((
+                fused_name.clone(),
+                vec![d_dims[0], d_dims[1] + i_dims[1]],
+                GgufTensorType::Q8_0,
+                both.clone(),
+            ));
+            swapped_tensors.push((
+                fused_name,
+                vec![d_dims[0], d_dims[1] + i_dims[1]],
+                GgufTensorType::Q8_0,
+                both,
+            ));
+        } else if name.ends_with(".hc_attn_inject.weight")
+            || name.ends_with(".hc_ffn_inject.weight")
+        {
+            continue;
+        } else if name.ends_with(".attn_qkv.weight") {
+            let gate_name = name.replace(".attn_qkv.weight", ".attn_gate.weight");
+            let fused_name = name.replace(".attn_qkv.weight", ".attn_qkv_gate.weight");
+            let (q_dims, q_vals) = read_f32(name);
+            let (g_dims, g_vals) = read_f32(&gate_name);
+            let q_q8 = encode_q8_0_matrix(&q_vals);
+            let g_q8 = encode_q8_0_matrix(&g_vals);
+            let mut both = Vec::with_capacity(q_q8.len() + g_q8.len());
+            both.extend_from_slice(&q_q8);
+            both.extend_from_slice(&g_q8);
+            unfused_tensors.push((name.into(), q_dims.clone(), GgufTensorType::Q8_0, q_q8));
+            unfused_tensors.push((gate_name, g_dims.clone(), GgufTensorType::Q8_0, g_q8));
+            fused_tensors.push((
+                fused_name.clone(),
+                vec![q_dims[0], q_dims[1] + g_dims[1]],
+                GgufTensorType::Q8_0,
+                both.clone(),
+            ));
+            swapped_tensors.push((
+                fused_name,
+                vec![q_dims[0], q_dims[1] + g_dims[1]],
+                GgufTensorType::Q8_0,
+                both,
+            ));
+        } else if name.ends_with(".attn_gate.weight") {
+            continue;
+        } else if name.ends_with(".ssm_alpha.weight") {
+            let beta_name = name.replace(".ssm_alpha.weight", ".ssm_beta.weight");
+            let fused_name = name.replace(".ssm_alpha.weight", ".ssm_beta_alpha.weight");
+            unfused_tensors.push((
+                name.into(),
+                vec![32, 4],
+                GgufTensorType::Q8_0,
+                alpha_q8.clone(),
+            ));
+            unfused_tensors.push((
+                beta_name,
+                vec![32, 4],
+                GgufTensorType::Q8_0,
+                beta_q8.clone(),
+            ));
+            fused_tensors.push((
+                fused_name.clone(),
+                vec![32, 8],
+                GgufTensorType::Q8_0,
+                beta_alpha_q8.clone(),
+            ));
+            swapped_tensors.push((
+                fused_name,
+                vec![32, 8],
+                GgufTensorType::Q8_0,
+                swapped_alpha_beta_q8.clone(),
+            ));
+        } else if name.ends_with(".ssm_beta.weight") {
+            continue;
+        } else if name.ends_with(".ple_conv1d.weight") {
+            let (dims, vals) = read_f32(name);
+            let f16_bytes: Vec<u8> = vals
+                .iter()
+                .flat_map(|&v| half::f16::from_f32(v).to_bits().to_le_bytes())
+                .collect();
+            // Reference uses the exact F16-rounded F32 values for bit-clean parity.
+            let f32_rounded: Vec<u8> = vals
+                .iter()
+                .flat_map(|&v| half::f16::from_f32(v).to_f32().to_le_bytes())
+                .collect();
+            unfused_tensors.push((name.into(), dims.clone(), GgufTensorType::F32, f32_rounded));
+            fused_tensors.push((
+                name.into(),
+                dims.clone(),
+                GgufTensorType::F16,
+                f16_bytes.clone(),
+            ));
+            swapped_tensors.push((name.into(), dims, GgufTensorType::F16, f16_bytes));
+        } else {
+            let (dims, ty, bytes) = raw_bytes(name);
+            unfused_tensors.push((name.into(), dims.clone(), ty, bytes.clone()));
+            fused_tensors.push((name.into(), dims.clone(), ty, bytes.clone()));
+            swapped_tensors.push((name.into(), dims, ty, bytes));
+        }
+    }
+
+    let write_model = |filename: &str, list: &[(String, Vec<u64>, GgufTensorType, Vec<u8>)]| {
+        let p = root.join(filename);
+        let desc: Vec<_> = list
+            .iter()
+            .map(|(n, d, ty, b)| (n.as_str(), d.as_slice(), *ty, b.as_slice()))
+            .collect();
+        std::fs::write(&p, build_minimal_gguf(&meta_refs, &desc)).unwrap();
+        p
+    };
+    let unfused_path = write_model("unfused.gguf", &unfused_tensors);
+    let fused_path = write_model("fused.gguf", &fused_tensors);
+    let swapped_path = write_model("swapped.gguf", &swapped_tensors);
+
+    // Verify F16 ple_conv1d promotes to F32 both uncached and in prepared hot banks.
+    let mut ple_check = weights::Store::open_fixture(&fused_path, None).unwrap();
+    assert_eq!(
+        ple_check
+            .dense("blk.1.ple_conv1d.weight")
+            .unwrap()
+            .dtype()
+            .unwrap(),
+        DType::Float32
+    );
+    ple_check.prepare_fixture_hot().unwrap();
+    assert_eq!(
+        ple_check
+            .resident_bank("blk.1.ple_conv1d.weight")
+            .unwrap()
+            .values
+            .dtype()
+            .unwrap(),
+        DType::Float32
+    );
+
+    let run = |path: &Path, hot: bool| -> (Vec<f32>, Vec<f32>) {
+        let mut store = weights::Store::open_fixture(path, None).unwrap();
+        if hot {
+            store.prepare_fixture_hot().unwrap();
+        }
+        let cfg = gguf::config(&store).unwrap();
+        let mut dec = decoder::Decoder::new(cfg, store).unwrap();
+        let p = dec
+            .prefill_chunk(&[1, 5, 9, 12], None, true)
+            .unwrap()
+            .astype(DType::Float32)
+            .unwrap()
+            .to_float32()
+            .unwrap()
+            .to_vec();
+        let s = dec
+            .step(7)
+            .unwrap()
+            .astype(DType::Float32)
+            .unwrap()
+            .to_float32()
+            .unwrap()
+            .to_vec();
+        (p, s)
+    };
+
+    for hot in [false, true] {
+        let (want_p, want_s) = run(&unfused_path, hot);
+        let (got_p, got_s) = run(&fused_path, hot);
+        let max_diff = |a: &[f32], b: &[f32]| {
+            a.iter()
+                .zip(b.iter())
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0f32, f32::max)
+        };
+        assert!(
+            max_diff(&got_p, &want_p) < 1e-3,
+            "hot={hot} prefill fused vs unfused max_diff={}",
+            max_diff(&got_p, &want_p)
+        );
+        assert!(
+            max_diff(&got_s, &want_s) < 1e-3,
+            "hot={hot} decode fused vs unfused max_diff={}",
+            max_diff(&got_s, &want_s)
+        );
+        // Swapping [alpha, beta] order must diverge noticeably.
+        let (bad_p, bad_s) = run(&swapped_path, hot);
+        assert!(
+            max_diff(&bad_p, &want_p).max(max_diff(&bad_s, &want_s)) > 1e-2,
+            "swapped alpha/beta order must diverge from beta-first order"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn qwen4_inline_gguf_mtp_auxiliary_isolation_validation_and_forward_parity() {
+    use crate::array::DType;
+    use crate::utils::gguf::{GgufMetaValue, GgufTensorType, parse_gguf};
+    use crate::utils::gguf_test_fixtures::build_minimal_gguf;
+
+    let root = std::env::temp_dir().join(format!("qwen4-inline-mtp-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&root).unwrap();
+
+    // Base 4-layer direct GGUF (layers 0..3; layer 3 is QSA, experts are 32-wide Q5_1).
+    let base_path = root.join("base.gguf");
+    let base_cfg = write_direct_gguf_fixture(&base_path);
+    let base = parse_gguf(&base_path).unwrap();
+    let base_bytes = std::fs::read(&base_path).unwrap();
+
+    let h = base_cfg.hidden_size; // 32
+    let hc = h * base_cfg.hc_count; // 64
+    let lowrank = base_cfg.hc_lowrank; // 8
+    let q_dim = base_cfg.num_attention_heads * base_cfg.head_dim; // 128
+    let k_dim = base_cfg.num_key_value_heads * base_cfg.head_dim; // 64
+    let ne = base_cfg.num_experts; // 4
+    let moe_m = base_cfg.moe_intermediate_size; // 32
+    let sh_m = base_cfg.shared_expert_intermediate_size; // 16
+    let ih = base_cfg.indexer_n_heads; // 2
+    let id = base_cfg.indexer_head_dim; // 16
+
+    let mut metadata: Vec<(String, GgufMetaValue)> = base
+        .metadata
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    let set_meta = |meta: &mut Vec<(String, GgufMetaValue)>, key: &str, val: GgufMetaValue| {
+        if let Some((_, cur)) = meta.iter_mut().find(|(k, _)| k == key) {
+            *cur = val;
+        } else {
+            meta.push((key.into(), val));
+        }
+    };
+    set_meta(
+        &mut metadata,
+        "qwen4exp.block_count",
+        GgufMetaValue::Uint32(5),
+    );
+    set_meta(
+        &mut metadata,
+        "qwen4exp.nextn_predict_layers",
+        GgufMetaValue::Uint32(1),
+    );
+    set_meta(
+        &mut metadata,
+        "qwen4exp.attention.compress_ratios",
+        GgufMetaValue::ArrayU32(vec![0, 0, 0, 4, 4]),
+    );
+
+    let mut tensors: Vec<(String, Vec<u64>, GgufTensorType, Vec<u8>)> = base
+        .tensors
+        .iter()
+        .map(|t| {
+            let start = usize::try_from(base.data_offset + t.offset).unwrap();
+            let end = start + usize::try_from(t.data_size().unwrap()).unwrap();
+            (
+                t.name.clone(),
+                t.dims.clone(),
+                t.tensor_type,
+                base_bytes[start..end].to_vec(),
+            )
+        })
+        .collect();
+
+    // Deterministic non-trivial inline MTP weights for blk.4.* + blk.4.nextn.*.
+    let det_f32 = |seed: usize, len: usize, scale: f32| -> Vec<f32> {
+        (0..len)
+            .map(|i| {
+                let v =
+                    ((i.wrapping_mul(37).wrapping_add(seed.wrapping_mul(17))) % 97) as f32 - 48.0;
+                v * scale
+            })
+            .collect()
+    };
+    let f32_bytes = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+    let det_norm = |seed: usize, len: usize| -> Vec<u8> {
+        f32_bytes(
+            &(0..len)
+                .map(|i| 0.8 + (((i + seed) % 13) as f32) * 0.05)
+                .collect::<Vec<_>>(),
+        )
+    };
+
+    // Asymmetric eh_proj: left half (`e_norm` cols 0..h) vs right half (`h_norm` cols h..2h)
+    // have strongly distinct patterns so swapping [e_norm, h_norm] fails loudly.
+    let mut eh_vals = vec![0.0f32; h * (2 * h)];
+    for r in 0..h {
+        for c in 0..h {
+            eh_vals[r * (2 * h) + c] = 0.08 * ((((r * 7 + c * 3) % 19) as f32) - 4.0);
+            eh_vals[r * (2 * h) + h + c] = -0.05 * ((((r * 11 + c * 5) % 17) as f32) - 11.0);
+        }
+    }
+    let mtp_tensors: Vec<(String, Vec<u64>, GgufTensorType, Vec<u8>)> = vec![
+        (
+            "blk.4.nextn.enorm.weight".into(),
+            vec![h as u64],
+            GgufTensorType::F32,
+            det_norm(1, h),
+        ),
+        (
+            "blk.4.nextn.hnorm.weight".into(),
+            vec![hc as u64],
+            GgufTensorType::F32,
+            det_norm(2, hc),
+        ),
+        (
+            "blk.4.nextn.eh_proj.weight".into(),
+            vec![(2 * h) as u64, h as u64],
+            GgufTensorType::Q8_0,
+            encode_q8_0_matrix(&eh_vals),
+        ),
+        (
+            "blk.4.nextn.hc_head_norm.weight".into(),
+            vec![hc as u64],
+            GgufTensorType::F32,
+            det_norm(3, hc),
+        ),
+        (
+            "blk.4.nextn.hc_head_down.weight".into(),
+            vec![hc as u64, lowrank as u64],
+            GgufTensorType::Q8_0,
+            encode_q8_0_matrix(&det_f32(4, lowrank * hc, 0.008)),
+        ),
+        (
+            "blk.4.nextn.hc_head_up.weight".into(),
+            vec![lowrank as u64, hc as u64],
+            GgufTensorType::F32,
+            f32_bytes(&det_f32(5, hc * lowrank, 0.01)),
+        ),
+        // Fused hc_attn_down_inject + hc_ffn_down_inject (Q8_0) inside inline MTP block!
+        (
+            "blk.4.hc_attn_norm.weight".into(),
+            vec![hc as u64],
+            GgufTensorType::F32,
+            det_norm(6, hc),
+        ),
+        (
+            "blk.4.hc_attn_down_inject.weight".into(),
+            vec![hc as u64, (lowrank + base_cfg.hc_count) as u64],
+            GgufTensorType::Q8_0,
+            encode_q8_0_matrix(&det_f32(7, (lowrank + base_cfg.hc_count) * hc, 0.008)),
+        ),
+        (
+            "blk.4.hc_attn_up.weight".into(),
+            vec![lowrank as u64, hc as u64],
+            GgufTensorType::F32,
+            f32_bytes(&det_f32(8, hc * lowrank, 0.01)),
+        ),
+        (
+            "blk.4.hc_ffn_norm.weight".into(),
+            vec![hc as u64],
+            GgufTensorType::F32,
+            det_norm(9, hc),
+        ),
+        (
+            "blk.4.hc_ffn_down_inject.weight".into(),
+            vec![hc as u64, (lowrank + base_cfg.hc_count) as u64],
+            GgufTensorType::Q8_0,
+            encode_q8_0_matrix(&det_f32(10, (lowrank + base_cfg.hc_count) * hc, 0.008)),
+        ),
+        (
+            "blk.4.hc_ffn_up.weight".into(),
+            vec![lowrank as u64, hc as u64],
+            GgufTensorType::F32,
+            f32_bytes(&det_f32(11, hc * lowrank, 0.01)),
+        ),
+        (
+            "blk.4.attn_q.weight".into(),
+            vec![h as u64, (2 * q_dim) as u64],
+            GgufTensorType::Q8_0,
+            encode_q8_0_matrix(&det_f32(12, 2 * q_dim * h, 0.008)),
+        ),
+        (
+            "blk.4.attn_k.weight".into(),
+            vec![h as u64, k_dim as u64],
+            GgufTensorType::Q8_0,
+            encode_q8_0_matrix(&det_f32(13, k_dim * h, 0.008)),
+        ),
+        (
+            "blk.4.attn_v.weight".into(),
+            vec![h as u64, k_dim as u64],
+            GgufTensorType::Q8_0,
+            encode_q8_0_matrix(&det_f32(14, k_dim * h, 0.008)),
+        ),
+        (
+            "blk.4.attn_output.weight".into(),
+            vec![q_dim as u64, h as u64],
+            GgufTensorType::Q8_0,
+            encode_q8_0_matrix(&det_f32(15, h * q_dim, 0.008)),
+        ),
+        (
+            "blk.4.attn_q_norm.weight".into(),
+            vec![base_cfg.head_dim as u64],
+            GgufTensorType::F32,
+            det_norm(16, base_cfg.head_dim),
+        ),
+        (
+            "blk.4.attn_k_norm.weight".into(),
+            vec![base_cfg.head_dim as u64],
+            GgufTensorType::F32,
+            det_norm(17, base_cfg.head_dim),
+        ),
+        (
+            "blk.4.indexer.q_proj.weight".into(),
+            vec![h as u64, (ih * id) as u64],
+            GgufTensorType::F32,
+            f32_bytes(&det_f32(18, ih * id * h, 0.01)),
+        ),
+        (
+            "blk.4.indexer.k_proj.weight".into(),
+            vec![h as u64, id as u64],
+            GgufTensorType::F32,
+            f32_bytes(&det_f32(19, id * h, 0.01)),
+        ),
+        (
+            "blk.4.indexer.q_norm.weight".into(),
+            vec![id as u64],
+            GgufTensorType::F32,
+            det_norm(20, id),
+        ),
+        (
+            "blk.4.indexer.k_norm.weight".into(),
+            vec![id as u64],
+            GgufTensorType::F32,
+            det_norm(21, id),
+        ),
+        (
+            "blk.4.ffn_gate_inp.weight".into(),
+            vec![h as u64, ne as u64],
+            GgufTensorType::F32,
+            f32_bytes(&det_f32(22, ne * h, 0.02)),
+        ),
+        (
+            "blk.4.ffn_gate_exps.weight".into(),
+            vec![h as u64, moe_m as u64, ne as u64],
+            GgufTensorType::Q8_0,
+            encode_q8_0_matrix(&det_f32(23, ne * moe_m * h, 0.008)),
+        ),
+        (
+            "blk.4.ffn_up_exps.weight".into(),
+            vec![h as u64, moe_m as u64, ne as u64],
+            GgufTensorType::Q8_0,
+            encode_q8_0_matrix(&det_f32(24, ne * moe_m * h, 0.008)),
+        ),
+        (
+            "blk.4.ffn_down_exps.weight".into(),
+            vec![moe_m as u64, h as u64, ne as u64],
+            GgufTensorType::Q8_0,
+            encode_q8_0_matrix(&det_f32(25, ne * h * moe_m, 0.008)),
+        ),
+        (
+            "blk.4.ffn_gate_shexp.weight".into(),
+            vec![h as u64, sh_m as u64],
+            GgufTensorType::Q8_0,
+            encode_q8_0_matrix(&det_f32(26, sh_m * h, 0.008)),
+        ),
+        (
+            "blk.4.ffn_up_shexp.weight".into(),
+            vec![h as u64, sh_m as u64],
+            GgufTensorType::Q8_0,
+            encode_q8_0_matrix(&det_f32(27, sh_m * h, 0.008)),
+        ),
+        (
+            "blk.4.ffn_down_shexp.weight".into(),
+            vec![sh_m as u64, h as u64],
+            GgufTensorType::F32,
+            f32_bytes(&det_f32(28, h * sh_m, 0.01)),
+        ),
+        (
+            "blk.4.ffn_gate_inp_shexp.weight".into(),
+            vec![h as u64],
+            GgufTensorType::F32,
+            f32_bytes(&det_f32(29, h, 0.02)),
+        ),
+    ];
+    tensors.extend(mtp_tensors);
+
+    let mtp_path = root.join("inline_mtp.gguf");
+    let meta_refs: Vec<(&str, GgufMetaValue)> = metadata
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.clone()))
+        .collect();
+    let desc: Vec<_> = tensors
+        .iter()
+        .map(|(n, d, ty, b)| (n.as_str(), d.as_slice(), *ty, b.as_slice()))
+        .collect();
+    std::fs::write(&mtp_path, build_minimal_gguf(&meta_refs, &desc)).unwrap();
+
+    // 1. Store indexing, config, validate_mtp, and auxiliary isolation vs base_path.
+    let base_store = weights::Store::open_fixture(&base_path, None).unwrap();
+    let mut store = weights::Store::open_fixture(&mtp_path, None).unwrap();
+    assert_eq!(store.inline_mtp_block, Some(4));
+    let cfg = gguf::config(&store).unwrap();
+    assert_eq!(cfg.num_hidden_layers, 4);
+    assert!(auxiliary::validate_mtp(&store, &cfg).unwrap());
+    assert_eq!(
+        store.hot_bytes().unwrap(),
+        base_store.hot_bytes().unwrap(),
+        "inline MTP block 4 must not contribute to trunk hot_bytes"
+    );
+
+    // Corrupted inline MTP fails validation cleanly.
+    let mut broken = weights::Store::open_fixture(&mtp_path, None).unwrap();
+    broken.tensors.remove("blk.4.nextn.eh_proj.weight");
+    assert!(auxiliary::validate_mtp(&broken, &cfg).is_err());
+
+    // Stray .nextn. without nextn_predict_layers fails validation cleanly.
+    let mut stray = weights::Store::open_fixture(&mtp_path, None).unwrap();
+    stray.inline_mtp_block = None;
+    assert!(auxiliary::validate_mtp(&stray, &cfg).is_err());
+
+    // Prepare hot banks + direct trunk slots: blk.4 must NOT be in trunk hot banks or slots.
+    store.plan_fixture_store().unwrap();
+    store.prepare_fixture_hot().unwrap();
+    assert!(
+        store.resident_bank("blk.4.attn_q.weight").is_none()
+            && store.resident_bank("blk.4.hc_attn_down.weight").is_none()
+            && store.resident_bank("blk.4.ffn_gate_exps.weight").is_none(),
+        "prepare_hot must exclude inline MTP block 4"
+    );
+    assert!(store.slot_occupants(4).is_none());
+
+    // 2. Run draft_prefill + draft_step on per-expert fallback (no MTP expert banks yet).
+    let mut dec_fallback = decoder::Decoder::new(cfg.clone(), store).unwrap();
+    let _ = dec_fallback.prefill_chunk(&[1, 3, 5], None, true).unwrap();
+    let h0 = MxArray::from_float32(&det_f32(101, hc, 0.03), &[1, 1, hc as i64])
+        .unwrap()
+        .astype(DType::BFloat16)
+        .unwrap();
+    let h1 = MxArray::from_float32(&det_f32(102, hc, 0.03), &[1, 1, hc as i64])
+        .unwrap()
+        .astype(DType::BFloat16)
+        .unwrap();
+    let h2 = MxArray::from_float32(&det_f32(103, hc, 0.03), &[1, 1, hc as i64])
+        .unwrap()
+        .astype(DType::BFloat16)
+        .unwrap();
+    let mut cache_fb = decoder::LayerCache::default();
+    dec_fallback
+        .draft_prefill(&[h0.clone(), h1.clone()], &[4, 8], 0, &mut cache_fb)
+        .unwrap();
+    let (next_fb, logits_fb, _draft_fb) = dec_fallback
+        .draft_step(std::slice::from_ref(&h2), &[11], 2, &mut cache_fb)
+        .unwrap();
+    let next_fb_v = next_fb
+        .astype(DType::Float32)
+        .unwrap()
+        .to_float32()
+        .unwrap()
+        .to_vec();
+    let logits_fb_v = logits_fb
+        .astype(DType::Float32)
+        .unwrap()
+        .to_float32()
+        .unwrap()
+        .to_vec();
+
+    // 3. Install 3-bank native GGUF MTP experts and verify exact parity with fallback.
+    let mut store_banks = weights::Store::open_fixture(&mtp_path, None).unwrap();
+    store_banks.plan_fixture_store().unwrap();
+    store_banks.prepare_fixture_hot().unwrap();
+    let est = store_banks.mtp_bank_estimate().unwrap();
+    let installed = store_banks.prepare_fixture_mtp_expert_banks().unwrap();
+    assert!(installed > 0);
+    assert_eq!(installed, est);
+    assert_eq!(store_banks.mtp_bank_bytes().unwrap(), installed);
+    assert!(
+        store_banks
+            .resident_bank("blk.4.ffn_gate_exps.weight")
+            .is_some()
+    );
+    assert!(
+        store_banks
+            .resident_bank("blk.4.ffn_up_exps.weight")
+            .is_some()
+    );
+    assert!(
+        store_banks
+            .resident_bank("blk.4.ffn_down_exps.weight")
+            .is_some()
+    );
+
+    let mut dec_banks = decoder::Decoder::new(cfg.clone(), store_banks).unwrap();
+    let mut cache_bk = decoder::LayerCache::default();
+    dec_banks
+        .draft_prefill(&[h0.clone(), h1.clone()], &[4, 8], 0, &mut cache_bk)
+        .unwrap();
+    let (next_bk, logits_bk, _) = dec_banks
+        .draft_step(std::slice::from_ref(&h2), &[11], 2, &mut cache_bk)
+        .unwrap();
+    let next_bk_v = next_bk
+        .astype(DType::Float32)
+        .unwrap()
+        .to_float32()
+        .unwrap()
+        .to_vec();
+    let logits_bk_v = logits_bk
+        .astype(DType::Float32)
+        .unwrap()
+        .to_float32()
+        .unwrap()
+        .to_vec();
+
+    let max_diff = |a: &[f32], b: &[f32]| {
+        a.iter()
+            .zip(b.iter())
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max)
+    };
+    assert!(
+        max_diff(&next_bk_v, &next_fb_v) < 1e-4,
+        "resident 3-bank MTP vs per-expert fallback next_hidden diff={}",
+        max_diff(&next_bk_v, &next_fb_v)
+    );
+    assert!(
+        max_diff(&logits_bk_v, &logits_fb_v) < 1e-4,
+        "resident 3-bank MTP vs per-expert fallback logits diff={}",
+        max_diff(&logits_bk_v, &logits_fb_v)
+    );
+
+    // 4. Explicit upstream reference math for single-token inline MTP step (position 0,
+    // verifying `concat([enorm(e), hnorm(h)], axis=-1) @ eh_proj.T`, non-centered GGUF norms,
+    // `hc_attn`, QSA, `hc_ffn`, MoE + shared expert, `hc_head`, `output.weight`).
+    let mut cache_pos0 = decoder::LayerCache::default();
+    let (got_next0, got_logits0, _) = dec_banks
+        .draft_step(std::slice::from_ref(&h2), &[11], 0, &mut cache_pos0)
+        .unwrap();
+    let got_next0_v = got_next0
+        .astype(DType::Float32)
+        .unwrap()
+        .to_float32()
+        .unwrap()
+        .to_vec();
+    let got_logits0_v = got_logits0
+        .astype(DType::Float32)
+        .unwrap()
+        .to_float32()
+        .unwrap()
+        .to_vec();
+
+    let ref_inline_mtp = |swap_eh: bool| -> (Vec<f32>, Vec<f32>) {
+        let mut s = weights::Store::open_fixture(&mtp_path, None).unwrap();
+        let emb = s
+            .lookup_rows("token_embd.weight", &[11])
+            .unwrap()
+            .reshape(&[1, 1, h as i64])
+            .unwrap();
+        let enorm = s.dense("blk.4.nextn.enorm.weight").unwrap();
+        let hnorm = s.dense("blk.4.nextn.hnorm.weight").unwrap();
+        let e_n = math::norm(&emb, &enorm, h, cfg.rms_norm_eps, false).unwrap();
+        let h_n = math::norm(&h2, &hnorm, h, cfg.rms_norm_eps, false)
+            .unwrap()
+            .reshape(&[1, 1, cfg.hc_count as i64, h as i64])
+            .unwrap();
+        let e_b = e_n
+            .astype(h_n.dtype().unwrap())
+            .unwrap()
+            .expand_dims(2)
+            .unwrap()
+            .broadcast_to(&[1, 1, cfg.hc_count as i64, h as i64])
+            .unwrap();
+        let eh = if swap_eh {
+            MxArray::concatenate(&h_n, &e_b, 3).unwrap()
+        } else {
+            MxArray::concatenate(&e_b, &h_n, 3).unwrap()
+        }
+        .reshape(&[1, cfg.hc_count as i64, (2 * h) as i64])
+        .unwrap();
+        let x0 = s
+            .linear("blk.4.nextn.eh_proj.weight", &eh)
+            .unwrap()
+            .reshape(&[1, 1, hc as i64])
+            .unwrap();
+
+        let ref_hyper = |s: &mut weights::Store, x: &MxArray, prefix: &str, with_inj: bool| {
+            let nw = s.dense(&format!("{prefix}_norm.weight")).unwrap();
+            let n = math::norm(x, &nw, h, cfg.rms_norm_eps, false).unwrap();
+            let d = s.linear(&format!("{prefix}_down.weight"), &n).unwrap();
+            let d =
+                crate::nn::Activations::silu(&d.div_scalar(cfg.hc_count as f64).unwrap()).unwrap();
+            let u = s.linear(&format!("{prefix}_up.weight"), &d).unwrap();
+            let mixed = math::sigmoid_mul(&u, &n)
+                .unwrap()
+                .reshape(&[1, 1, cfg.hc_count as i64, h as i64])
+                .unwrap()
+                .mean(Some(&[-2]), Some(false))
+                .unwrap();
+            let gate = with_inj.then(|| {
+                let raw = s.linear(&format!("{prefix}_inject.weight"), &n).unwrap();
+                crate::nn::Activations::sigmoid(&raw.div_scalar(cfg.hc_count as f64).unwrap())
+                    .unwrap()
+                    .mul_scalar(2.0)
+                    .unwrap()
+            });
+            (mixed, gate)
+        };
+        let ref_inject = |x: &MxArray, y: &MxArray, g: &MxArray| {
+            x.add(
+                &y.expand_dims(-2)
+                    .unwrap()
+                    .mul(&g.expand_dims(-1).unwrap())
+                    .unwrap()
+                    .reshape(&x.shape().unwrap())
+                    .unwrap(),
+            )
+            .unwrap()
+        };
+
+        let (attn_in, attn_gate) = ref_hyper(&mut s, &x0, "blk.4.hc_attn", true);
+        let qg = s
+            .linear("blk.4.attn_q.weight", &attn_in)
+            .unwrap()
+            .reshape(&[
+                1,
+                1,
+                cfg.num_attention_heads as i64,
+                (2 * cfg.head_dim) as i64,
+            ])
+            .unwrap();
+        let q = qg.slice_axis(3, 0, cfg.head_dim as i64).unwrap();
+        let qn = s.dense("blk.4.attn_q_norm.weight").unwrap();
+        let q = math::norm(
+            &q.transpose(Some(&[0, 2, 1, 3])).unwrap(),
+            &qn,
+            cfg.head_dim,
+            cfg.rms_norm_eps,
+            false,
+        )
+        .unwrap();
+        let q = math::rope(&q, 0, cfg.rope_dims(), cfg.rope_theta(), None).unwrap();
+        let k = s
+            .linear("blk.4.attn_k.weight", &attn_in)
+            .unwrap()
+            .reshape(&[1, 1, cfg.num_key_value_heads as i64, cfg.head_dim as i64])
+            .unwrap()
+            .transpose(Some(&[0, 2, 1, 3]))
+            .unwrap();
+        let kn = s.dense("blk.4.attn_k_norm.weight").unwrap();
+        let k = math::norm(&k, &kn, cfg.head_dim, cfg.rms_norm_eps, false).unwrap();
+        let k = math::rope(&k, 0, cfg.rope_dims(), cfg.rope_theta(), None).unwrap();
+        let v = s
+            .linear("blk.4.attn_v.weight", &attn_in)
+            .unwrap()
+            .reshape(&[1, 1, cfg.num_key_value_heads as i64, cfg.head_dim as i64])
+            .unwrap()
+            .transpose(Some(&[0, 2, 1, 3]))
+            .unwrap();
+        let attn = crate::array::scaled_dot_product_attention(
+            &q,
+            &k,
+            &v,
+            (cfg.head_dim as f64).powf(-0.5),
+            None,
+        )
+        .unwrap();
+        let attn_out = s
+            .linear(
+                "blk.4.attn_output.weight",
+                &math::attention_output(&attn, &qg).unwrap(),
+            )
+            .unwrap();
+        let x1 = ref_inject(&x0, &attn_out, &attn_gate.unwrap());
+
+        let (mlp_in, mlp_gate) = ref_hyper(&mut s, &x1, "blk.4.hc_ffn", true);
+        let router = s.linear("blk.4.ffn_gate_inp.weight", &mlp_in).unwrap();
+        let probs = crate::nn::Activations::softmax_precise(&router, Some(-1)).unwrap();
+        let top = cfg.num_experts_per_tok as i64;
+        let sel = probs
+            .argpartition(-(top as i32), Some(-1))
+            .unwrap()
+            .slice_axis(2, ne as i64 - top, ne as i64)
+            .unwrap();
+        let scores = probs.take_along_axis(&sel, -1).unwrap();
+        let scores = scores
+            .div(&scores.sum(Some(&[-1]), Some(true)).unwrap())
+            .unwrap();
+        let ids = sel.to_uint32().unwrap().to_vec();
+        let mut parts = Vec::new();
+        for (j, &e) in ids.iter().enumerate() {
+            let e = e as usize;
+            let gw = s
+                .read("blk.4.ffn_gate_exps.weight", e * moe_m, moe_m)
+                .unwrap()
+                .linear(&mlp_in)
+                .unwrap();
+            let uw = s
+                .read("blk.4.ffn_up_exps.weight", e * moe_m, moe_m)
+                .unwrap()
+                .linear(&mlp_in)
+                .unwrap();
+            let act = math::swiglu(&gw, &uw).unwrap();
+            let dw = s
+                .read("blk.4.ffn_down_exps.weight", e * h, h)
+                .unwrap()
+                .linear(&act)
+                .unwrap();
+            parts.push(
+                dw.mul(&scores.slice_axis(2, j as i64, j as i64 + 1).unwrap())
+                    .unwrap(),
+            );
+        }
+        let routed = MxArray::concatenate_many(parts.iter().collect(), Some(1))
+            .unwrap()
+            .sum(Some(&[1]), Some(true))
+            .unwrap();
+        let sg = s.linear("blk.4.ffn_gate_shexp.weight", &mlp_in).unwrap();
+        let su = s.linear("blk.4.ffn_up_shexp.weight", &mlp_in).unwrap();
+        let sh = s
+            .linear(
+                "blk.4.ffn_down_shexp.weight",
+                &math::swiglu(&sg, &su).unwrap(),
+            )
+            .unwrap();
+        let sgate = s
+            .linear("blk.4.ffn_gate_inp_shexp.weight", &mlp_in)
+            .unwrap();
+        let mlp_out = routed
+            .astype(mlp_in.dtype().unwrap())
+            .unwrap()
+            .add(&math::sigmoid_mul(&sgate, &sh).unwrap())
+            .unwrap();
+        let x2 = ref_inject(&x1, &mlp_out, &mlp_gate.unwrap());
+        let (mixed, _) = ref_hyper(&mut s, &x2, "blk.4.nextn.hc_head", false);
+        let logits = s.linear("output.weight", &mixed).unwrap();
+        (
+            x2.astype(DType::Float32)
+                .unwrap()
+                .to_float32()
+                .unwrap()
+                .to_vec(),
+            logits
+                .astype(DType::Float32)
+                .unwrap()
+                .to_float32()
+                .unwrap()
+                .to_vec(),
+        )
+    };
+
+    let (ref_next0, ref_logits0) = ref_inline_mtp(false);
+    assert!(
+        max_diff(&got_next0_v, &ref_next0) < 1e-4,
+        "inline MTP next_hidden vs reference diff={}",
+        max_diff(&got_next0_v, &ref_next0)
+    );
+    assert!(
+        max_diff(&got_logits0_v, &ref_logits0) < 1e-4,
+        "inline MTP logits vs reference diff={}",
+        max_diff(&got_logits0_v, &ref_logits0)
+    );
+
+    // Negative check: swapping [h_norm, e_norm] order in reference must diverge!
+    let (swapped_next0, swapped_logits0) = ref_inline_mtp(true);
+    assert!(
+        max_diff(&got_next0_v, &swapped_next0).max(max_diff(&got_logits0_v, &swapped_logits0))
+            > 1e-2,
+        "swapped [h_norm, e_norm] order must diverge from [e_norm, h_norm]"
+    );
+
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+#[ignore = "requires local Qwen4-35B-A3B-UD-Q4_K_XL GGUF checkpoint"]
+fn real_qwen4_35b_a3b_gguf_preflight_and_mtp_validation() {
+    let home = std::env::var("HOME").unwrap();
+    let path = PathBuf::from(home).join(
+        ".mlx-node/models/qwen4-35b-a3b-gguf/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+    );
+    if !path.is_file() {
+        return;
+    }
+    let mut store = weights::Store::open_descriptors(&path).unwrap();
+    assert_eq!(store.inline_mtp_block, Some(40));
+    let mut cfg = gguf::config(&store).unwrap();
+    assert_eq!(cfg.num_hidden_layers, 40);
+    assert_eq!(cfg.hidden_size, 2048);
+    assert_eq!(cfg.hc_count, 4);
+    assert_eq!(cfg.hc_lowrank, 256);
+    assert_eq!(cfg.max_position_embeddings, 1_048_576);
+    assert_eq!(cfg.ple_layer_ids, vec![2]);
+    load_plan::serve_context("Qwen4Exp", &mut cfg, Some(1_048_576)).unwrap();
+    assert!(!cfg.rope_scaling.yarn());
+    assert!(auxiliary::validate_mtp(&store, &cfg).unwrap());
+    let raw_vision = gguf::attach_mmproj(&mut store, &cfg, &path).unwrap();
+    let vision = media::Vision::metadata(&raw_vision, &store, &cfg).unwrap();
+    assert!(vision.available());
+    let inv = store.load_inventory(&cfg, true).unwrap();
+    assert!(inv.store_fixed_bytes > 0 && inv.experts.all > 0);
+    let mtp_est = store.mtp_bank_estimate().unwrap();
+    assert!(mtp_est > 500_000_000, "unexpected MTP estimate: {mtp_est}");
+    // Full Decoder::new exercises preflight() + init_ple_meta() without reading weights.
+    let dec = decoder::Decoder::new(cfg, store).unwrap();
+    assert_eq!(dec.weights.bytes_read, 0);
+}
+
+#[test]
+fn qwen4_35b_metal_gdn_decode_verify_tree_settle_and_prefill_parity() {
+    use crate::array::DType;
+    use crate::kernels::qwen4::metal as km;
+    if !crate::accelerator::host_has_metal()
+        || !crate::engine::persistence::compiled_forward_backend_available()
+    {
+        return;
+    }
+
+    let hk: usize = 16;
+    let hv: usize = 32;
+    let kd: usize = 128;
+    let vd: usize = 128;
+    let width: usize = (2 * hk + hv) * kd; // 8192
+    let v_width: usize = hv * vd; // 4096
+    let kc: usize = 4;
+    let hist_len: usize = kc - 1;
+    let eps: f64 = 1e-6;
+
+    let det_f32 = |n: usize, seed: u32, scale: f32| -> Vec<f32> {
+        let mut s = seed.wrapping_add(0x9e37_79b9);
+        (0..n)
+            .map(|_| {
+                s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let u = ((s >> 8) as f32) / ((1u32 << 24) as f32);
+                (u * 2.0 - 1.0) * scale
+            })
+            .collect()
+    };
+    let max_diff = |a: &[f32], b: &[f32]| -> f32 {
+        assert_eq!(a.len(), b.len());
+        a.iter()
+            .zip(b.iter())
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max)
+    };
+
+    let conv_w =
+        MxArray::from_float32(&det_f32(width * kc, 11, 0.35), &[width as i64, kc as i64]).unwrap();
+    let scale = MxArray::from_float32(
+        &(0..hv)
+            .map(|i| -0.05 - 0.01 * (i as f32))
+            .collect::<Vec<_>>(),
+        &[hv as i64],
+    )
+    .unwrap();
+    let dt = MxArray::from_float32(&det_f32(hv, 23, 0.5), &[hv as i64]).unwrap();
+    let norm_w = MxArray::from_float32(
+        &(0..vd)
+            .map(|i| 0.8 + 0.003 * (i as f32))
+            .collect::<Vec<_>>(),
+        &[vd as i64],
+    )
+    .unwrap();
+
+    // Reference step over a sequence [1, T, W] using math::* reference ops.
+    let ref_run = |qkv: &MxArray,
+                   z: &MxArray,
+                   a: &MxArray,
+                   b: &MxArray,
+                   hist_in: &MxArray,
+                   state_in: &MxArray,
+                   tiled_heads: bool|
+     -> (MxArray, MxArray, MxArray) {
+        let t = qkv.shape_at(1).unwrap();
+        let mut hist = Some(hist_in.clone());
+        let conv = math::conv_sequence(qkv, &conv_w, &mut hist, kc).unwrap();
+        let keydim = (hk * kd) as i64;
+        let q = math::l2(
+            &conv
+                .slice_axis(2, 0, keydim)
+                .unwrap()
+                .reshape(&[1, t, hk as i64, kd as i64])
+                .unwrap(),
+        )
+        .unwrap()
+        .mul_scalar((kd as f64).powf(-0.5))
+        .unwrap()
+        .astype(DType::Float32)
+        .unwrap();
+        let k = math::l2(
+            &conv
+                .slice_axis(2, keydim, 2 * keydim)
+                .unwrap()
+                .reshape(&[1, t, hk as i64, kd as i64])
+                .unwrap(),
+        )
+        .unwrap()
+        .astype(DType::Float32)
+        .unwrap();
+        let v = conv
+            .slice_axis(2, 2 * keydim, width as i64)
+            .unwrap()
+            .reshape(&[1, t, hv as i64, vd as i64])
+            .unwrap()
+            .astype(DType::Float32)
+            .unwrap();
+        let (decay, beta) = math::gdn_gates(a, b, &scale, &dt).unwrap();
+        let (y_raw, state_out) = if tiled_heads {
+            math::recurrent_sequence(&q, &k, &v, &decay, &beta, state_in).unwrap()
+        } else {
+            let repeats = (hv / hk) as i32;
+            let qr = q.repeat(repeats, 2).unwrap();
+            let kr = k.repeat(repeats, 2).unwrap();
+            math::recurrent_sequence(&qr, &kr, &v, &decay, &beta, state_in).unwrap()
+        };
+        let y_norm = math::norm(
+            &y_raw.astype(DType::BFloat16).unwrap(),
+            &norm_w,
+            vd,
+            eps,
+            false,
+        )
+        .unwrap()
+        .astype(DType::Float32)
+        .unwrap();
+        let z4 = z
+            .reshape(&[1, t, hv as i64, vd as i64])
+            .unwrap()
+            .astype(DType::Float32)
+            .unwrap();
+        let out = math::sigmoid_mul(&z4, &y_norm)
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap()
+            .reshape(&[1, t, v_width as i64])
+            .unwrap();
+        (out, state_out, hist.unwrap())
+    };
+
+    // 1. Complete GDN + strided QKV/Z from fused attn_qkv_gate [1, 1, 12288]
+    let fused_1 = MxArray::from_float32(
+        &det_f32(width + v_width, 31, 0.4),
+        &[1, 1, (width + v_width) as i64],
+    )
+    .unwrap()
+    .astype(DType::BFloat16)
+    .unwrap();
+    let qkv_1 = fused_1.slice_axis(2, 0, width as i64).unwrap();
+    let z_1 = fused_1
+        .slice_axis(2, width as i64, (width + v_width) as i64)
+        .unwrap()
+        .reshape(&[1, 1, hv as i64, vd as i64])
+        .unwrap();
+    let a_1 = MxArray::from_float32(&det_f32(hv, 41, 0.6), &[1, 1, hv as i64]).unwrap();
+    let b_1 = MxArray::from_float32(&det_f32(hv, 43, 0.6), &[1, 1, hv as i64]).unwrap();
+    let hist_0 = MxArray::from_float32(
+        &det_f32(hist_len * width, 47, 0.3),
+        &[hist_len as i64, width as i64],
+    )
+    .unwrap()
+    .astype(DType::BFloat16)
+    .unwrap();
+    let state_0 = MxArray::from_float32(
+        &det_f32(hv * vd * kd, 53, 0.15),
+        &[1, hv as i64, vd as i64, kd as i64],
+    )
+    .unwrap();
+
+    let (ref_y1, ref_s1, ref_h1) = ref_run(&qkv_1, &z_1, &a_1, &b_1, &hist_0, &state_0, true);
+    let (got_y1, got_s1, got_h1) = math::complete_gdn(
+        &qkv_1, &z_1, &a_1, &b_1, &conv_w, &hist_0, &scale, &dt, &state_0, &norm_w, eps,
+    )
+    .unwrap();
+    let d_y1 = max_diff(&got_y1.to_float32().unwrap(), &ref_y1.to_float32().unwrap());
+    assert!(
+        d_y1 < 1e-2,
+        "complete_gdn (16,32) y mismatch: max_diff={d_y1}"
+    );
+    let d_s1 = max_diff(&got_s1.to_float32().unwrap(), &ref_s1.to_float32().unwrap());
+    assert!(
+        d_s1 < 1e-3,
+        "complete_gdn (16,32) state mismatch: max_diff={d_s1}"
+    );
+    assert_eq!(
+        &*got_h1.to_float32().unwrap(),
+        &*ref_h1.to_float32().unwrap(),
+        "complete_gdn (16,32) conv history mismatch"
+    );
+
+    // 2. Multi-lane gdn_decode_batch (L=2) with strided qkv/z
+    let fused_l2 = MxArray::from_float32(
+        &det_f32(2 * (width + v_width), 61, 0.4),
+        &[1, 2, (width + v_width) as i64],
+    )
+    .unwrap()
+    .astype(DType::BFloat16)
+    .unwrap();
+    let qkv_l2 = fused_l2.slice_axis(2, 0, width as i64).unwrap();
+    let z_l2 = fused_l2
+        .slice_axis(2, width as i64, (width + v_width) as i64)
+        .unwrap();
+    let a_l2 = MxArray::from_float32(&det_f32(2 * hv, 67, 0.5), &[1, 2, hv as i64]).unwrap();
+    let b_l2 = MxArray::from_float32(&det_f32(2 * hv, 71, 0.5), &[1, 2, hv as i64]).unwrap();
+    let hist_l2 = MxArray::from_float32(
+        &det_f32(2 * hist_len * width, 73, 0.25),
+        &[2, hist_len as i64, width as i64],
+    )
+    .unwrap()
+    .astype(DType::BFloat16)
+    .unwrap();
+    let state_l2 = MxArray::from_float32(
+        &det_f32(2 * hv * vd * kd, 79, 0.12),
+        &[2, hv as i64, vd as i64, kd as i64],
+    )
+    .unwrap();
+    let (dec_y, dec_s, dec_h) = km::gdn_decode_batch(
+        &qkv_l2, &z_l2, &a_l2, &b_l2, &conv_w, &scale, &dt, &norm_w, &state_l2, &hist_l2, eps,
+    )
+    .unwrap()
+    .expect("gdn_decode_batch must accept (16, 32, 128, 128)");
+    for lane in 0..2i64 {
+        let (ry, rs, rh) = ref_run(
+            &qkv_l2.slice_axis(1, lane, lane + 1).unwrap(),
+            &z_l2.slice_axis(1, lane, lane + 1).unwrap(),
+            &a_l2.slice_axis(1, lane, lane + 1).unwrap(),
+            &b_l2.slice_axis(1, lane, lane + 1).unwrap(),
+            &hist_l2
+                .slice_axis(0, lane, lane + 1)
+                .unwrap()
+                .squeeze(Some(&[0]))
+                .unwrap(),
+            &state_l2.slice_axis(0, lane, lane + 1).unwrap(),
+            true,
+        );
+        assert!(
+            max_diff(
+                &dec_y
+                    .slice_axis(1, lane, lane + 1)
+                    .unwrap()
+                    .to_float32()
+                    .unwrap(),
+                &ry.to_float32().unwrap(),
+            ) < 1e-2,
+            "gdn_decode_batch lane={lane} y mismatch"
+        );
+        assert!(
+            max_diff(
+                &dec_s
+                    .slice_axis(0, lane, lane + 1)
+                    .unwrap()
+                    .to_float32()
+                    .unwrap(),
+                &rs.to_float32().unwrap(),
+            ) < 1e-3,
+            "gdn_decode_batch lane={lane} state mismatch"
+        );
+        assert_eq!(
+            &*dec_h
+                .slice_axis(0, lane, lane + 1)
+                .unwrap()
+                .squeeze(Some(&[0]))
+                .unwrap()
+                .to_float32()
+                .unwrap(),
+            &*rh.to_float32().unwrap(),
+            "gdn_decode_batch lane={lane} conv mismatch"
+        );
+    }
+
+    // 3. Deferred batch verify + replay settle for BOTH tiled_heads=true and false (hv / 2!)
+    for tiled_heads in [true, false] {
+        let t_step1: usize = 3;
+        let t_step2: usize = 4;
+        let keep_1: usize = 2;
+        let fused_s1 = MxArray::from_float32(
+            &det_f32(t_step1 * (width + v_width), 83, 0.35),
+            &[1, t_step1 as i64, (width + v_width) as i64],
+        )
+        .unwrap()
+        .astype(DType::BFloat16)
+        .unwrap();
+        let qkv_s1 = fused_s1.slice_axis(2, 0, width as i64).unwrap();
+        let z_s1 = fused_s1
+            .slice_axis(2, width as i64, (width + v_width) as i64)
+            .unwrap();
+        let a_s1 = MxArray::from_float32(
+            &det_f32(t_step1 * hv, 89, 0.4),
+            &[1, t_step1 as i64, hv as i64],
+        )
+        .unwrap();
+        let b_s1 = MxArray::from_float32(
+            &det_f32(t_step1 * hv, 97, 0.4),
+            &[1, t_step1 as i64, hv as i64],
+        )
+        .unwrap();
+        let dummy_pqkv = MxArray::zeros(&[1, width as i64], Some(DType::BFloat16)).unwrap();
+        let dummy_pk = MxArray::zeros(&[1, hk as i64, kd as i64], Some(DType::BFloat16)).unwrap();
+        let dummy_pv = MxArray::zeros(&[1, hv as i64, vd as i64], Some(DType::BFloat16)).unwrap();
+        let dummy_pg = MxArray::zeros(&[1, hv as i64], Some(DType::Float32)).unwrap();
+        let dummy_pb = MxArray::zeros(&[1, hv as i64], Some(DType::Float32)).unwrap();
+        let roff1 = MxArray::from_int32(&[0, t_step1 as i32], &[2]).unwrap();
+        let proff0 = MxArray::from_int32(&[0, 1], &[2]).unwrap();
+        let pkeep0 = MxArray::from_int32(&[0], &[1]).unwrap();
+        let hist_b = hist_0.expand_dims(0).unwrap();
+
+        let v1 = km::gdn_verify_batch_deferred(
+            &qkv_s1,
+            &z_s1,
+            &a_s1,
+            &b_s1,
+            &conv_w,
+            &scale,
+            &dt,
+            &norm_w,
+            &state_0,
+            &hist_b,
+            &dummy_pqkv,
+            &dummy_pk,
+            &dummy_pv,
+            &dummy_pg,
+            &dummy_pb,
+            &roff1,
+            &proff0,
+            &pkeep0,
+            eps,
+            tiled_heads,
+        )
+        .unwrap()
+        .expect("gdn_verify_batch_deferred step1 must accept (16,32)");
+        let (ref_y_s1, _, _) =
+            ref_run(&qkv_s1, &z_s1, &a_s1, &b_s1, &hist_0, &state_0, tiled_heads);
+        assert!(
+            max_diff(
+                &v1.out.to_float32().unwrap(),
+                &ref_y_s1.to_float32().unwrap()
+            ) < 1e-2,
+            "verify_batch step1 tiled={tiled_heads} y mismatch"
+        );
+
+        // Step 2 folds keep_1=2 rows from step 1 and verifies t_step2=4 new rows (with strided prev_qkv!).
+        let fused_s2 = MxArray::from_float32(
+            &det_f32(t_step2 * (width + v_width), 101, 0.35),
+            &[1, t_step2 as i64, (width + v_width) as i64],
+        )
+        .unwrap()
+        .astype(DType::BFloat16)
+        .unwrap();
+        let qkv_s2 = fused_s2.slice_axis(2, 0, width as i64).unwrap();
+        let z_s2 = fused_s2
+            .slice_axis(2, width as i64, (width + v_width) as i64)
+            .unwrap();
+        let a_s2 = MxArray::from_float32(
+            &det_f32(t_step2 * hv, 103, 0.4),
+            &[1, t_step2 as i64, hv as i64],
+        )
+        .unwrap();
+        let b_s2 = MxArray::from_float32(
+            &det_f32(t_step2 * hv, 107, 0.4),
+            &[1, t_step2 as i64, hv as i64],
+        )
+        .unwrap();
+        let prev_qkv_2d = qkv_s1.reshape(&[t_step1 as i64, width as i64]).unwrap();
+        let roff2 = MxArray::from_int32(&[0, t_step2 as i32], &[2]).unwrap();
+        let proff1 = MxArray::from_int32(&[0, t_step1 as i32], &[2]).unwrap();
+        let pkeep1 = MxArray::from_int32(&[keep_1 as i32], &[1]).unwrap();
+
+        let v2 = km::gdn_verify_batch_deferred(
+            &qkv_s2,
+            &z_s2,
+            &a_s2,
+            &b_s2,
+            &conv_w,
+            &scale,
+            &dt,
+            &norm_w,
+            &v1.state_out,
+            &v1.conv_out,
+            &prev_qkv_2d,
+            &v1.k_tape,
+            &v1.v_tape,
+            &v1.g_tape,
+            &v1.beta_tape,
+            &roff2,
+            &proff1,
+            &pkeep1,
+            eps,
+            tiled_heads,
+        )
+        .unwrap()
+        .expect("gdn_verify_batch_deferred step2 must accept (16,32)");
+        let (_, ref_settled_s, ref_settled_h) = ref_run(
+            &qkv_s1.slice_axis(1, 0, keep_1 as i64).unwrap(),
+            &z_s1.slice_axis(1, 0, keep_1 as i64).unwrap(),
+            &a_s1.slice_axis(1, 0, keep_1 as i64).unwrap(),
+            &b_s1.slice_axis(1, 0, keep_1 as i64).unwrap(),
+            &hist_0,
+            &state_0,
+            tiled_heads,
+        );
+        let (ref_y_s2, _, _) = ref_run(
+            &qkv_s2,
+            &z_s2,
+            &a_s2,
+            &b_s2,
+            &ref_settled_h,
+            &ref_settled_s,
+            tiled_heads,
+        );
+        assert!(
+            max_diff(
+                &v2.out.to_float32().unwrap(),
+                &ref_y_s2.to_float32().unwrap()
+            ) < 1e-2,
+            "verify_batch step2 tiled={tiled_heads} y mismatch"
+        );
+        assert!(
+            max_diff(
+                &v2.state_out.to_float32().unwrap(),
+                &ref_settled_s.to_float32().unwrap()
+            ) < 1e-3,
+            "verify_batch step2 tiled={tiled_heads} settled state mismatch"
+        );
+
+        // Replay settle must match settled state & conv history identically!
+        let (set_s, set_h) = km::gdn_replay_settle(
+            &v1.state_out,
+            &v1.conv_out,
+            &prev_qkv_2d,
+            &v1.k_tape,
+            &v1.v_tape,
+            &v1.g_tape,
+            &v1.beta_tape,
+            &proff1,
+            &pkeep1,
+            tiled_heads,
+        )
+        .unwrap()
+        .expect("gdn_replay_settle must accept (16,32)");
+        assert!(
+            max_diff(
+                &set_s.to_float32().unwrap(),
+                &ref_settled_s.to_float32().unwrap()
+            ) < 1e-3,
+            "gdn_replay_settle tiled={tiled_heads} state mismatch"
+        );
+        assert_eq!(
+            &*set_h.squeeze(Some(&[0])).unwrap().to_float32().unwrap(),
+            &*ref_settled_h.to_float32().unwrap(),
+            "gdn_replay_settle tiled={tiled_heads} conv mismatch"
+        );
+    }
+
+    // 4. Tree verify deferred (T=5 branching tree: 0 -> 1 -> 2 and 0 -> 3 -> 4)
+    let t_tree: usize = 5;
+    let fused_tr = MxArray::from_float32(
+        &det_f32(t_tree * (width + v_width), 109, 0.3),
+        &[1, t_tree as i64, (width + v_width) as i64],
+    )
+    .unwrap()
+    .astype(DType::BFloat16)
+    .unwrap();
+    let qkv_tr = fused_tr.slice_axis(2, 0, width as i64).unwrap();
+    let z_tr = fused_tr
+        .slice_axis(2, width as i64, (width + v_width) as i64)
+        .unwrap();
+    let a_tr = MxArray::from_float32(
+        &det_f32(t_tree * hv, 113, 0.4),
+        &[1, t_tree as i64, hv as i64],
+    )
+    .unwrap();
+    let b_tr = MxArray::from_float32(
+        &det_f32(t_tree * hv, 127, 0.4),
+        &[1, t_tree as i64, hv as i64],
+    )
+    .unwrap();
+    let pmask0 = MxArray::from_uint32(&[0u32], &[1]).unwrap();
+    // ancestors bitmasks: node 0: {0}, 1: {0,1}, 2: {0,1,2}, 3: {0,3}, 4: {0,3,4}
+    let anc = MxArray::from_uint32(&[0b00001, 0b00011, 0b00111, 0b01001, 0b11001], &[5]).unwrap();
+    let taps = MxArray::from_int32(
+        &[
+            -3, -2, -1, 0, // node 0
+            -2, -1, 0, 1, // node 1
+            -1, 0, 1, 2, // node 2
+            -2, -1, 0, 3, // node 3
+            -1, 0, 3, 4, // node 4
+        ],
+        &[5, 4],
+    )
+    .unwrap();
+    let dummy_pqkv = MxArray::zeros(&[1, width as i64], Some(DType::BFloat16)).unwrap();
+    let dummy_pk = MxArray::zeros(&[1, hk as i64, kd as i64], Some(DType::BFloat16)).unwrap();
+    let dummy_pv = MxArray::zeros(&[1, hv as i64, vd as i64], Some(DType::BFloat16)).unwrap();
+    let dummy_pg = MxArray::zeros(&[1, hv as i64], Some(DType::Float32)).unwrap();
+    let dummy_pb = MxArray::zeros(&[1, hv as i64], Some(DType::Float32)).unwrap();
+    let tr_out = km::gdn_verify_tree_deferred(
+        &qkv_tr,
+        &z_tr,
+        &a_tr,
+        &b_tr,
+        &conv_w,
+        &scale,
+        &dt,
+        &norm_w,
+        &state_0,
+        &hist_0,
+        &dummy_pqkv,
+        &dummy_pk,
+        &dummy_pv,
+        &dummy_pg,
+        &dummy_pb,
+        &pmask0,
+        &anc,
+        &taps,
+        eps,
+        false,
+        true,
+    )
+    .unwrap()
+    .expect("gdn_verify_tree_deferred must accept (16,32)");
+    // Verify branch B = [0, 3, 4] against linear reference!
+    let idx_b = MxArray::from_int32(&[0, 3, 4], &[3]).unwrap();
+    let (ref_yb, _, _) = ref_run(
+        &qkv_tr.take(&idx_b, 1).unwrap(),
+        &z_tr.take(&idx_b, 1).unwrap(),
+        &a_tr.take(&idx_b, 1).unwrap(),
+        &b_tr.take(&idx_b, 1).unwrap(),
+        &hist_0,
+        &state_0,
+        false,
+    );
+    let got_yb = tr_out.out.take(&idx_b, 1).unwrap();
+    assert!(
+        max_diff(&got_yb.to_float32().unwrap(), &ref_yb.to_float32().unwrap()) < 2e-2,
+        "gdn_verify_tree_deferred (16,32) branch [0,3,4] mismatch"
+    );
+
+    // 5. GDN prefill fused (T=12, strided BF16 qkv/z AND strided BF16 a/b from ssm_beta_alpha!) + gdn_prepare
+    let t_pf: usize = 12;
+    let fused_pf = MxArray::from_float32(
+        &det_f32(t_pf * (width + v_width), 131, 0.3),
+        &[1, t_pf as i64, (width + v_width) as i64],
+    )
+    .unwrap()
+    .astype(DType::BFloat16)
+    .unwrap();
+    let qkv_pf = fused_pf.slice_axis(2, 0, width as i64).unwrap();
+    let z_pf = fused_pf
+        .slice_axis(2, width as i64, (width + v_width) as i64)
+        .unwrap();
+    let ba_pf = MxArray::from_float32(
+        &det_f32(t_pf * 2 * hv, 137, 0.4),
+        &[1, t_pf as i64, (2 * hv) as i64],
+    )
+    .unwrap()
+    .astype(DType::BFloat16)
+    .unwrap();
+    let b_pf = ba_pf.slice_axis(2, 0, hv as i64).unwrap();
+    let a_pf = ba_pf.slice_axis(2, hv as i64, (2 * hv) as i64).unwrap();
+    let (pf_y, pf_s, pf_h) = km::gdn_prefill_fused(
+        &qkv_pf,
+        &z_pf,
+        &a_pf,
+        &b_pf,
+        &conv_w,
+        &scale,
+        &dt,
+        &norm_w,
+        Some(&state_0),
+        Some(&hist_0),
+        eps as f32,
+        true,
+        true,
+    )
+    .unwrap()
+    .expect("gdn_prefill_fused must accept (16,32)");
+    let (ref_pf_y, ref_pf_s, ref_pf_h) =
+        ref_run(&qkv_pf, &z_pf, &a_pf, &b_pf, &hist_0, &state_0, true);
+    assert!(
+        max_diff(&pf_y.to_float32().unwrap(), &ref_pf_y.to_float32().unwrap()) < 2e-2,
+        "gdn_prefill_fused (16,32) y mismatch"
+    );
+    assert!(
+        max_diff(&pf_s.to_float32().unwrap(), &ref_pf_s.to_float32().unwrap()) < 1e-2,
+        "gdn_prefill_fused (16,32) state mismatch"
+    );
+    assert_eq!(
+        &*pf_h.to_float32().unwrap(),
+        &*ref_pf_h.to_float32().unwrap(),
+        "gdn_prefill_fused (16,32) conv history mismatch"
+    );
+
+    let mut prep_hist = Some(hist_0.clone());
+    let prepared = math::gdn_prepare(&qkv_pf, &a_pf, &b_pf, &conv_w, &mut prep_hist, &scale, &dt)
+        .unwrap()
+        .expect("gdn_prepare must accept (16,32)");
+    assert_eq!(
+        &*prepared[0].shape().unwrap(),
+        &[1, t_pf as i64, hk as i64, kd as i64]
+    );
+    assert_eq!(
+        &*prepared[2].shape().unwrap(),
+        &[1, t_pf as i64, hv as i64, vd as i64]
+    );
+    assert_eq!(
+        &*prep_hist.unwrap().to_float32().unwrap(),
+        &*ref_pf_h.to_float32().unwrap(),
+        "gdn_prepare (16,32) history mismatch"
+    );
+}
+
+#[test]
+fn qwen4_35b_metal_sparse_qsa_prefill_g8_parity() {
+    use crate::array::DType;
+    use crate::kernels::qwen4::metal as km;
+    if !crate::accelerator::host_has_metal()
+        || !crate::engine::persistence::compiled_forward_backend_available()
+    {
+        return;
+    }
+
+    let num_q_heads: usize = 16;
+    let num_kv_heads: usize = 2;
+    let group: usize = num_q_heads / num_kv_heads; // 8
+    let hd: usize = 256;
+    let page_size: usize = 32;
+    let ratio: usize = 4;
+    let rope_dims: usize = 64;
+    let half_rope: usize = rope_dims / 2;
+    let eps: f32 = 1e-6;
+    let scale: f32 = (hd as f32).powf(-0.5);
+
+    let det_f32 = |n: usize, seed: u32, amp: f32| -> Vec<f32> {
+        let mut s = seed.wrapping_add(0x9e37_79b9);
+        (0..n)
+            .map(|_| {
+                s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let u = ((s >> 8) as f32) / ((1u32 << 24) as f32);
+                (u * 2.0 - 1.0) * amp
+            })
+            .collect()
+    };
+    let max_diff = |a: &[f32], b: &[f32]| -> f32 {
+        assert_eq!(a.len(), b.len());
+        a.iter()
+            .zip(b.iter())
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max)
+    };
+
+    let q_norm_w = MxArray::from_float32(
+        &det_f32(hd, 17, 0.5)
+            .into_iter()
+            .map(|v| 1.0 + v)
+            .collect::<Vec<_>>(),
+        &[hd as i64],
+    )
+    .unwrap();
+    let k_norm_w = MxArray::from_float32(
+        &det_f32(hd, 19, 0.5)
+            .into_iter()
+            .map(|v| 1.0 + v)
+            .collect::<Vec<_>>(),
+        &[hd as i64],
+    )
+    .unwrap();
+
+    let ref_rope_norm =
+        |raw: &MxArray, heads: usize, nw: &MxArray, cos: &MxArray, sin: &MxArray| -> MxArray {
+            let t = raw.shape_at(1).unwrap();
+            let raw4 = raw.reshape(&[1, t, heads as i64, hd as i64]).unwrap();
+            let normed = math::norm(&raw4, nw, hd, eps as f64, false).unwrap();
+            let h4 = normed.transpose(Some(&[0, 2, 1, 3])).unwrap();
+            let rot = h4.slice_axis(3, 0, rope_dims as i64).unwrap();
+            let pass = h4.slice_axis(3, rope_dims as i64, hd as i64).unwrap();
+            let x1 = rot.slice_axis(3, 0, half_rope as i64).unwrap();
+            let x2 = rot
+                .slice_axis(3, half_rope as i64, rope_dims as i64)
+                .unwrap();
+            let c = cos.reshape(&[1, 1, t, half_rope as i64]).unwrap();
+            let s = sin.reshape(&[1, 1, t, half_rope as i64]).unwrap();
+            let r1 = x1.mul(&c).unwrap().sub(&x2.mul(&s).unwrap()).unwrap();
+            let r2 = x2.mul(&c).unwrap().add(&x1.mul(&s).unwrap()).unwrap();
+            MxArray::concatenate_many(vec![&r1, &r2, &pass], Some(3)).unwrap()
+        };
+
+    // Case A: BF16 KV pool + dense causal + fused sigmoid(gate), T=19 (crosses 8/16 tile boundaries)
+    {
+        let t: usize = 19;
+        let pool_blocks: usize = 4;
+        let qg = MxArray::from_float32(
+            &det_f32(t * num_q_heads * 2 * hd, 211, 0.4),
+            &[1, t as i64, (num_q_heads * 2 * hd) as i64],
+        )
+        .unwrap()
+        .astype(DType::BFloat16)
+        .unwrap();
+        let k_in = MxArray::from_float32(
+            &det_f32(t * num_kv_heads * hd, 223, 0.4),
+            &[1, t as i64, (num_kv_heads * hd) as i64],
+        )
+        .unwrap()
+        .astype(DType::BFloat16)
+        .unwrap();
+        let v_in = MxArray::from_float32(
+            &det_f32(t * num_kv_heads * hd, 227, 0.4),
+            &[1, t as i64, (num_kv_heads * hd) as i64],
+        )
+        .unwrap()
+        .astype(DType::BFloat16)
+        .unwrap();
+        let angles: Vec<f32> = (0..t)
+            .flat_map(|pos| (0..half_rope).map(move |j| (pos as f32) * 0.03 * (j as f32 + 1.0)))
+            .collect();
+        let cos_tbl = MxArray::from_float32(
+            &angles.iter().map(|a| a.cos()).collect::<Vec<_>>(),
+            &[t as i64, half_rope as i64],
+        )
+        .unwrap()
+        .astype(DType::BFloat16)
+        .unwrap();
+        let sin_tbl = MxArray::from_float32(
+            &angles.iter().map(|a| a.sin()).collect::<Vec<_>>(),
+            &[t as i64, half_rope as i64],
+        )
+        .unwrap()
+        .astype(DType::BFloat16)
+        .unwrap();
+        let block_table = MxArray::from_int32(&[2, 0, 3, 1], &[4]).unwrap();
+        let k_pool = MxArray::zeros(
+            &[
+                pool_blocks as i64,
+                num_kv_heads as i64,
+                page_size as i64,
+                hd as i64,
+            ],
+            Some(DType::BFloat16),
+        )
+        .unwrap();
+        let v_pool = MxArray::zeros(
+            &[
+                pool_blocks as i64,
+                num_kv_heads as i64,
+                page_size as i64,
+                hd as i64,
+            ],
+            Some(DType::BFloat16),
+        )
+        .unwrap();
+
+        let prep = km::sparse_qsa_qkv_prep_store(
+            &qg,
+            &k_in,
+            &v_in,
+            &q_norm_w,
+            &k_norm_w,
+            &cos_tbl,
+            &sin_tbl,
+            &block_table,
+            &k_pool,
+            &v_pool,
+            None,
+            None,
+            0,
+            page_size,
+            rope_dims,
+            eps,
+            0.0,
+        )
+        .unwrap()
+        .expect("sparse_qsa_qkv_prep_store must accept num_q_heads=16");
+        assert_eq!(
+            &*prep.q_staged.shape().unwrap(),
+            &[2, 24, group as i64, hd as i64]
+        );
+
+        let got = km::sparse_qsa_prefill(
+            &prep.q_staged,
+            &prep.k_pool,
+            &prep.v_pool,
+            None,
+            None,
+            &block_table,
+            None,
+            None,
+            Some(&qg),
+            0,
+            t,
+            page_size,
+            ratio,
+            scale,
+        )
+        .unwrap()
+        .expect("sparse_qsa_prefill must accept group=8 (BF16 dense)");
+        assert_eq!(
+            &*got.shape().unwrap(),
+            &[1, t as i64, (num_q_heads * hd) as i64]
+        );
+
+        let qg4 = qg
+            .reshape(&[1, t as i64, num_q_heads as i64, (2 * hd) as i64])
+            .unwrap();
+        let q_raw = qg4
+            .slice_axis(3, 0, hd as i64)
+            .unwrap()
+            .reshape(&[1, t as i64, (num_q_heads * hd) as i64])
+            .unwrap();
+        let q_ref = ref_rope_norm(&q_raw, num_q_heads, &q_norm_w, &cos_tbl, &sin_tbl);
+        let k_ref = ref_rope_norm(&k_in, num_kv_heads, &k_norm_w, &cos_tbl, &sin_tbl);
+        let v_ref = v_in
+            .reshape(&[1, t as i64, num_kv_heads as i64, hd as i64])
+            .unwrap()
+            .transpose(Some(&[0, 2, 1, 3]))
+            .unwrap();
+        let attn =
+            crate::array::scaled_dot_product_attention_causal(&q_ref, &k_ref, &v_ref, scale as f64)
+                .unwrap();
+        let ref_out = math::attention_output(&attn, &qg4).unwrap();
+        let diff = max_diff(&got.to_float32().unwrap(), &ref_out.to_float32().unwrap());
+        assert!(
+            diff < 2e-2,
+            "sparse_qsa_prefill G=8 BF16 dense max diff={diff}"
+        );
+    }
+
+    // Case B: Int8 KV pool + sparse block selection + non-zero base=40, T=12
+    {
+        let base: usize = 40;
+        let t: usize = 12;
+        let total: usize = base + t; // 52 tokens = 13 blocks (ratio=4)
+        let pool_blocks: usize = 4;
+        let qg_all = MxArray::from_float32(
+            &det_f32(total * num_q_heads * 2 * hd, 251, 0.35),
+            &[1, total as i64, (num_q_heads * 2 * hd) as i64],
+        )
+        .unwrap()
+        .astype(DType::BFloat16)
+        .unwrap();
+        let k_all = MxArray::from_float32(
+            &det_f32(total * num_kv_heads * hd, 257, 0.35),
+            &[1, total as i64, (num_kv_heads * hd) as i64],
+        )
+        .unwrap()
+        .astype(DType::BFloat16)
+        .unwrap();
+        let v_all = MxArray::from_float32(
+            &det_f32(total * num_kv_heads * hd, 263, 0.35),
+            &[1, total as i64, (num_kv_heads * hd) as i64],
+        )
+        .unwrap()
+        .astype(DType::BFloat16)
+        .unwrap();
+        let angles: Vec<f32> = (0..total)
+            .flat_map(|pos| (0..half_rope).map(move |j| (pos as f32) * 0.02 * (j as f32 + 1.0)))
+            .collect();
+        let cos_all = MxArray::from_float32(
+            &angles.iter().map(|a| a.cos()).collect::<Vec<_>>(),
+            &[total as i64, half_rope as i64],
+        )
+        .unwrap()
+        .astype(DType::BFloat16)
+        .unwrap();
+        let sin_all = MxArray::from_float32(
+            &angles.iter().map(|a| a.sin()).collect::<Vec<_>>(),
+            &[total as i64, half_rope as i64],
+        )
+        .unwrap()
+        .astype(DType::BFloat16)
+        .unwrap();
+        let block_table = MxArray::from_int32(&[3, 1, 0, 2], &[4]).unwrap();
+        let k_pool = MxArray::zeros(
+            &[
+                pool_blocks as i64,
+                num_kv_heads as i64,
+                page_size as i64,
+                hd as i64,
+            ],
+            Some(DType::Int8),
+        )
+        .unwrap();
+        let v_pool = MxArray::zeros(
+            &[
+                pool_blocks as i64,
+                num_kv_heads as i64,
+                page_size as i64,
+                hd as i64,
+            ],
+            Some(DType::Int8),
+        )
+        .unwrap();
+        let k_scales = MxArray::zeros(
+            &[pool_blocks as i64, num_kv_heads as i64, page_size as i64],
+            Some(DType::Float32),
+        )
+        .unwrap();
+        let v_scales = MxArray::zeros(
+            &[pool_blocks as i64, num_kv_heads as i64, page_size as i64],
+            Some(DType::Float32),
+        )
+        .unwrap();
+
+        // Populate prefix [0..base) then query chunk [base..total)
+        let prep_pfx = km::sparse_qsa_qkv_prep_store(
+            &qg_all.slice_axis(1, 0, base as i64).unwrap(),
+            &k_all.slice_axis(1, 0, base as i64).unwrap(),
+            &v_all.slice_axis(1, 0, base as i64).unwrap(),
+            &q_norm_w,
+            &k_norm_w,
+            &cos_all.slice_axis(0, 0, base as i64).unwrap(),
+            &sin_all.slice_axis(0, 0, base as i64).unwrap(),
+            &block_table,
+            &k_pool,
+            &v_pool,
+            Some(&k_scales),
+            Some(&v_scales),
+            0,
+            page_size,
+            rope_dims,
+            eps,
+            0.0,
+        )
+        .unwrap()
+        .unwrap();
+        let qg_q = qg_all.slice_axis(1, base as i64, total as i64).unwrap();
+        let prep_q = km::sparse_qsa_qkv_prep_store(
+            &qg_q,
+            &k_all.slice_axis(1, base as i64, total as i64).unwrap(),
+            &v_all.slice_axis(1, base as i64, total as i64).unwrap(),
+            &q_norm_w,
+            &k_norm_w,
+            &cos_all.slice_axis(0, base as i64, total as i64).unwrap(),
+            &sin_all.slice_axis(0, base as i64, total as i64).unwrap(),
+            &block_table,
+            &prep_pfx.k_pool,
+            &prep_pfx.v_pool,
+            prep_pfx.k_scales.as_ref(),
+            prep_pfx.v_scales.as_ref(),
+            base,
+            page_size,
+            rope_dims,
+            eps,
+            0.0,
+        )
+        .unwrap()
+        .unwrap();
+
+        // Sparse picks: 4 blocks per row out of the complete blocks before each row
+        let topk: usize = 4;
+        let mut sel_data = Vec::with_capacity(t * topk);
+        let mut qe_data = Vec::with_capacity(t);
+        for r in 0..t {
+            let qe = base + r + 1;
+            qe_data.push(qe as i32);
+            let complete = qe / ratio;
+            let picks = [0i32, 3, (complete - 2) as i32, (complete - 1) as i32];
+            sel_data.extend_from_slice(&picks);
+        }
+        let selected = MxArray::from_int32(&sel_data, &[1, t as i64, topk as i64]).unwrap();
+        let query_ends = MxArray::from_int32(&qe_data, &[1, t as i64]).unwrap();
+
+        let got = km::sparse_qsa_prefill(
+            &prep_q.q_staged,
+            &prep_q.k_pool,
+            &prep_q.v_pool,
+            prep_q.k_scales.as_ref(),
+            prep_q.v_scales.as_ref(),
+            &block_table,
+            Some(&selected),
+            Some(&query_ends),
+            Some(&qg_q),
+            base,
+            t,
+            page_size,
+            ratio,
+            scale,
+        )
+        .unwrap()
+        .expect("sparse_qsa_prefill must accept group=8 (Int8 sparse)");
+
+        let qg4_q = qg_q
+            .reshape(&[1, t as i64, num_q_heads as i64, (2 * hd) as i64])
+            .unwrap();
+        let q_raw = qg4_q
+            .slice_axis(3, 0, hd as i64)
+            .unwrap()
+            .reshape(&[1, t as i64, (num_q_heads * hd) as i64])
+            .unwrap();
+        let q_ref = ref_rope_norm(
+            &q_raw,
+            num_q_heads,
+            &q_norm_w,
+            &cos_all.slice_axis(0, base as i64, total as i64).unwrap(),
+            &sin_all.slice_axis(0, base as i64, total as i64).unwrap(),
+        );
+        let k_ref = ref_rope_norm(&k_all, num_kv_heads, &k_norm_w, &cos_all, &sin_all);
+        let v_ref = v_all
+            .reshape(&[1, total as i64, num_kv_heads as i64, hd as i64])
+            .unwrap()
+            .transpose(Some(&[0, 2, 1, 3]))
+            .unwrap();
+        let attn = math::qsa_attention_flat(
+            &q_ref,
+            &k_ref,
+            &v_ref,
+            &selected,
+            &query_ends,
+            base,
+            scale as f64,
+            ratio,
+        )
+        .unwrap();
+        let ref_out = math::attention_output(&attn, &qg4_q).unwrap();
+        let diff = max_diff(&got.to_float32().unwrap(), &ref_out.to_float32().unwrap());
+        assert!(
+            diff < 4e-2,
+            "sparse_qsa_prefill G=8 Int8 sparse max diff={diff}"
+        );
+    }
+}
+
+#[test]
+fn qwen4_35b_metal_inject_norm_ple_gate_conv_and_stream_mean_parity() {
+    use crate::array::DType;
+    use crate::kernels::qwen4::metal as km;
+    if !crate::accelerator::host_has_metal()
+        || !crate::engine::persistence::compiled_forward_backend_available()
+    {
+        return;
+    }
+
+    let h: usize = 2048;
+    let hc: usize = 4;
+    let w: usize = hc * h; // 8192
+    let eps: f64 = 1e-6;
+    let det_f32 = |n: usize, seed: u32, amp: f32| -> Vec<f32> {
+        let mut s = seed.wrapping_add(0x9e37_79b9);
+        (0..n)
+            .map(|_| {
+                s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let u = ((s >> 8) as f32) / ((1u32 << 24) as f32);
+                (u * 2.0 - 1.0) * amp
+            })
+            .collect()
+    };
+    let max_diff = |a: &[f32], b: &[f32]| -> f32 {
+        assert_eq!(a.len(), b.len());
+        a.iter()
+            .zip(b.iter())
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max)
+    };
+
+    // 1. HC InjectNorm + hyper norm (H=2048, hc=4, W=8192) across rows=1, 5, 16
+    let norm_w = MxArray::from_float32(
+        &det_f32(w, 307, 0.5)
+            .into_iter()
+            .map(|v| 1.0 + v)
+            .collect::<Vec<_>>(),
+        &[w as i64],
+    )
+    .unwrap();
+    for rows in [1i64, 5, 16] {
+        let x = MxArray::from_float32(
+            &det_f32(rows as usize * w, 311 + rows as u32, 0.8),
+            &[1, rows, w as i64],
+        )
+        .unwrap()
+        .astype(DType::BFloat16)
+        .unwrap();
+        let branch = MxArray::from_float32(
+            &det_f32(rows as usize * h, 313 + rows as u32, 0.7),
+            &[1, rows, h as i64],
+        )
+        .unwrap()
+        .astype(DType::BFloat16)
+        .unwrap();
+        let gate = MxArray::from_float32(
+            &det_f32(rows as usize * hc, 317 + rows as u32, 0.9),
+            &[1, rows, hc as i64],
+        )
+        .unwrap()
+        .astype(DType::BFloat16)
+        .unwrap();
+
+        let (got_s, got_n) = km::inject_norm(&x, &branch, &gate, &norm_w, eps)
+            .unwrap()
+            .expect("inject_norm must accept H=2048, hc=4");
+        let ref_s = x
+            .add(
+                &branch
+                    .expand_dims(-2)
+                    .unwrap()
+                    .mul(&gate.expand_dims(-1).unwrap())
+                    .unwrap()
+                    .reshape(&[1, rows, w as i64])
+                    .unwrap(),
+            )
+            .unwrap();
+        let grouped = ref_s
+            .astype(DType::Float32)
+            .unwrap()
+            .reshape(&[rows, hc as i64, h as i64])
+            .unwrap();
+        let denom = grouped
+            .square()
+            .unwrap()
+            .mean(Some(&[-1]), Some(true))
+            .unwrap()
+            .add_scalar(eps)
+            .unwrap()
+            .sqrt()
+            .unwrap();
+        let ref_n = grouped
+            .div(&denom)
+            .unwrap()
+            .mul(&norm_w.reshape(&[hc as i64, h as i64]).unwrap())
+            .unwrap()
+            .reshape(&[1, rows, w as i64])
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+        assert_eq!(
+            &*got_s.to_float32().unwrap(),
+            &*ref_s.to_float32().unwrap(),
+            "inject_norm stream rows={rows}"
+        );
+        assert_eq!(
+            &*got_n.to_float32().unwrap(),
+            &*ref_n.to_float32().unwrap(),
+            "inject_norm normed rows={rows}"
+        );
+
+        // Direct norm-only path via mlx_qwen4_norm(group=2048, centered=false)
+        let got_norm = math::norm(&ref_s, &norm_w, h, eps, false).unwrap();
+        assert_eq!(
+            &*got_norm.to_float32().unwrap(),
+            &*ref_n.to_float32().unwrap(),
+            "mlx_qwen4_norm W=8192 rows={rows}"
+        );
+    }
+
+    // Negative check: single-stream [1, 4, 2048] with group=2048 must NOT mis-route into 4-stream hyper norm!
+    {
+        let single_x = MxArray::from_float32(&det_f32(4 * h, 331, 0.8), &[1, 4, h as i64])
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+        let single_w = MxArray::from_float32(
+            &det_f32(h, 337, 0.4)
+                .into_iter()
+                .map(|v| 1.0 + v)
+                .collect::<Vec<_>>(),
+            &[h as i64],
+        )
+        .unwrap();
+        let got = math::norm(&single_x, &single_w, h, eps, false).unwrap();
+        let xf = single_x.astype(DType::Float32).unwrap();
+        let denom = xf
+            .square()
+            .unwrap()
+            .mean(Some(&[-1]), Some(true))
+            .unwrap()
+            .add_scalar(eps)
+            .unwrap()
+            .sqrt()
+            .unwrap();
+        let expected = xf
+            .div(&denom)
+            .unwrap()
+            .mul(&single_w)
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+        assert_eq!(
+            &*got.to_float32().unwrap(),
+            &*expected.to_float32().unwrap(),
+            "single-stream H=2048 norm must stay exact"
+        );
+    }
+
+    // 2. StreamMean + Prefill HC mix (H=2048, W=8192)
+    {
+        let rows = 12i64;
+        let x = MxArray::from_float32(&det_f32(rows as usize * w, 347, 0.7), &[1, rows, w as i64])
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+        let got_mean = km::stream_mean_bf16(&x)
+            .unwrap()
+            .expect("stream_mean_bf16 must accept W=8192");
+        let mut ref_sum = x
+            .slice_axis(2, 0, h as i64)
+            .unwrap()
+            .astype(DType::Float32)
+            .unwrap();
+        for s in 1..hc {
+            ref_sum = ref_sum
+                .add(
+                    &x.slice_axis(2, (s * h) as i64, ((s + 1) * h) as i64)
+                        .unwrap()
+                        .astype(DType::Float32)
+                        .unwrap(),
+                )
+                .unwrap();
+        }
+        let ref_mean = ref_sum
+            .div_scalar(hc as f64)
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+        assert_eq!(
+            &*got_mean.to_float32().unwrap(),
+            &*ref_mean.to_float32().unwrap(),
+            "stream_mean W=8192 mismatch"
+        );
+
+        let up = MxArray::from_float32(&det_f32(rows as usize * w, 349, 0.6), &[1, rows, w as i64])
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+        let got_mix = km::prefill_hc_mix(&up, &x)
+            .unwrap()
+            .expect("prefill_hc_mix must accept W=8192");
+        let ref_mix = crate::nn::Activations::sigmoid(&up)
+            .unwrap()
+            .mul(&x)
+            .unwrap()
+            .reshape(&[1, rows, hc as i64, h as i64])
+            .unwrap()
+            .sum(Some(&[2]), Some(false))
+            .unwrap()
+            .div_scalar(hc as f64)
+            .unwrap();
+        assert!(
+            max_diff(
+                &got_mix.to_float32().unwrap(),
+                &ref_mix.to_float32().unwrap()
+            ) < 2e-2,
+            "prefill_hc_mix W=8192 mismatch"
+        );
+    }
+
+    // 3. PLE GateConv (T=1, T=12) + PLE Tree GateConv (T=4) + prefill_ple_conv (W=8192)
+    {
+        let nk_w = MxArray::from_float32(
+            &det_f32(w, 353, 0.4)
+                .into_iter()
+                .map(|v| 1.0 + v)
+                .collect::<Vec<_>>(),
+            &[w as i64],
+        )
+        .unwrap();
+        let nq_w = MxArray::from_float32(
+            &det_f32(w, 359, 0.4)
+                .into_iter()
+                .map(|v| 1.0 + v)
+                .collect::<Vec<_>>(),
+            &[w as i64],
+        )
+        .unwrap();
+        let nc_w = MxArray::from_float32(
+            &det_f32(w, 367, 0.4)
+                .into_iter()
+                .map(|v| 1.0 + v)
+                .collect::<Vec<_>>(),
+            &[w as i64],
+        )
+        .unwrap();
+        let cw = MxArray::from_float32(&det_f32(w * 4, 373, 0.35), &[w as i64, 4]).unwrap();
+        let hist = MxArray::from_float32(&det_f32(9 * w, 379, 0.3), &[9, w as i64])
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+
+        let ref_ple_pre = |x: &MxArray, key: &MxArray, value: &MxArray| -> (MxArray, MxArray) {
+            let t = x.shape_at(1).unwrap();
+            let k = math::norm(key, &nk_w, h, eps, false)
+                .unwrap()
+                .reshape(&[1, t, hc as i64, h as i64])
+                .unwrap();
+            let q = math::norm(x, &nq_w, h, eps, false)
+                .unwrap()
+                .reshape(&[1, t, hc as i64, h as i64])
+                .unwrap();
+            let score = k
+                .mul(&q)
+                .unwrap()
+                .sum(Some(&[-1]), Some(true))
+                .unwrap()
+                .div_scalar((h as f64).sqrt())
+                .unwrap();
+            let score = score
+                .sign()
+                .unwrap()
+                .mul(
+                    &score
+                        .abs()
+                        .unwrap()
+                        .clip(Some(1e-6), None)
+                        .unwrap()
+                        .sqrt()
+                        .unwrap(),
+                )
+                .unwrap();
+            let gated = crate::nn::Activations::sigmoid(&score)
+                .unwrap()
+                .mul(&value.expand_dims(-2).unwrap())
+                .unwrap()
+                .reshape(&[1, t, w as i64])
+                .unwrap();
+            let normalized = math::norm(&gated, &nc_w, h, eps, false).unwrap();
+            (gated, normalized)
+        };
+
+        for rows in [1i64, 12] {
+            let x = MxArray::from_float32(
+                &det_f32(rows as usize * w, 383 + rows as u32, 0.6),
+                &[1, rows, w as i64],
+            )
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+            let key = MxArray::from_float32(
+                &det_f32(rows as usize * w, 389 + rows as u32, 0.6),
+                &[1, rows, w as i64],
+            )
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+            let val = MxArray::from_float32(
+                &det_f32(rows as usize * h, 397 + rows as u32, 0.6),
+                &[1, rows, h as i64],
+            )
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+            let (got_out, got_hist) = km::ple_gate_conv_metal(
+                &x,
+                &key,
+                &val,
+                &nk_w,
+                &nq_w,
+                &nc_w,
+                &cw,
+                Some(&hist),
+                eps as f32,
+                0.0,
+                true,
+            )
+            .unwrap()
+            .expect("ple_gate_conv_metal must accept H=2048, W=8192");
+
+            let (gated, pre) = ref_ple_pre(&x, &key, &val);
+            let mut ref_hist = Some(hist.clone());
+            let conv = math::conv_window(&pre, &cw, &mut ref_hist, 4, 3).unwrap();
+            let ref_out = x.add(&gated.add(&conv).unwrap()).unwrap();
+            let diff = max_diff(
+                &got_out.to_float32().unwrap(),
+                &ref_out.to_float32().unwrap(),
+            );
+            assert!(
+                diff < 3e-2,
+                "ple_gate_conv_metal H=2048 rows={rows} max diff={diff}"
+            );
+            assert!(
+                max_diff(
+                    &got_hist.to_float32().unwrap(),
+                    &ref_hist.unwrap().to_float32().unwrap()
+                ) < 2e-2,
+                "ple_gate_conv_metal H=2048 rows={rows} hist mismatch"
+            );
+        }
+
+        // Tree PLE GateConv (T=4 branching tree: parents [-1, 0, 1, 0])
+        let x4 = MxArray::from_float32(&det_f32(4 * w, 401, 0.6), &[1, 4, w as i64])
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+        let k4 = MxArray::from_float32(&det_f32(4 * w, 409, 0.6), &[1, 4, w as i64])
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+        let v4 = MxArray::from_float32(&det_f32(4 * h, 419, 0.6), &[1, 4, h as i64])
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+        let parents = [-1i32, 0, 1, 0];
+        let parent_arr = MxArray::from_int32(&parents, &[4]).unwrap();
+        let (got_tree, got_conv_in) = km::ple_gate_conv_tree_metal(
+            &x4,
+            &k4,
+            &v4,
+            &nk_w,
+            &nq_w,
+            &nc_w,
+            &cw,
+            Some(&hist),
+            &parent_arr,
+            4,
+            3,
+            eps as f32,
+            0.0,
+            true,
+            true,
+        )
+        .unwrap()
+        .expect("ple_gate_conv_tree_metal must accept H=2048, W=8192");
+        assert!(got_conv_in.is_some());
+        let (gated4, pre4) = ref_ple_pre(&x4, &k4, &v4);
+        let ref_tree = x4
+            .add(
+                &gated4
+                    .add(
+                        &math::conv_window_stateless_tree(&pre4, &cw, Some(&hist), &parents, 4, 3)
+                            .unwrap(),
+                    )
+                    .unwrap(),
+            )
+            .unwrap();
+        let diff = max_diff(
+            &got_tree.to_float32().unwrap(),
+            &ref_tree.to_float32().unwrap(),
+        );
+        assert!(
+            diff < 3e-2,
+            "ple_gate_conv_tree_metal H=2048 max diff={diff}"
+        );
+    }
+}
+
+#[test]
+fn qwen4_35b_metal_moe_router_e256_topk8_and_sorted_combine_parity() {
+    use crate::array::DType;
+    use crate::kernels::qwen4::metal as km;
+    if !crate::accelerator::host_has_metal()
+        || !crate::engine::persistence::compiled_forward_backend_available()
+    {
+        return;
+    }
+
+    let h: usize = 2048;
+    let e: usize = 256;
+    let top_k: usize = 8;
+    let det_f32 = |n: usize, seed: u32, amp: f32| -> Vec<f32> {
+        let mut s = seed.wrapping_add(0x9e37_79b9);
+        (0..n)
+            .map(|_| {
+                s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let u = ((s >> 8) as f32) / ((1u32 << 24) as f32);
+                (u * 2.0 - 1.0) * amp
+            })
+            .collect()
+    };
+
+    // Reference softmax + top_k + norm_topk_prob (exact BF16 probability-first + ascending slot order)
+    let ref_route = |logits: &MxArray| -> (Vec<u32>, Vec<f32>) {
+        let probs = crate::nn::Activations::softmax_precise(logits, Some(-1)).unwrap();
+        let sel = probs
+            .argpartition(-(top_k as i32), Some(-1))
+            .unwrap()
+            .slice_axis(2, (e - top_k) as i64, e as i64)
+            .unwrap();
+        let sc = probs.take_along_axis(&sel, -1).unwrap();
+        let sc = sc.div(&sc.sum(Some(&[-1]), Some(true)).unwrap()).unwrap();
+        (
+            sel.to_uint32().unwrap().to_vec(),
+            sc.to_float32().unwrap().to_vec(),
+        )
+    };
+
+    // 1. Fused router (`qwen4_moe_route_select_e256`) for M=1, 5, 16
+    let gate_w = MxArray::from_float32(&det_f32(e * h, 503, 0.25), &[e as i64, h as i64])
+        .unwrap()
+        .astype(DType::BFloat16)
+        .unwrap();
+    let shared_w = MxArray::from_float32(&det_f32(h, 509, 0.25), &[1, h as i64])
+        .unwrap()
+        .astype(DType::BFloat16)
+        .unwrap();
+
+    for m in [1usize, 5, 16] {
+        let x = MxArray::from_float32(
+            &det_f32(m * h, 521 + m as u32, 0.5),
+            &[1, m as i64, h as i64],
+        )
+        .unwrap()
+        .astype(DType::BFloat16)
+        .unwrap();
+        let (got_ids, got_scores, got_sg) = km::fused_router(&x, &gate_w, &shared_w, top_k)
+            .unwrap()
+            .expect("fused_router must accept E=256, top_k=8");
+        assert_eq!(&*got_ids.shape().unwrap(), &[1, m as i64, top_k as i64]);
+        assert_eq!(&*got_scores.shape().unwrap(), &[1, m as i64, top_k as i64]);
+        assert_eq!(&*got_sg.shape().unwrap(), &[1, m as i64, 1]);
+
+        let ref_logits = x.matmul(&gate_w.transpose(None).unwrap()).unwrap();
+        let ref_sg = x.matmul(&shared_w.transpose(None).unwrap()).unwrap();
+        let (ref_ids, ref_scores) = ref_route(&ref_logits);
+        let got_ids_v = got_ids.to_uint32().unwrap().to_vec();
+        let got_sc_v = got_scores.to_float32().unwrap().to_vec();
+
+        // Compare per-row expert sets & normalized scores (sorting both by expert ID so argpartition permutation differences don't flake)
+        for row in 0..m {
+            let mut g_pairs: Vec<(u32, f32)> = (0..top_k)
+                .map(|j| (got_ids_v[row * top_k + j], got_sc_v[row * top_k + j]))
+                .collect();
+            let mut r_pairs: Vec<(u32, f32)> = (0..top_k)
+                .map(|j| (ref_ids[row * top_k + j], ref_scores[row * top_k + j]))
+                .collect();
+            // Verify fused_router emits ascending weights across slots
+            for j in 1..top_k {
+                assert!(
+                    g_pairs[j - 1].1 <= g_pairs[j].1,
+                    "fused_router E=256 scores not ascending at row={row}: {g_pairs:?}"
+                );
+            }
+            g_pairs.sort_by_key(|p| p.0);
+            r_pairs.sort_by_key(|p| p.0);
+            for j in 0..top_k {
+                assert_eq!(
+                    g_pairs[j].0, r_pairs[j].0,
+                    "fused_router E=256 id mismatch row={row}"
+                );
+                assert!(
+                    (g_pairs[j].1 - r_pairs[j].1).abs() < 2e-2,
+                    "fused_router E=256 score mismatch row={row}: {:?} vs {:?}",
+                    g_pairs[j],
+                    r_pairs[j]
+                );
+            }
+            let sum_sc: f32 = g_pairs.iter().map(|p| p.1).sum();
+            assert!(
+                (sum_sc - 1.0).abs() < 2e-2,
+                "fused_router E=256 scores sum={sum_sc}"
+            );
+        }
+        let sg_diff = got_sg
+            .to_float32()
+            .unwrap()
+            .iter()
+            .zip(ref_sg.to_float32().unwrap().iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            sg_diff < 5e-2,
+            "fused_router E=256 shared_gate diff={sg_diff}"
+        );
+    }
+
+    // 2. singleton_routes ([1, 1, 256], top=8), rows::singleton_routes ([1, 4, 256], top=8), prefill_routes ([1, 16, 256], top=8)
+    for rows in [1usize, 4, 16] {
+        let logits = MxArray::from_float32(
+            &det_f32(rows * e, 541 + rows as u32, 3.0),
+            &[1, rows as i64, e as i64],
+        )
+        .unwrap()
+        .astype(DType::BFloat16)
+        .unwrap();
+        let (got_ids, got_sc) = match rows {
+            1 => math::singleton_routes(&logits, top_k)
+                .unwrap()
+                .expect("singleton_routes must accept E=256, top=8"),
+            4 => math::rows::singleton_routes(&logits, top_k)
+                .unwrap()
+                .expect("rows::singleton_routes must accept E=256, top=8"),
+            _ => math::prefill_routes(&logits, top_k)
+                .unwrap()
+                .expect("prefill_routes must accept E=256, top=8"),
+        };
+        let (ref_ids, ref_sc) = ref_route(&logits);
+        let g_ids = got_ids.to_uint32().unwrap().to_vec();
+        let g_sc = got_sc.to_float32().unwrap().to_vec();
+        for row in 0..rows {
+            let mut gp: Vec<(u32, f32)> = (0..top_k)
+                .map(|j| (g_ids[row * top_k + j], g_sc[row * top_k + j]))
+                .collect();
+            let mut rp: Vec<(u32, f32)> = (0..top_k)
+                .map(|j| (ref_ids[row * top_k + j], ref_sc[row * top_k + j]))
+                .collect();
+            gp.sort_by_key(|p| p.0);
+            rp.sort_by_key(|p| p.0);
+            for j in 0..top_k {
+                assert_eq!(
+                    gp[j].0, rp[j].0,
+                    "routes E=256 rows={rows} row={row} id mismatch"
+                );
+                assert!(
+                    (gp[j].1 - rp[j].1).abs() < 1e-2,
+                    "routes E=256 rows={rows} row={row} score mismatch"
+                );
+            }
+        }
+    }
+
+    // 3. sorted_combine for H=2048, top_k=8, T=12
+    {
+        let tokens = 12usize;
+        let rows = tokens * top_k;
+        let values = MxArray::from_float32(&det_f32(rows * h, 547, 0.5), &[rows as i64, h as i64])
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+        let scores =
+            MxArray::from_float32(&det_f32(rows, 557, 0.25), &[1, tokens as i64, top_k as i64])
+                .unwrap()
+                .astype(DType::BFloat16)
+                .unwrap();
+        let inverse = MxArray::from_uint32(
+            &(0..rows)
+                .map(|i| ((i * 29) % rows) as u32)
+                .collect::<Vec<_>>(),
+            &[rows as i64],
+        )
+        .unwrap();
+        let got = km::sorted_combine(&values, &scores, &inverse, top_k)
+            .unwrap()
+            .expect("sorted_combine must accept top=8, H=2048");
+        let expected = values
+            .take(&inverse, 0)
+            .unwrap()
+            .reshape(&[1, tokens as i64, top_k as i64, h as i64])
+            .unwrap()
+            .mul(&scores.expand_dims(-1).unwrap())
+            .unwrap()
+            .sum(Some(&[2]), Some(false))
+            .unwrap();
+        assert_eq!(
+            &*got.to_float32().unwrap(),
+            &*expected.to_float32().unwrap(),
+            "sorted_combine top=8 H=2048 must match bit-for-bit"
         );
     }
 }

@@ -535,7 +535,8 @@ impl DFlash2Model {
         cfg_bytes.extend_from_slice(&(self.config.hidden_size as u64).to_le_bytes());
         cfg_bytes.extend_from_slice(&(self.config.sliding_window as u64).to_le_bytes());
         cfg_bytes.extend_from_slice(&(self.config.block_size as u64).to_le_bytes());
-        cfg_bytes.extend_from_slice(&(self.config.target_num_layers as u64).to_le_bytes());
+        cfg_bytes
+            .extend_from_slice(&(self.config.target_num_layers.unwrap_or(0) as u64).to_le_bytes());
         cfg_bytes.extend_from_slice(&self.config.rms_norm_eps.to_bits().to_le_bytes());
         cfg_bytes.push(match self.config.capture_final_norm {
             None => 0,
@@ -940,6 +941,7 @@ impl DFlash2Model {
                 query_base,
                 embedded.shape_at(1)?,
                 self.config.sliding_window as i64,
+                self.config.is_causal,
             )?,
             None => None,
         };
@@ -1004,6 +1006,7 @@ impl DFlash2Model {
                     query_base,
                     seq_len,
                     self.config.sliding_window as i64,
+                    self.config.is_causal,
                 )?,
                 None => None,
             };
@@ -1868,7 +1871,7 @@ mod batched_tests {
             block_size: 7,
             mask_token_id: 0,
             target_layers: vec![0, 1],
-            target_num_layers: 2,
+            target_num_layers: Some(2),
             hidden_size: 64,
             intermediate_size: 128,
             num_hidden_layers: 2,
@@ -1879,6 +1882,7 @@ mod batched_tests {
             rms_norm_eps: 1e-5,
             max_position_embeddings: 128,
             sliding_window: 12,
+            is_causal: false,
             conv_group_size: 16,
             conv_kernel_size: 2,
             selector_rank: 8,
@@ -2862,7 +2866,7 @@ mod batched_tests {
             block_size: 7,
             mask_token_id: 0,
             target_layers: vec![0, 1],
-            target_num_layers: 2,
+            target_num_layers: Some(2),
             hidden_size: 256,
             intermediate_size: 256,
             num_hidden_layers: 1,
@@ -2873,6 +2877,7 @@ mod batched_tests {
             rms_norm_eps: 1e-5,
             max_position_embeddings: 4096,
             sliding_window: 2048,
+            is_causal: false,
             conv_group_size: 16,
             conv_kernel_size: 2,
             selector_rank: 8,
@@ -2989,13 +2994,16 @@ mod batched_tests {
         }
     }
 
-    /// Regression test for guard-ring wraparound crossing Metal NAX draft
-    /// attention's 2,056-row limit (`key_len = 2055 <= 2056` pre-wrap ->
-    /// `key_len = 2080 > 2056` post-wrap on a `2048 + 8 + 16 = 2072`-slot ring):
-    /// both solo `forward_embedded_compiled` and batched
-    /// `forward_embedded_compiled_batched` must switch compiled keys cleanly
-    /// without replaying a Metal NAX tape past 2,056 rows, preserve eager parity,
-    /// and reuse the post-wrap tape on subsequent waves.
+    /// Regression test for guard-ring wraparound around Metal NAX draft
+    /// attention's 2,112-row limit:
+    /// 1. Production guarded ring (`DRAFT_RING_GUARD_SLOTS = 16`, `slots = 2072`,
+    ///    post-wrap `key_len = 2080 <= 2112`): BOTH solo and batched compiled
+    ///    bodies stay on the single Metal NAX graph (`traces == 1`) across
+    ///    wraparound with zero SDPA fallback and exact eager parity.
+    /// 2. Wider ring (`guard_slots = 64`, `slots = 2120`, post-wrap
+    ///    `key_len = 2128 > 2112`): BOTH solo and batched switch compiled keys
+    ///    cleanly (`traces: 1 -> 2`) without replaying a Metal NAX tape past
+    ///    2,112 rows, preserve eager parity, and reuse the post-wrap tape.
     #[test]
     fn compiled_solo_and_batched_guarded_ring_crosses_2056_nax_limit_without_replay_error() {
         if unsafe { sys::mlx_default_device() } != 1 {
@@ -3028,24 +3036,84 @@ mod batched_tests {
         }
         assert!(model.body_weights_materialized());
 
-        // --- Part 1: Solo `forward_embedded_compiled` crossing 2055 -> 2080 rows ---
+        // --- Part 1a: Production guarded ring (`DRAFT_RING_GUARD_SLOTS = 16`) stays on
+        // Metal NAX past physical wraparound (`2055 -> 2080 <= 2112`) with 1 trace ---
         model.invalidate_compiled();
         model.compiled.traces.store(0, Ordering::Relaxed);
-        let mut eager_solo =
+        let mut eager_prod =
             DFlash2ContextCache::new_with_guard_slots(&model.config, DRAFT_RING_GUARD_SLOTS);
-        let mut comp_solo =
+        let mut comp_prod =
             DFlash2ContextCache::new_with_guard_slots(&model.config, DRAFT_RING_GUARD_SLOTS);
         assert_eq!(
-            comp_solo.layers[0].slots(),
+            comp_prod.layers[0].slots(),
             2048 + 8 + DRAFT_RING_GUARD_SLOTS as i64
         );
 
-        // Pre-wrap masked state (`start=1, end=2048`, `key_len = 2055 <= 2056`).
+        append_rows(&mut eager_prod, 2048, 11_000);
+        append_rows(&mut comp_prod, 2048, 11_000);
+        assert!(!comp_prod.layers[0].wrapped());
+        let (from0, to0) = comp_prod.layers[0].block_range(rows).unwrap().unwrap();
+        assert_eq!(to0 - from0, 2055, "pre-wrap masked key_len must be <= 2112");
+
+        let emb_p0 = det_bf16(&[1, rows, h], 11_100, 0.25);
+        let e_p0 = model
+            .forward_embedded(&emb_p0, eager_prod.logical_len(), &mut eager_prod)
+            .unwrap();
+        let c_p0 = model
+            .forward_embedded_compiled(&emb_p0, &mut comp_prod)
+            .unwrap()
+            .expect("solo pre-wrap compiled body must engage");
+        e_p0.eval();
+        c_p0.eval();
+        assert_close_f32(&e_p0, &c_p0, 5e-2, "solo prod pre-wrap (2055) parity");
+        assert_eq!(model.compiled.traces.load(Ordering::Relaxed), 1);
+
+        append_rows(&mut eager_prod, 28, 11_200);
+        append_rows(&mut comp_prod, 28, 11_200);
+        assert!(comp_prod.layers[0].wrapped());
+        let (from1, to1) = comp_prod.layers[0].block_range(rows).unwrap().unwrap();
+        assert_eq!(
+            to1 - from1,
+            2080,
+            "production post-wrap guarded key_len must be 2080 (<= 2112 NAX cap)"
+        );
+
+        let emb_p1 = det_bf16(&[1, rows, h], 11_300, 0.25);
+        let e_p1 = model
+            .forward_embedded(&emb_p1, eager_prod.logical_len(), &mut eager_prod)
+            .unwrap();
+        let c_p1 = model
+            .forward_embedded_compiled(&emb_p1, &mut comp_prod)
+            .unwrap()
+            .expect("solo prod post-wrap compiled body must reuse Metal NAX graph");
+        e_p1.eval();
+        c_p1.eval();
+        assert_close_f32(&e_p1, &c_p1, 5e-2, "solo prod post-wrap (2080 NAX) parity");
+        assert_eq!(
+            model.compiled.traces.load(Ordering::Relaxed),
+            1,
+            "production 2072-slot guarded ring must stay on Metal NAX past wraparound (zero retrace)"
+        );
+
+        // --- Part 1b: Solo `forward_embedded_compiled` crossing 2055 -> 2128 (> 2112) ---
+        const WIDE_GUARD_SLOTS: usize = 64;
+        model.invalidate_compiled();
+        model.compiled.traces.store(0, Ordering::Relaxed);
+        let mut eager_solo =
+            DFlash2ContextCache::new_with_guard_slots(&model.config, WIDE_GUARD_SLOTS);
+        let mut comp_solo =
+            DFlash2ContextCache::new_with_guard_slots(&model.config, WIDE_GUARD_SLOTS);
+        assert_eq!(
+            comp_solo.layers[0].slots(),
+            2048 + 8 + WIDE_GUARD_SLOTS as i64
+        );
+
+        // Pre-wrap masked state (`start=1, end=2048`, `key_len = 2055 <= 2112`).
         append_rows(&mut eager_solo, 2048, 11_000);
         append_rows(&mut comp_solo, 2048, 11_000);
         assert!(!comp_solo.layers[0].wrapped());
         let (from0, to0) = comp_solo.layers[0].block_range(rows).unwrap().unwrap();
-        assert_eq!(to0 - from0, 2055, "pre-wrap masked key_len must be <= 2056");
+        assert_eq!(to0 - from0, 2055, "pre-wrap masked key_len must be <= 2112");
 
         let emb_s0 = det_bf16(&[1, rows, h], 11_100, 0.25);
         let e_s0 = model
@@ -3057,18 +3125,18 @@ mod batched_tests {
             .expect("solo pre-wrap compiled body must engage");
         e_s0.eval();
         c_s0.eval();
-        assert_close_f32(&e_s0, &c_s0, 5e-2, "solo pre-wrap (<=2056) parity");
+        assert_close_f32(&e_s0, &c_s0, 5e-2, "solo pre-wrap (<=2112) parity");
         assert_eq!(model.compiled.traces.load(Ordering::Relaxed), 1);
 
-        // Cross physical wraparound (`end = 2076 > slots = 2072`, `key_len = 2080 > 2056`).
-        append_rows(&mut eager_solo, 28, 11_200);
-        append_rows(&mut comp_solo, 28, 11_200);
+        // Cross physical wraparound (`end = 2124 > slots = 2120`, `key_len = 2128 > 2112`).
+        append_rows(&mut eager_solo, 76, 11_200);
+        append_rows(&mut comp_solo, 76, 11_200);
         assert!(comp_solo.layers[0].wrapped());
         let (from1, to1) = comp_solo.layers[0].block_range(rows).unwrap().unwrap();
         assert_eq!(
             to1 - from1,
-            2080,
-            "post-wrap guarded key_len must be > 2056"
+            2128,
+            "wide post-wrap guarded key_len must be > 2112"
         );
 
         let emb_s1 = det_bf16(&[1, rows, h], 11_300, 0.25);
@@ -3081,11 +3149,11 @@ mod batched_tests {
             .expect("solo post-wrap compiled body must engage on distinct key");
         e_s1.eval();
         c_s1.eval();
-        assert_close_f32(&e_s1, &c_s1, 5e-2, "solo post-wrap (>2056) parity");
+        assert_close_f32(&e_s1, &c_s1, 5e-2, "solo post-wrap (>2112) parity");
         assert_eq!(
             model.compiled.traces.load(Ordering::Relaxed),
             2,
-            "crossing 2056 key rows must trace a distinct SDPA graph instead of replaying NAX"
+            "crossing 2112 key rows must trace a distinct SDPA graph instead of replaying NAX"
         );
 
         // Subsequent wrapped wave reuses the post-wrap graph with zero recompilation.
@@ -3104,19 +3172,19 @@ mod batched_tests {
         assert_close_f32(&e_s2, &c_s2, 5e-2, "solo post-wrap replay parity");
         assert_eq!(model.compiled.traces.load(Ordering::Relaxed), 2);
 
-        // --- Part 2: Batched `forward_embedded_compiled_batched` (N=2) crossing 2055 -> 2080 ---
+        // --- Part 2: Batched `forward_embedded_compiled_batched` (N=2) crossing 2055 -> 2128 ---
         model.invalidate_compiled();
         model.compiled.traces.store(0, Ordering::Relaxed);
         let mut eager_bat = [
-            DFlash2ContextCache::new_with_guard_slots(&model.config, DRAFT_RING_GUARD_SLOTS),
-            DFlash2ContextCache::new_with_guard_slots(&model.config, DRAFT_RING_GUARD_SLOTS),
+            DFlash2ContextCache::new_with_guard_slots(&model.config, WIDE_GUARD_SLOTS),
+            DFlash2ContextCache::new_with_guard_slots(&model.config, WIDE_GUARD_SLOTS),
         ];
         let mut comp_bat = [
-            DFlash2ContextCache::new_with_guard_slots(&model.config, DRAFT_RING_GUARD_SLOTS),
-            DFlash2ContextCache::new_with_guard_slots(&model.config, DRAFT_RING_GUARD_SLOTS),
+            DFlash2ContextCache::new_with_guard_slots(&model.config, WIDE_GUARD_SLOTS),
+            DFlash2ContextCache::new_with_guard_slots(&model.config, WIDE_GUARD_SLOTS),
         ];
-        // Lane 0 stays short & unmasked (`key_len = 24 <= 2056`); lane 1 sits at
-        // pre-wrap masked boundary (`key_len = 2055 <= 2056`, `mask_bitmask = 0b10`).
+        // Lane 0 stays short & unmasked (`key_len = 24 <= 2112`); lane 1 sits at
+        // pre-wrap masked boundary (`key_len = 2055 <= 2112`, `mask_bitmask = 0b10`).
         append_rows(&mut eager_bat[0], 16, 12_000);
         append_rows(&mut comp_bat[0], 16, 12_000);
         append_rows(&mut eager_bat[1], 2048, 12_001);
@@ -3136,13 +3204,13 @@ mod batched_tests {
         };
         e_b0.eval();
         c_b0.eval();
-        assert_close_f32(&e_b0, &c_b0, 5e-2, "batched pre-wrap (<=2056) parity");
+        assert_close_f32(&e_b0, &c_b0, 5e-2, "batched pre-wrap (<=2112) parity");
         assert_eq!(model.compiled.traces.load(Ordering::Relaxed), 1);
 
-        // Wrap lane 1 past 2072 (`key_len = 2080 > 2056`): `mask_bitmask` stays
+        // Wrap lane 1 past 2120 (`key_len = 2128 > 2112`): `mask_bitmask` stays
         // `0b10` while `nax_bitmask` changes `0b11 -> 0b01`.
-        append_rows(&mut eager_bat[1], 28, 12_200);
-        append_rows(&mut comp_bat[1], 28, 12_200);
+        append_rows(&mut eager_bat[1], 76, 12_200);
+        append_rows(&mut comp_bat[1], 76, 12_200);
         assert!(comp_bat[1].layers[0].wrapped());
 
         let emb_b1 = det_bf16(&[2, rows, h], 12_300, 0.25);
@@ -3159,11 +3227,11 @@ mod batched_tests {
         };
         e_b1.eval();
         c_b1.eval();
-        assert_close_f32(&e_b1, &c_b1, 5e-2, "batched post-wrap (>2056) parity");
+        assert_close_f32(&e_b1, &c_b1, 5e-2, "batched post-wrap (>2112) parity");
         assert_eq!(
             model.compiled.traces.load(Ordering::Relaxed),
             2,
-            "lane 1 crossing 2056 key rows must trace a distinct graph even with identical mask_bitmask"
+            "lane 1 crossing 2112 key rows must trace a distinct graph even with identical mask_bitmask"
         );
 
         // Grow both lanes while preserving `(mask_bitmask = 0b10, nax_bitmask = 0b01)`:

@@ -253,12 +253,13 @@ inline void draft_attention_split_phase(
   }
 }
 
-// Fixed-order combine of one (lane, head) pair's split partials into the
+// Fixed-order combine of one (lane, q_group) pair's split partials into the
 // normalized bf16 rows, so the result does not depend on which split
 // finished first or on how many lanes ran.
 inline void draft_attention_reduce_phase(device const float *partials,
                                          device bfloat *output,
-                                         uint thread_index, uint head) {
+                                         uint num_heads, uint thread_index,
+                                         uint q_group) {
   constexpr uint M = 32, D = 128,
                  Stride = M * D + 2 * M,
                  Splits = 4;
@@ -285,9 +286,9 @@ inline void draft_attention_reduce_phase(device const float *partials,
       accumulated[i] += scale * partial[row * D + dim + i];
   }
   for (uint i = 0; i < Chunk; ++i)
-    // Local row is [4 query heads, 8 positions]. Store [position, 32 heads]
+    // Local row is [4 query heads, 8 positions]. Store [position, num_heads]
     // directly, preserving every reduction and BF16 rounding operation.
-    output[((row % 8) * 32 + head * 4 + row / 8) * D + dim + i] =
+    output[((row % 8) * num_heads + q_group * 4 + row / 8) * D + dim + i] =
         bfloat(total > 0.0f ? accumulated[i] / total : 0.0f);
 }
 
@@ -301,23 +302,25 @@ void dflash2_attention_split(
     uint thread_index [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]], uint simd_group [[simdgroup_index_in_threadgroup]]) {
   constexpr uint M = 32, N = 128, D = 128, Splits = 4, Partial = M * D + 2 * M;
-  uint head = group.x, split = group.y, old_count = p.key_rows - 8;
+  uint q_group = group.x, split = group.y, old_count = p.key_rows - 8;
+  uint kv_head = q_group / p.q_groups_per_kv;
   threadgroup float workspace[M * N + 3 * M];
-  device bfloat *k = keys + head * p.key_head_stride;
-  device bfloat *v = values + head * p.value_head_stride;
+  device bfloat *k = keys + kv_head * p.key_head_stride;
+  device bfloat *v = values + kv_head * p.value_head_stride;
   draft_attention_split_phase(
-      queries + head * 4 * p.query_head_stride, k, v,
+      queries + q_group * 4 * p.query_head_stride, k, v,
       k + old_count * p.key_row_stride, v + old_count * p.value_row_stride,
-      partials + (head * Splits + split) * Partial, mask, p, split,
+      partials + (q_group * Splits + split) * Partial, mask, p, split,
       workspace, workspace + M * N, workspace + M * N + M,
       workspace + M * N + 2 * M, thread_index, lane, simd_group);
 }
 
 [[kernel, max_total_threads_per_threadgroup(256)]]
 void dflash2_attention_reduce(device const float *partials [[buffer(0)]],
-    device bfloat *output [[buffer(1)]], uint head [[threadgroup_position_in_grid]],
+    device bfloat *output [[buffer(1)]], constant DraftAttentionParams &p [[buffer(2)]],
+    uint q_group [[threadgroup_position_in_grid]],
     uint thread_index [[thread_index_in_threadgroup]]) {
   constexpr uint M = 32, D = 128, Splits = 4, Partial = M * D + 2 * M;
-  draft_attention_reduce_phase(partials + head * Splits * Partial,
-      output, thread_index, head);
+  draft_attention_reduce_phase(partials + q_group * Splits * Partial,
+      output, p.num_heads, thread_index, q_group);
 }

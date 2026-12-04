@@ -54,7 +54,7 @@ pub(in super::super::super) struct MetalTreeVerifyTicket {
     pub(super) ple_tapes: Vec<Option<PleVerifyTape>>,
     pub(super) gdn_tapes: Vec<Option<GdnVerifyTape>>,
     pub(super) qsa_tapes: Vec<Option<QsaVerifyTape>>,
-    pub(super) taps: Option<TappedRows>,
+    pub(in super::super) taps: Option<TappedRows>,
     pub(super) logits: MxArray,
 }
 
@@ -101,12 +101,7 @@ impl Decoder {
             && self.weights.plan.direct
             && !self.weights.direct_fill_pass()
             && self.yarn.is_none()
-            && (
-                c.linear_num_key_heads,
-                c.linear_num_value_heads,
-                c.linear_key_head_dim,
-                c.linear_value_head_dim,
-            ) == (16, 48, 128, 128)
+            && c.gdn_metal_heads_supported()
             && c.linear_conv_kernel_dim == 4
             && matches!(c.head_dim, 128 | 256)
             && c.num_key_value_heads > 0
@@ -175,14 +170,18 @@ impl Decoder {
             ));
         }
         let base = self.history.len();
-        if base + t > self.context_window
-            || tree
-                .tokens
-                .iter()
-                .any(|&tok| tok as usize >= self.config.vocab_size)
+        if base + t > self.context_window {
+            return Err(Error::from_reason(
+                "Qwen4 Metal verify tree tokens exceed context window",
+            ));
+        }
+        if tree
+            .tokens
+            .iter()
+            .any(|&tok| tok as usize >= self.config.vocab_size)
         {
             return Err(Error::from_reason(
-                "Qwen4 Metal verify tree tokens exceed vocabulary or context window",
+                "Qwen4 Metal verify tree tokens exceed vocabulary",
             ));
         }
         self.settle_cuda_pending_gdn()?;
@@ -252,6 +251,7 @@ impl Decoder {
         // Prefetch token embeddings and tree PLE rows ahead of layer 0.
         self.prefetch_window_rows(&tree.tokens, &[], true)?;
         self.prefetch_tree_ple_rows(&tree.tokens, &tree.parent)?;
+
         let emb_key = self.key("embed_tokens.weight", "token_embd.weight");
         let rows: Vec<usize> = tree.tokens.iter().map(|&tok| tok as usize).collect();
         let emb = self.weights.lookup_rows(&emb_key, &rows)?.reshape(&[
@@ -262,12 +262,16 @@ impl Decoder {
         let mut x = MxArray::tile(&emb, &[1, 1, c.hc_count as i32])?;
         let dtype = x.dtype()?;
 
-        let tap_layers: Vec<usize> = if capture_taps {
-            self.hidden_tap_layers()
-                .map(<[usize]>::to_vec)
-                .unwrap_or_default()
+        let (tap_layers, tap_mode): (Vec<usize>, hidden_taps::TapMode) = if capture_taps {
+            (
+                self.hidden_tap_layers()
+                    .map(<[usize]>::to_vec)
+                    .unwrap_or_default(),
+                self.hidden_tap_mode()
+                    .unwrap_or(hidden_taps::TapMode::StreamMean),
+            )
         } else {
-            Vec::new()
+            (Vec::new(), hidden_taps::TapMode::StreamMean)
         };
         let mut tap_buffers: Vec<Option<MxArray>> = vec![None; tap_layers.len()];
 
@@ -366,6 +370,13 @@ impl Decoder {
                 true,
                 if has_ple { None } else { next_normed.as_ref() },
             )?;
+            if !tap_layers.is_empty()
+                && tap_mode == hidden_taps::TapMode::NextAttnMix
+                && i > 0
+                && let Some(slot) = tap_layers.iter().position(|&l| l + 1 == i)
+            {
+                tap_buffers[slot] = Some(hidden_taps::to_bf16(&mixed)?);
+            }
 
             let branch = if c.linear(i) {
                 let p = format!("layers.{i}.linear_attn");
@@ -424,12 +435,16 @@ impl Decoder {
                 self.inject_for_next_layer_or_output(&after_attn, &mlp_branch, &mlp_gate, i)?;
 
             if !tap_layers.is_empty()
+                && tap_mode == hidden_taps::TapMode::StreamMean
                 && let Some(slot) = tap_layers.iter().position(|&l| l == i)
             {
                 let mean = hidden_taps::stream_mean(&next, c.hc_count, c.hidden_size)?;
                 tap_buffers[slot] = Some(mean);
             }
-            if !direct_metal || matches!(i, 0 | 3 | 23) {
+            // On direct Metal: submit early overlap flushes after L0 and L3 so
+            // Metal starts executing immediately while the CPU builds L4..L39 in
+            // parallel (skipping later mid-pass flushes).
+            if !direct_metal || matches!(i, 0 | 3) {
                 if let Some(ref normed) = carried_normed {
                     self.submit(&[&next, normed], "qwen4::decoder::verify_tree_layer")?;
                 } else {
@@ -502,9 +517,9 @@ impl Decoder {
             let pool_arrays = self.all_pending_pool_write_arrays();
             let mut flush_list: Vec<&MxArray> = Vec::new();
             if greedy_argmax && logits.dtype()? == DType::Int32 {
-                // Fused `lm_head_greedy` emits final `[T]` Int32 IDs directly:
-                // co-schedule with Layers 24..47 + tapes + pool writes so the
-                // caller's wait joins a single command buffer.
+                // Fused `lm_head_greedy` emits final Int32 IDs directly:
+                // co-schedule with layers + tapes + pool writes so the caller's
+                // single wait joins one CB.
                 flush_list.push(&logits);
             }
             flush_list.push(&x);
@@ -1622,6 +1637,15 @@ impl Inner {
             prepare_tree_lookup(&lane.lookup_index, lookup_enabled, req.max_depth)
         };
 
+        let cap = req
+            .max_nodes
+            .min(req.max_depth.saturating_add(1))
+            .clamp(1, MAX_TREE_NODES);
+        let effective_cap = match fixed_max_nodes {
+            Some(fixed) => cap.min(fixed).max(1),
+            None => cap,
+        };
+
         // Overlap anchor + SAM proposal token embedding & PLE row prefetch with
         // the 5-layer DFlash2 lattice proposal forward.
         let mut prefetch_tokens = Vec::with_capacity(1 + lookup.proposals.len());
@@ -1673,24 +1697,40 @@ impl Inner {
             }
         };
         let propose_ms = t_propose.elapsed().as_secs_f64() * 1e3;
-        let tree_cost_model = {
+        let (tree_cost_model, explore_hint) = {
             let slot = self
                 .draft
                 .as_mut()
                 .ok_or_else(|| Error::from_reason("Qwen4 solo tree lost draft slot"))?;
             slot.cost_model.observe_propose(1, propose_ms);
-            slot.cost_model.tree_cost_model()
+            let model = slot.cost_model.tree_cost_model();
+            let hint = if fixed_max_nodes.is_none()
+                && !super::cost_model::WaveCostModel::tree_cost_model_has_env_override()
+            {
+                slot.cost_model.tree_explore_hint(effective_cap)
+            } else {
+                super::cost_model::TreeExploreHint::None
+            };
+            (model, hint)
         };
 
         // 4. Deterministic tree sizing + KV lookahead reservation BEFORE RNG draws.
-        let cap = req
-            .max_nodes
-            .min(req.max_depth.saturating_add(1))
-            .clamp(1, MAX_TREE_NODES);
-        let effective_cap = match fixed_max_nodes {
-            Some(fixed) => cap.min(fixed).max(1),
-            None => cap,
+        // Apply lightweight early-width probe hint (if any) on the primary sizing
+        // attempt while keeping the un-nudged `tree_cost_model` for KV-pressure
+        // fallback retries so memory pressure can always shrink cleanly.
+        let mut primary_cost_model = tree_cost_model;
+        let primary_cap = match explore_hint {
+            super::cost_model::TreeExploreHint::None => effective_cap,
+            super::cost_model::TreeExploreHint::AtLeast(target) => {
+                primary_cost_model.min_nodes =
+                    primary_cost_model.min_nodes.max(target.min(effective_cap));
+                effective_cap
+            }
+            super::cost_model::TreeExploreHint::AtMost(target) => {
+                effective_cap.min(target.max(primary_cost_model.min_nodes))
+            }
         };
+        let primary_cost_opt = fixed_max_nodes.is_none().then_some(&primary_cost_model);
         let cost_opt = fixed_max_nodes.is_none().then_some(&tree_cost_model);
 
         if is_greedy {
@@ -1703,13 +1743,13 @@ impl Inner {
                     .lanes
                     .get(&req.seq_id)
                     .ok_or_else(|| Error::from_reason("Qwen4 solo tree lost draft lane"))?;
-                if let Some(cost) = cost_opt {
+                if let Some(cost) = primary_cost_opt {
                     build_verify_tree_cost_aware(
                         req.anchor,
                         &lattice,
                         &lookup.proposals,
                         lookup.match_len,
-                        effective_cap,
+                        primary_cap,
                         Some(lookup.eff_max_depth),
                         false,
                         &lane.verify_budget,
@@ -1722,7 +1762,7 @@ impl Inner {
                         &lattice,
                         &lookup.proposals,
                         lookup.match_len,
-                        effective_cap,
+                        primary_cap,
                         Some(lookup.eff_max_depth),
                         false,
                         &lane.verify_budget,
@@ -1892,11 +1932,11 @@ impl Inner {
                 req.anchor,
                 &lattice,
                 &lookup,
-                effective_cap,
+                primary_cap,
                 temp_f32,
                 &lane.verify_budget,
                 &lane.lookup_acceptance,
-                cost_opt,
+                primary_cost_opt,
             )
         };
         let mut reserved = self.reserve_scheduled_speculation(req.seq_id, planned_nodes)?;

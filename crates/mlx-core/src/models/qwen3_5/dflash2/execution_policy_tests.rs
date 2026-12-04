@@ -34,7 +34,7 @@ fn draft_execution_defaults_require_the_measured_moe_structure() {
         block_size: 7,
         mask_token_id: 248077,
         target_layers: vec![1, 6, 11, 16, 22, 27, 32, 37],
-        target_num_layers: 40,
+        target_num_layers: Some(40),
         hidden_size: 2048,
         intermediate_size: 6144,
         num_hidden_layers: 6,
@@ -45,6 +45,7 @@ fn draft_execution_defaults_require_the_measured_moe_structure() {
         rms_norm_eps: 1e-6,
         max_position_embeddings: 262144,
         sliding_window: 2048,
+        is_causal: false,
         conv_group_size: 16,
         conv_kernel_size: 2,
         selector_rank: 256,
@@ -67,7 +68,7 @@ fn draft_execution_defaults_require_the_measured_moe_structure() {
         match index {
             0 => other.hidden_size -= 1,
             1 => other.intermediate_size -= 1,
-            2 => other.target_num_layers -= 1,
+            2 => other.target_num_layers = other.target_num_layers.map(|n| n - 1),
             3 => {
                 other.target_layers.pop();
             }

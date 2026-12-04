@@ -1,8 +1,8 @@
 /** Shared, native-free discovery of local chat checkpoints. */
 
-import type { Dirent } from 'node:fs';
-import { readdir, realpath, stat } from 'node:fs/promises';
-import { basename, dirname, join } from 'node:path';
+import { constants, type Dirent } from 'node:fs';
+import { open, readdir, realpath, stat } from 'node:fs/promises';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 
 import { isDraftOnlyConfig, isDraftOnlyDirectory } from './draft-companion.js';
 import {
@@ -155,6 +155,8 @@ interface ModelFileInventory {
   hasPrimarySafetensors: boolean;
   /** A link named like weights (`.gguf`, `.safetensors`) whose target cannot be reached: a disk that is away. */
   hasDeadWeightLink: boolean;
+  /** I/O error encountered while probing `model.safetensors.index.json`, reported without hiding independent GGUFs. */
+  indexError?: unknown;
 }
 
 /**
@@ -207,13 +209,26 @@ async function modelFileInventory(modelDir: string): Promise<ModelFileInventory>
     );
   };
   const deadPrimarySafetensors = deadWeightLinks.some((name) => PRIMARY_SAFETENSORS.test(name));
+  const primarySafetensors = deadPrimarySafetensors
+    ? []
+    : files.filter((name) => PRIMARY_SAFETENSORS.test(name)).sort();
+  let hasIndexedSafetensors = false;
+  let indexError: unknown;
+  if (primarySafetensors.length === 0 && files.includes('model.safetensors.index.json')) {
+    try {
+      hasIndexedSafetensors = (await resolveIndexedSafetensorsShards(modelDir)) !== null;
+    } catch (err) {
+      indexError = err;
+    }
+  }
   return {
     targetGgufs: files
       .filter((name) => name.toLowerCase().endsWith('.gguf') && !isGgufCompanionName(name) && !deadSplitPart(name))
       .sort(),
     hasGguf: files.some((name) => name.toLowerCase().endsWith('.gguf')),
-    hasPrimarySafetensors: !deadPrimarySafetensors && files.some((name) => PRIMARY_SAFETENSORS.test(name)),
+    hasPrimarySafetensors: primarySafetensors.length > 0 || hasIndexedSafetensors,
     hasDeadWeightLink: deadWeightLinks.length > 0,
+    ...(indexError !== undefined ? { indexError } : {}),
   };
 }
 
@@ -223,6 +238,260 @@ function positiveInteger(value: unknown): number | undefined {
 
 function nonEmptyRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value) && Object.keys(value).length > 0;
+}
+
+const MAX_SAFETENSORS_HEADER_BYTES = 16 * 1024 * 1024;
+const UNSUPPORTED_QWEN4_SAFETENSORS_DTYPES = new Set(['F8_E4M3', 'F8_E5M2']);
+
+function isFp8QuantizationConfig(value: unknown): boolean {
+  if (!nonEmptyRecord(value)) return false;
+  const method = typeof value.quant_method === 'string' ? value.quant_method.toLowerCase() : undefined;
+  if (method === 'fp8' || method === 'float8' || method === 'f8_e4m3' || method === 'f8_e5m2') return true;
+  if (method === 'compressed-tensors') {
+    if (typeof value.format === 'string' && value.format.toLowerCase() === 'float-quantized') return true;
+    if (nonEmptyRecord(value.config_groups)) {
+      for (const group of Object.values(value.config_groups)) {
+        if (!nonEmptyRecord(group)) continue;
+        const weights = group.weights;
+        if (nonEmptyRecord(weights) && weights.type === 'float' && weights.num_bits === 8) return true;
+      }
+    }
+  }
+  if (method === 'modelopt') {
+    const algo = typeof value.quant_algo === 'string' ? value.quant_algo.toLowerCase() : undefined;
+    if (algo !== undefined && algo.includes('fp8')) return true;
+  }
+  return false;
+}
+
+function isUnsupportedQwen4SafetensorsConfig(config: unknown): boolean {
+  if (!nonEmptyRecord(config)) return false;
+  if (isFp8QuantizationConfig(config.quantization_config)) return true;
+  const textConfig = config.text_config;
+  return nonEmptyRecord(textConfig) && isFp8QuantizationConfig(textConfig.quantization_config);
+}
+
+function errorCode(error: unknown): string | undefined {
+  let current: unknown = error;
+  while (current instanceof Error) {
+    const code = (current as NodeJS.ErrnoException).code;
+    if (code !== undefined) return code;
+    current = current.cause;
+  }
+  return undefined;
+}
+
+function isMissingOrNonFileFsError(error: unknown): boolean {
+  const code = errorCode(error);
+  return code === 'ENOENT' || code === 'ENOTDIR' || code === 'EISDIR';
+}
+
+/**
+ * Inspect a safetensors header for FP8 (`F8_E4M3` / `F8_E5M2`) tensors rejected by
+ * native `Qwen4ExpModel`'s safetensors store (`weights/mod.rs::index_safe`).
+ * Non-safetensors stubs (where the 8-byte header length exceeds file bounds or
+ * JSON fails to parse) return `false` so metadata-only fixtures remain discoverable.
+ * Real I/O errors (`EACCES`, `EPERM`, `EIO`, etc.) propagate to discovery's
+ * `onEntryFailure` handler.
+ */
+async function safetensorsHeaderHasUnsupportedQwen4Dtype(filePath: string): Promise<boolean> {
+  let handle: Awaited<ReturnType<typeof open>> | undefined;
+  try {
+    handle = await open(filePath, constants.O_RDONLY | constants.O_NONBLOCK);
+    const info = await handle.stat();
+    if (!info.isFile() || info.size < 8) return false;
+    const lenBuf = Buffer.allocUnsafe(8);
+    const { bytesRead } = await handle.read(lenBuf, 0, 8, 0);
+    if (bytesRead < 8) return false;
+    const rawLen = lenBuf.readBigUInt64LE(0);
+    if (rawLen === 0n || rawLen > BigInt(MAX_SAFETENSORS_HEADER_BYTES)) return false;
+    const headerLen = Number(rawLen);
+    if (8 + headerLen > info.size) return false;
+    const hdrBuf = Buffer.allocUnsafe(headerLen);
+    let filled = 0;
+    while (filled < headerLen) {
+      const read = await handle.read(hdrBuf, filled, headerLen - filled, 8 + filled);
+      if (read.bytesRead <= 0) return false;
+      filled += read.bytesRead;
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(hdrBuf.toString('utf8')) as unknown;
+    } catch {
+      return false;
+    }
+    if (!nonEmptyRecord(parsed)) return false;
+    for (const [key, entry] of Object.entries(parsed)) {
+      if (key === '__metadata__' || !nonEmptyRecord(entry)) continue;
+      if (typeof entry.dtype === 'string' && UNSUPPORTED_QWEN4_SAFETENSORS_DTYPES.has(entry.dtype)) {
+        return true;
+      }
+    }
+    return false;
+  } catch (error) {
+    if (isMissingOrNonFileFsError(error)) return false;
+    throw error;
+  } finally {
+    if (handle !== undefined) {
+      await handle.close().catch(() => undefined);
+    }
+  }
+}
+
+function isPathWithinRoot(canonicalRoot: string, canonicalTarget: string): boolean {
+  const rel = relative(canonicalRoot, canonicalTarget);
+  return rel !== '' && rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+}
+
+async function readBoundedRegularFile(filePath: string, maxBytes: number): Promise<Buffer | null> {
+  let handle: Awaited<ReturnType<typeof open>> | undefined;
+  try {
+    handle = await open(filePath, constants.O_RDONLY | constants.O_NONBLOCK);
+    const info = await handle.stat();
+    if (!info.isFile() || info.size <= 0 || info.size > maxBytes) return null;
+    const buf = Buffer.allocUnsafe(info.size);
+    let filled = 0;
+    while (filled < info.size) {
+      const read = await handle.read(buf, filled, info.size - filled, filled);
+      if (read.bytesRead <= 0) return null;
+      filled += read.bytesRead;
+    }
+    return buf;
+  } catch (error) {
+    if (isMissingOrNonFileFsError(error)) return null;
+    throw error;
+  } finally {
+    if (handle !== undefined) {
+      await handle.close().catch(() => undefined);
+    }
+  }
+}
+
+async function resolveShardWithinRoot(canonicalRoot: string, shardPath: string): Promise<string | null> {
+  try {
+    const canonicalShard = await realpath(shardPath);
+    if (!isPathWithinRoot(canonicalRoot, canonicalShard)) return null;
+    const info = await stat(canonicalShard);
+    return info.isFile() ? canonicalShard : null;
+  } catch (error) {
+    if (isMissingOrNonFileFsError(error)) return null;
+    throw error;
+  }
+}
+
+/**
+ * Parse `model.safetensors.index.json` matching native `Qwen4Exp` (`weights/mod.rs::index_safe`):
+ * deduplicate `weight_map` shard filenames, reject malformed entries, missing shards, or any
+ * path/symlink escaping `modelDir`, and return the canonical shard paths.
+ */
+async function resolveIndexedSafetensorsShards(modelDir: string): Promise<string[] | null> {
+  let canonicalRoot: string;
+  try {
+    canonicalRoot = await realpath(modelDir);
+  } catch (error) {
+    if (isMissingOrNonFileFsError(error)) return null;
+    throw error;
+  }
+  const raw = await readBoundedRegularFile(join(modelDir, 'model.safetensors.index.json'), MAX_SAFETENSORS_HEADER_BYTES);
+  if (raw === null) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw.toString('utf8')) as unknown;
+  } catch {
+    return null;
+  }
+  if (!nonEmptyRecord(parsed) || !nonEmptyRecord(parsed.weight_map)) return null;
+  const uniqueNames = new Set<string>();
+  for (const value of Object.values(parsed.weight_map)) {
+    if (typeof value !== 'string' || value.length === 0) return null;
+    uniqueNames.add(value);
+  }
+  const shards: string[] = [];
+  for (const name of [...uniqueNames].sort()) {
+    const resolved = await resolveShardWithinRoot(canonicalRoot, resolve(modelDir, name));
+    if (resolved === null) return null;
+    shards.push(resolved);
+  }
+  return shards.length > 0 ? shards : null;
+}
+
+/**
+ * Resolve the exact safetensors shard set native `Qwen4Exp` (`weights/mod.rs::index_safe`)
+ * opens for `modelDir`: when `model.safetensors.index.json` exists, use strictly its
+ * `weight_map` shards (never falling back to an unused `model.safetensors`); otherwise
+ * inspect single-file `model.safetensors`. Returns `null` when no loadable shard set exists.
+ */
+async function resolveQwen4SafetensorsShards(modelDir: string): Promise<string[] | null> {
+  const indexPath = join(modelDir, 'model.safetensors.index.json');
+  let indexExists = false;
+  try {
+    await stat(indexPath);
+    indexExists = true;
+  } catch (error) {
+    if (!isMissingOrNonFileFsError(error)) throw error;
+  }
+  if (indexExists) {
+    return resolveIndexedSafetensorsShards(modelDir);
+  }
+  let canonicalRoot: string;
+  try {
+    canonicalRoot = await realpath(modelDir);
+  } catch (error) {
+    if (isMissingOrNonFileFsError(error)) return null;
+    throw error;
+  }
+  const single = await resolveShardWithinRoot(canonicalRoot, join(modelDir, 'model.safetensors'));
+  return single === null ? null : [single];
+}
+
+async function hasUnsupportedQwen4SafetensorsWeights(shardPaths: readonly string[]): Promise<boolean> {
+  for (const filePath of shardPaths) {
+    if (await safetensorsHeaderHasUnsupportedQwen4Dtype(filePath)) return true;
+  }
+  return false;
+}
+
+/**
+ * Validate whether a `qwen4_exp` directory holds a loadable, non-FP8 safetensors checkpoint.
+ * Returns the canonical shard paths when loadable, or `null` when weights are absent, broken,
+ * escaping `modelDir`, or FP8. Real I/O errors propagate to `onEntryFailure`.
+ */
+async function resolveSupportedQwen4SafetensorsShards(
+  modelDir: string,
+  config: unknown,
+): Promise<string[] | null> {
+  if (isUnsupportedQwen4SafetensorsConfig(config)) return null;
+  const shards = await resolveQwen4SafetensorsShards(modelDir);
+  if (shards === null) return null;
+  if (await hasUnsupportedQwen4SafetensorsWeights(shards)) return null;
+  return shards;
+}
+
+/**
+ * Whether `dir`'s primary safetensors should suppress GGUF discovery inside `dir`.
+ * An unsupported or incomplete `qwen4_exp` safetensors checkpoint (e.g. FP8 index/shards)
+ * — or a config-less directory whose resolved safetensors index/file carries FP8 tensors —
+ * must not hide working GGUFs.
+ */
+async function hasSuppressingSafetensors(dir: string, inventory: ModelFileInventory): Promise<boolean> {
+  if (!inventory.hasPrimarySafetensors) return false;
+  let modelType: ModelType;
+  try {
+    modelType = await detectModelType(dir);
+  } catch (err) {
+    if (errorCode(err) === 'ENOENT') {
+      const shards = await resolveQwen4SafetensorsShards(dir);
+      if (shards !== null && (await hasUnsupportedQwen4SafetensorsWeights(shards))) {
+        return false;
+      }
+      return true;
+    }
+    if (isEvaluationFailure(err)) throw err;
+    return true;
+  }
+  if (modelType !== 'qwen4_exp') return true;
+  const config = await readModelConfig(dir);
+  return (await resolveSupportedQwen4SafetensorsShards(dir, config)) !== null;
 }
 
 /**
@@ -475,7 +744,10 @@ export async function discoverLocalChatModels(
     format: ModelFormat,
     splitFileId: string | undefined,
     naming: (config: unknown, id: string) => ModelVariantName,
-    ggufMetadata?: Pick<GgufDiscoveryMetadata, 'chatTemplate' | 'hasEmbeddedGpt2Tokenizer' | 'embeddingLength'>,
+    ggufMetadata?: Pick<
+      GgufDiscoveryMetadata,
+      'chatTemplate' | 'hasEmbeddedGpt2Tokenizer' | 'embeddingLength' | 'contextLength'
+    >,
     ggufProjectorDirs?: readonly string[],
   ): Promise<void> => {
     const decision = familyDataFor(modelType)?.kind === 'decision' && opts?.includeDecisions === true;
@@ -498,32 +770,52 @@ export async function discoverLocalChatModels(
       return;
     }
 
-    // Qwen3.5/3.6 and Qwen3.8 share `qwen3_5` (and potentially `qwen3_5_moe`).
-    // Mirror native GGUF preparation (`gguf_plan.rs` + `write_embedded_gpt2_tokenizer`):
-    // native only materializes the GGUF's embedded `tokenizer.chat_template` when
-    // `tokenizer.json` is absent and embedded GPT-2 tokenizer metadata is present
-    // (overwriting any sidecar template). When `tokenizer.json` exists or embedded
-    // reconstruction cannot run, native never extracts the GGUF template and only
-    // reads directory sidecars.
+    // Qwen3.5/3.6 and Qwen3.8 share `qwen3_5` (and potentially `qwen3_5_moe`);
+    // Qwen3.8-Flash-Next and Qwen4-35B-A3B share `qwen4_exp`.
+    // For `qwen3_5`/`qwen3_5_moe` GGUFs, mirror native GGUF preparation
+    // (`gguf_plan.rs` + `write_embedded_gpt2_tokenizer`): native only
+    // materializes the GGUF's embedded `tokenizer.chat_template` when
+    // `tokenizer.json` is absent and embedded GPT-2 tokenizer metadata is
+    // present.
+    // For `qwen4_exp` GGUFs, native `Qwen4ExpModel::load`
+    // (`qwen4_exp/gguf.rs::assets_in`) ALWAYS builds its tokenizer and chat
+    // template strictly from embedded GGUF metadata and ignores adjacent
+    // `tokenizer.json`/`tokenizer_config.json`/`chat_template.jinja` sidecars.
     let traits = baseTraits;
-    if (!decision && (modelType === 'qwen3_5' || modelType === 'qwen3_5_moe')) {
-      const ggufMaterializesTemplate =
-        format === 'gguf' &&
-        ggufMetadata?.hasEmbeddedGpt2Tokenizer === true &&
-        ggufMetadata.chatTemplate !== undefined &&
-        !(await hasRegularFile(join(metadataRoot, 'tokenizer.json')));
-      const chatTemplate = ggufMaterializesTemplate
-        ? ggufMetadata.chatTemplate
-        : await readDirectoryChatTemplate(metadataRoot);
+    if (!decision && (modelType === 'qwen3_5' || modelType === 'qwen3_5_moe' || modelType === 'qwen4_exp')) {
+      let chatTemplate: string | undefined;
+      if (modelType === 'qwen4_exp' && format === 'gguf') {
+        chatTemplate = ggufMetadata?.hasEmbeddedGpt2Tokenizer === true ? ggufMetadata.chatTemplate : undefined;
+      } else {
+        const ggufMaterializesTemplate =
+          format === 'gguf' &&
+          ggufMetadata?.hasEmbeddedGpt2Tokenizer === true &&
+          ggufMetadata.chatTemplate !== undefined &&
+          !(await hasRegularFile(join(metadataRoot, 'tokenizer.json')));
+        chatTemplate = ggufMaterializesTemplate
+          ? ggufMetadata.chatTemplate
+          : await readDirectoryChatTemplate(metadataRoot);
+      }
       const resolvedEfforts = reasoningEffortsFor(modelType, { chatTemplate });
       if (resolvedEfforts !== baseTraits.reasoningEfforts) {
         traits = { ...baseTraits, reasoningEfforts: resolvedEfforts };
       }
     }
 
-    const metadata = await readDiscoveryMetadata(metadataRoot, modelType, traits.fallbackContextWindow);
+    const ggufContextLength = positiveInteger(ggufMetadata?.contextLength);
+    const fallbackContextWindow =
+      ggufContextLength === undefined
+        ? traits.fallbackContextWindow
+        : modelType === 'deepseek_v41'
+          ? Math.min(ggufContextLength, traits.fallbackContextWindow)
+          : ggufContextLength;
+    const metadata = await readDiscoveryMetadata(metadataRoot, modelType, fallbackContextWindow);
     if (metadata.draftOnly) {
       if (debug) console.warn(`[mlx] skip ${path}: companion draft checkpoint is not a chat model`);
+      return;
+    }
+    if (format === 'mlx' && modelType === 'qwen4_exp' && isUnsupportedQwen4SafetensorsConfig(metadata.config)) {
+      if (debug) console.warn(`[mlx] skip ${path}: unsupported FP8 safetensors weights for qwen4_exp`);
       return;
     }
 
@@ -560,6 +852,12 @@ export async function discoverLocalChatModels(
         metadata.supportsImages ||
         (format === 'gguf' && modelType === 'clairic' && (await hasSiblingMmprojGguf(metadataRoot)));
 
+    const contextWindow = decision
+      ? Math.min(decisionContextCap, metadata.contextWindow)
+      : format === 'gguf' && modelType === 'qwen4_exp' && ggufContextLength !== undefined
+        ? ggufContextLength
+        : metadata.contextWindow;
+
     // Automatic companions can be installed or removed after this startup
     // scan. The host resolves them on each load; draftModelPath is reserved
     // for caller-supplied paths that the loader must treat as authoritative.
@@ -569,7 +867,7 @@ export async function discoverLocalChatModels(
         modelType,
         preset,
         traits,
-        contextWindow: decision ? Math.min(decisionContextCap, metadata.contextWindow) : metadata.contextWindow,
+        contextWindow,
         supportsImages,
         format,
       },
@@ -678,8 +976,19 @@ export async function discoverLocalChatModels(
       const variantDir = join(repoDir, child.name);
       try {
         const inventory = await modelFileInventory(variantDir);
+        if (inventory.indexError !== undefined) {
+          reportFailure(inventory.indexError, variantDir);
+          if (debug) console.warn(`[mlx] index probe failed in ${variantDir}: ${(inventory.indexError as Error).message}`);
+        }
         if (inventory.hasDeadWeightLink) deadLink = true;
-        if (inventory.hasPrimarySafetensors) continue;
+        let suppress = false;
+        try {
+          suppress = await hasSuppressingSafetensors(variantDir, inventory);
+        } catch (err) {
+          reportFailure(err, variantDir);
+          if (debug) console.warn(`[mlx] safetensors probe failed in ${variantDir}: ${(err as Error).message}`);
+        }
+        if (suppress) continue;
         for (const name of inventory.targetGgufs) {
           claimed = true;
           await appendGguf(name, variantDir, scopeName, scopeName, child.name);
@@ -706,13 +1015,14 @@ export async function discoverLocalChatModels(
     const full = join(modelsDir, entry.name);
     try {
       const inventory = await modelFileInventory(full);
-      // Prefer converted targets over retained source files or companion weights.
-      // Each native GGUF variant is otherwise a separate entry. Header detection
-      // also handles Qwen4 split directories with no config/tokenizer sidecars.
-      if (!inventory.hasPrimarySafetensors) {
+      if (inventory.indexError !== undefined) {
+        reportFailure(inventory.indexError, full);
+        if (debug) console.warn(`[mlx] index probe failed in ${full}: ${(inventory.indexError as Error).message}`);
+      }
+      const scanDirGgufs = async (): Promise<boolean> => {
         if (inventory.targetGgufs.length > 0) {
           for (const name of inventory.targetGgufs) await appendGguf(name, full, entry.name, entry.name, undefined);
-          continue;
+          return true;
         }
         // `mlx download` keeps repo paths, so a variant folder such as
         // `<repo>/UD-Q4_K_XL/*.gguf` sits one level down. A repo with such a
@@ -722,18 +1032,58 @@ export async function discoverLocalChatModels(
         const variants = entry.name.startsWith('.')
           ? { claimed: false, deadLink: false }
           : await appendVariantGguf(full, entry.name);
-        if (variants.claimed) continue;
-        if (inventory.hasGguf) continue;
+        if (variants.claimed) return true;
+        if (inventory.hasGguf) return true;
         // Weights on a disk that is away: the root config.json alone must not list the folder as a model.
-        if (inventory.hasDeadWeightLink || variants.deadLink) continue;
+        if (inventory.hasDeadWeightLink || variants.deadLink) return true;
+        return false;
+      };
+      // Prefer converted targets over retained source files or companion weights.
+      // Each native GGUF variant is otherwise a separate entry. Header detection
+      // also handles Qwen4 split directories with no config/tokenizer sidecars.
+      if (!inventory.hasPrimarySafetensors) {
+        if (await scanDirGgufs()) continue;
+        if (inventory.indexError !== undefined) continue;
       }
       if (isDraftOnlyDirectory(full)) {
         if (debug) console.warn(`[mlx] skip ${full}: companion draft checkpoint is not a chat model`);
         continue;
       }
-      const modelType = await detectModelType(full);
-      await append(entry.name, full, full, modelType, entry.name, 'mlx', undefined, (config) =>
-        folderVariant(entry.name, config),
+      let modelType: ModelType;
+      try {
+        modelType = await detectModelType(full);
+      } catch (err) {
+        if (inventory.hasPrimarySafetensors && errorCode(err) === 'ENOENT') {
+          const shards = await resolveQwen4SafetensorsShards(full);
+          if (shards !== null && (await hasUnsupportedQwen4SafetensorsWeights(shards))) {
+            await scanDirGgufs();
+            continue;
+          }
+        }
+        throw err;
+      }
+      if (modelType === 'qwen4_exp') {
+        const config = await readModelConfig(full);
+        const shards = await resolveSupportedQwen4SafetensorsShards(full, config);
+        if (shards === null) {
+          if (debug) console.warn(`[mlx] skip ${full}: qwen4_exp directory has no supported safetensors weights`);
+          if (inventory.hasPrimarySafetensors) {
+            await scanDirGgufs();
+          }
+          continue;
+        }
+      }
+      await append(
+        entry.name,
+        full,
+        full,
+        modelType,
+        entry.name,
+        'mlx',
+        undefined,
+        (config) => folderVariant(entry.name, config),
+        undefined,
+        undefined,
       );
     } catch (err) {
       reportFailure(err, full);

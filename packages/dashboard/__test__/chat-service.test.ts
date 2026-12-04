@@ -3076,6 +3076,54 @@ describe('Chat service — thinking level', () => {
     }
   }, 30_000);
 
+  it('before any agent starts, cold Qwen4-35B-A3B omits medium while Flash-Next and bare qwen4_exp keep 5 levels', async () => {
+    const QWEN4_35B = 'Qwen4-35B-A3B-UD-Q4_K_XL';
+    const FLASH_NEXT = 'Qwen3.8-Flash-Next-UD-Q4_K_XL';
+    const BARE_QWEN4 = 'qwen4-bare';
+    const fake = fakeService('chat-basic', {
+      endpointModels: [
+        {
+          ...endpointModel(QWEN4_35B, '/models/qwen4-35b-a3b.gguf'),
+          modelType: 'qwen4_exp',
+          reasoningEfforts: [
+            { value: 'none', label: 'Off' },
+            { value: 'low', label: 'Low' },
+            { value: 'high', label: 'High', default: true },
+            { value: 'xhigh', label: 'X-High' },
+          ],
+        },
+        {
+          ...endpointModel(FLASH_NEXT, '/models/qwen3.8-flash-next.gguf'),
+          modelType: 'qwen4_exp',
+          reasoningEfforts: [
+            { value: 'none', label: 'Off' },
+            { value: 'low', label: 'Low' },
+            { value: 'medium', label: 'Medium' },
+            { value: 'high', label: 'High' },
+            { value: 'xhigh', label: 'X-High', default: true },
+          ],
+        },
+        { ...endpointModel(BARE_QWEN4, '/models/qwen4-bare.gguf'), modelType: 'qwen4_exp' },
+      ],
+    });
+    try {
+      expect((await levelsOf(fake.service, QWEN4_35B))?.thinking).toEqual({
+        levels: ['none', 'low', 'high', 'max'],
+        default: 'high',
+      });
+      expect((await levelsOf(fake.service, FLASH_NEXT))?.thinking).toEqual({
+        levels: ['none', 'low', 'medium', 'high', 'max'],
+        default: 'high',
+      });
+      expect((await levelsOf(fake.service, BARE_QWEN4))?.thinking).toEqual({
+        levels: ['none', 'low', 'medium', 'high', 'max'],
+        default: 'high',
+      });
+    } finally {
+      await fake.close();
+    }
+  }, 30_000);
+
   it('create and patch store the level, also while an answer runs; the next answer sets it; a restart reads it', async () => {
     const fake = fakeService('chat-basic', { mutate: levelled });
     try {
