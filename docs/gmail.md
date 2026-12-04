@@ -1,20 +1,21 @@
 # Gmail in Portato
 
-The local model searches, reads and drafts mail; only the person sends. Mail and tokens go only between this Mac and
-Google (`accounts.google.com` in the system browser, `oauth2.googleapis.com`, `gmail.googleapis.com`). There is no
+The local model searches, reads and drafts mail; only the person sends. Mail and tokens go only between this computer
+and Google (`accounts.google.com` in the system browser, `oauth2.googleapis.com`, `gmail.googleapis.com`). There is no
 Portato server.
 
 ## Flow
 
 ```
 Connect (page) ─▶ POST /api/gmail/connect
+                  │ store probe: write + delete mlx-node / gmail-probe ── fails: keychain-unavailable, no browser
                   │ PKCE S256 + state, one-time listener on 127.0.0.1:<random>/callback
                   │ MAIN opens the system browser (mlx-gmail open) ── or the page does, when opened:false
                   ▼
 Google consent (gmail.readonly + gmail.send, offline, prompt=consent, include_granted_scopes)
                   │ browser ─▶ http://127.0.0.1:<port>/callback?code&state
                   ▼
-token exchange ─▶ profile (email) ─▶ Keychain (mlx-node / gmail = refresh token)
+token exchange ─▶ profile (email) ─▶ OS store (mlx-node / gmail = refresh token)
                ─▶ gmail.json (email, scopes, switches) ─▶ access token file (0600)
                ─▶ callback page "Gmail is connected to Portato" ─▶ MAIN brings the window up (mlx-gmail focus)
                ─▶ both agent hosts restart when idle: new Chat/Work sessions get mlx_gmail
@@ -28,11 +29,33 @@ Send button (after the page's 5 s Undo) ─▶ POST …/drafts/:call/send ─▶
   deleted.
 - The token file (`~/.mlx-node/chat/gmail/access-token`) holds only the access token, written by temp file + rename,
   and exists only while Gmail is on for a mode. It is deleted on Disconnect, when both switches are off, and on quit.
-- The refresh token is only in the Keychain and in memory. Every token (current and replaced) and the client secret
-  are redaction needles for everything sent to the page and for Export for debug.
+- The refresh token is only in the OS store ("Keychain" in the code on every platform) and in memory. Every token
+  (current and replaced) and the client secret are redaction needles for everything sent to the page and for Export
+  for debug.
 - Disconnect: revoke at `oauth2.googleapis.com/revoke`, delete the Keychain item, the token file and the settings.
   Conversations keep the mail they show.
 - Work: the agent's shell can read the token file (one-hour token). The Work rules tell the model not to.
+
+## Platforms
+
+|         | Refresh token store (`gmail-account/secrets.ts`)                                                               | Token file folder                                                                                                                          | Browser and back to the app                                                              |
+| ------- | -------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------- |
+| macOS   | login Keychain, item `mlx-node` / `gmail`                                                                      | `~/.mlx-node/chat/gmail/`, 0700, file 0600                                                                                                 | `shell.openExternal`; `app.focus({steal:true})`                                          |
+| Windows | Credential Manager, generic credential `gmail.mlx-node` (Enterprise persistence: roams with a roaming profile) | `%USERPROFILE%\.mlx-node\chat\gmail\`; mode bits do nothing, the profile folder's ACL (the user, SYSTEM, Administrators) is the only guard | `shell.openExternal`; `show` + `focus`, which Windows may turn into a taskbar flash      |
+| Linux   | Secret Service over D-Bus (gnome-keyring, KWallet, KeePassXC), default collection                              | as macOS                                                                                                                                   | `shell.openExternal` (`xdg-open`); `show` + `focus`, which the window manager may refuse |
+
+- Linux pins the Secret Service (`{linux: {store: 'secret-service'}}`). `@napi-rs/keyring`'s default falls back to the
+  kernel keyring, which forgets the token at reboot; it is never used, and there is no file fallback.
+- Connect and Allow sending first write and delete a probe item (8 s bound). With no Secret Service on the session bus,
+  a missing default collection, a store that is locked and stays locked, or any other failure, the call fails with
+  `keychain-unavailable` (E_UNAVAILABLE), `lastSignIn` becomes `keychain`, and the browser never opens. A locked
+  collection asks for its password during the probe.
+- The token file is replaced by temp file + `rename` (libuv on Windows: `MoveFileExW(…, MOVEFILE_REPLACE_EXISTING)`;
+  Node opens files with `FILE_SHARE_DELETE`, so `mlx_gmail` reading it does not block it). A failed write is tried 3 times, 100 and 200 ms apart, for a scanner
+  that holds the new file for a moment.
+- The page names the store from the renderer's own OS (`hostOs()` in `ui/src/lib/platform.ts`): "macOS Keychain",
+  "Windows Credential Manager", "system keyring". The `keychain-unavailable` sentence of the API names it the same way.
+- The callback page and the loopback URL (`http://127.0.0.1:<port>/callback`) are the same on every platform.
 
 ## The Google client ID and secret
 
@@ -40,11 +63,18 @@ Never committed. The app reads two env vars, `PORTATO_GOOGLE_CLIENT_ID` and `POR
 either missing, Gmail reads as `unavailable` and nothing else changes.
 
 - Dev: set both in the shell that starts the app (or the dev harness); the Control Panel inherits them.
-- Packaged build: `packages/desktop/scripts/package.ts` writes `Contents/Resources/google-oauth.json` from the same two
-  vars of the build, before signing; MAIN reads that file and hands the two values to the Control Panel as the same
-  vars. A build without them (local `package`, PR CI) ships without the file.
-- Release CI: the `desktop-release` environment holds both secrets; only the macOS "Package and sign" step of
-  `.github/workflows/desktop-release.yml` gets them.
+- Packaged build: each packager writes `google-oauth.json` into the app's resources folder (`process.resourcesPath`)
+  from the same two vars of the build (`bundleGoogleClient` in `google-client.ts`): `package.ts` into
+  `Contents/Resources/` before signing, `package-windows.ts` into `resources\` in the `--app-only` phase (before the
+  PE files are signed and setup.exe / MSIX are built from that folder), `package-linux.ts` into `resources/` before
+  the `.deb`. MAIN reads that file and hands the two values to the Control Panel as the same vars. A build without
+  them (local packaging, PR CI) ships without the file. The file is not secret from the user: a desktop OAuth
+  client's secret is not confidential.
+- Release CI: both are repository secrets (`secrets.PORTATO_GOOGLE_CLIENT_ID`, `secrets.PORTATO_GOOGLE_CLIENT_SECRET`),
+  so the `linux` job, which has no environment, can read them. Only three steps of
+  `.github/workflows/desktop-release.yml` get them: Windows "Package the Windows ARM64 app", macOS "Package and sign",
+  Linux "Package Linux ARM64 (.deb)". A Linux dry run from a branch bundles them too. `ci.yml` never sees them
+  (`desktop-release-workflow.test.ts` checks both).
 - Both vars are removed from the Work agent's env and from `mlx_gmail`'s env. Chat's agent env is built from nothing.
 
 ## Files
