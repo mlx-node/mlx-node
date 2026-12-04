@@ -115,6 +115,11 @@ jobs:
           node-manager: false
           run-install: false
 
+      # The Control Panel mock is typed with the app's own types: a field the app makes
+      # required fails here, not as a blank tour on the site.
+      - name: Type-check
+        run: yarn tsc --noEmit -p .
+
       - name: Build
         run: vp run build
 

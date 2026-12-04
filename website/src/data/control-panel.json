@@ -89,6 +89,7 @@
         "pid": 4821,
         "startedAt": 1796028734000,
         "ts": 1796074199600,
+        "intervalMs": 1000,
         "host": "desktop",
         "version": "0.0.26",
         "port": 55011,
@@ -101,6 +102,18 @@
           "cache": 214748365,
           "wiredLimit": 115448725504,
           "rss": 3865470566
+        },
+        "governor": {
+          "pressure": "normal",
+          "hostPressure": "normal",
+          "growthAllowed": true,
+          "hostSpareBytes": 66532366746,
+          "hostSpareReserveBytes": 7516192768,
+          "hostHeadroomBytes": 59016173978,
+          "publicationsRefused": 0,
+          "diskStatePublications": 0,
+          "deniedReservations": 0,
+          "metalOutOfMemory": 0
         },
         "work": {
           "ms": {
@@ -145,7 +158,8 @@
               "freeBlocks": 3117,
               "reclaimableBlocks": 651
             },
-            "experts": null
+            "experts": null,
+            "images": null
           },
           {
             "name": "Inkling-2-Mini-UD-Q4_K_M",
@@ -159,7 +173,8 @@
             "queued": 0,
             "queueLimit": null,
             "pool": null,
-            "experts": null
+            "experts": null,
+            "images": null
           }
         ],
         "turns": [
