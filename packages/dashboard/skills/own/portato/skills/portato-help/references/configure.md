@@ -6,7 +6,7 @@ Always give the place in the window first. Most settings have one, and the app k
 
 ## Settings in the window
 
-Pages are in the sidebar of the Control Panel: Overview, Chat, System One, Sessions, Metrics, Engine, Cache, Models, Web Search, Settings. Open the window from the menu bar icon (the tray icon on Linux and Windows) with Open Control Panel…. ⌘1 to ⌘9 jump to the first nine pages, ⌘K opens the command palette and ⌘, opens Settings. On Linux and Windows use Ctrl instead of ⌘. The Settings tabs are Appearance, Coding, Data and Licenses.
+Pages are in the sidebar of the Control Panel: Overview, Chat, System One, Sessions, Metrics, Engine, Cache, Models, Web Search, Settings. Open the window from the menu bar icon (the tray icon on Linux and Windows) with Open Control Panel…. ⌘1 to ⌘9 jump to the first nine pages, ⌘K opens the command palette and ⌘, opens Settings. On Linux and Windows use Ctrl instead of ⌘. The Settings tabs are Appearance, Coding, Integrations, Data and Licenses.
 
 | What the user wants                           | Where in the window                                                          | Kept in (do not edit)                                          |
 | --------------------------------------------- | ---------------------------------------------------------------------------- | -------------------------------------------------------------- |
@@ -20,7 +20,8 @@ Pages are in the sidebar of the Control Panel: Overview, Chat, System One, Sessi
 | Crawler, reads pages (Firecrawl, Off)         | Web Search page                                                              | `~/.mlx-node/chat/providers.json`                              |
 | Web search keys                               | Web Search page                                                              | The system keychain. Never read them                           |
 | Theme, model colors, fonts                    | Settings > Appearance                                                        | The window's own storage                                       |
-| GitHub sign-in for link titles                | Settings > Coding > GitHub CLI. Sign in with gh in a terminal, then Recheck  | gh's own store. Portato saves nothing                          |
+| GitHub sign-in for link titles                | Settings > Integrations > GitHub. Sign in with gh in a terminal, then Recheck | gh's own store. Portato saves nothing                          |
+| Gmail: connect, Use in Chat, Use in Work      | Settings > Integrations > Gmail, or Tools > Gmail in the composer            | The sign-in: the system keychain. Never read it. Account and switches: `~/.mlx-node/chat/gmail.json` |
 | Claude Code in Work (from the next answer)    | Settings > Coding > Work                                                     | `~/.mlx-node/chat/work-settings.json`                          |
 | See the folders the app uses                  | Settings > Data (Models, Traces, Runtime), read only                         |                                                                |
 | Export a conversation for a bug report        | `/export-for-debug` in it, or Export for debug… in its ⋯ menu on Sessions    |                                                                |
