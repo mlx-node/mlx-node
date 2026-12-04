@@ -32,6 +32,8 @@ Send button (after the page's 5 s Undo) ─▶ POST …/drafts/:call/send ─▶
 - The refresh token is only in the OS store ("Keychain" in the code on every platform) and in memory. Every token
   (current and replaced) and the client secret are redaction needles for everything sent to the page and for Export
   for debug.
+- Quit (`runtime.close()`): the Gmail service waits for its queued steps and for a Send or Discard in flight, then
+  deletes the token file; nothing of Gmail writes after it resolves.
 - Disconnect: revoke at `oauth2.googleapis.com/revoke`, delete the Keychain item, the token file and the settings.
   Conversations keep the mail they show.
 - Work: the agent's shell can read the token file (one-hour token). The Work rules tell the model not to.
@@ -51,8 +53,8 @@ Send button (after the page's 5 s Undo) ─▶ POST …/drafts/:call/send ─▶
   `keychain-unavailable` (E_UNAVAILABLE), `lastSignIn` becomes `keychain`, and the browser never opens. A locked
   collection asks for its password during the probe.
 - The token file is replaced by temp file + `rename` (libuv on Windows: `MoveFileExW(…, MOVEFILE_REPLACE_EXISTING)`;
-  Node opens files with `FILE_SHARE_DELETE`, so `mlx_gmail` reading it does not block it). A failed write is tried 3 times, 100 and 200 ms apart, for a scanner
-  that holds the new file for a moment.
+  Node opens files with `FILE_SHARE_DELETE`, so `mlx_gmail` reading it does not block it). A failed write is tried 3
+  times, 100 and 200 ms apart, for a scanner that holds the new file for a moment.
 - The page names the store from the renderer's own OS (`hostOs()` in `ui/src/lib/platform.ts`): "macOS Keychain",
   "Windows Credential Manager", "system keyring". The `keychain-unavailable` sentence of the API names it the same way.
 - The callback page and the loopback URL (`http://127.0.0.1:<port>/callback`) are the same on every platform.
@@ -118,8 +120,12 @@ sees `connecting → connected` with no polling):
 | `POST /api/gmail/conversations/:id/drafts/:call/discard` | none                                     | `{draft, gmail}`                             |
 
 - `opened: false` means no desktop app (dev harness): the page opens `authUrl` itself. Copy link copies `authUrl`.
-- `GmailDraftRecord`: `{state: 'sent', messageId, threadId, to, at}` or `{state: 'discarded', at}`. A reload reads them
-  with the drafts route. Gmail's "Open in Gmail" link: `https://mail.google.com/mail/u/0/#all/<messageId>`.
+- `GmailDraftRecord`: `{state: 'sent', messageId, threadId, to, cc?, subject?, body?, at}` or
+  `{state: 'discarded', at}`. A sent record keeps To, Cc, Subject and body exactly as the send route got them, so a
+  reload shows what was sent, not the model's draft. The file of a conversation stays under 8 MiB: past it, the oldest
+  sent records lose `cc`, `subject` and `body` (never their state and ids), and the card shows the model's draft for
+  them. A reload reads the records with the drafts route. Gmail's "Open in Gmail" link:
+  `https://mail.google.com/mail/u/0/#all/<messageId>`.
 - A refused Send or Discard is an `ApiError` whose `reason` is a `GmailSendFailure` (`read-only`, `already-sent`,
   `discarded`, `sending`, `bad-address`, `not-connected`, `access-ended`, `keychain-unavailable`, `refused`,
   `rate-limited`, `unreachable`, `gmail-unavailable`) and whose message is a fixed sentence ("Not sent: {message}").

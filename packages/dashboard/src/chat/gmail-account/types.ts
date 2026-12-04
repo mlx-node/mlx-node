@@ -88,9 +88,22 @@ export interface GmailSendInput {
   threadId?: string;
 }
 
-/** What became of the `gmail_draft` call `toolCallId` of a conversation. */
+/**
+ * What became of the `gmail_draft` call `toolCallId` of a conversation. A sent record keeps the fields exactly as the
+ * send route got them; `cc`, `subject` and `body` are absent only when the conversation's file ran out of room and an
+ * older record gave its text up (the card then shows the model's draft).
+ */
 export type GmailDraftRecord =
-  | { state: 'sent'; messageId: string; threadId: string; to: string; at: number }
+  | {
+      state: 'sent';
+      messageId: string;
+      threadId: string;
+      to: string;
+      cc?: string;
+      subject?: string;
+      body?: string;
+      at: number;
+    }
   | { state: 'discarded'; at: number };
 
 /** `GET /api/gmail/conversations/:id/drafts`: by tool call id. */

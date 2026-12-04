@@ -442,11 +442,15 @@ describe('Send, Discard, Disconnect', () => {
       body: 'Thursday works.',
       threadId: 't1',
     });
-    expect(reply.draft).toMatchObject({
+    expect(reply.draft).toEqual({
       state: 'sent',
       messageId: 'sent1',
       threadId: 't1',
       to: 'Sam Ortiz <sam@example.com>',
+      cc: '',
+      subject: 'Re: Design review',
+      body: 'Thursday works.',
+      at: expect.any(Number),
     });
     const send = h.google.calls.find((c) => c.path === '/gmail/v1/users/me/messages/send')!;
     expect(send.auth).toBe('Bearer ya29.access-1');
@@ -475,6 +479,17 @@ describe('Send, Discard, Disconnect', () => {
 
     await h.service.forgetConversation('conv-1');
     expect(await h.service.draftsOf('conv-1')).toEqual({ drafts: {} });
+    await h.service.close();
+  });
+
+  it('keeps what was sent, as the person edited it, for a reload', async () => {
+    const h = harness();
+    await connected(h);
+    const input = { to: 'sam@example.com', cc: 'kim@example.com', subject: 'Edited', body: 'The text I changed.\n' };
+    await h.service.send('conv-2', 'call_1', input);
+    const again = harness({ secrets: h.secrets }, h.root);
+    const { drafts } = await again.service.draftsOf('conv-2');
+    expect(drafts.call_1).toMatchObject({ state: 'sent', ...input });
     await h.service.close();
   });
 

@@ -39,6 +39,7 @@ import {
 } from './settings.js';
 import type { GmailSource } from './source.js';
 import type {
+  GmailDraftRecord,
   GmailDraftReply,
   GmailDraftsResponse,
   GmailSendFailure,
@@ -419,7 +420,15 @@ export class GmailService implements GmailSource {
         reply = await this.gmailCall(again, 'POST', '/gmail/v1/users/me/messages/send', [], body);
       }
       const sent = this.sentOf(reply);
-      const draft = { state: 'sent' as const, ...sent, to: input.to.trim().slice(0, 2000), at: this.now() };
+      const draft: GmailDraftRecord = {
+        state: 'sent',
+        ...sent,
+        to: input.to,
+        cc: input.cc ?? '',
+        subject: input.subject,
+        body: input.body,
+        at: this.now(),
+      };
       await this.drafts.put(conversationId, callId, draft).catch(() => {});
       return { draft, gmail: this.state() };
     } finally {

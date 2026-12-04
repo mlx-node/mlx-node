@@ -22,6 +22,7 @@ import { GMAIL } from '../lib/gmail-strings';
 import {
   type DraftBlock,
   type DraftFailure,
+  doneFields,
   DRAFT_START,
   draftBlock,
   draftFailureOf,
@@ -359,7 +360,7 @@ export function GmailDraftCard({ entry, draft }: { entry: ToolEntry; draft: Gmai
           )
         }
       >
-        <StaticDraft fields={fields} discarded={!sent} />
+        <StaticDraft fields={doneFields(fields, done)} discarded={!sent} />
         <span role="status" className="sr-only">
           {status}
         </span>

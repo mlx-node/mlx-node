@@ -13,6 +13,7 @@ import { DashboardApiError } from '../ui/src/lib/api.js';
 import { formatDraftText, formatErrorText, formatSearchText } from '../ui/src/lib/gmail-result-text.js';
 import { GMAIL } from '../ui/src/lib/gmail-strings.js';
 import {
+  doneFields,
   DRAFT_START,
   type DraftPhase,
   draftBlock,
@@ -162,6 +163,16 @@ describe('parseGmailCall: both call shapes', () => {
 
 describe('the draft card: Send, 5 s Undo, then the route', () => {
   const run = (events: Parameters<typeof draftStep>[1][]): DraftPhase => events.reduce(draftStep, DRAFT_START);
+
+  it('a sent card shows what was sent, not the model draft', () => {
+    const model = { to: 'sam@example.com', cc: '', subject: 'Draft', body: 'Model text', threadId: 't1' };
+    const sent = { state: 'sent' as const, messageId: 'm1', threadId: 't1', at: 1 };
+    expect(
+      doneFields(model, { ...sent, to: 'kim@example.com', cc: 'lee@example.com', subject: 'Mine', body: 'My text' }),
+    ).toEqual({ to: 'kim@example.com', cc: 'lee@example.com', subject: 'Mine', body: 'My text', threadId: 't1' });
+    expect(doneFields(model, { ...sent, to: 'kim@example.com' })).toEqual({ ...model, to: 'kim@example.com' });
+    expect(doneFields(model, { state: 'discarded', at: 1 })).toBe(model);
+  });
 
   it('reaches sending only after the full countdown', () => {
     const counting = run([{ type: 'send', now: 1000 }]);

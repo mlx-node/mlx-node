@@ -238,6 +238,14 @@ export function failureNeedsRecords(failure: DraftFailure): boolean {
   return failure === 'already-sent' || failure === 'discarded' || failure === 'sending' || failure === 'failed';
 }
 
+/** The fields a done card shows: a sent record's own To, Cc, Subject and body when it kept them, else `fields`. */
+export function doneFields(fields: GmailDraftFields, record: GmailDraftRecord): GmailDraftFields {
+  if (record.state !== 'sent') return fields;
+  const shown = { ...fields, to: record.to };
+  if (record.cc === undefined || record.subject === undefined || record.body === undefined) return shown;
+  return { ...shown, cc: record.cc, subject: record.subject, body: record.body };
+}
+
 /** The body of the send route: the card's fields as the person left them. */
 export function sendBody(fields: GmailDraftFields): GmailSendInput {
   const body: GmailSendInput = { to: fields.to.trim(), subject: fields.subject, body: fields.body };
