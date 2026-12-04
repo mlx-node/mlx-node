@@ -1,4 +1,4 @@
-import { ExternalLink, Info, Lock, Mail } from 'lucide-react';
+import { ExternalLink, Info, Lock, Mail, TriangleAlert } from 'lucide-react';
 import { type ReactElement, type ReactNode, useCallback, useEffect, useId, useRef, useState } from 'react';
 
 import { GithubMark } from '../../components/arc-x/brand-mark/brand-mark';
@@ -74,6 +74,8 @@ function useDetailsOpen(details: string): [boolean, (open: boolean) => void] {
 function SwitchRow(props: {
   title: string;
   note: string;
+  /** The note says what risk the switch's position takes: it leads with a warning mark. */
+  warning?: boolean;
   checked: boolean;
   disabled: boolean;
   onChange: (value: boolean) => void;
@@ -86,9 +88,16 @@ function SwitchRow(props: {
         <span id={titleId} className={styles.switchTitle}>
           {props.title}
         </span>
-        <span id={noteId} className={styles.caption}>
-          {props.note}
-        </span>
+        {props.warning === true ? (
+          <span id={noteId} className={styles.warnNote} data-switch-warning="">
+            <TriangleAlert size={12} strokeWidth={1.75} aria-hidden="true" className={styles.warnIcon} />
+            <span>{props.note}</span>
+          </span>
+        ) : (
+          <span id={noteId} className={styles.caption}>
+            {props.note}
+          </span>
+        )}
       </div>
       <Switch
         aria-labelledby={titleId}
@@ -110,7 +119,10 @@ function WorkNotice(): ReactElement {
   );
 }
 
-/** The account: what it may do, Allow sending when read only, the two switches, when Google last answered, Disconnect. */
+/**
+ * The account: what it may do, Allow sending when read only, the switches, when Google last answered, Disconnect. Ask
+ * before web search follows the host state, so a card's Always allow shows here at once.
+ */
 function GmailAccount({ state }: { state: GmailState }): ReactElement {
   const view = gmailPageView(state);
   const email = state.email ?? '';
@@ -137,6 +149,7 @@ function GmailAccount({ state }: { state: GmailState }): ReactElement {
   const off = pending !== null || view === 'keychain-error' || view === 'no-read';
   const chat = pending?.useInChat ?? state.useInChat;
   const work = pending?.useInWork ?? state.useInWork;
+  const askWeb = pending?.askBeforeWeb ?? state.askBeforeWeb;
   const checked =
     state.checkedAt === null ? GMAIL.notChecked : fill(GMAIL.checked, { when: formatRelativeTime(state.checkedAt) });
 
@@ -171,6 +184,14 @@ function GmailAccount({ state }: { state: GmailState }): ReactElement {
           checked={work}
           disabled={off}
           onChange={(useInWork) => void write({ useInWork })}
+        />
+        <SwitchRow
+          title={GMAIL.askBeforeWeb}
+          note={askWeb ? GMAIL.askBeforeWebOn : GMAIL.askBeforeWebOff}
+          warning={!askWeb}
+          checked={askWeb}
+          disabled={off}
+          onChange={(askBeforeWeb) => void write({ askBeforeWeb })}
         />
         <WorkNotice />
       </div>

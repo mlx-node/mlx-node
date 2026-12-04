@@ -24,6 +24,7 @@ import { SplitButton } from '../../../components/arc-x/split-button/split-button
 import { Button } from '../../../components/arc/button/button';
 import { CHAT, fill } from '../../../lib/chat-strings';
 import type { Interaction, PermissionInteraction, PermissionMode, PlanInteraction } from '../../../lib/chat-types';
+import { GMAIL } from '../../../lib/gmail-strings';
 import { autoAskText, cardDescription, cardWarnings } from '../../../lib/permission-text';
 import { oneLine } from '../../../lib/web-tools';
 
@@ -33,7 +34,7 @@ import { oneLine } from '../../../lib/web-tools';
  * question card's answer by option index, null for a question left open; `reply: 'skip'`: no answer; `reply:
  * 'discuss' | 'plan-now'` (plan mode): the answers so far, and the agent stops asking or plans now. `mcp`: an MCP
  * form's values, one per shown field (text, a switch, an option index, option indexes, null for none), a link's accept
- * with none (the page was opened), or Decline.
+ * with none (the page was opened), or Decline. `web` (Chat): a web card's answer.
  */
 export type InteractionAnswer =
   | { optionId: string; note?: string }
@@ -43,7 +44,8 @@ export type InteractionAnswer =
   | { reply: 'skip' }
   | { reply: 'discuss' | 'plan-now'; answers: Array<{ picks: number[]; other?: string } | null> }
   | { mcp: 'accept'; values?: Array<string | boolean | number | number[] | null> }
-  | { mcp: 'decline' };
+  | { mcp: 'decline' }
+  | { web: 'allow' | 'always' | 'deny' };
 
 type Access = PermissionInteraction['access'];
 type Option = PermissionInteraction['options'][number];
@@ -99,6 +101,7 @@ export function asksSentence(interaction: Interaction): string {
       server: interaction.server,
     });
   }
+  if (interaction.kind === 'web') return GMAIL.webAsk.status;
   switch (interaction.access) {
     case 'bash':
       return CHAT.status.asksRun;

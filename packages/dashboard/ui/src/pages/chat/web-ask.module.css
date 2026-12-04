@@ -1,0 +1,36 @@
+/* The web card's body: the exact query or address, then every other argument, each whole. */
+.body {
+  display: grid;
+  min-width: 0;
+  gap: var(--space-2);
+}
+
+/* A query reads as words; the well keeps its wrap and its scroll. */
+.query pre {
+  font-family: var(--font-body);
+  font-size: var(--text-sm);
+  line-height: var(--leading-body);
+}
+
+/* An address breaks anywhere: data hidden at its end stays in sight. */
+.address pre {
+  overflow-wrap: anywhere;
+  word-break: break-all;
+}
+
+.value {
+  display: block;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.always {
+  margin: 0;
+  color: var(--foreground);
+  font-size: var(--text-sm);
+  line-height: var(--leading-body);
+}
+
+.warn {
+  color: var(--warning);
+}

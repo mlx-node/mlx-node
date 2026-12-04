@@ -230,6 +230,7 @@ import { contextFacts, useContextPanel } from './chat/use-context-panel';
 import { forgetConversation, useConversation } from './chat/use-conversation';
 import { lastRewindPoint, useRewind } from './chat/use-rewind';
 import { useUnload } from './chat/use-unload';
+import { WebAskCard } from './chat/web-ask';
 import { keepMcpDrafts, McpCard } from './chat/work/elicit';
 import { NewFolderChip, OpenFolderChip } from './chat/work/folder-chip';
 import type { NeverRulesControl } from './chat/work/never';
@@ -2324,8 +2325,8 @@ export default function Chat(): ReactElement {
   ]);
   useCommands(commands);
 
-  // Requests of the agent (Work), oldest first. One card shows: the one the person brought to the front (a rail row,
-  // "Go to request", the palette), else the oldest.
+  // Requests of the agent, oldest first: every kind in Work, a web call after a mail read in Chat. One card shows:
+  // the one the person brought to the front (a rail row, "Go to request", the palette), else the oldest.
   const [closedCards, setClosedCards] = useState<ReadonlySet<string>>(() => new Set());
   /** Conversation notices closed with ✕ in this window, by conversation. */
   const [closedNotices, setClosedNotices] = useState<{ id: string | null; keys: ReadonlySet<string> }>(() => ({
@@ -2333,7 +2334,9 @@ export default function Chat(): ReactElement {
     keys: new Set(),
   }));
   const openCards: Interaction[] =
-    mode === 'work' && conv !== null ? conv.interactions.filter((item) => !closedCards.has(item.id)) : [];
+    conv === null
+      ? []
+      : conv.interactions.filter((item) => !closedCards.has(item.id) && (mode === 'work' || item.kind === 'web'));
   const [front, setFront] = useState<{ conversation: string; id: string } | null>(null);
   const frontId = front !== null && front.conversation === conversationId ? front.id : null;
   const card = openCards.find((item) => item.id === frontId) ?? openCards[0];
@@ -2811,11 +2814,18 @@ export default function Chat(): ReactElement {
   const askCalls = useMemo(() => new Set(askCallKey === '' ? [] : askCallKey.split('\n')), [askCallKey]);
   // The thread is a memo: its card keeps its identity while nothing the card shows changes.
   const cardNode = useMemo(() => {
-    if (mode !== 'work') return null;
     const position = { index: positionIndex, count: positionCount };
     return (
       <InteractionPresence>
-        {card === undefined ? null : card.kind === 'permission' ? (
+        {card === undefined ? null : card.kind === 'web' ? (
+          <WebAskCard
+            key={card.id}
+            interaction={card}
+            position={position}
+            composerRef={composerRef}
+            onAnswer={(answer) => answerCard(card.id, answer)}
+          />
+        ) : card.kind === 'permission' ? (
           <PermissionCard
             key={card.id}
             interaction={card}
@@ -2860,7 +2870,7 @@ export default function Chat(): ReactElement {
         )}
       </InteractionPresence>
     );
-  }, [mode, card, permissionMode, openFolder, permissionTemp, positionIndex, positionCount, answerCard, announce]);
+  }, [card, permissionMode, openFolder, permissionTemp, positionIndex, positionCount, answerCard, announce]);
 
   // The other workspace waits for an answer: said once per conversation that starts waiting.
   const otherMode: ChatMode = mode === 'chat' ? 'work' : 'chat';

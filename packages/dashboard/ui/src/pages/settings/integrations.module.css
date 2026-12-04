@@ -78,3 +78,21 @@
   font-size: var(--text-code);
   overflow-wrap: anywhere;
 }
+
+/* A switch note that names a risk: the warning mark leads, the text stays secondary. */
+.warnNote {
+  display: flex;
+  margin: 0;
+  align-items: flex-start;
+  gap: 6px;
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+  line-height: 18px;
+  text-wrap: pretty;
+}
+
+.warnIcon {
+  flex: none;
+  margin-top: 3px;
+  color: var(--warning);
+}

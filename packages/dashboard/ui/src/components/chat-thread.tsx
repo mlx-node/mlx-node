@@ -1,4 +1,4 @@
-import { BellRing, CircleHelp, Cpu, FilePen, FileText, Folder, RotateCw, Search, Workflow } from 'lucide-react';
+import { Ban, BellRing, CircleHelp, Cpu, FilePen, FileText, Folder, RotateCw, Search, Workflow } from 'lucide-react';
 import {
   createContext,
   memo,
@@ -117,6 +117,8 @@ import {
   matchCitations,
   oneLine,
   providerName,
+  isWebDeniedNote,
+  notAllowedCalls,
   refusedCall,
   resultCountText,
   splitAnswerSources,
@@ -572,12 +574,16 @@ const OFFSCREEN = { contentVisibility: 'auto', containIntrinsicSize: 'auto 160px
 function isDrawn(entry: TranscriptEntry, at: number, mode: ChatMode, places: RunsAt): boolean {
   if (entry.kind === 'subagent') return entry.run === undefined || places.blocks.get(at) === entry.run;
   if (entry.kind === 'workflow') return !places.dataOnly.has(at);
+  // The note of a web call the user did not allow: its web row says so.
+  if (entry.kind === 'user' && entry.note === true && isWebDeniedNote(entry.text)) return false;
   return !(mode === 'chat' && entry.kind === 'tool' && entry.name === 'search_tool');
 }
 
 function durationOf(entry: { ts: number; endTs?: number }): number | null {
   return entry.endTs !== undefined && entry.ts > 0 ? entry.endTs - entry.ts : null;
 }
+
+const NONE_NOT_ALLOWED: ReadonlySet<TranscriptEntry> = new Set();
 
 function webTitle(call: WebCall): string {
   return call.kind === 'search' ? `"${oneLine(call.query)}"` : call.host;
@@ -652,20 +658,35 @@ function WebRow(props: {
   live: boolean;
   /** Why the app refused this call, when it did. */
   refusal: Refusal | null;
+  /** The user did not allow the call on its card. */
+  notAllowed: boolean;
+  /** Its card is open: nothing was sent yet. */
+  asking: boolean;
 }): ReactElement {
   const { entry, call, result } = props;
   const mapped = toolStatus(entry.status);
   const search = call.kind === 'search';
   const words = search
-    ? { running: CHAT.searching, done: CHAT.searched, failed: CHAT.searchFailed }
-    : { running: CHAT.reading, done: CHAT.read, failed: CHAT.readFailed };
-  const icon = search ? <Search size={14} strokeWidth={1.75} /> : <FileText size={14} strokeWidth={1.75} />;
+    ? { running: CHAT.searching, done: CHAT.searched, failed: CHAT.searchFailed, notSent: CHAT.searchNotSent }
+    : { running: CHAT.reading, done: CHAT.read, failed: CHAT.readFailed, notSent: CHAT.pageNotOpened };
+  let icon = search ? <Search size={14} strokeWidth={1.75} /> : <FileText size={14} strokeWidth={1.75} />;
   let status: ToolStatus = mapped.status;
+  let statusText: string | undefined;
   let name: string = words.done;
   let detail: string | undefined;
   let body: ReactNode = undefined;
-  if (mapped.status === 'running' || mapped.status === 'pending') {
+  // A call that did not run because of a decision is never a failure: a quiet row, not a red one.
+  const notSent = props.notAllowed ? CHAT.notAllowed : props.refusal !== null ? CHAT.refusedCall[props.refusal] : null;
+  if (props.asking && (mapped.status === 'running' || mapped.status === 'pending')) {
+    status = 'pending';
+    name = CHAT.webWaiting;
+  } else if (mapped.status === 'running' || mapped.status === 'pending') {
     name = words.running;
+  } else if (notSent !== null && result === null) {
+    status = 'other';
+    statusText = notSent;
+    name = words.notSent;
+    icon = <Ban size={14} strokeWidth={1.75} />;
   } else if (entry.blocked !== undefined) {
     status = 'failed';
     name = CHAT.hook.blockedWord;
@@ -679,7 +700,7 @@ function WebRow(props: {
   } else if (mapped.status === 'failed' || mapped.status === 'other') {
     status = 'failed';
     name = words.failed;
-    detail = props.refusal === null ? CHAT.webErrors['provider-error'] : CHAT.refusedCall[props.refusal];
+    detail = CHAT.webErrors['provider-error'];
   } else if (result === null) {
     body = <WebBody result={null} raw={entry.output} />;
   } else if (result.kind === 'search') {
@@ -705,6 +726,7 @@ function WebRow(props: {
       icon={icon}
       title={webTitle(call)}
       status={status}
+      statusText={statusText}
       detail={detail}
       durationMs={status === 'running' || status === 'pending' ? null : durationOf(entry)}
       ts={entry.ts}
@@ -1306,6 +1328,8 @@ interface ToolRowProps {
   tempRoot: string | null;
   /** Why the app refused this call; null for any call but the turn's refused one. */
   refusal: Refusal | null;
+  /** Chat: the user did not allow this web call on its card. */
+  notAllowed: boolean;
   allowed: AllowedMark | undefined;
   denied: DeniedMark | undefined;
   /** The call's request is open now. */
@@ -1323,6 +1347,7 @@ function sameToolRow(a: ToolRowProps, b: ToolRowProps): boolean {
     a.folder === b.folder &&
     a.tempRoot === b.tempRoot &&
     a.refusal === b.refusal &&
+    a.notAllowed === b.notAllowed &&
     a.asking === b.asking &&
     a.names === b.names &&
     sameMark(a.allowed, b.allowed) &&
@@ -1369,7 +1394,15 @@ const ToolRow = memo(function ToolRow(props: ToolRowProps): ReactElement {
   return (
     <EntryAnchor at={at}>
       {web !== null ? (
-        <WebRow entry={entry} call={web.call} result={web.result} live={props.live} refusal={refusal} />
+        <WebRow
+          entry={entry}
+          call={web.call}
+          result={web.result}
+          live={props.live}
+          refusal={refusal}
+          notAllowed={props.notAllowed}
+          asking={props.asking}
+        />
       ) : (
         <GenericRow
           entry={entry}
@@ -1685,6 +1718,10 @@ const TurnView = memo(function TurnView(props: TurnViewProps): ReactElement | nu
   );
 
   const refused = useMemo(() => refusedCall(turn.entries, props.endOutcome), [props.endOutcome, turn.entries]);
+  const notAllowed = useMemo(
+    () => (mode === 'chat' ? notAllowedCalls(turn.entries) : NONE_NOT_ALLOWED),
+    [mode, turn.entries],
+  );
   const places = useContext(RunsAtContext);
   const pdfThread = useContext(PdfContext);
   // Each drawn entry with its index in the conversation's entries.
@@ -1736,6 +1773,7 @@ const TurnView = memo(function TurnView(props: TurnViewProps): ReactElement | nu
     folder: props.folder,
     tempRoot: props.tempRoot,
     refusal: tool === refused?.entry ? refused.refusal : null,
+    notAllowed: notAllowed.has(tool),
     allowed: props.turnMarks?.allowed.get(tool.id),
     denied: props.turnMarks?.denied.get(tool.id),
     asking: props.askCalls?.has(tool.id) === true,
