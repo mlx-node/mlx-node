@@ -12,7 +12,7 @@ Connect (page) ─▶ POST /api/gmail/connect
                   │ PKCE S256 + state, one-time listener on 127.0.0.1:<random>/callback
                   │ MAIN opens the system browser (mlx-gmail open) ── or the page does, when opened:false
                   ▼
-Google consent (gmail.readonly + gmail.send, offline, prompt=consent, include_granted_scopes)
+Google consent (gmail.readonly + gmail.send, offline, prompt=consent; Allow sending asks the same two again)
                   │ browser ─▶ http://127.0.0.1:<port>/callback?code&state
                   ▼
 token exchange ─▶ profile (email) ─▶ OS store (mlx-node / gmail = refresh token)
@@ -21,7 +21,7 @@ token exchange ─▶ profile (email) ─▶ OS store (mlx-node / gmail = refres
                ─▶ both agent hosts restart when idle: new Chat/Work sessions get mlx_gmail
 
 Chat / Work session ─▶ mlx_gmail (stdio MCP, same rules as mlx_web) ─▶ reads the token file at every call
-Send button (after the page's 5 s Undo) ─▶ POST …/drafts/:call/send ─▶ messages.send ─▶ gmail-drafts/<conv>.json
+Send button (after the page's 5 s Undo) ─▶ POST …/drafts/:call/send ─▶ record "unknown" ─▶ messages.send ─▶ "sent"
 ```
 
 - Refresh: every 50 minutes while Gmail is on for Chat or Work, and before a session starts or loads when less than
@@ -32,10 +32,21 @@ Send button (after the page's 5 s Undo) ─▶ POST …/drafts/:call/send ─▶
 - The refresh token is only in the OS store ("Keychain" in the code on every platform) and in memory. Every token
   (current and replaced) and the client secret are redaction needles for everything sent to the page and for Export
   for debug.
-- Quit (`runtime.close()`): the Gmail service waits for its queued steps and for a Send or Discard in flight, then
-  deletes the token file; nothing of Gmail writes after it resolves.
-- Disconnect: revoke at `oauth2.googleapis.com/revoke`, delete the Keychain item, the token file and the settings.
-  Conversations keep the mail they show.
+- Quit (`runtime.close()`): the token file is deleted first and no session gets its path again; then every request to
+  Google (refresh, token exchange, revoke, Send) is aborted; then the queue, the routes and the draft writes end.
+  Nothing of Gmail writes after it resolves. A stalled refresh no longer holds quit for Google's 20 s.
+- Disconnect: Gmail turns off and `gmail.json` says so (with `cleanup: true`) first, and the token file goes; then
+  revoke at `oauth2.googleapis.com/revoke`, then the Keychain item is deleted. What fails stays pending
+  (`cleanupPending` in the state; the refresh token stays in the Keychain, unused, until Google ended the grant) and
+  is tried again at start and on the next Disconnect or Connect. Connect refuses (`cleanup-pending`) while it cannot
+  finish, since the new sign-in would take the same Keychain item. Conversations keep the mail they show.
+- Cancel (and the dialog's close) ends the sign-in at once and aborts its token exchange and profile read; the commit
+  step writes no credential for a sign-in that is no longer current. Only once the Keychain and settings writes began
+  does a Cancel wait for them.
+- Allow sending asks `gmail.readonly` + `gmail.send` again (Google has no incremental authorization for installed
+  apps), reads the profile with the new token, and replaces the credentials only when it is the connected account;
+  else `wrong-account` (or `refused` when the new grant cannot read), and nothing changes. Granted scopes are always
+  read from Google's answer.
 - Work: the agent's shell can read the token file (one-hour token). The Work rules tell the model not to.
 
 ## Platforms
@@ -101,35 +112,45 @@ sees `connecting → connected` with no polling):
   email: string | null; canRead: boolean; canSend: boolean; checkedAt: number | null;
   useInChat: boolean; useInWork: boolean;
   signIn: { purpose: 'connect' | 'allow-send'; authUrl: string; startedAt: number; expiresAt: number } | null;
+  cleanupPending: boolean;
   lastSignIn: { purpose; outcome: 'connected' | 'send-allowed' | 'refused' | 'blocked' | 'timed-out' | 'cancelled'
     | 'wrong-account' | 'keychain' | 'failed'; at: number } | null;
 }
 ```
 
-| Route                                                    | Body                                     | Reply                                        |
-| -------------------------------------------------------- | ---------------------------------------- | -------------------------------------------- |
-| `GET /api/gmail`                                         | none                                     | `GmailState`                                 |
-| `POST /api/gmail/connect`                                | none                                     | `{authUrl, opened, gmail}`                   |
-| `POST /api/gmail/connect/open` (Open again)              | none                                     | `{authUrl, opened, gmail}`                   |
-| `POST /api/gmail/connect/cancel`                         | none                                     | `GmailState`                                 |
-| `POST /api/gmail/allow-send` (asks `gmail.send` only)    | none                                     | `{authUrl, opened, gmail}`                   |
-| `PUT /api/gmail/switches`                                | `{useInChat?, useInWork?}`, at least one | `GmailState`                                 |
-| `POST /api/gmail/disconnect`                             | none                                     | `GmailState`                                 |
-| `GET /api/gmail/conversations/:id/drafts`                | none                                     | `{drafts: {[toolCallId]: GmailDraftRecord}}` |
-| `POST /api/gmail/conversations/:id/drafts/:call/send`    | `{to, cc?, subject, body, threadId?}`    | `{draft, gmail}`                             |
-| `POST /api/gmail/conversations/:id/drafts/:call/discard` | none                                     | `{draft, gmail}`                             |
+| Route                                                     | Body                                     | Reply                                        |
+| --------------------------------------------------------- | ---------------------------------------- | -------------------------------------------- |
+| `GET /api/gmail`                                          | none                                     | `GmailState`                                 |
+| `POST /api/gmail/connect`                                 | none                                     | `{authUrl, opened, gmail}`                   |
+| `POST /api/gmail/connect/open` (Open again)               | none                                     | `{authUrl, opened, gmail}`                   |
+| `POST /api/gmail/connect/cancel`                          | none                                     | `GmailState`                                 |
+| `POST /api/gmail/allow-send` (asks both scopes again)     | none                                     | `{authUrl, opened, gmail}`                   |
+| `PUT /api/gmail/switches`                                 | `{useInChat?, useInWork?}`, at least one | `GmailState`                                 |
+| `POST /api/gmail/disconnect`                              | none                                     | `GmailState`                                 |
+| `GET /api/gmail/conversations/:id/drafts`                 | none                                     | `{drafts: {[toolCallId]: GmailDraftRecord}}` |
+| `POST /api/gmail/conversations/:id/drafts/:call/send`     | `{to, cc?, subject, body, threadId?}`    | `{draft, gmail}`                             |
+| `POST /api/gmail/conversations/:id/drafts/:call/discard`  | none                                     | `{draft, gmail}`                             |
+| `POST /api/gmail/conversations/:id/drafts/:call/not-sent` | none                                     | `{gmail}`                                    |
 
 - `opened: false` means no desktop app (dev harness): the page opens `authUrl` itself. Copy link copies `authUrl`.
-- `GmailDraftRecord`: `{state: 'sent', messageId, threadId, to, cc?, subject?, body?, at}` or
-  `{state: 'discarded', at}`. A sent record keeps To, Cc, Subject and body exactly as the send route got them, so a
+- `GmailDraftRecord`: `{state: 'sent', messageId, threadId, to, cc?, subject?, body?, at}`,
+  `{state: 'unknown', to, cc?, subject?, body?, at}`, `{state: 'discarded', at}`, or (only in a reply, never on disk)
+  `{state: 'sending', at}` while a Send of this run holds the draft. `unknown` is written before `messages.send` goes
+  and stays when no answer says Gmail took the message (lost reply, 5xx, timeout) or the `sent` record could not be
+  saved; Send and Discard refuse it (`delivery-unknown`). The card shows "Not confirmed" with Check in Gmail (Sent mail)
+  and Mark as not sent, which calls `not-sent` and opens the draft again. Gmail's 400/401/403/404/413/429 answers say
+  it did not take the message: the record goes and the draft is open again. A sent record keeps To, Cc, Subject and body exactly as the send route got them, so a
   reload shows what was sent, not the model's draft. The file of a conversation stays under 8 MiB: past it, the oldest
   sent records lose `cc`, `subject` and `body` (never their state and ids), and the card shows the model's draft for
   them. A reload reads the records with the drafts route. Gmail's "Open in Gmail" link:
   `https://mail.google.com/mail/u/0/#all/<messageId>`.
+- Send, Discard and Mark as not sent of one draft hold it one at a time; the hold is taken before anything is awaited,
+  so of two that race one runs and the other is refused (`sending`, `discarding`).
 - A refused Send or Discard is an `ApiError` whose `reason` is a `GmailSendFailure` (`read-only`, `already-sent`,
-  `discarded`, `sending`, `bad-address`, `not-connected`, `access-ended`, `keychain-unavailable`, `refused`,
+  `discarded`, `sending`, `discarding`, `delivery-unknown`, `bad-address`, `not-connected`, `access-ended`, `keychain-unavailable`, `refused`,
   `rate-limited`, `unreachable`, `gmail-unavailable`) and whose message is a fixed sentence ("Not sent: {message}").
-  Other routes: `connected` / `send-allowed` / `no-sign-in` / `sign-in-failed` (`E_CONFLICT` / `E_UNAVAILABLE`).
+  Other routes: `connected` / `send-allowed` / `no-sign-in` / `sign-in-failed` / `cleanup-pending` (`E_CONFLICT` /
+  `E_UNAVAILABLE`).
 - Send replies in the thread (`threadId`, `In-Reply-To`, `References` from the thread's last message) when `threadId`
   names a thread Portato can read; else the mail goes out as a new one.
 
@@ -149,3 +170,9 @@ The tool entry's `name` is `use_tool` (Chat, and Work when tools are deferred) w
 
 There is no send tool. Reads and drafts need no click: Chat approves them like the web tools, and Work allows them
 with no card for a session that has `mlx_gmail` (`workGmailAnswer` in `permissions.ts`).
+
+Once a Chat conversation has Gmail search or read results in its context (approved in this run, or found in the
+entries it was loaded with; a rewind reads the kept entries again), its `mlx_web` calls are denied with the note
+`WEB_OFF_NOTE` ("Web search is off in this conversation because it read your mail.") as `_meta.followup_message`: the
+agent reads it as the user's message and the turn goes on. The thread shows it as a "Web search off" row (`NoteRow`).
+Work is not changed: its egress follows the permission mode the person picked.
