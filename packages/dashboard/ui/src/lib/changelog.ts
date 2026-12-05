@@ -76,6 +76,11 @@ export const CHANGELOG: readonly ChangelogEntry[] = [
         pr: 487,
       },
       {
+        type: 'new',
+        text: 'Gmail settings now start with where your mail goes: between your computer and Google, never to a Portato server.',
+        pr: 489,
+      },
+      {
         type: 'improved',
         text: 'Settings has a new Integrations tab for Gmail and GitHub. The GitHub sign-in moved there from Coding.',
         pr: 486,
