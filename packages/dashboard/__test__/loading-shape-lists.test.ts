@@ -41,7 +41,7 @@ import { act, createElement, type ReactElement } from 'react';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, describe, expect, it } from 'vite-plus/test';
 
-import { allByRole, byRole, renderPage, type RenderedPage, stubApi } from './render.js';
+import { allByRole, byRole, deferred, renderPage, type RenderedPage, stubApi } from './render.js';
 
 let mounted: RenderedPage | undefined;
 let restoreApi: (() => void) | undefined;
@@ -258,6 +258,21 @@ describe('Models page — the loading tree holds the loaded page’s box', () =>
     expect(loading.skeletons).toBeGreaterThan(0);
     expect(loaded.catalogCards).toBe(2);
     expect(loading.catalogCards).toBe(loaded.catalogCards);
+  });
+
+  it('marks the Local models panel busy with a Scanning models indicator until /models settles', async () => {
+    const routes = modelsRoutes();
+    const pendingModels = deferred(routes['/models']);
+    restoreApi = stubApi({ ...routes, '/models': pendingModels.body });
+    mounted = await renderPage(page(), (text) => text.includes('Scanning models'));
+    const panel = byRole(mounted.container, 'region', 'Local models');
+    expect(panel?.getAttribute('aria-busy')).toBe('true');
+    expect(panel?.textContent).toContain('Scanning models');
+
+    await act(async () => pendingModels.release());
+    await walkToLoaded(mounted, (text) => text.includes('qwen3-8b'));
+    expect(panel?.getAttribute('aria-busy')).toBeNull();
+    expect(panel?.textContent).not.toContain('Scanning models');
   });
 });
 

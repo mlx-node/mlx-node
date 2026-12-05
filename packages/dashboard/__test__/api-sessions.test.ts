@@ -21,17 +21,29 @@ import { join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { MessageChannel } from 'node:worker_threads';
 
-import { afterEach, beforeEach, describe, expect, it } from 'vite-plus/test';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test';
 
+import { AgentSessionsReader } from '../src/agent-sessions/reader.js';
 import { parseUpdates } from '../src/agent-sessions/transcript.js';
 import { containedSessionDir, SessionWriteError, validateRenameTitle } from '../src/agent-sessions/writes.js';
 import { routeThreadFor } from '../src/api/dispatch.js';
+import { withTracePrefill } from '../src/api/handlers/session-prefill.js';
 import { MemorySecretStore } from '../src/chat/providers/secrets.js';
+import { openDashboardDb } from '../src/db/open.js';
 import { createRpcClient } from '../src/rpc/client.js';
 import { serveRuntimeOverPort } from '../src/rpc/host.js';
 import { bindEventTargetPort } from '../src/rpc/port.js';
 import { createDashboardRuntime, type DashboardRuntime } from '../src/runtime.js';
-import { answerLine, modelLine, turnLine, userLine, writeSession } from './helpers/agent-session-files.js';
+import {
+  answerLine,
+  type EventLine,
+  finishedLine,
+  modelLine,
+  spawnedLine,
+  turnLine,
+  userLine,
+  writeSession,
+} from './helpers/agent-session-files.js';
 import { createTestClient, type TestClient } from './helpers/api-client.js';
 import {
   HIDDEN_TEXT,
@@ -266,6 +278,1059 @@ describe('GET /api/sessions/:id', () => {
       expect((await api.fetch(path)).status).toBe(404);
     }
     expect((await api.fetch('/api/sessions/%zz')).status).toBe(400);
+  });
+});
+
+describe('GET /api/sessions/:id trace prefill fallback', () => {
+  const T0 = 1_800_000_000_000;
+
+  type TurnPrefillFields = {
+    prefillMs: number | null;
+    prefillTokens: number | null;
+    prefillCalls: number | null;
+    modelCalls: number | null;
+    copied?: true;
+  };
+
+  type DetailBody = {
+    session: { id: string; origin: string };
+    turns: TurnPrefillFields[];
+  };
+
+  async function writeTraces(
+    records: readonly Record<string, unknown>[],
+    file = '2026-10-10-1.jsonl',
+  ): Promise<string> {
+    const dir = join(base, 'traces');
+    mkdirSync(dir, { recursive: true });
+    const path = join(dir, file);
+    writeFileSync(path, `${records.map((r) => JSON.stringify(r)).join('\n')}\n`);
+    const res = await api.fetch('/api/ingest', { method: 'POST' });
+    expect(res.status).toBe(200);
+    return path;
+  }
+
+  function traceRow(
+    traceId: string,
+    clientSession: string,
+    ts: number,
+    extra: Record<string, unknown> = {},
+  ): Record<string, unknown> {
+    return {
+      v: 2,
+      traceId,
+      ts,
+      model: 'qwen3_5',
+      outcome: 'ok',
+      clientSession,
+      clientCall: 'turn',
+      durationMs: 200,
+      prefillMs: 50,
+      prefillTokens: 400,
+      ...extra,
+    };
+  }
+
+  function richTurnLine(
+    at: number,
+    elapsedMs: number,
+    extra: { modelCalls?: number; perf?: Record<string, unknown> } = {},
+  ): EventLine {
+    return {
+      at,
+      xai: true,
+      update: {
+        sessionUpdate: 'turn_completed',
+        prompt_id: `p${String(at)}`,
+        stop_reason: 'end_turn',
+        elapsed_ms: elapsedMs,
+        usage: {
+          inputTokens: 1_000,
+          outputTokens: 100,
+          ...(extra.modelCalls === undefined ? {} : { modelCalls: extra.modelCalls }),
+        },
+        ...(extra.perf === undefined ? {} : { perf: extra.perf }),
+      },
+    };
+  }
+
+  const getDetail = (sid: string) => json<DetailBody>(`/api/sessions/${encodeURIComponent(sid)}`);
+
+  it('fills prefill for agent, work and chat sessions, including multi-call and subagent turns', async () => {
+    const agentSid = id(0x61);
+    const childSid = id(0x62);
+    const workSid = id(0x63);
+    const chatSid = id(0x64);
+
+    writeSession(home, {
+      id: agentSid,
+      cwd: '/Users/dev/proj',
+      lines: [
+        userLine(T0, 'Multi-call turn', 0),
+        answerLine(T0 + 500, 'Working'),
+        richTurnLine(T0 + 2_000, 2_000, { modelCalls: 3 }),
+        userLine(T0 + 10_000, 'Parent with subagent', 1),
+        spawnedLine(T0 + 10_500, childSid, 'helper'),
+        finishedLine(T0 + 13_000, childSid),
+        answerLine(T0 + 14_500, 'Done'),
+        richTurnLine(T0 + 15_000, 5_000, { modelCalls: 5 }),
+      ],
+    });
+    writeSession(home, {
+      id: workSid,
+      cwd: '/Users/dev/proj',
+      lines: [
+        userLine(T0 + 20_000, 'Work prompt', 0),
+        answerLine(T0 + 20_500, 'Ok'),
+        richTurnLine(T0 + 21_000, 1_000, { modelCalls: 1 }),
+      ],
+    });
+    writeSession(join(base, 'chat', 'chat-agent'), {
+      id: chatSid,
+      cwd: join(base, 'chat', 'chat-workspace'),
+      lines: [
+        userLine(T0 + 30_000, 'Chat prompt', 0),
+        answerLine(T0 + 30_500, 'Hi'),
+        richTurnLine(T0 + 31_000, 1_000, { modelCalls: 1 }),
+      ],
+    });
+    writeFileSync(
+      join(base, 'chat', 'conversations.json'),
+      JSON.stringify({ version: 1, work: [{ id: workSid, createdAt: T0 + 20_000 }] }),
+    );
+
+    await writeTraces([
+      // Agent turn 1 (promptIndex 0 -> clientTurn 1): 3 measured calls.
+      traceRow('a1-1', agentSid, T0 + 400, { prefillMs: 120, prefillTokens: 1_000, clientTurn: 1 }),
+      traceRow('a1-2', agentSid, T0 + 1_100, { prefillMs: 30, prefillTokens: 200, clientTurn: 1 }),
+      traceRow('a1-3', agentSid, T0 + 1_900, { prefillMs: 50, prefillTokens: 300, clientTurn: 1 }),
+      // Agent turn 2 (promptIndex 1 -> clientTurn 2): 2 measured parent calls + 1 unmeasured + 2 subagent calls.
+      traceRow('a2-1', agentSid, T0 + 10_300, { prefillMs: 80, prefillTokens: 600, clientTurn: 2 }),
+      traceRow('a2-unmeasured', agentSid, T0 + 11_000, { prefillMs: 0, prefillTokens: 0, clientTurn: 2 }),
+      traceRow('child-1', childSid, T0 + 11_500, { prefillMs: 300, prefillTokens: 3_000, clientTurn: 1 }),
+      traceRow('child-2', childSid, T0 + 12_500, { prefillMs: 250, prefillTokens: 2_500, clientTurn: 1 }),
+      traceRow('a2-2', agentSid, T0 + 14_200, { prefillMs: 40, prefillTokens: 250, clientTurn: 2 }),
+      // Work session.
+      traceRow('w1', workSid, T0 + 20_600, { prefillMs: 75, prefillTokens: 512, clientTurn: 1 }),
+      // Chat session.
+      traceRow('c1', chatSid, T0 + 30_600, { prefillMs: 60, prefillTokens: 768, clientTurn: 1 }),
+    ]);
+
+    const agent = await getDetail(agentSid);
+    expect(agent.status).toBe(200);
+    expect(agent.body.session.origin).toBe('agent');
+    expect(agent.body.turns).toMatchObject([
+      { prefillMs: 200, prefillTokens: 1_500, prefillCalls: 3, modelCalls: 3 },
+      { prefillMs: 120, prefillTokens: 850, prefillCalls: 2, modelCalls: 5 },
+    ]);
+
+    const work = await getDetail(workSid);
+    expect(work.status).toBe(200);
+    expect(work.body.session.origin).toBe('work');
+    expect(work.body.turns).toMatchObject([{ prefillMs: 75, prefillTokens: 512, prefillCalls: 1, modelCalls: 1 }]);
+
+    const chat = await getDetail(chatSid);
+    expect(chat.status).toBe(200);
+    expect(chat.body.session.origin).toBe('chat');
+    expect(chat.body.turns).toMatchObject([{ prefillMs: 60, prefillTokens: 768, prefillCalls: 1, modelCalls: 1 }]);
+  });
+
+  it('preserves updates.jsonl prefill and reserves its window so neighbors cannot steal traces', async () => {
+    const sid = id(0x65);
+    writeSession(home, {
+      id: sid,
+      cwd: '/Users/dev/proj',
+      lines: [
+        userLine(T0, 'Already measured', 0),
+        answerLine(T0 + 500, 'First'),
+        richTurnLine(T0 + 1_000, 1_000, {
+          modelCalls: 2,
+          perf: { prefill_ms: 99, prefill_tokens: 999, prefill_calls: 2 },
+        }),
+        // Turn 2 starts right on Turn 1's end boundary.
+        userLine(T0 + 1_000, 'Needs fallback', 1),
+        answerLine(T0 + 1_800, 'Second'),
+        richTurnLine(T0 + 2_000, 1_000, { modelCalls: 1 }),
+      ],
+    });
+    await writeTraces([
+      traceRow('t1-a', sid, T0 + 500, { prefillMs: 10, prefillTokens: 100, clientTurn: 1 }),
+      // Exactly at the shared boundary T0 + 1_000: belongs to Turn 1 and must stay reserved.
+      traceRow('t1-edge', sid, T0 + 1_000, { prefillMs: 20, prefillTokens: 200, clientTurn: 1 }),
+      traceRow('t2-a', sid, T0 + 1_600, { prefillMs: 45, prefillTokens: 450, clientTurn: 2 }),
+    ]);
+
+    const { status, body } = await getDetail(sid);
+    expect(status).toBe(200);
+    expect(body.turns).toMatchObject([
+      { prefillMs: 99, prefillTokens: 999, prefillCalls: 2 },
+      { prefillMs: 45, prefillTokens: 450, prefillCalls: 1 },
+    ]);
+  });
+
+  it('counts only surviving traces after a rewind with reused client_turn', async () => {
+    const sid = id(0x66);
+    writeSession(home, {
+      id: sid,
+      cwd: '/Users/dev/proj',
+      lines: [
+        userLine(T0, 'Turn zero', 0),
+        answerLine(T0 + 500, 'Ok'),
+        richTurnLine(T0 + 1_000, 1_000, { modelCalls: 1 }),
+        // Rewound attempt at promptIndex 1 (dropped by filterRewindLines).
+        userLine(T0 + 2_000, 'Bad turn one', 1),
+        answerLine(T0 + 2_500, 'Wrong'),
+        richTurnLine(T0 + 3_000, 1_000, { modelCalls: 2 }),
+        { at: T0 + 3_500, xai: true, update: { sessionUpdate: 'rewind_marker', target_prompt_index: 1 } },
+        // Surviving attempt at promptIndex 1.
+        userLine(T0 + 5_000, 'Good turn one', 1),
+        answerLine(T0 + 5_500, 'Right'),
+        richTurnLine(T0 + 6_000, 1_000, { modelCalls: 1 }),
+      ],
+    });
+    await writeTraces([
+      traceRow('rw-0', sid, T0 + 500, { prefillMs: 30, prefillTokens: 300, clientTurn: 1 }),
+      // Traces from the rewound turn with clientTurn = 2 (promptIndex = 1).
+      traceRow('rw-old-1', sid, T0 + 2_400, { prefillMs: 500, prefillTokens: 5_000, clientTurn: 2 }),
+      traceRow('rw-old-2', sid, T0 + 2_800, { prefillMs: 400, prefillTokens: 4_000, clientTurn: 2 }),
+      // Surviving trace with the same clientTurn = 2.
+      traceRow('rw-new-1', sid, T0 + 5_600, { prefillMs: 70, prefillTokens: 700, clientTurn: 2 }),
+    ]);
+
+    const { status, body } = await getDetail(sid);
+    expect(status).toBe(200);
+    expect(body.turns).toMatchObject([
+      { prefillMs: 30, prefillTokens: 300, prefillCalls: 1 },
+      { prefillMs: 70, prefillTokens: 700, prefillCalls: 1 },
+    ]);
+  });
+
+  it('never bleeds traces across back-to-back turns separated by 5 ms', async () => {
+    const sid = id(0x67);
+    writeSession(home, {
+      id: sid,
+      cwd: '/Users/dev/proj',
+      lines: [
+        userLine(T0, 'Fast one', 0),
+        answerLine(T0 + 900, 'A'),
+        richTurnLine(T0 + 1_000, 1_000, { modelCalls: 1 }),
+        userLine(T0 + 1_005, 'Fast two', 1),
+        answerLine(T0 + 1_900, 'B'),
+        richTurnLine(T0 + 2_000, 995, { modelCalls: 1 }),
+      ],
+    });
+    await writeTraces([
+      traceRow('b2b-1', sid, T0 + 998, { durationMs: 100, prefillMs: 25, prefillTokens: 250, clientTurn: 1 }),
+      // Lands 6 ms after Turn 1 ended (after Turn 2 started at T0 + 1_005): exact Turn 1 gets no slack.
+      traceRow('b2b-2', sid, T0 + 1_006, { durationMs: 1, prefillMs: 40, prefillTokens: 400, clientTurn: 2 }),
+    ]);
+
+    const { status, body } = await getDetail(sid);
+    expect(status).toBe(200);
+    expect(body.turns).toMatchObject([
+      { prefillMs: 25, prefillTokens: 250, prefillCalls: 1 },
+      { prefillMs: 40, prefillTokens: 400, prefillCalls: 1 },
+    ]);
+  });
+
+  it('matches turns accurately when host turns shift turn index relative to client_turn', async () => {
+    const sid = id(0x68);
+    writeSession(home, {
+      id: sid,
+      cwd: '/Users/dev/proj',
+      lines: [
+        userLine(T0, 'First', 0),
+        answerLine(T0 + 500, 'Answer 1'),
+        richTurnLine(T0 + 1_000, 1_000, { modelCalls: 1 }),
+        // Host turn (/context): no promptIndex, no model call.
+        {
+          at: T0 + 2_000,
+          update: {
+            sessionUpdate: 'user_message_chunk',
+            content: { type: 'text', text: '/context' },
+            _meta: { hostTurn: true },
+          },
+        },
+        {
+          at: T0 + 2_020,
+          update: {
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: 'Context summary' },
+            _meta: { hostTurn: true },
+          },
+        },
+        richTurnLine(T0 + 2_050, 50),
+        // Second real prompt: turns[2], promptIndex 1 -> server clientTurn is 2.
+        userLine(T0 + 4_000, 'Second', 1),
+        answerLine(T0 + 4_500, 'Answer 2'),
+        richTurnLine(T0 + 5_000, 1_000, { modelCalls: 1 }),
+      ],
+    });
+    await writeTraces([
+      traceRow('host-0', sid, T0 + 500, { prefillMs: 20, prefillTokens: 200, clientTurn: 1 }),
+      traceRow('host-1', sid, T0 + 4_500, { prefillMs: 85, prefillTokens: 850, clientTurn: 2 }),
+    ]);
+
+    const { status, body } = await getDetail(sid);
+    expect(status).toBe(200);
+    expect(body.turns).toMatchObject([
+      { prefillMs: 20, prefillTokens: 200, prefillCalls: 1 },
+      { prefillMs: null, prefillTokens: null, prefillCalls: null },
+      { prefillMs: 85, prefillTokens: 850, prefillCalls: 1 },
+    ]);
+  });
+
+  it('excludes non-ok traces, compact/side calls, other sessions, and copied turns', async () => {
+    const parentSid = id(0x69);
+    const childSid = id(0x6a);
+    const priorAttemptSid = id(0x6b);
+    const otherSid = id(0x6c);
+
+    writeSession(home, { id: parentSid, cwd: '/Users/dev/proj', lines: [] });
+    const childDir = writeSession(home, {
+      id: childSid,
+      cwd: '/Users/dev/proj',
+      lines: null,
+      parent: { id: parentSid, status: 'completed', description: 'resumed child' },
+    });
+    const env = (at: number, xai: boolean, eventId: string, update: Record<string, unknown>) =>
+      JSON.stringify({
+        timestamp: Math.floor(at / 1000),
+        method: xai ? '_x.ai/session/update' : 'session/update',
+        params: { sessionId: childSid, update, _meta: { agentTimestampMs: at, eventId } },
+      });
+    writeFileSync(
+      join(childDir, 'updates.jsonl'),
+      `${[
+        // Turn 0: copied from prior attempt (eventId starts with priorAttemptSid-).
+        env(T0, false, `${priorAttemptSid}-1`, {
+          sessionUpdate: 'user_message_chunk',
+          content: { type: 'text', text: 'Copied prompt' },
+          _meta: { promptIndex: 0 },
+        }),
+        env(T0 + 1_000, true, `${priorAttemptSid}-2`, {
+          sessionUpdate: 'turn_completed',
+          prompt_id: 'p-copied',
+          stop_reason: 'end_turn',
+          elapsed_ms: 1_000,
+          usage: { inputTokens: 500, outputTokens: 50, modelCalls: 1 },
+        }),
+        // Turn 1: child's own turn.
+        env(T0 + 2_000, false, `${childSid}-3`, {
+          sessionUpdate: 'user_message_chunk',
+          content: { type: 'text', text: 'Own prompt' },
+          _meta: { promptIndex: 1 },
+        }),
+        env(T0 + 4_000, true, `${childSid}-4`, {
+          sessionUpdate: 'turn_completed',
+          prompt_id: 'p-own',
+          stop_reason: 'end_turn',
+          elapsed_ms: 2_000,
+          usage: { inputTokens: 800, outputTokens: 80, modelCalls: 1 },
+        }),
+      ].join('\n')}\n`,
+    );
+
+    await writeTraces([
+      // Inside copied Turn 0: must be skipped because copied === true.
+      traceRow('ex-copied', childSid, T0 + 500, { prefillMs: 99, prefillTokens: 990 }),
+      // Inside Turn 1, all excluded except ex-valid.
+      traceRow('ex-error', childSid, T0 + 2_200, { outcome: 'error', prefillMs: 11, prefillTokens: 110 }),
+      traceRow('ex-cancelled', childSid, T0 + 2_400, { outcome: 'cancelled', prefillMs: 22, prefillTokens: 220 }),
+      traceRow('ex-compact', childSid, T0 + 2_600, { clientCall: 'compact', prefillMs: 33, prefillTokens: 330 }),
+      traceRow('ex-side', childSid, T0 + 2_800, { clientCall: 'side', prefillMs: 44, prefillTokens: 440 }),
+      traceRow('ex-other', otherSid, T0 + 3_000, { prefillMs: 66, prefillTokens: 660 }),
+      traceRow('ex-unmeasured', childSid, T0 + 3_200, { prefillMs: 0, prefillTokens: 0 }),
+      traceRow('ex-valid', childSid, T0 + 3_500, { prefillMs: 55, prefillTokens: 550 }),
+    ]);
+
+    const { status, body } = await getDetail(childSid);
+    expect(status).toBe(200);
+    expect(body.turns).toMatchObject([
+      { copied: true, prefillMs: null, prefillTokens: null, prefillCalls: null },
+      { prefillMs: 55, prefillTokens: 550, prefillCalls: 1 },
+    ]);
+  });
+
+  it('matches legacy 1-second floored turn_completed timestamps within the floored second and rejects traces past it', async () => {
+    const sid = id(0x6d);
+    const dir = writeSession(home, { id: sid, cwd: '/Users/dev/proj', lines: null });
+    const legacy = (secs: number, xai: boolean, update: Record<string, unknown>) =>
+      JSON.stringify({
+        timestamp: secs,
+        method: xai ? '_x.ai/session/update' : 'session/update',
+        params: { sessionId: sid, update },
+      });
+    const S0 = T0 / 1000;
+    writeFileSync(
+      join(dir, 'updates.jsonl'),
+      `${[
+        legacy(S0, false, {
+          sessionUpdate: 'user_message_chunk',
+          content: { type: 'text', text: 'Legacy 1' },
+          _meta: { promptIndex: 0 },
+        }),
+        legacy(S0 + 1, true, {
+          sessionUpdate: 'turn_completed',
+          prompt_id: 'leg-1',
+          stop_reason: 'end_turn',
+          elapsed_ms: 1_000,
+          usage: { inputTokens: 500, outputTokens: 50, modelCalls: 1 },
+        }),
+        legacy(S0 + 5, false, {
+          sessionUpdate: 'user_message_chunk',
+          content: { type: 'text', text: 'Legacy 2' },
+          _meta: { promptIndex: 1 },
+        }),
+        legacy(S0 + 6, true, {
+          sessionUpdate: 'turn_completed',
+          prompt_id: 'leg-2',
+          stop_reason: 'end_turn',
+          elapsed_ms: 1_000,
+          usage: { inputTokens: 600, outputTokens: 60, modelCalls: 1 },
+        }),
+      ].join('\n')}\n`,
+    );
+
+    await writeTraces([
+      // 300 ms into Turn 1's floored end second [T0 + 1_000, T0 + 1_999] -> matched.
+      traceRow('leg-ok-1', sid, T0 + 1_300, { durationMs: 500, prefillMs: 65, prefillTokens: 650, clientTurn: 1 }),
+      // Past Turn 1's floored end second (T0 + 2_200 > T0 + 1_999) -> rejected.
+      traceRow('leg-past-1', sid, T0 + 2_200, {
+        durationMs: 200,
+        prefillMs: 99,
+        prefillTokens: 990,
+        clientTurn: 1,
+      }),
+      // 400 ms into Turn 2's floored end second [T0 + 6_000, T0 + 6_999] -> matched.
+      traceRow('leg-ok-2', sid, T0 + 6_400, { durationMs: 600, prefillMs: 80, prefillTokens: 800, clientTurn: 2 }),
+      // 1_200 ms after Turn 2 floored end (> 999 ms) -> rejected even though started <= T0 + 6_000.
+      traceRow('leg-past-slack', sid, T0 + 7_200, {
+        durationMs: 1_500,
+        prefillMs: 111,
+        prefillTokens: 1_110,
+        clientTurn: 2,
+      }),
+    ]);
+
+    const { status, body } = await getDetail(sid);
+    expect(status).toBe(200);
+    expect(body.turns).toMatchObject([
+      { prefillMs: 65, prefillTokens: 650, prefillCalls: 1 },
+      { prefillMs: 80, prefillTokens: 800, prefillCalls: 1 },
+    ]);
+  });
+
+  it('does not mutate AgentSessionsReader cached TurnMetric objects', async () => {
+    const sid = id(0x6e);
+    writeSession(home, {
+      id: sid,
+      cwd: '/Users/dev/proj',
+      lines: [
+        userLine(T0, 'Cache test', 0),
+        answerLine(T0 + 500, 'Reply'),
+        richTurnLine(T0 + 1_000, 1_000, { modelCalls: 1 }),
+      ],
+    });
+    const traceFile = await writeTraces([
+      traceRow('cache-1', sid, T0 + 600, { prefillMs: 42, prefillTokens: 420, clientTurn: 1 }),
+    ]);
+
+    // End-to-end via runtime: first call populates cache & enriches from SQLite.
+    const first = await getDetail(sid);
+    expect(first.status).toBe(200);
+    expect(first.body.turns).toMatchObject([{ prefillMs: 42, prefillTokens: 420, prefillCalls: 1 }]);
+
+    // Remove traces from SQLite without modifying updates.jsonl (reader cache stays warm).
+    rmSync(traceFile);
+    expect((await api.fetch('/api/ingest', { method: 'POST' })).status).toBe(200);
+
+    const second = await getDetail(sid);
+    expect(second.status).toBe(200);
+    expect(second.body.turns).toMatchObject([{ prefillMs: null, prefillTokens: null, prefillCalls: null }]);
+
+    // Direct reader + SQLite check: verify cached TurnMetric reference itself stays untouched.
+    const dash = openDashboardDb(':memory:');
+    try {
+      dash.sqlite
+        .prepare(
+          `INSERT INTO traces (trace_id, client_session, client_call, client_turn, ts, model_key, outcome, duration_ms, prefill_ms, prefill_tokens)
+           VALUES (?, ?, 'turn', 1, ?, 'qwen3_5', 'ok', 200, 42, 420)`,
+        )
+        .run('direct-1', sid, T0 + 600);
+      const reader = new AgentSessionsReader({ agentHome: home });
+      const cached = reader.detail(sid)!;
+      const enriched = withTracePrefill(dash.sqlite, cached);
+      expect(enriched.turns).not.toBe(cached.turns);
+      expect(enriched.turns[0]).not.toBe(cached.turns[0]);
+      expect(enriched.turns[0]).toMatchObject({ prefillMs: 42, prefillTokens: 420, prefillCalls: 1 });
+      expect(cached.turns[0]).toMatchObject({ prefillMs: null, prefillTokens: null, prefillCalls: null });
+
+      dash.sqlite.exec('DELETE FROM traces');
+      const afterDelete = withTracePrefill(dash.sqlite, reader.detail(sid)!);
+      expect(afterDelete.turns[0]).toMatchObject({ prefillMs: null, prefillTokens: null, prefillCalls: null });
+    } finally {
+      dash.close();
+    }
+  });
+
+  it('caps last-turn slack at an open trailing turn and ignores subagent timestamps when finding window start', async () => {
+    const sid = id(0x6f);
+    const childSid = id(0x70);
+    writeSession(home, {
+      id: sid,
+      cwd: '/Users/dev/proj',
+      lines: [
+        // A pre-turn subagent line before a work-only turn must NOT widen turn 1's window backward.
+        spawnedLine(T0, childSid, 'earlier-child'),
+        answerLine(T0 + 5_000, 'Late reply'),
+        richTurnLine(T0 + 6_000, 1_000, { modelCalls: 1 }),
+        // Trailing open turn starting 200 ms after Turn 1 ended: caps Turn 1's slack at T0 + 6_199.
+        userLine(T0 + 6_200, 'Still running', 1),
+      ],
+    });
+    await writeTraces([
+      // Inside pre-work subagent gap [T0, T0 + 5_000): must NOT be pulled into Turn 1.
+      traceRow('gap-trace', sid, T0 + 2_000, { prefillMs: 999, prefillTokens: 9_999, clientTurn: 0 }),
+      // Inside Turn 1 [T0 + 5_000, T0 + 6_000]: matched.
+      traceRow('turn1-trace', sid, T0 + 5_500, { prefillMs: 35, prefillTokens: 350, clientTurn: 1 }),
+      // After open turn started (T0 + 6_250 >= T0 + 6_200): belongs to open turn, must NOT be stolen by Turn 1.
+      traceRow('open-trace', sid, T0 + 6_250, {
+        durationMs: 400,
+        prefillMs: 77,
+        prefillTokens: 770,
+        clientTurn: 2,
+      }),
+    ]);
+
+    const { status, body } = await getDetail(sid);
+    expect(status).toBe(200);
+    expect(body.turns).toMatchObject([{ prefillMs: 35, prefillTokens: 350, prefillCalls: 1 }]);
+  });
+
+  it('filters mismatched client_turn by promptIndex and leaves untagged mixed client_turn turns unset', async () => {
+    const taggedSid = id(0x71);
+    writeSession(home, {
+      id: taggedSid,
+      cwd: '/Users/dev/proj',
+      lines: [
+        userLine(T0, 'Wide turn', 0),
+        answerLine(T0 + 4_000, 'Done'),
+        richTurnLine(T0 + 5_000, 5_000, { modelCalls: 2 }),
+      ],
+    });
+    const untaggedSid = id(0x72);
+    writeSession(home, {
+      id: untaggedSid,
+      cwd: '/Users/dev/proj',
+      lines: [
+        { at: T0, update: { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'Untagged' } } },
+        answerLine(T0 + 4_000, 'Done'),
+        richTurnLine(T0 + 5_000, 5_000, { modelCalls: 3 }),
+      ],
+    });
+    await writeTraces([
+      // Tagged turn expects clientTurn = 1 (promptIndex 0 + 1); clientTurn = 2 does not match.
+      traceRow('mix-old', taggedSid, T0 + 1_000, { prefillMs: 90, prefillTokens: 900, clientTurn: 2 }),
+      traceRow('mix-new-1', taggedSid, T0 + 3_000, { prefillMs: 40, prefillTokens: 400, clientTurn: 1 }),
+      traceRow('mix-new-2', taggedSid, T0 + 4_500, { prefillMs: 60, prefillTokens: 600, clientTurn: 1 }),
+      // Untagged turn has no expectedClientTurn; mixed clientTurn values (1 and 2) must be rejected as ambiguous.
+      traceRow('untagged-1', untaggedSid, T0 + 1_000, { prefillMs: 40, prefillTokens: 400, clientTurn: 1 }),
+      traceRow('untagged-2', untaggedSid, T0 + 3_000, { prefillMs: 60, prefillTokens: 600, clientTurn: 2 }),
+    ]);
+
+    const tagged = await getDetail(taggedSid);
+    expect(tagged.status).toBe(200);
+    expect(tagged.body.turns).toMatchObject([{ prefillMs: 100, prefillTokens: 1_000, prefillCalls: 2 }]);
+
+    const untagged = await getDetail(untaggedSid);
+    expect(untagged.status).toBe(200);
+    expect(untagged.body.turns).toMatchObject([{ prefillMs: null, prefillTokens: null, prefillCalls: null }]);
+  });
+
+  it('disambiguates adjacent legacy floored turns in the same second via promptIndex and client_turn', async () => {
+    const sid = id(0x73);
+    const dir = writeSession(home, { id: sid, cwd: '/Users/dev/proj', lines: null });
+    const legacy = (secs: number, xai: boolean, update: Record<string, unknown>) =>
+      JSON.stringify({
+        timestamp: secs,
+        method: xai ? '_x.ai/session/update' : 'session/update',
+        params: { sessionId: sid, update },
+      });
+    const S = 1_700_000_010;
+    const MS = S * 1000;
+    writeFileSync(
+      join(dir, 'updates.jsonl'),
+      `${[
+        legacy(S, false, {
+          sessionUpdate: 'user_message_chunk',
+          content: { type: 'text', text: 'First in second' },
+          _meta: { promptIndex: 0 },
+        }),
+        legacy(S, true, {
+          sessionUpdate: 'turn_completed',
+          prompt_id: 'adj-1',
+          stop_reason: 'end_turn',
+          elapsed_ms: 400,
+          usage: { inputTokens: 500, outputTokens: 50, modelCalls: 1 },
+        }),
+        legacy(S, false, {
+          sessionUpdate: 'user_message_chunk',
+          content: { type: 'text', text: 'Second in same second' },
+          _meta: { promptIndex: 1 },
+        }),
+        legacy(S + 2, true, {
+          sessionUpdate: 'turn_completed',
+          prompt_id: 'adj-2',
+          stop_reason: 'end_turn',
+          elapsed_ms: 1_500,
+          usage: { inputTokens: 600, outputTokens: 60, modelCalls: 1 },
+        }),
+      ].join('\n')}\n`,
+    );
+
+    await writeTraces([
+      traceRow('adj-t1', sid, MS + 350, { durationMs: 200, prefillMs: 45, prefillTokens: 450, clientTurn: 1 }),
+      traceRow('adj-t2', sid, MS + 1_900, { durationMs: 200, prefillMs: 85, prefillTokens: 850, clientTurn: 2 }),
+    ]);
+
+    const { status, body } = await getDetail(sid);
+    expect(status).toBe(200);
+    expect(body.turns).toMatchObject([
+      { prefillMs: 45, prefillTokens: 450, prefillCalls: 1 },
+      { prefillMs: 85, prefillTokens: 850, prefillCalls: 1 },
+    ]);
+  });
+
+  it('leaves both adjacent legacy floored turns in the same second unset when promptIndex/client_turn are absent', async () => {
+    const sid = id(0x74);
+    const dir = writeSession(home, { id: sid, cwd: '/Users/dev/proj', lines: null });
+    const legacy = (secs: number, xai: boolean, update: Record<string, unknown>) =>
+      JSON.stringify({
+        timestamp: secs,
+        method: xai ? '_x.ai/session/update' : 'session/update',
+        params: { sessionId: sid, update },
+      });
+    const S = 1_700_000_010;
+    const MS = S * 1000;
+    writeFileSync(
+      join(dir, 'updates.jsonl'),
+      `${[
+        legacy(S, false, {
+          sessionUpdate: 'user_message_chunk',
+          content: { type: 'text', text: 'First untagged' },
+        }),
+        legacy(S, true, {
+          sessionUpdate: 'turn_completed',
+          prompt_id: 'amb-1',
+          stop_reason: 'end_turn',
+          elapsed_ms: 400,
+          usage: { inputTokens: 500, outputTokens: 50, modelCalls: 1 },
+        }),
+        legacy(S, false, {
+          sessionUpdate: 'user_message_chunk',
+          content: { type: 'text', text: 'Second untagged' },
+        }),
+        legacy(S + 2, true, {
+          sessionUpdate: 'turn_completed',
+          prompt_id: 'amb-2',
+          stop_reason: 'end_turn',
+          elapsed_ms: 1_500,
+          usage: { inputTokens: 600, outputTokens: 60, modelCalls: 1 },
+        }),
+      ].join('\n')}\n`,
+    );
+
+    await writeTraces([
+      // Inside the overlapping floored second [MS, MS + 999] with no clientTurn -> plausible for both turns.
+      traceRow('amb-t1', sid, MS + 350, { durationMs: 200, prefillMs: 45, prefillTokens: 450 }),
+      traceRow('amb-t2', sid, MS + 1_900, { durationMs: 200, prefillMs: 85, prefillTokens: 850 }),
+    ]);
+
+    const { status, body } = await getDetail(sid);
+    expect(status).toBe(200);
+    expect(body.turns).toMatchObject([
+      { prefillMs: null, prefillTokens: null, prefillCalls: null },
+      { prefillMs: null, prefillTokens: null, prefillCalls: null },
+    ]);
+  });
+
+  it('matches a single subsecond legacy floored turn cleanly', async () => {
+    const sid = id(0x75);
+    const dir = writeSession(home, { id: sid, cwd: '/Users/dev/proj', lines: null });
+    const legacy = (secs: number, xai: boolean, update: Record<string, unknown>) =>
+      JSON.stringify({
+        timestamp: secs,
+        method: xai ? '_x.ai/session/update' : 'session/update',
+        params: { sessionId: sid, update },
+      });
+    const S = 1_700_000_010;
+    const MS = S * 1000;
+    writeFileSync(
+      join(dir, 'updates.jsonl'),
+      `${[
+        legacy(S, false, {
+          sessionUpdate: 'user_message_chunk',
+          content: { type: 'text', text: 'Fast legacy turn' },
+          _meta: { promptIndex: 0 },
+        }),
+        legacy(S, true, {
+          sessionUpdate: 'turn_completed',
+          prompt_id: 'sub-1',
+          stop_reason: 'end_turn',
+          elapsed_ms: 500,
+          usage: { inputTokens: 400, outputTokens: 40, modelCalls: 1 },
+        }),
+      ].join('\n')}\n`,
+    );
+
+    await writeTraces([
+      // Started at MS + 150 and finished at MS + 550 (durationMs = 400) inside floored second S.
+      traceRow('sub-t1', sid, MS + 550, { durationMs: 400, prefillMs: 60, prefillTokens: 600, clientTurn: 1 }),
+    ]);
+
+    const { status, body } = await getDetail(sid);
+    expect(status).toBe(200);
+    expect(body.turns).toMatchObject([{ prefillMs: 60, prefillTokens: 600, prefillCalls: 1 }]);
+  });
+
+  it('leaves prefill unset when a rewind in the same floored second reuses the same promptIndex', async () => {
+    const sid = id(0x76);
+    const dir = writeSession(home, { id: sid, cwd: '/Users/dev/proj', lines: null });
+    const legacy = (secs: number, xai: boolean, update: Record<string, unknown>) =>
+      JSON.stringify({
+        timestamp: secs,
+        method: xai ? '_x.ai/session/update' : 'session/update',
+        params: { sessionId: sid, update },
+      });
+    const S = 1_700_000_010;
+    const MS = S * 1000;
+    writeFileSync(
+      join(dir, 'updates.jsonl'),
+      `${[
+        // Dropped attempt at promptIndex 0 in floored second S.
+        legacy(S, false, {
+          sessionUpdate: 'user_message_chunk',
+          content: { type: 'text', text: 'Dropped attempt' },
+          _meta: { promptIndex: 0 },
+        }),
+        legacy(S, true, {
+          sessionUpdate: 'turn_completed',
+          prompt_id: 'rw-drop',
+          stop_reason: 'end_turn',
+          elapsed_ms: 250,
+          usage: { inputTokens: 300, outputTokens: 30, modelCalls: 1 },
+        }),
+        legacy(S, true, { sessionUpdate: 'rewind_marker', target_prompt_index: 0 }),
+        // Surviving attempt reusing promptIndex 0 in the same floored second S.
+        legacy(S, false, {
+          sessionUpdate: 'user_message_chunk',
+          content: { type: 'text', text: 'Surviving attempt' },
+          _meta: { promptIndex: 0 },
+        }),
+        legacy(S, true, {
+          sessionUpdate: 'turn_completed',
+          prompt_id: 'rw-keep',
+          stop_reason: 'end_turn',
+          elapsed_ms: 250,
+          usage: { inputTokens: 350, outputTokens: 35, modelCalls: 1 },
+        }),
+      ].join('\n')}\n`,
+    );
+
+    await writeTraces([
+      traceRow('rw-same-drop', sid, MS + 250, { durationMs: 150, prefillMs: 30, prefillTokens: 300, clientTurn: 1 }),
+      traceRow('rw-same-keep', sid, MS + 750, { durationMs: 150, prefillMs: 50, prefillTokens: 500, clientTurn: 1 }),
+    ]);
+
+    const { status, body } = await getDetail(sid);
+    expect(status).toBe(200);
+    expect(body.turns).toMatchObject([{ prefillMs: null, prefillTokens: null, prefillCalls: null }]);
+  });
+
+  it('returns 200 and enriches valid turns when SQLite contains an unsafe int64 trace row or fails', async () => {
+    const sid = id(0x77);
+    writeSession(home, {
+      id: sid,
+      cwd: '/Users/dev/proj',
+      lines: [
+        userLine(T0, 'Valid turn', 0),
+        answerLine(T0 + 500, 'Ok'),
+        richTurnLine(T0 + 1_000, 1_000, { modelCalls: 1 }),
+        userLine(T0 + 5_000, 'Malformed row turn', 1),
+        answerLine(T0 + 5_500, 'Still ok'),
+        richTurnLine(T0 + 6_000, 1_000, { modelCalls: 1 }),
+      ],
+    });
+
+    const dbPath = join(base, 'malformed-traces.db');
+    const seed = openDashboardDb(dbPath);
+    try {
+      seed.sqlite
+        .prepare(
+          `INSERT INTO traces (trace_id, client_session, client_call, client_turn, ts, model_key, outcome, duration_ms, prefill_ms, prefill_tokens)
+           VALUES (?, ?, 'turn', 1, ?, 'qwen3_5', 'ok', 200, 55, 550)`,
+        )
+        .run('valid-row', sid, T0 + 600);
+      // Unsafe 64-bit integer (> Number.MAX_SAFE_INTEGER) that throws in node:sqlite if materialized unfiltered.
+      seed.sqlite
+        .prepare(
+          `INSERT INTO traces (trace_id, client_session, client_call, client_turn, ts, model_key, outcome, duration_ms, prefill_ms, prefill_tokens)
+           VALUES (?, ?, 'turn', 2, ?, 'qwen3_5', 'ok', 200, 75, 9223372036854775807)`,
+        )
+        .run('unsafe-int64-row', sid, T0 + 5_600);
+    } finally {
+      seed.close();
+    }
+
+    const fileRuntime = createDashboardRuntime({
+      inProcessWorker: true,
+      dbPath,
+      tracesDir: join(base, 'traces-malformed'),
+      modelsDir: join(base, 'models'),
+      agentHome: home,
+      chat: {
+        tempRoots: [],
+        root: join(base, 'chat'),
+        readEndpoint: async () => null,
+        secrets: new MemorySecretStore(),
+      },
+    });
+    try {
+      const client = createTestClient(fileRuntime);
+      const res = await client.fetch(`/api/sessions/${encodeURIComponent(sid)}`);
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as DetailBody & { transcript: unknown[] };
+      expect(body.transcript.length).toBeGreaterThan(0);
+      expect(body.turns).toMatchObject([
+        { prefillMs: 55, prefillTokens: 550, prefillCalls: 1 },
+        { prefillMs: null, prefillTokens: null, prefillCalls: null },
+      ]);
+    } finally {
+      await fileRuntime.close();
+    }
+
+    // Also verify SQLite statement errors fail open and return the session detail intact.
+    const broken = openDashboardDb(':memory:');
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      broken.sqlite.exec('DROP TABLE traces');
+      const reader = new AgentSessionsReader({ agentHome: home });
+      const detail = reader.detail(sid)!;
+      expect(withTracePrefill(broken.sqlite, detail)).toBe(detail);
+      expect(warn).toHaveBeenCalledTimes(1);
+    } finally {
+      warn.mockRestore();
+      broken.close();
+    }
+  });
+
+  it('does not transfer prefill from an unfinished prompt missing turn_completed to the next completed turn', async () => {
+    const sid = id(0x78);
+    writeSession(home, {
+      id: sid,
+      cwd: '/Users/dev/proj',
+      lines: [
+        // Prompt 0 runs and exits without writing turn_completed.
+        userLine(T0, 'Crashed prompt', 0),
+        answerLine(T0 + 400, 'Partial'),
+        // Prompt 1 completes in the same turnWindows window, with no measured trace of its own.
+        userLine(T0 + 2_000, 'Completed prompt', 1),
+        answerLine(T0 + 2_500, 'Done'),
+        richTurnLine(T0 + 3_000, 1_000, { modelCalls: 1 }),
+        // Subsequent normal turn so SQLite is queried and the merged window participates as a candidate.
+        userLine(T0 + 5_000, 'Normal turn', 2),
+        answerLine(T0 + 5_500, 'Ok'),
+        richTurnLine(T0 + 6_000, 1_000, { modelCalls: 1 }),
+      ],
+    });
+    await writeTraces([
+      traceRow('unfinished-p0', sid, T0 + 300, { prefillMs: 45, prefillTokens: 450, clientTurn: 1 }),
+      traceRow('normal-p2', sid, T0 + 5_400, { prefillMs: 70, prefillTokens: 700, clientTurn: 3 }),
+    ]);
+
+    const { status, body } = await getDetail(sid);
+    expect(status).toBe(200);
+    expect(body.turns).toMatchObject([
+      { prefillMs: null, prefillTokens: null, prefillCalls: null },
+      { prefillMs: 70, prefillTokens: 700, prefillCalls: 1 },
+    ]);
+  });
+
+  it('disambiguates an indexed wake turn and an indexed typed turn sharing a floored second', async () => {
+    const sid = id(0x79);
+    const dir = writeSession(home, { id: sid, cwd: '/Users/dev/proj', lines: null });
+    const legacy = (sessionId: string, secs: number, xai: boolean, update: Record<string, unknown>) =>
+      JSON.stringify({
+        timestamp: secs,
+        method: xai ? '_x.ai/session/update' : 'session/update',
+        params: { sessionId, update },
+      });
+    const S = 1_700_000_010;
+    const MS = S * 1000;
+    writeFileSync(
+      join(dir, 'updates.jsonl'),
+      `${[
+        // Typed Turn 1 (promptIndex 0) in floored second S.
+        legacy(sid, S, false, {
+          sessionUpdate: 'user_message_chunk',
+          content: { type: 'text', text: 'Typed turn' },
+          _meta: { promptIndex: 0 },
+        }),
+        legacy(sid, S, true, {
+          sessionUpdate: 'turn_completed',
+          prompt_id: 'typed-0',
+          stop_reason: 'end_turn',
+          elapsed_ms: 350,
+          usage: { inputTokens: 500, outputTokens: 50, modelCalls: 1 },
+        }),
+        // Wake Turn 2 (promptIndex 1) in the same floored second S.
+        legacy(sid, S, false, {
+          sessionUpdate: 'user_message_chunk',
+          content: { type: 'text', text: 'Task finished wake' },
+          _meta: { hideFromScrollback: true, promptIndex: 1 },
+        }),
+        legacy(sid, S, true, {
+          sessionUpdate: 'turn_completed',
+          prompt_id: 'task-completed-t1',
+          stop_reason: 'end_turn',
+          elapsed_ms: 350,
+          usage: { inputTokens: 600, outputTokens: 60, modelCalls: 1 },
+        }),
+        // Trailing open wake (promptIndex 2) also in floored second S.
+        legacy(sid, S, false, {
+          sessionUpdate: 'user_message_chunk',
+          content: { type: 'text', text: 'Second wake still open' },
+          _meta: { hideFromScrollback: true, promptIndex: 2 },
+        }),
+      ].join('\n')}\n`,
+    );
+
+    // Also verify a rewound indexed wake preserves its clientTurn rather than wiping out a surviving turn.
+    const rwSid = id(0x7a);
+    const rwDir = writeSession(home, { id: rwSid, cwd: '/Users/dev/proj', lines: null });
+    writeFileSync(
+      join(rwDir, 'updates.jsonl'),
+      `${[
+        legacy(rwSid, S, false, {
+          sessionUpdate: 'user_message_chunk',
+          content: { type: 'text', text: 'Kept typed turn' },
+          _meta: { promptIndex: 0 },
+        }),
+        legacy(rwSid, S, true, {
+          sessionUpdate: 'turn_completed',
+          prompt_id: 'kept-0',
+          stop_reason: 'end_turn',
+          elapsed_ms: 300,
+          usage: { inputTokens: 400, outputTokens: 40, modelCalls: 1 },
+        }),
+        legacy(rwSid, S, false, {
+          sessionUpdate: 'user_message_chunk',
+          content: { type: 'text', text: 'Rewound wake' },
+          _meta: { hideFromScrollback: true, promptIndex: 1 },
+        }),
+        legacy(rwSid, S, true, {
+          sessionUpdate: 'turn_completed',
+          prompt_id: 'task-completed-rw',
+          stop_reason: 'end_turn',
+          elapsed_ms: 300,
+          usage: { inputTokens: 450, outputTokens: 45, modelCalls: 1 },
+        }),
+        legacy(rwSid, S, true, { sessionUpdate: 'rewind_marker', target_prompt_index: 1 }),
+      ].join('\n')}\n`,
+    );
+
+    await writeTraces([
+      traceRow('wake-t1', sid, MS + 300, { durationMs: 200, prefillMs: 60, prefillTokens: 600, clientTurn: 1 }),
+      traceRow('wake-t2', sid, MS + 700, { durationMs: 200, prefillMs: 90, prefillTokens: 900, clientTurn: 2 }),
+      traceRow('wake-open', sid, MS + 950, { durationMs: 100, prefillMs: 120, prefillTokens: 1_200, clientTurn: 3 }),
+      traceRow('rw-wake-kept', rwSid, MS + 300, { durationMs: 200, prefillMs: 55, prefillTokens: 550, clientTurn: 1 }),
+      traceRow('rw-wake-drop', rwSid, MS + 700, { durationMs: 200, prefillMs: 85, prefillTokens: 850, clientTurn: 2 }),
+    ]);
+
+    const res = await getDetail(sid);
+    expect(res.status).toBe(200);
+    expect(res.body.turns).toMatchObject([
+      { prefillMs: 60, prefillTokens: 600, prefillCalls: 1 },
+      { prefillMs: 90, prefillTokens: 900, prefillCalls: 1 },
+    ]);
+
+    const rwRes = await getDetail(rwSid);
+    expect(rwRes.status).toBe(200);
+    expect(rwRes.body.turns).toMatchObject([{ prefillMs: 55, prefillTokens: 550, prefillCalls: 1 }]);
+  });
+
+  it('scales linearly across 5,000 turns and 20,000 trace rows', () => {
+    const sid = id(0x7b);
+    const turnCount = 5_000;
+    const callsPerTurn = 4;
+    const reader = new AgentSessionsReader({ agentHome: home });
+    const template = reader.detail(P)!;
+
+    const transcript: typeof template.transcript = [];
+    const turns: typeof template.turns = [];
+    for (let k = 0; k < turnCount; k += 1) {
+      const start = T0 + k * 10_000;
+      const end = start + 5_000;
+      transcript.push(
+        { kind: 'user', ts: start, text: `p${String(k)}`, promptIndex: k },
+        { kind: 'turn-end', ts: end, stopReason: 'end_turn', elapsedMs: 5_000 },
+      );
+      turns.push({
+        promptId: `scale-${String(k)}`,
+        ts: end,
+        inputTokens: 1_000,
+        outputTokens: 100,
+        cachedTokens: 0,
+        reasoningTokens: 0,
+        elapsedMs: 5_000,
+        ttftMs: 100,
+        prefillMs: null,
+        prefillTokens: null,
+        prefillCalls: null,
+        modelCalls: callsPerTurn,
+        decodeTps: 50,
+        model: 'qwen3_5',
+      });
+    }
+    const detail = {
+      ...template,
+      session: { ...template.session, id: sid },
+      transcript,
+      turns,
+    };
+
+    const dash = openDashboardDb(':memory:');
+    try {
+      const insert = dash.sqlite.prepare(
+        `INSERT INTO traces (trace_id, client_session, client_call, client_turn, ts, model_key, outcome, duration_ms, prefill_ms, prefill_tokens)
+         VALUES (?, ?, 'turn', ?, ?, 'qwen3_5', 'ok', 200, ?, ?)`,
+      );
+      dash.sqlite.exec('BEGIN');
+      for (let k = 0; k < turnCount; k += 1) {
+        const start = T0 + k * 10_000;
+        for (let j = 0; j < callsPerTurn; j += 1) {
+          insert.run(`sc-${String(k)}-${String(j)}`, sid, k + 1, start + (j + 1) * 1_000, 10 + j, (j + 1) * 100);
+        }
+      }
+      dash.sqlite.exec('COMMIT');
+
+      const started = performance.now();
+      const enriched = withTracePrefill(dash.sqlite, detail);
+      const elapsedMs = performance.now() - started;
+
+      expect(elapsedMs).toBeLessThan(500);
+      expect(enriched.turns).toHaveLength(turnCount);
+      for (let k = 0; k < turnCount; k += 1) {
+        const turn = enriched.turns[k]!;
+        expect(turn.prefillMs).toBe(46);
+        expect(turn.prefillTokens).toBe(1_000);
+        expect(turn.prefillCalls).toBe(callsPerTurn);
+      }
+      expect(detail.turns[0]!.prefillMs).toBeNull();
+    } finally {
+      dash.close();
+    }
   });
 });
 

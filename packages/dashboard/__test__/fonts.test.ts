@@ -269,19 +269,16 @@ describe('font settings, stylesheets', () => {
     expect(cssValue(markdown, '.inlineCode', 'font-family')).toBe('var(--font-code)');
   });
 
-  it('both boot screens draw one fixed font that no setting reaches', () => {
+  it('the boot screen draws one fixed font that no setting reaches', () => {
     const html = readFileSync(join(import.meta.dirname, '..', 'ui', 'index.html'), 'utf8');
     const open = html.indexOf('<style>');
     const close = html.indexOf('</style>');
     expect(open).toBeGreaterThan(-1);
     expect(close).toBeGreaterThan(open);
     const boot = cssRulesOf(html.slice(open + '<style>'.length, close));
-    const shell = cssRules('shell/app-shell.module.css');
     const fixed = '13px/1.4 system-ui, BlinkMacSystemFont, sans-serif';
     expect(cssValue(boot, '.mlx-boot', 'font')).toBe(fixed);
     expect(cssValue(boot, '.mlx-boot', 'letter-spacing')).toBe('normal');
-    expect(cssValue(shell, '.boot', 'font')).toBe(fixed);
-    expect(cssValue(shell, '.boot', 'letter-spacing')).toBe('normal');
     expect(html.includes('-apple-system')).toBe(false);
   });
 

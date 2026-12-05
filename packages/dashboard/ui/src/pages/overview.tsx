@@ -399,9 +399,9 @@ export default function Overview(): ReactElement {
   const seriesState = useJson<MetricsTimeseries>(`/metrics/timeseries?${q}&bucket=hour&groupBy=model`, { live: true });
   const series = useHeld(seriesState);
   const turns = useJson<MetricsTurns>('/metrics/turns?limit=6', { live: { minIntervalMs: LIVE_REFETCH_FAST_MS } });
-  const models = useJson<ModelsResponse>('/models');
   const cache = useJson<CacheResponse>('/cache', { live: { minIntervalMs: LIVE_REFETCH_FAST_MS } });
   const downloads = useJson<DownloadsResponse>('/downloads');
+  const models = useJson<ModelsResponse>('/models');
   const drawer = useTurnDrawer(turns.data?.rows ?? []);
 
   const rawDetail = params.get('detail');
@@ -601,6 +601,14 @@ export default function Overview(): ReactElement {
             items={checks.map((check) => ({
               key: check.key,
               label: check.label,
+              loading:
+                check.key === 'turns'
+                  ? summaryState.loading
+                  : check.key === 'cache'
+                    ? cache.loading
+                    : check.key === 'models'
+                      ? models.loading
+                      : undefined,
               value: (
                 <Link to={check.to} className="text-foreground hover:underline">
                   <LiveDot tone={CHECK_DOT[check.tone]} label={check.text} showLabel />

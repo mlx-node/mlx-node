@@ -3,6 +3,7 @@
 import App from '@/App';
 import type { CatalogBuildItem, CatalogItem } from '@/lib/types';
 import Models from '@/pages/models';
+import { openWhatsNew } from '@/shell/whats-new';
 import { Storage } from 'happy-dom';
 import { act, createElement } from 'react';
 import { MemoryRouter } from 'react-router-dom';
@@ -12,7 +13,16 @@ import { catalogBuildRepo, catalogBuildSlug, MODEL_CATALOG } from '../../agent/s
 import type { DownloadEvent } from '../src/download.js';
 import type { ApiCall } from '../src/runtime.js';
 import { splitWhitespace } from '../ui/src/lib/text-scan.js';
-import { deferred, renderPage, type RenderedPage, sequence, STUB_FAILURE, stubApi, stubError } from './render.js';
+import {
+  byRole,
+  deferred,
+  renderPage,
+  type RenderedPage,
+  sequence,
+  STUB_FAILURE,
+  stubApi,
+  stubError,
+} from './render.js';
 
 const items: CatalogItem[] = MODEL_CATALOG.map((item) => ({
   ...item,
@@ -173,7 +183,7 @@ describe('first model onboarding', () => {
 
   it('keeps any other model list failure on the Overview', async () => {
     dispose = stubApi({ ...routes(), '/models': stubError('E_UNAVAILABLE', 'Dashboard database is unavailable') });
-    page = await renderPage(createElement(App), (text) => text.includes('Overview'));
+    page = await renderPage(createElement(App), (text) => text.includes('Failed to load models'));
     expect(window.location.pathname).toBe('/');
   });
 
@@ -182,9 +192,202 @@ describe('first model onboarding', () => {
       ...routes(),
       '/models': { ...routes()['/models'], models: [{ name: 'existing', sizeBytes: 100 }] },
     });
+    page = await renderPage(createElement(App), (text) => text.includes('1 installed'));
+    expect(window.location.pathname).toBe('/');
+    expect(page.container.querySelector('aside')).not.toBeNull();
+  });
+
+  it('opens the workspace right away with model placeholders while /models is still loading', async () => {
+    const library = deferred({
+      ...routes('/test/slow-library')['/models'],
+      models: [{ name: 'existing', sizeBytes: 100 }],
+    });
+    dispose = stubApi({ ...routes('/test/slow-library'), '/models': library.body });
     page = await renderPage(createElement(App), (text) => text.includes('Overview'));
     expect(window.location.pathname).toBe('/');
     expect(page.container.querySelector('aside')).not.toBeNull();
+    expect(page.text()).not.toContain('Opening your workspace');
+    const localTile = (): HTMLElement | null => byRole(page!.container, 'group', 'Local models');
+    const modelsRow = (): Element | null | undefined => {
+      const health = byRole(page!.container, 'region', 'Health');
+      return [...(health?.querySelectorAll('dt') ?? [])].find((dt) => dt.textContent?.trim() === 'Models')
+        ?.nextElementSibling;
+    };
+    expect(localTile()?.querySelector('[data-placeholder]')).not.toBeNull();
+    expect(modelsRow()?.querySelector('[data-placeholder]')).not.toBeNull();
+    expect(modelsRow()?.textContent).not.toContain('—');
+
+    await act(async () => library.release());
+    await waitFor(() => expect(page!.text()).toContain('1 installed'));
+    expect(window.location.pathname).toBe('/');
+    expect(localTile()?.querySelector('[data-placeholder]')).toBeNull();
+    expect(modelsRow()?.querySelector('[data-placeholder]')).toBeNull();
+  });
+
+  it('disarms the first-run redirect when the user navigates away before /models settles', async () => {
+    const library = deferred(routes('/test/navigated-away')['/models']);
+    dispose = stubApi({ ...routes('/test/navigated-away'), '/models': library.body });
+    page = await renderPage(createElement(App), (text) => text.includes('Overview'));
+    expect(window.location.pathname).toBe('/');
+    await act(async () => page!.container.querySelector<HTMLAnchorElement>('nav a[href="/models"]')!.click());
+    await waitFor(() => expect(window.location.pathname).toBe('/models'));
+
+    await act(async () => library.release());
+    await waitFor(() => expect(page!.text()).toContain('No local models yet'));
+    expect(window.location.pathname).toBe('/models');
+    expect(page.container.querySelector('aside')).not.toBeNull();
+  });
+
+  it('disarms the first-run redirect on query-only Overview drilldown navigation before /models settles', async () => {
+    const library = deferred(routes('/test/query-drilldown')['/models']);
+    dispose = stubApi({ ...routes('/test/query-drilldown'), '/models': library.body });
+    page = await renderPage(createElement(App), (text) => text.includes('Overview'));
+    expect(window.location.pathname).toBe('/');
+    expect(window.location.search).toBe('');
+
+    const trigger = byRole(page.container, 'button', 'Open Turns details');
+    expect(trigger).not.toBeNull();
+    await act(async () => trigger!.click());
+    await waitFor(() => expect(window.location.search).toBe('?detail=turns'));
+
+    await act(async () => library.release());
+    await waitFor(() =>
+      expect(byRole(page!.container, 'group', 'Local models')?.querySelector('[data-placeholder]')).toBeNull(),
+    );
+    expect(window.location.pathname).toBe('/');
+    expect(window.location.search).toBe('?detail=turns');
+    expect(page.container.querySelector('aside')).not.toBeNull();
+    expect(byRole(document.body, 'region', 'Turns')).not.toBeNull();
+  });
+
+  it("does not reopen What's new after manual dismissal while /models settles", async () => {
+    const calls: ApiCall[] = [];
+    const library = deferred({
+      ...routes('/test/whats-new-manual-dismiss')['/models'],
+      models: [{ name: 'existing', sizeBytes: 100 }],
+    });
+    const whatsNewBody = { current: '0.0.28', show: true, after: '0.0.27' };
+    dispose = stubApi(
+      {
+        ...routes('/test/whats-new-manual-dismiss'),
+        '/models': library.body,
+        '/app/whats-new': whatsNewBody,
+        'POST /app/whats-new/seen': { current: '0.0.28', show: false, after: null },
+      },
+      { onCall: (call) => calls.push(call) },
+    );
+    page = await renderPage(createElement(App), (text) => text.includes('Overview'));
+    await waitFor(() => expect(calls.some((call) => call.path === '/api/models')).toBe(true));
+    expect(calls.some((call) => call.path === '/api/app/whats-new')).toBe(false);
+
+    await act(async () => openWhatsNew());
+    await waitFor(() => expect(byRole(document.body, 'dialog')?.textContent).toContain("What's new in Portato 0.0.28"));
+
+    await act(async () => library.release());
+    await waitFor(() => expect(page!.text()).toContain('1 installed'));
+    await waitFor(() =>
+      expect(calls.filter((call) => call.method === 'GET' && call.path === '/api/app/whats-new')).toHaveLength(2),
+    );
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    });
+
+    const done = byRole(document.body, 'button', 'Got it');
+    expect(done).not.toBeNull();
+    await act(async () => done!.click());
+    await waitFor(() => expect(byRole(document.body, 'dialog')).toBeNull());
+
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 850));
+    });
+    expect(byRole(document.body, 'dialog')).toBeNull();
+  });
+
+  it('ignores a late deferred /app/whats-new response after manual dismissal', async () => {
+    const calls: ApiCall[] = [];
+    const library = deferred({
+      ...routes('/test/whats-new-late-auto')['/models'],
+      models: [{ name: 'existing', sizeBytes: 100 }],
+    });
+    const whatsNewBody = { current: '0.0.28', show: true, after: '0.0.27' };
+    const deferredAuto = deferred(whatsNewBody);
+    dispose = stubApi(
+      {
+        ...routes('/test/whats-new-late-auto'),
+        '/models': library.body,
+        '/app/whats-new': sequence(whatsNewBody, deferredAuto.body),
+        'POST /app/whats-new/seen': { current: '0.0.28', show: false, after: null },
+      },
+      { onCall: (call) => calls.push(call) },
+    );
+    page = await renderPage(createElement(App), (text) => text.includes('Overview'));
+
+    await act(async () => openWhatsNew());
+    await waitFor(() => expect(byRole(document.body, 'dialog')?.textContent).toContain("What's new in Portato 0.0.28"));
+
+    await act(async () => library.release());
+    await waitFor(() =>
+      expect(calls.filter((call) => call.method === 'GET' && call.path === '/api/app/whats-new')).toHaveLength(2),
+    );
+
+    const done = byRole(document.body, 'button', 'Got it');
+    expect(done).not.toBeNull();
+    await act(async () => done!.click());
+    await waitFor(() => expect(byRole(document.body, 'dialog')).toBeNull());
+
+    await act(async () => deferredAuto.release());
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 850));
+    });
+    expect(byRole(document.body, 'dialog')).toBeNull();
+  });
+
+  it('defers /app/whats-new until the first-run check settles and skips it when redirecting to onboarding', async () => {
+    const calls: ApiCall[] = [];
+    const emptyLibrary = deferred(routes('/test/whats-new-first-run')['/models']);
+    dispose = stubApi(
+      {
+        ...routes('/test/whats-new-first-run'),
+        '/models': emptyLibrary.body,
+        '/app/whats-new': { current: '0.0.28', show: false, after: null },
+      },
+      { onCall: (call) => calls.push(call) },
+    );
+    page = await renderPage(createElement(App), (text) => text.includes('Overview'));
+    await waitFor(() => expect(calls.some((call) => call.path === '/api/models')).toBe(true));
+    expect(calls.some((call) => call.path === '/api/app/whats-new')).toBe(false);
+
+    await act(async () => emptyLibrary.release());
+    await waitFor(() => expect(window.location.pathname).toBe('/welcome'));
+    await waitFor(() => expect(page!.text()).toContain('Download model'));
+    expect(calls.some((call) => call.path === '/api/app/whats-new')).toBe(false);
+
+    page.unmount();
+    page = undefined;
+    dispose();
+    dispose = undefined;
+    window.history.replaceState({}, '', '/');
+
+    calls.length = 0;
+    const returningLibrary = deferred({
+      ...routes('/test/whats-new-returning')['/models'],
+      models: [{ name: 'existing', sizeBytes: 100 }],
+    });
+    dispose = stubApi(
+      {
+        ...routes('/test/whats-new-returning'),
+        '/models': returningLibrary.body,
+        '/app/whats-new': { current: '0.0.28', show: false, after: null },
+      },
+      { onCall: (call) => calls.push(call) },
+    );
+    page = await renderPage(createElement(App), (text) => text.includes('Overview'));
+    await waitFor(() => expect(calls.some((call) => call.path === '/api/models')).toBe(true));
+    expect(calls.some((call) => call.path === '/api/app/whats-new')).toBe(false);
+
+    await act(async () => returningLibrary.release());
+    await waitFor(() => expect(calls.some((call) => call.path === '/api/app/whats-new')).toBe(true));
+    expect(window.location.pathname).toBe('/');
   });
 
   it('remembers Set up later for this model library', async () => {
@@ -241,7 +444,7 @@ describe('first model onboarding', () => {
       expect(localStorage.getItem(`mlx-node:onboarding:v1:${dir}`)).toBe('done');
 
       page.unmount();
-      page = await renderPage(createElement(App), (text) => text.includes('Overview'));
+      page = await renderPage(createElement(App), (text) => text.includes('Choose your first model'));
       expect(window.location.pathname).toBe('/');
     },
   );

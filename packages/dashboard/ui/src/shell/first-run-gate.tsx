@@ -1,11 +1,17 @@
-import { type ReactElement, type ReactNode, useState } from 'react';
-import { Navigate, useLocation } from 'react-router-dom';
+import { createContext, type ReactElement, type ReactNode, useContext, useEffect, useState } from 'react';
+import { Navigate, useLocation, useNavigate } from 'react-router-dom';
 
 import { DashboardApiError } from '../lib/api';
 import { hasDismissedOnboarding } from '../lib/onboarding';
 import type { ModelsResponse } from '../lib/types';
 import { useJson } from '../lib/use-api';
-import styles from './app-shell.module.css';
+
+const FirstRunCheckingContext = createContext(false);
+
+/** True while the first-run gate at `/` is still waiting for `/models` to settle. */
+export function useFirstRunChecking(): boolean {
+  return useContext(FirstRunCheckingContext);
+}
 
 /**
  * Entry at `/` with an empty model library (not dismissed for that library) goes to `/welcome`. Decided once, on
@@ -13,35 +19,52 @@ import styles from './app-shell.module.css';
  * link to a missing disk is not an empty library: that entry goes to `/models`, which says so.
  */
 export function FirstRunGate({ children }: { children: ReactNode }): ReactElement {
-  const { pathname } = useLocation();
-  const [checking, setChecking] = useState(pathname === '/');
+  const location = useLocation();
+  const navigate = useNavigate();
+  const [initialLocation] = useState(() => ({
+    pathname: location.pathname,
+    search: location.search,
+    hash: location.hash,
+    key: location.key,
+  }));
+  const [checking, setChecking] = useState(location.pathname === '/' && location.search === '' && location.hash === '');
   const models = useJson<ModelsResponse>('/models');
-  if (checking) {
-    if (models.loading || models.refreshing) {
-      return (
-        <div className={styles.boot} role="status">
-          <span className={styles.bootSpinner} aria-hidden="true" />
-          Opening your workspace…
-        </div>
-      );
+  const onInitialRoot =
+    location.pathname === '/' &&
+    location.search === initialLocation.search &&
+    location.hash === initialLocation.hash &&
+    location.key === initialLocation.key;
+  const active = checking && onInitialRoot;
+  const settled = active && !models.loading && !models.refreshing;
+  const unavailable =
+    settled && models.error instanceof DashboardApiError && models.error.reason === 'models-dir-unavailable';
+  const shouldOnboard =
+    settled &&
+    models.error === undefined &&
+    models.data !== undefined &&
+    models.data.dir.length > 0 &&
+    models.data.models.length === 0 &&
+    !hasDismissedOnboarding(models.data.dir);
+
+  useEffect(() => {
+    if (!checking) return;
+    if (!onInitialRoot) {
+      setChecking(false);
+      return;
     }
-    if (
-      pathname === '/' &&
-      models.error instanceof DashboardApiError &&
-      models.error.reason === 'models-dir-unavailable'
-    ) {
-      return <Navigate to="/models" replace />;
+    if (!settled) return;
+    if (unavailable) {
+      setChecking(false);
+      void navigate('/models', { replace: true });
+      return;
     }
-    if (
-      models.error === undefined &&
-      models.data !== undefined &&
-      models.data.dir.length > 0 &&
-      models.data.models.length === 0 &&
-      !hasDismissedOnboarding(models.data.dir)
-    ) {
-      return <Navigate to="/welcome" replace />;
+    if (!shouldOnboard) {
+      setChecking(false);
     }
-    setChecking(false);
+  }, [checking, onInitialRoot, settled, unavailable, shouldOnboard, navigate]);
+
+  if (shouldOnboard) {
+    return <Navigate to="/welcome" replace />;
   }
-  return <>{children}</>;
+  return <FirstRunCheckingContext.Provider value={active}>{children}</FirstRunCheckingContext.Provider>;
 }
