@@ -12892,6 +12892,7 @@ fn qwen4exp_gguf_config_with_block_count_41_and_inline_mtp_40() {
     use crate::utils::gguf::{GgufMetaValue, GgufTensorType};
     use crate::utils::gguf_test_fixtures::build_minimal_gguf;
 
+    let _host = memory::scoped_fixture_host();
     let root = std::env::temp_dir().join(format!("qwen4-blk41-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&root).unwrap();
 
@@ -13154,6 +13155,7 @@ fn qwen4_fused_gguf_weights_split_order_and_forward_parity() {
     use crate::utils::gguf::{GgufMetaValue, GgufTensorType, parse_gguf};
     use crate::utils::gguf_test_fixtures::build_minimal_gguf;
 
+    let _host = memory::scoped_fixture_host();
     let root = std::env::temp_dir().join(format!("qwen4-fused-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&root).unwrap();
 
@@ -13520,6 +13522,7 @@ fn qwen4_inline_gguf_mtp_auxiliary_isolation_validation_and_forward_parity() {
     use crate::utils::gguf::{GgufMetaValue, GgufTensorType, parse_gguf};
     use crate::utils::gguf_test_fixtures::build_minimal_gguf;
 
+    let _host = memory::scoped_fixture_host();
     let root = std::env::temp_dir().join(format!("qwen4-inline-mtp-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&root).unwrap();
 
