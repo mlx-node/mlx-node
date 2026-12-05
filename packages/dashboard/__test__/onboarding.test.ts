@@ -17,11 +17,16 @@ import { deferred, renderPage, type RenderedPage, sequence, STUB_FAILURE, stubAp
 const items: CatalogItem[] = MODEL_CATALOG.map((item) => ({
   ...item,
   draft: undefined,
-  builds: item.builds.map((build): CatalogBuildItem => ({
+  builds: item.builds.map((build): CatalogBuildItem & { platforms?: readonly string[] } => ({
     id: build.id,
     hfRepo: catalogBuildRepo(build),
     sizeGb: build.sizeGb,
     source: build.source,
+    ...(build.note !== undefined ? { note: build.note } : {}),
+    ...(build.included !== undefined ? { included: build.included } : {}),
+    ...(build.minMemoryGb !== undefined ? { minMemoryGb: build.minMemoryGb } : {}),
+    ...(build.minGpuMemoryGb !== undefined ? { minGpuMemoryGb: build.minGpuMemoryGb } : {}),
+    ...(build.platforms !== undefined ? { platforms: build.platforms } : {}),
     slug: catalogBuildSlug(build),
     installed: false,
     present: false,
@@ -117,45 +122,62 @@ describe('first model onboarding', () => {
   });
 
   it.each([
-    [24, ['Inkling-2-Mini', 'Qwen3.8-27B']],
-    [32, ['Inkling-2-Mini', 'Qwen3.8-27B', 'Qwen4-35B-A3B']],
-    [36, ['Inkling-2-Mini', 'Qwen3.8-27B', 'Qwen4-35B-A3B']],
-    [64, ['Inkling-2-Mini', 'Qwen3.8-27B', 'Qwen4-35B-A3B']],
-    [96, ['Inkling-2-Mini', 'Qwen3.8-27B', 'Qwen4-35B-A3B', 'Qwen3.8-Flash-Next', 'Hy4-flash']],
-    [128, ['Inkling-2-Mini', 'Qwen3.8-27B', 'Qwen4-35B-A3B', 'Qwen3.8-Flash-Next', 'Hy4-flash']],
-  ])('on a %i GiB Mac offers the models whose memory floor is met', async (gib, expectedLabels) => {
+    [24, ['Inkling-2-Mini', 'Qwen3.8-27B'], 'Inkling-2-Mini'],
+    [32, ['Qwen4-35B-A3B', 'Inkling-2-Mini', 'Qwen3.8-27B'], 'Qwen4-35B-A3B'],
+    [36, ['Qwen4-35B-A3B', 'Inkling-2-Mini', 'Qwen3.8-27B'], 'Qwen4-35B-A3B'],
+    [48, ['Qwen4-35B-A3B', 'Inkling-2-Mini', 'Qwen3.8-27B'], 'Qwen4-35B-A3B'],
+    [64, ['Qwen4-35B-A3B', 'Inkling-2-Mini', 'Qwen3.8-27B'], 'Qwen4-35B-A3B'],
+    [96, ['Qwen4-35B-A3B', 'Inkling-2-Mini', 'Qwen3.8-27B', 'Qwen3.8-Flash-Next', 'Hy4-flash'], 'Qwen4-35B-A3B'],
+    [128, ['Qwen4-35B-A3B', 'Inkling-2-Mini', 'Qwen3.8-27B', 'Qwen3.8-Flash-Next', 'Hy4-flash'], 'Qwen4-35B-A3B'],
+  ])('on a %i GiB Mac offers the models whose memory floor is met', async (gib, expectedLabels, expectedDefault) => {
     const floored = visible.filter((item) => item.minMemoryGb !== undefined);
     expect(floored.map((item) => item.label).sort()).toEqual(['Hy4-flash', 'Qwen3.8-Flash-Next', 'Qwen4-35B-A3B']);
     const mac = routes(`/test/mac-${gib}`);
     dispose = stubApi({
       ...mac,
-      '/host': { totalMemBytes: gib * 1024 ** 3, diskFreeBytes: null },
+      '/host': { totalMemBytes: gib * 1024 ** 3, diskFreeBytes: null, platform: 'darwin' },
     });
     page = await renderPage(createElement(App), (text) => text.includes('Download model'));
     const offered = [...page.container.querySelectorAll<HTMLInputElement>('input[type=radio]')].map((el) => el.value);
     expect(offered).toEqual(expectedLabels);
+    const checked = page.container.querySelector<HTMLInputElement>('input:checked');
+    expect(checked?.value).toBe(expectedDefault);
+    expect(checked?.closest('label')?.textContent).toContain('Recommended');
+    if (gib >= 64) {
+      expect(page.text()).toContain('About 51.9 GB to download.');
+      expect(page.text()).toContain('Build UD-Q6_K. More builds are on the Models page.');
+    } else if (gib >= 32) {
+      expect(page.text()).toContain('About 47.4 GB to download.');
+      expect(page.text()).not.toContain('More builds are on the Models page.');
+    }
     if (gib >= 32) expect(page.text()).not.toContain("larger than this Mac's memory");
   });
 
   it.each([
     ['linux', 128],
     ['win32', 102],
-  ] as const)('omits Qwen4-35B-A3B on %s Spark (%i GiB CUDA) hosts during onboarding', async (platform, gpuGib) => {
-    const spark = routes(`/test/spark-${platform}`);
-    dispose = stubApi({
-      ...spark,
-      '/host': {
-        totalMemBytes: 128 * 1024 ** 3,
-        diskFreeBytes: null,
-        platform,
-        gpu: { backend: 'cuda', totalMemoryBytes: gpuGib * 1024 ** 3 },
-      },
-    });
-    page = await renderPage(createElement(App), (text) => text.includes('Download model'));
-    const offered = [...page.container.querySelectorAll<HTMLInputElement>('input[type=radio]')].map((el) => el.value);
-    expect(offered).not.toContain('Qwen4-35B-A3B');
-    expect(offered).toContain('Hy4-flash');
-  });
+  ] as const)(
+    'omits Qwen4-35B-A3B and promotes Inkling-2-Mini on %s Spark (%i GiB CUDA) hosts during onboarding',
+    async (platform, gpuGib) => {
+      const spark = routes(`/test/spark-${platform}`);
+      dispose = stubApi({
+        ...spark,
+        '/host': {
+          totalMemBytes: 128 * 1024 ** 3,
+          diskFreeBytes: null,
+          platform,
+          gpu: { backend: 'cuda', totalMemoryBytes: gpuGib * 1024 ** 3 },
+        },
+      });
+      page = await renderPage(createElement(App), (text) => text.includes('Download model'));
+      const offered = [...page.container.querySelectorAll<HTMLInputElement>('input[type=radio]')].map((el) => el.value);
+      expect(offered).not.toContain('Qwen4-35B-A3B');
+      expect(offered).toContain('Hy4-flash');
+      const checked = page.container.querySelector<HTMLInputElement>('input:checked');
+      expect(checked?.value).toBe('Inkling-2-Mini');
+      expect(checked?.closest('label')?.textContent).toContain('Recommended');
+    },
+  );
 
   it('opens the Models page, not onboarding, when the models folder is a link to a missing disk', async () => {
     const sentence =
@@ -173,7 +195,7 @@ describe('first model onboarding', () => {
 
   it('keeps any other model list failure on the Overview', async () => {
     dispose = stubApi({ ...routes(), '/models': stubError('E_UNAVAILABLE', 'Dashboard database is unavailable') });
-    page = await renderPage(createElement(App), (text) => text.includes('Overview'));
+    page = await renderPage(createElement(App), (text) => text.includes('Failed to load models'));
     expect(window.location.pathname).toBe('/');
   });
 
@@ -182,7 +204,7 @@ describe('first model onboarding', () => {
       ...routes(),
       '/models': { ...routes()['/models'], models: [{ name: 'existing', sizeBytes: 100 }] },
     });
-    page = await renderPage(createElement(App), (text) => text.includes('Overview'));
+    page = await renderPage(createElement(App), (text) => text.includes('1 installed'));
     expect(window.location.pathname).toBe('/');
     expect(page.container.querySelector('aside')).not.toBeNull();
   });
@@ -241,7 +263,7 @@ describe('first model onboarding', () => {
       expect(localStorage.getItem(`mlx-node:onboarding:v1:${dir}`)).toBe('done');
 
       page.unmount();
-      page = await renderPage(createElement(App), (text) => text.includes('Overview'));
+      page = await renderPage(createElement(App), (text) => text.includes('Choose your first model'));
       expect(window.location.pathname).toBe('/');
     },
   );
@@ -286,16 +308,25 @@ describe('first model onboarding', () => {
     await mount();
     const radios = [...page!.container.querySelectorAll<HTMLInputElement>('input[type=radio]')];
     expect(radios.map((radio) => radio.value)).toEqual(offeredAt64.map((item) => item.label));
-    const qwen = visible.find((item) => item.isDefault === true)!;
-    expect(qwen.builds.length).toBeGreaterThan(1);
-    expect(page!.text()).toContain(`Build ${qwen.builds[0].id}. More builds are on the Models page.`);
-    const single = offeredAt64.find((item) => item.builds.length === 1);
-    expect(single?.label).toBe('Qwen4-35B-A3B');
-    if (single !== undefined) {
-      await act(async () => page!.container.querySelector<HTMLInputElement>(`input[value="${single.label}"]`)!.click());
-      expect(page!.text()).not.toContain('More builds are on the Models page.');
-      expect(page!.text()).toContain('About 37.1 GB to download.');
-    }
+    const qwen4 = visible.find((item) => item.isDefault === true)!;
+    expect(qwen4.label).toBe('Qwen4-35B-A3B');
+    expect(qwen4.builds.length).toBeGreaterThan(1);
+    expect(page!.text()).toContain('Build UD-Q6_K. More builds are on the Models page.');
+    expect(page!.text()).toContain('About 51.9 GB to download.');
+
+    page!.unmount();
+    page = undefined;
+    dispose!();
+
+    // Below 64 GiB (e.g. 48 GiB darwin), Qwen4-35B-A3B has only UD-Q4_K_XL, so "More builds" disappears.
+    dispose = stubApi({
+      ...routes('/test/builds-48'),
+      '/host': { totalMemBytes: 48 * 1024 ** 3, diskFreeBytes: null, platform: 'darwin' },
+    });
+    await mount();
+    expect(page!.container.querySelector<HTMLInputElement>('input:checked')?.value).toBe('Qwen4-35B-A3B');
+    expect(page!.text()).not.toContain('More builds are on the Models page.');
+    expect(page!.text()).toContain('About 47.4 GB to download.');
   });
 
   it('stands a model for its build on disk when that is not its first build', async () => {
@@ -589,14 +620,14 @@ describe('first model onboarding', () => {
     await waitFor(() => expect(page!.text()).toContain('Model ready'));
   });
 
-  it('co-downloads Inkling-2-Mini DFlash2 on the default onboarding model and still finishes if the companion fails', async () => {
+  it('co-downloads Qwen4-35B-A3B UD-Q6_K and its DFlash2 companion on the 64 GiB default onboarding model and still finishes if the companion fails', async () => {
     const pick = visible.find((item) => item.isDefault === true)!;
     const draft: NonNullable<CatalogItem['draft']> = {
-      label: 'DFlash2',
-      hfRepo: 'incoai/Inkling-2-Mini-DFlash2',
-      sizeGb: 1.0,
+      label: 'Qwen4-35B-A3B DFlash2',
+      hfRepo: 'RadixArk/Qwen4-35B-A3B-Dflash2',
+      sizeGb: 0.79,
       autoInstall: true,
-      slug: 'inkling-2-mini-dflash2',
+      slug: 'qwen4-35b-a3b-dflash2',
       installed: false,
       present: false,
       blockedByForeignDir: false,
@@ -630,20 +661,20 @@ describe('first model onboarding', () => {
       },
     );
     await mount();
-    expect(page!.container.querySelector<HTMLInputElement>('input:checked')?.value).toBe('Inkling-2-Mini');
-    expect(page!.text()).toContain('Includes DFlash2 (1 GB) for faster replies.');
+    expect(page!.container.querySelector<HTMLInputElement>('input:checked')?.value).toBe('Qwen4-35B-A3B');
+    expect(page!.text()).toContain('Includes Qwen4-35B-A3B DFlash2 (0.79 GB) for faster replies.');
 
     await act(async () => button('Download model').click());
     await waitFor(() => expect(listeners.has('pick-build') && listeners.has('pick-draft')).toBe(true));
     expect(calls.filter((call) => call.method === 'POST').map((call) => call.body)).toEqual([
-      { slug: slugOf(pick) },
+      { slug: 'qwen4-35b-a3b-gguf-ud-q6_k' },
       { slug: draft.slug },
     ]);
 
     await act(async () =>
       listeners.get('pick-build')!({ type: 'done', id: 'pick-build', outputDir: `/models/${slugOf(pick)}` }),
     );
-    await waitFor(() => expect(page!.text()).toContain('Getting DFlash2'));
+    await waitFor(() => expect(page!.text()).toContain('Getting Qwen4-35B-A3B DFlash2'));
 
     // Companion draft error must not block finishing onboarding with the installed default model.
     await act(async () =>
@@ -653,8 +684,9 @@ describe('first model onboarding', () => {
     expect(page!.container.querySelector('[role=alert]')).toBeNull();
   });
 
-  it('co-downloads Qwen4-35B-A3B and its autoInstall DFlash2 companion on a darwin host (>=32 GiB)', async () => {
+  it('co-downloads Qwen4-35B-A3B UD-Q4_K_XL and its autoInstall DFlash2 companion on a 32 GiB darwin host', async () => {
     const qwen4 = visible.find((item) => item.label === 'Qwen4-35B-A3B')!;
+    const qwen4Q4 = qwen4.builds.find((build) => build.id === 'UD-Q4_K_XL')!;
     const draft: NonNullable<CatalogItem['draft']> = {
       label: 'Qwen4-35B-A3B DFlash2',
       hfRepo: 'RadixArk/Qwen4-35B-A3B-Dflash2',
@@ -668,7 +700,11 @@ describe('first model onboarding', () => {
       localRevision: null,
     };
     const withDraft = items.map((item) => (item.label === qwen4.label ? { ...item, draft } : item));
-    const buildPresent = withDraft.map((item) => (item.label === qwen4.label ? withPresent(item, true) : item));
+    const buildPresent = withDraft.map((item) =>
+      item.label === qwen4.label
+        ? { ...item, builds: item.builds.map((b) => (b.slug === qwen4Q4.slug ? { ...b, present: true } : b)) }
+        : item,
+    );
     const bothPresent = buildPresent.map((item) =>
       item.label === qwen4.label ? { ...item, draft: { ...draft, present: true, installed: true } } : item,
     );
@@ -681,7 +717,7 @@ describe('first model onboarding', () => {
         '/catalog': sequence({ items: withDraft }, { items: buildPresent }, { items: bothPresent }),
         '/downloads': sequence(
           { jobs: [] },
-          { id: 'qwen4-build', slug: slugOf(qwen4), repo: qwen4.builds[0].hfRepo, kind: 'install' },
+          { id: 'qwen4-build', slug: qwen4Q4.slug, repo: qwen4Q4.hfRepo, kind: 'install' },
           { id: 'qwen4-draft', slug: draft.slug, repo: draft.hfRepo, kind: 'install' },
         ),
         '/downloads/qwen4-build': { cancelled: true, id: 'qwen4-build' },
@@ -698,7 +734,9 @@ describe('first model onboarding', () => {
       },
     );
     await mount();
-    await act(async () => page!.container.querySelector<HTMLInputElement>(`input[value="${qwen4.label}"]`)!.click());
+    expect(page!.container.querySelector<HTMLInputElement>('input:checked')?.value).toBe('Qwen4-35B-A3B');
+    expect(page!.text()).toContain('About 47.4 GB to download.');
+    expect(page!.text()).not.toContain('More builds are on the Models page.');
     expect(page!.text()).toContain('Includes Qwen4-35B-A3B DFlash2 (0.79 GB) for faster replies.');
 
     await act(async () => button('Download model').click());

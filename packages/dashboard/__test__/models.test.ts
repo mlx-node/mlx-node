@@ -28,8 +28,11 @@ import {
   defaultModelsDir,
   deleteLocalModel,
   discoverLocalModels,
+  ggufBuilds,
   holdsModelFiles,
   isDownloaderOwned,
+  isLinkableFile,
+  isModelFileName,
   isModelInstalled,
   isModelPresent,
   locatedState,
@@ -2247,5 +2250,77 @@ describe('catalog blocker: what is in the way, measured without following or ope
     );
     expect(isModelPresent(repoDir)).toBe(false);
     expect(discoverLocalModels(modelsDir).models.map((m) => m.name)).not.toContain('qwen3-split-check');
+  });
+
+  it('recognizes a split GGUF paired with an Engram sidecar while excluding imatrix_unsloth.gguf_file', () => {
+    const SHARD1 = 'Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf';
+    const ENGRAM = 'Qwen4-35B-A3B-engram-Q8_0.gguf_file';
+    const QWEN4_CFG = JSON.stringify({ model_type: 'qwen4_exp' });
+
+    expect(isLinkableFile(`engram/${ENGRAM}`)).toBe(true);
+    expect(isLinkableFile('engram/engram-BF16.GGUF_FILE')).toBe(true);
+    expect(isLinkableFile('imatrix_unsloth.gguf_file')).toBe(false);
+    expect(isLinkableFile('engram/imatrix_unsloth.gguf_file')).toBe(false);
+    expect(isModelFileName(ENGRAM)).toBe(true);
+    expect(isModelFileName('engram-BF16.GGUF_FILE')).toBe(true);
+    expect(isModelFileName('imatrix_unsloth.gguf_file')).toBe(false);
+
+    const plant = (name: string, files: Record<string, string>): string => {
+      const dir = join(modelsDir, name);
+      for (const [rel, body] of Object.entries(files)) {
+        mkdirSync(dirname(join(dir, rel)), { recursive: true });
+        writeFileSync(join(dir, rel), body);
+      }
+      return dir;
+    };
+
+    // Variant shard 1 of 2 + parent engram/ sidecar -> present & build detected.
+    const variantWithParentEngram = plant('qwen4-engram-parent', {
+      'config.json': QWEN4_CFG,
+      [`UD-Q4_K_XL/${SHARD1}`]: 'w',
+      [`engram/${ENGRAM}`]: 'e',
+    });
+    expect(isModelPresent(variantWithParentEngram)).toBe(true);
+    expect(ggufBuilds(variantWithParentEngram, 'qwen4-engram-parent')).toEqual(['UD-Q4_K_XL']);
+
+    // Root shard 1 of 2 + sibling engram/ sidecar -> present & build detected.
+    const rootWithSiblingEngram = plant('qwen4-engram-root', {
+      'config.json': QWEN4_CFG,
+      [SHARD1]: 'w',
+      [`engram/${ENGRAM}`]: 'e',
+    });
+    expect(isModelPresent(rootWithSiblingEngram)).toBe(true);
+    expect(ggufBuilds(rootWithSiblingEngram, 'qwen4-engram-root')).toEqual(['UD-Q4_K_XL']);
+
+    // Engram sidecar alone never certifies an install.
+    const engramOnly = plant('qwen4-engram-only', {
+      'config.json': QWEN4_CFG,
+      [`engram/${ENGRAM}`]: 'e',
+    });
+    expect(isModelPresent(engramOnly)).toBe(false);
+    expect(ggufBuilds(engramOnly, 'qwen4-engram-only')).toEqual([]);
+
+    // Non-engram imatrix_unsloth.gguf_file neither completes a split nor counts as model files.
+    const withImatrix = plant('qwen4-imatrix-only', {
+      'config.json': QWEN4_CFG,
+      [`UD-Q4_K_XL/${SHARD1}`]: 'w',
+      'engram/imatrix_unsloth.gguf_file': 'i',
+    });
+    expect(isModelPresent(withImatrix)).toBe(false);
+    expect(ggufBuilds(withImatrix, 'qwen4-imatrix-only')).toEqual([]);
+    const imatrixLeftover = plant('imatrix-leftover', { 'imatrix_unsloth.gguf_file': 'i' });
+    expect(holdsModelFiles(imatrixLeftover)).toBe(false);
+    const engramLeftover = plant('engram-leftover', { [`engram/${ENGRAM}`]: 'e' });
+    expect(holdsModelFiles(engramLeftover)).toBe(true);
+
+    // Same-tier tie in engram/ fails closed.
+    const tiedEngrams = plant('qwen4-engram-tie', {
+      'config.json': QWEN4_CFG,
+      [`UD-Q4_K_XL/${SHARD1}`]: 'w',
+      'engram/a-engram-Q8_0.gguf_file': 'e1',
+      'engram/b-engram-q8.gguf_file': 'e2',
+    });
+    expect(isModelPresent(tiedEngrams)).toBe(false);
+    expect(ggufBuilds(tiedEngrams, 'qwen4-engram-tie')).toEqual([]);
   });
 });

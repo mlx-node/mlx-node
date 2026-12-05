@@ -60,8 +60,9 @@ inline Dflash2RowsMass merge_masses(Shares shares, uint count) {
 
 // One shard of each row: an online softmax per thread, combined over the
 // group in a fixed order.
-kernel void dflash2_rows_mass(
-    device const float *logits [[buffer(0)]],
+template <typename LogitT>
+kernel void dflash2_rows_mass_impl(
+    device const LogitT *logits [[buffer(0)]],
     device Dflash2RowsMass *masses [[buffer(1)]],
     constant Dflash2RowsParams &params [[buffer(2)]],
     uint group [[threadgroup_position_in_grid]],
@@ -71,14 +72,14 @@ kernel void dflash2_rows_mass(
   threadgroup Dflash2RowsMass group_masses[DFLASH2_ROWS_SHARD_THREADS / 32u];
   const uint row = group / DFLASH2_ROWS_SHARDS;
   const uint shard = group % DFLASH2_ROWS_SHARDS;
-  device const float *values = logits + ulong(row) * params.vocabulary;
+  device const LogitT *values = logits + ulong(row) * params.vocabulary;
   float maximum = -FLT_MAX;
   float sum = 0.0f;
   uint admitted = 0;
   for (uint token = shard * DFLASH2_ROWS_SHARD_THREADS + thread_index;
        token < params.vocabulary;
        token += DFLASH2_ROWS_SHARDS * DFLASH2_ROWS_SHARD_THREADS) {
-    const float value = values[token];
+    const float value = float(values[token]);
     if (!selectable(value))
       continue;
     if (value > maximum) {
@@ -100,6 +101,11 @@ kernel void dflash2_rows_mass(
     masses[group] = merge_masses(group_masses, DFLASH2_ROWS_SHARD_THREADS / 32u);
 }
 
+template [[host_name("dflash2_rows_mass")]] [[kernel]]
+decltype(dflash2_rows_mass_impl<float>) dflash2_rows_mass_impl<float>;
+template [[host_name("dflash2_rows_mass_bf16")]] [[kernel]]
+decltype(dflash2_rows_mass_impl<bfloat>) dflash2_rows_mass_impl<bfloat>;
+
 // A position in the order of the values: the tokens at or before it have a
 // larger key, or the same key and an id at most last. {ROWS_NO_KEY, 0} lies
 // after every token.
@@ -108,8 +114,9 @@ struct OrderBoundary {
   uint last;
 };
 
+template <typename LogitT>
 struct Row {
-  device const float *logits;
+  device const LogitT *logits;
   uint vocabulary;
   float lse;
 
@@ -123,12 +130,14 @@ struct Row {
 // id first, every other token ROWS_NO_KEY.
 struct LogitOrder {
   bool by_logit() const { return true; }
-  uint key(Row, float value, uint) const { return logit_key(value); }
+  template <typename LogitT>
+  uint key(Row<LogitT>, float value, uint) const { return logit_key(value); }
 };
 struct TieOrder {
   uint tied_key;
   bool by_logit() const { return false; }
-  uint key(Row row, float value, uint token) const {
+  template <typename LogitT>
+  uint key(Row<LogitT> row, float value, uint token) const {
     return logit_key(value) == tied_key ? row.vocabulary - token
                                         : ROWS_NO_KEY;
   }
@@ -185,8 +194,8 @@ inline void place_pivots(Order order, Bracket bracket, thread uint *pivots) {
 
 // The count of the selectable tokens whose keys are at least each pivot's,
 // summed per thread in token order and then over the group in a fixed order.
-template <class Order>
-inline void measure_pivots(Row row, Order order, thread const uint *pivots,
+template <typename LogitT, class Order>
+inline void measure_pivots(Row<LogitT> row, Order order, thread const uint *pivots,
                            threadgroup Scratch &scratch, uint thread_index,
                            uint lane, uint simd_group) {
   uint counts[ROWS_PIVOTS];
@@ -196,7 +205,7 @@ inline void measure_pivots(Row row, Order order, thread const uint *pivots,
     lowest = min(lowest, pivots[pivot]);
   }
   for (uint token = thread_index; token < row.vocabulary; token += ROWS_THREADS) {
-    const float raw = row.logits[token];
+    const float raw = float(row.logits[token]);
     if (!selectable(raw))
       continue;
     const uint key = order.key(row, raw - row.lse, token);
@@ -222,8 +231,8 @@ inline void measure_pivots(Row row, Order order, thread const uint *pivots,
 
 // Narrows the bracket until a group can gather every token from lo up, or
 // it holds a single key.
-template <class Order>
-inline Bracket narrow(Row row, Order order, Bracket bracket, uint target,
+template <typename LogitT, class Order>
+inline Bracket narrow(Row<LogitT> row, Order order, Bracket bracket, uint target,
                       threadgroup Scratch &scratch, uint thread_index,
                       uint lane, uint simd_group) {
   while (bracket.lo_count > ROWS_THREADS && bracket.hi - bracket.lo > 1) {
@@ -251,14 +260,14 @@ inline Bracket narrow(Row row, Order order, Bracket bracket, uint target,
 // Gathers the selectable tokens at or before the floor whose order keys are
 // at least lo, at most one per thread, and leaves them in the scratch in
 // order (key descending, id ascending). Returns their count.
-template <class Order>
-inline uint gather(Row row, Order order, uint lo, OrderBoundary floor,
+template <typename LogitT, class Order>
+inline uint gather(Row<LogitT> row, Order order, uint lo, OrderBoundary floor,
                    threadgroup Scratch &scratch, uint thread_index) {
   if (thread_index == 0)
     atomic_store_explicit(&scratch.gathered, 0u, memory_order_relaxed);
   threadgroup_barrier(mem_flags::mem_threadgroup);
   for (uint token = thread_index; token < row.vocabulary; token += ROWS_THREADS) {
-    const float raw = row.logits[token];
+    const float raw = float(row.logits[token]);
     if (!selectable(raw))
       continue;
     const float value = raw - row.lse;
@@ -372,7 +381,9 @@ inline void decide_row(uint count, uint row_index,
   for (uint index = 0; index < count; ++index)
     scratch.weights[index] /= total;
 
-  const bool drafted = row_index < params.drafted_rows;
+  const bool drafted = row_index < params.drafted_rows &&
+                       ((params.filters & DFLASH2_ROWS_BONUS_SENTINEL) == 0u ||
+                        draft_ids[row_index] >= 0);
   device const int *candidates =
       candidate_ids + ulong(row_index) * params.candidates;
   device const float *probabilities =
@@ -429,8 +440,9 @@ inline void decide_row(uint count, uint row_index,
 }
 
 // One group per row.
-kernel void dflash2_rows_select(
-    device const float *logits [[buffer(0)]],
+template <typename LogitT>
+kernel void dflash2_rows_select_impl(
+    device const LogitT *logits [[buffer(0)]],
     device const Dflash2RowsMass *masses [[buffer(1)]],
     device const int *draft_ids [[buffer(2)]],
     device const int *candidate_ids [[buffer(3)]],
@@ -445,8 +457,8 @@ kernel void dflash2_rows_select(
   threadgroup Scratch scratch;
   const Dflash2RowsMass merged = merge_masses(
       masses + ulong(row_index) * DFLASH2_ROWS_SHARDS, DFLASH2_ROWS_SHARDS);
-  const Row row{logits + ulong(row_index) * params.vocabulary, params.vocabulary,
-                merged.maximum + log(merged.sum)};
+  const Row<LogitT> row{logits + ulong(row_index) * params.vocabulary,
+                        params.vocabulary, merged.maximum + log(merged.sum)};
   const OrderBoundary all{ROWS_NO_KEY, 0};
   uint count = 0;
   if (merged.admitted > 0 && merged.admitted <= params.top_k) {
@@ -488,6 +500,11 @@ kernel void dflash2_rows_select(
   decide_row(count, row_index, draft_ids, candidate_ids, candidate_probabilities,
              uniforms[row_index], record, params, scratch);
 }
+
+template [[host_name("dflash2_rows_select")]] [[kernel]]
+decltype(dflash2_rows_select_impl<float>) dflash2_rows_select_impl<float>;
+template [[host_name("dflash2_rows_select_bf16")]] [[kernel]]
+decltype(dflash2_rows_select_impl<bfloat>) dflash2_rows_select_impl<bfloat>;
 
 // ---------------------------------------------------------------------------
 // Full-vocabulary (top_k == 0) path: up to V = 1 << 24 without sorting the
@@ -549,8 +566,9 @@ inline FullRowMeta load_full_row_meta(device const Dflash2RowsMass *masses,
   return {merged.maximum, lse, peak, 1u, rule};
 }
 
+template <typename LogitT>
 struct FullRow {
-  device const float *logits;
+  device const LogitT *logits;
   uint vocabulary;
   FullRowMeta meta;
   float inverse_temperature;
@@ -631,7 +649,8 @@ inline void place_pivots_asc(AscBracket bracket, thread uint *pivots) {
 // Count and temperature-1 probability mass of selectable tokens with key < pivot
 // for each pivot in [bracket.lo, bracket.hi), adding onto bracket.lo_count /
 // bracket.lo_mass in a fixed reduction order.
-inline void measure_pivots_below(Row row, AscBracket bracket,
+template <typename LogitT>
+inline void measure_pivots_below(Row<LogitT> row, AscBracket bracket,
                                  thread const uint *pivots,
                                  threadgroup FullSearchScratch &scratch,
                                  uint thread_index, uint lane,
@@ -645,7 +664,7 @@ inline void measure_pivots_below(Row row, AscBracket bracket,
     highest = max(highest, pivots[pivot]);
   }
   for (uint token = thread_index; token < row.vocabulary; token += ROWS_THREADS) {
-    const float raw = row.logits[token];
+    const float raw = float(row.logits[token]);
     if (!selectable(raw))
       continue;
     const float lp = raw - row.lse;
@@ -681,7 +700,8 @@ inline void measure_pivots_below(Row row, AscBracket bracket,
   threadgroup_barrier(mem_flags::mem_threadgroup);
 }
 
-inline AscBracket narrow_asc(Row row, AscBracket bracket, float threshold,
+template <typename LogitT>
+inline AscBracket narrow_asc(Row<LogitT> row, AscBracket bracket, float threshold,
                              threadgroup FullSearchScratch &scratch,
                              uint thread_index, uint lane, uint simd_group) {
   while (bracket.hi_count - bracket.lo_count > ROWS_THREADS &&
@@ -712,7 +732,8 @@ inline AscBracket narrow_asc(Row row, AscBracket bracket, float threshold,
 
 // Finds the 0-indexed `drop`-th smallest token id among the `ties` selectable
 // tokens with `logit_key(raw - row.lse) == cut_key` (0 < drop < ties).
-inline uint find_kth_tied_id(Row row, uint cut_key, uint ties, uint drop,
+template <typename LogitT>
+inline uint find_kth_tied_id(Row<LogitT> row, uint cut_key, uint ties, uint drop,
                              threadgroup FullSearchScratch &scratch,
                              uint thread_index, uint lane, uint simd_group) {
   uint id_lo = 0u;
@@ -732,7 +753,7 @@ inline uint find_kth_tied_id(Row row, uint cut_key, uint ties, uint drop,
     }
     for (uint token = id_lo + thread_index; token < highest;
          token += ROWS_THREADS) {
-      const float raw = row.logits[token];
+      const float raw = float(row.logits[token]);
       if (!selectable(raw) || logit_key(raw - row.lse) != cut_key)
         continue;
       for (uint pivot = 0; pivot < ROWS_PIVOTS; ++pivot)
@@ -770,7 +791,7 @@ inline uint find_kth_tied_id(Row row, uint cut_key, uint ties, uint drop,
     atomic_store_explicit(&scratch.gathered, 0u, memory_order_relaxed);
   threadgroup_barrier(mem_flags::mem_threadgroup);
   for (uint token = id_lo + thread_index; token < id_hi; token += ROWS_THREADS) {
-    const float raw = row.logits[token];
+    const float raw = float(row.logits[token]);
     if (!selectable(raw) || logit_key(raw - row.lse) != cut_key)
       continue;
     const uint slot =
@@ -802,8 +823,9 @@ inline uint find_kth_tied_id(Row row, uint cut_key, uint ties, uint drop,
 
 // One group per row: computes the exact kept-token Dflash2RowsRule for
 // top_k == 0 when top_p < 1.0 or min_p > 1.0.
-kernel void dflash2_rows_full_search(
-    device const float *logits [[buffer(0)]],
+template <typename LogitT>
+kernel void dflash2_rows_full_search_impl(
+    device const LogitT *logits [[buffer(0)]],
     device const Dflash2RowsMass *masses [[buffer(1)]],
     device Dflash2RowsRule *rules [[buffer(2)]],
     constant Dflash2RowsParams &params [[buffer(3)]],
@@ -820,8 +842,8 @@ kernel void dflash2_rows_full_search(
       rules[row_index] = {ROWS_ABOVE_ALL_KEY, 0u, 0u, 0u};
     return;
   }
-  const Row row{logits + ulong(row_index) * params.vocabulary, params.vocabulary,
-                lse};
+  const Row<LogitT> row{logits + ulong(row_index) * params.vocabulary,
+                        params.vocabulary, lse};
   const float max_lp = merged.maximum - lse;
   const uint max_key = logit_key(max_lp);
   Dflash2RowsRule cut{ROWS_NO_KEY, 0u, 0xffffffffu, 0u};
@@ -838,7 +860,7 @@ kernel void dflash2_rows_full_search(
       threadgroup_barrier(mem_flags::mem_threadgroup);
       for (uint token = thread_index; token < row.vocabulary;
            token += ROWS_THREADS) {
-        const float raw = row.logits[token];
+        const float raw = float(row.logits[token]);
         if (!selectable(raw))
           continue;
         const uint key = logit_key(raw - row.lse);
@@ -936,7 +958,7 @@ kernel void dflash2_rows_full_search(
       uint best = ROWS_NO_TOKEN;
       for (uint token = thread_index; token < row.vocabulary;
            token += ROWS_THREADS) {
-        const float raw = row.logits[token];
+        const float raw = float(row.logits[token]);
         if (!selectable(raw))
           continue;
         const uint key = logit_key(raw - row.lse);
@@ -964,10 +986,16 @@ kernel void dflash2_rows_full_search(
     rules[row_index] = cut;
 }
 
+template [[host_name("dflash2_rows_full_search")]] [[kernel]]
+decltype(dflash2_rows_full_search_impl<float>) dflash2_rows_full_search_impl<float>;
+template [[host_name("dflash2_rows_full_search_bf16")]] [[kernel]]
+decltype(dflash2_rows_full_search_impl<bfloat>) dflash2_rows_full_search_impl<bfloat>;
+
 // DFLASH2_ROWS_FULL_GROUPS groups per row (256 simdgroups = 256 ranges per
 // row): each simdgroup reduces one contiguous token range in fixed order.
-kernel void dflash2_rows_full_ranges(
-    device const float *logits [[buffer(0)]],
+template <typename LogitT>
+kernel void dflash2_rows_full_ranges_impl(
+    device const LogitT *logits [[buffer(0)]],
     device const Dflash2RowsMass *masses [[buffer(1)]],
     device const Dflash2RowsRule *rules [[buffer(2)]],
     device Dflash2RowsRange *ranges [[buffer(3)]],
@@ -983,8 +1011,9 @@ kernel void dflash2_rows_full_ranges(
     shared_meta = load_full_row_meta(masses, rules, row_index, params);
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  const FullRow row{logits + ulong(row_index) * params.vocabulary,
-                    params.vocabulary, shared_meta, params.inverse_temperature};
+  const FullRow<LogitT> row{logits + ulong(row_index) * params.vocabulary,
+                            params.vocabulary, shared_meta,
+                            params.inverse_temperature};
   const uint range_tokens = full_range_tokens(params.vocabulary);
   const uint own = slice * ROWS_SIMDGROUPS + simd_group;
   const uint begin = min(own * range_tokens, params.vocabulary);
@@ -1002,7 +1031,7 @@ kernel void dflash2_rows_full_ranges(
     if (token >= finish)
       break;
     float weight = 0.0f;
-    if (row.is_kept(row.logits[token], token, weight)) {
+    if (row.is_kept(float(row.logits[token]), token, weight)) {
       ++kept;
       if (weight > 0.0f) {
         const float y = weight - comp;
@@ -1032,6 +1061,11 @@ kernel void dflash2_rows_full_ranges(
   }
 }
 
+template [[host_name("dflash2_rows_full_ranges")]] [[kernel]]
+decltype(dflash2_rows_full_ranges_impl<float>) dflash2_rows_full_ranges_impl<float>;
+template [[host_name("dflash2_rows_full_ranges_bf16")]] [[kernel]]
+decltype(dflash2_rows_full_ranges_impl<bfloat>) dflash2_rows_full_ranges_impl<bfloat>;
+
 struct FullFinalizeScratch {
   FullRowMeta meta;
   float range_weights[DFLASH2_ROWS_FULL_RANGES];
@@ -1057,8 +1091,9 @@ struct FullFinalizeScratch {
 // draft token's target & draft probabilities and deduplicated candidate
 // residuals, picks the winning token or range, and walks the single winning
 // range with simdgroup 0.
-kernel void dflash2_rows_full_finalize(
-    device const float *logits [[buffer(0)]],
+template <typename LogitT>
+kernel void dflash2_rows_full_finalize_impl(
+    device const LogitT *logits [[buffer(0)]],
     device const Dflash2RowsMass *masses [[buffer(1)]],
     device const Dflash2RowsRule *rules [[buffer(2)]],
     device const Dflash2RowsRange *ranges [[buffer(3)]],
@@ -1085,8 +1120,9 @@ kernel void dflash2_rows_full_finalize(
   scratch.range_best_id[thread_index] = measured.best_id;
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  const FullRow row{logits + ulong(row_index) * params.vocabulary,
-                    params.vocabulary, scratch.meta, params.inverse_temperature};
+  const FullRow<LogitT> row{logits + ulong(row_index) * params.vocabulary,
+                            params.vocabulary, scratch.meta,
+                            params.inverse_temperature};
   const uint range_tokens = full_range_tokens(params.vocabulary);
 
   if (thread_index == 0) {
@@ -1124,7 +1160,9 @@ kernel void dflash2_rows_full_finalize(
       scratch.empty = true;
     } else {
       scratch.empty = false;
-      const bool drafted = row_index < params.drafted_rows;
+      const bool drafted = row_index < params.drafted_rows &&
+                           ((params.filters & DFLASH2_ROWS_BONUS_SENTINEL) == 0u ||
+                            draft_ids[row_index] >= 0);
       const float uniform = uniforms[row_index];
       float target_weight = uniform * total;
       bool need_range_walk = true;
@@ -1137,7 +1175,7 @@ kernel void dflash2_rows_full_finalize(
         const int draft = draft_ids[row_index];
         if (draft >= 0 && uint(draft) < params.vocabulary) {
           float w = 0.0f;
-          row.is_kept(row.logits[uint(draft)], uint(draft), w);
+          row.is_kept(float(row.logits[uint(draft)]), uint(draft), w);
           scratch.target_probability = w / total;
         }
         scratch.draft_probability = candidate_probability(
@@ -1165,7 +1203,7 @@ kernel void dflash2_rows_full_finalize(
             continue;
           const uint token = uint(id);
           float w = 0.0f;
-          row.is_kept(row.logits[token], token, w);
+          row.is_kept(float(row.logits[token]), token, w);
           if (w > 0.0f) {
             const uint r = token / range_tokens;
             scratch.range_weights[r] = max(scratch.range_weights[r] - w, 0.0f);
@@ -1276,7 +1314,7 @@ kernel void dflash2_rows_full_finalize(
       }
       float weight = 0.0f;
       if (token < walk_finish && !excluded)
-        row.is_kept(row.logits[token], token, weight);
+        row.is_kept(float(row.logits[token]), token, weight);
       last = max(last, simd_max(weight > 0.0f ? token + 1u : 0u));
       const float prefix = simd_prefix_inclusive_sum(weight);
       const uint hit =
@@ -1309,6 +1347,11 @@ kernel void dflash2_rows_full_finalize(
       scratch.drawn_token == ROWS_NO_TOKEN ? -1.0f : float(scratch.drawn_token);
   record[3] = float(scratch.kept_count);
 }
+
+template [[host_name("dflash2_rows_full_finalize")]] [[kernel]]
+decltype(dflash2_rows_full_finalize_impl<float>) dflash2_rows_full_finalize_impl<float>;
+template [[host_name("dflash2_rows_full_finalize_bf16")]] [[kernel]]
+decltype(dflash2_rows_full_finalize_impl<bfloat>) dflash2_rows_full_finalize_impl<bfloat>;
 
 // ---------------------------------------------------------------------------
 // Exact multi-child VerifyTree rejection sampling without replacement
@@ -1362,8 +1405,9 @@ inline bool tree_reject_candidates(
 }
 
 // One 1024-thread group per tree row for top_k in 1..=256.
-kernel void dflash2_rows_tree_select(
-    device const float *logits [[buffer(0)]],
+template <typename LogitT>
+kernel void dflash2_rows_tree_select_impl(
+    device const LogitT *logits [[buffer(0)]],
     device const Dflash2RowsMass *masses [[buffer(1)]],
     device const int *candidate_ids [[buffer(2)]],
     device const float *candidate_probabilities [[buffer(3)]],
@@ -1379,8 +1423,8 @@ kernel void dflash2_rows_tree_select(
   threadgroup Scratch scratch;
   const Dflash2RowsMass merged = merge_masses(
       masses + ulong(row_index) * DFLASH2_ROWS_SHARDS, DFLASH2_ROWS_SHARDS);
-  const Row row{logits + ulong(row_index) * params.vocabulary, params.vocabulary,
-                merged.maximum + log(merged.sum)};
+  const Row<LogitT> row{logits + ulong(row_index) * params.vocabulary,
+                        params.vocabulary, merged.maximum + log(merged.sum)};
   const OrderBoundary all{ROWS_NO_KEY, 0};
   uint count = 0;
   if (merged.admitted > 0 && merged.admitted <= params.top_k) {
@@ -1582,12 +1626,18 @@ kernel void dflash2_rows_tree_select(
   drawn_tokens[row_index] = int(token);
 }
 
+template [[host_name("dflash2_rows_tree_select")]] [[kernel]]
+decltype(dflash2_rows_tree_select_impl<float>) dflash2_rows_tree_select_impl<float>;
+template [[host_name("dflash2_rows_tree_select_bf16")]] [[kernel]]
+decltype(dflash2_rows_tree_select_impl<bfloat>) dflash2_rows_tree_select_impl<bfloat>;
+
 // One 256-thread group per tree row for top_k == 0 (full vocabulary): reuses
 // `dflash2_rows_mass`, optional `dflash2_rows_full_search`, and
 // `dflash2_rows_full_ranges`, performs exact 4-child rejection sampling without
 // replacement, and walks the single winning range in simdgroup 0 if needed.
-kernel void dflash2_rows_tree_finalize(
-    device const float *logits [[buffer(0)]],
+template <typename LogitT>
+kernel void dflash2_rows_tree_finalize_impl(
+    device const LogitT *logits [[buffer(0)]],
     device const Dflash2RowsMass *masses [[buffer(1)]],
     device const Dflash2RowsRule *rules [[buffer(2)]],
     device const Dflash2RowsRange *ranges [[buffer(3)]],
@@ -1615,8 +1665,9 @@ kernel void dflash2_rows_tree_finalize(
   scratch.range_best_id[thread_index] = measured.best_id;
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  const FullRow row{logits + ulong(row_index) * params.vocabulary,
-                    params.vocabulary, scratch.meta, params.inverse_temperature};
+  const FullRow<LogitT> row{logits + ulong(row_index) * params.vocabulary,
+                            params.vocabulary, scratch.meta,
+                            params.inverse_temperature};
   const uint range_tokens = full_range_tokens(params.vocabulary);
 
   if (thread_index == 0) {
@@ -1688,7 +1739,7 @@ kernel void dflash2_rows_tree_finalize(
             continue;
           const uint token = uint(id);
           float w = 0.0f;
-          row.is_kept(row.logits[token], token, w);
+          row.is_kept(float(row.logits[token]), token, w);
           if (w > 0.0f) {
             const uint r = token / range_tokens;
             scratch.range_weights[r] = max(scratch.range_weights[r] - w, 0.0f);
@@ -1802,7 +1853,7 @@ kernel void dflash2_rows_tree_finalize(
       }
       float weight = 0.0f;
       if (token < walk_finish && !excluded)
-        row.is_kept(row.logits[token], token, weight);
+        row.is_kept(float(row.logits[token]), token, weight);
       last = max(last, simd_max(weight > 0.0f ? token + 1u : 0u));
       const float prefix = simd_prefix_inclusive_sum(weight);
       const uint hit =
@@ -1826,3 +1877,8 @@ kernel void dflash2_rows_tree_finalize(
           ? -1
           : int(scratch.drawn_token);
 }
+
+template [[host_name("dflash2_rows_tree_finalize")]] [[kernel]]
+decltype(dflash2_rows_tree_finalize_impl<float>) dflash2_rows_tree_finalize_impl<float>;
+template [[host_name("dflash2_rows_tree_finalize_bf16")]] [[kernel]]
+decltype(dflash2_rows_tree_finalize_impl<bfloat>) dflash2_rows_tree_finalize_impl<bfloat>;

@@ -233,11 +233,33 @@ fn check_tokenizer_tags(tokenizer: &Qwen3Tokenizer) -> Result<()> {
     Ok(())
 }
 
+/// Zero-copy representation of `Inner`'s cached token history frontier.
+///
+/// Most decode/verify/switch transitions match `decoder.history` (or a parked
+/// `rows[&seq].history`) verbatim; storing only a prefix length avoids cloning
+/// multi-kilobyte `Vec<u32>` buffers on every `activate_row`, `commit_mtp`,
+/// `save_cache_state`, and `save_paged_history`.
+enum SavedHistory {
+    /// First `len` tokens of `self.decoder.history`.
+    DecoderPrefix(usize),
+    /// First `len` tokens of `self.rows[&seq].history` (after parking a row).
+    ParkedSeq { seq: u32, len: usize },
+    /// Standalone history detached from live decoder/parked state
+    /// (`replace_cached_token_history`, `install_owner_state`, `execute_chat_barrier`).
+    Override(Vec<u32>),
+}
+
+impl Default for SavedHistory {
+    fn default() -> Self {
+        Self::DecoderPrefix(0)
+    }
+}
+
 struct Inner {
     decoder: decoder::Decoder,
     tokenizer: Arc<Qwen3Tokenizer>,
     defaults: ModelGenerationDefaults,
-    saved_history: Vec<u32>,
+    saved_history: SavedHistory,
     rows: std::collections::HashMap<u32, decoder::DecoderState>,
     row_access_seq: u64,
     row_last_used: std::collections::HashMap<u32, u64>,
@@ -796,7 +818,7 @@ impl ChatBackend for Inner {
             .then(|| self.decoder.context_window.min(u32::MAX as usize) as u32)
     }
     fn cached_token_history(&self) -> &[u32] {
-        &self.saved_history
+        self.saved_history_slice()
     }
     fn reset_caches(&mut self, scope: ResetScope) -> Result<()> {
         if let Some(adapter) = &mut self.decoder.paged {
@@ -835,14 +857,14 @@ impl ChatBackend for Inner {
             }
         }
         self.decoder.reset();
-        self.saved_history.clear();
+        self.clear_saved_history();
         Ok(())
     }
     fn verify_cache_prefix(&self, tokens: &[u32], reuse: bool) -> usize {
-        let h = &self.saved_history;
+        let h = self.saved_history_slice();
         if reuse
             && !h.is_empty()
-            && self.decoder.history == *h
+            && self.decoder.history == h
             && tokens.len() > h.len()
             && tokens.starts_with(h)
         {
@@ -853,10 +875,10 @@ impl ChatBackend for Inner {
     }
     fn save_cache_state(&mut self, args: SaveStateArgs<'_>) {
         if args.reuse_cache {
-            self.saved_history = self.decoder.history.clone();
+            self.sync_saved_history_from_decoder();
         } else {
             self.decoder.reset();
-            self.saved_history.clear();
+            self.clear_saved_history();
         }
     }
     fn eval_caches(&self) -> Result<()> {
@@ -1353,8 +1375,11 @@ impl Qwen4ExpModel {
                     }
                     _ => (Vec::new(), Vec::new()),
                 };
-                let defaults =
+                let mut defaults =
                     crate::engine::persistence::parse_generation_defaults(Path::new(&assets));
+                if weights.gguf {
+                    gguf::fill_generation_defaults(&weights.metadata, &mut defaults);
+                }
                 let margin = load_plan::host_margin();
                 let base_inventory = weights.load_inventory(&config, supports_images)?;
                 let cand_inventory = if checkpoint_has_mtp {
@@ -1614,13 +1639,17 @@ impl Qwen4ExpModel {
                                             .is_some_and(|plan| {
                                                 load_plan::check_context(LABEL, &plan, max_context)
                                                     .is_ok()
+                                                    && plan.pool.is_some()
                                                     && match (
                                                         base_window,
                                                         plan.pool.map(|p| p.lane.window.maximum()),
                                                     ) {
                                                         (Some(base_w), Some(q4_w)) => {
-                                                            q4_w >= base_w
+                                                            load_plan::q4_draft_head_preserves_window(
+                                                                base_w, q4_w,
+                                                            )
                                                         }
+                                                        (Some(_), None) => false,
                                                         _ => true,
                                                     }
                                             });
@@ -1756,7 +1785,7 @@ impl Qwen4ExpModel {
                     decoder,
                     tokenizer,
                     defaults,
-                    saved_history: Vec::new(),
+                    saved_history: SavedHistory::default(),
                     rows: std::collections::HashMap::new(),
                     row_access_seq: 0,
                     row_last_used: std::collections::HashMap::new(),

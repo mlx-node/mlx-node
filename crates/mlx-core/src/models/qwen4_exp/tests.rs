@@ -2839,7 +2839,7 @@ fn inner_over(mut decoder: decoder::Decoder, vision: media::Vision, has_mtp: boo
         decoder,
         tokenizer,
         defaults: Default::default(),
-        saved_history: Vec::new(),
+        saved_history: SavedHistory::default(),
         rows: Default::default(),
         row_access_seq: 0,
         row_last_used: Default::default(),

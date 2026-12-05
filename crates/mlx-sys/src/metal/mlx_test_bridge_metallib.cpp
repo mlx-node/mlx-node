@@ -252,9 +252,10 @@ extern "C" bool mlx_test_bridge_metallib_check(const char *family,
           "qwen4_small_dense_bf16_out_bf16",
           "qwen4_small_dense_bf16_out_f32",
           "qwen4_stream_mean_bf16",
-          // qwen4_dense_nax.metal (3)
+          // qwen4_dense_nax.metal (4)
           "qwen4_q8_nax_m8",
           "qwen4_q8_nax_m16",
+          "qwen4_q8_sym_nax_m16",
           "qwen4_q8_nax_split_reduce",
           // qwen4_lm_head.metal (5)
           "qwen4_lm_head_argmax_stage2",

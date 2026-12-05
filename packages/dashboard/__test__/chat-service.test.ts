@@ -972,6 +972,75 @@ describe('Chat service — engine facts and unload', () => {
     }
   });
 
+  it('sizes a split GGUF paired with a standalone Engram sidecar and ignores imatrix or tied engrams', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'mlx-chat-engram-'));
+    const SHARD1 = 'Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf';
+    const ENGRAM = 'Qwen4-35B-A3B-engram-Q8_0.gguf_file';
+
+    // Variant shard 1 + parent engram/ sidecar.
+    const parentRepo = join(dir, 'parent-engram');
+    mkdirSync(join(parentRepo, 'UD-Q4_K_XL'), { recursive: true });
+    mkdirSync(join(parentRepo, 'engram'), { recursive: true });
+    const parentShard1 = join(parentRepo, 'UD-Q4_K_XL', SHARD1);
+    writeFileSync(parentShard1, 'x'.repeat(250));
+    writeFileSync(join(parentRepo, 'engram', ENGRAM), 'e'.repeat(175));
+    writeFileSync(join(parentRepo, 'engram', 'imatrix_unsloth.gguf_file'), 'i'.repeat(999));
+
+    // Sibling engram/ takes precedence over parent engram/.
+    const siblingRepo = join(dir, 'sibling-engram');
+    mkdirSync(join(siblingRepo, 'UD-Q4_K_XL', 'engram'), { recursive: true });
+    mkdirSync(join(siblingRepo, 'engram'), { recursive: true });
+    const siblingShard1 = join(siblingRepo, 'UD-Q4_K_XL', SHARD1);
+    writeFileSync(siblingShard1, 'x'.repeat(200));
+    writeFileSync(join(siblingRepo, 'UD-Q4_K_XL', 'engram', 'Qwen4-35B-A3B-engram-IQ4_NL.gguf_file'), 'e'.repeat(80));
+    writeFileSync(join(siblingRepo, 'engram', 'Qwen4-35B-A3B-engram-BF16.gguf_file'), 'e'.repeat(400));
+
+    // Only imatrix_unsloth.gguf_file -> null.
+    const imatrixRepo = join(dir, 'imatrix-only');
+    mkdirSync(join(imatrixRepo, 'UD-Q4_K_XL'), { recursive: true });
+    mkdirSync(join(imatrixRepo, 'engram'), { recursive: true });
+    const imatrixShard1 = join(imatrixRepo, 'UD-Q4_K_XL', SHARD1);
+    writeFileSync(imatrixShard1, 'x'.repeat(100));
+    writeFileSync(join(imatrixRepo, 'engram', 'imatrix_unsloth.gguf_file'), 'i'.repeat(50));
+
+    // Tied same-tier engrams -> null.
+    const tiedRepo = join(dir, 'tied-engram');
+    mkdirSync(join(tiedRepo, 'UD-Q4_K_XL'), { recursive: true });
+    mkdirSync(join(tiedRepo, 'engram'), { recursive: true });
+    const tiedShard1 = join(tiedRepo, 'UD-Q4_K_XL', SHARD1);
+    writeFileSync(tiedShard1, 'x'.repeat(100));
+    writeFileSync(join(tiedRepo, 'engram', 'a-engram-Q8_0.gguf_file'), 'e'.repeat(50));
+    writeFileSync(join(tiedRepo, 'engram', 'b-engram-q8.gguf_file'), 'e'.repeat(60));
+
+    const at = (id: string, path: string) => ({
+      name: id,
+      path,
+      base: 'Qwen4-35B-A3B',
+      variant: id,
+      format: 'gguf' as const,
+    });
+    const fake = fakeService('chat-basic', {
+      mutate: scripted,
+      endpointModels: [
+        at('parent', parentShard1),
+        at('sibling', siblingShard1),
+        at('imatrix', imatrixShard1),
+        at('tied', tiedShard1),
+      ],
+    });
+    try {
+      expect((await fake.service.state()).models.map(({ id, sizeBytes }) => ({ id, sizeBytes }))).toEqual([
+        { id: 'parent', sizeBytes: 425 },
+        { id: 'sibling', sizeBytes: 280 },
+        { id: 'imatrix', sizeBytes: null },
+        { id: 'tied', sizeBytes: null },
+      ]);
+    } finally {
+      await fake.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('matches recommended catalog metadata for a 2-level nested GGUF path under its catalog repo folder', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'mlx-chat-nested-catalog-'));
     const nested = join(dir, 'qwen3.8-27b-gguf', 'UD-Q4_K_XL');
@@ -997,7 +1066,7 @@ describe('Chat service — engine facts and unload', () => {
       const matched = state.models.find((m) => m.id === 'custom-split')!;
       const unmatched = state.models.find((m) => m.id === 'other-local')!;
       expect(matched.recommended).toBe(true);
-      expect(matched.recommendedOrder).toBe(1);
+      expect(matched.recommendedOrder).toBe(process.platform === 'darwin' ? 2 : 1);
       expect(typeof matched.description).toBe('string');
       expect(matched.description!.length).toBeGreaterThan(0);
       expect(unmatched.recommended).toBeUndefined();

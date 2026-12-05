@@ -1121,12 +1121,14 @@ pub(crate) fn submit_sampled_tree_rows(
     let residual_uniforms_host: Vec<f32> = (0..rows).map(|_| rng.random::<f32>()).collect();
 
     let logits_2d = logits.reshape(&[rows as i64, vocab])?;
-    let logits_arg =
-        if crate::accelerator::cuda_ops_available() && logits_2d.dtype()? == DType::BFloat16 {
-            logits_2d
-        } else {
-            logits_2d.astype(DType::Float32)?
-        };
+    let logits_arg = if (crate::accelerator::metal_ops_available()
+        || crate::accelerator::cuda_ops_available())
+        && logits_2d.dtype()? == DType::BFloat16
+    {
+        logits_2d
+    } else {
+        logits_2d.astype(DType::Float32)?
+    };
     let cand_ids_arr = MxArray::from_int32(
         &sampled_tree.candidate_ids,
         &[rows as i64, cand_width as i64],
@@ -2681,6 +2683,101 @@ mod tests {
                 }
             }
             assert_chi_square_matches(&counts, &expected, &format!("metal_subnormal_rest_{label}"));
+        }
+    }
+
+    #[test]
+    fn bf16_sampled_tree_rows_matches_float32_bit_for_bit() {
+        use rand::SeedableRng;
+        if !crate::accelerator::metal_ops_available()
+            || !unsafe { mlx_sys::mlx_dflash2_sampled_tree_supported() }
+        {
+            return;
+        }
+        const VOCAB: usize = 1024;
+        const ROWS: usize = 8;
+        let mut raw = vec![0.0f32; ROWS * VOCAB];
+        let mut s = 0x73EE_BF16u64;
+        let mut next = || -> f32 {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            ((s >> 40) as f32 / (1u32 << 24) as f32) * 6.0 - 3.0
+        };
+        for r in 0..ROWS {
+            for v in 0..VOCAB {
+                raw[r * VOCAB + v] = next();
+            }
+            raw[r * VOCAB + r * 11 + 2] = 7.5;
+            raw[r * VOCAB + r * 11 + 5] = 7.5;
+        }
+        let logits_bf16 = MxArray::from_float32(&raw, &[ROWS as i64, VOCAB as i64])
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+        let logits_f32 = logits_bf16.astype(DType::Float32).unwrap();
+        MxArray::eval_arrays(&[&logits_bf16, &logits_f32]).unwrap();
+
+        let st = SampledVerifyTree {
+            tree: VerifyTree::from_chain(&[0u32; ROWS]).unwrap(),
+            candidates_width: 4,
+            candidate_ids: (0..ROWS)
+                .flat_map(|r| {
+                    [
+                        (r * 11 + 2) as i32,
+                        (r * 11 + 5) as i32,
+                        (r * 11 + 9) as i32,
+                        -1,
+                    ]
+                })
+                .collect(),
+            candidate_probs: [0.35f32, 0.25, 0.15, 0.0].repeat(ROWS),
+            child_draws: (0..ROWS)
+                .flat_map(|r| {
+                    if r % 2 == 0 {
+                        [0i32, 1, 2, SAMPLED_TREE_NO_DRAW]
+                    } else {
+                        [SAMPLED_TREE_NO_DRAW; 4]
+                    }
+                })
+                .collect(),
+        };
+
+        for (label, cfg) in [
+            (
+                "top_k",
+                SamplingConfig {
+                    temperature: Some(0.8),
+                    top_k: Some(32),
+                    top_p: Some(0.92),
+                    min_p: Some(0.05),
+                },
+            ),
+            (
+                "full_vocab",
+                SamplingConfig {
+                    temperature: Some(0.9),
+                    top_k: Some(0),
+                    top_p: Some(0.9),
+                    min_p: Some(0.04),
+                },
+            ),
+        ] {
+            let mut rng_bf16 = rand::rngs::StdRng::seed_from_u64(0x9876_5432);
+            let mut rng_f32 = rand::rngs::StdRng::seed_from_u64(0x9876_5432);
+            let got_bf16 = submit_sampled_tree_rows(&logits_bf16, &st, cfg, &mut rng_bf16)
+                .unwrap()
+                .to_int32()
+                .unwrap();
+            let got_f32 = submit_sampled_tree_rows(&logits_f32, &st, cfg, &mut rng_f32)
+                .unwrap()
+                .to_int32()
+                .unwrap();
+            assert_eq!(
+                got_bf16.as_ref(),
+                got_f32.as_ref(),
+                "BF16 vs F32 sampled_tree_rows diverged for {label}"
+            );
         }
     }
 }

@@ -4591,6 +4591,11 @@ unsafe extern "C" {
         scales: *mut mlx_array,
         biases: *mut mlx_array,
     ) -> *mut mlx_array;
+    pub fn mlx_qwen4_dense_sym_nax(
+        x: *mut mlx_array,
+        weight: *mut mlx_array,
+        scales: *mut mlx_array,
+    ) -> *mut mlx_array;
     /// Row-batched twins of the single-row decode kernels: `x` is `[1, R, K]`
     /// with `R` in `1..=16`, every row's weight read is shared, and row `j`
     /// carries the bits of the single-row entry on row `j` alone.
@@ -4758,6 +4763,21 @@ unsafe extern "C" {
     /// kernels do not launch on, or a shape, dtype or `top_k` outside
     /// 1..=256), -1 on an invalid argument.
     pub fn mlx_dflash2_sampled_rows(
+        logits: *mut mlx_array,
+        uniforms: *mut mlx_array,
+        draft_ids: *mut mlx_array,
+        candidate_ids: *mut mlx_array,
+        candidate_probabilities: *mut mlx_array,
+        temperature: f32,
+        top_k: i32,
+        top_p: f32,
+        min_p: f32,
+        output: *mut *mut mlx_array,
+    ) -> i32;
+    /// Same as [`mlx_dflash2_sampled_rows`] with `DFLASH2_ROWS_BONUS_SENTINEL`
+    /// enabled so rows with `draft_ids[r] < 0` are sampled as bonus rows in a
+    /// batched multi-lane dispatch.
+    pub fn mlx_dflash2_sampled_rows_batched(
         logits: *mut mlx_array,
         uniforms: *mut mlx_array,
         draft_ids: *mut mlx_array,

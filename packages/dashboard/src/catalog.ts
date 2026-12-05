@@ -57,6 +57,8 @@ export interface CatalogBuildItem {
   note?: string;
   /** What comes with the weights. */
   included?: string;
+  /** Physical RAM in GiB required to offer this build. */
+  minMemoryGb?: number;
   /** Minimum CUDA device memory in GiB required on non-macOS hosts. */
   minGpuMemoryGb?: number;
   /**
@@ -395,6 +397,7 @@ function buildWithState(
     source: build.source,
     ...(build.note !== undefined ? { note: build.note } : {}),
     ...(build.included !== undefined ? { included: build.included } : {}),
+    ...(build.minMemoryGb !== undefined ? { minMemoryGb: build.minMemoryGb } : {}),
     ...(build.minGpuMemoryGb !== undefined ? { minGpuMemoryGb: build.minGpuMemoryGb } : {}),
     ...(hfRepo === build.hfRepo && build.assetsRepo !== undefined ? { assetsRepo: build.assetsRepo } : {}),
     slug,
@@ -473,7 +476,7 @@ function draftWithState(
  */
 export function catalogWithState(modelsDir: string, platform: NodeJS.Platform = process.platform): CatalogItem[] {
   const downloaded = downloadedRepos(modelsDir);
-  return MODEL_CATALOG.flatMap((entry) => {
+  const items: CatalogItem[] = MODEL_CATALOG.flatMap((entry) => {
     if (!catalogSupportedOnPlatform(entry, platform)) return [];
     const builds = entry.builds
       .filter((build) => catalogSupportedOnPlatform(build, platform))
@@ -493,6 +496,16 @@ export function catalogWithState(modelsDir: string, platform: NodeJS.Platform = 
       },
     ];
   });
+  const hasVisibleChatDefault = items.some(
+    (item) => item.hidden !== true && item.category !== 'systemone' && item.isDefault === true,
+  );
+  if (!hasVisibleChatDefault) {
+    const fallbackIndex = items.findIndex((item) => item.hidden !== true && item.category !== 'systemone');
+    if (fallbackIndex !== -1) {
+      items[fallbackIndex] = { ...items[fallbackIndex]!, isDefault: true };
+    }
+  }
+  return items;
 }
 
 /** The blocker of the catalog build or draft that installs to `slug`, read the same way the card reads it. */

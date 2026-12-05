@@ -780,7 +780,7 @@ fn gguf_mmproj_image_turn_and_live_continuation_reuse_without_reencoding_vision(
         decoder,
         tokenizer,
         defaults: Default::default(),
-        saved_history: Vec::new(),
+        saved_history: SavedHistory::default(),
         rows: HashMap::new(),
         row_access_seq: 0,
         row_last_used: HashMap::new(),
@@ -855,7 +855,7 @@ fn gguf_mmproj_image_turn_and_live_continuation_reuse_without_reencoding_vision(
                 .protected_holds("visual.merger.linear_fc1.weight"),
         "visual.* tensors must stay out of Store.cache and Store.protected"
     );
-    let turn1_history = inner.saved_history.clone();
+    let turn1_history = inner.cached_token_history().to_vec();
     let turn1_digests = inner.decoder.media_digests.clone();
     assert!(!turn1_digests.is_empty());
     assert!(turn1_history.contains(&(IMAGE_TOKEN_ID as u32)));
@@ -924,8 +924,8 @@ fn gguf_mmproj_image_turn_and_live_continuation_reuse_without_reencoding_vision(
 
     let turn2 = session_continue(&mut inner, make_turn2_messages(), turn_cfg, &cancelled).unwrap();
     assert!(!turn2.raw_text.is_empty() || turn2.num_tokens > 0);
-    assert!(inner.saved_history.starts_with(&turn1_history));
-    assert!(inner.saved_history.len() > turn1_history.len());
+    assert!(inner.cached_token_history().starts_with(&turn1_history));
+    assert!(inner.cached_token_history().len() > turn1_history.len());
     assert_eq!(inner.decoder.media_digests, turn1_digests);
 }
 
@@ -1404,7 +1404,7 @@ fn build_multimodal_inner(name: &str, direct: bool) -> (TestDir, PathBuf, config
         decoder,
         tokenizer,
         defaults: Default::default(),
-        saved_history: Vec::new(),
+        saved_history: SavedHistory::default(),
         rows: HashMap::new(),
         row_access_seq: 0,
         row_last_used: HashMap::new(),
@@ -2299,7 +2299,7 @@ fn open_int8_multimodal_inner_at(dir: &Path, grid: usize) -> Inner {
         decoder,
         tokenizer,
         defaults: Default::default(),
-        saved_history: Vec::new(),
+        saved_history: SavedHistory::default(),
         rows: HashMap::new(),
         row_access_seq: 0,
         row_last_used: HashMap::new(),

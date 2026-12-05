@@ -438,7 +438,7 @@ impl PagedBackend for Inner {
             };
             if result.is_err() {
                 self.decoder.reset();
-                self.saved_history.clear();
+                self.clear_saved_history();
             }
         }
         if !reuse {
@@ -449,12 +449,12 @@ impl PagedBackend for Inner {
     fn save_paged_history(&mut self, _: &[u32], _: &[u32], _: bool, reuse: bool) -> Result<()> {
         // The scalar decoder consumes only forwarded tokens, including on a
         // length exit. Save that exact frontier, never an unconsumed sample.
-        self.saved_history = if reuse {
-            self.decoder.history.clone()
+        if reuse {
+            self.sync_saved_history_from_decoder();
         } else {
             self.decoder.reset();
-            Vec::new()
-        };
+            self.clear_saved_history();
+        }
         Ok(())
     }
     /// States published before the failure stay: each was published only
@@ -477,7 +477,7 @@ impl PagedBackend for Inner {
         }
         self.reset_draft_lane(seq);
         self.decoder.reset();
-        self.saved_history.clear();
+        self.clear_saved_history();
     }
 }
 
@@ -744,7 +744,7 @@ impl Inner {
             self.close_prefix_turn(seq);
             if !warm {
                 self.decoder.reset();
-                self.saved_history.clear();
+                self.clear_saved_history();
                 self.reset_draft_lane_context(seq);
             }
             let cached = if warm { self.decoder.history.len() } else { 0 };
@@ -930,7 +930,7 @@ impl Inner {
         self.close_prefix_turn(seq);
         if !warm {
             self.decoder.reset();
-            self.saved_history.clear();
+            self.clear_saved_history();
             self.reset_draft_lane_context(seq);
         }
         if tracked && !reuse {
@@ -1075,6 +1075,7 @@ impl Inner {
                 }
             }
             self.decoder.reset();
+            self.clear_saved_history();
             self.reset_draft_lane_context(seq);
         } else if let Some(hit) = hit {
             let entry = self
@@ -1687,10 +1688,58 @@ impl Inner {
         .saturating_sub(self.reserved_draft_lane_bytes())
     }
 
+    pub(super) fn saved_history_slice(&self) -> &[u32] {
+        match &self.saved_history {
+            super::SavedHistory::DecoderPrefix(len) => {
+                let n = (*len).min(self.decoder.history.len());
+                &self.decoder.history[..n]
+            }
+            super::SavedHistory::ParkedSeq { seq, len } => self
+                .rows
+                .get(seq)
+                .map(|state| {
+                    let h = state.history();
+                    &h[..(*len).min(h.len())]
+                })
+                .unwrap_or(&[]),
+            super::SavedHistory::Override(v) => v.as_slice(),
+        }
+    }
+
+    pub(super) fn clear_saved_history(&mut self) {
+        self.saved_history = super::SavedHistory::DecoderPrefix(0);
+    }
+
+    pub(super) fn sync_saved_history_from_decoder(&mut self) {
+        self.saved_history = super::SavedHistory::DecoderPrefix(self.decoder.history.len());
+    }
+
+    pub(super) fn invalidate_parked_saved_history(&mut self, seq: SeqId) {
+        if matches!(
+            self.saved_history,
+            super::SavedHistory::ParkedSeq { seq: s, .. } if s == seq
+        ) {
+            self.clear_saved_history();
+        }
+    }
+
+    pub(super) fn take_active_state(&mut self, seq: SeqId) -> super::decoder::DecoderState {
+        self.active_seq = None;
+        if let super::SavedHistory::DecoderPrefix(len) = self.saved_history {
+            let clamped = len.min(self.decoder.history.len());
+            self.saved_history = if clamped == 0 {
+                super::SavedHistory::DecoderPrefix(0)
+            } else {
+                super::SavedHistory::ParkedSeq { seq, len: clamped }
+            };
+        }
+        self.decoder.take_state()
+    }
     fn park_row(&mut self) {
-        if let Some(seq) = self.active_seq.take() {
+        if let Some(seq) = self.active_seq {
             self.drain_active_taps_to_lane(seq);
-            self.rows.insert(seq, self.decoder.take_state());
+            let state = self.take_active_state(seq);
+            self.rows.insert(seq, state);
         }
     }
     fn activate_row(&mut self, seq: SeqId) -> Result<()> {
@@ -1704,19 +1753,7 @@ impl Inner {
         }
         self.row_access_seq = self.row_access_seq.wrapping_add(1);
         self.row_last_used.insert(seq, self.row_access_seq);
-        if switched {
-            self.saved_history.clear();
-            self.saved_history.extend_from_slice(&self.decoder.history);
-        } else if self.saved_history.len() < self.decoder.history.len()
-            && self.decoder.history.starts_with(&self.saved_history)
-        {
-            let already = self.saved_history.len();
-            self.saved_history
-                .extend_from_slice(&self.decoder.history[already..]);
-        } else if self.saved_history != self.decoder.history {
-            self.saved_history.clear();
-            self.saved_history.extend_from_slice(&self.decoder.history);
-        }
+        self.sync_saved_history_from_decoder();
         Ok(())
     }
 }
@@ -4255,13 +4292,14 @@ impl HybridSchedulerBackend for Inner {
         self.close_prefix_turn(seq);
         self.reset_draft_lane(seq);
         self.rows.remove(&seq);
+        self.invalidate_parked_saved_history(seq);
         self.row_last_used.remove(&seq);
         self.mtp.release(seq);
         self.decoder.clear_gather_block_cache();
         if self.active_seq == Some(seq) {
             self.decoder.reset();
             self.active_seq = None;
-            self.saved_history.clear();
+            self.clear_saved_history();
         }
     }
     fn run_paged_decode_step_batched(&mut self, rows: &[(SeqId, u32)]) -> Result<MxArray> {
@@ -4289,19 +4327,19 @@ impl HybridSchedulerBackend for Inner {
         self.top_up_disk()
     }
     fn replace_cached_token_history(&mut self, history: Vec<u32>) {
-        self.saved_history = history;
+        self.saved_history = super::SavedHistory::Override(history);
     }
     fn install_owner_state(&mut self, seq: SeqId, state: &Vec<u32>) {
         // Admission reads media identity and live history before it allocates
         // pages. Select the matching auxiliary row at that same boundary.
         let _ = self.activate_row(seq);
-        self.saved_history = state.clone();
+        self.saved_history = super::SavedHistory::Override(state.clone());
     }
     fn owner_tokens(state: &Vec<u32>) -> &[u32] {
         state
     }
     fn capture_owner_state(&mut self, _: SeqId) -> Vec<u32> {
-        self.saved_history.clone()
+        self.saved_history_slice().to_vec()
     }
     fn build_scheduled_prefix(
         &self,
@@ -4345,14 +4383,14 @@ impl HybridSchedulerBackend for Inner {
             |inner, seq| {
                 inner.activate_exclusive_seq(seq)?;
                 if let Some(history) = prior_history
-                    && inner.saved_history.is_empty()
+                    && inner.saved_history_slice().is_empty()
                     && !history.is_empty()
                 {
-                    inner.saved_history = history;
+                    inner.saved_history = super::SavedHistory::Override(history);
                 }
                 Ok(())
             },
-            |inner| inner.saved_history.clone(),
+            |inner| inner.saved_history_slice().to_vec(),
             |inner| {
                 if let Some(seq) = inner.active_seq
                     && inner.decoder.history.is_empty()
@@ -4632,28 +4670,46 @@ impl BarrierKvReclaimer<'_> {
 struct CachedBlockTable {
     revision: u64,
     num_blocks: usize,
-    /// `[num_blocks]` Int32 page table for `gather_window`.
-    blocks_1d: MxArray,
-    /// `[1, num_blocks]` Int32 zero-copy view for single-lane `paged_qsa_attention_batch`.
+    /// Host copy of physical block IDs (`len == num_blocks`), shared by both
+    /// solo (`blocks_1d`/`blocks_2d`) and multi-lane batch packing so a
+    /// partial dirty-lane refresh only rebuilds dirty lanes.
+    blocks_host: Vec<i32>,
+    /// Lazily built `[num_blocks]` Int32 page table for `gather_window`.
+    blocks_1d: Option<MxArray>,
+    /// Lazily built `[1, num_blocks]` Int32 zero-copy view for single-lane
+    /// `paged_qsa_attention_batch`.
+    blocks_2d: Option<MxArray>,
+}
+
+struct CachedBatchBlockTable {
+    /// `(metadata_identity, physical_revision, num_blocks)` per lane in wave order.
+    lane_keys: Vec<(u64, u64, usize)>,
+    max_pages: usize,
+    /// `[L, max_pages]` Int32 `-1`-padded wave block table.
     blocks_2d: MxArray,
 }
 
-/// Per-sequence cache of the Int32 page-table `MxArray` (`[num_blocks]` and
-/// zero-copy `[1, num_blocks]` view) used by `gather_window`,
-/// `qsa_paged_attention_single`, and solo `verify_lanes` / `verify_qsa_rows`,
-/// keyed on `(metadata_identity, physical_revision, num_blocks)` so 12 QSA
-/// layers (and every token within a page) avoid rebuilding and copying the
-/// same page table on every call.
+/// Per-sequence + 1-slot wave cache of Int32 page-table `MxArray`s
+/// (`[num_blocks]`, `[1, num_blocks]`, and multi-lane `-1`-padded
+/// `[L, max_pages]`) used by `gather_window`, `qsa_paged_attention_single`,
+/// `verify_lanes`, `lanes_step`, and `verify_qsa_rows`, keyed on
+/// `(metadata_identity, physical_revision, num_blocks)` so 12 QSA layers (and
+/// every token/wave within a page) avoid rebuilding and copying the same page
+/// table on every call.
 #[derive(Default)]
 pub(super) struct GatherBlockTableCache {
     entries: std::collections::HashMap<u64, CachedBlockTable>,
+    batch: Option<CachedBatchBlockTable>,
     #[cfg(test)]
     builds: u64,
+    #[cfg(test)]
+    batch_builds: u64,
 }
 
 impl GatherBlockTableCache {
     pub(super) fn clear(&mut self) {
         self.entries.clear();
+        self.batch = None;
     }
 
     #[cfg(test)]
@@ -4662,20 +4718,26 @@ impl GatherBlockTableCache {
     }
 
     #[cfg(test)]
+    pub(super) fn batch_builds(&self) -> u64 {
+        self.batch_builds
+    }
+
+    #[cfg(test)]
     pub(super) fn len(&self) -> usize {
         self.entries.len()
     }
 
-    fn get_or_build_entry(
+    fn ensure_entry_host(
         &mut self,
         table: &mlx_paged_attn::SequenceBlockTable,
         block_size: usize,
         min_tokens: usize,
-    ) -> Result<&CachedBlockTable> {
+        preserve_ids: &[u64],
+    ) -> Result<u64> {
         let identity = table.metadata_identity();
         let revision = table.physical_revision();
         let num_blocks = table.num_blocks();
-        if num_blocks * block_size < min_tokens {
+        if num_blocks.saturating_mul(block_size) < min_tokens {
             return Err(Error::from_reason(
                 "Qwen4 page table does not cover its retained prefix",
             ));
@@ -4687,23 +4749,26 @@ impl GatherBlockTableCache {
         if !hit {
             let blocks =
                 crate::transformer::paged_kv_cache_adapter::build_decode_block_ids(table, 0);
-            if blocks.len() * block_size < min_tokens {
+            if blocks.len().saturating_mul(block_size) < min_tokens {
                 return Err(Error::from_reason(
                     "Qwen4 page table does not cover its retained prefix",
                 ));
             }
-            let blocks_1d = MxArray::from_int32(&blocks, &[blocks.len() as i64])?;
-            let blocks_2d = blocks_1d.reshape(&[1, blocks.len() as i64])?;
-            if self.entries.len() >= 16 {
-                self.entries.clear();
+            if self.entries.len() >= 16 && !self.entries.contains_key(&identity) {
+                if preserve_ids.is_empty() {
+                    self.entries.clear();
+                } else {
+                    self.entries.retain(|k, _| preserve_ids.contains(k));
+                }
             }
             self.entries.insert(
                 identity,
                 CachedBlockTable {
                     revision,
                     num_blocks,
-                    blocks_1d,
-                    blocks_2d,
+                    blocks_host: blocks,
+                    blocks_1d: None,
+                    blocks_2d: None,
                 },
             );
             #[cfg(test)]
@@ -4711,9 +4776,7 @@ impl GatherBlockTableCache {
                 self.builds += 1;
             }
         }
-        self.entries
-            .get(&identity)
-            .ok_or_else(|| Error::from_reason("Qwen4 page table cache lost inserted entry"))
+        Ok(identity)
     }
 
     fn get_or_build(
@@ -4722,10 +4785,17 @@ impl GatherBlockTableCache {
         block_size: usize,
         base: usize,
     ) -> Result<MxArray> {
-        Ok(self
-            .get_or_build_entry(table, block_size, base)?
-            .blocks_1d
-            .clone())
+        let identity = self.ensure_entry_host(table, block_size, base, &[])?;
+        let entry = self
+            .entries
+            .get_mut(&identity)
+            .ok_or_else(|| Error::from_reason("Qwen4 page table cache lost inserted entry"))?;
+        if let Some(b1d) = entry.blocks_1d.as_ref() {
+            return Ok(b1d.clone());
+        }
+        let b1d = MxArray::from_int32(&entry.blocks_host, &[entry.blocks_host.len() as i64])?;
+        entry.blocks_1d = Some(b1d.clone());
+        Ok(b1d)
     }
 
     /// Return cached `[1, num_blocks]` Int32 block table for single-lane
@@ -4736,10 +4806,105 @@ impl GatherBlockTableCache {
         block_size: usize,
         min_tokens: usize,
     ) -> Result<MxArray> {
-        Ok(self
-            .get_or_build_entry(table, block_size, min_tokens)?
-            .blocks_2d
-            .clone())
+        let identity = self.ensure_entry_host(table, block_size, min_tokens, &[])?;
+        let entry = self
+            .entries
+            .get_mut(&identity)
+            .ok_or_else(|| Error::from_reason("Qwen4 page table cache lost inserted entry"))?;
+        if let Some(b2d) = entry.blocks_2d.as_ref() {
+            return Ok(b2d.clone());
+        }
+        let b1d = match entry.blocks_1d.as_ref() {
+            Some(b1d) => b1d.clone(),
+            None => {
+                let built =
+                    MxArray::from_int32(&entry.blocks_host, &[entry.blocks_host.len() as i64])?;
+                entry.blocks_1d = Some(built.clone());
+                built
+            }
+        };
+        let b2d = b1d.reshape(&[1, entry.blocks_host.len() as i64])?;
+        entry.blocks_2d = Some(b2d.clone());
+        Ok(b2d)
+    }
+
+    /// Return cached `-1`-padded `[L, max_pages]` Int32 block table for
+    /// multi-lane `WaveQsaLayout`: O(L) zero-alloc on full hit, refreshes only
+    /// dirty lanes' host slices on partial hit, and packs `[L, max_pages]` once.
+    pub(super) fn get_or_build_batch(
+        &mut self,
+        tables: &[(&mlx_paged_attn::SequenceBlockTable, usize)],
+        block_size: usize,
+    ) -> Result<MxArray> {
+        let num_lanes = tables.len();
+        if num_lanes == 0 {
+            return Err(Error::from_reason(
+                "Qwen4 batched QSA requires at least one lane block table",
+            ));
+        }
+        let mut max_pages = 1usize;
+        for &(table, min_tokens) in tables {
+            let num_blocks = table.num_blocks();
+            if num_blocks.saturating_mul(block_size) < min_tokens {
+                return Err(Error::from_reason(
+                    "Qwen4 batched QSA block table does not cover wave rows",
+                ));
+            }
+            max_pages = max_pages.max(num_blocks);
+        }
+        if let Some(cached) = self.batch.as_ref()
+            && cached.max_pages == max_pages
+            && cached.lane_keys.len() == num_lanes
+            && cached
+                .lane_keys
+                .iter()
+                .zip(tables.iter())
+                .all(|(&(id, rev, nb), &(table, _))| {
+                    id == table.metadata_identity()
+                        && rev == table.physical_revision()
+                        && nb == table.num_blocks()
+                })
+        {
+            return Ok(cached.blocks_2d.clone());
+        }
+
+        let mut lane_ids = Vec::with_capacity(num_lanes);
+        let mut lane_keys = Vec::with_capacity(num_lanes);
+        for &(table, _) in tables {
+            let id = table.metadata_identity();
+            lane_ids.push(id);
+            lane_keys.push((id, table.physical_revision(), table.num_blocks()));
+        }
+        let mut packed_max_pages = 1usize;
+        for &(table, min_tokens) in tables {
+            let id = self.ensure_entry_host(table, block_size, min_tokens, &lane_ids)?;
+            let host_len = self
+                .entries
+                .get(&id)
+                .map_or(0, |entry| entry.blocks_host.len());
+            packed_max_pages = packed_max_pages.max(host_len);
+        }
+        let mut bt_flat = vec![-1i32; num_lanes * packed_max_pages];
+        for (l, &id) in lane_ids.iter().enumerate() {
+            let bids = &self
+                .entries
+                .get(&id)
+                .ok_or_else(|| Error::from_reason("Qwen4 page table cache lost wave entry"))?
+                .blocks_host;
+            bt_flat[l * packed_max_pages..l * packed_max_pages + bids.len()].copy_from_slice(bids);
+        }
+        let blocks_2d =
+            MxArray::from_int32(&bt_flat, &[num_lanes as i64, packed_max_pages as i64])?;
+        self.batch = Some(CachedBatchBlockTable {
+            lane_keys,
+            max_pages: packed_max_pages,
+            blocks_2d: blocks_2d.clone(),
+        });
+        #[cfg(test)]
+        {
+            self.batch_builds += 1;
+        }
+        Ok(blocks_2d)
     }
 }
 
@@ -4874,11 +5039,10 @@ impl Inner {
         let mut result = (|| {
             for &(seq, token) in rows {
                 self.activate_paged_seq(seq)?;
-                self.active_seq = None;
                 lanes.push(super::decoder::Lane {
                     seq,
                     token,
-                    state: self.decoder.take_state(),
+                    state: self.take_active_state(seq),
                 });
             }
             self.decoder
@@ -4977,6 +5141,7 @@ impl Inner {
                 synchronize_gpu_streams();
             }
             self.decoder.reset();
+            self.clear_saved_history();
             return Err(err);
         }
         if self.mtp.has_owner(seq) {
@@ -4994,11 +5159,10 @@ impl Inner {
         let mut result = (|| {
             for &(seq, token) in rows {
                 self.activate_paged_seq(seq)?;
-                self.active_seq = None;
                 lanes.push(super::decoder::Lane {
                     seq,
                     token,
-                    state: self.decoder.take_state(),
+                    state: self.take_active_state(seq),
                 });
             }
             self.decoder.lanes_step(&mut lanes)
@@ -5103,5 +5267,77 @@ impl Inner {
             self.decoder.observe_pass(rows.len(), started.elapsed());
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod gather_block_cache_tests {
+    use super::GatherBlockTableCache;
+    use mlx_paged_attn::{BlockAllocator, SequenceBlockTable};
+
+    #[test]
+    fn batch_cache_hits_partially_refreshes_dirty_lane_and_clears() {
+        let block_size = 32usize;
+        let mut alloc = BlockAllocator::new(16, 16, block_size as u32);
+        let mut t0 = SequenceBlockTable::new(1, block_size as u32);
+        let mut t1 = SequenceBlockTable::new(2, block_size as u32);
+        let b0 = alloc.allocate().unwrap();
+        let b1 = alloc.allocate().unwrap();
+        let b2 = alloc.allocate().unwrap();
+        let (id0, id1, id2) = (b0.block_id as i32, b1.block_id as i32, b2.block_id as i32);
+        t0.add_block(b0);
+        t1.add_block(b1);
+        t1.add_block(b2);
+
+        let mut cache = GatherBlockTableCache::default();
+
+        // 1. Cold wave build: 2 host builds + 1 batch pack (`[2, 2]`, lane 0 padded with -1).
+        let bt1 = cache
+            .get_or_build_batch(&[(&t0, 10), (&t1, 40)], block_size)
+            .unwrap();
+        assert_eq!(cache.builds(), 2);
+        assert_eq!(cache.batch_builds(), 1);
+        assert_eq!(bt1.shape().unwrap().as_ref(), &[2, 2]);
+        assert_eq!(bt1.to_int32().unwrap().as_ref(), &[id0, -1, id1, id2]);
+
+        // 2. Full hit within the same pages (different min_tokens, same revisions): 0 rebuilds.
+        let bt2 = cache
+            .get_or_build_batch(&[(&t0, 20), (&t1, 50)], block_size)
+            .unwrap();
+        assert_eq!(cache.builds(), 2);
+        assert_eq!(cache.batch_builds(), 1);
+        assert_eq!(bt2.to_int32().unwrap().as_ref(), &[id0, -1, id1, id2]);
+
+        // 3. Validation error when min_tokens exceeds allocated blocks.
+        assert!(
+            cache
+                .get_or_build_batch(&[(&t0, 33), (&t1, 50)], block_size)
+                .is_err()
+        );
+        assert_eq!(cache.builds(), 2);
+        assert_eq!(cache.batch_builds(), 1);
+
+        // 4. Partial dirty-lane refresh: only lane 0 allocates a new block.
+        //    Lane 1 stays cached -> only 1 host build + 1 batch pack!
+        let b3 = alloc.allocate().unwrap();
+        let id3 = b3.block_id as i32;
+        t0.add_block(b3);
+        let bt3 = cache
+            .get_or_build_batch(&[(&t0, 40), (&t1, 50)], block_size)
+            .unwrap();
+        assert_eq!(cache.builds(), 3);
+        assert_eq!(cache.batch_builds(), 2);
+        assert_eq!(bt3.shape().unwrap().as_ref(), &[2, 2]);
+        assert_eq!(bt3.to_int32().unwrap().as_ref(), &[id0, id3, id1, id2]);
+
+        // 5. Clear invalidates both per-lane entries and the 1-slot wave cache.
+        cache.clear();
+        assert_eq!(cache.len(), 0);
+        let bt4 = cache
+            .get_or_build_batch(&[(&t0, 40), (&t1, 50)], block_size)
+            .unwrap();
+        assert_eq!(cache.builds(), 5);
+        assert_eq!(cache.batch_builds(), 3);
+        assert_eq!(bt4.to_int32().unwrap().as_ref(), &[id0, id3, id1, id2]);
     }
 }

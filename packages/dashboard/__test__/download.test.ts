@@ -7044,6 +7044,198 @@ describe('a full record with no config.json of a build that needs one, as before
   });
 });
 
+describe('incomplete split / missing Engram protection on updates', () => {
+  async function runToTerminal(manager: DownloadManager, slug: string): Promise<DownloadEvent[]> {
+    const events: DownloadEvent[] = [];
+    const id = manager.start(slug).id;
+    manager.subscribe(id, (event) => events.push(event));
+    await waitFor(() => events.some((event) => ['done', 'error', 'cancelled'].includes(event.type)));
+    return events;
+  }
+
+  it.skipIf(process.platform !== 'darwin')(
+    'refuses a Qwen4-35B-A3B update when Hub omits or renames the Engram file and preserves the working install',
+    async () => {
+      const qwen4 = catalogBuild('Qwen4-35B-A3B', 'UD-Q4_K_XL');
+      const repo = catalogBuildRepo(qwen4, 'darwin');
+      const assetsRepo = qwen4.assetsRepo!;
+      const slug = catalogBuildSlug(qwen4, 'darwin');
+      const shard1 = 'UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf';
+      const engram = 'engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file';
+      const mmproj = 'mmproj-BF16.gguf';
+
+      hub.shaByRepo[repo] = SHA_OLD;
+      hub.shaByRepo[assetsRepo] = SHA_OLD;
+      hub.manifests[repo] = [
+        { type: 'file', path: shard1, size: 120 },
+        { type: 'file', path: engram, size: 180 },
+        { type: 'file', path: mmproj, size: 64 },
+      ];
+      hub.manifests[assetsRepo] = [
+        { type: 'file', path: 'config.json', size: 16 },
+        { type: 'file', path: 'tokenizer.json', size: 24 },
+      ];
+      const fetchImpl = makeFetchImpl({
+        [shard1]: 120,
+        [engram]: 180,
+        [mmproj]: 64,
+        'config.json': 16,
+        'tokenizer.json': 24,
+      });
+
+      const manager = new DownloadManager({ modelsDir, cacheDir, fetchImpl });
+      const initial = await runToTerminal(manager, slug);
+      expect(initial.find((e) => e.type === 'done')).toBeDefined();
+
+      const installDir = join(modelsDir, slug);
+      expect(buildState(slug, 'darwin')).toMatchObject({ installed: true, present: true, localRevision: SHA_OLD });
+      expect(existsSync(join(installDir, shard1))).toBe(true);
+      expect(existsSync(join(installDir, engram))).toBe(true);
+
+      // Update 1: new Hub revision omits the Engram file completely.
+      hub.shaByRepo[repo] = SHA_NEW;
+      hub.manifests[repo] = [
+        { type: 'file', path: shard1, size: 120 },
+        { type: 'file', path: mmproj, size: 64 },
+      ];
+      hub.downloaded = [];
+      const omitted = await runToTerminal(manager, slug);
+      const omittedErr = omitted.find((e) => e.type === 'error');
+      expect(omittedErr?.type === 'error' ? omittedErr.message : undefined).toBe(
+        `The Hub has no file "${engram}" for this build.`,
+      );
+      expect(hub.downloaded).toEqual([]);
+      expect(readCompletion(installDir)?.revision).toBe(SHA_OLD);
+      expect(existsSync(join(installDir, shard1))).toBe(true);
+      expect(existsSync(join(installDir, engram))).toBe(true);
+      expect(buildState(slug, 'darwin')).toMatchObject({ installed: true, present: true, localRevision: SHA_OLD });
+
+      // Update 2: new Hub revision renames the Engram file to another quantization.
+      hub.manifests[repo] = [
+        { type: 'file', path: shard1, size: 120 },
+        { type: 'file', path: 'engram/Qwen4-35B-A3B-engram-BF16.gguf_file', size: 200 },
+        { type: 'file', path: mmproj, size: 64 },
+      ];
+      hub.downloaded = [];
+      const renamed = await runToTerminal(manager, slug);
+      const renamedErr = renamed.find((e) => e.type === 'error');
+      expect(renamedErr?.type === 'error' ? renamedErr.message : undefined).toBe(
+        `The Hub has no file "${engram}" for this build.`,
+      );
+      expect(hub.downloaded).toEqual([]);
+      expect(readCompletion(installDir)?.revision).toBe(SHA_OLD);
+      expect(existsSync(join(installDir, shard1))).toBe(true);
+      expect(existsSync(join(installDir, engram))).toBe(true);
+      expect(buildState(slug, 'darwin')).toMatchObject({ installed: true, present: true, localRevision: SHA_OLD });
+      await manager.shutdown();
+    },
+  );
+
+  it.runIf(process.platform === 'darwin')(
+    'refuses in-place adoption when an unselected custom Engram sidecar would create ambiguity',
+    async () => {
+      const qwen4 = catalogBuild('Qwen4-35B-A3B', 'UD-Q4_K_XL');
+      const repo = catalogBuildRepo(qwen4, 'darwin');
+      const assetsRepo = qwen4.assetsRepo!;
+      const slug = catalogBuildSlug(qwen4, 'darwin');
+      const shard1 = 'UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf';
+      const catalogEngram = 'engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file';
+      const customEngram = 'engram/custom-engram-Q8_0.gguf_file';
+      const mmproj = 'mmproj-BF16.gguf';
+
+      hub.shaByRepo[repo] = SHA_OLD;
+      hub.shaByRepo[assetsRepo] = SHA_OLD;
+      hub.manifests[repo] = [
+        { type: 'file', path: shard1, size: 120, lfs: { oid: zerosSha256(120), size: 120, pointerSize: 100 } },
+        { type: 'file', path: catalogEngram, size: 180, lfs: { oid: zerosSha256(180), size: 180, pointerSize: 100 } },
+        { type: 'file', path: mmproj, size: 64, lfs: { oid: zerosSha256(64), size: 64, pointerSize: 100 } },
+      ];
+      hub.manifests[assetsRepo] = [
+        { type: 'file', path: 'config.json', size: 16, lfs: { oid: zerosSha256(16), size: 16, pointerSize: 100 } },
+        { type: 'file', path: 'tokenizer.json', size: 24, lfs: { oid: zerosSha256(24), size: 24, pointerSize: 100 } },
+      ];
+
+      // Manual markerless install using a differently named custom Q8_0 Engram sidecar.
+      const installDir = join(modelsDir, slug);
+      for (const [rel, size] of [
+        [shard1, 120],
+        [customEngram, 180],
+        [mmproj, 64],
+        ['config.json', 16],
+        ['tokenizer.json', 24],
+      ] as const) {
+        const dest = join(installDir, rel);
+        mkdirSync(dirname(dest), { recursive: true });
+        writeFileSync(dest, Buffer.alloc(size, 0));
+      }
+
+      const manager = new DownloadManager({
+        modelsDir,
+        cacheDir,
+        fetchImpl: makeFetchImpl({
+          [shard1]: 120,
+          [catalogEngram]: 180,
+          [mmproj]: 64,
+          'config.json': 16,
+          'tokenizer.json': 24,
+        }),
+      });
+      await expect(manager.planAdoption(slug)).rejects.toMatchObject({
+        reason: 'needs-cleanup',
+        message: expect.stringContaining(customEngram),
+      });
+      await manager.shutdown();
+    },
+  );
+
+  it('refuses to publish an incomplete staged split over a working install (pre-publish isModelPresent guard)', async () => {
+    const flash = catalogBuild('Qwen3.8-Flash-Next', 'UD-Q4_K_XL');
+    const repo = catalogBuildRepo(flash);
+    const assetsRepo = flash.assetsRepo!;
+    const slug = catalogBuildSlug(flash);
+    const shards = [1, 2, 3, 4].map((part) => `UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-0000${part}-of-00004.gguf`);
+    const mmproj = 'mmproj-BF16.gguf';
+
+    hub.shaByRepo[repo] = SHA_OLD;
+    hub.shaByRepo[assetsRepo] = SHA_OLD;
+    hub.manifests[repo] = [
+      ...shards.map((path) => ({ type: 'file' as const, path, size: 100 })),
+      { type: 'file', path: mmproj, size: 64 },
+    ];
+    hub.manifests[assetsRepo] = [
+      { type: 'file', path: 'config.json', size: 16 },
+      { type: 'file', path: 'tokenizer.json', size: 24 },
+    ];
+    const fetchImpl = makeFetchImpl({
+      ...Object.fromEntries(shards.map((path) => [path, 100])),
+      [mmproj]: 64,
+      'config.json': 16,
+      'tokenizer.json': 24,
+    });
+
+    const manager = new DownloadManager({ modelsDir, cacheDir, fetchImpl });
+    const initial = await runToTerminal(manager, slug);
+    expect(initial.find((e) => e.type === 'done')).toBeDefined();
+
+    const installDir = join(modelsDir, slug);
+    expect(buildState(slug)).toMatchObject({ installed: true, present: true, localRevision: SHA_OLD });
+
+    // New Hub revision drops shards 2..4; wildcard glob matches shard 1, so pre-publish isModelPresent must block swap.
+    hub.shaByRepo[repo] = SHA_NEW;
+    hub.manifests[repo] = [
+      { type: 'file', path: shards[0]!, size: 100 },
+      { type: 'file', path: mmproj, size: 64 },
+    ];
+    const broken = await runToTerminal(manager, slug);
+    const err = broken.find((e) => e.type === 'error');
+    expect(err?.type === 'error' ? err.message : undefined).toContain('Nothing was installed.');
+    expect(readCompletion(installDir)?.revision).toBe(SHA_OLD);
+    for (const shard of shards) expect(existsSync(join(installDir, shard)), shard).toBe(true);
+    expect(buildState(slug)).toMatchObject({ installed: true, present: true, localRevision: SHA_OLD });
+    await manager.shutdown();
+  });
+});
+
 describe('restoreWindowsSymlink', () => {
   it('restores a file symlink with type "file"', async () => {
     const calls: Array<{ target: string; path: string; type: 'file' | 'dir' | 'junction' }> = [];

@@ -55,7 +55,7 @@ const GIB = 2 ** 30;
 type HostWarning = { kind: 'disk'; free: number } | { kind: 'memory'; memory: number };
 
 function hostWarning(
-  build: Pick<CatalogBuildItem, 'sizeGb' | 'present'>,
+  build: Pick<CatalogBuildItem, 'sizeGb' | 'present' | 'minMemoryGb'>,
   minMemoryGb: number | undefined,
   host: HostResponse | undefined,
 ): HostWarning | null {
@@ -63,7 +63,8 @@ function hostWarning(
   if (!build.present && host.diskFreeBytes !== null && build.sizeGb * GB > host.diskFreeBytes) {
     return { kind: 'disk', free: host.diskFreeBytes };
   }
-  if (minMemoryGb === undefined && build.sizeGb * GIB > host.totalMemBytes) {
+  const effectiveMinMemoryGb = minMemoryGb ?? build.minMemoryGb;
+  if (effectiveMinMemoryGb === undefined && build.sizeGb * GIB > host.totalMemBytes) {
     return { kind: 'memory', memory: host.totalMemBytes };
   }
   return null;
@@ -75,7 +76,7 @@ function diskText(sizeGb: number, free: number): string {
 
 /** The one note a catalog card or an onboarding choice shows about room on this Mac for `build`, or null. */
 export function hostNote(
-  build: Pick<CatalogBuildItem, 'sizeGb' | 'present'>,
+  build: Pick<CatalogBuildItem, 'sizeGb' | 'present' | 'minMemoryGb'>,
   minMemoryGb: number | undefined,
   host: HostResponse | undefined,
 ): string | null {
@@ -96,7 +97,7 @@ export function diskNote(
 
 /** The short form of {@link hostNote} that the build line of a card shows, or null. */
 export function hostLine(
-  build: Pick<CatalogBuildItem, 'sizeGb' | 'present'>,
+  build: Pick<CatalogBuildItem, 'sizeGb' | 'present' | 'minMemoryGb'>,
   minMemoryGb: number | undefined,
   host: HostResponse | undefined,
 ): string | null {
@@ -1145,7 +1146,8 @@ function BuildLine({
       </p>
     );
   }
-  const warning = job === undefined ? hostLine(build, entry.minMemoryGb, host) : null;
+  const minMemoryGb = entry.minMemoryGb ?? build.minMemoryGb;
+  const warning = job === undefined ? hostLine(build, minMemoryGb, host) : null;
   const text =
     job !== undefined
       ? progressSummary(progress, job)
@@ -1154,7 +1156,7 @@ function BuildLine({
     <p
       className={cn('m-0 text-caption tabular-nums', warning !== null ? 'text-warning' : 'text-secondary', styles.line)}
     >
-      <OneLine tooltip={warning !== null ? (hostNote(build, entry.minMemoryGb, host) ?? text) : text}>
+      <OneLine tooltip={warning !== null ? (hostNote(build, minMemoryGb, host) ?? text) : text}>
         {warning !== null ? <AlertTriangle size={12} aria-hidden="true" className="shrink-0" /> : null}
         <span className="min-w-0 truncate">{text}</span>
       </OneLine>

@@ -35,8 +35,8 @@ pub(super) use device_routes::RouteGuard;
 use device_routes::{DecodeHead, DeviceRouteMode};
 #[cfg(test)]
 pub(super) use draft_cycle::{
-    ChosenRows, DraftRecord, DraftStepper, cuda_tree_capable, draft_turn, follow_history,
-    next_verify_rows,
+    ChosenRows, DraftRecord, DraftStepper, cuda_tree_capable, draft_turn, fail_follow_batch_once,
+    follow_history, next_verify_rows,
 };
 pub(super) use draft_cycle::{DRAFT_VERIFY_ROWS, DraftSlot, load_draft};
 pub(super) use draft_view::{draft_target_shape_of, tapped_rows, tapped_tree_rows};
@@ -3261,8 +3261,15 @@ impl Decoder {
                 // Direct-mode Metal verify: ONE merged barrier flushing
                 // recurrent/conv/taps + dirty KV pool writes asynchronously,
                 // returning lazy `logits` so Verify + KV writes + Acceptance
-                // join in ONE sync in the caller.
-                let pool_arrays = self.all_pending_pool_write_arrays();
+                // join in ONE sync in the caller. Mark pool writes clean ONLY
+                // after submission returns `Ok(())`.
+                let pool_writes = self
+                    .paged
+                    .as_ref()
+                    .map(
+                        crate::transformer::paged_kv_cache_adapter::PagedKVCacheAdapter::pending_pool_write_arrays_for_eval,
+                    )
+                    .unwrap_or_default();
                 let state_and_taps: Vec<_> = states
                     .iter()
                     .flat_map(DecoderState::arrays)
@@ -3272,7 +3279,7 @@ impl Decoder {
                             .iter()
                             .flat_map(|taps| taps.last_pass_arrays().iter()),
                     )
-                    .chain(pool_arrays.iter())
+                    .chain(pool_writes.iter())
                     .collect();
                 if !state_and_taps.is_empty() {
                     MxArray::flush_graph_barrier_with_context(
@@ -3281,9 +3288,7 @@ impl Decoder {
                     )?;
                 }
                 if let Some(adapter) = &mut self.paged {
-                    adapter
-                        .async_eval_pending_pool_writes()
-                        .map_err(Error::from_reason)?;
+                    adapter.mark_pending_pool_writes_submitted();
                 }
                 return Ok((logits, states));
             }

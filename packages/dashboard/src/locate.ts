@@ -15,7 +15,7 @@ import { open, readdir, realpath, stat } from 'node:fs/promises';
 import { basename, dirname, join, sep } from 'node:path';
 
 import type { ListFileEntry } from '@huggingface/hub';
-import { isGgufProjectorName } from '@mlx-node/lm/model-discovery';
+import { isGgufEngramName, isGgufProjectorName } from '@mlx-node/lm/model-discovery';
 
 import {
   DOWNLOAD_COMPLETE_MARKER,
@@ -272,9 +272,10 @@ export function catalogFolder(path: string): string {
  * each a second name, and the engine reads beside the app's names. Otherwise `linked`, which the engine can use only
  * when it finds everything beside the real weights: each weight-like file keeps its catalog name (`name` otherwise,
  * the Hugging Face cache case), the weight-like files of one catalog folder are in one real folder, every wanted
- * file of the primary weights' catalog folder is used from that real folder, and any wanted vision projector in the
- * parent of the primary weights' catalog folder is used beside the real weights or in their parent folder (`sibling`
- * otherwise, naming the file).
+ * file of the primary weights' catalog folder is used from that real folder, any wanted vision projector in the
+ * parent of the primary weights' catalog folder is used beside the real weights or in their parent folder, and any
+ * wanted Engram sidecar in the primary weights' sibling or parent `engram/` folder is used from the corresponding
+ * `engram/` folder beside the real weights or their parent (`sibling` otherwise, naming the file).
  */
 export function pickMode(
   used: readonly Pick<LocateUse, 'path' | 'realPath' | 'fingerprint'>[],
@@ -300,6 +301,11 @@ export function pickMode(
   const beside = realFolders.get(primaryFolder);
   const parentFolder = primaryFolder === '' ? undefined : catalogFolder(primaryFolder);
   const besideParent = beside === undefined || parentFolder === undefined ? undefined : dirname(beside);
+  const siblingEngramFolder = primaryFolder === '' ? 'engram' : `${primaryFolder}/engram`;
+  const parentEngramFolder =
+    parentFolder === undefined ? undefined : parentFolder === '' ? 'engram' : `${parentFolder}/engram`;
+  const besideEngram = beside === undefined ? undefined : join(beside, 'engram');
+  const besideParentEngram = besideParent === undefined ? undefined : join(besideParent, 'engram');
   for (const path of wanted) {
     const folder = catalogFolder(path);
     if (folder === primaryFolder) {
@@ -317,6 +323,21 @@ export function pickMode(
         basename(item.realPath) !== basename(path)
       ) {
         return { refuse: 'sibling', file: basename(path) };
+      }
+      continue;
+    }
+    if (isGgufEngramName(basename(path))) {
+      const allowParent = parentEngramFolder !== undefined && folder === parentEngramFolder;
+      if (folder === siblingEngramFolder || allowParent) {
+        const item = used.find((candidate) => candidate.path === path);
+        if (
+          item === undefined ||
+          (dirname(item.realPath) !== besideEngram &&
+            (!allowParent || dirname(item.realPath) !== besideParentEngram)) ||
+          basename(item.realPath) !== basename(path)
+        ) {
+          return { refuse: 'sibling', file: basename(path) };
+        }
       }
     }
   }

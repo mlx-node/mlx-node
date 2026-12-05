@@ -61,6 +61,72 @@ fn decode_iq4nl_row_bf16(src: &[u8], dst: &mut [u16]) {
     }
 }
 
+/// Decode one `Q8_0` row directly into IEEE BF16 raw `u16` bits.
+///
+/// Layout per 32-element (34-byte) block:
+/// - `blk[0..2]`: little-endian `f16` block scale `d`
+/// - `blk[2..34]`: 32 signed `i8` codes (`q`)
+///
+/// Matches GGML `dequantize_row_q8_0` (`bf16(float(d) * float(q))`) bit-for-bit.
+#[cfg(unix)]
+#[inline]
+fn decode_q8_0_row_bf16(src: &[u8], dst: &mut [u16]) {
+    debug_assert_eq!(dst.len() % 32, 0);
+    debug_assert_eq!(src.len(), (dst.len() / 32) * 34);
+    for (blk, out) in src
+        .as_chunks::<34>()
+        .0
+        .iter()
+        .zip(dst.as_chunks_mut::<32>().0.iter_mut())
+    {
+        let d = half::f16::from_le_bytes([blk[0], blk[1]]).to_f32();
+        for (slot, &q) in out.iter_mut().zip(&blk[2..]) {
+            *slot = half::bf16::from_f32(d * (q as i8 as f32)).to_bits();
+        }
+    }
+}
+
+#[cfg(unix)]
+#[derive(Clone, Copy)]
+enum InlineMmapFormat {
+    Iq4Nl,
+    Q8_0,
+}
+
+#[cfg(unix)]
+#[inline]
+fn decode_inline_rows(
+    format: InlineMmapFormat,
+    table_bytes: &[u8],
+    row_bytes: usize,
+    width: usize,
+    ids: &[usize],
+    dst: &mut [u16],
+) {
+    match format {
+        InlineMmapFormat::Iq4Nl => {
+            for (i, &row_id) in ids.iter().enumerate() {
+                let src_off = row_id * row_bytes;
+                let dst_off = i * width;
+                decode_iq4nl_row_bf16(
+                    &table_bytes[src_off..src_off + row_bytes],
+                    &mut dst[dst_off..dst_off + width],
+                );
+            }
+        }
+        InlineMmapFormat::Q8_0 => {
+            for (i, &row_id) in ids.iter().enumerate() {
+                let src_off = row_id * row_bytes;
+                let dst_off = i * width;
+                decode_q8_0_row_bf16(
+                    &table_bytes[src_off..src_off + row_bytes],
+                    &mut dst[dst_off..dst_off + width],
+                );
+            }
+        }
+    }
+}
+
 /// One lookup window's Metal buffer, shared by the rows it imported. It is
 /// released with its last row view, so it is charged whole until then.
 pub(super) struct WindowBank {
@@ -265,41 +331,93 @@ fn cache_contains(
 }
 
 impl Store {
-    /// True when `name` is an `mmap`-backed GGUF `IQ4_NL` table (not in
-    /// `self.banks`) whose rows decode inline into contiguous BF16 without
-    /// `Fetcher`, `KQuantRepacker`, GPU `mlx_dequantize`, or `WindowBank` LRU
-    /// churn.
+    /// True when `name` is an `mmap`-backed GGUF `IQ4_NL` or `Q8_0` table (not
+    /// in `self.banks`) whose rows decode inline into contiguous BF16 without
+    /// `Fetcher`, `KQuantRepacker` / affine repack, GPU `mlx_dequantize`, or
+    /// `WindowBank` LRU churn.
     #[cfg(unix)]
-    fn can_direct_mmap_iq4nl(&self, name: &str) -> bool {
+    fn can_direct_mmap_inline(&self, name: &str) -> bool {
         !self.banks.contains_key(name)
             && self.tensors.get(name).is_some_and(|d| {
                 matches!(
                     d.encoding,
-                    super::Encoding::Gguf(crate::utils::gguf::GgufTensorType::IQ4NL)
+                    super::Encoding::Gguf(
+                        crate::utils::gguf::GgufTensorType::IQ4NL
+                            | crate::utils::gguf::GgufTensorType::Q8_0
+                    )
                 ) && self.mapped_files.contains_key(&d.path)
             })
     }
 
     #[cfg(not(unix))]
     #[inline]
-    fn can_direct_mmap_iq4nl(&self, _name: &str) -> bool {
+    fn can_direct_mmap_inline(&self, _name: &str) -> bool {
         false
     }
 
     /// True when background `Fetcher` row prefetch is unnecessary for `name`
     /// (already GPU-resident in `self.banks` or served by zero-churn inline
-    /// `mmap` `IQ4_NL -> BF16`).
+    /// `mmap` `IQ4_NL` / `Q8_0` -> `BF16`).
     pub(in super::super) fn skips_row_prefetch(&self, name: &str) -> bool {
-        self.banks.contains_key(name) || self.can_direct_mmap_iq4nl(name)
+        self.banks.contains_key(name) || self.can_direct_mmap_inline(name)
     }
 
-    /// Zero-churn inline `IQ4_NL -> BF16` decode directly from the shard `mmap`.
-    /// Eliminates `HashMap` dedup, `KQuantRepacker`, 3 MLX staging allocs,
-    /// GPU `mlx_dequantize`, and `WindowBank` `slice_axis`/`HashMap`/`touch`
-    /// churn across both `M = 1` AR decode (~1.5 µs) and `M = 1024..8192`
-    /// prefill (< 1 ms parallel across up to 16 threads), with no 65,536-row cap.
+    /// Issue non-blocking OS `madvise(MADV_WILLNEED)` hints for `rows` of an
+    /// `mmap`-backed table so page-ins overlap with GPU compute (no-op when
+    /// resident in `self.banks`, not `mmap`-backed, or on non-Unix platforms).
+    pub(in super::super) fn advise_mmap_rows(&self, name: &str, rows: &[usize]) {
+        #[cfg(unix)]
+        {
+            if rows.is_empty() || self.banks.contains_key(name) {
+                return;
+            }
+            let Some(d) = self.tensors.get(name) else {
+                return;
+            };
+            let Some(mapped) = self.mapped_files.get(&d.path) else {
+                return;
+            };
+            let Ok(total_rows) = d.rows() else {
+                return;
+            };
+            let Ok(row_bytes_u64) = d.row_bytes() else {
+                return;
+            };
+            let Ok(row_bytes) = usize::try_from(row_bytes_u64) else {
+                return;
+            };
+            if row_bytes == 0 {
+                return;
+            }
+            let mut unique: Vec<usize> = rows.iter().copied().filter(|&r| r < total_rows).collect();
+            if unique.is_empty() {
+                return;
+            }
+            unique.sort_unstable();
+            unique.dedup();
+            let mut ranges: Vec<(u64, usize)> = Vec::with_capacity(unique.len());
+            for row in unique {
+                if let Some(off) = (row as u64)
+                    .checked_mul(row_bytes_u64)
+                    .and_then(|rel| d.offset.checked_add(rel))
+                {
+                    ranges.push((off, row_bytes));
+                }
+            }
+            mapped.advise_willneed(&ranges);
+        }
+        #[cfg(not(unix))]
+        let _ = (name, rows);
+    }
+
+    /// Zero-churn inline `IQ4_NL` / `Q8_0` -> `BF16` decode directly from the
+    /// shard `mmap`. Eliminates `HashMap` dedup, `KQuantRepacker` / affine
+    /// repack, MLX staging allocs, GPU `mlx_dequantize`, and `WindowBank`
+    /// `slice_axis`/`HashMap`/`touch` churn across both `M = 1` AR decode
+    /// (~1.5 µs) and `M = 1024..8192` prefill (< 1 ms parallel across up to 16
+    /// threads), with no 65,536-row cap.
     #[cfg(unix)]
-    fn lookup_rows_mmap_iq4nl(
+    fn lookup_rows_mmap_inline(
         &mut self,
         name: &str,
         ids: &[usize],
@@ -309,14 +427,19 @@ impl Store {
         let Some(d) = self.tensors.get(name) else {
             return Ok(None);
         };
-        if !matches!(
-            d.encoding,
-            super::Encoding::Gguf(crate::utils::gguf::GgufTensorType::IQ4NL)
-        ) || !width.is_multiple_of(32)
-        {
+        let (format, block_bytes) = match d.encoding {
+            super::Encoding::Gguf(crate::utils::gguf::GgufTensorType::IQ4NL) => {
+                (InlineMmapFormat::Iq4Nl, 18usize)
+            }
+            super::Encoding::Gguf(crate::utils::gguf::GgufTensorType::Q8_0) => {
+                (InlineMmapFormat::Q8_0, 34usize)
+            }
+            _ => return Ok(None),
+        };
+        if !width.is_multiple_of(32) {
             return Ok(None);
         }
-        let row_bytes = (width / 32) * 18;
+        let row_bytes = (width / 32) * block_bytes;
         if d.row_bytes()? as usize != row_bytes {
             return Ok(None);
         }
@@ -332,7 +455,7 @@ impl Store {
         let total_elems = ids
             .len()
             .checked_mul(width)
-            .ok_or_else(|| err("IQ4_NL lookup output size overflow"))?;
+            .ok_or_else(|| err("Inline mmap lookup output size overflow"))?;
         let shape = [ids.len() as i64, width as i64];
 
         self.lookup
@@ -345,14 +468,7 @@ impl Store {
         if ids.len() <= 256 && total_elems <= 2048 {
             let mut stack_out = [0u16; 2048];
             let dst = &mut stack_out[..total_elems];
-            for (i, &row_id) in ids.iter().enumerate() {
-                let src_off = row_id * row_bytes;
-                let dst_off = i * width;
-                decode_iq4nl_row_bf16(
-                    &table_bytes[src_off..src_off + row_bytes],
-                    &mut dst[dst_off..dst_off + width],
-                );
-            }
+            decode_inline_rows(format, table_bytes, row_bytes, width, ids, dst);
             return MxArray::from_bfloat16(dst, &shape).map(Some);
         }
 
@@ -363,14 +479,7 @@ impl Store {
 
         let mut out = vec![0u16; total_elems];
         if ids.len() <= 256 || !allow_workers {
-            for (i, &row_id) in ids.iter().enumerate() {
-                let src_off = row_id * row_bytes;
-                let dst_off = i * width;
-                decode_iq4nl_row_bf16(
-                    &table_bytes[src_off..src_off + row_bytes],
-                    &mut out[dst_off..dst_off + width],
-                );
-            }
+            decode_inline_rows(format, table_bytes, row_bytes, width, ids, &mut out);
         } else {
             let max_workers = std::thread::available_parallelism()
                 .map_or(8, std::num::NonZeroUsize::get)
@@ -383,14 +492,14 @@ impl Store {
                     .zip(out.chunks_mut(chunk_rows * width))
                 {
                     scope.spawn(move || {
-                        for (i, &row_id) in id_chunk.iter().enumerate() {
-                            let src_off = row_id * row_bytes;
-                            let dst_off = i * width;
-                            decode_iq4nl_row_bf16(
-                                &table_bytes[src_off..src_off + row_bytes],
-                                &mut out_chunk[dst_off..dst_off + width],
-                            );
-                        }
+                        decode_inline_rows(
+                            format,
+                            table_bytes,
+                            row_bytes,
+                            width,
+                            id_chunk,
+                            out_chunk,
+                        );
                     });
                 }
             });
@@ -413,7 +522,7 @@ impl Store {
         }
         #[cfg(unix)]
         if !self.banks.contains_key(name)
-            && let Some(arr) = self.lookup_rows_mmap_iq4nl(name, ids, total_rows, width)?
+            && let Some(arr) = self.lookup_rows_mmap_inline(name, ids, total_rows, width)?
         {
             return Ok(arr);
         }
@@ -1808,6 +1917,10 @@ mod stage1d_lookup_tests {
         assert_eq!(mapped.slice(4, 6), Some(&b"456789"[..]));
         assert_eq!(mapped.slice(12, 5), None);
         assert_eq!(mapped.slice(u64::MAX, 1), None);
+        // Page-aligned madvise helpers safely handle in-bounds, empty, and out-of-bounds ranges.
+        mapped.advise_random(0, 16);
+        mapped.advise_random(100, 16);
+        mapped.advise_willneed(&[(0, 4), (4, 6), (12, 100), (u64::MAX, 4), (2, 0)]);
 
         // Parity against `pread` on real GGUF PLE fixture: small decode batch (<=256)
         // AND large prefill batch (>256) with zero Fetcher spawn.
@@ -2062,6 +2175,208 @@ mod stage1d_lookup_tests {
             direct_huge.to_uint16_native().unwrap(),
             ref_huge.to_uint16_native().unwrap(),
             ">65536 rows direct mmap IQ4_NL must match auto-chunked reference bit-for-bit"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn direct_mmap_q8_0_matches_gpu_dequant_across_ar_prefill_and_chunked() {
+        let dir =
+            std::env::temp_dir().join(format!("qwen4-q8-0-mmap-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+
+        const ROWS: usize = 512;
+        const WIDTH: usize = 128; // 4 Q8_0 blocks * 34 B = 136 B/row (matches real Qwen4 PLE)
+        let name = "per_layer_token_embd.weight";
+        let gguf_path = dir.join("q8_0-ple.gguf");
+        let mut raw_table = Vec::with_capacity(ROWS * (WIDTH / 32) * 34);
+        {
+            let mut b = b"GGUF".to_vec();
+            b.extend(3u32.to_le_bytes());
+            b.extend(1u64.to_le_bytes());
+            b.extend(1u64.to_le_bytes());
+            let string = |buf: &mut Vec<u8>, s: &str| {
+                buf.extend((s.len() as u64).to_le_bytes());
+                buf.extend(s.bytes());
+            };
+            string(&mut b, "general.architecture");
+            b.extend(8u32.to_le_bytes());
+            string(&mut b, "qwen4exp");
+            string(&mut b, name);
+            b.extend(2u32.to_le_bytes());
+            b.extend((WIDTH as u64).to_le_bytes());
+            b.extend((ROWS as u64).to_le_bytes());
+            b.extend((crate::utils::gguf::GgufTensorType::Q8_0 as u32).to_le_bytes());
+            b.extend(0u64.to_le_bytes());
+            while !b.len().is_multiple_of(32) {
+                b.push(0);
+            }
+            // Cover positive, negative, +0.0, -0.0, smallest f16 subnormal, and varied f16 scales
+            // plus exhaustive signed i8 coverage (-128..=127) across rows 0..2.
+            let special_d: [u16; 8] = [
+                half::f16::from_f32(0.015625).to_bits(),
+                half::f16::from_f32(-0.0078125).to_bits(),
+                0x0000, // +0.0
+                0x8000, // -0.0
+                0x0001, // smallest f16 subnormal
+                half::f16::from_f32(0.12345).to_bits(),
+                half::f16::from_f32(-0.3333).to_bits(),
+                half::f16::from_f32(1.75).to_bits(),
+            ];
+            let mut state = 0xD1B5_4A32_D192_ED03u64;
+            let mut next_u8 = || -> u8 {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (state >> 40) as u8
+            };
+            for row in 0..ROWS {
+                for blk in 0..(WIDTH / 32) {
+                    let d_bits = if row < 2 {
+                        special_d[(row * 4 + blk) % special_d.len()]
+                    } else {
+                        let s = (((row * 31 + blk * 17) % 199) as f32 - 99.0) * 0.0025;
+                        half::f16::from_f32(s).to_bits()
+                    };
+                    raw_table.extend(d_bits.to_le_bytes());
+                    if row < 2 {
+                        let base = (row * WIDTH + blk * 32) as i32 - 128;
+                        for lane in 0..32 {
+                            raw_table.push((base + lane) as i8 as u8);
+                        }
+                    } else {
+                        for _ in 0..32 {
+                            raw_table.push(next_u8());
+                        }
+                    }
+                }
+            }
+            b.extend(&raw_table);
+            std::fs::write(&gguf_path, b).unwrap();
+        }
+
+        let ggml_ref_bits = |ids: &[usize]| -> Vec<u16> {
+            let row_bytes = (WIDTH / 32) * 34;
+            let mut out = Vec::with_capacity(ids.len() * WIDTH);
+            for &row_id in ids {
+                let row = &raw_table[row_id * row_bytes..(row_id + 1) * row_bytes];
+                for blk in row.as_chunks::<34>().0 {
+                    let d = half::f16::from_le_bytes([blk[0], blk[1]]).to_f32();
+                    for &q in &blk[2..] {
+                        out.push(half::bf16::from_f32(d * (q as i8 as f32)).to_bits());
+                    }
+                }
+            }
+            out
+        };
+        let bf16_ulp_diff = |a: u16, b: u16| -> u32 {
+            if (a & 0x7fff) == 0 && (b & 0x7fff) == 0 {
+                return 0;
+            }
+            let ordered = |bits: u16| -> i32 {
+                let mag = (bits & 0x7fff) as i32;
+                if (bits & 0x8000) != 0 { -mag } else { mag }
+            };
+            ordered(a).abs_diff(ordered(b))
+        };
+
+        let mut direct_store = Store::open_fixture(&gguf_path, Some(&dir)).unwrap();
+        let mut ref_store = Store::open_fixture(&gguf_path, Some(&dir)).unwrap();
+        let ple_path = direct_store.descriptor(name).unwrap().path.clone();
+        assert!(
+            direct_store.mapped_files.contains_key(&ple_path),
+            "Q8_0 PLE GGUF must be mmap-backed on Unix"
+        );
+        assert!(
+            direct_store.skips_row_prefetch(name),
+            "skips_row_prefetch must be true for mmap-backed Q8_0"
+        );
+        // Strip mmap on the reference store so it takes the affine repack + GPU `mlx_dequantize` path.
+        ref_store.mapped_files.clear();
+        assert!(!ref_store.skips_row_prefetch(name));
+
+        // Prefetch must be a zero-cost no-op (zero Fetcher spawn) for direct mmap Q8_0.
+        let ar_ids: Vec<usize> = (0..16)
+            .map(|i| if i < 2 { i } else { (i * 29) % ROWS })
+            .collect();
+        direct_store.prefetch_table_rows(name, &ar_ids).unwrap();
+        let prefetch_keys: Vec<(String, usize)> =
+            ar_ids.iter().map(|&id| (name.to_string(), id)).collect();
+        direct_store.prefetch_rows(&prefetch_keys).unwrap();
+        assert!(
+            direct_store.rows.is_none(),
+            "prefetch must skip Fetcher for direct mmap Q8_0"
+        );
+
+        let check_batch = |label: &str,
+                           ids: &[usize],
+                           direct_store: &mut Store,
+                           ref_store: &mut Store| {
+            let direct = direct_store.lookup_rows(name, ids).unwrap();
+            let gpu_ref = ref_store.lookup_rows(name, ids).unwrap();
+            assert_eq!(direct.dtype().unwrap(), DType::BFloat16, "{label}");
+            assert_eq!(
+                direct.shape().unwrap().as_ref(),
+                &[ids.len() as i64, WIDTH as i64],
+                "{label}"
+            );
+            assert!(direct_store.rows.is_none(), "{label}: no Fetcher spawn");
+            assert!(
+                direct_store.cache.is_empty() && direct_store.window_banks.is_empty(),
+                "{label}: direct mmap Q8_0 must not churn WindowBank / LRU cache"
+            );
+            let got = direct.to_uint16_native().unwrap();
+            let exact = ggml_ref_bits(ids);
+            assert_eq!(
+                got.as_slice(),
+                exact.as_slice(),
+                "{label}: direct mmap Q8_0 must match exact GGML FP32->BF16 ref bit-for-bit (0 ULP)"
+            );
+            let gpu = gpu_ref.to_uint16_native().unwrap();
+            assert_eq!(got.len(), gpu.len(), "{label}");
+            let max_ulp = got
+                .iter()
+                .zip(gpu.iter())
+                .map(|(&a, &b)| bf16_ulp_diff(a, b))
+                .max()
+                .unwrap_or(0);
+            assert!(
+                max_ulp <= 1,
+                "{label}: direct mmap Q8_0 drifted {max_ulp} BF16 ULPs from GPU mlx_dequantize (expected <= 1)"
+            );
+        };
+
+        // 1. M = 1 AR decode (16 rows, stack buffer fast path <= 2048 elems).
+        check_batch(
+            "M=1 stack fast path",
+            &ar_ids,
+            &mut direct_store,
+            &mut ref_store,
+        );
+
+        // 2. M = 1024 Prefill (16,384 rows, parallel std::thread::scope path > 256 rows).
+        let prefill_ids: Vec<usize> = (0..16_384).map(|i| (i * 73 + 11) % ROWS).collect();
+        check_batch(
+            "M=1024 parallel prefill",
+            &prefill_ids,
+            &mut direct_store,
+            &mut ref_store,
+        );
+
+        // 3. M > 4096 (70,000 rows > 65,536 generic chunk cap): direct mmap Q8_0 vs auto-chunked GPU ref.
+        let huge_ids: Vec<usize> = (0..70_000).map(|i| (i * 37 + 3) % ROWS).collect();
+        check_batch(
+            ">65536 chunked prefill",
+            &huge_ids,
+            &mut direct_store,
+            &mut ref_store,
         );
     }
 }

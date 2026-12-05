@@ -811,8 +811,7 @@ impl Inner {
             let setup = (|| -> Result<()> {
                 for row in rows {
                     self.activate_paged_seq(row.seq_id)?;
-                    self.active_seq = None;
-                    let state = self.decoder.take_state();
+                    let state = self.take_active_state(row.seq_id);
                     bases.push(state.clone());
                     lanes.push(super::decoder::Lane {
                         seq: row.seq_id,
@@ -897,8 +896,7 @@ impl Inner {
             let setup = (|| -> Result<()> {
                 for row in rows {
                     self.activate_paged_seq(row.seq_id)?;
-                    self.active_seq = None;
-                    let state = self.decoder.take_state();
+                    let state = self.take_active_state(row.seq_id);
                     vlanes.push(super::decoder::VerifyLane {
                         seq: row.seq_id,
                         tokens: row.tokens.clone(),
@@ -968,8 +966,7 @@ impl Inner {
                 }
             }
             self.activate_paged_seq(row.seq_id)?;
-            self.active_seq = None;
-            let state = self.decoder.take_state();
+            let state = self.take_active_state(row.seq_id);
             let mut vlanes = vec![super::decoder::VerifyLane {
                 seq: row.seq_id,
                 tokens: row.tokens.clone(),
@@ -1160,7 +1157,7 @@ impl Inner {
                     }
                     _ => unreachable!("Qwen4 pending target changed during commit_mtp"),
                 }
-                self.saved_history = self.decoder.history.clone();
+                self.sync_saved_history_from_decoder();
                 if let Some((boundary, cell)) = boundary_capture {
                     self.store_bf16_decode_checkpoint(row.seq_id, boundary, cell);
                 } else {

@@ -8,6 +8,9 @@ import type { SessionCapableModel } from '@mlx-node/lm/chat-session';
 import {
   GEMMA4_SAMPLING_DEFAULTS,
   LFM2_SAMPLING_DEFAULTS,
+  QWEN3_NON_THINKING_SAMPLING_DEFAULTS,
+  QWEN35_SAMPLING_DEFAULTS,
+  QWEN4_EXP_NON_THINKING_SAMPLING_DEFAULTS,
   QWEN_SAMPLING_DEFAULTS,
   launchPresetFor,
 } from '@mlx-node/lm/family-data';
@@ -91,9 +94,10 @@ describe('QWEN launch-preset repetition cutoff is default-off', () => {
   });
 });
 
-describe('Qwen3.8-Flash-Next launch preset', () => {
-  // The GGUF's `general.sampling.*` and Splash's QWEN_SAMPLING: 1.0 / 0.95 / 20.
-  it('samples at temperature 1.0, top_p 0.95, top_k 20 with no penalties', () => {
+describe('Qwen4 / Qwen3.8-Flash-Next launch preset', () => {
+  // Official model card, GGUF `general.sampling.*`, and Splash's QWEN_SAMPLING:
+  // thinking 1.0 / 0.95 / 20 / presence 0; non-thinking 0.7 / 0.8 / 20 / presence 1.5.
+  it('samples at thinking defaults and exposes official non-thinking defaults', () => {
     expect(launchPresetFor('qwen4_exp')!.sampling).toEqual({
       temperature: 1.0,
       topP: 0.95,
@@ -102,6 +106,42 @@ describe('Qwen3.8-Flash-Next launch preset', () => {
       presencePenalty: 0,
       repetitionPenalty: 1,
     });
+    expect(launchPresetFor('qwen4_exp')!.nonThinkingSampling).toEqual(QWEN4_EXP_NON_THINKING_SAMPLING_DEFAULTS);
+    expect(launchPresetFor('qwen4_exp')!.nonThinkingSampling).toEqual({
+      temperature: 0.7,
+      topP: 0.8,
+      topK: 20,
+      minP: 0,
+      presencePenalty: 1.5,
+      repetitionPenalty: 1,
+    });
+  });
+});
+
+describe('official Qwen3 / Qwen3.5 / Gemma4 launch presets', () => {
+  it('exposes official Gemma4 sampling defaults (temperature 1.0)', () => {
+    expect(launchPresetFor('gemma4')!.sampling).toEqual({
+      temperature: 1.0,
+      topP: 0.95,
+      topK: 64,
+      minP: 0,
+      presencePenalty: 0,
+      repetitionPenalty: 1,
+    });
+  });
+
+  it('exposes official Qwen3.5 / Qwen3.5 MoE thinking and non-thinking defaults', () => {
+    for (const family of ['qwen3_5', 'qwen3_5_moe'] as const) {
+      expect(launchPresetFor(family)!.sampling).toEqual(QWEN35_SAMPLING_DEFAULTS);
+      expect(launchPresetFor(family)!.nonThinkingSampling).toEqual(QWEN_SAMPLING_DEFAULTS.instructGeneral);
+    }
+  });
+
+  it('exposes official Qwen3 / Qwen3 MoE thinking and non-thinking defaults', () => {
+    for (const family of ['qwen3', 'qwen3_moe'] as const) {
+      expect(launchPresetFor(family)!.sampling).toEqual(QWEN_SAMPLING_DEFAULTS.thinkingCoding);
+      expect(launchPresetFor(family)!.nonThinkingSampling).toEqual(QWEN3_NON_THINKING_SAMPLING_DEFAULTS);
+    }
   });
 });
 

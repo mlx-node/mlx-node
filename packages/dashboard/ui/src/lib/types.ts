@@ -76,6 +76,8 @@ export interface CatalogBuildItem {
   note?: string;
   /** What comes with the weights. */
   included?: string;
+  /** Physical RAM in GiB required to offer this build. */
+  minMemoryGb?: number;
   /** Minimum CUDA device memory in GiB required on non-macOS hosts. */
   minGpuMemoryGb?: number;
   /**

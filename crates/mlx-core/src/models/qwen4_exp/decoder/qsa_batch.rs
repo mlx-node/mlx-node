@@ -504,7 +504,7 @@ impl WaveQsaLayout {
         >,
         num_lanes: usize,
         total_rows: usize,
-        mut single_cache: Option<&mut paged::GatherBlockTableCache>,
+        mut block_cache: Option<&mut paged::GatherBlockTableCache>,
     ) -> Result<Self> {
         let page_size = adapter.block_size() as usize;
         let mut all_positions: Vec<[i64; 3]> = Vec::with_capacity(total_rows);
@@ -516,7 +516,13 @@ impl WaveQsaLayout {
         let mut row_to_lane = Vec::with_capacity(total_rows);
         let mut query_ends = Vec::with_capacity(total_rows);
         let mut slot_vals: Vec<i64> = Vec::with_capacity(total_rows);
-        let mut lane_block_ids: Vec<Vec<i32>> = Vec::with_capacity(num_lanes);
+        let mut lane_block_ids: Vec<Vec<i32>> = Vec::new();
+        let mut lane_tables: Vec<(&mlx_paged_attn::SequenceBlockTable, usize)> =
+            if num_lanes >= 2 && block_cache.is_some() {
+                Vec::with_capacity(num_lanes)
+            } else {
+                Vec::new()
+            };
         let mut cached_single_bt: Option<MxArray> = None;
 
         for (l_idx, (seq, state, r_l)) in lanes.enumerate() {
@@ -563,9 +569,11 @@ impl WaveQsaLayout {
                 query_ends.push((pos + 1) as i32);
             }
             if num_lanes == 1
-                && let Some(cache) = single_cache.as_deref_mut()
+                && let Some(cache) = block_cache.as_deref_mut()
             {
                 cached_single_bt = Some(cache.get_or_build_row(table, page_size, base + r_l)?);
+            } else if block_cache.is_some() {
+                lane_tables.push((table, base + r_l));
             } else {
                 let bids = build_decode_block_ids(table, 0);
                 if bids.len() * page_size < base + r_l {
@@ -579,6 +587,8 @@ impl WaveQsaLayout {
 
         let block_tables = if let Some(bt) = cached_single_bt {
             bt
+        } else if let Some(cache) = block_cache {
+            cache.get_or_build_batch(&lane_tables, page_size)?
         } else {
             let max_pages = lane_block_ids
                 .iter()
@@ -657,13 +667,14 @@ impl WaveQsaLayout {
     pub(super) fn from_step_lanes(
         adapter: &crate::transformer::paged_kv_cache_adapter::PagedKVCacheAdapter,
         lanes: &[Lane],
+        block_cache: Option<&mut paged::GatherBlockTableCache>,
     ) -> Result<Self> {
         Self::build(
             adapter,
             lanes.iter().map(|l| (l.seq, &l.state, 1usize)),
             lanes.len(),
             lanes.len(),
-            None,
+            block_cache,
         )
     }
 }
@@ -2954,7 +2965,11 @@ impl Decoder {
                 let adapter = self.paged.as_ref().ok_or_else(|| {
                     Error::from_reason("Qwen4 lanes_step QSA missing paged cache")
                 })?;
-                owned_layout = WaveQsaLayout::from_step_lanes(adapter, lanes)?;
+                owned_layout = WaveQsaLayout::from_step_lanes(
+                    adapter,
+                    lanes,
+                    Some(&mut self.gather_block_cache.borrow_mut()),
+                )?;
                 &owned_layout
             }
         };

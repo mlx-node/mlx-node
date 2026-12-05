@@ -212,11 +212,14 @@ const GGUF_TYPE_UINT16 = 2;
 const GGUF_TYPE_INT16 = 3;
 const GGUF_TYPE_UINT32 = 4;
 const GGUF_TYPE_INT32 = 5;
+const GGUF_TYPE_FLOAT32 = 6;
 const GGUF_TYPE_BOOL = 7;
 const GGUF_TYPE_STRING = 8;
 const GGUF_TYPE_ARRAY = 9;
 const GGUF_TYPE_UINT64 = 10;
 const GGUF_TYPE_INT64 = 11;
+const GGUF_TYPE_FLOAT64 = 12;
+const MAX_INT32 = 2_147_483_647;
 const EMBEDDING_LENGTH_SUFFIX = '.embedding_length';
 const CONTEXT_LENGTH_SUFFIX = '.context_length';
 /** Maximum split shard count accepted by the native GGUF loader (`resolve_gguf_shards`). */
@@ -416,6 +419,41 @@ function readUnsignedIntValueSync(reader: SyncWindowReader, type: number): numbe
   return undefined;
 }
 
+async function readFloatValue(reader: HeaderCursor, type: number): Promise<number | undefined> {
+  if (type === GGUF_TYPE_FLOAT32) {
+    const value = (await reader.bytes(4)).readFloatLE();
+    return Number.isFinite(value) ? value : undefined;
+  }
+  if (type === GGUF_TYPE_FLOAT64) {
+    const value = (await reader.bytes(8)).readDoubleLE();
+    return Number.isFinite(value) ? value : undefined;
+  }
+  await reader.skipValue(type);
+  return undefined;
+}
+
+function readFloatValueSync(reader: SyncWindowReader, type: number): number | undefined {
+  if (type === GGUF_TYPE_FLOAT32) {
+    const value = reader.bytes(4).readFloatLE();
+    return Number.isFinite(value) ? value : undefined;
+  }
+  if (type === GGUF_TYPE_FLOAT64) {
+    const value = reader.bytes(8).readDoubleLE();
+    return Number.isFinite(value) ? value : undefined;
+  }
+  reader.skipValue(type);
+  return undefined;
+}
+
+/** Per-checkpoint sampling defaults embedded under GGUF `general.sampling.*`. */
+export interface GgufSamplingMetadata {
+  temperature?: number;
+  topP?: number;
+  topK?: number;
+  minP?: number;
+  repetitionPenalty?: number;
+}
+
 export interface GgufDiscoveryMetadata {
   architecture: string;
   /**
@@ -445,6 +483,8 @@ export interface GgufDiscoveryMetadata {
   embeddingLength?: number;
   /** `${architecture}.context_length` of the backbone GGUF. */
   contextLength?: number;
+  /** Per-checkpoint `general.sampling.*` metadata (`temp`, `top_p`, `top_k`, `min_p`, `penalty_repeat`). */
+  sampling?: GgufSamplingMetadata;
 }
 
 interface DiscoveryReadResult {
@@ -582,6 +622,11 @@ async function readGgufSourceDiscoveryMetadataInternal(
   let tokenTypeCount: number | undefined;
   let hasMerges = false;
   let hasQwen3NonDenseKey = false;
+  let sampling: GgufSamplingMetadata | undefined;
+  const setSampling = <K extends keyof GgufSamplingMetadata>(field: K, value: number): void => {
+    sampling ??= {};
+    sampling[field] = value;
+  };
   const keys = new Set<string>();
   for (let index = 0; index < count; index++) {
     const key = await reader.string();
@@ -634,6 +679,21 @@ async function readGgufSourceDiscoveryMetadataInternal(
     } else if (key.endsWith(CONTEXT_LENGTH_SUFFIX)) {
       const value = await readUnsignedIntValue(reader, type);
       if (value !== undefined && value > 0) contextLengths.set(key.slice(0, -CONTEXT_LENGTH_SUFFIX.length), value);
+    } else if (key === 'general.sampling.temp') {
+      const value = await readFloatValue(reader, type);
+      if (value !== undefined && value >= 0) setSampling('temperature', value);
+    } else if (key === 'general.sampling.top_p') {
+      const value = await readFloatValue(reader, type);
+      if (value !== undefined && value >= 0) setSampling('topP', value);
+    } else if (key === 'general.sampling.top_k') {
+      const value = await readUnsignedIntValue(reader, type);
+      if (value !== undefined && value <= MAX_INT32) setSampling('topK', value);
+    } else if (key === 'general.sampling.min_p') {
+      const value = await readFloatValue(reader, type);
+      if (value !== undefined && value >= 0) setSampling('minP', value);
+    } else if (key === 'general.sampling.penalty_repeat') {
+      const value = await readFloatValue(reader, type);
+      if (value !== undefined && value > 0) setSampling('repetitionPenalty', value);
     } else if (key === 'tokenizer.ggml.tokens' && type === GGUF_TYPE_ARRAY) {
       const element = await reader.u32();
       const length = await reader.length();
@@ -688,6 +748,7 @@ async function readGgufSourceDiscoveryMetadataInternal(
       ...(projectionDim !== undefined ? { projectionDim } : {}),
       ...(embeddingLength !== undefined ? { embeddingLength } : {}),
       ...(contextLength !== undefined ? { contextLength } : {}),
+      ...(sampling !== undefined ? { sampling } : {}),
     },
     splitCount,
     splitNo,
@@ -884,6 +945,11 @@ function readGgufSingleDiscoveryMetadataSync(path: string): DiscoveryReadResult 
     let tokenTypeCount: number | undefined;
     let hasMerges = false;
     let hasQwen3NonDenseKey = false;
+    let sampling: GgufSamplingMetadata | undefined;
+    const setSampling = <K extends keyof GgufSamplingMetadata>(field: K, value: number): void => {
+      sampling ??= {};
+      sampling[field] = value;
+    };
     const keys = new Set<string>();
     for (let index = 0; index < count; index++) {
       const key = reader.string();
@@ -936,6 +1002,21 @@ function readGgufSingleDiscoveryMetadataSync(path: string): DiscoveryReadResult 
       } else if (key.endsWith(CONTEXT_LENGTH_SUFFIX)) {
         const value = readUnsignedIntValueSync(reader, type);
         if (value !== undefined && value > 0) contextLengths.set(key.slice(0, -CONTEXT_LENGTH_SUFFIX.length), value);
+      } else if (key === 'general.sampling.temp') {
+        const value = readFloatValueSync(reader, type);
+        if (value !== undefined && value >= 0) setSampling('temperature', value);
+      } else if (key === 'general.sampling.top_p') {
+        const value = readFloatValueSync(reader, type);
+        if (value !== undefined && value >= 0) setSampling('topP', value);
+      } else if (key === 'general.sampling.top_k') {
+        const value = readUnsignedIntValueSync(reader, type);
+        if (value !== undefined && value <= MAX_INT32) setSampling('topK', value);
+      } else if (key === 'general.sampling.min_p') {
+        const value = readFloatValueSync(reader, type);
+        if (value !== undefined && value >= 0) setSampling('minP', value);
+      } else if (key === 'general.sampling.penalty_repeat') {
+        const value = readFloatValueSync(reader, type);
+        if (value !== undefined && value > 0) setSampling('repetitionPenalty', value);
       } else if (key === 'tokenizer.ggml.tokens' && type === GGUF_TYPE_ARRAY) {
         const element = reader.u32();
         const length = reader.length();
@@ -990,6 +1071,7 @@ function readGgufSingleDiscoveryMetadataSync(path: string): DiscoveryReadResult 
         ...(projectionDim !== undefined ? { projectionDim } : {}),
         ...(embeddingLength !== undefined ? { embeddingLength } : {}),
         ...(contextLength !== undefined ? { contextLength } : {}),
+        ...(sampling !== undefined ? { sampling } : {}),
       },
       splitCount,
       splitNo,

@@ -336,6 +336,13 @@ export interface SessionRegistryOptions {
    */
   samplingDefaults?: ChatConfig;
   /**
+   * Optional non-thinking sampling defaults forwarded into every `ChatSession`
+   * this registry allocates (as `nonThinkingSamplingDefaults`). Applied by
+   * `ChatSession.mergeConfig` on top of `samplingDefaults` when a turn runs in
+   * non-thinking mode (`reasoningEffort` `'none'` or `'off'`).
+   */
+  nonThinkingSamplingDefaults?: ChatConfig;
+  /**
    * Optional per-model cap for generated output tokens. Endpoint handlers
    * apply it after request mapping, before dispatching into native decode.
    */
@@ -479,6 +486,7 @@ export class SessionRegistry {
    * {@link SessionRegistryOptions.samplingDefaults}.
    */
   private samplingDefaults: ChatConfig | undefined;
+  private nonThinkingSamplingDefaults: ChatConfig | undefined;
   private maxOutputTokens: number | undefined;
   /**
    * Number of callers that are currently WAITING for the per-model
@@ -589,6 +597,7 @@ export class SessionRegistry {
     this.maxConcurrentDispatches =
       Number.isSafeInteger(requestedConcurrency) && requestedConcurrency > 1 ? requestedConcurrency : 1;
     this.samplingDefaults = opts.samplingDefaults;
+    this.nonThinkingSamplingDefaults = opts.nonThinkingSamplingDefaults;
     this.maxOutputTokens = opts.maxOutputTokens;
   }
 
@@ -601,11 +610,14 @@ export class SessionRegistry {
    * pinned sampling knobs by picking a cold-replay path.
    */
   private newSession(): ChatSession<SessionCapableModel> {
-    if (this.samplingDefaults === undefined) {
+    if (this.samplingDefaults === undefined && this.nonThinkingSamplingDefaults === undefined) {
       return new ChatSession(this.model);
     }
     return new ChatSession(this.model, {
-      defaultConfig: this.samplingDefaults,
+      ...(this.samplingDefaults !== undefined ? { defaultConfig: this.samplingDefaults } : {}),
+      ...(this.nonThinkingSamplingDefaults !== undefined
+        ? { nonThinkingSamplingDefaults: this.nonThinkingSamplingDefaults }
+        : {}),
     });
   }
 
@@ -855,6 +867,14 @@ export class SessionRegistry {
     return this.samplingDefaults;
   }
 
+  /**
+   * Current non-thinking sampling defaults applied to every new `ChatSession`
+   * this registry allocates. Exposed primarily for tests and diagnostics.
+   */
+  get defaultNonThinkingSamplingConfig(): ChatConfig | undefined {
+    return this.nonThinkingSamplingDefaults;
+  }
+
   get outputTokenLimit(): number | undefined {
     return this.maxOutputTokens;
   }
@@ -870,6 +890,14 @@ export class SessionRegistry {
    */
   setSamplingDefaults(defaults: ChatConfig | undefined): void {
     this.samplingDefaults = defaults;
+  }
+
+  /**
+   * Replace the non-thinking sampling defaults forwarded into every future
+   * `ChatSession` this registry allocates. Mirrors {@link setSamplingDefaults}.
+   */
+  setNonThinkingSamplingDefaults(defaults: ChatConfig | undefined): void {
+    this.nonThinkingSamplingDefaults = defaults;
   }
 
   setMaxOutputTokens(limit: number | undefined): void {

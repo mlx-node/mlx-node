@@ -264,6 +264,7 @@ export function makeSwapController(
               const oldEntry = byName.get(oldResident.name);
               registry.registerAny(oldResident.name, oldInstance, {
                 samplingDefaults: oldEntry?.preset.sampling,
+                nonThinkingSamplingDefaults: oldEntry?.preset.nonThinkingSampling,
                 maxOutputTokens: oldEntry?.preset.maxOutputTokens,
                 identity: oldEntry ? identityOf(oldEntry) : undefined,
               });
@@ -275,6 +276,7 @@ export function makeSwapController(
         instance = loaded as unknown as SessionCapableModel | SystemOneModel;
         registry.registerAny(targetEntry.name, instance, {
           samplingDefaults: targetEntry.preset.sampling,
+          nonThinkingSamplingDefaults: targetEntry.preset.nonThinkingSampling,
           maxOutputTokens: targetEntry.preset.maxOutputTokens,
           identity: identityOf(targetEntry),
         });
@@ -297,6 +299,7 @@ export function makeSwapController(
         if (aliasName === targetEntry.name) continue;
         registry.registerAny(aliasName, instance, {
           samplingDefaults: targetEntry.preset.sampling,
+          nonThinkingSamplingDefaults: targetEntry.preset.nonThinkingSampling,
           maxOutputTokens: targetEntry.preset.maxOutputTokens,
         });
         aliases.add(aliasName);
@@ -307,6 +310,7 @@ export function makeSwapController(
       if (isAlias) {
         registry.registerAny(name, instance, {
           samplingDefaults: targetEntry.preset.sampling,
+          nonThinkingSamplingDefaults: targetEntry.preset.nonThinkingSampling,
           maxOutputTokens: targetEntry.preset.maxOutputTokens,
         });
         aliases.add(name);
@@ -330,6 +334,7 @@ export function makeSwapController(
     if (instance === undefined) return false;
     registry.registerAny(name, instance, {
       samplingDefaults: selectedEntry.preset.sampling,
+      nonThinkingSamplingDefaults: selectedEntry.preset.nonThinkingSampling,
       maxOutputTokens: selectedEntry.preset.maxOutputTokens,
     });
     aliases.add(name);
