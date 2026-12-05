@@ -1076,6 +1076,7 @@ const live = {
       version: '0.0.26',
       port: PORT,
       persistPagedCache: true,
+      formFactor: 'laptop',
       coldCapture: null,
       health: 'ok',
       mem: {
