@@ -21,6 +21,7 @@ export type HostKind = 'serve' | 'launch' | 'desktop' | 'embedded';
 export const HOST_KINDS: readonly HostKind[] = ['serve', 'launch', 'desktop', 'embedded'];
 
 export type RuntimeHealth = 'ok' | 'loading' | 'degraded' | 'error';
+export type HostFormFactor = 'laptop' | 'desktop';
 export type RuntimeCapability = 'chat' | 'audio' | 'rerank' | 'decision';
 
 /** Per file; beyond it only `load` and `exit` records are appended. */
@@ -282,6 +283,8 @@ export interface RuntimeLiveFile {
   host: HostKind;
   version: string;
   port: number;
+  /** This machine: a Mac with an internal battery is a laptop, any other Mac a desktop; null off macOS. */
+  formFactor: HostFormFactor | null;
   /** Whether this engine's model loads see the paged KV disk cache switched on. */
   persistPagedCache: boolean;
   /** The per-turn capture limits the paged loads read; null when the disk cache is off. */
