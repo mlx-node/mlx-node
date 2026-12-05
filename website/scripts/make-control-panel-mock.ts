@@ -1036,6 +1036,7 @@ const liveTurn = {
   phase: 'decode' as const,
   waitMs: 0,
   slotMs: 0,
+  slotReason: null,
   prepareMs: LIVE_PREPARE_MS,
   prefillElapsedMs: liveTtft - LIVE_PREPARE_MS,
   decodeElapsedMs: NOW - LIVE_STARTED - liveTtft,
