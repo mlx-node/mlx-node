@@ -25,6 +25,8 @@ export interface KeyValueItem {
   copy?: string;
   /** tabular-nums, right-aligned in 'rows' layout. */
   numeric?: boolean;
+  /** Per-row loading state; overrides the list-level `loading` prop when set. */
+  loading?: boolean;
 }
 
 export interface KeyValueProps {
@@ -71,7 +73,7 @@ export function KeyValue({
             data-numeric={item.numeric === true ? '' : undefined}
             data-copy={item.copy !== undefined ? '' : undefined}
           >
-            <Placeholder loading={loading} width="60%" step={index} className={styles.slot}>
+            <Placeholder loading={item.loading ?? loading} width="60%" step={index} className={styles.slot}>
               <span className={styles.text}>{valueOf(item.value)}</span>
               {item.hint !== undefined ? (
                 <span

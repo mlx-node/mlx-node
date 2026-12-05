@@ -3843,8 +3843,10 @@ tokens as rated. `prefill_ms` is the sum of the calls' time to
 first token, not the native prefill window, and is read only together with `prefill_tokens`;
 `prefill_tokens_per_second` and `prefill_input_tokens` are not read. Prefill speed reads only `prefill_ms` +
 `prefill_tokens` (both, or neither), with `prefill_calls` for the per-call size floor and `usage.modelCalls` for
-`k of n model calls`. mlx-agent v0.3.4 writes neither `prefill_tokens` nor `prefill_calls`, so the page says
-`not measured in this session`.
+`k of n model calls`. When a turn's `updates.jsonl` lacks `prefill_tokens` (e.g. mlx-agent v0.3.4),
+`GET /api/sessions/:id` falls back to SQLite `traces` (`client_session = <id>`, `client_call = 'turn'`,
+`outcome = 'ok'`, matched to each turn's timestamp window with single-assignment) to fill `prefillMs`,
+`prefillTokens` and `prefillCalls`; turns without matching measured traces still show `not measured in this session`.
 
 grok's `*.lock` files are never opened: grok blocks on `LOCK_EX`, so a lock held
 from Node would stall the agent. From mlx-agent v0.3.0 every resident session

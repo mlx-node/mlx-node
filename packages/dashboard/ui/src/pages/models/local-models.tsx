@@ -4,8 +4,10 @@ import type { ReactElement, ReactNode } from 'react';
 import { ConfirmPopover, type ConfirmContent } from '../../components/arc-x/confirm-popover/confirm-popover';
 import { DataTable, type DataColumn } from '../../components/arc-x/data-table/data-table';
 import { Disclosure } from '../../components/arc-x/disclosure/disclosure';
+import { LiveLabel } from '../../components/arc-x/live-label/live-label';
 import { MiniSpark } from '../../components/arc-x/mini-spark/mini-spark';
 import { ModelBadge } from '../../components/arc-x/model-badge/model-badge';
+import { MorphLoader } from '../../components/arc-x/morph-loader/morph-loader';
 import { Panel } from '../../components/arc-x/panel/panel';
 import { PathText } from '../../components/arc-x/path-text/path-text';
 import { Placeholder } from '../../components/arc-x/placeholder/placeholder';
@@ -484,8 +486,14 @@ export function LocalModels(props: LocalModelsProps): ReactElement {
     <Panel
       title="Local models"
       padding="none"
+      busy={props.loading}
       actions={
-        dir === '' ? undefined : (
+        props.loading ? (
+          <span className="inline-flex items-center gap-1.5 text-caption text-secondary">
+            <MorphLoader status="loading" size={14} />
+            <LiveLabel active>Scanning models</LiveLabel>
+          </span>
+        ) : dir === '' ? undefined : (
           <span className="flex min-w-0 items-center gap-1">
             <PathText path={dir} maxChars={44} className="truncate text-caption text-secondary" />
             <CopyButton value={dir} iconOnly variant="plain" label="Copy models directory" />

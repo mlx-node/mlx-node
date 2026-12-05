@@ -193,32 +193,178 @@ function rewoundSinceEnd(lines: readonly string[]): boolean {
   return false;
 }
 
+/** Plausible time interval and `client_turn` set of turns discarded by a `rewind_marker`. */
+export interface RewoundRange {
+  minStartMs: number;
+  maxEndMs: number;
+  /** 1-based expected `client_turn` values (`promptIndex + 1`) from dropped prompts, or `null` if any dropped turn lacked a promptIndex. */
+  clientTurns: ReadonlySet<number> | null;
+}
+
+/** Internal timestamp-precision and rewind metadata attached to `parseUpdates().turns`. */
+export interface TurnTimingInfo {
+  /** Parallel to `turns`: whether each turn's `turn_completed` timestamp was whole-second floored (no `_meta.agentTimestampMs`). */
+  endFloored: readonly boolean[];
+  /** Parallel to `turns`: whether each turn's earliest timed prompt/work timestamp was whole-second floored. */
+  startFloored: readonly boolean[];
+  /** Whether the trailing open turn's earliest timed entry was whole-second floored. */
+  openStartFloored: boolean;
+  /** Parallel to `turns`: unique recorded `promptIndex` (typed prompt or wake), or `null` when absent or conflicting. */
+  turnPromptIndices: readonly (number | null)[];
+  /** Parallel to `turns`: true when a window holds >1 prompt entry or conflicting prompt indices (e.g. an unfinished prompt before a completed one). */
+  turnPromptConflicts: readonly boolean[];
+  /** Unique recorded `promptIndex` of the trailing open turn (typed prompt or wake), or `null` when absent or conflicting. */
+  openPromptIndex: number | null;
+  /** True when the trailing open window holds >1 prompt entry or conflicting prompt indices. */
+  openPromptConflict: boolean;
+  /** Plausible intervals of turns discarded by `rewind` markers in `updates.jsonl`. */
+  rewound: readonly RewoundRange[];
+}
+
+const turnTimingMap = new WeakMap<readonly TurnMetric[], TurnTimingInfo>();
+
+/** Timing precision and rewound-interval metadata attached to a `parseUpdates().turns` array. */
+export function turnTimingOf(turns: readonly TurnMetric[]): TurnTimingInfo | undefined {
+  return turnTimingMap.get(turns);
+}
+
+function summarizeDropped(
+  dropped: readonly string[],
+  droppedPrompts: ReadonlyArray<{ index: number; promptIndex: number | null }>,
+  markerLine: string,
+): RewoundRange | null {
+  let minStartMs = Number.POSITIVE_INFINITY;
+  let maxEndMs = Number.NEGATIVE_INFINITY;
+  let hasOpenDroppedTurn = false;
+  let curTurnHasTimedPrompt = false;
+  let curTurnHasKnownPrompt = false;
+  let curTurnHost = false;
+  let unknownClientTurn = droppedPrompts.length === 0 || droppedPrompts.some((p) => p.promptIndex === null);
+  const clientTurns = new Set<number>();
+  for (const p of droppedPrompts) {
+    if (p.promptIndex !== null) clientTurns.add(p.promptIndex + 1);
+  }
+
+  for (const line of dropped) {
+    const n = parseLine(line);
+    if (n === null) continue;
+    const tag = n.update.sessionUpdate;
+    if (n.ts > 0) {
+      if (n.ts < minStartMs) minStartMs = n.ts;
+      const lineEnd = n.tsFloored === true ? n.ts + 999 : n.ts;
+      if (lineEnd > maxEndMs) maxEndMs = lineEnd;
+    }
+    if (!n.xai) {
+      if (tag === 'user_message_chunk') {
+        if (isModelNoteBlock(n.update.content)) continue;
+        const meta = isRecord(n.update._meta) ? n.update._meta : {};
+        if (meta.hideFromScrollback === true) {
+          hasOpenDroppedTurn = true;
+          curTurnHost = false;
+          if (n.ts > 0) curTurnHasTimedPrompt = true;
+          if (isUsize(meta.promptIndex)) {
+            clientTurns.add(meta.promptIndex + 1);
+            curTurnHasKnownPrompt = true;
+          } else {
+            const content = n.update.content;
+            const displayText =
+              isRecord(content) && content.type === 'text' && isRecord(content._meta)
+                ? str(content._meta.displayText)
+                : null;
+            if ((displayText ?? contentBlockText(content)) !== '') unknownClientTurn = true;
+          }
+        } else if (meta.hostTurn === true) {
+          curTurnHost = true;
+        } else if (meta.interjection !== true && meta[NOTE_META] !== true) {
+          hasOpenDroppedTurn = true;
+          curTurnHost = false;
+          if (n.ts > 0) curTurnHasTimedPrompt = true;
+          if (isUsize(meta.promptIndex)) {
+            clientTurns.add(meta.promptIndex + 1);
+            curTurnHasKnownPrompt = true;
+          }
+        }
+      } else if (
+        tag === 'agent_message_chunk' ||
+        tag === 'agent_thought_chunk' ||
+        tag === 'tool_call' ||
+        tag === 'tool_call_update' ||
+        tag === 'plan'
+      ) {
+        const meta = isRecord(n.update._meta) ? n.update._meta : {};
+        if (meta.hostTurn !== true) hasOpenDroppedTurn = true;
+      }
+    } else if (tag === 'turn_completed') {
+      if (!curTurnHost && !curTurnHasKnownPrompt) unknownClientTurn = true;
+      if (n.ts > 0 && !(n.tsFloored === true && curTurnHasTimedPrompt)) {
+        const elapsed = num(n.update.elapsed_ms);
+        if (elapsed !== null && elapsed > 0 && elapsed <= n.ts) {
+          const start = Math.floor(n.ts - elapsed);
+          if (start < minStartMs) minStartMs = start;
+        }
+      }
+      hasOpenDroppedTurn = false;
+      curTurnHasTimedPrompt = false;
+      curTurnHasKnownPrompt = false;
+      curTurnHost = false;
+    }
+  }
+
+  if (hasOpenDroppedTurn) {
+    if (!curTurnHost && !curTurnHasKnownPrompt) unknownClientTurn = true;
+    const marker = parseLine(markerLine);
+    if (marker !== null && marker.ts > 0) {
+      const markerEnd = marker.tsFloored === true ? marker.ts + 999 : marker.ts;
+      if (markerEnd > maxEndMs) maxEndMs = markerEnd;
+    }
+  }
+
+  if (!Number.isFinite(minStartMs) || !Number.isFinite(maxEndMs) || minStartMs > maxEndMs) return null;
+  return {
+    minStartMs,
+    maxEndMs,
+    clientTurns: unknownClientTurn || clientTurns.size === 0 ? null : clientTurns,
+  };
+}
+
+function filterRewindLinesWithDropped(lines: string[]): { kept: string[]; rewound: RewoundRange[] } {
+  if (!lines.some((l) => l.includes(REWIND_MARKER))) return { kept: lines, rewound: [] };
+  const result: string[] = [];
+  const starts: Array<{ index: number; promptIndex: number | null }> = [];
+  const rewound: RewoundRange[] = [];
+  const tracker = new UserRunTracker();
+  for (const line of lines) {
+    const step = rewindStep(line);
+    if (step.kind === 'rewind') {
+      if (step.target < starts.length) {
+        const cut = starts[step.target]!.index;
+        if (cut < result.length) {
+          const range = summarizeDropped(result.slice(cut), starts.slice(step.target), line);
+          if (range !== null) rewound.push(range);
+          result.length = cut;
+        }
+        starts.length = step.target;
+      }
+      tracker.onNonUser();
+      continue;
+    }
+    if (step.kind === 'user') {
+      if (tracker.onUser(step.promptIndex)) starts.push({ index: result.length, promptIndex: step.promptIndex });
+    } else {
+      tracker.onNonUser();
+    }
+    result.push(line);
+  }
+  return { kept: result, rewound };
+}
+
 /**
  * grok `filter_rewind_lines`: a marker's `target_prompt_index` is an ordinal into
  * the COUNTED user runs seen so far; everything from that run's first line up to
  * the marker is dropped, as is the marker. Out of range keeps everything.
  */
 export function filterRewindLines(lines: string[]): string[] {
-  if (!lines.some((l) => l.includes(REWIND_MARKER))) return lines;
-  const result: string[] = [];
-  const starts: number[] = [];
-  const tracker = new UserRunTracker();
-  for (const line of lines) {
-    const step = rewindStep(line);
-    if (step.kind === 'rewind') {
-      result.length = step.target < starts.length ? starts[step.target]! : result.length;
-      starts.length = Math.min(starts.length, step.target);
-      tracker.onNonUser();
-      continue;
-    }
-    if (step.kind === 'user') {
-      if (tracker.onUser(step.promptIndex)) starts.push(result.length);
-    } else {
-      tracker.onNonUser();
-    }
-    result.push(line);
-  }
-  return result;
+  return filterRewindLinesWithDropped(lines).kept;
 }
 
 /**
@@ -579,6 +725,8 @@ interface Notification {
   xai: boolean;
   update: Json;
   ts: number;
+  /** Whether `ts` came from whole-second envelope `timestamp` (floored, no `_meta.agentTimestampMs`). */
+  tsFloored?: boolean;
   /** `_meta.totalTokens` of the line: the agent's count of the conversation's current context. */
   contextUsed: number | null;
   /** `_meta.cancellationCategory` of the line (a turn end's): why the agent cancelled the turn. */
@@ -806,10 +954,12 @@ function parseLine(line: string): Notification | null {
   const meta = notification._meta;
   const agentMs = isRecord(meta) ? num(meta.agentTimestampMs) : null;
   const seconds = num(obj.timestamp);
+  const ts = epochMs(agentMs ?? (seconds !== null ? seconds * 1000 : 0));
   return {
     xai,
     update: notification.update,
-    ts: epochMs(agentMs ?? (seconds !== null ? seconds * 1000 : 0)),
+    ts,
+    tsFloored: ts > 0 && agentMs === null && seconds !== null && Number.isFinite(seconds) && seconds > 0,
     contextUsed: contextOf(meta),
     cancelCategory: cancelCategoryOf(meta),
     eventId: isRecord(meta) ? str(meta.eventId) : null,
@@ -1268,6 +1418,13 @@ export class TranscriptReducer {
   private readonly ownEvents: string | null;
   /** The line in hand was written by another session. */
   private lineCopied = false;
+  /** The line in hand had a whole-second floored timestamp (no `_meta.agentTimestampMs`). */
+  private lineFloored = false;
+  private readonly endFloored: boolean[] = [];
+  private readonly flooredEntries = new WeakSet<TranscriptEntry>();
+  private readonly wakePromptIndices = new WeakMap<WakeEntry, number>();
+  private readonly wakePromptConflicts = new WeakSet<WakeEntry>();
+  private readonly rewoundRanges: RewoundRange[] = [];
 
   constructor(options: ReducerOptions = {}) {
     this.now = options.now ?? Date.now;
@@ -1297,7 +1454,10 @@ export class TranscriptReducer {
       if (known === undefined || copy.revision > known.revision) this.runEntries.set(copy.runId, copy);
       this.runNames.set(copy.runId, copy.name);
     }
-    for (const turn of turns) this.turns.push({ ...turn });
+    for (const turn of turns) {
+      this.turns.push({ ...turn });
+      this.endFloored.push(false);
+    }
     this.contextUsed = contextUsed;
     for (let i = entries.length - 1; i >= 0; i--) {
       const entry = entries[i]!;
@@ -1313,7 +1473,9 @@ export class TranscriptReducer {
   /** A whole `updates.jsonl` text, rewinds applied first. Makes no ops. */
   applyText(text: string): void {
     const lines = splitCompleteLines(text);
-    for (const line of filterRewindLines(lines)) {
+    const { kept, rewound } = filterRewindLinesWithDropped(lines);
+    this.rewoundRanges.push(...rewound);
+    for (const line of kept) {
       const n = parseLine(line);
       if (n !== null) this.step(n);
     }
@@ -1494,6 +1656,24 @@ export class TranscriptReducer {
 
   parsed(): ParsedUpdates {
     const { entries, turns } = this.snapshot();
+    const {
+      startFloored,
+      openStartFloored,
+      turnPromptIndices,
+      turnPromptConflicts,
+      openPromptIndex,
+      openPromptConflict,
+    } = computeTurnTiming(entries, this.flooredEntries, this.wakePromptIndices, this.wakePromptConflicts);
+    turnTimingMap.set(turns, {
+      endFloored: this.endFloored.slice(),
+      startFloored,
+      openStartFloored,
+      turnPromptIndices,
+      turnPromptConflicts,
+      openPromptIndex,
+      openPromptConflict,
+      rewound: this.rewoundRanges.slice(),
+    });
     return {
       transcript: entries,
       turns,
@@ -1522,6 +1702,7 @@ export class TranscriptReducer {
   private add(entry: TranscriptEntry, prompt = false): void {
     if (!prompt && !isHeldKind(entry) && this.openTurn) this.flushHeld();
     if (this.lineCopied) entry.copied = true;
+    if (this.lineFloored && !isHeldKind(entry)) this.flooredEntries.add(entry);
     this.indexes.set(entry, this.transcript.length);
     this.transcript.push(entry);
     this.ops?.push({ op: 'push', entry: { ...entry } });
@@ -2002,9 +2183,14 @@ export class TranscriptReducer {
 
   private step(n: Notification): void {
     this.lineCopied = this.ownEvents !== null && typeof n.eventId === 'string' && !n.eventId.startsWith(this.ownEvents);
-    this.stepLine(n);
-    // Live, the line that opened the turn was its prompt: what was held shows now, right after it.
-    if (this.ops !== null && this.openTurn) this.flushHeld();
+    this.lineFloored = n.tsFloored === true;
+    try {
+      this.stepLine(n);
+      // Live, the line that opened the turn was its prompt: what was held shows now, right after it.
+      if (this.ops !== null && this.openTurn) this.flushHeld();
+    } finally {
+      this.lineFloored = false;
+    }
   }
 
   private stepLine(n: Notification): void {
@@ -2050,12 +2236,22 @@ export class TranscriptReducer {
               if (hookId !== null) applyWake(open, hookId, this.wakeRuns, this.spawnedBy, this.wakeTasks);
               this.setWakeText(open, body);
               this.changed(open);
+              if (promptIndex !== null) {
+                const existing = this.wakePromptIndices.get(open);
+                if (existing !== undefined && existing !== promptIndex) {
+                  this.wakePromptIndices.delete(open);
+                  this.wakePromptConflicts.add(open);
+                } else if (!this.wakePromptConflicts.has(open)) {
+                  this.wakePromptIndices.set(open, promptIndex);
+                }
+              }
               this.wakeRun = promptIndex === null ? null : { entry: open, promptIndex };
               break;
             }
             const entry: WakeEntry = { kind: 'wake', ts, cause: 'unknown', text: '' };
             applyWake(entry, hookId ?? str(meta[WAKE_PROMPT_ID]), this.wakeRuns, this.spawnedBy, this.wakeTasks);
             this.setWakeText(entry, body);
+            if (promptIndex !== null) this.wakePromptIndices.set(entry, promptIndex);
             this.promptStarts(wasOpen);
             this.add(entry, true);
             this.wakeRun = promptIndex === null ? null : { entry, promptIndex };
@@ -2240,6 +2436,7 @@ export class TranscriptReducer {
           model: turnModel(usage, this.model),
         };
         this.turns.push(metric);
+        this.endFloored.push(this.lineFloored);
         this.ops?.push({ op: 'metric', metric: { ...metric } });
         break;
       }
@@ -2491,6 +2688,107 @@ export class TranscriptReducer {
       }
     }
   }
+}
+
+function isTurnWorkKind(kind: TranscriptEntry['kind']): boolean {
+  return kind === 'user' || kind === 'assistant' || kind === 'thinking' || kind === 'tool' || kind === 'plan';
+}
+
+/**
+ * Computes per-turn and open-turn timing precision and prompt-index metadata
+ * matching `turnWindows` + earliest prompt-over-work start selection.
+ */
+function computeTurnTiming(
+  entries: readonly TranscriptEntry[],
+  flooredEntries: WeakSet<TranscriptEntry>,
+  wakePromptIndices: WeakMap<WakeEntry, number>,
+  wakePromptConflicts: WeakSet<WakeEntry>,
+): {
+  startFloored: boolean[];
+  openStartFloored: boolean;
+  turnPromptIndices: Array<number | null>;
+  turnPromptConflicts: boolean[];
+  openPromptIndex: number | null;
+  openPromptConflict: boolean;
+} {
+  let start = 0;
+  const firstPrompt = entries.findIndex((e) => e.kind === 'user' || e.kind === 'wake');
+  const firstEnd = entries.findIndex((e) => e.kind === 'turn-end');
+  if (firstPrompt > 0 && (firstEnd === -1 || firstPrompt < firstEnd)) {
+    if (entries.slice(0, firstPrompt).some((e) => e.kind !== 'model')) start = firstPrompt;
+  }
+  const startFloored: boolean[] = [];
+  const turnPromptIndices: Array<number | null> = [];
+  const turnPromptConflicts: boolean[] = [];
+  let promptTs = Number.POSITIVE_INFINITY;
+  let promptFloored = false;
+  let workTs = Number.POSITIVE_INFINITY;
+  let workFloored = false;
+  let openTs = Number.POSITIVE_INFINITY;
+  let openFloored = false;
+  let promptCount = 0;
+  let promptIndex: number | null = null;
+  let promptConflict = false;
+
+  for (let i = start; i < entries.length; i += 1) {
+    const e = entries[i]!;
+    if (e.kind === 'turn-end') {
+      startFloored.push(Number.isFinite(promptTs) ? promptFloored : Number.isFinite(workTs) ? workFloored : false);
+      const conflict = promptCount > 1 || promptConflict;
+      turnPromptConflicts.push(conflict);
+      turnPromptIndices.push(conflict ? null : promptIndex);
+      promptTs = Number.POSITIVE_INFINITY;
+      promptFloored = false;
+      workTs = Number.POSITIVE_INFINITY;
+      workFloored = false;
+      openTs = Number.POSITIVE_INFINITY;
+      openFloored = false;
+      promptCount = 0;
+      promptIndex = null;
+      promptConflict = false;
+      continue;
+    }
+    const isPrompt = (e.kind === 'user' && e.interjection !== true && e.note !== true) || e.kind === 'wake';
+    if (isPrompt) {
+      promptCount += 1;
+      let pi: number | null = null;
+      if (e.kind === 'user') {
+        pi = e.promptIndex !== null && Number.isSafeInteger(e.promptIndex) && e.promptIndex >= 0 ? e.promptIndex : null;
+      } else if (wakePromptConflicts.has(e)) {
+        promptConflict = true;
+      } else {
+        pi = wakePromptIndices.get(e) ?? null;
+      }
+      if (pi !== null) {
+        if (promptIndex === null) promptIndex = pi;
+        else if (promptIndex !== pi) promptConflict = true;
+      }
+    }
+    if (!Number.isFinite(e.ts) || e.ts <= 0) continue;
+    const floored = flooredEntries.has(e);
+    if (isPrompt && (e.ts < promptTs || (e.ts === promptTs && floored))) {
+      promptTs = e.ts;
+      promptFloored = floored;
+    }
+    if (isTurnWorkKind(e.kind) && (e.ts < workTs || (e.ts === workTs && floored))) {
+      workTs = e.ts;
+      workFloored = floored;
+    }
+    if ((e.kind === 'wake' || isTurnWorkKind(e.kind)) && (e.ts < openTs || (e.ts === openTs && floored))) {
+      openTs = e.ts;
+      openFloored = floored;
+    }
+  }
+
+  const openPromptConflict = promptCount > 1 || promptConflict;
+  return {
+    startFloored,
+    openStartFloored: Number.isFinite(openTs) ? openFloored : false,
+    turnPromptIndices,
+    turnPromptConflicts,
+    openPromptIndex: openPromptConflict ? null : promptIndex,
+    openPromptConflict,
+  };
 }
 
 /** How a shell command ended, from the agent's `rawOutput` of `type: "Bash"`; null for any other shape. */

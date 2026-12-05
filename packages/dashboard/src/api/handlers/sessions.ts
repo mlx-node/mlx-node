@@ -21,6 +21,7 @@ import { workIds } from '../../chat/index-file.js';
 import type { ApiRequest, WorkerApiContext } from '../context.js';
 import { queryInt, requireBody } from '../context.js';
 import { ApiError, failure, type ApiResponse } from '../errors.js';
+import { withTracePrefill } from './session-prefill.js';
 
 function toApiError(err: unknown): unknown {
   if (!(err instanceof SessionWriteError)) return err;
@@ -87,12 +88,14 @@ export function handleSessionsList(ctx: WorkerApiContext, req: ApiRequest): Sess
 export function handleSessionDetail(ctx: WorkerApiContext, req: ApiRequest): SessionDetailResponse {
   const main = ctx.agentSessions.detail(req.params.id);
   if (main !== null) {
-    if (!workIds(ctx.chatIndex()).has(main.session.id)) return main;
-    return { ...main, session: { ...main.session, origin: 'work' } };
+    const detail = workIds(ctx.chatIndex()).has(main.session.id)
+      ? { ...main, session: { ...main.session, origin: 'work' as const } }
+      : main;
+    return withTracePrefill(ctx.dash.sqlite, detail);
   }
   const chat = ctx.chatSessions.detail(req.params.id);
   if (chat === null) throw ApiError.notFound(`Session ${req.params.id} not found`);
-  return chat;
+  return withTracePrefill(ctx.dash.sqlite, chat);
 }
 
 /** A route index: decimal digits only, at most 6, else null. */
