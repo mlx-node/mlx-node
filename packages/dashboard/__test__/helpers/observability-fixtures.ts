@@ -321,6 +321,7 @@ export function liveTurn(traceId: string, overrides: Partial<LiveTurn> = {}): Li
     phase: 'decode',
     waitMs: 3,
     slotMs: 0,
+    slotReason: null,
     prepareMs: 120,
     prefillElapsedMs: 850,
     decodeElapsedMs: 11_000,

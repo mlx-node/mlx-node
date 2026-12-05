@@ -322,6 +322,12 @@ pub struct DecoderState {
     cuda_pending_gdn: Vec<Option<CudaPendingGdn>>,
 }
 impl DecoderState {
+    pub(super) fn media_digests(&self) -> &[super::media::MediaDigest] {
+        &self.media_digests
+    }
+    pub(super) fn has_media(&self) -> bool {
+        !self.positions.is_empty() || self.rope_delta != 0 || !self.media_digests.is_empty()
+    }
     pub(super) fn last_chunk_hidden(&self) -> &[MxArray] {
         &self.last_chunk_hidden
     }
@@ -976,6 +982,7 @@ impl Decoder {
         rope_delta: i64,
         media_digests: Vec<super::media::MediaDigest>,
         media_prompt_len: usize,
+        media_splits_image: bool,
     ) -> Result<Option<super::prefix_state::Cell>> {
         let fp32_opt_out = prefix_state_fp32_enabled();
         let copy = |array: &Option<MxArray>| array.as_ref().map(MxArray::deep_copy).transpose();
@@ -1025,6 +1032,7 @@ impl Decoder {
             rope_delta,
             media_digests,
             media_prompt_len,
+            media_splits_image,
         };
         let arrays: Vec<&MxArray> = cell.arrays().collect();
         if !arrays.is_empty() {
@@ -1048,18 +1056,19 @@ impl Decoder {
         }
         self.settle_cuda_pending_gdn()?;
         self.settle_metal_pending_gdn()?;
-        Self::cell_from_caches(&self.caches, grid, false, 0, Vec::new(), 0)
+        Self::cell_from_caches(&self.caches, grid, false, 0, Vec::new(), 0, false)
     }
 
     /// The cell outside the pool at this row with explicit media metadata
-    /// (`rope_delta`, completed `media_digests`, and `media_prompt_len` at
-    /// `self.history.len()`).
+    /// (`rope_delta`, completed `media_digests`, `media_prompt_len`, and
+    /// whether this row splits an image run at `self.history.len()`).
     pub(super) fn cell_with_media(
         &mut self,
         grid: usize,
         rope_delta: i64,
         media_digests: Vec<super::media::MediaDigest>,
         media_prompt_len: usize,
+        media_splits_image: bool,
     ) -> Result<Option<super::prefix_state::Cell>> {
         if self.paged.is_none() {
             return Ok(None);
@@ -1073,6 +1082,7 @@ impl Decoder {
             rope_delta,
             media_digests,
             media_prompt_len,
+            media_splits_image,
         )
     }
 
@@ -3012,13 +3022,18 @@ impl Decoder {
         self.rotary_tables.get_mut().clear();
         // A read failure can happen after earlier layers have advanced.
         // Drain any async GPU work and discard dirty lazy pool writes before
-        // discarding partial state.
-        if result.is_err() {
-            crate::array::synchronize();
-            if let Some(adapter) = &mut self.paged {
-                adapter.discard_pending_pool_writes();
+        // discarding partial state. An atomic `is_paged_allocation_blocked`
+        // refusal from `adapter.record_tokens` happens before layer 0 runs,
+        // leaving recurrent caches and `history` intact for scheduler
+        // reclaim/preemption retry.
+        if let Err(ref error) = result {
+            if !crate::engine::scheduler::is_paged_allocation_blocked(&error.reason) {
+                crate::array::synchronize();
+                if let Some(adapter) = &mut self.paged {
+                    adapter.discard_pending_pool_writes();
+                }
+                self.reset();
             }
-            self.reset();
         } else {
             self.observe_pass(1, started.elapsed());
         }

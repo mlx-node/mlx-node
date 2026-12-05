@@ -589,6 +589,86 @@ fn mtp_start_after_a_long_ar_turn_takes_back_the_pool_growth() {
     assert!(state.inner.decoder.paged.as_ref().unwrap().block_capacity() < MAX);
 }
 
+/// `scheduled_state_budget_at_pool_blocks` uses Qwen4's exact `PoolCharge`
+/// formula — including the below-ceiling growth-copy charge (`total * physical
+/// / full_layers`) and dropping it to 0 at `max_blocks` — and matches the live
+/// `scheduled_state_capacity().budget` both below and at the pool ceiling.
+#[test]
+fn scheduled_state_budget_at_pool_blocks_matches_live_budget_below_and_at_ceiling() {
+    use crate::engine::hybrid_scheduler::HybridSchedulerBackend;
+    const RUNWAY: u32 = 2;
+    const MID: u32 = 4;
+    const MAX: u32 = 6;
+    let mut inner = tiny_inner();
+    let c = inner.decoder.config.clone();
+    let full_layers = super::load_plan::full_attention_layers(&c) as u64;
+    assert!(full_layers >= 1);
+    let mut pool = paged::create_with_blocks(&c, RUNWAY, MAX).unwrap();
+    pool.set_extent_growth(1);
+    pool.set_grow_headroom_probe_override(Some(Arc::new(Ok)));
+    let physical = pool.bytes_per_block().unwrap();
+    inner.decoder.paged = Some(pool);
+    let transient = memory::prefill_scratch(
+        &c,
+        inner.decoder.prefill_chunk_size,
+        inner.decoder.context_window,
+    );
+    let dynamic = transient + u64::from(MAX) * physical * 4;
+    inner.memory_plan = crate::engine::memory_plan::MemoryPlan::with_dynamic(dynamic);
+
+    let budget_at_runway = inner.scheduled_state_capacity().unwrap().budget;
+    assert_eq!(
+        inner.scheduled_state_budget_at_pool_blocks(RUNWAY),
+        Some(budget_at_runway)
+    );
+    let projected_mid = inner
+        .scheduled_state_budget_at_pool_blocks(MID)
+        .expect("mid budget");
+    let projected_max = inner
+        .scheduled_state_budget_at_pool_blocks(MAX)
+        .expect("max budget");
+
+    // Below ceiling (RUNWAY -> MID): pool charge increases by BOTH physical
+    // blocks AND the extra growth-copy charge.
+    let copy_at = |total: u32| u64::from(total) * physical / full_layers;
+    let expected_mid_drop = u64::from(MID - RUNWAY) * physical + (copy_at(MID) - copy_at(RUNWAY));
+    assert!(copy_at(MID) > copy_at(RUNWAY));
+    assert_eq!(budget_at_runway - projected_mid, expected_mid_drop);
+
+    // At ceiling (MAX): growth-copy charge drops to 0.
+    let expected_max_budget = dynamic - transient - u64::from(MAX) * physical;
+    assert_eq!(projected_max, expected_max_budget);
+
+    // Live pool growth to MID and then MAX matches both projections exactly.
+    assert!(
+        inner
+            .decoder
+            .paged
+            .as_mut()
+            .unwrap()
+            .try_grow_pool(MID - RUNWAY)
+    );
+    assert_eq!(inner.decoder.paged.as_ref().unwrap().block_capacity(), MID);
+    assert_eq!(
+        inner.scheduled_state_capacity().unwrap().budget,
+        projected_mid
+    );
+
+    assert!(
+        inner
+            .decoder
+            .paged
+            .as_mut()
+            .unwrap()
+            .try_grow_pool(MAX - MID)
+    );
+    assert_eq!(inner.decoder.paged.as_ref().unwrap().block_capacity(), MAX);
+    assert_eq!(
+        inner.scheduled_state_capacity().unwrap().budget,
+        projected_max
+    );
+}
+
 /// Held off-pool state counts every parked or active row, each owner's draft
 /// K/V and the verify snapshots of an owner inside an MTP turn; a candidate
 /// that already owns a row or a draft frontier is charged only for what it
@@ -2771,6 +2851,7 @@ fn inner_over(mut decoder: decoder::Decoder, vision: media::Vision, has_mtp: boo
         has_mtp,
         vision,
         media_prefill: None,
+        media_specs: std::collections::HashMap::new(),
         exclusive_draft_armed: false,
         _pool_guard: None,
         memory_plan: crate::engine::memory_plan::MemoryPlan::with_dynamic(memory::WORKING_BYTES),

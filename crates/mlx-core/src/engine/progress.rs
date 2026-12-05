@@ -33,6 +33,9 @@ const PHASE_PREFILL: u8 = 3;
 const PHASE_DECODE: u8 = 4;
 const PHASE_DONE: u8 = 5;
 
+const SLOT_REASON_NONE: u8 = 0;
+const SLOT_REASON_EXCLUSIVE: u8 = 1;
+
 /// `prefill_total` / `prefill_done` / `cached_tokens` before they are known.
 const UNKNOWN: u32 = u32::MAX;
 /// A microsecond stamp before it is set.
@@ -45,6 +48,8 @@ pub(crate) enum Waiting {
     Queued,
     /// Lanes are full, a start ahead of it is held, or memory refused it.
     Slot,
+    /// An exclusive barrier turn drains active lanes before running.
+    Drain,
     /// The thread prepares this turn.
     Prepare,
 }
@@ -53,8 +58,15 @@ impl Waiting {
     fn phase(self) -> u8 {
         match self {
             Self::Queued => PHASE_QUEUED,
-            Self::Slot => PHASE_SLOT,
+            Self::Slot | Self::Drain => PHASE_SLOT,
             Self::Prepare => PHASE_PREPARE,
+        }
+    }
+
+    fn slot_reason(self) -> u8 {
+        match self {
+            Self::Drain => SLOT_REASON_EXCLUSIVE,
+            Self::Queued | Self::Slot | Self::Prepare => SLOT_REASON_NONE,
         }
     }
 }
@@ -99,6 +111,7 @@ impl WaitTime {
 pub(crate) struct TurnProgress {
     created: Instant,
     phase: AtomicU8,
+    slot_reason: AtomicU8,
     prefill_total: AtomicU32,
     prefill_done: AtomicU32,
     cached_tokens: AtomicU32,
@@ -132,6 +145,7 @@ impl TurnProgress {
         Self {
             created: Instant::now(),
             phase: AtomicU8::new(PHASE_QUEUED),
+            slot_reason: AtomicU8::new(SLOT_REASON_NONE),
             prefill_total: AtomicU32::new(UNKNOWN),
             prefill_done: AtomicU32::new(UNKNOWN),
             cached_tokens: AtomicU32::new(UNKNOWN),
@@ -191,16 +205,25 @@ impl TurnProgress {
 
     /// The thread now does `next` for this turn. A no-op from `prefill` on.
     pub(crate) fn enter(&self, next: Waiting) {
-        if self.phase() >= PHASE_PREFILL {
+        let cur_phase = self.phase();
+        if cur_phase >= PHASE_PREFILL {
             return;
         }
         self.picked_up();
-        let now = self.now_us();
-        self.close_span(now);
-        if let Some(time) = self.wait_time(next.phase()) {
-            time.open(now);
+        let next_phase = next.phase();
+        // `Slot` and `Drain` share `PHASE_SLOT` and `self.slot`: moving between
+        // them flips only `slot_reason` so `slot_ms` ticks continuously without
+        // close/reopen churn.
+        if cur_phase != next_phase {
+            let now = self.now_us();
+            self.close_span(now);
+            if let Some(time) = self.wait_time(next_phase) {
+                time.open(now);
+            }
         }
-        self.phase.store(next.phase(), Ordering::Relaxed);
+        self.slot_reason
+            .store(next.slot_reason(), Ordering::Release);
+        self.phase.store(next_phase, Ordering::Release);
     }
 
     /// `cached` prefix tokens are being restored. Kept only while preparing.
@@ -220,7 +243,8 @@ impl TurnProgress {
         let now = self.now_us();
         self.close_span(now);
         self.turn_start_us.store(now, Ordering::Relaxed);
-        self.phase.store(PHASE_PREFILL, Ordering::Relaxed);
+        self.slot_reason.store(SLOT_REASON_NONE, Ordering::Release);
+        self.phase.store(PHASE_PREFILL, Ordering::Release);
     }
 
     /// Prefill of `total` tokens starts on top of `cached` reused prefix
@@ -244,7 +268,8 @@ impl TurnProgress {
             // Release: a reader that sees this start also sees the turn start.
             self.prefill_start_us.store(now, Ordering::Release);
         }
-        self.phase.store(PHASE_PREFILL, Ordering::Relaxed);
+        self.slot_reason.store(SLOT_REASON_NONE, Ordering::Release);
+        self.phase.store(PHASE_PREFILL, Ordering::Release);
     }
 
     /// `done` of the `total` prefill tokens are materialized. Clamped to the
@@ -284,7 +309,8 @@ impl TurnProgress {
             if self.phase() < PHASE_PREFILL {
                 self.close_span(self.now_us());
             }
-            self.phase.store(PHASE_DECODE, Ordering::Relaxed);
+            self.slot_reason.store(SLOT_REASON_NONE, Ordering::Release);
+            self.phase.store(PHASE_DECODE, Ordering::Release);
         }
     }
 
@@ -308,11 +334,15 @@ impl TurnProgress {
         if self.end_us.load(Ordering::Relaxed) == UNSET {
             self.end_us.store(now, Ordering::Relaxed);
         }
-        self.phase.store(PHASE_DONE, Ordering::Relaxed);
+        self.slot_reason.store(SLOT_REASON_NONE, Ordering::Release);
+        self.phase.store(PHASE_DONE, Ordering::Release);
     }
 
     pub(crate) fn snapshot(&self) -> ChatStreamProgress {
-        let phase = self.phase();
+        let phase = self.phase.load(Ordering::Acquire);
+        let slot_reason = (phase == PHASE_SLOT
+            && self.slot_reason.load(Ordering::Acquire) == SLOT_REASON_EXCLUSIVE)
+            .then(|| "exclusive".to_owned());
         let now_us = self.now_us();
         let known = |v: u32| (v != UNKNOWN).then_some(v);
         // Acquire before the turn start: a set prefill start comes with it.
@@ -361,6 +391,7 @@ impl TurnProgress {
                 _ => "done",
             }
             .to_string(),
+            slot_reason,
             wait_ms,
             slot_ms: waited(&self.slot),
             prepare_ms: waited(&self.prepare),
@@ -840,5 +871,80 @@ mod tests {
         assert_eq!(outer.snapshot().prefill_total, Some(9));
         // Nothing installed: a write is a no-op.
         with_turn_progress(|_| panic!("no progress may be installed"));
+    }
+
+    #[test]
+    fn drain_shares_slot_clock_sets_exclusive_reason_and_clears_on_advance() {
+        let p = TurnProgress::new();
+        assert_eq!(p.snapshot().slot_reason, None);
+
+        p.enter(Waiting::Drain);
+        sleep_ms(20);
+        let draining = p.snapshot();
+        assert_eq!(draining.phase, "slot");
+        assert_eq!(draining.slot_reason.as_deref(), Some("exclusive"));
+        let drain_ms = draining.slot_ms.expect("picked up");
+        assert!(drain_ms >= 20.0, "{draining:?}");
+
+        // Transition Drain -> Slot -> Drain ticks `slot_ms` continuously without resetting.
+        p.enter(Waiting::Slot);
+        sleep_ms(20);
+        let regular_slot = p.snapshot();
+        assert_eq!(regular_slot.phase, "slot");
+        assert_eq!(regular_slot.slot_reason, None);
+        let mid_ms = regular_slot.slot_ms.expect("picked up");
+        assert!(
+            mid_ms >= drain_ms + 15.0,
+            "Slot must continue the same slot_ms clock: {drain_ms} -> {mid_ms}"
+        );
+
+        p.enter(Waiting::Drain);
+        sleep_ms(20);
+        let draining_again = p.snapshot();
+        assert_eq!(draining_again.phase, "slot");
+        assert_eq!(draining_again.slot_reason.as_deref(), Some("exclusive"));
+        let total_slot_ms = draining_again.slot_ms.expect("picked up");
+        assert!(
+            total_slot_ms >= mid_ms + 15.0,
+            "Drain must continue the same slot_ms clock: {mid_ms} -> {total_slot_ms}"
+        );
+
+        // Entering prepare clears slot_reason and freezes slot_ms.
+        p.enter(Waiting::Prepare);
+        let prep = p.snapshot();
+        assert_eq!(prep.phase, "prepare");
+        assert_eq!(prep.slot_reason, None);
+        let frozen_slot_ms = prep.slot_ms.expect("picked up");
+        assert!(frozen_slot_ms >= total_slot_ms);
+
+        // Re-entering Drain then advancing directly to prefill clears slot_reason.
+        p.enter(Waiting::Drain);
+        assert_eq!(p.snapshot().slot_reason.as_deref(), Some("exclusive"));
+        p.begin_turn();
+        let prefill = p.snapshot();
+        assert_eq!(prefill.phase, "prefill");
+        assert_eq!(prefill.slot_reason, None);
+
+        // Post-prefill Waiting::Drain is a no-op.
+        p.enter(Waiting::Drain);
+        assert_eq!(p.snapshot().phase, "prefill");
+        assert_eq!(p.snapshot().slot_reason, None);
+
+        p.finish();
+        let done = p.snapshot();
+        assert_eq!(done.phase, "done");
+        assert_eq!(done.slot_reason, None);
+
+        // Direct Drain -> finish also clears slot_reason.
+        let cancelled = TurnProgress::new();
+        cancelled.enter(Waiting::Drain);
+        assert_eq!(
+            cancelled.snapshot().slot_reason.as_deref(),
+            Some("exclusive")
+        );
+        cancelled.finish();
+        let done = cancelled.snapshot();
+        assert_eq!(done.phase, "done");
+        assert_eq!(done.slot_reason, None);
     }
 }

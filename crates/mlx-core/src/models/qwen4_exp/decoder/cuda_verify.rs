@@ -929,6 +929,7 @@ impl Decoder {
             rope_delta: 0,
             media_digests: Vec::new(),
             media_prompt_len: 0,
+            media_splits_image: false,
         };
         let refs: Vec<&MxArray> = cell.arrays().collect();
         if !refs.is_empty() {

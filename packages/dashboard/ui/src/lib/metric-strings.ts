@@ -44,7 +44,7 @@ export const METRIC = {
   decodeTime: { label: 'Decode time', tip: 'Time spent writing the answer after the first token.' },
   queueWait: { label: 'Queue wait', tip: 'Time the server held the request before the engine took it.' },
   modelBusy: { label: 'Model busy', tip: 'The model was working on something else.' },
-  laneWait: { label: 'Lane wait', tip: 'No free lane or not enough memory yet.' },
+  laneWait: { label: 'Lane wait', tip: 'No free lane, not enough memory yet, or waiting for active turns.' },
   preparing: { label: 'Preparing', tip: 'Building the prompt and restoring cached tokens.' },
   running: { label: 'Running', tip: 'A turn that does not stream: its progress is not reported until it ends.' },
   idle: {
@@ -81,6 +81,7 @@ export const IDLE_LANE = {
 export const WAIT_REASON = {
   modelBusy: 'model busy',
   noFreeLane: 'no free lane',
+  exclusiveTurn: 'waiting for active turns',
 } as const;
 
 /** The state badge of the engine, from the newest snapshot. */

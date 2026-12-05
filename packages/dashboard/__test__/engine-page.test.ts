@@ -531,6 +531,40 @@ describe('Engine page', () => {
     expect(byRole(page.container, 'table', 'Turns in flight')?.querySelector('[data-model-detail]')).toBeNull();
   });
 
+  it('shows waiting for active turns when a slot-waiting turn carries slotReason exclusive', async () => {
+    const page = await mountEngine();
+    const now = Date.now();
+    await push(
+      live({
+        now,
+        processes: [
+          process({
+            turns: [
+              liveTurn('exclusive-wait', {
+                startedAt: now - 15_000,
+                phase: 'slot',
+                slotMs: 12_000,
+                slotReason: 'exclusive',
+              }),
+              liveTurn('lane-wait', {
+                startedAt: now - 6_000,
+                phase: 'slot',
+                slotMs: 5_000,
+                slotReason: null,
+              }),
+            ],
+          }),
+        ],
+      }),
+      (text) => text.includes('waiting for active turns'),
+    );
+    const table = byRole(page.container, 'table', 'Turns in flight');
+    const exclusiveRow = table?.querySelector('tr[data-trace-id="exclusive-wait"]');
+    const laneRow = table?.querySelector('tr[data-trace-id="lane-wait"]');
+    expect(exclusiveRow?.textContent).toContain('waiting for active turns · 0:12');
+    expect(laneRow?.textContent).toContain('no free lane · 0:05');
+  });
+
   it('keeps the Loaded cell of the models table on one line in a column wide enough for it, the full text in its title', async () => {
     const page = await mountEngine();
     await push(live(), (text) => text.includes('1h ago'));

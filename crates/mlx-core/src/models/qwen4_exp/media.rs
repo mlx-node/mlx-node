@@ -42,8 +42,8 @@ pub struct Vision {
     identity: Option<String>,
     fingerprint: u64,
     encoder: Option<QwenVisionEncoder>,
-    cache: HashMap<(ImageCacheDigest, [i32; 3]), MxArray>,
-    cache_order: VecDeque<(ImageCacheDigest, [i32; 3])>,
+    cache: HashMap<(u64, ImageCacheDigest, [i32; 3]), MxArray>,
+    cache_order: VecDeque<(u64, ImageCacheDigest, [i32; 3])>,
     #[cfg(test)]
     encoder_forward_calls: usize,
 }
@@ -65,12 +65,93 @@ pub struct Prepared {
     pub image_runs: Vec<(usize, usize)>,
     pub image_token_positions: Vec<(u32, u64)>,
     pub last_image_end: usize,
+    pub cache_salt: u64,
 }
 
 /// 256-bit canonical image payload digest words (little-endian), matching
 /// [`ImageCacheDigest`]'s exact 256-bit identity for serialization in
 /// `prefix_disk`.
 pub(super) type MediaDigest = [u64; 4];
+
+/// Per-sequence media identity for a scheduled cached-image turn whose image
+/// spans either lie strictly inside a covering cached prefix
+/// (`cached >= last_image_end`) or resume from a partial-image RAM prefix
+/// bridged via pre-encoded `vision.cache` features
+/// (`0 < cached < last_image_end`). Never holds raw encoded image bytes.
+#[derive(Clone)]
+pub(super) struct MediaPrefixSpec {
+    pub image_runs: Vec<(usize, usize)>,
+    pub image_token_positions: Vec<(u32, u64)>,
+    pub last_image_end: usize,
+    pub digests: Vec<MediaDigest>,
+    pub raw_digests: Vec<ImageCacheDigest>,
+    pub grids_thw: Vec<[i32; 3]>,
+    /// Shallow `Arc`-cloned `vision.cache` features pinned at commit ONLY for
+    /// images with `run_end > base` on a partial-image bridge (zero GPU copies,
+    /// cleared once prefill reaches `last_image_end`). Empty for full-covering
+    /// hits.
+    pub cached_features: Vec<Option<MxArray>>,
+}
+
+impl MediaPrefixSpec {
+    /// Exact `MediaDigest` list recorded by [`Prepared::media_metadata_at`] at
+    /// `row`: every image whose placeholder run starts strictly before `row`
+    /// (`run_start < row`).
+    pub(super) fn digests_at(&self, row: usize) -> Vec<MediaDigest> {
+        self.image_runs
+            .iter()
+            .zip(&self.digests)
+            .filter_map(|(&(start, _), &digest)| (start < row).then_some(digest))
+            .collect()
+    }
+
+    /// Whether any image placeholder run in this spec overlaps `[start..end)`.
+    pub(super) fn overlaps_image_run(&self, start: usize, end: usize) -> bool {
+        self.image_runs
+            .iter()
+            .any(|&(run_start, run_end)| run_end > start && run_start < end)
+    }
+}
+
+/// Header-only validation and placeholder expansion for scheduled cached-media
+/// admission (zero pixel decoding, zero ViT loading).
+pub(super) fn plan_cached_media_prefix(
+    tokens: &[u32],
+    images: &[Vec<u8>],
+) -> Result<(Vec<u32>, MediaPrefixSpec)> {
+    IMAGE_LIMITS.validate(images)?;
+    for bytes in images {
+        crate::vision::validate::validate_image_bytes_slice(bytes)?;
+    }
+    let processor = image_processor();
+    let refs: Vec<_> = images.iter().map(Vec::as_slice).collect();
+    let raw_digests = crate::engine::cache::compute_image_cache_keys(images).1;
+    let (grids_thw, counts) = processor.plan_grids_and_token_counts(&refs, 2)?;
+    let expanded_tokens = inject_image_placeholders(tokens, &counts)?;
+    let image_runs = find_image_runs(&expanded_tokens, &counts)?;
+    let last_image_end = image_runs.last().map_or(0, |&(_, end)| end);
+    let image_token_positions = crate::engine::cache::map_expanded_image_token_positions(
+        &expanded_tokens,
+        IMAGE_TOKEN_ID as u32,
+        &counts,
+        &raw_digests,
+    )
+    .map_err(Error::from_reason)?;
+    let digests = digest_words(&raw_digests)
+        .ok_or_else(|| Error::from_reason("Qwen4 failed to extract media digest words"))?;
+    Ok((
+        expanded_tokens,
+        MediaPrefixSpec {
+            image_runs,
+            image_token_positions,
+            last_image_end,
+            digests,
+            raw_digests,
+            grids_thw,
+            cached_features: Vec::new(),
+        },
+    ))
+}
 
 /// Extract the canonical 256-bit little-endian words for each
 /// [`ImageCacheDigest`] so Qwen4 prefix cells can persist and restore media
@@ -98,21 +179,28 @@ pub(super) fn digest_words(digests: &[ImageCacheDigest]) -> Option<Vec<MediaDige
 }
 
 impl Prepared {
-    /// Exact causal `(rope_delta, digests, media_prompt_len)` at block row
-    /// `row` (`row <= positions.len()`).
-    pub(super) fn media_metadata_at(&self, row: usize) -> Option<(i64, Vec<MediaDigest>, usize)> {
+    /// Exact causal `(rope_delta, digests, media_prompt_len, splits_image)` at
+    /// block row `row` (`row <= positions.len()`). `splits_image` is `true`
+    /// only when an image run strictly straddles `row` (`start < row < end`),
+    /// and `false` when every covered image ends at or before `row` (`end <= row`).
+    pub(super) fn media_metadata_at(
+        &self,
+        row: usize,
+    ) -> Option<(i64, Vec<MediaDigest>, usize, bool)> {
         let mut completed_digests = Vec::with_capacity(self.digests.len());
         let mut media_prompt_len = 0usize;
+        let mut splits_image = false;
         for (&(start, end), &digest) in self.image_runs.iter().zip(&self.digests) {
             if end <= row {
                 completed_digests.push(digest);
                 media_prompt_len = end;
             } else if start < row {
                 // Boundary splits this image run: record the digest and
-                // partial end; any resume here runs via `run_media`, which
-                // installs the full `positions` and `digests`.
+                // partial end; any resume here runs via `run_media` or the
+                // cached-feature partial-image bridge.
                 completed_digests.push(digest);
                 media_prompt_len = row;
+                splits_image = true;
             }
         }
         let rope_delta = if row >= self.last_image_end {
@@ -131,6 +219,7 @@ impl Prepared {
             rope_delta,
             digest_words(&completed_digests)?,
             media_prompt_len,
+            splits_image,
         ))
     }
 }
@@ -386,10 +475,38 @@ impl Vision {
         self.cache.clear();
         self.cache_order.clear();
     }
-    fn get_cached(&self, key: (ImageCacheDigest, [i32; 3])) -> Option<MxArray> {
+    pub(super) fn has_cached(&self, key: &(u64, ImageCacheDigest, [i32; 3])) -> bool {
+        self.cache.contains_key(key)
+    }
+    pub(super) fn has_cached_digest(&self, cache_salt: u64, digest: &ImageCacheDigest) -> bool {
+        self.cache
+            .keys()
+            .any(|(salt, d, _)| *salt == cache_salt && d == digest)
+    }
+    pub(super) fn peek_cached(&self, key: &(u64, ImageCacheDigest, [i32; 3])) -> Option<&MxArray> {
+        self.cache.get(key)
+    }
+    pub(super) fn cache_covers_from(
+        &self,
+        spec: &MediaPrefixSpec,
+        depth: usize,
+        cache_salt: u64,
+    ) -> bool {
+        if spec.image_runs.len() != spec.raw_digests.len()
+            || spec.image_runs.len() != spec.grids_thw.len()
+        {
+            return false;
+        }
+        spec.image_runs
+            .iter()
+            .enumerate()
+            .filter(|&(_, &(_, run_end))| run_end > depth)
+            .all(|(i, _)| self.has_cached(&(cache_salt, spec.raw_digests[i], spec.grids_thw[i])))
+    }
+    fn get_cached(&self, key: (u64, ImageCacheDigest, [i32; 3])) -> Option<MxArray> {
         self.cache.get(&key).cloned()
     }
-    fn insert_cached(&mut self, key: (ImageCacheDigest, [i32; 3]), feature: MxArray) {
+    fn insert_cached(&mut self, key: (u64, ImageCacheDigest, [i32; 3]), feature: MxArray) {
         if let std::collections::hash_map::Entry::Occupied(mut entry) = self.cache.entry(key) {
             entry.insert(feature);
             return;
@@ -411,6 +528,10 @@ impl Vision {
     #[cfg(test)]
     pub(super) fn encoder_forward_calls(&self) -> usize {
         self.encoder_forward_calls
+    }
+    #[cfg(test)]
+    pub(super) fn drop_encoder_for_test(&mut self) {
+        self.encoder = None;
     }
     #[cfg(test)]
     pub(super) fn drop_encoder_and_cache_for_test(&mut self) {
@@ -459,7 +580,158 @@ impl Vision {
         Ok(())
     }
 }
+/// Build bounded per-slice spliced embeddings covering absolute prompt range
+/// `[base .. base + chunk.len())` (bounded by `<= prefill_chunk_size`) for a
+/// partial-image bridge. Returns `Ok(None)` with ZERO extra embedding buffer
+/// when no image run overlaps `[base .. base + chunk.len())`, so plain text
+/// gaps between images run directly through `decoder.prefill_chunk_ahead` with
+/// `decoder.positions`.
+pub(super) fn splice_cached_media_slice_embeddings(
+    decoder: &mut super::decoder::Decoder,
+    chunk: &[u32],
+    spec: &MediaPrefixSpec,
+    base: usize,
+) -> Result<Option<MxArray>> {
+    let slice_end = base.saturating_add(chunk.len());
+    if chunk.is_empty() || !spec.overlaps_image_run(base, slice_end) {
+        return Ok(None);
+    }
+    if spec.cached_features.len() != spec.image_runs.len() {
+        return Err(Error::from_reason(
+            "Qwen4 cached media feature layout mismatch",
+        ));
+    }
+    let sample_text_token = chunk
+        .iter()
+        .copied()
+        .find(|&t| t != IMAGE_TOKEN_ID as u32)
+        .or_else(|| {
+            decoder
+                .history
+                .iter()
+                .copied()
+                .find(|&t| t != IMAGE_TOKEN_ID as u32)
+        })
+        .unwrap_or(chunk[0]);
+    let text_dtype = decoder.embed_token(sample_text_token)?.dtype()?;
+
+    let mut pieces: Vec<MxArray> = Vec::with_capacity(spec.image_runs.len() * 2 + 1);
+    let mut cursor = base;
+    for (idx, &(run_start, run_end)) in spec.image_runs.iter().enumerate() {
+        if run_end <= cursor {
+            continue;
+        }
+        if run_start >= slice_end {
+            break;
+        }
+        if run_start > cursor {
+            pieces.push(decoder.embed_tokens(&chunk[(cursor - base)..(run_start - base)])?);
+            cursor = run_start;
+        }
+        let seg_end = run_end.min(slice_end);
+        let feature = spec
+            .cached_features
+            .get(idx)
+            .and_then(Option::as_ref)
+            .ok_or_else(|| {
+                Error::from_reason("Qwen4 missing cached image feature for slice embeddings")
+            })?;
+        let feat_from = (cursor - run_start) as i64;
+        let feat_to = (seg_end - run_start) as i64;
+        let mut slice = feature.slice_axis(0, feat_from, feat_to)?.expand_dims(0)?;
+        if slice.dtype()? != text_dtype {
+            slice = slice.astype(text_dtype)?;
+        }
+        pieces.push(slice);
+        cursor = seg_end;
+    }
+    if cursor < slice_end {
+        pieces.push(decoder.embed_tokens(&chunk[(cursor - base)..])?);
+    }
+    let embeddings = if pieces.len() == 1 {
+        pieces.remove(0)
+    } else {
+        MxArray::concatenate_many(pieces.iter().collect(), Some(1))?
+    };
+    Ok(Some(embeddings))
+}
+
 impl Inner {
+    /// Whether `self.vision.cache` already holds pre-encoded vision features
+    /// for `cache_salt` covering every image whose placeholder span extends
+    /// past `depth`.
+    pub(super) fn vision_cache_covers_from(
+        &self,
+        spec: &MediaPrefixSpec,
+        depth: usize,
+        cache_salt: u64,
+    ) -> bool {
+        self.vision.cache_covers_from(spec, depth, cache_salt)
+    }
+
+    /// Compute pure-integer 3D M-RoPE positions `(axes, delta)` over `tokens`
+    /// and collect shallow `Arc`-clones of pre-encoded `vision.cache` features
+    /// for every image whose span extends past `base` (`run_end > base`).
+    /// Performs ZERO embedding lookup, ZERO concatenation, ZERO GPU eval,
+    /// ZERO pixel decode, ZERO `Vision::load`, and ZERO `encoder.forward`.
+    pub(super) fn plan_cached_media_rope(
+        &self,
+        tokens: &[u32],
+        spec: &MediaPrefixSpec,
+        base: usize,
+        cache_salt: u64,
+    ) -> Result<(Vec<[i64; 3]>, i64, Vec<Option<MxArray>>)> {
+        if base >= spec.last_image_end || spec.last_image_end > tokens.len() {
+            return Err(Error::from_reason(
+                "Qwen4 cached media tail range out of bounds",
+            ));
+        }
+        if spec.image_runs.len() != spec.raw_digests.len()
+            || spec.image_runs.len() != spec.grids_thw.len()
+        {
+            return Err(Error::from_reason(
+                "Qwen4 cached media spec geometry mismatch",
+            ));
+        }
+        let mut cached_features: Vec<Option<MxArray>> = vec![None; spec.image_runs.len()];
+        for (idx, &(run_start, run_end)) in spec.image_runs.iter().enumerate() {
+            if run_end <= base {
+                continue;
+            }
+            let key = (cache_salt, spec.raw_digests[idx], spec.grids_thw[idx]);
+            let feat = self.vision.peek_cached(&key).ok_or_else(|| {
+                Error::from_reason("Qwen4 vision feature cache miss for partial media prefix")
+            })?;
+            if feat.shape_at(0)? as usize != run_end.saturating_sub(run_start) {
+                return Err(Error::from_reason(
+                    "Qwen4 cached vision feature count mismatch",
+                ));
+            }
+            cached_features[idx] = Some(feat.clone());
+        }
+
+        let grid_flat: Vec<i32> = spec
+            .grids_thw
+            .iter()
+            .flat_map(|grid| grid.iter().copied())
+            .collect();
+        let grid_arr = MxArray::from_int32(&grid_flat, &[spec.grids_thw.len() as i64, 3])?;
+        let ids = MxArray::from_uint32(tokens, &[1, tokens.len() as i64])?;
+        let (positions_arr, delta) = get_rope_index(&ids, Some(&grid_arr), 2, IMAGE_TOKEN_ID)?;
+        let positions_flat = positions_arr.to_int32()?;
+        let axes: Vec<[i64; 3]> = (0..tokens.len())
+            .map(|i| {
+                [
+                    positions_flat[i] as i64,
+                    positions_flat[tokens.len() + i] as i64,
+                    positions_flat[2 * tokens.len() + i] as i64,
+                ]
+            })
+            .collect();
+
+        Ok((axes, delta, cached_features))
+    }
+
     /// Lazily load ViT, encode any image whose span extends past the actual
     /// post-`prime_prefix_state` prefix length `base`, and splice text + image
     /// embeddings for `suffix` (`tokens[base..]`).
@@ -470,6 +742,7 @@ impl Inner {
         &mut self,
         base: usize,
         suffix: &[u32],
+        cache_salt: u64,
     ) -> Result<()> {
         let Some(mut media) = self.media_prefill.take() else {
             return Ok(());
@@ -491,7 +764,7 @@ impl Inner {
                     continue;
                 }
                 self.decoder.check_cancelled()?;
-                let cache_key = (media.digests[idx], media.grids_thw[idx]);
+                let cache_key = (cache_salt, media.digests[idx], media.grids_thw[idx]);
                 if let Some(cached_feat) = self.vision.get_cached(cache_key) {
                     per_image_features[idx] = Some(cached_feat);
                     continue;
@@ -652,6 +925,7 @@ impl Inner {
             image_runs,
             image_token_positions,
             last_image_end,
+            cache_salt: args.params.cache_salt,
         });
         let arm_draft = matches!(
             args.plan.decoder,

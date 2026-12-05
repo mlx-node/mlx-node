@@ -137,6 +137,7 @@ describe('the page copies of the runtime series types', () => {
     expectTypeOf<Page.RuntimeSeries['sched']>().branded.toEqualTypeOf<Worker.RuntimeSeries['sched']>();
     expectTypeOf<Page.RuntimeLiveGovernor>().toEqualTypeOf<Live.RuntimeLiveGovernor>();
     expectTypeOf<Page.RuntimeProcessLive['governor']>().toEqualTypeOf<Live.RuntimeProcessLive['governor']>();
+    expectTypeOf<Page.RuntimeProcessLive['turns'][number]>().toEqualTypeOf<Live.RuntimeLiveTurn>();
   });
 });
 

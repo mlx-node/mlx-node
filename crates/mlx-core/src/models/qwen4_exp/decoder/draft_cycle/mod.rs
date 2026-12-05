@@ -1006,6 +1006,7 @@ impl DsparkStepper for DraftStepper<'_> {
                             0,
                             Vec::new(),
                             0,
+                            false,
                         ) {
                             boundary_capture = Some((boundary, cell));
                         }

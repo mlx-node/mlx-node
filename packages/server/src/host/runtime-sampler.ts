@@ -999,6 +999,7 @@ class Sampler implements RuntimeSampler {
         phase,
         waitMs: roundedOrNull(p?.waitMs),
         slotMs: roundedOrNull(p?.slotMs),
+        slotReason: phase === 'slot' && p?.slotReason === 'exclusive' ? 'exclusive' : null,
         prepareMs: roundedOrNull(p?.prepareMs),
         prefillElapsedMs: roundedOrNull(p?.prefillElapsedMs),
         decodeElapsedMs: roundedOrNull(p?.decodeElapsedMs),

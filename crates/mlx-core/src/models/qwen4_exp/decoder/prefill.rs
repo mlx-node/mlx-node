@@ -168,13 +168,15 @@ impl Decoder {
         self.rotary_tables.get_mut().clear();
         *self.rotary_cos_sin_cache.borrow_mut() = None;
         *self.sparse_qsa_meta_cache.borrow_mut() = None;
-        if result.is_err() {
-            if let Some(adapter) = &mut self.paged {
-                super::super::paged::drain_paged_writes_before_release(adapter);
-            } else {
-                super::super::paged::synchronize_gpu_streams();
+        if let Err(ref error) = result {
+            if !crate::engine::scheduler::is_paged_allocation_blocked(&error.reason) {
+                if let Some(adapter) = &mut self.paged {
+                    super::super::paged::drain_paged_writes_before_release(adapter);
+                } else {
+                    super::super::paged::synchronize_gpu_streams();
+                }
+                self.reset();
             }
-            self.reset();
         } else {
             self.observe_pass(tokens.len(), started.elapsed());
         }
@@ -417,13 +419,15 @@ impl Decoder {
         let logits = match result {
             Ok(logits) => logits,
             Err(error) => {
-                if let Some(adapter) = &mut self.paged {
-                    super::super::paged::drain_paged_writes_before_release(adapter);
-                } else {
-                    super::super::paged::synchronize_gpu_streams();
-                }
                 self.group_streams.clear();
-                self.reset();
+                if !crate::engine::scheduler::is_paged_allocation_blocked(&error.reason) {
+                    if let Some(adapter) = &mut self.paged {
+                        super::super::paged::drain_paged_writes_before_release(adapter);
+                    } else {
+                        super::super::paged::synchronize_gpu_streams();
+                    }
+                    self.reset();
+                }
                 return Err(error);
             }
         };

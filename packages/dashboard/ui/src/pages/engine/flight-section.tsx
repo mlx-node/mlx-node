@@ -47,7 +47,7 @@ export function startedAgo(ms: number): string {
 }
 
 /** The lane's own clocks and counts: its wait reason, one-shot prefill time and prefill or decode speed. */
-function laneFields(lane: LiveLane): LaneSpeedFields & Pick<LiveTurnRowProps, 'waitMs' | 'slotMs'> {
+function laneFields(lane: LiveLane): LaneSpeedFields & Pick<LiveTurnRowProps, 'waitMs' | 'slotMs' | 'slotReason'> {
   const turn = lane.turn;
   return {
     phase: lane.endedAt === null ? turn.phase : 'idle',
@@ -56,6 +56,7 @@ function laneFields(lane: LiveLane): LaneSpeedFields & Pick<LiveTurnRowProps, 'w
     generatedTokens: turn.generatedTokens,
     waitMs: turn.waitMs,
     slotMs: turn.slotMs,
+    slotReason: turn.slotReason,
     prefillElapsedMs: turn.prefillElapsedMs,
     decodeElapsedMs: turn.decodeElapsedMs,
   };

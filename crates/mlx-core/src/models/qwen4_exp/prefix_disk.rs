@@ -469,6 +469,7 @@ pub(super) fn decode_cell(
         rope_delta: header.rope_delta,
         media_digests: header.media_digests,
         media_prompt_len: header.media_prompt_len,
+        media_splits_image: header.is_media,
     })
 }
 
@@ -595,8 +596,9 @@ impl PrefixCodec for Qwen4Codec {
         encode_cell_into(cell, into)
     }
 
-    fn decode_state(&self, bytes: &[u8], _row: usize, segments: Vec<Segment>) -> Option<Cell> {
-        let cell = decode_cell(bytes, self.layers, self.has_mtp, segments)?;
+    fn decode_state(&self, bytes: &[u8], row: usize, segments: Vec<Segment>) -> Option<Cell> {
+        let mut cell = decode_cell(bytes, self.layers, self.has_mtp, segments)?;
+        cell.media_splits_image = cell.is_media && cell.media_prompt_len >= row;
         let arrays: Vec<&MxArray> = cell.arrays().collect();
         if !arrays.is_empty() {
             MxArray::eval_arrays(&arrays).ok()?;
@@ -1103,6 +1105,7 @@ mod v5_tests {
             rope_delta: 0,
             media_digests: Vec::new(),
             media_prompt_len: 0,
+            media_splits_image: false,
         };
 
         let len = encoded_len(&cell);
@@ -1161,6 +1164,7 @@ mod v5_tests {
             rope_delta: 0,
             media_digests: Vec::new(),
             media_prompt_len: 0,
+            media_splits_image: false,
         };
         let mut bad_buf = vec![0u8; 4096];
         assert!(!encode_cell_into(&bad_cell, &mut bad_buf).unwrap());

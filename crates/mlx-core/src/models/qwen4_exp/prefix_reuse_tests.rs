@@ -609,8 +609,10 @@ fn a_group_publishes_at_its_cuts_the_states_of_window_passes() {
     assert_eq!(grouped, windowed);
 }
 
-/// An image prompt neither resumes nor plans a state.
-/// Mutation: the text-only check removed → red (cached 64).
+/// An unidentified image-placeholder prompt without `media_prefill` or a
+/// covering scheduled media cell is unconditionally refused: it neither resumes
+/// text prefix states, opens a prefix turn, nor cold-prefills `<|image_pad|>`
+/// as plain text.
 #[test]
 fn an_image_prompt_neither_resumes_nor_publishes() {
     let _host = memory::scoped_fixture_host();
@@ -621,8 +623,16 @@ fn an_image_prompt_neither_resumes_nor_publishes() {
     let mut b = fork(&a, 80, 110, 3);
     b[100] = crate::vision::qwen::prompt::IMAGE_TOKEN_ID as u32;
     inner.activate_paged_seq(2).unwrap();
-    let prefix = inner.prime_prefix_state(&b, true, 32, &[], 0).unwrap();
-    assert_eq!(prefix.effective_cached_prefix_len(), 0);
+    let err = inner
+        .prime_prefix_state(&b, true, 32, &[], 0)
+        .err()
+        .expect("prime_prefix_state must unconditionally refuse cold-prefilling image placeholders without media payloads");
+    assert!(
+        err.reason
+            .contains("image placeholders without image payloads"),
+        "unexpected error: {}",
+        err.reason
+    );
     assert!(!inner.prefix_states.turns.contains_key(&2));
     inner.abort_paged_turn();
 }

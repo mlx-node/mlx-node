@@ -81,6 +81,14 @@ pub(crate) enum ScheduledPrefixAdmission<P, R> {
     Waiting { provisional: P, restore: R },
 }
 
+/// Outcome of preparing a cached-media scheduled turn's prefix: either a normal
+/// scheduled prefix admission, or a zero-loss fallback back to the exclusive
+/// lane (e.g., when a covering media prefix cell was evicted while parked).
+pub(crate) enum CachedMediaPrefixOutcome<P, R> {
+    Admission(ScheduledPrefixAdmission<P, R>),
+    FallbackExclusive,
+}
+
 pub(crate) struct ScheduledRestoreResult<P> {
     pub prefix: P,
     pub bytes_restored: u64,
@@ -143,6 +151,7 @@ enum MemoryReserveOutcome {
     Admitted,
     Defer,
     Reject { total_blocks: u32 },
+    FallbackExclusive,
 }
 
 /// Admission-path memory reservation plan: carries [`MemoryReserveOutcome`]
@@ -161,9 +170,23 @@ struct AdmissionReservePlan {
 /// turn still pins its KV pages (`reclaimable_blocks` unchanged).
 #[derive(Clone, Copy)]
 struct PrefixCreditProbe<'a> {
+    seq_id: SeqId,
     tokens: &'a [u32],
     cache_salt: u64,
     keep_live: u32,
+}
+
+/// Read-only cached-media readiness check re-evaluated inside reservation
+/// reclamation so a turn whose covering media prefix vanished (or was dropped
+/// by `reclaim_for_scheduled_state`) falls back to the exclusive lane BEFORE
+/// any unrelated idle peer is evicted.
+#[derive(Clone, Copy)]
+struct CachedMediaReadyCheck<'a> {
+    seq_id: SeqId,
+    tokens: &'a [u32],
+    reuse_cache: bool,
+    cache_salt: u64,
+    contended: bool,
 }
 
 pub(crate) struct SchedulerOwnerContext<'a, S> {
@@ -644,6 +667,13 @@ pub(crate) trait HybridSchedulerBackend: PagedBackend + Sized {
     fn scheduled_state_capacity(&self) -> Option<ScheduledStateCapacity> {
         None
     }
+    /// Off-pool state budget if the paged KV pool were sized to `total_blocks`.
+    /// Families whose dynamic state budget accounts for KV pool size (and
+    /// below-ceiling growth-copy headroom) override this using their exact
+    /// budget formula.
+    fn scheduled_state_budget_at_pool_blocks(&self, _total_blocks: u32) -> Option<u64> {
+        self.scheduled_state_capacity().map(|cap| cap.budget)
+    }
     /// Give back memory the state budget is charged for (free pool extents)
     /// toward `shortfall` bytes; true when anything was freed.
     fn reclaim_for_scheduled_state(&mut self, _shortfall: u64) -> bool {
@@ -658,6 +688,19 @@ pub(crate) trait HybridSchedulerBackend: PagedBackend + Sized {
     ) -> u64 {
         0
     }
+    /// Off-pool state this turn adds beside what the family already holds,
+    /// classified from the incoming turn's media plan (`turn_has_media`) rather
+    /// than whatever idle row `seq_id` previously held.
+    fn scheduled_state_candidate_bytes_with_media(
+        &self,
+        seq_id: SeqId,
+        requested_tokens: u32,
+        speculative: bool,
+        turn_has_media: bool,
+    ) -> u64 {
+        let _ = turn_has_media;
+        self.scheduled_state_candidate_bytes(seq_id, requested_tokens, speculative)
+    }
     /// Off-pool state `seq_id` holds now; a live turn's reservation is charged
     /// only beyond this.
     fn scheduled_state_held_bytes(&self, _seq_id: SeqId) -> u64 {
@@ -669,11 +712,87 @@ pub(crate) trait HybridSchedulerBackend: PagedBackend + Sized {
     fn scheduled_prefix_probe(&self, _tokens: &[u32], _cache_salt: u64) -> u32 {
         0
     }
+    /// Per-sequence variant of [`Self::scheduled_prefix_probe`] so backends
+    /// supporting scheduled cached-media turns can probe media-keyed prefixes
+    /// using per-sequence media specs.
+    fn scheduled_prefix_probe_for(&self, _seq_id: SeqId, tokens: &[u32], cache_salt: u64) -> u32 {
+        self.scheduled_prefix_probe(tokens, cache_salt)
+    }
     /// Unchanged between two reads only when
     /// [`Self::scheduled_prefix_probe`]'s answers are.
     fn scheduled_prefix_probe_generation(&self) -> u64 {
         0
     }
+    /// Whether this backend can admit follow-up turns carrying cached images
+    /// onto the shared multi-lane scheduled path when a covering media prefix
+    /// already exists (skipping ViT and the exclusive barrier).
+    fn supports_scheduled_cached_media(&self) -> bool {
+        false
+    }
+    /// O(1) pre-check before hashing queued image payloads: returns
+    /// `Some(limits)` only when a live media row or RAM-resident media prefix
+    /// exists that could plausibly match this command (and the command is not
+    /// a continuation attaching new images). Returns `None` to reject
+    /// immediately with zero image hashing.
+    fn cached_media_digest_limit(
+        &self,
+        _owner_seq: Option<SeqId>,
+        _is_continue: bool,
+        _last_message_has_images: bool,
+        _cache_salt: u64,
+    ) -> Option<CachedMediaDigestLimits> {
+        None
+    }
+    /// Whether `seq_id`'s live paged KV row is compatible with a scheduled
+    /// media turn's `tokens` and `cache_salt` (matching salt, ordered media
+    /// digests, covering `last_image_end`, and strict extension). Returns
+    /// `false` when the live row cannot be reused so `keep_live` stays `0`
+    /// and stale-owner projection can release the incompatible table.
+    fn live_media_prefix_compatible(
+        &self,
+        _seq_id: SeqId,
+        _tokens: &[u32],
+        _cache_salt: u64,
+    ) -> bool {
+        true
+    }
+    /// Fast non-mutating pre-check used at barrier routing time against
+    /// pre-hashed `image_digests` (computed at most once per queued command):
+    /// returns `true` only when `image_digests` plausibly match a live media
+    /// row or RAM-resident media prefix (or partial RAM prefix + cached vision
+    /// features) so cold images skip `prepare_chat` immediately and take the
+    /// exclusive barrier (reporting `slot_reason = Some("exclusive")` even when
+    /// all scheduled lanes are full).
+    fn may_admit_cached_media(
+        &self,
+        _owner_seq: Option<SeqId>,
+        _is_continue: bool,
+        _cache_salt: u64,
+        _image_digests: &[crate::engine::cache::ImageCacheDigest],
+    ) -> bool {
+        false
+    }
+    /// Header-only media planning + covering-prefix probe during `prepare_chat`.
+    /// Returns `Ok(true)` after rewriting `admitted` to expanded tokens with
+    /// empty `images` and `context_media = IMAGES` on a covering hit, or
+    /// `Ok(false)` to fall back cleanly to the exclusive barrier.
+    fn try_prepare_cached_media_turn(
+        &mut self,
+        _seq_id: SeqId,
+        _admitted: &mut engine::session::AdmittedPagedTurn,
+        _streaming: bool,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+    /// Whether a running scheduled sequence may be preempted and replayed from
+    /// scratch. Cached-media lanes return `false` because raw image payloads
+    /// are dropped after admission.
+    fn seq_preemptible(&self, _seq_id: SeqId) -> bool {
+        true
+    }
+    /// Clear any per-sequence scheduled cached-media metadata on rejection,
+    /// fallback, cancellation, or completion cleanup.
+    fn clear_scheduled_media_spec(&mut self, _seq_id: SeqId) {}
     /// Return false when this prefix cannot seed complete draft state. The
     /// request keeps its paged target cache and continues as scheduled AR.
     fn begin_scheduled_speculation(&mut self, _seq_id: SeqId, _position: u32) -> Result<bool> {
@@ -963,6 +1082,58 @@ pub(crate) trait HybridSchedulerBackend: PagedBackend + Sized {
             cache_salt,
             block_size,
         )
+    }
+    /// Read-only pre-admission check for a turn carrying scheduled
+    /// cached-media fallback metadata: returns `false` if the covering media
+    /// prefix is no longer available under the current contention state so
+    /// admission can fall back to the exclusive lane BEFORE evicting unrelated
+    /// idle peers or releasing stale tables.
+    fn cached_media_prefix_ready(
+        &self,
+        _seq_id: SeqId,
+        _tokens: &[u32],
+        _reuse_cache: bool,
+        _cache_salt: u64,
+        _contended: bool,
+    ) -> bool {
+        true
+    }
+    /// Prefix preparation for a turn carrying scheduled cached-media fallback
+    /// metadata. Returns [`CachedMediaPrefixOutcome::FallbackExclusive`] if the
+    /// covering media prefix vanished before admission commit so the scheduler
+    /// can re-enqueue the original command onto the exclusive lane with zero
+    /// error or state corruption.
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_cached_media_prefix(
+        &mut self,
+        seq_id: SeqId,
+        tokens: &[u32],
+        owner_history: &[u32],
+        reuse_cache: bool,
+        cache_salt: u64,
+        block_size: u32,
+        contended: bool,
+    ) -> Result<CachedMediaPrefixOutcome<Self::PrefixState, Self::RestoreTicket>> {
+        let admission = if contended {
+            self.prepare_contended_prefix(
+                seq_id,
+                tokens,
+                owner_history,
+                reuse_cache,
+                cache_salt,
+                block_size,
+            )?
+        } else {
+            self.prepare_scheduled_prefix(
+                seq_id,
+                tokens,
+                owner_history,
+                reuse_cache,
+                cache_salt,
+                block_size,
+            )?
+        };
+        Ok(CachedMediaPrefixOutcome::Admission(admission))
     }
     /// One poll of a parked restore; `uploads` is the pass's upload budget,
     /// shared by every restore the pass polls. `prompt_tokens` is the turn's
@@ -1568,6 +1739,51 @@ fn scheduler_watermark_fraction() -> f64 {
     })
 }
 
+/// Encoded-image count and byte budgets checked before hashing queued image
+/// payloads so over-count or oversized turns skip SHA-256 and route straight
+/// to exclusive validation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CachedMediaDigestLimits {
+    pub max_images: usize,
+    pub max_bytes_per_image: usize,
+    pub max_total_bytes: usize,
+}
+
+fn collect_chat_image_slices(
+    messages: &[crate::tokenizer::ChatMessage],
+    limits: CachedMediaDigestLimits,
+) -> Option<Vec<&[u8]>> {
+    let mut image_slices: Vec<&[u8]> = Vec::new();
+    let mut total_bytes = 0usize;
+    for msg in messages {
+        if let Some(ref images) = msg.images {
+            for img in images {
+                let bytes = img.as_ref();
+                if bytes.len() > limits.max_bytes_per_image {
+                    return None;
+                }
+                total_bytes = total_bytes.checked_add(bytes.len())?;
+                if total_bytes > limits.max_total_bytes {
+                    return None;
+                }
+                image_slices.push(bytes);
+                if image_slices.len() > limits.max_images {
+                    return None;
+                }
+            }
+        }
+    }
+    (!image_slices.is_empty()).then_some(image_slices)
+}
+
+fn compute_chat_image_digests(
+    messages: &[crate::tokenizer::ChatMessage],
+    limits: CachedMediaDigestLimits,
+) -> Option<Vec<crate::engine::cache::ImageCacheDigest>> {
+    let image_slices = collect_chat_image_slices(messages, limits)?;
+    Some(crate::engine::cache::compute_image_cache_keys(&image_slices).1)
+}
+
 /// Blocks a scheduled turn books at admission, and the tokens they cover.
 /// On demand: the prompt plus one growth block, never more than the whole
 /// turn. Otherwise the whole turn.
@@ -1885,18 +2101,194 @@ pub(crate) struct Arrival {
 pub(crate) struct Queued<C> {
     command: ModelCommand<C>,
     arrival: Arrival,
+    /// Set when a cached-media turn fell back from scheduled admission so it
+    /// goes directly to the exclusive barrier without re-probing in a loop.
+    forced_exclusive: bool,
+    /// Lazily cached validated per-image SHA-256 digests so a waiting image
+    /// turn at full scheduled lanes never re-hashes PNG payloads across passes.
+    image_digests: std::cell::OnceCell<Option<Vec<crate::engine::cache::ImageCacheDigest>>>,
+    #[cfg(test)]
+    image_digest_computes: std::cell::Cell<usize>,
+}
+
+impl<C> Queued<C> {
+    fn new(command: ModelCommand<C>, arrival: Arrival, forced_exclusive: bool) -> Self {
+        Self {
+            command,
+            arrival,
+            forced_exclusive,
+            image_digests: std::cell::OnceCell::new(),
+            #[cfg(test)]
+            image_digest_computes: std::cell::Cell::new(0),
+        }
+    }
+
+    fn has_cached_image_digests(&self) -> bool {
+        self.image_digests.get().is_some()
+    }
+
+    fn has_computed_image_digests(&self) -> bool {
+        self.image_digests.get().is_some_and(Option::is_some)
+    }
+
+    fn cached_image_digests(
+        &self,
+        messages: &[crate::tokenizer::ChatMessage],
+        limits: CachedMediaDigestLimits,
+        #[cfg(test)] total_computes: &std::cell::Cell<usize>,
+    ) -> Option<&[crate::engine::cache::ImageCacheDigest]> {
+        self.image_digests
+            .get_or_init(|| {
+                let image_slices = collect_chat_image_slices(messages, limits)?;
+                #[cfg(test)]
+                {
+                    self.image_digest_computes
+                        .set(self.image_digest_computes.get() + 1);
+                    total_computes.set(total_computes.get() + 1);
+                }
+                Some(crate::engine::cache::compute_image_cache_keys(&image_slices).1)
+            })
+            .as_deref()
+    }
 }
 
 impl<C> From<ModelCommand<C>> for Queued<C> {
     fn from(command: ModelCommand<C>) -> Self {
-        Self {
+        Self::new(
             command,
-            arrival: Arrival {
+            Arrival {
                 at: Instant::now(),
                 mark: Timeline::default(),
             },
+            false,
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChatCmdVariant {
+    SessionStart,
+    SessionContinue,
+    SessionContinueTool,
+    StreamSessionStart,
+    StreamSessionContinue,
+    StreamSessionContinueTool,
+}
+
+/// Original `ChatCmd` payload retained ONLY for scheduled cached-media turns
+/// until they commit into `self.scheduler`, enabling zero-loss fallback back to
+/// the exclusive barrier if a covering media prefix misses or is evicted while
+/// parked. Text-only turns keep `None` (zero overhead).
+struct FallbackChatCmd {
+    variant: ChatCmdVariant,
+    messages: Vec<crate::tokenizer::ChatMessage>,
+    config: ChatConfig,
+    arrival: Arrival,
+}
+
+impl FallbackChatCmd {
+    fn into_chat_cmd(self, response: ScheduledReply, cancelled: Arc<AtomicBool>) -> ChatCmd {
+        let Self {
+            variant,
+            messages,
+            config,
+            ..
+        } = self;
+        match (variant, response) {
+            (ChatCmdVariant::SessionStart, ScheduledReply::Sync(reply)) => ChatCmd::SessionStart {
+                messages,
+                config,
+                reply,
+                cancelled,
+            },
+            (ChatCmdVariant::SessionContinue, ScheduledReply::Sync(reply)) => {
+                ChatCmd::SessionContinue {
+                    messages,
+                    config,
+                    reply,
+                    cancelled,
+                }
+            }
+            (ChatCmdVariant::SessionContinueTool, ScheduledReply::Sync(reply)) => {
+                ChatCmd::SessionContinueTool {
+                    messages,
+                    config,
+                    reply,
+                    cancelled,
+                }
+            }
+            (ChatCmdVariant::StreamSessionStart, ScheduledReply::Stream(stream_tx)) => {
+                ChatCmd::StreamSessionStart {
+                    messages,
+                    config,
+                    stream_tx,
+                    cancelled,
+                }
+            }
+            (ChatCmdVariant::StreamSessionContinue, ScheduledReply::Stream(stream_tx)) => {
+                ChatCmd::StreamSessionContinue {
+                    messages,
+                    config,
+                    stream_tx,
+                    cancelled,
+                }
+            }
+            (ChatCmdVariant::StreamSessionContinueTool, ScheduledReply::Stream(stream_tx)) => {
+                ChatCmd::StreamSessionContinueTool {
+                    messages,
+                    config,
+                    stream_tx,
+                    cancelled,
+                }
+            }
+            // Variant and ScheduledReply kind are paired at `prepare_chat` entry.
+            (_, ScheduledReply::Sync(reply)) => ChatCmd::SessionStart {
+                messages,
+                config,
+                reply,
+                cancelled,
+            },
+            (_, ScheduledReply::Stream(stream_tx)) => ChatCmd::StreamSessionStart {
+                messages,
+                config,
+                stream_tx,
+                cancelled,
+            },
         }
     }
+}
+
+enum PrepareOutcome {
+    Prepared(Box<PreparedTurn>),
+    FallbackExclusive(Box<ChatCmd>),
+    Consumed,
+}
+
+#[cfg(test)]
+impl PrepareOutcome {
+    fn is_prepared(&self) -> bool {
+        matches!(self, Self::Prepared(_))
+    }
+}
+
+enum AdmitPreparedOutcome<B: HybridSchedulerBackend> {
+    Admitted(Box<TurnState<ScheduledTurn<B::PrefixState>>>),
+    Finished,
+    Deferred(Box<PreparedTurn>),
+    FallbackExclusive(Queued<B::FamilyCommand>),
+}
+
+enum StartPreparedOutcome<C> {
+    Started,
+    Deferred,
+    FallbackExclusive(Queued<C>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PendingWait {
+    None,
+    LanesOrHeld,
+    Drain,
 }
 
 impl<C> std::ops::Deref for Queued<C> {
@@ -1989,6 +2381,9 @@ struct PreparedTurn {
     /// or relink exhaustion so the turn proceeds to admission without
     /// re-pinning.
     coalesce_exhausted: bool,
+    /// Reconstructible original `ChatCmd` kept only for cached-media turns
+    /// until committed into `self.scheduler` (dropped immediately on commit).
+    fallback_cmd: Option<FallbackChatCmd>,
 }
 
 /// [`HybridSchedulerBackend::scheduled_prefix_probe`]'s answer at one
@@ -3283,6 +3678,13 @@ pub(crate) struct HybridSchedulerState<B: HybridSchedulerBackend> {
     /// Starts that took the contended prefix path.
     #[cfg(test)]
     contended_prepares: u32,
+    /// Total queued-image SHA-256 digest computations performed by barrier routing.
+    #[cfg(test)]
+    image_digest_computes: std::cell::Cell<usize>,
+    /// Synthetic ms added to `prefix_spent_ms` whenever `admit_pending` computes
+    /// queued image digests alongside a running lane.
+    #[cfg(test)]
+    prefix_digest_charge_override_ms: Option<f64>,
     /// What held the requests that have no claim and no row yet.
     timeline: Timeline,
     /// When the model's accounts are next published.
@@ -3577,6 +3979,10 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
             restore_uploads: RestoreUploadBudget::per_pass(),
             #[cfg(test)]
             contended_prepares: 0,
+            #[cfg(test)]
+            image_digest_computes: std::cell::Cell::new(0),
+            #[cfg(test)]
+            prefix_digest_charge_override_ms: None,
             timeline: Timeline::default(),
             accounts_due: 0.0,
             next_seq_id: 1,
@@ -3708,15 +4114,50 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                     .speculative_turn_exclusive_allows_concurrent_fallback(params))
     }
 
+    fn chat_has_images(command: &ChatCmd) -> bool {
+        match command {
+            ChatCmd::SessionStart { messages, .. }
+            | ChatCmd::StreamSessionStart { messages, .. }
+            | ChatCmd::SessionContinue { messages, .. }
+            | ChatCmd::SessionContinueTool { messages, .. }
+            | ChatCmd::StreamSessionContinue { messages, .. }
+            | ChatCmd::StreamSessionContinueTool { messages, .. } => messages
+                .iter()
+                .any(|msg| msg.images.as_ref().is_some_and(|images| !images.is_empty())),
+            ChatCmd::ResetCaches { .. } | ChatCmd::ReleaseCacheOwner { .. } => false,
+        }
+    }
+
     #[cfg(test)]
     fn chat_requires_barrier(&self, command: &ChatCmd) -> bool {
         self.chat_requires_barrier_with_concurrency(command, false)
     }
 
+    #[cfg(test)]
     fn chat_requires_barrier_with_concurrency(
         &self,
         command: &ChatCmd,
         concurrent_demand: bool,
+    ) -> bool {
+        self.chat_requires_barrier_inner(command, concurrent_demand, None)
+    }
+
+    fn queued_requires_barrier_with_concurrency(
+        &self,
+        queued: &Queued<B::FamilyCommand>,
+        concurrent_demand: bool,
+    ) -> bool {
+        let Some(chat) = queued.as_chat() else {
+            return true;
+        };
+        self.chat_requires_barrier_inner(chat, concurrent_demand, Some(queued))
+    }
+
+    fn chat_requires_barrier_inner(
+        &self,
+        command: &ChatCmd,
+        concurrent_demand: bool,
+        cached_queued: Option<&Queued<B::FamilyCommand>>,
     ) -> bool {
         if Self::chat_config(command).is_some_and(|config| {
             let streaming = Self::chat_is_streaming(command);
@@ -3742,21 +4183,74 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
             | ChatCmd::StreamSessionContinueTool { messages, .. } => (messages, true),
             ChatCmd::ResetCaches { .. } | ChatCmd::ReleaseCacheOwner { .. } => return true,
         };
-        let has_media = messages.iter().any(|message| {
+        let has_images = messages.iter().any(|message| {
             message
                 .images
                 .as_ref()
                 .is_some_and(|images| !images.is_empty())
-                || message
-                    .audio
-                    .as_ref()
-                    .is_some_and(|audio| !audio.is_empty())
         });
-        let owner_known = Self::chat_config(command)
+        let has_audio = messages.iter().any(|message| {
+            message
+                .audio
+                .as_ref()
+                .is_some_and(|audio| !audio.is_empty())
+        });
+        let owner_seq = Self::chat_config(command)
             .and_then(|config| config.cache_owner_id.as_deref())
             .or_else(|| self.inner.ownerless_session_in_owner_tables().then_some(""))
-            .is_some_and(|owner| self.owner_sequences.contains_key(owner));
-        has_media || (is_continue && !owner_known)
+            .and_then(|owner| self.owner_sequences.get(owner).copied());
+        let owner_known = owner_seq.is_some();
+        let reuse_cache = is_continue
+            || Self::chat_config(command)
+                .and_then(|config| config.reuse_cache)
+                .unwrap_or(true);
+        let cache_salt = engine::params::cache_salt(
+            Self::chat_config(command).and_then(|config| config.cache_salt.as_deref()),
+        );
+        let media_requires_barrier = if has_audio {
+            true
+        } else if has_images {
+            let last_message_has_images = messages
+                .last()
+                .and_then(|msg| msg.images.as_ref())
+                .is_some_and(|images| !images.is_empty());
+            !(reuse_cache
+                && self.inner.supports_scheduled_cached_media()
+                && self
+                    .inner
+                    .cached_media_digest_limit(
+                        owner_seq,
+                        is_continue,
+                        last_message_has_images,
+                        cache_salt,
+                    )
+                    .is_some_and(|limits| {
+                        let owned;
+                        let digests = match cached_queued {
+                            Some(queued) => queued.cached_image_digests(
+                                messages,
+                                limits,
+                                #[cfg(test)]
+                                &self.image_digest_computes,
+                            ),
+                            None => {
+                                owned = compute_chat_image_digests(messages, limits);
+                                owned.as_deref()
+                            }
+                        };
+                        digests.is_some_and(|digests| {
+                            self.inner.may_admit_cached_media(
+                                owner_seq,
+                                is_continue,
+                                cache_salt,
+                                digests,
+                            )
+                        })
+                    }))
+        } else {
+            false
+        };
+        media_requires_barrier || (is_continue && !owner_known)
     }
 
     fn pending_control_uses_owner(&self, owner_id: &str) -> bool {
@@ -3844,7 +4338,13 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
         let Some(index) = release_index else {
             return DeferredCleanupProgress::None;
         };
-        let Some(Queued { command, arrival }) = self.pending.remove(index) else {
+        let Some(Queued {
+            command,
+            arrival,
+            forced_exclusive,
+            ..
+        }) = self.pending.remove(index)
+        else {
             return DeferredCleanupProgress::None;
         };
         match command.into_chat() {
@@ -3855,15 +4355,13 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
             Ok(chat) => {
                 self.pending.insert(
                     index,
-                    Queued {
-                        command: ModelCommand::from_chat(chat),
-                        arrival,
-                    },
+                    Queued::new(ModelCommand::from_chat(chat), arrival, forced_exclusive),
                 );
                 DeferredCleanupProgress::None
             }
             Err(command) => {
-                self.pending.insert(index, Queued { command, arrival });
+                self.pending
+                    .insert(index, Queued::new(command, arrival, forced_exclusive));
                 DeferredCleanupProgress::None
             }
         }
@@ -3874,14 +4372,15 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
         command: ChatCmd,
         arrival: Arrival,
         allow_concurrent_speculative: bool,
-    ) -> Option<Box<PreparedTurn>> {
-        let (messages, config, response, cancelled, kind, guard) = match command {
+    ) -> PrepareOutcome {
+        let (variant, messages, config, response, cancelled, kind, guard) = match command {
             ChatCmd::SessionStart {
                 messages,
                 config,
                 reply,
                 cancelled,
             } => (
+                ChatCmdVariant::SessionStart,
                 messages,
                 config,
                 ScheduledReply::Sync(reply),
@@ -3894,13 +4393,22 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                 config,
                 reply,
                 cancelled,
-            }
-            | ChatCmd::SessionContinueTool {
+            } => (
+                ChatCmdVariant::SessionContinue,
+                messages,
+                config,
+                ScheduledReply::Sync(reply),
+                cancelled,
+                engine::session::TurnKind::Continue,
+                "chat_session_continue",
+            ),
+            ChatCmd::SessionContinueTool {
                 messages,
                 config,
                 reply,
                 cancelled,
             } => (
+                ChatCmdVariant::SessionContinueTool,
                 messages,
                 config,
                 ScheduledReply::Sync(reply),
@@ -3914,6 +4422,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                 stream_tx,
                 cancelled,
             } => (
+                ChatCmdVariant::StreamSessionStart,
                 messages,
                 config,
                 ScheduledReply::Stream(stream_tx),
@@ -3926,13 +4435,22 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                 config,
                 stream_tx,
                 cancelled,
-            }
-            | ChatCmd::StreamSessionContinueTool {
+            } => (
+                ChatCmdVariant::StreamSessionContinue,
+                messages,
+                config,
+                ScheduledReply::Stream(stream_tx),
+                cancelled,
+                engine::session::TurnKind::Continue,
+                "chat_stream_session_continue",
+            ),
+            ChatCmd::StreamSessionContinueTool {
                 messages,
                 config,
                 stream_tx,
                 cancelled,
             } => (
+                ChatCmdVariant::StreamSessionContinueTool,
                 messages,
                 config,
                 ScheduledReply::Stream(stream_tx),
@@ -3943,10 +4461,10 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
             ChatCmd::ResetCaches { reply } => {
                 self.scheduler
                     .enqueue_barrier(ModelCommand::from_chat(ChatCmd::ResetCaches { reply }));
-                return None;
+                return PrepareOutcome::Consumed;
             }
             ChatCmd::ReleaseCacheOwner { .. } => {
-                return None;
+                return PrepareOutcome::Consumed;
             }
         };
         if cancelled.load(Ordering::Relaxed) {
@@ -3954,7 +4472,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                 Error::from_reason(engine::session::CHAT_SESSION_CANCELLED),
                 cancelled.as_ref(),
             );
-            return None;
+            return PrepareOutcome::Consumed;
         }
         mark(reply_progress(&response), Waiting::Prepare);
         if config.reuse_cache == Some(false) {
@@ -3964,7 +4482,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                 )),
                 cancelled.as_ref(),
             );
-            return None;
+            return PrepareOutcome::Consumed;
         }
         let owner_id = config.cache_owner_id.clone().unwrap_or_default();
         if kind == engine::session::TurnKind::Start && self.inner.reset_owner_on_session_start() {
@@ -3973,11 +4491,11 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                     Error::from_reason("chat session already has an in-flight scheduled turn"),
                     cancelled.as_ref(),
                 );
-                return None;
+                return PrepareOutcome::Consumed;
             }
             if let Err(error) = self.release_cache_owner_now(&owner_id) {
                 response.send_error(error, cancelled.as_ref());
-                return None;
+                return PrepareOutcome::Consumed;
             }
         }
         if kind == engine::session::TurnKind::Continue && !self.owner_states.contains_key(&owner_id)
@@ -3988,7 +4506,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                 )),
                 cancelled.as_ref(),
             );
-            return None;
+            return PrepareOutcome::Consumed;
         }
         let (seq_id, newly_assigned) = if let Some(&seq_id) = self.owner_sequences.get(&owner_id) {
             (seq_id, false)
@@ -4006,29 +4524,87 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                 Error::from_reason("chat session already has an in-flight scheduled turn"),
                 cancelled.as_ref(),
             );
-            return None;
+            return PrepareOutcome::Consumed;
         }
+        let has_images = messages.iter().any(|message| {
+            message
+                .images
+                .as_ref()
+                .is_some_and(|images| !images.is_empty())
+        });
+        let keep_fallback = has_images && self.inner.supports_scheduled_cached_media();
+        let fallback_config = keep_fallback.then(|| config.clone());
         let owner_state = self.owner_states.entry(owner_id.clone()).or_default();
         self.inner.install_owner_state(seq_id, owner_state);
         let streaming = matches!(response, ScheduledReply::Stream(_));
-        let admitted = match engine::session::admit_paged_turn(
+        let mut admitted = match engine::session::admit_paged_turn_ref(
             &mut self.inner,
-            messages,
+            &messages,
             config,
             kind,
             streaming,
         ) {
             Ok(admitted) => admitted,
             Err(error) => {
+                self.inner.clear_scheduled_media_spec(seq_id);
                 if newly_assigned {
                     self.owner_sequences.remove(&owner_id);
                     self.owner_states.remove(&owner_id);
+                    self.inner.release_scheduled_recurrent_for(seq_id);
                 }
                 response.send_error(error, cancelled.as_ref());
-                return None;
+                return PrepareOutcome::Consumed;
             }
         };
-        self.prepare_admitted(
+        let fallback_cmd = fallback_config.map(|config| FallbackChatCmd {
+            variant,
+            messages,
+            config,
+            arrival,
+        });
+        if !admitted.images.is_empty()
+            && admitted.audio.is_empty()
+            && self.inner.supports_scheduled_cached_media()
+        {
+            match self
+                .inner
+                .try_prepare_cached_media_turn(seq_id, &mut admitted, streaming)
+            {
+                Ok(true) => {}
+                Ok(false) => {
+                    self.inner.clear_scheduled_media_spec(seq_id);
+                    if newly_assigned {
+                        self.owner_sequences.remove(&owner_id);
+                        self.owner_states.remove(&owner_id);
+                        self.inner.release_scheduled_recurrent_for(seq_id);
+                    }
+                    if let Some(fallback) = fallback_cmd {
+                        return PrepareOutcome::FallbackExclusive(Box::new(
+                            fallback.into_chat_cmd(response, cancelled),
+                        ));
+                    }
+                    response.send_error(
+                        Error::from_reason(format!(
+                            "{} cached-media turn missed prefix without fallback payload",
+                            B::SCHEDULER_NAME
+                        )),
+                        cancelled.as_ref(),
+                    );
+                    return PrepareOutcome::Consumed;
+                }
+                Err(error) => {
+                    self.inner.clear_scheduled_media_spec(seq_id);
+                    if newly_assigned {
+                        self.owner_sequences.remove(&owner_id);
+                        self.owner_states.remove(&owner_id);
+                        self.inner.release_scheduled_recurrent_for(seq_id);
+                    }
+                    response.send_error(error, cancelled.as_ref());
+                    return PrepareOutcome::Consumed;
+                }
+            }
+        }
+        match self.prepare_admitted(
             admitted,
             TurnRoute {
                 response,
@@ -4040,7 +4616,13 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                 extra_breaks: Vec::new(),
                 allow_concurrent_speculative,
             },
-        )
+        ) {
+            Some(mut prepared) => {
+                prepared.fallback_cmd = fallback_cmd;
+                PrepareOutcome::Prepared(prepared)
+            }
+            None => PrepareOutcome::Consumed,
+        }
     }
 
     /// The scheduled half of a turn's preparation, after its prompt: the
@@ -4081,6 +4663,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                     allow_concurrent_speculative,
                 )))
         {
+            self.inner.clear_scheduled_media_spec(seq_id);
             if newly_assigned {
                 self.owner_sequences.remove(&owner_id);
                 self.owner_states.remove(&owner_id);
@@ -4097,6 +4680,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
         let prompt_tokens = admitted.tokens.len() as u32;
         let requested_max_new_tokens = admitted.params.max_new_tokens.max(0) as u32;
         if !self.inner.scheduler_cache_available() {
+            self.inner.clear_scheduled_media_spec(seq_id);
             if newly_assigned {
                 self.owner_sequences.remove(&owner_id);
                 self.owner_states.remove(&owner_id);
@@ -4113,6 +4697,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
         let block_size = match self.inner.scheduler_block_size() {
             Ok(block_size) => block_size,
             Err(error) => {
+                self.inner.clear_scheduled_media_spec(seq_id);
                 if newly_assigned {
                     self.owner_sequences.remove(&owner_id);
                     self.owner_states.remove(&owner_id);
@@ -4133,6 +4718,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
         ) {
             Ok(max_new_tokens) => max_new_tokens,
             Err(error) => {
+                self.inner.clear_scheduled_media_spec(seq_id);
                 if newly_assigned {
                     self.owner_sequences.remove(&owner_id);
                     self.owner_states.remove(&owner_id);
@@ -4184,6 +4770,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
             stored_prefix: std::cell::Cell::new(None),
             coalesce: None,
             coalesce_exhausted: false,
+            fallback_cmd: None,
         }))
     }
 
@@ -4251,12 +4838,43 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
 
     fn cleanup_rejected_prepared(&mut self, prepared: &mut PreparedTurn) {
         self.release_coalesce_pin(prepared);
+        self.inner.clear_scheduled_media_spec(prepared.seq_id);
         if prepared.newly_assigned {
             self.owner_states.remove(&prepared.owner_id);
             self.owner_sequences.remove(&prepared.owner_id);
             self.inner.release_scheduled_recurrent_for(prepared.seq_id);
             self.inner.release_scheduled_speculation(prepared.seq_id);
         }
+    }
+
+    fn fallback_prepared_exclusive(
+        &mut self,
+        mut prepared: Box<PreparedTurn>,
+    ) -> AdmitPreparedOutcome<B> {
+        self.cleanup_rejected_prepared(&mut prepared);
+        let PreparedTurn {
+            response,
+            cancelled,
+            fallback_cmd,
+            ..
+        } = *prepared;
+        if let Some(fallback) = fallback_cmd {
+            let arrival = fallback.arrival;
+            let orig_cmd = fallback.into_chat_cmd(response, cancelled);
+            return AdmitPreparedOutcome::FallbackExclusive(Queued::new(
+                ModelCommand::from_chat(orig_cmd),
+                arrival,
+                true,
+            ));
+        }
+        response.send_error(
+            Error::from_reason(format!(
+                "{} cached-media prefix vanished without fallback command",
+                B::SCHEDULER_NAME
+            )),
+            cancelled.as_ref(),
+        );
+        AdmitPreparedOutcome::Finished
     }
 
     /// Idle parked recurrent row that is not the candidate and is not in the
@@ -4698,19 +5316,31 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
         }) else {
             return false;
         };
-        let yielding = yielding.unwrap_or(victim);
-        match judge(&denial, self.scheduler.another_resident(yielding)) {
+        let yielding = yielding.filter(|&seq_id| self.inner.seq_preemptible(seq_id));
+        let judged_seq = yielding.unwrap_or(victim);
+        match judge(&denial, self.scheduler.another_resident(judged_seq)) {
             Verdict::Wait => self.defer_blocked(&blocked),
             Verdict::Yield => {
-                let target = if blocked.iter().any(|(seq_id, _)| *seq_id == yielding) {
-                    self.row_work_ends
-                        .get(&yielding)
-                        .copied()
-                        .unwrap_or_else(|| self.kv_capacity(yielding))
+                if let Some(yielding) = yielding {
+                    let target = if blocked.iter().any(|(seq_id, _)| *seq_id == yielding) {
+                        self.row_work_ends
+                            .get(&yielding)
+                            .copied()
+                            .unwrap_or_else(|| self.kv_capacity(yielding))
+                    } else {
+                        self.kv_capacity(yielding)
+                    };
+                    self.yield_lane(yielding, target, denial.failure);
+                } else if self
+                    .scheduler
+                    .running()
+                    .iter()
+                    .any(|turn| !blocked.iter().any(|(seq_id, _)| *seq_id == turn.seq_id))
+                {
+                    self.defer_blocked(&blocked);
                 } else {
-                    self.kv_capacity(yielding)
-                };
-                self.yield_lane(yielding, target, denial.failure);
+                    self.fail_refused(victim, &denial);
+                }
             }
             Verdict::Fail => {
                 // An executor-reported BlockRefusal (e.g. Inkling2 Group 1 SWA shortfall after
@@ -5581,13 +6211,14 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                 if let Some(progress) = command_progress(&command) {
                     progress.picked_up();
                 }
-                self.pending.push_back(Queued {
+                self.pending.push_back(Queued::new(
                     command,
-                    arrival: Arrival {
+                    Arrival {
                         at: Instant::now(),
                         mark: self.timeline,
                     },
-                });
+                    false,
+                ));
                 false
             }
         }
@@ -5967,11 +6598,21 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
     /// turn and keep the preempt-and-resume path.
     fn handle_blocked_alone(&mut self, seq_id: SeqId) {
         if !self.inner.scheduler_books_on_demand() {
-            if let Some(turn) = self.scheduler.preempt_running(seq_id) {
-                self.handle_preempted(PreemptedTurn {
-                    turn,
-                    blocked: true,
-                });
+            if self.inner.seq_preemptible(seq_id) {
+                if let Some(turn) = self.scheduler.preempt_running(seq_id) {
+                    self.handle_preempted(PreemptedTurn {
+                        turn,
+                        blocked: true,
+                    });
+                }
+                return;
+            }
+            if self.reclaim_idle_owners(seq_id) {
+                return;
+            }
+            let error = self.capacity_exhausted(seq_id);
+            if let Some(turn) = self.scheduler.take_running(seq_id) {
+                self.fail_preempted(turn, error.reason.clone());
             }
             return;
         }
@@ -6042,6 +6683,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
         can_release_own_stale: bool,
         stored_credit: u32,
         prefix_probe: Option<PrefixCreditProbe<'_>>,
+        cached_media_check: Option<CachedMediaReadyCheck<'_>>,
     ) -> Result<AdmissionReservePlan> {
         let may_wait = self.scheduler.has_live_turns();
         self.try_reserve_with_policy_inner(
@@ -6054,6 +6696,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
             can_release_own_stale,
             stored_credit,
             prefix_probe,
+            cached_media_check,
             B::release_scheduled_cache,
         )
     }
@@ -6167,9 +6810,56 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
             false,
             0,
             None,
+            None,
             release_cache,
         )
         .map(|plan| plan.outcome)
+    }
+
+    /// Read-only projection of `(snapshot, reservation_blocks)` as if every
+    /// table in `seqs` were released together, without mutating the adapter.
+    ///
+    /// Returns `(projected_snapshot, projected_reservation_blocks, transfer, net_gain)`.
+    /// Blocks that releasing `seqs` would move to `reclaimable_blocks` are
+    /// reconciled against `stored_credit` via `transfer` so hot shared
+    /// prefix blocks are never double-counted.
+    fn project_seqs_release(
+        &self,
+        seqs: &[SeqId],
+        snapshot: SchedulerCacheSnapshot,
+        reservation_blocks: u32,
+        stored_credit: u32,
+    ) -> (SchedulerCacheSnapshot, u32, u32, u32) {
+        let Some(adapter) = self.inner.paged_adapter() else {
+            return (snapshot, reservation_blocks, 0, 0);
+        };
+        let (newly_free, newly_cache_only) = adapter.releasable_block_counts_of(seqs);
+        if newly_free == 0 && newly_cache_only == 0 {
+            return (snapshot, reservation_blocks, 0, 0);
+        }
+        let headroom = snapshot.blocks.total_blocks.saturating_sub(
+            snapshot
+                .blocks
+                .free_blocks
+                .saturating_add(snapshot.blocks.reclaimable_blocks),
+        );
+        let eff_free = newly_free.min(headroom);
+        let eff_cache_only = newly_cache_only.min(headroom.saturating_sub(eff_free));
+        let transfer = eff_cache_only.min(stored_credit);
+        let net_gain = eff_free
+            .saturating_add(eff_cache_only)
+            .saturating_sub(transfer);
+        if net_gain == 0 {
+            return (snapshot, reservation_blocks, 0, 0);
+        }
+        let mut projected = snapshot;
+        projected.blocks.free_blocks = projected.blocks.free_blocks.saturating_add(eff_free);
+        projected.blocks.reclaimable_blocks = projected
+            .blocks
+            .reclaimable_blocks
+            .saturating_add(eff_cache_only);
+        let projected_reservation_blocks = reservation_blocks.saturating_add(transfer);
+        (projected, projected_reservation_blocks, transfer, net_gain)
     }
 
     /// Read-only projection of `(snapshot, reservation_blocks)` as if
@@ -6199,38 +6889,11 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
         {
             return (snapshot, reservation_blocks, false, 0);
         }
-        let Some(adapter) = self.inner.paged_adapter() else {
-            return (snapshot, reservation_blocks, false, 0);
-        };
-        let (own_free, own_cache_only) = adapter.releasable_block_counts_of(&[seq_id]);
-        if own_free == 0 && own_cache_only == 0 {
-            return (snapshot, reservation_blocks, false, 0);
-        }
-        let headroom = snapshot.blocks.total_blocks.saturating_sub(
-            snapshot
-                .blocks
-                .free_blocks
-                .saturating_add(snapshot.blocks.reclaimable_blocks),
-        );
-        let eff_own_free = own_free.min(headroom);
-        let eff_own_cache_only = own_cache_only.min(headroom.saturating_sub(eff_own_free));
-        let own_transfer = eff_own_cache_only.min(stored_credit);
-        let net_gain = eff_own_free
-            .saturating_add(eff_own_cache_only)
-            .saturating_sub(own_transfer);
+        let (effective_snapshot, effective_reservation_blocks, own_transfer, net_gain) =
+            self.project_seqs_release(&[seq_id], snapshot, reservation_blocks, stored_credit);
         if net_gain == 0 {
             return (snapshot, reservation_blocks, false, 0);
         }
-        let mut effective_snapshot = snapshot;
-        effective_snapshot.blocks.free_blocks = effective_snapshot
-            .blocks
-            .free_blocks
-            .saturating_add(eff_own_free);
-        effective_snapshot.blocks.reclaimable_blocks = effective_snapshot
-            .blocks
-            .reclaimable_blocks
-            .saturating_add(eff_own_cache_only);
-        let effective_reservation_blocks = reservation_blocks.saturating_add(own_transfer);
         (
             effective_snapshot,
             effective_reservation_blocks,
@@ -6283,9 +6946,9 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
         if *stored_credit > 0
             && let Some(probe) = prefix_probe
         {
-            let fresh_tokens = self
-                .inner
-                .scheduled_prefix_probe(probe.tokens, probe.cache_salt);
+            let fresh_tokens =
+                self.inner
+                    .scheduled_prefix_probe_for(probe.seq_id, probe.tokens, probe.cache_salt);
             let block_size = self.admission_block_size();
             let fresh_stored_blocks =
                 (fresh_tokens / block_size).saturating_sub(snapshot.blocks.reclaimable_blocks);
@@ -6310,6 +6973,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
         can_release_own_stale: bool,
         mut stored_credit: u32,
         prefix_probe: Option<PrefixCreditProbe<'_>>,
+        cached_media_check: Option<CachedMediaReadyCheck<'_>>,
         mut release_cache: F,
     ) -> Result<AdmissionReservePlan>
     where
@@ -6317,6 +6981,8 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
     {
         let mut grown_for_live_turns = false;
         let mut grown_before_reclaim = false;
+        let mut pre_evict_grown = false;
+        let mut pre_evict_reclaiming_state = false;
         let mut reclaimed_state = false;
         loop {
             // Idle same-owner non-continue planning: count the blocks that
@@ -6366,6 +7032,21 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                 )
             {
                 reclaimed_state = true;
+                if let Some(check) = cached_media_check
+                    && !self.inner.cached_media_prefix_ready(
+                        check.seq_id,
+                        check.tokens,
+                        check.reuse_cache,
+                        check.cache_salt,
+                        check.contended,
+                    )
+                {
+                    return Ok(AdmissionReservePlan {
+                        outcome: MemoryReserveOutcome::FallbackExclusive,
+                        release_own_stale: false,
+                        reclaimed_state,
+                    });
+                }
                 let updated = self.inner.scheduler_cache_snapshot()?;
                 self.reconcile_stored_credit_after_reclaim(
                     &mut reservation_blocks,
@@ -6407,6 +7088,153 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                     snapshot = grown;
                     continue;
                 }
+            }
+            // Before evicting any idle peer on an unfulfillable no-live-turns
+            // scheduled cached-media request (e.g., host headroom caps pool
+            // growth below the request's net block need even after reclaiming
+            // every idle peer), verify whether reclaiming all idle peers +
+            // growing by the remaining minimum shortfall can satisfy the
+            // reservation. Mirrors `plan_barrier_kv_step` for scheduled
+            // cached-media turns so an unfulfillable turn never wipes healthy
+            // idle peers, while keeping text-only turns' idle-reclaim-before-
+            // final-grow behavior unchanged (freeing idle owners' off-pool
+            // state can open headroom for the final pool grow).
+            if !may_wait
+                && cached_media_check.is_some()
+                && !decision.admitted
+                && state == ScheduledStateFit::Fits
+                && self.inner.scheduler_books_on_demand()
+                && self.inner.paged_adapter().is_some()
+            {
+                let mut joint_seqs = self.idle_owners(seq_id);
+                let idle_count = joint_seqs.len();
+                if idle_count > 0 {
+                    if can_release_own_stale
+                        && !self.scheduler.contains_seq(seq_id)
+                        && !exceeds_max_pool_ceiling(
+                            &snapshot,
+                            reservation_blocks.saturating_add(stored_credit),
+                            candidate_state_bytes,
+                        )
+                    {
+                        joint_seqs.push(seq_id);
+                    }
+                    let (projected, projected_reservation_blocks, _, _) = self
+                        .project_seqs_release(
+                            &joint_seqs,
+                            snapshot,
+                            reservation_blocks,
+                            stored_credit,
+                        );
+                    let projected_decision = self.reserve_memory_decision(
+                        &projected,
+                        projected_reservation_blocks,
+                        candidate_state_bytes,
+                    );
+                    if !projected_decision.admitted {
+                        let needed_growth = grow_needed_blocks_for(
+                            &projected,
+                            &projected_decision,
+                            scheduler_watermark_fraction(),
+                        );
+                        let min_growth = needed_growth.unwrap_or(1).max(1);
+                        let grow_room = snapshot
+                            .max_total_blocks
+                            .saturating_sub(snapshot.blocks.total_blocks);
+                        if grow_room < min_growth {
+                            return Ok(AdmissionReservePlan {
+                                outcome: MemoryReserveOutcome::Reject {
+                                    total_blocks: snapshot.blocks.total_blocks,
+                                },
+                                release_own_stale: false,
+                                reclaimed_state,
+                            });
+                        }
+                        if pre_evict_grown {
+                            let idle_held_state: u64 = joint_seqs[..idle_count]
+                                .iter()
+                                .map(|&id| self.inner.scheduled_state_held_bytes(id))
+                                .sum();
+                            let grown_blocks = self
+                                .inner
+                                .paged_adapter()
+                                .and_then(PagedKVCacheAdapter::extent_growth_blocks)
+                                .filter(|&extent| extent > 0)
+                                .map_or(min_growth, |extent| {
+                                    min_growth.div_ceil(extent).saturating_mul(extent)
+                                })
+                                .min(grow_room);
+                            let proposed_total =
+                                snapshot.blocks.total_blocks.saturating_add(grown_blocks);
+                            let can_fit_after_idle_state = needed_growth.is_some()
+                                && (idle_held_state > 0 || pre_evict_reclaiming_state)
+                                && capacity
+                                    .zip(
+                                        self.inner
+                                            .scheduled_state_budget_at_pool_blocks(proposed_total),
+                                    )
+                                    .is_some_and(|(cap, projected_budget)| {
+                                        let projected_held =
+                                            cap.held.saturating_sub(idle_held_state);
+                                        projected_held
+                                            .saturating_add(outstanding_bytes)
+                                            .saturating_add(state_candidate_bytes)
+                                            <= projected_budget
+                                    });
+                            if can_fit_after_idle_state {
+                                pre_evict_reclaiming_state = true;
+                            } else {
+                                return Ok(AdmissionReservePlan {
+                                    outcome: MemoryReserveOutcome::Reject {
+                                        total_blocks: snapshot.blocks.total_blocks,
+                                    },
+                                    release_own_stale: false,
+                                    reclaimed_state,
+                                });
+                            }
+                        } else {
+                            pre_evict_grown = true;
+                            let before_total = snapshot.blocks.total_blocks;
+                            if let Some(grown) = self.try_grow_pool(min_growth)? {
+                                if grown.blocks.total_blocks
+                                    < before_total.saturating_add(min_growth)
+                                {
+                                    return Ok(AdmissionReservePlan {
+                                        outcome: MemoryReserveOutcome::Reject {
+                                            total_blocks: grown.blocks.total_blocks,
+                                        },
+                                        release_own_stale: false,
+                                        reclaimed_state,
+                                    });
+                                }
+                                snapshot = grown;
+                                continue;
+                            }
+                            return Ok(AdmissionReservePlan {
+                                outcome: MemoryReserveOutcome::Reject {
+                                    total_blocks: snapshot.blocks.total_blocks,
+                                },
+                                release_own_stale: false,
+                                reclaimed_state,
+                            });
+                        }
+                    }
+                }
+            }
+            if let Some(check) = cached_media_check
+                && !self.inner.cached_media_prefix_ready(
+                    check.seq_id,
+                    check.tokens,
+                    check.reuse_cache,
+                    check.cache_salt,
+                    check.contended,
+                )
+            {
+                return Ok(AdmissionReservePlan {
+                    outcome: MemoryReserveOutcome::FallbackExclusive,
+                    release_own_stale: false,
+                    reclaimed_state,
+                });
             }
             if !self.reclaim_one_idle_scheduled_with(seq_id, &mut release_cache)? {
                 if state == ScheduledStateFit::Never {
@@ -6451,28 +7279,108 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                     candidate_state_bytes,
                 )? {
                     snapshot = grown;
-                    let (effective_grown, effective_grown_blocks, grown_own_stale, grown_transfer) =
-                        self.project_own_stale_release(
-                            seq_id,
-                            snapshot,
-                            reservation_blocks,
-                            stored_credit,
-                            candidate_state_bytes,
-                            can_release_own_stale,
-                        );
-                    let decision = self.reserve_memory_decision(
+                    let (
+                        mut effective_grown,
+                        mut effective_grown_blocks,
+                        mut grown_own_stale,
+                        mut grown_transfer,
+                    ) = self.project_own_stale_release(
+                        seq_id,
+                        snapshot,
+                        reservation_blocks,
+                        stored_credit,
+                        candidate_state_bytes,
+                        can_release_own_stale,
+                    );
+                    let mut decision = self.reserve_memory_decision(
                         &effective_grown,
                         effective_grown_blocks,
                         candidate_state_bytes,
                     );
                     if decision.admitted {
-                        let release_own_stale = grown_own_stale
-                            && !Self::fits_without_own_stale(&snapshot, &decision, grown_transfer);
-                        return Ok(AdmissionReservePlan {
-                            outcome: MemoryReserveOutcome::Admitted,
-                            release_own_stale,
-                            reclaimed_state,
-                        });
+                        let mut post_grow_cap = self.inner.scheduled_state_capacity();
+                        let mut post_grow_state = scheduled_state_fit(
+                            post_grow_cap,
+                            outstanding_bytes,
+                            state_candidate_bytes,
+                        );
+                        while decision.admitted && post_grow_state != ScheduledStateFit::Fits {
+                            let Some(cap) = post_grow_cap else {
+                                break;
+                            };
+                            let shortfall = cap
+                                .held
+                                .saturating_add(outstanding_bytes)
+                                .saturating_add(state_candidate_bytes)
+                                .saturating_sub(cap.budget);
+                            if !self.inner.reclaim_for_scheduled_state(shortfall) {
+                                break;
+                            }
+                            reclaimed_state = true;
+                            if let Some(check) = cached_media_check
+                                && !self.inner.cached_media_prefix_ready(
+                                    check.seq_id,
+                                    check.tokens,
+                                    check.reuse_cache,
+                                    check.cache_salt,
+                                    check.contended,
+                                )
+                            {
+                                return Ok(AdmissionReservePlan {
+                                    outcome: MemoryReserveOutcome::FallbackExclusive,
+                                    release_own_stale: false,
+                                    reclaimed_state,
+                                });
+                            }
+                            let updated = self.inner.scheduler_cache_snapshot()?;
+                            self.reconcile_stored_credit_after_reclaim(
+                                &mut reservation_blocks,
+                                &mut stored_credit,
+                                &mut snapshot,
+                                updated,
+                                prefix_probe,
+                            );
+                            (
+                                effective_grown,
+                                effective_grown_blocks,
+                                grown_own_stale,
+                                grown_transfer,
+                            ) = self.project_own_stale_release(
+                                seq_id,
+                                snapshot,
+                                reservation_blocks,
+                                stored_credit,
+                                candidate_state_bytes,
+                                can_release_own_stale,
+                            );
+                            decision = self.reserve_memory_decision(
+                                &effective_grown,
+                                effective_grown_blocks,
+                                candidate_state_bytes,
+                            );
+                            post_grow_cap = self.inner.scheduled_state_capacity();
+                            post_grow_state = scheduled_state_fit(
+                                post_grow_cap,
+                                outstanding_bytes,
+                                state_candidate_bytes,
+                            );
+                        }
+                        if decision.admitted {
+                            if post_grow_state != ScheduledStateFit::Fits {
+                                return Err(self.scheduled_state_exceeded(state_candidate_bytes));
+                            }
+                            let release_own_stale = grown_own_stale
+                                && !Self::fits_without_own_stale(
+                                    &snapshot,
+                                    &decision,
+                                    grown_transfer,
+                                );
+                            return Ok(AdmissionReservePlan {
+                                outcome: MemoryReserveOutcome::Admitted,
+                                release_own_stale,
+                                reclaimed_state,
+                            });
+                        }
                     }
                 }
                 return Ok(AdmissionReservePlan {
@@ -6561,6 +7469,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
     /// Blocks an admission charges: the reservation less kept live blocks
     /// (same-owner continuation) or hot pinned stored-prefix blocks (`reuse`),
     /// avoiding double-counting blocks already present in `reclaimable_blocks`.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn admission_charge(
         &self,
         reservation_blocks: u32,
@@ -6570,8 +7479,25 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
         stored_prefix_tokens: u32,
         reclaimable_blocks: u32,
     ) -> u32 {
-        let adapter = self.inner.paged_adapter();
-        let keep_live = reusable_keep_live_blocks(adapter, seq_id, tokens, reuse);
+        let keep_live =
+            reusable_keep_live_blocks(self.inner.paged_adapter(), seq_id, tokens, reuse);
+        self.admission_charge_with_keep_live(
+            reservation_blocks,
+            keep_live,
+            reuse,
+            stored_prefix_tokens,
+            reclaimable_blocks,
+        )
+    }
+
+    fn admission_charge_with_keep_live(
+        &self,
+        reservation_blocks: u32,
+        keep_live: u32,
+        reuse: bool,
+        stored_prefix_tokens: u32,
+        reclaimable_blocks: u32,
+    ) -> u32 {
         let stored_blocks = if reuse {
             let block_size = self.admission_block_size();
             (stored_prefix_tokens / block_size).saturating_sub(reclaimable_blocks)
@@ -6582,6 +7508,29 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
         reservation_blocks.saturating_sub(credited)
     }
 
+    fn live_prefix_compatible_for_prepared(&self, prepared: &PreparedTurn) -> bool {
+        let media_turn =
+            prepared.fallback_cmd.is_some() || !prepared.admitted.plan.context_media.is_empty();
+        !media_turn
+            || self.inner.live_media_prefix_compatible(
+                prepared.seq_id,
+                &prepared.admitted.tokens,
+                prepared.admitted.params.cache_salt,
+            )
+    }
+
+    fn reusable_keep_live_blocks_for_prepared(&self, prepared: &PreparedTurn, reuse: bool) -> u32 {
+        if !self.live_prefix_compatible_for_prepared(prepared) {
+            return 0;
+        }
+        reusable_keep_live_blocks(
+            self.inner.paged_adapter(),
+            prepared.seq_id,
+            &prepared.admitted.tokens,
+            reuse,
+        )
+    }
+
     /// Whether the scheduler holds the prepared start back
     /// (`Scheduler::prefillAdmissionOrder`), which Splash ranks by its
     /// cached tokens: a live continuation's are the ones it keeps, a start
@@ -6589,8 +7538,12 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
     fn admission_waits(&self, prepared: &PreparedTurn) -> bool {
         let tokens = &prepared.admitted.tokens;
         let reuse = prepared.admitted.plan.is_delta || prepared.admitted.params.reuse_cache;
-        let live = live_held_prefix(self.inner.paged_adapter(), prepared.seq_id, tokens, reuse)
-            .map_or(0, |kept| u32::try_from(kept).unwrap_or(u32::MAX));
+        let live = if self.live_prefix_compatible_for_prepared(prepared) {
+            live_held_prefix(self.inner.paged_adapter(), prepared.seq_id, tokens, reuse)
+                .map_or(0, |kept| u32::try_from(kept).unwrap_or(u32::MAX))
+        } else {
+            0
+        };
         let stored = if reuse {
             self.stored_prefix(prepared)
         } else {
@@ -6617,7 +7570,8 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
         {
             return probed.tokens;
         }
-        let tokens = self.inner.scheduled_prefix_probe(
+        let tokens = self.inner.scheduled_prefix_probe_for(
+            prepared.seq_id,
             &prepared.admitted.tokens,
             prepared.admitted.params.cache_salt,
         );
@@ -6901,6 +7855,8 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
             || prepared.admitted.plan.is_delta
             || !prepared.admitted.params.reuse_cache
             || prepared.block_size == 0
+            || prepared.fallback_cmd.is_some()
+            || !prepared.admitted.plan.context_media.is_empty()
         {
             self.release_coalesce_pin(prepared);
             return false;
@@ -7025,11 +7981,24 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
         self.try_pin_coalesce_leader(prepared, cached, min_tokens, now, now, 0)
     }
 
+    #[cfg(test)]
     fn admit_prepared(
         &mut self,
-        mut prepared: Box<PreparedTurn>,
+        prepared: Box<PreparedTurn>,
     ) -> std::result::Result<Option<TurnState<ScheduledTurn<B::PrefixState>>>, Box<PreparedTurn>>
     {
+        match self.admit_prepared_inner(prepared) {
+            AdmitPreparedOutcome::Admitted(turn) => Ok(Some(*turn)),
+            AdmitPreparedOutcome::Finished => Ok(None),
+            AdmitPreparedOutcome::Deferred(prepared) => Err(prepared),
+            AdmitPreparedOutcome::FallbackExclusive(queued) => {
+                self.pending.push_front(queued);
+                Ok(None)
+            }
+        }
+    }
+
+    fn admit_prepared_inner(&mut self, mut prepared: Box<PreparedTurn>) -> AdmitPreparedOutcome<B> {
         if prepared.cancelled.load(Ordering::Relaxed) {
             self.cleanup_rejected_prepared(&mut prepared);
             let PreparedTurn {
@@ -7041,7 +8010,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                 Error::from_reason(engine::session::CHAT_SESSION_CANCELLED),
                 cancelled.as_ref(),
             );
-            return Ok(None);
+            return AdmitPreparedOutcome::Finished;
         }
         // Opt-in concurrent cold-prefix coalescing: hold followers in
         // `self.held` (zero lanes/KV/governor claims, zero HoL blocking)
@@ -7052,7 +8021,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
             if prepared.order.is_none() {
                 prepared.order = Some(self.scheduler.reserve_order());
             }
-            return Err(prepared);
+            return AdmitPreparedOutcome::Deferred(prepared);
         }
         // Splash `Scheduler::prefillAdmissionOrder`: it takes no memory
         // until the unit it would join serves it.
@@ -7062,7 +8031,24 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
             if prepared.order.is_none() {
                 prepared.order = Some(self.scheduler.reserve_order());
             }
-            return Err(prepared);
+            return AdmitPreparedOutcome::Deferred(prepared);
+        }
+        // Pre-eviction cached-media readiness check: if the covering media
+        // prefix vanished (or needs blocking SSD I/O under contention), fall
+        // back to the exclusive lane BEFORE `admit_claimed`,
+        // `ensure_recurrent_slot`, `try_reserve_reclaiming_idle_for_admission`,
+        // or `release_own_stale` can evict any unrelated idle peer.
+        if prepared.fallback_cmd.is_some() {
+            let reuse = prepared.admitted.plan.is_delta || prepared.admitted.params.reuse_cache;
+            if !self.inner.cached_media_prefix_ready(
+                prepared.seq_id,
+                &prepared.admitted.tokens,
+                reuse,
+                prepared.admitted.params.cache_salt,
+                self.scheduler.has_live_turns(),
+            ) {
+                return self.fallback_prepared_exclusive(prepared);
+            }
         }
         let cache_snapshot = match self.inner.scheduler_cache_snapshot() {
             Ok(snapshot) => snapshot,
@@ -7071,7 +8057,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                 prepared
                     .response
                     .send_error(error, prepared.cancelled.as_ref());
-                return Ok(None);
+                return AdmitPreparedOutcome::Finished;
             }
         };
         let candidate_state_bytes = prepared.reservation_state_bytes.saturating_sub(
@@ -7094,19 +8080,36 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                 Self::context_length_exceeded_max(prepared.reservation_blocks, max_total_blocks),
                 prepared.cancelled.as_ref(),
             );
-            return Ok(None);
+            return AdmitPreparedOutcome::Finished;
+        }
+        // At most one live non-preemptible lane at a time: a lone
+        // non-preemptible lane (e.g. a cached-image turn) can always preempt
+        // text peers under KV pressure, whereas 2+ non-preemptible lanes on an
+        // on-demand pool could deadlock on decode growth if pool extents are
+        // reclaimed or host headroom declines growth. Hold in `self.held`
+        // without HoL-blocking unrelated text turns or triggering GPU syncs.
+        // Classify preemptibility from the incoming turn's admitted plan so a
+        // plain-text `SessionStart` replacing an idle image owner stays
+        // preemptible and runs concurrently beside an active cached-image lane.
+        let turn_preemptible = prepared.fallback_cmd.is_none()
+            && prepared.admitted.plan.context_media.is_empty()
+            && (!prepared.admitted.plan.is_delta || self.inner.seq_preemptible(prepared.seq_id));
+        if !turn_preemptible && self.scheduler.has_non_preemptible_live_turn() {
+            prepared.held = true;
+            self.defer_admission(&mut prepared);
+            return AdmitPreparedOutcome::Deferred(prepared);
         }
         let mut cell = None;
         if ledger {
             match self.admit_claimed(&mut prepared) {
                 Admitted::Granted(reservation) => cell = reservation,
-                Admitted::Wait => return Err(prepared),
+                Admitted::Wait => return AdmitPreparedOutcome::Deferred(prepared),
                 Admitted::Fail(error) => {
                     self.cleanup_rejected_prepared(&mut prepared);
                     prepared
                         .response
                         .send_error(error, prepared.cancelled.as_ref());
-                    return Ok(None);
+                    return AdmitPreparedOutcome::Finished;
                 }
             }
         } else {
@@ -7114,10 +8117,10 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
             // booking taken now can keep the victim from ever fitting again,
             // while the victim blocks the later turn from running.
             if self.inner.scheduler_books_on_demand() && self.scheduler.has_preempted() {
-                return Err(prepared);
+                return AdmitPreparedOutcome::Deferred(prepared);
             }
             if !self.ensure_recurrent_slot(prepared.seq_id) {
-                return Err(prepared);
+                return AdmitPreparedOutcome::Deferred(prepared);
             }
         }
         let mut scheduled_state_bytes = 0u64;
@@ -7129,16 +8132,10 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
             } else {
                 0
             };
-            let keep_live = reusable_keep_live_blocks(
-                self.inner.paged_adapter(),
-                prepared.seq_id,
-                &prepared.admitted.tokens,
-                reuse,
-            );
-            let charge = self.admission_charge(
+            let keep_live = self.reusable_keep_live_blocks_for_prepared(&prepared, reuse);
+            let charge = self.admission_charge_with_keep_live(
                 prepared.reservation_blocks,
-                prepared.seq_id,
-                &prepared.admitted.tokens,
+                keep_live,
                 reuse,
                 stored_prefix_tokens,
                 snapshot.blocks.reclaimable_blocks,
@@ -7147,21 +8144,34 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                 .reservation_blocks
                 .saturating_sub(charge)
                 .saturating_sub(keep_live);
-            let state_candidate_bytes = self.inner.scheduled_state_candidate_bytes(
+            let state_candidate_bytes = self.inner.scheduled_state_candidate_bytes_with_media(
                 prepared.seq_id,
                 prepared.requested_tokens,
                 matches!(
                     prepared.admitted.plan.decoder,
                     engine::plan::DecoderPlan::Speculative(_)
                 ),
+                !turn_preemptible,
             );
             scheduled_state_bytes = state_candidate_bytes
                 .saturating_add(self.inner.scheduled_state_held_bytes(prepared.seq_id));
             let prefix_probe = (reuse && stored_credit > 0).then_some(PrefixCreditProbe {
+                seq_id: prepared.seq_id,
                 tokens: &prepared.admitted.tokens,
                 cache_salt: prepared.admitted.params.cache_salt,
                 keep_live,
             });
+            let cached_media_check =
+                prepared
+                    .fallback_cmd
+                    .is_some()
+                    .then_some(CachedMediaReadyCheck {
+                        seq_id: prepared.seq_id,
+                        tokens: &prepared.admitted.tokens,
+                        reuse_cache: reuse,
+                        cache_salt: prepared.admitted.params.cache_salt,
+                        contended: self.scheduler.has_live_turns(),
+                    });
             let reserved = self.try_reserve_reclaiming_idle_for_admission(
                 prepared.seq_id,
                 charge,
@@ -7171,6 +8181,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                 keep_live == 0,
                 stored_credit,
                 prefix_probe,
+                cached_media_check,
             );
             match reserved {
                 Ok(plan) => match plan.outcome {
@@ -7181,7 +8192,10 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                         if plan.reclaimed_state {
                             prepared.stored_prefix.set(None);
                         }
-                        return Err(prepared);
+                        return AdmitPreparedOutcome::Deferred(prepared);
+                    }
+                    MemoryReserveOutcome::FallbackExclusive => {
+                        return self.fallback_prepared_exclusive(prepared);
                     }
                     MemoryReserveOutcome::Reject { total_blocks } => {
                         self.cleanup_rejected_prepared(&mut prepared);
@@ -7192,7 +8206,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                             ),
                             prepared.cancelled.as_ref(),
                         );
-                        return Ok(None);
+                        return AdmitPreparedOutcome::Finished;
                     }
                 },
                 Err(error) => {
@@ -7200,51 +8214,36 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                     prepared
                         .response
                         .send_error(error, prepared.cancelled.as_ref());
-                    return Ok(None);
+                    return AdmitPreparedOutcome::Finished;
                 }
             }
         }
 
         if prepared.cancelled.load(Ordering::Relaxed) {
-            if prepared.newly_assigned {
-                self.owner_states.remove(&prepared.owner_id);
-                self.owner_sequences.remove(&prepared.owner_id);
-                self.inner.release_scheduled_recurrent_for(prepared.seq_id);
-                self.inner.release_scheduled_speculation(prepared.seq_id);
-            }
+            self.cleanup_rejected_prepared(&mut prepared);
             prepared.response.send_error(
                 Error::from_reason(engine::session::CHAT_SESSION_CANCELLED),
                 prepared.cancelled.as_ref(),
             );
-            return Ok(None);
+            return AdmitPreparedOutcome::Finished;
         }
         let seq_id = prepared.seq_id;
         if let Err(error) = self.inner.activate_scheduled_recurrent(seq_id) {
-            if prepared.newly_assigned {
-                self.owner_states.remove(&prepared.owner_id);
-                self.owner_sequences.remove(&prepared.owner_id);
-                self.inner.release_scheduled_recurrent_for(seq_id);
-                self.inner.release_scheduled_speculation(seq_id);
-            }
+            self.cleanup_rejected_prepared(&mut prepared);
             prepared
                 .response
                 .send_error(error, prepared.cancelled.as_ref());
-            return Ok(None);
+            return AdmitPreparedOutcome::Finished;
         }
         // Replacement commit point: admission, pool growth, final cancellation,
         // and recurrent-row activation have all succeeded, so release `seq_id`'s
         // stale non-continue KV table now if planning relied on its blocks.
         if release_own_stale && let Err(error) = self.inner.release_scheduled_cache(seq_id) {
-            if prepared.newly_assigned {
-                self.owner_states.remove(&prepared.owner_id);
-                self.owner_sequences.remove(&prepared.owner_id);
-                self.inner.release_scheduled_recurrent_for(seq_id);
-                self.inner.release_scheduled_speculation(seq_id);
-            }
+            self.cleanup_rejected_prepared(&mut prepared);
             prepared
                 .response
                 .send_error(error, prepared.cancelled.as_ref());
-            return Ok(None);
+            return AdmitPreparedOutcome::Finished;
         }
         let owner_state = self
             .owner_states
@@ -7287,28 +8286,45 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
             &prepared.admitted.prefix_breakpoints,
         );
         self.sync_active_scheduled_seqs();
-        let prefix_admission = if self.scheduler.has_live_turns() {
+        let contended = self.scheduler.has_live_turns();
+        if contended {
             #[cfg(test)]
             {
                 self.contended_prepares += 1;
             }
-            self.inner.prepare_contended_prefix(
+        }
+        let prefix_outcome = if prepared.fallback_cmd.is_some() {
+            self.inner.prepare_cached_media_prefix(
                 seq_id,
                 &prepared.admitted.tokens,
                 &owner_history,
                 reuse_cache,
                 prepared.admitted.params.cache_salt,
                 prepared.block_size,
+                contended,
             )
+        } else if contended {
+            self.inner
+                .prepare_contended_prefix(
+                    seq_id,
+                    &prepared.admitted.tokens,
+                    &owner_history,
+                    reuse_cache,
+                    prepared.admitted.params.cache_salt,
+                    prepared.block_size,
+                )
+                .map(CachedMediaPrefixOutcome::Admission)
         } else {
-            self.inner.prepare_scheduled_prefix(
-                seq_id,
-                &prepared.admitted.tokens,
-                &owner_history,
-                reuse_cache,
-                prepared.admitted.params.cache_salt,
-                prepared.block_size,
-            )
+            self.inner
+                .prepare_scheduled_prefix(
+                    seq_id,
+                    &prepared.admitted.tokens,
+                    &owner_history,
+                    reuse_cache,
+                    prepared.admitted.params.cache_salt,
+                    prepared.block_size,
+                )
+                .map(CachedMediaPrefixOutcome::Admission)
         };
         #[cfg(test)]
         if let Some(hook) = self.after_prefix_prepare.as_mut() {
@@ -7317,12 +8333,44 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
         drop(installed);
         drop(scope);
         #[cfg(test)]
-        let prefix_admission = match self.prefix_failure.take() {
+        let prefix_outcome = match self.prefix_failure.take() {
             Some(reason) => Err(Error::from_reason(reason)),
-            None => prefix_admission,
+            None => prefix_outcome,
         };
-        let prefix_admission = match prefix_admission {
-            Ok(prefix) => prefix,
+        let prefix_admission = match prefix_outcome {
+            Ok(CachedMediaPrefixOutcome::Admission(prefix)) => prefix,
+            Ok(CachedMediaPrefixOutcome::FallbackExclusive) => {
+                self.inner.scheduled_turn_closed(seq_id);
+                self.inner.set_turn_cancel_flag(None);
+                let newly_assigned = prepared.newly_assigned;
+                self.cleanup_rejected_prepared(&mut prepared);
+                if newly_assigned {
+                    let _ = self.inner.release_scheduled_cache(seq_id);
+                }
+                let PreparedTurn {
+                    response,
+                    cancelled,
+                    fallback_cmd,
+                    ..
+                } = *prepared;
+                if let Some(fallback) = fallback_cmd {
+                    let arrival = fallback.arrival;
+                    let orig_cmd = fallback.into_chat_cmd(response, cancelled);
+                    return AdmitPreparedOutcome::FallbackExclusive(Queued::new(
+                        ModelCommand::from_chat(orig_cmd),
+                        arrival,
+                        true,
+                    ));
+                }
+                response.send_error(
+                    Error::from_reason(format!(
+                        "{} cached-media prefix vanished without fallback command",
+                        B::SCHEDULER_NAME
+                    )),
+                    cancelled.as_ref(),
+                );
+                return AdmitPreparedOutcome::Finished;
+            }
             Err(error) => {
                 self.inner.abort_paged_turn();
                 self.inner.release_scheduled_recurrent_for(seq_id);
@@ -7334,15 +8382,16 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                     Some(reason) => Error::from_reason(reason),
                     None => match self.prefix_refused(seq_id, &mut prepared.resource_wait, false) {
                         Some(Err(failed)) => failed,
-                        Some(Ok(())) => return Err(prepared),
+                        Some(Ok(())) => return AdmitPreparedOutcome::Deferred(prepared),
                         None if is_paged_allocation_blocked(&error.reason)
                             && self.scheduler.has_live_turns() =>
                         {
-                            return Err(prepared);
+                            return AdmitPreparedOutcome::Deferred(prepared);
                         }
                         None => error,
                     },
                 };
+                self.inner.clear_scheduled_media_spec(seq_id);
                 self.owner_states.remove(&prepared.owner_id);
                 self.owner_sequences.remove(&prepared.owner_id);
                 prepared
@@ -7351,7 +8400,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                 if oom.is_some() {
                     self.recover_if_gpu_oom();
                 }
-                return Ok(None);
+                return AdmitPreparedOutcome::Finished;
             }
         };
         let PreparedTurn {
@@ -7370,8 +8419,12 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
             ttft,
             order,
             overtaken,
+            fallback_cmd,
             ..
         } = *prepared;
+        // Committed into `self.scheduler`: drop any retained raw-image fallback
+        // payload immediately so image bytes are never held across decode.
+        drop(fallback_cmd);
         let (prefix, restore) = match prefix_admission {
             ScheduledPrefixAdmission::Ready(prefix) => (prefix, None),
             ScheduledPrefixAdmission::Waiting {
@@ -7381,6 +8434,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
         };
         if prefix.suffix_len() == 0 {
             self.inner.abort_paged_turn();
+            self.inner.clear_scheduled_media_spec(seq_id);
             self.inner.release_scheduled_recurrent_for(seq_id);
             self.inner.release_scheduled_speculation(seq_id);
             self.inner.scheduled_turn_closed(seq_id);
@@ -7394,7 +8448,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                 )),
                 cancelled.as_ref(),
             );
-            return Ok(None);
+            return AdmitPreparedOutcome::Finished;
         }
         let materialized_blocks = self
             .inner
@@ -7531,6 +8585,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
             Err((error, payload)) => {
                 let failed_owner_id = payload.owner_id.clone();
                 self.inner.abort_paged_turn();
+                self.inner.clear_scheduled_media_spec(seq_id);
                 self.inner.release_scheduled_recurrent_for(seq_id);
                 self.inner.release_scheduled_speculation(seq_id);
                 self.inner.scheduled_turn_closed(seq_id);
@@ -7540,7 +8595,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                 payload
                     .response
                     .send_error(Error::from_reason(error), turn_cancelled.as_ref());
-                return Ok(None);
+                return AdmitPreparedOutcome::Finished;
             }
         }
         .with_block_reservation(reservation_blocks, materialized_blocks, block_size)
@@ -7549,6 +8604,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
         turn.decode_draft_allowance = draft_allowance;
         turn.whole_prompt_prefill = break_plan.whole;
         turn.exact_prefill_breaks = break_plan.exact;
+        turn.preemptible = turn_preemptible;
         repin_whole_prefills(&self.inner, self.scheduler.turns_mut());
         turn.submitted_order = order;
         turn.overtaken = overtaken;
@@ -7565,7 +8621,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                     "duplicate sequence while parking SSD restore",
                 ));
                 self.finish_completed(turn);
-                return Ok(None);
+                return AdmitPreparedOutcome::Finished;
             }
             if let Err(error) = self.scheduler.park_waiting_for_ssd(seq_id) {
                 self.pending_restores.remove(&seq_id);
@@ -7574,10 +8630,10 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                     self.finish_completed(turn);
                 }
             }
-            Ok(None)
+            AdmitPreparedOutcome::Finished
         } else {
             mark(reply_progress(&turn.payload.response), Waiting::Queued);
-            Ok(Some(turn))
+            AdmitPreparedOutcome::Admitted(Box::new(turn))
         }
     }
 
@@ -8177,7 +9233,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                     turn.scheduled_state_bytes = state_candidate_bytes
                         .saturating_add(self.inner.scheduled_state_held_bytes(turn.seq_id));
                 }
-                Ok(MemoryReserveOutcome::Defer) => {
+                Ok(MemoryReserveOutcome::Defer | MemoryReserveOutcome::FallbackExclusive) => {
                     self.scheduler.prepend_preempted(turn);
                     return;
                 }
@@ -8386,6 +9442,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
         let _request = claim.as_ref().map(|claim| Scope::enter(claim.claim()));
         // Every arm below ends the turn, the error returns included.
         self.shared_coalesce_breaks.remove(&turn.seq_id);
+        self.inner.clear_scheduled_media_spec(turn.seq_id);
         self.inner.scheduled_turn_closed(turn.seq_id);
         // Splash `Engine::release`: a lane, or a suspended request, gives its
         // memory back and the waits retry; only a lane ends the failure.
@@ -8547,23 +9604,43 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
     }
 
     /// Splash `Engine::admitQueued` for one start: admitted, held for
-    /// scheduling (`queue`), which holds back nothing, or refused, which
-    /// holds back every start after it. Whether it was refused.
-    fn start_prepared(&mut self, prepared: Box<PreparedTurn>) -> bool {
-        match self.admit_prepared(prepared) {
-            Ok(Some(turn)) => self.enqueue_turn_or_reject(turn),
-            Ok(None) => {}
-            Err(prepared) if prepared.held => {
+    /// scheduling (`queue`), which holds back nothing, refused, which holds
+    /// back every start after it, or fallen back to exclusive.
+    fn start_prepared_outcome(
+        &mut self,
+        prepared: Box<PreparedTurn>,
+    ) -> StartPreparedOutcome<B::FamilyCommand> {
+        match self.admit_prepared_inner(prepared) {
+            AdmitPreparedOutcome::Admitted(turn) => {
+                self.enqueue_turn_or_reject(*turn);
+                StartPreparedOutcome::Started
+            }
+            AdmitPreparedOutcome::Finished => StartPreparedOutcome::Started,
+            AdmitPreparedOutcome::Deferred(prepared) if prepared.held => {
                 mark(reply_progress(&prepared.response), Waiting::Slot);
                 self.held.push_back(prepared);
+                StartPreparedOutcome::Started
             }
-            Err(prepared) => {
+            AdmitPreparedOutcome::Deferred(prepared) => {
                 mark(reply_progress(&prepared.response), Waiting::Slot);
                 self.prepared_waiting = Some(prepared);
-                return true;
+                StartPreparedOutcome::Deferred
+            }
+            AdmitPreparedOutcome::FallbackExclusive(queued) => {
+                StartPreparedOutcome::FallbackExclusive(queued)
             }
         }
-        false
+    }
+
+    fn start_prepared(&mut self, prepared: Box<PreparedTurn>) -> bool {
+        match self.start_prepared_outcome(prepared) {
+            StartPreparedOutcome::Started => false,
+            StartPreparedOutcome::Deferred => true,
+            StartPreparedOutcome::FallbackExclusive(queued) => {
+                self.pending.push_front(queued);
+                false
+            }
+        }
     }
 
     /// A command that must not pass the held starts: a later turn of a held
@@ -8572,6 +9649,9 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
     fn waits_behind_held(&self, command: &Queued<B::FamilyCommand>) -> bool {
         if self.held.is_empty() {
             return false;
+        }
+        if command.forced_exclusive {
+            return true;
         }
         let Some(chat) = command.as_chat() else {
             return true;
@@ -8588,7 +9668,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                     || !self.inner.scheduler_cache_available()
                     || !(Self::chat_has_explicit_owner(chat)
                         || self.ownerless_speculation_is_scheduled(chat))
-                    || self.chat_requires_barrier_with_concurrency(chat, true)
+                    || self.queued_requires_barrier_with_concurrency(command, true)
                     || self.held.iter().any(|prepared| prepared.owner_id == owner)
             }
         }
@@ -8634,7 +9714,13 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                 wired.mark();
             }
             let started = self.prefix_clock();
-            deferred = self.start_prepared(prepared);
+            match self.start_prepared_outcome(prepared) {
+                StartPreparedOutcome::Started => {}
+                StartPreparedOutcome::Deferred => deferred = true,
+                StartPreparedOutcome::FallbackExclusive(queued) => {
+                    self.pending.push_front(queued);
+                }
+            }
             self.charge_prefix(started);
         }
         deferred
@@ -8738,20 +9824,21 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
     }
 
     /// Admit ready commands from `self.pending` into scheduled lanes or
-    /// exclusive/barrier control slots. Returns `true` when any command was
-    /// blocked on lane capacity, same-owner ordering, or held starts.
+    /// exclusive/barrier control slots. Returns why any remaining pending
+    /// command waited: capacity/held/same-owner, exclusive drain, or none.
     fn admit_pending(
         &mut self,
         deferred: &mut bool,
         mut wired: Option<&mut crate::stream::WiredUse>,
-    ) -> bool {
-        let mut lanes_or_held = false;
+    ) -> PendingWait {
+        let mut wait = PendingWait::None;
         let mut blocked_owners: HashSet<String> = HashSet::new();
         let mut idx = 0usize;
         while !*deferred && !self.scheduler.has_pending_control() && idx < self.pending.len() {
             let Some(command) = self.pending.get(idx) else {
                 break;
             };
+            let forced_exclusive = command.forced_exclusive;
             match command.as_chat() {
                 Some(ChatCmd::ReleaseCacheOwner { owner_id, .. }) => {
                     if blocked_owners.contains(owner_id)
@@ -8773,57 +9860,98 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                     if idx > 0 {
                         break;
                     }
+                    if self.waits_behind_held(command) {
+                        wait = PendingWait::LanesOrHeld;
+                        break;
+                    }
                     let must_wait_for_legacy_owner = self.scheduler.has_work();
-                    if must_wait_for_legacy_owner || self.waits_behind_held(command) {
-                        lanes_or_held = true;
+                    if must_wait_for_legacy_owner {
+                        wait = PendingWait::Drain;
                         break;
                     }
                     if self.scheduler.waiting_len() + self.scheduler.running_len()
                         >= self.scheduler.max_num_seqs()
                     {
-                        lanes_or_held = true;
+                        wait = PendingWait::LanesOrHeld;
                         break;
                     }
                     if !self.prefix_unit_allowed() {
                         break;
                     }
-                    let Some(Queued { command, arrival }) = self.pending.pop_front() else {
+                    let Some(queued) = self.pending.pop_front() else {
                         break;
                     };
                     if self.scheduler.has_work() {
-                        mark(command_progress(&command), Waiting::Slot);
+                        mark(command_progress(&queued.command), Waiting::Drain);
                     }
-                    self.scheduler
-                        .enqueue_exclusive(Queued { command, arrival });
+                    self.scheduler.enqueue_exclusive(queued);
                     break;
                 }
                 Some(chat) => {
-                    let concurrent_demand = self.has_concurrent_chat_demand(idx, chat);
-                    let is_explicit_scheduled = !Self::force_serial()
-                        && self.enabled
-                        && self.inner.scheduler_cache_available()
+                    let skip_barrier_probe = forced_exclusive
+                        || Self::force_serial()
+                        || !self.enabled
+                        || !self.inner.scheduler_cache_available()
+                        || !(Self::chat_has_explicit_owner(chat)
+                            || self.ownerless_speculation_is_scheduled(chat));
+                    let may_hash_images = !skip_barrier_probe
+                        && self.inner.supports_scheduled_cached_media()
+                        && Self::chat_has_images(chat)
+                        && !command.has_cached_image_digests();
+                    if may_hash_images && !self.prefix_unit_allowed() {
+                        break;
+                    }
+                    let hash_started = may_hash_images.then(|| self.prefix_clock()).flatten();
+                    let concurrent_demand =
+                        !skip_barrier_probe && self.has_concurrent_chat_demand(idx, chat);
+                    let requires_barrier = skip_barrier_probe
+                        || self
+                            .queued_requires_barrier_with_concurrency(command, concurrent_demand);
+                    let computed_image_digests =
+                        may_hash_images && command.has_computed_image_digests();
+                    if computed_image_digests {
+                        self.charge_prefix(hash_started);
+                        #[cfg(test)]
+                        if hash_started.is_some()
+                            && let Some(ms) = self.prefix_digest_charge_override_ms
+                        {
+                            self.prefix_spent_ms += ms;
+                        }
+                    }
+                    let Some(command) = self.pending.get(idx) else {
+                        break;
+                    };
+                    let Some(chat) = command.as_chat() else {
+                        break;
+                    };
+                    let is_explicit_scheduled = !skip_barrier_probe
                         && Self::chat_has_explicit_owner(chat)
-                        && !self.chat_requires_barrier_with_concurrency(chat, concurrent_demand);
+                        && !requires_barrier;
                     if is_explicit_scheduled {
                         let owner = Self::chat_config(chat)
                             .and_then(|config| config.cache_owner_id.as_deref())
                             .unwrap_or_default();
-                        let owner_active_fallback = concurrent_demand
-                            && self.chat_requires_barrier_with_concurrency(chat, false)
-                            && self.owner_has_in_flight_turn(owner);
+                        let owner_active_fallback = self.owner_has_in_flight_turn(owner)
+                            && (Self::chat_has_images(chat)
+                                || (concurrent_demand
+                                    && self
+                                        .queued_requires_barrier_with_concurrency(command, false)));
+                        let non_preemptible_busy = Self::chat_has_images(chat)
+                            && self.scheduler.has_non_preemptible_live_turn();
                         if blocked_owners.contains(owner)
                             || self.held.iter().any(|prepared| prepared.owner_id == owner)
                             || owner_active_fallback
+                            || non_preemptible_busy
                         {
                             blocked_owners.insert(owner.to_owned());
-                            lanes_or_held = true;
+                            wait = PendingWait::LanesOrHeld;
                             idx += 1;
                             continue;
                         }
                         if self.scheduler.waiting_len() + self.scheduler.running_len()
                             >= self.scheduler.max_num_seqs()
                         {
-                            lanes_or_held = true;
+                            wait = PendingWait::LanesOrHeld;
                             break;
                         }
                         // Before its render: a start the pass's prefix budget defers
@@ -8831,7 +9959,10 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                         if !self.prefix_unit_allowed() {
                             break;
                         }
-                        let Some(Queued { command, arrival }) = self.pending.remove(idx) else {
+                        let Some(Queued {
+                            command, arrival, ..
+                        }) = self.pending.remove(idx)
+                        else {
                             break;
                         };
                         if let Ok(chat) = command.into_chat() {
@@ -8839,12 +9970,35 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                                 wired.mark();
                             }
                             let started = self.prefix_clock();
-                            if let Some(prepared) =
-                                self.prepare_chat(chat, arrival, concurrent_demand)
+                            let fallback = match self.prepare_chat(chat, arrival, concurrent_demand)
                             {
-                                *deferred = self.start_prepared(prepared);
-                            }
+                                PrepareOutcome::Prepared(prepared) => {
+                                    match self.start_prepared_outcome(prepared) {
+                                        StartPreparedOutcome::Started => None,
+                                        StartPreparedOutcome::Deferred => {
+                                            *deferred = true;
+                                            None
+                                        }
+                                        StartPreparedOutcome::FallbackExclusive(queued) => {
+                                            Some(queued)
+                                        }
+                                    }
+                                }
+                                PrepareOutcome::FallbackExclusive(orig_cmd) => Some(Queued::new(
+                                    ModelCommand::from_chat(*orig_cmd),
+                                    arrival,
+                                    true,
+                                )),
+                                PrepareOutcome::Consumed => None,
+                            };
                             self.charge_prefix(started);
+                            if let Some(queued) = fallback {
+                                self.pending.insert(idx, queued);
+                                if idx == 0 {
+                                    continue;
+                                }
+                                break;
+                            }
                         }
                     } else {
                         // Serial, ownerless/legacy-drain, or exclusive-lane barrier chat:
@@ -8852,63 +10006,103 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                         if idx > 0 {
                             break;
                         }
+                        if self.waits_behind_held(command) {
+                            wait = PendingWait::LanesOrHeld;
+                            break;
+                        }
                         let must_wait_for_legacy_owner =
                             Self::chat_requires_legacy_owner_drain(chat)
                                 && self.scheduler.has_work();
-                        if must_wait_for_legacy_owner || self.waits_behind_held(command) {
-                            lanes_or_held = true;
+                        if must_wait_for_legacy_owner {
+                            wait = PendingWait::Drain;
                             break;
                         }
-                        if self.scheduler.waiting_len() + self.scheduler.running_len()
-                            >= self.scheduler.max_num_seqs()
-                        {
-                            lanes_or_held = true;
-                            break;
+                        let will_enqueue_exclusive = forced_exclusive
+                            || Self::force_serial()
+                            || !self.enabled
+                            || !self.inner.scheduler_cache_available()
+                            || !(Self::chat_has_explicit_owner(chat)
+                                || self.ownerless_speculation_is_scheduled(chat))
+                            || requires_barrier;
+                        if !will_enqueue_exclusive {
+                            if self.scheduler.waiting_len() + self.scheduler.running_len()
+                                >= self.scheduler.max_num_seqs()
+                            {
+                                wait = PendingWait::LanesOrHeld;
+                                break;
+                            }
+                            // Before its render: a start the pass's prefix budget defers
+                            // stays queued, never tokenized and never refused.
+                            if !self.prefix_unit_allowed() {
+                                break;
+                            }
                         }
-                        // Before its render: a start the pass's prefix budget defers
-                        // stays queued, never tokenized and never refused.
-                        if !self.prefix_unit_allowed() {
-                            break;
-                        }
-                        let Some(Queued { command, arrival }) = self.pending.pop_front() else {
+                        let Some(queued) = self.pending.pop_front() else {
                             break;
                         };
                         if Self::force_serial() || !self.enabled {
                             if self.scheduler.has_work() {
-                                mark(command_progress(&command), Waiting::Slot);
+                                mark(command_progress(&queued.command), Waiting::Drain);
                             }
-                            self.scheduler
-                                .enqueue_exclusive(Queued { command, arrival });
+                            self.scheduler.enqueue_exclusive(queued);
                             break;
                         }
+                        let Queued {
+                            command,
+                            arrival,
+                            forced_exclusive,
+                            ..
+                        } = queued;
                         if let Ok(chat) = command.into_chat() {
-                            if !self.inner.scheduler_cache_available()
+                            if forced_exclusive
+                                || !self.inner.scheduler_cache_available()
                                 || !(Self::chat_has_explicit_owner(&chat)
                                     || self.ownerless_speculation_is_scheduled(&chat))
-                                || self.chat_requires_barrier_with_concurrency(
-                                    &chat,
-                                    concurrent_demand,
-                                )
+                                || requires_barrier
                             {
                                 if self.scheduler.has_work() {
-                                    mark(chat.progress(), Waiting::Slot);
+                                    mark(chat.progress(), Waiting::Drain);
                                 }
-                                self.scheduler.enqueue_exclusive(Queued {
-                                    command: ModelCommand::from_chat(chat),
+                                self.scheduler.enqueue_exclusive(Queued::new(
+                                    ModelCommand::from_chat(chat),
                                     arrival,
-                                });
+                                    forced_exclusive,
+                                ));
                                 break;
                             }
                             if let Some(wired) = wired.as_mut() {
                                 wired.mark();
                             }
                             let started = self.prefix_clock();
-                            if let Some(prepared) =
-                                self.prepare_chat(chat, arrival, concurrent_demand)
+                            let fallback = match self.prepare_chat(chat, arrival, concurrent_demand)
                             {
-                                *deferred = self.start_prepared(prepared);
-                            }
+                                PrepareOutcome::Prepared(prepared) => {
+                                    match self.start_prepared_outcome(prepared) {
+                                        StartPreparedOutcome::Started => None,
+                                        StartPreparedOutcome::Deferred => {
+                                            *deferred = true;
+                                            None
+                                        }
+                                        StartPreparedOutcome::FallbackExclusive(queued) => {
+                                            Some(queued)
+                                        }
+                                    }
+                                }
+                                PrepareOutcome::FallbackExclusive(orig_cmd) => Some(Queued::new(
+                                    ModelCommand::from_chat(*orig_cmd),
+                                    arrival,
+                                    true,
+                                )),
+                                PrepareOutcome::Consumed => None,
+                            };
                             self.charge_prefix(started);
+                            if let Some(queued) = fallback {
+                                if self.scheduler.has_work() {
+                                    mark(command_progress(&queued.command), Waiting::Drain);
+                                }
+                                self.scheduler.enqueue_exclusive(queued);
+                                break;
+                            }
                         }
                     }
                 }
@@ -8917,27 +10111,26 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                         break;
                     }
                     if self.waits_behind_held(command) {
-                        lanes_or_held = true;
+                        wait = PendingWait::LanesOrHeld;
                         break;
                     }
-                    let Some(Queued { command, arrival }) = self.pending.pop_front() else {
+                    let Some(queued) = self.pending.pop_front() else {
                         break;
                     };
                     if Self::force_serial() || !self.enabled {
                         if self.scheduler.has_work() {
-                            mark(command_progress(&command), Waiting::Slot);
+                            mark(command_progress(&queued.command), Waiting::Drain);
                         }
-                        self.scheduler
-                            .enqueue_exclusive(Queued { command, arrival });
+                        self.scheduler.enqueue_exclusive(queued);
                         break;
                     }
-                    self.scheduler.enqueue_barrier(command);
+                    self.scheduler.enqueue_barrier(queued.command);
                     break;
                 }
             }
         }
         self.drain_ready_cache_owner_releases();
-        lanes_or_held
+        wait
     }
 
     pub(crate) fn drive(
@@ -9017,7 +10210,13 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                 wired.mark();
             }
             let started = self.prefix_clock();
-            deferred = self.start_prepared(prepared);
+            match self.start_prepared_outcome(prepared) {
+                StartPreparedOutcome::Started => {}
+                StartPreparedOutcome::Deferred => deferred = true,
+                StartPreparedOutcome::FallbackExclusive(queued) => {
+                    self.pending.push_front(queued);
+                }
+            }
             self.charge_prefix(started);
         }
         // Splash `Engine::admitQueued`'s recovery tries no start of a
@@ -9034,12 +10233,16 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
         {
             self.process_deferred_cleanup(&blocked_owner_id);
         }
-        let lanes_or_held = self.admit_pending(&mut deferred, wired.as_mut());
+        let pending_wait = self.admit_pending(&mut deferred, wired.as_mut());
 
-        let waiting = if lanes_or_held || deferred {
+        let waiting = if deferred {
             Waiting::Slot
         } else {
-            Waiting::Queued
+            match pending_wait {
+                PendingWait::LanesOrHeld => Waiting::Slot,
+                PendingWait::Drain => Waiting::Drain,
+                PendingWait::None => Waiting::Queued,
+            }
         };
         for queued in &self.pending {
             mark(command_progress(queued), waiting);
@@ -9055,7 +10258,9 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
         let mut may_resume_preempted = true;
         match action {
             Ok(SchedulerAction::Idle) => self.close_pass(&mut []),
-            Ok(SchedulerAction::Exclusive(Queued { command, arrival })) => {
+            Ok(SchedulerAction::Exclusive(Queued {
+                command, arrival, ..
+            })) => {
                 if let Some(control) = self.run_command(command, Some(arrival), wired.as_mut()) {
                     return control;
                 }
@@ -9174,6 +10379,119 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
     pub(crate) fn preemptions(&self) -> u64 {
         let stats = self.scheduler.stats();
         stats.preemptions_recompute + stats.preemptions_ssd
+    }
+
+    #[cfg(test)]
+    pub(crate) fn park_prepared_in_held_for_test(&mut self, command: ChatCmd) -> bool {
+        let arrival = Arrival {
+            at: Instant::now(),
+            mark: self.timeline,
+        };
+        match self.prepare_chat(command, arrival, false) {
+            PrepareOutcome::Prepared(mut prepared) => {
+                prepared.held = true;
+                self.held.push_back(prepared);
+                true
+            }
+            PrepareOutcome::FallbackExclusive(_) | PrepareOutcome::Consumed => false,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_enabled_for_test(&mut self, enabled: bool) {
+        self.enabled = enabled;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn running_len_for_test(&self) -> usize {
+        self.scheduler.running_len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_image_digest_computes_for_test(&self) -> Vec<usize> {
+        self.pending
+            .iter()
+            .map(|queued| queued.image_digest_computes.get())
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn image_digest_computes_for_test(&self) -> usize {
+        self.image_digest_computes.get()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_prefix_digest_charge_override_ms_for_test(&mut self, ms: Option<f64>) {
+        self.prefix_digest_charge_override_ms = ms;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn prefix_spent_ms_for_test(&self) -> f64 {
+        self.prefix_spent_ms
+    }
+
+    #[cfg(test)]
+    pub(crate) fn enqueue_forced_exclusive_for_test(&mut self, command: ChatCmd) {
+        self.pending.push_back(Queued::new(
+            ModelCommand::from_chat(command),
+            Arrival {
+                at: Instant::now(),
+                mark: self.timeline,
+            },
+            true,
+        ));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn media_keep_live_blocks_for_test(
+        &self,
+        seq_id: SeqId,
+        tokens: &[u32],
+        cache_salt: u64,
+        reuse: bool,
+    ) -> u32 {
+        if !self
+            .inner
+            .live_media_prefix_compatible(seq_id, tokens, cache_salt)
+        {
+            return 0;
+        }
+        reusable_keep_live_blocks(self.inner.paged_adapter(), seq_id, tokens, reuse)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn raw_keep_live_blocks_for_test(
+        &self,
+        seq_id: SeqId,
+        tokens: &[u32],
+        reuse: bool,
+    ) -> u32 {
+        reusable_keep_live_blocks(self.inner.paged_adapter(), seq_id, tokens, reuse)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn project_own_stale_for_test(
+        &self,
+        seq_id: SeqId,
+        snapshot: SchedulerCacheSnapshot,
+        reservation_blocks: u32,
+        stored_credit: u32,
+        candidate_state_bytes: u64,
+        can_release_own_stale: bool,
+    ) -> (SchedulerCacheSnapshot, u32, bool, u32) {
+        self.project_own_stale_release(
+            seq_id,
+            snapshot,
+            reservation_blocks,
+            stored_credit,
+            candidate_state_bytes,
+            can_release_own_stale,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn max_batch_occupancy_for_test(&self) -> usize {
+        self.scheduler.stats().max_batch_occupancy
     }
 
     #[cfg(test)]
@@ -10737,7 +12055,7 @@ pub(crate) mod tests {
             };
             let (always_cmd, mut always_rx) = sync_start(greedy_cfg("always-direct"));
             assert!(
-                state.prepare_chat(always_cmd, arrival, true).is_none(),
+                !state.prepare_chat(always_cmd, arrival, true).is_prepared(),
                 "prepare_admitted must reject Always even if allow_concurrent_speculative=true"
             );
             assert!(matches!(always_rx.try_recv(), Ok(Err(_))));
@@ -10751,14 +12069,14 @@ pub(crate) mod tests {
             };
             let (solo_cmd, mut solo_rx) = sync_start(greedy_cfg("auto-direct-solo"));
             assert!(
-                state.prepare_chat(solo_cmd, arrival, false).is_none(),
+                !state.prepare_chat(solo_cmd, arrival, false).is_prepared(),
                 "prepare_admitted must reject leaked solo Auto turn when allow_concurrent_speculative=false"
             );
             assert!(matches!(solo_rx.try_recv(), Ok(Err(_))));
 
             let (conc_cmd, _conc_rx) = sync_start(greedy_cfg("auto-direct-concurrent"));
             assert!(
-                state.prepare_chat(conc_cmd, arrival, true).is_some(),
+                state.prepare_chat(conc_cmd, arrival, true).is_prepared(),
                 "prepare_admitted must admit concurrently routed Auto turn when allow_concurrent_speculative=true"
             );
         }
@@ -11064,6 +12382,13 @@ pub(crate) mod tests {
                 LinearProj::Standard(Linear::from_weights(&lm_w, None).expect("lm_head"));
             inner.lm_head_bf16_unpadded = Some(lm_w);
         }
+        // Disable wall-clock `decode_share` pacing: this test verifies
+        // barrier vs scheduled-lane routing, not decode-debt pacing. When it
+        // is the first Inkling2 test in a CI shard process, Drive 1's cold
+        // Metal shader compile inflates `decode_debt_ms` enough to defer
+        // `owner-b`'s prefill past `owner-a`'s 128-token budget once Drive 2's
+        // sampling kernels are already warm.
+        inner.decode_share = 0.0;
         let mut state = HybridSchedulerState::new(inner).expect("dflash2 scheduler");
 
         let user_msg = |text: &str| {
@@ -12852,7 +14177,7 @@ pub(crate) mod tests {
 
         // Oversized turn (31 > max 30) must NOT release seq 1's prior session.
         let rejected = state
-            .try_reserve_reclaiming_idle_for_admission(1, 31, 0, 0, snapshot, true, 0, None)
+            .try_reserve_reclaiming_idle_for_admission(1, 31, 0, 0, snapshot, true, 0, None, None)
             .expect("oversized reject");
         assert!(matches!(
             rejected.outcome,
@@ -12873,7 +14198,7 @@ pub(crate) mod tests {
         // projecting own 9 stale blocks) grows ONLY 1 extent (10 -> 12), NOT 10 -> 20,
         // and leaves seq 1's live table intact until commit.
         let plan = state
-            .try_reserve_reclaiming_idle_for_admission(1, 11, 0, 0, snapshot, true, 0, None)
+            .try_reserve_reclaiming_idle_for_admission(1, 11, 0, 0, snapshot, true, 0, None, None)
             .expect("same-owner replace");
         assert!(matches!(plan.outcome, MemoryReserveOutcome::Admitted));
         assert!(
@@ -12970,6 +14295,7 @@ pub(crate) mod tests {
             stored_prefix: std::cell::Cell::new(None),
             coalesce: None,
             coalesce_exhausted: false,
+            fallback_cmd: None,
         };
         (Box::new(prepared), result)
     }
@@ -13272,7 +14598,7 @@ pub(crate) mod tests {
         // effective available = 10 < 12 -> shortfall = 2. With grow refused, MUST
         // reject (not falsely admit via double-counting) and preserve seq 1's table.
         let rejected = state
-            .try_reserve_reclaiming_idle_for_admission(1, 4, 0, 0, snapshot, true, 8, None)
+            .try_reserve_reclaiming_idle_for_admission(1, 4, 0, 0, snapshot, true, 8, None, None)
             .expect("refused grow reject");
         assert!(matches!(
             rejected.outcome,
@@ -13296,7 +14622,7 @@ pub(crate) mod tests {
             .unwrap()
             .set_grow_headroom_probe_override(Some(Arc::new(Ok)));
         let plan = state
-            .try_reserve_reclaiming_idle_for_admission(1, 4, 0, 0, snapshot, true, 8, None)
+            .try_reserve_reclaiming_idle_for_admission(1, 4, 0, 0, snapshot, true, 8, None, None)
             .expect("admit with 1-extent grow");
         assert!(matches!(plan.outcome, MemoryReserveOutcome::Admitted));
         assert!(plan.release_own_stale);
@@ -13308,6 +14634,194 @@ pub(crate) mod tests {
                 .unwrap()
                 .block_table_for(1)
                 .is_some()
+        );
+    }
+
+    /// Codex R6 F2 regression: on a capped KV pool where Owner A (being
+    /// replaced by a new `Start`) and Idle Owner B share prefix blocks such
+    /// that releasing either alone is insufficient, projecting their combined
+    /// release jointly against the original snapshot must count the shared
+    /// blocks so the replacement admits cleanly at the pool ceiling (and still
+    /// reconciles `stored_credit` once so an unfulfillable turn never double-
+    /// counts or wipes the idle peer).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn joint_own_stale_and_idle_peer_shared_prefix_projection_admits_at_pool_ceiling() {
+        let setup_shared_pool = |max_total_blocks: u32| {
+            let (mut state, _) = growable_qwen35_state()?;
+            state.inner.paged_adapter = Some(tiny_paged_adapter_with(
+                Arc::clone(&state.inner.cache_recency),
+                12,
+                max_total_blocks,
+            ));
+            state.owner_sequences.insert("owner-a".into(), 1);
+            state.owner_sequences.insert("owner-b".into(), 2);
+            // 8 full cached shared prefix blocks (128 tokens) + 1 unique partial
+            // uncached block per owner = 10 allocated blocks, 2 free, 0 reclaimable.
+            let shared_prefix: Vec<u32> = (100..100 + 8 * 16).collect();
+            let tail_a: Vec<u32> = (1000..1000 + 12).collect();
+            let tail_b: Vec<u32> = (2000..2000 + 12).collect();
+            {
+                let adapter = state.inner.paged_adapter_mut().expect("paged adapter");
+                adapter.set_extent_growth(2);
+                adapter.set_grow_headroom_probe_override(Some(Arc::new(|_| Ok(12))));
+
+                // Owner A allocates 8 shared blocks + 1 unique partial uncached block.
+                adapter.begin_request(1).expect("begin owner A");
+                let _ = adapter
+                    .find_cached_prefix(&[], &[], 0, false)
+                    .expect("prefix lookup A");
+                adapter
+                    .allocate_suffix_blocks((shared_prefix.len() + tail_a.len()) as u32)
+                    .expect("allocate 9 blocks for A");
+                adapter
+                    .record_tokens(&shared_prefix)
+                    .expect("record 8 shared prefix blocks for A");
+                adapter
+                    .record_tokens(&tail_a)
+                    .expect("record 1 unique tail block for A");
+                adapter
+                    .finalize_turn_keep_live(&[], 0)
+                    .expect("publish 8 shared blocks from A");
+
+                // Idle Owner B shares the exact 8 cached blocks + 1 unique partial uncached block.
+                adapter.begin_request(2).expect("begin owner B");
+                let hit = adapter
+                    .find_cached_prefix(&shared_prefix, &[], 0, false)
+                    .expect("prefix lookup B");
+                assert_eq!(hit.cached_token_count as usize, shared_prefix.len());
+                adapter
+                    .allocate_suffix_blocks(tail_b.len() as u32)
+                    .expect("allocate 1 unique block for B");
+                adapter
+                    .record_tokens(&tail_b)
+                    .expect("record 1 unique tail block for B");
+                adapter
+                    .finalize_turn_keep_live(&[], 0)
+                    .expect("keep B live as idle peer");
+
+                // Separately each releases only its 1 unique block; jointly
+                // releasing both also frees all 8 shared cached blocks!
+                assert_eq!(adapter.releasable_block_counts_of(&[1]), (1, 0));
+                assert_eq!(adapter.releasable_block_counts_of(&[2]), (1, 0));
+                assert_eq!(adapter.releasable_block_counts_of(&[1, 2]), (2, 8));
+            }
+            let snapshot = state
+                .inner
+                .scheduler_cache_snapshot()
+                .expect("snapshot")
+                .expect("adapter");
+            assert_eq!(snapshot.blocks.total_blocks, 12);
+            assert_eq!(snapshot.blocks.free_blocks, 2);
+            assert_eq!(snapshot.blocks.reclaimable_blocks, 0);
+            Some((state, snapshot))
+        };
+
+        // Case 1 (positive): Owner A replaces its stale table with a 10-block
+        // turn on a strictly capped `12/12` pool (`stored_credit = 0`). Neither
+        // releasing A alone (`2 + 1 = 3`) nor summing separate releases
+        // (`2 + 1 + 1 = 4`) suffices, but jointly releasing A + B yields all
+        // 12 blocks so admission MUST succeed instead of returning
+        // `context_length_exceeded`.
+        let Some((mut state, snapshot)) = setup_shared_pool(12) else {
+            return;
+        };
+        let media_check = Some(CachedMediaReadyCheck {
+            seq_id: 1,
+            tokens: &[],
+            reuse_cache: true,
+            cache_salt: 0,
+            contended: false,
+        });
+        let plan = state
+            .try_reserve_reclaiming_idle_for_admission(
+                1,
+                10,
+                0,
+                0,
+                snapshot,
+                true,
+                0,
+                None,
+                media_check,
+            )
+            .expect("joint stale+idle projection must succeed");
+        assert!(
+            matches!(plan.outcome, MemoryReserveOutcome::Admitted),
+            "jointly releasing stale owner A and idle peer B must admit at pool ceiling, got {:?}",
+            plan.outcome
+        );
+        assert!(
+            plan.release_own_stale,
+            "admission must commit by releasing Owner A's stale table"
+        );
+        assert!(
+            state
+                .inner
+                .paged_adapter()
+                .unwrap()
+                .block_table_for(2)
+                .is_none(),
+            "idle peer B must have been reclaimed to free the shared blocks"
+        );
+        assert!(
+            state
+                .inner
+                .paged_adapter()
+                .unwrap()
+                .block_table_for(1)
+                .is_some(),
+            "Owner A's stale table stays intact until commit"
+        );
+
+        // Case 2 (no stored_credit double-counting): On a `12/30` pool whose
+        // host headroom caps growth at 12, Owner A's replacement needs 13 total
+        // blocks (`charge = 5`, `stored_credit = 8`). Joint projection must
+        // reconcile the 8 shared cached blocks against `stored_credit = 8` once
+        // (13 > 12 -> growth refused) and reject cleanly WITHOUT evicting Idle
+        // Owner B.
+        let Some((mut state2, snapshot2)) = setup_shared_pool(30) else {
+            return;
+        };
+        let rejected = state2
+            .try_reserve_reclaiming_idle_for_admission(
+                1,
+                5,
+                0,
+                0,
+                snapshot2,
+                true,
+                8,
+                None,
+                media_check,
+            )
+            .expect("unfulfillable stored_credit turn rejects cleanly");
+        assert!(
+            matches!(
+                rejected.outcome,
+                MemoryReserveOutcome::Reject { total_blocks: 12 }
+            ),
+            "expected Reject without double-counting stored_credit, got {:?}",
+            rejected.outcome
+        );
+        assert!(!rejected.release_own_stale);
+        assert!(
+            state2
+                .inner
+                .paged_adapter()
+                .unwrap()
+                .block_table_for(2)
+                .is_some(),
+            "healthy idle peer B must NOT be evicted on an unfulfillable turn"
+        );
+        assert!(
+            state2
+                .inner
+                .paged_adapter()
+                .unwrap()
+                .block_table_for(1)
+                .is_some(),
+            "Owner A's table must stay intact on rejection"
         );
     }
 
@@ -13352,7 +14866,9 @@ pub(crate) mod tests {
         );
         assert_eq!(charge, 2);
         let plan = state
-            .try_reserve_reclaiming_idle_for_admission(2, charge, 0, 0, snapshot, true, 9, None)
+            .try_reserve_reclaiming_idle_for_admission(
+                2, charge, 0, 0, snapshot, true, 9, None, None,
+            )
             .expect("shared prefix admit");
         assert!(matches!(plan.outcome, MemoryReserveOutcome::Admitted));
         assert!(!plan.release_own_stale);
@@ -13405,7 +14921,9 @@ pub(crate) mod tests {
             state.admission_charge(11, 2, &tokens, true, 0, snapshot.blocks.reclaimable_blocks);
         assert_eq!(charge, 11);
         let plan = state
-            .try_reserve_reclaiming_idle_for_admission(2, charge, 0, 0, snapshot, true, 0, None)
+            .try_reserve_reclaiming_idle_for_admission(
+                2, charge, 0, 0, snapshot, true, 0, None, None,
+            )
             .expect("unrelated cross-owner admit");
         assert!(matches!(plan.outcome, MemoryReserveOutcome::Admitted));
         assert!(!plan.release_own_stale);
@@ -14362,6 +15880,7 @@ pub(crate) mod tests {
             stored_prefix: std::cell::Cell::new(None),
             coalesce: None,
             coalesce_exhausted: false,
+            fallback_cmd: None,
         };
         (Box::new(prepared), result)
     }
@@ -18208,6 +19727,19 @@ pub(crate) mod tests {
             fn scheduled_prefix_probe(&self, _tokens: &[u32], _cache_salt: u64) -> u32 {
                 self.matched_prefix_tokens
             }
+            fn cached_media_prefix_ready(
+                &self,
+                _seq_id: SeqId,
+                _tokens: &[u32],
+                _reuse_cache: bool,
+                _cache_salt: u64,
+                _contended: bool,
+            ) -> bool {
+                self.matched_prefix_tokens > 0
+            }
+            fn has_scheduled_recurrent(&self, seq_id: SeqId) -> bool {
+                seq_id == 1
+            }
             fn max_position_embeddings(&self) -> i32 {
                 1024
             }
@@ -18283,6 +19815,7 @@ pub(crate) mod tests {
 
         let prompt: Vec<u32> = (1..=12 * 16).collect();
         let probe = Some(PrefixCreditProbe {
+            seq_id: 2,
             tokens: &prompt,
             cache_salt: 0,
             keep_live: 0,
@@ -18309,6 +19842,7 @@ pub(crate) mod tests {
                     true,
                     stored_credit,
                     probe,
+                    None,
                 )
                 .expect("reserve outcome");
             assert_eq!(state.inner.reclaim_calls, 1);
@@ -18336,6 +19870,7 @@ pub(crate) mod tests {
                     true,
                     stored_credit,
                     probe,
+                    None,
                     StateReclaimDropsPrefixBackend::release_scheduled_cache,
                 )
                 .expect("defer outcome");
@@ -18353,7 +19888,9 @@ pub(crate) mod tests {
         {
             let (mut state, snapshot) = make_state(6, 5 * 16);
             let plan = state
-                .try_reserve_reclaiming_idle_for_admission(2, 4, 0, 30, snapshot, true, 8, probe)
+                .try_reserve_reclaiming_idle_for_admission(
+                    2, 4, 0, 30, snapshot, true, 8, probe, None,
+                )
                 .expect("partial drop reject");
             assert_eq!(state.inner.reclaim_calls, 1);
             assert!(matches!(
@@ -18363,7 +19900,9 @@ pub(crate) mod tests {
 
             let (mut state, snapshot) = make_state(8, 5 * 16);
             let plan = state
-                .try_reserve_reclaiming_idle_for_admission(2, 4, 0, 30, snapshot, true, 8, probe)
+                .try_reserve_reclaiming_idle_for_admission(
+                    2, 4, 0, 30, snapshot, true, 8, probe, None,
+                )
                 .expect("partial drop fits");
             assert_eq!(state.inner.reclaim_calls, 1);
             assert!(matches!(plan.outcome, MemoryReserveOutcome::Admitted));
@@ -18374,10 +19913,1715 @@ pub(crate) mod tests {
         {
             let (mut state, snapshot) = make_state(6, 8 * 16);
             let plan = state
-                .try_reserve_reclaiming_idle_for_admission(2, 4, 0, 30, snapshot, true, 8, probe)
+                .try_reserve_reclaiming_idle_for_admission(
+                    2, 4, 0, 30, snapshot, true, 8, probe, None,
+                )
                 .expect("control admit");
             assert_eq!(state.inner.reclaim_calls, 1);
             assert!(matches!(plan.outcome, MemoryReserveOutcome::Admitted));
+        }
+
+        // Case 4 (Codex F2 regression): When a cached-media candidate triggers
+        // `reclaim_for_scheduled_state` and reclamation drops its covering media
+        // cell (`cached_media_prefix_ready` flips false), admission MUST return
+        // `MemoryReserveOutcome::FallbackExclusive` immediately BEFORE
+        // `reclaim_one_idle_scheduled_with` can evict an unrelated idle peer!
+        {
+            let (mut state, snapshot) = make_state(2, 0);
+            // Register an unrelated idle peer (seq 1) so `reclaim_one_idle_scheduled_with`
+            // WOULD evict it if the loop reached idle-peer eviction.
+            state.owner_sequences.insert("idle-peer".into(), 1);
+            assert_eq!(state.idle_memory_victim(2), Some(1));
+            let mut evicted_peers: Vec<SeqId> = Vec::new();
+            let media_check = Some(CachedMediaReadyCheck {
+                seq_id: 2,
+                tokens: &prompt,
+                reuse_cache: true,
+                cache_salt: 0,
+                contended: false,
+            });
+            let plan = state
+                .try_reserve_with_policy_inner(
+                    2,
+                    4,
+                    0,
+                    30,
+                    snapshot,
+                    false,
+                    true,
+                    8,
+                    probe,
+                    media_check,
+                    |_backend, victim| {
+                        evicted_peers.push(victim);
+                        Ok(())
+                    },
+                )
+                .expect("cached media state-reclaim fallback");
+            assert_eq!(state.inner.reclaim_calls, 1);
+            assert!(plan.reclaimed_state);
+            assert!(
+                matches!(plan.outcome, MemoryReserveOutcome::FallbackExclusive),
+                "state reclaim dropping covering media prefix must return FallbackExclusive, got {:?}",
+                plan.outcome
+            );
+            assert!(
+                evicted_peers.is_empty(),
+                "unrelated idle peer must NOT be evicted when cached-media state reclaim drops prefix: {evicted_peers:?}"
+            );
+        }
+    }
+
+    /// Codex R7 F1 regression: when `!may_wait` pre-eviction feasibility
+    /// grows the KV pool (`try_grow_pool(min_growth)`), the larger pool
+    /// reduces the dynamic state budget so `reclaim_for_scheduled_state`
+    /// releases the freshly grown empty extents right back to the original
+    /// size. `try_reserve_with_policy_inner` MUST NOT loop growing and
+    /// shrinking forever: after one cycle (`pre_evict_grown`), it terminates
+    /// cleanly with `Reject` and preserves every idle peer.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn pre_evict_grow_reclaimed_by_state_budget_terminates_and_preserves_idle_peers() {
+        struct DummyDecode;
+        impl crate::engine::backend::DecodeStep for DummyDecode {
+            fn forward(&mut self, _input_ids: &MxArray) -> Result<(MxArray, bool)> {
+                unreachable!("decode unused")
+            }
+        }
+        struct DummyPrefix {
+            cached: usize,
+            suffix: usize,
+        }
+        impl crate::engine::backend::PagedPrefix for DummyPrefix {
+            fn effective_cached_prefix_len(&self) -> usize {
+                self.cached
+            }
+            fn suffix_len(&self) -> usize {
+                self.suffix
+            }
+        }
+        struct GrowShrinkStateBudgetBackend {
+            adapter: PagedKVCacheAdapter,
+            base_budget_bytes: u64,
+            held_state_bytes: u64,
+            reclaim_calls: usize,
+            cached_history: Vec<u32>,
+        }
+
+        impl ChatBackend for GrowShrinkStateBudgetBackend {
+            type Decode<'a> = DummyDecode;
+            fn family_name(&self) -> &'static str {
+                "GrowShrinkStateBudgetMock"
+            }
+            fn tokenizer(&self) -> Result<Arc<Qwen3Tokenizer>> {
+                unreachable!("tokenizer unused")
+            }
+            fn session_eos_id(&self, _tok: &Qwen3Tokenizer) -> Result<u32> {
+                Ok(0)
+            }
+            fn cached_token_history(&self) -> &[u32] {
+                &self.cached_history
+            }
+            fn reset_caches(&mut self, _scope: crate::engine::backend::ResetScope) -> Result<()> {
+                Ok(())
+            }
+            fn verify_cache_prefix(&self, _tokens: &[u32], _reuse_cache: bool) -> usize {
+                0
+            }
+            fn save_cache_state(&mut self, _args: crate::engine::backend::SaveStateArgs<'_>) {}
+            fn eval_caches(&self) -> Result<()> {
+                Ok(())
+            }
+            fn prefill(&mut self, _prompt_tokens: &[u32], _stream: Stream) -> Result<MxArray> {
+                unreachable!("prefill unused")
+            }
+            fn begin_decode(
+                &mut self,
+                _turn: &crate::engine::backend::TurnSetup<'_>,
+            ) -> Result<Self::Decode<'_>> {
+                Ok(DummyDecode)
+            }
+            fn execution_plan(&self) -> crate::engine::plan::ExecutionPlan {
+                crate::engine::plan::ExecutionPlan::TEXT_ONLY
+            }
+        }
+
+        impl crate::engine::backend::PagedBackend for GrowShrinkStateBudgetBackend {
+            type PagedDecode<'a> = DummyDecode;
+            type PrefixState = DummyPrefix;
+            fn prime_prefix_state(
+                &mut self,
+                plan: &[u32],
+                _reuse_cache: bool,
+                _block_size: usize,
+                _extra_keys: &[u64],
+                _cache_salt: u64,
+            ) -> Result<Self::PrefixState> {
+                Ok(DummyPrefix {
+                    cached: 0,
+                    suffix: plan.len(),
+                })
+            }
+            fn paged_prefill(
+                &mut self,
+                _suffix_tokens: &[u32],
+                _prefix: &Self::PrefixState,
+                _stream: Stream,
+            ) -> Result<MxArray> {
+                unreachable!("paged_prefill unused")
+            }
+            fn begin_paged_decode(&mut self) -> Result<Self::PagedDecode<'_>> {
+                Ok(DummyDecode)
+            }
+            fn finalize_paged_turn(&mut self, _reuse_cache: bool, _cache_salt: u64) {}
+            fn abort_paged_turn(&mut self) {}
+            fn save_paged_history(
+                &mut self,
+                _save_tokens: &[u32],
+                _generated: &[u32],
+                _keep_all: bool,
+                _reuse_cache: bool,
+            ) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        impl HybridSchedulerBackend for GrowShrinkStateBudgetBackend {
+            type FamilyCommand = std::convert::Infallible;
+            type RestoreTicket = NoRestoreTicket;
+            type OwnerState = Vec<u32>;
+            type StepExecutor<'a> = HybridStepExecutor<'a, Self>;
+            const SCHEDULER_NAME: &'static str = "GrowShrinkStateBudgetMock";
+
+            fn paged_adapter(&self) -> Option<&PagedKVCacheAdapter> {
+                Some(&self.adapter)
+            }
+            fn paged_adapter_mut(&mut self) -> Option<&mut PagedKVCacheAdapter> {
+                Some(&mut self.adapter)
+            }
+            fn scheduler_cache_available(&self) -> bool {
+                true
+            }
+            fn scheduler_books_on_demand(&self) -> bool {
+                true
+            }
+            fn scheduler_block_size(&self) -> Result<u32> {
+                Ok(self.adapter.block_size())
+            }
+            fn scheduled_state_capacity(&self) -> Option<ScheduledStateCapacity> {
+                let blocks = self.adapter.block_telemetry().ok()?;
+                let bpb = self.adapter.bytes_per_block().ok()?;
+                let pool_bytes = u64::from(blocks.total_blocks).saturating_mul(bpb);
+                Some(ScheduledStateCapacity {
+                    budget: self.base_budget_bytes.saturating_sub(pool_bytes),
+                    held: self.held_state_bytes,
+                })
+            }
+            fn scheduled_state_budget_at_pool_blocks(&self, total_blocks: u32) -> Option<u64> {
+                let bpb = self.adapter.bytes_per_block().ok()?;
+                let pool_bytes = u64::from(total_blocks).saturating_mul(bpb);
+                Some(self.base_budget_bytes.saturating_sub(pool_bytes))
+            }
+            fn reclaim_for_scheduled_state(&mut self, shortfall: u64) -> bool {
+                if self.adapter.try_release_pool_extents(shortfall, false) > 0 {
+                    self.reclaim_calls += 1;
+                    true
+                } else {
+                    false
+                }
+            }
+            fn has_scheduled_recurrent(&self, seq_id: SeqId) -> bool {
+                seq_id == 1
+            }
+            fn max_position_embeddings(&self) -> i32 {
+                1024
+            }
+            fn activate_paged_seq(&mut self, _seq_id: SeqId) -> Result<()> {
+                Ok(())
+            }
+            fn run_paged_decode_step_batched(&mut self, _rows: &[(SeqId, u32)]) -> Result<MxArray> {
+                unreachable!("batched decode unused")
+            }
+            fn replace_cached_token_history(&mut self, history: Vec<u32>) {
+                self.cached_history = history;
+            }
+            fn owner_tokens(state: &Self::OwnerState) -> &[u32] {
+                state
+            }
+            fn capture_owner_state(&mut self, _seq_id: SeqId) -> Self::OwnerState {
+                self.cached_history.clone()
+            }
+            fn release_owner_resources(
+                &mut self,
+                _seq_id: Option<SeqId>,
+                _state: Option<&Self::OwnerState>,
+            ) -> Result<()> {
+                Ok(())
+            }
+            fn build_scheduled_prefix(
+                &self,
+                _base: &Self::PrefixState,
+                effective_cached_prefix_len: usize,
+                suffix_len: usize,
+                _full_tokens: Vec<u32>,
+                _first_chunk: bool,
+            ) -> Self::PrefixState {
+                DummyPrefix {
+                    cached: effective_cached_prefix_len,
+                    suffix: suffix_len,
+                }
+            }
+            fn step_executor(&mut self) -> Self::StepExecutor<'_> {
+                HybridStepExecutor::new(self)
+            }
+        }
+
+        if mlx_paged_attn::metal::MetalState::get().is_err() {
+            return;
+        }
+        let recency = Arc::new(mlx_paged_attn::CacheRecency::new());
+        let mut adapter = tiny_paged_adapter_with(recency, 8, 24);
+        adapter.set_extent_growth(4);
+        adapter.set_grow_headroom_probe_override(Some(Arc::new(Ok)));
+        adapter.begin_request(1).expect("begin idle peer");
+        adapter
+            .allocate_suffix_blocks_for(1, 6 * 16)
+            .expect("peer holds 6 blocks");
+        let bpb = adapter.bytes_per_block().expect("bytes per block");
+
+        // At 8 blocks: budget = 13*bpb >= held(6*bpb) + candidate(4*bpb) = 10*bpb (Fits).
+        // Growing 8 -> 16 blocks drops budget to 5*bpb < 10*bpb (AfterReclaim), so
+        // `reclaim_for_scheduled_state` releases the empty extents right back to 8 blocks.
+        let backend = GrowShrinkStateBudgetBackend {
+            adapter,
+            base_budget_bytes: 21u64.saturating_mul(bpb),
+            held_state_bytes: 6u64.saturating_mul(bpb),
+            reclaim_calls: 0,
+            cached_history: Vec::new(),
+        };
+        let mut state = HybridSchedulerState::new(backend).expect("scheduler state");
+        state.owner_sequences.insert("idle-peer".into(), 1);
+        let snapshot = state
+            .inner
+            .scheduler_cache_snapshot()
+            .expect("snapshot")
+            .expect("some snapshot");
+        assert_eq!(snapshot.blocks.total_blocks, 8);
+        assert_eq!(snapshot.blocks.free_blocks, 2);
+
+        let mut evicted_peers: Vec<SeqId> = Vec::new();
+        let plan = state
+            .try_reserve_with_policy_inner(
+                2,
+                12,
+                0,
+                4u64.saturating_mul(bpb),
+                snapshot,
+                false,
+                true,
+                0,
+                None,
+                Some(CachedMediaReadyCheck {
+                    seq_id: 2,
+                    tokens: &[],
+                    reuse_cache: true,
+                    cache_salt: 0,
+                    contended: false,
+                }),
+                |_backend, victim| {
+                    evicted_peers.push(victim);
+                    Ok(())
+                },
+            )
+            .expect("grow-then-state-reclaim cycle must terminate cleanly");
+        assert_eq!(
+            state.inner.reclaim_calls, 1,
+            "must execute at most one grow/state-reclaim cycle"
+        );
+        assert!(plan.reclaimed_state);
+        assert!(!plan.release_own_stale);
+        assert!(
+            matches!(
+                plan.outcome,
+                MemoryReserveOutcome::Reject { total_blocks: 8 }
+            ),
+            "expected Reject at restored 8-block pool, got {:?}",
+            plan.outcome
+        );
+        assert!(
+            evicted_peers.is_empty(),
+            "idle peers must be preserved on state-budget-bound Reject: {evicted_peers:?}"
+        );
+        assert!(
+            state.inner.adapter.block_table_for(1).is_some(),
+            "idle peer 1 block table must remain intact"
+        );
+        assert_eq!(
+            state
+                .inner
+                .scheduler_cache_snapshot()
+                .unwrap()
+                .unwrap()
+                .blocks
+                .total_blocks,
+            8
+        );
+    }
+
+    /// Codex R8 F1 regression: when `!may_wait` pre-eviction feasibility grows
+    /// the KV pool BEFORE evicting idle peers and the enlarged pool temporarily
+    /// pushes off-pool state over budget (`reclaim_for_scheduled_state` shrinks
+    /// the empty extents back), Pass 2 must check whether releasing idle peers'
+    /// off-pool state (`scheduled_state_held_bytes`) makes the grown pool +
+    /// candidate fit:
+    /// - Case (a) Feasible joint KV + off-pool state reclaim: evicts the idle
+    ///   peer, frees both its KV blocks and off-pool state, grows, and admits.
+    /// - Case (b) Partially reclaimable but still over projected budget:
+    ///   terminates cleanly with `Reject` and preserves the idle peer.
+    /// - Case (c) Multi-peer mixed state (peer 1 holds state, peer 2 holds only
+    ///   KV blocks): evicts both peers in sequence and admits cleanly.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn pre_evict_grow_reclaimed_by_state_budget_admits_when_idle_peer_frees_state_and_kv() {
+        struct DummyDecode;
+        impl crate::engine::backend::DecodeStep for DummyDecode {
+            fn forward(&mut self, _input_ids: &MxArray) -> Result<(MxArray, bool)> {
+                unreachable!("decode unused")
+            }
+        }
+        struct DummyPrefix {
+            cached: usize,
+            suffix: usize,
+        }
+        impl crate::engine::backend::PagedPrefix for DummyPrefix {
+            fn effective_cached_prefix_len(&self) -> usize {
+                self.cached
+            }
+            fn suffix_len(&self) -> usize {
+                self.suffix
+            }
+        }
+        struct JointStateBudgetBackend {
+            adapter: PagedKVCacheAdapter,
+            base_budget_bytes: u64,
+            base_held_state_bytes: u64,
+            peer_held_state: HashMap<SeqId, u64>,
+            reclaim_calls: usize,
+            cached_history: Vec<u32>,
+        }
+
+        impl ChatBackend for JointStateBudgetBackend {
+            type Decode<'a> = DummyDecode;
+            fn family_name(&self) -> &'static str {
+                "JointStateBudgetMock"
+            }
+            fn tokenizer(&self) -> Result<Arc<Qwen3Tokenizer>> {
+                unreachable!("tokenizer unused")
+            }
+            fn session_eos_id(&self, _tok: &Qwen3Tokenizer) -> Result<u32> {
+                Ok(0)
+            }
+            fn cached_token_history(&self) -> &[u32] {
+                &self.cached_history
+            }
+            fn reset_caches(&mut self, _scope: crate::engine::backend::ResetScope) -> Result<()> {
+                Ok(())
+            }
+            fn verify_cache_prefix(&self, _tokens: &[u32], _reuse_cache: bool) -> usize {
+                0
+            }
+            fn save_cache_state(&mut self, _args: crate::engine::backend::SaveStateArgs<'_>) {}
+            fn eval_caches(&self) -> Result<()> {
+                Ok(())
+            }
+            fn prefill(&mut self, _prompt_tokens: &[u32], _stream: Stream) -> Result<MxArray> {
+                unreachable!("prefill unused")
+            }
+            fn begin_decode(
+                &mut self,
+                _turn: &crate::engine::backend::TurnSetup<'_>,
+            ) -> Result<Self::Decode<'_>> {
+                Ok(DummyDecode)
+            }
+            fn execution_plan(&self) -> crate::engine::plan::ExecutionPlan {
+                crate::engine::plan::ExecutionPlan::TEXT_ONLY
+            }
+        }
+
+        impl crate::engine::backend::PagedBackend for JointStateBudgetBackend {
+            type PagedDecode<'a> = DummyDecode;
+            type PrefixState = DummyPrefix;
+            fn prime_prefix_state(
+                &mut self,
+                plan: &[u32],
+                _reuse_cache: bool,
+                _block_size: usize,
+                _extra_keys: &[u64],
+                _cache_salt: u64,
+            ) -> Result<Self::PrefixState> {
+                Ok(DummyPrefix {
+                    cached: 0,
+                    suffix: plan.len(),
+                })
+            }
+            fn paged_prefill(
+                &mut self,
+                _suffix_tokens: &[u32],
+                _prefix: &Self::PrefixState,
+                _stream: Stream,
+            ) -> Result<MxArray> {
+                unreachable!("paged_prefill unused")
+            }
+            fn begin_paged_decode(&mut self) -> Result<Self::PagedDecode<'_>> {
+                Ok(DummyDecode)
+            }
+            fn finalize_paged_turn(&mut self, _reuse_cache: bool, _cache_salt: u64) {}
+            fn abort_paged_turn(&mut self) {}
+            fn save_paged_history(
+                &mut self,
+                _save_tokens: &[u32],
+                _generated: &[u32],
+                _keep_all: bool,
+                _reuse_cache: bool,
+            ) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        impl HybridSchedulerBackend for JointStateBudgetBackend {
+            type FamilyCommand = std::convert::Infallible;
+            type RestoreTicket = NoRestoreTicket;
+            type OwnerState = Vec<u32>;
+            type StepExecutor<'a> = HybridStepExecutor<'a, Self>;
+            const SCHEDULER_NAME: &'static str = "JointStateBudgetMock";
+
+            fn paged_adapter(&self) -> Option<&PagedKVCacheAdapter> {
+                Some(&self.adapter)
+            }
+            fn paged_adapter_mut(&mut self) -> Option<&mut PagedKVCacheAdapter> {
+                Some(&mut self.adapter)
+            }
+            fn scheduler_cache_available(&self) -> bool {
+                true
+            }
+            fn scheduler_books_on_demand(&self) -> bool {
+                true
+            }
+            fn scheduler_block_size(&self) -> Result<u32> {
+                Ok(self.adapter.block_size())
+            }
+            fn scheduled_state_capacity(&self) -> Option<ScheduledStateCapacity> {
+                let blocks = self.adapter.block_telemetry().ok()?;
+                let bpb = self.adapter.bytes_per_block().ok()?;
+                let pool_bytes = u64::from(blocks.total_blocks).saturating_mul(bpb);
+                let peer_bytes: u64 = self.peer_held_state.values().copied().sum();
+                Some(ScheduledStateCapacity {
+                    budget: self.base_budget_bytes.saturating_sub(pool_bytes),
+                    held: self.base_held_state_bytes.saturating_add(peer_bytes),
+                })
+            }
+            fn scheduled_state_budget_at_pool_blocks(&self, total_blocks: u32) -> Option<u64> {
+                let bpb = self.adapter.bytes_per_block().ok()?;
+                let pool_bytes = u64::from(total_blocks).saturating_mul(bpb);
+                Some(self.base_budget_bytes.saturating_sub(pool_bytes))
+            }
+            fn scheduled_state_held_bytes(&self, seq_id: SeqId) -> u64 {
+                self.peer_held_state.get(&seq_id).copied().unwrap_or(0)
+            }
+            fn reclaim_for_scheduled_state(&mut self, shortfall: u64) -> bool {
+                if self.adapter.try_release_pool_extents(shortfall, false) > 0 {
+                    self.reclaim_calls += 1;
+                    true
+                } else {
+                    false
+                }
+            }
+            fn has_scheduled_recurrent(&self, seq_id: SeqId) -> bool {
+                self.peer_held_state.contains_key(&seq_id)
+            }
+            fn release_scheduled_recurrent_for(&mut self, seq_id: SeqId) {
+                self.peer_held_state.remove(&seq_id);
+            }
+            fn max_position_embeddings(&self) -> i32 {
+                1024
+            }
+            fn activate_paged_seq(&mut self, _seq_id: SeqId) -> Result<()> {
+                Ok(())
+            }
+            fn run_paged_decode_step_batched(&mut self, _rows: &[(SeqId, u32)]) -> Result<MxArray> {
+                unreachable!("batched decode unused")
+            }
+            fn replace_cached_token_history(&mut self, history: Vec<u32>) {
+                self.cached_history = history;
+            }
+            fn owner_tokens(state: &Self::OwnerState) -> &[u32] {
+                state
+            }
+            fn capture_owner_state(&mut self, _seq_id: SeqId) -> Self::OwnerState {
+                self.cached_history.clone()
+            }
+            fn release_owner_resources(
+                &mut self,
+                _seq_id: Option<SeqId>,
+                _state: Option<&Self::OwnerState>,
+            ) -> Result<()> {
+                Ok(())
+            }
+            fn build_scheduled_prefix(
+                &self,
+                _base: &Self::PrefixState,
+                effective_cached_prefix_len: usize,
+                suffix_len: usize,
+                _full_tokens: Vec<u32>,
+                _first_chunk: bool,
+            ) -> Self::PrefixState {
+                DummyPrefix {
+                    cached: effective_cached_prefix_len,
+                    suffix: suffix_len,
+                }
+            }
+            fn step_executor(&mut self) -> Self::StepExecutor<'_> {
+                HybridStepExecutor::new(self)
+            }
+        }
+
+        if mlx_paged_attn::metal::MetalState::get().is_err() {
+            return;
+        }
+
+        // Case (a): Single idle peer owns both 6 KV blocks and 6*bpb off-pool state.
+        // Growing 8 -> 12 before evicting peer 1 temporarily exceeds state budget
+        // (6 + 4 = 10 > 21 - 12 = 9) and shrinks back, but evicting peer 1 frees
+        // both its KV blocks and its 6*bpb state so 0 + 4 <= 9 admits cleanly.
+        {
+            let recency = Arc::new(mlx_paged_attn::CacheRecency::new());
+            let mut adapter = tiny_paged_adapter_with(recency, 8, 24);
+            adapter.set_extent_growth(4);
+            adapter.set_grow_headroom_probe_override(Some(Arc::new(Ok)));
+            adapter.begin_request(1).expect("begin idle peer");
+            adapter
+                .allocate_suffix_blocks_for(1, 6 * 16)
+                .expect("peer holds 6 blocks");
+            let bpb = adapter.bytes_per_block().expect("bytes per block");
+
+            let mut peer_held_state = HashMap::new();
+            peer_held_state.insert(1, 6u64.saturating_mul(bpb));
+            let backend = JointStateBudgetBackend {
+                adapter,
+                base_budget_bytes: 21u64.saturating_mul(bpb),
+                base_held_state_bytes: 0,
+                peer_held_state,
+                reclaim_calls: 0,
+                cached_history: Vec::new(),
+            };
+            let mut state = HybridSchedulerState::new(backend).expect("scheduler state");
+            state.owner_sequences.insert("idle-peer".into(), 1);
+            let snapshot = state
+                .inner
+                .scheduler_cache_snapshot()
+                .expect("snapshot")
+                .expect("some snapshot");
+            let mut evicted_peers: Vec<SeqId> = Vec::new();
+            let plan = state
+                .try_reserve_with_policy_inner(
+                    2,
+                    12,
+                    0,
+                    4u64.saturating_mul(bpb),
+                    snapshot,
+                    false,
+                    true,
+                    0,
+                    None,
+                    Some(CachedMediaReadyCheck {
+                        seq_id: 2,
+                        tokens: &[],
+                        reuse_cache: true,
+                        cache_salt: 0,
+                        contended: false,
+                    }),
+                    |backend, victim| {
+                        evicted_peers.push(victim);
+                        backend.release_scheduled_cache(victim)
+                    },
+                )
+                .expect("feasible joint KV + state reclaim must succeed");
+            assert_eq!(state.inner.reclaim_calls, 1);
+            assert!(plan.reclaimed_state);
+            assert!(
+                matches!(plan.outcome, MemoryReserveOutcome::Admitted),
+                "expected Admitted after joint idle KV + state reclaim, got {:?}",
+                plan.outcome
+            );
+            assert_eq!(evicted_peers, vec![1]);
+            assert!(state.inner.adapter.block_table_for(1).is_none());
+            assert_eq!(state.inner.scheduled_state_held_bytes(1), 0);
+            assert_eq!(
+                state
+                    .inner
+                    .scheduler_cache_snapshot()
+                    .unwrap()
+                    .unwrap()
+                    .blocks
+                    .total_blocks,
+                12
+            );
+            assert_eq!(
+                scheduled_state_fit(
+                    state.inner.scheduled_state_capacity(),
+                    0,
+                    4u64.saturating_mul(bpb),
+                ),
+                ScheduledStateFit::Fits
+            );
+        }
+
+        // Case (b): Idle peer owns 1*bpb state while 5*bpb is non-evictable.
+        // At 12 blocks, projected budget = 9*bpb, projected held = 5*bpb, and
+        // candidate = 5*bpb (5 + 5 = 10 > 9): infeasible -> Reject & preserve peer 1.
+        {
+            let recency = Arc::new(mlx_paged_attn::CacheRecency::new());
+            let mut adapter = tiny_paged_adapter_with(recency, 8, 24);
+            adapter.set_extent_growth(4);
+            adapter.set_grow_headroom_probe_override(Some(Arc::new(Ok)));
+            adapter.begin_request(1).expect("begin idle peer");
+            adapter
+                .allocate_suffix_blocks_for(1, 6 * 16)
+                .expect("peer holds 6 blocks");
+            let bpb = adapter.bytes_per_block().expect("bytes per block");
+
+            let mut peer_held_state = HashMap::new();
+            peer_held_state.insert(1, bpb);
+            let backend = JointStateBudgetBackend {
+                adapter,
+                base_budget_bytes: 21u64.saturating_mul(bpb),
+                base_held_state_bytes: 5u64.saturating_mul(bpb),
+                peer_held_state,
+                reclaim_calls: 0,
+                cached_history: Vec::new(),
+            };
+            let mut state = HybridSchedulerState::new(backend).expect("scheduler state");
+            state.owner_sequences.insert("idle-peer".into(), 1);
+            let snapshot = state
+                .inner
+                .scheduler_cache_snapshot()
+                .expect("snapshot")
+                .expect("some snapshot");
+            let mut evicted_peers: Vec<SeqId> = Vec::new();
+            let plan = state
+                .try_reserve_with_policy_inner(
+                    2,
+                    12,
+                    0,
+                    5u64.saturating_mul(bpb),
+                    snapshot,
+                    false,
+                    true,
+                    0,
+                    None,
+                    Some(CachedMediaReadyCheck {
+                        seq_id: 2,
+                        tokens: &[],
+                        reuse_cache: true,
+                        cache_salt: 0,
+                        contended: false,
+                    }),
+                    |backend, victim| {
+                        evicted_peers.push(victim);
+                        backend.release_scheduled_cache(victim)
+                    },
+                )
+                .expect("infeasible partial state reclaim must terminate cleanly");
+            assert_eq!(state.inner.reclaim_calls, 1);
+            assert!(matches!(
+                plan.outcome,
+                MemoryReserveOutcome::Reject { total_blocks: 8 }
+            ));
+            assert!(
+                evicted_peers.is_empty(),
+                "peer 1 must be preserved when releasing its state still exceeds projected budget"
+            );
+            assert!(state.inner.adapter.block_table_for(1).is_some());
+            assert_eq!(state.inner.scheduled_state_held_bytes(1), bpb);
+        }
+
+        // Case (c): Two idle peers — peer 1 holds 3 KV blocks + 6*bpb state,
+        // peer 2 holds 3 KV blocks + 0 state. After evicting peer 1 frees the
+        // state, Pass 4 must still evict peer 2 (even though peer 2 holds 0
+        // off-pool state) and admit cleanly at 12 blocks.
+        {
+            let recency = Arc::new(mlx_paged_attn::CacheRecency::new());
+            let mut adapter = tiny_paged_adapter_with(recency, 8, 24);
+            adapter.set_extent_growth(4);
+            adapter.set_grow_headroom_probe_override(Some(Arc::new(Ok)));
+            adapter.begin_request(1).expect("begin idle peer 1");
+            adapter
+                .allocate_suffix_blocks_for(1, 3 * 16)
+                .expect("peer 1 holds 3 blocks");
+            adapter.begin_request(2).expect("begin idle peer 2");
+            adapter
+                .allocate_suffix_blocks_for(2, 3 * 16)
+                .expect("peer 2 holds 3 blocks");
+            let bpb = adapter.bytes_per_block().expect("bytes per block");
+
+            let mut peer_held_state = HashMap::new();
+            peer_held_state.insert(1, 6u64.saturating_mul(bpb));
+            let backend = JointStateBudgetBackend {
+                adapter,
+                base_budget_bytes: 21u64.saturating_mul(bpb),
+                base_held_state_bytes: 0,
+                peer_held_state,
+                reclaim_calls: 0,
+                cached_history: Vec::new(),
+            };
+            let mut state = HybridSchedulerState::new(backend).expect("scheduler state");
+            state.owner_sequences.insert("idle-peer-1".into(), 1);
+            state.owner_sequences.insert("idle-peer-2".into(), 2);
+            let snapshot = state
+                .inner
+                .scheduler_cache_snapshot()
+                .expect("snapshot")
+                .expect("some snapshot");
+            let mut evicted_peers: Vec<SeqId> = Vec::new();
+            let plan = state
+                .try_reserve_with_policy_inner(
+                    3,
+                    12,
+                    0,
+                    4u64.saturating_mul(bpb),
+                    snapshot,
+                    false,
+                    true,
+                    0,
+                    None,
+                    Some(CachedMediaReadyCheck {
+                        seq_id: 3,
+                        tokens: &[],
+                        reuse_cache: true,
+                        cache_salt: 0,
+                        contended: false,
+                    }),
+                    |backend, victim| {
+                        evicted_peers.push(victim);
+                        backend.release_scheduled_cache(victim)
+                    },
+                )
+                .expect("mixed-state multi-peer reclaim must succeed");
+            assert_eq!(state.inner.reclaim_calls, 1);
+            assert!(matches!(plan.outcome, MemoryReserveOutcome::Admitted));
+            assert_eq!(evicted_peers, vec![1, 2]);
+            assert!(state.inner.adapter.block_table_for(1).is_none());
+            assert!(state.inner.adapter.block_table_for(2).is_none());
+            assert_eq!(
+                state
+                    .inner
+                    .scheduler_cache_snapshot()
+                    .unwrap()
+                    .unwrap()
+                    .blocks
+                    .total_blocks,
+                12
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    mod pre_evict_budget_tests {
+        use super::*;
+
+        struct DummyDecode;
+        impl crate::engine::backend::DecodeStep for DummyDecode {
+            fn forward(&mut self, _input_ids: &MxArray) -> Result<(MxArray, bool)> {
+                unreachable!("decode unused")
+            }
+        }
+        struct DummyPrefix {
+            cached: usize,
+            suffix: usize,
+        }
+        impl crate::engine::backend::PagedPrefix for DummyPrefix {
+            fn effective_cached_prefix_len(&self) -> usize {
+                self.cached
+            }
+            fn suffix_len(&self) -> usize {
+                self.suffix
+            }
+        }
+
+        struct GrowthCopyStateBudgetBackend {
+            adapter: PagedKVCacheAdapter,
+            base_budget_bytes: u64,
+            base_held_state_bytes: u64,
+            reclaimable_prefix_state_bytes: u64,
+            peer_held_state: HashMap<SeqId, u64>,
+            full_layers: u64,
+            allow_extent_reclaim: bool,
+            reclaim_drops_media_prefix: bool,
+            media_prefix_ready: bool,
+            snapshot_total_cap: Option<u32>,
+            reclaim_calls: usize,
+            cached_history: Vec<u32>,
+        }
+
+        impl GrowthCopyStateBudgetBackend {
+            fn pool_charge_bytes(&self, total_blocks: u32, max_blocks: u32, bpb: u64) -> u64 {
+                let base = u64::from(total_blocks).saturating_mul(bpb);
+                let growth_copy = if total_blocks < max_blocks {
+                    base / self.full_layers.max(1)
+                } else {
+                    0
+                };
+                base.saturating_add(growth_copy)
+            }
+        }
+
+        impl ChatBackend for GrowthCopyStateBudgetBackend {
+            type Decode<'a> = DummyDecode;
+            fn family_name(&self) -> &'static str {
+                "GrowthCopyStateBudgetMock"
+            }
+            fn tokenizer(&self) -> Result<Arc<Qwen3Tokenizer>> {
+                unreachable!("tokenizer unused")
+            }
+            fn session_eos_id(&self, _tok: &Qwen3Tokenizer) -> Result<u32> {
+                Ok(0)
+            }
+            fn cached_token_history(&self) -> &[u32] {
+                &self.cached_history
+            }
+            fn reset_caches(&mut self, _scope: crate::engine::backend::ResetScope) -> Result<()> {
+                Ok(())
+            }
+            fn verify_cache_prefix(&self, _tokens: &[u32], _reuse_cache: bool) -> usize {
+                0
+            }
+            fn save_cache_state(&mut self, _args: crate::engine::backend::SaveStateArgs<'_>) {}
+            fn eval_caches(&self) -> Result<()> {
+                Ok(())
+            }
+            fn prefill(&mut self, _prompt_tokens: &[u32], _stream: Stream) -> Result<MxArray> {
+                unreachable!("prefill unused")
+            }
+            fn begin_decode(
+                &mut self,
+                _turn: &crate::engine::backend::TurnSetup<'_>,
+            ) -> Result<Self::Decode<'_>> {
+                Ok(DummyDecode)
+            }
+            fn execution_plan(&self) -> crate::engine::plan::ExecutionPlan {
+                crate::engine::plan::ExecutionPlan::TEXT_ONLY
+            }
+        }
+
+        impl crate::engine::backend::PagedBackend for GrowthCopyStateBudgetBackend {
+            type PagedDecode<'a> = DummyDecode;
+            type PrefixState = DummyPrefix;
+            fn prime_prefix_state(
+                &mut self,
+                plan: &[u32],
+                _reuse_cache: bool,
+                _block_size: usize,
+                _extra_keys: &[u64],
+                _cache_salt: u64,
+            ) -> Result<Self::PrefixState> {
+                Ok(DummyPrefix {
+                    cached: 0,
+                    suffix: plan.len(),
+                })
+            }
+            fn paged_prefill(
+                &mut self,
+                _suffix_tokens: &[u32],
+                _prefix: &Self::PrefixState,
+                _stream: Stream,
+            ) -> Result<MxArray> {
+                unreachable!("paged_prefill unused")
+            }
+            fn begin_paged_decode(&mut self) -> Result<Self::PagedDecode<'_>> {
+                Ok(DummyDecode)
+            }
+            fn finalize_paged_turn(&mut self, _reuse_cache: bool, _cache_salt: u64) {}
+            fn abort_paged_turn(&mut self) {}
+            fn save_paged_history(
+                &mut self,
+                _save_tokens: &[u32],
+                _generated: &[u32],
+                _keep_all: bool,
+                _reuse_cache: bool,
+            ) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        impl HybridSchedulerBackend for GrowthCopyStateBudgetBackend {
+            type FamilyCommand = std::convert::Infallible;
+            type RestoreTicket = NoRestoreTicket;
+            type OwnerState = Vec<u32>;
+            type StepExecutor<'a> = HybridStepExecutor<'a, Self>;
+            const SCHEDULER_NAME: &'static str = "GrowthCopyStateBudgetMock";
+
+            fn paged_adapter(&self) -> Option<&PagedKVCacheAdapter> {
+                Some(&self.adapter)
+            }
+            fn paged_adapter_mut(&mut self) -> Option<&mut PagedKVCacheAdapter> {
+                Some(&mut self.adapter)
+            }
+            fn scheduler_cache_available(&self) -> bool {
+                true
+            }
+            fn scheduler_books_on_demand(&self) -> bool {
+                true
+            }
+            fn scheduler_block_size(&self) -> Result<u32> {
+                Ok(self.adapter.block_size())
+            }
+            fn scheduler_cache_snapshot(&self) -> Result<Option<SchedulerCacheSnapshot>> {
+                let blocks = self.adapter.block_telemetry().map_err(Error::from_reason)?;
+                let bytes_per_block = self.adapter.bytes_per_block().map_err(Error::from_reason)?;
+                let mut total_blocks = blocks.total_blocks;
+                let mut free_blocks = blocks.free_blocks;
+                if let Some(cap) = self.snapshot_total_cap
+                    && total_blocks > cap
+                {
+                    let overflow = total_blocks.saturating_sub(cap);
+                    total_blocks = cap;
+                    free_blocks = free_blocks.saturating_sub(overflow);
+                }
+                Ok(Some(SchedulerCacheSnapshot {
+                    blocks: BlockTelemetry {
+                        total_blocks,
+                        free_blocks,
+                        reclaimable_blocks: blocks.evictable_blocks,
+                        allocated_blocks: blocks.allocated_blocks,
+                    },
+                    max_total_blocks: blocks.max_total_blocks,
+                    bytes_per_block,
+                }))
+            }
+            fn scheduled_state_capacity(&self) -> Option<ScheduledStateCapacity> {
+                let blocks = self.adapter.block_telemetry().ok()?;
+                let bpb = self.adapter.bytes_per_block().ok()?;
+                let charge =
+                    self.pool_charge_bytes(blocks.total_blocks, blocks.max_total_blocks, bpb);
+                let peer_bytes: u64 = self.peer_held_state.values().copied().sum();
+                Some(ScheduledStateCapacity {
+                    budget: self.base_budget_bytes.saturating_sub(charge),
+                    held: self
+                        .base_held_state_bytes
+                        .saturating_add(self.reclaimable_prefix_state_bytes)
+                        .saturating_add(peer_bytes),
+                })
+            }
+            fn scheduled_state_budget_at_pool_blocks(&self, total_blocks: u32) -> Option<u64> {
+                let blocks = self.adapter.block_telemetry().ok()?;
+                let bpb = self.adapter.bytes_per_block().ok()?;
+                let charge = self.pool_charge_bytes(total_blocks, blocks.max_total_blocks, bpb);
+                Some(self.base_budget_bytes.saturating_sub(charge))
+            }
+            fn scheduled_state_held_bytes(&self, seq_id: SeqId) -> u64 {
+                self.peer_held_state.get(&seq_id).copied().unwrap_or(0)
+            }
+            fn reclaim_for_scheduled_state(&mut self, shortfall: u64) -> bool {
+                if self.reclaimable_prefix_state_bytes > 0 {
+                    let drop = shortfall.min(self.reclaimable_prefix_state_bytes).max(1);
+                    self.reclaimable_prefix_state_bytes =
+                        self.reclaimable_prefix_state_bytes.saturating_sub(drop);
+                    if self.reclaim_drops_media_prefix {
+                        self.media_prefix_ready = false;
+                    }
+                    self.reclaim_calls += 1;
+                    return true;
+                }
+                if self.allow_extent_reclaim
+                    && self.adapter.try_release_pool_extents(shortfall, false) > 0
+                {
+                    self.reclaim_calls += 1;
+                    true
+                } else {
+                    false
+                }
+            }
+            fn cached_media_prefix_ready(
+                &self,
+                _seq_id: SeqId,
+                _tokens: &[u32],
+                _reuse_cache: bool,
+                _cache_salt: u64,
+                _contended: bool,
+            ) -> bool {
+                self.media_prefix_ready
+            }
+            fn has_scheduled_recurrent(&self, seq_id: SeqId) -> bool {
+                self.peer_held_state.contains_key(&seq_id)
+            }
+            fn release_scheduled_recurrent_for(&mut self, seq_id: SeqId) {
+                self.peer_held_state.remove(&seq_id);
+            }
+            fn max_position_embeddings(&self) -> i32 {
+                1024
+            }
+            fn activate_paged_seq(&mut self, _seq_id: SeqId) -> Result<()> {
+                Ok(())
+            }
+            fn run_paged_decode_step_batched(&mut self, _rows: &[(SeqId, u32)]) -> Result<MxArray> {
+                unreachable!("batched decode unused")
+            }
+            fn replace_cached_token_history(&mut self, history: Vec<u32>) {
+                self.cached_history = history;
+            }
+            fn owner_tokens(state: &Self::OwnerState) -> &[u32] {
+                state
+            }
+            fn capture_owner_state(&mut self, _seq_id: SeqId) -> Self::OwnerState {
+                self.cached_history.clone()
+            }
+            fn release_owner_resources(
+                &mut self,
+                _seq_id: Option<SeqId>,
+                _state: Option<&Self::OwnerState>,
+            ) -> Result<()> {
+                Ok(())
+            }
+            fn build_scheduled_prefix(
+                &self,
+                _base: &Self::PrefixState,
+                effective_cached_prefix_len: usize,
+                suffix_len: usize,
+                _full_tokens: Vec<u32>,
+                _first_chunk: bool,
+            ) -> Self::PrefixState {
+                DummyPrefix {
+                    cached: effective_cached_prefix_len,
+                    suffix: suffix_len,
+                }
+            }
+            fn step_executor(&mut self) -> Self::StepExecutor<'_> {
+                HybridStepExecutor::new(self)
+            }
+        }
+
+        /// Codex R9 F1 regression (below ceiling + post-final-grow state guard):
+        /// Below `max_total_blocks`, growing 8 -> 12 with `full_layers = 4` adds
+        /// 4 physical blocks + 1 growth-copy block (5*bpb total, not 4*bpb).
+        /// - Subcase 1: With an idle peer, `pre_evict_grown` uses the exact
+        ///   `scheduled_state_budget_at_pool_blocks(12)` (= 10*bpb, not naive
+        ///   11*bpb), rejects infeasible `projected_held(6) + candidate(5) = 11`,
+        ///   and preserves peer 1 untouched.
+        /// - Subcase 2: On the no-idle-peer final grow path, growing 8 -> 12
+        ///   drops state budget below `held + candidate`. When extent reclaim is
+        ///   allowed, empty extents shrink back and it returns `Reject`; when
+        ///   nothing can be reclaimed, it returns `Err(scheduled_state_exceeded)`
+        ///   instead of admitting over budget; when RAM prefix state covers the
+        ///   shortfall, it admits cleanly (or falls back exclusive if the media
+        ///   prefix was evicted).
+        #[test]
+        fn below_ceiling_growth_copy_charge_rejects_infeasible_and_guards_final_grow() {
+            if mlx_paged_attn::metal::MetalState::get().is_err() {
+                return;
+            }
+
+            // Subcase 1: Pre-eviction feasibility check with idle peer.
+            {
+                let recency = Arc::new(mlx_paged_attn::CacheRecency::new());
+                let mut adapter = tiny_paged_adapter_with(recency, 8, 24);
+                adapter.set_extent_growth(4);
+                adapter.set_grow_headroom_probe_override(Some(Arc::new(Ok)));
+                adapter.begin_request(1).expect("begin idle peer");
+                adapter
+                    .allocate_suffix_blocks_for(1, 6 * 16)
+                    .expect("peer holds 6 blocks");
+                let bpb = adapter.bytes_per_block().expect("bytes per block");
+
+                let mut peer_held_state = HashMap::new();
+                peer_held_state.insert(1, 4u64.saturating_mul(bpb));
+                let backend = GrowthCopyStateBudgetBackend {
+                    adapter,
+                    base_budget_bytes: 25u64.saturating_mul(bpb),
+                    base_held_state_bytes: 6u64.saturating_mul(bpb),
+                    reclaimable_prefix_state_bytes: 0,
+                    peer_held_state,
+                    full_layers: 4,
+                    allow_extent_reclaim: true,
+                    reclaim_drops_media_prefix: false,
+                    media_prefix_ready: true,
+                    snapshot_total_cap: None,
+                    reclaim_calls: 0,
+                    cached_history: Vec::new(),
+                };
+                let mut state = HybridSchedulerState::new(backend).expect("scheduler state");
+                state.owner_sequences.insert("idle-peer".into(), 1);
+                let snapshot = state
+                    .inner
+                    .scheduler_cache_snapshot()
+                    .expect("snapshot")
+                    .expect("some snapshot");
+                let mut evicted_peers = Vec::new();
+                let plan = state
+                    .try_reserve_with_policy_inner(
+                        2,
+                        12,
+                        0,
+                        5u64.saturating_mul(bpb),
+                        snapshot,
+                        false,
+                        true,
+                        0,
+                        None,
+                        Some(CachedMediaReadyCheck {
+                            seq_id: 2,
+                            tokens: &[],
+                            reuse_cache: true,
+                            cache_salt: 0,
+                            contended: false,
+                        }),
+                        |backend, victim| {
+                            evicted_peers.push(victim);
+                            backend.release_scheduled_cache(victim)
+                        },
+                    )
+                    .expect("below-ceiling infeasible turn must reject cleanly");
+                assert_eq!(state.inner.reclaim_calls, 1);
+                assert!(matches!(
+                    plan.outcome,
+                    MemoryReserveOutcome::Reject { total_blocks: 8 }
+                ));
+                assert!(
+                    evicted_peers.is_empty(),
+                    "idle peer must not be evicted when below-ceiling growth-copy charge makes turn infeasible"
+                );
+                assert!(state.inner.adapter.block_table_for(1).is_some());
+                assert_eq!(
+                    state.inner.scheduled_state_held_bytes(1),
+                    4u64.saturating_mul(bpb)
+                );
+            }
+
+            // Subcase 2a: Final grow path (no idle peers), extent reclaim restores 8 blocks -> Reject.
+            {
+                let recency = Arc::new(mlx_paged_attn::CacheRecency::new());
+                let mut adapter = tiny_paged_adapter_with(recency, 8, 24);
+                adapter.set_extent_growth(4);
+                adapter.set_grow_headroom_probe_override(Some(Arc::new(Ok)));
+                let bpb = adapter.bytes_per_block().expect("bytes per block");
+                let backend = GrowthCopyStateBudgetBackend {
+                    adapter,
+                    base_budget_bytes: 25u64.saturating_mul(bpb),
+                    base_held_state_bytes: 6u64.saturating_mul(bpb),
+                    reclaimable_prefix_state_bytes: 0,
+                    peer_held_state: HashMap::new(),
+                    full_layers: 4,
+                    allow_extent_reclaim: true,
+                    reclaim_drops_media_prefix: false,
+                    media_prefix_ready: true,
+                    snapshot_total_cap: None,
+                    reclaim_calls: 0,
+                    cached_history: Vec::new(),
+                };
+                let mut state = HybridSchedulerState::new(backend).expect("scheduler state");
+                let snapshot = state
+                    .inner
+                    .scheduler_cache_snapshot()
+                    .expect("snapshot")
+                    .expect("some snapshot");
+                let plan = state
+                    .try_reserve_with_policy_inner(
+                        2,
+                        12,
+                        0,
+                        5u64.saturating_mul(bpb),
+                        snapshot,
+                        false,
+                        true,
+                        0,
+                        None,
+                        None,
+                        |_, _| Ok(()),
+                    )
+                    .expect("post-final-grow shrink must return Reject");
+                assert_eq!(state.inner.reclaim_calls, 1);
+                assert!(plan.reclaimed_state);
+                assert!(matches!(
+                    plan.outcome,
+                    MemoryReserveOutcome::Reject { total_blocks: 8 }
+                ));
+                assert_eq!(state.inner.adapter.block_capacity(), 8);
+            }
+
+            // Subcase 2b: Final grow path (no idle peers), nothing reclaimable -> Err(working memory).
+            {
+                let recency = Arc::new(mlx_paged_attn::CacheRecency::new());
+                let mut adapter = tiny_paged_adapter_with(recency, 8, 24);
+                adapter.set_extent_growth(4);
+                adapter.set_grow_headroom_probe_override(Some(Arc::new(Ok)));
+                let bpb = adapter.bytes_per_block().expect("bytes per block");
+                let backend = GrowthCopyStateBudgetBackend {
+                    adapter,
+                    base_budget_bytes: 25u64.saturating_mul(bpb),
+                    base_held_state_bytes: 6u64.saturating_mul(bpb),
+                    reclaimable_prefix_state_bytes: 0,
+                    peer_held_state: HashMap::new(),
+                    full_layers: 4,
+                    allow_extent_reclaim: false,
+                    reclaim_drops_media_prefix: false,
+                    media_prefix_ready: true,
+                    snapshot_total_cap: None,
+                    reclaim_calls: 0,
+                    cached_history: Vec::new(),
+                };
+                let mut state = HybridSchedulerState::new(backend).expect("scheduler state");
+                let snapshot = state
+                    .inner
+                    .scheduler_cache_snapshot()
+                    .expect("snapshot")
+                    .expect("some snapshot");
+                let err = state
+                    .try_reserve_with_policy_inner(
+                        2,
+                        12,
+                        0,
+                        5u64.saturating_mul(bpb),
+                        snapshot,
+                        false,
+                        true,
+                        0,
+                        None,
+                        None,
+                        |_, _| Ok(()),
+                    )
+                    .expect_err("must never admit over off-pool state budget after final grow");
+                assert!(
+                    err.to_string().contains("working memory"),
+                    "expected scheduled_state_exceeded error, got: {err}"
+                );
+            }
+
+            // Subcase 2c: Final grow path reclaims RAM prefix state -> Admitted (and FallbackExclusive when media prefix is dropped).
+            for (drops_media, expect_fallback) in [(false, false), (true, true)] {
+                let recency = Arc::new(mlx_paged_attn::CacheRecency::new());
+                let mut adapter = tiny_paged_adapter_with(recency, 8, 24);
+                adapter.set_extent_growth(4);
+                adapter.set_grow_headroom_probe_override(Some(Arc::new(Ok)));
+                let bpb = adapter.bytes_per_block().expect("bytes per block");
+                let backend = GrowthCopyStateBudgetBackend {
+                    adapter,
+                    base_budget_bytes: 25u64.saturating_mul(bpb),
+                    base_held_state_bytes: 5u64.saturating_mul(bpb),
+                    reclaimable_prefix_state_bytes: bpb,
+                    peer_held_state: HashMap::new(),
+                    full_layers: 4,
+                    allow_extent_reclaim: true,
+                    reclaim_drops_media_prefix: drops_media,
+                    media_prefix_ready: true,
+                    snapshot_total_cap: None,
+                    reclaim_calls: 0,
+                    cached_history: Vec::new(),
+                };
+                let mut state = HybridSchedulerState::new(backend).expect("scheduler state");
+                let snapshot = state
+                    .inner
+                    .scheduler_cache_snapshot()
+                    .expect("snapshot")
+                    .expect("some snapshot");
+                let tokens = [1u32, 2, 3, 4];
+                let media_check = drops_media.then_some(CachedMediaReadyCheck {
+                    seq_id: 2,
+                    tokens: &tokens,
+                    reuse_cache: true,
+                    cache_salt: 0,
+                    contended: false,
+                });
+                let plan = state
+                    .try_reserve_with_policy_inner(
+                        2,
+                        12,
+                        0,
+                        5u64.saturating_mul(bpb),
+                        snapshot,
+                        false,
+                        true,
+                        0,
+                        None,
+                        media_check,
+                        |_, _| Ok(()),
+                    )
+                    .expect("post-final-grow RAM state reclaim must succeed");
+                assert_eq!(state.inner.reclaim_calls, 1);
+                assert!(plan.reclaimed_state);
+                if expect_fallback {
+                    assert!(matches!(
+                        plan.outcome,
+                        MemoryReserveOutcome::FallbackExclusive
+                    ));
+                } else {
+                    assert!(matches!(plan.outcome, MemoryReserveOutcome::Admitted));
+                    assert_eq!(state.inner.adapter.block_capacity(), 12);
+                    assert_eq!(
+                        scheduled_state_fit(
+                            state.inner.scheduled_state_capacity(),
+                            0,
+                            5u64.saturating_mul(bpb),
+                        ),
+                        ScheduledStateFit::Fits
+                    );
+                }
+            }
+        }
+
+        /// Codex R9 F1 regression (at pool ceiling):
+        /// At `max_total_blocks = 12` (`full_layers = 4`), growing 8 -> 12
+        /// drops the growth-copy charge from 2*bpb to 0, so budget only drops
+        /// by 2*bpb (10 -> 8) rather than 4*bpb (10 -> 6). A feasible turn
+        /// (`projected_held(3) + candidate(4) = 7 <= 8`) must admit cleanly
+        /// instead of false-rejecting against the naive 6*bpb estimate.
+        #[test]
+        fn at_ceiling_released_growth_copy_charge_admits_feasible_turn() {
+            if mlx_paged_attn::metal::MetalState::get().is_err() {
+                return;
+            }
+            let recency = Arc::new(mlx_paged_attn::CacheRecency::new());
+            let mut adapter = tiny_paged_adapter_with(recency, 8, 12);
+            adapter.set_extent_growth(4);
+            adapter.set_grow_headroom_probe_override(Some(Arc::new(Ok)));
+            adapter.begin_request(1).expect("begin idle peer");
+            adapter
+                .allocate_suffix_blocks_for(1, 6 * 16)
+                .expect("peer holds 6 blocks");
+            let bpb = adapter.bytes_per_block().expect("bytes per block");
+
+            let mut peer_held_state = HashMap::new();
+            peer_held_state.insert(1, 3u64.saturating_mul(bpb));
+            let backend = GrowthCopyStateBudgetBackend {
+                adapter,
+                base_budget_bytes: 20u64.saturating_mul(bpb),
+                base_held_state_bytes: 3u64.saturating_mul(bpb),
+                reclaimable_prefix_state_bytes: 0,
+                peer_held_state,
+                full_layers: 4,
+                allow_extent_reclaim: true,
+                reclaim_drops_media_prefix: false,
+                media_prefix_ready: true,
+                snapshot_total_cap: None,
+                reclaim_calls: 0,
+                cached_history: Vec::new(),
+            };
+            let mut state = HybridSchedulerState::new(backend).expect("scheduler state");
+            state.owner_sequences.insert("idle-peer".into(), 1);
+            let snapshot = state
+                .inner
+                .scheduler_cache_snapshot()
+                .expect("snapshot")
+                .expect("some snapshot");
+            let mut evicted_peers = Vec::new();
+            let plan = state
+                .try_reserve_with_policy_inner(
+                    2,
+                    12,
+                    0,
+                    4u64.saturating_mul(bpb),
+                    snapshot,
+                    false,
+                    true,
+                    0,
+                    None,
+                    Some(CachedMediaReadyCheck {
+                        seq_id: 2,
+                        tokens: &[],
+                        reuse_cache: true,
+                        cache_salt: 0,
+                        contended: false,
+                    }),
+                    |backend, victim| {
+                        evicted_peers.push(victim);
+                        backend.release_scheduled_cache(victim)
+                    },
+                )
+                .expect("at-ceiling turn must admit cleanly");
+            assert_eq!(state.inner.reclaim_calls, 1);
+            assert!(plan.reclaimed_state);
+            assert!(
+                matches!(plan.outcome, MemoryReserveOutcome::Admitted),
+                "expected Admitted at pool ceiling, got {:?}",
+                plan.outcome
+            );
+            assert_eq!(evicted_peers, vec![1]);
+            assert_eq!(state.inner.adapter.block_capacity(), 12);
+            assert_eq!(
+                scheduled_state_fit(
+                    state.inner.scheduled_state_capacity(),
+                    0,
+                    4u64.saturating_mul(bpb),
+                ),
+                ScheduledStateFit::Fits
+            );
+        }
+
+        /// Partial headroom-capped grow (`before_total = 6`, `min_growth = 2`,
+        /// cap = `7`) must reject immediately without looping into
+        /// `pre_evict_grown` and evicting idle peers.
+        #[test]
+        fn partial_headroom_capped_grow_rejects_without_evicting_idle_peers() {
+            if mlx_paged_attn::metal::MetalState::get().is_err() {
+                return;
+            }
+
+            // Case 1: `try_grow_pool(2)` returns `Some(grown)` capped at 7 (< 6 + 2 = 8).
+            // Idle peer holds off-pool state so looping into `pre_evict_grown`
+            // would falsely set `pre_evict_reclaiming_state` and evict peer 1.
+            {
+                let recency = Arc::new(mlx_paged_attn::CacheRecency::new());
+                let mut adapter = tiny_paged_adapter_with(recency, 6, 12);
+                adapter.set_extent_growth(1);
+                adapter.set_grow_headroom_probe_override(Some(Arc::new(Ok)));
+                adapter.begin_request(1).expect("begin idle peer");
+                adapter
+                    .allocate_suffix_blocks_for(1, 4 * 16)
+                    .expect("peer holds 4 blocks");
+                let bpb = adapter.bytes_per_block().expect("bytes per block");
+
+                let mut peer_held_state = HashMap::new();
+                peer_held_state.insert(1, 4u64.saturating_mul(bpb));
+                let backend = GrowthCopyStateBudgetBackend {
+                    adapter,
+                    base_budget_bytes: 20u64.saturating_mul(bpb),
+                    base_held_state_bytes: 0,
+                    reclaimable_prefix_state_bytes: 0,
+                    peer_held_state,
+                    full_layers: 4,
+                    allow_extent_reclaim: true,
+                    reclaim_drops_media_prefix: false,
+                    media_prefix_ready: true,
+                    snapshot_total_cap: Some(7),
+                    reclaim_calls: 0,
+                    cached_history: Vec::new(),
+                };
+                let mut state = HybridSchedulerState::new(backend).expect("scheduler state");
+                state.owner_sequences.insert("idle-peer".into(), 1);
+                let snapshot = state
+                    .inner
+                    .scheduler_cache_snapshot()
+                    .expect("snapshot")
+                    .expect("some snapshot");
+                assert_eq!(snapshot.blocks.total_blocks, 6);
+                let mut evicted_peers = Vec::new();
+                let plan = state
+                    .try_reserve_with_policy_inner(
+                        2,
+                        8,
+                        0,
+                        2u64.saturating_mul(bpb),
+                        snapshot,
+                        false,
+                        true,
+                        0,
+                        None,
+                        Some(CachedMediaReadyCheck {
+                            seq_id: 2,
+                            tokens: &[],
+                            reuse_cache: true,
+                            cache_salt: 0,
+                            contended: false,
+                        }),
+                        |backend, victim| {
+                            evicted_peers.push(victim);
+                            backend.release_scheduled_cache(victim)
+                        },
+                    )
+                    .expect("partial grow must reject cleanly");
+                assert!(
+                    matches!(
+                        plan.outcome,
+                        MemoryReserveOutcome::Reject { total_blocks: 7 }
+                    ),
+                    "expected Reject at partial cap 7, got {:?}",
+                    plan.outcome
+                );
+                assert!(
+                    evicted_peers.is_empty(),
+                    "idle peer must be preserved when grow stops below min_growth: {evicted_peers:?}"
+                );
+                assert!(state.inner.adapter.block_table_for(1).is_some());
+                assert_eq!(
+                    state.inner.scheduled_state_held_bytes(1),
+                    4u64.saturating_mul(bpb)
+                );
+            }
+
+            // Case 2: Live headroom probe cap = 7 declines `try_grow_pool(2)` -> Reject at 6, peer preserved.
+            {
+                let recency = Arc::new(mlx_paged_attn::CacheRecency::new());
+                let mut adapter = tiny_paged_adapter_with(recency, 6, 12);
+                adapter.set_extent_growth(1);
+                adapter.set_grow_headroom_probe_override(Some(Arc::new(|req| Ok(req.min(7)))));
+                adapter.begin_request(1).expect("begin idle peer");
+                adapter
+                    .allocate_suffix_blocks_for(1, 4 * 16)
+                    .expect("peer holds 4 blocks");
+                let bpb = adapter.bytes_per_block().expect("bytes per block");
+
+                let mut peer_held_state = HashMap::new();
+                peer_held_state.insert(1, 4u64.saturating_mul(bpb));
+                let backend = GrowthCopyStateBudgetBackend {
+                    adapter,
+                    base_budget_bytes: 20u64.saturating_mul(bpb),
+                    base_held_state_bytes: 0,
+                    reclaimable_prefix_state_bytes: 0,
+                    peer_held_state,
+                    full_layers: 4,
+                    allow_extent_reclaim: true,
+                    reclaim_drops_media_prefix: false,
+                    media_prefix_ready: true,
+                    snapshot_total_cap: None,
+                    reclaim_calls: 0,
+                    cached_history: Vec::new(),
+                };
+                let mut state = HybridSchedulerState::new(backend).expect("scheduler state");
+                state.owner_sequences.insert("idle-peer".into(), 1);
+                let snapshot = state
+                    .inner
+                    .scheduler_cache_snapshot()
+                    .expect("snapshot")
+                    .expect("some snapshot");
+                let mut evicted_peers = Vec::new();
+                let plan = state
+                    .try_reserve_with_policy_inner(
+                        2,
+                        8,
+                        0,
+                        2u64.saturating_mul(bpb),
+                        snapshot,
+                        false,
+                        true,
+                        0,
+                        None,
+                        Some(CachedMediaReadyCheck {
+                            seq_id: 2,
+                            tokens: &[],
+                            reuse_cache: true,
+                            cache_salt: 0,
+                            contended: false,
+                        }),
+                        |backend, victim| {
+                            evicted_peers.push(victim);
+                            backend.release_scheduled_cache(victim)
+                        },
+                    )
+                    .expect("headroom-declined grow must reject cleanly");
+                assert!(matches!(
+                    plan.outcome,
+                    MemoryReserveOutcome::Reject { total_blocks: 6 }
+                ));
+                assert!(evicted_peers.is_empty());
+                assert!(state.inner.adapter.block_table_for(1).is_some());
+            }
+        }
+
+        /// Codex R10 F1 regression: a text-only turn (`cached_media_check = None`)
+        /// skips the cached-media pre-eviction feasibility check, so when the
+        /// headroom probe declines growth while an idle peer still holds off-pool
+        /// state, admission reclaims the idle peer first and admits cleanly when
+        /// the subsequent final pool grow succeeds.
+        #[test]
+        fn text_only_headroom_declined_grow_reclaims_idle_peer_and_admits() {
+            use std::sync::atomic::{AtomicU32, AtomicUsize};
+
+            if mlx_paged_attn::metal::MetalState::get().is_err() {
+                return;
+            }
+            let headroom_cap = Arc::new(AtomicU32::new(6));
+            let declined_probes = Arc::new(AtomicUsize::new(0));
+            let admitted_probes = Arc::new(AtomicUsize::new(0));
+
+            let recency = Arc::new(mlx_paged_attn::CacheRecency::new());
+            let mut adapter = tiny_paged_adapter_with(recency, 6, 12);
+            adapter.set_extent_growth(4);
+            {
+                let cap = Arc::clone(&headroom_cap);
+                let declined = Arc::clone(&declined_probes);
+                let admitted = Arc::clone(&admitted_probes);
+                adapter.set_grow_headroom_probe_override(Some(Arc::new(move |req| {
+                    let limit = cap.load(Ordering::Relaxed);
+                    let granted = req.min(limit);
+                    if granted < req {
+                        declined.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        admitted.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Ok(granted)
+                })));
+            }
+            adapter.begin_request(1).expect("begin idle peer");
+            adapter
+                .allocate_suffix_blocks_for(1, 2 * 16)
+                .expect("peer holds 2 blocks");
+            let bpb = adapter.bytes_per_block().expect("bytes per block");
+
+            let mut peer_held_state = HashMap::new();
+            peer_held_state.insert(1, 4u64.saturating_mul(bpb));
+            let backend = GrowthCopyStateBudgetBackend {
+                adapter,
+                base_budget_bytes: 20u64.saturating_mul(bpb),
+                base_held_state_bytes: 0,
+                reclaimable_prefix_state_bytes: 0,
+                peer_held_state,
+                full_layers: 4,
+                allow_extent_reclaim: true,
+                reclaim_drops_media_prefix: false,
+                media_prefix_ready: true,
+                snapshot_total_cap: None,
+                reclaim_calls: 0,
+                cached_history: Vec::new(),
+            };
+            let mut state = HybridSchedulerState::new(backend).expect("scheduler state");
+            state.owner_sequences.insert("idle-peer".into(), 1);
+            let snapshot = state
+                .inner
+                .scheduler_cache_snapshot()
+                .expect("snapshot")
+                .expect("some snapshot");
+            assert_eq!(snapshot.blocks.total_blocks, 6);
+            assert_eq!(snapshot.blocks.free_blocks, 4);
+
+            let mut evicted_peers = Vec::new();
+            let cap_on_reclaim = Arc::clone(&headroom_cap);
+            let plan = state
+                .try_reserve_with_policy_inner(
+                    2,
+                    7,
+                    0,
+                    2u64.saturating_mul(bpb),
+                    snapshot,
+                    false,
+                    true,
+                    0,
+                    None,
+                    None,
+                    |backend, victim| {
+                        // `reclaim_one_idle_scheduled_with` releases off-pool
+                        // state before `release_cache`; freeing it opens host
+                        // headroom for the subsequent final pool grow.
+                        assert_eq!(backend.scheduled_state_held_bytes(victim), 0);
+                        evicted_peers.push(victim);
+                        backend.release_scheduled_cache(victim)?;
+                        cap_on_reclaim.store(12, Ordering::Relaxed);
+                        Ok(())
+                    },
+                )
+                .expect("text-only turn must reclaim idle peer and admit after final grow");
+            assert_eq!(declined_probes.load(Ordering::Relaxed), 1);
+            assert_eq!(admitted_probes.load(Ordering::Relaxed), 1);
+            assert_eq!(evicted_peers, vec![1]);
+            assert!(matches!(plan.outcome, MemoryReserveOutcome::Admitted));
+            assert!(state.inner.adapter.block_table_for(1).is_none());
+            assert_eq!(state.inner.scheduled_state_held_bytes(1), 0);
+            assert_eq!(state.inner.adapter.block_capacity(), 10);
+            assert_eq!(
+                scheduled_state_fit(
+                    state.inner.scheduled_state_capacity(),
+                    0,
+                    2u64.saturating_mul(bpb),
+                ),
+                ScheduledStateFit::Fits
+            );
         }
     }
 }
@@ -20997,13 +24241,14 @@ mod coalesce_tests {
             state.inner.seq_committed.insert(910, 64);
 
             let (reset_tx, mut reset_rx) = tokio::sync::oneshot::channel();
-            state.scheduler.enqueue_exclusive(Queued {
-                command: ModelCommand::from_chat(ChatCmd::ResetCaches { reply: reset_tx }),
-                arrival: Arrival {
+            state.scheduler.enqueue_exclusive(Queued::new(
+                ModelCommand::from_chat(ChatCmd::ResetCaches { reply: reset_tx }),
+                Arrival {
                     at: Instant::now(),
                     mark: state.timeline,
                 },
-            });
+                false,
+            ));
             let (rel_tx, mut rel_rx) = tokio::sync::oneshot::channel();
             tx.send(ModelCommand::from_chat(ChatCmd::ReleaseCacheOwner {
                 owner_id: "owner-idle-after-promoted-reset".to_string(),

@@ -441,6 +441,8 @@ export interface MlxProgress {
   wait_ms?: number;
   /** Milliseconds the scheduler could not start this request. */
   slot_ms?: number;
+  /** Why the scheduler held this request in `slot`; `'exclusive'` while waiting for active turns to finish. */
+  slot_reason?: 'exclusive';
   /** Milliseconds spent preparing this request before its prefill. */
   prepare_ms?: number;
   /** Tokens this turn prefills, excluding the cached prefix. */

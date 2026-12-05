@@ -75,6 +75,8 @@ export interface RuntimeLiveTurn {
   waitMs: number | null;
   /** Time the scheduler could not start the turn. */
   slotMs: number | null;
+  /** Why the turn is held in `slot`; `'exclusive'` while waiting for active turns to finish, else null. */
+  slotReason: 'exclusive' | null;
   /** Time spent preparing the prompt before its prefill. */
   prepareMs: number | null;
   /** Prefill start to the first token (or to now); null before the prefill. */
@@ -447,6 +449,7 @@ function parseTurn(value: unknown): RuntimeLiveTurn | null {
     phase,
     waitMs,
     slotMs,
+    slotReason: value.slotReason === 'exclusive' ? 'exclusive' : null,
     prepareMs,
     prefillElapsedMs,
     decodeElapsedMs,
