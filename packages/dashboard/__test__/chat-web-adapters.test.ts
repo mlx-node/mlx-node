@@ -405,6 +405,8 @@ describe('provider requests', () => {
     expect(htmlText('<main><script><div>bad</div></script><p>Safe</p><svg><text>bad</text></svg></main>').text).toBe(
       'Safe',
     );
+    expect(htmlText('<main><embed src="x.pdf"><p>Important text</p></main>').text).toBe('Important text');
+    expect(htmlText('<main><p>Before</p><embed src="x.pdf"><p>After</p></main>').text).toBe('Before\n\nAfter');
     expect(htmlText('<div role="main"><p>Content</p></div><p>Outside</p>').text).toBe('Content');
     expect(htmlText('<div role="main"><p>Content</p></main><p>Outside</p>').text).toBe('Content');
     expect(htmlText('<main><p>Content</p></div><p>Outside</p>').text).toBe('Content');

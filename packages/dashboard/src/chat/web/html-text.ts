@@ -428,6 +428,10 @@ function containers(html: string, work: Work): Container[] {
       continue;
     }
     if (!tag.closing && SKIP.has(tag.name)) {
+      if (VOID.has(tag.name)) {
+        at = tag.end;
+        continue;
+      }
       at = matchingClose(html, tag.end, tag.name, level, work)?.end ?? rawTextEnd(html, tag.end, tag.name);
       continue;
     }
@@ -472,7 +476,7 @@ function matchingClose(
       if (depth === 0) return { start, end: tag.end };
     }
     if (tag.closing && level === baseLevel) return { start, end: tag.end };
-    if (!tag.closing && SKIP.has(tag.name) && tag.name !== name) {
+    if (!tag.closing && SKIP.has(tag.name) && tag.name !== name && !VOID.has(tag.name)) {
       at = matchingClose(html, tag.end, tag.name, level, work)?.end ?? rawTextEnd(html, tag.end, tag.name);
       continue;
     }
@@ -518,7 +522,7 @@ function scan(html: string, work: Work, range?: Container, base?: string): { tit
       continue;
     }
     if (SKIP.has(tag.name)) {
-      if (!tag.closing) {
+      if (!tag.closing && !VOID.has(tag.name)) {
         const close = matchingClose(html, tag.end, tag.name, 0, work);
         at = close?.end ?? rawTextEnd(html, tag.end, tag.name);
       } else at = tag.end;
