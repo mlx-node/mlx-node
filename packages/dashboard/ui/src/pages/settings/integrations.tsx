@@ -118,21 +118,27 @@ function SwitchRow(props: {
   );
 }
 
-function DeviceNotice(): ReactElement {
+/** What happens to the mail: Portato's promise first, then what Work can do. */
+function MailFacts(): ReactElement {
   return (
-    <p className={styles.notice}>
-      <Lock size={12} aria-hidden="true" />
-      <span>{storeText(GMAIL.deviceNotice)}</span>
-    </p>
+    <ul className={styles.facts}>
+      <MailFact icon={<Lock size={14} strokeWidth={1.75} aria-hidden="true" />} title={GMAIL.deviceTitle}>
+        {storeText(GMAIL.deviceText)}
+      </MailFact>
+      <MailFact icon={<Info size={14} strokeWidth={1.75} aria-hidden="true" />} title={GMAIL.workTitle}>
+        {storeText(GMAIL.workText)}
+      </MailFact>
+    </ul>
   );
 }
 
-function WorkNotice(): ReactElement {
+function MailFact(props: { icon: ReactElement; title: string; children: string }): ReactElement {
   return (
-    <p className={styles.notice}>
-      <Info size={12} aria-hidden="true" />
-      <span>{storeText(GMAIL.workNotice)}</span>
-    </p>
+    <li className={styles.fact}>
+      <span className={styles.factIcon}>{props.icon}</span>
+      <span className={styles.factTitle}>{props.title}</span>
+      <span className={styles.factText}>{props.children}</span>
+    </li>
   );
 }
 
@@ -469,8 +475,8 @@ function GmailAccounts({ state, slot }: { state: GmailState; slot: GmailSlot | n
           disabled={pending !== null || state.status !== 'connected'}
           onChange={(askBeforeWeb) => write({ askBeforeWeb })}
         />
-        <DeviceNotice />
-        <WorkNotice />
+        <Rule />
+        <MailFacts />
       </div>
     </>
   );

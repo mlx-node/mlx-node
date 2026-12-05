@@ -436,11 +436,12 @@ describe('the secret store has the platform name', () => {
     expect(storeText(GMAIL.description, {}, 'linux')).toContain('the system keyring.');
     expect(storeText(GMAIL.keychainTitle, {}, 'linux')).toBe('The system keyring cannot be reached');
     expect(storeText(GMAIL.endKeychain, {}, 'windows')).toBe('Credential Manager error');
-    expect(storeText(GMAIL.deviceNotice, {}, 'mac')).toBe(
-      'Your mail never goes to a Portato server. It goes between this Mac and Google, and the local model reads it on this Mac.',
+    expect(storeText(GMAIL.deviceText, {}, 'mac')).toBe(
+      'It goes between this Mac and Google. The local model reads it on this Mac.',
     );
-    expect(storeText(GMAIL.deviceNotice, {}, 'windows')).toContain('between this PC and Google');
-    expect(storeText(GMAIL.deviceNotice, {}, 'linux')).toContain('reads it on this computer.');
+    expect(storeText(GMAIL.deviceText, {}, 'windows')).toContain('between this PC and Google');
+    expect(storeText(GMAIL.deviceText, {}, 'linux')).toContain('reads it on this computer.');
+    expect(storeText(GMAIL.workText, {}, 'linux')).toContain('the sign-in stays in the system keyring.');
     const values = (value: unknown): string[] =>
       typeof value === 'string'
         ? [value]

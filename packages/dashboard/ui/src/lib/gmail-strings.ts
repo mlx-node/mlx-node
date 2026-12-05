@@ -77,10 +77,11 @@ export const GMAIL = {
   addAccount: 'Add another account',
   accountsFull: 'Portato connects up to {max} Gmail accounts.',
 
-  deviceNotice:
-    'Your mail never goes to a Portato server. It goes between {device} and Google, and the local model reads it on {device}.',
-  workNotice:
-    "While Gmail is on for Work, the Work agent's tools and shell commands can read your mail through Portato. No file holds a Google token; the sign-in stays in the {store}.",
+  deviceTitle: 'Your mail never goes to a Portato server',
+  deviceText: 'It goes between {device} and Google. The local model reads it on {device}.',
+  workTitle: 'Work reads mail through Portato',
+  workText:
+    "While Use in Work is on, the Work agent's tools and shell commands can read your mail. No file holds a Google token; the sign-in stays in the {store}.",
 
   // The Tools menu of the composer.
   row: 'Gmail',
