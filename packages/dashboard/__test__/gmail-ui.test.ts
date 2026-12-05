@@ -442,6 +442,9 @@ describe('the secret store has the platform name', () => {
     expect(storeText(GMAIL.deviceText, {}, 'windows')).toContain('between this PC and Google');
     expect(storeText(GMAIL.deviceText, {}, 'linux')).toContain('reads it on this computer.');
     expect(storeText(GMAIL.workText, {}, 'linux')).toContain('the sign-in stays in the system keyring.');
+    expect(storeText(GMAIL.routeDevice, {}, 'mac')).toBe('This Mac');
+    expect(storeText(GMAIL.routeDevice, {}, 'windows')).toBe('This PC');
+    expect(storeText(GMAIL.routeDevice, {}, 'linux')).toBe('This computer');
     const values = (value: unknown): string[] =>
       typeof value === 'string'
         ? [value]

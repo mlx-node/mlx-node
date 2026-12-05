@@ -47,42 +47,26 @@
   line-height: 20px;
 }
 
-/* The Gmail facts under the switches: an icon gutter, a title as strong as a switch title, the detail secondary. */
-.facts {
+/* The promise about the mail, first in the Gmail details: its route, then a title as strong as a switch title and the
+   detail in the caption tone. */
+.promise {
   display: grid;
+  min-width: 0;
+  gap: 8px;
+}
+
+.promiseText {
+  display: grid;
+  min-width: 0;
+  gap: 2px;
+}
+
+.promiseTitle {
   margin: 0;
-  padding: 0;
-  gap: 12px;
-  list-style: none;
-}
-
-.fact {
-  display: grid;
-  grid-template-columns: 14px minmax(0, 1fr);
-  column-gap: 8px;
-  row-gap: 2px;
-}
-
-.factIcon {
-  display: flex;
-  height: 20px;
-  align-items: center;
-  color: var(--text-secondary);
-}
-
-.factTitle {
-  grid-column: 2;
   color: var(--foreground);
   font-size: var(--text-sm);
   font-weight: 500;
   line-height: 20px;
-}
-
-.factText {
-  grid-column: 2;
-  color: var(--text-secondary);
-  font-size: var(--text-xs);
-  line-height: 18px;
   text-wrap: pretty;
 }
 

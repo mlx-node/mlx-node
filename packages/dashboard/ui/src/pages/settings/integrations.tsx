@@ -1,4 +1,4 @@
-import { CircleAlert, ExternalLink, Info, Lock, Mail, Plus, TriangleAlert } from 'lucide-react';
+import { CircleAlert, ExternalLink, Laptop, Lock, Mail, Monitor, Plus, TriangleAlert } from 'lucide-react';
 import { AnimatePresence, motion, type Transition } from 'motion/react';
 import { type ReactElement, type ReactNode, useCallback, useEffect, useId, useRef, useState } from 'react';
 
@@ -15,6 +15,7 @@ import { KeyValue, type KeyValueItem } from '../../components/arc-x/key-value/ke
 import { motionX } from '../../components/arc-x/motion/motion';
 import { useStaticMotion } from '../../components/arc-x/motion/use-static-motion';
 import { PathText } from '../../components/arc-x/path-text/path-text';
+import { RouteLine } from '../../components/arc-x/route-line/route-line';
 import { Rule } from '../../components/arc-x/rule/rule';
 import { Alert } from '../../components/arc/alert/alert';
 import { Button } from '../../components/arc/button/button';
@@ -48,6 +49,7 @@ import {
   type GmailSlot,
   signInChecks,
 } from '../../lib/integrations-view';
+import { hostOs } from '../../lib/platform';
 import { SETTINGS } from '../../lib/settings-strings';
 import { toast } from '../../lib/toast';
 import { useJson } from '../../lib/use-api';
@@ -118,27 +120,23 @@ function SwitchRow(props: {
   );
 }
 
-/** What happens to the mail: Portato's promise first, then what Work can do. */
-function MailFacts(): ReactElement {
+/**
+ * Portato's promise about the mail, first in the details: the route the mail takes, drawn, then the same in words.
+ * What can take mail further has its own place below: Ask before web search, and the note on Work.
+ */
+function MailPromise(): ReactElement {
+  const DeviceIcon = hostOs() === 'mac' ? Laptop : Monitor;
   return (
-    <ul className={styles.facts}>
-      <MailFact icon={<Lock size={14} strokeWidth={1.75} aria-hidden="true" />} title={GMAIL.deviceTitle}>
-        {storeText(GMAIL.deviceText)}
-      </MailFact>
-      <MailFact icon={<Info size={14} strokeWidth={1.75} aria-hidden="true" />} title={GMAIL.workTitle}>
-        {storeText(GMAIL.workText)}
-      </MailFact>
-    </ul>
-  );
-}
-
-function MailFact(props: { icon: ReactElement; title: string; children: string }): ReactElement {
-  return (
-    <li className={styles.fact}>
-      <span className={styles.factIcon}>{props.icon}</span>
-      <span className={styles.factTitle}>{props.title}</span>
-      <span className={styles.factText}>{props.children}</span>
-    </li>
+    <div className={styles.promise} role="note">
+      <RouteLine
+        from={{ icon: <DeviceIcon size={14} strokeWidth={1.75} />, label: storeText(GMAIL.routeDevice) }}
+        to={{ icon: <Mail size={14} strokeWidth={1.75} />, label: GMAIL.routeGoogle }}
+      />
+      <div className={styles.promiseText}>
+        <p className={styles.promiseTitle}>{GMAIL.deviceTitle}</p>
+        <p className={styles.caption}>{storeText(GMAIL.deviceText)}</p>
+      </div>
+    </div>
   );
 }
 
@@ -417,8 +415,9 @@ function GmailAccountBlock(props: {
 const ADD_MARK = <Plus size={16} strokeWidth={1.75} aria-hidden="true" />;
 
 /**
- * The details with accounts: one block per account, then Add another account (or its sign-in), then Ask before web
- * search for all accounts. Ask before web search follows the host state, so a card's Always allow shows here at once.
+ * The details with accounts: the promise about the mail, one block per account, then Add another account (or its
+ * sign-in), then Ask before web search for all accounts and the note on Work. Ask before web search follows the host
+ * state, so a card's Always allow shows here at once.
  */
 function GmailAccounts({ state, slot }: { state: GmailState; slot: GmailSlot | null }): ReactElement {
   const [pending, write] = useSwitchWrite();
@@ -428,6 +427,8 @@ function GmailAccounts({ state, slot }: { state: GmailState; slot: GmailSlot | n
   const addSlot = slot !== null && (slot.account === null || !state.accounts.some((a) => a.email === slot.account));
   return (
     <>
+      <MailPromise />
+      <Rule />
       <div className={styles.accounts}>
         <AnimatePresence initial={false}>
           {state.accounts.map((account) => (
@@ -476,7 +477,7 @@ function GmailAccounts({ state, slot }: { state: GmailState; slot: GmailSlot | n
           onChange={(askBeforeWeb) => write({ askBeforeWeb })}
         />
         <Rule />
-        <MailFacts />
+        <p className={styles.caption}>{storeText(GMAIL.workText)}</p>
       </div>
     </>
   );

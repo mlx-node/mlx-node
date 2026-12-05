@@ -1,0 +1,128 @@
+/* Long enough to read as a line, short enough to take in at one look. */
+.root {
+  --route-ink: var(--text-muted);
+  display: flex;
+  min-width: 0;
+  max-width: 20rem;
+  align-items: center;
+  gap: var(--space-2);
+  color: var(--foreground);
+  font-size: var(--text-xs);
+  line-height: 20px;
+}
+
+/* An end never wraps or cuts its name; the line between gives way instead. */
+.end {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: var(--space-1-5);
+  white-space: nowrap;
+}
+
+.end svg {
+  flex: none;
+  color: var(--text-secondary);
+}
+
+.line {
+  position: relative;
+  display: flex;
+  min-width: 24px;
+  flex: 1 1 24px;
+  align-items: center;
+  container-type: inline-size;
+}
+
+.port {
+  box-sizing: border-box;
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border: 1px solid var(--route-ink);
+  border-radius: 50%;
+}
+
+.wire {
+  height: 1px;
+  flex: 1;
+  background: var(--route-ink);
+  transform-origin: left center;
+  animation: route-draw var(--duration-link) var(--ease-standard) both;
+}
+
+.port[data-far] {
+  animation:
+    route-pop-fade var(--duration-fast) var(--ease-enter) var(--delay-port) both,
+    route-pop-scale var(--duration-spring) var(--ease-spring) var(--delay-port) both;
+}
+
+/* The mark rides the wire from the middle of one port to the middle of the other, once, and is gone at rest. */
+.mark {
+  position: absolute;
+  top: calc(50% - 2.5px);
+  left: 1px;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--accent);
+  opacity: 0;
+  animation: route-trip calc(var(--duration-trace) * 2) linear var(--duration-link) both;
+}
+
+@keyframes route-draw {
+  from {
+    transform: scaleX(0);
+  }
+  to {
+    transform: scaleX(1);
+  }
+}
+
+@keyframes route-pop-fade {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes route-pop-scale {
+  from {
+    transform: scale(0.4);
+  }
+  to {
+    transform: scale(1);
+  }
+}
+
+@keyframes route-trip {
+  0% {
+    opacity: 0;
+    transform: translateX(0);
+    animation-timing-function: var(--ease-in-out);
+  }
+  6% {
+    opacity: 1;
+  }
+  50% {
+    transform: translateX(calc(100cqi - 7px));
+    animation-timing-function: var(--ease-in-out);
+  }
+  94% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 0;
+    transform: translateX(0);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .wire,
+  .port[data-far],
+  .mark {
+    animation: none;
+  }
+}
