@@ -211,7 +211,14 @@ describe('the What’s new routes', () => {
   });
 });
 
-const DEMOS: readonly DemoKey[] = ['warm-start', 'engine-control', 'recommended-model'];
+const DEMOS: readonly DemoKey[] = [
+  'warm-start',
+  'engine-control',
+  'recommended-model',
+  'web-search-duckduckgo',
+  'gmail-route',
+  'qwen4-model',
+];
 
 function isDay(text: string): boolean {
   if (text.length !== 10 || text[4] !== '-' || text[7] !== '-') return false;
