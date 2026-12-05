@@ -1,0 +1,396 @@
+import { lookup as systemLookup } from 'node:dns/promises';
+import { request as httpRequest, type ClientRequest, type RequestOptions } from 'node:http';
+import { request as httpsRequest, type RequestOptions as HttpsRequestOptions } from 'node:https';
+import { isIP } from 'node:net';
+
+const BODY_LIMIT = 2 * 1024 * 1024;
+const DIRECT_ACCEPT = 'text/html, application/xhtml+xml, text/plain, text/markdown';
+const TEXT_TYPES = new Set([
+  'text/html',
+  'application/xhtml+xml',
+  'text/plain',
+  'text/markdown',
+  'text/x-markdown',
+  'application/markdown',
+  'application/x-markdown',
+]);
+const CHARSETS: Readonly<Record<string, string>> = {
+  ascii: 'windows-1252',
+  cp1252: 'windows-1252',
+  'iso-8859-1': 'windows-1252',
+  latin1: 'windows-1252',
+  'latin-1': 'windows-1252',
+  'us-ascii': 'windows-1252',
+  utf8: 'utf-8',
+  'utf-8': 'utf-8',
+  'windows-1252': 'windows-1252',
+};
+
+export type DirectAddress = { address: string; family: number };
+
+export type DirectLookup = (hostname: string, options: { all: true; verbatim: boolean }) => Promise<DirectAddress[]>;
+
+export interface DirectRequestOptions {
+  url: URL;
+  timeoutMs: number;
+  /** Test DNS. Production calls omit this and use the system resolver. */
+  lookup?: DirectLookup;
+  /** Test-only dial mapping after public-address validation; lets a fake use a loopback fixture. */
+  dialAddress?: string;
+}
+
+export type DirectTextReply =
+  | { kind: 'response'; status: number; text: string; contentType: string }
+  | { kind: 'failed'; code: 'timeout' | 'offline' | 'provider-error' | 'blocked' };
+
+function ipv4Blocked(address: string): boolean {
+  const parts = address.split('.').map(Number);
+  const [a = 0, b = 0, c = 0, d = 0] = parts;
+  if (parts.length !== 4 || parts.some((part) => !Number.isInteger(part) || part < 0 || part > 255)) return true;
+  return (
+    a === 0 ||
+    a === 10 ||
+    a === 127 ||
+    a >= 224 ||
+    (a === 100 && b >= 64 && b <= 127) ||
+    (a === 169 && b === 254) ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 0 && c === 0) ||
+    (a === 192 && b === 0 && c === 2) ||
+    (a === 192 && b === 31 && c === 196) ||
+    (a === 192 && b === 52 && c === 193) ||
+    (a === 192 && b === 88 && c === 99) ||
+    (a === 192 && b === 168) ||
+    (a === 192 && b === 175 && c === 48) ||
+    (a === 198 && (b === 18 || b === 19)) ||
+    (a === 198 && b === 51 && c === 100) ||
+    (a === 203 && b === 0 && c === 113) ||
+    (a === 255 && b === 255 && c === 255 && d === 255)
+  );
+}
+
+function ipv6Words(address: string): number[] | null {
+  let text = address.toLowerCase().split('%', 1)[0]!;
+  if (text.startsWith('[') && text.endsWith(']')) text = text.slice(1, -1);
+  const halves = text.split('::');
+  if (halves.length > 2) return null;
+  const left = halves[0] === '' ? [] : halves[0]!.split(':');
+  const right = halves.length === 1 || halves[1] === '' ? [] : halves[1]!.split(':');
+  const dotted = right.at(-1) ?? left.at(-1);
+  if (dotted?.includes('.')) {
+    if (isIP(dotted) !== 4) return null;
+    const quad = dotted.split('.').map(Number);
+    const pair = [((quad[0]! << 8) | quad[1]!).toString(16), ((quad[2]! << 8) | quad[3]!).toString(16)];
+    if (right.length > 0) right.splice(-1, 1, ...pair);
+    else left.splice(-1, 1, ...pair);
+  }
+  const omitted = halves.length === 2 ? 8 - left.length - right.length : 0;
+  if (omitted < 0 || (halves.length === 1 && left.length !== 8)) return null;
+  const words = [...left, ...Array.from({ length: omitted }, () => '0'), ...right].map((part) =>
+    /^[0-9a-f]{1,4}$/.test(part) ? Number.parseInt(part, 16) : -1,
+  );
+  return words.length === 8 && words.every((word) => word >= 0) ? words : null;
+}
+
+/** Includes IPv4-compatible, mapped, translated, NAT64 and 6to4 embedded addresses. */
+function ipv6Blocked(address: string): boolean {
+  const words = ipv6Words(address);
+  if (words === null) return true;
+  const bytes = words.flatMap((word) => [word >> 8, word & 0xff]);
+  const first = bytes[0]!;
+  const embedded = [bytes[12]!, bytes[13]!, bytes[14]!, bytes[15]!].join('.');
+  if (words.slice(0, 6).every((word) => word === 0)) return true;
+  if (words.slice(0, 5).every((word) => word === 0) && words[5] === 0xffff) return ipv4Blocked(embedded);
+  if (
+    words[0] === 0x64 &&
+    words[1] === 0xff9b &&
+    (words[2] === 1 || (words[2] === 0 && words[3] === 0 && words[4] === 0 && words[5] === 0))
+  ) {
+    return ipv4Blocked(embedded);
+  }
+  if (words[0] === 0x2002) return ipv4Blocked([bytes[2]!, bytes[3]!, bytes[4]!, bytes[5]!].join('.'));
+  return (
+    words[0] === 0x100 ||
+    first === 0xff ||
+    (first & 0xfe) === 0xfc ||
+    (first === 0xfe && (bytes[1]! & 0xc0) === 0x80) ||
+    (first === 0xfe && (bytes[1]! & 0xc0) === 0xc0) ||
+    (words[0] === 0x2001 && words[1] === 0) ||
+    (words[0] === 0x2001 && words[1] === 0xdb8) ||
+    (words[0] === 0x2001 && words[1] === 0x10) ||
+    (words[0] === 0x2001 && words[1] === 0x2) ||
+    (words[0] === 0x2001 && words[1] === 0x20)
+  );
+}
+
+export function publicAddress(address: string): boolean {
+  const family = isIP(address);
+  if (family === 4) return !ipv4Blocked(address);
+  if (family === 6) return !ipv6Blocked(address);
+  return false;
+}
+
+function responseType(header: string | string[] | undefined): { contentType: string; mime: string; charset: string } {
+  const contentType = (Array.isArray(header) ? header[0] : header)?.trim() ?? '';
+  const mime = contentType.split(';', 1)[0]!.trim().toLowerCase();
+  const charset = /(?:^|;)\s*charset\s*=\s*(["']?)([a-z0-9._-]+)\1(?:\s*;|\s*$)/i.exec(contentType)?.[2];
+  return { contentType, mime, charset: CHARSETS[charset?.toLowerCase() ?? ''] ?? 'utf-8' };
+}
+
+function readable(mime: string): boolean {
+  return TEXT_TYPES.has(mime);
+}
+
+function decode(data: Buffer, charset: string): string {
+  try {
+    return new TextDecoder(charset).decode(data);
+  } catch {
+    return data.toString('utf8');
+  }
+}
+
+function portOf(url: URL): number | undefined {
+  return url.port === '' ? undefined : Number(url.port);
+}
+
+function socketAddress(socket: { remoteAddress?: string }): string {
+  return socket.remoteAddress ?? '';
+}
+
+async function resolvedPublicAddresses(hostname: string, lookup: DirectLookup): Promise<DirectAddress[] | null> {
+  const addresses = await lookup(hostname, { all: true, verbatim: true });
+  if (
+    addresses.length === 0 ||
+    addresses.some(({ address, family }) => family !== isIP(address) || !publicAddress(address))
+  ) {
+    return null;
+  }
+  return addresses;
+}
+
+function addressKey(address: string): string | null {
+  const family = isIP(address);
+  if (family === 4) return `4:${address}`;
+  const words = family === 6 ? ipv6Words(address) : null;
+  if (words === null) return null;
+  if (words.slice(0, 5).every((word) => word === 0) && words[5] === 0xffff) {
+    return `4:${[words[6]! >> 8, words[6]! & 0xff, words[7]! >> 8, words[7]! & 0xff].join('.')}`;
+  }
+  return `6:${words.map((word) => word.toString(16).padStart(4, '0')).join(':')}`;
+}
+
+function sameAddress(a: string, b: string): boolean {
+  const left = addressKey(a);
+  return left !== null && left === addressKey(b);
+}
+
+function loopbackAddress(address: string): boolean {
+  const key = addressKey(address);
+  return key === '6:0000:0000:0000:0000:0000:0000:0000:0001' || (key?.startsWith('4:127.') ?? false);
+}
+
+/** DNS is resolved and checked in full before a socket is created; the socket is pinned to those answers. */
+export async function nodeDirectText(request: DirectRequestOptions): Promise<DirectTextReply> {
+  let timeout: NodeJS.Timeout | undefined;
+  const deadline = Date.now() + Math.max(0, request.timeoutMs);
+  const remaining = (): number => Math.max(0, deadline - Date.now());
+  try {
+    const hostname = request.url.hostname.startsWith('[')
+      ? request.url.hostname.slice(1, -1)
+      : request.url.hostname.replace(/\.$/, '');
+    if (hostname === '') return { kind: 'failed', code: 'blocked' };
+    let addresses: Array<{ address: string; family: number }> | null;
+    let dnsTimer: NodeJS.Timeout | undefined;
+    let dnsTimedOut = false;
+    try {
+      addresses = await Promise.race([
+        resolvedPublicAddresses(hostname, request.lookup ?? systemLookup),
+        new Promise<null>((resolve) => {
+          dnsTimer = setTimeout(() => {
+            dnsTimedOut = true;
+            resolve(null);
+          }, remaining());
+        }),
+      ]);
+      if (addresses === null) return { kind: 'failed', code: dnsTimedOut ? 'timeout' : 'blocked' };
+    } catch {
+      return { kind: 'failed', code: 'offline' };
+    } finally {
+      clearTimeout(dnsTimer);
+    }
+    if (!publicAddress(addresses[0]!.address)) return { kind: 'failed', code: 'blocked' };
+    if (request.dialAddress !== undefined && !loopbackAddress(request.dialAddress)) {
+      return { kind: 'failed', code: 'blocked' };
+    }
+    return await new Promise<DirectTextReply>((resolve) => {
+      let done = false;
+      let timedOut = false;
+      let req: ClientRequest;
+      let incoming: import('node:http').IncomingMessage | undefined;
+      const finish = (reply: DirectTextReply): void => {
+        if (done) return;
+        done = true;
+        clearTimeout(timeout);
+        incoming?.destroy();
+        req.destroy();
+        resolve(reply);
+      };
+      const pinnedLookup: RequestOptions['lookup'] = (_host, options, callback) => {
+        const pinned =
+          request.dialAddress === undefined
+            ? addresses!
+            : [{ address: request.dialAddress, family: isIP(request.dialAddress) }];
+        if (typeof options === 'object' && options.all === true) callback(null, pinned);
+        else callback(null, pinned[0]!.address, pinned[0]!.family);
+      };
+      const options: HttpsRequestOptions = {
+        protocol: request.url.protocol,
+        hostname,
+        port: portOf(request.url),
+        method: 'GET',
+        path: `${request.url.pathname}${request.url.search}`,
+        agent: false,
+        headers: {
+          Accept: DIRECT_ACCEPT,
+          'Accept-Encoding': 'identity',
+          'User-Agent': 'mlx-node',
+        },
+        lookup: pinnedLookup,
+        servername: hostname,
+      };
+      try {
+        req = (request.url.protocol === 'https:' ? httpsRequest : httpRequest)(options);
+      } catch {
+        resolve({ kind: 'failed', code: 'offline' });
+        return;
+      }
+      timeout = setTimeout(() => {
+        timedOut = true;
+        finish({ kind: 'failed', code: 'timeout' });
+      }, remaining());
+      req.on('socket', (socket) => {
+        const verifyPeer = (): void => {
+          const remote = socketAddress(socket);
+          const valid =
+            remote === '' ||
+            (request.dialAddress !== undefined
+              ? sameAddress(remote, request.dialAddress)
+              : addresses!.some(({ address }) => sameAddress(remote, address)) && publicAddress(remote));
+          if (!valid) finish({ kind: 'failed', code: 'blocked' });
+        };
+        verifyPeer();
+        socket.on('connect', verifyPeer);
+        socket.on('secureConnect', verifyPeer);
+      });
+      req.on('response', (response) => {
+        incoming = response;
+        const status = response.statusCode ?? 0;
+        const type = responseType(response.headers['content-type']);
+        if (status >= 300 && status < 400) {
+          finish({ kind: 'response', status, text: '', contentType: type.contentType });
+          return;
+        }
+        if (status >= 200 && status < 300 && !readable(type.mime)) {
+          finish({ kind: 'response', status, text: '', contentType: type.contentType });
+          return;
+        }
+        const declared = Number(response.headers['content-length']);
+        if (Number.isFinite(declared) && declared > BODY_LIMIT) {
+          finish({ kind: 'failed', code: 'provider-error' });
+          return;
+        }
+        const chunks: Buffer[] = [];
+        let size = 0;
+        response.on('data', (chunk: Buffer | string) => {
+          const data = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          size += data.byteLength;
+          if (size > BODY_LIMIT) {
+            finish({ kind: 'failed', code: 'provider-error' });
+            return;
+          }
+          chunks.push(data);
+        });
+        response.on('end', () => {
+          finish({
+            kind: 'response',
+            status,
+            text: status >= 200 && status < 300 ? decode(Buffer.concat(chunks, size), type.charset) : '',
+            contentType: type.contentType,
+          });
+        });
+        response.on('aborted', () => finish({ kind: 'failed', code: timedOut ? 'timeout' : 'offline' }));
+        response.on('error', () => finish({ kind: 'failed', code: timedOut ? 'timeout' : 'offline' }));
+      });
+      req.on('error', () => finish({ kind: 'failed', code: timedOut ? 'timeout' : 'offline' }));
+      req.end();
+    });
+  } catch {
+    return { kind: 'failed', code: 'offline' };
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+/** An explicit test-only WHATWG-fetch path used by adapter fakes. */
+export async function fetchDirectText(
+  request: Omit<DirectRequestOptions, 'lookup' | 'dialAddress'> & { fetch: typeof fetch },
+): Promise<DirectTextReply> {
+  const controller = new AbortController();
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, request.timeoutMs);
+  try {
+    let response: Response;
+    try {
+      response = await request.fetch(request.url, {
+        method: 'GET',
+        headers: { Accept: DIRECT_ACCEPT, 'Accept-Encoding': 'identity', 'User-Agent': 'mlx-node' },
+        redirect: 'manual',
+        signal: controller.signal,
+      });
+    } catch {
+      return { kind: 'failed', code: timedOut ? 'timeout' : 'offline' };
+    }
+    const type = responseType(response.headers.get('content-type') ?? undefined);
+    if (response.type === 'opaqueredirect' || (response.status >= 300 && response.status < 400)) {
+      controller.abort();
+      return { kind: 'response', status: response.status, text: '', contentType: type.contentType };
+    }
+    if (response.status >= 200 && response.status < 300 && !readable(type.mime)) {
+      controller.abort();
+      return { kind: 'response', status: response.status, text: '', contentType: type.contentType };
+    }
+    if (response.body === null) {
+      return { kind: 'response', status: response.status, text: '', contentType: type.contentType };
+    }
+    const reader = response.body.getReader();
+    const parts: Uint8Array[] = [];
+    let size = 0;
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        size += value.byteLength;
+        if (size > BODY_LIMIT) {
+          await reader.cancel().catch(() => {});
+          return { kind: 'failed', code: 'provider-error' };
+        }
+        parts.push(value);
+      }
+    } catch {
+      return { kind: 'failed', code: timedOut ? 'timeout' : 'offline' };
+    }
+    return {
+      kind: 'response',
+      status: response.status,
+      text: response.status >= 200 && response.status < 300 ? decode(Buffer.concat(parts, size), type.charset) : '',
+      contentType: type.contentType,
+    };
+  } catch {
+    return { kind: 'failed', code: timedOut ? 'timeout' : 'offline' };
+  } finally {
+    clearTimeout(timer);
+  }
+}

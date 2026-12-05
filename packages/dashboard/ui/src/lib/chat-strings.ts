@@ -87,6 +87,7 @@ export const CHAT = {
    */
   webProvider: 'Search provider',
   webNoKey: 'No key',
+  webNoKeyNeeded: 'No API key needed',
   webRowNoKey: '{provider}, no key. Add it in Web Search settings.',
   webRowUnread: '{provider}, key not read yet',
   webRowRejected: '{provider}, key rejected',
@@ -118,6 +119,7 @@ export const CHAT = {
   crawlerNameNoCredit: 'Crawler, Firecrawl, no credit',
   crawlerOffReads: '{provider} reads pages for Chat.',
   crawlerOffExcerpts: 'Brave gives Chat page excerpts only.',
+  crawlerOffNoReader: 'DuckDuckGo searches and reads approved pages directly.',
   crawlerOffNone: 'Chat cannot read pages.',
   crawlerAddKey: 'Add a Firecrawl key.',
   crawlerNeedKey: 'Add a Firecrawl key in Web Search settings.',

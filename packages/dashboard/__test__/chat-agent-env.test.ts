@@ -430,6 +430,28 @@ describe('session contract', () => {
     expect(typeof meta.agentProfile).toBe('object');
   });
 
+  it('passes a keyless direct reader and the existing ledger environment', () => {
+    const params = chatSessionParams({
+      cwd: '/w',
+      modelId: 'm',
+      webServer: { command: 'n', script: 's' },
+      web: { searchProvider: 'duckduckgo', searchKey: '', fetchProvider: 'direct', fetchKey: '' },
+      skills: { help: 'H', web: 'W' },
+      about: 'A',
+      pluginDir: '/p',
+      ledgerFile: '/l.json',
+    });
+    const servers = params.mcpServers as Array<{ env: Array<{ name: string; value: string }> }>;
+    expect(servers).toHaveLength(1);
+    expect(servers[0]!.env.slice(0, 5).map((entry) => entry.value)).toEqual([
+      'duckduckgo',
+      '',
+      'direct',
+      '',
+      '/l.json',
+    ]);
+  });
+
   it('with no provider the web server is still attached and answers "none"', () => {
     const params = chatSessionParams({
       cwd: '/w',
@@ -444,6 +466,40 @@ describe('session contract', () => {
     const servers = params.mcpServers as Array<{ env: Array<{ name: string; value: string }> }>;
     expect(servers).toHaveLength(1);
     expect(servers[0]!.env.slice(0, 4).map((e) => e.value)).toEqual(['none', '', 'none', '']);
+  });
+
+  it('the Work session gets the keyless web server with its ledger, alongside optional Gmail', () => {
+    const params = workSessionParams({
+      cwd: '/proj',
+      modelId: 'm',
+      guardDir: '/r/work-guard',
+      pluginDirs: [],
+      about: 'A',
+      helpSkill: null,
+      web: {
+        server: { command: '/app/exe', script: '/app/web/server.js' },
+        config: { searchProvider: 'duckduckgo', searchKey: '', fetchProvider: 'direct', fetchKey: '' },
+        ledgerFile: '/r/web-ledger/work.json',
+        extraCaCerts: '/ca.pem',
+      },
+    });
+    expect(params.mcpServers).toEqual([
+      {
+        name: 'mlx_web',
+        command: '/app/exe',
+        args: ['/app/web/server.js'],
+        env: [
+          { name: 'MLX_WEB_SEARCH_PROVIDER', value: 'duckduckgo' },
+          { name: 'MLX_WEB_SEARCH_KEY', value: '' },
+          { name: 'MLX_WEB_FETCH_PROVIDER', value: 'direct' },
+          { name: 'MLX_WEB_FETCH_KEY', value: '' },
+          { name: 'MLX_WEB_LEDGER', value: '/r/web-ledger/work.json' },
+          { name: 'NODE_NO_WARNINGS', value: '1' },
+          { name: 'ELECTRON_RUN_AS_NODE', value: '1' },
+          { name: 'NODE_EXTRA_CA_CERTS', value: '/ca.pem' },
+        ],
+      },
+    ]);
   });
 
   it('the Work session sends the rules, the guard and only the given plugin dirs, and no MCP server; questions on', () => {

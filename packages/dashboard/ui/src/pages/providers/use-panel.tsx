@@ -2,7 +2,6 @@ import type { ReactElement } from 'react';
 
 import { LiveLabel } from '../../components/arc-x/live-label/live-label';
 import { OptionList, type OptionItem } from '../../components/arc-x/option-list/option-list';
-import { Panel } from '../../components/arc-x/panel/panel';
 import { ProofLine } from '../../components/arc-x/proof-line/proof-line';
 import { Rule } from '../../components/arc-x/rule/rule';
 import { SwapText } from '../../components/arc-x/swap-text/swap-text';
@@ -22,6 +21,7 @@ import {
   SEARCH_IDS,
   skillsForWork,
 } from '../../lib/providers-view';
+import { PageSection } from '../../shell/page';
 
 const OFF = 'off';
 
@@ -81,12 +81,12 @@ export function UsePanel({ data, selecting, locked, lockedReason, progress, onSe
       note: roleWords(p!.id),
       trailing: (
         <>
-          {checkBadge(p!.check)}
-          <span>{skillsForWork(p!)}</span>
+          {p!.auth === 'none' ? null : checkBadge(p!.check)}
+          <span>{p!.auth === 'none' ? PROVIDERS.noKeyNeeded : skillsForWork(p!)}</span>
         </>
       ),
       working,
-      workingLabel: PROVIDERS.installing,
+      workingLabel: p!.auth === 'none' ? PROVIDERS.selecting : PROVIDERS.installing,
       disabledReason: lockedReason,
     };
   });
@@ -142,18 +142,15 @@ export function UsePanel({ data, selecting, locked, lockedReason, progress, onSe
     progress !== null && progress.area === area ? (
       <ProofLine
         key={progress.text}
-        kind={progress.names.length > 0 ? 'installed' : 'removed'}
+        kind={progress.names.length === 0 && progress.text === PROVIDERS.offStatus ? 'removed' : 'installed'}
         text={progress.text}
         chips={progress.names}
       />
     ) : null;
 
   return (
-    <Panel title={PROVIDERS.use}>
+    <PageSection title={PROVIDERS.use} description={PROVIDERS.searchDescription}>
       <div className="grid gap-2">
-        <p className="m-0 text-caption font-medium text-secondary uppercase">
-          {PROVIDERS.searchProvider} · {PROVIDERS.oneAtATime}
-        </p>
         {options.length === 0 ? (
           <p className="m-0 text-body text-secondary">{PROVIDERS.noneConfigured}</p>
         ) : (
@@ -167,9 +164,8 @@ export function UsePanel({ data, selecting, locked, lockedReason, progress, onSe
         )}
         {proof('search')}
         <Rule className="my-2" />
-        <p className="m-0 text-caption font-medium text-secondary uppercase">
-          {PROVIDERS.crawler} · {PROVIDERS.oneAtATime}
-        </p>
+        <h3 className="m-0 text-strong font-medium text-foreground">{PROVIDERS.crawler}</h3>
+        <p className="m-0 text-caption text-secondary">{PROVIDERS.crawlerDescription}</p>
         {crawler.length === 0 ? (
           <p className="m-0 text-body text-secondary">{PROVIDERS.firecrawlNoKey}</p>
         ) : (
@@ -189,6 +185,6 @@ export function UsePanel({ data, selecting, locked, lockedReason, progress, onSe
         ) : null}
         {proof('firecrawl')}
       </div>
-    </Panel>
+    </PageSection>
   );
 }

@@ -110,7 +110,8 @@ function ChatHero({ model, providers, onStarter }: Pick<NewScreenProps, 'model' 
 }
 
 function WorkHero({ providers, onStarter, noFolder }: Pick<NewScreenProps, 'providers' | 'onStarter' | 'noFolder'>) {
-  const keyShared = providers !== null && (providers.search !== null || providers.firecrawl);
+  const keyShared =
+    providers !== null && ((providers.search !== null && providers.search !== 'duckduckgo') || providers.firecrawl);
   const none = noFolder ?? null;
   return (
     <div className="grid justify-items-center gap-4 text-center">

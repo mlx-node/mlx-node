@@ -7,9 +7,11 @@
 
 import { braveFetch, braveSearch } from './adapters/brave.js';
 import { deepseekFetch, deepseekSearch } from './adapters/deepseek.js';
+import { directFetch } from './adapters/direct.js';
+import { duckduckgoSearch } from './adapters/duckduckgo.js';
 import { exaFetch, exaSearch } from './adapters/exa.js';
 import { firecrawlFetch } from './adapters/firecrawl.js';
-import { type AdapterContext, PROVIDER_ORIGINS, type SearchArgs } from './http.js';
+import { type AdapterContext, httpDirectText, PROVIDER_ORIGINS, type SearchArgs } from './http.js';
 import { ledgerAllows, readLedgerFile } from './ledger-file.js';
 import { PAGE_MAX_CHARS, redactKeys } from './normalize.js';
 import { formatErrorText, type WebFetchProvider, type WebSearchProvider } from './result-text.js';
@@ -46,7 +48,7 @@ export const TOOL_DEFINITIONS = [
       additionalProperties: false,
       required: ['url'],
       properties: {
-        url: { type: 'string', maxLength: 2048, description: 'Full https address' },
+        url: { type: 'string', maxLength: 2048, description: 'Full http or https address from search results' },
         offset: {
           type: 'integer',
           minimum: 0,
@@ -73,8 +75,8 @@ export interface WebConfig {
   ledgerFile: string;
 }
 
-const SEARCH_IDS: readonly string[] = ['exa', 'deepseek', 'brave'];
-const FETCH_IDS: readonly string[] = ['exa', 'deepseek', 'brave', 'firecrawl'];
+const SEARCH_IDS: readonly string[] = ['duckduckgo', 'exa', 'deepseek', 'brave'];
+const FETCH_IDS: readonly string[] = ['direct', 'exa', 'deepseek', 'brave', 'firecrawl'];
 
 /** The five `MLX_WEB_*` variables; an unknown provider reads as `none`. */
 export function readWebConfig(env: NodeJS.ProcessEnv): WebConfig {
@@ -169,11 +171,12 @@ export function scrubKeys(text: string, keys: readonly string[]): string {
   return redactKeys(text, keys);
 }
 
-/** Where the provider calls go. Production uses the fixed provider origins; tests pass loopback fakes. */
 export interface WebDeps {
   fetch: typeof fetch;
-  baseUrls: Readonly<Record<WebFetchProvider, string>>;
+  baseUrls: Readonly<Record<WebSearchProvider | 'firecrawl', string>>;
   now: () => number;
+  /** A fake direct request in tests; production leaves this unset. */
+  directRequest?: AdapterContext['directRequest'];
 }
 
 export const PRODUCTION_DEPS: WebDeps = {
@@ -183,6 +186,7 @@ export const PRODUCTION_DEPS: WebDeps = {
 };
 
 const SEARCH: Readonly<Record<WebSearchProvider, (args: SearchArgs, ctx: AdapterContext) => Promise<string>>> = {
+  duckduckgo: duckduckgoSearch,
   exa: exaSearch,
   deepseek: deepseekSearch,
   brave: braveSearch,
@@ -194,6 +198,7 @@ const FETCH: Readonly<Record<WebFetchProvider, (url: string, ctx: AdapterContext
     deepseek: deepseekFetch,
     brave: braveFetch,
     firecrawl: firecrawlFetch,
+    direct: directFetch,
   };
 
 export class WebTools {
@@ -216,32 +221,37 @@ export class WebTools {
       const provider = this.config.searchProvider;
       const parsed = searchArgs(args);
       if (parsed === null) return formatErrorText('bad-request', provider);
-      if (provider === 'none' || this.config.searchKey === '') return notConfigured();
+      if (provider === 'none' || (provider !== 'duckduckgo' && this.config.searchKey === '')) return notConfigured();
       const ctx = this.context(provider, this.config.searchKey);
       return this.run(provider, () => SEARCH[provider](parsed, ctx));
     }
     const provider = this.config.fetchProvider;
     const parsed = fetchArgs(args);
     if (parsed === null) return formatErrorText('bad-request', provider);
-    if (provider === 'none' || this.config.fetchKey === '') return notConfigured();
+    if (provider === 'none' || (provider !== 'direct' && this.config.fetchKey === '')) return notConfigured();
+    if (provider === 'direct' && this.config.searchProvider !== 'duckduckgo') return notConfigured();
     if (!fetchAllowed(parsed.url)) return formatErrorText('blocked', provider);
     if (!ledgerAllows(readLedgerFile(this.config.ledgerFile), parsed.url)) return formatErrorText('blocked', provider);
     const ctx = this.context(provider, this.config.fetchKey);
     return this.run(provider, () => FETCH[provider](parsed.url, ctx, parsed.offset));
   }
 
-  private context(provider: WebFetchProvider, key: string): AdapterContext {
+  private context(provider: WebSearchProvider | 'firecrawl' | 'direct', key: string): AdapterContext {
     return {
-      baseUrl: this.deps.baseUrls[provider],
+      baseUrl: provider === 'direct' ? '' : this.deps.baseUrls[provider],
       key,
       fetch: this.deps.fetch,
       now: this.deps.now,
       keys: [this.config.searchKey, this.config.fetchKey],
+      directRequest: provider === 'direct' ? (this.deps.directRequest ?? httpDirectText) : undefined,
     };
   }
 
   /** One provider call: at most {@link MAX_CALLS_IN_FLIGHT} at a time, any throw a `provider-error`. */
-  private async run(provider: WebFetchProvider, request: () => Promise<string>): Promise<string> {
+  private async run(
+    provider: WebSearchProvider | 'firecrawl' | 'direct',
+    request: () => Promise<string>,
+  ): Promise<string> {
     if (this.inFlight >= MAX_CALLS_IN_FLIGHT) return formatErrorText('rate-limited', provider);
     this.inFlight += 1;
     try {

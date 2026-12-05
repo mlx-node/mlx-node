@@ -4,8 +4,8 @@
  * keeps a byte-equal copy.
  */
 
-export type WebSearchProvider = 'exa' | 'deepseek' | 'brave';
-export type WebFetchProvider = WebSearchProvider | 'firecrawl';
+export type WebSearchProvider = 'duckduckgo' | 'exa' | 'deepseek' | 'brave';
+export type WebFetchProvider = Exclude<WebSearchProvider, 'duckduckgo'> | 'firecrawl' | 'direct';
 
 export const WEB_ERROR_CODES = [
   'not-configured',
@@ -24,7 +24,7 @@ export type WebErrorCode = (typeof WEB_ERROR_CODES)[number];
 /** The fixed sentence the model reads after each error code. Provider bodies are never passed through. */
 export const WEB_ERROR_SENTENCES: Readonly<Record<WebErrorCode, string>> = {
   'not-configured':
-    'Web search is off in this app. Answer from what you know and tell the user to add a search provider on the Web Search page.',
+    'The requested web tool is not configured. Check the search provider and page reader on the Web Search page. With DuckDuckGo and the crawler off, approved result pages are read directly. Answer from what you know.',
   'key-rejected':
     'The search provider rejected the API key. Tell the user to check the key on the Web Search page. Do not call the tool again.',
   'no-credit': 'The search provider account has no credit left. Tell the user. Do not call the tool again.',
@@ -37,8 +37,8 @@ export const WEB_ERROR_SENTENCES: Readonly<Record<WebErrorCode, string>> = {
   'provider-error': 'The search provider failed. Answer from what you know and say that the search failed.',
 };
 
-const SEARCH_PROVIDERS: readonly string[] = ['exa', 'deepseek', 'brave'];
-const FETCH_PROVIDERS: readonly string[] = ['exa', 'deepseek', 'brave', 'firecrawl'];
+const SEARCH_PROVIDERS: readonly string[] = ['duckduckgo', 'exa', 'deepseek', 'brave'];
+const FETCH_PROVIDERS: readonly string[] = ['direct', 'exa', 'deepseek', 'brave', 'firecrawl'];
 
 export interface WebSearchItem {
   /** 1-based, no gap. */
@@ -49,6 +49,8 @@ export interface WebSearchItem {
   date: string | null;
   snippet: string;
 }
+
+export type WebErrorProvider = WebSearchProvider | 'firecrawl' | 'direct' | 'none';
 
 export type WebResult =
   | { kind: 'search'; provider: WebSearchProvider; results: WebSearchItem[] }
@@ -63,7 +65,7 @@ export type WebResult =
       part: PagePart | null;
       text: string;
     }
-  | { kind: 'error'; code: WebErrorCode; provider: WebFetchProvider | 'none'; sentence: string };
+  | { kind: 'error'; code: WebErrorCode; provider: WebErrorProvider; sentence: string };
 
 /** Characters `start` to `end` of a page of `total`, counted on the cleaned text. */
 export interface PagePart {
@@ -120,7 +122,7 @@ export function formatPageText(
   return `${head.join('\n')}\n\n${page.text}`;
 }
 
-export function formatErrorText(code: WebErrorCode, provider: WebFetchProvider | 'none'): string {
+export function formatErrorText(code: WebErrorCode, provider: WebErrorProvider): string {
   return `WEB_ERROR ${code} ${provider}\n${WEB_ERROR_SENTENCES[code]}`;
 }
 
@@ -248,11 +250,11 @@ export function parseWebResultText(text: string): WebResult | null {
     const code = words[1]!;
     const provider = words[2]!;
     if (!(WEB_ERROR_CODES as readonly string[]).includes(code)) return null;
-    if (provider !== 'none' && !FETCH_PROVIDERS.includes(provider)) return null;
+    if (provider !== 'none' && !SEARCH_PROVIDERS.includes(provider) && !FETCH_PROVIDERS.includes(provider)) return null;
     return {
       kind: 'error',
       code: code as WebErrorCode,
-      provider: provider as WebFetchProvider | 'none',
+      provider: provider as WebErrorProvider,
       sentence: rest,
     };
   }

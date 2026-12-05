@@ -1,0 +1,576 @@
+/** Bounded HTML-to-text reading for the keyless page reader. No markup is executed and no subresource is loaded. */
+
+import { fetchAllowed } from './url-policy.js';
+
+const ENTITIES: Readonly<Record<string, string>> = {
+  amp: '&',
+  apos: "'",
+  gt: '>',
+  lt: '<',
+  nbsp: ' ',
+  quot: '"',
+  copy: '©',
+  reg: '®',
+  hellip: '…',
+  middot: '·',
+  ndash: '–',
+  mdash: '—',
+  laquo: '«',
+  raquo: '»',
+  lsquo: '‘',
+  rsquo: '’',
+  ldquo: '“',
+  rdquo: '”',
+  trade: '™',
+  times: '×',
+  divide: '÷',
+  deg: '°',
+  plusmn: '±',
+  micro: 'µ',
+  bull: '•',
+  dagger: '†',
+  Dagger: '‡',
+  permil: '‰',
+  prime: '′',
+  Prime: '″',
+  euro: '€',
+  pound: '£',
+  yen: '¥',
+  cent: '¢',
+  sect: '§',
+  para: '¶',
+};
+
+function asciiSpace(code: number): boolean {
+  return code === 0x20 || code === 0x09 || code === 0x0a || code === 0x0d || code === 0x0c;
+}
+
+function nameChar(code: number): boolean {
+  return (
+    (code >= 0x61 && code <= 0x7a) ||
+    (code >= 0x41 && code <= 0x5a) ||
+    (code >= 0x30 && code <= 0x39) ||
+    code === 0x2d ||
+    code === 0x5f ||
+    code === 0x3a
+  );
+}
+
+interface Tag {
+  name: string;
+  literal: boolean;
+  closing: boolean;
+  end: number;
+  attributes: ReadonlyMap<string, string>;
+}
+
+const EMPTY_ATTRIBUTES: ReadonlyMap<string, string> = new Map();
+
+function tagAt(html: string, start: number, literal: boolean): Tag | null {
+  let at = start + 1;
+  const closing = html.charCodeAt(at) === 0x2f;
+  if (closing) at += 1;
+  const nameStart = at;
+  while (at < html.length && nameChar(html.charCodeAt(at))) at += 1;
+  if (at === nameStart) {
+    return literal
+      ? { name: '', literal: true, closing, end: at + (closing ? 1 : 0), attributes: EMPTY_ATTRIBUTES }
+      : null;
+  }
+  const name = html.slice(nameStart, at).toLowerCase();
+  const attributes = new Map<string, string>();
+  while (at < html.length) {
+    while (at < html.length && asciiSpace(html.charCodeAt(at))) at += 1;
+    if (html.charCodeAt(at) === 0x3e) return { name, literal: false, closing, end: at + 1, attributes };
+    if (html.charCodeAt(at) === 0x2f && html.charCodeAt(at + 1) === 0x3e) {
+      return { name, literal: false, closing, end: at + 2, attributes };
+    }
+    const keyStart = at;
+    while (at < html.length) {
+      const code = html.charCodeAt(at);
+      if (asciiSpace(code) || code === 0x3d || code === 0x3e || code === 0x2f) break;
+      if (code === 0x3c) return null;
+      at += 1;
+    }
+    if (at === keyStart) {
+      at += 1;
+      continue;
+    }
+    const key = html.slice(keyStart, at).toLowerCase();
+    while (at < html.length && asciiSpace(html.charCodeAt(at))) at += 1;
+    let value = '';
+    if (html.charCodeAt(at) === 0x3d) {
+      at += 1;
+      while (at < html.length && asciiSpace(html.charCodeAt(at))) at += 1;
+      const quote = html.charCodeAt(at);
+      const valueStart = at + (quote === 0x22 || quote === 0x27 ? 1 : 0);
+      at = valueStart;
+      if (quote === 0x22 || quote === 0x27) {
+        while (at < html.length && html.charCodeAt(at) !== quote) at += 1;
+        value = html.slice(valueStart, at);
+        if (at < html.length) at += 1;
+      } else {
+        while (at < html.length && !asciiSpace(html.charCodeAt(at)) && html.charCodeAt(at) !== 0x3e) at += 1;
+        value = html.slice(valueStart, at);
+      }
+    }
+    if (!attributes.has(key)) attributes.set(key, value);
+  }
+  return null;
+}
+
+function rawTextEnd(html: string, from: number, name: string): number {
+  let at = from;
+  while (at < html.length) {
+    const open = html.indexOf('</', at);
+    if (open === -1) return html.length;
+    let matches = true;
+    for (let i = 0; i < name.length; i++) {
+      const code = html.charCodeAt(open + 2 + i);
+      if ((code >= 0x41 && code <= 0x5a ? code + 0x20 : code) !== name.charCodeAt(i)) {
+        matches = false;
+        break;
+      }
+    }
+    if (
+      matches &&
+      (asciiSpace(html.charCodeAt(open + 2 + name.length)) || html.charCodeAt(open + 2 + name.length) === 0x3e)
+    ) {
+      return open;
+    }
+    at = open + 2;
+  }
+  return html.length;
+}
+
+function entityCodePoint(text: string): number | null {
+  const hex = text[0] === 'x' || text[0] === 'X';
+  const digits = text.slice(hex ? 1 : 0);
+  if (digits === '' || digits.length > 7) return null;
+  let value = 0;
+  for (let i = 0; i < digits.length; i++) {
+    const code = digits.charCodeAt(i);
+    const digit =
+      code >= 0x30 && code <= 0x39
+        ? code - 0x30
+        : hex && code >= 0x61 && code <= 0x66
+          ? code - 0x61 + 10
+          : hex && code >= 0x41 && code <= 0x46
+            ? code - 0x41 + 10
+            : -1;
+    if (digit < 0) return null;
+    value = value * (hex ? 16 : 10) + digit;
+    if (value > 0x10ffff) return null;
+  }
+  if (value === 0 || (value >= 0xd800 && value <= 0xdfff)) return 0xfffd;
+  return value;
+}
+
+export function decodeHtmlEntities(text: string): string {
+  let out = '';
+  let copied = 0;
+  let at = 0;
+  while (at < text.length) {
+    const amp = text.indexOf('&', at);
+    if (amp === -1) break;
+    const last = Math.min(text.length, amp + 33);
+    let semi = amp + 1;
+    while (semi < last && text.charCodeAt(semi) !== 0x3b) semi += 1;
+    if (semi === last) {
+      at = amp + 1;
+      continue;
+    }
+    const name = text.slice(amp + 1, semi);
+    let decoded: string | undefined;
+    if (name[0] === '#') {
+      const point = entityCodePoint(name.slice(1));
+      if (point !== null) decoded = String.fromCodePoint(point);
+    } else decoded = ENTITIES[name];
+    if (decoded === undefined) {
+      at = amp + 1;
+      continue;
+    }
+    out += text.slice(copied, amp) + decoded;
+    copied = semi + 1;
+    at = copied;
+  }
+  return out + text.slice(copied);
+}
+
+const SKIP = new Set([
+  'script',
+  'style',
+  'noscript',
+  'template',
+  'svg',
+  'canvas',
+  'iframe',
+  'object',
+  'embed',
+  'form',
+  'nav',
+  'footer',
+]);
+const VOID = new Set([
+  'area',
+  'base',
+  'br',
+  'col',
+  'embed',
+  'hr',
+  'img',
+  'input',
+  'link',
+  'meta',
+  'param',
+  'source',
+  'track',
+  'wbr',
+]);
+const BREAK = new Set([
+  'address',
+  'article',
+  'aside',
+  'blockquote',
+  'dd',
+  'details',
+  'dialog',
+  'div',
+  'dl',
+  'dt',
+  'figcaption',
+  'figure',
+  'h1',
+  'h2',
+  'h3',
+  'h4',
+  'h5',
+  'h6',
+  'header',
+  'hgroup',
+  'hr',
+  'li',
+  'main',
+  'ol',
+  'p',
+  'pre',
+  'section',
+  'table',
+  'tbody',
+  'tfoot',
+  'thead',
+  'tr',
+  'ul',
+]);
+const HEADING = new Set(['h1', 'h2', 'h3', 'h4', 'h5', 'h6']);
+
+function linkAddress(href: string, base?: string): string | null {
+  if (base === undefined) return null;
+  try {
+    const url = new URL(decodeHtmlEntities(href), base);
+    url.hash = '';
+    const address = url.href;
+    return fetchAllowed(address) ? address : null;
+  } catch {
+    return null;
+  }
+}
+
+interface OpenLink {
+  address: string;
+  start: number;
+  closed: boolean;
+  cancelled: boolean;
+}
+
+class Blocks {
+  text = '';
+  private block = '';
+  private pre = false;
+  private preText = '';
+  private mark = '';
+  private code = 0;
+  private anchors: Array<OpenLink | null> = [];
+  private blockLinks: OpenLink[] = [];
+  private currentLink: OpenLink | null = null;
+  private readonly base?: string;
+
+  constructor(base?: string) {
+    this.base = base;
+  }
+
+  begin(name: string): void {
+    if (name === 'code') {
+      if (this.currentLink !== null) this.currentLink.cancelled = true;
+      this.code += 1;
+    }
+    if (name === 'br') {
+      if (this.pre) this.preText += '\n';
+      else this.block += '\n';
+      return;
+    }
+    if (BREAK.has(name)) this.end();
+    if (name === 'pre') {
+      this.pre = true;
+      this.preText = '';
+    } else if (HEADING.has(name)) this.mark = `${'#'.repeat(Number(name[1]))} `;
+    else if (name === 'li') this.mark = '- ';
+  }
+
+  openLink(tag: Tag): void {
+    if (tag.name !== 'a') return;
+    const address = this.pre || this.code > 0 ? null : linkAddress(tag.attributes.get('href') ?? '', this.base);
+    if (address === null) {
+      this.anchors.push(null);
+      return;
+    }
+    if (this.currentLink !== null) this.currentLink.cancelled = true;
+    const link = { address, start: this.block.length, closed: false, cancelled: false };
+    this.block += '[';
+    this.anchors.push(link);
+    this.blockLinks.push(link);
+    this.currentLink = link;
+  }
+
+  closeLink(name: string): void {
+    if (name !== 'a') return;
+    const link = this.anchors.pop();
+    if (link === null || link === undefined) return;
+    if (!link.closed && !link.cancelled) {
+      this.block += `](${link.address})`;
+      link.closed = true;
+    }
+    if (this.currentLink === link) this.currentLink = null;
+  }
+
+  finish(name: string): void {
+    if (name === 'code') this.code = Math.max(0, this.code - 1);
+    if (name === 'pre') {
+      this.end();
+      const code = this.preText.trim();
+      if (code !== '') this.append(code);
+      this.pre = false;
+      this.preText = '';
+    } else if (BREAK.has(name)) this.end();
+    else if (name === 'td' || name === 'th') this.block += ' | ';
+  }
+
+  add(raw: string): void {
+    const decoded = decodeHtmlEntities(raw);
+    if (this.pre) this.preText += decoded;
+    else this.block += decoded.replace(/\s+/gu, ' ');
+  }
+
+  end(): void {
+    let copied = 0;
+    let cleaned = '';
+    for (const link of this.blockLinks) {
+      if (link.closed && !link.cancelled) continue;
+      cleaned += this.block.slice(copied, link.start);
+      copied = link.start + 1;
+      link.cancelled = true;
+    }
+    if (copied > 0) this.block = cleaned + this.block.slice(copied);
+    this.blockLinks = [];
+    this.currentLink = null;
+    this.anchors = [];
+    this.code = 0;
+    const block = this.block.replace(/\s+/gu, ' ').trim();
+    if (block !== '') this.append(`${this.mark}${block}`);
+    this.block = '';
+    this.mark = '';
+  }
+
+  private append(text: string): void {
+    if (this.text !== '') this.text += '\n\n';
+    this.text += text;
+  }
+}
+
+const MAX_HTML_WORK = 120_000;
+
+interface Work {
+  used: number;
+}
+
+function spend(work: Work): boolean {
+  work.used += 1;
+  return work.used <= MAX_HTML_WORK;
+}
+
+interface Container {
+  name: string;
+  role: boolean;
+  start: number;
+  end: number;
+}
+
+function containers(html: string, work: Work): Container[] {
+  const found: Container[] = [];
+  let level = 0;
+  let at = 0;
+  while (at < html.length && spend(work)) {
+    const start = html.indexOf('<', at);
+    if (start === -1) break;
+    if (html.startsWith('<!--', start)) {
+      const end = html.indexOf('-->', start + 4);
+      at = end === -1 ? html.length : end + 3;
+      continue;
+    }
+    if (html.startsWith('<!', start) || html.startsWith('<?', start)) {
+      const end = html.indexOf('>', start + 2);
+      at = end === -1 ? html.length : end + 1;
+      continue;
+    }
+    const tag = tagAt(html, start, true);
+    if (tag === null || tag.name === '') {
+      at = start + 1;
+      continue;
+    }
+    if (!tag.closing && SKIP.has(tag.name)) {
+      at = matchingClose(html, tag.end, tag.name, level, work)?.end ?? rawTextEnd(html, tag.end, tag.name);
+      continue;
+    }
+    if (tag.closing) level = Math.max(0, level - 1);
+    if (!tag.closing && (tag.name === 'main' || tag.name === 'article' || tag.attributes.get('role') === 'main')) {
+      const container = {
+        name: tag.name,
+        role: tag.attributes.get('role') === 'main',
+        start: tag.end,
+        end: html.length,
+      };
+      found.push(container);
+      const close = matchingClose(html, tag.end, tag.name, level, work);
+      if (close !== null) container.end = close.start;
+    }
+    if (!tag.closing && !VOID.has(tag.name)) level += 1;
+    at = tag.end;
+  }
+  return found;
+}
+
+function matchingClose(
+  html: string,
+  from: number,
+  name: string,
+  baseLevel: number,
+  work: Work,
+): { start: number; end: number } | null {
+  let depth = 1;
+  let level = baseLevel;
+  let at = from;
+  while (at < html.length && spend(work)) {
+    const start = html.indexOf('<', at);
+    if (start === -1) return null;
+    const tag = tagAt(html, start, true);
+    if (tag === null || tag.name === '') {
+      at = start + 1;
+      continue;
+    }
+    if (tag.name === name && !VOID.has(name)) {
+      depth += tag.closing ? -1 : 1;
+      if (depth === 0) return { start, end: tag.end };
+    }
+    if (tag.closing && level === baseLevel) return { start, end: tag.end };
+    if (!tag.closing && SKIP.has(tag.name) && tag.name !== name) {
+      at = matchingClose(html, tag.end, tag.name, level, work)?.end ?? rawTextEnd(html, tag.end, tag.name);
+      continue;
+    }
+    if (tag.closing) level = Math.max(0, level - 1);
+    else if (!VOID.has(tag.name)) level += 1;
+    at = tag.end;
+  }
+  return null;
+}
+
+function scan(html: string, work: Work, range?: Container, base?: string): { title: string; text: string } {
+  const blocks = new Blocks(base);
+  let title = '';
+  let at = range?.start ?? 0;
+  const end = range?.end ?? html.length;
+  while (at < end && spend(work)) {
+    const start = html.indexOf('<', at);
+    if (start === -1 || start >= end) {
+      blocks.add(html.slice(at, end));
+      break;
+    }
+    blocks.add(html.slice(at, start));
+    if (html.startsWith('<!--', start) || html.startsWith('<!', start) || html.startsWith('<?', start)) {
+      const marker = html.startsWith('<!--', start) ? '-->' : '>';
+      const close = html.indexOf(marker, start + 2);
+      at = close === -1 ? end : close + marker.length;
+      continue;
+    }
+    const tag = tagAt(html, start, true);
+    if (tag === null) {
+      at = start + 1;
+      continue;
+    }
+    if (tag.literal) {
+      blocks.add(html.slice(start, tag.end));
+      at = tag.end;
+      continue;
+    }
+    if (!tag.closing && tag.name === 'title') {
+      const close = rawTextEnd(html, tag.end, 'title');
+      title = decodeHtmlEntities(html.slice(tag.end, close)).replace(/\s+/gu, ' ').trim();
+      at = close;
+      continue;
+    }
+    if (SKIP.has(tag.name)) {
+      if (!tag.closing) {
+        const close = matchingClose(html, tag.end, tag.name, 0, work);
+        at = close?.end ?? rawTextEnd(html, tag.end, tag.name);
+      } else at = tag.end;
+      continue;
+    }
+    if (!tag.closing && !VOID.has(tag.name)) blocks.openLink(tag);
+    if (!tag.closing) blocks.begin(tag.name);
+    else blocks.closeLink(tag.name);
+    if (tag.closing) blocks.finish(tag.name);
+    at = tag.end;
+  }
+  blocks.end();
+  return { title, text: blocks.text.trim() };
+}
+
+function documentTitle(html: string): string {
+  const start = html.search(/<title(?:\s|>)/i);
+  if (start === -1) return '';
+  const open = html.indexOf('>', start);
+  if (open === -1) return '';
+  const close = rawTextEnd(html, open + 1, 'title');
+  return decodeHtmlEntities(html.slice(open + 1, close))
+    .replace(/\s+/gu, ' ')
+    .trim();
+}
+
+export function htmlText(html: string, base?: string): { title: string; text: string } {
+  const work = { used: 0 };
+  const regions = containers(html, work);
+  const chosen =
+    regions.find((region) => region.name === 'main' || region.role) ??
+    regions.find((region) => region.name === 'article');
+  const content = scan(html, work, chosen, base);
+  return { title: documentTitle(html) || content.title, text: content.text };
+}
+
+export function readableText(body: string, contentType: string, base?: string): { title: string; text: string } | null {
+  const type = contentType.split(';', 1)[0]!.trim().toLowerCase();
+  if (
+    type === 'text/html' ||
+    type === 'application/xhtml+xml' ||
+    (type === '' && /^\s*(?:<!doctype\s+html|<html[\s>])/i.test(body))
+  ) {
+    return htmlText(body, base);
+  }
+  if (
+    type === 'text/plain' ||
+    type === 'text/markdown' ||
+    type === 'text/x-markdown' ||
+    type === 'application/markdown' ||
+    type === 'application/x-markdown'
+  )
+    return { title: '', text: body };
+  return null;
+}

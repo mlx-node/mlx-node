@@ -233,6 +233,7 @@ import {
   workGuardManifest,
   workGuardName,
   workSessionParams,
+  workWebEnabled,
 } from './profiles.js';
 import {
   questionInteraction,
@@ -667,7 +668,7 @@ export interface AgentHostOptions {
   chatSkills?: ChatPromptSkills;
   /** The machine facts of the About block; read from `node:os` once when absent. */
   machine?: MachineFacts;
-  /** Chat: how the agent starts the web tool server. */
+  /** How the agent starts `mlx_web`; Work uses it only for the keyless direct provider. */
   webServer?: { command: string; script: string };
   /** Gmail: whether a session of this mode gets `mlx_gmail`, its token file, and a fresh token before a start. */
   gmail?: GmailSource;
@@ -890,7 +891,7 @@ interface HostSession {
   /** A turn waits on the load in flight: a soft `session/load` sent after that gets the hard deadline as it goes. */
   loadHard: boolean;
   ledger: AddressLedger;
-  /** Chat: where the host keeps `ledger` for this session's `mlx_web` server; null in Work. */
+  /** Where the host keeps the session's address ledger for its `mlx_web` server. */
   ledgerFile: string | null;
   /** The last write of `ledgerFile` failed: the file may miss members, so the next permission request writes it. */
   ledgerDirty: boolean;
@@ -1031,7 +1032,7 @@ export interface LoadInput {
   modelId: string;
   /** Work: the folder from the session's summary, checked by the caller. */
   cwd?: string;
-  /** The conversation's disk entries: they seed the Chat address ledger. */
+  /** The conversation's disk entries seed its address ledger in either mode. */
   entries?: readonly TranscriptEntry[];
   /** The conversation's thinking level, set in the agent before a prompt; absent: the model's default. */
   thinking?: ThinkingLevel;
@@ -2514,10 +2515,10 @@ export class AgentHost {
     return { done };
   }
 
-  /** Chat: the address ledger again from the entries a rewind kept: the cut part's addresses are no longer allowed. */
+  /** The address ledger again from the entries a rewind kept: the cut part's addresses are no longer allowed. */
   rebuildLedger(sessionId: string, entries: readonly TranscriptEntry[]): void {
     const session = this.sessions.get(sessionId);
-    if (this.mode !== 'chat' || session === undefined) return;
+    if (session === undefined) return;
     session.ledger = new AddressLedger();
     session.mailRead = false;
     this.seedLedger(session, entries);
@@ -3018,9 +3019,9 @@ export class AgentHost {
     if (session !== undefined) removeLedgerFile(session.ledgerFile);
   }
 
-  /** Chat: a new ledger file path; the file is written before the session's `mlx_web` can start. */
+  /** A new ledger file path; the file is written before the session's `mlx_web` can start. */
   private newLedgerFile(): string | null {
-    return this.mode === 'chat' ? join(this.opts.paths.webLedger, `${randomUUID()}.json`) : null;
+    return join(this.opts.paths.webLedger, `${randomUUID()}.json`);
   }
 
   /**
@@ -3033,7 +3034,7 @@ export class AgentHost {
   }
 
   private seedLedger(session: HostSession, entries: readonly TranscriptEntry[] | undefined): void {
-    if (this.mode !== 'chat' || entries === undefined) return;
+    if (entries === undefined) return;
     if (entriesReadMail(entries)) session.mailRead = true;
     for (const entry of entries) {
       if (entry.kind === 'user') session.ledger.addUserText(entry.text);
@@ -3062,7 +3063,7 @@ export class AgentHost {
   }
 
   private sessionWeb(): ChatWebEnv {
-    return this.mode === 'chat' ? this.opts.providers.chatWeb() : NO_WEB;
+    return this.opts.providers.chatWeb();
   }
 
   /** `mlx_gmail` for a session that starts or loads now, with a new key, or null while Gmail is off for this mode. */
@@ -3106,6 +3107,7 @@ export class AgentHost {
     if (this.mode === 'work') {
       const pluginDirs = this.opts.providers.workPluginDirs();
       const help = join(this.opts.paths.plugins, HELP_SKILL_BUNDLE);
+      const server = this.opts.webServer;
       return workSessionParams({
         cwd,
         modelId,
@@ -3113,6 +3115,10 @@ export class AgentHost {
         pluginDirs,
         about,
         helpSkill: pluginDirs.includes(help) ? join(help, ...HELP_SKILL_FILE.split('/')) : null,
+        web:
+          server !== undefined && ledgerFile !== null && workWebEnabled(web)
+            ? { server, config: web, ledgerFile, extraCaCerts: this.opts.extraCaCerts }
+            : null,
         gmail,
       });
     }
@@ -3147,7 +3153,7 @@ export class AgentHost {
     soft = false,
   ): Promise<GuardResult> {
     let mcpReady = false;
-    if (this.mode === 'chat') mcpReady = await this.waitReady(session.id, sessionServers(session));
+    mcpReady = await this.waitReady(session.id, sessionServers(session, this.mode));
     let info: SessionInfoFacts | null = null;
     try {
       const params = { sessionId: session.id };
@@ -3168,7 +3174,7 @@ export class AgentHost {
       reply,
       info,
       mcpReady,
-      mcpServers: sessionServers(session).length,
+      mcpServers: sessionServers(session, this.mode).length,
       requestedModelId: modelId,
       cwd: session.cwd,
     });
@@ -3465,10 +3471,8 @@ export class AgentHost {
     if (running.embeddedContext !== true && resources) {
       return unsent({ failure: 'agent-incompatible' });
     }
-    if (this.mode === 'chat') {
-      session.ledger.addUserText(text);
-      this.saveLedger(session);
-    }
+    session.ledger.addUserText(text);
+    this.saveLedger(session);
     turn.abort = null;
     turn.phase = 'running';
     this.emitTurn(session);
@@ -4532,18 +4536,16 @@ export class AgentHost {
       this.endWake(session, { turnId: wake.turnId, outcome });
     }
     if (this.mode === 'work') this.checkPrinted(session, line.update);
-    if (this.mode === 'chat') {
-      const result = readWebToolResult(line.update);
-      if (result !== null) {
-        const before = session.ledger.size;
-        applyWebResult(result, {
-          ledger: session.ledger,
-          onKeyCheck: (provider, check) =>
-            this.opts.providers.markKeyCheck(provider, check, keyOf(session.web, provider)),
-        });
-        if (session.ledger.size !== before || session.ledgerDirty) this.saveLedger(session);
-        this.opts.listener?.onWebResult?.(session.id, result);
-      }
+    const result = readWebToolResult(line.update);
+    if (result !== null) {
+      const before = session.ledger.size;
+      applyWebResult(result, {
+        ledger: session.ledger,
+        onKeyCheck: (provider, check) =>
+          this.opts.providers.markKeyCheck(provider, check, keyOf(session.web, provider)),
+      });
+      if (session.ledger.size !== before || session.ledgerDirty) this.saveLedger(session);
+      this.opts.listener?.onWebResult?.(session.id, result);
     }
   }
 
@@ -4562,11 +4564,10 @@ export class AgentHost {
   }
 
   /**
-   * `mlx_web` (or `mlx_gmail`) of a Chat session stopped after it was ready. The agent never restarts it inside the process, so every
-   * later web call of that session would fail: the host goes stale, and the new process gets `mlx_web` back at load.
+   * A session's `mlx_web` or `mlx_gmail` stopped after it was ready: the host restarts before its next use.
    */
   private webServerLost(sessionId: string, name: string): void {
-    if (this.mode !== 'chat' || !sessionServers(this.sessions.get(sessionId)).includes(name)) return;
+    if (!sessionServers(this.sessions.get(sessionId), this.mode).includes(name)) return;
     const ready = this.readyServers.get(sessionId);
     if (ready?.has(name) !== true) return;
     ready.delete(name);
@@ -4622,8 +4623,12 @@ export class AgentHost {
       mailRead: session?.mailRead === true,
       askBeforeWeb: this.opts.gmail?.asksBeforeWeb() ?? true,
       web: {
-        search: web === undefined || web.searchKey === '' ? 'none' : web.searchProvider,
-        fetch: web === undefined || web.fetchKey === '' ? 'none' : web.fetchProvider,
+        search:
+          web === undefined || (web.searchProvider !== 'duckduckgo' && web.searchKey === '')
+            ? 'none'
+            : web.searchProvider,
+        fetch:
+          web === undefined || (web.fetchProvider !== 'direct' && web.fetchKey === '') ? 'none' : web.fetchProvider,
       },
     });
     if (decision.kind === 'approve') {
@@ -5668,9 +5673,11 @@ function keyOf(web: ChatWebEnv, provider: ProviderId): string {
   return '';
 }
 
-/** The MCP servers a Chat session was given: `mlx_web`, and `mlx_gmail` while Gmail was on. */
-function sessionServers(session: HostSession | undefined): string[] {
-  return session?.gmail === true ? [WEB_SERVER_NAME, GMAIL_SERVER_NAME] : [WEB_SERVER_NAME];
+/** The MCP servers a session was given: Work may omit the web server when a keyed provider handles web through skills. */
+function sessionServers(session: HostSession | undefined, mode: ChatMode = 'chat'): string[] {
+  const workWeb = mode === 'work' && session !== undefined && workWebEnabled(session.web);
+  const web = mode === 'chat' || workWeb;
+  return [...(web ? [WEB_SERVER_NAME] : []), ...(session?.gmail === true ? [GMAIL_SERVER_NAME] : [])];
 }
 
 function isWebToolName(name: string): boolean {

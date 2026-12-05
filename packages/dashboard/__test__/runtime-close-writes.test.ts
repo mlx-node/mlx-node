@@ -13,11 +13,11 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vite-plus/test';
 
 import { MemorySecretStore } from '../src/chat/providers/secrets.js';
-import type { ProviderId } from '../src/chat/providers/types.js';
+import type { KeyedProviderId } from '../src/chat/providers/types.js';
 import { createDashboardRuntime } from '../src/runtime.js';
 
 class SlowKeys extends MemorySecretStore {
-  override async get(id: ProviderId): Promise<string | null> {
+  override async get(id: KeyedProviderId): Promise<string | null> {
     await new Promise((resolve) => setTimeout(resolve, 150));
     return super.get(id);
   }

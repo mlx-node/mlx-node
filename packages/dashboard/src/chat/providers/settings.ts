@@ -9,8 +9,9 @@ import { dirname } from 'node:path';
 import { writeFileAtomic } from '../paths.js';
 import type { KeyCheck, ProviderId, SearchProviderId } from './types.js';
 
-export const PROVIDER_IDS: readonly ProviderId[] = ['exa', 'deepseek', 'brave', 'firecrawl'];
-export const SEARCH_PROVIDER_IDS: readonly SearchProviderId[] = ['exa', 'deepseek', 'brave'];
+export const PROVIDER_IDS: readonly ProviderId[] = ['duckduckgo', 'exa', 'deepseek', 'brave', 'firecrawl'];
+export const SEARCH_PROVIDER_IDS: readonly SearchProviderId[] = ['duckduckgo', 'exa', 'deepseek', 'brave'];
+export const KEYED_PROVIDER_IDS = ['exa', 'deepseek', 'brave', 'firecrawl'] as const;
 const KEY_CHECKS: readonly string[] = ['ok', 'unverified', 'rejected', 'no-credit'];
 
 export interface ProviderSettings {
@@ -81,7 +82,7 @@ export async function writeSettings(path: string, settings: ProviderSettings): P
 }
 
 /**
- * The invariants: a selected search provider has a key, and Firecrawl reads pages only with a key. `configured`
+ * The invariants: a keyed provider needs a key, and Firecrawl reads pages only with a key. `configured`
  * answers null for a provider whose key is not known (the Keychain did not answer): such a choice is kept.
  */
 export function repairSettings(settings: ProviderSettings, configured: (id: ProviderId) => boolean | null): boolean {

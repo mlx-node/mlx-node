@@ -220,14 +220,14 @@ export default function Providers(): ReactElement {
   const locked = data?.keychain === 'unavailable';
   const idle = busy === null;
   const anyConfigured = data?.providers.some((p) => p.configured) === true;
-  const canCheckAll = idle && !checkingAll && !locked && anyConfigured;
+  const canCheckAll = idle && !checkingAll && anyConfigured;
 
   const checkAll = useCallback(async (): Promise<void> => {
     if (data === undefined || !canCheckAll) return;
     setCheckingAll(true);
     try {
       for (const p of data.providers) {
-        if (!p.configured) continue;
+        if (!p.configured || (locked && p.auth === 'key')) continue;
         await checkKey(p.id);
         if (!active.current) return;
       }
@@ -310,11 +310,23 @@ export default function Providers(): ReactElement {
 
           <NowPanel data={data} />
 
+          {locked ? (
+            <ProviderCard
+              provider={providerById(data, 'duckduckgo')!}
+              checking={busy?.kind === 'check' && busy.id === 'duckduckgo'}
+              locked={!idle}
+              onSave={async () => null}
+              onCheck={() => checkKey('duckduckgo')}
+              onRemove={async () => {}}
+              onRemoved={() => {}}
+            />
+          ) : null}
+
           <UsePanel
             data={data}
             selecting={selecting}
-            locked={locked || !idle}
-            lockedReason={locked ? PROVIDERS.keychainTitle : undefined}
+            locked={!idle}
+            lockedReason={!idle ? PROVIDERS.selectionBusy : undefined}
             progress={progress}
             onSelect={(input) => void select(input)}
           />
@@ -352,8 +364,9 @@ export default function Providers(): ReactElement {
             </Alert>
           ) : null}
 
-          <PageSection title={PROVIDERS.keys}>
+          <PageSection title={PROVIDERS.keys} description={PROVIDERS.keysDescription}>
             {data.providers.map((p) => {
+              if (p.auth === 'none' && locked) return null;
               const own = busy !== null && busy.kind !== 'select' && busy.id === p.id;
               return (
                 <ProviderCard
@@ -363,7 +376,7 @@ export default function Providers(): ReactElement {
                   locked={locked || (!idle && !own)}
                   lockedReason={locked ? PROVIDERS.keychainTitle : undefined}
                   onSave={(key) => saveKey(p.id, key)}
-                  onCheck={() => void checkKey(p.id)}
+                  onCheck={() => checkKey(p.id)}
                   onRemove={() => removeKey(p.id)}
                   onRemoved={() => {
                     removedByPage.current = null;

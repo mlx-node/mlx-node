@@ -15,6 +15,7 @@ import { describe, expect, it } from 'vite-plus/test';
 
 import { AddressLedger, writeLedgerFile } from '../src/chat/agent/address-ledger.js';
 import { STDERR_LINES } from '../src/chat/web/errors.js';
+import { PROVIDER_ORIGINS } from '../src/chat/web/http.js';
 import { forwardsAsWritten } from '../src/chat/web/ledger-file.js';
 import { MAX_FRAME_BYTES } from '../src/chat/web/mcp.js';
 import { formatErrorText, parseWebResultText } from '../src/chat/web/result-text.js';
@@ -219,7 +220,10 @@ const CONFIG: WebConfig = {
   searchKey: KEY,
   fetchProvider: 'exa',
   fetchKey: KEY,
-  ledgerFile: ledgerFile('config.json', ledgerOf('https://example.com/', 'https://example.com/docs')),
+  ledgerFile: ledgerFile(
+    'config.json',
+    ledgerOf('https://example.com/', 'https://example.com/docs', 'https://example.com/doc'),
+  ),
 };
 
 /** A fetch that answers from `answer` and records each URL it was asked for. */
@@ -237,10 +241,72 @@ function fakeFetch(answer: (url: string) => Promise<Response>): { fetch: typeof 
 
 function deps(fetchImpl: typeof fetch): WebDeps {
   const base = 'http://127.0.0.1:9';
-  return { fetch: fetchImpl, baseUrls: { exa: base, deepseek: base, brave: base, firecrawl: base }, now: () => 0 };
+  return {
+    fetch: fetchImpl,
+    baseUrls: { ...PROVIDER_ORIGINS, exa: base, deepseek: base, brave: base, firecrawl: base },
+    now: () => 0,
+  };
 }
 
 describe('web tools', () => {
+  it('DuckDuckGo searches without a key and reads an approved page directly', async () => {
+    const html =
+      '<form action="/html/"></form><h2><a class="result__link" href="https://example.com/doc">Doc</a></h2><a class="result__snippet">Text</a>';
+    const fake = fakeFetch(() => Promise.resolve(new Response(html)));
+    const fakeDeps = deps(fake.fetch);
+    fakeDeps.baseUrls = { ...fakeDeps.baseUrls, duckduckgo: 'http://127.0.0.1:9' };
+    const base = {
+      ...CONFIG,
+      searchProvider: 'duckduckgo' as const,
+      searchKey: '',
+      fetchProvider: 'none' as const,
+      fetchKey: '',
+    };
+    const tools = new WebTools(base, fakeDeps);
+    expect(parseWebResultText(await tools.call('web_search', { query: 'mlx' }))).toMatchObject({
+      kind: 'search',
+      provider: 'duckduckgo',
+      results: [{ title: 'Doc', url: 'https://example.com/doc', snippet: 'Text' }],
+    });
+    const direct = new WebTools(
+      { ...base, fetchProvider: 'direct', fetchKey: '' },
+      {
+        ...fakeDeps,
+        directRequest: () =>
+          Promise.resolve({
+            kind: 'response' as const,
+            status: 200,
+            text: '<html><head><title>Doc</title></head><body><p>Text</p></body></html>',
+            contentType: 'text/html',
+          }),
+      },
+    );
+    expect(parseWebResultText(await direct.call('web_fetch', { url: 'https://example.com/doc' }))).toMatchObject({
+      kind: 'page',
+      provider: 'direct',
+      title: 'Doc',
+    });
+    expect(fake.urls).toEqual(['http://127.0.0.1:9/html/']);
+
+    const crawls: RequestInit[] = [];
+    const firecrawl = new WebTools(
+      { ...base, fetchProvider: 'firecrawl', fetchKey: KEY },
+      {
+        ...fakeDeps,
+        fetch: (_input, init) => {
+          crawls.push(init!);
+          return Promise.resolve(Response.json({ success: true, data: { markdown: 'Page' } }));
+        },
+      },
+    );
+    expect(parseWebResultText(await firecrawl.call('web_fetch', { url: 'https://example.com/' }))).toMatchObject({
+      kind: 'page',
+      provider: 'firecrawl',
+      text: 'Page',
+    });
+    expect(crawls).toHaveLength(1);
+  });
+
   it('turns a throwing fetch into a code with no provider text, and redacts an echoed key', async () => {
     const throwing = new WebTools(
       CONFIG,

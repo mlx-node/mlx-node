@@ -3,7 +3,7 @@
 import type { TranscriptEntry, TurnMetric } from '../agent-sessions/types.js';
 import type { UserAttachment } from './attachment-rule.js';
 import type { GmailState } from './gmail-account/types.js';
-import type { KeyCheck, ProviderId, SearchProviderId } from './providers/types.js';
+import type { FetchProviderId, KeyCheck, ProviderId, SearchProviderId } from './providers/types.js';
 
 export type ChatMode = 'chat' | 'work';
 
@@ -1098,7 +1098,7 @@ export interface ChatHostState {
     search: SearchProviderId | null;
     searchCheck: KeyCheck | null;
     firecrawl: boolean;
-    fetch: ProviderId | null;
+    fetch: FetchProviderId | null;
     applyPending: boolean;
   };
   /** Gmail: the same state `GET /api/gmail` answers, pushed on every change (a sign-in that ends, a switch). */

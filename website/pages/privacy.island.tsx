@@ -90,8 +90,10 @@ export default function PrivacyPage() {
                 <li>GitHub Releases, when the app checks for updates on macOS and Linux.</li>
                 <li>The agent's update check, at launch and every 6 hours.</li>
                 <li>
-                  A web search provider (Brave, Exa, DeepSeek or Firecrawl), only if you pick one and enter your own
-                  key. The search words and page addresses go to that provider. Web search is off until you do this.
+                  A web search provider (DuckDuckGo, Brave, Exa, DeepSeek or Firecrawl), only if you pick one.
+                  DuckDuckGo needs no key; the other providers use a key you enter. The search words and page addresses
+                  go to that provider. With DuckDuckGo and Firecrawl off, the app connects directly to a result page's
+                  website to read it. Web search is off until you pick one.
                 </li>
                 <li>
                   GitHub, for link previews. A preview sends only the repository and the issue, pull request, commit or

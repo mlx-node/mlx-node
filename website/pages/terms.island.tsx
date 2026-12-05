@@ -100,8 +100,8 @@ export default function TermsPage() {
               </h2>
               <p className={p.prose}>
                 Portato can connect to services that other companies run: Google (Gmail), Hugging Face, GitHub, and the
-                web search providers Brave, Exa, DeepSeek and Firecrawl. Each one has its own terms and privacy policy,
-                and those apply when you use it. Your use of Gmail through Portato must follow the{' '}
+                web search providers DuckDuckGo, Brave, Exa, DeepSeek and Firecrawl. Each one has its own terms and
+                privacy policy, and those apply when you use it. Your use of Gmail through Portato must follow the{' '}
                 <a className={c.link} href={GOOGLE_TERMS}>
                   Google Terms of Service
                 </a>

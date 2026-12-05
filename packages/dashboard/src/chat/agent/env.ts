@@ -20,6 +20,7 @@ export interface InferenceAccess {
 
 /** Variables a provider key is set under in Work. */
 export const PROVIDER_KEY_ENV = {
+  duckduckgo: [],
   exa: ['EXA_API_KEY'],
   deepseek: ['DEEPSEEK_API_KEY'],
   brave: ['BRAVE_SEARCH_API_KEY', 'BRAVE_API_KEY'],

@@ -112,7 +112,7 @@ export interface ChatPermissionContext {
   mailRead: boolean;
   /** The Gmail setting: a web call after a mail read waits for the user. */
   askBeforeWeb: boolean;
-  /** The providers of the session's `mlx_web`; `none` when it has no provider or no key (the tool sends nothing). */
+  /** The session's `mlx_web` providers; `none` when a keyed provider has no key. DuckDuckGo needs none. */
   web: { search: string; fetch: string };
 }
 

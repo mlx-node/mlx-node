@@ -28,7 +28,7 @@ import { chatPaths, type ChatPaths } from '../src/chat/paths.js';
 import { checkKeyFormat, MemorySecretStore, type SecretStore } from '../src/chat/providers/secrets.js';
 import { ProvidersService, type ProvidersServiceOptions, WORK_PATH_ASK_GAP_MS } from '../src/chat/providers/service.js';
 import { parseSettings, repairSettings, defaultSettings } from '../src/chat/providers/settings.js';
-import type { ProviderId, ProvidersResponse } from '../src/chat/providers/types.js';
+import type { KeyedProviderId, ProviderId, ProvidersResponse } from '../src/chat/providers/types.js';
 import { validateKey } from '../src/chat/providers/validate.js';
 import { routeError } from '../src/chat/route-errors.js';
 import { providerIdParam, providerKeyInput, providerSelectionInput } from '../src/chat/route-input.js';
@@ -57,7 +57,7 @@ import {
 } from './helpers/fake-providers.js';
 
 const MARKER = 'mk-MARKERKEY-7f3a9c2e5b1d';
-const IDS: readonly ProviderId[] = ['exa', 'deepseek', 'brave', 'firecrawl'];
+const IDS: readonly KeyedProviderId[] = ['exa', 'deepseek', 'brave', 'firecrawl'];
 
 let root: string;
 let paths: ChatPaths;
@@ -76,8 +76,8 @@ afterEach(async () => {
 
 /** One fake per provider; each answers by `answer(id, request)`, by default a valid key check. */
 async function providerServers(
-  answer: (id: ProviderId, request: FakeRequest) => FakeAnswer = (id) => ({ json: CHECK_OK[id] }),
-): Promise<Record<ProviderId, string>> {
+  answer: (id: KeyedProviderId, request: FakeRequest) => FakeAnswer = (id) => ({ json: CHECK_OK[id] }),
+): Promise<Record<KeyedProviderId, string>> {
   const started = await Promise.all(IDS.map((id) => startFakeProvider((r) => answer(id, r))));
   servers.push(...started);
   return {
@@ -102,17 +102,17 @@ class CountingStore implements SecretStore {
     if (this.hang) await new Promise<void>((resolve) => this.waiting.push(resolve));
   }
 
-  async get(id: ProviderId): Promise<string | null> {
+  async get(id: KeyedProviderId): Promise<string | null> {
     await this.gate(`get ${id}`);
     return this.inner.get(id);
   }
 
-  async set(id: ProviderId, key: string): Promise<void> {
+  async set(id: KeyedProviderId, key: string): Promise<void> {
     await this.gate(`set ${id}`);
     return this.inner.set(id, key);
   }
 
-  async delete(id: ProviderId): Promise<void> {
+  async delete(id: KeyedProviderId): Promise<void> {
     await this.gate(`delete ${id}`);
     return this.inner.delete(id);
   }
@@ -136,6 +136,12 @@ function pastGap(): () => number {
 
 function selected(response: ProvidersResponse): ProviderId[] {
   return response.providers.filter((p) => p.selected).map((p) => p.id);
+}
+
+function provider(response: ProvidersResponse, id: ProviderId): ProvidersResponse['providers'][number] {
+  const found = response.providers.find((p) => p.id === id);
+  if (found === undefined) throw new Error(`missing provider ${id}`);
+  return found;
 }
 
 function pluginFolders(): string[] {
@@ -243,7 +249,7 @@ describe('key checks', () => {
   it('maps each provider answer to ok, rejected, no-credit or unverified, with facts as numbers only', async () => {
     const answers: Record<string, FakeAnswer> = {};
     const urls = await providerServers((id, r) => answers[`${id}:${keyOf(r)}`] ?? { json: CHECK_OK[id] });
-    const check = (id: ProviderId, key: string) =>
+    const check = (id: KeyedProviderId, key: string) =>
       validateKey(id, key, { baseUrl: urls[id], fetch: (i, n) => fetch(i, n) });
     for (const id of IDS) {
       expect([id, await check(id, 'good-key-1')]).toMatchObject([id, { check: 'ok' }]);
@@ -325,6 +331,39 @@ describe('key checks', () => {
 });
 
 describe('the exclusive choice', () => {
+  it('DuckDuckGo opts in, persists, and never reads a key', async () => {
+    const store = new CountingStore();
+    const svc = service({ secrets: store });
+    expect((await svc.list()).search).toBeNull();
+    expect(store.calls).toEqual(['get exa', 'get deepseek', 'get brave', 'get firecrawl']);
+    const selected = await svc.select({ search: 'duckduckgo' });
+    expect(selected.search).toBe('duckduckgo');
+    expect(selected.fetch).toBe('direct');
+    expect(provider(selected, 'duckduckgo')).toMatchObject({
+      auth: 'none',
+      configured: true,
+      selected: true,
+      check: null,
+      skill: { installed: false, names: [] },
+      work: { ready: false },
+    });
+    expect(svc.chatWeb()).toEqual({
+      searchProvider: 'duckduckgo',
+      searchKey: '',
+      fetchProvider: 'direct',
+      fetchKey: '',
+    });
+    expect(svc.workKeys()).toEqual({});
+    expect(svc.workPluginDirs()).toEqual([join(paths.plugins, 'portato')]);
+    expect(JSON.parse(readFileSync(paths.providers, 'utf8')).search).toBe('duckduckgo');
+    expect(parseSettings(readFileSync(paths.providers, 'utf8')).search).toBe('duckduckgo');
+    const reopened = service({ secrets: store });
+    expect((await reopened.list()).search).toBe('duckduckgo');
+    await expect(svc.putKey('duckduckgo', 'some-key-123')).rejects.toThrow('does not use an API key');
+    await expect(svc.deleteKey('duckduckgo')).rejects.toThrow('does not use an API key');
+    expect(store.calls.some((call) => call.includes('duckduckgo'))).toBe(false);
+  });
+
   it('exactly one search provider or none, even with all three keys; Firecrawl is independent', async () => {
     const urls = await providerServers();
     const svc = service({ baseUrls: urls, fetch: (i, n) => fetch(i, n) });
@@ -335,7 +374,7 @@ describe('the exclusive choice', () => {
     const three = await svc.putKey('brave', 'brave-key-001');
     expect(three.providers.search).toBe('exa');
     expect(selected(three.providers)).toEqual(['exa']);
-    expect(three.providers.providers.map((p) => p.configured)).toEqual([true, true, true, false]);
+    expect(three.providers.providers.map((p) => p.configured)).toEqual([true, true, true, true, false]);
 
     const ds = await svc.select({ search: 'deepseek' });
     expect([ds.search, selected(ds)]).toEqual(['deepseek', ['deepseek']]);
@@ -364,6 +403,38 @@ describe('the exclusive choice', () => {
     });
   });
 
+  it('keeps a saved Firecrawl choice from falling back to direct when its key is unavailable', async () => {
+    const store = new CountingStore();
+    mkdirSync(paths.root, { recursive: true });
+    writeFileSync(paths.providers, JSON.stringify({ version: 1, search: 'duckduckgo', firecrawl: true, checks: {} }));
+    store.fail = 'denied';
+    const svc = service({ secrets: store });
+    const reply = await svc.list();
+    expect(reply.keychain).toBe('unavailable');
+    expect(svc.chatWeb()).toEqual({
+      searchProvider: 'duckduckgo',
+      searchKey: '',
+      fetchProvider: 'none',
+      fetchKey: '',
+    });
+    expect(reply.fetch).toBeNull();
+    expect(JSON.parse(readFileSync(paths.providers, 'utf8')).firecrawl).toBe(true);
+  });
+
+  it('a DuckDuckGo check does not clear a Keychain failure', async () => {
+    const store = new CountingStore();
+    const server = await startFakeProvider({ body: '<form action="/html/"></form>' });
+    servers.push(server);
+    const svc = service({ secrets: store, baseUrls: { duckduckgo: server.baseUrl }, fetch: (i, n) => fetch(i, n) });
+    await svc.select({ search: 'duckduckgo' });
+    store.fail = 'denied';
+    expect((await failure(svc.validate('exa'), 'provider-validate')).reason).toBe('keychain-unavailable');
+    const reply = await svc.validate('duckduckgo');
+    expect(reply.check).toBe('ok');
+    expect(reply.providers.keychain).toBe('unavailable');
+    expect(store.calls.filter((call) => call.startsWith('get ')).length).toBeGreaterThan(0);
+  });
+
   it('refuses to select a provider without a key', async () => {
     const svc = service();
     const error = await failure(svc.select({ search: 'exa' }), 'provider-selection');
@@ -383,7 +454,7 @@ describe('the exclusive choice', () => {
     const error = await failure(svc.select({ search: 'brave' }), 'provider-selection');
     expect([error.code, error.reason]).toEqual(['E_UNAVAILABLE', 'skill-bundle-corrupt']);
     const after = await svc.list();
-    expect([after.search, after.providers[0]!.skill.installed, after.providers[2]!.skill.installed]).toEqual([
+    expect([after.search, provider(after, 'exa').skill.installed, provider(after, 'brave').skill.installed]).toEqual([
       'exa',
       true,
       false,
@@ -405,7 +476,7 @@ describe('the exclusive choice', () => {
     const error = await failure(svc.select({ search: 'brave' }), 'provider-selection');
     expect([error.code, error.reason]).toEqual(['E_UNAVAILABLE', 'skill-bundle-corrupt']);
     const after = await svc.list();
-    expect([after.search, after.providers[0]!.skill.installed]).toEqual(['exa', true]);
+    expect([after.search, provider(after, 'exa').skill.installed]).toEqual(['exa', true]);
     expect(pluginFolders()).toEqual(['chat-web', 'exa', 'portato']);
     expect(svc.workPluginDirs()).toEqual([join(paths.plugins, 'portato'), join(paths.plugins, 'exa')]);
   });
@@ -422,7 +493,7 @@ describe('the exclusive choice', () => {
     rmSync(join(paths.plugins, 'firecrawl'), { recursive: true, force: true });
     await svc.deleteKey('exa');
     expect(pluginFolders()).toEqual(['chat-web', 'exa', 'portato']);
-    const exa = (await svc.list()).providers[0]!;
+    const exa = provider(await svc.list(), 'exa');
     expect([exa.configured, exa.selected, exa.skill.installed]).toEqual([false, false, false]);
     expect(svc.workPluginDirs()).toEqual([join(paths.plugins, 'portato')]);
   });
@@ -441,7 +512,11 @@ describe('keys', () => {
     const svc = service({ secrets: store, baseUrls: urls, fetch: (i, n) => fetch(i, n) });
     await svc.putKey('exa', 'exa-key-0001');
     const rejected = await svc.putKey('exa', 'bad-key-0001');
-    expect([rejected.saved, rejected.check, rejected.providers.providers[0]!.check]).toEqual([false, 'rejected', 'ok']);
+    expect([rejected.saved, rejected.check, provider(rejected.providers, 'exa').check]).toEqual([
+      false,
+      'rejected',
+      'ok',
+    ]);
     expect(await store.get('exa')).toBe('exa-key-0001');
     const unverified = await svc.putKey('exa', 'down-key-001');
     expect([unverified.saved, unverified.check]).toEqual([true, 'unverified']);
@@ -462,7 +537,7 @@ describe('keys', () => {
       fetchKey: 'brave-key-new',
     });
     const removed = await svc.deleteKey('brave');
-    expect([removed.search, removed.providers[2]!.configured, removed.providers[2]!.check]).toEqual([
+    expect([removed.search, provider(removed, 'brave').configured, provider(removed, 'brave').check]).toEqual([
       null,
       false,
       null,
@@ -481,7 +556,7 @@ describe('keys', () => {
     await store.delete('exa');
     expect((await svc.list()).search).toBe('exa');
     const checked = await svc.validate('exa');
-    expect([checked.check, checked.providers.search, checked.providers.providers[0]!.configured]).toEqual([
+    expect([checked.check, checked.providers.search, provider(checked.providers, 'exa').configured]).toEqual([
       null,
       null,
       false,
@@ -496,7 +571,7 @@ describe('keys', () => {
     await svc.select({ search: 'exa' });
     svc.markKeyCheck('exa', 'rejected', 'exa-key-0001');
     await svc.settled();
-    expect((await svc.list()).providers[0]!.check).toBe('rejected');
+    expect(provider(await svc.list(), 'exa').check).toBe('rejected');
     expect(svc.summary()).toMatchObject({ search: 'exa', searchCheck: 'rejected' });
     expect(JSON.parse(readFileSync(paths.providers, 'utf8')).checks.exa.status).toBe('rejected');
   });
@@ -509,7 +584,7 @@ describe('keys', () => {
     svc.markKeyCheck('exa', 'rejected', 'exa-key-0001');
     svc.markKeyCheck('exa', 'no-credit', '');
     await svc.settled();
-    expect((await svc.list()).providers[0]!.check).toBe('ok');
+    expect(provider(await svc.list(), 'exa').check).toBe('ok');
     expect(JSON.parse(readFileSync(paths.providers, 'utf8')).checks.exa.status).toBe('ok');
   });
 
@@ -519,7 +594,7 @@ describe('keys', () => {
     writeFileSync(join(skills, 'vendor/exa/skills/exa-search/SKILL.md'), 'tampered');
     const svc = service({ skillsDir: skills });
     const reply = await svc.putKey('exa', 'exa-key-0001');
-    const exa = reply.providers.providers[0]!;
+    const exa = provider(reply.providers, 'exa');
     expect([reply.saved, reply.providers.search, exa.configured, exa.selected]).toEqual([true, null, true, false]);
     expect(JSON.parse(readFileSync(paths.providers, 'utf8')).search).toBeNull();
     expect(svc.workKeys()).toEqual({});
@@ -534,7 +609,11 @@ describe('keys', () => {
     rmSync(paths.plugins, { recursive: true, force: true });
     writeFileSync(paths.plugins, 'not a folder');
     const reply = await svc.putKey('exa', 'exa-key-0001');
-    expect([reply.saved, reply.providers.search, reply.providers.providers[0]!.configured]).toEqual([true, null, true]);
+    expect([reply.saved, reply.providers.search, provider(reply.providers, 'exa').configured]).toEqual([
+      true,
+      null,
+      true,
+    ]);
     expect(JSON.parse(readFileSync(paths.providers, 'utf8')).search).toBeNull();
   });
 
@@ -569,7 +648,7 @@ describe('keys', () => {
     expect(await inner.get('exa')).toBeNull();
     expect(JSON.parse(readFileSync(paths.providers, 'utf8')).search).toBeNull();
     const listed = await svc.list();
-    expect([listed.search, listed.providers[0]!.configured, listed.providers[0]!.skill.installed]).toEqual([
+    expect([listed.search, provider(listed, 'exa').configured, provider(listed, 'exa').skill.installed]).toEqual([
       null,
       false,
       false,
@@ -612,7 +691,7 @@ describe('keys', () => {
         expect([reply.check, reply.providers.search]).toEqual(['ok', 'exa']);
       } else {
         expect(await store.get('exa')).toBeNull();
-        expect([reply.check, reply.providers.search, reply.providers.providers[0]!.configured]).toEqual([
+        expect([reply.check, reply.providers.search, provider(reply.providers, 'exa').configured]).toEqual([
           null,
           null,
           false,
@@ -721,7 +800,7 @@ describe('the Keychain mark', () => {
     svc.attach({ changed, keysChanged: () => {}, applyPending: () => false });
     store.fail = null;
     const back = await svc.list();
-    expect([back.keychain, back.search, back.providers[0]!.configured]).toEqual(['ok', 'exa', true]);
+    expect([back.keychain, back.search, provider(back, 'exa').configured]).toEqual(['ok', 'exa', true]);
     expect(svc.chatWeb().searchKey).toBe('exa-key-0001');
     expect(changed).toHaveBeenCalledTimes(1);
 
@@ -732,7 +811,7 @@ describe('the Keychain mark', () => {
     for (const resolve of store.waiting.splice(0)) resolve();
     await until(() => svc.secretNeedles().includes('brave-key-001'));
     const afterWrite = await svc.select({ firecrawl: false });
-    expect([afterWrite.keychain, afterWrite.providers[2]!.configured]).toEqual(['ok', true]);
+    expect([afterWrite.keychain, provider(afterWrite, 'brave').configured]).toEqual(['ok', true]);
 
     store.hang = true;
     const check = await failure(svc.validate('exa'), 'provider-validate');
@@ -743,7 +822,11 @@ describe('the Keychain mark', () => {
     for (const resolve of store.waiting.splice(0)) resolve();
     await until(() => svc.chatWeb().searchProvider === 'none');
     const afterCheck = await svc.select({ firecrawl: false });
-    expect([afterCheck.keychain, afterCheck.search, afterCheck.providers[0]!.configured]).toEqual(['ok', null, false]);
+    expect([afterCheck.keychain, afterCheck.search, provider(afterCheck, 'exa').configured]).toEqual([
+      'ok',
+      null,
+      false,
+    ]);
   });
 
   it('a key change whose settings cannot be written still reaches the hosts, with its own sentence', async () => {
@@ -824,8 +907,8 @@ describe('Work view of the providers', () => {
     const svc = service({ secrets: store, now: pastGap(), workPath: () => path });
     await svc.select({ search: 'deepseek', firecrawl: true });
     let listed = await svc.list();
-    expect(listed.providers[3]!.work).toEqual({ ready: false, missing: 'firecrawl-cli' });
-    expect(listed.providers[1]!.work).toEqual({ ready: true, missing: null });
+    expect(provider(listed, 'firecrawl').work).toEqual({ ready: false, missing: 'firecrawl-cli' });
+    expect(provider(listed, 'deepseek').work).toEqual({ ready: true, missing: null });
     expect(svc.workPluginDirs()).toEqual([join(paths.plugins, 'portato'), join(paths.plugins, 'deepseek')]);
     expect(svc.workKeys()).toEqual({ DEEPSEEK_API_KEY: 'ds-key-00001' });
     const bin = join(root, 'bin');
@@ -834,20 +917,20 @@ describe('Work view of the providers', () => {
     chmodSync(join(bin, 'firecrawl'), 0o755);
     path = `/nonexistent:${bin}`;
     listed = await svc.list();
-    expect(listed.providers[3]!.work).toEqual({ ready: true, missing: null });
+    expect(provider(listed, 'firecrawl').work).toEqual({ ready: true, missing: null });
     expect(svc.workPluginDirs()).toEqual([
       join(paths.plugins, 'portato'),
       join(paths.plugins, 'deepseek'),
       join(paths.plugins, 'firecrawl'),
     ]);
     expect(svc.workKeys()).toEqual({ DEEPSEEK_API_KEY: 'ds-key-00001', FIRECRAWL_API_KEY: 'fc-key-000001' });
-    expect(listed.providers[3]!.skill).toMatchObject({
+    expect(provider(listed, 'firecrawl').skill).toMatchObject({
       installed: true,
       names: ['firecrawl', 'firecrawl-search', 'firecrawl-scrape', 'firecrawl-crawl', 'firecrawl-map'],
       upstream: { repo: 'firecrawl/skills', license: 'ISC' },
     });
-    expect(listed.providers[1]!.skill).toEqual({ installed: true, names: ['deepseek-search'], upstream: null });
-    expect(listed.providers[1]!.keyEnv).toEqual(['DEEPSEEK_API_KEY']);
+    expect(provider(listed, 'deepseek').skill).toEqual({ installed: true, names: ['deepseek-search'], upstream: null });
+    expect(provider(listed, 'deepseek').keyEnv).toEqual(['DEEPSEEK_API_KEY']);
     expect(listed.chatSkill).toEqual({ installed: true });
   });
 
@@ -856,9 +939,9 @@ describe('Work view of the providers', () => {
     await store.set('exa', 'exa-key-0001');
     const svc = service({ secrets: store });
     await svc.select({ search: 'exa' });
-    expect((await svc.list()).providers[0]!.skill.installed).toBe(true);
+    expect(provider(await svc.list(), 'exa').skill.installed).toBe(true);
     writeFileSync(join(paths.plugins, 'exa', 'skills', 'exa-search', 'SKILL.md'), 'changed');
-    expect((await svc.list()).providers[0]!.skill.installed).toBe(false);
+    expect(provider(await svc.list(), 'exa').skill.installed).toBe(false);
     expect(svc.workPluginDirs()).toEqual([join(paths.plugins, 'portato')]);
   });
 });
@@ -947,24 +1030,24 @@ describe('the Work PATH', () => {
     });
     await idle(svc);
     expect(calls).toBe(1);
-    expect((await svc.list()).providers[3]!.work.missing).toBe('firecrawl-cli');
+    expect(provider(await svc.list(), 'firecrawl').work.missing).toBe('firecrawl-cli');
     expect(calls).toBe(1);
     later();
-    expect((await svc.list()).providers[3]!.work.missing).toBe('firecrawl-cli');
+    expect(provider(await svc.list(), 'firecrawl').work.missing).toBe('firecrawl-cli');
     expect(calls).toBe(2);
     const bin = cliIn('bin');
     path = `/nonexistent:${bin}`;
     clock += WORK_PATH_ASK_GAP_MS - 1;
-    expect((await svc.list()).providers[3]!.work.missing).toBe('firecrawl-cli');
+    expect(provider(await svc.list(), 'firecrawl').work.missing).toBe('firecrawl-cli');
     expect(calls).toBe(2);
     clock += 1;
-    expect((await svc.list()).providers[3]!.work).toEqual({ ready: true, missing: null });
+    expect(provider(await svc.list(), 'firecrawl').work).toEqual({ ready: true, missing: null });
     expect(calls).toBe(3);
     later();
     await svc.list();
     expect(calls).toBe(3);
     rmSync(join(bin, 'firecrawl'));
-    expect((await svc.list()).providers[3]!.work.missing).toBe('firecrawl-cli');
+    expect(provider(await svc.list(), 'firecrawl').work.missing).toBe('firecrawl-cli');
     expect(calls).toBe(3);
     await svc.list();
     expect(calls).toBe(4);
@@ -1010,13 +1093,13 @@ describe('the Work PATH', () => {
       },
     });
     await idle(svc);
-    expect((await svc.list()).providers[3]!.work.missing).toBe(null);
+    expect(provider(await svc.list(), 'firecrawl').work.missing).toBe(null);
     fail = true;
     rmSync(join(bin, 'firecrawl'));
-    expect((await svc.list()).providers[3]!.work.missing).toBe('firecrawl-cli');
-    expect((await svc.list()).providers[3]!.work.missing).toBe('firecrawl-cli');
+    expect(provider(await svc.list(), 'firecrawl').work.missing).toBe('firecrawl-cli');
+    expect(provider(await svc.list(), 'firecrawl').work.missing).toBe('firecrawl-cli');
     cliIn('bin');
-    expect((await svc.list()).providers[3]!.work).toEqual({ ready: true, missing: null });
+    expect(provider(await svc.list(), 'firecrawl').work).toEqual({ ready: true, missing: null });
     expect(calls).toBe(3);
   });
 });
@@ -1078,12 +1161,12 @@ describe('the runtime and the Work PATH', () => {
         return bin;
       },
     });
-    expect(asked.providers[3]!.work.missing).toBe(null);
+    expect(provider(asked, 'firecrawl').work.missing).toBe(null);
     expect(seen).toEqual([baseEnv, homeDir]);
     await runtime!.close();
     runtime = null;
     const plain = await firecrawlWork({ baseEnv: { ...baseEnv, PATH: bin }, homeDir });
-    expect(plain.providers[3]!.work.missing).toBe(null);
+    expect(provider(plain, 'firecrawl').work.missing).toBe(null);
   }, 30_000);
 
   // Mutation: the check given the app's own env → under launchd's PATH the CLI only the login shell finds is missing.
@@ -1099,7 +1182,7 @@ describe('the runtime and the Work PATH', () => {
     mkdirSync(homeDir, { recursive: true });
     const baseEnv = { PATH: LAUNCHD_PATH, HOME: homeDir };
     const asked = await firecrawlWork({ baseEnv, homeDir, loginShell: shell });
-    expect(asked.providers[3]!.work.missing).toBe(null);
+    expect(provider(asked, 'firecrawl').work.missing).toBe(null);
     let seen: NodeJS.ProcessEnv | null = null;
     await runtime!.close();
     runtime = null;
@@ -1217,7 +1300,7 @@ describe('a change and the agent hosts', () => {
       expect((await svc.putKey('exa', 'exa-key-0002')).check).toBe('ok');
       await until(() => ends.length === 2, 5_000);
       await svc.settled();
-      expect((await svc.list()).providers[0]!.check).toBe('ok');
+      expect(provider(await svc.list(), 'exa').check).toBe('ok');
       await until(() => !svc.summary().applyPending, 5_000);
       await fake.service.prompt(conversation.id, 'search now');
       await until(() => ends.length === 3, 5_000);
@@ -1236,7 +1319,7 @@ describe('a marker key never leaves the Control Panel', () => {
     runtime = null;
   });
 
-  function startRuntime(secrets: SecretStore, urls: Record<ProviderId, string>): DashboardRuntime {
+  function startRuntime(secrets: SecretStore, urls: Record<KeyedProviderId, string>): DashboardRuntime {
     const base = join(root, 'rt');
     const scenarioPath = join(root, 'scenario.json');
     writeFileSync(

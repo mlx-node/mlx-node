@@ -720,6 +720,8 @@ export class ChatService {
       work: new AgentHost({
         ...common,
         mode: 'work',
+        webServer: options.webServer ?? { command: process.execPath, script: webServerScript() },
+        extraCaCerts: options.extraCaCerts,
         baseEnv: options.baseEnv,
         loginPath: options.workLoginPath,
         claudeCode: () => this.workSettings.claudeCode,

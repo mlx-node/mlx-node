@@ -179,9 +179,9 @@ export function initializeParams(clientVersion: string): Record<string, unknown>
 
 /** What the Chat web tool server gets in its env: a key is only ever an env value, never an argument. */
 export interface ChatWebEnv {
-  searchProvider: 'exa' | 'deepseek' | 'brave' | 'none';
+  searchProvider: 'duckduckgo' | 'exa' | 'deepseek' | 'brave' | 'none';
   searchKey: string;
-  fetchProvider: 'firecrawl' | 'exa' | 'deepseek' | 'brave' | 'none';
+  fetchProvider: 'direct' | 'firecrawl' | 'exa' | 'deepseek' | 'brave' | 'none';
   fetchKey: string;
 }
 
@@ -282,6 +282,32 @@ export function gmailMcpServer(input: GmailServerInput): Record<string, unknown>
   return { name: GMAIL_SERVER_NAME, command: input.command, args: [input.script], env };
 }
 
+/** The web MCP entry: the provider keys stay in its environment, never in arguments or prompt text. */
+export function webMcpServer(
+  server: { command: string; script: string },
+  web: ChatWebEnv,
+  ledgerFile: string,
+  extraCaCerts?: string,
+): Record<string, unknown> {
+  const env = [
+    { name: 'MLX_WEB_SEARCH_PROVIDER', value: web.searchProvider },
+    { name: 'MLX_WEB_SEARCH_KEY', value: web.searchKey },
+    { name: 'MLX_WEB_FETCH_PROVIDER', value: web.fetchProvider },
+    { name: 'MLX_WEB_FETCH_KEY', value: web.fetchKey },
+    { name: 'MLX_WEB_LEDGER', value: ledgerFile },
+    { name: 'NODE_NO_WARNINGS', value: '1' },
+    { name: 'ELECTRON_RUN_AS_NODE', value: '1' },
+  ];
+  if (extraCaCerts !== undefined && extraCaCerts !== '') {
+    env.push({ name: 'NODE_EXTRA_CA_CERTS', value: extraCaCerts });
+  }
+  return { name: WEB_SERVER_NAME, command: server.command, args: [server.script], env };
+}
+
+export function workWebEnabled(web: ChatWebEnv): boolean {
+  return web.searchProvider === 'duckduckgo' && web.fetchProvider === 'direct';
+}
+
 export interface ChatSessionInput {
   /** realpath of the Chat workspace. */
   cwd: string;
@@ -304,20 +330,8 @@ export interface ChatSessionInput {
 }
 
 export function chatSessionParams(input: ChatSessionInput): Record<string, unknown> {
-  const env = [
-    { name: 'MLX_WEB_SEARCH_PROVIDER', value: input.web.searchProvider },
-    { name: 'MLX_WEB_SEARCH_KEY', value: input.web.searchKey },
-    { name: 'MLX_WEB_FETCH_PROVIDER', value: input.web.fetchProvider },
-    { name: 'MLX_WEB_FETCH_KEY', value: input.web.fetchKey },
-    { name: 'MLX_WEB_LEDGER', value: input.ledgerFile },
-    { name: 'NODE_NO_WARNINGS', value: '1' },
-    { name: 'ELECTRON_RUN_AS_NODE', value: '1' },
-  ];
-  if (input.extraCaCerts !== undefined && input.extraCaCerts !== '') {
-    env.push({ name: 'NODE_EXTRA_CA_CERTS', value: input.extraCaCerts });
-  }
   const gmail = input.gmail ?? null;
-  const web = { name: WEB_SERVER_NAME, command: input.webServer.command, args: [input.webServer.script], env };
+  const web = webMcpServer(input.webServer, input.web, input.ledgerFile, input.extraCaCerts);
   return {
     cwd: input.cwd,
     mcpServers: gmail === null ? [web] : [web, gmailMcpServer(gmail)],
@@ -420,16 +434,27 @@ export interface WorkSessionInput {
   about: string;
   /** The installed Portato help `SKILL.md`, absolute; null when it is not installed. */
   helpSkill: string | null;
+  /** The keyless DuckDuckGo/direct tools when Firecrawl is off; null keeps the provider-skill setup. */
+  web?: {
+    server: { command: string; script: string };
+    config: ChatWebEnv;
+    ledgerFile: string;
+    extraCaCerts?: string;
+  } | null;
   /** `mlx_gmail` for this session, while Gmail is on for Work. */
   gmail?: GmailServerInput | null;
 }
 
 export function workSessionParams(input: WorkSessionInput): Record<string, unknown> {
   const gmail = input.gmail ?? null;
+  const web = input.web ?? null;
   const rules = workRules(input.about, input.helpSkill);
   return {
     cwd: input.cwd,
-    mcpServers: gmail === null ? [] : [gmailMcpServer(gmail)],
+    mcpServers: [
+      ...(web === null ? [] : [webMcpServer(web.server, web.config, web.ledgerFile, web.extraCaCerts)]),
+      ...(gmail === null ? [] : [gmailMcpServer(gmail)]),
+    ],
     _meta: {
       modelId: input.modelId,
       rules: gmail === null ? rules : `${rules}\n${gmailWorkRules(gmail.accounts)}`,

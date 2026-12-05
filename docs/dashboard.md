@@ -332,7 +332,7 @@ Thirteen routes. Ten sit in the sidebar (`⌘1`…`⌘9` jump to the first nine;
 | `/cache`         | Cache          | Model caches (one folder per model identity under `prefix-cache/`: size, files, last use, lock; delete an idle one); cold-tier usage against quota, objects by age with an eviction preview, hit / miss trend, bytes written and restored, cold-tier health counters; evict older, clear all                                           | `/cache`, `/cache/prefix`                                                                                                                                    |
 | `/models`        | Models         | Local models table (also the legend of the disk-use bar), usage per model over 30 days, recommended catalog with installs; `?focus=` opens a model's drawer                                                                                                                                                                            | `/models`, `/catalog`, `/catalog/updates`, `/downloads`, `/metrics/summary`, `/metrics/timeseries`                                                           |
 | `/coding-agents` | Coding Agents  | Hidden for now, not feature complete: no sidebar item, palette entry or key; the route, the page and the host routes stay. The model and command the coding agents will use, per-agent setup with the instruction block it adds                                                                                                        | `/coding-agents`                                                                                                                                             |
-| `/providers`     | Web Search     | "Now" summary of what Chat and Work get; the search provider choice (one of the configured Exa, DeepSeek, Brave, or Off) and the crawler choice (Firecrawl or Off), with the skills each installs; one key card per provider (save, check, replace, remove; the key is never shown after entry)                                        | `/providers`                                                                                                                                                 |
+| `/providers`     | Web Search     | "Now" summary of what Chat and Work get; DuckDuckGo (no key), the configured Exa, DeepSeek or Brave, or Off; the crawler choice (Firecrawl or Off), with the skills each keyed provider installs; a keyless connection check, then one key card per keyed provider (save, check, replace, remove; the key is never shown after entry)  | `/providers`                                                                                                                                                 |
 | `/settings`      | Settings       | Five tabs in `?section=` (see [Settings](#settings)): Appearance (theme, model colors, fonts; the default, written as no param), Coding (Claude Code in Work), Integrations (Gmail, and the GitHub CLI sign-in state with Recheck), Data (the three folders), Licenses (open source notices). Last sidebar item of Manage; `⌘,`        | `localStorage`, `queryLocalFonts()`, `/chat/work/settings`, `/gmail`, the Chat host state's `gmail`, `/github/auth`, `/health`, `/third-party-licenses.json` |
 | `/welcome`       | Onboarding     | First run: pick and download a model, then start a chat. Outside the shell; `/` sends here while the model library is empty                                                                                                                                                                                                            | `/models`, `/catalog`, `/downloads`                                                                                                                          |
 
@@ -1294,7 +1294,7 @@ The page is `ui/src/pages/chat.tsx` plus `ui/src/pages/chat/`.
   side says the provider, `Off`, `Key rejected` or `No credit`, and Crawler (below). The Web search row
   opens a panel beside it (pointer rest, click, Enter or the right arrow; the left arrow or Esc closes it) that picks
   the search provider:
-  a list (`role="menu"`, the menu's keys) of Exa, DeepSeek, Brave and Off as `menuitemradio` rows with a check mark on
+  a list (`role="menu"`, the menu's keys) of DuckDuckGo (always available, `No API key needed`), Exa, DeepSeek, Brave and Off as `menuitemradio` rows with a check mark on
   the one the host summary names, then the row Web Search settings, whose note names the providers with no key ("Add
   a key for DeepSeek or Brave.", else "Keys and page reading"); it opens the Web Search page and closes both. A row
   with no key is `aria-disabled`, says `No key`, and its name says where to add it ("DeepSeek, no key. Add it in Web
@@ -1321,7 +1321,7 @@ The page is `ui/src/pages/chat.tsx` plus `ui/src/pages/chat/`.
   `No key`, and is named "Firecrawl, no key. Add it in Web Search settings."; while its key is not known (no body yet,
   or a Keychain that does not answer) it is disabled unless it is the current one; a rejected key or no credit keeps
   its dot and words and can still be picked. The Off row's second line says who reads pages then: "Exa reads pages
-  for Chat." (or DeepSeek), "Brave gives Chat page excerpts only." or "Chat cannot read pages." (no search provider).
+  for Chat." (or DeepSeek), "Brave gives Chat page excerpts only.", "DuckDuckGo searches and reads approved pages directly." or "Chat cannot read pages." (no search provider).
   The settings row's note is "Add a Firecrawl key." with no key, else "Keys and page reading". A pick sends
   `PUT /api/providers/selection` with `{firecrawl: true}` or `{firecrawl: false}`, never `search`; the row says
   `Switching…` and the other row waits until the host summary shows the pick (the HTTP reply may still wait for the
@@ -4152,8 +4152,12 @@ token (a Work command may print one), waiting at most 10 s for the Keychain.
 ## Web search providers
 
 Chat's `web_search` / `web_fetch` tools (the `mlx_web` MCP server) and the Work agent's provider skills use one
-search provider (Exa, DeepSeek or Brave: exactly one or none) and, independently, Firecrawl. When Firecrawl is on it
-does every `web_fetch`; otherwise the search provider does.
+search provider (DuckDuckGo with no key, Exa, DeepSeek or Brave: exactly one or none) and, independently, Firecrawl.
+DuckDuckGo's unofficial `POST https://html.duckduckgo.com/html/` endpoint returns
+HTML; a bot challenge, 403 or 429 is `rate-limited`, and no challenge is bypassed. When Firecrawl is on it does every
+`web_fetch`; otherwise a keyed search provider does. DuckDuckGo with Firecrawl off uses the built-in `direct` reader
+for an approved result page in Chat and Work, and no key reaches the Work process. A saved Firecrawl choice whose key is unavailable keeps page
+fetching off until the Keychain answers or the user explicitly turns the crawler off.
 
 - **Keys** live in the macOS Keychain, service `mlx-node`, accounts `search-exa-api-key`, `search-deepseek-api-key`,
   `search-brave-api-key`, `crawl-firecrawl-api-key` (`@napi-rs/keyring`). The providers service reads each once into
@@ -4200,8 +4204,10 @@ does every `web_fetch`; otherwise the search provider does.
   and run row U16 of the live smoke.
 - **Chat** never sees a key in a prompt or argv: `mlx_web` gets it in its per-session MCP `env`
   (`MLX_WEB_SEARCH_PROVIDER`, `MLX_WEB_SEARCH_KEY`, `MLX_WEB_FETCH_PROVIDER`, `MLX_WEB_FETCH_KEY`). The server talks
-  only to the four fixed provider hosts, with no redirects (a 3xx is `provider-error`), a 15 s (search) / 30 s
-  (fetch) timeout and a 2 MiB reply cap; `web_fetch` refuses local names, private and special IPv4 ranges, IP literals
+  only to the fixed provider hosts, with no redirects (a 3xx is `provider-error`), a 15 s (search) / 30 s
+  (fetch) timeout and a 2 MiB reply cap. The direct reader resolves the result hostname and refuses the request if
+  any answer is private or special-use, pins its socket to the checked addresses, and reads only HTML, plain text or
+  Markdown. It never runs scripts, loads subresources or follows redirects. `web_fetch` refuses local names, private and special IPv4 ranges, IP literals
   in brackets, user info, empty host labels, white space, control characters, backslashes and non-ASCII before the
   path, before any call, and forwards the address without its fragment. It also reads only an address its session's
   ledger file lists (`MLX_WEB_LEDGER`: `chat/web-ledger/<uuid>.json`, 0600 in a 0700 folder, a JSON array of normal
@@ -4216,11 +4222,15 @@ does every `web_fetch`; otherwise the search provider does.
   for that many). A part that is not the whole page has the line `part: characters A-B of N; next offset B`, or
   `...; end of page` for the last part; an offset inside a surrogate pair moves back one, and one past the end gives
   an empty last part. Each call asks the provider again: the app keeps no copy of the page (Firecrawl answers a repeat
-  from its own cache). The Chat row shows "A–B of N". A transcript stored before `offset` holds
+  from its own cache). Direct reads prefer the first `<main>` or `[role="main"]`, then `<article>`, with a body
+  fallback; navigation, scripts and other non-content elements are omitted. Safe HTTP(S) links retain their label and
+  absolute destination as Markdown, so a follow-on address from the returned page can enter the session ledger; unsafe
+  and private destinations remain plain text. The Chat row shows "A–B of N". A transcript stored before `offset` holds
   `note: cut at 12000 characters`; it still reads as a cut page with no part.
-- **The Web Search page**: the Use panel's second list, "Crawler · One at a time", shows Firecrawl only with a key,
-  and Off (its note says who reads pages then); with no key "Add a Firecrawl key below." stands in place of the list.
-  Both lists are locked while the Keychain is down.
+- **The Web Search page**: the Chat web access section offers DuckDuckGo without a key, plus each configured keyed
+  provider and Off. Its Crawler list shows Firecrawl only with a key, and Off (its note says who reads pages then);
+  with no key "Add a Firecrawl key below." stands in place of the list. Keyed controls are locked while the Keychain
+  is down; DuckDuckGo and Off remain usable. A DuckDuckGo Check runs a real search, with no Keychain read.
 - **A change** (key, selection, a late Keychain answer) marks both agent hosts stale: each restarts when no turn is in
   flight (`applyPending` while one is). The selection is also changed from the composer's `+` menu: the Web search
   panel sends `search` only, the Crawler panel `firecrawl` only.

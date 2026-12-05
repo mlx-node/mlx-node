@@ -109,6 +109,43 @@ function withCommand(command: string): (scenario: Json) => void {
   };
 }
 
+describe('keyless Work web tools', () => {
+  it('gives Work mlx_web with no provider key and a ledger that follows its user text', async () => {
+    const providers = noProviders({
+      chatWeb: () => ({ searchProvider: 'duckduckgo', searchKey: '', fetchProvider: 'direct', fetchKey: '' }),
+    });
+    await withWork(
+      'work-always',
+      async (fake) => {
+        const id = await session(fake);
+        const created = fake.sent().find((message) => message.method === 'session/new')!;
+        const servers = (created.params as Json).mcpServers as Array<{
+          name: string;
+          env: Array<{ name: string; value: string }>;
+        }>;
+        expect(servers.map((server) => server.name)).toEqual(['mlx_web']);
+        const values = Object.fromEntries(servers[0]!.env.map((entry) => [entry.name, entry.value]));
+        expect(values).toMatchObject({
+          MLX_WEB_SEARCH_PROVIDER: 'duckduckgo',
+          MLX_WEB_SEARCH_KEY: '',
+          MLX_WEB_FETCH_PROVIDER: 'direct',
+          MLX_WEB_FETCH_KEY: '',
+        });
+        const ledgerPath = values.MLX_WEB_LEDGER!;
+        expect(JSON.parse(readFileSync(ledgerPath, 'utf8'))).toEqual([]);
+        const turn = start(fake, id, 'Read https://example.com/docs');
+        await until(() => JSON.parse(readFileSync(ledgerPath, 'utf8')).includes('https://example.com/docs'));
+        expect(fake.host.ledger(id)?.has('https://example.com/docs')).toBe(true);
+        await fake.host.cancel(id);
+        await turn.done;
+        await fake.host.deleteSession(id, realpathSync(fake.project));
+        expect(existsSync(ledgerPath)).toBe(false);
+      },
+      { providers },
+    );
+  });
+});
+
 describe('the Work guard', () => {
   it('the host writes the guard plugin and sends it first; the shell card drops the guard hook line', async () => {
     await withWork('work-always', async (fake) => {

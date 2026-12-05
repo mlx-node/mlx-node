@@ -11,9 +11,17 @@ import { join } from 'node:path';
 
 import { afterEach, describe, expect, it, vi } from 'vite-plus/test';
 
+import { AddressLedger } from '../src/chat/agent/address-ledger.js';
 import type { ConversationEvent } from '../src/chat/types.js';
 import { braveFetch, braveSearch, stripTags } from '../src/chat/web/adapters/brave.js';
 import { deepseekFetch, deepseekQuery, deepseekSearch } from '../src/chat/web/adapters/deepseek.js';
+import { directFetch, htmlText, readableText } from '../src/chat/web/adapters/direct.js';
+import {
+  duckDuckGoRequest,
+  duckDuckGoResponse,
+  duckduckgoSearch,
+  parseDuckDuckGo,
+} from '../src/chat/web/adapters/duckduckgo.js';
 import { exaFetch, exaSearch } from '../src/chat/web/adapters/exa.js';
 import { firecrawlFetch } from '../src/chat/web/adapters/firecrawl.js';
 import {
@@ -25,6 +33,7 @@ import {
   type SearchArgs,
   targetAllowed,
 } from '../src/chat/web/http.js';
+import { ledgerAllows } from '../src/chat/web/ledger-file.js';
 import { formatErrorText, parseWebResultText, type WebErrorCode } from '../src/chat/web/result-text.js';
 import { WebTools } from '../src/chat/web/tools.js';
 import { applyConversationEvent, type ConversationState } from '../ui/src/lib/chat-store.js';
@@ -119,6 +128,293 @@ describe('provider requests', () => {
       startPublishedDate: new Date(NOW - 7 * 86_400_000).toISOString(),
     });
     keyOnlyInHeader(request, 'x-api-key');
+  });
+
+  it('DuckDuckGo search: a keyless form POST parses entities, redirect targets, recency and count', async () => {
+    const target = 'https://example.com/mlx?q=a%26b&x=1';
+    const server = await fake({
+      body: `<!doctype html><html><body>
+        <form id="search_form" action="/html/" method="post"><input name="q"></form>
+        <div class="results results--main">
+          <div class="result results_links results_links_deep web-result">
+            <h2 class="result__title"><a rel="nofollow" class='result__link' href="//duckduckgo.com/l/?uddg=${encodeURIComponent(target)}&amp;rut=abc">MLX &amp; <b>Node</b> &#8212; &#x2014;</a></h2>
+            <a class="result__snippet" href="https://example.com/"><b>Fast</b> arrays &lt;3 &quot;quoted&quot; &#39;s &nbsp;now</a>
+          </div>
+          <div class="result"><h2><a class="result__link" href="/l/?uddg=https%3A%2F%2Fsecond.example%2Fdoc">Second</a></h2><a class="result__snippet">Two</a></div>
+          <div class="result"><h2><a class="result__link" href="${target}">Duplicate</a></h2><a class="result__snippet">Duplicate</a></div>
+          <div class="result"><h2><a class="result__link" href="javascript:alert(1)">Script</a></h2><a class="result__snippet">No</a></div>
+          <div class="result"><h2><a class="result__link" href="//duckduckgo.com/l/?uddg=http%3A%2F%2F127.0.0.1%2Fprivate">Private</a></h2><a class="result__snippet">No</a></div>
+          <div class="result"><h2><a class="result__link" href="data:text/html,hello">Data</a></h2><a class="result__snippet">No</a></div>
+        </div>
+      </body></html>`,
+      headers: { 'Content-Type': 'text/html; charset=utf-8' },
+    });
+    const text = await duckduckgoSearch({ ...ARGS, count: 3, recency: 'week' }, { ...ctx(server), key: '' });
+    expect(parseWebResultText(text)).toMatchObject({
+      kind: 'search',
+      provider: 'duckduckgo',
+      results: [
+        { n: 1, title: 'MLX & Node — —', url: target, date: null, snippet: `Fast arrays <3 "quoted" 's now` },
+        { n: 2, title: 'Second', url: 'https://second.example/doc', date: null, snippet: 'Two' },
+      ],
+    });
+    expect(text).not.toContain('<html>');
+    const request = server.requests[0]!;
+    expect([request.method, request.path]).toEqual(['POST', '/html/']);
+    expect(request.query).toEqual([]);
+    expect([...new URLSearchParams(request.body)]).toEqual([
+      ['q', 'mlx release'],
+      ['b', ''],
+      ['df', 'w'],
+    ]);
+    expect(request.headers.accept).toBe('text/html');
+    expect(request.headers['content-type']).toBe('application/x-www-form-urlencoded');
+    expect(request.headers.referer).toBe('https://html.duckduckgo.com/');
+    expect(request.headers['user-agent']).toContain('Mozilla/5.0');
+    expect(request.headers.authorization).toBeUndefined();
+    expect(request.headers['x-api-key']).toBeUndefined();
+    expect(request.headers['x-subscription-token']).toBeUndefined();
+    expect(request.headers.cookie).toBeUndefined();
+    for (const [recency, df] of [
+      ['day', 'd'],
+      ['week', 'w'],
+      ['month', 'm'],
+      ['year', 'y'],
+      [null, null],
+    ] as const) {
+      const form = new URLSearchParams(duckDuckGoRequest({ query: 'q', recency }).body);
+      expect([form.get('q'), form.get('b'), form.get('df')]).toEqual(['q', '', df]);
+    }
+  });
+
+  it('reads DuckDuckGo’s live result__a title links and their snippets', async () => {
+    const liveHtml = `<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN">
+      <html><head><title>latest Metal API changes new features at DuckDuckGo</title></head><body class="body--html">
+        <form action="/html/" method="post"><input type="text" name="state_hidden" id="state_hidden" /></form>
+        <div class="serp__results"><div id="links" class="results">
+          <div class="result results_links results_links_deep web-result">
+            <div class="links_main links_deep result__body">
+              <h2 class="result__title"><a rel="nofollow" class="result__a" href="https://developer.apple.com/wwdc26/guides/metal/">WWDC26 Metal guide - Apple Developer</a></h2>
+              <div class="result__extras"><div class="result__extras__url"><span class="result__icon"><a href="https://developer.apple.com/wwdc26/guides/metal/"><img class="result__icon__img" alt="" src="//external-content.duckduckgo.com/ip3/developer.apple.com.ico" /></a></span><a class="result__url" href="https://developer.apple.com/wwdc26/guides/metal/">developer.apple.com/wwdc26/guides/metal/</a></div></div>
+              <a class="result__snippet" href="https://developer.apple.com/wwdc26/guides/metal/">What&#x27;s <b>new</b> in <b>Metal</b> Explore the <b>latest</b> in <b>Metal</b> tools, technologies, and resources.</a>
+            </div>
+          </div>
+        </div></div>
+      </body></html>`;
+    const server = await fake({ body: liveHtml, headers: { 'Content-Type': 'text/html; charset=UTF-8' } });
+    expect(parseWebResultText(await duckduckgoSearch(ARGS, ctx(server)))).toMatchObject({
+      kind: 'search',
+      provider: 'duckduckgo',
+      results: [
+        {
+          title: 'WWDC26 Metal guide - Apple Developer',
+          url: 'https://developer.apple.com/wwdc26/guides/metal/',
+          snippet: "What's new in Metal Explore the latest in Metal tools, technologies, and resources.",
+        },
+      ],
+    });
+  });
+
+  it('direct reads main HTML content with no key and paginates the shared result format', async () => {
+    const page = `<!doctype html><html><head><title>Metal &amp; MLX</title><script>window.evil()</script></head><body>
+      <header>Site navigation</header><nav>More navigation</nav>
+      <main><article><h1>Metal updates</h1><p>What&#x27;s new in <strong>Metal</strong>.</p>
+      <p>Copyright &copy; 2026 &middot; News &hellip;</p><pre><code>let value = 1
+  let next = 2</code></pre></article></main><footer>Footer links</footer></body></html>`;
+    const server = await fake({ body: page });
+    let calls = 0;
+    const direct = ctx(server, {
+      key: '',
+      keys: [],
+      directRequest: () => {
+        calls += 1;
+        return Promise.resolve({ kind: 'response', status: 200, text: page, contentType: 'text/html; charset=utf-8' });
+      },
+    });
+    const first = parseWebResultText(await directFetch('https://example.com/metal', direct));
+    expect(first).toMatchObject({
+      kind: 'page',
+      provider: 'direct',
+      url: 'https://example.com/metal',
+      title: 'Metal & MLX',
+    });
+    if (first?.kind !== 'page') throw new Error('expected page');
+    expect(first.text).toContain("# Metal updates\n\nWhat's new in Metal.");
+    expect(first.text).toContain('Copyright © 2026 · News …');
+    expect(first.text).toContain('let value = 1\n  let next = 2');
+    expect(first.text).not.toContain('Site navigation');
+    expect(first.text).not.toContain('More navigation');
+    expect(first.text).not.toContain('Footer links');
+    expect(first.text).not.toContain('window.evil');
+    const longPage = `<title>Long</title><main><p>${'a'.repeat(13_000)}</p></main>`;
+    const long = parseWebResultText(
+      await directFetch('https://example.com/long', {
+        ...direct,
+        directRequest: () =>
+          Promise.resolve({ kind: 'response', status: 200, text: longPage, contentType: 'text/html' }),
+      }),
+    );
+    if (long?.kind !== 'page') throw new Error('expected long page');
+    expect(long.part).toMatchObject({ start: 0, end: 12_000 });
+    const next = parseWebResultText(
+      await directFetch(
+        'https://example.com/long',
+        {
+          ...direct,
+          directRequest: () =>
+            Promise.resolve({ kind: 'response', status: 200, text: longPage, contentType: 'text/html' }),
+        },
+        long.part!.end,
+      ),
+    );
+    if (next?.kind !== 'page') throw new Error('expected next page');
+    expect(next.part).toMatchObject({ start: 12_000, end: 13_000, total: 13_000 });
+    expect(next.text).toHaveLength(1_000);
+    expect(calls).toBe(1);
+    expect(parseWebResultText(await directFetch('https://127.0.0.1/', direct))).toMatchObject({
+      code: 'blocked',
+      provider: 'direct',
+    });
+  });
+
+  it('direct preserves safe links and admits their exact addresses to the next page read', async () => {
+    const page = `<!doctype html><html><head><title>Linked page</title></head><body>
+      <header><a href="https://outside.example/header">Outside header</a></header>
+      <main>
+        <p>Read the <a href="https://example.com/docs/guide?q=a&amp;b#intro"><strong>absolute guide</strong></a>.</p>
+        <p><a href="../next/path#part">Relative <em>guide</em></a> and <a href="//example.org/start">protocol-relative</a>.</p>
+        <p><a href="j&#x61;vascript:alert(1)">Script label</a>, <a href="data:text/html,bad">Data label</a>, <a href="mailto:person@example.com">Mail label</a>.</p>
+        <p><a href="https://user:secret@example.com/private">Credential label</a>, <a href="http://127.0.0.1/private">Private label</a>, <a href="https://router.local/private">Local label</a>.</p>
+        <p>Before <a href="/unfinished">unfinished <strong>label</strong>. After.</p>
+        <pre><code>const link = '<a href="/literal">label</a>';</code></pre>
+      </main><footer><a href="https://outside.example/footer">Outside footer</a></footer>
+    </body></html>`;
+    const server = await fake({ body: page });
+    let requested: URL | undefined;
+    const direct = ctx(server, {
+      key: '',
+      keys: [],
+      directRequest: ({ url }) => {
+        requested = url;
+        return Promise.resolve({ kind: 'response', status: 200, text: page, contentType: 'text/html; charset=utf-8' });
+      },
+    });
+    const result = parseWebResultText(await directFetch('https://example.com/docs/current/page', direct));
+    if (result?.kind !== 'page') throw new Error('expected linked page');
+    expect(requested?.href).toBe('https://example.com/docs/current/page');
+    expect(result.text).toContain('Read the [absolute guide](https://example.com/docs/guide?q=a&b).');
+    expect(result.text).toContain(
+      '[Relative guide](https://example.com/docs/next/path) and [protocol-relative](https://example.org/start).',
+    );
+    for (const label of [
+      'Script label',
+      'Data label',
+      'Mail label',
+      'Credential label',
+      'Private label',
+      'Local label',
+      'unfinished label',
+    ]) {
+      expect(result.text).toContain(label);
+    }
+    expect(result.text).toContain('Script label, Data label, Mail label.');
+    expect(result.text).toContain('Credential label, Private label, Local label.');
+    expect(result.text).not.toContain('alert(1)');
+    expect(result.text).not.toContain('user:secret');
+    expect(result.text).not.toContain('127.0.0.1');
+    expect(result.text).not.toContain('router.local');
+    expect(result.text).toContain("const link = 'label';");
+    expect(result.text).not.toContain('literal)');
+    expect(result.text).not.toContain('outside.example');
+    expect(result.text.match(/absolute guide/gu)).toHaveLength(1);
+    expect(result.text.match(/Relative guide/gu)).toHaveLength(1);
+
+    const ledger = new AddressLedger();
+    ledger.addPageText(result.text);
+    const members = new Set(ledger.members());
+    expect(ledgerAllows(members, 'https://example.com/docs/guide?q=a&b')).toBe(true);
+    expect(ledgerAllows(members, 'https://example.com/docs/next/path')).toBe(true);
+    expect(ledgerAllows(members, 'https://example.org/start')).toBe(true);
+    expect(ledgerAllows(members, 'https://outside.example/header')).toBe(false);
+    expect(htmlText('<main><p><a href="/plain">Plain label</a></p></main>').text).toBe('Plain label');
+    expect(
+      readableText('<main><p><a href="/base">Base label</a></p></main>', 'text/html', 'https://example.com/root'),
+    ).toEqual({ title: '', text: '[Base label](https://example.com/base)' });
+    expect(
+      htmlText('<main><p><code><a href="/code">Code label</a></code></p></main>', 'https://example.com/').text,
+    ).toBe('Code label');
+  });
+
+  it('direct accepts plain text, refuses unsupported responses and does not follow redirects', async () => {
+    const server = await fake({ body: '' });
+    let requests = 0;
+    const direct = ctx(server, {
+      key: '',
+      keys: [],
+      directRequest: () => {
+        requests += 1;
+        return Promise.resolve({
+          kind: 'response',
+          status: 200,
+          text: 'plain text',
+          contentType: 'text/plain; charset=utf-8',
+        });
+      },
+    });
+    expect(parseWebResultText(await directFetch('https://example.com/text', direct))).toMatchObject({
+      kind: 'page',
+      title: '',
+      text: 'plain text',
+    });
+    for (const [status, contentType, text, code] of [
+      [200, 'application/pdf', '%PDF-1.7', 'no-content'],
+      [200, 'text/html', '<title>Only title</title>', 'no-content'],
+      [302, 'text/html', '', 'provider-error'],
+      [404, 'text/html', '<p>Missing</p>', 'no-content'],
+    ] as const) {
+      expect(
+        parseWebResultText(
+          await directFetch('https://example.com/other', {
+            ...direct,
+            directRequest: () => Promise.resolve({ kind: 'response', status, text, contentType }),
+          }),
+        ),
+      ).toMatchObject({ kind: 'error', code, provider: 'direct' });
+    }
+    expect(requests).toBe(1);
+    expect(readableText('plain text', 'text/plain')).toEqual({ title: '', text: 'plain text' });
+    expect(readableText('{}', 'application/json')).toBeNull();
+  });
+
+  it('HTML extraction handles main roles, article and body fallbacks, lists, tables and inline tags', () => {
+    expect(htmlText('<title>A &amp; B</title><div role="main"><p>One <em>two</em></p></div><p>Outside</p>')).toEqual({
+      title: 'A & B',
+      text: 'One two',
+    });
+    expect(htmlText('<nav>Menu</nav><article><h2>Article</h2><p>Body</p></article>').text).toBe('## Article\n\nBody');
+    expect(htmlText('<nav>Menu</nav><h1>Fallback</h1><p>1 &lt; 2 &amp; more</p><footer>Footer</footer>').text).toBe(
+      '# Fallback\n\n1 < 2 & more',
+    );
+    expect(
+      htmlText('<main><ul><li>One</li><li>Two</li></ul><table><tr><th>Name</th><td>Value</td></tr></table></main>')
+        .text,
+    ).toBe('- One\n\n- Two\n\nName | Value |');
+    expect(htmlText('<main><p title="x > y">Quoted &gt; bracket</p><!-- comment --></main>').text).toBe(
+      'Quoted > bracket',
+    );
+    expect(htmlText('<main><script><div>bad</div></script><p>Safe</p><svg><text>bad</text></svg></main>').text).toBe(
+      'Safe',
+    );
+    expect(htmlText('<div role="main"><p>Content</p></div><p>Outside</p>').text).toBe('Content');
+    expect(htmlText('<div role="main"><p>Content</p></main><p>Outside</p>').text).toBe('Content');
+    expect(htmlText('<main><p>Content</p></div><p>Outside</p>').text).toBe('Content');
+    expect(htmlText('<div role="main"><div><p>First</p></div><p>Second</p></div><p>Outside</p>').text).toBe(
+      'First\n\nSecond',
+    );
+    const nested = `${'<div>'.repeat(10_000)}<p>Deep</p>${'</div>'.repeat(10_000)}`;
+    const started = performance.now();
+    expect(htmlText(nested).text).toContain('Deep');
+    expect(performance.now() - started).toBeLessThan(2_000);
   });
 
   it('Exa contents: POST /contents with one address and a text cap; no result is no-content', async () => {
@@ -317,6 +613,60 @@ describe('provider failures', () => {
     }
   });
 
+  it('DuckDuckGo maps 403, 429 and a 200 anomaly form to rate-limited, never key-rejected', async () => {
+    for (const answer of [
+      { status: 403, body: 'blocked' },
+      { status: 429, body: 'slow down' },
+      { body: '<form id="challenge-form"><input name="captcha"></form>' },
+      { body: '<div data-testid="anomaly-modal">Unusual traffic</div>' },
+    ]) {
+      const server = await fake(answer);
+      expect(parseWebResultText(await duckduckgoSearch(ARGS, ctx(server)))).toMatchObject({
+        kind: 'error',
+        provider: 'duckduckgo',
+        code: 'rate-limited',
+      });
+    }
+  });
+
+  it('DuckDuckGo distinguishes an empty result form from malformed HTML and other statuses', async () => {
+    const empty = await fake({ body: '<form id="search_form" action="/html/"><input name="q"></form>' });
+    expect(await duckduckgoSearch(ARGS, ctx(empty))).toBe('WEB_SEARCH provider=duckduckgo results=0');
+    for (const body of [
+      'plain text',
+      '<html><p>not a result</p></html>',
+      '<form><h2><a class="result__link">unfinished',
+    ]) {
+      const server = await fake({ body });
+      expect(parseWebResultText(await duckduckgoSearch(ARGS, ctx(server)))).toMatchObject({ code: 'provider-error' });
+    }
+    for (const status of [401, 402, 500]) {
+      const server = await fake({ status, body: '<form action="/html/"></form>' });
+      expect(parseWebResultText(await duckduckgoSearch(ARGS, ctx(server)))).toMatchObject({ code: 'provider-error' });
+    }
+  });
+
+  it('DuckDuckGo scans a 2 MiB run of unclosed tags without quadratic backtracking', () => {
+    const parsed = parseDuckDuckGo(
+      '<h2><a class="result__link" href="https://example.com">a < b &lt; c</a></h2><a class="result__snippet">x < y</a>',
+    );
+    expect(parsed.results).toMatchObject([{ title: 'a < b < c', snippet: 'x < y' }]);
+    const run = '<'.repeat(MAX_RESPONSE_BYTES);
+    const started = performance.now();
+    expect(parseDuckDuckGo(run)).toMatchObject({ results: [], resultLinks: 0, form: false });
+    expect(performance.now() - started).toBeLessThan(2_000);
+  });
+
+  it('DuckDuckGo enforces the body cap and a real keyless validation search', async () => {
+    const large = await fake({ body: Buffer.alloc(MAX_RESPONSE_BYTES + 10, 0x61) });
+    expect(parseWebResultText(await duckduckgoSearch(ARGS, ctx(large)))).toMatchObject({ code: 'provider-error' });
+    const good = await fake({ body: '<form action="/html/"></form>' });
+    const context = { ...ctx(good), key: '', keys: [] };
+    await expect(duckDuckGoResponse(ARGS, context)).resolves.toMatchObject({ results: [], resultLinks: 0 });
+    const challenge = await fake({ body: '<div data-testid="anomaly-modal"></div>' });
+    await expect(duckDuckGoResponse(ARGS, ctx(challenge))).resolves.toEqual({ error: 'rate-limited' });
+  });
+
   it('a body that is not JSON, or not the expected shape, is provider-error', async () => {
     const notJson = await fake({ body: `<html>${KEY}</html>` });
     const wrong = await fake({ json: { results: 'nope', data: 'nope' } });
@@ -370,7 +720,7 @@ describe('provider failures', () => {
     };
     const rejecting: typeof fetch = () => Promise.reject(new TypeError(`fetch failed ${KEY}`));
     for (const f of [throwing, rejecting]) {
-      for (const [id, call] of Object.entries(SEARCH_CALLS)) {
+      for (const [id, call] of Object.entries({ ...SEARCH_CALLS, duckduckgo: duckduckgoSearch })) {
         const text = await call(ARGS, ctx({ baseUrl: 'http://127.0.0.1:9' }, { fetch: f }));
         expect([id, parseWebResultText(text)]).toMatchObject([id, { kind: 'error', code: 'offline' }]);
         expect(text).not.toContain(KEY);
@@ -446,6 +796,7 @@ describe('a Chat turn with adapter-written web results', () => {
         {
           fetch: (input, init) => fetch(input, init),
           baseUrls: {
+            duckduckgo: provider.baseUrl,
             exa: provider.baseUrl,
             deepseek: provider.baseUrl,
             brave: provider.baseUrl,

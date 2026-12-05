@@ -4,8 +4,9 @@
  * is still saved.
  */
 
+import { validateDuckDuckGo } from '../web/adapters/duckduckgo.js';
 import { httpJson, list, record, type HttpRequest } from '../web/http.js';
-import type { KeyCheck, ProviderFacts, ProviderId } from './types.js';
+import type { KeyCheck, KeyedProviderId, ProviderFacts } from './types.js';
 
 export const VALIDATE_TIMEOUT_MS = 10_000;
 
@@ -20,7 +21,7 @@ export interface ValidateDeps {
   timeoutMs?: number;
 }
 
-function request(id: ProviderId, key: string, deps: ValidateDeps): HttpRequest {
+function request(id: KeyedProviderId, key: string, deps: ValidateDeps): HttpRequest {
   const common = {
     fetch: deps.fetch,
     baseUrl: deps.baseUrl,
@@ -101,8 +102,23 @@ function firecrawlFacts(data: Record<string, unknown>): ProviderFacts | null {
   return Object.keys(facts).length === 0 ? null : facts;
 }
 
+/** DuckDuckGo's check is a real search, independent of the Keychain. */
+export async function validateDuckDuckGoProvider(deps: ValidateDeps): Promise<KeyValidation> {
+  const check = await validateDuckDuckGo(
+    {
+      baseUrl: deps.baseUrl,
+      key: '',
+      fetch: deps.fetch,
+      now: Date.now,
+      keys: [],
+    },
+    deps.timeoutMs ?? VALIDATE_TIMEOUT_MS,
+  );
+  return { check, facts: null };
+}
+
 /** Checks one key. Never throws. */
-export async function validateKey(id: ProviderId, key: string, deps: ValidateDeps): Promise<KeyValidation> {
+export async function validateKey(id: KeyedProviderId, key: string, deps: ValidateDeps): Promise<KeyValidation> {
   const reply = await httpJson(request(id, key, deps));
   if (reply.kind === 'failed') return { check: 'unverified', facts: null };
   // Exa answers 403 `FEATURE_DISABLED` to a key it accepted when the team has no monitors; search does not need them.

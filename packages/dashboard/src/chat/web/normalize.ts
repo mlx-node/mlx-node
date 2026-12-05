@@ -164,13 +164,16 @@ export function cleanResults(
   raw: readonly RawResult[],
   count: number,
   keys: readonly string[],
+  deduplicate = false,
 ): Array<Omit<WebSearchItem, 'n'>> {
   const max = Math.min(Math.max(1, Math.trunc(count)), MAX_RESULTS);
   const items: Array<Omit<WebSearchItem, 'n'>> = [];
+  const seen = new Set<string>();
   for (const r of raw) {
     if (items.length >= max) break;
     const url = redactKeys(oneLineField(typeof r.url === 'string' ? r.url : ''), keys);
-    if (url === '' || url.length > URL_CHARS || !isHttpUrl(url)) continue;
+    if (url === '' || url.length > URL_CHARS || !isHttpUrl(url) || (deduplicate && seen.has(url))) continue;
+    seen.add(url);
     items.push({
       title: field(r.title, TITLE_CHARS, keys),
       url,
@@ -187,8 +190,9 @@ export function searchText(
   raw: readonly RawResult[],
   count: number,
   keys: readonly string[],
+  deduplicate = false,
 ): string {
-  const items = cleanResults(raw, count, keys);
+  const items = cleanResults(raw, count, keys, deduplicate);
   let text = formatSearchText(provider, items);
   while (text.length > SEARCH_TEXT_CHARS && items.length > 0) {
     items.pop();

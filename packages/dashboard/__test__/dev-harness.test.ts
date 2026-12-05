@@ -39,6 +39,7 @@ type Listener = (data: unknown, client: HarnessClient) => void;
 
 /** Base URLs as the harness gets them from its fake providers. */
 const LOOPBACK = {
+  duckduckgo: 'http://127.0.0.1:41000',
   exa: 'http://127.0.0.1:41001',
   deepseek: 'http://127.0.0.1:41002',
   brave: 'http://127.0.0.1:41003',

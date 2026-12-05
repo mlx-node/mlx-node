@@ -26,6 +26,7 @@ import { PROVIDER_ORIGINS } from '../web/http.js';
 import { checkKeyFormat, type SecretStore } from './secrets.js';
 import {
   defaultSettings,
+  KEYED_PROVIDER_IDS,
   PROVIDER_IDS,
   type ProviderSettings,
   readSettings,
@@ -34,6 +35,7 @@ import {
 } from './settings.js';
 import type { ProviderSource } from './source.js';
 import type {
+  FetchProviderId,
   KeyCheck,
   ProviderCheckReply,
   ProviderFacts,
@@ -44,7 +46,7 @@ import type {
   ProviderState,
   SearchProviderId,
 } from './types.js';
-import { validateKey } from './validate.js';
+import { validateDuckDuckGoProvider, validateKey } from './validate.js';
 
 /** Every Keychain call races this. */
 export const KEYCHAIN_CALL_MS = 8_000;
@@ -52,6 +54,7 @@ export const KEYCHAIN_CALL_MS = 8_000;
 export const WORK_PATH_ASK_GAP_MS = 15_000;
 
 const PROVIDER_NAMES: Readonly<Record<ProviderId, string>> = {
+  duckduckgo: 'DuckDuckGo',
   exa: 'Exa',
   deepseek: 'DeepSeek',
   brave: 'Brave',
@@ -150,7 +153,7 @@ export class ProvidersService implements ProviderSource {
       searchProvider: search ?? 'none',
       searchKey: search === null ? '' : (this.keys.get(search) ?? ''),
       fetchProvider: fetchProvider ?? 'none',
-      fetchKey: fetchProvider === null ? '' : (this.keys.get(fetchProvider) ?? ''),
+      fetchKey: fetchProvider === null || fetchProvider === 'direct' ? '' : (this.keys.get(fetchProvider) ?? ''),
     };
   }
 
@@ -269,6 +272,7 @@ export class ProvidersService implements ProviderSource {
 
   /** `PUT /api/providers/:id/key`: checked first; a rejected key is not saved and any earlier key stays. */
   async putKey(id: ProviderId, raw: string): Promise<ProviderKeyReply> {
+    if (id === 'duckduckgo') throw ApiError.badRequest('DuckDuckGo does not use an API key.');
     const key = checkKeyFormat(raw);
     if (key === null) throw ApiError.badRequest('That does not look like an API key.');
     await this.start();
@@ -304,6 +308,7 @@ export class ProvidersService implements ProviderSource {
 
   /** `DELETE /api/providers/:id/key`: the selection that used the key is cleared and its skills are removed. */
   async deleteKey(id: ProviderId): Promise<ProvidersResponse> {
+    if (id === 'duckduckgo') throw ApiError.badRequest('DuckDuckGo does not use an API key.');
     await this.start();
     return this.exclusive(async () => {
       if (this.writing.has(id)) throw keychainError();
@@ -329,6 +334,14 @@ export class ProvidersService implements ProviderSource {
    */
   async validate(id: ProviderId): Promise<ProviderCheckReply> {
     await this.start();
+    if (id === 'duckduckgo') {
+      const result = await validateDuckDuckGoProvider(this.validateDeps(id));
+      return this.exclusive(async () => {
+        this.recordCheck(id, result.check, null);
+        await writeSettings(this.opts.paths.providers, this.settings);
+        return { check: result.check, providers: this.snapshot() };
+      });
+    }
     const generation = this.generation(id);
     const pending = (async () => this.opts.secrets.get(id))();
     const read = await this.race(() => pending);
@@ -422,7 +435,7 @@ export class ProvidersService implements ProviderSource {
   private start(): Promise<void> {
     this.started ??= this.exclusive(async () => {
       this.settings = await readSettings(this.opts.paths.providers);
-      await Promise.all(PROVIDER_IDS.map((id) => this.fill(id)));
+      await Promise.all(KEYED_PROVIDER_IDS.map((id) => this.fill(id)));
       const wanted = this.wantedProviders();
       const repaired = repairSettings(this.settings, (p) => this.knownConfigured(p));
       this.vanished = wanted.find((p) => !this.wantedProviders().includes(p)) ?? null;
@@ -460,7 +473,7 @@ export class ProvidersService implements ProviderSource {
     return this.exclusive(async () => this.snapshot());
   }
 
-  private async fill(id: ProviderId): Promise<void> {
+  private async fill(id: (typeof KEYED_PROVIDER_IDS)[number]): Promise<void> {
     const pending = (async () => this.opts.secrets.get(id))();
     const read = await this.race(() => pending);
     if (read.kind === 'value') {
@@ -545,7 +558,7 @@ export class ProvidersService implements ProviderSource {
 
   /** True while the Keychain has not answered for some provider. */
   private unknownKeys(): boolean {
-    return PROVIDER_IDS.some((p) => !this.keys.has(p));
+    return KEYED_PROVIDER_IDS.some((p) => !this.keys.has(p));
   }
 
   private generation(id: ProviderId): number {
@@ -566,7 +579,7 @@ export class ProvidersService implements ProviderSource {
 
   private async rereadAll(): Promise<Array<{ id: ProviderId; generation: number; read: Raced<string | null> }>> {
     return Promise.all(
-      PROVIDER_IDS.map(async (id) => {
+      KEYED_PROVIDER_IDS.map(async (id) => {
         const generation = this.generation(id);
         return { id, generation, read: await this.race(() => this.opts.secrets.get(id)) };
       }),
@@ -631,7 +644,7 @@ export class ProvidersService implements ProviderSource {
 
   private wantedProviders(): ProviderId[] {
     const wanted: ProviderId[] = [];
-    if (this.settings.search !== null) wanted.push(this.settings.search);
+    if (this.settings.search !== null && this.settings.search !== 'duckduckgo') wanted.push(this.settings.search);
     if (this.settings.firecrawl) wanted.push('firecrawl');
     return wanted;
   }
@@ -698,7 +711,7 @@ export class ProvidersService implements ProviderSource {
   }
 
   private configured(id: ProviderId): boolean {
-    return typeof this.keys.get(id) === 'string';
+    return id === 'duckduckgo' || typeof this.keys.get(id) === 'string';
   }
 
   /** null when the Keychain has not answered for this provider. */
@@ -720,8 +733,10 @@ export class ProvidersService implements ProviderSource {
     return this.firecrawlOn() && this.installed.get('firecrawl') === true && this.cliFound;
   }
 
-  private fetchProvider(): ProviderId | null {
-    return this.firecrawlOn() ? 'firecrawl' : this.selectedSearch();
+  private fetchProvider(): FetchProviderId | null {
+    if (this.settings.firecrawl) return this.firecrawlOn() ? 'firecrawl' : null;
+    const search = this.selectedSearch();
+    return search === 'duckduckgo' ? 'direct' : search;
   }
 
   private needsKey(id: ProviderId): ApiError {
@@ -740,6 +755,7 @@ export class ProvidersService implements ProviderSource {
       const installed = this.installed.get(id) === true;
       return {
         id,
+        auth: id === 'duckduckgo' ? 'none' : 'key',
         role: id === 'firecrawl' ? 'crawl' : 'search',
         configured,
         check: configured ? (check?.status ?? null) : null,
@@ -754,7 +770,7 @@ export class ProvidersService implements ProviderSource {
         work:
           id === 'firecrawl'
             ? { ready: this.firecrawlInWork(), missing: this.cliFound ? null : 'firecrawl-cli' }
-            : { ready: selected && installed, missing: null },
+            : { ready: id !== 'duckduckgo' && selected && installed, missing: null },
         facts: configured ? (this.facts.get(id) ?? null) : null,
       };
     });

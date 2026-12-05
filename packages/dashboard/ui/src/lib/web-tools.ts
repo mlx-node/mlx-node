@@ -425,6 +425,8 @@ export function matchCitations(
 }
 
 const PROVIDER_NAMES: Readonly<Record<string, string>> = {
+  direct: 'Direct',
+  duckduckgo: 'DuckDuckGo',
   exa: 'Exa',
   deepseek: 'DeepSeek',
   brave: 'Brave',
