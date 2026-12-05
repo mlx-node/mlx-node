@@ -1398,6 +1398,7 @@ impl Store {
     /// Auxiliary source checkpoints contribute only descriptors, so their
     /// unrelated target tensors must not participate in residency admission.
     pub(super) fn open_metadata(path: &Path, _root: Option<&Path>) -> Result<Self> {
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut s = Self::open_descriptors(path)?;
         #[cfg(unix)]
         if s.gguf {
