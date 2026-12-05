@@ -142,14 +142,18 @@ describe('DuckDuckGo provider service', () => {
     const server = await startFakeProvider({ body: DUCKDUCKGO_HTML, delayMs: 30 });
     servers.push(server);
     const started = Date.now();
-    await expect(
-      validateDuckDuckGoProvider({
-        baseUrl: server.baseUrl,
-        fetch: (input, init) => fetch(input, init),
-        timeoutMs: 5,
-      }),
-    ).resolves.toEqual({ check: 'unverified', facts: null });
-    expect(Date.now() - started).toBeLessThan(500);
+    const result = await validateDuckDuckGoProvider({
+      baseUrl: server.baseUrl,
+      fetch: (input, init) => fetch(input, init),
+      timeoutMs: 5,
+    });
+    const elapsed = Date.now() - started;
+    expect(result).toEqual({ check: 'unverified', facts: null });
+    expect(elapsed).toBeLessThan(500);
+    const receivedAt = Date.now();
+    while (server.requests.length === 0 && Date.now() - receivedAt < 500) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
     expect(server.requests).toHaveLength(1);
   });
 
