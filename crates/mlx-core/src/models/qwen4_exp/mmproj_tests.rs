@@ -747,6 +747,7 @@ fn discovery_rules_parent_precedence_filtering_ties_and_explicit_auxiliary() {
 
 #[test]
 fn gguf_mmproj_image_turn_and_live_continuation_reuse_without_reencoding_vision() {
+    let _host = memory::scoped_fixture_host();
     let dir = TestDir::new("e2e-image-continue");
     let quant_dir = dir.0.join("UD-Q4_K_XL");
     fs::create_dir_all(&quant_dir).unwrap();
