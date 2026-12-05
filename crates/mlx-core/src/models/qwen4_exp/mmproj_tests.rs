@@ -1449,6 +1449,17 @@ impl MultimodalDriver {
         }
     }
 
+    /// Disable wall-clock `decode_share` pacing (same pattern as
+    /// `inkling2_dflash2_auto_sampled_staggered_arrival_no_mid_turn_hol_blocking`
+    /// in `hybrid_scheduler.rs`) for tests that assert concurrent decode
+    /// occupancy (`max_batch_occupancy >= 2`) rather than decode-debt pacing.
+    /// Under CI jitter or cold Metal shader compile, prefill wall-clock spikes
+    /// can inflate `decode_debt_ms` enough to starve a concurrent turn's
+    /// prefill past a short `max_new_tokens` text peer.
+    fn disable_decode_share(&mut self) {
+        self.state.set_decode_share_for_test(0.0);
+    }
+
     fn drive_chat(
         &mut self,
         mut rx: tokio::sync::oneshot::Receiver<Result<crate::engine::types::ChatResult>>,
@@ -4628,6 +4639,7 @@ fn cached_image_followup_runs_concurrently_with_text_lane_and_publishes_deeper_p
     // Primary 4-lane scheduler: Turn 1 (cold image, exclusive barrier).
     let (_dir, _, _, inner) = build_multimodal_inner("sched-cached-img-conc", true);
     let mut driver = MultimodalDriver::new(inner);
+    driver.disable_decode_share();
     let mut t1 = driver.enqueue_stream_start("img-1", make_turn1(), cfg.clone());
     driver.drive_streams(&mut [&mut t1]);
     let t1_done = t1.done().clone();
@@ -4763,6 +4775,7 @@ fn shape1_cached_image_continue_runs_concurrently_with_text_lane() {
     // Primary 4-lane scheduler: Turn 1 cold image (keep owner live!).
     let (_dir, _, _, inner) = build_multimodal_inner("sched-shape1-conc", true);
     let mut driver = MultimodalDriver::new(inner);
+    driver.disable_decode_share();
     let t1 = driver
         .session_start(
             "img-live",
@@ -5429,6 +5442,7 @@ fn partial_image_prefix_bridge_runs_concurrently_without_vit_and_publishes_full_
     // 1. Primary 4-lane scheduler: single-turn Turn 1 publishes partial cell at row 64.
     let (_dir, _, _, inner) = build_multimodal_inner("sched-partial-img-bridge", true);
     let mut driver = MultimodalDriver::new(inner);
+    driver.disable_decode_share();
     let mut t1 = driver.enqueue_stream_start("pimg-1", make_turn1(), cfg.clone());
     driver.drive_streams(&mut [&mut t1]);
     let t1_done = t1.done().clone();
@@ -5868,6 +5882,7 @@ fn contended_ssd_only_media_prefix_falls_back_without_blocking_active_lane_and_p
         let root = Root::new();
         let (_dir, _, _, inner_raw) = build_multimodal_inner("contended-ram-over-ssd", true);
         let mut driver = MultimodalDriver::new(on_disk(inner_raw, &root));
+        driver.disable_decode_share();
         let t1 = driver
             .session_start("ram-1", make_turn1(), cfg.clone())
             .unwrap();
@@ -6179,6 +6194,7 @@ fn same_owner_in_flight_image_turn_queues_cleanly_without_error_when_unrelated_m
 
     let (_dir, _, _, inner) = build_multimodal_inner("same-owner-inflight-img", true);
     let mut driver = MultimodalDriver::new(inner);
+    driver.disable_decode_share();
 
     // Seed an unrelated media prefix (`blue_png`) so `has_stored_media_prefix()` is true.
     let blue_seed = driver
@@ -6353,6 +6369,7 @@ fn capped_kv_pool_two_concurrent_cached_image_turns_do_not_deadlock_on_decode_gr
     let (_dir, _, cfg, mut inner) = build_multimodal_inner("capped-kv-non-preemptible", true);
     inner.decoder.paged = Some(paged::create_with_blocks(&cfg, 8, 8).unwrap());
     let mut driver = MultimodalDriver::new(inner);
+    driver.disable_decode_share();
 
     let t1 = driver
         .session_start("seed-red", make_turn1(), seed_cfg.clone())
@@ -6508,6 +6525,7 @@ fn partial_image_bridge_two_images_with_long_text_gap_splices_bounded_slices_bit
     // 1. Seed `blue_png` into `vision.cache` and Turn 1 (`red_png`) into row-96 RAM prefix.
     let (_dir, _, _, inner) = build_pinned("r2-f2-two-img-gap");
     let mut driver = MultimodalDriver::new(inner);
+    driver.disable_decode_share();
     let _ = driver
         .session_start(
             "seed-blue",
@@ -7182,6 +7200,7 @@ fn concurrent_cached_image_turns_defer_when_headroom_caps_pool_growth() {
         inner.decoder.paged = Some(dyn_adapter);
     }
     let mut driver = MultimodalDriver::new(inner);
+    driver.disable_decode_share();
 
     // Seed `blue_png` prefix at row 96 (3 blocks), then drop encoder + release seed.
     let seed_res = driver
@@ -7947,6 +7966,7 @@ fn block_aligned_image_end_checkpoint_without_vision_cache_runs_concurrently() {
 
     let (_dir, _, _, inner) = build_multimodal_inner("r4-f3-block-aligned-image-end", true);
     let mut driver = MultimodalDriver::new(inner);
+    driver.disable_decode_share();
 
     let t1_done = driver
         .session_start("r4f3-seed", make_turn1(), cfg.clone())
@@ -8274,6 +8294,7 @@ fn plain_text_start_replacing_idle_image_owner_runs_concurrently_with_cached_ima
 
     let (_dir, _, _, inner) = build_multimodal_inner("r5-f2-text-replaces-idle-img", true);
     let mut driver = MultimodalDriver::new(inner);
+    driver.disable_decode_share();
 
     // 1. Owner A runs an image Turn 1 and goes idle, leaving an idle media row
     //    on Owner A's `seq_id` AND a row-96 RAM media prefix for `blue_png`.
@@ -8397,6 +8418,7 @@ fn ssd_restore_preserves_exact_media_splits_image_for_block_aligned_and_split_ch
         let root = Root::new();
         let (_dir, _, _, inner_raw) = build_multimodal_inner("r5-f3-ssd-exact-end", true);
         let mut driver = MultimodalDriver::new(on_disk(inner_raw, &root));
+        driver.disable_decode_share();
 
         let prefix_30: String = std::iter::once("describe".to_string())
             .chain((8..=36).map(|i| format!("t{i}")))

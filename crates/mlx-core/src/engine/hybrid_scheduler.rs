@@ -10495,6 +10495,11 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
     }
 
     #[cfg(test)]
+    pub(crate) fn set_decode_share_for_test(&mut self, decode_share: f64) {
+        self.scheduler.set_decode_share_for_test(decode_share);
+    }
+
+    #[cfg(test)]
     pub(crate) fn active_turn_count(&self) -> usize {
         self.scheduler.waiting_len() + self.scheduler.running_len()
     }
