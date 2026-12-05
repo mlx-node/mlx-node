@@ -8,7 +8,13 @@ import { compareAppVersions } from '../../../src/app-version.js';
 export type ChangeType = 'new' | 'improved' | 'fixed';
 
 /** A highlight's mini demo in the app dialog, drawn from the app's own components with example data. */
-export type DemoKey = 'warm-start' | 'engine-control' | 'recommended-model';
+export type DemoKey =
+  | 'warm-start'
+  | 'engine-control'
+  | 'recommended-model'
+  | 'web-search-duckduckgo'
+  | 'gmail-route'
+  | 'qwen4-model';
 
 export interface ChangelogHighlight {
   title: string;
@@ -40,50 +46,71 @@ export const CHANGELOG: readonly ChangelogEntry[] = [
     date: null,
     highlights: [
       {
+        title: 'Web search with no API key',
+        text: 'Choose DuckDuckGo on the Web Search page with Crawler off to search the web and read approved pages directly in Chat and Work. No account or API key needed.',
+        demo: 'web-search-duckduckgo',
+      },
+      {
         title: 'Gmail in Chat and Work',
-        text: 'Connect Gmail with a few clicks and ask what needs your reply. The model searches, reads and drafts. Only you can send.',
+        text: 'Connect up to 5 Gmail accounts and ask what needs your reply. Gmail connects directly to Google with no Portato server, and only you can send.',
+        demo: 'gmail-route',
+      },
+      {
+        title: 'Qwen4-35B-A3B on Apple Silicon',
+        text: 'Download Qwen4-35B-A3B on Apple Silicon Macs with at least 32 GB of memory for vision, up to 1M context depending on available memory, and fast speculative answers.',
+        demo: 'qwen4-model',
       },
     ],
     changes: [
       {
         type: 'new',
-        text: 'Connect Gmail from the Tools menu or Settings › Integrations. You sign in once in your browser, and nothing needs to be typed.',
+        text: 'Connect Gmail from the Tools menu or Settings › Integrations, where GitHub sign-in also moved from Coding.',
         pr: 486,
       },
       {
         type: 'new',
-        text: 'The model searches and reads your mail, and each search and read shows in the conversation. It writes replies as drafts that you can edit.',
+        text: 'Your Gmail sign-in stays in the macOS Keychain, Windows Credential Manager or system keyring, and by default Chat asks before searching the web after reading mail.',
         pr: 486,
       },
       {
         type: 'new',
-        text: 'A draft is sent only when you click Send, and you have 5 seconds to undo it.',
-        pr: 486,
-      },
-      {
-        type: 'new',
-        text: 'Your mail goes only between your computer and Google. The sign-in is kept in the macOS Keychain, the Windows Credential Manager or the system keyring.',
-        pr: 486,
-      },
-      {
-        type: 'new',
-        text: 'After Chat reads your mail, it asks you before each web search, shows what it will send, and lets you always allow it.',
-        pr: 486,
-      },
-      {
-        type: 'new',
-        text: 'Connect up to 5 Gmail accounts. A search covers all of them, and each draft shows the account it is sent from.',
+        text: 'Sending a Gmail draft waits 5 seconds with an Undo button, and each draft shows which account it sends from.',
         pr: 487,
       },
       {
         type: 'new',
-        text: 'Gmail settings now start with where your mail goes: between your computer and Google, never to a Portato server.',
+        text: 'Gmail settings open with a route view showing the Gmail connection goes straight to Google with no Portato server, alongside the Work access note.',
         pr: 489,
       },
       {
         type: 'improved',
-        text: 'Settings has a new Integrations tab for Gmail and GitHub. The GitHub sign-in moved there from Coding.',
-        pr: 486,
+        text: 'Your chosen search provider and separate Firecrawl Crawler toggle on the Web Search page keep working as before; select DuckDuckGo with Crawler off for direct page reads in Chat and Work.',
+        pr: 490,
+      },
+      {
+        type: 'new',
+        text: 'Set the default permission mode for new Work conversations in Settings › Coding › Work.',
+        pr: 484,
+      },
+      {
+        type: 'improved',
+        text: 'Portato no longer preloads a model when the window opens, so memory stays free until you send a message.',
+        pr: 485,
+      },
+      {
+        type: 'improved',
+        text: 'Chat uses a 48% smaller system prompt, and PDF pages are marked as data in Chat and Work.',
+        pr: 483,
+      },
+      {
+        type: 'improved',
+        text: 'Qwen 3.8 Flash Next and Inkling-2-Mini load and answer faster on NVIDIA GPUs and Windows ARM64, with faster disk cache reuse.',
+        pr: 474,
+      },
+      {
+        type: 'fixed',
+        text: 'Follow-up turns in chats with cached images now run alongside other chats, and the Engine and Overview pages show waiting for active turns instead of no free lane during exclusive turns.',
+        pr: 491,
       },
     ],
   },
