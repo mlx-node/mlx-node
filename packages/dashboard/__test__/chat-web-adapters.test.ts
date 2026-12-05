@@ -326,8 +326,8 @@ describe('provider requests', () => {
     expect(result.text).toContain("const link = 'label';");
     expect(result.text).not.toContain('literal)');
     expect(result.text).not.toContain('outside.example');
-    expect(result.text.match(/absolute guide/gu)).toHaveLength(1);
-    expect(result.text.match(/Relative guide/gu)).toHaveLength(1);
+    expect(result.text.split('[absolute guide]')).toHaveLength(2);
+    expect(result.text.split('[Relative guide]')).toHaveLength(2);
 
     const ledger = new AddressLedger();
     ledger.addPageText(result.text);
