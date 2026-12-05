@@ -140,6 +140,10 @@ pub(crate) struct TurnState<P> {
     /// The submission order a start the scheduler held before admission
     /// keeps (Splash `Request::order`).
     pub submitted_order: Option<u64>,
+    /// Whether this running turn may be preempted and replayed from scratch
+    /// under memory pressure. Cached-media turns that lack raw image payloads
+    /// set this to `false` so victim selection skips them.
+    pub preemptible: bool,
     pub payload: P,
     arrival_order: u64,
 }
@@ -271,6 +275,7 @@ impl<P> TurnState<P> {
             prefill_passes: false,
             prefill_unit: None,
             submitted_order: None,
+            preemptible: true,
             payload,
             arrival_order: 0,
         })
@@ -1219,6 +1224,12 @@ impl<P, Exclusive, Barrier> Scheduler<P, Exclusive, Barrier> {
 
     pub fn has_live_turns(&self) -> bool {
         !self.waiting.is_empty() || !self.running.is_empty()
+    }
+
+    /// Whether any waiting or running turn is non-preemptible (e.g. a
+    /// scheduled cached-media lane whose raw image payloads were dropped).
+    pub fn has_non_preemptible_live_turn(&self) -> bool {
+        self.turns().any(|turn| !turn.preemptible)
     }
 
     /// Whether the next plan owes its decode rows the step: the pass before
@@ -2261,20 +2272,38 @@ impl<P, Exclusive, Barrier> Scheduler<P, Exclusive, Barrier> {
                     .collect();
             }
             JudgePolicy::Legacy => {
-                if !blocked_rows.is_empty()
-                    && let Some(index) = self
+                if !blocked_rows.is_empty() {
+                    if let Some(index) = self
                         .running
                         .iter()
-                        .rposition(|turn| turn.status == TurnStatus::Running)
-                {
-                    let another_lane =
-                        self.running.len() > 1 || self.waiting.iter().any(|turn| turn.ssd_lane);
-                    if !another_lane {
-                        blocked_alone = Some(self.running[index].seq_id);
-                    } else {
-                        let turn = self.preempt_running_at(index);
-                        let blocked = blocked_rows.contains(&turn.seq_id);
-                        preempted = Some(Box::new(PreemptedTurn { turn, blocked }));
+                        .rposition(|turn| turn.status == TurnStatus::Running && turn.preemptible)
+                    {
+                        let another_lane =
+                            self.running.len() > 1 || self.waiting.iter().any(|turn| turn.ssd_lane);
+                        if !another_lane {
+                            blocked_alone = Some(self.running[index].seq_id);
+                        } else {
+                            let turn = self.preempt_running_at(index);
+                            let blocked = blocked_rows.contains(&turn.seq_id);
+                            preempted = Some(Box::new(PreemptedTurn { turn, blocked }));
+                        }
+                    } else if !progressed
+                        && let Some(turn) = self
+                            .running
+                            .iter()
+                            .rev()
+                            .find(|turn| {
+                                turn.status == TurnStatus::Running
+                                    && blocked_rows.contains(&turn.seq_id)
+                            })
+                            .or_else(|| {
+                                self.running
+                                    .iter()
+                                    .rev()
+                                    .find(|turn| turn.status == TurnStatus::Running)
+                            })
+                    {
+                        blocked_alone = Some(turn.seq_id);
                     }
                 }
             }
@@ -2304,11 +2333,11 @@ impl<P, Exclusive, Barrier> Scheduler<P, Exclusive, Barrier> {
         })
     }
 
-    /// Splash `Engine::laneToYield`: the running lane of the lowest rank.
+    /// Splash `Engine::laneToYield`: the preemptible running lane of the lowest rank.
     pub fn lane_to_yield(&self) -> Option<SeqId> {
         self.running
             .iter()
-            .filter(|turn| turn.status == TurnStatus::Running)
+            .filter(|turn| turn.status == TurnStatus::Running && turn.preemptible)
             .min_by_key(|turn| turn.claim_rank())
             .map(|turn| turn.seq_id)
     }

@@ -44,8 +44,10 @@ export interface LiveTurnRowProps {
   ctxWindow: number | null;
   /** ms the lane waited for the busy model (native `queued`), shown after "model busy". */
   waitMs?: number | null;
-  /** ms the lane waited for a free lane (native `slot`), shown after "no free lane". */
+  /** ms the lane waited for a free lane (native `slot`), shown after "no free lane" or "waiting for active turns". */
   slotMs?: number | null;
+  /** Why the lane is held in `slot`; `'exclusive'` shows "waiting for active turns" instead of "no free lane". */
+  slotReason?: 'exclusive' | null;
   /** ms of this lane's prefill so far: the time of a one-shot prefill and the lane's prefill speed. */
   prefillElapsedMs?: number | null;
   /** ms since this lane's first token: the lane's decode speed. */
@@ -113,6 +115,7 @@ type ProgressFields = Pick<
   | 'cachedTokens'
   | 'waitMs'
   | 'slotMs'
+  | 'slotReason'
   | 'prefillElapsedMs'
 >;
 
@@ -138,7 +141,10 @@ export function progressText(props: ProgressFields): string {
     case 'queued':
       return waitText(WAIT_REASON.modelBusy, props.waitMs);
     case 'slot':
-      return waitText(WAIT_REASON.noFreeLane, props.slotMs);
+      return waitText(
+        props.slotReason === 'exclusive' ? WAIT_REASON.exclusiveTurn : WAIT_REASON.noFreeLane,
+        props.slotMs,
+      );
     case 'prepare':
       return props.cachedTokens !== null && props.cachedTokens > 0
         ? `restoring ${formatCountNoun(props.cachedTokens, 'cached token', 'cached tokens')}`
@@ -219,6 +225,7 @@ type ProgressProps = Pick<
   | 'live'
   | 'waitMs'
   | 'slotMs'
+  | 'slotReason'
   | 'prefillElapsedMs'
   | 'decodeElapsedMs'
 > & {

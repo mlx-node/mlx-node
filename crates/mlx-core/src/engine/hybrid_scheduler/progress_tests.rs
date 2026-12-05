@@ -315,25 +315,318 @@ fn a_turn_behind_full_lanes_waits_for_a_slot() {
     a.send(&sender);
     b.send(&sender);
     drop(sender);
-    let mut b_phases = Vec::new();
+    let mut b_snaps = Vec::new();
     drive_to_end(
         &mut state,
         &mut receiver,
         &mut [&mut a, &mut b],
         |streams| {
             if streams[0].done.is_none() {
-                b_phases.push(streams[1].snapshot().phase);
+                b_snaps.push(streams[1].snapshot());
             }
         },
     );
-    assert!(!b_phases.is_empty());
+    assert!(!b_snaps.is_empty());
     assert!(
-        b_phases.iter().all(|phase| phase == "slot"),
-        "B waits for the lane while A runs: {b_phases:?}"
+        b_snaps
+            .iter()
+            .all(|snap| snap.phase == "slot" && snap.slot_reason.is_none()),
+        "B waits for a full lane with slot_reason == None while A runs: {b_snaps:?}"
     );
     let done = b.snapshot();
     assert!(done.slot_ms.is_some_and(|ms| ms > 0.0), "{done:?}");
+    assert_eq!(done.slot_reason, None);
     assert_eq!(a.snapshot().slot_ms, Some(0.0));
+}
+
+/// Exclusive-barrier drain vs full-lane slot wait:
+/// - With 1 of 4 lanes running, an exclusive barrier turn (image barrier or
+///   legacy ownerless drain) reports `phase == "slot"`,
+///   `slot_reason == Some("exclusive")`, `slot_ms > 0` while draining, then
+///   clears `slot_reason` once it starts/finishes.
+/// - With 4 of 4 lanes running, a 5th regular turn reports `phase == "slot"`,
+///   `slot_reason == None`, `slot_ms > 0`.
+#[test]
+fn exclusive_barrier_drain_reports_slot_reason_exclusive_while_full_lanes_report_none() {
+    if skip("exclusive_barrier_drain_reports_slot_reason_exclusive_while_full_lanes_report_none") {
+        return;
+    }
+
+    // 1. Exclusive barrier turn (cold image) draining 1 of 4 running lanes.
+    {
+        let mut state = dense();
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let mut a = Stream::new("a", prompt(20, 0), 8);
+        a.send(&sender);
+        assert!(matches!(state.drive(&mut receiver), LoopControl::Continue));
+        assert!(!a.poll(), "A is running in 1 of 4 lanes");
+
+        let mut img_msgs = prompt(12, 3);
+        img_msgs[0].images = Some(vec![vec![0x89, b'P', b'N', b'G'].into()]);
+        let mut b = Stream::new("b-img", img_msgs, 2);
+        b.send(&sender);
+        drop(sender);
+
+        let mut drain_snaps = Vec::new();
+        for _ in 0..256 {
+            let a_done = a.poll();
+            // Drain B's channel (B may error on text-only dense backend after draining).
+            let mut b_done = b.done.is_some();
+            while let Ok(chunk) = b.rx.try_recv() {
+                match chunk {
+                    Ok(chunk) if chunk.done => {
+                        b.done = Some(chunk);
+                        b_done = true;
+                    }
+                    Ok(_) => {}
+                    Err(_) => {
+                        b_done = true;
+                    }
+                }
+            }
+            if a_done && b_done {
+                break;
+            }
+            if matches!(state.drive(&mut receiver), LoopControl::Break) {
+                break;
+            }
+            if !a.poll() {
+                drain_snaps.push(b.snapshot());
+            }
+        }
+        assert!(
+            !drain_snaps.is_empty(),
+            "exclusive barrier B must observe drain passes while A finishes"
+        );
+        assert!(
+            drain_snaps
+                .iter()
+                .all(|s| s.phase == "slot" && s.slot_reason.as_deref() == Some("exclusive")),
+            "exclusive barrier draining 1/4 active lane must report slot_reason=exclusive: {drain_snaps:?}"
+        );
+        let done = b.snapshot();
+        assert!(done.slot_ms.is_some_and(|ms| ms > 0.0), "{done:?}");
+        assert_eq!(done.slot_reason, None);
+    }
+
+    // 2. Ownerless (legacy-drain) turn draining 1 of 4 running lanes.
+    {
+        let mut state = dense();
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let mut a = Stream::new("a", prompt(20, 0), 8);
+        a.send(&sender);
+        assert!(matches!(state.drive(&mut receiver), LoopControl::Continue));
+        assert!(!a.poll(), "A is running in 1 of 4 lanes");
+
+        let (plumbing, rx) = chat_stream_plumbing();
+        let mut ownerless_cfg = config("unused", 2);
+        ownerless_cfg.cache_owner_id = None;
+        let mut b = Stream {
+            command: Some(ChatCmd::StreamSessionStart {
+                messages: prompt(12, 5),
+                config: ownerless_cfg,
+                stream_tx: plumbing.stream_tx,
+                cancelled: plumbing.cancelled,
+            }),
+            progress: Arc::clone(&plumbing.handle.progress),
+            rx,
+            done: None,
+            created: Instant::now(),
+        };
+        b.send(&sender);
+        drop(sender);
+
+        let mut drain_snaps = Vec::new();
+        drive_to_end(
+            &mut state,
+            &mut receiver,
+            &mut [&mut a, &mut b],
+            |streams| {
+                if streams[0].done.is_none() {
+                    drain_snaps.push(streams[1].snapshot());
+                }
+            },
+        );
+        assert!(!drain_snaps.is_empty());
+        assert!(
+            drain_snaps
+                .iter()
+                .all(|s| s.phase == "slot" && s.slot_reason.as_deref() == Some("exclusive")),
+            "ownerless drain behind 1/4 active lane must report slot_reason=exclusive: {drain_snaps:?}"
+        );
+        let done = b.snapshot();
+        assert!(done.slot_ms.is_some_and(|ms| ms > 0.0), "{done:?}");
+        assert_eq!(done.slot_reason, None);
+    }
+
+    // 3. Regular 5th turn behind 4/4 full lanes reports `phase == "slot"`, `slot_reason == None`.
+    {
+        let mut state = dense();
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let mut s1 = Stream::new("s1", prompt(16, 0), 6);
+        let mut s2 = Stream::new("s2", prompt(16, 2), 6);
+        let mut s3 = Stream::new("s3", prompt(16, 4), 6);
+        let mut s4 = Stream::new("s4", prompt(16, 6), 6);
+        let mut s5 = Stream::new("s5", prompt(16, 8), 2);
+        for s in [&mut s1, &mut s2, &mut s3, &mut s4] {
+            s.send(&sender);
+        }
+        assert!(matches!(state.drive(&mut receiver), LoopControl::Continue));
+        s5.send(&sender);
+        drop(sender);
+
+        let mut full_snaps = Vec::new();
+        drive_to_end(
+            &mut state,
+            &mut receiver,
+            &mut [&mut s1, &mut s2, &mut s3, &mut s4, &mut s5],
+            |streams| {
+                if streams[..4].iter().all(|s| s.done.is_none()) {
+                    full_snaps.push(streams[4].snapshot());
+                }
+            },
+        );
+        assert!(
+            !full_snaps.is_empty(),
+            "5th turn must wait while 4/4 lanes run"
+        );
+        assert!(
+            full_snaps
+                .iter()
+                .all(|s| s.phase == "slot" && s.slot_reason.is_none()),
+            "5th turn behind 4/4 full lanes must report slot_reason=None: {full_snaps:?}"
+        );
+        let done = s5.snapshot();
+        assert!(done.slot_ms.is_some_and(|ms| ms > 0.0), "{done:?}");
+        assert_eq!(done.slot_reason, None);
+    }
+}
+
+/// Codex F4 regression:
+/// - With 4 of 4 lanes occupied, an explicit-owner exclusive barrier turn
+///   (cold image) MUST still enter `enqueue_exclusive` with `Waiting::Drain`
+///   immediately and report `phase == "slot"`,
+///   `slot_reason == Some("exclusive")`, `slot_ms > 0` — never masked as a
+///   plain full-lane `slot_reason == None` wait.
+/// - Separately, with 4 of 4 lanes occupied, a regular 5th scheduled text turn
+///   continues reporting `phase == "slot"`, `slot_reason == None`, `slot_ms > 0`.
+#[test]
+fn exclusive_barrier_behind_four_full_lanes_reports_slot_reason_exclusive_while_regular_turn_reports_none()
+ {
+    if skip(
+        "exclusive_barrier_behind_four_full_lanes_reports_slot_reason_exclusive_while_regular_turn_reports_none",
+    ) {
+        return;
+    }
+
+    // (a) 4/4 full lanes + explicit-owner cold image barrier -> `slot_reason == Some("exclusive")`.
+    {
+        let mut state = dense();
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let mut s1 = Stream::new("s1", prompt(16, 0), 8);
+        let mut s2 = Stream::new("s2", prompt(16, 2), 8);
+        let mut s3 = Stream::new("s3", prompt(16, 4), 8);
+        let mut s4 = Stream::new("s4", prompt(16, 6), 8);
+        for s in [&mut s1, &mut s2, &mut s3, &mut s4] {
+            s.send(&sender);
+        }
+        assert!(matches!(state.drive(&mut receiver), LoopControl::Continue));
+        assert_eq!(state.scheduler.running_len(), 4, "all 4/4 lanes occupied");
+
+        let mut img_msgs = prompt(12, 3);
+        img_msgs[0].images = Some(vec![vec![0x89, b'P', b'N', b'G'].into()]);
+        let mut barrier = Stream::new("img-behind-full", img_msgs, 2);
+        barrier.send(&sender);
+        drop(sender);
+
+        let mut full_lane_snaps = Vec::new();
+        for _ in 0..256 {
+            let all_four_still_running = [&mut s1, &mut s2, &mut s3, &mut s4]
+                .iter_mut()
+                .all(|s| !s.poll());
+            let mut b_done = barrier.done.is_some();
+            while let Ok(chunk) = barrier.rx.try_recv() {
+                match chunk {
+                    Ok(chunk) if chunk.done => {
+                        barrier.done = Some(chunk);
+                        b_done = true;
+                    }
+                    Ok(_) => {}
+                    Err(_) => {
+                        b_done = true;
+                    }
+                }
+            }
+            let all_four_done = [&mut s1, &mut s2, &mut s3, &mut s4]
+                .iter_mut()
+                .all(|s| s.poll());
+            if all_four_done && b_done {
+                break;
+            }
+            if matches!(state.drive(&mut receiver), LoopControl::Break) {
+                break;
+            }
+            if all_four_still_running && state.scheduler.running_len() == 4 {
+                full_lane_snaps.push(barrier.snapshot());
+            }
+        }
+        assert!(
+            !full_lane_snaps.is_empty(),
+            "exclusive barrier must observe passes while all 4/4 lanes are still active"
+        );
+        assert!(
+            full_lane_snaps
+                .iter()
+                .all(|s| s.phase == "slot" && s.slot_reason.as_deref() == Some("exclusive")),
+            "exclusive barrier behind 4/4 full lanes must report slot_reason=exclusive (not None): {full_lane_snaps:?}"
+        );
+        let done = barrier.snapshot();
+        assert!(done.slot_ms.is_some_and(|ms| ms > 0.0), "{done:?}");
+        assert_eq!(done.slot_reason, None);
+    }
+
+    // (b) 4/4 full lanes + regular 5th scheduled text turn -> `slot_reason == None`.
+    {
+        let mut state = dense();
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let mut s1 = Stream::new("t1", prompt(16, 0), 8);
+        let mut s2 = Stream::new("t2", prompt(16, 2), 8);
+        let mut s3 = Stream::new("t3", prompt(16, 4), 8);
+        let mut s4 = Stream::new("t4", prompt(16, 6), 8);
+        let mut s5 = Stream::new("t5", prompt(16, 8), 2);
+        for s in [&mut s1, &mut s2, &mut s3, &mut s4] {
+            s.send(&sender);
+        }
+        assert!(matches!(state.drive(&mut receiver), LoopControl::Continue));
+        assert_eq!(state.scheduler.running_len(), 4, "all 4/4 lanes occupied");
+        s5.send(&sender);
+        drop(sender);
+
+        let mut full_lane_snaps = Vec::new();
+        drive_to_end(
+            &mut state,
+            &mut receiver,
+            &mut [&mut s1, &mut s2, &mut s3, &mut s4, &mut s5],
+            |streams| {
+                if streams[..4].iter().all(|s| s.done.is_none()) {
+                    full_lane_snaps.push(streams[4].snapshot());
+                }
+            },
+        );
+        assert!(
+            !full_lane_snaps.is_empty(),
+            "5th regular turn must observe passes while all 4/4 lanes run"
+        );
+        assert!(
+            full_lane_snaps
+                .iter()
+                .all(|s| s.phase == "slot" && s.slot_reason.is_none()),
+            "regular 5th text turn behind 4/4 full lanes must keep slot_reason=None: {full_lane_snaps:?}"
+        );
+        let done = s5.snapshot();
+        assert!(done.slot_ms.is_some_and(|ms| ms > 0.0), "{done:?}");
+        assert_eq!(done.slot_reason, None);
+    }
 }
 
 /// P-T5: a new owner's turn on a registered prefix restores it while

@@ -404,6 +404,10 @@ pub struct ChatStreamProgress {
     /// `prefill`.
     #[napi(ts_type = "'queued' | 'slot' | 'prepare' | 'prefill' | 'decode' | 'done'")]
     pub phase: String,
+    /// Why `phase` is `slot`, when it is not lane capacity or memory:
+    /// `'exclusive'` while an exclusive barrier turn drains active lanes.
+    #[napi(ts_type = "'exclusive' | undefined")]
+    pub slot_reason: Option<String>,
     /// Milliseconds from the request's creation to the model thread taking
     /// it off its channel; runs until then, then frozen.
     pub wait_ms: f64,

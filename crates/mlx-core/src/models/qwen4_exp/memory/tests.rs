@@ -890,6 +890,7 @@ fn encoded_state_bytes_for_covers_compact_2048_and_4096_mtp_draft_cells() {
             rope_delta: 0,
             media_digests: Vec::new(),
             media_prompt_len: 0,
+            media_splits_image: false,
         };
 
         let encoded = prefix_disk::encoded_len(&cell);

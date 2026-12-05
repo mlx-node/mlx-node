@@ -647,6 +647,7 @@ export function buildProgressPing(
   ] as const) {
     if (typeof value === 'number' && Number.isFinite(value) && value >= 0) progress[key] = Math.round(value);
   }
+  if (snapshot.phase === 'slot' && snapshot.slotReason === 'exclusive') progress.slot_reason = 'exclusive';
   if (snapshot.prefillTotal !== undefined) progress.prefill_total = snapshot.prefillTotal;
   if (snapshot.prefillDone !== undefined) progress.prefill_done = snapshot.prefillDone;
   if (snapshot.cachedTokens !== undefined) progress.cached_tokens = snapshot.cachedTokens;

@@ -1509,6 +1509,8 @@ export interface RuntimeProcessLive {
     phase: 'queued' | 'slot' | 'prepare' | 'prefill' | 'decode' | null;
     waitMs: number | null;
     slotMs: number | null;
+    /** Why the turn is held in `slot`; `'exclusive'` while waiting for active turns to finish, else null. */
+    slotReason: 'exclusive' | null;
     prepareMs: number | null;
     /** Prefill start to the first token (or to now); null before the prefill. */
     prefillElapsedMs: number | null;

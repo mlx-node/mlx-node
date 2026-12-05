@@ -1016,12 +1016,25 @@ pub(crate) fn admit_paged_turn<B: ChatBackend>(
     turn_kind: TurnKind,
     streaming: bool,
 ) -> Result<AdmittedPagedTurn> {
+    admit_paged_turn_ref(backend, &messages, config, turn_kind, streaming)
+}
+
+/// Borrowed-messages form of [`admit_paged_turn`] so the scheduler can retain
+/// original image-bearing messages for zero-copy exclusive fallback without
+/// duplicating raw image buffers.
+pub(crate) fn admit_paged_turn_ref<B: ChatBackend>(
+    backend: &mut B,
+    messages: &[ChatMessage],
+    config: ChatConfig,
+    turn_kind: TurnKind,
+    streaming: bool,
+) -> Result<AdmittedPagedTurn> {
     let setup = AdmissionSetup::resolve(backend, &config)?;
     let execution = backend.execution_plan();
     let admitted_media = execution.media.admitted();
 
     let pending_messages = match turn_kind {
-        TurnKind::Start => messages.as_slice(),
+        TurnKind::Start => messages,
         TurnKind::Continue => messages.last().map(std::slice::from_ref).unwrap_or(&[]),
     };
     let pending_media = media_capabilities_from_messages(pending_messages);
@@ -1048,7 +1061,7 @@ pub(crate) fn admit_paged_turn<B: ChatBackend>(
 
     let (full_tokens, mut prefix_breakpoints, prompt_parts) = backend.render_prompt_counted(
         &setup.tokenizer,
-        &messages,
+        messages,
         &config,
         SESSION_PRESERVE_THINKING,
     )?;
@@ -1056,7 +1069,7 @@ pub(crate) fn admit_paged_turn<B: ChatBackend>(
         render_live_continuation(
             backend,
             &setup.tokenizer,
-            &messages,
+            messages,
             &config,
             &full_tokens,
             SESSION_PRESERVE_THINKING,
@@ -1093,7 +1106,7 @@ pub(crate) fn admit_paged_turn<B: ChatBackend>(
     let images = if is_delta {
         Vec::new()
     } else {
-        extract_images_from_messages(&messages)
+        extract_images_from_messages(messages)
     };
     if !images.is_empty() && !admitted_media.images {
         return Err(Error::from_reason(format!(
@@ -1103,7 +1116,7 @@ pub(crate) fn admit_paged_turn<B: ChatBackend>(
     let audio = if is_delta {
         Vec::new()
     } else {
-        extract_audio_from_messages(&messages)
+        extract_audio_from_messages(messages)
     };
     if !audio.is_empty() && !admitted_media.audio {
         return Err(Error::from_reason(format!(

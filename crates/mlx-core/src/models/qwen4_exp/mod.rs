@@ -259,6 +259,9 @@ struct Inner {
     has_mtp: bool,
     vision: media::Vision,
     media_prefill: Option<media::Prepared>,
+    /// Per-sequence media identity for scheduled cached-image turns whose image
+    /// spans lie strictly inside a covering cached prefix.
+    media_specs: std::collections::HashMap<u32, media::MediaPrefixSpec>,
     exclusive_draft_armed: bool,
     _pool_guard: Option<crate::cache_limit::PoolCacheLimitGuard>,
     /// The memory plan the load settled on: the pool, the window and the
@@ -816,6 +819,7 @@ impl ChatBackend for Inner {
             self.active_seq = None;
             self.exclusive_draft_armed = false;
             self.vision.clear_cache();
+            self.media_specs.clear();
             self.mtp = mtp::State::default();
             self.prefill_runs.clear();
             self.reset_all_draft_lanes();
@@ -1764,6 +1768,7 @@ impl Qwen4ExpModel {
                     has_mtp,
                     vision,
                     media_prefill: None,
+                    media_specs: std::collections::HashMap::new(),
                     exclusive_draft_armed: false,
                     _pool_guard: pool_guard,
                     memory_plan,

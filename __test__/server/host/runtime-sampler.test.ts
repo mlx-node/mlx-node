@@ -651,6 +651,7 @@ describe('runtime sampler', () => {
         phase: 'decode',
         waitMs: null,
         slotMs: null,
+        slotReason: null,
         prepareMs: null,
         prefillElapsedMs: null,
         decodeElapsedMs: null,
@@ -1265,14 +1266,46 @@ describe('runtime sampler', () => {
         progress: { phase: 'slot', waitMs: 2, slotMs: 1_500 },
         clientSession: 'acp-session-2',
       },
+      {
+        traceId: 't-slot-exclusive',
+        model: 'm',
+        modelId: 'Qwen3.6-27B',
+        ctxWindow: 65536,
+        startedAt: T0 + 2,
+        stream: true,
+        dispatch: 'start',
+        progress: { phase: 'slot', waitMs: 4, slotMs: 2_300.4, slotReason: 'exclusive' },
+        clientSession: null,
+      },
+      {
+        traceId: 't-prepare-stale-reason',
+        model: 'm',
+        modelId: 'Qwen3.6-27B',
+        ctxWindow: 65536,
+        startedAt: T0 + 3,
+        stream: true,
+        dispatch: 'start',
+        progress: { phase: 'prepare', waitMs: 4, slotMs: 2_300, prepareMs: 50, slotReason: 'exclusive' },
+        clientSession: null,
+      },
     ];
     start([binding.entry]);
     await landed();
     expect(
-      readLive().turns.map((t) => [t.phase, t.waitMs, t.slotMs, t.prepareMs, t.cachedTokens, t.clientSession]),
+      readLive().turns.map((t) => [
+        t.phase,
+        t.waitMs,
+        t.slotMs,
+        t.slotReason,
+        t.prepareMs,
+        t.cachedTokens,
+        t.clientSession,
+      ]),
     ).toEqual([
-      ['prepare', 75_070, 0, 301, 19_000, null],
-      ['slot', 2, 1_500, null, null, 'acp-session-2'],
+      ['prepare', 75_070, 0, null, 301, 19_000, null],
+      ['slot', 2, 1_500, null, null, null, 'acp-session-2'],
+      ['slot', 4, 2_300, 'exclusive', null, null, null],
+      ['prepare', 4, 2_300, null, 50, null, null],
     ]);
   });
 

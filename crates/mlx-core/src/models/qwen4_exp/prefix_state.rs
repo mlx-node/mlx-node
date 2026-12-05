@@ -122,6 +122,7 @@ pub(super) struct Cell {
     pub(super) rope_delta: i64,
     pub(super) media_digests: Vec<super::media::MediaDigest>,
     pub(super) media_prompt_len: usize,
+    pub(super) media_splits_image: bool,
 }
 
 impl Cell {
@@ -130,6 +131,7 @@ impl Cell {
             || !self.media_digests.is_empty()
             || self.rope_delta != 0
             || self.media_prompt_len > 0
+            || self.media_splits_image
     }
 
     pub(super) fn arrays(&self) -> impl Iterator<Item = &MxArray> {
@@ -920,6 +922,213 @@ impl States {
                 .store
                 .lookup_within(lineage, hit.depth.checked_sub(1)?)?;
         }
+    }
+
+    /// Whether any stored state in RAM (or on disk when `include_disk`) is a
+    /// media-bearing prefix cell for `salt`. Fast pre-check so brand-new cold
+    /// images (and cross-salt requests) skip hashing and `prepare_chat`
+    /// immediately and route straight to the exclusive barrier.
+    pub(super) fn has_any_media_entry(&self, salt: u64, include_disk: bool) -> bool {
+        self.store.entries().any(|entry| {
+            entry.salt() == salt
+                && (entry.ram().is_some_and(Cell::is_media)
+                    || (include_disk
+                        && entry.ram().is_none()
+                        && is_media_extra_keys(entry.extra_keys())))
+        })
+    }
+
+    /// Whether any RAM-resident media cell for `salt` matches `digests`: either
+    /// an exact full match (`cell.media_digests == digests`) whose boundary
+    /// does not split an image (`!cell.media_splits_image`) or whose split
+    /// image stays cached in `vision.cache`, or a non-empty prefix match
+    /// (`digests.starts_with(&cell.media_digests)`) whose remaining images —
+    /// including a split last matched image when `cell.media_splits_image` —
+    /// are cached in `vision.cache`.
+    pub(super) fn has_matching_media_ram(
+        &self,
+        digests: &[super::media::MediaDigest],
+        salt: u64,
+        vision_has_digest: impl Fn(usize) -> bool,
+    ) -> bool {
+        self.store.entries().any(|entry| {
+            if entry.salt() != salt {
+                return false;
+            }
+            let Some(cell) = entry.ram() else {
+                return false;
+            };
+            if !cell.is_media() || cell.media_digests.is_empty() {
+                return false;
+            }
+            if cell.media_digests == digests {
+                return !cell.media_splits_image || vision_has_digest(digests.len() - 1);
+            }
+            if cell.media_digests.len() < digests.len() && digests.starts_with(&cell.media_digests)
+            {
+                let tail_start = if cell.media_splits_image {
+                    cell.media_digests.len().saturating_sub(1)
+                } else {
+                    cell.media_digests.len()
+                };
+                return (tail_start..digests.len()).all(&vision_has_digest);
+            }
+            false
+        })
+    }
+
+    /// The deepest RAM-resident media state at `depth >= min_depth` whose
+    /// lineage is a strict prefix of `tokens` under `keys` and `salt`, matching
+    /// `grid` and `digests`, AND whose entire KV block chain is currently hot
+    /// in `adapter`. Pure read-only probe suitable for `scheduled_prefix_probe_for`
+    /// and `try_prepare_cached_media_turn`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn match_media_ram(
+        &self,
+        adapter: &PagedKVCacheAdapter,
+        tokens: &[u32],
+        keys: &[Vec<u64>],
+        salt: u64,
+        grid: usize,
+        min_depth: usize,
+        digests: &[super::media::MediaDigest],
+    ) -> Option<StoreHit> {
+        let lineage = Lineage {
+            tokens,
+            extra_keys: keys,
+            salt,
+        };
+        let mut hit = self.store.lookup(lineage)?;
+        while hit.depth >= min_depth {
+            if let Some(entry) = self.store.get(hit.id)
+                && let Some(cell) = entry.ram()
+                && cell.grid == grid
+                && cell.is_media()
+                && cell.media_digests == digests
+                && entry
+                    .chain()
+                    .iter()
+                    .all(|&hash| adapter.prefix_cached(hash))
+            {
+                return Some(hit);
+            }
+            hit = self
+                .store
+                .lookup_within(lineage, hit.depth.checked_sub(1)?)?;
+        }
+        None
+    }
+
+    /// The deepest RAM-resident media state at `depth >= min_depth` matching
+    /// `digests` (called after `prune` during `prime_prefix_state`).
+    pub(super) fn lookup_media_ram(
+        &self,
+        tokens: &[u32],
+        keys: &[Vec<u64>],
+        salt: u64,
+        min_depth: usize,
+        digests: &[super::media::MediaDigest],
+    ) -> Option<StoreHit> {
+        let lineage = Lineage {
+            tokens,
+            extra_keys: keys,
+            salt,
+        };
+        let mut hit = self.store.lookup(lineage)?;
+        while hit.depth >= min_depth {
+            if let Some(entry) = self.store.get(hit.id)
+                && let Some(cell) = entry.ram()
+                && cell.is_media()
+                && cell.media_digests == digests
+            {
+                return Some(hit);
+            }
+            hit = self
+                .store
+                .lookup_within(lineage, hit.depth.checked_sub(1)?)?;
+        }
+        None
+    }
+
+    /// The deepest RAM-resident media state at `0 < depth < spec.last_image_end`
+    /// whose lineage is a strict prefix of `tokens` under `keys` and `salt`,
+    /// matching `grid` and `spec.digests_at(depth)`, whose entire KV block chain
+    /// is currently hot in `adapter`, and satisfying `vision_covers(depth)`
+    /// (every remaining image extending past `depth` is cached in `vision.cache`).
+    /// Pure read-only probe suitable for `probe_stored_media_ram` and
+    /// `probe_covering_media_prefix`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn match_partial_media_ram(
+        &self,
+        adapter: &PagedKVCacheAdapter,
+        tokens: &[u32],
+        keys: &[Vec<u64>],
+        salt: u64,
+        grid: usize,
+        spec: &super::media::MediaPrefixSpec,
+        vision_covers: impl Fn(usize) -> bool,
+    ) -> Option<StoreHit> {
+        let max_depth = spec.last_image_end.checked_sub(1)?;
+        if max_depth == 0 {
+            return None;
+        }
+        let lineage = Lineage {
+            tokens,
+            extra_keys: keys,
+            salt,
+        };
+        self.store
+            .deepest_accepted_within(lineage, max_depth, |id| {
+                let Some(entry) = self.store.get(id) else {
+                    return false;
+                };
+                let depth = entry.depth();
+                depth > 0
+                    && entry.ram().is_some_and(|cell| {
+                        cell.grid == grid
+                            && cell.is_media()
+                            && cell.media_digests == spec.digests_at(depth)
+                    })
+                    && vision_covers(depth)
+                    && entry
+                        .chain()
+                        .iter()
+                        .all(|&hash| adapter.prefix_cached(hash))
+            })
+    }
+
+    /// The deepest RAM-resident media state at `0 < depth < spec.last_image_end`
+    /// matching `spec.digests_at(depth)` and `vision_covers(depth)` (called
+    /// after `prune` during `prime_prefix_state`).
+    pub(super) fn lookup_partial_media_ram(
+        &self,
+        tokens: &[u32],
+        keys: &[Vec<u64>],
+        salt: u64,
+        spec: &super::media::MediaPrefixSpec,
+        vision_covers: impl Fn(usize) -> bool,
+    ) -> Option<StoreHit> {
+        let max_depth = spec.last_image_end.checked_sub(1)?;
+        if max_depth == 0 {
+            return None;
+        }
+        let lineage = Lineage {
+            tokens,
+            extra_keys: keys,
+            salt,
+        };
+        self.store
+            .deepest_accepted_within(lineage, max_depth, |id| {
+                let Some(entry) = self.store.get(id) else {
+                    return false;
+                };
+                let depth = entry.depth();
+                depth > 0
+                    && entry.ram().is_some_and(|cell| {
+                        cell.is_media() && cell.media_digests == spec.digests_at(depth)
+                    })
+                    && vision_covers(depth)
+            })
     }
 
     /// The deepest state with a RAM copy whose lineage is a strict prefix of

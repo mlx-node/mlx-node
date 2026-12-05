@@ -1426,6 +1426,7 @@ fn a_state_record_has_one_fixed_span() {
         rope_delta: 0,
         media_digests: Vec::new(),
         media_prompt_len: 0,
+        media_splits_image: false,
     };
     let span = memory::encoded_state_bytes(&inner.decoder.config, true) as usize;
     let (large, small) = (
@@ -2265,6 +2266,7 @@ fn media_cell_format_v4_round_trip_and_header_validation() {
         rope_delta: -42,
         media_digests: digests.clone(),
         media_prompt_len: 80,
+        media_splits_image: false,
     };
     let layers = media_cell.layers.len();
     for lane_has_mtp in [false, true] {
@@ -2320,6 +2322,7 @@ fn media_cell_format_v4_round_trip_and_header_validation() {
         rope_delta: -42,
         media_digests: digests,
         media_prompt_len: 80,
+        media_splits_image: false,
     };
     let span = memory::encoded_state_bytes(&inner.decoder.config, true) as usize;
     let mut buf = vec![0u8; span];
@@ -2400,6 +2403,7 @@ fn durable_text_state_is_evicted_from_ram_before_non_durable_image_state() {
                 rope_delta: -12,
                 media_digests: vec![[1, 2, 3, 4]],
                 media_prompt_len: 64,
+                media_splits_image: false,
             },
             StateClass::Ordinary,
         )
@@ -2466,6 +2470,7 @@ fn durable_text_state_is_evicted_from_ram_before_non_durable_image_state() {
                 rope_delta: 0,
                 media_digests: Vec::new(),
                 media_prompt_len: 0,
+                media_splits_image: false,
             },
             StateClass::Ordinary,
         )

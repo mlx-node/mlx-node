@@ -884,6 +884,28 @@ describe('buildProgressPing', () => {
       wait_ms: 2,
       slot_ms: 900,
     });
+    expect(
+      buildProgressPing({ phase: 'slot', waitMs: 2, slotMs: 900, slotReason: 'exclusive' }, null, 1_000)?.mlx_progress,
+    ).toEqual({
+      phase: 'slot',
+      elapsed_ms: 1_000,
+      wait_ms: 2,
+      slot_ms: 900,
+      slot_reason: 'exclusive',
+    });
+    expect(
+      buildProgressPing(
+        { phase: 'prepare', waitMs: 2, slotMs: 900, prepareMs: 10, slotReason: 'exclusive' },
+        null,
+        1_010,
+      )?.mlx_progress,
+    ).toEqual({
+      phase: 'prepare',
+      elapsed_ms: 1_010,
+      wait_ms: 2,
+      slot_ms: 900,
+      prepare_ms: 10,
+    });
   });
 
   it('omits the timers an older native does not report', () => {

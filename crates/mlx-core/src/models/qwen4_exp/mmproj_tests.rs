@@ -791,6 +791,7 @@ fn gguf_mmproj_image_turn_and_live_continuation_reuse_without_reencoding_vision(
         has_mtp: false,
         vision,
         media_prefill: None,
+        media_specs: std::collections::HashMap::new(),
         exclusive_draft_armed: false,
         _pool_guard: None,
         memory_plan: crate::engine::memory_plan::MemoryPlan::with_dynamic(memory::WORKING_BYTES),
@@ -1414,6 +1415,7 @@ fn build_multimodal_inner(name: &str, direct: bool) -> (TestDir, PathBuf, config
         has_mtp: false,
         vision,
         media_prefill: None,
+        media_specs: std::collections::HashMap::new(),
         exclusive_draft_armed: false,
         _pool_guard: None,
         memory_plan: crate::engine::memory_plan::MemoryPlan::with_dynamic(memory::WORKING_BYTES),
@@ -2308,6 +2310,7 @@ fn open_int8_multimodal_inner_at(dir: &Path, grid: usize) -> Inner {
         has_mtp: false,
         vision,
         media_prefill: None,
+        media_specs: std::collections::HashMap::new(),
         exclusive_draft_armed: false,
         _pool_guard: None,
         memory_plan: crate::engine::memory_plan::MemoryPlan::with_dynamic(memory::WORKING_BYTES),
@@ -2405,6 +2408,7 @@ fn prefill_multimodal_logits(
         image_runs,
         image_token_positions,
         last_image_end,
+        cache_salt: 0,
     });
     let prefix = inner
         .prime_prefix_state(&tokens, reuse, 32, &[], 0)
@@ -4412,20 +4416,56 @@ fn exclusive_barrier_headroom_capped_unfulfillable_decode_and_prefill_preserve_i
     // `Step::paged_step` executes token 1 (position 224 -> block 8).
     Arc::make_mut(&mut driver.state.inner.decoder.config).eos_token_id = 63;
     driver.state.inner.defaults.eos_token_ids.clear();
+    let make_unfulfillable_msgs = || {
+        vec![
+            image_user_message(&red_png, img_prefix_text.clone()),
+            text_message("assistant", img_peer_res.text.clone()),
+            text_message("user", pad_text.clone()),
+        ]
+    };
+    let unfulfillable_cfg = ChatConfig {
+        max_new_tokens: Some(3),
+        temperature: Some(0.0),
+        reuse_cache: Some(true),
+        ..Default::default()
+    };
+    // On the shared scheduler, the cached-image follow-up is rejected up front
+    // at admission (booking 8 blocks > pool 7) without wiping `shared-img-peer`.
+    let sched_err = driver
+        .session_start(
+            "full-img-unfulfillable-decode-sched",
+            make_unfulfillable_msgs(),
+            unfulfillable_cfg.clone(),
+        )
+        .expect_err("unfulfillable 8-block scheduled cached-image turn must fail at admission");
+    assert!(
+        sched_err.reason.contains("context_length_exceeded"),
+        "expected scheduled context_length_exceeded, got: {}",
+        sched_err.reason
+    );
+    assert!(
+        driver.state.inner.rows.contains_key(&img_peer_seq)
+            && driver
+                .state
+                .inner
+                .decoder
+                .paged
+                .as_ref()
+                .unwrap()
+                .block_table_for(img_peer_seq)
+                .is_some(),
+        "unfulfillable scheduled cached-image turn MUST NOT wipe shared-img-peer"
+    );
+
+    // On the exclusive barrier (`enabled = false`), the same 224-token prompt
+    // prefills 7/7 blocks and fails on decode token 1 (`225 -> block 8`) with
+    // `"paged decode could not reserve"` without wiping `shared-img-peer`.
+    driver.state.set_enabled_for_test(false);
     let decode_err = driver
         .session_start(
             "full-img-unfulfillable-decode",
-            vec![
-                image_user_message(&red_png, img_prefix_text),
-                text_message("assistant", img_peer_res.text),
-                text_message("user", pad_text),
-            ],
-            ChatConfig {
-                max_new_tokens: Some(3),
-                temperature: Some(0.0),
-                reuse_cache: Some(true),
-                ..Default::default()
-            },
+            make_unfulfillable_msgs(),
+            unfulfillable_cfg,
         )
         .expect_err(
             "unfulfillable decode at headroom cap=7 with 0 releasable peer blocks must fail",
@@ -4449,4 +4489,5186 @@ fn exclusive_barrier_headroom_capped_unfulfillable_decode_and_prefill_preserve_i
                 .is_some(),
         "unfulfillable decode under host headroom cap MUST NOT wipe shared-img-peer"
     );
+}
+
+struct StreamCapture {
+    progress: Arc<crate::engine::progress::TurnProgress>,
+    rx: tokio::sync::mpsc::Receiver<Result<crate::engine::types::ChatStreamChunk>>,
+    done: Option<crate::engine::types::ChatStreamChunk>,
+    snaps: Vec<crate::engine::types::ChatStreamProgress>,
+}
+
+impl StreamCapture {
+    fn poll(&mut self) -> bool {
+        while let Ok(chunk) = self.rx.try_recv() {
+            let chunk = chunk.unwrap_or_else(|err| panic!("stream turn failed: {}", err.reason));
+            if chunk.done {
+                self.done = Some(chunk);
+            }
+        }
+        self.done.is_some()
+    }
+
+    fn poll_err(&mut self) -> Option<napi::Error> {
+        while let Ok(chunk) = self.rx.try_recv() {
+            match chunk {
+                Ok(chunk) if chunk.done => {
+                    self.done = Some(chunk);
+                }
+                Ok(_) => {}
+                Err(err) => return Some(err),
+            }
+        }
+        None
+    }
+
+    fn done(&self) -> &crate::engine::types::ChatStreamChunk {
+        self.done.as_ref().expect("stream finished")
+    }
+}
+
+impl MultimodalDriver {
+    fn enqueue_stream_start(
+        &self,
+        owner: &str,
+        messages: Vec<ChatMessage>,
+        config: ChatConfig,
+    ) -> StreamCapture {
+        let (plumbing, rx) = crate::engine::napi_glue::chat_stream_plumbing();
+        let cmd = crate::engine::cmd::ChatCmd::StreamSessionStart {
+            messages,
+            config: ChatConfig {
+                cache_owner_id: Some(owner.to_string()),
+                ..config
+            },
+            stream_tx: plumbing.stream_tx,
+            cancelled: plumbing.cancelled,
+        };
+        self.sender.send(ModelCommand::from_chat(cmd)).unwrap();
+        StreamCapture {
+            progress: Arc::clone(&plumbing.handle.progress),
+            rx,
+            done: None,
+            snaps: Vec::new(),
+        }
+    }
+
+    fn enqueue_stream_continue(
+        &self,
+        owner: &str,
+        messages: Vec<ChatMessage>,
+        config: ChatConfig,
+    ) -> StreamCapture {
+        let (plumbing, rx) = crate::engine::napi_glue::chat_stream_plumbing();
+        let cmd = crate::engine::cmd::ChatCmd::StreamSessionContinue {
+            messages,
+            config: ChatConfig {
+                cache_owner_id: Some(owner.to_string()),
+                ..config
+            },
+            stream_tx: plumbing.stream_tx,
+            cancelled: plumbing.cancelled,
+        };
+        self.sender.send(ModelCommand::from_chat(cmd)).unwrap();
+        StreamCapture {
+            progress: Arc::clone(&plumbing.handle.progress),
+            rx,
+            done: None,
+            snaps: Vec::new(),
+        }
+    }
+
+    fn drive_streams(&mut self, streams: &mut [&mut StreamCapture]) -> usize {
+        let mut peak_running = 0usize;
+        for _ in 0..4096 {
+            if streams.iter_mut().all(|s| s.poll()) {
+                return peak_running;
+            }
+            assert!(matches!(
+                self.state.drive(&mut self.receiver),
+                crate::model_thread::LoopControl::Continue
+            ));
+            peak_running = peak_running.max(self.state.running_len_for_test());
+            for s in streams.iter_mut() {
+                if !s.poll() {
+                    s.snaps.push(s.progress.snapshot());
+                }
+            }
+        }
+        panic!("streams did not finish within drive budget");
+    }
+}
+
+/// Multi-turn cached-image concurrency (Shape 2 `StreamSessionStart`):
+/// Turn 1 (cold image, exclusive) publishes row-96 media prefix -> Turn 2
+/// (`StreamSessionStart`, same image + new text) runs CONCURRENTLY alongside a
+/// text-only lane in the shared 4-lane scheduler with zero ViT work, zero
+/// exclusive drain wait, bit-exact parity vs exclusive reference, accurate
+/// `prompt_parts.images` & `cached_tokens`, and publishes a deeper media cell
+/// so Turn 3 reuses Turn 2's deeper prefix.
+#[test]
+fn cached_image_followup_runs_concurrently_with_text_lane_and_publishes_deeper_prefix() {
+    let _host = memory::scoped_fixture_host();
+    let red_png = encode_solid_png(64, 64, [220, 30, 30]);
+    let cfg = ChatConfig {
+        max_new_tokens: Some(8),
+        temperature: Some(0.0),
+        reuse_cache: Some(true),
+        ..Default::default()
+    };
+    let make_turn1 = || {
+        vec![
+            image_user_message(&red_png, "describe".into()),
+            text_message("assistant", long_user_prompt_text()),
+            text_message("user", "t10 t11 t12".into()),
+        ]
+    };
+
+    // Primary 4-lane scheduler: Turn 1 (cold image, exclusive barrier).
+    let (_dir, _, _, inner) = build_multimodal_inner("sched-cached-img-conc", true);
+    let mut driver = MultimodalDriver::new(inner);
+    let mut t1 = driver.enqueue_stream_start("img-1", make_turn1(), cfg.clone());
+    driver.drive_streams(&mut [&mut t1]);
+    let t1_done = t1.done().clone();
+    assert_eq!(t1_done.cached_tokens, Some(0));
+    assert_eq!(driver.state.inner.vision.encoder_forward_calls(), 1);
+
+    // Release Turn 1 owner and drop vision encoder + cache so Turn 2 MUST hit
+    // the stored media prefix cell without reloading ViT.
+    driver.release_owner("img-1");
+    driver.state.inner.vision.drop_encoder_and_cache_for_test();
+    assert!(driver.state.inner.vision.encoder().is_none());
+
+    // Build Turn 2 with enough new tokens after row 96 to publish a deeper
+    // media replay checkpoint past row 96 (e.g., row 128).
+    let extra_turn2_text: String = (8..40u32)
+        .map(|i| format!("t{i}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let make_turn2 = || {
+        vec![
+            image_user_message(&red_png, "describe".into()),
+            text_message("assistant", long_user_prompt_text()),
+            text_message("user", "t10 t11 t12".into()),
+            text_message("assistant", t1_done.text.clone()),
+            text_message("user", extra_turn2_text.clone()),
+        ]
+    };
+
+    // Exclusive reference for Turn 2 (bit-exact oracle).
+    let (_ref_dir, _, _, ref_inner) = build_multimodal_inner("sched-cached-img-ref", true);
+    let mut ref_driver = MultimodalDriver::new(ref_inner);
+    ref_driver.state.set_enabled_for_test(false);
+    let mut ref_t2 = ref_driver.enqueue_stream_start("ref-2", make_turn2(), cfg.clone());
+    ref_driver.drive_streams(&mut [&mut ref_t2]);
+    let ref_done = ref_t2.done().clone();
+
+    // Enqueue Turn 2 (`StreamSessionStart`, cached image) CONCURRENTLY with a
+    // plain text lane on the shared 4-lane scheduler.
+    let mut t2 = driver.enqueue_stream_start("img-2", make_turn2(), cfg.clone());
+    let mut peer = driver.enqueue_stream_start(
+        "text-peer",
+        vec![text_message("user", "t15 t16 t17 t18 t19 t20".into())],
+        cfg.clone(),
+    );
+    let peak_running = driver.drive_streams(&mut [&mut t2, &mut peer]);
+    let t2_done = t2.done().clone();
+
+    assert!(
+        driver.state.max_batch_occupancy_for_test() >= 2 || peak_running >= 2,
+        "cached-image Turn 2 must run concurrently with text peer (max_batch_occupancy={}, peak_running={})",
+        driver.state.max_batch_occupancy_for_test(),
+        peak_running
+    );
+    assert!(
+        driver.state.max_batch_occupancy_for_test() >= 2,
+        "cached-image Turn 2 and text peer must share batched decode waves (got {})",
+        driver.state.max_batch_occupancy_for_test()
+    );
+    assert!(
+        t2.snaps
+            .iter()
+            .all(|s| s.slot_reason.as_deref() != Some("exclusive")),
+        "cached-image Turn 2 must never enter exclusive drain: {:?}",
+        t2.snaps
+    );
+    assert!(
+        driver.state.inner.vision.encoder().is_none(),
+        "scheduled cached-image Turn 2 must skip Vision::load"
+    );
+    assert_eq!(driver.state.inner.vision.encoder_forward_calls(), 1);
+    assert_eq!(t2_done.text, ref_done.text);
+    assert_eq!(t2_done.raw_text, ref_done.raw_text);
+    assert_eq!(t2_done.cached_tokens, Some(96));
+    assert_eq!(t2_done.prompt_tokens, ref_done.prompt_tokens);
+    assert!(
+        t2_done.prompt_tokens.unwrap_or(0) > 96,
+        "Turn 2 prompt_tokens must include expanded image tokens + follow-up text: {:?}",
+        t2_done.prompt_tokens
+    );
+    assert_eq!(t2_done.prompt_parts, ref_done.prompt_parts);
+    assert!(
+        driver.state.inner.media_specs.is_empty(),
+        "media_specs must be cleared after Turn 2 completes"
+    );
+
+    // Verify Turn 2 published a deeper media prefix cell (> 96) that Turn 3 reuses.
+    let max_media_depth = driver
+        .state
+        .inner
+        .prefix_states
+        .store
+        .entries()
+        .filter(|e| e.ram().is_some_and(|c| c.is_media()))
+        .map(|e| e.depth())
+        .max()
+        .unwrap_or(0);
+    assert!(
+        max_media_depth > 96,
+        "scheduled cached-image Turn 2 must publish a deeper media cell past row 96 (got {max_media_depth})"
+    );
+
+    driver.release_owner("img-2");
+    let mut turn3_msgs = make_turn2();
+    turn3_msgs.push(text_message("assistant", t2_done.text));
+    turn3_msgs.push(text_message("user", "followup t22 t23 t24".into()));
+    let mut t3 = driver.enqueue_stream_start("img-3", turn3_msgs, cfg);
+    driver.drive_streams(&mut [&mut t3]);
+    let t3_done = t3.done();
+    assert!(
+        t3_done.cached_tokens.unwrap_or(0) > 96,
+        "Turn 3 must reuse Turn 2's deeper media cell (got {:?})",
+        t3_done.cached_tokens
+    );
+    assert!(driver.state.inner.vision.encoder().is_none());
+    assert_eq!(driver.state.inner.vision.encoder_forward_calls(), 1);
+}
+
+/// Shape 1 (`StreamSessionContinue`) with a live cached image runs concurrently
+/// alongside a text-only lane in the shared 4-lane scheduler without reloading
+/// ViT and matches the exclusive reference bit-for-bit.
+#[test]
+fn shape1_cached_image_continue_runs_concurrently_with_text_lane() {
+    let _host = memory::scoped_fixture_host();
+    let red_png = encode_solid_png(64, 64, [220, 30, 30]);
+    let cfg = ChatConfig {
+        max_new_tokens: Some(8),
+        temperature: Some(0.0),
+        reuse_cache: Some(true),
+        ..Default::default()
+    };
+    let make_turn1_msgs = || vec![image_user_message(&red_png, "describe".into())];
+
+    // Primary 4-lane scheduler: Turn 1 cold image (keep owner live!).
+    let (_dir, _, _, inner) = build_multimodal_inner("sched-shape1-conc", true);
+    let mut driver = MultimodalDriver::new(inner);
+    let t1 = driver
+        .session_start(
+            "img-live",
+            make_turn1_msgs(),
+            ChatConfig {
+                max_new_tokens: Some(4),
+                ..cfg.clone()
+            },
+        )
+        .unwrap();
+    assert_eq!(driver.state.inner.vision.encoder_forward_calls(), 1);
+    driver.state.inner.vision.drop_encoder_and_cache_for_test();
+
+    let make_turn2_msgs = || {
+        vec![
+            image_user_message(&red_png, "describe".into()),
+            text_message("assistant", t1.text.clone()),
+            text_message("user", "followup t15 t16 t17".into()),
+        ]
+    };
+
+    // Exclusive reference for Shape 1 continue.
+    let (_ref_dir, _, _, ref_inner) = build_multimodal_inner("sched-shape1-ref", true);
+    let mut ref_driver = MultimodalDriver::new(ref_inner);
+    ref_driver.state.set_enabled_for_test(false);
+    let ref_t1 = ref_driver
+        .session_start(
+            "ref-live",
+            make_turn1_msgs(),
+            ChatConfig {
+                max_new_tokens: Some(4),
+                ..cfg.clone()
+            },
+        )
+        .unwrap();
+    assert_eq!(ref_t1.text, t1.text);
+    let mut ref_t2 = ref_driver.enqueue_stream_continue("ref-live", make_turn2_msgs(), cfg.clone());
+    ref_driver.drive_streams(&mut [&mut ref_t2]);
+    let ref_done = ref_t2.done().clone();
+
+    // Enqueue Shape 1 `StreamSessionContinue` concurrently with a text lane.
+    let mut cont = driver.enqueue_stream_continue("img-live", make_turn2_msgs(), cfg.clone());
+    let mut peer = driver.enqueue_stream_start(
+        "text-peer",
+        vec![text_message("user", "t20 t21 t22 t23 t24".into())],
+        cfg,
+    );
+    driver.drive_streams(&mut [&mut cont, &mut peer]);
+    let cont_done = cont.done();
+
+    assert!(
+        driver.state.max_batch_occupancy_for_test() >= 2,
+        "Shape 1 cached-image continue must decode concurrently with text lane (got {})",
+        driver.state.max_batch_occupancy_for_test()
+    );
+    assert!(
+        cont.snaps
+            .iter()
+            .all(|s| s.slot_reason.as_deref() != Some("exclusive")),
+        "Shape 1 continue must never drain exclusively: {:?}",
+        cont.snaps
+    );
+    assert!(driver.state.inner.vision.encoder().is_none());
+    assert_eq!(driver.state.inner.vision.encoder_forward_calls(), 1);
+    assert!(cont_done.cached_tokens.unwrap_or(0) > 0);
+    assert_eq!(cont_done.text, ref_done.text);
+    assert_eq!(cont_done.raw_text, ref_done.raw_text);
+}
+
+/// Fallback on miss without erroring:
+/// (a) brand-new image, (b) 1-pixel mutated image (same geometry, different digest),
+/// (c) media prefix evicted while parked in `self.held` before `admit_prepared`.
+#[test]
+fn cached_image_fallback_on_new_image_mutated_byte_and_parked_eviction() {
+    let _host = memory::scoped_fixture_host();
+    let red_png = encode_solid_png(64, 64, [220, 30, 30]);
+    let blue_png = encode_solid_png(64, 64, [20, 40, 230]);
+    let mutated_red_png = encode_solid_png(64, 64, [221, 30, 30]);
+    assert_ne!(red_png, mutated_red_png);
+
+    let cfg = ChatConfig {
+        max_new_tokens: Some(4),
+        temperature: Some(0.0),
+        reuse_cache: Some(true),
+        ..Default::default()
+    };
+    let make_msgs = |png: &[u8]| {
+        vec![
+            image_user_message(png, "describe".into()),
+            text_message("assistant", long_user_prompt_text()),
+            text_message("user", "t10 t11 t12".into()),
+        ]
+    };
+
+    let (_dir, _, _, inner) = build_multimodal_inner("sched-img-fallback", true);
+    let mut driver = MultimodalDriver::new(inner);
+
+    // Seed Turn 1 with `red_png` so `may_admit_cached_media` returns true.
+    let t1 = driver
+        .session_start("seed-red", make_msgs(&red_png), cfg.clone())
+        .unwrap();
+    assert_eq!(driver.state.inner.vision.encoder_forward_calls(), 1);
+    driver.release_owner("seed-red");
+
+    // (a) Brand-new different image (`blue_png`) probes, misses, and falls back
+    //     cleanly to exclusive barrier without erroring.
+    let blue_res = driver
+        .session_start("new-blue", make_msgs(&blue_png), cfg.clone())
+        .expect("brand-new image must fall back to exclusive without error");
+    assert_eq!(blue_res.cached_tokens, 0);
+    assert_eq!(driver.state.inner.vision.encoder_forward_calls(), 2);
+    assert!(driver.state.inner.media_specs.is_empty());
+
+    let (_cold_b_dir, _, _, cold_b_inner) =
+        build_multimodal_inner("sched-img-fallback-blue-ref", true);
+    let mut cold_b = MultimodalDriver::new(cold_b_inner);
+    cold_b.state.set_enabled_for_test(false);
+    let blue_ref = cold_b
+        .session_start("ref-blue", make_msgs(&blue_png), cfg.clone())
+        .unwrap();
+    assert_eq!(blue_res.text, blue_ref.text);
+    assert_eq!(blue_res.raw_text, blue_ref.raw_text);
+
+    // (b) Mutated 1 pixel byte in `red_png` (same geometry, different digest)
+    //     misses and falls back cleanly to exclusive without erroring.
+    let mut_res = driver
+        .session_start("mutated-red", make_msgs(&mutated_red_png), cfg.clone())
+        .expect("mutated image must fall back to exclusive without error");
+    assert_eq!(mut_res.cached_tokens, 0);
+    assert_eq!(driver.state.inner.vision.encoder_forward_calls(), 3);
+    assert!(driver.state.inner.media_specs.is_empty());
+
+    // (c) Media prefix evicted WHILE parked in `self.held` before `admit_prepared`.
+    driver.release_owner("new-blue");
+    driver.release_owner("mutated-red");
+    driver.state.inner.vision.drop_encoder_and_cache_for_test();
+    let make_parked_msgs = || {
+        vec![
+            image_user_message(&red_png, "describe".into()),
+            text_message("assistant", long_user_prompt_text()),
+            text_message("user", "t10 t11 t12".into()),
+            text_message("assistant", t1.text.clone()),
+            text_message("user", "followup t20 t21".into()),
+        ]
+    };
+    let (plumbing, rx) = crate::engine::napi_glue::chat_stream_plumbing();
+    let parked_cmd = crate::engine::cmd::ChatCmd::StreamSessionStart {
+        messages: make_parked_msgs(),
+        config: ChatConfig {
+            cache_owner_id: Some("parked-red".to_string()),
+            ..cfg.clone()
+        },
+        stream_tx: plumbing.stream_tx,
+        cancelled: plumbing.cancelled,
+    };
+    assert!(
+        driver.state.park_prepared_in_held_for_test(parked_cmd),
+        "Turn 2 must initially prepare as a cached-media turn and park in `self.held`"
+    );
+    assert!(
+        !driver.state.inner.media_specs.is_empty(),
+        "prepared cached-media turn must hold its media_specs while parked"
+    );
+
+    // Evict ALL prefix states and purge KV prefix cache while the turn is parked!
+    driver.state.inner.prefix_states.reset(false);
+    driver
+        .state
+        .inner
+        .decoder
+        .paged
+        .as_mut()
+        .unwrap()
+        .release_request_and_purge_prefix_cache()
+        .unwrap();
+
+    let mut parked_cap = StreamCapture {
+        progress: Arc::clone(&plumbing.handle.progress),
+        rx,
+        done: None,
+        snaps: Vec::new(),
+    };
+    driver.drive_streams(&mut [&mut parked_cap]);
+    let parked_done = parked_cap.done();
+    assert_eq!(
+        parked_done.cached_tokens,
+        Some(0),
+        "evicted parked cached-media turn must fall back to exclusive cold ViT replay"
+    );
+    assert_eq!(driver.state.inner.vision.encoder_forward_calls(), 4);
+    assert!(
+        driver.state.inner.media_specs.is_empty(),
+        "media_specs must be cleaned up after parked-eviction fallback"
+    );
+
+    let (_cold_p_dir, _, _, cold_p_inner) =
+        build_multimodal_inner("sched-img-fallback-parked-ref", true);
+    let mut cold_p = MultimodalDriver::new(cold_p_inner);
+    cold_p.state.set_enabled_for_test(false);
+    let parked_ref = cold_p
+        .session_start("ref-parked", make_parked_msgs(), cfg)
+        .unwrap();
+    assert_eq!(parked_done.text, parked_ref.text);
+    assert_eq!(
+        parked_done.raw_text.as_deref(),
+        Some(parked_ref.raw_text.as_str())
+    );
+}
+
+/// DFlash2 stays speculative on a scheduled cached-image lane mixed with a
+/// text lane, while Native MTP downgrades cleanly to AR on Shape 2.
+#[test]
+fn scheduled_cached_image_dflash2_speculative_and_native_mtp_ar_downgrade() {
+    let _host = memory::scoped_fixture_host();
+    let red_png = encode_solid_png(64, 64, [220, 30, 30]);
+    let make_turn1 = || {
+        vec![
+            image_user_message(&red_png, "describe".into()),
+            text_message("assistant", long_user_prompt_text()),
+            text_message("user", "t10 t11 t12".into()),
+        ]
+    };
+
+    // (a) DFlash2 mixed scheduled batch: cached-image lane + text lane.
+    {
+        let (_spec_dir, _, cfg, mut spec_inner) =
+            build_multimodal_inner("sched-img-dflash2-mix", true);
+        spec_inner.set_draft(Some(multimodal_draft(&cfg))).unwrap();
+        let mut spec_driver = MultimodalDriver::new(spec_inner);
+
+        let (_ar_dir, _, _, ar_inner) = build_multimodal_inner("sched-img-dflash2-ar-ref", true);
+        let mut ar_driver = MultimodalDriver::new(ar_inner);
+        ar_driver.state.set_enabled_for_test(false);
+
+        let spec_cfg = ChatConfig {
+            max_new_tokens: Some(8),
+            temperature: Some(0.0),
+            reuse_cache: Some(true),
+            enable_mtp: Some(true),
+            report_performance: Some(true),
+            ..Default::default()
+        };
+        let ar_cfg = ChatConfig {
+            enable_mtp: Some(false),
+            ..spec_cfg.clone()
+        };
+
+        let t1 = spec_driver
+            .session_start("df-1", make_turn1(), spec_cfg.clone())
+            .unwrap();
+        spec_driver.release_owner("df-1");
+        spec_driver
+            .state
+            .inner
+            .vision
+            .drop_encoder_and_cache_for_test();
+
+        let make_turn2 = || {
+            vec![
+                image_user_message(&red_png, "describe".into()),
+                text_message("assistant", long_user_prompt_text()),
+                text_message("user", "t10 t11 t12".into()),
+                text_message("assistant", t1.text.clone()),
+                text_message("user", "followup t15 t16".into()),
+            ]
+        };
+        let ar_t2 = ar_driver
+            .session_start("ar-2", make_turn2(), ar_cfg)
+            .unwrap();
+
+        let mut img_lane = spec_driver.enqueue_stream_start("df-2", make_turn2(), spec_cfg.clone());
+        let mut txt_lane = spec_driver.enqueue_stream_start(
+            "df-text",
+            vec![text_message("user", "t18 t19 t20 t21 t22".into())],
+            spec_cfg,
+        );
+        let peak_running = spec_driver.drive_streams(&mut [&mut img_lane, &mut txt_lane]);
+        let img_done = img_lane.done();
+        let txt_done = txt_lane.done();
+
+        assert!(
+            peak_running >= 2,
+            "DFlash2 cached-image lane and text lane must run concurrently (peak_running={peak_running})"
+        );
+        assert!(spec_driver.state.inner.vision.encoder().is_none());
+        assert_eq!(spec_driver.state.inner.vision.encoder_forward_calls(), 1);
+        assert!(img_done.cached_tokens.unwrap_or(0) >= 96);
+        assert!(
+            img_done
+                .performance
+                .as_ref()
+                .and_then(|p| p.mtp_cycles)
+                .unwrap_or(0)
+                > 0,
+            "scheduled cached-image lane with DFlash2 must stay speculative: {:?}",
+            img_done.performance
+        );
+        assert!(
+            txt_done
+                .performance
+                .as_ref()
+                .and_then(|p| p.mtp_cycles)
+                .unwrap_or(0)
+                > 0,
+            "concurrent text lane with DFlash2 must also stay speculative: {:?}",
+            txt_done.performance
+        );
+        assert_eq!(img_done.text, ar_t2.text);
+        assert_eq!(img_done.raw_text.as_deref(), Some(ar_t2.raw_text.as_str()));
+    }
+
+    // (b) Native MTP downgrades cleanly to AR on Shape 2 scheduled cached-image turn.
+    {
+        use crate::engine::hybrid_scheduler::HybridSchedulerBackend;
+        use crate::engine::plan::{DecoderPlan, MediaCapabilities, SpeculativeKind};
+
+        let (_mtp_dir, _, _, mut mtp_inner) =
+            build_multimodal_inner("sched-img-native-mtp-downgrade", true);
+        mtp_inner.has_mtp = true;
+        let exec = mtp_inner.execution_plan();
+        assert_eq!(
+            exec.speculative.map(|s| s.kind),
+            Some(SpeculativeKind::NativeMtp)
+        );
+        let mut mtp_driver = MultimodalDriver::new(mtp_inner);
+
+        let mtp_cfg = ChatConfig {
+            max_new_tokens: Some(6),
+            temperature: Some(0.0),
+            reuse_cache: Some(true),
+            enable_mtp: Some(true),
+            report_performance: Some(true),
+            ..Default::default()
+        };
+        let t1 = mtp_driver
+            .session_start("mtp-1", make_turn1(), mtp_cfg.clone())
+            .unwrap();
+        mtp_driver.release_owner("mtp-1");
+        mtp_driver
+            .state
+            .inner
+            .vision
+            .drop_encoder_and_cache_for_test();
+
+        let make_turn2 = || {
+            vec![
+                image_user_message(&red_png, "describe".into()),
+                text_message("assistant", long_user_prompt_text()),
+                text_message("user", "t10 t11 t12".into()),
+                text_message("assistant", t1.text.clone()),
+                text_message("user", "followup t15 t16".into()),
+            ]
+        };
+
+        // Direct `try_prepare_cached_media_turn` check: re-resolved plan has
+        // `context_media = IMAGES` and `decoder = Autoregressive` (Native MTP downgraded).
+        {
+            let mut admitted = admit_paged_turn(
+                &mut mtp_driver.state.inner,
+                make_turn2(),
+                mtp_cfg.clone(),
+                TurnKind::Start,
+                true,
+            )
+            .unwrap();
+            let hit = mtp_driver
+                .state
+                .inner
+                .try_prepare_cached_media_turn(99, &mut admitted, true)
+                .unwrap();
+            assert!(hit, "Shape 2 must hit cached row-96 media prefix");
+            assert_eq!(admitted.plan.context_media, MediaCapabilities::IMAGES);
+            assert_eq!(admitted.plan.decoder, DecoderPlan::Autoregressive);
+            mtp_driver.state.inner.clear_scheduled_media_spec(99);
+        }
+
+        // End-to-end Turn 2 on Native MTP inner succeeds cleanly on scheduled AR.
+        let mut t2 = mtp_driver.enqueue_stream_start("mtp-2", make_turn2(), mtp_cfg);
+        mtp_driver.drive_streams(&mut [&mut t2]);
+        let t2_done = t2.done();
+        assert!(t2_done.cached_tokens.unwrap_or(0) >= 96);
+        assert!(mtp_driver.state.inner.vision.encoder().is_none());
+        assert_eq!(mtp_driver.state.inner.vision.encoder_forward_calls(), 1);
+        assert_eq!(
+            t2_done
+                .performance
+                .as_ref()
+                .and_then(|p| p.mtp_cycles)
+                .unwrap_or(0),
+            0,
+            "Native MTP must run AR (0 speculative cycles) on cached-image Shape 2"
+        );
+
+        let (_ar_dir, _, _, ar_inner) = build_multimodal_inner("sched-img-native-mtp-ar-ref", true);
+        let mut ar_driver = MultimodalDriver::new(ar_inner);
+        ar_driver.state.set_enabled_for_test(false);
+        let ar_ref = ar_driver
+            .session_start(
+                "ar-ref",
+                make_turn2(),
+                ChatConfig {
+                    max_new_tokens: Some(6),
+                    temperature: Some(0.0),
+                    reuse_cache: Some(true),
+                    enable_mtp: Some(false),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(t2_done.text, ar_ref.text);
+        assert_eq!(t2_done.raw_text.as_deref(), Some(ar_ref.raw_text.as_str()));
+    }
+}
+
+/// Covers:
+/// 1. Unconditional cold-placeholder safety guard even when `decoder.media_digests` is empty.
+/// 2. `prepare_cached_media_prefix` returns `FallbackExclusive` without mutation on miss.
+/// 3. Cached-image lanes are non-preemptible (`seq_preemptible == false`) so Legacy
+///    victim selection skips a newer media lane and preempts the older text lane.
+/// 4. A real cold-image exclusive barrier turn draining an active text lane on the
+///    4-lane `qwen4_exp` scheduler reports `phase == "slot"`,
+///    `slot_reason == Some("exclusive")`, `slot_ms > 0`, and clears `slot_reason`
+///    once it begins/finishes.
+#[test]
+fn cold_placeholder_safety_guard_non_preemptible_media_lane_and_exclusive_drain_progress() {
+    use crate::engine::backend::PagedBackend;
+    use crate::engine::hybrid_scheduler::{CachedMediaPrefixOutcome, HybridSchedulerBackend};
+
+    let _host = memory::scoped_fixture_host();
+    let red_png = encode_solid_png(64, 64, [220, 30, 30]);
+
+    // 1 & 2. Unconditional cold-placeholder safety guard & `FallbackExclusive`.
+    {
+        let (_dir, _, _, mut inner) = build_multimodal_inner("cold-placeholder-guard", true);
+        assert!(inner.decoder.media_digests.is_empty());
+        assert!(inner.media_prefill.is_none());
+        assert!(inner.media_specs.is_empty());
+
+        let bad_tokens = vec![1, 2, IMAGE_TOKEN_ID as u32, 3, 4];
+        inner.activate_paged_seq(1).unwrap();
+        let err = inner
+            .prime_prefix_state(&bad_tokens, true, 32, &[], 0)
+            .err()
+            .expect("prime_prefix_state must unconditionally refuse cold-prefilling IMAGE_TOKEN_ID even with empty media_digests");
+        assert!(
+            err.reason
+                .contains("image placeholders without image payloads"),
+            "unexpected error: {}",
+            err.reason
+        );
+        assert!(inner.decoder.history.is_empty());
+
+        // With a `media_spec` present but no covering cell, `prepare_cached_media_prefix`
+        // returns `FallbackExclusive` cleanly without mutating decoder state.
+        let (expanded, spec) =
+            media::plan_cached_media_prefix(&bad_tokens, std::slice::from_ref(&red_png))
+                .expect("header-only plan succeeds");
+        inner.media_specs.insert(2, spec);
+        let outcome = inner
+            .prepare_cached_media_prefix(2, &expanded, &[], true, 0, 32, false)
+            .expect("prepare_cached_media_prefix returns Ok(FallbackExclusive) on miss");
+        assert!(matches!(
+            outcome,
+            CachedMediaPrefixOutcome::FallbackExclusive
+        ));
+        assert!(inner.decoder.history.is_empty());
+        inner.clear_scheduled_media_spec(2);
+    }
+
+    // 3. Non-preemptibility: media lane (seq 2, newer) is skipped; text lane (seq 1, older) is preempted.
+    {
+        use crate::engine::scheduler::{
+            RowStepResult, Scheduler, SchedulerAction, StepExecutor, StepPlan, StepResult,
+            TurnState,
+        };
+        struct BlockAllExecutor;
+        impl StepExecutor<()> for BlockAllExecutor {
+            type Error = Error;
+            fn execute(
+                &mut self,
+                plan: &StepPlan,
+                _turns: &mut [TurnState<()>],
+            ) -> Result<StepResult> {
+                Ok(StepResult {
+                    rows: plan
+                        .rows
+                        .iter()
+                        .map(|r| RowStepResult {
+                            seq_id: r.seq_id,
+                            num_computed_tokens: 0,
+                            generated_token: None,
+                            speculative: None,
+                            finished: false,
+                            allocation_blocked: true,
+                            prefill_micros: 0,
+                            prefill_in_flight: false,
+                        })
+                        .collect(),
+                    executed_decode_batch: 0,
+                    executed_greedy_epilogue_batch: 0,
+                    rows_alloc_evicted: 0,
+                    prefill_wall_micros: 0,
+                    decode_wall_micros: 0,
+                })
+            }
+        }
+
+        let (_dir, _, _, mut inner) = build_multimodal_inner("non-preemptible-check", true);
+        assert!(inner.seq_preemptible(1));
+        let (_, spec) = media::plan_cached_media_prefix(
+            &[1, IMAGE_TOKEN_ID as u32, 2],
+            std::slice::from_ref(&red_png),
+        )
+        .unwrap();
+        inner.media_specs.insert(2, spec);
+        assert!(inner.seq_preemptible(1));
+        assert!(!inner.seq_preemptible(2));
+
+        let mut sched = Scheduler::<(), (), ()>::new(4, 32).unwrap();
+        let mut t_text = TurnState::new(1, vec![1, 2, 3, 4], 0, vec![4], None, ()).unwrap();
+        t_text.preemptible = inner.seq_preemptible(1);
+        let mut t_media = TurnState::new(2, vec![1, 2, 3, 4], 0, vec![4], None, ()).unwrap();
+        t_media.preemptible = inner.seq_preemptible(2);
+        sched.try_enqueue_turn(t_text).map_err(|b| b.0).unwrap();
+        sched.try_enqueue_turn(t_media).map_err(|b| b.0).unwrap();
+
+        let mut exec = BlockAllExecutor;
+        let action = sched
+            .drive_once(&mut exec)
+            .unwrap_or_else(|_| panic!("drive_once should succeed"));
+        match action {
+            SchedulerAction::Stepped {
+                preempted: Some(victim),
+                ..
+            } => {
+                assert_eq!(
+                    victim.turn.seq_id, 1,
+                    "Legacy preemption must skip newer non-preemptible media lane 2 and preempt text lane 1"
+                );
+            }
+            _ => panic!("expected text lane 1 to be preempted"),
+        }
+        assert!(
+            sched.running().iter().any(|t| t.seq_id == 2),
+            "non-preemptible media lane 2 must remain running"
+        );
+
+        // When only non-preemptible media lanes remain and all block, neither is
+        // preempted; Legacy routes to `blocked_alone` cleanly instead of looping or preempting media.
+        let mut t_media2 = TurnState::new(3, vec![1, 2, 3, 4], 0, vec![4], None, ()).unwrap();
+        t_media2.preemptible = false;
+        sched.try_enqueue_turn(t_media2).map_err(|b| b.0).unwrap();
+        let action2 = sched.drive_once(&mut exec).unwrap_or_else(|_| {
+            panic!("drive_once with only non-preemptible lanes should succeed")
+        });
+        match action2 {
+            SchedulerAction::Stepped {
+                preempted: None,
+                blocked_alone: Some(seq),
+                ..
+            } => {
+                assert!(seq == 2 || seq == 3, "unexpected blocked_alone seq {seq}");
+            }
+            _ => panic!("expected blocked_alone with no media preemption"),
+        }
+    }
+
+    // 4. Real cold-image exclusive barrier turn draining an active text lane on qwen4_exp.
+    {
+        let (_dir, _, _, inner) = build_multimodal_inner("qwen4-cold-img-drain-progress", true);
+        let mut driver = MultimodalDriver::new(inner);
+        let cfg = ChatConfig {
+            max_new_tokens: Some(8),
+            temperature: Some(0.0),
+            reuse_cache: Some(true),
+            ..Default::default()
+        };
+        let mut text_lane = driver.enqueue_stream_start(
+            "text-active",
+            vec![text_message("user", "t10 t11 t12 t13 t14".into())],
+            cfg.clone(),
+        );
+        // Drive 1 pass so `text_lane` is actively running in 1 of 4 lanes.
+        assert!(matches!(
+            driver.state.drive(&mut driver.receiver),
+            crate::model_thread::LoopControl::Continue
+        ));
+        assert!(!text_lane.poll(), "text lane must still be active");
+
+        let mut cold_img = driver.enqueue_stream_start(
+            "cold-img",
+            vec![image_user_message(&red_png, "describe".into())],
+            ChatConfig {
+                max_new_tokens: Some(3),
+                ..cfg
+            },
+        );
+        let mut drain_snaps = Vec::new();
+        for _ in 0..4096 {
+            let text_done = text_lane.poll();
+            let img_done = cold_img.poll();
+            if text_done && img_done {
+                break;
+            }
+            assert!(matches!(
+                driver.state.drive(&mut driver.receiver),
+                crate::model_thread::LoopControl::Continue
+            ));
+            if !text_lane.poll() {
+                drain_snaps.push(cold_img.progress.snapshot());
+            }
+        }
+        assert!(text_lane.done.is_some() && cold_img.done.is_some());
+        assert!(
+            !drain_snaps.is_empty(),
+            "cold image turn must observe drain passes while text lane finishes"
+        );
+        assert!(
+            drain_snaps
+                .iter()
+                .all(|s| s.phase == "slot" && s.slot_reason.as_deref() == Some("exclusive")),
+            "cold image exclusive barrier must report slot_reason=exclusive while draining: {drain_snaps:?}"
+        );
+        let final_snap = cold_img.progress.snapshot();
+        assert_eq!(final_snap.phase, "done");
+        assert_eq!(final_snap.slot_reason, None);
+        assert!(
+            final_snap.slot_ms.is_some_and(|ms| ms > 0.0),
+            "drain wait must accumulate in slot_ms: {final_snap:?}"
+        );
+    }
+}
+
+/// Real-model E2E bug fix (Fix 1): single-turn Turn 1 `[user(text + image)]`
+/// with `TextThenMedia` ends with `p1 - c2 >= 8` and `c2 = 64 < last_image_end = 76`
+/// (partial-image RAM cell). Fresh-owner Turn 2 bridges `[64..76)` via
+/// `vision.cache` on the shared 4-lane scheduler concurrently with a text peer
+/// (`max_batch_occupancy >= 2`, zero `slot_reason == Some("exclusive")`, zero
+/// `Vision::load`, zero extra `encoder_forward_calls`, bit-exact tokens/logits
+/// vs exclusive reference), and publishes a full covering media cell (`>= 96`)
+/// so Turn 3 succeeds even after `vision.drop_encoder_and_cache_for_test()`.
+/// Also verifies that clearing `vision.cache` when only a partial-image cell
+/// exists cleanly falls back to the exclusive barrier without erroring.
+#[test]
+fn partial_image_prefix_bridge_runs_concurrently_without_vit_and_publishes_full_cell() {
+    use crate::engine::backend::PagedBackend;
+    use crate::engine::hybrid_scheduler::{CachedMediaPrefixOutcome, HybridSchedulerBackend};
+
+    let _host = memory::scoped_fixture_host();
+    let red_png = encode_solid_png(64, 64, [220, 30, 30]);
+    let cfg = ChatConfig {
+        max_new_tokens: Some(8),
+        temperature: Some(0.0),
+        reuse_cache: Some(true),
+        ..Default::default()
+    };
+    // Single-turn Turn 1 with TextThenMedia:
+    // `<|im_start|> user describe t8..t16 [64 <|image_pad|>] <|im_end|> <|im_start|> assistant`
+    // -> image run [12..76), last_image_end = 76, p1 = 79, c2 = floor_32(77) = 64.
+    // p1 - c2 = 15 >= 8 and c2 = 64 < 76 = last_image_end!
+    let turn1_text = "describe t8 t9 t10 t11 t12 t13 t14 t15 t16".to_string();
+    let make_turn1 = || vec![image_user_message(&red_png, turn1_text.clone())];
+
+    // 1. Primary 4-lane scheduler: single-turn Turn 1 publishes partial cell at row 64.
+    let (_dir, _, _, inner) = build_multimodal_inner("sched-partial-img-bridge", true);
+    let mut driver = MultimodalDriver::new(inner);
+    let mut t1 = driver.enqueue_stream_start("pimg-1", make_turn1(), cfg.clone());
+    driver.drive_streams(&mut [&mut t1]);
+    let t1_done = t1.done().clone();
+    assert_eq!(t1_done.cached_tokens, Some(0));
+    assert_eq!(driver.state.inner.vision.encoder_forward_calls(), 1);
+    let p1 = t1_done.prompt_tokens.expect("Turn 1 prompt tokens") as usize;
+    assert!(
+        p1 >= 72 && p1 - 64 >= 8,
+        "Turn 1 must satisfy p1 - c2 >= 8 (got p1={p1})"
+    );
+    let t1_cells: Vec<(usize, usize)> = driver
+        .state
+        .inner
+        .prefix_states
+        .store
+        .entries()
+        .filter_map(|e| {
+            let cell = e.ram()?;
+            cell.is_media()
+                .then_some((e.depth(), cell.media_prompt_len))
+        })
+        .collect();
+    assert_eq!(
+        t1_cells,
+        vec![(64, 64)],
+        "single-turn Turn 1 must publish only a partial-image cell at row 64"
+    );
+
+    // Release Turn 1 owner and drop ViT encoder (keeping `vision.cache`!).
+    driver.release_owner("pimg-1");
+    driver.state.inner.vision.drop_encoder_for_test();
+    assert!(driver.state.inner.vision.encoder().is_none());
+
+    let make_turn2 = || {
+        vec![
+            image_user_message(&red_png, turn1_text.clone()),
+            text_message("assistant", t1_done.text.clone()),
+            text_message(
+                "user",
+                "followup t20 t21 t22 t23 t24 t25 t26 t27 t28 t29 t30 t31 t32".into(),
+            ),
+        ]
+    };
+
+    // Exclusive cold reference for Turn 2 (bit-exact token oracle).
+    let (_ref_dir, _, _, ref_inner) = build_multimodal_inner("sched-partial-img-ref", true);
+    let mut ref_driver = MultimodalDriver::new(ref_inner);
+    ref_driver.state.set_enabled_for_test(false);
+    let mut ref_t2 = ref_driver.enqueue_stream_start("ref-2", make_turn2(), cfg.clone());
+    ref_driver.drive_streams(&mut [&mut ref_t2]);
+    let ref_done = ref_t2.done().clone();
+
+    // Direct bit-exact prefill logits check on a separate inner (partial-image
+    // RAM cell + vision.cache vs cold exclusive prefill).
+    {
+        let (_c_dir, _, _, mut cold_inner) =
+            build_multimodal_inner("partial-img-logits-cold", true);
+        let (cold_cached, cold_logits) =
+            prefill_multimodal_logits(&mut cold_inner, 1, make_turn2(), true);
+        assert_eq!(cold_cached, 0);
+
+        let (_w_dir, _, _, mut warm_inner) =
+            build_multimodal_inner("partial-img-logits-warm", true);
+        let (w_cached1, _) = prefill_multimodal_logits(&mut warm_inner, 1, make_turn1(), true);
+        assert_eq!(w_cached1, 0);
+        warm_inner.finalize_paged_turn(true, 0);
+        warm_inner.release_scheduled_cache(1).unwrap();
+        warm_inner.release_scheduled_recurrent_for(1);
+        warm_inner.vision.drop_encoder_for_test();
+
+        let mut admitted = admit_paged_turn(
+            &mut warm_inner,
+            make_turn2(),
+            cfg.clone(),
+            TurnKind::Start,
+            true,
+        )
+        .unwrap();
+        assert!(
+            warm_inner
+                .try_prepare_cached_media_turn(2, &mut admitted, true)
+                .unwrap(),
+            "Turn 2 must prepare via partial-image RAM cell + vision.cache"
+        );
+        let outcome = warm_inner
+            .prepare_cached_media_prefix(2, &admitted.tokens, &[], true, 0, 32, true)
+            .unwrap();
+        let prefix = match outcome {
+            CachedMediaPrefixOutcome::Admission(
+                crate::engine::hybrid_scheduler::ScheduledPrefixAdmission::Ready(p),
+            ) => p,
+            _ => panic!("expected Ready prefix for partial-image bridge"),
+        };
+        assert_eq!(prefix.cached, 64);
+        assert!(warm_inner.vision.encoder().is_none());
+        assert_eq!(warm_inner.vision.encoder_forward_calls(), 1);
+        let warm_logits = super::f32s(
+            &warm_inner
+                .paged_prefill(
+                    &admitted.tokens[prefix.cached..],
+                    &prefix,
+                    Stream::generation(),
+                )
+                .unwrap(),
+        );
+        assert_eq!(
+            warm_logits, cold_logits,
+            "partial-image bridge prefill logits must be bit-exact vs cold exclusive prefill"
+        );
+        assert!(
+            warm_inner.decoder.positions.is_empty(),
+            "decoder.positions must be cleared once prefill passes last_image_end"
+        );
+        assert!(
+            warm_inner
+                .media_specs
+                .get(&2)
+                .is_some_and(|spec| spec.cached_features.is_empty()),
+            "cached_features must be freed once prefill passes last_image_end"
+        );
+        warm_inner.finalize_paged_turn(true, 0);
+        warm_inner.scheduled_turn_closed(2);
+    }
+
+    // Enqueue fresh-owner Turn 2 concurrently with a text peer on the shared
+    // 4-lane scheduler.
+    let mut t2 = driver.enqueue_stream_start("pimg-2", make_turn2(), cfg.clone());
+    let mut peer = driver.enqueue_stream_start(
+        "text-peer",
+        vec![text_message("user", "t15 t16 t17 t18 t19 t20".into())],
+        cfg.clone(),
+    );
+    let peak_running = driver.drive_streams(&mut [&mut t2, &mut peer]);
+    let t2_done = t2.done().clone();
+
+    assert!(
+        driver.state.max_batch_occupancy_for_test() >= 2 && peak_running >= 2,
+        "partial-image Turn 2 must decode concurrently with text peer (max_batch_occupancy={}, peak_running={})",
+        driver.state.max_batch_occupancy_for_test(),
+        peak_running
+    );
+    assert!(
+        t2.snaps
+            .iter()
+            .all(|s| s.slot_reason.as_deref() != Some("exclusive")),
+        "partial-image Turn 2 must never enter exclusive drain: {:?}",
+        t2.snaps
+    );
+    assert!(
+        driver.state.inner.vision.encoder().is_none(),
+        "partial-image Turn 2 must skip Vision::load"
+    );
+    assert_eq!(driver.state.inner.vision.encoder_forward_calls(), 1);
+    assert_eq!(t2_done.cached_tokens, Some(64));
+    assert_eq!(t2_done.text, ref_done.text);
+    assert_eq!(t2_done.raw_text, ref_done.raw_text);
+    assert_eq!(t2_done.prompt_tokens, ref_done.prompt_tokens);
+    assert_eq!(t2_done.prompt_parts, ref_done.prompt_parts);
+    assert!(driver.state.inner.media_specs.is_empty());
+
+    // Turn 2 must publish a full covering media cell past `last_image_end` (76).
+    let max_media_depth = driver
+        .state
+        .inner
+        .prefix_states
+        .store
+        .entries()
+        .filter(|e| e.ram().is_some_and(|c| c.is_media()))
+        .map(|e| e.depth())
+        .max()
+        .unwrap_or(0);
+    assert!(
+        max_media_depth >= 96,
+        "Turn 2 must publish a full covering media cell past last_image_end=76 (got {max_media_depth})"
+    );
+
+    // Release Turn 2 owner and drop BOTH ViT encoder AND `vision.cache`: Turn 3
+    // must STILL run concurrently on the shared scheduler using Turn 2's full cell!
+    driver.release_owner("pimg-2");
+    driver.state.inner.vision.drop_encoder_and_cache_for_test();
+    assert!(driver.state.inner.vision.encoder().is_none());
+
+    let mut turn3_msgs = make_turn2();
+    turn3_msgs.push(text_message("assistant", t2_done.text.clone()));
+    turn3_msgs.push(text_message("user", "followup t22 t23 t24".into()));
+    let mut t3 = driver.enqueue_stream_start("pimg-3", turn3_msgs, cfg.clone());
+    let mut peer3 = driver.enqueue_stream_start(
+        "text-peer-3",
+        vec![text_message("user", "t25 t26 t27 t28 t29".into())],
+        cfg.clone(),
+    );
+    driver.drive_streams(&mut [&mut t3, &mut peer3]);
+    let t3_done = t3.done();
+    assert!(
+        t3_done.cached_tokens.unwrap_or(0) >= 96,
+        "Turn 3 must hit Turn 2's full covering media cell after vision.cache is cleared (got {:?})",
+        t3_done.cached_tokens
+    );
+    assert!(
+        t3.snaps
+            .iter()
+            .all(|s| s.slot_reason.as_deref() != Some("exclusive")),
+        "Turn 3 must not enter exclusive drain: {:?}",
+        t3.snaps
+    );
+    assert!(driver.state.inner.vision.encoder().is_none());
+    assert_eq!(driver.state.inner.vision.encoder_forward_calls(), 1);
+
+    // 2. Fallback case: if `vision.cache` is cleared while ONLY the partial-image
+    //    RAM cell (`c2 = 64 < last_image_end = 76`) exists, Turn 2 cleanly falls
+    //    back to the exclusive barrier and matches `ref_done` bit-for-bit.
+    {
+        let (_fb_dir, _, _, fb_inner) =
+            build_multimodal_inner("sched-partial-img-cache-miss", true);
+        let mut fb_driver = MultimodalDriver::new(fb_inner);
+        let fb_t1 = fb_driver
+            .session_start("fb-1", make_turn1(), cfg.clone())
+            .unwrap();
+        assert_eq!(fb_t1.text, t1_done.text);
+        assert_eq!(fb_driver.state.inner.vision.encoder_forward_calls(), 1);
+        fb_driver.release_owner("fb-1");
+        fb_driver.state.inner.vision.clear_cache();
+
+        let mut fb_t2 = fb_driver.enqueue_stream_start("fb-2", make_turn2(), cfg);
+        fb_driver.drive_streams(&mut [&mut fb_t2]);
+        let fb_done = fb_t2.done();
+        assert_eq!(
+            fb_driver.state.inner.vision.encoder_forward_calls(),
+            2,
+            "missing vision.cache on partial cell must fall back to exclusive ViT replay"
+        );
+        assert_eq!(fb_done.cached_tokens, Some(64));
+        assert_eq!(fb_done.text, ref_done.text);
+        assert_eq!(fb_done.raw_text, ref_done.raw_text);
+        assert!(fb_driver.state.inner.media_specs.is_empty());
+    }
+}
+
+/// Codex F1 regression (SSD contention):
+/// (a) A disk-only covering media cell while a text peer is actively running
+///     MUST NOT block the active lane on synchronous SSD reads — direct
+///     `prepare_cached_media_prefix(..., contended = true)` returns
+///     `FallbackExclusive` with 0 SSD reads, and end-to-end the image turn
+///     waits in exclusive drain with 0 SSD reads until the text peer finishes,
+///     then restores cleanly from SSD without reloading ViT.
+/// (b) When BOTH a RAM covering media cell (row 96) AND a deeper disk-only
+///     media cell (row 128) exist, a contended cached-image turn admits
+///     immediately from the RAM cell concurrently with the active text peer
+///     with 0 SSD reads.
+#[test]
+fn contended_ssd_only_media_prefix_falls_back_without_blocking_active_lane_and_prefers_ram_hit() {
+    use super::prefix_disk_tests::{Root, on_disk, settle};
+    use crate::engine::hybrid_scheduler::{CachedMediaPrefixOutcome, HybridSchedulerBackend};
+
+    let _host = memory::scoped_fixture_host();
+    let red_png = encode_solid_png(64, 64, [220, 30, 30]);
+    let cfg = ChatConfig {
+        max_new_tokens: Some(8),
+        temperature: Some(0.0),
+        reuse_cache: Some(true),
+        ..Default::default()
+    };
+    let make_turn1 = || {
+        vec![
+            image_user_message(&red_png, "describe".into()),
+            text_message("assistant", long_user_prompt_text()),
+            text_message("user", "t10 t11 t12".into()),
+        ]
+    };
+    let extra_turn2_text: String = (8..40u32)
+        .map(|i| format!("t{i}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    // (a) Disk-only covering media cell under contention: zero SSD reads while
+    //     active text peer runs; restores from SSD cleanly once uncontended.
+    {
+        let root = Root::new();
+        let (_dir, _, inner_raw) = build_int8_multimodal_inner("contended-ssd-only", 64);
+        let mut driver = MultimodalDriver::new(on_disk(inner_raw, &root));
+        let t1 = driver
+            .session_start("disk-1", make_turn1(), cfg.clone())
+            .unwrap();
+        assert_eq!(driver.state.inner.vision.encoder_forward_calls(), 1);
+        driver.release_owner("disk-1");
+        settle(&mut driver.state.inner);
+        assert_eq!(
+            driver.state.inner.telemetry.durable.load(Ordering::Relaxed),
+            1
+        );
+
+        let entry_id = driver
+            .state
+            .inner
+            .prefix_states
+            .store
+            .entries()
+            .find(|e| e.depth() == 96)
+            .expect("row-96 durable media cell")
+            .id();
+        driver.state.inner.prefix_states.release(entry_id);
+        assert!(
+            driver
+                .state
+                .inner
+                .prefix_states
+                .store
+                .get(entry_id)
+                .unwrap()
+                .ram()
+                .is_none(),
+            "row-96 media cell must now be disk-only"
+        );
+        driver.state.inner.vision.drop_encoder_and_cache_for_test();
+
+        let make_turn2 = || {
+            vec![
+                image_user_message(&red_png, "describe".into()),
+                text_message("assistant", long_user_prompt_text()),
+                text_message("user", "t10 t11 t12".into()),
+                text_message("assistant", t1.text.clone()),
+                text_message("user", extra_turn2_text.clone()),
+            ]
+        };
+
+        // Direct scheduled cached-media check: disk-only media prefixes MUST NOT
+        // be admitted onto the scheduled path (even when uncontended), and a
+        // forced `prepare_cached_media_prefix` returns `FallbackExclusive` with
+        // 0 SSD reads so disk restores always run through the exclusive barrier.
+        {
+            let mut admitted = admit_paged_turn(
+                &mut driver.state.inner,
+                make_turn2(),
+                cfg.clone(),
+                TurnKind::Start,
+                true,
+            )
+            .unwrap();
+            assert!(
+                !driver
+                    .state
+                    .inner
+                    .try_prepare_cached_media_turn(99, &mut admitted, true)
+                    .unwrap(),
+                "scheduled cached-media probe must reject disk-only covering cell"
+            );
+            let (expanded, spec) =
+                super::media::plan_cached_media_prefix(&admitted.tokens, &admitted.images).unwrap();
+            driver.state.inner.media_specs.insert(99, spec);
+            let outcome = driver
+                .state
+                .inner
+                .prepare_cached_media_prefix(99, &expanded, &[], true, 0, 32, false)
+                .unwrap();
+            assert!(
+                matches!(outcome, CachedMediaPrefixOutcome::FallbackExclusive),
+                "prepare_cached_media_prefix must never perform SSD reads and return FallbackExclusive"
+            );
+            assert_eq!(
+                driver
+                    .state
+                    .inner
+                    .telemetry
+                    .disk_restored
+                    .load(Ordering::Relaxed),
+                0,
+                "scheduled prepare must trigger 0 SSD reads"
+            );
+            driver.state.inner.clear_scheduled_media_spec(99);
+            driver.state.inner.release_scheduled_recurrent_for(99);
+        }
+
+        // End-to-end: active text peer running + disk-only media Turn 2 arrives.
+        let mut text_peer = driver.enqueue_stream_start(
+            "text-active",
+            vec![text_message("user", "t15 t16 t17 t18 t19".into())],
+            cfg.clone(),
+        );
+        assert!(matches!(
+            driver.state.drive(&mut driver.receiver),
+            crate::model_thread::LoopControl::Continue
+        ));
+        assert!(!text_peer.poll(), "text peer must be actively running");
+
+        let mut t2 = driver.enqueue_stream_start("disk-2", make_turn2(), cfg.clone());
+        let mut drain_snaps = Vec::new();
+        for _ in 0..4096 {
+            let p_done = text_peer.poll();
+            let t2_done = t2.poll();
+            if p_done && t2_done {
+                break;
+            }
+            assert!(matches!(
+                driver.state.drive(&mut driver.receiver),
+                crate::model_thread::LoopControl::Continue
+            ));
+            if !text_peer.poll() {
+                assert_eq!(
+                    driver
+                        .state
+                        .inner
+                        .telemetry
+                        .disk_restored
+                        .load(Ordering::Relaxed),
+                    0,
+                    "active text peer must never be stalled by an SSD restore"
+                );
+                drain_snaps.push(t2.progress.snapshot());
+            }
+        }
+        assert!(text_peer.done.is_some() && t2.done.is_some());
+        assert!(
+            !drain_snaps.is_empty()
+                && drain_snaps
+                    .iter()
+                    .all(|s| s.phase == "slot" && s.slot_reason.as_deref() == Some("exclusive")),
+            "contended disk-only media turn must drain cleanly without stalling active peer: {drain_snaps:?}"
+        );
+        assert_eq!(
+            driver
+                .state
+                .inner
+                .telemetry
+                .disk_restored
+                .load(Ordering::Relaxed),
+            1,
+            "once uncontended, exclusive lane must restore the disk-only media cell from SSD"
+        );
+        assert_eq!(t2.done().cached_tokens, Some(96));
+        assert!(driver.state.inner.vision.encoder().is_none());
+        assert_eq!(driver.state.inner.vision.encoder_forward_calls(), 1);
+    }
+
+    // (b) RAM covering hit (row 96) + deeper disk-only cell (> 96) under
+    //     contention -> admits from RAM concurrently with 0 SSD reads.
+    {
+        let root = Root::new();
+        let (_dir, _, _, inner_raw) = build_multimodal_inner("contended-ram-over-ssd", true);
+        let mut driver = MultimodalDriver::new(on_disk(inner_raw, &root));
+        let t1 = driver
+            .session_start("ram-1", make_turn1(), cfg.clone())
+            .unwrap();
+        driver.release_owner("ram-1");
+        let make_turn2 = || {
+            vec![
+                image_user_message(&red_png, "describe".into()),
+                text_message("assistant", long_user_prompt_text()),
+                text_message("user", "t10 t11 t12".into()),
+                text_message("assistant", t1.text.clone()),
+                text_message("user", extra_turn2_text.clone()),
+            ]
+        };
+        let t2 = driver
+            .session_start("ram-2", make_turn2(), cfg.clone())
+            .unwrap();
+        driver.release_owner("ram-2");
+        settle(&mut driver.state.inner);
+
+        // Drop ONLY the deeper cell (> 96) from RAM so row 96 stays hot in RAM
+        // while the deeper row stays disk-only on SSD!
+        let deeper_ids: Vec<_> = driver
+            .state
+            .inner
+            .prefix_states
+            .store
+            .entries()
+            .filter(|e| e.depth() > 96 && e.ram().is_some())
+            .map(|e| e.id())
+            .collect();
+        assert!(
+            !deeper_ids.is_empty(),
+            "Turn 2 must have published a cell > 96"
+        );
+        for id in deeper_ids {
+            driver.state.inner.prefix_states.release(id);
+            assert!(
+                driver
+                    .state
+                    .inner
+                    .prefix_states
+                    .store
+                    .get(id)
+                    .unwrap()
+                    .ram()
+                    .is_none()
+            );
+        }
+        assert!(
+            driver
+                .state
+                .inner
+                .prefix_states
+                .store
+                .entries()
+                .any(|e| e.depth() == 96 && e.ram().is_some()),
+            "row-96 RAM media cell must remain hot"
+        );
+        driver.state.inner.vision.drop_encoder_and_cache_for_test();
+
+        let mut turn3_msgs = make_turn2();
+        turn3_msgs.push(text_message("assistant", t2.text));
+        turn3_msgs.push(text_message("user", "followup t22 t23 t24".into()));
+
+        let mut peer = driver.enqueue_stream_start(
+            "text-peer-ram",
+            vec![text_message("user", "t15 t16 t17 t18 t19".into())],
+            ChatConfig {
+                max_new_tokens: Some(24),
+                ..cfg.clone()
+            },
+        );
+        assert!(matches!(
+            driver.state.drive(&mut driver.receiver),
+            crate::model_thread::LoopControl::Continue
+        ));
+        assert!(
+            !peer.poll(),
+            "text peer must be active so Turn 3 is contended"
+        );
+
+        let mut t3 = driver.enqueue_stream_start("ram-3", turn3_msgs, cfg);
+        let peak_running = driver.drive_streams(&mut [&mut peer, &mut t3]);
+        assert!(
+            driver.state.max_batch_occupancy_for_test() >= 2,
+            "contended Turn 3 must admit from row-96 RAM cell concurrently with active text peer (max_batch={}, peak_running={}, peer_finish={:?}, peer_tokens={:?}, t3_cached={:?}, disk_restored={}, t3_snaps={:?})",
+            driver.state.max_batch_occupancy_for_test(),
+            peak_running,
+            peer.done().finish_reason,
+            peer.done().num_tokens,
+            t3.done().cached_tokens,
+            driver
+                .state
+                .inner
+                .telemetry
+                .disk_restored
+                .load(Ordering::Relaxed),
+            t3.snaps
+        );
+        assert!(
+            t3.snaps
+                .iter()
+                .all(|s| s.slot_reason.as_deref() != Some("exclusive")),
+            "RAM-covered contended Turn 3 must never enter exclusive drain: {:?}",
+            t3.snaps
+        );
+        assert_eq!(t3.done().cached_tokens, Some(96));
+        assert_eq!(
+            driver
+                .state
+                .inner
+                .telemetry
+                .disk_restored
+                .load(Ordering::Relaxed),
+            0,
+            "contended Turn 3 with row-96 RAM hit must NEVER touch SSD for deeper disk cell"
+        );
+        assert!(driver.state.inner.vision.encoder().is_none());
+        assert_eq!(driver.state.inner.vision.encoder_forward_calls(), 1);
+    }
+}
+
+/// Codex F2 regression (e2e): a cached-media turn parked in `self.held` behind
+/// 3 unrelated idle peers + 1 active peer (4/4 recurrent slots occupied) whose
+/// covering prefix vanishes MUST fall back to exclusive via the read-only
+/// `cached_media_prefix_ready` guard BEFORE `ensure_recurrent_slot` or
+/// `try_reserve_reclaiming_idle_for_admission` evicts any unrelated idle peer.
+#[test]
+fn tight_pool_cached_media_fallback_preserves_unrelated_idle_peers() {
+    use crate::engine::hybrid_scheduler::HybridSchedulerBackend;
+
+    let _host = memory::scoped_fixture_host();
+    let red_png = encode_solid_png(64, 64, [220, 30, 30]);
+    let cfg = ChatConfig {
+        max_new_tokens: Some(4),
+        temperature: Some(0.0),
+        reuse_cache: Some(true),
+        ..Default::default()
+    };
+    let make_turn1 = || {
+        vec![
+            image_user_message(&red_png, "describe".into()),
+            text_message("assistant", long_user_prompt_text()),
+            text_message("user", "t10 t11 t12".into()),
+        ]
+    };
+
+    let (_dir, _, _, inner) = build_multimodal_inner("tight-pool-fallback-preserve-peers", true);
+    let mut driver = MultimodalDriver::new(inner);
+
+    // Seed Turn 1 (publishes row 96), then release so all 4 recurrent slots are free.
+    let t1 = driver
+        .session_start("seed-img", make_turn1(), cfg.clone())
+        .unwrap();
+    driver.release_owner("seed-img");
+
+    // Fill 3 recurrent slots with unrelated idle text peers (`idle-1..3`).
+    let mut idle_seqs = Vec::new();
+    for (idx, owner) in ["idle-1", "idle-2", "idle-3"].iter().enumerate() {
+        let content = format!("t{} t{} t{} t{}", 10 + idx, 11 + idx, 12 + idx, 13 + idx);
+        driver
+            .session_start(owner, vec![text_message("user", content)], cfg.clone())
+            .unwrap();
+        let seq = *driver
+            .state
+            .owner_sequences
+            .get(*owner)
+            .expect("idle peer seq");
+        idle_seqs.push((*owner, seq));
+    }
+
+    // Fill the 4th recurrent slot with an actively running text peer (`active-4`).
+    let mut active = driver.enqueue_stream_start(
+        "active-4",
+        vec![text_message("user", "t20 t21 t22 t23 t24".into())],
+        ChatConfig {
+            max_new_tokens: Some(10),
+            ..cfg.clone()
+        },
+    );
+    assert!(matches!(
+        driver.state.drive(&mut driver.receiver),
+        crate::model_thread::LoopControl::Continue
+    ));
+    assert!(!active.poll(), "active-4 must be actively running");
+    for (owner, seq) in &idle_seqs {
+        assert!(
+            driver.state.inner.has_scheduled_recurrent(*seq),
+            "{owner} must hold a live recurrent row"
+        );
+        assert!(
+            driver
+                .state
+                .inner
+                .decoder
+                .paged
+                .as_ref()
+                .unwrap()
+                .block_table_for(*seq)
+                .is_some(),
+            "{owner} must hold a live KV table"
+        );
+    }
+
+    // Park a cached-media Turn 2 in `self.held` while row-96 media cell exists.
+    let make_turn2 = || {
+        vec![
+            image_user_message(&red_png, "describe".into()),
+            text_message("assistant", long_user_prompt_text()),
+            text_message("user", "t10 t11 t12".into()),
+            text_message("assistant", t1.text.clone()),
+            text_message("user", "followup t25 t26".into()),
+        ]
+    };
+    let (plumbing, rx) = crate::engine::napi_glue::chat_stream_plumbing();
+    let parked_cmd = crate::engine::cmd::ChatCmd::StreamSessionStart {
+        messages: make_turn2(),
+        config: ChatConfig {
+            cache_owner_id: Some("parked-media".to_string()),
+            ..cfg
+        },
+        stream_tx: plumbing.stream_tx,
+        cancelled: plumbing.cancelled,
+    };
+    assert!(
+        driver.state.park_prepared_in_held_for_test(parked_cmd),
+        "Turn 2 must initially park in self.held as a cached-media turn"
+    );
+
+    // Evict the covering media prefix AND clear vision cache while parked in `self.held`!
+    driver.state.inner.prefix_states.reset(false);
+    driver.state.inner.vision.drop_encoder_and_cache_for_test();
+
+    // Drive ONE pass: `retry_held` attempts to admit `parked-media`, hits the
+    // read-only `cached_media_prefix_ready` check BEFORE `ensure_recurrent_slot`,
+    // and falls back into exclusive drain while `active-4` is STILL running.
+    assert!(matches!(
+        driver.state.drive(&mut driver.receiver),
+        crate::model_thread::LoopControl::Continue
+    ));
+    assert!(!active.poll(), "active-4 must still be running");
+    assert!(
+        driver.state.inner.media_specs.is_empty(),
+        "fallback must clear parked media_specs"
+    );
+    assert_eq!(
+        plumbing.handle.progress.snapshot().slot_reason.as_deref(),
+        Some("exclusive"),
+        "fallen-back cached-media turn must immediately wait in exclusive drain"
+    );
+    // CRITICAL ASSERTION (Codex F2): ALL 3 unrelated idle peers MUST remain
+    // completely intact (neither recurrent rows nor KV tables evicted!).
+    for (owner, seq) in &idle_seqs {
+        assert!(
+            driver.state.inner.has_scheduled_recurrent(*seq),
+            "fallback MUST NOT evict unrelated idle peer {owner}'s recurrent row"
+        );
+        assert!(
+            driver
+                .state
+                .inner
+                .decoder
+                .paged
+                .as_ref()
+                .unwrap()
+                .block_table_for(*seq)
+                .is_some(),
+            "fallback MUST NOT evict unrelated idle peer {owner}'s KV table"
+        );
+    }
+
+    // Finish driving both `active-4` and the fallen-back `parked-media` turn.
+    let mut parked_cap = StreamCapture {
+        progress: Arc::clone(&plumbing.handle.progress),
+        rx,
+        done: None,
+        snaps: Vec::new(),
+    };
+    driver.drive_streams(&mut [&mut active, &mut parked_cap]);
+    assert_eq!(parked_cap.done().cached_tokens, Some(0));
+    assert_eq!(driver.state.inner.vision.encoder_forward_calls(), 2);
+}
+
+/// Codex F3 regression: when an unrelated media prefix exists in the store
+/// (so `may_admit_cached_media` returns `true`) and Owner X already has an
+/// in-flight scheduled turn, a second image request for Owner X (cold OR
+/// cached) MUST queue behind Owner X's active turn without erroring with
+/// `"chat session already has an in-flight scheduled turn"` and without
+/// head-of-line blocking unrelated peers. Plain-text same-owner in-flight
+/// requests keep their existing error contract.
+#[test]
+fn same_owner_in_flight_image_turn_queues_cleanly_without_error_when_unrelated_media_exists() {
+    let _host = memory::scoped_fixture_host();
+    let red_png = encode_solid_png(64, 64, [220, 30, 30]);
+    let blue_png = encode_solid_png(64, 64, [20, 40, 230]);
+    let cfg = ChatConfig {
+        max_new_tokens: Some(8),
+        temperature: Some(0.0),
+        reuse_cache: Some(true),
+        ..Default::default()
+    };
+    let make_img_msgs = |png: &[u8]| {
+        vec![
+            image_user_message(png, "describe".into()),
+            text_message("assistant", long_user_prompt_text()),
+            text_message("user", "t10 t11 t12".into()),
+        ]
+    };
+
+    let (_dir, _, _, inner) = build_multimodal_inner("same-owner-inflight-img", true);
+    let mut driver = MultimodalDriver::new(inner);
+
+    // Seed an unrelated media prefix (`blue_png`) so `has_stored_media_prefix()` is true.
+    let blue_seed = driver
+        .session_start("seed-blue", make_img_msgs(&blue_png), cfg.clone())
+        .unwrap();
+    driver.release_owner("seed-blue");
+
+    // Cold exclusive reference for `red_png`.
+    let (_ref_dir, _, _, ref_inner) = build_multimodal_inner("same-owner-inflight-img-ref", true);
+    let mut ref_driver = MultimodalDriver::new(ref_inner);
+    ref_driver.state.set_enabled_for_test(false);
+    let red_ref = ref_driver
+        .session_start("ref-red", make_img_msgs(&red_png), cfg.clone())
+        .unwrap();
+
+    // (a) Owner X is actively running Turn 1 (text); Owner X sends a COLD image
+    //     request (`red_png`) while unrelated `blue_png` is cached in RAM.
+    //     Digest-aware `may_admit_cached_media` recognizes `red_png` is cold,
+    //     routes it cleanly to exclusive drain (zero same-owner error!), and
+    //     runs it once `owner-x` Turn 1 finishes.
+    let mut owner_t1 = driver.enqueue_stream_start(
+        "owner-x",
+        vec![text_message("user", "t15 t16 t17 t18 t19".into())],
+        ChatConfig {
+            max_new_tokens: Some(16),
+            ..cfg.clone()
+        },
+    );
+    assert!(matches!(
+        driver.state.drive(&mut driver.receiver),
+        crate::model_thread::LoopControl::Continue
+    ));
+    assert!(!owner_t1.poll(), "owner-x Turn 1 must be in-flight");
+
+    let mut owner_t2_cold =
+        driver.enqueue_stream_start("owner-x", make_img_msgs(&red_png), cfg.clone());
+    assert!(matches!(
+        driver.state.drive(&mut driver.receiver),
+        crate::model_thread::LoopControl::Continue
+    ));
+    assert_eq!(
+        owner_t2_cold.progress.snapshot().slot_reason.as_deref(),
+        Some("exclusive"),
+        "cold red_png must immediately wait in exclusive drain even when unrelated blue_png is in RAM"
+    );
+    driver.drive_streams(&mut [&mut owner_t1, &mut owner_t2_cold]);
+    assert_eq!(owner_t2_cold.done().text, red_ref.text);
+    assert_eq!(
+        owner_t2_cold.done().raw_text.as_deref(),
+        Some(red_ref.raw_text.as_str())
+    );
+
+    // (b) Owner C is actively running Turn 1 (text); Owner C sends a CACHED
+    //     image request matching `seed-blue`'s stored prefix, and unrelated
+    //     `peer-y` arrives behind it -> `owner_c2_cached` queues behind
+    //     `owner_c1` without erroring AND without HoL-blocking `peer-y`!
+    let mut owner_c1 = driver.enqueue_stream_start(
+        "owner-c",
+        vec![text_message("user", "t10 t11 t12 t13 t14".into())],
+        ChatConfig {
+            max_new_tokens: Some(16),
+            ..cfg.clone()
+        },
+    );
+    assert!(matches!(
+        driver.state.drive(&mut driver.receiver),
+        crate::model_thread::LoopControl::Continue
+    ));
+    assert!(!owner_c1.poll(), "owner-c Turn 1 must be in-flight");
+
+    let mut cached_blue_msgs = make_img_msgs(&blue_png);
+    cached_blue_msgs.push(text_message("assistant", blue_seed.text));
+    cached_blue_msgs.push(text_message("user", "followup t22 t23".into()));
+    let mut owner_c2_cached = driver.enqueue_stream_start("owner-c", cached_blue_msgs, cfg.clone());
+    let mut peer_y = driver.enqueue_stream_start(
+        "peer-y",
+        vec![text_message("user", "t20 t21 t22 t23 t24".into())],
+        cfg.clone(),
+    );
+    let peak_running =
+        driver.drive_streams(&mut [&mut owner_c1, &mut owner_c2_cached, &mut peer_y]);
+    assert!(
+        peak_running >= 2 && driver.state.max_batch_occupancy_for_test() >= 2,
+        "unrelated peer-y must not be HoL-blocked by owner-c's queued cached-image turn (peak_running={peak_running}, max_batch={})",
+        driver.state.max_batch_occupancy_for_test()
+    );
+    assert!(
+        owner_c2_cached.done().cached_tokens.unwrap_or(0) >= 96,
+        "queued same-owner cached image turn must succeed and reuse cached prefix: {:?}",
+        owner_c2_cached.done().cached_tokens
+    );
+
+    // (c) Plain-text same-owner in-flight error contract remains untouched!
+    let mut txt_t1 = driver.enqueue_stream_start(
+        "owner-txt",
+        vec![text_message("user", "t15 t16 t17 t18 t19".into())],
+        cfg.clone(),
+    );
+    assert!(matches!(
+        driver.state.drive(&mut driver.receiver),
+        crate::model_thread::LoopControl::Continue
+    ));
+    assert!(!txt_t1.poll(), "owner-txt Turn 1 must be in-flight");
+
+    let (reply, mut rx) = tokio::sync::oneshot::channel();
+    let dup_txt_cmd = crate::engine::cmd::ChatCmd::SessionStart {
+        messages: vec![text_message("user", "t20 t21 t22".into())],
+        config: ChatConfig {
+            cache_owner_id: Some("owner-txt".to_string()),
+            ..cfg
+        },
+        reply,
+        cancelled: Arc::new(AtomicBool::new(false)),
+    };
+    driver
+        .sender
+        .send(ModelCommand::from_chat(dup_txt_cmd))
+        .unwrap();
+    let mut dup_err = None;
+    for _ in 0..4096 {
+        if let Ok(res) = rx.try_recv() {
+            dup_err = Some(res);
+            break;
+        }
+        assert!(matches!(
+            driver.state.drive(&mut driver.receiver),
+            crate::model_thread::LoopControl::Continue
+        ));
+    }
+    let err = dup_err
+        .expect("plain-text duplicate same-owner turn must reply immediately")
+        .expect_err("plain-text same-owner in-flight turn must still error");
+    assert!(
+        err.reason
+            .contains("chat session already has an in-flight scheduled turn"),
+        "unexpected error: {}",
+        err.reason
+    );
+    driver.drive_streams(&mut [&mut txt_t1]);
+}
+
+/// Codex R2 F1 / R4 F1 regression: two concurrent non-preemptible cached-image
+/// turns on a capped KV pool where each fits individually (`prompt + max_new <=
+/// cap`) but together would exhaust the pool during decode growth MUST serialize
+/// cleanly (at most one live non-preemptible lane at a time) instead of both
+/// admitting and deadlocking on `blocked_alone` -> `capacity_exhausted`, while
+/// STILL allowing an unrelated text peer behind the 2nd image turn to run
+/// concurrently (`max_batch_occupancy >= 2`) alongside the 1st image turn.
+#[test]
+fn capped_kv_pool_two_concurrent_cached_image_turns_do_not_deadlock_on_decode_growth() {
+    let _host = memory::scoped_fixture_host();
+    let red_png = encode_solid_png(64, 64, [220, 30, 30]);
+    let seed_cfg = ChatConfig {
+        max_new_tokens: Some(4),
+        temperature: Some(0.0),
+        reuse_cache: Some(true),
+        ..Default::default()
+    };
+    let make_turn1 = || {
+        vec![
+            image_user_message(&red_png, "describe".into()),
+            text_message("assistant", long_user_prompt_text()),
+            text_message("user", "t10 t11 t12".into()),
+        ]
+    };
+
+    // Cap the KV pool to 8 blocks (256 tokens, matching `cfg.context_length`).
+    // Each follow-up prompt is ~120 tokens (4 blocks, sharing 3 blocks from row
+    // 96) with `max_new_tokens = 100` (~219 materialized tokens -> 7 worst-case
+    // blocks each <= 8 cap). Together they would deadlock at decode block 6/7
+    // if both admitted at once.
+    let (_dir, _, cfg, mut inner) = build_multimodal_inner("capped-kv-non-preemptible", true);
+    inner.decoder.paged = Some(paged::create_with_blocks(&cfg, 8, 8).unwrap());
+    let mut driver = MultimodalDriver::new(inner);
+
+    let t1 = driver
+        .session_start("seed-red", make_turn1(), seed_cfg.clone())
+        .unwrap();
+    assert_eq!(driver.state.inner.vision.encoder_forward_calls(), 1);
+    driver.release_owner("seed-red");
+    driver.state.inner.vision.drop_encoder_for_test();
+
+    let decode_cfg = ChatConfig {
+        max_new_tokens: Some(100),
+        temperature: Some(0.0),
+        reuse_cache: Some(true),
+        ..Default::default()
+    };
+    let text_cfg = ChatConfig {
+        max_new_tokens: Some(12),
+        temperature: Some(0.0),
+        reuse_cache: Some(true),
+        ..Default::default()
+    };
+    let make_followup = |suffix: &str| {
+        vec![
+            image_user_message(&red_png, "describe".into()),
+            text_message("assistant", long_user_prompt_text()),
+            text_message("user", "t10 t11 t12".into()),
+            text_message("assistant", t1.text.clone()),
+            text_message("user", suffix.into()),
+        ]
+    };
+
+    // Enqueue BOTH cached-image turns plus an unrelated text peer behind the
+    // 2nd image turn! `img-b` must wait behind `img-a` without HoL-blocking
+    // `txt-peer` from running concurrently with `img-a`.
+    let mut img_a = driver.enqueue_stream_start(
+        "img-a",
+        make_followup("followup t20 t21 t22"),
+        decode_cfg.clone(),
+    );
+    let mut img_b =
+        driver.enqueue_stream_start("img-b", make_followup("followup t23 t24 t25"), decode_cfg);
+    let mut txt_peer = driver.enqueue_stream_start(
+        "txt-peer",
+        vec![text_message("user", "t10 t11 t12".into())],
+        text_cfg,
+    );
+
+    let mut img_b_waited_until_a_finished = true;
+    for _ in 0..512 {
+        let _ = driver.state.drive(&mut driver.receiver);
+        let a_done = img_a.poll();
+        let b_done = img_b.poll();
+        let t_done = txt_peer.poll();
+        if !a_done {
+            let b_phase = img_b.progress.snapshot().phase;
+            if matches!(b_phase.as_str(), "prefill" | "decode" | "done") {
+                img_b_waited_until_a_finished = false;
+            }
+        }
+        if a_done && b_done && t_done {
+            break;
+        }
+    }
+    assert!(
+        img_a.poll() && img_b.poll() && txt_peer.poll(),
+        "both cached-image turns and the concurrent text peer must finish"
+    );
+    assert!(
+        img_b_waited_until_a_finished,
+        "2nd non-preemptible cached-image turn must serialize behind the 1st instead of admitting into a decode deadlock"
+    );
+    assert!(
+        driver.state.max_batch_occupancy_for_test() >= 2,
+        "unrelated text peer behind parked 2nd cached-image turn must run concurrently with 1st cached-image turn (max_batch_occupancy={})",
+        driver.state.max_batch_occupancy_for_test()
+    );
+    assert!(
+        img_b
+            .snaps
+            .iter()
+            .all(|s| s.slot_reason.as_deref() != Some("exclusive")),
+        "parked 2nd warm cached-image turn must stay on plain slot wait, never exclusive: {:?}",
+        img_b.snaps
+    );
+    let done_a = img_a.done();
+    let done_b = img_b.done();
+    assert!(done_a.num_tokens.unwrap_or(0) > 0 && done_b.num_tokens.unwrap_or(0) > 0);
+    assert!(txt_peer.done().num_tokens.unwrap_or(0) > 0);
+    assert_eq!(done_a.cached_tokens, Some(96));
+    assert_eq!(done_b.cached_tokens, Some(96));
+    assert!(
+        driver.state.inner.vision.encoder().is_none(),
+        "both turns must stay on the cached-image scheduled path without reloading ViT"
+    );
+    assert_eq!(driver.state.inner.vision.encoder_forward_calls(), 1);
+    assert!(driver.state.inner.media_specs.is_empty());
+}
+
+/// Codex R2 F2 regression: two images separated by a text gap larger than
+/// `prefill_chunk_size` (`prefill_window_pin = Some(32)`), where Turn 2 resumes
+/// from a RAM prefix after Image 1 while Image 2's features are in
+/// `vision.cache`. Verifies:
+/// - Zero eager full-span embedding buffer (`cached_features` pins only Image 2
+///   via shallow `Arc` clone; text-only gap slices return `Ok(None)`).
+/// - Bit-exact prefill logits and end-to-end tokens vs exclusive cold reference
+///   across multiple bounded slices on the shared 4-lane scheduler.
+/// - Zero new `encoder_forward_calls`, and `cached_features` + `decoder.positions`
+///   cleared upon crossing `last_image_end`.
+#[test]
+fn partial_image_bridge_two_images_with_long_text_gap_splices_bounded_slices_bit_exact() {
+    use crate::engine::backend::PagedBackend;
+    use crate::engine::hybrid_scheduler::{CachedMediaPrefixOutcome, HybridSchedulerBackend};
+    use crate::engine::session::{TurnKind, admit_paged_turn};
+
+    let _host = memory::scoped_fixture_host();
+    let red_png = encode_solid_png(64, 64, [220, 30, 30]);
+    let blue_png = encode_solid_png(64, 64, [20, 40, 230]);
+    let cfg = ChatConfig {
+        max_new_tokens: Some(4),
+        temperature: Some(0.0),
+        reuse_cache: Some(true),
+        ..Default::default()
+    };
+    let gap_part2: String = (8..44u32)
+        .map(|i| format!("t{i}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let make_turn1 = || {
+        vec![
+            image_user_message(&red_png, "describe".into()),
+            text_message("assistant", long_user_prompt_text()),
+            text_message("user", "t10 t11 t12".into()),
+        ]
+    };
+    let make_turn2 = |t1_text: &str| {
+        vec![
+            image_user_message(&red_png, "describe".into()),
+            text_message("assistant", long_user_prompt_text()),
+            text_message("user", "t10 t11 t12".into()),
+            text_message("assistant", t1_text.to_string()),
+            text_message("user", gap_part2.clone()),
+            image_user_message(&blue_png, "t20 t21".into()),
+        ]
+    };
+
+    let build_pinned = |name: &str| {
+        let (dir, mmproj, model_cfg, mut inner) = build_multimodal_inner(name, true);
+        inner.decoder.prefill_window_pin = Some(32);
+        inner.decoder.refresh_prefill_window();
+        assert_eq!(inner.decoder.prefill_slice_size(), 32);
+        (dir, mmproj, model_cfg, inner)
+    };
+
+    // 1. Seed `blue_png` into `vision.cache` and Turn 1 (`red_png`) into row-96 RAM prefix.
+    let (_dir, _, _, inner) = build_pinned("r2-f2-two-img-gap");
+    let mut driver = MultimodalDriver::new(inner);
+    let _ = driver
+        .session_start(
+            "seed-blue",
+            vec![image_user_message(&blue_png, "t10 t11".into())],
+            cfg.clone(),
+        )
+        .unwrap();
+    driver.release_owner("seed-blue");
+    let t1_done = driver
+        .session_start("seed-red", make_turn1(), cfg.clone())
+        .unwrap();
+    assert_eq!(driver.state.inner.vision.encoder_forward_calls(), 2);
+    driver.release_owner("seed-red");
+    driver.state.inner.vision.drop_encoder_for_test();
+    assert!(driver.state.inner.vision.encoder().is_none());
+
+    let make_turn2_msgs = || make_turn2(&t1_done.text);
+
+    // 2. Exclusive cold reference for Turn 2 (bit-exact token oracle).
+    let (_ref_dir, _, _, ref_inner) = build_pinned("r2-f2-two-img-gap-ref");
+    let mut ref_driver = MultimodalDriver::new(ref_inner);
+    ref_driver.state.set_enabled_for_test(false);
+    let mut ref_t2 = ref_driver.enqueue_stream_start("ref-2", make_turn2_msgs(), cfg.clone());
+    ref_driver.drive_streams(&mut [&mut ref_t2]);
+    let ref_done = ref_t2.done().clone();
+
+    // 3. Direct bit-exact prefill logits + bounded-slice splicing invariant check.
+    {
+        let (_c_dir, _, _, mut cold_inner) = build_pinned("r2-f2-logits-cold");
+        let (cold_cached, cold_logits) =
+            prefill_multimodal_logits(&mut cold_inner, 1, make_turn2_msgs(), true);
+        assert_eq!(cold_cached, 0);
+
+        let (_w_dir, _, _, mut warm_inner) = build_pinned("r2-f2-logits-warm");
+        let _ = prefill_multimodal_logits(
+            &mut warm_inner,
+            10,
+            vec![image_user_message(&blue_png, "t10 t11".into())],
+            true,
+        );
+        warm_inner.finalize_paged_turn(true, 0);
+        warm_inner.release_scheduled_cache(10).unwrap();
+        warm_inner.release_scheduled_recurrent_for(10);
+
+        let (w_cached1, _) = prefill_multimodal_logits(&mut warm_inner, 1, make_turn1(), true);
+        assert_eq!(w_cached1, 0);
+        warm_inner.finalize_paged_turn(true, 0);
+        warm_inner.release_scheduled_cache(1).unwrap();
+        warm_inner.release_scheduled_recurrent_for(1);
+        warm_inner.vision.drop_encoder_for_test();
+        assert_eq!(warm_inner.vision.encoder_forward_calls(), 2);
+
+        let mut admitted = admit_paged_turn(
+            &mut warm_inner,
+            make_turn2_msgs(),
+            cfg.clone(),
+            TurnKind::Start,
+            true,
+        )
+        .unwrap();
+        assert!(
+            warm_inner
+                .try_prepare_cached_media_turn(2, &mut admitted, true)
+                .unwrap(),
+            "Turn 2 must prepare via partial-image RAM cell + cached Image 2 features"
+        );
+        let outcome = warm_inner
+            .prepare_cached_media_prefix(2, &admitted.tokens, &[], true, 0, 32, true)
+            .unwrap();
+        let prefix = match outcome {
+            CachedMediaPrefixOutcome::Admission(
+                crate::engine::hybrid_scheduler::ScheduledPrefixAdmission::Ready(p),
+            ) => p,
+            _ => panic!("expected Ready prefix for two-image gap bridge"),
+        };
+        assert_eq!(prefix.cached, 96);
+        let spec = warm_inner
+            .media_specs
+            .get(&2)
+            .expect("media spec installed")
+            .clone();
+        assert_eq!(spec.image_runs.len(), 2);
+        assert!(
+            spec.image_runs[0].1 <= prefix.cached,
+            "Image 1 end ({}) must lie at or before cached base ({})",
+            spec.image_runs[0].1,
+            prefix.cached
+        );
+        assert!(
+            spec.image_runs[1].0 >= prefix.cached + 32,
+            "text gap between cached base ({}) and Image 2 start ({}) must exceed prefill_chunk_size (32)",
+            prefix.cached,
+            spec.image_runs[1].0
+        );
+        assert_eq!(spec.cached_features.len(), 2);
+        assert!(
+            spec.cached_features[0].is_none(),
+            "Image 1 behind base=96 must not pin cached_features[0]"
+        );
+        assert!(
+            spec.cached_features[1].is_some(),
+            "Image 2 past base=96 must shallow-pin cached_features[1]"
+        );
+        // Text-only gap slice `[96..128)` must splice ZERO embedding buffer (`Ok(None)`).
+        let gap_emb = super::media::splice_cached_media_slice_embeddings(
+            &mut warm_inner.decoder,
+            &admitted.tokens[prefix.cached..prefix.cached + 32],
+            &spec,
+            prefix.cached,
+        )
+        .unwrap();
+        assert!(
+            gap_emb.is_none(),
+            "text-only gap slice between Image 1 and Image 2 must return Ok(None) with zero embedding allocation"
+        );
+
+        let warm_logits = super::f32s(
+            &warm_inner
+                .paged_prefill(
+                    &admitted.tokens[prefix.cached..],
+                    &prefix,
+                    Stream::generation(),
+                )
+                .unwrap(),
+        );
+        assert_eq!(
+            warm_logits, cold_logits,
+            "multi-slice two-image gap bridge prefill logits must be bit-exact vs cold exclusive"
+        );
+        assert!(
+            warm_inner.decoder.positions.is_empty(),
+            "decoder.positions must be cleared after crossing last_image_end"
+        );
+        assert!(
+            warm_inner
+                .media_specs
+                .get(&2)
+                .is_some_and(|s| s.cached_features.is_empty()),
+            "cached_features must be cleared after crossing last_image_end"
+        );
+        assert!(warm_inner.vision.encoder().is_none());
+        assert_eq!(warm_inner.vision.encoder_forward_calls(), 2);
+        warm_inner.finalize_paged_turn(true, 0);
+        warm_inner.scheduled_turn_closed(2);
+    }
+
+    // 4. End-to-end on the shared 4-lane scheduler concurrently with a text peer.
+    let mut t2 = driver.enqueue_stream_start("gap-img-2", make_turn2_msgs(), cfg.clone());
+    let mut peer = driver.enqueue_stream_start(
+        "gap-text-peer",
+        vec![text_message("user", "t15 t16 t17 t18 t19 t20".into())],
+        ChatConfig {
+            max_new_tokens: Some(12),
+            ..cfg
+        },
+    );
+    let peak_running = driver.drive_streams(&mut [&mut t2, &mut peer]);
+    let t2_done = t2.done();
+    assert!(
+        driver.state.max_batch_occupancy_for_test() >= 2 && peak_running >= 2,
+        "two-image gap bridge must run concurrently on shared scheduler (max_batch={}, peak_running={peak_running})",
+        driver.state.max_batch_occupancy_for_test()
+    );
+    assert!(
+        t2.snaps
+            .iter()
+            .all(|s| s.slot_reason.as_deref() != Some("exclusive")),
+        "two-image gap bridge must never enter exclusive drain: {:?}",
+        t2.snaps
+    );
+    assert!(driver.state.inner.vision.encoder().is_none());
+    assert_eq!(driver.state.inner.vision.encoder_forward_calls(), 2);
+    assert_eq!(t2_done.cached_tokens, Some(96));
+    assert_eq!(t2_done.text, ref_done.text);
+    assert_eq!(t2_done.raw_text, ref_done.raw_text);
+    assert_eq!(t2_done.prompt_tokens, ref_done.prompt_tokens);
+    assert!(driver.state.inner.media_specs.is_empty());
+}
+
+/// Codex R2 F3 regression: an indexed disk-only media prefix whose SSD state
+/// file is missing/corrupt under tight reservation pressure with an unrelated
+/// idle peer MUST NEVER be admitted onto the scheduled path (where
+/// `try_reserve_reclaiming_idle_for_admission` would evict the idle peer before
+/// SSD read fails). Instead it routes directly to exclusive `run_media`, which
+/// stages SSD + ViT BEFORE evicting any unrelated idle peer, keeping the idle
+/// peer's live recurrent row and KV block table intact.
+#[test]
+fn corrupt_disk_only_media_prefix_under_tight_pressure_preserves_idle_peer() {
+    use super::prefix_disk_tests::{Root, files, on_disk, settle};
+    use crate::engine::hybrid_scheduler::HybridSchedulerBackend;
+    use crate::engine::session::{TurnKind, admit_paged_turn};
+
+    let _host = memory::scoped_fixture_host();
+    let root = Root::new();
+    let red_png = encode_solid_png(64, 64, [220, 30, 30]);
+    let cfg = ChatConfig {
+        max_new_tokens: Some(4),
+        temperature: Some(0.0),
+        reuse_cache: Some(true),
+        ..Default::default()
+    };
+    let make_turn1 = || {
+        vec![
+            image_user_message(&red_png, "describe".into()),
+            text_message("assistant", long_user_prompt_text()),
+            text_message("user", "t10 t11 t12".into()),
+        ]
+    };
+
+    let (_dir, mmproj_path, inner_raw) = build_int8_multimodal_inner("r2-f3-disk-corrupt", 64);
+    let mut driver = MultimodalDriver::new(on_disk(inner_raw, &root));
+
+    // 1. Seed a durable row-96 media cell on SSD, release its owner, and drop
+    //    its RAM copy so the prefix is strictly disk-only.
+    let t1 = driver
+        .session_start("seed-disk", make_turn1(), cfg.clone())
+        .unwrap();
+    assert_eq!(driver.state.inner.vision.encoder_forward_calls(), 1);
+    driver.release_owner("seed-disk");
+    settle(&mut driver.state.inner);
+    assert_eq!(
+        driver.state.inner.telemetry.durable.load(Ordering::Relaxed),
+        1
+    );
+    let entry_id = driver
+        .state
+        .inner
+        .prefix_states
+        .store
+        .entries()
+        .find(|e| e.depth() == 96)
+        .expect("row-96 durable media cell")
+        .id();
+    driver.state.inner.prefix_states.release(entry_id);
+    assert!(
+        driver
+            .state
+            .inner
+            .prefix_states
+            .store
+            .get(entry_id)
+            .unwrap()
+            .ram()
+            .is_none()
+    );
+    driver.state.inner.vision.drop_encoder_and_cache_for_test();
+
+    // 2. Fill all `LANES == 4` recurrent slots with unrelated idle text peers
+    //    (tight slot & KV reservation pressure).
+    let mut idle_peers = Vec::new();
+    for i in 1..=super::LANES {
+        let owner = format!("idle-peer-{i}");
+        driver
+            .session_start(
+                &owner,
+                vec![text_message(
+                    "user",
+                    format!("t{} t{} t{}", 10 + i, 15 + i, 20 + i),
+                )],
+                cfg.clone(),
+            )
+            .unwrap();
+        let seq = driver.state.owner_sequences[&owner];
+        idle_peers.push((owner, seq));
+    }
+    assert_eq!(driver.state.inner.rows.len(), super::LANES);
+
+    // 3. Corrupt the SSD state file on disk (leaving the in-memory index intact)
+    //    and remove `mmproj` so fallback lazy ViT load fails too.
+    let state_files = files(&root, "dflash2_state");
+    assert!(!state_files.is_empty());
+    for path in state_files {
+        fs::write(&path, b"corrupted-ssd-state").unwrap();
+    }
+    fs::write(&mmproj_path, b"").unwrap();
+    fs::remove_file(&mmproj_path).unwrap();
+
+    let make_turn2_msgs = || {
+        vec![
+            image_user_message(&red_png, "describe".into()),
+            text_message("assistant", long_user_prompt_text()),
+            text_message("user", "t10 t11 t12".into()),
+            text_message("assistant", t1.text.clone()),
+            text_message("user", "followup t22 t23 t24".into()),
+        ]
+    };
+
+    // Direct scheduled gate check: disk-only media prefix is NEVER admitted onto
+    // the scheduled path even when uncontended!
+    let (_, red_digests) = crate::engine::cache::compute_image_cache_keys(&[red_png.as_slice()]);
+    assert!(
+        driver
+            .state
+            .inner
+            .cached_media_digest_limit(None, false, false, 0)
+            .is_none(),
+        "cached_media_digest_limit must return None for disk-only media prefix"
+    );
+    assert!(
+        !driver
+            .state
+            .inner
+            .may_admit_cached_media(None, false, 0, &red_digests),
+        "may_admit_cached_media must return false for disk-only media prefix"
+    );
+    {
+        let mut admitted = admit_paged_turn(
+            &mut driver.state.inner,
+            make_turn2_msgs(),
+            cfg.clone(),
+            TurnKind::Start,
+            true,
+        )
+        .unwrap();
+        assert!(
+            !driver
+                .state
+                .inner
+                .try_prepare_cached_media_turn(99, &mut admitted, true)
+                .unwrap(),
+            "try_prepare_cached_media_turn must refuse disk-only media prefix"
+        );
+    }
+
+    // 4. End-to-end: uncontended Turn 2 routes directly to exclusive `run_media`,
+    //    fails on corrupt SSD + missing mmproj BEFORE evicting any idle peer.
+    let err = driver
+        .session_start("disk-fail-5", make_turn2_msgs(), cfg)
+        .expect_err("corrupt SSD + missing mmproj must return error");
+    assert!(!err.reason.is_empty());
+    assert_eq!(
+        driver
+            .state
+            .inner
+            .telemetry
+            .disk_restored
+            .load(Ordering::Relaxed),
+        0
+    );
+    for (owner, seq) in &idle_peers {
+        assert_eq!(
+            driver.state.owner_sequences.get(owner),
+            Some(seq),
+            "unrelated idle peer {owner} must remain registered"
+        );
+        assert!(
+            driver.state.inner.has_scheduled_recurrent(*seq),
+            "unrelated idle peer {owner}'s live recurrent row must NOT be evicted"
+        );
+        assert!(
+            driver
+                .state
+                .inner
+                .decoder
+                .paged
+                .as_ref()
+                .unwrap()
+                .block_table_for(*seq)
+                .is_some(),
+            "unrelated idle peer {owner}'s live KV table must NOT be evicted"
+        );
+    }
+}
+
+/// Codex R2 F4 regression: at 4/4 full active text lanes with an unrelated warm
+/// media prefix (`blue_png`) in RAM:
+/// - A brand-new COLD image (`red_png`) MUST IMMEDIATELY report `phase == "slot"`
+///   and `slot_reason == Some("exclusive")` (never masked as plain `"no free lane"`).
+/// - A 2-image turn `[blue_png, cold_green_png]` where `cold_green_png` is not
+///   in `vision.cache` MUST ALSO immediately report `slot_reason == Some("exclusive")`.
+/// - A matching WARM cached image (`blue_png`) MUST report `phase == "slot"`
+///   and `slot_reason == None` (plain slot wait), then run concurrently as soon
+///   as one of the 4 text lanes frees!
+#[test]
+fn cold_image_at_full_lanes_reports_exclusive_while_matching_warm_image_reports_plain_slot() {
+    let _host = memory::scoped_fixture_host();
+    let blue_png = encode_solid_png(64, 64, [20, 40, 230]);
+    let red_png = encode_solid_png(64, 64, [220, 30, 30]);
+    let green_png = encode_solid_png(64, 64, [30, 210, 40]);
+    let cfg = ChatConfig {
+        max_new_tokens: Some(4),
+        temperature: Some(0.0),
+        reuse_cache: Some(true),
+        ..Default::default()
+    };
+    let make_img_msgs = |png: &[u8]| {
+        vec![
+            image_user_message(png, "describe".into()),
+            text_message("assistant", long_user_prompt_text()),
+            text_message("user", "t10 t11 t12".into()),
+        ]
+    };
+
+    let (_dir, _, _, inner) = build_multimodal_inner("r2-f4-full-lanes-slot-reason", true);
+    let mut driver = MultimodalDriver::new(inner);
+
+    // Seed an unrelated warm media prefix (`blue_png`) in RAM (row 96).
+    let blue_seed = driver
+        .session_start("seed-blue", make_img_msgs(&blue_png), cfg.clone())
+        .unwrap();
+    assert_eq!(driver.state.inner.vision.encoder_forward_calls(), 1);
+    driver.release_owner("seed-blue");
+
+    let text_cfg = ChatConfig {
+        max_new_tokens: Some(12),
+        temperature: Some(0.0),
+        reuse_cache: Some(true),
+        ..Default::default()
+    };
+
+    // (a) Cold brand-new image (`red_png`) behind 4/4 full text lanes ->
+    //     IMMEDIATELY reports `phase == "slot"` and `slot_reason == Some("exclusive")`.
+    {
+        let mut t1 = driver.enqueue_stream_start(
+            "lane-a1",
+            vec![text_message("user", "t10 t11 t12 t13".into())],
+            text_cfg.clone(),
+        );
+        let mut t2 = driver.enqueue_stream_start(
+            "lane-a2",
+            vec![text_message("user", "t14 t15 t16 t17".into())],
+            text_cfg.clone(),
+        );
+        let mut t3 = driver.enqueue_stream_start(
+            "lane-a3",
+            vec![text_message("user", "t18 t19 t20 t21".into())],
+            text_cfg.clone(),
+        );
+        let mut t4 = driver.enqueue_stream_start(
+            "lane-a4",
+            vec![text_message("user", "t22 t23 t24 t25".into())],
+            text_cfg.clone(),
+        );
+        for _ in 0..8 {
+            assert!(matches!(
+                driver.state.drive(&mut driver.receiver),
+                crate::model_thread::LoopControl::Continue
+            ));
+            if driver.state.running_len_for_test() == super::LANES {
+                break;
+            }
+        }
+        assert_eq!(
+            driver.state.running_len_for_test(),
+            super::LANES,
+            "all 4 scheduled lanes must be occupied"
+        );
+
+        let mut cold_red =
+            driver.enqueue_stream_start("cold-red", make_img_msgs(&red_png), cfg.clone());
+        assert!(matches!(
+            driver.state.drive(&mut driver.receiver),
+            crate::model_thread::LoopControl::Continue
+        ));
+        assert_eq!(
+            driver.state.running_len_for_test(),
+            super::LANES,
+            "all 4 text lanes must still be running when checking initial cold wait reason"
+        );
+        let snap = cold_red.progress.snapshot();
+        assert_eq!(
+            snap.phase, "slot",
+            "cold image at 4/4 full lanes must report phase == slot: {snap:?}"
+        );
+        assert_eq!(
+            snap.slot_reason.as_deref(),
+            Some("exclusive"),
+            "cold image at 4/4 full lanes with unrelated blue_png in RAM must immediately report slot_reason == Some(\"exclusive\"): {snap:?}"
+        );
+
+        driver.drive_streams(&mut [&mut t1, &mut t2, &mut t3, &mut t4, &mut cold_red]);
+        assert_eq!(cold_red.done().cached_tokens, Some(0));
+        for owner in ["lane-a1", "lane-a2", "lane-a3", "lane-a4", "cold-red"] {
+            driver.release_owner(owner);
+        }
+    }
+
+    // (b) 2-image turn `[blue_png, cold_green_png]` (prefix matches `blue_png`,
+    //     but `green_png` is cold and absent from `vision.cache`) behind 4/4 full
+    //     lanes -> IMMEDIATELY reports `phase == "slot"`, `slot_reason == Some("exclusive")`.
+    {
+        let mut t1 = driver.enqueue_stream_start(
+            "lane-b1",
+            vec![text_message("user", "t10 t11 t12".into())],
+            text_cfg.clone(),
+        );
+        let mut t2 = driver.enqueue_stream_start(
+            "lane-b2",
+            vec![text_message("user", "t13 t14 t15".into())],
+            text_cfg.clone(),
+        );
+        let mut t3 = driver.enqueue_stream_start(
+            "lane-b3",
+            vec![text_message("user", "t16 t17 t18".into())],
+            text_cfg.clone(),
+        );
+        let mut t4 = driver.enqueue_stream_start(
+            "lane-b4",
+            vec![text_message("user", "t19 t20 t21".into())],
+            text_cfg.clone(),
+        );
+        for _ in 0..8 {
+            assert!(matches!(
+                driver.state.drive(&mut driver.receiver),
+                crate::model_thread::LoopControl::Continue
+            ));
+            if driver.state.running_len_for_test() == super::LANES {
+                break;
+            }
+        }
+        assert_eq!(driver.state.running_len_for_test(), super::LANES);
+
+        let mut two_img_msgs = make_img_msgs(&blue_png);
+        two_img_msgs.push(text_message("assistant", blue_seed.text.clone()));
+        two_img_msgs.push(image_user_message(&green_png, "t22 t23".into()));
+        let mut cold_second = driver.enqueue_stream_start("cold-second", two_img_msgs, cfg.clone());
+        assert!(matches!(
+            driver.state.drive(&mut driver.receiver),
+            crate::model_thread::LoopControl::Continue
+        ));
+        let snap = cold_second.progress.snapshot();
+        assert_eq!(snap.phase, "slot");
+        assert_eq!(
+            snap.slot_reason.as_deref(),
+            Some("exclusive"),
+            "second cold image absent from vision.cache must report slot_reason == Some(\"exclusive\"): {snap:?}"
+        );
+
+        driver.drive_streams(&mut [&mut t1, &mut t2, &mut t3, &mut t4, &mut cold_second]);
+        for owner in ["lane-b1", "lane-b2", "lane-b3", "lane-b4", "cold-second"] {
+            driver.release_owner(owner);
+        }
+    }
+
+    // (c) Matching warm cached image (`blue_png`) behind 4/4 full text lanes ->
+    //     IMMEDIATELY reports `phase == "slot"` and `slot_reason == None` (plain
+    //     slot wait), never `"exclusive"`, and admits concurrently as soon as
+    //     1 of the 4 text lanes finishes!
+    {
+        driver.state.inner.vision.drop_encoder_for_test();
+        let calls_before = driver.state.inner.vision.encoder_forward_calls();
+
+        // Give `lane-c1` fewer output tokens so it finishes first while
+        // `lane-c2..4` keep decoding, allowing `warm-blue` to join concurrently!
+        let mut t1 = driver.enqueue_stream_start(
+            "lane-c1",
+            vec![text_message("user", "t10 t11 t12".into())],
+            ChatConfig {
+                max_new_tokens: Some(4),
+                ..text_cfg.clone()
+            },
+        );
+        let mut t2 = driver.enqueue_stream_start(
+            "lane-c2",
+            vec![text_message("user", "t13 t14 t15".into())],
+            ChatConfig {
+                max_new_tokens: Some(20),
+                ..text_cfg.clone()
+            },
+        );
+        let mut t3 = driver.enqueue_stream_start(
+            "lane-c3",
+            vec![text_message("user", "t16 t17 t18".into())],
+            ChatConfig {
+                max_new_tokens: Some(20),
+                ..text_cfg.clone()
+            },
+        );
+        let mut t4 = driver.enqueue_stream_start(
+            "lane-c4",
+            vec![text_message("user", "t19 t20 t21".into())],
+            ChatConfig {
+                max_new_tokens: Some(20),
+                ..text_cfg
+            },
+        );
+        for _ in 0..8 {
+            assert!(matches!(
+                driver.state.drive(&mut driver.receiver),
+                crate::model_thread::LoopControl::Continue
+            ));
+            if driver.state.running_len_for_test() == super::LANES {
+                break;
+            }
+        }
+        assert_eq!(driver.state.running_len_for_test(), super::LANES);
+
+        let mut warm_blue_msgs = make_img_msgs(&blue_png);
+        warm_blue_msgs.push(text_message("assistant", blue_seed.text));
+        warm_blue_msgs.push(text_message("user", "followup t24 t25".into()));
+        let mut warm_blue = driver.enqueue_stream_start("warm-blue", warm_blue_msgs, cfg);
+        assert!(matches!(
+            driver.state.drive(&mut driver.receiver),
+            crate::model_thread::LoopControl::Continue
+        ));
+        assert_eq!(driver.state.running_len_for_test(), super::LANES);
+        let snap = warm_blue.progress.snapshot();
+        assert_eq!(
+            snap.phase, "slot",
+            "warm matching cached image at 4/4 full lanes must report phase == slot: {snap:?}"
+        );
+        assert_eq!(
+            snap.slot_reason, None,
+            "warm matching cached image at 4/4 full lanes must report plain slot wait (slot_reason == None): {snap:?}"
+        );
+
+        driver.drive_streams(&mut [&mut t1, &mut t2, &mut t3, &mut t4, &mut warm_blue]);
+        assert!(
+            warm_blue
+                .snaps
+                .iter()
+                .all(|s| s.slot_reason.as_deref() != Some("exclusive")),
+            "warm matching cached image must never enter exclusive drain: {:?}",
+            warm_blue.snaps
+        );
+        assert_eq!(warm_blue.done().cached_tokens, Some(96));
+        assert!(driver.state.inner.vision.encoder().is_none());
+        assert_eq!(
+            driver.state.inner.vision.encoder_forward_calls(),
+            calls_before
+        );
+    }
+}
+
+/// Codex R3 F1 + R4 F1/F2 regression: at most one live non-preemptible lane may
+/// run at a time, while up to 3 preemptible text lanes run concurrently beside
+/// it. When a 2nd cached-image turn arrives (either in `pending` OR already
+/// prepared in `self.held`) while a 1st cached-image turn is live on an
+/// on-demand pool whose headroom caps growth at 8 blocks:
+/// - The 2nd cached-image turn waits cleanly until the 1st finishes with ZERO
+///   spurious `try_grow_pool` / GPU-sync growth retries across decode passes.
+/// - An unrelated text peer queued behind the 2nd cached-image turn STILL runs
+///   concurrently (`max_batch_occupancy >= 2`) alongside the 1st cached-image
+///   turn (zero HoL blocking).
+/// - Both cached-image turns complete `Ok` with zero `capacity_exhausted` and
+///   zero ViT reloads.
+#[test]
+fn concurrent_cached_image_turns_defer_when_headroom_caps_pool_growth() {
+    use std::sync::atomic::{AtomicU32, AtomicUsize};
+
+    let _host = memory::scoped_fixture_host();
+    let blue_png = encode_solid_png(64, 64, [20, 40, 230]);
+    let seed_cfg = ChatConfig {
+        max_new_tokens: Some(4),
+        temperature: Some(0.0),
+        reuse_cache: Some(true),
+        ..Default::default()
+    };
+    let make_seed_msgs = || {
+        vec![
+            image_user_message(&blue_png, "describe".into()),
+            text_message("assistant", long_user_prompt_text()),
+            text_message("user", "t10 t11 t12".into()),
+        ]
+    };
+
+    let (_dir, _, cfg, mut inner) =
+        build_multimodal_inner("r3-f1-headroom-capped-nonpreemptible", true);
+    let headroom_cap = Arc::new(AtomicU32::new(8));
+    let grow_probe_calls = Arc::new(AtomicUsize::new(0));
+    {
+        // Physical pool starts at 8 blocks (usable = 7), configured ceiling is
+        // 16 blocks (usable = 15), and host headroom refuses any grow past 8.
+        let mut dyn_adapter = paged::create_with_blocks(&cfg, 8, 16).unwrap();
+        dyn_adapter.set_extent_growth(1);
+        let cap = Arc::clone(&headroom_cap);
+        let probe_calls = Arc::clone(&grow_probe_calls);
+        dyn_adapter.set_grow_headroom_probe_override(Some(Arc::new(move |req| {
+            probe_calls.fetch_add(1, Ordering::Relaxed);
+            Ok(req.min(cap.load(Ordering::Relaxed)))
+        })));
+        inner.decoder.paged = Some(dyn_adapter);
+    }
+    let mut driver = MultimodalDriver::new(inner);
+
+    // Seed `blue_png` prefix at row 96 (3 blocks), then drop encoder + release seed.
+    let seed_res = driver
+        .session_start("r3f1-seed", make_seed_msgs(), seed_cfg)
+        .unwrap();
+    assert_eq!(driver.state.inner.vision.encoder_forward_calls(), 1);
+    driver.release_owner("r3f1-seed");
+    driver.state.inner.vision.drop_encoder_for_test();
+    grow_probe_calls.store(0, Ordering::Relaxed);
+
+    let make_followup = |suffix: &str| {
+        let mut msgs = make_seed_msgs();
+        msgs.push(text_message("assistant", seed_res.text.clone()));
+        msgs.push(text_message("user", suffix.to_string()));
+        msgs
+    };
+    let decode_cfg = ChatConfig {
+        max_new_tokens: Some(40),
+        temperature: Some(0.0),
+        reuse_cache: Some(true),
+        ..Default::default()
+    };
+    let text_cfg = ChatConfig {
+        max_new_tokens: Some(12),
+        temperature: Some(0.0),
+        reuse_cache: Some(true),
+        ..Default::default()
+    };
+
+    // Wave 1 (`admit_pending` path): enqueue `turn_a`, `turn_b`, and `text_peer`
+    // (behind `turn_b`). `turn_b` stays queued in `pending` until `turn_a`
+    // finishes while `text_peer` runs concurrently with `turn_a`, with ZERO
+    // `try_grow_pool` calls.
+    let mut turn_a = driver.enqueue_stream_start(
+        "r3f1-a",
+        make_followup("followup t20 t21"),
+        decode_cfg.clone(),
+    );
+    let mut turn_b = driver.enqueue_stream_start(
+        "r3f1-b",
+        make_followup("followup t22 t23"),
+        decode_cfg.clone(),
+    );
+    let mut text_peer = driver.enqueue_stream_start(
+        "r3f1-text",
+        vec![text_message("user", "t10 t11 t12".into())],
+        text_cfg.clone(),
+    );
+
+    let mut b_waited_until_a_finished = true;
+    for _ in 0..512 {
+        let _ = driver.state.drive(&mut driver.receiver);
+        let a_done = turn_a.poll();
+        let b_done = turn_b.poll();
+        let t_done = text_peer.poll();
+        if !a_done {
+            let b_phase = turn_b.progress.snapshot().phase;
+            if matches!(b_phase.as_str(), "prefill" | "decode" | "done") {
+                b_waited_until_a_finished = false;
+            }
+        }
+        if a_done && b_done && t_done {
+            break;
+        }
+    }
+    assert!(
+        turn_a.poll() && turn_b.poll() && text_peer.poll(),
+        "both cached-image turns and concurrent text peer must finish"
+    );
+    assert!(
+        b_waited_until_a_finished,
+        "2nd non-preemptible cached-image turn must wait until 1st finishes"
+    );
+    assert!(
+        driver.state.max_batch_occupancy_for_test() >= 2,
+        "unrelated text peer must run concurrently alongside 1st cached-image turn while 2nd waits (max_batch_occupancy={})",
+        driver.state.max_batch_occupancy_for_test()
+    );
+    assert_eq!(
+        grow_probe_calls.load(Ordering::Relaxed),
+        0,
+        "parked 2nd cached-image turn must trigger ZERO try_grow_pool / GPU-sync growth retries"
+    );
+    assert_eq!(turn_a.done().cached_tokens, Some(96));
+    assert_eq!(turn_b.done().cached_tokens, Some(96));
+    assert!(text_peer.done().num_tokens.unwrap_or(0) > 0);
+    assert!(
+        turn_b
+            .snaps
+            .iter()
+            .all(|s| s.slot_reason.as_deref() != Some("exclusive")),
+        "parked 2nd warm cached-image turn must not report exclusive: {:?}",
+        turn_b.snaps
+    );
+    for owner in ["r3f1-a", "r3f1-b", "r3f1-text"] {
+        driver.release_owner(owner);
+    }
+
+    // Wave 2 (`admit_prepared_inner` / `retry_held` path): admit `turn_c`, park
+    // a prepared 2nd cached-image turn `turn_d` directly in `self.held`, and
+    // enqueue `text_peer_2`. `retry_held` must keep `turn_d` in `self.held`
+    // without HoL-blocking `text_peer_2` or calling `try_grow_pool`.
+    let mut turn_c = driver.enqueue_stream_start(
+        "r3f1-c",
+        make_followup("followup t24 t25"),
+        decode_cfg.clone(),
+    );
+    assert!(matches!(
+        driver.state.drive(&mut driver.receiver),
+        crate::model_thread::LoopControl::Continue
+    ));
+    assert!(!turn_c.poll(), "turn_c must be actively running");
+
+    let (plumbing, rx) = crate::engine::napi_glue::chat_stream_plumbing();
+    let held_cmd = crate::engine::cmd::ChatCmd::StreamSessionStart {
+        messages: make_followup("followup t26 t27"),
+        config: ChatConfig {
+            cache_owner_id: Some("r3f1-d".to_string()),
+            ..decode_cfg
+        },
+        stream_tx: plumbing.stream_tx,
+        cancelled: plumbing.cancelled,
+    };
+    assert!(
+        driver.state.park_prepared_in_held_for_test(held_cmd),
+        "turn_d must park in self.held as a prepared cached-media turn"
+    );
+    let mut turn_d = StreamCapture {
+        progress: Arc::clone(&plumbing.handle.progress),
+        rx,
+        done: None,
+        snaps: Vec::new(),
+    };
+    let mut text_peer_2 = driver.enqueue_stream_start(
+        "r3f1-text-2",
+        vec![text_message("user", "t13 t14 t15".into())],
+        text_cfg,
+    );
+
+    let mut wave2_peak_running = 0usize;
+    let mut d_waited_until_c_finished = true;
+    for _ in 0..512 {
+        let _ = driver.state.drive(&mut driver.receiver);
+        wave2_peak_running = wave2_peak_running.max(driver.state.running_len_for_test());
+        let c_done = turn_c.poll();
+        let d_done = turn_d.poll();
+        let t_done = text_peer_2.poll();
+        if !c_done {
+            let d_phase = turn_d.progress.snapshot().phase;
+            if matches!(d_phase.as_str(), "prefill" | "decode" | "done") {
+                d_waited_until_c_finished = false;
+            }
+        }
+        if c_done && d_done && t_done {
+            break;
+        }
+    }
+    assert!(
+        turn_c.poll() && turn_d.poll() && text_peer_2.poll(),
+        "Wave 2 turns (turn_c, held turn_d, text_peer_2) must all finish"
+    );
+    assert!(
+        d_waited_until_c_finished,
+        "held 2nd non-preemptible turn_d must wait in self.held until turn_c finishes"
+    );
+    assert!(
+        wave2_peak_running >= 2,
+        "text_peer_2 must run concurrently alongside turn_c while turn_d is held in self.held (wave2_peak_running={wave2_peak_running})"
+    );
+    assert_eq!(
+        grow_probe_calls.load(Ordering::Relaxed),
+        0,
+        "held 2nd cached-image turn must ALSO trigger ZERO try_grow_pool calls across decode passes"
+    );
+    assert_eq!(turn_c.done().cached_tokens, Some(96));
+    assert_eq!(turn_d.done().cached_tokens, Some(96));
+    assert_eq!(
+        driver
+            .state
+            .inner
+            .decoder
+            .paged
+            .as_ref()
+            .unwrap()
+            .block_telemetry()
+            .unwrap()
+            .total_blocks,
+        8,
+        "pool must stay at headroom cap 8 blocks"
+    );
+    assert!(driver.state.inner.vision.encoder().is_none());
+    assert_eq!(driver.state.inner.vision.encoder_forward_calls(), 1);
+}
+
+/// Codex R3 F2 regression: when `indexer_compress_ratio > 1` (here 8),
+/// `last_image_end` is not a multiple of `compress_ratio` (76), and `prompt_len`
+/// lands inside the unfinished boundary compression block (`76 <= 79 < 80`),
+/// scheduled cached-media prefill must free `cached_features` immediately once
+/// `reached >= last_image_end` while retaining explicit 3-axis M-RoPE
+/// `decoder.positions` until `reached >= last_image_end.next_multiple_of(ratio)`.
+/// Completing block `[72..80)` during decode must produce bit-identical compressed
+/// index keys and decode logits/tokens vs exclusive `run_media` in both solo and
+/// batched multi-lane scheduled decode.
+#[test]
+fn partial_image_unfinished_qsa_compression_block_matches_exclusive_decode() {
+    use crate::engine::backend::PagedBackend;
+    use crate::engine::hybrid_scheduler::{CachedMediaPrefixOutcome, HybridSchedulerBackend};
+
+    let _host = memory::scoped_fixture_host();
+    let red_png = encode_solid_png(64, 64, [220, 30, 30]);
+
+    let build_ratio8 = |name: &str| {
+        let (dir, mmproj, mut cfg, mut inner) = build_multimodal_inner(name, true);
+        cfg.indexer_compress_ratio = 8;
+        cfg.indexer_budget = cfg.indexer_budget.max(8).next_multiple_of(8);
+        cfg.validate().unwrap();
+        inner.decoder.config = Arc::new(cfg.clone());
+        inner.decoder.paged = Some(paged::create_fixture(&cfg).unwrap());
+        (dir, mmproj, cfg, inner)
+    };
+
+    // `<|im_start|> user describe t8..t16 [64 <|image_pad|>] <|im_end|> <|im_start|> assistant`
+    // -> image run [12..76), last_image_end = 76, prompt_len = 79, c2 = 64 < 76.
+    // With indexer_compress_ratio = 8:
+    // - block 9 covers [72..80), starting INSIDE the image at pos 72 < 76!
+    // - index_clear_row = 76.next_multiple_of(8) = 80 > prompt_len = 79!
+    // - prefill leaves index_tail.len() = 7 ([72..79)), so decode step 0 completes block 9!
+    let turn_text = "describe t8 t9 t10 t11 t12 t13 t14 t15 t16".to_string();
+    let make_msgs = || vec![image_user_message(&red_png, turn_text.clone())];
+    let decode_cfg = ChatConfig {
+        max_new_tokens: Some(10),
+        temperature: Some(0.0),
+        reuse_cache: Some(true),
+        ..Default::default()
+    };
+
+    // (a) Direct solo decode: compare boundary compressed index block 9 AND
+    //     decode logits bit-for-bit against exclusive cold `run_media`.
+    {
+        let (_c_dir, _, cfg, mut cold_inner) = build_ratio8("r3-f2-ratio8-cold");
+        let qsa_layer = (0..cfg.num_hidden_layers)
+            .find(|&i| !cfg.linear(i))
+            .expect("fixture has QSA layer");
+
+        let (cold_cached, cold_prefill_logits) =
+            prefill_multimodal_logits(&mut cold_inner, 1, make_msgs(), true);
+        assert_eq!(cold_cached, 0);
+        assert_eq!(cold_inner.decoder.history.len(), 79);
+        let pos72 = cold_inner.decoder.positions[72];
+        assert!(
+            pos72[0] != pos72[1] || pos72[1] != pos72[2],
+            "block 9 start pos 72 must carry non-1D 3-axis M-RoPE position (got {pos72:?})"
+        );
+
+        let (_w_dir, _, _, mut warm_inner) = build_ratio8("r3-f2-ratio8-warm");
+        let (w_cached1, _) = prefill_multimodal_logits(&mut warm_inner, 1, make_msgs(), true);
+        assert_eq!(w_cached1, 0);
+        warm_inner.finalize_paged_turn(true, 0);
+        warm_inner.release_scheduled_cache(1).unwrap();
+        warm_inner.release_scheduled_recurrent_for(1);
+        warm_inner.vision.drop_encoder_for_test();
+
+        let mut admitted = admit_paged_turn(
+            &mut warm_inner,
+            make_msgs(),
+            decode_cfg.clone(),
+            TurnKind::Start,
+            true,
+        )
+        .unwrap();
+        assert!(
+            warm_inner
+                .try_prepare_cached_media_turn(2, &mut admitted, true)
+                .unwrap(),
+            "Turn 2 must prepare via partial-image RAM cell + vision.cache"
+        );
+        let outcome = warm_inner
+            .prepare_cached_media_prefix(2, &admitted.tokens, &[], true, 0, 32, true)
+            .unwrap();
+        let prefix = match outcome {
+            CachedMediaPrefixOutcome::Admission(
+                crate::engine::hybrid_scheduler::ScheduledPrefixAdmission::Ready(p),
+            ) => p,
+            _ => panic!("expected Ready prefix for partial-image ratio=8 bridge"),
+        };
+        assert_eq!(prefix.cached, 64);
+        assert_eq!(admitted.tokens.len(), 79);
+
+        let warm_prefill_logits = super::f32s(
+            &warm_inner
+                .paged_prefill(
+                    &admitted.tokens[prefix.cached..],
+                    &prefix,
+                    Stream::generation(),
+                )
+                .unwrap(),
+        );
+        assert_eq!(warm_prefill_logits, cold_prefill_logits);
+        assert!(
+            warm_inner
+                .media_specs
+                .get(&2)
+                .is_some_and(|spec| spec.cached_features.is_empty()),
+            "cached_features must still be freed immediately once reached >= last_image_end"
+        );
+        assert!(
+            !warm_inner.decoder.positions.is_empty(),
+            "decoder.positions must be retained while unfinished QSA block [72..80) spans last_image_end"
+        );
+        let warm_shape = warm_inner.decoder.caches[qsa_layer].history_shape();
+        let cold_shape = cold_inner.decoder.caches[qsa_layer].history_shape();
+        assert_eq!((warm_shape.1, warm_shape.2), (9, 7));
+        assert_eq!((cold_shape.1, cold_shape.2), (9, 7));
+        assert_eq!(warm_inner.decoder.history.len(), 79);
+        assert_eq!(cold_inner.decoder.history.len(), 79);
+
+        // Decode 6 tokens: step 0 writes pos 79 and completes block 9 [72..80)
+        // (index_blocks: 9 -> 10, index_tail: 7 -> 0), then steps 1..5 run in
+        // sparse mode (`nb = 10 > topk = 1`) scoring against block 9!
+        let mut next_tok = warm_prefill_logits
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .unwrap()
+            .0 as u32;
+        for step in 0..6usize {
+            let cold_step_logits = super::f32s(
+                &cold_inner
+                    .run_paged_decode_step_batched(&[(1, next_tok)])
+                    .unwrap(),
+            );
+            let warm_step_logits = super::f32s(
+                &warm_inner
+                    .run_paged_decode_step_batched(&[(2, next_tok)])
+                    .unwrap(),
+            );
+            assert_eq!(
+                warm_step_logits, cold_step_logits,
+                "solo decode step {step} logits must be bit-identical vs exclusive run_media"
+            );
+            cold_inner.activate_paged_seq(1).unwrap();
+            warm_inner.activate_paged_seq(2).unwrap();
+            if step == 0 {
+                let warm_shape = warm_inner.decoder.caches[qsa_layer].history_shape();
+                let cold_shape = cold_inner.decoder.caches[qsa_layer].history_shape();
+                assert_eq!((warm_shape.1, warm_shape.2), (10, 0));
+                assert_eq!((cold_shape.1, cold_shape.2), (10, 0));
+                assert_eq!(warm_inner.decoder.history.len(), 80);
+                assert_eq!(cold_inner.decoder.history.len(), 80);
+                let warm_idx = warm_inner
+                    .decoder
+                    .index_keys(qsa_layer)
+                    .expect("warm compressed index keys");
+                let cold_idx = cold_inner
+                    .decoder
+                    .index_keys(qsa_layer)
+                    .expect("cold compressed index keys");
+                assert_eq!(
+                    super::f32s(&warm_idx),
+                    super::f32s(&cold_idx),
+                    "boundary compressed index block 9 [72..80) must be bit-identical vs exclusive run_media"
+                );
+            }
+            next_tok = warm_step_logits
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .unwrap()
+                .0 as u32;
+        }
+        warm_inner.finalize_paged_turn(true, 0);
+        warm_inner.scheduled_turn_closed(2);
+    }
+
+    // (b) End-to-end multi-lane batched scheduled decode (Turn 2 concurrent with
+    //     a text peer on the shared 4-lane scheduler) vs exclusive `run_media`.
+    {
+        let (_ref_dir, _, _, ref_inner) = build_ratio8("r3-f2-ratio8-sched-ref");
+        let mut ref_driver = MultimodalDriver::new(ref_inner);
+        ref_driver.state.set_enabled_for_test(false);
+        let mut ref_t = ref_driver.enqueue_stream_start("ref-r8", make_msgs(), decode_cfg.clone());
+        ref_driver.drive_streams(&mut [&mut ref_t]);
+        let ref_done = ref_t.done().clone();
+
+        let (_dir, _, _, inner) = build_ratio8("r3-f2-ratio8-sched");
+        let mut driver = MultimodalDriver::new(inner);
+        let mut t1 = driver.enqueue_stream_start("r8-seed", make_msgs(), decode_cfg.clone());
+        driver.drive_streams(&mut [&mut t1]);
+        assert_eq!(t1.done().cached_tokens, Some(0));
+        assert_eq!(driver.state.inner.vision.encoder_forward_calls(), 1);
+        driver.release_owner("r8-seed");
+        driver.state.inner.vision.drop_encoder_for_test();
+
+        let mut t2 = driver.enqueue_stream_start("r8-turn2", make_msgs(), decode_cfg.clone());
+        let mut peer = driver.enqueue_stream_start(
+            "r8-peer",
+            vec![text_message("user", "t15 t16 t17 t18 t19 t20".into())],
+            decode_cfg,
+        );
+        driver.drive_streams(&mut [&mut t2, &mut peer]);
+        assert_eq!(t2.done().cached_tokens, Some(64));
+        assert_eq!(t2.done().text, ref_done.text);
+        assert_eq!(t2.done().raw_text, ref_done.raw_text);
+        assert_eq!(t2.done().num_tokens, ref_done.num_tokens);
+        assert!(driver.state.inner.vision.encoder().is_none());
+        assert_eq!(driver.state.inner.vision.encoder_forward_calls(), 1);
+    }
+}
+
+/// Codex R3 F3 regression: a queued image command waiting in `self.pending`
+/// across many decode passes at 4/4 full scheduled lanes must compute its
+/// per-image SHA-256 digests at most ONCE (zero re-hashing on subsequent
+/// passes), while text commands and image commands queued with no cached media
+/// compute zero digests.
+#[test]
+fn queued_image_digests_computed_once_across_waiting_passes_at_full_lanes() {
+    let _host = memory::scoped_fixture_host();
+    let blue_png = encode_solid_png(64, 64, [20, 40, 230]);
+    let cfg = ChatConfig {
+        max_new_tokens: Some(4),
+        temperature: Some(0.0),
+        reuse_cache: Some(true),
+        ..Default::default()
+    };
+    let text_cfg = ChatConfig {
+        max_new_tokens: Some(24),
+        temperature: Some(0.0),
+        reuse_cache: Some(true),
+        ..Default::default()
+    };
+    let make_img_msgs = || {
+        vec![
+            image_user_message(&blue_png, "describe".into()),
+            text_message("assistant", long_user_prompt_text()),
+            text_message("user", "t10 t11 t12".into()),
+        ]
+    };
+
+    let lane_prompts = ["t10 t11 t12", "t13 t14 t15", "t16 t17 t18", "t10 t11 t12"];
+
+    // (a) Fresh scheduler with zero cached media: waiting image turn computes 0 digests.
+    {
+        let (_dir, _, _, mut inner) = build_multimodal_inner("r3-f3-no-cached-media", true);
+        Arc::make_mut(&mut inner.decoder.config).eos_token_id = 63;
+        inner.defaults.eos_token_ids.clear();
+        let mut driver = MultimodalDriver::new(inner);
+        let mut lanes: Vec<StreamCapture> = lane_prompts
+            .iter()
+            .enumerate()
+            .map(|(i, prompt)| {
+                driver.enqueue_stream_start(
+                    &format!("cold-lane-{i}"),
+                    vec![text_message("user", (*prompt).to_string())],
+                    ChatConfig {
+                        cache_salt: Some(format!("cold-salt-{i}")),
+                        ..text_cfg.clone()
+                    },
+                )
+            })
+            .collect();
+        for _ in 0..8 {
+            if lanes.iter_mut().all(|l| l.poll()) {
+                break;
+            }
+            let _ = driver.state.drive(&mut driver.receiver);
+            if driver.state.running_len_for_test() == super::LANES {
+                break;
+            }
+        }
+        assert_eq!(
+            driver.state.running_len_for_test(),
+            super::LANES,
+            "cold setup lanes={:?}",
+            lanes
+                .iter_mut()
+                .map(|l| l
+                    .poll()
+                    .then(|| (l.done().num_tokens, l.done().finish_reason.clone())))
+                .collect::<Vec<_>>()
+        );
+
+        // Put a blocked `ReleaseCacheOwner` for active `"cold-lane-0"` at idx 0
+        // (skipped via `idx += 1; continue`) so `cold_img` stays at idx 1 in
+        // `self.pending` and is re-evaluated by `admit_pending` on every pass.
+        let (rel_tx, mut rel_rx) = tokio::sync::oneshot::channel();
+        driver
+            .sender
+            .send(ModelCommand::from_chat(
+                crate::engine::cmd::ChatCmd::ReleaseCacheOwner {
+                    owner_id: "cold-lane-0".to_string(),
+                    reply: rel_tx,
+                },
+            ))
+            .unwrap();
+        let mut cold_img = driver.enqueue_stream_start("cold-wait", make_img_msgs(), cfg.clone());
+        for pass in 0..5 {
+            let _ = driver.state.drive(&mut driver.receiver);
+            assert_eq!(
+                driver.state.running_len_for_test(),
+                super::LANES,
+                "pass {pass}: all 4 lanes must stay full while checking zero-hash cold image wait (done={:?})",
+                lanes
+                    .iter_mut()
+                    .map(|l| l
+                        .poll()
+                        .then(|| (l.done().num_tokens, l.done().finish_reason.clone())))
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(
+                driver.state.pending_image_digest_computes_for_test(),
+                vec![0, 0],
+                "image turn waiting when no media is cached anywhere must hash 0 times"
+            );
+        }
+        let mut all: Vec<&mut StreamCapture> = lanes.iter_mut().collect();
+        all.push(&mut cold_img);
+        driver.drive_streams(&mut all);
+        assert!(rel_rx.try_recv().is_ok());
+    }
+
+    // (b) Warm media cached in RAM + 4/4 lanes full: waiting matching image turn
+    //     hashes ONCE across 10+ decode passes, and a queued text turn hashes 0 times.
+    {
+        let (_dir, _, _, mut inner) = build_multimodal_inner("r3-f3-cached-once", true);
+        Arc::make_mut(&mut inner.decoder.config).eos_token_id = 63;
+        inner.defaults.eos_token_ids.clear();
+        let mut driver = MultimodalDriver::new(inner);
+        let seed = driver
+            .session_start("r3f3-seed", make_img_msgs(), cfg.clone())
+            .unwrap();
+        driver.release_owner("r3f3-seed");
+        driver.state.inner.vision.drop_encoder_for_test();
+
+        let mut lanes: Vec<StreamCapture> = lane_prompts
+            .iter()
+            .enumerate()
+            .map(|(i, prompt)| {
+                driver.enqueue_stream_start(
+                    &format!("warm-lane-{i}"),
+                    vec![text_message("user", (*prompt).to_string())],
+                    ChatConfig {
+                        cache_salt: Some(format!("warm-salt-{i}")),
+                        ..text_cfg.clone()
+                    },
+                )
+            })
+            .collect();
+        for _ in 0..8 {
+            if lanes.iter_mut().all(|l| l.poll()) {
+                break;
+            }
+            let _ = driver.state.drive(&mut driver.receiver);
+            if driver.state.running_len_for_test() == super::LANES {
+                break;
+            }
+        }
+        assert_eq!(driver.state.running_len_for_test(), super::LANES);
+
+        let mut warm_msgs = make_img_msgs();
+        warm_msgs.push(text_message("assistant", seed.text));
+        warm_msgs.push(text_message("user", "followup t24 t25".into()));
+        let mut warm_img = driver.enqueue_stream_start("warm-wait", warm_msgs, cfg.clone());
+        let mut queued_text = driver.enqueue_stream_start(
+            "text-wait",
+            vec![text_message("user", "t26 t27 t28".into())],
+            cfg,
+        );
+
+        for pass in 0..10 {
+            assert!(matches!(
+                driver.state.drive(&mut driver.receiver),
+                crate::model_thread::LoopControl::Continue
+            ));
+            assert_eq!(
+                driver.state.running_len_for_test(),
+                super::LANES,
+                "pass {pass}: all 4 lanes must stay full across the 10 checked decode passes (done={:?})",
+                lanes
+                    .iter_mut()
+                    .map(|l| l
+                        .poll()
+                        .then(|| (l.done().num_tokens, l.done().finish_reason.clone())))
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(
+                driver.state.pending_image_digest_computes_for_test(),
+                vec![1, 0],
+                "waiting image command must compute digests exactly ONCE and text command 0 times"
+            );
+        }
+
+        let mut all: Vec<&mut StreamCapture> = lanes.iter_mut().collect();
+        all.push(&mut warm_img);
+        all.push(&mut queued_text);
+        driver.drive_streams(&mut all);
+        assert_eq!(warm_img.done().cached_tokens, Some(96));
+        assert!(driver.state.inner.vision.encoder().is_none());
+        assert_eq!(driver.state.inner.vision.encoder_forward_calls(), 1);
+    }
+}
+
+/// Codex R3 F4 regression: when Turn 1 published only a partial-image RAM
+/// checkpoint splitting Image 0 (`cell.media_prompt_len == entry.depth()`) and
+/// `vision.cache` is later evicted, an exact-digest Turn 2 queued behind 4/4
+/// full scheduled lanes must immediately report `phase == "slot"` and
+/// `slot_reason == Some("exclusive")` (never masked as plain `None`) because
+/// resuming past the split image already requires exclusive ViT replay.
+#[test]
+fn partial_image_split_checkpoint_without_vision_cache_reports_exclusive_at_full_lanes() {
+    use crate::engine::hybrid_scheduler::HybridSchedulerBackend;
+
+    let _host = memory::scoped_fixture_host();
+    let red_png = encode_solid_png(64, 64, [220, 30, 30]);
+    let cfg = ChatConfig {
+        max_new_tokens: Some(4),
+        temperature: Some(0.0),
+        reuse_cache: Some(true),
+        ..Default::default()
+    };
+    let text_cfg = ChatConfig {
+        max_new_tokens: Some(20),
+        temperature: Some(0.0),
+        reuse_cache: Some(true),
+        ..Default::default()
+    };
+    // Image run [12..76), prompt_len = 79 -> only partial checkpoint (64, 64).
+    let turn1_text = "describe t8 t9 t10 t11 t12 t13 t14 t15 t16".to_string();
+    let make_turn1 = || vec![image_user_message(&red_png, turn1_text.clone())];
+
+    let (_dir, _, _, inner) = build_multimodal_inner("r3-f4-split-no-vcache", true);
+    let mut driver = MultimodalDriver::new(inner);
+    let t1_done = driver
+        .session_start("r3f4-seed", make_turn1(), cfg.clone())
+        .unwrap();
+    assert_eq!(driver.state.inner.vision.encoder_forward_calls(), 1);
+    let t1_cells: Vec<(usize, usize)> = driver
+        .state
+        .inner
+        .prefix_states
+        .store
+        .entries()
+        .filter_map(|e| {
+            let cell = e.ram()?;
+            cell.is_media()
+                .then_some((e.depth(), cell.media_prompt_len))
+        })
+        .collect();
+    assert_eq!(
+        t1_cells,
+        vec![(64, 64)],
+        "Turn 1 must publish only a partial-image cell splitting Image 0 at row 64"
+    );
+
+    // Release Turn 1 owner and evict `vision.cache` (encoder can reload on exclusive replay).
+    driver.release_owner("r3f4-seed");
+    driver.state.inner.vision.drop_encoder_and_cache_for_test();
+
+    // Direct check: exact-digest match on a split checkpoint without vision.cache
+    // must NOT pass `may_admit_cached_media`.
+    let (_, red_digests) = crate::engine::cache::compute_image_cache_keys(&[red_png.as_slice()]);
+    assert!(
+        !driver
+            .state
+            .inner
+            .may_admit_cached_media(None, false, 0, &red_digests),
+        "split partial-image checkpoint without vision.cache must fail may_admit_cached_media"
+    );
+
+    // Occupy all 4/4 scheduled lanes with active text turns.
+    let lane_prompts = [
+        "t10 t11 t12 t13",
+        "t14 t15 t16 t17",
+        "t18 t19 t20 t21",
+        "t22 t23 t24 t25",
+    ];
+    let mut lanes: Vec<StreamCapture> = lane_prompts
+        .iter()
+        .enumerate()
+        .map(|(i, prompt)| {
+            driver.enqueue_stream_start(
+                &format!("r3f4-lane-{i}"),
+                vec![text_message("user", (*prompt).to_string())],
+                text_cfg.clone(),
+            )
+        })
+        .collect();
+    for _ in 0..8 {
+        let _ = driver.state.drive(&mut driver.receiver);
+        if driver.state.running_len_for_test() == super::LANES {
+            break;
+        }
+    }
+    assert_eq!(driver.state.running_len_for_test(), super::LANES);
+
+    // Enqueue Turn 2 with the same `red_png`.
+    let turn2_msgs = vec![
+        image_user_message(&red_png, turn1_text),
+        text_message("assistant", t1_done.text),
+        text_message("user", "followup t20 t21 t22".into()),
+    ];
+    let mut turn2 = driver.enqueue_stream_start("r3f4-turn2", turn2_msgs, cfg);
+    assert!(matches!(
+        driver.state.drive(&mut driver.receiver),
+        crate::model_thread::LoopControl::Continue
+    ));
+    assert_eq!(driver.state.running_len_for_test(), super::LANES);
+    let snap = turn2.progress.snapshot();
+    assert_eq!(
+        snap.phase, "slot",
+        "split partial-image turn without vision.cache at 4/4 lanes must report phase == slot: {snap:?}"
+    );
+    assert_eq!(
+        snap.slot_reason.as_deref(),
+        Some("exclusive"),
+        "split partial-image turn without vision.cache at 4/4 lanes must IMMEDIATELY report slot_reason == Some(\"exclusive\"): {snap:?}"
+    );
+
+    let mut all: Vec<&mut StreamCapture> = lanes.iter_mut().collect();
+    all.push(&mut turn2);
+    driver.drive_streams(&mut all);
+    assert_eq!(turn2.done().cached_tokens, Some(64));
+    assert_eq!(
+        driver.state.inner.vision.encoder_forward_calls(),
+        2,
+        "exclusive replay after vision.cache eviction must re-run ViT once"
+    );
+}
+
+/// Codex R4 F3 regression: when an image ends EXACTLY at a 32-token block
+/// boundary (`last_image_end == entry.depth() == 96`, `media_splits_image ==
+/// false`) and Turn 1 publishes ONLY that block-aligned RAM checkpoint,
+/// clearing `vision.cache` MUST NOT falsely treat the checkpoint as split.
+/// `may_admit_cached_media` stays `true`, and a fresh-owner Turn 2 runs
+/// concurrently with a text peer on the shared scheduler (`max_batch_occupancy
+/// >= 2`, zero `slot_reason == Some("exclusive")`, zero ViT forward calls).
+#[test]
+fn block_aligned_image_end_checkpoint_without_vision_cache_runs_concurrently() {
+    use crate::engine::hybrid_scheduler::HybridSchedulerBackend;
+
+    let _host = memory::scoped_fixture_host();
+    let red_png = encode_solid_png(64, 64, [220, 30, 30]);
+    let cfg = ChatConfig {
+        max_new_tokens: Some(12),
+        temperature: Some(0.0),
+        reuse_cache: Some(true),
+        ..Default::default()
+    };
+    // `<|im_start|> user` (2) + `"describe"` (1) + `t8..=t36` (29) = 32 tokens
+    // before the 64-token image -> image run `[32..96)`, `last_image_end = 96`!
+    // Following assistant + user text brings `p1` to 114 (`96 < p1 < 128`,
+    // `p1 - 96 >= 8`), publishing ONLY the block-aligned media cell at row 96.
+    let prefix_30: String = std::iter::once("describe".to_string())
+        .chain((8..=36).map(|i| format!("t{i}")))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let make_turn1 = || {
+        vec![
+            image_user_message(&red_png, prefix_30.clone()),
+            text_message("assistant", "t40 t41 t42 t43 t44 t45".into()),
+            text_message("user", "t46 t47 t48".into()),
+        ]
+    };
+
+    let (_dir, _, _, inner) = build_multimodal_inner("r4-f3-block-aligned-image-end", true);
+    let mut driver = MultimodalDriver::new(inner);
+
+    let t1_done = driver
+        .session_start("r4f3-seed", make_turn1(), cfg.clone())
+        .unwrap();
+    assert_eq!(driver.state.inner.vision.encoder_forward_calls(), 1);
+
+    let t1_cells: Vec<(usize, usize, bool)> = driver
+        .state
+        .inner
+        .prefix_states
+        .store
+        .entries()
+        .filter_map(|e| {
+            let cell = e.ram()?;
+            cell.is_media()
+                .then_some((e.depth(), cell.media_prompt_len, cell.media_splits_image))
+        })
+        .collect();
+    assert_eq!(
+        t1_cells,
+        vec![(96, 96, false)],
+        "Turn 1 must publish ONLY the exact block-aligned media checkpoint (depth=96, media_prompt_len=96, media_splits_image=false)"
+    );
+
+    // Release Turn 1 owner and drop BOTH ViT encoder AND `vision.cache`!
+    driver.release_owner("r4f3-seed");
+    driver.state.inner.vision.drop_encoder_and_cache_for_test();
+    assert!(driver.state.inner.vision.encoder().is_none());
+
+    // Direct checks: exact match AND 2-image prefix match must recognize that
+    // row 96 ends cleanly (`media_splits_image == false`) without needing
+    // `red_png` in `vision.cache`.
+    let (_, red_digests) = crate::engine::cache::compute_image_cache_keys(&[red_png.as_slice()]);
+    assert!(
+        driver
+            .state
+            .inner
+            .may_admit_cached_media(None, false, 0, &red_digests),
+        "block-aligned non-split media checkpoint must pass may_admit_cached_media even after vision.cache eviction"
+    );
+    let red_words = super::media::digest_words(&red_digests).unwrap();
+    let two_digests = vec![red_words[0], [9, 8, 7, 6]];
+    assert!(
+        driver
+            .state
+            .inner
+            .prefix_states
+            .has_matching_media_ram(&two_digests, 0, |idx| idx == 1),
+        "2-image prefix match after block-aligned non-split Image 0 must only require Image 1 in vision.cache"
+    );
+
+    // Launch fresh-owner Turn 2 concurrently with an unrelated text peer.
+    let mut turn2_msgs = make_turn1();
+    turn2_msgs.push(text_message("assistant", t1_done.text));
+    turn2_msgs.push(text_message("user", "followup t50 t51 t52".into()));
+    let mut turn2 = driver.enqueue_stream_start("r4f3-turn2", turn2_msgs, cfg.clone());
+    let mut text_peer = driver.enqueue_stream_start(
+        "r4f3-text",
+        vec![text_message("user", "t10 t11 t12 t13".into())],
+        cfg,
+    );
+    let peak_running = driver.drive_streams(&mut [&mut turn2, &mut text_peer]);
+
+    assert!(
+        driver.state.max_batch_occupancy_for_test() >= 2 && peak_running >= 2,
+        "block-aligned cached-image Turn 2 must run concurrently with text peer after vision.cache eviction (max_batch_occupancy={}, peak_running={})",
+        driver.state.max_batch_occupancy_for_test(),
+        peak_running
+    );
+    assert!(
+        turn2
+            .snaps
+            .iter()
+            .all(|s| s.slot_reason.as_deref() != Some("exclusive")),
+        "block-aligned cached-image Turn 2 must never wait on exclusive drain: {:?}",
+        turn2.snaps
+    );
+    assert_eq!(turn2.done().cached_tokens, Some(96));
+    assert!(text_peer.done().num_tokens.unwrap_or(0) > 0);
+    assert!(driver.state.inner.vision.encoder().is_none());
+    assert_eq!(
+        driver.state.inner.vision.encoder_forward_calls(),
+        1,
+        "block-aligned Turn 2 must execute with ZERO new ViT forward calls"
+    );
+}
+
+/// Codex R5 F1 regression: `may_admit_cached_media`, `cached_media_digest_limit`,
+/// and `has_matching_media_ram` must be strictly scoped by `cache_salt`.
+/// Caching an image under salt 1 must never match a live owner or RAM check for
+/// salt 2, and a fresh-owner request with the same image under salt 2 at 4/4
+/// full scheduled lanes must immediately report `phase == "slot"` and
+/// `slot_reason == Some("exclusive")` (zero cross-tenant cache-presence leak).
+#[test]
+fn cached_media_admission_and_slot_reason_are_scoped_by_cache_salt() {
+    use crate::engine::hybrid_scheduler::HybridSchedulerBackend;
+
+    let _host = memory::scoped_fixture_host();
+    let red_png = encode_solid_png(64, 64, [220, 30, 30]);
+    let blue_png = encode_solid_png(64, 64, [20, 40, 230]);
+    let salt1_str = "r5-f1-salt-1";
+    let salt2_str = "r5-f1-salt-2";
+    let salt3_str = "r5-f1-salt-3";
+    let salt1 = crate::engine::params::cache_salt(Some(salt1_str));
+    let salt2 = crate::engine::params::cache_salt(Some(salt2_str));
+    let salt3 = crate::engine::params::cache_salt(Some(salt3_str));
+    assert_ne!(salt1, salt2);
+    assert_ne!(salt1, salt3);
+
+    let make_cfg = |salt: &str, max_new_tokens: i32| ChatConfig {
+        max_new_tokens: Some(max_new_tokens),
+        temperature: Some(0.0),
+        reuse_cache: Some(true),
+        cache_salt: Some(salt.to_string()),
+        ..Default::default()
+    };
+    let make_img_msgs = |png: &[u8]| {
+        vec![
+            image_user_message(png, "describe".into()),
+            text_message("assistant", long_user_prompt_text()),
+            text_message("user", "t10 t11 t12".into()),
+        ]
+    };
+
+    let (_dir, _, _, inner) = build_multimodal_inner("r5-f1-cache-salt-scope", true);
+    let mut driver = MultimodalDriver::new(inner);
+
+    // 1. Cache `red_png` under `salt1` (RAM hit + live owner row).
+    driver
+        .session_start(
+            "salt1-owner",
+            make_img_msgs(&red_png),
+            make_cfg(salt1_str, 4),
+        )
+        .unwrap();
+    let owner_seq = driver.state.owner_sequences["salt1-owner"];
+    let (_, red_digests) = crate::engine::cache::compute_image_cache_keys(&[red_png.as_slice()]);
+    let red_words = super::media::digest_words(&red_digests).unwrap();
+
+    // Direct live-owner & RAM salt-scoping checks BEFORE releasing `salt1-owner`.
+    assert!(
+        driver
+            .state
+            .inner
+            .may_admit_cached_media(Some(owner_seq), true, salt1, &red_digests),
+        "live owner with matching cache_salt must pass may_admit_cached_media"
+    );
+    assert!(
+        driver
+            .state
+            .inner
+            .may_admit_cached_media(Some(owner_seq), false, salt1, &red_digests),
+        "live owner Start with matching cache_salt must pass may_admit_cached_media"
+    );
+    assert!(
+        !driver
+            .state
+            .inner
+            .may_admit_cached_media(Some(owner_seq), true, salt2, &red_digests),
+        "live owner Continue with mismatched cache_salt must fail may_admit_cached_media"
+    );
+    assert!(
+        !driver
+            .state
+            .inner
+            .may_admit_cached_media(Some(owner_seq), false, salt2, &red_digests),
+        "live owner Start with mismatched cache_salt must fail may_admit_cached_media"
+    );
+    assert!(
+        driver
+            .state
+            .inner
+            .cached_media_digest_limit(Some(owner_seq), true, false, salt2)
+            .is_none(),
+        "cached_media_digest_limit must reject mismatched live owner salt without hashing"
+    );
+    assert!(
+        driver
+            .state
+            .inner
+            .cached_media_digest_limit(None, false, false, salt2)
+            .is_none(),
+        "cached_media_digest_limit must reject mismatched RAM salt without hashing"
+    );
+    assert!(
+        driver
+            .state
+            .inner
+            .prefix_states
+            .has_matching_media_ram(&red_words, salt1, |_| false),
+        "has_matching_media_ram must match salt1 RAM media entry"
+    );
+    assert!(
+        !driver
+            .state
+            .inner
+            .prefix_states
+            .has_matching_media_ram(&red_words, salt2, |_| true),
+        "has_matching_media_ram must reject salt1 RAM media entry when probed with salt2"
+    );
+    driver.release_owner("salt1-owner");
+
+    // 2. Also verify `has_matching_media_ram` filters by salt even when the
+    //    probed salt (`salt3`) has an unrelated RAM media entry (`blue_png`).
+    driver
+        .session_start(
+            "salt3-owner",
+            make_img_msgs(&blue_png),
+            make_cfg(salt3_str, 4),
+        )
+        .unwrap();
+    driver.release_owner("salt3-owner");
+    assert!(
+        driver
+            .state
+            .inner
+            .cached_media_digest_limit(None, false, false, salt3)
+            .is_some(),
+        "salt3 has its own blue_png RAM entry so digest pre-check passes"
+    );
+    assert!(
+        !driver
+            .state
+            .inner
+            .may_admit_cached_media(None, false, salt3, &red_digests),
+        "salt3 must still fail may_admit_cached_media for salt1's red_png"
+    );
+    assert!(
+        !driver
+            .state
+            .inner
+            .may_admit_cached_media(None, false, salt2, &red_digests),
+        "fresh owner under salt2 must fail may_admit_cached_media for salt1's red_png"
+    );
+
+    // 3. Occupy all 4/4 scheduled lanes with active text turns, then enqueue a
+    //    fresh-owner request with `red_png` under `salt2`.
+    let text_cfg = ChatConfig {
+        max_new_tokens: Some(20),
+        temperature: Some(0.0),
+        reuse_cache: Some(true),
+        ..Default::default()
+    };
+    let lane_prompts = [
+        "t10 t11 t12 t13",
+        "t14 t15 t16 t17",
+        "t18 t19 t20 t21",
+        "t22 t23 t24 t25",
+    ];
+    let mut lanes: Vec<StreamCapture> = lane_prompts
+        .iter()
+        .enumerate()
+        .map(|(i, prompt)| {
+            driver.enqueue_stream_start(
+                &format!("r5f1-lane-{i}"),
+                vec![text_message("user", (*prompt).to_string())],
+                text_cfg.clone(),
+            )
+        })
+        .collect();
+    for _ in 0..8 {
+        let _ = driver.state.drive(&mut driver.receiver);
+        if driver.state.running_len_for_test() == super::LANES {
+            break;
+        }
+    }
+    assert_eq!(driver.state.running_len_for_test(), super::LANES);
+
+    let mut salt2_req = driver.enqueue_stream_start(
+        "salt2-fresh",
+        make_img_msgs(&red_png),
+        make_cfg(salt2_str, 4),
+    );
+    assert!(matches!(
+        driver.state.drive(&mut driver.receiver),
+        crate::model_thread::LoopControl::Continue
+    ));
+    assert_eq!(driver.state.running_len_for_test(), super::LANES);
+    let snap = salt2_req.progress.snapshot();
+    assert_eq!(
+        snap.phase, "slot",
+        "cross-salt image turn at 4/4 lanes must report phase == slot: {snap:?}"
+    );
+    assert_eq!(
+        snap.slot_reason.as_deref(),
+        Some("exclusive"),
+        "cross-salt image turn at 4/4 lanes must IMMEDIATELY report slot_reason == Some(\"exclusive\"): {snap:?}"
+    );
+
+    let mut all: Vec<&mut StreamCapture> = lanes.iter_mut().collect();
+    all.push(&mut salt2_req);
+    driver.drive_streams(&mut all);
+    assert_eq!(
+        salt2_req.done().cached_tokens,
+        Some(0),
+        "salt2 turn must not reuse salt1's cached image prefix"
+    );
+}
+
+/// Codex R5 F2 regression: incoming turn preemptibility must be classified from
+/// its admitted plan rather than the owner's previous idle row. When Owner A
+/// leaves an idle media row on its `seq_id` and Owner B runs a scheduled
+/// cached-image turn concurrently, a plain-text `StreamSessionStart` from
+/// Owner A replacing its idle image row must NOT be held behind Owner B and
+/// must run concurrently (`max_batch_occupancy >= 2`).
+#[test]
+fn plain_text_start_replacing_idle_image_owner_runs_concurrently_with_cached_image_lane() {
+    use crate::engine::hybrid_scheduler::HybridSchedulerBackend;
+
+    let _host = memory::scoped_fixture_host();
+    let blue_png = encode_solid_png(64, 64, [20, 40, 230]);
+    let seed_cfg = ChatConfig {
+        max_new_tokens: Some(4),
+        temperature: Some(0.0),
+        reuse_cache: Some(true),
+        ..Default::default()
+    };
+    let make_img_msgs = || {
+        vec![
+            image_user_message(&blue_png, "describe".into()),
+            text_message("assistant", long_user_prompt_text()),
+            text_message("user", "t10 t11 t12".into()),
+        ]
+    };
+
+    let (_dir, _, _, inner) = build_multimodal_inner("r5-f2-text-replaces-idle-img", true);
+    let mut driver = MultimodalDriver::new(inner);
+
+    // 1. Owner A runs an image Turn 1 and goes idle, leaving an idle media row
+    //    on Owner A's `seq_id` AND a row-96 RAM media prefix for `blue_png`.
+    let seed_done = driver
+        .session_start("owner-a", make_img_msgs(), seed_cfg)
+        .unwrap();
+    assert_eq!(driver.state.inner.vision.encoder_forward_calls(), 1);
+    let seq_a = driver.state.owner_sequences["owner-a"];
+    assert!(
+        !driver.state.inner.seq_preemptible(seq_a),
+        "Owner A's idle row must be classified as media before Turn 2 replaces it"
+    );
+    driver.state.inner.vision.drop_encoder_for_test();
+
+    // 2. Owner B starts a scheduled cached-image turn (the sole live
+    //    non-preemptible lane).
+    let mut b_msgs = make_img_msgs();
+    b_msgs.push(text_message("assistant", seed_done.text));
+    b_msgs.push(text_message("user", "followup t20 t21".into()));
+    let mut owner_b = driver.enqueue_stream_start(
+        "owner-b",
+        b_msgs,
+        ChatConfig {
+            max_new_tokens: Some(24),
+            temperature: Some(0.0),
+            reuse_cache: Some(true),
+            ..Default::default()
+        },
+    );
+    assert!(matches!(
+        driver.state.drive(&mut driver.receiver),
+        crate::model_thread::LoopControl::Continue
+    ));
+    assert!(!owner_b.poll(), "Owner B cached-image turn must be active");
+    assert_eq!(driver.state.running_len_for_test(), 1);
+
+    // 3. While Owner B is live, Owner A sends a text-only `StreamSessionStart`
+    //    replacing its idle image row.
+    let mut owner_a_text = driver.enqueue_stream_start(
+        "owner-a",
+        vec![text_message("user", "t15 t16 t17 t18 t19".into())],
+        ChatConfig {
+            max_new_tokens: Some(12),
+            temperature: Some(0.0),
+            reuse_cache: Some(true),
+            ..Default::default()
+        },
+    );
+
+    let mut peak_running = 0usize;
+    let mut a_progressed_while_b_live = false;
+    for _ in 0..512 {
+        let _ = driver.state.drive(&mut driver.receiver);
+        peak_running = peak_running.max(driver.state.running_len_for_test());
+        let b_done = owner_b.poll();
+        let a_done = owner_a_text.poll();
+        if !b_done {
+            let a_phase = owner_a_text.progress.snapshot().phase;
+            if matches!(a_phase.as_str(), "prefill" | "decode" | "done") {
+                a_progressed_while_b_live = true;
+            }
+        }
+        if a_done && b_done {
+            break;
+        }
+    }
+
+    assert!(
+        owner_a_text.poll() && owner_b.poll(),
+        "both Owner A text replacement and Owner B cached-image turn must finish"
+    );
+    assert!(
+        a_progressed_while_b_live,
+        "Owner A plain-text Start replacing an idle image row must NOT be held behind Owner B"
+    );
+    assert!(
+        driver.state.max_batch_occupancy_for_test() >= 2 && peak_running >= 2,
+        "Owner A plain-text Start must run concurrently alongside Owner B (max_batch_occupancy={}, peak_running={})",
+        driver.state.max_batch_occupancy_for_test(),
+        peak_running
+    );
+    assert_eq!(owner_b.done().cached_tokens, Some(96));
+    assert!(owner_a_text.done().num_tokens.unwrap_or(0) > 0);
+    assert!(driver.state.inner.vision.encoder().is_none());
+    assert_eq!(driver.state.inner.vision.encoder_forward_calls(), 1);
+    assert!(
+        driver.state.inner.seq_preemptible(seq_a),
+        "Owner A's replaced row must now be preemptible"
+    );
+}
+
+/// Codex R5 F3 regression: SSD restore (`commit_staged_disk_resume`) must
+/// preserve exact `media_splits_image` from `media_prefill.media_metadata_at`
+/// without bumping `FORMAT = 5`:
+/// - An exact block-aligned image-end checkpoint (`depth == last_image_end == 96`)
+///   promoted back from SSD must have `media_splits_image == false`, so even
+///   after dropping `vision.cache` again a fresh-owner follow-up runs
+///   concurrently with a text peer (`max_batch_occupancy >= 2`, zero
+///   `exclusive`, zero ViT forward calls).
+/// - A split-image checkpoint (`depth == 64 < last_image_end == 76`) promoted
+///   back from SSD must have `media_splits_image == true`, so after dropping
+///   `vision.cache` again at 4/4 full lanes a fresh-owner follow-up immediately
+///   reports `slot_reason == Some("exclusive")`.
+#[test]
+fn ssd_restore_preserves_exact_media_splits_image_for_block_aligned_and_split_checkpoints() {
+    use super::prefix_disk_tests::{Root, on_disk, settle};
+    use crate::engine::hybrid_scheduler::HybridSchedulerBackend;
+
+    let _host = memory::scoped_fixture_host();
+    let red_png = encode_solid_png(64, 64, [220, 30, 30]);
+    let (_, red_digests) = crate::engine::cache::compute_image_cache_keys(&[red_png.as_slice()]);
+    let cfg = ChatConfig {
+        max_new_tokens: Some(12),
+        temperature: Some(0.0),
+        reuse_cache: Some(true),
+        ..Default::default()
+    };
+
+    // (a) Exact block-aligned image-end checkpoint (`depth == last_image_end == 96`).
+    {
+        let root = Root::new();
+        let (_dir, _, _, inner_raw) = build_multimodal_inner("r5-f3-ssd-exact-end", true);
+        let mut driver = MultimodalDriver::new(on_disk(inner_raw, &root));
+
+        let prefix_30: String = std::iter::once("describe".to_string())
+            .chain((8..=36).map(|i| format!("t{i}")))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let make_exact_turn = || {
+            vec![
+                image_user_message(&red_png, prefix_30.clone()),
+                text_message("assistant", "t40 t41 t42 t43 t44 t45".into()),
+                text_message("user", "t46 t47 t48".into()),
+            ]
+        };
+
+        // Persist exact-end row-96 checkpoint to `prefix_disk`.
+        let t1 = driver
+            .session_start("exact-seed", make_exact_turn(), cfg.clone())
+            .unwrap();
+        assert_eq!(driver.state.inner.vision.encoder_forward_calls(), 1);
+        driver.release_owner("exact-seed");
+        settle(&mut driver.state.inner);
+        assert_eq!(
+            driver.state.inner.telemetry.durable.load(Ordering::Relaxed),
+            1
+        );
+        let entry_id = {
+            let entry = driver
+                .state
+                .inner
+                .prefix_states
+                .store
+                .entries()
+                .find(|e| e.depth() == 96)
+                .expect("row-96 durable media entry");
+            let cell = entry.ram().expect("row-96 RAM cell before eviction");
+            assert_eq!(
+                (cell.media_prompt_len, cell.media_splits_image),
+                (96, false)
+            );
+            entry.id()
+        };
+
+        // Drop RAM copy and `vision.cache` + encoder.
+        driver.state.inner.prefix_states.release(entry_id);
+        assert!(
+            driver
+                .state
+                .inner
+                .prefix_states
+                .store
+                .get(entry_id)
+                .unwrap()
+                .ram()
+                .is_none()
+        );
+        driver.state.inner.vision.drop_encoder_and_cache_for_test();
+
+        // Restore via exclusive turn (same 114-token prompt < 128 so no deeper
+        // checkpoint is published — only row 96 is promoted back to RAM).
+        let t2 = driver
+            .session_start("exact-restore", make_exact_turn(), cfg.clone())
+            .unwrap();
+        assert_eq!(t2.cached_tokens, 96);
+        assert_eq!(
+            driver
+                .state
+                .inner
+                .telemetry
+                .disk_restored
+                .load(Ordering::Relaxed),
+            1
+        );
+        assert_eq!(driver.state.inner.vision.encoder_forward_calls(), 1);
+        let promoted_cells: Vec<(usize, usize, bool)> = driver
+            .state
+            .inner
+            .prefix_states
+            .store
+            .entries()
+            .filter_map(|e| {
+                let cell = e.ram()?;
+                cell.is_media().then_some((
+                    e.depth(),
+                    cell.media_prompt_len,
+                    cell.media_splits_image,
+                ))
+            })
+            .collect();
+        assert_eq!(
+            promoted_cells,
+            vec![(96, 96, false)],
+            "SSD-promoted exact-end checkpoint must preserve media_splits_image == false"
+        );
+
+        // Release restore owner and drop `vision.cache` + encoder again.
+        driver.release_owner("exact-restore");
+        driver.state.inner.vision.drop_encoder_and_cache_for_test();
+        assert!(
+            driver
+                .state
+                .inner
+                .may_admit_cached_media(None, false, 0, &red_digests),
+            "promoted exact-end checkpoint without vision.cache must pass may_admit_cached_media"
+        );
+
+        // Fresh-owner follow-up runs concurrently with a text peer.
+        let mut followup_msgs = make_exact_turn();
+        followup_msgs.push(text_message("assistant", t1.text));
+        followup_msgs.push(text_message("user", "followup t50 t51 t52".into()));
+        let mut turn3 = driver.enqueue_stream_start("exact-followup", followup_msgs, cfg.clone());
+        let mut text_peer = driver.enqueue_stream_start(
+            "exact-peer",
+            vec![text_message("user", "t10 t11 t12 t13".into())],
+            cfg.clone(),
+        );
+        let peak_running = driver.drive_streams(&mut [&mut turn3, &mut text_peer]);
+        assert!(
+            driver.state.max_batch_occupancy_for_test() >= 2 && peak_running >= 2,
+            "promoted exact-end follow-up must run concurrently with text peer (max_batch_occupancy={}, peak_running={})",
+            driver.state.max_batch_occupancy_for_test(),
+            peak_running
+        );
+        assert!(
+            turn3
+                .snaps
+                .iter()
+                .all(|s| s.slot_reason.as_deref() != Some("exclusive")),
+            "promoted exact-end follow-up must never wait on exclusive drain: {:?}",
+            turn3.snaps
+        );
+        assert_eq!(turn3.done().cached_tokens, Some(96));
+        assert!(text_peer.done().num_tokens.unwrap_or(0) > 0);
+        assert!(driver.state.inner.vision.encoder().is_none());
+        assert_eq!(
+            driver.state.inner.vision.encoder_forward_calls(),
+            1,
+            "promoted exact-end follow-up must execute with ZERO new ViT forward calls"
+        );
+    }
+
+    // (b) Split-image checkpoint (`depth == 64 < last_image_end == 76`).
+    {
+        let root = Root::new();
+        let (_dir, _, _, inner_raw) = build_multimodal_inner("r5-f3-ssd-split", true);
+        let mut driver = MultimodalDriver::new(on_disk(inner_raw, &root));
+
+        let split_text = "describe t8 t9 t10 t11 t12 t13 t14 t15 t16".to_string();
+        let make_split_turn = || vec![image_user_message(&red_png, split_text.clone())];
+
+        // Persist split-image row-64 checkpoint to `prefix_disk`.
+        let t1 = driver
+            .session_start("split-seed", make_split_turn(), cfg.clone())
+            .unwrap();
+        assert_eq!(driver.state.inner.vision.encoder_forward_calls(), 1);
+        driver.release_owner("split-seed");
+        settle(&mut driver.state.inner);
+        assert_eq!(
+            driver.state.inner.telemetry.durable.load(Ordering::Relaxed),
+            1
+        );
+        let entry_id = {
+            let entry = driver
+                .state
+                .inner
+                .prefix_states
+                .store
+                .entries()
+                .find(|e| e.depth() == 64)
+                .expect("row-64 durable split-image entry");
+            let cell = entry.ram().expect("row-64 RAM cell before eviction");
+            assert_eq!((cell.media_prompt_len, cell.media_splits_image), (64, true));
+            entry.id()
+        };
+
+        // Drop RAM copy and `vision.cache` + encoder.
+        driver.state.inner.prefix_states.release(entry_id);
+        assert!(
+            driver
+                .state
+                .inner
+                .prefix_states
+                .store
+                .get(entry_id)
+                .unwrap()
+                .ram()
+                .is_none()
+        );
+        driver.state.inner.vision.drop_encoder_and_cache_for_test();
+
+        // Restore via exclusive turn (same 79-token prompt < 96 so only row 64
+        // is promoted back to RAM).
+        let t2 = driver
+            .session_start("split-restore", make_split_turn(), cfg.clone())
+            .unwrap();
+        assert_eq!(t2.cached_tokens, 64);
+        assert_eq!(
+            driver
+                .state
+                .inner
+                .telemetry
+                .disk_restored
+                .load(Ordering::Relaxed),
+            1
+        );
+        let promoted_cells: Vec<(usize, usize, bool)> = driver
+            .state
+            .inner
+            .prefix_states
+            .store
+            .entries()
+            .filter_map(|e| {
+                let cell = e.ram()?;
+                cell.is_media().then_some((
+                    e.depth(),
+                    cell.media_prompt_len,
+                    cell.media_splits_image,
+                ))
+            })
+            .collect();
+        assert_eq!(
+            promoted_cells,
+            vec![(64, 64, true)],
+            "SSD-promoted split-image checkpoint must preserve media_splits_image == true"
+        );
+
+        // Release restore owner and drop `vision.cache` + encoder again.
+        driver.release_owner("split-restore");
+        driver.state.inner.vision.drop_encoder_and_cache_for_test();
+        assert!(
+            !driver
+                .state
+                .inner
+                .may_admit_cached_media(None, false, 0, &red_digests),
+            "promoted split-image checkpoint without vision.cache must fail may_admit_cached_media"
+        );
+
+        // Occupy all 4/4 scheduled lanes and enqueue a fresh-owner follow-up.
+        let text_cfg = ChatConfig {
+            max_new_tokens: Some(20),
+            temperature: Some(0.0),
+            reuse_cache: Some(true),
+            ..Default::default()
+        };
+        let lane_prompts = [
+            "t10 t11 t12 t13",
+            "t14 t15 t16 t17",
+            "t18 t19 t20 t21",
+            "t22 t23 t24 t25",
+        ];
+        let mut lanes: Vec<StreamCapture> = lane_prompts
+            .iter()
+            .enumerate()
+            .map(|(i, prompt)| {
+                driver.enqueue_stream_start(
+                    &format!("r5f3-lane-{i}"),
+                    vec![text_message("user", (*prompt).to_string())],
+                    text_cfg.clone(),
+                )
+            })
+            .collect();
+        for _ in 0..8 {
+            let _ = driver.state.drive(&mut driver.receiver);
+            if driver.state.running_len_for_test() == super::LANES {
+                break;
+            }
+        }
+        assert_eq!(driver.state.running_len_for_test(), super::LANES);
+
+        let followup_msgs = vec![
+            image_user_message(&red_png, split_text),
+            text_message("assistant", t1.text),
+            text_message("user", "followup t20 t21 t22".into()),
+        ];
+        let mut turn3 = driver.enqueue_stream_start("split-followup", followup_msgs, cfg);
+        assert!(matches!(
+            driver.state.drive(&mut driver.receiver),
+            crate::model_thread::LoopControl::Continue
+        ));
+        assert_eq!(driver.state.running_len_for_test(), super::LANES);
+        let snap = turn3.progress.snapshot();
+        assert_eq!(
+            snap.phase, "slot",
+            "promoted split-image follow-up without vision.cache at 4/4 lanes must report phase == slot: {snap:?}"
+        );
+        assert_eq!(
+            snap.slot_reason.as_deref(),
+            Some("exclusive"),
+            "promoted split-image follow-up without vision.cache at 4/4 lanes must IMMEDIATELY report slot_reason == Some(\"exclusive\"): {snap:?}"
+        );
+
+        let mut all: Vec<&mut StreamCapture> = lanes.iter_mut().collect();
+        all.push(&mut turn3);
+        driver.drive_streams(&mut all);
+        assert_eq!(turn3.done().cached_tokens, Some(64));
+    }
+}
+
+/// Codex R6 F1 regression: `Vision::cache` must be keyed by `cache_salt` so a
+/// partial-image prefix under `salt1` cannot bridge a second image cached in
+/// `vision.cache` ONLY under `salt2`. Enqueuing `[img1, img2]` under `salt1`
+/// behind 4/4 occupied text lanes must fail `may_admit_cached_media`,
+/// immediately report `phase == "slot"` and `slot_reason == Some("exclusive")`,
+/// and re-encode `img2` under `salt1` when the exclusive turn runs.
+#[test]
+fn vision_cache_is_scoped_by_cache_salt_no_cross_salt_partial_bridge_or_slot_leak() {
+    use crate::engine::hybrid_scheduler::HybridSchedulerBackend;
+
+    let _host = memory::scoped_fixture_host();
+    let img1 = encode_solid_png(64, 64, [220, 30, 30]);
+    let img2 = encode_solid_png(64, 64, [20, 40, 230]);
+    let salt1_str = "r6-f1-salt-1";
+    let salt2_str = "r6-f1-salt-2";
+    let salt1 = crate::engine::params::cache_salt(Some(salt1_str));
+    let salt2 = crate::engine::params::cache_salt(Some(salt2_str));
+    assert_ne!(salt1, salt2);
+
+    let make_cfg = |salt: &str, max_new_tokens: i32| ChatConfig {
+        max_new_tokens: Some(max_new_tokens),
+        temperature: Some(0.0),
+        reuse_cache: Some(true),
+        cache_salt: Some(salt.to_string()),
+        ..Default::default()
+    };
+    let make_img1_prefix = || {
+        vec![
+            image_user_message(&img1, "describe".into()),
+            text_message("assistant", long_user_prompt_text()),
+            text_message("user", "t10 t11 t12".into()),
+        ]
+    };
+
+    let (_dir, _, _, inner) = build_multimodal_inner("r6-f1-vision-cache-salt", true);
+    let mut driver = MultimodalDriver::new(inner);
+
+    // 1. Seed a RAM prefix containing `img1` under `salt1`, and seed `img2` in
+    //    `vision.cache` ONLY under `salt2`.
+    let t1 = driver
+        .session_start("salt1-img1", make_img1_prefix(), make_cfg(salt1_str, 4))
+        .unwrap();
+    driver.release_owner("salt1-img1");
+    let _ = driver
+        .session_start(
+            "salt2-img2",
+            vec![image_user_message(&img2, "t10 t11".into())],
+            make_cfg(salt2_str, 4),
+        )
+        .unwrap();
+    driver.release_owner("salt2-img2");
+    assert_eq!(driver.state.inner.vision.encoder_forward_calls(), 2);
+
+    let (_, two_digests) =
+        crate::engine::cache::compute_image_cache_keys(&[img1.as_slice(), img2.as_slice()]);
+    assert!(
+        driver
+            .state
+            .inner
+            .vision
+            .has_cached_digest(salt2, &two_digests[1]),
+        "img2 must be present in vision.cache under salt2"
+    );
+    assert!(
+        !driver
+            .state
+            .inner
+            .vision
+            .has_cached_digest(salt1, &two_digests[1]),
+        "img2 cached under salt2 must NOT match vision.cache lookup for salt1"
+    );
+    assert!(
+        !driver
+            .state
+            .inner
+            .may_admit_cached_media(None, false, salt1, &two_digests),
+        "[img1, img2] under salt1 must fail may_admit_cached_media when img2 is only cached under salt2"
+    );
+
+    // 2. Occupy all 4/4 scheduled lanes with text turns.
+    let text_cfg = ChatConfig {
+        max_new_tokens: Some(20),
+        temperature: Some(0.0),
+        reuse_cache: Some(true),
+        ..Default::default()
+    };
+    let lane_prompts = [
+        "t10 t11 t12 t13",
+        "t14 t15 t16 t17",
+        "t18 t19 t20 t21",
+        "t22 t23 t24 t25",
+    ];
+    let mut lanes: Vec<StreamCapture> = lane_prompts
+        .iter()
+        .enumerate()
+        .map(|(i, prompt)| {
+            driver.enqueue_stream_start(
+                &format!("r6f1-lane-{i}"),
+                vec![text_message("user", (*prompt).to_string())],
+                text_cfg.clone(),
+            )
+        })
+        .collect();
+    for _ in 0..8 {
+        let _ = driver.state.drive(&mut driver.receiver);
+        if driver.state.running_len_for_test() == super::LANES {
+            break;
+        }
+    }
+    assert_eq!(driver.state.running_len_for_test(), super::LANES);
+
+    // 3. Enqueue `[img1, img2]` under `salt1` behind 4/4 full lanes: must
+    //    immediately report `phase == "slot"`, `slot_reason == Some("exclusive")`.
+    let mut two_img_msgs = make_img1_prefix();
+    two_img_msgs.push(text_message("assistant", t1.text));
+    two_img_msgs.push(image_user_message(&img2, "t20 t21".into()));
+    let mut salt1_two_img =
+        driver.enqueue_stream_start("salt1-two-img", two_img_msgs, make_cfg(salt1_str, 4));
+    assert!(matches!(
+        driver.state.drive(&mut driver.receiver),
+        crate::model_thread::LoopControl::Continue
+    ));
+    assert_eq!(driver.state.running_len_for_test(), super::LANES);
+    let snap = salt1_two_img.progress.snapshot();
+    assert_eq!(
+        snap.phase, "slot",
+        "cross-salt vision.cache miss at 4/4 lanes must report phase == slot: {snap:?}"
+    );
+    assert_eq!(
+        snap.slot_reason.as_deref(),
+        Some("exclusive"),
+        "cross-salt vision.cache miss at 4/4 lanes must IMMEDIATELY report slot_reason == Some(\"exclusive\"): {snap:?}"
+    );
+
+    let mut all: Vec<&mut StreamCapture> = lanes.iter_mut().collect();
+    all.push(&mut salt1_two_img);
+    driver.drive_streams(&mut all);
+    assert_eq!(
+        salt1_two_img.done().cached_tokens,
+        Some(96),
+        "exclusive run_media under salt1 still reuses salt1's row-96 img1 prefix"
+    );
+    assert_eq!(
+        driver.state.inner.vision.encoder_forward_calls(),
+        3,
+        "img2 must be re-encoded for salt1 rather than reusing salt2's vision.cache entry"
+    );
+}
+
+/// Codex R6 F3 regression: on a native-MTP-enabled Qwen4 load (`has_mtp = true`,
+/// `draft = None`), `scheduled_state_candidate_bytes_with_media` must derive
+/// native MTP draft-state reservation from the incoming turn's media plan
+/// (`!turn_has_media`), NOT the owner's previous idle row (`seq_has_media`).
+/// When a plain-text AR `Start` replaces an idle image owner under a
+/// constrained state budget, admission must reserve the native MTP draft bytes
+/// and respect the budget, whereas an image `Continue` (`is_delta == true`,
+/// `turn_has_media == true`) on that same idle image row still omits native MTP
+/// draft bytes and succeeds under the tight budget.
+#[test]
+fn native_mtp_state_candidate_bytes_uses_incoming_turn_media_plan() {
+    use crate::engine::hybrid_scheduler::HybridSchedulerBackend;
+
+    let _host = memory::scoped_fixture_host();
+    let blue_png = encode_solid_png(64, 64, [20, 40, 230]);
+    let (_dir, _, _, mut inner) = build_multimodal_inner("r6-f3-native-mtp-media-plan", true);
+    inner.has_mtp = true;
+    assert!(inner.draft.is_none());
+    let cfg_ref = inner.decoder.config.clone();
+    let slice_size = inner.decoder.prefill_slice_size() as u64;
+    let mut driver = MultimodalDriver::new(inner);
+
+    // 1. Owner A runs an image Turn 1 and goes idle, leaving an idle media row
+    //    with no MTP draft history (`seq_has_media == true`).
+    let make_img_msgs = || {
+        vec![
+            image_user_message(&blue_png, "describe".into()),
+            text_message("assistant", long_user_prompt_text()),
+            text_message("user", "t10 t11 t12".into()),
+        ]
+    };
+    let ar_cfg = ChatConfig {
+        max_new_tokens: Some(4),
+        temperature: Some(0.0),
+        reuse_cache: Some(true),
+        enable_mtp: Some(false),
+        ..Default::default()
+    };
+    let t1 = driver
+        .session_start("owner-a", make_img_msgs(), ar_cfg.clone())
+        .unwrap();
+    let seq_a = driver.state.owner_sequences["owner-a"];
+    assert!(
+        driver.state.inner.seq_has_media(seq_a),
+        "Owner A's idle row must carry media state"
+    );
+
+    // Direct candidate-bytes check: old `seq_has_media` returns 0, while
+    // `turn_has_media = false` reserves the exact AR native-MTP draft bytes.
+    let probe_tokens = 128u32;
+    let rows = u64::from(probe_tokens);
+    let waiting = rows.min(slice_size + 1);
+    let expected_mtp_draft = memory::draft_owner_bytes(&cfg_ref, rows - waiting, waiting, false)
+        .max(memory::draft_owner_bytes(&cfg_ref, rows, 0, false));
+    assert!(expected_mtp_draft > 0);
+    assert_eq!(
+        driver
+            .state
+            .inner
+            .scheduled_state_candidate_bytes(seq_a, probe_tokens, false),
+        0,
+        "legacy row-based helper sees idle media row"
+    );
+    assert_eq!(
+        driver
+            .state
+            .inner
+            .scheduled_state_candidate_bytes_with_media(seq_a, probe_tokens, false, true),
+        0,
+        "incoming media turn must still omit native MTP draft bytes"
+    );
+    assert_eq!(
+        driver
+            .state
+            .inner
+            .scheduled_state_candidate_bytes_with_media(seq_a, probe_tokens, false, false),
+        expected_mtp_draft,
+        "incoming plain-text AR Start replacing idle image row must reserve native MTP draft bytes"
+    );
+
+    // 2. Constrain the state budget so `budget == held` (zero free state
+    //    headroom above Owner A's already-held recurrent row, even after
+    //    clearing RAM prefix states / any free extents).
+    let ids: Vec<_> = driver
+        .state
+        .inner
+        .prefix_states
+        .store
+        .entries()
+        .map(|entry| entry.id())
+        .collect();
+    for id in ids {
+        driver.state.inner.prefix_states.release(id);
+    }
+    let cap_before = driver
+        .state
+        .inner
+        .scheduled_state_capacity()
+        .expect("scheduled state capacity");
+    let orig_dynamic_budget = driver.state.inner.memory_plan.dynamic_budget_bytes;
+    assert!(cap_before.budget > cap_before.held);
+    let tight_dynamic_budget = orig_dynamic_budget - (cap_before.budget - cap_before.held);
+    driver.state.inner.memory_plan.dynamic_budget_bytes = tight_dynamic_budget;
+    let cap_tight = driver
+        .state
+        .inner
+        .scheduled_state_capacity()
+        .expect("tight state capacity");
+    assert_eq!(cap_tight.budget, cap_tight.held);
+
+    // With tight budget (`budget == held`), a plain-text AR `Start` replacing
+    // Owner A's idle image row requires `expected_mtp_draft > 0` additional
+    // state bytes and MUST be rejected by the state budget (instead of falsely
+    // admitting with 0 bytes).
+    let make_text_replacement_msgs = || vec![text_message("user", long_user_prompt_text())];
+    let tight_err = driver
+        .session_start("owner-a", make_text_replacement_msgs(), ar_cfg.clone())
+        .expect_err("plain-text AR replacement must reserve native MTP draft bytes and respect tight state budget");
+    assert!(
+        tight_err.reason.contains("working memory"),
+        "expected working-memory budget rejection, got: {}",
+        tight_err.reason
+    );
+
+    // Meanwhile, a Shape 1 text-only `Continue` (`is_delta == true`,
+    // `turn_has_media == true`) on Owner A's intact idle image row still
+    // requires 0 additional state bytes and succeeds under the exact same tight
+    // budget!
+    let mut cont_msgs = make_img_msgs();
+    cont_msgs.push(text_message("assistant", t1.text));
+    cont_msgs.push(text_message("user", "followup t15 t16".into()));
+    let cont_res = driver
+        .session_continue("owner-a", cont_msgs, ar_cfg.clone())
+        .expect("Shape 1 image-session Continue must still omit native MTP draft bytes under tight budget");
+    assert!(cont_res.cached_tokens > 0);
+    assert!(driver.state.inner.seq_has_media(seq_a));
+
+    // Restoring budget headroom lets the plain-text AR replacement admit and
+    // succeed cleanly.
+    driver.state.inner.memory_plan.dynamic_budget_bytes = orig_dynamic_budget;
+    let text_ok = driver
+        .session_start("owner-a", make_text_replacement_msgs(), ar_cfg)
+        .expect("plain-text AR replacement must succeed once state budget covers native MTP draft bytes");
+    assert!(!text_ok.text.is_empty());
+    assert!(
+        !driver.state.inner.seq_has_media(seq_a),
+        "Owner A's replaced row must now be plain text"
+    );
+}
+
+/// Codex R7 F2 regression: same-owner `StreamSessionStart` replacing an idle
+/// Image A row with a **same-geometry Image B** (identical `<|image_pad|>`
+/// token IDs and strict token-prefix extension!) whose RAM checkpoint exists
+/// under another owner, while an idle peer pins Image A's old blocks.
+/// `live_media_prefix_compatible` must validate salt + ordered digests +
+/// strict extension so `keep_live == 0`, stale-owner projection treats Image A's
+/// table as stale (`can_release_own_stale = true`), and scheduled execution
+/// reuses Image B's RAM checkpoint cleanly without crediting Image A's table.
+#[test]
+fn same_geometry_image_b_replacing_idle_image_a_does_not_credit_keep_live() {
+    use crate::engine::hybrid_scheduler::HybridSchedulerBackend;
+
+    let _host = memory::scoped_fixture_host();
+    let img_a = encode_solid_png(64, 64, [220, 30, 30]);
+    let img_b = encode_solid_png(64, 64, [20, 40, 230]);
+    let (_, a_digests) = crate::engine::cache::compute_image_cache_keys(&[img_a.as_slice()]);
+    let (_, b_digests) = crate::engine::cache::compute_image_cache_keys(&[img_b.as_slice()]);
+    let a_words = super::media::digest_words(&a_digests).unwrap();
+    let b_words = super::media::digest_words(&b_digests).unwrap();
+    assert_ne!(a_words, b_words);
+
+    let cfg = ChatConfig {
+        max_new_tokens: Some(4),
+        temperature: Some(0.0),
+        reuse_cache: Some(true),
+        ..Default::default()
+    };
+    let make_img_msgs = |png: &[u8]| {
+        vec![
+            image_user_message(png, "describe".into()),
+            text_message("assistant", long_user_prompt_text()),
+            text_message("user", "t10 t11 t12".into()),
+        ]
+    };
+
+    let (_dir, _, _, inner) = build_multimodal_inner("r7-f2-same-geom-keep-live", true);
+    let mut driver = MultimodalDriver::new(inner);
+
+    // 1. Seed Owner A on Image A (stays idle holding Image A's live table),
+    //    Peer A on Image A (stays idle pinning Image A's shared prefix blocks),
+    //    and Owner B on Image B (publishes Image B's row-96 RAM checkpoint, then
+    //    releases Owner B).
+    let t1_a = driver
+        .session_start("owner-a", make_img_msgs(&img_a), cfg.clone())
+        .unwrap();
+    let _peer_a = driver
+        .session_start("peer-a", make_img_msgs(&img_a), cfg.clone())
+        .unwrap();
+    let _seed_b = driver
+        .session_start("owner-b", make_img_msgs(&img_b), cfg.clone())
+        .unwrap();
+    driver.release_owner("owner-b");
+    assert_eq!(driver.state.inner.vision.encoder_forward_calls(), 2);
+    driver.state.inner.vision.drop_encoder_for_test();
+
+    // Baseline: fresh owner running the exact Image B follow-up prompt so we
+    // can prove Owner A produces identical Image B tokens (never Image A KV).
+    let make_b_followup_msgs = || {
+        let mut msgs = make_img_msgs(&img_b);
+        msgs.push(text_message("assistant", t1_a.text.clone()));
+        msgs.push(text_message("user", "followup t20 t21 t22".into()));
+        msgs
+    };
+    let baseline_b = driver
+        .session_start("baseline-b", make_b_followup_msgs(), cfg.clone())
+        .unwrap();
+    driver.release_owner("baseline-b");
+
+    let seq_a = driver.state.owner_sequences["owner-a"];
+    let seq_peer = driver.state.owner_sequences["peer-a"];
+    let held_a = driver
+        .state
+        .inner
+        .paged_adapter()
+        .unwrap()
+        .request_tokens_for(seq_a)
+        .unwrap()
+        .to_vec();
+    assert!(
+        held_a.len() > 96,
+        "Owner A's live Image A row must exceed row-96 RAM checkpoint (got {})",
+        held_a.len()
+    );
+
+    // 2. Verify that `b_followup_msgs` expands to tokens that STRICTLY EXTEND
+    //    Owner A's Image A live token history (identical `<|image_pad|>` IDs!).
+    let mut b_admitted = admit_paged_turn(
+        &mut driver.state.inner,
+        make_b_followup_msgs(),
+        cfg.clone(),
+        TurnKind::Start,
+        true,
+    )
+    .unwrap();
+    assert!(
+        driver
+            .state
+            .inner
+            .try_prepare_cached_media_turn(seq_a, &mut b_admitted, true)
+            .unwrap(),
+        "same-geometry Image B follow-up must prepare on scheduled cached-media path"
+    );
+    assert!(
+        b_admitted.tokens.len() > held_a.len() && b_admitted.tokens.starts_with(&held_a),
+        "Image B expanded prompt must strictly extend Image A's live token history"
+    );
+
+    // Naive token-only `reusable_keep_live_blocks` WOULD falsely credit Image A's
+    // live blocks, whereas `live_media_prefix_compatible` rejects it so
+    // `keep_live == 0`.
+    let raw_keep_live = driver
+        .state
+        .raw_keep_live_blocks_for_test(seq_a, &b_admitted.tokens, true);
+    assert!(
+        raw_keep_live > 0,
+        "token-only keep_live check would falsely match same-geometry Image A"
+    );
+    assert!(
+        !driver
+            .state
+            .inner
+            .live_media_prefix_compatible(seq_a, &b_admitted.tokens, 0),
+        "live_media_prefix_compatible must reject same-geometry Image B against Image A row"
+    );
+    assert_eq!(
+        driver
+            .state
+            .media_keep_live_blocks_for_test(seq_a, &b_admitted.tokens, 0, true),
+        0,
+        "keep_live for same-geometry Image B replacing Image A MUST be 0"
+    );
+
+    // Verify stale-owner projection with `can_release_own_stale = (keep_live == 0) = true`:
+    // Owner A's own unshared suffix blocks are projected as releasable even while
+    // `peer-a` pins Image A's shared prefix blocks.
+    let snap = driver
+        .state
+        .inner
+        .scheduler_cache_snapshot()
+        .unwrap()
+        .unwrap();
+    let (projected, _, used_own_stale, _) = driver
+        .state
+        .project_own_stale_for_test(seq_a, snap, 10, 6, 0, true);
+    assert!(
+        used_own_stale
+            && projected.blocks.free_blocks + projected.blocks.reclaimable_blocks
+                > snap.blocks.free_blocks + snap.blocks.reclaimable_blocks,
+        "can_release_own_stale=true must project releasing Owner A's unshared Image A blocks"
+    );
+
+    // Control checks on `live_media_prefix_compatible` for salt and strict extension:
+    driver.state.inner.clear_scheduled_media_spec(seq_a);
+    // Shape 1 (`media_spec = None`): matching salt + strict extension -> true;
+    // mismatched salt -> false; exact-length repeat -> false.
+    assert!(
+        driver
+            .state
+            .inner
+            .live_media_prefix_compatible(seq_a, &b_admitted.tokens, 0),
+        "Shape 1 Continue with matching salt and strict extension must be compatible"
+    );
+    assert!(
+        !driver
+            .state
+            .inner
+            .live_media_prefix_compatible(seq_a, &b_admitted.tokens, 1),
+        "mismatched cache_salt must NOT be live-compatible"
+    );
+    assert!(
+        !driver
+            .state
+            .inner
+            .live_media_prefix_compatible(seq_a, &held_a, 0),
+        "exact-length repeat (non-strict extension) must NOT be live-compatible"
+    );
+
+    // 3. Execute same-owner `StreamSessionStart` replacing Owner A's idle Image A
+    //    row with same-geometry Image B while `peer-a` remains idle pinning Image A's
+    //    old blocks.
+    let mut replace_b = driver.enqueue_stream_start("owner-a", make_b_followup_msgs(), cfg);
+    driver.drive_streams(&mut [&mut replace_b]);
+    assert!(
+        replace_b
+            .snaps
+            .iter()
+            .all(|s| s.slot_reason.as_deref() != Some("exclusive")),
+        "same-geometry Image B replacement must stay on scheduled path: {:?}",
+        replace_b.snaps
+    );
+    assert_eq!(
+        replace_b.done().cached_tokens,
+        Some(96),
+        "must resume Image B's row-96 RAM checkpoint rather than Image A's live history ({})",
+        held_a.len()
+    );
+    assert_eq!(
+        replace_b.done().text,
+        baseline_b.text,
+        "Owner A replacement output must match Image B baseline"
+    );
+    assert_eq!(
+        driver.state.inner.vision.encoder_forward_calls(),
+        2,
+        "zero new ViT calls"
+    );
+    assert!(
+        driver
+            .state
+            .inner
+            .paged_adapter()
+            .unwrap()
+            .block_table_for(seq_peer)
+            .is_some(),
+        "idle peer pinning Image A must remain intact"
+    );
+    let owner_a_digests = if driver.state.inner.active_seq == Some(seq_a) {
+        driver.state.inner.decoder.media_digests.as_slice()
+    } else {
+        driver.state.inner.rows[&seq_a].media_digests()
+    };
+    assert_eq!(
+        owner_a_digests,
+        b_words.as_slice(),
+        "Owner A's live row must now carry Image B's digest"
+    );
+}
+
+/// Codex R7 F3 regression: `Queued::cached_image_digests` must enforce
+/// `IMAGE_LIMITS` per-image and total encoded-byte bounds BEFORE hashing any
+/// queued image payload. With a warm same-salt RAM media prefix present and
+/// 4/4 active text lanes occupied, an image exceeding `IMAGE_LIMITS.max_encoded_bytes`
+/// must perform ZERO SHA-256 hashing (`image_digest_computes_for_test() == 0`),
+/// immediately report `phase == "slot"` and `slot_reason == Some("exclusive")`,
+/// and fail with the canonical encoded-byte validation error once the active
+/// lanes drain.
+#[test]
+fn oversized_image_skips_sha256_hashing_and_routes_immediately_to_exclusive() {
+    use crate::engine::hybrid_scheduler::HybridSchedulerBackend;
+
+    let _host = memory::scoped_fixture_host();
+    let red_png = encode_solid_png(64, 64, [220, 30, 30]);
+    let cfg = ChatConfig {
+        max_new_tokens: Some(4),
+        temperature: Some(0.0),
+        reuse_cache: Some(true),
+        ..Default::default()
+    };
+    let text_cfg = ChatConfig {
+        max_new_tokens: Some(20),
+        temperature: Some(0.0),
+        reuse_cache: Some(true),
+        ..Default::default()
+    };
+    let make_img_msgs = |img: &[u8]| {
+        vec![
+            image_user_message(img, "describe".into()),
+            text_message("assistant", long_user_prompt_text()),
+            text_message("user", "t10 t11 t12".into()),
+        ]
+    };
+
+    let (_dir, _, _, mut inner) = build_multimodal_inner("r7-f3-oversized-no-hash", true);
+    Arc::make_mut(&mut inner.decoder.config).eos_token_id = 63;
+    inner.defaults.eos_token_ids.clear();
+    let mut driver = MultimodalDriver::new(inner);
+
+    // 1. Seed a warm same-salt RAM media prefix so `cached_media_digest_limit`
+    //    returns `Some(limits)` for cache_salt == 0.
+    let _ = driver
+        .session_start("r7f3-seed", make_img_msgs(&red_png), cfg.clone())
+        .unwrap();
+    driver.release_owner("r7f3-seed");
+    let limits = driver
+        .state
+        .inner
+        .cached_media_digest_limit(None, false, false, 0)
+        .expect("warm same-salt media prefix must advertise CachedMediaDigestLimits");
+    assert_eq!(limits.max_images, super::media::IMAGE_LIMITS.max_images);
+    assert_eq!(
+        limits.max_bytes_per_image,
+        super::media::IMAGE_LIMITS.max_encoded_bytes
+    );
+
+    // 2. Occupy all 4/4 active scheduled text lanes.
+    let lane_prompts = [
+        "t10 t11 t12 t13",
+        "t14 t15 t16 t17",
+        "t18 t19 t20 t21",
+        "t22 t23 t24 t25",
+    ];
+    let mut lanes: Vec<StreamCapture> = lane_prompts
+        .iter()
+        .enumerate()
+        .map(|(i, prompt)| {
+            driver.enqueue_stream_start(
+                &format!("r7f3-lane-{i}"),
+                vec![text_message("user", (*prompt).to_string())],
+                ChatConfig {
+                    cache_salt: Some(format!("r7f3-lane-salt-{i}")),
+                    ..text_cfg.clone()
+                },
+            )
+        })
+        .collect();
+    for _ in 0..8 {
+        let _ = driver.state.drive(&mut driver.receiver);
+        if driver.state.running_len_for_test() == super::LANES {
+            break;
+        }
+    }
+    assert_eq!(driver.state.running_len_for_test(), super::LANES);
+    assert_eq!(driver.state.image_digest_computes_for_test(), 0);
+
+    // 3. Enqueue an oversized image (`max_encoded_bytes + 1` bytes) under the
+    //    same salt (0) while 4/4 active text lanes are running.
+    let oversized_bytes = vec![0u8; super::media::IMAGE_LIMITS.max_encoded_bytes + 1];
+    let mut oversized_req = driver.enqueue_stream_start(
+        "r7f3-oversized",
+        vec![image_user_message(&oversized_bytes, "describe".into())],
+        cfg,
+    );
+    assert!(matches!(
+        driver.state.drive(&mut driver.receiver),
+        crate::model_thread::LoopControl::Continue
+    ));
+    assert_eq!(driver.state.running_len_for_test(), super::LANES);
+    assert_eq!(
+        driver.state.image_digest_computes_for_test(),
+        0,
+        "oversized image must skip SHA-256 hashing completely"
+    );
+    assert!(
+        driver
+            .state
+            .pending_image_digest_computes_for_test()
+            .iter()
+            .all(|&n| n == 0),
+        "no pending command may have hashed oversized image bytes"
+    );
+    let snap = oversized_req.progress.snapshot();
+    assert_eq!(
+        snap.phase, "slot",
+        "oversized image at 4/4 lanes must report phase == slot: {snap:?}"
+    );
+    assert_eq!(
+        snap.slot_reason.as_deref(),
+        Some("exclusive"),
+        "oversized image at 4/4 lanes must IMMEDIATELY report slot_reason == Some(\"exclusive\"): {snap:?}"
+    );
+
+    // 4. Drain the 4 active lanes and verify the oversized turn fails cleanly
+    //    with the canonical encoded-byte validation error and still ZERO hashing.
+    let mut oversized_err = None;
+    for _ in 0..512 {
+        let _ = driver.state.drive(&mut driver.receiver);
+        let lanes_done = lanes.iter_mut().all(StreamCapture::poll);
+        if oversized_err.is_none() {
+            oversized_err = oversized_req.poll_err();
+        }
+        if lanes_done && oversized_err.is_some() {
+            break;
+        }
+    }
+    let err = oversized_err.expect("oversized image turn must fail with validation error");
+    assert!(
+        err.reason.contains("image exceeds the encoded byte budget"),
+        "expected canonical encoded-byte budget error, got: {}",
+        err.reason
+    );
+    assert_eq!(
+        driver.state.image_digest_computes_for_test(),
+        0,
+        "oversized image must NEVER be SHA-256 hashed at any point"
+    );
+}
+
+/// Codex R8 F2 regression:
+/// 1. `forced_exclusive == true` commands must skip `queued_requires_barrier_with_concurrency`
+///    completely (`image_digest_computes == 0`), even when a matching warm same-salt
+///    RAM media prefix exists.
+/// 2. Computing uncached queued image digests in `admit_pending` alongside a running
+///    lane charges the pass's `PREFIX_PASS_MS` budget and stops hashing remaining
+///    uncomputed image commands once `!prefix_unit_allowed()` so active lanes step
+///    decode immediately on every pass, while already-hashed commands remain O(1)
+///    with zero extra hashing and zero prefix charge.
+#[test]
+fn forced_exclusive_skips_image_digest_and_prefix_budget_bounds_queued_image_hashing() {
+    use crate::engine::hybrid_scheduler::HybridSchedulerBackend;
+
+    let _host = memory::scoped_fixture_host();
+    let red_png = encode_solid_png(64, 64, [220, 30, 30]);
+    let cfg = ChatConfig {
+        max_new_tokens: Some(4),
+        temperature: Some(0.0),
+        reuse_cache: Some(true),
+        ..Default::default()
+    };
+    let active_cfg = ChatConfig {
+        max_new_tokens: Some(24),
+        temperature: Some(0.0),
+        reuse_cache: Some(true),
+        enable_mtp: Some(false),
+        ..Default::default()
+    };
+    let make_img_msgs = |img: &[u8]| {
+        vec![
+            image_user_message(img, "describe".into()),
+            text_message("assistant", long_user_prompt_text()),
+            text_message("user", "t10 t11 t12".into()),
+        ]
+    };
+
+    let (_dir, _, _, mut inner) = build_multimodal_inner("r8-f2-forced-and-budget", true);
+    Arc::make_mut(&mut inner.decoder.config).eos_token_id = 63;
+    inner.defaults.eos_token_ids.clear();
+    let mut driver = MultimodalDriver::new(inner);
+
+    // Seed a warm same-salt RAM media prefix so `cached_media_digest_limit`
+    // returns `Some(limits)` for cache_salt == 0.
+    let seed = driver
+        .session_start("r8f2-seed", make_img_msgs(&red_png), cfg.clone())
+        .unwrap();
+    driver.release_owner("r8f2-seed");
+    assert!(
+        driver
+            .state
+            .inner
+            .cached_media_digest_limit(None, false, false, 0)
+            .is_some(),
+        "warm same-salt media prefix must be cached"
+    );
+
+    let seed_text = seed.text;
+    let make_warm_msgs = || {
+        let mut msgs = make_img_msgs(&red_png);
+        msgs.push(text_message("assistant", seed_text.clone()));
+        msgs.push(text_message("user", "followup t24 t25".into()));
+        msgs
+    };
+
+    // Part 1: `forced_exclusive == true` skips image digest computation completely
+    // both while queued behind another pending command across multiple passes AND
+    // when promoted to the exclusive lane.
+    {
+        let mut blocker = driver.enqueue_stream_start(
+            "r8f2-blocker",
+            vec![text_message("user", "t10 t11 t12".into())],
+            ChatConfig {
+                cache_salt: Some("r8f2-blocker-salt".into()),
+                ..active_cfg.clone()
+            },
+        );
+        for _ in 0..4 {
+            let _ = driver.state.drive(&mut driver.receiver);
+            if driver.state.running_len_for_test() == 1 {
+                break;
+            }
+        }
+        assert_eq!(driver.state.running_len_for_test(), 1);
+        assert_eq!(driver.state.image_digest_computes_for_test(), 0);
+
+        let (rel_tx, mut rel_rx) = tokio::sync::oneshot::channel();
+        driver
+            .sender
+            .send(ModelCommand::from_chat(
+                crate::engine::cmd::ChatCmd::ReleaseCacheOwner {
+                    owner_id: "r8f2-blocker".to_string(),
+                    reply: rel_tx,
+                },
+            ))
+            .unwrap();
+        // Drive once so `ReleaseCacheOwner` lands in `pending[0]` before pushing
+        // the `forced_exclusive` image turn behind it at `pending[1]`.
+        let _ = driver.state.drive(&mut driver.receiver);
+
+        let (plumbing, rx) = crate::engine::napi_glue::chat_stream_plumbing();
+        let forced_cmd = crate::engine::cmd::ChatCmd::StreamSessionStart {
+            messages: make_warm_msgs(),
+            config: ChatConfig {
+                cache_owner_id: Some("r8f2-forced-excl".to_string()),
+                ..cfg.clone()
+            },
+            stream_tx: plumbing.stream_tx,
+            cancelled: plumbing.cancelled,
+        };
+        driver.state.enqueue_forced_exclusive_for_test(forced_cmd);
+        let mut forced_req = StreamCapture {
+            progress: Arc::clone(&plumbing.handle.progress),
+            rx,
+            done: None,
+            snaps: Vec::new(),
+        };
+
+        for pass in 0..3 {
+            assert!(matches!(
+                driver.state.drive(&mut driver.receiver),
+                crate::model_thread::LoopControl::Continue
+            ));
+            assert_eq!(
+                driver.state.running_len_for_test(),
+                1,
+                "pass {pass}: blocker must still be running (done={:?})",
+                blocker.poll().then(|| (
+                    blocker.done().num_tokens,
+                    blocker.done().finish_reason.clone()
+                ))
+            );
+            assert_eq!(
+                driver.state.image_digest_computes_for_test(),
+                0,
+                "pass {pass}: forced_exclusive turn must skip image digest hashing"
+            );
+            assert_eq!(
+                driver.state.pending_image_digest_computes_for_test(),
+                vec![0, 0],
+                "pass {pass}: no pending command may hash images for forced_exclusive"
+            );
+        }
+
+        let mut streams: Vec<&mut StreamCapture> = vec![&mut blocker, &mut forced_req];
+        driver.drive_streams(&mut streams);
+        assert!(rel_rx.try_recv().is_ok());
+        assert_eq!(
+            driver.state.image_digest_computes_for_test(),
+            0,
+            "forced_exclusive turn must never compute queued image digests even when promoted"
+        );
+        driver.release_owner("r8f2-forced-excl");
+    }
+
+    // Part 2: Burst of queued image turns behind an active media lane is strictly
+    // bounded by `PREFIX_PASS_MS` per pass so the active lane decodes immediately.
+    {
+        driver.state.inner.vision.drop_encoder_for_test();
+        let encoder_calls_before = driver.state.inner.vision.encoder_forward_calls();
+
+        let mut active_media =
+            driver.enqueue_stream_start("r8f2-active-media", make_warm_msgs(), active_cfg);
+        let drain_chunks = |capture: &mut StreamCapture| -> usize {
+            let mut count = 0usize;
+            while let Ok(chunk) = capture.rx.try_recv() {
+                let chunk = chunk.unwrap_or_else(|e| panic!("stream failed: {}", e.reason));
+                if chunk.done {
+                    capture.done = Some(chunk);
+                } else {
+                    count += 1;
+                }
+            }
+            count
+        };
+        for _ in 0..6 {
+            let _ = driver.state.drive(&mut driver.receiver);
+            let _ = drain_chunks(&mut active_media);
+            if driver.state.running_len_for_test() == 1 {
+                break;
+            }
+        }
+        assert_eq!(driver.state.running_len_for_test(), 1);
+        let base_hashes = driver.state.image_digest_computes_for_test();
+        assert_eq!(
+            base_hashes, 1,
+            "active media lane itself hashed once on admit"
+        );
+
+        // Each newly computed queued image digest charges 60 ms (> PREFIX_PASS_MS = 50 ms).
+        driver
+            .state
+            .set_prefix_digest_charge_override_ms_for_test(Some(60.0));
+        let mut burst: Vec<StreamCapture> = (0..3)
+            .map(|i| {
+                driver.enqueue_stream_start(
+                    &format!("r8f2-burst-{i}"),
+                    make_warm_msgs(),
+                    cfg.clone(),
+                )
+            })
+            .collect();
+
+        // Pass 1: hashes only burst-0, stops before burst-1/burst-2, active lane decodes.
+        assert!(matches!(
+            driver.state.drive(&mut driver.receiver),
+            crate::model_thread::LoopControl::Continue
+        ));
+        assert_eq!(driver.state.running_len_for_test(), 1);
+        assert_eq!(
+            driver.state.image_digest_computes_for_test(),
+            base_hashes + 1,
+            "pass 1 must stop hashing after prefix budget is exhausted"
+        );
+        assert_eq!(
+            driver.state.pending_image_digest_computes_for_test(),
+            vec![1, 0, 0]
+        );
+        assert!(
+            driver.state.prefix_spent_ms_for_test() >= 50.0,
+            "hashing burst-0 must charge the pass prefix budget"
+        );
+        assert!(
+            drain_chunks(&mut active_media) >= 1,
+            "active media lane must decode immediately on pass 1"
+        );
+
+        // Pass 2: burst-0 is already cached (0 charge), hashes only burst-1, active lane decodes.
+        assert!(matches!(
+            driver.state.drive(&mut driver.receiver),
+            crate::model_thread::LoopControl::Continue
+        ));
+        assert_eq!(driver.state.running_len_for_test(), 1);
+        assert_eq!(
+            driver.state.image_digest_computes_for_test(),
+            base_hashes + 2,
+            "pass 2 must reuse burst-0's cached digest and hash only burst-1"
+        );
+        assert_eq!(
+            driver.state.pending_image_digest_computes_for_test(),
+            vec![1, 1, 0]
+        );
+        assert!(driver.state.prefix_spent_ms_for_test() >= 50.0);
+        assert!(
+            drain_chunks(&mut active_media) >= 1,
+            "active media lane must decode immediately on pass 2"
+        );
+
+        // Pass 3: burst-0/1 already cached, hashes burst-2, active lane decodes.
+        assert!(matches!(
+            driver.state.drive(&mut driver.receiver),
+            crate::model_thread::LoopControl::Continue
+        ));
+        assert_eq!(driver.state.running_len_for_test(), 1);
+        assert_eq!(
+            driver.state.image_digest_computes_for_test(),
+            base_hashes + 3
+        );
+        assert_eq!(
+            driver.state.pending_image_digest_computes_for_test(),
+            vec![1, 1, 1]
+        );
+        assert!(
+            drain_chunks(&mut active_media) >= 1,
+            "active media lane must decode immediately on pass 3"
+        );
+
+        // Pass 4: all 3 burst turns are already hashed -> O(1) check, 0 new hashes,
+        // no digest prefix charge, and active media lane keeps decoding.
+        assert!(matches!(
+            driver.state.drive(&mut driver.receiver),
+            crate::model_thread::LoopControl::Continue
+        ));
+        assert_eq!(driver.state.running_len_for_test(), 1);
+        assert_eq!(
+            driver.state.image_digest_computes_for_test(),
+            base_hashes + 3
+        );
+        assert!(
+            driver.state.prefix_spent_ms_for_test() < 50.0,
+            "already-hashed queued turns must not charge the digest prefix budget"
+        );
+        assert!(
+            drain_chunks(&mut active_media) >= 1,
+            "active media lane must decode immediately on pass 4"
+        );
+
+        driver
+            .state
+            .set_prefix_digest_charge_override_ms_for_test(None);
+        let mut all: Vec<&mut StreamCapture> = Vec::with_capacity(4);
+        all.push(&mut active_media);
+        all.extend(burst.iter_mut());
+        driver.drive_streams(&mut all);
+        assert_eq!(active_media.done().cached_tokens, Some(96));
+        for req in &burst {
+            assert_eq!(req.done().cached_tokens, Some(96));
+        }
+        assert_eq!(
+            driver.state.inner.vision.encoder_forward_calls(),
+            encoder_calls_before,
+            "all cached-media turns must complete without running ViT"
+        );
+    }
 }

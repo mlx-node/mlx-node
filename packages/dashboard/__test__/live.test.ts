@@ -75,6 +75,7 @@ function liveFile(pid: number, extra: Partial<WriterLiveFile> = {}): WriterLiveF
         phase: 'decode',
         waitMs: 4,
         slotMs: 0,
+        slotReason: null,
         prepareMs: 210,
         prefillElapsedMs: 180,
         decodeElapsedMs: 1_600,
@@ -320,6 +321,27 @@ describe('live: watcher', () => {
       ['older', null],
       ['blank', null],
       ['long', null],
+      ['number', null],
+    ]);
+  });
+
+  it('reads slotReason defensively; exclusive round-trips while absent or unknown values degrade to null', () => {
+    const turn = liveFile(31).turns[0]!;
+    const { slotReason: _reason, ...older } = turn;
+    const turns = [
+      { ...turn, traceId: 'exclusive', phase: 'slot' as const, slotMs: 1_500, slotReason: 'exclusive' as const },
+      { ...turn, traceId: 'none', phase: 'slot' as const, slotMs: 500, slotReason: null },
+      { ...older, traceId: 'older', phase: 'slot' as const, slotMs: 500 },
+      { ...turn, traceId: 'unknown', phase: 'slot' as const, slotMs: 500, slotReason: 'memory' },
+      { ...turn, traceId: 'number', phase: 'slot' as const, slotMs: 500, slotReason: 7 },
+    ];
+    const parsed = parseLiveFile({ ...liveFile(31), turns });
+    expect(parsed).not.toBeNull();
+    expect(parsed?.turns.map((t) => [t.traceId, t.slotReason])).toEqual([
+      ['exclusive', 'exclusive'],
+      ['none', null],
+      ['older', null],
+      ['unknown', null],
       ['number', null],
     ]);
   });
