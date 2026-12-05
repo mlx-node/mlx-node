@@ -18,6 +18,7 @@ import {
 } from '../lib/changelog';
 import { fill } from '../lib/chat-strings';
 import { WHATS_NEW } from '../lib/whats-new-strings';
+import { useFirstRunChecking } from './first-run-gate';
 import { demoFor, posterFor } from './whats-new-demos';
 import styles from './whats-new.module.css';
 
@@ -134,6 +135,7 @@ function WhatsNewBody({
  * it, ×, Esc, a click outside) tells the host the running version is seen.
  */
 export function WhatsNew({ paletteOpen }: { paletteOpen: boolean }): ReactElement {
+  const firstRunChecking = useFirstRunChecking();
   const [answer, setAnswer] = useState<WhatsNewAnswer | null>(null);
   const [pending, setPending] = useState<Shown | null>(null);
   const [open, setOpen] = useState(false);
@@ -144,10 +146,11 @@ export function WhatsNew({ paletteOpen }: { paletteOpen: boolean }): ReactElemen
   const seenRef = useRef(false);
 
   useEffect(() => {
+    if (firstRunChecking || seenRef.current) return;
     let active = true;
     getJson<WhatsNewAnswer>('/app/whats-new').then(
       (body) => {
-        if (!active) return;
+        if (!active || seenRef.current) return;
         answerRef.current = body;
         setAnswer(body);
         if (!body.show) return;
@@ -163,7 +166,7 @@ export function WhatsNew({ paletteOpen }: { paletteOpen: boolean }): ReactElemen
     return () => {
       active = false;
     };
-  }, []);
+  }, [firstRunChecking]);
 
   useEffect(() => {
     const openNow = (): void => {
@@ -225,6 +228,7 @@ export function WhatsNew({ paletteOpen }: { paletteOpen: boolean }): ReactElemen
 
   const close = (): void => {
     seenRef.current = true;
+    setPending(null);
     setOpen(false);
     void mutate('POST', '/app/whats-new/seen').catch(() => undefined);
   };

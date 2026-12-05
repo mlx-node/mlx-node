@@ -212,42 +212,7 @@
   -webkit-app-region: drag;
 }
 
-.boot {
-  display: flex;
-  height: 100%;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 12px;
-  color: var(--text-secondary);
-  font:
-    13px/1.4 system-ui,
-    BlinkMacSystemFont,
-    sans-serif;
-  letter-spacing: normal;
-}
-
-.bootSpinner {
-  width: 22px;
-  height: 22px;
-  box-sizing: border-box;
-  border: 2px solid color-mix(in oklab, currentColor 22%, transparent);
-  border-top-color: currentColor;
-  border-radius: 50%;
-  animation: boot-spin var(--duration-spin) linear infinite;
-}
-
-@keyframes boot-spin {
-  to {
-    rotate: 360deg;
-  }
-}
-
 @media (prefers-reduced-motion: reduce) {
-  .bootSpinner {
-    animation: none;
-  }
-
   .search {
     transition: none;
   }

@@ -27,6 +27,7 @@ import {
   allByRole,
   byRole,
   chartTable,
+  deferred,
   renderPage,
   statValue,
   stubApi,
@@ -256,6 +257,28 @@ describe('Overview health and numbers', () => {
     expect(hrefs).toEqual(['/engine', '/engine', '/metrics?tab=failures&range=24h', '/cache', '/models']);
     expect(health.textContent).toContain('3 of 100 failed');
     expect(health.textContent).toContain('1 installed');
+  });
+
+  it('keeps placeholders on the Models health row and Local models tile until /models settles', async () => {
+    const models = deferred(GGUF_MODELS);
+    const page = await mountOverview({ '/models': models.body });
+    const health = byRole(page.container, 'region', 'Health') ?? page.container;
+    await waitFor(() => (health.textContent ?? '').includes('3 of 100 failed'));
+    const modelsRow = (): Element | null | undefined =>
+      [...health.querySelectorAll('dt')].find((dt) => dt.textContent?.trim() === 'Models')?.nextElementSibling;
+    expect(health.textContent).toContain('Healthy');
+    expect(modelsRow()?.querySelector('[data-placeholder]')).not.toBeNull();
+    expect(modelsRow()?.textContent).not.toContain('—');
+    const localTile = byRole(page.container, 'group', 'Local models');
+    expect(localTile?.querySelector('[data-placeholder]')).not.toBeNull();
+    // Model loading stays scoped to model slots so the engine aria-live announcer is not held behind page aria-busy.
+    expect(page.container.querySelector('[data-page]')?.getAttribute('aria-busy')).toBeNull();
+
+    await act(async () => models.release());
+    await waitFor(() => (modelsRow()?.textContent ?? '').includes('1 installed'));
+    expect(modelsRow()?.querySelector('[data-placeholder]')).toBeNull();
+    expect(localTile?.querySelector('[data-placeholder]')).toBeNull();
+    expect(statValue(page.container, 'Local models')).toBe('1');
   });
 
   it('prints — for the medians and 0 for the counts with no turns', async () => {
