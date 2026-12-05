@@ -14,7 +14,7 @@ import { readFile, readdir, mkdir, rename, unlink, writeFile } from 'node:fs/pro
 import { cpus, totalmem } from 'node:os';
 import { join, resolve } from 'node:path';
 
-import { memoryStats, type SchedulerStats } from '@mlx-node/core';
+import { hostFormFactor, memoryStats, type SchedulerStats } from '@mlx-node/core';
 import { MODEL_FAMILY_DATA } from '@mlx-node/lm/family-data';
 
 import pkgJson from '../../package.json' with { type: 'json' };
@@ -37,6 +37,7 @@ import {
   metricsRuntimeDir,
   RUNTIME_RETENTION_DAYS,
   RuntimeTrace,
+  type HostFormFactor,
   type HostKind,
   type RuntimeCapability,
   type RuntimeGovernorPressure,
@@ -132,6 +133,8 @@ export interface RuntimeSamplerDeps {
   now?: () => number;
   memory?: () => { activeBytes: number; peakBytes: number; cacheBytes: number };
   wiredLimit?: () => number;
+  /** Laptop or desktop; defaults to the native addon, read once per sampler. */
+  formFactor?: () => HostFormFactor | null;
   /** Runtime directory; defaults to {@link metricsRuntimeDir}. */
   dir?: string;
   /** Liveness probe for the start-up sweep. */
@@ -203,6 +206,15 @@ function safeWiredLimit(): number {
     return memoryStats().wiredLimit;
   } catch {
     return 0;
+  }
+}
+
+function safeFormFactor(): HostFormFactor | null {
+  try {
+    const value = hostFormFactor();
+    return value === 'laptop' || value === 'desktop' ? value : null;
+  } catch {
+    return null;
   }
 }
 
@@ -489,6 +501,7 @@ class Sampler implements RuntimeSampler {
   private readonly startedAt: number;
   private readonly memory: () => { activeBytes: number; peakBytes: number; cacheBytes: number };
   private readonly wiredLimit: number;
+  private readonly formFactor: HostFormFactor | null;
   private readonly discovered: Map<string, { modelType: string; contextWindow: number }>;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private nextTickAt = 0;
@@ -531,6 +544,7 @@ class Sampler implements RuntimeSampler {
     this.dir = deps.dir ?? metricsRuntimeDir();
     this.memory = deps.memory ?? safeMemory;
     this.wiredLimit = finiteOr0((deps.wiredLimit ?? safeWiredLimit)());
+    this.formFactor = (deps.formFactor ?? safeFormFactor)();
     this.discovered = new Map(
       deps.models.map((m) => [m.name, { modelType: m.modelType, contextWindow: m.contextWindow }]),
     );
@@ -1019,6 +1033,7 @@ class Sampler implements RuntimeSampler {
       host: this.deps.host.kind,
       version: String(pkgJson.version),
       port: this.deps.host.port,
+      formFactor: this.formFactor,
       persistPagedCache: this.deps.host.persistPagedCache,
       coldCapture: liveColdCapture(this.deps.host.coldCapture),
       stateCache: {

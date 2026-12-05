@@ -32,6 +32,7 @@ pub mod decode_profiler;
 pub(crate) mod disk_tier;
 pub mod engine;
 pub mod grpo;
+pub(crate) mod host_form_factor;
 pub(crate) mod inference_trace;
 pub(crate) mod kernels;
 pub mod model_thread;

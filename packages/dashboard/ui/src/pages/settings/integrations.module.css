@@ -47,19 +47,27 @@
   line-height: 20px;
 }
 
-.notice {
-  display: flex;
-  margin: 0;
-  align-items: flex-start;
-  gap: 6px;
-  color: var(--text-secondary);
-  font-size: var(--text-xs);
-  line-height: 18px;
+/* The promise about the mail, first in the Gmail details: its route, then a title as strong as a switch title and the
+   detail in the caption tone. */
+.promise {
+  display: grid;
+  min-width: 0;
+  gap: 8px;
 }
 
-.notice svg {
-  flex: none;
-  margin-top: 3px;
+.promiseText {
+  display: grid;
+  min-width: 0;
+  gap: 2px;
+}
+
+.promiseTitle {
+  margin: 0;
+  color: var(--foreground);
+  font-size: var(--text-sm);
+  font-weight: 500;
+  line-height: 20px;
+  text-wrap: pretty;
 }
 
 .command {

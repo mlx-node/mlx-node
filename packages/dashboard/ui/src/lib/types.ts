@@ -1448,6 +1448,8 @@ export interface RuntimeProcessLive {
   host: HostKind;
   version: string;
   port: number;
+  /** This machine: a Mac with an internal battery is a laptop, any other Mac a desktop; null off macOS or from an older engine. */
+  formFactor: 'laptop' | 'desktop' | null;
   /** The switch the host resolved for the paged KV disk cache, not proof of a write; null from an older engine. */
   persistPagedCache: boolean | null;
   /** The per-turn capture limits; null when the cache is off or the engine is older. */

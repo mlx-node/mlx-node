@@ -1070,6 +1070,7 @@ module.exports.getMemorySnapshot = nativeBinding.getMemorySnapshot;
 module.exports.getProfilingData = nativeBinding.getProfilingData;
 module.exports.getRuntimeCapabilities = nativeBinding.getRuntimeCapabilities;
 module.exports.ggufArchitecture = nativeBinding.ggufArchitecture;
+module.exports.hostFormFactor = nativeBinding.hostFormFactor;
 module.exports.isProfilingEnabled = nativeBinding.isProfilingEnabled;
 module.exports.loadProgress = nativeBinding.loadProgress;
 module.exports.memoryGovernorStatus = nativeBinding.memoryGovernorStatus;
