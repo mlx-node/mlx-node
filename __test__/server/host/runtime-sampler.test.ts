@@ -691,6 +691,22 @@ describe('runtime sampler', () => {
     expect(live.coldCapture).toBeNull();
   });
 
+  it('the heartbeat carries the form factor, read once', async () => {
+    const formFactor = vi.fn(() => 'laptop' as const);
+    start([], { formFactor });
+    await landed();
+    expect(readLive().formFactor).toBe('laptop');
+    await run(12_000);
+    expect(readLive().formFactor).toBe('laptop');
+    expect(formFactor).toHaveBeenCalledTimes(1);
+  });
+
+  it('the heartbeat says null when the addon cannot tell', async () => {
+    start([], { formFactor: () => null });
+    await landed();
+    expect(readLive().formFactor).toBeNull();
+  });
+
   it('the heartbeat carries the state cache dir and its limit', async () => {
     const { entry } = fakeBinding();
     start([entry], {

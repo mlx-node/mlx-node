@@ -205,6 +205,7 @@ function process(overrides: Partial<RuntimeProcessLive> = {}): RuntimeProcessLiv
     host: 'serve',
     version: '0.0.0',
     port: 52114,
+    formFactor: 'laptop',
     persistPagedCache: true,
     coldCapture: { blocks: 63_125, ms: 10_000 },
     health: 'ok',

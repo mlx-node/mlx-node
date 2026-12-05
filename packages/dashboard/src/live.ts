@@ -30,6 +30,7 @@ export type EngineStatus =
   | 'stopped';
 export type ProcessStatus = 'running' | 'unresponsive' | 'dead';
 export type RuntimeHealth = 'ok' | 'loading' | 'degraded' | 'error';
+export type HostFormFactor = 'laptop' | 'desktop';
 export type SupervisorState = 'stopped' | 'starting' | 'running' | 'restarting' | 'failed' | 'lying';
 /** `queued`: the model thread works on other requests. `slot`: the scheduler cannot start it yet. `prepare`: its prompt and cache are prepared before the prefill. */
 export type LiveTurnPhase = 'queued' | 'slot' | 'prepare' | 'prefill' | 'decode';
@@ -135,6 +136,8 @@ export interface RuntimeLiveFile {
   host: HostKind;
   version: string;
   port: number;
+  /** This machine: a Mac with an internal battery is a laptop, any other Mac a desktop; null off macOS or from an older engine. */
+  formFactor: HostFormFactor | null;
   /** Whether the engine's model loads see the paged KV disk cache on; null from an engine that does not say. */
   persistPagedCache: boolean | null;
   /** The per-turn capture limits of the disk cache; null when it is off or the engine does not say. */
@@ -247,6 +250,7 @@ function oneOf<T extends string>(value: unknown, allowed: readonly T[]): T | nul
 
 const HOSTS: readonly HostKind[] = ['serve', 'launch', 'desktop', 'embedded'];
 const HEALTH: readonly RuntimeHealth[] = ['ok', 'loading', 'degraded', 'error'];
+const FORM_FACTORS: readonly HostFormFactor[] = ['laptop', 'desktop'];
 const STATES: readonly SupervisorState[] = ['stopped', 'starting', 'running', 'restarting', 'failed', 'lying'];
 const PHASES: readonly LiveTurnPhase[] = ['queued', 'slot', 'prepare', 'prefill', 'decode'];
 const LOAD_PHASES: readonly LiveLoadPhase[] = ['weights', 'kernels'];
@@ -555,6 +559,7 @@ export function parseLiveFile(value: unknown): RuntimeLiveFile | null {
     host,
     version: value.version,
     port,
+    formFactor: oneOf(value.formFactor, FORM_FACTORS),
     persistPagedCache: typeof value.persistPagedCache === 'boolean' ? value.persistPagedCache : null,
     coldCapture: parseColdCapture(value.coldCapture),
     health,

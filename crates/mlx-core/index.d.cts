@@ -5129,6 +5129,13 @@ export interface HarrierConfig {
   vocabSize: number;
 }
 
+/**
+ * Whether this machine is a laptop or a desktop, for the UI's picture of it; `null` when it cannot tell
+ * (every non-macOS host). A Mac is a laptop when it has an internal battery (`AppleSmartBattery`); a UPS is
+ * not one. Read once per process.
+ */
+export declare function hostFormFactor(): 'laptop' | 'desktop' | null;
+
 export interface HyV4FlashContextLimits {
   /** The context the load's admission budgets for. */
   effectiveWindowTokens: number;

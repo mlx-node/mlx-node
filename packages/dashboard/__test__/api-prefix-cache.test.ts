@@ -83,6 +83,7 @@ function heartbeat(
     host: 'serve',
     version: '0.0.21',
     port: 8080,
+    formFactor: 'laptop',
     persistPagedCache: true,
     coldCapture: null,
     stateCache,

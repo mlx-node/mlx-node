@@ -1054,6 +1054,7 @@ export function writeLiveFile(home: string, live: LiveProcess, now: number = Dat
     host: 'desktop',
     version: '0.0.21',
     port: LIVE_PORT,
+    formFactor: 'laptop',
     persistPagedCache: diskCache !== 'off',
     coldCapture,
     stateCache: { dir: null, limitBytes: 32 * GIB },

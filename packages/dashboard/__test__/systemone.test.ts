@@ -129,6 +129,7 @@ function liveWithModels(pid: number, residentNames: string[]): { readNow(): Prom
           host: 'desktop',
           version: '0.0.21',
           port: 8080,
+          formFactor: 'laptop',
           persistPagedCache: true,
           coldCapture: null,
           health: 'ok',

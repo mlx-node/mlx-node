@@ -360,6 +360,7 @@ export function process(overrides: Partial<RuntimeProcessLive> = {}): RuntimePro
     host: 'desktop',
     version: '0.0.21',
     port: 52114,
+    formFactor: 'laptop',
     persistPagedCache: true,
     coldCapture: { blocks: 63_125, ms: 10_000 },
     health: 'ok',

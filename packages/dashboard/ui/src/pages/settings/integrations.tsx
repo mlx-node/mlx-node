@@ -36,6 +36,7 @@ import {
 import { GMAIL } from '../../lib/gmail-strings';
 import { GMAIL_ACCOUNTS_MAX, type GmailAccount, type GmailState, type GmailSwitchesInput } from '../../lib/gmail-types';
 import { SHOW_UNVERIFIED_NOTE, storeText } from '../../lib/gmail-view';
+import { deviceIconKind, useHostFormFactor } from '../../lib/host-form-factor';
 import { INTEGRATIONS } from '../../lib/integrations-strings';
 import {
   type GithubExtra,
@@ -125,7 +126,7 @@ function SwitchRow(props: {
  * What can take mail further has its own place below: Ask before web search, and the note on Work.
  */
 function MailPromise(): ReactElement {
-  const DeviceIcon = hostOs() === 'mac' ? Laptop : Monitor;
+  const DeviceIcon = deviceIconKind(hostOs(), useHostFormFactor()) === 'laptop' ? Laptop : Monitor;
   return (
     <div className={styles.promise} role="note">
       <RouteLine

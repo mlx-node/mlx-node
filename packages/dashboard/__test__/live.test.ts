@@ -34,6 +34,7 @@ function liveFile(pid: number, extra: Partial<WriterLiveFile> = {}): WriterLiveF
     host: 'desktop',
     version: '0.0.21',
     port: 8765,
+    formFactor: 'laptop',
     persistPagedCache: true,
     coldCapture: { blocks: 63_125, ms: 10_000 },
     stateCache: { dir: null, limitBytes: null },
@@ -472,6 +473,15 @@ describe('live: watcher', () => {
     expect(parseLiveFile(liveFile(31, { persistPagedCache: false }))?.persistPagedCache).toBe(false);
     const { persistPagedCache: _omitted, ...older } = liveFile(31);
     expect(parseLiveFile(older)?.persistPagedCache).toBeNull();
+  });
+
+  it('reads the form factor, and null off macOS, from an older engine, or for anything else', () => {
+    expect(parseLiveFile(liveFile(31))?.formFactor).toBe('laptop');
+    expect(parseLiveFile(liveFile(31, { formFactor: 'desktop' }))?.formFactor).toBe('desktop');
+    expect(parseLiveFile(liveFile(31, { formFactor: null }))?.formFactor).toBeNull();
+    const { formFactor: _omitted, ...older } = liveFile(31);
+    expect(parseLiveFile(older)?.formFactor).toBeNull();
+    expect(parseLiveFile({ ...liveFile(31), formFactor: 'tablet' })?.formFactor).toBeNull();
   });
 
   it('reads the capture limit, and null when the cache is off, the engine does not say, or the value is malformed', () => {
