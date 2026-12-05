@@ -3,9 +3,9 @@
  * `{store}` / `{storeShort}` name the platform's secret store; read such strings through `storeText()` in `gmail-view`.
  */
 export const SECRET_STORES = {
-  mac: { store: 'macOS Keychain', storeShort: 'Keychain' },
-  windows: { store: 'Windows Credential Manager', storeShort: 'Credential Manager' },
-  linux: { store: 'system keyring', storeShort: 'Keyring' },
+  mac: { store: 'macOS Keychain', storeShort: 'Keychain', device: 'this Mac' },
+  windows: { store: 'Windows Credential Manager', storeShort: 'Credential Manager', device: 'this PC' },
+  linux: { store: 'system keyring', storeShort: 'Keyring', device: 'this computer' },
 } as const;
 
 export const GMAIL = {
@@ -77,8 +77,8 @@ export const GMAIL = {
   addAccount: 'Add another account',
   accountsFull: 'Portato connects up to {max} Gmail accounts.',
 
-  leavesTitle: 'What leaves this Mac',
-  leavesText: 'Portato has no server. Mail goes only between this Mac and Google. The local model reads it here.',
+  deviceNotice:
+    'Your mail never goes to a Portato server. It goes between {device} and Google, and the local model reads it on {device}.',
   workNotice:
     "While Gmail is on for Work, the Work agent's tools and shell commands can read your mail through Portato. No file holds a Google token; the sign-in stays in the {store}.",
 

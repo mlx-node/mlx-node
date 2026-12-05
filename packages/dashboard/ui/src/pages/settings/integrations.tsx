@@ -118,6 +118,15 @@ function SwitchRow(props: {
   );
 }
 
+function DeviceNotice(): ReactElement {
+  return (
+    <p className={styles.notice}>
+      <Lock size={12} aria-hidden="true" />
+      <span>{storeText(GMAIL.deviceNotice)}</span>
+    </p>
+  );
+}
+
 function WorkNotice(): ReactElement {
   return (
     <p className={styles.notice}>
@@ -460,6 +469,7 @@ function GmailAccounts({ state, slot }: { state: GmailState; slot: GmailSlot | n
           disabled={pending !== null || state.status !== 'connected'}
           onChange={(askBeforeWeb) => write({ askBeforeWeb })}
         />
+        <DeviceNotice />
         <WorkNotice />
       </div>
     </>
