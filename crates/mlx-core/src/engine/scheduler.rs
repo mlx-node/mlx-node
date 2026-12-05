@@ -1104,6 +1104,21 @@ impl<P, Exclusive, Barrier> Scheduler<P, Exclusive, Barrier> {
         }
     }
 
+    #[cfg(test)]
+    pub fn set_decode_share_for_test(&mut self, decode_share: f64) {
+        if let PrefillUnit::Measured {
+            decode_share: share,
+            decode_debt_ms,
+            ..
+        } = &mut self.prefill
+        {
+            *share = decode_share;
+            if decode_share == 0.0 {
+                *decode_debt_ms = 0.0;
+            }
+        }
+    }
+
     fn take_order(&mut self) -> u64 {
         let order = self.next_order;
         self.next_order = self.next_order.saturating_add(1);
