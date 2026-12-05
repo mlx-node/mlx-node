@@ -406,6 +406,9 @@ describe('rules of the page', () => {
       }) as unknown as ProvidersResponse;
     expect(workKeyProviders(host, list(true))).toEqual(['brave', 'firecrawl']);
     expect(workKeyProviders(host, list(false))).toEqual(['brave']);
+    const keyless = { ...host, search: 'duckduckgo' as const, fetch: 'direct' as const };
+    expect(workKeyProviders(keyless, null)).toEqual([]);
+    expect(keySentence(workKeyProviders(keyless, null), 'auto')).toBeNull();
     expect(keySentence([], 'auto')).toBeNull();
     expect(keySentence([], 'bypass')).toBeNull();
     expect(keySentence(['exa'], 'auto')).toBe(fill(P.auto.key, { provider: 'Exa' }));
@@ -2287,6 +2290,13 @@ describe('the New Work screen: a mode picked before the first message', () => {
     };
     expect(await hero(true)).toContain(CHAT.workKeyNotice);
     expect(await hero(false)).not.toContain(CHAT.workKeyNotice);
+    await open('/chat?mode=work', (text) => text.includes(CHAT.heroWorkNoneTitle), {
+      host: {
+        ...READY_CHAT_HOST,
+        providers: { ...READY_CHAT_HOST.providers, search: 'duckduckgo', fetch: 'direct' as const },
+      },
+    });
+    expect(page!.text()).not.toContain(CHAT.workKeyNotice);
   });
 
   it('the tools row once a folder is chosen: the +, the picker, the mode chip', async () => {
@@ -2343,6 +2353,7 @@ describe('the New Work screen: a mode picked before the first message', () => {
     await waitFor(() => shown(ok).includes(skills));
     const list = byRole(ok, 'menu', CHAT.webSearch)!;
     expect(allByRole(list, 'menuitemradio').map((row) => row.getAttribute('data-label'))).toEqual([
+      'duckduckgo',
       'exa',
       'deepseek',
       'brave',

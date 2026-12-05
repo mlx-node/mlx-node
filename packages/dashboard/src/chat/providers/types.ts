@@ -1,7 +1,9 @@
 /** Wire shapes of the web search provider settings. The SPA keeps a copy (`ui/src/lib/providers-types.ts`), pinned equal by type. */
 
-export type SearchProviderId = 'exa' | 'deepseek' | 'brave';
+export type SearchProviderId = 'duckduckgo' | 'exa' | 'deepseek' | 'brave';
 export type ProviderId = SearchProviderId | 'firecrawl';
+export type KeyedProviderId = Exclude<ProviderId, 'duckduckgo'>;
+export type FetchProviderId = KeyedProviderId | 'direct';
 export type KeyCheck = 'ok' | 'unverified' | 'rejected' | 'no-credit';
 
 /** What a key check reported, in memory only: numbers and 3-letter currency codes, never provider text. */
@@ -16,7 +18,9 @@ export interface ProviderFacts {
 export interface ProviderState {
   id: ProviderId;
   role: 'search' | 'crawl';
-  /** A key is in the Keychain (from the key cache). */
+  /** Whether this provider needs a Keychain secret. */
+  auth: 'key' | 'none';
+  /** A key is in the Keychain, or the provider is keyless. */
   configured: boolean;
   check: KeyCheck | null;
   /** Epoch ms. */
@@ -40,8 +44,8 @@ export interface ProvidersResponse {
   /** Independent of `search`. */
   firecrawl: boolean;
   /** What `web_fetch` uses now. */
-  fetch: ProviderId | null;
-  /** Always four, fixed order exa, deepseek, brave, firecrawl. */
+  fetch: FetchProviderId | null;
+  /** Fixed order: DuckDuckGo, Exa, DeepSeek, Brave, Firecrawl. */
   providers: ProviderState[];
   chatSkill: { installed: boolean };
   keychain: 'ok' | 'unavailable';

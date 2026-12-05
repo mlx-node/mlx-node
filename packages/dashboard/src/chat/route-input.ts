@@ -872,7 +872,7 @@ export function providerSelectionInput(body: unknown): ProviderSelectionInput {
   const input: ProviderSelectionInput = {};
   if (Object.hasOwn(record, 'search')) {
     if (record.search !== null && !isSearchProviderId(record.search)) {
-      throw bad('Field "search" must be "exa", "deepseek", "brave" or null.');
+      throw bad('Field "search" must be "duckduckgo", "exa", "deepseek", "brave" or null.');
     }
     input.search = record.search;
   }

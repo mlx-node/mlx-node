@@ -1,13 +1,15 @@
 /**
- * Outbound HTTPS to the four provider APIs, for the web tools and for key validation. A request goes only to the
- * origin it was built on, and that origin is one of the four provider hosts over `https` on the default port (or a
+ * Outbound HTTPS to the provider APIs, for the web tools and for provider validation. A request goes only to the
+ * origin it was built on, and that origin is one of the provider hosts over `https` on the default port (or a
  * loopback `http` origin a test or the dev harness passed in). No redirect is followed, the body read stops at 2 MiB,
  * and every failure is a code: no error text, header or body of a provider is ever passed on.
  */
 
-import type { WebErrorCode, WebFetchProvider } from './result-text.js';
+import { fetchDirectText, type DirectLookup, nodeDirectText } from './direct-transport.js';
+import type { WebErrorCode, WebSearchProvider } from './result-text.js';
 
-export const PROVIDER_ORIGINS: Readonly<Record<WebFetchProvider, string>> = {
+export const PROVIDER_ORIGINS: Readonly<Record<WebSearchProvider | 'firecrawl', string>> = {
+  duckduckgo: 'https://html.duckduckgo.com',
   exa: 'https://api.exa.ai',
   deepseek: 'https://api.deepseek.com',
   brave: 'https://api.search.brave.com',
@@ -15,6 +17,7 @@ export const PROVIDER_ORIGINS: Readonly<Record<WebFetchProvider, string>> = {
 };
 
 const PROVIDER_HOSTS: readonly string[] = [
+  'html.duckduckgo.com',
   'api.exa.ai',
   'api.deepseek.com',
   'api.search.brave.com',
@@ -41,6 +44,8 @@ export interface AdapterContext {
   fetch: typeof fetch;
   now: () => number;
   keys: readonly string[];
+  /** Explicit test injection; production direct reads use the DNS-validating node transport. */
+  directRequest?: (request: { url: URL; timeoutMs: number }) => Promise<HttpTextReply>;
 }
 
 /** `http://127.0.0.1:<port>`, `http://localhost:<port>` or `http://[::1]:<port>`, with nothing after the origin. */
@@ -86,6 +91,15 @@ export type HttpReply =
   | { kind: 'response'; status: number; json: unknown; parsed: boolean }
   | { kind: 'failed'; code: 'timeout' | 'offline' | 'provider-error' };
 
+export type HttpTextReply =
+  | { kind: 'response'; status: number; text: string; contentType: string }
+  | { kind: 'failed'; code: 'timeout' | 'offline' | 'provider-error' | 'blocked' };
+
+export interface HttpTextRequest extends Omit<HttpRequest, 'body'> {
+  headers?: Readonly<Record<string, string>>;
+  body?: string;
+}
+
 async function readCapped(response: Response, limit: number): Promise<Buffer | null> {
   const body = response.body;
   if (body === null) return Buffer.alloc(0);
@@ -105,8 +119,12 @@ async function readCapped(response: Response, limit: number): Promise<Buffer | n
   return Buffer.concat(parts, size);
 }
 
-/** One JSON request to a provider. Never throws. */
-export async function httpJson(request: HttpRequest): Promise<HttpReply> {
+async function httpBody(
+  request: HttpTextRequest,
+): Promise<
+  | { kind: 'response'; status: number; data: Buffer }
+  | { kind: 'failed'; code: 'timeout' | 'offline' | 'provider-error' }
+> {
   let url: URL;
   try {
     url = new URL(request.path, request.baseUrl);
@@ -115,8 +133,6 @@ export async function httpJson(request: HttpRequest): Promise<HttpReply> {
     return { kind: 'failed', code: 'provider-error' };
   }
   if (!targetAllowed(url, request.baseUrl)) return { kind: 'failed', code: 'provider-error' };
-  const headers: Record<string, string> = { ...request.auth, Accept: 'application/json', 'User-Agent': USER_AGENT };
-  if (request.body !== undefined) headers['Content-Type'] = 'application/json';
   const controller = new AbortController();
   let timedOut = false;
   const timer = setTimeout(() => {
@@ -128,8 +144,8 @@ export async function httpJson(request: HttpRequest): Promise<HttpReply> {
     try {
       response = await request.fetch(url, {
         method: request.method,
-        headers,
-        body: request.body === undefined ? undefined : JSON.stringify(request.body),
+        headers: { ...request.auth, ...request.headers },
+        body: request.body,
         redirect: 'manual',
         signal: controller.signal,
       });
@@ -150,14 +166,36 @@ export async function httpJson(request: HttpRequest): Promise<HttpReply> {
       controller.abort();
       return { kind: 'failed', code: 'provider-error' };
     }
-    try {
-      return { kind: 'response', status: response.status, json: JSON.parse(data.toString('utf8')), parsed: true };
-    } catch {
-      return { kind: 'response', status: response.status, json: undefined, parsed: false };
-    }
+    return { kind: 'response', status: response.status, data };
   } finally {
     clearTimeout(timer);
   }
+}
+
+/** One JSON request to a provider. Never throws. */
+export async function httpJson(request: HttpRequest): Promise<HttpReply> {
+  const headers: Record<string, string> = { Accept: 'application/json', 'User-Agent': USER_AGENT };
+  if (request.body !== undefined) headers['Content-Type'] = 'application/json';
+  const reply = await httpBody({
+    ...request,
+    headers,
+    body: request.body === undefined ? undefined : JSON.stringify(request.body),
+  });
+  if (reply.kind === 'failed') return reply;
+  const text = reply.data.toString('utf8');
+  try {
+    return { kind: 'response', status: reply.status, json: JSON.parse(text), parsed: true };
+  } catch {
+    return { kind: 'response', status: reply.status, json: undefined, parsed: false };
+  }
+}
+
+/** One request with caller-selected headers and a string body, using the same capped transport as `httpJson`. */
+export async function httpText(request: HttpTextRequest): Promise<HttpTextReply> {
+  const reply = await httpBody(request);
+  return reply.kind === 'failed'
+    ? reply
+    : { kind: 'response', status: reply.status, text: reply.data.toString('utf8'), contentType: '' };
 }
 
 /** The web tool code of a status that is not 2xx. */
@@ -184,6 +222,30 @@ export function providerJson(reply: HttpReply, override?: (status: number) => We
   const json = record(reply.json);
   if (!reply.parsed || json === null) return { ok: false, code: 'provider-error' };
   return { ok: true, json };
+}
+
+/**
+ * A direct approved URL, not a provider API endpoint. No redirect is followed. Node requests resolve and validate
+ * every DNS answer and pin the connection to those answers. `fetch` is accepted only for existing adapter fakes.
+ */
+export async function httpDirectText(request: {
+  fetch?: typeof fetch;
+  url: URL;
+  timeoutMs: number;
+  lookup?: DirectLookup;
+  /** Test-only socket mapping after a validated public DNS response. */
+  dialAddress?: string;
+}): Promise<HttpTextReply> {
+  if (request.url.protocol !== 'http:' && request.url.protocol !== 'https:') return { kind: 'failed', code: 'blocked' };
+  if (request.url.username !== '' || request.url.password !== '') return { kind: 'failed', code: 'blocked' };
+  return request.fetch === undefined
+    ? nodeDirectText({
+        url: request.url,
+        timeoutMs: request.timeoutMs,
+        lookup: request.lookup,
+        dialAddress: request.dialAddress,
+      })
+    : fetchDirectText({ fetch: request.fetch, url: request.url, timeoutMs: request.timeoutMs });
 }
 
 export function record(value: unknown): Record<string, unknown> | null {

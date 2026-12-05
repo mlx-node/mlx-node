@@ -120,10 +120,12 @@ export async function ensureChatDirs(paths: ChatPaths): Promise<void> {
   }
 }
 
-/** Creates the Work agent's process folder with mode 0700 before every Work agent start. */
+/** Creates the Work agent's process folder and the keyless web tools' private ledger directory before every start. */
 export async function ensureWorkProcessDir(paths: ChatPaths): Promise<void> {
-  await mkdir(paths.workProcess, { recursive: true, mode: 0o700 });
-  await chmod(paths.workProcess, 0o700);
+  for (const dir of [paths.workProcess, paths.webLedger]) {
+    await mkdir(dir, { recursive: true, mode: 0o700 });
+    await chmod(dir, 0o700);
+  }
 }
 
 /** Writes the Work guard plugin (`plugin.json`, plus `ask.cmd` on Windows) before every Work agent start; a failure stops the start. */

@@ -53,9 +53,9 @@ export interface GuardInput {
   reply: SessionReplyFacts;
   /** null when `_x.ai/session/info` failed or had another shape. */
   info: SessionInfoFacts | null;
-  /** `_x.ai/mcp/server_status … status: "ready"` was seen for every server of this session (Chat only). */
+  /** `_x.ai/mcp/server_status … status: "ready"` was seen for every server of this session. */
   mcpReady: boolean;
-  /** Chat: the MCP servers the session was given (`mlx_web`, plus `mlx_gmail` while Gmail is on). Default 1. */
+  /** The MCP servers the session was given. Default: Chat's `mlx_web`. */
   mcpServers?: number;
   requestedModelId: string;
   /** realpath of the requested cwd. */

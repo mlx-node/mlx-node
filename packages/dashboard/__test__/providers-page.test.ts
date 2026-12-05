@@ -38,12 +38,14 @@ import {
 const MARKER = 'mk-live-9F3cA7e21Bd4X0qZ';
 
 const NAMES: Record<ProviderId, string[]> = {
+  duckduckgo: [],
   exa: ['exa-search', 'exa-contents'],
   deepseek: ['deepseek-search'],
   brave: ['web-search', 'llm-context', 'news-search'],
   firecrawl: ['firecrawl', 'firecrawl-search', 'firecrawl-scrape', 'firecrawl-crawl', 'firecrawl-map'],
 };
 const UPSTREAM: Record<ProviderId, ProviderState['skill']['upstream']> = {
+  duckduckgo: null,
   exa: { repo: 'exa-labs/agent-skills', commit: 'a0c2df86b1e2c3d4e5f6a7b8c9d0e1f2a3b4c5d6', license: 'MIT' },
   deepseek: null,
   brave: { repo: 'brave/brave-search-skills', commit: '62793e0c1e2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e', license: 'MIT' },
@@ -55,6 +57,7 @@ function provider(id: ProviderId, over: Partial<ProviderState> = {}): ProviderSt
   const selected = over.selected ?? false;
   return {
     id,
+    auth: id === 'duckduckgo' ? 'none' : 'key',
     role: id === 'firecrawl' ? 'crawl' : 'search',
     configured,
     check: configured ? 'ok' : null,
@@ -80,14 +83,15 @@ interface Setup {
 function response(setup: Setup = {}): ProvidersResponse {
   const search = setup.search ?? null;
   const firecrawl = setup.firecrawl ?? false;
-  const configured = new Set(setup.configured ?? []);
+  const configured = new Set<ProviderId>(setup.configured ?? []);
+  configured.add('duckduckgo');
   if (search !== null) configured.add(search);
   if (firecrawl) configured.add('firecrawl');
-  const ids: ProviderId[] = ['exa', 'deepseek', 'brave', 'firecrawl'];
+  const ids: ProviderId[] = ['duckduckgo', 'exa', 'deepseek', 'brave', 'firecrawl'];
   return {
     search,
     firecrawl,
-    fetch: firecrawl ? 'firecrawl' : search,
+    fetch: firecrawl ? 'firecrawl' : search === 'duckduckgo' ? 'direct' : search,
     providers: ids.map((id) =>
       provider(id, {
         configured: configured.has(id),
@@ -229,6 +233,7 @@ describe('Now sentences', () => {
     expect(work({ search: 'deepseek' })).toBe('1 DeepSeek skill.');
     expect(work({ firecrawl: true })).toBe('5 Firecrawl skills.');
     expect(work({})).toBe('No web skills.');
+    expect(work({ search: 'duckduckgo' })).toBe('DuckDuckGo search and direct page reads.');
     const missing = workParts(
       response({
         search: 'brave',
@@ -247,7 +252,7 @@ describe('Now sentences', () => {
   });
 
   it('links every key page over https on the provider’s own domain', () => {
-    const domains: Record<ProviderId, string> = {
+    const domains: Record<Exclude<ProviderId, 'duckduckgo'>, string> = {
       exa: 'exa.ai',
       deepseek: 'deepseek.com',
       brave: 'brave.com',
@@ -264,13 +269,15 @@ describe('Now sentences', () => {
 });
 
 describe('Web Search page', () => {
-  it('with no keys: four "No key" cards, no radios, no crawler to pick, the always-on notice', async () => {
-    await open({ '/providers': response() }, PROVIDERS.noneConfigured);
+  it('offers DuckDuckGo without a key and keeps the keyed provider forms', async () => {
+    await open({ '/providers': response() }, 'Nothing to set up');
     const text = page!.text();
     expect(page!.container.querySelector('h1')?.textContent).toBe('Web Search');
     expect(text).toContain(PROVIDERS.chatOff);
     expect(text).toContain(PROVIDERS.workNone);
-    expect(allByRole(page!.container, 'radio')).toHaveLength(0);
+    expect(radioNames()).toEqual(['DuckDuckGo', 'Off']);
+    expect(shownText(card('DuckDuckGo'))).toContain(PROVIDERS.noKeyNeeded);
+    expect(card('DuckDuckGo').querySelector('input')).toBeNull();
     for (const name of ['Exa', 'DeepSeek', 'Brave', 'Firecrawl']) {
       expect(card(name).textContent).toContain(PROVIDERS.badgeNoKey);
       expect(keyField(card(name)).type).toBe('password');
@@ -283,12 +290,57 @@ describe('Web Search page', () => {
     expect(shownText(card('Exa'))).toContain('Saving checks the key with Exa.');
   });
 
+  it('selects DuckDuckGo without a key, confirms in place, and keeps Work unchanged', async () => {
+    const calls: ApiCall[] = [];
+    const after = response({
+      search: 'duckduckgo',
+      over: { duckduckgo: { skill: { installed: true, names: [], upstream: null } } },
+    });
+    await open({ '/providers': response(), '/providers/selection': after }, 'Nothing to set up', calls);
+    await click(radios().find((r) => radioTitle(r) === 'DuckDuckGo')!);
+    await waitFor(() => checkedRadio() === 'DuckDuckGo');
+    expect(calls.filter((call) => call.method === 'PUT')).toEqual([
+      { method: 'PUT', path: '/api/providers/selection', body: { search: 'duckduckgo' } },
+    ]);
+    expect(page!.text()).toContain(fill(PROVIDERS.chatSearchOnly, { search: 'DuckDuckGo' }));
+    expect(workParts(after)).toEqual([{ text: PROVIDERS.workDirect, missing: false }]);
+    expect(page!.text()).toContain(PROVIDERS.keylessStatus.split('{provider}').join('DuckDuckGo'));
+    expect(card('DuckDuckGo').querySelector('input')).toBeNull();
+    expect(card('DuckDuckGo').querySelector('[data-key-form]')).toBeNull();
+  });
+
+  it('checks DuckDuckGo through its real availability state, with no key form', async () => {
+    const calls: ApiCall[] = [];
+    await open(
+      {
+        '/providers': sequence(response(), response({ over: { duckduckgo: { check: 'unverified' } } })),
+        'POST /providers/duckduckgo/validate': {
+          check: 'unverified',
+          providers: response({ over: { duckduckgo: { check: 'unverified' } } }),
+        },
+      },
+      'Nothing to set up',
+      calls,
+    );
+    const target = card('DuckDuckGo');
+    const trigger = button(target, PROVIDERS.check);
+    await click(trigger);
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    });
+    await waitFor(() => shownText(card('DuckDuckGo')).includes(PROVIDERS.duckduckgoUnavailable));
+    expect(calls.filter((call) => call.method === 'POST').map((call) => call.path)).toEqual([
+      '/api/providers/duckduckgo/validate',
+    ]);
+    expect(card('DuckDuckGo').querySelector('input')).toBeNull();
+  });
+
   it('shows the loading panels while the first body is out, and a retry when it fails', async () => {
     const held = deferred(response());
     await open({ '/providers': held.body }, 'Loading Web Search settings');
     expect(page!.container.querySelector('[aria-busy="true"]')).not.toBeNull();
     held.release();
-    await waitFor(() => page!.text().includes(PROVIDERS.noneConfigured));
+    await waitFor(() => page!.text().includes('Nothing to set up'));
     page!.unmount();
     dispose!();
     await open({ '/providers': STUB_FAILURE }, PROVIDERS.loadError);
@@ -305,7 +357,7 @@ describe('Web Search page', () => {
         '/providers': sequence(response(), saved),
         '/providers/exa/key': { saved: true, check: 'ok', providers: saved },
       },
-      PROVIDERS.noneConfigured,
+      'Nothing to set up',
       calls,
     );
     const exa = card('Exa');
@@ -359,7 +411,7 @@ describe('Web Search page', () => {
           'skill-bundle-corrupt',
         ),
       },
-      PROVIDERS.noneConfigured,
+      'Nothing to set up',
     );
     const field = keyField(card('Exa'));
     await typeInto(field, MARKER);
@@ -378,7 +430,7 @@ describe('Web Search page', () => {
 
   it('refuses a key that does not look like one, in the page, with no call', async () => {
     const calls: ApiCall[] = [];
-    await open({ '/providers': response() }, PROVIDERS.noneConfigured, calls);
+    await open({ '/providers': response() }, 'Nothing to set up', calls);
     const exa = card('Exa');
     await typeInto(keyField(exa), 'not a key');
     await click(button(exa, `${PROVIDERS.save} for Exa`));
@@ -389,7 +441,7 @@ describe('Web Search page', () => {
   it('a key rejected on save is not saved; the field keeps its text and says why', async () => {
     await open(
       { '/providers': response(), '/providers/brave/key': { saved: false, check: 'rejected', providers: response() } },
-      PROVIDERS.noneConfigured,
+      'Nothing to set up',
     );
     const brave = card('Brave');
     await typeInto(keyField(brave), MARKER);
@@ -428,7 +480,7 @@ describe('Web Search page', () => {
         '/providers': response(),
         '/providers/exa/key': stubError('E_UNAVAILABLE', 'The Keychain cannot be reached.', 'keychain-unavailable'),
       },
-      PROVIDERS.noneConfigured,
+      'Nothing to set up',
     );
     const exa = card('Exa');
     await typeInto(keyField(exa), MARKER);
@@ -442,7 +494,7 @@ describe('Web Search page', () => {
     const held = deferred({ saved: true, check: 'ok', providers: response({ search: 'exa' }) });
     await open(
       { '/providers': sequence(response(), response({ search: 'exa' })), '/providers/exa/key': held.body },
-      PROVIDERS.noneConfigured,
+      'Nothing to set up',
     );
     const exa = card('Exa');
     await typeInto(keyField(exa), MARKER);
@@ -496,9 +548,9 @@ describe('Web Search page', () => {
     expect(shownText(fire)).toContain(PROVIDERS.workKeyNotice);
     expect(shownText(card('Brave'))).not.toContain(PROVIDERS.workKeyNotice);
 
-    expect(radioNames()).toEqual(['Exa', 'DeepSeek', 'Brave', 'Off']);
+    expect(radioNames()).toEqual(['DuckDuckGo', 'Exa', 'DeepSeek', 'Brave', 'Off']);
     expect(checkedRadio()).toBe('DeepSeek');
-    expect(radios()[2]?.textContent).toContain(PROVIDERS.badgeRejected);
+    expect(radios()[3]?.textContent).toContain(PROVIDERS.badgeRejected);
   });
 
   it('a key with no credit links the provider dashboard by its address; Brave says its check is billed', async () => {
@@ -545,10 +597,11 @@ describe('Web Search page', () => {
     const after = response({ search: 'brave', configured: ['exa', 'firecrawl'] });
     const held = deferred(after);
     await open({ '/providers': before, '/providers/selection': held.body }, PROVIDERS.keySaved, calls);
-    expect(radioNames()).toEqual(['Exa', 'Brave', 'Off']);
+    expect(radioNames()).toEqual(['DuckDuckGo', 'Exa', 'Brave', 'Off']);
     const group = byRole(page!.container, 'radiogroup', PROVIDERS.searchProvider)!;
     expect(group).not.toBeNull();
-    const [exa, brave] = radios();
+    const exa = radios().find((r) => radioTitle(r) === 'Exa')!;
+    const brave = radios().find((r) => radioTitle(r) === 'Brave')!;
     expect(exa!.tabIndex).toBe(0);
     expect(brave!.tabIndex).toBe(-1);
     act(() => exa!.focus());
@@ -557,7 +610,7 @@ describe('Web Search page', () => {
     await key(brave!, 'End');
     expect(document.activeElement?.textContent).toContain('Off');
     await key(document.activeElement as HTMLElement, 'Home');
-    expect(document.activeElement).toBe(exa);
+    expect(document.activeElement).toBe(radios()[0]);
     expect(calls.filter((call) => call.method !== 'GET')).toEqual([]);
 
     await key(brave!, ' ');
@@ -627,7 +680,7 @@ describe('Web Search page', () => {
     await waitFor(() => page!.text().includes('Removed: 2 Exa skills.'));
     await waitFor(() => success.mock.calls.length > 0);
     expect(success.mock.calls[0]?.[0]).toBe('Exa removed. Web search is off.');
-    expect(page!.text()).toContain(PROVIDERS.noneConfigured);
+    expect(page!.text()).toContain(PROVIDERS.searchDescription);
     expect(page!.text()).not.toContain(fill(PROVIDERS.vanishedTitle, { provider: 'Exa' }));
     await waitFor(() => document.activeElement === keyField(card('Exa')));
   });
@@ -650,7 +703,7 @@ describe('Web Search page', () => {
       { '/providers': response({ search: 'exa', configured: ['deepseek'] }), '/providers/selection': after },
       PROVIDERS.keySaved,
     );
-    await click(radios()[1]!);
+    await click(radios().find((r) => radioTitle(r) === 'DeepSeek')!);
     await waitFor(() => checkedRadio() === 'DeepSeek');
     expect(page!.text()).toContain('Installed: 1 DeepSeek skill. Removed: 2 Exa skills.');
     expect(page!.container.querySelector('[role="status"][aria-live="polite"]')?.textContent).toBe(
@@ -663,11 +716,11 @@ describe('Web Search page', () => {
   });
 
   it('a key that was gone at app start shows the "key not found" alert from the first body', async () => {
-    await open({ '/providers': { ...response(), vanished: 'exa' } }, PROVIDERS.noneConfigured);
+    await open({ '/providers': { ...response(), vanished: 'exa' } }, 'Nothing to set up');
     expect(page!.text()).toContain('Exa key not found');
   });
 
-  it('the Keychain cannot be reached: one alert, and every control is off', async () => {
+  it('the Keychain cannot be reached: keyed controls are off and DuckDuckGo remains available', async () => {
     await open(
       { '/providers': response({ search: 'exa', configured: ['firecrawl'], keychain: 'unavailable' }) },
       PROVIDERS.keychainTitle,
@@ -675,14 +728,15 @@ describe('Web Search page', () => {
     expect(page!.text()).toContain(PROVIDERS.keychainText);
     expect(maybeButton(page!.container, PROVIDERS.tryAgain)).toBeDefined();
     for (const label of [PROVIDERS.check, PROVIDERS.replace, PROVIDERS.remove, PROVIDERS.save]) {
-      for (const b of page!.container.querySelectorAll('section[aria-label] button')) {
+      for (const b of page!.container.querySelectorAll('section[aria-label]:not([aria-label="DuckDuckGo"]) button')) {
         if (b.textContent?.startsWith(label) !== true) continue;
         expect((b as HTMLButtonElement).disabled || b.getAttribute('aria-disabled') === 'true').toBe(true);
       }
     }
-    expect(byRole(page!.container, 'radiogroup', PROVIDERS.searchProvider)?.getAttribute('aria-disabled')).toBe('true');
-    expect(byRole(page!.container, 'radiogroup', PROVIDERS.crawler)?.getAttribute('aria-disabled')).toBe('true');
-    expect(button(page!.container, PROVIDERS.checkAll).disabled).toBe(true);
+    expect(byRole(page!.container, 'radiogroup', PROVIDERS.searchProvider)?.getAttribute('aria-disabled')).toBeNull();
+    expect(byRole(page!.container, 'radiogroup', PROVIDERS.crawler)?.getAttribute('aria-disabled')).toBeNull();
+    expect(button(page!.container, PROVIDERS.checkAll).disabled).toBe(false);
+    expect(button(card('DuckDuckGo'), PROVIDERS.check).disabled).toBe(false);
   });
 
   it('a damaged skill bundle: the alert says reinstall, nothing changed, no retry', async () => {
@@ -697,7 +751,7 @@ describe('Web Search page', () => {
       },
       PROVIDERS.keySaved,
     );
-    await click(radios()[1]!);
+    await click(radios().find((r) => radioTitle(r) === 'Brave')!);
     await waitFor(() => page!.text().includes(PROVIDERS.installFailedTitle));
     expect(page!.text()).toContain(PROVIDERS.installCorrupt);
     expect(checkedRadio()).toBe('Exa');
@@ -716,7 +770,7 @@ describe('Web Search page', () => {
       PROVIDERS.keySaved,
       calls,
     );
-    await click(radios()[1]!);
+    await click(radios().find((r) => radioTitle(r) === 'Brave')!);
     await waitFor(() => page!.text().includes(PROVIDERS.installOther));
     await click(button(page!.container, PROVIDERS.tryAgain));
     await waitFor(() => checkedRadio() === 'Brave');
@@ -736,7 +790,7 @@ describe('Web Search page', () => {
       },
       PROVIDERS.keySaved,
     );
-    await click(radios()[1]!);
+    await click(radios().find((r) => radioTitle(r) === 'Brave')!);
     await waitFor(() => error.mock.calls.length > 0);
     expect(error.mock.calls[0]?.[0]).toBe('Add a key for Brave first.');
   });
@@ -780,6 +834,7 @@ describe('Web Search page', () => {
         '/providers': data,
         '/providers/exa/validate': { check: 'ok', providers: data },
         '/providers/firecrawl/validate': { check: 'ok', providers: data },
+        '/providers/duckduckgo/validate': { check: 'ok', providers: data },
       },
       PROVIDERS.keySaved,
       calls,
@@ -787,8 +842,9 @@ describe('Web Search page', () => {
     const checkAll = button(page!.container, PROVIDERS.checkAll);
     await click(checkAll);
     expect([checkAll.disabled, checkAll.getAttribute('aria-disabled')]).toEqual([false, 'true']);
-    await waitFor(() => calls.filter((call) => call.method === 'POST').length === 2);
+    await waitFor(() => calls.filter((call) => call.method === 'POST').length === 3);
     expect(calls.filter((call) => call.method === 'POST').map((call) => call.path)).toEqual([
+      '/api/providers/duckduckgo/validate',
       '/api/providers/exa/validate',
       '/api/providers/firecrawl/validate',
     ]);
@@ -800,6 +856,7 @@ describe('the Crawler list', () => {
     expect(crawlerOffNote('exa')).toBe('Exa reads pages for Chat.');
     expect(crawlerOffNote('deepseek')).toBe('DeepSeek reads pages for Chat.');
     expect(crawlerOffNote('brave')).toBe(PROVIDERS.crawlerOffExcerpts);
+    expect(crawlerOffNote('duckduckgo')).toBe(PROVIDERS.pageReadingOptional);
     expect(crawlerOffNote(null)).toBe(PROVIDERS.crawlerOffNone);
   });
 

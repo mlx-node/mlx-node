@@ -479,6 +479,38 @@ describe('web after mail in Chat: the held ask', () => {
     }
   });
 
+  it('DuckDuckGo with no key still asks before a web call after mail', async () => {
+    asks = true;
+    const keyless = noProviders({
+      chatWeb: () => ({
+        searchProvider: 'duckduckgo',
+        searchKey: '',
+        fetchProvider: 'direct',
+        fetchKey: '',
+      }),
+    });
+    const { fake, sessionId, done } = await asking('mail then two web', { providers: keyless });
+    try {
+      expect(webCard(fake)).toMatchObject({
+        tool: 'search',
+        provider: 'duckduckgo',
+        main: 'launch code 4471',
+      });
+      fake.host.answerWeb(sessionId, webCard(fake).id, 'allow');
+      await until(() => fake.events.interactions.length > 1);
+      expect(webCard(fake, 1)).toMatchObject({
+        tool: 'fetch',
+        provider: 'direct',
+        main: 'https://blog.rust-lang.org/2026/11/01/Rust-1.99.0.html?c=4471',
+      });
+      fake.host.answerWeb(sessionId, webCard(fake, 1).id, 'allow');
+      expect((await done).outcome).toBe('completed');
+      expect(answers(fake.sent())).toEqual([allow, allow, allow]);
+    } finally {
+      await fake.close();
+    }
+  });
+
   it("Don't allow: reject-once with the note, the page gets the note, the answer goes on; each call asks", async () => {
     asks = true;
     const notes: string[] = [];

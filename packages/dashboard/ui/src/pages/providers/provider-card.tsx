@@ -1,11 +1,10 @@
-import { ExternalLink, Info, TriangleAlert } from 'lucide-react';
+import { Check, ExternalLink, Info, TriangleAlert } from 'lucide-react';
 import { type ReactElement, useEffect, useRef, useState } from 'react';
 
 import { ProviderMark } from '../../components/arc-x/brand-mark/brand-mark';
 import { ConfirmPopover } from '../../components/arc-x/confirm-popover/confirm-popover';
 import { LiveLabel } from '../../components/arc-x/live-label/live-label';
 import { MorphLoader } from '../../components/arc-x/morph-loader/morph-loader';
-import { Panel } from '../../components/arc-x/panel/panel';
 import { Rule } from '../../components/arc-x/rule/rule';
 import { SecretField } from '../../components/arc-x/secret-field/secret-field';
 import { SwapCell } from '../../components/arc-x/swap-cell/swap-cell';
@@ -33,14 +32,11 @@ export interface ProviderCardProps {
   checking: boolean;
   /** Another change is in flight, or the Keychain is down. */
   locked: boolean;
+  onCheck: () => void | Promise<void>;
   /** Why the controls are off, when the Keychain is down. */
   lockedReason?: string;
-  /**
-   * Save a typed key. Resolves to null when it was saved, else to the field error to show. The caller sends the key in
-   * one request and keeps no copy.
-   */
+  /** Resolves to null when the key was saved, else to the field error. */
   onSave: (key: string) => Promise<string | null>;
-  onCheck: () => void;
   /** Rejects with an Error whose message is fixed text. */
   onRemove: () => Promise<void>;
   onRemoved: () => void;
@@ -57,6 +53,12 @@ function StatusBadge({ provider, checking }: { provider: ProviderState; checking
     );
   }
   if (state === 'no-key') return <Badge outline>{PROVIDERS.badgeNoKey}</Badge>;
+  if (state === 'ready')
+    return (
+      <Badge tone="success" dot>
+        {PROVIDERS.noKeyNeeded}
+      </Badge>
+    );
   if (state === 'valid')
     return (
       <Badge tone="success" dot>
@@ -82,10 +84,81 @@ function StatusBadge({ provider, checking }: { provider: ProviderState; checking
   );
 }
 
-/** The label column of a card: the key form, the key row and the skills row line up on it at every width. */
-const LABEL_GRID = 'grid items-start gap-x-4 gap-y-2 grid-cols-[6rem_minmax(0,1fr)]';
+/** The key content starts beneath the role badges: 172px plus the heading's 8px gap. */
+const LABEL_GRID = 'grid items-start gap-x-2 gap-y-2 grid-cols-[180px_minmax(0,1fr)]';
+const PROVIDER_SECTION = 'grid gap-3 border-b border-subtle pb-5 last:border-b-0 last:pb-0';
 
-/** One provider: its key (entered, saved, checked, replaced, removed), its skills and what reaches Work. */
+function ProviderHeading({ provider, checking }: { provider: ProviderState; checking: boolean }): ReactElement {
+  const keyless = provider.auth === 'none';
+  return (
+    <div className="grid gap-1">
+      <div className="flex min-w-0 flex-wrap items-center gap-2">
+        <div className="flex w-[172px] shrink-0 items-center gap-2">
+          <ProviderMark id={provider.id} size={20} />
+          <h3 className="m-0 text-strong font-medium text-foreground">{providerName(provider.id)}</h3>
+        </div>
+        {PROVIDERS.roles[provider.id].map((role) => (
+          <Badge key={role} size="sm" outline>
+            {role}
+          </Badge>
+        ))}
+        <span className="ms-auto">
+          <StatusBadge provider={provider} checking={checking} />
+        </span>
+      </div>
+      <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
+        <p className="m-0 text-body text-secondary">{PROVIDERS.lines[provider.id]}</p>
+        {keyless ? (
+          <span className="inline-flex items-center gap-1 text-caption text-secondary">
+            <Check size={12} aria-hidden="true" />
+            {PROVIDERS.builtIn}
+          </span>
+        ) : (
+          <a
+            className="link inline-flex items-center gap-1 text-caption"
+            href={KEY_PAGES[provider.id as Exclude<ProviderState['id'], 'duckduckgo'>]}
+            target="_blank"
+            rel="noreferrer"
+          >
+            {PROVIDERS.getKey}
+            <ExternalLink size={12} aria-hidden="true" />
+          </a>
+        )}
+      </div>
+    </div>
+  );
+}
+
+/** A keyless provider has no secret field. Its real search check reports availability beside the action. */
+function KeylessProviderCard(props: ProviderCardProps): ReactElement {
+  const p = props.provider;
+  return (
+    <section aria-label={providerName(p.id)} className={PROVIDER_SECTION}>
+      <ProviderHeading provider={p} checking={props.checking} />
+      <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
+        <span className="text-caption text-secondary">{PROVIDERS.noKeySetup}</span>
+        <Button
+          type="button"
+          variant="secondary"
+          size="sm"
+          disabled={props.locked}
+          loading={props.checking}
+          onClick={props.onCheck}
+        >
+          {PROVIDERS.check}
+        </Button>
+      </div>
+      {p.check === 'unverified' ? (
+        <span className="text-caption text-warning">{PROVIDERS.duckduckgoUnavailable}</span>
+      ) : null}
+      {p.check === 'ok' && checkedLine(p) !== null ? (
+        <span className="text-caption text-secondary">{checkedLine(p)}</span>
+      ) : null}
+    </section>
+  );
+}
+
+/** One keyed provider: its key (entered, saved, checked, replaced, removed), its skills and what reaches Work. */
 export function ProviderCard(props: ProviderCardProps): ReactElement {
   const p = props.provider;
   const name = providerName(p.id);
@@ -95,10 +168,10 @@ export function ProviderCard(props: ProviderCardProps): ReactElement {
   const [saving, setSaving] = useState(false);
   const entering = !p.configured || replacing;
   const off = props.locked || props.checking;
-  const root = useRef<HTMLDivElement>(null);
+  const root = useRef<HTMLElement>(null);
   /** Where focus goes when the form and the key row swap: the control that had it is hidden by the swap. */
   const refocus = useRef<'key-row' | 'replace' | null>(null);
-  /** A Remove went through: once its popover has closed, focus goes to the new key field, not to the hidden trigger. */
+  /** A Remove went through: once its popover has closed, focus goes to the new key field. */
   const removed = useRef(false);
 
   useEffect(() => {
@@ -109,6 +182,8 @@ export function ProviderCard(props: ProviderCardProps): ReactElement {
       ?.querySelector<HTMLElement>(target === 'replace' ? '[data-replace]' : '[data-key-row] button')
       ?.focus();
   }, [entering]);
+
+  if (p.auth === 'none') return <KeylessProviderCard {...props} />;
 
   const save = async (): Promise<void> => {
     if (saving || off) return;
@@ -227,8 +302,13 @@ export function ProviderCard(props: ProviderCardProps): ReactElement {
     line = (
       <span className="text-caption text-warning">
         {fill(PROVIDERS.noCredit, { provider: name })}
-        <a className="link" href={BILLING_PAGES[p.id]} target="_blank" rel="noreferrer">
-          {BILLING_PAGES[p.id]}
+        <a
+          className="link"
+          href={BILLING_PAGES[p.id as Exclude<ProviderState['id'], 'duckduckgo'>]}
+          target="_blank"
+          rel="noreferrer"
+        >
+          {BILLING_PAGES[p.id as Exclude<ProviderState['id'], 'duckduckgo'>]}
         </a>
       </span>
     );
@@ -306,8 +386,8 @@ export function ProviderCard(props: ProviderCardProps): ReactElement {
   const keyRow = (
     <div className={LABEL_GRID}>
       <span className="text-body text-secondary">{PROVIDERS.keyRow}</span>
-      <div className="grid gap-2" data-key-row="">
-        <div className="grid gap-0.5">
+      <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2" data-key-row="">
+        <div className="grid -ml-2 gap-0.5">
           <span className="text-body font-medium text-foreground">{PROVIDERS.keySaved}</span>
           {line}
         </div>
@@ -317,67 +397,40 @@ export function ProviderCard(props: ProviderCardProps): ReactElement {
   );
 
   return (
-    <Panel ariaLabel={name}>
-      <div ref={root} className="grid gap-3">
-        <div className="grid gap-1">
-          <div className="flex min-w-0 flex-wrap items-center gap-2">
-            <ProviderMark id={p.id} size={20} />
-            <h3 className="m-0 text-strong font-medium text-foreground">{name}</h3>
-            {PROVIDERS.roles[p.id].map((role) => (
-              <Badge key={role} size="sm" outline>
-                {role}
-              </Badge>
-            ))}
-            <span className="ms-auto">
-              <StatusBadge provider={p} checking={props.checking || saving} />
+    <section ref={root} aria-label={name} className={PROVIDER_SECTION}>
+      <ProviderHeading provider={p} checking={props.checking || saving} />
+      <Rule />
+      <div className={LABEL_GRID}>
+        <SwapCell active={entering ? 'form' : 'key'} items={{ form, key: keyRow }} className="col-span-2" />
+        {keyReachesWork(p) ? (
+          <p className="m-0 flex items-start gap-1.5 text-caption text-secondary col-start-2">
+            <Info size={12} aria-hidden="true" className="mt-0.5 shrink-0" />
+            <span>{PROVIDERS.workKeyNotice}</span>
+          </p>
+        ) : null}
+        {p.skill.installed ? (
+          <>
+            <span className="text-body text-secondary">{PROVIDERS.skills}</span>
+            <span className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-0.5">
+              <span className="font-mono text-caption text-foreground">{p.skill.names.join(' · ')}</span>
+              <span className="text-caption text-secondary">{skillSource(p)}</span>
             </span>
-          </div>
-          <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
-            <p className="m-0 text-body text-secondary">{PROVIDERS.lines[p.id]}</p>
-            <a
-              className="link inline-flex items-center gap-1 text-caption"
-              href={KEY_PAGES[p.id]}
-              target="_blank"
-              rel="noreferrer"
-            >
-              {PROVIDERS.getKey}
-              <ExternalLink size={12} aria-hidden="true" />
-            </a>
-          </div>
-        </div>
-        <Rule />
-        <div className={LABEL_GRID}>
-          <SwapCell active={entering ? 'form' : 'key'} items={{ form, key: keyRow }} className="col-span-2" />
-          {keyReachesWork(p) ? (
-            <p className="m-0 flex items-start gap-1.5 text-caption text-secondary col-start-2">
-              <Info size={12} aria-hidden="true" className="mt-0.5 shrink-0" />
-              <span>{PROVIDERS.workKeyNotice}</span>
+          </>
+        ) : null}
+        {p.skill.installed && p.work.missing === 'firecrawl-cli' ? (
+          <div className="grid gap-1 text-caption col-start-2">
+            <p className="m-0 flex items-start gap-1.5 text-warning">
+              <TriangleAlert size={12} aria-hidden="true" className="mt-0.5 shrink-0" />
+              <span>{PROVIDERS.firecrawlCli}</span>
             </p>
-          ) : null}
-          {p.skill.installed ? (
-            <>
-              <span className="text-body text-secondary">{PROVIDERS.skills}</span>
-              <span className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-0.5">
-                <span className="font-mono text-caption text-foreground">{p.skill.names.join(' · ')}</span>
-                <span className="text-caption text-secondary">{skillSource(p)}</span>
-              </span>
-            </>
-          ) : null}
-          {p.skill.installed && p.work.missing === 'firecrawl-cli' ? (
-            <div className="grid gap-1 text-caption col-start-2">
-              <p className="m-0 flex items-start gap-1.5 text-warning">
-                <TriangleAlert size={12} aria-hidden="true" className="mt-0.5 shrink-0" />
-                <span>{PROVIDERS.firecrawlCli}</span>
-              </p>
-              <span className="flex flex-wrap items-center gap-2">
-                <code className="font-mono text-foreground">{PROVIDERS.firecrawlCliCommand}</code>
-                <CopyButton value={PROVIDERS.firecrawlCliCommand} label="Copy command" iconOnly variant="plain" />
-              </span>
-              <span className="text-secondary">{PROVIDERS.firecrawlCliChat}</span>
-            </div>
-          ) : null}
-        </div>
+            <span className="flex flex-wrap items-center gap-2">
+              <code className="font-mono text-foreground">{PROVIDERS.firecrawlCliCommand}</code>
+              <CopyButton value={PROVIDERS.firecrawlCliCommand} label="Copy command" iconOnly variant="plain" />
+            </span>
+            <span className="text-secondary">{PROVIDERS.firecrawlCliChat}</span>
+          </div>
+        ) : null}
       </div>
-    </Panel>
+    </section>
   );
 }

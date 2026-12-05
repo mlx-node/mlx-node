@@ -120,7 +120,7 @@ export function workKeyProviders(
 ): ProviderId[] {
   const out: ProviderId[] = [];
   const search = list !== null ? list.search : (host?.search ?? null);
-  if (search !== null) out.push(search);
+  if (search !== null && search !== 'duckduckgo') out.push(search);
   if (list?.providers.find((provider) => provider.id === 'firecrawl')?.work.ready === true) out.push('firecrawl');
   return out;
 }

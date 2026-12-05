@@ -324,8 +324,8 @@ export function webChoices(providers: ChatHostState['providers'], panel: WebPane
     const provider = providerName(id);
     const checked = providers.search === id;
     const state = body?.providers.find((p) => p.id === id);
-    const known = state !== undefined && (state.configured || body?.keychain === 'ok');
-    const noKey = known && !state.configured;
+    const known = id === 'duckduckgo' || (state !== undefined && (state.configured || body?.keychain === 'ok'));
+    const noKey = known && state?.configured === false;
     const unknown = !known && !checked;
     if (noKey) missing.push(provider);
     const check = state !== undefined ? state.check : checked ? providers.searchCheck : null;
@@ -337,6 +337,7 @@ export function webChoices(providers: ChatHostState['providers'], panel: WebPane
       disabled: noKey || unknown || (busy !== null && busy.search !== id),
     };
     if (busy !== null && busy.search === id) row.end = CHAT.webSwitching;
+    else if (id === 'duckduckgo') row.end = CHAT.webNoKeyNeeded;
     else if (noKey) row.end = CHAT.webNoKey;
     else if (check === 'rejected') {
       row.end = CHAT.webEndRejected;
@@ -410,6 +411,7 @@ export interface CrawlerChoices {
 function offNote(search: SearchProviderId | null): string {
   if (search === null) return CHAT.crawlerOffNone;
   if (search === 'brave') return CHAT.crawlerOffExcerpts;
+  if (search === 'duckduckgo') return CHAT.crawlerOffNoReader;
   return fill(CHAT.crawlerOffReads, { provider: providerName(search) });
 }
 
@@ -468,16 +470,18 @@ export function crawlerChoices(providers: ChatHostState['providers'], panel: Cra
   return { rows: [firecrawl, off], note, caption };
 }
 
-/** Work: the search provider's skills. */
+/** Work: the search provider's skills, or its keyless built-in tools. */
 function searchWork(data: ProvidersResponse): string {
+  if (data.search === 'duckduckgo' && data.fetch === 'direct') return PROVIDERS.workDirect;
   const provider = data.search === null ? undefined : data.providers.find((p) => p.id === data.search);
   if (provider === undefined || !provider.skill.installed || provider.skill.names.length === 0) return CHAT.webWorkNone;
   const n = provider.skill.names.length;
   return fill(CHAT.webWork, { skills: `${n} ${providerName(provider.id)} ${n === 1 ? 'skill' : 'skills'}` });
 }
 
-/** Work: the Firecrawl skills, which are installed but not passed while the CLI is missing. */
+/** Work: the Firecrawl skills, or the keyless built-in page reader. */
 function crawlerWork(data: ProvidersResponse): string {
+  if (!data.firecrawl && data.search === 'duckduckgo' && data.fetch === 'direct') return PROVIDERS.workDirect;
   if (!data.firecrawl) return CHAT.crawlerWorkOff;
   const state = firecrawlState(data);
   if (state === undefined || !state.skill.installed || state.skill.names.length === 0) return CHAT.crawlerWorkMissing;

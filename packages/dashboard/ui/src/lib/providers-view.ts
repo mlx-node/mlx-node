@@ -10,11 +10,11 @@ import type {
   SearchProviderId,
 } from './providers-types';
 
-export const SEARCH_IDS: readonly SearchProviderId[] = ['exa', 'deepseek', 'brave'];
-export const PROVIDER_ORDER: readonly ProviderId[] = ['exa', 'deepseek', 'brave', 'firecrawl'];
+export const SEARCH_IDS: readonly SearchProviderId[] = ['duckduckgo', 'exa', 'deepseek', 'brave'];
+export const PROVIDER_ORDER: readonly ProviderId[] = ['duckduckgo', 'exa', 'deepseek', 'brave', 'firecrawl'];
 
 /** Where each provider hands out keys. */
-export const KEY_PAGES: Readonly<Record<ProviderId, string>> = {
+export const KEY_PAGES: Readonly<Record<Exclude<ProviderId, 'duckduckgo'>, string>> = {
   exa: 'https://dashboard.exa.ai/api-keys',
   deepseek: 'https://platform.deepseek.com/api_keys',
   brave: 'https://api-dashboard.search.brave.com/app/keys',
@@ -22,7 +22,7 @@ export const KEY_PAGES: Readonly<Record<ProviderId, string>> = {
 };
 
 /** Where credit is added (the "no credit" line). */
-export const BILLING_PAGES: Readonly<Record<ProviderId, string>> = {
+export const BILLING_PAGES: Readonly<Record<Exclude<ProviderId, 'duckduckgo'>, string>> = {
   exa: 'https://dashboard.exa.ai',
   deepseek: 'https://platform.deepseek.com',
   brave: 'https://api-dashboard.search.brave.com',
@@ -82,7 +82,12 @@ export function chatLines(data: ProvidersResponse): Line[] {
   if (search !== null && fetch === 'firecrawl') {
     text = fill(PROVIDERS.chatBoth, { search: providerName(search), fetch: providerName('firecrawl') });
   } else if (search !== null) {
-    text = search === 'brave' ? PROVIDERS.chatBrave : fill(PROVIDERS.chatSame, { search: providerName(search) });
+    text =
+      search === 'brave'
+        ? PROVIDERS.chatBrave
+        : search === 'duckduckgo'
+          ? fill(PROVIDERS.chatSearchOnly, { search: providerName(search) })
+          : fill(PROVIDERS.chatSame, { search: providerName(search) });
   } else if (fetch === 'firecrawl') {
     text = PROVIDERS.chatPagesOnly;
   }
@@ -107,7 +112,7 @@ export interface WorkPart {
 export function workParts(data: ProvidersResponse): WorkPart[] {
   const parts: WorkPart[] = [];
   for (const p of data.providers) {
-    if (!p.selected) continue;
+    if (!p.selected || p.auth === 'none') continue;
     const provider = providerName(p.id);
     if (p.id === 'firecrawl' && p.work.missing === 'firecrawl-cli') {
       parts.push({ text: PROVIDERS.workNoCli, missing: true });
@@ -123,6 +128,9 @@ export function workParts(data: ProvidersResponse): WorkPart[] {
       missing: false,
     });
   }
+  if (parts.length === 0 && data.search === 'duckduckgo' && data.fetch === 'direct') {
+    return [{ text: PROVIDERS.workDirect, missing: false }];
+  }
   return parts.length === 0 ? [{ text: PROVIDERS.workNone, missing: false }] : parts;
 }
 
@@ -137,11 +145,12 @@ export function skillsForWork(p: ProviderState): string {
   return n === 1 ? PROVIDERS.oneSkillForWork : fill(PROVIDERS.skillsForWork, { n });
 }
 
-export type BadgeState = 'no-key' | 'checking' | 'valid' | 'unverified' | 'rejected' | 'no-credit';
+export type BadgeState = 'no-key' | 'ready' | 'checking' | 'valid' | 'unverified' | 'rejected' | 'no-credit';
 
 /** The status badge of a provider card. `checking` while a save or a check of this provider is in flight. */
 export function badgeState(p: ProviderState, checking: boolean): BadgeState {
   if (checking) return 'checking';
+  if (p.auth === 'none') return 'ready';
   if (!p.configured) return 'no-key';
   if (p.check === 'ok') return 'valid';
   if (p.check === 'rejected') return 'rejected';
@@ -187,6 +196,7 @@ export function skillSource(p: ProviderState): string {
 
 /** Whether this provider's key reaches the Work agent now: the selected search provider; Firecrawl when its skills do. */
 export function keyReachesWork(p: ProviderState): boolean {
+  if (p.auth === 'none') return false;
   if (p.id === 'firecrawl') return p.configured && p.selected && p.work.ready;
   return p.configured && p.selected;
 }
@@ -209,6 +219,7 @@ export function crawlerValue(data: Pick<ProvidersResponse, 'firecrawl'>): Crawle
 export function crawlerOffNote(search: SearchProviderId | null): string {
   if (search === null) return PROVIDERS.crawlerOffNone;
   if (search === 'brave') return PROVIDERS.crawlerOffExcerpts;
+  if (search === 'duckduckgo') return PROVIDERS.pageReadingOptional;
   return fill(PROVIDERS.crawlerOffReads, { provider: providerName(search) });
 }
 
@@ -243,6 +254,14 @@ export function progressOf(before: ProvidersResponse, after: ProvidersResponse):
   if (before.search !== after.search) {
     const old = before.search === null ? undefined : providerById(before, before.search);
     const next = after.search === null ? undefined : providerById(after, after.search);
+    if (next?.auth === 'none') {
+      return {
+        area: 'search',
+        text: fill(PROVIDERS.keylessStatus, { provider: providerName(next.id) }),
+        names: [],
+        status: fill(PROVIDERS.keylessStatus, { provider: providerName(next.id) }),
+      };
+    }
     if (next !== undefined && next.skill.installed) {
       const names = next.skill.names;
       const text = old === undefined ? installedText(next, false) : `${installedText(next, true)}. ${removedText(old)}`;

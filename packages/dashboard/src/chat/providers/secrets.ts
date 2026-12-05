@@ -3,11 +3,11 @@
  * stores a key. Callers go through the key cache of the providers service, which bounds every call by a timeout.
  */
 
-import type { ProviderId } from './types.js';
+import type { KeyedProviderId } from './types.js';
 
 export const KEYCHAIN_SERVICE = 'mlx-node';
 
-export const KEYCHAIN_ACCOUNTS: Readonly<Record<ProviderId, string>> = {
+export const KEYCHAIN_ACCOUNTS: Readonly<Record<KeyedProviderId, string>> = {
   exa: 'search-exa-api-key',
   deepseek: 'search-deepseek-api-key',
   brave: 'search-brave-api-key',
@@ -15,9 +15,9 @@ export const KEYCHAIN_ACCOUNTS: Readonly<Record<ProviderId, string>> = {
 };
 
 export interface SecretStore {
-  get(id: ProviderId): Promise<string | null>;
-  set(id: ProviderId, key: string): Promise<void>;
-  delete(id: ProviderId): Promise<void>;
+  get(id: KeyedProviderId): Promise<string | null>;
+  set(id: KeyedProviderId, key: string): Promise<void>;
+  delete(id: KeyedProviderId): Promise<void>;
 }
 
 interface KeyringEntry {
@@ -32,40 +32,40 @@ type KeyringModule = { AsyncEntry: new (service: string, account: string) => Key
 export class KeyringSecretStore implements SecretStore {
   private module: Promise<KeyringModule> | null = null;
 
-  private async entry(id: ProviderId): Promise<KeyringEntry> {
+  private async entry(id: KeyedProviderId): Promise<KeyringEntry> {
     this.module ??= import('@napi-rs/keyring') as Promise<KeyringModule>;
     const { AsyncEntry } = await this.module;
     return new AsyncEntry(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNTS[id]);
   }
 
-  async get(id: ProviderId): Promise<string | null> {
+  async get(id: KeyedProviderId): Promise<string | null> {
     const value = await (await this.entry(id)).getPassword();
     return typeof value === 'string' && value !== '' ? value : null;
   }
 
-  async set(id: ProviderId, key: string): Promise<void> {
+  async set(id: KeyedProviderId, key: string): Promise<void> {
     await (await this.entry(id)).setPassword(key);
   }
 
-  async delete(id: ProviderId): Promise<void> {
+  async delete(id: KeyedProviderId): Promise<void> {
     await (await this.entry(id)).deletePassword();
   }
 }
 
 /** Keys in memory: tests and the dev harness. */
 export class MemorySecretStore implements SecretStore {
-  private readonly keys = new Map<ProviderId, string>();
+  private readonly keys = new Map<KeyedProviderId, string>();
 
-  get(id: ProviderId): Promise<string | null> {
+  get(id: KeyedProviderId): Promise<string | null> {
     return Promise.resolve(this.keys.get(id) ?? null);
   }
 
-  set(id: ProviderId, key: string): Promise<void> {
+  set(id: KeyedProviderId, key: string): Promise<void> {
     this.keys.set(id, key);
     return Promise.resolve();
   }
 
-  delete(id: ProviderId): Promise<void> {
+  delete(id: KeyedProviderId): Promise<void> {
     this.keys.delete(id);
     return Promise.resolve();
   }

@@ -38,7 +38,7 @@ Pages are in the sidebar of the Control Panel window. The menu bar icon (the tra
 - Model menu in the Chat or Work composer -> pick the model and its thinking effort (Off, Low, Medium, High, Max, as the model offers).
 - Models page -> Install downloads a model, Locate… reuses model files on disk, Delete model is in the model's panel.
 - Engine page -> start and stop the engine, see its state and errors.
-- Web Search page -> Search provider (Exa, DeepSeek, Brave or Off) and Crawler (Firecrawl or Off). Keys are kept in the system keychain.
+- Web Search page -> Search provider (DuckDuckGo without a key, Exa, DeepSeek, Brave or Off) and Crawler (Firecrawl or Off). With DuckDuckGo and the crawler off, Chat and Work read approved result pages directly. Firecrawl adds crawler tools for Work. Provider keys are kept in the system keychain.
 - Settings > Appearance -> theme, model colors, fonts.
 - Settings > Integrations > GitHub -> shows the gh sign-in; Recheck after signing in.
 - Settings > Integrations > Gmail -> Connect signs in to Google in the browser; Add another account connects up to 5 accounts. Each account has its own Use in Chat and Use in Work switches, Allow sending and Disconnect (removes that account's sign-in). A search covers every account that is on; a draft shows the account it is sent from. Ask before web search (one switch for all accounts, on by default) makes Chat show each web search or page after it read mail, before anything is sent: Allow once, Always allow (turns the switch off) or Don't allow. Tools > Gmail in the composer has Connect Gmail… too. The model searches, reads and drafts mail. Only the user sends a draft, with Send, and can undo it for 5 seconds.

@@ -267,15 +267,16 @@ function providersBody(
   keys: Partial<Record<SearchProviderId, KeyCheck>>,
   over: Partial<ProvidersResponse> = {},
 ): ProvidersResponse {
-  const ids: ProviderId[] = ['exa', 'deepseek', 'brave', 'firecrawl'];
+  const ids: ProviderId[] = ['duckduckgo', 'exa', 'deepseek', 'brave', 'firecrawl'];
   return {
     search,
     firecrawl: false,
-    fetch: search,
+    fetch: search === 'duckduckgo' ? null : search,
     providers: ids.map((id) => ({
       id,
+      auth: id === 'duckduckgo' ? 'none' : 'key',
       role: id === 'firecrawl' ? 'crawl' : 'search',
-      configured: id !== 'firecrawl' && keys[id] !== undefined,
+      configured: id === 'duckduckgo' || (id !== 'firecrawl' && keys[id] !== undefined),
       check: id === 'firecrawl' ? null : (keys[id] ?? null),
       checkedAt: null,
       selected: id === search,
@@ -293,7 +294,12 @@ function providersBody(
 }
 
 function summary(search: SearchProviderId | null, searchCheck: KeyCheck | null = 'ok'): ChatHostState['providers'] {
-  return { ...READY_CHAT_HOST.providers, search, searchCheck: search === null ? null : searchCheck, fetch: search };
+  return {
+    ...READY_CHAT_HOST.providers,
+    search,
+    searchCheck: search === null ? null : searchCheck,
+    fetch: search === 'duckduckgo' ? null : search,
+  };
 }
 
 beforeEach(() => {
@@ -2787,40 +2793,42 @@ describe('Chat page: web calls', () => {
 
     const unread = webChoices(exa, { ...idle, read: 'reading' });
     expect(unread.rows.map(view)).toEqual([
+      ['DuckDuckGo', false, false, CHAT.webNoKeyNeeded, ''],
       ['Exa', true, false, '', ''],
       ['DeepSeek', false, true, '', ''],
       ['Brave', false, true, '', ''],
       [CHAT.webEndOff, false, false, '', ''],
     ]);
-    expect(unread.rows[1]!.name).toBe('DeepSeek, key not read yet');
+    expect(unread.rows[2]!.name).toBe('DeepSeek, key not read yet');
     expect(unread.note).toBe(CHAT.webSettingsNote);
     expect(unread.caption).toEqual({ text: CHAT.webReading, tone: 'secondary' });
     expect(webChoices(exa, { ...idle, read: 'failed' }).caption).toEqual({
       text: CHAT.webReadFailed,
       tone: 'secondary',
     });
-    expect(webChoices({ ...exa, searchCheck: 'rejected' }, idle).rows[0]).toMatchObject({
+    expect(webChoices({ ...exa, searchCheck: 'rejected' }, idle).rows[1]).toMatchObject({
       end: CHAT.webEndRejected,
       endTone: 'danger',
       name: 'Exa, key rejected',
     });
-    expect(webChoices({ ...exa, searchCheck: 'no-credit' }, idle).rows[0]).toMatchObject({
+    expect(webChoices({ ...exa, searchCheck: 'no-credit' }, idle).rows[1]).toMatchObject({
       checked: true,
       end: CHAT.webEndNoCredit,
       endTone: 'warning',
       name: 'Exa, no credit',
     });
     const pagesOnly = webChoices({ ...base, firecrawl: true, fetch: 'firecrawl' }, idle).rows;
-    expect(pagesOnly.map((row) => row.checked)).toEqual([false, false, false, true]);
+    expect(pagesOnly.map((row) => row.checked)).toEqual([false, false, false, false, true]);
 
     const none = webChoices(base, { ...idle, body: providersBody(null, {}) });
     expect(none.rows.map(view)).toEqual([
+      ['DuckDuckGo', false, false, CHAT.webNoKeyNeeded, ''],
       ['Exa', false, true, CHAT.webNoKey, ''],
       ['DeepSeek', false, true, CHAT.webNoKey, ''],
       ['Brave', false, true, CHAT.webNoKey, ''],
       [CHAT.webEndOff, true, false, '', ''],
     ]);
-    expect(none.rows[0]!.name).toBe('Exa, no key. Add it in Web Search settings.');
+    expect(none.rows[1]!.name).toBe('Exa, no key. Add it in Web Search settings.');
     expect(none.note).toBe('Add a key for Exa, DeepSeek or Brave.');
     expect(none.caption).toBeNull();
     expect(webChoices(exa, { ...idle, body: providersBody('exa', { exa: 'ok' }) }).note).toBe(
@@ -2832,6 +2840,7 @@ describe('Chat page: web calls', () => {
     const all = webChoices(exa, { ...idle, body: providersBody('exa', { exa: 'ok', deepseek: 'ok', brave: 'ok' }) });
     expect(all.note).toBe(CHAT.webSettingsNote);
     expect(all.rows.map(view)).toEqual([
+      ['DuckDuckGo', false, false, CHAT.webNoKeyNeeded, ''],
       ['Exa', true, false, '', ''],
       ['DeepSeek', false, false, '', ''],
       ['Brave', false, false, '', ''],
@@ -2843,12 +2852,14 @@ describe('Chat page: web calls', () => {
       body: providersBody('exa', { exa: 'unverified', deepseek: 'no-credit', brave: 'rejected' }),
     });
     expect(checks.rows.map(view)).toEqual([
+      ['DuckDuckGo', false, false, CHAT.webNoKeyNeeded, ''],
       ['Exa', true, false, '', ''],
       ['DeepSeek', false, false, CHAT.webEndNoCredit, 'warning'],
       ['Brave', false, false, CHAT.webEndRejected, 'danger'],
       [CHAT.webEndOff, false, false, '', ''],
     ]);
     expect(checks.rows.map((row) => row.name)).toEqual([
+      'DuckDuckGo',
       'Exa',
       'DeepSeek, no credit',
       'Brave, key rejected',
@@ -2860,24 +2871,26 @@ describe('Chat page: web calls', () => {
       body: providersBody('exa', { exa: 'ok', brave: 'rejected' }, { keychain: 'unavailable' }),
     });
     expect(down.rows.map(view)).toEqual([
+      ['DuckDuckGo', false, false, CHAT.webNoKeyNeeded, ''],
       ['Exa', true, false, '', ''],
       ['DeepSeek', false, true, '', ''],
       ['Brave', false, false, CHAT.webEndRejected, 'danger'],
       [CHAT.webEndOff, false, false, '', ''],
     ]);
-    expect(down.rows[1]!.name).toBe('DeepSeek, key not read yet');
+    expect(down.rows[2]!.name).toBe('DeepSeek, key not read yet');
     expect(down.note).toBe(CHAT.webSettingsNote);
     expect(down.caption).toEqual({ text: CHAT.webKeychain, tone: 'warning' });
 
     const body = providersBody('exa', { exa: 'ok', brave: 'ok' });
     const busy = webChoices(exa, { ...idle, body, busy: { search: 'brave' } });
     expect(busy.rows.map(view)).toEqual([
+      ['DuckDuckGo', false, true, CHAT.webNoKeyNeeded, ''],
       ['Exa', true, true, '', ''],
       ['DeepSeek', false, true, CHAT.webNoKey, ''],
       ['Brave', false, false, CHAT.webSwitching, ''],
       [CHAT.webEndOff, false, true, '', ''],
     ]);
-    expect(webChoices(exa, { ...idle, body, busy: { search: null } }).rows[3]).toMatchObject({
+    expect(webChoices(exa, { ...idle, body, busy: { search: null } }).rows[4]).toMatchObject({
       end: CHAT.webSwitching,
       disabled: false,
     });
@@ -2963,7 +2976,7 @@ describe('Chat page: the crawler', () => {
     return {
       ...base,
       firecrawl: on,
-      fetch: on ? 'firecrawl' : search,
+      fetch: on ? 'firecrawl' : search === 'duckduckgo' ? null : search,
       providers: base.providers.map((p) =>
         p.id !== 'firecrawl'
           ? p
@@ -2974,7 +2987,11 @@ describe('Chat page: the crawler', () => {
   }
 
   function crawlSummary(place: CrawlerValue, search: SearchProviderId | null = null): ChatHostState['providers'] {
-    return { ...summary(search), firecrawl: place !== 'off', fetch: place !== 'off' ? 'firecrawl' : search };
+    return {
+      ...summary(search),
+      firecrawl: place !== 'off',
+      fetch: place !== 'off' ? 'firecrawl' : search === 'duckduckgo' ? null : search,
+    };
   }
 
   it('crawlerRow: on or off from the host summary, what is wrong from the body', () => {

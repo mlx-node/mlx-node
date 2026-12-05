@@ -16,8 +16,8 @@ Pages are in the sidebar of the Control Panel: Overview, Chat, System One, Sessi
 | Reuse model files already on disk             | Models page, Locate…                                                         | The files stay where they are                                  |
 | Delete a model                                | Models page, the model's panel, Delete model                                 | The models folder                                              |
 | Start or stop the engine                      | Engine page, Start engine or Stop engine                                     | Nothing                                                        |
-| Web search provider (Exa, DeepSeek, Brave, Off) | Web Search page                                                            | `~/.mlx-node/chat/providers.json`                              |
-| Crawler, reads pages (Firecrawl, Off)         | Web Search page                                                              | `~/.mlx-node/chat/providers.json`                              |
+| Web search provider (DuckDuckGo, Exa, DeepSeek, Brave, Off) | Web Search page                                                  | `~/.mlx-node/chat/providers.json`. DuckDuckGo needs no key   |
+| Crawler, reads pages (Firecrawl, Off)         | Web Search page. DuckDuckGo with the crawler off reads approved result pages directly in Chat and Work. | `~/.mlx-node/chat/providers.json`                              |
 | Web search keys                               | Web Search page                                                              | The system keychain. Never read them                           |
 | Theme, model colors, fonts                    | Settings > Appearance                                                        | The window's own storage                                       |
 | GitHub sign-in for link titles                | Settings > Integrations > GitHub. Sign in with gh in a terminal, then Recheck | gh's own store. Portato saves nothing                          |

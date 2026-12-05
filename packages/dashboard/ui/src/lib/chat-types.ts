@@ -2,7 +2,7 @@
 
 import type { UserAttachment } from '../../../src/chat/attachment-rule.js';
 import type { GmailState } from './gmail-types';
-import type { KeyCheck, ProviderId, SearchProviderId } from './providers-types';
+import type { FetchProviderId, KeyCheck, ProviderId, SearchProviderId } from './providers-types';
 import type { TranscriptEntry, TurnMetric } from './types';
 
 export type ChatMode = 'chat' | 'work';
@@ -1098,7 +1098,7 @@ export interface ChatHostState {
     search: SearchProviderId | null;
     searchCheck: KeyCheck | null;
     firecrawl: boolean;
-    fetch: ProviderId | null;
+    fetch: FetchProviderId | null;
     applyPending: boolean;
   };
   /** Gmail: the same state `GET /api/gmail` answers, pushed on every change (a sign-in that ends, a switch). */

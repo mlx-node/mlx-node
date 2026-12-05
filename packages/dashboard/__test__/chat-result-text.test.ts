@@ -27,7 +27,7 @@ const ITEMS = [
 describe('web result text', () => {
   it('round-trips every error code for every provider', () => {
     for (const code of WEB_ERROR_CODES) {
-      for (const provider of ['none', 'exa', 'deepseek', 'brave', 'firecrawl'] as const) {
+      for (const provider of ['none', 'duckduckgo', 'direct', 'exa', 'deepseek', 'brave', 'firecrawl'] as const) {
         expect(parseWebResultText(formatErrorText(code, provider))).toEqual({
           kind: 'error',
           code,
@@ -50,14 +50,16 @@ describe('web result text', () => {
       results: [],
     });
     const parts = [null, { start: 0, end: 12000, total: 31840 }, { start: 24000, end: 31840, total: 31840 }];
-    for (const part of parts) {
-      const page = { url: 'https://example.com/p', title: 'Title', part, text: 'line 1\n\nline 3' };
-      expect(parseWebResultText(formatPageText('firecrawl', page))).toEqual({
-        kind: 'page',
-        provider: 'firecrawl',
-        cut: part !== null && part.end < part.total,
-        ...page,
-      });
+    for (const provider of ['firecrawl', 'direct'] as const) {
+      for (const part of parts) {
+        const page = { url: 'https://example.com/p', title: 'Title', part, text: 'line 1\n\nline 3' };
+        expect(parseWebResultText(formatPageText(provider, page))).toEqual({
+          kind: 'page',
+          provider,
+          cut: part !== null && part.end < part.total,
+          ...page,
+        });
+      }
     }
     const more = formatPageText('exa', { url: 'https://example.com/p', title: 't', part: parts[1]!, text: 'x' });
     expect(more.split('\n')[2]).toBe('part: characters 0-12000 of 31840; next offset 12000');
@@ -120,6 +122,8 @@ describe('web result text', () => {
     const page = readFileSync(fileURLToPath(new URL('../ui/src/lib/web-result-text.ts', import.meta.url)));
     expect(page.equals(server)).toBe(true);
     expect(WEB_ERROR_SENTENCES['not-configured']).toContain('on the Web Search page');
+    expect(WEB_ERROR_SENTENCES['not-configured']).toContain('approved result pages are read directly');
+    expect(WEB_ERROR_SENTENCES['not-configured']).not.toContain('Web search is off');
     expect(WEB_ERROR_SENTENCES['key-rejected']).toContain('on the Web Search page');
     expect(WEB_ERROR_SENTENCES.offline).toContain('This computer seems to be offline.');
     expect(WEB_ERROR_SENTENCES.offline).not.toContain('Mac');

@@ -93,8 +93,11 @@ export function keyOf(request: FakeRequest): string {
   return request.headers['x-api-key'] ?? request.headers['x-subscription-token'] ?? '';
 }
 
-/** A successful key check of each provider, as its API answers it. */
-export const CHECK_OK: Readonly<Record<'exa' | 'deepseek' | 'brave' | 'firecrawl', unknown>> = {
+export const DUCKDUCKGO_HTML = `<!doctype html><html><body><form id="search_form" action="/html/" method="post"><input name="q"></form><div class="results"><div class="result results_links"><h2 class="result__title"><a class="result__link" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fml-explore.github.io%2Fmlx%2F&amp;rut=ignored">MLX &amp; Node</a></h2><a class="result__snippet" href="https://ml-explore.github.io/mlx/">Fast arrays &#8212; &#x2014; &quot;local&quot;.</a></div></div></body></html>`;
+
+/** A successful provider check; DuckDuckGo answers with its real HTML result form rather than JSON. */
+export const CHECK_OK: Readonly<Record<'duckduckgo' | 'exa' | 'deepseek' | 'brave' | 'firecrawl', unknown>> = {
+  duckduckgo: DUCKDUCKGO_HTML,
   exa: { object: 'team', id: 'team-1', name: 'Team' },
   deepseek: { is_available: true, balance_infos: [{ currency: 'USD', total_balance: '12.50' }] },
   brave: { web: { results: [] } },
@@ -105,7 +108,7 @@ export const CHECK_OK: Readonly<Record<'exa' | 'deepseek' | 'brave' | 'firecrawl
 };
 
 export interface HarnessProviders {
-  baseUrls: Record<'exa' | 'deepseek' | 'brave' | 'firecrawl', string>;
+  baseUrls: Record<'duckduckgo' | 'exa' | 'deepseek' | 'brave' | 'firecrawl', string>;
   close(): Promise<void>;
 }
 
@@ -126,7 +129,13 @@ export async function startHarnessProviders(): Promise<HarnessProviders> {
       }),
     ),
   );
+  const duckduckgo = await startFakeProvider({
+    body: CHECK_OK.duckduckgo as string,
+    headers: { 'Content-Type': 'text/html; charset=utf-8' },
+  });
+  servers.push(duckduckgo);
   const baseUrls = {
+    duckduckgo: duckduckgo.baseUrl,
     exa: servers[0]!.baseUrl,
     deepseek: servers[1]!.baseUrl,
     brave: servers[2]!.baseUrl,
