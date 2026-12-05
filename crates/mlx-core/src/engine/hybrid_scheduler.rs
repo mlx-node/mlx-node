@@ -12382,6 +12382,13 @@ pub(crate) mod tests {
                 LinearProj::Standard(Linear::from_weights(&lm_w, None).expect("lm_head"));
             inner.lm_head_bf16_unpadded = Some(lm_w);
         }
+        // Disable wall-clock `decode_share` pacing: this test verifies
+        // barrier vs scheduled-lane routing, not decode-debt pacing. When it
+        // is the first Inkling2 test in a CI shard process, Drive 1's cold
+        // Metal shader compile inflates `decode_debt_ms` enough to defer
+        // `owner-b`'s prefill past `owner-a`'s 128-token budget once Drive 2's
+        // sampling kernels are already warm.
+        inner.decode_share = 0.0;
         let mut state = HybridSchedulerState::new(inner).expect("dflash2 scheduler");
 
         let user_msg = |text: &str| {
