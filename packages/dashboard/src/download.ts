@@ -78,7 +78,7 @@ import { basename, dirname, join, resolve, sep, win32 } from 'node:path';
 import { downloadFileToCacheDir, getRepoFolderName, listFiles, type ListFileEntry, modelInfo } from '@huggingface/hub';
 import { type CatalogTarget, catalogTargetForSlug, catalogTargets, catalogUpdateRepos } from '@mlx-node/agent/catalog';
 import { isDraftCompanion } from '@mlx-node/lm/draft-companion';
-import { isGgufProjectorName } from '@mlx-node/lm/model-discovery';
+import { isGgufEngramName, isGgufProjectorName } from '@mlx-node/lm/model-discovery';
 
 /** How long a resolved set of catalog shas is reused before re-dialling HF. */
 const CATALOG_SHA_TTL_MS = 6 * 60 * 60 * 1000;
@@ -366,14 +366,19 @@ function hasModelPayload(files: ListFileEntry[], selection: Selection): boolean 
 }
 
 function assertModelPayload(repoName: string, files: ListFileEntry[], selection: Selection): void {
-  if (selection.ggufFamily !== undefined) {
-    // A glob with no `*` is the name of a file the build needs.
-    const missing = missingNamedFile(
-      selection.globs,
-      files.map((file) => file.path),
-    );
-    if (missing !== undefined) throw new Error(`The Hub has no file "${missing}" for this build.`);
-  }
+  // A glob with no `*` is the name of a file the build needs. Configless builds
+  // require every named glob; builds with sidecars also require any named Engram
+  // sidecar (e.g. Qwen4-35B-A3B's `engram/...gguf_file`) so an omitted/renamed
+  // Engram file fails before downloading shard 1 alone.
+  const requiredGlobs =
+    selection.ggufFamily !== undefined
+      ? selection.globs
+      : selection.globs?.filter((glob) => !glob.includes('*') && isGgufEngramName(basename(glob)));
+  const missing = missingNamedFile(
+    requiredGlobs,
+    files.map((file) => file.path),
+  );
+  if (missing !== undefined) throw new Error(`The Hub has no file "${missing}" for this build.`);
   if (hasModelPayload(files, selection)) return;
   const need =
     selection.ggufFamily !== undefined
@@ -2178,6 +2183,31 @@ export class DownloadManager {
             }
           }
         }
+      } else if (isGgufEngramName(basename(item.file.path))) {
+        const name = basename(item.file.path);
+        const parentEngramFolder =
+          parentFolder === undefined ? undefined : parentFolder === '' ? 'engram' : `${parentFolder}/engram`;
+        const allowParent = besideParent !== undefined && catalogFolder(item.file.path) === parentEngramFolder;
+        const besideEngram = join(beside, 'engram');
+        const besideParentEngram = besideParent === undefined ? undefined : join(besideParent, 'engram');
+        const aligned = (candidate: FoundFile): boolean => {
+          const dir = dirname(candidate.realPath);
+          return dir === besideEngram || (allowParent && dir === besideParentEngram);
+        };
+        if (!usable || !aligned(at!)) {
+          const fallbackDirs: string[] = [besideEngram];
+          if (allowParent && besideParentEngram !== undefined && besideParentEngram !== besideEngram) {
+            fallbackDirs.push(besideParentEngram);
+          }
+          for (const dir of fallbackDirs) {
+            const candidate = await foundAt(join(dir, name));
+            if (await isUsable(item, candidate, sum)) {
+              at = candidate;
+              usable = true;
+              break;
+            }
+          }
+        }
       }
       if (usable) {
         use.push({
@@ -2946,6 +2976,12 @@ export class DownloadManager {
       ) {
         throw new Error(
           `The downloaded file is not ${job.target.entry.label} ${job.target.build.id}, so the app cannot load it. ` +
+            'Nothing was installed.',
+        );
+      }
+      if (job.target.kind === 'build' && selection.ggufFamily === undefined && !isModelPresent(stagingDir)) {
+        throw new Error(
+          `The downloaded files for ${job.target.entry.label} ${job.target.build.id} do not form a complete model, so the app cannot load it. ` +
             'Nothing was installed.',
         );
       }

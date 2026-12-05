@@ -293,11 +293,37 @@ export const QWEN_SAMPLING_DEFAULTS = {
   } satisfies ChatConfig,
 } as const;
 
-/** Sampling defaults for Gemma4 Instruct. */
+/** Sampling defaults for Gemma4 Instruct (official google/gemma-4-* README & generation_config.json). */
 export const GEMMA4_SAMPLING_DEFAULTS: ChatConfig = {
-  temperature: 0.7,
+  temperature: 1.0,
   topP: 0.95,
   topK: 64,
+  minP: 0.0,
+  presencePenalty: 0.0,
+  repetitionPenalty: 1.0,
+};
+
+/** Sampling defaults for Qwen3 / Qwen3 MoE non-thinking mode (official Qwen3 model card). */
+export const QWEN3_NON_THINKING_SAMPLING_DEFAULTS: ChatConfig = {
+  temperature: 0.7,
+  topP: 0.8,
+  topK: 20,
+  minP: 0.0,
+  presencePenalty: 0.0,
+  repetitionPenalty: 1.0,
+};
+
+/**
+ * Thinking-mode sampling defaults for Qwen3.5 / Qwen3.6 / Qwen3.8 (`qwen3_5`,
+ * `qwen3_5_moe`), matching official Qwen3.6 / Qwen3.8 model cards and
+ * `generation_config.json`. Checkpoints that ship a `generation_config.json`
+ * with `do_sample: true` (such as Qwen3.5-27B at `temperature: 0.6`) overlay
+ * their own sampling values at discovery time.
+ */
+export const QWEN35_SAMPLING_DEFAULTS: ChatConfig = {
+  temperature: 1.0,
+  topP: 0.95,
+  topK: 20,
   minP: 0.0,
   presencePenalty: 0.0,
   repetitionPenalty: 1.0,
@@ -314,9 +340,9 @@ export const MUSE_GLIMMER_SAMPLING_DEFAULTS: ChatConfig = {
 };
 
 /**
- * Qwen3.8-Flash-Next: the sampling its GGUF states (`general.sampling.temp`
- * 1.0, `general.sampling.top_p` 0.95, `general.sampling.top_k` 20), the same as
- * Splash's `QWEN_SAMPLING` (install/families.py).
+ * Qwen4 (`Qwen4-35B-A3B`) & Qwen3.8-Flash-Next thinking-mode sampling defaults
+ * (official model cards, GGUF `general.sampling.*`: temp 1.0, top_p 0.95,
+ * top_k 20, and Splash's `QWEN_SAMPLING`).
  */
 export const QWEN4_EXP_SAMPLING_DEFAULTS: ChatConfig = {
   temperature: 1.0,
@@ -324,6 +350,19 @@ export const QWEN4_EXP_SAMPLING_DEFAULTS: ChatConfig = {
   topK: 20,
   minP: 0.0,
   presencePenalty: 0.0,
+  repetitionPenalty: 1.0,
+};
+
+/**
+ * Qwen4 (`Qwen4-35B-A3B`) & Qwen3.8-Flash-Next non-thinking mode sampling
+ * defaults (`reasoningEffort` `'none'` or `'off'`).
+ */
+export const QWEN4_EXP_NON_THINKING_SAMPLING_DEFAULTS: ChatConfig = {
+  temperature: 0.7,
+  topP: 0.8,
+  topK: 20,
+  minP: 0.0,
+  presencePenalty: 1.5,
   repetitionPenalty: 1.0,
 };
 
@@ -397,6 +436,12 @@ export const INKLING2_SAMPLING_DEFAULTS: ChatConfig = {
  */
 export interface LaunchPreset {
   sampling: ChatConfig;
+  /**
+   * Optional sampling defaults applied when a turn runs in non-thinking mode
+   * (`reasoningEffort` `'none'` or `'off'`). Merged on top of `sampling` before
+   * any per-request client overrides so explicit client values always win.
+   */
+  readonly nonThinkingSampling?: ChatConfig;
   maxOutputTokens: number;
 }
 
@@ -686,6 +731,7 @@ export const MODEL_FAMILY_DATA = [
     },
     launchPreset: {
       sampling: QWEN_SAMPLING_DEFAULTS.thinkingCoding,
+      nonThinkingSampling: QWEN3_NON_THINKING_SAMPLING_DEFAULTS,
       maxOutputTokens: 38912,
     },
   },
@@ -713,6 +759,7 @@ export const MODEL_FAMILY_DATA = [
     },
     launchPreset: {
       sampling: QWEN_SAMPLING_DEFAULTS.thinkingCoding,
+      nonThinkingSampling: QWEN3_NON_THINKING_SAMPLING_DEFAULTS,
       maxOutputTokens: 32768,
     },
   },
@@ -739,7 +786,8 @@ export const MODEL_FAMILY_DATA = [
       fallbackContextWindow: 262144,
     },
     launchPreset: {
-      sampling: QWEN_SAMPLING_DEFAULTS.thinkingCoding,
+      sampling: QWEN35_SAMPLING_DEFAULTS,
+      nonThinkingSampling: QWEN_SAMPLING_DEFAULTS.instructGeneral,
       maxOutputTokens: 81920,
     },
   },
@@ -766,7 +814,8 @@ export const MODEL_FAMILY_DATA = [
       fallbackContextWindow: 262144,
     },
     launchPreset: {
-      sampling: QWEN_SAMPLING_DEFAULTS.thinkingCoding,
+      sampling: QWEN35_SAMPLING_DEFAULTS,
+      nonThinkingSampling: QWEN_SAMPLING_DEFAULTS.instructGeneral,
       maxOutputTokens: 81920,
     },
   },
@@ -798,7 +847,11 @@ export const MODEL_FAMILY_DATA = [
       },
       fallbackContextWindow: 262144,
     },
-    launchPreset: { sampling: QWEN4_EXP_SAMPLING_DEFAULTS, maxOutputTokens: 32768 },
+    launchPreset: {
+      sampling: QWEN4_EXP_SAMPLING_DEFAULTS,
+      nonThinkingSampling: QWEN4_EXP_NON_THINKING_SAMPLING_DEFAULTS,
+      maxOutputTokens: 32768,
+    },
   },
   {
     id: 'deepseek_v41',

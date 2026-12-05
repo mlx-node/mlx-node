@@ -285,6 +285,39 @@ pub(in super::super) fn ring_rows(draft: &DFlash2Model) -> usize {
     draft.config.sliding_window.saturating_sub(1)
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_FAIL_FOLLOW_BATCH: std::cell::Cell<Option<&'static str>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(in super::super) struct FollowBatchFailGuard(Option<&'static str>);
+
+#[cfg(test)]
+impl Drop for FollowBatchFailGuard {
+    fn drop(&mut self) {
+        TEST_FAIL_FOLLOW_BATCH.with(|cell| cell.set(self.0));
+    }
+}
+
+/// Test-only guard: fails the next `append_batched` / `follow_batch` step in
+/// `propose_draft_batch` so peer-isolation rollback + solo recovery can be
+/// exercised deterministically on every backend (including Metal fused CB).
+#[cfg(test)]
+pub(in super::super) fn fail_follow_batch_once(reason: &'static str) -> FollowBatchFailGuard {
+    let prev = TEST_FAIL_FOLLOW_BATCH.with(|cell| cell.replace(Some(reason)));
+    FollowBatchFailGuard(prev)
+}
+
+#[cfg(test)]
+fn check_fail_follow_batch() -> Result<()> {
+    if let Some(reason) = TEST_FAIL_FOLLOW_BATCH.with(|cell| cell.take()) {
+        return Err(Error::from_reason(reason));
+    }
+    Ok(())
+}
+
 /// Flush a draft context's arrays asynchronously via `async_eval` on CUDA and
 /// checked barrier on Metal (avoiding a blocking `context.eval()` stall right
 /// before `propose_with`).
@@ -381,33 +414,79 @@ impl Decoder {
         follow_history(draft, context, &passes, &self.history)
     }
 
-    /// Kick off background SSD/page-cache prefetch for every lane's anchor
-    /// embedding row and PLE n-gram rows before dispatching the 5-layer
-    /// DFlash2 GPU forward so disk I/O overlaps with draft compute (zero GPU syncs).
+    /// Kick off non-blocking `madvise(MADV_WILLNEED)` + background SSD/page-cache
+    /// prefetch for every lane's anchor embedding row and PLE n-gram rows before
+    /// dispatching the 5-layer DFlash2 GPU forward so disk I/O overlaps with draft
+    /// compute (zero GPU syncs, zero full-history clones).
     ///
     /// Issues embedding rows first, then PLE rows, so anchor embeddings needed
     /// at the start of `propose_with_batched` never queue behind PLE rows needed
     /// during the subsequent target verify pass.
-    fn prefetch_draft_anchors(&mut self, lanes: &[(&[u32], u32)]) {
+    fn prefetch_draft_anchors(&mut self, lanes: &[(super::ple::HistoryTail, u32)]) {
         if lanes.is_empty() {
             return;
         }
         let embedding = self.key("embed_tokens.weight", "token_embd.weight");
-        let mut embed_keys = Vec::with_capacity(lanes.len());
-        let mut ple_keys = Vec::with_capacity(lanes.len() * self.config.ple_layer_ids.len());
-        for &(history, anchor) in lanes {
+        let mut embed_rows = Vec::with_capacity(lanes.len());
+        for &(_, anchor) in lanes {
             if (anchor as usize) < self.config.vocab_size {
-                embed_keys.push((embedding.clone(), anchor as usize));
-                if let Ok(keys) = self.ple_row_keys_after(history, &[anchor]) {
+                embed_rows.push(anchor as usize);
+            }
+        }
+        if !embed_rows.is_empty() {
+            self.weights.advise_mmap_rows(&embedding, &embed_rows);
+            if !self.weights.skips_row_prefetch(&embedding) {
+                let _ = self.weights.prefetch_table_rows(&embedding, &embed_rows);
+            }
+        }
+        if self.config.ple_layer_ids.is_empty() {
+            return;
+        }
+        if self.gguf() {
+            let per_tok = self.config.ngram_size.saturating_sub(1) * self.config.heads_per_ngram;
+            let mut ple_rows = Vec::with_capacity(
+                lanes
+                    .len()
+                    .saturating_mul(per_tok)
+                    .saturating_mul(self.config.ple_layer_ids.len()),
+            );
+            for &layer in &self.config.ple_layer_ids {
+                let Some(i) = layer.checked_sub(1) else {
+                    continue;
+                };
+                for (tail, anchor) in lanes {
+                    if (*anchor as usize) < self.config.vocab_size {
+                        let _ = self.emit_ple_hash_ids_after(
+                            i,
+                            tail.as_slice(),
+                            std::slice::from_ref(anchor),
+                            |id| ple_rows.push(id as usize),
+                        );
+                    }
+                }
+            }
+            if !ple_rows.is_empty() {
+                self.weights
+                    .advise_mmap_rows(super::ple::GGUF_PLE_KEY, &ple_rows);
+                if !self.weights.skips_row_prefetch(super::ple::GGUF_PLE_KEY) {
+                    let _ = self
+                        .weights
+                        .prefetch_table_rows(super::ple::GGUF_PLE_KEY, &ple_rows);
+                }
+            }
+        } else {
+            let mut ple_keys = Vec::with_capacity(lanes.len() * self.config.ple_layer_ids.len());
+            for (tail, anchor) in lanes {
+                if (*anchor as usize) < self.config.vocab_size
+                    && let Ok(keys) =
+                        self.ple_row_keys_after(tail.as_slice(), std::slice::from_ref(anchor))
+                {
                     ple_keys.extend(keys);
                 }
             }
-        }
-        if !embed_keys.is_empty() {
-            let _ = self.weights.prefetch_rows(&embed_keys);
-        }
-        if !ple_keys.is_empty() {
-            let _ = self.weights.prefetch_rows(&ple_keys);
+            if !ple_keys.is_empty() {
+                let _ = self.weights.prefetch_rows(&ple_keys);
+            }
         }
     }
 }
@@ -1186,6 +1265,19 @@ pub(in super::super) type ChosenRows = (
     usize,
     usize,
 );
+
+fn seq_history_ref<'a>(
+    active_seq: Option<SeqId>,
+    decoder_history: &'a [u32],
+    rows: &'a std::collections::HashMap<SeqId, DecoderState>,
+    seq: SeqId,
+) -> Option<&'a [u32]> {
+    if active_seq == Some(seq) {
+        Some(decoder_history)
+    } else {
+        rows.get(&seq).map(DecoderState::history)
+    }
+}
 
 /// Per-sequence DFlash2 speculative state (bounded by `LANES = 4`).
 pub(in super::super) struct DraftLane {
@@ -2314,12 +2406,15 @@ impl super::super::Inner {
 
         let mut results: Vec<Option<Result<DsparkProposal>>> =
             (0..requests.len()).map(|_| None).collect();
-        let mut candidates: Vec<(usize, SeqId, Vec<u32>, usize, bool, bool)> = Vec::new();
+        let mut candidates: Vec<(usize, SeqId, usize, usize, bool, bool)> = Vec::new();
         let mut max_cap = 0usize;
+        let need_tail = self.decoder.config.ngram_size.saturating_sub(1);
+        let mut anchor_tails: Vec<(super::ple::HistoryTail, u32)> =
+            Vec::with_capacity(requests.len());
 
         for (idx, req) in requests.iter().enumerate() {
-            let history = match self.seq_history(req.seq_id) {
-                Some(h) => h.to_vec(),
+            let (hist_len, tail) = match self.seq_history(req.seq_id) {
+                Some(h) => (h.len(), super::ple::HistoryTail::from_slice(h, need_tail)),
                 None => {
                     results[idx] = Some(Err(Error::from_reason(format!(
                         "Qwen4 draft proposal: unknown sequence {}",
@@ -2334,7 +2429,7 @@ impl super::super::Inner {
                 .is_some_and(|slot| slot.is_drafting(req.seq_id));
             #[cfg(test)]
             if let Some(slot) = self.draft.as_mut() {
-                slot.proposals.push((req.seq_id, history.len(), drafting));
+                slot.proposals.push((req.seq_id, hist_len, drafting));
             }
             let cap = req.max_drafts.min(DRAFT_VERIFY_ROWS - 1);
             if !drafting || cap == 0 {
@@ -2349,10 +2444,11 @@ impl super::super::Inner {
                 .unwrap_or(1.0);
             let greedy = is_greedy_temperature(temp);
             max_cap = max_cap.max(cap);
+            anchor_tails.push((tail, req.anchor));
             candidates.push((
                 idx,
                 req.seq_id,
-                history,
+                hist_len,
                 cap,
                 req.params.mtp_adaptive_depth,
                 greedy,
@@ -2360,17 +2456,15 @@ impl super::super::Inner {
         }
 
         // Overlap anchor token embedding + PLE n-gram SSD/page-cache prefetch
-        // with batched DFlash2 tap append and 5-layer GPU forward (zero GPU syncs).
-        if !candidates.is_empty() {
-            let anchor_slices: Vec<(&[u32], u32)> = candidates
-                .iter()
-                .map(|(idx, _, history, ..)| (history.as_slice(), requests[*idx].anchor))
-                .collect();
-            self.decoder.prefetch_draft_anchors(&anchor_slices);
+        // with batched DFlash2 tap append and 5-layer GPU forward (zero GPU syncs,
+        // zero full-history clones).
+        if !anchor_tails.is_empty() {
+            self.decoder.prefetch_draft_anchors(&anchor_tails);
         }
 
         // Batch contiguous per-lane tap appends through ONE `append_batched`
-        // K/V projection + ONE async flush barrier across all ready lanes.
+        // K/V projection + ONE async flush barrier (or fused into `propose_with_batched`
+        // on Metal) across all ready lanes.
         // Keep each lane's `pending_taps` intact until its append + flush
         // succeeds so any `append_batched` or `follow_batch` failure recovers
         // healthy peers cleanly via solo follow + propose.
@@ -2378,11 +2472,19 @@ impl super::super::Inner {
         let mut batch_append_ids: std::collections::HashSet<SeqId> =
             std::collections::HashSet::new();
         let mut follow_batch_failed = false;
+        let defer_follow_flush = crate::accelerator::metal_ops_available()
+            && crate::accelerator::supports_async_overlap();
         if candidates.len() >= 2
             && let Some(slot) = self.draft.as_mut()
         {
+            let active_seq = self.active_seq;
+            let decoder_history = self.decoder.history.as_slice();
+            let rows = &self.rows;
             let model = Arc::clone(&slot.model);
-            for &(idx, seq, ref history, _, _, _) in &candidates {
+            for &(idx, seq, _, _, _, _) in &candidates {
+                let Some(history) = seq_history_ref(active_seq, decoder_history, rows, seq) else {
+                    continue;
+                };
                 let Some(lane) = slot.lanes.get_mut(&seq) else {
                     continue;
                 };
@@ -2393,6 +2495,7 @@ impl super::super::Inner {
                     && lane.context.token_history() == &history[..base]
                     && lane.pending_taps[0].first == base
                     && lane.pending_taps[0].rows().ok() == Some(history.len() - base)
+                    && !lane.context.will_overwrite_live_slots(history.len() - base)
                     && model
                         .validate_context_for_append(&lane.context, history.len() - base)
                         .is_ok()
@@ -2466,23 +2569,27 @@ impl super::super::Inner {
                                 })
                                 .collect();
                             DFlash2ContextCache::append_batched(&model, &fused, &mut refs)?;
-                            let mut arrays = Vec::new();
-                            for (_, _, lane, ..) in &extracted {
-                                lane.context.collect_arrays(&mut arrays);
-                            }
-                            if !arrays.is_empty() {
-                                if !crate::accelerator::host_has_metal()
-                                    && crate::accelerator::cuda_ops_available()
-                                {
-                                    MxArray::async_eval_arrays_with_context(
-                                        &arrays,
-                                        "qwen4::draft::follow_batch",
-                                    )?;
-                                } else {
-                                    MxArray::flush_graph_barrier_with_context(
-                                        &arrays,
-                                        "qwen4::draft::follow_batch",
-                                    )?;
+                            #[cfg(test)]
+                            check_fail_follow_batch()?;
+                            if !defer_follow_flush {
+                                let mut arrays = Vec::new();
+                                for (_, _, lane, ..) in &extracted {
+                                    lane.context.collect_arrays(&mut arrays);
+                                }
+                                if !arrays.is_empty() {
+                                    if !crate::accelerator::host_has_metal()
+                                        && crate::accelerator::cuda_ops_available()
+                                    {
+                                        MxArray::async_eval_arrays_with_context(
+                                            &arrays,
+                                            "qwen4::draft::follow_batch",
+                                        )?;
+                                    } else {
+                                        MxArray::flush_graph_barrier_with_context(
+                                            &arrays,
+                                            "qwen4::draft::follow_batch",
+                                        )?;
+                                    }
                                 }
                             }
                             Ok(())
@@ -2547,12 +2654,19 @@ impl super::super::Inner {
         }
 
         let mut eligible_meta: Vec<(usize, SeqId, usize, usize, bool, bool)> = Vec::new();
-        for (idx, seq, history, cap, rule, greedy) in candidates {
+        for (idx, seq, hist_len, cap, rule, greedy) in candidates {
             if results[idx].is_some() {
                 continue;
             }
             let anchor = requests[idx].anchor;
+            let active_seq = self.active_seq;
+            let decoder_history = self.decoder.history.as_slice();
+            let rows = &self.rows;
             let catchup = (|| -> Result<()> {
+                let history =
+                    seq_history_ref(active_seq, decoder_history, rows, seq).ok_or_else(|| {
+                        Error::from_reason(format!("Qwen4 draft proposal: unknown sequence {seq}"))
+                    })?;
                 let slot = self
                     .draft
                     .as_mut()
@@ -2568,10 +2682,10 @@ impl super::super::Inner {
                     if !passes.is_empty()
                         || usize::try_from(lane.context.logical_len()).ok() != Some(history.len())
                     {
-                        follow_history(&model, &mut lane.context, &passes, &history)?;
+                        follow_history(&model, &mut lane.context, &passes, history)?;
                     }
                 }
-                lane.record.observe(&history, anchor);
+                lane.record.observe(history, anchor);
                 Ok(())
             })();
             if let Err(err) = catchup {
@@ -2581,7 +2695,42 @@ impl super::super::Inner {
                 ))));
                 continue;
             }
-            eligible_meta.push((idx, seq, history.len(), cap, rule, greedy));
+            eligible_meta.push((idx, seq, hist_len, cap, rule, greedy));
+        }
+
+        let follow_batch_deferred = defer_follow_flush && !batch_append_ids.is_empty();
+
+        if eligible_meta.len() < 2
+            && follow_batch_deferred
+            && let Some(slot) = self.draft.as_mut()
+        {
+            let mut flush_failed = Vec::new();
+            for &seq in &batch_append_ids {
+                if let Some(lane) = slot.lanes.get_mut(&seq) {
+                    if let Err(err) =
+                        flush_draft_context(&lane.context, "qwen4::draft::follow_batch")
+                    {
+                        if let Err(rb_err) = lane.restore_rollback() {
+                            tracing::warn!(
+                                "Qwen4Exp draft: rollback restore failed for seq {seq}: {rb_err}; failing lane"
+                            );
+                            lane.active_turn = false;
+                        }
+                        flush_failed.push((seq, err));
+                    } else {
+                        lane.pre_propose_rollback = None;
+                    }
+                }
+            }
+            for (seq, err) in flush_failed {
+                if let Some(pos_in_meta) = eligible_meta.iter().position(|(_, s, ..)| *s == seq) {
+                    let (idx, ..) = eligible_meta.remove(pos_in_meta);
+                    results[idx] = Some(Err(Error::from_reason(format!(
+                        "qwen4_exp DFlash2 draft: the proposal failed, so the turn fails: {}",
+                        err.reason
+                    ))));
+                }
+            }
         }
 
         if eligible_meta.len() == 1 {
@@ -2653,6 +2802,113 @@ impl super::super::Inner {
                 .as_ref()
                 .is_some_and(|rows| !rows.is_empty() && rows.iter().all(|&r| r <= 1))
             {
+                // Flush any Metal-deferred `append_batched` context arrays before
+                // exiting early without entering `propose_with_batched`.
+                let mut deferred_flush_failed = false;
+                if follow_batch_deferred {
+                    let mut arrays = Vec::new();
+                    for (_, seq, _, _, _, _, lane) in &extracted {
+                        if batch_append_ids.contains(seq) {
+                            lane.context.collect_arrays(&mut arrays);
+                        }
+                    }
+                    if !arrays.is_empty()
+                        && MxArray::flush_graph_barrier_with_context(
+                            &arrays,
+                            "qwen4::draft::follow_batch",
+                        )
+                        .is_err()
+                    {
+                        deferred_flush_failed = true;
+                    }
+                }
+                if deferred_flush_failed {
+                    let mut retry_lanes = Vec::with_capacity(extracted.len());
+                    for (idx, seq, pos, cap, rule, _, mut lane) in extracted {
+                        if batch_append_ids.contains(&seq)
+                            && let Err(rb_err) = lane.restore_rollback()
+                        {
+                            tracing::warn!(
+                                "Qwen4Exp draft: [1;n] gate rollback failed for seq {seq}: {rb_err}; failing lane"
+                            );
+                            lane.active_turn = false;
+                            if let Some(slot) = self.draft.as_mut() {
+                                slot.lanes.insert(seq, lane);
+                            }
+                            results[idx] = Some(Err(Error::from_reason(format!(
+                                "qwen4_exp DFlash2 draft: the proposal failed, so the turn fails: {}",
+                                rb_err.reason
+                            ))));
+                            continue;
+                        }
+                        if let Some(slot) = self.draft.as_mut() {
+                            slot.lanes.insert(seq, lane);
+                        }
+                        retry_lanes.push((idx, seq, pos, cap, rule));
+                    }
+                    for (idx, seq, pos, cap, rule) in retry_lanes {
+                        let anchor = requests[idx].anchor;
+                        let solo_res = (|| -> Result<()> {
+                            let active_seq = self.active_seq;
+                            let decoder_history = self.decoder.history.as_slice();
+                            let rows = &self.rows;
+                            let history = seq_history_ref(active_seq, decoder_history, rows, seq)
+                                .ok_or_else(|| {
+                                Error::from_reason(format!(
+                                    "Qwen4 draft proposal: unknown sequence {seq}"
+                                ))
+                            })?;
+                            let slot = self
+                                .draft
+                                .as_mut()
+                                .ok_or_else(|| Error::from_reason("Qwen4 draft missing"))?;
+                            let model = Arc::clone(&slot.model);
+                            let lane = slot
+                                .lanes
+                                .get_mut(&seq)
+                                .ok_or_else(|| Error::from_reason("Qwen4 draft lane missing"))?;
+                            let passes = std::mem::take(&mut lane.pending_taps);
+                            if !passes.is_empty()
+                                || usize::try_from(lane.context.logical_len()).ok()
+                                    != Some(history.len())
+                            {
+                                follow_history(&model, &mut lane.context, &passes, history)?;
+                            }
+                            lane.pre_propose_rollback = None;
+                            lane.context.clear_pre_propose_handles();
+                            #[cfg(test)]
+                            if rule {
+                                slot.chosen.push((seq, None, lane.record.kept, cap + 1, 1));
+                            }
+                            #[cfg(not(test))]
+                            let _ = (cap, rule);
+                            lane.record.offer_count(pos, anchor, 0);
+                            #[cfg(test)]
+                            slot.offered.push((seq, pos, 0));
+                            Ok(())
+                        })();
+                        match solo_res {
+                            Ok(()) => {
+                                self.decoder
+                                    .weights
+                                    .live
+                                    .draft_one_row_cycles
+                                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                                results[idx] = Some(Ok(empty_proposal()));
+                            }
+                            Err(err) => {
+                                results[idx] = Some(Err(Error::from_reason(format!(
+                                    "qwen4_exp DFlash2 draft: the proposal failed, so the turn fails: {}",
+                                    err.reason
+                                ))));
+                            }
+                        }
+                    }
+                    return results
+                        .into_iter()
+                        .map(|r| r.unwrap_or_else(|| Ok(empty_proposal())))
+                        .collect();
+                }
                 for (idx, seq, pos, cap, rule, _, mut lane) in extracted {
                     let anchor = requests[idx].anchor;
                     lane.pre_propose_rollback = None;
@@ -2836,6 +3092,31 @@ impl super::super::Inner {
                                     }
                                     if eff_cap == 0 {
                                         lane.context.restore_pre_propose_handles();
+                                        if follow_batch_deferred && batch_append_ids.contains(&seq)
+                                        {
+                                            if let Err(flush_err) = flush_draft_context(
+                                                &lane.context,
+                                                "qwen4::draft::follow_batch",
+                                            ) {
+                                                if let Err(rb_err) = lane.restore_rollback() {
+                                                    tracing::warn!(
+                                                        "Qwen4Exp draft: rollback restore failed for seq {seq}: {rb_err}; clearing lane"
+                                                    );
+                                                    lane.active_turn = false;
+                                                }
+                                                if let Some(slot) = self.draft.as_mut() {
+                                                    slot.lanes.insert(seq, lane);
+                                                }
+                                                results[idx] = Some(Err(Error::from_reason(
+                                                    format!(
+                                                        "qwen4_exp DFlash2 draft: the proposal failed, so the turn fails: {}",
+                                                        flush_err.reason
+                                                    ),
+                                                )));
+                                                continue;
+                                            }
+                                            lane.pre_propose_rollback = None;
+                                        }
                                         lane.record.offer_count(pos, anchor, 0);
                                         (empty_proposal(), 0)
                                     } else {
@@ -2867,6 +3148,31 @@ impl super::super::Inner {
                                     }
                                     if eff_cap == 0 {
                                         lane.context.restore_pre_propose_handles();
+                                        if follow_batch_deferred && batch_append_ids.contains(&seq)
+                                        {
+                                            if let Err(flush_err) = flush_draft_context(
+                                                &lane.context,
+                                                "qwen4::draft::follow_batch",
+                                            ) {
+                                                if let Err(rb_err) = lane.restore_rollback() {
+                                                    tracing::warn!(
+                                                        "Qwen4Exp draft: rollback restore failed for seq {seq}: {rb_err}; clearing lane"
+                                                    );
+                                                    lane.active_turn = false;
+                                                }
+                                                if let Some(slot) = self.draft.as_mut() {
+                                                    slot.lanes.insert(seq, lane);
+                                                }
+                                                results[idx] = Some(Err(Error::from_reason(
+                                                    format!(
+                                                        "qwen4_exp DFlash2 draft: the proposal failed, so the turn fails: {}",
+                                                        flush_err.reason
+                                                    ),
+                                                )));
+                                                continue;
+                                            }
+                                            lane.pre_propose_rollback = None;
+                                        }
                                         lane.record.offer_count(pos, anchor, 0);
                                         (empty_proposal(), 0)
                                     } else {
@@ -3443,7 +3749,7 @@ impl super::super::Inner {
     fn flat_dflash2_fail_closed(&mut self, error: Error) -> Error {
         self.decoder.draft_taps_off();
         self.decoder.reset();
-        self.saved_history.clear();
+        self.clear_saved_history();
         if let Some(slot) = self.draft.as_mut() {
             slot.lanes.clear();
             slot.open_draft_turns.clear();
@@ -3498,17 +3804,18 @@ impl crate::engine::dspark_turn::FlatDsparkBackend for super::super::Inner {
             .model
             .clone();
 
-        let cached_len = self.saved_history.len();
+        let saved = self.saved_history_slice();
+        let cached_len = saved.len();
         let solo_aligned = self.draft.as_ref().is_some_and(|slot| {
             usize::try_from(slot.solo_context.logical_len()).ok() == Some(cached_len)
-                && slot.solo_context.token_history() == self.saved_history.as_slice()
+                && slot.solo_context.token_history() == saved
         });
         let can_reuse = params.reuse_cache
             && cached_len > 0
             && tokens.len() > cached_len
             && !self.decoder.has_media_rope()
-            && self.decoder.history == self.saved_history
-            && tokens.starts_with(&self.saved_history)
+            && self.decoder.history == saved
+            && tokens.starts_with(saved)
             && solo_aligned;
 
         let (prefill_tokens, cached_prefix_len) = if can_reuse {
@@ -3527,7 +3834,7 @@ impl crate::engine::dspark_turn::FlatDsparkBackend for super::super::Inner {
         } else {
             // Start cold so flat target state and DFlash2 context stay aligned.
             self.decoder.reset();
-            self.saved_history.clear();
+            self.clear_saved_history();
             if let Some(slot) = self.draft.as_mut() {
                 slot.solo_context.reset();
                 slot.solo_seq = self.active_seq;
@@ -3599,10 +3906,10 @@ impl crate::engine::dspark_turn::FlatDsparkBackend for super::super::Inner {
     ) -> Result<()> {
         self.decoder.draft_taps_off();
         if reuse_cache {
-            self.saved_history = self.decoder.history.clone();
+            self.sync_saved_history_from_decoder();
         } else {
             self.decoder.reset();
-            self.saved_history.clear();
+            self.clear_saved_history();
             if let Some(slot) = self.draft.as_mut() {
                 slot.solo_context.reset();
                 slot.solo_seq = None;

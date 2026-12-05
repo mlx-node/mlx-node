@@ -2577,4 +2577,658 @@ mod direct_tests {
             );
         }
     }
+
+    #[test]
+    fn qwen4_engram_sidecar_discovery_ranking_precedence_and_rejection() {
+        use crate::utils::gguf_test_fixtures::build_minimal_gguf;
+
+        const WIDTH: usize = 128;
+        const MIN_ROWS: usize = 500;
+        const PADDED_ROWS: usize = 512; // matches real 512-row alignment padding (+12 <= 4096)
+
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let make_temp = |tag: &str| {
+            let dir = std::env::temp_dir().join(format!(
+                "qwen4-engram-sidecar-{tag}-{}",
+                uuid::Uuid::new_v4()
+            ));
+            fs::create_dir_all(&dir).unwrap();
+            (dir.clone(), Cleanup(dir))
+        };
+
+        let make_shard1_bytes = |split_count: u16, total_tensors: u32| -> Vec<u8> {
+            let tok_payload = vec![0u8; WIDTH * 4 * 4]; // [128, 4] F32
+            build_minimal_gguf(
+                &[
+                    (
+                        "general.architecture",
+                        GgufMetaValue::String("qwen4exp".into()),
+                    ),
+                    ("split.no", GgufMetaValue::Uint16(0)),
+                    ("split.count", GgufMetaValue::Uint16(split_count)),
+                    ("split.tensors.count", GgufMetaValue::Uint32(total_tensors)),
+                    ("qwen4exp.ple.layers", GgufMetaValue::ArrayU32(vec![1])),
+                    (
+                        "qwen4exp.embedding_length_per_layer_input",
+                        GgufMetaValue::Uint32(WIDTH as u32),
+                    ),
+                    (
+                        "qwen4exp.ple.head_offsets",
+                        GgufMetaValue::ArrayU32(vec![0, 200]),
+                    ),
+                    (
+                        "qwen4exp.ple.head_vocab_sizes",
+                        GgufMetaValue::ArrayU32(vec![200, (MIN_ROWS - 200) as u32]),
+                    ),
+                ],
+                &[(
+                    "token_embd.weight",
+                    &[WIDTH as u64, 4],
+                    GgufTensorType::F32,
+                    &tok_payload,
+                )],
+            )
+        };
+
+        let make_q8_0_payload = |rows: usize, width: usize| -> Vec<u8> {
+            let blocks_per_row = width / 32;
+            let mut raw = Vec::with_capacity(rows * blocks_per_row * 34);
+            for row in 0..rows {
+                for blk in 0..blocks_per_row {
+                    let scale = (((row * 13 + blk * 7) % 31) as f32 - 15.0) * 0.015625;
+                    raw.extend(half::f16::from_f32(scale).to_bits().to_le_bytes());
+                    for lane in 0..32usize {
+                        let q = ((row + blk * 11 + lane * 3) % 251) as i32 - 125;
+                        raw.push(q as i8 as u8);
+                    }
+                }
+            }
+            raw
+        };
+
+        let make_payload = |ty: GgufTensorType, rows: usize, width: usize| -> Vec<u8> {
+            if ty == GgufTensorType::Q8_0 {
+                return make_q8_0_payload(rows, width);
+            }
+            let blocks = (rows * width) / ty.block_size();
+            vec![0u8; blocks * ty.type_size()]
+        };
+
+        let make_engram_bytes = |ty: GgufTensorType, rows: usize, width: usize| -> Vec<u8> {
+            let payload = make_payload(ty, rows, width);
+            // Mirrors real Unsloth header: split.no=0 (u16), split.count=1 (u16),
+            // split.tensors.count=882 (i32, non-MTP count, must NOT be matched against shard 1).
+            build_minimal_gguf(
+                &[
+                    ("split.no", GgufMetaValue::Uint16(0)),
+                    ("split.count", GgufMetaValue::Uint16(1)),
+                    ("split.tensors.count", GgufMetaValue::Int32(882)),
+                ],
+                &[(
+                    "per_layer_token_embd.weight",
+                    &[width as u64, rows as u64],
+                    ty,
+                    &payload,
+                )],
+            )
+        };
+
+        let make_shard2_bytes = |ty: GgufTensorType, rows: usize, width: usize| -> Vec<u8> {
+            let payload = make_payload(ty, rows, width);
+            build_minimal_gguf(
+                &[
+                    ("split.no", GgufMetaValue::Uint16(1)),
+                    ("split.count", GgufMetaValue::Uint16(2)),
+                    ("split.tensors.count", GgufMetaValue::Uint32(2)),
+                ],
+                &[(
+                    "per_layer_token_embd.weight",
+                    &[width as u64, rows as u64],
+                    ty,
+                    &payload,
+                )],
+            )
+        };
+
+        // 1. 1-of-2 split + parent `engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file` opens,
+        //    mmaps Q8_0, decodes rows inline, and changes checkpoint_identity when swapped.
+        {
+            let (root, _cleanup) = make_temp("open-q8-swap");
+            let quant_dir = root.join("UD-Q4_K_XL");
+            let engram_dir = root.join("engram");
+            fs::create_dir_all(&quant_dir).unwrap();
+            fs::create_dir_all(&engram_dir).unwrap();
+
+            let shard1 = quant_dir.join("Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf");
+            fs::write(&shard1, make_shard1_bytes(2, 2)).unwrap();
+
+            let q8_sidecar = engram_dir.join("Qwen4-35B-A3B-engram-Q8_0.gguf_file");
+            let q8_payload = make_q8_0_payload(PADDED_ROWS, WIDTH);
+            fs::write(
+                &q8_sidecar,
+                build_minimal_gguf(
+                    &[
+                        ("split.no", GgufMetaValue::Uint16(0)),
+                        ("split.count", GgufMetaValue::Uint16(1)),
+                        ("split.tensors.count", GgufMetaValue::Int32(882)),
+                    ],
+                    &[(
+                        "per_layer_token_embd.weight",
+                        &[WIDTH as u64, PADDED_ROWS as u64],
+                        GgufTensorType::Q8_0,
+                        &q8_payload,
+                    )],
+                ),
+            )
+            .unwrap();
+
+            let mut store = Store::open_fixture(&shard1, Some(&root.join("cache1"))).unwrap();
+            let desc = store.descriptor("per_layer_token_embd.weight").unwrap();
+            assert_eq!(desc.shape, vec![PADDED_ROWS, WIDTH]);
+            assert!(matches!(
+                desc.encoding,
+                Encoding::Gguf(GgufTensorType::Q8_0)
+            ));
+            let sidecar_canon = q8_sidecar.canonicalize().unwrap();
+            assert_eq!(desc.path, sidecar_canon);
+
+            let row_ids = [0usize, 7, 123, 511];
+            let decoded = store
+                .lookup_rows("per_layer_token_embd.weight", &row_ids)
+                .unwrap();
+            assert_eq!(decoded.dtype().unwrap(), DType::BFloat16);
+            assert_eq!(
+                decoded.shape().unwrap().as_ref(),
+                &[row_ids.len() as i64, WIDTH as i64]
+            );
+            #[cfg(unix)]
+            {
+                assert!(
+                    store.mapped_files.contains_key(&sidecar_canon),
+                    "Q8_0 engram sidecar must be mmap-backed on Unix"
+                );
+                assert!(store.skips_row_prefetch("per_layer_token_embd.weight"));
+                assert!(store.rows.is_none());
+                assert!(store.cache.is_empty() && store.window_banks.is_empty());
+            }
+            let got = decoded.to_uint16_native().unwrap();
+            let row_bytes = (WIDTH / 32) * 34;
+            let mut want = Vec::with_capacity(row_ids.len() * WIDTH);
+            for &rid in &row_ids {
+                let row = &q8_payload[rid * row_bytes..(rid + 1) * row_bytes];
+                for blk in row.as_chunks::<34>().0 {
+                    let d = half::f16::from_le_bytes([blk[0], blk[1]]).to_f32();
+                    for &q in &blk[2..] {
+                        want.push(half::bf16::from_f32(d * (q as i8 as f32)).to_bits());
+                    }
+                }
+            }
+            assert_eq!(got.as_slice(), want.as_slice());
+
+            let id_q8 = store.checkpoint_identity().unwrap().to_owned();
+            drop(store);
+
+            // Swap Q8_0 sidecar for IQ4_NL sidecar -> checkpoint_identity must change.
+            fs::remove_file(&q8_sidecar).unwrap();
+            let iq4_sidecar = engram_dir.join("Qwen4-35B-A3B-engram-IQ4_NL.gguf_file");
+            fs::write(
+                &iq4_sidecar,
+                make_engram_bytes(GgufTensorType::IQ4NL, PADDED_ROWS, WIDTH),
+            )
+            .unwrap();
+            let store_iq4 = Store::open_fixture(&shard1, Some(&root.join("cache2"))).unwrap();
+            assert!(matches!(
+                store_iq4
+                    .descriptor("per_layer_token_embd.weight")
+                    .unwrap()
+                    .encoding,
+                Encoding::Gguf(GgufTensorType::IQ4NL)
+            ));
+            let id_iq4 = store_iq4.checkpoint_identity().unwrap().to_owned();
+            assert_ne!(
+                id_q8, id_iq4,
+                "swapping Q8_0 and IQ4_NL engram sidecars must change checkpoint_identity"
+            );
+        }
+
+        // 2. Existing normal `-00002-of-00002.gguf` takes precedence over `engram/` sidecar.
+        {
+            let (root, _cleanup) = make_temp("shard2-precedence");
+            let quant_dir = root.join("UD-Q4_K_XL");
+            let engram_dir = root.join("engram");
+            fs::create_dir_all(&quant_dir).unwrap();
+            fs::create_dir_all(&engram_dir).unwrap();
+
+            let shard1 = quant_dir.join("Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf");
+            let shard2 = quant_dir.join("Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf");
+            fs::write(&shard1, make_shard1_bytes(2, 2)).unwrap();
+            fs::write(
+                &shard2,
+                make_shard2_bytes(GgufTensorType::IQ4NL, PADDED_ROWS, WIDTH),
+            )
+            .unwrap();
+            fs::write(
+                engram_dir.join("Qwen4-35B-A3B-engram-Q8_0.gguf_file"),
+                make_engram_bytes(GgufTensorType::Q8_0, PADDED_ROWS, WIDTH),
+            )
+            .unwrap();
+
+            let store = Store::open_fixture(&shard1, Some(&root.join("cache"))).unwrap();
+            let desc = store.descriptor("per_layer_token_embd.weight").unwrap();
+            assert_eq!(desc.path, shard2.canonicalize().unwrap());
+            assert!(matches!(
+                desc.encoding,
+                Encoding::Gguf(GgufTensorType::IQ4NL)
+            ));
+        }
+
+        // 2b. Sibling `engram/` takes precedence over parent `engram/` even if parent has higher precision.
+        {
+            let (root, _cleanup) = make_temp("sibling-before-parent");
+            let quant_dir = root.join("UD-Q4_K_XL");
+            let sibling_engram = quant_dir.join("engram");
+            let parent_engram = root.join("engram");
+            fs::create_dir_all(&sibling_engram).unwrap();
+            fs::create_dir_all(&parent_engram).unwrap();
+
+            let shard1 = quant_dir.join("Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf");
+            fs::write(&shard1, make_shard1_bytes(2, 2)).unwrap();
+
+            let sibling_file = sibling_engram.join("Qwen4-engram-IQ4_NL.gguf_file");
+            fs::write(
+                &sibling_file,
+                make_engram_bytes(GgufTensorType::IQ4NL, PADDED_ROWS, WIDTH),
+            )
+            .unwrap();
+            fs::write(
+                parent_engram.join("Qwen4-engram-BF16.gguf_file"),
+                make_engram_bytes(GgufTensorType::BF16, PADDED_ROWS, WIDTH),
+            )
+            .unwrap();
+
+            let store = Store::open_fixture(&shard1, Some(&root.join("cache"))).unwrap();
+            let desc = store.descriptor("per_layer_token_embd.weight").unwrap();
+            assert_eq!(desc.path, sibling_file.canonicalize().unwrap());
+            assert!(matches!(
+                desc.encoding,
+                Encoding::Gguf(GgufTensorType::IQ4NL)
+            ));
+        }
+
+        // 3. Precision ranking (`BF16 > Q8_0 > Q5_1 > IQ4_NL`), truncated skip,
+        //    and fail-closed on same-tier tie.
+        {
+            let (root, _cleanup) = make_temp("ranking-and-tie");
+            let quant_dir = root.join("UD-Q4_K_XL");
+            let engram_dir = root.join("engram");
+            fs::create_dir_all(&quant_dir).unwrap();
+            fs::create_dir_all(&engram_dir).unwrap();
+
+            let shard1 = quant_dir.join("Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf");
+            fs::write(&shard1, make_shard1_bytes(2, 2)).unwrap();
+
+            let f_bf16 = engram_dir.join("Qwen4-engram-BF16.gguf_file");
+            let f_q8 = engram_dir.join("Qwen4-engram-Q8_0.gguf_file");
+            let f_q5 = engram_dir.join("Qwen4-engram-Q5_1.gguf_file");
+            let f_iq4 = engram_dir.join("Qwen4-engram-IQ4_NL.gguf_file");
+            fs::write(
+                &f_bf16,
+                make_engram_bytes(GgufTensorType::BF16, PADDED_ROWS, WIDTH),
+            )
+            .unwrap();
+            fs::write(
+                &f_q8,
+                make_engram_bytes(GgufTensorType::Q8_0, PADDED_ROWS, WIDTH),
+            )
+            .unwrap();
+            fs::write(
+                &f_q5,
+                make_engram_bytes(GgufTensorType::Q5_1, PADDED_ROWS, WIDTH),
+            )
+            .unwrap();
+            fs::write(
+                &f_iq4,
+                make_engram_bytes(GgufTensorType::IQ4NL, PADDED_ROWS, WIDTH),
+            )
+            .unwrap();
+
+            for (expected, to_remove) in [
+                (GgufTensorType::BF16, Some(&f_bf16)),
+                (GgufTensorType::Q8_0, Some(&f_q8)),
+                (GgufTensorType::Q5_1, Some(&f_q5)),
+                (GgufTensorType::IQ4NL, None),
+            ] {
+                let store = Store::open_fixture(&shard1, Some(&root.join("cache"))).unwrap();
+                let ty = match store
+                    .descriptor("per_layer_token_embd.weight")
+                    .unwrap()
+                    .encoding
+                {
+                    Encoding::Gguf(t) => t,
+                    _ => panic!("expected GGUF encoding"),
+                };
+                assert_eq!(ty, expected, "expected {expected:?} to win precision rank");
+                if let Some(p) = to_remove {
+                    fs::remove_file(p).unwrap();
+                }
+            }
+
+            // Truncated higher-tier BF16 is skipped with warning, so valid IQ4_NL still wins.
+            let mut trunc_bf16 = make_engram_bytes(GgufTensorType::BF16, PADDED_ROWS, WIDTH);
+            trunc_bf16.truncate(trunc_bf16.len() - 16);
+            fs::write(&f_bf16, trunc_bf16).unwrap();
+            let store = Store::open_fixture(&shard1, Some(&root.join("cache"))).unwrap();
+            assert!(matches!(
+                store
+                    .descriptor("per_layer_token_embd.weight")
+                    .unwrap()
+                    .encoding,
+                Encoding::Gguf(GgufTensorType::IQ4NL)
+            ));
+            fs::remove_file(&f_bf16).unwrap();
+
+            // Same-tier tie (two valid IQ4_NL files) must fail closed.
+            let f_iq4_dup = engram_dir.join("Qwen4-engram-IQ4_NL-alt.gguf_file");
+            fs::write(
+                &f_iq4_dup,
+                make_engram_bytes(GgufTensorType::IQ4NL, PADDED_ROWS, WIDTH),
+            )
+            .unwrap();
+            let tie_err = match Store::open_fixture(&shard1, Some(&root.join("cache"))) {
+                Ok(_) => panic!("same-tier tie must fail closed"),
+                Err(e) => e,
+            };
+            assert!(
+                tie_err.reason.contains("Ambiguous Qwen4 engram sidecars"),
+                "{}",
+                tie_err.reason
+            );
+        }
+
+        // 4. Rejects wrong-shape engram sidecar, non-engram `.gguf_file`, missing earlier shard,
+        //    or missing sidecar, preserving the original `"Expected one GGUF split"` error.
+        for case in [
+            "wrong-width",
+            "too-few-rows",
+            "too-many-rows",
+            "non-engram-name",
+            "missing",
+            "missing-middle-shard",
+        ] {
+            let (root, _cleanup) = make_temp(case);
+            let quant_dir = root.join("UD-Q4_K_XL");
+            let engram_dir = root.join("engram");
+            fs::create_dir_all(&quant_dir).unwrap();
+            let shard1 = if case == "missing-middle-shard" {
+                let p = quant_dir.join("Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00003.gguf");
+                fs::write(&p, make_shard1_bytes(3, 3)).unwrap();
+                p
+            } else {
+                let p = quant_dir.join("Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf");
+                fs::write(&p, make_shard1_bytes(2, 2)).unwrap();
+                p
+            };
+
+            match case {
+                "wrong-width" => {
+                    fs::create_dir_all(&engram_dir).unwrap();
+                    fs::write(
+                        engram_dir.join("Qwen4-engram-Q8_0.gguf_file"),
+                        make_engram_bytes(GgufTensorType::Q8_0, PADDED_ROWS, WIDTH + 32),
+                    )
+                    .unwrap();
+                }
+                "too-few-rows" => {
+                    fs::create_dir_all(&engram_dir).unwrap();
+                    fs::write(
+                        engram_dir.join("Qwen4-engram-Q8_0.gguf_file"),
+                        make_engram_bytes(GgufTensorType::Q8_0, MIN_ROWS - 1, WIDTH),
+                    )
+                    .unwrap();
+                }
+                "too-many-rows" => {
+                    fs::create_dir_all(&engram_dir).unwrap();
+                    fs::write(
+                        engram_dir.join("Qwen4-engram-Q8_0.gguf_file"),
+                        make_engram_bytes(GgufTensorType::Q8_0, MIN_ROWS + 4097, WIDTH),
+                    )
+                    .unwrap();
+                }
+                "non-engram-name" => {
+                    fs::create_dir_all(&engram_dir).unwrap();
+                    fs::write(
+                        engram_dir.join("imatrix_unsloth.gguf_file"),
+                        make_engram_bytes(GgufTensorType::Q8_0, PADDED_ROWS, WIDTH),
+                    )
+                    .unwrap();
+                }
+                "missing-middle-shard" => {
+                    fs::create_dir_all(&engram_dir).unwrap();
+                    fs::write(
+                        engram_dir.join("Qwen4-engram-Q8_0.gguf_file"),
+                        make_engram_bytes(GgufTensorType::Q8_0, PADDED_ROWS, WIDTH),
+                    )
+                    .unwrap();
+                }
+                "missing" => {}
+                _ => unreachable!(),
+            }
+
+            let err = match Store::open_fixture(&shard1, Some(&root.join("cache"))) {
+                Ok(_) => panic!("{case}: expected split failure"),
+                Err(e) => e,
+            };
+            assert!(
+                err.reason.contains("Expected one GGUF split"),
+                "{case}: expected original split error, got: {}",
+                err.reason
+            );
+        }
+
+        // 5. Unsupported `Q5_0` engram sidecar is skipped when `IQ4_NL` is present
+        //    (selecting `IQ4_NL` and serving `lookup_rows` cleanly), and a lone
+        //    `Q5_0` engram sidecar is rejected.
+        {
+            let (root, _cleanup) = make_temp("skip-q5-0");
+            let quant_dir = root.join("UD-Q4_K_XL");
+            let engram_dir = root.join("engram");
+            fs::create_dir_all(&quant_dir).unwrap();
+            fs::create_dir_all(&engram_dir).unwrap();
+
+            let shard1 = quant_dir.join("Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf");
+            fs::write(&shard1, make_shard1_bytes(2, 2)).unwrap();
+
+            let q5_0_sidecar = engram_dir.join("Qwen4-35B-A3B-engram-Q5_0.gguf_file");
+            fs::write(
+                &q5_0_sidecar,
+                make_engram_bytes(GgufTensorType::Q5_0, PADDED_ROWS, WIDTH),
+            )
+            .unwrap();
+
+            // Lone Q5_0 sidecar must be rejected (preserving the original split error).
+            let lone_q5_0_err = match Store::open_fixture(&shard1, Some(&root.join("cache-lone"))) {
+                Ok(_) => panic!("lone Q5_0 engram sidecar must be rejected"),
+                Err(e) => e,
+            };
+            assert!(
+                lone_q5_0_err.reason.contains("Expected one GGUF split"),
+                "expected original split error for lone Q5_0 sidecar, got: {}",
+                lone_q5_0_err.reason
+            );
+
+            // Adding a valid IQ4_NL sidecar skips Q5_0 and selects IQ4_NL cleanly.
+            let blocks_per_row = WIDTH / 32;
+            let mut iq4_payload = Vec::with_capacity(PADDED_ROWS * blocks_per_row * 18);
+            for row in 0..PADDED_ROWS {
+                for blk in 0..blocks_per_row {
+                    let scale = (((row * 7 + blk * 5) % 29) as f32 - 14.0) * 0.015625;
+                    iq4_payload.extend(half::f16::from_f32(scale).to_bits().to_le_bytes());
+                    for lane in 0..16usize {
+                        let lo = ((row + blk + lane) & 0x0f) as u8;
+                        let hi = ((row * 3 + blk + lane + 5) & 0x0f) as u8;
+                        iq4_payload.push(lo | (hi << 4));
+                    }
+                }
+            }
+            let iq4_sidecar = engram_dir.join("Qwen4-35B-A3B-engram-IQ4_NL.gguf_file");
+            fs::write(
+                &iq4_sidecar,
+                build_minimal_gguf(
+                    &[
+                        ("split.no", GgufMetaValue::Uint16(0)),
+                        ("split.count", GgufMetaValue::Uint16(1)),
+                        ("split.tensors.count", GgufMetaValue::Int32(882)),
+                    ],
+                    &[(
+                        "per_layer_token_embd.weight",
+                        &[WIDTH as u64, PADDED_ROWS as u64],
+                        GgufTensorType::IQ4NL,
+                        &iq4_payload,
+                    )],
+                ),
+            )
+            .unwrap();
+
+            let mut store = Store::open_fixture(&shard1, Some(&root.join("cache-iq4"))).unwrap();
+            let desc = store
+                .descriptor("per_layer_token_embd.weight")
+                .unwrap()
+                .clone();
+            assert_eq!(desc.path, iq4_sidecar.canonicalize().unwrap());
+            assert!(matches!(
+                desc.encoding,
+                Encoding::Gguf(GgufTensorType::IQ4NL)
+            ));
+
+            let row_ids = [0usize, 5, 199, 511];
+            let decoded = store
+                .lookup_rows("per_layer_token_embd.weight", &row_ids)
+                .unwrap();
+            assert_eq!(decoded.dtype().unwrap(), DType::BFloat16);
+            assert_eq!(
+                decoded.shape().unwrap().as_ref(),
+                &[row_ids.len() as i64, WIDTH as i64]
+            );
+            let got = decoded.to_uint16_native().unwrap();
+            let expected_rows: Vec<MxArray> = row_ids
+                .iter()
+                .map(|&rid| desc.import_rows(rid, 1).unwrap().dense().unwrap())
+                .collect();
+            let expected = MxArray::concatenate_many(expected_rows.iter().collect(), Some(0))
+                .unwrap()
+                .astype(DType::BFloat16)
+                .unwrap()
+                .to_uint16_native()
+                .unwrap();
+            assert_eq!(got.as_slice(), expected.as_slice());
+        }
+
+        // 6. 3-part qwen4exp split prefix (00001-of-00003 + 00002-of-00003) +
+        //    `engram-Q8_0.gguf_file` opens cleanly via `Store::open_fixture` and
+        //    serves tensors from shards 1, 2, and the engram sidecar.
+        {
+            let (root, _cleanup) = make_temp("three-part-prefix");
+            let quant_dir = root.join("UD-Q4_K_XL");
+            let engram_dir = root.join("engram");
+            fs::create_dir_all(&quant_dir).unwrap();
+            fs::create_dir_all(&engram_dir).unwrap();
+
+            let shard1 = quant_dir.join("Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00003.gguf");
+            let shard2 = quant_dir.join("Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00003.gguf");
+            fs::write(&shard1, make_shard1_bytes(3, 3)).unwrap();
+            let shard2_payload = vec![0u8; WIDTH * 4 * 4];
+            fs::write(
+                &shard2,
+                build_minimal_gguf(
+                    &[
+                        ("split.no", GgufMetaValue::Uint16(1)),
+                        ("split.count", GgufMetaValue::Uint16(3)),
+                        ("split.tensors.count", GgufMetaValue::Uint32(3)),
+                    ],
+                    &[(
+                        "output.weight",
+                        &[WIDTH as u64, 4],
+                        GgufTensorType::F32,
+                        &shard2_payload,
+                    )],
+                ),
+            )
+            .unwrap();
+            let engram_path = engram_dir.join("Qwen4-35B-A3B-engram-Q8_0.gguf_file");
+            fs::write(
+                &engram_path,
+                make_engram_bytes(GgufTensorType::Q8_0, PADDED_ROWS, WIDTH),
+            )
+            .unwrap();
+
+            let mut store = Store::open_fixture(&shard1, Some(&root.join("cache"))).unwrap();
+            assert_eq!(
+                store.descriptor("token_embd.weight").unwrap().path,
+                shard1.canonicalize().unwrap()
+            );
+            assert_eq!(
+                store.descriptor("output.weight").unwrap().path,
+                shard2.canonicalize().unwrap()
+            );
+            let ple_desc = store.descriptor("per_layer_token_embd.weight").unwrap();
+            assert_eq!(ple_desc.path, engram_path.canonicalize().unwrap());
+            assert!(matches!(
+                ple_desc.encoding,
+                Encoding::Gguf(GgufTensorType::Q8_0)
+            ));
+            let rows = store
+                .lookup_rows("per_layer_token_embd.weight", &[0, 42, 511])
+                .unwrap();
+            assert_eq!(rows.dtype().unwrap(), DType::BFloat16);
+            assert_eq!(rows.shape().unwrap().as_ref(), &[3, WIDTH as i64]);
+        }
+
+        // 7. Symlinked managed layout (e.g. Locate linked mode): `logical_parent/engram/`
+        //    takes precedence over an external `canonical_sibling/engram/` even if the
+        //    external directory contains a higher-tier or tied candidate.
+        #[cfg(unix)]
+        {
+            let (root, _cleanup) = make_temp("symlink-logical-parent-precedence");
+            let ext_quant = root.join("external").join("UD-Q4_K_XL");
+            let ext_sibling_engram = ext_quant.join("engram");
+            let managed_quant = root.join("managed").join("UD-Q4_K_XL");
+            let managed_parent_engram = root.join("managed").join("engram");
+            fs::create_dir_all(&ext_sibling_engram).unwrap();
+            fs::create_dir_all(&managed_quant).unwrap();
+            fs::create_dir_all(&managed_parent_engram).unwrap();
+
+            let ext_shard1 = ext_quant.join("Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf");
+            fs::write(&ext_shard1, make_shard1_bytes(2, 2)).unwrap();
+            // Higher-tier sidecar in the external canonical sibling dir must NOT override
+            // the managed install's own `logical_parent/engram/`.
+            fs::write(
+                ext_sibling_engram.join("Qwen4-35B-A3B-engram-BF16.gguf_file"),
+                make_engram_bytes(GgufTensorType::BF16, PADDED_ROWS, WIDTH),
+            )
+            .unwrap();
+
+            let managed_shard1 = managed_quant.join("Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf");
+            std::os::unix::fs::symlink(&ext_shard1, &managed_shard1).unwrap();
+            let managed_engram = managed_parent_engram.join("Qwen4-35B-A3B-engram-Q8_0.gguf_file");
+            fs::write(
+                &managed_engram,
+                make_engram_bytes(GgufTensorType::Q8_0, PADDED_ROWS, WIDTH),
+            )
+            .unwrap();
+
+            let store = Store::open_fixture(&managed_shard1, Some(&root.join("cache"))).unwrap();
+            let desc = store.descriptor("per_layer_token_embd.weight").unwrap();
+            assert_eq!(desc.path, managed_engram.canonicalize().unwrap());
+            assert!(matches!(
+                desc.encoding,
+                Encoding::Gguf(GgufTensorType::Q8_0)
+            ));
+        }
+    }
 }

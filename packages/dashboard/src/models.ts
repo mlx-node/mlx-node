@@ -35,7 +35,14 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { matchFamily } from '@mlx-node/agent/catalog';
 import { isDraftOnlyConfig } from '@mlx-node/lm/draft-companion';
 import { readGgufDiscoveryMetadataSync, type GgufDiscoveryMetadata } from '@mlx-node/lm/gguf-metadata';
-import { bareGgufFamily, ggufSplitPartNames, isGgufCompanionName } from '@mlx-node/lm/model-discovery';
+import {
+  bareGgufFamily,
+  ggufSplitPartNames,
+  ggufSplitPrefixPartNames,
+  isGgufCompanionName,
+  isGgufEngramName,
+  pickGgufEngramName,
+} from '@mlx-node/lm/model-discovery';
 import { ggufNames, ggufVariant } from '@mlx-node/lm/model-variant';
 
 export interface LocalModel {
@@ -159,11 +166,18 @@ function readLocated(value: unknown): LocatedRecord | undefined {
 
 /**
  * A file Locate gives a second name or a link instead of a copy: its path ends in `.gguf`, `.safetensors` or
- * `.pdiparams`, in any case. Split parts, projectors, drafts and heads included.
+ * `.pdiparams`, in any case, or is a standalone GGUF Engram sidecar (`*engram*.gguf_file`). Split parts, projectors,
+ * drafts, heads, and Engram tables included; non-Engram `.gguf_file` artifacts such as `imatrix_unsloth.gguf_file`
+ * stay excluded.
  */
 export function isLinkableFile(path: string): boolean {
   const lower = path.toLowerCase();
-  return lower.endsWith('.gguf') || lower.endsWith('.safetensors') || lower.endsWith('.pdiparams');
+  return (
+    lower.endsWith('.gguf') ||
+    lower.endsWith('.safetensors') ||
+    lower.endsWith('.pdiparams') ||
+    isGgufEngramName(basename(path))
+  );
 }
 
 /** The `adopted` record of a marker: `undefined` when absent, `{}` when present in any shape but the one Update writes. */
@@ -381,6 +395,42 @@ function rootGgufNames(modelDir: string, entries: readonly string[]): string[] {
   );
 }
 
+function pickRegularEngram(engramDir: string): { hasCandidates: boolean; picked: string | undefined } {
+  let names: string[];
+  try {
+    names = readdirSync(engramDir);
+  } catch {
+    return { hasCandidates: false, picked: undefined };
+  }
+  const candidates = names.filter((name) => isGgufEngramName(name) && isRegularFile(join(engramDir, name)));
+  if (candidates.length === 0) return { hasCandidates: false, picked: undefined };
+  return { hasCandidates: true, picked: pickGgufEngramName(candidates) };
+}
+
+/**
+ * Resolve a standalone Engram sidecar for a GGUF in `variantDir`, checking `variantDir/engram/` first and then
+ * `rootDir/engram/` when `variantDir` is a subfolder of `rootDir`. Returns a path relative to `variantDir`
+ * (`engram/<file>` or `../engram/<file>`), or `undefined` when absent or ambiguous (same-tier tie).
+ */
+function findEngramSidecar(variantDir: string, rootDir?: string): string | undefined {
+  const sibling = pickRegularEngram(join(variantDir, 'engram'));
+  if (sibling.hasCandidates) return sibling.picked === undefined ? undefined : `engram/${sibling.picked}`;
+  if (rootDir !== undefined && rootDir !== variantDir) {
+    const parent = pickRegularEngram(join(rootDir, 'engram'));
+    if (parent.hasCandidates) return parent.picked === undefined ? undefined : `../engram/${parent.picked}`;
+  }
+  return undefined;
+}
+
+function resolveGgufParts(name: string, names: readonly string[], dir: string, rootDir?: string): string[] | undefined {
+  const parts = ggufSplitPartNames(name, names);
+  if (parts !== undefined) return parts;
+  const prefix = ggufSplitPrefixPartNames(name, names);
+  if (prefix === undefined) return undefined;
+  const engram = findEngramSidecar(dir, rootDir);
+  return engram === undefined ? undefined : [...prefix, engram];
+}
+
 /**
  * The loadable GGUFs one level down in `modelDir`, in variant folders such as `UD-Q4_K_XL/`, which is how downloads
  * lay out a GGUF repository that keeps each build in its own folder. The walk is discovery's for a GGUF repository
@@ -388,8 +438,8 @@ function rootGgufNames(modelDir: string, entries: readonly string[]): string[] {
  * its family name, header and sibling-asset checks are not applied. Only when the root holds no primary safetensors;
  * never a folder whose name starts with `.`; a folder, or a link to one, that holds primary safetensors is skipped;
  * nothing deeper is read. A target is a regular file (links followed) whose name ends in `.gguf` in any case and is
- * not a companion, and that the loader can open: a split set counts from its first part, and only with every part
- * beside it ({@link ggufSplitPartNames}).
+ * not a companion, and that the loader can open: a split set counts from its first part, with every part beside it
+ * ({@link ggufSplitPartNames}) or with parts `1..N-1` paired with a standalone Engram sidecar.
  */
 function variantFolderGgufs(modelDir: string, rootEntries: readonly string[]): (GgufFile & { folder: string })[] {
   const found: (GgufFile & { folder: string })[] = [];
@@ -407,7 +457,7 @@ function variantFolderGgufs(modelDir: string, rootEntries: readonly string[]): (
     if (holdsPrimarySafetensors(variantDir, names)) continue;
     for (const name of names) {
       if (!name.toLowerCase().endsWith('.gguf') || isGgufCompanionName(name)) continue;
-      const parts = ggufSplitPartNames(name, names);
+      const parts = resolveGgufParts(name, names, variantDir, modelDir);
       if (parts !== undefined && parts.every((part) => isRegularFile(join(variantDir, part))))
         found.push({ folder, name, parts });
     }
@@ -451,7 +501,7 @@ function ggufWeightFiles(modelDir: string): GgufFile[] {
   const root = rootGgufNames(modelDir, entries);
   if (root.length === 0) return variantFolderGgufs(modelDir, entries);
   return root.flatMap((name) => {
-    const parts = ggufSplitPartNames(name, entries);
+    const parts = resolveGgufParts(name, entries, modelDir);
     return parts === undefined ? [] : [{ folder: undefined, name, parts }];
   });
 }
@@ -587,6 +637,7 @@ export function isModelFileName(name: string): boolean {
   // Lower case: on a case-insensitive volume discovery and Delete open `Config.json` as `config.json`.
   const lower = name.toLowerCase();
   if (lower === 'config.json') return true;
+  if (isGgufEngramName(lower)) return true;
   return MODEL_FILE_SUFFIXES.some((suffix) => lower.endsWith(suffix));
 }
 

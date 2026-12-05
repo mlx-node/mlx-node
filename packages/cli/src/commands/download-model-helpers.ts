@@ -13,8 +13,10 @@ import {
   ggufProjectorChecksParent,
   ggufSplitPart,
   isGgufCompanionName,
+  isGgufEngramName,
   isGgufProjectorName,
   parseGgufFileName,
+  pickGgufEngramName,
   pickGgufProjector,
 } from '@mlx-node/lm/model-discovery';
 import { ttsComponents } from '@mlx-node/tts/catalog';
@@ -458,6 +460,58 @@ function directGgufFamily(
   return family;
 }
 
+function isRegularFileSync(path: string): boolean {
+  try {
+    return statSync(path).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function pickEngramInDir(engramDir: string): { found: boolean; name: string | undefined } {
+  let names: string[];
+  try {
+    names = readdirSync(engramDir);
+  } catch {
+    return { found: false, name: undefined };
+  }
+  const candidates = names.filter((name) => isGgufEngramName(name) && isRegularFileSync(join(engramDir, name)));
+  if (candidates.length === 0) return { found: false, name: undefined };
+  return { found: true, name: pickGgufEngramName(candidates) };
+}
+
+function findEngramSidecarOnDisk(fullPath: string, outputDir: string): string | undefined {
+  const folder = resolve(dirname(fullPath));
+  const root = resolve(outputDir);
+  const dirs = [join(folder, 'engram')];
+  if (folder !== root) {
+    const parent = dirname(folder);
+    if (parent !== folder) dirs.push(join(parent, 'engram'));
+  }
+  for (const engramDir of dirs) {
+    const result = pickEngramInDir(engramDir);
+    if (!result.found) continue;
+    return result.name === undefined ? undefined : join(engramDir, result.name);
+  }
+  return undefined;
+}
+
+function hasSplitPrefixOrdinals(weightFiles: readonly string[], entry: GgufLoadEntry): boolean {
+  if (entry.shards < 2 || entry.present !== entry.shards - 1) return false;
+  const targetStem = entry.stem.toLowerCase();
+  const ordinals = new Set<number>();
+  for (const path of weightFiles) {
+    const parsed = parseGgufFileName(path);
+    if (parsed !== undefined && parsed.shards === entry.shards && parsed.stem.toLowerCase() === targetStem) {
+      ordinals.add(parsed.ordinal);
+    }
+  }
+  for (let part = 1; part < entry.shards; part++) {
+    if (!ordinals.has(part)) return false;
+  }
+  return true;
+}
+
 /**
  * Post-download guidance for a GGUF selection. Families listed with
  * `ggufArchitectures` load the file directly. `mlx convert` reads one file, so
@@ -473,27 +527,49 @@ export async function ggufNextSteps(outputDir: string, weightFiles: readonly str
   const convert: string[] = [];
   for (const entry of entries) {
     const fullPath = join(outputDir, entry.path);
-    if (entry.present < entry.shards) {
+    const finalShardPath =
+      entry.shards >= 2
+        ? join(
+            outputDir,
+            `${entry.stem}-${String(entry.shards).padStart(5, '0')}-of-${String(entry.shards).padStart(5, '0')}.gguf`,
+          )
+        : undefined;
+    const finalShardOnDisk = finalShardPath !== undefined && isRegularFileSync(finalShardPath);
+    const engramSidecar =
+      entry.present < entry.shards && hasSplitPrefixOrdinals(weightFiles, entry)
+        ? findEngramSidecarOnDisk(fullPath, outputDir)
+        : undefined;
+    if (entry.present < entry.shards && engramSidecar === undefined) {
       incomplete.push(`  ${join(outputDir, entry.stem)}: ${entry.present} of ${entry.shards} shards selected`);
       continue;
     }
     const metadata = await readGgufDiscoveryMetadata(fullPath).catch(() => undefined);
     const family = directGgufFamily(metadata, entry.shards);
     if (family !== undefined) {
-      direct.push(
-        `  ${fullPath}${entry.shards > 1 ? ` (reads the other ${entry.shards - 1} shard(s) beside it)` : ''}`,
-      );
+      const detail =
+        engramSidecar !== undefined
+          ? finalShardOnDisk
+            ? ` (reads ${basename(finalShardPath)} beside it; remove ${basename(finalShardPath)} to use ${basename(engramSidecar)})`
+            : entry.shards > 2
+              ? ` (reads the other ${entry.shards - 2} shard(s) and ${basename(engramSidecar)})`
+              : ` (pairs with ${basename(engramSidecar)})`
+          : entry.shards > 1
+            ? ` (reads the other ${entry.shards - 1} shard(s) beside it)`
+            : '';
+      direct.push(`  ${fullPath}${detail}`);
       const folder = dirname(fullPath);
       if (
         family.ggufDiscovery?.requiresAssets &&
         !(existsSync(join(folder, 'config.json')) && existsSync(join(folder, 'tokenizer.json')))
       ) {
         direct.push(
-          folder === resolve(outputDir)
+          resolve(folder) === resolve(outputDir)
             ? `    needs config.json and tokenizer.json in ${folder}: run again with --assets-repo <base-model repo>`
             : `    needs config.json and tokenizer.json in ${folder}: copy them there from the base-model repo`,
         );
       }
+    } else if (entry.present < entry.shards) {
+      incomplete.push(`  ${join(outputDir, entry.stem)}: ${entry.present} of ${entry.shards} shards selected`);
     } else if (entry.shards > 1) {
       const merged = join(outputDir, `${entry.stem}.gguf`);
       merge.push(`  llama-gguf-split --merge ${fullPath} ${merged}`);

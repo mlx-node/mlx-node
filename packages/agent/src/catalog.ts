@@ -91,6 +91,13 @@ export interface CatalogBuild {
    */
   platforms?: readonly NodeJS.Platform[];
   /**
+   * Physical RAM in GiB below which no UI offers this build: not the wizard
+   * ({@link visibleCatalog}), and not the dashboard Models page or Onboarding
+   * (`buildOfferedOnHost` in `packages/dashboard/ui/src/lib/catalog.ts`).
+   * Absent means this build inherits {@link CatalogEntry.minMemoryGb}.
+   */
+  minMemoryGb?: number;
+  /**
    * Minimum CUDA device memory in GiB required on non-macOS hosts.
    * When set, non-darwin hosts offer this build only when the detected runtime backend is `'cuda'`
    * with at least `minGpuMemoryGb * GIB` bytes of usable device memory (failing closed otherwise).
@@ -174,9 +181,59 @@ const CLAIRIC_SIDECARS = [
 
 export const MODEL_CATALOG: readonly CatalogEntry[] = [
   {
-    label: 'Inkling-2-Mini',
-    description: 'Looped MoE with vision and DFlash2 draft, 1M context — recommended default',
+    label: 'Qwen4-35B-A3B',
+    description:
+      '35B MoE (3B active) with vision and DFlash2 draft, 1M context · streams Engram from SSD — recommended default',
     isDefault: true,
+    minMemoryGb: 32,
+    // macOS / Apple Silicon only for now: CUDA is not supported yet.
+    platforms: ['darwin'],
+    ggufFamily: 'qwen4_exp',
+    builds: [
+      {
+        // Both shards live under `UD-Q6_K/` (shard 1 carries weights + inline
+        // MTP; shard 2 is already the Q8_0 Engram table streamed from SSD),
+        // paired with `mmproj-BF16.gguf` at the repo root (paired by parent
+        // search, BF16 before F16). The trailing `-` in `*UD-Q6_K-*.gguf`
+        // excludes `UD-Q6_K_XL/*`, and the separate `MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf`
+        // is not globbed because the inline MTP head is carried in shard 1.
+        id: 'UD-Q6_K',
+        hfRepo: 'unsloth/Qwen4-35B-A3B-GGUF',
+        globs: ['*UD-Q6_K-*.gguf', 'mmproj-BF16.gguf'],
+        assetsRepo: 'Qwen/Qwen4-35B-A3B',
+        sizeGb: 51.9,
+        source: 'Unsloth GGUF',
+        note: 'Recommended',
+        included: 'Q8_0 Engram streams from SSD · Vision and MTP fallback included',
+        folderSuffix: 'ud-q6_k',
+        minMemoryGb: 64,
+        platforms: ['darwin'],
+      },
+      {
+        // Shard 1 lives under `UD-Q4_K_XL/` (weights + inline MTP), paired with
+        // the standalone Q8_0 Engram table under `engram/` (streamed from SSD,
+        // replacing the lower-precision IQ4_NL shard 2), and `mmproj-BF16.gguf`
+        // at the repo root (paired by parent search, BF16 before F16).
+        // The separate `MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf` is not globbed because
+        // the inline MTP head is carried in shard 1.
+        id: 'UD-Q4_K_XL',
+        hfRepo: 'unsloth/Qwen4-35B-A3B-GGUF',
+        globs: ['*UD-Q4_K_XL-00001-of-00002.gguf', 'engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file', 'mmproj-BF16.gguf'],
+        assetsRepo: 'Qwen/Qwen4-35B-A3B',
+        sizeGb: 47.4,
+        source: 'Unsloth GGUF',
+        included: 'Q8_0 Engram streams from SSD · Vision and MTP fallback included',
+        platforms: ['darwin'],
+      },
+    ],
+    // Shared RadixArk DFlash2 draft pairs with Qwen4-35B-A3B on macOS and
+    // takes precedence over the inline MTP head; downloaded alongside any
+    // build install.
+    draft: { ...QWEN4_35B_DFLASH2, autoInstall: true, platforms: ['darwin'] },
+  },
+  {
+    label: 'Inkling-2-Mini',
+    description: 'Looped MoE with vision and DFlash2 draft, 1M context',
     ggufFamily: 'inkling2',
     builds: [
       {
@@ -268,35 +325,6 @@ export const MODEL_CATALOG: readonly CatalogEntry[] = [
     // precedence over the inline MTP layer; downloaded alongside any build
     // install.
     draft: { ...QWEN38_DFLASH2, autoInstall: true },
-  },
-  {
-    label: 'Qwen4-35B-A3B',
-    description: '35B MoE (3B active) with vision and DFlash2 draft, 1M context · streams Engram from SSD',
-    minMemoryGb: 32,
-    // macOS / Apple Silicon only for now: CUDA is not supported yet.
-    platforms: ['darwin'],
-    ggufFamily: 'qwen4_exp',
-    builds: [
-      {
-        // Two split shards live under `UD-Q4_K_XL/` (shard 1: weights + inline MTP,
-        // shard 2: IQ4_NL Engram table streamed from SSD), and `mmproj-BF16.gguf`
-        // sits at the repo root (paired by parent search, BF16 before F16).
-        // The separate `MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf` is not globbed because
-        // the inline MTP head is carried in shard 1.
-        id: 'UD-Q4_K_XL',
-        hfRepo: 'unsloth/Qwen4-35B-A3B-GGUF',
-        globs: ['*UD-Q4_K_XL*', 'mmproj-BF16.gguf'],
-        assetsRepo: 'Qwen/Qwen4-35B-A3B',
-        sizeGb: 37.1,
-        source: 'Unsloth GGUF',
-        included: 'Vision and MTP fallback included · Engram streams from SSD',
-        platforms: ['darwin'],
-      },
-    ],
-    // Shared RadixArk DFlash2 draft pairs with Qwen4-35B-A3B on macOS and
-    // takes precedence over the inline MTP head; downloaded alongside any
-    // build install.
-    draft: { ...QWEN4_35B_DFLASH2, autoInstall: true, platforms: ['darwin'] },
   },
   {
     label: 'Qwen3.8-Flash-Next',
@@ -601,18 +629,23 @@ export function catalogSupportedOnPlatform(
 }
 
 /**
- * Whether `build` is supported on a host with `platform` and optional `gpu` capabilities.
+ * Whether `build` is supported on a host with `platform`, optional `gpu` capabilities, and optional `totalMemBytes`.
  *
- * On non-darwin platforms, a build declaring {@link CatalogBuild.minGpuMemoryGb} fails closed:
- * it is supported only when `gpu` reports `backend === 'cuda'` with at least
- * `minGpuMemoryGb * GIB` bytes of usable device memory.
+ * When `totalMemBytes` is supplied, a build declaring {@link CatalogBuild.minMemoryGb} requires at least
+ * `minMemoryGb * GIB` bytes of physical RAM. On non-darwin platforms, a build declaring
+ * {@link CatalogBuild.minGpuMemoryGb} fails closed: it is supported only when `gpu` reports `backend === 'cuda'`
+ * with at least `minGpuMemoryGb * GIB` bytes of usable device memory.
  */
 export function catalogBuildSupportedOnHost(
-  build: Pick<CatalogBuild, 'platforms' | 'minGpuMemoryGb'>,
+  build: Pick<CatalogBuild, 'platforms' | 'minMemoryGb' | 'minGpuMemoryGb'>,
   platform: NodeJS.Platform = process.platform,
   gpu?: CatalogGpuInfo,
+  totalMemBytes?: number,
 ): boolean {
   if (!catalogSupportedOnPlatform(build, platform)) return false;
+  if (build.minMemoryGb !== undefined && totalMemBytes !== undefined && totalMemBytes < build.minMemoryGb * GIB) {
+    return false;
+  }
   if (build.minGpuMemoryGb !== undefined && platform !== 'darwin') {
     return gpu?.backend === 'cuda' && gpu.totalMemoryBytes >= build.minGpuMemoryGb * GIB;
   }
@@ -631,11 +664,14 @@ function filterEntryForPlatform(entry: CatalogEntry, platform: NodeJS.Platform):
 
 function filterEntryForHost(
   entry: CatalogEntry,
+  totalMemBytes: number,
   platform: NodeJS.Platform,
   gpu?: CatalogGpuInfo,
 ): CatalogEntry | undefined {
   if (!catalogSupportedOnPlatform(entry, platform)) return undefined;
-  const [first, ...rest] = entry.builds.filter((build) => catalogBuildSupportedOnHost(build, platform, gpu));
+  const [first, ...rest] = entry.builds.filter((build) =>
+    catalogBuildSupportedOnHost(build, platform, gpu, totalMemBytes),
+  );
   if (first === undefined) return undefined;
   const builds: readonly [CatalogBuild, ...CatalogBuild[]] = [first, ...rest];
   const draft =
@@ -738,8 +774,11 @@ export function visibleCatalog(
   const visible: CatalogEntry[] = [];
   for (const entry of MODEL_CATALOG) {
     if (entry.hidden || (entry.category ?? 'chat') !== 'chat' || !catalogFitsMemory(entry, totalMemBytes)) continue;
-    const filtered = filterEntryForHost(entry, platform, gpu);
+    const filtered = filterEntryForHost(entry, totalMemBytes, platform, gpu);
     if (filtered !== undefined) visible.push(filtered);
+  }
+  if (visible.length > 0 && !visible.some((entry) => entry.isDefault === true)) {
+    visible[0] = { ...visible[0]!, isDefault: true };
   }
   return visible;
 }
@@ -753,7 +792,7 @@ export function visibleSystemOneCatalog(
   const visible: CatalogEntry[] = [];
   for (const entry of MODEL_CATALOG) {
     if (entry.hidden || entry.category !== 'systemone' || !catalogFitsMemory(entry, totalMemBytes)) continue;
-    const filtered = filterEntryForHost(entry, platform, gpu);
+    const filtered = filterEntryForHost(entry, totalMemBytes, platform, gpu);
     if (filtered !== undefined) visible.push(filtered);
   }
   return visible;

@@ -3,10 +3,13 @@ import { describe, expect, it } from 'vite-plus/test';
 import {
   ggufProjectorChecksParent,
   ggufSplitPartNames,
+  ggufSplitPrefixPartNames,
   isBonsaiPq2GgufName,
   isGgufCompanionName,
+  isGgufEngramName,
   isQwen35XlGgufName,
   parseGgufFileName,
+  pickGgufEngramName,
   pickGgufProjector,
 } from '../src/gguf-name.js';
 
@@ -245,5 +248,104 @@ describe('ggufProjectorChecksParent', () => {
     for (const architecture of ['qwen35', 'qwen35moe', 'gemma4', 'inkling2', 'inkling2_loop']) {
       expect(ggufProjectorChecksParent(architecture), architecture).toBe(false);
     }
+  });
+});
+
+describe('isGgufEngramName', () => {
+  it('matches standalone .gguf_file names carrying an engram token in any case', () => {
+    for (const name of [
+      'Qwen4-35B-A3B-engram-Q8_0.gguf_file',
+      'engram-BF16.gguf_file',
+      'engram_q5_1.GGUF_FILE',
+      'Model.ENGRAM.IQ4_NL.Gguf_File',
+      'engram.gguf_file',
+    ]) {
+      expect(isGgufEngramName(name), name).toBe(true);
+    }
+  });
+
+  it('rejects non-engram .gguf_file artifacts, regular .gguf files, and partial tokens', () => {
+    for (const name of [
+      'imatrix_unsloth.gguf_file',
+      'README.md',
+      'mmproj-BF16.gguf',
+      'set_split.py',
+      'engram-Q8_0.gguf',
+      'myengram-Q8_0.gguf_file',
+      'engrams-Q8_0.gguf_file',
+      '.gguf_file',
+      'engram/model.gguf_file',
+    ]) {
+      expect(isGgufEngramName(name), name).toBe(false);
+    }
+  });
+});
+
+describe('ggufSplitPrefixPartNames', () => {
+  const two = ['M-00001-of-00002.gguf', 'M-00002-of-00002.gguf'];
+  const three = ['M-00001-of-00003.gguf', 'M-00002-of-00003.gguf', 'M-00003-of-00003.gguf'];
+
+  it('returns parts 1..N-1 when every prefix part has a unique sibling and part N is absent', () => {
+    expect(ggufSplitPrefixPartNames(two[0]!, [two[0]!, 'mmproj-BF16.gguf'])).toEqual([two[0]!]);
+    expect(ggufSplitPrefixPartNames(three[0]!, [three[1]!, three[0]!])).toEqual([three[0]!, three[1]!]);
+    expect(
+      ggufSplitPrefixPartNames('M-00001-of-00003.GGUF', ['M-00001-of-00003.GGUF', 'M-00002-of-00003.Gguf']),
+    ).toEqual(['M-00001-of-00003.GGUF', 'M-00002-of-00003.Gguf']);
+  });
+
+  it('returns undefined for complete, ambiguous, non-last-missing, single, or malformed sets', () => {
+    expect(ggufSplitPrefixPartNames(two[0]!, two)).toBeUndefined();
+    expect(ggufSplitPrefixPartNames(two[0]!, [two[0]!, 'M-00002-of-00002.GGUF'])).toBeUndefined();
+    expect(ggufSplitPrefixPartNames(two[0]!, [two[0]!, 'M-00001-of-00002.GGUF'])).toBeUndefined();
+    expect(ggufSplitPrefixPartNames(two[0]!, [])).toBeUndefined();
+    expect(ggufSplitPrefixPartNames(three[0]!, [three[0]!])).toBeUndefined();
+    expect(ggufSplitPrefixPartNames(three[0]!, [three[0]!, three[2]!])).toBeUndefined();
+    expect(ggufSplitPrefixPartNames(three[0]!, [three[0]!, three[1]!, 'M-00002-of-00003.GGUF'])).toBeUndefined();
+    expect(ggufSplitPrefixPartNames(three[0]!, three)).toBeUndefined();
+    expect(ggufSplitPrefixPartNames(three[1]!, [three[0]!, three[1]!])).toBeUndefined();
+    expect(ggufSplitPrefixPartNames('M-Q4_K_M.gguf', ['M-Q4_K_M.gguf'])).toBeUndefined();
+    expect(ggufSplitPrefixPartNames('M-00001-of-00001.gguf', ['M-00001-of-00001.gguf'])).toBeUndefined();
+    expect(ggufSplitPrefixPartNames('M-00001-OF-00002.gguf', ['M-00001-OF-00002.gguf'])).toBeUndefined();
+    expect(ggufSplitPrefixPartNames('M-00001-of-01025.gguf', ['M-00001-of-01025.gguf'])).toBeUndefined();
+    expect(ggufSplitPrefixPartNames('model.safetensors', ['model.safetensors'])).toBeUndefined();
+  });
+});
+
+describe('pickGgufEngramName', () => {
+  it('ranks by precision tier f32 < bf16 < f16 < q8_0/q8 < q5_1 < iq4_nl/iq4 < other and ignores non-engrams', () => {
+    const all = [
+      'imatrix_unsloth.gguf_file',
+      'README.md',
+      'Qwen4-35B-A3B-engram-custom.gguf_file',
+      'Qwen4-35B-A3B-engram-IQ4_NL.gguf_file',
+      'Qwen4-35B-A3B-engram-Q5_1.gguf_file',
+      'Qwen4-35B-A3B-engram-Q8_0.gguf_file',
+      'Qwen4-35B-A3B-engram-F16.gguf_file',
+      'Qwen4-35B-A3B-engram-BF16.gguf_file',
+      'Qwen4-35B-A3B-engram-F32.gguf_file',
+    ];
+    expect(pickGgufEngramName(all)).toBe('Qwen4-35B-A3B-engram-F32.gguf_file');
+    expect(pickGgufEngramName(all.slice(0, -1))).toBe('Qwen4-35B-A3B-engram-BF16.gguf_file');
+    expect(pickGgufEngramName(all.slice(0, -2))).toBe('Qwen4-35B-A3B-engram-F16.gguf_file');
+    expect(pickGgufEngramName(all.slice(0, -3))).toBe('Qwen4-35B-A3B-engram-Q8_0.gguf_file');
+    expect(pickGgufEngramName(all.slice(0, -4))).toBe('Qwen4-35B-A3B-engram-Q5_1.gguf_file');
+    expect(pickGgufEngramName(all.slice(0, -5))).toBe('Qwen4-35B-A3B-engram-IQ4_NL.gguf_file');
+    expect(pickGgufEngramName(all.slice(0, -6))).toBe('Qwen4-35B-A3B-engram-custom.gguf_file');
+    expect(pickGgufEngramName(['imatrix_unsloth.gguf_file', 'mmproj-BF16.gguf'])).toBeUndefined();
+    expect(pickGgufEngramName([])).toBeUndefined();
+  });
+
+  it('does not rank q5_0 or generic q5 ahead of iq4_nl, supports shorthand tokens, and fails closed on same-tier ties', () => {
+    expect(pickGgufEngramName(['engram-Q5_0.gguf_file', 'engram-IQ4_NL.gguf_file'])).toBe('engram-IQ4_NL.gguf_file');
+    expect(pickGgufEngramName(['engram-q5.gguf_file', 'engram-iq4.gguf_file'])).toBe('engram-iq4.gguf_file');
+    expect(pickGgufEngramName(['engram-iq4.gguf_file', 'engram-q5_1.gguf_file', 'engram-q8.gguf_file'])).toBe(
+      'engram-q8.gguf_file',
+    );
+    expect(pickGgufEngramName(['engram-iq4.gguf_file', 'engram-q5_1.gguf_file'])).toBe('engram-q5_1.gguf_file');
+    expect(
+      pickGgufEngramName(['engram-a-Q8_0.gguf_file', 'engram-b-q8.gguf_file', 'engram-IQ4_NL.gguf_file']),
+    ).toBeUndefined();
+    expect(pickGgufEngramName(['engram-a-BF16.gguf_file', 'engram-b-bf16.gguf_file'])).toBeUndefined();
+    expect(pickGgufEngramName(['engram-a.gguf_file', 'engram-b.gguf_file'])).toBeUndefined();
   });
 });

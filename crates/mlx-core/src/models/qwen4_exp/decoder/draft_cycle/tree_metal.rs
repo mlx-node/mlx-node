@@ -514,25 +514,27 @@ impl Decoder {
         let routes = self.device_routes.take_tentative();
         let planes = self.index_planes.take().unwrap_or_default();
         if routes.is_none() && direct_metal {
-            let pool_arrays = self.all_pending_pool_write_arrays();
+            let pool_writes = self
+                .paged
+                .as_ref()
+                .ok_or_else(|| Error::from_reason("Qwen4 verify_tree has no paged cache"))?
+                .pending_pool_write_arrays_for_eval();
             let mut flush_list: Vec<&MxArray> = Vec::new();
+            flush_list.push(&x);
+            flush_list.extend(pool_writes.iter());
+            flush_list.extend(self.caches.iter().flat_map(LayerCache::arrays));
+            flush_list.extend(ticket.arrays());
+            flush_list.extend(planes.iter());
             if greedy_argmax && logits.dtype()? == DType::Int32 {
                 // Fused `lm_head_greedy` emits final Int32 IDs directly:
                 // co-schedule with layers + tapes + pool writes so the caller's
                 // single wait joins one CB.
                 flush_list.push(&logits);
             }
-            flush_list.push(&x);
-            flush_list.extend(self.caches.iter().flat_map(LayerCache::arrays));
-            flush_list.extend(ticket.arrays());
-            flush_list.extend(planes.iter());
-            flush_list.extend(pool_arrays.iter());
             MxArray::flush_graph_barrier_with_context(&flush_list, "qwen4::decoder::verify_tree")?;
-            self.paged
-                .as_mut()
-                .ok_or_else(|| Error::from_reason("Qwen4 verify_tree has no paged cache"))?
-                .async_eval_pending_pool_writes()
-                .map_err(Error::from_reason)?;
+            if let Some(adapter) = self.paged.as_mut() {
+                adapter.mark_pending_pool_writes_submitted();
+            }
         } else {
             let mut completed: Vec<&MxArray> = Vec::new();
             completed.push(&logits);
@@ -1477,16 +1479,20 @@ impl Decoder {
         }
 
         // Flush PLE conv updates, index pool writes, and any KV compaction writes
-        // in ONE barrier (no extra CPU sync on Metal!).
-        let pool_arrays = self.all_pending_pool_write_arrays();
-        let all_refs: Vec<&MxArray> = flush_arrays.iter().chain(pool_arrays.iter()).collect();
+        // in ONE barrier (no extra CPU sync or redundant pool-write barrier on Metal!).
+        let pool_writes = self
+            .paged
+            .as_ref()
+            .map(
+                crate::transformer::paged_kv_cache_adapter::PagedKVCacheAdapter::pending_pool_write_arrays_for_eval,
+            )
+            .unwrap_or_default();
+        let all_refs: Vec<&MxArray> = flush_arrays.iter().chain(pool_writes.iter()).collect();
         if !all_refs.is_empty() {
             MxArray::flush_graph_barrier_with_context(&all_refs, "qwen4::decoder::tree_commit")?;
         }
         if let Some(adapter) = self.paged.as_mut() {
-            adapter
-                .async_eval_pending_pool_writes()
-                .map_err(Error::from_reason)?;
+            adapter.mark_pending_pool_writes_submitted();
         }
 
         // 5. Advance history & last_chunk_hidden along the accepted path.

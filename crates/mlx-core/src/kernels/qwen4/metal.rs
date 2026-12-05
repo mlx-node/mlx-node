@@ -217,6 +217,24 @@ pub(crate) fn dense_nax(
     }
 }
 
+/// AOT Metal 4 NAX symmetric Q8_0 dense GEMM for small batches (`R <= 16`,
+/// no biases buffer, `mlx_qwen4_dense_sym_nax`).
+#[inline]
+pub(crate) fn dense_sym_nax(
+    x: &MxArray,
+    weight: &MxArray,
+    scales: &MxArray,
+) -> Result<Option<MxArray>> {
+    let raw = unsafe {
+        sys::mlx_qwen4_dense_sym_nax(x.as_raw_ptr(), weight.as_raw_ptr(), scales.as_raw_ptr())
+    };
+    if raw.is_null() {
+        Ok(None)
+    } else {
+        MxArray::from_handle(raw, "Qwen4 dense symmetric NAX").map(Some)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Row-batched decode kernels (1..=4 rows sharing one weight stream)
 // ---------------------------------------------------------------------------

@@ -145,10 +145,16 @@ export async function runFirstRunWizard(deps: WizardDeps): Promise<string> {
   deps.io.log('No local models found — first-run setup: pick a model to download.');
   const chosen = await deps.io.select({
     message: 'Model to download',
-    choices: ordered.map((entry) => ({
-      name: `${entry.label} (~${entry.builds[0].sizeGb} GB) — ${entry.description}`,
-      value: entry.label,
-    })),
+    choices: ordered.map((entry) => {
+      const description =
+        entry.isDefault === true && !entry.description.includes('recommended default')
+          ? `${entry.description} — recommended default`
+          : entry.description;
+      return {
+        name: `${entry.label} (~${entry.builds[0].sizeGb} GB) — ${description}`,
+        value: entry.label,
+      };
+    }),
   });
 
   const chosenEntry = ordered.find((entry) => entry.label === chosen);

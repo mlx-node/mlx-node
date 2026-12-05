@@ -58,6 +58,8 @@ export interface LoadModelOptions {
   aliases?: string[];
   /** Per-model sampling defaults; forwarded to every alias too. */
   samplingDefaults?: ChatConfig;
+  /** Per-model non-thinking sampling defaults; forwarded to every alias too. */
+  nonThinkingSamplingDefaults?: ChatConfig;
   /** Per-model output-token clamp; forwarded to every alias too. */
   maxOutputTokens?: number;
 }
@@ -77,6 +79,9 @@ export async function runGuardedModelLoad(deps: GuardedLoadDeps, opts: LoadModel
   // explicit `undefined` would silently clear them on a re-register.
   const registerOpts: RegisterOptions = {};
   if (opts.samplingDefaults !== undefined) registerOpts.samplingDefaults = opts.samplingDefaults;
+  if (opts.nonThinkingSamplingDefaults !== undefined) {
+    registerOpts.nonThinkingSamplingDefaults = opts.nonThinkingSamplingDefaults;
+  }
   if (opts.maxOutputTokens !== undefined) registerOpts.maxOutputTokens = opts.maxOutputTokens;
 
   await deps.idleSweeper.withSuspendedDrains(async () => {

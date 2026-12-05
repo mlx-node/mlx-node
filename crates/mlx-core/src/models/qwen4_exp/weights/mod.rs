@@ -782,6 +782,20 @@ unsafe impl Send for MappedFile {}
 unsafe impl Sync for MappedFile {}
 
 #[cfg(unix)]
+fn os_page_size() -> usize {
+    static PAGE_SIZE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *PAGE_SIZE.get_or_init(|| {
+        // SAFETY: `sysconf(_SC_PAGESIZE)` is a thread-safe POSIX query.
+        let ps = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        if ps > 0 {
+            (ps as usize).max(4096)
+        } else {
+            16_384
+        }
+    })
+}
+
+#[cfg(unix)]
 impl MappedFile {
     pub(super) fn open(path: &Path) -> std::io::Result<Option<Self>> {
         use std::os::unix::io::AsRawFd;
@@ -832,6 +846,75 @@ impl MappedFile {
         // SAFETY: `start + len <= self.len`, and `self.ptr` points to a live
         // read-only mapping of `self.len` bytes for the lifetime of `&self`.
         Some(unsafe { std::slice::from_raw_parts(self.ptr.add(start), len) })
+    }
+
+    /// Advise the OS kernel that `[offset .. offset + len)` is accessed randomly
+    /// (suppressing wasteful sequential readahead on multi-GB PLE hash tables).
+    pub(super) fn advise_random(&self, offset: u64, len: usize) {
+        if len == 0 {
+            return;
+        }
+        let Ok(start) = usize::try_from(offset) else {
+            return;
+        };
+        if start >= self.len {
+            return;
+        }
+        let end = start.saturating_add(len).min(self.len);
+        let page = os_page_size();
+        let aligned_start = (start / page) * page;
+        let aligned_len = end - aligned_start;
+        if aligned_len == 0 {
+            return;
+        }
+        // SAFETY: `[self.ptr + aligned_start, self.ptr + end)` lies inside the
+        // live read-only mapping and `self.ptr + aligned_start` is page-aligned.
+        unsafe {
+            let _ = libc::madvise(
+                (self.ptr as usize + aligned_start) as *mut libc::c_void,
+                aligned_len,
+                libc::MADV_RANDOM,
+            );
+        }
+    }
+
+    /// Issue non-blocking page-aligned `MADV_WILLNEED` hints for byte ranges
+    /// `[offset .. offset + len)` so SSD page-ins overlap with GPU compute.
+    pub(super) fn advise_willneed(&self, ranges: &[(u64, usize)]) {
+        let page = os_page_size();
+        let base = self.ptr as usize;
+        let mut last_page: Option<(usize, usize)> = None;
+        for &(offset, len) in ranges {
+            if len == 0 {
+                continue;
+            }
+            let Ok(start) = usize::try_from(offset) else {
+                continue;
+            };
+            if start >= self.len {
+                continue;
+            }
+            let end = start.saturating_add(len).min(self.len);
+            let aligned_start = (start / page) * page;
+            let aligned_len = end - aligned_start;
+            if aligned_len == 0 {
+                continue;
+            }
+            let end_page = end.div_ceil(page) * page;
+            if last_page == Some((aligned_start, end_page)) {
+                continue;
+            }
+            last_page = Some((aligned_start, end_page));
+            // SAFETY: `[base + aligned_start, base + end)` lies inside the live
+            // read-only mapping and `base + aligned_start` is page-aligned.
+            unsafe {
+                let _ = libc::madvise(
+                    (base + aligned_start) as *mut libc::c_void,
+                    aligned_len,
+                    libc::MADV_WILLNEED,
+                );
+            }
+        }
     }
 }
 
@@ -1328,10 +1411,17 @@ impl Store {
 
     #[cfg(unix)]
     fn map_ple_files(&mut self) {
-        let Some(ple_path) = self
-            .tensors
-            .get("per_layer_token_embd.weight")
-            .map(|t| t.path.clone())
+        let Some((ple_path, offset, table_len)) =
+            self.tensors.get("per_layer_token_embd.weight").map(|t| {
+                let len = t
+                    .rows()
+                    .ok()
+                    .zip(t.row_bytes().ok())
+                    .and_then(|(r, rb)| (r as u64).checked_mul(rb))
+                    .and_then(|b| usize::try_from(b).ok())
+                    .unwrap_or(0);
+                (t.path.clone(), t.offset, len)
+            })
         else {
             return;
         };
@@ -1342,6 +1432,7 @@ impl Store {
         {
             match MappedFile::open(entry.key()) {
                 Ok(Some(mapped)) => {
+                    mapped.advise_random(offset, table_len);
                     entry.insert(Arc::new(mapped));
                 }
                 Ok(None) => {}
@@ -1704,33 +1795,60 @@ impl Store {
         {
             return Err(err("Expected qwen4exp GGUF"));
         }
-        let paths = crate::utils::gguf::resolve_gguf_shards(first, count)?;
+        let (paths, engram_sidecar) = match crate::utils::gguf::resolve_gguf_shards(first, count) {
+            Ok(paths) => (paths, None),
+            Err(orig_err) => {
+                if count >= 2
+                    && let Some(mut prefix_paths) =
+                        crate::utils::gguf::resolve_gguf_shards_missing_last(first, count)?
+                    && let Some((engram_path, engram_header)) =
+                        crate::utils::gguf::discover_qwen4_engram_sidecar(first, &initial, true)?
+                {
+                    tracing::info!(
+                        "Qwen4Exp: using standalone engram sidecar '{}' in place of missing final split {count:05}-of-{count:05}",
+                        engram_path.display()
+                    );
+                    prefix_paths.push(engram_path);
+                    (prefix_paths, Some(engram_header))
+                } else {
+                    return Err(orig_err);
+                }
+            }
+        };
         self.metadata = initial.metadata.clone();
         for (i, path) in paths.iter().enumerate() {
             let i = i as u32;
+            let is_engram_sidecar = engram_sidecar.is_some() && i + 1 == count;
+            let parsed_shard;
             let g = if i == 0 {
-                None
+                &initial
+            } else if is_engram_sidecar {
+                engram_sidecar
+                    .as_ref()
+                    .ok_or_else(|| err("Missing engram sidecar header"))?
             } else {
-                Some(parse_gguf(path)?)
+                parsed_shard = parse_gguf(path)?;
+                &parsed_shard
             };
-            let g = g.as_ref().unwrap_or(&initial);
-            crate::utils::gguf_source::check_tensor_bounds(
-                g,
-                fs::metadata(path).map_err(err)?.len(),
-                path,
-            )?;
-            if g.metadata
-                .get("split.no")
-                .and_then(GgufMetaValue::as_u32)
-                .unwrap_or(0)
-                != i
-                || g.metadata
-                    .get("split.count")
+            if !is_engram_sidecar {
+                crate::utils::gguf_source::check_tensor_bounds(
+                    g,
+                    fs::metadata(path).map_err(err)?.len(),
+                    path,
+                )?;
+                if g.metadata
+                    .get("split.no")
                     .and_then(GgufMetaValue::as_u32)
-                    .unwrap_or(1)
-                    != count
-            {
-                return Err(err("Inconsistent GGUF split metadata"));
+                    .unwrap_or(0)
+                    != i
+                    || g.metadata
+                        .get("split.count")
+                        .and_then(GgufMetaValue::as_u32)
+                        .unwrap_or(1)
+                        != count
+                {
+                    return Err(err("Inconsistent GGUF split metadata"));
+                }
             }
             for t in &g.tensors {
                 if t.tensor_type == GgufTensorType::PQ2_0 {

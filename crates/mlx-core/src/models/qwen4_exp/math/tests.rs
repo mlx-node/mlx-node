@@ -1377,6 +1377,218 @@ mod splash_kernel_upgrade_tests {
         }
     }
 
+    /// Symmetric Q8_0 NAX matmul (`qwen4_q8_sym_nax_m16`) parity against
+    /// `mlx_quantized_matmul` across `M ∈ {3, 4, 5, 8, 12, 16}`,
+    /// `K ∈ {2048, 2560}`, `N ∈ {2048, 8192}`, tail `N` not divisible by 128
+    /// (`2112`, `2000`), and extreme/tiny FP16 scales (subnormal `0x0001`,
+    /// `1e-4`, `0.0`, and large scales `1024.0`/`4096.0` that would overflow
+    /// `half` weight staging).
+    #[test]
+    fn aot_dense_sym_nax_m16_matches_quantized_matmul() {
+        if !crate::engine::persistence::compiled_forward_backend_available()
+            || !unsafe { mlx_sys::mlx_metal_is_nax_available() }
+        {
+            return;
+        }
+        let qmm_ref = |x: &MxArray, w: &MxArray, s: &MxArray, b: &MxArray| -> MxArray {
+            let handle = unsafe {
+                mlx_sys::mlx_quantized_matmul(
+                    x.as_raw_ptr(),
+                    w.as_raw_ptr(),
+                    s.as_raw_ptr(),
+                    b.as_raw_ptr(),
+                    true,
+                    32,
+                    8,
+                    c"affine".as_ptr(),
+                )
+            };
+            MxArray::from_handle(handle, "qmm_ref")
+                .unwrap()
+                .astype(DType::BFloat16)
+                .unwrap()
+        };
+        let assert_sym_close = |got: &MxArray, want: &MxArray, what: &str| {
+            let g = got.astype(DType::Float32).unwrap().to_float32().unwrap();
+            let w = want.astype(DType::Float32).unwrap().to_float32().unwrap();
+            assert_eq!(g.len(), w.len(), "{what}: length mismatch");
+            let mut max_diff = 0.0f32;
+            let mut max_rel = 0.0f32;
+            let mut worst_idx = 0usize;
+            for (i, (&gv, &wv)) in g.iter().zip(w.iter()).enumerate() {
+                assert!(
+                    gv.is_finite() && wv.is_finite(),
+                    "{what}: non-finite at {i}: got={gv} want={wv}"
+                );
+                let d = (gv - wv).abs();
+                let rel = d / wv.abs().max(1.0);
+                if d > max_diff {
+                    max_diff = d;
+                    worst_idx = i;
+                }
+                if rel > max_rel {
+                    max_rel = rel;
+                }
+            }
+            // Outputs reach |y| ~ 70 (1 BF16 ULP = 0.5); enforce both <= 1 ULP abs and <= 2% rel.
+            assert!(
+                max_diff <= 0.5 && max_rel <= 0.02,
+                "{what}: max_abs_diff={max_diff} max_rel={max_rel:.5} at {worst_idx} (got={} want={})",
+                g[worst_idx],
+                w[worst_idx]
+            );
+        };
+        let mut next = xorshift(0x5a1e_9816);
+        let make_sym_q8 = |n: usize, k: usize, inv_scale: f32, next: &mut dyn FnMut() -> u32| {
+            let codes: Vec<u32> = (0..n * k / 4).map(|_| next()).collect();
+            let s_f16: Vec<u16> = (0..n * k / 32)
+                .map(|_| half::f16::from_f32((next() % 97 + 1) as f32 / inv_scale).to_bits())
+                .collect();
+            let b_f16: Vec<u16> = s_f16
+                .iter()
+                .map(|&bits| {
+                    let sf = half::f16::from_bits(bits).to_f32();
+                    half::f16::from_f32(-128.0 * sf).to_bits()
+                })
+                .collect();
+            let w = MxArray::from_uint32(&codes, &[n as i64, (k / 4) as i64]).unwrap();
+            let s = MxArray::from_float16(&s_f16, &[n as i64, (k / 32) as i64]).unwrap();
+            let b = MxArray::from_float16(&b_f16, &[n as i64, (k / 32) as i64]).unwrap();
+            (w, s, b)
+        };
+
+        for (n, k) in [
+            (2048usize, 2048usize),
+            (8192, 2048),
+            (2048, 2560),
+            (8192, 2560),
+            (2112, 2048), // 64-aligned tail not divisible by 128
+            (2000, 2048), // unaligned tail not divisible by 64 or 128
+        ] {
+            let inv_scale = 16384. * ((k as f32) / 2048.).sqrt().max(1.);
+            let (w, s, b) = make_sym_q8(n, k, inv_scale, &mut next);
+            for r in [3i64, 4, 5, 8, 12, 16] {
+                let x = bf16_rows(r, k as i64, 1. / 256., 2., &mut next);
+                let got = crate::kernels::qwen4::metal::dense_sym_nax(&x, &w, &s)
+                    .unwrap()
+                    .expect("AOT dense_sym_nax must admit symmetric Q8_0 on NAX hardware");
+                let got_repeat = crate::kernels::qwen4::metal::dense_sym_nax(&x, &w, &s)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    f32_bits(&got),
+                    f32_bits(&got_repeat),
+                    "qwen4_q8_sym_nax_m16 must be bit-deterministic for N={n} K={k} R={r}"
+                );
+                let want = qmm_ref(&x, &w, &s, &b);
+                assert_eq!(*got.shape().unwrap(), [1, r, n as i64]);
+                assert_eq!(got.dtype().unwrap(), DType::BFloat16);
+                assert_sym_close(
+                    &got,
+                    &want,
+                    &format!("qwen4_q8_sym_nax_m16 N={n} K={k} R={r}"),
+                );
+                // Exercise Weight::linear routing for symmetric Q8_0 at M=4 (B=1 verify).
+                if r == 4 && n == 2048 && k == 2048 {
+                    let weight = Weight {
+                        values: w.clone(),
+                        dense_bf16: None,
+                        scales: Some(s.clone()),
+                        biases: Some(b.clone()),
+                        group: 32,
+                        bits: 8,
+                        mode: "affine".into(),
+                        q8_symmetric_128: true,
+                        qlinear: None,
+                    };
+                    let via_linear = weight.linear(&x).unwrap();
+                    assert_eq!(
+                        f32_bits(&via_linear),
+                        f32_bits(&got),
+                        "Weight::linear must dispatch symmetric Q8_0 N=2048 M=4 to dense_sym_nax"
+                    );
+                }
+                // Non-zero-offset sliced input.
+                if r == 5 && n == 2112 {
+                    let wider = bf16_rows(r + 2, k as i64, 1. / 256., 2., &mut next);
+                    let sliced = wider.slice_axis(1, 1, 1 + r).unwrap();
+                    let got_s = crate::kernels::qwen4::metal::dense_sym_nax(&sliced, &w, &s)
+                        .unwrap()
+                        .unwrap();
+                    let want_s = qmm_ref(&sliced, &w, &s, &b);
+                    assert_sym_close(
+                        &got_s,
+                        &want_s,
+                        "qwen4_q8_sym_nax_m16 sliced R=5 tail N=2112",
+                    );
+                }
+            }
+        }
+
+        // Extreme and tiny FP16 scales:
+        // - `0x0001` (min positive FP16 subnormal ~5.96e-8)
+        // - `0.0` (zero scale)
+        // - `1e-4` (small normal)
+        // - `1024.0` and `4096.0` (where `-128 * scale` exceeds FP16 max 65504,
+        //   proving bfloat Ws staging avoids FP16 overflow completely).
+        let (n, k, r) = (256usize, 256usize, 4i64);
+        let codes: Vec<u32> = (0..n * k / 4).map(|_| next()).collect();
+        let scale_palette: [u16; 5] = [
+            0x0001, // FP16 min subnormal ~5.9604645e-8
+            0x0000, // 0.0
+            half::f16::from_f32(1e-4).to_bits(),
+            half::f16::from_f32(1024.0).to_bits(),
+            half::f16::from_f32(4096.0).to_bits(),
+        ];
+        // Assign one scale magnitude per output row so large scales don't swamp tiny rows.
+        let mut s_f16 = Vec::with_capacity(n * (k / 32));
+        for row in 0..n {
+            let bits = scale_palette[row % scale_palette.len()];
+            for _ in 0..(k / 32) {
+                s_f16.push(bits);
+            }
+        }
+        let w = MxArray::from_uint32(&codes, &[n as i64, (k / 4) as i64]).unwrap();
+        let s = MxArray::from_float16(&s_f16, &[n as i64, (k / 32) as i64]).unwrap();
+        let x = bf16_rows(r, k as i64, 1. / 64., 1., &mut next);
+        let got = crate::kernels::qwen4::metal::dense_sym_nax(&x, &w, &s)
+            .unwrap()
+            .expect("dense_sym_nax must support extreme FP16 scales");
+        let got_f32 = got.astype(DType::Float32).unwrap().to_float32().unwrap();
+        let x_f32 = x.astype(DType::Float32).unwrap().to_float32().unwrap();
+
+        // Exact FP32 reference: w_deq[row, col] = (int8(q - 128)) * f16(s[row, col/32]).
+        for rr in 0..r as usize {
+            for row in 0..n {
+                let sf = half::f16::from_bits(scale_palette[row % scale_palette.len()]).to_f32();
+                let mut ref_sum = 0.0f32;
+                for word_idx in 0..(k / 4) {
+                    let word = codes[row * (k / 4) + word_idx];
+                    for b_i in 0..4 {
+                        let q = ((word >> (b_i * 8)) & 0xFF) as i32 - 128;
+                        let col = word_idx * 4 + b_i;
+                        ref_sum += (q as f32 * sf) * x_f32[rr * k + col];
+                    }
+                }
+                let got_val = got_f32[rr * n + row];
+                assert!(
+                    got_val.is_finite(),
+                    "extreme scale output must stay finite at r={rr} row={row} scale={sf}: got={got_val}"
+                );
+                if sf == 0.0 {
+                    assert_eq!(got_val, 0.0, "zero scale must produce exact 0.0");
+                } else {
+                    let ref_abs = ref_sum.abs().max(sf * 16.0);
+                    let rel = (got_val - ref_sum).abs() / ref_abs;
+                    assert!(
+                        rel <= 0.05,
+                        "extreme scale mismatch at r={rr} row={row} scale={sf}: got={got_val} ref={ref_sum} rel={rel}"
+                    );
+                }
+            }
+        }
+    }
+
     /// Upgrade 3: AOT `Qwen4GroupedMoe` parity across `R ∈ {5, 8, 9, 12, 16}`,
     /// all 4 `(gate_bits, down_bits)` formats, both `BF16` and `F32` scores,
     /// missing-slot sentinel `id == E`, halfway sigmoid `-6.84375`, and routing

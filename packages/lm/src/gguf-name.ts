@@ -95,6 +95,33 @@ export function ggufSplitPartNames(name: string, siblings: readonly string[]): s
 }
 
 /**
+ * The prefix parts `1..shards-1` of a multi-part split GGUF (`PREFIX-00001-of-NNNNN.gguf` with `2 <= N <= 1024` and
+ * lowercase `-of-`), used when the final shard `N` is replaced by a standalone Engram sidecar. Returns the `N - 1`
+ * parts in part order ONLY when every part `1..N-1` has a unique match in `siblings` (with part 1 matching `name`) and
+ * part `N` has zero matches in `siblings`; ambiguous, complete, or non-last-missing sets return `undefined`.
+ */
+export function ggufSplitPrefixPartNames(name: string, siblings: readonly string[]): string[] | undefined {
+  const base = withoutGgufExtension(name);
+  const parsed = parseGgufFileName(name);
+  if (base === undefined || parsed === undefined || parsed.stem.length === base.length) return undefined;
+  const { stem: prefix, ordinal, shards } = parsed;
+  const suffix = `${SPLIT_OF}${splitDigits(shards)}`;
+  if (ordinal !== 1 || shards < 2 || shards > MAX_SPLIT_SHARDS || !base.endsWith(suffix)) return undefined;
+  const first = siblings.filter((sibling) => withoutGgufExtension(sibling) === base);
+  if (first.length !== 1 || first[0] !== name) return undefined;
+  const parts = [name];
+  for (let part = 2; part < shards; part++) {
+    const want = `${prefix}-${splitDigits(part)}${suffix}`;
+    const found = siblings.filter((sibling) => withoutGgufExtension(sibling) === want);
+    if (found.length !== 1) return undefined;
+    parts.push(found[0]!);
+  }
+  const lastWant = `${prefix}-${splitDigits(shards)}${suffix}`;
+  if (siblings.some((sibling) => withoutGgufExtension(sibling) === lastWant)) return undefined;
+  return parts;
+}
+
+/**
  * `mtp` is on the list because the catalog ships MTP weights BESIDE a target
  * (Qwen3.8's `MTP/mtp-*.gguf`, Gemma's `mtp-*.gguf`) and nothing in the runtime
  * pairs a standalone GGUF MTP file: counting one as weights certifies a
@@ -255,4 +282,77 @@ export function pickGgufProjector(
   }
   if (atBest.length === 1) return { name: atBest[0], tied: [] };
   return { name: undefined, tied: atBest.sort() };
+}
+
+const GGUF_ENGRAM_EXTENSION = '.gguf_file';
+
+/** The name without a case-insensitive `.gguf_file` extension, or undefined when it has none. */
+function withoutGgufEngramExtension(name: string): string | undefined {
+  if (name.length <= GGUF_ENGRAM_EXTENSION.length) return undefined;
+  if (name.slice(-GGUF_ENGRAM_EXTENSION.length).toLowerCase() !== GGUF_ENGRAM_EXTENSION) return undefined;
+  return name.slice(0, -GGUF_ENGRAM_EXTENSION.length);
+}
+
+/** True when `token` appears in `baseLower` bounded by the string edge or a name separator (`-`, `_`, `.`). */
+function hasNameToken(baseLower: string, token: string): boolean {
+  let offset = 0;
+  while (offset <= baseLower.length - token.length) {
+    const at = baseLower.indexOf(token, offset);
+    if (at < 0) return false;
+    const leftOk = at === 0 || isNameSeparator(baseLower[at - 1]);
+    const end = at + token.length;
+    const rightOk = end === baseLower.length || isNameSeparator(baseLower[end]);
+    if (leftOk && rightOk) return true;
+    offset = at + 1;
+  }
+  return false;
+}
+
+/**
+ * True when a filename is a standalone GGUF Engram table sidecar: ends in `.gguf_file` (any case) and carries a
+ * `-`/`_`/`.`-separated `engram` token (any case). Excludes non-engram `.gguf_file` artifacts such as
+ * `imatrix_unsloth.gguf_file`.
+ */
+export function isGgufEngramName(name: string): boolean {
+  const base = withoutGgufEngramExtension(name);
+  return base !== undefined && hasNameToken(base.toLowerCase(), 'engram');
+}
+
+/** Precision tiers for standalone Engram tables, best first. */
+const ENGRAM_PRECISION_TIERS: readonly (readonly string[])[] = [
+  ['f32'],
+  ['bf16'],
+  ['f16'],
+  ['q8_0', 'q8'],
+  ['q5_1'],
+  ['iq4_nl', 'iq4'],
+];
+
+function engramPrecisionRank(name: string): number {
+  const base = withoutGgufEngramExtension(name);
+  if (base === undefined) return ENGRAM_PRECISION_TIERS.length;
+  const lower = base.toLowerCase();
+  const rank = ENGRAM_PRECISION_TIERS.findIndex((tokens) => tokens.some((token) => hasNameToken(lower, token)));
+  return rank < 0 ? ENGRAM_PRECISION_TIERS.length : rank;
+}
+
+/**
+ * Pick the highest-precision standalone Engram sidecar from `names` (`f32 < bf16 < f16 < q8_0/q8 < q5_1 <
+ * iq4_nl/iq4 < other`), failing closed (`undefined`) when no entry is an Engram name or when multiple entries tie at
+ * the best precision tier.
+ */
+export function pickGgufEngramName(names: readonly string[]): string | undefined {
+  let best = ENGRAM_PRECISION_TIERS.length + 1;
+  let atBest: string[] = [];
+  for (const name of names) {
+    if (!isGgufEngramName(name)) continue;
+    const rank = engramPrecisionRank(name);
+    if (rank > best) continue;
+    if (rank < best) {
+      best = rank;
+      atBest = [];
+    }
+    atBest.push(name);
+  }
+  return atBest.length === 1 ? atBest[0] : undefined;
 }

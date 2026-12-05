@@ -268,7 +268,7 @@ describe('runGuardedModelLoad ordering', () => {
     expect(events).toEqual(['suspend', 'release']);
   });
 
-  it('forwards samplingDefaults and maxOutputTokens to the binding', async () => {
+  it('forwards samplingDefaults, nonThinkingSamplingDefaults, and maxOutputTokens to the binding', async () => {
     const { sweeper } = createRecordingSweeper();
     const modelWorkCoordinator = new ModelWorkCoordinator();
     const registry = new ModelRegistry();
@@ -278,13 +278,19 @@ describe('runGuardedModelLoad ordering', () => {
       {
         name: 'tuned',
         load: () => Promise.resolve(fakeModel('m')),
-        samplingDefaults: { temperature: 0.6, topP: 0.95 },
+        samplingDefaults: { temperature: 1.0, topP: 0.95 },
+        nonThinkingSamplingDefaults: { temperature: 0.7, topP: 0.8, presencePenalty: 1.5 },
         maxOutputTokens: 4096,
       },
     );
 
     const sessionReg = registry.getSessionRegistry('tuned');
-    expect(sessionReg?.defaultSamplingConfig).toMatchObject({ temperature: 0.6, topP: 0.95 });
+    expect(sessionReg?.defaultSamplingConfig).toMatchObject({ temperature: 1.0, topP: 0.95 });
+    expect(sessionReg?.defaultNonThinkingSamplingConfig).toMatchObject({
+      temperature: 0.7,
+      topP: 0.8,
+      presencePenalty: 1.5,
+    });
     expect(sessionReg?.outputTokenLimit).toBe(4096);
   });
 });

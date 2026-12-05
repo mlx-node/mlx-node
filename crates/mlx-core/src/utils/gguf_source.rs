@@ -510,6 +510,73 @@ pub(crate) fn find_target_ggufs(dir: &Path) -> Result<Vec<PathBuf>> {
     Ok(found)
 }
 
+/// Like [`find_target_ggufs`], but also accepts a sequential split prefix
+/// `NAME-00001-of-0000N.gguf .. NAME-0000(N-1)-of-0000N.gguf` (`N >= 2`)
+/// missing only its final part `N`.
+///
+/// Returns `(parts, missing_last)` where `missing_last` is `true` iff `parts`
+/// is a `1..=(N-1)` prefix of an `N`-part split (`N >= 2`) missing only part
+/// `N` (including the single-file `1`-of-`2` case).
+pub(crate) fn find_target_ggufs_allowing_missing_last(dir: &Path) -> Result<(Vec<PathBuf>, bool)> {
+    match find_target_ggufs(dir) {
+        Ok(parts) => {
+            let missing_last = parts.len() == 1
+                && parts[0]
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .and_then(split_part)
+                    .is_some_and(|(_, number, count)| number == 1 && count == 2);
+            Ok((parts, missing_last))
+        }
+        Err(orig_err) => {
+            let Ok(listing) = fs::read_dir(dir) else {
+                return Err(orig_err);
+            };
+            let mut found = Vec::new();
+            for entry in listing {
+                let Ok(entry) = entry else {
+                    return Err(orig_err);
+                };
+                let path = entry.path();
+                if path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
+                {
+                    found.push(path);
+                }
+            }
+            if found.len() < 2 {
+                return Err(orig_err);
+            }
+            found.sort();
+            let mut parsed = Vec::with_capacity(found.len());
+            for path in &found {
+                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                    return Err(orig_err);
+                };
+                let Some(part) = split_part(name) else {
+                    return Err(orig_err);
+                };
+                parsed.push(part);
+            }
+            let first_stem = parsed[0].0;
+            let expected_count = found.len() as u64 + 1;
+            let valid_prefix = parsed
+                .iter()
+                .enumerate()
+                .all(|(index, (stem, number, count))| {
+                    *stem == first_stem && *number == index as u64 + 1 && *count == expected_count
+                });
+            if valid_prefix {
+                Ok((found, true))
+            } else {
+                Err(orig_err)
+            }
+        }
+    }
+}
+
 pub(crate) fn file_identity(
     path: &Path,
     header: &GgufFile,
@@ -916,5 +983,88 @@ mod tests {
         fs::remove_file(&parts[2]).unwrap();
         let text = err_text(resolve_main_parts(&parts[0]));
         assert!(text.contains("tiny-00003-of-00003"), "{text}");
+    }
+
+    #[test]
+    fn find_target_ggufs_allowing_missing_last_handles_prefixes_and_rejects_gaps() {
+        let dir = Temp::new();
+
+        // Single non-split file -> missing_last = false.
+        let single_dir = dir.0.join("single");
+        fs::create_dir_all(&single_dir).unwrap();
+        let single = single_dir.join("model.gguf");
+        fs::write(&single, b"").unwrap();
+        assert_eq!(
+            find_target_ggufs_allowing_missing_last(&single_dir).unwrap(),
+            (vec![single], false)
+        );
+
+        // Single 1-of-2 shard -> missing_last = true.
+        let one_of_two = dir.0.join("one-of-two");
+        fs::create_dir_all(&one_of_two).unwrap();
+        let p1_2 = one_of_two.join("m-00001-of-00002.gguf");
+        fs::write(&p1_2, b"").unwrap();
+        assert_eq!(
+            find_target_ggufs_allowing_missing_last(&one_of_two).unwrap(),
+            (vec![p1_2], true)
+        );
+
+        // Single 1-of-3 shard -> missing multiple shards, so missing_last = false.
+        let one_of_three = dir.0.join("one-of-three");
+        fs::create_dir_all(&one_of_three).unwrap();
+        let p1_3 = one_of_three.join("m-00001-of-00003.gguf");
+        fs::write(&p1_3, b"").unwrap();
+        assert_eq!(
+            find_target_ggufs_allowing_missing_last(&one_of_three).unwrap(),
+            (vec![p1_3], false)
+        );
+
+        // Sequential 1..2 of 3 -> missing_last = true; adding 3 of 3 -> missing_last = false.
+        let three = dir.0.join("three");
+        fs::create_dir_all(&three).unwrap();
+        let t1 = three.join("m-00001-of-00003.gguf");
+        let t2 = three.join("m-00002-of-00003.gguf");
+        let t3 = three.join("m-00003-of-00003.gguf");
+        fs::write(&t1, b"").unwrap();
+        fs::write(&t2, b"").unwrap();
+        assert_eq!(
+            find_target_ggufs_allowing_missing_last(&three).unwrap(),
+            (vec![t1.clone(), t2.clone()], true)
+        );
+        fs::write(&t3, b"").unwrap();
+        assert_eq!(
+            find_target_ggufs_allowing_missing_last(&three).unwrap(),
+            (vec![t1.clone(), t2.clone(), t3.clone()], false)
+        );
+
+        // Gap (1 and 3 of 3) -> original error.
+        fs::remove_file(&t2).unwrap();
+        let gap_err = err_text(find_target_ggufs_allowing_missing_last(&three));
+        assert!(
+            gap_err.contains("not the parts of one split GGUF"),
+            "{gap_err}"
+        );
+
+        // Missing multiple shards (1 and 2 of 4) -> original error.
+        let four = dir.0.join("four");
+        fs::create_dir_all(&four).unwrap();
+        fs::write(four.join("m-00001-of-00004.gguf"), b"").unwrap();
+        fs::write(four.join("m-00002-of-00004.gguf"), b"").unwrap();
+        let four_err = err_text(find_target_ggufs_allowing_missing_last(&four));
+        assert!(
+            four_err.contains("not the parts of one split GGUF"),
+            "{four_err}"
+        );
+
+        // Mixed stems (a-00001-of-00003 + b-00002-of-00003) -> original mixed error.
+        let mixed = dir.0.join("mixed");
+        fs::create_dir_all(&mixed).unwrap();
+        fs::write(mixed.join("a-00001-of-00003.gguf"), b"").unwrap();
+        fs::write(mixed.join("b-00002-of-00003.gguf"), b"").unwrap();
+        let mixed_err = err_text(find_target_ggufs_allowing_missing_last(&mixed));
+        assert!(
+            mixed_err.contains("mixes the parts of several split GGUFs"),
+            "{mixed_err}"
+        );
     }
 }

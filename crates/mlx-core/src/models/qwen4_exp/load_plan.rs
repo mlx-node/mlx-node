@@ -1360,6 +1360,20 @@ pub(super) fn check_auto_draft_residency(
 /// `model_path` with `options` would make, from the tensors' descriptors
 /// (no payload read, no pack sweep, no asset written). `None` when the device
 /// working set is unreadable.
+/// Whether keeping the optional Q4 `a4g64@t64` draft `lm_head` preserves an
+/// acceptable KV context window relative to `base_w`:
+/// - Always allow when `q4_w >= base_w`.
+/// - Always allow when `q4_w >= 262_144` (abundant KV headroom, e.g. 839K -> 810K).
+/// - For large windows (`q4_w >= 131_072`), allow at most a 10% window reduction.
+/// - For tighter windows (`< 131_072`), stay strict (`q4_w >= base_w`).
+pub(super) fn q4_draft_head_preserves_window(base_w: u32, q4_w: u32) -> bool {
+    const ABUNDANT_WINDOW_FLOOR: u32 = 262_144;
+    const LARGE_WINDOW_FLOOR: u32 = 131_072;
+    q4_w >= base_w
+        || q4_w >= ABUNDANT_WINDOW_FLOOR
+        || (q4_w >= LARGE_WINDOW_FLOOR && u64::from(q4_w) * 100 >= u64::from(base_w) * 90)
+}
+
 pub(super) fn estimate_context_window_with_live(
     model_path: &Path,
     options: &super::Qwen4ExpLoadOptions,
@@ -1508,7 +1522,7 @@ pub(super) fn estimate_context_window_with_live(
                 disk,
                 with_q4,
                 margin,
-            ) && q4_est.window_tokens >= base_est.window_tokens
+            ) && q4_draft_head_preserves_window(base_est.window_tokens, q4_est.window_tokens)
             {
                 return Ok(q4_est);
             }
@@ -1617,5 +1631,25 @@ mod step5c_load_plan_tests {
         assert_eq!(estimated_draft_q4_head_bytes(&c), expected);
         c.hidden_size = 0;
         assert_eq!(estimated_draft_q4_head_bytes(&c), 0);
+    }
+
+    #[test]
+    fn q4_draft_head_preserves_window_policy() {
+        // Tight windows (< 131_072) stay strict: any shrinkage is rejected.
+        assert!(q4_draft_head_preserves_window(65_536, 65_536));
+        assert!(q4_draft_head_preserves_window(65_536, 65_537));
+        assert!(!q4_draft_head_preserves_window(65_536, 65_535));
+        assert!(!q4_draft_head_preserves_window(131_072, 131_071));
+        assert!(!q4_draft_head_preserves_window(131_071, 130_000));
+
+        // Abundant windows (>= 262_144) pass (e.g. 839K -> 810K).
+        assert!(q4_draft_head_preserves_window(839_000, 810_000));
+        assert!(q4_draft_head_preserves_window(300_000, 262_144));
+
+        // Large windows (>= 131_072) allow <= 10% shrinkage, reject > 10%.
+        assert!(q4_draft_head_preserves_window(200_000, 185_000));
+        assert!(q4_draft_head_preserves_window(200_000, 180_000));
+        assert!(!q4_draft_head_preserves_window(200_000, 179_999));
+        assert!(!q4_draft_head_preserves_window(200_000, 170_000));
     }
 }

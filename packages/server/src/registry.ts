@@ -222,6 +222,13 @@ export interface RegisterOptions {
    */
   samplingDefaults?: ChatConfig;
   /**
+   * Optional per-model non-thinking sampling defaults forwarded through the
+   * bound `SessionRegistry` into every `ChatSession` it allocates (as
+   * `nonThinkingSamplingDefaults`). Applied when a turn runs with thinking
+   * disabled (`reasoningEffort` `'none'` or `'off'`).
+   */
+  nonThinkingSamplingDefaults?: ChatConfig;
+  /**
    * Optional per-model upper bound for generated output tokens. This is
    * intentionally separate from `samplingDefaults.maxNewTokens`: client
    * requests still provide the desired length, while endpoint handlers can
@@ -403,6 +410,7 @@ export class ModelRegistry {
    */
   register(name: string, model: ServableModel, opts?: RegisterOptions): void {
     const samplingDefaults = opts?.samplingDefaults;
+    const nonThinkingSamplingDefaults = opts?.nonThinkingSamplingDefaults;
     const maxOutputTokens = opts?.maxOutputTokens;
     const existing = this.models.get(name);
     if (existing && existing.model === model) {
@@ -414,6 +422,9 @@ export class ModelRegistry {
       existing.createdAt = Math.floor(Date.now() / 1000);
       if (opts && 'samplingDefaults' in opts) {
         existing.sessionRegistry.setSamplingDefaults(samplingDefaults);
+      }
+      if (opts && 'nonThinkingSamplingDefaults' in opts) {
+        existing.sessionRegistry.setNonThinkingSamplingDefaults(nonThinkingSamplingDefaults);
       }
       if (opts && 'maxOutputTokens' in opts) {
         existing.sessionRegistry.setMaxOutputTokens(maxOutputTokens);
@@ -446,6 +457,7 @@ export class ModelRegistry {
           maxQueueDepth: this.maxQueueDepth,
           maxConcurrentDispatches,
           samplingDefaults,
+          nonThinkingSamplingDefaults,
           maxOutputTokens,
           // Resolve the trace name per turn — requests stamp their own alias,
           // and the binding outlives `name` whenever aliases rebind it.
@@ -487,6 +499,9 @@ export class ModelRegistry {
       // intact.
       if (opts && 'samplingDefaults' in opts) {
         binding.registry.setSamplingDefaults(samplingDefaults);
+      }
+      if (opts && 'nonThinkingSamplingDefaults' in opts) {
+        binding.registry.setNonThinkingSamplingDefaults(nonThinkingSamplingDefaults);
       }
       if (opts && 'maxOutputTokens' in opts) {
         binding.registry.setMaxOutputTokens(maxOutputTokens);

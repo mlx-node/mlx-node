@@ -13,6 +13,46 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+/// Fill any unset sampling fields in `defaults` from GGUF `general.sampling.*`
+/// metadata (`temp`, `top_k`, `top_p`, `min_p`, `penalty_repeat`).
+///
+/// Only fills fields that are still `None`, so an explicit
+/// `generation_config.json` (when present) always takes precedence.
+pub fn fill_generation_defaults(
+    m: &HashMap<String, GgufMetaValue>,
+    defaults: &mut crate::engine::params::ModelGenerationDefaults,
+) {
+    let finite_f64 = |key: &str| -> Option<f64> {
+        let v = match m.get(key)? {
+            GgufMetaValue::Float64(v) => *v,
+            GgufMetaValue::Float32(v) => f64::from(*v),
+            _ => return None,
+        };
+        v.is_finite().then_some(v)
+    };
+    let nonneg_i32 = |key: &str| -> Option<i32> {
+        m.get(key)
+            .and_then(GgufMetaValue::as_checked_u64)
+            .and_then(|v| i32::try_from(v).ok())
+    };
+    if defaults.temperature.is_none() {
+        defaults.temperature = finite_f64("general.sampling.temp").filter(|&v| v >= 0.0);
+    }
+    if defaults.top_k.is_none() {
+        defaults.top_k = nonneg_i32("general.sampling.top_k");
+    }
+    if defaults.top_p.is_none() {
+        defaults.top_p = finite_f64("general.sampling.top_p").filter(|&v| v >= 0.0);
+    }
+    if defaults.min_p.is_none() {
+        defaults.min_p = finite_f64("general.sampling.min_p").filter(|&v| v >= 0.0);
+    }
+    if defaults.repetition_penalty.is_none() {
+        defaults.repetition_penalty =
+            finite_f64("general.sampling.penalty_repeat").filter(|&v| v > 0.0);
+    }
+}
+
 pub fn integers(m: &HashMap<String, GgufMetaValue>, key: &str) -> Result<Vec<u64>> {
     let v = match m.get(key) {
         Some(GgufMetaValue::ArrayU64(v)) => v.clone(),
@@ -854,5 +894,72 @@ mod tests {
         assert_eq!(special("<|im_end|>"), Some(true));
         native_gguf_unlease_in_use(&dir);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn fill_generation_defaults_reads_gguf_sampling_metadata_and_preserves_overrides() {
+        let mut meta = HashMap::new();
+        meta.insert("general.sampling.temp".into(), GgufMetaValue::Float32(1.0));
+        meta.insert("general.sampling.top_k".into(), GgufMetaValue::Uint32(20));
+        meta.insert(
+            "general.sampling.top_p".into(),
+            GgufMetaValue::Float32(0.95),
+        );
+        meta.insert(
+            "general.sampling.min_p".into(),
+            GgufMetaValue::Float32(0.05),
+        );
+        meta.insert(
+            "general.sampling.penalty_repeat".into(),
+            GgufMetaValue::Float32(1.1),
+        );
+
+        let mut defaults = crate::engine::params::ModelGenerationDefaults::default();
+        fill_generation_defaults(&meta, &mut defaults);
+        assert_eq!(defaults.temperature, Some(1.0));
+        assert_eq!(defaults.top_k, Some(20));
+        assert_eq!(defaults.top_p, Some(f64::from(0.95f32)));
+        assert_eq!(defaults.min_p, Some(f64::from(0.05f32)));
+        assert_eq!(defaults.repetition_penalty, Some(f64::from(1.1f32)));
+
+        // Existing explicit defaults (e.g. from generation_config.json) win over GGUF metadata.
+        let mut explicit = crate::engine::params::ModelGenerationDefaults {
+            temperature: Some(0.6),
+            top_k: Some(40),
+            ..Default::default()
+        };
+        fill_generation_defaults(&meta, &mut explicit);
+        assert_eq!(explicit.temperature, Some(0.6));
+        assert_eq!(explicit.top_k, Some(40));
+        assert_eq!(explicit.top_p, Some(f64::from(0.95f32)));
+        assert_eq!(explicit.min_p, Some(f64::from(0.05f32)));
+        assert_eq!(explicit.repetition_penalty, Some(f64::from(1.1f32)));
+
+        // Invalid/non-finite/negative values are safely ignored.
+        let mut bad = HashMap::new();
+        bad.insert(
+            "general.sampling.temp".into(),
+            GgufMetaValue::Float32(f32::NAN),
+        );
+        bad.insert("general.sampling.top_k".into(), GgufMetaValue::Int32(-5));
+        bad.insert(
+            "general.sampling.top_p".into(),
+            GgufMetaValue::Float32(-0.1),
+        );
+        bad.insert(
+            "general.sampling.min_p".into(),
+            GgufMetaValue::Float64(f64::INFINITY),
+        );
+        bad.insert(
+            "general.sampling.penalty_repeat".into(),
+            GgufMetaValue::Float32(0.0),
+        );
+        let mut clean = crate::engine::params::ModelGenerationDefaults::default();
+        fill_generation_defaults(&bad, &mut clean);
+        assert_eq!(clean.temperature, None);
+        assert_eq!(clean.top_k, None);
+        assert_eq!(clean.top_p, None);
+        assert_eq!(clean.min_p, None);
+        assert_eq!(clean.repetition_penalty, None);
     }
 }

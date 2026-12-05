@@ -21,6 +21,7 @@ using Dflash2RowsWord = uint32_t;
 #define DFLASH2_ROWS_TOP_P 1u
 #define DFLASH2_ROWS_MIN_P 2u
 #define DFLASH2_ROWS_HAS_RULES 4u
+#define DFLASH2_ROWS_BONUS_SENTINEL 8u
 #define DFLASH2_ROWS_RECORD 4u
 
 // One dispatch over `rows` logits rows of `vocabulary` elements. The first

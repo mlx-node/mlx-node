@@ -202,6 +202,8 @@ describe('runFirstRunWizard', () => {
     const flashNextLine = lines.find((line) => line.includes('unsloth/Qwen3.8-Flash-Next-GGUF'));
     const hy4Line = lines.find((line) => line.includes('AngelSlim/Hy4-flash-GGUF'));
     expect(qwen4Line).toBeDefined();
+    expect(qwen4Line).toContain('qwen4-35b-a3b-gguf-ud-q6_k');
+    expect(qwen4Line).toContain('*UD-Q6_K-*.gguf');
     expect(qwen4Line).toContain(' && ');
     expect(qwen4Line).toContain('RadixArk/Qwen4-35B-A3B-Dflash2');
     expect(flashNextLine).toBeDefined();
@@ -339,36 +341,41 @@ describe('runFirstRunWizard', () => {
     }
   });
 
-  it('offers Qwen4-35B-A3B with its autoInstall DFlash2 draft on darwin (>=32 GiB) and omits it on linux/win32 Spark hosts', async () => {
-    const darwinChoices: string[] = [];
-    const downloads: string[][] = [];
-    const logs: string[] = [];
-    const select = vi
+  it('offers Qwen4-35B-A3B as recommended default on darwin (>=32 GiB), hides UD-Q6_K below 64 GiB, and shows both builds at >=64 GiB', async () => {
+    const darwin32Choices: Array<{ name: string; value: string }> = [];
+    const downloads32: string[][] = [];
+    const logs32: string[] = [];
+    const select32 = vi
       .fn<
         ({ message, choices }: { message: string; choices: Array<{ name: string; value: string }> }) => Promise<string>
       >()
       .mockImplementationOnce(async ({ choices }) => {
-        darwinChoices.push(...choices.map((c) => c.value));
-        return 'Qwen4-35B-A3B';
+        darwin32Choices.push(...choices);
+        return choices[0]!.value;
       });
 
-    const slug = await runFirstRunWizard({
-      io: { select, isTTY: true, log: (line) => logs.push(line) },
+    const slug32 = await runFirstRunWizard({
+      io: { select: select32, isTTY: true, log: (line) => logs32.push(line) },
       download: async (argv) => {
-        downloads.push(argv);
+        downloads32.push(argv);
       },
       modelsDir: MODELS_DIR,
       totalMemBytes: 32 * GIB,
       platform: 'darwin',
     });
-    expect(darwinChoices).toEqual(['Inkling-2-Mini', 'Qwen3.8-27B', 'Qwen4-35B-A3B']);
-    expect(slug).toBe('qwen4-35b-a3b-gguf');
-    expect(downloads).toEqual([
+    expect(darwin32Choices.map((c) => c.value)).toEqual(['Qwen4-35B-A3B', 'Inkling-2-Mini', 'Qwen3.8-27B']);
+    expect(darwin32Choices[0]!.name).toContain('~47.4 GB');
+    expect(darwin32Choices[0]!.name).toContain('recommended default');
+    expect(select32).toHaveBeenCalledTimes(1);
+    expect(slug32).toBe('qwen4-35b-a3b-gguf');
+    expect(downloads32).toEqual([
       [
         '-m',
         'unsloth/Qwen4-35B-A3B-GGUF',
         '-g',
-        '*UD-Q4_K_XL*',
+        '*UD-Q4_K_XL-00001-of-00002.gguf',
+        '-g',
+        'engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file',
         '-g',
         'mmproj-BF16.gguf',
         '--assets-repo',
@@ -379,6 +386,71 @@ describe('runFirstRunWizard', () => {
       ],
       ['-m', 'RadixArk/Qwen4-35B-A3B-Dflash2', '--complete', '-o', join(MODELS_DIR, 'qwen4-35b-a3b-dflash2')],
     ]);
-    expect(logs.some((line) => line.includes('Qwen4-35B-A3B DFlash2'))).toBe(true);
+    expect(logs32.some((line) => line.includes('Qwen4-35B-A3B DFlash2'))).toBe(true);
+
+    // At 64 GiB darwin, Qwen4-35B-A3B offers both UD-Q6_K (recommended first) and UD-Q4_K_XL.
+    const darwin64Builds: Array<{ name: string; value: string }> = [];
+    const downloads64: string[][] = [];
+    const select64 = vi
+      .fn<
+        ({ message, choices }: { message: string; choices: Array<{ name: string; value: string }> }) => Promise<string>
+      >()
+      .mockImplementationOnce(async ({ choices }) => choices[0]!.value)
+      .mockImplementationOnce(async ({ choices }) => {
+        darwin64Builds.push(...choices);
+        return choices[0]!.value;
+      });
+    const slug64 = await runFirstRunWizard({
+      io: { select: select64, isTTY: true, log: () => {} },
+      download: async (argv) => {
+        downloads64.push(argv);
+      },
+      modelsDir: MODELS_DIR,
+      totalMemBytes: 64 * GIB,
+      platform: 'darwin',
+    });
+    expect(darwin64Builds).toEqual([
+      { name: 'UD-Q6_K (~51.9 GB) — Unsloth GGUF · Recommended', value: 'UD-Q6_K' },
+      { name: 'UD-Q4_K_XL (~47.4 GB) — Unsloth GGUF', value: 'UD-Q4_K_XL' },
+    ]);
+    expect(slug64).toBe('qwen4-35b-a3b-gguf-ud-q6_k');
+    expect(downloads64).toEqual([
+      [
+        '-m',
+        'unsloth/Qwen4-35B-A3B-GGUF',
+        '-g',
+        '*UD-Q6_K-*.gguf',
+        '-g',
+        'mmproj-BF16.gguf',
+        '--assets-repo',
+        'Qwen/Qwen4-35B-A3B',
+        '--complete',
+        '-o',
+        join(MODELS_DIR, 'qwen4-35b-a3b-gguf-ud-q6_k'),
+      ],
+      ['-m', 'RadixArk/Qwen4-35B-A3B-Dflash2', '--complete', '-o', join(MODELS_DIR, 'qwen4-35b-a3b-dflash2')],
+    ]);
+
+    // At 24 GiB darwin, Inkling-2-Mini becomes the fallback recommended default.
+    const darwin24Choices: Array<{ name: string; value: string }> = [];
+    const select24 = vi
+      .fn<
+        ({ message, choices }: { message: string; choices: Array<{ name: string; value: string }> }) => Promise<string>
+      >()
+      .mockImplementationOnce(async ({ choices }) => {
+        darwin24Choices.push(...choices);
+        return choices[0]!.value;
+      })
+      .mockImplementationOnce(async ({ choices }) => choices[0]!.value);
+    const slug24 = await runFirstRunWizard({
+      io: { select: select24, isTTY: true, log: () => {} },
+      download: async () => {},
+      modelsDir: MODELS_DIR,
+      totalMemBytes: 24 * GIB,
+      platform: 'darwin',
+    });
+    expect(slug24).toBe('inkling-2-mini-gguf');
+    expect(darwin24Choices.map((c) => c.value)).toEqual(['Inkling-2-Mini', 'Qwen3.8-27B']);
+    expect(darwin24Choices[0]!.name).toContain('recommended default');
   });
 });

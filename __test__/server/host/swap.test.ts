@@ -3,7 +3,14 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import type { LoadableModel } from '@mlx-node/lm';
-import { MODEL_FAMILY_DATA, familyDataFor, reasoningEffortsFor } from '@mlx-node/lm/family-data';
+import {
+  MODEL_FAMILY_DATA,
+  QWEN4_EXP_NON_THINKING_SAMPLING_DEFAULTS,
+  QWEN4_EXP_SAMPLING_DEFAULTS,
+  familyDataFor,
+  launchPresetFor,
+  reasoningEffortsFor,
+} from '@mlx-node/lm/family-data';
 import { describe, expect, it, vi } from 'vite-plus/test';
 
 vi.mock('@mlx-node/core', () => ({ __internal__: { clearCache: () => {} } }));
@@ -1080,5 +1087,71 @@ describe('makeSwapController, a request resolved just before a switch to a targe
     await swap;
     held.release();
     expect(seen).toEqual([{ path: '/fake/flash', alias: models.get('/fake/old') }]);
+  });
+
+  it('threads nonThinkingSamplingDefaults through swap -> ModelRegistry -> SessionRegistry -> ChatSession for qwen4_exp', async () => {
+    const registry = new ModelRegistry();
+    const seenConfigs: Array<Record<string, unknown> | null | undefined> = [];
+    const emptyResult = {
+      text: 'ok',
+      toolCalls: [],
+      thinking: undefined,
+      thinkingEnabled: false,
+      numTokens: 1,
+      promptTokens: 4,
+      reasoningTokens: 0,
+      finishReason: 'stop',
+      rawText: 'ok',
+    };
+    const model = {
+      chatSessionStart: vi.fn(async (_messages: unknown[], config?: Record<string, unknown> | null) => {
+        seenConfigs.push(config);
+        return emptyResult;
+      }),
+      chatSessionContinue: vi.fn().mockResolvedValue(emptyResult),
+      chatSessionContinueTool: vi.fn().mockResolvedValue(emptyResult),
+      chatStreamSessionStart: vi.fn(),
+      chatStreamSessionContinue: vi.fn(),
+      chatStreamSessionContinueTool: vi.fn(),
+      resetCaches: vi.fn().mockResolvedValue(undefined),
+    };
+    const qwen4Entry: DiscoveredModel = {
+      name: 'Qwen4-35B-A3B',
+      path: '/fake/qwen4',
+      modelType: 'qwen4_exp',
+      preset: launchPresetFor('qwen4_exp')!,
+      contextWindow: 262144,
+      supportsImages: false,
+      base: 'Qwen4-35B-A3B',
+      variant: 'GGUF',
+      format: 'gguf',
+    };
+    const loader = vi.fn(async () => model as unknown as LoadableModel);
+    const ctrl = makeSwapController([qwen4Entry], registry, loader, qwen4Entry.name);
+
+    await ctrl.resolveModel('Qwen4-35B-A3B');
+    expect(ctrl.bindLoadedAlias?.('claude-haiku-fast')).toBe(true);
+
+    const sessionReg = registry.getSessionRegistry('Qwen4-35B-A3B')!;
+    expect(sessionReg.defaultSamplingConfig).toEqual(QWEN4_EXP_SAMPLING_DEFAULTS);
+    expect(sessionReg.defaultNonThinkingSamplingConfig).toEqual(QWEN4_EXP_NON_THINKING_SAMPLING_DEFAULTS);
+    expect(registry.getSessionRegistry('claude-haiku-fast')).toBe(sessionReg);
+
+    // Thinking turn
+    await sessionReg.createFreshSession().session.send('think');
+    // Non-thinking turn
+    await sessionReg.createFreshSession().session.send('fast', { config: { reasoningEffort: 'none' } });
+    // Non-thinking with explicit override
+    await sessionReg
+      .createFreshSession()
+      .session.send('custom', { config: { reasoningEffort: 'none', temperature: 0.2 } });
+
+    expect(seenConfigs[0]).toMatchObject(QWEN4_EXP_SAMPLING_DEFAULTS);
+    expect(seenConfigs[1]).toMatchObject({ ...QWEN4_EXP_NON_THINKING_SAMPLING_DEFAULTS, reasoningEffort: 'none' });
+    expect(seenConfigs[2]).toMatchObject({
+      ...QWEN4_EXP_NON_THINKING_SAMPLING_DEFAULTS,
+      temperature: 0.2,
+      reasoningEffort: 'none',
+    });
   });
 });

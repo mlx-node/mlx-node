@@ -194,6 +194,9 @@ export {
   MUSE_GLIMMER_SAMPLING_DEFAULTS,
   NEMOTRON_SAMPLING_DEFAULTS,
   NON_GENERATIVE_FAMILY_IDS,
+  QWEN3_NON_THINKING_SAMPLING_DEFAULTS,
+  QWEN35_SAMPLING_DEFAULTS,
+  QWEN4_EXP_NON_THINKING_SAMPLING_DEFAULTS,
   QWEN4_EXP_SAMPLING_DEFAULTS,
   QWEN_SAMPLING_DEFAULTS,
   hasQwen38ReasoningEffortTemplate,
@@ -227,7 +230,14 @@ export * from './tools/index.js';
 
 // Profiling API
 export { enableProfiling, disableProfiling } from './profiling.js';
-export { isGgufCompanionName, parseGgufFileName, type GgufFileName } from './model-discovery.js';
+export {
+  ggufSplitPrefixPartNames,
+  isGgufCompanionName,
+  isGgufEngramName,
+  parseGgufFileName,
+  pickGgufEngramName,
+  type GgufFileName,
+} from './model-discovery.js';
 
 // Speculative draft companion metadata
 export {

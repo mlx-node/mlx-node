@@ -225,11 +225,12 @@ void Qwen4GroupedMoe::eval_gpu(const std::vector<array>& inputs, array& out) {
       down_fmt_ == DownFmt::Q6K;
   // Flash-Next legacy Affine5/8 down (with RowMajor Q4K/Q5K gate/up) keeps
   // 0-ULP bit-exact parity across M = 1..=4 against host `kquant.h` scalar qdot.
-  // Qwen4-35B-A3B K-quant / Tiled64 MoE uses direct_m1 COL at M = 1 and NAX
-  // from M >= 2 (empirically fastest on M5 Max across M = 1..=16).
+  // Qwen4-35B-A3B K-quant / Tiled64 MoE uses COL (`col_*_unified`) for M = 1..=3
+  // (where 0% of tiles can hit n_rows >= 4, so 2 KiB TG mem & 64 DN TGs/tile
+  // strictly outperform NAX) and NAX from M >= 4.
   const bool exact_legacy =
       !is_kquant_down && gu_fmt_ != GuFmt::Q6K && !gu_t64_ && !dn_t64_;
-  const uint32_t nax_min_rows = exact_legacy ? 5u : 2u;
+  const uint32_t nax_min_rows = exact_legacy ? 5u : 4u;
   const bool use_m16_nax = use_nax && p.rows >= nax_min_rows;
   const bool direct_m1 = (p.rows == 1u) && !use_m16_nax;
   const bool fast_vec = !use_m16_nax && !exact_legacy;
@@ -753,7 +754,7 @@ std::optional<array> grouped_routed_shared(const std::vector<array>& a) {
       down_fmt == DownFmt::Q4K || down_fmt == DownFmt::Q5K || down_fmt == DownFmt::Q6K;
   const bool exact_legacy =
       !is_kquant_down && gu_fmt != GuFmt::Q6K && !gu_t64 && !dn_t64;
-  const uint32_t nax_min_rows = exact_legacy ? 5u : 2u;
+  const uint32_t nax_min_rows = exact_legacy ? 5u : 4u;
   Q4MoeParams p{};
   p.rows = static_cast<uint32_t>(rows);
   p.hidden = static_cast<uint32_t>(hidden);

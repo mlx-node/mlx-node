@@ -32,28 +32,38 @@ const MODELS_DIR = '/custom/models';
 const GIB = 2 ** 30;
 /** RAM at which all five chat models are offered (Flash Next and Hy4-flash need 96 GiB). */
 const LARGE_MAC = 128 * GIB;
-/** RAM at which Inkling-2-Mini, Qwen3.8-27B, and Qwen4-35B-A3B (32 GiB floor) are offered. */
+/** RAM at which Qwen4-35B-A3B (UD-Q6_K + UD-Q4_K_XL), Inkling-2-Mini, and Qwen3.8-27B are offered. */
 const SMALL_MAC = 64 * GIB;
+/** RAM at which Qwen4-35B-A3B is offered with ONLY UD-Q4_K_XL (below UD-Q6_K's 64 GiB floor). */
+const MAC_32 = 32 * GIB;
 
 /** The platform-resolved repo of the first build of `entry`, the build the non-TTY hint names. */
-function repoOf(entry: CatalogEntry): string {
-  return catalogBuildRepo(entry.builds[0]);
+function repoOf(entry: CatalogEntry, platform: NodeJS.Platform = 'darwin'): string {
+  return catalogBuildRepo(entry.builds[0], platform);
 }
 
 /** The argv of the first build of `entry`, built from the catalog fields, for the non-TTY hint round trips. */
-function expectedArgv(entry: CatalogEntry, modelsDir: string = MODELS_DIR): string[] {
+function expectedArgv(
+  entry: CatalogEntry,
+  modelsDir: string = MODELS_DIR,
+  platform: NodeJS.Platform = 'darwin',
+): string[] {
   const build = entry.builds[0];
-  const argv = ['-m', repoOf(entry)];
+  const argv = ['-m', repoOf(entry, platform)];
   for (const glob of build.globs ?? []) argv.push('-g', glob);
   if (build.assetsRepo !== undefined) argv.push('--assets-repo', build.assetsRepo);
   argv.push('--complete');
-  argv.push('-o', join(modelsDir, catalogBuildSlug(build)));
+  argv.push('-o', join(modelsDir, catalogBuildSlug(build, platform)));
   return argv;
 }
 
 /** The chained argv list rendered on one non-TTY hint line (model, plus auto-installed draft when configured). */
-function expectedHintArgvs(entry: CatalogEntry, modelsDir: string = MODELS_DIR): string[][] {
-  const argvs = [expectedArgv(entry, modelsDir)];
+function expectedHintArgvs(
+  entry: CatalogEntry,
+  modelsDir: string = MODELS_DIR,
+  platform: NodeJS.Platform = 'darwin',
+): string[][] {
+  const argvs = [expectedArgv(entry, modelsDir, platform)];
   if (entry.draft?.autoInstall === true) {
     argvs.push(['-m', entry.draft.hfRepo, '--complete', '-o', join(modelsDir, catalogDraftSlug(entry.draft))]);
   }
@@ -111,16 +121,16 @@ describe('runFirstRunWizard', () => {
     const question = selectCalls[0]!;
     expect(question.message).toBe('Model to download');
     expect(question.choices.map((c) => c.value)).toEqual([
+      'Qwen4-35B-A3B',
       'Inkling-2-Mini',
       'Qwen3.8-27B',
-      'Qwen4-35B-A3B',
       'Qwen3.8-Flash-Next',
       'Hy4-flash',
     ]);
     expect(question.choices.map((c) => c.name)).toEqual([
-      'Inkling-2-Mini (~18.7 GB) — Looped MoE with vision and DFlash2 draft, 1M context — recommended default',
+      'Qwen4-35B-A3B (~51.9 GB) — 35B MoE (3B active) with vision and DFlash2 draft, 1M context · streams Engram from SSD — recommended default',
+      'Inkling-2-Mini (~18.7 GB) — Looped MoE with vision and DFlash2 draft, 1M context',
       'Qwen3.8-27B (~18.6 GB) — Dense 27B with vision and DFlash2 draft',
-      'Qwen4-35B-A3B (~37.1 GB) — 35B MoE (3B active) with vision and DFlash2 draft, 1M context · streams Engram from SSD',
       'Qwen3.8-Flash-Next (~112.2 GB) — 125B MoE, 512 experts streamed from SSD',
       'Hy4-flash (~169.4 GB) — 512-expert MoE streamed from SSD, 256K context',
     ]);
@@ -139,7 +149,19 @@ describe('runFirstRunWizard', () => {
     const { download } = makeDownload();
 
     await runFirstRunWizard({ io, download, modelsDir: MODELS_DIR, totalMemBytes: SMALL_MAC, platform: 'darwin' });
-    expect(selectCalls[0]!.choices.map((c) => c.value)).toEqual(['Inkling-2-Mini', 'Qwen3.8-27B', 'Qwen4-35B-A3B']);
+    expect(selectCalls[0]!.choices.map((c) => c.value)).toEqual(['Qwen4-35B-A3B', 'Inkling-2-Mini', 'Qwen3.8-27B']);
+    expect(selectCalls[0]!.choices[0]!.name).toContain('Qwen4-35B-A3B (~51.9 GB)');
+
+    const { io: mac32Io, selectCalls: mac32Calls } = makeIO();
+    await runFirstRunWizard({
+      io: mac32Io,
+      download,
+      modelsDir: MODELS_DIR,
+      totalMemBytes: MAC_32,
+      platform: 'darwin',
+    });
+    expect(mac32Calls[0]!.choices.map((c) => c.value)).toEqual(['Qwen4-35B-A3B', 'Inkling-2-Mini', 'Qwen3.8-27B']);
+    expect(mac32Calls[0]!.choices[0]!.name).toContain('Qwen4-35B-A3B (~47.4 GB)');
 
     const { io: smallIo, selectCalls: smallSelectCalls } = makeIO();
     await runFirstRunWizard({
@@ -150,6 +172,9 @@ describe('runFirstRunWizard', () => {
       platform: 'darwin',
     });
     expect(smallSelectCalls[0]!.choices.map((c) => c.value)).toEqual(['Inkling-2-Mini', 'Qwen3.8-27B']);
+    expect(smallSelectCalls[0]!.choices[0]!.name).toBe(
+      'Inkling-2-Mini (~18.7 GB) — Looped MoE with vision and DFlash2 draft, 1M context — recommended default',
+    );
 
     for (const platform of ['linux', 'win32'] as const) {
       const { io: sparkIo, selectCalls: sparkCalls } = makeIO();
@@ -165,39 +190,79 @@ describe('runFirstRunWizard', () => {
         sparkCalls[0]!.choices.map((c) => c.value),
         platform,
       ).not.toContain('Qwen4-35B-A3B');
+      expect(sparkCalls[0]!.choices[0]!.value, platform).toBe('Inkling-2-Mini');
+      expect(sparkCalls[0]!.choices[0]!.name, platform).toBe(
+        'Inkling-2-Mini (~18.7 GB) — Looped MoE with vision and DFlash2 draft, 1M context — recommended default',
+      );
     }
   });
 
-  it('Enter, Enter installs the first build of the default model to its folder', async () => {
+  it('Enter, Enter installs the first build (UD-Q6_K) of the default model on darwin >= 64 GiB', async () => {
     const { io, selectCalls } = makeIO();
     const { download, calls } = makeDownload();
 
-    const folder = await runFirstRunWizard({ io, download, modelsDir: MODELS_DIR, totalMemBytes: LARGE_MAC });
+    const folder = await runFirstRunWizard({
+      io,
+      download,
+      modelsDir: MODELS_DIR,
+      totalMemBytes: LARGE_MAC,
+      platform: 'darwin',
+    });
 
-    expect(selectCalls.map((call) => call.message)).toEqual(['Model to download', 'Build of Inkling-2-Mini']);
+    expect(selectCalls.map((call) => call.message)).toEqual(['Model to download', 'Build of Qwen4-35B-A3B']);
     expect(selectCalls[1]!.choices).toEqual([
-      { name: 'UD-Q4_K_XL (~18.7 GB) — Unsloth GGUF', value: 'UD-Q4_K_XL' },
-      { name: 'UD-Q4_K_M (~17.7 GB) — Unsloth GGUF · 1 GB smaller', value: 'UD-Q4_K_M' },
-      { name: 'Original (~20.2 GB) — Thinking Machines · NVFP4 + MXFP8', value: 'Original' },
+      { name: 'UD-Q6_K (~51.9 GB) — Unsloth GGUF · Recommended', value: 'UD-Q6_K' },
+      { name: 'UD-Q4_K_XL (~47.4 GB) — Unsloth GGUF', value: 'UD-Q4_K_XL' },
     ]);
-    expect(folder).toBe('inkling-2-mini-gguf');
+    expect(folder).toBe('qwen4-35b-a3b-gguf-ud-q6_k');
     expect(calls).toEqual([
       [
         '-m',
-        'unsloth/Inkling-2-Mini-GGUF',
+        'unsloth/Qwen4-35B-A3B-GGUF',
         '-g',
-        '*UD-Q4_K_XL.gguf',
+        '*UD-Q6_K-*.gguf',
         '-g',
         'mmproj-BF16.gguf',
-        '-g',
-        'dspark-Inkling-2-Mini-Q8_0.gguf',
         '--assets-repo',
-        'thinkingmachines/Inkling-2-Mini',
+        'Qwen/Qwen4-35B-A3B',
         '--complete',
         '-o',
-        '/custom/models/inkling-2-mini-gguf',
+        '/custom/models/qwen4-35b-a3b-gguf-ud-q6_k',
       ],
-      ['-m', 'incoai/Inkling-2-Mini-DFlash2', '--complete', '-o', '/custom/models/inkling-2-mini-dflash2'],
+      ['-m', 'RadixArk/Qwen4-35B-A3B-Dflash2', '--complete', '-o', '/custom/models/qwen4-35b-a3b-dflash2'],
+    ]);
+  });
+
+  it('allows choosing Qwen4-35B-A3B UD-Q4_K_XL explicitly on darwin >= 64 GiB', async () => {
+    const { io } = makeIO({ answers: ['Qwen4-35B-A3B', 'UD-Q4_K_XL'] });
+    const { download, calls } = makeDownload();
+
+    const folder = await runFirstRunWizard({
+      io,
+      download,
+      modelsDir: MODELS_DIR,
+      totalMemBytes: SMALL_MAC,
+      platform: 'darwin',
+    });
+
+    expect(folder).toBe('qwen4-35b-a3b-gguf');
+    expect(calls).toEqual([
+      [
+        '-m',
+        'unsloth/Qwen4-35B-A3B-GGUF',
+        '-g',
+        '*UD-Q4_K_XL-00001-of-00002.gguf',
+        '-g',
+        'engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file',
+        '-g',
+        'mmproj-BF16.gguf',
+        '--assets-repo',
+        'Qwen/Qwen4-35B-A3B',
+        '--complete',
+        '-o',
+        '/custom/models/qwen4-35b-a3b-gguf',
+      ],
+      ['-m', 'RadixArk/Qwen4-35B-A3B-Dflash2', '--complete', '-o', '/custom/models/qwen4-35b-a3b-dflash2'],
     ]);
   });
 
@@ -301,36 +366,43 @@ describe('runFirstRunWizard', () => {
     ]);
   });
 
-  it('asks a one-build model one question and installs Qwen4-35B-A3B with its DFlash2 companion on darwin', async () => {
-    const { io, selectCalls } = makeIO({ answers: ['Qwen4-35B-A3B'] });
-    const { download, calls } = makeDownload();
+  it('skips build prompt on darwin 32-63 GiB (only UD-Q4_K_XL offered) and installs Qwen4-35B-A3B with its DFlash2 companion', async () => {
+    for (const mem of [MAC_32, 63 * GIB]) {
+      const { io, selectCalls } = makeIO();
+      const { download, calls } = makeDownload();
 
-    const folder = await runFirstRunWizard({
-      io,
-      download,
-      modelsDir: '/other/models',
-      totalMemBytes: SMALL_MAC,
-      platform: 'darwin',
-    });
+      const folder = await runFirstRunWizard({
+        io,
+        download,
+        modelsDir: '/other/models',
+        totalMemBytes: mem,
+        platform: 'darwin',
+      });
 
-    expect(selectCalls.map((call) => call.message)).toEqual(['Model to download']);
-    expect(folder).toBe('qwen4-35b-a3b-gguf');
-    expect(calls).toEqual([
-      [
-        '-m',
-        'unsloth/Qwen4-35B-A3B-GGUF',
-        '-g',
-        '*UD-Q4_K_XL*',
-        '-g',
-        'mmproj-BF16.gguf',
-        '--assets-repo',
-        'Qwen/Qwen4-35B-A3B',
-        '--complete',
-        '-o',
-        '/other/models/qwen4-35b-a3b-gguf',
-      ],
-      ['-m', 'RadixArk/Qwen4-35B-A3B-Dflash2', '--complete', '-o', '/other/models/qwen4-35b-a3b-dflash2'],
-    ]);
+      expect(
+        selectCalls.map((call) => call.message),
+        `${mem}`,
+      ).toEqual(['Model to download']);
+      expect(folder, `${mem}`).toBe('qwen4-35b-a3b-gguf');
+      expect(calls, `${mem}`).toEqual([
+        [
+          '-m',
+          'unsloth/Qwen4-35B-A3B-GGUF',
+          '-g',
+          '*UD-Q4_K_XL-00001-of-00002.gguf',
+          '-g',
+          'engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file',
+          '-g',
+          'mmproj-BF16.gguf',
+          '--assets-repo',
+          'Qwen/Qwen4-35B-A3B',
+          '--complete',
+          '-o',
+          '/other/models/qwen4-35b-a3b-gguf',
+        ],
+        ['-m', 'RadixArk/Qwen4-35B-A3B-Dflash2', '--complete', '-o', '/other/models/qwen4-35b-a3b-dflash2'],
+      ]);
+    }
   });
 
   it('asks a one-build model one question', async () => {
@@ -441,8 +513,8 @@ describe('runFirstRunWizard', () => {
     }
 
     for (const entry of visibleCatalog(LARGE_MAC, 'darwin')) {
-      const slug = catalogBuildSlug(entry.builds[0]);
-      const line = message.split('\n').find((l) => l.includes(repoOf(entry)));
+      const slug = catalogBuildSlug(entry.builds[0], 'darwin');
+      const line = message.split('\n').find((l) => l.includes(repoOf(entry, 'darwin')));
       expect(line).toBeDefined();
       const commands = line!.trim().split(' && ');
       // Round-trip: a real POSIX shell parses each displayed command back
@@ -453,7 +525,7 @@ describe('runFirstRunWizard', () => {
           expect(cmd.startsWith('mlx download model ')).toBe(true);
           return shellSplit(cmd.slice('mlx download model '.length));
         }),
-      ).toEqual(expectedHintArgvs(entry, modelsDir));
+      ).toEqual(expectedHintArgvs(entry, modelsDir, 'darwin'));
       // Known-correct quoted form: safe words bare, unsafe -o value
       // single-quoted with the embedded quote escaped as '\''.
       expect(line).toContain(`-o '/tmp/My Models/it'\\''s;echo x&$HOME/${slug}'`);
@@ -464,31 +536,39 @@ describe('runFirstRunWizard', () => {
     expect(calls).toHaveLength(0);
   });
 
-  it('renders plain safe paths unquoted (round-trips too)', async () => {
+  it('renders plain safe paths unquoted (round-trips too) and selects UD-Q6_K at >=64 GiB vs UD-Q4_K_XL at 32-63 GiB', async () => {
     const { io } = makeIO({ isTTY: false });
     const { download } = makeDownload();
 
-    try {
-      await runFirstRunWizard({ io, download, modelsDir: MODELS_DIR, totalMemBytes: LARGE_MAC, platform: 'darwin' });
-      expect.unreachable('wizard must throw without a TTY');
-    } catch (error) {
-      const message = (error as Error).message;
-      const entry = visibleCatalog(LARGE_MAC, 'darwin')[0]!;
-      const slug = catalogBuildSlug(entry.builds[0]);
-      // Safe paths stay readable: the -o value renders unquoted...
-      expect(message).toContain(`-o /custom/models/${slug}`);
-      if (entry.draft?.autoInstall === true) {
-        expect(message).toContain(`-o /custom/models/${catalogDraftSlug(entry.draft)}`);
+    for (const [mem, expectedSlug, expectedGlob] of [
+      [LARGE_MAC, 'qwen4-35b-a3b-gguf-ud-q6_k', '*UD-Q6_K-*.gguf'],
+      [MAC_32, 'qwen4-35b-a3b-gguf', '*UD-Q4_K_XL-00001-of-00002.gguf'],
+    ] as const) {
+      try {
+        await runFirstRunWizard({ io, download, modelsDir: MODELS_DIR, totalMemBytes: mem, platform: 'darwin' });
+        expect.unreachable('wizard must throw without a TTY');
+      } catch (error) {
+        const message = (error as Error).message;
+        const entry = visibleCatalog(mem, 'darwin')[0]!;
+        expect(entry.label).toBe('Qwen4-35B-A3B');
+        const slug = catalogBuildSlug(entry.builds[0], 'darwin');
+        expect(slug).toBe(expectedSlug);
+        // Safe paths stay readable: the -o value renders unquoted...
+        expect(message).toContain(`-o /custom/models/${slug}`);
+        expect(message).toContain(expectedGlob);
+        if (entry.draft?.autoInstall === true) {
+          expect(message).toContain(`-o /custom/models/${catalogDraftSlug(entry.draft)}`);
+        }
+        // ...and the whole line still parses back to the intended argv(s).
+        const line = message.split('\n').find((l) => l.includes(repoOf(entry, 'darwin')))!;
+        const commands = line.trim().split(' && ');
+        expect(
+          commands.map((cmd) => {
+            expect(cmd.startsWith('mlx download model ')).toBe(true);
+            return shellSplit(cmd.slice('mlx download model '.length));
+          }),
+        ).toEqual(expectedHintArgvs(entry, MODELS_DIR, 'darwin'));
       }
-      // ...and the whole line still parses back to the intended argv(s).
-      const line = message.split('\n').find((l) => l.includes(repoOf(entry)))!;
-      const commands = line.trim().split(' && ');
-      expect(
-        commands.map((cmd) => {
-          expect(cmd.startsWith('mlx download model ')).toBe(true);
-          return shellSplit(cmd.slice('mlx download model '.length));
-        }),
-      ).toEqual(expectedHintArgvs(entry));
     }
   });
 });

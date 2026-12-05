@@ -671,6 +671,19 @@ impl DFlash2ContextCache {
         self.pre_propose_handles = None;
     }
 
+    /// True if appending `append_rows` at `self.logical_len` would overwrite
+    /// any currently live ring slots in any layer (requiring a synchronous
+    /// WAR-safe rollback copy before an in-place `append_batched`).
+    pub fn will_overwrite_live_slots(&self, append_rows: usize) -> bool {
+        let Ok(rows) = i64::try_from(append_rows) else {
+            return true;
+        };
+        let base = i64::from(self.logical_len);
+        self.layers
+            .iter()
+            .any(|window| !window.overwritten_live_slot_ranges(base, rows).is_empty())
+    }
+
     /// Build a lazy pre-append rollback snapshot for `append_rows` rows without
     /// evaluating any saved overwritten-slot copies yet.
     ///
@@ -1825,7 +1838,19 @@ mod rollback_tests {
 
         // 2. Oversized append (> reserve + GUARD_SLOTS + 1 = 25 rows, e.g. 29 rows)
         //    overwrites 4 live slots, materializes in 1 sync, and restores bit-exact!
+        assert!(
+            !cache.will_overwrite_live_slots(1),
+            "1-row warm append must stay in dead guard slots"
+        );
+        assert!(
+            !cache.will_overwrite_live_slots(8),
+            "8-row warm decode append must stay in dead guard slots"
+        );
         let oversized = 29usize;
+        assert!(
+            cache.will_overwrite_live_slots(oversized),
+            "oversized warm append past guard slots must report will_overwrite_live_slots=true"
+        );
         let _ = crate::array::take_waited_evals();
         let rb_big = cache.snapshot_for_append_lazy(oversized).unwrap();
         let total_saved: i64 = rb_big.layers[0]

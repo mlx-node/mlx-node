@@ -48,6 +48,15 @@ fn dense_nax_worthwhile(n: i64, rows: i64) -> bool {
     (5..=16).contains(&rows) && (n > 1024 || (n == 1024 && rows > 8))
 }
 
+/// Whether AOT `qwen4_q8_sym_nax_m16` (4-SG, 128 cols/TG, zero biases read,
+/// zero K-loop threadgroup barriers) outperforms `dense_decode_rows` for a
+/// symmetric Q8_0 projection such as `output.weight` (`M = 3..=16`, covering
+/// `M = 4` for `B = 1` verify).
+#[inline]
+fn dense_sym_nax_worthwhile(n: i64, rows: i64) -> bool {
+    (3..=16).contains(&rows) && n > 1024
+}
+
 impl Weight {
     pub(in crate::models::qwen4_exp) fn with_cached_qlinear(mut self) -> Self {
         let cache_on_metal = crate::accelerator::host_has_metal() && self.mode != "affine";
@@ -531,117 +540,125 @@ impl Weight {
             && self.mode == "affine"
             && self.bits == 8
             && self.group == 32
-            && let (Some(scales), Some(biases)) = (&self.scales, &self.biases)
+            && let Some(scales) = &self.scales
         {
-            if let Some(compact) =
-                crate::kernels::qwen4::metal::dense_decode(x, &self.values, scales, biases)?
-            {
-                return Ok(compact);
-            }
             let shape = x.shape()?;
             let k = shape.last().copied().unwrap_or(0);
             let rows = if k > 0 { x.size()? as i64 / k } else { 0 };
             let n = self.values.shape_at(0)?;
-            let use_nax = dense_nax_worthwhile(n, rows);
-            if ((2..=4).contains(&rows) || ((5..=16).contains(&rows) && !use_nax))
-                && x.dtype()? == DType::BFloat16
-            {
-                let flat = x.reshape(&[1, rows, k])?;
-                if let Some(compact) = crate::kernels::qwen4::metal::dense_decode_rows(
-                    &flat,
-                    &self.values,
-                    scales,
-                    biases,
-                )? {
-                    let mut out_shape = shape.to_vec();
-                    if let Some(last) = out_shape.last_mut() {
-                        *last = n;
-                    }
-                    return compact.reshape(&out_shape);
-                }
-            }
-            if use_nax
-                && x.dtype()? == DType::BFloat16
-                && let Some(compact) =
-                    crate::kernels::qwen4::metal::dense_nax(x, &self.values, scales, biases)?
+            if self.q8_symmetric_128
+                && dense_sym_nax_worthwhile(n, rows)
+                && let Some(compact) = super::super::math::dense_sym_nax(self, x)?
             {
                 return Ok(compact);
             }
-            if rows > 64
-                && rows <= 65536
-                && self.q8_symmetric_128
-                && k >= 64
-                && k % 64 == 0
-                && n >= 64
-                && n % 64 == 0
-                && x.dtype()? == DType::BFloat16
-                && scales.dtype()? == DType::Float16
-                && self.values.dtype()? == DType::Uint32
-                && crate::kernels::qwen4::metal::prefill_int8_available()
-            {
-                let flat_in;
-                let x_in = if shape.len() == 2 || (shape.len() == 3 && shape[0] == 1) {
-                    x
-                } else {
-                    flat_in = x.reshape(&[rows, k])?;
-                    &flat_in
-                };
-                if let Some(compact) = crate::kernels::qwen4::metal::q8_prefill_int8(
-                    x_in,
-                    &self.values,
-                    scales,
-                    None,
-                    0,
-                )? {
-                    if shape.len() == 2 || (shape.len() == 3 && shape[0] == 1) {
-                        return Ok(compact);
-                    }
-                    let mut out_shape = shape.to_vec();
-                    if let Some(last) = out_shape.last_mut() {
-                        *last = n;
-                    }
-                    return compact.reshape(&out_shape);
+            if let Some(biases) = &self.biases {
+                if let Some(compact) =
+                    crate::kernels::qwen4::metal::dense_decode(x, &self.values, scales, biases)?
+                {
+                    return Ok(compact);
                 }
-            }
-            if let Some(compact) =
-                crate::kernels::qwen4::metal::dense_prefill(x, &self.values, scales, biases)?
-            {
-                return Ok(compact);
-            }
-            // Non-NAX or non-64-aligned small-batch fallback: tile through
-            // `dense_decode_rows` so `QuantizedLinear` FP32 sidecar promotion
-            // (159 MB on `output.weight`) is avoided for small batches.
-            if (2..=64).contains(&rows) && x.dtype()? == DType::BFloat16 {
-                let flat = x.reshape(&[1, rows, k])?;
-                let step = super::super::math::rows::MAX_ROWS;
-                let mut parts = Vec::with_capacity(((rows + step - 1) / step) as usize);
-                let mut ok = true;
-                for start in (0..rows).step_by(step as usize) {
-                    let slice = flat.slice_axis(1, start, (start + step).min(rows))?;
-                    match crate::kernels::qwen4::metal::dense_decode_rows(
-                        &slice,
+                let use_nax = dense_nax_worthwhile(n, rows);
+                if ((2..=4).contains(&rows) || ((5..=16).contains(&rows) && !use_nax))
+                    && x.dtype()? == DType::BFloat16
+                {
+                    let flat = x.reshape(&[1, rows, k])?;
+                    if let Some(compact) = crate::kernels::qwen4::metal::dense_decode_rows(
+                        &flat,
                         &self.values,
                         scales,
                         biases,
                     )? {
-                        Some(out) => parts.push(out),
-                        None => {
-                            ok = false;
-                            break;
+                        let mut out_shape = shape.to_vec();
+                        if let Some(last) = out_shape.last_mut() {
+                            *last = n;
                         }
+                        return compact.reshape(&out_shape);
                     }
                 }
-                if ok && !parts.is_empty() {
-                    let mut out_shape = shape.to_vec();
-                    if let Some(last) = out_shape.last_mut() {
-                        *last = self.values.shape_at(0)?;
-                    }
-                    let combined = if parts.len() == 1 {
-                        parts.remove(0)
+                if use_nax
+                    && x.dtype()? == DType::BFloat16
+                    && let Some(compact) =
+                        crate::kernels::qwen4::metal::dense_nax(x, &self.values, scales, biases)?
+                {
+                    return Ok(compact);
+                }
+                if rows > 64
+                    && rows <= 65536
+                    && self.q8_symmetric_128
+                    && k >= 64
+                    && k % 64 == 0
+                    && n >= 64
+                    && n % 64 == 0
+                    && x.dtype()? == DType::BFloat16
+                    && scales.dtype()? == DType::Float16
+                    && self.values.dtype()? == DType::Uint32
+                    && crate::kernels::qwen4::metal::prefill_int8_available()
+                {
+                    let flat_in;
+                    let x_in = if shape.len() == 2 || (shape.len() == 3 && shape[0] == 1) {
+                        x
                     } else {
-                        MxArray::concatenate_many(parts.iter().collect(), Some(1))?
+                        flat_in = x.reshape(&[rows, k])?;
+                        &flat_in
                     };
-                    return combined.reshape(&out_shape);
+                    if let Some(compact) = crate::kernels::qwen4::metal::q8_prefill_int8(
+                        x_in,
+                        &self.values,
+                        scales,
+                        None,
+                        0,
+                    )? {
+                        if shape.len() == 2 || (shape.len() == 3 && shape[0] == 1) {
+                            return Ok(compact);
+                        }
+                        let mut out_shape = shape.to_vec();
+                        if let Some(last) = out_shape.last_mut() {
+                            *last = n;
+                        }
+                        return compact.reshape(&out_shape);
+                    }
+                }
+                if let Some(compact) =
+                    crate::kernels::qwen4::metal::dense_prefill(x, &self.values, scales, biases)?
+                {
+                    return Ok(compact);
+                }
+                // Non-NAX or non-64-aligned small-batch fallback: tile through
+                // `dense_decode_rows` so `QuantizedLinear` FP32 sidecar promotion
+                // (159 MB on `output.weight`) is avoided for small batches.
+                if (2..=64).contains(&rows) && x.dtype()? == DType::BFloat16 {
+                    let flat = x.reshape(&[1, rows, k])?;
+                    let step = super::super::math::rows::MAX_ROWS;
+                    let mut parts = Vec::with_capacity(((rows + step - 1) / step) as usize);
+                    let mut ok = true;
+                    for start in (0..rows).step_by(step as usize) {
+                        let slice = flat.slice_axis(1, start, (start + step).min(rows))?;
+                        match crate::kernels::qwen4::metal::dense_decode_rows(
+                            &slice,
+                            &self.values,
+                            scales,
+                            biases,
+                        )? {
+                            Some(out) => parts.push(out),
+                            None => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if ok && !parts.is_empty() {
+                        let mut out_shape = shape.to_vec();
+                        if let Some(last) = out_shape.last_mut() {
+                            *last = self.values.shape_at(0)?;
+                        }
+                        let combined = if parts.len() == 1 {
+                            parts.remove(0)
+                        } else {
+                            MxArray::concatenate_many(parts.iter().collect(), Some(1))?
+                        };
+                        return combined.reshape(&out_shape);
+                    }
                 }
             }
         }
@@ -881,6 +898,13 @@ impl Store {
                     return Ok(out);
                 }
             }
+            if w.q8_symmetric_128
+                && dense_sym_nax_worthwhile(w.values.shape_at(0)?, count)
+                && !crate::accelerator::cuda_ops_available()
+                && let Some(out) = super::super::math::dense_sym_nax(w, x)?
+            {
+                return Ok(out);
+            }
             if dense_nax_worthwhile(w.values.shape_at(0)?, count)
                 && !crate::accelerator::cuda_ops_available()
                 && crate::engine::persistence::compiled_forward_backend_available()
@@ -989,6 +1013,12 @@ impl Store {
                         crate::kernels::qwen4::metal::TILED64_EP_NONE,
                     )?
                 }
+            } else if bank.q8_symmetric_128
+                && dense_sym_nax_worthwhile(bank.values.shape_at(0)?, count)
+                && !crate::accelerator::cuda_ops_available()
+                && let Some(output) = super::super::math::dense_sym_nax(bank, x)?
+            {
+                Some(output)
             } else if dense_nax_worthwhile(bank.values.shape_at(0)?, count)
                 && !crate::accelerator::cuda_ops_available()
                 && crate::engine::persistence::compiled_forward_backend_available()

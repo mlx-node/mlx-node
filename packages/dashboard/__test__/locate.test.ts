@@ -23,6 +23,7 @@ import {
   catalogBuildRepo,
   catalogBuildSlug,
   catalogDraftSlug,
+  catalogSupportedOnPlatform,
   MODEL_CATALOG,
 } from '@mlx-node/agent/catalog';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test';
@@ -31,6 +32,7 @@ import type { ApiContext } from '../src/api/context.js';
 import { dispatch } from '../src/api/dispatch.js';
 import { type CatalogBuildItem, catalogWithState, configlessBuildOf } from '../src/catalog.js';
 import { DownloadConflictError, type DownloadEvent, DownloadManager, HubUnreachableError } from '../src/download.js';
+import { pickMode } from '../src/locate.js';
 import {
   DOWNLOAD_COMPLETE_MARKER,
   deleteLocalModel,
@@ -625,7 +627,12 @@ describe('Locate: plan', () => {
 
   it('refuses the companion draft', async () => {
     const folder = userFolder('flat', { [WEIGHT]: undefined });
-    const draft = MODEL_CATALOG.find((entry) => entry.draft !== undefined)!.draft!;
+    const draft = MODEL_CATALOG.find(
+      (entry) =>
+        catalogSupportedOnPlatform(entry, process.platform) &&
+        entry.draft !== undefined &&
+        catalogSupportedOnPlatform(entry.draft, process.platform),
+    )!.draft!;
     expect(await refusal(manager(), folder, catalogDraftSlug(draft))).toBe(
       'Locate is not offered for companion weights.',
     );
@@ -1483,4 +1490,161 @@ describe('Locate of a CLEF build: a folder that holds only the GGUF', () => {
       `"${FILE}" here is not the file the catalog lists`,
     );
   });
+});
+
+describe('Locate: standalone Engram sidecars', () => {
+  const SHARD1 = 'UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf';
+  const ENGRAM = 'engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file';
+  const ENGRAM_NAME = 'Qwen4-35B-A3B-engram-Q8_0.gguf_file';
+  const MMPROJ = 'mmproj-BF16.gguf';
+  const fp = (dev: bigint) => ({ dev, ino: 1n, size: 100n, mtimeNs: 1n });
+
+  it('pickMode verifies Engram sidecars in sibling or parent engram/ folders for linked mode', () => {
+    const wanted = [SHARD1, ENGRAM, MMPROJ, 'config.json'];
+    const baseUsed = [
+      { path: SHARD1, realPath: `/ext/qwen4/${SHARD1}`, fingerprint: fp(2n) },
+      { path: MMPROJ, realPath: `/ext/qwen4/${MMPROJ}`, fingerprint: fp(2n) },
+    ];
+    const sameVol = (a: bigint, b: bigint) => a === b;
+
+    // Missing engram in linked mode -> refused.
+    expect(pickMode(baseUsed, wanted, SHARD1, 1n, sameVol)).toEqual({ refuse: 'sibling', file: ENGRAM_NAME });
+
+    // Engram in parent engram/ beside UD-Q4_K_XL/ -> linked.
+    expect(
+      pickMode(
+        [...baseUsed, { path: ENGRAM, realPath: `/ext/qwen4/${ENGRAM}`, fingerprint: fp(2n) }],
+        wanted,
+        SHARD1,
+        1n,
+        sameVol,
+      ),
+    ).toEqual({ mode: 'linked' });
+
+    // Engram in sibling UD-Q4_K_XL/engram/ -> linked.
+    expect(
+      pickMode(
+        [...baseUsed, { path: ENGRAM, realPath: `/ext/qwen4/UD-Q4_K_XL/engram/${ENGRAM_NAME}`, fingerprint: fp(2n) }],
+        wanted,
+        SHARD1,
+        1n,
+        sameVol,
+      ),
+    ).toEqual({ mode: 'linked' });
+
+    // Engram flat at repo root (not inside engram/) -> refused.
+    expect(
+      pickMode(
+        [...baseUsed, { path: ENGRAM, realPath: `/ext/qwen4/${ENGRAM_NAME}`, fingerprint: fp(2n) }],
+        wanted,
+        SHARD1,
+        1n,
+        sameVol,
+      ),
+    ).toEqual({ refuse: 'sibling', file: ENGRAM_NAME });
+
+    // Engram in unrelated folder -> refused.
+    expect(
+      pickMode(
+        [...baseUsed, { path: ENGRAM, realPath: `/other/engram/${ENGRAM_NAME}`, fingerprint: fp(2n) }],
+        wanted,
+        SHARD1,
+        1n,
+        sameVol,
+      ),
+    ).toEqual({ refuse: 'sibling', file: ENGRAM_NAME });
+
+    // Engram with hashed blob name -> refused as name.
+    expect(
+      pickMode(
+        [...baseUsed, { path: ENGRAM, realPath: '/ext/qwen4/engram/abc123blob', fingerprint: fp(2n) }],
+        wanted,
+        SHARD1,
+        1n,
+        sameVol,
+      ),
+    ).toEqual({ refuse: 'name', file: ENGRAM_NAME });
+
+    // Engram on same volume as modelsDir when shard is also on same volume -> shared.
+    expect(
+      pickMode(
+        [
+          { path: SHARD1, realPath: `/disk/qwen4/${SHARD1}`, fingerprint: fp(1n) },
+          { path: MMPROJ, realPath: `/disk/qwen4/${MMPROJ}`, fingerprint: fp(1n) },
+          { path: ENGRAM, realPath: `/disk/qwen4/${ENGRAM}`, fingerprint: fp(1n) },
+        ],
+        wanted,
+        SHARD1,
+        1n,
+        sameVol,
+      ),
+    ).toEqual({ mode: 'shared' });
+  });
+
+  it.skipIf(process.platform !== 'darwin')(
+    'locates Qwen4-35B-A3B with its Q8_0 Engram sidecar in parent or sibling engram/ folders for linked mode',
+    async () => {
+      const QWEN4 = catalogBuild('Qwen4-35B-A3B', 'UD-Q4_K_XL');
+      const QWEN4_REPO = catalogBuildRepo(QWEN4, 'darwin');
+      const QWEN4_SLUG = catalogBuildSlug(QWEN4, 'darwin');
+      const shard1Bytes = Buffer.alloc(128, 0x41);
+      const engramBytes = Buffer.alloc(192, 0x42);
+      const mmprojBytes = Buffer.alloc(96, 0x43);
+      hub.manifests[QWEN4_REPO] = [
+        entryOf(SHARD1, shard1Bytes),
+        entryOf(ENGRAM, engramBytes),
+        entryOf(MMPROJ, mmprojBytes),
+      ];
+      hub.manifests[QWEN4.assetsRepo!] = [entryOf('config.json', CANON['config.json']!)];
+
+      // Missing engram on another disk -> refused.
+      const noEngram = userFolder('qwen4-no-engram', { [SHARD1]: shard1Bytes, [MMPROJ]: mmprojBytes });
+      expect(await refusal(manager({ sameVolume: otherDisk }), noEngram, QWEN4_SLUG)).toBe(NOT_BESIDE(ENGRAM_NAME));
+
+      // Misaligned symlinked variant dir whose real parent lacks engram/ -> refused.
+      const externalVariant = userFolder('qwen4-ext-variant', { [SHARD1]: shard1Bytes, [MMPROJ]: mmprojBytes });
+      const misaligned = userFolder('qwen4-misaligned', { [ENGRAM]: engramBytes, [MMPROJ]: mmprojBytes });
+      symlinkSync(join(externalVariant, 'UD-Q4_K_XL'), join(misaligned, 'UD-Q4_K_XL'));
+      expect(await refusal(manager({ sameVolume: otherDisk }), misaligned, QWEN4_SLUG)).toBe(NOT_BESIDE(ENGRAM_NAME));
+
+      // Parent engram/ beside UD-Q4_K_XL/ -> linked mode succeeds.
+      const withParent = userFolder('qwen4-parent-engram', {
+        [SHARD1]: shard1Bytes,
+        [ENGRAM]: engramBytes,
+        [MMPROJ]: mmprojBytes,
+      });
+      const parentRes = await locate(manager({ sameVolume: otherDisk }), withParent, QWEN4_SLUG);
+      expect(parentRes.plan.mode).toBe('linked');
+      expect(parentRes.events.at(-1)?.type).toBe('done');
+      expect(readlinkSync(join(modelsDir, QWEN4_SLUG, SHARD1))).toBe(join(withParent, SHARD1));
+      expect(readlinkSync(join(modelsDir, QWEN4_SLUG, ENGRAM))).toBe(join(withParent, ENGRAM));
+      expect(readlinkSync(join(modelsDir, QWEN4_SLUG, MMPROJ))).toBe(join(withParent, MMPROJ));
+      expect(hub.downloaded).not.toContain(ENGRAM);
+
+      // Picking UD-Q4_K_XL/ directly while engram/ sits in its parent folder also succeeds.
+      rmSync(join(modelsDir, QWEN4_SLUG), { recursive: true, force: true });
+      const directVariant = await locate(
+        manager({ sameVolume: otherDisk }),
+        join(withParent, 'UD-Q4_K_XL'),
+        QWEN4_SLUG,
+      );
+      expect(directVariant.plan.mode).toBe('linked');
+      expect(directVariant.events.at(-1)?.type).toBe('done');
+      expect(readlinkSync(join(modelsDir, QWEN4_SLUG, ENGRAM))).toBe(join(withParent, ENGRAM));
+
+      // Sibling UD-Q4_K_XL/engram/ when picking repo root also succeeds.
+      rmSync(join(modelsDir, QWEN4_SLUG), { recursive: true, force: true });
+      const withSibling = userFolder('qwen4-sibling-engram', {
+        [SHARD1]: shard1Bytes,
+        [`UD-Q4_K_XL/engram/${ENGRAM_NAME}`]: engramBytes,
+        [MMPROJ]: mmprojBytes,
+      });
+      const siblingRes = await locate(manager({ sameVolume: otherDisk }), withSibling, QWEN4_SLUG);
+      expect(siblingRes.plan.mode).toBe('linked');
+      expect(siblingRes.events.at(-1)?.type).toBe('done');
+      expect(readlinkSync(join(modelsDir, QWEN4_SLUG, ENGRAM))).toBe(
+        join(withSibling, 'UD-Q4_K_XL', 'engram', ENGRAM_NAME),
+      );
+    },
+  );
 });

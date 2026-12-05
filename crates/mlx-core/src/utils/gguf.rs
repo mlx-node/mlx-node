@@ -951,9 +951,11 @@ pub fn gguf_architecture(input_path: String) -> Result<String> {
 /// reads is not judged.
 #[napi]
 pub fn check_gguf_headers(dir: String) -> Result<()> {
-    use super::gguf_source::{find_target_ggufs, merge_split_headers, reject_split};
+    use super::gguf_source::{
+        find_target_ggufs_allowing_missing_last, merge_split_headers, reject_split,
+    };
     let dir = Path::new(&dir);
-    let parts = find_target_ggufs(dir)?;
+    let (parts, missing_last) = find_target_ggufs_allowing_missing_last(dir)?;
     let named = |e: Error| {
         Error::from_reason(format!(
             "'{}': {}",
@@ -970,6 +972,29 @@ pub fn check_gguf_headers(dir: String) -> Result<()> {
         .and_then(GgufMetaValue::as_str)
         .unwrap_or_default()
         .to_string();
+    let first_split_count = metadata
+        .get("split.count")
+        .and_then(GgufMetaValue::as_checked_u64)
+        .unwrap_or(1);
+    if architecture != "qwen4exp" && (missing_last || (parts.len() == 1 && first_split_count > 1)) {
+        let headers = parts
+            .iter()
+            .map(parse_gguf)
+            .collect::<Result<Vec<_>>>()
+            .map_err(named)?;
+        merge_split_headers(
+            &parts
+                .iter()
+                .map(PathBuf::as_path)
+                .zip(&headers)
+                .collect::<Vec<_>>(),
+        )
+        .map_err(named)?;
+        return Err(named(Error::from_reason(format!(
+            "GGUF '{}' is missing the final part of its split set",
+            parts[0].display()
+        ))));
+    }
     let family = match architecture.as_str() {
         "qwen3" => None,
         "qwen35" => Some(NativeGgufFamily::Qwen35),
@@ -986,6 +1011,91 @@ pub fn check_gguf_headers(dir: String) -> Result<()> {
     if family.is_none() && matches!(architecture.as_str(), "gemma4" | "clef" | "muse-glimmer") {
         return reject_split(&headers[0], &parts[0]).map_err(named);
     }
+    if architecture == "qwen4exp" {
+        let split_count = headers[0]
+            .metadata
+            .get("split.count")
+            .and_then(GgufMetaValue::as_checked_u64)
+            .unwrap_or(1);
+        let first_split_no_ok = match headers[0].metadata.get("split.no") {
+            None => true,
+            Some(v) => v.as_checked_u64() == Some(0),
+        };
+        if missing_last
+            && (2..=1024).contains(&split_count)
+            && first_split_no_ok
+            && parts.len() as u64 + 1 == split_count
+        {
+            for (place, (path, header)) in parts.iter().zip(&headers).enumerate().skip(1) {
+                let Some(number) = header
+                    .metadata
+                    .get("split.no")
+                    .and_then(GgufMetaValue::as_checked_u64)
+                else {
+                    return Err(named(Error::from_reason(format!(
+                        "GGUF '{}': missing or invalid split.no",
+                        path.display()
+                    ))));
+                };
+                if number != place as u64 {
+                    return Err(named(Error::from_reason(format!(
+                        "GGUF split file '{}' is out of order",
+                        path.display()
+                    ))));
+                }
+                let Some(part_count) = header
+                    .metadata
+                    .get("split.count")
+                    .and_then(GgufMetaValue::as_checked_u64)
+                else {
+                    return Err(named(Error::from_reason(format!(
+                        "GGUF '{}': missing or invalid split.count",
+                        path.display()
+                    ))));
+                };
+                if part_count != split_count {
+                    return Err(named(Error::from_reason(format!(
+                        "GGUF '{}': split.count ({part_count}) does not match part 1 ({split_count})",
+                        path.display()
+                    ))));
+                }
+            }
+            if let Some((engram_path, engram_header)) =
+                discover_qwen4_engram_sidecar(&parts[0], &headers[0], false).map_err(named)?
+            {
+                let total_tensors: u64 = headers
+                    .iter()
+                    .map(|h| h.tensors.len() as u64)
+                    .sum::<u64>()
+                    .saturating_add(1);
+                if let Some(expected_total) = headers[0]
+                    .metadata
+                    .get("split.tensors.count")
+                    .and_then(GgufMetaValue::as_u64)
+                    && expected_total != total_tensors
+                {
+                    return Err(named(Error::from_reason(format!(
+                        "GGUF '{}': split files plus engram sidecar '{}' hold {total_tensors} tensors \
+                         instead of split.tensors.count ({expected_total})",
+                        parts[0].display(),
+                        engram_path.display()
+                    ))));
+                }
+                let mut seen = HashSet::new();
+                for header in headers.iter().chain(std::iter::once(&engram_header)) {
+                    for tensor in &header.tensors {
+                        if !seen.insert(tensor.name.as_str()) {
+                            return Err(named(Error::from_reason(format!(
+                                "duplicate GGUF tensor: {}",
+                                tensor.name
+                            ))));
+                        }
+                    }
+                }
+                return Ok(());
+            }
+        }
+    }
     let mut merged = merge_split_headers(
         &parts
             .iter()
@@ -994,6 +1104,12 @@ pub fn check_gguf_headers(dir: String) -> Result<()> {
             .collect::<Vec<_>>(),
     )
     .map_err(named)?;
+    if missing_last {
+        return Err(named(Error::from_reason(format!(
+            "GGUF '{}' is missing the final part of its split set",
+            parts[0].display()
+        ))));
+    }
     let family = if architecture == "qwen3" {
         is_qwen3_dense_main_gguf(&merged).then_some(NativeGgufFamily::Qwen3)
     } else {
@@ -8547,6 +8663,402 @@ pub(crate) fn resolve_gguf_shards(first: &Path, count: u32) -> Result<Vec<PathBu
         paths.push(candidate);
     }
     Ok(paths)
+}
+
+/// True iff `name` case-insensitively ends with `.gguf_file` and contains a
+/// `-`/`_`/`.`-separated token equal to `engram` (case-insensitive).
+///
+/// Matches Unsloth standalone engram sidecars such as
+/// `Qwen4-35B-A3B-engram-Q8_0.gguf_file` and `engram-BF16.gguf_file` while
+/// rejecting `imatrix_unsloth.gguf_file`, `README.md`, `mmproj-BF16.gguf`, and
+/// `set_split.py`.
+#[cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+pub(crate) fn is_gguf_engram_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let Some(stem) = lower.strip_suffix(".gguf_file") else {
+        return false;
+    };
+    stem.split(['-', '_', '.']).any(|tok| tok == "engram")
+}
+
+/// Resolve shards `1..count` when specifically the final shard (`count`) is
+/// absent (0 candidates) and every earlier shard `2..count` has a unique
+/// candidate in `first`'s directory.
+///
+/// Returns `Ok(None)` whenever `count < 2`, `first` is not named
+/// `*-00001-of-{count:05}`, an earlier shard is missing or ambiguous, or the
+/// final shard has any candidate (including ambiguous `>= 2` duplicates) so
+/// callers preserve the original [`resolve_gguf_shards`] error.
+#[cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+pub(crate) fn resolve_gguf_shards_missing_last(
+    first: &Path,
+    count: u32,
+) -> Result<Option<Vec<PathBuf>>> {
+    if !(2..=1024).contains(&count) {
+        return Ok(None);
+    }
+    let Some(stem) = first.file_stem().and_then(|s| s.to_str()) else {
+        return Ok(None);
+    };
+    let Some(prefix) = stem.strip_suffix(&format!("-00001-of-{count:05}")) else {
+        return Ok(None);
+    };
+    let directory = first
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut siblings: HashMap<String, Vec<PathBuf>> = HashMap::new();
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        let path = entry.path();
+        if !path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
+        {
+            continue;
+        }
+        if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+            siblings.entry(stem.to_owned()).or_default().push(path);
+        }
+    }
+    let mut paths = vec![first.to_path_buf()];
+    for ordinal in 2..count {
+        let stem = format!("{prefix}-{ordinal:05}-of-{count:05}");
+        let candidates = siblings.remove(&stem).unwrap_or_default();
+        let Ok([candidate]) = <[PathBuf; 1]>::try_from(candidates) else {
+            return Ok(None);
+        };
+        paths.push(candidate);
+    }
+    let last_stem = format!("{prefix}-{count:05}-of-{count:05}");
+    if !siblings.remove(&last_stem).unwrap_or_default().is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(paths))
+}
+
+fn meta_non_negative_u64_array(
+    metadata: &HashMap<String, GgufMetaValue>,
+    key: &str,
+) -> Option<Vec<u64>> {
+    match metadata.get(key) {
+        Some(GgufMetaValue::ArrayU64(v)) => Some(v.clone()),
+        Some(GgufMetaValue::ArrayI64(v)) if v.iter().all(|&n| n >= 0) => {
+            Some(v.iter().map(|&n| n as u64).collect())
+        }
+        Some(GgufMetaValue::ArrayU32(v)) => Some(v.iter().map(|&n| u64::from(n)).collect()),
+        Some(GgufMetaValue::ArrayI32(v)) if v.iter().all(|&n| n >= 0) => {
+            Some(v.iter().map(|&n| n as u64).collect())
+        }
+        _ => None,
+    }
+}
+
+fn is_supported_qwen4_engram_type(ty: GgufTensorType) -> bool {
+    matches!(
+        ty,
+        GgufTensorType::F32
+            | GgufTensorType::BF16
+            | GgufTensorType::F16
+            | GgufTensorType::Q8_0
+            | GgufTensorType::Q5_1
+            | GgufTensorType::Q4_0
+            | GgufTensorType::Q4_1
+            | GgufTensorType::IQ4NL
+    )
+}
+
+fn engram_dtype_tier(ty: GgufTensorType) -> u8 {
+    match ty {
+        GgufTensorType::F32 => 0,
+        GgufTensorType::BF16 => 1,
+        GgufTensorType::F16 => 2,
+        GgufTensorType::Q8_0 => 3,
+        GgufTensorType::Q5_1 => 4,
+        GgufTensorType::IQ4NL => 5,
+        _ => 6,
+    }
+}
+
+/// Discover a standalone Qwen4 `per_layer_token_embd.weight` engram sidecar
+/// (`engram/*engram*.gguf_file`) in the sibling or parent directory of `first`.
+///
+/// Validates that `initial` is a `qwen4exp` header missing
+/// `per_layer_token_embd.weight` with valid contiguous PLE metadata, then scans
+/// deduplicated `[logical_sibling, logical_parent, canonical_sibling,
+/// canonical_parent]` directories for `engram/` subdirectories (preferring the
+/// logical install layout over external symlink targets). Invalid,
+/// unreadable, wrong-shape, unsupported-dtype, or (when `check_bounds` is true)
+/// truncated candidates are skipped with a warning. Valid candidates in the
+/// first matching directory are ranked by tensor precision
+/// (`F32 > BF16 > F16 > Q8_0 > Q5_1 > IQ4_NL > other`), failing closed
+/// on same-tier ties.
+#[cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+pub(crate) fn discover_qwen4_engram_sidecar(
+    first: &Path,
+    initial: &GgufFile,
+    check_bounds: bool,
+) -> Result<Option<(PathBuf, GgufFile)>> {
+    if initial
+        .metadata
+        .get("general.architecture")
+        .and_then(GgufMetaValue::as_str)
+        != Some("qwen4exp")
+    {
+        return Ok(None);
+    }
+    if initial
+        .tensors
+        .iter()
+        .any(|t| t.name == "per_layer_token_embd.weight")
+    {
+        return Ok(None);
+    }
+    let Some(_ple_layers) = meta_non_negative_u64_array(&initial.metadata, "qwen4exp.ple.layers")
+        .filter(|v| !v.is_empty())
+    else {
+        return Ok(None);
+    };
+    let Some(expected_width) = initial
+        .metadata
+        .get("qwen4exp.embedding_length_per_layer_input")
+        .and_then(GgufMetaValue::as_checked_u64)
+        .filter(|&w| w > 0)
+    else {
+        return Ok(None);
+    };
+    let Some(offsets) = meta_non_negative_u64_array(&initial.metadata, "qwen4exp.ple.head_offsets")
+        .filter(|v| !v.is_empty())
+    else {
+        return Ok(None);
+    };
+    let Some(sizes) =
+        meta_non_negative_u64_array(&initial.metadata, "qwen4exp.ple.head_vocab_sizes")
+            .filter(|v| v.len() == offsets.len())
+    else {
+        return Ok(None);
+    };
+    let mut min_rows = 0u64;
+    for (&size, &offset) in sizes.iter().zip(&offsets) {
+        if size == 0 || offset != min_rows {
+            return Ok(None);
+        }
+        let Some(next) = min_rows.checked_add(size) else {
+            return Ok(None);
+        };
+        min_rows = next;
+    }
+
+    let canonical_model = first
+        .canonicalize()
+        .map_err(|e| Error::from_reason(e.to_string()))?;
+    let logical_model = if first.is_absolute() {
+        first.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(first))
+            .unwrap_or_else(|_| first.to_path_buf())
+    };
+    let logical_sibling = logical_model.parent();
+    let canonical_sibling = canonical_model.parent();
+    let logical_parent = logical_sibling.and_then(Path::parent);
+    let canonical_parent = canonical_sibling.and_then(Path::parent);
+
+    let mut search_dirs: Vec<PathBuf> = Vec::with_capacity(4);
+    let mut seen_dirs: HashSet<PathBuf> = HashSet::with_capacity(4);
+    for candidate_dir in [
+        logical_sibling,
+        logical_parent,
+        canonical_sibling,
+        canonical_parent,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if candidate_dir.as_os_str().is_empty() {
+            continue;
+        }
+        let Ok(canon_dir) = candidate_dir.canonicalize() else {
+            continue;
+        };
+        if seen_dirs.insert(canon_dir.clone()) {
+            search_dirs.push(canon_dir);
+        }
+    }
+
+    let max_rows = min_rows.saturating_add(4096);
+    for dir in &search_dirs {
+        let engram_dir = dir.join("engram");
+        let Ok(entries) = fs::read_dir(&engram_dir) else {
+            continue;
+        };
+        let mut candidates: Vec<(PathBuf, PathBuf, GgufFile)> = Vec::new();
+        for entry in entries {
+            let path = match entry {
+                Ok(entry) => entry.path(),
+                Err(error) => {
+                    warn!(
+                        "Qwen4Exp: ignoring unreadable entry in '{}': {error}",
+                        engram_dir.display()
+                    );
+                    continue;
+                }
+            };
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            if !path.is_file() || !is_gguf_engram_name(&name) {
+                continue;
+            }
+            let canonical = match path.canonicalize() {
+                Ok(p) => p,
+                Err(error) => {
+                    warn!(
+                        "Qwen4Exp: ignoring unreadable engram sidecar candidate '{}': {error}",
+                        path.display()
+                    );
+                    continue;
+                }
+            };
+            let file_len = match fs::metadata(&canonical) {
+                Ok(meta) => meta.len(),
+                Err(error) => {
+                    warn!(
+                        "Qwen4Exp: ignoring unreadable engram sidecar candidate '{}': {error}",
+                        path.display()
+                    );
+                    continue;
+                }
+            };
+            let parsed = match parse_gguf(&canonical) {
+                Ok(parsed) => parsed,
+                Err(error) => {
+                    warn!(
+                        "Qwen4Exp: ignoring unreadable engram sidecar candidate '{}': {error}",
+                        path.display()
+                    );
+                    continue;
+                }
+            };
+            let split_no_ok = match parsed.metadata.get("split.no") {
+                None => true,
+                Some(v) => v.as_checked_u64() == Some(0),
+            };
+            let split_count_ok = match parsed.metadata.get("split.count") {
+                None => true,
+                Some(v) => v.as_checked_u64().is_some_and(|c| c <= 1),
+            };
+            if !split_no_ok || !split_count_ok {
+                warn!(
+                    "Qwen4Exp: ignoring split engram sidecar candidate '{}'",
+                    path.display()
+                );
+                continue;
+            }
+            let [tensor] = parsed.tensors.as_slice() else {
+                warn!(
+                    "Qwen4Exp: ignoring engram sidecar candidate '{}' with {} tensors (expected 1)",
+                    path.display(),
+                    parsed.tensors.len()
+                );
+                continue;
+            };
+            if tensor.name != "per_layer_token_embd.weight" {
+                warn!(
+                    "Qwen4Exp: ignoring engram sidecar candidate '{}' with unexpected tensor '{}'",
+                    path.display(),
+                    tensor.name
+                );
+                continue;
+            }
+            if tensor.dims.len() != 2
+                || tensor.dims[0] != expected_width
+                || tensor.dims[1] < min_rows
+                || tensor.dims[1] > max_rows
+            {
+                warn!(
+                    "Qwen4Exp: ignoring engram sidecar candidate '{}' with shape {:?} \
+                     (expected [{expected_width}, {min_rows}..={max_rows}])",
+                    path.display(),
+                    tensor.dims
+                );
+                continue;
+            }
+            if !is_supported_qwen4_engram_type(tensor.tensor_type)
+                || !expected_width.is_multiple_of(tensor.tensor_type.block_size() as u64)
+            {
+                warn!(
+                    "Qwen4Exp: ignoring engram sidecar candidate '{}' with unsupported type {}",
+                    path.display(),
+                    tensor.tensor_type.name()
+                );
+                continue;
+            }
+            if check_bounds
+                && let Err(error) =
+                    super::gguf_source::check_tensor_bounds(&parsed, file_len, &canonical)
+            {
+                warn!(
+                    "Qwen4Exp: ignoring truncated engram sidecar candidate '{}': {error}",
+                    path.display()
+                );
+                continue;
+            }
+            candidates.push((canonical, path, parsed));
+        }
+
+        candidates.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| {
+                    engram_dtype_tier(a.2.tensors[0].tensor_type)
+                        .cmp(&engram_dtype_tier(b.2.tensors[0].tensor_type))
+                })
+                .then_with(|| a.1.cmp(&b.1))
+        });
+        candidates.dedup_by(|a, b| a.0 == b.0);
+        match candidates.len() {
+            0 => continue,
+            1 => {
+                return Ok(candidates
+                    .pop()
+                    .map(|(canonical, _, parsed)| (canonical, parsed)));
+            }
+            _ => {
+                let best = candidates
+                    .iter()
+                    .map(|(_, _, parsed)| engram_dtype_tier(parsed.tensors[0].tensor_type))
+                    .min()
+                    .unwrap_or(u8::MAX);
+                let mut narrowed: Vec<(PathBuf, PathBuf, GgufFile)> = candidates
+                    .into_iter()
+                    .filter(|(_, _, parsed)| {
+                        engram_dtype_tier(parsed.tensors[0].tensor_type) == best
+                    })
+                    .collect();
+                if narrowed.len() > 1 {
+                    let mut names: Vec<String> = narrowed
+                        .iter()
+                        .map(|(_, logical, _)| {
+                            logical
+                                .file_name()
+                                .unwrap_or_default()
+                                .to_string_lossy()
+                                .into_owned()
+                        })
+                        .collect();
+                    names.sort();
+                    return Err(Error::from_reason(format!(
+                        "Ambiguous Qwen4 engram sidecars in '{}' (multiple sidecars at the same dtype tier: {})",
+                        engram_dir.display(),
+                        names.join(", ")
+                    )));
+                }
+                return Ok(narrowed
+                    .pop()
+                    .map(|(canonical, _, parsed)| (canonical, parsed)));
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// Resolve a Gemma GGUF directory without overriding an existing SafeTensors
@@ -21834,5 +22346,432 @@ mod tests {
                 err.reason
             );
         }
+    }
+
+    #[test]
+    fn is_gguf_engram_name_matches_expected_filenames() {
+        for valid in [
+            "Qwen4-35B-A3B-engram-Q8_0.gguf_file",
+            "engram-BF16.gguf_file",
+            "ENGRAM_Q8_0.GGUF_FILE",
+            "model.engram.iq4_nl.gguf_file",
+            "engram.gguf_file",
+        ] {
+            assert!(
+                is_gguf_engram_name(valid),
+                "expected '{valid}' to match is_gguf_engram_name"
+            );
+        }
+        for invalid in [
+            "imatrix_unsloth.gguf_file",
+            "README.md",
+            "mmproj-BF16.gguf",
+            "set_split.py",
+            "Qwen4-35B-A3B-engram-Q8_0.gguf",
+            "myengram-Q8_0.gguf_file",
+            "engram2-Q8_0.gguf_file",
+            ".gguf_file",
+        ] {
+            assert!(
+                !is_gguf_engram_name(invalid),
+                "expected '{invalid}' NOT to match is_gguf_engram_name"
+            );
+        }
+    }
+
+    #[test]
+    fn check_gguf_headers_accepts_qwen4exp_with_engram_sidecar_and_rejects_other_incomplete_splits()
+    {
+        use super::super::gguf_test_fixtures::build_minimal_gguf;
+
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let work = std::env::temp_dir().join(format!(
+            "gguf-headers-engram-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let quant_dir = work.join("UD-Q4_K_XL");
+        let engram_dir = work.join("engram");
+        fs::create_dir_all(&quant_dir).unwrap();
+        fs::create_dir_all(&engram_dir).unwrap();
+        let _cleanup = Cleanup(work.clone());
+
+        // Write header-only copies (0 payload bytes after data_offset) just like `check_gguf_headers`
+        // receives in practice, verifying `check_bounds = false` works for header-only sidecars.
+        let write_header_only = |path: &Path, full_bytes: &[u8]| {
+            let parsed = parse_gguf_reader(std::io::Cursor::new(full_bytes)).unwrap();
+            fs::write(path, &full_bytes[..parsed.data_offset as usize]).unwrap();
+        };
+
+        let tok_payload = vec![0u8; 128 * 4 * 4];
+        let shard1_full = build_minimal_gguf(
+            &[
+                (
+                    "general.architecture",
+                    GgufMetaValue::String("qwen4exp".into()),
+                ),
+                ("split.no", GgufMetaValue::Uint16(0)),
+                ("split.count", GgufMetaValue::Uint16(2)),
+                ("split.tensors.count", GgufMetaValue::Uint32(2)),
+                ("qwen4exp.ple.layers", GgufMetaValue::ArrayU32(vec![1])),
+                (
+                    "qwen4exp.embedding_length_per_layer_input",
+                    GgufMetaValue::Uint32(128),
+                ),
+                (
+                    "qwen4exp.ple.head_offsets",
+                    GgufMetaValue::ArrayU32(vec![0, 200]),
+                ),
+                (
+                    "qwen4exp.ple.head_vocab_sizes",
+                    GgufMetaValue::ArrayU32(vec![200, 300]),
+                ),
+            ],
+            &[(
+                "token_embd.weight",
+                &[128, 4],
+                GgufTensorType::F32,
+                &tok_payload,
+            )],
+        );
+        let shard1 = quant_dir.join("Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf");
+        write_header_only(&shard1, &shard1_full);
+
+        // Without engram sidecar, incomplete qwen4exp split must fail.
+        let missing_err = check_gguf_headers(quant_dir.to_string_lossy().into_owned())
+            .expect_err("incomplete qwen4exp split without engram sidecar must fail");
+        assert!(
+            missing_err
+                .reason
+                .contains("part 1 of a split GGUF of 2 parts"),
+            "{}",
+            missing_err.reason
+        );
+
+        // With header-only parent `engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file`, check_gguf_headers succeeds.
+        let ple_payload = vec![0u8; (128 / 32) * 34 * 512];
+        let engram_full = build_minimal_gguf(
+            &[
+                ("split.no", GgufMetaValue::Uint16(0)),
+                ("split.count", GgufMetaValue::Uint16(1)),
+                ("split.tensors.count", GgufMetaValue::Int32(882)),
+            ],
+            &[(
+                "per_layer_token_embd.weight",
+                &[128, 512],
+                GgufTensorType::Q8_0,
+                &ple_payload,
+            )],
+        );
+        let engram_path = engram_dir.join("Qwen4-35B-A3B-engram-Q8_0.gguf_file");
+        write_header_only(&engram_path, &engram_full);
+        check_gguf_headers(quant_dir.to_string_lossy().into_owned())
+            .expect("qwen4exp 1-of-2 + parent engram Q8_0 sidecar must pass check_gguf_headers");
+
+        // Mismatched split.tensors.count on shard 1 must still fail even with valid engram sidecar.
+        let bad_count_dir = work.join("bad-count");
+        fs::create_dir_all(&bad_count_dir).unwrap();
+        let bad_shard1 = build_minimal_gguf(
+            &[
+                (
+                    "general.architecture",
+                    GgufMetaValue::String("qwen4exp".into()),
+                ),
+                ("split.no", GgufMetaValue::Uint16(0)),
+                ("split.count", GgufMetaValue::Uint16(2)),
+                ("split.tensors.count", GgufMetaValue::Uint32(99)),
+                ("qwen4exp.ple.layers", GgufMetaValue::ArrayU32(vec![1])),
+                (
+                    "qwen4exp.embedding_length_per_layer_input",
+                    GgufMetaValue::Uint32(128),
+                ),
+                (
+                    "qwen4exp.ple.head_offsets",
+                    GgufMetaValue::ArrayU32(vec![0, 200]),
+                ),
+                (
+                    "qwen4exp.ple.head_vocab_sizes",
+                    GgufMetaValue::ArrayU32(vec![200, 300]),
+                ),
+            ],
+            &[(
+                "token_embd.weight",
+                &[128, 4],
+                GgufTensorType::F32,
+                &tok_payload,
+            )],
+        );
+        write_header_only(
+            &bad_count_dir.join("Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"),
+            &bad_shard1,
+        );
+        let count_err = check_gguf_headers(bad_count_dir.to_string_lossy().into_owned())
+            .expect_err("split.tensors.count mismatch must fail");
+        assert!(
+            count_err.reason.contains("split.tensors.count"),
+            "{}",
+            count_err.reason
+        );
+
+        // Non-qwen4exp incomplete split next to the same parent `engram/` sidecar must still fail!
+        let other_dir = work.join("other-arch");
+        fs::create_dir_all(&other_dir).unwrap();
+        let qwen35_shard1 = build_minimal_gguf(
+            &[
+                (
+                    "general.architecture",
+                    GgufMetaValue::String("qwen35".into()),
+                ),
+                ("split.no", GgufMetaValue::Uint16(0)),
+                ("split.count", GgufMetaValue::Uint16(2)),
+                ("split.tensors.count", GgufMetaValue::Uint32(2)),
+            ],
+            &[(
+                "token_embd.weight",
+                &[128, 4],
+                GgufTensorType::F32,
+                &tok_payload,
+            )],
+        );
+        write_header_only(
+            &other_dir.join("Qwen35-00001-of-00002.gguf"),
+            &qwen35_shard1,
+        );
+        let non_qwen4_err = check_gguf_headers(other_dir.to_string_lossy().into_owned())
+            .expect_err("non-qwen4exp incomplete split must still fail");
+        assert!(
+            non_qwen4_err
+                .reason
+                .contains("part 1 of a split GGUF of 2 parts"),
+            "{}",
+            non_qwen4_err.reason
+        );
+
+        // Unknown architecture ("llama") 1-of-2 split next to parent `engram/` must be rejected!
+        let llama_dir = work.join("llama-1of2");
+        fs::create_dir_all(&llama_dir).unwrap();
+        let llama_shard1 = build_minimal_gguf(
+            &[
+                (
+                    "general.architecture",
+                    GgufMetaValue::String("llama".into()),
+                ),
+                ("split.no", GgufMetaValue::Uint16(0)),
+                ("split.count", GgufMetaValue::Uint16(2)),
+                ("split.tensors.count", GgufMetaValue::Uint32(2)),
+            ],
+            &[(
+                "token_embd.weight",
+                &[128, 4],
+                GgufTensorType::F32,
+                &tok_payload,
+            )],
+        );
+        write_header_only(&llama_dir.join("Llama-00001-of-00002.gguf"), &llama_shard1);
+        let llama_err = check_gguf_headers(llama_dir.to_string_lossy().into_owned())
+            .expect_err("llama 1-of-2 split + engram sidecar must be rejected");
+        assert!(
+            llama_err
+                .reason
+                .contains("part 1 of a split GGUF of 2 parts"),
+            "{}",
+            llama_err.reason
+        );
+
+        // Unknown architecture ("llama") 2-of-3 split next to parent `engram/` must also be rejected!
+        let llama_2of3_dir = work.join("llama-2of3");
+        fs::create_dir_all(&llama_2of3_dir).unwrap();
+        let llama_3_s1 = build_minimal_gguf(
+            &[
+                (
+                    "general.architecture",
+                    GgufMetaValue::String("llama".into()),
+                ),
+                ("split.no", GgufMetaValue::Uint16(0)),
+                ("split.count", GgufMetaValue::Uint16(3)),
+                ("split.tensors.count", GgufMetaValue::Uint32(3)),
+            ],
+            &[(
+                "token_embd.weight",
+                &[128, 4],
+                GgufTensorType::F32,
+                &tok_payload,
+            )],
+        );
+        let llama_3_s2 = build_minimal_gguf(
+            &[
+                ("split.no", GgufMetaValue::Uint16(1)),
+                ("split.count", GgufMetaValue::Uint16(3)),
+                ("split.tensors.count", GgufMetaValue::Uint32(3)),
+            ],
+            &[(
+                "output.weight",
+                &[128, 4],
+                GgufTensorType::F32,
+                &tok_payload,
+            )],
+        );
+        write_header_only(
+            &llama_2of3_dir.join("Llama-00001-of-00003.gguf"),
+            &llama_3_s1,
+        );
+        write_header_only(
+            &llama_2of3_dir.join("Llama-00002-of-00003.gguf"),
+            &llama_3_s2,
+        );
+        let llama_2of3_err = check_gguf_headers(llama_2of3_dir.to_string_lossy().into_owned())
+            .expect_err("llama 2-of-3 split + engram sidecar must be rejected");
+        assert!(
+            llama_2of3_err
+                .reason
+                .contains("split.count does not match its 2 files"),
+            "{}",
+            llama_2of3_err.reason
+        );
+
+        // 3-part qwen4exp split prefix (00001-of-00003 + 00002-of-00003) + engram Q8_0 sidecar
+        // succeeds for BOTH parent `engram/` and sibling `target/engram/`.
+        let q4_3_s1 = build_minimal_gguf(
+            &[
+                (
+                    "general.architecture",
+                    GgufMetaValue::String("qwen4exp".into()),
+                ),
+                ("split.no", GgufMetaValue::Uint16(0)),
+                ("split.count", GgufMetaValue::Uint16(3)),
+                ("split.tensors.count", GgufMetaValue::Uint32(3)),
+                ("qwen4exp.ple.layers", GgufMetaValue::ArrayU32(vec![1])),
+                (
+                    "qwen4exp.embedding_length_per_layer_input",
+                    GgufMetaValue::Uint32(128),
+                ),
+                (
+                    "qwen4exp.ple.head_offsets",
+                    GgufMetaValue::ArrayU32(vec![0, 200]),
+                ),
+                (
+                    "qwen4exp.ple.head_vocab_sizes",
+                    GgufMetaValue::ArrayU32(vec![200, 300]),
+                ),
+            ],
+            &[(
+                "token_embd.weight",
+                &[128, 4],
+                GgufTensorType::F32,
+                &tok_payload,
+            )],
+        );
+        let q4_3_s2 = build_minimal_gguf(
+            &[
+                ("split.no", GgufMetaValue::Uint16(1)),
+                ("split.count", GgufMetaValue::Uint16(3)),
+                ("split.tensors.count", GgufMetaValue::Uint32(3)),
+            ],
+            &[(
+                "output.weight",
+                &[128, 4],
+                GgufTensorType::F32,
+                &tok_payload,
+            )],
+        );
+
+        // (a) Parent `engram/`
+        let q4_3_parent_dir = work.join("qwen4-3part-parent");
+        fs::create_dir_all(&q4_3_parent_dir).unwrap();
+        write_header_only(
+            &q4_3_parent_dir.join("Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00003.gguf"),
+            &q4_3_s1,
+        );
+        write_header_only(
+            &q4_3_parent_dir.join("Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00003.gguf"),
+            &q4_3_s2,
+        );
+        check_gguf_headers(q4_3_parent_dir.to_string_lossy().into_owned())
+            .expect("qwen4exp 2-of-3 + parent engram Q8_0 sidecar must pass check_gguf_headers");
+
+        // (b) Sibling `target/engram/` (in an isolated parent with no parent `engram/`).
+        let sibling_root = std::env::temp_dir().join(format!(
+            "gguf-headers-engram-sibling-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let sibling_target = sibling_root.join("target");
+        let sibling_engram = sibling_target.join("engram");
+        fs::create_dir_all(&sibling_engram).unwrap();
+        let _sibling_cleanup = Cleanup(sibling_root.clone());
+        write_header_only(
+            &sibling_target.join("Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00003.gguf"),
+            &q4_3_s1,
+        );
+        write_header_only(
+            &sibling_target.join("Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00003.gguf"),
+            &q4_3_s2,
+        );
+        // Without engram sidecar, 2-of-3 qwen4exp split must fail.
+        let no_engram_3_err = check_gguf_headers(sibling_target.to_string_lossy().into_owned())
+            .expect_err("qwen4exp 2-of-3 without engram sidecar must fail");
+        assert!(
+            no_engram_3_err
+                .reason
+                .contains("split.count does not match its 2 files"),
+            "{}",
+            no_engram_3_err.reason
+        );
+        write_header_only(
+            &sibling_engram.join("Qwen4-35B-A3B-engram-Q8_0.gguf_file"),
+            &engram_full,
+        );
+        check_gguf_headers(sibling_target.to_string_lossy().into_owned()).expect(
+            "qwen4exp 2-of-3 + sibling target/engram Q8_0 sidecar must pass check_gguf_headers",
+        );
+
+        // (c) Inconsistent `split.count` on part 2 of 3 must be rejected.
+        let bad_part2_dir = work.join("qwen4-3part-bad-part2");
+        fs::create_dir_all(&bad_part2_dir).unwrap();
+        let bad_s2 = build_minimal_gguf(
+            &[
+                ("split.no", GgufMetaValue::Uint16(1)),
+                ("split.count", GgufMetaValue::Uint16(2)),
+                ("split.tensors.count", GgufMetaValue::Uint32(3)),
+            ],
+            &[(
+                "output.weight",
+                &[128, 4],
+                GgufTensorType::F32,
+                &tok_payload,
+            )],
+        );
+        write_header_only(
+            &bad_part2_dir.join("Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00003.gguf"),
+            &q4_3_s1,
+        );
+        write_header_only(
+            &bad_part2_dir.join("Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00003.gguf"),
+            &bad_s2,
+        );
+        let bad_part2_err = check_gguf_headers(bad_part2_dir.to_string_lossy().into_owned())
+            .expect_err("part 2 with mismatched split.count must fail");
+        assert!(
+            bad_part2_err.reason.contains("split.count"),
+            "{}",
+            bad_part2_err.reason
+        );
+
+        // (d) Two Q8_0 engram sidecars in the same `engram/` dir must be rejected as ambiguous.
+        write_header_only(
+            &sibling_engram.join("engram-custom.gguf_file"),
+            &engram_full,
+        );
+        let ambig_err = check_gguf_headers(sibling_target.to_string_lossy().into_owned())
+            .expect_err("two Q8_0 engram sidecars in the same dir must be rejected as ambiguous");
+        assert!(
+            ambig_err.reason.contains("Ambiguous Qwen4 engram sidecars"),
+            "{}",
+            ambig_err.reason
+        );
     }
 }

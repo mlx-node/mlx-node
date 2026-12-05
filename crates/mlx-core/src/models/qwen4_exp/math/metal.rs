@@ -31,6 +31,27 @@ fn grouped_shared_supported(w: &super::super::weights::Weight) -> bool {
         && w.biases.is_some()
 }
 
+/// Symmetric Q8_0 NAX dense GEMM (`qwen4_q8_sym_nax_m16`, no biases buffer) for
+/// `M in 1..=16` on Metal 4 NAX hardware.
+pub(in crate::models::qwen4_exp) fn dense_sym_nax(
+    w: &super::super::weights::Weight,
+    x: &MxArray,
+) -> Result<Option<MxArray>> {
+    if !w.q8_symmetric_128
+        || w.mode != "affine"
+        || w.bits != 8
+        || w.group != 32
+        || x.dtype()? != DType::BFloat16
+        || !crate::engine::persistence::compiled_forward_backend_available()
+    {
+        return Ok(None);
+    }
+    let Some(scales) = &w.scales else {
+        return Ok(None);
+    };
+    crate::kernels::qwen4::metal::dense_sym_nax(x, &w.values, scales)
+}
+
 /// Two opaque launches over the existing K-quant gate/up and down banks.
 /// The caller owns slot leases; every current bank and mapping is a graph input.
 pub(in crate::models::qwen4_exp) fn routed_experts(
@@ -1265,6 +1286,315 @@ mod step5a_kquant_moe_tests {
                     &got,
                     &want,
                     &format!("Qwen4PrefillMoe gu={gu_mode} dn={dn_mode} M={m}"),
+                );
+            }
+        }
+    }
+
+    fn tile_bank_3d(bank: &Weight, experts: usize, n: usize, k: usize) -> Arc<Weight> {
+        let tiles = (experts * n / 64) as i64;
+        let bits = bank.bits as i64;
+        let b_per_sb = if bank.mode == "q6k" { 1i64 } else { 2i64 };
+        let values = crate::models::quant_dispatch::kquant_tile_rows(&bank.values, bits)
+            .unwrap()
+            .reshape(&[tiles, (k / 32) as i64, 64 * bits])
+            .unwrap();
+        let scales =
+            crate::models::quant_dispatch::kquant_tile_rows(bank.scales.as_ref().unwrap(), 16)
+                .unwrap()
+                .reshape(&[tiles, (k / 256) as i64, 64 * 16])
+                .unwrap();
+        let biases = crate::models::quant_dispatch::kquant_tile_rows(
+            bank.biases.as_ref().unwrap(),
+            b_per_sb,
+        )
+        .unwrap()
+        .reshape(&[tiles, (k / 256) as i64, 64 * b_per_sb])
+        .unwrap();
+        Arc::new(Weight {
+            values,
+            dense_bf16: None,
+            scales: Some(scales),
+            biases: Some(biases),
+            group: bank.group,
+            bits: bank.bits,
+            mode: bank.mode.clone(),
+            q8_symmetric_128: false,
+            qlinear: None,
+        })
+    }
+
+    /// 3D `Tiled64` execution parity covering `("q6k", "q6k")`, `("q5k", "q6k")`,
+    /// and `("q4k", "q5k")` at `H=2048, I=512, E=256, top_k=8` across:
+    /// - `M ∈ {1, 2, 3, 4, 8, 12, 16}` via `Qwen4GroupedMoe` (exercising BOTH
+    ///   `col_*_t64_run` at `M = 1, 2, 3` with `nax_min_rows = 4` AND
+    ///   `nax_*_m16_unified` with `gu_t64 = true, dn_t64 = true` at `M = 4..=16`,
+    ///   including 1/2/3/4+ rows per expert and missing-slot sentinel `E`)
+    /// - `M ∈ {40, 64}` via `Qwen4PrefillMoe` (`prefill_moe_fused` with 3D `Tiled64`)
+    #[test]
+    fn qwen4_35b_a3b_kquant_tiled64_grouped_and_prefill_moe_parity() {
+        if !crate::engine::persistence::compiled_forward_backend_available() {
+            return;
+        }
+        const H: usize = 2048;
+        const I: usize = 512;
+        const E: usize = 256;
+        const TOP_K: usize = 8;
+
+        let mut next = xorshift(0x711e_d640_35b1);
+        let active_pool: [u32; 20] = [
+            0, 1, 2, 7, 15, 31, 32, 63, 64, 95, 127, 128, 159, 191, 192, 223, 240, 253, 254, 255,
+        ];
+
+        let shared = [
+            make_bank(1, I, H, "affine", &mut next),
+            make_bank(1, I, H, "affine", &mut next),
+            make_bank(1, H, I, "affine", &mut next),
+        ];
+        let shared_dense = (
+            dequant_slice(&shared[0], 0, I),
+            dequant_slice(&shared[1], 0, I),
+            dequant_slice(&shared[2], 0, H),
+        );
+
+        for (gu_mode, dn_mode) in [("q6k", "q6k"), ("q5k", "q6k"), ("q4k", "q5k")] {
+            let rm_banks = [
+                make_bank(E, I, H, gu_mode, &mut next),
+                make_bank(E, I, H, gu_mode, &mut next),
+                make_bank(E, H, I, dn_mode, &mut next),
+            ];
+            let t64_banks = [
+                tile_bank_3d(&rm_banks[0], E, I, H),
+                tile_bank_3d(&rm_banks[1], E, I, H),
+                tile_bank_3d(&rm_banks[2], E, H, I),
+            ];
+            let mut dense_cache: HashMap<u32, (MxArray, MxArray, MxArray)> = HashMap::new();
+
+            // 1. Qwen4GroupedMoe across COL (M = 1, 2, 3) and NAX (M = 4, 8, 12, 16).
+            for m in [1usize, 2, 3, 4, 8, 12, 16] {
+                let x_vals: Vec<f32> = (0..m * H)
+                    .map(|_| ((next() % 201) as f32 - 100.0) * 0.01)
+                    .collect();
+                let x = MxArray::from_float32(&x_vals, &[1, m as i64, H as i64])
+                    .unwrap()
+                    .astype(DType::BFloat16)
+                    .unwrap();
+                let mut selected = vec![0u32; m * TOP_K];
+                for row in 0..m {
+                    // Slot 0: hot expert 0 (all M rows -> 4..16 NAX tile when M >= 4).
+                    // Slot 1: expert 255 (min(M, 3) rows -> SIMD n_rows=3 tile when M >= 4).
+                    // Slot 2: expert 127 (min(M, 2) rows -> SIMD n_rows=2 tile).
+                    // Slot 3: expert 64 on row 0 only (SIMD n_rows=1 tile).
+                    selected[row * TOP_K] = active_pool[0];
+                    selected[row * TOP_K + 1] = if row < 3 {
+                        active_pool[19]
+                    } else {
+                        active_pool[3 + ((row * 3 + 1) % (active_pool.len() - 4))]
+                    };
+                    selected[row * TOP_K + 2] = if row < 2 {
+                        active_pool[10]
+                    } else {
+                        active_pool[3 + ((row * 5 + 2) % (active_pool.len() - 4))]
+                    };
+                    selected[row * TOP_K + 3] = if row == 0 {
+                        active_pool[8]
+                    } else {
+                        active_pool[3 + ((row * 7 + 3) % (active_pool.len() - 4))]
+                    };
+                    for slot in 4..TOP_K {
+                        selected[row * TOP_K + slot] =
+                            active_pool[3 + ((row * 7 + slot * 3) % (active_pool.len() - 4))];
+                    }
+                }
+                if m >= 3 {
+                    // Missing-slot sentinel `id == E` (256).
+                    selected[TOP_K + TOP_K - 1] = E as u32;
+                }
+                let ids = MxArray::from_uint32(&selected, &[(m * TOP_K) as i64]).unwrap();
+                let raw_scores: Vec<f32> = (0..m * TOP_K)
+                    .map(|_| (next() % 19 + 1) as f32 * 0.01)
+                    .collect();
+                let scores =
+                    MxArray::from_float32(&raw_scores, &[1, m as i64, TOP_K as i64]).unwrap();
+                let gates: Vec<f32> = (0..m)
+                    .map(|r| {
+                        if r == 0 {
+                            -6.84375
+                        } else {
+                            ((next() % 128) as f32 - 64.0) * 0.05
+                        }
+                    })
+                    .collect();
+                let shared_gate = MxArray::from_float32(&gates, &[1, m as i64, 1])
+                    .unwrap()
+                    .astype(DType::BFloat16)
+                    .unwrap();
+
+                let want = reference_moe(
+                    &x,
+                    &selected,
+                    &raw_scores,
+                    &gates,
+                    &rm_banks,
+                    E,
+                    TOP_K,
+                    H,
+                    I,
+                    &mut dense_cache,
+                    &shared_dense,
+                );
+
+                for score_dt in [DType::Float32, DType::BFloat16] {
+                    let scores_arg = if score_dt == DType::Float32 {
+                        scores.clone()
+                    } else {
+                        scores.astype(DType::BFloat16).unwrap()
+                    };
+                    let got = if m == 1 {
+                        routed_shared_experts(
+                            &x,
+                            &ids,
+                            &scores_arg,
+                            &t64_banks,
+                            &shared,
+                            &shared_gate,
+                        )
+                        .unwrap()
+                        .unwrap_or_else(|| {
+                            panic!(
+                                "Tiled64 routed_shared_experts declined M=1, gu={gu_mode}, dn={dn_mode}"
+                            )
+                        })
+                    } else {
+                        rows::routed_shared_experts(
+                            &x,
+                            &ids,
+                            &scores_arg,
+                            &t64_banks,
+                            &shared,
+                            &shared_gate,
+                        )
+                        .unwrap()
+                        .unwrap_or_else(|| {
+                            panic!(
+                                "Tiled64 rows::routed_shared_experts declined M={m}, gu={gu_mode}, dn={dn_mode}"
+                            )
+                        })
+                    };
+                    assert_eq!(*got.shape().unwrap(), [1, m as i64, H as i64]);
+                    assert_eq!(got.dtype().unwrap(), DType::BFloat16);
+                    assert_close(
+                        &got,
+                        &want,
+                        &format!(
+                            "Tiled64 Qwen4GroupedMoe gu={gu_mode} dn={dn_mode} scores={score_dt:?} M={m}"
+                        ),
+                    );
+                }
+            }
+
+            // 2. Qwen4PrefillMoe with 3D Tiled64 routed banks: M = 40, 64.
+            for m in [40usize, 64] {
+                let x_vals: Vec<f32> = (0..m * H)
+                    .map(|_| ((next() % 201) as f32 - 100.0) * 0.01)
+                    .collect();
+                let x = MxArray::from_float32(&x_vals, &[1, m as i64, H as i64])
+                    .unwrap()
+                    .astype(DType::BFloat16)
+                    .unwrap();
+                let mut selected = vec![0u32; m * TOP_K];
+                for row in 0..m {
+                    selected[row * TOP_K] = active_pool[0];
+                    selected[row * TOP_K + 1] = if row < 12 {
+                        active_pool[19]
+                    } else {
+                        active_pool[1 + (row % 8)]
+                    };
+                    selected[row * TOP_K + 2] = if row < 2 {
+                        active_pool[11]
+                    } else {
+                        active_pool[1 + ((row * 3) % 8)]
+                    };
+                    for slot in 3..TOP_K {
+                        selected[row * TOP_K + slot] = active_pool[1 + ((row * 5 + slot * 3) % 10)];
+                    }
+                }
+                let ids = MxArray::from_uint32(&selected, &[(m * TOP_K) as i64]).unwrap();
+                let raw_scores: Vec<f32> = (0..m * TOP_K)
+                    .map(|_| (next() % 19 + 1) as f32 * 0.01)
+                    .collect();
+                let scores =
+                    MxArray::from_float32(&raw_scores, &[1, (m * TOP_K) as i64, 1]).unwrap();
+                let gates: Vec<f32> = (0..m)
+                    .map(|r| {
+                        if r == 0 {
+                            -6.84375
+                        } else {
+                            ((next() % 128) as f32 - 64.0) * 0.05
+                        }
+                    })
+                    .collect();
+                let shared_gate = MxArray::from_float32(&gates, &[1, m as i64, 1])
+                    .unwrap()
+                    .astype(DType::BFloat16)
+                    .unwrap();
+
+                let want = reference_moe(
+                    &x,
+                    &selected,
+                    &raw_scores,
+                    &gates,
+                    &rm_banks,
+                    E,
+                    TOP_K,
+                    H,
+                    I,
+                    &mut dense_cache,
+                    &shared_dense,
+                );
+
+                let args = km::PrefillMoeFusedInputs {
+                    x: &x,
+                    route_indices: &ids,
+                    route_weights: &scores,
+                    slot_table: None,
+                    routed_gate_w: &t64_banks[0].values,
+                    routed_gate_s: t64_banks[0].scales.as_ref().unwrap(),
+                    routed_gate_b: t64_banks[0].biases.as_ref(),
+                    routed_up_w: Some(&t64_banks[1].values),
+                    routed_up_s: t64_banks[1].scales.as_ref(),
+                    routed_up_b: t64_banks[1].biases.as_ref(),
+                    routed_down_w: &t64_banks[2].values,
+                    routed_down_s: t64_banks[2].scales.as_ref().unwrap(),
+                    routed_down_b: t64_banks[2].biases.as_ref(),
+                    shared: Some(km::PrefillMoeSharedInputs {
+                        gate_w: &shared[0].values,
+                        gate_s: shared[0].scales.as_ref().unwrap(),
+                        gate_b: shared[0].biases.as_ref(),
+                        up_w: Some(&shared[1].values),
+                        up_s: shared[1].scales.as_ref(),
+                        up_b: shared[1].biases.as_ref(),
+                        down_w: &shared[2].values,
+                        down_s: shared[2].scales.as_ref().unwrap(),
+                        down_b: shared[2].biases.as_ref(),
+                        shared_gate_logit: Some(&shared_gate),
+                        gu_fmt: km::PREFILL_MOE_FMT_AFFINE_Q8_G32,
+                        dn_fmt: km::PREFILL_MOE_FMT_AFFINE_Q8_G32,
+                    }),
+                    num_experts: E,
+                    top_k: TOP_K,
+                    routed_gu_fmt: fmt_id(gu_mode),
+                    routed_dn_fmt: fmt_id(dn_mode),
+                };
+                let got = km::prefill_moe_fused(&args).unwrap().unwrap_or_else(|| {
+                    panic!("Tiled64 prefill_moe_fused declined M={m}, gu={gu_mode}, dn={dn_mode}")
+                });
+                assert_eq!(*got.shape().unwrap(), [1, m as i64, H as i64]);
+                assert_eq!(got.dtype().unwrap(), DType::BFloat16);
+                assert_close(
+                    &got,
+                    &want,
+                    &format!("Tiled64 Qwen4PrefillMoe gu={gu_mode} dn={dn_mode} M={m}"),
                 );
             }
         }

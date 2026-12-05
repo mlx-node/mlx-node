@@ -11,8 +11,8 @@ use napi::{Error, Result};
 
 pub(super) use cuda::{cuda_moe_prefill, cuda_moe_routed_shared_few};
 pub(super) use metal::{
-    QsaKernel, complete_gdn, expert_tiles, prefill_indirect, qsa_attention, route_sort,
-    routed_experts, routed_shared_experts, rows,
+    QsaKernel, complete_gdn, dense_sym_nax, expert_tiles, prefill_indirect, qsa_attention,
+    route_sort, routed_experts, routed_shared_experts, rows,
 };
 #[cfg(test)]
 pub(super) use metal::{qsa_dispatch, qsa_fail_pipeline_probes, qsa_pipeline_threads};

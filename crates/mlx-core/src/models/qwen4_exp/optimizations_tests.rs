@@ -1613,15 +1613,12 @@ fn codex_p2_follow_batch_failure_preserves_healthy_peers_via_solo_fallback() {
         base_cold_ids.push(prop.draft_ids);
     }
 
-    // Part A: Cold lanes (`prev_logical == 0`) with native failure injected on
-    // `qwen4::draft::follow_batch`: both healthy peers must recover via solo
-    // follow + propose and match the solo baseline bit-for-bit!
+    // Part A: Cold lanes (`prev_logical == 0`) with failure injected at
+    // `append_batched` / `qwen4::draft::follow_batch`: both healthy peers must
+    // recover via solo follow + propose and match the solo baseline bit-for-bit!
     let (mut cold, cold_anchors) = setup_lanes(2);
     let cold_props = {
-        let _fail = crate::array::fail_native_call_at(
-            "qwen4::draft::follow_batch",
-            "injected_follow_batch_cold",
-        );
+        let _fail = decoder::fail_follow_batch_once("injected_follow_batch_cold");
         let mut r0 = rand::rngs::StdRng::seed_from_u64(100);
         let mut r1 = rand::rngs::StdRng::seed_from_u64(101);
         let mut reqs = [
@@ -1719,10 +1716,7 @@ fn codex_p2_follow_batch_failure_preserves_healthy_peers_via_solo_fallback() {
 
     let warm_next_anchors = advance_one_cycle(&mut cold, &cold_anchors, &base_cold_ids);
     let warm_props = {
-        let _fail = crate::array::fail_native_call_at(
-            "qwen4::draft::follow_batch",
-            "injected_follow_batch_warm",
-        );
+        let _fail = decoder::fail_follow_batch_once("injected_follow_batch_warm");
         let mut r0 = rand::rngs::StdRng::seed_from_u64(200);
         let mut r1 = rand::rngs::StdRng::seed_from_u64(201);
         let mut reqs = [
@@ -3894,7 +3888,7 @@ fn wave2_commit_mtp_frontier_eval_failure_preserves_transaction_for_clean_retry(
         "failed commit_mtp must not mutate decoder.history"
     );
     assert_eq!(
-        partial.saved_history.len(),
+        partial.cached_token_history().len(),
         p.len(),
         "failed commit_mtp must not mutate saved_history"
     );
@@ -3928,7 +3922,7 @@ fn wave2_commit_mtp_frontier_eval_failure_preserves_transaction_for_clean_retry(
         .unwrap();
     assert!(!partial.mtp.has_pending(1));
     assert_eq!(partial.decoder.history.len(), p.len() + 3);
-    assert_eq!(partial.saved_history.len(), p.len() + 3);
+    assert_eq!(partial.cached_token_history().len(), p.len() + 3);
     assert_eq!(
         partial
             .decoder
@@ -4000,7 +3994,7 @@ fn wave2_commit_mtp_frontier_eval_failure_preserves_transaction_for_clean_retry(
         "failed commit_mtp must preserve armed metal_pending_gdn"
     );
     assert_eq!(partial.decoder.history.len(), frontier2);
-    assert_eq!(partial.saved_history.len(), frontier2);
+    assert_eq!(partial.cached_token_history().len(), frontier2);
     assert_eq!(
         partial
             .decoder
@@ -4030,7 +4024,7 @@ fn wave2_commit_mtp_frontier_eval_failure_preserves_transaction_for_clean_retry(
         "keep=0 retry must clear metal_pending_gdn"
     );
     assert_eq!(partial.decoder.history.len(), frontier2);
-    assert_eq!(partial.saved_history.len(), frontier2);
+    assert_eq!(partial.cached_token_history().len(), frontier2);
     assert_eq!(
         partial
             .decoder
@@ -4085,7 +4079,7 @@ fn wave2_commit_mtp_frontier_eval_failure_preserves_transaction_for_clean_retry(
         "failed keep=0 commit_mtp must preserve armed metal_pending_gdn"
     );
     assert_eq!(partial.decoder.history.len(), frontier2);
-    assert_eq!(partial.saved_history.len(), frontier2);
+    assert_eq!(partial.cached_token_history().len(), frontier2);
     assert_eq!(
         partial
             .decoder
@@ -4109,7 +4103,7 @@ fn wave2_commit_mtp_frontier_eval_failure_preserves_transaction_for_clean_retry(
     assert!(!partial.mtp.has_pending(1));
     assert!(!partial.decoder.has_metal_pending_gdn(0));
     assert_eq!(partial.decoder.history.len(), frontier2);
-    assert_eq!(partial.saved_history.len(), frontier2);
+    assert_eq!(partial.cached_token_history().len(), frontier2);
     assert_eq!(
         partial
             .decoder
@@ -6950,5 +6944,216 @@ fn flash_next_load_draft_gates_q4_head_opt_in_to_metal_only() {
             0,
             "non-Metal load plan must budget 0 bytes for Metal-only Q4 draft head"
         );
+    }
+}
+
+/// Zero-copy `SavedHistory` invariants: `DecoderPrefix` -> `ParkedSeq` on park,
+/// invalidation on release/reset, and `Override` for owner-state/replace calls.
+#[test]
+fn saved_history_zero_copy_transitions_and_invariants() {
+    let _host = memory::scoped_fixture_host();
+    let mut inner = direct_inner();
+    let p1 = prompt(8, 3);
+    let p2 = prompt(10, 7);
+
+    // 1. Prefill seq 1 -> `DecoderPrefix(p1.len())`.
+    let _ = prefill_seq(&mut inner, 1, &p1);
+    inner.save_paged_history(&p1, &[], false, true).unwrap();
+    assert_eq!(inner.cached_token_history(), p1.as_slice());
+    assert!(matches!(
+        inner.saved_history,
+        SavedHistory::DecoderPrefix(n) if n == p1.len()
+    ));
+    assert_eq!(inner.capture_owner_state(1), p1);
+
+    // 2. Taking active state (parking seq 1) transitions `DecoderPrefix` -> `ParkedSeq`
+    //    without copying the token Vec; `cached_token_history()` still resolves seq 1!
+    let parked = inner.take_active_state(1);
+    inner.rows.insert(1, parked);
+    assert!(matches!(
+        inner.saved_history,
+        SavedHistory::ParkedSeq { seq: 1, len } if len == p1.len()
+    ));
+    assert_eq!(inner.cached_token_history(), p1.as_slice());
+
+    // 3. Releasing the parked sequence clears matching `ParkedSeq` to empty.
+    inner.release_scheduled_recurrent_for(1);
+    assert!(inner.cached_token_history().is_empty());
+    assert!(matches!(
+        inner.saved_history,
+        SavedHistory::DecoderPrefix(0)
+    ));
+
+    // 4. `replace_cached_token_history` and `install_owner_state` use `Override`.
+    inner.replace_cached_token_history(p2.clone());
+    assert!(matches!(inner.saved_history, SavedHistory::Override(_)));
+    assert_eq!(inner.cached_token_history(), p2.as_slice());
+
+    let _ = prefill_seq(&mut inner, 2, &p2);
+    let override_hist = vec![1, 2, 3];
+    inner.install_owner_state(2, &override_hist);
+    assert!(matches!(inner.saved_history, SavedHistory::Override(_)));
+    assert_eq!(inner.cached_token_history(), override_hist.as_slice());
+
+    // 5. `reset_caches` clears everything back to `DecoderPrefix(0)`.
+    inner
+        .reset_caches(crate::engine::backend::ResetScope::Command)
+        .unwrap();
+    assert!(inner.cached_token_history().is_empty());
+    assert!(matches!(
+        inner.saved_history,
+        SavedHistory::DecoderPrefix(0)
+    ));
+}
+
+/// On Metal (`supports_async_overlap`), `propose_draft_batch` omits the
+/// `"qwen4::draft::follow_batch"` CB split so `append_batched` and
+/// `propose_with_batched` fuse into ONE Metal command buffer, while still
+/// recovering pre-append handles + `prev_taps` cleanly if the fused eval fails.
+#[test]
+fn metal_fused_follow_batch_skips_cb_split_and_recovers_via_rollback() {
+    if !(crate::accelerator::metal_ops_available() && crate::accelerator::supports_async_overlap())
+    {
+        return;
+    }
+    let _host = memory::scoped_fixture_host();
+    let seqs = [301u32, 302];
+    let prompts = [prompt(14, 17), prompt(16, 23)];
+    let argmax = |logits: &[f32]| -> u32 {
+        logits
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1).then(b.0.cmp(&a.0)))
+            .map(|(i, _)| i as u32)
+            .unwrap()
+    };
+    let c = direct_inner().decoder.config.clone();
+    let draft = Arc::new(moe_draft(c.hidden_size, c.vocab_size, c.num_hidden_layers));
+    let fixed_params = crate::engine::params::extract_chat_params(&ChatConfig {
+        temperature: Some(0.0),
+        enable_mtp: Some(true),
+        mtp_depth: Some(3),
+        mtp_adaptive_depth: Some(false),
+        ..Default::default()
+    });
+    let adaptive_params = crate::engine::params::extract_chat_params(&ChatConfig {
+        temperature: Some(0.0),
+        enable_mtp: Some(true),
+        mtp_depth: Some(3),
+        mtp_adaptive_depth: Some(true),
+        ..Default::default()
+    });
+
+    let setup_lanes = || -> (Inner, Vec<u32>) {
+        let mut inner = direct_inner();
+        inner.set_draft(Some(Arc::clone(&draft))).unwrap();
+        let mut anchors = Vec::with_capacity(2);
+        for j in 0..2 {
+            inner.scheduled_turn_opened(seqs[j]);
+            assert!(inner.begin_scheduled_speculation(seqs[j], 0).unwrap());
+            let logits = prefill_seq(&mut inner, seqs[j], &prompts[j]);
+            anchors.push(argmax(&logits));
+        }
+        (inner, anchors)
+    };
+
+    // Solo baseline.
+    let (mut baseline, base_anchors) = setup_lanes();
+    let mut base_ids = Vec::with_capacity(2);
+    for j in 0..2 {
+        let mut rng = rand::rngs::StdRng::seed_from_u64(500 + j as u64);
+        let prop = baseline
+            .propose_scheduled(seqs[j], base_anchors[j], 3, &fixed_params, &mut rng, false)
+            .unwrap();
+        base_ids.push(prop.draft_ids);
+    }
+
+    // 1. Normal Metal batched propose must NOT call `"qwen4::draft::follow_batch"`.
+    let (mut fused, fused_anchors) = setup_lanes();
+    let mut fused_props = {
+        let _fail = crate::array::fail_native_call_at(
+            "qwen4::draft::follow_batch",
+            "unexpected_follow_batch_cb_split",
+        );
+        let mut r0 = rand::rngs::StdRng::seed_from_u64(500);
+        let mut r1 = rand::rngs::StdRng::seed_from_u64(501);
+        let mut reqs = [
+            ScheduledProposalRequest {
+                seq_id: seqs[0],
+                anchor: fused_anchors[0],
+                max_drafts: 3,
+                params: &fixed_params,
+                rng: &mut r0,
+                confidence: false,
+            },
+            ScheduledProposalRequest {
+                seq_id: seqs[1],
+                anchor: fused_anchors[1],
+                max_drafts: 3,
+                params: &fixed_params,
+                rng: &mut r1,
+                confidence: false,
+            },
+        ];
+        fused.propose_scheduled_batch(&mut reqs)
+    };
+    assert_eq!(
+        fused.draft_slot().unwrap().batched_propose_waves,
+        1,
+        "Metal fused batched propose must NOT split on qwen4::draft::follow_batch"
+    );
+    for (j, res) in fused_props.iter_mut().enumerate() {
+        let prop = res
+            .as_mut()
+            .expect("fused Metal batched propose must succeed");
+        prop.materialize_draft_ids().unwrap();
+        assert_eq!(prop.draft_ids, base_ids[j]);
+    }
+
+    // 2. When fused `qwen4::draft::propose_batch` fails, `lane.restore_rollback()`
+    //    restores pre-append handles + `prev_taps` and solo retry matches baseline.
+    let (mut recover, rec_anchors) = setup_lanes();
+    let rec_props = {
+        let _fail = crate::array::fail_native_call_at(
+            "qwen4::draft::propose_batch",
+            "injected_fused_propose_batch_error",
+        );
+        let mut r0 = rand::rngs::StdRng::seed_from_u64(500);
+        let mut r1 = rand::rngs::StdRng::seed_from_u64(501);
+        let mut reqs = [
+            ScheduledProposalRequest {
+                seq_id: seqs[0],
+                anchor: rec_anchors[0],
+                max_drafts: 3,
+                params: &adaptive_params,
+                rng: &mut r0,
+                confidence: false,
+            },
+            ScheduledProposalRequest {
+                seq_id: seqs[1],
+                anchor: rec_anchors[1],
+                max_drafts: 3,
+                params: &adaptive_params,
+                rng: &mut r1,
+                confidence: false,
+            },
+        ];
+        recover.propose_scheduled_batch(&mut reqs)
+    };
+    for (j, res) in rec_props.into_iter().enumerate() {
+        let prop = res.expect(
+            "fused propose_batch failure must recover cleanly via restore_rollback + solo retry",
+        );
+        assert!(
+            prop.draft_ids.len() <= base_ids[j].len() && base_ids[j].starts_with(&prop.draft_ids),
+            "lane {j} recovered draft_ids {:?} must match baseline prefix {:?}",
+            prop.draft_ids,
+            base_ids[j]
+        );
+    }
+    for &seq in &seqs {
+        baseline.release_scheduled_recurrent_for(seq);
+        fused.release_scheduled_recurrent_for(seq);
+        recover.release_scheduled_recurrent_for(seq);
     }
 }

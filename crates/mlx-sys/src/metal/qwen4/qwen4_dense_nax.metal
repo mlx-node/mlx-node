@@ -29,6 +29,31 @@ struct Qwen4DenseNaxParams {
   uint32_t splits;
 };
 
+inline void q4_dense_stage_sym_q8_32_bf16(
+    uint4 w0,
+    uint4 w1,
+    threadgroup bfloat* dst) {
+  threadgroup bfloat4* dst4 = reinterpret_cast<threadgroup bfloat4*>(dst);
+  // Every signed int8 in [-128..127] is 0-ULP exact in bfloat16 (7 mantissa bits + implicit 1).
+  dst4[0] = bfloat4(as_type<char4>(w0.x ^ 0x80808080u));
+  dst4[1] = bfloat4(as_type<char4>(w0.y ^ 0x80808080u));
+  dst4[2] = bfloat4(as_type<char4>(w0.z ^ 0x80808080u));
+  dst4[3] = bfloat4(as_type<char4>(w0.w ^ 0x80808080u));
+  dst4[4] = bfloat4(as_type<char4>(w1.x ^ 0x80808080u));
+  dst4[5] = bfloat4(as_type<char4>(w1.y ^ 0x80808080u));
+  dst4[6] = bfloat4(as_type<char4>(w1.z ^ 0x80808080u));
+  dst4[7] = bfloat4(as_type<char4>(w1.w ^ 0x80808080u));
+}
+
+inline void q4_dense_stage_zero_32_bf16(threadgroup bfloat* dst) {
+  threadgroup bfloat4* dst4 = reinterpret_cast<threadgroup bfloat4*>(dst);
+  const bfloat4 z = bfloat4(bfloat(0.0f));
+#pragma unroll
+  for (uint i = 0u; i < 8u; ++i) {
+    dst4[i] = z;
+  }
+}
+
 inline void q4_dense_stage_u8_32_half(
     uint4 w0,
     uint4 w1,
@@ -249,6 +274,146 @@ inline void qwen4_q8_nax_run(
   qwen4_q8_nax_run<16>(
       w, scales, biases, x, y, partials, p, Ws, As, stage_s, stage_b,
       stage_xsum, group, lane, sg);
+}
+
+// Symmetric Q8_0 NAX matmul (M = 1..=16, no biases buffer):
+//   - 4 SGs (128 threads), 32 cols/SG = 128 cols/TG
+//   - Single-buffered exact unscaled `bfloat(char4)` `Ws` + `stage_s` per SG (8.5 KiB TG mem -> 12 SGs/core)
+//   - Direct `device bfloat` reads for `x` (0 `threadgroup_barrier`s in the K-loop)
+//   - Every int8 in [-128..127] is 0-ULP exact in bfloat16; FP32 `scale` applied post-MMA via FMA
+[[kernel, max_total_threads_per_threadgroup(128)]] void qwen4_q8_sym_nax_m16(
+    const device uint32_t* w [[buffer(0)]],
+    const device half* scales [[buffer(1)]],
+    const device bfloat* x [[buffer(2)]],
+    device bfloat* y [[buffer(3)]],
+    device float* partials [[buffer(4)]],
+    constant Qwen4DenseNaxParams& p [[buffer(5)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+  constexpr ushort kRows = 16;
+  constexpr ushort kCols = 32;
+  constexpr ushort kStep = 32;
+  constexpr uint kStage = kCols * kStep; // 1024 bfloats = 2 KiB / SG
+
+  alignas(16) threadgroup bfloat Ws[4 * kStage]; // 8 KiB
+  threadgroup float stage_s[4 * kCols];          // 512 B
+
+  const uint col0 = group.x * 128u + sg * 32u;
+  const uint n = col0 + lane;
+  const uint K = p.K;
+  const uint N = p.N;
+  const uint M = p.M;
+  const uint splits = p.splits;
+  const bool n_valid = n < N;
+  const uint total_steps = K >> 5u;
+  const uint step_begin = (group.y * total_steps) / splits;
+  const uint step_end = ((group.y + 1u) * total_steps) / splits;
+
+  threadgroup bfloat* my_ws = Ws + sg * kStage;
+  threadgroup float* my_s = stage_s + sg * kCols;
+  device bfloat* x_dev = const_cast<device bfloat*>(x);
+  const array<int, 2> x_strides{1, int(K)};
+
+  constexpr auto desc = matmul2d_descriptor(
+      kRows, kCols, kStep, false, true, false,
+      matmul2d_descriptor::mode::multiply);
+  matmul2d<desc, execution_simdgroups<1>> op;
+
+  tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline> bt(
+      my_ws, dextents<int, 2>{kStep, kCols}, array<int, 2>{1, kStep});
+  tensor<device bfloat, dextents<int, 2>, tensor_inline> tA(
+      x_dev, dextents<int, 2>{int(K), int(M)}, x_strides);
+  auto b0 = bt.template slice<kStep, kCols>(0, 0);
+  auto a_proto = tA.template slice<kStep, kRows>(0, 0);
+  auto acc = op.template get_destination_cooperative_tensor<
+      decltype(a_proto), decltype(b0), float>();
+  auto tmp = op.template get_destination_cooperative_tensor<
+      decltype(a_proto), decltype(b0), float>();
+#pragma unroll
+  for (ushort i = 0; i < acc.get_capacity(); ++i) {
+    acc[i] = 0.0f;
+  }
+
+  if (step_begin < step_end && col0 < N) {
+    const device uint4* w_u4 = nullptr;
+    const device half* s_row = nullptr;
+    uint4 cur_w0 = uint4(0u);
+    uint4 cur_w1 = uint4(0u);
+    float cur_s = 0.0f;
+    if (n_valid) {
+      w_u4 = reinterpret_cast<const device uint4*>(
+          w + ulong(n) * ulong(K >> 2u));
+      s_row = scales + ulong(n) * ulong(total_steps);
+      cur_w0 = w_u4[step_begin * 2u];
+      cur_w1 = w_u4[step_begin * 2u + 1u];
+      cur_s = float(s_row[step_begin]);
+    } else {
+      q4_dense_stage_zero_32_bf16(my_ws + lane * kStep);
+      my_s[lane] = 0.0f;
+    }
+
+    const bool full_m = (M == uint(kRows));
+    for (uint step = step_begin; step < step_end; ++step) {
+      if (step > step_begin) {
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+      }
+      if (n_valid) {
+        q4_dense_stage_sym_q8_32_bf16(cur_w0, cur_w1, my_ws + lane * kStep);
+        my_s[lane] = cur_s;
+      }
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+
+      const uint next = step + 1u;
+      if (n_valid && next < step_end) {
+        cur_w0 = w_u4[next * 2u];
+        cur_w1 = w_u4[next * 2u + 1u];
+        cur_s = float(s_row[next]);
+      }
+
+      if (full_m) {
+        auto av = tA.template slice<kStep, kRows>(int(step * kStep), 0);
+        op.run(av, b0, tmp);
+      } else {
+        tensor<device bfloat, dextents<int, 2>, tensor_inline> av(
+            x_dev + step * kStep, dextents<int, 2>{kStep, int(M)}, x_strides);
+        op.run(av, b0, tmp);
+      }
+#pragma unroll
+      for (ushort i = 0; i < acc.get_capacity(); ++i) {
+        const auto idx = tmp.get_multidimensional_index(i);
+        acc[i] = fma(tmp[i], my_s[idx[0]], acc[i]);
+      }
+    }
+  }
+
+  if (col0 >= N) {
+    return;
+  }
+  if (splits == 1u) {
+#pragma unroll
+    for (ushort i = 0; i < acc.get_capacity(); ++i) {
+      if (!acc.is_valid_element(i)) continue;
+      const auto idx = acc.get_multidimensional_index(i);
+      const uint r = uint(idx[1]);
+      const uint c = uint(idx[0]);
+      if (r < M && col0 + c < N) {
+        y[ulong(r) * N + col0 + c] = bfloat(float(acc[i]));
+      }
+    }
+  } else {
+    const ulong split_base = ulong(group.y) * ulong(M) * ulong(N);
+#pragma unroll
+    for (ushort i = 0; i < acc.get_capacity(); ++i) {
+      if (!acc.is_valid_element(i)) continue;
+      const auto idx = acc.get_multidimensional_index(i);
+      const uint r = uint(idx[1]);
+      const uint c = uint(idx[0]);
+      if (r < M && col0 + c < N) {
+        partials[split_base + ulong(r) * N + col0 + c] = float(acc[i]);
+      }
+    }
+  }
 }
 
 [[kernel, max_total_threads_per_threadgroup(256)]] void qwen4_q8_nax_split_reduce(

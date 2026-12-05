@@ -13,7 +13,13 @@ import { fileURLToPath } from 'node:url';
 import { MLX_AGENT_MIN_RELEASE } from '@mlx-node/agent/binary';
 import { catalogSupportedOnPlatform, catalogTargetForSlug, MODEL_CATALOG } from '@mlx-node/agent/catalog';
 import { agentConfigDir } from '@mlx-node/agent/paths';
-import { ggufSplitPartNames, parseGgufFileName } from '@mlx-node/lm/model-discovery';
+import {
+  ggufSplitPartNames,
+  ggufSplitPrefixPartNames,
+  isGgufEngramName,
+  parseGgufFileName,
+  pickGgufEngramName,
+} from '@mlx-node/lm/model-discovery';
 import { levelsFor } from '@mlx-node/server/host/thinking-levels';
 
 import { ContextPartsReader, type DiskContextParts } from '../agent-sessions/context-parts.js';
@@ -4323,8 +4329,41 @@ export function recommendedCatalogMeta(
   return baseKey === '' ? undefined : byLabel.get(baseKey);
 }
 
+async function pickEngramFileInDir(engramDir: string): Promise<{ found: boolean; path: string | undefined }> {
+  let names: string[];
+  try {
+    names = await readdir(engramDir);
+  } catch {
+    return { found: false, path: undefined };
+  }
+  const candidates: string[] = [];
+  for (const candidate of names) {
+    if (!isGgufEngramName(candidate)) continue;
+    try {
+      if ((await stat(join(engramDir, candidate))).isFile()) candidates.push(candidate);
+    } catch {
+      continue;
+    }
+  }
+  if (candidates.length === 0) return { found: false, path: undefined };
+  const picked = pickGgufEngramName(candidates);
+  return { found: true, path: picked === undefined ? undefined : join(engramDir, picked) };
+}
+
+async function findEngramSidecarPath(dir: string): Promise<string | undefined> {
+  const sibling = await pickEngramFileInDir(join(dir, 'engram'));
+  if (sibling.found) return sibling.path;
+  const parent = dirname(dir);
+  if (parent !== dir) {
+    const parentResult = await pickEngramFileInDir(join(parent, 'engram'));
+    if (parentResult.found) return parentResult.path;
+  }
+  return undefined;
+}
+
 /**
- * Bytes of a model path: every part the loader opens for a split GGUF, else {@link pathSize}. Null for a split set the
+ * Bytes of a model path: every part the loader opens for a split GGUF (including a paired standalone Engram sidecar
+ * when the final shard is replaced by `engram/*engram*.gguf_file`), else {@link pathSize}. Null for a split set the
  * loader cannot open, so it is never the smallest build.
  */
 async function modelSize(path: string): Promise<number | null> {
@@ -4332,9 +4371,19 @@ async function modelSize(path: string): Promise<number | null> {
   const split = parseGgufFileName(name);
   if (split === undefined || split.stem.length === name.length - '.gguf'.length) return pathSize(path, 0);
   const dir = dirname(path);
-  const parts = ggufSplitPartNames(name, await readdir(dir));
-  if (parts === undefined) return null;
-  const infos = await Promise.all(parts.map((part) => stat(join(dir, part))));
+  const siblings = await readdir(dir);
+  const parts = ggufSplitPartNames(name, siblings);
+  let partPaths: string[];
+  if (parts !== undefined) {
+    partPaths = parts.map((part) => join(dir, part));
+  } else {
+    const prefix = ggufSplitPrefixPartNames(name, siblings);
+    if (prefix === undefined) return null;
+    const engramPath = await findEngramSidecarPath(dir);
+    if (engramPath === undefined) return null;
+    partPaths = [...prefix.map((part) => join(dir, part)), engramPath];
+  }
+  const infos = await Promise.all(partPaths.map((partPath) => stat(partPath)));
   if (!infos.every((info) => info.isFile())) return null;
   return infos.reduce((total, info) => total + info.size, 0);
 }

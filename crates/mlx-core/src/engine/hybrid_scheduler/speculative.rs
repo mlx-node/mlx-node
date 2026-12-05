@@ -8,8 +8,8 @@ use engine::dspark_timeline::{self as timeline, Mark};
 use engine::dspark_turn::thinking_budget_wave_limit;
 use engine::dspark_turn::{
     CycleStop, DenseSampledLane, GreedyLane, SampledRows, clamp_dspark_cycle,
-    reasoning_tracker_cuts_after_prefix, submit_dense_sampled_lane, submit_greedy_lane,
-    submit_sampled_rows,
+    reasoning_tracker_cuts_after_prefix, sampled_rows_take, submit_dense_sampled_lane,
+    submit_greedy_lane, submit_sampled_rows, submit_sampled_rows_batched,
 };
 use engine::penalties::ThinkingCut;
 #[cfg(all(test, target_os = "macos"))]
@@ -1177,64 +1177,147 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
         let mut prepared: Vec<Result<PreparedAccept>> = Vec::with_capacity(active_work.len());
         if greedy_tokens.is_none() {
             let rows_route = self.inner.scheduled_sampled_rows();
-            let mut offset = 0i64;
-            for (item, verify) in active_work.iter().zip(&verify_rows) {
-                let end = offset + verify.tokens.len() as i64;
-                let turn = &mut running[item.turn_index];
-                let params = &turn.payload.params;
-                let temperature = params
-                    .sampling_config
-                    .and_then(|config| config.temperature)
-                    .unwrap_or(1.0);
-                let rows_slice = if offset == 0 && end == total_rows as i64 {
-                    Ok(logits.clone())
-                } else {
-                    logits.slice_axis(0, offset, end)
+            let mut batched_done = false;
+            if rows_route && active_work.len() >= 2 && total_rows <= 64 {
+                let first_turn = &running[active_work[0].turn_index];
+                let first_params = &first_turn.payload.params;
+                let first_suppressed = first_turn.payload.reasoning_tracker.suppressed_open_token();
+                let sampling_key = |params: &engine::params::ChatParams| {
+                    let cfg = params.sampling_config.unwrap_or_default();
+                    (
+                        (cfg.temperature.unwrap_or(1.0) as f32).to_bits(),
+                        cfg.top_k.unwrap_or(0),
+                        (cfg.top_p.unwrap_or(1.0) as f32).to_bits(),
+                        (cfg.min_p.unwrap_or(0.0) as f32).to_bits(),
+                    )
                 };
-                let lane = rows_slice.and_then(|rows_slice| {
-                    let rows_slice = engine::penalties::apply_suppressed_open_token(
-                        rows_slice,
-                        &turn.payload.reasoning_tracker,
-                    )?;
-                    if crate::sampling::is_greedy_temperature(temperature) {
-                        let row_1bv = rows_slice.transpose(Some(&[1, 0, 2]))?;
-                        submit_greedy_lane(&row_1bv, &item.proposal, &turn.token_history, params)
-                            .map(PreparedAccept::Greedy)
-                    } else {
-                        if rows_route
-                            && let Some(rng) = turn.payload.scheduled_speculation.as_mut()
-                            && let Some(rows) =
-                                submit_sampled_rows(&rows_slice, &item.proposal, params, rng)?
-                        {
-                            return Ok(PreparedAccept::SampledRows(rows));
+                let first_key = sampling_key(first_params);
+                let all_match = sampled_rows_take(first_params)
+                    && active_work.iter().all(|item| {
+                        let turn = &running[item.turn_index];
+                        turn.payload.scheduled_speculation.is_some()
+                            && sampled_rows_take(&turn.payload.params)
+                            && sampling_key(&turn.payload.params) == first_key
+                            && turn.payload.reasoning_tracker.suppressed_open_token()
+                                == first_suppressed
+                    });
+                if all_match {
+                    let shared_params = first_params.clone();
+                    let proposals: Vec<&DsparkProposal> =
+                        active_work.iter().map(|item| &item.proposal).collect();
+                    let expected_rows: Vec<usize> =
+                        verify_rows.iter().map(|row| row.tokens.len()).collect();
+                    let batched_res: Result<Option<Vec<SampledRows>>> = (|| {
+                        let batched_logits = match first_suppressed {
+                            Some(open_id) => {
+                                engine::penalties::mask_suppressed_token(&logits, open_id)?
+                            }
+                            None => logits.clone(),
+                        };
+                        submit_sampled_rows_batched(
+                            &batched_logits,
+                            &proposals,
+                            &expected_rows,
+                            &shared_params,
+                            |idx, rows, draft_len| {
+                                use rand::RngExt;
+                                let rng = running[active_work[idx].turn_index]
+                                    .payload
+                                    .scheduled_speculation
+                                    .as_mut()
+                                    .ok_or_else(|| {
+                                        Error::from_reason("missing scheduled speculation RNG")
+                                    })?;
+                                let draws: Vec<f32> =
+                                    (0..rows).map(|_| rng.random::<f32>()).collect();
+                                let coins: Vec<f64> =
+                                    (0..draft_len).map(|_| rng.random::<f64>()).collect();
+                                Ok((draws, coins))
+                            },
+                        )
+                    })();
+                    match batched_res {
+                        Ok(Some(batched)) => {
+                            for rows in batched {
+                                prepared.push(Ok(PreparedAccept::SampledRows(rows)));
+                            }
+                            batched_done = true;
                         }
-                        let row_1bv = rows_slice.transpose(Some(&[1, 0, 2]))?;
-                        if let Some(rng) = turn.payload.scheduled_speculation.as_mut() {
-                            submit_dense_sampled_lane(
-                                &row_1bv,
-                                &item.proposal,
-                                &turn.token_history,
-                                params,
-                                rng,
-                                item.cut.as_ref(),
-                            )
-                            .map(PreparedAccept::DenseSampled)
-                        } else {
-                            let mut fallback_rng = rand::rng();
-                            submit_dense_sampled_lane(
-                                &row_1bv,
-                                &item.proposal,
-                                &turn.token_history,
-                                params,
-                                &mut fallback_rng,
-                                item.cut.as_ref(),
-                            )
-                            .map(PreparedAccept::DenseSampled)
+                        Ok(None) => {}
+                        Err(error) => {
+                            for _ in 0..active_work.len() {
+                                prepared.push(Err(Error::from_reason(error.reason.clone())));
+                            }
+                            batched_done = true;
                         }
                     }
-                });
-                prepared.push(lane);
-                offset = end;
+                }
+            }
+            if !batched_done {
+                let mut offset = 0i64;
+                for (item, verify) in active_work.iter().zip(&verify_rows) {
+                    let end = offset + verify.tokens.len() as i64;
+                    let turn = &mut running[item.turn_index];
+                    let params = &turn.payload.params;
+                    let temperature = params
+                        .sampling_config
+                        .and_then(|config| config.temperature)
+                        .unwrap_or(1.0);
+                    let rows_slice = if offset == 0 && end == total_rows as i64 {
+                        Ok(logits.clone())
+                    } else {
+                        logits.slice_axis(0, offset, end)
+                    };
+                    let lane = rows_slice.and_then(|rows_slice| {
+                        let rows_slice = engine::penalties::apply_suppressed_open_token(
+                            rows_slice,
+                            &turn.payload.reasoning_tracker,
+                        )?;
+                        if crate::sampling::is_greedy_temperature(temperature) {
+                            let row_1bv = rows_slice.transpose(Some(&[1, 0, 2]))?;
+                            submit_greedy_lane(
+                                &row_1bv,
+                                &item.proposal,
+                                &turn.token_history,
+                                params,
+                            )
+                            .map(PreparedAccept::Greedy)
+                        } else {
+                            if rows_route
+                                && let Some(rng) = turn.payload.scheduled_speculation.as_mut()
+                                && let Some(rows) =
+                                    submit_sampled_rows(&rows_slice, &item.proposal, params, rng)?
+                            {
+                                return Ok(PreparedAccept::SampledRows(rows));
+                            }
+                            let row_1bv = rows_slice.transpose(Some(&[1, 0, 2]))?;
+                            if let Some(rng) = turn.payload.scheduled_speculation.as_mut() {
+                                submit_dense_sampled_lane(
+                                    &row_1bv,
+                                    &item.proposal,
+                                    &turn.token_history,
+                                    params,
+                                    rng,
+                                    item.cut.as_ref(),
+                                )
+                                .map(PreparedAccept::DenseSampled)
+                            } else {
+                                let mut fallback_rng = rand::rng();
+                                submit_dense_sampled_lane(
+                                    &row_1bv,
+                                    &item.proposal,
+                                    &turn.token_history,
+                                    params,
+                                    &mut fallback_rng,
+                                    item.cut.as_ref(),
+                                )
+                                .map(PreparedAccept::DenseSampled)
+                            }
+                        }
+                    });
+                    prepared.push(lane);
+                    offset = end;
+                }
             }
             let mut eval_refs: Vec<&MxArray> = Vec::new();
             let mut has_sampled_rows = false;

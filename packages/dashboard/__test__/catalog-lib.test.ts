@@ -12,6 +12,7 @@ import {
   buildOfferedOnHost,
   catalogBuildAt,
   catalogItemForHost,
+  catalogItemsForHost,
   hasUpdate,
   modelBlurb,
   modelPresent,
@@ -31,7 +32,9 @@ describe('modelBlurb', () => {
   });
 
   it('gives the catalog entries without a special case their own description', () => {
-    for (const label of ['Qwen3.8-27B', 'Qwen4-35B-A3B', 'Qwen3.8-Flash-Next', 'Hy4-flash']) {
+    const qwen4 = MODEL_CATALOG.find((item) => item.label === 'Qwen4-35B-A3B')!;
+    expect(modelBlurb(qwen4)).toBe('Our recommended starting point for working with tools.');
+    for (const label of ['Inkling-2-Mini', 'Qwen3.8-27B', 'Qwen3.8-Flash-Next', 'Hy4-flash']) {
       const entry = MODEL_CATALOG.find((item) => item.label === label)!;
       expect(modelBlurb(entry), label).toBe(entry.description);
     }
@@ -212,6 +215,99 @@ describe('offeredOnHost', () => {
     expect(catalogItemForHost(mixed, discreteHost)?.builds.map((b) => b.id)).toEqual(['Standard']);
     expect(catalogItemForHost(mixed, sparkHost)).toBe(mixed);
   });
+
+  it('gates Qwen4-35B-A3B UD-Q6_K at >=64 GiB RAM via buildOfferedOnHost and catalogItemForHost', () => {
+    const qwen4 = MODEL_CATALOG.find((item) => item.label === 'Qwen4-35B-A3B')!;
+    const q6 = qwen4.builds.find((b) => b.id === 'UD-Q6_K')!;
+    const q4 = qwen4.builds.find((b) => b.id === 'UD-Q4_K_XL')!;
+
+    expect(buildOfferedOnHost(q6, undefined)).toBe(false);
+    expect(buildOfferedOnHost(q6, host(32, 'darwin'))).toBe(false);
+    expect(buildOfferedOnHost(q6, host(63, 'darwin'))).toBe(false);
+    expect(buildOfferedOnHost(q6, { totalMemBytes: 64 * GIB - 1, diskFreeBytes: null, platform: 'darwin' })).toBe(
+      false,
+    );
+    expect(buildOfferedOnHost(q6, host(64, 'darwin'))).toBe(true);
+    expect(buildOfferedOnHost(q6, host(128, 'darwin'))).toBe(true);
+    expect(buildOfferedOnHost(q4, host(32, 'darwin'))).toBe(true);
+
+    const modelsDir = mkdtempSync(join(tmpdir(), 'mlx-dashboard-qwen4-ram-'));
+    try {
+      const darwinItems = catalogWithState(modelsDir, 'darwin');
+      const qwen4Item = darwinItems.find((item) => item.label === 'Qwen4-35B-A3B')!;
+      expect(catalogItemForHost(qwen4Item, host(24, 'darwin'))).toBeUndefined();
+      expect(catalogItemForHost(qwen4Item, host(32, 'darwin'))?.builds.map((b) => b.id)).toEqual(['UD-Q4_K_XL']);
+      expect(catalogItemForHost(qwen4Item, host(63, 'darwin'))?.builds.map((b) => b.id)).toEqual(['UD-Q4_K_XL']);
+      expect(catalogItemForHost(qwen4Item, host(64, 'darwin'))?.builds.map((b) => b.id)).toEqual([
+        'UD-Q6_K',
+        'UD-Q4_K_XL',
+      ]);
+      expect(catalogItemForHost(qwen4Item, host(128, 'darwin'))).toBe(qwen4Item);
+      expect(catalogItemForHost(qwen4Item, undefined)).toBeUndefined();
+    } finally {
+      rmSync(modelsDir, { recursive: true, force: true });
+    }
+  });
+
+  it('promotes the first offered chat entry via catalogItemsForHost when the default entry is omitted on host', () => {
+    const modelsDir = mkdtempSync(join(tmpdir(), 'mlx-dashboard-default-promo-'));
+    try {
+      const darwinItems = catalogWithState(modelsDir, 'darwin');
+
+      // 64 GiB darwin: Qwen4-35B-A3B stays default with both UD-Q6_K and UD-Q4_K_XL.
+      const at64 = catalogItemsForHost(darwinItems, host(64, 'darwin'));
+      expect(at64[0]!.label).toBe('Qwen4-35B-A3B');
+      expect(at64[0]!.isDefault).toBe(true);
+      expect(at64[0]!.builds.map((b) => b.id)).toEqual(['UD-Q6_K', 'UD-Q4_K_XL']);
+      expect(at64.find((i) => i.label === 'Inkling-2-Mini')?.isDefault).toBeUndefined();
+
+      // 32 GiB and 63 GiB darwin: Qwen4-35B-A3B stays default with ONLY UD-Q4_K_XL.
+      for (const gib of [32, 63]) {
+        const offered = catalogItemsForHost(darwinItems, host(gib, 'darwin'));
+        expect(offered[0]!.label, `${gib} GiB`).toBe('Qwen4-35B-A3B');
+        expect(offered[0]!.isDefault, `${gib} GiB`).toBe(true);
+        expect(
+          offered[0]!.builds.map((b) => b.id),
+          `${gib} GiB`,
+        ).toEqual(['UD-Q4_K_XL']);
+        expect(offered.find((i) => i.label === 'Inkling-2-Mini')?.isDefault, `${gib} GiB`).toBeUndefined();
+      }
+
+      // 24 GiB darwin, linux Spark, win32 Spark, and failed /host (undefined): Inkling-2-Mini promoted to default.
+      const winSpark: HostGpuInfo = { backend: 'cuda', totalMemoryBytes: 102 * GIB };
+      const linuxSpark: HostGpuInfo = { backend: 'cuda', totalMemoryBytes: 128 * GIB };
+      for (const [label, targetHost] of [
+        ['24 GiB darwin', host(24, 'darwin')],
+        ['linux Spark', host(128, 'linux', linuxSpark)],
+        ['win32 Spark', host(128, 'win32', winSpark)],
+        ['failed /host', undefined],
+      ] as const) {
+        const offered = catalogItemsForHost(darwinItems, targetHost);
+        const chatOffered = offered.filter((i) => i.category !== 'systemone');
+        expect(
+          chatOffered.map((i) => i.label),
+          label,
+        ).not.toContain('Qwen4-35B-A3B');
+        expect(chatOffered[0]!.label, label).toBe('Inkling-2-Mini');
+        expect(chatOffered[0]!.isDefault, label).toBe(true);
+        expect(
+          chatOffered.filter((i) => i.isDefault === true),
+          label,
+        ).toHaveLength(1);
+        expect(
+          offered.filter((i) => i.category === 'systemone' && i.isDefault === true),
+          label,
+        ).toHaveLength(0);
+      }
+
+      // When incoming items have no chat default, catalogItemsForHost does not invent one.
+      const withoutDefault = darwinItems.map((item) => ({ ...item, isDefault: undefined }));
+      const noDefaultOffered = catalogItemsForHost(withoutDefault, host(24, 'darwin'));
+      expect(noDefaultOffered.some((i) => i.isDefault === true)).toBe(false);
+    } finally {
+      rmSync(modelsDir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('the build a card or a choice stands for', () => {
@@ -337,8 +433,15 @@ describe('catalogWithState filters platform-specific builds to match catalogTarg
           ...(gpu === undefined ? {} : { gpu }),
         };
         const qwen4Item = items.find((item) => item.label === 'Qwen4-35B-A3B');
+        const inklingItem = items.find((item) => item.label === 'Inkling-2-Mini')!;
         if (platform === 'darwin') {
           expect(qwen4Item).toBeDefined();
+          expect(qwen4Item!.isDefault).toBe(true);
+          expect(inklingItem.isDefault).toBeUndefined();
+          expect(qwen4Item!.builds.map((b) => [b.id, b.slug, b.minMemoryGb])).toEqual([
+            ['UD-Q6_K', 'qwen4-35b-a3b-gguf-ud-q6_k', 64],
+            ['UD-Q4_K_XL', 'qwen4-35b-a3b-gguf', undefined],
+          ]);
           expect(offeredOnHost(qwen4Item!, supportedHost), `${platform} qwen4`).toBe(true);
           expect(qwen4Item!.draft).toMatchObject({
             label: 'Qwen4-35B-A3B DFlash2',
@@ -351,10 +454,20 @@ describe('catalogWithState filters platform-specific builds to match catalogTarg
           });
           expect(catalogTargetForSlug('qwen4-35b-a3b-dflash2', 'darwin')?.repo).toBe('RadixArk/Qwen4-35B-A3B-Dflash2');
         } else {
-          // Linux (DGX Spark) and Windows (RTX Spark) must never serialize Qwen4-35B-A3B, its build, or its draft.
+          // Linux (DGX Spark) and Windows (RTX Spark) must never serialize Qwen4-35B-A3B, its builds, or its draft,
+          // and must promote Inkling-2-Mini as the platform default.
           expect(qwen4Item, `${platform} omits Qwen4-35B-A3B`).toBeUndefined();
-          expect(items.flatMap((i) => i.builds).map((b) => b.slug), platform).not.toContain('qwen4-35b-a3b-gguf');
+          expect(inklingItem.isDefault, `${platform} promotes Inkling-2-Mini`).toBe(true);
+          expect(
+            items.flatMap((i) => i.builds).map((b) => b.slug),
+            platform,
+          ).not.toContain('qwen4-35b-a3b-gguf-ud-q6_k');
+          expect(
+            items.flatMap((i) => i.builds).map((b) => b.slug),
+            platform,
+          ).not.toContain('qwen4-35b-a3b-gguf');
           expect(items.map((i) => i.draft?.slug).filter(Boolean), platform).not.toContain('qwen4-35b-a3b-dflash2');
+          expect(catalogTargetForSlug('qwen4-35b-a3b-gguf-ud-q6_k', platform)).toBeUndefined();
           expect(catalogTargetForSlug('qwen4-35b-a3b-gguf', platform)).toBeUndefined();
           expect(catalogTargetForSlug('qwen4-35b-a3b-dflash2', platform)).toBeUndefined();
           // Qwen3.8-Flash-Next remains eligible on Linux/Windows.
@@ -586,8 +699,14 @@ describe('catalogWithState filters platform-specific builds to match catalogTarg
 
       for (const platform of ['linux', 'win32'] as const) {
         const items = catalogWithState(modelsDir, platform);
-        expect(items.find((item) => item.label === 'Qwen4-35B-A3B'), platform).toBeUndefined();
-        expect(items.find((item) => item.label === 'Qwen3.8-Flash-Next'), platform).toBeDefined();
+        expect(
+          items.find((item) => item.label === 'Qwen4-35B-A3B'),
+          platform,
+        ).toBeUndefined();
+        expect(
+          items.find((item) => item.label === 'Qwen3.8-Flash-Next'),
+          platform,
+        ).toBeDefined();
         expect(catalogBlocker(modelsDir, 'qwen4-35b-a3b-gguf', platform), platform).toBeNull();
         expect(catalogBlocker(modelsDir, 'qwen4-35b-a3b-dflash2', platform), platform).toBeNull();
         expect(recommendedCatalogMeta(qwen4Model, platform), `${platform} qwen4 rec`).toBeUndefined();

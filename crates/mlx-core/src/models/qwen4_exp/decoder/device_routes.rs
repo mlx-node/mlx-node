@@ -143,23 +143,6 @@ impl Decoder {
         self.device_routes.is_active()
     }
 
-    /// Collect every dirty KV/index pool array across all full-attention layers
-    /// so end-of-step barriers flush KV pool writes + recurrent state + taps in
-    /// ONE single `flush_graph_barrier_with_context` call (zero back-to-back CBs).
-    pub(super) fn all_pending_pool_write_arrays(&self) -> Vec<MxArray> {
-        let Some(adapter) = &self.paged else {
-            return Vec::new();
-        };
-        let num_full = (0..self.config.num_hidden_layers)
-            .filter(|&l| !self.config.linear(l))
-            .count() as u32;
-        let mut out = Vec::new();
-        for layer in 0..num_full {
-            out.extend(adapter.pending_pool_write_arrays(layer));
-        }
-        out
-    }
-
     /// Single-primitive AOT unified MoE prefill (`Qwen4PrefillMoe`) for
     /// tentative/direct device-routed windows: runs route sort + gather +
     /// unified routed/shared `gate_up` & BF16×F16 `down` + fused `combine`.
@@ -304,8 +287,14 @@ impl Decoder {
                 if let Some(taps) = &self.hidden_taps {
                     flush_list.extend(taps.last_pass_arrays().iter());
                 }
-                let pool_arrays = self.all_pending_pool_write_arrays();
-                flush_list.extend(pool_arrays.iter());
+                let pool_writes = self
+                    .paged
+                    .as_ref()
+                    .map(
+                        crate::transformer::paged_kv_cache_adapter::PagedKVCacheAdapter::pending_pool_write_arrays_for_eval,
+                    )
+                    .unwrap_or_default();
+                flush_list.extend(pool_writes.iter());
                 if !flush_list.is_empty() {
                     MxArray::flush_graph_barrier_with_context(
                         &flush_list,
@@ -313,9 +302,7 @@ impl Decoder {
                     )?;
                 }
                 if let Some(adapter) = &mut self.paged {
-                    adapter
-                        .async_eval_pending_pool_writes()
-                        .map_err(Error::from_reason)?;
+                    adapter.mark_pending_pool_writes_submitted();
                 }
                 Ok(())
             })();
@@ -712,8 +699,14 @@ impl Decoder {
                 if let Some(taps) = &self.hidden_taps {
                     state_and_taps.extend(taps.last_pass_arrays().iter());
                 }
-                let pool_arrays = self.all_pending_pool_write_arrays();
-                state_and_taps.extend(pool_arrays.iter());
+                let pool_writes = self
+                    .paged
+                    .as_ref()
+                    .map(
+                        crate::transformer::paged_kv_cache_adapter::PagedKVCacheAdapter::pending_pool_write_arrays_for_eval,
+                    )
+                    .unwrap_or_default();
+                state_and_taps.extend(pool_writes.iter());
                 if !state_and_taps.is_empty() {
                     MxArray::flush_graph_barrier_with_context(
                         &state_and_taps,
@@ -721,9 +714,7 @@ impl Decoder {
                     )?;
                 }
                 if let Some(adapter) = &mut self.paged {
-                    adapter
-                        .async_eval_pending_pool_writes()
-                        .map_err(Error::from_reason)?;
+                    adapter.mark_pending_pool_writes_submitted();
                 }
                 Ok(())
             })();

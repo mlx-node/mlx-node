@@ -4,6 +4,8 @@ import { constants, type Dirent } from 'node:fs';
 import { open, readdir, realpath, stat } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 
+import type { ChatConfig } from '@mlx-node/core';
+
 import { isDraftOnlyConfig, isDraftOnlyDirectory } from './draft-companion.js';
 import {
   launchPresetFor,
@@ -44,9 +46,12 @@ import {
 export {
   ggufProjectorChecksParent,
   ggufSplitPartNames,
+  ggufSplitPrefixPartNames,
   isGgufCompanionName,
+  isGgufEngramName,
   isGgufProjectorName,
   parseGgufFileName,
+  pickGgufEngramName,
   pickGgufProjector,
   type GgufFileName,
   type GgufProjectorChoice,
@@ -392,7 +397,10 @@ async function resolveIndexedSafetensorsShards(modelDir: string): Promise<string
     if (isMissingOrNonFileFsError(error)) return null;
     throw error;
   }
-  const raw = await readBoundedRegularFile(join(modelDir, 'model.safetensors.index.json'), MAX_SAFETENSORS_HEADER_BYTES);
+  const raw = await readBoundedRegularFile(
+    join(modelDir, 'model.safetensors.index.json'),
+    MAX_SAFETENSORS_HEADER_BYTES,
+  );
   if (raw === null) return null;
   let parsed: unknown;
   try {
@@ -456,10 +464,7 @@ async function hasUnsupportedQwen4SafetensorsWeights(shardPaths: readonly string
  * Returns the canonical shard paths when loadable, or `null` when weights are absent, broken,
  * escaping `modelDir`, or FP8. Real I/O errors propagate to `onEntryFailure`.
  */
-async function resolveSupportedQwen4SafetensorsShards(
-  modelDir: string,
-  config: unknown,
-): Promise<string[] | null> {
+async function resolveSupportedQwen4SafetensorsShards(modelDir: string, config: unknown): Promise<string[] | null> {
   if (isUnsupportedQwen4SafetensorsConfig(config)) return null;
   const shards = await resolveQwen4SafetensorsShards(modelDir);
   if (shards === null) return null;
@@ -623,6 +628,80 @@ async function clipPairsProjector(
   }
 }
 
+function finiteNumber(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+}
+
+function finiteInt32(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isInteger(value) && value >= -2_147_483_648 && value <= 2_147_483_647
+    ? value
+    : undefined;
+}
+
+/** Maximum size of `generation_config.json` read during lightweight discovery. */
+const MAX_GENERATION_CONFIG_BYTES = 256 * 1024;
+
+/**
+ * Read per-checkpoint sampling overrides from `<modelDir>/generation_config.json`
+ * when `do_sample === true`. Checkpoints that ship placeholder configs with
+ * `do_sample: false` (e.g. Muse-Glimmer) or omit `do_sample` return `undefined`
+ * so the family launch preset remains untouched.
+ *
+ * Uses {@link readBoundedRegularFile} (`O_NONBLOCK` + regular-file + byte cap)
+ * so a FIFO, symlinked pipe, or oversized file can never stall discovery.
+ */
+async function readGenerationConfigSamplingOverlay(modelDir: string): Promise<ChatConfig | undefined> {
+  let raw: Buffer | null;
+  try {
+    raw = await readBoundedRegularFile(join(modelDir, 'generation_config.json'), MAX_GENERATION_CONFIG_BYTES);
+  } catch {
+    return undefined;
+  }
+  if (raw === null) return undefined;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw.toString('utf8'));
+  } catch {
+    return undefined;
+  }
+  if (!nonEmptyRecord(parsed) || parsed.do_sample !== true) {
+    return undefined;
+  }
+  const overlay: ChatConfig = {};
+  let hasAny = false;
+  const temperature = finiteNumber(parsed.temperature);
+  if (temperature !== undefined && temperature >= 0) {
+    overlay.temperature = temperature;
+    hasAny = true;
+  }
+  const topP = finiteNumber(parsed.top_p);
+  if (topP !== undefined && topP >= 0) {
+    overlay.topP = topP;
+    hasAny = true;
+  }
+  const topK = finiteInt32(parsed.top_k);
+  if (topK !== undefined && topK >= 0) {
+    overlay.topK = topK;
+    hasAny = true;
+  }
+  const minP = finiteNumber(parsed.min_p);
+  if (minP !== undefined && minP >= 0) {
+    overlay.minP = minP;
+    hasAny = true;
+  }
+  const repetitionPenalty = finiteNumber(parsed.repetition_penalty);
+  if (repetitionPenalty !== undefined && repetitionPenalty > 0) {
+    overlay.repetitionPenalty = repetitionPenalty;
+    hasAny = true;
+  }
+  const presencePenalty = finiteNumber(parsed.presence_penalty);
+  if (presencePenalty !== undefined) {
+    overlay.presencePenalty = presencePenalty;
+    hasAny = true;
+  }
+  return hasAny ? overlay : undefined;
+}
+
 async function readDiscoveryMetadata(
   modelPath: string,
   modelType: ModelType,
@@ -746,7 +825,7 @@ export async function discoverLocalChatModels(
     naming: (config: unknown, id: string) => ModelVariantName,
     ggufMetadata?: Pick<
       GgufDiscoveryMetadata,
-      'chatTemplate' | 'hasEmbeddedGpt2Tokenizer' | 'embeddingLength' | 'contextLength'
+      'chatTemplate' | 'hasEmbeddedGpt2Tokenizer' | 'embeddingLength' | 'contextLength' | 'sampling'
     >,
     ggufProjectorDirs?: readonly string[],
   ): Promise<void> => {
@@ -757,10 +836,32 @@ export async function discoverLocalChatModels(
     // family-data row type requires traits + a preset), live for any foreign
     // string that slips through detection.
     const decisionContextCap = modelType === 'clairic' ? 65536 : 16384;
-    const preset = decision ? { sampling: {}, maxOutputTokens: 0 } : launchPresetFor(modelType);
-    if (!preset) {
+    const basePreset = decision ? { sampling: {}, maxOutputTokens: 0 } : launchPresetFor(modelType);
+    if (!basePreset) {
       if (debug) console.warn(`[mlx] skip ${path}: no launch preset for ${modelType}`);
       return;
+    }
+    let preset: LaunchPreset = basePreset;
+    if (!decision) {
+      // Unified sampling default precedence matching native loaders:
+      // family preset < GGUF `general.sampling.*` < `generation_config.json` (when loaded).
+      // Native `qwen4_exp` GGUF builds assets strictly from embedded GGUF metadata and
+      // ignores adjacent JSON files, so skip sibling `generation_config.json` for `qwen4_exp` GGUFs.
+      const ggufSampling = format === 'gguf' ? ggufMetadata?.sampling : undefined;
+      const canReadGenerationConfig = format === 'mlx' || (modelType !== 'qwen4_exp' && metadataRoot !== modelsDirReal);
+      const generationSampling = canReadGenerationConfig
+        ? await readGenerationConfigSamplingOverlay(metadataRoot)
+        : undefined;
+      if (ggufSampling !== undefined || generationSampling !== undefined) {
+        preset = {
+          ...basePreset,
+          sampling: {
+            ...basePreset.sampling,
+            ...ggufSampling,
+            ...generationSampling,
+          },
+        };
+      }
     }
     const baseTraits = decision
       ? { reasoning: false, thinkingLevels: {}, fallbackContextWindow: decisionContextCap }
@@ -978,7 +1079,8 @@ export async function discoverLocalChatModels(
         const inventory = await modelFileInventory(variantDir);
         if (inventory.indexError !== undefined) {
           reportFailure(inventory.indexError, variantDir);
-          if (debug) console.warn(`[mlx] index probe failed in ${variantDir}: ${(inventory.indexError as Error).message}`);
+          if (debug)
+            console.warn(`[mlx] index probe failed in ${variantDir}: ${(inventory.indexError as Error).message}`);
         }
         if (inventory.hasDeadWeightLink) deadLink = true;
         let suppress = false;

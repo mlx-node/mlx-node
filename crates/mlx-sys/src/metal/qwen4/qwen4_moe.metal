@@ -22,9 +22,699 @@ inline float q4_sum_bf16_32(const thread float4 (&x0)[4], const thread float4 (&
   return (s.x + s.y) + (s.z + s.w);
 }
 
-inline float q4_sum_bf16_16(const thread float4 (&x)[4]) {
-  const float4 s = (x[0] + x[1]) + (x[2] + x[3]);
-  return (s.x + s.y) + (s.z + s.w);
+inline float q4_dot_q6_16_signed(
+    const thread uchar4* cw,
+    const thread float4 (&x)[4]) {
+  return (dot(float4(as_type<char4>(cw[0] - uchar4(32u))), x[0]) +
+          dot(float4(as_type<char4>(cw[1] - uchar4(32u))), x[1])) +
+         (dot(float4(as_type<char4>(cw[2] - uchar4(32u))), x[2]) +
+          dot(float4(as_type<char4>(cw[3] - uchar4(32u))), x[3]));
+}
+
+// Hoist signed Q6_K weight conversion (`cw - 32` -> signed char4 -> float4)
+// once per 8-element chunk across 1..3 active rows. Eliminates `q4_sum_bf16_16`,
+// `-32.0f * xsum`, and cuts uchar->float conversions by 2-3x while keeping peak
+// register pressure lower than holding 32 activations in `x0[4], x1[4]`.
+inline void q4_q6_accum_3rows(
+    const thread uchar4 (&cw)[8],
+    float sc0,
+    float sc1,
+    const device bfloat* xp0,
+    const device bfloat* xp1,
+    const device bfloat* xp2,
+    uint n_rows,
+    thread float& a0,
+    thread float& a1,
+    thread float& a2) {
+  const device uint4* p0 = reinterpret_cast<const device uint4*>(xp0);
+  const device uint4* p1 = reinterpret_cast<const device uint4*>(xp1);
+  const device uint4* p2 = reinterpret_cast<const device uint4*>(xp2);
+  float d0_lo = 0.0f, d1_lo = 0.0f, d2_lo = 0.0f;
+#pragma unroll
+  for (uint c = 0u; c < 2u; ++c) {
+    const float4 w0 = float4(as_type<char4>(cw[2u * c] - uchar4(32u)));
+    const float4 w1 = float4(as_type<char4>(cw[2u * c + 1u] - uchar4(32u)));
+    const uint4 v0 = p0[c];
+    d0_lo += dot(w0, float4(as_type<bfloat4>(v0.xy))) +
+             dot(w1, float4(as_type<bfloat4>(v0.zw)));
+    if (n_rows > 1u) {
+      const uint4 v1 = p1[c];
+      d1_lo += dot(w0, float4(as_type<bfloat4>(v1.xy))) +
+               dot(w1, float4(as_type<bfloat4>(v1.zw)));
+    }
+    if (n_rows > 2u) {
+      const uint4 v2 = p2[c];
+      d2_lo += dot(w0, float4(as_type<bfloat4>(v2.xy))) +
+               dot(w1, float4(as_type<bfloat4>(v2.zw)));
+    }
+  }
+  float d0_hi = 0.0f, d1_hi = 0.0f, d2_hi = 0.0f;
+#pragma unroll
+  for (uint c = 2u; c < 4u; ++c) {
+    const float4 w0 = float4(as_type<char4>(cw[2u * c] - uchar4(32u)));
+    const float4 w1 = float4(as_type<char4>(cw[2u * c + 1u] - uchar4(32u)));
+    const uint4 v0 = p0[c];
+    d0_hi += dot(w0, float4(as_type<bfloat4>(v0.xy))) +
+             dot(w1, float4(as_type<bfloat4>(v0.zw)));
+    if (n_rows > 1u) {
+      const uint4 v1 = p1[c];
+      d1_hi += dot(w0, float4(as_type<bfloat4>(v1.xy))) +
+               dot(w1, float4(as_type<bfloat4>(v1.zw)));
+    }
+    if (n_rows > 2u) {
+      const uint4 v2 = p2[c];
+      d2_hi += dot(w0, float4(as_type<bfloat4>(v2.xy))) +
+               dot(w1, float4(as_type<bfloat4>(v2.zw)));
+    }
+  }
+  a0 += fma(sc0, d0_lo, sc1 * d0_hi);
+  if (n_rows > 1u) a1 += fma(sc0, d1_lo, sc1 * d1_hi);
+  if (n_rows > 2u) a2 += fma(sc0, d2_lo, sc1 * d2_hi);
+}
+
+inline void q4_q6_accum_4rows(
+    const thread uchar4 (&cw)[8],
+    float sc0,
+    float sc1,
+    const device bfloat* xp0,
+    const device bfloat* xp1,
+    const device bfloat* xp2,
+    const device bfloat* xp3,
+    uint nr,
+    thread float& a0,
+    thread float& a1,
+    thread float& a2,
+    thread float& a3) {
+  const device uint4* p0 = reinterpret_cast<const device uint4*>(xp0);
+  const device uint4* p1 = reinterpret_cast<const device uint4*>(xp1);
+  const device uint4* p2 = reinterpret_cast<const device uint4*>(xp2);
+  const device uint4* p3 = reinterpret_cast<const device uint4*>(xp3);
+  float d0_lo = 0.0f, d1_lo = 0.0f, d2_lo = 0.0f, d3_lo = 0.0f;
+#pragma unroll
+  for (uint c = 0u; c < 2u; ++c) {
+    const float4 w0 = float4(as_type<char4>(cw[2u * c] - uchar4(32u)));
+    const float4 w1 = float4(as_type<char4>(cw[2u * c + 1u] - uchar4(32u)));
+    const uint4 v0 = p0[c];
+    d0_lo += dot(w0, float4(as_type<bfloat4>(v0.xy))) +
+             dot(w1, float4(as_type<bfloat4>(v0.zw)));
+    if (nr > 1u) {
+      const uint4 v1 = p1[c];
+      d1_lo += dot(w0, float4(as_type<bfloat4>(v1.xy))) +
+               dot(w1, float4(as_type<bfloat4>(v1.zw)));
+    }
+    if (nr > 2u) {
+      const uint4 v2 = p2[c];
+      d2_lo += dot(w0, float4(as_type<bfloat4>(v2.xy))) +
+               dot(w1, float4(as_type<bfloat4>(v2.zw)));
+    }
+    if (nr > 3u) {
+      const uint4 v3 = p3[c];
+      d3_lo += dot(w0, float4(as_type<bfloat4>(v3.xy))) +
+               dot(w1, float4(as_type<bfloat4>(v3.zw)));
+    }
+  }
+  float d0_hi = 0.0f, d1_hi = 0.0f, d2_hi = 0.0f, d3_hi = 0.0f;
+#pragma unroll
+  for (uint c = 2u; c < 4u; ++c) {
+    const float4 w0 = float4(as_type<char4>(cw[2u * c] - uchar4(32u)));
+    const float4 w1 = float4(as_type<char4>(cw[2u * c + 1u] - uchar4(32u)));
+    const uint4 v0 = p0[c];
+    d0_hi += dot(w0, float4(as_type<bfloat4>(v0.xy))) +
+             dot(w1, float4(as_type<bfloat4>(v0.zw)));
+    if (nr > 1u) {
+      const uint4 v1 = p1[c];
+      d1_hi += dot(w0, float4(as_type<bfloat4>(v1.xy))) +
+               dot(w1, float4(as_type<bfloat4>(v1.zw)));
+    }
+    if (nr > 2u) {
+      const uint4 v2 = p2[c];
+      d2_hi += dot(w0, float4(as_type<bfloat4>(v2.xy))) +
+               dot(w1, float4(as_type<bfloat4>(v2.zw)));
+    }
+    if (nr > 3u) {
+      const uint4 v3 = p3[c];
+      d3_hi += dot(w0, float4(as_type<bfloat4>(v3.xy))) +
+               dot(w1, float4(as_type<bfloat4>(v3.zw)));
+    }
+  }
+  a0 += fma(sc0, d0_lo, sc1 * d0_hi);
+  if (nr > 1u) a1 += fma(sc0, d1_lo, sc1 * d1_hi);
+  if (nr > 2u) a2 += fma(sc0, d2_lo, sc1 * d2_hi);
+  if (nr > 3u) a3 += fma(sc0, d3_lo, sc1 * d3_hi);
+}
+
+inline void q4_q6_accum_dual_4rows(
+    const thread uchar4 (&gw)[8],
+    const thread uchar4 (&uw)[8],
+    float gsc0,
+    float gsc1,
+    float usc0,
+    float usc1,
+    const device bfloat* xp0,
+    const device bfloat* xp1,
+    const device bfloat* xp2,
+    const device bfloat* xp3,
+    uint nr,
+    thread float (&ag)[4],
+    thread float (&au)[4]) {
+  const device uint4* p0 = reinterpret_cast<const device uint4*>(xp0);
+  const device uint4* p1 = reinterpret_cast<const device uint4*>(xp1);
+  const device uint4* p2 = reinterpret_cast<const device uint4*>(xp2);
+  const device uint4* p3 = reinterpret_cast<const device uint4*>(xp3);
+  float g0_lo = 0.0f, g1_lo = 0.0f, g2_lo = 0.0f, g3_lo = 0.0f;
+  float u0_lo = 0.0f, u1_lo = 0.0f, u2_lo = 0.0f, u3_lo = 0.0f;
+#pragma unroll
+  for (uint c = 0u; c < 2u; ++c) {
+    const float4 gw0 = float4(as_type<char4>(gw[2u * c] - uchar4(32u)));
+    const float4 gw1 = float4(as_type<char4>(gw[2u * c + 1u] - uchar4(32u)));
+    const float4 uw0 = float4(as_type<char4>(uw[2u * c] - uchar4(32u)));
+    const float4 uw1 = float4(as_type<char4>(uw[2u * c + 1u] - uchar4(32u)));
+    {
+      const uint4 v = p0[c];
+      const float4 x0 = float4(as_type<bfloat4>(v.xy));
+      const float4 x1 = float4(as_type<bfloat4>(v.zw));
+      g0_lo += dot(gw0, x0) + dot(gw1, x1);
+      u0_lo += dot(uw0, x0) + dot(uw1, x1);
+    }
+    if (nr > 1u) {
+      const uint4 v = p1[c];
+      const float4 x0 = float4(as_type<bfloat4>(v.xy));
+      const float4 x1 = float4(as_type<bfloat4>(v.zw));
+      g1_lo += dot(gw0, x0) + dot(gw1, x1);
+      u1_lo += dot(uw0, x0) + dot(uw1, x1);
+    }
+    if (nr > 2u) {
+      const uint4 v = p2[c];
+      const float4 x0 = float4(as_type<bfloat4>(v.xy));
+      const float4 x1 = float4(as_type<bfloat4>(v.zw));
+      g2_lo += dot(gw0, x0) + dot(gw1, x1);
+      u2_lo += dot(uw0, x0) + dot(uw1, x1);
+    }
+    if (nr > 3u) {
+      const uint4 v = p3[c];
+      const float4 x0 = float4(as_type<bfloat4>(v.xy));
+      const float4 x1 = float4(as_type<bfloat4>(v.zw));
+      g3_lo += dot(gw0, x0) + dot(gw1, x1);
+      u3_lo += dot(uw0, x0) + dot(uw1, x1);
+    }
+  }
+  float g0_hi = 0.0f, g1_hi = 0.0f, g2_hi = 0.0f, g3_hi = 0.0f;
+  float u0_hi = 0.0f, u1_hi = 0.0f, u2_hi = 0.0f, u3_hi = 0.0f;
+#pragma unroll
+  for (uint c = 2u; c < 4u; ++c) {
+    const float4 gw0 = float4(as_type<char4>(gw[2u * c] - uchar4(32u)));
+    const float4 gw1 = float4(as_type<char4>(gw[2u * c + 1u] - uchar4(32u)));
+    const float4 uw0 = float4(as_type<char4>(uw[2u * c] - uchar4(32u)));
+    const float4 uw1 = float4(as_type<char4>(uw[2u * c + 1u] - uchar4(32u)));
+    {
+      const uint4 v = p0[c];
+      const float4 x0 = float4(as_type<bfloat4>(v.xy));
+      const float4 x1 = float4(as_type<bfloat4>(v.zw));
+      g0_hi += dot(gw0, x0) + dot(gw1, x1);
+      u0_hi += dot(uw0, x0) + dot(uw1, x1);
+    }
+    if (nr > 1u) {
+      const uint4 v = p1[c];
+      const float4 x0 = float4(as_type<bfloat4>(v.xy));
+      const float4 x1 = float4(as_type<bfloat4>(v.zw));
+      g1_hi += dot(gw0, x0) + dot(gw1, x1);
+      u1_hi += dot(uw0, x0) + dot(uw1, x1);
+    }
+    if (nr > 2u) {
+      const uint4 v = p2[c];
+      const float4 x0 = float4(as_type<bfloat4>(v.xy));
+      const float4 x1 = float4(as_type<bfloat4>(v.zw));
+      g2_hi += dot(gw0, x0) + dot(gw1, x1);
+      u2_hi += dot(uw0, x0) + dot(uw1, x1);
+    }
+    if (nr > 3u) {
+      const uint4 v = p3[c];
+      const float4 x0 = float4(as_type<bfloat4>(v.xy));
+      const float4 x1 = float4(as_type<bfloat4>(v.zw));
+      g3_hi += dot(gw0, x0) + dot(gw1, x1);
+      u3_hi += dot(uw0, x0) + dot(uw1, x1);
+    }
+  }
+  ag[0] += fma(gsc0, g0_lo, gsc1 * g0_hi);
+  au[0] += fma(usc0, u0_lo, usc1 * u0_hi);
+  if (nr > 1u) {
+    ag[1] += fma(gsc0, g1_lo, gsc1 * g1_hi);
+    au[1] += fma(usc0, u1_lo, usc1 * u1_hi);
+  }
+  if (nr > 2u) {
+    ag[2] += fma(gsc0, g2_lo, gsc1 * g2_hi);
+    au[2] += fma(usc0, u2_lo, usc1 * u2_hi);
+  }
+  if (nr > 3u) {
+    ag[3] += fma(gsc0, g3_lo, gsc1 * g3_hi);
+    au[3] += fma(usc0, u3_lo, usc1 * u3_hi);
+  }
+}
+
+inline void q4_q6_accum_dual_2rows(
+    const thread uchar4 (&cw0)[8],
+    const thread uchar4 (&cw1)[8],
+    float s00,
+    float s01,
+    float s10,
+    float s11,
+    const device bfloat* xp0,
+    const device bfloat* xp1,
+    uint nr,
+    thread float (&acc0)[2],
+    thread float (&acc1)[2]) {
+  const device uint4* p0 = reinterpret_cast<const device uint4*>(xp0);
+  const device uint4* p1 = reinterpret_cast<const device uint4*>(xp1);
+  float d00_lo = 0.0f, d01_lo = 0.0f, d10_lo = 0.0f, d11_lo = 0.0f;
+#pragma unroll
+  for (uint c = 0u; c < 2u; ++c) {
+    const float4 w00 = float4(as_type<char4>(cw0[2u * c] - uchar4(32u)));
+    const float4 w01 = float4(as_type<char4>(cw0[2u * c + 1u] - uchar4(32u)));
+    const float4 w10 = float4(as_type<char4>(cw1[2u * c] - uchar4(32u)));
+    const float4 w11 = float4(as_type<char4>(cw1[2u * c + 1u] - uchar4(32u)));
+    {
+      const uint4 v = p0[c];
+      const float4 x0 = float4(as_type<bfloat4>(v.xy));
+      const float4 x1 = float4(as_type<bfloat4>(v.zw));
+      d00_lo += dot(w00, x0) + dot(w01, x1);
+      d10_lo += dot(w10, x0) + dot(w11, x1);
+    }
+    if (nr > 1u) {
+      const uint4 v = p1[c];
+      const float4 x0 = float4(as_type<bfloat4>(v.xy));
+      const float4 x1 = float4(as_type<bfloat4>(v.zw));
+      d01_lo += dot(w00, x0) + dot(w01, x1);
+      d11_lo += dot(w10, x0) + dot(w11, x1);
+    }
+  }
+  float d00_hi = 0.0f, d01_hi = 0.0f, d10_hi = 0.0f, d11_hi = 0.0f;
+#pragma unroll
+  for (uint c = 2u; c < 4u; ++c) {
+    const float4 w00 = float4(as_type<char4>(cw0[2u * c] - uchar4(32u)));
+    const float4 w01 = float4(as_type<char4>(cw0[2u * c + 1u] - uchar4(32u)));
+    const float4 w10 = float4(as_type<char4>(cw1[2u * c] - uchar4(32u)));
+    const float4 w11 = float4(as_type<char4>(cw1[2u * c + 1u] - uchar4(32u)));
+    {
+      const uint4 v = p0[c];
+      const float4 x0 = float4(as_type<bfloat4>(v.xy));
+      const float4 x1 = float4(as_type<bfloat4>(v.zw));
+      d00_hi += dot(w00, x0) + dot(w01, x1);
+      d10_hi += dot(w10, x0) + dot(w11, x1);
+    }
+    if (nr > 1u) {
+      const uint4 v = p1[c];
+      const float4 x0 = float4(as_type<bfloat4>(v.xy));
+      const float4 x1 = float4(as_type<bfloat4>(v.zw));
+      d01_hi += dot(w00, x0) + dot(w01, x1);
+      d11_hi += dot(w10, x0) + dot(w11, x1);
+    }
+  }
+  acc0[0] += fma(s00, d00_lo, s01 * d00_hi);
+  acc1[0] += fma(s10, d10_lo, s11 * d10_hi);
+  if (nr > 1u) {
+    acc0[1] += fma(s00, d01_lo, s01 * d01_hi);
+    acc1[1] += fma(s10, d11_lo, s11 * d11_hi);
+  }
+}
+
+// Hoist uchar4->float4 weight conversion once per 8-element chunk across 1..3
+// or 1..4 active rows (cuts Q5_K converts by 2-4x, scalar regs with 0 spills).
+inline void q4_u8_accum_3rows(
+    const thread uchar4 (&cw)[8],
+    float sc,
+    float bi,
+    const device bfloat* xp0,
+    const device bfloat* xp1,
+    const device bfloat* xp2,
+    uint n_rows,
+    thread float& a0,
+    thread float& a1,
+    thread float& a2) {
+  const device uint4* p0 = reinterpret_cast<const device uint4*>(xp0);
+  const device uint4* p1 = reinterpret_cast<const device uint4*>(xp1);
+  const device uint4* p2 = reinterpret_cast<const device uint4*>(xp2);
+  float d0 = 0.0f, s0 = 0.0f;
+  float d1 = 0.0f, s1 = 0.0f;
+  float d2 = 0.0f, s2 = 0.0f;
+#pragma unroll
+  for (uint c = 0u; c < 4u; ++c) {
+    const float4 w0 = float4(cw[2u * c]);
+    const float4 w1 = float4(cw[2u * c + 1u]);
+    {
+      const uint4 v = p0[c];
+      const float4 x0 = float4(as_type<bfloat4>(v.xy));
+      const float4 x1 = float4(as_type<bfloat4>(v.zw));
+      d0 += dot(w0, x0) + dot(w1, x1);
+      const float4 sx = x0 + x1;
+      s0 += (sx.x + sx.y) + (sx.z + sx.w);
+    }
+    if (n_rows > 1u) {
+      const uint4 v = p1[c];
+      const float4 x0 = float4(as_type<bfloat4>(v.xy));
+      const float4 x1 = float4(as_type<bfloat4>(v.zw));
+      d1 += dot(w0, x0) + dot(w1, x1);
+      const float4 sx = x0 + x1;
+      s1 += (sx.x + sx.y) + (sx.z + sx.w);
+    }
+    if (n_rows > 2u) {
+      const uint4 v = p2[c];
+      const float4 x0 = float4(as_type<bfloat4>(v.xy));
+      const float4 x1 = float4(as_type<bfloat4>(v.zw));
+      d2 += dot(w0, x0) + dot(w1, x1);
+      const float4 sx = x0 + x1;
+      s2 += (sx.x + sx.y) + (sx.z + sx.w);
+    }
+  }
+  a0 += fma(sc, d0, bi * s0);
+  if (n_rows > 1u) a1 += fma(sc, d1, bi * s1);
+  if (n_rows > 2u) a2 += fma(sc, d2, bi * s2);
+}
+
+inline void q4_u8_accum_4rows(
+    const thread uchar4 (&cw)[8],
+    float sc,
+    float bi,
+    const device bfloat* xp0,
+    const device bfloat* xp1,
+    const device bfloat* xp2,
+    const device bfloat* xp3,
+    uint nr,
+    thread float& a0,
+    thread float& a1,
+    thread float& a2,
+    thread float& a3) {
+  const device uint4* p0 = reinterpret_cast<const device uint4*>(xp0);
+  const device uint4* p1 = reinterpret_cast<const device uint4*>(xp1);
+  const device uint4* p2 = reinterpret_cast<const device uint4*>(xp2);
+  const device uint4* p3 = reinterpret_cast<const device uint4*>(xp3);
+  float d0 = 0.0f, s0 = 0.0f;
+  float d1 = 0.0f, s1 = 0.0f;
+  float d2 = 0.0f, s2 = 0.0f;
+  float d3 = 0.0f, s3 = 0.0f;
+#pragma unroll
+  for (uint c = 0u; c < 4u; ++c) {
+    const float4 w0 = float4(cw[2u * c]);
+    const float4 w1 = float4(cw[2u * c + 1u]);
+    {
+      const uint4 v = p0[c];
+      const float4 x0 = float4(as_type<bfloat4>(v.xy));
+      const float4 x1 = float4(as_type<bfloat4>(v.zw));
+      d0 += dot(w0, x0) + dot(w1, x1);
+      const float4 sx = x0 + x1;
+      s0 += (sx.x + sx.y) + (sx.z + sx.w);
+    }
+    if (nr > 1u) {
+      const uint4 v = p1[c];
+      const float4 x0 = float4(as_type<bfloat4>(v.xy));
+      const float4 x1 = float4(as_type<bfloat4>(v.zw));
+      d1 += dot(w0, x0) + dot(w1, x1);
+      const float4 sx = x0 + x1;
+      s1 += (sx.x + sx.y) + (sx.z + sx.w);
+    }
+    if (nr > 2u) {
+      const uint4 v = p2[c];
+      const float4 x0 = float4(as_type<bfloat4>(v.xy));
+      const float4 x1 = float4(as_type<bfloat4>(v.zw));
+      d2 += dot(w0, x0) + dot(w1, x1);
+      const float4 sx = x0 + x1;
+      s2 += (sx.x + sx.y) + (sx.z + sx.w);
+    }
+    if (nr > 3u) {
+      const uint4 v = p3[c];
+      const float4 x0 = float4(as_type<bfloat4>(v.xy));
+      const float4 x1 = float4(as_type<bfloat4>(v.zw));
+      d3 += dot(w0, x0) + dot(w1, x1);
+      const float4 sx = x0 + x1;
+      s3 += (sx.x + sx.y) + (sx.z + sx.w);
+    }
+  }
+  a0 += fma(sc, d0, bi * s0);
+  if (nr > 1u) a1 += fma(sc, d1, bi * s1);
+  if (nr > 2u) a2 += fma(sc, d2, bi * s2);
+  if (nr > 3u) a3 += fma(sc, d3, bi * s3);
+}
+
+inline void q4_u8_accum_dual_4rows(
+    const thread uchar4 (&gw)[8],
+    const thread uchar4 (&uw)[8],
+    float gs,
+    float gb,
+    float us,
+    float ub,
+    const device bfloat* xp0,
+    const device bfloat* xp1,
+    const device bfloat* xp2,
+    const device bfloat* xp3,
+    uint nr,
+    thread float (&ag)[4],
+    thread float (&au)[4]) {
+  const device uint4* p0 = reinterpret_cast<const device uint4*>(xp0);
+  const device uint4* p1 = reinterpret_cast<const device uint4*>(xp1);
+  const device uint4* p2 = reinterpret_cast<const device uint4*>(xp2);
+  const device uint4* p3 = reinterpret_cast<const device uint4*>(xp3);
+  float g0 = 0.0f, u0 = 0.0f, s0 = 0.0f;
+  float g1 = 0.0f, u1 = 0.0f, s1 = 0.0f;
+  float g2 = 0.0f, u2 = 0.0f, s2 = 0.0f;
+  float g3 = 0.0f, u3 = 0.0f, s3 = 0.0f;
+#pragma unroll
+  for (uint c = 0u; c < 4u; ++c) {
+    const float4 gw0 = float4(gw[2u * c]);
+    const float4 gw1 = float4(gw[2u * c + 1u]);
+    const float4 uw0 = float4(uw[2u * c]);
+    const float4 uw1 = float4(uw[2u * c + 1u]);
+    {
+      const uint4 v = p0[c];
+      const float4 x0 = float4(as_type<bfloat4>(v.xy));
+      const float4 x1 = float4(as_type<bfloat4>(v.zw));
+      g0 += dot(gw0, x0) + dot(gw1, x1);
+      u0 += dot(uw0, x0) + dot(uw1, x1);
+      const float4 sx = x0 + x1;
+      s0 += (sx.x + sx.y) + (sx.z + sx.w);
+    }
+    if (nr > 1u) {
+      const uint4 v = p1[c];
+      const float4 x0 = float4(as_type<bfloat4>(v.xy));
+      const float4 x1 = float4(as_type<bfloat4>(v.zw));
+      g1 += dot(gw0, x0) + dot(gw1, x1);
+      u1 += dot(uw0, x0) + dot(uw1, x1);
+      const float4 sx = x0 + x1;
+      s1 += (sx.x + sx.y) + (sx.z + sx.w);
+    }
+    if (nr > 2u) {
+      const uint4 v = p2[c];
+      const float4 x0 = float4(as_type<bfloat4>(v.xy));
+      const float4 x1 = float4(as_type<bfloat4>(v.zw));
+      g2 += dot(gw0, x0) + dot(gw1, x1);
+      u2 += dot(uw0, x0) + dot(uw1, x1);
+      const float4 sx = x0 + x1;
+      s2 += (sx.x + sx.y) + (sx.z + sx.w);
+    }
+    if (nr > 3u) {
+      const uint4 v = p3[c];
+      const float4 x0 = float4(as_type<bfloat4>(v.xy));
+      const float4 x1 = float4(as_type<bfloat4>(v.zw));
+      g3 += dot(gw0, x0) + dot(gw1, x1);
+      u3 += dot(uw0, x0) + dot(uw1, x1);
+      const float4 sx = x0 + x1;
+      s3 += (sx.x + sx.y) + (sx.z + sx.w);
+    }
+  }
+  ag[0] += fma(gs, g0, gb * s0);
+  au[0] += fma(us, u0, ub * s0);
+  if (nr > 1u) {
+    ag[1] += fma(gs, g1, gb * s1);
+    au[1] += fma(us, u1, ub * s1);
+  }
+  if (nr > 2u) {
+    ag[2] += fma(gs, g2, gb * s2);
+    au[2] += fma(us, u2, ub * s2);
+  }
+  if (nr > 3u) {
+    ag[3] += fma(gs, g3, gb * s3);
+    au[3] += fma(us, u3, ub * s3);
+  }
+}
+
+inline void q4_u8_accum_dual_2rows(
+    const thread uchar4 (&cw0)[8],
+    const thread uchar4 (&cw1)[8],
+    float sc0,
+    float bi0,
+    float sc1,
+    float bi1,
+    const device bfloat* xp0,
+    const device bfloat* xp1,
+    uint nr,
+    thread float (&acc0)[2],
+    thread float (&acc1)[2]) {
+  const device uint4* p0 = reinterpret_cast<const device uint4*>(xp0);
+  const device uint4* p1 = reinterpret_cast<const device uint4*>(xp1);
+  float d00 = 0.0f, d10 = 0.0f, s0 = 0.0f;
+  float d01 = 0.0f, d11 = 0.0f, s1 = 0.0f;
+#pragma unroll
+  for (uint c = 0u; c < 4u; ++c) {
+    const float4 w00 = float4(cw0[2u * c]);
+    const float4 w01 = float4(cw0[2u * c + 1u]);
+    const float4 w10 = float4(cw1[2u * c]);
+    const float4 w11 = float4(cw1[2u * c + 1u]);
+    {
+      const uint4 v = p0[c];
+      const float4 x0 = float4(as_type<bfloat4>(v.xy));
+      const float4 x1 = float4(as_type<bfloat4>(v.zw));
+      d00 += dot(w00, x0) + dot(w01, x1);
+      d10 += dot(w10, x0) + dot(w11, x1);
+      const float4 sx = x0 + x1;
+      s0 += (sx.x + sx.y) + (sx.z + sx.w);
+    }
+    if (nr > 1u) {
+      const uint4 v = p1[c];
+      const float4 x0 = float4(as_type<bfloat4>(v.xy));
+      const float4 x1 = float4(as_type<bfloat4>(v.zw));
+      d01 += dot(w00, x0) + dot(w01, x1);
+      d11 += dot(w10, x0) + dot(w11, x1);
+      const float4 sx = x0 + x1;
+      s1 += (sx.x + sx.y) + (sx.z + sx.w);
+    }
+  }
+  acc0[0] += fma(sc0, d00, bi0 * s0);
+  acc1[0] += fma(sc1, d10, bi1 * s0);
+  if (nr > 1u) {
+    acc0[1] += fma(sc0, d01, bi0 * s1);
+    acc1[1] += fma(sc1, d11, bi1 * s1);
+  }
+}
+
+// Hoist Q4_K nibble unpack (`& 0x0F0F0F0Fu`, `>> 4u`, uchar4->float4) once per
+// 8-element word across 1..3 or 1..4 active rows (scalar regs, 0 stack spills).
+inline void q4_q4_accum_3rows(
+    uint4 packed,
+    float sc,
+    float bi,
+    const device bfloat* xp0,
+    const device bfloat* xp1,
+    const device bfloat* xp2,
+    uint n_rows,
+    thread float& a0,
+    thread float& a1,
+    thread float& a2) {
+  const device uint4* p0 = reinterpret_cast<const device uint4*>(xp0);
+  const device uint4* p1 = reinterpret_cast<const device uint4*>(xp1);
+  const device uint4* p2 = reinterpret_cast<const device uint4*>(xp2);
+  float d0 = 0.0f, s0 = 0.0f;
+  float d1 = 0.0f, s1 = 0.0f;
+  float d2 = 0.0f, s2 = 0.0f;
+#pragma unroll
+  for (uint c = 0u; c < 4u; ++c) {
+    const uint pv = packed[c];
+    const float4 we = float4(as_type<uchar4>(pv & 0x0F0F0F0Fu));
+    const float4 wo = float4(as_type<uchar4>((pv >> 4u) & 0x0F0F0F0Fu));
+    {
+      const uint4 v = p0[c];
+      const bfloat4 b0 = as_type<bfloat4>(v.xy);
+      const bfloat4 b1 = as_type<bfloat4>(v.zw);
+      const float4 xe = float4(b0.x, b0.z, b1.x, b1.z);
+      const float4 xo = float4(b0.y, b0.w, b1.y, b1.w);
+      d0 += dot(we, xe) + dot(wo, xo);
+      const float4 sx = xe + xo;
+      s0 += (sx.x + sx.y) + (sx.z + sx.w);
+    }
+    if (n_rows > 1u) {
+      const uint4 v = p1[c];
+      const bfloat4 b0 = as_type<bfloat4>(v.xy);
+      const bfloat4 b1 = as_type<bfloat4>(v.zw);
+      const float4 xe = float4(b0.x, b0.z, b1.x, b1.z);
+      const float4 xo = float4(b0.y, b0.w, b1.y, b1.w);
+      d1 += dot(we, xe) + dot(wo, xo);
+      const float4 sx = xe + xo;
+      s1 += (sx.x + sx.y) + (sx.z + sx.w);
+    }
+    if (n_rows > 2u) {
+      const uint4 v = p2[c];
+      const bfloat4 b0 = as_type<bfloat4>(v.xy);
+      const bfloat4 b1 = as_type<bfloat4>(v.zw);
+      const float4 xe = float4(b0.x, b0.z, b1.x, b1.z);
+      const float4 xo = float4(b0.y, b0.w, b1.y, b1.w);
+      d2 += dot(we, xe) + dot(wo, xo);
+      const float4 sx = xe + xo;
+      s2 += (sx.x + sx.y) + (sx.z + sx.w);
+    }
+  }
+  a0 += fma(sc, d0, bi * s0);
+  if (n_rows > 1u) a1 += fma(sc, d1, bi * s1);
+  if (n_rows > 2u) a2 += fma(sc, d2, bi * s2);
+}
+
+inline void q4_q4_accum_4rows(
+    uint4 packed,
+    float sc,
+    float bi,
+    const device bfloat* xp0,
+    const device bfloat* xp1,
+    const device bfloat* xp2,
+    const device bfloat* xp3,
+    uint nr,
+    thread float& a0,
+    thread float& a1,
+    thread float& a2,
+    thread float& a3) {
+  const device uint4* p0 = reinterpret_cast<const device uint4*>(xp0);
+  const device uint4* p1 = reinterpret_cast<const device uint4*>(xp1);
+  const device uint4* p2 = reinterpret_cast<const device uint4*>(xp2);
+  const device uint4* p3 = reinterpret_cast<const device uint4*>(xp3);
+  float d0 = 0.0f, s0 = 0.0f;
+  float d1 = 0.0f, s1 = 0.0f;
+  float d2 = 0.0f, s2 = 0.0f;
+  float d3 = 0.0f, s3 = 0.0f;
+#pragma unroll
+  for (uint c = 0u; c < 4u; ++c) {
+    const uint pv = packed[c];
+    const float4 we = float4(as_type<uchar4>(pv & 0x0F0F0F0Fu));
+    const float4 wo = float4(as_type<uchar4>((pv >> 4u) & 0x0F0F0F0Fu));
+    {
+      const uint4 v = p0[c];
+      const bfloat4 b0 = as_type<bfloat4>(v.xy);
+      const bfloat4 b1 = as_type<bfloat4>(v.zw);
+      const float4 xe = float4(b0.x, b0.z, b1.x, b1.z);
+      const float4 xo = float4(b0.y, b0.w, b1.y, b1.w);
+      d0 += dot(we, xe) + dot(wo, xo);
+      const float4 sx = xe + xo;
+      s0 += (sx.x + sx.y) + (sx.z + sx.w);
+    }
+    if (nr > 1u) {
+      const uint4 v = p1[c];
+      const bfloat4 b0 = as_type<bfloat4>(v.xy);
+      const bfloat4 b1 = as_type<bfloat4>(v.zw);
+      const float4 xe = float4(b0.x, b0.z, b1.x, b1.z);
+      const float4 xo = float4(b0.y, b0.w, b1.y, b1.w);
+      d1 += dot(we, xe) + dot(wo, xo);
+      const float4 sx = xe + xo;
+      s1 += (sx.x + sx.y) + (sx.z + sx.w);
+    }
+    if (nr > 2u) {
+      const uint4 v = p2[c];
+      const bfloat4 b0 = as_type<bfloat4>(v.xy);
+      const bfloat4 b1 = as_type<bfloat4>(v.zw);
+      const float4 xe = float4(b0.x, b0.z, b1.x, b1.z);
+      const float4 xo = float4(b0.y, b0.w, b1.y, b1.w);
+      d2 += dot(we, xe) + dot(wo, xo);
+      const float4 sx = xe + xo;
+      s2 += (sx.x + sx.y) + (sx.z + sx.w);
+    }
+    if (nr > 3u) {
+      const uint4 v = p3[c];
+      const bfloat4 b0 = as_type<bfloat4>(v.xy);
+      const bfloat4 b1 = as_type<bfloat4>(v.zw);
+      const float4 xe = float4(b0.x, b0.z, b1.x, b1.z);
+      const float4 xo = float4(b0.y, b0.w, b1.y, b1.w);
+      d3 += dot(we, xe) + dot(wo, xo);
+      const float4 sx = xe + xo;
+      s3 += (sx.x + sx.y) + (sx.z + sx.w);
+    }
+  }
+  a0 += fma(sc, d0, bi * s0);
+  if (nr > 1u) a1 += fma(sc, d1, bi * s1);
+  if (nr > 2u) a2 += fma(sc, d2, bi * s2);
+  if (nr > 3u) a3 += fma(sc, d3, bi * s3);
 }
 
 inline uchar4 q4_unpack_q6_4(uint bits24) {
@@ -1628,31 +2318,11 @@ inline void qwen4_moe_nax_gu_unified_run(
           const uint k0 = g << 5u;
           if constexpr (GateBits == 4) {
             const uint4 gp = reinterpret_cast<device const uint4*>(rw_base)[w_elem];
-            float4 xe[4], xo[4];
-            float xsum = q4_load_bf16_32_eo(xp0 + k0, xe, xo);
-            a0 += fma(sc, q4_dot_q4_32_eo(gp, xe, xo), bi * xsum);
-            if (n_rows > 1u) {
-              xsum = q4_load_bf16_32_eo(xp1 + k0, xe, xo);
-              a1 += fma(sc, q4_dot_q4_32_eo(gp, xe, xo), bi * xsum);
-            }
-            if (n_rows > 2u) {
-              xsum = q4_load_bf16_32_eo(xp2 + k0, xe, xo);
-              a2 += fma(sc, q4_dot_q4_32_eo(gp, xe, xo), bi * xsum);
-            }
+            q4_q4_accum_3rows(gp, sc, bi, xp0 + k0, xp1 + k0, xp2 + k0, n_rows, a0, a1, a2);
           } else {
             uchar4 cw[8];
             moe_decode_q5_32_regs(rw_base + w_elem * 5ul, cw);
-            float4 x0[4], x1[4];
-            moe_load_bf16_32(xp0 + k0, x0, x1);
-            a0 += fma(sc, q4_dot_u8_32_regs(cw, x0, x1), bi * q4_sum_bf16_32(x0, x1));
-            if (n_rows > 1u) {
-              moe_load_bf16_32(xp1 + k0, x0, x1);
-              a1 += fma(sc, q4_dot_u8_32_regs(cw, x0, x1), bi * q4_sum_bf16_32(x0, x1));
-            }
-            if (n_rows > 2u) {
-              moe_load_bf16_32(xp2 + k0, x0, x1);
-              a2 += fma(sc, q4_dot_u8_32_regs(cw, x0, x1), bi * q4_sum_bf16_32(x0, x1));
-            }
+            q4_u8_accum_3rows(cw, sc, bi, xp0 + k0, xp1 + k0, xp2 + k0, n_rows, a0, a1, a2);
           }
         }
       }
@@ -1714,31 +2384,11 @@ inline void qwen4_moe_nax_gu_unified_run(
               const uint k0 = g << 5u;
               if constexpr (GateBits == 4) {
                 const uint4 gp = *reinterpret_cast<device const uint4*>(w_row + ulong(g) * 4ul);
-                float4 xe[4], xo[4];
-                float xsum = q4_load_bf16_32_eo(xp0 + k0, xe, xo);
-                a0 += fma(sc, q4_dot_q4_32_eo(gp, xe, xo), bi * xsum);
-                if (n_rows > 1u) {
-                  xsum = q4_load_bf16_32_eo(xp1 + k0, xe, xo);
-                  a1 += fma(sc, q4_dot_q4_32_eo(gp, xe, xo), bi * xsum);
-                }
-                if (n_rows > 2u) {
-                  xsum = q4_load_bf16_32_eo(xp2 + k0, xe, xo);
-                  a2 += fma(sc, q4_dot_q4_32_eo(gp, xe, xo), bi * xsum);
-                }
+                q4_q4_accum_3rows(gp, sc, bi, xp0 + k0, xp1 + k0, xp2 + k0, n_rows, a0, a1, a2);
               } else {
                 uchar4 cw[8];
                 moe_decode_q5_32_regs(w_row + ulong(g) * 5ul, cw);
-                float4 x0[4], x1[4];
-                moe_load_bf16_32(xp0 + k0, x0, x1);
-                a0 += fma(sc, q4_dot_u8_32_regs(cw, x0, x1), bi * q4_sum_bf16_32(x0, x1));
-                if (n_rows > 1u) {
-                  moe_load_bf16_32(xp1 + k0, x0, x1);
-                  a1 += fma(sc, q4_dot_u8_32_regs(cw, x0, x1), bi * q4_sum_bf16_32(x0, x1));
-                }
-                if (n_rows > 2u) {
-                  moe_load_bf16_32(xp2 + k0, x0, x1);
-                  a2 += fma(sc, q4_dot_u8_32_regs(cw, x0, x1), bi * q4_sum_bf16_32(x0, x1));
-                }
+                q4_u8_accum_3rows(cw, sc, bi, xp0 + k0, xp1 + k0, xp2 + k0, n_rows, a0, a1, a2);
               }
             }
           }
@@ -2109,34 +2759,7 @@ inline void qwen4_moe_nax_gu_q6k_unified_run(
           uchar4 cw[8];
           q4_unpack_q6_32(rw_u2[woff], rw_u2[woff + 1ul], rw_u2[woff + 2ul], cw);
           const uint k0 = g << 5u;
-          float4 x0[4], x1[4];
-          moe_load_bf16_32(xp0 + k0, x0, x1);
-          {
-            const float d_lo = (dot(float4(cw[0]), x0[0]) + dot(float4(cw[1]), x0[1])) +
-                               (dot(float4(cw[2]), x0[2]) + dot(float4(cw[3]), x0[3]));
-            const float d_hi = (dot(float4(cw[4]), x1[0]) + dot(float4(cw[5]), x1[1])) +
-                               (dot(float4(cw[6]), x1[2]) + dot(float4(cw[7]), x1[3]));
-            a0 += fma(sc0, d_lo - 32.0f * q4_sum_bf16_16(x0),
-                      sc1 * (d_hi - 32.0f * q4_sum_bf16_16(x1)));
-          }
-          if (n_rows > 1u) {
-            moe_load_bf16_32(xp1 + k0, x0, x1);
-            const float d_lo = (dot(float4(cw[0]), x0[0]) + dot(float4(cw[1]), x0[1])) +
-                               (dot(float4(cw[2]), x0[2]) + dot(float4(cw[3]), x0[3]));
-            const float d_hi = (dot(float4(cw[4]), x1[0]) + dot(float4(cw[5]), x1[1])) +
-                               (dot(float4(cw[6]), x1[2]) + dot(float4(cw[7]), x1[3]));
-            a1 += fma(sc0, d_lo - 32.0f * q4_sum_bf16_16(x0),
-                      sc1 * (d_hi - 32.0f * q4_sum_bf16_16(x1)));
-          }
-          if (n_rows > 2u) {
-            moe_load_bf16_32(xp2 + k0, x0, x1);
-            const float d_lo = (dot(float4(cw[0]), x0[0]) + dot(float4(cw[1]), x0[1])) +
-                               (dot(float4(cw[2]), x0[2]) + dot(float4(cw[3]), x0[3]));
-            const float d_hi = (dot(float4(cw[4]), x1[0]) + dot(float4(cw[5]), x1[1])) +
-                               (dot(float4(cw[6]), x1[2]) + dot(float4(cw[7]), x1[3]));
-            a2 += fma(sc0, d_lo - 32.0f * q4_sum_bf16_16(x0),
-                      sc1 * (d_hi - 32.0f * q4_sum_bf16_16(x1)));
-          }
+          q4_q6_accum_3rows(cw, sc0, sc1, xp0 + k0, xp1 + k0, xp2 + k0, n_rows, a0, a1, a2);
         }
       }
       part_f32[sg * kRowBuf + lane] = a0;
@@ -2196,34 +2819,7 @@ inline void qwen4_moe_nax_gu_q6k_unified_run(
               uchar4 cw[8];
               q4_unpack_q6_32(w2[0], w2[1], w2[2], cw);
               const uint k0 = g << 5u;
-              float4 x0[4], x1[4];
-              moe_load_bf16_32(xp0 + k0, x0, x1);
-              {
-                const float d_lo = (dot(float4(cw[0]), x0[0]) + dot(float4(cw[1]), x0[1])) +
-                                   (dot(float4(cw[2]), x0[2]) + dot(float4(cw[3]), x0[3]));
-                const float d_hi = (dot(float4(cw[4]), x1[0]) + dot(float4(cw[5]), x1[1])) +
-                                   (dot(float4(cw[6]), x1[2]) + dot(float4(cw[7]), x1[3]));
-                a0 += fma(sc0, d_lo - 32.0f * q4_sum_bf16_16(x0),
-                          sc1 * (d_hi - 32.0f * q4_sum_bf16_16(x1)));
-              }
-              if (n_rows > 1u) {
-                moe_load_bf16_32(xp1 + k0, x0, x1);
-                const float d_lo = (dot(float4(cw[0]), x0[0]) + dot(float4(cw[1]), x0[1])) +
-                                   (dot(float4(cw[2]), x0[2]) + dot(float4(cw[3]), x0[3]));
-                const float d_hi = (dot(float4(cw[4]), x1[0]) + dot(float4(cw[5]), x1[1])) +
-                                   (dot(float4(cw[6]), x1[2]) + dot(float4(cw[7]), x1[3]));
-                a1 += fma(sc0, d_lo - 32.0f * q4_sum_bf16_16(x0),
-                          sc1 * (d_hi - 32.0f * q4_sum_bf16_16(x1)));
-              }
-              if (n_rows > 2u) {
-                moe_load_bf16_32(xp2 + k0, x0, x1);
-                const float d_lo = (dot(float4(cw[0]), x0[0]) + dot(float4(cw[1]), x0[1])) +
-                                   (dot(float4(cw[2]), x0[2]) + dot(float4(cw[3]), x0[3]));
-                const float d_hi = (dot(float4(cw[4]), x1[0]) + dot(float4(cw[5]), x1[1])) +
-                                   (dot(float4(cw[6]), x1[2]) + dot(float4(cw[7]), x1[3]));
-                a2 += fma(sc0, d_lo - 32.0f * q4_sum_bf16_16(x0),
-                          sc1 * (d_hi - 32.0f * q4_sum_bf16_16(x1)));
-              }
+              q4_q6_accum_3rows(cw, sc0, sc1, xp0 + k0, xp1 + k0, xp2 + k0, n_rows, a0, a1, a2);
             }
           }
         }
@@ -2566,17 +3162,7 @@ inline void qwen4_moe_nax_dn_unified_run(
             if constexpr (DownBits == 5) {
               uchar4 cw[8];
               moe_decode_q5_32_regs(w_row + ulong(g) * 5ul, cw);
-              float4 x0[4], x1[4];
-              moe_load_bf16_32(x0_row + k0, x0, x1);
-              a0 += fma(sc, q4_dot_u8_32_regs(cw, x0, x1), bi * q4_sum_bf16_32(x0, x1));
-              if (n_rows > 1u) {
-                moe_load_bf16_32(x1_row + k0, x0, x1);
-                a1 += fma(sc, q4_dot_u8_32_regs(cw, x0, x1), bi * q4_sum_bf16_32(x0, x1));
-              }
-              if (n_rows > 2u) {
-                moe_load_bf16_32(x2_row + k0, x0, x1);
-                a2 += fma(sc, q4_dot_u8_32_regs(cw, x0, x1), bi * q4_sum_bf16_32(x0, x1));
-              }
+              q4_u8_accum_3rows(cw, sc, bi, x0_row + k0, x1_row + k0, x2_row + k0, n_rows, a0, a1, a2);
             } else {
               const device uint4* w_u4 = reinterpret_cast<device const uint4*>(w_row);
               const uint4 p0 = w_u4[g * 2u];
@@ -2915,33 +3501,13 @@ inline void qwen4_moe_nax_dn_kquant_unified_run(
             const float sc = float(sb_dm.x) * float(sm.x);
             const float bi = -(float(sb_dm.y) * float(sm.y));
             const uint4 gp = reinterpret_cast<device const uint4*>(rd_w)[w_elem];
-            float4 xe[4], xo[4];
-            float xsum = q4_load_bf16_32_eo(x0_row + k0, xe, xo);
-            a0 += fma(sc, q4_dot_q4_32_eo(gp, xe, xo), bi * xsum);
-            if (n_rows > 1u) {
-              xsum = q4_load_bf16_32_eo(x1_row + k0, xe, xo);
-              a1 += fma(sc, q4_dot_q4_32_eo(gp, xe, xo), bi * xsum);
-            }
-            if (n_rows > 2u) {
-              xsum = q4_load_bf16_32_eo(x2_row + k0, xe, xo);
-              a2 += fma(sc, q4_dot_q4_32_eo(gp, xe, xo), bi * xsum);
-            }
+            q4_q4_accum_3rows(gp, sc, bi, x0_row + k0, x1_row + k0, x2_row + k0, n_rows, a0, a1, a2);
           } else if constexpr (DownBits == 5) {
             const float sc = float(sb_dm.x) * float(sm.x);
             const float bi = -(float(sb_dm.y) * float(sm.y));
             uchar4 cw[8];
             moe_decode_q5_32_regs(rd_w + w_elem * 5ul, cw);
-            float4 x0[4], x1[4];
-            moe_load_bf16_32(x0_row + k0, x0, x1);
-            a0 += fma(sc, q4_dot_u8_32_regs(cw, x0, x1), bi * q4_sum_bf16_32(x0, x1));
-            if (n_rows > 1u) {
-              moe_load_bf16_32(x1_row + k0, x0, x1);
-              a1 += fma(sc, q4_dot_u8_32_regs(cw, x0, x1), bi * q4_sum_bf16_32(x0, x1));
-            }
-            if (n_rows > 2u) {
-              moe_load_bf16_32(x2_row + k0, x0, x1);
-              a2 += fma(sc, q4_dot_u8_32_regs(cw, x0, x1), bi * q4_sum_bf16_32(x0, x1));
-            }
+            q4_u8_accum_3rows(cw, sc, bi, x0_row + k0, x1_row + k0, x2_row + k0, n_rows, a0, a1, a2);
           } else {
             const float sc0 = sb_df * float(as_type<char>(sm.x));
             const float sc1 = sb_df * float(as_type<char>(sm.y));
@@ -2949,34 +3515,8 @@ inline void qwen4_moe_nax_dn_kquant_unified_run(
             const ulong woff = w_elem * 3ul;
             uchar4 cw[8];
             q4_unpack_q6_32(w2[woff], w2[woff + 1ul], w2[woff + 2ul], cw);
-            float4 x0[4], x1[4];
-            moe_load_bf16_32(x0_row + k0, x0, x1);
-            {
-              const float d_lo = (dot(float4(cw[0]), x0[0]) + dot(float4(cw[1]), x0[1])) +
-                                 (dot(float4(cw[2]), x0[2]) + dot(float4(cw[3]), x0[3]));
-              const float d_hi = (dot(float4(cw[4]), x1[0]) + dot(float4(cw[5]), x1[1])) +
-                                 (dot(float4(cw[6]), x1[2]) + dot(float4(cw[7]), x1[3]));
-              a0 += fma(sc0, d_lo - 32.0f * q4_sum_bf16_16(x0),
-                        sc1 * (d_hi - 32.0f * q4_sum_bf16_16(x1)));
-            }
-            if (n_rows > 1u) {
-              moe_load_bf16_32(x1_row + k0, x0, x1);
-              const float d_lo = (dot(float4(cw[0]), x0[0]) + dot(float4(cw[1]), x0[1])) +
-                                 (dot(float4(cw[2]), x0[2]) + dot(float4(cw[3]), x0[3]));
-              const float d_hi = (dot(float4(cw[4]), x1[0]) + dot(float4(cw[5]), x1[1])) +
-                                 (dot(float4(cw[6]), x1[2]) + dot(float4(cw[7]), x1[3]));
-              a1 += fma(sc0, d_lo - 32.0f * q4_sum_bf16_16(x0),
-                        sc1 * (d_hi - 32.0f * q4_sum_bf16_16(x1)));
-            }
-            if (n_rows > 2u) {
-              moe_load_bf16_32(x2_row + k0, x0, x1);
-              const float d_lo = (dot(float4(cw[0]), x0[0]) + dot(float4(cw[1]), x0[1])) +
-                                 (dot(float4(cw[2]), x0[2]) + dot(float4(cw[3]), x0[3]));
-              const float d_hi = (dot(float4(cw[4]), x1[0]) + dot(float4(cw[5]), x1[1])) +
-                                 (dot(float4(cw[6]), x1[2]) + dot(float4(cw[7]), x1[3]));
-              a2 += fma(sc0, d_lo - 32.0f * q4_sum_bf16_16(x0),
-                        sc1 * (d_hi - 32.0f * q4_sum_bf16_16(x1)));
-            }
+            q4_q6_accum_3rows(
+                cw, sc0, sc1, x0_row + k0, x1_row + k0, x2_row + k0, n_rows, a0, a1, a2);
           }
         }
       }
@@ -3032,34 +3572,8 @@ inline void qwen4_moe_nax_dn_kquant_unified_run(
                     reinterpret_cast<device const uint2*>(w_row + ulong(g) * 6ul);
                 uchar4 cw[8];
                 q4_unpack_q6_32(w2[0], w2[1], w2[2], cw);
-                float4 x0[4], x1[4];
-                moe_load_bf16_32(x0_row + k0, x0, x1);
-                {
-                  const float d_lo = (dot(float4(cw[0]), x0[0]) + dot(float4(cw[1]), x0[1])) +
-                                     (dot(float4(cw[2]), x0[2]) + dot(float4(cw[3]), x0[3]));
-                  const float d_hi = (dot(float4(cw[4]), x1[0]) + dot(float4(cw[5]), x1[1])) +
-                                     (dot(float4(cw[6]), x1[2]) + dot(float4(cw[7]), x1[3]));
-                  a0 += fma(sc0, d_lo - 32.0f * q4_sum_bf16_16(x0),
-                            sc1 * (d_hi - 32.0f * q4_sum_bf16_16(x1)));
-                }
-                if (n_rows > 1u) {
-                  moe_load_bf16_32(x1_row + k0, x0, x1);
-                  const float d_lo = (dot(float4(cw[0]), x0[0]) + dot(float4(cw[1]), x0[1])) +
-                                     (dot(float4(cw[2]), x0[2]) + dot(float4(cw[3]), x0[3]));
-                  const float d_hi = (dot(float4(cw[4]), x1[0]) + dot(float4(cw[5]), x1[1])) +
-                                     (dot(float4(cw[6]), x1[2]) + dot(float4(cw[7]), x1[3]));
-                  a1 += fma(sc0, d_lo - 32.0f * q4_sum_bf16_16(x0),
-                            sc1 * (d_hi - 32.0f * q4_sum_bf16_16(x1)));
-                }
-                if (n_rows > 2u) {
-                  moe_load_bf16_32(x2_row + k0, x0, x1);
-                  const float d_lo = (dot(float4(cw[0]), x0[0]) + dot(float4(cw[1]), x0[1])) +
-                                     (dot(float4(cw[2]), x0[2]) + dot(float4(cw[3]), x0[3]));
-                  const float d_hi = (dot(float4(cw[4]), x1[0]) + dot(float4(cw[5]), x1[1])) +
-                                     (dot(float4(cw[6]), x1[2]) + dot(float4(cw[7]), x1[3]));
-                  a2 += fma(sc0, d_lo - 32.0f * q4_sum_bf16_16(x0),
-                            sc1 * (d_hi - 32.0f * q4_sum_bf16_16(x1)));
-                }
+                q4_q6_accum_3rows(
+                    cw, sc0, sc1, x0_row + k0, x1_row + k0, x2_row + k0, n_rows, a0, a1, a2);
               } else {
                 const half2 dm = reinterpret_cast<device const half2*>(rd_b)[
                     row_idx * ulong(n_super) + ulong(sb)];
@@ -3068,31 +3582,13 @@ inline void qwen4_moe_nax_dn_kquant_unified_run(
                 const float bi = -(float(dm.y) * float(sm.y));
                 if constexpr (DownBits == 4) {
                   const uint4 gp = *reinterpret_cast<device const uint4*>(w_row + ulong(g) * 4ul);
-                  float4 xe[4], xo[4];
-                  float xsum = q4_load_bf16_32_eo(x0_row + k0, xe, xo);
-                  a0 += fma(sc, q4_dot_q4_32_eo(gp, xe, xo), bi * xsum);
-                  if (n_rows > 1u) {
-                    xsum = q4_load_bf16_32_eo(x1_row + k0, xe, xo);
-                    a1 += fma(sc, q4_dot_q4_32_eo(gp, xe, xo), bi * xsum);
-                  }
-                  if (n_rows > 2u) {
-                    xsum = q4_load_bf16_32_eo(x2_row + k0, xe, xo);
-                    a2 += fma(sc, q4_dot_q4_32_eo(gp, xe, xo), bi * xsum);
-                  }
+                  q4_q4_accum_3rows(
+                      gp, sc, bi, x0_row + k0, x1_row + k0, x2_row + k0, n_rows, a0, a1, a2);
                 } else {
                   uchar4 cw[8];
                   moe_decode_q5_32_regs(w_row + ulong(g) * 5ul, cw);
-                  float4 x0[4], x1[4];
-                  moe_load_bf16_32(x0_row + k0, x0, x1);
-                  a0 += fma(sc, q4_dot_u8_32_regs(cw, x0, x1), bi * q4_sum_bf16_32(x0, x1));
-                  if (n_rows > 1u) {
-                    moe_load_bf16_32(x1_row + k0, x0, x1);
-                    a1 += fma(sc, q4_dot_u8_32_regs(cw, x0, x1), bi * q4_sum_bf16_32(x0, x1));
-                  }
-                  if (n_rows > 2u) {
-                    moe_load_bf16_32(x2_row + k0, x0, x1);
-                    a2 += fma(sc, q4_dot_u8_32_regs(cw, x0, x1), bi * q4_sum_bf16_32(x0, x1));
-                  }
+                  q4_u8_accum_3rows(
+                      cw, sc, bi, x0_row + k0, x1_row + k0, x2_row + k0, n_rows, a0, a1, a2);
                 }
               }
             }
@@ -3797,25 +4293,11 @@ inline void qwen4_moe_col_gu_fast_vec_run(
           const float usc1 = udf * float(as_type<char>(usc_u.y));
           float4 x0[4], x1[4];
           moe_load_bf16_32(x + (g << 5u), x0, x1);
-          const float xsum_lo = q4_sum_bf16_16(x0);
-          const float xsum_hi = q4_sum_bf16_16(x1);
           uchar4 cw[8];
           q4_unpack_q6_32(gp0, gp1, gp2, cw);
-          {
-            const float d_lo = (dot(float4(cw[0]), x0[0]) + dot(float4(cw[1]), x0[1])) +
-                               (dot(float4(cw[2]), x0[2]) + dot(float4(cw[3]), x0[3]));
-            const float d_hi = (dot(float4(cw[4]), x1[0]) + dot(float4(cw[5]), x1[1])) +
-                               (dot(float4(cw[6]), x1[2]) + dot(float4(cw[7]), x1[3]));
-            ag += fma(gsc0, d_lo - 32.0f * xsum_lo, gsc1 * (d_hi - 32.0f * xsum_hi));
-          }
+          ag += fma(gsc0, q4_dot_q6_16_signed(cw, x0), gsc1 * q4_dot_q6_16_signed(cw + 4, x1));
           q4_unpack_q6_32(up0, up1, up2, cw);
-          {
-            const float d_lo = (dot(float4(cw[0]), x0[0]) + dot(float4(cw[1]), x0[1])) +
-                               (dot(float4(cw[2]), x0[2]) + dot(float4(cw[3]), x0[3]));
-            const float d_hi = (dot(float4(cw[4]), x1[0]) + dot(float4(cw[5]), x1[1])) +
-                               (dot(float4(cw[6]), x1[2]) + dot(float4(cw[7]), x1[3]));
-            au += fma(usc0, d_lo - 32.0f * xsum_lo, usc1 * (d_hi - 32.0f * xsum_hi));
-          }
+          au += fma(usc0, q4_dot_q6_16_signed(cw, x0), usc1 * q4_dot_q6_16_signed(cw + 4, x1));
         }
       }
     }
@@ -3917,13 +4399,9 @@ inline void qwen4_moe_col_gu_fast_vec_run(
           const float gs = float(gdm.x) * float(gsm.x), gb = -(float(gdm.y) * float(gsm.y));
           const float us = float(udm.x) * float(usm.x), ub = -(float(udm.y) * float(usm.y));
           const uint k0 = g << 5u;
-          for (uint i = 0u; i < nr; ++i) {
-            float4 x0[4], x1[4];
-            moe_load_bf16_32(xps[i] + k0, x0, x1);
-            const float xsum = q4_sum_bf16_32(x0, x1);
-            ag[i] += fma(gs, q4_dot_u8_32_regs(gw, x0, x1), gb * xsum);
-            au[i] += fma(us, q4_dot_u8_32_regs(uw, x0, x1), ub * xsum);
-          }
+          q4_u8_accum_dual_4rows(
+              gw, uw, gs, gb, us, ub,
+              xps[0] + k0, xps[1] + k0, xps[2] + k0, xps[3] + k0, nr, ag, au);
         }
       } else {
         const device uint2* gw_u2 = reinterpret_cast<device const uint2*>(gw_row);
@@ -3943,22 +4421,9 @@ inline void qwen4_moe_col_gu_fast_vec_run(
           const float usc0 = udf * float(as_type<char>(usc_u.x));
           const float usc1 = udf * float(as_type<char>(usc_u.y));
           const uint k0 = g << 5u;
-          for (uint i = 0u; i < nr; ++i) {
-            float4 x0[4], x1[4];
-            moe_load_bf16_32(xps[i] + k0, x0, x1);
-            const float xsum_lo = q4_sum_bf16_16(x0);
-            const float xsum_hi = q4_sum_bf16_16(x1);
-            const float gd_lo = (dot(float4(gw[0]), x0[0]) + dot(float4(gw[1]), x0[1])) +
-                                (dot(float4(gw[2]), x0[2]) + dot(float4(gw[3]), x0[3]));
-            const float gd_hi = (dot(float4(gw[4]), x1[0]) + dot(float4(gw[5]), x1[1])) +
-                                (dot(float4(gw[6]), x1[2]) + dot(float4(gw[7]), x1[3]));
-            const float ud_lo = (dot(float4(uw[0]), x0[0]) + dot(float4(uw[1]), x0[1])) +
-                                (dot(float4(uw[2]), x0[2]) + dot(float4(uw[3]), x0[3]));
-            const float ud_hi = (dot(float4(uw[4]), x1[0]) + dot(float4(uw[5]), x1[1])) +
-                                (dot(float4(uw[6]), x1[2]) + dot(float4(uw[7]), x1[3]));
-            ag[i] += fma(gsc0, gd_lo - 32.0f * xsum_lo, gsc1 * (gd_hi - 32.0f * xsum_hi));
-            au[i] += fma(usc0, ud_lo - 32.0f * xsum_lo, usc1 * (ud_hi - 32.0f * xsum_hi));
-          }
+          q4_q6_accum_dual_4rows(
+              gw, uw, gsc0, gsc1, usc0, usc1,
+              xps[0] + k0, xps[1] + k0, xps[2] + k0, xps[3] + k0, nr, ag, au);
         }
       }
     }
@@ -4198,25 +4663,11 @@ inline void qwen4_moe_col_gu_t64_run(
         const float usc1 = u_df * float(as_type<char>(usm.y));
         float4 x0[4], x1[4];
         moe_load_bf16_32(x + k0, x0, x1);
-        const float xsum_lo = q4_sum_bf16_16(x0);
-        const float xsum_hi = q4_sum_bf16_16(x1);
         uchar4 cw[8];
         q4_unpack_q6_32(gp0, gp1, gp2, cw);
-        {
-          const float d_lo = (dot(float4(cw[0]), x0[0]) + dot(float4(cw[1]), x0[1])) +
-                             (dot(float4(cw[2]), x0[2]) + dot(float4(cw[3]), x0[3]));
-          const float d_hi = (dot(float4(cw[4]), x1[0]) + dot(float4(cw[5]), x1[1])) +
-                             (dot(float4(cw[6]), x1[2]) + dot(float4(cw[7]), x1[3]));
-          ag += fma(gsc0, d_lo - 32.0f * xsum_lo, gsc1 * (d_hi - 32.0f * xsum_hi));
-        }
+        ag += fma(gsc0, q4_dot_q6_16_signed(cw, x0), gsc1 * q4_dot_q6_16_signed(cw + 4, x1));
         q4_unpack_q6_32(up0, up1, up2, cw);
-        {
-          const float d_lo = (dot(float4(cw[0]), x0[0]) + dot(float4(cw[1]), x0[1])) +
-                             (dot(float4(cw[2]), x0[2]) + dot(float4(cw[3]), x0[3]));
-          const float d_hi = (dot(float4(cw[4]), x1[0]) + dot(float4(cw[5]), x1[1])) +
-                             (dot(float4(cw[6]), x1[2]) + dot(float4(cw[7]), x1[3]));
-          au += fma(usc0, d_lo - 32.0f * xsum_lo, usc1 * (d_hi - 32.0f * xsum_hi));
-        }
+        au += fma(usc0, q4_dot_q6_16_signed(cw, x0), usc1 * q4_dot_q6_16_signed(cw + 4, x1));
       }
     }
     parts[sg][0][lane] = ag;
@@ -4270,41 +4721,15 @@ inline void qwen4_moe_col_gu_t64_run(
         const uint4 gp = reinterpret_cast<device const uint4*>(rw_base)[w_elem];
         const float sc = float(sb_dm.x) * float(sm.x);
         const float bi = -(float(sb_dm.y) * float(sm.y));
-        float4 xe[4], xo[4];
-        float xsum = q4_load_bf16_32_eo(xp0 + k0, xe, xo);
-        a0 += fma(sc, q4_dot_q4_32_eo(gp, xe, xo), bi * xsum);
-        if (nr > 1u) {
-          xsum = q4_load_bf16_32_eo(xp1 + k0, xe, xo);
-          a1 += fma(sc, q4_dot_q4_32_eo(gp, xe, xo), bi * xsum);
-        }
-        if (nr > 2u) {
-          xsum = q4_load_bf16_32_eo(xp2 + k0, xe, xo);
-          a2 += fma(sc, q4_dot_q4_32_eo(gp, xe, xo), bi * xsum);
-        }
-        if (nr > 3u) {
-          xsum = q4_load_bf16_32_eo(xp3 + k0, xe, xo);
-          a3 += fma(sc, q4_dot_q4_32_eo(gp, xe, xo), bi * xsum);
-        }
+        q4_q4_accum_4rows(
+            gp, sc, bi, xp0 + k0, xp1 + k0, xp2 + k0, xp3 + k0, nr, a0, a1, a2, a3);
       } else if constexpr (GateBits == 5) {
         uchar4 cw[8];
         moe_decode_q5_32_regs(rw_base + w_elem * 5ul, cw);
         const float sc = float(sb_dm.x) * float(sm.x);
         const float bi = -(float(sb_dm.y) * float(sm.y));
-        float4 x0[4], x1[4];
-        moe_load_bf16_32(xp0 + k0, x0, x1);
-        a0 += fma(sc, q4_dot_u8_32_regs(cw, x0, x1), bi * q4_sum_bf16_32(x0, x1));
-        if (nr > 1u) {
-          moe_load_bf16_32(xp1 + k0, x0, x1);
-          a1 += fma(sc, q4_dot_u8_32_regs(cw, x0, x1), bi * q4_sum_bf16_32(x0, x1));
-        }
-        if (nr > 2u) {
-          moe_load_bf16_32(xp2 + k0, x0, x1);
-          a2 += fma(sc, q4_dot_u8_32_regs(cw, x0, x1), bi * q4_sum_bf16_32(x0, x1));
-        }
-        if (nr > 3u) {
-          moe_load_bf16_32(xp3 + k0, x0, x1);
-          a3 += fma(sc, q4_dot_u8_32_regs(cw, x0, x1), bi * q4_sum_bf16_32(x0, x1));
-        }
+        q4_u8_accum_4rows(
+            cw, sc, bi, xp0 + k0, xp1 + k0, xp2 + k0, xp3 + k0, nr, a0, a1, a2, a3);
       } else {
         const device uint2* rw2 = reinterpret_cast<device const uint2*>(rw_base);
         const ulong woff = w_elem * 3ul;
@@ -4312,20 +4737,8 @@ inline void qwen4_moe_col_gu_t64_run(
         q4_unpack_q6_32(rw2[woff], rw2[woff + 1ul], rw2[woff + 2ul], cw);
         const float sc0 = sb_df * float(as_type<char>(sm.x));
         const float sc1 = sb_df * float(as_type<char>(sm.y));
-        auto q6_accum = [&](const device bfloat* xp, thread float& acc_r) {
-          float4 x0[4], x1[4];
-          moe_load_bf16_32(xp + k0, x0, x1);
-          const float d_lo = (dot(float4(cw[0]), x0[0]) + dot(float4(cw[1]), x0[1])) +
-                             (dot(float4(cw[2]), x0[2]) + dot(float4(cw[3]), x0[3]));
-          const float d_hi = (dot(float4(cw[4]), x1[0]) + dot(float4(cw[5]), x1[1])) +
-                             (dot(float4(cw[6]), x1[2]) + dot(float4(cw[7]), x1[3]));
-          acc_r += fma(sc0, d_lo - 32.0f * q4_sum_bf16_16(x0),
-                       sc1 * (d_hi - 32.0f * q4_sum_bf16_16(x1)));
-        };
-        q6_accum(xp0, a0);
-        if (nr > 1u) q6_accum(xp1, a1);
-        if (nr > 2u) q6_accum(xp2, a2);
-        if (nr > 3u) q6_accum(xp3, a3);
+        q4_q6_accum_4rows(
+            cw, sc0, sc1, xp0 + k0, xp1 + k0, xp2 + k0, xp3 + k0, nr, a0, a1, a2, a3);
       }
     }
     parts[sg][0][lane] = a0;
@@ -4907,15 +5320,9 @@ inline void qwen4_moe_col_dn_t64_run(
         const float sc1 = sb_df * float(as_type<char>(sm.y));
         float4 x0[4], x1[4];
         moe_load_bf16_32(xp + k0, x0, x1);
-        const float xsum_lo = q4_sum_bf16_16(x0);
-        const float xsum_hi = q4_sum_bf16_16(x1);
         uchar4 cw[8];
         q4_unpack_q6_32(p0, p1, p2, cw);
-        const float d_lo = (dot(float4(cw[0]), x0[0]) + dot(float4(cw[1]), x0[1])) +
-                           (dot(float4(cw[2]), x0[2]) + dot(float4(cw[3]), x0[3]));
-        const float d_hi = (dot(float4(cw[4]), x1[0]) + dot(float4(cw[5]), x1[1])) +
-                           (dot(float4(cw[6]), x1[2]) + dot(float4(cw[7]), x1[3]));
-        acc += fma(sc0, d_lo - 32.0f * xsum_lo, sc1 * (d_hi - 32.0f * xsum_hi));
+        acc += fma(sc0, q4_dot_q6_16_signed(cw, x0), sc1 * q4_dot_q6_16_signed(cw + 4, x1));
       }
     }
     parts[sg][0][lane] = acc;
@@ -4957,41 +5364,15 @@ inline void qwen4_moe_col_dn_t64_run(
         const uint4 gp = reinterpret_cast<device const uint4*>(rd_w)[w_elem];
         const float sc = float(sb_dm.x) * float(sm.x);
         const float bi = -(float(sb_dm.y) * float(sm.y));
-        float4 xe[4], xo[4];
-        float xsum = q4_load_bf16_32_eo(xp0 + k0, xe, xo);
-        a0 += fma(sc, q4_dot_q4_32_eo(gp, xe, xo), bi * xsum);
-        if (nr > 1u) {
-          xsum = q4_load_bf16_32_eo(xp1 + k0, xe, xo);
-          a1 += fma(sc, q4_dot_q4_32_eo(gp, xe, xo), bi * xsum);
-        }
-        if (nr > 2u) {
-          xsum = q4_load_bf16_32_eo(xp2 + k0, xe, xo);
-          a2 += fma(sc, q4_dot_q4_32_eo(gp, xe, xo), bi * xsum);
-        }
-        if (nr > 3u) {
-          xsum = q4_load_bf16_32_eo(xp3 + k0, xe, xo);
-          a3 += fma(sc, q4_dot_q4_32_eo(gp, xe, xo), bi * xsum);
-        }
+        q4_q4_accum_4rows(
+            gp, sc, bi, xp0 + k0, xp1 + k0, xp2 + k0, xp3 + k0, nr, a0, a1, a2, a3);
       } else if constexpr (DownBits == 5) {
         uchar4 cw[8];
         moe_decode_q5_32_regs(rd_w + w_elem * 5ul, cw);
         const float sc = float(sb_dm.x) * float(sm.x);
         const float bi = -(float(sb_dm.y) * float(sm.y));
-        float4 x0[4], x1[4];
-        moe_load_bf16_32(xp0 + k0, x0, x1);
-        a0 += fma(sc, q4_dot_u8_32_regs(cw, x0, x1), bi * q4_sum_bf16_32(x0, x1));
-        if (nr > 1u) {
-          moe_load_bf16_32(xp1 + k0, x0, x1);
-          a1 += fma(sc, q4_dot_u8_32_regs(cw, x0, x1), bi * q4_sum_bf16_32(x0, x1));
-        }
-        if (nr > 2u) {
-          moe_load_bf16_32(xp2 + k0, x0, x1);
-          a2 += fma(sc, q4_dot_u8_32_regs(cw, x0, x1), bi * q4_sum_bf16_32(x0, x1));
-        }
-        if (nr > 3u) {
-          moe_load_bf16_32(xp3 + k0, x0, x1);
-          a3 += fma(sc, q4_dot_u8_32_regs(cw, x0, x1), bi * q4_sum_bf16_32(x0, x1));
-        }
+        q4_u8_accum_4rows(
+            cw, sc, bi, xp0 + k0, xp1 + k0, xp2 + k0, xp3 + k0, nr, a0, a1, a2, a3);
       } else {
         const device uint2* w2 = reinterpret_cast<device const uint2*>(rd_w);
         const ulong woff = w_elem * 3ul;
@@ -4999,20 +5380,8 @@ inline void qwen4_moe_col_dn_t64_run(
         q4_unpack_q6_32(w2[woff], w2[woff + 1ul], w2[woff + 2ul], cw);
         const float sc0 = sb_df * float(as_type<char>(sm.x));
         const float sc1 = sb_df * float(as_type<char>(sm.y));
-        auto q6_accum = [&](const device bfloat* xp, thread float& acc_r) {
-          float4 x0[4], x1[4];
-          moe_load_bf16_32(xp + k0, x0, x1);
-          const float d_lo = (dot(float4(cw[0]), x0[0]) + dot(float4(cw[1]), x0[1])) +
-                             (dot(float4(cw[2]), x0[2]) + dot(float4(cw[3]), x0[3]));
-          const float d_hi = (dot(float4(cw[4]), x1[0]) + dot(float4(cw[5]), x1[1])) +
-                             (dot(float4(cw[6]), x1[2]) + dot(float4(cw[7]), x1[3]));
-          acc_r += fma(sc0, d_lo - 32.0f * q4_sum_bf16_16(x0),
-                       sc1 * (d_hi - 32.0f * q4_sum_bf16_16(x1)));
-        };
-        q6_accum(xp0, a0);
-        if (nr > 1u) q6_accum(xp1, a1);
-        if (nr > 2u) q6_accum(xp2, a2);
-        if (nr > 3u) q6_accum(xp3, a3);
+        q4_q6_accum_4rows(
+            cw, sc0, sc1, xp0 + k0, xp1 + k0, xp2 + k0, xp3 + k0, nr, a0, a1, a2, a3);
       }
     }
     parts[sg][0][lane] = a0;
@@ -5180,25 +5549,11 @@ inline void qwen4_moe_col_dn_kquant_unified_run(
           const float s11 = df1 * float(as_type<char>(sc1_u.y));
           float4 x0[4], x1[4];
           moe_load_bf16_32(xp + (g << 5u), x0, x1);
-          const float xsum_lo = q4_sum_bf16_16(x0);
-          const float xsum_hi = q4_sum_bf16_16(x1);
           uchar4 cw[8];
           q4_unpack_q6_32(p00, p01, p02, cw);
-          {
-            const float d_lo = (dot(float4(cw[0]), x0[0]) + dot(float4(cw[1]), x0[1])) +
-                               (dot(float4(cw[2]), x0[2]) + dot(float4(cw[3]), x0[3]));
-            const float d_hi = (dot(float4(cw[4]), x1[0]) + dot(float4(cw[5]), x1[1])) +
-                               (dot(float4(cw[6]), x1[2]) + dot(float4(cw[7]), x1[3]));
-            acc0 += fma(s00, d_lo - 32.0f * xsum_lo, s01 * (d_hi - 32.0f * xsum_hi));
-          }
+          acc0 += fma(s00, q4_dot_q6_16_signed(cw, x0), s01 * q4_dot_q6_16_signed(cw + 4, x1));
           q4_unpack_q6_32(p10, p11, p12, cw);
-          {
-            const float d_lo = (dot(float4(cw[0]), x0[0]) + dot(float4(cw[1]), x0[1])) +
-                               (dot(float4(cw[2]), x0[2]) + dot(float4(cw[3]), x0[3]));
-            const float d_hi = (dot(float4(cw[4]), x1[0]) + dot(float4(cw[5]), x1[1])) +
-                               (dot(float4(cw[6]), x1[2]) + dot(float4(cw[7]), x1[3]));
-            acc1 += fma(s10, d_lo - 32.0f * xsum_lo, s11 * (d_hi - 32.0f * xsum_hi));
-          }
+          acc1 += fma(s10, q4_dot_q6_16_signed(cw, x0), s11 * q4_dot_q6_16_signed(cw + 4, x1));
         }
       }
     }
@@ -5297,17 +5652,8 @@ inline void qwen4_moe_col_dn_kquant_unified_run(
           const float sc0 = float(dm0.x) * float(sm0.x), bi0 = -(float(dm0.y) * float(sm0.y));
           const float sc1 = float(dm1.x) * float(sm1.x), bi1 = -(float(dm1.y) * float(sm1.y));
           const uint k0 = g << 5u;
-          float4 x0[4], x1[4];
-          moe_load_bf16_32(xp0 + k0, x0, x1);
-          float xsum = q4_sum_bf16_32(x0, x1);
-          acc0[0] += fma(sc0, q4_dot_u8_32_regs(cw0, x0, x1), bi0 * xsum);
-          acc1[0] += fma(sc1, q4_dot_u8_32_regs(cw1, x0, x1), bi1 * xsum);
-          if (nr > 1u) {
-            moe_load_bf16_32(xp1 + k0, x0, x1);
-            xsum = q4_sum_bf16_32(x0, x1);
-            acc0[1] += fma(sc0, q4_dot_u8_32_regs(cw0, x0, x1), bi0 * xsum);
-            acc1[1] += fma(sc1, q4_dot_u8_32_regs(cw1, x0, x1), bi1 * xsum);
-          }
+          q4_u8_accum_dual_2rows(
+              cw0, cw1, sc0, bi0, sc1, bi1, xp0 + k0, xp1 + k0, nr, acc0, acc1);
         }
       } else {
         const device uint2* w0_u2 = reinterpret_cast<device const uint2*>(w0_row);
@@ -5327,37 +5673,8 @@ inline void qwen4_moe_col_dn_kquant_unified_run(
           const float s10 = df1 * float(as_type<char>(sc1_u.x));
           const float s11 = df1 * float(as_type<char>(sc1_u.y));
           const uint k0 = g << 5u;
-          float4 x0[4], x1[4];
-          moe_load_bf16_32(xp0 + k0, x0, x1);
-          {
-            const float xsum_lo = q4_sum_bf16_16(x0);
-            const float xsum_hi = q4_sum_bf16_16(x1);
-            const float d0_lo = (dot(float4(cw0[0]), x0[0]) + dot(float4(cw0[1]), x0[1])) +
-                                (dot(float4(cw0[2]), x0[2]) + dot(float4(cw0[3]), x0[3]));
-            const float d0_hi = (dot(float4(cw0[4]), x1[0]) + dot(float4(cw0[5]), x1[1])) +
-                                (dot(float4(cw0[6]), x1[2]) + dot(float4(cw0[7]), x1[3]));
-            const float d1_lo = (dot(float4(cw1[0]), x0[0]) + dot(float4(cw1[1]), x0[1])) +
-                                (dot(float4(cw1[2]), x0[2]) + dot(float4(cw1[3]), x0[3]));
-            const float d1_hi = (dot(float4(cw1[4]), x1[0]) + dot(float4(cw1[5]), x1[1])) +
-                                (dot(float4(cw1[6]), x1[2]) + dot(float4(cw1[7]), x1[3]));
-            acc0[0] += fma(s00, d0_lo - 32.0f * xsum_lo, s01 * (d0_hi - 32.0f * xsum_hi));
-            acc1[0] += fma(s10, d1_lo - 32.0f * xsum_lo, s11 * (d1_hi - 32.0f * xsum_hi));
-          }
-          if (nr > 1u) {
-            moe_load_bf16_32(xp1 + k0, x0, x1);
-            const float xsum_lo = q4_sum_bf16_16(x0);
-            const float xsum_hi = q4_sum_bf16_16(x1);
-            const float d0_lo = (dot(float4(cw0[0]), x0[0]) + dot(float4(cw0[1]), x0[1])) +
-                                (dot(float4(cw0[2]), x0[2]) + dot(float4(cw0[3]), x0[3]));
-            const float d0_hi = (dot(float4(cw0[4]), x1[0]) + dot(float4(cw0[5]), x1[1])) +
-                                (dot(float4(cw0[6]), x1[2]) + dot(float4(cw0[7]), x1[3]));
-            const float d1_lo = (dot(float4(cw1[0]), x0[0]) + dot(float4(cw1[1]), x0[1])) +
-                                (dot(float4(cw1[2]), x0[2]) + dot(float4(cw1[3]), x0[3]));
-            const float d1_hi = (dot(float4(cw1[4]), x1[0]) + dot(float4(cw1[5]), x1[1])) +
-                                (dot(float4(cw1[6]), x1[2]) + dot(float4(cw1[7]), x1[3]));
-            acc0[1] += fma(s00, d0_lo - 32.0f * xsum_lo, s01 * (d0_hi - 32.0f * xsum_hi));
-            acc1[1] += fma(s10, d1_lo - 32.0f * xsum_lo, s11 * (d1_hi - 32.0f * xsum_hi));
-          }
+          q4_q6_accum_dual_2rows(
+              cw0, cw1, s00, s01, s10, s11, xp0 + k0, xp1 + k0, nr, acc0, acc1);
         }
       }
     }

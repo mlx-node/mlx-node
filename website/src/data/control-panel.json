@@ -94,6 +94,7 @@
         "version": "0.0.26",
         "port": 55011,
         "persistPagedCache": true,
+        "formFactor": "laptop",
         "coldCapture": null,
         "health": "ok",
         "mem": {
@@ -189,6 +190,7 @@
             "phase": "decode",
             "waitMs": 0,
             "slotMs": 0,
+            "slotReason": null,
             "prepareMs": 31,
             "prefillElapsedMs": 381,
             "decodeElapsedMs": 6988,
@@ -18017,10 +18019,71 @@
   "catalog": {
     "items": [
       {
-        "label": "Inkling-2-Mini",
-        "description": "Looped MoE with vision and DFlash2 draft, 1M context — recommended default",
+        "label": "Qwen4-35B-A3B",
+        "description": "35B MoE (3B active) with vision and DFlash2 draft, 1M context · streams Engram from SSD — recommended default",
         "category": "chat",
+        "minMemoryGb": 32,
         "isDefault": true,
+        "platforms": ["darwin"],
+        "builds": [
+          {
+            "id": "UD-Q6_K",
+            "hfRepo": "unsloth/Qwen4-35B-A3B-GGUF",
+            "sizeGb": 51.9,
+            "source": "Unsloth GGUF",
+            "note": "Recommended",
+            "included": "Q8_0 Engram streams from SSD · Vision and MTP fallback included",
+            "minMemoryGb": 64,
+            "assetsRepo": "Qwen/Qwen4-35B-A3B",
+            "slug": "qwen4-35b-a3b-gguf-ud-q6_k",
+            "installed": false,
+            "present": false,
+            "heldBy": null,
+            "blockedByForeignDir": false,
+            "blocker": null,
+            "localRevision": null,
+            "localAssetsRepo": null,
+            "localAssetsRevision": null,
+            "located": null,
+            "listed": false
+          },
+          {
+            "id": "UD-Q4_K_XL",
+            "hfRepo": "unsloth/Qwen4-35B-A3B-GGUF",
+            "sizeGb": 47.4,
+            "source": "Unsloth GGUF",
+            "included": "Q8_0 Engram streams from SSD · Vision and MTP fallback included",
+            "assetsRepo": "Qwen/Qwen4-35B-A3B",
+            "slug": "qwen4-35b-a3b-gguf",
+            "installed": false,
+            "present": false,
+            "heldBy": null,
+            "blockedByForeignDir": false,
+            "blocker": null,
+            "localRevision": null,
+            "localAssetsRepo": null,
+            "localAssetsRevision": null,
+            "located": null,
+            "listed": false
+          }
+        ],
+        "draft": {
+          "label": "Qwen4-35B-A3B DFlash2",
+          "hfRepo": "RadixArk/Qwen4-35B-A3B-Dflash2",
+          "sizeGb": 0.79,
+          "autoInstall": true,
+          "slug": "qwen4-35b-a3b-dflash2",
+          "present": false,
+          "installed": false,
+          "blockedByForeignDir": false,
+          "blocker": null,
+          "localRevision": null
+        }
+      },
+      {
+        "label": "Inkling-2-Mini",
+        "description": "Looped MoE with vision and DFlash2 draft, 1M context",
+        "category": "chat",
         "builds": [
           {
             "id": "UD-Q4_K_XL",
@@ -18147,46 +18210,6 @@
           "slug": "qwen3.8-27b-dflash2",
           "present": true,
           "installed": true,
-          "blockedByForeignDir": false,
-          "blocker": null,
-          "localRevision": null
-        }
-      },
-      {
-        "label": "Qwen4-35B-A3B",
-        "description": "35B MoE (3B active) with vision and DFlash2 draft, 1M context · streams Engram from SSD",
-        "category": "chat",
-        "minMemoryGb": 32,
-        "platforms": ["darwin"],
-        "builds": [
-          {
-            "id": "UD-Q4_K_XL",
-            "hfRepo": "unsloth/Qwen4-35B-A3B-GGUF",
-            "sizeGb": 37.1,
-            "source": "Unsloth GGUF",
-            "included": "Vision and MTP fallback included · Engram streams from SSD",
-            "assetsRepo": "Qwen/Qwen4-35B-A3B",
-            "slug": "qwen4-35b-a3b-gguf",
-            "installed": false,
-            "present": false,
-            "heldBy": null,
-            "blockedByForeignDir": false,
-            "blocker": null,
-            "localRevision": null,
-            "localAssetsRepo": null,
-            "localAssetsRevision": null,
-            "located": null,
-            "listed": false
-          }
-        ],
-        "draft": {
-          "label": "Qwen4-35B-A3B DFlash2",
-          "hfRepo": "RadixArk/Qwen4-35B-A3B-Dflash2",
-          "sizeGb": 0.79,
-          "autoInstall": true,
-          "slug": "qwen4-35b-a3b-dflash2",
-          "present": false,
-          "installed": false,
           "blockedByForeignDir": false,
           "blocker": null,
           "localRevision": null

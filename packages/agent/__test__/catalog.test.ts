@@ -436,12 +436,13 @@ describe('install folders', () => {
       ),
     ];
     expect(folders).toEqual([
+      ['Qwen4-35B-A3B', 'UD-Q6_K', 'qwen4-35b-a3b-gguf-ud-q6_k'],
+      ['Qwen4-35B-A3B', 'UD-Q4_K_XL', 'qwen4-35b-a3b-gguf'],
       ['Inkling-2-Mini', 'UD-Q4_K_XL', 'inkling-2-mini-gguf'],
       ['Inkling-2-Mini', 'UD-Q4_K_M', 'inkling-2-mini-gguf-ud-q4_k_m'],
       ['Inkling-2-Mini', 'Original', 'inkling-2-mini'],
       ['Qwen3.8-27B', 'UD-Q4_K_XL', 'qwen3.8-27b-gguf'],
       ['Qwen3.8-27B', 'UD-Q4_K_M', 'qwen3.8-27b-gguf-ud-q4_k_m'],
-      ['Qwen4-35B-A3B', 'UD-Q4_K_XL', 'qwen4-35b-a3b-gguf'],
       ['Qwen3.8-Flash-Next', 'UD-Q4_K_XL', 'qwen3.8-flash-next-gguf'],
       ['Hy4-flash', 'Q4_K_M', 'hy4-flash-gguf'],
       ['Hy4-flash', 'SPARK-4Bit', 'hy4-flash-gguf-spark-4bit'],
@@ -454,9 +455,9 @@ describe('install folders', () => {
       ['CLEF Flash (9B)', 'Q4_K_M', 'clef-flash-gguf-q4_k_m'],
       ['CLEF (27B)', 'Q8_0', 'clef-gguf'],
       ['CLEF (27B)', 'Q4_K_M', 'clef-gguf-q4_k_m'],
+      ['Qwen4-35B-A3B', 'Qwen4-35B-A3B DFlash2', 'qwen4-35b-a3b-dflash2'],
       ['Inkling-2-Mini', 'Inkling-2-Mini DFlash2', 'inkling-2-mini-dflash2'],
       ['Qwen3.8-27B', 'DFlash2', 'qwen3.8-27b-dflash2'],
-      ['Qwen4-35B-A3B', 'Qwen4-35B-A3B DFlash2', 'qwen4-35b-a3b-dflash2'],
       ['Hy4-flash', 'Hy4-flash DFly2-B6', 'hy4-flash-dfly2-b6'],
     ]);
     const names = folders.map((row) => row[2]);
@@ -497,7 +498,7 @@ describe('install folders', () => {
       ['CLEF (27B)', 'Q8_0'],
       ['CLEF (27B)', 'Q4_K_M'],
     ];
-    expect(sharedOn('darwin')).toEqual(common);
+    expect(sharedOn('darwin')).toEqual([['Qwen4-35B-A3B', 'UD-Q6_K'], ['Qwen4-35B-A3B', 'UD-Q4_K_XL'], ...common]);
     for (const platform of ['win32', 'linux'] as const) {
       expect(sharedOn(platform), platform).toEqual([
         ['Inkling-2-Mini', 'UD-Q4_K_XL'],
@@ -541,6 +542,13 @@ describe('builds', () => {
       ]),
     ).toEqual([
       [
+        'Qwen4-35B-A3B',
+        [
+          ['UD-Q6_K', 'unsloth/Qwen4-35B-A3B-GGUF', 'Qwen/Qwen4-35B-A3B', 51.9, 'Unsloth GGUF'],
+          ['UD-Q4_K_XL', 'unsloth/Qwen4-35B-A3B-GGUF', 'Qwen/Qwen4-35B-A3B', 47.4, 'Unsloth GGUF'],
+        ],
+      ],
+      [
         'Inkling-2-Mini',
         [
           ['UD-Q4_K_XL', 'unsloth/Inkling-2-Mini-GGUF', 'thinkingmachines/Inkling-2-Mini', 18.7, 'Unsloth GGUF'],
@@ -555,7 +563,6 @@ describe('builds', () => {
           ['UD-Q4_K_M', 'unsloth/Qwen3.8-27B-GGUF', 'Qwen/Qwen3.8-27B', 17.5, 'Unsloth GGUF'],
         ],
       ],
-      ['Qwen4-35B-A3B', [['UD-Q4_K_XL', 'unsloth/Qwen4-35B-A3B-GGUF', 'Qwen/Qwen4-35B-A3B', 37.1, 'Unsloth GGUF']]],
       [
         'Qwen3.8-Flash-Next',
         [['UD-Q4_K_XL', 'unsloth/Qwen3.8-Flash-Next-GGUF', 'Qwen/Qwen3.8-Flash-Next', 112.2, 'Unsloth GGUF']],
@@ -593,11 +600,12 @@ describe('builds', () => {
     // The weight file of each build, in the folder it installs to, through the
     // engine's own name parser.
     const weights: ReadonlyArray<readonly [CatalogBuild, string, string | undefined]> = [
+      [buildOf('Qwen4-35B-A3B', 'UD-Q6_K'), 'Qwen4-35B-A3B-UD-Q6_K-00001-of-00002.gguf', 'UD-Q6_K'],
+      [buildOf('Qwen4-35B-A3B', 'UD-Q4_K_XL'), 'Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf', 'UD-Q4_K_XL'],
       [buildOf('Inkling-2-Mini', 'UD-Q4_K_XL'), 'Inkling-2-Mini-UD-Q4_K_XL.gguf', undefined],
       [buildOf('Inkling-2-Mini', 'UD-Q4_K_M'), 'Inkling-2-Mini-UD-Q4_K_M.gguf', undefined],
       [buildOf('Qwen3.8-27B', 'UD-Q4_K_XL'), 'Qwen3.8-27B-UD-Q4_K_XL.gguf', undefined],
       [buildOf('Qwen3.8-27B', 'UD-Q4_K_M'), 'Qwen3.8-27B-UD-Q4_K_M.gguf', undefined],
-      [buildOf('Qwen4-35B-A3B', 'UD-Q4_K_XL'), 'Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf', 'UD-Q4_K_XL'],
       [buildOf('Qwen3.8-Flash-Next', 'UD-Q4_K_XL'), 'Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf', 'UD-Q4_K_XL'],
       [buildOf('Hy4-flash', 'Q4_K_M'), 'Hy4-flash-Q4_K_M-00001-of-00002.gguf', undefined],
       [buildOf('CLEF Flash (9B)', 'Q8_0'), 'Clef-Flash-Q8_0.gguf', undefined],
@@ -650,13 +658,23 @@ describe('the files each build installs', () => {
       ],
       [
         'Qwen4-35B-A3B',
+        'UD-Q6_K',
+        [
+          'UD-Q6_K/Qwen4-35B-A3B-UD-Q6_K-00001-of-00002.gguf',
+          'UD-Q6_K/Qwen4-35B-A3B-UD-Q6_K-00002-of-00002.gguf',
+          'mmproj-BF16.gguf',
+        ],
+        51_850_291_744,
+      ],
+      [
+        'Qwen4-35B-A3B',
         'UD-Q4_K_XL',
         [
           'UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf',
-          'UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf',
+          'engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file',
           'mmproj-BF16.gguf',
         ],
-        37_142_186_528,
+        47_382_415_904,
       ],
       [
         'Qwen3.8-Flash-Next',
@@ -781,11 +799,12 @@ describe('the files each build installs', () => {
       );
     }
     expect(projectorFamilies).toEqual([
+      'Qwen4-35B-A3B UD-Q6_K',
+      'Qwen4-35B-A3B UD-Q4_K_XL',
       'Inkling-2-Mini UD-Q4_K_XL',
       'Inkling-2-Mini UD-Q4_K_M',
       'Qwen3.8-27B UD-Q4_K_XL',
       'Qwen3.8-27B UD-Q4_K_M',
-      'Qwen4-35B-A3B UD-Q4_K_XL',
       'Qwen3.8-Flash-Next UD-Q4_K_XL',
       'Hy4-flash Q4_K_M',
       'Hy4-flash SPARK-4Bit',
@@ -804,6 +823,9 @@ describe('the files each build installs', () => {
 describe('download targets', () => {
   it('lists every build and draft of the visible entries, hidden entries left out', () => {
     expect(catalogTargets('darwin').map((target) => [target.kind, target.slug, target.repo])).toEqual([
+      ['build', 'qwen4-35b-a3b-gguf-ud-q6_k', 'unsloth/Qwen4-35B-A3B-GGUF'],
+      ['build', 'qwen4-35b-a3b-gguf', 'unsloth/Qwen4-35B-A3B-GGUF'],
+      ['draft', 'qwen4-35b-a3b-dflash2', 'RadixArk/Qwen4-35B-A3B-Dflash2'],
       ['build', 'inkling-2-mini-gguf', 'unsloth/Inkling-2-Mini-GGUF'],
       ['build', 'inkling-2-mini-gguf-ud-q4_k_m', 'unsloth/Inkling-2-Mini-GGUF'],
       ['build', 'inkling-2-mini', 'thinkingmachines/Inkling-2-Mini'],
@@ -811,8 +833,6 @@ describe('download targets', () => {
       ['build', 'qwen3.8-27b-gguf', 'unsloth/Qwen3.8-27B-GGUF'],
       ['build', 'qwen3.8-27b-gguf-ud-q4_k_m', 'unsloth/Qwen3.8-27B-GGUF'],
       ['draft', 'qwen3.8-27b-dflash2', 'z-lab/Qwen3.8-27B-DFlash2'],
-      ['build', 'qwen4-35b-a3b-gguf', 'unsloth/Qwen4-35B-A3B-GGUF'],
-      ['draft', 'qwen4-35b-a3b-dflash2', 'RadixArk/Qwen4-35B-A3B-Dflash2'],
       ['build', 'qwen3.8-flash-next-gguf', 'unsloth/Qwen3.8-Flash-Next-GGUF'],
       ['build', 'hy4-flash-gguf', 'AngelSlim/Hy4-flash-GGUF'],
       ['draft', 'hy4-flash-dfly2-b6', 'AngelSlim/Hy4-flash-DFly2-B6'],
@@ -866,6 +886,7 @@ describe('catalogUpdateRepos — update discovery covers the sidecar sources', (
     expect(catalogTargetForSlug('hy4-flash-gguf-spark-4bit', 'darwin')).toBeUndefined();
     expect(catalogTargetForSlug('hy4-flash-gguf-spark-4bit-fast', 'darwin')).toBeUndefined();
     expect(catalogTargetForSlug('hy4-flash-dfly2-b6', 'darwin')?.repo).toBe('AngelSlim/Hy4-flash-DFly2-B6');
+    expect(catalogTargetForSlug('qwen4-35b-a3b-gguf-ud-q6_k', 'darwin')?.repo).toBe('unsloth/Qwen4-35B-A3B-GGUF');
     expect(catalogTargetForSlug('qwen4-35b-a3b-gguf', 'darwin')?.repo).toBe('unsloth/Qwen4-35B-A3B-GGUF');
     expect(catalogTargetForSlug('qwen4-35b-a3b-dflash2', 'darwin')?.repo).toBe('RadixArk/Qwen4-35B-A3B-Dflash2');
     expect(catalogUpdateRepos('darwin')).toContain('AngelSlim/Hy4-flash-DFly2-B6');
@@ -874,12 +895,14 @@ describe('catalogUpdateRepos — update discovery covers the sidecar sources', (
     expect(catalogUpdateRepos('darwin')).toContain('RadixArk/Qwen4-35B-A3B-Dflash2');
     for (const platform of ['win32', 'linux'] as const) {
       const slugs = catalogTargets(platform).map((t) => t.slug);
+      expect(slugs, platform).not.toContain('qwen4-35b-a3b-gguf-ud-q6_k');
       expect(slugs, platform).not.toContain('qwen4-35b-a3b-gguf');
       expect(slugs, platform).not.toContain('qwen4-35b-a3b-dflash2');
       expect(slugs, platform).not.toContain('hy4-flash-gguf');
       expect(slugs, platform).not.toContain('hy4-flash-dfly2-b6');
       expect(slugs, platform).toContain('hy4-flash-gguf-spark-4bit');
       expect(slugs, platform).toContain('hy4-flash-gguf-spark-4bit-fast');
+      expect(catalogTargetForSlug('qwen4-35b-a3b-gguf-ud-q6_k', platform)).toBeUndefined();
       expect(catalogTargetForSlug('qwen4-35b-a3b-gguf', platform)).toBeUndefined();
       expect(catalogTargetForSlug('qwen4-35b-a3b-dflash2', platform)).toBeUndefined();
       expect(catalogTargetForSlug('hy4-flash-gguf', platform)).toBeUndefined();
@@ -907,10 +930,12 @@ describe('MODEL_CATALOG', () => {
   it('has exactly one default entry', () => {
     const defaults = MODEL_CATALOG.filter((entry) => entry.isDefault);
     expect(defaults).toHaveLength(1);
-    expect(defaults[0]!.label).toBe('Inkling-2-Mini');
+    expect(defaults[0]!.label).toBe('Qwen4-35B-A3B');
+    expect(MODEL_CATALOG[0]!.label).toBe('Qwen4-35B-A3B');
+    expect(MODEL_CATALOG[1]!.label).toBe('Inkling-2-Mini');
   });
 
-  it('pins the memory floor of Qwen4-35B-A3B (32 GiB) and Qwen3.8-Flash-Next / Hy4-flash (96 GiB)', () => {
+  it('pins the memory floor of Qwen4-35B-A3B (32 GiB; UD-Q6_K 64 GiB) and Qwen3.8-Flash-Next / Hy4-flash (96 GiB)', () => {
     const expectedFloors: Readonly<Record<string, number>> = {
       'Qwen4-35B-A3B': 32,
       'Qwen3.8-Flash-Next': 96,
@@ -918,6 +943,10 @@ describe('MODEL_CATALOG', () => {
     };
     for (const entry of MODEL_CATALOG) {
       expect(entry.minMemoryGb, entry.label).toBe(expectedFloors[entry.label]);
+    }
+    for (const { entry, build } of ALL_BUILDS) {
+      const isQwen4Q6 = entry.label === 'Qwen4-35B-A3B' && build.id === 'UD-Q6_K';
+      expect(build.minMemoryGb, `${entry.label} ${build.id}`).toBe(isQwen4Q6 ? 64 : undefined);
     }
     // Hy4-flash's load admission accepts 39 GiB; the catalog floor must never sit below it.
     expect(MODEL_CATALOG.find((entry) => entry.label === 'Hy4-flash')!.minMemoryGb).toBeGreaterThanOrEqual(39);
@@ -971,9 +1000,9 @@ describe('MODEL_CATALOG', () => {
     expect(
       MODEL_CATALOG.flatMap((entry) => (entry.ggufFamily === undefined ? [] : [[entry.label, entry.ggufFamily]])),
     ).toEqual([
+      ['Qwen4-35B-A3B', 'qwen4_exp'],
       ['Inkling-2-Mini', 'inkling2'],
       ['Qwen3.8-27B', 'qwen3_5'],
-      ['Qwen4-35B-A3B', 'qwen4_exp'],
       ['Qwen3.8-Flash-Next', 'qwen4_exp'],
       ['Hy4-flash', 'hy_v4_flash'],
       ['CLEF Flash (9B)', 'clef'],
@@ -1036,6 +1065,66 @@ describe('visibleCatalog', () => {
     )) {
       expect(small, entry.label).toContain(entry);
     }
+  });
+
+  it('gates Qwen4-35B-A3B UD-Q6_K at >=64 GiB on darwin and promotes Inkling-2-Mini when Qwen4-35B-A3B is not offered', () => {
+    for (const mem of [32 * GIB, 48 * GIB, 63 * GIB, 64 * GIB - 1]) {
+      const visible = visibleCatalog(mem, 'darwin');
+      expect(visible[0]!.label, `${mem}`).toBe('Qwen4-35B-A3B');
+      expect(visible[0]!.isDefault, `${mem}`).toBe(true);
+      expect(
+        visible[0]!.builds.map((b) => b.id),
+        `${mem}`,
+      ).toEqual(['UD-Q4_K_XL']);
+      expect(visible.find((e) => e.label === 'Inkling-2-Mini')?.isDefault, `${mem}`).toBeUndefined();
+    }
+
+    for (const mem of [64 * GIB, 128 * GIB]) {
+      const visible = visibleCatalog(mem, 'darwin');
+      expect(visible[0]!.label, `${mem}`).toBe('Qwen4-35B-A3B');
+      expect(visible[0]!.isDefault, `${mem}`).toBe(true);
+      expect(
+        visible[0]!.builds.map((b) => b.id),
+        `${mem}`,
+      ).toEqual(['UD-Q6_K', 'UD-Q4_K_XL']);
+      expect(visible[0]!.builds[0].note, `${mem}`).toBe('Recommended');
+      expect(visible.find((e) => e.label === 'Inkling-2-Mini')?.isDefault, `${mem}`).toBeUndefined();
+    }
+
+    // Fallback default promotion whenever Qwen4-35B-A3B is omitted (<32 GiB darwin or non-darwin).
+    const fallbackCases: Array<readonly [string, number, NodeJS.Platform, CatalogGpuInfo | undefined]> = [
+      ['darwin 24 GiB', 24 * GIB, 'darwin', undefined],
+      ['linux Spark 128 GiB', BIG_MAC, 'linux', LINUX_SPARK_GPU],
+      ['win32 Spark 128 GiB', BIG_MAC, 'win32', WIN_SPARK_GPU],
+      ['freebsd 128 GiB', BIG_MAC, 'freebsd', LINUX_SPARK_GPU],
+    ];
+    for (const [label, mem, platform, gpu] of fallbackCases) {
+      const visible = visibleCatalog(mem, platform, gpu);
+      expect(
+        visible.map((e) => e.label),
+        label,
+      ).not.toContain('Qwen4-35B-A3B');
+      expect(visible[0]!.label, label).toBe('Inkling-2-Mini');
+      expect(visible[0]!.isDefault, label).toBe(true);
+      expect(
+        visible.filter((e) => e.isDefault === true),
+        label,
+      ).toHaveLength(1);
+    }
+    // Promotion never mutates MODEL_CATALOG.
+    expect(MODEL_CATALOG.find((e) => e.label === 'Inkling-2-Mini')?.isDefault).toBeUndefined();
+
+    // Direct helper check for build-level minMemoryGb.
+    const q6Build = buildOf('Qwen4-35B-A3B', 'UD-Q6_K');
+    const q4Build = buildOf('Qwen4-35B-A3B', 'UD-Q4_K_XL');
+    expect(catalogBuildSupportedOnHost(q6Build, 'darwin', undefined, 32 * GIB)).toBe(false);
+    expect(catalogBuildSupportedOnHost(q6Build, 'darwin', undefined, 63 * GIB)).toBe(false);
+    expect(catalogBuildSupportedOnHost(q6Build, 'darwin', undefined, 64 * GIB - 1)).toBe(false);
+    expect(catalogBuildSupportedOnHost(q6Build, 'darwin', undefined, 64 * GIB)).toBe(true);
+    expect(catalogBuildSupportedOnHost(q6Build, 'darwin', undefined, 128 * GIB)).toBe(true);
+    expect(catalogBuildSupportedOnHost(q6Build, 'darwin', undefined, undefined)).toBe(true);
+    expect(catalogBuildSupportedOnHost(q6Build, 'linux', LINUX_SPARK_GPU, 128 * GIB)).toBe(false);
+    expect(catalogBuildSupportedOnHost(q4Build, 'darwin', undefined, 32 * GIB)).toBe(true);
   });
 
   it('offers Hy4-flash Q4_K_M on darwin and gates SPARK-4Bit builds on >=96 GiB CUDA GPU on win32 and linux', () => {

@@ -7,7 +7,11 @@
 
 import type { ChatConfig, ChatMessage, ChatResult, ToolCallResult } from '@mlx-node/core';
 import type { SessionCapableModel } from '@mlx-node/lm/chat-session';
-import { QWEN_SAMPLING_DEFAULTS } from '@mlx-node/lm/family-data';
+import {
+  QWEN4_EXP_NON_THINKING_SAMPLING_DEFAULTS,
+  QWEN4_EXP_SAMPLING_DEFAULTS,
+  QWEN_SAMPLING_DEFAULTS,
+} from '@mlx-node/lm/family-data';
 import { ModelRegistry } from '@mlx-node/server';
 import { describe, expect, it, vi } from 'vite-plus/test';
 
@@ -213,5 +217,75 @@ describe('ModelRegistry.register samplingDefaults plumbing', () => {
 
     const sessionReg = registry.getSessionRegistry('qwen')!;
     expect(sessionReg.defaultSamplingConfig).toBeUndefined();
+  });
+
+  it('forwards nonThinkingSamplingDefaults into ChatSession and switches on non-thinking turns', async () => {
+    const registry = new ModelRegistry();
+    const model = createCapturingModel();
+
+    registry.register('qwen4', model, {
+      samplingDefaults: QWEN4_EXP_SAMPLING_DEFAULTS,
+      nonThinkingSamplingDefaults: QWEN4_EXP_NON_THINKING_SAMPLING_DEFAULTS,
+    });
+
+    const sessionReg = registry.getSessionRegistry('qwen4')!;
+    expect(sessionReg.defaultSamplingConfig).toEqual(QWEN4_EXP_SAMPLING_DEFAULTS);
+    expect(sessionReg.defaultNonThinkingSamplingConfig).toEqual(QWEN4_EXP_NON_THINKING_SAMPLING_DEFAULTS);
+
+    // Default thinking turn uses samplingDefaults.
+    const thinkingSession = sessionReg.createFreshSession().session;
+    await thinkingSession.send('reason about this');
+    expect(model.lastStartConfig).toEqual({
+      ...QWEN4_EXP_SAMPLING_DEFAULTS,
+      cacheOwnerId: expect.any(String),
+      reuseCache: true,
+    });
+
+    // Non-thinking turn switches to nonThinkingSamplingDefaults.
+    const nonThinkingSession = sessionReg.createFreshSession().session;
+    await nonThinkingSession.send('quick reply', { config: { reasoningEffort: 'none' } });
+    expect(model.lastStartConfig).toEqual({
+      ...QWEN4_EXP_NON_THINKING_SAMPLING_DEFAULTS,
+      reasoningEffort: 'none',
+      cacheOwnerId: expect.any(String),
+      reuseCache: true,
+    });
+
+    // Explicit client override wins over nonThinkingSamplingDefaults.
+    const overrideSession = sessionReg.createFreshSession().session;
+    await overrideSession.send('quick reply', { config: { reasoningEffort: 'none', temperature: 0.2 } });
+    expect(model.lastStartConfig).toEqual({
+      ...QWEN4_EXP_NON_THINKING_SAMPLING_DEFAULTS,
+      temperature: 0.2,
+      reasoningEffort: 'none',
+      cacheOwnerId: expect.any(String),
+      reuseCache: true,
+    });
+  });
+
+  it('updates, preserves, and clears nonThinkingSamplingDefaults on re-register', () => {
+    const registry = new ModelRegistry();
+    const model = createCapturingModel();
+
+    registry.register('qwen4', model, {
+      samplingDefaults: QWEN4_EXP_SAMPLING_DEFAULTS,
+      nonThinkingSamplingDefaults: QWEN4_EXP_NON_THINKING_SAMPLING_DEFAULTS,
+    });
+    const sessionReg = registry.getSessionRegistry('qwen4')!;
+    expect(sessionReg.defaultNonThinkingSamplingConfig).toEqual(QWEN4_EXP_NON_THINKING_SAMPLING_DEFAULTS);
+
+    // Plain re-register preserves existing nonThinkingSamplingDefaults.
+    registry.register('qwen4', model);
+    expect(sessionReg.defaultNonThinkingSamplingConfig).toEqual(QWEN4_EXP_NON_THINKING_SAMPLING_DEFAULTS);
+
+    // Explicit re-register updates in place.
+    registry.register('qwen4', model, {
+      nonThinkingSamplingDefaults: { temperature: 0.5, presencePenalty: 0.25 },
+    });
+    expect(sessionReg.defaultNonThinkingSamplingConfig).toEqual({ temperature: 0.5, presencePenalty: 0.25 });
+
+    // Explicit undefined clears it.
+    registry.register('qwen4', model, { nonThinkingSamplingDefaults: undefined });
+    expect(sessionReg.defaultNonThinkingSamplingConfig).toBeUndefined();
   });
 });

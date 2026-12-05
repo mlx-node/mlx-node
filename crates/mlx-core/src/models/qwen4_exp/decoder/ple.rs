@@ -242,7 +242,7 @@ impl Decoder {
         ])
     }
 
-    fn emit_ple_hash_ids_after(
+    pub(super) fn emit_ple_hash_ids_after(
         &self,
         i: usize,
         history: &[u32],
@@ -614,6 +614,47 @@ impl Decoder {
         self.prefetch_next_window_rows(tokens, next, embed)
     }
 
+    /// Prefetch / `madvise(MADV_WILLNEED)` PLE rows across all `lanes`
+    /// (`(history, tokens)`) for every layer in `ple_layer_ids` before
+    /// `WaveQsaLayout` and Layer 0 start.
+    pub(super) fn prefetch_ple_rows_lanes(&mut self, lanes: &[(&[u32], &[u32])]) -> Result<()> {
+        if self.config.ple_layer_ids.is_empty() || lanes.is_empty() {
+            return Ok(());
+        }
+        if self.gguf() {
+            let per_tok = self.config.ngram_size.saturating_sub(1) * self.config.heads_per_ngram;
+            let total_tokens: usize = lanes.iter().map(|(_, toks)| toks.len()).sum();
+            if total_tokens == 0 {
+                return Ok(());
+            }
+            let mut rows = Vec::with_capacity(
+                total_tokens
+                    .saturating_mul(per_tok)
+                    .saturating_mul(self.config.ple_layer_ids.len()),
+            );
+            for &layer in &self.config.ple_layer_ids {
+                let Some(i) = layer.checked_sub(1) else {
+                    continue;
+                };
+                for &(history, tokens) in lanes {
+                    self.emit_ple_hash_ids_after(i, history, tokens, |id| {
+                        rows.push(id as usize);
+                    })?;
+                }
+            }
+            self.weights.advise_mmap_rows(GGUF_PLE_KEY, &rows);
+            if !self.weights.skips_row_prefetch(GGUF_PLE_KEY) {
+                self.weights.prefetch_table_rows(GGUF_PLE_KEY, &rows)?;
+            }
+            return Ok(());
+        }
+        let mut keys = Vec::new();
+        for &(history, tokens) in lanes {
+            keys.extend(self.ple_row_keys_after(history, tokens)?);
+        }
+        self.weights.prefetch_rows(&keys)
+    }
+
     /// Compute PLE delta and add to `x` (`x + ple`), fusing the residual add into
     /// `ple_gate_conv_cuda` on CUDA when eligible.
     pub(in super::super) fn ple_apply(
@@ -653,12 +694,65 @@ impl Decoder {
                 })?;
                 self.weights.lookup_rows(GGUF_PLE_KEY, &rows)?
             };
-            return emb
-                .reshape(&[1, tokens.len() as i64, self.config.ple_embed_dim as i64])?
-                .astype(dtype);
+            let reshaped =
+                emb.reshape(&[1, tokens.len() as i64, self.config.ple_embed_dim as i64])?;
+            return if reshaped.dtype()? == dtype {
+                Ok(reshaped)
+            } else {
+                reshaped.astype(dtype)
+            };
         }
         let ids = self.ple_hash_ids(i, tokens)?;
         self.ple_embeddings_for_ids(&ids, tokens.len() as i64, i, dtype)
+    }
+
+    /// Flattened `[1, total_rows, ple_embed_dim]` PLE embeddings across all
+    /// `(history, tokens)` lanes in ONE table lookup + ONE reshape (zero
+    /// `swap_lane`, zero `tokens.clone()`, zero `concatenate_many`, and skips
+    /// `.astype(dtype)` when already matching `dtype`).
+    pub(super) fn ple_embeddings_lanes(
+        &mut self,
+        lanes: &[(&[u32], &[u32])],
+        i: usize,
+        dtype: DType,
+    ) -> Result<MxArray> {
+        let total_tokens: usize = lanes.iter().map(|(_, toks)| toks.len()).sum();
+        if self.gguf() {
+            let per_tok = self.config.ngram_size.saturating_sub(1) * self.config.heads_per_ngram;
+            let total = total_tokens.saturating_mul(per_tok);
+            let emb = if total <= 256 {
+                let mut stack_rows = [0usize; 256];
+                let mut len = 0usize;
+                for &(history, tokens) in lanes {
+                    self.emit_ple_hash_ids_after(i, history, tokens, |id| {
+                        stack_rows[len] = id as usize;
+                        len += 1;
+                    })?;
+                }
+                self.weights.lookup_rows(GGUF_PLE_KEY, &stack_rows[..len])?
+            } else {
+                let mut rows = Vec::with_capacity(total);
+                for &(history, tokens) in lanes {
+                    self.emit_ple_hash_ids_after(i, history, tokens, |id| {
+                        rows.push(id as usize);
+                    })?;
+                }
+                self.weights.lookup_rows(GGUF_PLE_KEY, &rows)?
+            };
+            let reshaped =
+                emb.reshape(&[1, total_tokens as i64, self.config.ple_embed_dim as i64])?;
+            return if reshaped.dtype()? == dtype {
+                Ok(reshaped)
+            } else {
+                reshaped.astype(dtype)
+            };
+        }
+        let per_tok = self.config.ngram_size.saturating_sub(1) * self.config.heads_per_ngram;
+        let mut ids = Vec::with_capacity(total_tokens.saturating_mul(per_tok));
+        for &(history, tokens) in lanes {
+            self.emit_ple_hash_ids_after(i, history, tokens, |id| ids.push(id))?;
+        }
+        self.ple_embeddings_for_ids(&ids, total_tokens as i64, i, dtype)
     }
 
     /// Tree-aware `[1, T, ple_embed_dim]` PLE embeddings for `tokens`/`parent`.
@@ -732,7 +826,12 @@ impl Decoder {
                 .collect::<Result<Vec<_>>>()?;
             MxArray::concatenate_many(rows, Some(0))?
         };
-        emb.reshape(&[1, t, ple_embed_dim])?.astype(dtype)
+        let reshaped = emb.reshape(&[1, t, ple_embed_dim])?;
+        if reshaped.dtype()? == dtype {
+            Ok(reshaped)
+        } else {
+            reshaped.astype(dtype)
+        }
     }
 
     /// The PLE key and value projections of a `[1, T, ple_embed_dim]` window.
@@ -1246,6 +1345,98 @@ mod stage1d_ple_tests {
                 )
                 .unwrap();
                 assert_eq!(got, want, "prev={prev:?} token={token}");
+            }
+        }
+    }
+
+    #[test]
+    fn ple_embeddings_lanes_matches_per_lane_ple_embeddings_bit_for_bit() {
+        let fixtures = [
+            (
+                "gguf",
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("tests/fixtures/qwen4-exp/model.gguf"),
+                true,
+            ),
+            (
+                "safetensors",
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("tests/fixtures/qwen4-exp/bf16"),
+                false,
+            ),
+        ];
+        for (label, path, is_gguf) in fixtures {
+            let store = Store::open_fixture(&path, None).unwrap();
+            let config = if is_gguf {
+                super::super::super::gguf::config(&store).unwrap()
+            } else {
+                let raw: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(path.join("config.json")).unwrap())
+                        .unwrap();
+                Config::parse(&raw).unwrap()
+            };
+            let ple_layer = config
+                .ple_layer_ids
+                .first()
+                .and_then(|&id| id.checked_sub(1))
+                .expect("fixture has at least one PLE layer");
+            let vocab = config.vocab_size as u32;
+            let mut dec = Decoder::new(config, store).unwrap();
+
+            // Multi-lane ragged batch (<= 256 rows stack path) + oversized batch (> 256 rows heap path).
+            let h0: Vec<u32> = vec![];
+            let h1: Vec<u32> = vec![3 % vocab];
+            let h2: Vec<u32> = vec![1 % vocab, 5 % vocab, 7 % vocab];
+            let h3: Vec<u32> = vec![2 % vocab, 4 % vocab, 6 % vocab, 8 % vocab];
+            let t0: Vec<u32> = vec![1 % vocab, 2 % vocab, 3 % vocab];
+            let t1: Vec<u32> = vec![4 % vocab];
+            let t2: Vec<u32> = vec![5 % vocab, 6 % vocab, 7 % vocab, 8 % vocab];
+            let t3: Vec<u32> = (0..20).map(|k| (k as u32 + 1) % vocab).collect();
+
+            for dtype in [DType::BFloat16, DType::Float32] {
+                let small_lanes: [(&[u32], &[u32]); 3] = [(&h0, &t0), (&h1, &t1), (&h2, &t2)];
+                let large_lanes: [(&[u32], &[u32]); 4] =
+                    [(&h0, &t0), (&h1, &t1), (&h2, &t2), (&h3, &t3)];
+                for (case_name, specs) in [
+                    ("small_stack", small_lanes.as_slice()),
+                    ("large_heap", large_lanes.as_slice()),
+                ] {
+                    let got = dec.ple_embeddings_lanes(specs, ple_layer, dtype).unwrap();
+                    let mut per_lane = Vec::with_capacity(specs.len());
+                    for &(hist, toks) in specs {
+                        dec.history = hist.to_vec();
+                        per_lane.push(dec.ple_embeddings(toks, ple_layer, dtype).unwrap());
+                    }
+                    let want =
+                        MxArray::concatenate_many(per_lane.iter().collect(), Some(1)).unwrap();
+                    assert_eq!(got.dtype().unwrap(), dtype, "{label}/{case_name} dtype");
+                    assert_eq!(
+                        got.shape().unwrap().as_ref(),
+                        want.shape().unwrap().as_ref(),
+                        "{label}/{case_name} shape"
+                    );
+                    if dtype == DType::BFloat16 {
+                        assert_eq!(
+                            got.to_uint16_native().unwrap(),
+                            want.to_uint16_native().unwrap(),
+                            "{label}/{case_name} BF16 bits must match per-lane ple_embeddings"
+                        );
+                    } else {
+                        assert_eq!(
+                            got.to_float32()
+                                .unwrap()
+                                .iter()
+                                .map(|v| v.to_bits())
+                                .collect::<Vec<_>>(),
+                            want.to_float32()
+                                .unwrap()
+                                .iter()
+                                .map(|v| v.to_bits())
+                                .collect::<Vec<_>>(),
+                            "{label}/{case_name} F32 bits must match per-lane ple_embeddings"
+                        );
+                    }
+                }
             }
         }
     }

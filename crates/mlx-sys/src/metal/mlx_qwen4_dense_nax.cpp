@@ -59,8 +59,7 @@ MTL::ComputePipelineState* get_cached_dense_nax_pipe(
   return pipe;
 }
 
-uint32_t choose_splits(uint32_t n, uint32_t k, uint32_t cores) {
-  const uint32_t tiles = n / 64u;
+uint32_t choose_splits_for_tiles(uint32_t tiles, uint32_t k, uint32_t cores) {
   const uint32_t target_tgs = 3u * std::max<uint32_t>(cores, 1u);
   if (tiles >= target_tgs) {
     return 1u;
@@ -77,12 +76,16 @@ uint32_t choose_splits(uint32_t n, uint32_t k, uint32_t cores) {
 
 class Qwen4DenseNax : public UnaryPrimitive {
  public:
-  explicit Qwen4DenseNax(Stream s) : UnaryPrimitive(s) {}
+  explicit Qwen4DenseNax(Stream s, bool symmetric = false)
+      : UnaryPrimitive(s), symmetric_(symmetric) {}
 
   DEFINE_NAME(Qwen4DenseNax)
 
   bool is_equivalent(const Primitive& other) const override {
-    return typeid(*this) == typeid(other);
+    if (typeid(*this) != typeid(other)) {
+      return false;
+    }
+    return symmetric_ == static_cast<const Qwen4DenseNax&>(other).symmetric_;
   }
 
   std::vector<Shape> output_shapes(const std::vector<array>& inputs) override {
@@ -96,6 +99,9 @@ class Qwen4DenseNax : public UnaryPrimitive {
   }
 
   void eval_gpu(const std::vector<array>& inputs, array& out) override;
+
+ private:
+  bool symmetric_;
 };
 
 #ifdef MLX_NODE_METAL_ENABLED
@@ -108,11 +114,60 @@ void Qwen4DenseNax::eval_gpu(const std::vector<array>& inputs, array& out) {
   const array x = metal_helpers::ensure_aligned_contiguous(inputs[0], s, enc);
   const array w = metal_helpers::ensure_aligned_contiguous(inputs[1], s, enc);
   const array scales = metal_helpers::ensure_aligned_contiguous(inputs[2], s, enc);
-  const array biases = metal_helpers::ensure_aligned_contiguous(inputs[3], s, enc);
 
   const uint32_t k = static_cast<uint32_t>(x.shape(-1));
   const uint32_t m = static_cast<uint32_t>(x.size() / k);
   const uint32_t n = static_cast<uint32_t>(w.shape(0));
+  if (symmetric_) {
+    if (m < 1u || m > 16u || k < 64u || (k % 64u) != 0u || n < 1u) {
+      throw std::invalid_argument("Qwen4DenseSymNax replay shape out of range");
+    }
+    out.set_data(allocator::malloc(out.nbytes()));
+
+    const uint32_t cores = static_cast<uint32_t>(std::max(1, mlx_gpu_core_count()));
+    const uint32_t grid_x = (n + 127u) / 128u;
+    const uint32_t splits = choose_splits_for_tiles(grid_x, k, cores);
+    const Qwen4DenseNaxParams params{m, n, k, splits};
+    const std::string kname = "qwen4_q8_sym_nax_m16";
+    const float dummy_f32 = 0.0f;
+
+    if (splits == 1u) {
+      enc.set_compute_pipeline_state(get_cached_dense_nax_pipe(d, kname));
+      enc.set_input_array_with_budget(w, 0, 0);
+      enc.set_input_array_with_budget(scales, 1, 0);
+      enc.set_input_array(x, 2);
+      enc.set_output_array(out, 3);
+      enc.set_bytes(dummy_f32, 4);
+      enc.set_bytes(params, 5);
+      enc.dispatch_threadgroups(MTL::Size(grid_x, 1u, 1u), MTL::Size(128u, 1u, 1u));
+    } else {
+      array partials({static_cast<int>(splits * m * n)}, float32, nullptr, {});
+      partials.set_data(allocator::malloc(partials.nbytes()));
+      enc.add_temporary(partials);
+
+      enc.set_compute_pipeline_state(get_cached_dense_nax_pipe(d, kname));
+      enc.set_input_array_with_budget(w, 0, 0);
+      enc.set_input_array_with_budget(scales, 1, 0);
+      enc.set_input_array(x, 2);
+      enc.set_bytes(dummy_f32, 3);
+      enc.set_output_array(partials, 4);
+      enc.set_bytes(params, 5);
+      enc.dispatch_threadgroups(
+          MTL::Size(grid_x, splits, 1u), MTL::Size(128u, 1u, 1u));
+
+      enc.set_compute_pipeline_state(
+          get_cached_dense_nax_pipe(d, "qwen4_q8_nax_split_reduce"));
+      enc.set_input_array(partials, 0);
+      enc.set_output_array(out, 1);
+      enc.set_bytes(params, 2);
+      const uint32_t total = m * n;
+      enc.dispatch_threadgroups(
+          MTL::Size((total + 255u) / 256u, 1u, 1u), MTL::Size(256u, 1u, 1u));
+    }
+    return;
+  }
+
+  const array biases = metal_helpers::ensure_aligned_contiguous(inputs[3], s, enc);
   if (m < 1u || m > 16u || k < 64u || (k % 64u) != 0u ||
       n < 64u || (n % 64u) != 0u) {
     throw std::invalid_argument("Qwen4DenseNax replay shape out of range");
@@ -121,7 +176,7 @@ void Qwen4DenseNax::eval_gpu(const std::vector<array>& inputs, array& out) {
   out.set_data(allocator::malloc(out.nbytes()));
 
   const uint32_t cores = static_cast<uint32_t>(std::max(1, mlx_gpu_core_count()));
-  const uint32_t splits = choose_splits(n, k, cores);
+  const uint32_t splits = choose_splits_for_tiles(n / 64u, k, cores);
   const Qwen4DenseNaxParams params{m, n, k, splits};
   // Always route M in 1..=16 to `qwen4_q8_nax_m16`: native `matmul2d(16, 32, 32)`
   // is 30-45% faster than `matmul2d(8, 32, 32)` on M5 Max and already bounds-
@@ -244,6 +299,56 @@ extern "C" mlx_array* mlx_qwen4_dense_nax(
   (void)weight;
   (void)scales;
   (void)biases;
+#endif
+  return nullptr;
+}
+
+extern "C" mlx_array* mlx_qwen4_dense_sym_nax(
+    mlx_array* input,
+    mlx_array* weight,
+    mlx_array* scales) {
+#ifdef MLX_NODE_METAL_ENABLED
+  try {
+    if (!input || !weight || !scales ||
+        !mlx::core::qwen4_dense_nax::available()) {
+      return nullptr;
+    }
+    const auto& x = *reinterpret_cast<mlx::core::array*>(input);
+    const auto& w = *reinterpret_cast<mlx::core::array*>(weight);
+    const auto& s = *reinterpret_cast<mlx::core::array*>(scales);
+    if (x.ndim() < 2 || x.dtype() != mlx::core::bfloat16 || x.shape(-1) <= 0) {
+      return nullptr;
+    }
+    const int k = x.shape(-1);
+    const int rows = static_cast<int>(x.size() / k);
+    if (rows < 1 || rows > 16 || k < 64 || (k % 64) != 0) {
+      return nullptr;
+    }
+    if (w.ndim() != 2 || w.dtype() != mlx::core::uint32 ||
+        s.ndim() != 2 || s.dtype() != mlx::core::float16) {
+      return nullptr;
+    }
+    const int n = w.shape(0);
+    if (n < 1 || w.shape(1) != k / 4 ||
+        s.shape(0) != n || s.shape(1) != k / 32) {
+      return nullptr;
+    }
+    auto out_shape = x.shape();
+    out_shape.back() = n;
+    auto out = mlx::core::array(
+        std::move(out_shape),
+        mlx::core::bfloat16,
+        std::make_shared<mlx::core::qwen4_dense_nax::Qwen4DenseNax>(
+            mlx::core::to_stream(mlx::core::Device::gpu), /*symmetric=*/true),
+        {x, w, s});
+    return reinterpret_cast<mlx_array*>(new mlx::core::array(std::move(out)));
+  } catch (const std::exception& e) {
+    std::cerr << "Qwen4 dense symmetric NAX: " << e.what() << std::endl;
+  }
+#else
+  (void)input;
+  (void)weight;
+  (void)scales;
 #endif
   return nullptr;
 }

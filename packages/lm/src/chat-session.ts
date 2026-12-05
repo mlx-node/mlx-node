@@ -1042,6 +1042,17 @@ function isThinkingOffEffort(effort: string | undefined): boolean {
   return effort === 'none' || effort === 'off';
 }
 
+/** Shallow-merge `over` onto `base`, skipping any `undefined` values in `over`. */
+function mergeDefined(base: ChatConfig, over: ChatConfig): ChatConfig {
+  const out: ChatConfig = { ...base };
+  for (const [key, value] of Object.entries(over) as [string, unknown][]) {
+    if (value !== undefined) {
+      (out as Record<string, unknown>)[key] = value;
+    }
+  }
+  return out;
+}
+
 /** Mirror the native default used by `resolve_include_reasoning`. */
 function includesReasoning(config: ChatConfig): boolean {
   return config.includeReasoning ?? !isThinkingOffEffort(config.reasoningEffort);
@@ -1447,6 +1458,13 @@ export interface ChatSessionOptions {
    * and default-resolution rules.
    */
   defaultConfig?: ChatConfig;
+  /**
+   * Optional sampling defaults applied on top of `defaultConfig` when a turn
+   * runs in non-thinking mode (`reasoningEffort` is `'none'` or `'off'`).
+   * Per-call overlay fields still take precedence so explicit caller values
+   * (`temperature`, `topP`, `topK`, `presencePenalty`, etc.) always win.
+   */
+  nonThinkingSamplingDefaults?: ChatConfig;
 }
 
 /**
@@ -1526,6 +1544,7 @@ export class ChatSession<M extends SessionCapableModel = SessionCapableModel> {
   private readonly model: M;
   private readonly system: string | undefined;
   private readonly defaultConfig: ChatConfig;
+  private readonly nonThinkingSamplingDefaults: ChatConfig | undefined;
   /**
    * Stable native cache/scheduler identity for this JS session.
    *
@@ -1598,6 +1617,7 @@ export class ChatSession<M extends SessionCapableModel = SessionCapableModel> {
     this.model = model;
     this.system = options.system;
     this.defaultConfig = options.defaultConfig ?? {};
+    this.nonThinkingSamplingDefaults = options.nonThinkingSamplingDefaults;
     this.activeTools = this.defaultConfig.tools;
   }
 
@@ -2697,11 +2717,27 @@ export class ChatSession<M extends SessionCapableModel = SessionCapableModel> {
     if (this.disposed) {
       throw new Error('ChatSession: session has been disposed');
     }
-    const merged: ChatConfig = {
-      ...this.defaultConfig,
-      ...overlay,
-      reuseCache: true,
-    };
+    const rawEffort =
+      overlay?.reasoningEffort !== undefined ? overlay.reasoningEffort : this.defaultConfig.reasoningEffort;
+    const effectiveEffort = this.model.normalizeReasoningEffort
+      ? this.model.normalizeReasoningEffort(rawEffort)
+      : rawEffort;
+    const baseDefaults =
+      this.nonThinkingSamplingDefaults !== undefined && isThinkingOffEffort(effectiveEffort)
+        ? mergeDefined(this.defaultConfig, this.nonThinkingSamplingDefaults)
+        : this.defaultConfig;
+    const merged: ChatConfig = { ...baseDefaults };
+    if (overlay !== undefined) {
+      for (const [key, value] of Object.entries(overlay) as [string, unknown][]) {
+        // Never let an explicit `{ field: undefined }` in the overlay wipe a
+        // defined default, while preserving explicit `undefined` own keys when
+        // no default exists.
+        if (value !== undefined || (merged as Record<string, unknown>)[key] === undefined) {
+          (merged as Record<string, unknown>)[key] = value;
+        }
+      }
+    }
+    merged.reuseCache = true;
     const requestedOwnerId = merged.cacheOwnerId;
     if (this.cacheOwnerId === null) {
       if (establishCacheOwner) {

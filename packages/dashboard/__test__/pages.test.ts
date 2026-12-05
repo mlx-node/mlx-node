@@ -68,7 +68,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vite-plus/test';
 
-import { MODEL_CATALOG } from '../../agent/src/catalog.js';
+import { catalogBuildSlug, MODEL_CATALOG } from '../../agent/src/catalog.js';
 import type { ApiResponse } from '../src/api/errors.js';
 import { catalogWithState } from '../src/catalog.js';
 import type { DownloadEvent } from '../src/download.js';
@@ -1234,7 +1234,12 @@ describe('Models page — the Install affordance', () => {
   it.each([32, 36, 64, 128])('hostNote gives Qwen4-35B-A3B no memory note on a %i GiB Mac', (gib) => {
     const host = { totalMemBytes: gib * 1024 ** 3, diskFreeBytes: null };
     const entry = MODEL_CATALOG.find((item) => item.label === 'Qwen4-35B-A3B')!;
-    expect(hostNote({ sizeGb: entry.builds[0].sizeGb, present: false }, entry.minMemoryGb, host)).toBeNull();
+    for (const build of entry.builds) {
+      expect(
+        hostNote({ sizeGb: build.sizeGb, present: false, minMemoryGb: build.minMemoryGb }, entry.minMemoryGb, host),
+        build.id,
+      ).toBeNull();
+    }
   });
 
   function draftItem(present = false): NonNullable<CatalogItem['draft']> {
@@ -4505,35 +4510,35 @@ describe('Models page — the Install affordance', () => {
 
     it('renders the darwin-only Qwen4-35B-A3B download card with its autoInstall DFlash2 add-on and omits it on linux', async () => {
       const qwen4Entry = MODEL_CATALOG.find((item) => item.label === 'Qwen4-35B-A3B')!;
-      const qwen4Build = qwen4Entry.builds[0];
       const qwen4Draft = qwen4Entry.draft!;
       const qwen4Item: CatalogItem = {
         label: qwen4Entry.label,
         description: qwen4Entry.description,
         category: 'chat',
+        isDefault: qwen4Entry.isDefault,
         minMemoryGb: qwen4Entry.minMemoryGb,
         platforms: qwen4Entry.platforms,
-        builds: [
-          {
-            id: qwen4Build.id,
-            hfRepo: qwen4Build.hfRepo,
-            sizeGb: qwen4Build.sizeGb,
-            source: qwen4Build.source,
-            included: qwen4Build.included,
-            assetsRepo: qwen4Build.assetsRepo,
-            slug: 'qwen4-35b-a3b-gguf',
-            installed: false,
-            present: false,
-            heldBy: null,
-            blockedByForeignDir: false,
-            blocker: null,
-            localRevision: null,
-            localAssetsRepo: null,
-            localAssetsRevision: null,
-            located: null,
-            listed: false,
-          },
-        ],
+        builds: qwen4Entry.builds.map((build) => ({
+          id: build.id,
+          hfRepo: build.hfRepo,
+          sizeGb: build.sizeGb,
+          source: build.source,
+          ...(build.note !== undefined ? { note: build.note } : {}),
+          ...(build.included !== undefined ? { included: build.included } : {}),
+          ...(build.minMemoryGb !== undefined ? { minMemoryGb: build.minMemoryGb } : {}),
+          assetsRepo: build.assetsRepo,
+          slug: catalogBuildSlug(build, 'darwin'),
+          installed: false,
+          present: false,
+          heldBy: null,
+          blockedByForeignDir: false,
+          blocker: null,
+          localRevision: null,
+          localAssetsRepo: null,
+          localAssetsRevision: null,
+          located: null,
+          listed: false,
+        })),
         draft: {
           label: qwen4Draft.label,
           hfRepo: qwen4Draft.hfRepo,
@@ -4566,7 +4571,7 @@ describe('Models page — the Install affordance', () => {
             body: {
               id: `qwen4-job-${seq}`,
               slug,
-              repo: slug === 'qwen4-35b-a3b-dflash2' ? qwen4Draft.hfRepo : qwen4Build.hfRepo,
+              repo: slug === 'qwen4-35b-a3b-dflash2' ? qwen4Draft.hfRepo : qwen4Entry.builds[0].hfRepo,
               kind: 'install',
             },
           };
@@ -4576,17 +4581,17 @@ describe('Models page — the Install affordance', () => {
         text.includes(qwen4Entry.label),
       );
       await settle();
-      const card = mounted.container.querySelector('[data-model="qwen4-35b-a3b-gguf"]');
+      const card = mounted.container.querySelector('[data-model="qwen4-35b-a3b-gguf-ud-q6_k"]');
       expect(card).not.toBeNull();
       const companion = card!.querySelector('[role="group"][aria-label="Qwen4-35B-A3B DFlash2 add-on"]')!;
       expect(companion).not.toBeNull();
       expect(companion.textContent).toContain('Included');
       expect(companion.textContent).toContain('0.79 GB');
 
-      await act(async () => buttonNamed(card!, 'Install').click());
+      await act(async () => buttonNamed(card!, 'Install UD-Q6_K').click());
       await waitFor(() => openedStreams.includes('qwen4-job-1') && openedStreams.includes('qwen4-job-2'));
       expect(posts(darwinCalls, '/downloads')).toEqual([
-        { slug: 'qwen4-35b-a3b-gguf' },
+        { slug: 'qwen4-35b-a3b-gguf-ud-q6_k' },
         { slug: 'qwen4-35b-a3b-dflash2' },
       ]);
 
@@ -4614,7 +4619,75 @@ describe('Models page — the Install affordance', () => {
         text.includes('Recommended models'),
       );
       await settle();
+      expect(mounted.container.querySelector('[data-model="qwen4-35b-a3b-gguf-ud-q6_k"]')).toBeNull();
       expect(mounted.container.querySelector('[data-model="qwen4-35b-a3b-gguf"]')).toBeNull();
+    });
+
+    it('gates Qwen4-35B-A3B UD-Q6_K at >=64 GiB and promotes Inkling-2-Mini to Default below 32 GiB on the Models page', async () => {
+      const modelsDir = mkdtempSync(join(tmpdir(), 'mlx-dashboard-models-qwen4-ram-'));
+      onTestFinished(() => rmSync(modelsDir, { recursive: true, force: true }));
+      const darwinCatalog = catalogWithState(modelsDir, 'darwin');
+
+      const mountAt = async (gib: number) => {
+        mounted?.unmount();
+        mounted = undefined;
+        restoreApi?.();
+        restoreApi = undefined;
+        serveJobs(
+          {
+            '/models': { models: [], companions: [], warnings: [], dir: modelsDir },
+            '/host': { totalMemBytes: gib * 1024 ** 3, diskFreeBytes: null, platform: 'darwin' },
+            '/catalog': { items: darwinCatalog },
+            '/catalog/updates': { items: [] },
+            '/downloads': { jobs: [] },
+          },
+          () => ({ ok: false, status: 404, code: 'E_NOT_FOUND', message: 'no' }),
+        );
+        mounted = await renderPage(createElement(MemoryRouter, null, createElement(Models)), (text) =>
+          text.includes('Inkling-2-Mini'),
+        );
+        await settle();
+      };
+
+      // 64 GiB darwin: Qwen4-35B-A3B has Default badge and SegmentedControl [UD-Q6_K, UD-Q4_K_XL] defaulting to UD-Q6_K.
+      await mountAt(64);
+      const card64 = mounted!.container.querySelector('[data-model="qwen4-35b-a3b-gguf-ud-q6_k"]');
+      expect(card64).not.toBeNull();
+      expect(card64!.getAttribute('data-build')).toBe('qwen4-35b-a3b-gguf-ud-q6_k');
+      expect(card64!.querySelector('[data-row="title"]')?.textContent).toContain('Default');
+      const segmentGroup = card64!.querySelector('[role="group"][aria-label="Build of Qwen4-35B-A3B"]');
+      expect(segmentGroup).not.toBeNull();
+      const segmentButtons = [...segmentGroup!.querySelectorAll<HTMLButtonElement>('button[data-value]')];
+      expect(segmentButtons.map((el) => el.textContent?.trim())).toEqual(['UD-Q6_K', 'UD-Q4_K_XL']);
+      expect(segmentButtons[0]!.getAttribute('aria-pressed')).toBe('true');
+      expect(segmentButtons[1]!.getAttribute('aria-pressed')).toBe('false');
+      expect(card64!.textContent).toContain('51.9 GB · Unsloth GGUF · Recommended');
+      expect(
+        mounted!.container.querySelector('[data-model="inkling-2-mini-gguf"] [data-row="title"]')?.textContent,
+      ).not.toContain('Default');
+
+      // 32 GiB darwin: Qwen4-35B-A3B has Default badge and ONLY UD-Q4_K_XL (no SegmentedControl, no UD-Q6_K).
+      await mountAt(32);
+      const card32 = mounted!.container.querySelector('[data-model="qwen4-35b-a3b-gguf"]');
+      expect(card32).not.toBeNull();
+      expect(card32!.getAttribute('data-build')).toBe('qwen4-35b-a3b-gguf');
+      expect(card32!.querySelector('[data-row="title"]')?.textContent).toContain('Default');
+      expect(card32!.querySelector('[role="group"][aria-label="Build of Qwen4-35B-A3B"]')).toBeNull();
+      expect(card32!.querySelector('button[data-value]')).toBeNull();
+      expect(card32!.textContent).toContain('UD-Q4_K_XL');
+      expect(card32!.textContent).not.toContain('UD-Q6_K');
+      expect(card32!.textContent).toContain('47.4 GB · Unsloth GGUF');
+      expect(
+        mounted!.container.querySelector('[data-model="inkling-2-mini-gguf"] [data-row="title"]')?.textContent,
+      ).not.toContain('Default');
+
+      // 24 GiB darwin: Qwen4-35B-A3B is hidden and Inkling-2-Mini carries the Default badge.
+      await mountAt(24);
+      expect(mounted!.container.querySelector('[data-model="qwen4-35b-a3b-gguf-ud-q6_k"]')).toBeNull();
+      expect(mounted!.container.querySelector('[data-model="qwen4-35b-a3b-gguf"]')).toBeNull();
+      expect(
+        mounted!.container.querySelector('[data-model="inkling-2-mini-gguf"] [data-row="title"]')?.textContent,
+      ).toContain('Default');
     });
   });
 });

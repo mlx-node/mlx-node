@@ -71,19 +71,39 @@ bool launches() {
                               device, "dflash2_rows", "mass", "dflash2_rows_mass"),
                   DFLASH2_ROWS_SHARD_THREADS) &&
           fits(device, fast::paged::get_prebuilt_kernel(
+                           device, "dflash2_rows", "mass_bf16",
+                           "dflash2_rows_mass_bf16"),
+               DFLASH2_ROWS_SHARD_THREADS) &&
+          fits(device, fast::paged::get_prebuilt_kernel(
                            device, "dflash2_rows", "select", "dflash2_rows_select"),
+               DFLASH2_ROWS_THREADS) &&
+          fits(device, fast::paged::get_prebuilt_kernel(
+                           device, "dflash2_rows", "select_bf16",
+                           "dflash2_rows_select_bf16"),
                DFLASH2_ROWS_THREADS) &&
           fits(device, fast::paged::get_prebuilt_kernel(
                            device, "dflash2_rows", "full_search",
                            "dflash2_rows_full_search"),
                DFLASH2_ROWS_THREADS) &&
           fits(device, fast::paged::get_prebuilt_kernel(
+                           device, "dflash2_rows", "full_search_bf16",
+                           "dflash2_rows_full_search_bf16"),
+               DFLASH2_ROWS_THREADS) &&
+          fits(device, fast::paged::get_prebuilt_kernel(
                            device, "dflash2_rows", "full_ranges",
                            "dflash2_rows_full_ranges"),
                DFLASH2_ROWS_THREADS) &&
           fits(device, fast::paged::get_prebuilt_kernel(
+                           device, "dflash2_rows", "full_ranges_bf16",
+                           "dflash2_rows_full_ranges_bf16"),
+               DFLASH2_ROWS_THREADS) &&
+          fits(device, fast::paged::get_prebuilt_kernel(
                            device, "dflash2_rows", "full_finalize",
                            "dflash2_rows_full_finalize"),
+               DFLASH2_ROWS_FINALIZE_THREADS) &&
+          fits(device, fast::paged::get_prebuilt_kernel(
+                           device, "dflash2_rows", "full_finalize_bf16",
+                           "dflash2_rows_full_finalize_bf16"),
                DFLASH2_ROWS_FINALIZE_THREADS);
     } catch (const std::exception& e) {
       mlx_trace_native_error("dflash2_sampled_rows", e.what());
@@ -108,9 +128,7 @@ bool available() {
 }
 
 bool supported_logits_dtype(Dtype dtype) {
-#ifdef MLX_NODE_METAL_ENABLED
-  return dtype == float32;
-#elif defined(MLX_NODE_CUDA_ENABLED)
+#if defined(MLX_NODE_METAL_ENABLED) || defined(MLX_NODE_CUDA_ENABLED)
   return dtype == float32 || dtype == bfloat16;
 #else
   (void)dtype;
@@ -118,7 +136,7 @@ bool supported_logits_dtype(Dtype dtype) {
 #endif
 }
 
-// logits [R, V] f32 (or bf16 on CUDA), uniforms [R] f32, and for D > 0 drafted
+// logits [R, V] f32/bf16, uniforms [R] f32, and for D > 0 drafted
 // rows: draft ids [D] i32, candidate ids [D, C] i32, candidate probabilities
 // [D, C] f32.
 bool supported(const std::vector<array>& a, int drafted, int top_k) {
@@ -183,11 +201,13 @@ class Dflash2SampledRows : public fast::Custom {
       in.push_back(std::move(contiguous));
     }
     const int rows = int(params_.rows);
+    const bool bf16 = in[0].dtype() == bfloat16;
     array masses({rows * int(DFLASH2_ROWS_SHARDS), 3}, float32, nullptr, {});
     masses.set_data(allocator::malloc(masses.nbytes()));
     enc.add_temporary(masses);
     enc.set_compute_pipeline_state(fast::paged::get_prebuilt_kernel(
-        device, "dflash2_rows", "mass", "dflash2_rows_mass"));
+        device, "dflash2_rows", bf16 ? "mass_bf16" : "mass",
+        bf16 ? "dflash2_rows_mass_bf16" : "dflash2_rows_mass"));
     enc.set_input_array(in[0], 0);
     enc.set_output_array(masses, 1);
     enc.set_bytes(params_, 2);
@@ -195,7 +215,8 @@ class Dflash2SampledRows : public fast::Custom {
                               MTL::Size(DFLASH2_ROWS_SHARD_THREADS, 1, 1));
     if (params_.top_k > 0) {
       enc.set_compute_pipeline_state(fast::paged::get_prebuilt_kernel(
-          device, "dflash2_rows", "select", "dflash2_rows_select"));
+          device, "dflash2_rows", bf16 ? "select_bf16" : "select",
+          bf16 ? "dflash2_rows_select_bf16" : "dflash2_rows_select"));
       enc.set_input_array(in[0], 0);
       enc.set_input_array(masses, 1);
       // A cycle with no drafted row reads none of the draft buffers.
@@ -214,7 +235,8 @@ class Dflash2SampledRows : public fast::Custom {
         rules.set_data(allocator::malloc(rules.nbytes()));
         enc.add_temporary(rules);
         enc.set_compute_pipeline_state(fast::paged::get_prebuilt_kernel(
-            device, "dflash2_rows", "full_search", "dflash2_rows_full_search"));
+            device, "dflash2_rows", bf16 ? "full_search_bf16" : "full_search",
+            bf16 ? "dflash2_rows_full_search_bf16" : "dflash2_rows_full_search"));
         enc.set_input_array(in[0], 0);
         enc.set_input_array(masses, 1);
         enc.set_output_array(rules, 2);
@@ -226,7 +248,8 @@ class Dflash2SampledRows : public fast::Custom {
       ranges.set_data(allocator::malloc(ranges.nbytes()));
       enc.add_temporary(ranges);
       enc.set_compute_pipeline_state(fast::paged::get_prebuilt_kernel(
-          device, "dflash2_rows", "full_ranges", "dflash2_rows_full_ranges"));
+          device, "dflash2_rows", bf16 ? "full_ranges_bf16" : "full_ranges",
+          bf16 ? "dflash2_rows_full_ranges_bf16" : "dflash2_rows_full_ranges"));
       enc.set_input_array(in[0], 0);
       enc.set_input_array(masses, 1);
       enc.set_input_array(rules, 2);
@@ -235,7 +258,9 @@ class Dflash2SampledRows : public fast::Custom {
       enc.dispatch_threadgroups(MTL::Size(rows * DFLASH2_ROWS_FULL_GROUPS, 1, 1),
                                 MTL::Size(DFLASH2_ROWS_THREADS, 1, 1));
       enc.set_compute_pipeline_state(fast::paged::get_prebuilt_kernel(
-          device, "dflash2_rows", "full_finalize", "dflash2_rows_full_finalize"));
+          device, "dflash2_rows", bf16 ? "full_finalize_bf16" : "full_finalize",
+          bf16 ? "dflash2_rows_full_finalize_bf16"
+               : "dflash2_rows_full_finalize"));
       enc.set_input_array(in[0], 0);
       enc.set_input_array(masses, 1);
       enc.set_input_array(rules, 2);
@@ -275,8 +300,16 @@ bool launches_tree() {
                               "dflash2_rows_tree_select"),
                   DFLASH2_ROWS_THREADS) &&
           fits(device, fast::paged::get_prebuilt_kernel(
+                           device, "dflash2_rows", "tree_select_bf16",
+                           "dflash2_rows_tree_select_bf16"),
+               DFLASH2_ROWS_THREADS) &&
+          fits(device, fast::paged::get_prebuilt_kernel(
                            device, "dflash2_rows", "tree_finalize",
                            "dflash2_rows_tree_finalize"),
+               DFLASH2_ROWS_FINALIZE_THREADS) &&
+          fits(device, fast::paged::get_prebuilt_kernel(
+                           device, "dflash2_rows", "tree_finalize_bf16",
+                           "dflash2_rows_tree_finalize_bf16"),
                DFLASH2_ROWS_FINALIZE_THREADS);
     } catch (const std::exception& e) {
       mlx_trace_native_error("dflash2_sampled_tree_rows", e.what());
@@ -367,11 +400,13 @@ class Dflash2SampledTreeRows : public fast::Custom {
       in.push_back(std::move(contiguous));
     }
     const int rows = int(params_.rows);
+    const bool bf16 = in[0].dtype() == bfloat16;
     array masses({rows * int(DFLASH2_ROWS_SHARDS), 3}, float32, nullptr, {});
     masses.set_data(allocator::malloc(masses.nbytes()));
     enc.add_temporary(masses);
     enc.set_compute_pipeline_state(fast::paged::get_prebuilt_kernel(
-        device, "dflash2_rows", "mass", "dflash2_rows_mass"));
+        device, "dflash2_rows", bf16 ? "mass_bf16" : "mass",
+        bf16 ? "dflash2_rows_mass_bf16" : "dflash2_rows_mass"));
     enc.set_input_array(in[0], 0);
     enc.set_output_array(masses, 1);
     enc.set_bytes(params_, 2);
@@ -379,7 +414,8 @@ class Dflash2SampledTreeRows : public fast::Custom {
                               MTL::Size(DFLASH2_ROWS_SHARD_THREADS, 1, 1));
     if (params_.top_k > 0) {
       enc.set_compute_pipeline_state(fast::paged::get_prebuilt_kernel(
-          device, "dflash2_rows", "tree_select", "dflash2_rows_tree_select"));
+          device, "dflash2_rows", bf16 ? "tree_select_bf16" : "tree_select",
+          bf16 ? "dflash2_rows_tree_select_bf16" : "dflash2_rows_tree_select"));
       enc.set_input_array(in[0], 0);
       enc.set_input_array(masses, 1);
       enc.set_input_array(in[1], 2);
@@ -399,7 +435,8 @@ class Dflash2SampledTreeRows : public fast::Custom {
         rules.set_data(allocator::malloc(rules.nbytes()));
         enc.add_temporary(rules);
         enc.set_compute_pipeline_state(fast::paged::get_prebuilt_kernel(
-            device, "dflash2_rows", "full_search", "dflash2_rows_full_search"));
+            device, "dflash2_rows", bf16 ? "full_search_bf16" : "full_search",
+            bf16 ? "dflash2_rows_full_search_bf16" : "dflash2_rows_full_search"));
         enc.set_input_array(in[0], 0);
         enc.set_input_array(masses, 1);
         enc.set_output_array(rules, 2);
@@ -411,7 +448,8 @@ class Dflash2SampledTreeRows : public fast::Custom {
       ranges.set_data(allocator::malloc(ranges.nbytes()));
       enc.add_temporary(ranges);
       enc.set_compute_pipeline_state(fast::paged::get_prebuilt_kernel(
-          device, "dflash2_rows", "full_ranges", "dflash2_rows_full_ranges"));
+          device, "dflash2_rows", bf16 ? "full_ranges_bf16" : "full_ranges",
+          bf16 ? "dflash2_rows_full_ranges_bf16" : "dflash2_rows_full_ranges"));
       enc.set_input_array(in[0], 0);
       enc.set_input_array(masses, 1);
       enc.set_input_array(rules, 2);
@@ -420,7 +458,9 @@ class Dflash2SampledTreeRows : public fast::Custom {
       enc.dispatch_threadgroups(MTL::Size(rows * DFLASH2_ROWS_FULL_GROUPS, 1, 1),
                                 MTL::Size(DFLASH2_ROWS_THREADS, 1, 1));
       enc.set_compute_pipeline_state(fast::paged::get_prebuilt_kernel(
-          device, "dflash2_rows", "tree_finalize", "dflash2_rows_tree_finalize"));
+          device, "dflash2_rows", bf16 ? "tree_finalize_bf16" : "tree_finalize",
+          bf16 ? "dflash2_rows_tree_finalize_bf16"
+               : "dflash2_rows_tree_finalize"));
       enc.set_input_array(in[0], 0);
       enc.set_input_array(masses, 1);
       enc.set_input_array(rules, 2);
@@ -521,17 +561,12 @@ extern "C" int mlx_dflash2_sampled_tree_rows(
   }
 }
 
-// 1: constructed; 0: not taken (no Metal, a GPU the kernels do not launch on,
-// or a shape, dtype or top_k outside the kernels' contract); -1: invalid
-// argument or construction error. The output is `[rows, 4]` f32, one record
-// per row: the draft token's target probability, its draft probability, the
-// row's drawn token (-1: none) and the count of the tokens the row keeps.
-// `draft_ids`, `candidate_ids` and `candidate_probabilities` are null for a
-// cycle with no drafted row.
-extern "C" int mlx_dflash2_sampled_rows(
+namespace {
+int dflash2_sampled_rows_impl(
     mlx_array* logits, mlx_array* uniforms, mlx_array* draft_ids,
     mlx_array* candidate_ids, mlx_array* candidate_probabilities,
-    float temperature, int top_k, float top_p, float min_p, mlx_array** output) {
+    float temperature, int top_k, float top_p, float min_p,
+    bool bonus_sentinel, mlx_array** output) {
   if (output) *output = nullptr;
   try {
     using namespace mlx::core;
@@ -542,6 +577,9 @@ extern "C" int mlx_dflash2_sampled_rows(
     if (drafted != (candidate_ids != nullptr) ||
         drafted != (candidate_probabilities != nullptr))
       return -1;
+#ifndef MLX_NODE_METAL_ENABLED
+    if (bonus_sentinel && drafted) return 0;
+#endif
     if (!dflash2_rows::available()) return 0;
     std::vector<array> a{*reinterpret_cast<array*>(logits),
                          *reinterpret_cast<array*>(uniforms)};
@@ -573,6 +611,9 @@ extern "C" int mlx_dflash2_sampled_rows(
          ((params.filters & DFLASH2_ROWS_MIN_P) != 0u && min_p > 1.0f))) {
       params.filters |= DFLASH2_ROWS_HAS_RULES;
     }
+    if (bonus_sentinel && drafted) {
+      params.filters |= DFLASH2_ROWS_BONUS_SENTINEL;
+    }
     params.inverse_temperature = 1.0f / temperature;
     const Shape shape{a[0].shape(0), int(DFLASH2_ROWS_RECORD)};
     auto result = array(shape, float32,
@@ -584,4 +625,33 @@ extern "C" int mlx_dflash2_sampled_rows(
     mlx_trace_native_error("dflash2_sampled_rows", e.what());
     return -1;
   }
+}
+}  // namespace
+
+// 1: constructed; 0: not taken (no Metal, a GPU the kernels do not launch on,
+// or a shape, dtype or top_k outside the kernels' contract); -1: invalid
+// argument or construction error. The output is `[rows, 4]` f32, one record
+// per row: the draft token's target probability, its draft probability, the
+// row's drawn token (-1: none) and the count of the tokens the row keeps.
+// `draft_ids`, `candidate_ids` and `candidate_probabilities` are null for a
+// cycle with no drafted row.
+extern "C" int mlx_dflash2_sampled_rows(
+    mlx_array* logits, mlx_array* uniforms, mlx_array* draft_ids,
+    mlx_array* candidate_ids, mlx_array* candidate_probabilities,
+    float temperature, int top_k, float top_p, float min_p, mlx_array** output) {
+  return dflash2_sampled_rows_impl(
+      logits, uniforms, draft_ids, candidate_ids, candidate_probabilities,
+      temperature, top_k, top_p, min_p, /*bonus_sentinel=*/false, output);
+}
+
+// Same as `mlx_dflash2_sampled_rows` with `DFLASH2_ROWS_BONUS_SENTINEL` enabled
+// so rows with `draft_ids[r] < 0` are treated as bonus rows (supporting batched
+// multi-lane dispatches with interleaved bonus rows).
+extern "C" int mlx_dflash2_sampled_rows_batched(
+    mlx_array* logits, mlx_array* uniforms, mlx_array* draft_ids,
+    mlx_array* candidate_ids, mlx_array* candidate_probabilities,
+    float temperature, int top_k, float top_p, float min_p, mlx_array** output) {
+  return dflash2_sampled_rows_impl(
+      logits, uniforms, draft_ids, candidate_ids, candidate_probabilities,
+      temperature, top_k, top_p, min_p, /*bonus_sentinel=*/true, output);
 }
