@@ -20,6 +20,8 @@ import { failure, type ApiResponse } from '../src/api/errors.js';
 import { REMOTE_ENGINE_ACTIVE } from '../src/api/handlers/engine.js';
 import { handleRemoteApiCall, NO_REMOTE_CONTROL, type RemoteControlHandler } from '../src/api/handlers/remote.js';
 import type { RuntimeSeries } from '../src/api/handlers/runtime.js';
+import { MemoryGmailSecretStore } from '../src/chat/gmail-account/secrets.js';
+import { MemorySecretStore } from '../src/chat/providers/secrets.js';
 import { NO_REVEAL } from '../src/export/types.js';
 import {
   createLiveWatcher,
@@ -259,7 +261,13 @@ describe('remote routes — runtime integration', () => {
       tracesDir: join(base, 'traces'),
       supervisorPath: join(base, 'supervisor.json'),
       agentHome: join(base, 'agent-home'),
-      chat: { tempRoots: [], root: join(base, 'chat'), homeDir: join(base, 'home') },
+      chat: {
+        tempRoots: [],
+        root: join(base, 'chat'),
+        homeDir: join(base, 'home'),
+        secrets: new MemorySecretStore(),
+        gmail: { secrets: new MemoryGmailSecretStore() },
+      },
       probeHostGpu: async () => undefined,
       engineControl,
       remoteControl,
@@ -1254,7 +1262,13 @@ describe('remote-engine live telemetry and series routing', () => {
       runtimeDir: join(base, 'runtime'),
       supervisorPath: join(base, 'supervisor.json'),
       agentHome: join(base, 'agent-home'),
-      chat: { tempRoots: [], root: join(base, 'chat'), homeDir: join(base, 'home') },
+      chat: {
+        tempRoots: [],
+        root: join(base, 'chat'),
+        homeDir: join(base, 'home'),
+        secrets: new MemorySecretStore(),
+        gmail: { secrets: new MemoryGmailSecretStore() },
+      },
       probeHostGpu: async () => undefined,
       remoteControl,
     });
@@ -1862,6 +1876,8 @@ describe('remote-engine live telemetry and series routing', () => {
         root: join(base, 'chat'),
         homeDir: join(base, 'home'),
         readEndpoint: async () => null,
+        secrets: new MemorySecretStore(),
+        gmail: { secrets: new MemoryGmailSecretStore() },
       },
       probeHostGpu: async () => undefined,
       remoteControl: async (request): Promise<ApiResponse> => {

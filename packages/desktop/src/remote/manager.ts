@@ -956,9 +956,13 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
     pairingTimer = setTimeout(() => {
       pairingTimer = null;
       if (disposed || store === null) return;
-      if (store.getActivePairing() === null) {
+      const active = store.getActivePairing();
+      if (active === null) {
         mdnsAdvertiser?.update({ pairingOpen: false });
         emitState();
+      } else {
+        // Node/libuv timers can fire 1 ms early relative to Date.now(); re-arm until expired.
+        armPairingTimer(active.expiresAt);
       }
     }, delayMs);
     pairingTimer.unref();
