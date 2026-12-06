@@ -5,6 +5,7 @@ const STAYS = [
   'The inference server binds 127.0.0.1 only, and every inference route needs a token.',
   'The Control Panel has no HTTP server and opens no port.',
   'On a Mac, search and page reader keys are stored in the Keychain and are not shown again after you enter them.',
+  'Other Macs can connect to this one only after you turn on sharing in Settings › Remote and pair them, over TLS 1.3 with a post-quantum key exchange.',
 ];
 
 /** C'6. Only what was checked in the code: no "no telemetry" and no "fully offline" line. */
@@ -40,7 +41,8 @@ export default function Local() {
               repository and the issue, pull request, commit or advisory id, never message text. If you connect Gmail,
               the app gets your mail from Google directly, with no server of ours between, and the model reads it on
               your machine. After Chat reads mail, each web search shows what it sends and waits for you, until you pick
-              Always allow.{' '}
+              Always allow. Portato looks for Macs that share on your local network with Bonjour. If you pair two Macs,
+              prompts and replies go between them directly, with no server of ours between.{' '}
               <a className={l.link} href="/privacy#google">
                 How Portato uses Gmail data
               </a>

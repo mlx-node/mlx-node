@@ -22,7 +22,7 @@ export default function PrivacyPage() {
         <div className={c.column}>
           <header className={c.header}>
             <h1 className={c.heading}>Privacy policy</h1>
-            <p className={c.lead}>Last updated: December 4, 2026</p>
+            <p className={c.lead}>Last updated: December 6, 2026</p>
           </header>
           <div className={s.body}>
             <section className={s.section}>
@@ -69,6 +69,10 @@ export default function PrivacyPage() {
                   The inference server listens on 127.0.0.1 only, and every inference request needs a token. The Control
                   Panel opens no port.
                 </li>
+                <li>
+                  Sharing with your other Macs is off until you turn it on in Settings › Remote. Then only Macs you pair
+                  can connect, over TLS 1.3.
+                </li>
                 <li>On a Mac, the keys you enter for web search are stored in the Keychain.</li>
                 <li>
                   Export for debug makes a zip file in your Downloads folder. Portato does not send it anywhere. You
@@ -100,6 +104,10 @@ export default function PrivacyPage() {
                   advisory id, never message text.
                 </li>
                 <li>Google, if you connect Gmail. The next section tells what Portato does with Gmail.</li>
+                <li>
+                  Your other Macs. Portato looks for Macs that share on your local network with Bonjour. If you pair two
+                  Macs, prompts and replies go between them directly, with no server of ours between.
+                </li>
               </ul>
               <p className={p.prose}>
                 In Work, the agent runs commands in a folder that you pick. Work starts in Ask mode, where commands wait

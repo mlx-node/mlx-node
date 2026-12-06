@@ -629,7 +629,9 @@ const CSS_TODAY = { raw: 182_032, gzip: 32_400 };
 // router, page motion and sidebar glide, the replay and its 71 frames, the limits) is 1,096,688 B (310,919 B gzip)
 // with its own chunks, 26,811 B (5,060 B gzip) more than the still one, and its stylesheet 83,384 B (13.9 kB gzip):
 // the limits stay, with 6.7 % and 7.4 % of room.
-const CSS_BUDGET = { raw: 320_000, gzip: 55_000 };
+// 2026-12-06: raw raised by 10,000 B for the landing's Remote section (its two demos' stylesheet, 8,605 B, and the
+// section's own, 1,072 B), which left 1,708 B of room; gzip was 85.2 kB, under its limit, and stays.
+const CSS_BUDGET = { raw: 330_000, gzip: 55_000 };
 const HTML_BUDGET = { '/index.html': { raw: 180_000, gzip: 30_000 }, '/portato.html': { raw: 260_000, gzip: 40_000 } };
 
 const assets = readdirSync(join(DIST, 'assets'));

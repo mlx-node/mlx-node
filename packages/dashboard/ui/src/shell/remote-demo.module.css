@@ -1,0 +1,511 @@
+/* The Remote demos (remote-demo.tsx). They fit the What's new stage, 420 x 172 px, with every word whole. The website
+   sets --remote-demo-max to draw them wider. */
+
+.panel {
+  container-type: inline-size;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  max-width: var(--remote-demo-max, 420px);
+  height: 100%;
+  overflow: hidden;
+  color: var(--foreground);
+  font-size: var(--text-xs);
+  line-height: 16px;
+  user-select: none;
+}
+
+.press {
+  display: inline-flex;
+  min-width: 0;
+  flex: none;
+}
+
+/* Pairing: two Macs side by side, the line between them, the note under them. */
+.panel[data-pair] {
+  justify-content: center;
+  gap: var(--space-2-5);
+}
+
+.pairRow {
+  display: flex;
+  min-width: 0;
+  align-items: stretch;
+}
+
+.card {
+  display: flex;
+  min-width: 0;
+  flex: 1 1 0;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-2-5);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-inset);
+  background: var(--surface);
+}
+
+/* The laptop's card holds the wider rows (six PIN slots, the code beside Pair), so it takes more of the row. */
+.card[data-side='client'] {
+  flex-grow: 1.2;
+}
+
+.cardHead {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  white-space: nowrap;
+}
+
+.cardName {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1-5);
+  font-weight: 500;
+}
+
+.cardName svg {
+  flex: none;
+  color: var(--text-secondary);
+}
+
+.cardEnd {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1-5);
+  color: var(--text-muted);
+}
+
+/* One grid cell for every state of a card's body. */
+.cell {
+  display: grid;
+  flex: 1 1 auto;
+}
+
+.layer {
+  display: flex;
+  min-width: 0;
+  grid-area: 1 / 1;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+
+.label {
+  color: var(--text-secondary);
+}
+
+/* The host's PIN, as Settings › Remote prints it, at the stage's size. */
+.pinCode {
+  font-family: var(--font-code);
+  font-size: var(--text-lg);
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.18em;
+  line-height: 1.25;
+  white-space: nowrap;
+}
+
+.meta {
+  display: flex;
+  flex-direction: column;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.device {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: var(--space-1-5);
+  margin-top: var(--space-0-5);
+  white-space: nowrap;
+}
+
+.device > svg {
+  flex: none;
+  color: var(--text-secondary);
+}
+
+.deviceName {
+  font-weight: 500;
+}
+
+.online {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1-5);
+  margin-left: var(--space-1);
+  color: var(--text-muted);
+}
+
+.slots {
+  display: flex;
+  gap: var(--space-1);
+}
+
+.slot {
+  display: grid;
+  width: 20px;
+  height: 24px;
+  box-sizing: border-box;
+  place-items: center;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-mark);
+  background: var(--background);
+  font-family: var(--font-code);
+  font-variant-numeric: tabular-nums;
+  transition: border-color var(--duration-fast) var(--ease-standard);
+}
+
+.slot[data-focus] {
+  border-color: var(--accent);
+}
+
+.confirmRow {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  margin-top: var(--space-1);
+}
+
+.codeMatch {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.codeMatch > svg {
+  flex: none;
+  color: var(--success);
+}
+
+/* The Pair button and the Paired badge share one cell at the row's end, as tall as the button. */
+.action {
+  display: grid;
+  min-height: var(--control-height-sm);
+  flex: none;
+  align-items: center;
+  justify-items: end;
+}
+
+.actionLayer {
+  display: inline-flex;
+  grid-area: 1 / 1;
+}
+
+/* The line between the Macs: two ports, a dashed line, the solid line drawn from the laptop's side, the shield. */
+.wire {
+  position: relative;
+  width: 36px;
+  height: 16px;
+  flex: none;
+  align-self: center;
+}
+
+.dashed,
+.solid {
+  position: absolute;
+  top: 7px;
+  right: 6px;
+  left: 6px;
+  height: 0;
+}
+
+.dashed {
+  border-top: 1px dashed var(--border);
+}
+
+.solid {
+  border-top: 1px solid var(--success);
+  transform-origin: right center;
+}
+
+.port {
+  position: absolute;
+  top: 4px;
+  width: 7px;
+  height: 7px;
+  box-sizing: border-box;
+  border: 1px solid var(--text-muted);
+  border-radius: 50%;
+  background: var(--surface);
+}
+
+.port[data-side='host'] {
+  left: -3px;
+}
+
+.port[data-side='client'] {
+  right: -3px;
+}
+
+.seal {
+  position: absolute;
+  top: 0;
+  left: 10px;
+  display: grid;
+  width: 16px;
+  height: 16px;
+  box-sizing: border-box;
+  place-items: center;
+  border: 1px solid color-mix(in oklab, var(--info) 38%, var(--border));
+  border-radius: 50%;
+  background: color-mix(in oklab, var(--info) 10%, var(--surface));
+  color: var(--info);
+}
+
+.note {
+  margin: 0;
+  color: var(--text-secondary);
+  text-align: center;
+  white-space: nowrap;
+}
+
+/* Switching: a small window with the title bar's host pill, the switcher under it and the chat. */
+.panel[data-window] {
+  position: relative;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-inset);
+  background: var(--surface);
+}
+
+.titleBar {
+  display: flex;
+  height: 36px;
+  box-sizing: border-box;
+  flex: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: 0 var(--space-1-5) 0 var(--space-2-5);
+  border-bottom: 1px solid var(--border);
+}
+
+.titleText {
+  color: var(--text-secondary);
+  font-weight: 500;
+}
+
+/* The pill of shell/host-switcher.module.css, the whole label always shown. */
+.trigger {
+  display: inline-flex;
+  height: var(--control-height-sm);
+  box-sizing: border-box;
+  flex: none;
+  align-items: center;
+  gap: var(--space-1-5);
+  padding: 0 var(--space-2-5);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  background: color-mix(in oklab, var(--surface-muted) 55%, transparent);
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  transition:
+    background-color var(--duration-fast) var(--ease-standard),
+    border-color var(--duration-fast) var(--ease-standard);
+}
+
+.trigger[data-remote] {
+  border-color: color-mix(in oklab, var(--info) 38%, var(--border));
+  background: color-mix(in oklab, var(--info) 10%, var(--surface));
+}
+
+.triggerLabel {
+  position: relative;
+  display: inline-flex;
+}
+
+.chevron {
+  flex: none;
+  color: var(--text-muted);
+}
+
+.popover {
+  position: absolute;
+  top: 40px;
+  right: var(--space-1-5);
+  z-index: 1;
+  display: grid;
+  width: max-content;
+  gap: var(--space-1);
+  padding: var(--space-1-5);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-panel);
+  background: var(--surface-raised);
+  box-shadow: var(--shadow-floating);
+}
+
+.hostRow {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-1) var(--space-2);
+  border-radius: calc(var(--radius-panel) - var(--space-1-5));
+  transition: background-color var(--duration-fast) var(--ease-standard);
+}
+
+.hostRow[data-active] {
+  background: color-mix(in oklab, var(--surface-muted) 75%, transparent);
+}
+
+.rowIcon {
+  flex: none;
+  color: var(--text-secondary);
+}
+
+.rowText {
+  display: grid;
+  min-width: 0;
+  flex: 1 1 auto;
+  white-space: nowrap;
+}
+
+.rowName {
+  font-weight: 500;
+}
+
+.rowSub {
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.check {
+  display: inline-flex;
+  flex: none;
+  margin-left: var(--space-3);
+  color: var(--success);
+}
+
+.sectionLabel {
+  margin: var(--space-0-5) 0 0;
+  padding: 0 var(--space-2);
+  color: var(--text-secondary);
+  font-weight: 500;
+}
+
+.hostActions {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: var(--space-1);
+  margin-left: var(--space-3);
+}
+
+/* The chat, held at the bottom of the window: everything that arrives keeps its place from the start. */
+.chat {
+  display: flex;
+  min-height: 0;
+  flex: 1 1 auto;
+  flex-direction: column;
+  justify-content: flex-end;
+  gap: var(--space-1-5);
+  padding: var(--space-1-5) var(--space-2-5) var(--space-2);
+  background: var(--background);
+}
+
+.userBubble {
+  max-width: 85%;
+  align-self: flex-end;
+  margin: 0;
+  padding: 3px var(--space-2-5);
+  border-radius: var(--radius-control);
+  background: var(--surface-muted);
+}
+
+.reply {
+  display: grid;
+  justify-items: start;
+  gap: var(--space-1);
+}
+
+.answer {
+  margin: 0;
+}
+
+.answer > [data-unseen] {
+  opacity: 0;
+}
+
+.answer > span {
+  transition: opacity var(--duration-fast) var(--ease-standard);
+}
+
+.composer {
+  display: flex;
+  min-height: 28px;
+  box-sizing: border-box;
+  flex: none;
+  align-items: center;
+  gap: var(--space-2);
+  padding: 0 2px 0 var(--space-3);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-surface);
+  background: var(--surface);
+  box-shadow: var(--shadow-resting);
+}
+
+.composerText {
+  min-width: 0;
+  flex: 1 1 auto;
+  white-space: nowrap;
+}
+
+.composerText[data-empty] {
+  color: var(--text-muted);
+}
+
+.caret {
+  display: inline-block;
+  width: 1px;
+  height: 1.1em;
+  margin-left: 1px;
+  background: var(--foreground);
+  vertical-align: text-bottom;
+}
+
+.send {
+  display: inline-grid;
+  width: 22px;
+  height: 22px;
+  place-items: center;
+  border-radius: var(--radius-pill);
+  background: var(--accent);
+  color: var(--accent-foreground);
+  transition: opacity var(--duration-fast) var(--ease-standard);
+}
+
+.send[data-dim] {
+  opacity: 0.45;
+}
+
+/* Wider, on the website: the line between the Macs gets longer. */
+@container (min-width: 480px) {
+  .wire {
+    width: 56px;
+  }
+
+  .seal {
+    left: 20px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .slot,
+  .trigger,
+  .hostRow,
+  .answer > span,
+  .send {
+    transition: none;
+  }
+}

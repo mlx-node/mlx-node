@@ -17,7 +17,9 @@ export type DemoKey =
   | 'qwen4-model'
   | 'peek-links'
   | 'peek-dev-server'
-  | 'code-preview';
+  | 'code-preview'
+  | 'remote-pair'
+  | 'remote-switch';
 
 export interface ChangelogHighlight {
   title: string;
@@ -49,6 +51,16 @@ export const CHANGELOG: readonly ChangelogEntry[] = [
     date: null,
     highlights: [
       {
+        title: 'Pair your Macs',
+        text: 'Turn on sharing on one Mac, then pair another with the 6-digit PIN it shows. Macs on the same network find each other.',
+        demo: 'remote-pair',
+      },
+      {
+        title: 'Run on your bigger Mac',
+        text: 'Pick a paired Mac in the title bar. Chat and Work on this Mac use its engine, or you control its whole Portato.',
+        demo: 'remote-switch',
+      },
+      {
         title: 'Pages open beside the chat',
         text: 'Links, pull requests and code previews open in Peek, a side pane with tabs. You can keep chatting while the page stays in view.',
         demo: 'peek-links',
@@ -65,6 +77,26 @@ export const CHANGELOG: readonly ChangelogEntry[] = [
       },
     ],
     changes: [
+      {
+        type: 'new',
+        text: 'Settings › Remote shares this Mac in one of two modes. Inference only lets paired Macs use its engine; Full control also lets them use its Chat, Work and Control Panel.',
+        pr: 505,
+      },
+      {
+        type: 'new',
+        text: 'Pair with a Mac found on your network, with a pairing code, or by address and PIN, for example over Tailscale. You can also use the engine of an mlx serve server.',
+        pr: 505,
+      },
+      {
+        type: 'new',
+        text: 'Pairing and every connection after it use TLS 1.3 with a post-quantum key exchange (X25519MLKEM768). The PIN never crosses the network, works once within 2 minutes, and you can revoke a paired Mac at any time.',
+        pr: 505,
+      },
+      {
+        type: 'improved',
+        text: "With another Mac's engine, the Engine and Overview pages show its live speed, turns and history, and Work still edits files on this Mac.",
+        pr: 505,
+      },
       {
         type: 'new',
         text: 'Hover a link to peek at it, open it in your browser or copy it. Settings › Appearance › Links sets what a plain click does; Shift-click always peeks, and Cmd-click (Ctrl-click on Windows and Linux) always opens your browser.',

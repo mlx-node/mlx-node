@@ -32,12 +32,17 @@ export const faq: FaqItem[] = [
   {
     question: 'What leaves my machine?',
     answer:
-      'Inference runs on your machine. Models download from Hugging Face, and the first run of mlx agent downloads the agent. Portato checks GitHub Releases for updates on macOS and Linux. It also checks for a new version of the agent at launch and every 6 hours. Its web search stays off until you pick a provider and enter your own key. If you connect Gmail, Portato gets your mail from Google directly, with no server of ours between, and the model reads it on your machine.',
+      'Inference runs on your machine. Models download from Hugging Face, and the first run of mlx agent downloads the agent. Portato checks GitHub Releases for updates on macOS and Linux. It also checks for a new version of the agent at launch and every 6 hours. Its web search stays off until you pick a provider and enter your own key. If you connect Gmail, Portato gets your mail from Google directly, with no server of ours between, and the model reads it on your machine. If you pair two Macs, prompts and replies go between them directly, with no server of ours between.',
   },
   {
     question: 'Which machines does it run on?',
     answer:
       'Apple Silicon Macs with macOS 26.2 or newer. The npm packages also need Node.js 22.19 or newer. There is a CUDA preview for Linux arm64 on NVIDIA DGX Spark and Windows ARM64 on NVIDIA RTX Spark, for inference only. x86_64 and Intel Macs are not supported.',
+  },
+  {
+    question: "Can my laptop use a bigger Mac's GPU?",
+    answer:
+      "Yes, from Portato 0.0.31. Turn on sharing in Settings › Remote on the bigger Mac and pair the laptop with the 6-digit PIN it shows. The laptop then uses the bigger Mac's engine, or controls its whole Portato, over TLS 1.3 with a post-quantum key exchange.",
   },
   {
     question: 'Does it need Python?',

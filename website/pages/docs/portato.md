@@ -76,6 +76,42 @@ A new conversation starts in Ask. Moving up a mode asks you to confirm. The mode
 | Copy Codex Command       | The same for Codex                                           |
 | Show in Dock             | macOS only. Off by default                                   |
 
+## Remote {#remote}
+
+Your laptop can use the engine of a bigger Mac, or its whole Portato. Both Macs need Portato 0.0.31 or newer, on the same network or reachable by address.
+
+1. On the Mac that shares, open **Settings › Remote**. Under **Sharing mode**, pick **Inference only** or **Full control**.
+2. Click **Generate pairing code**. The PIN, the verification code and a pairing code show for 2 minutes.
+3. On your other Mac, open **Settings › Remote**. Click **Pair** beside the Mac under **Discovered on LAN**, or click **Pair manually**.
+4. Type the PIN and the verification code, or paste the pairing code, and click **Pair**.
+5. Click the host pill in the title bar. Pick **Engine** to use the paired Mac's engine, or **Control** to use its whole Portato. Pick **This Mac** to go back.
+
+macOS asks once to let Portato find devices on your local network (Local Network permission). In a Remote control session the host's Remote settings and Gmail sign-in can be changed only on the host.
+
+### Two modes
+
+| Mode           | What a paired Mac can do                                                                                                                                                              |
+| -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Inference only | Use this Mac's engine. Chat and Work on the paired Mac run on it, and Work edits files on the paired Mac. Its Engine and Overview pages show this Mac's live speed, turns and history |
+| Full control   | All of the above, and use this Mac's Chat, Work and Control Panel, with this Mac's folders                                                                                            |
+
+Sharing is off until you pick a mode. The title bar pill reads **This Mac · Sharing** while this Mac shares, and **Mac Studio · Engine** or **Mac Studio · Remote** while you use a Mac named Mac Studio.
+
+### Security {#remote-security}
+
+| What              | How                                                                                                                                  |
+| ----------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| Connection        | TLS 1.3 with the post-quantum X25519MLKEM768 key exchange on both sides. A connection that cannot use it fails and is not downgraded |
+| Host identity     | An ML-DSA-65 key, bound to the host's certificate. Your Mac pins that certificate (SHA-256) when you pair                            |
+| PIN               | 6 digits. It lasts 2 minutes, works once, and locks after 5 wrong tries                                                              |
+| Over the network  | A proof made from the PIN and bound to the host's certificate. The PIN itself never crosses the network                              |
+| Verification code | 8 characters (`XXXX-XXXX`) shown on the host. You type it on your Mac, which checks that it paired the right host                    |
+| Access            | Each paired Mac gets its own token. **Revoke** on the host ends it, and that Mac must pair again                                     |
+
+### mlx serve servers
+
+**Add mlx serve** takes a name, a server URL and an optional bearer token, and lets you use that server's engine. This link is plain HTTP or HTTPS as you give it, not the post-quantum gateway.
+
 ## Keyboard (macOS) {#keyboard}
 
 | Keys     | Action                               |
