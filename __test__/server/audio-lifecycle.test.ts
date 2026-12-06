@@ -13,6 +13,7 @@ import { AudioRegistry, type AsrModel } from '../../packages/server/src/audio-re
 import { attachLogger } from '../../packages/server/src/host/logger.js';
 import { createServer, type ServerInstance } from '../../packages/server/src/server.js';
 import { createTtsModel, type BackendChunk, type TtsBackend } from '../../packages/tts/src/model.js';
+import { keepAliveFetch } from './keep-alive-fetch.js';
 
 const servers: ServerInstance[] = [];
 afterEach(async () => {
@@ -197,16 +198,18 @@ it.each(['json', 'text'] as const)(
     };
     server.registry.audio.register('asr', { kind: 'asr', model });
     const pcm = audioEncodePcm16(new Float32Array(100));
-    const response = fetch(`${url}/v1/audio/transcriptions?model=asr&response_format=${format}`, {
+    const response = keepAliveFetch(`${url}/v1/audio/transcriptions?model=asr&response_format=${format}`, {
       method: 'POST',
       headers: { 'Content-Type': 'audio/wav' },
       body: Buffer.concat([audioWavHeader(16000, 1, pcm.length), pcm]),
     });
     // Observe any transport failure immediately, including against the old implementation.
     void response.catch(() => {});
-    await vi.waitFor(() => expect(startTranscription).toHaveBeenCalledOnce());
+    // Upload, temp file and WAV read come first: give that disk I/O more than waitFor's 1 s default.
+    await vi.waitFor(() => expect(startTranscription).toHaveBeenCalledOnce(), { timeout: 10_000 });
     let closed = false;
-    const closing = server.close({ timeoutMs: 1000 }).then((result) => {
+    // The 503 waits for temp-file cleanup I/O: a grace below the server's default measures disk speed, not a hang.
+    const closing = server.close().then((result) => {
       closed = true;
       return result;
     });
@@ -217,6 +220,7 @@ it.each(['json', 'text'] as const)(
     expect((await closing).forced).toBe(false);
     const res = await response;
     expect(res.status).toBe(503);
+    expect(res.headers.get('connection')).toBe('close');
     expect(res.headers.get('x-should-retry')).toBe('false');
     expect(res.headers.get('retry-after')).toBeNull();
     expect((await res.json()).error.code).toBe('server_shutdown');
@@ -252,15 +256,15 @@ it('shutdown terminates ASR SSE with one error after disposing its stream', asyn
     stream: 'true',
     stream_options: JSON.stringify({ chunk_seconds: 0.1 }),
   });
-  const res = await fetch(`${url}/v1/audio/transcriptions?${query}`, {
+  const res = await keepAliveFetch(`${url}/v1/audio/transcriptions?${query}`, {
     method: 'POST',
     headers: { 'Content-Type': 'audio/wav' },
     body: Buffer.concat([audioWavHeader(16000, 1, pcm.length), pcm]),
   });
   const body = res.text();
   void body.catch(() => {});
-  await vi.waitFor(() => expect(feed).toHaveBeenCalledTimes(2));
-  expect((await server.close({ timeoutMs: 1000 })).forced).toBe(false);
+  await vi.waitFor(() => expect(feed).toHaveBeenCalledTimes(2), { timeout: 10_000 });
+  expect((await server.close()).forced).toBe(false);
   expect(dispose).toHaveBeenCalledOnce();
   const events = await body;
   expect(events.match(/event: error/g)).toHaveLength(1);
@@ -293,7 +297,7 @@ it.each(['wav', 'pcm', 'sse'] as const)(
       };
     };
     server.registry.audio.register('tts', { kind: 'tts', model: createTtsModel(native) });
-    const response = fetch(`${url}/v1/audio/speech`, {
+    const response = keepAliveFetch(`${url}/v1/audio/speech`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -304,10 +308,12 @@ it.each(['wav', 'pcm', 'sse'] as const)(
         stream_format: format === 'sse' ? 'sse' : 'audio',
       }),
     });
-    const body = response.then(async (res) => ({ status: res.status, text: await res.text() })).catch(() => undefined);
+    const body = response
+      .then(async (res) => ({ status: res.status, connection: res.headers.get('connection'), text: await res.text() }))
+      .catch(() => undefined);
     await blocked.promise;
     if (format !== 'wav') await response;
-    expect((await server.close({ timeoutMs: 1000 })).forced).toBe(false);
+    expect((await server.close()).forced).toBe(false);
     expect(cancel).toHaveBeenCalled();
     expect(waitFinished).toHaveBeenCalled();
     expect(native.dispose).toHaveBeenCalledOnce();
@@ -315,6 +321,7 @@ it.each(['wav', 'pcm', 'sse'] as const)(
     if (format === 'pcm') expect(received).toBeUndefined();
     else {
       expect(received?.status).toBe(format === 'wav' ? 503 : 200);
+      if (format === 'wav') expect(received?.connection).toBe('close');
       expect(received?.text).toContain('server_shutdown');
       expect(received?.text).not.toContain('speech.audio.done');
       if (format === 'sse') expect(received?.text.match(/event: error/g)).toHaveLength(1);
@@ -410,7 +417,7 @@ it('shutdown interrupts NDJSON waiting for input and disposes the native model',
   req.on('error', () => {});
   req.write(config);
   await vi.waitFor(() => expect(server.registry.audio.pending).toBe(1));
-  expect((await server.close({ timeoutMs: 1000 })).forced).toBe(false);
+  expect((await server.close()).forced).toBe(false);
   expect(native.dispose).toHaveBeenCalledOnce();
   expect(server.registry.audio.pending).toBe(0);
   req.destroy();

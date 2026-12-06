@@ -9,6 +9,7 @@ import type { AudioServiceOptions } from '../../packages/server/src/audio-servic
 import { AudioVoices, MemoryAudioVoiceStore } from '../../packages/server/src/audio-voices.js';
 import { createServer, type ServerInstance } from '../../packages/server/src/server.js';
 import { createTtsModel, type BackendOptions, type TtsBackend } from '../../packages/tts/src/model.js';
+import { keepAliveFetch } from './keep-alive-fetch.js';
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -79,12 +80,18 @@ function wav(rate = 16000, channels = 2, seconds = 0.01): Buffer<ArrayBuffer> {
   const pcm = audioEncodePcm16(new Float32Array(Math.round(rate * seconds) * channels).fill(0.25));
   return Buffer.concat([audioWavHeader(rate, channels, pcm.length), pcm]);
 }
-async function create(url: string, fields: Record<string, string> = {}, bytes = wav(), fileField = 'audio_sample') {
+async function create(
+  url: string,
+  fields: Record<string, string> = {},
+  bytes = wav(),
+  fileField = 'audio_sample',
+  send: (url: string, init: RequestInit) => Promise<Response> = fetch,
+) {
   const form = new FormData();
   form.set(fileField, new Blob([bytes]), 'reference.wav');
   for (const [key, value] of Object.entries({ model: 'base', name: 'Reference', transcript: 'Hello.', ...fields }))
     form.set(key, value);
-  return fetch(`${url}/voices`, { method: 'POST', body: form });
+  return send(`${url}/voices`, { method: 'POST', body: form });
 }
 async function speech(url: string, id: string, extra: Record<string, unknown> = {}) {
   return fetch(`${url}/speech`, {
@@ -427,20 +434,22 @@ describe('temporary HTTP voice resources', () => {
     const { url, fake, server } = await start();
     const native = deferred<string>();
     vi.mocked(fake.backend.prepareVoice).mockImplementationOnce(() => native.promise);
-    const response = create(url);
-    await vi.waitFor(() => expect(fake.backend.prepareVoice).toHaveBeenCalledTimes(1));
+    const response = create(url, {}, wav(), 'audio_sample', keepAliveFetch);
+    await vi.waitFor(() => expect(fake.backend.prepareVoice).toHaveBeenCalledTimes(1), { timeout: 10_000 });
     let closed = false;
-    const closing = server.close({ timeoutMs: 1000 }).then(() => {
+    const closing = server.close().then((result) => {
       closed = true;
+      return result;
     });
     await vi.waitFor(() => expect(fake.backend.cancelVoicePreparation).toHaveBeenCalledTimes(1));
     expect(closed).toBe(false);
     expect(fake.backend.dispose).not.toHaveBeenCalled();
     native.resolve('late-native');
     const res = await response;
+    expect(res.headers.get('connection')).toBe('close');
     expect(res.headers.get('x-should-retry')).toBe('false');
     await error(res, 503, 'server_shutdown');
-    await closing;
+    expect((await closing).forced).toBe(false);
     expect(fake.backend.releaseVoice).toHaveBeenCalledExactlyOnceWith('late-native');
     expect(fake.backend.dispose).toHaveBeenCalledTimes(1);
   });
