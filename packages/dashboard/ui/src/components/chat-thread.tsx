@@ -154,7 +154,7 @@ import { AgentControls, type AgentHandlers } from './arc-x/agent-controls/agent-
 import { AgentList } from './arc-x/agent-list/agent-list';
 import { AgentRow } from './arc-x/agent-row/agent-row';
 import { AttachmentStrip, sentChips } from './arc-x/attachment-strip/attachment-strip';
-import { CommandMark } from './arc-x/brand-mark/brand-mark';
+import { CommandMark, ProviderGlyph } from './arc-x/brand-mark/brand-mark';
 import { ButtonLink } from './arc-x/button-link/button-link';
 import { ChatMarkdown, type LinkRule } from './arc-x/chat-markdown/chat-markdown';
 import { CodePanel } from './arc-x/code-panel/code-panel';
@@ -606,6 +606,24 @@ function durationOf(entry: { ts: number; endTs?: number }): number | null {
 
 const NONE_NOT_ALLOWED: ReadonlySet<TranscriptEntry> = new Set();
 
+const SEARCH_MARK = <Search size={14} strokeWidth={1.75} />;
+const PAGE_MARK = <FileText size={14} strokeWidth={1.75} />;
+const PROVIDER_GLYPHS: Readonly<Record<string, ReactElement>> = {
+  duckduckgo: <ProviderGlyph id="duckduckgo" />,
+  exa: <ProviderGlyph id="exa" />,
+  deepseek: <ProviderGlyph id="deepseek" />,
+  brave: <ProviderGlyph id="brave" />,
+  firecrawl: <ProviderGlyph id="firecrawl" />,
+};
+
+/** A web call's mark: the logo of the provider its result names, else the search or page glyph. */
+function webMark(call: WebCall, result: WebResult | null): { key: string; icon: ReactElement } {
+  const kind = call.kind === 'search' ? 'search' : 'page';
+  const glyph = result === null ? undefined : PROVIDER_GLYPHS[result.provider];
+  if (result !== null && glyph !== undefined) return { key: `web:${kind}:${result.provider}`, icon: glyph };
+  return { key: `web:${kind}`, icon: kind === 'search' ? SEARCH_MARK : PAGE_MARK };
+}
+
 function webTitle(call: WebCall): string {
   return call.kind === 'search' ? `"${oneLine(call.query)}"` : call.host;
 }
@@ -697,7 +715,7 @@ function WebRow(props: {
   const words = search
     ? { running: CHAT.searching, done: CHAT.searched, failed: CHAT.searchFailed, notSent: CHAT.searchNotSent }
     : { running: CHAT.reading, done: CHAT.read, failed: CHAT.readFailed, notSent: CHAT.pageNotOpened };
-  let icon = search ? <Search size={14} strokeWidth={1.75} /> : <FileText size={14} strokeWidth={1.75} />;
+  let icon = webMark(call, result).icon;
   let status: ToolStatus = mapped.status;
   let statusText: string | undefined;
   let name: string = words.done;
@@ -1477,8 +1495,6 @@ const ToolRow = memo(function ToolRow(props: ToolRowProps): ReactElement {
 
 const GENERIC_MARK = <Wrench size={14} strokeWidth={1.75} />;
 const WORKFLOW_MARK = <Workflow size={14} strokeWidth={1.75} />;
-const SEARCH_MARK = <Search size={14} strokeWidth={1.75} />;
-const PAGE_MARK = <FileText size={14} strokeWidth={1.75} />;
 const MAIL_MARKS = {
   search: <Search size={14} strokeWidth={1.75} />,
   read: <MailOpen size={14} strokeWidth={1.75} />,
@@ -1506,8 +1522,7 @@ function toolMark(row: ToolRowProps): { key: string; icon: ReactNode } {
     return { key: brand === null ? 'run' : `run:${brand}`, icon: <CommandMark command={command} /> };
   }
   const web = mode === 'chat' ? webCallOf(entry) : null;
-  if (web !== null)
-    return web.call.kind === 'search' ? { key: 'web:search', icon: SEARCH_MARK } : { key: 'web:page', icon: PAGE_MARK };
+  if (web !== null) return webMark(web.call, web.result);
   return { key: `tool:${entry.name}`, icon: GENERIC_MARK };
 }
 

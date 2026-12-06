@@ -30,6 +30,11 @@ export function CommandMark({ command }: CommandMarkProps): ReactElement {
   return <BrandSvg brand={brand} size={14} />;
 }
 
+/** The 14 px glyph of a web row: the logo of the provider that answered it. */
+export function ProviderGlyph({ id }: { id: ProviderId }): ReactElement {
+  return <BrandSvg brand={id} size={14} />;
+}
+
 export interface ProviderMarkProps {
   id: ProviderId;
   /** px. Default 16. */
