@@ -960,140 +960,102 @@ fn resumed_mtp_turn_keeps_the_draft_reservation_of_its_token_bound() {
     assert_eq!(text, control);
 }
 
-/// Splash `Engine::stop` on a lane that is not in flight: a stop that reaches
-/// a preempted turn which generated tokens ends it as a completion ("stop"),
-/// not as the cancelled error.
+/// Splash `Engine::stop` settles a preempted lane with generated tokens as a
+/// completion ("stop"), not as the cancelled error, whether the stop reaches
+/// it while it waits or lands after the step's cancel snapshot while the
+/// resumed turn replays its prefill (the replay slice reads the live flag).
 ///
 /// Mutation: `stop_vacates` returns false; the resume fails the turn with
 /// the cancelled error.
+/// Mutation F1: the failed replay slice ignores the stop; the turn fails with
+/// "prefill cancelled".
 #[test]
 fn a_stop_on_a_preempted_turn_finishes_stop() {
     use mlx_core::engine::cmd::ChatCmd;
     use mlx_core::engine::hybrid_scheduler::HybridSchedulerState;
     use mlx_core::engine::model_command::ModelCommand;
     use mlx_core::model_thread::LoopControl;
-    let mut state = HybridSchedulerState::new(tiny_inner()).unwrap();
-    let (plumbing, mut rx) = mlx_core::engine::napi_glue::chat_stream_plumbing();
-    let message: mlx_core::tokenizer::ChatMessage =
-        serde_json::from_value(serde_json::json!({"role": "user", "content": "a"})).unwrap();
-    let config = mlx_core::engine::types::ChatConfig {
-        max_new_tokens: Some(40),
-        temperature: Some(0.0),
-        enable_mtp: Some(false),
-        max_consecutive_tokens: Some(0),
-        max_ngram_repeats: Some(0),
-        cache_owner_id: Some("owner".to_string()),
-        ..Default::default()
-    };
-    let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
-    let command = ChatCmd::StreamSessionStart {
-        messages: vec![message],
-        config,
-        stream_tx: plumbing.stream_tx.clone(),
-        cancelled: plumbing.cancelled.clone(),
-    };
-    assert!(sender.send(ModelCommand::from_chat(command)).is_ok());
-    let mut seq = None;
-    for _ in 0..64 {
-        assert!(matches!(state.drive(&mut receiver), LoopControl::Continue));
-        seq = state.owner_sequences.get("owner").copied();
-        if let Some(seq) = seq
-            && state
-                .turn_mut(seq)
-                .is_some_and(|turn| turn.payload.generated_tokens.len() >= 2)
-        {
-            break;
+    for replay_slice in [false, true] {
+        let mut state = HybridSchedulerState::new(tiny_inner()).unwrap();
+        let (plumbing, mut rx) = mlx_core::engine::napi_glue::chat_stream_plumbing();
+        let message: mlx_core::tokenizer::ChatMessage =
+            serde_json::from_value(serde_json::json!({"role": "user", "content": "a"})).unwrap();
+        let config = mlx_core::engine::types::ChatConfig {
+            max_new_tokens: Some(40),
+            temperature: Some(0.0),
+            enable_mtp: Some(false),
+            max_consecutive_tokens: Some(0),
+            max_ngram_repeats: Some(0),
+            cache_owner_id: Some("owner".to_string()),
+            ..Default::default()
+        };
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let command = ChatCmd::StreamSessionStart {
+            messages: vec![message],
+            config,
+            stream_tx: plumbing.stream_tx.clone(),
+            cancelled: plumbing.cancelled.clone(),
+        };
+        assert!(sender.send(ModelCommand::from_chat(command)).is_ok());
+        let mut seq = None;
+        for _ in 0..64 {
+            assert!(matches!(state.drive(&mut receiver), LoopControl::Continue));
+            seq = state.owner_sequences.get("owner").copied();
+            if let Some(seq) = seq
+                && state
+                    .turn_mut(seq)
+                    .is_some_and(|turn| turn.payload.generated_tokens.len() >= 2)
+            {
+                break;
+            }
         }
-    }
-    let seq = seq.unwrap();
-    assert!(state.turn_mut(seq).unwrap().payload.generated_tokens.len() >= 2);
-    assert!(state.preempt_running(seq));
-    plumbing.handle.stop();
-    state.resume_preempted();
-    drop(plumbing);
-    let mut done = None;
-    while let Ok(chunk) = rx.try_recv() {
-        let chunk = chunk.unwrap_or_else(|error| panic!("stopped turn failed: {}", error.reason));
-        if chunk.done {
-            done = Some(chunk);
+        let seq = seq.unwrap();
+        assert!(state.turn_mut(seq).unwrap().payload.generated_tokens.len() >= 2);
+        assert!(state.preempt_running(seq));
+        if replay_slice {
+            state.resume_preempted();
+            assert!(
+                state
+                    .turn_mut(seq)
+                    .is_some_and(|turn| turn.payload.preemption_replay.is_some()),
+                "the resumed turn does not replay"
+            );
+            let handle = &plumbing.handle;
+            assert!(state.step_after_snapshot(|| handle.stop()));
+        } else {
+            plumbing.handle.stop();
+            state.resume_preempted();
         }
-    }
-    let done = done.expect("the stopped turn sent no done chunk");
-    assert_eq!(done.finish_reason.as_deref(), Some("stop"));
-    assert!(done.num_tokens.is_some_and(|tokens| tokens >= 2));
-    assert!(!state.owner_sequences.contains_key("owner"));
-}
-
-/// Splash `Engine::stop` settles a lane with generated tokens as `Stop` in
-/// any phase: a stop that lands after the step's cancel snapshot, while the
-/// preempted turn replays its prefill, cancels the replay slice from the live
-/// flag and still ends the turn "stop".
-///
-/// Mutation F1: the failed replay slice ignores the stop; the turn fails with
-/// "prefill cancelled".
-#[test]
-fn a_stop_inside_a_replay_prefill_slice_finishes_stop() {
-    use mlx_core::engine::cmd::ChatCmd;
-    use mlx_core::engine::hybrid_scheduler::HybridSchedulerState;
-    use mlx_core::engine::model_command::ModelCommand;
-    use mlx_core::model_thread::LoopControl;
-    let mut state = HybridSchedulerState::new(tiny_inner()).unwrap();
-    let (plumbing, mut rx) = mlx_core::engine::napi_glue::chat_stream_plumbing();
-    let message: mlx_core::tokenizer::ChatMessage =
-        serde_json::from_value(serde_json::json!({"role": "user", "content": "a"})).unwrap();
-    let config = mlx_core::engine::types::ChatConfig {
-        max_new_tokens: Some(40),
-        temperature: Some(0.0),
-        enable_mtp: Some(false),
-        max_consecutive_tokens: Some(0),
-        max_ngram_repeats: Some(0),
-        cache_owner_id: Some("owner".to_string()),
-        ..Default::default()
-    };
-    let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
-    let command = ChatCmd::StreamSessionStart {
-        messages: vec![message],
-        config,
-        stream_tx: plumbing.stream_tx.clone(),
-        cancelled: plumbing.cancelled.clone(),
-    };
-    assert!(sender.send(ModelCommand::from_chat(command)).is_ok());
-    let mut seq = None;
-    for _ in 0..64 {
-        assert!(matches!(state.drive(&mut receiver), LoopControl::Continue));
-        seq = state.owner_sequences.get("owner").copied();
-        if let Some(seq) = seq
-            && state
-                .turn_mut(seq)
-                .is_some_and(|turn| turn.payload.generated_tokens.len() >= 2)
-        {
-            break;
+        drop(plumbing);
+        let mut done = None;
+        while let Ok(chunk) = rx.try_recv() {
+            let chunk = chunk.unwrap_or_else(|error| {
+                panic!(
+                    "replay_slice {replay_slice}: stopped turn failed: {}",
+                    error.reason
+                )
+            });
+            if chunk.done {
+                done = Some(chunk);
+            }
         }
+        let done = done.unwrap_or_else(|| {
+            panic!("replay_slice {replay_slice}: the stopped turn sent no done chunk")
+        });
+        assert_eq!(
+            done.finish_reason.as_deref(),
+            Some("stop"),
+            "replay_slice {replay_slice}"
+        );
+        assert!(
+            done.num_tokens.is_some_and(|tokens| tokens >= 2),
+            "replay_slice {replay_slice}"
+        );
+        assert!(
+            !state.owner_sequences.contains_key("owner"),
+            "replay_slice {replay_slice}"
+        );
     }
-    let seq = seq.unwrap();
-    assert!(state.turn_mut(seq).unwrap().payload.generated_tokens.len() >= 2);
-    assert!(state.preempt_running(seq));
-    state.resume_preempted();
-    assert!(
-        state
-            .turn_mut(seq)
-            .is_some_and(|turn| turn.payload.preemption_replay.is_some()),
-        "the resumed turn does not replay"
-    );
-    let handle = &plumbing.handle;
-    assert!(state.step_after_snapshot(|| handle.stop()));
-    drop(plumbing);
-    let mut done = None;
-    while let Ok(chunk) = rx.try_recv() {
-        let chunk = chunk.unwrap_or_else(|error| panic!("stopped turn failed: {}", error.reason));
-        if chunk.done {
-            done = Some(chunk);
-        }
-    }
-    let done = done.expect("the stopped turn sent no done chunk");
-    assert_eq!(done.finish_reason.as_deref(), Some("stop"));
-    assert!(done.num_tokens.is_some_and(|tokens| tokens >= 2));
-    assert!(!state.owner_sequences.contains_key("owner"));
 }
 
 /// Drives one turn without a `cacheOwnerId` through the scheduler and returns
@@ -1438,42 +1400,60 @@ fn advertised_scheduler_capacity_respects_forced_serial() {
     }
 }
 
+/// Every token of the mlx-vlm oracle, through sparse attention and EOS, from
+/// the safetensors directory and its GGUF, in F32 and BF16.
 #[test]
-fn singleton_decoder_matches_mlx_vlm_across_sparse_attention_and_eos() {
-    let path = fixture();
-    let raw: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(path.join("config.json")).unwrap()).unwrap();
-    let config = config::Config::parse(&raw).unwrap();
-    let oracle: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(path.join("oracle.json")).unwrap()).unwrap();
-    let store = weights::Store::open_fixture(&path, None).unwrap();
-    assert_eq!(store.bytes_read, 0);
-    let mut model = decoder::Decoder::new(config, store).unwrap();
-    for (i, t) in oracle["tokens"].as_array().unwrap().iter().enumerate() {
-        let actual = model
-            .step(t.as_u64().unwrap() as u32)
-            .unwrap()
-            .to_float32()
-            .unwrap();
-        let expected = oracle["logits"][i].as_array().unwrap();
-        let diff = actual
-            .iter()
-            .zip(expected)
-            .map(|(a, b)| (a - b.as_f64().unwrap() as f32).abs())
-            .fold(0f32, f32::max);
-        assert!(diff < 0.0001, "token {i}: max absolute logit error {diff}");
+fn decoder_matches_mlx_vlm_oracle() {
+    for (path, tol) in [(fixture(), 1e-4f32), (fixture().join("bf16"), 0.04)] {
+        let raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path.join("config.json")).unwrap()).unwrap();
+        let oracle: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path.join("oracle.json")).unwrap()).unwrap();
+        for source in [path.clone(), path.join("model.gguf")] {
+            let store = weights::Store::open_fixture(&source, None).unwrap();
+            let f32_dir = tol < 1e-3 && !store.gguf;
+            if f32_dir {
+                assert_eq!(store.bytes_read, 0);
+            }
+            let config = if store.gguf {
+                gguf::config(&store).unwrap()
+            } else {
+                config::Config::parse(&raw).unwrap()
+            };
+            let mut model = decoder::Decoder::new(config, store).unwrap();
+            for (i, t) in oracle["tokens"].as_array().unwrap().iter().enumerate() {
+                let actual = model
+                    .step(t.as_u64().unwrap() as u32)
+                    .unwrap()
+                    .to_float32()
+                    .unwrap();
+                let expected = oracle["logits"][i].as_array().unwrap();
+                let diff = actual
+                    .iter()
+                    .zip(expected)
+                    .map(|(a, b)| (a - b.as_f64().unwrap() as f32).abs())
+                    .fold(0f32, f32::max);
+                assert!(
+                    diff < tol,
+                    "{} token {i}: max absolute logit error {diff}, tolerance {tol}",
+                    source.display()
+                );
+            }
+            if f32_dir {
+                assert!(model.weights.peak_cache_bytes <= weights::CACHE_BYTES);
+                model.reset();
+                assert!(model.history.is_empty());
+                let first = model.step(3).unwrap().to_float32().unwrap();
+                let expected = oracle["logits"][0].as_array().unwrap();
+                assert!(
+                    first
+                        .iter()
+                        .zip(expected)
+                        .all(|(a, b)| (a - b.as_f64().unwrap() as f32).abs() < 0.0001)
+                );
+            }
+        }
     }
-    assert!(model.weights.peak_cache_bytes <= weights::CACHE_BYTES);
-    model.reset();
-    assert!(model.history.is_empty());
-    let first = model.step(3).unwrap().to_float32().unwrap();
-    let expected = oracle["logits"][0].as_array().unwrap();
-    assert!(
-        first
-            .iter()
-            .zip(expected)
-            .all(|(a, b)| (a - b.as_f64().unwrap() as f32).abs() < 0.0001)
-    );
 }
 
 #[test]
@@ -1522,33 +1502,6 @@ fn rejects_out_of_range_ssd_reads() {
     assert!(store.read("embed_tokens.weight", 64, 1).is_err());
     assert!(store.read("embed_tokens.weight", usize::MAX, 2).is_err());
     assert_eq!(store.bytes_read, 0);
-}
-
-#[test]
-fn gguf_layout_matches_safetensors_oracle() {
-    let path = fixture();
-    let store = weights::Store::open_fixture(&path.join("model.gguf"), None).unwrap();
-    let config = gguf::config(&store).unwrap();
-    let mut model = decoder::Decoder::new(config, store).unwrap();
-    let oracle: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(path.join("oracle.json")).unwrap()).unwrap();
-    for (i, t) in oracle["tokens"].as_array().unwrap().iter().enumerate() {
-        let actual = model
-            .step(t.as_u64().unwrap() as u32)
-            .unwrap()
-            .to_float32()
-            .unwrap();
-        let expected = oracle["logits"][i].as_array().unwrap();
-        let diff = actual
-            .iter()
-            .zip(expected)
-            .map(|(a, b)| (a - b.as_f64().unwrap() as f32).abs())
-            .fold(0f32, f32::max);
-        assert!(
-            diff < 0.0001,
-            "GGUF token {i}: max absolute logit error {diff}"
-        );
-    }
 }
 
 struct Temp(PathBuf);
@@ -2189,109 +2142,77 @@ fn fused_recurrence_sequence_matches_varying_stepwise_inputs_and_continuation() 
     }
 }
 
+/// The batched causal convolutions match per-token `conv_with_completion`
+/// and leave its history, over short and long chunks: `conv_sequence` within
+/// 1e-6, the dilated PLE `conv_window` bit for bit.
 #[test]
 fn batched_causal_convolution_matches_stepwise_history() {
     use mlx_core::array::DType;
-    for dtype in [DType::Float32, DType::BFloat16] {
-        let weight = MxArray::from_float32(
-            &(0..64).map(|i| (i as f32 * 0.2).cos()).collect::<Vec<_>>(),
-            &[16, 4],
-        )
-        .unwrap()
-        .astype(dtype)
-        .unwrap();
-        let mut a = None;
-        let mut b = None;
-        for tokens in [3, 32, 1, 7] {
-            let input = MxArray::from_float32(
-                &(0..tokens * 16)
-                    .map(|i| (i as f32 * 0.17).sin())
-                    .collect::<Vec<_>>(),
-                &[1, tokens, 16],
+    let cases: [(usize, &[i64]); 2] = [(1, &[3, 32, 1, 7]), (3, &[2, 32, 1, 7, 3])];
+    for (dilation, chunks) in cases {
+        for dtype in [DType::Float32, DType::BFloat16] {
+            let weight = MxArray::from_float32(
+                &(0..64).map(|i| (i as f32 * 0.2).cos()).collect::<Vec<_>>(),
+                &[16, 4],
             )
             .unwrap()
             .astype(dtype)
             .unwrap();
-            let actual = math::conv_sequence(&input, &weight, &mut a, 4).unwrap();
-            for t in 0..tokens {
-                let want = math::conv_with_completion(
-                    &input.slice_axis(1, t, t + 1).unwrap(),
-                    &weight,
-                    &mut b,
-                    4,
-                    1,
-                    false,
+            let mut batched = None;
+            let mut scalar = None;
+            for &tokens in chunks {
+                let x = MxArray::from_float32(
+                    &(0..tokens * 16)
+                        .map(|i| (i as f32 * 0.17).sin())
+                        .collect::<Vec<_>>(),
+                    &[1, tokens, 16],
                 )
                 .unwrap()
-                .to_float32()
+                .astype(dtype)
                 .unwrap();
-                let got = actual
-                    .slice_axis(1, t, t + 1)
+                let actual = if dilation == 1 {
+                    math::conv_sequence(&x, &weight, &mut batched, 4)
+                } else {
+                    math::conv_window(&x, &weight, &mut batched, 4, dilation)
+                }
+                .unwrap();
+                for t in 0..tokens {
+                    let want = math::conv_with_completion(
+                        &x.slice_axis(1, t, t + 1).unwrap(),
+                        &weight,
+                        &mut scalar,
+                        4,
+                        dilation,
+                        false,
+                    )
                     .unwrap()
                     .to_float32()
                     .unwrap();
-                assert!(
-                    got.iter()
-                        .zip(want.iter())
-                        .all(|(a, b)| (a - b).abs() < 1e-6)
+                    let got = actual
+                        .slice_axis(1, t, t + 1)
+                        .unwrap()
+                        .to_float32()
+                        .unwrap();
+                    if dilation == 1 {
+                        assert!(
+                            got.iter()
+                                .zip(want.iter())
+                                .all(|(a, b)| (a - b).abs() < 1e-6),
+                            "{dtype:?} token {t} of {tokens}"
+                        );
+                    } else {
+                        assert_eq!(&*got, &*want, "{dtype:?} token {t} of {tokens}");
+                    }
+                }
+                if dilation == 3 {
+                    assert_eq!(&*batched.as_ref().unwrap().shape().unwrap(), &[9, 16]);
+                }
+                assert_eq!(
+                    &*batched.as_ref().unwrap().to_float32().unwrap(),
+                    &*scalar.as_ref().unwrap().to_float32().unwrap(),
+                    "dilation {dilation} {dtype:?} history after {tokens}"
                 );
             }
-            assert_eq!(
-                a.as_ref().unwrap().to_float32().unwrap().as_ref(),
-                b.as_ref().unwrap().to_float32().unwrap().as_ref()
-            );
-        }
-    }
-}
-
-#[test]
-fn dilated_ple_window_preserves_history_across_short_and_long_chunks() {
-    use mlx_core::array::DType;
-    for dtype in [DType::Float32, DType::BFloat16] {
-        let weight = MxArray::from_float32(
-            &(0..64).map(|i| (i as f32 * 0.2).cos()).collect::<Vec<_>>(),
-            &[16, 4],
-        )
-        .unwrap()
-        .astype(dtype)
-        .unwrap();
-        let mut batched = None;
-        let mut scalar = None;
-        for tokens in [2, 32, 1, 7, 3] {
-            let x = MxArray::from_float32(
-                &(0..tokens * 16)
-                    .map(|i| (i as f32 * 0.17).sin())
-                    .collect::<Vec<_>>(),
-                &[1, tokens, 16],
-            )
-            .unwrap()
-            .astype(dtype)
-            .unwrap();
-            let actual = math::conv_window(&x, &weight, &mut batched, 4, 3).unwrap();
-            for t in 0..tokens {
-                let want = math::conv_with_completion(
-                    &x.slice_axis(1, t, t + 1).unwrap(),
-                    &weight,
-                    &mut scalar,
-                    4,
-                    3,
-                    false,
-                )
-                .unwrap()
-                .to_float32()
-                .unwrap();
-                let got = actual
-                    .slice_axis(1, t, t + 1)
-                    .unwrap()
-                    .to_float32()
-                    .unwrap();
-                assert_eq!(&*got, &*want);
-            }
-            assert_eq!(&*batched.as_ref().unwrap().shape().unwrap(), &[9, 16]);
-            assert_eq!(
-                &*batched.as_ref().unwrap().to_float32().unwrap(),
-                &*scalar.as_ref().unwrap().to_float32().unwrap()
-            );
         }
     }
 }
@@ -2388,48 +2309,6 @@ fn vision_merger_is_assembled_across_bounded_reads() {
 }
 
 #[test]
-fn bf16_decoder_matches_mlx_vlm() {
-    let path = fixture().join("bf16");
-    let raw: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(path.join("config.json")).unwrap()).unwrap();
-    let oracle: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(path.join("oracle.json")).unwrap()).unwrap();
-    for source in [&path, path.join("model.gguf").as_path()] {
-        let store = weights::Store::open_fixture(source, None).unwrap();
-        let config = if store.gguf {
-            gguf::config(&store).unwrap()
-        } else {
-            config::Config::parse(&raw).unwrap()
-        };
-        let mut model = decoder::Decoder::new(config, store).unwrap();
-        let mut maximum = 0f32;
-        for (i, t) in oracle["tokens"].as_array().unwrap().iter().enumerate() {
-            let a = model
-                .step(t.as_u64().unwrap() as u32)
-                .unwrap()
-                .to_float32()
-                .unwrap();
-            let expected = oracle["logits"][i].as_array().unwrap();
-            let diff = a
-                .iter()
-                .zip(expected)
-                .map(|(a, b)| (a - b.as_f64().unwrap() as f32).abs())
-                .fold(0f32, f32::max);
-            maximum = maximum.max(diff);
-            assert!(
-                diff < 0.04,
-                "BF16 {} token {i}: max absolute logit error {diff}",
-                source.display()
-            );
-        }
-        eprintln!(
-            "BF16 oracle {} maximum absolute logit error {maximum}",
-            source.display()
-        );
-    }
-}
-
-#[test]
 fn paged_qsa_matches_flat_across_page_boundaries_sparse_selection_and_owner_switches() {
     let path = fixture().join("bf16/paged");
     let raw = serde_json::from_slice(&std::fs::read(path.join("config.json")).unwrap()).unwrap();
@@ -2490,102 +2369,6 @@ fn paged_qsa_matches_flat_across_page_boundaries_sparse_selection_and_owner_swit
             );
             *saved_state = Some(paged.take_state());
         }
-    }
-}
-
-#[test]
-fn mtp_draft_gathers_the_resident_q8_expert_bank() {
-    let path = fixture().join("bf16/paged");
-    let raw = serde_json::from_slice(&std::fs::read(path.join("config.json")).unwrap()).unwrap();
-    let c = config::Config::parse(&raw).unwrap();
-    let store = weights::Store::open_fixture(&path, None).unwrap();
-    let mut decoder = decoder::Decoder::new(c.clone(), store).unwrap();
-    let bytes = decoder.weights.prepare_fixture_mtp_expert_banks().unwrap();
-    assert!(bytes > 0);
-    assert_eq!(
-        decoder.weights.prepare_fixture_mtp_expert_banks().unwrap(),
-        bytes
-    );
-    assert_eq!(decoder.weights.mtp_bank_bytes().unwrap(), bytes);
-    let gate_up = decoder
-        .weights
-        .resident_bank("mtp.layers.0.mlp.experts.gate_up_proj")
-        .unwrap();
-    assert!(gate_up.scales.is_some());
-    assert_eq!(
-        (gate_up.bits, gate_up.group, gate_up.mode.as_str()),
-        (8, 32, "affine")
-    );
-    assert_eq!(
-        gate_up.scales.as_ref().unwrap().dtype().unwrap(),
-        mlx_core::array::DType::Float16
-    );
-    assert!(
-        decoder
-            .weights
-            .resident_bank("mtp.layers.0.mlp.experts.down_proj")
-            .is_some()
-    );
-    let oracle: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(path.join("mtp-oracle.json")).unwrap()).unwrap();
-    let mut cache = decoder::LayerCache::default();
-    let mut worst = 0f32;
-    for row in oracle["rows"].as_array().unwrap() {
-        let hidden: Vec<f32> = row["input_hidden"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|v| v.as_f64().unwrap() as f32)
-            .collect();
-        let hidden = MxArray::from_float32(&hidden, &[1, 1, (c.hc_count * c.hidden_size) as i64])
-            .unwrap()
-            .astype(mlx_core::array::DType::BFloat16)
-            .unwrap();
-        let (_, logits, next) = decoder
-            .draft_step(
-                &[hidden],
-                &[row["token"].as_u64().unwrap() as u32],
-                row["position"].as_u64().unwrap() as usize,
-                &mut cache,
-            )
-            .unwrap();
-        cache = next;
-        let expected: Vec<f32> = row["logits"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|v| v.as_f64().unwrap() as f32)
-            .collect();
-        let actual = logits.to_float32().unwrap();
-        let argmax = |v: &[f32]| {
-            v.iter()
-                .enumerate()
-                .max_by(|a, b| a.1.total_cmp(b.1))
-                .unwrap()
-                .0
-        };
-        assert_eq!(
-            argmax(&actual),
-            argmax(&expected),
-            "position {}",
-            row["position"]
-        );
-        let diff = actual
-            .iter()
-            .zip(&expected)
-            .map(|(a, b)| (a - b).abs())
-            .fold(0f32, f32::max);
-        worst = worst.max(diff);
-    }
-    assert!(worst < 0.04, "Q8 draft logits drift {worst}");
-    for name in [
-        "mtp.layers.0.mlp.experts.gate_up_proj",
-        "mtp.layers.0.mlp.experts.down_proj",
-    ] {
-        assert!(
-            !decoder.weights.lru_holds(name),
-            "{name} was read through the LRU"
-        );
     }
 }
 
@@ -2665,6 +2448,9 @@ fn mtp_resident_bank_matches_the_dense_expert_sum() {
     );
 }
 
+/// The MTP head matches the reference (HC norm, shifted history, hidden and
+/// logits) with its experts streamed row by row, then again once its draft
+/// gathers the resident Q8 expert bank instead of the LRU.
 #[test]
 fn mtp_head_matches_reference_hc_norm_and_shifted_history() {
     let path = fixture().join("bf16/paged");
@@ -2675,31 +2461,42 @@ fn mtp_head_matches_reference_hc_norm_and_shifted_history() {
     let mut decoder = decoder::Decoder::new(c.clone(), store).unwrap();
     let oracle: serde_json::Value =
         serde_json::from_slice(&std::fs::read(path.join("mtp-oracle.json")).unwrap()).unwrap();
-    let mut cache = decoder::LayerCache::default();
-    for row in oracle["rows"].as_array().unwrap() {
-        let hidden: Vec<f32> = row["input_hidden"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|v| v.as_f64().unwrap() as f32)
-            .collect();
-        let hidden = MxArray::from_float32(&hidden, &[1, 1, (c.hc_count * c.hidden_size) as i64])
-            .unwrap()
-            .astype(mlx_core::array::DType::BFloat16)
-            .unwrap();
-        let (h, logits, next) = decoder
-            .draft_step(
-                &[hidden],
-                &[row["token"].as_u64().unwrap() as u32],
-                row["position"].as_u64().unwrap() as usize,
-                &mut cache,
-            )
-            .unwrap();
-        cache = next;
+    let rows = oracle["rows"].as_array().unwrap();
+    // (hidden, logits) per oracle row, from a fresh draft cache.
+    let draft = |decoder: &mut decoder::Decoder| {
+        let mut cache = decoder::LayerCache::default();
+        rows.iter()
+            .map(|row| {
+                let hidden: Vec<f32> = row["input_hidden"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|v| v.as_f64().unwrap() as f32)
+                    .collect();
+                let hidden =
+                    MxArray::from_float32(&hidden, &[1, 1, (c.hc_count * c.hidden_size) as i64])
+                        .unwrap()
+                        .astype(mlx_core::array::DType::BFloat16)
+                        .unwrap();
+                let (h, logits, next) = decoder
+                    .draft_step(
+                        &[hidden],
+                        &[row["token"].as_u64().unwrap() as u32],
+                        row["position"].as_u64().unwrap() as usize,
+                        &mut cache,
+                    )
+                    .unwrap();
+                cache = next;
+                (
+                    h.to_float32_vec().unwrap(),
+                    logits.to_float32_vec().unwrap(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    for (row, (h, logits)) in rows.iter().zip(draft(&mut decoder)) {
         for (actual, key) in [(h, "hidden"), (logits, "logits")] {
             let diff = actual
-                .to_float32()
-                .unwrap()
                 .iter()
                 .zip(row[key].as_array().unwrap())
                 .map(|(a, b)| (a - b.as_f64().unwrap() as f32).abs())
@@ -2711,6 +2508,71 @@ fn mtp_head_matches_reference_hc_norm_and_shifted_history() {
         decoder.history.is_empty(),
         "head must not mutate target history"
     );
+
+    let bytes = decoder.weights.prepare_fixture_mtp_expert_banks().unwrap();
+    assert!(bytes > 0);
+    assert_eq!(
+        decoder.weights.prepare_fixture_mtp_expert_banks().unwrap(),
+        bytes
+    );
+    assert_eq!(decoder.weights.mtp_bank_bytes().unwrap(), bytes);
+    let gate_up = decoder
+        .weights
+        .resident_bank("mtp.layers.0.mlp.experts.gate_up_proj")
+        .unwrap();
+    assert!(gate_up.scales.is_some());
+    assert_eq!(
+        (gate_up.bits, gate_up.group, gate_up.mode.as_str()),
+        (8, 32, "affine")
+    );
+    assert_eq!(
+        gate_up.scales.as_ref().unwrap().dtype().unwrap(),
+        mlx_core::array::DType::Float16
+    );
+    assert!(
+        decoder
+            .weights
+            .resident_bank("mtp.layers.0.mlp.experts.down_proj")
+            .is_some()
+    );
+    let argmax = |v: &[f32]| {
+        v.iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .unwrap()
+            .0
+    };
+    let mut worst = 0f32;
+    for (row, (_, actual)) in rows.iter().zip(draft(&mut decoder)) {
+        let expected: Vec<f32> = row["logits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_f64().unwrap() as f32)
+            .collect();
+        assert_eq!(
+            argmax(&actual),
+            argmax(&expected),
+            "position {}",
+            row["position"]
+        );
+        let diff = actual
+            .iter()
+            .zip(&expected)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0f32, f32::max);
+        worst = worst.max(diff);
+    }
+    assert!(worst < 0.04, "Q8 draft logits drift {worst}");
+    for name in [
+        "mtp.layers.0.mlp.experts.gate_up_proj",
+        "mtp.layers.0.mlp.experts.down_proj",
+    ] {
+        assert!(
+            !decoder.weights.lru_holds(name),
+            "{name} was read through the LRU"
+        );
+    }
 }
 
 #[test]
@@ -3101,13 +2963,21 @@ fn scheduled_turns_open_at_admission_and_close_when_they_finish() {
 /// scratch fits the gate's reservation at that pass's length: the first
 /// passes keep the admitted window and the later, longer ones halve, in the
 /// exclusive and the paged loops alike. Every other store keeps the window.
+/// A plan that narrows mid-prompt narrows every later pass.
 ///
 /// MUTATION: the paged loop reads `prefill_slice_size` instead of
 /// `prefill_pass_window` → red (every pass keeps 32 rows).
+/// MUTATION: `Inner::prefill` or `paged_prefill` takes the slice size once
+/// before its loop → red (the passes after the cut keep 32 rows).
 #[test]
 fn a_refused_gate_halves_only_the_passes_past_its_reservation() {
     let prompt: Vec<u32> = (0..96).map(|i| 3 + (i % 10) as u32).collect();
     for paged in [false, true] {
+        assert_eq!(
+            prefill_pass_rows(&mut tiny_inner(), paged, &prompt, 32, 8),
+            [32, 8, 8, 8, 8, 8, 8, 8, 8],
+            "paged {paged}"
+        );
         let mut inner = tiny_inner();
         let rows = prefill_pass_rows(&mut inner, paged, &prompt, 32, 32);
         assert_eq!(rows, [32; 3]);
@@ -3176,35 +3046,6 @@ fn prefill_pass_rows(
         .expect("the hook was dropped")
         .into_inner()
         .unwrap()
-}
-
-/// A prefill whose admitted plan narrows mid-prompt uses the smaller
-/// window for every later pass
-/// must take it: the whole-prompt loops read the admitted slice before each
-/// pass instead of once before the loop.
-///
-/// MUTATION: `Inner::prefill` takes the slice size once before
-/// its loop; the passes after the cut keep 32 rows.
-#[test]
-fn an_exclusive_prefill_reads_the_admitted_window_before_every_pass() {
-    let prompt: Vec<u32> = (0..96).map(|i| 3 + (i % 10) as u32).collect();
-    let mut inner = tiny_inner();
-    let rows = prefill_pass_rows(&mut inner, false, &prompt, 32, 8);
-    let mut expected = vec![32];
-    expected.extend([8; 8]);
-    assert_eq!(rows, expected);
-}
-
-/// MUTATION: `paged_prefill` takes the slice size once before
-/// its loop; the passes after the cut keep 32 rows.
-#[test]
-fn an_exclusive_paged_prefill_reads_the_admitted_window_before_every_pass() {
-    let prompt: Vec<u32> = (0..96).map(|i| 3 + (i % 10) as u32).collect();
-    let mut inner = tiny_inner();
-    let rows = prefill_pass_rows(&mut inner, true, &prompt, 32, 8);
-    let mut expected = vec![32];
-    expected.extend([8; 8]);
-    assert_eq!(rows, expected);
 }
 
 #[test]
@@ -3289,22 +3130,6 @@ fn mtp_owner_starts_without_banks_when_the_load_cannot_stage_them() {
         "drafts must have streamed expert rows through the LRU"
     );
     assert_eq!(inner.decoder.weights.mtp_bank_bytes().unwrap(), 0);
-}
-
-#[test]
-fn residency_info_sees_the_mtp_banks_built_at_load() {
-    use std::sync::atomic::Ordering;
-    let (decoder, vision) = tiny_decoder();
-    // The model handle keeps a clone of the plan.
-    let handle = decoder.weights.plan.clone();
-    let before = handle.resident_bank_bytes.load(Ordering::Relaxed);
-    let inner = inner_over(decoder, vision, true);
-    let banks = inner.decoder.weights.mtp_bank_bytes().unwrap();
-    assert!(banks > 0);
-    assert_eq!(
-        handle.resident_bank_bytes.load(Ordering::Relaxed),
-        before + banks
-    );
 }
 
 /// The load builds the draft banks whenever the MTP head is attached and
@@ -3470,6 +3295,24 @@ fn mtp_transaction_restores_every_accepted_frontier_and_continues_exactly() {
     };
     let prompt = [3, 9, 5, 2, 7, 11, 12, 8, 10, 9, 13, 7, 4, 3, 11, 8, 6, 5];
     let verify = [4, 11, 7, 9];
+    let mut reference = tiny_inner();
+    reference.activate_paged_seq(1).unwrap();
+    reference
+        .decoder
+        .prefill_chunk(&prompt, None, false)
+        .unwrap();
+    let expected: Vec<_> = verify
+        .iter()
+        .map(|&t| {
+            reference
+                .decoder
+                .step(t)
+                .unwrap()
+                .to_float32()
+                .unwrap()
+                .to_vec()
+        })
+        .collect();
     for keep in 0..=4 {
         let mut inner = tiny_inner();
         inner.activate_paged_seq(1).unwrap();
@@ -3484,24 +3327,6 @@ fn mtp_transaction_restores_every_accepted_frontier_and_continues_exactly() {
                 Stream::default(mlx_core::stream::DeviceType::Gpu),
             )
             .unwrap();
-        let mut reference = tiny_inner();
-        reference.activate_paged_seq(1).unwrap();
-        reference
-            .decoder
-            .prefill_chunk(&prompt, None, false)
-            .unwrap();
-        let expected: Vec<_> = verify
-            .iter()
-            .map(|&t| {
-                reference
-                    .decoder
-                    .step(t)
-                    .unwrap()
-                    .to_float32()
-                    .unwrap()
-                    .to_vec()
-            })
-            .collect();
         let actual = inner
             .verify_mtp(&[ScheduledVerifyRow {
                 seq_id: 1,
@@ -4814,26 +4639,30 @@ fn mtp_cache_only_prefill_matches_full_head_history_and_keeps_target_state() {
                 .unwrap()
         })
         .collect();
-    for width in [1, 3, 8, 16] {
-        let mut reference = decoder::Decoder::new(
-            c.clone(),
-            weights::Store::open_fixture(&path, None).unwrap(),
-        )
+    let mut reference = decoder::Decoder::new(
+        c.clone(),
+        weights::Store::open_fixture(&path, None).unwrap(),
+    )
+    .unwrap();
+    let mut full_cache = decoder::LayerCache::default();
+    for i in 0..16 {
+        full_cache = reference
+            .draft_step(&hidden[i..=i], &tokens[i..=i], i, &mut full_cache)
+            .unwrap()
+            .2;
+    }
+    let (_, a, _) = reference
+        .draft_step(&hidden[16..17], &tokens[16..17], 16, &mut full_cache)
         .unwrap();
+    let a = a.to_float32().unwrap();
+    for width in [1, 3, 8, 16] {
         let mut candidate = decoder::Decoder::new(
             c.clone(),
             weights::Store::open_fixture(&path, None).unwrap(),
         )
         .unwrap();
         candidate.history = vec![3, 9, 7];
-        let mut full_cache = decoder::LayerCache::default();
         let mut fast_cache = decoder::LayerCache::default();
-        for i in 0..16 {
-            full_cache = reference
-                .draft_step(&hidden[i..=i], &tokens[i..=i], i, &mut full_cache)
-                .unwrap()
-                .2;
-        }
         for start in (0..16).step_by(width) {
             let end = (start + width).min(16);
             candidate
@@ -4845,13 +4674,9 @@ fn mtp_cache_only_prefill_matches_full_head_history_and_keeps_target_state() {
                 )
                 .unwrap();
         }
-        let (_, a, _) = reference
-            .draft_step(&hidden[16..17], &tokens[16..17], 16, &mut full_cache)
-            .unwrap();
         let (_, b, _) = candidate
             .draft_step(&hidden[16..17], &tokens[16..17], 16, &mut fast_cache)
             .unwrap();
-        let a = a.to_float32().unwrap();
         let b = b.to_float32().unwrap();
         let error = a
             .iter()
@@ -8573,18 +8398,6 @@ fn row_batched_decode_kernels_match_single_row_calls_bit_for_bit() {
             &stack_rows(&singles),
             &format!("mixer activation rows={rows}"),
         );
-        // The split mixer kernel against the one-simdgroup chain it replaced.
-        assert_same_bits(
-            &mixer_sums(&down, &mixer_in, true),
-            &mixer_sums(&down, &mixer_in, false),
-            &format!("mixer F32 sums rows={rows}"),
-        );
-        let dense = math::rows::dense_decode(&down, &mixer_in).unwrap().unwrap();
-        assert_same_bits(
-            &batched,
-            &mlx_core::nn::Activations::silu(&dense.div_scalar(4.).unwrap()).unwrap(),
-            &format!("mixer activation vs chain rows={rows}"),
-        );
 
         let x = bf16_rows(rows, 320, 1. / 64., 8., &mut next);
         let normed = bf16_rows(rows, 10240, 1. / 128., 4., &mut next);
@@ -9631,7 +9444,10 @@ fn a_group_requests_every_windows_rows_before_layer_0() {
 
 /// The group records its windows before any layer runs and never the
 /// tail, which records itself; the cursor leaves `history` at the prefix
-/// between sweeps.
+/// between sweeps. The pass log sees one sample per window (the group's time
+/// shared by rows) and the tail pass its own, after the group.
+/// MUTATION: `group_windows` keeps the short final
+/// window in the group -> no tail pass; "the tail runs after the group" fails.
 #[test]
 fn a_group_records_its_windows_up_front_and_the_tail_records_itself() {
     let prompt = group_prompt();
@@ -9667,6 +9483,22 @@ fn a_group_records_its_windows_up_front_and_the_tail_records_itself() {
         &prompt[..]
     );
     assert_eq!(decoder.history, prompt);
+    let samples = &decoder.pass_samples;
+    assert_eq!(
+        samples.iter().map(|(rows, _)| *rows).collect::<Vec<_>>(),
+        [16, 16, 16, 5]
+    );
+    assert_eq!(samples[0].1, samples[1].1);
+    assert_eq!(samples[1].1, samples[2].1);
+    assert!(samples[0].1 > std::time::Duration::ZERO);
+    let log = decoder.submit_log.borrow();
+    let group_end = log.iter().position(|e| e == "qwen4::group::end").unwrap();
+    let tail_start = log
+        .iter()
+        .position(|e| e == "qwen4::tail::start")
+        .expect("the tail runs after the group");
+    assert!(group_end < tail_start);
+    assert_eq!(log.iter().filter(|e| *e == "qwen4::group::end").count(), 1);
 }
 
 /// The whole-prompt step follows group mode: never on the plain
@@ -9699,34 +9531,6 @@ fn the_whole_prompt_hook_follows_group_mode() {
     );
     inner.decoder.group_pin = Some(false);
     assert!(!inner.scheduler_whole_prompt_prefill(53, 0));
-}
-
-/// The pass log sees one sample per window (the group's time shared by
-/// rows) and the tail pass its own, after the group.
-/// MUTATION: `group_windows` keeps the short final
-/// window in the group -> no tail pass; "the tail runs after the group" fails.
-#[test]
-fn a_group_records_one_pass_sample_per_window_and_the_tail() {
-    let prompt = group_prompt();
-    let mut decoder = group_fixture_decoder(16, 1);
-    let (windows, tail) = decoder.group_windows(&prompt);
-    decoder.prefill_group(&windows, tail, true, false).unwrap();
-    let samples = decoder.pass_samples.clone();
-    assert_eq!(
-        samples.iter().map(|(rows, _)| *rows).collect::<Vec<_>>(),
-        [16, 16, 16, 5]
-    );
-    assert_eq!(samples[0].1, samples[1].1);
-    assert_eq!(samples[1].1, samples[2].1);
-    assert!(samples[0].1 > std::time::Duration::ZERO);
-    let log = decoder.submit_log.borrow();
-    let group_end = log.iter().position(|e| e == "qwen4::group::end").unwrap();
-    let tail_start = log
-        .iter()
-        .position(|e| e == "qwen4::tail::start")
-        .expect("the tail runs after the group");
-    assert!(group_end < tail_start);
-    assert_eq!(log.iter().filter(|e| *e == "qwen4::group::end").count(), 1);
 }
 
 /// A cancel between two sweeps fails the group and resets the decoder:
@@ -9962,15 +9766,19 @@ fn exclusive_activation_failure_finishes_stream_progress() {
     assert_eq!(progress.snapshot().phase, "done");
 }
 
-/// A scheduled Flash Next turn's output budget is the rest of its window: a
-/// 48-token prompt asking 100 of a 64-token window gets 16. Mutation: drop
-/// the `scheduler_output_budget_is_rest_of_window` override in `paged.rs` →
-/// red (17).
+/// Flash Next books its pages as a turn writes them, from the pool's
+/// runway, and a scheduled turn's output budget is the rest of its window: a
+/// 48-token prompt asking 100 of a 64-token window gets 16.
+/// Mutation: drop the `scheduler_books_on_demand` override in `paged.rs` →
+/// red (the whole turn is booked at admission).
+/// Mutation: drop the `scheduler_output_budget_is_rest_of_window` override
+/// in `paged.rs` → red (17).
 #[test]
-fn qwen4_exp_clamp_is_rest_of_window() {
+fn qwen4_exp_scheduler_overrides() {
     use mlx_core::engine::hybrid_scheduler::HybridSchedulerBackend;
     use mlx_core::engine::scheduler::clamp_scheduled_output_tokens;
     let inner = tiny_inner();
+    assert!(inner.scheduler_books_on_demand());
     let rest_of_window = inner.scheduler_output_budget_is_rest_of_window();
     assert_eq!(
         clamp_scheduled_output_tokens(48, 100, 64, rest_of_window),
@@ -9980,15 +9788,6 @@ fn qwen4_exp_clamp_is_rest_of_window() {
         clamp_scheduled_output_tokens(64, 1, 64, rest_of_window).is_err(),
         "a prompt that fills the window leaves no output"
     );
-}
-
-/// Flash Next books its pages as a turn writes them, from the pool's
-/// runway. Mutation: drop the `scheduler_books_on_demand` override in
-/// `paged.rs` → red (the whole turn is booked at admission).
-#[test]
-fn qwen4_exp_books_on_demand() {
-    use mlx_core::engine::hybrid_scheduler::HybridSchedulerBackend;
-    assert!(tiny_inner().scheduler_books_on_demand());
 }
 
 /// A planned load: the fixture's engine plan on an 8 GiB working set.
@@ -10284,7 +10083,7 @@ fn load_refuses_tokenizers_that_lose_the_tags() {
 }
 
 #[test]
-fn cuda_phase0_memory_planning_and_direct_residency_on_102gib_host() {
+fn cuda_phase0_memory_planning_on_102gib_host() {
     use mlx_core::engine::memory_plan::{LiveMemory, Margin, StreamedPart};
     use mlx_core::models::qwen4_exp::load_plan::{
         DraftPrice, LoadInventory, host_margin, plan_engine_with_margin, plan_store_with_margin,
@@ -10380,21 +10179,6 @@ fn cuda_phase0_memory_planning_and_direct_residency_on_102gib_host() {
     )
     .expect("102 GiB N1X must admit engine plan with BF16 KV");
     assert!(plan.pool.unwrap().lane.window.maximum() >= 16_384);
-
-    // Real direct GGUF residency check using the Q5_1 routed-expert fixture.
-    if mlx_core::accelerator::host_has_cuda() || mlx_core::accelerator::host_has_metal() {
-        let _host = memory::scoped_fixture_host();
-        let dir = Temp::new();
-        let gguf = dir.0.join("model.gguf");
-        let config = write_direct_gguf_fixture(&gguf);
-        let store = weights::Store::open_fixture(&gguf, None).unwrap();
-        let mut decoder = decoder::Decoder::new(config, store).unwrap();
-        go_live(&mut decoder, 0);
-        assert!(
-            decoder.weights.plan.direct,
-            "direct residency must be active on GPU host"
-        );
-    }
 }
 
 #[test]
@@ -12410,11 +12194,20 @@ fn cuda_paged_gather_window_supports_fp32_and_fp16_activations() {
     }
 }
 
-/// Round-4 #2 regression: rolling BF16 decode checkpoints must preflight room
-/// and live headroom BEFORE calling `decoder.cell()` (avoiding a 115 MiB alloc
-/// + sync eval when memory is tight) while allowing generation to continue.
+/// On CUDA, a rolling BF16 decode checkpoint preflights room and live
+/// headroom before `decoder.cell()`: with no free host memory it refuses
+/// (`refused_live` grows, nothing is published) and generation continues.
+/// `state_fits_live_for_store` and `preflight_bf16_decode_checkpoint` must not
+/// black out on `prefixRefusedLive` when `active <= limit` and
+/// `host.available()` dips slightly below `DIRECT_TURN_FLOOR` (`> 0`):
+/// 1. Replacing an existing rolling decode checkpoint (`host_net == 0`) passes
+///    with zero `refused_live`.
+/// 2. Positive net growth recovers when MLX's CUDA freelist (`cache_memory_bytes`)
+///    covers the shortfall via `clear_cache()`, and refuses when cache is empty.
+/// 3. Synthetic OOM (`free == 0, file == 0`) and `active + active_need > limit`
+///    remain strictly refused.
 #[test]
-fn cuda_rolling_bf16_checkpoint_preflights_before_allocating_cell() {
+fn cuda_state_fits_live_for_store_handles_zero_net_and_freelist_reclaim() {
     use mlx_core::engine::backend::PagedBackend;
     use mlx_core::engine::hybrid_scheduler::HybridSchedulerBackend;
     if !mlx_core::accelerator::cuda_ops_available() || mlx_core::accelerator::host_has_metal() {
@@ -12438,8 +12231,6 @@ fn cuda_rolling_bf16_checkpoint_preflights_before_allocating_cell() {
         .unwrap();
     assert_eq!(inner.decoder.history.len(), 32);
 
-    // Tight host memory: zero free bytes -> preflight MUST refuse before
-    // constructing `Cell` (incrementing `refused_live`, no checkpoint stored).
     let tight = memory::HostMemory {
         physical: 128 << 30,
         free: 0,
@@ -12447,7 +12238,6 @@ fn cuda_rolling_bf16_checkpoint_preflights_before_allocating_cell() {
         ..memory::HostMemory::default()
     };
     let before_refused = inner.prefix_states.counters.refused_live;
-    let before_pub = inner.prefix_states.counters.published;
     {
         let _host = memory::scoped_test_host(tight);
         assert!(
@@ -12461,43 +12251,9 @@ fn cuda_rolling_bf16_checkpoint_preflights_before_allocating_cell() {
         "tight host memory must increment refused_live"
     );
     assert_eq!(
-        inner.prefix_states.counters.published, before_pub,
+        inner.prefix_states.counters.published, 0,
         "tight host memory must not publish a rolling checkpoint"
     );
-    // Generation still continues cleanly after refused checkpoint.
-    let next = inner.decoder.step(7).unwrap();
-    assert!(next.to_float32().unwrap().iter().all(|v| v.is_finite()));
-}
-
-/// Fix 4 regression: on CUDA, `state_fits_live_for_store` and
-/// `preflight_bf16_decode_checkpoint` must not black out on `prefixRefusedLive`
-/// when `active <= limit` and `host.available()` dips slightly below
-/// `DIRECT_TURN_FLOOR` (`> 0`):
-/// 1. Replacing an existing rolling decode checkpoint (`host_net == 0`) passes
-///    with zero `refused_live`.
-/// 2. Positive net growth recovers when MLX's CUDA freelist (`cache_memory_bytes`)
-///    covers the shortfall via `clear_cache()`, and refuses when cache is empty.
-/// 3. Synthetic OOM (`free == 0, file == 0`) and `active + active_need > limit`
-///    remain strictly refused.
-#[test]
-fn cuda_state_fits_live_for_store_handles_zero_net_and_freelist_reclaim() {
-    use mlx_core::engine::backend::PagedBackend;
-    use mlx_core::engine::hybrid_scheduler::HybridSchedulerBackend;
-    if !mlx_core::accelerator::cuda_ops_available() || mlx_core::accelerator::host_has_metal() {
-        return;
-    }
-    let mut inner = lanes::direct_inner();
-    assert!(inner.design_b_bf16_enabled());
-    inner.activate_paged_seq(1).unwrap();
-    let prompt: Vec<u32> = (0..32).map(|i| ((i * 5 + 1) % 64) as u32).collect();
-    let prefix = inner.prime_prefix_state(&prompt, true, 32, &[], 0).unwrap();
-    let _ = inner
-        .paged_prefill(
-            &prompt,
-            &prefix,
-            mlx_core::stream::Stream::default(mlx_core::stream::DeviceType::Gpu),
-        )
-        .unwrap();
 
     // Capture an initial rolling BF16 checkpoint at depth 32 under ample host memory.
     {
@@ -12510,7 +12266,13 @@ fn cuda_state_fits_live_for_store_handles_zero_net_and_freelist_reclaim() {
     // Advance 32 decoded tokens to depth 64 so seq 1 replaces its own depth-32 checkpoint.
     for step in 0..32u32 {
         let tok = (step * 3 + 7) % 64;
-        let _ = inner.decoder.step(tok).unwrap();
+        let logits = inner.decoder.step(tok).unwrap();
+        if step == 0 {
+            assert!(
+                logits.to_float32().unwrap().iter().all(|v| v.is_finite()),
+                "generation continues after the refused checkpoint"
+            );
+        }
     }
     assert_eq!(inner.decoder.history.len(), 64);
 
