@@ -206,7 +206,8 @@ it.each(['json', 'text'] as const)(
     void response.catch(() => {});
     await vi.waitFor(() => expect(startTranscription).toHaveBeenCalledOnce());
     let closed = false;
-    const closing = server.close({ timeoutMs: 1000 }).then((result) => {
+    // The 503 waits for temp-file cleanup I/O: a grace below the server's default measures disk speed, not a hang.
+    const closing = server.close().then((result) => {
       closed = true;
       return result;
     });
@@ -217,6 +218,8 @@ it.each(['json', 'text'] as const)(
     expect((await closing).forced).toBe(false);
     const res = await response;
     expect(res.status).toBe(503);
+    // undici drops an idle keep-alive socket after ~3 s, inside the grace above: only this catches a keep-alive 503.
+    expect(res.headers.get('connection')).toBe('close');
     expect(res.headers.get('x-should-retry')).toBe('false');
     expect(res.headers.get('retry-after')).toBeNull();
     expect((await res.json()).error.code).toBe('server_shutdown');
