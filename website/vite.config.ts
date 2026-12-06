@@ -47,6 +47,7 @@ export default defineConfig({
         'lib/use-api.ts': at('./src/portato/cp/use-api.mock.ts'),
         'lib/live.ts': at('./src/portato/cp/live.mock.ts'),
         'components/turn-drawer.tsx': at('./src/portato/cp/turn-drawer.mock.tsx'),
+        'shell/host-switcher.tsx': at('./src/portato/cp/host-switcher.mock.tsx'),
       },
       forbid: ['shell/app-shell.tsx', 'shell/commands.ts', 'pages/chat.tsx'],
       // The app's hover cards, dialogs and tooltips portal into a `.portato` layer, where the app's styles apply.

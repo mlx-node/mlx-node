@@ -7,7 +7,7 @@
 // At rest (before `watchFeed`, with reduced motion, off screen, in a hidden page) the store holds one snapshot and no
 // timer runs.
 import { recordLiveSnapshot, resetLiveHistory } from '@dashboard/lib/live-history';
-import type { AppUpdateState, RuntimeLive, TurnRow } from '@dashboard/lib/types';
+import type { AppUpdateState, RemoteState, RuntimeLive, TurnRow } from '@dashboard/lib/types';
 import { useSyncExternalStore } from 'react';
 
 import { cp } from './answers';
@@ -217,4 +217,17 @@ export function getAppUpdate(): AppUpdateState | undefined {
 
 export function useAppUpdate(): AppUpdateState | undefined {
   return undefined;
+}
+
+/** The site's embedded Control Panel mock has no Remote Access backend. */
+export function getRemoteLive(): RemoteState | null {
+  return null;
+}
+
+export function useRemoteLive(): RemoteState | null {
+  return null;
+}
+
+export function setRemoteLiveListener(_listener: ((state: RemoteState | null) => void) | null): void {
+  // No remote live feed in the static website mock.
 }
