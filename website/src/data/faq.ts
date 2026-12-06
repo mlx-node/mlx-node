@@ -32,7 +32,7 @@ export const faq: FaqItem[] = [
   {
     question: 'What leaves my machine?',
     answer:
-      'Inference runs on your machine. Models download from Hugging Face, and the first run of mlx agent downloads the agent. Portato checks GitHub Releases for updates on macOS and Linux. It also checks for a new version of the agent at launch and every 6 hours. Its web search stays off until you pick a provider and enter your own key. If you connect Gmail, Portato gets your mail from Google directly, with no server of ours between, and the model reads it on your machine. If you pair two Macs, prompts and replies go between them directly, with no server of ours between.',
+      'Inference runs on your machine. Models download from Hugging Face, and the first run of mlx agent downloads the agent. Portato checks GitHub Releases for updates on macOS and Linux. It also checks for a new version of the agent at launch and every 6 hours. Its web search stays off until you pick a provider and enter your own key. If you connect Gmail, Portato gets your mail from Google directly, with no server of ours between, and the model reads it on your machine. If you pair two Macs or add an mlx serve server and use its engine, prompts and replies go to that machine directly, with no server of ours between.',
   },
   {
     question: 'Which machines does it run on?',

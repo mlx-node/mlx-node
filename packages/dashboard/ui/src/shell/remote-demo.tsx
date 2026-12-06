@@ -225,107 +225,109 @@ export function RemotePair({ time }: { time: number }): ReactElement {
     time < PAIR.typeFrom ? 0 : Math.min(digits.length, Math.floor((time - PAIR.typeFrom) / PAIR.typeStep) + 1);
   const paired = time >= PAIR.paired;
   return (
-    <div className={styles.panel} data-pair="" inert>
-      <div className={styles.pairRow}>
-        <div className={styles.card} data-side="host">
-          <CardHead
-            icon={<Monitor size={14} strokeWidth={1.75} aria-hidden="true" />}
-            name={DEMO.hostName}
-            end={
-              <>
-                <LiveDot tone="accent" size={6} label={DEMO.sharing} />
-                {DEMO.sharing}
-              </>
-            }
-          />
-          <div className={styles.cell}>
-            {time < PAIR.host ? (
-              <Swap id="pin" className={styles.layer}>
-                <span className={styles.label}>{DEMO.pairingPin}</span>
-                <span className={styles.pinCode}>{groupedPin()}</span>
-                <span className={styles.meta}>
-                  <span>{fill(DEMO.code, { code: DEMO.shortCode })}</span>
-                  <span>{expiresText(time)}</span>
-                </span>
-              </Swap>
-            ) : (
-              <Swap id="devices" className={styles.layer}>
-                <span className={styles.label}>{DEMO.pairedDevices}</span>
-                <span className={styles.device}>
-                  <Laptop size={12} strokeWidth={1.75} aria-hidden="true" />
-                  <span className={styles.deviceName}>{DEMO.clientName}</span>
-                  <span className={styles.online}>
-                    <LiveDot tone="success" size={6} label={DEMO.online} />
-                    {DEMO.online}
+    <div className={styles.fit}>
+      <div className={styles.panel} data-pair="" inert>
+        <div className={styles.pairRow}>
+          <div className={styles.card} data-side="host">
+            <CardHead
+              icon={<Monitor size={14} strokeWidth={1.75} aria-hidden="true" />}
+              name={DEMO.hostName}
+              end={
+                <>
+                  <LiveDot tone="accent" size={6} label={DEMO.sharing} />
+                  {DEMO.sharing}
+                </>
+              }
+            />
+            <div className={styles.cell}>
+              {time < PAIR.host ? (
+                <Swap id="pin" className={styles.layer}>
+                  <span className={styles.label}>{DEMO.pairingPin}</span>
+                  <span className={styles.pinCode}>{groupedPin()}</span>
+                  <span className={styles.meta}>
+                    <span>{fill(DEMO.code, { code: DEMO.shortCode })}</span>
+                    <span>{expiresText(time)}</span>
                   </span>
-                </span>
-              </Swap>
-            )}
+                </Swap>
+              ) : (
+                <Swap id="devices" className={styles.layer}>
+                  <span className={styles.label}>{DEMO.pairedDevices}</span>
+                  <span className={styles.device}>
+                    <Laptop size={12} strokeWidth={1.75} aria-hidden="true" />
+                    <span className={styles.deviceName}>{DEMO.clientName}</span>
+                    <span className={styles.online}>
+                      <LiveDot tone="success" size={6} label={DEMO.online} />
+                      {DEMO.online}
+                    </span>
+                  </span>
+                </Swap>
+              )}
+            </div>
           </div>
-        </div>
-        <Wire paired={paired} sealed={time >= PAIR.sealed} />
-        <div className={styles.card} data-side="client">
-          <CardHead
-            icon={<Laptop size={14} strokeWidth={1.75} aria-hidden="true" />}
-            name={DEMO.clientName}
-            end={DEMO.thisMac}
-          />
-          <div className={styles.layer}>
-            <span className={styles.label}>{DEMO.pin}</span>
-            <span className={styles.slots}>
-              {Array.from({ length: digits.length }, (_, index) => (
-                <PinSlot key={index} digit={digits.charAt(index)} typed={index < typed} focus={index === typed} />
-              ))}
-            </span>
-            <div className={styles.confirmRow}>
-              <Reveal shown={time >= PAIR.code} className={styles.codeMatch}>
-                <span>{fill(DEMO.code, { code: DEMO.shortCode })}</span>
-                <Check size={12} strokeWidth={2} aria-hidden="true" />
-              </Reveal>
-              <span className={styles.action}>
-                <AnimatePresence initial={false}>
-                  {paired ? (
-                    <motion.span
-                      key="paired"
-                      className={styles.actionLayer}
-                      initial={{ opacity: 0, scale: still ? 1 : 0.96 }}
-                      animate={{ opacity: 1, scale: 1 }}
-                      exit={{ opacity: 0, transition: still ? INSTANT : motionX.swap.out }}
-                      transition={still ? INSTANT : motionX.spring.morph}
-                    >
-                      <Badge tone="success" dot size="sm">
-                        {DEMO.paired}
-                      </Badge>
-                    </motion.span>
-                  ) : (
-                    <motion.span
-                      key="pair"
-                      className={styles.actionLayer}
-                      initial={{ opacity: 0 }}
-                      animate={{ opacity: 1, transition: still ? INSTANT : motionX.swap.in }}
-                      exit={{ opacity: 0, transition: still ? INSTANT : motionX.swap.out }}
-                    >
-                      <Press down={pressedAt(time, PAIR.press)}>
-                        <Button
-                          tabIndex={-1}
-                          size="sm"
-                          variant="primary"
-                          loading={time >= PAIR.loading && time < PAIR.paired}
-                        >
-                          {DEMO.pair}
-                        </Button>
-                      </Press>
-                    </motion.span>
-                  )}
-                </AnimatePresence>
+          <Wire paired={paired} sealed={time >= PAIR.sealed} />
+          <div className={styles.card} data-side="client">
+            <CardHead
+              icon={<Laptop size={14} strokeWidth={1.75} aria-hidden="true" />}
+              name={DEMO.clientName}
+              end={DEMO.thisMac}
+            />
+            <div className={styles.layer}>
+              <span className={styles.label}>{DEMO.pin}</span>
+              <span className={styles.slots}>
+                {Array.from({ length: digits.length }, (_, index) => (
+                  <PinSlot key={index} digit={digits.charAt(index)} typed={index < typed} focus={index === typed} />
+                ))}
               </span>
+              <div className={styles.confirmRow}>
+                <Reveal shown={time >= PAIR.code} className={styles.codeMatch}>
+                  <span>{fill(DEMO.code, { code: DEMO.shortCode })}</span>
+                  <Check size={12} strokeWidth={2} aria-hidden="true" />
+                </Reveal>
+                <span className={styles.action}>
+                  <AnimatePresence initial={false}>
+                    {paired ? (
+                      <motion.span
+                        key="paired"
+                        className={styles.actionLayer}
+                        initial={{ opacity: 0, scale: still ? 1 : 0.96 }}
+                        animate={{ opacity: 1, scale: 1 }}
+                        exit={{ opacity: 0, transition: still ? INSTANT : motionX.swap.out }}
+                        transition={still ? INSTANT : motionX.spring.morph}
+                      >
+                        <Badge tone="success" dot size="sm">
+                          {DEMO.paired}
+                        </Badge>
+                      </motion.span>
+                    ) : (
+                      <motion.span
+                        key="pair"
+                        className={styles.actionLayer}
+                        initial={{ opacity: 0 }}
+                        animate={{ opacity: 1, transition: still ? INSTANT : motionX.swap.in }}
+                        exit={{ opacity: 0, transition: still ? INSTANT : motionX.swap.out }}
+                      >
+                        <Press down={pressedAt(time, PAIR.press)}>
+                          <Button
+                            tabIndex={-1}
+                            size="sm"
+                            variant="primary"
+                            loading={time >= PAIR.loading && time < PAIR.paired}
+                          >
+                            {DEMO.pair}
+                          </Button>
+                        </Press>
+                      </motion.span>
+                    )}
+                  </AnimatePresence>
+                </span>
+              </div>
             </div>
           </div>
         </div>
+        <Reveal as="p" shown={time >= PAIR.sealed} className={styles.note}>
+          {fill(DEMO.pairNote, { group: DEMO.pqGroup })}
+        </Reveal>
       </div>
-      <Reveal as="p" shown={time >= PAIR.sealed} className={styles.note}>
-        {fill(DEMO.pairNote, { group: DEMO.pqGroup })}
-      </Reveal>
     </div>
   );
 }
@@ -451,40 +453,42 @@ export function RemoteSwitch({ time }: { time: number }): ReactElement {
           Math.ceil(((time - SWITCH.wordsFrom) / (SWITCH.wordsTo - SWITCH.wordsFrom)) * ANSWER.length),
         );
   return (
-    <div className={styles.panel} data-window="" inert>
-      <div className={styles.titleBar}>
-        <span className={styles.titleText}>{DEMO.chat}</span>
-        <HostPill remote={time >= SWITCH.close} down={pressedAt(time, SWITCH.press)} />
-      </div>
-      <div className={styles.chat}>
-        <Reveal as="p" shown={time >= SWITCH.sent} className={styles.userBubble}>
-          {ask}
-        </Reveal>
-        <Reveal shown={time >= SWITCH.reply} className={styles.reply}>
-          <ModelBadge name={DEMO.remoteModel} showLogo size="sm" />
-          <p className={styles.answer}>
-            {ANSWER.map((word, index) => (
-              <span key={index} data-unseen={index >= shown || undefined}>
-                {word}
-              </span>
-            ))}
-          </p>
-        </Reveal>
-        <div className={styles.composer}>
-          <span className={styles.composerText} data-empty={typed === '' || undefined}>
-            {typed === '' ? CHAT.placeholderReply : typed}
-            {typing && typed !== '' ? <span className={styles.caret} /> : null}
-          </span>
-          <Press down={pressedAt(time, SWITCH.send)}>
-            <span className={styles.send} data-dim={typed === '' || undefined}>
-              <ArrowUp size={12} strokeWidth={2} aria-hidden="true" />
-            </span>
-          </Press>
+    <div className={styles.fit}>
+      <div className={styles.panel} data-window="" inert>
+        <div className={styles.titleBar}>
+          <span className={styles.titleText}>{DEMO.chat}</span>
+          <HostPill remote={time >= SWITCH.close} down={pressedAt(time, SWITCH.press)} />
         </div>
+        <div className={styles.chat}>
+          <Reveal as="p" shown={time >= SWITCH.sent} className={styles.userBubble}>
+            {ask}
+          </Reveal>
+          <Reveal shown={time >= SWITCH.reply} className={styles.reply}>
+            <ModelBadge name={DEMO.remoteModel} showLogo size="sm" />
+            <p className={styles.answer}>
+              {ANSWER.map((word, index) => (
+                <span key={index} data-unseen={index >= shown || undefined}>
+                  {word}
+                </span>
+              ))}
+            </p>
+          </Reveal>
+          <div className={styles.composer}>
+            <span className={styles.composerText} data-empty={typed === '' || undefined}>
+              {typed === '' ? CHAT.placeholderReply : typed}
+              {typing && typed !== '' ? <span className={styles.caret} /> : null}
+            </span>
+            <Press down={pressedAt(time, SWITCH.send)}>
+              <span className={styles.send} data-dim={typed === '' || undefined}>
+                <ArrowUp size={12} strokeWidth={2} aria-hidden="true" />
+              </span>
+            </Press>
+          </div>
+        </div>
+        <AnimatePresence initial={false}>
+          {time >= SWITCH.open && time < SWITCH.close ? <SwitcherPopover key="popover" time={time} /> : null}
+        </AnimatePresence>
       </div>
-      <AnimatePresence initial={false}>
-        {time >= SWITCH.open && time < SWITCH.close ? <SwitcherPopover key="popover" time={time} /> : null}
-      </AnimatePresence>
     </div>
   );
 }

@@ -24,7 +24,7 @@ const PAIRING_FEATURES: Feature[] = [
     term: 'A PIN that works once',
     href: '/docs/portato#remote-security',
     detail:
-      'The PIN lasts 2 minutes and locks after 5 wrong tries. It never crosses the network, and you can revoke a paired Mac at any time.',
+      'The PIN lasts 2 minutes and locks after 5 wrong tries. Pairing sends a proof of it, not the PIN, and you can revoke a paired Mac at any time.',
   },
   {
     term: 'Post-quantum TLS',

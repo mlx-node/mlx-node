@@ -1,15 +1,25 @@
 /* The Remote demos (remote-demo.tsx). They fit the What's new stage, 420 x 172 px, with every word whole. The website
    sets --remote-demo-max to draw them wider. */
 
+.fit {
+  container-type: inline-size;
+  display: flex;
+  width: 100%;
+  max-width: var(--remote-demo-max, 420px);
+  height: 100%;
+}
+
+/* On a stage narrower than 420 px (the What's new window in a narrow window) the demo is drawn at 420 px and scaled
+   down as a whole, so no word is cut. tan(atan2(a, b)) is a / b as a plain number. */
 .panel {
   container-type: inline-size;
   box-sizing: border-box;
   display: flex;
   flex-direction: column;
   width: 100%;
-  max-width: var(--remote-demo-max, 420px);
   height: 100%;
   overflow: hidden;
+  zoom: min(1, tan(atan2(100cqw, 420px)));
   color: var(--foreground);
   font-size: var(--text-xs);
   line-height: 16px;

@@ -89,7 +89,7 @@ export const CHANGELOG: readonly ChangelogEntry[] = [
       },
       {
         type: 'new',
-        text: 'Pairing and every connection after it use TLS 1.3 with a post-quantum key exchange (X25519MLKEM768). The PIN never crosses the network, works once within 2 minutes, and you can revoke a paired Mac at any time.',
+        text: 'Pairing and every connection after it use TLS 1.3 with a post-quantum key exchange (X25519MLKEM768). Pairing sends a proof of the PIN, not the PIN. A PIN works once within 2 minutes, and you can revoke a paired Mac at any time.',
         pr: 505,
       },
       {

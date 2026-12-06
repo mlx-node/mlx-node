@@ -42,7 +42,8 @@ export default function Local() {
               the app gets your mail from Google directly, with no server of ours between, and the model reads it on
               your machine. After Chat reads mail, each web search shows what it sends and waits for you, until you pick
               Always allow. Portato looks for Macs that share on your local network with Bonjour. If you pair two Macs,
-              prompts and replies go between them directly, with no server of ours between.{' '}
+              prompts and replies go between them directly, with no server of ours between. If you add an mlx serve
+              server and use its engine, prompts and replies go to that server.{' '}
               <a className={l.link} href="/privacy#google">
                 How Portato uses Gmail data
               </a>

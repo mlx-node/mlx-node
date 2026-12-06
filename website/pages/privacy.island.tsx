@@ -43,7 +43,9 @@ export default function PrivacyPage() {
               </h2>
               <ul className={p.list}>
                 <li>
-                  The models run on your computer. Your prompts, files and conversations are kept on your computer.
+                  The models run on your computer. Your prompts, files and conversations are kept on your computer. If
+                  you use the engine of your other Mac or of an mlx serve server you add, your prompts and the replies
+                  go to that machine.
                 </li>
                 <li>There is no Portato account. There is no Portato server that receives your content.</li>
                 <li>The app has no analytics and no crash reporting.</li>
@@ -60,7 +62,10 @@ export default function PrivacyPage() {
                 What stays on your computer
               </h2>
               <ul className={p.list}>
-                <li>The models, and every prompt, file and answer. The model runs on your computer.</li>
+                <li>
+                  The models, and every prompt, file and answer. The model runs on your computer, unless you use the
+                  engine of another machine, as the next section tells.
+                </li>
                 <li>
                   Your conversations and settings. Portato keeps them in folders on your computer, most of them in the{' '}
                   <code className={s.code}>.mlx-node</code> folder of your home folder.
@@ -107,6 +112,10 @@ export default function PrivacyPage() {
                 <li>
                   Your other Macs. Portato looks for Macs that share on your local network with Bonjour. If you pair two
                   Macs, prompts and replies go between them directly, with no server of ours between.
+                </li>
+                <li>
+                  An mlx serve server, only if you add one and use its engine. Your prompts, the replies and the token
+                  you enter go to that server. They are encrypted on the way only if its address starts with https.
                 </li>
               </ul>
               <p className={p.prose}>
