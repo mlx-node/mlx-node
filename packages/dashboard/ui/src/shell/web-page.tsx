@@ -290,8 +290,11 @@ function PageTabPage({ tab, active, focusSerial, register }: TabPageProps & { ta
   const findRef = useRef<HTMLInputElement | null>(null);
   const addressRef = useRef<HTMLInputElement | null>(null);
   const ready = useRef(false);
-  /** A focus asked for before the page was attached: given at `dom-ready`. */
-  const wantsFocus = useRef(false);
+  /**
+   * A focus asked for before `dom-ready`: what held the focus right after the ask. The page takes the focus at
+   * `dom-ready` only from that holder (or itself), never from a field the user moved to while it loaded.
+   */
+  const focusHolder = useRef<Element | null>(null);
   const errorId = useId();
   const [page, setPage] = useState<PageState>({
     url: src,
@@ -319,8 +322,8 @@ function PageTabPage({ tab, active, focusSerial, register }: TabPageProps & { ta
 
   useEffect(() => {
     if (focusSerial === null) return;
-    wantsFocus.current = !ready.current;
     ref.current?.focus();
+    focusHolder.current = ready.current ? null : document.activeElement;
   }, [focusSerial]);
 
   useEffect(() => {
@@ -343,10 +346,10 @@ function PageTabPage({ tab, active, focusSerial, register }: TabPageProps & { ta
     const onReady = (): void => {
       ready.current = true;
       read();
-      if (wantsFocus.current) {
-        wantsFocus.current = false;
-        element.focus();
-      }
+      const holder = focusHolder.current;
+      focusHolder.current = null;
+      const active = document.activeElement;
+      if (holder !== null && (active === holder || active === element)) element.focus();
     };
     const onStart = (): void => read({ loading: true, failure: null });
     const onStop = (): void => read({ loading: false });
