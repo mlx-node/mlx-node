@@ -1948,3 +1948,123 @@ fn auto_draft_discovery_and_soft_residency_gate_work_across_layouts() {
         "36 GB Studio (!store.whole) must soft-skip auto-draft"
     );
 }
+
+#[test]
+fn vision_reserve_includes_feature_cache_budget_when_vision_present() {
+    let c = flash_next_config();
+    let expected_cache_budget = 128u64 * 256 * c.hidden_size as u64 * 2;
+    assert_eq!(
+        super::super::media::vision_feature_cache_budget_bytes(&c),
+        expected_cache_budget
+    );
+    assert_eq!(expected_cache_budget, 160 << 20);
+
+    let inv_text = inventory();
+    assert_eq!(inv_text.vision_bytes, 0);
+    assert_eq!(vision_reserve_bytes(&c, &inv_text), 0);
+
+    let vision_weights = 500 << 20;
+    let inv_vision = LoadInventory {
+        vision_bytes: vision_weights,
+        ..inv_text
+    };
+    let expected_reserve = vision_weights + expected_cache_budget;
+    assert_eq!(vision_reserve_bytes(&c, &inv_vision), expected_reserve);
+
+    // `plan_engine_with_margin` deducts the full `vision_reserve_bytes` from
+    // dynamic headroom (`held_back`).
+    let margin = crate::engine::memory_plan::Margin::Unguarded;
+    let plan_no_vision = plan_engine_with_margin(
+        "Qwen4Exp",
+        &c,
+        live(0),
+        0,
+        None,
+        false,
+        false,
+        DraftPrice::default(),
+        0,
+        margin,
+    )
+    .unwrap();
+    let plan_with_vision = plan_engine_with_margin(
+        "Qwen4Exp",
+        &c,
+        live(0),
+        vision_reserve_bytes(&c, &inv_vision),
+        None,
+        false,
+        false,
+        DraftPrice::default(),
+        0,
+        margin,
+    )
+    .unwrap();
+    assert_eq!(
+        plan_no_vision
+            .dynamic_budget_bytes
+            .saturating_sub(plan_with_vision.dynamic_budget_bytes),
+        expected_reserve,
+        "plan_engine_with_margin must deduct vision weights + 160 MiB feature cache budget"
+    );
+
+    // `plan_store_with_margin` deducts the exact `vision_reserve_bytes`
+    // (`vision_weights + 160 MiB` feature cache) from store headroom: planning
+    // `inv_vision` at `live(0)` must match `inv_text` at `live(expected_reserve)`
+    // bit-for-bit, and allocate strictly less store capacity than `inv_text` at
+    // `live(vision_weights)` (which omits the 160 MiB feature cache).
+    let store_with_vision = plan_store_with_margin(
+        "Qwen4Exp",
+        &c,
+        &inv_vision,
+        live(0),
+        None,
+        None,
+        false,
+        false,
+        DraftPrice::default(),
+        margin,
+    )
+    .unwrap();
+    let store_equiv = plan_store_with_margin(
+        "Qwen4Exp",
+        &c,
+        &inv_text,
+        live(expected_reserve),
+        None,
+        None,
+        false,
+        false,
+        DraftPrice::default(),
+        margin,
+    )
+    .unwrap();
+    let store_weights_only = plan_store_with_margin(
+        "Qwen4Exp",
+        &c,
+        &inv_text,
+        live(vision_weights),
+        None,
+        None,
+        false,
+        false,
+        DraftPrice::default(),
+        margin,
+    )
+    .unwrap();
+    assert_eq!(store_with_vision.store.whole, store_equiv.store.whole);
+    assert_eq!(
+        store_with_vision.store.expert_cap_bytes, store_equiv.store.expert_cap_bytes,
+        "plan_store_with_margin must deduct exact vision_bytes + 160 MiB feature cache budget"
+    );
+    assert_eq!(
+        store_with_vision.store.row_cache_bytes,
+        store_equiv.store.row_cache_bytes
+    );
+    let total_cap = |d: &StoreDecision| d.store.expert_cap_bytes + d.store.row_cache_bytes;
+    assert_eq!(
+        total_cap(&store_weights_only).saturating_sub(total_cap(&store_with_vision)),
+        expected_cache_budget,
+        "feature cache reserve must reduce partial-store capacity by exactly 160 MiB"
+    );
+}

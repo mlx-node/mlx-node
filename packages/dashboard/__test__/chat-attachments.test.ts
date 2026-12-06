@@ -893,21 +893,23 @@ describe('attachProblem with PDFs', () => {
       CHAT.sendErrors['pictures-full'][0],
     );
 
-    // Flash Next (`qwen4_exp`) caps conversations at 4 images, for pictures as well as PDF pages.
+    // Flash Next (`qwen4_exp`) caps conversations at 64 images, matching other vision models.
     const flashNext = { ...FACTS, family: 'qwen4_exp' };
-    expect(attachProblem({ ...flashNext, heldImages: 3, files: [PICTURE_DRAFT] })).toBeNull();
-    expect(attachProblem({ ...flashNext, heldImages: 4, files: [PICTURE_DRAFT] })).toBe(
+    expect(attachProblem({ ...flashNext, heldImages: 0, files: [pdfDraft('a.pdf', 4), PICTURE_DRAFT] })).toBeNull();
+    expect(attachProblem({ ...flashNext, heldImages: 63, files: [PICTURE_DRAFT] })).toBeNull();
+    expect(attachProblem({ ...flashNext, heldImages: 64, files: [PICTURE_DRAFT] })).toBe(
       CHAT.sendErrors['pictures-full'][0],
     );
-    expect(attachProblem({ ...flashNext, heldImages: 3, files: [PICTURE_DRAFT, PICTURE_DRAFT] })).toBe(
+    expect(attachProblem({ ...flashNext, heldImages: 63, files: [PICTURE_DRAFT, PICTURE_DRAFT] })).toBe(
       CHAT.sendErrors['pictures-full'][0],
     );
-    expect(attachProblem({ ...flashNext, heldImages: 0, files: [pdfDraft('a.pdf', 3), PICTURE_DRAFT] })).toBeNull();
-    expect(attachProblem({ ...flashNext, heldImages: 0, files: [pdfDraft('a.pdf', 4), PICTURE_DRAFT] })).toBe(
+    expect(attachProblem({ ...flashNext, heldImages: 60, files: [pdfDraft('a.pdf', 3), PICTURE_DRAFT] })).toBeNull();
+    expect(attachProblem({ ...flashNext, heldImages: 60, files: [pdfDraft('a.pdf', 4), PICTURE_DRAFT] })).toBe(
       CHAT.attach.blockedPdfRoom,
     );
-    expect(attachProblem({ ...flashNext, pdfTool: true, heldImages: 3, files: [staged, PICTURE_DRAFT] })).toBeNull();
-    expect(attachProblem({ ...flashNext, pdfTool: true, heldImages: 4, files: [staged, PICTURE_DRAFT] })).toBe(
+    expect(attachProblem({ ...flashNext, pdfTool: true, heldImages: 60, files: [staged, PICTURE_DRAFT] })).toBeNull();
+    expect(attachProblem({ ...flashNext, pdfTool: true, heldImages: 63, files: [staged, PICTURE_DRAFT] })).toBeNull();
+    expect(attachProblem({ ...flashNext, pdfTool: true, heldImages: 64, files: [staged, PICTURE_DRAFT] })).toBe(
       CHAT.sendErrors['pictures-full'][0],
     );
   });

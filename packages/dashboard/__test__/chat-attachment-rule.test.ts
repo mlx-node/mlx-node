@@ -5,9 +5,12 @@ import {
   attachmentView,
   type AttachmentInput,
   base64Bytes,
+  CHAT_IMAGES_MAX,
   CHAT_PICTURES_MAX_BASE64,
+  conversationImagesMax,
   estimateTokens,
   FILE_NUMBERED_MAX_BYTES,
+  FLASH_NEXT_IMAGES_MAX,
   heldImages,
   IMAGE_MAX_BASE64_CHARS,
   IMAGE_MAX_BYTES,
@@ -487,11 +490,14 @@ describe('planPdfs', () => {
     expect(ways({ stored, attachments: [picture(8)], pdfs: [pdf(2, 4_000)] })).toEqual(['tool']);
   });
 
-  it('gives Flash Next 4 images in all', () => {
-    expect(ways({ family: 'qwen4_exp', pdfs: [pdf(4)] })).toEqual(['message']);
-    expect(ways({ family: 'qwen4_exp', pdfs: [pdf(5)] })).toEqual(['tool']);
-    expect(ways({ family: 'qwen4_exp', held: 1, pdfs: [pdf(4)] })).toEqual(['tool']);
-    expect(ways({ family: 'qwen3_5', held: 1, pdfs: [pdf(5)] })).toEqual(['message']);
+  it('gives Flash Next 64 images in all, matching CHAT_IMAGES_MAX', () => {
+    expect(FLASH_NEXT_IMAGES_MAX).toBe(CHAT_IMAGES_MAX);
+    expect(conversationImagesMax('qwen4_exp')).toBe(CHAT_IMAGES_MAX);
+    expect(ways({ family: 'qwen4_exp', pdfs: [pdf(5)] })).toEqual(['message']);
+    expect(ways({ family: 'qwen4_exp', held: 60, pdfs: [pdf(4)] })).toEqual(['message']);
+    expect(ways({ family: 'qwen4_exp', held: 60, pdfs: [pdf(5)] })).toEqual(['tool']);
+    expect(ways({ family: 'qwen4_exp', held: 60, attachments: [picture(8)], pdfs: [pdf(4)] })).toEqual(['tool']);
+    expect(ways({ family: 'qwen3_5', held: 60, pdfs: [pdf(4)] })).toEqual(['message']);
   });
 
   // Mutation: the context used left out → red.

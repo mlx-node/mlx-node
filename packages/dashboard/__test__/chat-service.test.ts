@@ -1421,8 +1421,8 @@ describe('Chat service — attachments', () => {
     );
   }, 30_000);
 
-  // Mutation: drop Flash Next's 4-image cap on create or prompt → the 5th image goes out.
-  it('Flash Next caps a conversation at 4 images across create and prompt in Work', async () => {
+  // Mutation: drop Flash Next's 64-image cap on create or prompt → the 65th image goes out.
+  it('Flash Next allows >4 images and caps a conversation at 64 images across create and prompt in Work', async () => {
     const FLASH_NEXT = {
       ...endpointModel('qwen3.5-4b', '/models/qwen3.5-4b'),
       modelType: 'qwen4_exp',
@@ -1440,10 +1440,10 @@ describe('Chat service — attachments', () => {
         const tooManyOnCreate = await apiError(
           svc.create({
             mode: 'work',
-            text: 'five at once',
+            text: 'sixty-five at once',
             cwd: project,
             modelId: FLASH_NEXT.name,
-            attachments: [pdf(4), PICTURE],
+            attachments: [pdf(64), PICTURE],
           }),
         );
         expect(refusedAs(tooManyOnCreate)).toEqual(FULL);
@@ -1451,10 +1451,10 @@ describe('Chat service — attachments', () => {
 
         const { conversation } = await svc.create({
           mode: 'work',
-          text: 'first two',
+          text: 'first five',
           cwd: project,
           modelId: FLASH_NEXT.name,
-          attachments: [PICTURE, PICTURE],
+          attachments: [pdf(4), PICTURE],
         });
         const page = new Page(svc, conversation.id);
         const done = () => {
@@ -1462,22 +1462,26 @@ describe('Chat service — attachments', () => {
           return page.ends().length + (first?.type === 'sync' && first.turn === null ? 1 : 0);
         };
         await until(() => page.events.length > 0 && done() === 1, 5_000);
-        await svc.prompt(conversation.id, 'next two', [PICTURE, PICTURE]);
-        await until(() => done() === 2, 5_000);
-        expect(refusedAs(await apiError(svc.prompt(conversation.id, 'fifth', [PICTURE])))).toEqual(FULL);
+        for (const [n, text] of ['second', 'third'].entries()) {
+          await svc.prompt(conversation.id, text, [pdf(19, 'b.pdf'), PICTURE]);
+          await until(() => done() === n + 2, 5_000);
+        }
+        await svc.prompt(conversation.id, 'nineteen more', [pdf(18, 'c.pdf'), PICTURE]);
+        await until(() => done() === 4, 5_000);
+        expect(refusedAs(await apiError(svc.prompt(conversation.id, 'sixty-fifth', [PICTURE])))).toEqual(FULL);
         await svc.prompt(conversation.id, 'text file still goes', [FILE]);
-        await until(() => done() === 3, 5_000);
+        await until(() => done() === 5, 5_000);
         page.detach();
       },
       { endpointModels: [FLASH_NEXT], mutate: scripted },
     );
   }, 30_000);
 
-  // Mutation: drop the post-await model recheck in sendChecks → picture goes out after switching to a blind or Flash Next model.
+  // Mutation: drop the post-await model recheck in sendChecks → picture goes out after switching to a blind model.
   it('a model switch during sendChecks awaits rechecks image eligibility before starting the turn', async () => {
     const raceSwitch = async (
       secondModel: ReturnType<typeof endpointModel> & { modelType?: string; images?: boolean },
-      expected: string[],
+      expected: string[] | null,
     ) => {
       await withWork(
         'work-always',
@@ -1510,8 +1514,14 @@ describe('Chat service — attachments', () => {
             return res;
           };
 
-          expect(refusedAs(await apiError(svc.prompt(conversation.id, 'raced', [PICTURE])))).toEqual(expected);
-          expect(prompts()).toHaveLength(1);
+          if (expected !== null) {
+            expect(refusedAs(await apiError(svc.prompt(conversation.id, 'raced', [PICTURE])))).toEqual(expected);
+            expect(prompts()).toHaveLength(1);
+          } else {
+            await svc.prompt(conversation.id, 'raced', [PICTURE]);
+            await until(() => done() === 2, 5_000);
+            expect(prompts()).toHaveLength(2);
+          }
           internal.folderState = realFolderState;
           page.detach();
         },
@@ -1520,11 +1530,10 @@ describe('Chat service — attachments', () => {
     };
 
     await raceSwitch(BLIND, REFUSED);
-    await raceSwitch({ ...endpointModel('qwen3.5-9b', '/models/qwen3.5-9b'), modelType: 'qwen4_exp', images: true }, [
-      'E_CONFLICT',
-      'pictures-full',
-      'This chat has too many pictures to keep. Start a new chat to send more.',
-    ]);
+    await raceSwitch(
+      { ...endpointModel('qwen3.5-9b', '/models/qwen3.5-9b'), modelType: 'qwen4_exp', images: true },
+      null,
+    );
   }, 30_000);
 
   // Mutation: a PDF let through on a model whose row has images false, in either mode → red.

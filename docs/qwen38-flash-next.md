@@ -467,9 +467,9 @@ turn's cycles are `mtpCycles` + `draftOneRowCycles`.
 
 The draft is proven on small fixtures only. It has no real-model speed row yet.
 
-Image turns run behind an exclusive scheduler barrier. Up to four images are
-accepted per rendered conversation, with a 16-megapixel / 32-MiB input limit per
-image and bounded preprocessing. Use `releaseCacheOwner()` or `resetCaches()` to
+Image turns run behind an exclusive scheduler barrier. Up to 64 images are
+accepted per rendered conversation, with 16-megapixel / 32-MiB per-image and
+256-megapixel / 128-MiB per-conversation input limits and bounded preprocessing. Use `releaseCacheOwner()` or `resetCaches()` to
 release idle owners. Audio, video, and image-bearing MTP are unsupported.
 
 ## Validation and performance

@@ -3304,25 +3304,34 @@ impl Inner {
                         Error::from_reason("Qwen4 failed to extract media digest words")
                     })?;
                 self.decoder.media_prompt_len = media.last_image_end;
-                if let Some((offset, ref emb)) = media.suffix_embeddings {
-                    self.decoder.positions = media.positions.clone();
-                    let rel = base.checked_sub(offset).ok_or_else(|| {
-                        Error::from_reason("Qwen4 media suffix embeddings missed prefill base")
-                    })?;
-                    Some(emb.slice_axis(1, rel as i64, (rel + chunk.len()) as i64)?)
+                let compress_ratio = self.decoder.config.indexer_compress_ratio.max(1);
+                let index_clear_row = media.last_image_end.next_multiple_of(compress_ratio);
+                if base < index_clear_row {
+                    if start == 0 || self.decoder.positions.len() != media.positions.len() {
+                        self.decoder.positions = media.positions.clone();
+                    }
                 } else {
-                    if base < media.last_image_end {
+                    self.decoder.positions.clear();
+                }
+                if base < media.last_image_end {
+                    let Some((offset, ref features)) = media.encoded_features else {
                         return Err(Error::from_reason(
                             "Qwen4 media prefill skipped image embeddings before last image end",
                         ));
+                    };
+                    if offset > base {
+                        return Err(Error::from_reason(
+                            "Qwen4 media suffix embeddings missed prefill base",
+                        ));
                     }
-                    let compress_ratio = self.decoder.config.indexer_compress_ratio.max(1);
-                    let index_clear_row = media.last_image_end.next_multiple_of(compress_ratio);
-                    if base < index_clear_row {
-                        self.decoder.positions = media.positions.clone();
-                    } else {
-                        self.decoder.positions.clear();
-                    }
+                    super::media::splice_media_slice_embeddings(
+                        &mut self.decoder,
+                        chunk,
+                        &media.image_runs,
+                        features,
+                        base,
+                    )?
+                } else {
                     None
                 }
             } else if let Some(spec) = self.media_specs.get(&seq)
@@ -3360,9 +3369,16 @@ impl Inner {
                 self.observe_mtp(seq, chunk, &[])?;
             }
             let reached = base + chunk.len();
-            if self.media_prefill.is_none()
-                && let Some(spec) = self.media_specs.get_mut(&seq)
-            {
+            if let Some(media) = self.media_prefill.as_mut() {
+                if media.encoded_features.is_some() && reached >= media.last_image_end {
+                    media.encoded_features = None;
+                }
+                let compress_ratio = self.decoder.config.indexer_compress_ratio.max(1);
+                let index_clear_row = media.last_image_end.next_multiple_of(compress_ratio);
+                if !self.decoder.positions.is_empty() && reached >= index_clear_row {
+                    self.decoder.positions.clear();
+                }
+            } else if let Some(spec) = self.media_specs.get_mut(&seq) {
                 if !spec.cached_features.is_empty() && reached >= spec.last_image_end {
                     spec.cached_features.clear();
                 }
@@ -3717,9 +3733,7 @@ impl HybridSchedulerBackend for Inner {
             crate::engine::hybrid_scheduler::CachedMediaDigestLimits {
                 max_images: super::media::IMAGE_LIMITS.max_images,
                 max_bytes_per_image: super::media::IMAGE_LIMITS.max_encoded_bytes,
-                max_total_bytes: super::media::IMAGE_LIMITS
-                    .max_images
-                    .saturating_mul(super::media::IMAGE_LIMITS.max_encoded_bytes),
+                max_total_bytes: super::media::IMAGE_LIMITS.max_total_encoded_bytes,
             },
         )
     }
@@ -3852,6 +3866,9 @@ impl HybridSchedulerBackend for Inner {
                 && !self.vision_cache_covers_from(&spec, cached_depth, admitted.params.cache_salt))
         {
             return Ok(false);
+        }
+        for digest in &spec.raw_digests {
+            self.vision.record_validated_digest(*digest);
         }
         admitted.tokens = expanded_tokens;
         admitted.images.clear();
