@@ -1,5 +1,5 @@
 import { animate } from 'motion/react';
-import { useLayoutEffect, useRef, useState, type CSSProperties, type ReactElement } from 'react';
+import { useLayoutEffect, useRef, useState, type CSSProperties, type ReactElement, type ReactNode } from 'react';
 
 import { cn } from '../../../lib/cn';
 import type { CodeLang } from '../../../lib/code-lang';
@@ -29,6 +29,8 @@ export interface CodePanelProps {
    * long open panel shrinks above the window and leaves the reader far below it.
    */
   keepToggleInPlace?: boolean;
+  /** Drawn beside the copy button, in the same corner and row. The first lines of code wrap around the corner. */
+  actions?: ReactNode;
   className?: string;
 }
 
@@ -55,6 +57,7 @@ export function CodePanel({
   maxLines,
   wrap = false,
   keepToggleInPlace = false,
+  actions,
   className,
 }: CodePanelProps): ReactElement {
   const staticMotion = useStaticMotion();
@@ -65,6 +68,22 @@ export function CodePanel({
   const fromHeight = useRef<number | null>(null);
   const moreRef = useRef<HTMLButtonElement | null>(null);
   const toggleTop = useRef<number | null>(null);
+  const rootRef = useRef<HTMLElement | null>(null);
+  const cornerRef = useRef<HTMLDivElement | null>(null);
+  const hasActions = actions !== undefined && actions !== null && actions !== false;
+
+  // The corner's width sizes the float the first lines wrap around; set before paint, so no line shows under it.
+  useLayoutEffect(() => {
+    const root = rootRef.current;
+    const corner = cornerRef.current;
+    if (!hasActions || root === null || corner === null) return;
+    const read = (): void => root.style.setProperty('--corner-width', `${corner.offsetWidth}px`);
+    read();
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(read);
+    observer.observe(corner);
+    return () => observer.disconnect();
+  }, [hasActions]);
 
   useLayoutEffect(() => {
     const clip = clipRef.current;
@@ -104,22 +123,34 @@ export function CodePanel({
   const clipStyle = collapsed ? ({ '--lines': maxLines } as CSSProperties) : undefined;
   const hidden = clamps ? total - (maxLines ?? 0) : 0;
 
+  const copy = (
+    <CopyButton
+      value={code}
+      label={label === undefined ? 'Copy' : `Copy ${label}`}
+      iconOnly
+      variant="plain"
+      className={hasActions ? undefined : styles.copy}
+    />
+  );
+
   return (
-    <figure className={cn(styles.root, className)} aria-label={label} data-language={language}>
+    <figure ref={rootRef} className={cn(styles.root, className)} aria-label={label} data-language={language}>
       <div ref={clipRef} className={styles.clip} data-collapsed={collapsed ? '' : undefined} style={clipStyle}>
         <pre className={styles.code} data-wrap={wrap ? '' : undefined}>
           <code>
+            {hasActions ? <span className={styles.cornerSpace} aria-hidden="true" /> : null}
             {language === undefined ? code : <HighlightedCode code={code} language={language} ownText={ownText} />}
           </code>
         </pre>
       </div>
-      <CopyButton
-        value={code}
-        label={label === undefined ? 'Copy' : `Copy ${label}`}
-        iconOnly
-        variant="plain"
-        className={styles.copy}
-      />
+      {hasActions ? (
+        <div ref={cornerRef} className={styles.corner}>
+          {actions}
+          {copy}
+        </div>
+      ) : (
+        copy
+      )}
       {clamps ? (
         <button ref={moreRef} type="button" className={styles.more} aria-expanded={expanded} onClick={toggle}>
           {expanded ? 'Show fewer lines' : `Show ${hidden} more ${hidden === 1 ? 'line' : 'lines'}`}

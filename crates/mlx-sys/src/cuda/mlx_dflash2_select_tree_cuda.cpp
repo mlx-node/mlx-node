@@ -12,7 +12,7 @@
 namespace mlx::core {
 namespace {
 
-constexpr char dflash2_select_tree_source[] =
+static const char dflash2_select_tree_source[] =
 #include "cuda/dflash2_select_tree.cu.inc"
     ;
 

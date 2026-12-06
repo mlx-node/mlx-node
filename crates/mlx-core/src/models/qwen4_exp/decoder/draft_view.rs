@@ -15,6 +15,11 @@ pub struct TargetView<'a> {
     /// exposing the target `lm_head` to `DFlash2Model` for Q4 `a4g64@t64`
     /// prebuild and zero-RAM spanned Q8_0 fallback.
     metal_lm_head_qlinear: Option<QuantizedLinear>,
+    /// Zero-copy `LinearProj::Standard` view of resident BF16 `lm_head.weight`
+    /// (clones existing `Arc<MxHandle>` handle only — 0 extra GPU bytes),
+    /// exposing dense target `lm_head` (e.g. NVFP4) to `DFlash2Model` for
+    /// compiled embedded draft graphs and spanned `af4g64` draft head builds.
+    lm_head_proj: Option<LinearProj>,
 }
 
 impl DFlash2TargetView for TargetView<'_> {
@@ -77,6 +82,10 @@ impl DFlash2TargetView for TargetView<'_> {
         None
     }
 
+    fn target_lm_head_proj(&self) -> Option<&LinearProj> {
+        self.lm_head_proj.as_ref()
+    }
+
     fn target_lm_head_qlinear(&self) -> Option<&QuantizedLinear> {
         let key = self.decoder.key("lm_head.weight", "output.weight");
         if let Some(ql) = self.decoder.weights.resident_qlinear(&key) {
@@ -114,21 +123,41 @@ impl Decoder {
         ))
     }
 
+    /// Zero-copy `LinearProj::Standard` view of resident BF16 `lm_head.weight`
+    /// / `output.weight` (shares existing `Arc<MxHandle>` buffer, 0 extra GPU
+    /// bytes), used for compiled embedded draft graphs and draft-only spanned
+    /// `af4g64` head construction on dense-head checkpoints (e.g. NVFP4).
+    pub(in super::super) fn lm_head_bf16_proj(&self) -> Option<LinearProj> {
+        let key = self.key("lm_head.weight", "output.weight");
+        let bank = self.weights.resident_bank(&key)?;
+        let weight = bank.bf16_matrix().ok().flatten()?;
+        crate::nn::Linear::from_weights(weight, None)
+            .ok()
+            .map(LinearProj::Standard)
+    }
+
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn draft_view(&mut self) -> TargetView<'_> {
         self.draft_view_with_limit(None)
     }
 
     pub fn draft_view_with_limit(&mut self, head_limit: Option<usize>) -> TargetView<'_> {
+        let key = self.key("lm_head.weight", "output.weight");
+        let has_qlinear = self.weights.resident_qlinear(&key).is_some();
         let metal_lm_head_qlinear = if crate::accelerator::metal_ops_available()
             && !super::super::cuda_qwen4_fast_enabled()
+            && !has_qlinear
         {
-            let key = self.key("lm_head.weight", "output.weight");
-            if self.weights.resident_qlinear(&key).is_none() {
-                self.lm_head_qlinear()
-            } else {
-                None
-            }
+            self.lm_head_qlinear()
+        } else {
+            None
+        };
+        let lm_head_proj = if !has_qlinear
+            && metal_lm_head_qlinear.is_none()
+            && (super::super::cuda_qwen4_fast_enabled()
+                || crate::accelerator::metal_ops_available())
+        {
+            self.lm_head_bf16_proj()
         } else {
             None
         };
@@ -136,6 +165,7 @@ impl Decoder {
             decoder: self,
             head_limit,
             metal_lm_head_qlinear,
+            lm_head_proj,
         }
     }
 

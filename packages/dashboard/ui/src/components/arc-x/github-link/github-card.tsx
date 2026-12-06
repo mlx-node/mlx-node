@@ -6,7 +6,9 @@ import { type GhRefStatus, useGithubRef, useGithubRefStatus } from '../../../lib
 import { GITHUB } from '../../../lib/github-strings';
 import type { GhLabel, GhRefInfo } from '../../../lib/github-types';
 import { visibleText } from '../../../lib/link-rule';
+import { webViewAvailable } from '../../../lib/web-view';
 import { Badge, type BadgeColor, type BadgeTone } from '../../arc/badge/badge';
+import { LinkActions } from '../link-actions/link-actions';
 import styles from './github-card.module.css';
 import { type Look, lookOf } from './github-look';
 
@@ -130,6 +132,14 @@ export interface GithubCardProps {
   target: GithubRef;
   /** The card may ask GitHub (once, then from the page store); false while the address may still be half typed. */
   ask: boolean;
+  /** The address the link opens, for its Peek, browser and Copy actions. Null: no link, no actions. */
+  href: string | null;
+}
+
+/** The link's actions as the card's last row, in the desktop app only. */
+function Actions({ href }: { href: string | null }): ReactNode {
+  if (href === null || !webViewAvailable()) return null;
+  return <LinkActions url={href} className={styles.actions} />;
 }
 
 /**
@@ -137,7 +147,7 @@ export interface GithubCardProps {
  * title and number, the start of the description, labels, then who opened it and when it ended. Read only. With no answer it names the kind,
  * the repository and the number, and why there is no more.
  */
-export function GithubCard({ target, ask }: GithubCardProps): ReactElement {
+export function GithubCard({ target, ask, href }: GithubCardProps): ReactElement {
   const info = useGithubRef(target.key, ask);
   const status = useGithubRefStatus(target.key);
   const look = lookOf(target.kind, info);
@@ -152,6 +162,7 @@ export function GithubCard({ target, ask }: GithubCardProps): ReactElement {
           {GITHUB.parseOnly[target.kind]} <span className={styles.id}>{idOf(target)}</span>
         </Head>
         <p className={styles.note}>{noteOf(status, ask)}</p>
+        <Actions href={href} />
       </div>
     );
   }
@@ -190,6 +201,7 @@ export function GithubCard({ target, ask }: GithubCardProps): ReactElement {
           ) : null}
         </div>
       ) : null}
+      <Actions href={href} />
     </div>
   );
 }

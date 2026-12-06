@@ -286,7 +286,11 @@ impl Decoder {
         );
         if !super::super::cuda_qwen4_fast_enabled()
             || self.paged.is_some()
-            || (kh, nh, kd, vd) != (16, 48, 128, 128)
+            || kd != 128
+            || vd != 128
+            || kh <= 0
+            || nh <= 0
+            || nh % kh != 0
             || c.linear_conv_kernel_dim != 4
             || !c.rms_norm_eps.is_finite()
             || c.rms_norm_eps <= 0.0
@@ -452,7 +456,11 @@ impl Decoder {
             c.linear_value_head_dim as i64,
         );
         if !super::super::cuda_qwen4_fast_enabled()
-            || (kh, nh, kd, vd) != (16, 48, 128, 128)
+            || kd != 128
+            || vd != 128
+            || kh <= 0
+            || nh <= 0
+            || nh % kh != 0
             || c.linear_conv_kernel_dim != 4
             || !c.rms_norm_eps.is_finite()
             || c.rms_norm_eps <= 0.0
@@ -460,7 +468,7 @@ impl Decoder {
             || projections.z.dtype()? != DType::BFloat16
         {
             return Err(Error::from_reason(
-                "Qwen4 tree GDN verify requires CUDA BF16 (16/48/128/128, k=4)",
+                "Qwen4 tree GDN verify requires CUDA BF16 (kd=128, vd=128, nh%kh==0, k=4)",
             ));
         }
         let p = format!("layers.{i}.linear_attn");
@@ -477,9 +485,10 @@ impl Decoder {
         let (scale, dt) = self.gdn_scale_dt(i, &p, &g)?;
         let norm_w = self.dense(&format!("{p}.norm.weight"), &format!("{g}.ssm_norm.weight"))?;
         let pre_conv = cache.conv.clone();
+        let conv_width = (2 * kh + nh) * kd;
         let old_conv = match &pre_conv {
             Some(s) => s.clone(),
-            None => MxArray::zeros(&[3, 10240], Some(DType::BFloat16))?,
+            None => MxArray::zeros(&[3, conv_width], Some(DType::BFloat16))?,
         };
         let [q, k, v, decay, beta, next_conv] = crate::kernels::gdn::prepare_tree(
             &projections.qkv,

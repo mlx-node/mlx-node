@@ -71,7 +71,7 @@ inline size_t align_up_16(size_t n) noexcept {
   return (n + 15) & ~size_t{15};
 }
 
-constexpr char kKvStageCopyCudaSrc[] = R"cuda(
+static const char kKvStageCopyCudaSrc[] = R"cuda(
 typedef unsigned char u8_t;
 typedef unsigned int u32_t;
 typedef unsigned long long u64_t;

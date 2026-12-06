@@ -1,0 +1,62 @@
+.root {
+  display: inline-flex;
+  min-width: 0;
+  gap: var(--space-1);
+}
+
+/* A neutral pill like a tool chip, shorter than the row it sits on, so the row keeps its height when it arrives. */
+.chip {
+  display: inline-flex;
+  min-width: 0;
+  height: 1.375rem;
+  box-sizing: border-box;
+  align-items: center;
+  gap: var(--space-1);
+  padding: 0 var(--space-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  background: var(--surface-muted);
+  color: var(--text-secondary);
+  font: inherit;
+  cursor: pointer;
+  animation: chip-in var(--duration-standard) var(--ease-enter) both;
+  transition:
+    background-color var(--duration-fast) var(--ease-standard),
+    color var(--duration-fast) var(--ease-standard);
+}
+
+.chip > svg {
+  flex: none;
+}
+
+.host {
+  overflow: hidden;
+  font-family: var(--font-code);
+  font-size: var(--text-xs);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .chip:hover {
+    background: var(--row-hover);
+    color: var(--foreground);
+  }
+}
+
+.chip:active {
+  background: var(--row-active);
+}
+
+@keyframes chip-in {
+  from {
+    opacity: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .chip {
+    animation: none;
+    transition: none;
+  }
+}

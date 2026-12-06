@@ -248,6 +248,67 @@ function nonEmptyRecord(value: unknown): value is Record<string, unknown> {
 const MAX_SAFETENSORS_HEADER_BYTES = 16 * 1024 * 1024;
 const UNSUPPORTED_QWEN4_SAFETENSORS_DTYPES = new Set(['F8_E4M3', 'F8_E5M2']);
 
+function isPleNgramTarget(name: string): boolean {
+  return /(?:^|\.)ple_embedding\.ngram_embedding(?:\.|$)/.test(name);
+}
+
+/**
+ * True when `value` is a ModelOpt NVFP4 quantization config supported by native
+ * `Qwen4ExpModel`: either pure `NVFP4`, or `MIXED_PRECISION` where every
+ * quantized layer is `NVFP4` (e.g. `mlp.experts`) or `FP8` strictly on PLE
+ * n-gram embeddings (`ple_embedding.ngram_embedding`).
+ */
+function isModelOptNvfp4QuantizationConfig(value: unknown): boolean {
+  if (!nonEmptyRecord(value)) return false;
+  const method = typeof value.quant_method === 'string' ? value.quant_method.toLowerCase() : undefined;
+  if (method !== 'modelopt') return false;
+  const algo = typeof value.quant_algo === 'string' ? value.quant_algo.toLowerCase() : undefined;
+  if (algo === 'nvfp4') return true;
+  if (algo !== 'mixed_precision') return false;
+  if (nonEmptyRecord(value.quantized_layers)) {
+    let hasNvfp4 = false;
+    for (const [layerName, layerCfg] of Object.entries(value.quantized_layers)) {
+      if (!nonEmptyRecord(layerCfg)) return false;
+      const layerAlgo = typeof layerCfg.quant_algo === 'string' ? layerCfg.quant_algo.toLowerCase() : undefined;
+      if (layerAlgo === 'nvfp4') {
+        hasNvfp4 = true;
+      } else if (layerAlgo !== undefined && layerAlgo.includes('fp8')) {
+        if (!isPleNgramTarget(layerName)) return false;
+      } else {
+        return false;
+      }
+    }
+    return hasNvfp4;
+  }
+  if (nonEmptyRecord(value.config_groups)) {
+    let hasNvfp4 = false;
+    for (const group of Object.values(value.config_groups)) {
+      if (!nonEmptyRecord(group)) return false;
+      const weights = group.weights;
+      if (!nonEmptyRecord(weights)) return false;
+      if (weights.type === 'float' && weights.num_bits === 4) {
+        hasNvfp4 = true;
+      } else if (weights.type === 'float' && weights.num_bits === 8) {
+        const targets = Array.isArray(group.targets) ? group.targets : [];
+        if (targets.length === 0 || targets.some((t) => typeof t !== 'string' || !isPleNgramTarget(t))) {
+          return false;
+        }
+      } else {
+        return false;
+      }
+    }
+    return hasNvfp4;
+  }
+  return false;
+}
+
+function isModelOptNvfp4Qwen4Config(config: unknown): boolean {
+  if (!nonEmptyRecord(config)) return false;
+  if (isModelOptNvfp4QuantizationConfig(config.quantization_config)) return true;
+  const textConfig = config.text_config;
+  return nonEmptyRecord(textConfig) && isModelOptNvfp4QuantizationConfig(textConfig.quantization_config);
+}
+
 function isFp8QuantizationConfig(value: unknown): boolean {
   if (!nonEmptyRecord(value)) return false;
   const method = typeof value.quant_method === 'string' ? value.quant_method.toLowerCase() : undefined;
@@ -265,6 +326,28 @@ function isFp8QuantizationConfig(value: unknown): boolean {
   if (method === 'modelopt') {
     const algo = typeof value.quant_algo === 'string' ? value.quant_algo.toLowerCase() : undefined;
     if (algo !== undefined && algo.includes('fp8')) return true;
+    if (algo === 'mixed_precision') {
+      if (nonEmptyRecord(value.quantized_layers)) {
+        for (const [layerName, layerCfg] of Object.entries(value.quantized_layers)) {
+          if (!nonEmptyRecord(layerCfg)) continue;
+          const layerAlgo = typeof layerCfg.quant_algo === 'string' ? layerCfg.quant_algo.toLowerCase() : undefined;
+          if (layerAlgo !== undefined && layerAlgo.includes('fp8') && !isPleNgramTarget(layerName)) {
+            return true;
+          }
+        }
+      } else if (nonEmptyRecord(value.config_groups)) {
+        for (const group of Object.values(value.config_groups)) {
+          if (!nonEmptyRecord(group)) continue;
+          const weights = group.weights;
+          if (nonEmptyRecord(weights) && weights.type === 'float' && weights.num_bits === 8) {
+            const targets = Array.isArray(group.targets) ? group.targets : [];
+            if (targets.length === 0 || targets.some((t) => typeof t !== 'string' || !isPleNgramTarget(t))) {
+              return true;
+            }
+          }
+        }
+      }
+    }
   }
   return false;
 }
@@ -291,15 +374,48 @@ function isMissingOrNonFileFsError(error: unknown): boolean {
   return code === 'ENOENT' || code === 'ENOTDIR' || code === 'EISDIR';
 }
 
+const QWEN4_NVFP4_EXPERT_KEY_RE =
+  /^(?:model\.language_model\.|language_model\.model\.|language_model\.|model\.)?layers\.\d+\.mlp\.experts\.\d+\.(?:gate_proj|up_proj|down_proj)\.(weight|weight_scale)$/;
+
+/**
+ * In a ModelOpt NVFP4 `qwen4_exp` checkpoint, `F8_E4M3` is supported for:
+ * - FP8 PLE n-gram embedding tables (`*.ple_embedding.ngram_embedding.*`)
+ * - Per-expert NVFP4 block scale tensors (`layers.{L}.mlp.experts.{E}.{gate,up,down}_proj.weight_scale`)
+ * Dense FP8 linear weights and dense NVFP4 `U8` projections remain unsupported
+ * (matching native `qwen4_exp/weights/mod.rs::index_safe`).
+ */
+function isSupportedModelOptQwen4Fp8Tensor(key: string, header: Record<string, unknown>): boolean {
+  if (isPleNgramTarget(key)) return true;
+  const match = QWEN4_NVFP4_EXPERT_KEY_RE.exec(key);
+  if (match?.[1] === 'weight_scale') {
+    const weightKey = key.slice(0, -'_scale'.length);
+    const weightEntry = header[weightKey];
+    if (nonEmptyRecord(weightEntry) && weightEntry.dtype !== 'U8') return false;
+    return true;
+  }
+  return false;
+}
+
+function isSupportedModelOptQwen4U8Tensor(key: string): boolean {
+  const match = QWEN4_NVFP4_EXPERT_KEY_RE.exec(key);
+  return match?.[1] === 'weight' || match?.[1] === 'weight_scale';
+}
+
 /**
  * Inspect a safetensors header for FP8 (`F8_E4M3` / `F8_E5M2`) tensors rejected by
  * native `Qwen4ExpModel`'s safetensors store (`weights/mod.rs::index_safe`).
+ * When `allowModelOptNvfp4` is true, permits `F8_E4M3` NVFP4 `.weight_scale` tensors
+ * and `ple_embedding.ngram_embedding` FP8 tables while still rejecting dense FP8 linear
+ * weights and `F8_E5M2`.
  * Non-safetensors stubs (where the 8-byte header length exceeds file bounds or
  * JSON fails to parse) return `false` so metadata-only fixtures remain discoverable.
  * Real I/O errors (`EACCES`, `EPERM`, `EIO`, etc.) propagate to discovery's
  * `onEntryFailure` handler.
  */
-async function safetensorsHeaderHasUnsupportedQwen4Dtype(filePath: string): Promise<boolean> {
+async function safetensorsHeaderHasUnsupportedQwen4Dtype(
+  filePath: string,
+  allowModelOptNvfp4 = false,
+): Promise<boolean> {
   let handle: Awaited<ReturnType<typeof open>> | undefined;
   try {
     handle = await open(filePath, constants.O_RDONLY | constants.O_NONBLOCK);
@@ -329,6 +445,12 @@ async function safetensorsHeaderHasUnsupportedQwen4Dtype(filePath: string): Prom
     for (const [key, entry] of Object.entries(parsed)) {
       if (key === '__metadata__' || !nonEmptyRecord(entry)) continue;
       if (typeof entry.dtype === 'string' && UNSUPPORTED_QWEN4_SAFETENSORS_DTYPES.has(entry.dtype)) {
+        if (allowModelOptNvfp4 && entry.dtype === 'F8_E4M3' && isSupportedModelOptQwen4Fp8Tensor(key, parsed)) {
+          continue;
+        }
+        return true;
+      }
+      if (entry.dtype === 'U8' && (!allowModelOptNvfp4 || !isSupportedModelOptQwen4U8Tensor(key))) {
         return true;
       }
     }
@@ -452,23 +574,28 @@ async function resolveQwen4SafetensorsShards(modelDir: string): Promise<string[]
   return single === null ? null : [single];
 }
 
-async function hasUnsupportedQwen4SafetensorsWeights(shardPaths: readonly string[]): Promise<boolean> {
+async function hasUnsupportedQwen4SafetensorsWeights(
+  shardPaths: readonly string[],
+  allowModelOptNvfp4 = false,
+): Promise<boolean> {
   for (const filePath of shardPaths) {
-    if (await safetensorsHeaderHasUnsupportedQwen4Dtype(filePath)) return true;
+    if (await safetensorsHeaderHasUnsupportedQwen4Dtype(filePath, allowModelOptNvfp4)) return true;
   }
   return false;
 }
 
 /**
- * Validate whether a `qwen4_exp` directory holds a loadable, non-FP8 safetensors checkpoint.
+ * Validate whether a `qwen4_exp` directory holds a loadable safetensors checkpoint
+ * (BF16, MLX-quantized, or ModelOpt NVFP4 + optional FP8 PLE n-gram embeddings).
  * Returns the canonical shard paths when loadable, or `null` when weights are absent, broken,
- * escaping `modelDir`, or FP8. Real I/O errors propagate to `onEntryFailure`.
+ * escaping `modelDir`, or unsupported dense FP8. Real I/O errors propagate to `onEntryFailure`.
  */
 async function resolveSupportedQwen4SafetensorsShards(modelDir: string, config: unknown): Promise<string[] | null> {
   if (isUnsupportedQwen4SafetensorsConfig(config)) return null;
   const shards = await resolveQwen4SafetensorsShards(modelDir);
   if (shards === null) return null;
-  if (await hasUnsupportedQwen4SafetensorsWeights(shards)) return null;
+  const allowModelOptNvfp4 = isModelOptNvfp4Qwen4Config(config);
+  if (await hasUnsupportedQwen4SafetensorsWeights(shards, allowModelOptNvfp4)) return null;
   return shards;
 }
 

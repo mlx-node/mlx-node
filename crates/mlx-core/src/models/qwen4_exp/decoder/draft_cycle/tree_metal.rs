@@ -25,7 +25,7 @@ use super::super::super::Inner;
 use super::super::super::paged;
 use super::super::*;
 use super::tree_cuda::{env_flag_default, env_qwen4_tree_fixed_max_nodes};
-use super::{DRAFT_VERIFY_ROWS, follow_history, ring_rows};
+use super::{DFlash2Model, DRAFT_VERIFY_ROWS, flush_draft_context, follow_history_lazy, ring_rows};
 use crate::array::{DType, MxArray};
 use crate::engine::backend::DsparkTreeGreedyResult;
 use crate::engine::hybrid_scheduler::{
@@ -89,6 +89,36 @@ pub struct OpenMetalSoloTree {
     pub(super) ticket: MetalTreeVerifyTicket,
 }
 
+#[cfg(any(test, feature = "test-hooks"))]
+thread_local! {
+    static TEST_FAIL_SOLO_TREE_PROPOSE: std::cell::Cell<Option<&'static str>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+pub struct SoloTreeProposeFailGuard(Option<&'static str>);
+
+#[cfg(any(test, feature = "test-hooks"))]
+impl Drop for SoloTreeProposeFailGuard {
+    fn drop(&mut self) {
+        TEST_FAIL_SOLO_TREE_PROPOSE.with(|cell| cell.set(self.0));
+    }
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn fail_solo_tree_propose_once(reason: &'static str) -> SoloTreeProposeFailGuard {
+    let prev = TEST_FAIL_SOLO_TREE_PROPOSE.with(|cell| cell.replace(Some(reason)));
+    SoloTreeProposeFailGuard(prev)
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn check_fail_solo_tree_propose() -> Result<()> {
+    if let Some(reason) = TEST_FAIL_SOLO_TREE_PROPOSE.with(|cell| cell.take()) {
+        return Err(Error::from_reason(reason));
+    }
+    Ok(())
+}
+
 impl Decoder {
     /// Whether this decoder can run the AOT Metal paged verify-tree kernels.
     pub fn metal_tree_capable(&mut self) -> bool {
@@ -120,8 +150,12 @@ impl Decoder {
         // `gdn_verify_tree_deferred` requires F32 GDN norm & conv1d weights
         // (matching `qsa_batch.rs::gdn_verify_lanes_layer`). Reject up front so
         // non-F32 checkpoints route cleanly to linear verification instead of
-        // declining mid-tree.
+        // declining mid-tree. Cache this immutable weight-dtype check once.
+        if let Some(all_f32) = self.metal_gdn_weights_f32 {
+            return all_f32;
+        }
         let layers = self.config.num_hidden_layers;
+        let mut all_f32 = true;
         for i in 0..layers {
             if !self.config.linear(i) {
                 continue;
@@ -140,10 +174,12 @@ impl Decoder {
                 .and_then(|w| w.dtype())
                 .is_ok_and(|dt| dt == DType::Float32);
             if !norm_f32 || !conv_f32 {
-                return false;
+                all_f32 = false;
+                break;
             }
         }
-        true
+        self.metal_gdn_weights_f32 = Some(all_f32);
+        all_f32
     }
 
     /// Execute one single-sequence Metal verify-tree forward pass (`T in 1..=16`)
@@ -184,6 +220,7 @@ impl Decoder {
                 "Qwen4 Metal verify tree tokens exceed vocabulary",
             ));
         }
+        self.flush_pending_tree_commit("qwen4::decoder::verify_tree_entry")?;
         self.settle_cuda_pending_gdn()?;
         self.rotary_tables.get_mut().clear();
         let started = Instant::now();
@@ -195,9 +232,7 @@ impl Decoder {
         let prev_pass = std::mem::replace(&mut self.decode_pass, true);
         let mut recorded = false;
         let result = (|| -> Result<(MxArray, MetalTreeVerifyTicket)> {
-            if cfg!(target_os = "macos") {
-                self.weights.check_forward_headroom()?;
-            }
+            self.check_verify_forward_headroom()?;
             self.paged_chunk_start = base;
             {
                 let adapter = self.paged.as_mut().ok_or_else(|| {
@@ -248,12 +283,19 @@ impl Decoder {
         let layers = c.num_hidden_layers;
         let t = tree.len();
 
-        // Prefetch token embeddings and tree PLE rows ahead of layer 0.
-        self.prefetch_window_rows(&tree.tokens, &[], true)?;
-        self.prefetch_tree_ple_rows(&tree.tokens, &tree.parent)?;
-
-        let emb_key = self.key("embed_tokens.weight", "token_embd.weight");
+        // Prefetch token embeddings only, then hash tree PLE ONCE and start
+        // parallel `pread` + NEON decoding before Layer 0 so I/O overlaps with
+        // Layer 0 GPU compute and joins at Layer 1.
+        let emb_key = self.embed_key();
         let rows: Vec<usize> = tree.tokens.iter().map(|&tok| tok as usize).collect();
+        if !self.weights.skips_row_prefetch(&emb_key) {
+            self.weights.prefetch_table_rows(&emb_key, &rows)?;
+        }
+        let mut pending_ple = self.begin_async_ple_tree(&tree.tokens, &tree.parent)?;
+        if pending_ple.is_none() {
+            self.prefetch_tree_ple_rows(&tree.tokens, &tree.parent)?;
+        }
+
         let emb = self.weights.lookup_rows(&emb_key, &rows)?.reshape(&[
             1,
             t as i64,
@@ -340,7 +382,10 @@ impl Decoder {
             let has_ple = c.ple_layer_ids.contains(&(i + 1));
             let layer_x = if has_ple {
                 let width = x.shape_at(2)?;
-                let ple_emb = self.ple_embeddings_tree(&tree.tokens, &tree.parent, i, dtype)?;
+                let ple_emb = match self.finish_async_ple(&mut pending_ple, i, dtype)? {
+                    Some(emb) => emb,
+                    None => self.ple_embeddings_tree(&tree.tokens, &tree.parent, i, dtype)?,
+                };
                 let (key, value) = self.ple_projections(&ple_emb, i)?;
                 let pre_conv = self.caches[i].ple_conv.clone();
                 let (out, conv_in_2d) = if let Some((fused_out, fused_conv_in)) = self
@@ -525,12 +570,10 @@ impl Decoder {
             flush_list.extend(self.caches.iter().flat_map(LayerCache::arrays));
             flush_list.extend(ticket.arrays());
             flush_list.extend(planes.iter());
-            if greedy_argmax && logits.dtype()? == DType::Int32 {
-                // Fused `lm_head_greedy` emits final Int32 IDs directly:
-                // co-schedule with layers + tapes + pool writes so the caller's
-                // single wait joins one CB.
-                flush_list.push(&logits);
-            }
+            // Co-schedule `&logits` unconditionally LAST in both greedy and
+            // sampled modes so `output_hc + lm_head` execute in the same CB as
+            // layers + tapes + pool writes.
+            flush_list.push(&logits);
             MxArray::flush_graph_barrier_with_context(&flush_list, "qwen4::decoder::verify_tree")?;
             if let Some(adapter) = self.paged.as_mut() {
                 adapter.mark_pending_pool_writes_submitted();
@@ -636,11 +679,13 @@ impl Decoder {
         let tape = GdnVerifyTape::Deferred {
             settled_state: res.state_out,
             settled_conv: res.conv_out.reshape(&[hist_len, width])?,
+            settled_conv_origin: None,
             qkv: qkv_2d,
             k: res.k_tape,
             v: res.v_tape,
             g: res.g_tape,
             beta: res.beta_tape,
+            shared_batch: None,
         };
         Ok((res.out, tape))
     }
@@ -1248,12 +1293,24 @@ impl Decoder {
     /// 4. Rebuild 12L QSA `index_blocks` + `index_tail` along `keep_nodes` and
     ///    store any completed compressed blocks into the paged index pool.
     /// 5. Advance `self.history` and `self.last_chunk_hidden`.
+    #[cfg(any(test, feature = "test-hooks"))]
     pub fn commit_tree_metal(
         &mut self,
         seq: SeqId,
         ticket: MetalTreeVerifyTicket,
         keep_nodes: &[usize],
         is_contiguous_prefix: bool,
+    ) -> Result<Option<TappedRows>> {
+        self.commit_tree_metal_with_flush(seq, ticket, keep_nodes, is_contiguous_prefix, false)
+    }
+
+    pub(in super::super::super) fn commit_tree_metal_with_flush(
+        &mut self,
+        seq: SeqId,
+        ticket: MetalTreeVerifyTicket,
+        keep_nodes: &[usize],
+        is_contiguous_prefix: bool,
+        defer_flush: bool,
     ) -> Result<Option<TappedRows>> {
         let total = ticket.tree_tokens.len();
         let keep = keep_nodes.len();
@@ -1368,10 +1425,12 @@ impl Decoder {
                     v,
                     g,
                     beta,
+                    ..
                 } = gdn
             {
                 self.caches[i].recurrent = Some(settled_state.clone());
                 self.caches[i].conv = Some(settled_conv.clone());
+                self.caches[i].conv_origin = None;
                 self.metal_pending_gdn[i] = Some(MetalPendingGdn {
                     qkv: qkv.clone(),
                     k: k.clone(),
@@ -1379,6 +1438,7 @@ impl Decoder {
                     g: g.clone(),
                     beta: beta.clone(),
                     path_mask,
+                    shared_batch: None,
                 });
             }
 
@@ -1478,21 +1538,47 @@ impl Decoder {
             }
         }
 
-        // Flush PLE conv updates, index pool writes, and any KV compaction writes
-        // in ONE barrier (no extra CPU sync or redundant pool-write barrier on Metal!).
-        let pool_writes = self
-            .paged
-            .as_ref()
-            .map(
-                crate::transformer::paged_kv_cache_adapter::PagedKVCacheAdapter::pending_pool_write_arrays_for_eval,
-            )
-            .unwrap_or_default();
-        let all_refs: Vec<&MxArray> = flush_arrays.iter().chain(pool_writes.iter()).collect();
-        if !all_refs.is_empty() {
-            MxArray::flush_graph_barrier_with_context(&all_refs, "qwen4::decoder::tree_commit")?;
-        }
-        if let Some(adapter) = self.paged.as_mut() {
-            adapter.mark_pending_pool_writes_submitted();
+        // On scheduled solo Metal direct mode with `defer_flush == true`, defer
+        // PLE conv, QSA index pool writes, and KV compaction pool writes so the
+        // next wave's `propose_tree_lattice` evaluates them in ONE fused CB
+        // (and every non-tree boundary drains via `flush_pending_tree_commit`).
+        if defer_flush
+            && self
+                .weights
+                .direct_identity_ready(self.config.num_hidden_layers)
+            && crate::engine::persistence::compiled_forward_backend_available()
+        {
+            self.pending_tree_commit_flush.extend(flush_arrays);
+            self.has_deferred_tree_commit_pool_writes = true;
+            self.pending_tree_commit_seq = Some(seq);
+        } else {
+            // Flush PLE conv updates, index pool writes, and any KV compaction writes
+            // in ONE barrier (no extra CPU sync or redundant pool-write barrier on Metal!).
+            let pool_writes = self
+                .paged
+                .as_ref()
+                .map(
+                    crate::transformer::paged_kv_cache_adapter::PagedKVCacheAdapter::pending_pool_write_arrays_for_eval,
+                )
+                .unwrap_or_default();
+            let all_refs: Vec<&MxArray> = self
+                .pending_tree_commit_flush
+                .iter()
+                .chain(flush_arrays.iter())
+                .chain(pool_writes.iter())
+                .collect();
+            if !all_refs.is_empty() {
+                MxArray::flush_graph_barrier_with_context(
+                    &all_refs,
+                    "qwen4::decoder::tree_commit",
+                )?;
+            }
+            self.pending_tree_commit_flush.clear();
+            self.has_deferred_tree_commit_pool_writes = false;
+            self.pending_tree_commit_seq = None;
+            if let Some(adapter) = self.paged.as_mut() {
+                adapter.mark_pending_pool_writes_submitted();
+            }
         }
 
         // 5. Advance history & last_chunk_hidden along the accepted path.
@@ -1534,54 +1620,11 @@ impl Inner {
     ///
     /// Returns `Ok(None)` BEFORE touching `req.rng` or KV state whenever any
     /// precondition misses, falling straight through to the 1D M=8 wave.
-    pub(in super::super::super) fn try_verify_scheduled_solo_tree_metal(
+    pub fn try_verify_scheduled_solo_tree_metal(
         &mut self,
         req: ScheduledSoloTreeVerifyRequest<'_>,
     ) -> Result<Option<ScheduledSoloTreeVerifyResult>> {
         // 1. Check all preconditions BEFORE mutating RNG or KV state.
-        if self.mtp.has_any_pending() || self.exclusive_turn {
-            return Ok(None);
-        }
-        if req.max_nodes < 2 || req.max_depth < 1 {
-            return Ok(None);
-        }
-        if !self.decoder.metal_tree_capable() || self.seq_has_media_rope(req.seq_id) {
-            return Ok(None);
-        }
-        let Some(slot) = self.draft.as_ref() else {
-            return Ok(None);
-        };
-        #[cfg(any(test, feature = "test-hooks"))]
-        if slot.forced.is_some()
-            || slot.drawn.is_some()
-            || slot.drawn_once.is_some()
-            || slot.capture_context
-            || slot.fail_at.is_some()
-            || slot.confidence.is_some()
-        {
-            return Ok(None);
-        }
-        let draft_slots = slot.model.config.block_size.max(1);
-        let min_tree_depth = draft_slots.min(DRAFT_VERIFY_ROWS - 1);
-        if req.params.mtp_depth < min_tree_depth {
-            return Ok(None);
-        }
-        if !slot.is_drafting(req.seq_id) {
-            return Ok(None);
-        }
-        if slot
-            .lanes
-            .get(&req.seq_id)
-            .is_some_and(|l| l.open_tree.is_some())
-        {
-            return Ok(None);
-        }
-        let history_len = self.seq_history(req.seq_id).map(<[u32]>::len);
-        if history_len != Some(req.first_position as usize) {
-            return Ok(None);
-        }
-
-        // Mode check: pure unpenalized greedy OR exact 4-child sampled tree.
         let sampling_cfg = req.params.sampling_config.unwrap_or_default();
         let temperature = sampling_cfg.temperature.unwrap_or(1.0);
         let penalties_no_op = req.params.repetition_penalty == 1.0
@@ -1590,24 +1633,69 @@ impl Inner {
         let is_greedy = is_greedy_temperature(temperature) && penalties_no_op;
         let is_sampled =
             !is_greedy_temperature(temperature) && sampled_tree_params_supported(req.params);
-        if !is_greedy && !is_sampled {
-            return Ok(None);
-        }
 
-        let model = Arc::clone(&slot.model);
+        let precondition = (|| -> Option<(Arc<DFlash2Model>, usize)> {
+            if self.mtp.has_any_pending() || self.exclusive_turn {
+                return None;
+            }
+            if req.max_nodes < 2 || req.max_depth < 1 || (!is_greedy && !is_sampled) {
+                return None;
+            }
+            if !self.decoder.metal_tree_capable() || self.seq_has_media_rope(req.seq_id) {
+                return None;
+            }
+            let slot = self.draft.as_ref()?;
+            #[cfg(any(test, feature = "test-hooks"))]
+            if slot.forced.is_some()
+                || slot.drawn.is_some()
+                || slot.drawn_once.is_some()
+                || slot.capture_context
+                || slot.fail_at.is_some()
+                || slot.confidence.is_some()
+            {
+                return None;
+            }
+            let draft_slots = slot.model.config.block_size.max(1);
+            let min_tree_depth = draft_slots.min(DRAFT_VERIFY_ROWS - 1);
+            if req.params.mtp_depth < min_tree_depth || !slot.is_drafting(req.seq_id) {
+                return None;
+            }
+            if slot
+                .lanes
+                .get(&req.seq_id)
+                .is_some_and(|l| l.open_tree.is_some())
+            {
+                return None;
+            }
+            let history_len = self.seq_history(req.seq_id).map(<[u32]>::len);
+            if history_len != Some(req.first_position as usize) {
+                return None;
+            }
+            Some((Arc::clone(&slot.model), draft_slots))
+        })();
+        let Some((model, draft_slots)) = precondition else {
+            self.decoder
+                .flush_pending_tree_commit("qwen4::decoder::solo_tree_fallback")?;
+            return Ok(None);
+        };
+
+        self.decoder.check_tree_commit_failed(req.seq_id)?;
         let fixed_max_nodes = env_qwen4_tree_fixed_max_nodes();
         let lookup_enabled = env_flag_default("MLX_QWEN4_TREE_LOOKUP", true);
 
-        // 2. Activate sequence, sync pending taps into DFlash2 context, and sync SAM.
+        // 2. Activate sequence, sync pending taps lazily into DFlash2 context, and sync SAM.
         if self.active_seq == Some(req.seq_id) {
             self.drain_active_taps_to_lane(req.seq_id);
         }
         self.activate_paged_seq(req.seq_id)?;
         let anchor_pos = self.decoder.history.len();
         if anchor_pos != req.first_position as usize {
+            self.decoder
+                .flush_pending_tree_commit("qwen4::decoder::solo_tree_fallback")?;
             return Ok(None);
         }
 
+        let mut follow_dirty = false;
         let lookup = {
             let slot = self
                 .draft
@@ -1622,9 +1710,23 @@ impl Inner {
             if !passes.is_empty()
                 || usize::try_from(lane.context.logical_len()).ok() != Some(anchor_pos)
             {
-                follow_history(&model, &mut lane.context, &passes, &self.decoder.history)?;
+                if let Err(err) =
+                    follow_history_lazy(&model, &mut lane.context, &passes, &self.decoder.history)
+                {
+                    let _ = flush_draft_context(&lane.context, "qwen4::draft::follow_rollback");
+                    let _ = self
+                        .decoder
+                        .flush_pending_tree_commit("qwen4::decoder::tree_commit_rollback");
+                    return Err(err);
+                }
+                follow_dirty = true;
             }
             if usize::try_from(lane.context.logical_len()).ok() != Some(anchor_pos) {
+                if follow_dirty {
+                    flush_draft_context(&lane.context, "qwen4::draft::follow_rollback")?;
+                }
+                self.decoder
+                    .flush_pending_tree_commit("qwen4::decoder::tree_commit_rollback")?;
                 return Ok(None);
             }
             if lookup_enabled {
@@ -1669,7 +1771,9 @@ impl Inner {
                 .prefetch_window_rows(&prefetch_tokens, &[], true);
         }
 
-        // 3. Propose 7-slot DFlash2 transition lattice using fast Q4/spanned head.
+        // 3. Propose 7-slot DFlash2 transition lattice using fast Q4/spanned head,
+        //    fusing deferred `tree_commit` + `follow_history_lazy` + `[&cands, &scores]`
+        //    into ONE `eval_arrays_with_context`.
         let t_propose = Instant::now();
         let lattice = {
             let slot = self
@@ -1681,17 +1785,103 @@ impl Inner {
                 .get_mut(&req.seq_id)
                 .ok_or_else(|| Error::from_reason("Qwen4 solo tree lost draft lane"))?;
             lane.context.save_pre_propose_handles();
-            let res = model
-                .propose_tree_lattice_arrays_embedded(
+            #[cfg(any(test, feature = "test-hooks"))]
+            let injected_err = check_fail_solo_tree_propose().err();
+            #[cfg(not(any(test, feature = "test-hooks")))]
+            let injected_err: Option<Error> = None;
+            let propose_res = match injected_err {
+                Some(err) => Err(err),
+                None => model.propose_tree_lattice_arrays_embedded(
                     &mut self.decoder.draft_view_with_limit(None),
                     &mut lane.context,
                     req.anchor,
                     draft_slots,
+                ),
+            };
+            let (cands, scores) = match propose_res {
+                Ok(pair) => pair,
+                Err(err) => {
+                    lane.context.restore_pre_propose_handles();
+                    if follow_dirty {
+                        let _ = flush_draft_context(&lane.context, "qwen4::draft::follow_rollback");
+                    }
+                    if self
+                        .decoder
+                        .flush_pending_tree_commit("qwen4::decoder::tree_commit_rollback")
+                        .is_err()
+                    {
+                        crate::array::synchronize();
+                        if let Some(adapter) = self.decoder.paged.as_mut() {
+                            adapter.discard_pending_pool_writes();
+                        }
+                        self.decoder.discard_pending_tree_commit();
+                    }
+                    return Err(err);
+                }
+            };
+            let eval_res = {
+                let pool_writes = if self.decoder.has_deferred_tree_commit_pool_writes {
+                    self.decoder
+                        .paged
+                        .as_ref()
+                        .map(
+                            crate::transformer::paged_kv_cache_adapter::PagedKVCacheAdapter::pending_pool_write_arrays_for_eval,
+                        )
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                let mut eval_list: Vec<&MxArray> = Vec::with_capacity(
+                    2 + self.decoder.pending_tree_commit_flush.len() + pool_writes.len() + 16,
+                );
+                eval_list.push(&cands);
+                eval_list.push(&scores);
+                if follow_dirty {
+                    lane.context.collect_arrays(&mut eval_list);
+                }
+                eval_list.extend(self.decoder.pending_tree_commit_flush.iter());
+                eval_list.extend(pool_writes.iter());
+                MxArray::eval_arrays_with_context(&eval_list, "qwen4::solo_tree_propose_fused")
+            };
+            if let Err(err) = eval_res {
+                lane.context.restore_pre_propose_handles();
+                if follow_dirty {
+                    let _ = flush_draft_context(&lane.context, "qwen4::draft::follow_rollback");
+                }
+                if self
+                    .decoder
+                    .eval_pending_tree_commit("qwen4::decoder::tree_commit_rollback")
+                    .is_err()
+                {
+                    crate::array::synchronize();
+                    if let Some(adapter) = self.decoder.paged.as_mut() {
+                        adapter.discard_pending_pool_writes();
+                    }
+                    self.decoder.discard_pending_tree_commit();
+                }
+                return Err(err);
+            }
+            // Also fail closed if the paged KV adapter already latched a GPU
+            // sync fault while this deferred commit had dirty pool writes.
+            if self.decoder.has_deferred_tree_commit_pool_writes
+                && self.decoder.paged.as_ref().is_some_and(
+                    crate::transformer::paged_kv_cache_adapter::PagedKVCacheAdapter::is_gpu_sync_faulted,
                 )
-                .and_then(|(cands, scores)| {
-                    model.lattice_from_arrays(&cands, &scores, draft_slots)
-                });
-            match res {
+            {
+                lane.context.restore_pre_propose_handles();
+                let err = Error::from_reason(
+                    "paged KV adapter hit a GPU sync fault before solo tree propose commit",
+                );
+                crate::array::synchronize();
+                self.decoder.discard_pending_tree_commit();
+                self.decoder
+                    .mark_tree_commit_failed(req.seq_id, err.reason.clone());
+                return Err(err);
+            }
+            // Clear deferred tree-commit state and mark pool writes submitted
+            // ONLY after the fused eval returned `Ok(())`.
+            self.decoder.clear_pending_tree_commit_submitted();
+            match model.lattice_from_arrays(&cands, &scores, draft_slots) {
                 Ok(lattice) => {
                     lane.context.clear_pre_propose_handles();
                     lattice
@@ -2149,23 +2339,28 @@ impl Inner {
                 ))
             })?;
         self.activate_paged_seq(seq)?;
-        let accepted_taps =
-            match self
-                .decoder
-                .commit_tree_metal(seq, open.ticket, keep_nodes, is_contiguous_prefix)
-            {
-                Ok(taps) => taps,
-                Err(err) => {
-                    crate::array::synchronize();
-                    if let Some(adapter) = self.decoder.paged.as_mut()
-                        && adapter.activate_request(seq).is_ok()
+        let accepted_taps = match self.decoder.commit_tree_metal_with_flush(
+            seq,
+            open.ticket,
+            keep_nodes,
+            is_contiguous_prefix,
+            true,
+        ) {
+            Ok(taps) => taps,
+            Err(err) => {
+                crate::array::synchronize();
+                self.decoder.discard_pending_tree_commit();
+                if let Some(adapter) = self.decoder.paged.as_mut() {
+                    adapter.discard_pending_pool_writes();
+                    if adapter.activate_request(seq).is_ok()
                         && adapter.request_tokens().len() == open.anchor_pos + open.tree_len
                     {
                         let _ = adapter.rollback_last_tokens(open.tree_len as u32);
                     }
-                    return Err(err);
                 }
-            };
+                return Err(err);
+            }
+        };
         if let Some(slot) = self.draft.as_mut() {
             let keep_window = ring_rows(&slot.model);
             if let Some(lane) = slot.lanes.get_mut(&seq) {
@@ -2183,7 +2378,10 @@ impl Inner {
         Ok(())
     }
 
-    /// Abort and retract an uncommitted Metal solo verify-tree cycle for `seq`.
+    /// Abort and retract an **uncommitted** Metal solo verify-tree cycle for
+    /// `seq`. Committed deferred tree-commit writes are NOT touched here —
+    /// normal turn completion flushes/invalidates them in `finalize_paged_turn`,
+    /// and sequence release/preemption handles only its own `pending_tree_commit_owner`.
     pub(in super::super::super) fn abort_scheduled_solo_verify_tree_metal(&mut self, seq: SeqId) {
         let Some(open) = self
             .draft
@@ -2194,6 +2392,9 @@ impl Inner {
             return;
         };
         crate::array::synchronize();
+        if self.decoder.pending_tree_commit_owner() == Some(seq) {
+            self.decoder.discard_pending_tree_commit();
+        }
         if let Some(adapter) = self.decoder.paged.as_mut() {
             adapter.discard_pending_pool_writes();
             if adapter.activate_request(seq).is_ok() {

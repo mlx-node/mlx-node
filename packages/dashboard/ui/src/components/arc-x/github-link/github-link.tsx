@@ -7,6 +7,7 @@ import { useGithubRef } from '../../../lib/github-refs';
 import { GITHUB } from '../../../lib/github-strings';
 import type { GhRefInfo } from '../../../lib/github-types';
 import { visibleText } from '../../../lib/link-rule';
+import { takeLinkClick } from '../../../lib/web-view';
 import { HoverCard } from '../../arc/hover-card/hover-card';
 import { GithubCard } from './github-card';
 import styles from './github-link.module.css';
@@ -144,7 +145,8 @@ export function GithubLink({
     </>
   );
   return (
-    <HoverCard content={<GithubCard target={target} ask={lookup || whole} />}>
+    // A link's click opens the page, so it never also pops the card; the still ref's click is how it opens.
+    <HoverCard content={<GithubCard target={target} ask={lookup || whole} href={href} />} clickOpens={href === null}>
       {href === null ? (
         <span className={styles.still} data-github={target.kind} role="button" tabIndex={0} onKeyDown={press}>
           {body}
@@ -156,6 +158,7 @@ export function GithubLink({
           href={href}
           target="_blank"
           rel="noreferrer"
+          onClick={(event) => takeLinkClick(event, href)}
         >
           {body}
         </a>

@@ -52,11 +52,14 @@ export const PDF_TOOL_MAX_PAGES = 320;
 export const MESSAGE_IMAGES_MAX_BASE64 = 6 * 1024 * 1024;
 /** Images one conversation holds: the server refuses a request with more. */
 export const CHAT_IMAGES_MAX = 64;
-/** Flash Next takes this many images per conversation. */
 export const FLASH_NEXT_FAMILY = 'qwen4_exp';
-export const FLASH_NEXT_IMAGES_MAX = 4;
+/** Flash Next takes this many images per conversation, matching {@link CHAT_IMAGES_MAX} (64). */
+export const FLASH_NEXT_IMAGES_MAX = CHAT_IMAGES_MAX;
 
-/** Max images one conversation holds for a model of `family`: Flash Next takes 4, others {@link CHAT_IMAGES_MAX}. */
+/**
+ * Max images one conversation holds for a model of `family`: Flash Next and other vision models take
+ * {@link CHAT_IMAGES_MAX} (64).
+ */
 export function conversationImagesMax(family: string | null | undefined): number {
   return family === FLASH_NEXT_FAMILY ? FLASH_NEXT_IMAGES_MAX : CHAT_IMAGES_MAX;
 }

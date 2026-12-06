@@ -1,0 +1,16 @@
+/* Fades in when a streamed block closes, beside the copy button that was already there. */
+.button {
+  animation: preview-in var(--duration-standard) var(--ease-enter) both;
+}
+
+@keyframes preview-in {
+  from {
+    opacity: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .button {
+    animation: none;
+  }
+}

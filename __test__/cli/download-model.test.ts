@@ -6,6 +6,7 @@ import type { ListFileEntry } from '@huggingface/hub';
 import { afterEach, beforeEach, describe, expect, it } from 'vite-plus/test';
 
 import {
+  isCompatTokenizerPath,
   isDefaultModelDownloadPath,
   isGgufRepoComplete,
   isGlobMatchedSetComplete,
@@ -54,6 +55,28 @@ describe('isDefaultModelDownloadPath', () => {
   it('preserves model attribution and separate ranking projectors', () => {
     for (const file of ['LICENSE', 'LICENSE.md', 'README.md', 'projector.safetensors'])
       expect(isDefaultModelDownloadPath(file, new Set())).toBe(true);
+  });
+
+  it('includes direct tokenizer-compat/*.json and *.jinja assets on fresh installs while rejecting unrelated nested files', () => {
+    for (const file of [
+      'tokenizer-compat/tokenizer.json',
+      'tokenizer-compat/chat_template.jinja',
+      'tokenizer-compat/tokenizer_config.json',
+      'tokenizer-compat/vocab.json',
+    ]) {
+      expect(isCompatTokenizerPath(file), file).toBe(true);
+      expect(isDefaultModelDownloadPath(file, new Set()), file).toBe(true);
+    }
+    for (const file of [
+      'tokenizer-compat/merges.txt',
+      'tokenizer-compat/model.safetensors',
+      'tokenizer-compat/nested/tokenizer.json',
+      'original/tokenizer.json',
+      'tiktoken/tokenizer.model',
+    ]) {
+      expect(isCompatTokenizerPath(file), file).toBe(false);
+      expect(isDefaultModelDownloadPath(file, new Set()), file).toBe(false);
+    }
   });
 });
 

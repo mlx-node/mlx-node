@@ -28,13 +28,17 @@ use crate::utils::gguf_read::ReadAt;
 pub mod expert_slots;
 pub mod linear;
 pub mod lookup;
+#[cfg(unix)]
+pub mod ple_pool;
 pub mod residency;
 
+pub(crate) use expert_slots::Nvfp4ExpertBank;
+pub(super) use lookup::AsyncPleLookup;
 use lookup::{RawRowEntry, WindowBank};
 
 pub const CACHE_BYTES: u64 = 8 << 30;
 pub const MAX_READ_BYTES: u64 = 64 << 20;
-const MAX_HEADER_BYTES: u64 = 16 << 20;
+const MAX_HEADER_BYTES: u64 = 64 << 20;
 
 /// Decoded-row LRU and reader-thread counters, shared with `residencyInfo()`.
 #[derive(Default)]
@@ -81,9 +85,110 @@ pub fn err(e: impl std::fmt::Display) -> Error {
     Error::from_reason(e.to_string())
 }
 
+/// Decode one OCP FP8 E4M3fn byte to IEEE-754 `f32`.
+///
+/// Format: `[s:1][e:4][m:3]`, bias = 7, no infinities, `0x7F`/`0xFF` are NaN
+/// (mapped to `0.0` so weight LUTs never poison activations). Max finite value
+/// is `±448.0` (`0x7E`/`0xFE`), matching `crate::quant::fp8_weight::FP8_E4M3_MAX`.
+#[inline]
+pub fn fp8_e4m3_to_f32(b: u8) -> f32 {
+    let sign = if (b & 0x80) != 0 { -1.0f32 } else { 1.0f32 };
+    let exp = (b >> 3) & 0x0F;
+    let mant = b & 0x07;
+    if exp == 0x0F && mant == 0x07 {
+        return 0.0;
+    }
+    let mag = if exp == 0 {
+        (mant as f32) * (1.0f32 / 512.0f32)
+    } else {
+        let e = (exp as i32) - 7;
+        (1.0f32 + (mant as f32) * 0.125f32) * f32::from_bits(((127 + e) as u32) << 23)
+    };
+    sign * mag
+}
+
+/// Build a 256-entry `F8_E4M3 -> BF16` lookup table pre-multiplied by `scale`.
+pub fn build_fp8_bf16_lut(scale: f32) -> Arc<[u16; 256]> {
+    let mut lut = [0u16; 256];
+    for b in 0..=255u8 {
+        lut[b as usize] = half::bf16::from_f32(fp8_e4m3_to_f32(b) * scale).to_bits();
+    }
+    Arc::new(lut)
+}
+
+/// Shared unit-scale (`scale = 1.0`) `F8_E4M3 -> BF16` lookup table.
+pub(crate) fn default_fp8_bf16_lut() -> &'static Arc<[u16; 256]> {
+    static LUT: std::sync::OnceLock<Arc<[u16; 256]>> = std::sync::OnceLock::new();
+    LUT.get_or_init(|| build_fp8_bf16_lut(1.0))
+}
+
+/// File-backed byte span for one ModelOpt NVFP4 expert tensor component.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Nvfp4Span {
+    pub(crate) file_idx: u16,
+    pub(crate) offset: u64,
+    pub(crate) bytes: u64,
+}
+
+/// File-backed spans for all `E` experts of one projection (`gate_proj`,
+/// `up_proj`, or `down_proj`) in a ModelOpt NVFP4 layer.
+#[derive(Clone, Debug)]
+pub(crate) struct Nvfp4ExpertProjPlan {
+    /// Output rows per expert (`I` for gate/up, `H` for down).
+    pub(crate) out_dim: usize,
+    /// Input width per expert (`H` for gate/up, `I` for down).
+    pub(crate) in_dim: usize,
+    /// Per-expert packed U8 weight spans (`[out_dim, in_dim / 2]`).
+    pub(crate) weights: Vec<Nvfp4Span>,
+    /// Per-expert F8_E4M3 block scale spans (`[out_dim, in_dim / 16]`).
+    pub(crate) scales: Vec<Nvfp4Span>,
+    /// Per-expert F32 scalar outer scale (`weight_scale_2`) spans (4 bytes each).
+    pub(crate) outer_scales: Vec<Nvfp4Span>,
+}
+
+impl Nvfp4ExpertProjPlan {
+    pub(crate) fn expert_weight_bytes(&self) -> usize {
+        self.out_dim * (self.in_dim / 2)
+    }
+
+    pub(crate) fn expert_scale_bytes(&self) -> usize {
+        self.out_dim * (self.in_dim / 16)
+    }
+
+    pub(crate) fn gpu_bytes(&self) -> u64 {
+        let e = self.weights.len() as u64;
+        e.saturating_mul(
+            (self.expert_weight_bytes() as u64)
+                .saturating_add(self.expert_scale_bytes() as u64)
+                .saturating_add(4),
+        )
+    }
+}
+
+/// Indexed ModelOpt NVFP4 routed-expert descriptors for one transformer layer.
+#[derive(Clone, Debug)]
+pub(crate) struct Nvfp4ExpertLayerPlan {
+    pub(crate) num_experts: usize,
+    pub(crate) hidden_size: usize,
+    pub(crate) intermediate_size: usize,
+    pub(crate) gate: Nvfp4ExpertProjPlan,
+    pub(crate) up: Nvfp4ExpertProjPlan,
+    pub(crate) down: Nvfp4ExpertProjPlan,
+}
+
+impl Nvfp4ExpertLayerPlan {
+    pub(crate) fn gpu_bytes(&self) -> u64 {
+        self.gate
+            .gpu_bytes()
+            .saturating_add(self.up.gpu_bytes())
+            .saturating_add(self.down.gpu_bytes())
+    }
+}
+
 #[derive(Clone)]
 pub enum Encoding {
     Safe(String),
+    SafeFp8E4M3(Arc<[u16; 256]>),
     Gguf(GgufTensorType),
 }
 #[derive(Clone)]
@@ -125,7 +230,7 @@ impl Tensor {
     pub(in crate::models::qwen4_exp) fn gguf_type(&self) -> Option<GgufTensorType> {
         match self.encoding {
             Encoding::Gguf(ty) => Some(ty),
-            Encoding::Safe(_) => None,
+            Encoding::Safe(_) | Encoding::SafeFp8E4M3(_) => None,
         }
     }
     pub(super) fn is_gguf_quantized(&self) -> bool {
@@ -879,6 +984,7 @@ impl MappedFile {
 
     /// Issue non-blocking page-aligned `MADV_WILLNEED` hints for byte ranges
     /// `[offset .. offset + len)` so SSD page-ins overlap with GPU compute.
+    #[cfg_attr(all(target_os = "macos", not(test)), allow(dead_code))]
     pub fn advise_willneed(&self, ranges: &[(u64, usize)]) {
         let page = os_page_size();
         let base = self.ptr as usize;
@@ -928,6 +1034,19 @@ impl Drop for MappedFile {
             }
         }
     }
+}
+
+/// Bound safetensors shard descriptor retained from `index_safe` so NVFP4 bulk
+/// reads stay pinned to the exact indexed file generation.
+#[derive(Clone)]
+pub(super) struct Nvfp4ShardHandle {
+    pub(super) path: PathBuf,
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub(super) file: Arc<File>,
+    #[cfg_attr(unix, allow(dead_code))]
+    pub(super) len: u64,
+    #[cfg_attr(unix, allow(dead_code))]
+    pub(super) modified: Option<std::time::SystemTime>,
 }
 
 pub struct Store {
@@ -1037,6 +1156,17 @@ pub struct Store {
     /// tables (`per_layer_token_embd.weight`) for zero-syscall row gathers.
     #[cfg(unix)]
     pub mapped_files: HashMap<PathBuf, Arc<MappedFile>>,
+    /// Dedicated read-only file descriptors for `pread`-based PLE decode
+    /// (opened with `F_RDAHEAD = 0` on macOS so random row reads never trigger
+    /// speculative sequential readahead).
+    #[cfg(unix)]
+    pub ple_files: HashMap<PathBuf, Arc<File>>,
+    /// Persistent parallel `pread` + NEON worker pool for async PLE decoding.
+    #[cfg(unix)]
+    ple_pool: Option<Arc<ple_pool::PlePool>>,
+    /// Monotonic generation tag for replaceable background PLE prefetch jobs.
+    #[cfg(unix)]
+    ple_prefetch_gen: u64,
     pub rows: Option<Fetcher>,
     /// Rows the reader threads or the model thread still have to read;
     /// direct expert fills yield while it is above zero.
@@ -1055,6 +1185,13 @@ pub struct Store {
     pub window_banks: HashMap<u64, WindowBank>,
     pub row_bank: HashMap<(String, usize, usize), u64>,
     next_window_bank: u64,
+    /// Canonical paths, open file handles, and metadata of safetensors shards
+    /// referenced by `nvfp4_experts`.
+    pub(super) nvfp4_shards: Vec<Nvfp4ShardHandle>,
+    /// Compact per-layer ModelOpt NVFP4 routed-expert plans (indexed by layer).
+    pub(super) nvfp4_experts: Vec<Option<Nvfp4ExpertLayerPlan>>,
+    /// Bulk-loaded stacked GPU NVFP4 expert banks (indexed by layer).
+    pub(super) nvfp4_banks: Vec<Option<Nvfp4ExpertBank>>,
 }
 
 #[derive(Deserialize)]
@@ -1164,6 +1301,11 @@ impl Store {
                     hasher.update([0u8]);
                     hasher.update((dtype.len() as u64).to_le_bytes());
                     hasher.update(dtype.as_bytes());
+                }
+                Encoding::SafeFp8E4M3(_) => {
+                    hasher.update([0u8]);
+                    hasher.update((7u64).to_le_bytes());
+                    hasher.update(b"F8_E4M3");
                 }
                 Encoding::Gguf(ty) => {
                     hasher.update([1u8]);
@@ -1374,6 +1516,12 @@ impl Store {
             files: HashMap::new(),
             #[cfg(unix)]
             mapped_files: self.mapped_files.clone(),
+            #[cfg(unix)]
+            ple_files: self.ple_files.clone(),
+            #[cfg(unix)]
+            ple_pool: None,
+            #[cfg(unix)]
+            ple_prefetch_gen: 0,
             rows: None,
             rows_pending: Arc::default(),
             row_readers: self.row_readers,
@@ -1384,6 +1532,9 @@ impl Store {
             window_banks: HashMap::new(),
             row_bank: HashMap::new(),
             next_window_bank: 0,
+            nvfp4_shards: self.nvfp4_shards.clone(),
+            nvfp4_experts: self.nvfp4_experts.clone(),
+            nvfp4_banks: self.nvfp4_banks.clone(),
         }
     }
 
@@ -1401,51 +1552,146 @@ impl Store {
         #[cfg_attr(not(unix), allow(unused_mut))]
         let mut s = Self::open_descriptors(path)?;
         #[cfg(unix)]
-        if s.gguf {
+        {
             s.map_ple_files();
-            let root =
-                _root.map_or_else(|| super::packed_cache::cache_root(path), Path::to_path_buf);
-            super::packed_cache::sweep_old_packs(&root);
+            if s.gguf {
+                let root =
+                    _root.map_or_else(|| super::packed_cache::cache_root(path), Path::to_path_buf);
+                super::packed_cache::sweep_old_packs(&root);
+            }
         }
         Ok(s)
     }
 
     #[cfg(unix)]
-    fn map_ple_files(&mut self) {
-        let Some((ple_path, offset, table_len)) =
-            self.tensors.get("per_layer_token_embd.weight").map(|t| {
-                let len = t
-                    .rows()
-                    .ok()
-                    .zip(t.row_bytes().ok())
-                    .and_then(|(r, rb)| (r as u64).checked_mul(rb))
-                    .and_then(|b| usize::try_from(b).ok())
-                    .unwrap_or(0);
-                (t.path.clone(), t.offset, len)
-            })
-        else {
-            return;
-        };
-        if ple_path.as_os_str().is_empty() {
-            return;
-        }
-        if let std::collections::hash_map::Entry::Vacant(entry) = self.mapped_files.entry(ple_path)
+    fn open_ple_file(path: &Path) -> std::io::Result<Arc<File>> {
+        let file = File::open(path)?;
+        #[cfg(target_os = "macos")]
         {
-            match MappedFile::open(entry.key()) {
-                Ok(Some(mapped)) => {
-                    mapped.advise_random(offset, table_len);
-                    entry.insert(Arc::new(mapped));
-                }
-                Ok(None) => {}
-                Err(error) => {
-                    tracing::debug!(
-                        path = %entry.key().display(),
-                        %error,
-                        "Qwen4 PLE mmap unavailable; falling back to pread"
-                    );
-                }
+            use std::os::unix::io::AsRawFd;
+            // Suppress kernel speculative sequential readahead on random
+            // 18B/34B-block PLE row reads (zero bytes read at open).
+            unsafe {
+                let _ = libc::fcntl(file.as_raw_fd(), libc::F_RDAHEAD, 0);
             }
         }
+        Ok(Arc::new(file))
+    }
+
+    #[cfg(unix)]
+    pub(super) fn ple_file_for(&mut self, path: &Path) -> Result<Arc<File>> {
+        if let Some(file) = self.ple_files.get(path) {
+            return Ok(Arc::clone(file));
+        }
+        let file = Self::open_ple_file(path).map_err(err)?;
+        self.ple_files.insert(path.to_path_buf(), Arc::clone(&file));
+        Ok(file)
+    }
+
+    #[cfg(unix)]
+    fn ple_pool(&mut self) -> Result<Arc<ple_pool::PlePool>> {
+        if let Some(pool) = &self.ple_pool {
+            return Ok(Arc::clone(pool));
+        }
+        #[cfg(not(any(test, feature = "test-hooks")))]
+        let allow_workers = true;
+        #[cfg(any(test, feature = "test-hooks"))]
+        let allow_workers = self.row_readers;
+        let workers = if allow_workers {
+            ple_pool::default_worker_count()
+        } else {
+            0
+        };
+        let pool = match ple_pool::PlePool::new(workers) {
+            Ok(pool) => Arc::new(pool),
+            Err(spawn_err) if workers > 0 => {
+                tracing::warn!(
+                    target: "mlx_core::qwen4_exp",
+                    workers,
+                    error = %spawn_err,
+                    "PLE worker pool spawn failed; falling back to calling-thread inline decode"
+                );
+                Arc::new(ple_pool::PlePool::new(0).map_err(err)?)
+            }
+            Err(spawn_err) => return Err(err(spawn_err)),
+        };
+        self.ple_pool = Some(Arc::clone(&pool));
+        Ok(pool)
+    }
+
+    #[cfg(unix)]
+    fn map_ple_files(&mut self) {
+        let mut ranges: Vec<(PathBuf, u64, usize)> = Vec::new();
+        let table_len = |t: &Tensor| -> usize {
+            t.rows()
+                .ok()
+                .zip(t.row_bytes().ok())
+                .and_then(|(r, rb)| (r as u64).checked_mul(rb))
+                .and_then(|b| usize::try_from(b).ok())
+                .unwrap_or(0)
+        };
+        if let Some(t) = self.tensors.get("per_layer_token_embd.weight")
+            && !t.path.as_os_str().is_empty()
+        {
+            if let std::collections::hash_map::Entry::Vacant(entry) =
+                self.ple_files.entry(t.path.clone())
+            {
+                match Self::open_ple_file(entry.key()) {
+                    Ok(file) => {
+                        entry.insert(file);
+                    }
+                    Err(error) => {
+                        tracing::debug!(
+                            path = %entry.key().display(),
+                            %error,
+                            "Qwen4 dedicated PLE pread descriptor unavailable"
+                        );
+                    }
+                }
+            }
+            ranges.push((t.path.clone(), t.offset, table_len(t)));
+        }
+        for (name, tensor) in &self.tensors {
+            if name.contains(".ple_embedding.ngram_embedding.")
+                && !tensor.path.as_os_str().is_empty()
+                && (matches!(tensor.encoding, Encoding::SafeFp8E4M3(_))
+                    || matches!(
+                        &tensor.encoding,
+                        Encoding::Safe(dt) if matches!(dt.as_str(), "F8_E4M3" | "BF16" | "F16")
+                    ))
+            {
+                ranges.push((tensor.path.clone(), tensor.offset, table_len(tensor)));
+            }
+        }
+        ranges.sort();
+        ranges.dedup();
+        for (ple_path, offset, len) in ranges {
+            let mapped = match self.mapped_files.entry(ple_path) {
+                std::collections::hash_map::Entry::Occupied(entry) => Some(Arc::clone(entry.get())),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    match MappedFile::open(entry.key()) {
+                        Ok(Some(mapped)) => Some(Arc::clone(entry.insert(Arc::new(mapped)))),
+                        Ok(None) => None,
+                        Err(error) => {
+                            tracing::debug!(
+                                path = %entry.key().display(),
+                                %error,
+                                "Qwen4 PLE mmap unavailable; falling back to pread"
+                            );
+                            None
+                        }
+                    }
+                }
+            };
+            if let Some(mapped) = mapped {
+                mapped.advise_random(offset, len);
+            }
+        }
+    }
+
+    #[cfg(all(any(test, feature = "test-hooks"), unix))]
+    pub fn clear_mapped_files_for_test(&mut self) {
+        self.mapped_files.clear();
     }
 
     /// Disable or re-enable MTP expert-bank budgeting, building, and readiness
@@ -1561,6 +1807,12 @@ impl Store {
             files: HashMap::new(),
             #[cfg(unix)]
             mapped_files: HashMap::new(),
+            #[cfg(unix)]
+            ple_files: HashMap::new(),
+            #[cfg(unix)]
+            ple_pool: None,
+            #[cfg(unix)]
+            ple_prefetch_gen: 0,
             rows: None,
             rows_pending: Arc::default(),
             #[cfg(any(test, feature = "test-hooks"))]
@@ -1574,13 +1826,16 @@ impl Store {
             window_banks: HashMap::new(),
             row_bank: HashMap::new(),
             next_window_bank: 0,
+            nvfp4_shards: Vec::new(),
+            nvfp4_experts: Vec::new(),
+            nvfp4_banks: Vec::new(),
         };
         if s.gguf {
             s.index_gguf(path)?;
         } else {
             s.index_safe(path)?;
         }
-        if s.tensors.is_empty() {
+        if s.tensors.is_empty() && !s.has_any_nvfp4_experts() {
             return Err(err("No model tensors found"));
         }
         Ok(s)
@@ -1651,7 +1906,43 @@ impl Store {
         };
         Ok(Some((w, freed)))
     }
-    fn insert(&mut self, name: String, mut t: Tensor) -> Result<()> {
+    pub fn has_nvfp4_experts(&self, layer: usize) -> bool {
+        self.nvfp4_experts.get(layer).is_some_and(Option::is_some)
+    }
+
+    pub(crate) fn has_any_nvfp4_experts(&self) -> bool {
+        self.nvfp4_experts.iter().any(Option::is_some)
+    }
+
+    pub(crate) fn nvfp4_expert_layer_count(&self) -> usize {
+        self.nvfp4_experts.iter().filter(|p| p.is_some()).count()
+    }
+
+    pub(crate) fn nvfp4_expert_layer_plan(&self, layer: usize) -> Option<&Nvfp4ExpertLayerPlan> {
+        self.nvfp4_experts.get(layer).and_then(Option::as_ref)
+    }
+
+    pub fn nvfp4_expert_bytes(&self) -> u64 {
+        self.nvfp4_experts
+            .iter()
+            .flatten()
+            .fold(0u64, |acc, plan| acc.saturating_add(plan.gpu_bytes()))
+    }
+
+    pub(crate) fn largest_nvfp4_expert_layer_bytes(&self) -> u64 {
+        self.nvfp4_experts
+            .iter()
+            .flatten()
+            .map(Nvfp4ExpertLayerPlan::gpu_bytes)
+            .max()
+            .unwrap_or(0)
+    }
+
+    pub fn nvfp4_bank(&self, layer: usize) -> Option<&Nvfp4ExpertBank> {
+        self.nvfp4_banks.get(layer).and_then(Option::as_ref)
+    }
+
+    fn insert_canonical(&mut self, name: String, t: Tensor, file_len: u64) -> Result<()> {
         let elements = t
             .shape
             .iter()
@@ -1662,7 +1953,32 @@ impl Store {
             || t.bytes == 0
             || t.offset
                 .checked_add(t.bytes)
-                .is_none_or(|end| fs::metadata(&t.path).map_or(true, |f| end > f.len()))
+                .is_none_or(|end| end > file_len)
+        {
+            return Err(err(format!("Invalid/truncated SSD tensor {name}")));
+        }
+        if !t.bytes.is_multiple_of(t.rows()? as u64) {
+            return Err(err(format!("Unaligned SSD rows: {name}")));
+        }
+        if self.tensors.insert(name.clone(), t).is_some() {
+            return Err(err(format!("Duplicate tensor {name}")));
+        }
+        Ok(())
+    }
+
+    fn insert(&mut self, name: String, mut t: Tensor) -> Result<()> {
+        let file_len = fs::metadata(&t.path).map_or(0, |f| f.len());
+        let elements = t
+            .shape
+            .iter()
+            .try_fold(1usize, |a, &b| if b == 0 { None } else { a.checked_mul(b) });
+        if elements.is_none()
+            || t.shape.is_empty()
+            || t.shape.len() > 5
+            || t.bytes == 0
+            || t.offset
+                .checked_add(t.bytes)
+                .is_none_or(|end| end > file_len)
         {
             return Err(err(format!("Invalid/truncated SSD tensor {name}")));
         }
@@ -1677,7 +1993,366 @@ impl Store {
         }
         Ok(())
     }
+
     fn index_safe(&mut self, dir: &Path) -> Result<()> {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Nvfp4Proj {
+            Gate = 0,
+            Up = 1,
+            Down = 2,
+        }
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Nvfp4Field {
+            Weight,
+            WeightScale,
+            WeightScale2,
+            InputScale,
+        }
+        fn parse_nvfp4_key(name: &str) -> Option<(usize, usize, Nvfp4Proj, Nvfp4Field)> {
+            let rest = name.strip_prefix("layers.")?;
+            let (layer_s, rest) = rest.split_once(".mlp.experts.")?;
+            let layer: usize = layer_s.parse().ok()?;
+            let (expert_s, rest) = rest.split_once('.')?;
+            let expert: usize = expert_s.parse().ok()?;
+            let (proj_s, field_s) = rest.split_once('.')?;
+            let proj = match proj_s {
+                "gate_proj" => Nvfp4Proj::Gate,
+                "up_proj" => Nvfp4Proj::Up,
+                "down_proj" => Nvfp4Proj::Down,
+                _ => return None,
+            };
+            let field = match field_s {
+                "weight" => Nvfp4Field::Weight,
+                "weight_scale" => Nvfp4Field::WeightScale,
+                "weight_scale_2" => Nvfp4Field::WeightScale2,
+                "input_scale" => Nvfp4Field::InputScale,
+                _ => return None,
+            };
+            Some((layer, expert, proj, field))
+        }
+
+        #[derive(Default)]
+        struct ProjBuilder {
+            weight_shape: Option<[usize; 2]>,
+            scale_shape: Option<[usize; 2]>,
+            weights: Vec<Option<Nvfp4Span>>,
+            scales: Vec<Option<Nvfp4Span>>,
+            outer_scales: Vec<Option<Nvfp4Span>>,
+        }
+        impl ProjBuilder {
+            fn ensure_len(&mut self, expert: usize) {
+                let need = expert + 1;
+                if self.weights.len() < need {
+                    self.weights.resize(need, None);
+                }
+                if self.scales.len() < need {
+                    self.scales.resize(need, None);
+                }
+                if self.outer_scales.len() < need {
+                    self.outer_scales.resize(need, None);
+                }
+            }
+            fn insert_span(
+                slot: &mut Option<Nvfp4Span>,
+                span: Nvfp4Span,
+                name: &str,
+            ) -> Result<()> {
+                if slot.replace(span).is_some() {
+                    return Err(err(format!("Duplicate NVFP4 expert tensor {name}")));
+                }
+                Ok(())
+            }
+            fn finalize(
+                self,
+                layer: usize,
+                proj_name: &str,
+                expected_experts: usize,
+                expected_out: usize,
+                expected_in: usize,
+            ) -> Result<Nvfp4ExpertProjPlan> {
+                if expected_experts == 0
+                    || expected_out == 0
+                    || expected_in == 0
+                    || !expected_in.is_multiple_of(16)
+                {
+                    return Err(err(format!(
+                        "Invalid NVFP4 expert dimensions at layer {layer} {proj_name}: E={expected_experts}, N={expected_out}, K={expected_in}"
+                    )));
+                }
+                let expected_w = [expected_out, expected_in / 2];
+                let expected_s = [expected_out, expected_in / 16];
+                if self.weight_shape != Some(expected_w) {
+                    return Err(err(format!(
+                        "NVFP4 layer {layer} {proj_name}.weight shape {:?} != expected {expected_w:?}",
+                        self.weight_shape
+                    )));
+                }
+                if self.scale_shape != Some(expected_s) {
+                    return Err(err(format!(
+                        "NVFP4 layer {layer} {proj_name}.weight_scale shape {:?} != expected {expected_s:?}",
+                        self.scale_shape
+                    )));
+                }
+                if self.weights.len() != expected_experts
+                    || self.scales.len() != expected_experts
+                    || self.outer_scales.len() != expected_experts
+                {
+                    return Err(err(format!(
+                        "NVFP4 layer {layer} {proj_name} expert count mismatch (expected {expected_experts})"
+                    )));
+                }
+                let weights: Vec<Nvfp4Span> = self
+                    .weights
+                    .into_iter()
+                    .enumerate()
+                    .map(|(e, s)| {
+                        s.ok_or_else(|| {
+                            err(format!(
+                                "Missing NVFP4 tensor layers.{layer}.mlp.experts.{e}.{proj_name}.weight"
+                            ))
+                        })
+                    })
+                    .collect::<Result<_>>()?;
+                let scales: Vec<Nvfp4Span> = self
+                    .scales
+                    .into_iter()
+                    .enumerate()
+                    .map(|(e, s)| {
+                        s.ok_or_else(|| {
+                            err(format!(
+                                "Missing NVFP4 tensor layers.{layer}.mlp.experts.{e}.{proj_name}.weight_scale"
+                            ))
+                        })
+                    })
+                    .collect::<Result<_>>()?;
+                let outer_scales: Vec<Nvfp4Span> = self
+                    .outer_scales
+                    .into_iter()
+                    .enumerate()
+                    .map(|(e, s)| {
+                        s.ok_or_else(|| {
+                            err(format!(
+                                "Missing NVFP4 tensor layers.{layer}.mlp.experts.{e}.{proj_name}.weight_scale_2"
+                            ))
+                        })
+                    })
+                    .collect::<Result<_>>()?;
+                Ok(Nvfp4ExpertProjPlan {
+                    out_dim: expected_out,
+                    in_dim: expected_in,
+                    weights,
+                    scales,
+                    outer_scales,
+                })
+            }
+        }
+
+        #[derive(Default)]
+        struct LayerBuilder {
+            projs: [ProjBuilder; 3],
+        }
+
+        struct HeaderVisitor<'a> {
+            store: &'a mut Store,
+            canon: &'a PathBuf,
+            file_idx: u16,
+            file_len: u64,
+            data_base: u64,
+            nvfp4: &'a mut HashMap<usize, LayerBuilder>,
+            error: Option<Error>,
+        }
+
+        impl<'de> serde::de::Visitor<'de> for HeaderVisitor<'_> {
+            type Value = ();
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a safetensors JSON header object")
+            }
+
+            fn visit_map<M>(mut self, mut map: M) -> std::result::Result<(), M::Error>
+            where
+                M: serde::de::MapAccess<'de>,
+            {
+                while let Some(raw_name) = map.next_key::<String>()? {
+                    if raw_name == "__metadata__" {
+                        let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                        continue;
+                    }
+                    let d: SafeDescriptor = map.next_value()?;
+                    if self.error.is_some() {
+                        continue;
+                    }
+                    if let Err(e) = self.handle_entry(raw_name, d) {
+                        self.error = Some(e);
+                    }
+                }
+                if let Some(e) = self.error {
+                    return Err(serde::de::Error::custom(e.reason));
+                }
+                Ok(())
+            }
+        }
+
+        impl HeaderVisitor<'_> {
+            fn handle_entry(&mut self, raw_name: String, mut d: SafeDescriptor) -> Result<()> {
+                let size: u64 = match d.dtype.as_str() {
+                    "U8" | "F8_E4M3" => 1,
+                    "BF16" | "F16" => 2,
+                    "F32" => 4,
+                    "I64" => 8,
+                    other => {
+                        return Err(err(format!("Unsupported SSD safetensors dtype {other}")));
+                    }
+                };
+                let bytes = d
+                    .shape
+                    .iter()
+                    .try_fold(size, |a: u64, &b| a.checked_mul(b as u64))
+                    .ok_or_else(|| err("Tensor size overflow"))?;
+                if d.data_offsets[1].checked_sub(d.data_offsets[0]) != Some(bytes) {
+                    return Err(err(format!("Invalid byte span for {raw_name}")));
+                }
+                let offset = self
+                    .data_base
+                    .checked_add(d.data_offsets[0])
+                    .ok_or_else(|| err("Tensor offset overflow"))?;
+                if offset
+                    .checked_add(bytes)
+                    .is_none_or(|end| end > self.file_len)
+                {
+                    return Err(err(format!("Invalid/truncated SSD tensor {raw_name}")));
+                }
+                let stripped = raw_name
+                    .strip_prefix("model.language_model.")
+                    .or_else(|| raw_name.strip_prefix("language_model.model."))
+                    .or_else(|| raw_name.strip_prefix("language_model."))
+                    .or_else(|| raw_name.strip_prefix("model."))
+                    .unwrap_or(raw_name.as_str());
+
+                if let Some((layer, expert, proj, field)) = parse_nvfp4_key(stripped) {
+                    const MAX_NVFP4_LAYERS: usize = 512;
+                    const MAX_NVFP4_EXPERTS: usize = 2048;
+                    if layer >= MAX_NVFP4_LAYERS || expert >= MAX_NVFP4_EXPERTS {
+                        return Err(err(format!(
+                            "NVFP4 expert index out of bounds in {stripped}: layer={layer} (max {}), expert={expert} (max {})",
+                            MAX_NVFP4_LAYERS - 1,
+                            MAX_NVFP4_EXPERTS - 1,
+                        )));
+                    }
+                    let is_nvfp4_field = match field {
+                        Nvfp4Field::Weight => d.dtype == "U8",
+                        Nvfp4Field::WeightScale => matches!(d.dtype.as_str(), "F8_E4M3" | "U8"),
+                        Nvfp4Field::WeightScale2 | Nvfp4Field::InputScale => {
+                            d.dtype == "F32" && (d.shape.is_empty() || d.shape == [1])
+                        }
+                    };
+                    if is_nvfp4_field {
+                        if field == Nvfp4Field::InputScale {
+                            return Ok(());
+                        }
+                        let builder =
+                            &mut self.nvfp4.entry(layer).or_default().projs[proj as usize];
+                        builder.ensure_len(expert);
+                        let span = Nvfp4Span {
+                            file_idx: self.file_idx,
+                            offset,
+                            bytes,
+                        };
+                        match field {
+                            Nvfp4Field::Weight => {
+                                if d.shape.len() != 2 || d.shape[0] == 0 || d.shape[1] == 0 {
+                                    return Err(err(format!(
+                                        "Invalid NVFP4 weight shape {:?} for {stripped}",
+                                        d.shape
+                                    )));
+                                }
+                                let s2 = [d.shape[0], d.shape[1]];
+                                if let Some(prev) = builder.weight_shape {
+                                    if prev != s2 {
+                                        return Err(err(format!(
+                                            "Mismatched NVFP4 weight shape {:?} vs {prev:?} for {stripped}",
+                                            s2
+                                        )));
+                                    }
+                                } else {
+                                    builder.weight_shape = Some(s2);
+                                }
+                                ProjBuilder::insert_span(
+                                    &mut builder.weights[expert],
+                                    span,
+                                    stripped,
+                                )?;
+                            }
+                            Nvfp4Field::WeightScale => {
+                                if d.shape.len() != 2 || d.shape[0] == 0 || d.shape[1] == 0 {
+                                    return Err(err(format!(
+                                        "Invalid NVFP4 weight_scale shape {:?} for {stripped}",
+                                        d.shape
+                                    )));
+                                }
+                                let s2 = [d.shape[0], d.shape[1]];
+                                if let Some(prev) = builder.scale_shape {
+                                    if prev != s2 {
+                                        return Err(err(format!(
+                                            "Mismatched NVFP4 weight_scale shape {:?} vs {prev:?} for {stripped}",
+                                            s2
+                                        )));
+                                    }
+                                } else {
+                                    builder.scale_shape = Some(s2);
+                                }
+                                ProjBuilder::insert_span(
+                                    &mut builder.scales[expert],
+                                    span,
+                                    stripped,
+                                )?;
+                            }
+                            Nvfp4Field::WeightScale2 => {
+                                if bytes != 4 {
+                                    return Err(err(format!(
+                                        "Invalid NVFP4 weight_scale_2 byte size {bytes} for {stripped}"
+                                    )));
+                                }
+                                ProjBuilder::insert_span(
+                                    &mut builder.outer_scales[expert],
+                                    span,
+                                    stripped,
+                                )?;
+                            }
+                            Nvfp4Field::InputScale => {}
+                        }
+                        return Ok(());
+                    }
+                }
+
+                if d.dtype == "U8" {
+                    return Err(err(format!(
+                        "Unsupported U8 safetensors weight {stripped}; only per-expert NVFP4 weights are supported"
+                    )));
+                }
+                // Allow 0-D scalar scale tensors (e.g. `*.weight_scale` / `*.input_scale`)
+                // by normalizing their shape to `[1]`.
+                if d.shape.is_empty()
+                    && (stripped.ends_with(".weight_scale")
+                        || stripped.ends_with(".weight_scale_2")
+                        || stripped.ends_with(".input_scale"))
+                {
+                    d.shape.push(1);
+                }
+                self.store.insert_canonical(
+                    stripped.to_owned(),
+                    Tensor {
+                        path: self.canon.clone(),
+                        shape: d.shape,
+                        offset,
+                        bytes,
+                        encoding: Encoding::Safe(d.dtype),
+                    },
+                    self.file_len,
+                )
+            }
+        }
+
         let root = dir.canonicalize().map_err(err)?;
         // This store reads packed K-quant rows directly off the file (row
         // windows, no `QuantizedLinear`), so an artifact whose linears were
@@ -1713,11 +2388,17 @@ impl Store {
         } else {
             vec![dir.join("model.safetensors")]
         };
+        let mut shard_handles: Vec<Nvfp4ShardHandle> = Vec::with_capacity(files.len());
+        let mut nvfp4_builders: HashMap<usize, LayerBuilder> = HashMap::new();
         for path in files {
-            if !path.canonicalize().map_err(err)?.starts_with(&root) {
+            let canon = path.canonicalize().map_err(err)?;
+            if !canon.starts_with(&root) {
                 return Err(err("Shard escapes model directory"));
             }
-            let mut f = File::open(&path).map_err(err)?;
+            let mut f = File::open(&canon).map_err(err)?;
+            let meta = f.metadata().map_err(err)?;
+            let file_len = meta.len();
+            let file_modified = meta.modified().ok();
             let mut length = [0; 8];
             f.read_exact(&mut length).map_err(err)?;
             let length = u64::from_le_bytes(length);
@@ -1726,48 +2407,154 @@ impl Store {
             }
             let mut buf = vec![0; length as usize];
             f.read_exact(&mut buf).map_err(err)?;
-            let mut header: serde_json::Map<String, serde_json::Value> =
-                serde_json::from_slice(&buf).map_err(err)?;
-            header.remove("__metadata__");
-            for (name, value) in header {
-                // Auxiliary tensors are indexed, never materialized here.
-                let d: SafeDescriptor = serde_json::from_value(value).map_err(err)?;
-                let size = match d.dtype.as_str() {
-                    "BF16" | "F16" => 2,
-                    "F32" => 4,
-                    "I64" => 8,
-                    other => return Err(err(format!("Unsupported SSD safetensors dtype {other}"))),
+            let file_idx = u16::try_from(shard_handles.len())
+                .map_err(|_| err("Too many safetensors shards"))?;
+            shard_handles.push(Nvfp4ShardHandle {
+                path: canon.clone(),
+                file: Arc::new(f),
+                len: file_len,
+                modified: file_modified,
+            });
+            let data_base = 8u64
+                .checked_add(length)
+                .ok_or_else(|| err("Safetensors header length overflow"))?;
+            let mut de = serde_json::Deserializer::from_slice(&buf);
+            let visitor = HeaderVisitor {
+                store: self,
+                canon: &canon,
+                file_idx,
+                file_len,
+                data_base,
+                nvfp4: &mut nvfp4_builders,
+                error: None,
+            };
+            serde::Deserializer::deserialize_map(&mut de, visitor).map_err(err)?;
+        }
+
+        if !nvfp4_builders.is_empty() {
+            let max_layer = nvfp4_builders.keys().copied().max().unwrap_or(0);
+            let mut plans: Vec<Option<Nvfp4ExpertLayerPlan>> = vec![None; max_layer + 1];
+            for (layer, builder) in nvfp4_builders {
+                let [gate_b, up_b, down_b] = builder.projs;
+                let num_experts = gate_b.weights.len();
+                let Some([i_dim, h_half]) = gate_b.weight_shape else {
+                    return Err(err(format!(
+                        "NVFP4 layer {layer} is missing gate_proj.weight tensors"
+                    )));
                 };
-                let bytes = d
-                    .shape
-                    .iter()
-                    .try_fold(size, |a: u64, &b| a.checked_mul(b as u64))
-                    .ok_or_else(|| err("Tensor size overflow"))?;
-                if d.data_offsets[1].checked_sub(d.data_offsets[0]) != Some(bytes) {
-                    return Err(err(format!("Invalid byte span for {name}")));
+                let h_dim = h_half
+                    .checked_mul(2)
+                    .ok_or_else(|| err("NVFP4 hidden_size overflow"))?;
+                let gate = gate_b.finalize(layer, "gate_proj", num_experts, i_dim, h_dim)?;
+                let up = up_b.finalize(layer, "up_proj", num_experts, i_dim, h_dim)?;
+                let down = down_b.finalize(layer, "down_proj", num_experts, h_dim, i_dim)?;
+                plans[layer] = Some(Nvfp4ExpertLayerPlan {
+                    num_experts,
+                    hidden_size: h_dim,
+                    intermediate_size: i_dim,
+                    gate,
+                    up,
+                    down,
+                });
+            }
+            self.nvfp4_shards = shard_handles;
+            self.nvfp4_experts = plans;
+        }
+        self.attach_fp8_luts()?;
+        Ok(())
+    }
+
+    /// Precompute per-tensor `F8_E4M3 -> BF16` lookup tables for any indexed
+    /// safetensors FP8 tensors (such as `ngram_embedding.shard_{0..127}.weight`),
+    /// folding in their companion scalar `*.weight_scale` (default `1.0`).
+    fn attach_fp8_luts(&mut self) -> Result<()> {
+        let fp8_keys: Vec<String> = self
+            .tensors
+            .iter()
+            .filter(|(_, t)| matches!(&t.encoding, Encoding::Safe(dt) if dt == "F8_E4M3"))
+            .map(|(k, _)| k.clone())
+            .collect();
+        if fp8_keys.is_empty() {
+            return Ok(());
+        }
+        let mut lut_cache: HashMap<String, Arc<[u16; 256]>> = HashMap::new();
+        for name in fp8_keys {
+            // Only PLE n-gram embedding tables are decoded via per-table FP8 LUTs.
+            // Validated NVFP4 expert weight_scales are indexed separately into
+            // `nvfp4_experts` and never enter `self.tensors`. Reject any other
+            // `F8_E4M3` tensor (e.g. dense FP8 linear projections with blockwise
+            // `.weight_scale_inv`) rather than silently applying unit scale.
+            let is_ple_ngram = name.contains(".ple_embedding.ngram_embedding.");
+            if !is_ple_ngram {
+                return Err(err(format!(
+                    "Unsupported FP8 safetensors weight {name}; only PLE n-gram FP8 tables and NVFP4 expert scales are supported"
+                )));
+            }
+            if let Some(stem) = name.strip_suffix(".weight") {
+                let block_scale_key = format!("{stem}.weight_scale_inv");
+                if self.tensors.contains_key(&block_scale_key) {
+                    return Err(err(format!(
+                        "Unsupported block-scaled FP8 safetensors weight {name} (found {block_scale_key})"
+                    )));
                 }
-                let name = name
-                    .strip_prefix("model.language_model.")
-                    .or_else(|| name.strip_prefix("language_model.model."))
-                    .or_else(|| name.strip_prefix("language_model."))
-                    .or_else(|| name.strip_prefix("model."))
-                    .unwrap_or(&name)
-                    .to_string();
-                self.insert(
-                    name,
-                    Tensor {
-                        path: path.clone(),
-                        shape: d.shape,
-                        offset: (8 + length)
-                            .checked_add(d.data_offsets[0])
-                            .ok_or_else(|| err("Tensor offset overflow"))?,
-                        bytes,
-                        encoding: Encoding::Safe(d.dtype),
-                    },
-                )?;
+            }
+            let scale_key = name
+                .strip_suffix(".weight")
+                .map(|stem| format!("{stem}.weight_scale"))
+                .filter(|k| self.tensors.contains_key(k))
+                .or_else(|| {
+                    name.split_once(".shard_")
+                        .map(|(prefix, _)| format!("{prefix}.weight_scale"))
+                        .filter(|k| self.tensors.contains_key(k))
+                });
+            let lut = if let Some(sk) = scale_key {
+                if let Some(cached) = lut_cache.get(&sk) {
+                    Arc::clone(cached)
+                } else {
+                    let scale = self.read_scalar_f32(&sk)?;
+                    let built = build_fp8_bf16_lut(scale);
+                    lut_cache.insert(sk, Arc::clone(&built));
+                    built
+                }
+            } else {
+                Arc::clone(default_fp8_bf16_lut())
+            };
+            if let Some(tensor) = self.tensors.get_mut(&name) {
+                tensor.encoding = Encoding::SafeFp8E4M3(lut);
             }
         }
         Ok(())
+    }
+
+    /// Read a 1-element floating-point safetensors scalar (`F32`/`BF16`/`F16`).
+    fn read_scalar_f32(&self, name: &str) -> Result<f32> {
+        let d = self.descriptor(name)?;
+        if d.path.as_os_str().is_empty() {
+            return Ok(1.0);
+        }
+        let mut f = File::open(&d.path).map_err(err)?;
+        f.seek(SeekFrom::Start(d.offset)).map_err(err)?;
+        match &d.encoding {
+            Encoding::Safe(dt) if dt == "F32" && d.bytes == 4 => {
+                let mut b = [0u8; 4];
+                f.read_exact(&mut b).map_err(err)?;
+                Ok(f32::from_le_bytes(b))
+            }
+            Encoding::Safe(dt) if dt == "BF16" && d.bytes == 2 => {
+                let mut b = [0u8; 2];
+                f.read_exact(&mut b).map_err(err)?;
+                Ok(half::bf16::from_le_bytes(b).to_f32())
+            }
+            Encoding::Safe(dt) if dt == "F16" && d.bytes == 2 => {
+                let mut b = [0u8; 2];
+                f.read_exact(&mut b).map_err(err)?;
+                Ok(half::f16::from_le_bytes(b).to_f32())
+            }
+            _ => Err(err(format!(
+                "Invalid scalar scale tensor {name} (bytes={})",
+                d.bytes
+            ))),
+        }
     }
     fn index_gguf(&mut self, first: &Path) -> Result<()> {
         let initial = parse_gguf(first)?;
@@ -2399,7 +3186,8 @@ impl Store {
         // at least 25% stays available to the expert/row LRU.
         let protect_limit =
             (cache_limit.saturating_sub(self.slot_bytes) * 3 / 4).saturating_sub(self.bank_bytes);
-        if d.shape.len() <= 2
+        if (d.shape.len() <= 2
+            || (d.shape.len() == 3 && d.shape[1] == 1 && residency::is_conv1d_weight(name)))
             && name != "token_embd.weight"
             && name != "embed_tokens.weight"
             && name != "per_layer_token_embd.weight"
@@ -2456,8 +3244,34 @@ impl Tensor {
         }
         let shape = [rows as i64, self.width()? as i64];
         Ok(match &self.encoding {
+            Encoding::SafeFp8E4M3(lut) => {
+                let mut out = vec![0u16; buf.len()];
+                for (dst, &src) in out.iter_mut().zip(buf.iter()) {
+                    *dst = lut[src as usize];
+                }
+                Weight {
+                    dense_bf16: None,
+                    values: MxArray::from_bfloat16(&out, &shape)?,
+                    scales: None,
+                    biases: None,
+                    group: 0,
+                    bits: 0,
+                    mode: String::new(),
+                    q8_symmetric_128: false,
+                    qlinear: None,
+                }
+            }
             Encoding::Safe(dtype) => {
                 let values = match dtype.as_str() {
+                    "U8" => MxArray::from_uint8(buf, &shape)?,
+                    "F8_E4M3" => {
+                        let lut = default_fp8_bf16_lut();
+                        let mut out = vec![0u16; buf.len()];
+                        for (dst, &src) in out.iter_mut().zip(buf.iter()) {
+                            *dst = lut[src as usize];
+                        }
+                        MxArray::from_bfloat16(&out, &shape)?
+                    }
                     "BF16" | "F16" => {
                         let v: Vec<u16> = buf
                             .as_chunks::<2>()
@@ -2543,6 +3357,10 @@ impl Tensor {
                 }
                 let (group, bits, mode) = if let Some(k) = ty.k_quant_format() {
                     (k.group_size() as i32, k.bits() as i32, k.mlx_mode())
+                } else if matches!(ty, GgufTensorType::NVFP4) {
+                    (16, 4, "nvfp4")
+                } else if matches!(ty, GgufTensorType::MXFP4) {
+                    (32, 4, "mxfp4")
                 } else {
                     (
                         32,
@@ -2589,6 +3407,7 @@ impl Store {
         match &d.encoding {
             Encoding::Gguf(ty) => !matches!(ty, GgufTensorType::F32 | GgufTensorType::F16),
             Encoding::Safe(dt) => dt == "BF16",
+            Encoding::SafeFp8E4M3(_) => true,
         }
     }
 
@@ -2599,8 +3418,22 @@ impl Store {
         let d = self.descriptor(name)?;
         let shape = d.shape.iter().map(|&i| i as i64).collect::<Vec<_>>();
         let rows = d.rows()?;
-        let mut out = self.read(name, 0, rows)?.dense()?.reshape(&shape)?;
-        if residency::is_ple_conv_weight(name) && out.dtype()? != DType::Float32 {
+        let mut out = if let Some(bank) = self.banks.get(name)
+            && bank.scales.is_none()
+        {
+            if bank.values.shape()?.as_ref() == shape.as_slice() {
+                bank.values.clone()
+            } else {
+                bank.values.reshape(&shape)?
+            }
+        } else {
+            self.read(name, 0, rows)?.dense()?.reshape(&shape)?
+        };
+        if (residency::is_ple_conv_weight(name)
+            || (residency::is_linear_attn_conv_weight(name)
+                && crate::accelerator::cuda_ops_available()))
+            && out.dtype()? != DType::Float32
+        {
             out = out.astype(DType::Float32)?;
         }
         if self.banks.contains_key(name) {
@@ -2627,6 +3460,11 @@ impl Store {
 
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn install_test_bank(&mut self, name: &str, shape: Vec<usize>, weight: Weight) {
+        let encoding = if weight.scales.is_some() {
+            Encoding::Gguf(GgufTensorType::Q8_0)
+        } else {
+            Encoding::Safe("F32".to_owned())
+        };
         self.tensors.insert(
             name.to_owned(),
             Tensor {
@@ -2634,10 +3472,11 @@ impl Store {
                 shape,
                 offset: 0,
                 bytes: 0,
-                encoding: Encoding::Gguf(GgufTensorType::Q8_0),
+                encoding,
             },
         );
         self.dense_cache.remove(name);
+        self.paired_banks.retain(|(k, _), _| k != name);
         self.banks.insert(name.to_owned(), Arc::new(weight));
     }
 }

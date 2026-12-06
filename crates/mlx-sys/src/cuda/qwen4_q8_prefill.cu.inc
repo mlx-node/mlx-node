@@ -916,15 +916,16 @@ __global__ __launch_bounds__(256, 2) void qwen4_q8_prefill_bf16(
 R"cuda(
 // ---------------------------------------------------------------------------
 // 5. Fused mHC Up-Projection + sigmoid(up)*normed + 4-Stream Mean Prefill!
-//    - Eliminates [M, 10240] BF16 DRAM round-trip (16.3 GB/4K chunk across 97x)!
-//    - Geometry: down_act [M, 320] BF16, w_up [10240, 320] Q8_0,
-//                normed [M, 10240] BF16 -> mixed [M, 2560] BF16.
+//    - Eliminates [M, 4*H] BF16 DRAM round-trip across all mHC up_mix calls!
+//    - Geometry: down_act [M, RANK] BF16, w_up [4*H, RANK] Q8_0,
+//                normed [M, 4*H] BF16 -> mixed [M, H] BF16.
+//      Supported: (H=2048, RANK=256) and (H=2560, RANK=320).
 //    - USE_INT8=false (Recommended): Bit-exact BF16 MMA (120 regs, 0 B spills,
 //      89.8 ms @ M=4096 => 1.52x vs Deq+cuBLAS, 1.47x vs warm cuBLAS!).
 //    - USE_INT8=true: In-SMEM INT8 MMA (128 regs, 0 B spills, 92.0 ms @ M=4096).
-//    - Grid: ceil(M/128) * 160, Block: 256.
+//    - Grid: ceil(M/128) * (H/16), Block: 256.
 // ---------------------------------------------------------------------------
-template <bool USE_INT8>
+template <int H, int RANK, bool USE_INT8>
 __global__ __launch_bounds__(256, 2) void qwen4_hc_up_mix_prefill(
     const nv_bfloat16* __restrict__ down_act,
     const unsigned int* __restrict__ w_up,
@@ -932,8 +933,11 @@ __global__ __launch_bounds__(256, 2) void qwen4_hc_up_mix_prefill(
     const nv_bfloat16* __restrict__ normed,
     nv_bfloat16* __restrict__ mixed,
     int M) {
-  constexpr int H = 2560;
-  constexpr int GROUPS = 10;
+  constexpr int W = 4 * H;
+  constexpr int GROUPS = RANK >> 5;
+  constexpr int K_STEPS = RANK / 64;
+  constexpr int W_ROW_U4 = RANK >> 4;
+  constexpr int X_ROW_U4 = RANK >> 3;
   constexpr int BM = 128;
   constexpr int BH = 16;
 
@@ -979,7 +983,7 @@ __global__ __launch_bounds__(256, 2) void qwen4_hc_up_mix_prefill(
         const int r = tid >> 2;
         const int c = tid & 3;
         const int row_g = (r >> 4) * H + h0 + (r & 15);
-        q8p_cp16(&smem[s_idx].w[r][c ^ (r & 3)], w_u4 + static_cast<size_t>(row_g) * 20 + step * 4 + c);
+        q8p_cp16(&smem[s_idx].w[r][c ^ (r & 3)], w_u4 + static_cast<size_t>(row_g) * W_ROW_U4 + step * 4 + c);
       }
       if (tid < 64) {
         const int row_g = (tid >> 4) * H + h0 + (tid & 15);
@@ -994,8 +998,8 @@ __global__ __launch_bounds__(256, 2) void qwen4_hc_up_mix_prefill(
         const int gm = m0 + r;
         float v[16], amax = 0.0f;
         if (gm < M) {
-          const uint4 raw0 = x_u4[static_cast<size_t>(gm) * 40 + step * 8 + q * 2 + 0];
-          const uint4 raw1 = x_u4[static_cast<size_t>(gm) * 40 + step * 8 + q * 2 + 1];
+          const uint4 raw0 = x_u4[static_cast<size_t>(gm) * X_ROW_U4 + step * 8 + q * 2 + 0];
+          const uint4 raw1 = x_u4[static_cast<size_t>(gm) * X_ROW_U4 + step * 8 + q * 2 + 1];
           const __nv_bfloat162* p0 = reinterpret_cast<const __nv_bfloat162*>(&raw0);
           const __nv_bfloat162* p1 = reinterpret_cast<const __nv_bfloat162*>(&raw1);
 #pragma unroll
@@ -1042,10 +1046,10 @@ __global__ __launch_bounds__(256, 2) void qwen4_hc_up_mix_prefill(
     const int ld_b_c = (lane >> 3) & 1;
 
 #pragma unroll 1
-    for (int step = 0; step < 5; ++step) {
+    for (int step = 0; step < K_STEPS; ++step) {
       const int cur = step & 1;
       const int nxt = cur ^ 1;
-      if (step + 1 < 5) { load_stage(nxt, step + 1); q8p_cp_wait<1>(); }
+      if (step + 1 < K_STEPS) { load_stage(nxt, step + 1); q8p_cp_wait<1>(); }
       else q8p_cp_wait<0>();
       __syncthreads();
 
@@ -1100,12 +1104,12 @@ __global__ __launch_bounds__(256, 2) void qwen4_hc_up_mix_prefill(
         const size_t n_off = static_cast<size_t>(st) * H + h0 + col;
         float v00 = 0, v01 = 0, v10 = 0, v11 = 0;
         if (r0 < M) {
-          float2 nf = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(normed + static_cast<size_t>(r0) * 10240 + n_off));
+          float2 nf = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(normed + static_cast<size_t>(r0) * W + n_off));
           v00 = q8p_sigmoid(acc[i][j][0]) * nf.x;
           v01 = q8p_sigmoid(acc[i][j][1]) * nf.y;
         }
         if (r1 < M) {
-          float2 nf = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(normed + static_cast<size_t>(r1) * 10240 + n_off));
+          float2 nf = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(normed + static_cast<size_t>(r1) * W + n_off));
           v10 = q8p_sigmoid(acc[i][j][2]) * nf.x;
           v11 = q8p_sigmoid(acc[i][j][3]) * nf.y;
         }
@@ -1154,13 +1158,13 @@ R"cuda(
         const int r = idx >> 2, c = idx & 3;
         const int gm = m0 + r;
         uint4* dst = &smem[s_idx].x[r][c ^ (r & 3)];
-        if (gm < M) q8p_cp16(dst, x_u4 + static_cast<size_t>(gm) * 40 + grp * 4 + c);
+        if (gm < M) q8p_cp16(dst, x_u4 + static_cast<size_t>(gm) * X_ROW_U4 + grp * 4 + c);
         else *dst = make_uint4(0u, 0u, 0u, 0u);
       }
       if (tid < 128) {
         const int r = tid >> 1, c = tid & 1;
         const int row_g = (r >> 4) * H + h0 + (r & 15);
-        q8p_cp16(&smem[s_idx].w[r][c], w_u4 + static_cast<size_t>(row_g) * 20 + grp * 2 + c);
+        q8p_cp16(&smem[s_idx].w[r][c], w_u4 + static_cast<size_t>(row_g) * W_ROW_U4 + grp * 2 + c);
       } else if (tid < 192) {
         const int r = tid - 128;
         const int row_g = (r >> 4) * H + h0 + (r & 15);
@@ -1236,12 +1240,12 @@ R"cuda(
         const size_t n_off = static_cast<size_t>(st) * H + h0 + col;
         float v00 = 0, v01 = 0, v10 = 0, v11 = 0;
         if (r0 < M) {
-          float2 nf = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(normed + static_cast<size_t>(r0) * 10240 + n_off));
+          float2 nf = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(normed + static_cast<size_t>(r0) * W + n_off));
           v00 = q8p_sigmoid(acc[i][j][0]) * nf.x;
           v01 = q8p_sigmoid(acc[i][j][1]) * nf.y;
         }
         if (r1 < M) {
-          float2 nf = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(normed + static_cast<size_t>(r1) * 10240 + n_off));
+          float2 nf = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(normed + static_cast<size_t>(r1) * W + n_off));
           v10 = q8p_sigmoid(acc[i][j][2]) * nf.x;
           v11 = q8p_sigmoid(acc[i][j][3]) * nf.y;
         }
@@ -1275,15 +1279,16 @@ R"cuda(
 R"cuda(
 // ---------------------------------------------------------------------------
 // 6. Single-Pass Fused Prefill mHC Down + SiLU(y/4) (+ Inject + 2*sigmoid(y/4))
-//    - Geometry: K=10240, N_DOWN=320, HC=4, BM=32, BN=320, BK=64 (160 K-steps).
-//    - Reads normed[M, 10240] ONCE (zero xq DRAM round-trip, zero separate
+//    - Geometry: W_DIM in {8192, 10240}, RANK in {256, 320}, HC=4, BM=32, BN=RANK, BK=64.
+//    - Reads normed[M, W_DIM] ONCE (zero xq DRAM round-trip, zero separate
 //      mHC_inject pass, zero SiLU/2*sigmoid launches!).
-//    - 2-stage cp.async.cg static SMEM = 47,872 B (<= 48 KB, 2 CTAs/SM, 0 spills).
+//    - 2-stage cp.async.cg static SMEM = 39,168 B (R=256) or 47,872 B (R=320)
+//      (<= 48 KB, 2 CTAs/SM, 0 spills).
 //    - On-the-fly GS=64 INT8 MMA for w_down (symmetric Q8_0), exact FP32 dot
 //      for w_inj (INJ_MODE: 0=none, 1=Q8_0Bias, 2=BF16, 3=FP16, 4=FP32).
 //    - Grid: ceil(M/32), Block: 256.
 // ---------------------------------------------------------------------------
-template <int INJ_MODE>
+template <int W_DIM, int RANK, int INJ_MODE>
 __global__ __launch_bounds__(256, 2) void qwen4_hc_down_act_prefill(
     const nv_bfloat16* __restrict__ normed,
     const unsigned int* __restrict__ w_down,
@@ -1294,9 +1299,15 @@ __global__ __launch_bounds__(256, 2) void qwen4_hc_down_act_prefill(
     nv_bfloat16* __restrict__ down_act,
     nv_bfloat16* __restrict__ inject_gate,
     int M) {
-  constexpr int K_STEPS = 160;
+  constexpr int K_STEPS = W_DIM / 64;
   constexpr int BM = 32;
-  constexpr int BN = 320;
+  constexpr int BN = RANK;
+  constexpr int W_ROW_U4 = W_DIM >> 4;
+  constexpr int SC_GROUPS = W_DIM >> 5;
+  constexpr int X_ROW_U4 = W_DIM >> 3;
+  constexpr int W_LOAD_ITERS = (BN * 4) / 256;
+  constexpr int WARP_N = BN / 8;
+  constexpr int J_ITERS = WARP_N / 8;
 
   const int m0 = static_cast<int>(blockIdx.x) * BM;
   if (m0 >= M) return;
@@ -1325,23 +1336,25 @@ __global__ __launch_bounds__(256, 2) void qwen4_hc_down_act_prefill(
 
   auto load_w = [&](int s_idx, int step) {
 #pragma unroll
-    for (int it = 0; it < 5; ++it) {
+    for (int it = 0; it < W_LOAD_ITERS; ++it) {
       const int idx = it * 256 + tid;
       const int r = idx >> 2;
       const int c = idx & 3;
       q8p_cp16(&smem[s_idx].w[r][c ^ (r & 3)],
-               w_u4 + static_cast<size_t>(r) * 640 + step * 4 + c);
+               w_u4 + static_cast<size_t>(r) * W_ROW_U4 + step * 4 + c);
     }
     q8p_cp_commit();
 
     *reinterpret_cast<unsigned int*>(&smem[s_idx].wsc[tid][0]) =
         *reinterpret_cast<const unsigned int*>(
-            sc_down + static_cast<size_t>(tid) * 320 + step * 2);
-    if (tid < 64) {
-      const int r = tid + 256;
-      *reinterpret_cast<unsigned int*>(&smem[s_idx].wsc[r][0]) =
-          *reinterpret_cast<const unsigned int*>(
-              sc_down + static_cast<size_t>(r) * 320 + step * 2);
+            sc_down + static_cast<size_t>(tid) * SC_GROUPS + step * 2);
+    if constexpr (BN > 256) {
+      if (tid < BN - 256) {
+        const int r = tid + 256;
+        *reinterpret_cast<unsigned int*>(&smem[s_idx].wsc[r][0]) =
+            *reinterpret_cast<const unsigned int*>(
+                sc_down + static_cast<size_t>(r) * SC_GROUPS + step * 2);
+      }
     }
   };
 
@@ -1389,9 +1402,9 @@ __global__ __launch_bounds__(256, 2) void qwen4_hc_down_act_prefill(
           const float xsum = ((v[0] + v[1]) + (v[2] + v[3])) + ((v[4] + v[5]) + (v[6] + v[7]));
 #pragma unroll
           for (int s = 0; s < 4; ++s) {
-            const uint2 wv = reinterpret_cast<const uint2*>(w_inj)[static_cast<size_t>(s) * 1280 + x_col_u4];
-            const float sc = __half2float(sc_inj[static_cast<size_t>(s) * 320 + g_idx]);
-            const float bi = __half2float(bi_inj[static_cast<size_t>(s) * 320 + g_idx]);
+            const uint2 wv = reinterpret_cast<const uint2*>(w_inj)[static_cast<size_t>(s) * X_ROW_U4 + x_col_u4];
+            const float sc = __half2float(sc_inj[static_cast<size_t>(s) * SC_GROUPS + g_idx]);
+            const float bi = __half2float(bi_inj[static_cast<size_t>(s) * SC_GROUPS + g_idx]);
             float d = fmaf(v[0], static_cast<float>(wv.x & 0xffu),
                            fmaf(v[1], static_cast<float>((wv.x >> 8) & 0xffu), 0.0f));
             d = fmaf(v[2], static_cast<float>((wv.x >> 16) & 0xffu),
@@ -1405,7 +1418,7 @@ __global__ __launch_bounds__(256, 2) void qwen4_hc_down_act_prefill(
         } else if constexpr (INJ_MODE == 2) {
 #pragma unroll
           for (int s = 0; s < 4; ++s) {
-            const uint4 wv = reinterpret_cast<const uint4*>(w_inj)[static_cast<size_t>(s) * 1280 + x_col_u4];
+            const uint4 wv = reinterpret_cast<const uint4*>(w_inj)[static_cast<size_t>(s) * X_ROW_U4 + x_col_u4];
             const __nv_bfloat162* wp = reinterpret_cast<const __nv_bfloat162*>(&wv);
             float d = 0.0f;
 #pragma unroll
@@ -1418,7 +1431,7 @@ __global__ __launch_bounds__(256, 2) void qwen4_hc_down_act_prefill(
         } else if constexpr (INJ_MODE == 3) {
 #pragma unroll
           for (int s = 0; s < 4; ++s) {
-            const uint4 wv = reinterpret_cast<const uint4*>(w_inj)[static_cast<size_t>(s) * 1280 + x_col_u4];
+            const uint4 wv = reinterpret_cast<const uint4*>(w_inj)[static_cast<size_t>(s) * X_ROW_U4 + x_col_u4];
             const __half2* wp = reinterpret_cast<const __half2*>(&wv);
             float d = 0.0f;
 #pragma unroll
@@ -1432,7 +1445,7 @@ __global__ __launch_bounds__(256, 2) void qwen4_hc_down_act_prefill(
 #pragma unroll
           for (int s = 0; s < 4; ++s) {
             const float4* wp = reinterpret_cast<const float4*>(w_inj) +
-                (static_cast<size_t>(s) * 1280 + x_col_u4) * 2;
+                (static_cast<size_t>(s) * X_ROW_U4 + x_col_u4) * 2;
             const float4 a = wp[0];
             const float4 b = wp[1];
             float d = fmaf(v[0], a.x, fmaf(v[1], a.y, fmaf(v[2], a.z, fmaf(v[3], a.w, 0.0f))));
@@ -1444,17 +1457,17 @@ __global__ __launch_bounds__(256, 2) void qwen4_hc_down_act_prefill(
     }
   };
 
-  float acc[2][5][4];
+  float acc[2][J_ITERS][4];
 #pragma unroll
   for (int i = 0; i < 2; ++i)
 #pragma unroll
-    for (int j = 0; j < 5; ++j)
+    for (int j = 0; j < J_ITERS; ++j)
       acc[i][j][0] = acc[i][j][1] = acc[i][j][2] = acc[i][j][3] = 0.0f;
 
   load_w(0, 0);
   {
     const uint4 raw0 = (gm_x < M)
-        ? x_u4[static_cast<size_t>(gm_x) * 1280 + xq_lane]
+        ? x_u4[static_cast<size_t>(gm_x) * X_ROW_U4 + xq_lane]
         : make_uint4(0u, 0u, 0u, 0u);
     process_x(0, 0, raw0);
   }
@@ -1471,7 +1484,7 @@ __global__ __launch_bounds__(256, 2) void qwen4_hc_down_act_prefill(
     if (step + 1 < K_STEPS) {
       load_w(nxt, step + 1);
       if (gm_x < M) {
-        raw_nxt = x_u4[static_cast<size_t>(gm_x) * 1280 + (step + 1) * 8 + xq_lane];
+        raw_nxt = x_u4[static_cast<size_t>(gm_x) * X_ROW_U4 + (step + 1) * 8 + xq_lane];
       }
       q8p_cp_wait<1>();
     } else {
@@ -1493,8 +1506,8 @@ __global__ __launch_bounds__(256, 2) void qwen4_hc_down_act_prefill(
         q8p_ldm4(a0[i], a1[i], a2[i], a3[i], &smem[cur].x[r][(h * 2 + ld_a_c) ^ (r & 3)]);
       }
 #pragma unroll
-      for (int j = 0; j < 5; ++j) {
-        const int nr = warp * 40 + j * 8;
+      for (int j = 0; j < J_ITERS; ++j) {
+        const int nr = warp * WARP_N + j * 8;
         const int br = nr + ld_b_r;
         unsigned int b0, b1;
         q8p_ldm2(b0, b1, &smem[cur].w[br][(h * 2 + ld_b_c) ^ (br & 3)]);
@@ -1526,8 +1539,8 @@ __global__ __launch_bounds__(256, 2) void qwen4_hc_down_act_prefill(
     const int r0 = m0 + i * 16 + g;
     const int r1 = r0 + 8;
 #pragma unroll
-    for (int j = 0; j < 5; ++j) {
-      const int col = warp * 40 + j * 8 + 2 * t;
+    for (int j = 0; j < J_ITERS; ++j) {
+      const int col = warp * WARP_N + j * 8 + 2 * t;
       if (r0 < M) {
         const __nv_bfloat162 out0 = __halves2bfloat162(
             q8p_hc_down_silu(acc[i][j][0]), q8p_hc_down_silu(acc[i][j][1]));
@@ -1568,8 +1581,10 @@ R"cuda(
 //    - 2x wider BH=32 (64 B contiguous normed reads, 4x uint4 mixed stores!)
 //    - 4x less down_act quant work, union SMEM (26,112 B => 3 CTAs/SM!),
 //      2x fewer epilogue barriers, 2x INT8 TC TOPS!
-//    - Grid: ceil(M/64) * 80, Block: 256.
+//    - Supported: (H=2048, RANK=256) and (H=2560, RANK=320).
+//    - Grid: ceil(M/64) * (H/32), Block: 256.
 // ---------------------------------------------------------------------------
+template <int H, int RANK>
 __global__ __launch_bounds__(256, 2) void qwen4_hc_up_mix_prefill_v2(
     const nv_bfloat16* __restrict__ down_act,
     const unsigned int* __restrict__ w_up,
@@ -1577,11 +1592,14 @@ __global__ __launch_bounds__(256, 2) void qwen4_hc_up_mix_prefill_v2(
     const nv_bfloat16* __restrict__ normed,
     nv_bfloat16* __restrict__ mixed,
     int M) {
-  constexpr int H = 2560;
-  constexpr int GROUPS = 10;
+  constexpr int W = 4 * H;
+  constexpr int GROUPS = RANK >> 5;
+  constexpr int K_STEPS = RANK / 64;
+  constexpr int W_ROW_U4 = RANK >> 4;
+  constexpr int X_ROW_U4 = RANK >> 3;
   constexpr int BM = 64;
   constexpr int BH = 32;
-  constexpr int num_h_tiles = H / BH; // 80
+  constexpr int num_h_tiles = H / BH; // 64 (H=2048) or 80 (H=2560)
 
   const int num_m_tiles = (M + BM - 1) / BM;
   const int lin = static_cast<int>(blockIdx.x);
@@ -1629,7 +1647,7 @@ __global__ __launch_bounds__(256, 2) void qwen4_hc_up_mix_prefill_v2(
       const int c = idx & 3;
       const int row_g = (r >> 5) * H + h0 + (r & 31);
       q8p_cp16(&smem_u.st[s_idx].w[r][c ^ (r & 3)],
-               w_u4 + static_cast<size_t>(row_g) * 20 + step * 4 + c);
+               w_u4 + static_cast<size_t>(row_g) * W_ROW_U4 + step * 4 + c);
     }
     if (tid < 128) {
       const int row_g = (tid >> 5) * H + h0 + (tid & 31);
@@ -1688,8 +1706,8 @@ __global__ __launch_bounds__(256, 2) void qwen4_hc_up_mix_prefill_v2(
 
   load_w(0, 0);
   {
-    const uint4 r0 = (gm_q < M) ? x_u4[static_cast<size_t>(gm_q) * 40 + xq_q * 2 + 0] : make_uint4(0u, 0u, 0u, 0u);
-    const uint4 r1 = (gm_q < M) ? x_u4[static_cast<size_t>(gm_q) * 40 + xq_q * 2 + 1] : make_uint4(0u, 0u, 0u, 0u);
+    const uint4 r0 = (gm_q < M) ? x_u4[static_cast<size_t>(gm_q) * X_ROW_U4 + xq_q * 2 + 0] : make_uint4(0u, 0u, 0u, 0u);
+    const uint4 r1 = (gm_q < M) ? x_u4[static_cast<size_t>(gm_q) * X_ROW_U4 + xq_q * 2 + 1] : make_uint4(0u, 0u, 0u, 0u);
     process_x(0, r0, r1);
   }
   const int ld_a_r = wm * 32 + (lane & 7) + ((lane >> 3) & 1) * 8;
@@ -1698,16 +1716,16 @@ __global__ __launch_bounds__(256, 2) void qwen4_hc_up_mix_prefill_v2(
   const int ld_b_c = (lane >> 3) & 1;
 
 #pragma unroll 1
-  for (int step = 0; step < 5; ++step) {
+  for (int step = 0; step < K_STEPS; ++step) {
     const int cur = step & 1;
     const int nxt = cur ^ 1;
     uint4 r0_nxt = make_uint4(0u, 0u, 0u, 0u);
     uint4 r1_nxt = make_uint4(0u, 0u, 0u, 0u);
-    if (step + 1 < 5) {
+    if (step + 1 < K_STEPS) {
       load_w(nxt, step + 1);
       if (gm_q < M) {
-        r0_nxt = x_u4[static_cast<size_t>(gm_q) * 40 + (step + 1) * 8 + xq_q * 2 + 0];
-        r1_nxt = x_u4[static_cast<size_t>(gm_q) * 40 + (step + 1) * 8 + xq_q * 2 + 1];
+        r0_nxt = x_u4[static_cast<size_t>(gm_q) * X_ROW_U4 + (step + 1) * 8 + xq_q * 2 + 0];
+        r1_nxt = x_u4[static_cast<size_t>(gm_q) * X_ROW_U4 + (step + 1) * 8 + xq_q * 2 + 1];
       }
       q8p_cp_wait<1>();
     } else {
@@ -1752,7 +1770,7 @@ __global__ __launch_bounds__(256, 2) void qwen4_hc_up_mix_prefill_v2(
       }
     }
     __syncthreads();
-    if (step + 1 < 5) {
+    if (step + 1 < K_STEPS) {
       process_x(nxt, r0_nxt, r1_nxt);
     }
   }
@@ -1768,13 +1786,13 @@ __global__ __launch_bounds__(256, 2) void qwen4_hc_up_mix_prefill_v2(
       float v00 = 0.0f, v01 = 0.0f, v10 = 0.0f, v11 = 0.0f;
       if (r0 < M) {
         const float2 nf = __bfloat1622float2(
-            *reinterpret_cast<const __nv_bfloat162*>(normed + static_cast<size_t>(r0) * 10240 + n_off));
+            *reinterpret_cast<const __nv_bfloat162*>(normed + static_cast<size_t>(r0) * W + n_off));
         v00 = q8p_sigmoid(acc[i][j][0]) * nf.x;
         v01 = q8p_sigmoid(acc[i][j][1]) * nf.y;
       }
       if (r1 < M) {
         const float2 nf = __bfloat1622float2(
-            *reinterpret_cast<const __nv_bfloat162*>(normed + static_cast<size_t>(r1) * 10240 + n_off));
+            *reinterpret_cast<const __nv_bfloat162*>(normed + static_cast<size_t>(r1) * W + n_off));
         v10 = q8p_sigmoid(acc[i][j][2]) * nf.x;
         v11 = q8p_sigmoid(acc[i][j][3]) * nf.y;
       }

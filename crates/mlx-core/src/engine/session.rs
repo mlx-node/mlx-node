@@ -511,20 +511,28 @@ fn extract_audio_from_messages(messages: &[ChatMessage]) -> Vec<Vec<u8>> {
     all_audio
 }
 
+fn messages_have_images(messages: &[ChatMessage]) -> bool {
+    messages.iter().any(|message| {
+        message
+            .images
+            .as_ref()
+            .is_some_and(|images| !images.is_empty())
+    })
+}
+
+fn messages_have_audio(messages: &[ChatMessage]) -> bool {
+    messages.iter().any(|message| {
+        message
+            .audio
+            .as_ref()
+            .is_some_and(|clips| !clips.is_empty())
+    })
+}
+
 pub(crate) fn media_capabilities_from_messages(messages: &[ChatMessage]) -> MediaCapabilities {
     MediaCapabilities {
-        images: messages.iter().any(|message| {
-            message
-                .images
-                .as_ref()
-                .is_some_and(|images| !images.is_empty())
-        }),
-        audio: messages.iter().any(|message| {
-            message
-                .audio
-                .as_ref()
-                .is_some_and(|clips| !clips.is_empty())
-        }),
+        images: messages_have_images(messages),
+        audio: messages_have_audio(messages),
     }
 }
 
@@ -545,6 +553,13 @@ pub(super) fn live_history_media_matches<B: ChatBackend>(
     }
     if history_media.is_empty() {
         return true;
+    }
+    if history_media.images
+        && backend
+            .validate_image_messages_budget(completed_history)
+            .is_err()
+    {
+        return false;
     }
 
     let images = extract_images_from_messages(completed_history);
@@ -1105,24 +1120,29 @@ pub(crate) fn admit_paged_turn_ref<B: ChatBackend>(
     }
     let images = if is_delta {
         Vec::new()
-    } else {
+    } else if messages_have_images(messages) {
+        if !admitted_media.images {
+            return Err(Error::from_reason(format!(
+                "{IMAGE_CHANGE_RESTART_PREFIX} this model is text-only; image messages are not supported",
+            )));
+        }
+        backend.validate_image_messages_budget(messages)?;
         extract_images_from_messages(messages)
+    } else {
+        Vec::new()
     };
-    if !images.is_empty() && !admitted_media.images {
-        return Err(Error::from_reason(format!(
-            "{IMAGE_CHANGE_RESTART_PREFIX} this model is text-only; image messages are not supported",
-        )));
-    }
     let audio = if is_delta {
         Vec::new()
-    } else {
+    } else if messages_have_audio(messages) {
+        if !admitted_media.audio {
+            return Err(Error::from_reason(format!(
+                "{IMAGE_CHANGE_RESTART_PREFIX} this model has no audio support; audio messages are not supported",
+            )));
+        }
         extract_audio_from_messages(messages)
+    } else {
+        Vec::new()
     };
-    if !audio.is_empty() && !admitted_media.audio {
-        return Err(Error::from_reason(format!(
-            "{IMAGE_CHANGE_RESTART_PREFIX} this model has no audio support; audio messages are not supported",
-        )));
-    }
     if is_delta || !images.is_empty() || !audio.is_empty() {
         prefix_breakpoints.clear();
     }
@@ -1322,10 +1342,6 @@ fn run_admitted_turn<B: ChatBackend>(
             .min(i32::try_from((limit + 1).saturating_sub(tokens.len())).unwrap_or(i32::MAX)),
         None => p.max_new_tokens,
     };
-    let media = MediaInputs {
-        images: &images,
-        audio: &audio,
-    };
     let is_delta = turn_plan.is_delta;
 
     // --- specialized whole-turn execution ---
@@ -1336,23 +1352,6 @@ fn run_admitted_turn<B: ChatBackend>(
                 &prefix_breakpoints,
             );
         }
-        let mut wt_args = WholeTurnArgs {
-            tokens: &tokens,
-            tokenizer: &tokenizer,
-            eos_id,
-            config: &config,
-            params: &p,
-            thinking,
-            plan: turn_plan,
-            sink: streaming.as_ref().map(|s| s.sink),
-            // The whole-turn cancel flag rides for SYNC turns too (H2).
-            // Family cores route on the `(sink, cancelled)` PAIR — a
-            // `(None, Some(_))` turn still takes the sync arm — so
-            // populating this on sink-less turns only arms their decode
-            // polls, never their streaming paths.
-            cancelled: turn_cancel,
-            media,
-        };
 
         // `TurnPlan` keeps current input media, live-context media,
         // paged-attention eligibility, and decoder strategy as independent
@@ -1365,9 +1364,51 @@ fn run_admitted_turn<B: ChatBackend>(
             turn_history_pin.as_ref(),
         );
         let specialized = match turn_plan.path() {
-            TurnPath::Multimodal => Some(backend.run_multimodal_turn(&mut wt_args)),
-            TurnPath::Paged => Some(backend.run_paged_turn(&mut wt_args)),
-            TurnPath::Speculative => Some(backend.run_speculative_turn(&mut wt_args)),
+            TurnPath::Multimodal => {
+                let wt_args = WholeTurnArgs {
+                    tokens: &tokens,
+                    tokenizer: &tokenizer,
+                    eos_id,
+                    config: &config,
+                    params: &p,
+                    thinking,
+                    plan: turn_plan,
+                    sink: streaming.as_ref().map(|s| s.sink),
+                    // The whole-turn cancel flag rides for SYNC turns too (H2).
+                    // Family cores route on the `(sink, cancelled)` PAIR — a
+                    // `(None, Some(_))` turn still takes the sync arm — so
+                    // populating this on sink-less turns only arms their decode
+                    // polls, never their streaming paths.
+                    cancelled: turn_cancel,
+                    media: MediaInputs {
+                        images: &[],
+                        audio: &audio,
+                    },
+                };
+                Some(backend.run_multimodal_turn_owned(wt_args, images))
+            }
+            TurnPath::Paged | TurnPath::Speculative => {
+                let mut wt_args = WholeTurnArgs {
+                    tokens: &tokens,
+                    tokenizer: &tokenizer,
+                    eos_id,
+                    config: &config,
+                    params: &p,
+                    thinking,
+                    plan: turn_plan,
+                    sink: streaming.as_ref().map(|s| s.sink),
+                    cancelled: turn_cancel,
+                    media: MediaInputs {
+                        images: &images,
+                        audio: &audio,
+                    },
+                };
+                match turn_plan.path() {
+                    TurnPath::Paged => Some(backend.run_paged_turn(&mut wt_args)),
+                    TurnPath::Speculative => Some(backend.run_speculative_turn(&mut wt_args)),
+                    _ => unreachable!(),
+                }
+            }
             TurnPath::Generic => None,
         };
         drop(_pin_scope);

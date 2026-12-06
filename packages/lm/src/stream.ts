@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 
 import {
@@ -176,7 +177,11 @@ async function applyChatTemplateFromModelPath(
   }
   let tokenizerPromise = tokenizerPromises.get(model);
   if (tokenizerPromise == null) {
-    tokenizerPromise = Qwen3Tokenizer.fromPretrained(join(modelPath, 'tokenizer.json'));
+    const primaryTokenizer = join(modelPath, 'tokenizer.json');
+    const compatTokenizer = join(modelPath, 'tokenizer-compat', 'tokenizer.json');
+    const tokenizerPath =
+      !existsSync(primaryTokenizer) && existsSync(compatTokenizer) ? compatTokenizer : primaryTokenizer;
+    tokenizerPromise = Qwen3Tokenizer.fromPretrained(tokenizerPath);
     tokenizerPromises.set(model, tokenizerPromise);
   }
   const tokenizer = await tokenizerPromise;

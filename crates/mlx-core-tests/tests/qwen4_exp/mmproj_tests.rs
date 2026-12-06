@@ -648,7 +648,7 @@ fn gguf_mmproj_image_turn_and_live_continuation_reuse_without_reencoding_vision(
     let quant_dir = dir.0.join("UD-Q4_K_XL");
     fs::create_dir_all(&quant_dir).unwrap();
     let model_path = quant_dir.join("model.gguf");
-    fs::write(&model_path, multimodal_model_bytes(false)).unwrap();
+    fs::write(&model_path, multimodal_model_bytes(false, 256)).unwrap();
     // Place mmproj in the parent directory (real Unsloth layout).
     let mmproj_path = dir.0.join("mmproj-BF16.gguf");
     fs::write(
@@ -698,8 +698,12 @@ fn gguf_mmproj_image_turn_and_live_continuation_reuse_without_reencoding_vision(
     assert!(inner.session_media_matches_payloads(std::slice::from_ref(&red_png), &[]));
     assert!(!inner.session_media_matches_payloads(std::slice::from_ref(&blue_png), &[]));
     assert!(
-        !inner.decoder.positions.is_empty(),
-        "image turn must populate 3-axis M-RoPE positions"
+        inner.decoder.rope_delta != 0 && inner.decoder.media_prompt_len > 0,
+        "image turn must populate 3-axis M-RoPE delta and media_prompt_len"
+    );
+    assert!(
+        inner.decoder.positions.is_empty(),
+        "decoder.positions must be freed once prefill passes index_clear_row"
     );
     assert!(
         !inner
@@ -1113,10 +1117,10 @@ fn incomplete_or_mismatched_shape_sole_mmproj_degrades_cleanly_to_text_only() {
 
 /// A multimodal GGUF checkpoint from a source GGUF (either BF16 stock or
 /// direct-bank Q5_1 routed experts): `token_embd.weight` / `output.weight`
-/// expanded past `IMAGE_TOKEN_ID`, `context_length = 256` and M-RoPE
+/// expanded past `IMAGE_TOKEN_ID`, `context_length` and M-RoPE
 /// `dimension_sections = [1, 1, 0, 0]`, so real multimodal image turns run
 /// without relaxing production vocab checks.
-fn multimodal_qwen4_gguf_bytes(src: &Path) -> Vec<u8> {
+fn multimodal_qwen4_gguf_bytes(src: &Path, context_length: u32) -> Vec<u8> {
     let parsed = parse_gguf(src).unwrap();
     let raw_file = fs::read(src).unwrap();
     let target_vocab = 248_064usize;
@@ -1126,7 +1130,7 @@ fn multimodal_qwen4_gguf_bytes(src: &Path) -> Vec<u8> {
         .iter()
         .map(|(k, v)| {
             if k == "qwen4exp.context_length" {
-                (k.clone(), GgufMetaValue::Uint32(256))
+                (k.clone(), GgufMetaValue::Uint32(context_length))
             } else if k == "qwen4exp.ple.layer_multipliers" {
                 // Released Qwen3.8-Flash-Next multipliers keep `248056 * mult <= i64::MAX`.
                 (
@@ -1189,33 +1193,98 @@ fn multimodal_qwen4_gguf_bytes(src: &Path) -> Vec<u8> {
 }
 
 /// [`multimodal_qwen4_gguf_bytes`] of the `bf16/paged` fixture, or with
-/// `direct` of [`super::write_direct_gguf_fixture`], built once per process.
-fn multimodal_model_bytes(direct: bool) -> &'static [u8] {
-    static MODEL: [std::sync::OnceLock<Vec<u8>>; 2] =
-        [std::sync::OnceLock::new(), std::sync::OnceLock::new()];
-    MODEL[direct as usize].get_or_init(|| {
-        if direct {
-            let dir = TestDir::new("direct-base");
-            let base = dir.0.join("base-direct.gguf");
-            let _ = super::write_direct_gguf_fixture(&base);
-            multimodal_qwen4_gguf_bytes(&base)
-        } else {
-            multimodal_qwen4_gguf_bytes(&fixture().join("bf16/paged/model.gguf"))
-        }
-    })
+/// `direct` of [`super::write_direct_gguf_fixture`], built once per process
+/// for each `(direct, context_length)`.
+fn multimodal_model_bytes(direct: bool, context_length: u32) -> &'static [u8] {
+    static MODELS: std::sync::Mutex<Vec<((bool, u32), &'static [u8])>> =
+        std::sync::Mutex::new(Vec::new());
+    let mut models = MODELS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&(_, bytes)) = models
+        .iter()
+        .find(|(key, _)| *key == (direct, context_length))
+    {
+        return bytes;
+    }
+    let bytes = if direct {
+        let dir = TestDir::new("direct-base");
+        let base = dir.0.join("base-direct.gguf");
+        let _ = super::write_direct_gguf_fixture(&base);
+        multimodal_qwen4_gguf_bytes(&base, context_length)
+    } else {
+        multimodal_qwen4_gguf_bytes(&fixture().join("bf16/paged/model.gguf"), context_length)
+    };
+    let bytes: &'static [u8] = Box::leak(bytes.into_boxed_slice());
+    models.push(((direct, context_length), bytes));
+    bytes
 }
 
-fn build_multimodal_inner(name: &str, direct: bool) -> (TestDir, PathBuf, config::Config, Inner) {
-    let dir = TestDir::new(name);
-    let model_path = dir.0.join("model.gguf");
-    fs::write(&model_path, multimodal_model_bytes(direct)).unwrap();
-    let mmproj_path = dir.0.join("mmproj-BF16.gguf");
+/// Tokenizer matching the expanded multimodal fixture with real Qwen VL
+/// `<|vision_start|> <|image_pad|> <|vision_end|>` per-image wrappers so
+/// multi-image prompts across one or more turns emit one distinct image run
+/// per image (matching released Qwen3.8-Flash-Next templates).
+fn multimodal_multi_image_test_tokenizer(dir: &Path) -> Arc<Qwen3Tokenizer> {
+    let mut vocab = serde_json::Map::new();
+    for i in 0..64u32 {
+        let tok = match i {
+            0 => "<|im_start|>".to_string(),
+            1 => "<|im_end|>".to_string(),
+            2 => "<eos>".to_string(),
+            3 => "user".to_string(),
+            4 => "assistant".to_string(),
+            5 => "describe".to_string(),
+            6 => "followup".to_string(),
+            7 => "<unk>".to_string(),
+            62 => "<|vision_start|>".to_string(),
+            63 => "<|vision_end|>".to_string(),
+            _ => format!("t{i}"),
+        };
+        vocab.insert(tok, serde_json::json!(i));
+    }
+    vocab.insert("<|image_pad|>".to_string(), serde_json::json!(248056u32));
+    let added = serde_json::json!([
+        {"id": 0, "content": "<|im_start|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+        {"id": 1, "content": "<|im_end|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+        {"id": 62, "content": "<|vision_start|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+        {"id": 63, "content": "<|vision_end|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+        {"id": 248056, "content": "<|image_pad|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}
+    ]);
+    let tokenizer_json = serde_json::json!({
+        "version": "1.0",
+        "truncation": null,
+        "padding": null,
+        "added_tokens": added,
+        "normalizer": null,
+        "pre_tokenizer": {"type": "WhitespaceSplit"},
+        "post_processor": null,
+        "decoder": {"type": "WordPiece", "prefix": "##", "cleanup": false},
+        "model": {
+            "type": "WordLevel",
+            "vocab": vocab,
+            "unk_token": "<unk>"
+        }
+    });
+    let template = "{% for message in messages %}<|im_start|> {{ message.role }} {% if message.content is string %}{{ message.content }}{% else %}{% for item in message.content %}{% if item.type == 'image' %}<|vision_start|> <|image_pad|> <|vision_end|> {% else %}{{ item.text }} {% endif %}{% endfor %}{% endif %} <|im_end|> {% endfor %}{% if add_generation_prompt %}<|im_start|> assistant {% endif %}";
     fs::write(
-        &mmproj_path,
-        build_qwen4_mmproj_gguf(32, Some(vec![false]), false, None, true, false),
+        dir.join("tokenizer_config.json"),
+        serde_json::to_vec(&serde_json::json!({"chat_template": template})).unwrap(),
     )
     .unwrap();
+    let tok_path = dir.join("tokenizer.json");
+    fs::write(&tok_path, serde_json::to_vec(&tokenizer_json).unwrap()).unwrap();
+    let tok = Arc::new(Qwen3Tokenizer::load_from_file_sync(tok_path.to_str().unwrap()).unwrap());
+    assert_eq!(
+        tok.encode_sync("<|image_pad|>", Some(false)).unwrap(),
+        vec![IMAGE_TOKEN_ID as u32]
+    );
+    tok
+}
 
+fn open_multimodal_inner_at_with_tokenizer(
+    dir: &Path,
+    direct: bool,
+    vision_wrappers: bool,
+) -> (config::Config, Inner) {
+    let model_path = dir.join("model.gguf");
     let mut store = weights::Store::open_fixture(&model_path, None).unwrap();
     let mut cfg = gguf::config(&store).unwrap();
     let raw = load_plan::attach_auxiliary(&mut store, &mut cfg, &model_path, None).unwrap();
@@ -1239,10 +1308,45 @@ fn build_multimodal_inner(name: &str, direct: bool) -> (TestDir, PathBuf, config
         decoder.weights.publish_live();
     }
     let mut inner = super::inner_over(decoder, vision, false);
-    inner.tokenizer = multimodal_test_tokenizer(&dir.0);
-    // Assistant opening `<|im_start|> assistant` matches `multimodal_test_tokenizer`.
+    inner.tokenizer = if vision_wrappers {
+        multimodal_multi_image_test_tokenizer(dir)
+    } else {
+        multimodal_test_tokenizer(dir)
+    };
+    // Assistant opening `<|im_start|> assistant` matches both test tokenizers.
     inner.prefix_states = prefix_state::States::new(vec![0, 4]);
+    (cfg, inner)
+}
+
+fn build_multimodal_inner_with_context(
+    name: &str,
+    direct: bool,
+    context_length: u32,
+) -> (TestDir, PathBuf, config::Config, Inner) {
+    build_multimodal_inner_with_options(name, direct, context_length, true)
+}
+
+fn build_multimodal_inner_with_options(
+    name: &str,
+    direct: bool,
+    context_length: u32,
+    vision_wrappers: bool,
+) -> (TestDir, PathBuf, config::Config, Inner) {
+    let dir = TestDir::new(name);
+    let model_path = dir.0.join("model.gguf");
+    fs::write(&model_path, multimodal_model_bytes(direct, context_length)).unwrap();
+    let mmproj_path = dir.0.join("mmproj-BF16.gguf");
+    fs::write(
+        &mmproj_path,
+        build_qwen4_mmproj_gguf(32, Some(vec![false]), false, None, true, false),
+    )
+    .unwrap();
+    let (cfg, inner) = open_multimodal_inner_at_with_tokenizer(&dir.0, direct, vision_wrappers);
     (dir, mmproj_path, cfg, inner)
+}
+
+fn build_multimodal_inner(name: &str, direct: bool) -> (TestDir, PathBuf, config::Config, Inner) {
+    build_multimodal_inner_with_options(name, direct, 256, false)
 }
 
 struct MultimodalDriver {
@@ -1409,6 +1513,38 @@ fn image_user_message(png: &[u8], text: String) -> ChatMessage {
         images: Some(vec![png.to_vec().into()]),
         audio: None,
     }
+}
+
+fn images_user_message(pngs: &[Vec<u8>], text: String) -> ChatMessage {
+    ChatMessage {
+        role: "user".into(),
+        content: text,
+        tool_calls: None,
+        tool_call_id: None,
+        is_error: None,
+        reasoning_content: None,
+        thinking_enabled: None,
+        images: Some(pngs.iter().map(|p| p.clone().into()).collect()),
+        audio: None,
+    }
+}
+
+fn distinct_32x32_png(id: u32) -> Vec<u8> {
+    encode_solid_png(
+        32,
+        32,
+        [
+            (id & 0xFF) as u8,
+            ((id >> 8) & 0xFF) as u8,
+            ((id >> 16) & 0xFF) as u8,
+        ],
+    )
+}
+
+fn distinct_32x32_pngs(count: usize, start_id: u32) -> Vec<Vec<u8>> {
+    (0..count)
+        .map(|i| distinct_32x32_png(start_id + i as u32))
+        .collect()
 }
 
 fn text_message(role: &str, content: String) -> ChatMessage {
@@ -2129,6 +2265,12 @@ fn prefill_multimodal_logits(
     let processor = media::image_processor();
     let refs: Vec<_> = admitted.images.iter().map(Vec::as_slice).collect();
     let digests = mlx_core::engine::cache::compute_image_cache_keys(&admitted.images).1;
+    for (bytes, digest) in admitted.images.iter().zip(&digests) {
+        if !inner.vision.touch_validated_digest(digest) {
+            mlx_core::vision::validate::validate_image_bytes_slice(bytes).unwrap();
+            inner.vision.record_validated_digest(*digest);
+        }
+    }
     let (grids_thw, counts) = processor.plan_grids_and_token_counts(&refs, 2).unwrap();
     let tokens = inject_image_placeholders(&admitted.tokens, &counts).unwrap();
     let mut image_runs = Vec::new();
@@ -2166,7 +2308,7 @@ fn prefill_multimodal_logits(
         raw_images: admitted.images,
         grids_thw,
         counts,
-        suffix_embeddings: None,
+        encoded_features: None,
         positions,
         delta,
         digests,
@@ -8469,4 +8611,1706 @@ fn forced_exclusive_skips_image_digest_and_prefix_budget_bounds_queued_image_has
             "all cached-media turns must complete without running ViT"
         );
     }
+}
+
+/// L1 ViT cache at 64 images:
+/// - `IMAGE_LIMITS.validate`, `expanded_prompt_token_count`, and `run_media`
+///   accept 64 images and reject 65 images with `image_processing_error:`
+///   (`image count exceeds the 64 image conversation budget`).
+/// - A 64-image turn with duplicate image at index 0 and index 63 runs
+///   `encoder_forward_calls == 63` (zero mid-turn eviction).
+/// - Cached vision features are stored in `text_dtype` (BF16 on the BF16
+///   fixture, not FP32).
+/// - True LRU across two full 64-image conversations (128 unique images): all
+///   128 stay cached; hitting Conv A refreshes Conv A to MRU so encoding a
+///   129th image evicts Conv B's oldest image while retaining all of Conv A.
+#[test]
+fn l1_vision_cache_64_image_limit_dedup_bf16_dtype_and_true_lru() {
+    let _host = memory::scoped_fixture_host();
+    assert_eq!(media::IMAGE_LIMITS.max_images, 64);
+    assert_eq!(media::VISION_CACHE_MAX_ENTRIES, 128);
+
+    let imgs_65 = distinct_32x32_pngs(65, 1);
+    let imgs_64 = &imgs_65[..64];
+
+    // 1. `IMAGE_LIMITS.validate`: 64 accepted, 65 rejected with canonical budget error.
+    media::IMAGE_LIMITS
+        .validate(imgs_64)
+        .expect("64 images must pass IMAGE_LIMITS.validate");
+    let val_err = media::IMAGE_LIMITS
+        .validate(&imgs_65)
+        .expect_err("65 images must fail IMAGE_LIMITS.validate");
+    assert!(
+        val_err.reason.contains("image_processing_error:")
+            && val_err
+                .reason
+                .contains("image count exceeds the 64 image conversation budget"),
+        "unexpected IMAGE_LIMITS error: {}",
+        val_err.reason
+    );
+
+    // 2. `expanded_prompt_token_count`: 64 accepted, 65 rejected with canonical budget error.
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut tokens_64 = vec![0u32, 3u32, 5u32];
+    tokens_64.extend(std::iter::repeat_n(IMAGE_TOKEN_ID as u32, 64));
+    tokens_64.extend_from_slice(&[1u32, 0u32, 4u32]);
+    let expanded_64 = rt
+        .block_on(mlx_core::vision::qwen::prompt::expanded_prompt_token_count(
+            Some(Arc::new(media::image_processor())),
+            2,
+            napi::bindgen_prelude::Uint32Array::new(tokens_64),
+            vec![images_user_message(imgs_64, "describe".into())],
+            Some(media::IMAGE_LIMITS),
+        ))
+        .expect("expanded_prompt_token_count must accept 64 images");
+    assert_eq!(expanded_64, 6 + 64 * 64);
+
+    let mut tokens_65 = vec![0u32, 3u32, 5u32];
+    tokens_65.extend(std::iter::repeat_n(IMAGE_TOKEN_ID as u32, 65));
+    tokens_65.extend_from_slice(&[1u32, 0u32, 4u32]);
+    let exp_err = rt
+        .block_on(mlx_core::vision::qwen::prompt::expanded_prompt_token_count(
+            Some(Arc::new(media::image_processor())),
+            2,
+            napi::bindgen_prelude::Uint32Array::new(tokens_65),
+            vec![images_user_message(&imgs_65, "describe".into())],
+            Some(media::IMAGE_LIMITS),
+        ))
+        .expect_err("expanded_prompt_token_count must reject 65 images");
+    assert!(
+        exp_err.reason.contains("image_processing_error:")
+            && exp_err
+                .reason
+                .contains("image count exceeds the 64 image conversation budget"),
+        "unexpected expanded_prompt_token_count error: {}",
+        exp_err.reason
+    );
+
+    // 3. `run_media` rejects 65 images, accepts 64 with index-0/63 dedup, and caches in BF16.
+    let (_dir, _, _, inner) = build_multimodal_inner_with_context("l1-64-dedup", true, 8192);
+    let mut driver = MultimodalDriver::new(inner);
+    let cfg = ChatConfig {
+        max_new_tokens: Some(1),
+        temperature: Some(0.0),
+        reuse_cache: Some(true),
+        ..Default::default()
+    };
+
+    let run_err = driver
+        .session_start(
+            "too-many-65",
+            vec![images_user_message(&imgs_65, "describe".into())],
+            cfg.clone(),
+        )
+        .expect_err("run_media must reject 65 images");
+    assert!(
+        run_err.reason.contains("image_processing_error:")
+            && run_err
+                .reason
+                .contains("image count exceeds the 64 image conversation budget"),
+        "unexpected run_media 65-image error: {}",
+        run_err.reason
+    );
+    assert_eq!(driver.state.inner.vision.encoder_forward_calls(), 0);
+
+    let mut dup_64: Vec<Vec<u8>> = imgs_65[..63].to_vec();
+    dup_64.push(imgs_65[0].clone());
+    assert_eq!(dup_64.len(), 64);
+    let dup_res = driver
+        .session_start(
+            "dup-64",
+            vec![images_user_message(&dup_64, "describe".into())],
+            cfg.clone(),
+        )
+        .expect("run_media must accept 64 images with duplicate at index 0 and 63");
+    assert!(dup_res.num_tokens > 0);
+    assert_eq!(
+        driver.state.inner.vision.encoder_forward_calls(),
+        63,
+        "duplicate image at index 0 and 63 must reuse L1 vision cache with zero mid-turn eviction"
+    );
+    assert_eq!(driver.state.inner.vision.cache_len(), 63);
+
+    // Cached features must match `text_dtype` (BF16 on the BF16 fixture, not FP32).
+    let text_dtype = driver
+        .state
+        .inner
+        .decoder
+        .embed_token(5)
+        .unwrap()
+        .dtype()
+        .unwrap();
+    assert_eq!(text_dtype, DType::BFloat16);
+    let processor = media::image_processor();
+    let unique_63_refs: Vec<&[u8]> = imgs_65[..63].iter().map(Vec::as_slice).collect();
+    let (_, unique_63_digests) = mlx_core::engine::cache::compute_image_cache_keys(&imgs_65[..63]);
+    let (unique_63_grids, _) = processor
+        .plan_grids_and_token_counts(&unique_63_refs, 2)
+        .unwrap();
+    for (digest, grid) in unique_63_digests.iter().zip(&unique_63_grids) {
+        let feat = driver
+            .state
+            .inner
+            .vision
+            .peek_cached(&(0, *digest, *grid))
+            .expect("each of the 63 unique images must be in vision.cache");
+        assert_eq!(
+            feat.dtype().unwrap(),
+            text_dtype,
+            "cached vision feature must be cast to text_dtype (BF16) before caching"
+        );
+    }
+
+    // 4. True LRU across 2 full 64-image conversations (128 entries) + 129th image.
+    driver.release_owner("dup-64");
+    driver.state.inner.vision.clear_cache();
+    let calls_base = driver.state.inner.vision.encoder_forward_calls();
+    let conv_a = distinct_32x32_pngs(64, 1_000);
+    let conv_b = distinct_32x32_pngs(64, 2_000);
+    let img_129 = distinct_32x32_png(3_000);
+
+    let (_, digests_a) = mlx_core::engine::cache::compute_image_cache_keys(&conv_a);
+    let (_, digests_b) = mlx_core::engine::cache::compute_image_cache_keys(&conv_b);
+    let (_, digest_129) =
+        mlx_core::engine::cache::compute_image_cache_keys(std::slice::from_ref(&img_129));
+    let grid = unique_63_grids[0];
+
+    driver
+        .session_start(
+            "conv-a-1",
+            vec![images_user_message(&conv_a, "describe".into())],
+            cfg.clone(),
+        )
+        .unwrap();
+    driver.release_owner("conv-a-1");
+    assert_eq!(
+        driver.state.inner.vision.encoder_forward_calls() - calls_base,
+        64
+    );
+    assert_eq!(driver.state.inner.vision.cache_len(), 64);
+
+    driver
+        .session_start(
+            "conv-b-1",
+            vec![images_user_message(&conv_b, "describe".into())],
+            cfg.clone(),
+        )
+        .unwrap();
+    driver.release_owner("conv-b-1");
+    assert_eq!(
+        driver.state.inner.vision.encoder_forward_calls() - calls_base,
+        128
+    );
+    assert_eq!(driver.state.inner.vision.cache_len(), 128);
+    for d in digests_a.iter().chain(&digests_b) {
+        assert!(
+            driver.state.inner.vision.has_cached(&(0, *d, grid)),
+            "all 128 unique images across Conv A + Conv B must remain cached concurrently"
+        );
+    }
+
+    // Refresh/hit all 64 images of Conv A with a distinct text prefix (`followup`
+    // vs `describe`) so L3 prefix cache misses at token 2 and every image runs
+    // through `vision.get_cached`, refreshing Conv A to MRU in LRU order.
+    let hit_res = driver
+        .session_start(
+            "conv-a-hit",
+            vec![images_user_message(&conv_a, "followup".into())],
+            cfg.clone(),
+        )
+        .unwrap();
+    driver.release_owner("conv-a-hit");
+    assert_eq!(
+        hit_res.cached_tokens, 0,
+        "distinct prompt prefix must miss L3 prefix cache so all 64 Conv A images hit L1 vision LRU"
+    );
+    assert_eq!(
+        driver.state.inner.vision.encoder_forward_calls() - calls_base,
+        128,
+        "Conv A re-run must hit L1 vision cache with zero new ViT forward calls"
+    );
+    assert_eq!(driver.state.inner.vision.cache_len(), 128);
+
+    // Encode 129th unique image -> must evict Conv B's oldest (`conv_b[0]`), NOT Conv A's!
+    driver
+        .session_start(
+            "img-129",
+            vec![image_user_message(&img_129, "describe".into())],
+            cfg,
+        )
+        .unwrap();
+    assert_eq!(
+        driver.state.inner.vision.encoder_forward_calls() - calls_base,
+        129
+    );
+    assert_eq!(driver.state.inner.vision.cache_len(), 128);
+    assert!(
+        !driver
+            .state
+            .inner
+            .vision
+            .has_cached(&(0, digests_b[0], grid)),
+        "true LRU must evict Conv B's oldest untouched image on 129th insert"
+    );
+    for (idx, d) in digests_a.iter().enumerate() {
+        assert!(
+            driver.state.inner.vision.has_cached(&(0, *d, grid)),
+            "refreshed Conv A image {idx} must remain hot in LRU after 129th insert"
+        );
+    }
+    for (idx, d) in digests_b.iter().enumerate().skip(1) {
+        assert!(
+            driver.state.inner.vision.has_cached(&(0, *d, grid)),
+            "Conv B image {idx} must remain cached after only 1 eviction"
+        );
+    }
+    assert!(
+        driver
+            .state
+            .inner
+            .vision
+            .has_cached(&(0, digest_129[0], grid)),
+        "129th image must be cached"
+    );
+}
+
+/// L2 Live continuation at 64 images:
+/// Turn 1 (`session_start`, 64 distinct images) populates 64 `media_digests`
+/// and reports `cached_media_digest_limit().max_images == 64`; after deleting
+/// `mmproj` and dropping ViT, Turn 2 (`session_continue`, text follow-up)
+/// routes to `TurnPath::Paged` with `is_delta == true`, runs 0 new ViT calls,
+/// and matches a cold 64-image run bit-for-bit in output and next-step logits.
+#[test]
+fn l2_live_continuation_64_images_skips_vit_and_matches_cold_parity() {
+    use mlx_core::engine::hybrid_scheduler::HybridSchedulerBackend;
+
+    let _host = memory::scoped_fixture_host();
+    let imgs = distinct_32x32_pngs(64, 10_000);
+    let cfg = ChatConfig {
+        max_new_tokens: Some(4),
+        temperature: Some(0.0),
+        reuse_cache: Some(true),
+        ..Default::default()
+    };
+    let cancelled = Arc::new(AtomicBool::new(false));
+
+    let (_dir, mmproj_path, _, mut inner) =
+        build_multimodal_inner_with_context("l2-64-live", true, 8192);
+    let turn1 = session_start(
+        &mut inner,
+        vec![images_user_message(&imgs, "describe".into())],
+        cfg.clone(),
+        &cancelled,
+    )
+    .expect("64-image Turn 1 session_start must succeed");
+    assert_eq!(inner.vision.encoder_forward_calls(), 64);
+    assert_eq!(
+        inner.decoder.media_digests.len(),
+        64,
+        "Turn 1 must record all 64 media_digests on the live decoder"
+    );
+    let live_seq = inner.active_seq.unwrap_or(0);
+    let limits = inner
+        .cached_media_digest_limit(Some(live_seq), true, false, 0)
+        .expect("live 64-image owner must expose cached_media_digest_limit");
+    assert_eq!(limits.max_images, 64);
+    let turn1_history = inner.cached_token_history().to_vec();
+    let turn1_digests = inner.decoder.media_digests.clone();
+
+    let make_turn2_msgs = || {
+        vec![
+            images_user_message(&imgs, "describe".into()),
+            text_message("assistant", turn1.text.clone()),
+            text_message("user", "followup t15 t16 t17".into()),
+        ]
+    };
+
+    // Verify Turn 2 admission resolves to live delta `TurnPath::Paged` without images.
+    let admitted = admit_paged_turn(
+        &mut inner,
+        make_turn2_msgs(),
+        cfg.clone(),
+        TurnKind::Continue,
+        false,
+    )
+    .unwrap();
+    assert!(
+        admitted.plan.is_delta,
+        "64-image Turn 2 follow-up must admit as a live delta continuation"
+    );
+    assert_eq!(
+        admitted.plan.path(),
+        TurnPath::Paged,
+        "64-image Turn 2 follow-up must route to TurnPath::Paged"
+    );
+    assert!(admitted.images.is_empty());
+    assert!(admitted.tokens.starts_with(&turn1_history));
+
+    // Delete `mmproj` and drop ViT encoder + cache before Turn 2.
+    fs::write(&mmproj_path, b"").unwrap();
+    fs::remove_file(&mmproj_path).unwrap();
+    inner.vision.drop_encoder_and_cache_for_test();
+    assert!(inner.vision.encoder().is_none());
+
+    let turn2 = session_continue(&mut inner, make_turn2_msgs(), cfg.clone(), &cancelled)
+        .expect("64-image live session_continue must succeed without mmproj or ViT");
+    assert!(
+        inner.vision.encoder().is_none(),
+        "live 64-image continuation must never load ViT"
+    );
+    assert_eq!(
+        inner.vision.encoder_forward_calls(),
+        64,
+        "live 64-image continuation must perform 0 new ViT calls"
+    );
+    assert_eq!(inner.decoder.media_digests, turn1_digests);
+    assert!(turn2.cached_tokens as usize >= turn1_history.len());
+    let warm_next_logits = super::f32s(&inner.decoder.step(6).unwrap());
+
+    // Cold reference for Turn 2 on a fresh model.
+    let (_cold_dir, _, _, mut cold) = build_multimodal_inner_with_context("l2-64-cold", true, 8192);
+    let cold_turn2 = session_start(&mut cold, make_turn2_msgs(), cfg, &cancelled).unwrap();
+    let cold_next_logits = super::f32s(&cold.decoder.step(6).unwrap());
+    assert_eq!(turn2.text, cold_turn2.text);
+    assert_eq!(turn2.raw_text, cold_turn2.raw_text);
+    assert_eq!(
+        warm_next_logits, cold_next_logits,
+        "live 64-image continuation next-step logits must match cold bit-for-bit"
+    );
+}
+
+/// L3 Full RAM prefix hit + concurrent scheduled admission at 64 images:
+/// Turn 1 publishes a covering media replay cell past `last_image_end`; after
+/// releasing the owner, deleting `mmproj`, and dropping ViT + `vision.cache`,
+/// a fresh-owner 64-image Turn 2 runs concurrently with an active text lane
+/// (`may_admit_cached_media == true`, `cached_tokens >= last_image_end`,
+/// `max_batch_occupancy >= 2`, `vision.encoder().is_none()`, 0 new ViT calls)
+/// and matches the exclusive cold oracle bit-for-bit.
+#[test]
+fn l3_ram_prefix_64_images_concurrent_scheduled_admission_zero_vit() {
+    use mlx_core::engine::hybrid_scheduler::HybridSchedulerBackend;
+
+    let _host = memory::scoped_fixture_host();
+    let imgs = distinct_32x32_pngs(64, 20_000);
+    let (_, raw_digests) = mlx_core::engine::cache::compute_image_cache_keys(&imgs);
+    let cfg = ChatConfig {
+        max_new_tokens: Some(8),
+        temperature: Some(0.0),
+        reuse_cache: Some(true),
+        ..Default::default()
+    };
+    let make_turn1 = || {
+        vec![
+            images_user_message(&imgs, "describe".into()),
+            text_message("assistant", long_user_prompt_text()),
+            text_message("user", "t10 t11 t12".into()),
+        ]
+    };
+
+    let (_dir, mmproj_path, _, inner) =
+        build_multimodal_inner_with_context("l3-64-ram-conc", true, 8192);
+    let mut driver = MultimodalDriver::new(inner);
+    driver.disable_decode_share();
+
+    let mut t1 = driver.enqueue_stream_start("img64-1", make_turn1(), cfg.clone());
+    driver.drive_streams(&mut [&mut t1]);
+    let t1_done = t1.done().clone();
+    assert_eq!(t1_done.cached_tokens, Some(0));
+    assert_eq!(driver.state.inner.vision.encoder_forward_calls(), 64);
+
+    // Compute exact `last_image_end` for Turn 1's 64 images.
+    let admitted1 = admit_paged_turn(
+        &mut driver.state.inner,
+        make_turn1(),
+        cfg.clone(),
+        TurnKind::Start,
+        true,
+    )
+    .unwrap();
+    let (_, spec1) = media::plan_cached_media_prefix(&admitted1.tokens, &admitted1.images).unwrap();
+    assert_eq!(spec1.digests.len(), 64);
+    let last_image_end = spec1.last_image_end;
+    assert!(last_image_end >= 4096);
+
+    // Release Turn 1 owner, delete `mmproj`, drop encoder and clear `vision.cache`.
+    driver.release_owner("img64-1");
+    fs::write(&mmproj_path, b"").unwrap();
+    fs::remove_file(&mmproj_path).unwrap();
+    driver.state.inner.vision.drop_encoder_and_cache_for_test();
+    assert!(driver.state.inner.vision.encoder().is_none());
+    assert!(
+        driver
+            .state
+            .inner
+            .may_admit_cached_media(None, false, 0, &raw_digests),
+        "64-image RAM prefix must pass may_admit_cached_media with vision.cache cleared"
+    );
+    let limits = driver
+        .state
+        .inner
+        .cached_media_digest_limit(None, false, false, 0)
+        .expect("RAM 64-image prefix must report cached_media_digest_limit");
+    assert_eq!(limits.max_images, 64);
+    assert_eq!(
+        limits.max_total_bytes,
+        super::media::IMAGE_LIMITS.max_total_encoded_bytes
+    );
+
+    let make_turn2 = || {
+        vec![
+            images_user_message(&imgs, "describe".into()),
+            text_message("assistant", long_user_prompt_text()),
+            text_message("user", "t10 t11 t12".into()),
+            text_message("assistant", t1_done.text.clone()),
+            text_message("user", "followup t20 t21 t22 t23 t24".into()),
+        ]
+    };
+
+    // Exclusive cold oracle for Turn 2.
+    let (_ref_dir, _, _, ref_inner) =
+        build_multimodal_inner_with_context("l3-64-ram-ref", true, 8192);
+    let mut ref_driver = MultimodalDriver::new(ref_inner);
+    ref_driver.state.set_enabled_for_test(false);
+    let mut ref_t2 = ref_driver.enqueue_stream_start("ref-64", make_turn2(), cfg.clone());
+    ref_driver.drive_streams(&mut [&mut ref_t2]);
+    let ref_done = ref_t2.done().clone();
+
+    // Reset validation counter before Turn 2: warm 64-image scheduled cache hit
+    // must run ZERO full pixel decodes on the model thread alongside active text lanes.
+    driver
+        .state
+        .inner
+        .vision
+        .reset_full_image_validations_for_test();
+
+    // Run fresh-owner 64-image Turn 2 concurrently with an active text lane.
+    let mut t2 = driver.enqueue_stream_start("img64-2", make_turn2(), cfg.clone());
+    let mut peer = driver.enqueue_stream_start(
+        "text-peer-64",
+        vec![text_message("user", "t15 t16 t17 t18 t19 t20".into())],
+        ChatConfig {
+            max_new_tokens: Some(32),
+            ..cfg
+        },
+    );
+    let peak_running = driver.drive_streams(&mut [&mut t2, &mut peer]);
+    let t2_done = t2.done().clone();
+
+    assert_eq!(
+        driver.state.inner.vision.full_image_validations(),
+        0,
+        "warm 64-image scheduled cache hit must perform ZERO synchronous pixel decodes"
+    );
+
+    assert!(
+        driver.state.max_batch_occupancy_for_test() >= 2 && peak_running >= 2,
+        "cached 64-image Turn 2 must decode concurrently with active text lane (max_batch_occupancy={}, peak_running={peak_running})",
+        driver.state.max_batch_occupancy_for_test()
+    );
+    assert!(
+        t2.snaps
+            .iter()
+            .all(|s| s.slot_reason.as_deref() != Some("exclusive")),
+        "cached 64-image Turn 2 must never enter exclusive drain: {:?}",
+        t2.snaps
+    );
+    assert!(
+        t2_done.cached_tokens.unwrap_or(0) as usize >= last_image_end,
+        "Turn 2 cached_tokens ({:?}) must cover last_image_end ({last_image_end})",
+        t2_done.cached_tokens
+    );
+    assert!(
+        driver.state.inner.vision.encoder().is_none(),
+        "cached 64-image Turn 2 must skip Vision::load"
+    );
+    assert_eq!(
+        driver.state.inner.vision.encoder_forward_calls(),
+        64,
+        "cached 64-image Turn 2 must perform 0 new ViT forward calls"
+    );
+    assert_eq!(t2_done.text, ref_done.text);
+    assert_eq!(t2_done.raw_text, ref_done.raw_text);
+    assert_eq!(t2_done.prompt_tokens, ref_done.prompt_tokens);
+    assert_eq!(t2_done.prompt_parts, ref_done.prompt_parts);
+    assert!(peer.done().num_tokens.unwrap_or(0) > 0);
+}
+
+/// L3+L1 Partial-image RAM prefix bridge at 64 images with 32 tail images (> 16):
+/// Seeds a 64-image Turn 1 that publishes a rolling RAM checkpoint covering the
+/// first 32 images while keeping all 32 tail images (`> 16`) in `vision.cache`.
+/// After releasing the owner, deleting `mmproj`, and dropping the ViT encoder
+/// (keeping `vision.cache`), a branched 64-image Turn 2 resumes from the
+/// ~32-image partial RAM checkpoint and bridges all 32 tail images concurrently
+/// with an active text lane (`vision_cache_covers_from == true`,
+/// `max_batch_occupancy >= 2`, `vision.encoder().is_none()`, 0 new ViT calls,
+/// bit-exact prefill logits and output parity vs cold).
+#[test]
+fn l3_l1_partial_image_ram_prefix_bridge_64_images_32_tail_concurrent() {
+    use mlx_core::engine::backend::PagedBackend;
+    use mlx_core::engine::hybrid_scheduler::{CachedMediaPrefixOutcome, HybridSchedulerBackend};
+
+    let _host = memory::scoped_fixture_host();
+    let imgs = distinct_32x32_pngs(64, 30_000);
+    let cfg = ChatConfig {
+        max_new_tokens: Some(8),
+        temperature: Some(0.0),
+        reuse_cache: Some(true),
+        ..Default::default()
+    };
+    let make_turn1 = || {
+        vec![
+            images_user_message(&imgs[..32], "describe".into()),
+            text_message("assistant", long_user_prompt_text()),
+            images_user_message(&imgs[32..], "t10 t11 t12".into()),
+            text_message("assistant", long_user_prompt_text()),
+            text_message("user", "t14 t15 t16".into()),
+        ]
+    };
+    // Diverges right after the first assistant reply (strictly past the ~2080
+    // rolling checkpoint covering `imgs[..32]`), while reusing all 32 tail
+    // images `imgs[32..]` from `vision.cache`.
+    let make_turn2 = || {
+        vec![
+            images_user_message(&imgs[..32], "describe".into()),
+            text_message("assistant", long_user_prompt_text()),
+            images_user_message(&imgs[32..], "t20 t21 t22".into()),
+            text_message("assistant", long_user_prompt_text()),
+            text_message("user", "t24 t25 t26".into()),
+        ]
+    };
+
+    let build_bridge_inner = |name: &str| {
+        let (dir, mmproj, model_cfg, mut inner) =
+            build_multimodal_inner_with_context(name, true, 8192);
+        inner.decoder.prefill_window_pin = Some(512);
+        inner.decoder.refresh_prefill_window();
+        inner.prefix_states.interval = 2048;
+        (dir, mmproj, model_cfg, inner)
+    };
+
+    // 1. Primary 4-lane scheduler: Turn 1 (64 images) publishes rolling checkpoint
+    //    covering the first ~31 images + full replay covering all 64.
+    let (_dir, mmproj_path, _, inner) = build_bridge_inner("l3-l1-64-partial");
+    let mut driver = MultimodalDriver::new(inner);
+    driver.disable_decode_share();
+    let mut t1 = driver.enqueue_stream_start("p64-seed", make_turn1(), cfg.clone());
+    driver.drive_streams(&mut [&mut t1]);
+    assert_eq!(t1.done().cached_tokens, Some(0));
+    assert_eq!(driver.state.inner.vision.encoder_forward_calls(), 64);
+    assert_eq!(driver.state.inner.vision.cache_len(), 64);
+
+    let (partial_depth, partial_covered_images) = driver
+        .state
+        .inner
+        .prefix_states
+        .store
+        .entries()
+        .find_map(|entry| {
+            let cell = entry.ram()?;
+            (cell.is_media() && cell.media_digests.len() >= 30 && cell.media_digests.len() < 48)
+                .then_some((entry.depth(), cell.media_digests.len()))
+        })
+        .expect("Turn 1 must publish a RAM checkpoint covering the first ~32 images");
+    assert!(
+        (30..=32).contains(&partial_covered_images),
+        "expected ~32 covered images at partial_depth={partial_depth}, got {partial_covered_images}"
+    );
+
+    // Release owner, delete `mmproj`, and drop ViT encoder (keeping `vision.cache`).
+    driver.release_owner("p64-seed");
+    fs::write(&mmproj_path, b"").unwrap();
+    fs::remove_file(&mmproj_path).unwrap();
+    driver.state.inner.vision.drop_encoder_for_test();
+    assert!(driver.state.inner.vision.encoder().is_none());
+
+    // Confirm Turn 2 has >16 tail images (~32-33) after `partial_depth` and `vision_cache_covers_from == true`.
+    let admitted2_probe = admit_paged_turn(
+        &mut driver.state.inner,
+        make_turn2(),
+        cfg.clone(),
+        TurnKind::Start,
+        true,
+    )
+    .unwrap();
+    let (_, spec2) =
+        media::plan_cached_media_prefix(&admitted2_probe.tokens, &admitted2_probe.images).unwrap();
+    let tail_images = spec2
+        .image_runs
+        .iter()
+        .filter(|&&(_, run_end)| run_end > partial_depth)
+        .count();
+    assert!(
+        tail_images >= 32,
+        "branched 64-image Turn 2 must leave >= 32 tail images (> 16) past partial_depth={partial_depth}, got {tail_images}"
+    );
+    assert!(
+        driver
+            .state
+            .inner
+            .vision_cache_covers_from(&spec2, partial_depth, 0),
+        "vision_cache_covers_from must return true for all 32 tail images"
+    );
+
+    // 2. Direct bit-exact prefill logits check vs cold 64-image Turn 2.
+    {
+        let (_c_dir, _, _, mut cold_inner) = build_bridge_inner("l3-l1-64-logits-cold");
+        let (cold_cached, cold_logits) =
+            prefill_multimodal_logits(&mut cold_inner, 1, make_turn2(), true);
+        assert_eq!(cold_cached, 0);
+
+        let (_w_dir, w_mmproj, _, mut warm_inner) = build_bridge_inner("l3-l1-64-logits-warm");
+        let (w_cached1, _) = prefill_multimodal_logits(&mut warm_inner, 1, make_turn1(), true);
+        assert_eq!(w_cached1, 0);
+        warm_inner.finalize_paged_turn(true, 0);
+        warm_inner.release_scheduled_cache(1).unwrap();
+        warm_inner.release_scheduled_recurrent_for(1);
+        fs::write(&w_mmproj, b"").unwrap();
+        fs::remove_file(&w_mmproj).unwrap();
+        warm_inner.vision.drop_encoder_for_test();
+        assert_eq!(warm_inner.vision.encoder_forward_calls(), 64);
+
+        let mut admitted = admit_paged_turn(
+            &mut warm_inner,
+            make_turn2(),
+            cfg.clone(),
+            TurnKind::Start,
+            true,
+        )
+        .unwrap();
+        assert!(
+            warm_inner
+                .try_prepare_cached_media_turn(2, &mut admitted, true)
+                .unwrap(),
+            "branched 64-image Turn 2 must prepare via partial RAM checkpoint + vision.cache"
+        );
+        let outcome = warm_inner
+            .prepare_cached_media_prefix(2, &admitted.tokens, &[], true, 0, 32, true)
+            .unwrap();
+        let prefix = match outcome {
+            CachedMediaPrefixOutcome::Admission(
+                mlx_core::engine::hybrid_scheduler::ScheduledPrefixAdmission::Ready(p),
+            ) => p,
+            _ => panic!("expected Ready prefix for 64-image partial bridge"),
+        };
+        assert_eq!(prefix.cached, partial_depth);
+        assert!(warm_inner.vision.encoder().is_none());
+        assert_eq!(warm_inner.vision.encoder_forward_calls(), 64);
+
+        let warm_logits = super::f32s(
+            &warm_inner
+                .paged_prefill(
+                    &admitted.tokens[prefix.cached..],
+                    &prefix,
+                    Stream::generation(),
+                )
+                .unwrap(),
+        );
+        assert_eq!(
+            warm_logits, cold_logits,
+            "64-image partial-bridge prefill logits must be bit-exact vs cold"
+        );
+        assert!(warm_inner.decoder.positions.is_empty());
+        assert!(
+            warm_inner
+                .media_specs
+                .get(&2)
+                .is_some_and(|s| s.cached_features.is_empty())
+        );
+        warm_inner.finalize_paged_turn(true, 0);
+        warm_inner.scheduled_turn_closed(2);
+    }
+
+    // 3. Exclusive cold oracle for Turn 2 end-to-end text.
+    let (_ref_dir, _, _, ref_inner) = build_bridge_inner("l3-l1-64-ref");
+    let mut ref_driver = MultimodalDriver::new(ref_inner);
+    ref_driver.state.set_enabled_for_test(false);
+    let mut ref_t2 = ref_driver.enqueue_stream_start("ref-p64", make_turn2(), cfg.clone());
+    ref_driver.drive_streams(&mut [&mut ref_t2]);
+    let ref_done = ref_t2.done().clone();
+
+    // 4. End-to-end concurrent scheduled run alongside active text peers:
+    //    `peer_prefill` runs concurrently while Turn 2 prefills its ~33-image
+    //    (~2,200-token) tail, and once Turn 2 enters `"decode"` (if `peer_prefill`
+    //    finished during the multi-pass prefill), `peer_decode` joins so both
+    //    lanes share batched decode waves (`max_batch_occupancy >= 2`).
+    driver
+        .state
+        .inner
+        .vision
+        .reset_full_image_validations_for_test();
+    let mut t2 = driver.enqueue_stream_start("p64-branch", make_turn2(), cfg.clone());
+    let mut peer_prefill = driver.enqueue_stream_start(
+        "p64-text-peer-1",
+        vec![text_message("user", "t15 t16 t17 t18 t19 t20".into())],
+        ChatConfig {
+            max_new_tokens: Some(12),
+            ..cfg.clone()
+        },
+    );
+    let mut peer_decode: Option<StreamCapture> = None;
+    let mut peak_running = 0usize;
+    for _ in 0..4096 {
+        let t2_done_now = t2.poll();
+        let p1_done_now = peer_prefill.poll();
+        let p2_done_now = peer_decode.as_mut().is_none_or(StreamCapture::poll);
+        if t2_done_now && p1_done_now && p2_done_now {
+            break;
+        }
+        if !t2_done_now {
+            let snap = t2.progress.snapshot();
+            if snap.phase == "decode" && peer_decode.is_none() && p1_done_now {
+                peer_decode = Some(driver.enqueue_stream_start(
+                    "p64-text-peer-2",
+                    vec![text_message("user", "t15 t16 t17 t18 t19 t20".into())],
+                    ChatConfig {
+                        max_new_tokens: Some(12),
+                        ..cfg.clone()
+                    },
+                ));
+            }
+            t2.snaps.push(snap);
+        }
+        assert!(matches!(
+            driver.state.drive(&mut driver.receiver),
+            mlx_core::model_thread::LoopControl::Continue
+        ));
+        peak_running = peak_running.max(driver.state.running_len_for_test());
+    }
+    assert!(
+        t2.done.is_some()
+            && peer_prefill.done.is_some()
+            && peer_decode.as_ref().is_none_or(|p| p.done.is_some()),
+        "64-image partial-bridge streams must finish within drive budget"
+    );
+    let t2_done = t2.done().clone();
+
+    assert!(
+        driver.state.max_batch_occupancy_for_test() >= 2 && peak_running >= 2,
+        "64-image partial-bridge Turn 2 must decode concurrently with active text lane (max_batch_occupancy={}, peak_running={peak_running})",
+        driver.state.max_batch_occupancy_for_test()
+    );
+    assert!(
+        t2.snaps
+            .iter()
+            .all(|s| s.slot_reason.as_deref() != Some("exclusive")),
+        "64-image partial-bridge Turn 2 must never enter exclusive drain: {:?}",
+        t2.snaps
+    );
+    assert!(driver.state.inner.vision.encoder().is_none());
+    assert_eq!(
+        driver.state.inner.vision.full_image_validations(),
+        0,
+        "warm 64-image partial-bridge scheduled hit must perform ZERO synchronous pixel decodes"
+    );
+    assert_eq!(
+        driver.state.inner.vision.encoder_forward_calls(),
+        64,
+        "64-image partial-bridge Turn 2 must perform 0 new ViT calls"
+    );
+    assert_eq!(t2_done.cached_tokens, Some(partial_depth as u32));
+    assert_eq!(t2_done.text, ref_done.text);
+    assert_eq!(t2_done.raw_text, ref_done.raw_text);
+    assert_eq!(t2_done.prompt_tokens, ref_done.prompt_tokens);
+    assert_eq!(t2_done.prompt_parts, ref_done.prompt_parts);
+    assert!(peer_prefill.done().num_tokens.unwrap_or(0) > 0);
+    if let Some(p2) = &peer_decode {
+        assert!(p2.done().num_tokens.unwrap_or(0) > 0);
+    }
+}
+
+/// L4 Prefix disk save + fresh-process adoption + disk restore at 64 images:
+/// Turn 1 (64 distinct images) persists to `prefix_disk` (`durable >= 1`), a
+/// fresh process reopens the same `Root` (`adopted >= 1`), `mmproj` is deleted,
+/// and Turn 2 restores all 64 `media_digests` + KV/recurrent state from SSD
+/// with `disk_restored >= 1`, `vision.encoder().is_none()`,
+/// `encoder_forward_calls == 0`, and bit-exact prefill + decode logits vs cold.
+#[test]
+fn l4_prefix_disk_64_images_save_adopt_and_restore_zero_vit_cold_parity() {
+    use super::prefix_disk_tests::{Root, on_disk, settle};
+    use mlx_core::engine::backend::PagedBackend;
+
+    let _host = memory::scoped_fixture_host();
+    let imgs = distinct_32x32_pngs(64, 40_000);
+    let make_turn1 = || {
+        vec![
+            images_user_message(&imgs, "describe".into()),
+            text_message("assistant", long_user_prompt_text()),
+            text_message("user", "t10 t11 t12".into()),
+        ]
+    };
+    let make_turn2 = || {
+        vec![
+            images_user_message(&imgs, "describe".into()),
+            text_message("assistant", long_user_prompt_text()),
+            text_message("user", "t10 t11 t12".into()),
+            text_message("assistant", "t13 t14 t15 t16 t17".into()),
+            text_message(
+                "user",
+                "followup t20 t21 t22 t23 t24 t25 t26 t27 t28 t29 t30 t31 t32".into(),
+            ),
+        ]
+    };
+
+    // Cold Turn 2 oracle.
+    let (_cold_dir, _, _, mut cold) =
+        build_multimodal_inner_with_context("l4-64-disk-cold", true, 8192);
+    let (cold_cached2, cold_logits2) = prefill_multimodal_logits(&mut cold, 1, make_turn2(), true);
+    assert_eq!(cold_cached2, 0);
+    let step_tok = cold_logits2
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1))
+        .unwrap()
+        .0 as u32;
+    let cold_decode_logits = super::f32s(&cold.decoder.step(step_tok).unwrap());
+
+    // Process 1: save 64-image replay state to `prefix_disk`.
+    let root = Root::new();
+    let (first_dir, first_mmproj, _, first_raw) =
+        build_multimodal_inner_with_context("l4-64-disk-restart", true, 8192);
+    let (want_depth, want_delta, want_digests, want_media_len, first_vis_id, first_vis_fp) = {
+        let mut first = on_disk(first_raw, &root);
+        let (cached1, _) = prefill_multimodal_logits(&mut first, 1, make_turn1(), true);
+        assert_eq!(cached1, 0);
+        assert_eq!(first.vision.encoder_forward_calls(), 64);
+        first.finalize_paged_turn(true, 0);
+        settle(&mut first);
+        assert!(
+            first.telemetry.durable.load(Ordering::Relaxed) >= 1,
+            "64-image replay cell must land durably on prefix_disk"
+        );
+        let entry = first
+            .prefix_states
+            .store
+            .entries()
+            .filter(|e| prefix_state::durable(e))
+            .max_by_key(|e| e.depth())
+            .expect("durable 64-image replay entry must exist");
+        let cell = entry.ram().expect("RAM copy before restart");
+        assert!(cell.is_media());
+        assert_eq!(
+            cell.media_digests.len(),
+            64,
+            "durable prefix_disk cell must carry all 64 media_digests"
+        );
+        (
+            entry.depth(),
+            cell.rope_delta,
+            cell.media_digests.clone(),
+            cell.media_prompt_len,
+            first.vision.identity().map(str::to_owned),
+            first.vision.fingerprint(),
+        )
+    };
+
+    // Process 2: reopen fresh model on the exact same directory + `Root`, adopt,
+    // delete `mmproj`, and restore 64-image Turn 2 with zero ViT loads.
+    let (_, restart_raw) = open_multimodal_inner_at_with_tokenizer(&first_dir.0, true, true);
+    assert_eq!(restart_raw.vision.identity(), first_vis_id.as_deref());
+    assert_eq!(restart_raw.vision.fingerprint(), first_vis_fp);
+    let mut restarted = on_disk(restart_raw, &root);
+    assert!(
+        restarted.telemetry.adopted.load(Ordering::Relaxed) >= 1,
+        "fresh process must adopt durable 64-image state from prefix_disk"
+    );
+    let adopted_entry = restarted
+        .prefix_states
+        .store
+        .entries()
+        .find(|e| e.depth() == want_depth)
+        .expect("restarted model must adopt durable 64-image state at replay depth");
+    assert!(adopted_entry.ram().is_none());
+    assert!(prefix_state::durable(adopted_entry));
+
+    fs::write(&first_mmproj, b"").unwrap();
+    fs::remove_file(&first_mmproj).unwrap();
+
+    let (restart_cached, restart_logits2) =
+        prefill_multimodal_logits(&mut restarted, 1, make_turn2(), true);
+    assert_eq!(restart_cached, want_depth);
+    assert!(
+        restarted.telemetry.disk_restored.load(Ordering::Relaxed) >= 1,
+        "Turn 2 must restore 64-image state from prefix_disk"
+    );
+    assert!(
+        restarted.vision.encoder().is_none(),
+        "SSD-restored 64-image Turn 2 must never load ViT"
+    );
+    assert_eq!(
+        restarted.vision.encoder_forward_calls(),
+        0,
+        "fresh-process SSD restore must execute 0 ViT forward calls"
+    );
+    assert_eq!(restarted.decoder.media_digests.len(), 64);
+    assert_eq!(restarted.decoder.media_digests, want_digests);
+    assert_eq!(restarted.decoder.rope_delta, want_delta);
+    assert_eq!(restarted.decoder.media_prompt_len, want_media_len);
+
+    let restart_decode_logits = super::f32s(&restarted.decoder.step(step_tok).unwrap());
+    assert_eq!(
+        restart_logits2, cold_logits2,
+        "SSD-restored 64-image Turn 2 prefill logits must match cold bit-for-bit"
+    );
+    assert_eq!(
+        restart_decode_logits, cold_decode_logits,
+        "SSD-restored 64-image Turn 2 decode logits must match cold bit-for-bit"
+    );
+}
+
+/// Codex R1 regression covering:
+/// 1. `Vision` validated-digest LRU skips redundant pixel decodes on `run_media_owned`
+///    (63 already-validated + 1 new => `full_image_validations == 1`), still rejects
+///    corrupt/truncated payloads on fresh digests with `image_processing_error:`,
+///    and aborts promptly mid-validation when cancelled.
+/// 2. Aggregate encoded-byte budget (`128 MiB`) rejects over-aggregate turns
+///    (`5 × 26 MiB = 130 MiB`) BEFORE copying in `admit_paged_turn` and
+///    `expanded_prompt_token_count`, and skips SHA-256 hashing on the scheduler
+///    (`cached_media_digest_limit().max_total_bytes == 128 MiB`,
+///    `image_digest_computes_for_test() == 0`).
+#[test]
+fn codex_r1_validated_digest_cache_cancellation_and_aggregate_byte_budget() {
+    use mlx_core::engine::hybrid_scheduler::HybridSchedulerBackend;
+
+    let _host = memory::scoped_fixture_host();
+    assert_eq!(media::IMAGE_LIMITS.max_total_encoded_bytes, 128 << 20);
+
+    let cfg = ChatConfig {
+        max_new_tokens: Some(1),
+        temperature: Some(0.0),
+        reuse_cache: Some(true),
+        ..Default::default()
+    };
+
+    // 1. Validated-digest LRU skip (63 old + 1 new => 1 full validation) and
+    //    corrupt/truncated payload rejection on a fresh digest.
+    {
+        let imgs_65 = distinct_32x32_pngs(65, 50_000);
+        let (_dir, _, _, inner) = build_multimodal_inner_with_context("r1-val-cache", true, 8192);
+        let mut driver = MultimodalDriver::new(inner);
+
+        driver
+            .session_start(
+                "r1-seed-64",
+                vec![images_user_message(&imgs_65[..64], "describe".into())],
+                cfg.clone(),
+            )
+            .unwrap();
+        assert_eq!(driver.state.inner.vision.full_image_validations(), 64);
+        driver.release_owner("r1-seed-64");
+
+        // 63 already-validated images + 1 new image (65th) on a distinct prompt
+        // prefix (forcing `run_media_owned`): must validate ONLY the 1 new image.
+        driver
+            .state
+            .inner
+            .vision
+            .reset_full_image_validations_for_test();
+        let mut mixed_64: Vec<Vec<u8>> = imgs_65[..63].to_vec();
+        mixed_64.push(imgs_65[64].clone());
+        driver
+            .session_start(
+                "r1-mixed-64",
+                vec![images_user_message(&mixed_64, "followup".into())],
+                cfg.clone(),
+            )
+            .unwrap();
+        assert_eq!(
+            driver.state.inner.vision.full_image_validations(),
+            1,
+            "run_media_owned must skip re-validating the 63 already-validated digests and validate only the 1 new image"
+        );
+        driver.release_owner("r1-mixed-64");
+
+        // Truncated PNG (valid IHDR header passes `IMAGE_LIMITS.validate`, but
+        // truncated IDAT fails full `validate_image_bytes_slice` pixel decode)
+        // on a fresh digest must still be rejected with `image_processing_error:`.
+        driver
+            .state
+            .inner
+            .vision
+            .reset_full_image_validations_for_test();
+        let fresh_png = distinct_32x32_png(59_999);
+        let truncated_png = fresh_png[..fresh_png.len() / 2].to_vec();
+        let corrupt_err = driver
+            .session_start(
+                "r1-corrupt",
+                vec![image_user_message(&truncated_png, "describe".into())],
+                cfg.clone(),
+            )
+            .expect_err("truncated PNG on a fresh digest must fail full image validation");
+        assert!(
+            corrupt_err.reason.contains("image_processing_error:"),
+            "expected image_processing_error for truncated PNG, got: {}",
+            corrupt_err.reason
+        );
+        assert_eq!(
+            driver.state.inner.vision.full_image_validations(),
+            0,
+            "failing validation must not record or count as validated"
+        );
+    }
+
+    // 2. Mid-validation cancellation in `run_media_owned` aborts promptly on
+    //    64 fresh unvalidated images instead of decoding all 64.
+    {
+        let fresh_64 = distinct_32x32_pngs(64, 60_000);
+        let (_dir, _, _, mut inner) =
+            build_multimodal_inner_with_context("r1-cancel-val", true, 8192);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        // Check #1 at entry, #2..#4 before images 0..2 -> trips cancel flag on
+        // check #4, then check #5 before image 3 aborts after only 3 validations.
+        let _trip = decoder::trip_cancel_after_checks(4);
+        let cancel_err = session_start(
+            &mut inner,
+            vec![images_user_message(&fresh_64, "describe".into())],
+            cfg.clone(),
+            &cancelled,
+        )
+        .expect_err("mid-validation cancel must abort 64-image run_media_owned promptly");
+        assert!(
+            cancel_err.reason.contains("cancelled"),
+            "expected cancelled error, got: {}",
+            cancel_err.reason
+        );
+        assert_eq!(
+            inner.vision.full_image_validations(),
+            3,
+            "mid-validation cancel must abort after 3 images instead of validating all 64"
+        );
+        assert_eq!(inner.vision.encoder_forward_calls(), 0);
+    }
+
+    // 3. Aggregate encoded-byte cap (`128 MiB`): `5 × 26 MiB = 130 MiB` (each
+    //    individually `<= 32 MiB`) is rejected BEFORE copying in `admit_paged_turn`
+    //    and `expanded_prompt_token_count`, and skips SHA-256 hashing on the
+    //    scheduler (`max_total_bytes == 128 MiB`, `image_digest_computes == 0`).
+    {
+        let per_img_len = 26 << 20; // 26 MiB <= 32 MiB per-image limit
+        assert!(per_img_len <= media::IMAGE_LIMITS.max_encoded_bytes);
+        assert!(5 * per_img_len > media::IMAGE_LIMITS.max_total_encoded_bytes);
+        let make_over_agg_msgs = || -> Vec<ChatMessage> {
+            vec![ChatMessage {
+                role: "user".into(),
+                content: "describe".into(),
+                tool_calls: None,
+                tool_call_id: None,
+                is_error: None,
+                reasoning_content: None,
+                thinking_enabled: None,
+                images: Some((0..5).map(|_| vec![0u8; per_img_len].into()).collect()),
+                audio: None,
+            }]
+        };
+
+        let (_dir, _, _, mut inner) = build_multimodal_inner_with_context("r1-agg-cap", true, 8192);
+        Arc::make_mut(&mut inner.decoder.config).eos_token_id = 63;
+        inner.defaults.eos_token_ids.clear();
+
+        // 3a. `admit_paged_turn` rejects over-aggregate payload before copying.
+        let admit_err = admit_paged_turn(
+            &mut inner,
+            make_over_agg_msgs(),
+            cfg.clone(),
+            TurnKind::Start,
+            false,
+        )
+        .err()
+        .expect("admit_paged_turn must reject 130 MiB aggregate payload before copying");
+        assert!(
+            admit_err.reason.contains("image_processing_error:")
+                && admit_err
+                    .reason
+                    .contains("total image payload exceeds the encoded byte budget"),
+            "unexpected admit_paged_turn aggregate error: {}",
+            admit_err.reason
+        );
+
+        // 3b. `expanded_prompt_token_count` rejects over-aggregate payload before copying.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut tokens_5 = vec![0u32, 3u32, 5u32];
+        for _ in 0..5 {
+            tokens_5.extend_from_slice(&[62u32, IMAGE_TOKEN_ID as u32, 63u32]);
+        }
+        tokens_5.extend_from_slice(&[1u32, 0u32, 4u32]);
+        let exp_err = rt
+            .block_on(mlx_core::vision::qwen::prompt::expanded_prompt_token_count(
+                Some(Arc::new(media::image_processor())),
+                2,
+                napi::bindgen_prelude::Uint32Array::new(tokens_5),
+                make_over_agg_msgs(),
+                Some(media::IMAGE_LIMITS),
+            ))
+            .expect_err(
+                "expanded_prompt_token_count must reject 130 MiB aggregate payload before copying",
+            );
+        assert!(
+            exp_err.reason.contains("image_processing_error:")
+                && exp_err
+                    .reason
+                    .contains("total image payload exceeds the encoded byte budget"),
+            "unexpected expanded_prompt_token_count aggregate error: {}",
+            exp_err.reason
+        );
+
+        // 3c. Scheduler advertises `max_total_bytes == 128 MiB` and skips SHA-256
+        //     hashing (`image_digest_computes_for_test() == 0`) for a 130 MiB turn.
+        let mut driver = MultimodalDriver::new(inner);
+        let red_png = distinct_32x32_png(70_000);
+        driver
+            .session_start(
+                "r1-agg-seed",
+                vec![
+                    image_user_message(&red_png, "describe".into()),
+                    text_message("assistant", long_user_prompt_text()),
+                    text_message("user", "t10 t11 t12".into()),
+                ],
+                cfg.clone(),
+            )
+            .unwrap();
+        driver.release_owner("r1-agg-seed");
+
+        let limits = driver
+            .state
+            .inner
+            .cached_media_digest_limit(None, false, false, 0)
+            .expect("warm RAM media prefix must advertise CachedMediaDigestLimits");
+        assert_eq!(
+            limits.max_total_bytes,
+            media::IMAGE_LIMITS.max_total_encoded_bytes
+        );
+
+        let text_cfg = ChatConfig {
+            max_new_tokens: Some(20),
+            temperature: Some(0.0),
+            reuse_cache: Some(true),
+            ..Default::default()
+        };
+        let mut lanes: Vec<StreamCapture> = (0..super::LANES)
+            .map(|i| {
+                driver.enqueue_stream_start(
+                    &format!("r1-agg-lane-{i}"),
+                    vec![text_message(
+                        "user",
+                        format!("t{} t{} t{}", 10 + i, 11 + i, 12 + i),
+                    )],
+                    ChatConfig {
+                        cache_salt: Some(format!("r1-agg-lane-salt-{i}")),
+                        ..text_cfg.clone()
+                    },
+                )
+            })
+            .collect();
+        for _ in 0..8 {
+            let _ = driver.state.drive(&mut driver.receiver);
+            if driver.state.running_len_for_test() == super::LANES {
+                break;
+            }
+        }
+        assert_eq!(driver.state.running_len_for_test(), super::LANES);
+        assert_eq!(driver.state.image_digest_computes_for_test(), 0);
+
+        let mut agg_req = driver.enqueue_stream_start("r1-over-agg", make_over_agg_msgs(), cfg);
+        assert!(matches!(
+            driver.state.drive(&mut driver.receiver),
+            mlx_core::model_thread::LoopControl::Continue
+        ));
+        assert_eq!(
+            driver.state.image_digest_computes_for_test(),
+            0,
+            "aggregate-oversized turn (> 128 MiB) must skip SHA-256 hashing completely"
+        );
+        let snap = agg_req.progress.snapshot();
+        assert_eq!(snap.phase, "slot");
+        assert_eq!(snap.slot_reason.as_deref(), Some("exclusive"));
+
+        let mut agg_err = None;
+        for _ in 0..512 {
+            let _ = driver.state.drive(&mut driver.receiver);
+            let lanes_done = lanes.iter_mut().all(StreamCapture::poll);
+            if agg_err.is_none() {
+                agg_err = agg_req.poll_err();
+            }
+            if lanes_done && agg_err.is_some() {
+                break;
+            }
+        }
+        let err = agg_err.expect("aggregate-oversized turn must fail with budget error");
+        assert!(
+            err.reason.contains("image_processing_error:")
+                && err
+                    .reason
+                    .contains("total image payload exceeds the encoded byte budget"),
+            "expected canonical aggregate encoded-byte error, got: {}",
+            err.reason
+        );
+        assert_eq!(
+            driver.state.image_digest_computes_for_test(),
+            0,
+            "aggregate-oversized turn must NEVER be SHA-256 hashed"
+        );
+    }
+}
+
+/// Codex R2 regression covering all 3 findings:
+/// 1. Over-context 64-image requests (and unsupported formats like BMP) fail
+///    fast on header checks BEFORE SHA-256 hashing or full pixel decoding
+///    (`full_image_validations() == 0`, `encoder_forward_calls() == 0`).
+/// 2. Live 64-image follow-ups AND fresh-owner RAM prefix hits still admit
+///    concurrently alongside active text lanes even after global
+///    `validated_digests` LRU eviction (`clear_validated_digests_for_test`),
+///    performing 0 full validations and 0 ViT calls.
+/// 3. `Vision::cache` enforces `max_cache_bytes` via `MxArray::nbytes()`,
+///    never exceeds `max_cache_bytes` under tight caps or oversized entries,
+///    and resets `cache_bytes() == 0` on `clear_cache()`.
+#[test]
+fn codex_r2_over_context_zero_decode_live_followup_after_val_eviction_and_cache_byte_cap() {
+    let _host = memory::scoped_fixture_host();
+    let cfg = ChatConfig {
+        max_new_tokens: Some(8),
+        temperature: Some(0.0),
+        reuse_cache: Some(true),
+        ..Default::default()
+    };
+
+    // 1. Over-context 64-image request fails fast with 0 full pixel decodes & 0 ViT calls;
+    //    unsupported BMP format also fails on header check with 0 full pixel decodes.
+    {
+        let imgs_64 = distinct_32x32_pngs(64, 80_000);
+        let (_dir, _, _, inner) = build_multimodal_inner_with_context("r2-over-ctx", true, 256);
+        let mut driver = MultimodalDriver::new(inner);
+
+        let err = driver
+            .session_start(
+                "r2-over-ctx-64",
+                vec![images_user_message(&imgs_64, "describe".into())],
+                cfg.clone(),
+            )
+            .expect_err("64-image turn on 256-token context must fail context_output_budget");
+        assert!(
+            err.reason.contains("context") || err.reason.contains("exceeds"),
+            "expected context-window rejection, got: {}",
+            err.reason
+        );
+        assert_eq!(
+            driver.state.inner.vision.full_image_validations(),
+            0,
+            "over-context 64-image turn must fail BEFORE any full pixel decode"
+        );
+        assert_eq!(driver.state.inner.vision.encoder_forward_calls(), 0);
+
+        // Valid 1x1 24-bit BMP rejected by header format allowlist before pixel decode.
+        let bmp_bytes: Vec<u8> = vec![
+            0x42, 0x4d, 0x3a, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x36, 0x00, 0x00, 0x00,
+            0x28, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00,
+            0x18, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0x00,
+            0x00, 0x00,
+        ];
+        let bmp_err = driver
+            .session_start(
+                "r2-bmp",
+                vec![image_user_message(&bmp_bytes, "describe".into())],
+                cfg.clone(),
+            )
+            .expect_err("BMP payload must be rejected by header format allowlist");
+        assert!(
+            bmp_err.reason.contains("image_processing_error:"),
+            "expected image_processing_error for BMP, got: {}",
+            bmp_err.reason
+        );
+        assert_eq!(driver.state.inner.vision.full_image_validations(), 0);
+        assert_eq!(driver.state.inner.vision.encoder_forward_calls(), 0);
+    }
+
+    // 2. Live 64-image follow-up AND fresh-owner RAM prefix hit run concurrently
+    //    alongside active text lanes even after `validated_digests` LRU eviction.
+    {
+        let imgs = distinct_32x32_pngs(64, 81_000);
+        let (_, digests) = mlx_core::engine::cache::compute_image_cache_keys(&imgs);
+        let (_dir, mmproj_path, _, inner) =
+            build_multimodal_inner_with_context("r2-val-evict-conc", true, 8192);
+        let mut driver = MultimodalDriver::new(inner);
+        driver.disable_decode_share();
+
+        // 2a. Live 64-image owner (`SessionStart`), then flush `validated_digests` + drop ViT.
+        let make_turn1 = || {
+            vec![
+                images_user_message(&imgs, "describe".into()),
+                text_message("assistant", long_user_prompt_text()),
+                text_message("user", "t10 t11 t12".into()),
+            ]
+        };
+        let t1 = driver
+            .session_start(
+                "r2-live-64",
+                make_turn1(),
+                ChatConfig {
+                    max_new_tokens: Some(4),
+                    ..cfg.clone()
+                },
+            )
+            .unwrap();
+        assert_eq!(driver.state.inner.vision.encoder_forward_calls(), 64);
+        assert_eq!(driver.state.inner.vision.full_image_validations(), 64);
+
+        // Simulate 512+ unrelated images evicting all entries from `validated_digests`,
+        // delete `mmproj`, and drop ViT encoder + cache.
+        driver.state.inner.vision.clear_validated_digests_for_test();
+        driver
+            .state
+            .inner
+            .vision
+            .reset_full_image_validations_for_test();
+        fs::write(&mmproj_path, b"").unwrap();
+        fs::remove_file(&mmproj_path).unwrap();
+        driver.state.inner.vision.drop_encoder_and_cache_for_test();
+        assert!(
+            digests
+                .iter()
+                .all(|d| !driver.state.inner.vision.is_digest_validated(d)),
+            "validated_digests must be empty before testing post-eviction follow-up"
+        );
+
+        let make_cont_msgs = || {
+            let mut msgs = make_turn1();
+            msgs.push(text_message("assistant", t1.text.clone()));
+            msgs.push(text_message("user", "followup t15 t16 t17".into()));
+            msgs
+        };
+        let mut cont = driver.enqueue_stream_continue("r2-live-64", make_cont_msgs(), cfg.clone());
+        let mut peer1 = driver.enqueue_stream_start(
+            "r2-peer-live",
+            vec![text_message("user", "t20 t21 t22 t23 t24".into())],
+            ChatConfig {
+                max_new_tokens: Some(24),
+                ..cfg.clone()
+            },
+        );
+        let peak_live = driver.drive_streams(&mut [&mut cont, &mut peer1]);
+        assert!(
+            driver.state.max_batch_occupancy_for_test() >= 2 && peak_live >= 2,
+            "live 64-image follow-up after validated_digests eviction must run concurrently (max_batch={}, peak={peak_live})",
+            driver.state.max_batch_occupancy_for_test()
+        );
+        assert!(
+            cont.snaps
+                .iter()
+                .all(|s| s.slot_reason.as_deref() != Some("exclusive")),
+            "live 64-image follow-up must never wait on exclusive drain after validated_digests eviction: {:?}",
+            cont.snaps
+        );
+        assert_eq!(driver.state.inner.vision.full_image_validations(), 0);
+        assert!(driver.state.inner.vision.encoder().is_none());
+        assert_eq!(driver.state.inner.vision.encoder_forward_calls(), 64);
+
+        // 2b. Fresh-owner RAM prefix hit after `validated_digests` eviction ALSO runs
+        //     concurrently with zero full validations and re-records the digests.
+        driver.release_owner("r2-live-64");
+        driver.state.inner.vision.clear_validated_digests_for_test();
+        driver
+            .state
+            .inner
+            .vision
+            .reset_full_image_validations_for_test();
+        let mut ram_turn = driver.enqueue_stream_start("r2-ram-64", make_cont_msgs(), cfg.clone());
+        let mut peer2 = driver.enqueue_stream_start(
+            "r2-peer-ram",
+            vec![text_message("user", "t14 t15 t16 t17 t18".into())],
+            ChatConfig {
+                max_new_tokens: Some(24),
+                ..cfg.clone()
+            },
+        );
+        let peak_ram = driver.drive_streams(&mut [&mut ram_turn, &mut peer2]);
+        assert!(
+            driver.state.max_batch_occupancy_for_test() >= 2 && peak_ram >= 2,
+            "fresh-owner 64-image RAM prefix hit after validated_digests eviction must run concurrently (max_batch={}, peak={peak_ram})",
+            driver.state.max_batch_occupancy_for_test()
+        );
+        assert!(
+            ram_turn
+                .snaps
+                .iter()
+                .all(|s| s.slot_reason.as_deref() != Some("exclusive")),
+            "fresh-owner 64-image RAM hit must never enter exclusive drain: {:?}",
+            ram_turn.snaps
+        );
+        assert_eq!(driver.state.inner.vision.full_image_validations(), 0);
+        assert!(driver.state.inner.vision.encoder().is_none());
+        assert_eq!(driver.state.inner.vision.encoder_forward_calls(), 64);
+        assert!(
+            digests
+                .iter()
+                .all(|d| driver.state.inner.vision.is_digest_validated(d)),
+            "confirmed scheduled cached-media hit must re-record digests in validated_digests"
+        );
+    }
+
+    // 3. `Vision::cache` byte-cap enforcement and `clear_cache()` reset.
+    {
+        let imgs_12 = distinct_32x32_pngs(12, 82_000);
+        let (_, digests_12) = mlx_core::engine::cache::compute_image_cache_keys(&imgs_12);
+        let (grids_12, _) = media::image_processor()
+            .plan_grids_and_token_counts(&imgs_12.iter().map(Vec::as_slice).collect::<Vec<_>>(), 2)
+            .unwrap();
+        let (_dir, _, model_cfg, inner) =
+            build_multimodal_inner_with_context("r2-cache-bytes", true, 8192);
+        assert_eq!(
+            inner.vision.max_cache_bytes(),
+            media::vision_feature_cache_budget_bytes(&model_cfg) as usize
+        );
+        assert_eq!(inner.vision.cache_bytes(), 0);
+
+        let mut driver = MultimodalDriver::new(inner);
+        let short_cfg = ChatConfig {
+            max_new_tokens: Some(1),
+            ..cfg
+        };
+
+        // Encode 1 image to measure exact BF16 feature byte size (`64 * 32 * 2 = 4096 B`).
+        driver
+            .session_start(
+                "r2-cap-probe",
+                vec![image_user_message(&imgs_12[0], "describe".into())],
+                short_cfg.clone(),
+            )
+            .unwrap();
+        let per_entry = driver.state.inner.vision.cache_bytes();
+        assert_eq!(per_entry, 64 * model_cfg.hidden_size * 2);
+        driver.release_owner("r2-cap-probe");
+        driver.state.inner.vision.clear_cache();
+        assert_eq!(driver.state.inner.vision.cache_bytes(), 0);
+        assert_eq!(driver.state.inner.vision.cache_len(), 0);
+
+        // Tight byte cap holding at most 3 entries: encoding 10 distinct images must
+        // evict the oldest 7 by bytes while keeping the newest 3.
+        let tight_cap = per_entry * 3;
+        driver
+            .state
+            .inner
+            .vision
+            .set_max_cache_bytes_for_test(tight_cap);
+        driver
+            .session_start(
+                "r2-cap-10",
+                vec![images_user_message(&imgs_12[..10], "describe".into())],
+                short_cfg.clone(),
+            )
+            .unwrap();
+        driver.release_owner("r2-cap-10");
+        assert!(
+            driver.state.inner.vision.cache_bytes() <= tight_cap,
+            "vision cache bytes ({}) must never exceed max_cache_bytes ({tight_cap})",
+            driver.state.inner.vision.cache_bytes()
+        );
+        assert_eq!(driver.state.inner.vision.cache_bytes(), tight_cap);
+        assert_eq!(driver.state.inner.vision.cache_len(), 3);
+        for i in 0..7 {
+            assert!(
+                !driver
+                    .state
+                    .inner
+                    .vision
+                    .has_cached(&(0, digests_12[i], grids_12[i])),
+                "image {i} must have been evicted under 3-entry byte cap"
+            );
+        }
+        for i in 7..10 {
+            assert!(
+                driver
+                    .state
+                    .inner
+                    .vision
+                    .has_cached(&(0, digests_12[i], grids_12[i])),
+                "recent image {i} must stay cached under 3-entry byte cap"
+            );
+        }
+
+        // Byte cap smaller than a single entry evicts everything and refuses to cache
+        // oversized entries (`cache_bytes == 0 <= max_cache_bytes`).
+        driver
+            .state
+            .inner
+            .vision
+            .set_max_cache_bytes_for_test(per_entry - 1);
+        assert_eq!(driver.state.inner.vision.cache_bytes(), 0);
+        assert_eq!(driver.state.inner.vision.cache_len(), 0);
+        driver
+            .session_start(
+                "r2-cap-too-small",
+                vec![image_user_message(&imgs_12[10], "describe".into())],
+                short_cfg.clone(),
+            )
+            .unwrap();
+        driver.release_owner("r2-cap-too-small");
+        assert_eq!(driver.state.inner.vision.cache_bytes(), 0);
+        assert_eq!(driver.state.inner.vision.cache_len(), 0);
+
+        // Restoring budget caches cleanly and `clear_cache()` resets `cache_bytes` to 0.
+        driver
+            .state
+            .inner
+            .vision
+            .set_max_cache_bytes_for_test(per_entry * 4);
+        driver
+            .session_start(
+                "r2-cap-clear",
+                vec![images_user_message(&imgs_12[10..12], "followup".into())],
+                short_cfg,
+            )
+            .unwrap();
+        assert_eq!(driver.state.inner.vision.cache_bytes(), per_entry * 2);
+        driver.state.inner.vision.clear_cache();
+        assert_eq!(driver.state.inner.vision.cache_bytes(), 0);
+        assert_eq!(driver.state.inner.vision.cache_len(), 0);
+    }
+}
+
+/// Codex R3 regression covering:
+/// 1. Aggregate decoded-pixel budget (`max_total_pixels = 256 Mi-pixels`):
+///    17 highly-compressed 4096×4096 solid-color PNGs (each `== 16 MP`,
+///    count `17 <= 64`, total encoded bytes `<< 128 MiB`, total pixels
+///    `17 × 16 MP > 256 Mi-pixels`) are rejected from headers alone in
+///    `IMAGE_LIMITS.validate`, `expanded_prompt_token_count`, and
+///    `run_media_owned` with `image_processing_error:` (`total image pixel area
+///    exceeds the pixel budget`), `full_image_validations() == 0`, and
+///    `encoder_forward_calls() == 0` (while 16 copies `== 256 Mi-pixels` pass
+///    header planning).
+/// 2. Cold media prefill uses bounded chunk-by-chunk splicing
+///    (`splice_media_slice_embeddings`) returning `Ok(None)` on pure-text chunks
+///    and clearing `encoded_features` + `decoder.positions` once prefill passes
+///    `last_image_end` / `index_clear_row`.
+#[test]
+fn codex_r3_aggregate_pixel_budget_header_rejection_and_bounded_cold_splicer() {
+    let _host = memory::scoped_fixture_host();
+    assert_eq!(media::IMAGE_LIMITS.max_total_pixels, 256 << 20);
+
+    // 1. 17 × 4096×4096 solid-color PNGs: individually <= 16 MP, tiny encoded bytes,
+    //    count <= 64, but aggregate pixels = 17 × 16 MP > 256 Mi-pixels.
+    let big_png = encode_solid_png(4096, 4096, [12, 34, 56]);
+    assert!(big_png.len() * 17 < media::IMAGE_LIMITS.max_total_encoded_bytes);
+    let imgs_16 = vec![big_png.clone(); 16];
+    let imgs_17 = vec![big_png; 17];
+
+    media::IMAGE_LIMITS
+        .validate(&imgs_16)
+        .expect("16 × 16 MP == 256 Mi-pixels must pass IMAGE_LIMITS.validate");
+    let val_err = media::IMAGE_LIMITS
+        .validate(&imgs_17)
+        .expect_err("17 × 16 MP > 256 Mi-pixels must fail IMAGE_LIMITS.validate");
+    assert!(
+        val_err.reason.contains("image_processing_error:")
+            && val_err
+                .reason
+                .contains("total image pixel area exceeds the pixel budget"),
+        "unexpected IMAGE_LIMITS total-pixel error: {}",
+        val_err.reason
+    );
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let make_tokens = |n: usize| {
+        let mut t = vec![0u32, 3u32, 5u32];
+        for _ in 0..n {
+            t.extend_from_slice(&[62u32, IMAGE_TOKEN_ID as u32, 63u32]);
+        }
+        t.extend_from_slice(&[1u32, 0u32, 4u32]);
+        t
+    };
+    let expanded_16 = rt
+        .block_on(mlx_core::vision::qwen::prompt::expanded_prompt_token_count(
+            Some(Arc::new(media::image_processor())),
+            2,
+            napi::bindgen_prelude::Uint32Array::new(make_tokens(16)),
+            vec![images_user_message(&imgs_16, "describe".into())],
+            Some(media::IMAGE_LIMITS),
+        ))
+        .expect("expanded_prompt_token_count must accept 16 × 16 MP == 256 Mi-pixels");
+    assert!(expanded_16 > 16 * 64);
+
+    let exp_err = rt
+        .block_on(mlx_core::vision::qwen::prompt::expanded_prompt_token_count(
+            Some(Arc::new(media::image_processor())),
+            2,
+            napi::bindgen_prelude::Uint32Array::new(make_tokens(17)),
+            vec![images_user_message(&imgs_17, "describe".into())],
+            Some(media::IMAGE_LIMITS),
+        ))
+        .expect_err("expanded_prompt_token_count must reject 17 × 16 MP > 256 Mi-pixels");
+    assert!(
+        exp_err.reason.contains("image_processing_error:")
+            && exp_err
+                .reason
+                .contains("total image pixel area exceeds the pixel budget"),
+        "unexpected expanded_prompt_token_count total-pixel error: {}",
+        exp_err.reason
+    );
+
+    let (_dir, _, _, inner) = build_multimodal_inner_with_context("r3-total-pixels", true, 8192);
+    let mut driver = MultimodalDriver::new(inner);
+    let cfg = ChatConfig {
+        max_new_tokens: Some(1),
+        temperature: Some(0.0),
+        reuse_cache: Some(true),
+        ..Default::default()
+    };
+    let run_err = driver
+        .session_start(
+            "r3-17x16mp",
+            vec![images_user_message(&imgs_17, "describe".into())],
+            cfg,
+        )
+        .expect_err("run_media_owned must reject 17 × 16 MP from headers alone");
+    assert!(
+        run_err.reason.contains("image_processing_error:")
+            && run_err
+                .reason
+                .contains("total image pixel area exceeds the pixel budget"),
+        "unexpected run_media_owned total-pixel error: {}",
+        run_err.reason
+    );
+    assert_eq!(
+        driver.state.inner.vision.full_image_validations(),
+        0,
+        "aggregate-pixel bomb must fail from headers with ZERO full pixel decodes"
+    );
+    assert_eq!(driver.state.inner.vision.encoder_forward_calls(), 0);
+
+    // 2. Shared chunk splicer returns Ok(None) on pure-text chunks with zero extra buffer.
+    let (_dir2, _, _, mut inner2) = build_multimodal_inner_with_context("r3-splicer", true, 8192);
+    let text_chunk = [5u32, 8u32, 9u32, 10u32];
+    let runs = [(10usize, 74usize)];
+    let empty_feats: Vec<Option<MxArray>> = vec![None];
+    assert!(
+        media::splice_media_slice_embeddings(
+            &mut inner2.decoder,
+            &text_chunk,
+            &runs,
+            &empty_feats,
+            0
+        )
+        .unwrap()
+        .is_none(),
+        "pure-text chunk strictly before image run must return Ok(None) with zero embedding allocation"
+    );
+    assert!(
+        media::splice_media_slice_embeddings(
+            &mut inner2.decoder,
+            &text_chunk,
+            &runs,
+            &empty_feats,
+            74
+        )
+        .unwrap()
+        .is_none(),
+        "pure-text chunk strictly after image run must return Ok(None) with zero embedding allocation"
+    );
 }

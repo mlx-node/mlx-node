@@ -2176,9 +2176,9 @@ fn media_cell_format_v4_round_trip_and_header_validation() {
         assert_eq!(got.media_prompt_len, 80);
         assert!(record_bits(&got) == record_bits(&media_cell));
 
-        // Corrupt `digests_len` past MAX_MEDIA_DIGESTS (16) -> rejected.
+        // Corrupt `digests_len` past MAX_MEDIA_DIGESTS (64) -> rejected.
         let mut too_many = buf.clone();
-        too_many[38..42].copy_from_slice(&17u32.to_le_bytes());
+        too_many[38..42].copy_from_slice(&65u32.to_le_bytes());
         assert!(prefix_disk::decode_cell(&too_many, layers, lane_has_mtp, Vec::new()).is_none());
 
         // Corrupt `is_media = 0` while `rope_delta != 0` -> rejected.
@@ -2211,6 +2211,115 @@ fn media_cell_format_v4_round_trip_and_header_validation() {
     let span = memory::encoded_state_bytes(&inner.decoder.config, true) as usize;
     let mut buf = vec![0u8; span];
     assert!(!prefix_disk::encode_cell_into(&bad_media, &mut buf).unwrap());
+}
+
+/// 64 distinct image digests fit inside the v5 `STATE_HEADER_BYTES` span on
+/// both `lane_has_mtp = false` and `lane_has_mtp = true` lanes and round-trip
+/// bit-for-bit, whereas 65 digests are refused by both `encode_cell_into` and
+/// `PrefixCodec::state_matches_lane`.
+#[test]
+fn media_cell_64_digests_round_trip_and_65_refused() {
+    use mlx_core::disk_tier::prefix_disk::PrefixCodec;
+
+    let _host = memory::scoped_fixture_host();
+    let mut inner = reuse_inner();
+    turn(&mut inner, 1, &prompt(100, 1));
+    finish(&mut inner);
+    let text_cell = inner
+        .prefix_states
+        .store
+        .entries()
+        .find(|entry| entry.depth() == 96)
+        .and_then(|entry| entry.ram())
+        .unwrap();
+    let clone_layers = || {
+        text_cell
+            .layers
+            .iter()
+            .map(|layer| prefix_state::LayerCell {
+                conv: layer.conv.clone(),
+                recurrent: layer.recurrent.clone(),
+                ple_conv: layer.ple_conv.clone(),
+                index_blocks: layer.index_blocks,
+            })
+            .collect::<Vec<_>>()
+    };
+    let make_digests = |count: usize| -> Vec<media::MediaDigest> {
+        (0..count as u64)
+            .map(|i| {
+                [
+                    0x1000_0000_0000_0001u64.wrapping_add(i.wrapping_mul(0x9E37_79B9_7F4A_7C15)),
+                    0x2000_0000_0000_0002u64.wrapping_add(i.wrapping_mul(0xBF58_476D_1CE4_E5B9)),
+                    0x3000_0000_0000_0003u64.wrapping_add(i.wrapping_mul(0x94D0_49BB_1331_11EB)),
+                    0x4000_0000_0000_0004u64.wrapping_add(i),
+                ]
+            })
+            .collect()
+    };
+
+    let digests_64 = make_digests(64);
+    let cell_64 = prefix_state::Cell {
+        grid: text_cell.grid,
+        layers: clone_layers(),
+        draft: None,
+        is_media: true,
+        rope_delta: -1024,
+        media_digests: digests_64.clone(),
+        media_prompt_len: 4128,
+        media_splits_image: false,
+    };
+    let cell_65 = prefix_state::Cell {
+        grid: text_cell.grid,
+        layers: clone_layers(),
+        draft: None,
+        is_media: true,
+        rope_delta: -1024,
+        media_digests: make_digests(65),
+        media_prompt_len: 4192,
+        media_splits_image: false,
+    };
+    let layers = cell_64.layers.len();
+
+    for lane_has_mtp in [false, true] {
+        let span = memory::encoded_state_bytes(&inner.decoder.config, lane_has_mtp) as usize;
+        let codec = prefix_disk::Qwen4Codec::from_shape(&prefix_disk::LaneShape {
+            span: span as u64,
+            layers,
+            grid: cell_64.grid,
+            has_mtp: lane_has_mtp,
+        });
+        assert!(
+            codec.state_matches_lane(&cell_64, 96),
+            "64-digest media cell must match lane (has_mtp={lane_has_mtp})"
+        );
+        assert!(
+            prefix_disk::encoded_len(&cell_64) <= span,
+            "64-digest media cell ({} B) must fit inside v5 span ({span} B)",
+            prefix_disk::encoded_len(&cell_64)
+        );
+        let mut buf = vec![0u8; span];
+        assert!(prefix_disk::encode_cell_into(&cell_64, &mut buf).unwrap());
+        let got = prefix_disk::decode_cell(&buf, layers, lane_has_mtp, Vec::new()).unwrap();
+        assert!(got.is_media());
+        assert!(got.is_media);
+        assert!(got.draft.is_none());
+        assert_eq!(got.rope_delta, -1024);
+        assert_eq!(got.media_prompt_len, 4128);
+        assert_eq!(got.media_digests.len(), 64);
+        assert_eq!(got.media_digests, digests_64);
+        assert!(record_bits(&got) == record_bits(&cell_64));
+
+        // 65 digests must be refused by both `encode_cell_into` and `state_matches_lane`.
+        assert!(
+            !codec.state_matches_lane(&cell_65, 96),
+            "65-digest media cell must be refused by state_matches_lane (has_mtp={lane_has_mtp})"
+        );
+        let mut buf_65 = vec![0u8; span];
+        assert!(
+            !prefix_disk::encode_cell_into(&cell_65, &mut buf_65).unwrap(),
+            "65-digest media cell must be refused by encode_cell_into (has_mtp={lane_has_mtp})"
+        );
+    }
 }
 
 /// RAM eviction prefers durable (SSD-backed) entries over non-durable entries

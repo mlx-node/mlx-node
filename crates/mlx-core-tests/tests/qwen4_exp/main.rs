@@ -24,6 +24,8 @@ mod decoder {
         }
         mod tests;
         mod tree_metal {
+            #[cfg(target_os = "macos")]
+            mod deferred_tree_commit_tests;
             mod sparse_merge_tests;
         }
     }
@@ -32,6 +34,9 @@ mod decoder {
     }
     mod hyper {
         mod stage2b1_hyper_tests;
+    }
+    mod lanes {
+        mod verify_lanes_ple_tests;
     }
     mod ple {
         mod stage1d_ple_tests;
@@ -96,6 +101,10 @@ mod weights {
     }
     mod lookup {
         mod stage1d_lookup_tests;
+        mod tests;
+    }
+    #[cfg(unix)]
+    mod ple_pool {
         mod tests;
     }
     mod residency {

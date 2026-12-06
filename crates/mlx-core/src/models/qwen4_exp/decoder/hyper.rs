@@ -348,7 +348,7 @@ impl Decoder {
             prologue.normed
         } else if super::super::cuda_qwen4_fast_enabled()
             && c.hc_count == 4
-            && c.hidden_size == 2560
+            && matches!(c.hidden_size, 2048 | 2560)
             && x.dtype()? == DType::BFloat16
         {
             let w = self.dense(
@@ -385,52 +385,91 @@ impl Decoder {
         let mut gate_ready = false;
         let cuda_down = if super::super::cuda_qwen4_fast_enabled()
             && c.hc_count == 4
-            && c.hidden_size == 2560
-            && c.hc_lowrank == 320
-            && (rows <= 16 || rows >= 129)
+            && matches!((c.hidden_size, c.hc_lowrank), (2048, 256) | (2560, 320))
             && rows >= 1
             && n.dtype()? == DType::BFloat16
         {
-            if let Some(down_bank) = self.weights.resident_bank(&down_key)
-                && down_bank.mode == "affine"
-                && down_bank.bits == 8
-                && down_bank.group == 32
-                && (rows <= 16 || down_bank.q8_symmetric_128)
-                && let (Some(s_down), Some(b_down)) = (&down_bank.scales, &down_bank.biases)
-            {
-                let inj_bank = if inject {
-                    self.weights.resident_bank(&inj_key)
-                } else {
-                    None
-                };
-                let inj_w = match inj_bank.as_deref() {
-                    Some(bank) => Self::cuda_hc_inject_weight(bank)
-                        .unwrap_or(crate::kernels::qwen4::Qwen4HcInjectWeight::None),
-                    None => crate::kernels::qwen4::Qwen4HcInjectWeight::None,
-                };
-                let fused_inj = !matches!(inj_w, crate::kernels::qwen4::Qwen4HcInjectWeight::None);
-                if let Some((down_act, inj_out)) = crate::kernels::qwen4::hc_down_act_cuda(
-                    &n,
-                    &down_bank.values,
-                    s_down,
-                    b_down,
-                    inj_w,
-                )? {
-                    let gate = if inject {
-                        if fused_inj {
-                            gate_ready = true;
-                            inj_out
-                        } else {
-                            Some(self.linear_rows(
-                                &n,
-                                &format!("{hf}.block_inject_weight.weight"),
-                                &format!("{gg}_inject.weight"),
-                            )?)
-                        }
+            if let Some(down_bank) = self.weights.resident_bank(&down_key) {
+                if rows <= 16
+                    && let Some(w_down_bf16) = down_bank.bf16_matrix()?
+                {
+                    let inj_bank = if inject {
+                        self.weights.resident_bank(&inj_key)
                     } else {
                         None
                     };
-                    Some((down_act, gate))
+                    let inj_w = match inj_bank.as_deref().and_then(Self::cuda_hc_inject_weight) {
+                        Some(w @ crate::kernels::qwen4::Qwen4HcInjectWeight::DenseBf16(_))
+                        | Some(w @ crate::kernels::qwen4::Qwen4HcInjectWeight::DenseFp16(_))
+                        | Some(w @ crate::kernels::qwen4::Qwen4HcInjectWeight::DenseFp32(_)) => w,
+                        _ => crate::kernels::qwen4::Qwen4HcInjectWeight::None,
+                    };
+                    let fused_inj =
+                        !matches!(inj_w, crate::kernels::qwen4::Qwen4HcInjectWeight::None);
+                    if let Some((down_act, inj_out)) =
+                        crate::kernels::qwen4::hc_down_act_bf16_cuda(&n, w_down_bf16, inj_w)?
+                    {
+                        let gate = if inject {
+                            if fused_inj {
+                                gate_ready = true;
+                                inj_out
+                            } else {
+                                Some(self.linear_rows(
+                                    &n,
+                                    &format!("{hf}.block_inject_weight.weight"),
+                                    &format!("{gg}_inject.weight"),
+                                )?)
+                            }
+                        } else {
+                            None
+                        };
+                        Some((down_act, gate))
+                    } else {
+                        None
+                    }
+                } else if down_bank.mode == "affine"
+                    && down_bank.bits == 8
+                    && down_bank.group == 32
+                    && (rows <= 16 || (rows >= 129 && down_bank.q8_symmetric_128))
+                    && let (Some(s_down), Some(b_down)) = (&down_bank.scales, &down_bank.biases)
+                {
+                    let inj_bank = if inject {
+                        self.weights.resident_bank(&inj_key)
+                    } else {
+                        None
+                    };
+                    let inj_w = match inj_bank.as_deref() {
+                        Some(bank) => Self::cuda_hc_inject_weight(bank)
+                            .unwrap_or(crate::kernels::qwen4::Qwen4HcInjectWeight::None),
+                        None => crate::kernels::qwen4::Qwen4HcInjectWeight::None,
+                    };
+                    let fused_inj =
+                        !matches!(inj_w, crate::kernels::qwen4::Qwen4HcInjectWeight::None);
+                    if let Some((down_act, inj_out)) = crate::kernels::qwen4::hc_down_act_cuda(
+                        &n,
+                        &down_bank.values,
+                        s_down,
+                        b_down,
+                        inj_w,
+                    )? {
+                        let gate = if inject {
+                            if fused_inj {
+                                gate_ready = true;
+                                inj_out
+                            } else {
+                                Some(self.linear_rows(
+                                    &n,
+                                    &format!("{hf}.block_inject_weight.weight"),
+                                    &format!("{gg}_inject.weight"),
+                                )?)
+                            }
+                        } else {
+                            None
+                        };
+                        Some((down_act, gate))
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 }
@@ -537,27 +576,37 @@ impl Decoder {
         );
         let cuda_up = if super::super::cuda_qwen4_fast_enabled()
             && c.hc_count == 4
-            && c.hidden_size == 2560
-            && c.hc_lowrank == 320
+            && matches!((c.hidden_size, c.hc_lowrank), (2048, 256) | (2560, 320))
             && down.dtype()? == DType::BFloat16
             && n.dtype()? == DType::BFloat16
         {
-            if let Some(up_bank) = self.weights.resident_bank(&key)
-                && up_bank.mode == "affine"
-                && up_bank.bits == 8
-                && up_bank.group == 32
-                && let (Some(s_up), Some(b_up)) = (&up_bank.scales, &up_bank.biases)
-            {
-                if (1..=128).contains(&rows) {
-                    crate::kernels::qwen4::hc_up_mix_cuda(&down, &n, &up_bank.values, s_up, b_up)?
-                } else if rows > 128 && up_bank.q8_symmetric_128 {
-                    crate::kernels::qwen4::hc_up_mix_prefill_cuda(
-                        &down,
-                        &n,
-                        &up_bank.values,
-                        s_up,
-                        b_up,
-                    )?
+            if let Some(up_bank) = self.weights.resident_bank(&key) {
+                if let Some(w_up_bf16) = up_bank.bf16_matrix()? {
+                    crate::kernels::qwen4::hc_up_mix_bf16_cuda(&down, &n, w_up_bf16)?
+                } else if up_bank.mode == "affine"
+                    && up_bank.bits == 8
+                    && up_bank.group == 32
+                    && let (Some(s_up), Some(b_up)) = (&up_bank.scales, &up_bank.biases)
+                {
+                    if (1..=128).contains(&rows) {
+                        crate::kernels::qwen4::hc_up_mix_cuda(
+                            &down,
+                            &n,
+                            &up_bank.values,
+                            s_up,
+                            b_up,
+                        )?
+                    } else if rows > 128 && up_bank.q8_symmetric_128 {
+                        crate::kernels::qwen4::hc_up_mix_prefill_cuda(
+                            &down,
+                            &n,
+                            &up_bank.values,
+                            s_up,
+                            b_up,
+                        )?
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 }
@@ -584,7 +633,7 @@ impl Decoder {
             let up = self.weights.linear(&key, &down)?;
             if super::super::cuda_qwen4_fast_enabled()
                 && c.hc_count == 4
-                && c.hidden_size == 2560
+                && matches!(c.hidden_size, 2048 | 2560)
                 && up.dtype()? == DType::BFloat16
                 && n.dtype()? == DType::BFloat16
                 && let Some(out) = crate::kernels::qwen4::prefill_hc_mix_cuda(&up, &n)?
@@ -699,7 +748,7 @@ impl Decoder {
     ) -> Result<(MxArray, Option<MxArray>)> {
         if normalize
             && super::super::cuda_qwen4_fast_enabled()
-            && self.config.hidden_size == 2560
+            && matches!(self.config.hidden_size, 2048 | 2560)
             && self.config.hc_count == 4
             && x.dtype()? == DType::BFloat16
         {
@@ -743,7 +792,7 @@ impl Decoder {
             && y.dtype()? == DType::BFloat16
             && g.dtype()? == DType::BFloat16
             && x.ndim()? >= 2
-            && x.shape_at(x.ndim()? - 1)? == 10240
+            && matches!(x.shape_at(x.ndim()? - 1)?, 8192 | 10240)
             && let Some(out) = crate::kernels::qwen4::inject_only_cuda(x, y, g)?
         {
             return Ok(out);
@@ -777,7 +826,7 @@ impl Decoder {
         if super::super::cuda_qwen4_fast_enabled()
             && (2..=16).contains(&rows)
             && c.hc_count == 4
-            && c.hidden_size == 2560
+            && matches!(c.hidden_size, 2048 | 2560)
             && x.dtype()? == DType::BFloat16
         {
             return self.hyper_with_norm(x, hf, gg, inject, normed);

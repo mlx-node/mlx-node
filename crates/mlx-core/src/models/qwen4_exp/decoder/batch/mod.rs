@@ -237,6 +237,7 @@ impl Decoder {
         tokens: i64,
     ) -> Result<Option<(Banks, MxArray, usize)>> {
         if (tokens >= 2 || self.device_routes.is_direct_identity())
+            && self.gguf()
             && self.weights.plan.direct
             && crate::engine::persistence::compiled_forward_backend_available()
         {
@@ -248,6 +249,67 @@ impl Decoder {
         Ok(None)
     }
 
+    /// Fallback routed MoE execution over a resident ModelOpt NVFP4 bank when
+    /// the CUDA `moe_nvfp4_cuda` fast path is unavailable (e.g. Metal / CPU or
+    /// `cuda_qwen4_fast_enabled() == false`).
+    fn nvfp4_resident_experts(
+        x: &MxArray,
+        selected: &MxArray,
+        scores: &MxArray,
+        bank: &super::super::weights::Nvfp4ExpertBank,
+        top: usize,
+    ) -> Result<MxArray> {
+        use crate::models::quantized_linear::QuantizedSwitchLinear;
+        let tokens = x.shape_at(1)?;
+        let h = x.shape_at(2)?;
+        let top_i64 = top as i64;
+        let rows = tokens * top_i64;
+        let x_rows = if tokens == 1 {
+            MxArray::tile(&x.reshape(&[1, 1, h])?, &[top as i32, 1, 1])?
+        } else {
+            let token_rows = MxArray::arange(0.0, tokens as f64, None, Some(DType::Int32))?
+                .reshape(&[tokens, 1])?
+                .broadcast_to(&[tokens, top_i64])?
+                .reshape(&[-1])?;
+            x.reshape(&[tokens, h])?
+                .take(&token_rows, 0)?
+                .reshape(&[rows, 1, h])?
+        };
+        let idx = selected.reshape(&[rows])?;
+        let gate_sl = QuantizedSwitchLinear::new(
+            bank.gate.weights.clone(),
+            bank.gate.scales.clone(),
+            None,
+            16,
+            4,
+            "nvfp4".to_string(),
+        )
+        .with_outer_scale(bank.gate.outer_scales.clone());
+        let up_sl = QuantizedSwitchLinear::new(
+            bank.up.weights.clone(),
+            bank.up.scales.clone(),
+            None,
+            16,
+            4,
+            "nvfp4".to_string(),
+        )
+        .with_outer_scale(bank.up.outer_scales.clone());
+        let down_sl = QuantizedSwitchLinear::new(
+            bank.down.weights.clone(),
+            bank.down.scales.clone(),
+            None,
+            16,
+            4,
+            "nvfp4".to_string(),
+        )
+        .with_outer_scale(bank.down.outer_scales.clone());
+        let g = gate_sl.forward(&x_rows, &idx, false)?;
+        let u = up_sl.forward(&x_rows, &idx, false)?;
+        let hidden = math::swiglu(&g, &u)?;
+        let out = down_sl.forward(&hidden, &idx, false)?.reshape(&[rows, h])?;
+        math::combine_expert_rows(&out, scores, None, top)
+    }
+
     pub(super) fn resident_experts(
         &mut self,
         x: &MxArray,
@@ -255,6 +317,16 @@ impl Decoder {
         scores: &MxArray,
         i: usize,
     ) -> Result<Option<MxArray>> {
+        if let Some(bank) = self.weights.nvfp4_bank(i) {
+            return Self::nvfp4_resident_experts(
+                x,
+                selected,
+                scores,
+                bank,
+                self.config.num_experts_per_tok,
+            )
+            .map(Some);
+        }
         let tokens = x.shape()?[1];
         let (banks, ids, experts) = if let Some(banks) = self.resident_banks(i) {
             (banks, selected.reshape(&[-1])?, self.config.num_experts)
@@ -856,6 +928,7 @@ impl Decoder {
         Ok(Some(out))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn attention_matrix_for_mlp_with_norm(
         &mut self,
         x: &MxArray,
@@ -864,11 +937,12 @@ impl Decoder {
         cache: &mut LayerCache,
         normalize: bool,
         attn_normed: Option<&MxArray>,
+        pending_ple: Option<&mut ple::PendingPleBatch>,
     ) -> Result<(MxArray, Option<MxArray>, Option<MxArray>)> {
         let base = self.history.len();
         let has_ple = self.config.ple_layer_ids.contains(&(i + 1));
         let x = if has_ple {
-            self.ple_apply(x, tokens, i, cache)?
+            self.ple_apply(x, tokens, i, cache, pending_ple)?
         } else {
             x.clone()
         };
@@ -997,15 +1071,34 @@ impl Decoder {
         } else {
             (a, b)
         };
+        let cuda_gdn_eligible = super::super::cuda_qwen4_fast_enabled()
+            && kd == 128
+            && vd == 128
+            && kh > 0
+            && nh > 0
+            && nh % kh == 0;
         let prepared = if ((self.gguf()
             && !super::super::cuda_qwen4_fast_enabled()
-            && c.gdn_metal_heads_supported())
-            || (super::super::cuda_qwen4_fast_enabled() && (kh, nh, kd, vd) == (16, 48, 128, 128)))
+            && c.gdn_metal_heads_supported()
+            && conv.dtype()? == DType::Float32)
+            || cuda_gdn_eligible)
             && c.linear_conv_kernel_dim == 4
             && qkv.dtype()? == DType::BFloat16
-            && conv.dtype()? == DType::Float32
         {
-            math::gdn_prepare(&qkv, &a_prep, &b_prep, &conv, &mut cache.conv, &scale, &dt)?
+            let conv_f32 = if conv.dtype()? == DType::Float32 {
+                conv.clone()
+            } else {
+                conv.astype(DType::Float32)?
+            };
+            math::gdn_prepare(
+                &qkv,
+                &a_prep,
+                &b_prep,
+                &conv_f32,
+                &mut cache.conv,
+                &scale,
+                &dt,
+            )?
         } else {
             None
         };
@@ -1140,21 +1233,31 @@ impl Decoder {
 
     /// Whether layer `i`'s prefill MLP should flush a mid-pass async graph barrier.
     ///
-    /// - CUDA direct prefill: every 6 layers to bound transient activation memory.
-    /// - Metal direct identity-ready prefill (`!direct_fill_pass`): relaxed
-    ///   memory-aware cadence (every 20 layers on >= 64 GiB unified memory,
-    ///   every 6 layers on < 64 GiB Macs), skipping the final layer (already
-    ///   flushed at the chunk barrier).
+    /// Always flushes right before a PLE layer (`ple_meta_for(i + 1).is_some()`,
+    /// e.g. Layer 0 before Layer 1 PLE) via non-blocking
+    /// `flush_graph_barrier_with_context` / `async_eval_arrays_with_context` so
+    /// Layer `i` executes on GPU in parallel while `PlePool` decodes Layer
+    /// `i + 1`'s PLE rows.
+    ///
+    /// - CUDA direct prefill: every 6 layers (plus before PLE layers) to bound
+    ///   transient activation memory.
+    /// - Metal direct identity-ready prefill (`!direct_fill_pass`): before PLE
+    ///   layers plus relaxed memory-aware cadence (every 20 layers on >= 64 GiB
+    ///   unified memory, every 6 layers on < 64 GiB Macs), skipping the final
+    ///   layer (already flushed at the chunk barrier).
     /// - Partial-slot / `DirectFill` / non-async prefill: preserves the existing
-    ///   `i = 0, 1, 4, 7, ...` overlap schedule.
-    fn prefill_should_submit_mlp(&self, i: usize) -> bool {
+    ///   `i = 0, 1, 4, 7, ...` overlap schedule (plus before any PLE layer).
+    pub fn prefill_should_submit_mlp(&self, i: usize) -> bool {
         if self.cuda_deferred_state() {
-            return (i + 1).is_multiple_of(6);
+            return (i + 1).is_multiple_of(6) || self.ple_meta_for(i + 1).is_some();
         }
         if self.device_routes.is_direct_identity() && !self.weights.direct_fill_pass() {
             let last_layer = i + 1 >= self.config.num_hidden_layers;
             if last_layer {
                 return false;
+            }
+            if self.ple_meta_for(i + 1).is_some() {
+                return true;
             }
             const LARGE_RAM_BYTES: u64 = 64 << 30;
             let cadence = if self
@@ -1169,7 +1272,10 @@ impl Decoder {
             };
             return (i + 1).is_multiple_of(cadence);
         }
-        !self.async_device_prefill() || i == 0 || (i >= 1 && (i - 1).is_multiple_of(3))
+        !self.async_device_prefill()
+            || i == 0
+            || (i >= 1 && (i - 1).is_multiple_of(3))
+            || self.ple_meta_for(i + 1).is_some()
     }
 
     pub(super) fn mlp_matrix_for_attention_next(
@@ -1530,6 +1636,7 @@ impl Decoder {
         {
             (banks, local, SlotFinish::Direct)
         } else if tokens == 1
+            && self.gguf()
             && self.weights.plan.direct
             && crate::engine::persistence::compiled_forward_backend_available()
             && let Some((banks, local)) = self.weights.device_expert_slots(i, selected)?
@@ -1713,14 +1820,14 @@ impl Decoder {
     }
 
     pub fn moe_batch(&mut self, x: &MxArray, i: usize) -> Result<MxArray> {
-        let (selected, scores) = self.route_window(x, i)?;
+        let (selected, scores, logits) = self.route_window_with_logits(x, i)?;
         if self.device_routes.is_active()
             && let Some(out) = self.tentative_prefill_moe_fused(x, &selected, &scores, i)?
         {
             return Ok(out);
         }
         if self.device_routes.is_off()
-            && let Some(out) = self.cuda_fused_moe(x, &selected, &scores, i)?
+            && let Some(out) = self.cuda_fused_moe(x, &selected, &scores, Some(&logits), i)?
         {
             return Ok(out);
         }
@@ -1754,6 +1861,17 @@ impl Decoder {
     /// Layer `i`'s router over the rows of `x`: each row's top experts
     /// `[1, T, top]` and their normalized scores `[1, T * top, 1]`.
     pub fn route_window(&mut self, x: &MxArray, i: usize) -> Result<(MxArray, MxArray)> {
+        let (selected, scores, _) = self.route_window_with_logits(x, i)?;
+        Ok((selected, scores))
+    }
+
+    /// Layer `i`'s router over the rows of `x`, also returning raw router logits
+    /// `[1, T, E]` for fused CUDA K-quant MoE dispatch.
+    fn route_window_with_logits(
+        &mut self,
+        x: &MxArray,
+        i: usize,
+    ) -> Result<(MxArray, MxArray, MxArray)> {
         let c = self.config.clone();
         let tokens = x.shape()?[1] as usize;
         let logits = self.linear(
@@ -1776,7 +1894,7 @@ impl Decoder {
             (selected, scores)
         };
         let scores = scores.reshape(&[1, (tokens * top) as i64, 1])?;
-        Ok((selected, scores))
+        Ok((selected, scores, logits))
     }
 
     /// The routed experts' weighted sum over the rows of `x` for the routes

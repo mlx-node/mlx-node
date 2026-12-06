@@ -1764,20 +1764,29 @@ struct PagedIndexerParams {
   float scale;
   uint32_t num_pages;
   uint32_t tg_threads;
+  uint32_t num_inline_tiles;
+  uint32_t _pad0;
+  uint32_t _pad1;
+  uint32_t _pad2;
+  uint32_t tile_spans[16];
 };
-static_assert(sizeof(PagedIndexerParams) == 48, "PagedIndexerParams ABI");
+static_assert(sizeof(PagedIndexerParams) == 128, "PagedIndexerParams ABI");
 
 class Qwen4PagedIndexerSelect final : public mlx::core::UnaryPrimitive {
 public:
-  Qwen4PagedIndexerSelect(mlx::core::Stream s, int topk, int max_blocks)
-      : UnaryPrimitive(s), topk_(topk), max_blocks_(max_blocks) {}
+  Qwen4PagedIndexerSelect(mlx::core::Stream s, int topk, int max_blocks,
+                          std::vector<uint32_t> inline_tiles = {},
+                          uint32_t max_span_len = 0u)
+      : UnaryPrimitive(s), topk_(topk), max_blocks_(max_blocks),
+        inline_tiles_(std::move(inline_tiles)), max_span_len_(max_span_len) {}
 
   DEFINE_NAME(Qwen4PagedIndexerSelect)
 
   bool is_equivalent(const mlx::core::Primitive &other) const override {
     if (typeid(*this) != typeid(other)) return false;
     const auto &o = static_cast<const Qwen4PagedIndexerSelect &>(other);
-    return topk_ == o.topk_ && max_blocks_ == o.max_blocks_;
+    return topk_ == o.topk_ && max_blocks_ == o.max_blocks_ &&
+           max_span_len_ == o.max_span_len_ && inline_tiles_ == o.inline_tiles_;
   }
 
   std::vector<Shape> output_shapes(const std::vector<array> &inputs) override {
@@ -1819,7 +1828,7 @@ public:
       const PagedIndexerParams params{
           total_rows, num_heads, head_dim, topk, max_blocks,
           max_pages_per_lane, index_rows_per_page, 1u, 0u,
-          scale, num_pages, tg_threads};
+          scale, num_pages, tg_threads, 0u, 0u, 0u, 0u, {}};
       enc.set_compute_pipeline_state(select_pipe);
       enc.set_input_array(dummy_scores, 0);
       enc.set_input_array(bound[4], 1);
@@ -1851,12 +1860,22 @@ public:
 
     for (uint32_t r0 = 0u; r0 < total_rows; r0 += tile_cap) {
       const uint32_t tile_rows = std::min(tile_cap, total_rows - r0);
-      const PagedIndexerParams params{
+      const bool use_inline =
+          !inline_tiles_.empty() && tile_rows == total_rows && r0 == 0u;
+      const bool use_nax = (score_nax_pipe != nullptr) &&
+          (use_inline ? (max_span_len_ >= 4u) : (tile_rows >= 4u));
+      PagedIndexerParams params{
           tile_rows, num_heads, head_dim, topk, max_blocks,
           max_pages_per_lane, index_rows_per_page, score_stride, r0,
-          scale, num_pages, tg_threads};
+          scale, num_pages, tg_threads,
+          (use_nax && use_inline) ? static_cast<uint32_t>(inline_tiles_.size()) : 0u,
+          0u, 0u, 0u, {}};
+      if (use_nax && use_inline) {
+        for (size_t i = 0; i < inline_tiles_.size(); ++i) {
+          params.tile_spans[i] = inline_tiles_[i];
+        }
+      }
 
-      const bool use_nax = (score_nax_pipe != nullptr) && (tile_rows >= 4u);
       enc.set_compute_pipeline_state(use_nax ? score_nax_pipe : score_simd_pipe);
       enc.set_input_array(bound[0], 0);
       enc.set_input_array_with_budget(bound[1], 1, 0); // zero-charge paged plane
@@ -1865,7 +1884,10 @@ public:
       enc.set_input_array(bound[4], 4);
       enc.set_output_array(scores, 5);
       enc.set_bytes(params, 6);
-      const uint32_t grid_y = use_nax ? ((tile_rows + 7u) / 8u) : tile_rows;
+      const uint32_t grid_y = use_nax
+          ? (use_inline ? static_cast<uint32_t>(inline_tiles_.size())
+                        : ((tile_rows + 7u) / 8u))
+          : tile_rows;
       enc.dispatch_threadgroups(MTL::Size(block_groups, grid_y, 1u),
                                 MTL::Size(256u, 1u, 1u));
 
@@ -1882,6 +1904,8 @@ public:
 private:
   int topk_;
   int max_blocks_;
+  std::vector<uint32_t> inline_tiles_;
+  uint32_t max_span_len_;
 };
 
 // ============================================================================
@@ -3097,9 +3121,56 @@ extern "C" mlx_array *mlx_qwen4_paged_indexer_select(
         nb.dtype() != mlx::core::int32) {
       return nullptr;
     }
+    std::vector<uint32_t> inline_tiles;
+    uint32_t max_span_len = 0u;
+    if (total_rows <= 64 &&
+        r2l.status() == array::Status::available &&
+        !r2l.has_primitive() &&
+        !r2l.is_tracer() &&
+        r2l.flags().row_contiguous) {
+      const int32_t *lanes_ptr = r2l.data<int32_t>();
+      std::vector<uint32_t> spans;
+      spans.reserve(16);
+      bool overflow = false;
+      int r = 0;
+      while (r < total_rows) {
+        const int32_t lane_id = lanes_ptr[r];
+        int run_end = r + 1;
+        while (run_end < total_rows && lanes_ptr[run_end] == lane_id) {
+          ++run_end;
+        }
+        const int run = run_end - r;
+        const int chunks = (run + 7) / 8;
+        const int base = run / chunks;
+        const int rem = run % chunks;
+        int pos = r;
+        for (int c = 0; c < chunks; ++c) {
+          const int len = base + (c < rem ? 1 : 0);
+          if (spans.size() >= 16u) {
+            overflow = true;
+            break;
+          }
+          spans.push_back((static_cast<uint32_t>(pos) & 0xFFFFu) |
+                          (static_cast<uint32_t>(len) << 16));
+          max_span_len =
+              std::max<uint32_t>(max_span_len, static_cast<uint32_t>(len));
+          pos += len;
+        }
+        if (overflow) {
+          break;
+        }
+        r = run_end;
+      }
+      if (!overflow && !spans.empty()) {
+        inline_tiles = std::move(spans);
+      } else {
+        max_span_len = 0u;
+      }
+    }
+
     auto stream = mlx::core::default_stream(mlx::core::Device::gpu);
-    auto prim =
-        std::make_shared<Qwen4PagedIndexerSelect>(stream, topk, max_blocks);
+    auto prim = std::make_shared<Qwen4PagedIndexerSelect>(
+        stream, topk, max_blocks, std::move(inline_tiles), max_span_len);
     array out(Shape{total_rows, topk}, mlx::core::int32, prim,
               {std::move(iq), pl, bt, r2l, nb});
     return reinterpret_cast<mlx_array *>(new array(std::move(out)));

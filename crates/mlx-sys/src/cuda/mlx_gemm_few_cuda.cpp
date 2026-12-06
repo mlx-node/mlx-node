@@ -19,11 +19,11 @@
 namespace mlx::core::gemm_few {
 namespace {
 
-constexpr char affine_q8_few_source[] =
+static const char affine_q8_few_source[] =
 #include "cuda/affine_q8_few.cu.inc"
     ;
 
-constexpr char bf16_gemm_few_source[] =
+static const char bf16_gemm_few_source[] =
 #include "cuda/bf16_gemm_few.cu.inc"
     ;
 
@@ -590,6 +590,59 @@ void bf16_ensure_carveout(CUfunction fn, int carveout_pct) {
   configured[fn] = carveout_pct;
 }
 
+int bf16_persistent_ctas(
+    CUfunction fn, int block_size, int num_sms, int max_tiles, int num_z) {
+  static std::mutex mu;
+  static std::unordered_map<CUfunction, int> active_cache;
+  int active_per_sm = 0;
+  {
+    std::lock_guard<std::mutex> lock(mu);
+    auto it = active_cache.find(fn);
+    if (it != active_cache.end()) {
+      active_per_sm = it->second;
+    } else {
+      int blocks = 0;
+      if (cuOccupancyMaxActiveBlocksPerMultiprocessor(
+              &blocks, fn, block_size, 0) == CUDA_SUCCESS &&
+          blocks > 0) {
+        active_per_sm = blocks;
+      } else {
+        active_per_sm = 4;
+      }
+      active_cache[fn] = active_per_sm;
+    }
+  }
+  const int target_per_z = std::max(1, (active_per_sm * num_sms) / num_z);
+  return std::max(1, std::min(max_tiles, target_per_z));
+}
+
+int bf16_choose_split_k_mma(
+    int total_row_blocks, int num_tiles, int num_sms) noexcept {
+  // Only split-K when row-blocks significantly underfill SMs (< 2/3 of SMs)
+  // AND there are enough K_TILE=256 tiles to amortize partials + reduce launch.
+  // On 48 SMs: N >= 512 (total_row_blocks >= 32) always runs split_k = 1.
+  const int sm_threshold = std::max(1, (num_sms * 2) / 3);
+  if (total_row_blocks <= 0 || total_row_blocks >= sm_threshold || num_tiles < 4) {
+    return 1;
+  }
+  const int max_sk = std::min(8, num_tiles / 2);
+  if (max_sk < 2) {
+    return 1;
+  }
+  int best_sk = 1;
+  int best_cost = ((total_row_blocks + num_sms - 1) / num_sms) * num_tiles;
+  for (int sk = 2; sk <= max_sk; ++sk) {
+    const int waves = (total_row_blocks * sk + num_sms - 1) / num_sms;
+    const int max_tiles = (num_tiles + sk - 1) / sk;
+    const int cost = waves * max_tiles;
+    if (cost < best_cost) {
+      best_cost = cost;
+      best_sk = sk;
+    }
+  }
+  return best_sk;
+}
+
 int bf16_choose_split_k(
     int grid_ctas, int num_units, int num_sms, int target_ctas_per_sm) noexcept {
   const int target = num_sms * target_ctas_per_sm;
@@ -671,52 +724,48 @@ public:
           dim3(128), {}, 0, red_args.args());
     };
 
-    if (M <= 4) {
-      // M in 1..=4: 2-rows-per-warp, 4-warp/CTA (8 rows/CTA, 0 B SMEM) streaming
-      // uint4 kernel sharing L1-cached X across 2 weight rows per warp so M=1..=4
-      // preserve identical split_k and FP32 FMA accumulation order.
-      static constexpr const char* kU4TwoRowEntries[4][2] = {
-          {"mlx_node_bf16_gemm_few_u4_2row<1, false>",
-           "mlx_node_bf16_gemm_few_u4_2row<1, true>"},
-          {"mlx_node_bf16_gemm_few_u4_2row<2, false>",
-           "mlx_node_bf16_gemm_few_u4_2row<2, true>"},
-          {"mlx_node_bf16_gemm_few_u4_2row<3, false>",
-           "mlx_node_bf16_gemm_few_u4_2row<3, true>"},
-          {"mlx_node_bf16_gemm_few_u4_2row<4, false>",
-           "mlx_node_bf16_gemm_few_u4_2row<4, true>"},
+    // 1. Single-launch 1-row-per-CTA path (zero Split-K, zero malloc_async, zero reduce):
+    //    - Tiny N <= 64 for ALL M in 1..=32 (e.g. shared_expert_gate [1, 2048],
+    //      in_proj_a+b [64, 2048]).
+    //    - Narrow N < 512 for M in 1..=4 (e.g. mlp.gate [256, 2048]) where X fits
+    //      in L1 cache and 1-row-per-CTA fills all SMs in a single launch.
+    if ((N <= 64) || (M <= 4 && N < 512)) {
+      static constexpr const char* kOneRowEntries[7][2] = {
+          {"mlx_node_bf16_gemm_few_1row<1, 4>",
+           "mlx_node_bf16_gemm_few_1row<1, 8>"},
+          {"mlx_node_bf16_gemm_few_1row<2, 4>",
+           "mlx_node_bf16_gemm_few_1row<2, 8>"},
+          {"mlx_node_bf16_gemm_few_1row<3, 4>",
+           "mlx_node_bf16_gemm_few_1row<3, 8>"},
+          {"mlx_node_bf16_gemm_few_1row<4, 4>",
+           "mlx_node_bf16_gemm_few_1row<4, 8>"},
+          {"mlx_node_bf16_gemm_few_1row<8, 4>",
+           "mlx_node_bf16_gemm_few_1row<8, 8>"},
+          {"mlx_node_bf16_gemm_few_1row<16, 4>",
+           "mlx_node_bf16_gemm_few_1row<16, 8>"},
+          {"mlx_node_bf16_gemm_few_1row<32, 4>",
+           "mlx_node_bf16_gemm_few_1row<32, 8>"},
       };
-      const int grid_n = (N + 7) / 8;
-      const int k_chunks = ((K >> 3) + 31) >> 5;
-      const int split_k = bf16_choose_split_k(grid_n, k_chunks, num_sms, 2);
-
+      const int nw_idx = (N <= 64 && K > 1024) ? 1 : 0;
+      const int num_warps = nw_idx ? 8 : 4;
+      const int m_bucket =
+          (M <= 4) ? (M - 1) : (M <= 8 ? 4 : (M <= 16 ? 5 : 6));
       auto kernel = cu::jit_kernel(
           encoder.device(), bf16_gemm_few_source,
-          kU4TwoRowEntries[M - 1][split_k > 1 ? 1 : 0]);
+          kOneRowEntries[m_bucket][nw_idx]);
       bf16_ensure_carveout(kernel, 0);
-
-      if (split_k > 1) {
-        array partials(Shape{split_k, M, N}, float32, nullptr, {});
-        partials.set_data(cu::malloc_async(partials.nbytes(), encoder));
-        encoder.add_temporary(partials);
-        auto args = bind_and_build_args(partials);
-        encoder.add_kernel_node_raw(
-            kernel,
-            dim3(static_cast<uint32_t>(grid_n), static_cast<uint32_t>(split_k)),
-            dim3(32, 4), {}, 0, args.args());
-        launch_reduce(partials, split_k);
-        return;
-      }
-
       auto args = bind_and_build_args(out);
       encoder.add_kernel_node_raw(
-          kernel, dim3(static_cast<uint32_t>(grid_n)), dim3(32, 4), {}, 0,
-          args.args());
+          kernel, dim3(static_cast<uint32_t>(N)),
+          dim3(32, static_cast<uint32_t>(num_warps)), {}, 0, args.args());
       return;
     }
 
     const bool has_mma = encoder.device().compute_capability_major() >= 8;
-    const bool use_mma = has_mma && (M >= 5) && (K >= 128) && ((K & 15) == 0);
+    const bool use_mma = has_mma && (K >= 128) && ((K & 15) == 0);
 
+    // 2. Primary path: 2-stage cp.async.cg (K_TILE=256) + persistent BF16 TC MMA
+    //    with inter-row pipelining for ALL M in 1..=32 (M_TILES in 1..=4).
     if (use_mma) {
       static constexpr const char* kMmaEntries[4][2] = {
           {"mlx_node_bf16_gemm_few_mma<1, false>",
@@ -730,15 +779,15 @@ public:
       };
       const int m_tile_idx = (M - 1) >> 3;
       const int row_blocks = (N + 15) / 16;
-      const int num_tiles = K >> 7;
-      // MMA uses 8-warp (256-thread) CTAs; >= 2 CTAs/SM already saturates DRAM
-      // bandwidth without paying Split-K partial alloc + reduce overhead.
-      const int split_k = bf16_choose_split_k(row_blocks, num_tiles, num_sms, 2);
+      const int num_tiles = K >> 8;
+      const int split_k = bf16_choose_split_k_mma(row_blocks, num_tiles, num_sms);
 
       auto kernel = cu::jit_kernel(
           encoder.device(), bf16_gemm_few_source,
           kMmaEntries[m_tile_idx][split_k > 1 ? 1 : 0]);
-      bf16_ensure_carveout(kernel, (M <= 8) ? 50 : 25);
+      // 16 KB SMEM/CTA -> 50% carveout (64 KB SMEM + 64 KB L1 on sm_121a) enables
+      // 4 CTAs/SM for M_TILES <= 2 and 3 CTAs/SM for M_TILES >= 3.
+      bf16_ensure_carveout(kernel, 50);
 
       if (split_k > 1) {
         array partials(Shape{split_k, M, N}, float32, nullptr, {});
@@ -753,16 +802,20 @@ public:
         return;
       }
 
+      const int num_ctas =
+          bf16_persistent_ctas(kernel, 256, num_sms, row_blocks, 1);
       auto args = bind_and_build_args(out);
       encoder.add_kernel_node_raw(
-          kernel, dim3(static_cast<uint32_t>(row_blocks)), dim3(32, 8), {}, 0,
+          kernel, dim3(static_cast<uint32_t>(num_ctas)), dim3(32, 8), {}, 0,
           args.args());
       return;
     }
 
-    // M == 4 (and M in 5..=32 fallback when sm < 80, K < 128, or K % 16 != 0):
-    // 1-row-per-warp 4-warp streaming uint4 (0 B SMEM, 0 barriers, sk=1 for N >= 384).
-    static constexpr const char* kU4Entries[3][2] = {
+    // 3. General fallback (sm < 80, K < 128, or K % 16 != 0 with N > 64):
+    //    1-row-per-warp 4-warp streaming uint4 (0 B SMEM, 0 barriers).
+    static constexpr const char* kU4Entries[4][2] = {
+        {"mlx_node_bf16_gemm_few_u4<4, 4, false>",
+         "mlx_node_bf16_gemm_few_u4<4, 4, true>"},
         {"mlx_node_bf16_gemm_few_u4<8, 4, false>",
          "mlx_node_bf16_gemm_few_u4<8, 4, true>"},
         {"mlx_node_bf16_gemm_few_u4<16, 4, false>",
@@ -770,7 +823,7 @@ public:
         {"mlx_node_bf16_gemm_few_u4<32, 4, false>",
          "mlx_node_bf16_gemm_few_u4<32, 4, true>"},
     };
-    const int m_idx = (M <= 8) ? 0 : (M <= 16 ? 1 : 2);
+    const int m_idx = (M <= 4) ? 0 : (M <= 8 ? 1 : (M <= 16 ? 2 : 3));
     const int grid_n = (N + 3) / 4;
     const int k_chunks = ((K >> 3) + 31) >> 5;
     const int split_k = bf16_choose_split_k(grid_n, k_chunks, num_sms, 2);
@@ -889,51 +942,40 @@ public:
               dim3(128), {}, 0, red_args.args());
         };
 
-    if (M <= 4) {
-      static constexpr const char* kU4TwoRowPairEntries[4][2] = {
-          {"mlx_node_bf16_gemm_few_u4_2row_pair<1, false>",
-           "mlx_node_bf16_gemm_few_u4_2row_pair<1, true>"},
-          {"mlx_node_bf16_gemm_few_u4_2row_pair<2, false>",
-           "mlx_node_bf16_gemm_few_u4_2row_pair<2, true>"},
-          {"mlx_node_bf16_gemm_few_u4_2row_pair<3, false>",
-           "mlx_node_bf16_gemm_few_u4_2row_pair<3, true>"},
-          {"mlx_node_bf16_gemm_few_u4_2row_pair<4, false>",
-           "mlx_node_bf16_gemm_few_u4_2row_pair<4, true>"},
+    if ((N <= 64) || (M <= 4 && N < 256)) {
+      static constexpr const char* kOneRowPairEntries[7][2] = {
+          {"mlx_node_bf16_gemm_few_1row_pair<1, 4>",
+           "mlx_node_bf16_gemm_few_1row_pair<1, 8>"},
+          {"mlx_node_bf16_gemm_few_1row_pair<2, 4>",
+           "mlx_node_bf16_gemm_few_1row_pair<2, 8>"},
+          {"mlx_node_bf16_gemm_few_1row_pair<3, 4>",
+           "mlx_node_bf16_gemm_few_1row_pair<3, 8>"},
+          {"mlx_node_bf16_gemm_few_1row_pair<4, 4>",
+           "mlx_node_bf16_gemm_few_1row_pair<4, 8>"},
+          {"mlx_node_bf16_gemm_few_1row_pair<8, 4>",
+           "mlx_node_bf16_gemm_few_1row_pair<8, 8>"},
+          {"mlx_node_bf16_gemm_few_1row_pair<16, 4>",
+           "mlx_node_bf16_gemm_few_1row_pair<16, 8>"},
+          {"mlx_node_bf16_gemm_few_1row_pair<32, 4>",
+           "mlx_node_bf16_gemm_few_1row_pair<32, 8>"},
       };
-      const int grid_n = (N + 7) / 8;
-      const int k_chunks = ((K >> 3) + 31) >> 5;
-      const int split_k = bf16_choose_split_k(grid_n * 2, k_chunks, num_sms, 2);
-
+      const int nw_idx = (N <= 32 && K > 1024) ? 1 : 0;
+      const int num_warps = nw_idx ? 8 : 4;
+      const int m_bucket =
+          (M <= 4) ? (M - 1) : (M <= 8 ? 4 : (M <= 16 ? 5 : 6));
       auto kernel = cu::jit_kernel(
           encoder.device(), bf16_gemm_few_source,
-          kU4TwoRowPairEntries[M - 1][split_k > 1 ? 1 : 0]);
+          kOneRowPairEntries[m_bucket][nw_idx]);
       bf16_ensure_carveout(kernel, 0);
-
-      if (split_k > 1) {
-        array p0(Shape{split_k, M, N}, float32, nullptr, {});
-        array p1(Shape{split_k, M, N}, float32, nullptr, {});
-        p0.set_data(cu::malloc_async(p0.nbytes(), encoder));
-        p1.set_data(cu::malloc_async(p1.nbytes(), encoder));
-        encoder.add_temporary(p0);
-        encoder.add_temporary(p1);
-        auto args = bind_and_build_args(p0, p1);
-        encoder.add_kernel_node_raw(
-            kernel,
-            dim3(static_cast<uint32_t>(grid_n), static_cast<uint32_t>(split_k), 2),
-            dim3(32, 4, 1), {}, 0, args.args());
-        launch_reduce_pair(p0, p1, split_k);
-        return;
-      }
-
       auto args = bind_and_build_args(out0, out1);
       encoder.add_kernel_node_raw(
-          kernel, dim3(static_cast<uint32_t>(grid_n), 1, 2), dim3(32, 4, 1), {},
-          0, args.args());
+          kernel, dim3(static_cast<uint32_t>(N), 2, 1),
+          dim3(32, static_cast<uint32_t>(num_warps), 1), {}, 0, args.args());
       return;
     }
 
     const bool has_mma = encoder.device().compute_capability_major() >= 8;
-    const bool use_mma = has_mma && (M >= 5) && (K >= 128) && ((K & 15) == 0);
+    const bool use_mma = has_mma && (K >= 128) && ((K & 15) == 0);
 
     if (use_mma) {
       static constexpr const char* kMmaPairEntries[4][2] = {
@@ -948,14 +990,14 @@ public:
       };
       const int m_tile_idx = (M - 1) >> 3;
       const int row_blocks = (N + 15) / 16;
-      const int num_tiles = K >> 7;
+      const int num_tiles = K >> 8;
       const int split_k =
-          bf16_choose_split_k(row_blocks * 2, num_tiles, num_sms, 2);
+          bf16_choose_split_k_mma(row_blocks * 2, num_tiles, num_sms);
 
       auto kernel = cu::jit_kernel(
           encoder.device(), bf16_gemm_few_source,
           kMmaPairEntries[m_tile_idx][split_k > 1 ? 1 : 0]);
-      bf16_ensure_carveout(kernel, (M <= 8) ? 50 : 25);
+      bf16_ensure_carveout(kernel, 50);
 
       if (split_k > 1) {
         array p0(Shape{split_k, M, N}, float32, nullptr, {});
@@ -976,14 +1018,18 @@ public:
         return;
       }
 
+      const int num_ctas =
+          bf16_persistent_ctas(kernel, 256, num_sms, row_blocks, 2);
       auto args = bind_and_build_args(out0, out1);
       encoder.add_kernel_node_raw(
-          kernel, dim3(static_cast<uint32_t>(row_blocks), 1, 2),
+          kernel, dim3(static_cast<uint32_t>(num_ctas), 1, 2),
           dim3(32, 8, 1), {}, 0, args.args());
       return;
     }
 
-    static constexpr const char* kU4PairEntries[3][2] = {
+    static constexpr const char* kU4PairEntries[4][2] = {
+        {"mlx_node_bf16_gemm_few_u4_pair<4, 4, false>",
+         "mlx_node_bf16_gemm_few_u4_pair<4, 4, true>"},
         {"mlx_node_bf16_gemm_few_u4_pair<8, 4, false>",
          "mlx_node_bf16_gemm_few_u4_pair<8, 4, true>"},
         {"mlx_node_bf16_gemm_few_u4_pair<16, 4, false>",
@@ -991,7 +1037,7 @@ public:
         {"mlx_node_bf16_gemm_few_u4_pair<32, 4, false>",
          "mlx_node_bf16_gemm_few_u4_pair<32, 4, true>"},
     };
-    const int m_idx = (M <= 8) ? 0 : (M <= 16 ? 1 : 2);
+    const int m_idx = (M <= 4) ? 0 : (M <= 8 ? 1 : (M <= 16 ? 2 : 3));
     const int grid_n = (N + 3) / 4;
     const int k_chunks = ((K >> 3) + 31) >> 5;
     const int split_k = bf16_choose_split_k(grid_n * 2, k_chunks, num_sms, 2);

@@ -3,6 +3,7 @@ use crate::support::q8_sym;
 use mlx_core::array::DType;
 use mlx_core::array::MxArray;
 use mlx_core::models::qwen4_exp::decoder::batch::*;
+use mlx_core::models::qwen4_exp::decoder::device_routes::DeviceRouteMode;
 use mlx_core::models::qwen4_exp::decoder::*;
 use mlx_core::models::qwen4_exp::weights::Weight;
 use mlx_core::models::qwen4_exp::{gguf, weights};
@@ -186,5 +187,29 @@ fn prefill_moe_fused_end_to_end_parity_routed_shared_and_slot_table() {
         max_abs_diff(&fused_gu_out, &fused_out),
         0.0,
         "fused gate_up must match separate gate/up bit-for-bit"
+    );
+}
+
+#[test]
+fn direct_identity_prefill_should_submit_before_ple_layer() {
+    let path = mlx_core_tests::fixture("qwen4-exp/model.gguf");
+    let store = weights::Store::open_fixture(&path, None).unwrap();
+    let config = gguf::config(&store).unwrap();
+    let ple_layer = config
+        .ple_layer_ids
+        .first()
+        .and_then(|&id| id.checked_sub(1))
+        .expect("fixture has at least one PLE layer");
+    assert!(ple_layer > 0, "fixture PLE layer should have a predecessor");
+    let mut dec = Decoder::new(config, store).unwrap();
+    dec.device_routes = DeviceRouteMode::DirectIdentity;
+    assert!(
+        dec.prefill_should_submit_mlp(ple_layer - 1),
+        "DirectIdentity prefill must submit layer {} before PLE layer {ple_layer}",
+        ple_layer - 1
+    );
+    assert!(
+        !dec.prefill_should_submit_mlp(dec.config.num_hidden_layers - 1),
+        "DirectIdentity prefill must still skip final-layer mid-pass submit"
     );
 }

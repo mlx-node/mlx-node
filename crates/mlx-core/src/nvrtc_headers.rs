@@ -1,0 +1,63 @@
+//! Packaged Windows app: NVRTC's bundled CUDA headers in place of a shipped
+//! CUDA toolkit tree.
+//!
+//! The app names a per-user folder in [`HEADERS_DIR_ENV`]; the addon installs
+//! the headers there and points `CUDA_HOME` at them
+//! (`crates/mlx-sys/src/cuda/mlx_nvrtc_headers_cuda.cpp`). Without the
+//! variable this does nothing.
+//!
+//! It runs from the module-exports hook, which NAPI calls while it registers
+//! the addon, before `require()` returns: no JS call can reach MLX, and so no
+//! JIT compile can read `CUDA_HOME`, before it. A `#[module_init]` ctor runs
+//! earlier but inside `DllMain`, under the loader lock, where NVRTC's own
+//! `LoadLibrary` of nvrtc-builtins must not run.
+
+use std::ffi::{CStr, OsString};
+use std::os::windows::ffi::OsStrExt;
+use std::sync::OnceLock;
+
+use napi::bindgen_prelude::Object;
+use napi_derive::napi;
+
+/// Set only by the packaged Windows app (`packages/desktop`, and the probe in
+/// `packages/dashboard/src/api/handlers/host.ts`).
+pub const HEADERS_DIR_ENV: &str = "MLX_NVRTC_HEADERS_DIR";
+
+#[napi(module_exports)]
+pub fn install_nvrtc_bundled_headers(_exports: Object<'_>) -> napi::Result<()> {
+    let Some(root) = std::env::var_os(HEADERS_DIR_ENV).filter(|root| !root.is_empty()) else {
+        return Ok(());
+    };
+    // Each worker thread registers the addon again; the install and the
+    // `CUDA_HOME` it sets are per process.
+    static INSTALLED: OnceLock<Result<(), String>> = OnceLock::new();
+    INSTALLED
+        .get_or_init(|| install(&root))
+        .clone()
+        .map_err(napi::Error::from_reason)
+}
+
+fn install(root: &OsString) -> Result<(), String> {
+    let wide: Vec<u16> = root.encode_wide().collect();
+    let mut error = [0u8; 4096];
+    // SAFETY: `wide` and `error` outlive the call; the C++ side catches every
+    // exception and NUL-terminates `error` within its length.
+    let installed = unsafe {
+        mlx_sys::mlx_nvrtc_install_bundled_headers(
+            wide.as_ptr(),
+            wide.len(),
+            error.as_mut_ptr().cast(),
+            error.len(),
+        )
+    };
+    if installed {
+        return Ok(());
+    }
+    let reason = CStr::from_bytes_until_nul(&error)
+        .map(|reason| reason.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    Err(format!(
+        "cannot prepare the CUDA headers for NVRTC ({HEADERS_DIR_ENV}={}): {reason}",
+        root.display()
+    ))
+}

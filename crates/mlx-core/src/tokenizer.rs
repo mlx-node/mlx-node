@@ -610,10 +610,7 @@ impl Qwen3Tokenizer {
     ///
     /// # Returns
     /// The chat template string if found and valid, `None` otherwise.
-    fn load_chat_template(tokenizer_path: &str) -> Option<String> {
-        let path = Path::new(tokenizer_path);
-        let dir = path.parent()?;
-
+    fn load_chat_template_in_dir(dir: &Path) -> Option<String> {
         // First: try tokenizer_config.json (embedded template)
         let config_path = dir.join("tokenizer_config.json");
         if config_path.exists()
@@ -621,17 +618,15 @@ impl Qwen3Tokenizer {
             && let Ok(config) = serde_json::from_str::<serde_json::Value>(&config_content)
             && let Some(template) = config.get("chat_template").and_then(|v| v.as_str())
         {
-            // Basic template safety validation
             if let Err(warning) = Self::validate_template_safety(template) {
-                // Log warning but don't fail - the template may still work
                 #[cfg(debug_assertions)]
                 eprintln!("Warning: {}", warning);
-                let _ = warning; // Suppress unused warning in release builds
+                let _ = warning;
             }
             return Some(template.to_owned());
         }
 
-        // Second: try standalone chat_template.jinja file (used by Gemma4 HF snapshots)
+        // Second: try standalone chat_template.jinja file (used by Gemma4 / Qwen4 HF snapshots)
         let jinja_path = dir.join("chat_template.jinja");
         if jinja_path.exists()
             && let Ok(template) = std::fs::read_to_string(&jinja_path)
@@ -644,6 +639,22 @@ impl Qwen3Tokenizer {
             return Some(template);
         }
 
+        None
+    }
+
+    fn load_chat_template(tokenizer_path: &str) -> Option<String> {
+        let path = Path::new(tokenizer_path);
+        let dir = path.parent()?;
+        if let Some(template) = Self::load_chat_template_in_dir(dir) {
+            return Some(template);
+        }
+        // Compatibility tokenizers (e.g. `tokenizer-compat/tokenizer.json` in
+        // ModelOpt Qwen4 snapshots) may leave the chat template at the model root.
+        if dir.file_name().and_then(|n| n.to_str()) == Some("tokenizer-compat")
+            && let Some(parent) = dir.parent()
+        {
+            return Self::load_chat_template_in_dir(parent);
+        }
         None
     }
 
@@ -2981,7 +2992,7 @@ impl Qwen3Tokenizer {
     ///
     /// Used by models (e.g. Gemma4) to decide whether to use the template or
     /// fall back to a model-specific manual prompt format.
-    pub(crate) fn has_chat_template(&self) -> bool {
+    pub fn has_chat_template(&self) -> bool {
         self.chat_template.is_some()
     }
 
@@ -3023,11 +3034,7 @@ impl Qwen3Tokenizer {
     }
 
     /// Decode token IDs synchronously (for internal use by generate())
-    pub(crate) fn decode_sync(
-        &self,
-        token_ids: &[u32],
-        skip_special_tokens: bool,
-    ) -> Result<String> {
+    pub fn decode_sync(&self, token_ids: &[u32], skip_special_tokens: bool) -> Result<String> {
         self.tokenizer
             .decode(token_ids, skip_special_tokens)
             .map_err(|e| Error::from_reason(format!("Failed to decode tokens: {}", e)))
@@ -3349,7 +3356,7 @@ impl Qwen3Tokenizer {
     /// verifier compares several renders of one conversation and they only line
     /// up when all of them answered the same way. See
     /// [`RenderContextOptions::preserve_thinking`].
-    pub(crate) fn apply_chat_template_sync(
+    pub fn apply_chat_template_sync(
         &self,
         messages: &[ChatMessage],
         add_generation_prompt: Option<bool>,

@@ -71,7 +71,7 @@ pub enum HostGpuBackend {
 
 /// Active execution backend for the current op (honors dynamic `CpuConvertGuard`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ActiveBackend {
+pub enum ActiveBackend {
     MetalGpu,
     CudaGpu,
     Cpu,
@@ -197,7 +197,7 @@ pub(crate) fn set_default_device(device: DeviceType) {
 
 /// Active backend for the current op: single atomic load + cached host enum.
 #[inline]
-pub(crate) fn active_backend() -> ActiveBackend {
+pub fn active_backend() -> ActiveBackend {
     let c = caps();
     if default_device() == DeviceType::Cpu {
         return ActiveBackend::Cpu;

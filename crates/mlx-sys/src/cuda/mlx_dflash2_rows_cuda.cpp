@@ -23,7 +23,7 @@ static_assert(sizeof(Dflash2RowsRule) == 4 * sizeof(uint32_t),
 static_assert(sizeof(Dflash2RowsRange) == 6 * sizeof(uint32_t),
               "Dflash2RowsRange matches [rows * ranges, 6] uint32");
 
-constexpr char kDflash2RowsCudaSource[] =
+static const char kDflash2RowsCudaSource[] =
 #include "cuda/dflash2_rows.cu.inc"
     ;
 

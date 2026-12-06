@@ -9543,7 +9543,7 @@ impl PagedKVCacheAdapter {
         self.gpu_sync_faulted
     }
 
-    pub(crate) fn mark_gpu_sync_faulted(&mut self) {
+    pub fn mark_gpu_sync_faulted(&mut self) {
         self.gpu_sync_faulted = true;
     }
 

@@ -1,0 +1,23 @@
+.root {
+  display: flex;
+  min-width: 0;
+}
+
+/* The holder draws the pill or the card row: the group keeps its buttons and drops its own border, fill and inset. */
+.root > .group {
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+
+.root [data-ebg-item][data-expanded]:not([data-state='done']) {
+  background: var(--row-hover);
+}
+
+/* A browser's app icon: the OS draws it with a margin inside its square, so it takes 2 px more than the line icons. */
+.appIcon {
+  display: block;
+  width: 16px;
+  height: 16px;
+  margin: -1px;
+}

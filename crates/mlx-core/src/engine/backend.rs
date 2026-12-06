@@ -1362,12 +1362,44 @@ pub trait ChatBackend {
         )))
     }
 
+    /// Optional zero-copy image budget check over borrowed `ChatMessage::images`
+    /// slices before the session copies image payloads into owned `Vec<Vec<u8>>`.
+    fn validate_image_messages_budget(&self, _messages: &[ChatMessage]) -> Result<()> {
+        Ok(())
+    }
+
     /// Prepare and execute a turn carrying one or more media inputs.
     fn run_multimodal_turn(&mut self, _args: &mut WholeTurnArgs<'_>) -> Result<TurnOutput> {
         Err(Error::from_reason(format!(
             "{} execution plan selected multimodal input but the backend has no multimodal executor",
             self.family_name(),
         )))
+    }
+
+    /// Prepare and execute a multimodal turn taking ownership of `images` so
+    /// backends that store raw encoded bytes for deferred materialization avoid
+    /// cloning the entire image payload a second time.
+    fn run_multimodal_turn_owned(
+        &mut self,
+        mut args: WholeTurnArgs<'_>,
+        images: Vec<Vec<u8>>,
+    ) -> Result<TurnOutput> {
+        let mut with_images = WholeTurnArgs {
+            tokens: args.tokens,
+            tokenizer: args.tokenizer,
+            eos_id: args.eos_id,
+            config: args.config,
+            params: args.params,
+            thinking: args.thinking,
+            plan: args.plan,
+            sink: args.sink.take(),
+            cancelled: args.cancelled,
+            media: MediaInputs {
+                images: &images,
+                audio: args.media.audio,
+            },
+        };
+        self.run_multimodal_turn(&mut with_images)
     }
 }
 

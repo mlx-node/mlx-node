@@ -103,7 +103,11 @@ async function probeRuntimeGpu(): Promise<CatalogGpuInfo | undefined> {
   try {
     const { getRuntimeCapabilities } = await import('@mlx-node/lm');
     const caps = getRuntimeCapabilities();
-    return { backend: caps.backend, totalMemoryBytes: caps.totalMemoryBytes };
+    return {
+      backend: caps.backend,
+      totalMemoryBytes: caps.totalMemoryBytes,
+      isUnifiedMemory: Boolean(caps.isUnifiedMemory),
+    };
   } catch {
     return undefined;
   }

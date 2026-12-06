@@ -107,16 +107,37 @@ impl SoloTreeStats {
     }
 }
 
-pub(super) fn env_qwen4_tree_cost_model() -> TreeCostModel {
+pub(super) fn env_qwen4_tree_cost_model(decoder: &super::super::Decoder) -> TreeCostModel {
     let mut model = if !cfg!(any(test, feature = "test-hooks"))
         && !crate::accelerator::host_has_metal()
         && super::super::super::cuda_qwen4_fast_enabled()
     {
-        TreeCostModel {
-            base_ms: 46.0,
-            slope_ms: 1.7,
-            min_nodes: 6,
-            bucketed: true,
+        let c = &decoder.config;
+        if c.hidden_size <= 2048 && c.num_hidden_layers <= 40 && c.num_experts <= 256 {
+            if decoder.weights.has_any_nvfp4_experts() {
+                // Qwen4-35B-A3B ModelOpt NVFP4 (grouped BF16-TC MMA) calibrated on RTX Spark N1X
+                TreeCostModel {
+                    base_ms: 26.0,
+                    slope_ms: 1.7,
+                    min_nodes: 8,
+                    bucketed: true,
+                }
+            } else {
+                // Qwen4-35B-A3B GGUF UD-Q4_K_XL calibrated on RTX Spark N1X
+                TreeCostModel {
+                    base_ms: 24.0,
+                    slope_ms: 2.0,
+                    min_nodes: 8,
+                    bucketed: true,
+                }
+            }
+        } else {
+            TreeCostModel {
+                base_ms: 46.0,
+                slope_ms: 1.7,
+                min_nodes: 6,
+                bucketed: true,
+            }
         }
     } else {
         TreeCostModel::QWEN4_MOE_DEFAULT
@@ -573,25 +594,38 @@ impl DraftStepper<'_> {
             (tree, views)
         };
 
+        let use_fused_greedy = suppressed_open.is_none() && self.decoder.supports_lm_head_greedy();
         let t_verify = std::time::Instant::now();
-        let (logits, ticket) = self.decoder.verify_tree_deferred(&tree, &views)?;
+        let (out, ticket) =
+            self.decoder
+                .verify_tree_deferred_head(&tree, &views, use_fused_greedy)?;
         let target_argmax: Vec<u32> = match (|| -> Result<Vec<u32>> {
-            let masked_logits = if let Some(open_id) = suppressed_open {
-                mask_suppressed_token(&logits, open_id)?
+            let argmax = if use_fused_greedy {
+                if out.dtype()? == crate::array::DType::Int32 {
+                    out
+                } else {
+                    out.astype(crate::array::DType::Int32)?
+                }
             } else {
-                logits
+                let masked_logits = if let Some(open_id) = suppressed_open {
+                    mask_suppressed_token(&out, open_id)?
+                } else {
+                    out
+                };
+                masked_logits
+                    .argmax(-1, None)?
+                    .astype(crate::array::DType::Int32)?
             };
-            let argmax = masked_logits.argmax(-1, None)?;
             MxArray::eval_arrays_with_context(&[&argmax], "qwen4::tree_greedy_accept")?;
-            let ids = argmax.to_uint32()?.to_vec();
-            if ids.len() != tree.len() {
+            let raw = argmax.to_int32()?;
+            if raw.len() != tree.len() {
                 return Err(Error::from_reason(format!(
                     "Qwen4 DFlash2 tree argmax length {} != tree length {}",
-                    ids.len(),
+                    raw.len(),
                     tree.len()
                 )));
             }
-            Ok(ids)
+            Ok(raw.as_ref().iter().map(|&v| v as u32).collect())
         })() {
             Ok(ids) => ids,
             Err(err) => {
@@ -768,7 +802,6 @@ impl super::super::super::Inner {
     ) -> Option<bool> {
         if self.decoder.paged.is_none()
             || !self.decoder.weights.plan.direct
-            || self.has_mtp
             || self.mtp.has_any_pending()
             || !super::cuda_tree_capable(&self.decoder)
             || req.max_nodes < 2
@@ -1019,28 +1052,42 @@ impl super::super::super::Inner {
                 }
                 let views = tree.to_device_views()?;
                 let propose_ms = propose_started.elapsed().as_secs_f64() * 1e3;
+                let use_fused_greedy =
+                    suppressed_open_token.is_none() && inner.decoder.supports_lm_head_greedy();
                 let verify_started = std::time::Instant::now();
-                let (logits, ticket) = inner.decoder.verify_tree_deferred(&tree, &views)?;
+                let (out, ticket) = inner
+                    .decoder
+                    .verify_tree_deferred_head(&tree, &views, use_fused_greedy)?;
                 let target_argmax: Vec<u32> = match (|| -> Result<Vec<u32>> {
-                    let masked_logits = if let Some(open_id) = suppressed_open_token {
-                        mask_suppressed_token(&logits, open_id)?
+                    let argmax = if use_fused_greedy {
+                        if out.dtype()? == crate::array::DType::Int32 {
+                            out
+                        } else {
+                            out.astype(crate::array::DType::Int32)?
+                        }
                     } else {
-                        logits
+                        let masked_logits = if let Some(open_id) = suppressed_open_token {
+                            mask_suppressed_token(&out, open_id)?
+                        } else {
+                            out
+                        };
+                        masked_logits
+                            .argmax(-1, None)?
+                            .astype(crate::array::DType::Int32)?
                     };
-                    let argmax = masked_logits.argmax(-1, None)?;
                     MxArray::eval_arrays_with_context(
                         &[&argmax],
                         "qwen4::scheduled_solo_tree_greedy",
                     )?;
-                    let ids = argmax.to_uint32()?.to_vec();
-                    if ids.len() != tree.len() {
+                    let raw = argmax.to_int32()?;
+                    if raw.len() != tree.len() {
                         return Err(Error::from_reason(format!(
                             "Qwen4 scheduled solo tree argmax len {} != tree len {}",
-                            ids.len(),
+                            raw.len(),
                             tree.len()
                         )));
                     }
-                    Ok(ids)
+                    Ok(raw.as_ref().iter().map(|&v| v as u32).collect())
                 })() {
                     Ok(ids) => ids,
                     Err(err) => {

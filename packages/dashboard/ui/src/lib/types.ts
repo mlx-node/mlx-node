@@ -49,6 +49,7 @@ export interface ModelsResponse {
 export interface HostGpuInfo {
   backend: string;
   totalMemoryBytes: number;
+  isUnifiedMemory?: boolean;
 }
 
 /** `GET /api/host`: this machine's memory, free space on the models disk, OS platform, and optional GPU info. */
@@ -80,6 +81,8 @@ export interface CatalogBuildItem {
   minMemoryGb?: number;
   /** Minimum CUDA device memory in GiB required on non-macOS hosts. */
   minGpuMemoryGb?: number;
+  /** Promote this build ahead of non-preferred builds on unified-memory CUDA hosts (e.g. DGX Spark / RTX Spark). */
+  preferOnUnifiedCuda?: boolean;
   /**
    * Base-model repo the build CURRENTLY sources its tokenizer sidecars from — compared against `localAssetsRepo` so
    * a switched source is itself an update (the marker's repo is what the probe map lacks).

@@ -9,7 +9,12 @@ import { act, createElement } from 'react';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test';
 
-import { catalogBuildRepo, catalogBuildSlug, MODEL_CATALOG } from '../../agent/src/catalog.js';
+import {
+  catalogBuildRepo,
+  catalogBuildSlug,
+  catalogSupportedOnPlatform,
+  MODEL_CATALOG,
+} from '../../agent/src/catalog.js';
 import type { DownloadEvent } from '../src/download.js';
 import type { ApiCall } from '../src/runtime.js';
 import { splitWhitespace } from '../ui/src/lib/text-scan.js';
@@ -24,32 +29,40 @@ import {
   stubError,
 } from './render.js';
 
-const items: CatalogItem[] = MODEL_CATALOG.map((item) => ({
-  ...item,
-  draft: undefined,
-  builds: item.builds.map((build): CatalogBuildItem & { platforms?: readonly string[] } => ({
-    id: build.id,
-    hfRepo: catalogBuildRepo(build),
-    sizeGb: build.sizeGb,
-    source: build.source,
-    ...(build.note !== undefined ? { note: build.note } : {}),
-    ...(build.included !== undefined ? { included: build.included } : {}),
-    ...(build.minMemoryGb !== undefined ? { minMemoryGb: build.minMemoryGb } : {}),
-    ...(build.minGpuMemoryGb !== undefined ? { minGpuMemoryGb: build.minGpuMemoryGb } : {}),
-    ...(build.platforms !== undefined ? { platforms: build.platforms } : {}),
-    slug: catalogBuildSlug(build),
-    installed: false,
-    present: false,
-    heldBy: null,
-    blockedByForeignDir: false,
-    blocker: null,
-    localRevision: null,
-    localAssetsRepo: null,
-    localAssetsRevision: null,
-    located: null,
-    listed: false,
-  })),
-}));
+function catalogItemsFor(platform: NodeJS.Platform): CatalogItem[] {
+  return MODEL_CATALOG.flatMap((item) => {
+    if (!catalogSupportedOnPlatform(item, platform)) return [];
+    const builds = item.builds
+      .filter((build) => catalogSupportedOnPlatform(build, platform))
+      .map((build): CatalogBuildItem & { platforms?: readonly string[] } => ({
+        id: build.id,
+        hfRepo: catalogBuildRepo(build, platform),
+        sizeGb: build.sizeGb,
+        source: build.source,
+        ...(build.note !== undefined ? { note: build.note } : {}),
+        ...(build.included !== undefined ? { included: build.included } : {}),
+        ...(build.minMemoryGb !== undefined ? { minMemoryGb: build.minMemoryGb } : {}),
+        ...(build.minGpuMemoryGb !== undefined ? { minGpuMemoryGb: build.minGpuMemoryGb } : {}),
+        ...(build.preferOnUnifiedCuda ? { preferOnUnifiedCuda: true } : {}),
+        ...(build.platforms !== undefined ? { platforms: build.platforms } : {}),
+        slug: catalogBuildSlug(build, platform),
+        installed: false,
+        present: false,
+        heldBy: null,
+        blockedByForeignDir: false,
+        blocker: null,
+        localRevision: null,
+        localAssetsRepo: null,
+        localAssetsRevision: null,
+        located: null,
+        listed: false,
+      }));
+    if (builds.length === 0) return [];
+    return [{ ...item, draft: undefined, builds }];
+  });
+}
+
+const items: CatalogItem[] = catalogItemsFor('darwin');
 
 /** The folder of the build every surface chooses first. */
 function slugOf(item: CatalogItem): string {
@@ -89,7 +102,7 @@ function routes(dir = '/test/onboarding') {
       warnings: [],
       dir,
     },
-    '/host': { totalMemBytes: 64 * 1024 ** 3, diskFreeBytes: null },
+    '/host': { totalMemBytes: 64 * 1024 ** 3, diskFreeBytes: null, platform: 'darwin' },
     '/catalog': { items },
     '/catalog/updates': { items: [] },
     '/downloads': { jobs: [] },
@@ -167,25 +180,88 @@ describe('first model onboarding', () => {
     ['linux', 128],
     ['win32', 102],
   ] as const)(
-    'omits Qwen4-35B-A3B and promotes Inkling-2-Mini on %s Spark (%i GiB CUDA) hosts during onboarding',
+    'offers Qwen4-35B-A3B as default (NVFP4 on Spark, UD-Q6_K at >=64 GiB / UD-Q4_K_XL at 32-63 GiB on discrete CUDA) and promotes Inkling-2-Mini on CPU-only %s (%i GiB CUDA) hosts during onboarding',
     async (platform, gpuGib) => {
       const spark = routes(`/test/spark-${platform}`);
+      const platformItems = catalogItemsFor(platform);
       dispose = stubApi({
         ...spark,
+        '/catalog': { items: platformItems },
         '/host': {
           totalMemBytes: 128 * 1024 ** 3,
           diskFreeBytes: null,
           platform,
-          gpu: { backend: 'cuda', totalMemoryBytes: gpuGib * 1024 ** 3 },
+          gpu: { backend: 'cuda', totalMemoryBytes: gpuGib * 1024 ** 3, isUnifiedMemory: true },
         },
       });
       page = await renderPage(createElement(App), (text) => text.includes('Download model'));
       const offered = [...page.container.querySelectorAll<HTMLInputElement>('input[type=radio]')].map((el) => el.value);
-      expect(offered).not.toContain('Qwen4-35B-A3B');
+      expect(offered).toContain('Qwen4-35B-A3B');
       expect(offered).toContain('Hy4-flash');
-      const checked = page.container.querySelector<HTMLInputElement>('input:checked');
-      expect(checked?.value).toBe('Inkling-2-Mini');
-      expect(checked?.closest('label')?.textContent).toContain('Recommended');
+      const sparkChecked = page.container.querySelector<HTMLInputElement>('input:checked');
+      expect(sparkChecked?.value).toBe('Qwen4-35B-A3B');
+      expect(sparkChecked?.closest('label')?.textContent).toContain('Recommended');
+      expect(page.text()).toContain('Build NVFP4. More builds are on the Models page.');
+      expect(page.text()).toContain('About 46.9 GB to download.');
+
+      page.unmount();
+      page = undefined;
+      dispose();
+      dispose = stubApi({
+        ...spark,
+        '/catalog': { items: platformItems },
+        '/host': {
+          totalMemBytes: 128 * 1024 ** 3,
+          diskFreeBytes: null,
+          platform,
+          gpu: { backend: 'cuda', totalMemoryBytes: 48 * 1024 ** 3, isUnifiedMemory: false },
+        },
+      });
+      page = await renderPage(createElement(App), (text) => text.includes('Download model'));
+      expect(page.container.querySelector<HTMLInputElement>('input:checked')?.value).toBe('Qwen4-35B-A3B');
+      expect(page.text()).toContain('Build UD-Q6_K. More builds are on the Models page.');
+      expect(page.text()).toContain('About 51.9 GB to download.');
+
+      page.unmount();
+      page = undefined;
+      dispose();
+      dispose = stubApi({
+        ...spark,
+        '/catalog': { items: platformItems },
+        '/host': {
+          totalMemBytes: 48 * 1024 ** 3,
+          diskFreeBytes: null,
+          platform,
+          gpu: { backend: 'cuda', totalMemoryBytes: 48 * 1024 ** 3, isUnifiedMemory: false },
+        },
+      });
+      page = await renderPage(createElement(App), (text) => text.includes('Download model'));
+      expect(page.container.querySelector<HTMLInputElement>('input:checked')?.value).toBe('Qwen4-35B-A3B');
+      expect(page.text()).toContain('Build UD-Q4_K_XL. More builds are on the Models page.');
+      expect(page.text()).toContain('About 47.4 GB to download.');
+
+      page.unmount();
+      page = undefined;
+      dispose();
+      dispose = stubApi({
+        ...spark,
+        '/catalog': { items: platformItems },
+        '/host': {
+          totalMemBytes: 128 * 1024 ** 3,
+          diskFreeBytes: null,
+          platform,
+          gpu: { backend: 'cpu', totalMemoryBytes: 128 * 1024 ** 3 },
+        },
+      });
+      page = await renderPage(createElement(App), (text) => text.includes('Download model'));
+      const cpuOffered = [...page.container.querySelectorAll<HTMLInputElement>('input[type=radio]')].map(
+        (el) => el.value,
+      );
+      expect(cpuOffered).not.toContain('Qwen4-35B-A3B');
+      expect(cpuOffered).not.toContain('Hy4-flash');
+      const cpuChecked = page.container.querySelector<HTMLInputElement>('input:checked');
+      expect(cpuChecked?.value).toBe('Inkling-2-Mini');
+      expect(cpuChecked?.closest('label')?.textContent).toContain('Recommended');
     },
   );
 
@@ -507,15 +583,25 @@ describe('first model onboarding', () => {
   });
 
   it('offers one choice per model and names the build of a model with more builds in the dock', async () => {
-    dispose = stubApi(routes('/test/builds'));
+    dispose = stubApi({
+      ...routes('/test/builds'),
+      '/host': { totalMemBytes: 128 * 1024 ** 3, diskFreeBytes: null, platform: 'darwin' },
+    });
     await mount();
     const radios = [...page!.container.querySelectorAll<HTMLInputElement>('input[type=radio]')];
-    expect(radios.map((radio) => radio.value)).toEqual(offeredAt64.map((item) => item.label));
+    expect(radios.map((radio) => radio.value)).toEqual(visible.map((item) => item.label));
     const qwen4 = visible.find((item) => item.isDefault === true)!;
     expect(qwen4.label).toBe('Qwen4-35B-A3B');
     expect(qwen4.builds.length).toBeGreaterThan(1);
     expect(page!.text()).toContain('Build UD-Q6_K. More builds are on the Models page.');
     expect(page!.text()).toContain('About 51.9 GB to download.');
+    const single = visible.find((item) => item.label === 'Qwen3.8-Flash-Next');
+    expect(single).toBeDefined();
+    if (single !== undefined) {
+      await act(async () => page!.container.querySelector<HTMLInputElement>(`input[value="${single.label}"]`)!.click());
+      expect(page!.text()).not.toContain('More builds are on the Models page.');
+      expect(page!.text()).toContain(`About ${single.builds[0].sizeGb} GB to download.`);
+    }
 
     page!.unmount();
     page = undefined;

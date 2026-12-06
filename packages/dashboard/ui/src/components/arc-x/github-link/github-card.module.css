@@ -172,3 +172,10 @@
   clip-path: inset(50%);
   white-space: nowrap;
 }
+
+/* The link's actions close the card, under a hairline, with no pill of their own. */
+.actions {
+  margin-top: var(--space-1);
+  padding-top: var(--space-2);
+  border-top: 1px solid var(--border);
+}

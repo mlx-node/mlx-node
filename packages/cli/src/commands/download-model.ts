@@ -1,4 +1,4 @@
-import { constants, existsSync, readFileSync, readdirSync } from 'node:fs';
+import { constants, existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { readdir, copyFile, rm } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
@@ -21,6 +21,7 @@ import {
   ggufNextSteps,
   globSetLacksProjector,
   globToRegex,
+  isCompatTokenizerPath,
   isDefaultModelDownloadPath,
   isGgufRepoComplete,
   isGlobMatchedSetComplete,
@@ -261,7 +262,11 @@ async function resolveRemoteRevision(modelName: string, accessToken?: string): P
   }
 }
 
-async function verifyDownload(outputDir: string, weightFiles: string[]): Promise<boolean> {
+async function verifyDownload(
+  outputDir: string,
+  weightFiles: string[],
+  requiredFiles: readonly ListFileEntry[] = [],
+): Promise<boolean> {
   console.log('\nVerifying download...');
 
   let allPresent = true;
@@ -286,6 +291,23 @@ async function verifyDownload(outputDir: string, weightFiles: string[]): Promise
       allPresent = false;
     } else {
       console.log(`  ✓ ${file}`);
+    }
+  }
+
+  for (const file of requiredFiles) {
+    const path = join(outputDir, file.path);
+    let ok = false;
+    try {
+      const stat = statSync(path);
+      ok = stat.isFile() && (file.size <= 0 || stat.size === file.size);
+    } catch {
+      ok = false;
+    }
+    if (!ok) {
+      console.error(`  ✗ Missing or incomplete required file: ${file.path}`);
+      allPresent = false;
+    } else {
+      console.log(`  ✓ ${file.path}`);
     }
   }
 
@@ -709,10 +731,61 @@ export async function run(argv: string[]) {
         !globPatterns?.length &&
         canShortCircuitFullRun(completion!, outputDir, isModelAlreadyDownloaded(outputDir, existingTopLevelFiles))
       ) {
-        await repairSidecarsBeforeReturn();
-        console.log(`Model already up to date (revision ${remoteSha.slice(0, 7)}).\n`);
-        console.log('Use --force to re-verify every file against upstream.\n');
-        return;
+        const compatFiles = completion!.files.filter(isCompatTokenizerPath);
+        const isValidNonEmptyFile = (relPath: string): boolean => {
+          try {
+            const st = statSync(join(outputDir, relPath));
+            return st.isFile() && st.size > 0;
+          } catch {
+            return false;
+          }
+        };
+        const hasCertifiedTokenizer =
+          isValidNonEmptyFile('tokenizer.json') ||
+          (compatFiles.includes('tokenizer-compat/tokenizer.json') &&
+            compatFiles.includes('tokenizer-compat/chat_template.jinja') &&
+            compatFiles.every(isValidNonEmptyFile));
+        if (hasCertifiedTokenizer) {
+          await repairSidecarsBeforeReturn();
+          console.log(`Model already up to date (revision ${remoteSha.slice(0, 7)}).\n`);
+          console.log('Use --force to re-verify every file against upstream.\n');
+          return;
+        }
+        // No root tokenizer and no certified full compat tokenizer set:
+        // inspect the pinned remote manifest once so repos shipping `tokenizer-compat/*`
+        // (e.g. Qwen4 NVFP4) repair missing or truncated compat assets while reusing
+        // already-present shards, and tokenizer-less repos (e.g. DFlash2 drafts) still
+        // short-circuit cleanly — failing open to the already-validated local marker if
+        // the tree endpoint is temporarily unreachable.
+        let missingCompatTokenizer = false;
+        try {
+          console.log('Fetching file list from HuggingFace...\n');
+          cachedManifest = await getModelFiles(
+            modelName,
+            HUGGINGFACE_TOKEN,
+            globPatterns,
+            remoteSha,
+            completion!.files,
+          );
+          missingCompatTokenizer = cachedManifest.filesToDownload.some((f) => {
+            if (!isCompatTokenizerPath(f.path)) return false;
+            try {
+              const st = statSync(join(outputDir, f.path));
+              return !st.isFile() || (f.size > 0 && st.size !== f.size);
+            } catch {
+              return true;
+            }
+          });
+        } catch {
+          cachedManifest = null;
+          missingCompatTokenizer = false;
+        }
+        if (!missingCompatTokenizer) {
+          await repairSidecarsBeforeReturn();
+          console.log(`Model already up to date (revision ${remoteSha.slice(0, 7)}).\n`);
+          console.log('Use --force to re-verify every file against upstream.\n');
+          return;
+        }
       }
     } else {
       verifyContent = true;
@@ -1184,7 +1257,8 @@ export async function run(argv: string[]) {
     console.log('Note: After download, convert to MLX format:');
     console.log(`    mlx convert --input ${outputDir} --output ${outputDir}-mlx-bf16\n`);
 
-    const success = await verifyDownload(outputDir, weightFiles);
+    const requiredFiles = filesToDownload.filter((file) => isCompatTokenizerPath(file.path));
+    const success = await verifyDownload(outputDir, weightFiles, requiredFiles);
     if (success) {
       await finalizeSync();
       console.log('\nModel downloaded successfully!\n');

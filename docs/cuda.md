@@ -173,7 +173,7 @@ The Windows build targets RTX Spark (`sm_121a`) by default. Qwen3-0.6B in BF16 S
 
 The [latest release](https://github.com/mlx-node/mlx-node/releases/latest) has preview builds of Portato, the desktop app, for both machines. The macOS build on the same page is the main one. These two are previews for inference only. Pick the file for your system on the release page.
 
-**Windows ARM64 (RTX Spark).** Download the setup program and run it. It installs for the current user and bundles the CUDA, cuDNN and OpenBLAS libraries. You need an NVIDIA driver of version R615 or newer. It does not update itself: run the new setup program to update.
+**Windows ARM64 (RTX Spark).** Download the setup program and run it. It installs for the current user and bundles the CUDA, cuDNN and OpenBLAS libraries. You need an NVIDIA driver of version R615 or newer. It does not update itself: run the new setup program to update. You do not need the CUDA toolkit: the first time the app starts, it writes the CUDA headers that NVRTC carries to `%USERPROFILE%\.cache\mlx-node\nvrtc-headers` (about 20 MB, one folder per NVRTC build). Uninstalling keeps that folder; delete it by hand to free the space.
 
 **Linux arm64 (DGX Spark, DGX OS based on Ubuntu 24.04).** Download the `.deb` file and install it:
 

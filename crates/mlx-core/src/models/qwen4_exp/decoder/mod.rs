@@ -141,6 +141,15 @@ pub trait GroupBanks {
 #[derive(Clone, Default)]
 pub struct LayerCache {
     conv: Option<MxArray>,
+    /// Optional origin of `conv` when sliced from a multi-lane `conv_out`
+    /// (`[L_prev, hist_len, W]`): `(Weak<MxHandle> of conv, Arc<conv_out>, lane_idx)`.
+    /// Validated via `Weak::ptr_eq` against `conv.handle` so overwriting `conv`
+    /// anywhere automatically invalidates this hint with zero stale-cache risk.
+    pub(super) conv_origin: Option<(
+        std::sync::Weak<crate::array::MxHandle>,
+        std::sync::Arc<MxArray>,
+        u32,
+    )>,
     recurrent: Option<MxArray>,
     keys: Option<MxArray>,
     values: Option<MxArray>,
@@ -162,7 +171,7 @@ pub struct LayerCache {
     /// Complete indexer blocks of a paged sequence: their pooled keys live
     /// in the pool's index plane (Splash `PageStorage::indexOffset`).
     index_blocks: usize,
-    ple_conv: Option<MxArray>,
+    pub ple_conv: Option<MxArray>,
     /// True when Metal write-before-attention (`sparse_qsa_qkv_prep_store`)
     /// already wrote this window's K/V directly into the paged pool.
     paged_kv_prewritten: bool,
@@ -303,9 +312,24 @@ pub enum GroupPoll {
     Older,
 }
 
+/// Controls how `prefill_group_inner` and `step_resumable_prefill_pass`
+/// populate `Decoder::last_chunk_hidden`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in super::super) enum ChunkHiddenCapture {
+    /// Do not populate `last_chunk_hidden` (non-MTP paged / prompt prefills).
+    Off,
+    /// Slice into `tokens.len()` per-row `[1, 1, 4H]` views (public
+    /// `Decoder::prefill_chunk` contract and verification).
+    PerRow,
+    /// Retain the single contiguous `[1, tokens.len(), 4H]` window directly
+    /// for `observe_mtp_chunk` / `observe_mtp_window` (avoids thousands of
+    /// per-row `slice_axis` + re-concatenation ops per prefill chunk).
+    ContiguousWindow,
+}
+
 #[derive(Clone, Default)]
 pub struct DecoderState {
-    caches: Vec<LayerCache>,
+    pub caches: Vec<LayerCache>,
     history: Vec<u32>,
     positions: Vec<[i64; 3]>,
     rope_delta: i64,
@@ -421,17 +445,47 @@ pub struct Decoder {
     /// Reusable per-step Int32 metadata for solo paged CUDA AR attention
     /// (`cuda_paged_attention_single`), shared across all 12 QSA layers of a token.
     cuda_solo_ar_qsa_meta: Option<attention_window::SoloArQsaMeta>,
+    /// Reusable per-window Int32 metadata for paged CUDA prefill attention
+    /// (`cuda_paged_attention_window`), shared across all QSA layers of a chunk.
+    cuda_prefill_window_qsa_meta: Option<attention_window::PrefillWindowQsaMeta>,
     /// Cached FP32 `(scale, dt)` per GDN layer so `gdn_mix`/`gdn_batch` never
     /// repeat `dense().astype(F32)` on every token/verify cycle.
     cuda_gdn_scale_dt: std::collections::HashMap<usize, (MxArray, MxArray)>,
     /// Precomputed per-layer PLE constants, safetensors shard ranges, and
     /// formatted weight keys (populated once in `Decoder::new`).
     ple_meta: Vec<Option<ple::PleLayerMeta>>,
-    /// Whether `prefill_group_inner` / `step_resumable_prefill_pass` populates
-    /// per-token `last_chunk_hidden` slices (`true` by default for direct
-    /// `Decoder::prefill_chunk` / MTP callers; cleared on non-MTP paged and
-    /// prompt prefills to skip allocating unused per-row `slice_axis` arrays).
-    capture_chunk_hidden: bool,
+    /// Cached linear-chain parent index arrays `[-1, 0, ..., r - 2]` (`[r]` Int32)
+    /// for `r in 1..=8`, reused by Metal fused PLE in `verify_lanes`.
+    pub ple_chain_parents: [Option<MxArray>; 8],
+    /// Cached check of whether every GDN layer's `norm` and `conv1d` weights are
+    /// Float32 (required by Metal AOT `gdn_verify_tree_deferred`).
+    pub metal_gdn_weights_f32: Option<bool>,
+    /// Deferred Metal solo tree-commit arrays (PLE conv, QSA index planes/tails)
+    /// held until fused into the next `propose_tree_lattice` eval or drained at
+    /// any boundary via [`Self::flush_pending_tree_commit`].
+    pub pending_tree_commit_flush: Vec<MxArray>,
+    /// True when a deferred Metal solo tree commit also left unsubmitted dirty
+    /// KV compaction / index pool writes on `self.paged`.
+    pub has_deferred_tree_commit_pool_writes: bool,
+    /// Owning sequence of the active deferred Metal solo tree commit (`Some(seq)`
+    /// while `pending_tree_commit_flush` or `has_deferred_tree_commit_pool_writes`
+    /// is armed). Used so peer teardown/eviction never discards another active
+    /// sequence's committed KV/index writes.
+    pub pending_tree_commit_seq: Option<crate::transformer::paged_kv_cache_adapter::SeqId>,
+    /// Per-sequence quarantine of failed deferred Metal solo tree commits.
+    /// Keying by `SeqId` isolates a failed owner so healthy peer lanes continue
+    /// proposing/decoding unaffected while the failed owner fails closed on its
+    /// next step and invalidates warm reuse in `finalize_paged_turn`.
+    failed_tree_commit_seqs:
+        std::collections::HashMap<crate::transformer::paged_kv_cache_adapter::SeqId, String>,
+    /// Wave counter used to throttle macOS `check_forward_headroom` Mach VM
+    /// syscalls on fully resident direct loads (`wave 0` and every 64th wave).
+    pub verify_headroom_wave: u64,
+    /// How `prefill_group_inner` / `step_resumable_prefill_pass` populates
+    /// `last_chunk_hidden` (`PerRow` by default for direct `Decoder::prefill_chunk`
+    /// callers; `ContiguousWindow` for paged MTP tracking; `Off` on non-MTP paged
+    /// and prompt prefills).
+    capture_chunk_hidden: ChunkHiddenCapture,
     /// Per-layer pending CUDA deferred GDN recurrent updates (flat speculative verify).
     cuda_pending_gdn: Vec<Option<CudaPendingGdn>>,
     /// Per-layer pending Metal deferred GDN recurrent + conv updates (batched speculative verify).
@@ -694,7 +748,14 @@ impl Decoder {
             cuda_verify_row_caches: None,
             cuda_gdn_scale_dt: Default::default(),
             ple_meta: Vec::new(),
-            capture_chunk_hidden: true,
+            ple_chain_parents: [const { None }; 8],
+            metal_gdn_weights_f32: None,
+            pending_tree_commit_flush: Vec::new(),
+            has_deferred_tree_commit_pool_writes: false,
+            pending_tree_commit_seq: None,
+            failed_tree_commit_seqs: std::collections::HashMap::new(),
+            verify_headroom_wave: 0,
+            capture_chunk_hidden: ChunkHiddenCapture::PerRow,
             cuda_verify_final_window: None,
             cuda_verify_final_normed: None,
             cuda_ar_lazy_logits: false,
@@ -718,6 +779,7 @@ impl Decoder {
             gather_block_cache: Default::default(),
             cuda_qk_norm_bf16: Default::default(),
             cuda_solo_ar_qsa_meta: None,
+            cuda_prefill_window_qsa_meta: None,
             yarn,
             cuda_yarn_params,
             verification: None,
@@ -789,7 +851,10 @@ impl Decoder {
         Ok(d)
     }
 
-    pub(super) fn set_capture_chunk_hidden(&mut self, capture: bool) -> bool {
+    pub(super) fn set_capture_chunk_hidden(
+        &mut self,
+        capture: ChunkHiddenCapture,
+    ) -> ChunkHiddenCapture {
         std::mem::replace(&mut self.capture_chunk_hidden, capture)
     }
 
@@ -907,6 +972,13 @@ impl Decoder {
         cache.active_index_keys()
     }
     pub fn take_state(&mut self) -> DecoderState {
+        if let Err(err) = self.flush_pending_tree_commit("qwen4::decoder::take_state") {
+            tracing::warn!(
+                target: "mlx_core::qwen4_exp",
+                error = %err,
+                "failed to flush pending Metal tree commit in take_state"
+            );
+        }
         if let Err(err) = self.settle_cuda_pending_gdn() {
             tracing::warn!(
                 target: "mlx_core::qwen4_exp",
@@ -941,6 +1013,14 @@ impl Decoder {
         state
     }
     pub fn restore_state(&mut self, state: DecoderState) {
+        if let Err(err) = self.flush_pending_tree_commit("qwen4::decoder::restore_state") {
+            tracing::warn!(
+                target: "mlx_core::qwen4_exp",
+                error = %err,
+                "failed to flush pending Metal tree commit in restore_state"
+            );
+            self.discard_pending_tree_commit();
+        }
         self.rotary_tables.get_mut().clear();
         *self.rotary_cos_sin_cache.borrow_mut() = None;
         *self.sparse_qsa_meta_cache.borrow_mut() = None;
@@ -1049,10 +1129,11 @@ impl Decoder {
     /// of its own; `None` where an indexer key still waits for a block or a
     /// cache holds rows the pool does not (no pages, media M-RoPE, draft
     /// history).
-    pub(super) fn cell(&mut self, grid: usize) -> Result<Option<super::prefix_state::Cell>> {
+    pub fn cell(&mut self, grid: usize) -> Result<Option<super::prefix_state::Cell>> {
         if self.paged.is_none() || self.has_media_rope() || !self.media_digests.is_empty() {
             return Ok(None);
         }
+        self.flush_pending_tree_commit("qwen4::decoder::cell")?;
         self.settle_cuda_pending_gdn()?;
         self.settle_metal_pending_gdn()?;
         Self::cell_from_caches(&self.caches, grid, false, 0, Vec::new(), 0, false)
@@ -1072,6 +1153,7 @@ impl Decoder {
         if self.paged.is_none() {
             return Ok(None);
         }
+        self.flush_pending_tree_commit("qwen4::decoder::cell_with_media")?;
         self.settle_cuda_pending_gdn()?;
         self.settle_metal_pending_gdn()?;
         Self::cell_from_caches(
@@ -1176,6 +1258,191 @@ impl Decoder {
     /// preemption, or full decoder reset).
     pub(super) fn clear_gather_block_cache(&mut self) {
         self.gather_block_cache.get_mut().clear();
+        self.cuda_prefill_window_qsa_meta = None;
+    }
+
+    /// Cached linear-chain parent index array `[-1, 0, ..., rows - 2]` (`[rows]` Int32)
+    /// for `rows in 1..=8`, reused by Metal fused `ple_gate_conv_tree_metal` in `verify_lanes`.
+    pub(super) fn ple_chain_parent(&mut self, rows: usize) -> Result<MxArray> {
+        if !(1..=8).contains(&rows) {
+            let parents: Vec<i32> = (0..rows).map(|j| j as i32 - 1).collect();
+            return MxArray::from_int32(&parents, &[rows as i64]);
+        }
+        if let Some(cached) = &self.ple_chain_parents[rows - 1] {
+            return Ok(cached.clone());
+        }
+        let parents: Vec<i32> = (0..rows).map(|j| j as i32 - 1).collect();
+        let arr = MxArray::from_int32(&parents, &[rows as i64])?;
+        self.ple_chain_parents[rows - 1] = Some(arr.clone());
+        Ok(arr)
+    }
+
+    /// macOS forward-headroom check throttled on fully resident direct loads:
+    /// checks wave 0 and every 64th wave when `plan.direct && !direct_fill_pass()`
+    /// so verify waves do not invoke Mach VM syscalls (`host_statistics64` +
+    /// `sysctl`) while the GPU is idle. Non-direct and direct-fill loads still
+    /// check every wave.
+    pub fn check_verify_forward_headroom(&mut self) -> Result<()> {
+        if !cfg!(target_os = "macos") {
+            return Ok(());
+        }
+        if self.weights.plan.direct && !self.weights.direct_fill_pass() {
+            if !self.verify_headroom_wave.is_multiple_of(64) {
+                self.verify_headroom_wave = self.verify_headroom_wave.wrapping_add(1);
+                return Ok(());
+            }
+            self.weights.check_forward_headroom()?;
+            self.verify_headroom_wave = self.verify_headroom_wave.wrapping_add(1);
+            return Ok(());
+        }
+        self.weights.check_forward_headroom()
+    }
+
+    #[inline]
+    pub fn has_pending_tree_commit(&self) -> bool {
+        !self.pending_tree_commit_flush.is_empty() || self.has_deferred_tree_commit_pool_writes
+    }
+
+    /// Record a deferred Metal solo tree-commit failure for `seq` so `seq`
+    /// fails closed and cannot retain warm cache while healthy peers continue.
+    pub(in super::super) fn mark_tree_commit_failed(
+        &mut self,
+        seq: crate::transformer::paged_kv_cache_adapter::SeqId,
+        err: String,
+    ) {
+        self.failed_tree_commit_seqs.insert(seq, err);
+    }
+
+    /// Clear any quarantined deferred tree-commit error for `seq` once its
+    /// cache has been invalidated/released.
+    pub(in super::super) fn clear_tree_commit_failed(
+        &mut self,
+        seq: crate::transformer::paged_kv_cache_adapter::SeqId,
+    ) {
+        self.failed_tree_commit_seqs.remove(&seq);
+    }
+
+    /// Fail closed if `seq` has a quarantined deferred Metal tree-commit error.
+    pub fn check_tree_commit_failed(
+        &self,
+        seq: crate::transformer::paged_kv_cache_adapter::SeqId,
+    ) -> Result<()> {
+        if let Some(err) = self.failed_tree_commit_seqs.get(&seq) {
+            return Err(Error::from_reason(err.clone()));
+        }
+        Ok(())
+    }
+
+    /// Fail closed if the currently active paged sequence has a quarantined
+    /// deferred Metal tree-commit error.
+    pub(super) fn check_active_tree_commit_failed(&self) -> Result<()> {
+        if self.failed_tree_commit_seqs.is_empty() {
+            return Ok(());
+        }
+        if let Some(active) = self.paged.as_ref().and_then(|a| a.active_seq_id()) {
+            self.check_tree_commit_failed(active)?;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub fn pending_tree_commit_owner(
+        &self,
+    ) -> Option<crate::transformer::paged_kv_cache_adapter::SeqId> {
+        if self.has_pending_tree_commit() {
+            self.pending_tree_commit_seq
+        } else {
+            None
+        }
+    }
+
+    /// Clear deferred Metal solo tree-commit state and mark pool writes
+    /// submitted ONLY after a caller successfully flushed or evaluated them.
+    pub(super) fn clear_pending_tree_commit_submitted(&mut self) {
+        self.pending_tree_commit_flush.clear();
+        self.pending_tree_commit_seq = None;
+        if self.has_deferred_tree_commit_pool_writes {
+            self.has_deferred_tree_commit_pool_writes = false;
+            if let Some(adapter) = self.paged.as_mut() {
+                adapter.mark_pending_pool_writes_submitted();
+            }
+        }
+    }
+
+    /// Discard deferred Metal solo tree-commit flush arrays without submitting
+    /// (called on reset/abort/failure cleanup after GPU sync). Also discards
+    /// any dirty paged-pool write handles if this deferred commit owned them so
+    /// a failed/aborted sequence never leaks dirty native pool arrays to peers.
+    pub(in super::super) fn discard_pending_tree_commit(&mut self) {
+        self.pending_tree_commit_flush.clear();
+        self.pending_tree_commit_seq = None;
+        if self.has_deferred_tree_commit_pool_writes {
+            self.has_deferred_tree_commit_pool_writes = false;
+            if let Some(adapter) = self.paged.as_mut() {
+                adapter.discard_pending_pool_writes();
+            }
+        }
+    }
+
+    /// Flush any deferred Metal solo tree-commit arrays and dirty KV/index pool
+    /// writes in one barrier before crossing any boundary.
+    pub(in super::super) fn flush_pending_tree_commit(&mut self, ctx: &str) -> Result<()> {
+        self.drain_pending_tree_commit(ctx, false)
+    }
+
+    /// Synchronously evaluate and confirm any deferred Metal solo tree-commit
+    /// arrays and dirty KV/index pool writes (used on turn close before
+    /// retaining a warm cache so a GPU execution failure invalidates reuse).
+    pub(in super::super) fn eval_pending_tree_commit(&mut self, ctx: &str) -> Result<()> {
+        self.drain_pending_tree_commit(ctx, true)
+    }
+
+    fn drain_pending_tree_commit(&mut self, ctx: &str, sync_eval: bool) -> Result<()> {
+        if !self.has_pending_tree_commit() {
+            return Ok(());
+        }
+        if self.has_deferred_tree_commit_pool_writes
+            && self.paged.as_ref().is_some_and(
+                crate::transformer::paged_kv_cache_adapter::PagedKVCacheAdapter::is_gpu_sync_faulted,
+            )
+        {
+            return Err(Error::from_reason(format!(
+                "paged KV adapter already hit a GPU sync fault before deferred tree commit in {ctx}"
+            )));
+        }
+        let pool_writes = if self.has_deferred_tree_commit_pool_writes {
+            self.paged
+                .as_ref()
+                .map(
+                    crate::transformer::paged_kv_cache_adapter::PagedKVCacheAdapter::pending_pool_write_arrays_for_eval,
+                )
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let refs: Vec<&MxArray> = self
+            .pending_tree_commit_flush
+            .iter()
+            .chain(pool_writes.iter())
+            .collect();
+        if !refs.is_empty() {
+            if sync_eval {
+                MxArray::eval_arrays_with_context(&refs, ctx)?;
+            } else {
+                MxArray::flush_graph_barrier_with_context(&refs, ctx)?;
+            }
+        }
+        if sync_eval {
+            // Follow `eval_arrays_with_context` with checked GPU stream sync:
+            // MLX's `array::wait()` skips `check_error()` if Metal's completion
+            // handler already signaled the event, whereas `synchronize()` runs
+            // `error_.check()` unconditionally so a failed GPU command buffer
+            // fails closed before `finalize_paged_turn` or peer release continues.
+            let sync_ctx = format!("{ctx}::sync");
+            crate::transformer::paged_kv_cache_adapter::synchronize_gpu_streams_checked(&sync_ctx)?;
+        }
+        self.clear_pending_tree_commit_submitted();
+        Ok(())
     }
 
     fn reset_sequence_fields(&mut self) {
@@ -1206,6 +1473,7 @@ impl Decoder {
 
     pub fn reset(&mut self) {
         self.clear_gather_block_cache();
+        self.discard_pending_tree_commit();
         self.reset_sequence_fields();
     }
 
@@ -1429,19 +1697,27 @@ impl Decoder {
             return Ok(out);
         }
         if super::cuda_qwen4_fast_enabled()
-            && (kh, nh, kd, vd) == (16, 48, 128, 128)
+            && kd == 128
+            && vd == 128
+            && kh > 0
+            && nh > 0
+            && nh % kh == 0
             && c.linear_conv_kernel_dim == 4
             && c.rms_norm_eps.is_finite()
             && c.rms_norm_eps > 0.0
             && qkv.dtype()? == DType::BFloat16
             && z.dtype()? == DType::BFloat16
-            && conv.dtype()? == DType::Float32
         {
+            let conv_f32 = if conv.dtype()? == DType::Float32 {
+                conv.clone()
+            } else {
+                conv.astype(DType::Float32)?
+            };
             let (scale, dt) = self.gdn_scale_dt(i, &p, &g)?;
             let w = self.dense(&format!("{p}.norm.weight"), &format!("{g}.ssm_norm.weight"))?;
             let old_conv = cache.conv.clone();
             if let Some([q, k, v, decay, beta]) =
-                math::gdn_prepare(qkv, a, b, &conv, &mut cache.conv, &scale, &dt)?
+                math::gdn_prepare(qkv, a, b, &conv_f32, &mut cache.conv, &scale, &dt)?
             {
                 let (state, can_alias) = match &cache.recurrent {
                     Some(s) => {
@@ -2110,10 +2386,10 @@ impl Decoder {
         let c = self.config.clone();
         let p = format!("layers.{i}.mlp");
         let g = format!("blk.{i}");
-        let (selected, scores, fused_shared_gate) = if let Some((ids, sc, sg)) =
+        let (selected, scores, fused_shared_gate, router_logits) = if let Some((ids, sc, sg)) =
             self.metal_fused_router(x, i)?
         {
-            (ids, sc, Some(sg))
+            (ids, sc, Some(sg), None)
         } else {
             let logits = self.linear(
                 x,
@@ -2135,7 +2411,7 @@ impl Decoder {
                     let scores = scores.div(&scores.sum(Some(&[-1]), Some(true))?)?;
                     (selected, scores)
                 };
-            (selected, scores, None)
+            (selected, scores, None, Some(logits))
         };
         if self.in_mtp() {
             let sum = if let Some(sum) = self.mtp_resident_experts(x, &selected, &scores)? {
@@ -2160,7 +2436,8 @@ impl Decoder {
             return Ok(out);
         }
         if self.device_routes.is_off()
-            && let Some(out) = self.cuda_fused_moe(x, &selected, &scores, i)?
+            && let Some(out) =
+                self.cuda_fused_moe(x, &selected, &scores, router_logits.as_ref(), i)?
         {
             return Ok(out);
         }
@@ -2253,8 +2530,13 @@ impl Decoder {
         }
         let main = self.gguf();
         let c = self.config.clone();
-        if main {
-            let fused_routes = self.metal_fused_router(x, i)?;
+        let has_nvfp4 = self.weights.nvfp4_bank(i).is_some();
+        if main || (super::cuda_qwen4_fast_enabled() && has_nvfp4 && (2..=16).contains(&rows)) {
+            let fused_routes = if main {
+                self.metal_fused_router(x, i)?
+            } else {
+                None
+            };
             let routes_and_gate = if let Some((selected, scores, shared_gate)) = fused_routes {
                 Some((selected, scores, Some(shared_gate)))
             } else {
@@ -2280,12 +2562,18 @@ impl Decoder {
                             let scores = scores.div(&scores.sum(Some(&[-1]), Some(true))?)?;
                             (selected, scores)
                         };
-                    if let Some(out) = self.cuda_fused_moe(x, &selected, &scores, i)? {
+                    if let Some(out) =
+                        self.cuda_fused_moe(x, &selected, &scores, Some(&logits), i)?
+                    {
                         return Ok(out);
                     }
                 }
-                math::rows::singleton_routes(&logits, c.num_experts_per_tok)?
-                    .map(|(selected, scores)| (selected, scores, None))
+                if main {
+                    math::rows::singleton_routes(&logits, c.num_experts_per_tok)?
+                        .map(|(selected, scores)| (selected, scores, None))
+                } else {
+                    None
+                }
             };
             if let Some((selected, scores, fused_shared_gate)) = routes_and_gate {
                 if let Some(out) = self.tentative_shared_expert_rows_with_gate(
@@ -2962,11 +3250,58 @@ impl Decoder {
         Ok((stream, next_normed, saved))
     }
 
-    /// Whether fused Metal `lm_head` + argmax (`lm_head_q8_argmax` or
-    /// `lm_head_q6k_argmax`) is available for `output.weight` on this model.
+    /// Whether zero-DRAM fused `lm_head` + greedy argmax is available on this model
+    /// (CUDA: RowMajor `Q6_K`, symmetric `Q8_0`, or dense `BF16`;
+    ///  Metal: symmetric `Q8_0` or `q6k@t64`).
     pub(in super::super) fn supports_lm_head_greedy(&self) -> bool {
-        !super::cuda_qwen4_fast_enabled()
-            && crate::engine::persistence::compiled_forward_backend_available()
+        if super::cuda_qwen4_fast_enabled() {
+            let key = self.key("lm_head.weight", "output.weight");
+            let Some(bank) = self.weights.resident_bank(&key) else {
+                return false;
+            };
+            let k = self.config.hidden_size;
+            if k < 64 || !k.is_multiple_of(64) {
+                return false;
+            }
+            // 1. RowMajor Q6_K (`UD-Q4_K_XL` `output.weight`)
+            if bank.mode == "q6k"
+                && bank.bits == 6
+                && bank.group == 16
+                && k >= 256
+                && k.is_multiple_of(256)
+                && bank.values.ndim().ok() == Some(2)
+                && bank.values.dtype().ok() == Some(DType::Uint32)
+                && bank
+                    .scales
+                    .as_ref()
+                    .is_some_and(|s| s.dtype().ok() == Some(DType::Int8))
+                && bank
+                    .biases
+                    .as_ref()
+                    .is_some_and(|b| b.dtype().ok() == Some(DType::Float16))
+            {
+                return true;
+            }
+            // 2. Symmetric Q8_0 (`q8_symmetric_128`, `mode="affine"`, `bits=8`, `group=32`)
+            if bank.q8_symmetric_128
+                && bank.mode == "affine"
+                && bank.bits == 8
+                && bank.group == 32
+                && bank.values.ndim().ok() == Some(2)
+                && bank.values.dtype().ok() == Some(DType::Uint32)
+                && bank.scales.as_ref().is_some_and(|s| {
+                    matches!(
+                        s.dtype().ok(),
+                        Some(DType::Float16 | DType::BFloat16 | DType::Float32)
+                    )
+                })
+            {
+                return true;
+            }
+            // 3. Dense BF16 (`RadixArk/Qwen4-35B-A3B-NVFP4` `lm_head.weight`)
+            return bank.bf16_matrix().ok().flatten().is_some();
+        }
+        crate::engine::persistence::compiled_forward_backend_available()
             && self.gguf()
             && (self
                 .weights
@@ -2982,12 +3317,54 @@ impl Decoder {
                     .is_some())
     }
 
-    /// Fused Metal `lm_head` + greedy argmax (`[M]` Int32) for `M in 1..=16`,
-    /// supporting both symmetric Q8_0 and `q6k@t64` `output.weight` without
-    /// materializing the `[M, V]` BF16 logits buffer.
+    /// Fused zero-DRAM `lm_head` + greedy argmax (`[M]` Int32) for `M in 1..=16`
+    /// without materializing `[M, V]` logits.
     /// Returns `Ok(None)` when ineligible so callers can fall back to `lm_head` + `argmax`.
     pub(in super::super) fn lm_head_greedy(&mut self, mixed: &MxArray) -> Result<Option<MxArray>> {
         if !self.supports_lm_head_greedy() || mixed.dtype()? != DType::BFloat16 {
+            return Ok(None);
+        }
+        if super::cuda_qwen4_fast_enabled() {
+            let key = self.key("lm_head.weight", "output.weight");
+            let Some(bank) = self.weights.resident_bank(&key) else {
+                return Ok(None);
+            };
+            if bank.mode == "q6k"
+                && bank.bits == 6
+                && bank.group == 16
+                && let (Some(scales), Some(biases)) = (&bank.scales, &bank.biases)
+            {
+                return Ok(crate::kernels::linear::q6k_lm_head_greedy_argmax(
+                    mixed,
+                    &bank.values,
+                    scales,
+                    biases,
+                )?
+                .map(|(ids, _)| ids));
+            }
+            if bank.q8_symmetric_128
+                && bank.mode == "affine"
+                && bank.bits == 8
+                && bank.group == 32
+                && let Some(scales) = &bank.scales
+            {
+                return Ok(crate::kernels::hy4::lm_head_greedy_argmax_bf16(
+                    mixed,
+                    &bank.values,
+                    Some(scales),
+                    crate::kernels::hy4::LmHeadWeightMode::SymQ8,
+                )?
+                .map(|(ids, _)| ids));
+            }
+            if let Some(bf16_w) = bank.bf16_matrix()? {
+                return Ok(crate::kernels::hy4::lm_head_greedy_argmax_bf16(
+                    mixed,
+                    bf16_w,
+                    None,
+                    crate::kernels::hy4::LmHeadWeightMode::Bf16,
+                )?
+                .map(|(ids, _)| ids));
+            }
             return Ok(None);
         }
         if let Some((w_u32, scales_f16)) = self.weights.q8_symmetric_bank("output.weight")? {
@@ -3011,6 +3388,8 @@ impl Decoder {
     }
 
     fn step_with_head(&mut self, token: u32, head: DecodeHead) -> Result<MxArray> {
+        self.check_active_tree_commit_failed()?;
+        self.flush_pending_tree_commit("qwen4::decoder::step")?;
         self.settle_cuda_pending_gdn()?;
         self.settle_metal_pending_gdn()?;
         self.rotary_tables.get_mut().clear();
@@ -3126,7 +3505,7 @@ impl Decoder {
     ) -> Result<(MxArray, Option<MxArray>)> {
         let has_ple = self.config.ple_layer_ids.contains(&(i + 1));
         if has_ple {
-            x = self.ple_apply(&x, &[token], i, cache)?;
+            x = self.ple_apply(&x, &[token], i, cache, None)?;
         }
         let (mixed, gate) = self.hyper_with_norm(
             &x,
@@ -3203,6 +3582,7 @@ impl Decoder {
         if tokens.is_empty() || tokens.len() > 8 {
             return Err(Error::from_reason("Qwen4 verification width must be 1-8"));
         }
+        self.flush_pending_tree_commit("qwen4::decoder::verify_chunk")?;
         self.settle_cuda_pending_gdn()?;
         self.settle_metal_pending_gdn()?;
         self.rotary_tables.get_mut().clear();
@@ -3215,9 +3595,7 @@ impl Decoder {
         }
         let pass = std::mem::replace(&mut self.decode_pass, true);
         let result = (|| {
-            if cfg!(target_os = "macos") {
-                self.weights.check_forward_headroom()?;
-            }
+            self.check_verify_forward_headroom()?;
             self.prefill_chunk_inner(tokens, &[], None, false)?;
             // The pass stays open through the head: these rows are row-exact
             // too, and `linear_rows` is batched outside a verification pass.
@@ -3362,6 +3740,7 @@ impl Decoder {
         embedding: Option<&MxArray>,
         embedding_ahead: bool,
     ) -> Result<MxArray> {
+        self.flush_pending_tree_commit("qwen4::decoder::begin_decode_token")?;
         let base = self.history.len();
         if base + 1 > self.context_window || token as usize >= self.config.vocab_size {
             return Err(Error::from_reason(
@@ -3429,6 +3808,7 @@ impl Decoder {
         head: DecodeHead,
     ) -> Result<MxArray> {
         if self.verification.is_none() {
+            self.flush_pending_tree_commit("qwen4::decoder::decode_token")?;
             self.settle_cuda_pending_gdn()?;
             self.settle_metal_pending_gdn()?;
         }

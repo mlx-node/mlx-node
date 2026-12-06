@@ -72,6 +72,15 @@ impl MxArray {
         MxArray::from_handle(handle, "array_from_uint8")
     }
 
+    /// Create an MxArray with MLX `bool_` dtype directly from a host `&[bool]`
+    /// slice (1 byte per element, zero GPU dispatches).
+    pub fn from_bool(data: &[bool], shape: &[i64]) -> Result<Self> {
+        validate_data_shape(data.len(), shape, "from_bool")?;
+        let handle =
+            unsafe { sys::mlx_array_from_bool(data.as_ptr(), shape.as_ptr(), shape.len()) };
+        MxArray::from_handle(handle, "array_from_bool")
+    }
+
     /// Create an MxArray from raw int8 bytes (bit-reinterpret, no numeric
     /// conversion). Used for loading sym8 per-channel symmetric int8 weights
     /// (1 byte per element). NOT from_uint8 + astype — that would numerically

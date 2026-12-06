@@ -14,7 +14,7 @@ namespace {
 
 using namespace mlx_node::hy4_cuda;
 
-constexpr char hy4_hc_engram_source[] =
+static const char hy4_hc_engram_source[] =
 #include "cuda/hy4_fp4_helpers.cu.inc"
 #include "cuda/hy4_hc_engram.cu.inc"
     ;

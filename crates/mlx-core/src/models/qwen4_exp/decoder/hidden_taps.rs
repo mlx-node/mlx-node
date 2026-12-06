@@ -296,7 +296,7 @@ pub(super) fn stream_mean(x: &MxArray, hc: usize, hidden: usize) -> Result<MxArr
     STREAM_MEANS.with(|n| n.set(n.get() + 1));
     if hc == 4 && x.dtype()? == DType::BFloat16 {
         if super::super::cuda_qwen4_fast_enabled() {
-            if hidden == 2560
+            if matches!(hidden, 2048 | 2560)
                 && let Some(out) = crate::kernels::qwen4::stream_mean_cuda(x)?
             {
                 return Ok(out);

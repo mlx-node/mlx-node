@@ -291,7 +291,7 @@ impl CudaDeviceBudget {
 
 /// GGUF types with a GPU repack kernel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum GpuRepackKind {
+pub enum GpuRepackKind {
     Q4K,
     Q5K,
     Q6K,

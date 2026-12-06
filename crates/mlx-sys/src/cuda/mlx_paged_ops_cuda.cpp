@@ -72,7 +72,7 @@ inline void ensure_paged_smem_carveout(CUfunction fn, int carveout_pct) {
   configured[fn] = carveout_pct;
 }
 
-constexpr char kPagedOpsCudaSrc[] =
+static const char kPagedOpsCudaSrc[] =
 #include "cuda/ptx_helpers.cu.inc"
 #include "cuda/paged_ops.cu.inc"
     ;

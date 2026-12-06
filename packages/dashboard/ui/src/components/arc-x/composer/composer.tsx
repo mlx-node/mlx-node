@@ -458,6 +458,7 @@ export function Composer(props: ComposerProps): ReactElement {
         <textarea
           ref={attach}
           className={styles.input}
+          data-composer-input=""
           rows={1}
           value={props.value}
           placeholder={props.placeholder}

@@ -22,19 +22,19 @@ using namespace mlx_node::hy4_cuda;
 constexpr int kMaxExperts = 512;
 constexpr int kMaxTopK = 16;
 
-constexpr char hy4_moe_router_source[] =
+static const char hy4_moe_router_source[] =
 #include "cuda/ptx_helpers.cu.inc"
 #include "cuda/hy4_fp4_helpers.cu.inc"
 #include "cuda/hy4_moe_router.cu.inc"
     ;
 
-constexpr char hy4_moe_few_source[] =
+static const char hy4_moe_few_source[] =
 #include "cuda/ptx_helpers.cu.inc"
 #include "cuda/hy4_fp4_helpers.cu.inc"
 #include "cuda/hy4_moe_few.cu.inc"
     ;
 
-constexpr char hy4_moe_prefill_source[] =
+static const char hy4_moe_prefill_source[] =
 #include "cuda/ptx_helpers.cu.inc"
 #include "cuda/hy4_fp4_helpers.cu.inc"
 #include "cuda/hy4_moe_prefill.cu.inc"

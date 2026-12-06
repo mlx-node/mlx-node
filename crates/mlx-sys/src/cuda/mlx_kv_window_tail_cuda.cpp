@@ -7,7 +7,7 @@
 namespace mlx::core {
 namespace {
 
-constexpr char kv_window_tail_source[] =
+static const char kv_window_tail_source[] =
 #include "cuda/kv_window_tail.cu.inc"
     ;
 

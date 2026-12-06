@@ -13,7 +13,7 @@ namespace {
 
 using namespace mlx_node::hy4_cuda;
 
-constexpr char hy4_indexer_source[] =
+static const char hy4_indexer_source[] =
 #include "cuda/ptx_helpers.cu.inc"
 #include "cuda/hy4_fp4_helpers.cu.inc"
 #include "cuda/hy4_indexer.cu.inc"

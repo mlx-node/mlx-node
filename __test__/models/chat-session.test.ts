@@ -4686,4 +4686,47 @@ describe('ChatSession H2 abortable non-streaming turns', () => {
     });
     expect(eMax).toBe(4);
   });
+
+  it('validateRequestImagesAsync keeps two full 64-image conversations resident in its 512-entry LRU', async () => {
+    const baseGif = Buffer.from('R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7', 'base64');
+    const makeDistinctValidImage = (id: number): Uint8Array => {
+      const bytes = new Uint8Array(baseGif);
+      // Byte 13 is the red channel of Global Color Table entry 0: valid 1x1 GIF with unique SHA-256 per id.
+      bytes[13] = id & 0xff;
+      return bytes;
+    };
+    const toConversation = (images: Uint8Array[]): ChatMessage[] => [
+      { role: 'user', content: 'turn 1', images: images.slice(0, 16) },
+      { role: 'assistant', content: 'ok' },
+      { role: 'user', content: 'turn 2', images: images.slice(16, 32) },
+      { role: 'assistant', content: 'ok' },
+      { role: 'user', content: 'turn 3', images: images.slice(32, 48) },
+      { role: 'assistant', content: 'ok' },
+      { role: 'user', content: 'turn 4', images: images.slice(48, 64) },
+    ];
+
+    const convA = toConversation(Array.from({ length: 64 }, (_, i) => makeDistinctValidImage(i)));
+    const convB = toConversation(Array.from({ length: 64 }, (_, i) => makeDistinctValidImage(64 + i)));
+
+    const validatorSpy = vi.fn(async (data: Uint8Array) => {
+      validateRequestImages([{ role: 'user', content: '', images: [data] }]);
+      await new Promise((resolve) => setImmediate(resolve));
+    });
+
+    __setImageValidatorForTests(validatorSpy);
+    try {
+      await validateRequestImagesAsync(convA);
+      expect(validatorSpy).toHaveBeenCalledTimes(64);
+
+      await validateRequestImagesAsync(convB);
+      expect(validatorSpy).toHaveBeenCalledTimes(128);
+
+      // Resending either 64-image conversation hits the 512-entry LRU with 0 additional validator calls.
+      await validateRequestImagesAsync(convA);
+      await validateRequestImagesAsync(convB);
+      expect(validatorSpy).toHaveBeenCalledTimes(128);
+    } finally {
+      __setImageValidatorForTests(null);
+    }
+  });
 });

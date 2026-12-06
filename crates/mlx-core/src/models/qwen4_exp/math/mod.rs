@@ -7,7 +7,9 @@ use crate::array::{DType, MxArray};
 use crate::nn::Activations;
 use napi::{Error, Result};
 
-pub(super) use cuda::{cuda_moe_prefill, cuda_moe_routed_shared_few};
+pub(super) use cuda::{
+    cuda_moe_kquant, cuda_moe_nvfp4, cuda_moe_prefill, cuda_moe_routed_shared_few,
+};
 pub use metal::{
     QsaKernel, complete_gdn, dense_sym_nax, expert_tiles, prefill_indirect, qsa_attention,
     route_sort, routed_experts, routed_shared_experts, rows,
@@ -1174,7 +1176,7 @@ pub fn conv_window_stateless_tree(
 
 /// Rebuild exact `[keep_len, W]` dilated-conv history after committing `keep`
 /// rows (`0..=rows`) from `conv_in` (`[rows, W]`) onto `pre_state`.
-pub(super) fn advance_conv_history(
+pub fn advance_conv_history(
     pre_state: Option<&MxArray>,
     conv_in: &MxArray,
     keep: usize,

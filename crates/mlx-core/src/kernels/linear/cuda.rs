@@ -23,7 +23,7 @@ pub(super) fn bf16_matmul_few(
     }
     let k = input.shape_at(ndim - 1)?;
     let rows = if k > 0 { input.size()? as i64 / k } else { 0 };
-    if !(1..=32).contains(&rows) || k < 1024 || k % 8 != 0 || out_features < 1 {
+    if !(1..=32).contains(&rows) || k < 256 || k % 16 != 0 || out_features < 1 {
         return Ok(None);
     }
     let handle = unsafe { sys::mlx_bf16_gemm_few_cuda(input.as_raw_ptr(), weight.as_raw_ptr()) };
@@ -220,6 +220,47 @@ pub(super) fn kquant_matmul_few(
     } else {
         Ok(Some(MxArray::from_handle(handle, "kquant_few")?))
     }
+}
+
+#[inline]
+pub(super) fn q6k_lm_head_greedy_argmax(
+    x: &MxArray,
+    weight: &MxArray,
+    scales: &MxArray,
+    biases: &MxArray,
+) -> Result<Option<(MxArray, MxArray)>> {
+    let mut out_ids = std::ptr::null_mut();
+    let mut out_vals = std::ptr::null_mut();
+    let ok = unsafe {
+        sys::mlx_kquant_q6k_lm_head_argmax_cuda(
+            x.as_raw_ptr(),
+            weight.as_raw_ptr(),
+            scales.as_raw_ptr(),
+            biases.as_raw_ptr(),
+            &mut out_ids,
+            &mut out_vals,
+        )
+    };
+    if !ok || out_ids.is_null() || out_vals.is_null() {
+        unsafe {
+            if !out_ids.is_null() {
+                sys::mlx_array_delete(out_ids);
+            }
+            if !out_vals.is_null() {
+                sys::mlx_array_delete(out_vals);
+            }
+        }
+        return Ok(None);
+    }
+    let ids = match MxArray::from_handle(out_ids, "q6k_lm_head_argmax_cuda:ids") {
+        Ok(arr) => arr,
+        Err(err) => {
+            unsafe { sys::mlx_array_delete(out_vals) };
+            return Err(err);
+        }
+    };
+    let vals = MxArray::from_handle(out_vals, "q6k_lm_head_argmax_cuda:vals")?;
+    Ok(Some((ids, vals)))
 }
 
 #[inline]

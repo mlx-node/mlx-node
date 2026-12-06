@@ -49,10 +49,12 @@ impl Decoder {
             && matches!(d_ty, GgufTensorType::Q5_1 | GgufTensorType::Q8_0)
     }
 
-    /// Fused CUDA routed + shared MoE for layer `i` on direct/resident banks and
-    /// full-capacity partial-slot banks (`capacity >= num_experts`):
-    /// - `M in 1..=16`: `moe_routed_shared_few_cuda` (routed + shared in one primitive!)
-    /// - `M >= 17`: `shared_expert_parts` + `moe_prefill_cuda` (routed + shared combine!)
+    /// Fused CUDA routed + shared MoE for layer `i`:
+    /// 1. ModelOpt NVFP4 (`self.weights.nvfp4_bank(i)`): `moe_nvfp4_cuda` across all `M >= 1`.
+    /// 2. Flash-Next GGUF (`H=2560, D_FF=640, top_k <= 10`, `Q4_K`/`Q5_K` + `Q5_1`/`Q8_0`):
+    ///    `moe_routed_shared_few_cuda` (`M in 1..=16`) / `moe_prefill_cuda` (`M >= 17`).
+    /// 3. Parametric GGUF K-Quant (`Q4_K`/`Q5_K`/`Q6_K` on any `H % 256 == 0, I % 64 == 0,
+    ///    E <= 512, top_k <= 16`): `qwen35_moe_kquant_cuda` across all `M >= 1`.
     ///
     /// Returns `Ok(None)` when disabled or off-contract so callers fall back cleanly.
     pub(in super::super) fn cuda_fused_moe(
@@ -60,100 +62,183 @@ impl Decoder {
         x: &MxArray,
         selected: &MxArray,
         scores: &MxArray,
+        router_logits: Option<&MxArray>,
         i: usize,
     ) -> Result<Option<MxArray>> {
-        if !super::super::super::cuda_qwen4_fast_enabled() || !self.gguf() || self.in_mtp() {
-            return Ok(None);
-        }
-        let c = self.config.clone();
-        if c.hidden_size != 2560
-            || c.moe_intermediate_size != 640
-            || c.num_experts_per_tok == 0
-            || c.num_experts_per_tok > 10
+        if !super::super::super::cuda_qwen4_fast_enabled()
+            || self.in_mtp()
             || x.dtype()? != DType::BFloat16
         {
             return Ok(None);
         }
-        let (banks, local, slotted) = if let Some(banks) = self.resident_banks(i) {
-            (banks, selected.reshape(&[-1])?, false)
-        } else if self.weights.plan.direct {
-            let Some((banks, local)) = self.weights.device_expert_slots(i, selected)? else {
-                return Ok(None);
-            };
-            (banks, local, false)
-        } else {
-            // Full-capacity partial-slot banks (`capacity >= num_experts`,
-            // matching Metal's `host_prefill_moe_fused`): run the exact same
-            // fused CUDA MoE kernels on the leased slot bank so direct vs
-            // partial-slot runs match bit-for-bit, while sub-capacity
-            // multi-group stores (`capacity < num_experts`) stay on
-            // `union_expert_rows` / `grouped_expert_rows`.
-            let capacity = self
-                .weights
-                .expert_slot_capacity(c.num_experts, c.num_experts_per_tok)?;
-            if capacity < c.num_experts
-                || capacity > 512
-                || !self.cuda_routed_descriptors_supported(i)
-            {
-                return Ok(None);
-            }
-            let ids = self.read_routes(selected)?;
-            let Some((banks, slots, _)) =
-                self.weights
-                    .expert_slots(i, c.num_experts, c.num_experts_per_tok, &ids)?
-            else {
-                return Ok(None);
-            };
-            let local = MxArray::from_uint32(&slots, &[slots.len() as i64])?;
-            (banks, local, true)
-        };
-        let tokens = x.shape_at(1)?;
-        if (1..=16).contains(&tokens) {
-            if let Some(shared_banks) = self.cuda_shared_banks(i)
-                && shared_banks
-                    .iter()
-                    .all(|w| w.mode == "affine" && w.bits == 8 && w.group == 32)
-            {
-                let shared_gate = self.linear_rows(
-                    x,
-                    &format!("layers.{i}.mlp.shared_expert_gate.weight"),
-                    &format!("blk.{i}.ffn_gate_inp_shexp.weight"),
-                )?;
-                if let Some(out) = math::cuda_moe_routed_shared_few(
-                    x,
-                    &local,
-                    scores,
-                    &banks,
-                    Some((&shared_banks, &shared_gate)),
-                )? {
-                    if slotted {
-                        self.weights.finish_expert_slots(i, &out)?;
-                    }
-                    return Ok(Some(out));
-                }
-            }
-            if let Some(routed) = math::cuda_moe_routed_shared_few(x, &local, scores, &banks, None)?
-            {
-                if slotted {
-                    self.weights.finish_expert_slots(i, &routed)?;
-                }
-                return self.with_shared_expert(x, &routed, i).map(Some);
-            }
+        let c = self.config.clone();
+
+        // Path 1: ModelOpt NVFP4 routed experts (all M >= 1, arbitrary H%128==0, I%64==0).
+        if let Some(bank) = self.weights.nvfp4_bank(i).cloned() {
+            let (shared, gate) = self.shared_expert_parts(x, i)?;
+            return math::cuda_moe_nvfp4(
+                x,
+                selected,
+                scores,
+                Some(&shared),
+                Some(&gate),
+                &bank,
+                c.num_experts_per_tok,
+            );
+        }
+
+        if !self.gguf() {
             return Ok(None);
         }
-        let (shared_out, shared_gate) = self.shared_expert_parts(x, i)?;
-        if let Some(out) =
-            math::cuda_moe_prefill(x, &local, scores, &banks, Some((&shared_out, &shared_gate)))?
-        {
-            if slotted {
-                if self.verification.is_none() {
-                    self.weights.defer_expert_reduction(i, &out)?;
+
+        // Path 2: Flash-Next GGUF specialized kernels (`H=2560, D_FF=640, top_k <= 10`,
+        // `Q4_K`/`Q5_K` gate & up + `Q5_1`/`Q8_0` down), supporting resident, direct,
+        // and full-capacity partial-slot banks.
+        let flash_next_shape = c.hidden_size == 2560
+            && c.moe_intermediate_size == 640
+            && (1..=10).contains(&c.num_experts_per_tok);
+        let direct_or_resident_banks = if let Some(banks) = self.resident_banks(i) {
+            Some((banks, selected.reshape(&[-1])?, false, true))
+        } else if self.gguf() && self.weights.plan.direct {
+            self.weights
+                .device_expert_slots(i, selected)?
+                .map(|(banks, local)| (banks, local, false, true))
+        } else {
+            None
+        };
+
+        if flash_next_shape {
+            let flash_banks = if let Some((banks, local, slotted, _)) =
+                direct_or_resident_banks.as_ref()
+            {
+                Some((banks.clone(), local.clone(), *slotted))
+            } else {
+                // Full-capacity partial-slot banks (`capacity >= num_experts`,
+                // matching Metal's `host_prefill_moe_fused`): run the exact same
+                // fused CUDA MoE kernels on the leased slot bank so direct vs
+                // partial-slot runs match bit-for-bit, while sub-capacity
+                // multi-group stores (`capacity < num_experts`) stay on
+                // `union_expert_rows` / `grouped_expert_rows`.
+                let capacity = self
+                    .weights
+                    .expert_slot_capacity(c.num_experts, c.num_experts_per_tok)?;
+                if capacity >= c.num_experts
+                    && capacity <= 512
+                    && self.cuda_routed_descriptors_supported(i)
+                {
+                    let ids = self.read_routes(selected)?;
+                    if let Some((banks, slots, _)) =
+                        self.weights
+                            .expert_slots(i, c.num_experts, c.num_experts_per_tok, &ids)?
+                    {
+                        let local = MxArray::from_uint32(&slots, &[slots.len() as i64])?;
+                        Some((banks, local, true))
+                    } else {
+                        None
+                    }
                 } else {
-                    self.weights.finish_expert_slots(i, &out)?;
+                    None
+                }
+            };
+            if let Some((banks, local, slotted)) = flash_banks {
+                let tokens = x.shape_at(1)?;
+                if (1..=16).contains(&tokens) {
+                    if let Some(shared_banks) = self.cuda_shared_banks(i)
+                        && shared_banks
+                            .iter()
+                            .all(|w| w.mode == "affine" && w.bits == 8 && w.group == 32)
+                    {
+                        let shared_gate = self.linear_rows(
+                            x,
+                            &format!("layers.{i}.mlp.shared_expert_gate.weight"),
+                            &format!("blk.{i}.ffn_gate_inp_shexp.weight"),
+                        )?;
+                        if let Some(out) = math::cuda_moe_routed_shared_few(
+                            x,
+                            &local,
+                            scores,
+                            &banks,
+                            Some((&shared_banks, &shared_gate)),
+                        )? {
+                            if slotted {
+                                self.weights.finish_expert_slots(i, &out)?;
+                            }
+                            return Ok(Some(out));
+                        }
+                    }
+                    if let Some(routed) =
+                        math::cuda_moe_routed_shared_few(x, &local, scores, &banks, None)?
+                    {
+                        if slotted {
+                            self.weights.finish_expert_slots(i, &routed)?;
+                        }
+                        return self.with_shared_expert(x, &routed, i).map(Some);
+                    }
+                } else {
+                    let (shared_out, shared_gate) = self.shared_expert_parts(x, i)?;
+                    if let Some(out) = math::cuda_moe_prefill(
+                        x,
+                        &local,
+                        scores,
+                        &banks,
+                        Some((&shared_out, &shared_gate)),
+                    )? {
+                        if slotted {
+                            if self.verification.is_none() {
+                                self.weights.defer_expert_reduction(i, &out)?;
+                            } else {
+                                self.weights.finish_expert_slots(i, &out)?;
+                            }
+                        }
+                        return Ok(Some(out));
+                    }
                 }
             }
-            return Ok(Some(out));
         }
+
+        // Path 3: Parametric grouped GGUF K-Quant MoE (`Q4_K`/`Q5_K`/`Q6_K` on gate,
+        // up, down; e.g. Qwen4-35B-A3B `UD-Q4_K_XL`), requiring identity-ordered banks.
+        if let Some((banks, _, _, true)) = direct_or_resident_banks
+            && c.hidden_size >= 256
+            && c.hidden_size.is_multiple_of(256)
+            && c.moe_intermediate_size >= 64
+            && c.moe_intermediate_size.is_multiple_of(64)
+            && (1..=512).contains(&c.num_experts)
+            && (1..=16).contains(&c.num_experts_per_tok)
+            && banks.iter().all(|w| {
+                matches!(
+                    (w.mode.as_str(), w.bits, w.group),
+                    ("q4k", 4, 32) | ("q5k", 5, 32) | ("q6k", 6, 16)
+                )
+            })
+        {
+            let owned_logits;
+            let rlogits = match router_logits {
+                Some(l) => l,
+                None => {
+                    owned_logits = self.linear_rows(
+                        x,
+                        &format!("layers.{i}.mlp.gate.weight"),
+                        &format!("blk.{i}.ffn_gate_inp.weight"),
+                    )?;
+                    &owned_logits
+                }
+            };
+            let (shared_out, shared_gate) = self.shared_expert_parts(x, i)?;
+            if let Some(out) = math::cuda_moe_kquant(
+                x,
+                rlogits,
+                &shared_out,
+                &shared_gate,
+                &banks,
+                c.num_experts,
+                c.moe_intermediate_size,
+                c.num_experts_per_tok,
+            )? {
+                return Ok(Some(out));
+            }
+        }
+
         Ok(None)
     }
 
@@ -165,7 +250,8 @@ impl Decoder {
         i: usize,
         selected: &MxArray,
     ) -> Result<Option<(Banks, MxArray, usize)>> {
-        if self.weights.plan.direct
+        if self.gguf()
+            && self.weights.plan.direct
             && !crate::engine::persistence::compiled_forward_backend_available()
         {
             let Some((banks, local)) = self.weights.device_expert_slots(i, selected)? else {

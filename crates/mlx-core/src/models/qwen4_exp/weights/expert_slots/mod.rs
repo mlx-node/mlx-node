@@ -198,6 +198,334 @@ fn reshape_tiled64_bank(weight: &Weight, k: usize) -> Result<Weight> {
     Ok(reshaped)
 }
 
+/// Stacked ModelOpt NVFP4 weights for one routed expert projection (`gate`,
+/// `up`, or `down`) across all `E` experts in a layer.
+#[derive(Clone)]
+pub struct Nvfp4ExpertProj {
+    /// Packed 4-bit E2M1 nibbles viewed as little-endian `Uint32 [E, N, K/8]`
+    /// (byte-identical to safetensors `Uint8 [E, N, K/2]`).
+    pub weights: MxArray,
+    /// Per-16-element UE4M3 block scales `Uint8 [E, N, K/16]`.
+    pub scales: MxArray,
+    /// Per-expert tensor outer scales (`weight_scale_2`) `Float32 [E]`.
+    pub outer_scales: MxArray,
+}
+
+impl Nvfp4ExpertProj {
+    pub(crate) fn bytes(&self) -> Result<u64> {
+        Ok(array_bytes(&self.weights)?
+            .saturating_add(array_bytes(&self.scales)?)
+            .saturating_add(array_bytes(&self.outer_scales)?))
+    }
+
+    fn promote_cuda_buffer(arr: &mut MxArray, field: &str) -> Result<()> {
+        if arr.cuda_host_bytes() == 0 {
+            return Ok(());
+        }
+        let Some(dev) = arr.ensure_cuda_device()? else {
+            return Err(err(format!(
+                "Failed to promote NVFP4 expert {field} buffer to CUDA device memory"
+            )));
+        };
+        if dev.cuda_host_bytes() != 0 {
+            return Err(err(format!(
+                "NVFP4 expert {field} buffer remained host-backed after CUDA promotion"
+            )));
+        }
+        *arr = dev;
+        Ok(())
+    }
+
+    fn promote_cuda_device(&mut self) -> Result<()> {
+        if !crate::accelerator::cuda_ops_available() {
+            return Ok(());
+        }
+        Self::promote_cuda_buffer(&mut self.weights, "weights")?;
+        Self::promote_cuda_buffer(&mut self.scales, "scales")?;
+        Self::promote_cuda_buffer(&mut self.outer_scales, "outer_scales")?;
+        Ok(())
+    }
+}
+
+/// Stacked ModelOpt NVFP4 routed-expert bank for one transformer layer
+/// (9 GPU `MxArray`s total instead of `3 * 3 * E`).
+#[derive(Clone)]
+pub struct Nvfp4ExpertBank {
+    pub gate: Nvfp4ExpertProj,
+    pub up: Nvfp4ExpertProj,
+    pub down: Nvfp4ExpertProj,
+}
+
+impl Nvfp4ExpertBank {
+    pub(crate) fn bytes(&self) -> Result<u64> {
+        Ok(self
+            .gate
+            .bytes()?
+            .saturating_add(self.up.bytes()?)
+            .saturating_add(self.down.bytes()?))
+    }
+}
+
+/// Parallel bulk-loader for one ModelOpt NVFP4 routed-expert layer: sorts all
+/// `3 * 3 * E` per-expert spans by `(file_idx, offset)`, coalesces nearby spans
+/// into sequential `<= 16 MiB` reads across scoped reader threads (with
+/// per-thread file descriptors to avoid Windows `seek_read` handle contention),
+/// writes straight into contiguous stacked staging buffers, and promotes the 9
+/// stacked arrays to CUDA device memory in one H2D transfer each.
+fn load_nvfp4_layer_bank(
+    plan: &Nvfp4ExpertLayerPlan,
+    shards: &[super::Nvfp4ShardHandle],
+) -> Result<(Nvfp4ExpertBank, u64)> {
+    const MAX_GAP: u64 = 256 << 10;
+    const MAX_CHUNK: usize = 16 << 20;
+
+    if !cfg!(target_endian = "little") {
+        return Err(err(
+            "ModelOpt NVFP4 bulk loader requires a little-endian host",
+        ));
+    }
+
+    struct CopySpan {
+        file_idx: u16,
+        file_off: u64,
+        len: usize,
+        dst: SendPtr<u8>,
+    }
+
+    struct ReadChunk {
+        file_idx: u16,
+        file_off: u64,
+        len: usize,
+        span_range: std::ops::Range<usize>,
+    }
+
+    fn alloc_proj(
+        proj_plan: &Nvfp4ExpertProjPlan,
+        spans: &mut Vec<CopySpan>,
+    ) -> Result<Nvfp4ExpertProj> {
+        let e = proj_plan.weights.len();
+        let n = proj_plan.out_dim;
+        let k = proj_plan.in_dim;
+        if e == 0 || n == 0 || k == 0 || !k.is_multiple_of(16) {
+            return Err(err("Invalid NVFP4 expert projection dimensions"));
+        }
+        let (weights, w_ptr, w_cap) =
+            MxArray::alloc_uninit(&[e as i64, n as i64, (k / 8) as i64], DType::Uint32)?;
+        let (scales, s_ptr, s_cap) =
+            MxArray::alloc_uninit(&[e as i64, n as i64, (k / 16) as i64], DType::Uint8)?;
+        let (outer_scales, o_ptr, o_cap) = MxArray::alloc_uninit(&[e as i64], DType::Float32)?;
+
+        let w_stride = proj_plan.expert_weight_bytes();
+        let s_stride = proj_plan.expert_scale_bytes();
+        let o_stride = 4usize;
+        if e.checked_mul(w_stride) != Some(w_cap)
+            || e.checked_mul(s_stride) != Some(s_cap)
+            || e.checked_mul(o_stride) != Some(o_cap)
+        {
+            return Err(err("NVFP4 stacked buffer byte size mismatch"));
+        }
+
+        for idx in 0..e {
+            let ws = proj_plan.weights[idx];
+            if ws.bytes as usize != w_stride {
+                return Err(err("NVFP4 expert weight span byte size mismatch"));
+            }
+            spans.push(CopySpan {
+                file_idx: ws.file_idx,
+                file_off: ws.offset,
+                len: w_stride,
+                dst: SendPtr(w_ptr.0.wrapping_add(idx * w_stride)),
+            });
+
+            let ss = proj_plan.scales[idx];
+            if ss.bytes as usize != s_stride {
+                return Err(err("NVFP4 expert weight_scale span byte size mismatch"));
+            }
+            spans.push(CopySpan {
+                file_idx: ss.file_idx,
+                file_off: ss.offset,
+                len: s_stride,
+                dst: SendPtr(s_ptr.0.wrapping_add(idx * s_stride)),
+            });
+
+            let os = proj_plan.outer_scales[idx];
+            if os.bytes as usize != o_stride {
+                return Err(err("NVFP4 expert weight_scale_2 span byte size mismatch"));
+            }
+            spans.push(CopySpan {
+                file_idx: os.file_idx,
+                file_off: os.offset,
+                len: o_stride,
+                dst: SendPtr(o_ptr.0.wrapping_add(idx * o_stride)),
+            });
+        }
+
+        Ok(Nvfp4ExpertProj {
+            weights,
+            scales,
+            outer_scales,
+        })
+    }
+
+    let mut spans = Vec::with_capacity(plan.num_experts.saturating_mul(9));
+    let mut gate = alloc_proj(&plan.gate, &mut spans)?;
+    let mut up = alloc_proj(&plan.up, &mut spans)?;
+    let mut down = alloc_proj(&plan.down, &mut spans)?;
+
+    spans.sort_unstable_by_key(|s| (s.file_idx, s.file_off));
+
+    let mut chunks: Vec<ReadChunk> = Vec::new();
+    let mut i = 0usize;
+    while i < spans.len() {
+        let first = &spans[i];
+        let file_idx = first.file_idx;
+        let start_off = first.file_off;
+        let mut end_off = start_off
+            .checked_add(first.len as u64)
+            .ok_or_else(|| err("NVFP4 read chunk offset overflow"))?;
+        let mut j = i + 1;
+        while j < spans.len() {
+            let next = &spans[j];
+            if next.file_idx != file_idx || next.file_off < end_off {
+                break;
+            }
+            let gap = next.file_off - end_off;
+            if gap > MAX_GAP {
+                break;
+            }
+            let Some(next_end) = next.file_off.checked_add(next.len as u64) else {
+                break;
+            };
+            let span_total = next_end.saturating_sub(start_off);
+            if span_total > MAX_CHUNK as u64 {
+                break;
+            }
+            end_off = end_off.max(next_end);
+            j += 1;
+        }
+        let len = usize::try_from(end_off - start_off)
+            .map_err(|_| err("NVFP4 read chunk size exceeds usize"))?;
+        chunks.push(ReadChunk {
+            file_idx,
+            file_off: start_off,
+            len,
+            span_range: i..j,
+        });
+        i = j;
+    }
+
+    let total_read_bytes: u64 = chunks
+        .iter()
+        .fold(0u64, |acc, c| acc.saturating_add(c.len as u64));
+
+    let num_workers = READ_THREADS.min(chunks.len()).max(1);
+    let next_chunk = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    let first_err: std::sync::Mutex<Option<Error>> = std::sync::Mutex::new(None);
+    let spans_ref = &spans;
+    let chunks_ref = &chunks;
+
+    std::thread::scope(|scope| {
+        for _ in 0..num_workers {
+            scope.spawn(|| {
+                #[cfg(not(unix))]
+                let mut local_files: Vec<Option<File>> = (0..shards.len()).map(|_| None).collect();
+                let mut scratch: Vec<u8> = Vec::new();
+                while !failed.load(Ordering::Acquire) {
+                    let idx = next_chunk.fetch_add(1, Ordering::AcqRel);
+                    let Some(chunk) = chunks_ref.get(idx) else {
+                        break;
+                    };
+                    let res = (|| -> Result<()> {
+                        let fidx = chunk.file_idx as usize;
+                        let shard = shards
+                            .get(fidx)
+                            .ok_or_else(|| err("NVFP4 shard file_idx out of bounds"))?;
+                        let path = &shard.path;
+                        #[cfg(unix)]
+                        let file: &File = &shard.file;
+                        #[cfg(not(unix))]
+                        let file: &File = match &local_files[fidx] {
+                            Some(f) => f,
+                            None => {
+                                let opened = File::open(path).map_err(|e| {
+                                    err(format!(
+                                        "Failed to open NVFP4 shard '{}': {e}",
+                                        path.display()
+                                    ))
+                                })?;
+                                let meta = opened.metadata().map_err(err)?;
+                                if meta.len() != shard.len || meta.modified().ok() != shard.modified
+                                {
+                                    return Err(err(format!(
+                                        "NVFP4 shard '{}' changed since open",
+                                        path.display()
+                                    )));
+                                }
+                                local_files[fidx] = Some(opened);
+                                local_files[fidx]
+                                    .as_ref()
+                                    .ok_or_else(|| err("NVFP4 shard handle missing"))?
+                            }
+                        };
+                        let chunk_spans = &spans_ref[chunk.span_range.clone()];
+                        // Always read into the initialized `scratch` buffer before copying via
+                        // raw pointer into `alloc_uninit` storage (never construct `&mut [u8]`
+                        // directly over uninitialized memory).
+                        if scratch.len() < chunk.len {
+                            scratch.resize(chunk.len, 0);
+                        }
+                        let buf = &mut scratch[..chunk.len];
+                        file.read_exact_at(buf, chunk.file_off).map_err(|e| {
+                            err(format!(
+                                "NVFP4 shard '{}' read failed at {}: {e}",
+                                path.display(),
+                                chunk.file_off
+                            ))
+                        })?;
+                        for sp in chunk_spans {
+                            let rel = (sp.file_off - chunk.file_off) as usize;
+                            // SAFETY: `rel + sp.len <= chunk.len` by construction, and
+                            // `sp.dst` addresses a disjoint `sp.len`-byte region owned by
+                            // this layer's `alloc_uninit` buffers.
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(
+                                    buf.as_ptr().add(rel),
+                                    sp.dst.0,
+                                    sp.len,
+                                );
+                            }
+                        }
+                        Ok(())
+                    })();
+                    if let Err(e) = res {
+                        failed.store(true, Ordering::Release);
+                        if let Ok(mut slot) = first_err.lock()
+                            && slot.is_none()
+                        {
+                            *slot = Some(e);
+                        }
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    if let Some(error) = first_err
+        .into_inner()
+        .map_err(|_| err("NVFP4 bulk loader worker panicked"))?
+    {
+        return Err(error);
+    }
+
+    gate.promote_cuda_device()?;
+    up.promote_cuda_device()?;
+    down.promote_cuda_device()?;
+
+    Ok((Nvfp4ExpertBank { gate, up, down }, total_read_bytes))
+}
+
 pub struct ExpertSlots {
     pub banks: [Arc<Weight>; 3],
     pub direct: bool,
@@ -212,13 +540,14 @@ pub struct ExpertSlots {
 }
 
 impl Tensor {
-    fn direct_kind(&self) -> Option<(GgufTensorType, GpuRepackKind)> {
+    pub fn direct_kind(&self) -> Option<(GgufTensorType, GpuRepackKind)> {
         let Encoding::Gguf(ty) = &self.encoding else {
             return None;
         };
         let kind = match ty {
             GgufTensorType::Q8_0 => GpuRepackKind::Q8_0Bias,
             GgufTensorType::Q5_1 => GpuRepackKind::Q5_1,
+            GgufTensorType::NVFP4 => GpuRepackKind::Nvfp4,
             _ if ty.k_quant_format().is_some() => gpu_kind_for(*ty)?,
             _ => return None,
         };
@@ -243,6 +572,8 @@ impl Tensor {
                 format.bits() as i32,
                 format.mlx_mode(),
             )
+        } else if ty == GgufTensorType::NVFP4 {
+            (16, 4, "nvfp4")
         } else {
             (32, if ty == GgufTensorType::Q5_1 { 5 } else { 8 }, "affine")
         };
@@ -1761,6 +2092,17 @@ impl Store {
     /// weights, the draft banks, the row cache and the KV allowance); the
     /// host gate of a whole bank set reads it.
     pub fn select_residency(&mut self, anonymous_need: u64) -> Result<()> {
+        if !self.gguf && self.has_any_nvfp4_experts() {
+            let direct = self.select_nvfp4_residency_with(
+                anonymous_need,
+                &mut super::super::memory::direct_gate,
+            )?;
+            if !direct {
+                self.slot_capacity = Some(0);
+                self.plan.partial_expert_slots = 0;
+            }
+            return Ok(());
+        }
         let experts = self
             .metadata
             .get("qwen4exp.expert_count")
@@ -1777,6 +2119,115 @@ impl Store {
             self.plan.partial_expert_slots = 0;
         }
         Ok(())
+    }
+
+    /// Select direct whole-bank residency for ModelOpt NVFP4 safetensors
+    /// checkpoints. The stacked NVFP4 banks are bulk-loaded in `finish_load`.
+    pub(in super::super) fn select_nvfp4_residency_with(
+        &mut self,
+        anonymous_need: u64,
+        gate: &mut impl FnMut(&mut super::super::memory::Plan, u64, u64) -> Result<()>,
+    ) -> Result<bool> {
+        if self.gguf || !self.has_any_nvfp4_experts() || self.plan.direct {
+            return Ok(false);
+        }
+        self.plan.anonymous_need = anonymous_need;
+        self.plan.self_mlx_bytes = (crate::array::memory::get_active_memory()
+            + crate::array::memory::get_cache_memory()) as u64;
+        let bank_bytes = self.nvfp4_expert_bytes();
+        let layers = self.nvfp4_expert_layer_count();
+        let experts = self
+            .nvfp4_experts
+            .iter()
+            .flatten()
+            .next()
+            .map_or(0, |p| p.num_experts);
+        let mut candidate = self.plan.clone();
+        gate(&mut candidate, anonymous_need, bank_bytes)?;
+        candidate.direct = true;
+        candidate.partial_direct_gate = false;
+        candidate.direct_bytes = bank_bytes;
+        candidate.direct_layers = layers;
+        candidate.partial_expert_slots = experts;
+        self.plan = candidate;
+        self.slot_capacity = Some(experts);
+        self.slot_bank_budget = None;
+        self.direct_error = None;
+        self.direct_fill_pass = false;
+        self.live.direct_filled_layers.store(0, Ordering::Release);
+        self.live.store(&self.plan);
+        tracing::info!(
+            "qwen4 direct NVFP4 residency: {layers} layers x {experts} experts, {:.1} GiB stacked banks within a {:.1} GiB bank budget ({:.1} GiB live host memory), {:.1} GiB total weight budget",
+            bank_bytes as f64 / (1u64 << 30) as f64,
+            self.plan.bank_budget as f64 / (1u64 << 30) as f64,
+            self.plan.live_non_reclaimable as f64 / (1u64 << 30) as f64,
+            self.cache_limit as f64 / (1u64 << 30) as f64,
+        );
+        Ok(true)
+    }
+
+    /// Bulk-load all indexed ModelOpt NVFP4 routed-expert layers into stacked
+    /// GPU banks (`self.nvfp4_banks`).
+    #[allow(dead_code)]
+    pub(crate) fn load_nvfp4_experts(&mut self) -> Result<u64> {
+        if self.plan.direct {
+            self.load_nvfp4_experts_with(&mut super::super::memory::admit_direct)
+        } else {
+            self.load_nvfp4_experts_with(&mut super::super::memory::admit)
+        }
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn load_fixture_nvfp4_experts(&mut self) -> Result<u64> {
+        self.load_nvfp4_experts_with(&mut |_| Ok(()))
+    }
+
+    fn load_nvfp4_experts_with(
+        &mut self,
+        admit: &mut impl FnMut(u64) -> Result<()>,
+    ) -> Result<u64> {
+        if !self.has_any_nvfp4_experts() {
+            return Ok(0);
+        }
+        if self.nvfp4_banks.len() < self.nvfp4_experts.len() {
+            self.nvfp4_banks
+                .resize_with(self.nvfp4_experts.len(), || None);
+        }
+        let mut loaded_total = 0u64;
+        let shards = self.nvfp4_shards.clone();
+        self.live
+            .direct_fill_in_progress
+            .store(true, Ordering::Release);
+        let load_res = (|| -> Result<u64> {
+            for layer in 0..self.nvfp4_experts.len() {
+                if let Some(existing) = self.nvfp4_banks[layer].as_ref() {
+                    loaded_total = loaded_total.saturating_add(existing.bytes()?);
+                    continue;
+                }
+                let Some(plan) = self.nvfp4_experts[layer].as_ref() else {
+                    continue;
+                };
+                let layer_bytes = plan.gpu_bytes();
+                admit(layer_bytes)?;
+                let (bank, read_bytes) = load_nvfp4_layer_bank(plan, &shards)?;
+                let actual_bytes = bank.bytes()?;
+                self.nvfp4_banks[layer] = Some(bank);
+                self.slot_bytes = self.slot_bytes.saturating_add(actual_bytes);
+                self.cache_bytes = self.cache_bytes.saturating_add(actual_bytes);
+                self.peak_cache_bytes = self.peak_cache_bytes.max(self.cache_bytes);
+                self.slot_upload_bytes = self.slot_upload_bytes.saturating_add(actual_bytes);
+                self.count_bytes_read(read_bytes);
+                self.live
+                    .direct_filled_layers
+                    .fetch_add(1, Ordering::AcqRel);
+                loaded_total = loaded_total.saturating_add(actual_bytes);
+            }
+            Ok(loaded_total)
+        })();
+        self.live
+            .direct_fill_in_progress
+            .store(false, Ordering::Release);
+        load_res
     }
 
     /// The store plan decides: whole experts take direct banks at identity
@@ -2128,11 +2579,15 @@ impl Store {
         vision: bool,
     ) -> Result<super::super::load_plan::LoadInventory> {
         let routed = self.routed_expert_bytes()?;
+        let nvfp4_routed = self.nvfp4_expert_bytes();
         let largest = self.largest_routed_expert_layer_bytes()?;
         let experts = c.num_experts.max(1) as u128;
-        let minimum = (c.num_experts_per_tok as u128 * u128::from(routed.saturating_add(largest))
-            / experts)
-            .min(u128::from(routed)) as u64;
+        let streamed_min =
+            (c.num_experts_per_tok as u128 * u128::from(routed.saturating_add(largest)) / experts)
+                .min(u128::from(routed)) as u64;
+        // ModelOpt per-expert NVFP4 layers are bulk-loaded whole as stacked GPU
+        // banks (no partial GGUF slot streaming), so all NVFP4 bytes must fit.
+        let minimum = streamed_min.max(nvfp4_routed);
         let resident_token_embd_bytes = self.resident_token_embd_bytes()?;
         let store_fixed_bytes = self
             .hot_bytes()?
@@ -2674,7 +3129,7 @@ impl Store {
     /// Start or restart every unpublished direct layer. A previous failed
     /// worker is joined before its invalid layers are queued again.
     pub fn start_direct_fill(&mut self) -> Result<()> {
-        if !self.plan.direct {
+        if !self.plan.direct || !self.gguf {
             return Ok(());
         }
         self.poll_direct_fills();
@@ -2827,6 +3282,9 @@ impl Store {
     }
 
     pub fn finish_load_with(&mut self, admit: &mut impl FnMut(u64) -> Result<()>) -> Result<()> {
+        if !self.gguf && self.has_any_nvfp4_experts() {
+            self.load_nvfp4_experts_with(admit)?;
+        }
         if let Err(error) = self.prepare_mtp_expert_banks_with(admit) {
             tracing::warn!(
                 reason = %error.reason,
@@ -2930,12 +3388,14 @@ impl Store {
 
     /// Routed main-network expert bytes in every format the store reads.
     fn routed_expert_bytes(&self) -> Result<u64> {
-        self.tensors
+        let tensor_bytes = self
+            .tensors
             .iter()
             .filter(|(name, _)| self.routed_expert_layer(name).is_some())
             .try_fold(0u64, |n, (_, t)| {
                 t.runtime_bytes().map(|b| n.saturating_add(b))
-            })
+            })?;
+        Ok(tensor_bytes.saturating_add(self.nvfp4_expert_bytes()))
     }
 
     /// Routed main-network expert bytes of the largest layer, in every
@@ -2948,7 +3408,8 @@ impl Store {
                 *bytes = bytes.saturating_add(tensor.runtime_bytes()?);
             }
         }
-        Ok(layer_bytes.values().copied().max().unwrap_or(0))
+        let max_tensor = layer_bytes.values().copied().max().unwrap_or(0);
+        Ok(max_tensor.max(self.largest_nvfp4_expert_layer_bytes()))
     }
 
     /// Routed main-network expert bytes of the largest layer the slots serve.
@@ -3404,6 +3865,7 @@ impl Store {
                 self.slots
                     .get(&layer)
                     .is_some_and(ExpertSlots::identity_ready)
+                    || self.nvfp4_bank(layer).is_some()
             });
         }
         (0..layers).all(|layer| {
@@ -3438,6 +3900,7 @@ impl Store {
                 self.slots
                     .get(&layer)
                     .is_some_and(|slots| slots.direct && fused_bank_modes(&slots.banks))
+                    || self.nvfp4_bank(layer).is_some()
             });
         }
         self.slots_hold_every_expert(layers)
@@ -3549,6 +4012,17 @@ impl Store {
         }
         if self.plan.direct {
             for &(layer, selected) in entries {
+                if let Some(plan) = self.nvfp4_expert_layer_plan(layer)
+                    && self.nvfp4_bank(layer).is_some()
+                {
+                    if selected.iter().any(|&e| e as usize >= plan.num_experts) {
+                        return Err(err(
+                            "Qwen4 device route names an expert outside the direct banks",
+                        ));
+                    }
+                    self.count_slot_hits(selected.iter().collect::<HashSet<_>>().len() as u64);
+                    continue;
+                }
                 let Some(slots) = self
                     .slots
                     .get(&layer)
@@ -3604,6 +4078,9 @@ impl Store {
         entries
             .iter()
             .find(|&&(layer, selected)| {
+                if self.plan.direct && self.nvfp4_bank(layer).is_some() {
+                    return false;
+                }
                 let Some(slots) = self.slots.get(&layer) else {
                     return true;
                 };

@@ -126,9 +126,15 @@ The [desktop release workflow](../../.github/workflows/desktop-release.yml) prod
 - `latest-linux-arm64.yml` with the `.deb` version, size/hash, and rollout percentage.
 - `Portato-<version>-win32-arm64-setup.exe`, a per-user Windows ARM64 NSIS
   installer (installs `Portato.exe`, the native addon, CUDA/cuDNN/OpenBLAS DLLs,
-  and NVRTC headers to `%LOCALAPPDATA%\Programs\Portato` with Start Menu and
+  and MLX's CCCL, CuTe and CUTLASS headers with `cuda_runtime.h` and
+  `cuda_runtime_api.h` to `%LOCALAPPDATA%\Programs\Portato` with Start Menu and
   Desktop shortcuts and Add/Remove Programs registration; supports `/S` silent
-  install/upgrade). No in-app automatic update feed is used on Windows. When the
+  install/upgrade). No in-app automatic update feed is used on Windows. The other
+  CUDA headers come from NVRTC 13.4 itself: the first process that loads the addon
+  writes them to `%USERPROFILE%\.cache\mlx-node\nvrtc-headers\<version>-<files>-<bytes>`
+  (about 20 MB, kept across upgrades and uninstall) and points `CUDA_HOME` there.
+  Packaging fails when the shipped NVRTC is older than 13.3, which has no such
+  headers. When the
   `ES_USERNAME`, `ES_PASSWORD`, `CREDENTIAL_ID` and `ES_TOTP_SECRET` secrets are
   set, every `.exe`, `.dll` and `.node` without an existing valid, timestamped
   signature (NVIDIA's DLLs already carry one), `Uninstall.exe`, and the final

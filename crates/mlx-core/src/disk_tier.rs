@@ -1841,7 +1841,7 @@ fn open_persistent(
 
 pub(crate) mod binary_codec;
 pub(crate) mod plan;
-pub(crate) mod prefix_disk;
+pub mod prefix_disk;
 pub(crate) mod sliding_cold;
 pub(crate) mod source_hold;
 pub mod state_disk;

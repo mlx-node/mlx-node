@@ -1009,3 +1009,90 @@ fn ssm_beta_alpha_bf16_paired_qkv_indexer_and_draft_rope_parity() {
         "vectorized draft history RoPE must be 0-ULP bit-exact with per-block loop"
     );
 }
+
+#[test]
+fn linear_ple_window_bf16_small_dense_zero_ulp_parity() {
+    if !cfg!(target_os = "macos")
+        || mlx_core::accelerator::cuda_ops_available()
+        || mlx_core::accelerator::active_backend() != mlx_core::accelerator::ActiveBackend::MetalGpu
+        || !mlx_core::engine::persistence::compiled_forward_backend_available()
+    {
+        return;
+    }
+    use mlx_core::utils::gguf::GgufTensorType;
+
+    let mut store = Store::open_metadata(&mlx_core_tests::fixture("qwen4-exp"), None).unwrap();
+
+    for (name, out_dim, in_dim) in [
+        ("blk.1.ple_key.weight", 512usize, 128usize),
+        ("blk.1.ple_value.weight", 2048usize, 256usize),
+    ] {
+        let w_vals: Vec<f32> = (0..(out_dim * in_dim))
+            .map(|i| (((i * 17 + 11) % 97) as f32 - 48.0) * 0.015)
+            .collect();
+        let w_arr = MxArray::from_float32(&w_vals, &[out_dim as i64, in_dim as i64])
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+        let bank = Arc::new(Weight {
+            values: w_arr,
+            dense_bf16: None,
+            scales: None,
+            biases: None,
+            group: 0,
+            bits: 0,
+            mode: String::new(),
+            q8_symmetric_128: false,
+            qlinear: None,
+        });
+        store.tensors.insert(
+            name.into(),
+            mlx_core::models::qwen4_exp::weights::Tensor::gguf_descriptor(
+                vec![out_dim, in_dim],
+                GgufTensorType::BF16,
+            ),
+        );
+        store.banks.insert(name.into(), bank.clone());
+
+        for &(count, expected_dispatches) in
+            &[(1i64, 0u64), (4, 1), (8, 1), (16, 1), (17, 2), (32, 2)]
+        {
+            let x_vals: Vec<f32> = (0..(count as usize * in_dim))
+                .map(|i| (((i * 29 + 5) % 83) as f32 - 41.0) * 0.02)
+                .collect();
+            let x = MxArray::from_float32(&x_vals, &[1, count, in_dim as i64])
+                .unwrap()
+                .astype(DType::BFloat16)
+                .unwrap();
+
+            store.vector_windows.clear();
+            let got = store.linear_ple_window(name, &x).unwrap();
+            assert_eq!(
+                store.vector_windows,
+                vec![(count, expected_dispatches)],
+                "{name} count={count}: unexpected Metal BF16 small_dense_bf16 dispatch count"
+            );
+
+            // Reference: serial M=1 `Weight::linear` per row.
+            let ref_parts: Vec<MxArray> = (0..count)
+                .map(|r| {
+                    let row = x.slice_axis(1, r, r + 1).unwrap();
+                    bank.linear(&row).unwrap()
+                })
+                .collect();
+            let want = if ref_parts.len() == 1 {
+                ref_parts.into_iter().next().unwrap()
+            } else {
+                MxArray::concatenate_many(ref_parts.iter().collect(), Some(1)).unwrap()
+            };
+
+            assert_eq!(got.dtype().unwrap(), DType::BFloat16);
+            assert_eq!(got.shape().unwrap().as_ref(), &[1, count, out_dim as i64]);
+            assert_eq!(
+                got.to_uint16_native().unwrap(),
+                want.to_uint16_native().unwrap(),
+                "{name} count={count}: linear_ple_window BF16 must be 0-ULP bit-exact with M=1 w.linear"
+            );
+        }
+    }
+}

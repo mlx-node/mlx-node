@@ -445,6 +445,20 @@ pub fn plan_lanes(
     )
 }
 
+/// Total device memory held back for vision when a checkpoint carries vision
+/// weights: the lazy projector weights (`inventory.vision_bytes`) plus the
+/// bounded L1 vision feature cache (`vision_feature_cache_budget_bytes`). Zero
+/// when the checkpoint has no vision weights.
+pub fn vision_reserve_bytes(c: &Config, inventory: &LoadInventory) -> u64 {
+    if inventory.vision_bytes == 0 {
+        0
+    } else {
+        inventory
+            .vision_bytes
+            .saturating_add(super::media::vision_feature_cache_budget_bytes(c))
+    }
+}
+
 /// [`plan_store_with_margin`] with `states` bytes beside the pool in the allowance.
 #[allow(clippy::too_many_arguments)]
 fn plan_lanes_with_margin(
@@ -473,7 +487,7 @@ fn plan_lanes_with_margin(
         .active_bytes
         .saturating_add(live.registered_pool_bytes)
         .saturating_add(inventory.store_fixed_bytes)
-        .saturating_add(inventory.vision_bytes)
+        .saturating_add(vision_reserve_bytes(c, inventory))
         .saturating_add(state_staging(c, has_mtp, disk));
     let store = plan_streamed_store(&StreamedInputs {
         hard,
@@ -739,7 +753,7 @@ pub fn estimate_with_margin(
         .store
         .expert_cap_bytes
         .saturating_add(decision.store.row_cache_bytes)
-        .saturating_add(inventory.vision_bytes);
+        .saturating_add(vision_reserve_bytes(c, inventory));
     let plan = plan_engine_with_margin(
         label,
         c,
@@ -1242,12 +1256,15 @@ pub fn discover_qwen4_dflash2_candidates(
     out
 }
 
-/// Estimated resident bytes for the optional draft-only Q4 `a4g64@t64` `lm_head`
-/// on Metal (`248_320 x hidden_size`, 4.5 bits/param = 9/16 bytes/param).
-/// Returns `0` when disabled via `MLX_DFLASH2_DRAFT_LM_HEAD_Q4=0`, on non-Metal,
-/// or on non-248,320-vocab / zero-hidden geometries.
+/// Estimated resident bytes for the optional draft-only Q4 `a4g64` `lm_head`
+/// on Metal and CUDA (`248_320 x hidden_size`, 4.5 bits/param = 9/16 bytes/param).
+/// Returns `0` when disabled via `MLX_DFLASH2_DRAFT_LM_HEAD_Q4=0`, on CPU-only
+/// hosts, or on non-248,320-vocab / zero-hidden geometries.
 pub fn estimated_draft_q4_head_bytes(c: &Config) -> u64 {
-    if !crate::accelerator::metal_ops_available() || c.vocab_size != 248_320 || c.hidden_size == 0 {
+    if !(crate::accelerator::metal_ops_available() || crate::accelerator::cuda_ops_available())
+        || c.vocab_size != 248_320
+        || c.hidden_size == 0
+    {
         return 0;
     }
     let disabled = matches!(

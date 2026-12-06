@@ -1,6 +1,7 @@
 use mlx_core::array::DType;
 use mlx_core::array::MxArray;
 use mlx_core::models::qwen4_exp::*;
+use mlx_core::tokenizer::Qwen3Tokenizer;
 
 #[test]
 fn mtp_auto_enabled_requires_draft_and_keeps_inline_mtp_opt_in() {
@@ -125,4 +126,131 @@ fn auto_draft_fallback_reenables_inline_blk40_mtp() {
     assert!(observed_attempts[1].1 > 0);
     assert_eq!(final_store.inline_mtp_block, Some(40));
     assert!(final_store.mtp_bank_estimate().unwrap() > 0);
+}
+
+#[test]
+fn tokenizer_compat_fallback_loads_from_subdir_and_inherits_root_template() {
+    let dir = std::env::temp_dir().join(format!("qwen4-tokenizer-compat-{}", uuid::Uuid::new_v4()));
+    let compat_dir = dir.join("tokenizer-compat");
+    std::fs::create_dir_all(&compat_dir).unwrap();
+    let minimal_tok = serde_json::json!({
+        "version": "1.0",
+        "truncation": null,
+        "padding": null,
+        "added_tokens": [
+            { "id": 1, "content": "<|im_end|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true },
+            { "id": 2, "content": "<think>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": false },
+            { "id": 3, "content": "</think>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": false },
+            { "id": 4, "content": "<tool_call>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": false },
+            { "id": 5, "content": "</tool_call>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": false }
+        ],
+        "normalizer": null,
+        "pre_tokenizer": null,
+        "post_processor": null,
+        "decoder": null,
+        "model": {
+            "type": "BPE",
+            "vocab": { "hello": 0 },
+            "merges": []
+        }
+    });
+    std::fs::write(
+        compat_dir.join("tokenizer.json"),
+        serde_json::to_vec(&minimal_tok).unwrap(),
+    )
+    .unwrap();
+    // Root carries chat_template.jinja while tokenizer-compat only has tokenizer.json.
+    std::fs::write(
+        dir.join("chat_template.jinja"),
+        "{% for m in messages %}{{ m.content }}{% endfor %}",
+    )
+    .unwrap();
+
+    let tok = load_qwen4_tokenizer(&dir, false).unwrap();
+    assert!(
+        tok.has_chat_template(),
+        "tokenizer-compat fallback should inherit root chat_template.jinja when absent in compat dir"
+    );
+    check_tokenizer_tags(&tok).unwrap();
+    // Direct `Qwen3Tokenizer::load_from_file_sync` (the path used by
+    // `packages/lm/src/stream.ts`'s `Qwen3Tokenizer.fromPretrained` for
+    // prompt counting & context clamping) must also inherit the root template.
+    let compat_str = compat_dir
+        .join("tokenizer.json")
+        .to_string_lossy()
+        .into_owned();
+    let direct_tok = Qwen3Tokenizer::load_from_file_sync(&compat_str).unwrap();
+    assert!(
+        direct_tok.has_chat_template(),
+        "Qwen3Tokenizer::load_from_file_sync must inherit root chat_template.jinja for tokenizer-compat/"
+    );
+    let msg: mlx_core::tokenizer::ChatMessage =
+        serde_json::from_value(serde_json::json!({ "role": "user", "content": "<think>" }))
+            .unwrap();
+    let rendered = direct_tok
+        .apply_chat_template_sync(&[msg], Some(true), None, None, false)
+        .unwrap();
+    assert_eq!(rendered, vec![2u32]);
+    // GGUF loads do not use the tokenizer-compat fallback.
+    assert!(load_qwen4_tokenizer(&dir, true).is_err());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn tokenizer_compat_patches_special_structural_tags_for_nvfp4() {
+    let dir = std::env::temp_dir().join(format!(
+        "qwen4-tokenizer-compat-special-tags-{}",
+        uuid::Uuid::new_v4()
+    ));
+    let compat_dir = dir.join("tokenizer-compat");
+    std::fs::create_dir_all(&compat_dir).unwrap();
+    let minimal_tok = serde_json::json!({
+        "version": "1.0",
+        "truncation": null,
+        "padding": null,
+        "added_tokens": [
+            { "id": 1, "content": "<|im_end|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true },
+            { "id": 2, "content": "<think>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true },
+            { "id": 3, "content": "</think>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true },
+            { "id": 4, "content": "<tool_call>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true },
+            { "id": 5, "content": "</tool_call>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true },
+            { "id": 6, "content": "<tool_response>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true },
+            { "id": 7, "content": "</tool_response>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true }
+        ],
+        "normalizer": null,
+        "pre_tokenizer": null,
+        "post_processor": null,
+        "decoder": null,
+        "model": {
+            "type": "BPE",
+            "vocab": { "hello": 0 },
+            "merges": []
+        }
+    });
+    std::fs::write(
+        compat_dir.join("tokenizer.json"),
+        serde_json::to_vec(&minimal_tok).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("tokenizer_config.json"),
+        serde_json::json!({ "chat_template": "{% for m in messages %}{{ m.content }}{% endfor %}" }).to_string(),
+    )
+    .unwrap();
+
+    let tok = load_qwen4_tokenizer(&dir, false).unwrap();
+    assert!(tok.has_chat_template());
+    check_tokenizer_tags(&tok).unwrap();
+    for tag in ["<tool_response>", "</tool_response>"] {
+        let ids = tok.encode_sync(tag, Some(false)).unwrap();
+        assert_eq!(ids.len(), 1, "{tag} must stay a single token");
+        assert_eq!(tok.decode_sync(&ids, true).unwrap(), tag);
+    }
+    // `<|im_end|>` must remain a special token so skip-special decode strips it.
+    let im_end = tok.encode_sync("<|im_end|>", Some(false)).unwrap();
+    assert_eq!(im_end.len(), 1);
+    assert_eq!(tok.decode_sync(&im_end, true).unwrap(), "");
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

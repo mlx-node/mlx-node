@@ -38,6 +38,8 @@ unsafe extern "C-unwind" {
         ndim: usize,
     ) -> *mut mlx_array;
     pub fn mlx_array_from_uint8(data: *const u8, shape: *const i64, ndim: usize) -> *mut mlx_array;
+    pub fn mlx_array_from_bool(data: *const bool, shape: *const i64, ndim: usize)
+    -> *mut mlx_array;
     pub fn mlx_array_from_int8(data: *const i8, shape: *const i64, ndim: usize) -> *mut mlx_array;
     pub fn mlx_array_from_float32(
         data: *const f32,
@@ -648,6 +650,19 @@ unsafe extern "C-unwind" {
         keys: *mut mlx_array,
         values: *mut mlx_array,
         mask: *mut mlx_array,
+        scale: f32,
+        enabled: bool,
+        output: *mut *mut mlx_array,
+    ) -> i32;
+    /// Batched multi-lane (`num_lanes in 1..=8`) DFlash2 tensor-op attention;
+    /// returns token-major `[N, 8, HQ, 128]` BF16 directly on status 1, 0 when
+    /// unsupported, -1 on error.
+    pub fn mlx_dflash2_attention_batched_with_policy(
+        queries: *mut mlx_array,
+        keys: *const *mut mlx_array,
+        values: *const *mut mlx_array,
+        masks: *const *mut mlx_array,
+        num_lanes: i32,
         scale: f32,
         enabled: bool,
         output: *mut *mut mlx_array,
@@ -1298,6 +1313,20 @@ unsafe extern "C-unwind" {
         out_kv_values: *mut *mut mlx_array,
     ) -> bool;
 
+}
+
+#[cfg(windows)]
+unsafe extern "C" {
+    /// Installs NVRTC's bundled CUDA headers under `root` (UTF-16, `root_len`
+    /// units) and sets `CUDA_HOME` for MLX's JIT
+    /// (`cuda/mlx_nvrtc_headers_cuda.cpp`). False with the reason in
+    /// `error_out` (NUL-terminated UTF-8, truncated to `error_capacity`).
+    pub fn mlx_nvrtc_install_bundled_headers(
+        root: *const u16,
+        root_len: usize,
+        error_out: *mut std::ffi::c_char,
+        error_capacity: usize,
+    ) -> bool;
 }
 
 // ============================================================================
@@ -2964,6 +2993,18 @@ unsafe extern "C-unwind" {
         biases: *const *mut mlx_array,
         modes: *const *const std::os::raw::c_char,
         out_handles: *mut *mut mlx_array,
+    ) -> bool;
+
+    /// Zero-DRAM 2-stage Q6_K RowMajor greedy argmax LM head on CUDA (`M in 1..=16`,
+    /// `K % 256 == 0`). Writes `(argmax_ids: i32 [M], max_vals: f32 [M])` without
+    /// materializing `[M, V]` logits.
+    pub fn mlx_kquant_q6k_lm_head_argmax_cuda(
+        x: *mut mlx_array,
+        w: *mut mlx_array,
+        scales: *mut mlx_array,
+        biases: *mut mlx_array,
+        out_ids: *mut *mut mlx_array,
+        out_vals: *mut *mut mlx_array,
     ) -> bool;
 
     /// Direct BF16 -> BF16 small-row (M in 1..=16) affine/symmetric 8-bit group_size=32
@@ -4923,6 +4964,38 @@ unsafe extern "C" {
         outputs: *mut *mut mlx_array,
     ) -> bool;
 
+    /// Zero-concat multi-lane (`1..=4` lanes) AOT Metal deferred-fold GDN verify
+    /// kernel taking separate per-lane `state_ins[0..num_lanes]`, indirect
+    /// `conv_in_lane_idx[0..num_lanes]`, inline `row_offsets`/`prev_row_offsets`/
+    /// `prev_masks`, and writing `6 + num_lanes` outputs (`out`, `conv_out`,
+    /// `k_tape`, `v_tape`, `g_tape`, `beta_tape`, `state_out_0..state_out_{N-1}`)
+    /// with zero-alloc aliasing for inactive (`prev_masks[l] == 0`) lanes.
+    pub fn mlx_qwen4_gdn_verify_batch_deferred_lanes(
+        qkv: *mut mlx_array,
+        z: *mut mlx_array,
+        a: *mut mlx_array,
+        b: *mut mlx_array,
+        conv_w: *mut mlx_array,
+        scale: *mut mlx_array,
+        dt: *mut mlx_array,
+        norm_w: *mut mlx_array,
+        state_ins: *const *const mlx_array,
+        num_lanes: i32,
+        conv_in: *mut mlx_array,
+        prev_qkv: *mut mlx_array,
+        prev_k: *mut mlx_array,
+        prev_v: *mut mlx_array,
+        prev_g: *mut mlx_array,
+        prev_beta: *mut mlx_array,
+        row_offsets: *const i32,
+        prev_row_offsets: *const i32,
+        prev_masks: *const u32,
+        conv_in_lane_idx: *const u32,
+        eps: f64,
+        tiled_heads: bool,
+        outputs: *mut *mut mlx_array,
+    ) -> bool;
+
     /// AOT deferred GDN settle kernel: replays exact Phase-1 fold for
     /// `0..prev_keep[l]` rows and writes settled `(state_out, conv_out)`.
     pub fn mlx_qwen4_gdn_replay_settle(
@@ -5402,12 +5475,66 @@ unsafe extern "C" {
         shared_gate: *mut mlx_array,
     ) -> *mut mlx_array;
 
+    /// Parametric NVFP4 MoE CUDA kernel (`M==1` streaming u4/u2 fused down+combine,
+    /// `M in 2..=16` grouped BF16-TC m16n8k16, `M > 16` Blackwell native m16n8k64
+    /// FP4xFP4 persistent gate+up + 2D-grid down + zero-atomic combine).
+    /// Supports arbitrary `E <= 512, top_k <= 16, H % 128 == 0, I % 64 == 0`,
+    /// `i32`/`u32` `top_ids`, optional `shared_out` + optional `shared_logits`
+    /// (when non-null, fuses `sigmoid(shared_logits) * shared_out` into combine),
+    /// and per-expert/scalar/null `g_outer`/`u_outer`/`d_outer`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mlx_qwen4_moe_nvfp4_cuda(
+        x: *mut mlx_array,
+        top_ids: *mut mlx_array,
+        top_w: *mut mlx_array,
+        shared_out: *mut mlx_array,
+        shared_logits: *mut mlx_array,
+        wg: *mut mlx_array,
+        sg: *mut mlx_array,
+        g_outer: *mut mlx_array,
+        wu: *mut mlx_array,
+        su: *mut mlx_array,
+        u_outer: *mut mlx_array,
+        wd: *mut mlx_array,
+        sd: *mut mlx_array,
+        d_outer: *mut mlx_array,
+        top_k: i32,
+    ) -> *mut mlx_array;
+
     /// Qwen3.5 grouped CUDA MoE (decode `M <= 16` + prefill `M >= 17`) with fused
     /// softmax-then-topK router, K-Quant (`Q4_K`/`Q5_K`/`Q6_K`) INT8-TC / NVFP4
     /// Blackwell FP4-TC (`m16n8k64`) + BF16-TC fallback, and fused shared-expert
     /// sigmoid combine. Returns null if unsupported (caller falls back cleanly).
     #[allow(clippy::too_many_arguments)]
     pub fn mlx_qwen35_moe_cuda(
+        x: *mut mlx_array,
+        router_input: *mut mlx_array,
+        router_is_weight: bool,
+        shared_out: *mut mlx_array,
+        shared_logits: *mut mlx_array,
+        wg: *mut mlx_array,
+        sg: *mut mlx_array,
+        bg: *mut mlx_array,
+        g_outer: *mut mlx_array,
+        wu: *mut mlx_array,
+        su: *mut mlx_array,
+        bu: *mut mlx_array,
+        u_outer: *mut mlx_array,
+        wd: *mut mlx_array,
+        sd: *mut mlx_array,
+        bd: *mut mlx_array,
+        d_outer: *mut mlx_array,
+        g_fmt: i32,
+        u_fmt: i32,
+        d_fmt: i32,
+        top_k: i32,
+        norm_topk_prob: bool,
+    ) -> *mut mlx_array;
+
+    /// Qwen4 variant of `mlx_qwen35_moe_cuda` with lower-ID tie-breaking and
+    /// exact FP32 softmax + renormalization matching `mlx_qwen4_router_topk_cuda`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mlx_qwen4_moe_kquant_cuda(
         x: *mut mlx_array,
         router_input: *mut mlx_array,
         router_is_weight: bool,

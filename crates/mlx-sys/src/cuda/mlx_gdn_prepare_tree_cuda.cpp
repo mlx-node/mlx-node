@@ -7,14 +7,20 @@
 
 namespace {
 
-constexpr char gdn_prepare_tree_cuda_source[] =
+static const char gdn_prepare_tree_cuda_source[] =
 #include "cuda/gdn_prepare_tree.cu.inc"
     ;
 
 class GdnPrepareTreeCuda final : public mlx::core::Primitive {
  public:
-  GdnPrepareTreeCuda(mlx::core::Stream stream, bool mean_eps, bool beta_bf16)
-      : Primitive(stream), mean_eps_(mean_eps), beta_bf16_(beta_bf16) {}
+  GdnPrepareTreeCuda(
+      mlx::core::Stream stream, int num_k_heads, int num_v_heads,
+      bool mean_eps, bool beta_bf16)
+      : Primitive(stream),
+        num_k_heads_(num_k_heads),
+        num_v_heads_(num_v_heads),
+        mean_eps_(mean_eps),
+        beta_bf16_(beta_bf16) {}
 
   void eval_cpu(const std::vector<mlx::core::array>&,
                 std::vector<mlx::core::array>&) override {
@@ -44,12 +50,15 @@ class GdnPrepareTreeCuda final : public mlx::core::Primitive {
     const auto& history = owned[4];
     const auto& conv_taps = owned[7];
     const int T = qkv.shape(1);
+    const int num_vecs = 2 * num_k_heads_ + num_v_heads_;
+    const int W = num_vecs * 128;
     const bool valid_hist =
-        (history.ndim() == 2 && history.shape() == Shape{3, 10240}) ||
-        (history.ndim() == 3 && history.shape() == Shape{1, 3, 10240});
+        (history.ndim() == 2 && history.shape() == Shape{3, W}) ||
+        (history.ndim() == 3 && history.shape() == Shape{1, 3, W});
     if (qkv.ndim() != 3 || qkv.shape(0) != 1 || T < 1 || T > 4096 ||
-        qkv.shape(2) != 10240 || qkv.dtype() != bfloat16 ||
-        a.shape() != Shape{1, T, 48} || b.shape() != Shape{1, T, 48} ||
+        qkv.shape(2) != W || qkv.dtype() != bfloat16 ||
+        a.shape() != Shape{1, T, num_v_heads_} ||
+        b.shape() != Shape{1, T, num_v_heads_} ||
         !valid_hist || history.dtype() != bfloat16 ||
         conv_taps.ndim() != 2 || conv_taps.shape(0) != T ||
         conv_taps.shape(1) != 4 || conv_taps.dtype() != int32) {
@@ -93,6 +102,8 @@ class GdnPrepareTreeCuda final : public mlx::core::Primitive {
       args.append(out);
     }
     args.append<int32_t>(T);
+    args.append<int32_t>(num_k_heads_);
+    args.append<int32_t>(num_v_heads_);
     args.append<int64_t>(qkv.strides(1));
     args.append<int64_t>(qkv.strides(2));
     args.append<int64_t>(a.strides(1));
@@ -103,24 +114,31 @@ class GdnPrepareTreeCuda final : public mlx::core::Primitive {
     args.append<int64_t>(hist_s1);
     args.append<int32_t>(mean_eps_ ? 1 : 0);
 
+    const uint32_t grid_x = static_cast<uint32_t>((num_vecs + 3) / 4);
     encoder.add_kernel_node_raw(
-        kernel, dim3(20, T, 1), dim3(32, 4, 1), {}, 0, args.args());
+        kernel, dim3(grid_x, T, 1), dim3(32, 4, 1), {}, 0, args.args());
   }
 
   DEFINE_NAME(GdnPrepareTreeCuda)
   bool is_equivalent(const mlx::core::Primitive& other) const override {
     const auto* rhs = dynamic_cast<const GdnPrepareTreeCuda*>(&other);
-    return rhs && rhs->mean_eps_ == mean_eps_ && rhs->beta_bf16_ == beta_bf16_;
+    return rhs && rhs->num_k_heads_ == num_k_heads_ &&
+        rhs->num_v_heads_ == num_v_heads_ &&
+        rhs->mean_eps_ == mean_eps_ && rhs->beta_bf16_ == beta_bf16_;
   }
   std::vector<mlx::core::Shape> output_shapes(
       const std::vector<mlx::core::array>& inputs) override {
     const int T = inputs[0].shape(1);
+    const int W = (2 * num_k_heads_ + num_v_heads_) * 128;
     return {
-        {1, T, 16, 128}, {1, T, 16, 128}, {1, T, 48, 128},
-        {1, T, 48}, {1, T, 48}, {3, 10240}};
+        {1, T, num_k_heads_, 128}, {1, T, num_k_heads_, 128},
+        {1, T, num_v_heads_, 128}, {1, T, num_v_heads_},
+        {1, T, num_v_heads_}, {3, W}};
   }
 
  private:
+  int num_k_heads_;
+  int num_v_heads_;
   bool mean_eps_;
   bool beta_bf16_;
 };
@@ -165,34 +183,49 @@ extern "C" bool mlx_gdn_prepare_tree_cuda(
     }
     const auto& x = in[0];
     if (x.ndim() != 3 || x.shape(0) != 1 || x.shape(1) < 1 ||
-        x.shape(1) > 4096 || x.shape(2) != 10240 || x.dtype() != bfloat16) {
+        x.shape(1) > 4096 || x.dtype() != bfloat16 ||
+        in[1].ndim() != 3 || in[1].shape(0) != 1 || in[1].shape(1) != x.shape(1)) {
       return false;
     }
     const int T = x.shape(1);
+    const int W = x.shape(2);
+    const int Hv = in[1].shape(2);
+    if (Hv < 1 || (W & 127) != 0) {
+      return false;
+    }
+    const int rem_vecs = (W / 128) - Hv;
+    if (rem_vecs <= 0 || (rem_vecs & 1) != 0) {
+      return false;
+    }
+    const int Hk = rem_vecs / 2;
+    if (Hv % Hk != 0) {
+      return false;
+    }
     for (int i : {1, 2}) {
-      if (in[i].shape() != Shape{1, T, 48} ||
+      if (in[i].shape() != Shape{1, T, Hv} ||
           (in[i].dtype() != float32 && in[i].dtype() != bfloat16)) {
         return false;
       }
     }
     const bool valid_hist =
-        (in[4].ndim() == 2 && in[4].shape() == Shape{3, 10240}) ||
-        (in[4].ndim() == 3 && in[4].shape() == Shape{1, 3, 10240});
-    if (in[3].size() != 40960 || in[3].dtype() != float32 ||
+        (in[4].ndim() == 2 && in[4].shape() == Shape{3, W}) ||
+        (in[4].ndim() == 3 && in[4].shape() == Shape{1, 3, W});
+    if (in[3].size() != static_cast<size_t>(W) * 4 || in[3].dtype() != float32 ||
         !valid_hist || in[4].dtype() != bfloat16 ||
-        in[5].size() != 48 || in[5].dtype() != float32 ||
-        in[6].size() != 48 || in[6].dtype() != float32 ||
+        in[5].size() != static_cast<size_t>(Hv) || in[5].dtype() != float32 ||
+        in[6].size() != static_cast<size_t>(Hv) || in[6].dtype() != float32 ||
         in[7].ndim() != 2 || in[7].shape(0) != T || in[7].shape(1) != 4 ||
         in[7].dtype() != int32) {
       return false;
     }
     auto stream = default_stream(Device::gpu);
     auto results = array::make_arrays(
-        {{1, T, 16, 128}, {1, T, 16, 128}, {1, T, 48, 128},
-         {1, T, 48}, {1, T, 48}, {3, 10240}},
+        {{1, T, Hk, 128}, {1, T, Hk, 128}, {1, T, Hv, 128},
+         {1, T, Hv}, {1, T, Hv}, {3, W}},
         {bfloat16, bfloat16, bfloat16, float32,
          beta_input_dtype ? bfloat16 : float32, bfloat16},
-        std::make_shared<GdnPrepareTreeCuda>(stream, mean_eps, beta_input_dtype),
+        std::make_shared<GdnPrepareTreeCuda>(
+            stream, Hk, Hv, mean_eps, beta_input_dtype),
         std::move(in));
     for (int i = 0; i < 6; ++i) {
       outputs[i] = reinterpret_cast<mlx_array*>(new array(std::move(results[i])));

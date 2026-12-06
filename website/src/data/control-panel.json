@@ -18024,7 +18024,6 @@
         "category": "chat",
         "minMemoryGb": 32,
         "isDefault": true,
-        "platforms": ["darwin"],
         "builds": [
           {
             "id": "UD-Q6_K",
@@ -18034,6 +18033,7 @@
             "note": "Recommended",
             "included": "Q8_0 Engram streams from SSD · Vision and MTP fallback included",
             "minMemoryGb": 64,
+            "minGpuMemoryGb": 32,
             "assetsRepo": "Qwen/Qwen4-35B-A3B",
             "slug": "qwen4-35b-a3b-gguf-ud-q6_k",
             "installed": false,
@@ -18053,6 +18053,7 @@
             "sizeGb": 47.4,
             "source": "Unsloth GGUF",
             "included": "Q8_0 Engram streams from SSD · Vision and MTP fallback included",
+            "minGpuMemoryGb": 32,
             "assetsRepo": "Qwen/Qwen4-35B-A3B",
             "slug": "qwen4-35b-a3b-gguf",
             "installed": false,

@@ -5007,7 +5007,8 @@ impl QuantizedLinear {
             let k = x.shape_at(x.ndim()?.saturating_sub(1))?;
             let rows = if k > 0 { x.size()? as i64 / k } else { 0 };
             if (1..=16).contains(&rows)
-                && k >= 512
+                && k >= 256
+                && k % 256 == 0
                 && matches!(
                     crate::models::quant_dispatch::split_kquant_layout(&self.mode).0,
                     "q3k" | "q4k" | "q5k" | "q6k" | "iq4nl" | "iq4xs"

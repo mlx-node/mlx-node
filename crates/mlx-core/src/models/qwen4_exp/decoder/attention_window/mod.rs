@@ -3,7 +3,7 @@
 use super::*;
 
 mod cuda;
-pub(super) use cuda::SoloArQsaMeta;
+pub(super) use cuda::{PrefillWindowQsaMeta, SoloArQsaMeta};
 
 impl Decoder {
     pub(super) fn rope_window(&self, x: &MxArray, start: usize, count: usize) -> Result<MxArray> {

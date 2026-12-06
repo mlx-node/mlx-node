@@ -21,24 +21,34 @@ const MAX_CONCAT_FANIN: usize = 32;
 /// GGML 16-entry non-linear codebook for `IQ4_NL` (matches `kIQ4NLValues` in
 /// `crates/mlx-sys/src/metal/kquant/kquant.h` and `mlx_kquant.cpp`).
 #[cfg(unix)]
-const KVALUES_IQ4NL: [i8; 16] = [
+pub const KVALUES_IQ4NL: [i8; 16] = [
     -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
 ];
 
-/// Decode one `IQ4_NL` row directly into IEEE BF16 raw `u16` bits.
-///
-/// Layout per 32-element (18-byte) block (`gguf_kquant.rs` `IQ4NL`):
-/// - `blk[0..2]`: little-endian `f16` block scale `d`
-/// - `blk[2..18]`: 16 bytes of packed 4-bit codes where byte `lane` stores
-///   element `lane` in the low nibble (`& 0x0f`) and element `lane + 16` in
-///   the high nibble (`>> 4`).
-///
-/// Building the 16-entry per-block BF16 LUT matches `kquant_dequantize`
-/// (`bfloat(float(d) * float(kIQ4NLValues[code]))`) bit-for-bit with half the
-/// multiply/round work and zero branches.
+/// Fast IEEE 754 `f32 -> bf16` round-to-nearest-even (RNE) bit manipulation
+/// for finite values (`|v| <= 65504 * 128 < 8.4e6`, never overflows BF16).
 #[cfg(unix)]
+#[cfg_attr(
+    all(target_arch = "aarch64", target_endian = "little", not(test)),
+    allow(dead_code)
+)]
+#[inline(always)]
+fn f32_to_bf16_rne_finite(v: f32) -> u16 {
+    let bits = v.to_bits();
+    let rounding_bias = 0x7FFFu32 + ((bits >> 16) & 1);
+    (bits.wrapping_add(rounding_bias) >> 16) as u16
+}
+
+/// Scalar `IQ4_NL` -> BF16 decoder with fast finite-RNE bit manipulation and
+/// `half::bf16::from_f32` fallback for Inf/NaN scales (0-ULP bit-exact across
+/// all 65,536 `f16` scales × 16 codebook entries).
+#[cfg(unix)]
+#[cfg_attr(
+    all(target_arch = "aarch64", target_endian = "little", not(test)),
+    allow(dead_code)
+)]
 #[inline]
-fn decode_iq4nl_row_bf16(src: &[u8], dst: &mut [u16]) {
+pub fn decode_iq4nl_row_bf16_scalar(src: &[u8], dst: &mut [u16]) {
     debug_assert_eq!(dst.len() % 32, 0);
     debug_assert_eq!(src.len(), (dst.len() / 32) * 18);
     for (blk, out) in src
@@ -49,14 +59,233 @@ fn decode_iq4nl_row_bf16(src: &[u8], dst: &mut [u16]) {
     {
         let d = half::f16::from_le_bytes([blk[0], blk[1]]).to_f32();
         let mut lut = [0u16; 16];
-        for (slot, &kv) in lut.iter_mut().zip(&KVALUES_IQ4NL) {
-            *slot = half::bf16::from_f32(d * (kv as f32)).to_bits();
+        if d.is_finite() {
+            for (slot, &kv) in lut.iter_mut().zip(&KVALUES_IQ4NL) {
+                *slot = f32_to_bf16_rne_finite(d * (kv as f32));
+            }
+        } else {
+            for (slot, &kv) in lut.iter_mut().zip(&KVALUES_IQ4NL) {
+                *slot = half::bf16::from_f32(d * (kv as f32)).to_bits();
+            }
         }
         let qs = &blk[2..18];
         for lane in 0..16 {
             let b = qs[lane];
             out[lane] = lut[(b & 0x0f) as usize];
             out[lane + 16] = lut[(b >> 4) as usize];
+        }
+    }
+}
+
+#[cfg(all(unix, target_arch = "aarch64", target_endian = "little"))]
+const KVALUES_IQ4NL_F32: [f32; 16] = [
+    -127.0, -104.0, -83.0, -65.0, -49.0, -35.0, -22.0, -10.0, 1.0, 13.0, 25.0, 38.0, 53.0, 69.0,
+    89.0, 113.0,
+];
+
+#[cfg(all(unix, target_arch = "aarch64", target_endian = "little"))]
+#[target_feature(enable = "neon")]
+#[inline]
+unsafe fn round4_bf16_neon(
+    vf: std::arch::aarch64::float32x4_t,
+    vbias: std::arch::aarch64::uint32x4_t,
+    vone: std::arch::aarch64::uint32x4_t,
+) -> std::arch::aarch64::uint16x4_t {
+    use std::arch::aarch64::*;
+    let bits = vreinterpretq_u32_f32(vf);
+    let lsb = vandq_u32(vshrq_n_u32::<16>(bits), vone);
+    let rounded = vaddq_u32(vaddq_u32(bits, vbias), lsb);
+    vshrn_n_u32::<16>(rounded)
+}
+
+/// Baseline ARM64 NEON `IQ4_NL` -> BF16 decoder (`vqtbl1q_u8` + `vzip1/2q_u8`,
+/// 0-ULP bit-exact with scalar for all 65,536 `f16` scales × 16 codes).
+#[cfg(all(unix, target_arch = "aarch64", target_endian = "little"))]
+#[target_feature(enable = "neon")]
+unsafe fn decode_iq4nl_row_bf16_neon(src: &[u8], dst: &mut [u16]) {
+    use std::arch::aarch64::*;
+    debug_assert_eq!(dst.len() % 32, 0);
+    debug_assert_eq!(src.len(), (dst.len() / 32) * 18);
+    let vbias = vdupq_n_u32(0x7FFFu32);
+    let vone = vdupq_n_u32(1u32);
+    let vmask_0f = vdupq_n_u8(0x0fu8);
+    // SAFETY: `KVALUES_IQ4NL_F32` has 16 `f32` elements (4 × 4 lanes).
+    let (k0, k1, k2, k3) = unsafe {
+        let kp = KVALUES_IQ4NL_F32.as_ptr();
+        (
+            vld1q_f32(kp),
+            vld1q_f32(kp.add(4)),
+            vld1q_f32(kp.add(8)),
+            vld1q_f32(kp.add(12)),
+        )
+    };
+    for (blk, out) in src
+        .as_chunks::<18>()
+        .0
+        .iter()
+        .zip(dst.as_chunks_mut::<32>().0.iter_mut())
+    {
+        let d = half::f16::from_le_bytes([blk[0], blk[1]]).to_f32();
+        let (lut_a, lut_b) = if d.is_finite() {
+            let vd = vdupq_n_f32(d);
+            // SAFETY: caller enabled `neon` via `#[target_feature(enable = "neon")]`.
+            let lo8 = unsafe {
+                vcombine_u16(
+                    round4_bf16_neon(vmulq_f32(k0, vd), vbias, vone),
+                    round4_bf16_neon(vmulq_f32(k1, vd), vbias, vone),
+                )
+            };
+            let hi8 = unsafe {
+                vcombine_u16(
+                    round4_bf16_neon(vmulq_f32(k2, vd), vbias, vone),
+                    round4_bf16_neon(vmulq_f32(k3, vd), vbias, vone),
+                )
+            };
+            (vreinterpretq_u8_u16(lo8), vreinterpretq_u8_u16(hi8))
+        } else {
+            let mut lut = [0u16; 16];
+            for (slot, &kv) in lut.iter_mut().zip(&KVALUES_IQ4NL) {
+                *slot = half::bf16::from_f32(d * (kv as f32)).to_bits();
+            }
+            // SAFETY: `lut` has 16 `u16` elements (2 × 8 lanes).
+            unsafe {
+                (
+                    vreinterpretq_u8_u16(vld1q_u16(lut.as_ptr())),
+                    vreinterpretq_u8_u16(vld1q_u16(lut.as_ptr().add(8))),
+                )
+            }
+        };
+        let lut_lo = vuzp1q_u8(lut_a, lut_b);
+        let lut_hi = vuzp2q_u8(lut_a, lut_b);
+        // SAFETY: `blk` is `[u8; 18]` (`blk[2..18]` is 16 bytes) and `out` is
+        // `[u16; 32]` (4 × 8 `u16` stores).
+        unsafe {
+            let qs = vld1q_u8(blk.as_ptr().add(2));
+            let idx_lo = vandq_u8(qs, vmask_0f);
+            let idx_hi = vshrq_n_u8::<4>(qs);
+
+            let r0_lo = vqtbl1q_u8(lut_lo, idx_lo);
+            let r0_hi = vqtbl1q_u8(lut_hi, idx_lo);
+            let dst_p = out.as_mut_ptr();
+            vst1q_u16(dst_p, vreinterpretq_u16_u8(vzip1q_u8(r0_lo, r0_hi)));
+            vst1q_u16(dst_p.add(8), vreinterpretq_u16_u8(vzip2q_u8(r0_lo, r0_hi)));
+
+            let r1_lo = vqtbl1q_u8(lut_lo, idx_hi);
+            let r1_hi = vqtbl1q_u8(lut_hi, idx_hi);
+            vst1q_u16(dst_p.add(16), vreinterpretq_u16_u8(vzip1q_u8(r1_lo, r1_hi)));
+            vst1q_u16(dst_p.add(24), vreinterpretq_u16_u8(vzip2q_u8(r1_lo, r1_hi)));
+        }
+    }
+}
+
+/// Decode one `IQ4_NL` row directly into IEEE BF16 raw `u16` bits.
+///
+/// Layout per 32-element (18-byte) block (`gguf_kquant.rs` `IQ4NL`):
+/// - `blk[0..2]`: little-endian `f16` block scale `d`
+/// - `blk[2..18]`: 16 bytes of packed 4-bit codes where byte `lane` stores
+///   element `lane` in the low nibble (`& 0x0f`) and element `lane + 16` in
+///   the high nibble (`>> 4`).
+///
+/// Matches `kquant_dequantize` (`bfloat(float(d) * float(kIQ4NLValues[code]))`)
+/// bit-for-bit (0 ULP) across all 65,536 `f16` scales.
+#[cfg(unix)]
+#[inline]
+pub fn decode_iq4nl_row_bf16(src: &[u8], dst: &mut [u16]) {
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    {
+        // SAFETY: NEON is mandatory baseline on `aarch64`.
+        unsafe { decode_iq4nl_row_bf16_neon(src, dst) };
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+    {
+        decode_iq4nl_row_bf16_scalar(src, dst);
+    }
+}
+
+/// Scalar `Q8_0` -> BF16 decoder with fast finite-RNE bit manipulation and
+/// `half::bf16::from_f32` fallback for Inf/NaN scales (0-ULP bit-exact across
+/// all 65,536 `f16` scales × 256 `i8` values).
+#[cfg(unix)]
+#[cfg_attr(
+    all(target_arch = "aarch64", target_endian = "little", not(test)),
+    allow(dead_code)
+)]
+#[inline]
+pub fn decode_q8_0_row_bf16_scalar(src: &[u8], dst: &mut [u16]) {
+    debug_assert_eq!(dst.len() % 32, 0);
+    debug_assert_eq!(src.len(), (dst.len() / 32) * 34);
+    for (blk, out) in src
+        .as_chunks::<34>()
+        .0
+        .iter()
+        .zip(dst.as_chunks_mut::<32>().0.iter_mut())
+    {
+        let d = half::f16::from_le_bytes([blk[0], blk[1]]).to_f32();
+        if d.is_finite() {
+            for (slot, &q) in out.iter_mut().zip(&blk[2..]) {
+                *slot = f32_to_bf16_rne_finite(d * (q as i8 as f32));
+            }
+        } else {
+            for (slot, &q) in out.iter_mut().zip(&blk[2..]) {
+                *slot = half::bf16::from_f32(d * (q as i8 as f32)).to_bits();
+            }
+        }
+    }
+}
+
+/// Baseline ARM64 NEON `Q8_0` -> BF16 decoder (0-ULP bit-exact with scalar for
+/// all 65,536 `f16` scales × 256 `i8` values).
+#[cfg(all(unix, target_arch = "aarch64", target_endian = "little"))]
+#[target_feature(enable = "neon")]
+unsafe fn decode_q8_0_row_bf16_neon(src: &[u8], dst: &mut [u16]) {
+    use std::arch::aarch64::*;
+    debug_assert_eq!(dst.len() % 32, 0);
+    debug_assert_eq!(src.len(), (dst.len() / 32) * 34);
+    let vbias = vdupq_n_u32(0x7FFFu32);
+    let vone = vdupq_n_u32(1u32);
+    for (blk, out) in src
+        .as_chunks::<34>()
+        .0
+        .iter()
+        .zip(dst.as_chunks_mut::<32>().0.iter_mut())
+    {
+        let d = half::f16::from_le_bytes([blk[0], blk[1]]).to_f32();
+        if !d.is_finite() {
+            for (slot, &q) in out.iter_mut().zip(&blk[2..]) {
+                *slot = half::bf16::from_f32(d * (q as i8 as f32)).to_bits();
+            }
+            continue;
+        }
+        let vd = vdupq_n_f32(d);
+        // SAFETY: `blk` is `[u8; 34]` (`blk[2..34]` is 32 `i8`s = 2 × 16) and
+        // `out` is `[u16; 32]` (2 × 2 × 8 `u16` stores); `neon` is enabled.
+        unsafe {
+            for half_idx in 0..2 {
+                let q8 = vld1q_s8(blk.as_ptr().add(2 + half_idx * 16).cast::<i8>());
+                let q16_lo = vmovl_s8(vget_low_s8(q8));
+                let q16_hi = vmovl_high_s8(q8);
+
+                let f0 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(q16_lo))), vd);
+                let f1 = vmulq_f32(vcvtq_f32_s32(vmovl_high_s16(q16_lo)), vd);
+                let f2 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(q16_hi))), vd);
+                let f3 = vmulq_f32(vcvtq_f32_s32(vmovl_high_s16(q16_hi)), vd);
+
+                let dst_p = out.as_mut_ptr().add(half_idx * 16);
+                vst1q_u16(
+                    dst_p,
+                    vcombine_u16(
+                        round4_bf16_neon(f0, vbias, vone),
+                        round4_bf16_neon(f1, vbias, vone),
+                    ),
+                );
+                vst1q_u16(
+                    dst_p.add(8),
+                    vcombine_u16(
+                        round4_bf16_neon(f2, vbias, vone),
+                        round4_bf16_neon(f3, vbias, vone),
+                    ),
+                );
+            }
         }
     }
 }
@@ -70,61 +299,30 @@ fn decode_iq4nl_row_bf16(src: &[u8], dst: &mut [u16]) {
 /// Matches GGML `dequantize_row_q8_0` (`bf16(float(d) * float(q))`) bit-for-bit.
 #[cfg(unix)]
 #[inline]
-fn decode_q8_0_row_bf16(src: &[u8], dst: &mut [u16]) {
-    debug_assert_eq!(dst.len() % 32, 0);
-    debug_assert_eq!(src.len(), (dst.len() / 32) * 34);
-    for (blk, out) in src
-        .as_chunks::<34>()
-        .0
-        .iter()
-        .zip(dst.as_chunks_mut::<32>().0.iter_mut())
+pub fn decode_q8_0_row_bf16(src: &[u8], dst: &mut [u16]) {
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     {
-        let d = half::f16::from_le_bytes([blk[0], blk[1]]).to_f32();
-        for (slot, &q) in out.iter_mut().zip(&blk[2..]) {
-            *slot = half::bf16::from_f32(d * (q as i8 as f32)).to_bits();
-        }
+        // SAFETY: NEON is mandatory baseline on `aarch64`.
+        unsafe { decode_q8_0_row_bf16_neon(src, dst) };
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+    {
+        decode_q8_0_row_bf16_scalar(src, dst);
     }
 }
 
+/// Handle to an in-flight async PLE row lookup started before Layer 0 and
+/// joined at Layer 1 via [`Store::finish_async_ple_lookup`].
 #[cfg(unix)]
-#[derive(Clone, Copy)]
-enum InlineMmapFormat {
-    Iq4Nl,
-    Q8_0,
-}
-
-#[cfg(unix)]
-#[inline]
-fn decode_inline_rows(
-    format: InlineMmapFormat,
-    table_bytes: &[u8],
-    row_bytes: usize,
+pub struct AsyncPleLookup {
+    handle: super::ple_pool::PleDecodeHandle,
+    rows: usize,
     width: usize,
-    ids: &[usize],
-    dst: &mut [u16],
-) {
-    match format {
-        InlineMmapFormat::Iq4Nl => {
-            for (i, &row_id) in ids.iter().enumerate() {
-                let src_off = row_id * row_bytes;
-                let dst_off = i * width;
-                decode_iq4nl_row_bf16(
-                    &table_bytes[src_off..src_off + row_bytes],
-                    &mut dst[dst_off..dst_off + width],
-                );
-            }
-        }
-        InlineMmapFormat::Q8_0 => {
-            for (i, &row_id) in ids.iter().enumerate() {
-                let src_off = row_id * row_bytes;
-                let dst_off = i * width;
-                decode_q8_0_row_bf16(
-                    &table_bytes[src_off..src_off + row_bytes],
-                    &mut dst[dst_off..dst_off + width],
-                );
-            }
-        }
-    }
+}
+
+#[cfg(not(unix))]
+pub(in super::super) struct AsyncPleLookup {
+    _never: std::convert::Infallible,
 }
 
 /// One lookup window's Metal buffer, shared by the rows it imported. It is
@@ -166,31 +364,19 @@ fn concatenate_bounded(mut parts: Vec<MxArray>) -> Result<MxArray> {
     }
 }
 
-/// Read `row_id` directly into `dst` (zero intermediate `Vec<u8>` on Unix).
+/// Read `row_id` directly into `dst` (zero intermediate `Vec<u8>` on Unix and Windows).
 fn read_row_into(
     d: &super::Tensor,
     file: &std::fs::File,
     row_id: usize,
     dst: &mut [u8],
 ) -> Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::FileExt;
-        let (offset, bytes) = d.range(row_id, 1)?;
-        if dst.len() != bytes as usize {
-            return Err(err("SSD row payload does not match its descriptor"));
-        }
-        file.read_exact_at(dst, offset).map_err(err)
+    use crate::utils::gguf_read::ReadAt;
+    let (offset, bytes) = d.range(row_id, 1)?;
+    if dst.len() != bytes as usize {
+        return Err(err("SSD row payload does not match its descriptor"));
     }
-    #[cfg(not(unix))]
-    {
-        let bytes = d.read_rows(file, row_id, 1)?;
-        if dst.len() != bytes.len() {
-            return Err(err("SSD row payload does not match its descriptor"));
-        }
-        dst.copy_from_slice(&bytes);
-        Ok(())
-    }
+    file.read_exact_at(dst, offset).map_err(err)
 }
 
 /// One cached raw quantized row in the CUDA host-RAM row cache, with a CLOCK
@@ -331,42 +517,451 @@ fn cache_contains(
 }
 
 impl Store {
-    /// True when `name` is an `mmap`-backed GGUF `IQ4_NL` or `Q8_0` table (not
-    /// in `self.banks`) whose rows decode inline into contiguous BF16 without
-    /// `Fetcher`, `KQuantRepacker` / affine repack, GPU `mlx_dequantize`, or
-    /// `WindowBank` LRU churn.
+    /// True when `name` is an inline-decodable GGUF `IQ4_NL` or `Q8_0` table
+    /// (not in `self.banks`) whose rows decode directly into contiguous BF16
+    /// via parallel `pread` + NEON without `Fetcher`, `KQuantRepacker` / affine
+    /// repack, GPU `mlx_dequantize`, or `WindowBank` LRU churn.
     #[cfg(unix)]
-    fn can_direct_mmap_inline(&self, name: &str) -> bool {
+    pub fn can_direct_inline(&self, name: &str) -> bool {
         !self.banks.contains_key(name)
             && self.tensors.get(name).is_some_and(|d| {
-                matches!(
-                    d.encoding,
-                    super::Encoding::Gguf(
-                        crate::utils::gguf::GgufTensorType::IQ4NL
-                            | crate::utils::gguf::GgufTensorType::Q8_0
-                    )
-                ) && self.mapped_files.contains_key(&d.path)
+                let block_bytes = match d.encoding {
+                    super::Encoding::Gguf(crate::utils::gguf::GgufTensorType::IQ4NL) => 18usize,
+                    super::Encoding::Gguf(crate::utils::gguf::GgufTensorType::Q8_0) => 34usize,
+                    _ => return false,
+                };
+                let Ok(width) = d.width() else {
+                    return false;
+                };
+                let Ok(row_bytes) = d.row_bytes() else {
+                    return false;
+                };
+                width.is_multiple_of(32)
+                    && row_bytes as usize == (width / 32) * block_bytes
+                    && self.mapped_files.contains_key(&d.path)
             })
     }
 
     #[cfg(not(unix))]
     #[inline]
-    fn can_direct_mmap_inline(&self, _name: &str) -> bool {
+    pub(in super::super) fn can_direct_inline(&self, _name: &str) -> bool {
+        false
+    }
+
+    #[cfg(unix)]
+    fn inline_ple_descriptor(
+        &self,
+        name: &str,
+    ) -> Result<Option<(super::ple_pool::TableIdentity, usize)>> {
+        if self.banks.contains_key(name) {
+            return Ok(None);
+        }
+        let Some(d) = self.tensors.get(name) else {
+            return Ok(None);
+        };
+        let format = match d.encoding {
+            super::Encoding::Gguf(crate::utils::gguf::GgufTensorType::IQ4NL) => {
+                super::ple_pool::InlinePleFormat::Iq4Nl
+            }
+            super::Encoding::Gguf(crate::utils::gguf::GgufTensorType::Q8_0) => {
+                super::ple_pool::InlinePleFormat::Q8_0
+            }
+            _ => return Ok(None),
+        };
+        if !self.mapped_files.contains_key(&d.path) {
+            return Ok(None);
+        }
+        let width = d.width()?;
+        let total_rows = d.rows()?;
+        if !width.is_multiple_of(32) {
+            return Ok(None);
+        }
+        let row_bytes = (width / 32) * format.block_bytes();
+        if d.row_bytes()? as usize != row_bytes {
+            return Ok(None);
+        }
+        Ok(Some((
+            super::ple_pool::TableIdentity {
+                path: d.path.clone(),
+                table_offset: d.offset,
+                format,
+                width,
+                row_bytes,
+            },
+            total_rows,
+        )))
+    }
+
+    /// True when `name` is an `mmap`-backed safetensors PLE n-gram shard
+    /// (FP8/BF16/F16, not in `self.banks`) served by single-buffer host gather.
+    #[cfg(unix)]
+    fn can_direct_mmap_safe_ple(&self, name: &str) -> bool {
+        !self.banks.contains_key(name)
+            && name.contains(".ple_embedding.ngram_embedding.")
+            && self.tensors.get(name).is_some_and(|d| {
+                (matches!(d.encoding, super::Encoding::SafeFp8E4M3(_))
+                    || matches!(
+                        &d.encoding,
+                        super::Encoding::Safe(dt) if matches!(dt.as_str(), "F8_E4M3" | "BF16" | "F16")
+                    ))
+                    && self.mapped_files.contains_key(&d.path)
+            })
+    }
+
+    #[cfg(not(unix))]
+    #[inline]
+    fn can_direct_mmap_safe_ple(&self, _name: &str) -> bool {
         false
     }
 
     /// True when background `Fetcher` row prefetch is unnecessary for `name`
     /// (already GPU-resident in `self.banks` or served by zero-churn inline
-    /// `mmap` `IQ4_NL` / `Q8_0` -> `BF16`).
+    /// `IQ4_NL` / `Q8_0` -> `BF16` or safetensors PLE decode).
     pub fn skips_row_prefetch(&self, name: &str) -> bool {
-        self.banks.contains_key(name) || self.can_direct_mmap_inline(name)
+        self.banks.contains_key(name)
+            || self.can_direct_inline(name)
+            || self.can_direct_mmap_safe_ple(name)
     }
 
-    /// Issue non-blocking OS `madvise(MADV_WILLNEED)` hints for `rows` of an
-    /// `mmap`-backed table so page-ins overlap with GPU compute (no-op when
-    /// resident in `self.banks`, not `mmap`-backed, or on non-Unix platforms).
-    pub(in super::super) fn advise_mmap_rows(&self, name: &str, rows: &[usize]) {
+    /// Single-buffer host gather across multiple safetensors shards (e.g., 128
+    /// FP8/BF16 PLE n-gram shards): reads every requested `(out_row_idx, local_row_id)`
+    /// directly via `mmap` (Unix) or `cuda_raw_rows` / `Fetcher` / ascending `pread`,
+    /// decodes FP8/BF16/F16 straight into ONE contiguous `u16` buffer in `out_row_idx`
+    /// order using each shard's precomputed FP8->BF16 LUT, and returns ONE `MxArray`
+    /// of shape `[total_rows, width]`.
+    ///
+    /// Returns `Ok(None)` if any shard is GPU-resident in `self.banks`, has an
+    /// empty path, is not a host-readable FP8/BF16/F16 safetensors tensor, or
+    /// mixes incompatible row widths/output dtypes, so callers fall back cleanly.
+    pub fn lookup_sharded_rows_host(
+        &mut self,
+        shards: &[(&str, &[(usize, usize)])],
+        total_rows: usize,
+    ) -> Result<Option<MxArray>> {
+        use crate::utils::gguf_read::ReadAt;
+
+        #[derive(Clone)]
+        enum SafeRowDecode {
+            Fp8(Arc<[u16; 256]>),
+            Bf16,
+            F16,
+        }
+
+        #[inline]
+        fn decode_row(decode: &SafeRowDecode, src: &[u8], dst: &mut [u16]) {
+            match decode {
+                SafeRowDecode::Fp8(lut) => {
+                    for (d, &b) in dst.iter_mut().zip(src.iter()) {
+                        *d = lut[b as usize];
+                    }
+                }
+                SafeRowDecode::Bf16 | SafeRowDecode::F16 => {
+                    for (d, chunk) in dst.iter_mut().zip(src.as_chunks::<2>().0.iter()) {
+                        *d = u16::from_le_bytes(*chunk);
+                    }
+                }
+            }
+        }
+
+        struct ShardSpec<'a> {
+            name: &'a str,
+            pairs: &'a [(usize, usize)],
+            path: std::path::PathBuf,
+            offset: u64,
+            row_bytes: usize,
+            decode: SafeRowDecode,
+        }
+
+        if total_rows == 0 || shards.is_empty() {
+            return Ok(None);
+        }
+
+        let mut width: Option<usize> = None;
+        let mut out_is_f16: Option<bool> = None;
+        let mut assigned_rows = 0usize;
+        let mut specs: Vec<ShardSpec<'_>> = Vec::with_capacity(shards.len());
+
+        for &(name, pairs) in shards {
+            if pairs.is_empty() {
+                continue;
+            }
+            if self.banks.contains_key(name) {
+                return Ok(None);
+            }
+            let d = self.descriptor(name)?;
+            if d.path.as_os_str().is_empty() {
+                return Ok(None);
+            }
+            let (decode, is_f16, elem_bytes) = match &d.encoding {
+                super::Encoding::SafeFp8E4M3(lut) => {
+                    (SafeRowDecode::Fp8(Arc::clone(lut)), false, 1usize)
+                }
+                super::Encoding::Safe(dt) if dt == "F8_E4M3" => (
+                    SafeRowDecode::Fp8(Arc::clone(super::default_fp8_bf16_lut())),
+                    false,
+                    1usize,
+                ),
+                super::Encoding::Safe(dt) if dt == "BF16" => (SafeRowDecode::Bf16, false, 2usize),
+                super::Encoding::Safe(dt) if dt == "F16" => (SafeRowDecode::F16, true, 2usize),
+                _ => return Ok(None),
+            };
+            let w = d.width()?;
+            let shard_rows = d.rows()?;
+            let row_bytes = d.row_bytes()? as usize;
+            if row_bytes == 0 || row_bytes != w.saturating_mul(elem_bytes) {
+                return Ok(None);
+            }
+            if let Some(prev_w) = width {
+                if prev_w != w {
+                    return Ok(None);
+                }
+            } else {
+                width = Some(w);
+            }
+            if let Some(prev_f16) = out_is_f16 {
+                if prev_f16 != is_f16 {
+                    return Ok(None);
+                }
+            } else {
+                out_is_f16 = Some(is_f16);
+            }
+            for &(out_idx, row_id) in pairs {
+                if out_idx >= total_rows || row_id >= shard_rows {
+                    return Err(err("Lookup window exceeds tensor or staging bounds"));
+                }
+            }
+            assigned_rows = assigned_rows
+                .checked_add(pairs.len())
+                .ok_or_else(|| err("Sharded PLE lookup row count overflow"))?;
+            specs.push(ShardSpec {
+                name,
+                pairs,
+                path: d.path.clone(),
+                offset: d.offset,
+                row_bytes,
+                decode,
+            });
+        }
+
+        let (Some(width), Some(out_is_f16)) = (width, out_is_f16) else {
+            return Ok(None);
+        };
+        if assigned_rows != total_rows {
+            return Ok(None);
+        }
+        let total_elems = total_rows
+            .checked_mul(width)
+            .ok_or_else(|| err("Sharded PLE lookup output size overflow"))?;
+
+        let mut stack_out = [0u16; 2048];
+        let mut heap_out = if total_elems <= 2048 {
+            Vec::new()
+        } else {
+            vec![0u16; total_elems]
+        };
+        let dst: &mut [u16] = if total_elems <= 2048 {
+            &mut stack_out[..total_elems]
+        } else {
+            &mut heap_out
+        };
+
+        // `(spec_idx, out_idx, row_id)` for rows not served directly from `mmap` or `cuda_raw_rows`.
+        let mut missing: Vec<(usize, usize, usize)> = Vec::new();
         #[cfg(unix)]
+        let mut mmap_lookups = 0u64;
+        #[cfg(unix)]
+        let mut mmap_bytes = 0u64;
+
+        for (spec_idx, spec) in specs.iter().enumerate() {
+            #[cfg(unix)]
+            if let Some(mapped) = self.mapped_files.get(&spec.path).cloned() {
+                for &(out_idx, row_id) in spec.pairs {
+                    let byte_off = spec.offset + (row_id as u64) * (spec.row_bytes as u64);
+                    if let Some(src) = mapped.slice(byte_off, spec.row_bytes) {
+                        let dst_off = out_idx * width;
+                        decode_row(&spec.decode, src, &mut dst[dst_off..dst_off + width]);
+                        mmap_lookups += 1;
+                        mmap_bytes = mmap_bytes.saturating_add(spec.row_bytes as u64);
+                    } else {
+                        missing.push((spec_idx, out_idx, row_id));
+                    }
+                }
+                continue;
+            }
+            for &(out_idx, row_id) in spec.pairs {
+                LookupStats::count(&self.lookup.lookups);
+                if let Some(entry) = raw_row_get_mut(&mut self.cuda_raw_rows, spec.name, row_id)
+                    && entry.bytes.len() == spec.row_bytes
+                {
+                    entry.referenced = true;
+                    let dst_off = out_idx * width;
+                    decode_row(
+                        &spec.decode,
+                        &entry.bytes,
+                        &mut dst[dst_off..dst_off + width],
+                    );
+                } else {
+                    LookupStats::count(&self.lookup.misses);
+                    missing.push((spec_idx, out_idx, row_id));
+                }
+            }
+        }
+
+        #[cfg(unix)]
+        if mmap_lookups > 0 {
+            self.lookup
+                .lookups
+                .fetch_add(mmap_lookups, Ordering::Relaxed);
+            self.count_bytes_read(mmap_bytes);
+        }
+
+        if !missing.is_empty() {
+            // Deduplicate `(spec_idx, row_id)` so duplicate rows are read once.
+            let mut uniq_map: HashMap<(usize, usize), usize> =
+                HashMap::with_capacity(missing.len());
+            let mut uniq: Vec<(usize, usize, Vec<usize>)> = Vec::with_capacity(missing.len());
+            for (spec_idx, out_idx, row_id) in missing {
+                if let Some(&u_idx) = uniq_map.get(&(spec_idx, row_id)) {
+                    uniq[u_idx].2.push(out_idx);
+                } else {
+                    let u_idx = uniq.len();
+                    uniq_map.insert((spec_idx, row_id), u_idx);
+                    uniq.push((spec_idx, row_id, vec![out_idx]));
+                }
+            }
+
+            let raw_limit = self.cuda_raw_rows_budget();
+            let mut need_read: Vec<usize> = Vec::new();
+            if let Some(fetcher) = self.rows.as_ref() {
+                let keys: Vec<(String, usize)> = uniq
+                    .iter()
+                    .map(|(spec_idx, row_id, _)| (specs[*spec_idx].name.to_owned(), *row_id))
+                    .collect();
+                let fetched = fetcher.take_many(&keys);
+                for (u_idx, item) in fetched.into_iter().enumerate() {
+                    let (spec_idx, row_id, ref out_indices) = uniq[u_idx];
+                    let spec = &specs[spec_idx];
+                    match item {
+                        Some((Ok(bytes), late)) if bytes.len() == spec.row_bytes => {
+                            LookupStats::count(if late {
+                                &self.lookup.late
+                            } else {
+                                &self.lookup.prefetched
+                            });
+                            for &out_idx in out_indices {
+                                let dst_off = out_idx * width;
+                                decode_row(
+                                    &spec.decode,
+                                    &bytes,
+                                    &mut dst[dst_off..dst_off + width],
+                                );
+                            }
+                            self.count_bytes_read(spec.row_bytes as u64);
+                            self.insert_cuda_raw_row(spec.name, row_id, bytes, raw_limit);
+                        }
+                        other => {
+                            if other.is_some() {
+                                LookupStats::count(&self.lookup.late);
+                            }
+                            need_read.push(u_idx);
+                        }
+                    }
+                }
+            } else {
+                need_read.extend(0..uniq.len());
+            }
+
+            if !need_read.is_empty() {
+                // Sort ascending by `(path, byte_offset)` for sequential disk I/O.
+                need_read.sort_unstable_by(|&a, &b| {
+                    let (sa, ra, _) = &uniq[a];
+                    let (sb, rb, _) = &uniq[b];
+                    let spec_a = &specs[*sa];
+                    let spec_b = &specs[*sb];
+                    let off_a = spec_a.offset + (*ra as u64) * (spec_a.row_bytes as u64);
+                    let off_b = spec_b.offset + (*rb as u64) * (spec_b.row_bytes as u64);
+                    (&spec_a.path, off_a).cmp(&(&spec_b.path, off_b))
+                });
+                let mut total_read_bytes = 0u64;
+                for u_idx in need_read {
+                    let (spec_idx, row_id, ref out_indices) = uniq[u_idx];
+                    let spec = &specs[spec_idx];
+                    let byte_off = spec.offset + (row_id as u64) * (spec.row_bytes as u64);
+                    let file = self.file(&spec.path)?;
+                    let mut buf = vec![0u8; spec.row_bytes];
+                    file.read_exact_at(&mut buf, byte_off).map_err(err)?;
+                    total_read_bytes = total_read_bytes.saturating_add(spec.row_bytes as u64);
+                    for &out_idx in out_indices {
+                        let dst_off = out_idx * width;
+                        decode_row(&spec.decode, &buf, &mut dst[dst_off..dst_off + width]);
+                    }
+                    self.insert_cuda_raw_row(spec.name, row_id, buf, raw_limit);
+                }
+                self.count_bytes_read(total_read_bytes);
+            }
+        }
+
+        let shape = [total_rows as i64, width as i64];
+        if out_is_f16 {
+            MxArray::from_float16(dst, &shape).map(Some)
+        } else {
+            MxArray::from_bfloat16(dst, &shape).map(Some)
+        }
+    }
+
+    /// Submit a non-blocking replaceable background PLE prefetch to [`PlePool`].
+    ///
+    /// Small batches (`<= 512` unique rows, `<= 128 KiB`) decode into the
+    /// bounded `AnchorCache`; larger batches warm the OS page cache via stack
+    /// `pread` only with zero cache allocation.
+    pub(in super::super) fn prefetch_ple_async(&mut self, name: &str, rows: &[usize]) {
+        #[cfg(unix)]
+        {
+            if rows.is_empty() {
+                return;
+            }
+            let Ok(Some((table, total_rows))) = self.inline_ple_descriptor(name) else {
+                return;
+            };
+            let filtered: Vec<usize>;
+            let valid_rows: &[usize] = if rows.iter().all(|&r| r < total_rows) {
+                rows
+            } else {
+                filtered = rows.iter().copied().filter(|&r| r < total_rows).collect();
+                if filtered.is_empty() {
+                    return;
+                }
+                &filtered
+            };
+            let Ok(file) = self.ple_file_for(&table.path) else {
+                return;
+            };
+            let Ok(pool) = self.ple_pool() else {
+                return;
+            };
+            self.ple_prefetch_gen = self.ple_prefetch_gen.wrapping_add(1);
+            let generation = self.ple_prefetch_gen;
+            pool.submit_prefetch(generation, file, table, valid_rows);
+        }
+        #[cfg(not(unix))]
+        let _ = (name, rows);
+    }
+
+    /// Issue non-blocking prefetch hints for `rows` of a table so I/O overlaps
+    /// with GPU compute.
+    ///
+    /// On macOS, `madvise(MADV_WILLNEED)` blocks synchronously on SSD page-ins
+    /// so it is NEVER called: eligible inline PLE tables use non-blocking
+    /// [`Self::prefetch_ple_async`] into `PlePool` / `AnchorCache`, and other
+    /// tables are a no-op. On Linux, `madvise(MADV_WILLNEED)` remains active.
+    pub fn advise_mmap_rows(&mut self, name: &str, rows: &[usize]) {
+        #[cfg(target_os = "macos")]
+        {
+            if !rows.is_empty() && self.can_direct_inline(name) {
+                self.prefetch_ple_async(name, rows);
+            }
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
         {
             if rows.is_empty() || self.banks.contains_key(name) {
                 return;
@@ -410,12 +1005,73 @@ impl Store {
         let _ = (name, rows);
     }
 
-    /// Zero-churn inline `IQ4_NL` / `Q8_0` -> `BF16` decode directly from the
-    /// shard `mmap`. Eliminates `HashMap` dedup, `KQuantRepacker` / affine
-    /// repack, MLX staging allocs, GPU `mlx_dequantize`, and `WindowBank`
-    /// `slice_axis`/`HashMap`/`touch` churn across both `M = 1` AR decode
-    /// (~1.5 µs) and `M = 1024..8192` prefill (< 1 ms parallel across up to 16
-    /// threads), with no 65,536-row cap.
+    /// Start an async parallel `pread` + NEON PLE row lookup on [`PlePool`],
+    /// returning `Ok(None)` when `name` is ineligible (or on non-Unix).
+    ///
+    /// Preserves exact `decodedRowLookups` and `bytes_read` accounting
+    /// (`decodedRowMisses`, `self.cache`, `window_banks`, and `rows` untouched).
+    pub fn begin_async_ple_lookup(
+        &mut self,
+        name: &str,
+        ids: &[usize],
+    ) -> Result<Option<AsyncPleLookup>> {
+        #[cfg(unix)]
+        {
+            if ids.is_empty() {
+                return Ok(None);
+            }
+            let Some((table, total_rows)) = self.inline_ple_descriptor(name)? else {
+                return Ok(None);
+            };
+            if ids.iter().any(|&id| id >= total_rows) {
+                return Err(err("Lookup window exceeds tensor or staging bounds"));
+            }
+            let width = table.width;
+            let row_bytes = table.row_bytes;
+            let _ = ids
+                .len()
+                .checked_mul(width)
+                .ok_or_else(|| err("Inline PLE lookup output size overflow"))?;
+            let file = self.ple_file_for(&table.path)?;
+            let pool = self.ple_pool()?;
+            let handle = pool.submit_decode(file, table, ids).map_err(err)?;
+
+            self.lookup
+                .lookups
+                .fetch_add(ids.len() as u64, Ordering::Relaxed);
+            self.count_bytes_read((ids.len() as u64).saturating_mul(row_bytes as u64));
+
+            Ok(Some(AsyncPleLookup {
+                handle,
+                rows: ids.len(),
+                width,
+            }))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (name, ids);
+            Ok(None)
+        }
+    }
+
+    /// Join an in-flight [`AsyncPleLookup`] and materialize the contiguous
+    /// `[rows, width]` `BFloat16` [`MxArray`].
+    pub fn finish_async_ple_lookup(&mut self, pending: AsyncPleLookup) -> Result<MxArray> {
+        #[cfg(unix)]
+        {
+            let out = pending.handle.join().map_err(err)?;
+            MxArray::from_bfloat16(&out, &[pending.rows as i64, pending.width as i64])
+        }
+        #[cfg(not(unix))]
+        {
+            match pending._never {}
+        }
+    }
+
+    /// Zero-churn inline `IQ4_NL` / `Q8_0` -> `BF16` decode via dedicated
+    /// `F_RDAHEAD = 0` `pread` + baseline NEON (`PlePool` for `> 4` rows,
+    /// inline stack `pread` + `AnchorCache` check for `<= 4` rows or 0-worker
+    /// test mode), avoiding macOS XNU `vm_object` lock contention on `mmap`.
     #[cfg(unix)]
     fn lookup_rows_mmap_inline(
         &mut self,
@@ -424,38 +1080,37 @@ impl Store {
         total_rows: usize,
         width: usize,
     ) -> Result<Option<MxArray>> {
-        let Some(d) = self.tensors.get(name) else {
+        use std::os::unix::fs::FileExt;
+        let Some((table, desc_rows)) = self.inline_ple_descriptor(name)? else {
             return Ok(None);
         };
-        let (format, block_bytes) = match d.encoding {
-            super::Encoding::Gguf(crate::utils::gguf::GgufTensorType::IQ4NL) => {
-                (InlineMmapFormat::Iq4Nl, 18usize)
-            }
-            super::Encoding::Gguf(crate::utils::gguf::GgufTensorType::Q8_0) => {
-                (InlineMmapFormat::Q8_0, 34usize)
-            }
-            _ => return Ok(None),
-        };
-        if !width.is_multiple_of(32) {
+        if desc_rows != total_rows || table.width != width {
             return Ok(None);
         }
-        let row_bytes = (width / 32) * block_bytes;
-        if d.row_bytes()? as usize != row_bytes {
-            return Ok(None);
-        }
-        let Some(mapped) = self.mapped_files.get(&d.path).cloned() else {
-            return Ok(None);
-        };
-        let Some(table_len) = total_rows.checked_mul(row_bytes) else {
-            return Ok(None);
-        };
-        let Some(table_bytes) = mapped.slice(d.offset, table_len) else {
-            return Ok(None);
-        };
         let total_elems = ids
             .len()
             .checked_mul(width)
-            .ok_or_else(|| err("Inline mmap lookup output size overflow"))?;
+            .ok_or_else(|| err("Inline PLE lookup output size overflow"))?;
+
+        #[cfg(not(any(test, feature = "test-hooks")))]
+        let allow_workers = true;
+        #[cfg(any(test, feature = "test-hooks"))]
+        let allow_workers = self.row_readers;
+
+        if ids.len() > 4 && allow_workers {
+            let Some(pending) = self.begin_async_ple_lookup(name, ids)? else {
+                return Ok(None);
+            };
+            return self.finish_async_ple_lookup(pending).map(Some);
+        }
+
+        let file = self.ple_file_for(&table.path)?;
+        let cache = self
+            .ple_pool
+            .as_ref()
+            .and_then(|pool| pool.anchor_cache_snapshot())
+            .filter(|c| c.matches_table(&table));
+        let row_bytes = table.row_bytes;
         let shape = [ids.len() as i64, width as i64];
 
         self.lookup
@@ -463,47 +1118,40 @@ impl Store {
             .fetch_add(ids.len() as u64, Ordering::Relaxed);
         self.count_bytes_read((ids.len() as u64).saturating_mul(row_bytes as u64));
 
-        // Stack fast path for `M = 1` AR decode (16 rows x 128 = 2048 BF16 = 4 KiB):
-        // zero heap allocations, ~1.5 us end-to-end.
-        if ids.len() <= 256 && total_elems <= 2048 {
+        let decode_inline_pread = |dst: &mut [u16]| -> Result<()> {
+            let mut stack_raw = [0u8; 256];
+            let mut heap_raw = if row_bytes > stack_raw.len() {
+                vec![0u8; row_bytes]
+            } else {
+                Vec::new()
+            };
+            let raw_buf: &mut [u8] = if row_bytes <= stack_raw.len() {
+                &mut stack_raw[..row_bytes]
+            } else {
+                &mut heap_raw[..row_bytes]
+            };
+            for (slot, &row_id) in ids.iter().enumerate() {
+                let dst_slice = &mut dst[slot * width..(slot + 1) * width];
+                if let Some(cached) = cache.as_deref().and_then(|c| c.get_row(row_id)) {
+                    dst_slice.copy_from_slice(cached);
+                    continue;
+                }
+                let off = table.table_offset + (row_id as u64) * (row_bytes as u64);
+                file.read_exact_at(raw_buf, off).map_err(err)?;
+                table.format.decode_row(raw_buf, dst_slice);
+            }
+            Ok(())
+        };
+
+        if total_elems <= 2048 {
             let mut stack_out = [0u16; 2048];
             let dst = &mut stack_out[..total_elems];
-            decode_inline_rows(format, table_bytes, row_bytes, width, ids, dst);
+            decode_inline_pread(dst)?;
             return MxArray::from_bfloat16(dst, &shape).map(Some);
         }
 
-        #[cfg(not(any(test, feature = "test-hooks")))]
-        let allow_workers = true;
-        #[cfg(any(test, feature = "test-hooks"))]
-        let allow_workers = self.row_readers;
-
         let mut out = vec![0u16; total_elems];
-        if ids.len() <= 256 || !allow_workers {
-            decode_inline_rows(format, table_bytes, row_bytes, width, ids, &mut out);
-        } else {
-            let max_workers = std::thread::available_parallelism()
-                .map_or(8, std::num::NonZeroUsize::get)
-                .min(16);
-            let workers = max_workers.min(ids.len().div_ceil(256)).max(1);
-            let chunk_rows = ids.len().div_ceil(workers);
-            std::thread::scope(|scope| {
-                for (id_chunk, out_chunk) in ids
-                    .chunks(chunk_rows)
-                    .zip(out.chunks_mut(chunk_rows * width))
-                {
-                    scope.spawn(move || {
-                        decode_inline_rows(
-                            format,
-                            table_bytes,
-                            row_bytes,
-                            width,
-                            id_chunk,
-                            out_chunk,
-                        );
-                    });
-                }
-            });
-        }
+        decode_inline_pread(&mut out)?;
         MxArray::from_bfloat16(&out, &shape).map(Some)
     }
 

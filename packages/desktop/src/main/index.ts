@@ -18,7 +18,7 @@
 
 import { lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { performance } from 'node:perf_hooks';
 
@@ -59,7 +59,7 @@ import { electronBrokerDeps } from './control-panel-child.js';
 import { createLaunchVisibility } from './launch-visibility.js';
 import { viewMenuTemplate } from './menu-policy.js';
 import { resolveAppPaths, type AppPaths } from './paths.js';
-import { installAppProtocol, registerAppScheme } from './protocol.js';
+import { installAppProtocol, registerSchemes } from './protocol.js';
 import { createQuitHandler } from './quit.js';
 import {
   DEFAULT_SETTINGS,
@@ -184,7 +184,7 @@ if (process.platform === 'win32' && !isWindowsStoreRuntime()) {
  * so getting this order wrong produces an `app://` that resolves but has no
  * origin semantics — absolute asset paths break and the SPA renders blank.
  */
-registerAppScheme();
+registerSchemes();
 
 /**
  * A second launch must not start a second supervisor. Two of them fight over the
@@ -555,6 +555,7 @@ async function bootstrap(): Promise<void> {
     resourcesPath: process.resourcesPath,
     packaged: app.isPackaged,
     userData,
+    home: homedir(),
     platform: process.platform,
     arch: process.arch,
   });
@@ -699,6 +700,7 @@ async function bootstrap(): Promise<void> {
     env: sidecarEnvOverrides({
       nativeAddon: paths.nativeAddon,
       nativeRuntimeDir: paths.nativeRuntimeDir,
+      nvrtcHeadersDir: paths.nvrtcHeadersDir,
       modelsDir: settings.modelsDir,
     }),
   });
@@ -744,6 +746,7 @@ async function bootstrap(): Promise<void> {
     entry: paths.cliEntry,
     nativeAddon: paths.nativeAddon,
     nativeRuntimeDir: paths.nativeRuntimeDir,
+    nvrtcHeadersDir: paths.nvrtcHeadersDir,
     modelsDir: settings.modelsDir,
   };
   if (!windowsStore) {

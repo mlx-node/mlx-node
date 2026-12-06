@@ -1,5 +1,19 @@
 use super::super::*;
 
+/// Cached per-window Int32 metadata for paged CUDA prefill attention
+/// (`cuda_paged_attention_window`), built once on the first QSA layer of a
+/// prefill chunk and reused across all QSA layers (eliminating 20+ redundant
+/// `Vec<i32>` + H2D `from_int32` uploads per chunk).
+pub(in super::super) struct PrefillWindowQsaMeta {
+    identity: u64,
+    revision: u64,
+    num_blocks: usize,
+    base: usize,
+    t: usize,
+    slot_arr: MxArray,
+    pos_arr: MxArray,
+}
+
 /// Cached per-step Int32 metadata for solo paged CUDA AR attention
 /// (`cuda_paged_attention_single`), built once on the first QSA layer of a
 /// decode token and reused across all 12 QSA layers (eliminating 60 fresh H2D
@@ -498,7 +512,7 @@ impl Decoder {
             return Ok(None);
         }
         let layer = self.pool_layer(i);
-        let (slot_mapping, bt, k_pool, v_pool, k_scale, v_scale) = {
+        let (slot_mapping, pos_arr, bt, k_pool, v_pool, k_scale, v_scale) = {
             let Some(adapter) = self.paged.as_mut() else {
                 return Ok(None);
             };
@@ -509,19 +523,51 @@ impl Decoder {
             let Some(table) = adapter.block_table() else {
                 return Ok(None);
             };
-            let mut slots = Vec::with_capacity(t);
-            for j in 0..t {
-                let Some(slot) = u32::try_from(base + j)
-                    .ok()
-                    .and_then(|p| table.absolute_slot_index(p))
-                else {
-                    return Ok(None);
-                };
-                let Ok(slot_i32) = i32::try_from(slot) else {
-                    return Ok(None);
-                };
-                slots.push(slot_i32);
+            let identity = table.metadata_identity();
+            let revision = table.physical_revision();
+            let num_blocks = table.num_blocks();
+            let reuse = self.cuda_prefill_window_qsa_meta.as_ref().is_some_and(|m| {
+                m.identity == identity
+                    && m.revision == revision
+                    && m.num_blocks == num_blocks
+                    && m.base == base
+                    && m.t == t
+            });
+            if !reuse {
+                let mut slots = Vec::with_capacity(t);
+                let mut positions = Vec::with_capacity(t);
+                for j in 0..t {
+                    let Some(slot) = u32::try_from(base + j)
+                        .ok()
+                        .and_then(|p| table.absolute_slot_index(p))
+                    else {
+                        return Ok(None);
+                    };
+                    let Ok(slot_i32) = i32::try_from(slot) else {
+                        return Ok(None);
+                    };
+                    let Ok(pos_i32) = i32::try_from(base + j) else {
+                        return Ok(None);
+                    };
+                    slots.push(slot_i32);
+                    positions.push(pos_i32);
+                }
+                let slot_arr = MxArray::from_int32(&slots, &[t as i64])?;
+                let pos_arr = MxArray::from_int32(&positions, &[t as i64])?;
+                self.cuda_prefill_window_qsa_meta = Some(PrefillWindowQsaMeta {
+                    identity,
+                    revision,
+                    num_blocks,
+                    base,
+                    t,
+                    slot_arr,
+                    pos_arr,
+                });
             }
+            let meta = self
+                .cuda_prefill_window_qsa_meta
+                .as_ref()
+                .ok_or_else(|| Error::from_reason("Qwen4 prefill window QSA metadata missing"))?;
             let bt = self.gather_block_cache.borrow_mut().get_or_build_row(
                 table,
                 page_size,
@@ -533,8 +579,15 @@ impl Decoder {
             if kv_mode != 2 {
                 return Ok(None);
             }
-            let slot_arr = MxArray::from_int32(&slots, &[t as i64])?;
-            (slot_arr, bt, kp, vp, ks, vs)
+            (
+                meta.slot_arr.clone(),
+                meta.pos_arr.clone(),
+                bt,
+                kp,
+                vp,
+                ks,
+                vs,
+            )
         };
 
         let p = format!("layers.{i}.self_attn");
@@ -550,8 +603,6 @@ impl Decoder {
         let (kh, hd) = (c.num_key_value_heads as i64, c.head_dim as i64);
         let k_in = projections.k.reshape(&[1, t as i64, kh, hd])?;
         let v_in = projections.v.reshape(&[1, t as i64, kh, hd])?;
-        let positions: Vec<i32> = (0..t).map(|j| (base + j) as i32).collect();
-        let pos_arr = MxArray::from_int32(&positions, &[t as i64])?;
         let (inv_freq, mscale) = match self.cuda_yarn_params.clone() {
             Some((inv, ms)) => (Some(inv), ms),
             None => (None, 1.0f32),
@@ -594,9 +645,13 @@ impl Decoder {
         // Compress complete 4-token indexer blocks into `index_pool`.
         let id = c.indexer_head_dim as i64;
         let tail = cache.index_tail.len();
-        let mut raw = cache.index_tail.clone();
-        raw.push(projections.ik.reshape(&[t as i64, id])?);
-        let raw = MxArray::concatenate_many(raw.iter().collect(), Some(0))?;
+        let raw = if tail == 0 {
+            projections.ik.reshape(&[t as i64, id])?
+        } else {
+            let mut raw = cache.index_tail.clone();
+            raw.push(projections.ik.reshape(&[t as i64, id])?);
+            MxArray::concatenate_many(raw.iter().collect(), Some(0))?
+        };
         let ratio = c.indexer_compress_ratio;
         let blocks = (tail + t) / ratio;
         let used = blocks * ratio;

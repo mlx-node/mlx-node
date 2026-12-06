@@ -7,7 +7,7 @@
 namespace mlx::core {
 namespace {
 
-constexpr char gdn_inverse_source[] =
+static const char gdn_inverse_source[] =
 #include "cuda/gdn_inverse.cu.inc"
     ;
 

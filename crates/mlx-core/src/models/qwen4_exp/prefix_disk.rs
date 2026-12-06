@@ -33,9 +33,9 @@ const MAGIC: &[u8; 4] = b"Q4PS";
 const RECURRENT_NONE: u8 = 0;
 const RECURRENT_F32: u8 = 1;
 const RECURRENT_INT8: u8 = 2;
-/// Upper bound on encoded `media_digests` per state (`IMAGE_LIMITS.max_images` is 4)
+/// Upper bound on encoded `media_digests` per state (`IMAGE_LIMITS.max_images` is 64)
 /// so corrupted disk payloads cannot allocate unbounded vectors during decode.
-const MAX_MEDIA_DIGESTS: usize = 16;
+const MAX_MEDIA_DIGESTS: usize = 64;
 
 /// Counters of the stored states and of their disk tier, read by
 /// `residencyInfo`.
@@ -521,12 +521,12 @@ fn decode_segment(bytes: &[u8]) -> Option<(usize, Segment)> {
 type Store = HybridStateStore<Cell>;
 
 /// The shape of a load's state records.
-pub(super) struct LaneShape {
+pub struct LaneShape {
     /// One state's payload: every state record is this long.
-    pub(super) span: u64,
-    pub(super) layers: usize,
-    pub(super) grid: usize,
-    pub(super) has_mtp: bool,
+    pub span: u64,
+    pub layers: usize,
+    pub grid: usize,
+    pub has_mtp: bool,
 }
 
 pub struct Qwen4Codec {
@@ -534,6 +534,17 @@ pub struct Qwen4Codec {
     layers: usize,
     grid: usize,
     has_mtp: bool,
+}
+
+impl Qwen4Codec {
+    pub fn from_shape(shape: &LaneShape) -> Self {
+        Self {
+            span: shape.span,
+            layers: shape.layers,
+            grid: shape.grid,
+            has_mtp: shape.has_mtp,
+        }
+    }
 }
 
 impl PrefixCodec for Qwen4Codec {
@@ -649,12 +660,7 @@ impl Disk {
         telemetry: Arc<Telemetry>,
         shape: &LaneShape,
     ) -> Result<Self> {
-        let codec = Qwen4Codec {
-            span: shape.span,
-            layers: shape.layers,
-            grid: shape.grid,
-            has_mtp: shape.has_mtp,
-        };
+        let codec = Qwen4Codec::from_shape(shape);
         PrefixDisk::open(tier, Arc::clone(&telemetry.disk), codec).map(Self)
     }
 
@@ -980,6 +986,11 @@ pub fn fingerprint_with_gpu_cores(
         b"qwen4-prefix-v5".to_vec(),
         checkpoint.as_bytes().to_vec(),
     ];
+    if super::cuda_qwen4_fast_enabled() {
+        // Bind CUDA fast-path execution math (grouped K-quant & NVFP4 kernels)
+        // without invalidating macOS Metal's `qwen4-prefix-v5` caches.
+        parts.push(b"cuda-fast-v2".to_vec());
+    }
     if let Some(vision) = vision_identity {
         parts.push(b"vision".to_vec());
         parts.push(vision.as_bytes().to_vec());

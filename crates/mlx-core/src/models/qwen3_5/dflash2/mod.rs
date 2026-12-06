@@ -625,6 +625,70 @@ impl DFlash2Model {
         )
     }
 
+    /// Fuse multiple lanes' target layer taps (`[1, T_i, H]` per tap) into a
+    /// single `[1, sum(T_i), H]` normalized context tensor using ONE `self.fc`
+    /// projection and ONE `self.hidden_norm`, eliminating `N - 1` redundant
+    /// per-lane `fc` + `hidden_norm` dispatches across a batched wave.
+    pub(crate) fn fuse_context_batched(&self, lane_hiddens: &[&[MxArray]]) -> Result<MxArray> {
+        if lane_hiddens.is_empty() {
+            return Err(Error::from_reason(
+                "DFlash2 fuse_context_batched requires at least one lane",
+            ));
+        }
+        let expected_taps = self.config.target_layers.len();
+        let mut lane_concat = Vec::with_capacity(lane_hiddens.len());
+        for (lane_idx, taps) in lane_hiddens.iter().enumerate() {
+            if taps.len() != expected_taps || taps.is_empty() {
+                return Err(Error::from_reason(format!(
+                    "DFlash2 fuse_context_batched lane {lane_idx} expects {expected_taps} target taps, got {}",
+                    taps.len()
+                )));
+            }
+            let refs = taps.iter().collect::<Vec<_>>();
+            lane_concat.push(MxArray::concatenate_many(refs, Some(2))?);
+        }
+        let stacked = if lane_concat.len() == 1 {
+            lane_concat.pop().ok_or_else(|| {
+                Error::from_reason("DFlash2 fuse_context_batched missing single lane concat")
+            })?
+        } else {
+            MxArray::concatenate_many(lane_concat.iter().collect(), Some(1))?
+        };
+        self.hidden_norm.forward(&self.fc.forward(&stacked)?)
+    }
+
+    /// Embed `[N, 1 + block_len, H]` query blocks for `anchors` over `target`.
+    /// When the checkpoint ships a dedicated `mask_embedding`, embeds ONLY the
+    /// `N` anchor IDs (`[N, 1]`) and broadcasts `mask_embedding` into positions
+    /// `1..=block_len`, avoiding `N * block_len` dead `mask_token_id` lookups.
+    fn embed_query_blocks(
+        &self,
+        target: &mut dyn DFlash2TargetView,
+        anchors: &[u32],
+        block_len: usize,
+    ) -> Result<MxArray> {
+        let n = anchors.len();
+        if self.mask_embedding.is_some() {
+            let anchor_ids: Vec<i32> = anchors.iter().map(|&a| a as i32).collect();
+            let anchor_block = MxArray::from_int32(&anchor_ids, &[n as i64, 1])?;
+            let anchor_emb = target.embed(&anchor_block, &anchor_ids)?;
+            self.build_block_with_mask_embedding(&anchor_emb, block_len as i64)?
+                .ok_or_else(|| Error::from_reason("DFlash2 missing mask_embedding"))
+        } else {
+            let seq_len = block_len + 1;
+            let mut all_ids = Vec::with_capacity(n * seq_len);
+            for &anchor in anchors {
+                all_ids.extend_from_slice(&parallel_query_ids(
+                    anchor,
+                    self.config.mask_token_id,
+                    block_len,
+                ));
+            }
+            let stacked_block = MxArray::from_int32(&all_ids, &[n as i64, seq_len as i64])?;
+            target.embed(&stacked_block, &all_ids)
+        }
+    }
+
     /// Row-merge the projections that share an input so each runs as one
     /// quantized matmul: `q|k|v` and `gate|up` per layer, and every layer's
     /// `k|v` for the context append. The merge needs K-quant projections
@@ -1147,8 +1211,6 @@ impl DFlash2Model {
             ));
         }
         context.observe_token(anchor);
-        let ids = parallel_query_ids(anchor, self.config.mask_token_id, max_len);
-        let block = MxArray::from_int32(&ids, &[1, ids.len() as i64])?;
         let embedded_head = EmbeddedLmHead::from_target(target);
         let has_embedded_head = embedded_head.is_some();
         let draft_head_source = embedded_head.or_else(|| {
@@ -1164,7 +1226,7 @@ impl DFlash2Model {
         let compile_cuda_embedded = crate::accelerator::cuda_ops_available() && has_embedded_head;
         let compile_body = !compile_cuda_embedded && target.traced().is_none() && gpu_compile;
         let compile = (compile_cuda_embedded || compile_body) && gpu_compile;
-        let embedded = self.apply_mask_embedding(target.embed(&block, &ids)?)?;
+        let embedded = self.embed_query_blocks(target, &[anchor], max_len)?;
         let compiled_pair = if compile_cuda_embedded
             && gpu_compile
             && self.compiled.prepared.load(Ordering::Relaxed)
@@ -1353,10 +1415,8 @@ impl DFlash2Model {
         // token) before deciding narrow vs full draft head.
         context.observe_token(anchor);
         context.save_pre_propose_handles();
-        let ids = parallel_query_ids(anchor, self.config.mask_token_id, max_len);
         let phase_time = std::env::var("MLX_DFLASH2_PHASE_TIME").is_ok();
         let t0 = std::time::Instant::now();
-        let block = MxArray::from_int32(&ids, &[1, ids.len() as i64])?;
         let head_len = target
             .proposal_head_limit()
             .map_or(max_len, |limit| limit.clamp(1, max_len));
@@ -1396,6 +1456,8 @@ impl DFlash2Model {
         let mut pre_embedded: Option<MxArray> = None;
         if compile_full && self.compiled.prepared.load(Ordering::Relaxed) {
             if let Some((target_embedding, target_lm_head)) = target.traced() {
+                let ids = parallel_query_ids(anchor, self.config.mask_token_id, max_len);
+                let block = MxArray::from_int32(&ids, &[1, ids.len() as i64])?;
                 match self.propose_compiled(
                     target_embedding,
                     target_lm_head,
@@ -1417,7 +1479,7 @@ impl DFlash2Model {
                     }
                 }
             } else if compile_embedded {
-                let embedded = self.apply_mask_embedding(target.embed(&block, &ids)?)?;
+                let embedded = self.embed_query_blocks(target, &[anchor], max_len)?;
                 let compiled_res = if let Some(head) = EmbeddedLmHead::from_target(target) {
                     self.propose_compiled_embedded(
                         &embedded,
@@ -1449,6 +1511,8 @@ impl DFlash2Model {
             }
         } else if compile_sampled_lattice && self.compiled.prepared.load(Ordering::Relaxed) {
             if let Some((target_embedding, target_lm_head)) = target.traced() {
+                let ids = parallel_query_ids(anchor, self.config.mask_token_id, max_len);
+                let block = MxArray::from_int32(&ids, &[1, ids.len() as i64])?;
                 match self.propose_tree_lattice_compiled(
                     target_embedding,
                     target_lm_head,
@@ -1474,7 +1538,7 @@ impl DFlash2Model {
                     }
                 }
             } else if compile_embedded {
-                let embedded = self.apply_mask_embedding(target.embed(&block, &ids)?)?;
+                let embedded = self.embed_query_blocks(target, &[anchor], max_len)?;
                 let compiled_res = if let Some(head) = EmbeddedLmHead::from_target(target) {
                     self.propose_tree_lattice_compiled_embedded(
                         &embedded,
@@ -1511,7 +1575,7 @@ impl DFlash2Model {
         let query_base = context.logical_len;
         let embedded = match pre_embedded {
             Some(e) => e,
-            None => self.apply_mask_embedding(target.embed(&block, &ids)?)?,
+            None => self.embed_query_blocks(target, &[anchor], max_len)?,
         };
         let compiled_hidden = if (compile_body || compile_sampled_lattice)
             && self.compiled.prepared.load(Ordering::Relaxed)
@@ -1655,8 +1719,9 @@ impl DFlash2Model {
     /// per lane so a fault on one lane never aborts healthy peers.
     ///
     /// Keeps `N == 1` on [`Self::propose_with`] (preserving the compiled solo
-    /// graph) and falls back per-lane on CUDA `wide_vocab` mismatch or if the
-    /// shared batched forward stage errors.
+    /// graph). When any lane requires `wide_vocab`, keeps the wave batched using
+    /// the full valid draft head rather than bailing out to per-lane calls,
+    /// falling back per-lane only if the shared batched forward stage errors.
     pub(crate) fn propose_with_batched(
         &self,
         target: &mut dyn DFlash2TargetView,
@@ -1716,21 +1781,6 @@ impl DFlash2Model {
             lane.context.observe_token(lane.anchor);
         }
 
-        // Lanes with mismatched `wide_vocab` select different spanned vs full
-        // draft heads when adaptive spanned heads are active (CUDA, or Metal
-        // Inkling-2-Mini / opted-in Qwen3.8-Flash-Next), so run each lane
-        // independently through `propose_with`.
-        let spanned_varies_by_wide_vocab =
-            crate::accelerator::cuda_ops_available() || self.has_spanned_metal_head();
-        if spanned_varies_by_wide_vocab
-            && lanes.windows(2).any(|w| {
-                self.context_wide_vocab(w[0].context, w[0].anchor)
-                    != self.context_wide_vocab(w[1].context, w[1].anchor)
-            })
-        {
-            return run_per_lane(target, lanes, rngs);
-        }
-
         // Snapshot committed ring handles before `forward_embedded_batched` mutates
         // `DraftKvWindow` via `with_block` so a failed build or deferred eval can
         // restore clean committed buffers before retrying solo.
@@ -1747,24 +1797,18 @@ impl DFlash2Model {
                     .traced()
                     .and_then(|(_, head)| head.map(EmbeddedLmHead::Proj))
                     .or_else(|| EmbeddedLmHead::from_target(target));
-                let draft_head = self.resolve_draft_head(
-                    draft_head_source,
-                    self.context_wide_vocab(lanes[0].context, lanes[0].anchor),
-                )?;
+                // Keep mixed narrow/wide batches fused on the full valid head
+                // (strict superset of narrow spanned vocab) while preserving
+                // each lane's own `observe_token` / `context_wide_vocab` state.
+                let any_wide_vocab = (crate::accelerator::cuda_ops_available()
+                    || self.has_spanned_metal_head())
+                    && lanes
+                        .iter()
+                        .any(|l| self.context_wide_vocab(l.context, l.anchor));
+                let draft_head = self.resolve_draft_head(draft_head_source, any_wide_vocab)?;
 
-                let n = lanes.len();
-                let seq_len = block_len + 1;
-                let mut all_ids = Vec::with_capacity(n * seq_len);
-                for lane in lanes.iter() {
-                    all_ids.extend_from_slice(&parallel_query_ids(
-                        lane.anchor,
-                        self.config.mask_token_id,
-                        block_len,
-                    ));
-                }
-                let stacked_block = MxArray::from_int32(&all_ids, &[n as i64, seq_len as i64])?;
-                let embedded =
-                    self.apply_mask_embedding(target.embed(&stacked_block, &all_ids)?)?;
+                let anchors: Vec<u32> = lanes.iter().map(|lane| lane.anchor).collect();
+                let embedded = self.embed_query_blocks(target, &anchors, block_len)?;
 
                 let mut contexts = lanes
                     .iter_mut()
@@ -3259,5 +3303,192 @@ mod batched_tests {
         c_b2.eval();
         assert_close_f32(&e_b2, &c_b2, 5e-2, "batched post-wrap replay parity");
         assert_eq!(model.compiled.traces.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn fuse_context_batched_matches_per_lane_fuse_context() {
+        let (model, _) = build_two_layer_dense_dflash2(true);
+        let h = model.config.hidden_size as i64;
+        let row_lens = [1usize, 3, 2, 5];
+
+        for n in 1..=4usize {
+            let mut per_lane_taps: Vec<[MxArray; 2]> = Vec::with_capacity(n);
+            let mut per_lane_ref = Vec::with_capacity(n);
+            for (lane_idx, &rows) in row_lens[..n].iter().enumerate() {
+                let t0 = det_bf16(&[1, rows as i64, h], 30_000 + (lane_idx as u64) * 10, 0.35);
+                let t1 = det_bf16(&[1, rows as i64, h], 30_001 + (lane_idx as u64) * 10, 0.35);
+                per_lane_ref.push(model.fuse_context(&[t0.clone(), t1.clone()]).unwrap());
+                per_lane_taps.push([t0, t1]);
+            }
+            let lane_slices: Vec<&[MxArray]> = per_lane_taps.iter().map(|t| t.as_slice()).collect();
+            let batched = model.fuse_context_batched(&lane_slices).unwrap();
+            let expected =
+                MxArray::concatenate_many(per_lane_ref.iter().collect(), Some(1)).unwrap();
+            batched.eval();
+            expected.eval();
+            assert_close_f32(
+                &batched,
+                &expected,
+                2e-2,
+                &format!("fuse_context_batched N={n}"),
+            );
+        }
+    }
+
+    #[test]
+    fn batched_dflash2_mixed_wide_vocab_and_anchor_only_embed() {
+        struct RecordingTargetView<'a> {
+            embedding: &'a Embedding,
+            embed_calls: Vec<(Vec<i64>, Vec<i32>)>,
+        }
+        impl DFlash2TargetView for RecordingTargetView<'_> {
+            fn embed(&mut self, block: &MxArray, ids: &[i32]) -> Result<MxArray> {
+                self.embed_calls
+                    .push((block.shape()?.as_ref().to_vec(), ids.to_vec()));
+                self.embedding.forward(block)
+            }
+            fn logits(&mut self, hidden: &MxArray) -> Result<MxArray> {
+                self.embedding.as_linear(hidden)
+            }
+            fn traced(&self) -> Option<(&Embedding, Option<&LinearProj>)> {
+                None
+            }
+        }
+
+        let (mut model, target_embed) = build_two_layer_dense_dflash2(true);
+        let layout = spanned_head::SpannedVocabLayout {
+            vocab_size: 32,
+            valid_vocab_size: 32,
+            low_end: 16,
+            high_start: 24,
+            tail_tile_start: 24,
+            tail_tile_end: 32,
+            tail_skip_front: 0,
+            tail_keep_end: 8,
+            id_shift: 8,
+        };
+        model.compiled.spanned_layout_override = Some(layout);
+        model.compiled.spanned_sliding_window = true;
+        model.compiled.draft_af4g64_opt_in = true;
+
+        let h = model.config.hidden_size as i64;
+        let block_len = model.config.block_size;
+
+        // Lane 0 is narrow (tokens in [0..16), anchor=5), lane 1 is wide (anchor=18 in [16..24)).
+        let mut seq_caches = [
+            DFlash2ContextCache::new(&model.config),
+            DFlash2ContextCache::new(&model.config),
+        ];
+        let mut bat_caches = [
+            DFlash2ContextCache::new(&model.config),
+            DFlash2ContextCache::new(&model.config),
+        ];
+        for (idx, tokens) in [vec![1u32, 2, 3], vec![4u32, 17, 6, 7]]
+            .into_iter()
+            .enumerate()
+        {
+            let t0 = det_bf16(&[1, tokens.len() as i64, h], 40_000 + idx as u64 * 10, 0.3);
+            let t1 = det_bf16(&[1, tokens.len() as i64, h], 40_001 + idx as u64 * 10, 0.3);
+            let fused = model.fuse_context(&[t0, t1]).unwrap();
+            seq_caches[idx].append(&model, &fused, 0, &tokens).unwrap();
+            bat_caches[idx].append(&model, &fused, 0, &tokens).unwrap();
+        }
+        let anchors = [5u32, 18u32];
+        assert!(!model.context_wide_vocab(&bat_caches[0], anchors[0]));
+        assert!(model.context_wide_vocab(&bat_caches[1], anchors[1]));
+
+        let mut bat_view = RecordingTargetView {
+            embedding: &target_embed,
+            embed_calls: Vec::new(),
+        };
+        let mut rngs_owned = [rand::rng(), rand::rng()];
+        let mut rng_refs: Vec<&mut dyn Rng> =
+            rngs_owned.iter_mut().map(|r| r as &mut dyn Rng).collect();
+        let mut batch_lanes: Vec<DFlash2BatchProposalLane<'_>> = bat_caches
+            .iter_mut()
+            .enumerate()
+            .map(|(i, ctx)| DFlash2BatchProposalLane {
+                context: ctx,
+                anchor: anchors[i],
+                temperature: 0.0,
+                device_path: false,
+                want_confidence: false,
+            })
+            .collect();
+        let bat_out =
+            model.propose_with_batched(&mut bat_view, &mut batch_lanes, &mut rng_refs, block_len);
+
+        // Must stay batched (1 embed call, NOT 2 per-lane fallback calls!) and
+        // embed ONLY the 2 anchor IDs (`[2, 1]`) since `mask_embedding.is_some()`.
+        assert_eq!(
+            bat_view.embed_calls,
+            vec![(vec![2, 1], vec![5, 18])],
+            "mixed wide_vocab wave must stay batched and embed only [N, 1] anchors"
+        );
+        // Per-lane `context_wide_vocab` state must stay isolated (lane 0 still narrow).
+        assert!(!model.context_wide_vocab(&bat_caches[0], anchors[0]));
+        assert!(model.context_wide_vocab(&bat_caches[1], anchors[1]));
+
+        let mut seq_view = DenseTargetView {
+            embedding: &target_embed,
+            lm_head: None,
+        };
+        for (i, res) in bat_out.into_iter().enumerate() {
+            let (bat_path, _, _) = res.unwrap();
+            let mut rng = rand::rng();
+            let (seq_path, _) = model
+                .propose_with(
+                    &mut seq_view,
+                    &mut seq_caches[i],
+                    anchors[i],
+                    block_len,
+                    0.0,
+                    false,
+                    None,
+                    &mut rng,
+                )
+                .unwrap();
+            assert_eq!(
+                path_to_ids(bat_path),
+                path_to_ids(seq_path),
+                "mixed wide_vocab batched lane {i} must match sequential proposal"
+            );
+        }
+
+        // Without `mask_embedding`, `embed` receives full `[N, 1 + block_len]` ids.
+        let (no_mask_model, no_mask_embed) = build_two_layer_dense_dflash2(false);
+        let mut nm_caches = [
+            DFlash2ContextCache::new(&no_mask_model.config),
+            DFlash2ContextCache::new(&no_mask_model.config),
+        ];
+        let mut nm_view = RecordingTargetView {
+            embedding: &no_mask_embed,
+            embed_calls: Vec::new(),
+        };
+        let mut nm_rngs = [rand::rng(), rand::rng()];
+        let mut nm_rng_refs: Vec<&mut dyn Rng> =
+            nm_rngs.iter_mut().map(|r| r as &mut dyn Rng).collect();
+        let mut nm_lanes: Vec<DFlash2BatchProposalLane<'_>> = nm_caches
+            .iter_mut()
+            .enumerate()
+            .map(|(i, ctx)| DFlash2BatchProposalLane {
+                context: ctx,
+                anchor: anchors[i],
+                temperature: 0.0,
+                device_path: false,
+                want_confidence: false,
+            })
+            .collect();
+        let nm_out = no_mask_model.propose_with_batched(
+            &mut nm_view,
+            &mut nm_lanes,
+            &mut nm_rng_refs,
+            block_len,
+        );
+        for res in nm_out {
+            res.unwrap();
+        }
+        assert_eq!(nm_view.embed_calls.len(), 1);
+        assert_eq!(nm_view.embed_calls[0].0, vec![2, (block_len + 1) as i64]);
     }
 }

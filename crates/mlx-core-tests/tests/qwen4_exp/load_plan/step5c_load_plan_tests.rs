@@ -52,7 +52,9 @@ fn estimated_draft_q4_head_bytes_supports_qwen4_35b_hidden_size() {
     let mut c = flash_next_config();
     c.vocab_size = 248_320;
     c.hidden_size = 2048;
-    let expected = if mlx_core::accelerator::metal_ops_available() {
+    let expected = if mlx_core::accelerator::metal_ops_available()
+        || mlx_core::accelerator::cuda_ops_available()
+    {
         248_320u64 * 2048 * 9 / 16
     } else {
         0

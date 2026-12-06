@@ -1197,6 +1197,12 @@ impl DFlash2Model {
             && ql.mode() == "affine"
             && ql.bits() == 4
             && ql.group_size() == 64;
+        let cuda_rowmajor_kquant = crate::accelerator::cuda_ops_available()
+            && !ql.is_kquant_tiled()
+            && matches!(
+                crate::models::quant_dispatch::split_kquant_layout(ql.mode()).0,
+                "q3k" | "q4k" | "q5k" | "q6k" | "iq4nl" | "iq4xs"
+            );
         let metal_opt_in_affine_q8 = crate::accelerator::metal_ops_available()
             && self.compiled.draft_af4g64_opt_in
             && ql.mode() == "affine"
@@ -1210,7 +1216,11 @@ impl DFlash2Model {
         } else {
             weight_rows >= layout.tail_tile_end
         };
-        if (!ql.is_kquant_tiled() && !cuda_affine_q8 && !cuda_affine_q4 && !metal_opt_in_affine_q8)
+        if (!ql.is_kquant_tiled()
+            && !cuda_affine_q8
+            && !cuda_affine_q4
+            && !cuda_rowmajor_kquant
+            && !metal_opt_in_affine_q8)
             || !rows_ok
         {
             return Ok(None);

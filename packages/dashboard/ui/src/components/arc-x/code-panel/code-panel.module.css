@@ -61,6 +61,29 @@
   right: var(--space-1);
 }
 
+/* The copy button and the panel's actions, in one row in the copy button's corner. */
+.corner {
+  position: absolute;
+  top: var(--space-1);
+  right: var(--space-1);
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+}
+
+/*
+ * The first lines wrap around the corner instead of running under it. The pre's end padding already clears the copy
+ * button, so the float covers the rest of the corner plus a gap.
+ */
+.cornerSpace {
+  float: right;
+  width: max(
+    0px,
+    calc(var(--corner-width, 0px) + var(--space-1) + var(--space-2) - var(--space-2-5) - var(--control-height-sm))
+  );
+  height: calc(var(--space-1) + var(--control-height-sm) - var(--space-2));
+}
+
 .more {
   margin-top: var(--space-1);
   border: 0;

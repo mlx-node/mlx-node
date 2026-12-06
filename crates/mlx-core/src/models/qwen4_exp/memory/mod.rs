@@ -1052,21 +1052,21 @@ pub fn prefill_window(c: &super::config::Config, reserved: Option<u64>, context:
     prefill_window_within(c, super::MAX_PREFILL_CHUNK, reserved, context)
 }
 
-/// Pure core of [`preferred_prefill_chunk`]: resolves the preferred Metal
-/// prefill chunk size (`256..=4096`, aligned to 32-token KV blocks).
+/// Pure core of [`preferred_prefill_chunk`]: resolves the preferred GPU
+/// (Metal or CUDA) prefill chunk size (`256..=4096`, aligned to 32-token KV blocks).
 ///
 /// - Honours `env_override` (`MLX_QWEN4_PREFILL_CHUNK`) clamped to `256..=4096`.
-/// - On Metal for compact MoE geometries (`num_hidden_layers <= 48`,
+/// - On Metal or CUDA for compact MoE geometries (`num_hidden_layers <= 48`,
 ///   `hidden_size <= 2048`, `num_experts <= 256`, e.g. Qwen4-35B-A3B), upgrades
-///   `default_chunk` to `4096` on `>= 64 GiB` hosts (`2048` on smaller Macs)
-///   when live host memory has headroom for the chunk's scratch +
+///   `default_chunk` to `4096` on `>= 64 GiB` hosts (`2048` on smaller hosts)
+///   when live memory has headroom for the chunk's scratch +
 ///   `DIRECT_TURN_FLOOR`, falling back cleanly `4096 -> 2048 -> default_chunk`
 ///   and keeping `1024` for Flash-Next (`48L/2560H/512E`).
 pub fn preferred_prefill_chunk_with(
     c: &super::config::Config,
     default_chunk: usize,
     env_override: Option<usize>,
-    on_metal: bool,
+    on_gpu: bool,
     physical_bytes: Option<u64>,
     available_bytes: Option<u64>,
 ) -> usize {
@@ -1078,7 +1078,7 @@ pub fn preferred_prefill_chunk_with(
         let clamped = raw.clamp(MIN_CHUNK, MAX_CHUNK);
         return (clamped / BLOCK_ALIGN) * BLOCK_ALIGN;
     }
-    if on_metal && c.num_hidden_layers <= 48 && c.hidden_size <= 2048 && c.num_experts <= 256 {
+    if on_gpu && c.num_hidden_layers <= 48 && c.hidden_size <= 2048 && c.num_experts <= 256 {
         let probe_ctx = (c.served_context_tokens() as usize).min(65_536);
         let target = if physical_bytes.is_some_and(|p| p >= LARGE_HOST_RAM_BYTES) {
             4096
@@ -1098,8 +1098,8 @@ pub fn preferred_prefill_chunk_with(
 
 /// Preferred prefill chunk size for checkpoint `c`, checking the
 /// `MLX_QWEN4_PREFILL_CHUNK` override (`256..=4096`) and defaulting to `4096`
-/// on `>= 64 GiB` Metal hosts (`2048` on smaller Macs) for compact MoE
-/// checkpoints (`L <= 48 && H <= 2048 && num_experts <= 256`) when memory
+/// on `>= 64 GiB` Metal or CUDA hosts (`2048` on smaller GPUs/Macs) for compact
+/// MoE checkpoints (`L <= 48 && H <= 2048 && num_experts <= 256`) when memory
 /// allows (keeping `1024` for Flash-Next `48L/2560H/512E`).
 #[allow(dead_code)]
 pub(super) fn preferred_prefill_chunk(c: &super::config::Config, default_chunk: usize) -> usize {
@@ -1108,14 +1108,34 @@ pub(super) fn preferred_prefill_chunk(c: &super::config::Config, default_chunk: 
         .and_then(|v| v.trim().parse::<usize>().ok());
     let on_metal =
         crate::accelerator::host_has_metal() && !crate::accelerator::cuda_ops_available();
+    let on_cuda = crate::accelerator::cuda_ops_available();
     let host = host_memory().ok();
-    let physical_bytes = host.as_ref().map(|h| h.physical);
-    let available_bytes = host.as_ref().map(|h| h.available());
+    let (physical_bytes, available_bytes) = if on_cuda {
+        let caps = crate::accelerator::caps();
+        let dev_total = (caps.total_device_bytes > 0).then_some(caps.total_device_bytes);
+        let dev_free = crate::accelerator::query_free_device_memory();
+        let phys = if caps.is_unified_memory {
+            host.as_ref().map(|h| h.physical).or(dev_total)
+        } else {
+            dev_total.or_else(|| host.as_ref().map(|h| h.physical))
+        };
+        let avail = if caps.is_unified_memory {
+            host.as_ref().map(|h| h.available()).or(dev_free)
+        } else {
+            dev_free.or_else(|| host.as_ref().map(|h| h.available()))
+        };
+        (phys, avail)
+    } else {
+        (
+            host.as_ref().map(|h| h.physical),
+            host.as_ref().map(|h| h.available()),
+        )
+    };
     preferred_prefill_chunk_with(
         c,
         default_chunk,
         env_override,
-        on_metal,
+        on_metal || on_cuda,
         physical_bytes,
         available_bytes,
     )

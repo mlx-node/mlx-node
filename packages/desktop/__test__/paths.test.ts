@@ -5,10 +5,11 @@
  * slowest feedback loop this project has.
  */
 
-import { join } from 'node:path';
+import { join, relative, sep } from 'node:path';
 
 import { describe, expect, it } from 'vite-plus/test';
 
+import { APP_RUNTIME_FILES } from '../scripts/app-layout.js';
 import { LINUX_ADDON } from '../scripts/linux-payload.js';
 import { bundledAddonPath, NATIVE_FILES } from '../scripts/payload.js';
 import { LINUX_RUNTIME_BUILD_FILES } from '../scripts/stage-app.js';
@@ -19,6 +20,7 @@ const DEV: AppLayout = {
   resourcesPath: '/repo/packages/desktop/node_modules/electron/dist/Electron.app/Contents/Resources',
   packaged: false,
   userData: '/Users/x/Library/Application Support/Electron',
+  home: '/Users/x',
 };
 
 const PACKAGED: AppLayout = {
@@ -26,14 +28,19 @@ const PACKAGED: AppLayout = {
   resourcesPath: '/Applications/mlx-node.app/Contents/Resources',
   packaged: true,
   userData: '/Users/x/Library/Application Support/mlx-node',
+  home: '/Users/x',
 };
 
 describe('resolveAppPaths', () => {
   it('points the launcher at the packaged CLI rather than a developer checkout', () => {
-    expect(resolveAppPaths(PACKAGED).cliEntry).toBe(
-      '/Applications/mlx-node.app/Contents/Resources/app/node_modules/@mlx-node/cli/dist/cli.js',
-    );
+    expect(resolveAppPaths(PACKAGED).cliEntry).toBe('/Applications/mlx-node.app/Contents/Resources/app/dist/cli.js');
     expect(resolveAppPaths(DEV).cliEntry).toBe('/repo/packages/cli/dist/cli.js');
+  });
+  it('starts only files the staged app holds', () => {
+    const paths = resolveAppPaths(PACKAGED);
+    for (const entry of [paths.cliEntry, paths.sidecarEntry, paths.controlPanelEntry, paths.controlPanelPreload]) {
+      expect(APP_RUNTIME_FILES).toContain(relative(PACKAGED.appPath, entry).split(sep).join('/'));
+    }
   });
   it('serves the dashboard workspace build in dev', () => {
     // `vp build` in packages/dashboard/ui writes here, so a UI rebuild is live on
@@ -100,6 +107,7 @@ describe('resolveAppPaths', () => {
       resourcesPath: 'C:\\Program Files\\mlx-node\\resources',
       packaged: true,
       userData: 'C:\\Users\\x\\AppData\\Roaming\\mlx-node',
+      home: 'C:\\Users\\x',
       platform: 'win32',
       arch: 'arm64',
     });
@@ -109,6 +117,23 @@ describe('resolveAppPaths', () => {
     expect(windows.nativeRuntimeDir).toBe(join('C:\\Program Files\\mlx-node\\resources', 'native'));
     expect(resolveAppPaths(PACKAGED).nativeRuntimeDir).toBeNull();
     expect(resolveAppPaths({ ...DEV, platform: 'win32', arch: 'arm64' }).nativeRuntimeDir).toBeNull();
+  });
+
+  it('keeps NVRTC headers in the per-user cache, outside the install folder, only for a packaged Windows app', () => {
+    const windows = resolveAppPaths({
+      appPath: 'C:\\Users\\x\\AppData\\Local\\Programs\\Portato\\resources\\app',
+      resourcesPath: 'C:\\Users\\x\\AppData\\Local\\Programs\\Portato\\resources',
+      packaged: true,
+      userData: 'C:\\Users\\x\\AppData\\Roaming\\Portato',
+      home: 'C:\\Users\\x',
+      platform: 'win32',
+      arch: 'arm64',
+    });
+    // An upgrade replaces the install folder; the extracted headers must outlive it.
+    expect(windows.nvrtcHeadersDir).toBe(join('C:\\Users\\x', '.cache', 'mlx-node', 'nvrtc-headers'));
+    expect(resolveAppPaths(PACKAGED).nvrtcHeadersDir).toBeNull();
+    expect(resolveAppPaths({ ...DEV, platform: 'win32', arch: 'arm64' }).nvrtcHeadersDir).toBeNull();
+    expect(resolveAppPaths({ ...PACKAGED, platform: 'linux', arch: 'arm64' }).nvrtcHeadersDir).toBeNull();
   });
 
   it('reads the addon out of the workspace in dev', () => {
@@ -145,6 +170,7 @@ describe('resolveAppPaths', () => {
       resourcesPath: 'C:\\Program Files\\mlx-node\\resources',
       packaged: true,
       userData: 'C:\\Users\\x\\AppData\\Roaming\\mlx-node',
+      home: 'C:\\Users\\x',
       platform: 'win32',
       arch: 'arm64',
     });
@@ -164,6 +190,7 @@ describe('resolveAppPaths', () => {
       resourcesPath: '/opt/Portato/resources',
       packaged: true,
       userData: '/home/x/.config/mlx-node',
+      home: '/home/x',
       platform: 'linux',
       arch: 'arm64',
     };

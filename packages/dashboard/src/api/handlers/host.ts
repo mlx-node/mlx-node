@@ -14,7 +14,7 @@ const HOST_GPU_PROBE_SCRIPT = [
   'const mod = require(process.argv[1]);',
   'const caps = typeof mod.getRuntimeCapabilities === "function" ? mod.getRuntimeCapabilities() : null;',
   'if (caps && typeof caps.backend === "string" && caps.backend.length > 0 && typeof caps.totalMemoryBytes === "number" && Number.isFinite(caps.totalMemoryBytes) && caps.totalMemoryBytes >= 0) {',
-  '  process.stdout.write(JSON.stringify({ backend: caps.backend, totalMemoryBytes: caps.totalMemoryBytes }));',
+  '  process.stdout.write(JSON.stringify({ backend: caps.backend, totalMemoryBytes: caps.totalMemoryBytes, isUnifiedMemory: Boolean(caps.isUnifiedMemory) }));',
   '}',
 ].join(' ');
 
@@ -71,9 +71,8 @@ function parseDesktopCliProbe(env: NodeJS.ProcessEnv, platform: NodeJS.Platform)
   }
   childEnv.ELECTRON_RUN_AS_NODE = '1';
   if (platform === 'win32' && typeof parsed.nativeRuntimeDir === 'string' && isAbsolute(parsed.nativeRuntimeDir)) {
-    childEnv.CUDA_HOME = parsed.nativeRuntimeDir;
-    childEnv.CUDA_PATH = parsed.nativeRuntimeDir;
     childEnv[pathKey] = childEnv[pathKey] ? `${parsed.nativeRuntimeDir};${childEnv[pathKey]}` : parsed.nativeRuntimeDir;
+    // No MLX_NVRTC_HEADERS_DIR: the probe never JIT-compiles, so it must not wait on the first header install.
     childEnv.MLX_CUDA_USE_CUDNN_SDPA = '0';
   }
   return { file: parsed.executable, target: parsed.nativeAddon, env: childEnv };
@@ -99,7 +98,11 @@ function parseGpuOutput(stdout: string): CatalogGpuInfo | undefined {
   for (const candidate of candidates) {
     if (candidate === '') continue;
     try {
-      const value = JSON.parse(candidate) as { backend?: unknown; totalMemoryBytes?: unknown };
+      const value = JSON.parse(candidate) as {
+        backend?: unknown;
+        totalMemoryBytes?: unknown;
+        isUnifiedMemory?: unknown;
+      };
       if (
         typeof value === 'object' &&
         value !== null &&
@@ -109,7 +112,11 @@ function parseGpuOutput(stdout: string): CatalogGpuInfo | undefined {
         Number.isFinite(value.totalMemoryBytes) &&
         value.totalMemoryBytes >= 0
       ) {
-        return { backend: value.backend, totalMemoryBytes: value.totalMemoryBytes };
+        return {
+          backend: value.backend,
+          totalMemoryBytes: value.totalMemoryBytes,
+          ...(typeof value.isUnifiedMemory === 'boolean' ? { isUnifiedMemory: value.isUnifiedMemory } : {}),
+        };
       }
     } catch {
       // Try next candidate line.

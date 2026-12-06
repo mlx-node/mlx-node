@@ -6,7 +6,7 @@
 
 namespace {
 
-constexpr char dflash2_conv_cuda_source[] =
+static const char dflash2_conv_cuda_source[] =
 #include "cuda/dflash2_conv.cu.inc"
     ;
 

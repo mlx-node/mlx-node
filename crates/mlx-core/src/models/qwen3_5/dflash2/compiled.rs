@@ -183,7 +183,7 @@ fn build_bucketed_linear_mask(
     is_causal: bool,
 ) -> Result<MxArray> {
     let key_len = bucket_ctx + rows;
-    let mut visible = vec![0u8; (rows * key_len) as usize];
+    let mut visible = vec![false; (rows * key_len) as usize];
     for r in 0..rows {
         let query = query_base + r;
         let row_off = (r * key_len) as usize;
@@ -194,16 +194,20 @@ fn build_bucketed_linear_mask(
         };
         let lo = start.max(query - window + 1).clamp(0, hi);
         if lo < hi {
-            visible[row_off + lo as usize..row_off + hi as usize].fill(1);
+            visible[row_off + lo as usize..row_off + hi as usize].fill(true);
         }
-        for j in 0..rows {
-            if query - (end + j) < window && (!is_causal || end + j <= query) {
-                visible[row_off + (bucket_ctx + j) as usize] = 1;
-            }
+        let t_lo = (query - end - window + 1).clamp(0, rows);
+        let t_hi = if is_causal {
+            (query - end + 1).clamp(0, rows)
+        } else {
+            rows
+        };
+        if t_lo < t_hi {
+            visible[row_off + (bucket_ctx + t_lo) as usize..row_off + (bucket_ctx + t_hi) as usize]
+                .fill(true);
         }
     }
-    MxArray::from_uint8(&visible, &[1, 1, rows, key_len])?
-        .not_equal(&MxArray::from_uint8(&[0], &[1])?)
+    MxArray::from_bool(&visible, &[1, 1, rows, key_len])
 }
 
 impl DFlash2Model {

@@ -182,8 +182,11 @@ fn a_draft_of_the_targets_width_attaches_and_a_wider_one_fails_the_load() {
     let mut silu = flash.clone();
     silu.output_gate_type = "silu".to_string();
     assert!(!decoder::gdn_verify_batch_config_eligible(&silu));
+    let mut qwen4_35b_heads = flash.clone();
+    qwen4_35b_heads.linear_num_value_heads = 32;
+    assert!(decoder::gdn_verify_batch_config_eligible(&qwen4_35b_heads));
     let mut bad_heads = flash.clone();
-    bad_heads.linear_num_value_heads = 32;
+    bad_heads.linear_num_value_heads = 30;
     assert!(!decoder::gdn_verify_batch_config_eligible(&bad_heads));
     let mut bad_conv = flash.clone();
     bad_conv.linear_conv_kernel_dim = 1;

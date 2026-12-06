@@ -410,9 +410,9 @@ impl Weight {
 
     /// True when `self` is an unquantized 2-D matrix whose BF16 compute
     /// operand (`dense_bf16` if cached, else `values`) satisfies CUDA
-    /// `bf16_matmul_few`'s row-exact contract (`K >= 1024 && K % 8 == 0`).
+    /// `bf16_matmul_few`'s row-exact contract (`K >= 256 && K % 16 == 0`).
     fn cuda_bf16_few_eligible(&self, x_dtype: DType, width: i64) -> Result<bool> {
-        if self.scales.is_some() || x_dtype != DType::BFloat16 || width < 1024 || width % 8 != 0 {
+        if self.scales.is_some() || x_dtype != DType::BFloat16 || width < 256 || width % 16 != 0 {
             return Ok(false);
         }
         let values = self.dense_bf16.as_ref().unwrap_or(&self.values);
@@ -783,6 +783,55 @@ impl Store {
                 return MxArray::concatenate_many(parts.iter().collect(), Some(1))?
                     .reshape(&out_shape);
             }
+            if !crate::accelerator::cuda_ops_available()
+                && crate::accelerator::active_backend()
+                    == crate::accelerator::ActiveBackend::MetalGpu
+                && crate::engine::persistence::compiled_forward_backend_available()
+                && w.scales.is_none()
+                && x.dtype()? == DType::BFloat16
+                && width >= 64
+                && width % 64 == 0
+                && let Some(w_bf16) = w.bf16_matrix()?
+            {
+                // `small_dense_bf16` accumulates each output element independently
+                // in FP32 and rounds to BF16 (0-ULP bit-exact with `M=1` GEMV),
+                // cutting 32 serial `M=1` BF16 matmuls down to 2 dispatches (1 when
+                // `count <= 16`).
+                const METAL_BF16_STEP: i64 = 16;
+                if count <= METAL_BF16_STEP {
+                    if let Some(out) =
+                        crate::kernels::qwen4::metal::small_dense_bf16(&window, w_bf16, false)?
+                    {
+                        #[cfg(any(test, feature = "test-hooks"))]
+                        dense_row_calls.set(dense_row_calls.get() + 1);
+                        return out.reshape(&out_shape);
+                    }
+                } else {
+                    let mut bf16_parts = Vec::with_capacity(
+                        ((count + METAL_BF16_STEP - 1) / METAL_BF16_STEP) as usize,
+                    );
+                    for start in (0..count).step_by(METAL_BF16_STEP as usize) {
+                        let rows =
+                            window.slice_axis(1, start, (start + METAL_BF16_STEP).min(count))?;
+                        match crate::kernels::qwen4::metal::small_dense_bf16(&rows, w_bf16, false)?
+                        {
+                            Some(out) => bf16_parts.push(out),
+                            None if bf16_parts.is_empty() => break,
+                            None => {
+                                return Err(err(
+                                    "Qwen4 Metal BF16 row kernel refused part of a vector window",
+                                ));
+                            }
+                        }
+                        #[cfg(any(test, feature = "test-hooks"))]
+                        dense_row_calls.set(dense_row_calls.get() + 1);
+                    }
+                    if !bf16_parts.is_empty() {
+                        return MxArray::concatenate_many(bf16_parts.iter().collect(), Some(1))?
+                            .reshape(&out_shape);
+                    }
+                }
+            }
             if crate::accelerator::cuda_ops_available()
                 && x.dtype()? == DType::BFloat16
                 && ((w.mode == "affine"
@@ -922,9 +971,10 @@ impl Store {
             // `indexer_wq/wk`) in one kernel/matmul instead of `count` serial slices;
             // keep non-64-aligned Metal fixtures (`tiny_inner`) and CUDA `count <= 4`
             // (`1L SPEC`, where cuBLAS GEMM for M=2..4 uses a different FP32
-            // reduction order than M=1 GEMV on dense BF16 when `width < 1024`,
-            // whereas `w.scales.is_some()` and dense BF16 with
-            // `width >= 1024 && width % 8 == 0` use row-exact `*_few_cuda`) row-exact.
+            // reduction order than M=1 GEMV on dense BF16 when
+            // `width < 256 || width % 16 != 0`, whereas `w.scales.is_some()`
+            // and dense BF16 with `width >= 256 && width % 16 == 0` use
+            // row-exact `*_few_cuda`) row-exact.
             if w.scales.is_none()
                 && (count >= 5
                     || (!crate::accelerator::cuda_ops_available()
@@ -1077,15 +1127,15 @@ impl Store {
     }
 
     /// 3-way fused Splash Tiled64 Q8_0 projection for QSA `attn_q` + `attn_k` +
-    /// `attn_v` (`[N_q + N_k + N_v, H]`), falling back cleanly to
-    /// `linear_rows(first)` + `linear_pair_rows(second, third)` when ineligible.
-    pub fn linear_triple_rows(
+    /// `attn_v` (`[N_q + N_k + N_v, H]`), returning `Ok(None)` when ineligible
+    /// (e.g. CUDA or non-Tiled64 weights).
+    pub(in crate::models::qwen4_exp) fn try_tiled64_triple(
         &mut self,
         x: &MxArray,
         first: &str,
         second: &str,
         third: &str,
-    ) -> Result<(MxArray, MxArray, MxArray)> {
+    ) -> Result<Option<(MxArray, MxArray, MxArray)>> {
         let count = x.shape_at(1)?;
         if !crate::accelerator::cuda_ops_available()
             && crate::engine::persistence::compiled_forward_backend_available()
@@ -1112,12 +1162,28 @@ impl Store {
                 let n1 = self.descriptor(second)?.rows()? as i64;
                 let axis = output.ndim()? as usize - 1;
                 let total = output.shape()?[axis];
-                return Ok((
+                return Ok(Some((
                     output.slice_axis(axis, 0, n0)?,
                     output.slice_axis(axis, n0, n0 + n1)?,
                     output.slice_axis(axis, n0 + n1, total)?,
-                ));
+                )));
             }
+        }
+        Ok(None)
+    }
+
+    /// 3-way fused Splash Tiled64 Q8_0 projection for QSA `attn_q` + `attn_k` +
+    /// `attn_v` (`[N_q + N_k + N_v, H]`), falling back cleanly to
+    /// `linear_rows(first)` + `linear_pair_rows(second, third)` when ineligible.
+    pub fn linear_triple_rows(
+        &mut self,
+        x: &MxArray,
+        first: &str,
+        second: &str,
+        third: &str,
+    ) -> Result<(MxArray, MxArray, MxArray)> {
+        if let Some(out) = self.try_tiled64_triple(x, first, second, third)? {
+            return Ok(out);
         }
         let q = self.linear_rows(first, x)?;
         let (k, v) = self.linear_pair_rows(x, second, third)?;

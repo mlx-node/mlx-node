@@ -18,7 +18,7 @@ import {
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 
-import { afterEach, beforeEach, describe, expect, expectTypeOf, it } from 'vite-plus/test';
+import { afterEach, beforeEach, describe, expect, expectTypeOf, it, vi } from 'vite-plus/test';
 
 import type { ApiResponse } from '../src/api/errors.js';
 import { MemorySecretStore } from '../src/chat/providers/secrets.js';
@@ -574,12 +574,46 @@ describe.runIf(POSIX)('switching (fake git)', () => {
 });
 
 describe.runIf(POSIX)('deadlines (fake git)', () => {
+  /** `until` on `setInterval`, which `pastDeadline` leaves real. */
+  function polled(check: () => boolean, ms: number): Promise<void> {
+    const end = Date.now() + ms;
+    return new Promise((resolve, reject) => {
+      const timer = setInterval(() => {
+        if (check()) {
+          clearInterval(timer);
+          resolve();
+        } else if (Date.now() > end) {
+          clearInterval(timer);
+          reject(new Error('condition not reached'));
+        }
+      }, 10);
+    });
+  }
+
+  /**
+   * `run`'s deadline timer moves `ms` on only once the fake's `sleep` child exists. On macOS the first exec of a script
+   * with new content waits for Gatekeeper's online notarization lookup (250-310 ms measured), so a real 200 ms
+   * deadline can kill the group before the fake has run a line.
+   */
+  async function pastDeadline<T>(fake: FakeGit, ms: number, run: () => Promise<T>): Promise<T> {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const pending = run();
+      await polled(() => fake.sleepers().length === 1, 10_000);
+      vi.advanceTimersByTime(ms);
+      return await pending;
+    } finally {
+      vi.useRealTimers();
+    }
+  }
+
   // Mutations: no kill at the deadline (the read waits 30 s); only the child killed (its `sleep` lives on).
   it('a read past its deadline is slow and its process group is gone', async () => {
     const fake = fakeGit({ sleep: ['rev-parse'] });
     const env = gitEnv({ HOME: home, PATH: `${fake.dir}:${SHELL_PATH}` }, home, null, process.platform);
     const began = Date.now();
-    expect(await readRepo(fake.bin, fake.dir, env, { ...GIT_DEPS, readMs: 200 })).toEqual({ kind: 'slow' });
+    const got = await pastDeadline(fake, 200, () => readRepo(fake.bin, fake.dir, env, { ...GIT_DEPS, readMs: 200 }));
+    expect(got).toEqual({ kind: 'slow' });
     expect(Date.now() - began).toBeLessThan(5_000);
     expect(fake.sleepers().length).toBe(1);
     await until(() => !alive(fake.sleepers()[0]!), 3_000);
@@ -600,7 +634,10 @@ describe.runIf(POSIX)('deadlines (fake git)', () => {
     const env = gitEnv({ HOME: home, PATH: `${fake.dir}:${SHELL_PATH}` }, home, null, process.platform);
     const deps = { ...GIT_DEPS, switchMs: 200, killGraceMs: 100 };
     const began = Date.now();
-    expect(await switchBranch(fake.bin, fake.dir, 'main', env, deps)).toEqual({ outcome: 'timeout', text: '' });
+    const got = await pastDeadline(fake, deps.switchMs + deps.killGraceMs, () =>
+      switchBranch(fake.bin, fake.dir, 'main', env, deps),
+    );
+    expect(got).toEqual({ outcome: 'timeout', text: '' });
     expect(Date.now() - began).toBeLessThan(5_000);
     expect(fake.sleepers().length).toBe(1);
     await until(() => !alive(fake.sleepers()[0]!), 3_000);

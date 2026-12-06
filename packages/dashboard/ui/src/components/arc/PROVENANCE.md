@@ -18,7 +18,12 @@ relative, as shipped. Formatting and linting skip this folder so every file stay
 lines the registry file starts with. It also wrote newer `motion-tokens.ts` and `lib/motion-tokens.ts` (shorter durations
 and springs); those were not taken, the copies here stay as fetched on 2026-11-10.
 
-## Vendored items (28)
+`expanding-button-group` was added on 2026-12-06 the same way, with the shadcn CLI 4.24.1
+(`shadcn add https://uiarc.dev/r/expanding-button-group.json`). The CLI writes `expanding-button-group.module.css`
+without the comment line the registry file starts with, and again wrote the newer motion tokens, which were not taken:
+the item reads only keys the copies here already have.
+
+## Vendored items (29)
 
 | Item | Files |
 |---|---|
@@ -50,6 +55,7 @@ and springs); those were not taken, the copies here stay as fetched on 2026-11-1
 | combobox | `combobox/combobox.tsx`, `combobox/combobox.module.css` |
 | number-field | `number-field/number-field.tsx`, `number-field/number-field.module.css` |
 | hover-card | `hover-card/hover-card.tsx`, `hover-card/hover-card.module.css` (dependency `@radix-ui/react-popover` 1.3.1), fetched 2026-11-30 |
+| expanding-button-group | `expanding-button-group/expanding-button-group.tsx`, `expanding-button-group/expanding-button-group.module.css`, fetched 2026-12-06 |
 
 ## Local changes
 
@@ -215,3 +221,18 @@ modules, tokens, springs from `arc-x/motion/motion.ts`).
 | `connector-setup.tsx` | `connector-list.tsx` | Kept: the row (mark, name, a status line that crossfades in one grid cell, an action slot), the shimmer while live, the error line, the accent Connect and Retry, the Connected toggle with its chevron, the progress hairline, the details that spring open ("can" checks, then a foot row), the inline Keep / Disconnect question, the reduced-motion branch (`useStaticMotion`). Gone: the simulated OAuth flow and its phases, the sample apps, the search field and its empty state, the connected count, the scripted autoplay, the rolling sync number and all copy. It is controlled: the caller passes each row's line, action, progress and details. Added: a notice line under a row, a question note under Keep / Disconnect, one polite live region per row that stays quiet on load. |
 | `connector-setup.module.css` | `connector-list.module.css` | Rows, swap, actions, hairline, details, foot and footer rules; no header, search, count or empty rules. Lines wrap instead of ending in an ellipsis. Tokens and `var()` durations. |
 | `connector-setup-data.ts`, `connector-setup-marks.tsx` | none | Not taken. The marks are the app's own (`GithubMark`, lucide `Mail`). |
+
+`components/arc-x/pane-divider/` is adapted from the Arc item `resizable-panels` (MIT, like the vendored items above).
+It is not vendored: only the divider is taken, and it follows the app's rules (CSS modules, tokens, springs from
+`arc-x/motion/motion.ts` and `arc/motion-tokens.ts`, `useStaticMotion`).
+
+| | |
+|---|---|
+| Source | Arc item `resizable-panels` (https://uiarc.dev/r/resizable-panels.json): `resizable-panels.tsx`, `resizable-panels.module.css` |
+| Taken | 2026-12-06 |
+| License | MIT |
+
+| Upstream file | Here | What changed |
+|---|---|---|
+| `resizable-panels.tsx` | `pane-divider.tsx` | Kept: the handle that follows the pointer 1:1, the rubber band past the limits (`STRETCH`, `rubber`, `band`), the release velocity and momentum projection (`velocityOf`, `project`), the snappy spring to rest, the separator role with its value, arrow steps of 16 px and 64 px with Shift, Home and End, Escape that puts a drag back. Gone: the panel group, its layout and storage, collapse to a rail, the chevron buttons and all copy. Added: one pane on the divider's right whose width is a motion value the caller owns; a drag or flick 96 px past the minimum hides the pane, Enter hides it, a double-click springs back to the default width; the caller hears when a drag starts and ends (to shield `<webview>` pages). |
+| `resizable-panels.module.css` | `pane-divider.module.css` | The handle only: an 8 px grab area over a 1 px `--border` line, 2 px of `--border-strong` on hover and while dragged, `col-resize`; tokens and `var()` durations. |

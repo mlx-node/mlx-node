@@ -98,77 +98,50 @@ pub(super) fn memo_ring_mask(
     {
         return Ok(mask.clone());
     }
-    let slots_i32 = i32::try_from(slots)
-        .map_err(|_| Error::from_reason("DFlash2 ring mask: slots exceeds i32"))?;
-    let rows_i32 = i32::try_from(rows)
-        .map_err(|_| Error::from_reason("DFlash2 ring mask: rows exceeds i32"))?;
     if slots <= 0 || rows <= 0 {
         return Err(Error::from_reason(
             "DFlash2 ring mask requires positive slots and rows",
         ));
     }
-    // Vectorized GPU validity mask (zero host Vec allocation / zero 16 KB CPU->GPU upload):
-    // For each physical ring slot s in 0..slots, its logical age behind `end - 1` is
-    // `d(s) = (end - 1 - s).rem_euclid(slots) = where(head >= s, head - s, head - s + slots)`
-    // where `head = (end - 1).rem_euclid(slots)`. Then `row = end - 1 - d`, so:
-    //   row < end                 <=> d >= 0 (always true)
-    //   row >= start              <=> d < end - start = live
-    //   (query_base + r) - row < window <=> d + r < window - gap - 1
-    //   (causal) (query_base + r) - row >= 0 <=> d + r >= -gap - 1 (nontrivial only if gap < 0)
-    // and for each tail block column j in 0..rows:
-    //   (query_base + r) - (end + j) < window <=> r - j < window - gap
-    //   (causal) (query_base + r) - (end + j) >= 0 <=> j <= r + gap <=> r - j >= -gap.
-    let head = (end - 1).rem_euclid(slots) as i32;
-    let live_limit = (end - start).clamp(0, slots) as i32;
-    let gap = query_base - end;
-    let ring_win_limit = (window - gap - 1).clamp(0, slots + rows) as i32;
-    let tail_win_limit = (window - gap).clamp(-rows, rows) as i32;
-
-    let slot_idx = MxArray::arange(
-        0.0,
-        slots as f64,
-        Some(1.0),
-        Some(crate::array::DType::Int32),
-    )?;
-    let head_arr = MxArray::scalar_int(head)?;
-    let diff = head_arr.sub(&slot_idx)?;
-    let d_row = diff
-        .greater_equal(&MxArray::scalar_int(0)?)?
-        .where_(&diff, &diff.add(&MxArray::scalar_int(slots_i32)?)?)?
-        .reshape(&[1, slots])?;
-    let r_col = MxArray::arange(
-        0.0,
-        rows as f64,
-        Some(1.0),
-        Some(crate::array::DType::Int32),
-    )?
-    .reshape(&[rows, 1])?;
-    let ring_live = d_row.less(&MxArray::scalar_int(live_limit)?)?;
-    let d_plus_r = d_row.add(&r_col)?;
-    let ring_win = d_plus_r.less(&MxArray::scalar_int(ring_win_limit)?)?;
-    let mut ring_mask = ring_live.logical_and(&ring_win)?;
-    if causal && gap < 0 {
-        let ring_causal_min = (-gap - 1).clamp(0, slots + rows) as i32;
-        let ring_causal = d_plus_r.greater_equal(&MxArray::scalar_int(ring_causal_min)?)?;
-        ring_mask = ring_mask.logical_and(&ring_causal)?;
+    let key_len = slots + rows;
+    let total = usize::try_from(rows)
+        .ok()
+        .and_then(|r| usize::try_from(key_len).ok().and_then(|k| r.checked_mul(k)))
+        .ok_or_else(|| Error::from_reason("DFlash2 ring mask size overflow"))?;
+    let key_len_usize = key_len as usize;
+    let slots_usize = slots as usize;
+    // Build the compact boolean mask directly on CPU (1-2 contiguous fills per
+    // row, ~16 KB for 8x2056) and upload via `from_bool`, avoiding 10+ tiny GPU
+    // scalar/comparison/concat dispatches per wave.
+    let mut visible = vec![false; total];
+    for r in 0..rows {
+        let query = query_base + r;
+        let row_off = (r as usize) * key_len_usize;
+        // Ring holds logical rows `[end - slots, end)`, with row `p` at slot `p.rem_euclid(slots)`.
+        let lo = start.max(end - slots).max(query - window + 1);
+        let hi = if causal { end.min(query + 1) } else { end };
+        if lo < hi {
+            let count = (hi - lo) as usize;
+            let s0 = lo.rem_euclid(slots) as usize;
+            let first = (slots_usize - s0).min(count);
+            visible[row_off + s0..row_off + s0 + first].fill(true);
+            if count > first {
+                visible[row_off..row_off + (count - first)].fill(true);
+            }
+        }
+        // Tail proposal columns `j in 0..rows` sit at logical positions `end + j`.
+        let t_lo = (query - end - window + 1).clamp(0, rows);
+        let t_hi = if causal {
+            (query - end + 1).clamp(0, rows)
+        } else {
+            rows
+        };
+        if t_lo < t_hi {
+            visible[row_off + slots_usize + t_lo as usize..row_off + slots_usize + t_hi as usize]
+                .fill(true);
+        }
     }
-    let j_row = MxArray::arange(
-        0.0,
-        rows as f64,
-        Some(1.0),
-        Some(crate::array::DType::Int32),
-    )?
-    .reshape(&[1, rows])?;
-    let r_minus_j = r_col.sub(&j_row)?;
-    let mut tail_mask = r_minus_j.less(&MxArray::scalar_int(tail_win_limit)?)?;
-    if causal {
-        let tail_causal_min = (-gap).clamp(-rows, rows) as i32;
-        let tail_causal = r_minus_j.greater_equal(&MxArray::scalar_int(tail_causal_min)?)?;
-        tail_mask = tail_mask.logical_and(&tail_causal)?;
-    }
-    let _ = rows_i32;
-    let mask =
-        MxArray::concatenate(&ring_mask, &tail_mask, 1)?.reshape(&[1, 1, rows, slots + rows])?;
+    let mask = MxArray::from_bool(&visible, &[1, 1, rows, key_len])?;
     *memo = Some((key, Some(mask.clone())));
     Ok(Some(mask))
 }
@@ -759,22 +732,49 @@ impl DFlash2Layer {
         let (queries, block_keys, block_values) =
             self.attention
                 .project_block_offsets(&prepared, offsets, merged_rows)?;
-        let mut per_lane_attended = Vec::with_capacity(n);
-        for (i, (window, mask)) in windows.iter_mut().zip(masks.iter()).enumerate() {
+        let mut lane_ks = Vec::with_capacity(n);
+        let mut lane_vs = Vec::with_capacity(n);
+        for (i, window) in windows.iter_mut().enumerate() {
             let bi = i as i64;
-            let q_i = queries.slice_axis(0, bi, bi + 1)?;
             let k_i = block_keys.slice_axis(0, bi, bi + 1)?;
             let v_i = block_values.slice_axis(0, bi, bi + 1)?;
             let (keys, values) = window.with_block(&k_i, &v_i)?;
-            per_lane_attended.push(self.attention.attend_masked_pre_oproj(
-                &q_i,
-                &keys,
-                &values,
-                mask.as_ref(),
-                None,
-            )?);
+            lane_ks.push(keys);
+            lane_vs.push(values);
         }
-        let attended = MxArray::concatenate_many(per_lane_attended.iter().collect(), Some(0))?;
+        let scale = (1.0 / (self.attention.head_dim as f64).sqrt()) as f32;
+        let k_refs: Vec<&MxArray> = lane_ks.iter().collect();
+        let v_refs: Vec<&MxArray> = lane_vs.iter().collect();
+        let m_refs: Vec<Option<&MxArray>> = masks.iter().map(Option::as_ref).collect();
+        let attended = if let Some(batched) = crate::kernels::attention::sdpa_draft_masked_batched(
+            &queries,
+            &k_refs,
+            &v_refs,
+            &m_refs,
+            scale,
+            self.attention.tensor_attention_enabled,
+        )? {
+            batched
+        } else {
+            let mut per_lane_attended = Vec::with_capacity(n);
+            for (i, ((keys, values), mask)) in lane_ks
+                .iter()
+                .zip(lane_vs.iter())
+                .zip(masks.iter())
+                .enumerate()
+            {
+                let bi = i as i64;
+                let q_i = queries.slice_axis(0, bi, bi + 1)?;
+                per_lane_attended.push(self.attention.attend_masked_pre_oproj(
+                    &q_i,
+                    keys,
+                    values,
+                    mask.as_ref(),
+                    None,
+                )?);
+            }
+            MxArray::concatenate_many(per_lane_attended.iter().collect(), Some(0))?
+        };
         let attention = self.attention.o_proj.forward(&attended)?;
         let (hidden, normed) = self
             .attention_conv
@@ -823,25 +823,52 @@ impl DFlash2Layer {
         let (queries, block_keys, block_values) =
             self.attention
                 .project_block_offsets(&prepared, offsets, merged_rows)?;
-        let mut per_lane_attended = Vec::with_capacity(n);
+        let mut lane_ks = Vec::with_capacity(n);
+        let mut lane_vs = Vec::with_capacity(n);
         let mut updated_buffers = Vec::with_capacity(n * 2);
-        for (i, &(mask, broadcast_mask)) in masks.iter().enumerate() {
+        for i in 0..n {
             let bi = i as i64;
-            let q_i = queries.slice_axis(0, bi, bi + 1)?;
             let k_i = block_keys.slice_axis(0, bi, bi + 1)?;
             let v_i = block_values.slice_axis(0, bi, bi + 1)?;
             let stored = store_window_tail(&windows[i * 4..(i + 1) * 4], &k_i, &v_i)?;
-            per_lane_attended.push(self.attention.attend_masked_pre_oproj(
-                &q_i,
-                &stored[2],
-                &stored[3],
-                mask,
-                broadcast_mask,
-            )?);
             updated_buffers.push(stored[0].clone());
             updated_buffers.push(stored[1].clone());
+            lane_ks.push(stored[2].clone());
+            lane_vs.push(stored[3].clone());
         }
-        let attended = MxArray::concatenate_many(per_lane_attended.iter().collect(), Some(0))?;
+        let scale = (1.0 / (self.attention.head_dim as f64).sqrt()) as f32;
+        let k_refs: Vec<&MxArray> = lane_ks.iter().collect();
+        let v_refs: Vec<&MxArray> = lane_vs.iter().collect();
+        let m_refs: Vec<Option<&MxArray>> = masks.iter().map(|&(mask, _)| mask).collect();
+        let attended = if let Some(batched) = crate::kernels::attention::sdpa_draft_masked_batched(
+            &queries,
+            &k_refs,
+            &v_refs,
+            &m_refs,
+            scale,
+            self.attention.tensor_attention_enabled,
+        )? {
+            batched
+        } else {
+            let mut per_lane_attended = Vec::with_capacity(n);
+            for (i, ((keys, values), &(mask, broadcast_mask))) in lane_ks
+                .iter()
+                .zip(lane_vs.iter())
+                .zip(masks.iter())
+                .enumerate()
+            {
+                let bi = i as i64;
+                let q_i = queries.slice_axis(0, bi, bi + 1)?;
+                per_lane_attended.push(self.attention.attend_masked_pre_oproj(
+                    &q_i,
+                    keys,
+                    values,
+                    mask,
+                    broadcast_mask,
+                )?);
+            }
+            MxArray::concatenate_many(per_lane_attended.iter().collect(), Some(0))?
+        };
         let attention = self.attention.o_proj.forward(&attended)?;
         let (hidden, normed) = self
             .attention_conv
@@ -961,6 +988,107 @@ mod ring_mask_tests {
                 .expect("Some(hit)");
                 assert_eq!(hit.as_raw_ptr(), mask.as_raw_ptr());
             }
+        }
+    }
+
+    #[test]
+    fn batched_draft_attention_matches_per_lane_across_b1_to_b4_and_ring_masks() {
+        let det_bf16 = |shape: &[i64], seed: u64| -> MxArray {
+            let len = shape.iter().product::<i64>() as usize;
+            let mut s = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut vals = Vec::with_capacity(len);
+            for _ in 0..len {
+                s = s
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let u = ((s >> 33) as f32) / ((1u64 << 31) as f32) - 1.0;
+                vals.push(u * 0.5);
+            }
+            MxArray::from_float32(&vals, shape)
+                .unwrap()
+                .astype(crate::array::DType::BFloat16)
+                .unwrap()
+        };
+
+        let hq = 16i64;
+        let hk = 4i64;
+        let d = 128i64;
+        let rows = 8i64;
+        let scale = (1.0 / (d as f64).sqrt()) as f32;
+
+        // Heterogeneous key lengths spanning short, medium, non-multiple-of-128,
+        // and wrapped 2048+8 ring masks, plus mixed masked / unmasked lanes.
+        let lane_specs: &[(i64, bool)] = &[(16, false), (129, true), (520, false), (2056, true)];
+        for n in 1..=4usize {
+            let queries = det_bf16(&[n as i64, hq, rows, d], 500 + n as u64);
+            let mut ks = Vec::with_capacity(n);
+            let mut vs = Vec::with_capacity(n);
+            let mut masks: Vec<Option<MxArray>> = Vec::with_capacity(n);
+            for (b, &(k_len, masked)) in lane_specs[..n].iter().enumerate() {
+                ks.push(det_bf16(
+                    &[1, hk, k_len, d],
+                    1000 + (b as u64) * 17 + n as u64,
+                ));
+                vs.push(det_bf16(
+                    &[1, hk, k_len, d],
+                    2000 + (b as u64) * 17 + n as u64,
+                ));
+                let m = if masked {
+                    let mut memo: SlidingMaskMemo = None;
+                    let slots = k_len - rows;
+                    let end = slots + 37;
+                    let start = (end - slots + 5).max(0);
+                    memo_ring_mask(&mut memo, end, rows, start, end, slots, slots, b % 2 == 1)
+                        .unwrap()
+                } else {
+                    None
+                };
+                masks.push(m);
+            }
+
+            let k_refs: Vec<&MxArray> = ks.iter().collect();
+            let v_refs: Vec<&MxArray> = vs.iter().collect();
+            let m_refs: Vec<Option<&MxArray>> = masks.iter().map(Option::as_ref).collect();
+            let Some(batched) = crate::kernels::attention::sdpa_draft_masked_batched(
+                &queries, &k_refs, &v_refs, &m_refs, scale, true,
+            )
+            .unwrap() else {
+                // Skip gracefully on non-Metal / non-NAX hardware.
+                return;
+            };
+            assert_eq!(batched.shape().unwrap().as_ref(), &[n as i64, rows, hq * d]);
+
+            let mut per_lane = Vec::with_capacity(n);
+            for b in 0..n {
+                let q_b = queries.slice_axis(0, b as i64, b as i64 + 1).unwrap();
+                let solo = crate::kernels::attention::sdpa_draft_masked(
+                    &q_b,
+                    &ks[b],
+                    &vs[b],
+                    masks[b].as_ref(),
+                    d,
+                    hq,
+                    hk,
+                    rows,
+                    scale,
+                    true,
+                )
+                .unwrap()
+                .expect("solo NAX draft attention must succeed when batched succeeded");
+                let solo_bthd = solo
+                    .transpose(Some(&[0, 2, 1, 3]))
+                    .unwrap()
+                    .reshape(&[1, rows, hq * d])
+                    .unwrap();
+                per_lane.push(solo_bthd);
+            }
+            let expected = MxArray::concatenate_many(per_lane.iter().collect(), Some(0)).unwrap();
+            let got_bits = batched.to_uint16_native().unwrap();
+            let exp_bits = expected.to_uint16_native().unwrap();
+            assert_eq!(
+                got_bits, exp_bits,
+                "batched DraftAttention diverged from solo per-lane NAX at N={n}"
+            );
         }
     }
 }

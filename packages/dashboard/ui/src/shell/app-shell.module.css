@@ -2,7 +2,7 @@
   display: grid;
   height: 100vh;
   overflow: hidden;
-  grid-template-columns: var(--sidebar-w, 208px) minmax(0, 1fr);
+  grid-template-columns: var(--sidebar-w, 208px) minmax(0, 1fr) auto;
   grid-template-rows: var(--shell-titlebar-height) minmax(0, 1fr);
   background: var(--background);
   color: var(--foreground);
@@ -140,6 +140,11 @@
   font-family: var(--font-body);
   font-size: var(--text-xs);
   line-height: 1;
+}
+
+.paneToggle {
+  display: inline-flex;
+  flex: none;
 }
 
 .main {

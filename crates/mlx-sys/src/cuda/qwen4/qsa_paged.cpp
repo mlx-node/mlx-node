@@ -35,7 +35,7 @@ namespace {
 
 using namespace mlx_node::qwen4_cuda;
 
-constexpr char qwen4_qsa_paged_source[] =
+static const char qwen4_qsa_paged_source[] =
 #include "cuda/ptx_helpers.cu.inc"
 #include "cuda/qwen4_qsa_paged.cu.inc"
     ;
@@ -63,10 +63,12 @@ struct Qwen4QsaPagedWorkspace {
   size_t cap_scores_pre = 0;
   std::optional<array> scores_pre;    // [cap_scores_pre] float32
 
-  int cap_qt5 = 0;
-  std::optional<array> tile_blks;     // [cap_qt5, 152, 8] int32
-  std::optional<array> tile_cmask;    // [cap_qt5, 152, 5] uint32
-  std::optional<array> tile_counts;   // [cap_qt5] int32
+  size_t cap_tile_blks = 0;
+  size_t cap_tile_cmask = 0;
+  int cap_tile_counts = 0;
+  std::optional<array> tile_blks;     // [cap_tile_blks] int32 (>= qt * max_tiles * 8)
+  std::optional<array> tile_cmask;    // [cap_tile_cmask] uint32 (>= qt * max_tiles * qt_bq)
+  std::optional<array> tile_counts;   // [cap_tile_counts] int32 (>= qt)
 
   static constexpr size_t kMaxResidentDecodeBytes = 16ull * 1024ull * 1024ull;
 
@@ -124,7 +126,9 @@ struct Qwen4QsaPagedWorkspace {
     cap_scores_dec = 0;
     cap_part = 0;
     cap_scores_pre = 0;
-    cap_qt5 = 0;
+    cap_tile_blks = 0;
+    cap_tile_cmask = 0;
+    cap_tile_counts = 0;
   }
 
   void release_idle_locked() {
@@ -134,7 +138,9 @@ struct Qwen4QsaPagedWorkspace {
     tile_cmask.reset();
     tile_counts.reset();
     cap_scores_pre = 0;
-    cap_qt5 = 0;
+    cap_tile_blks = 0;
+    cap_tile_cmask = 0;
+    cap_tile_counts = 0;
 
     // Release prefill-sized row metadata (cap_q > 16) so decode stays compact.
     if (cap_q > 16) {
@@ -156,7 +162,9 @@ struct Qwen4QsaPagedWorkspace {
       size_t need_scores_dec,
       size_t need_part,
       size_t need_scores_pre,
-      int need_qt5,
+      size_t need_tile_blks,
+      size_t need_tile_cmask,
+      int need_tile_counts,
       cu::CommandEncoder& encoder) {
     const bool alloc_q =
         (Q_len > 0 &&
@@ -168,10 +176,15 @@ struct Qwen4QsaPagedWorkspace {
          (need_part > cap_part || !partial_o || !partial_m || !partial_l));
     const bool alloc_spre =
         (need_scores_pre > 0 && (need_scores_pre > cap_scores_pre || !scores_pre));
-    const bool alloc_qt5 =
-        (need_qt5 > 0 &&
-         (need_qt5 > cap_qt5 || !tile_blks || !tile_cmask || !tile_counts));
-    if (!alloc_q && !alloc_sdec && !alloc_part && !alloc_spre && !alloc_qt5) {
+    const bool alloc_tblks =
+        (need_tile_blks > 0 && (need_tile_blks > cap_tile_blks || !tile_blks));
+    const bool alloc_tcm =
+        (need_tile_cmask > 0 && (need_tile_cmask > cap_tile_cmask || !tile_cmask));
+    const bool alloc_tcnt =
+        (need_tile_counts > 0 &&
+         (need_tile_counts > cap_tile_counts || !tile_counts));
+    if (!alloc_q && !alloc_sdec && !alloc_part && !alloc_spre &&
+        !alloc_tblks && !alloc_tcm && !alloc_tcnt) {
       return;
     }
 
@@ -179,7 +192,9 @@ struct Qwen4QsaPagedWorkspace {
     size_t new_cap_sdec = cap_scores_dec;
     size_t new_cap_part = cap_part;
     size_t new_cap_spre = cap_scores_pre;
-    int new_cap_qt5 = cap_qt5;
+    size_t new_cap_tblks = cap_tile_blks;
+    size_t new_cap_tcm = cap_tile_cmask;
+    int new_cap_tcnt = cap_tile_counts;
 
     std::optional<array> new_block_ids, new_num_selected, new_row_is_dense;
     std::optional<array> new_scores_dec;
@@ -212,16 +227,24 @@ struct Qwen4QsaPagedWorkspace {
       new_scores_pre.emplace(
           alloc_persistent({static_cast<int>(new_cap_spre)}, float32, encoder));
     }
-    if (alloc_qt5) {
-      new_cap_qt5 = need_qt5 <= 128 ? 128
-          : (need_qt5 <= 512 ? 512
-          : (need_qt5 <= 1024 ? 1024
-          : (need_qt5 <= 2048 ? 2048 : ((need_qt5 + 255) / 256) * 256)));
+    if (alloc_tblks) {
+      new_cap_tblks = bucket_elems(need_tile_blks, 256 * 1024, 256 * 1024);
       new_tile_blks.emplace(
-          alloc_persistent({new_cap_qt5, 152, 8}, int32, encoder));
+          alloc_persistent({static_cast<int>(new_cap_tblks)}, int32, encoder));
+    }
+    if (alloc_tcm) {
+      new_cap_tcm = bucket_elems(need_tile_cmask, 256 * 1024, 256 * 1024);
       new_tile_cmask.emplace(
-          alloc_persistent({new_cap_qt5, 152, 5}, uint32, encoder));
-      new_tile_counts.emplace(alloc_persistent({new_cap_qt5}, int32, encoder));
+          alloc_persistent({static_cast<int>(new_cap_tcm)}, uint32, encoder));
+    }
+    if (alloc_tcnt) {
+      new_cap_tcnt = need_tile_counts <= 128 ? 128
+          : (need_tile_counts <= 512 ? 512
+          : (need_tile_counts <= 1024 ? 1024
+          : (need_tile_counts <= 2048
+                 ? 2048
+                 : ((need_tile_counts + 255) / 256) * 256)));
+      new_tile_counts.emplace(alloc_persistent({new_cap_tcnt}, int32, encoder));
     }
 
     auto retire = [&](std::optional<array>& opt) {
@@ -258,14 +281,20 @@ struct Qwen4QsaPagedWorkspace {
       scores_pre = std::move(new_scores_pre);
       cap_scores_pre = new_cap_spre;
     }
-    if (alloc_qt5) {
+    if (alloc_tblks) {
       retire(tile_blks);
-      retire(tile_cmask);
-      retire(tile_counts);
       tile_blks = std::move(new_tile_blks);
+      cap_tile_blks = new_cap_tblks;
+    }
+    if (alloc_tcm) {
+      retire(tile_cmask);
       tile_cmask = std::move(new_tile_cmask);
+      cap_tile_cmask = new_cap_tcm;
+    }
+    if (alloc_tcnt) {
+      retire(tile_counts);
       tile_counts = std::move(new_tile_counts);
-      cap_qt5 = new_cap_qt5;
+      cap_tile_counts = new_cap_tcnt;
     }
   }
 };
@@ -518,7 +547,7 @@ class Qwen4PagedQkNormRopeKvWriteCuda final : public Primitive {
 };
 
 // ============================================================================
-// 2. Paged QSA Prefill (Dense FlashAttention-2 + Sparse TC Indexer/qtiled5)
+// 2. Paged QSA Prefill (Dense FlashAttention-2 + Sparse TC Indexer/qtiled)
 // ============================================================================
 class Qwen4PagedQsaPrefillCuda final : public UnaryPrimitive {
  public:
@@ -620,8 +649,17 @@ class Qwen4PagedQsaPrefillCuda final : public UnaryPrimitive {
     if (q_chunk > Q_len) q_chunk = Q_len;
     const size_t need_scores_pre =
         static_cast<size_t>(q_chunk) * static_cast<size_t>(std::max(8, full_stride));
-    const bool use_qtiled5 = (gqa == 12);
-    const int qt5 = use_qtiled5 ? ((Q_len + 4) / 5) : 0;
+    const bool use_qtiled = (gqa == 12 || gqa == 8);
+    const int qt_bq = (gqa == 8) ? 8 : 5;
+    const int max_tiles = (gqa == 8) ? 192 : 152;
+    const int qt_count = use_qtiled ? ((Q_len + qt_bq - 1) / qt_bq) : 0;
+    const size_t need_tile_blks = use_qtiled
+        ? (static_cast<size_t>(qt_count) * static_cast<size_t>(max_tiles) * 8ull)
+        : 0;
+    const size_t need_tile_cmask = use_qtiled
+        ? (static_cast<size_t>(qt_count) * static_cast<size_t>(max_tiles) *
+           static_cast<size_t>(qt_bq))
+        : 0;
 
     auto& ws = get_qsa_paged_workspace(
         encoder.device().cuda_device(), stream().index);
@@ -634,12 +672,14 @@ class Qwen4PagedQsaPrefillCuda final : public UnaryPrimitive {
     std::optional<array> tile_counts_ref;
     {
       std::lock_guard<std::mutex> lk(ws.mu);
-      ws.ensure_locked(Q_len, 0, 0, need_scores_pre, qt5, encoder);
+      ws.ensure_locked(
+          Q_len, 0, 0, need_scores_pre, need_tile_blks, need_tile_cmask,
+          qt_count, encoder);
       my_gen = ++ws.use_gen;
       block_ids_ref = ws.block_ids;
       num_selected_ref = ws.num_selected;
       scores_pre_ref = ws.scores_pre;
-      if (qt5 > 0) {
+      if (qt_count > 0) {
         tile_blks_ref = ws.tile_blks;
         tile_cmask_ref = ws.tile_cmask;
         tile_counts_ref = ws.tile_counts;
@@ -714,11 +754,22 @@ class Qwen4PagedQsaPrefillCuda final : public UnaryPrimitive {
           k_topk, dim3(q_cnt, 1, 1), dim3(256, 1, 1), {}, 0, targs.args());
     }
 
-    if (use_qtiled5) {
-      constexpr int kMaxTiles = 152;
+    if (use_qtiled) {
       const array& tile_blks = *tile_blks_ref;
       const array& tile_cmask = *tile_cmask_ref;
       const array& tile_counts = *tile_counts_ref;
+      const char* pm_entry = (gqa == 8)
+          ? "qwen4_qsa_paged_premerge_bq_cuda<8, 192>"
+          : "qwen4_qsa_paged_premerge_bq_cuda<5, 152>";
+      const char* qt_entry = (gqa == 8)
+          ? "qwen4_qsa_paged_sdpa_prefill_qtiled_cuda<8, 8>"
+          : "qwen4_qsa_paged_sdpa_prefill_qtiled_cuda<12, 5>";
+      const char* ind_entry = (gqa == 8)
+          ? "qwen4_qsa_paged_sdpa_prefill_indep4w_cuda<4, 8>"
+          : "qwen4_qsa_paged_sdpa_prefill_indep4w_cuda<4, 12>";
+      const int qt_br = gqa * qt_bq;
+      const int qt_smem_bytes =
+          (qt_br * 128 + 2 * 32 * 256) * static_cast<int>(sizeof(uint16_t));
 
       encoder.set_input_array(block_ids);
       encoder.set_input_array(num_selected);
@@ -726,8 +777,7 @@ class Qwen4PagedQsaPrefillCuda final : public UnaryPrimitive {
       encoder.set_output_array(tile_cmask);
       encoder.set_output_array(tile_counts);
       auto k_pm = cu::jit_kernel(
-          encoder.device(), qwen4_qsa_paged_source,
-          "qwen4_qsa_paged_premerge_bq5_cuda");
+          encoder.device(), qwen4_qsa_paged_source, pm_entry);
       cu::KernelArgs pargs;
       pargs.append(block_ids);
       pargs.append(num_selected);
@@ -736,9 +786,9 @@ class Qwen4PagedQsaPrefillCuda final : public UnaryPrimitive {
       pargs.append(tile_counts);
       pargs.append<int32_t>(Q_len);
       pargs.append<int32_t>(top_k_blocks_);
-      pargs.append<int32_t>(kMaxTiles);
+      pargs.append<int32_t>(max_tiles);
       encoder.add_kernel_node_raw(
-          k_pm, dim3(qt5, 1, 1), dim3(256, 1, 1), {}, 0, pargs.args());
+          k_pm, dim3(qt_count, 1, 1), dim3(256, 1, 1), {}, 0, pargs.args());
 
       encoder.set_input_array(q);
       encoder.set_input_array(k_pool);
@@ -749,8 +799,8 @@ class Qwen4PagedQsaPrefillCuda final : public UnaryPrimitive {
       encoder.set_input_array(tile_counts);
       encoder.set_output_array(out);
       auto k_qt = cu::jit_kernel(
-          encoder.device(), qwen4_qsa_paged_source,
-          "qwen4_qsa_paged_sdpa_prefill_qtiled5_cuda");
+          encoder.device(), qwen4_qsa_paged_source, qt_entry);
+      ensure_dynamic_smem(k_qt, qt_smem_bytes);
       cu::KernelArgs qargs;
       qargs.append(q);
       qargs.append(k_pool);
@@ -765,12 +815,13 @@ class Qwen4PagedQsaPrefillCuda final : public UnaryPrimitive {
       qargs.append<int32_t>(K_len);
       qargs.append<int32_t>(base_pos_);
       qargs.append<int32_t>(eff_nb);
-      qargs.append<int32_t>(kMaxTiles);
+      qargs.append<int32_t>(max_tiles);
       qargs.append<int32_t>(max_pages);
       qargs.append<int32_t>(num_pool_blocks);
       qargs.append<float>(scale_log2);
       encoder.add_kernel_node_raw(
-          k_qt, dim3(qt5, Hkv, 1), dim3(128, 1, 1), {}, 0, qargs.args());
+          k_qt, dim3(qt_count, Hkv, 1), dim3(128, 1, 1), {},
+          static_cast<uint32_t>(qt_smem_bytes), qargs.args());
 
       encoder.set_input_array(q);
       encoder.set_input_array(k_pool);
@@ -787,8 +838,7 @@ class Qwen4PagedQsaPrefillCuda final : public UnaryPrimitive {
       encoder.set_output_array(tile_cmask);
       encoder.set_output_array(tile_counts);
       auto k_ind = cu::jit_kernel(
-          encoder.device(), qwen4_qsa_paged_source,
-          "qwen4_qsa_paged_sdpa_prefill_indep4w_cuda<4, 12>");
+          encoder.device(), qwen4_qsa_paged_source, ind_entry);
       cu::KernelArgs iargs;
       iargs.append(q);
       iargs.append(k_pool);
@@ -808,15 +858,17 @@ class Qwen4PagedQsaPrefillCuda final : public UnaryPrimitive {
       iargs.append<int32_t>(max_pages);
       iargs.append<int32_t>(num_pool_blocks);
       iargs.append<float>(scale_log2);
+      iargs.append<int32_t>(qt_bq);
       encoder.add_kernel_node_raw(
           k_ind, dim3((Q_len + 3) / 4, Hkv, 1), dim3(128, 1, 1), {}, 0,
           iargs.args());
     } else {
-      const bool gqa_le12 = (gqa <= 12);
-      const int bq = gqa_le12 ? 4 : 3;
-      const char* entry = gqa_le12
-          ? "qwen4_qsa_paged_sdpa_prefill_indep4w_cuda<4, 12>"
-          : "qwen4_qsa_paged_sdpa_prefill_indep4w_cuda<3, 16>";
+      const int bq = (gqa <= 12) ? 4 : 3;
+      const char* entry = (gqa <= 8)
+          ? "qwen4_qsa_paged_sdpa_prefill_indep4w_cuda<4, 8>"
+          : (gqa <= 12
+                 ? "qwen4_qsa_paged_sdpa_prefill_indep4w_cuda<4, 12>"
+                 : "qwen4_qsa_paged_sdpa_prefill_indep4w_cuda<3, 16>");
       encoder.set_input_array(q);
       encoder.set_input_array(k_pool);
       encoder.set_input_array(v_pool);
@@ -849,6 +901,7 @@ class Qwen4PagedQsaPrefillCuda final : public UnaryPrimitive {
       iargs.append<int32_t>(max_pages);
       iargs.append<int32_t>(num_pool_blocks);
       iargs.append<float>(scale_log2);
+      iargs.append<int32_t>(1);
       encoder.add_kernel_node_raw(
           k_ind, dim3((Q_len + bq - 1) / bq, Hkv, 1), dim3(bq * 32, 1, 1), {},
           0, iargs.args());
@@ -1051,7 +1104,8 @@ class Qwen4PagedQsaAttentionBatchCuda final : public UnaryPrimitive {
       bool schedule_release = false;
       {
         std::lock_guard<std::mutex> lk(ws.mu);
-        ws.ensure_locked(need_q, need_scores_dec, need_part, 0, 0, encoder);
+        ws.ensure_locked(
+            need_q, need_scores_dec, need_part, 0, 0, 0, 0, encoder);
         my_gen = ++ws.use_gen;
         if (need_q > 0) {
           block_ids_ref = ws.block_ids;

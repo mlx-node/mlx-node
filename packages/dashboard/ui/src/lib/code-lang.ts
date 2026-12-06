@@ -227,6 +227,12 @@ function isBreakCode(code: number): boolean {
  * A word that runs into any other character (`main.py`, `py/x`, `"python"`) names none.
  */
 export function codeLanguage(info: unknown): CodeLang | undefined {
+  const word = fenceWord(info);
+  return word === undefined ? undefined : ALIASES.get(word);
+}
+
+/** The lower-case first word of a fence's info text, read as {@link codeLanguage} reads it, or undefined. */
+export function fenceWord(info: unknown): string | undefined {
   if (typeof info !== 'string') return undefined;
   const end = info.length;
   let at = 0;
@@ -243,7 +249,7 @@ export function codeLanguage(info: unknown): CodeLang | undefined {
   }
   if (at === start) return undefined;
   if (at < end && !isSpaceCode(info.charCodeAt(at)) && !isBreakCode(info.charCodeAt(at))) return undefined;
-  return ALIASES.get(info.slice(start, at).toLowerCase());
+  return info.slice(start, at).toLowerCase();
 }
 
 /** What names a code block for assistive tech and its copy button: "Python code", or "code". */

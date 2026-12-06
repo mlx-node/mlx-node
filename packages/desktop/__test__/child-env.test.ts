@@ -42,15 +42,18 @@ describe('sidecarEnvOverrides', () => {
     expect(sidecarEnvOverrides({ nativeAddon: ADDON, modelsDir: '/models' }).MLX_MODELS_DIR).toBe('/models');
   });
 
-  it('points packaged Windows children at the bundled DLLs and NVRTC headers', () => {
+  it('points packaged Windows children at the bundled DLLs and the NVRTC headers folder', () => {
     const env = sidecarEnvOverrides({
       nativeAddon: 'C:\\app\\resources\\native\\mlx-core.win32-arm64-msvc.node',
       nativeRuntimeDir: 'C:\\app\\resources\\native',
+      nvrtcHeadersDir: 'C:\\Users\\x\\.cache\\mlx-node\\nvrtc-headers',
       modelsDir: null,
       baseEnv: { Path: 'C:\\Windows\\system32' },
     });
-    expect(env.CUDA_HOME).toBe('C:\\app\\resources\\native');
-    expect(env.CUDA_PATH).toBe('C:\\app\\resources\\native');
+    // The addon installs NVRTC's headers there and sets CUDA_HOME itself.
+    expect(env.MLX_NVRTC_HEADERS_DIR).toBe('C:\\Users\\x\\.cache\\mlx-node\\nvrtc-headers');
+    expect(env).not.toHaveProperty('CUDA_HOME');
+    expect(env).not.toHaveProperty('CUDA_PATH');
     expect(env.Path).toBe('C:\\app\\resources\\native;C:\\Windows\\system32');
     expect(env).not.toHaveProperty('PATH');
     expect(env.MLX_CUDA_USE_CUDNN_SDPA).toBe('0');
@@ -158,6 +161,7 @@ describe('the addon path the app will actually use', () => {
         resourcesPath: '/Applications/mlx-node.app/Contents/Resources',
         packaged,
         userData: '/Users/x/Library/Application Support/mlx-node',
+        home: '/Users/x',
       });
       const env = sidecarEnvOverrides({ nativeAddon: paths.nativeAddon, modelsDir: null });
       expect(extname(env.NAPI_RS_NATIVE_LIBRARY_PATH), `packaged=${packaged}`).toBe('.node');

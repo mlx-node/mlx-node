@@ -923,3 +923,523 @@ fn step6a_prefill_4096_caps() {
         assert!(raw.is_null());
     }
 }
+
+#[test]
+fn gdn_verify_batch_deferred_lanes_zero_ulp_parity_and_rollback_safety() {
+    use mlx_core::kernels::qwen4::metal as km;
+    if !mlx_core::accelerator::host_has_metal()
+        || !mlx_core::engine::persistence::compiled_forward_backend_available()
+    {
+        return;
+    }
+    let mk_bf16 = |shape: &[i64], seed: u64, scale: f32| -> MxArray {
+        let n = shape.iter().product::<i64>() as usize;
+        let arr = MxArray::from_float32(&det_f32(n, seed, scale), shape)
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+        arr.eval();
+        arr
+    };
+    let mk_f32 = |shape: &[i64], seed: u64, scale: f32| -> MxArray {
+        let n = shape.iter().product::<i64>() as usize;
+        let arr = MxArray::from_float32(&det_f32(n, seed, scale), shape).unwrap();
+        arr.eval();
+        arr
+    };
+    let assert_f32_bits_eq = |got: &MxArray, exp: &MxArray, label: &str| {
+        let g: Vec<u32> = got
+            .to_float32()
+            .unwrap()
+            .iter()
+            .map(|v| v.to_bits())
+            .collect();
+        let e: Vec<u32> = exp
+            .to_float32()
+            .unwrap()
+            .iter()
+            .map(|v| v.to_bits())
+            .collect();
+        assert_eq!(g, e, "{label}: FP32 bit mismatch");
+    };
+    let assert_bf16_bits_eq = |got: &MxArray, exp: &MxArray, label: &str| {
+        assert_eq!(
+            got.to_uint16_native().unwrap(),
+            exp.to_uint16_native().unwrap(),
+            "{label}: BF16 bit mismatch"
+        );
+    };
+
+    // Part A: B=1..=4 across (16,48) kc=4, (16,32) kc=4, and (16,48) kc=3 (scalar conv1d).
+    let configs: &[(i64, i64, i64, bool)] =
+        &[(16, 48, 4, true), (16, 32, 4, false), (16, 48, 3, true)];
+    let lane_row_counts = [4i32, 5, 3, 6];
+    let lane_prev_counts = [5i32, 4, 6, 5];
+    let lane_prev_masks = [0b10101u32, 0u32, 0b1011u32, 0b1111u32];
+
+    for &(hk, hv, kc, tiled) in configs {
+        let hist_len = kc - 1;
+        let width = (2 * hk + hv) * 128;
+        let v_width = hv * 128;
+        let conv_w = mk_f32(&[width, kc], 101 + hk as u64 + kc as u64, 0.2);
+        let scale = mk_f32(&[hv], 102 + hv as u64, 0.15);
+        let dt = mk_f32(&[hv], 103 + hv as u64, 0.2);
+        let norm_w = mk_f32(&[128], 104, 0.5);
+        let eps = 1e-6;
+
+        for num_lanes in 1..=4usize {
+            let mut roffs = Vec::with_capacity(num_lanes + 1);
+            let mut proffs_full = Vec::with_capacity(num_lanes + 1);
+            let mut proffs_start = Vec::with_capacity(num_lanes);
+            let mut pmasks = Vec::with_capacity(num_lanes);
+            roffs.push(0i32);
+            proffs_full.push(0i32);
+            let mut r_cur = 0i32;
+            let mut p_cur = 0i32;
+            for l in 0..num_lanes {
+                r_cur += lane_row_counts[l];
+                roffs.push(r_cur);
+                let m = lane_prev_masks[l];
+                pmasks.push(m);
+                proffs_start.push(if m != 0 { p_cur } else { 0 });
+                if m != 0 {
+                    p_cur += lane_prev_counts[l];
+                }
+                proffs_full.push(p_cur);
+            }
+            let t_tot = r_cur as i64;
+            let p_tot = p_cur.max(1) as i64;
+
+            let qkv = mk_bf16(&[1, t_tot, width], 200 + num_lanes as u64, 0.35);
+            let z = mk_bf16(&[1, t_tot, v_width], 210 + num_lanes as u64, 0.35);
+            let a = mk_bf16(&[1, t_tot, hv], 220 + num_lanes as u64, 0.25);
+            let b = mk_bf16(&[1, t_tot, hv], 230 + num_lanes as u64, 0.25);
+            let conv_in = mk_bf16(&[num_lanes as i64, hist_len, width], 240, 0.3);
+            let prev_qkv = mk_bf16(&[p_tot, width], 250, 0.3);
+            let prev_k = mk_bf16(&[p_tot, hk, 128], 260, 0.3);
+            let prev_v = mk_bf16(&[p_tot, hv, 128], 270, 0.3);
+            let prev_g = mk_f32(&[p_tot, hv], 280, 0.2);
+            let prev_beta = mk_f32(&[p_tot, hv], 290, 0.3);
+
+            let states_in: Vec<MxArray> = (0..num_lanes)
+                .map(|l| mk_f32(&[1, hv, 128, 128], 300 + l as u64 * 17, 0.25))
+                .collect();
+            let state_in_snapshots: Vec<Vec<u32>> = states_in
+                .iter()
+                .map(|s| {
+                    s.to_float32()
+                        .unwrap()
+                        .iter()
+                        .map(|v| v.to_bits())
+                        .collect()
+                })
+                .collect();
+            let state_batch = if num_lanes == 1 {
+                states_in[0].clone()
+            } else {
+                MxArray::concatenate_many(states_in.iter().collect(), Some(0)).unwrap()
+            };
+            let roff_arr = MxArray::from_int32(&roffs, &[roffs.len() as i64]).unwrap();
+            let proff_arr = MxArray::from_int32(&proffs_full, &[proffs_full.len() as i64]).unwrap();
+            let pmask_arr = MxArray::from_uint32(&pmasks, &[pmasks.len() as i64]).unwrap();
+
+            let ref_res = km::gdn_verify_batch_deferred(
+                &qkv,
+                &z,
+                &a,
+                &b,
+                &conv_w,
+                &scale,
+                &dt,
+                &norm_w,
+                &state_batch,
+                &conv_in,
+                &prev_qkv,
+                &prev_k,
+                &prev_v,
+                &prev_g,
+                &prev_beta,
+                &roff_arr,
+                &proff_arr,
+                &pmask_arr,
+                eps,
+                tiled,
+            )
+            .unwrap()
+            .expect("reference gdn_verify_batch_deferred must succeed");
+
+            let state_refs: Vec<&MxArray> = states_in.iter().collect();
+            let cin_idx: Vec<u32> = (0..num_lanes as u32).collect();
+            let got_res = km::gdn_verify_batch_deferred_lanes(
+                &qkv,
+                &z,
+                &a,
+                &b,
+                &conv_w,
+                &scale,
+                &dt,
+                &norm_w,
+                &state_refs,
+                &conv_in,
+                &prev_qkv,
+                &prev_k,
+                &prev_v,
+                &prev_g,
+                &prev_beta,
+                &roffs,
+                &proffs_start,
+                &pmasks,
+                &cin_idx,
+                eps,
+                tiled,
+            )
+            .unwrap()
+            .expect("gdn_verify_batch_deferred_lanes must succeed");
+
+            let tag = format!("hk={hk} hv={hv} kc={kc} tiled={tiled} B={num_lanes}");
+            assert_bf16_bits_eq(&got_res.out, &ref_res.out, &format!("{tag} out"));
+            assert_bf16_bits_eq(&got_res.conv_out, &ref_res.conv_out, &format!("{tag} conv"));
+            assert_bf16_bits_eq(&got_res.k_tape, &ref_res.k_tape, &format!("{tag} k_tape"));
+            assert_bf16_bits_eq(&got_res.v_tape, &ref_res.v_tape, &format!("{tag} v_tape"));
+            assert_f32_bits_eq(&got_res.g_tape, &ref_res.g_tape, &format!("{tag} g_tape"));
+            assert_f32_bits_eq(
+                &got_res.beta_tape,
+                &ref_res.beta_tape,
+                &format!("{tag} beta_tape"),
+            );
+            assert_eq!(got_res.state_outs.len(), num_lanes);
+            for l in 0..num_lanes {
+                let ref_s_l = ref_res
+                    .state_out
+                    .slice_axis(0, l as i64, l as i64 + 1)
+                    .unwrap();
+                assert_f32_bits_eq(
+                    &got_res.state_outs[l],
+                    &ref_s_l,
+                    &format!("{tag} state_out[{l}]"),
+                );
+                if pmasks[l] == 0 {
+                    // Inactive lane aliased state_out must preserve exact input bits.
+                    let got_bits: Vec<u32> = got_res.state_outs[l]
+                        .to_float32()
+                        .unwrap()
+                        .iter()
+                        .map(|v| v.to_bits())
+                        .collect();
+                    assert_eq!(
+                        got_bits, state_in_snapshots[l],
+                        "{tag}: inactive lane {l} state_out diverged from state_in"
+                    );
+                }
+                // Rollback safety: every input state_in buffer must remain completely untouched.
+                let after_bits: Vec<u32> = states_in[l]
+                    .to_float32()
+                    .unwrap()
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect();
+                assert_eq!(
+                    after_bits, state_in_snapshots[l],
+                    "{tag}: state_in[{l}] mutated in place (rollback unsafe)"
+                );
+            }
+        }
+    }
+
+    // Part B: Lane reorder & drop with indirect `conv_in_lane_idx = [2, 0, 3]`
+    // and non-contiguous shared prior-wave `prev_*` offsets `[8, 0, 12]`.
+    let (hk, hv, kc) = (16i64, 48i64, 4i64);
+    let hist_len = kc - 1;
+    let width = (2 * hk + hv) * 128;
+    let v_width = hv * 128;
+    let conv_w = mk_f32(&[width, kc], 501, 0.2);
+    let scale = mk_f32(&[hv], 502, 0.15);
+    let dt = mk_f32(&[hv], 503, 0.2);
+    let norm_w = mk_f32(&[128], 504, 0.5);
+    let shared_conv_in = mk_bf16(&[4, hist_len, width], 505, 0.3);
+    let shared_prev_qkv = mk_bf16(&[16, width], 506, 0.3);
+    let shared_prev_k = mk_bf16(&[16, hk, 128], 507, 0.3);
+    let shared_prev_v = mk_bf16(&[16, hv, 128], 508, 0.3);
+    let shared_prev_g = mk_f32(&[16, hv], 509, 0.2);
+    let shared_prev_beta = mk_f32(&[16, hv], 510, 0.3);
+
+    let roffs = [0i32, 3, 7, 11];
+    let t_tot = 11i64;
+    let qkv = mk_bf16(&[1, t_tot, width], 511, 0.35);
+    let z = mk_bf16(&[1, t_tot, v_width], 512, 0.35);
+    let a = mk_bf16(&[1, t_tot, hv], 513, 0.25);
+    let b = mk_bf16(&[1, t_tot, hv], 514, 0.25);
+    let states_in: Vec<MxArray> = (0..3)
+        .map(|l| mk_f32(&[1, hv, 128, 128], 520 + l as u64, 0.25))
+        .collect();
+    let state_refs: Vec<&MxArray> = states_in.iter().collect();
+    let cin_idx = [2u32, 0u32, 3u32];
+    let pmasks = [0b1101u32, 0u32, 0b101u32];
+    let shared_proffs = [8i32, 0i32, 12i32];
+
+    let got = km::gdn_verify_batch_deferred_lanes(
+        &qkv,
+        &z,
+        &a,
+        &b,
+        &conv_w,
+        &scale,
+        &dt,
+        &norm_w,
+        &state_refs,
+        &shared_conv_in,
+        &shared_prev_qkv,
+        &shared_prev_k,
+        &shared_prev_v,
+        &shared_prev_g,
+        &shared_prev_beta,
+        &roffs,
+        &shared_proffs,
+        &pmasks,
+        &cin_idx,
+        1e-6,
+        true,
+    )
+    .unwrap()
+    .expect("reordered/dropped lanes call must succeed");
+
+    // Explicitly gather/pack reference inputs matching the exact reorder/drop.
+    let gather_conv = MxArray::concatenate_many(
+        vec![
+            &shared_conv_in.slice_axis(0, 2, 3).unwrap(),
+            &shared_conv_in.slice_axis(0, 0, 1).unwrap(),
+            &shared_conv_in.slice_axis(0, 3, 4).unwrap(),
+        ],
+        Some(0),
+    )
+    .unwrap();
+    let pack2 = |arr: &MxArray| -> MxArray {
+        let p0 = arr.slice_axis(0, 8, 12).unwrap();
+        let p2 = arr.slice_axis(0, 12, 16).unwrap();
+        MxArray::concatenate_many(vec![&p0, &p2], Some(0)).unwrap()
+    };
+    let ref_state_batch = MxArray::concatenate_many(state_refs, Some(0)).unwrap();
+    let ref_res = km::gdn_verify_batch_deferred(
+        &qkv,
+        &z,
+        &a,
+        &b,
+        &conv_w,
+        &scale,
+        &dt,
+        &norm_w,
+        &ref_state_batch,
+        &gather_conv,
+        &pack2(&shared_prev_qkv),
+        &pack2(&shared_prev_k),
+        &pack2(&shared_prev_v),
+        &pack2(&shared_prev_g),
+        &pack2(&shared_prev_beta),
+        &MxArray::from_int32(&roffs, &[4]).unwrap(),
+        &MxArray::from_int32(&[0, 4, 4, 8], &[4]).unwrap(),
+        &MxArray::from_uint32(&pmasks, &[3]).unwrap(),
+        1e-6,
+        true,
+    )
+    .unwrap()
+    .expect("reference packed call must succeed");
+
+    assert_bf16_bits_eq(&got.out, &ref_res.out, "reorder/drop out");
+    assert_bf16_bits_eq(&got.conv_out, &ref_res.conv_out, "reorder/drop conv_out");
+    assert_bf16_bits_eq(&got.k_tape, &ref_res.k_tape, "reorder/drop k_tape");
+    assert_bf16_bits_eq(&got.v_tape, &ref_res.v_tape, "reorder/drop v_tape");
+    assert_f32_bits_eq(&got.g_tape, &ref_res.g_tape, "reorder/drop g_tape");
+    assert_f32_bits_eq(&got.beta_tape, &ref_res.beta_tape, "reorder/drop beta_tape");
+    for (l, got_s) in got.state_outs.iter().enumerate().take(3) {
+        let ref_s = ref_res
+            .state_out
+            .slice_axis(0, l as i64, l as i64 + 1)
+            .unwrap();
+        assert_f32_bits_eq(got_s, &ref_s, &format!("reorder/drop s[{l}]"));
+    }
+}
+
+#[test]
+fn paged_indexer_balanced_inline_nax_tiles_multi_lane_parity() {
+    use mlx_core::kernels::qwen4::metal as km;
+    if !mlx_core::accelerator::host_has_metal()
+        || !mlx_core::engine::persistence::compiled_forward_backend_available()
+    {
+        return;
+    }
+    let heads = 4usize;
+    let dim = 128usize;
+    let topk = 64usize;
+    let rows_per_page = 8usize;
+    let scale = 1.0f32 / (dim as f32).sqrt();
+
+    // 4-lane paged index pool with distinct non-identity block_tables per lane.
+    let max_pages = 40usize; // 320 blocks per lane
+    let num_pages = 200usize;
+    let plane_raw = MxArray::from_float32(
+        &det_f32(num_pages * rows_per_page * dim, 801, 0.5),
+        &[num_pages as i64, rows_per_page as i64, dim as i64],
+    )
+    .unwrap()
+    .astype(DType::BFloat16)
+    .unwrap();
+    let plane_f32 = plane_raw.to_float32().unwrap().to_vec();
+
+    let mut bt_vals = vec![0i32; 4 * max_pages];
+    for lane in 0..4usize {
+        for p in 0..max_pages {
+            bt_vals[lane * max_pages + p] = ((lane * 47 + p * 13 + 7) % num_pages) as i32;
+        }
+    }
+    let bt = MxArray::from_int32(&bt_vals, &[4, max_pages as i64]).unwrap();
+
+    let cpu_select_row = |lane: usize, q_row: &[f32], nb: usize| -> (Vec<i32>, Vec<f32>) {
+        let lane_bt = &bt_vals[lane * max_pages..(lane + 1) * max_pages];
+        let mut scored: Vec<(f32, i32)> = (0..nb)
+            .map(|blk| {
+                let phys = lane_bt[blk / rows_per_page] as usize;
+                let slot = blk % rows_per_page;
+                let k_off = (phys * rows_per_page + slot) * dim;
+                let k = &plane_f32[k_off..k_off + dim];
+                let mut s = 0.0f32;
+                for h in 0..heads {
+                    let q = &q_row[h * dim..(h + 1) * dim];
+                    let mut dot = 0.0f32;
+                    for d in 0..dim {
+                        dot += q[d] * k[d];
+                    }
+                    if dot > 0.0 {
+                        s += dot;
+                    }
+                }
+                (s * scale, blk as i32)
+            })
+            .collect();
+        let all_scores: Vec<f32> = scored.iter().map(|&(s, _)| s).collect();
+        scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let mut top: Vec<i32> = scored.into_iter().take(topk).map(|(_, id)| id).collect();
+        top.sort_unstable();
+        (top, all_scores)
+    };
+
+    let lane_base_nb = [140i32, 210, 175, 240];
+    let layouts: &[(&str, &[usize])] = &[
+        ("4x4", &[4, 4, 4, 4]),
+        ("6+5+5", &[6, 5, 5]),
+        ("6+6", &[6, 6]),
+        ("9", &[9]),
+        ("1x4", &[1, 1, 1, 1]),
+    ];
+
+    for (case_idx, &(label, lane_counts)) in layouts.iter().enumerate() {
+        let mut r2l_vals = Vec::new();
+        let mut nb_vals = Vec::new();
+        for (l, &cnt) in lane_counts.iter().enumerate() {
+            for j in 0..cnt {
+                r2l_vals.push(l as i32);
+                nb_vals.push(lane_base_nb[l] + j as i32);
+            }
+        }
+        let total_rows = r2l_vals.len();
+        let max_nb = *nb_vals.iter().max().unwrap() as usize;
+        let iq = MxArray::from_float32(
+            &det_f32(total_rows * heads * dim, 900 + case_idx as u64 * 37, 0.5),
+            &[total_rows as i64, heads as i64, dim as i64],
+        )
+        .unwrap()
+        .astype(DType::BFloat16)
+        .unwrap();
+        let r2l = MxArray::from_int32(&r2l_vals, &[total_rows as i64]).unwrap();
+        let nb_arr = MxArray::from_int32(&nb_vals, &[total_rows as i64]).unwrap();
+
+        let sel = km::paged_indexer_select(&iq, &plane_raw, &bt, &r2l, &nb_arr, topk, max_nb)
+            .unwrap()
+            .expect("paged_indexer_select must succeed on Metal");
+        let got_all = sel.to_int32().unwrap().to_vec();
+        let iq_f32 = iq.to_float32().unwrap().to_vec();
+
+        for r in 0..total_rows {
+            let row_ids = &got_all[r * topk..(r + 1) * topk];
+            let row_nb = nb_vals[r];
+            for j in 0..topk {
+                assert!(
+                    row_ids[j] >= 0 && row_ids[j] < row_nb,
+                    "{label} row={r} j={j}: id {} out of [0, {row_nb})",
+                    row_ids[j]
+                );
+                if j > 0 {
+                    assert!(
+                        row_ids[j] > row_ids[j - 1],
+                        "{label} row={r} j={j}: not strictly ascending ({} <= {})",
+                        row_ids[j],
+                        row_ids[j - 1]
+                    );
+                }
+            }
+            let q_row = &iq_f32[r * heads * dim..(r + 1) * heads * dim];
+            let (ref_ids, all_scores) =
+                cpu_select_row(r2l_vals[r] as usize, q_row, row_nb as usize);
+            let got_sum: f64 = row_ids
+                .iter()
+                .map(|&id| all_scores[id as usize] as f64)
+                .sum();
+            let ref_sum: f64 = ref_ids
+                .iter()
+                .map(|&id| all_scores[id as usize] as f64)
+                .sum();
+            let rel = ((got_sum - ref_sum).abs() / ref_sum.abs().max(1e-6)) as f32;
+            assert!(
+                rel < 1e-4,
+                "{label} row={r}: topk score sum mismatch got={got_sum} ref={ref_sum} rel={rel}"
+            );
+        }
+    }
+}
+
+#[test]
+fn safetensors_skip_indexer_q_proj_when_not_sparse_parity() {
+    let fixture = mlx_core_tests::fixture("qwen4-exp/bf16");
+    let raw_config: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(fixture.join("config.json")).unwrap()).unwrap();
+    let c = mlx_core::models::qwen4_exp::config::Config::parse(&raw_config).unwrap();
+    let mut store =
+        mlx_core::models::qwen4_exp::weights::Store::open_fixture(&fixture, None).unwrap();
+    store.prepare_fixture_hot().unwrap();
+    let mut decoder = Decoder::new(c, store).unwrap();
+    assert!(!decoder.gguf(), "bf16 fixture must be safetensors");
+    let qsa_layer = (0..decoder.config.num_hidden_layers)
+        .find(|&i| !decoder.config.linear(i))
+        .expect("fixture must contain at least one QSA layer");
+    let h = decoder.config.hidden_size as i64;
+    let t = decoder.config.indexer_budget.clamp(1, 4);
+    let x = MxArray::from_float32(&det_f32(t * h as usize, 913, 0.3), &[1, t as i64, h])
+        .unwrap()
+        .astype(DType::BFloat16)
+        .unwrap();
+
+    let proj_skip = decoder.attention_projections(&x, qsa_layer).unwrap();
+    assert_eq!(
+        proj_skip.iq.shape_at(2).unwrap(),
+        0,
+        "safetensors iq must be empty when !need_indexer_q"
+    );
+    let proj_full = decoder
+        .attention_projections_with_indexer_q(&x, qsa_layer, true)
+        .unwrap();
+    assert_eq!(
+        proj_full.iq.shape_at(2).unwrap(),
+        (decoder.config.indexer_n_heads * decoder.config.indexer_head_dim) as i64
+    );
+    let got_ik = proj_skip.ik.to_float32().unwrap();
+    let want_ik = proj_full.ik.to_float32().unwrap();
+    assert_eq!(got_ik.len(), want_ik.len());
+    let max_diff = got_ik
+        .iter()
+        .zip(want_ik.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_diff <= 1e-3,
+        "safetensors K-only slice mismatch vs full index_qk_proj: max_diff={max_diff}"
+    );
+}

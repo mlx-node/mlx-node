@@ -305,8 +305,113 @@ pub(crate) fn hc_down_act_cuda(
     Ok(Some((down, inj)))
 }
 
-/// Fused mHC v2 `up_proj` (`[10240, 320]` Q8_0Bias) + `sigmoid` + 4-stream weighted mix
-/// -> `[.., 2560]` BF16 (`M >= 1`).
+/// Fused mHC v2 `down_proj` (`[rank, W]` dense BF16) + `0.25x` + `SiLU` + optional
+/// `inject_proj` (`[4, W]` BF16/FP16/FP32) + `0.25x` + `2*sigmoid` on CUDA.
+/// Supports both `(H=2048, W=8192, rank=256)` and `(H=2560, W=10240, rank=320)`
+/// across all `M >= 1` (`M == 1` streaming u4, `M >= 2` BF16 TC MMA).
+#[inline]
+#[allow(dead_code)]
+pub(crate) fn hc_down_act_bf16_cuda(
+    normed: &MxArray,
+    w_down: &MxArray,
+    inject: Qwen4HcInjectWeight<'_>,
+) -> Result<Option<(MxArray, Option<MxArray>)>> {
+    if active_backend() != ActiveBackend::CudaGpu {
+        return Ok(None);
+    }
+    let (w_inj, inj_mode) = match inject {
+        Qwen4HcInjectWeight::None => (std::ptr::null_mut(), 0),
+        Qwen4HcInjectWeight::Q8_0Bias { .. } => return Ok(None),
+        Qwen4HcInjectWeight::DenseBf16(w) => (w.as_raw_ptr(), 2),
+        Qwen4HcInjectWeight::DenseFp16(w) => (w.as_raw_ptr(), 3),
+        Qwen4HcInjectWeight::DenseFp32(w) => (w.as_raw_ptr(), 4),
+    };
+    let mut out_down: *mut sys::mlx_array = std::ptr::null_mut();
+    let mut out_inj: *mut sys::mlx_array = std::ptr::null_mut();
+    let out_inj_ptr = if inj_mode != 0 {
+        &mut out_inj as *mut *mut sys::mlx_array
+    } else {
+        std::ptr::null_mut()
+    };
+    let ok = unsafe {
+        sys::mlx_qwen4_hc_down_act_cuda(
+            normed.as_raw_ptr(),
+            w_down.as_raw_ptr(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            w_inj,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            inj_mode,
+            &mut out_down,
+            out_inj_ptr,
+        )
+    };
+    if !ok || out_down.is_null() || (inj_mode != 0 && out_inj.is_null()) {
+        unsafe {
+            if !out_down.is_null() {
+                sys::mlx_array_delete(out_down);
+            }
+            if !out_inj.is_null() {
+                sys::mlx_array_delete(out_inj);
+            }
+        }
+        return Ok(None);
+    }
+    let down = match MxArray::from_handle(out_down, "qwen4_hc_down_act_bf16_cuda:down") {
+        Ok(arr) => arr,
+        Err(err) => {
+            if !out_inj.is_null() {
+                unsafe { sys::mlx_array_delete(out_inj) };
+            }
+            return Err(err);
+        }
+    };
+    let inj = if inj_mode != 0 {
+        Some(MxArray::from_handle(
+            out_inj,
+            "qwen4_hc_down_act_bf16_cuda:inj",
+        )?)
+    } else {
+        None
+    };
+    Ok(Some((down, inj)))
+}
+
+/// Fused mHC v2 `up_proj` (`[W, rank]` dense BF16) + `sigmoid` + 4-stream weighted mix
+/// -> `[.., H]` BF16 across all `M >= 1` without materializing `[M, W]` to DRAM.
+/// Supports both `(H=2048, W=8192, rank=256)` and `(H=2560, W=10240, rank=320)`.
+#[inline]
+#[allow(dead_code)]
+pub(crate) fn hc_up_mix_bf16_cuda(
+    down_act: &MxArray,
+    normed: &MxArray,
+    w_up: &MxArray,
+) -> Result<Option<MxArray>> {
+    if active_backend() != ActiveBackend::CudaGpu {
+        return Ok(None);
+    }
+    let handle = unsafe {
+        sys::mlx_qwen4_hc_up_mix_cuda(
+            down_act.as_raw_ptr(),
+            normed.as_raw_ptr(),
+            w_up.as_raw_ptr(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    if handle.is_null() {
+        Ok(None)
+    } else {
+        Ok(Some(MxArray::from_handle(
+            handle,
+            "qwen4_hc_up_mix_bf16_cuda",
+        )?))
+    }
+}
+
+/// Fused mHC v2 `up_proj` (`[W, rank]` Q8_0Bias) + `sigmoid` + 4-stream weighted mix
+/// -> `[.., H]` BF16 (`M >= 1`). Supports `(H=2048, rank=256)` and `(H=2560, rank=320)`.
 #[inline]
 #[allow(dead_code)]
 pub(crate) fn hc_up_mix_cuda(
@@ -1486,4 +1591,128 @@ pub(crate) fn gdn_replay_settle_cuda(
         MxArray::from_handle(raw[0], "qwen4_gdn_replay_settle_cuda:state_out")?,
         MxArray::from_handle(raw[1], "qwen4_gdn_replay_settle_cuda:conv_out")?,
     )))
+}
+
+/// Peak-speed parametric NVFP4 MoE on CUDA (`mlx_qwen4_moe_nvfp4_cuda`):
+/// - `M == 1`: 2-launch streaming `ld.cs.u4`/`ld.cs.u2` SwiGLU + fused down+combine
+/// - `M in 2..=16`: 1-CTA expert grouping + grouped BF16-TC `m16n8k16` + zero-atomic combine
+/// - `M > 16`: Blackwell `sm_120a/sm_121a` native `m16n8k64` FP4xFP4 persistent gate+up
+///   + 2D-grid `BN=128` down + zero-atomic combine (BF16-TC fallback on pre-Blackwell).
+///
+/// Supports arbitrary `E <= 512, top_k <= 16, H % 128 == 0, I % 64 == 0`,
+/// `Int32` or `UInt32` `top_ids`, optional `shared_out` + optional pre-sigmoid
+/// `shared_logits` (BF16 or FP32, `M` elements; when provided, fuses
+/// `sigmoid(shared_logits) * shared_out` into combine), and per-expert `[E]` /
+/// scalar `[1]` / `None` outer scales `g_outer`, `u_outer`, `d_outer`.
+#[inline]
+#[allow(dead_code, clippy::too_many_arguments)]
+pub(crate) fn moe_nvfp4_cuda(
+    x: &MxArray,
+    top_ids: &MxArray,
+    top_w: &MxArray,
+    shared_out: Option<&MxArray>,
+    shared_logits: Option<&MxArray>,
+    wg: &MxArray,
+    sg: &MxArray,
+    g_outer: Option<&MxArray>,
+    wu: &MxArray,
+    su: &MxArray,
+    u_outer: Option<&MxArray>,
+    wd: &MxArray,
+    sd: &MxArray,
+    d_outer: Option<&MxArray>,
+    top_k: i32,
+) -> Result<Option<MxArray>> {
+    if active_backend() != ActiveBackend::CudaGpu {
+        return Ok(None);
+    }
+    let handle = unsafe {
+        sys::mlx_qwen4_moe_nvfp4_cuda(
+            x.as_raw_ptr(),
+            top_ids.as_raw_ptr(),
+            top_w.as_raw_ptr(),
+            shared_out.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr),
+            shared_logits.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr),
+            wg.as_raw_ptr(),
+            sg.as_raw_ptr(),
+            g_outer.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr),
+            wu.as_raw_ptr(),
+            su.as_raw_ptr(),
+            u_outer.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr),
+            wd.as_raw_ptr(),
+            sd.as_raw_ptr(),
+            d_outer.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr),
+            top_k,
+        )
+    };
+    if handle.is_null() {
+        Ok(None)
+    } else {
+        Ok(Some(MxArray::from_handle(handle, "qwen4_moe_nvfp4_cuda")?))
+    }
+}
+
+/// Grouped CUDA K-Quant (`Q4_K=0`, `Q5_K=1`, `Q6_K=2`) MoE via `mlx_qwen35_moe_cuda`
+/// (supports `E <= 512, top_k <= 16, H % 256 == 0, I % 64 == 0, M >= 1`, fused
+/// softmax-then-topK router + shared-expert sigmoid combine).
+#[inline]
+#[allow(dead_code, clippy::too_many_arguments)]
+pub(crate) fn qwen35_moe_kquant_cuda(
+    x: &MxArray,
+    router_input: &MxArray,
+    router_is_weight: bool,
+    shared_out: &MxArray,
+    shared_logits: &MxArray,
+    wg: &MxArray,
+    sg: &MxArray,
+    bg: &MxArray,
+    wu: &MxArray,
+    su: &MxArray,
+    bu: &MxArray,
+    wd: &MxArray,
+    sd: &MxArray,
+    bd: &MxArray,
+    g_fmt: i32,
+    u_fmt: i32,
+    d_fmt: i32,
+    top_k: i32,
+    norm_topk_prob: bool,
+) -> Result<Option<MxArray>> {
+    if active_backend() != ActiveBackend::CudaGpu {
+        return Ok(None);
+    }
+    let handle = unsafe {
+        sys::mlx_qwen4_moe_kquant_cuda(
+            x.as_raw_ptr(),
+            router_input.as_raw_ptr(),
+            router_is_weight,
+            shared_out.as_raw_ptr(),
+            shared_logits.as_raw_ptr(),
+            wg.as_raw_ptr(),
+            sg.as_raw_ptr(),
+            bg.as_raw_ptr(),
+            std::ptr::null_mut(),
+            wu.as_raw_ptr(),
+            su.as_raw_ptr(),
+            bu.as_raw_ptr(),
+            std::ptr::null_mut(),
+            wd.as_raw_ptr(),
+            sd.as_raw_ptr(),
+            bd.as_raw_ptr(),
+            std::ptr::null_mut(),
+            g_fmt,
+            u_fmt,
+            d_fmt,
+            top_k,
+            norm_topk_prob,
+        )
+    };
+    if handle.is_null() {
+        Ok(None)
+    } else {
+        Ok(Some(MxArray::from_handle(
+            handle,
+            "qwen35_moe_kquant_cuda",
+        )?))
+    }
 }

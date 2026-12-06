@@ -11,8 +11,9 @@
 
 import { pathToFileURL } from 'node:url';
 
-import { net, protocol } from 'electron';
+import { net, protocol, type Session } from 'electron';
 
+import { decidePreview, PREVIEW_CSP, PREVIEW_SCHEME, type PreviewStore } from './preview.js';
 import { CSP, decideWww } from './www.js';
 
 /**
@@ -26,8 +27,11 @@ import { CSP, decideWww } from './www.js';
  *
  * `bypassCSP` stays false: the header `www.ts` supplies is the policy, and a
  * scheme that bypassed CSP would quietly make it decorative.
+ *
+ * `preview` is in the same call because Electron allows this call once per app. `secure` gives a
+ * preview the secure-context APIs (canvas readback, audio, crypto.subtle) a generated page expects.
  */
-export function registerAppScheme(): void {
+export function registerSchemes(): void {
   protocol.registerSchemesAsPrivileged([
     {
       scheme: 'app',
@@ -40,6 +44,7 @@ export function registerAppScheme(): void {
         bypassCSP: false,
       },
     },
+    { scheme: PREVIEW_SCHEME, privileges: { standard: true, secure: true } },
   ]);
 }
 
@@ -64,5 +69,20 @@ export function installAppProtocol(wwwRoot: string): void {
     headers.set('Content-Security-Policy', CSP);
     headers.set('Cache-Control', decision.immutable ? 'public, max-age=31536000, immutable' : 'no-cache');
     return new Response(res.body, { status: res.status, headers });
+  });
+}
+
+/** Serve stored previews on `target` only: the default session and the web session never answer `preview://`. */
+export function installPreviewProtocol(target: Session, store: PreviewStore): void {
+  target.protocol.handle(PREVIEW_SCHEME, (request) => {
+    const decision = decidePreview(store, request.url);
+    const headers = { 'Content-Security-Policy': PREVIEW_CSP, 'Cache-Control': 'no-store' };
+    if (decision.status === 404) {
+      return new Response('Not found', {
+        status: 404,
+        headers: { ...headers, 'Content-Type': 'text/plain; charset=utf-8' },
+      });
+    }
+    return new Response(decision.body, { status: 200, headers: { ...headers, 'Content-Type': decision.contentType } });
   });
 }
