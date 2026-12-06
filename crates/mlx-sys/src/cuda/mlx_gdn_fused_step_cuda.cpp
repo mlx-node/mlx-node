@@ -42,15 +42,15 @@ inline void gdn_set_smem_carveout(CUfunction fn, int carveout_pct) {
   configured[fn] = carveout_pct;
 }
 
-constexpr char gdn_fused_step_source[] =
+static const char gdn_fused_step_source[] =
 #include "cuda/gdn_fused_step.cu.inc"
     ;
 
-constexpr char gdn_prepare_source[] =
+static const char gdn_prepare_source[] =
 #include "cuda/gdn_prepare.cu.inc"
     ;
 
-constexpr char gdn_prefill_chain_source[] =
+static const char gdn_prefill_chain_source[] =
 #include "cuda/gdn_prefill_chain.cu.inc"
     ;
 

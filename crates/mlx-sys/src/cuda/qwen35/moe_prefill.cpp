@@ -29,7 +29,7 @@ constexpr int kMaxExperts = 512;
 constexpr int kMaxTopK = 16;
 constexpr int kFewMaxRows = 16;
 
-constexpr char qwen35_moe_source[] =
+static const char qwen35_moe_source[] =
 #include "cuda/ptx_helpers.cu.inc"
 #include "cuda/qwen35_moe_prefill.cu.inc"
     ;

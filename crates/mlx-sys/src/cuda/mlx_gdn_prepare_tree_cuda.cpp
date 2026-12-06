@@ -7,7 +7,7 @@
 
 namespace {
 
-constexpr char gdn_prepare_tree_cuda_source[] =
+static const char gdn_prepare_tree_cuda_source[] =
 #include "cuda/gdn_prepare_tree.cu.inc"
     ;
 

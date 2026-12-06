@@ -10,7 +10,7 @@
 
 namespace {
 
-constexpr char add_rmsnorm_cuda_source[] =
+static const char add_rmsnorm_cuda_source[] =
 #include "cuda/add_rmsnorm.cu.inc"
     ;
 

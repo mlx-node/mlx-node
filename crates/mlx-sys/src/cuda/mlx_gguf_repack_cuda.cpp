@@ -21,11 +21,11 @@ namespace {
 using namespace mlx::core;
 using namespace mlx_node::gguf_repack;
 
-constexpr char gguf_repack_source[] =
+static const char gguf_repack_source[] =
 #include "cuda/gguf_repack.cu.inc"
     ;
 
-constexpr char gguf_repack_q6k_source[] =
+static const char gguf_repack_q6k_source[] =
 #include "cuda/gguf_repack_q6k.cu.inc"
     ;
 

@@ -18,27 +18,27 @@
 namespace mlx::core::sym8_ops {
 namespace {
 
-constexpr char kSym8HadamardSrc[] =
+static const char kSym8HadamardSrc[] =
 #include "cuda/sym8/sym8_hadamard.cu.inc"
     ;
 
-constexpr char kSym8WeightQuantSrc[] =
+static const char kSym8WeightQuantSrc[] =
 #include "cuda/sym8/sym8_weight_quant.cu.inc"
     ;
 
-constexpr char kSym8WeightQuantKQuantSrc[] =
+static const char kSym8WeightQuantKQuantSrc[] =
 #include "cuda/sym8/sym8_weight_quant_kquant.cu.inc"
     ;
 
-constexpr char kSym8ImmaLargeSrc[] =
+static const char kSym8ImmaLargeSrc[] =
 #include "cuda/sym8/sym8_imma_large.cu.inc"
     ;
 
-constexpr char kSym8ImmaSmallSrc[] =
+static const char kSym8ImmaSmallSrc[] =
 #include "cuda/sym8/sym8_imma_small.cu.inc"
     ;
 
-constexpr char kSym8RmsNormHadamardSrc[] =
+static const char kSym8RmsNormHadamardSrc[] =
 #include "cuda/sym8/sym8_rmsnorm_hadamard.cu.inc"
     ;
 

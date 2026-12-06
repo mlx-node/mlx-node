@@ -12,11 +12,11 @@
 namespace mlx::core {
 namespace {
 
-constexpr char dflash2_topk16_source[] =
+static const char dflash2_topk16_source[] =
 #include "cuda/dflash2_topk16.cu.inc"
     ;
 
-constexpr char dflash2_selector_edges_source[] =
+static const char dflash2_selector_edges_source[] =
 #include "cuda/dflash2_selector_edges.cu.inc"
     ;
 

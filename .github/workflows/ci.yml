@@ -35,7 +35,7 @@ concurrency:
 #                  └─▶ model-test ×N (macos; main / label) ────────────┤
 #   build-linux-arm64 (ubuntu-22.04-arm) ──────────────────────────────┤
 #   release-check (ubuntu; push/dispatch) ─▶ build-windows-arm64 ──────┘
-#     (windows-11-arm; PRs [no LTO], release commits, or workflow_dispatch)
+#     (windows-11-arm; PRs [CGU=16], release commits, or workflow_dispatch)
 #   done (ubuntu, always) ◀── every job above; the one required status
 #
 # The Rust test legs and `ts-test-pure` do NOT wait for `build`: they need no
@@ -147,17 +147,6 @@ jobs:
           cache: false
           rustflags: ''
 
-      # PR artifacts never ship (publish only runs on main / dispatch), so PRs
-      # trade the fat-LTO single-codegen-unit release profile for a parallel
-      # one: the 3-core runner spends ~18 min in a single rustc thread on
-      # mlx-core otherwise. Runs BEFORE rust-cache so the CARGO_* values are
-      # part of its env hash and PR/main builds keep separate dep caches.
-      - name: Use a parallel release profile on pull requests
-        if: github.event_name == 'pull_request'
-        run: |
-          echo "CARGO_PROFILE_RELEASE_LTO=thin" >> "$GITHUB_ENV"
-          echo "CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16" >> "$GITHUB_ENV"
-
       - name: Cache Rust
         uses: Swatinem/rust-cache@v2
         with:
@@ -165,13 +154,18 @@ jobs:
           # rustup proxy installed by setup-rust-toolchain and leaves
           # cargo resolving to rustup-init's usage screen.
           cache-bin: false
-          # v2: Cargo.lock is now committed; the v1 caches were built against a
-          # floating resolution and never matched the current dependency set.
-          prefix-key: v2-rust
+          # v3: root Cargo.toml adds `[profile.release.package."*"] codegen-units = 16`
+          # (and PRs share main's cache). `rust-cache` hashes member manifests, not
+          # the virtual root `Cargo.toml`, so bumping prefix-key avoids an exact hit
+          # on the stale `v2-rust` CGU=1 caches.
+          prefix-key: v3-rust
           # One stable key per job kind, reused across runs and branches.
           shared-key: build
-          # A red PR still seeds the dependency cache for the fix-up push.
-          cache-on-failure: true
+          # Only `main` saves caches so PRs read `main`'s cache without
+          # thrashing the 10 GiB repo cache budget, and `cache-on-failure: false`
+          # prevents a failed `main` seed from locking an incomplete exact hit.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: false
 
       - name: Cache prebuilt MLX
         uses: actions/cache@v6
@@ -225,8 +219,13 @@ jobs:
       # `yarn build` = napi build (cargo, release) + `tsc -b`. napi forwards no
       # `--locked` here; the committed Cargo.lock plus `--locked` on every direct
       # cargo invocation in the other jobs is what pins the resolution.
+      # PRs override only `CODEGEN_UNITS` at this step (never LTO, and after
+      # `rust-cache`) so PRs share `main`'s dep cache while compiling workspace
+      # crates in parallel instead of on one rustc thread.
       - name: Build native module
         if: steps.reuse.outputs.reused != 'true'
+        env:
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: ${{ github.event_name == 'pull_request' && '16' || '1' }}
         run: yarn build
 
       - uses: actions/upload-artifact@v7
@@ -324,22 +323,15 @@ jobs:
           cache: false
           rustflags: ''
 
-      # Runs BEFORE rust-cache so CARGO_* values enter its env hash and
-      # PR/main builds keep separate dependency caches.
-      - name: Use a parallel release profile on pull requests
-        if: github.event_name == 'pull_request' && steps.reuse.outputs.reused != 'true'
-        run: |
-          echo "CARGO_PROFILE_RELEASE_LTO=thin" >> "$GITHUB_ENV"
-          echo "CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16" >> "$GITHUB_ENV"
-
       - name: Cache Rust
         if: steps.reuse.outputs.reused != 'true'
         uses: Swatinem/rust-cache@v2
         with:
           cache-bin: false
-          prefix-key: v2-rust
+          prefix-key: v3-rust
           shared-key: build-linux-arm64
-          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: false
 
       - name: Cache prebuilt MLX
         if: steps.reuse.outputs.reused != 'true'
@@ -409,6 +401,8 @@ jobs:
 
       - name: Build native module
         if: steps.reuse.outputs.reused != 'true'
+        env:
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: ${{ github.event_name == 'pull_request' && '16' || '1' }}
         run: yarn build:native
 
       - name: Verify Linux arm64 addon & bundled CUDA headers
@@ -484,10 +478,11 @@ jobs:
             echo "release=false" >> "$GITHUB_OUTPUT"
           fi
 
-  # The publish job needs this addon, and PRs run it with a fast non-LTO release
-  # profile so Windows-only build breaks are caught before merge. Normal
+  # The publish job needs this addon, and PRs run it with parallel release
+  # codegen (`CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16`, sharing `main`'s dep
+  # cache) so Windows-only build breaks are caught before merge. Normal
   # non-release pushes to `main` still skip it to keep post-merge CI fast;
-  # release commits on `main` and `workflow_dispatch` run the full-LTO build.
+  # release commits on `main` and `workflow_dispatch` use `codegen-units = 1`.
   #
   # Keep the Windows build in replacement `model-e2e` runs too (a `model-e2e`
   # label shares the PR concurrency group and cancels an in-flight push/sync
@@ -559,7 +554,7 @@ jobs:
               if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $metaFile -PathType Leaf)) {
                 try {
                   $meta = Get-Content -LiteralPath $metaFile -Raw | ConvertFrom-Json
-                  if ($meta.tree -eq $expectedTree -and $meta.profile -eq 'pr-no-lto') {
+                  if ($meta.tree -eq $expectedTree -and $meta.profile -eq 'pr-cgu16') {
                     $reused = $true
                     $reusedRunId = $candidateId
                     break
@@ -682,26 +677,15 @@ jobs:
             $netrc | Set-Content -LiteralPath (Join-Path $env:USERPROFILE $name) -Encoding ascii
           }
 
-      # PR artifacts never ship (publish only runs on main / dispatch), so PRs
-      # disable LTO and widen codegen units for a fast build. Runs BEFORE
-      # rust-cache so CARGO_* values enter its env hash and PR (no-LTO) vs
-      # release (full-LTO) builds keep separate dependency caches.
-      - name: Use a fast non-LTO release profile on pull requests
-        if: github.event_name == 'pull_request' && steps.reuse.outputs.reused != 'true'
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          'CARGO_PROFILE_RELEASE_LTO=off' | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          'CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16' | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-
       - name: Cache Rust
         if: steps.reuse.outputs.reused != 'true'
         uses: Swatinem/rust-cache@v2
         with:
           cache-bin: false
-          prefix-key: v2-rust
+          prefix-key: v3-rust
           shared-key: build-windows-arm64
-          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: false
 
       - name: Cache prebuilt MLX
         if: steps.reuse.outputs.reused != 'true'
@@ -730,6 +714,8 @@ jobs:
 
       - name: Build native module
         if: steps.reuse.outputs.reused != 'true'
+        env:
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: ${{ github.event_name == 'pull_request' && '16' || '1' }}
         run: yarn build:native
 
       - name: Verify Windows arm64 addon
@@ -785,7 +771,7 @@ jobs:
           if ($LASTEXITCODE -ne 0 -or $tree -notmatch '^[0-9a-f]{40}$') {
             throw "Failed to resolve checked-out tree SHA: $tree"
           }
-          $meta = [ordered]@{ tree = $tree; profile = 'pr-no-lto' }
+          $meta = [ordered]@{ tree = $tree; profile = 'pr-cgu16' }
           $meta | ConvertTo-Json -Compress | Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'win32-arm64-build-meta.json') -Encoding utf8
       - uses: actions/upload-artifact@v7
         if: github.event_name == 'pull_request' && steps.reuse.outputs.reused != 'true'
@@ -823,6 +809,7 @@ jobs:
           cache-bin: false
           prefix-key: v2-rust
           shared-key: clippy
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true
 
       - name: Cache prebuilt MLX
@@ -876,8 +863,9 @@ jobs:
           cache-bin: false
           prefix-key: v2-rust
           # Dedicated key with `cache-on-failure: false` so a cancelled mid-build
-          # PR run never saves an immutable partial cache under the primary key.
+          # run never saves an immutable partial cache under the primary key.
           shared-key: rust-lib-build
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: false
 
       - name: Cache prebuilt MLX
@@ -1074,6 +1062,7 @@ jobs:
           cache-bin: false
           prefix-key: v2-rust
           shared-key: rust-int
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true
 
       - name: Cache prebuilt MLX
@@ -1453,6 +1442,7 @@ jobs:
           # One cache shared by every matrix leg: they all compile the same
           # debug mlx-core test targets.
           shared-key: e2e
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true
 
       - name: Cache prebuilt MLX

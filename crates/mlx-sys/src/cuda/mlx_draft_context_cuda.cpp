@@ -24,7 +24,7 @@ namespace {
 
 using namespace mlx::core;
 
-constexpr char kDraftContextCudaSource[] =
+static const char kDraftContextCudaSource[] =
 #include "cuda/draft_context.cu.inc"
     ;
 

@@ -27,12 +27,12 @@ namespace {
 
 using namespace mlx_node::inkling2_cuda;
 
-constexpr char inkling2_moe_few_source[] =
+static const char inkling2_moe_few_source[] =
 #include "cuda/ptx_helpers.cu.inc"
 #include "cuda/inkling2_moe_few.cu.inc"
     ;
 
-constexpr char inkling2_moe_prefill_source[] =
+static const char inkling2_moe_prefill_source[] =
 #include "cuda/ptx_helpers.cu.inc"
 #include "cuda/inkling2_moe_prefill.cu.inc"
     ;

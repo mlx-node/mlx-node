@@ -17,11 +17,11 @@ constexpr int kMaxTensors = 256;
 
 using namespace mlx::core;
 
-constexpr char kQkNormRopeKvCudaSrc[] =
+static const char kQkNormRopeKvCudaSrc[] =
 #include "cuda/qk_norm_rope_kv.cu.inc"
     ;
 
-constexpr char kKvStoreRowsCudaSrc[] =
+static const char kKvStoreRowsCudaSrc[] =
 #include "cuda/kv_store_rows.cu.inc"
     ;
 
