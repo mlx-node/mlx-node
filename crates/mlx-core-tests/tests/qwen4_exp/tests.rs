@@ -49,6 +49,48 @@ fn fixture() -> PathBuf {
     mlx_core_tests::fixture("qwen4-exp")
 }
 
+fn fixture_config(dir: &Path) -> config::Config {
+    let raw = serde_json::from_slice(&std::fs::read(dir.join("config.json")).unwrap()).unwrap();
+    config::Config::parse(&raw).unwrap()
+}
+
+fn fixture_decoder(dir: &Path) -> decoder::Decoder {
+    decoder::Decoder::new(
+        fixture_config(dir),
+        weights::Store::open_fixture(dir, None).unwrap(),
+    )
+    .unwrap()
+}
+
+/// `(token, position, input_hidden as BF16 [1, 1, hc * h])` per `mtp-oracle.json` row.
+fn mtp_oracle_rows(dir: &Path, c: &config::Config) -> Vec<(u32, usize, MxArray)> {
+    let oracle: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("mtp-oracle.json")).unwrap()).unwrap();
+    oracle["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            let values: Vec<f32> = row["input_hidden"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_f64().unwrap() as f32)
+                .collect();
+            let hidden =
+                MxArray::from_float32(&values, &[1, 1, (c.hc_count * c.hidden_size) as i64])
+                    .unwrap()
+                    .astype(mlx_core::array::DType::BFloat16)
+                    .unwrap();
+            (
+                row["token"].as_u64().unwrap() as u32,
+                row["position"].as_u64().unwrap() as usize,
+                hidden,
+            )
+        })
+        .collect()
+}
+
 /// The `QWEN4_EXP_REAL_CASES` names of the real-checkpoint tests.
 pub(super) fn real_cases() -> Vec<String> {
     std::env::var("QWEN4_EXP_REAL_CASES")
@@ -1344,26 +1386,6 @@ fn media_prompt_planning_matches_bounded_processor_grids() {
 }
 
 #[test]
-fn gguf_extension_case_preserves_checkpoint_loading() {
-    let expected = weights::Store::open_fixture(&fixture().join("model.gguf"), None).unwrap();
-    let mut expected = decoder::Decoder::new(gguf::config(&expected).unwrap(), expected).unwrap();
-    let logits = expected.step(3).unwrap().to_float32().unwrap().to_vec();
-    for extension in ["GGUF", "GgUf"] {
-        let dir = Temp::new();
-        let path = dir.0.join(format!("model.{extension}"));
-        std::fs::copy(fixture().join("model.gguf"), &path).unwrap();
-        let store = weights::Store::open_fixture(&path, None).unwrap();
-        assert!(store.gguf);
-        assert_eq!(store.bytes_read, 0);
-        let mut model = decoder::Decoder::new(gguf::config(&store).unwrap(), store).unwrap();
-        assert_eq!(
-            model.step(3).unwrap().to_float32().unwrap().to_vec(),
-            logits
-        );
-    }
-}
-
-#[test]
 fn advertised_scheduler_capacity_respects_forced_serial() {
     const CHILD: &str = "MLX_QWEN4_CAPACITY_TEST_CHILD";
     if let Ok(expected) = std::env::var(CHILD) {
@@ -1405,8 +1427,6 @@ fn advertised_scheduler_capacity_respects_forced_serial() {
 #[test]
 fn decoder_matches_mlx_vlm_oracle() {
     for (path, tol) in [(fixture(), 1e-4f32), (fixture().join("bf16"), 0.04)] {
-        let raw: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(path.join("config.json")).unwrap()).unwrap();
         let oracle: serde_json::Value =
             serde_json::from_slice(&std::fs::read(path.join("oracle.json")).unwrap()).unwrap();
         for source in [path.clone(), path.join("model.gguf")] {
@@ -1418,7 +1438,7 @@ fn decoder_matches_mlx_vlm_oracle() {
             let config = if store.gguf {
                 gguf::config(&store).unwrap()
             } else {
-                config::Config::parse(&raw).unwrap()
+                fixture_config(&path)
             };
             let mut model = decoder::Decoder::new(config, store).unwrap();
             for (i, t) in oracle["tokens"].as_array().unwrap().iter().enumerate() {
@@ -1459,12 +1479,7 @@ fn decoder_matches_mlx_vlm_oracle() {
 #[test]
 fn interrupted_token_discards_partial_layer_state_and_can_restart() {
     let path = fixture();
-    let raw = serde_json::from_slice(&std::fs::read(path.join("config.json")).unwrap()).unwrap();
-    let mut model = decoder::Decoder::new(
-        config::Config::parse(&raw).unwrap(),
-        weights::Store::open_fixture(&path, None).unwrap(),
-    )
-    .unwrap();
+    let mut model = fixture_decoder(&path);
     let expected = model.step(3).unwrap().to_float32().unwrap();
     // Fail after layer 0 has already advanced, with a populated prior prefix.
     let key = "layers.1.attn_hyper_connection.hc_norm.weight";
@@ -1992,11 +2007,8 @@ fn contiguous_prompt_windows_preserve_rows_frontiers_and_continuation() {
 fn batched_rotary_matches_per_row_rope_across_owner_changes() {
     use mlx_core::array::DType;
     let path = fixture().join("bf16");
-    let raw = serde_json::from_slice(&std::fs::read(path.join("config.json")).unwrap()).unwrap();
-    let config = config::Config::parse(&raw).unwrap();
-    let head = config.head_dim as i64;
-    let mut decoder =
-        decoder::Decoder::new(config, weights::Store::open_fixture(&path, None).unwrap()).unwrap();
+    let head = fixture_config(&path).head_dim as i64;
+    let mut decoder = fixture_decoder(&path);
     let mut offset = 0;
     let mut windows: Vec<Vec<usize>> = [3, 7, 2, 17, 3, 4, 28, 32]
         .iter()
@@ -2311,15 +2323,8 @@ fn vision_merger_is_assembled_across_bounded_reads() {
 #[test]
 fn paged_qsa_matches_flat_across_page_boundaries_sparse_selection_and_owner_switches() {
     let path = fixture().join("bf16/paged");
-    let raw = serde_json::from_slice(&std::fs::read(path.join("config.json")).unwrap()).unwrap();
-    let config = config::Config::parse(&raw).unwrap();
-    let make = || {
-        decoder::Decoder::new(
-            config.clone(),
-            weights::Store::open_fixture(&path, None).unwrap(),
-        )
-        .unwrap()
-    };
+    let config = fixture_config(&path);
+    let make = || fixture_decoder(&path);
     let mut flat_a = make();
     let mut flat_b = make();
     let mut paged = make();
@@ -2375,10 +2380,8 @@ fn paged_qsa_matches_flat_across_page_boundaries_sparse_selection_and_owner_swit
 #[test]
 fn mtp_resident_bank_matches_the_dense_expert_sum() {
     let path = fixture().join("bf16/paged");
-    let raw = serde_json::from_slice(&std::fs::read(path.join("config.json")).unwrap()).unwrap();
-    let c = config::Config::parse(&raw).unwrap();
-    let store = weights::Store::open_fixture(&path, None).unwrap();
-    let mut decoder = decoder::Decoder::new(c.clone(), store).unwrap();
+    let c = fixture_config(&path);
+    let mut decoder = fixture_decoder(&path);
     let (h, m) = (c.hidden_size, c.moe_intermediate_size);
     let x = MxArray::from_float32(
         &(0..h).map(|i| (i as f32 * 0.37).sin()).collect::<Vec<_>>(),
@@ -2454,35 +2457,25 @@ fn mtp_resident_bank_matches_the_dense_expert_sum() {
 #[test]
 fn mtp_head_matches_reference_hc_norm_and_shifted_history() {
     let path = fixture().join("bf16/paged");
-    let raw = serde_json::from_slice(&std::fs::read(path.join("config.json")).unwrap()).unwrap();
-    let c = config::Config::parse(&raw).unwrap();
+    let c = fixture_config(&path);
     let store = weights::Store::open_fixture(&path, None).unwrap();
     assert!(auxiliary::validate_mtp(&store, &c).unwrap());
     let mut decoder = decoder::Decoder::new(c.clone(), store).unwrap();
     let oracle: serde_json::Value =
         serde_json::from_slice(&std::fs::read(path.join("mtp-oracle.json")).unwrap()).unwrap();
     let rows = oracle["rows"].as_array().unwrap();
+    let inputs = mtp_oracle_rows(&path, &c);
     // (hidden, logits) per oracle row, from a fresh draft cache.
     let draft = |decoder: &mut decoder::Decoder| {
         let mut cache = decoder::LayerCache::default();
-        rows.iter()
-            .map(|row| {
-                let hidden: Vec<f32> = row["input_hidden"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .map(|v| v.as_f64().unwrap() as f32)
-                    .collect();
-                let hidden =
-                    MxArray::from_float32(&hidden, &[1, 1, (c.hc_count * c.hidden_size) as i64])
-                        .unwrap()
-                        .astype(mlx_core::array::DType::BFloat16)
-                        .unwrap();
+        inputs
+            .iter()
+            .map(|(token, position, hidden)| {
                 let (h, logits, next) = decoder
                     .draft_step(
-                        &[hidden],
-                        &[row["token"].as_u64().unwrap() as u32],
-                        row["position"].as_u64().unwrap() as usize,
+                        std::slice::from_ref(hidden),
+                        &[*token],
+                        *position,
                         &mut cache,
                     )
                     .unwrap();
@@ -2636,16 +2629,11 @@ fn exclusive_owner_admission_bounds_state_and_preserves_existing_sessions() {
 #[test]
 fn media_mrope_matches_reference_including_compressed_indexer_block_positions() {
     let path = fixture().join("bf16/paged");
-    let raw = serde_json::from_slice(&std::fs::read(path.join("config.json")).unwrap()).unwrap();
-    let c = config::Config::parse(&raw).unwrap();
+    let c = fixture_config(&path);
     let oracle: serde_json::Value =
         serde_json::from_slice(&std::fs::read(path.join("mrope-oracle.json")).unwrap()).unwrap();
     for pages in [false, true] {
-        let mut decoder = decoder::Decoder::new(
-            c.clone(),
-            weights::Store::open_fixture(&path, None).unwrap(),
-        )
-        .unwrap();
+        let mut decoder = fixture_decoder(&path);
         if pages {
             let mut a = mlx_core::models::qwen4_exp::paged::create_fixture(&c).unwrap();
             a.begin_request(1).unwrap();
@@ -2682,8 +2670,7 @@ fn tiny_inner() -> Inner {
 /// The paged fixture with the MTP head, before the load's last step.
 pub(super) fn tiny_decoder() -> (decoder::Decoder, media::Vision) {
     let path = fixture().join("bf16/paged");
-    let raw = serde_json::from_slice(&std::fs::read(path.join("config.json")).unwrap()).unwrap();
-    let c = config::Config::parse(&raw).unwrap();
+    let c = fixture_config(&path);
     let store = weights::Store::open_fixture(&path, None).unwrap();
     let vision = media::Vision::metadata(&serde_json::Value::Null, &store, &c).unwrap();
     let mut decoder = decoder::Decoder::new(c.clone(), store).unwrap();
@@ -3504,8 +3491,7 @@ pub(super) fn wide_head_fixture() -> (&'static Path, &'static config::Config) {
 
 /// The widened fixture with the MTP head, its pool in `format`.
 fn wide_head_inner(dir: &Path, format: mlx_core::transformer::KvFormat) -> Inner {
-    let raw = serde_json::from_slice(&std::fs::read(dir.join("config.json")).unwrap()).unwrap();
-    let mut c = config::Config::parse(&raw).unwrap();
+    let mut c = fixture_config(dir);
     c.kv_format = format;
     let store = weights::Store::open_fixture(dir, None).unwrap();
     let vision = media::Vision::metadata(&serde_json::Value::Null, &store, &c).unwrap();
@@ -3532,13 +3518,6 @@ fn int8_verify_rows_read_their_window_like_decode() {
     let (wide, c) = wide_head_fixture();
     let prompt = [3, 9, 5, 2, 7, 11, 12, 8, 10, 9, 13, 7, 4, 3, 11, 8, 6, 5];
     let stream = [4, 11, 7, 9, 13, 6, 10, 3, 12, 5];
-    let bits = |a: &MxArray| -> Vec<u32> {
-        a.to_float32()
-            .unwrap()
-            .iter()
-            .map(|v| v.to_bits())
-            .collect()
-    };
     let poison = |t: u32| (t + 1) % c.vocab_size as u32;
     for format in [KvFormat::Bf16, KvFormat::Int8] {
         let mut reference = wide_head_inner(wide, format);
@@ -3549,7 +3528,7 @@ fn int8_verify_rows_read_their_window_like_decode() {
             .unwrap();
         let ar: Vec<Vec<u32>> = stream
             .iter()
-            .map(|&t| bits(&reference.decoder.step(t).unwrap()))
+            .map(|&t| f32_bits(&reference.decoder.step(t).unwrap()))
             .collect();
         for width in 2..=4usize {
             for keep in [width, 1] {
@@ -3582,7 +3561,7 @@ fn int8_verify_rows_read_their_window_like_decode() {
                         .unwrap();
                     for j in 0..keep {
                         assert!(
-                            bits(&verified.slice_axis(0, j as i64, j as i64 + 1).unwrap())
+                            f32_bits(&verified.slice_axis(0, j as i64, j as i64 + 1).unwrap())
                                 == ar[front + j],
                             "{format:?} width {width} round {round}: verify row {j} differs \
                              from AR step {}",
@@ -3596,7 +3575,7 @@ fn int8_verify_rows_read_their_window_like_decode() {
                         .unwrap();
                     front += keep;
                     assert!(
-                        bits(&inner.decoder.step(stream[front]).unwrap()) == ar[front],
+                        f32_bits(&inner.decoder.step(stream[front]).unwrap()) == ar[front],
                         "{format:?} width {width} round {round} keep {keep}: decode after the \
                          commit differs from AR step {front}"
                     );
@@ -3723,8 +3702,7 @@ fn mtp_verification_keeps_ragged_owners_isolated() {
 #[test]
 fn incomplete_mtp_companion_is_rejected_before_payload_reads() {
     let path = fixture().join("bf16/paged");
-    let raw = serde_json::from_slice(&std::fs::read(path.join("config.json")).unwrap()).unwrap();
-    let c = config::Config::parse(&raw).unwrap();
+    let c = fixture_config(&path);
     let mut store = weights::Store::open_fixture(&path, None).unwrap();
     store.tensors.remove("mtp.fc_hidden.weight");
     assert!(auxiliary::validate_mtp(&store, &c).is_err());
@@ -4198,59 +4176,7 @@ fn expert_aligned_prefill_preserves_quantized_projections_and_tile_tails() {
     for (mode, bits) in [("q4k", 4usize), ("q5k", 5), ("affine", 5), ("affine", 8)] {
         let (e, n, k) = (counts.len(), 128usize, 256usize);
         let affine = mode == "affine";
-        let w = weights::Weight {
-            dense_bf16: None,
-            values: MxArray::from_uint32(
-                &(0..e * n * k * bits / 32)
-                    .map(|i| (i as u32).wrapping_mul(0x9e3779b9))
-                    .collect::<Vec<_>>(),
-                &[(e * n) as i64, (k * bits / 32) as i64],
-            )
-            .unwrap(),
-            scales: Some(if affine {
-                MxArray::from_float16(
-                    &vec![half::f16::from_f32(0.0013).to_bits(); e * n * k / 32],
-                    &[(e * n) as i64, (k / 32) as i64],
-                )
-                .unwrap()
-            } else {
-                MxArray::from_uint8(
-                    &(0..e * n * k / 32 * 2)
-                        .map(|i| (i % 17 + 1) as u8)
-                        .collect::<Vec<_>>(),
-                    &[(e * n) as i64, (k / 32 * 2) as i64],
-                )
-                .unwrap()
-            }),
-            biases: Some(
-                MxArray::from_float16(
-                    &(0..e * n * if affine { k / 32 } else { k / 256 * 2 })
-                        .map(|i| {
-                            half::f16::from_f32(if affine {
-                                -0.02 + (i % 7) as f32 * 0.001
-                            } else {
-                                0.00013 + (i % 7) as f32 * 0.0001
-                            })
-                            .to_bits()
-                        })
-                        .collect::<Vec<_>>(),
-                    &[
-                        (e * n) as i64,
-                        if affine {
-                            (k / 32) as i64
-                        } else {
-                            (k / 256 * 2) as i64
-                        },
-                    ],
-                )
-                .unwrap(),
-            ),
-            group: 32,
-            bits: bits as i32,
-            mode: mode.into(),
-            q8_symmetric_128: false,
-            qlinear: None,
-        };
+        let w = quantized_expert_bank(e, n, k, bits, affine, 0);
         let x = MxArray::from_float32(
             &(0..rows * k)
                 .map(|i| ((i * 13 % 251) as f32 - 125.) / 128.)
@@ -4507,9 +4433,7 @@ fn hyper_up_preserves_native_sigmoid_halfway_rounding() {
 /// the same reservation, and a smaller reservation narrows it.
 #[test]
 fn prefill_window_uses_dimensions_against_the_reserved_scratch() {
-    let raw =
-        serde_json::from_slice(&std::fs::read(fixture().join("config.json")).unwrap()).unwrap();
-    let mut config = config::Config::parse(&raw).unwrap();
+    let mut config = fixture_config(&fixture());
     let context = config.max_position_embeddings;
     let transient = Some(memory::prefill_scratch(
         &memory::flash_next_config(),
@@ -4543,22 +4467,13 @@ fn prefill_window_uses_dimensions_against_the_reserved_scratch() {
 #[test]
 fn mtp_hidden_norm_is_per_stream() {
     let path = fixture().join("bf16/paged");
-    let raw = serde_json::from_slice(&std::fs::read(path.join("config.json")).unwrap()).unwrap();
-    let c = config::Config::parse(&raw).unwrap();
+    let c = fixture_config(&path);
     assert!(c.hc_count >= 2, "the fixture must carry several streams");
     let oracle: serde_json::Value =
         serde_json::from_slice(&std::fs::read(path.join("mtp-oracle.json")).unwrap()).unwrap();
     let shape = [1, 1, (c.hc_count * c.hidden_size) as i64];
-    let mut reference = decoder::Decoder::new(
-        c.clone(),
-        weights::Store::open_fixture(&path, None).unwrap(),
-    )
-    .unwrap();
-    let mut stretched = decoder::Decoder::new(
-        c.clone(),
-        weights::Store::open_fixture(&path, None).unwrap(),
-    )
-    .unwrap();
+    let mut reference = fixture_decoder(&path);
+    let mut stretched = fixture_decoder(&path);
     let (mut reference_cache, mut stretched_cache) = (
         decoder::LayerCache::default(),
         decoder::LayerCache::default(),
@@ -4615,35 +4530,12 @@ fn mtp_hidden_norm_is_per_stream() {
 #[test]
 fn mtp_cache_only_prefill_matches_full_head_history_and_keeps_target_state() {
     let path = fixture().join("bf16/paged");
-    let raw = serde_json::from_slice(&std::fs::read(path.join("config.json")).unwrap()).unwrap();
-    let c = config::Config::parse(&raw).unwrap();
-    let oracle: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(path.join("mtp-oracle.json")).unwrap()).unwrap();
-    let rows = oracle["rows"].as_array().unwrap();
-    let tokens: Vec<u32> = rows
-        .iter()
-        .map(|r| r["token"].as_u64().unwrap() as u32)
-        .collect();
-    let hidden: Vec<MxArray> = rows
-        .iter()
-        .map(|r| {
-            let values: Vec<f32> = r["input_hidden"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|v| v.as_f64().unwrap() as f32)
-                .collect();
-            MxArray::from_float32(&values, &[1, 1, (c.hc_count * c.hidden_size) as i64])
-                .unwrap()
-                .astype(mlx_core::array::DType::BFloat16)
-                .unwrap()
-        })
-        .collect();
-    let mut reference = decoder::Decoder::new(
-        c.clone(),
-        weights::Store::open_fixture(&path, None).unwrap(),
-    )
-    .unwrap();
+    let c = fixture_config(&path);
+    let (tokens, hidden): (Vec<u32>, Vec<MxArray>) = mtp_oracle_rows(&path, &c)
+        .into_iter()
+        .map(|(token, _, hidden)| (token, hidden))
+        .unzip();
+    let mut reference = fixture_decoder(&path);
     let mut full_cache = decoder::LayerCache::default();
     for i in 0..16 {
         full_cache = reference
@@ -4656,11 +4548,7 @@ fn mtp_cache_only_prefill_matches_full_head_history_and_keeps_target_state() {
         .unwrap();
     let a = a.to_float32().unwrap();
     for width in [1, 3, 8, 16] {
-        let mut candidate = decoder::Decoder::new(
-            c.clone(),
-            weights::Store::open_fixture(&path, None).unwrap(),
-        )
-        .unwrap();
+        let mut candidate = fixture_decoder(&path);
         candidate.history = vec![3, 9, 7];
         let mut fast_cache = decoder::LayerCache::default();
         for start in (0..16).step_by(width) {
@@ -4691,37 +4579,15 @@ fn mtp_cache_only_prefill_matches_full_head_history_and_keeps_target_state() {
 #[test]
 fn mtp_first_draft_pass_extends_only_the_trusted_history() {
     let path = fixture().join("bf16/paged");
-    let raw = serde_json::from_slice(&std::fs::read(path.join("config.json")).unwrap()).unwrap();
-    let c = config::Config::parse(&raw).unwrap();
+    let c = fixture_config(&path);
     let oracle: serde_json::Value =
         serde_json::from_slice(&std::fs::read(path.join("mtp-oracle.json")).unwrap()).unwrap();
     let rows = oracle["rows"].as_array().unwrap();
-    let tokens: Vec<u32> = rows
-        .iter()
-        .map(|r| r["token"].as_u64().unwrap() as u32)
-        .collect();
-    let hidden: Vec<MxArray> = rows
-        .iter()
-        .map(|r| {
-            let values: Vec<f32> = r["input_hidden"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|v| v.as_f64().unwrap() as f32)
-                .collect();
-            MxArray::from_float32(&values, &[1, 1, (c.hc_count * c.hidden_size) as i64])
-                .unwrap()
-                .astype(mlx_core::array::DType::BFloat16)
-                .unwrap()
-        })
-        .collect();
-    let decoder = || {
-        decoder::Decoder::new(
-            c.clone(),
-            weights::Store::open_fixture(&path, None).unwrap(),
-        )
-        .unwrap()
-    };
+    let (tokens, hidden): (Vec<u32>, Vec<MxArray>) = mtp_oracle_rows(&path, &c)
+        .into_iter()
+        .map(|(token, _, hidden)| (token, hidden))
+        .unzip();
+    let decoder = || fixture_decoder(&path);
     let argmax = |v: &[f32]| {
         v.iter()
             .enumerate()
@@ -4793,35 +4659,13 @@ fn mtp_first_draft_pass_extends_only_the_trusted_history() {
 #[test]
 fn draft_pass_submits_its_input_rows_before_the_head() {
     let path = fixture().join("bf16/paged");
-    let raw = serde_json::from_slice(&std::fs::read(path.join("config.json")).unwrap()).unwrap();
-    let c = config::Config::parse(&raw).unwrap();
-    let oracle: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(path.join("mtp-oracle.json")).unwrap()).unwrap();
-    let rows = &oracle["rows"].as_array().unwrap()[..3];
-    let tokens: Vec<u32> = rows
-        .iter()
-        .map(|r| r["token"].as_u64().unwrap() as u32)
-        .collect();
-    let hidden: Vec<MxArray> = rows
-        .iter()
-        .map(|r| {
-            let values: Vec<f32> = r["input_hidden"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|v| v.as_f64().unwrap() as f32)
-                .collect();
-            MxArray::from_float32(&values, &[1, 1, (c.hc_count * c.hidden_size) as i64])
-                .unwrap()
-                .astype(mlx_core::array::DType::BFloat16)
-                .unwrap()
-        })
-        .collect();
-    let mut decoder = decoder::Decoder::new(
-        c.clone(),
-        weights::Store::open_fixture(&path, None).unwrap(),
-    )
-    .unwrap();
+    let c = fixture_config(&path);
+    let (tokens, hidden): (Vec<u32>, Vec<MxArray>) = mtp_oracle_rows(&path, &c)
+        .into_iter()
+        .take(3)
+        .map(|(token, _, hidden)| (token, hidden))
+        .unzip();
+    let mut decoder = fixture_decoder(&path);
     let (next, logits, _) = decoder
         .draft_step(&hidden, &tokens, 0, &mut decoder::LayerCache::default())
         .unwrap();
@@ -5295,8 +5139,7 @@ fn complete_gdn_replay_preserves_outputs_and_independent_histories() {
 #[test]
 fn wide_causal_windows_match_singleton_with_pages_media_and_retained_prefix() {
     let path = fixture().join("bf16/paged");
-    let raw = serde_json::from_slice(&std::fs::read(path.join("config.json")).unwrap()).unwrap();
-    let mut c = config::Config::parse(&raw).unwrap();
+    let mut c = fixture_config(&path);
     c.indexer_budget = 2048;
     c.max_position_embeddings = 2048;
     let mut reference = decoder::Decoder::new(
@@ -5367,8 +5210,7 @@ fn paged_compiled_writes_retain_offset_projection_views() {
 #[test]
 fn paged_writes_accept_offset_projection_views() {
     let path = fixture().join("bf16/paged");
-    let raw = serde_json::from_slice(&std::fs::read(path.join("config.json")).unwrap()).unwrap();
-    let c = config::Config::parse(&raw).unwrap();
+    let c = fixture_config(&path);
     let mut pages = paged::create_fixture(&c).unwrap();
     pages.begin_request(1).unwrap();
     let h = c.num_key_value_heads;
@@ -5408,8 +5250,7 @@ fn paged_writes_accept_offset_projection_views() {
 fn gather_window_runtime_shapes_match_selected() {
     use mlx_core::array::DType;
     let path = fixture().join("bf16/paged");
-    let raw = serde_json::from_slice(&std::fs::read(path.join("config.json")).unwrap()).unwrap();
-    let c = config::Config::parse(&raw).unwrap();
+    let c = fixture_config(&path);
     let mut pages = paged::create_fixture(&c).unwrap();
     pages.begin_request(1).unwrap();
     let (h, d) = (c.num_key_value_heads, c.head_dim);
@@ -5736,8 +5577,7 @@ fn expert_prefill_runtime_sizes_match_quantized_matmul() {
     // quantized matmul; the tile table is checked on the CPU.
     let e = 10usize;
     let (h, m, top) = (256usize, 128usize, 10usize);
-    let probe = MxArray::from_uint32(&[0; 256], &[256]).unwrap();
-    if math::expert_tiles(&probe, 1).unwrap().is_none() {
+    if !nax_available() {
         return;
     }
     let groups: [(&[usize], usize); 2] = [
@@ -5918,8 +5758,7 @@ fn slot_groups_match_the_whole_window_bit_for_bit() {
     use std::collections::HashMap;
     const E: usize = 512;
     let (h, m, top) = (256usize, 128usize, 10usize);
-    let probe = MxArray::from_uint32(&[0; 256], &[256]).unwrap();
-    if math::expert_tiles(&probe, 1).unwrap().is_none() {
+    if !nax_available() {
         return;
     }
     let banks = [
@@ -6241,18 +6080,9 @@ fn slot_groups_match_the_whole_window_bit_for_bit() {
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
-#[test]
-fn compact_dense_prefill_preserves_affine_rounding_views_and_fallbacks() {
+/// Affine 8-bit `[n, k]` projection: `(codes, scales, biases)`, scales and biases f16.
+fn affine8_parts(n: usize, k: usize) -> (MxArray, MxArray, MxArray) {
     use mlx_core::array::DType;
-    use mlx_core::models::quantized_linear::QuantizedLinear;
-    if !mlx_core::models::qwen4_exp::tf32_enabled() {
-        return;
-    }
-    let ids = MxArray::from_uint32(&vec![0; 256], &[256]).unwrap();
-    if math::expert_tiles(&ids, 1).unwrap().is_none() {
-        return; // This primitive requires the NAX backend.
-    }
-    let (n, k) = (2048usize, 320usize);
     let w = MxArray::from_uint32(
         &(0..n * k / 4)
             .map(|i| (i as u32).wrapping_mul(0x9e3779b9))
@@ -6274,6 +6104,26 @@ fn compact_dense_prefill_preserves_affine_rounding_views_and_fallbacks() {
         .unwrap()
         .astype(DType::Float16)
         .unwrap();
+    (w, scales, biases)
+}
+
+fn nax_available() -> bool {
+    let probe = MxArray::from_uint32(&[0; 256], &[256]).unwrap();
+    math::expert_tiles(&probe, 1).unwrap().is_some()
+}
+
+#[test]
+fn compact_dense_prefill_preserves_affine_rounding_views_and_fallbacks() {
+    use mlx_core::array::DType;
+    use mlx_core::models::quantized_linear::QuantizedLinear;
+    if !mlx_core::models::qwen4_exp::tf32_enabled() {
+        return;
+    }
+    if !nax_available() {
+        return;
+    }
+    let (n, k) = (2048usize, 320usize);
+    let (w, scales, biases) = affine8_parts(n, k);
     let reference = QuantizedLinear::new(
         w.clone(),
         scales.clone(),
@@ -6384,10 +6234,44 @@ fn compact_dense_prefill_preserves_affine_rounding_views_and_fallbacks() {
     );
 }
 
+/// Router reference: `softmax_precise`, the top `top` of an argpartition over
+/// the last axis, scores renormalized over those picks.
+fn router_reference(logits: &MxArray, top: i64) -> (Vec<u32>, Vec<f32>) {
+    use mlx_core::nn::Activations;
+    let shape = logits.shape().unwrap();
+    let axis = shape.len() - 1;
+    let width = shape[axis];
+    let probs = Activations::softmax_precise(logits, Some(-1)).unwrap();
+    let ids = probs
+        .argpartition(-(top as i32), Some(-1))
+        .unwrap()
+        .slice_axis(axis, width - top, width)
+        .unwrap();
+    let scores = probs.take_along_axis(&ids, -1).unwrap();
+    let scores = scores
+        .div(&scores.sum(Some(&[-1]), Some(true)).unwrap())
+        .unwrap();
+    (
+        ids.to_uint32().unwrap().to_vec(),
+        scores.to_float32().unwrap().to_vec(),
+    )
+}
+
+/// IDs exactly equal; each score bit-equal or both NaN.
+fn assert_routes(ids: &MxArray, scores: &MxArray, want: &(Vec<u32>, Vec<f32>), label: &str) {
+    assert_eq!(&*ids.to_uint32().unwrap(), &want.0[..], "IDs: {label}");
+    let scores = scores.to_float32().unwrap();
+    for (i, (&a, &b)) in scores.iter().zip(&want.1).enumerate() {
+        assert!(
+            a == b || (a.is_nan() && b.is_nan()),
+            "score {i}: {label}, {a} vs {b}"
+        );
+    }
+}
+
 #[test]
 fn singleton_router_preserves_probability_rounding_ties_and_normalization() {
     use mlx_core::array::{DType, MxArray};
-    use mlx_core::nn::Activations;
     if !mlx_core::engine::persistence::compiled_forward_backend_available() {
         return;
     }
@@ -6408,35 +6292,14 @@ fn singleton_router_preserves_probability_rounding_ties_and_normalization() {
                 .unwrap()
                 .astype(dtype)
                 .unwrap();
-            let probs = Activations::softmax_precise(&x, Some(-1)).unwrap();
-            let want_ids = probs
-                .argpartition(-10, Some(-1))
-                .unwrap()
-                .slice_axis(2, 502, 512)
-                .unwrap();
-            let scores = probs.take_along_axis(&want_ids, -1).unwrap();
-            let want_scores = scores
-                .div(&scores.sum(Some(&[-1]), Some(true)).unwrap())
-                .unwrap();
+            let want = router_reference(&x, 10);
             let (mut ids, mut scores) = (std::ptr::null_mut(), std::ptr::null_mut());
             assert!(unsafe {
                 mlx_sys::mlx_qwen4_singleton_routes(x.as_raw_ptr(), &mut ids, &mut scores)
             });
             let ids = MxArray::from_handle(ids, "test route IDs").unwrap();
             let scores = MxArray::from_handle(scores, "test route scores").unwrap();
-            assert_eq!(
-                &*ids.to_uint32().unwrap(),
-                &*want_ids.to_uint32().unwrap(),
-                "IDs: {dtype:?} case {case}"
-            );
-            let actual = scores.to_float32().unwrap();
-            let expected = want_scores.to_float32().unwrap();
-            for (i, (&a, &b)) in actual.iter().zip(expected.iter()).enumerate() {
-                assert!(
-                    a == b || (a.is_nan() && b.is_nan()),
-                    "score {i}: {dtype:?} case {case}, {a} vs {b}"
-                );
-            }
+            assert_routes(&ids, &scores, &want, &format!("{dtype:?} case {case}"));
         }
     }
     let wide = MxArray::zeros(&[1, 2, 512], Some(DType::BFloat16)).unwrap();
@@ -6561,32 +6424,11 @@ fn reference_prefill_mixer_tile_preserves_affine8_projection() {
     if !mlx_core::models::qwen4_exp::tf32_enabled() {
         return;
     }
-    let ids = MxArray::from_uint32(&vec![0; 256], &[256]).unwrap();
-    if math::expert_tiles(&ids, 1).unwrap().is_none() {
+    if !nax_available() {
         return;
     }
     let (n, k) = (320usize, 10240usize);
-    let w = MxArray::from_uint32(
-        &(0..n * k / 4)
-            .map(|i| (i as u32).wrapping_mul(0x9e3779b9))
-            .collect::<Vec<_>>(),
-        &[n as i64, (k / 4) as i64],
-    )
-    .unwrap();
-    let scales = MxArray::from_float32(
-        &(0..n * k / 32)
-            .map(|i| ((i * 13 % 61) as f32 + 1.) / 65536.)
-            .collect::<Vec<_>>(),
-        &[n as i64, (k / 32) as i64],
-    )
-    .unwrap()
-    .astype(DType::Float16)
-    .unwrap();
-    let biases = scales
-        .mul_scalar(-128.)
-        .unwrap()
-        .astype(DType::Float16)
-        .unwrap();
+    let (w, scales, biases) = affine8_parts(n, k);
     let reference = QuantizedLinear::new(
         w.clone(),
         scales.clone(),
@@ -6674,7 +6516,6 @@ fn reference_prefill_mixer_tile_preserves_affine8_projection() {
 #[test]
 fn reference_prefill_router_preserves_probability_order_and_scores() {
     use mlx_core::array::DType;
-    use mlx_core::nn::Activations;
     if !mlx_core::engine::persistence::compiled_forward_backend_available() {
         return;
     }
@@ -6697,38 +6538,19 @@ fn reference_prefill_router_preserves_probability_order_and_scores() {
                 .unwrap()
                 .slice_axis(1, 1, (rows + 1) as i64)
                 .unwrap();
-            let probs = Activations::softmax_precise(&x, Some(-1)).unwrap();
-            let expected_ids = probs
-                .argpartition(-10, Some(-1))
-                .unwrap()
-                .slice_axis(2, 502, 512)
-                .unwrap();
-            let scores = probs.take_along_axis(&expected_ids, -1).unwrap();
-            let expected_scores = scores
-                .div(&scores.sum(Some(&[-1]), Some(true)).unwrap())
-                .unwrap();
+            let want = router_reference(&x, 10);
             let (mut ids, mut scores) = (std::ptr::null_mut(), std::ptr::null_mut());
             assert!(unsafe {
                 mlx_sys::mlx_qwen4_prefill_routes(x.as_raw_ptr(), &mut ids, &mut scores)
             });
             let ids = MxArray::from_handle(ids, "prefill route test IDs").unwrap();
             let scores = MxArray::from_handle(scores, "prefill route test scores").unwrap();
-            assert_eq!(
-                &*ids.to_uint32().unwrap(),
-                &*expected_ids.to_uint32().unwrap(),
-                "rows={rows}, dtype={dtype:?}"
+            assert_routes(
+                &ids,
+                &scores,
+                &want,
+                &format!("rows={rows}, dtype={dtype:?}"),
             );
-            for (&a, &b) in scores
-                .to_float32()
-                .unwrap()
-                .iter()
-                .zip(expected_scores.to_float32().unwrap().iter())
-            {
-                assert!(
-                    a == b || (a.is_nan() && b.is_nan()),
-                    "rows={rows}, dtype={dtype:?}: {a} != {b}"
-                );
-            }
         }
     }
     let x = MxArray::zeros(&[1, 4097, 512], Some(DType::BFloat16)).unwrap();
@@ -6791,6 +6613,36 @@ fn reference_prefill_ple_convolution_preserves_f32_taps_and_bf16_output() {
     }
 }
 
+/// Grouped RMS hyper-norm reference over `[rows, hc, h]` in F32, BF16 out.
+/// Plain array ops, never the ported norm, and in this order (mean, + eps,
+/// sqrt, div, then mul): the kernels are compared bit for bit against it.
+fn grouped_norm_reference(x: &MxArray, weight: &MxArray, hc: i64, h: i64, eps: f64) -> MxArray {
+    use mlx_core::array::DType;
+    let grouped = x
+        .astype(DType::Float32)
+        .unwrap()
+        .reshape(&[-1, hc, h])
+        .unwrap();
+    let denom = grouped
+        .square()
+        .unwrap()
+        .mean(Some(&[-1]), Some(true))
+        .unwrap()
+        .add_scalar(eps)
+        .unwrap()
+        .sqrt()
+        .unwrap();
+    grouped
+        .div(&denom)
+        .unwrap()
+        .mul(&weight.reshape(&[hc, h]).unwrap())
+        .unwrap()
+        .reshape(&[1, -1, hc * h])
+        .unwrap()
+        .astype(DType::BFloat16)
+        .unwrap()
+}
+
 #[test]
 fn reference_hyper_norm_preserves_mean_boundaries_and_offset_views() {
     use mlx_core::array::DType;
@@ -6823,33 +6675,8 @@ fn reference_hyper_norm_preserves_mean_boundaries_and_offset_views() {
             .unwrap()
             .slice_axis(1, 1, rows + 1)
             .unwrap();
-        // Independent array-op graph, including both F32 rounding boundaries
-        // around mean and epsilon; no dispatch back through the ported norm.
-        let grouped = input
-            .astype(DType::Float32)
-            .unwrap()
-            .reshape(&[-1, 4, 2560])
-            .unwrap();
-        let scale = weight.reshape(&[4, 2560]).unwrap();
         for eps in [1e-6, 1e-5] {
-            let denom = grouped
-                .square()
-                .unwrap()
-                .mean(Some(&[-1]), Some(true))
-                .unwrap()
-                .add_scalar(eps)
-                .unwrap()
-                .sqrt()
-                .unwrap();
-            let expected = grouped
-                .div(&denom)
-                .unwrap()
-                .mul(&scale)
-                .unwrap()
-                .reshape(&[1, rows, width])
-                .unwrap()
-                .astype(DType::BFloat16)
-                .unwrap();
+            let expected = grouped_norm_reference(&input, &weight, 4, 2560, eps);
             let raw = unsafe {
                 if rows <= 8 {
                     mlx_sys::mlx_qwen4_decode_norm(input.as_raw_ptr(), weight.as_raw_ptr(), eps)
@@ -6880,33 +6707,12 @@ fn shared_prefill_preserves_q8_values_companions_and_row_tails() {
     if !mlx_core::models::qwen4_exp::tf32_enabled() {
         return;
     }
-    let ids = MxArray::from_uint32(&vec![0; 256], &[256]).unwrap();
-    if math::expert_tiles(&ids, 1).unwrap().is_none() {
+    if !nax_available() {
         return;
     }
     let k = 2560;
     for n in [640, 1280] {
-        let w = MxArray::from_uint32(
-            &(0..n * k / 4)
-                .map(|i| (i as u32).wrapping_mul(0x9e3779b9))
-                .collect::<Vec<_>>(),
-            &[n as i64, (k / 4) as i64],
-        )
-        .unwrap();
-        let scales = MxArray::from_float32(
-            &(0..n * k / 32)
-                .map(|i| ((i * 13 % 61) as f32 + 1.) / 65536.)
-                .collect::<Vec<_>>(),
-            &[n as i64, (k / 32) as i64],
-        )
-        .unwrap()
-        .astype(DType::Float16)
-        .unwrap();
-        let biases = scales
-            .mul_scalar(-128.)
-            .unwrap()
-            .astype(DType::Float16)
-            .unwrap();
+        let (w, scales, biases) = affine8_parts(n, k);
         for rows in [512, 513, 1024] {
             let x = MxArray::from_float32(
                 &(0..(rows + 1) * k)
@@ -7028,30 +6834,8 @@ fn fused_injection_norm_preserves_stream_values_and_group_reduction() {
             .unwrap()
             .reshape(&[1, rows, 10240])
             .unwrap();
-        let grouped = stream
-            .astype(DType::Float32)
-            .unwrap()
-            .reshape(&[-1, 4, 2560])
-            .unwrap();
         for eps in [1e-6, 1e-5] {
-            let denom = grouped
-                .square()
-                .unwrap()
-                .mean(Some(&[-1]), Some(true))
-                .unwrap()
-                .add_scalar(eps)
-                .unwrap()
-                .sqrt()
-                .unwrap();
-            let expected = grouped
-                .div(&denom)
-                .unwrap()
-                .mul(&weight.reshape(&[4, 2560]).unwrap())
-                .unwrap()
-                .reshape(&[1, rows, 10240])
-                .unwrap()
-                .astype(DType::BFloat16)
-                .unwrap();
+            let expected = grouped_norm_reference(&stream, &weight, 4, 2560, eps);
             let (mut s, mut n) = (std::ptr::null_mut(), std::ptr::null_mut());
             assert!(unsafe {
                 mlx_sys::mlx_qwen4_inject_norm(
@@ -7290,9 +7074,7 @@ fn paged_index_keys_live_in_the_pool_plane() {
         return;
     }
     let path = fixture().join("bf16/paged");
-    let raw: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(path.join("config.json")).unwrap()).unwrap();
-    let mut config = config::Config::parse(&raw).unwrap();
+    let mut config = fixture_config(&path);
     config.indexer_budget = 8;
     let tokens: Vec<u32> = (0..90).map(|i| ((i * 5 + i / 3) % 17 + 3) as u32).collect();
     let make = |paged: bool| {
@@ -7366,14 +7148,12 @@ fn batched_qsa_matches_per_token_flat_and_paged() {
             .fold(0f32, f32::max)
     };
     let path = fixture().join("bf16/paged");
-    let raw: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(path.join("config.json")).unwrap()).unwrap();
     // Crosses page block 32 and exceeds the largest indexer budget (32).
     let tokens: Vec<u32> = (0..57).map(|i| ((i * 7 + i / 5) % 19 + 3) as u32).collect();
     let chunks = [7, 9, 13, 3, 1, 5, 17, 2];
     assert_eq!(chunks.iter().sum::<usize>(), tokens.len());
     for (budget, paged) in [(8, false), (8, true), (16, true), (32, false), (32, true)] {
-        let mut config = config::Config::parse(&raw).unwrap();
+        let mut config = fixture_config(&path);
         config.indexer_budget = budget;
         let layers = config.num_hidden_layers;
         let make = || {
@@ -7592,6 +7372,19 @@ pub(super) fn bf16_ulp_histogram(a: &[f32], b: &[f32]) -> ([usize; 5], u32) {
     (hist, max)
 }
 
+fn qsa_values(shape: &[i64], seed: usize, dtype: mlx_core::array::DType) -> MxArray {
+    let n = shape.iter().product::<i64>() as usize;
+    MxArray::from_float32(
+        &(0..n)
+            .map(|i| (((i * 37 + seed * 11) % 101) as f32 / 50.0 - 1.0) * 0.8)
+            .collect::<Vec<_>>(),
+        shape,
+    )
+    .unwrap()
+    .astype(dtype)
+    .unwrap()
+}
+
 /// The kernel against SDPA with a boolean mask built from the same
 /// picks (mlx-vlm's `build_mask`): selected blocks below each row's end, plus
 /// its incomplete tail block. -1 picks contribute nothing. Includes the
@@ -7604,18 +7397,6 @@ fn qsa_kernel_matches_masked_sdpa() {
     if !mlx_core::engine::persistence::compiled_forward_backend_available() {
         return;
     }
-    let values = |shape: &[i64], seed: usize, dtype: DType| {
-        let n = shape.iter().product::<i64>() as usize;
-        MxArray::from_float32(
-            &(0..n)
-                .map(|i| (((i * 37 + seed * 11) % 101) as f32 / 50.0 - 1.0) * 0.8)
-                .collect::<Vec<_>>(),
-            shape,
-        )
-        .unwrap()
-        .astype(dtype)
-        .unwrap()
-    };
     for dtype in [DType::BFloat16, DType::Float16] {
         for (heads, kv_heads, dim, base, t, topk, ratio) in [
             (4i64, 2i64, 32i64, 29usize, 13usize, 8usize, 4usize),
@@ -7628,12 +7409,12 @@ fn qsa_kernel_matches_masked_sdpa() {
                 "{dtype:?} heads={heads}/{kv_heads} dim={dim} base={base} t={t} ratio={ratio}"
             );
             let length = (base + t) as i64;
-            let q = values(&[1, heads, t as i64, dim], 1, dtype);
-            let k = values(&[1, kv_heads, length, dim], 2, dtype);
-            let v = values(&[1, kv_heads, length, dim], 3, dtype);
+            let q = qsa_values(&[1, heads, t as i64, dim], 1, dtype);
+            let k = qsa_values(&[1, kv_heads, length, dim], 2, dtype);
+            let v = qsa_values(&[1, kv_heads, length, dim], 3, dtype);
             let blocks = (base + t) / ratio;
-            let index_keys = values(&[blocks as i64, 16], 4, DType::BFloat16);
-            let query = values(&[1, 2, t as i64, 16], 5, DType::Float32);
+            let index_keys = qsa_values(&[blocks as i64, 16], 4, DType::BFloat16);
+            let query = qsa_values(&[1, 2, t as i64, 16], 5, DType::Float32);
             let (selected, query_ends) =
                 math::qsa_select(&query, &index_keys, base, ratio, topk).unwrap();
             let picks = selected.to_int32().unwrap().to_vec();
@@ -7695,9 +7476,9 @@ fn qsa_kernel_matches_masked_sdpa() {
             assert!(error < 0.04, "{label}: error {error}");
         }
     }
-    let q = values(&[1, 2, 1, 32], 1, DType::BFloat16);
-    let k = values(&[1, 2, 67, 32], 2, DType::BFloat16);
-    let v = values(&[1, 2, 67, 32], 3, DType::BFloat16);
+    let q = qsa_values(&[1, 2, 1, 32], 1, DType::BFloat16);
+    let k = qsa_values(&[1, 2, 67, 32], 2, DType::BFloat16);
+    let v = qsa_values(&[1, 2, 67, 32], 3, DType::BFloat16);
     let selected = MxArray::from_int32(&[0], &[1, 1, 1]).unwrap();
     let ends = MxArray::from_int32(&[67], &[1, 1]).unwrap();
     for (block, ok) in [(33, true), (34, false)] {
@@ -7733,25 +7514,6 @@ fn qsa_paired_kernel_matches_single_head_bit_for_bit() {
     if !mlx_core::engine::persistence::compiled_forward_backend_available() {
         return;
     }
-    let values = |shape: &[i64], seed: usize, dtype: DType| {
-        let n = shape.iter().product::<i64>() as usize;
-        MxArray::from_float32(
-            &(0..n)
-                .map(|i| (((i * 37 + seed * 11) % 101) as f32 / 50.0 - 1.0) * 0.8)
-                .collect::<Vec<_>>(),
-            shape,
-        )
-        .unwrap()
-        .astype(dtype)
-        .unwrap()
-    };
-    let bits = |a: &MxArray| {
-        a.to_float32()
-            .unwrap()
-            .iter()
-            .map(|x| x.to_bits())
-            .collect::<Vec<_>>()
-    };
     let (mut paired_cases, mut pairable_cases, mut capability_paired) = (0, 0, 0);
     for (heads, kv_heads, dim, length, t, topk, block, batch) in [
         (2i64, 2i64, 64i64, 70usize, 9usize, 3usize, 4usize, 2i64),
@@ -7766,9 +7528,9 @@ fn qsa_paired_kernel_matches_single_head_bit_for_bit() {
                 "{dtype:?} heads={heads}/{kv_heads} dim={dim} length={length} t={t} topk={topk} block={block} batch={batch}"
             );
             let rows = batch as usize * t;
-            let q = values(&[batch, heads, t as i64, dim], 1, dtype);
-            let k = values(&[batch, kv_heads, length as i64, dim], 2, dtype);
-            let v = values(&[batch, kv_heads, length as i64, dim], 3, dtype);
+            let q = qsa_values(&[batch, heads, t as i64, dim], 1, dtype);
+            let k = qsa_values(&[batch, kv_heads, length as i64, dim], 2, dtype);
+            let v = qsa_values(&[batch, kv_heads, length as i64, dim], 3, dtype);
             // Per row: a query end (the key length, one below it, an exact
             // block multiple, half a block past one, inside the first block,
             // anywhere) and sorted picks among its complete blocks, -1 first;
@@ -7835,13 +7597,13 @@ fn qsa_paired_kernel_matches_single_head_bit_for_bit() {
             );
             let (single, single_heads) = run(QsaKernel::SingleHead);
             assert_eq!(single_heads, 1, "{label}: the single-head kernel");
-            let want = bits(&single);
+            let want = f32_bits(&single);
             assert!(
                 want.iter().any(|&b| f32::from_bits(b) != 0.0),
                 "{label}: all-zero output"
             );
             let compare = |name: &str, got: &MxArray| {
-                let got = bits(got);
+                let got = f32_bits(got);
                 assert_eq!(got.len(), want.len(), "{label}: {name}");
                 let differing = want.iter().zip(&got).filter(|(a, b)| a != b).count();
                 if differing > 0 {
@@ -7911,21 +7673,9 @@ fn qsa_failed_pipeline_probe_is_retried() {
     }
     // A geometry no other test builds, so neither pipeline is cached yet.
     let (heads, kv_heads, dim, length, t, topk, block) = (4i64, 2i64, 64i64, 90i64, 5i64, 7i64, 4);
-    let values = |shape: &[i64], seed: usize| {
-        let n = shape.iter().product::<i64>() as usize;
-        MxArray::from_float32(
-            &(0..n)
-                .map(|i| (((i * 37 + seed * 11) % 101) as f32 / 50.0 - 1.0) * 0.8)
-                .collect::<Vec<_>>(),
-            shape,
-        )
-        .unwrap()
-        .astype(DType::BFloat16)
-        .unwrap()
-    };
-    let q = values(&[1, heads, t, dim], 1);
-    let k = values(&[1, kv_heads, length, dim], 2);
-    let v = values(&[1, kv_heads, length, dim], 3);
+    let q = qsa_values(&[1, heads, t, dim], 1, DType::BFloat16);
+    let k = qsa_values(&[1, kv_heads, length, dim], 2, DType::BFloat16);
+    let v = qsa_values(&[1, kv_heads, length, dim], 3, DType::BFloat16);
     let picks: Vec<i32> = (0..t * topk).map(|i| (i % topk * 2) as i32).collect();
     let ends = vec![length as i32 - 1; t as usize];
     let selected = MxArray::from_int32(&picks, &[1, t, topk]).unwrap();
@@ -7942,13 +7692,6 @@ fn qsa_failed_pipeline_probe_is_retried() {
             QsaKernel::ByCapability,
         )
         .unwrap()
-    };
-    let bits = |a: &MxArray| {
-        a.to_float32()
-            .unwrap()
-            .iter()
-            .map(|x| x.to_bits())
-            .collect::<Vec<_>>()
     };
     assert_eq!(math::qsa_fail_pipeline_probes(1), 0);
     let (first, first_heads) = run();
@@ -7975,7 +7718,11 @@ fn qsa_failed_pipeline_probe_is_retried() {
         second_heads, 2,
         "the call after the failed probe ran the {second_heads}-head kernel (the paired pipeline holds {paired_threads} threads)"
     );
-    assert_eq!(bits(&first), bits(&second), "single-head vs paired bits");
+    assert_eq!(
+        f32_bits(&first),
+        f32_bits(&second),
+        "single-head vs paired bits"
+    );
 }
 
 /// The per-token path partitions a row as long as its own block count; the
@@ -8058,8 +7805,6 @@ fn qsa_argpartition_ties_padded_rows() {
 #[test]
 fn bf16_paged_oracle_through_prefill_chunk() {
     let path = fixture().join("bf16/paged");
-    let raw: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(path.join("config.json")).unwrap()).unwrap();
     let oracle: serde_json::Value =
         serde_json::from_slice(&std::fs::read(path.join("oracle.json")).unwrap()).unwrap();
     let tokens: Vec<u32> = oracle["tokens"]
@@ -8073,7 +7818,7 @@ fn bf16_paged_oracle_through_prefill_chunk() {
         let config = if store.gguf {
             gguf::config(&store).unwrap()
         } else {
-            config::Config::parse(&raw).unwrap()
+            fixture_config(&path)
         };
         decoder::Decoder::new(config, store).unwrap()
     };
@@ -8937,13 +8682,6 @@ fn real_model_verify_rows_match_ar_steps() {
     let layers = config.num_hidden_layers;
     let top = config.num_experts_per_tok;
 
-    let bits = |a: &MxArray| -> Vec<u32> {
-        a.to_float32()
-            .unwrap()
-            .iter()
-            .map(|v| v.to_bits())
-            .collect()
-    };
     let prefill = |inner: &mut Inner, seq: u32| -> MxArray {
         inner.activate_paged_seq(seq).unwrap();
         prefill_all(&mut inner.decoder, &prompt)
@@ -8955,7 +8693,7 @@ fn real_model_verify_rows_match_ar_steps() {
     let mut ar = Vec::new();
     for k in 0..3 * VERIFIES + 7 {
         logits = inner.decoder.step(tokens[k]).unwrap();
-        ar.push(bits(&logits));
+        ar.push(f32_bits(&logits));
         tokens.push(argmax(&logits));
     }
     prefill(&mut inner, 2);
@@ -8994,7 +8732,7 @@ fn real_model_verify_rows_match_ar_steps() {
         let width = 3 + width3 as i64;
         assert_eq!(&*verified.shape().unwrap(), [width, 1, ar[0].len() as i64]);
         let rows: Vec<Vec<u32>> = (0..width)
-            .map(|r| bits(&verified.slice_axis(0, r, r + 1).unwrap()))
+            .map(|r| f32_bits(&verified.slice_axis(0, r, r + 1).unwrap()))
             .collect();
         let adapter = inner.decoder.paged.as_ref().unwrap();
         for layer in 0..(0..layers).filter(|&l| !config.linear(l)).count() as u32 {
@@ -9049,7 +8787,7 @@ fn real_model_verify_rows_match_ar_steps() {
         assert_eq!(inner.decoder.history.len(), prompt.len() + front);
         let step = inner.decoder.step(tokens[front]).unwrap();
         assert!(
-            bits(&step) == ar[front],
+            f32_bits(&step) == ar[front],
             "owner {seq} does not continue AR exactly after its verifies"
         );
     }
@@ -9320,6 +9058,40 @@ fn f32s(a: &MxArray) -> Vec<f32> {
         .to_float32()
         .unwrap()
         .to_vec()
+}
+
+/// Deterministic LCG values in `[-amp, amp)`.
+fn lcg_f32(n: usize, seed: u32, amp: f32) -> Vec<f32> {
+    let mut s = seed.wrapping_add(0x9e37_79b9);
+    (0..n)
+        .map(|_| {
+            s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let u = ((s >> 8) as f32) / ((1u32 << 24) as f32);
+            (u * 2.0 - 1.0) * amp
+        })
+        .collect()
+}
+
+fn lcg_bf16(shape: &[i64], seed: u32, amp: f32) -> MxArray {
+    let n = shape.iter().product::<i64>() as usize;
+    MxArray::from_float32(&lcg_f32(n, seed, amp), shape)
+        .unwrap()
+        .astype(mlx_core::array::DType::BFloat16)
+        .unwrap()
+}
+
+/// F32 `1 + v` norm weight of length `n`.
+fn lcg_norm_weight(n: usize, seed: u32, amp: f32) -> MxArray {
+    let w: Vec<f32> = lcg_f32(n, seed, amp).into_iter().map(|v| 1.0 + v).collect();
+    MxArray::from_float32(&w, &[n as i64]).unwrap()
+}
+
+fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
+    assert_eq!(a.len(), b.len());
+    a.iter()
+        .zip(b)
+        .map(|(x, y)| (x - y).abs())
+        .fold(0.0f32, f32::max)
 }
 
 /// Every cache array and every pool K/V position of a decoder's frontier.
@@ -10319,43 +10091,131 @@ fn cuda_phase0_flat_kv_end_to_end_prefill_decode_sparse_qsa_and_rollback() {
     assert_eq!(argmax(&after_fast), argmax(&after_ref));
 }
 
+/// Deterministic xorshift64 values in `[-scale, scale)` for the CUDA fixtures.
+struct XorRng(u64);
+
+impl XorRng {
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+
+    fn f32(&mut self, scale: f32) -> f32 {
+        let u = ((self.next_u64() >> 40) as f32) / ((1u32 << 24) as f32);
+        (u * 2.0 - 1.0) * scale
+    }
+}
+
+/// `(rel, norm_max, max_diff, max_ref)` of `got` against `want`: rel is the L2
+/// error over the reference L2 norm, norm_max the max error over `max(max_ref, 1)`.
+fn rel_error_stats(got: &[f32], want: &[f32]) -> (f32, f32, f32, f32) {
+    let mut max_diff = 0.0f32;
+    let mut max_ref = 0.0f32;
+    let mut diff_sq = 0.0f64;
+    let mut ref_sq = 0.0f64;
+    for (&a, &b) in got.iter().zip(want) {
+        let d = (a - b).abs();
+        max_diff = max_diff.max(d);
+        max_ref = max_ref.max(b.abs());
+        diff_sq += f64::from(d) * f64::from(d);
+        ref_sq += f64::from(b) * f64::from(b);
+    }
+    let rel = (diff_sq / (ref_sq + 1e-12)).sqrt() as f32;
+    (rel, max_diff / max_ref.max(1.0), max_diff, max_ref)
+}
+
+/// The full-geometry CUDA fixture, live, with direct GGUF residency.
+fn open_cuda_fixture_decoder(path: &Path) -> decoder::Decoder {
+    let store = weights::Store::open_fixture(path, None).unwrap();
+    let config = gguf::config(&store).unwrap();
+    let mut decoder = decoder::Decoder::new(config, store).unwrap();
+    go_live(&mut decoder, 0);
+    assert!(
+        decoder.weights.plan.direct,
+        "full-geometry CUDA fixture must activate direct GGUF residency"
+    );
+    decoder
+}
+
+/// A verify tree from per-node parents (`-1` for the root), with depths,
+/// ancestor masks and the four conv taps of each node's path.
+fn tree_from_parents(
+    tokens: Vec<u32>,
+    parent: Vec<i32>,
+) -> mlx_core::models::qwen3_5::verify_tree::VerifyTree {
+    let n = tokens.len();
+    let mut depth = vec![0i32; n];
+    let mut mask = vec![1u32; n];
+    let mut conv_taps = Vec::with_capacity(n);
+    let step_back = |idx: i32| -> i32 {
+        if idx >= 0 {
+            parent[idx as usize]
+        } else {
+            idx - 1
+        }
+    };
+    for i in 0..n {
+        if i > 0 {
+            let p = parent[i] as usize;
+            depth[i] = depth[p] + 1;
+            mask[i] = mask[p] | (1u32 << i);
+        }
+        let t3 = i as i32;
+        let t2 = step_back(t3);
+        let t1 = step_back(t2);
+        let t0 = step_back(t1);
+        conv_taps.push([t0, t1, t2, t3]);
+    }
+    mlx_core::models::qwen3_5::verify_tree::VerifyTree {
+        tokens,
+        parent,
+        depth,
+        ancestors_mask: mask,
+        conv_taps,
+        draft_probs: vec![1.0; n],
+        estimates: vec![1.0; n],
+        caps: vec![1.0; n],
+        on_chain: vec![false; n],
+    }
+}
+
+/// Node indices from the root down to `node`.
+fn tree_path(tree: &mlx_core::models::qwen3_5::verify_tree::VerifyTree, node: usize) -> Vec<usize> {
+    let mut path = Vec::new();
+    let mut cur = node as i32;
+    while cur >= 0 {
+        path.push(cur as usize);
+        cur = tree.parent[cur as usize];
+    }
+    path.reverse();
+    path
+}
+
 fn build_cuda_full_geometry_fixture() -> (Temp, std::path::PathBuf) {
     use mlx_core::utils::gguf::{GgufMetaValue, GgufTensorType};
     use mlx_core::utils::gguf_test_fixtures::build_minimal_gguf;
 
-    // Deterministic xorshift64 helper producing small well-conditioned values.
-    struct Rng(u64);
-    impl Rng {
-        fn next_u64(&mut self) -> u64 {
-            let mut x = self.0;
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            self.0 = x;
-            x
-        }
-        fn f32(&mut self, scale: f32) -> f32 {
-            let u = ((self.next_u64() >> 40) as f32) / ((1u32 << 24) as f32);
-            (u * 2.0 - 1.0) * scale
-        }
-    }
-    let mut rng = Rng(0x2026_022B_CAFE_BABEu64);
+    let mut rng = XorRng(0x2026_022B_CAFE_BABEu64);
 
-    let f32_bytes = |rng: &mut Rng, n: usize, scale: f32, bias: f32| -> Vec<u8> {
+    let f32_bytes = |rng: &mut XorRng, n: usize, scale: f32, bias: f32| -> Vec<u8> {
         let mut out = Vec::with_capacity(n * 4);
         for _ in 0..n {
             out.extend_from_slice(&(bias + rng.f32(scale)).to_le_bytes());
         }
         out
     };
-    let bf16_bytes = |rng: &mut Rng, n: usize, scale: f32| -> Vec<u8> {
+    let bf16_bytes = |rng: &mut XorRng, n: usize, scale: f32| -> Vec<u8> {
         let mut out = Vec::with_capacity(n * 2);
         for _ in 0..n {
             out.extend_from_slice(&half::bf16::from_f32(rng.f32(scale)).to_bits().to_le_bytes());
         }
         out
     };
-    let q8_0_bytes = |rng: &mut Rng, rows: usize, cols: usize, scale: f32| -> Vec<u8> {
+    let q8_0_bytes = |rng: &mut XorRng, rows: usize, cols: usize, scale: f32| -> Vec<u8> {
         let blocks = rows * (cols / 32);
         let mut out = Vec::with_capacity(blocks * 34);
         for _ in 0..blocks {
@@ -10368,7 +10228,7 @@ fn build_cuda_full_geometry_fixture() -> (Temp, std::path::PathBuf) {
         }
         out
     };
-    let q5_1_bytes = |rng: &mut Rng, rows: usize, cols: usize, scale: f32| -> Vec<u8> {
+    let q5_1_bytes = |rng: &mut XorRng, rows: usize, cols: usize, scale: f32| -> Vec<u8> {
         let blocks = rows * (cols / 32);
         let mut out = Vec::with_capacity(blocks * 24);
         for _ in 0..blocks {
@@ -10383,7 +10243,7 @@ fn build_cuda_full_geometry_fixture() -> (Temp, std::path::PathBuf) {
         }
         out
     };
-    let q4_k_bytes = |rng: &mut Rng, rows: usize, cols: usize, scale: f32| -> Vec<u8> {
+    let q4_k_bytes = |rng: &mut XorRng, rows: usize, cols: usize, scale: f32| -> Vec<u8> {
         let blocks = rows * (cols / 256);
         let mut out = Vec::with_capacity(blocks * 144);
         for _ in 0..blocks {
@@ -10401,7 +10261,7 @@ fn build_cuda_full_geometry_fixture() -> (Temp, std::path::PathBuf) {
         }
         out
     };
-    let q5_k_bytes = |rng: &mut Rng, rows: usize, cols: usize, scale: f32| -> Vec<u8> {
+    let q5_k_bytes = |rng: &mut XorRng, rows: usize, cols: usize, scale: f32| -> Vec<u8> {
         let blocks = rows * (cols / 256);
         let mut out = Vec::with_capacity(blocks * 176);
         for _ in 0..blocks {
@@ -10885,35 +10745,10 @@ fn cuda_phase2b_full_geometry_fast_vs_ref_parity() {
         return;
     }
     const VOCAB: usize = 64;
-    struct Rng(u64);
-    impl Rng {
-        fn next_u64(&mut self) -> u64 {
-            let mut x = self.0;
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            self.0 = x;
-            x
-        }
-        fn f32(&mut self, scale: f32) -> f32 {
-            let u = ((self.next_u64() >> 40) as f32) * (1.0 / ((1u64 << 24) as f32));
-            (u * 2.0 - 1.0) * scale
-        }
-    }
-    let mut rng = Rng(0x2B00_2026_1121_55AA);
+    let mut rng = XorRng(0x2B00_2026_1121_55AA);
     let (_dir, gguf_path) = build_cuda_full_geometry_fixture();
 
-    let open_decoder = || {
-        let store = weights::Store::open_fixture(&gguf_path, None).unwrap();
-        let config = gguf::config(&store).unwrap();
-        let mut decoder = decoder::Decoder::new(config, store).unwrap();
-        go_live(&mut decoder, 0);
-        assert!(
-            decoder.weights.plan.direct,
-            "full-geometry CUDA fixture must activate direct GGUF residency"
-        );
-        decoder
-    };
+    let open_decoder = || open_cuda_fixture_decoder(&gguf_path);
 
     let mut fast = open_decoder();
     let mut reference = open_decoder();
@@ -10924,23 +10759,7 @@ fn cuda_phase2b_full_geometry_fast_vs_ref_parity() {
         assert_eq!(g.len(), w.len(), "{label}: len mismatch");
         assert!(g.iter().all(|v| v.is_finite()), "{label}: non-finite fast");
         assert!(w.iter().all(|v| v.is_finite()), "{label}: non-finite ref");
-        let mut max_diff = 0.0f32;
-        let mut max_ref = 0.0f32;
-        let mut diff_sq = 0.0f64;
-        let mut ref_sq = 0.0f64;
-        for (&a, &b) in g.iter().zip(w.iter()) {
-            let d = (a - b).abs();
-            if d > max_diff {
-                max_diff = d;
-            }
-            if b.abs() > max_ref {
-                max_ref = b.abs();
-            }
-            diff_sq += f64::from(d) * f64::from(d);
-            ref_sq += f64::from(b) * f64::from(b);
-        }
-        let rel = (diff_sq / (ref_sq + 1e-12)).sqrt() as f32;
-        let norm_max = max_diff / max_ref.max(1.0);
+        let (rel, norm_max, max_diff, max_ref) = rel_error_stats(&g, &w);
         eprintln!(
             "[phase2b-parity] {label}: max_diff={max_diff:.5}, max_ref={max_ref:.3}, norm_max={norm_max:.5}, rel={rel:.5}, argmax=({},{})",
             argmax(got),
@@ -11125,14 +10944,7 @@ fn cuda_phase3a_deferred_gdn_settle_rollback_parity() {
     }
     const VOCAB: usize = 64;
     let (_dir, gguf_path) = build_cuda_full_geometry_fixture();
-    let open_decoder = || {
-        let store = weights::Store::open_fixture(&gguf_path, None).unwrap();
-        let config = gguf::config(&store).unwrap();
-        let mut decoder = decoder::Decoder::new(config, store).unwrap();
-        go_live(&mut decoder, 0);
-        assert!(decoder.weights.plan.direct);
-        decoder
-    };
+    let open_decoder = || open_cuda_fixture_decoder(&gguf_path);
     let mut fast = open_decoder();
     let mut reference = open_decoder();
 
@@ -11141,19 +10953,7 @@ fn cuda_phase3a_deferred_gdn_settle_rollback_parity() {
         let w = want.to_float32().unwrap();
         assert_eq!(g.len(), w.len(), "{label}: len mismatch");
         assert!(g.iter().all(|v| v.is_finite()), "{label}: non-finite fast");
-        let mut max_diff = 0.0f32;
-        let mut max_ref = 0.0f32;
-        let mut diff_sq = 0.0f64;
-        let mut ref_sq = 0.0f64;
-        for (&a, &b) in g.iter().zip(w.iter()) {
-            let d = (a - b).abs();
-            max_diff = max_diff.max(d);
-            max_ref = max_ref.max(b.abs());
-            diff_sq += f64::from(d) * f64::from(d);
-            ref_sq += f64::from(b) * f64::from(b);
-        }
-        let rel = (diff_sq / (ref_sq + 1e-12)).sqrt() as f32;
-        let norm_max = max_diff / max_ref.max(1.0);
+        let (rel, norm_max, max_diff, max_ref) = rel_error_stats(&g, &w);
         let rows = g.len() / VOCAB;
         eprintln!(
             "[phase3a-deferred] {label}: rows={rows} max_diff={max_diff:.5} max_ref={max_ref:.3} norm_max={norm_max:.5} rel={rel:.5}"
@@ -11426,71 +11226,15 @@ fn cuda_phase3b_tree_verify_noncontig_and_sparse_parity() {
     }
     const VOCAB: usize = 64;
     let (_dir, gguf_path) = build_cuda_full_geometry_fixture();
-    let open_decoder = || {
-        let store = weights::Store::open_fixture(&gguf_path, None).unwrap();
-        let config = gguf::config(&store).unwrap();
-        let mut decoder = decoder::Decoder::new(config, store).unwrap();
-        go_live(&mut decoder, 0);
-        assert!(decoder.weights.plan.direct);
-        decoder
-    };
+    let open_decoder = || open_cuda_fixture_decoder(&gguf_path);
     let mut fast = open_decoder();
     let mut fast_ar = open_decoder();
     let mut reference = open_decoder();
 
-    let make_tree = |tokens: Vec<u32>, parent: Vec<i32>| -> VerifyTree {
-        let n = tokens.len();
-        let mut depth = vec![0i32; n];
-        let mut mask = vec![1u32; n];
-        let mut conv_taps = Vec::with_capacity(n);
-        let step_back = |idx: i32| -> i32 {
-            if idx >= 0 {
-                parent[idx as usize]
-            } else {
-                idx - 1
-            }
-        };
-        for i in 0..n {
-            if i > 0 {
-                let p = parent[i] as usize;
-                depth[i] = depth[p] + 1;
-                mask[i] = mask[p] | (1u32 << i);
-            }
-            let t3 = i as i32;
-            let t2 = step_back(t3);
-            let t1 = step_back(t2);
-            let t0 = step_back(t1);
-            conv_taps.push([t0, t1, t2, t3]);
-        }
-        VerifyTree {
-            tokens,
-            parent,
-            depth,
-            ancestors_mask: mask,
-            conv_taps,
-            draft_probs: vec![1.0; n],
-            estimates: vec![1.0; n],
-            caps: vec![1.0; n],
-            on_chain: vec![false; n],
-        }
-    };
-
     let assert_row_close = |label: &str, got: &[f32], want: &[f32], rel_tol: f32| {
         assert_eq!(got.len(), want.len(), "{label}: len mismatch");
         assert!(got.iter().all(|v| v.is_finite()), "{label}: non-finite");
-        let mut max_diff = 0.0f32;
-        let mut max_ref = 0.0f32;
-        let mut diff_sq = 0.0f64;
-        let mut ref_sq = 0.0f64;
-        for (&a, &b) in got.iter().zip(want.iter()) {
-            let d = (a - b).abs();
-            max_diff = max_diff.max(d);
-            max_ref = max_ref.max(b.abs());
-            diff_sq += f64::from(d) * f64::from(d);
-            ref_sq += f64::from(b) * f64::from(b);
-        }
-        let rel = (diff_sq / (ref_sq + 1e-12)).sqrt() as f32;
-        let norm_max = max_diff / max_ref.max(1.0);
+        let (rel, norm_max, max_diff, _) = rel_error_stats(got, want);
         assert!(
             rel <= rel_tol && norm_max <= rel_tol * 2.0,
             "{label}: max_diff={max_diff:.5} norm_max={norm_max:.5} rel={rel:.5} > {rel_tol}"
@@ -11507,13 +11251,7 @@ fn cuda_phase3b_tree_verify_noncontig_and_sparse_parity() {
         let mut out = vec![0.0f32; tree.len() * VOCAB];
         for node in 0..tree.len() {
             dec.restore_state(base_snap.clone());
-            let mut path = Vec::new();
-            let mut cur = node as i32;
-            while cur >= 0 {
-                path.push(cur as usize);
-                cur = tree.parent[cur as usize];
-            }
-            path.reverse();
+            let path = tree_path(tree, node);
             let mut last = None;
             for &idx in &path {
                 last = Some(with_cuda_qwen4_fast(use_fast, || dec.step(tree.tokens[idx])).unwrap());
@@ -11535,7 +11273,7 @@ fn cuda_phase3b_tree_verify_noncontig_and_sparse_parity() {
     //    NON-CONTIGUOUS branch `[0, 5, 6, 7]` (tests kv_compact_rows, PLE conv
     //    history rebuild, GDN conv rebuild, prev_indices arming, QSA index block!).
     //    Tree: 0 -> 1 -> 2 -> 3 -> 4; 0 -> 5 -> 6 -> 7 -> 8; 1 -> 9 -> 10; 5 -> 11
-    let tree1 = make_tree(
+    let tree1 = tree_from_parents(
         vec![5, 11, 17, 23, 29, 31, 37, 41, 43, 47, 53, 59],
         vec![-1, 0, 1, 2, 3, 0, 5, 6, 7, 1, 9, 5],
     );
@@ -11572,7 +11310,7 @@ fn cuda_phase3b_tree_verify_noncontig_and_sparse_parity() {
 
     // 3. Cycle 2: 10-node branching tree folding NON-CONTIGUOUS `prev_indices` from
     //    cycle 1 in-register -> verify EVERY node -> commit CONTIGUOUS prefix `[0, 1, 2]`.
-    let tree2 = make_tree(
+    let tree2 = tree_from_parents(
         vec![2, 8, 14, 20, 26, 32, 38, 44, 50, 56],
         vec![-1, 0, 1, 2, 3, 0, 5, 6, 1, 8],
     );
@@ -11611,7 +11349,7 @@ fn cuda_phase3b_tree_verify_noncontig_and_sparse_parity() {
     //    NON-CONTIGUOUS branch of length 10 (`>= ple_keep = 9`!) -> transition
     //    directly into linear `verify_chunk_deferred(&[anchor])` (tests
     //    remaining==1 end-of-turn fold of `prev_indices`) -> settle + AR steps!
-    let tree3 = make_tree(
+    let tree3 = tree_from_parents(
         (0..16u32).map(|i| (i * 3 + 1) % VOCAB as u32).collect(),
         vec![-1, 0, 1, 2, 3, 4, 0, 6, 7, 8, 9, 10, 11, 12, 13, 14],
     );
@@ -11707,7 +11445,7 @@ fn cuda_phase3b_tree_verify_noncontig_and_sparse_parity() {
 
     // Depth <= 2 tree (`pre_kv_len = 2068`, `2068 % 4 == 0`), so ALL nodes have
     // identical `complete = 517` blocks to AR (100% exact sparse QSA equivalence!).
-    let sp_tree = make_tree(
+    let sp_tree = tree_from_parents(
         vec![4, 9, 15, 21, 27, 33, 39, 45],
         vec![-1, 0, 1, 0, 3, 0, 5, 3],
     );
@@ -11798,43 +11536,6 @@ fn cuda_sparse_qsa_paged_verify_tree_block_boundary_parity() {
         decoder
     };
 
-    let make_tree = |tokens: Vec<u32>, parent: Vec<i32>| -> VerifyTree {
-        let n = tokens.len();
-        let mut depth = vec![0i32; n];
-        let mut mask = vec![1u32; n];
-        let mut conv_taps = Vec::with_capacity(n);
-        let step_back = |idx: i32| -> i32 {
-            if idx >= 0 {
-                parent[idx as usize]
-            } else {
-                idx - 1
-            }
-        };
-        for i in 0..n {
-            if i > 0 {
-                let p = parent[i] as usize;
-                depth[i] = depth[p] + 1;
-                mask[i] = mask[p] | (1u32 << i);
-            }
-            let t3 = i as i32;
-            let t2 = step_back(t3);
-            let t1 = step_back(t2);
-            let t0 = step_back(t1);
-            conv_taps.push([t0, t1, t2, t3]);
-        }
-        VerifyTree {
-            tokens,
-            parent,
-            depth,
-            ancestors_mask: mask,
-            conv_taps,
-            draft_probs: vec![1.0; n],
-            estimates: vec![1.0; n],
-            caps: vec![1.0; n],
-            on_chain: vec![false; n],
-        }
-    };
-
     let argmax_row = |row: &[f32]| -> usize {
         row.iter()
             .enumerate()
@@ -11845,19 +11546,7 @@ fn cuda_sparse_qsa_paged_verify_tree_block_boundary_parity() {
     let assert_row_close = |label: &str, got: &[f32], want: &[f32], rel_tol: f32| {
         assert_eq!(got.len(), want.len(), "{label}: len mismatch");
         assert!(got.iter().all(|v| v.is_finite()), "{label}: non-finite");
-        let mut max_diff = 0.0f32;
-        let mut max_ref = 0.0f32;
-        let mut diff_sq = 0.0f64;
-        let mut ref_sq = 0.0f64;
-        for (&a, &b) in got.iter().zip(want.iter()) {
-            let d = (a - b).abs();
-            max_diff = max_diff.max(d);
-            max_ref = max_ref.max(b.abs());
-            diff_sq += f64::from(d) * f64::from(d);
-            ref_sq += f64::from(b) * f64::from(b);
-        }
-        let rel = (diff_sq / (ref_sq + 1e-12)).sqrt() as f32;
-        let norm_max = max_diff / max_ref.max(1.0);
+        let (rel, norm_max, max_diff, _) = rel_error_stats(got, want);
         assert!(
             rel <= rel_tol && norm_max <= rel_tol * 2.0,
             "{label}: max_diff={max_diff:.5} norm_max={norm_max:.5} rel={rel:.5} > {rel_tol}"
@@ -11877,13 +11566,7 @@ fn cuda_sparse_qsa_paged_verify_tree_block_boundary_parity() {
         let base_snap = dec.snapshot();
         let mut out = vec![0.0f32; tree.len() * VOCAB];
         for node in 0..tree.len() {
-            let mut path = Vec::new();
-            let mut cur = node as i32;
-            while cur >= 0 {
-                path.push(cur as usize);
-                cur = tree.parent[cur as usize];
-            }
-            path.reverse();
+            let path = tree_path(tree, node);
             let mut last = None;
             for &idx in &path {
                 last = Some(with_cuda_qwen4_fast(true, || dec.step(tree.tokens[idx])).unwrap());
@@ -11923,7 +11606,7 @@ fn cuda_sparse_qsa_paged_verify_tree_block_boundary_parity() {
         // Tree: 0 -> 1 -> 2 -> 3 -> 4 (depth 4 completes block 514);
         //       0 -> 5 -> 6 -> 7 -> 8 (second branch also completes block 514 with different keys);
         //       5 -> 9
-        let tree_a = make_tree(
+        let tree_a = tree_from_parents(
             vec![3, 11, 19, 27, 35, 7, 15, 23, 31, 47],
             vec![-1, 0, 1, 2, 3, 0, 5, 6, 7, 5],
         );
@@ -11955,7 +11638,7 @@ fn cuda_sparse_qsa_paged_verify_tree_block_boundary_parity() {
         // Tree: 0 -> 1 -> 2 -> 3 -> 4 -> 5;
         //       0 -> 6 -> 7 -> 8 -> 9 -> 10;
         //       6 -> 11
-        let tree_b = make_tree(
+        let tree_b = tree_from_parents(
             vec![4, 10, 16, 22, 28, 34, 9, 17, 25, 33, 41, 53],
             vec![-1, 0, 1, 2, 3, 4, 0, 6, 7, 8, 9, 6],
         );
@@ -12048,16 +11731,7 @@ fn cuda_paged_qsa_topk_over_512_falls_back_cleanly_for_dense_prefill_and_decode(
     let assert_close = |label: &str, got: &[f32], want: &[f32]| {
         assert_eq!(got.len(), want.len(), "{label}: len mismatch");
         assert!(got.iter().all(|v| v.is_finite()), "{label}: non-finite");
-        let mut max_diff = 0.0f32;
-        let mut diff_sq = 0.0f64;
-        let mut ref_sq = 0.0f64;
-        for (&a, &b) in got.iter().zip(want.iter()) {
-            let d = (a - b).abs();
-            max_diff = max_diff.max(d);
-            diff_sq += f64::from(d) * f64::from(d);
-            ref_sq += f64::from(b) * f64::from(b);
-        }
-        let rel = (diff_sq / (ref_sq + 1e-12)).sqrt() as f32;
+        let (rel, _, max_diff, _) = rel_error_stats(got, want);
         assert!(
             rel <= 0.015,
             "{label}: rel={rel:.5} max_diff={max_diff:.5} > 0.015"
@@ -12119,8 +11793,7 @@ fn cuda_paged_gather_window_supports_fp32_and_fp16_activations() {
         return;
     }
     let path = fixture().join("bf16/paged");
-    let raw = serde_json::from_slice(&std::fs::read(path.join("config.json")).unwrap()).unwrap();
-    let mut c = config::Config::parse(&raw).unwrap();
+    let mut c = fixture_config(&path);
     c.kv_format = mlx_core::transformer::KvFormat::Bf16;
     let kh = c.num_key_value_heads;
     let hd = c.head_dim;
@@ -12194,6 +11867,15 @@ fn cuda_paged_gather_window_supports_fp32_and_fp16_activations() {
     }
 }
 
+fn host_with_free(free: u64) -> memory::HostMemory {
+    memory::HostMemory {
+        physical: 128 << 30,
+        free,
+        file: 0,
+        ..memory::HostMemory::default()
+    }
+}
+
 /// On CUDA, a rolling BF16 decode checkpoint preflights room and live
 /// headroom before `decoder.cell()`: with no free host memory it refuses
 /// (`refused_live` grows, nothing is published) and generation continues.
@@ -12231,12 +11913,7 @@ fn cuda_state_fits_live_for_store_handles_zero_net_and_freelist_reclaim() {
         .unwrap();
     assert_eq!(inner.decoder.history.len(), 32);
 
-    let tight = memory::HostMemory {
-        physical: 128 << 30,
-        free: 0,
-        file: 0,
-        ..memory::HostMemory::default()
-    };
+    let tight = host_with_free(0);
     let before_refused = inner.prefix_states.counters.refused_live;
     {
         let _host = memory::scoped_test_host(tight);
@@ -12279,12 +11956,7 @@ fn cuda_state_fits_live_for_store_handles_zero_net_and_freelist_reclaim() {
     // 1. Host available dips 256 MiB below `DIRECT_TURN_FLOOR` (still > 0), while
     //    `active <= limit`: replacing seq 1's own rolling checkpoint (`host_net == 0`)
     //    must succeed with zero `refused_live`.
-    let dipped = memory::HostMemory {
-        physical: 128 << 30,
-        free: memory::DIRECT_TURN_FLOOR - (256 << 20),
-        file: 0,
-        ..memory::HostMemory::default()
-    };
+    let dipped = host_with_free(memory::DIRECT_TURN_FLOOR - (256 << 20));
     let refused_before = inner.prefix_states.counters.refused_live;
     {
         let _host = memory::scoped_test_host(dipped);
@@ -12302,12 +11974,7 @@ fn cuda_state_fits_live_for_store_handles_zero_net_and_freelist_reclaim() {
 
     // 2. Synthetic OOM (`free == 0, file == 0`) and low-RAM (`free < 1 GiB`) stay
     //    strictly refused even at `cell_net == 0`.
-    let oom = memory::HostMemory {
-        physical: 128 << 30,
-        free: 0,
-        file: 0,
-        ..memory::HostMemory::default()
-    };
+    let oom = host_with_free(0);
     {
         let _host = memory::scoped_test_host(oom);
         assert!(
@@ -12315,12 +11982,7 @@ fn cuda_state_fits_live_for_store_handles_zero_net_and_freelist_reclaim() {
             "free == 0, file == 0 must still refuse even for zero-net stores"
         );
     }
-    let below_one_gib = memory::HostMemory {
-        physical: 128 << 30,
-        free: (1 << 30) - (1 << 20),
-        file: 0,
-        ..memory::HostMemory::default()
-    };
+    let below_one_gib = host_with_free((1 << 30) - (1 << 20));
     {
         let _host = memory::scoped_test_host(below_one_gib);
         assert!(
@@ -12348,12 +12010,7 @@ fn cuda_state_fits_live_for_store_handles_zero_net_and_freelist_reclaim() {
     }
     let seeded_cache = mlx_core::array::memory::cache_memory_bytes();
     if seeded_cache >= (16 << 20) {
-        let near_floor = memory::HostMemory {
-            physical: 128 << 30,
-            free: memory::DIRECT_TURN_FLOOR.saturating_sub(seeded_cache / 2),
-            file: 0,
-            ..memory::HostMemory::default()
-        };
+        let near_floor = host_with_free(memory::DIRECT_TURN_FLOOR.saturating_sub(seeded_cache / 2));
         let clears_before = mlx_core::array::memory::TEST_CLEAR_CACHE_CALLS.with(|c| c.get());
         {
             let _host = memory::scoped_test_host(near_floor);
@@ -12493,12 +12150,7 @@ fn cuda_shared_rolling_bf16_checkpoint_survives_peer_abort_and_advance_until_las
         // Under dipped RAM (< DIRECT_TURN_FLOOR) with empty CUDA cache, preflight MUST
         // refuse because `cp_32` is shared with `seq 2` and therefore NOT freed!
         mlx_core::array::memory::synchronize_and_clear_cache();
-        let dipped = memory::HostMemory {
-            physical: 128 << 30,
-            free: memory::DIRECT_TURN_FLOOR - (256 << 20),
-            file: 0,
-            ..memory::HostMemory::default()
-        };
+        let dipped = host_with_free(memory::DIRECT_TURN_FLOOR - (256 << 20));
         {
             let _host = memory::scoped_test_host(dipped);
             assert!(
@@ -13245,48 +12897,28 @@ fn qwen4_fused_gguf_weights_split_order_and_forward_parity() {
         }
         let cfg = gguf::config(&store).unwrap();
         let mut dec = decoder::Decoder::new(cfg, store).unwrap();
-        let p = dec
-            .prefill_chunk(&[1, 5, 9, 12], None, true)
-            .unwrap()
-            .astype(DType::Float32)
-            .unwrap()
-            .to_float32()
-            .unwrap()
-            .to_vec();
-        let s = dec
-            .step(7)
-            .unwrap()
-            .astype(DType::Float32)
-            .unwrap()
-            .to_float32()
-            .unwrap()
-            .to_vec();
+        let p = f32s(&dec.prefill_chunk(&[1, 5, 9, 12], None, true).unwrap());
+        let s = f32s(&dec.step(7).unwrap());
         (p, s)
     };
 
     for hot in [false, true] {
         let (want_p, want_s) = run(&unfused_path, hot);
         let (got_p, got_s) = run(&fused_path, hot);
-        let max_diff = |a: &[f32], b: &[f32]| {
-            a.iter()
-                .zip(b.iter())
-                .map(|(x, y)| (x - y).abs())
-                .fold(0.0f32, f32::max)
-        };
         assert!(
-            max_diff(&got_p, &want_p) < 1e-3,
+            max_abs_diff(&got_p, &want_p) < 1e-3,
             "hot={hot} prefill fused vs unfused max_diff={}",
-            max_diff(&got_p, &want_p)
+            max_abs_diff(&got_p, &want_p)
         );
         assert!(
-            max_diff(&got_s, &want_s) < 1e-3,
+            max_abs_diff(&got_s, &want_s) < 1e-3,
             "hot={hot} decode fused vs unfused max_diff={}",
-            max_diff(&got_s, &want_s)
+            max_abs_diff(&got_s, &want_s)
         );
         // Swapping [alpha, beta] order must diverge noticeably.
         let (bad_p, bad_s) = run(&swapped_path, hot);
         assert!(
-            max_diff(&bad_p, &want_p).max(max_diff(&bad_s, &want_s)) > 1e-2,
+            max_abs_diff(&bad_p, &want_p).max(max_abs_diff(&bad_s, &want_s)) > 1e-2,
             "swapped alpha/beta order must diverge from beta-first order"
         );
     }
@@ -13644,18 +13276,8 @@ fn qwen4_inline_gguf_mtp_auxiliary_isolation_validation_and_forward_parity() {
     let (next_fb, logits_fb, _draft_fb) = dec_fallback
         .draft_step(std::slice::from_ref(&h2), &[11], 2, &mut cache_fb)
         .unwrap();
-    let next_fb_v = next_fb
-        .astype(DType::Float32)
-        .unwrap()
-        .to_float32()
-        .unwrap()
-        .to_vec();
-    let logits_fb_v = logits_fb
-        .astype(DType::Float32)
-        .unwrap()
-        .to_float32()
-        .unwrap()
-        .to_vec();
+    let next_fb_v = f32s(&next_fb);
+    let logits_fb_v = f32s(&logits_fb);
 
     // 3. Install 3-bank native GGUF MTP experts and verify exact parity with fallback.
     let mut store_banks = weights::Store::open_fixture(&mtp_path, None).unwrap();
@@ -13690,34 +13312,18 @@ fn qwen4_inline_gguf_mtp_auxiliary_isolation_validation_and_forward_parity() {
     let (next_bk, logits_bk, _) = dec_banks
         .draft_step(std::slice::from_ref(&h2), &[11], 2, &mut cache_bk)
         .unwrap();
-    let next_bk_v = next_bk
-        .astype(DType::Float32)
-        .unwrap()
-        .to_float32()
-        .unwrap()
-        .to_vec();
-    let logits_bk_v = logits_bk
-        .astype(DType::Float32)
-        .unwrap()
-        .to_float32()
-        .unwrap()
-        .to_vec();
+    let next_bk_v = f32s(&next_bk);
+    let logits_bk_v = f32s(&logits_bk);
 
-    let max_diff = |a: &[f32], b: &[f32]| {
-        a.iter()
-            .zip(b.iter())
-            .map(|(x, y)| (x - y).abs())
-            .fold(0.0f32, f32::max)
-    };
     assert!(
-        max_diff(&next_bk_v, &next_fb_v) < 1e-4,
+        max_abs_diff(&next_bk_v, &next_fb_v) < 1e-4,
         "resident 3-bank MTP vs per-expert fallback next_hidden diff={}",
-        max_diff(&next_bk_v, &next_fb_v)
+        max_abs_diff(&next_bk_v, &next_fb_v)
     );
     assert!(
-        max_diff(&logits_bk_v, &logits_fb_v) < 1e-4,
+        max_abs_diff(&logits_bk_v, &logits_fb_v) < 1e-4,
         "resident 3-bank MTP vs per-expert fallback logits diff={}",
-        max_diff(&logits_bk_v, &logits_fb_v)
+        max_abs_diff(&logits_bk_v, &logits_fb_v)
     );
 
     // 4. Explicit upstream reference math for single-token inline MTP step (position 0,
@@ -13727,18 +13333,8 @@ fn qwen4_inline_gguf_mtp_auxiliary_isolation_validation_and_forward_parity() {
     let (got_next0, got_logits0, _) = dec_banks
         .draft_step(std::slice::from_ref(&h2), &[11], 0, &mut cache_pos0)
         .unwrap();
-    let got_next0_v = got_next0
-        .astype(DType::Float32)
-        .unwrap()
-        .to_float32()
-        .unwrap()
-        .to_vec();
-    let got_logits0_v = got_logits0
-        .astype(DType::Float32)
-        .unwrap()
-        .to_float32()
-        .unwrap()
-        .to_vec();
+    let got_next0_v = f32s(&got_next0);
+    let got_logits0_v = f32s(&got_logits0);
 
     let ref_inline_mtp = |swap_eh: bool| -> (Vec<f32>, Vec<f32>) {
         let mut s = weights::Store::open_fixture(&mtp_path, None).unwrap();
@@ -13924,37 +13520,26 @@ fn qwen4_inline_gguf_mtp_auxiliary_isolation_validation_and_forward_parity() {
         let x2 = ref_inject(&x1, &mlp_out, &mlp_gate.unwrap());
         let (mixed, _) = ref_hyper(&mut s, &x2, "blk.4.nextn.hc_head", false);
         let logits = s.linear("output.weight", &mixed).unwrap();
-        (
-            x2.astype(DType::Float32)
-                .unwrap()
-                .to_float32()
-                .unwrap()
-                .to_vec(),
-            logits
-                .astype(DType::Float32)
-                .unwrap()
-                .to_float32()
-                .unwrap()
-                .to_vec(),
-        )
+        (f32s(&x2), f32s(&logits))
     };
 
     let (ref_next0, ref_logits0) = ref_inline_mtp(false);
     assert!(
-        max_diff(&got_next0_v, &ref_next0) < 1e-4,
+        max_abs_diff(&got_next0_v, &ref_next0) < 1e-4,
         "inline MTP next_hidden vs reference diff={}",
-        max_diff(&got_next0_v, &ref_next0)
+        max_abs_diff(&got_next0_v, &ref_next0)
     );
     assert!(
-        max_diff(&got_logits0_v, &ref_logits0) < 1e-4,
+        max_abs_diff(&got_logits0_v, &ref_logits0) < 1e-4,
         "inline MTP logits vs reference diff={}",
-        max_diff(&got_logits0_v, &ref_logits0)
+        max_abs_diff(&got_logits0_v, &ref_logits0)
     );
 
     // Negative check: swapping [h_norm, e_norm] order in reference must diverge!
     let (swapped_next0, swapped_logits0) = ref_inline_mtp(true);
     assert!(
-        max_diff(&got_next0_v, &swapped_next0).max(max_diff(&got_logits0_v, &swapped_logits0))
+        max_abs_diff(&got_next0_v, &swapped_next0)
+            .max(max_abs_diff(&got_logits0_v, &swapped_logits0))
             > 1e-2,
         "swapped [h_norm, e_norm] order must diverge from [e_norm, h_norm]"
     );
@@ -14016,26 +13601,8 @@ fn qwen4_35b_metal_gdn_decode_verify_tree_settle_and_prefill_parity() {
     let hist_len: usize = kc - 1;
     let eps: f64 = 1e-6;
 
-    let det_f32 = |n: usize, seed: u32, scale: f32| -> Vec<f32> {
-        let mut s = seed.wrapping_add(0x9e37_79b9);
-        (0..n)
-            .map(|_| {
-                s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                let u = ((s >> 8) as f32) / ((1u32 << 24) as f32);
-                (u * 2.0 - 1.0) * scale
-            })
-            .collect()
-    };
-    let max_diff = |a: &[f32], b: &[f32]| -> f32 {
-        assert_eq!(a.len(), b.len());
-        a.iter()
-            .zip(b.iter())
-            .map(|(x, y)| (x - y).abs())
-            .fold(0.0f32, f32::max)
-    };
-
     let conv_w =
-        MxArray::from_float32(&det_f32(width * kc, 11, 0.35), &[width as i64, kc as i64]).unwrap();
+        MxArray::from_float32(&lcg_f32(width * kc, 11, 0.35), &[width as i64, kc as i64]).unwrap();
     let scale = MxArray::from_float32(
         &(0..hv)
             .map(|i| -0.05 - 0.01 * (i as f32))
@@ -14043,7 +13610,7 @@ fn qwen4_35b_metal_gdn_decode_verify_tree_settle_and_prefill_parity() {
         &[hv as i64],
     )
     .unwrap();
-    let dt = MxArray::from_float32(&det_f32(hv, 23, 0.5), &[hv as i64]).unwrap();
+    let dt = MxArray::from_float32(&lcg_f32(hv, 23, 0.5), &[hv as i64]).unwrap();
     let norm_w = MxArray::from_float32(
         &(0..vd)
             .map(|i| 0.8 + 0.003 * (i as f32))
@@ -14128,30 +13695,18 @@ fn qwen4_35b_metal_gdn_decode_verify_tree_settle_and_prefill_parity() {
     };
 
     // 1. Complete GDN + strided QKV/Z from fused attn_qkv_gate [1, 1, 12288]
-    let fused_1 = MxArray::from_float32(
-        &det_f32(width + v_width, 31, 0.4),
-        &[1, 1, (width + v_width) as i64],
-    )
-    .unwrap()
-    .astype(DType::BFloat16)
-    .unwrap();
+    let fused_1 = lcg_bf16(&[1, 1, (width + v_width) as i64], 31, 0.4);
     let qkv_1 = fused_1.slice_axis(2, 0, width as i64).unwrap();
     let z_1 = fused_1
         .slice_axis(2, width as i64, (width + v_width) as i64)
         .unwrap()
         .reshape(&[1, 1, hv as i64, vd as i64])
         .unwrap();
-    let a_1 = MxArray::from_float32(&det_f32(hv, 41, 0.6), &[1, 1, hv as i64]).unwrap();
-    let b_1 = MxArray::from_float32(&det_f32(hv, 43, 0.6), &[1, 1, hv as i64]).unwrap();
-    let hist_0 = MxArray::from_float32(
-        &det_f32(hist_len * width, 47, 0.3),
-        &[hist_len as i64, width as i64],
-    )
-    .unwrap()
-    .astype(DType::BFloat16)
-    .unwrap();
+    let a_1 = MxArray::from_float32(&lcg_f32(hv, 41, 0.6), &[1, 1, hv as i64]).unwrap();
+    let b_1 = MxArray::from_float32(&lcg_f32(hv, 43, 0.6), &[1, 1, hv as i64]).unwrap();
+    let hist_0 = lcg_bf16(&[hist_len as i64, width as i64], 47, 0.3);
     let state_0 = MxArray::from_float32(
-        &det_f32(hv * vd * kd, 53, 0.15),
+        &lcg_f32(hv * vd * kd, 53, 0.15),
         &[1, hv as i64, vd as i64, kd as i64],
     )
     .unwrap();
@@ -14161,12 +13716,12 @@ fn qwen4_35b_metal_gdn_decode_verify_tree_settle_and_prefill_parity() {
         &qkv_1, &z_1, &a_1, &b_1, &conv_w, &hist_0, &scale, &dt, &state_0, &norm_w, eps,
     )
     .unwrap();
-    let d_y1 = max_diff(&got_y1.to_float32().unwrap(), &ref_y1.to_float32().unwrap());
+    let d_y1 = max_abs_diff(&got_y1.to_float32().unwrap(), &ref_y1.to_float32().unwrap());
     assert!(
         d_y1 < 1e-2,
         "complete_gdn (16,32) y mismatch: max_diff={d_y1}"
     );
-    let d_s1 = max_diff(&got_s1.to_float32().unwrap(), &ref_s1.to_float32().unwrap());
+    let d_s1 = max_abs_diff(&got_s1.to_float32().unwrap(), &ref_s1.to_float32().unwrap());
     assert!(
         d_s1 < 1e-3,
         "complete_gdn (16,32) state mismatch: max_diff={d_s1}"
@@ -14178,28 +13733,16 @@ fn qwen4_35b_metal_gdn_decode_verify_tree_settle_and_prefill_parity() {
     );
 
     // 2. Multi-lane gdn_decode_batch (L=2) with strided qkv/z
-    let fused_l2 = MxArray::from_float32(
-        &det_f32(2 * (width + v_width), 61, 0.4),
-        &[1, 2, (width + v_width) as i64],
-    )
-    .unwrap()
-    .astype(DType::BFloat16)
-    .unwrap();
+    let fused_l2 = lcg_bf16(&[1, 2, (width + v_width) as i64], 61, 0.4);
     let qkv_l2 = fused_l2.slice_axis(2, 0, width as i64).unwrap();
     let z_l2 = fused_l2
         .slice_axis(2, width as i64, (width + v_width) as i64)
         .unwrap();
-    let a_l2 = MxArray::from_float32(&det_f32(2 * hv, 67, 0.5), &[1, 2, hv as i64]).unwrap();
-    let b_l2 = MxArray::from_float32(&det_f32(2 * hv, 71, 0.5), &[1, 2, hv as i64]).unwrap();
-    let hist_l2 = MxArray::from_float32(
-        &det_f32(2 * hist_len * width, 73, 0.25),
-        &[2, hist_len as i64, width as i64],
-    )
-    .unwrap()
-    .astype(DType::BFloat16)
-    .unwrap();
+    let a_l2 = MxArray::from_float32(&lcg_f32(2 * hv, 67, 0.5), &[1, 2, hv as i64]).unwrap();
+    let b_l2 = MxArray::from_float32(&lcg_f32(2 * hv, 71, 0.5), &[1, 2, hv as i64]).unwrap();
+    let hist_l2 = lcg_bf16(&[2, hist_len as i64, width as i64], 73, 0.25);
     let state_l2 = MxArray::from_float32(
-        &det_f32(2 * hv * vd * kd, 79, 0.12),
+        &lcg_f32(2 * hv * vd * kd, 79, 0.12),
         &[2, hv as i64, vd as i64, kd as i64],
     )
     .unwrap();
@@ -14223,7 +13766,7 @@ fn qwen4_35b_metal_gdn_decode_verify_tree_settle_and_prefill_parity() {
             true,
         );
         assert!(
-            max_diff(
+            max_abs_diff(
                 &dec_y
                     .slice_axis(1, lane, lane + 1)
                     .unwrap()
@@ -14234,7 +13777,7 @@ fn qwen4_35b_metal_gdn_decode_verify_tree_settle_and_prefill_parity() {
             "gdn_decode_batch lane={lane} y mismatch"
         );
         assert!(
-            max_diff(
+            max_abs_diff(
                 &dec_s
                     .slice_axis(0, lane, lane + 1)
                     .unwrap()
@@ -14257,37 +13800,32 @@ fn qwen4_35b_metal_gdn_decode_verify_tree_settle_and_prefill_parity() {
         );
     }
 
+    let dummy_pqkv = MxArray::zeros(&[1, width as i64], Some(DType::BFloat16)).unwrap();
+    let dummy_pk = MxArray::zeros(&[1, hk as i64, kd as i64], Some(DType::BFloat16)).unwrap();
+    let dummy_pv = MxArray::zeros(&[1, hv as i64, vd as i64], Some(DType::BFloat16)).unwrap();
+    let dummy_pg = MxArray::zeros(&[1, hv as i64], Some(DType::Float32)).unwrap();
+    let dummy_pb = MxArray::zeros(&[1, hv as i64], Some(DType::Float32)).unwrap();
+
     // 3. Deferred batch verify + replay settle for BOTH tiled_heads=true and false (hv / 2!)
     for tiled_heads in [true, false] {
         let t_step1: usize = 3;
         let t_step2: usize = 4;
         let keep_1: usize = 2;
-        let fused_s1 = MxArray::from_float32(
-            &det_f32(t_step1 * (width + v_width), 83, 0.35),
-            &[1, t_step1 as i64, (width + v_width) as i64],
-        )
-        .unwrap()
-        .astype(DType::BFloat16)
-        .unwrap();
+        let fused_s1 = lcg_bf16(&[1, t_step1 as i64, (width + v_width) as i64], 83, 0.35);
         let qkv_s1 = fused_s1.slice_axis(2, 0, width as i64).unwrap();
         let z_s1 = fused_s1
             .slice_axis(2, width as i64, (width + v_width) as i64)
             .unwrap();
         let a_s1 = MxArray::from_float32(
-            &det_f32(t_step1 * hv, 89, 0.4),
+            &lcg_f32(t_step1 * hv, 89, 0.4),
             &[1, t_step1 as i64, hv as i64],
         )
         .unwrap();
         let b_s1 = MxArray::from_float32(
-            &det_f32(t_step1 * hv, 97, 0.4),
+            &lcg_f32(t_step1 * hv, 97, 0.4),
             &[1, t_step1 as i64, hv as i64],
         )
         .unwrap();
-        let dummy_pqkv = MxArray::zeros(&[1, width as i64], Some(DType::BFloat16)).unwrap();
-        let dummy_pk = MxArray::zeros(&[1, hk as i64, kd as i64], Some(DType::BFloat16)).unwrap();
-        let dummy_pv = MxArray::zeros(&[1, hv as i64, vd as i64], Some(DType::BFloat16)).unwrap();
-        let dummy_pg = MxArray::zeros(&[1, hv as i64], Some(DType::Float32)).unwrap();
-        let dummy_pb = MxArray::zeros(&[1, hv as i64], Some(DType::Float32)).unwrap();
         let roff1 = MxArray::from_int32(&[0, t_step1 as i32], &[2]).unwrap();
         let proff0 = MxArray::from_int32(&[0, 1], &[2]).unwrap();
         let pkeep0 = MxArray::from_int32(&[0], &[1]).unwrap();
@@ -14320,7 +13858,7 @@ fn qwen4_35b_metal_gdn_decode_verify_tree_settle_and_prefill_parity() {
         let (ref_y_s1, _, _) =
             ref_run(&qkv_s1, &z_s1, &a_s1, &b_s1, &hist_0, &state_0, tiled_heads);
         assert!(
-            max_diff(
+            max_abs_diff(
                 &v1.out.to_float32().unwrap(),
                 &ref_y_s1.to_float32().unwrap()
             ) < 1e-2,
@@ -14328,24 +13866,18 @@ fn qwen4_35b_metal_gdn_decode_verify_tree_settle_and_prefill_parity() {
         );
 
         // Step 2 folds keep_1=2 rows from step 1 and verifies t_step2=4 new rows (with strided prev_qkv!).
-        let fused_s2 = MxArray::from_float32(
-            &det_f32(t_step2 * (width + v_width), 101, 0.35),
-            &[1, t_step2 as i64, (width + v_width) as i64],
-        )
-        .unwrap()
-        .astype(DType::BFloat16)
-        .unwrap();
+        let fused_s2 = lcg_bf16(&[1, t_step2 as i64, (width + v_width) as i64], 101, 0.35);
         let qkv_s2 = fused_s2.slice_axis(2, 0, width as i64).unwrap();
         let z_s2 = fused_s2
             .slice_axis(2, width as i64, (width + v_width) as i64)
             .unwrap();
         let a_s2 = MxArray::from_float32(
-            &det_f32(t_step2 * hv, 103, 0.4),
+            &lcg_f32(t_step2 * hv, 103, 0.4),
             &[1, t_step2 as i64, hv as i64],
         )
         .unwrap();
         let b_s2 = MxArray::from_float32(
-            &det_f32(t_step2 * hv, 107, 0.4),
+            &lcg_f32(t_step2 * hv, 107, 0.4),
             &[1, t_step2 as i64, hv as i64],
         )
         .unwrap();
@@ -14397,14 +13929,14 @@ fn qwen4_35b_metal_gdn_decode_verify_tree_settle_and_prefill_parity() {
             tiled_heads,
         );
         assert!(
-            max_diff(
+            max_abs_diff(
                 &v2.out.to_float32().unwrap(),
                 &ref_y_s2.to_float32().unwrap()
             ) < 1e-2,
             "verify_batch step2 tiled={tiled_heads} y mismatch"
         );
         assert!(
-            max_diff(
+            max_abs_diff(
                 &v2.state_out.to_float32().unwrap(),
                 &ref_settled_s.to_float32().unwrap()
             ) < 1e-3,
@@ -14427,7 +13959,7 @@ fn qwen4_35b_metal_gdn_decode_verify_tree_settle_and_prefill_parity() {
         .unwrap()
         .expect("gdn_replay_settle must accept (16,32)");
         assert!(
-            max_diff(
+            max_abs_diff(
                 &set_s.to_float32().unwrap(),
                 &ref_settled_s.to_float32().unwrap()
             ) < 1e-3,
@@ -14442,24 +13974,18 @@ fn qwen4_35b_metal_gdn_decode_verify_tree_settle_and_prefill_parity() {
 
     // 4. Tree verify deferred (T=5 branching tree: 0 -> 1 -> 2 and 0 -> 3 -> 4)
     let t_tree: usize = 5;
-    let fused_tr = MxArray::from_float32(
-        &det_f32(t_tree * (width + v_width), 109, 0.3),
-        &[1, t_tree as i64, (width + v_width) as i64],
-    )
-    .unwrap()
-    .astype(DType::BFloat16)
-    .unwrap();
+    let fused_tr = lcg_bf16(&[1, t_tree as i64, (width + v_width) as i64], 109, 0.3);
     let qkv_tr = fused_tr.slice_axis(2, 0, width as i64).unwrap();
     let z_tr = fused_tr
         .slice_axis(2, width as i64, (width + v_width) as i64)
         .unwrap();
     let a_tr = MxArray::from_float32(
-        &det_f32(t_tree * hv, 113, 0.4),
+        &lcg_f32(t_tree * hv, 113, 0.4),
         &[1, t_tree as i64, hv as i64],
     )
     .unwrap();
     let b_tr = MxArray::from_float32(
-        &det_f32(t_tree * hv, 127, 0.4),
+        &lcg_f32(t_tree * hv, 127, 0.4),
         &[1, t_tree as i64, hv as i64],
     )
     .unwrap();
@@ -14477,11 +14003,6 @@ fn qwen4_35b_metal_gdn_decode_verify_tree_settle_and_prefill_parity() {
         &[5, 4],
     )
     .unwrap();
-    let dummy_pqkv = MxArray::zeros(&[1, width as i64], Some(DType::BFloat16)).unwrap();
-    let dummy_pk = MxArray::zeros(&[1, hk as i64, kd as i64], Some(DType::BFloat16)).unwrap();
-    let dummy_pv = MxArray::zeros(&[1, hv as i64, vd as i64], Some(DType::BFloat16)).unwrap();
-    let dummy_pg = MxArray::zeros(&[1, hv as i64], Some(DType::Float32)).unwrap();
-    let dummy_pb = MxArray::zeros(&[1, hv as i64], Some(DType::Float32)).unwrap();
     let tr_out = km::gdn_verify_tree_deferred(
         &qkv_tr,
         &z_tr,
@@ -14520,30 +14041,18 @@ fn qwen4_35b_metal_gdn_decode_verify_tree_settle_and_prefill_parity() {
     );
     let got_yb = tr_out.out.take(&idx_b, 1).unwrap();
     assert!(
-        max_diff(&got_yb.to_float32().unwrap(), &ref_yb.to_float32().unwrap()) < 2e-2,
+        max_abs_diff(&got_yb.to_float32().unwrap(), &ref_yb.to_float32().unwrap()) < 2e-2,
         "gdn_verify_tree_deferred (16,32) branch [0,3,4] mismatch"
     );
 
     // 5. GDN prefill fused (T=12, strided BF16 qkv/z AND strided BF16 a/b from ssm_beta_alpha!) + gdn_prepare
     let t_pf: usize = 12;
-    let fused_pf = MxArray::from_float32(
-        &det_f32(t_pf * (width + v_width), 131, 0.3),
-        &[1, t_pf as i64, (width + v_width) as i64],
-    )
-    .unwrap()
-    .astype(DType::BFloat16)
-    .unwrap();
+    let fused_pf = lcg_bf16(&[1, t_pf as i64, (width + v_width) as i64], 131, 0.3);
     let qkv_pf = fused_pf.slice_axis(2, 0, width as i64).unwrap();
     let z_pf = fused_pf
         .slice_axis(2, width as i64, (width + v_width) as i64)
         .unwrap();
-    let ba_pf = MxArray::from_float32(
-        &det_f32(t_pf * 2 * hv, 137, 0.4),
-        &[1, t_pf as i64, (2 * hv) as i64],
-    )
-    .unwrap()
-    .astype(DType::BFloat16)
-    .unwrap();
+    let ba_pf = lcg_bf16(&[1, t_pf as i64, (2 * hv) as i64], 137, 0.4);
     let b_pf = ba_pf.slice_axis(2, 0, hv as i64).unwrap();
     let a_pf = ba_pf.slice_axis(2, hv as i64, (2 * hv) as i64).unwrap();
     let (pf_y, pf_s, pf_h) = km::gdn_prefill_fused(
@@ -14566,11 +14075,11 @@ fn qwen4_35b_metal_gdn_decode_verify_tree_settle_and_prefill_parity() {
     let (ref_pf_y, ref_pf_s, ref_pf_h) =
         ref_run(&qkv_pf, &z_pf, &a_pf, &b_pf, &hist_0, &state_0, true);
     assert!(
-        max_diff(&pf_y.to_float32().unwrap(), &ref_pf_y.to_float32().unwrap()) < 2e-2,
+        max_abs_diff(&pf_y.to_float32().unwrap(), &ref_pf_y.to_float32().unwrap()) < 2e-2,
         "gdn_prefill_fused (16,32) y mismatch"
     );
     assert!(
-        max_diff(&pf_s.to_float32().unwrap(), &ref_pf_s.to_float32().unwrap()) < 1e-2,
+        max_abs_diff(&pf_s.to_float32().unwrap(), &ref_pf_s.to_float32().unwrap()) < 1e-2,
         "gdn_prefill_fused (16,32) state mismatch"
     );
     assert_eq!(
@@ -14619,40 +14128,8 @@ fn qwen4_35b_metal_sparse_qsa_prefill_g8_parity() {
     let eps: f32 = 1e-6;
     let scale: f32 = (hd as f32).powf(-0.5);
 
-    let det_f32 = |n: usize, seed: u32, amp: f32| -> Vec<f32> {
-        let mut s = seed.wrapping_add(0x9e37_79b9);
-        (0..n)
-            .map(|_| {
-                s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                let u = ((s >> 8) as f32) / ((1u32 << 24) as f32);
-                (u * 2.0 - 1.0) * amp
-            })
-            .collect()
-    };
-    let max_diff = |a: &[f32], b: &[f32]| -> f32 {
-        assert_eq!(a.len(), b.len());
-        a.iter()
-            .zip(b.iter())
-            .map(|(x, y)| (x - y).abs())
-            .fold(0.0f32, f32::max)
-    };
-
-    let q_norm_w = MxArray::from_float32(
-        &det_f32(hd, 17, 0.5)
-            .into_iter()
-            .map(|v| 1.0 + v)
-            .collect::<Vec<_>>(),
-        &[hd as i64],
-    )
-    .unwrap();
-    let k_norm_w = MxArray::from_float32(
-        &det_f32(hd, 19, 0.5)
-            .into_iter()
-            .map(|v| 1.0 + v)
-            .collect::<Vec<_>>(),
-        &[hd as i64],
-    )
-    .unwrap();
+    let q_norm_w = lcg_norm_weight(hd, 17, 0.5);
+    let k_norm_w = lcg_norm_weight(hd, 19, 0.5);
 
     let ref_rope_norm =
         |raw: &MxArray, heads: usize, nw: &MxArray, cos: &MxArray, sin: &MxArray| -> MxArray {
@@ -14677,27 +14154,9 @@ fn qwen4_35b_metal_sparse_qsa_prefill_g8_parity() {
     {
         let t: usize = 19;
         let pool_blocks: usize = 4;
-        let qg = MxArray::from_float32(
-            &det_f32(t * num_q_heads * 2 * hd, 211, 0.4),
-            &[1, t as i64, (num_q_heads * 2 * hd) as i64],
-        )
-        .unwrap()
-        .astype(DType::BFloat16)
-        .unwrap();
-        let k_in = MxArray::from_float32(
-            &det_f32(t * num_kv_heads * hd, 223, 0.4),
-            &[1, t as i64, (num_kv_heads * hd) as i64],
-        )
-        .unwrap()
-        .astype(DType::BFloat16)
-        .unwrap();
-        let v_in = MxArray::from_float32(
-            &det_f32(t * num_kv_heads * hd, 227, 0.4),
-            &[1, t as i64, (num_kv_heads * hd) as i64],
-        )
-        .unwrap()
-        .astype(DType::BFloat16)
-        .unwrap();
+        let qg = lcg_bf16(&[1, t as i64, (num_q_heads * 2 * hd) as i64], 211, 0.4);
+        let k_in = lcg_bf16(&[1, t as i64, (num_kv_heads * hd) as i64], 223, 0.4);
+        let v_in = lcg_bf16(&[1, t as i64, (num_kv_heads * hd) as i64], 227, 0.4);
         let angles: Vec<f32> = (0..t)
             .flat_map(|pos| (0..half_rope).map(move |j| (pos as f32) * 0.03 * (j as f32 + 1.0)))
             .collect();
@@ -14809,7 +14268,7 @@ fn qwen4_35b_metal_sparse_qsa_prefill_g8_parity() {
         )
         .unwrap();
         let ref_out = math::attention_output(&attn, &qg4).unwrap();
-        let diff = max_diff(&got.to_float32().unwrap(), &ref_out.to_float32().unwrap());
+        let diff = max_abs_diff(&got.to_float32().unwrap(), &ref_out.to_float32().unwrap());
         assert!(
             diff < 2e-2,
             "sparse_qsa_prefill G=8 BF16 dense max diff={diff}"
@@ -14822,27 +14281,9 @@ fn qwen4_35b_metal_sparse_qsa_prefill_g8_parity() {
         let t: usize = 12;
         let total: usize = base + t; // 52 tokens = 13 blocks (ratio=4)
         let pool_blocks: usize = 4;
-        let qg_all = MxArray::from_float32(
-            &det_f32(total * num_q_heads * 2 * hd, 251, 0.35),
-            &[1, total as i64, (num_q_heads * 2 * hd) as i64],
-        )
-        .unwrap()
-        .astype(DType::BFloat16)
-        .unwrap();
-        let k_all = MxArray::from_float32(
-            &det_f32(total * num_kv_heads * hd, 257, 0.35),
-            &[1, total as i64, (num_kv_heads * hd) as i64],
-        )
-        .unwrap()
-        .astype(DType::BFloat16)
-        .unwrap();
-        let v_all = MxArray::from_float32(
-            &det_f32(total * num_kv_heads * hd, 263, 0.35),
-            &[1, total as i64, (num_kv_heads * hd) as i64],
-        )
-        .unwrap()
-        .astype(DType::BFloat16)
-        .unwrap();
+        let qg_all = lcg_bf16(&[1, total as i64, (num_q_heads * 2 * hd) as i64], 251, 0.35);
+        let k_all = lcg_bf16(&[1, total as i64, (num_kv_heads * hd) as i64], 257, 0.35);
+        let v_all = lcg_bf16(&[1, total as i64, (num_kv_heads * hd) as i64], 263, 0.35);
         let angles: Vec<f32> = (0..total)
             .flat_map(|pos| (0..half_rope).map(move |j| (pos as f32) * 0.02 * (j as f32 + 1.0)))
             .collect();
@@ -15003,7 +14444,7 @@ fn qwen4_35b_metal_sparse_qsa_prefill_g8_parity() {
         )
         .unwrap();
         let ref_out = math::attention_output(&attn, &qg4_q).unwrap();
-        let diff = max_diff(&got.to_float32().unwrap(), &ref_out.to_float32().unwrap());
+        let diff = max_abs_diff(&got.to_float32().unwrap(), &ref_out.to_float32().unwrap());
         assert!(
             diff < 4e-2,
             "sparse_qsa_prefill G=8 Int8 sparse max diff={diff}"
@@ -15025,55 +14466,13 @@ fn qwen4_35b_metal_inject_norm_ple_gate_conv_and_stream_mean_parity() {
     let hc: usize = 4;
     let w: usize = hc * h; // 8192
     let eps: f64 = 1e-6;
-    let det_f32 = |n: usize, seed: u32, amp: f32| -> Vec<f32> {
-        let mut s = seed.wrapping_add(0x9e37_79b9);
-        (0..n)
-            .map(|_| {
-                s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                let u = ((s >> 8) as f32) / ((1u32 << 24) as f32);
-                (u * 2.0 - 1.0) * amp
-            })
-            .collect()
-    };
-    let max_diff = |a: &[f32], b: &[f32]| -> f32 {
-        assert_eq!(a.len(), b.len());
-        a.iter()
-            .zip(b.iter())
-            .map(|(x, y)| (x - y).abs())
-            .fold(0.0f32, f32::max)
-    };
 
     // 1. HC InjectNorm + hyper norm (H=2048, hc=4, W=8192) across rows=1, 5, 16
-    let norm_w = MxArray::from_float32(
-        &det_f32(w, 307, 0.5)
-            .into_iter()
-            .map(|v| 1.0 + v)
-            .collect::<Vec<_>>(),
-        &[w as i64],
-    )
-    .unwrap();
+    let norm_w = lcg_norm_weight(w, 307, 0.5);
     for rows in [1i64, 5, 16] {
-        let x = MxArray::from_float32(
-            &det_f32(rows as usize * w, 311 + rows as u32, 0.8),
-            &[1, rows, w as i64],
-        )
-        .unwrap()
-        .astype(DType::BFloat16)
-        .unwrap();
-        let branch = MxArray::from_float32(
-            &det_f32(rows as usize * h, 313 + rows as u32, 0.7),
-            &[1, rows, h as i64],
-        )
-        .unwrap()
-        .astype(DType::BFloat16)
-        .unwrap();
-        let gate = MxArray::from_float32(
-            &det_f32(rows as usize * hc, 317 + rows as u32, 0.9),
-            &[1, rows, hc as i64],
-        )
-        .unwrap()
-        .astype(DType::BFloat16)
-        .unwrap();
+        let x = lcg_bf16(&[1, rows, w as i64], 311 + rows as u32, 0.8);
+        let branch = lcg_bf16(&[1, rows, h as i64], 313 + rows as u32, 0.7);
+        let gate = lcg_bf16(&[1, rows, hc as i64], 317 + rows as u32, 0.9);
 
         let (got_s, got_n) = km::inject_norm(&x, &branch, &gate, &norm_w, eps)
             .unwrap()
@@ -15089,29 +14488,7 @@ fn qwen4_35b_metal_inject_norm_ple_gate_conv_and_stream_mean_parity() {
                     .unwrap(),
             )
             .unwrap();
-        let grouped = ref_s
-            .astype(DType::Float32)
-            .unwrap()
-            .reshape(&[rows, hc as i64, h as i64])
-            .unwrap();
-        let denom = grouped
-            .square()
-            .unwrap()
-            .mean(Some(&[-1]), Some(true))
-            .unwrap()
-            .add_scalar(eps)
-            .unwrap()
-            .sqrt()
-            .unwrap();
-        let ref_n = grouped
-            .div(&denom)
-            .unwrap()
-            .mul(&norm_w.reshape(&[hc as i64, h as i64]).unwrap())
-            .unwrap()
-            .reshape(&[1, rows, w as i64])
-            .unwrap()
-            .astype(DType::BFloat16)
-            .unwrap();
+        let ref_n = grouped_norm_reference(&ref_s, &norm_w, hc as i64, h as i64, eps);
         assert_eq!(
             &*got_s.to_float32().unwrap(),
             &*ref_s.to_float32().unwrap(),
@@ -15134,18 +14511,8 @@ fn qwen4_35b_metal_inject_norm_ple_gate_conv_and_stream_mean_parity() {
 
     // Negative check: single-stream [1, 4, 2048] with group=2048 must NOT mis-route into 4-stream hyper norm!
     {
-        let single_x = MxArray::from_float32(&det_f32(4 * h, 331, 0.8), &[1, 4, h as i64])
-            .unwrap()
-            .astype(DType::BFloat16)
-            .unwrap();
-        let single_w = MxArray::from_float32(
-            &det_f32(h, 337, 0.4)
-                .into_iter()
-                .map(|v| 1.0 + v)
-                .collect::<Vec<_>>(),
-            &[h as i64],
-        )
-        .unwrap();
+        let single_x = lcg_bf16(&[1, 4, h as i64], 331, 0.8);
+        let single_w = lcg_norm_weight(h, 337, 0.4);
         let got = math::norm(&single_x, &single_w, h, eps, false).unwrap();
         let xf = single_x.astype(DType::Float32).unwrap();
         let denom = xf
@@ -15174,10 +14541,7 @@ fn qwen4_35b_metal_inject_norm_ple_gate_conv_and_stream_mean_parity() {
     // 2. StreamMean + Prefill HC mix (H=2048, W=8192)
     {
         let rows = 12i64;
-        let x = MxArray::from_float32(&det_f32(rows as usize * w, 347, 0.7), &[1, rows, w as i64])
-            .unwrap()
-            .astype(DType::BFloat16)
-            .unwrap();
+        let x = lcg_bf16(&[1, rows, w as i64], 347, 0.7);
         let got_mean = km::stream_mean_bf16(&x)
             .unwrap()
             .expect("stream_mean_bf16 must accept W=8192");
@@ -15207,10 +14571,7 @@ fn qwen4_35b_metal_inject_norm_ple_gate_conv_and_stream_mean_parity() {
             "stream_mean W=8192 mismatch"
         );
 
-        let up = MxArray::from_float32(&det_f32(rows as usize * w, 349, 0.6), &[1, rows, w as i64])
-            .unwrap()
-            .astype(DType::BFloat16)
-            .unwrap();
+        let up = lcg_bf16(&[1, rows, w as i64], 349, 0.6);
         let got_mix = km::prefill_hc_mix(&up, &x)
             .unwrap()
             .expect("prefill_hc_mix must accept W=8192");
@@ -15225,7 +14586,7 @@ fn qwen4_35b_metal_inject_norm_ple_gate_conv_and_stream_mean_parity() {
             .div_scalar(hc as f64)
             .unwrap();
         assert!(
-            max_diff(
+            max_abs_diff(
                 &got_mix.to_float32().unwrap(),
                 &ref_mix.to_float32().unwrap()
             ) < 2e-2,
@@ -15235,35 +14596,11 @@ fn qwen4_35b_metal_inject_norm_ple_gate_conv_and_stream_mean_parity() {
 
     // 3. PLE GateConv (T=1, T=12) + PLE Tree GateConv (T=4) + prefill_ple_conv (W=8192)
     {
-        let nk_w = MxArray::from_float32(
-            &det_f32(w, 353, 0.4)
-                .into_iter()
-                .map(|v| 1.0 + v)
-                .collect::<Vec<_>>(),
-            &[w as i64],
-        )
-        .unwrap();
-        let nq_w = MxArray::from_float32(
-            &det_f32(w, 359, 0.4)
-                .into_iter()
-                .map(|v| 1.0 + v)
-                .collect::<Vec<_>>(),
-            &[w as i64],
-        )
-        .unwrap();
-        let nc_w = MxArray::from_float32(
-            &det_f32(w, 367, 0.4)
-                .into_iter()
-                .map(|v| 1.0 + v)
-                .collect::<Vec<_>>(),
-            &[w as i64],
-        )
-        .unwrap();
-        let cw = MxArray::from_float32(&det_f32(w * 4, 373, 0.35), &[w as i64, 4]).unwrap();
-        let hist = MxArray::from_float32(&det_f32(9 * w, 379, 0.3), &[9, w as i64])
-            .unwrap()
-            .astype(DType::BFloat16)
-            .unwrap();
+        let nk_w = lcg_norm_weight(w, 353, 0.4);
+        let nq_w = lcg_norm_weight(w, 359, 0.4);
+        let nc_w = lcg_norm_weight(w, 367, 0.4);
+        let cw = MxArray::from_float32(&lcg_f32(w * 4, 373, 0.35), &[w as i64, 4]).unwrap();
+        let hist = lcg_bf16(&[9, w as i64], 379, 0.3);
 
         let ref_ple_pre = |x: &MxArray, key: &MxArray, value: &MxArray| -> (MxArray, MxArray) {
             let t = x.shape_at(1).unwrap();
@@ -15306,27 +14643,9 @@ fn qwen4_35b_metal_inject_norm_ple_gate_conv_and_stream_mean_parity() {
         };
 
         for rows in [1i64, 12] {
-            let x = MxArray::from_float32(
-                &det_f32(rows as usize * w, 383 + rows as u32, 0.6),
-                &[1, rows, w as i64],
-            )
-            .unwrap()
-            .astype(DType::BFloat16)
-            .unwrap();
-            let key = MxArray::from_float32(
-                &det_f32(rows as usize * w, 389 + rows as u32, 0.6),
-                &[1, rows, w as i64],
-            )
-            .unwrap()
-            .astype(DType::BFloat16)
-            .unwrap();
-            let val = MxArray::from_float32(
-                &det_f32(rows as usize * h, 397 + rows as u32, 0.6),
-                &[1, rows, h as i64],
-            )
-            .unwrap()
-            .astype(DType::BFloat16)
-            .unwrap();
+            let x = lcg_bf16(&[1, rows, w as i64], 383 + rows as u32, 0.6);
+            let key = lcg_bf16(&[1, rows, w as i64], 389 + rows as u32, 0.6);
+            let val = lcg_bf16(&[1, rows, h as i64], 397 + rows as u32, 0.6);
             let (got_out, got_hist) = km::ple_gate_conv_metal(
                 &x,
                 &key,
@@ -15347,7 +14666,7 @@ fn qwen4_35b_metal_inject_norm_ple_gate_conv_and_stream_mean_parity() {
             let mut ref_hist = Some(hist.clone());
             let conv = math::conv_window(&pre, &cw, &mut ref_hist, 4, 3).unwrap();
             let ref_out = x.add(&gated.add(&conv).unwrap()).unwrap();
-            let diff = max_diff(
+            let diff = max_abs_diff(
                 &got_out.to_float32().unwrap(),
                 &ref_out.to_float32().unwrap(),
             );
@@ -15356,7 +14675,7 @@ fn qwen4_35b_metal_inject_norm_ple_gate_conv_and_stream_mean_parity() {
                 "ple_gate_conv_metal H=2048 rows={rows} max diff={diff}"
             );
             assert!(
-                max_diff(
+                max_abs_diff(
                     &got_hist.to_float32().unwrap(),
                     &ref_hist.unwrap().to_float32().unwrap()
                 ) < 2e-2,
@@ -15365,18 +14684,9 @@ fn qwen4_35b_metal_inject_norm_ple_gate_conv_and_stream_mean_parity() {
         }
 
         // Tree PLE GateConv (T=4 branching tree: parents [-1, 0, 1, 0])
-        let x4 = MxArray::from_float32(&det_f32(4 * w, 401, 0.6), &[1, 4, w as i64])
-            .unwrap()
-            .astype(DType::BFloat16)
-            .unwrap();
-        let k4 = MxArray::from_float32(&det_f32(4 * w, 409, 0.6), &[1, 4, w as i64])
-            .unwrap()
-            .astype(DType::BFloat16)
-            .unwrap();
-        let v4 = MxArray::from_float32(&det_f32(4 * h, 419, 0.6), &[1, 4, h as i64])
-            .unwrap()
-            .astype(DType::BFloat16)
-            .unwrap();
+        let x4 = lcg_bf16(&[1, 4, w as i64], 401, 0.6);
+        let k4 = lcg_bf16(&[1, 4, w as i64], 409, 0.6);
+        let v4 = lcg_bf16(&[1, 4, h as i64], 419, 0.6);
         let parents = [-1i32, 0, 1, 0];
         let parent_arr = MxArray::from_int32(&parents, &[4]).unwrap();
         let (got_tree, got_conv_in) = km::ple_gate_conv_tree_metal(
@@ -15410,7 +14720,7 @@ fn qwen4_35b_metal_inject_norm_ple_gate_conv_and_stream_mean_parity() {
                     .unwrap(),
             )
             .unwrap();
-        let diff = max_diff(
+        let diff = max_abs_diff(
             &got_tree.to_float32().unwrap(),
             &ref_tree.to_float32().unwrap(),
         );
@@ -15423,7 +14733,6 @@ fn qwen4_35b_metal_inject_norm_ple_gate_conv_and_stream_mean_parity() {
 
 #[test]
 fn qwen4_35b_metal_moe_router_e256_topk8_and_sorted_combine_parity() {
-    use mlx_core::array::DType;
     use mlx_core::kernels::qwen4::metal as km;
     if !mlx_core::accelerator::host_has_metal()
         || !mlx_core::engine::persistence::compiled_forward_backend_available()
@@ -15434,16 +14743,6 @@ fn qwen4_35b_metal_moe_router_e256_topk8_and_sorted_combine_parity() {
     let h: usize = 2048;
     let e: usize = 256;
     let top_k: usize = 8;
-    let det_f32 = |n: usize, seed: u32, amp: f32| -> Vec<f32> {
-        let mut s = seed.wrapping_add(0x9e37_79b9);
-        (0..n)
-            .map(|_| {
-                s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                let u = ((s >> 8) as f32) / ((1u32 << 24) as f32);
-                (u * 2.0 - 1.0) * amp
-            })
-            .collect()
-    };
 
     // Reference softmax + top_k + norm_topk_prob (exact BF16 probability-first + ascending slot order)
     let ref_route = |logits: &MxArray| -> (Vec<u32>, Vec<f32>) {
@@ -15462,23 +14761,11 @@ fn qwen4_35b_metal_moe_router_e256_topk8_and_sorted_combine_parity() {
     };
 
     // 1. Fused router (`qwen4_moe_route_select_e256`) for M=1, 5, 16
-    let gate_w = MxArray::from_float32(&det_f32(e * h, 503, 0.25), &[e as i64, h as i64])
-        .unwrap()
-        .astype(DType::BFloat16)
-        .unwrap();
-    let shared_w = MxArray::from_float32(&det_f32(h, 509, 0.25), &[1, h as i64])
-        .unwrap()
-        .astype(DType::BFloat16)
-        .unwrap();
+    let gate_w = lcg_bf16(&[e as i64, h as i64], 503, 0.25);
+    let shared_w = lcg_bf16(&[1, h as i64], 509, 0.25);
 
     for m in [1usize, 5, 16] {
-        let x = MxArray::from_float32(
-            &det_f32(m * h, 521 + m as u32, 0.5),
-            &[1, m as i64, h as i64],
-        )
-        .unwrap()
-        .astype(DType::BFloat16)
-        .unwrap();
+        let x = lcg_bf16(&[1, m as i64, h as i64], 521 + m as u32, 0.5);
         let (got_ids, got_scores, got_sg) = km::fused_router(&x, &gate_w, &shared_w, top_k)
             .unwrap()
             .expect("fused_router must accept E=256, top_k=8");
@@ -15542,13 +14829,7 @@ fn qwen4_35b_metal_moe_router_e256_topk8_and_sorted_combine_parity() {
 
     // 2. singleton_routes ([1, 1, 256], top=8), rows::singleton_routes ([1, 4, 256], top=8), prefill_routes ([1, 16, 256], top=8)
     for rows in [1usize, 4, 16] {
-        let logits = MxArray::from_float32(
-            &det_f32(rows * e, 541 + rows as u32, 3.0),
-            &[1, rows as i64, e as i64],
-        )
-        .unwrap()
-        .astype(DType::BFloat16)
-        .unwrap();
+        let logits = lcg_bf16(&[1, rows as i64, e as i64], 541 + rows as u32, 3.0);
         let (got_ids, got_sc) = match rows {
             1 => math::singleton_routes(&logits, top_k)
                 .unwrap()
@@ -15589,15 +14870,8 @@ fn qwen4_35b_metal_moe_router_e256_topk8_and_sorted_combine_parity() {
     {
         let tokens = 12usize;
         let rows = tokens * top_k;
-        let values = MxArray::from_float32(&det_f32(rows * h, 547, 0.5), &[rows as i64, h as i64])
-            .unwrap()
-            .astype(DType::BFloat16)
-            .unwrap();
-        let scores =
-            MxArray::from_float32(&det_f32(rows, 557, 0.25), &[1, tokens as i64, top_k as i64])
-                .unwrap()
-                .astype(DType::BFloat16)
-                .unwrap();
+        let values = lcg_bf16(&[rows as i64, h as i64], 547, 0.5);
+        let scores = lcg_bf16(&[1, tokens as i64, top_k as i64], 557, 0.25);
         let inverse = MxArray::from_uint32(
             &(0..rows)
                 .map(|i| ((i * 29) % rows) as u32)
