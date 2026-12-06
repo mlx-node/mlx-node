@@ -262,19 +262,17 @@ fn cuda_gguf_repack_bit_exact() {
     for k in [
         GpuRepackKind::Q4K,
         GpuRepackKind::Q5K,
+        GpuRepackKind::Q6K,
         GpuRepackKind::Q5_1,
         GpuRepackKind::Q8_0,
         GpuRepackKind::Q8_0Bias,
     ] {
         assert!(gpu_repack_supports_kind(k), "{k:?} must be supported");
     }
-    assert!(
-        !gpu_repack_supports_kind(GpuRepackKind::Q6K),
-        "Q6K must fall back to CPU on CUDA"
-    );
-    assert!(
-        gpu_kind_for(GgufTensorType::Q6K).is_none(),
-        "gpu_kind_for(Q6K) must return None on CUDA"
+    assert_eq!(
+        gpu_kind_for(GgufTensorType::Q6K),
+        Some(GpuRepackKind::Q6K),
+        "gpu_kind_for(Q6K) must return Some(Q6K) on CUDA"
     );
 
     let mut rng = Rng::new(0x1122_3344);
@@ -2665,5 +2663,2514 @@ fn qwen4_qsa_v2_premerge_and_radix_race_regression() {
         let refs: Vec<&MxArray> = outs.iter().collect();
         MxArray::eval_arrays(&refs)
             .unwrap_or_else(|e| panic!("qsa v2 regression failed (q={q_len}, kv={kv_len}): {e}"));
+    }
+}
+
+// =========================================================================
+// Track 3 Parity Tests: Qwen4-35B-A3B (H=2048, W=8192, R=256, Hk=16, Hv=32),
+// Parametric NVFP4 MoE (M=1, M=8, M=64), Zero-DRAM Q6_K Greedy Argmax LM Head
+// =========================================================================
+
+fn e2m1_val(nib: u32) -> f32 {
+    let sign = if (nib & 8) != 0 { -1.0f32 } else { 1.0f32 };
+    let mag = match nib & 7 {
+        0 => 0.0,
+        1 => 0.5,
+        2 => 1.0,
+        3 => 1.5,
+        4 => 2.0,
+        5 => 3.0,
+        6 => 4.0,
+        _ => 6.0,
+    };
+    sign * mag
+}
+
+fn ue4m3_val(b: u8) -> f32 {
+    let b = b & 0x7F;
+    let exp = (b >> 3) as i32;
+    let mant = (b & 7) as f32;
+    if exp == 0 {
+        mant * (2.0f32).powi(-9)
+    } else {
+        (1.0 + mant / 8.0) * (2.0f32).powi(exp - 7)
+    }
+}
+
+fn build_nvfp4_bank(
+    rng: &mut Rng,
+    e: usize,
+    n: usize,
+    k: usize,
+    outer_lo: f32,
+    outer_hi: f32,
+) -> (MxArray, MxArray, MxArray, Vec<f32>, Vec<f32>) {
+    assert_eq!(k % 16, 0);
+    let k_u32 = k / 8;
+    let k_g16 = k / 16;
+    let mut w_u32 = vec![0u32; e * n * k_u32];
+    let mut s_u8 = vec![0u8; e * n * k_g16];
+    let mut outer = vec![0.0f32; e];
+    let mut deq = vec![0.0f32; e * n * k];
+
+    // Use well-behaved UE4M3 scale bytes (0x20..0x40 => ~0.0625..1.0)
+    for exp in 0..e {
+        outer[exp] = rng.uniform(outer_lo, outer_hi);
+        for row in 0..n {
+            for g in 0..k_g16 {
+                let sb = (0x24u32 + (rng.next_u32() % 20)) as u8;
+                s_u8[(exp * n + row) * k_g16 + g] = sb;
+                let sc = ue4m3_val(sb);
+                for half in 0..2 {
+                    let mut word = 0u32;
+                    for j in 0..8 {
+                        let nib = rng.next_u32() & 0xF;
+                        word |= nib << (j * 4);
+                        let col = g * 16 + half * 8 + j;
+                        deq[(exp * n + row) * k + col] = e2m1_val(nib) * sc * outer[exp];
+                    }
+                    w_u32[(exp * n + row) * k_u32 + g * 2 + half] = word;
+                }
+            }
+        }
+    }
+    let w_arr = MxArray::from_uint32(&w_u32, &[e as i64, n as i64, k_u32 as i64]).unwrap();
+    let s_arr = MxArray::from_uint8(&s_u8, &[e as i64, n as i64, k_g16 as i64]).unwrap();
+    let o_arr = MxArray::from_float32(&outer, &[e as i64]).unwrap();
+    (w_arr, s_arr, o_arr, outer, deq)
+}
+
+#[test]
+fn qwen4_35b_mhc_h2048_q8_and_bf16_parity() {
+    if !cuda_available() {
+        return;
+    }
+    const H: usize = 2048;
+    const HC: usize = 4;
+    const W: usize = H * HC; // 8192
+    const R: usize = 256;
+    const EPS: f32 = 1e-6;
+    let mut rng = Rng::new(0x435B_2048);
+
+    let nw_f32: Vec<f32> = (0..W).map(|_| rng.uniform(0.7, 1.3)).collect();
+    let nw_bf16: Vec<f32> = nw_f32.iter().copied().map(f32_round_bf16).collect();
+    let nw_f32_arr = MxArray::from_float32(&nw_f32, &[W as i64]).unwrap();
+    let nw_bf16_arr = bf16_array(&nw_bf16, &[W as i64]);
+
+    let (wd, sd, bd, wd_f) = build_affine_bank(&mut rng, 8, 1, R, W, false);
+    let (wi_q8, si_q8, bi_q8, wi_q8_f) = build_affine_bank(&mut rng, 8, 1, HC, W, false);
+    let (wu, su, bu, wu_f) = build_affine_bank(&mut rng, 8, 1, W, R, false);
+
+    let wd_bf_vals: Vec<f32> = (0..R * W)
+        .map(|_| f32_round_bf16(rng.uniform(-0.04, 0.04)))
+        .collect();
+    let wd_bf_arr = bf16_array(&wd_bf_vals, &[R as i64, W as i64]);
+
+    let wu_bf_vals: Vec<f32> = (0..W * R)
+        .map(|_| f32_round_bf16(rng.uniform(-0.08, 0.08)))
+        .collect();
+    let wu_bf_arr = bf16_array(&wu_bf_vals, &[W as i64, R as i64]);
+
+    let wi_bf_vals: Vec<f32> = (0..HC * W)
+        .map(|_| f32_round_bf16(rng.uniform(-0.05, 0.05)))
+        .collect();
+    let wi_bf_arr = bf16_array(&wi_bf_vals, &[HC as i64, W as i64]);
+    let wi_f32_arr = MxArray::from_float32(&wi_bf_vals, &[HC as i64, W as i64]).unwrap();
+
+    for m in [1usize, 8, 32] {
+        let x_vals: Vec<f32> = (0..m * W)
+            .map(|_| f32_round_bf16(rng.uniform(-1.5, 1.5)))
+            .collect();
+        let br_vals: Vec<f32> = (0..m * H)
+            .map(|_| f32_round_bf16(rng.uniform(-1.2, 1.2)))
+            .collect();
+        let g_vals: Vec<f32> = (0..m * HC)
+            .map(|_| f32_round_bf16(rng.uniform(-1.5, 1.5)))
+            .collect();
+
+        let x_arr = bf16_array(&x_vals, &[1, m as i64, W as i64]);
+        let br_arr = bf16_array(&br_vals, &[1, m as i64, H as i64]);
+        let g_arr = bf16_array(&g_vals, &[1, m as i64, HC as i64]);
+
+        // 1. inject_norm (H=2048, F32 norm_w & BF16 norm_w)
+        let (got_x, got_norm) =
+            inject_norm_cuda(&x_arr, Some((&br_arr, &g_arr)), &nw_f32_arr, EPS, 0.0)
+                .unwrap()
+                .expect("inject_norm H=2048 admitted");
+        let mut ref_x = vec![0.0f32; m * W];
+        let mut ref_norm = vec![0.0f32; m * W];
+        for t in 0..m {
+            for s in 0..HC {
+                let mut sq = 0.0f64;
+                for h in 0..H {
+                    let sp = f32_round_bf16(br_vals[t * H + h] * g_vals[t * HC + s]);
+                    let r = f32_round_bf16(x_vals[t * W + s * H + h] + sp);
+                    ref_x[t * W + s * H + h] = r;
+                    sq += (r as f64) * (r as f64);
+                }
+                let denom = ((sq / H as f64) as f32 + EPS).sqrt();
+                for h in 0..H {
+                    let idx = t * W + s * H + h;
+                    ref_norm[idx] = f32_round_bf16((ref_x[idx] / denom) * nw_f32[s * H + h]);
+                }
+            }
+        }
+        assert_close(
+            &format!("h2048 inject_norm(M={m}) x"),
+            &read_bf16_f32(&got_x),
+            &ref_x,
+            1e-4,
+            1e-4,
+        );
+        assert_close(
+            &format!("h2048 inject_norm(M={m}) normed"),
+            &read_bf16_f32(&got_norm),
+            &ref_norm,
+            2e-2,
+            1e-3,
+        );
+
+        let (_, got_norm_bf) = inject_norm_cuda(&x_arr, None, &nw_bf16_arr, EPS, 1.0)
+            .unwrap()
+            .expect("inject_norm H=2048 bf16 norm-only admitted");
+        assert_eq!(
+            got_norm_bf.shape().unwrap().as_ref(),
+            &[1, m as i64, W as i64]
+        );
+
+        // 2. stream_mean & prefill_hc_mix (W=8192 -> H=2048)
+        let got_mean = stream_mean_cuda(&x_arr)
+            .unwrap()
+            .expect("stream_mean H=2048 admitted");
+        let mut ref_mean = vec![0.0f32; m * H];
+        for t in 0..m {
+            for h in 0..H {
+                let s0 = x_vals[t * W + h];
+                let s1 = x_vals[t * W + H + h];
+                let s2 = x_vals[t * W + 2 * H + h];
+                let s3 = x_vals[t * W + 3 * H + h];
+                ref_mean[t * H + h] = f32_round_bf16((((s0 + s1) + s2) + s3) * 0.25);
+            }
+        }
+        assert_close(
+            &format!("h2048 stream_mean(M={m})"),
+            &read_bf16_f32(&got_mean),
+            &ref_mean,
+            1e-4,
+            1e-4,
+        );
+
+        let got_pmix = prefill_hc_mix_cuda(&x_arr, &got_norm)
+            .unwrap()
+            .expect("prefill_hc_mix H=2048 admitted");
+        assert_eq!(got_pmix.shape().unwrap().as_ref(), &[1, m as i64, H as i64]);
+
+        // 3. Q8_0 hc_down_act + hc_up_mix (H=2048, R=256, M=1,8,32)
+        let norm_in = bf16_array(&ref_norm, &[1, m as i64, W as i64]);
+        let (got_down_q8, got_inj_q8) = hc_down_act_cuda(
+            &norm_in,
+            &wd,
+            &sd,
+            &bd,
+            Qwen4HcInjectWeight::Q8_0Bias {
+                weight: &wi_q8,
+                scales: &si_q8,
+                biases: &bi_q8,
+            },
+        )
+        .unwrap()
+        .expect("h2048 Q8 hc_down_act admitted");
+        let mut ref_down_q8 = vec![0.0f32; m * R];
+        let mut ref_inj_q8 = vec![0.0f32; m * HC];
+        for t in 0..m {
+            let row = &ref_norm[t * W..(t + 1) * W];
+            for n in 0..R {
+                let mut acc = 0.0f64;
+                let wr = &wd_f[n * W..(n + 1) * W];
+                for c in 0..W {
+                    acc += (row[c] as f64) * (wr[c] as f64);
+                }
+                let scv = f32_round_bf16(f32_round_bf16(acc as f32) * 0.25);
+                ref_down_q8[t * R + n] = silu_bf16(scv);
+            }
+            for s in 0..HC {
+                let mut acc = 0.0f64;
+                let wr = &wi_q8_f[s * W..(s + 1) * W];
+                for c in 0..W {
+                    acc += (row[c] as f64) * (wr[c] as f64);
+                }
+                let scv = f32_round_bf16(f32_round_bf16(acc as f32) * 0.25);
+                ref_inj_q8[t * HC + s] = f32_round_bf16(f32_round_bf16(sigmoid_f32(scv)) * 2.0);
+            }
+        }
+        // `M > 16` takes the symmetric INT8-TC `qwen4_hc_down_act_prefill` kernel
+        // (~0.6% activation-quant error), while `M <= 16` stays on exact BF16 MMA.
+        let (down_atol, down_rtol) = if m > 16 { (0.15, 2e-2) } else { (5e-2, 5e-3) };
+        assert_close(
+            &format!("h2048 Q8 hc_down_act(M={m}) down"),
+            &read_bf16_f32(&got_down_q8),
+            &ref_down_q8,
+            down_atol,
+            down_rtol,
+        );
+        assert_close(
+            &format!("h2048 Q8 hc_down_act(M={m}) inj"),
+            &read_bf16_f32(got_inj_q8.as_ref().unwrap()),
+            &ref_inj_q8,
+            5e-2,
+            5e-3,
+        );
+
+        let down_in_q8 = bf16_array(&ref_down_q8, &[1, m as i64, R as i64]);
+        let got_mix_q8 = hc_up_mix_cuda(&down_in_q8, &norm_in, &wu, &su, &bu)
+            .unwrap()
+            .expect("h2048 Q8 hc_up_mix admitted");
+        let mut ref_mix_q8 = vec![0.0f32; m * H];
+        for t in 0..m {
+            let drow = &ref_down_q8[t * R..(t + 1) * R];
+            for h in 0..H {
+                let mut sum4 = 0.0f32;
+                for s in 0..HC {
+                    let row_idx = s * H + h;
+                    let mut acc = 0.0f64;
+                    let wr = &wu_f[row_idx * R..(row_idx + 1) * R];
+                    for c in 0..R {
+                        acc += (drow[c] as f64) * (wr[c] as f64);
+                    }
+                    let sig = f32_round_bf16(sigmoid_f32(f32_round_bf16(acc as f32)));
+                    sum4 += f32_round_bf16(sig * ref_norm[t * W + row_idx]);
+                }
+                ref_mix_q8[t * H + h] = f32_round_bf16(0.25 * sum4);
+            }
+        }
+        assert_close(
+            &format!("h2048 Q8 hc_up_mix(M={m})"),
+            &read_bf16_f32(&got_mix_q8),
+            &ref_mix_q8,
+            5e-2,
+            5e-3,
+        );
+
+        // 4. BF16 hc_down_act_bf16_cuda + hc_up_mix_bf16_cuda (H=2048, R=256, M=1,8,32)
+        let (got_down_bf, got_inj_bf) = hc_down_act_bf16_cuda(
+            &norm_in,
+            &wd_bf_arr,
+            Qwen4HcInjectWeight::DenseBf16(&wi_bf_arr),
+        )
+        .unwrap()
+        .expect("h2048 BF16 hc_down_act admitted");
+        let mut ref_down_bf = vec![0.0f32; m * R];
+        let mut ref_inj_bf = vec![0.0f32; m * HC];
+        for t in 0..m {
+            let row = &ref_norm[t * W..(t + 1) * W];
+            for n in 0..R {
+                let mut acc = 0.0f64;
+                let wr = &wd_bf_vals[n * W..(n + 1) * W];
+                for c in 0..W {
+                    acc += (row[c] as f64) * (wr[c] as f64);
+                }
+                let scv = f32_round_bf16(f32_round_bf16(acc as f32) * 0.25);
+                ref_down_bf[t * R + n] = silu_bf16(scv);
+            }
+            for s in 0..HC {
+                let mut acc = 0.0f64;
+                let wr = &wi_bf_vals[s * W..(s + 1) * W];
+                for c in 0..W {
+                    acc += (row[c] as f64) * (wr[c] as f64);
+                }
+                let scv = f32_round_bf16(f32_round_bf16(acc as f32) * 0.25);
+                ref_inj_bf[t * HC + s] = f32_round_bf16(f32_round_bf16(sigmoid_f32(scv)) * 2.0);
+            }
+        }
+        assert_close(
+            &format!("h2048 BF16 hc_down_act(M={m}) down"),
+            &read_bf16_f32(&got_down_bf),
+            &ref_down_bf,
+            4e-2,
+            4e-3,
+        );
+        assert_close(
+            &format!("h2048 BF16 hc_down_act(M={m}) inj"),
+            &read_bf16_f32(got_inj_bf.as_ref().unwrap()),
+            &ref_inj_bf,
+            4e-2,
+            4e-3,
+        );
+
+        let (_, got_inj_f32) = hc_down_act_bf16_cuda(
+            &norm_in,
+            &wd_bf_arr,
+            Qwen4HcInjectWeight::DenseFp32(&wi_f32_arr),
+        )
+        .unwrap()
+        .expect("h2048 BF16 hc_down_act(DenseFp32) admitted");
+        assert_close(
+            &format!("h2048 BF16 hc_down_act(M={m}, Fp32 inj)"),
+            &read_bf16_f32(got_inj_f32.as_ref().unwrap()),
+            &ref_inj_bf,
+            4e-2,
+            4e-3,
+        );
+
+        let down_in_bf = bf16_array(&ref_down_bf, &[1, m as i64, R as i64]);
+        let got_mix_bf = hc_up_mix_bf16_cuda(&down_in_bf, &norm_in, &wu_bf_arr)
+            .unwrap()
+            .expect("h2048 BF16 hc_up_mix admitted");
+        let mut ref_mix_bf = vec![0.0f32; m * H];
+        for t in 0..m {
+            let drow = &ref_down_bf[t * R..(t + 1) * R];
+            for h in 0..H {
+                let mut sum4 = 0.0f32;
+                for s in 0..HC {
+                    let row_idx = s * H + h;
+                    let mut acc = 0.0f64;
+                    let wr = &wu_bf_vals[row_idx * R..(row_idx + 1) * R];
+                    for c in 0..R {
+                        acc += (drow[c] as f64) * (wr[c] as f64);
+                    }
+                    let sig = f32_round_bf16(sigmoid_f32(f32_round_bf16(acc as f32)));
+                    sum4 += f32_round_bf16(sig * ref_norm[t * W + row_idx]);
+                }
+                ref_mix_bf[t * H + h] = f32_round_bf16(0.25 * sum4);
+            }
+        }
+        assert_close(
+            &format!("h2048 BF16 hc_up_mix(M={m})"),
+            &read_bf16_f32(&got_mix_bf),
+            &ref_mix_bf,
+            4e-2,
+            4e-3,
+        );
+    }
+}
+
+#[test]
+fn qwen4_35b_ple_h2048_and_workspace_switch_parity() {
+    if !cuda_available() {
+        return;
+    }
+    const EPS: f32 = 1e-6;
+    let mut rng = Rng::new(0x501E_2048);
+
+    // Run H=2048, then H=2560, then H=2048 again to stress Qwen4PleWorkspace cap_w switching!
+    for &h_dim in &[2048usize, 2560, 2048] {
+        let w_dim = h_dim * 4;
+        let t_len = 6usize;
+        let x_vals: Vec<f32> = (0..t_len * w_dim)
+            .map(|_| f32_round_bf16(rng.uniform(-1.0, 1.0)))
+            .collect();
+        let k_vals: Vec<f32> = (0..t_len * w_dim)
+            .map(|_| f32_round_bf16(rng.uniform(-1.0, 1.0)))
+            .collect();
+        let v_vals: Vec<f32> = (0..t_len * h_dim)
+            .map(|_| f32_round_bf16(rng.uniform(-1.0, 1.0)))
+            .collect();
+        let nk_w: Vec<f32> = (0..w_dim).map(|_| rng.uniform(0.8, 1.2)).collect();
+        let nq_w: Vec<f32> = (0..w_dim).map(|_| rng.uniform(0.8, 1.2)).collect();
+        let nc_w: Vec<f32> = (0..w_dim).map(|_| rng.uniform(0.8, 1.2)).collect();
+        let cw: Vec<f32> = (0..w_dim * 4).map(|_| rng.uniform(-0.3, 0.3)).collect();
+        let hist: Vec<f32> = (0..9 * w_dim)
+            .map(|_| f32_round_bf16(rng.uniform(-0.5, 0.5)))
+            .collect();
+
+        let x_arr = bf16_array(&x_vals, &[1, t_len as i64, w_dim as i64]);
+        let k_arr = bf16_array(&k_vals, &[1, t_len as i64, w_dim as i64]);
+        let v_arr = bf16_array(&v_vals, &[1, t_len as i64, h_dim as i64]);
+        let nk_arr = MxArray::from_float32(&nk_w, &[w_dim as i64]).unwrap();
+        let nq_arr = MxArray::from_float32(&nq_w, &[w_dim as i64]).unwrap();
+        let nc_arr = MxArray::from_float32(&nc_w, &[w_dim as i64]).unwrap();
+        let cw_arr = MxArray::from_float32(&cw, &[w_dim as i64, 4]).unwrap();
+        let h_arr = bf16_array(&hist, &[9, w_dim as i64]);
+
+        // Linear mode
+        let (out_lin, hist_lin) = ple_gate_conv_cuda(
+            &x_arr,
+            &k_arr,
+            &v_arr,
+            &nk_arr,
+            &nq_arr,
+            &nc_arr,
+            &cw_arr,
+            Some(&h_arr),
+            EPS,
+            0.0,
+            true,
+        )
+        .unwrap()
+        .expect("ple linear admitted");
+        assert_eq!(
+            out_lin.shape().unwrap().as_ref(),
+            &[1, t_len as i64, w_dim as i64]
+        );
+        assert_eq!(hist_lin.shape().unwrap().as_ref(), &[9, w_dim as i64]);
+
+        // Tree mode with linear chain taps [t-9, t-6, t-3, t] must be 0-ULP identical!
+        let mut taps = Vec::with_capacity(t_len * 4);
+        for t in 0..t_len as i32 {
+            taps.extend_from_slice(&[t - 9, t - 6, t - 3, t]);
+        }
+        let taps_arr = MxArray::from_int32(&taps, &[t_len as i64, 4]).unwrap();
+        let (out_tree, _conv_in) = ple_gate_conv_tree_cuda(
+            &x_arr,
+            &k_arr,
+            &v_arr,
+            &nk_arr,
+            &nq_arr,
+            &nc_arr,
+            &cw_arr,
+            Some(&h_arr),
+            Some(&taps_arr),
+            EPS,
+            0.0,
+            true,
+        )
+        .unwrap()
+        .expect("ple tree admitted");
+
+        assert_close(
+            &format!("ple H={h_dim} linear vs tree"),
+            &read_bf16_f32(&out_tree),
+            &read_bf16_f32(&out_lin),
+            0.0,
+            0.0,
+        );
+    }
+}
+
+#[test]
+fn qwen4_35b_gdn_tree_and_batch_hv32_parity() {
+    if !cuda_available() {
+        return;
+    }
+    const HK: usize = 16;
+    const HV: usize = 32;
+    const D: usize = 128;
+    const W: usize = (2 * HK + HV) * D; // 8192
+    const Z_DIM: usize = HV * D; // 4096
+    const T: usize = 6;
+    let mut rng = Rng::new(0x6D40_0032);
+
+    // 1. Test mlx_gdn_prepare_tree_cuda with Hk=16, Hv=32 (W=8192) vs linear chain prepare
+    let qkv_vals: Vec<f32> = (0..T * W)
+        .map(|_| f32_round_bf16(rng.uniform(-1.0, 1.0)))
+        .collect();
+    let a_vals: Vec<f32> = (0..T * HV).map(|_| rng.uniform(-1.0, 1.0)).collect();
+    let b_vals: Vec<f32> = (0..T * HV).map(|_| rng.uniform(-1.0, 1.0)).collect();
+    let conv_w: Vec<f32> = (0..W * 4).map(|_| rng.uniform(-0.3, 0.3)).collect();
+    let hist_vals: Vec<f32> = (0..3 * W)
+        .map(|_| f32_round_bf16(rng.uniform(-0.5, 0.5)))
+        .collect();
+    let scale_vals: Vec<f32> = (0..HV).map(|_| rng.uniform(-1.0, -0.1)).collect();
+    let dt_vals: Vec<f32> = (0..HV).map(|_| rng.uniform(-0.5, 0.5)).collect();
+
+    let qkv_arr = bf16_array(&qkv_vals, &[1, T as i64, W as i64]);
+    let a_arr = MxArray::from_float32(&a_vals, &[1, T as i64, HV as i64]).unwrap();
+    let b_arr = MxArray::from_float32(&b_vals, &[1, T as i64, HV as i64]).unwrap();
+    let conv_arr = MxArray::from_float32(&conv_w, &[W as i64, 4]).unwrap();
+    let hist_arr = bf16_array(&hist_vals, &[3, W as i64]);
+    let scale_arr = MxArray::from_float32(&scale_vals, &[HV as i64]).unwrap();
+    let dt_arr = MxArray::from_float32(&dt_vals, &[HV as i64]).unwrap();
+
+    let mut taps = Vec::with_capacity(T * 4);
+    for t in 0..T as i32 {
+        taps.extend_from_slice(&[t - 3, t - 2, t - 1, t]);
+    }
+    let taps_arr = MxArray::from_int32(&taps, &[T as i64, 4]).unwrap();
+
+    let tree_res = crate::kernels::gdn::prepare_tree(
+        &qkv_arr, &a_arr, &b_arr, &conv_arr, &hist_arr, &scale_arr, &dt_arr, &taps_arr, false,
+        false,
+    )
+    .unwrap()
+    .expect("gdn_prepare_tree Hk=16 Hv=32 must be admitted");
+    let lin_res = crate::kernels::gdn::prepare(
+        &qkv_arr, &a_arr, &b_arr, &conv_arr, &hist_arr, &scale_arr, &dt_arr, false, false,
+    )
+    .unwrap()
+    .expect("gdn_prepare Hk=16 Hv=32 must be admitted");
+
+    assert_eq!(
+        tree_res[0].shape().unwrap().as_ref(),
+        &[1, T as i64, HK as i64, D as i64]
+    );
+    assert_eq!(
+        tree_res[2].shape().unwrap().as_ref(),
+        &[1, T as i64, HV as i64, D as i64]
+    );
+    assert_eq!(tree_res[5].shape().unwrap().as_ref(), &[3, W as i64]);
+    assert_close(
+        "gdn_prepare_tree Hv=32 q",
+        &read_bf16_f32(&tree_res[0]),
+        &read_bf16_f32(&lin_res[0]),
+        0.0,
+        0.0,
+    );
+    assert_close(
+        "gdn_prepare_tree Hv=32 v",
+        &read_bf16_f32(&tree_res[2]),
+        &read_bf16_f32(&lin_res[2]),
+        0.0,
+        0.0,
+    );
+    assert_close(
+        "gdn_prepare_tree Hv=32 next_hist",
+        &read_bf16_f32(&tree_res[5]),
+        &read_bf16_f32(&lin_res[5]),
+        0.0,
+        0.0,
+    );
+
+    // 2. Test gdn_verify_batch_direct_cuda + gdn_replay_settle_cuda with Hk=16, Hv=32 (2 lanes!)
+    let num_lanes = 2usize;
+    let z_vals: Vec<f32> = (0..T * Z_DIM)
+        .map(|_| f32_round_bf16(rng.uniform(-1.0, 1.0)))
+        .collect();
+    let z_arr = bf16_array(&z_vals, &[1, T as i64, Z_DIM as i64]);
+    let norm_w: Vec<f32> = (0..D).map(|_| rng.uniform(0.8, 1.2)).collect();
+    let norm_w_arr = MxArray::from_float32(&norm_w, &[D as i64]).unwrap();
+    let state_in = MxArray::zeros(
+        &[num_lanes as i64, HV as i64, D as i64, D as i64],
+        Some(DType::Float32),
+    )
+    .unwrap();
+    let conv_in = MxArray::zeros(&[num_lanes as i64, 3, W as i64], Some(DType::BFloat16)).unwrap();
+    let row_offsets = MxArray::from_int32(&[0, 3, T as i32], &[3]).unwrap();
+
+    let (direct_out, direct_next_state, direct_next_conv) = gdn_verify_batch_direct_cuda(
+        &qkv_arr,
+        &z_arr,
+        &a_arr,
+        &b_arr,
+        &conv_arr,
+        &scale_arr,
+        &dt_arr,
+        &norm_w_arr,
+        &state_in,
+        &conv_in,
+        &row_offsets,
+        1e-6,
+        false,
+    )
+    .unwrap()
+    .expect("gdn_verify_batch_direct_cuda Hv=32 must be admitted");
+    assert_eq!(
+        direct_out.shape().unwrap().as_ref(),
+        &[1, T as i64, Z_DIM as i64]
+    );
+    assert_eq!(
+        direct_next_state.shape().unwrap().as_ref(),
+        &[num_lanes as i64, HV as i64, D as i64, D as i64]
+    );
+    assert_eq!(
+        direct_next_conv.shape().unwrap().as_ref(),
+        &[num_lanes as i64, 3, W as i64]
+    );
+    let out_f = read_bf16_f32(&direct_out);
+    assert!(out_f.iter().all(|v| v.is_finite()));
+    assert!(out_f.iter().any(|&v| v.abs() > 1e-3));
+
+    // Also test replay_settle with Hv=32
+    let prev_qkv = bf16_array(&qkv_vals, &[T as i64, W as i64]);
+    let prev_k = tree_res[1]
+        .reshape(&[T as i64, HK as i64, D as i64])
+        .unwrap();
+    let prev_v = tree_res[2]
+        .reshape(&[T as i64, HV as i64, D as i64])
+        .unwrap();
+    let prev_g = tree_res[3].reshape(&[T as i64, HV as i64]).unwrap();
+    let prev_beta = tree_res[4].reshape(&[T as i64, HV as i64]).unwrap();
+    let prev_keep = MxArray::from_int32(&[2, 3], &[2]).unwrap();
+    let (settled_s, settled_c) = gdn_replay_settle_cuda(
+        &state_in,
+        &conv_in,
+        &prev_qkv,
+        &prev_k,
+        &prev_v,
+        &prev_g,
+        &prev_beta,
+        &row_offsets,
+        &prev_keep,
+        false,
+    )
+    .unwrap()
+    .expect("gdn_replay_settle_cuda Hv=32 must be admitted");
+    assert_eq!(
+        settled_s.shape().unwrap().as_ref(),
+        &[num_lanes as i64, HV as i64, D as i64, D as i64]
+    );
+    assert_eq!(
+        settled_c.shape().unwrap().as_ref(),
+        &[num_lanes as i64, 3, W as i64]
+    );
+}
+
+#[test]
+fn qwen4_moe_nvfp4_all_regimes_parity() {
+    if !cuda_available() {
+        return;
+    }
+    const E: usize = 16;
+    const H: usize = 256;
+    const I: usize = 128;
+    const K: usize = 4;
+    let mut rng = Rng::new(0x4F4E_5646);
+
+    let (wg, sg, go, _go_v, wg_deq) = build_nvfp4_bank(&mut rng, E, I, H, 0.05, 0.20);
+    let (wu, su, uo, _uo_v, wu_deq) = build_nvfp4_bank(&mut rng, E, I, H, 0.05, 0.20);
+    let (wd, sd, d_o, _do_v, wd_deq) = build_nvfp4_bank(&mut rng, E, H, I, 0.05, 0.20);
+
+    // M=1 (AR decode), M=8 (Verify tree with colliding experts), M=64 (Prefill: hot BM=128 + cold BM=32!)
+    for &m in &[1usize, 8, 64] {
+        let x_vals: Vec<f32> = (0..m * H)
+            .map(|_| f32_round_bf16(rng.uniform(-1.0, 1.0)))
+            .collect();
+        let sh_vals: Vec<f32> = (0..m * H)
+            .map(|_| f32_round_bf16(rng.uniform(-0.5, 0.5)))
+            .collect();
+
+        // Build routing with deliberate collisions: experts 0, 1 are HOT (>32 hits for M=64!),
+        // experts 2..E are COLD (1..32 hits)!
+        let mut ids = vec![0i32; m * K];
+        let mut ws = vec![0.0f32; m * K];
+        for t in 0..m {
+            let e0 = 0i32; // hot expert 0 (64 hits when M=64 -> >32 -> BM=128!)
+            let e1 = 1i32; // hot expert 1
+            let e2 = (2 + (t % (E - 2))) as i32; // cold experts
+            let e3 = (2 + ((t * 3 + 1) % (E - 2))) as i32;
+            let chosen = [
+                e0,
+                e1,
+                e2,
+                if e3 == e2 {
+                    ((e3 - 2 + 1) % (E as i32 - 2)) + 2
+                } else {
+                    e3
+                },
+            ];
+            let raw = [0.40f32, 0.30, 0.20, 0.10];
+            for k in 0..K {
+                ids[t * K + k] = chosen[k];
+                ws[t * K + k] = raw[k];
+            }
+        }
+
+        let x_arr = bf16_array(&x_vals, &[m as i64, H as i64]);
+        let sh_arr = bf16_array(&sh_vals, &[m as i64, H as i64]);
+        let ids_i32 = MxArray::from_int32(&ids, &[m as i64, K as i64]).unwrap();
+        let ids_u32_vec: Vec<u32> = ids.iter().map(|&v| v as u32).collect();
+        let ids_u32 = MxArray::from_uint32(&ids_u32_vec, &[m as i64, K as i64]).unwrap();
+        let w_arr = MxArray::from_float32(&ws, &[m as i64, K as i64]).unwrap();
+
+        // CPU reference:
+        // - For M <= 16: exact BF16 activations -> tight check vs FP32 reference.
+        // - For M > 16 on Blackwell: native FP4xFP4 (dynamic row-scaled x + fused NVFP4 mid),
+        //   so verify BOTH:
+        //   (a) ULTRA-TIGHT parity against the exact FP4xFP4-quantized CPU reference
+        //       (proving 0 lane/scale/tile/outer_scale bugs across hot BM=128 + cold BM=32!), AND
+        //   (b) bounded quantization error against unquantized FP32!
+        let f32_to_ue4m3_rn = |val: f32| -> u8 {
+            if val.is_nan() || val <= 0.0 {
+                return 0;
+            }
+            if val >= 448.0 {
+                return 0x7E;
+            }
+            let u = val.to_bits();
+            let exp32 = ((u >> 23) & 0xFF) as i32;
+            let mant32 = u & 0x7F_FFFF;
+            let mut e8 = exp32 - 120;
+            if e8 > 0 {
+                let mut m3 = mant32 >> 20;
+                let rem = mant32 & 0xF_FFFF;
+                if rem > 0x8_0000 || (rem == 0x8_0000 && (m3 & 1) != 0) {
+                    m3 += 1;
+                    if m3 == 8 {
+                        m3 = 0;
+                        e8 += 1;
+                    }
+                }
+                return (((e8 as u32) << 3) | m3).min(0x7E) as u8;
+            }
+            (val * 512.0).round_ties_even().clamp(0.0, 8.0) as u8
+        };
+        let ue4m3_to_f32 = |b: u8| -> f32 {
+            let b7 = b & 0x7F;
+            let e = (b7 >> 3) & 0xF;
+            let m = b7 & 0x7;
+            if e == 0 {
+                (m as f32) * (1.0 / 512.0)
+            } else {
+                (1.0 + (m as f32) * 0.125) * 2.0f32.powi(i32::from(e) - 7)
+            }
+        };
+        let f32_to_e2m1_deq = |val: f32| -> f32 {
+            let a = val.abs();
+            let mag = if a <= 0.25 {
+                0.0
+            } else if a < 0.75 {
+                0.5
+            } else if a <= 1.25 {
+                1.0
+            } else if a < 1.75 {
+                1.5
+            } else if a <= 2.5 {
+                2.0
+            } else if a < 3.5 {
+                3.0
+            } else if a <= 5.0 {
+                4.0
+            } else {
+                6.0
+            };
+            if val.is_sign_negative() { -mag } else { mag }
+        };
+        let quant_deq_row = |row: &[f32], dynamic_row_scale: bool| -> Vec<f32> {
+            let k_len = row.len();
+            let (valid, g_row, inv_g) = if dynamic_row_scale {
+                let am = row.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+                if am > 0.0 && am.is_finite() {
+                    (true, 2688.0 / am, am * (1.0 / 2688.0))
+                } else {
+                    (false, 1.0, 0.0)
+                }
+            } else {
+                (true, 1.0, 1.0)
+            };
+            let mut out = vec![0.0f32; k_len];
+            for blk in 0..(k_len / 16) {
+                let s = &row[blk * 16..(blk + 1) * 16];
+                let bam = s.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+                let sf8 = if valid {
+                    f32_to_ue4m3_rn(g_row * bam * (1.0 / 6.0))
+                } else {
+                    0
+                };
+                let sf = ue4m3_to_f32(sf8);
+                let inv_sf = if sf > 0.0 { g_row / sf } else { 0.0 };
+                for j in 0..16 {
+                    out[blk * 16 + j] = f32_to_e2m1_deq(s[j] * inv_sf) * sf * inv_g;
+                }
+            }
+            out
+        };
+
+        let mut ref_no_sh = vec![0.0f32; m * H];
+        let mut ref_with_sh = vec![0.0f32; m * H];
+        let mut ref_fp4_no_sh = vec![0.0f32; m * H];
+        let mut ref_fp4_with_sh = vec![0.0f32; m * H];
+        for t in 0..m {
+            let xr = &x_vals[t * H..(t + 1) * H];
+            let xr_q = quant_deq_row(xr, true);
+            let mut y = vec![0.0f64; H];
+            let mut y_q = vec![0.0f64; H];
+            for k in 0..K {
+                let e = ids[t * K + k] as usize;
+                let wk = ws[t * K + k] as f64;
+                let mut mid = vec![0.0f64; I];
+                let mut mid_q_pre = vec![0.0f32; I];
+                for i in 0..I {
+                    let g_row = &wg_deq[(e * I + i) * H..(e * I + i + 1) * H];
+                    let u_row = &wu_deq[(e * I + i) * H..(e * I + i + 1) * H];
+                    let mut g_acc = 0.0f64;
+                    let mut u_acc = 0.0f64;
+                    let mut gq_acc = 0.0f64;
+                    let mut uq_acc = 0.0f64;
+                    for h in 0..H {
+                        let xv = xr[h] as f64;
+                        let xvq = xr_q[h] as f64;
+                        g_acc += xv * (g_row[h] as f64);
+                        u_acc += xv * (u_row[h] as f64);
+                        gq_acc += xvq * (g_row[h] as f64);
+                        uq_acc += xvq * (u_row[h] as f64);
+                    }
+                    let silu_g = g_acc / (1.0 + (-g_acc).exp());
+                    mid[i] = silu_g * u_acc;
+                    let silu_gq = gq_acc / (1.0 + (-gq_acc).exp());
+                    mid_q_pre[i] = (silu_gq * uq_acc) as f32;
+                }
+                let mid_q = quant_deq_row(&mid_q_pre, false);
+                for h in 0..H {
+                    let d_row = &wd_deq[(e * H + h) * I..(e * H + h + 1) * I];
+                    let mut d_acc = 0.0f64;
+                    let mut dq_acc = 0.0f64;
+                    for i in 0..I {
+                        d_acc += mid[i] * (d_row[i] as f64);
+                        dq_acc += (mid_q[i] as f64) * (d_row[i] as f64);
+                    }
+                    y[h] += wk * d_acc;
+                    y_q[h] += wk * dq_acc;
+                }
+            }
+            for h in 0..H {
+                ref_no_sh[t * H + h] = y[h] as f32;
+                ref_with_sh[t * H + h] = (y[h] as f32) + sh_vals[t * H + h];
+                ref_fp4_no_sh[t * H + h] = y_q[h] as f32;
+                ref_fp4_with_sh[t * H + h] = (y_q[h] as f32) + sh_vals[t * H + h];
+            }
+        }
+
+        // Test without shared_out (Int32 top_ids)
+        let got_no_sh = moe_nvfp4_cuda(
+            &x_arr,
+            &ids_i32,
+            &w_arr,
+            None,
+            None,
+            &wg,
+            &sg,
+            Some(&go),
+            &wu,
+            &su,
+            Some(&uo),
+            &wd,
+            &sd,
+            Some(&d_o),
+            K as i32,
+        )
+        .unwrap()
+        .unwrap_or_else(|| panic!("moe_nvfp4_cuda(M={m}, no shared) must be admitted"));
+
+        let got_no_sh_f = read_bf16_f32(&got_no_sh);
+        if m <= 16 {
+            assert_close(
+                &format!("moe_nvfp4(M={m}, no_shared)"),
+                &got_no_sh_f,
+                &ref_no_sh,
+                0.05,
+                0.01,
+            );
+        } else {
+            // Exact FP4xFP4 activation-quantized reference MUST match tightly (0 bugs!)
+            assert_close(
+                &format!("moe_nvfp4(M={m}, no_shared, exact-fp4-ref)"),
+                &got_no_sh_f,
+                &ref_fp4_no_sh,
+                0.15,
+                0.015,
+            );
+            // Also verify bounded quantization error vs unquantized FP32
+            assert_close(
+                &format!("moe_nvfp4(M={m}, no_shared, vs-fp32)"),
+                &got_no_sh_f,
+                &ref_no_sh,
+                4.0,
+                0.22,
+            );
+        }
+
+        // Test with shared_out AND UInt32 top_ids (matching router_topk_cuda output dtype!)
+        let got_with_sh = moe_nvfp4_cuda(
+            &x_arr,
+            &ids_u32,
+            &w_arr,
+            Some(&sh_arr),
+            None,
+            &wg,
+            &sg,
+            Some(&go),
+            &wu,
+            &su,
+            Some(&uo),
+            &wd,
+            &sd,
+            Some(&d_o),
+            K as i32,
+        )
+        .unwrap()
+        .unwrap_or_else(|| panic!("moe_nvfp4_cuda(M={m}, +shared) must be admitted"));
+
+        let got_with_sh_f = read_bf16_f32(&got_with_sh);
+        if m <= 16 {
+            assert_close(
+                &format!("moe_nvfp4(M={m}, +shared, u32 ids)"),
+                &got_with_sh_f,
+                &ref_with_sh,
+                0.05,
+                0.01,
+            );
+        } else {
+            assert_close(
+                &format!("moe_nvfp4(M={m}, +shared, exact-fp4-ref)"),
+                &got_with_sh_f,
+                &ref_fp4_with_sh,
+                0.15,
+                0.015,
+            );
+            assert_close(
+                &format!("moe_nvfp4(M={m}, +shared, vs-fp32)"),
+                &got_with_sh_f,
+                &ref_with_sh,
+                4.0,
+                0.22,
+            );
+        }
+    }
+}
+
+#[test]
+fn qwen4_moe_nvfp4_fused_shared_logits_parity() {
+    if !cuda_available() {
+        return;
+    }
+    const E: usize = 16;
+    const H: usize = 256;
+    const I: usize = 128;
+    const K: usize = 4;
+    let mut rng = Rng::new(0x5348_4C47);
+
+    let (wg, sg, go, _go_v, _wg_deq) = build_nvfp4_bank(&mut rng, E, I, H, 0.05, 0.20);
+    let (wu, su, uo, _uo_v, _wu_deq) = build_nvfp4_bank(&mut rng, E, I, H, 0.05, 0.20);
+    let (wd, sd, d_o, _do_v, _wd_deq) = build_nvfp4_bank(&mut rng, E, H, I, 0.05, 0.20);
+
+    // Cover all 3 CUDA NVFP4 regimes including non-power-of-two prefill (M=65).
+    for &m in &[1usize, 8, 65] {
+        let x_vals: Vec<f32> = (0..m * H)
+            .map(|_| f32_round_bf16(rng.uniform(-1.0, 1.0)))
+            .collect();
+        let sh_vals: Vec<f32> = (0..m * H)
+            .map(|_| f32_round_bf16(rng.uniform(-0.75, 0.75)))
+            .collect();
+        let gate_vals: Vec<f32> = (0..m)
+            .map(|_| f32_round_bf16(rng.uniform(-3.0, 3.0)))
+            .collect();
+
+        let mut ids = vec![0u32; m * K];
+        let mut ws = vec![0.0f32; m * K];
+        for t in 0..m {
+            let e0 = 0u32;
+            let e1 = 1u32;
+            let e2 = (2 + (t % (E - 2))) as u32;
+            let mut e3 = (2 + ((t * 5 + 3) % (E - 2))) as u32;
+            if e3 == e2 {
+                e3 = 2 + ((e3 - 2 + 1) % (E as u32 - 2));
+            }
+            let chosen = [e0, e1, e2, e3];
+            let raw = [0.40f32, 0.30, 0.20, 0.10];
+            for k in 0..K {
+                ids[t * K + k] = chosen[k];
+                ws[t * K + k] = raw[k];
+            }
+        }
+
+        let x_arr = bf16_array(&x_vals, &[1, m as i64, H as i64]);
+        let sh_arr = bf16_array(&sh_vals, &[1, m as i64, H as i64]);
+        let gate_bf16 = bf16_array(&gate_vals, &[1, m as i64, 1]);
+        let gate_f32 = MxArray::from_float32(&gate_vals, &[m as i64]).unwrap();
+        let ids_arr = MxArray::from_uint32(&ids, &[m as i64, K as i64]).unwrap();
+        let w_arr = MxArray::from_float32(&ws, &[m as i64, K as i64]).unwrap();
+
+        // Reference: pre-gated `sigmoid(gate) * shared_out` passed with `shared_logits = None`.
+        let pre_gated_vals: Vec<f32> = (0..m)
+            .flat_map(|t| {
+                let sig = 1.0f32 / (1.0f32 + (-gate_vals[t]).exp());
+                let sh_row = &sh_vals[t * H..(t + 1) * H];
+                sh_row.iter().map(move |&v| f32_round_bf16(sig * v))
+            })
+            .collect();
+        let pre_gated_arr = bf16_array(&pre_gated_vals, &[1, m as i64, H as i64]);
+
+        let ref_out = moe_nvfp4_cuda(
+            &x_arr,
+            &ids_arr,
+            &w_arr,
+            Some(&pre_gated_arr),
+            None,
+            &wg,
+            &sg,
+            Some(&go),
+            &wu,
+            &su,
+            Some(&uo),
+            &wd,
+            &sd,
+            Some(&d_o),
+            K as i32,
+        )
+        .unwrap()
+        .unwrap_or_else(|| panic!("moe_nvfp4_cuda(M={m}, pre-gated ref) must be admitted"));
+        let ref_f = read_bf16_f32(&ref_out);
+
+        for (label, gate_arr) in [("bf16_gate", &gate_bf16), ("f32_gate", &gate_f32)] {
+            let fused = moe_nvfp4_cuda(
+                &x_arr,
+                &ids_arr,
+                &w_arr,
+                Some(&sh_arr),
+                Some(gate_arr),
+                &wg,
+                &sg,
+                Some(&go),
+                &wu,
+                &su,
+                Some(&uo),
+                &wd,
+                &sd,
+                Some(&d_o),
+                K as i32,
+            )
+            .unwrap()
+            .unwrap_or_else(|| panic!("moe_nvfp4_cuda(M={m}, {label}) must be admitted"));
+            let fused_f = read_bf16_f32(&fused);
+            // Fused computes `routed + sigmoid(gate) * shared` in FP32 before BF16 round,
+            // vs pre-gated which rounds `sigmoid(gate) * shared` to BF16 first (<= 1-2 BF16 ULP).
+            assert_close(
+                &format!("moe_nvfp4_fused_shared_logits(M={m}, {label})"),
+                &fused_f,
+                &ref_f,
+                0.02,
+                0.01,
+            );
+        }
+    }
+
+    // Regression (Codex adversarial review): all-NaN router rows must never emit OOB IDs,
+    // and OOB/negative `top_ids` with nonzero weights must be skipped safely across M=1, 8, 17
+    // even after valid calls populated persistent scratch buffers.
+    for &e_nan in &[256usize, 512usize] {
+        let nan_logits = MxArray::from_float32(&vec![f32::NAN; e_nan], &[1, e_nan as i64]).unwrap();
+        let (ids_arr, sc_arr) = router_topk_cuda(&nan_logits, K)
+            .unwrap()
+            .expect("router_topk_cuda(NaN) must admit");
+        let ids_v = ids_arr.to_uint32().unwrap();
+        let sc_v = sc_arr.to_float32().unwrap();
+        assert!(
+            ids_v.iter().all(|&id| (id as usize) < e_nan),
+            "NaN router emitted OOB id for E={e_nan}: {:?}",
+            ids_v.as_ref()
+        );
+        assert!(
+            sc_v.iter().all(|&s| s.is_finite() && s == 0.0),
+            "NaN router emitted non-zero score: {:?}",
+            sc_v.as_ref()
+        );
+    }
+    for &m in &[1usize, 8, 17] {
+        let x_arr = bf16_array(&vec![0.5f32; m * H], &[1, m as i64, H as i64]);
+        let mut oob_ids = vec![0u32; m * K];
+        for t in 0..m {
+            for k in 0..K {
+                oob_ids[t * K + k] = if (t + k) % 2 == 0 { E as u32 } else { u32::MAX };
+            }
+        }
+        let ids_arr = MxArray::from_uint32(&oob_ids, &[m as i64, K as i64]).unwrap();
+        let w_arr = MxArray::from_float32(&vec![1.0f32; m * K], &[m as i64, K as i64]).unwrap();
+        let out = moe_nvfp4_cuda(
+            &x_arr,
+            &ids_arr,
+            &w_arr,
+            None,
+            None,
+            &wg,
+            &sg,
+            Some(&go),
+            &wu,
+            &su,
+            Some(&uo),
+            &wd,
+            &sd,
+            Some(&d_o),
+            K as i32,
+        )
+        .unwrap()
+        .unwrap_or_else(|| panic!("moe_nvfp4_cuda(OOB, M={m}) must admit"));
+        let out_f = read_bf16_f32(&out);
+        assert!(
+            out_f.iter().all(|&v| v == 0.0),
+            "moe_nvfp4_cuda(OOB, M={m}) must output zeros"
+        );
+    }
+}
+
+#[test]
+fn qwen4_q6k_lm_head_greedy_argmax_parity() {
+    if !cuda_available() {
+        return;
+    }
+    const V: usize = 1027; // non-multiple of 16 to test tail rows!
+    const K: usize = 512; // 2 super-blocks of 256
+    let mut rng = Rng::new(0x0666_A860);
+
+    // Build synthetic RowMajor Q6_K weight: w [V, 6*K/32] u32, scales [V, K/16] i8, d [V, K/256] f16
+    let w_cols = (K * 6) / 32;
+    let s_cols = K / 16;
+    let d_cols = K / 256;
+
+    let mut w_u32 = vec![0u32; V * w_cols];
+    for v in w_u32.iter_mut() {
+        *v = rng.next_u32();
+    }
+    let mut s_i8 = vec![0i8; V * s_cols];
+    for s in s_i8.iter_mut() {
+        *s = ((rng.next_u32() % 61) as i32 - 30) as i8;
+    }
+    let mut d_f32 = vec![0.0f32; V * d_cols];
+    for d in d_f32.iter_mut() {
+        *d = rng.uniform(0.01, 0.05);
+    }
+
+    let w_arr = MxArray::from_uint32(&w_u32, &[V as i64, w_cols as i64]).unwrap();
+    let s_arr = MxArray::from_int8(&s_i8, &[V as i64, s_cols as i64]).unwrap();
+    let d_arr = MxArray::from_float32(&d_f32, &[V as i64, d_cols as i64])
+        .unwrap()
+        .astype(DType::Float16)
+        .unwrap();
+
+    for &m in &[1usize, 4, 8, 12, 16] {
+        let x_vals: Vec<f32> = (0..m * K)
+            .map(|_| f32_round_bf16(rng.uniform(-1.0, 1.0)))
+            .collect();
+        let x_arr = bf16_array(&x_vals, &[m as i64, K as i64]);
+
+        let logits =
+            crate::kernels::linear::kquant_matmul_few(&x_arr, &w_arr, &s_arr, &d_arr, "q6k")
+                .unwrap()
+                .expect("kquant_few q6k must be admitted");
+        let logits_f = read_bf16_f32(&logits);
+
+        let (got_ids_arr, got_vals_arr) =
+            crate::kernels::linear::q6k_lm_head_greedy_argmax(&x_arr, &w_arr, &s_arr, &d_arr)
+                .unwrap()
+                .unwrap_or_else(|| panic!("q6k_lm_head_greedy_argmax(M={m}) must be admitted"));
+
+        assert_eq!(got_ids_arr.shape().unwrap().as_ref(), &[m as i64]);
+        assert_eq!(got_vals_arr.shape().unwrap().as_ref(), &[m as i64]);
+        let got_ids = got_ids_arr.to_int32().unwrap();
+        let got_vals = got_vals_arr.to_float32().unwrap();
+
+        for r in 0..m {
+            let row = &logits_f[r * V..(r + 1) * V];
+            let mut best_v = f32::NEG_INFINITY;
+            let mut best_i = 0usize;
+            for (idx, &v) in row.iter().enumerate() {
+                if v > best_v {
+                    best_v = v;
+                    best_i = idx;
+                }
+            }
+            let gi = got_ids[r] as usize;
+            let gv = got_vals[r];
+            assert_eq!(
+                gv.to_bits(),
+                best_v.to_bits(),
+                "q6k_lm_head_argmax(M={m}, row={r}): BF16-rounded max val mismatch got={gv} vs ref={best_v}"
+            );
+            assert_eq!(
+                gi, best_i,
+                "q6k_lm_head_argmax(M={m}, row={r}): exact argmax idx mismatch got={gi} vs ref={best_i}"
+            );
+        }
+    }
+
+    // Explicit BF16-tie test: duplicate row 37 into row 900 with a tiny positive
+    // super-block scale bump on row 900 so row 900 has a strictly higher FP32
+    // dot product while rounding to the EXACT same BF16 value -> both paths
+    // must pick the lower token ID (37).
+    {
+        let mut w_tie = w_u32.clone();
+        let mut s_tie = s_i8.clone();
+        let mut d_tie = d_f32.clone();
+        // Make row 37 and row 900 large positive winners with identical Q6K codes
+        // and scales, differing only in d[1] by ~1e-4 (sub-BF16-ULP when combined).
+        let x_ones = bf16_array(&vec![1.0f32; K], &[1, K as i64]);
+        for c in 0..w_cols {
+            w_tie[37 * w_cols + c] = 0xFFFF_FFFF;
+            w_tie[900 * w_cols + c] = 0xFFFF_FFFF;
+        }
+        for c in 0..s_cols {
+            s_tie[37 * s_cols + c] = 60;
+            s_tie[900 * s_cols + c] = 60;
+        }
+        d_tie[37 * d_cols] = 1.0;
+        d_tie[37 * d_cols + 1] = 0.0005;
+        d_tie[900 * d_cols] = 1.0;
+        d_tie[900 * d_cols + 1] = 0.0007;
+
+        let w_t = MxArray::from_uint32(&w_tie, &[V as i64, w_cols as i64]).unwrap();
+        let s_t = MxArray::from_int8(&s_tie, &[V as i64, s_cols as i64]).unwrap();
+        let d_t = MxArray::from_float32(&d_tie, &[V as i64, d_cols as i64])
+            .unwrap()
+            .astype(DType::Float16)
+            .unwrap();
+
+        let ref_logits =
+            crate::kernels::linear::kquant_matmul_few(&x_ones, &w_t, &s_t, &d_t, "q6k")
+                .unwrap()
+                .unwrap();
+        let ref_f = read_bf16_f32(&ref_logits);
+        assert_eq!(
+            ref_f[37].to_bits(),
+            ref_f[900].to_bits(),
+            "test setup must produce an exact BF16 tie between rows 37 and 900"
+        );
+        let ref_id = ref_logits
+            .argmax(-1, Some(false))
+            .unwrap()
+            .to_int32()
+            .unwrap()[0];
+        let (got_id_arr, _) =
+            crate::kernels::linear::q6k_lm_head_greedy_argmax(&x_ones, &w_t, &s_t, &d_t)
+                .unwrap()
+                .unwrap();
+        let got_id = got_id_arr.to_int32().unwrap()[0];
+        assert_eq!(got_id, 37);
+        assert_eq!(got_id, ref_id);
+    }
+}
+
+#[test]
+fn qwen4_hy4_bf16_and_symq8_lm_head_argmax_bf16_tie_parity() {
+    if !cuda_available() {
+        return;
+    }
+    const V: usize = 1027; // non-multiple of 16 to exercise tail rows
+    const K: usize = 512;
+    let mut rng = Rng::new(0xB416_A860);
+
+    // 1. Dense BF16 LM head: M in {1, 4, 8, 12, 16} + explicit sub-BF16-ULP tie
+    {
+        let w_vals: Vec<f32> = (0..V * K)
+            .map(|_| f32_round_bf16(rng.uniform(-0.25, 0.25)))
+            .collect();
+        let w_arr = bf16_array(&w_vals, &[V as i64, K as i64]);
+
+        for &m in &[1usize, 4, 8, 12, 16] {
+            let x_vals: Vec<f32> = (0..m * K)
+                .map(|_| f32_round_bf16(rng.uniform(-1.0, 1.0)))
+                .collect();
+            let x_arr = bf16_array(&x_vals, &[m as i64, K as i64]);
+
+            let logits_f32 = crate::kernels::hy4::lm_head_logits(
+                &x_arr,
+                &w_arr,
+                None,
+                crate::kernels::hy4::LmHeadWeightMode::Bf16,
+            )
+            .unwrap()
+            .expect("hy4 bf16 lm_head_logits must be admitted");
+            let logits_bf16 = logits_f32.astype(DType::BFloat16).unwrap();
+            let ref_f = read_bf16_f32(&logits_bf16);
+
+            let (got_ids_arr, got_vals_arr) = crate::kernels::hy4::lm_head_greedy_argmax_bf16(
+                &x_arr,
+                &w_arr,
+                None,
+                crate::kernels::hy4::LmHeadWeightMode::Bf16,
+            )
+            .unwrap()
+            .expect("hy4 bf16 lm_head_greedy_argmax_bf16 must be admitted");
+
+            let got_ids = got_ids_arr.to_int32().unwrap();
+            let got_vals = got_vals_arr.to_float32().unwrap();
+            for r in 0..m {
+                let row = &ref_f[r * V..(r + 1) * V];
+                let mut best_v = f32::NEG_INFINITY;
+                let mut best_i = 0usize;
+                for (idx, &v) in row.iter().enumerate() {
+                    if v > best_v {
+                        best_v = v;
+                        best_i = idx;
+                    }
+                }
+                assert_eq!(
+                    got_vals[r].to_bits(),
+                    best_v.to_bits(),
+                    "hy4 bf16 argmax_bf16(M={m}, row={r}): max_val bits mismatch"
+                );
+                assert_eq!(
+                    got_ids[r] as usize, best_i,
+                    "hy4 bf16 argmax_bf16(M={m}, row={r}): argmax idx mismatch"
+                );
+            }
+        }
+
+        // Explicit sub-BF16-ULP tie: row 37 sums to 256.0, row 900 sums to 256.25.
+        // At 256.0, BF16 ULP is 2.0, so both round to 256.0 in BF16!
+        // out_mode=1 (FP32) must pick 900; out_mode=2 (BF16) and bf16 logits+argmax must pick 37.
+        let mut w_tie = vec![0.0f32; V * K];
+        for v in w_tie.iter_mut() {
+            *v = f32_round_bf16(rng.uniform(-0.05, 0.05));
+        }
+        for c in 0..K {
+            w_tie[37 * K + c] = 0.5;
+            w_tie[900 * K + c] = 0.5;
+        }
+        w_tie[900 * K] = 0.75;
+        let w_t = bf16_array(&w_tie, &[V as i64, K as i64]);
+        let x_ones = bf16_array(&vec![1.0f32; K], &[1, K as i64]);
+
+        let logits_f32 = crate::kernels::hy4::lm_head_logits(
+            &x_ones,
+            &w_t,
+            None,
+            crate::kernels::hy4::LmHeadWeightMode::Bf16,
+        )
+        .unwrap()
+        .unwrap();
+        let logits_bf16 = logits_f32.astype(DType::BFloat16).unwrap();
+        let ref_bf16_f = read_bf16_f32(&logits_bf16);
+        assert_eq!(
+            ref_bf16_f[37].to_bits(),
+            ref_bf16_f[900].to_bits(),
+            "BF16 tie setup must round rows 37 and 900 identically"
+        );
+        let ref_id = logits_bf16
+            .argmax(-1, Some(false))
+            .unwrap()
+            .to_int32()
+            .unwrap()[0];
+        assert_eq!(ref_id, 37);
+
+        let (fp32_id_arr, _) = crate::kernels::hy4::lm_head_greedy_argmax(
+            &x_ones,
+            &w_t,
+            None,
+            crate::kernels::hy4::LmHeadWeightMode::Bf16,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            fp32_id_arr.to_int32().unwrap()[0],
+            900,
+            "out_mode=1 (FP32) must remain unchanged and pick row 900"
+        );
+
+        let (bf16_id_arr, bf16_val_arr) = crate::kernels::hy4::lm_head_greedy_argmax_bf16(
+            &x_ones,
+            &w_t,
+            None,
+            crate::kernels::hy4::LmHeadWeightMode::Bf16,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(bf16_id_arr.to_int32().unwrap()[0], 37);
+        assert_eq!(
+            bf16_val_arr.to_float32().unwrap()[0].to_bits(),
+            ref_bf16_f[37].to_bits()
+        );
+    }
+
+    // 2. SymQ8 LM head: M in {1, 4, 8, 12, 16} + explicit sub-BF16-ULP tie
+    {
+        let w_cols = K / 4;
+        let s_cols = K / 32;
+        let mut w_u32 = vec![0u32; V * w_cols];
+        for v in w_u32.iter_mut() {
+            *v = rng.next_u32();
+        }
+        let mut s_f32 = vec![0.0f32; V * s_cols];
+        for s in s_f32.iter_mut() {
+            *s = rng.uniform(0.005, 0.02);
+        }
+        let w_arr = MxArray::from_uint32(&w_u32, &[V as i64, w_cols as i64]).unwrap();
+        let s_arr = MxArray::from_float32(&s_f32, &[V as i64, s_cols as i64])
+            .unwrap()
+            .astype(DType::Float16)
+            .unwrap();
+
+        for &m in &[1usize, 4, 8, 12, 16] {
+            let x_vals: Vec<f32> = (0..m * K)
+                .map(|_| f32_round_bf16(rng.uniform(-1.0, 1.0)))
+                .collect();
+            let x_arr = bf16_array(&x_vals, &[m as i64, K as i64]);
+
+            let logits_f32 = crate::kernels::hy4::lm_head_logits(
+                &x_arr,
+                &w_arr,
+                Some(&s_arr),
+                crate::kernels::hy4::LmHeadWeightMode::SymQ8,
+            )
+            .unwrap()
+            .expect("hy4 symq8 lm_head_logits must be admitted");
+            let logits_bf16 = logits_f32.astype(DType::BFloat16).unwrap();
+            let ref_f = read_bf16_f32(&logits_bf16);
+
+            let (got_ids_arr, got_vals_arr) = crate::kernels::hy4::lm_head_greedy_argmax_bf16(
+                &x_arr,
+                &w_arr,
+                Some(&s_arr),
+                crate::kernels::hy4::LmHeadWeightMode::SymQ8,
+            )
+            .unwrap()
+            .expect("hy4 symq8 lm_head_greedy_argmax_bf16 must be admitted");
+
+            let got_ids = got_ids_arr.to_int32().unwrap();
+            let got_vals = got_vals_arr.to_float32().unwrap();
+            for r in 0..m {
+                let row = &ref_f[r * V..(r + 1) * V];
+                let mut best_v = f32::NEG_INFINITY;
+                let mut best_i = 0usize;
+                for (idx, &v) in row.iter().enumerate() {
+                    if v > best_v {
+                        best_v = v;
+                        best_i = idx;
+                    }
+                }
+                assert_eq!(
+                    got_vals[r].to_bits(),
+                    best_v.to_bits(),
+                    "hy4 symq8 argmax_bf16(M={m}, row={r}): max_val bits mismatch"
+                );
+                assert_eq!(
+                    got_ids[r] as usize, best_i,
+                    "hy4 symq8 argmax_bf16(M={m}, row={r}): argmax idx mismatch"
+                );
+            }
+        }
+
+        // Explicit sub-BF16-ULP tie for SymQ8:
+        // Row 900: all signed +127 (byte 0xFF) with scale 0.0625 -> 4064.0
+        // Row 37:  one byte +120 (0xF8), rest +127 (0xFF) with scale 0.0625 -> 4063.5625
+        // Both round to 4064.0 in BF16 (ULP=16 below 4096), while FP32 4064.0 > 4063.5625.
+        let mut w_tie = w_u32.clone();
+        let mut s_tie = s_f32.clone();
+        for c in 0..w_cols {
+            w_tie[37 * w_cols + c] = 0xFFFF_FFFF;
+            w_tie[900 * w_cols + c] = 0xFFFF_FFFF;
+        }
+        w_tie[37 * w_cols] = 0xFFFF_FFF8;
+        for c in 0..s_cols {
+            s_tie[37 * s_cols + c] = 0.0625;
+            s_tie[900 * s_cols + c] = 0.0625;
+        }
+        let w_t = MxArray::from_uint32(&w_tie, &[V as i64, w_cols as i64]).unwrap();
+        let s_t = MxArray::from_float32(&s_tie, &[V as i64, s_cols as i64])
+            .unwrap()
+            .astype(DType::Float16)
+            .unwrap();
+        let x_ones = bf16_array(&vec![1.0f32; K], &[1, K as i64]);
+
+        let logits_f32 = crate::kernels::hy4::lm_head_logits(
+            &x_ones,
+            &w_t,
+            Some(&s_t),
+            crate::kernels::hy4::LmHeadWeightMode::SymQ8,
+        )
+        .unwrap()
+        .unwrap();
+        let logits_bf16 = logits_f32.astype(DType::BFloat16).unwrap();
+        let ref_bf16_f = read_bf16_f32(&logits_bf16);
+        assert_eq!(
+            ref_bf16_f[37].to_bits(),
+            ref_bf16_f[900].to_bits(),
+            "SymQ8 tie setup must round rows 37 and 900 identically"
+        );
+        let ref_id = logits_bf16
+            .argmax(-1, Some(false))
+            .unwrap()
+            .to_int32()
+            .unwrap()[0];
+        assert_eq!(ref_id, 37);
+
+        let (fp32_id_arr, _) = crate::kernels::hy4::lm_head_greedy_argmax(
+            &x_ones,
+            &w_t,
+            Some(&s_t),
+            crate::kernels::hy4::LmHeadWeightMode::SymQ8,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            fp32_id_arr.to_int32().unwrap()[0],
+            900,
+            "SymQ8 out_mode=1 (FP32) must remain unchanged and pick row 900"
+        );
+
+        let (bf16_id_arr, bf16_val_arr) = crate::kernels::hy4::lm_head_greedy_argmax_bf16(
+            &x_ones,
+            &w_t,
+            Some(&s_t),
+            crate::kernels::hy4::LmHeadWeightMode::SymQ8,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(bf16_id_arr.to_int32().unwrap()[0], 37);
+        assert_eq!(
+            bf16_val_arr.to_float32().unwrap()[0].to_bits(),
+            ref_bf16_f[37].to_bits()
+        );
+    }
+}
+
+fn build_q6k_bank_3d(
+    rng: &mut Rng,
+    experts: usize,
+    rows_per_e: usize,
+    k: usize,
+) -> (MxArray, MxArray, MxArray, Vec<f32>) {
+    let sbs = k / 256;
+    let total_rows = experts * rows_per_e;
+    let w_cols = (k * 6) / 32;
+    let s_cols = k / 16;
+    let b_cols = sbs;
+    let mut w_u32 = vec![0u32; total_rows * w_cols];
+    for v in w_u32.iter_mut() {
+        *v = rng.next_u32();
+    }
+    let mut s_i8 = vec![0i8; total_rows * s_cols];
+    for s in s_i8.iter_mut() {
+        *s = ((rng.next_u32() % 41) as i32 - 20) as i8;
+    }
+    let mut b_u16 = vec![0u16; total_rows * b_cols];
+    for b in b_u16.iter_mut() {
+        *b = f16::from_f32(rng.uniform(0.001, 0.004)).to_bits();
+    }
+    let mut deq = vec![0.0f32; total_rows * k];
+    for row in 0..total_rows {
+        let w_row = &w_u32[row * w_cols..(row + 1) * w_cols];
+        let s_row = &s_i8[row * s_cols..(row + 1) * s_cols];
+        let b_row = &b_u16[row * b_cols..(row + 1) * b_cols];
+        let out_row = &mut deq[row * k..(row + 1) * k];
+        for sb in 0..sbs {
+            let d = f16::from_bits(b_row[sb]).to_f32();
+            for g16 in 0..16 {
+                let sc = d * (s_row[sb * 16 + g16] as f32);
+                for j in 0..16 {
+                    let col = sb * 256 + g16 * 16 + j;
+                    let bit = col * 6;
+                    let wi = bit >> 5;
+                    let sh = bit & 31;
+                    let u = if sh <= 26 {
+                        w_row[wi] >> sh
+                    } else {
+                        (w_row[wi] >> sh) | (w_row[wi + 1] << (32 - sh))
+                    };
+                    let q = ((u & 0x3F) as i32) - 32;
+                    out_row[col] = sc * (q as f32);
+                }
+            }
+        }
+    }
+    let w_arr =
+        MxArray::from_uint32(&w_u32, &[experts as i64, rows_per_e as i64, w_cols as i64]).unwrap();
+    let s_arr =
+        MxArray::from_int8(&s_i8, &[experts as i64, rows_per_e as i64, s_cols as i64]).unwrap();
+    let b_arr =
+        MxArray::from_float16(&b_u16, &[experts as i64, rows_per_e as i64, b_cols as i64]).unwrap();
+    (w_arr, s_arr, b_arr, deq)
+}
+
+#[test]
+fn qwen4_35b_kquant_moe_grouped_few_parity() {
+    if !cuda_available() {
+        return;
+    }
+    const H: usize = 2048;
+    const I: usize = 512;
+    const E: usize = 32;
+    const TOP_K: usize = 8;
+    let mut rng = Rng::new(0x35B0_4C1E);
+
+    // Also verify mlx_kquant_few K == 256 admission & parity for Q4_K, Q5_K, Q6_K!
+    {
+        const N_K256: usize = 64;
+        const K256: usize = 256;
+        let x256_vals: Vec<f32> = (0..4 * K256)
+            .map(|_| f32_round_bf16(rng.uniform(-0.8, 0.8)))
+            .collect();
+        let x256 = bf16_array(&x256_vals, &[4, K256 as i64]);
+        for &(mode, name) in &[(0, "q4k"), (1, "q5k"), (2, "q6k")] {
+            let (w3, s3, b3, deq) = if mode == 2 {
+                build_q6k_bank_3d(&mut rng, 1, N_K256, K256)
+            } else {
+                build_kquant_bank(&mut rng, mode, 1, N_K256, K256)
+            };
+            let w2 = w3
+                .reshape(&[N_K256 as i64, w3.shape().unwrap()[2]])
+                .unwrap();
+            let s2 = s3
+                .reshape(&[N_K256 as i64, s3.shape().unwrap()[2]])
+                .unwrap();
+            let b2 = b3
+                .reshape(&[N_K256 as i64, b3.shape().unwrap()[2]])
+                .unwrap();
+            let got = crate::kernels::linear::kquant_matmul_few(&x256, &w2, &s2, &b2, name)
+                .unwrap()
+                .unwrap_or_else(|| panic!("kquant_matmul_few(K=256, {name}) must be admitted"));
+            let mut want = vec![0.0f32; 4 * N_K256];
+            for m in 0..4 {
+                for n in 0..N_K256 {
+                    let mut acc = 0.0f64;
+                    for c in 0..K256 {
+                        acc += (x256_vals[m * K256 + c] as f64) * (deq[n * K256 + c] as f64);
+                    }
+                    want[m * N_K256 + n] = acc as f32;
+                }
+            }
+            assert_close(
+                &format!("kquant_few_k256({name})"),
+                &read_bf16_f32(&got),
+                &want,
+                0.05,
+                0.025,
+            );
+        }
+    }
+
+    for &(g_fmt, u_fmt, d_fmt, tag) in &[(0, 0, 1, "Q4K_Q4K_Q5K"), (1, 1, 2, "Q5K_Q5K_Q6K")] {
+        let (wg, sg, bg, wg_f) = build_kquant_bank(&mut rng, g_fmt, E, I, H);
+        let (wu, su, bu, wu_f) = build_kquant_bank(&mut rng, u_fmt, E, I, H);
+        let (wd, sd, bd, wd_f) = if d_fmt == 2 {
+            build_q6k_bank_3d(&mut rng, E, H, I)
+        } else {
+            build_kquant_bank(&mut rng, d_fmt, E, H, I)
+        };
+
+        for &m in &[1usize, 2, 4, 8, 12, 16] {
+            let x_vals: Vec<f32> = (0..m * H)
+                .map(|_| f32_round_bf16(rng.uniform(-0.7, 0.7)))
+                .collect();
+            let shared_out_vals: Vec<f32> = (0..m * H)
+                .map(|_| f32_round_bf16(rng.uniform(-0.4, 0.4)))
+                .collect();
+            let shared_logit_vals: Vec<f32> = (0..m)
+                .map(|_| f32_round_bf16(rng.uniform(-1.5, 1.5)))
+                .collect();
+
+            // Build router logits with heavy expert collisions (experts 0, 1 hit by ALL m tokens
+            // -> exercises cnt=12 and cnt=16 multi-slice MMA, plus partial collisions & cold cnt=1).
+            let mut rlogits = vec![-12.0f32; m * E];
+            let mut active_ids = Vec::with_capacity(m * TOP_K);
+            let mut active_weights = Vec::with_capacity(m * TOP_K);
+            for t in 0..m {
+                let mut chosen = [0usize; TOP_K];
+                chosen[0] = 0; // hot across all tokens
+                chosen[1] = 1; // hot across all tokens
+                chosen[2] = 2 + (t / 2) % 4; // medium collision
+                chosen[3] = 6 + (t / 3) % 4; // medium collision
+                for (k_i, slot) in chosen.iter_mut().enumerate().skip(4) {
+                    *slot = 10 + ((t * 5 + k_i) % (E - 10));
+                }
+                // Deduplicate if needed
+                let mut seen = [false; E];
+                for slot in chosen.iter_mut() {
+                    let mut e = *slot;
+                    while seen[e] {
+                        e = (e + 1) % E;
+                    }
+                    seen[e] = true;
+                    *slot = e;
+                }
+                for (k_i, &e) in chosen.iter().enumerate() {
+                    rlogits[t * E + e] = 4.0 + (TOP_K - k_i) as f32 * 0.35 + rng.uniform(0.0, 0.1);
+                }
+                // Exact FP32 softmax + top-K renorm reference
+                let row = &rlogits[t * E..(t + 1) * E];
+                let max_l = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let exps: Vec<f32> = row.iter().map(|&v| (v - max_l).exp()).collect();
+                let sum_e: f32 = exps.iter().sum();
+                let mut probs: Vec<(usize, f32)> = exps
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &e)| (i, e / sum_e))
+                    .collect();
+                probs.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
+                let top = &probs[..TOP_K];
+                let top_sum: f32 = top.iter().map(|&(_, p)| p).sum();
+                for &(eid, p) in top {
+                    active_ids.push(eid);
+                    active_weights.push(p / top_sum);
+                }
+            }
+
+            let x_arr = bf16_array(&x_vals, &[m as i64, H as i64]);
+            let r_arr = MxArray::from_float32(&rlogits, &[m as i64, E as i64]).unwrap();
+            let sh_arr = bf16_array(&shared_out_vals, &[m as i64, H as i64]);
+            let sl_arr = bf16_array(&shared_logit_vals, &[m as i64]);
+
+            let got = qwen35_moe_kquant_cuda(
+                &x_arr,
+                &r_arr,
+                false,
+                &sh_arr,
+                &sl_arr,
+                &wg,
+                &sg,
+                &bg,
+                &wu,
+                &su,
+                &bu,
+                &wd,
+                &sd,
+                &bd,
+                g_fmt,
+                u_fmt,
+                d_fmt,
+                TOP_K as i32,
+                true,
+            )
+            .unwrap()
+            .unwrap_or_else(|| panic!("qwen35_moe_kquant_cuda({tag}, M={m}) must be admitted"));
+
+            // Exact CPU dequant reference
+            let mut want = vec![0.0f32; m * H];
+            let mut mid = vec![0.0f64; I];
+            for t in 0..m {
+                let xt = &x_vals[t * H..(t + 1) * H];
+                let mut y = vec![0.0f64; H];
+                for k_i in 0..TOP_K {
+                    let e = active_ids[t * TOP_K + k_i];
+                    let w_sc = active_weights[t * TOP_K + k_i] as f64;
+                    for i in 0..I {
+                        let g_row = &wg_f[(e * I + i) * H..(e * I + i + 1) * H];
+                        let u_row = &wu_f[(e * I + i) * H..(e * I + i + 1) * H];
+                        let mut ga = 0.0f64;
+                        let mut ua = 0.0f64;
+                        for h in 0..H {
+                            let xv = xt[h] as f64;
+                            ga += xv * (g_row[h] as f64);
+                            ua += xv * (u_row[h] as f64);
+                        }
+                        let silu = ga / (1.0 + (-ga).exp());
+                        mid[i] = f32_round_bf16((silu * ua) as f32) as f64;
+                    }
+                    for h in 0..H {
+                        let d_row = &wd_f[(e * H + h) * I..(e * H + h + 1) * I];
+                        let mut da = 0.0f64;
+                        for i in 0..I {
+                            da += mid[i] * (d_row[i] as f64);
+                        }
+                        y[h] += w_sc * da;
+                    }
+                }
+                let sg_val = sigmoid_f32(shared_logit_vals[t]) as f64;
+                for h in 0..H {
+                    want[t * H + h] = f32_round_bf16(
+                        (y[h] + sg_val * (shared_out_vals[t * H + h] as f64)) as f32,
+                    );
+                }
+            }
+
+            assert_close(
+                &format!("qwen35_moe_kquant({tag}, M={m})"),
+                &read_bf16_f32(&got),
+                &want,
+                0.15,
+                0.03,
+            );
+        }
+    }
+
+    // Explicit cutoff-tie regression (Codex Round 3): when two experts have
+    // identical BF16 router logits straddling the top-K cutoff with distinct
+    // weights, `qwen35_moe_kquant_cuda` (Qwen4 entry) must select the LOWER
+    // expert ID, matching `router_topk_cuda`.
+    {
+        let (wg, sg, bg, wg_f) = build_kquant_bank(&mut rng, 0, E, I, H);
+        let (wu, su, bu, wu_f) = build_kquant_bank(&mut rng, 0, E, I, H);
+        let (wd, sd, bd, wd_f) = build_kquant_bank(&mut rng, 1, E, H, I);
+        let x_vals: Vec<f32> = (0..H)
+            .map(|_| f32_round_bf16(rng.uniform(-0.7, 0.7)))
+            .collect();
+        let x_arr = bf16_array(&x_vals, &[1, H as i64]);
+        let zeros_h = bf16_array(&vec![0.0f32; H], &[1, H as i64]);
+        let zeros_1 = MxArray::from_float32(&[0.0f32], &[1]).unwrap();
+        // top_k = 2: expert 0 is strictly highest (5.0); experts 3 and 11 tie at 2.0!
+        let mut rlogits = vec![-12.0f32; E];
+        rlogits[0] = 5.0;
+        rlogits[3] = 2.0;
+        rlogits[11] = 2.0;
+        let rlogits_bf16 = bf16_array(&rlogits, &[1, E as i64]);
+
+        let (ids_q4, scores_q4) = router_topk_cuda(&rlogits_bf16, 2)
+            .unwrap()
+            .expect("router_topk_cuda must be admitted");
+        let ids_vec = ids_q4.to_uint32().unwrap();
+        let scores_vec = scores_q4.to_float32().unwrap();
+        assert_eq!(
+            ids_vec.as_ref(),
+            &[0u32, 3u32],
+            "router_topk_cuda must break tie in favor of lower ID 3"
+        );
+
+        let got = qwen35_moe_kquant_cuda(
+            &x_arr,
+            &rlogits_bf16,
+            false,
+            &zeros_h,
+            &zeros_1,
+            &wg,
+            &sg,
+            &bg,
+            &wu,
+            &su,
+            &bu,
+            &wd,
+            &sd,
+            &bd,
+            0,
+            0,
+            1,
+            2,
+            true,
+        )
+        .unwrap()
+        .expect("qwen35_moe_kquant_cuda tie test must be admitted");
+
+        let eval_experts = |chosen: [usize; 2]| -> Vec<f32> {
+            let mut y = vec![0.0f64; H];
+            let mut mid = vec![0.0f64; I];
+            for (k_i, &e) in chosen.iter().enumerate() {
+                let w_sc = scores_vec[k_i] as f64;
+                for i in 0..I {
+                    let mut ga = 0.0f64;
+                    let mut ua = 0.0f64;
+                    for h in 0..H {
+                        let xv = x_vals[h] as f64;
+                        ga += xv * (wg_f[(e * I + i) * H + h] as f64);
+                        ua += xv * (wu_f[(e * I + i) * H + h] as f64);
+                    }
+                    let silu = ga / (1.0 + (-ga).exp());
+                    mid[i] = f32_round_bf16((silu * ua) as f32) as f64;
+                }
+                for h in 0..H {
+                    let mut da = 0.0f64;
+                    for i in 0..I {
+                        da += mid[i] * (wd_f[(e * H + h) * I + i] as f64);
+                    }
+                    y[h] += w_sc * da;
+                }
+            }
+            y.into_iter().map(|v| f32_round_bf16(v as f32)).collect()
+        };
+        let want_lower = eval_experts([0, 3]);
+        let want_higher = eval_experts([0, 11]);
+        let got_f = read_bf16_f32(&got);
+        let diff_lower: f32 = got_f
+            .iter()
+            .zip(&want_lower)
+            .map(|(a, b)| (a - b).abs())
+            .sum();
+        let diff_higher: f32 = got_f
+            .iter()
+            .zip(&want_higher)
+            .map(|(a, b)| (a - b).abs())
+            .sum();
+        assert!(
+            diff_lower * 3.0 < diff_higher,
+            "cutoff tie must select lower expert 3 (diff_lower={diff_lower} vs diff_higher={diff_higher})"
+        );
+        assert_close(
+            "qwen4_moe_kquant_cutoff_tie_lower_id",
+            &got_f,
+            &want_lower,
+            0.15,
+            0.03,
+        );
+    }
+}
+
+#[test]
+fn qwen4_35b_hc_up_mix_prefill_h2048_parity() {
+    if !cuda_available() {
+        return;
+    }
+    const H: usize = 2048;
+    const HC: usize = 4;
+    const W: usize = H * HC;
+    const R: usize = 256;
+    let mut rng = Rng::new(0x435B_004C);
+    let (wu, su, bu, wu_f) = build_affine_bank(&mut rng, 8, 1, W, R, false);
+    for m in [32usize, 137, 576] {
+        let down_vals: Vec<f32> = (0..m * R)
+            .map(|_| f32_round_bf16(rng.uniform(-1.0, 1.0)))
+            .collect();
+        let norm_vals: Vec<f32> = (0..m * W)
+            .map(|_| f32_round_bf16(rng.uniform(-1.0, 1.0)))
+            .collect();
+        let down_arr = bf16_array(&down_vals, &[1, m as i64, R as i64]);
+        let norm_arr = bf16_array(&norm_vals, &[1, m as i64, W as i64]);
+        let got = hc_up_mix_prefill_cuda(&down_arr, &norm_arr, &wu, &su, &bu)
+            .unwrap()
+            .expect("h2048 hc_up_mix_prefill_cuda admitted");
+        // Spot-check first 8 and last 8 rows against exact f64 reference
+        let got_f = read_bf16_f32(&got);
+        let check_rows: Vec<usize> = (0..8).chain(m - 8..m).collect();
+        let mut got_sub = Vec::with_capacity(check_rows.len() * H);
+        let mut ref_sub = Vec::with_capacity(check_rows.len() * H);
+        for &t in &check_rows {
+            let drow = &down_vals[t * R..(t + 1) * R];
+            let nrow = &norm_vals[t * W..(t + 1) * W];
+            got_sub.extend_from_slice(&got_f[t * H..(t + 1) * H]);
+            for h in 0..H {
+                let mut sum = 0.0f32;
+                for s in 0..HC {
+                    let row_idx = s * H + h;
+                    let wrow = &wu_f[row_idx * R..(row_idx + 1) * R];
+                    let mut acc = 0.0f64;
+                    for r in 0..R {
+                        acc += (drow[r] as f64) * (wrow[r] as f64);
+                    }
+                    let sig = f32_round_bf16(sigmoid_f32(f32_round_bf16(acc as f32)));
+                    sum += f32_round_bf16(sig * nrow[row_idx]);
+                }
+                ref_sub.push(f32_round_bf16(sum * 0.25));
+            }
+        }
+        assert_close(
+            &format!("h2048 hc_up_mix_prefill(M={m})"),
+            &got_sub,
+            &ref_sub,
+            0.08,
+            0.01,
+        );
+    }
+}
+
+#[test]
+fn qwen4_gdn_fla64_prefill_parity() {
+    if !cuda_available() {
+        return;
+    }
+    const D: usize = 128;
+    const EPS: f32 = 1e-6;
+    let mut rng = Rng::new(0x6D4F_1A64);
+
+    let make_l2_vec = |rng: &mut Rng, n_vecs: usize, scale: f32| -> Vec<f32> {
+        let mut out = vec![0.0f32; n_vecs * D];
+        for i in 0..n_vecs {
+            let sl = &mut out[i * D..(i + 1) * D];
+            let mut sq = 0.0f32;
+            for v in sl.iter_mut() {
+                *v = rng.uniform(-1.0, 1.0);
+                sq += *v * *v;
+            }
+            let inv = scale / sq.sqrt().max(1e-6);
+            for v in sl.iter_mut() {
+                *v = f32_round_bf16(*v * inv);
+            }
+        }
+        out
+    };
+
+    for &(tag, hk, hv, t, tiled, sigmoid, beta_bf16, extreme_decay) in &[
+        (
+            "q4_35b_t64",
+            16usize,
+            32usize,
+            64usize,
+            true,
+            true,
+            false,
+            false,
+        ),
+        ("q4_35b_t65", 16, 32, 65, true, true, false, false),
+        ("q4_35b_t137", 16, 32, 137, true, true, false, false),
+        ("q4_flash_t128", 16, 48, 128, true, true, false, false),
+        ("q35_t137_bf16beta", 16, 32, 137, false, false, true, false),
+        (
+            "q4_35b_extreme_zero_decay",
+            16,
+            32,
+            137,
+            true,
+            true,
+            false,
+            true,
+        ),
+    ] {
+        let q = make_l2_vec(&mut rng, t * hk, (D as f32).powf(-0.5));
+        let k = make_l2_vec(&mut rng, t * hk, 1.0);
+        let v: Vec<f32> = (0..t * hv * D)
+            .map(|_| f32_round_bf16(rng.uniform(-0.8, 0.8)))
+            .collect();
+        let g: Vec<f32> = (0..t * hv)
+            .map(|idx| {
+                if extreme_decay && idx % 17 == 0 {
+                    0.0f32
+                } else if extreme_decay && idx % 7 == 0 {
+                    (-55.0f32).exp()
+                } else {
+                    rng.uniform(0.75, 0.995)
+                }
+            })
+            .collect();
+        let beta: Vec<f32> = (0..t * hv)
+            .map(|_| {
+                let b = rng.uniform(0.05, 0.85);
+                if beta_bf16 { f32_round_bf16(b) } else { b }
+            })
+            .collect();
+        let z: Vec<f32> = (0..t * hv * D)
+            .map(|_| f32_round_bf16(rng.uniform(-1.5, 1.5)))
+            .collect();
+        let state0: Vec<f32> = (0..hv * D * D).map(|_| rng.uniform(-0.2, 0.2)).collect();
+        let w_f32: Vec<f32> = (0..D).map(|_| rng.uniform(0.7, 1.3)).collect();
+
+        let qa = bf16_array(&q, &[1, t as i64, hk as i64, D as i64]);
+        let ka = bf16_array(&k, &[1, t as i64, hk as i64, D as i64]);
+        let va = bf16_array(&v, &[1, t as i64, hv as i64, D as i64]);
+        let ga = MxArray::from_float32(&g, &[1, t as i64, hv as i64]).unwrap();
+        let ba = if beta_bf16 {
+            bf16_array(&beta, &[1, t as i64, hv as i64])
+        } else {
+            MxArray::from_float32(&beta, &[1, t as i64, hv as i64]).unwrap()
+        };
+        let za = bf16_array(&z, &[1, t as i64, (hv * D) as i64]);
+        let sa = MxArray::from_float32(&state0, &[1, hv as i64, D as i64, D as i64]).unwrap();
+        let wa = MxArray::from_float32(&w_f32, &[D as i64]).unwrap();
+
+        let (got_y, got_s) = crate::kernels::gdn::prefill_chain_gated_with_gate(
+            &qa, &ka, &va, &ga, &ba, &sa, &za, &wa, EPS, tiled, sigmoid,
+        )
+        .unwrap()
+        .expect("gdn FLA64 prefill must be admitted");
+        let (want_y, want_s) = cpu_gdn_step_ref(
+            &q, &k, &v, &g, &beta, &state0, &z, &w_f32, t, hk, hv, tiled, EPS, sigmoid,
+        );
+        assert_close(
+            &format!("gdn_fla64({tag}) y"),
+            &read_bf16_f32(&got_y),
+            &want_y,
+            5e-2,
+            8e-3,
+        );
+        got_s.eval();
+        assert_close(
+            &format!("gdn_fla64({tag}) state"),
+            &got_s.to_float32().unwrap(),
+            &want_s,
+            2e-2,
+            5e-3,
+        );
+    }
+
+    // Verify exact capture_step=64 (FLA boundary) and capture_step=100 (fallback)
+    for &cap_step in &[64usize, 100usize] {
+        let (hk, hv, t) = (16usize, 32usize, 128usize);
+        let q = make_l2_vec(&mut rng, t * hk, (D as f32).powf(-0.5));
+        let k = make_l2_vec(&mut rng, t * hk, 1.0);
+        let v: Vec<f32> = (0..t * hv * D)
+            .map(|_| f32_round_bf16(rng.uniform(-0.8, 0.8)))
+            .collect();
+        let g: Vec<f32> = (0..t * hv).map(|_| rng.uniform(0.8, 0.99)).collect();
+        let beta: Vec<f32> = (0..t * hv).map(|_| rng.uniform(0.05, 0.7)).collect();
+        let z: Vec<f32> = (0..t * hv * D)
+            .map(|_| f32_round_bf16(rng.uniform(-1.5, 1.5)))
+            .collect();
+        let state0: Vec<f32> = (0..hv * D * D).map(|_| rng.uniform(-0.15, 0.15)).collect();
+        let w_f32: Vec<f32> = (0..D).map(|_| rng.uniform(0.7, 1.3)).collect();
+
+        let qa = bf16_array(&q, &[1, t as i64, hk as i64, D as i64]);
+        let ka = bf16_array(&k, &[1, t as i64, hk as i64, D as i64]);
+        let va = bf16_array(&v, &[1, t as i64, hv as i64, D as i64]);
+        let ga = MxArray::from_float32(&g, &[1, t as i64, hv as i64]).unwrap();
+        let ba = MxArray::from_float32(&beta, &[1, t as i64, hv as i64]).unwrap();
+        let za = bf16_array(&z, &[1, t as i64, (hv * D) as i64]);
+        let sa = MxArray::from_float32(&state0, &[1, hv as i64, D as i64, D as i64]).unwrap();
+        let wa = MxArray::from_float32(&w_f32, &[D as i64]).unwrap();
+
+        let (got_y, got_s, got_cap) = crate::kernels::gdn::prefill_chain_gated_cap(
+            &qa,
+            &ka,
+            &va,
+            &ga,
+            &ba,
+            &sa,
+            &za,
+            &wa,
+            EPS,
+            false,
+            cap_step as i32,
+        )
+        .unwrap()
+        .expect("gdn FLA64 capture_step must be admitted");
+        let (want_y, want_s) = cpu_gdn_step_ref(
+            &q, &k, &v, &g, &beta, &state0, &z, &w_f32, t, hk, hv, false, EPS, false,
+        );
+        let (_, want_cap) = cpu_gdn_step_ref(
+            &q, &k, &v, &g, &beta, &state0, &z, &w_f32, cap_step, hk, hv, false, EPS, false,
+        );
+        assert_close(
+            &format!("gdn_fla64(cap={cap_step}) y"),
+            &read_bf16_f32(&got_y),
+            &want_y,
+            5e-2,
+            8e-3,
+        );
+        got_s.eval();
+        got_cap.eval();
+        assert_close(
+            &format!("gdn_fla64(cap={cap_step}) final_state"),
+            &got_s.to_float32().unwrap(),
+            &want_s,
+            2e-2,
+            5e-3,
+        );
+        assert_close(
+            &format!("gdn_fla64(cap={cap_step}) cap_state"),
+            &got_cap.to_float32().unwrap(),
+            &want_cap,
+            2e-2,
+            5e-3,
+        );
+    }
+}
+
+#[test]
+fn qwen4_35b_qsa_paged_qtiled_gqa8_parity() {
+    if !cuda_available() {
+        return;
+    }
+    const HQ: usize = 16;
+    const HKV: usize = 2;
+    const GQA: usize = HQ / HKV; // 8
+    const D: usize = 256;
+    const ID: usize = 128;
+    const PAGE: usize = 32;
+    const BASE_POS: usize = 2048;
+    const Q_LEN: usize = 137;
+    const KV_LEN: usize = BASE_POS + Q_LEN;
+    const NUM_PAGES: usize = KV_LEN.div_ceil(PAGE);
+    const NUM_IDX_BLOCKS: usize = KV_LEN / 4; // complete 4-token blocks
+    const TOP_K_BLOCKS: usize = 64;
+    let scale = (D as f32).powf(-0.5);
+    let idx_scale = (ID as f32).powf(-0.5);
+    let mut rng = Rng::new(0x95A8_35B0);
+
+    // Non-identity shuffled page table to catch any block-table indexing bugs.
+    let mut phys_pages: Vec<i32> = (0..NUM_PAGES as i32).collect();
+    for i in (1..NUM_PAGES).rev() {
+        let j = (rng.next_u32() as usize) % (i + 1);
+        phys_pages.swap(i, j);
+    }
+    let bt_arr = MxArray::from_int32(&phys_pages, &[1, NUM_PAGES as i64]).unwrap();
+
+    let q_vals: Vec<f32> = (0..HQ * Q_LEN * D)
+        .map(|_| f32_round_bf16(rng.uniform(-0.4, 0.4)))
+        .collect();
+    let k_logical: Vec<f32> = (0..KV_LEN * HKV * D)
+        .map(|_| f32_round_bf16(rng.uniform(-0.4, 0.4)))
+        .collect();
+    let v_logical: Vec<f32> = (0..KV_LEN * HKV * D)
+        .map(|_| f32_round_bf16(rng.uniform(-0.4, 0.4)))
+        .collect();
+    let mut k_pool = vec![0.0f32; NUM_PAGES * HKV * PAGE * D];
+    let mut v_pool = vec![0.0f32; NUM_PAGES * HKV * PAGE * D];
+    for pos in 0..KV_LEN {
+        let lp = pos / PAGE;
+        let off = pos % PAGE;
+        let pp = phys_pages[lp] as usize;
+        for hkv in 0..HKV {
+            let src = (pos * HKV + hkv) * D;
+            let dst = ((pp * HKV + hkv) * PAGE + off) * D;
+            k_pool[dst..dst + D].copy_from_slice(&k_logical[src..src + D]);
+            v_pool[dst..dst + D].copy_from_slice(&v_logical[src..src + D]);
+        }
+    }
+    let iq_vals: Vec<f32> = (0..4 * Q_LEN * ID)
+        .map(|_| f32_round_bf16(rng.uniform(-0.5, 0.5)))
+        .collect();
+    let idx_logical: Vec<f32> = (0..NUM_IDX_BLOCKS * ID)
+        .map(|_| f32_round_bf16(rng.uniform(-0.5, 0.5)))
+        .collect();
+    // Index pool is `[NUM_PAGES, PAGE/4, ID]` = `[NUM_PAGES, 8, 128]`
+    let mut idx_pool = vec![0.0f32; NUM_PAGES * 8 * ID];
+    for blk in 0..NUM_IDX_BLOCKS {
+        let lp = blk / 8;
+        let sub = blk % 8;
+        let pp = phys_pages[lp] as usize;
+        let dst = (pp * 8 + sub) * ID;
+        idx_pool[dst..dst + ID].copy_from_slice(&idx_logical[blk * ID..(blk + 1) * ID]);
+    }
+
+    let q_arr = bf16_array(&q_vals, &[1, HQ as i64, Q_LEN as i64, D as i64]);
+    let iq_arr = bf16_array(&iq_vals, &[1, 4, Q_LEN as i64, ID as i64]);
+    let kp_arr = bf16_array(
+        &k_pool,
+        &[NUM_PAGES as i64, HKV as i64, PAGE as i64, D as i64],
+    );
+    let vp_arr = bf16_array(
+        &v_pool,
+        &[NUM_PAGES as i64, HKV as i64, PAGE as i64, D as i64],
+    );
+    let ip_arr = bf16_array(&idx_pool, &[NUM_PAGES as i64, 8, ID as i64]);
+
+    let got = paged_qsa_prefill_cuda(
+        &q_arr,
+        Some(&iq_arr),
+        None,
+        &kp_arr,
+        &vp_arr,
+        Some(&ip_arr),
+        &bt_arr,
+        BASE_POS,
+        Some(NUM_IDX_BLOCKS),
+        scale,
+        TOP_K_BLOCKS,
+    )
+    .unwrap()
+    .expect("paged_qsa_prefill_cuda gqa=8 qtiled<8,8> must be admitted");
+    let got_f = read_bf16_f32(&got);
+
+    // Verify first 16 and last 16 queries (including incomplete causal tail!) vs exact CPU ref
+    let check_qs: Vec<usize> = (0..16).chain(Q_LEN - 16..Q_LEN).collect();
+    let mut got_sub = Vec::new();
+    let mut ref_sub = Vec::new();
+    for &qi in &check_qs {
+        let qe = BASE_POS + qi + 1;
+        let comp_blks = (qe / 4).min(NUM_IDX_BLOCKS);
+        let tail_start = comp_blks * 4;
+        // Exact indexer scores: sum_{h=0..4} relu(iq[h, qi] . idx_k[blk] * idx_scale)
+        let mut blk_scores: Vec<(f32, usize)> = (0..comp_blks)
+            .map(|blk| {
+                let kr = &idx_logical[blk * ID..(blk + 1) * ID];
+                let mut sc = 0.0f32;
+                for ih in 0..4 {
+                    let qr = &iq_vals[(ih * Q_LEN + qi) * ID..(ih * Q_LEN + qi + 1) * ID];
+                    let mut dot = 0.0f32;
+                    for d in 0..ID {
+                        dot += qr[d] * kr[d];
+                    }
+                    let v = dot * idx_scale;
+                    if v > 0.0 {
+                        sc += v;
+                    }
+                }
+                (sc, blk)
+            })
+            .collect();
+        blk_scores.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let mut sel_tokens: Vec<usize> = Vec::with_capacity(TOP_K_BLOCKS * 4 + 4);
+        for &(_, blk) in blk_scores.iter().take(TOP_K_BLOCKS) {
+            for off in 0..4 {
+                sel_tokens.push(blk * 4 + off);
+            }
+        }
+        for pos in tail_start..qe {
+            sel_tokens.push(pos);
+        }
+        for hq in 0..HQ {
+            let hkv = hq / GQA;
+            let qrow = &q_vals[(hq * Q_LEN + qi) * D..(hq * Q_LEN + qi + 1) * D];
+            let mut logits = Vec::with_capacity(sel_tokens.len());
+            let mut max_l = f32::NEG_INFINITY;
+            for &pos in &sel_tokens {
+                let krow = &k_logical[(pos * HKV + hkv) * D..(pos * HKV + hkv + 1) * D];
+                let mut dot = 0.0f32;
+                for d in 0..D {
+                    dot += qrow[d] * krow[d];
+                }
+                let l = dot * scale;
+                if l > max_l {
+                    max_l = l;
+                }
+                logits.push(l);
+            }
+            let mut sum_w = 0.0f32;
+            let mut acc = vec![0.0f32; D];
+            for (idx_t, &pos) in sel_tokens.iter().enumerate() {
+                let w = (logits[idx_t] - max_l).exp();
+                sum_w += w;
+                let vrow = &v_logical[(pos * HKV + hkv) * D..(pos * HKV + hkv + 1) * D];
+                for d in 0..D {
+                    acc[d] += w * vrow[d];
+                }
+            }
+            let inv = 1.0f32 / sum_w;
+            for &val in acc.iter().take(D) {
+                ref_sub.push(f32_round_bf16(val * inv));
+            }
+            let g_off = (hq * Q_LEN + qi) * D;
+            got_sub.extend_from_slice(&got_f[g_off..g_off + D]);
+        }
+    }
+    assert_close(
+        "qwen4_35b_qsa_paged_qtiled_gqa8",
+        &got_sub,
+        &ref_sub,
+        3e-2,
+        1e-2,
+    );
+}
+
+#[test]
+fn qwen4_35b_q6k_moe_all_regimes_parity() {
+    if !cuda_available() {
+        return;
+    }
+    let mut rng = Rng::new(0x06C6_35B4);
+
+    // Covers:
+    //  1) All-Q6_K (UD-Q6_K_XL) on H=2048/I=512 across M=1 (vectorized M=1),
+    //     M=2,7,16 (few BF16 TC MMA), M=17,33,70,137 (prefill BF16 TC MMA hot BM=64 + cold BM=32).
+    //  2) All-Q6_K on H=2560/I=640 (non-pow2 N/64 tiles) across M=1,8,70.
+    //  3) Mixed Q4K_Q4K_Q6K (UD-Q4_K_XL Q6_K down layers) across M=1,8,17,70.
+    //  4) Mixed Q6K_Q4K_Q4K (g_fmt!=u_fmt fallback + persistent 1D down_kq) across M=1,8,70.
+    let configs: &[(usize, usize, usize, i32, i32, i32, &str, &[usize])] = &[
+        (
+            2048,
+            512,
+            32,
+            2,
+            2,
+            2,
+            "Q6K_Q6K_Q6K_H2048",
+            &[1, 2, 7, 16, 17, 33, 70, 137],
+        ),
+        (2560, 768, 32, 2, 2, 2, "Q6K_Q6K_Q6K_H2560", &[1, 8, 70]),
+        (2560, 768, 32, 2, 2, 1, "Q6K_Q6K_Q5K_H2560", &[1, 8, 70]),
+        (2048, 512, 32, 0, 0, 2, "Q4K_Q4K_Q6K_H2048", &[1, 8, 17, 70]),
+        (2048, 512, 32, 2, 0, 0, "Q6K_Q4K_Q4K_H2048", &[1, 8, 70]),
+    ];
+    const TOP_K: usize = 8;
+
+    let build_bank = |rng: &mut Rng, fmt: i32, e: usize, n: usize, k: usize| {
+        if fmt == 2 {
+            build_q6k_bank_3d(rng, e, n, k)
+        } else {
+            build_kquant_bank(rng, fmt, e, n, k)
+        }
+    };
+
+    for &(h, i_dim, e_cnt, g_fmt, u_fmt, d_fmt, tag, ms) in configs {
+        let (wg, sg, bg, wg_f) = build_bank(&mut rng, g_fmt, e_cnt, i_dim, h);
+        let (wu, su, bu, wu_f) = build_bank(&mut rng, u_fmt, e_cnt, i_dim, h);
+        let (wd, sd, bd, wd_f) = build_bank(&mut rng, d_fmt, e_cnt, h, i_dim);
+
+        for &m in ms {
+            let x_vals: Vec<f32> = (0..m * h)
+                .map(|_| f32_round_bf16(rng.uniform(-0.6, 0.6)))
+                .collect();
+            let shared_out_vals: Vec<f32> = (0..m * h)
+                .map(|_| f32_round_bf16(rng.uniform(-0.4, 0.4)))
+                .collect();
+            let shared_logit_vals: Vec<f32> = (0..m)
+                .map(|_| f32_round_bf16(rng.uniform(-1.5, 1.5)))
+                .collect();
+
+            // Craft routing with both hot experts (experts 0,1 hit by all M tokens -> >= 64 -> hot BM=64)
+            // and cold experts (1..31 hits -> cold BM=32), plus occasional partial tiles.
+            let mut rlogits = vec![-12.0f32; m * e_cnt];
+            let mut active_ids = Vec::with_capacity(m * TOP_K);
+            let mut active_weights = Vec::with_capacity(m * TOP_K);
+            for t in 0..m {
+                let mut chosen = [0usize; TOP_K];
+                chosen[0] = 0;
+                chosen[1] = 1;
+                chosen[2] = 2 + (t / 3) % 4;
+                chosen[3] = 6 + (t % 4);
+                for (k_i, slot) in chosen.iter_mut().enumerate().skip(4) {
+                    *slot = 10 + ((t * 7 + k_i * 3) % (e_cnt - 10));
+                }
+                let mut seen = vec![false; e_cnt];
+                for slot in chosen.iter_mut() {
+                    let mut e = *slot;
+                    while seen[e] {
+                        e = (e + 1) % e_cnt;
+                    }
+                    seen[e] = true;
+                    *slot = e;
+                }
+                for (k_i, &e) in chosen.iter().enumerate() {
+                    rlogits[t * e_cnt + e] =
+                        4.0 + (TOP_K - k_i) as f32 * 0.3 + rng.uniform(0.0, 0.08);
+                }
+                let row = &rlogits[t * e_cnt..(t + 1) * e_cnt];
+                let max_l = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let exps: Vec<f32> = row.iter().map(|&v| (v - max_l).exp()).collect();
+                let sum_e: f32 = exps.iter().sum();
+                let mut probs: Vec<(usize, f32)> = exps
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, &v)| (idx, v / sum_e))
+                    .collect();
+                probs.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                let top = &probs[..TOP_K];
+                let top_sum: f32 = top.iter().map(|&(_, p)| p).sum();
+                for &(eid, p) in top {
+                    active_ids.push(eid);
+                    active_weights.push(p / top_sum);
+                }
+            }
+
+            let x_arr = bf16_array(&x_vals, &[m as i64, h as i64]);
+            let r_arr = MxArray::from_float32(&rlogits, &[m as i64, e_cnt as i64]).unwrap();
+            let sh_arr = bf16_array(&shared_out_vals, &[m as i64, h as i64]);
+            let sl_arr = bf16_array(&shared_logit_vals, &[m as i64]);
+
+            let got = qwen35_moe_kquant_cuda(
+                &x_arr,
+                &r_arr,
+                false,
+                &sh_arr,
+                &sl_arr,
+                &wg,
+                &sg,
+                &bg,
+                &wu,
+                &su,
+                &bu,
+                &wd,
+                &sd,
+                &bd,
+                g_fmt,
+                u_fmt,
+                d_fmt,
+                TOP_K as i32,
+                true,
+            )
+            .unwrap()
+            .unwrap_or_else(|| panic!("qwen35_moe_kquant_cuda({tag}, M={m}) must be admitted"));
+            let got_f = read_bf16_f32(&got);
+
+            // Spot-check a representative subset of tokens for large M (first 4, middle 4, last 4)
+            // and all tokens for small M <= 16.
+            let check_tokens: Vec<usize> = if m <= 16 {
+                (0..m).collect()
+            } else {
+                let mut v = vec![0, 1, 2, 3, m / 2 - 1, m / 2, m - 2, m - 1];
+                v.sort_unstable();
+                v.dedup();
+                v
+            };
+
+            let mut got_sub = Vec::with_capacity(check_tokens.len() * h);
+            let mut want_sub = Vec::with_capacity(check_tokens.len() * h);
+            let mut mid = vec![0.0f64; i_dim];
+            for &t in &check_tokens {
+                let xt = &x_vals[t * h..(t + 1) * h];
+                let mut y = vec![0.0f64; h];
+                for k_i in 0..TOP_K {
+                    let e = active_ids[t * TOP_K + k_i];
+                    let w_sc = active_weights[t * TOP_K + k_i] as f64;
+                    for ii in 0..i_dim {
+                        let g_row = &wg_f[(e * i_dim + ii) * h..(e * i_dim + ii + 1) * h];
+                        let u_row = &wu_f[(e * i_dim + ii) * h..(e * i_dim + ii + 1) * h];
+                        let mut ga = 0.0f64;
+                        let mut ua = 0.0f64;
+                        for hh in 0..h {
+                            let xv = xt[hh] as f64;
+                            ga += xv * (g_row[hh] as f64);
+                            ua += xv * (u_row[hh] as f64);
+                        }
+                        let silu = ga / (1.0 + (-ga).exp());
+                        mid[ii] = f32_round_bf16((silu * ua) as f32) as f64;
+                    }
+                    for hh in 0..h {
+                        let d_row = &wd_f[(e * h + hh) * i_dim..(e * h + hh + 1) * i_dim];
+                        let mut da = 0.0f64;
+                        for ii in 0..i_dim {
+                            da += mid[ii] * (d_row[ii] as f64);
+                        }
+                        y[hh] += w_sc * da;
+                    }
+                }
+                let sg_val = sigmoid_f32(shared_logit_vals[t]) as f64;
+                for hh in 0..h {
+                    want_sub.push(f32_round_bf16(
+                        (y[hh] + sg_val * (shared_out_vals[t * h + hh] as f64)) as f32,
+                    ));
+                }
+                got_sub.extend_from_slice(&got_f[t * h..(t + 1) * h]);
+            }
+
+            assert_close(
+                &format!("qwen4_q6k_moe({tag}, M={m})"),
+                &got_sub,
+                &want_sub,
+                0.15,
+                0.025,
+            );
+        }
     }
 }

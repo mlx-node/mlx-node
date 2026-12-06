@@ -2,9 +2,11 @@ R"cuda(
 #include <cuda_bf16.h>
 
 // ============================================================================
-// Qwen3.8-Flash-Next (qwen4_exp) Batched Multi-Lane CUDA GDN Kernels
-// Geometry: Hk=16, Hv=48, Dk=128, Dv=128, W=2*16*128 + 48*128 = 10240,
-//           kc in 2..=8 (hist_len = kc - 1 in 1..=7), output_gate = sigmoid.
+// Qwen4 Batched Multi-Lane CUDA GDN Kernels
+// Geometry: dynamic (Hk, Hv), Dk=128, Dv=128, W=(2*Hk + Hv)*128, Hv % Hk == 0
+//   - Qwen4-35B-A3B:     Hk=16, Hv=32, W=8192,  z_dim=4096
+//   - Qwen3.8-Flash-Next: Hk=16, Hv=48, W=10240, z_dim=6144
+//   kc in 2..=8 (hist_len = kc - 1 in 1..=7), output_gate = sigmoid.
 // Bit-accurate with single-lane CUDA GDN (gdn_prepare.cu.inc + gdn_fused_step.cu.inc):
 //   - Conv1d F32 sum -> BF16 -> BF16 SiLU (precise_sigmoid_f32 -> BF16)
 //   - Q/K L2 norm (sqrtf(sum_sq + 1e-6f)) + Q scale BF16(1/sqrt(128))
@@ -116,16 +118,17 @@ __global__ __launch_bounds__(128, 4) void qwen4_gdn_batch_prepare_cuda(
     nv_bfloat16* __restrict__ conv_out,
     int T_tot,
     int P_tot,
-    int kc) {
-  constexpr int Hk = 16;
-  constexpr int Hv = 48;
+    int kc,
+    int Hk,
+    int Hv) {
   constexpr int D = 128;
-  constexpr int W = 10240;
+  const int num_vecs = 2 * Hk + Hv;
+  const int W = num_vecs * D;
 
   const int lane_t = static_cast<int>(threadIdx.x);
   const int vec = static_cast<int>(blockIdx.x) * 4 + static_cast<int>(threadIdx.y);
   const int lane = static_cast<int>(blockIdx.y);
-  if (vec >= 80) return;
+  if (vec >= num_vecs) return;
 
   const int hist_len = kc - 1;
   const int ch0 = vec * D + lane_t * 4;
@@ -309,9 +312,9 @@ __device__ __forceinline__ void gdn_b_step_impl(
     int P_tot,
     float eps,
     int tiled_heads,
-    int w_is_f32) {
-  constexpr int Hk = 16;
-  constexpr int Hv = 48;
+    int w_is_f32,
+    int Hk,
+    int Hv) {
   constexpr int D = 128;
   constexpr int THREADS = 512;
   constexpr int ROWS_PER_BATCH = 64;
@@ -324,7 +327,8 @@ __device__ __forceinline__ void gdn_b_step_impl(
   const int warp = tid >> 5;
   const int local_col = warp * 4 + (lane >> 3); // 0..63
   const int lane_in_col = lane & 7;             // 0..7
-  const int hk = tiled_heads ? (hv % Hk) : (hv / 3);
+  const int gqa = Hv / Hk;
+  const int hk = tiled_heads ? (hv % Hk) : (hv / gqa);
 
   const int r_start = max(0, min(row_offsets[lane_id], T_tot));
   const int r_end = max(r_start, min(row_offsets[lane_id + 1], T_tot));
@@ -635,16 +639,18 @@ __global__ __launch_bounds__(512, 2) void qwen4_gdn_batch_step_cuda(
     int P_tot,
     float eps,
     int tiled_heads,
-    int w_is_f32) {
+    int w_is_f32,
+    int Hk,
+    int Hv) {
   const int hv = static_cast<int>(blockIdx.x);
   const int lane_id = static_cast<int>(blockIdx.y);
-  const long long head_base = ((long long)lane_id * 48 + hv) * 128 * 128;
+  const long long head_base = ((long long)lane_id * Hv + hv) * 128 * 128;
   gdn_b_step_impl<DEFERRED>(
       q, k, v, g, beta, prev_k, prev_v, prev_g, prev_beta,
       state_in + head_base,
       state_out + head_base,
       z, norm_w, row_offsets, prev_row_offsets, prev_keep,
-      out, T_tot, P_tot, eps, tiled_heads, w_is_f32);
+      out, T_tot, P_tot, eps, tiled_heads, w_is_f32, Hk, Hv);
 }
 
 template <bool DEFERRED>
@@ -669,7 +675,9 @@ __global__ __launch_bounds__(512, 2) void qwen4_gdn_batch_step_lanes_cuda(
     int P_tot,
     float eps,
     int tiled_heads,
-    int w_is_f32) {
+    int w_is_f32,
+    int Hk,
+    int Hv) {
   const int hv = static_cast<int>(blockIdx.x);
   const int lane_id = static_cast<int>(blockIdx.y);
   if (lane_id < 0 || lane_id >= 4) return;
@@ -682,7 +690,7 @@ __global__ __launch_bounds__(512, 2) void qwen4_gdn_batch_step_lanes_cuda(
       q, k, v, g, beta, prev_k, prev_v, prev_g, prev_beta,
       s_in_head, s_out_head,
       z, norm_w, row_offsets, prev_row_offsets, prev_keep,
-      out, T_tot, P_tot, eps, tiled_heads, w_is_f32);
+      out, T_tot, P_tot, eps, tiled_heads, w_is_f32, Hk, Hv);
 }
 )cuda"
 R"cuda(
@@ -702,9 +710,9 @@ __global__ __launch_bounds__(256, 4) void qwen4_gdn_batch_replay_state_cuda(
     const int* __restrict__ prev_keep,
     float* __restrict__ state_out,
     int P_tot,
-    int tiled_heads) {
-  constexpr int Hk = 16;
-  constexpr int Hv = 48;
+    int tiled_heads,
+    int Hk,
+    int Hv) {
   constexpr int D = 128;
   constexpr int ROW_BLOCKS = 4;
   constexpr int ROWS_PER_BLK = 32;
@@ -719,7 +727,8 @@ __global__ __launch_bounds__(256, 4) void qwen4_gdn_batch_replay_state_cuda(
   const int local_col = warp * 4 + (lane >> 3);
   const int col = rb * ROWS_PER_BLK + local_col;
   const int lane_in_col = lane & 7;
-  const int hk = tiled_heads ? (hv % Hk) : (hv / 3);
+  const int gqa = Hv / Hk;
+  const int hk = tiled_heads ? (hv % Hk) : (hv / gqa);
 
   const long long state_offset = ((long long)lane_id * Hv + hv) * D * D + col * D;
   float4 s[4];
@@ -803,14 +812,15 @@ __global__ __launch_bounds__(128, 4) void qwen4_gdn_batch_replay_conv_cuda(
     const int* __restrict__ prev_keep,
     nv_bfloat16* __restrict__ conv_out,
     int P_tot,
-    int hist_len) {
+    int hist_len,
+    int num_vecs) {
   constexpr int D = 128;
-  constexpr int W = 10240;
+  const int W = num_vecs * D;
 
   const int lane_t = static_cast<int>(threadIdx.x);
   const int vec = static_cast<int>(blockIdx.x) * 4 + static_cast<int>(threadIdx.y);
   const int lane = static_cast<int>(blockIdx.y);
-  if (vec >= 80) return;
+  if (vec >= num_vecs) return;
 
   const int ch0 = vec * D + lane_t * 4;
   const int p_start = max(0, min(prev_row_offsets[lane], P_tot));

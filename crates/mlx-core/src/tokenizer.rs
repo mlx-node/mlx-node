@@ -610,10 +610,7 @@ impl Qwen3Tokenizer {
     ///
     /// # Returns
     /// The chat template string if found and valid, `None` otherwise.
-    fn load_chat_template(tokenizer_path: &str) -> Option<String> {
-        let path = Path::new(tokenizer_path);
-        let dir = path.parent()?;
-
+    fn load_chat_template_in_dir(dir: &Path) -> Option<String> {
         // First: try tokenizer_config.json (embedded template)
         let config_path = dir.join("tokenizer_config.json");
         if config_path.exists()
@@ -621,17 +618,15 @@ impl Qwen3Tokenizer {
             && let Ok(config) = serde_json::from_str::<serde_json::Value>(&config_content)
             && let Some(template) = config.get("chat_template").and_then(|v| v.as_str())
         {
-            // Basic template safety validation
             if let Err(warning) = Self::validate_template_safety(template) {
-                // Log warning but don't fail - the template may still work
                 #[cfg(debug_assertions)]
                 eprintln!("Warning: {}", warning);
-                let _ = warning; // Suppress unused warning in release builds
+                let _ = warning;
             }
             return Some(template.to_owned());
         }
 
-        // Second: try standalone chat_template.jinja file (used by Gemma4 HF snapshots)
+        // Second: try standalone chat_template.jinja file (used by Gemma4 / Qwen4 HF snapshots)
         let jinja_path = dir.join("chat_template.jinja");
         if jinja_path.exists()
             && let Ok(template) = std::fs::read_to_string(&jinja_path)
@@ -644,6 +639,22 @@ impl Qwen3Tokenizer {
             return Some(template);
         }
 
+        None
+    }
+
+    fn load_chat_template(tokenizer_path: &str) -> Option<String> {
+        let path = Path::new(tokenizer_path);
+        let dir = path.parent()?;
+        if let Some(template) = Self::load_chat_template_in_dir(dir) {
+            return Some(template);
+        }
+        // Compatibility tokenizers (e.g. `tokenizer-compat/tokenizer.json` in
+        // ModelOpt Qwen4 snapshots) may leave the chat template at the model root.
+        if dir.file_name().and_then(|n| n.to_str()) == Some("tokenizer-compat")
+            && let Some(parent) = dir.parent()
+        {
+            return Self::load_chat_template_in_dir(parent);
+        }
         None
     }
 

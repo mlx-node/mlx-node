@@ -412,9 +412,32 @@ impl Decoder {
         Ok(ids)
     }
 
+    /// True when every safetensors PLE shard skips background row prefetch
+    /// (e.g. mmap-backed FP8/BF16 PLE shards on Unix or GPU-resident banks).
+    fn skips_safe_ple_prefetch(&self) -> bool {
+        if self.gguf() || self.in_mtp() || self.config.ple_layer_ids.is_empty() {
+            return false;
+        }
+        self.config.ple_layer_ids.iter().all(|&layer| {
+            layer
+                .checked_sub(1)
+                .and_then(|i| self.ple_meta.get(i))
+                .and_then(Option::as_ref)
+                .and_then(|meta| meta.shards.as_deref())
+                .is_some_and(|shards| {
+                    !shards.is_empty()
+                        && shards
+                            .iter()
+                            .all(|(name, _)| self.weights.skips_row_prefetch(name))
+                })
+        })
+    }
+
     /// Prefetch tree-aware PLE rows across every PLE layer before Layer 0 runs.
     pub(super) fn prefetch_tree_ple_rows(&mut self, tokens: &[u32], parent: &[i32]) -> Result<()> {
-        if self.gguf() && self.weights.skips_row_prefetch(GGUF_PLE_KEY) {
+        if (self.gguf() && self.weights.skips_row_prefetch(GGUF_PLE_KEY))
+            || (!self.gguf() && self.skips_safe_ple_prefetch())
+        {
             return Ok(());
         }
         let history =
@@ -592,6 +615,9 @@ impl Decoder {
             }
             return self.weights.prefetch_table_rows(GGUF_PLE_KEY, &rows);
         }
+        if self.skips_safe_ple_prefetch() {
+            return Ok(());
+        }
         let keys = self.ple_row_keys_after(history_tail, tokens)?;
         self.weights.prefetch_rows(&keys)
     }
@@ -729,6 +755,9 @@ impl Decoder {
             if !self.weights.skips_row_prefetch(GGUF_PLE_KEY) {
                 self.weights.prefetch_table_rows(GGUF_PLE_KEY, &rows)?;
             }
+            return Ok(());
+        }
+        if self.skips_safe_ple_prefetch() {
             return Ok(());
         }
         let mut keys = Vec::new();
@@ -1126,40 +1155,105 @@ impl Decoder {
                 reshaped.astype(dtype)
             };
         }
-        let mut groups: std::collections::BTreeMap<String, (Vec<usize>, Vec<usize>)> =
-            Default::default();
-        for (position, (name, row)) in self.ple_row_keys(i, ids)?.into_iter().enumerate() {
-            let (rows, positions) = groups.entry(name).or_default();
-            rows.push(row);
-            positions.push(position);
-        }
-        let emb = if groups.len() == 1
-            && let Some((name, (rows, _))) = groups.pop_first()
+        let in_mtp = self.in_mtp();
+        let loaded_shards;
+        let shards: &[(String, usize)] = if !in_mtp
+            && let Some(Some(meta)) = self.ple_meta.get(i)
+            && let Some(s) = meta.shards.as_deref()
         {
-            self.weights.lookup_rows(&name, &rows)?
+            s
         } else {
-            let mut rows = vec![None; ids.len()];
-            for (name, (indices, positions)) in groups {
-                let bank = self.weights.lookup_rows(&name, &indices)?;
-                for (row, position) in positions.into_iter().enumerate() {
-                    rows[position] = Some(bank.slice_axis(0, row as i64, row as i64 + 1)?);
-                }
-            }
-            let rows = rows
-                .iter()
-                .map(|row| {
-                    row.as_ref().ok_or_else(|| {
-                        Error::from_reason("Qwen4 PLE lookup did not populate every embedding row")
-                    })
+            let p = format!("layers.{i}.ple");
+            loaded_shards = (0..self.config.split_ngram_parts)
+                .map(|shard| {
+                    let key = format!("{p}.ple_embedding.ngram_embedding.shard_{shard}.weight");
+                    let count = self.weights.descriptor(&key)?.rows()?;
+                    Ok((key, count))
                 })
                 .collect::<Result<Vec<_>>>()?;
-            MxArray::concatenate_many(rows, Some(0))?
+            &loaded_shards
         };
-        let reshaped = emb.reshape(&[1, t, ple_embed_dim])?;
-        if reshaped.dtype()? == dtype {
-            Ok(reshaped)
+        let mut by_shard: Vec<Vec<(usize, usize)>> = vec![Vec::new(); shards.len()];
+        for (position, &id) in ids.iter().enumerate() {
+            let mut local = id as usize;
+            let mut found = false;
+            for (shard_idx, (_, count)) in shards.iter().enumerate() {
+                if local < *count {
+                    by_shard[shard_idx].push((position, local));
+                    found = true;
+                    break;
+                }
+                local -= *count;
+            }
+            if !found {
+                return Err(Error::from_reason("PLE row outside checkpoint vocabulary"));
+            }
+        }
+        let shard_reqs: Vec<(&str, &[(usize, usize)])> = shards
+            .iter()
+            .zip(by_shard.iter())
+            .filter(|(_, pairs)| !pairs.is_empty())
+            .map(|((name, _), pairs)| (name.as_str(), pairs.as_slice()))
+            .collect();
+        if let Some(emb) = self
+            .weights
+            .lookup_sharded_rows_host(&shard_reqs, ids.len())?
+        {
+            let emb = emb.reshape(&[1, t, ple_embed_dim])?;
+            return if emb.dtype()? == dtype {
+                Ok(emb)
+            } else {
+                emb.astype(dtype)
+            };
+        }
+        let emb = if shard_reqs.len() == 1 {
+            let (name, pairs) = shard_reqs[0];
+            let rows: Vec<usize> = pairs.iter().map(|&(_, r)| r).collect();
+            self.weights.lookup_rows(name, &rows)?
         } else {
-            reshaped.astype(dtype)
+            let mut banks: Vec<MxArray> = Vec::with_capacity(shard_reqs.len());
+            let mut inv_order: Vec<i32> = vec![0; ids.len()];
+            let mut offset = 0i32;
+            for (name, pairs) in shard_reqs {
+                let indices: Vec<usize> = pairs.iter().map(|&(_, r)| r).collect();
+                let bank = self.weights.lookup_rows(name, &indices)?;
+                for (local_row, &(position, _)) in pairs.iter().enumerate() {
+                    inv_order[position] = offset + local_row as i32;
+                }
+                offset += indices.len() as i32;
+                banks.push(bank);
+            }
+            let combined = if banks.len() == 1 {
+                banks.pop().ok_or_else(|| {
+                    Error::from_reason("Qwen4 PLE lookup expected non-empty shard bank")
+                })?
+            } else {
+                // Bounded fan-in (<= 32 per concat) so 128 safetensors shards
+                // assemble in 2 tiny rounds instead of `ids.len()` slices.
+                let mut parts = banks;
+                while parts.len() > 32 {
+                    let mut next = Vec::with_capacity(parts.len().div_ceil(32));
+                    for chunk in parts.chunks(32) {
+                        if chunk.len() == 1 {
+                            next.push(chunk[0].clone());
+                        } else {
+                            next.push(MxArray::concatenate_many(chunk.iter().collect(), Some(0))?);
+                        }
+                    }
+                    parts = next;
+                }
+                MxArray::concatenate_many(parts.iter().collect(), Some(0))?
+            };
+            combined.take(
+                &MxArray::from_int32(&inv_order, &[inv_order.len() as i64])?,
+                0,
+            )?
+        };
+        let emb = emb.reshape(&[1, t, ple_embed_dim])?;
+        if emb.dtype()? == dtype {
+            Ok(emb)
+        } else {
+            emb.astype(dtype)
         }
     }
 
@@ -1216,7 +1310,8 @@ impl Decoder {
     ) -> Result<MxArray> {
         let c = self.config.clone();
         let t = x.shape_at(1)?;
-        let use_cuda_ple = super::super::cuda_qwen4_fast_enabled() && c.hidden_size == 2560;
+        let use_cuda_ple =
+            super::super::cuda_qwen4_fast_enabled() && matches!(c.hidden_size, 2048 | 2560);
         let use_metal_ple = !super::super::cuda_qwen4_fast_enabled()
             && crate::engine::persistence::compiled_forward_backend_available()
             && c.hidden_size > 0
@@ -1467,7 +1562,7 @@ impl Decoder {
     ) -> Result<(MxArray, MxArray)> {
         let c = self.config.clone();
         if !super::super::cuda_qwen4_fast_enabled()
-            || c.hidden_size != 2560
+            || !matches!(c.hidden_size, 2048 | 2560)
             || c.hc_count != 4
             || c.ple_conv_kernel_size != 4
             || c.ngram_size != 3
@@ -1476,7 +1571,7 @@ impl Decoder {
             || value.dtype()? != DType::BFloat16
         {
             return Err(Error::from_reason(
-                "Qwen4 tree PLE requires flat CUDA BF16 (H=2560, HC=4, k=4, ngram=3)",
+                "Qwen4 tree PLE requires flat CUDA BF16 (H=2048|2560, HC=4, k=4, ngram=3)",
             ));
         }
         let p = format!("layers.{i}.ple");

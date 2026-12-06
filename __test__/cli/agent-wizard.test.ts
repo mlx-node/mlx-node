@@ -184,14 +184,29 @@ describe('runFirstRunWizard', () => {
         modelsDir: MODELS_DIR,
         totalMemBytes: LARGE_MAC,
         platform,
-        gpu: { backend: 'cuda', totalMemoryBytes: 128 * GIB },
+        gpu: { backend: 'cuda', totalMemoryBytes: 128 * GIB, isUnifiedMemory: true },
       });
       expect(
         sparkCalls[0]!.choices.map((c) => c.value),
+        `${platform} spark`,
+      ).toEqual(['Qwen4-35B-A3B', 'Inkling-2-Mini', 'Qwen3.8-27B', 'Qwen3.8-Flash-Next', 'Hy4-flash']);
+      expect(sparkCalls[0]!.choices[0]!.name, `${platform} spark`).toContain('Qwen4-35B-A3B (~46.9 GB)');
+
+      const { io: cpuIo, selectCalls: cpuCalls } = makeIO();
+      await runFirstRunWizard({
+        io: cpuIo,
+        download,
+        modelsDir: MODELS_DIR,
+        totalMemBytes: LARGE_MAC,
         platform,
+        gpu: { backend: 'cpu', totalMemoryBytes: 128 * GIB },
+      });
+      expect(
+        cpuCalls[0]!.choices.map((c) => c.value),
+        `${platform} cpu`,
       ).not.toContain('Qwen4-35B-A3B');
-      expect(sparkCalls[0]!.choices[0]!.value, platform).toBe('Inkling-2-Mini');
-      expect(sparkCalls[0]!.choices[0]!.name, platform).toBe(
+      expect(cpuCalls[0]!.choices[0]!.value, `${platform} cpu`).toBe('Inkling-2-Mini');
+      expect(cpuCalls[0]!.choices[0]!.name, `${platform} cpu`).toBe(
         'Inkling-2-Mini (~18.7 GB) — Looped MoE with vision and DFlash2 draft, 1M context — recommended default',
       );
     }

@@ -968,12 +968,12 @@ impl VerifyLaneTicket {
 /// snapshots (`DRAFT_VERIFY_ROWS * row_state_bytes`).
 #[inline]
 pub(in crate::models::qwen4_exp) fn gdn_verify_batch_config_eligible(c: &Config) -> bool {
-    (
-        c.linear_num_key_heads,
-        c.linear_num_value_heads,
-        c.linear_key_head_dim,
-        c.linear_value_head_dim,
-    ) == (16, 48, 128, 128)
+    c.linear_key_head_dim == 128
+        && c.linear_value_head_dim == 128
+        && c.linear_num_key_heads > 0
+        && c.linear_num_value_heads > 0
+        && c.linear_num_value_heads
+            .is_multiple_of(c.linear_num_key_heads)
         && (2..=8).contains(&c.linear_conv_kernel_dim)
         && c.rms_norm_eps.is_finite()
         && c.rms_norm_eps > 0.0
@@ -1373,6 +1373,11 @@ impl Decoder {
 
         let is_metal = crate::engine::persistence::compiled_forward_backend_available();
         let is_cuda = !is_metal && super::super::cuda_qwen4_fast_enabled();
+        let conv_w = if is_cuda && conv_w.dtype()? != DType::Float32 {
+            conv_w.astype(DType::Float32)?
+        } else {
+            conv_w
+        };
         let heads_ok = if is_metal {
             c.gdn_metal_heads_supported()
                 && (2..=8).contains(&c.linear_conv_kernel_dim)
@@ -2120,6 +2125,7 @@ impl Decoder {
             return Ok(None);
         }
         let c = self.config.clone();
+        let kh = c.linear_num_key_heads as i64;
         let nh = c.linear_num_value_heads as i64;
         let kd = c.linear_key_head_dim as i64;
         let vd = c.linear_value_head_dim as i64;
@@ -2135,9 +2141,11 @@ impl Decoder {
             &format!("{p}.conv1d.weight"),
             &format!("{g}.ssm_conv1d.weight"),
         )?;
-        if conv_w.dtype()? != DType::Float32 {
-            return Ok(None);
-        }
+        let conv_w = if conv_w.dtype()? != DType::Float32 {
+            conv_w.astype(DType::Float32)?
+        } else {
+            conv_w
+        };
         let (scale, dt) = self.gdn_scale_dt(i, &p, &g)?;
         let norm_w = self.dense(&format!("{p}.norm.weight"), &format!("{g}.ssm_norm.weight"))?;
         if !matches!(norm_w.dtype()?, DType::Float32 | DType::BFloat16) {
@@ -2145,7 +2153,7 @@ impl Decoder {
         }
         let num_lanes = lanes.len();
         let hist_len = (c.linear_conv_kernel_dim - 1) as i64;
-        let width = 10240i64;
+        let width = (2 * kh + nh) * kd;
         let mut convs_in = Vec::with_capacity(num_lanes);
         let mut row_offsets = Vec::with_capacity(num_lanes + 1);
         for (l, lane) in lanes.iter().enumerate() {

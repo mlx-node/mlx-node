@@ -30,6 +30,7 @@ struct Qwen4PleWorkspace {
   std::mutex mu;
   uint64_t use_gen = 0;
   int cap_t = 0;
+  int cap_w = 0;
   std::optional<array> gated_val;
   std::optional<array> conv_in;
 
@@ -51,10 +52,11 @@ struct Qwen4PleWorkspace {
     gated_val.reset();
     conv_in.reset();
     cap_t = 0;
+    cap_w = 0;
   }
 
-  void ensure_locked(int T, bool need_conv_in, cu::CommandEncoder& encoder) {
-    const bool grow = (T > cap_t || !gated_val);
+  void ensure_locked(int T, int W, bool need_conv_in, cu::CommandEncoder& encoder) {
+    const bool grow = (T > cap_t || W != cap_w || !gated_val);
     const bool alloc_ci = need_conv_in && (grow || !conv_in);
     if (!grow && !alloc_ci) {
       return;
@@ -64,10 +66,10 @@ struct Qwen4PleWorkspace {
     std::optional<array> new_gated_val;
     std::optional<array> new_conv_in;
     if (grow) {
-      new_gated_val.emplace(alloc_persistent({bt, kW}, bfloat16, encoder));
+      new_gated_val.emplace(alloc_persistent({bt, W}, bfloat16, encoder));
     }
     if (alloc_ci) {
-      new_conv_in.emplace(alloc_persistent({bt, kW}, bfloat16, encoder));
+      new_conv_in.emplace(alloc_persistent({bt, W}, bfloat16, encoder));
     }
 
     auto retire = [&](std::optional<array>& opt) {
@@ -81,6 +83,7 @@ struct Qwen4PleWorkspace {
       retire(conv_in);
       gated_val = std::move(new_gated_val);
       cap_t = bt;
+      cap_w = W;
     }
     if (alloc_ci) {
       retire(conv_in);
@@ -104,9 +107,10 @@ Qwen4PleWorkspace& get_ple_workspace(int dev, int stream_idx) {
 class Qwen4PleGateConvCuda final : public Primitive {
  public:
   Qwen4PleGateConvCuda(
-      Stream stream, bool has_history, bool has_taps, bool emit_hist,
+      Stream stream, int h_dim, bool has_history, bool has_taps, bool emit_hist,
       bool emit_conv_in, float eps, float weight_offset, bool fuse_residual)
       : Primitive(stream),
+        h_dim_(h_dim),
         has_history_(has_history),
         has_taps_(has_taps),
         emit_hist_(emit_hist),
@@ -137,7 +141,9 @@ class Qwen4PleGateConvCuda final : public Primitive {
         ? cu::ensure_row_contiguous_aligned<16>(inputs[6], stream(), encoder)
         : cu::ensure_row_contiguous_aligned<8>(inputs[6], stream(), encoder);
 
-    const int T = static_cast<int>(x.size() / kW);
+    const int W = 4 * h_dim_;
+    const int g_idx = (h_dim_ == 2048) ? 0 : 1;
+    const int T = static_cast<int>(x.size() / W);
     if (T < 1 || T > 65535) {
       throw std::invalid_argument("Qwen4PleGateConvCuda: unsupported T");
     }
@@ -150,7 +156,7 @@ class Qwen4PleGateConvCuda final : public Primitive {
     std::optional<array> conv_in_ws_ref;
     {
       std::lock_guard<std::mutex> lk(ws.mu);
-      ws.ensure_locked(T, !emit_conv_in_, encoder);
+      ws.ensure_locked(T, W, !emit_conv_in_, encoder);
       my_gen = ++ws.use_gen;
       ws_bytes = ws.allocated_bytes_locked();
       gated_val_ref = ws.gated_val;
@@ -197,10 +203,15 @@ class Qwen4PleGateConvCuda final : public Primitive {
       encoder.set_output_array(gated_val);
       encoder.set_output_array(conv_in);
       const bool norm_fp32 = (norm_key_w.dtype() == float32);
+      static constexpr const char* kGateEntries[2][2] = {
+          {"qwen4_ple_gate_norm_cuda<2048, false>",
+           "qwen4_ple_gate_norm_cuda<2048, true>"},
+          {"qwen4_ple_gate_norm_cuda<2560, false>",
+           "qwen4_ple_gate_norm_cuda<2560, true>"},
+      };
       auto k_gate = cu::jit_kernel(
           encoder.device(), qwen4_ple_source,
-          norm_fp32 ? "qwen4_ple_gate_norm_cuda<true>"
-                    : "qwen4_ple_gate_norm_cuda<false>");
+          kGateEntries[g_idx][norm_fp32 ? 1 : 0]);
       cu::KernelArgs args;
       args.append(x);
       args.append(key);
@@ -214,7 +225,8 @@ class Qwen4PleGateConvCuda final : public Primitive {
       args.append<float>(eps_);
       args.append<float>(weight_offset_);
       encoder.add_kernel_node_raw(
-          k_gate, dim3(kHc, T, 1), dim3(320, 1, 1), {}, 0, args.args());
+          k_gate, dim3(kHc, T, 1),
+          dim3(static_cast<uint32_t>(h_dim_ / 8), 1, 1), {}, 0, args.args());
     }
 
     // Kernel 2: Dilated causal depthwise conv1d (k=4, d=3) + SiLU + add + history
@@ -269,48 +281,63 @@ class Qwen4PleGateConvCuda final : public Primitive {
       }
       args.append<int32_t>(T);
 
-      static constexpr const char* kConvEntries[2][2][2] = {
-          {{"qwen4_ple_conv_silu_add_cuda<false, false, false>",
-            "qwen4_ple_conv_silu_add_cuda<false, false, true>"},
-           {"qwen4_ple_conv_silu_add_cuda<false, true, false>",
-            "qwen4_ple_conv_silu_add_cuda<false, true, true>"}},
-          {{"qwen4_ple_conv_silu_add_cuda<true, false, false>",
-            "qwen4_ple_conv_silu_add_cuda<true, false, true>"},
-           {"qwen4_ple_conv_silu_add_cuda<true, true, false>",
-            "qwen4_ple_conv_silu_add_cuda<true, true, true>"}},
+      static constexpr const char* kConvEntries[2][2][2][2] = {
+          {
+              {{"qwen4_ple_conv_silu_add_cuda<8192, false, false, false>",
+                "qwen4_ple_conv_silu_add_cuda<8192, false, false, true>"},
+               {"qwen4_ple_conv_silu_add_cuda<8192, false, true, false>",
+                "qwen4_ple_conv_silu_add_cuda<8192, false, true, true>"}},
+              {{"qwen4_ple_conv_silu_add_cuda<8192, true, false, false>",
+                "qwen4_ple_conv_silu_add_cuda<8192, true, false, true>"},
+               {"qwen4_ple_conv_silu_add_cuda<8192, true, true, false>",
+                "qwen4_ple_conv_silu_add_cuda<8192, true, true, true>"}},
+          },
+          {
+              {{"qwen4_ple_conv_silu_add_cuda<10240, false, false, false>",
+                "qwen4_ple_conv_silu_add_cuda<10240, false, false, true>"},
+               {"qwen4_ple_conv_silu_add_cuda<10240, false, true, false>",
+                "qwen4_ple_conv_silu_add_cuda<10240, false, true, true>"}},
+              {{"qwen4_ple_conv_silu_add_cuda<10240, true, false, false>",
+                "qwen4_ple_conv_silu_add_cuda<10240, true, false, true>"},
+               {"qwen4_ple_conv_silu_add_cuda<10240, true, true, false>",
+                "qwen4_ple_conv_silu_add_cuda<10240, true, true, true>"}},
+          },
       };
       auto k_conv = cu::jit_kernel(
           encoder.device(), qwen4_ple_source,
-          kConvEntries[conv_fp32 ? 1 : 0][fuse_residual_ ? 1 : 0]
+          kConvEntries[g_idx][conv_fp32 ? 1 : 0][fuse_residual_ ? 1 : 0]
                       [has_taps_ ? 1 : 0]);
+      const uint32_t grid_x = static_cast<uint32_t>(W / 256);
       const uint32_t grid_y = static_cast<uint32_t>(std::min(T, 32));
       encoder.add_kernel_node_raw(
-          k_conv, dim3(40, grid_y, 1), dim3(256, 1, 1), {}, 0, args.args());
+          k_conv, dim3(grid_x, grid_y, 1), dim3(256, 1, 1), {}, 0, args.args());
     }
   }
 
   DEFINE_NAME(Qwen4PleGateConvCuda)
   bool is_equivalent(const Primitive& other) const override {
     const auto* rhs = dynamic_cast<const Qwen4PleGateConvCuda*>(&other);
-    return rhs && rhs->has_history_ == has_history_ &&
+    return rhs && rhs->h_dim_ == h_dim_ && rhs->has_history_ == has_history_ &&
         rhs->has_taps_ == has_taps_ && rhs->emit_hist_ == emit_hist_ &&
         rhs->emit_conv_in_ == emit_conv_in_ && rhs->eps_ == eps_ &&
         rhs->weight_offset_ == weight_offset_ &&
         rhs->fuse_residual_ == fuse_residual_;
   }
   std::vector<Shape> output_shapes(const std::vector<array>& inputs) override {
+    const int W = 4 * h_dim_;
     std::vector<Shape> out{inputs[0].shape()};
     if (emit_hist_) {
-      out.push_back(Shape{kPleKeep, kW});
+      out.push_back(Shape{kPleKeep, W});
     }
     if (emit_conv_in_) {
-      const int t = static_cast<int>(inputs[0].size() / kW);
-      out.push_back(Shape{t, kW});
+      const int t = static_cast<int>(inputs[0].size() / W);
+      out.push_back(Shape{t, W});
     }
     return out;
   }
 
  private:
+  int h_dim_;
   bool has_history_;
   bool has_taps_;
   bool emit_hist_;
@@ -348,26 +375,29 @@ extern "C" bool mlx_qwen4_ple_gate_conv_cuda(
     const auto& norm_query_w = *reinterpret_cast<array*>(norm_query_w_h);
     const auto& norm_conv_w = *reinterpret_cast<array*>(norm_conv_w_h);
     const auto& conv_w = *reinterpret_cast<array*>(conv_w_h);
-    if (x.dtype() != bfloat16 || x.ndim() < 2 || x.shape(-1) != kW ||
+    int H = 0, rank = 0;
+    if (x.dtype() != bfloat16 || x.ndim() < 2 ||
+        !match_mhc_geom_from_w(static_cast<int>(x.shape(-1)), H, rank) ||
         key.dtype() != bfloat16 || value.dtype() != bfloat16) {
       return false;
     }
-    const int64_t t64 = static_cast<int64_t>(x.size()) / kW;
+    const int W = 4 * H;
+    const int64_t t64 = static_cast<int64_t>(x.size()) / W;
     if (t64 < 1 || t64 > 65535 ||
-        key.size() != static_cast<size_t>(t64) * kW ||
-        value.size() != static_cast<size_t>(t64) * kH) {
+        key.size() != static_cast<size_t>(t64) * W ||
+        value.size() != static_cast<size_t>(t64) * H) {
       return false;
     }
     const Dtype n_dt = norm_key_w.dtype();
     if ((n_dt != float32 && n_dt != bfloat16) ||
         norm_query_w.dtype() != n_dt || norm_conv_w.dtype() != n_dt ||
-        norm_key_w.size() != static_cast<size_t>(kW) ||
-        norm_query_w.size() != static_cast<size_t>(kW) ||
-        norm_conv_w.size() != static_cast<size_t>(kW)) {
+        norm_key_w.size() != static_cast<size_t>(W) ||
+        norm_query_w.size() != static_cast<size_t>(W) ||
+        norm_conv_w.size() != static_cast<size_t>(W)) {
       return false;
     }
     if ((conv_w.dtype() != float32 && conv_w.dtype() != bfloat16) ||
-        conv_w.size() != static_cast<size_t>(kW) * 4) {
+        conv_w.size() != static_cast<size_t>(W) * 4) {
       return false;
     }
 
@@ -377,7 +407,7 @@ extern "C" bool mlx_qwen4_ple_gate_conv_cuda(
     if (has_history) {
       const auto& hist = *reinterpret_cast<array*>(history_h);
       if (hist.dtype() != bfloat16 ||
-          hist.size() != static_cast<size_t>(kPleKeep) * kW) {
+          hist.size() != static_cast<size_t>(kPleKeep) * W) {
         return false;
       }
       inputs.push_back(hist);
@@ -397,11 +427,11 @@ extern "C" bool mlx_qwen4_ple_gate_conv_cuda(
     std::vector<Shape> shapes{x.shape()};
     std::vector<Dtype> dtypes{bfloat16};
     if (emit_hist) {
-      shapes.push_back(Shape{kPleKeep, kW});
+      shapes.push_back(Shape{kPleKeep, W});
       dtypes.push_back(bfloat16);
     }
     if (emit_conv_in) {
-      shapes.push_back(Shape{static_cast<int>(t64), kW});
+      shapes.push_back(Shape{static_cast<int>(t64), W});
       dtypes.push_back(bfloat16);
     }
 
@@ -409,7 +439,7 @@ extern "C" bool mlx_qwen4_ple_gate_conv_cuda(
     auto results = array::make_arrays(
         std::move(shapes), std::move(dtypes),
         std::make_shared<Qwen4PleGateConvCuda>(
-            stream, has_history, has_taps, emit_hist, emit_conv_in, eps,
+            stream, H, has_history, has_taps, emit_hist, emit_conv_in, eps,
             weight_offset, fuse_residual),
         std::move(inputs));
     size_t idx = 0;

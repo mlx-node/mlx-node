@@ -185,17 +185,21 @@ describe('runFirstRunWizard', () => {
 
     expect(err).toBeInstanceOf(Error);
     if (!(err instanceof Error)) return;
+    const quotedOut = (slug: string): string => {
+      const p = join(MODELS_DIR, slug);
+      return /^[A-Za-z0-9@%+=:,./_-]+$/.test(p) ? p : `'${p.replaceAll("'", String.raw`'\''`)}'`;
+    };
     expect(err.message).toContain(
-      `&& mlx download model -m z-lab/Qwen3.8-27B-DFlash2 --complete -o ${join(MODELS_DIR, 'qwen3.8-27b-dflash2')}`,
+      `&& mlx download model -m z-lab/Qwen3.8-27B-DFlash2 --complete -o ${quotedOut('qwen3.8-27b-dflash2')}`,
     );
     expect(err.message).toContain(
-      `&& mlx download model -m incoai/Inkling-2-Mini-DFlash2 --complete -o ${join(MODELS_DIR, 'inkling-2-mini-dflash2')}`,
+      `&& mlx download model -m incoai/Inkling-2-Mini-DFlash2 --complete -o ${quotedOut('inkling-2-mini-dflash2')}`,
     );
     expect(err.message).toContain(
-      `&& mlx download model -m RadixArk/Qwen4-35B-A3B-Dflash2 --complete -o ${join(MODELS_DIR, 'qwen4-35b-a3b-dflash2')}`,
+      `&& mlx download model -m RadixArk/Qwen4-35B-A3B-Dflash2 --complete -o ${quotedOut('qwen4-35b-a3b-dflash2')}`,
     );
     expect(err.message).toContain(
-      `&& mlx download model -m AngelSlim/Hy4-flash-DFly2-B6 --complete -o ${join(MODELS_DIR, 'hy4-flash-dfly2-b6')}`,
+      `&& mlx download model -m AngelSlim/Hy4-flash-DFly2-B6 --complete -o ${quotedOut('hy4-flash-dfly2-b6')}`,
     );
     const lines = err.message.split('\n');
     const qwen4Line = lines.find((line) => line.includes('unsloth/Qwen4-35B-A3B-GGUF'));
@@ -214,9 +218,11 @@ describe('runFirstRunWizard', () => {
   });
 
   it('offers Hy4-flash SPARK-4Bit builds (and omits darwin Q4_K_M) on win32 and linux Spark hosts', async () => {
-    const cases: Array<readonly [NodeJS.Platform, { backend: string; totalMemoryBytes: number }]> = [
-      ['win32', { backend: 'cuda', totalMemoryBytes: 102 * GIB }],
-      ['linux', { backend: 'cuda', totalMemoryBytes: 128 * GIB }],
+    const cases: Array<
+      readonly [NodeJS.Platform, { backend: string; totalMemoryBytes: number; isUnifiedMemory: boolean }]
+    > = [
+      ['win32', { backend: 'cuda', totalMemoryBytes: 102 * GIB, isUnifiedMemory: true }],
+      ['linux', { backend: 'cuda', totalMemoryBytes: 128 * GIB, isUnifiedMemory: true }],
     ];
     for (const [platform, gpu] of cases) {
       const seenChoices: string[] = [];
@@ -252,7 +258,13 @@ describe('runFirstRunWizard', () => {
         gpu,
       });
       expect(slug, platform).toBe('hy4-flash-gguf-spark-4bit');
-      expect(seenChoices, platform).toEqual(['Inkling-2-Mini', 'Qwen3.8-27B', 'Qwen3.8-Flash-Next', 'Hy4-flash']);
+      expect(seenChoices, platform).toEqual([
+        'Qwen4-35B-A3B',
+        'Inkling-2-Mini',
+        'Qwen3.8-27B',
+        'Qwen3.8-Flash-Next',
+        'Hy4-flash',
+      ]);
       expect(seenBuilds, platform).toEqual(['SPARK-4Bit', 'SPARK-4Bit-Fast']);
       expect(downloads, platform).toEqual([
         [
@@ -283,13 +295,13 @@ describe('runFirstRunWizard', () => {
       expect(err.message).toContain('Hy4-flash-SPARK-4Bit.gguf');
       expect(err.message).not.toContain('*Q4_K_M*');
       expect(err.message).not.toContain('AngelSlim/Hy4-flash-DFly2-B6');
-      expect(err.message).not.toContain('unsloth/Qwen4-35B-A3B-GGUF');
-      expect(err.message).not.toContain('RadixArk/Qwen4-35B-A3B-Dflash2');
+      expect(err.message).toContain('RadixArk/Qwen4-35B-A3B-NVFP4');
+      expect(err.message).toContain('RadixArk/Qwen4-35B-A3B-Dflash2');
       expect(err.message).toContain('unsloth/Qwen3.8-Flash-Next-GGUF');
     }
   });
 
-  it('omits Hy4-flash on win32 and linux when GPU is a 24 GiB discrete CUDA card, CPU-only, or unknown', async () => {
+  it('omits Hy4-flash and Qwen4-35B-A3B on win32 and linux when GPU is a 24 GiB discrete CUDA card, CPU-only, or unknown', async () => {
     const unsupportedGpus = [
       ['24 GiB discrete CUDA', { backend: 'cuda', totalMemoryBytes: 24 * GIB }],
       ['CPU-only 128 GiB', { backend: 'cpu', totalMemoryBytes: 128 * GIB }],
@@ -336,6 +348,7 @@ describe('runFirstRunWizard', () => {
         expect(err.message, `${platform} ${label}`).not.toContain('AngelSlim/Hy4-flash-GGUF');
         expect(err.message, `${platform} ${label}`).not.toContain('unsloth/Qwen4-35B-A3B-GGUF');
         expect(err.message, `${platform} ${label}`).not.toContain('RadixArk/Qwen4-35B-A3B-Dflash2');
+        expect(err.message, `${platform} ${label}`).not.toContain('RadixArk/Qwen4-35B-A3B-NVFP4');
         expect(err.message, `${platform} ${label}`).toContain('unsloth/Qwen3.8-Flash-Next-GGUF');
       }
     }
@@ -452,5 +465,127 @@ describe('runFirstRunWizard', () => {
     expect(slug24).toBe('inkling-2-mini-gguf');
     expect(darwin24Choices.map((c) => c.value)).toEqual(['Inkling-2-Mini', 'Qwen3.8-27B']);
     expect(darwin24Choices[0]!.name).toContain('recommended default');
+  });
+
+  it('offers Qwen4-35B-A3B on discrete CUDA (UD-Q6_K at >=64 GiB, UD-Q4_K_XL at 32-63 GiB) and promotes NVFP4 on Spark', async () => {
+    for (const platform of ['win32', 'linux'] as const) {
+      // On Windows/Linux with >=64 GiB RAM + >=32 GiB discrete CUDA GPU, UD-Q6_K is first, with UD-Q4_K_XL and NVFP4 selectable.
+      const discreteBuilds: string[] = [];
+      const discreteDownloads: string[][] = [];
+      const discreteSelect = vi
+        .fn<
+          ({
+            message,
+            choices,
+          }: {
+            message: string;
+            choices: Array<{ name: string; value: string }>;
+          }) => Promise<string>
+        >()
+        .mockImplementationOnce(async () => 'Qwen4-35B-A3B')
+        .mockImplementationOnce(async ({ choices }) => {
+          discreteBuilds.push(...choices.map((c) => c.value));
+          return choices[0]!.value;
+        });
+
+      const q6Slug = await runFirstRunWizard({
+        io: { select: discreteSelect, isTTY: true, log: () => {} },
+        download: async (argv) => {
+          discreteDownloads.push(argv);
+        },
+        modelsDir: MODELS_DIR,
+        totalMemBytes: 64 * GIB,
+        platform,
+        gpu: { backend: 'cuda', totalMemoryBytes: 32 * GIB, isUnifiedMemory: false },
+      });
+      expect(discreteBuilds, `${platform} discrete 64 GiB`).toEqual(['UD-Q6_K', 'UD-Q4_K_XL', 'NVFP4']);
+      expect(q6Slug, `${platform} discrete 64 GiB`).toBe('qwen4-35b-a3b-gguf-ud-q6_k');
+      expect(discreteDownloads, `${platform} discrete 64 GiB`).toEqual([
+        [
+          '-m',
+          'unsloth/Qwen4-35B-A3B-GGUF',
+          '-g',
+          '*UD-Q6_K-*.gguf',
+          '-g',
+          'mmproj-BF16.gguf',
+          '--assets-repo',
+          'Qwen/Qwen4-35B-A3B',
+          '--complete',
+          '-o',
+          join(MODELS_DIR, 'qwen4-35b-a3b-gguf-ud-q6_k'),
+        ],
+        ['-m', 'RadixArk/Qwen4-35B-A3B-Dflash2', '--complete', '-o', join(MODELS_DIR, 'qwen4-35b-a3b-dflash2')],
+      ]);
+
+      // At 32 GiB RAM + 32 GiB discrete CUDA, UD-Q6_K is gated out by minMemoryGb: 64, leaving UD-Q4_K_XL and NVFP4.
+      const discrete32Builds: string[] = [];
+      const discrete32Select = vi
+        .fn<
+          ({
+            message,
+            choices,
+          }: {
+            message: string;
+            choices: Array<{ name: string; value: string }>;
+          }) => Promise<string>
+        >()
+        .mockImplementationOnce(async () => 'Qwen4-35B-A3B')
+        .mockImplementationOnce(async ({ choices }) => {
+          discrete32Builds.push(...choices.map((c) => c.value));
+          return choices[0]!.value;
+        });
+
+      const q4Slug = await runFirstRunWizard({
+        io: { select: discrete32Select, isTTY: true, log: () => {} },
+        download: async () => {},
+        modelsDir: MODELS_DIR,
+        totalMemBytes: 32 * GIB,
+        platform,
+        gpu: { backend: 'cuda', totalMemoryBytes: 32 * GIB, isUnifiedMemory: false },
+      });
+      expect(discrete32Builds, `${platform} discrete 32 GiB`).toEqual(['UD-Q4_K_XL', 'NVFP4']);
+      expect(q4Slug, `${platform} discrete 32 GiB`).toBe('qwen4-35b-a3b-gguf');
+
+      // On Windows/Linux unified-memory CUDA (DGX Spark / RTX Spark), NVFP4 is promoted to builds[0]
+      // while UD-Q6_K and UD-Q4_K_XL remain selectable choices.
+      const sparkBuilds: string[] = [];
+      const sparkDownloads: string[][] = [];
+      const sparkSelect = vi
+        .fn<
+          ({
+            message,
+            choices,
+          }: {
+            message: string;
+            choices: Array<{ name: string; value: string }>;
+          }) => Promise<string>
+        >()
+        .mockImplementationOnce(async ({ choices }) => {
+          expect(choices[0]!.value, `${platform} spark default model`).toBe('Qwen4-35B-A3B');
+          expect(choices[0]!.name, `${platform} spark default size`).toContain('~46.9 GB');
+          return choices[0]!.value;
+        })
+        .mockImplementationOnce(async ({ choices }) => {
+          sparkBuilds.push(...choices.map((c) => c.value));
+          return choices[0]!.value;
+        });
+
+      const nvfp4Slug = await runFirstRunWizard({
+        io: { select: sparkSelect, isTTY: true, log: () => {} },
+        download: async (argv) => {
+          sparkDownloads.push(argv);
+        },
+        modelsDir: MODELS_DIR,
+        totalMemBytes: 128 * GIB,
+        platform,
+        gpu: { backend: 'cuda', totalMemoryBytes: 128 * GIB, isUnifiedMemory: true },
+      });
+      expect(sparkBuilds, `${platform} spark`).toEqual(['NVFP4', 'UD-Q6_K', 'UD-Q4_K_XL']);
+      expect(nvfp4Slug, `${platform} spark`).toBe('qwen4-35b-a3b-nvfp4');
+      expect(sparkDownloads, `${platform} spark`).toEqual([
+        ['-m', 'RadixArk/Qwen4-35B-A3B-NVFP4', '--complete', '-o', join(MODELS_DIR, 'qwen4-35b-a3b-nvfp4')],
+        ['-m', 'RadixArk/Qwen4-35B-A3B-Dflash2', '--complete', '-o', join(MODELS_DIR, 'qwen4-35b-a3b-dflash2')],
+      ]);
+    }
   });
 });

@@ -66,26 +66,64 @@ function extractChatTemplateFromTokenizerConfig(content: string | undefined): st
   }
 }
 
-/**
- * Read a checkpoint directory's Jinja chat template using the same precedence
- * as native `Qwen3Tokenizer::load_chat_template`: `tokenizer_config.json`'s
- * string `chat_template` first, then standalone `chat_template.jinja`.
- */
-export async function readDirectoryChatTemplate(modelDir: string): Promise<string | undefined> {
+async function hasRegularFile(path: string): Promise<boolean> {
+  try {
+    return (await stat(path)).isFile();
+  } catch {
+    return false;
+  }
+}
+
+async function readChatTemplateInDir(dir: string): Promise<string | undefined> {
   const fromConfig = extractChatTemplateFromTokenizerConfig(
-    await readRegularTextFile(join(modelDir, 'tokenizer_config.json'), MAX_TOKENIZER_CONFIG_BYTES),
+    await readRegularTextFile(join(dir, 'tokenizer_config.json'), MAX_TOKENIZER_CONFIG_BYTES),
   );
   if (fromConfig !== undefined) return fromConfig;
-  return await readRegularTextFile(join(modelDir, 'chat_template.jinja'), MAX_CHAT_TEMPLATE_BYTES);
+  return await readRegularTextFile(join(dir, 'chat_template.jinja'), MAX_CHAT_TEMPLATE_BYTES);
+}
+
+function readChatTemplateInDirSync(dir: string): string | undefined {
+  const fromConfig = extractChatTemplateFromTokenizerConfig(
+    readRegularTextFileSync(join(dir, 'tokenizer_config.json'), MAX_TOKENIZER_CONFIG_BYTES),
+  );
+  if (fromConfig !== undefined) return fromConfig;
+  return readRegularTextFileSync(join(dir, 'chat_template.jinja'), MAX_CHAT_TEMPLATE_BYTES);
+}
+
+/**
+ * Read a checkpoint directory's Jinja chat template using the exact same
+ * directory precedence as native `load_qwen4_tokenizer` and
+ * `Qwen3Tokenizer::load_chat_template`:
+ * - When root `tokenizer.json` is absent and `tokenizer-compat/tokenizer.json`
+ *   exists (e.g. `RadixArk/Qwen4-35B-A3B-NVFP4`), resolve `tokenizer-compat/`
+ *   first (`tokenizer_config.json` -> `chat_template.jinja`), then fall back
+ *   to the model root.
+ * - Otherwise, resolve the model root first, then `tokenizer-compat/`.
+ */
+export async function readDirectoryChatTemplate(modelDir: string): Promise<string | undefined> {
+  const compatDir = join(modelDir, 'tokenizer-compat');
+  const useCompatFirst =
+    !(await hasRegularFile(join(modelDir, 'tokenizer.json'))) &&
+    (await hasRegularFile(join(compatDir, 'tokenizer.json')));
+  const dirs = useCompatFirst ? [compatDir, modelDir] : [modelDir, compatDir];
+  for (const dir of dirs) {
+    const template = await readChatTemplateInDir(dir);
+    if (template !== undefined) return template;
+  }
+  return undefined;
 }
 
 /** Synchronous counterpart of {@link readDirectoryChatTemplate}. */
 export function readDirectoryChatTemplateSync(modelDir: string): string | undefined {
-  const fromConfig = extractChatTemplateFromTokenizerConfig(
-    readRegularTextFileSync(join(modelDir, 'tokenizer_config.json'), MAX_TOKENIZER_CONFIG_BYTES),
-  );
-  if (fromConfig !== undefined) return fromConfig;
-  return readRegularTextFileSync(join(modelDir, 'chat_template.jinja'), MAX_CHAT_TEMPLATE_BYTES);
+  const compatDir = join(modelDir, 'tokenizer-compat');
+  const useCompatFirst =
+    !hasRegularFileSync(join(modelDir, 'tokenizer.json')) && hasRegularFileSync(join(compatDir, 'tokenizer.json'));
+  const dirs = useCompatFirst ? [compatDir, modelDir] : [modelDir, compatDir];
+  for (const dir of dirs) {
+    const template = readChatTemplateInDirSync(dir);
+    if (template !== undefined) return template;
+  }
+  return undefined;
 }
 
 function hasRegularFileSync(path: string): boolean {

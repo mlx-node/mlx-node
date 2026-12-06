@@ -635,14 +635,17 @@ pub(in super::super) fn cuda_tree_capable(decoder: &Decoder) -> bool {
     if !super::super::cuda_qwen4_fast_enabled()
         || !c.activation_bf16
         || (decoder.yarn.is_some() && decoder.cuda_yarn_params.is_none())
-        || c.hidden_size != 2560
+        || !matches!((c.hidden_size, c.hc_lowrank), (2048, 256) | (2560, 320))
         || c.hc_count != 4
         || c.head_dim != 256
         || c.num_key_value_heads == 0
         || !c.num_attention_heads.is_multiple_of(c.num_key_value_heads)
         || (c.num_attention_heads / c.num_key_value_heads) > 16
-        || c.linear_num_key_heads != 16
-        || c.linear_num_value_heads != 48
+        || c.linear_num_key_heads == 0
+        || c.linear_num_value_heads == 0
+        || !c
+            .linear_num_value_heads
+            .is_multiple_of(c.linear_num_key_heads)
         || c.linear_key_head_dim != 128
         || c.linear_value_head_dim != 128
         || c.linear_conv_kernel_dim != 4
@@ -750,7 +753,7 @@ impl<'a> DraftStepper<'a> {
         let lookup_enabled = tree_cuda::env_flag_default("MLX_QWEN4_LOOKUP", true);
         let tree_fixed_max_nodes = tree_cuda::env_qwen4_tree_fixed_max_nodes();
         let gpu_tree_enabled = tree_cuda::env_flag_default("MLX_QWEN4_GPU_TREE", false);
-        let tree_cost_model = tree_cuda::env_qwen4_tree_cost_model();
+        let tree_cost_model = tree_cuda::env_qwen4_tree_cost_model(decoder);
         Ok(Self {
             decoder,
             draft,
@@ -1270,7 +1273,9 @@ pub(in super::super) fn load_draft(dir: &Path, c: &Config) -> Result<Arc<DFlash2
         .validate_target(shape)
         .map_err(|error| refused(error.reason))?;
     model.configure_dense_execution();
-    if crate::accelerator::metal_ops_available() && c.vocab_size == 248_320 {
+    if (crate::accelerator::metal_ops_available() || crate::accelerator::cuda_ops_available())
+        && c.vocab_size == 248_320
+    {
         model.configure_qwen4_flash_next_draft_head();
     }
     Ok(Arc::new(model))
@@ -1601,7 +1606,7 @@ impl super::super::Inner {
             tree_enabled: tree_cuda::env_flag_default("MLX_QWEN4_TREE", true),
             lookup_enabled: tree_cuda::env_flag_default("MLX_QWEN4_LOOKUP", true),
             tree_fixed_max_nodes: tree_cuda::env_qwen4_tree_fixed_max_nodes(),
-            tree_cost_model: tree_cuda::env_qwen4_tree_cost_model(),
+            tree_cost_model: tree_cuda::env_qwen4_tree_cost_model(&self.decoder),
             model,
             #[cfg(test)]
             confidence: None,

@@ -19,6 +19,18 @@ static const char qwen4_gdn_batch_source[] =
 #include "cuda/qwen4_gdn_batch.cu.inc"
     ;
 
+inline bool infer_gdn_heads(int W, int Hv, int& Hk) {
+  if (Hv < 1 || (W & 127) != 0) {
+    return false;
+  }
+  const int rem_vecs = (W / 128) - Hv;
+  if (rem_vecs <= 0 || (rem_vecs & 1) != 0) {
+    return false;
+  }
+  Hk = rem_vecs / 2;
+  return (Hv % Hk) == 0;
+}
+
 // ============================================================================
 // 1. Batched Multi-Lane CUDA GDN Verify / Direct Step
 // ============================================================================
@@ -31,14 +43,18 @@ class Qwen4GdnVerifyBatchCuda final : public Primitive {
       bool deferred,
       int total_rows,
       int num_lanes,
-      int hist_len)
+      int hist_len,
+      int num_k_heads,
+      int num_v_heads)
       : Primitive(stream),
         eps_(eps),
         tiled_heads_(tiled_heads),
         deferred_(deferred),
         total_rows_(total_rows),
         num_lanes_(num_lanes),
-        hist_len_(hist_len) {}
+        hist_len_(hist_len),
+        num_k_heads_(num_k_heads),
+        num_v_heads_(num_v_heads) {}
 
   void eval_cpu(const std::vector<array>&, std::vector<array>&) override {
     throw std::runtime_error("Qwen4GdnVerifyBatchCuda requires CUDA");
@@ -118,13 +134,13 @@ class Qwen4GdnVerifyBatchCuda final : public Primitive {
       out_arr.set_data(cu::malloc_async(out_arr.nbytes(), encoder));
     }
 
-    array q_tmp = alloc_temp({total_rows_, 16, 128}, bfloat16, encoder);
+    array q_tmp = alloc_temp({total_rows_, num_k_heads_, 128}, bfloat16, encoder);
     std::optional<array> k_tmp, v_tmp, g_tmp, beta_tmp;
     if (!deferred_) {
-      k_tmp.emplace(alloc_temp({total_rows_, 16, 128}, bfloat16, encoder));
-      v_tmp.emplace(alloc_temp({total_rows_, 48, 128}, bfloat16, encoder));
-      g_tmp.emplace(alloc_temp({total_rows_, 48}, float32, encoder));
-      beta_tmp.emplace(alloc_temp({total_rows_, 48}, float32, encoder));
+      k_tmp.emplace(alloc_temp({total_rows_, num_k_heads_, 128}, bfloat16, encoder));
+      v_tmp.emplace(alloc_temp({total_rows_, num_v_heads_, 128}, bfloat16, encoder));
+      g_tmp.emplace(alloc_temp({total_rows_, num_v_heads_}, float32, encoder));
+      beta_tmp.emplace(alloc_temp({total_rows_, num_v_heads_}, float32, encoder));
     }
     const array& k_buf = deferred_ ? outputs[3] : *k_tmp;
     const array& v_buf = deferred_ ? outputs[4] : *v_tmp;
@@ -190,8 +206,13 @@ class Qwen4GdnVerifyBatchCuda final : public Primitive {
     pargs.append<int32_t>(total_rows_);
     pargs.append<int32_t>(p_tot);
     pargs.append<int32_t>(kc);
+    pargs.append<int32_t>(num_k_heads_);
+    pargs.append<int32_t>(num_v_heads_);
+    const uint32_t grid_prep_x =
+        static_cast<uint32_t>((2 * num_k_heads_ + num_v_heads_ + 3) / 4);
     encoder.add_kernel_node_raw(
-        k_prep, dim3(20, num_lanes_, 1), dim3(32, 4, 1), {}, 0, pargs.args());
+        k_prep, dim3(grid_prep_x, num_lanes_, 1), dim3(32, 4, 1), {}, 0,
+        pargs.args());
 
     // Launch 2: Batched multi-lane GDN recurrence + RMSNorm + sigmoid gate
     const char* step_entry = deferred_
@@ -244,28 +265,33 @@ class Qwen4GdnVerifyBatchCuda final : public Primitive {
     sargs.append<float>(eps_);
     sargs.append<int32_t>(tiled_heads_ ? 1 : 0);
     sargs.append<int32_t>(w_is_f32);
+    sargs.append<int32_t>(num_k_heads_);
+    sargs.append<int32_t>(num_v_heads_);
     encoder.add_kernel_node_raw(
-        k_step, dim3(48, num_lanes_, 1), dim3(512, 1, 1), {}, 0, sargs.args());
+        k_step, dim3(static_cast<uint32_t>(num_v_heads_), num_lanes_, 1),
+        dim3(512, 1, 1), {}, 0, sargs.args());
   }
 
   DEFINE_NAME(Qwen4GdnVerifyBatchCuda)
 
   std::vector<Shape> output_shapes(const std::vector<array>&) override {
+    const int z_dim = num_v_heads_ * 128;
+    const int w_dim = (2 * num_k_heads_ + num_v_heads_) * 128;
     if (deferred_) {
       return {
-          Shape{1, total_rows_, 6144},
-          Shape{num_lanes_, 48, 128, 128},
-          Shape{num_lanes_, hist_len_, 10240},
-          Shape{total_rows_, 16, 128},
-          Shape{total_rows_, 48, 128},
-          Shape{total_rows_, 48},
-          Shape{total_rows_, 48},
+          Shape{1, total_rows_, z_dim},
+          Shape{num_lanes_, num_v_heads_, 128, 128},
+          Shape{num_lanes_, hist_len_, w_dim},
+          Shape{total_rows_, num_k_heads_, 128},
+          Shape{total_rows_, num_v_heads_, 128},
+          Shape{total_rows_, num_v_heads_},
+          Shape{total_rows_, num_v_heads_},
       };
     }
     return {
-        Shape{1, total_rows_, 6144},
-        Shape{num_lanes_, 48, 128, 128},
-        Shape{num_lanes_, hist_len_, 10240},
+        Shape{1, total_rows_, z_dim},
+        Shape{num_lanes_, num_v_heads_, 128, 128},
+        Shape{num_lanes_, hist_len_, w_dim},
     };
   }
 
@@ -273,7 +299,8 @@ class Qwen4GdnVerifyBatchCuda final : public Primitive {
     const auto* rhs = dynamic_cast<const Qwen4GdnVerifyBatchCuda*>(&other);
     return rhs && eps_ == rhs->eps_ && tiled_heads_ == rhs->tiled_heads_ &&
         deferred_ == rhs->deferred_ && total_rows_ == rhs->total_rows_ &&
-        num_lanes_ == rhs->num_lanes_ && hist_len_ == rhs->hist_len_;
+        num_lanes_ == rhs->num_lanes_ && hist_len_ == rhs->hist_len_ &&
+        num_k_heads_ == rhs->num_k_heads_ && num_v_heads_ == rhs->num_v_heads_;
   }
 
   std::vector<array> vjp(
@@ -291,6 +318,8 @@ class Qwen4GdnVerifyBatchCuda final : public Primitive {
   int total_rows_;
   int num_lanes_;
   int hist_len_;
+  int num_k_heads_;
+  int num_v_heads_;
 };
 
 struct LaneStatePtrs {
@@ -312,7 +341,9 @@ class Qwen4GdnVerifyBatchLanesCuda final : public Primitive {
       uint32_t active_prev_mask,
       int total_rows,
       int num_lanes,
-      int hist_len)
+      int hist_len,
+      int num_k_heads,
+      int num_v_heads)
       : Primitive(stream),
         eps_(eps),
         tiled_heads_(tiled_heads),
@@ -320,7 +351,9 @@ class Qwen4GdnVerifyBatchLanesCuda final : public Primitive {
         active_prev_mask_(active_prev_mask),
         total_rows_(total_rows),
         num_lanes_(num_lanes),
-        hist_len_(hist_len) {}
+        hist_len_(hist_len),
+        num_k_heads_(num_k_heads),
+        num_v_heads_(num_v_heads) {}
 
   void eval_cpu(const std::vector<array>&, std::vector<array>&) override {
     throw std::runtime_error("Qwen4GdnVerifyBatchLanesCuda requires CUDA");
@@ -483,13 +516,13 @@ class Qwen4GdnVerifyBatchLanesCuda final : public Primitive {
       }
     }
 
-    array q_tmp = alloc_temp({total_rows_, 16, 128}, bfloat16, encoder);
+    array q_tmp = alloc_temp({total_rows_, num_k_heads_, 128}, bfloat16, encoder);
     std::optional<array> k_tmp, v_tmp, g_tmp, beta_tmp;
     if (!deferred_) {
-      k_tmp.emplace(alloc_temp({total_rows_, 16, 128}, bfloat16, encoder));
-      v_tmp.emplace(alloc_temp({total_rows_, 48, 128}, bfloat16, encoder));
-      g_tmp.emplace(alloc_temp({total_rows_, 48}, float32, encoder));
-      beta_tmp.emplace(alloc_temp({total_rows_, 48}, float32, encoder));
+      k_tmp.emplace(alloc_temp({total_rows_, num_k_heads_, 128}, bfloat16, encoder));
+      v_tmp.emplace(alloc_temp({total_rows_, num_v_heads_, 128}, bfloat16, encoder));
+      g_tmp.emplace(alloc_temp({total_rows_, num_v_heads_}, float32, encoder));
+      beta_tmp.emplace(alloc_temp({total_rows_, num_v_heads_}, float32, encoder));
     }
     const array& conv_out = outputs[1];
     const array& k_buf = deferred_ ? outputs[2] : *k_tmp;
@@ -556,8 +589,13 @@ class Qwen4GdnVerifyBatchLanesCuda final : public Primitive {
     pargs.append<int32_t>(total_rows_);
     pargs.append<int32_t>(p_tot);
     pargs.append<int32_t>(kc);
+    pargs.append<int32_t>(num_k_heads_);
+    pargs.append<int32_t>(num_v_heads_);
+    const uint32_t grid_prep_x =
+        static_cast<uint32_t>((2 * num_k_heads_ + num_v_heads_ + 3) / 4);
     encoder.add_kernel_node_raw(
-        k_prep, dim3(20, num_lanes_, 1), dim3(32, 4, 1), {}, 0, pargs.args());
+        k_prep, dim3(grid_prep_x, num_lanes_, 1), dim3(32, 4, 1), {}, 0,
+        pargs.args());
 
     // Launch 2: Zero-copy per-lane multi-pointer GDN recurrence + epilogue
     const char* step_entry = deferred_
@@ -613,31 +651,36 @@ class Qwen4GdnVerifyBatchLanesCuda final : public Primitive {
     sargs.append<float>(eps_);
     sargs.append<int32_t>(tiled_heads_ ? 1 : 0);
     sargs.append<int32_t>(w_is_f32);
+    sargs.append<int32_t>(num_k_heads_);
+    sargs.append<int32_t>(num_v_heads_);
     encoder.add_kernel_node_raw(
-        k_step, dim3(48, num_lanes_, 1), dim3(512, 1, 1), {}, 0, sargs.args());
+        k_step, dim3(static_cast<uint32_t>(num_v_heads_), num_lanes_, 1),
+        dim3(512, 1, 1), {}, 0, sargs.args());
   }
 
   DEFINE_NAME(Qwen4GdnVerifyBatchLanesCuda)
 
   std::vector<Shape> output_shapes(const std::vector<array>&) override {
+    const int z_dim = num_v_heads_ * 128;
+    const int w_dim = (2 * num_k_heads_ + num_v_heads_) * 128;
     std::vector<Shape> s;
     if (deferred_) {
       s = {
-          Shape{1, total_rows_, 6144},
-          Shape{num_lanes_, hist_len_, 10240},
-          Shape{total_rows_, 16, 128},
-          Shape{total_rows_, 48, 128},
-          Shape{total_rows_, 48},
-          Shape{total_rows_, 48},
+          Shape{1, total_rows_, z_dim},
+          Shape{num_lanes_, hist_len_, w_dim},
+          Shape{total_rows_, num_k_heads_, 128},
+          Shape{total_rows_, num_v_heads_, 128},
+          Shape{total_rows_, num_v_heads_},
+          Shape{total_rows_, num_v_heads_},
       };
     } else {
       s = {
-          Shape{1, total_rows_, 6144},
-          Shape{num_lanes_, hist_len_, 10240},
+          Shape{1, total_rows_, z_dim},
+          Shape{num_lanes_, hist_len_, w_dim},
       };
     }
     for (int l = 0; l < num_lanes_; ++l) {
-      s.push_back(Shape{1, 48, 128, 128});
+      s.push_back(Shape{1, num_v_heads_, 128, 128});
     }
     return s;
   }
@@ -649,7 +692,8 @@ class Qwen4GdnVerifyBatchLanesCuda final : public Primitive {
         deferred_ == rhs->deferred_ &&
         active_prev_mask_ == rhs->active_prev_mask_ &&
         total_rows_ == rhs->total_rows_ && num_lanes_ == rhs->num_lanes_ &&
-        hist_len_ == rhs->hist_len_;
+        hist_len_ == rhs->hist_len_ && num_k_heads_ == rhs->num_k_heads_ &&
+        num_v_heads_ == rhs->num_v_heads_;
   }
 
   std::vector<array> vjp(
@@ -668,6 +712,8 @@ class Qwen4GdnVerifyBatchLanesCuda final : public Primitive {
   int total_rows_;
   int num_lanes_;
   int hist_len_;
+  int num_k_heads_;
+  int num_v_heads_;
 };
 
 // ============================================================================
@@ -675,8 +721,12 @@ class Qwen4GdnVerifyBatchLanesCuda final : public Primitive {
 // ============================================================================
 class Qwen4GdnReplaySettleCuda final : public Primitive {
  public:
-  Qwen4GdnReplaySettleCuda(Stream stream, bool tiled_heads)
-      : Primitive(stream), tiled_heads_(tiled_heads) {}
+  Qwen4GdnReplaySettleCuda(
+      Stream stream, bool tiled_heads, int num_k_heads, int num_v_heads)
+      : Primitive(stream),
+        tiled_heads_(tiled_heads),
+        num_k_heads_(num_k_heads),
+        num_v_heads_(num_v_heads) {}
 
   void eval_cpu(const std::vector<array>&, std::vector<array>&) override {
     throw std::runtime_error("Qwen4GdnReplaySettleCuda requires CUDA");
@@ -736,9 +786,11 @@ class Qwen4GdnReplaySettleCuda final : public Primitive {
     sargs.append(outputs[0]);
     sargs.append<int32_t>(p_tot);
     sargs.append<int32_t>(tiled_heads_ ? 1 : 0);
+    sargs.append<int32_t>(num_k_heads_);
+    sargs.append<int32_t>(num_v_heads_);
     encoder.add_kernel_node_raw(
-        k_state, dim3(48 * 4, num_lanes, 1), dim3(256, 1, 1), {}, 0,
-        sargs.args());
+        k_state, dim3(static_cast<uint32_t>(num_v_heads_ * 4), num_lanes, 1),
+        dim3(256, 1, 1), {}, 0, sargs.args());
 
     // Kernel 3B: Conv history settle
     encoder.set_input_array(conv_in);
@@ -750,6 +802,7 @@ class Qwen4GdnReplaySettleCuda final : public Primitive {
     auto k_conv = cu::jit_kernel(
         encoder.device(), qwen4_gdn_batch_source,
         "qwen4_gdn_batch_replay_conv_cuda");
+    const int num_vecs = 2 * num_k_heads_ + num_v_heads_;
     cu::KernelArgs cargs;
     cargs.append(conv_in);
     cargs.append(prev_qkv);
@@ -758,8 +811,11 @@ class Qwen4GdnReplaySettleCuda final : public Primitive {
     cargs.append(outputs[1]);
     cargs.append<int32_t>(p_tot);
     cargs.append<int32_t>(hist_len);
+    cargs.append<int32_t>(num_vecs);
+    const uint32_t grid_conv_x = static_cast<uint32_t>((num_vecs + 3) / 4);
     encoder.add_kernel_node_raw(
-        k_conv, dim3(20, num_lanes, 1), dim3(32, 4, 1), {}, 0, cargs.args());
+        k_conv, dim3(grid_conv_x, num_lanes, 1), dim3(32, 4, 1), {}, 0,
+        cargs.args());
   }
 
   DEFINE_NAME(Qwen4GdnReplaySettleCuda)
@@ -770,7 +826,8 @@ class Qwen4GdnReplaySettleCuda final : public Primitive {
 
   bool is_equivalent(const Primitive& other) const override {
     const auto* rhs = dynamic_cast<const Qwen4GdnReplaySettleCuda*>(&other);
-    return rhs && tiled_heads_ == rhs->tiled_heads_;
+    return rhs && tiled_heads_ == rhs->tiled_heads_ &&
+        num_k_heads_ == rhs->num_k_heads_ && num_v_heads_ == rhs->num_v_heads_;
   }
 
   std::vector<array> vjp(
@@ -783,6 +840,8 @@ class Qwen4GdnReplaySettleCuda final : public Primitive {
 
  private:
   bool tiled_heads_;
+  int num_k_heads_;
+  int num_v_heads_;
 };
 
 }  // namespace
@@ -858,44 +917,53 @@ extern "C" bool mlx_qwen4_gdn_verify_batch_cuda(
     }
 
     int t_tot = 0;
-    if (qkv_a.ndim() == 3 && qkv_a.shape(0) == 1 && qkv_a.shape(2) == 10240) {
+    int W = 0;
+    if (qkv_a.ndim() == 3 && qkv_a.shape(0) == 1) {
       t_tot = qkv_a.shape(1);
-    } else if (qkv_a.ndim() == 2 && qkv_a.shape(1) == 10240) {
+      W = qkv_a.shape(2);
+    } else if (qkv_a.ndim() == 2) {
       t_tot = qkv_a.shape(0);
+      W = qkv_a.shape(1);
     } else {
       return false;
     }
-    if (t_tot < 1 || t_tot > 32 ||
-        z_a.size() != static_cast<size_t>(t_tot) * 6144u ||
-        a_a.size() != static_cast<size_t>(t_tot) * 48u ||
-        b_a.size() != static_cast<size_t>(t_tot) * 48u) {
-      return false;
-    }
     if (state_a.ndim() != 4 || state_a.shape(0) < 1 ||
-        state_a.shape(1) != 48 || state_a.shape(2) != 128 ||
-        state_a.shape(3) != 128) {
+        state_a.shape(2) != 128 || state_a.shape(3) != 128) {
       return false;
     }
     const int num_lanes = state_a.shape(0);
+    const int Hv = state_a.shape(1);
+    int Hk = 0;
+    if (!infer_gdn_heads(W, Hv, Hk)) {
+      return false;
+    }
+    const int z_dim = Hv * 128;
+    if (t_tot < 1 || t_tot > 32 ||
+        z_a.size() != static_cast<size_t>(t_tot) * static_cast<size_t>(z_dim) ||
+        a_a.size() != static_cast<size_t>(t_tot) * static_cast<size_t>(Hv) ||
+        b_a.size() != static_cast<size_t>(t_tot) * static_cast<size_t>(Hv)) {
+      return false;
+    }
     if (cin_a.ndim() != 3 || cin_a.shape(0) != num_lanes ||
-        cin_a.shape(1) < 1 || cin_a.shape(1) > 7 || cin_a.shape(2) != 10240) {
+        cin_a.shape(1) < 1 || cin_a.shape(1) > 7 || cin_a.shape(2) != W) {
       return false;
     }
     const int hist_len = cin_a.shape(1);
     const int kc = hist_len + 1;
-    if (conv_a.size() != static_cast<size_t>(10240) * static_cast<size_t>(kc) ||
-        scale_a.size() != 48 || dt_a.size() != 48 || norm_a.size() != 128 ||
+    if (conv_a.size() != static_cast<size_t>(W) * static_cast<size_t>(kc) ||
+        scale_a.size() != static_cast<size_t>(Hv) ||
+        dt_a.size() != static_cast<size_t>(Hv) || norm_a.size() != 128 ||
         roff_a.shape() != Shape{num_lanes + 1}) {
       return false;
     }
 
-    qkv_a = reshape(qkv_a, {t_tot, 10240});
-    z_a = reshape(z_a, {t_tot, 6144});
-    a_a = reshape(a_a, {t_tot, 48});
-    b_a = reshape(b_a, {t_tot, 48});
-    conv_a = reshape(conv_a, {10240, kc});
-    scale_a = reshape(scale_a, {48});
-    dt_a = reshape(dt_a, {48});
+    qkv_a = reshape(qkv_a, {t_tot, W});
+    z_a = reshape(z_a, {t_tot, z_dim});
+    a_a = reshape(a_a, {t_tot, Hv});
+    b_a = reshape(b_a, {t_tot, Hv});
+    conv_a = reshape(conv_a, {W, kc});
+    scale_a = reshape(scale_a, {Hv});
+    dt_a = reshape(dt_a, {Hv});
     norm_a = reshape(norm_a, {128});
 
     std::vector<array> inputs{
@@ -918,14 +986,14 @@ extern "C" bool mlx_qwen4_gdn_verify_batch_cuda(
           pv_a.dtype() != bfloat16 || pg_a.dtype() != float32 ||
           pb_a.dtype() != float32 || proff_a.dtype() != int32 ||
           pkeep_a.dtype() != int32 || pqkv_a.ndim() != 2 ||
-          pqkv_a.shape(0) < 1 || pqkv_a.shape(1) != 10240) {
+          pqkv_a.shape(0) < 1 || pqkv_a.shape(1) != W) {
         return false;
       }
       const int p_tot = pqkv_a.shape(0);
-      if (pk_a.shape() != Shape{p_tot, 16, 128} ||
-          pv_a.shape() != Shape{p_tot, 48, 128} ||
-          pg_a.shape() != Shape{p_tot, 48} ||
-          pb_a.shape() != Shape{p_tot, 48} ||
+      if (pk_a.shape() != Shape{p_tot, Hk, 128} ||
+          pv_a.shape() != Shape{p_tot, Hv, 128} ||
+          pg_a.shape() != Shape{p_tot, Hv} ||
+          pb_a.shape() != Shape{p_tot, Hv} ||
           proff_a.shape() != Shape{num_lanes + 1} ||
           pkeep_a.shape() != Shape{num_lanes}) {
         return false;
@@ -942,26 +1010,26 @@ extern "C" bool mlx_qwen4_gdn_verify_batch_cuda(
     auto stream = default_stream(Device::gpu);
     auto prim = std::make_shared<Qwen4GdnVerifyBatchCuda>(
         stream, static_cast<float>(eps), tiled_heads, deferred, t_tot,
-        num_lanes, hist_len);
+        num_lanes, hist_len, Hk, Hv);
 
     std::vector<Shape> shapes;
     std::vector<Dtype> dtypes;
     if (deferred) {
       shapes = {
-          Shape{1, t_tot, 6144},
-          Shape{num_lanes, 48, 128, 128},
-          Shape{num_lanes, hist_len, 10240},
-          Shape{t_tot, 16, 128},
-          Shape{t_tot, 48, 128},
-          Shape{t_tot, 48},
-          Shape{t_tot, 48},
+          Shape{1, t_tot, z_dim},
+          Shape{num_lanes, Hv, 128, 128},
+          Shape{num_lanes, hist_len, W},
+          Shape{t_tot, Hk, 128},
+          Shape{t_tot, Hv, 128},
+          Shape{t_tot, Hv},
+          Shape{t_tot, Hv},
       };
       dtypes = {bfloat16, float32, bfloat16, bfloat16, bfloat16, float32, float32};
     } else {
       shapes = {
-          Shape{1, t_tot, 6144},
-          Shape{num_lanes, 48, 128, 128},
-          Shape{num_lanes, hist_len, 10240},
+          Shape{1, t_tot, z_dim},
+          Shape{num_lanes, Hv, 128, 128},
+          Shape{num_lanes, hist_len, W},
       };
       dtypes = {bfloat16, float32, bfloat16};
     }
@@ -1053,27 +1121,43 @@ bool run_gdn_verify_batch_lanes_cuda(
     }
 
     int t_tot = 0;
-    if (qkv_a.ndim() == 3 && qkv_a.shape(0) == 1 && qkv_a.shape(2) == 10240) {
+    int W = 0;
+    if (qkv_a.ndim() == 3 && qkv_a.shape(0) == 1) {
       t_tot = qkv_a.shape(1);
-    } else if (qkv_a.ndim() == 2 && qkv_a.shape(1) == 10240) {
+      W = qkv_a.shape(2);
+    } else if (qkv_a.ndim() == 2) {
       t_tot = qkv_a.shape(0);
+      W = qkv_a.shape(1);
     } else {
       return false;
     }
+    if (!state_ins_h[0]) return false;
+    const auto& s0_a = *reinterpret_cast<const array*>(state_ins_h[0]);
+    if (s0_a.dtype() != float32 || s0_a.ndim() != 4 || s0_a.shape(0) != 1 ||
+        s0_a.shape(2) != 128 || s0_a.shape(3) != 128) {
+      return false;
+    }
+    const int Hv = s0_a.shape(1);
+    int Hk = 0;
+    if (!infer_gdn_heads(W, Hv, Hk)) {
+      return false;
+    }
+    const int z_dim = Hv * 128;
     if (t_tot < 1 || t_tot > 32 ||
-        z_a.size() != static_cast<size_t>(t_tot) * 6144u ||
-        a_a.size() != static_cast<size_t>(t_tot) * 48u ||
-        b_a.size() != static_cast<size_t>(t_tot) * 48u) {
+        z_a.size() != static_cast<size_t>(t_tot) * static_cast<size_t>(z_dim) ||
+        a_a.size() != static_cast<size_t>(t_tot) * static_cast<size_t>(Hv) ||
+        b_a.size() != static_cast<size_t>(t_tot) * static_cast<size_t>(Hv)) {
       return false;
     }
     if (cin_a.ndim() != 3 || cin_a.shape(0) != num_lanes ||
-        cin_a.shape(1) < 1 || cin_a.shape(1) > 7 || cin_a.shape(2) != 10240) {
+        cin_a.shape(1) < 1 || cin_a.shape(1) > 7 || cin_a.shape(2) != W) {
       return false;
     }
     const int hist_len = cin_a.shape(1);
     const int kc = hist_len + 1;
-    if (conv_a.size() != static_cast<size_t>(10240) * static_cast<size_t>(kc) ||
-        scale_a.size() != 48 || dt_a.size() != 48 || norm_a.size() != 128 ||
+    if (conv_a.size() != static_cast<size_t>(W) * static_cast<size_t>(kc) ||
+        scale_a.size() != static_cast<size_t>(Hv) ||
+        dt_a.size() != static_cast<size_t>(Hv) || norm_a.size() != 128 ||
         roff_a.shape() != Shape{num_lanes + 1}) {
       return false;
     }
@@ -1083,19 +1167,19 @@ bool run_gdn_verify_batch_lanes_cuda(
     for (int l = 0; l < num_lanes; ++l) {
       if (!state_ins_h[l]) return false;
       const auto& s_a = *reinterpret_cast<const array*>(state_ins_h[l]);
-      if (s_a.dtype() != float32 || s_a.shape() != Shape{1, 48, 128, 128}) {
+      if (s_a.dtype() != float32 || s_a.shape() != Shape{1, Hv, 128, 128}) {
         return false;
       }
       lane_states.push_back(s_a);
     }
 
-    qkv_a = reshape(qkv_a, {t_tot, 10240});
-    z_a = reshape(z_a, {t_tot, 6144});
-    a_a = reshape(a_a, {t_tot, 48});
-    b_a = reshape(b_a, {t_tot, 48});
-    conv_a = reshape(conv_a, {10240, kc});
-    scale_a = reshape(scale_a, {48});
-    dt_a = reshape(dt_a, {48});
+    qkv_a = reshape(qkv_a, {t_tot, W});
+    z_a = reshape(z_a, {t_tot, z_dim});
+    a_a = reshape(a_a, {t_tot, Hv});
+    b_a = reshape(b_a, {t_tot, Hv});
+    conv_a = reshape(conv_a, {W, kc});
+    scale_a = reshape(scale_a, {Hv});
+    dt_a = reshape(dt_a, {Hv});
     norm_a = reshape(norm_a, {128});
 
     std::vector<array> inputs{
@@ -1118,14 +1202,14 @@ bool run_gdn_verify_batch_lanes_cuda(
           pv_a.dtype() != bfloat16 || pg_a.dtype() != float32 ||
           pb_a.dtype() != float32 || proff_a.dtype() != int32 ||
           pkeep_a.dtype() != int32 || pqkv_a.ndim() != 2 ||
-          pqkv_a.shape(0) < 1 || pqkv_a.shape(1) != 10240) {
+          pqkv_a.shape(0) < 1 || pqkv_a.shape(1) != W) {
         return false;
       }
       const int p_tot = pqkv_a.shape(0);
-      if (pk_a.shape() != Shape{p_tot, 16, 128} ||
-          pv_a.shape() != Shape{p_tot, 48, 128} ||
-          pg_a.shape() != Shape{p_tot, 48} ||
-          pb_a.shape() != Shape{p_tot, 48} ||
+      if (pk_a.shape() != Shape{p_tot, Hk, 128} ||
+          pv_a.shape() != Shape{p_tot, Hv, 128} ||
+          pg_a.shape() != Shape{p_tot, Hv} ||
+          pb_a.shape() != Shape{p_tot, Hv} ||
           proff_a.shape() != Shape{num_lanes + 1} ||
           pkeep_a.shape() != Shape{num_lanes}) {
         return false;
@@ -1145,29 +1229,29 @@ bool run_gdn_verify_batch_lanes_cuda(
     auto stream = default_stream(Device::gpu);
     auto prim = std::make_shared<Qwen4GdnVerifyBatchLanesCuda>(
         stream, static_cast<float>(eps), tiled_heads, deferred,
-        deferred ? active_prev_mask : 0u, t_tot, num_lanes, hist_len);
+        deferred ? active_prev_mask : 0u, t_tot, num_lanes, hist_len, Hk, Hv);
 
     std::vector<Shape> shapes;
     std::vector<Dtype> dtypes;
     if (deferred) {
       shapes = {
-          Shape{1, t_tot, 6144},
-          Shape{num_lanes, hist_len, 10240},
-          Shape{t_tot, 16, 128},
-          Shape{t_tot, 48, 128},
-          Shape{t_tot, 48},
-          Shape{t_tot, 48},
+          Shape{1, t_tot, z_dim},
+          Shape{num_lanes, hist_len, W},
+          Shape{t_tot, Hk, 128},
+          Shape{t_tot, Hv, 128},
+          Shape{t_tot, Hv},
+          Shape{t_tot, Hv},
       };
       dtypes = {bfloat16, bfloat16, bfloat16, bfloat16, float32, float32};
     } else {
       shapes = {
-          Shape{1, t_tot, 6144},
-          Shape{num_lanes, hist_len, 10240},
+          Shape{1, t_tot, z_dim},
+          Shape{num_lanes, hist_len, W},
       };
       dtypes = {bfloat16, bfloat16};
     }
     for (int l = 0; l < num_lanes; ++l) {
-      shapes.push_back(Shape{1, 48, 128, 128});
+      shapes.push_back(Shape{1, Hv, 128, 128});
       dtypes.push_back(float32);
     }
 
@@ -1288,23 +1372,28 @@ extern "C" bool mlx_qwen4_gdn_replay_settle_cuda(
       return false;
     }
     if (state_a.ndim() != 4 || state_a.shape(0) < 1 ||
-        state_a.shape(1) != 48 || state_a.shape(2) != 128 ||
-        state_a.shape(3) != 128) {
+        state_a.shape(2) != 128 || state_a.shape(3) != 128) {
       return false;
     }
     const int num_lanes = state_a.shape(0);
+    const int Hv = state_a.shape(1);
     if (cin_a.ndim() != 3 || cin_a.shape(0) != num_lanes ||
-        cin_a.shape(1) < 1 || cin_a.shape(1) > 7 || cin_a.shape(2) != 10240) {
+        cin_a.shape(1) < 1 || cin_a.shape(1) > 7) {
       return false;
     }
-    if (pqkv_a.ndim() != 2 || pqkv_a.shape(0) < 1 || pqkv_a.shape(1) != 10240) {
+    const int W = cin_a.shape(2);
+    int Hk = 0;
+    if (!infer_gdn_heads(W, Hv, Hk)) {
+      return false;
+    }
+    if (pqkv_a.ndim() != 2 || pqkv_a.shape(0) < 1 || pqkv_a.shape(1) != W) {
       return false;
     }
     const int p_tot = pqkv_a.shape(0);
-    if (pk_a.shape() != Shape{p_tot, 16, 128} ||
-        pv_a.shape() != Shape{p_tot, 48, 128} ||
-        pg_a.shape() != Shape{p_tot, 48} ||
-        pb_a.shape() != Shape{p_tot, 48} ||
+    if (pk_a.shape() != Shape{p_tot, Hk, 128} ||
+        pv_a.shape() != Shape{p_tot, Hv, 128} ||
+        pg_a.shape() != Shape{p_tot, Hv} ||
+        pb_a.shape() != Shape{p_tot, Hv} ||
         proff_a.shape() != Shape{num_lanes + 1} ||
         pkeep_a.shape() != Shape{num_lanes}) {
       return false;
@@ -1321,7 +1410,7 @@ extern "C" bool mlx_qwen4_gdn_replay_settle_cuda(
     auto res = array::make_arrays(
         {state_shape, conv_shape},
         {float32, bfloat16},
-        std::make_shared<Qwen4GdnReplaySettleCuda>(stream, tiled_heads),
+        std::make_shared<Qwen4GdnReplaySettleCuda>(stream, tiled_heads, Hk, Hv),
         std::move(inputs));
     auto s_out = std::make_unique<array>(std::move(res[0]));
     auto c_out = std::make_unique<array>(std::move(res[1]));

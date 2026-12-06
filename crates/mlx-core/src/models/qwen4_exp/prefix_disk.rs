@@ -979,6 +979,11 @@ fn fingerprint_with_gpu_cores(
         b"qwen4-prefix-v5".to_vec(),
         checkpoint.as_bytes().to_vec(),
     ];
+    if super::cuda_qwen4_fast_enabled() {
+        // Bind CUDA fast-path execution math (grouped K-quant & NVFP4 kernels)
+        // without invalidating macOS Metal's `qwen4-prefix-v5` caches.
+        parts.push(b"cuda-fast-v2".to_vec());
+    }
     if let Some(vision) = vision_identity {
         parts.push(b"vision".to_vec());
         parts.push(vision.as_bytes().to_vec());

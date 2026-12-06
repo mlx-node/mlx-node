@@ -328,7 +328,7 @@ impl Decoder {
     pub fn prefill_prompt(&mut self, tokens: &[u32]) -> Result<MxArray> {
         let _cuda_graphs_guard = Self::cuda_prefill_graphs_guard(tokens.len() > 16);
         self.pre_reserve_flat_kv_for_prefill(tokens.len())?;
-        let prev_capture = self.set_capture_chunk_hidden(false);
+        let prev_capture = self.set_capture_chunk_hidden(ChunkHiddenCapture::Off);
         let result = (|| -> Result<MxArray> {
             if let Some(limit) = self.group_limit(self.history.len(), tokens.len()) {
                 let (windows, tail) = self.group_windows(tokens);
@@ -1097,24 +1097,37 @@ impl Decoder {
                 return Ok(out);
             }
         }
-        let capture_views = keep_hidden_views && self.capture_chunk_hidden;
-        let logits = if !capture_views && !project_logits && self.verification.is_none() {
-            // Intermediate prefill chunk without MTP/views/logits: skip slicing
-            // thousands of token views into `last_chunk_hidden` and skip `output_hc`.
-            self.last_chunk_hidden.clear();
+        let capture_mode = if keep_hidden_views {
+            self.capture_chunk_hidden
+        } else {
+            ChunkHiddenCapture::Off
+        };
+        let capture_views = capture_mode != ChunkHiddenCapture::Off;
+        let logits = if !project_logits
+            && self.verification.is_none()
+            && (!capture_views || capture_mode == ChunkHiddenCapture::ContiguousWindow)
+        {
+            // Intermediate prefill chunk without per-row views or logits: skip
+            // slicing thousands of token views and skip `output_hc`. When
+            // `ContiguousWindow` is active (paged MTP tracking), keep the single
+            // contiguous `[1, T, 4H]` window directly for `observe_mtp_window`.
             if let Some(window) = final_window {
+                if capture_mode == ChunkHiddenCapture::ContiguousWindow {
+                    self.last_chunk_hidden = vec![window.clone()];
+                } else {
+                    self.last_chunk_hidden.clear();
+                }
                 window
             } else {
+                self.last_chunk_hidden.clear();
                 hidden
                     .pop()
                     .ok_or_else(|| Error::from_reason("Qwen4 prefill produced no hidden rows"))?
             }
         } else {
             let last_hidden = if let Some(window) = final_window {
-                if self.verification.is_some() || capture_views {
-                    // Only public/MTP/verification frontier capture needs token views.
-                    // Keep one matrix across layer boundaries instead of rebuilding it
-                    // twice per layer from thousands of token-sized lazy array objects.
+                if self.verification.is_some() || capture_mode == ChunkHiddenCapture::PerRow {
+                    // Only public/verification frontier capture needs per-row views.
                     hidden = (0..last_tokens.len())
                         .map(|j| window.slice_axis(1, j as i64, j as i64 + 1))
                         .collect::<Result<Vec<_>>>()?;
@@ -1130,14 +1143,15 @@ impl Decoder {
                     self.last_chunk_hidden = hidden;
                     last
                 } else {
-                    // Non-MTP prefill: skip building up to 1,024 unused per-row
-                    // `slice_axis` lazy arrays; slice only the final row for the
-                    // output hyper-connection / logits head.
                     let n = last_tokens.len() as i64;
                     if n <= 0 {
                         return Err(Error::from_reason("Qwen4 prefill produced no hidden rows"));
                     }
-                    self.last_chunk_hidden.clear();
+                    if capture_mode == ChunkHiddenCapture::ContiguousWindow {
+                        self.last_chunk_hidden = vec![window.clone()];
+                    } else {
+                        self.last_chunk_hidden.clear();
+                    }
                     window.slice_axis(1, n - 1, n)?
                 }
             } else {
@@ -1175,6 +1189,9 @@ impl Decoder {
                 Vec::new()
             };
             let mut completed = vec![&logits];
+            if capture_mode == ChunkHiddenCapture::ContiguousWindow && project_logits {
+                completed.extend(self.last_chunk_hidden.iter());
+            }
             if super::super::cuda_qwen4_fast_enabled() {
                 completed.extend(self.pending_state_arrays());
                 completed.extend(pool_writes.iter());
@@ -1442,30 +1459,52 @@ impl Decoder {
             let final_window = run.streams.last().cloned().ok_or_else(|| {
                 Error::from_reason("Qwen4 resumable prefill lost its final residual stream")
             })?;
-            let last_hidden = if decoder.capture_chunk_hidden {
-                let hidden = (0..run.tokens.len())
-                    .map(|j| final_window.slice_axis(1, j as i64, j as i64 + 1))
-                    .collect::<Result<Vec<_>>>()?;
-                let last = hidden
-                    .last()
-                    .ok_or_else(|| Error::from_reason("Qwen4 prefill produced no hidden rows"))?
-                    .clone();
-                decoder.last_chunk_hidden = hidden;
-                last
-            } else {
-                let n = run.tokens.len() as i64;
-                if n <= 0 {
-                    return Err(Error::from_reason("Qwen4 prefill produced no hidden rows"));
+            let logits = if !run.project_logits
+                && decoder.capture_chunk_hidden != ChunkHiddenCapture::PerRow
+            {
+                if decoder.capture_chunk_hidden == ChunkHiddenCapture::ContiguousWindow {
+                    decoder.last_chunk_hidden = vec![final_window.clone()];
+                } else {
+                    decoder.last_chunk_hidden.clear();
                 }
-                decoder.last_chunk_hidden.clear();
-                final_window.slice_axis(1, n - 1, n)?
-            };
-            let (mixed, _) =
-                decoder.hyper(&last_hidden, "hyper_connection_mixer", "output_hc", false)?;
-            let logits = if run.project_logits {
-                decoder.linear(&mixed, "lm_head.weight", "output.weight")?
+                final_window
             } else {
-                mixed
+                let last_hidden = match decoder.capture_chunk_hidden {
+                    ChunkHiddenCapture::PerRow => {
+                        let hidden = (0..run.tokens.len())
+                            .map(|j| final_window.slice_axis(1, j as i64, j as i64 + 1))
+                            .collect::<Result<Vec<_>>>()?;
+                        let last = hidden
+                            .last()
+                            .ok_or_else(|| {
+                                Error::from_reason("Qwen4 prefill produced no hidden rows")
+                            })?
+                            .clone();
+                        decoder.last_chunk_hidden = hidden;
+                        last
+                    }
+                    ChunkHiddenCapture::ContiguousWindow | ChunkHiddenCapture::Off => {
+                        let n = run.tokens.len() as i64;
+                        if n <= 0 {
+                            return Err(Error::from_reason(
+                                "Qwen4 prefill produced no hidden rows",
+                            ));
+                        }
+                        if decoder.capture_chunk_hidden == ChunkHiddenCapture::ContiguousWindow {
+                            decoder.last_chunk_hidden = vec![final_window.clone()];
+                        } else {
+                            decoder.last_chunk_hidden.clear();
+                        }
+                        final_window.slice_axis(1, n - 1, n)?
+                    }
+                };
+                let (mixed, _) =
+                    decoder.hyper(&last_hidden, "hyper_connection_mixer", "output_hc", false)?;
+                if run.project_logits {
+                    decoder.linear(&mixed, "lm_head.weight", "output.weight")?
+                } else {
+                    mixed
+                }
             };
             let pool_writes = if super::super::cuda_qwen4_fast_enabled() {
                 decoder
@@ -1477,6 +1516,11 @@ impl Decoder {
                 Vec::new()
             };
             let mut completed = vec![&logits];
+            if decoder.capture_chunk_hidden == ChunkHiddenCapture::ContiguousWindow
+                && run.project_logits
+            {
+                completed.extend(decoder.last_chunk_hidden.iter());
+            }
             if super::super::cuda_qwen4_fast_enabled() {
                 completed.extend(decoder.pending_state_arrays());
                 completed.extend(pool_writes.iter());

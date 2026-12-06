@@ -139,7 +139,7 @@ describe('offeredOnHost', () => {
     expect(offeredOnHost({ platforms: ['darwin'] }, host(128))).toBe(true);
   });
 
-  it('offers Qwen4-35B-A3B on darwin from 32 GiB only, Qwen3.8-Flash-Next and Hy4-flash on darwin from 96 GiB, and requires >=96 GiB CUDA GPU for Hy4-flash on win32/linux', () => {
+  it('offers Qwen4-35B-A3B across darwin/win32/linux from 32 GiB, Qwen3.8-Flash-Next and Hy4-flash on darwin from 96 GiB, and requires >=96 GiB CUDA GPU for Hy4-flash on win32/linux', () => {
     const qwen4 = MODEL_CATALOG.find((item) => item.label === 'Qwen4-35B-A3B')!;
     expect(offeredOnHost(qwen4, undefined)).toBe(false);
     expect(offeredOnHost(qwen4, host(24, 'darwin'))).toBe(false);
@@ -167,9 +167,12 @@ describe('offeredOnHost', () => {
       ['win32', winSpark],
       ['linux', linuxSpark],
     ] as const) {
-      // Qwen4-35B-A3B is macOS-only: never offered on Windows/Linux (even on DGX/RTX Spark CUDA hosts).
-      expect(offeredOnHost(qwen4, host(128, platform, sparkGpu)), `${platform} spark qwen4`).toBe(false);
-      expect(offeredOnHost(qwen4, host(128, platform)), `${platform} qwen4`).toBe(false);
+      // Qwen4-35B-A3B requires >=32 GiB RAM and >=32 GiB CUDA GPU on Windows/Linux (fails closed on CPU-only / 24 GiB / unknown GPU).
+      expect(offeredOnHost(qwen4, host(24, platform, sparkGpu)), `${platform} 24 GiB RAM qwen4`).toBe(false);
+      expect(offeredOnHost(qwen4, host(32, platform, sparkGpu)), `${platform} 32 GiB spark qwen4`).toBe(true);
+      expect(offeredOnHost(qwen4, host(128, platform, discrete24g)), `${platform} 24 GiB CUDA qwen4`).toBe(false);
+      expect(offeredOnHost(qwen4, host(128, platform, cpuOnly128g)), `${platform} CPU-only qwen4`).toBe(false);
+      expect(offeredOnHost(qwen4, host(128, platform)), `${platform} qwen4 no gpu`).toBe(false);
       // Spark host with >=96 GiB RAM and >=96 GiB CUDA pool -> offered.
       expect(offeredOnHost(hy4, host(128, platform, sparkGpu)), `${platform} spark`).toBe(true);
       expect(offeredOnHost(hy4, host(64, platform, sparkGpu)), `${platform} 64 GiB RAM`).toBe(false);
@@ -273,16 +276,34 @@ describe('offeredOnHost', () => {
         expect(offered.find((i) => i.label === 'Inkling-2-Mini')?.isDefault, `${gib} GiB`).toBeUndefined();
       }
 
-      // 24 GiB darwin, linux Spark, win32 Spark, and failed /host (undefined): Inkling-2-Mini promoted to default.
-      const winSpark: HostGpuInfo = { backend: 'cuda', totalMemoryBytes: 102 * GIB };
-      const linuxSpark: HostGpuInfo = { backend: 'cuda', totalMemoryBytes: 128 * GIB };
-      for (const [label, targetHost] of [
-        ['24 GiB darwin', host(24, 'darwin')],
-        ['linux Spark', host(128, 'linux', linuxSpark)],
-        ['win32 Spark', host(128, 'win32', winSpark)],
-        ['failed /host', undefined],
+      // Spark (linux/win32 unified CUDA >=32 GiB): Qwen4-35B-A3B stays default with NVFP4 promoted first.
+      const winSpark: HostGpuInfo = { backend: 'cuda', totalMemoryBytes: 102 * GIB, isUnifiedMemory: true };
+      const linuxSpark: HostGpuInfo = { backend: 'cuda', totalMemoryBytes: 128 * GIB, isUnifiedMemory: true };
+      for (const [platform, sparkGpu] of [
+        ['linux', linuxSpark],
+        ['win32', winSpark],
       ] as const) {
-        const offered = catalogItemsForHost(darwinItems, targetHost);
+        const offered = catalogItemsForHost(catalogWithState(modelsDir, platform), host(128, platform, sparkGpu));
+        expect(offered[0]!.label, `${platform} spark`).toBe('Qwen4-35B-A3B');
+        expect(offered[0]!.isDefault, `${platform} spark`).toBe(true);
+        expect(
+          offered[0]!.builds.map((b) => b.id),
+          `${platform} spark`,
+        ).toEqual(['NVFP4', 'UD-Q6_K', 'UD-Q4_K_XL']);
+        expect(offered.find((i) => i.label === 'Inkling-2-Mini')?.isDefault, `${platform} spark`).toBeUndefined();
+      }
+
+      // 24 GiB darwin, <32 GiB CUDA, CPU-only, missing GPU on non-darwin, and failed /host (undefined): Inkling-2-Mini promoted to default.
+      const discrete24g: HostGpuInfo = { backend: 'cuda', totalMemoryBytes: 24 * GIB, isUnifiedMemory: false };
+      const cpuOnly128g: HostGpuInfo = { backend: 'cpu', totalMemoryBytes: 128 * GIB };
+      for (const [label, platformItems, targetHost] of [
+        ['24 GiB darwin', darwinItems, host(24, 'darwin')],
+        ['linux 24 GiB CUDA', catalogWithState(modelsDir, 'linux'), host(128, 'linux', discrete24g)],
+        ['win32 CPU-only', catalogWithState(modelsDir, 'win32'), host(128, 'win32', cpuOnly128g)],
+        ['linux missing GPU', catalogWithState(modelsDir, 'linux'), host(128, 'linux')],
+        ['failed /host', darwinItems, undefined],
+      ] as const) {
+        const offered = catalogItemsForHost(platformItems, targetHost);
         const chatOffered = offered.filter((i) => i.category !== 'systemone');
         expect(
           chatOffered.map((i) => i.label),
@@ -307,6 +328,64 @@ describe('offeredOnHost', () => {
     } finally {
       rmSync(modelsDir, { recursive: true, force: true });
     }
+  });
+
+  it('stably promotes preferOnUnifiedCuda builds via catalogItemForHost only on non-darwin unified-memory CUDA hosts', () => {
+    const makeBuild = (id: string, slug: string, preferOnUnifiedCuda?: boolean): CatalogBuildItem => ({
+      id,
+      hfRepo: 'org/model',
+      sizeGb: 10,
+      source: 'GGUF',
+      minGpuMemoryGb: 32,
+      ...(preferOnUnifiedCuda ? { preferOnUnifiedCuda: true } : {}),
+      slug,
+      installed: false,
+      present: false,
+      heldBy: null,
+      blockedByForeignDir: false,
+      blocker: null,
+      localRevision: null,
+      localAssetsRepo: null,
+      localAssetsRevision: null,
+      located: null,
+      listed: false,
+    });
+    const entry: CatalogItem = {
+      label: 'Qwen4-35B-A3B',
+      description: 'test',
+      builds: [
+        makeBuild('UD-Q6_K', 'qwen4-35b-a3b-gguf-ud-q6_k'),
+        makeBuild('UD-Q4_K_XL', 'qwen4-35b-a3b-gguf'),
+        makeBuild('NVFP4', 'qwen4-35b-a3b-nvfp4', true),
+      ],
+    };
+
+    for (const platform of ['win32', 'linux'] as const) {
+      const sparkHost = host(128, platform, { backend: 'cuda', totalMemoryBytes: 128 * GIB, isUnifiedMemory: true });
+      const discreteHost = host(128, platform, { backend: 'cuda', totalMemoryBytes: 48 * GIB, isUnifiedMemory: false });
+      const legacyCudaHost = host(128, platform, { backend: 'cuda', totalMemoryBytes: 48 * GIB });
+
+      const onSpark = catalogItemForHost(entry, sparkHost);
+      expect(
+        onSpark?.builds.map((b) => b.id),
+        `${platform} spark`,
+      ).toEqual(['NVFP4', 'UD-Q6_K', 'UD-Q4_K_XL']);
+      expect(onboardingBuild(onSpark!, []).id, `${platform} spark default`).toBe('NVFP4');
+
+      const onDiscrete = catalogItemForHost(entry, discreteHost);
+      expect(onDiscrete, `${platform} discrete preserves identity`).toBe(entry);
+      expect(
+        onDiscrete?.builds.map((b) => b.id),
+        `${platform} discrete`,
+      ).toEqual(['UD-Q6_K', 'UD-Q4_K_XL', 'NVFP4']);
+
+      const onLegacy = catalogItemForHost(entry, legacyCudaHost);
+      expect(onLegacy, `${platform} legacy preserves identity`).toBe(entry);
+    }
+
+    // Never promotes on darwin even if a synthetic payload sets gpu.isUnifiedMemory.
+    const darwinHost = host(128, 'darwin', { backend: 'cuda', totalMemoryBytes: 128 * GIB, isUnifiedMemory: true });
+    expect(catalogItemForHost(entry, darwinHost)).toBe(entry);
   });
 });
 
@@ -408,8 +487,16 @@ describe('catalogWithState filters platform-specific builds to match catalogTarg
       const GIB = 2 ** 30;
       const cases: Array<[NodeJS.Platform, string[], HostGpuInfo | undefined]> = [
         ['darwin', ['Q4_K_M'], undefined],
-        ['win32', ['SPARK-4Bit', 'SPARK-4Bit-Fast'], { backend: 'cuda', totalMemoryBytes: 102 * GIB }],
-        ['linux', ['SPARK-4Bit', 'SPARK-4Bit-Fast'], { backend: 'cuda', totalMemoryBytes: 128 * GIB }],
+        [
+          'win32',
+          ['SPARK-4Bit', 'SPARK-4Bit-Fast'],
+          { backend: 'cuda', totalMemoryBytes: 102 * GIB, isUnifiedMemory: true },
+        ],
+        [
+          'linux',
+          ['SPARK-4Bit', 'SPARK-4Bit-Fast'],
+          { backend: 'cuda', totalMemoryBytes: 128 * GIB, isUnifiedMemory: true },
+        ],
       ];
       for (const [platform, expectedIds, gpu] of cases) {
         const items = catalogWithState(modelsDir, platform);
@@ -434,42 +521,100 @@ describe('catalogWithState filters platform-specific builds to match catalogTarg
         };
         const qwen4Item = items.find((item) => item.label === 'Qwen4-35B-A3B');
         const inklingItem = items.find((item) => item.label === 'Inkling-2-Mini')!;
+        expect(qwen4Item, `${platform} includes Qwen4-35B-A3B`).toBeDefined();
+        expect(qwen4Item!.isDefault, `${platform} Qwen4 default`).toBe(true);
+        expect(inklingItem.isDefault, `${platform} Inkling not default`).toBeUndefined();
+        expect(offeredOnHost(qwen4Item!, supportedHost), `${platform} qwen4`).toBe(true);
+        expect(qwen4Item!.draft).toMatchObject({
+          label: 'Qwen4-35B-A3B DFlash2',
+          hfRepo: 'RadixArk/Qwen4-35B-A3B-Dflash2',
+          sizeGb: 0.79,
+          autoInstall: true,
+          slug: 'qwen4-35b-a3b-dflash2',
+          present: false,
+          installed: false,
+        });
+        expect(catalogTargetForSlug('qwen4-35b-a3b-dflash2', platform)?.repo).toBe('RadixArk/Qwen4-35B-A3B-Dflash2');
         if (platform === 'darwin') {
-          expect(qwen4Item).toBeDefined();
-          expect(qwen4Item!.isDefault).toBe(true);
-          expect(inklingItem.isDefault).toBeUndefined();
-          expect(qwen4Item!.builds.map((b) => [b.id, b.slug, b.minMemoryGb])).toEqual([
-            ['UD-Q6_K', 'qwen4-35b-a3b-gguf-ud-q6_k', 64],
-            ['UD-Q4_K_XL', 'qwen4-35b-a3b-gguf', undefined],
+          expect(qwen4Item!.builds.map((b) => [b.id, b.slug, b.minMemoryGb, b.minGpuMemoryGb])).toEqual([
+            ['UD-Q6_K', 'qwen4-35b-a3b-gguf-ud-q6_k', 64, 32],
+            ['UD-Q4_K_XL', 'qwen4-35b-a3b-gguf', undefined, 32],
           ]);
-          expect(offeredOnHost(qwen4Item!, supportedHost), `${platform} qwen4`).toBe(true);
-          expect(qwen4Item!.draft).toMatchObject({
-            label: 'Qwen4-35B-A3B DFlash2',
-            hfRepo: 'RadixArk/Qwen4-35B-A3B-Dflash2',
-            sizeGb: 0.79,
-            autoInstall: true,
-            slug: 'qwen4-35b-a3b-dflash2',
-            present: false,
-            installed: false,
-          });
-          expect(catalogTargetForSlug('qwen4-35b-a3b-dflash2', 'darwin')?.repo).toBe('RadixArk/Qwen4-35B-A3B-Dflash2');
+          expect(qwen4Item!.builds.map((b) => b.preferOnUnifiedCuda)).toEqual([undefined, undefined]);
+          expect(catalogTargetForSlug('qwen4-35b-a3b-gguf-ud-q6_k', 'darwin')?.repo).toBe('unsloth/Qwen4-35B-A3B-GGUF');
+          expect(catalogTargetForSlug('qwen4-35b-a3b-nvfp4', 'darwin')).toBeUndefined();
+          expect(catalogItemForHost(qwen4Item!, supportedHost)?.builds.map((b) => b.id)).toEqual([
+            'UD-Q6_K',
+            'UD-Q4_K_XL',
+          ]);
         } else {
-          // Linux (DGX Spark) and Windows (RTX Spark) must never serialize Qwen4-35B-A3B, its builds, or its draft,
-          // and must promote Inkling-2-Mini as the platform default.
-          expect(qwen4Item, `${platform} omits Qwen4-35B-A3B`).toBeUndefined();
-          expect(inklingItem.isDefault, `${platform} promotes Inkling-2-Mini`).toBe(true);
           expect(
-            items.flatMap((i) => i.builds).map((b) => b.slug),
+            qwen4Item!.builds.map((b) => b.id),
             platform,
-          ).not.toContain('qwen4-35b-a3b-gguf-ud-q6_k');
+          ).toEqual(['UD-Q6_K', 'UD-Q4_K_XL', 'NVFP4']);
           expect(
-            items.flatMap((i) => i.builds).map((b) => b.slug),
+            qwen4Item!.builds.map((b) => b.minMemoryGb),
             platform,
-          ).not.toContain('qwen4-35b-a3b-gguf');
-          expect(items.map((i) => i.draft?.slug).filter(Boolean), platform).not.toContain('qwen4-35b-a3b-dflash2');
-          expect(catalogTargetForSlug('qwen4-35b-a3b-gguf-ud-q6_k', platform)).toBeUndefined();
-          expect(catalogTargetForSlug('qwen4-35b-a3b-gguf', platform)).toBeUndefined();
-          expect(catalogTargetForSlug('qwen4-35b-a3b-dflash2', platform)).toBeUndefined();
+          ).toEqual([64, undefined, undefined]);
+          expect(
+            qwen4Item!.builds.map((b) => b.minGpuMemoryGb),
+            platform,
+          ).toEqual([32, 32, 32]);
+          expect(
+            qwen4Item!.builds.map((b) => b.preferOnUnifiedCuda),
+            platform,
+          ).toEqual([undefined, undefined, true]);
+          expect(catalogTargetForSlug('qwen4-35b-a3b-gguf', platform)?.repo).toBe('unsloth/Qwen4-35B-A3B-GGUF');
+          expect(catalogTargetForSlug('qwen4-35b-a3b-gguf-ud-q6_k', platform)?.repo).toBe('unsloth/Qwen4-35B-A3B-GGUF');
+          expect(catalogTargetForSlug('qwen4-35b-a3b-nvfp4', platform)?.repo).toBe('RadixArk/Qwen4-35B-A3B-NVFP4');
+          // Spark (isUnifiedMemory: true) promotes NVFP4 to builds[0] while keeping UD-Q6_K and UD-Q4_K_XL selectable.
+          const sparkQwen4 = catalogItemForHost(qwen4Item!, supportedHost);
+          expect(
+            sparkQwen4?.builds.map((b) => b.id),
+            `${platform} spark build order`,
+          ).toEqual(['NVFP4', 'UD-Q6_K', 'UD-Q4_K_XL']);
+          expect(onboardingBuild(sparkQwen4!, []).id, `${platform} spark default`).toBe('NVFP4');
+          // Discrete CUDA (>=32 GiB, isUnifiedMemory: false) keeps UD-Q6_K first at >=64 GiB RAM.
+          const discreteQwen4 = catalogItemForHost(qwen4Item!, {
+            totalMemBytes: 128 * GIB,
+            diskFreeBytes: null,
+            platform,
+            gpu: { backend: 'cuda', totalMemoryBytes: 48 * GIB, isUnifiedMemory: false },
+          });
+          expect(
+            discreteQwen4?.builds.map((b) => b.id),
+            `${platform} discrete build order`,
+          ).toEqual(['UD-Q6_K', 'UD-Q4_K_XL', 'NVFP4']);
+          // On a 32 GiB RAM discrete CUDA host, UD-Q6_K is gated out by minMemoryGb: 64.
+          const discrete32Qwen4 = catalogItemForHost(qwen4Item!, {
+            totalMemBytes: 32 * GIB,
+            diskFreeBytes: null,
+            platform,
+            gpu: { backend: 'cuda', totalMemoryBytes: 32 * GIB, isUnifiedMemory: false },
+          });
+          expect(
+            discrete32Qwen4?.builds.map((b) => b.id),
+            `${platform} discrete 32 GiB RAM build order`,
+          ).toEqual(['UD-Q4_K_XL', 'NVFP4']);
+          // On a 24 GiB discrete CUDA host or CPU-only host, Qwen4-35B-A3B is not offered at all (all builds need >=32 GiB CUDA).
+          expect(
+            catalogItemForHost(qwen4Item!, {
+              totalMemBytes: 128 * GIB,
+              diskFreeBytes: null,
+              platform,
+              gpu: { backend: 'cuda', totalMemoryBytes: 24 * GIB },
+            }),
+            `${platform} 24 GiB CUDA qwen4`,
+          ).toBeUndefined();
+          expect(
+            catalogItemForHost(qwen4Item!, {
+              totalMemBytes: 128 * GIB,
+              diskFreeBytes: null,
+              platform,
+              gpu: { backend: 'cpu', totalMemoryBytes: 128 * GIB },
+            }),
+            `${platform} CPU-only qwen4`,
+          ).toBeUndefined();
           // Qwen3.8-Flash-Next remains eligible on Linux/Windows.
           const flashNext = items.find((item) => item.label === 'Qwen3.8-Flash-Next');
           expect(flashNext, `${platform} keeps Qwen3.8-Flash-Next`).toBeDefined();
@@ -673,15 +818,27 @@ describe('catalogWithState filters platform-specific builds to match catalogTarg
     }
   });
 
-  it('never returns Qwen4-35B-A3B, its blockers, or Chat picker recommendations on linux/win32 while keeping Flash-Next', () => {
-    const modelsDir = mkdtempSync(join(tmpdir(), 'mlx-dashboard-linux-no-qwen4-'));
+  it('exposes Qwen4-35B-A3B, its NVFP4 build on linux/win32, blockers, and Chat picker recommendations across platforms', () => {
+    const modelsDir = mkdtempSync(join(tmpdir(), 'mlx-dashboard-qwen4-platforms-'));
     try {
       mkdirSync(join(modelsDir, 'qwen4-35b-a3b-gguf'), { recursive: true });
+      mkdirSync(join(modelsDir, 'qwen4-35b-a3b-gguf-ud-q6_k'), { recursive: true });
+      mkdirSync(join(modelsDir, 'qwen4-35b-a3b-nvfp4'), { recursive: true });
       mkdirSync(join(modelsDir, 'qwen4-35b-a3b-dflash2'), { recursive: true });
-      const qwen4Model = {
+      const qwen4GgufModel = {
         name: 'Qwen4-35B-A3B-UD-Q4_K_XL',
         base: 'Qwen4-35B-A3B',
         path: join(modelsDir, 'qwen4-35b-a3b-gguf', 'UD-Q4_K_XL', 'Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf'),
+      };
+      const qwen4Q6Model = {
+        name: 'Qwen4-35B-A3B-UD-Q6_K',
+        base: 'Qwen4-35B-A3B',
+        path: join(modelsDir, 'qwen4-35b-a3b-gguf-ud-q6_k', 'UD-Q6_K', 'Qwen4-35B-A3B-UD-Q6_K-00001-of-00002.gguf'),
+      };
+      const qwen4Nvfp4Model = {
+        name: 'qwen4-35b-a3b-nvfp4',
+        base: 'qwen4-35b-a3b',
+        path: join(modelsDir, 'qwen4-35b-a3b-nvfp4'),
       };
       const flashNextModel = {
         name: 'Qwen3.8-Flash-Next-UD-Q4_K_XL',
@@ -694,22 +851,33 @@ describe('catalogWithState filters platform-specific builds to match catalogTarg
         ),
       };
 
-      expect(recommendedCatalogMeta(qwen4Model, 'darwin')?.recommended).toBe(true);
+      expect(recommendedCatalogMeta(qwen4GgufModel, 'darwin')?.recommended).toBe(true);
+      expect(recommendedCatalogMeta(qwen4Q6Model, 'darwin')?.recommended).toBe(true);
       expect(recommendedCatalogMeta(flashNextModel, 'darwin')?.recommended).toBe(true);
+      expect(catalogBlocker(modelsDir, 'qwen4-35b-a3b-gguf-ud-q6_k', 'darwin')).not.toBeNull();
+      expect(catalogBlocker(modelsDir, 'qwen4-35b-a3b-nvfp4', 'darwin')).toBeNull();
 
       for (const platform of ['linux', 'win32'] as const) {
         const items = catalogWithState(modelsDir, platform);
+        const qwen4 = items.find((item) => item.label === 'Qwen4-35B-A3B');
+        expect(qwen4, platform).toBeDefined();
         expect(
-          items.find((item) => item.label === 'Qwen4-35B-A3B'),
+          qwen4!.builds.map((b) => b.slug),
           platform,
-        ).toBeUndefined();
+        ).toEqual(['qwen4-35b-a3b-gguf-ud-q6_k', 'qwen4-35b-a3b-gguf', 'qwen4-35b-a3b-nvfp4']);
         expect(
           items.find((item) => item.label === 'Qwen3.8-Flash-Next'),
           platform,
         ).toBeDefined();
-        expect(catalogBlocker(modelsDir, 'qwen4-35b-a3b-gguf', platform), platform).toBeNull();
-        expect(catalogBlocker(modelsDir, 'qwen4-35b-a3b-dflash2', platform), platform).toBeNull();
-        expect(recommendedCatalogMeta(qwen4Model, platform), `${platform} qwen4 rec`).toBeUndefined();
+        expect(catalogBlocker(modelsDir, 'qwen4-35b-a3b-gguf', platform), platform).not.toBeNull();
+        expect(catalogBlocker(modelsDir, 'qwen4-35b-a3b-gguf-ud-q6_k', platform), platform).not.toBeNull();
+        expect(catalogBlocker(modelsDir, 'qwen4-35b-a3b-nvfp4', platform), platform).not.toBeNull();
+        expect(catalogBlocker(modelsDir, 'qwen4-35b-a3b-dflash2', platform), platform).not.toBeNull();
+        expect(recommendedCatalogMeta(qwen4GgufModel, platform)?.recommended, `${platform} qwen4 gguf rec`).toBe(true);
+        expect(recommendedCatalogMeta(qwen4Q6Model, platform)?.recommended, `${platform} qwen4 q6 rec`).toBe(true);
+        expect(recommendedCatalogMeta(qwen4Nvfp4Model, platform)?.recommended, `${platform} qwen4 nvfp4 rec`).toBe(
+          true,
+        );
         expect(recommendedCatalogMeta(flashNextModel, platform)?.recommended, `${platform} flash rec`).toBe(true);
       }
     } finally {

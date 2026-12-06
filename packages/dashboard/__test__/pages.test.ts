@@ -68,7 +68,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vite-plus/test';
 
-import { catalogBuildSlug, MODEL_CATALOG } from '../../agent/src/catalog.js';
+import { MODEL_CATALOG } from '../../agent/src/catalog.js';
 import type { ApiResponse } from '../src/api/errors.js';
 import { catalogWithState } from '../src/catalog.js';
 import type { DownloadEvent } from '../src/download.js';
@@ -4508,49 +4508,66 @@ describe('Models page — the Install affordance', () => {
       expect(posts(failCalls, '/downloads')).toEqual([{ slug: SLUG }]);
     });
 
-    it('renders the darwin-only Qwen4-35B-A3B download card with its autoInstall DFlash2 add-on and omits it on linux', async () => {
+    it('renders the Qwen4-35B-A3B download card with UD-Q6_K/UD-Q4_K_XL on darwin, discrete CUDA, and NVFP4 default on Spark', async () => {
       const qwen4Entry = MODEL_CATALOG.find((item) => item.label === 'Qwen4-35B-A3B')!;
+      const qwen4Q6Build = qwen4Entry.builds.find((b) => b.id === 'UD-Q6_K')!;
+      const qwen4GgufBuild = qwen4Entry.builds.find((b) => b.id === 'UD-Q4_K_XL')!;
+      const qwen4Nvfp4Build = qwen4Entry.builds.find((b) => b.id === 'NVFP4')!;
       const qwen4Draft = qwen4Entry.draft!;
-      const qwen4Item: CatalogItem = {
+      const makeBuildItem = (build: typeof qwen4GgufBuild, slug: string) => ({
+        id: build.id,
+        hfRepo: build.hfRepo,
+        sizeGb: build.sizeGb,
+        source: build.source,
+        ...(build.note !== undefined ? { note: build.note } : {}),
+        included: build.included,
+        ...(build.minMemoryGb !== undefined ? { minMemoryGb: build.minMemoryGb } : {}),
+        ...(build.minGpuMemoryGb !== undefined ? { minGpuMemoryGb: build.minGpuMemoryGb } : {}),
+        ...(build.preferOnUnifiedCuda ? { preferOnUnifiedCuda: true } : {}),
+        ...(build.assetsRepo !== undefined ? { assetsRepo: build.assetsRepo } : {}),
+        slug,
+        installed: false,
+        present: false,
+        heldBy: null,
+        blockedByForeignDir: false,
+        blocker: null,
+        localRevision: null,
+        localAssetsRepo: null,
+        localAssetsRevision: null,
+        located: null,
+        listed: false,
+      });
+      const qwen4DraftItem = {
+        label: qwen4Draft.label,
+        hfRepo: qwen4Draft.hfRepo,
+        sizeGb: qwen4Draft.sizeGb,
+        autoInstall: qwen4Draft.autoInstall,
+        slug: 'qwen4-35b-a3b-dflash2',
+        installed: false,
+        present: false,
+        blockedByForeignDir: false,
+        blocker: null,
+        localRevision: null,
+      };
+      const darwinQwen4Item: CatalogItem = {
         label: qwen4Entry.label,
         description: qwen4Entry.description,
         category: 'chat',
         isDefault: qwen4Entry.isDefault,
         minMemoryGb: qwen4Entry.minMemoryGb,
-        platforms: qwen4Entry.platforms,
-        builds: qwen4Entry.builds.map((build) => ({
-          id: build.id,
-          hfRepo: build.hfRepo,
-          sizeGb: build.sizeGb,
-          source: build.source,
-          ...(build.note !== undefined ? { note: build.note } : {}),
-          ...(build.included !== undefined ? { included: build.included } : {}),
-          ...(build.minMemoryGb !== undefined ? { minMemoryGb: build.minMemoryGb } : {}),
-          assetsRepo: build.assetsRepo,
-          slug: catalogBuildSlug(build, 'darwin'),
-          installed: false,
-          present: false,
-          heldBy: null,
-          blockedByForeignDir: false,
-          blocker: null,
-          localRevision: null,
-          localAssetsRepo: null,
-          localAssetsRevision: null,
-          located: null,
-          listed: false,
-        })),
-        draft: {
-          label: qwen4Draft.label,
-          hfRepo: qwen4Draft.hfRepo,
-          sizeGb: qwen4Draft.sizeGb,
-          autoInstall: qwen4Draft.autoInstall,
-          slug: 'qwen4-35b-a3b-dflash2',
-          installed: false,
-          present: false,
-          blockedByForeignDir: false,
-          blocker: null,
-          localRevision: null,
-        },
+        builds: [
+          makeBuildItem(qwen4Q6Build, 'qwen4-35b-a3b-gguf-ud-q6_k'),
+          makeBuildItem(qwen4GgufBuild, 'qwen4-35b-a3b-gguf'),
+        ],
+        draft: qwen4DraftItem,
+      };
+      const linuxQwen4Item: CatalogItem = {
+        ...darwinQwen4Item,
+        builds: [
+          makeBuildItem(qwen4Q6Build, 'qwen4-35b-a3b-gguf-ud-q6_k'),
+          makeBuildItem(qwen4GgufBuild, 'qwen4-35b-a3b-gguf'),
+          makeBuildItem(qwen4Nvfp4Build, 'qwen4-35b-a3b-nvfp4'),
+        ],
       };
 
       let seq = 0;
@@ -4558,7 +4575,7 @@ describe('Models page — the Install affordance', () => {
         {
           '/models': { models: [], companions: [], warnings: [], dir: '/models' },
           '/host': { totalMemBytes: 64 * 1024 ** 3, diskFreeBytes: null, platform: 'darwin' },
-          '/catalog': { items: [qwen4Item] },
+          '/catalog': { items: [darwinQwen4Item] },
           '/catalog/updates': { items: [] },
           '/downloads': { jobs: [] },
         },
@@ -4571,7 +4588,7 @@ describe('Models page — the Install affordance', () => {
             body: {
               id: `qwen4-job-${seq}`,
               slug,
-              repo: slug === 'qwen4-35b-a3b-dflash2' ? qwen4Draft.hfRepo : qwen4Entry.builds[0].hfRepo,
+              repo: slug === 'qwen4-35b-a3b-dflash2' ? qwen4Draft.hfRepo : qwen4Q6Build.hfRepo,
               kind: 'install',
             },
           };
@@ -4583,6 +4600,9 @@ describe('Models page — the Install affordance', () => {
       await settle();
       const card = mounted.container.querySelector('[data-model="qwen4-35b-a3b-gguf-ud-q6_k"]');
       expect(card).not.toBeNull();
+      expect(card!.textContent).toContain('UD-Q4_K_XL');
+      expect(card!.textContent).toContain('UD-Q6_K');
+      expect(card!.textContent).not.toContain('NVFP4');
       const companion = card!.querySelector('[role="group"][aria-label="Qwen4-35B-A3B DFlash2 add-on"]')!;
       expect(companion).not.toBeNull();
       expect(companion.textContent).toContain('Included');
@@ -4595,10 +4615,91 @@ describe('Models page — the Install affordance', () => {
         { slug: 'qwen4-35b-a3b-dflash2' },
       ]);
 
-      mounted!.unmount();
-      mounted = undefined;
-      restoreApi?.();
-      restoreApi = undefined;
+      const resetHost = () => {
+        mounted?.unmount();
+        mounted = undefined;
+        restoreApi?.();
+        restoreApi = undefined;
+      };
+      resetHost();
+
+      // Discrete CUDA (isUnifiedMemory: false, >=64 GiB RAM): UD-Q6_K remains default builds[0], UD-Q4_K_XL and NVFP4 are selectable.
+      serveJobs(
+        {
+          '/models': { models: [], companions: [], warnings: [], dir: '/models' },
+          '/host': {
+            totalMemBytes: 128 * 1024 ** 3,
+            diskFreeBytes: null,
+            platform: 'linux',
+            gpu: { backend: 'cuda', totalMemoryBytes: 48 * 1024 ** 3, isUnifiedMemory: false },
+          },
+          '/catalog': { items: [linuxQwen4Item] },
+          '/catalog/updates': { items: [] },
+          '/downloads': { jobs: [] },
+        },
+        () => ({ ok: false, status: 404, code: 'E_NOT_FOUND', message: 'no' }),
+      );
+      mounted = await renderPage(createElement(MemoryRouter, null, createElement(Models)), (text) =>
+        text.includes(qwen4Entry.label),
+      );
+      await settle();
+      const discreteCard = mounted.container.querySelector('[data-model="qwen4-35b-a3b-gguf-ud-q6_k"]');
+      expect(discreteCard).not.toBeNull();
+      expect(discreteCard!.getAttribute('data-build')).toBe('qwen4-35b-a3b-gguf-ud-q6_k');
+      expect(discreteCard!.textContent).toContain('UD-Q6_K');
+      expect(discreteCard!.textContent).toContain('UD-Q4_K_XL');
+      expect(discreteCard!.textContent).toContain('NVFP4');
+
+      resetHost();
+
+      // Unified-memory CUDA (DGX Spark / RTX Spark): NVFP4 is promoted to builds[0] and installed by default,
+      // while UD-Q4_K_XL and UD-Q6_K remain selectable.
+      const sparkCalls = serveJobs(
+        {
+          '/models': { models: [], companions: [], warnings: [], dir: '/models' },
+          '/host': {
+            totalMemBytes: 128 * 1024 ** 3,
+            diskFreeBytes: null,
+            platform: 'linux',
+            gpu: { backend: 'cuda', totalMemoryBytes: 128 * 1024 ** 3, isUnifiedMemory: true },
+          },
+          '/catalog': { items: [linuxQwen4Item] },
+          '/catalog/updates': { items: [] },
+          '/downloads': { jobs: [] },
+        },
+        (body) => {
+          const slug = (body as { slug: string }).slug;
+          seq += 1;
+          return {
+            ok: true,
+            status: 202,
+            body: {
+              id: `qwen4-job-${seq}`,
+              slug,
+              repo: slug === 'qwen4-35b-a3b-dflash2' ? qwen4Draft.hfRepo : qwen4Nvfp4Build.hfRepo,
+              kind: 'install',
+            },
+          };
+        },
+      );
+      mounted = await renderPage(createElement(MemoryRouter, null, createElement(Models)), (text) =>
+        text.includes(qwen4Entry.label),
+      );
+      await settle();
+      const sparkCard = mounted.container.querySelector('[data-model="qwen4-35b-a3b-nvfp4"]');
+      expect(sparkCard).not.toBeNull();
+      expect(sparkCard!.getAttribute('data-build')).toBe('qwen4-35b-a3b-nvfp4');
+      expect(sparkCard!.textContent).toContain('NVFP4');
+      expect(sparkCard!.textContent).toContain('UD-Q4_K_XL');
+      expect(sparkCard!.textContent).toContain('UD-Q6_K');
+      await act(async () => buttonNamed(sparkCard!, 'Install NVFP4').click());
+      await waitFor(() => openedStreams.includes('qwen4-job-3') && openedStreams.includes('qwen4-job-4'));
+      expect(posts(sparkCalls, '/downloads')).toEqual([
+        { slug: 'qwen4-35b-a3b-nvfp4' },
+        { slug: 'qwen4-35b-a3b-dflash2' },
+      ]);
+
+      resetHost();
 
       serveJobs(
         {
@@ -4607,9 +4708,9 @@ describe('Models page — the Install affordance', () => {
             totalMemBytes: 128 * 1024 ** 3,
             diskFreeBytes: null,
             platform: 'linux',
-            gpu: { backend: 'cuda', totalMemoryBytes: 128 * 1024 ** 3 },
+            gpu: { backend: 'cpu', totalMemoryBytes: 128 * 1024 ** 3 },
           },
-          '/catalog': { items: [qwen4Item] },
+          '/catalog': { items: [linuxQwen4Item] },
           '/catalog/updates': { items: [] },
           '/downloads': { jobs: [] },
         },
@@ -4621,6 +4722,7 @@ describe('Models page — the Install affordance', () => {
       await settle();
       expect(mounted.container.querySelector('[data-model="qwen4-35b-a3b-gguf-ud-q6_k"]')).toBeNull();
       expect(mounted.container.querySelector('[data-model="qwen4-35b-a3b-gguf"]')).toBeNull();
+      expect(mounted.container.querySelector('[data-model="qwen4-35b-a3b-nvfp4"]')).toBeNull();
     });
 
     it('gates Qwen4-35B-A3B UD-Q6_K at >=64 GiB and promotes Inkling-2-Mini to Default below 32 GiB on the Models page', async () => {

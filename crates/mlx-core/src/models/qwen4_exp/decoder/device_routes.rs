@@ -448,7 +448,8 @@ impl Decoder {
             && super::super::cuda_qwen4_fast_enabled()
             && self.weights.plan.direct
         {
-            return completed_layers == 1 || completed_layers == 24;
+            let mid = (self.config.num_hidden_layers / 2).max(2);
+            return completed_layers == 1 || completed_layers == mid;
         }
         // On Metal direct identity-ready decode (all weights GPU-resident and
         // DirectFill finished): submit early overlap flushes after Layer 0 and

@@ -184,6 +184,44 @@ pub fn lm_head_greedy_argmax(
     }
 }
 
+/// 2-stage zero-DRAM BF16-rounded GreedyArgmax LM head (`out_mode = 2`) returning
+/// `(argmax_ids: i32 [M], max_vals: f32 [M])`. Rounds each candidate logit to BF16
+/// before ranking so ties break bit-identically to materialized BF16 logits + `argmax`.
+#[allow(dead_code)]
+#[inline]
+pub fn lm_head_greedy_argmax_bf16(
+    x: &MxArray,
+    w: &MxArray,
+    scales: Option<&MxArray>,
+    weight_mode: LmHeadWeightMode,
+) -> Result<Option<(MxArray, MxArray)>> {
+    if !available() {
+        return Ok(None);
+    }
+    let s_ptr = scales.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
+    let mut out_idx: *mut sys::mlx_array = std::ptr::null_mut();
+    let mut out_val: *mut sys::mlx_array = std::ptr::null_mut();
+    let ok = unsafe {
+        sys::mlx_hy4_lm_head_cuda(
+            x.as_raw_ptr(),
+            w.as_raw_ptr(),
+            s_ptr,
+            weight_mode as i32,
+            2,
+            &mut out_idx,
+            &mut out_val,
+        )
+    };
+    if !ok || out_idx.is_null() || out_val.is_null() {
+        Ok(None)
+    } else {
+        Ok(Some((
+            MxArray::from_handle(out_idx, "hy4_lm_head_argmax_bf16_idx")?,
+            MxArray::from_handle(out_val, "hy4_lm_head_argmax_bf16_val")?,
+        )))
+    }
+}
+
 /// Grouped SymQ8 matmul for MLA `attn_k_b` (`[H, 512, 192]`) and `attn_v_b`
 /// (`[H, 256, 512]` with optional fused `* sigmoid(gate)`).
 #[inline]

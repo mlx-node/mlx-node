@@ -23,15 +23,16 @@ __device__ __forceinline__ float gdn_prep_tree_precise_sigmoid_f32(float x) {
   return (x < 0.0f) ? y : (1.0f - y);
 }
 
-// Tree-conv1d variant of fused Qwen3.5/3.8 GDN preparation:
+// Tree-conv1d variant of fused Qwen3.5/3.8/4 GDN preparation:
 // 4-tap depthwise conv1d indexed by conv_taps[token, 0..3] + SiLU + q|k|v split
 // + q/k RMS/L2 norm+scale + decay & beta gating + next conv history.
+// Supports arbitrary (Hk, Hv) with head_dim=128, W = (2*Hk + Hv) * 128.
 // For tap d in 0..3, src = conv_taps[token * 4 + d]:
 //   src < 0  -> history[3 + src, ch]  (-3 -> 0, -2 -> 1, -1 -> 2; < -3 -> 0.0)
 //   src >= 0 -> qkv[src, ch]
 // For a 1D chain (conv_taps[t] = [t-3, t-2, t-1, t]), bit-identical (0 ULP)
 // to mlx_gdn_prepare_cuda_kernel.
-// Grid: dim3(20, T, 1), Block: dim3(32, 4, 1)
+// Grid: dim3((2*Hk + Hv + 3) / 4, T, 1), Block: dim3(32, 4, 1)
 template <bool A_BF16, bool B_BF16, bool BETA_BF16>
 __global__ __launch_bounds__(128, 4) void mlx_gdn_prepare_tree_cuda_kernel(
     const nv_bfloat16* __restrict__ qkv,
@@ -49,16 +50,19 @@ __global__ __launch_bounds__(128, 4) void mlx_gdn_prepare_tree_cuda_kernel(
     void* __restrict__ beta_out,
     nv_bfloat16* __restrict__ next_history,
     int T,
+    int Hk,
+    int Hv,
     long long qkv_s1, long long qkv_s2,
     long long a_s1, long long a_s2,
     long long b_s1, long long b_s2,
     long long hist_s0, long long hist_s1,
     int mean_eps) {
-  constexpr int W = 10240;
+  const int num_vecs = 2 * Hk + Hv;
+  const int W = num_vecs * 128;
   const int lane = threadIdx.x;
-  const int vec = blockIdx.x * 4 + threadIdx.y; // 0..79
+  const int vec = blockIdx.x * 4 + threadIdx.y; // 0..num_vecs-1
   const int token = blockIdx.y;                 // 0..T-1
-  if (vec >= 80 || token >= T) {
+  if (vec >= num_vecs || token >= T) {
     return;
   }
 
@@ -107,32 +111,36 @@ __global__ __launch_bounds__(128, 4) void mlx_gdn_prepare_tree_cuda_kernel(
     }
   }
 
-  if (vec < 32) {
+  const int qk_stride = Hk * 128;
+  const int v_stride = Hv * 128;
+  if (vec < 2 * Hk) {
     const float sum_sq = gdn_prep_tree_warp_sum(squared);
     const float eps_term = mean_eps ? (128.0f * 1e-6f) : 1e-6f;
     const float divisor = sqrtf(sum_sq + eps_term);
     const nv_bfloat16 q_scale = __float2bfloat16(0.08838834764831845f);
     const float q_scale_f = __bfloat162float(q_scale);
+    const int head_local = (vec < Hk) ? vec : (vec - Hk);
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
-      const int ch = (vec & 15) * 128 + lane * 4 + i;
+      const int ch = head_local * 128 + lane * 4 + i;
       const nv_bfloat16 normalized = __float2bfloat16(values[i] / divisor);
-      if (vec < 16) {
-        q_out[token * 2048 + ch] = __float2bfloat16(__bfloat162float(normalized) * q_scale_f);
+      if (vec < Hk) {
+        q_out[token * qk_stride + ch] =
+            __float2bfloat16(__bfloat162float(normalized) * q_scale_f);
       } else {
-        k_out[token * 2048 + ch] = normalized;
+        k_out[token * qk_stride + ch] = normalized;
       }
     }
   } else {
-    const int base = token * 6144 + (vec - 32) * 128 + lane * 4;
+    const int base = token * v_stride + (vec - 2 * Hk) * 128 + lane * 4;
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
       v_out[base + i] = __float2bfloat16(values[i]);
     }
   }
 
-  if (vec < 48 && lane == 0) {
-    const int h = token * 48 + vec;
+  if (vec < Hv && lane == 0) {
+    const int h = token * Hv + vec;
     const float a_val = A_BF16
         ? __bfloat162float(reinterpret_cast<const nv_bfloat16*>(a_ptr)[token * a_s1 + vec * a_s2])
         : reinterpret_cast<const float*>(a_ptr)[token * a_s1 + vec * a_s2];

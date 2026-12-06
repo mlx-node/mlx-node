@@ -3100,10 +3100,15 @@ impl Inner {
         let seq = self.active_seq.unwrap_or(0);
         let skip_before = self.draft_tap_skip_before_row(seq, Some(total_prompt_len));
         self.decoder.set_hidden_taps_skip_before_row(skip_before);
-        let prev_capture = self
-            .decoder
-            .set_capture_chunk_hidden(self.mtp_tracking(seq));
+        let capture_mode = if self.mtp_tracking(seq) {
+            super::decoder::ChunkHiddenCapture::ContiguousWindow
+        } else {
+            super::decoder::ChunkHiddenCapture::Off
+        };
+        let prev_capture = self.decoder.set_capture_chunk_hidden(capture_mode);
         let result = {
+            let _cuda_graphs_guard = (tokens.len() > 16 && super::cuda_qwen4_fast_enabled())
+                .then(crate::accelerator::CudaGraphsGuard::disable_for_prefill);
             let _context = crate::stream::StreamContext::new(stream);
             (|| -> Result<Option<MxArray>> {
                 let base = self.decoder.history.len();
@@ -4053,11 +4058,17 @@ impl HybridSchedulerBackend for Inner {
         self.activate_paged_seq(seq)?;
         let skip_before = self.draft_tap_skip_before_row(seq, Some(source.len()));
         self.decoder.set_hidden_taps_skip_before_row(skip_before);
-        let prev_capture = self
-            .decoder
-            .set_capture_chunk_hidden(self.mtp_tracking(seq));
+        let capture_mode = if self.mtp_tracking(seq) {
+            super::decoder::ChunkHiddenCapture::ContiguousWindow
+        } else {
+            super::decoder::ChunkHiddenCapture::Off
+        };
+        let prev_capture = self.decoder.set_capture_chunk_hidden(capture_mode);
         let budget = budget_ms.unwrap_or(0.0);
         let outcome = {
+            let _cuda_graphs_guard = (end.saturating_sub(start) > 16
+                && super::cuda_qwen4_fast_enabled())
+            .then(crate::accelerator::CudaGraphsGuard::disable_for_prefill);
             let _context = crate::stream::StreamContext::new(stream);
             (|| -> Result<ScheduledPrefillPass> {
                 let run_outcome = if let Some(paused) = self.prefill_runs.remove(&seq) {

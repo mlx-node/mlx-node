@@ -364,31 +364,19 @@ fn concatenate_bounded(mut parts: Vec<MxArray>) -> Result<MxArray> {
     }
 }
 
-/// Read `row_id` directly into `dst` (zero intermediate `Vec<u8>` on Unix).
+/// Read `row_id` directly into `dst` (zero intermediate `Vec<u8>` on Unix and Windows).
 fn read_row_into(
     d: &super::Tensor,
     file: &std::fs::File,
     row_id: usize,
     dst: &mut [u8],
 ) -> Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::FileExt;
-        let (offset, bytes) = d.range(row_id, 1)?;
-        if dst.len() != bytes as usize {
-            return Err(err("SSD row payload does not match its descriptor"));
-        }
-        file.read_exact_at(dst, offset).map_err(err)
+    use crate::utils::gguf_read::ReadAt;
+    let (offset, bytes) = d.range(row_id, 1)?;
+    if dst.len() != bytes as usize {
+        return Err(err("SSD row payload does not match its descriptor"));
     }
-    #[cfg(not(unix))]
-    {
-        let bytes = d.read_rows(file, row_id, 1)?;
-        if dst.len() != bytes.len() {
-            return Err(err("SSD row payload does not match its descriptor"));
-        }
-        dst.copy_from_slice(&bytes);
-        Ok(())
-    }
+    file.read_exact_at(dst, offset).map_err(err)
 }
 
 /// One cached raw quantized row in the CUDA host-RAM row cache, with a CLOCK
@@ -604,11 +592,321 @@ impl Store {
         )))
     }
 
+    /// True when `name` is an `mmap`-backed safetensors PLE n-gram shard
+    /// (FP8/BF16/F16, not in `self.banks`) served by single-buffer host gather.
+    #[cfg(unix)]
+    fn can_direct_mmap_safe_ple(&self, name: &str) -> bool {
+        !self.banks.contains_key(name)
+            && name.contains(".ple_embedding.ngram_embedding.")
+            && self.tensors.get(name).is_some_and(|d| {
+                (matches!(d.encoding, super::Encoding::SafeFp8E4M3(_))
+                    || matches!(
+                        &d.encoding,
+                        super::Encoding::Safe(dt) if matches!(dt.as_str(), "F8_E4M3" | "BF16" | "F16")
+                    ))
+                    && self.mapped_files.contains_key(&d.path)
+            })
+    }
+
+    #[cfg(not(unix))]
+    #[inline]
+    fn can_direct_mmap_safe_ple(&self, _name: &str) -> bool {
+        false
+    }
+
     /// True when background `Fetcher` row prefetch is unnecessary for `name`
     /// (already GPU-resident in `self.banks` or served by zero-churn inline
-    /// `IQ4_NL` / `Q8_0` -> `BF16`).
+    /// `IQ4_NL` / `Q8_0` -> `BF16` or safetensors PLE decode).
     pub(in super::super) fn skips_row_prefetch(&self, name: &str) -> bool {
-        self.banks.contains_key(name) || self.can_direct_inline(name)
+        self.banks.contains_key(name)
+            || self.can_direct_inline(name)
+            || self.can_direct_mmap_safe_ple(name)
+    }
+
+    /// Single-buffer host gather across multiple safetensors shards (e.g., 128
+    /// FP8/BF16 PLE n-gram shards): reads every requested `(out_row_idx, local_row_id)`
+    /// directly via `mmap` (Unix) or `cuda_raw_rows` / `Fetcher` / ascending `pread`,
+    /// decodes FP8/BF16/F16 straight into ONE contiguous `u16` buffer in `out_row_idx`
+    /// order using each shard's precomputed FP8->BF16 LUT, and returns ONE `MxArray`
+    /// of shape `[total_rows, width]`.
+    ///
+    /// Returns `Ok(None)` if any shard is GPU-resident in `self.banks`, has an
+    /// empty path, is not a host-readable FP8/BF16/F16 safetensors tensor, or
+    /// mixes incompatible row widths/output dtypes, so callers fall back cleanly.
+    pub fn lookup_sharded_rows_host(
+        &mut self,
+        shards: &[(&str, &[(usize, usize)])],
+        total_rows: usize,
+    ) -> Result<Option<MxArray>> {
+        use crate::utils::gguf_read::ReadAt;
+
+        #[derive(Clone)]
+        enum SafeRowDecode {
+            Fp8(Arc<[u16; 256]>),
+            Bf16,
+            F16,
+        }
+
+        #[inline]
+        fn decode_row(decode: &SafeRowDecode, src: &[u8], dst: &mut [u16]) {
+            match decode {
+                SafeRowDecode::Fp8(lut) => {
+                    for (d, &b) in dst.iter_mut().zip(src.iter()) {
+                        *d = lut[b as usize];
+                    }
+                }
+                SafeRowDecode::Bf16 | SafeRowDecode::F16 => {
+                    for (d, chunk) in dst.iter_mut().zip(src.as_chunks::<2>().0.iter()) {
+                        *d = u16::from_le_bytes(*chunk);
+                    }
+                }
+            }
+        }
+
+        struct ShardSpec<'a> {
+            name: &'a str,
+            pairs: &'a [(usize, usize)],
+            path: std::path::PathBuf,
+            offset: u64,
+            row_bytes: usize,
+            decode: SafeRowDecode,
+        }
+
+        if total_rows == 0 || shards.is_empty() {
+            return Ok(None);
+        }
+
+        let mut width: Option<usize> = None;
+        let mut out_is_f16: Option<bool> = None;
+        let mut assigned_rows = 0usize;
+        let mut specs: Vec<ShardSpec<'_>> = Vec::with_capacity(shards.len());
+
+        for &(name, pairs) in shards {
+            if pairs.is_empty() {
+                continue;
+            }
+            if self.banks.contains_key(name) {
+                return Ok(None);
+            }
+            let d = self.descriptor(name)?;
+            if d.path.as_os_str().is_empty() {
+                return Ok(None);
+            }
+            let (decode, is_f16, elem_bytes) = match &d.encoding {
+                super::Encoding::SafeFp8E4M3(lut) => {
+                    (SafeRowDecode::Fp8(Arc::clone(lut)), false, 1usize)
+                }
+                super::Encoding::Safe(dt) if dt == "F8_E4M3" => (
+                    SafeRowDecode::Fp8(Arc::clone(super::default_fp8_bf16_lut())),
+                    false,
+                    1usize,
+                ),
+                super::Encoding::Safe(dt) if dt == "BF16" => (SafeRowDecode::Bf16, false, 2usize),
+                super::Encoding::Safe(dt) if dt == "F16" => (SafeRowDecode::F16, true, 2usize),
+                _ => return Ok(None),
+            };
+            let w = d.width()?;
+            let shard_rows = d.rows()?;
+            let row_bytes = d.row_bytes()? as usize;
+            if row_bytes == 0 || row_bytes != w.saturating_mul(elem_bytes) {
+                return Ok(None);
+            }
+            if let Some(prev_w) = width {
+                if prev_w != w {
+                    return Ok(None);
+                }
+            } else {
+                width = Some(w);
+            }
+            if let Some(prev_f16) = out_is_f16 {
+                if prev_f16 != is_f16 {
+                    return Ok(None);
+                }
+            } else {
+                out_is_f16 = Some(is_f16);
+            }
+            for &(out_idx, row_id) in pairs {
+                if out_idx >= total_rows || row_id >= shard_rows {
+                    return Err(err("Lookup window exceeds tensor or staging bounds"));
+                }
+            }
+            assigned_rows = assigned_rows
+                .checked_add(pairs.len())
+                .ok_or_else(|| err("Sharded PLE lookup row count overflow"))?;
+            specs.push(ShardSpec {
+                name,
+                pairs,
+                path: d.path.clone(),
+                offset: d.offset,
+                row_bytes,
+                decode,
+            });
+        }
+
+        let (Some(width), Some(out_is_f16)) = (width, out_is_f16) else {
+            return Ok(None);
+        };
+        if assigned_rows != total_rows {
+            return Ok(None);
+        }
+        let total_elems = total_rows
+            .checked_mul(width)
+            .ok_or_else(|| err("Sharded PLE lookup output size overflow"))?;
+
+        let mut stack_out = [0u16; 2048];
+        let mut heap_out = if total_elems <= 2048 {
+            Vec::new()
+        } else {
+            vec![0u16; total_elems]
+        };
+        let dst: &mut [u16] = if total_elems <= 2048 {
+            &mut stack_out[..total_elems]
+        } else {
+            &mut heap_out
+        };
+
+        // `(spec_idx, out_idx, row_id)` for rows not served directly from `mmap` or `cuda_raw_rows`.
+        let mut missing: Vec<(usize, usize, usize)> = Vec::new();
+        #[cfg(unix)]
+        let mut mmap_lookups = 0u64;
+        #[cfg(unix)]
+        let mut mmap_bytes = 0u64;
+
+        for (spec_idx, spec) in specs.iter().enumerate() {
+            #[cfg(unix)]
+            if let Some(mapped) = self.mapped_files.get(&spec.path).cloned() {
+                for &(out_idx, row_id) in spec.pairs {
+                    let byte_off = spec.offset + (row_id as u64) * (spec.row_bytes as u64);
+                    if let Some(src) = mapped.slice(byte_off, spec.row_bytes) {
+                        let dst_off = out_idx * width;
+                        decode_row(&spec.decode, src, &mut dst[dst_off..dst_off + width]);
+                        mmap_lookups += 1;
+                        mmap_bytes = mmap_bytes.saturating_add(spec.row_bytes as u64);
+                    } else {
+                        missing.push((spec_idx, out_idx, row_id));
+                    }
+                }
+                continue;
+            }
+            for &(out_idx, row_id) in spec.pairs {
+                LookupStats::count(&self.lookup.lookups);
+                if let Some(entry) = raw_row_get_mut(&mut self.cuda_raw_rows, spec.name, row_id)
+                    && entry.bytes.len() == spec.row_bytes
+                {
+                    entry.referenced = true;
+                    let dst_off = out_idx * width;
+                    decode_row(
+                        &spec.decode,
+                        &entry.bytes,
+                        &mut dst[dst_off..dst_off + width],
+                    );
+                } else {
+                    LookupStats::count(&self.lookup.misses);
+                    missing.push((spec_idx, out_idx, row_id));
+                }
+            }
+        }
+
+        #[cfg(unix)]
+        if mmap_lookups > 0 {
+            self.lookup
+                .lookups
+                .fetch_add(mmap_lookups, Ordering::Relaxed);
+            self.count_bytes_read(mmap_bytes);
+        }
+
+        if !missing.is_empty() {
+            // Deduplicate `(spec_idx, row_id)` so duplicate rows are read once.
+            let mut uniq_map: HashMap<(usize, usize), usize> =
+                HashMap::with_capacity(missing.len());
+            let mut uniq: Vec<(usize, usize, Vec<usize>)> = Vec::with_capacity(missing.len());
+            for (spec_idx, out_idx, row_id) in missing {
+                if let Some(&u_idx) = uniq_map.get(&(spec_idx, row_id)) {
+                    uniq[u_idx].2.push(out_idx);
+                } else {
+                    let u_idx = uniq.len();
+                    uniq_map.insert((spec_idx, row_id), u_idx);
+                    uniq.push((spec_idx, row_id, vec![out_idx]));
+                }
+            }
+
+            let raw_limit = self.cuda_raw_rows_budget();
+            let mut need_read: Vec<usize> = Vec::new();
+            if let Some(fetcher) = self.rows.as_ref() {
+                let keys: Vec<(String, usize)> = uniq
+                    .iter()
+                    .map(|(spec_idx, row_id, _)| (specs[*spec_idx].name.to_owned(), *row_id))
+                    .collect();
+                let fetched = fetcher.take_many(&keys);
+                for (u_idx, item) in fetched.into_iter().enumerate() {
+                    let (spec_idx, row_id, ref out_indices) = uniq[u_idx];
+                    let spec = &specs[spec_idx];
+                    match item {
+                        Some((Ok(bytes), late)) if bytes.len() == spec.row_bytes => {
+                            LookupStats::count(if late {
+                                &self.lookup.late
+                            } else {
+                                &self.lookup.prefetched
+                            });
+                            for &out_idx in out_indices {
+                                let dst_off = out_idx * width;
+                                decode_row(
+                                    &spec.decode,
+                                    &bytes,
+                                    &mut dst[dst_off..dst_off + width],
+                                );
+                            }
+                            self.count_bytes_read(spec.row_bytes as u64);
+                            self.insert_cuda_raw_row(spec.name, row_id, bytes, raw_limit);
+                        }
+                        other => {
+                            if other.is_some() {
+                                LookupStats::count(&self.lookup.late);
+                            }
+                            need_read.push(u_idx);
+                        }
+                    }
+                }
+            } else {
+                need_read.extend(0..uniq.len());
+            }
+
+            if !need_read.is_empty() {
+                // Sort ascending by `(path, byte_offset)` for sequential disk I/O.
+                need_read.sort_unstable_by(|&a, &b| {
+                    let (sa, ra, _) = &uniq[a];
+                    let (sb, rb, _) = &uniq[b];
+                    let spec_a = &specs[*sa];
+                    let spec_b = &specs[*sb];
+                    let off_a = spec_a.offset + (*ra as u64) * (spec_a.row_bytes as u64);
+                    let off_b = spec_b.offset + (*rb as u64) * (spec_b.row_bytes as u64);
+                    (&spec_a.path, off_a).cmp(&(&spec_b.path, off_b))
+                });
+                let mut total_read_bytes = 0u64;
+                for u_idx in need_read {
+                    let (spec_idx, row_id, ref out_indices) = uniq[u_idx];
+                    let spec = &specs[spec_idx];
+                    let byte_off = spec.offset + (row_id as u64) * (spec.row_bytes as u64);
+                    let file = self.file(&spec.path)?;
+                    let mut buf = vec![0u8; spec.row_bytes];
+                    file.read_exact_at(&mut buf, byte_off).map_err(err)?;
+                    total_read_bytes = total_read_bytes.saturating_add(spec.row_bytes as u64);
+                    for &out_idx in out_indices {
+                        let dst_off = out_idx * width;
+                        decode_row(&spec.decode, &buf, &mut dst[dst_off..dst_off + width]);
+                    }
+                    self.insert_cuda_raw_row(spec.name, row_id, buf, raw_limit);
+                }
+                self.count_bytes_read(total_read_bytes);
+            }
+        }
+
+        let shape = [total_rows as i64, width as i64];
+        if out_is_f16 {
+            MxArray::from_float16(dst, &shape).map(Some)
+        } else {
+            MxArray::from_bfloat16(dst, &shape).map(Some)
+        }
     }
 
     /// Submit a non-blocking replaceable background PLE prefetch to [`PlePool`].
@@ -3004,5 +3302,144 @@ mod stage1d_lookup_tests {
                 "{tag}: async lookup on 0-worker fallback must match bit-for-bit"
             );
         }
+    }
+
+    #[test]
+    fn sharded_host_fp8_ple_gather_matches_lookup_rows_concat_bit_for_bit() {
+        let dir =
+            std::env::temp_dir().join(format!("qwen4-sharded-fp8-ple-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+
+        // Write 4 FP8 PLE shards (width=16, 8 rows each) with a shared F32 weight_scale.
+        let scale: f32 = 0.03125;
+        let mut header_map = serde_json::Map::new();
+        let mut payload: Vec<u8> = Vec::new();
+        let mut shard_names = Vec::new();
+        for s in 0..4usize {
+            let raw_name = format!(
+                "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_{s}.weight"
+            );
+            let canonical = format!("layers.1.ple.ple_embedding.ngram_embedding.shard_{s}.weight");
+            shard_names.push(canonical);
+            let start = payload.len();
+            for row in 0..8usize {
+                for col in 0..16usize {
+                    let b = ((s * 53 + row * 19 + col * 7) & 0xFF) as u8;
+                    payload.push(b);
+                }
+            }
+            let end = payload.len();
+            header_map.insert(
+                raw_name,
+                serde_json::json!({
+                    "dtype": "F8_E4M3",
+                    "shape": [8, 16],
+                    "data_offsets": [start, end],
+                }),
+            );
+        }
+        {
+            let start = payload.len();
+            payload.extend_from_slice(&scale.to_le_bytes());
+            let end = payload.len();
+            header_map.insert(
+                "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.weight_scale"
+                    .to_string(),
+                serde_json::json!({
+                    "dtype": "F32",
+                    "shape": [1],
+                    "data_offsets": [start, end],
+                }),
+            );
+        }
+        let header_bytes = serde_json::to_vec(&header_map).unwrap();
+        let mut file_bytes = Vec::with_capacity(8 + header_bytes.len() + payload.len());
+        file_bytes.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
+        file_bytes.extend_from_slice(&header_bytes);
+        file_bytes.extend_from_slice(&payload);
+        std::fs::write(dir.join("model.safetensors"), file_bytes).unwrap();
+
+        // Build a scattered request with duplicates across all 4 shards (20 total rows).
+        let requests: Vec<(usize, usize)> = vec![
+            (3, 7),
+            (0, 2),
+            (2, 5),
+            (1, 0),
+            (3, 7),
+            (0, 6),
+            (1, 4),
+            (2, 1),
+            (0, 2),
+            (3, 3),
+            (2, 0),
+            (1, 7),
+            (0, 1),
+            (3, 0),
+            (1, 4),
+            (2, 6),
+            (0, 0),
+            (1, 2),
+            (2, 3),
+            (3, 4),
+        ];
+        let mut by_shard: Vec<Vec<(usize, usize)>> = vec![Vec::new(); 4];
+        for (out_pos, &(s, r)) in requests.iter().enumerate() {
+            by_shard[s].push((out_pos, r));
+        }
+        let shard_reqs: Vec<(&str, &[(usize, usize)])> = shard_names
+            .iter()
+            .zip(by_shard.iter())
+            .map(|(n, pairs)| (n.as_str(), pairs.as_slice()))
+            .collect();
+
+        // Reference via per-shard `lookup_rows` + `concatenate_many` + `take`.
+        let mut ref_store = Store::open_fixture(&dir, Some(&dir)).unwrap();
+        let mut banks = Vec::new();
+        let mut inv = vec![0i32; requests.len()];
+        let mut off = 0i32;
+        for (s, pairs) in by_shard.iter().enumerate() {
+            let rows: Vec<usize> = pairs.iter().map(|&(_, r)| r).collect();
+            banks.push(ref_store.lookup_rows(&shard_names[s], &rows).unwrap());
+            for (local, &(pos, _)) in pairs.iter().enumerate() {
+                inv[pos] = off + local as i32;
+            }
+            off += rows.len() as i32;
+        }
+        let expected = MxArray::concatenate_many(banks.iter().collect(), Some(0))
+            .unwrap()
+            .take(&MxArray::from_int32(&inv, &[inv.len() as i64]).unwrap(), 0)
+            .unwrap();
+        let expected_bits = expected.to_uint16_native().unwrap();
+
+        // 1. Default path (mmap on Unix, pread + cuda_raw_rows on Windows).
+        let mut fast_store = Store::open_fixture(&dir, Some(&dir)).unwrap();
+        let got = fast_store
+            .lookup_sharded_rows_host(&shard_reqs, requests.len())
+            .unwrap()
+            .expect("sharded FP8 PLE must hit host gather");
+        assert_eq!(got.dtype().unwrap(), DType::BFloat16);
+        assert_eq!(got.shape().unwrap().as_ref(), &[requests.len() as i64, 16]);
+        assert_eq!(got.to_uint16_native().unwrap(), expected_bits);
+
+        // 2. Non-mmap path (pread cold + cuda_raw_rows warm hit) must also be 0-ULP exact.
+        #[cfg(unix)]
+        fast_store.mapped_files.clear();
+        let got_cold = fast_store
+            .lookup_sharded_rows_host(&shard_reqs, requests.len())
+            .unwrap()
+            .expect("non-mmap cold sharded FP8 PLE must succeed");
+        assert_eq!(got_cold.to_uint16_native().unwrap(), expected_bits);
+        let got_warm = fast_store
+            .lookup_sharded_rows_host(&shard_reqs, requests.len())
+            .unwrap()
+            .expect("non-mmap warm sharded FP8 PLE must succeed");
+        assert_eq!(got_warm.to_uint16_native().unwrap(), expected_bits);
     }
 }

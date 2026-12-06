@@ -61,6 +61,8 @@ export interface CatalogBuildItem {
   minMemoryGb?: number;
   /** Minimum CUDA device memory in GiB required on non-macOS hosts. */
   minGpuMemoryGb?: number;
+  /** Promote this build ahead of non-preferred builds on unified-memory CUDA hosts (e.g. DGX Spark / RTX Spark). */
+  preferOnUnifiedCuda?: boolean;
   /**
    * The sidecar source a job plans for this repo: the build's `assetsRepo` only when {@link hfRepo} is the build's
    * GGUF repo. A platform-override build plans none, and serving the raw field would pin an update badge its marker
@@ -399,6 +401,7 @@ function buildWithState(
     ...(build.included !== undefined ? { included: build.included } : {}),
     ...(build.minMemoryGb !== undefined ? { minMemoryGb: build.minMemoryGb } : {}),
     ...(build.minGpuMemoryGb !== undefined ? { minGpuMemoryGb: build.minGpuMemoryGb } : {}),
+    ...(build.preferOnUnifiedCuda ? { preferOnUnifiedCuda: true } : {}),
     ...(hfRepo === build.hfRepo && build.assetsRepo !== undefined ? { assetsRepo: build.assetsRepo } : {}),
     slug,
     installed,

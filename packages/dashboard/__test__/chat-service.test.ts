@@ -1066,7 +1066,7 @@ describe('Chat service — engine facts and unload', () => {
       const matched = state.models.find((m) => m.id === 'custom-split')!;
       const unmatched = state.models.find((m) => m.id === 'other-local')!;
       expect(matched.recommended).toBe(true);
-      expect(matched.recommendedOrder).toBe(process.platform === 'darwin' ? 2 : 1);
+      expect(matched.recommendedOrder).toBe(2);
       expect(typeof matched.description).toBe('string');
       expect(matched.description!.length).toBeGreaterThan(0);
       expect(unmatched.recommended).toBeUndefined();

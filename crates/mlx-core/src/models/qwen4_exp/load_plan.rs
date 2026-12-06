@@ -1246,12 +1246,15 @@ pub(super) fn discover_qwen4_dflash2_candidates(
     out
 }
 
-/// Estimated resident bytes for the optional draft-only Q4 `a4g64@t64` `lm_head`
-/// on Metal (`248_320 x hidden_size`, 4.5 bits/param = 9/16 bytes/param).
-/// Returns `0` when disabled via `MLX_DFLASH2_DRAFT_LM_HEAD_Q4=0`, on non-Metal,
-/// or on non-248,320-vocab / zero-hidden geometries.
+/// Estimated resident bytes for the optional draft-only Q4 `a4g64` `lm_head`
+/// on Metal and CUDA (`248_320 x hidden_size`, 4.5 bits/param = 9/16 bytes/param).
+/// Returns `0` when disabled via `MLX_DFLASH2_DRAFT_LM_HEAD_Q4=0`, on CPU-only
+/// hosts, or on non-248,320-vocab / zero-hidden geometries.
 pub(super) fn estimated_draft_q4_head_bytes(c: &Config) -> u64 {
-    if !crate::accelerator::metal_ops_available() || c.vocab_size != 248_320 || c.hidden_size == 0 {
+    if !(crate::accelerator::metal_ops_available() || crate::accelerator::cuda_ops_available())
+        || c.vocab_size != 248_320
+        || c.hidden_size == 0
+    {
         return 0;
     }
     let disabled = matches!(
@@ -1623,7 +1626,9 @@ mod step5c_load_plan_tests {
         let mut c = flash_next_config();
         c.vocab_size = 248_320;
         c.hidden_size = 2048;
-        let expected = if crate::accelerator::metal_ops_available() {
+        let expected = if crate::accelerator::metal_ops_available()
+            || crate::accelerator::cuda_ops_available()
+        {
             248_320u64 * 2048 * 9 / 16
         } else {
             0

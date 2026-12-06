@@ -1529,7 +1529,7 @@ fn metal_prefill_chunk_defaults_2048_for_35b_and_1024_for_flash_next() {
         super::super::prefill_chunk_for(&flash),
         super::super::MAX_PREFILL_CHUNK
     );
-    if crate::accelerator::host_has_metal() && !crate::accelerator::cuda_ops_available() {
+    if crate::accelerator::host_has_metal() || crate::accelerator::cuda_ops_available() {
         let want_35b = super::super::prefill_chunk_for(&c35b);
         assert!(
             matches!(want_35b, 4096 | 2048 | 1024),

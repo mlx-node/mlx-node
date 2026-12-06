@@ -1357,6 +1357,46 @@ describe('Qwen4-35B-A3B (qwen4_exp) DFlash2 companion discovery', () => {
     }
   });
 
+  it('pairs qwen4-35b-a3b-nvfp4 directory checkpoints with qwen4-35b-a3b-dflash2 and enforces target geometry', () => {
+    const nvfp4Dir = join(modelsStore, 'qwen4-35b-a3b-nvfp4');
+    mkdirSync(nvfp4Dir, { recursive: true });
+    writeFileSync(
+      join(nvfp4Dir, 'config.json'),
+      JSON.stringify({
+        model_type: 'qwen4_moe',
+        quantization_config: { quant_method: 'modelopt', quant_algo: 'MIXED_PRECISION' },
+      }),
+    );
+
+    expect(draftCompanionForModel(nvfp4Dir, 'qwen4_exp')).toBe(QWEN4_35B_DFLASH2);
+    expect(findDFlash2Draft(nvfp4Dir, 'qwen4_exp')).toBeUndefined();
+    expect(findDFlash2Draft(nvfp4Dir, 'qwen4_exp', modelsStore)).toBeUndefined();
+
+    // Incompatible 2560-wide Flash-Next draft inside `qwen4-35b-a3b-nvfp4/draft/` is rejected.
+    writeFlashNextDFlash2(join(nvfp4Dir, 'draft'));
+    expect(findDFlash2Draft(nvfp4Dir, 'qwen4_exp')).toBeUndefined();
+    expect(findDFlash2Draft(nvfp4Dir, 'qwen4_exp', modelsStore)).toBeUndefined();
+
+    // Sibling `qwen4-35b-a3b-dflash2` is discovered for both lexical and modelsDir lookups.
+    writeQwen435BDFlash2(siblingDflash2);
+    expect(findDFlash2Draft(nvfp4Dir, 'qwen4_exp')).toBe(siblingDflash2);
+    expect(findDFlash2Draft(nvfp4Dir, 'qwen4_exp', modelsStore)).toBe(siblingDflash2);
+    // Sibling inside dirname(modelDir) is handled by native lookup -> external helper returns undefined.
+    expect(findExternalQwen4DFlash2Draft(nvfp4Dir, modelsStore)).toBeUndefined();
+
+    // External modelsDir outside dirname(modelDir) is returned by `findExternalQwen4DFlash2Draft`.
+    const externalStore = join(root, 'external-nvfp4-store');
+    const externalCompanion = join(externalStore, 'qwen4-35b-a3b-dflash2');
+    writeQwen435BDFlash2(externalCompanion);
+    expect(findExternalQwen4DFlash2Draft(nvfp4Dir, externalStore)).toBe(externalCompanion);
+
+    // A valid colocated 2048-wide `draft/` takes precedence over the shared sibling.
+    const embedded = join(nvfp4Dir, 'draft');
+    writeQwen435BDFlash2(embedded);
+    expect(findDFlash2Draft(nvfp4Dir, 'qwen4_exp')).toBe(embedded);
+    expect(findDFlash2Draft(nvfp4Dir, 'qwen4_exp', modelsStore)).toBe(embedded);
+  });
+
   it('discovers the real on-disk qwen4-35b-a3b-dflash2 companion when present', () => {
     const modelsRoot = join(homedir(), '.mlx-node', 'models');
     const realShard = join(

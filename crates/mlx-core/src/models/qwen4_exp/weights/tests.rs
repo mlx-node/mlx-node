@@ -3232,3 +3232,483 @@ mod direct_tests {
         }
     }
 }
+
+mod nvfp4_and_fp8_tests {
+    use super::super::*;
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let path =
+                std::env::temp_dir().join(format!("qwen4-nvfp4-{label}-{}", uuid::Uuid::new_v4()));
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn write_safetensors_file(path: &Path, entries: &[(&str, &str, &[usize], &[u8])]) {
+        let mut header = serde_json::Map::new();
+        let mut payload = Vec::new();
+        for &(name, dtype, shape, data) in entries {
+            let start = payload.len() as u64;
+            payload.extend_from_slice(data);
+            let end = payload.len() as u64;
+            header.insert(
+                name.to_owned(),
+                serde_json::json!({
+                    "dtype": dtype,
+                    "shape": shape,
+                    "data_offsets": [start, end],
+                }),
+            );
+        }
+        let header_bytes = serde_json::to_vec(&header).unwrap();
+        let mut out = Vec::with_capacity(8 + header_bytes.len() + payload.len());
+        out.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
+        out.extend_from_slice(&header_bytes);
+        out.extend_from_slice(&payload);
+        fs::write(path, out).unwrap();
+    }
+
+    #[test]
+    fn fp8_e4m3_lut_dequant_matches_exact_math_and_ple_lookup() {
+        // 1. Exhaustive 256-entry OCP FP8 E4M3fn parity check against reference math.
+        let scale = 0.375f32;
+        let lut = build_fp8_bf16_lut(scale);
+        for b in 0..=255u8 {
+            let s = (b >> 7) & 1;
+            let e = (b >> 3) & 0x0F;
+            let m = b & 0x07;
+            let expected_f32 = if e == 0x0F && m == 0x07 {
+                0.0f32
+            } else {
+                let mag = if e == 0 {
+                    2.0f32.powi(-6) * (m as f32 / 8.0)
+                } else {
+                    2.0f32.powi((e as i32) - 7) * (1.0 + m as f32 / 8.0)
+                };
+                if s == 1 { -mag } else { mag }
+            };
+            assert_eq!(
+                fp8_e4m3_to_f32(b).to_bits(),
+                expected_f32.to_bits(),
+                "fp8_e4m3_to_f32 mismatch at byte 0x{b:02x}"
+            );
+            let expected_bf16 = half::bf16::from_f32(expected_f32 * scale).to_bits();
+            assert_eq!(
+                lut[b as usize], expected_bf16,
+                "LUT BF16 mismatch at byte 0x{b:02x}"
+            );
+        }
+        assert_eq!(fp8_e4m3_to_f32(0x7E), 448.0);
+        assert_eq!(fp8_e4m3_to_f32(0xFE), -448.0);
+        assert_eq!(fp8_e4m3_to_f32(0x7F), 0.0);
+        assert_eq!(fp8_e4m3_to_f32(0xFF), 0.0);
+        assert_eq!(fp8_e4m3_to_f32(0x38), 1.0);
+        assert_eq!(fp8_e4m3_to_f32(0x01), 1.0 / 512.0);
+
+        // 2. End-to-end sharded FP8 PLE lookup with shared scalar `weight_scale`.
+        let dir = TempDir::new("fp8-ple");
+        let shard0_data: Vec<u8> = (0..64u8).map(|i| i.wrapping_mul(3) ^ 0x2A).collect();
+        let shard1_data: Vec<u8> = (0..64u8)
+            .map(|i| i.wrapping_mul(5).wrapping_add(128))
+            .collect();
+        let scale_bytes = scale.to_le_bytes();
+        write_safetensors_file(
+            &dir.0.join("model.safetensors"),
+            &[
+                (
+                    "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight",
+                    "F8_E4M3",
+                    &[4, 16],
+                    &shard0_data,
+                ),
+                (
+                    "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_1.weight",
+                    "F8_E4M3",
+                    &[4, 16],
+                    &shard1_data,
+                ),
+                (
+                    "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.weight_scale",
+                    "F32",
+                    &[1],
+                    &scale_bytes,
+                ),
+            ],
+        );
+
+        let mut store = Store::open_fixture(&dir.0, Some(&dir.0)).unwrap();
+        let k0 = "layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight";
+        let k1 = "layers.1.ple.ple_embedding.ngram_embedding.shard_1.weight";
+
+        let ids = [2usize, 0, 3, 2];
+        let got0 = store.lookup_rows(k0, &ids).unwrap();
+        assert_eq!(got0.dtype().unwrap(), DType::BFloat16);
+        assert_eq!(got0.shape().unwrap().as_ref(), &[4, 16]);
+        let want0: Vec<u16> = ids
+            .iter()
+            .flat_map(|&r| {
+                shard0_data[r * 16..(r + 1) * 16]
+                    .iter()
+                    .map(|&b| lut[b as usize])
+            })
+            .collect();
+        assert_eq!(got0.to_uint16_native().unwrap(), want0);
+
+        // Also test direct `import_rows` on shard_1.
+        let got1 = store.descriptor(k1).unwrap().import_rows(1, 2).unwrap();
+        assert_eq!(got1.values.dtype().unwrap(), DType::BFloat16);
+        let want1: Vec<u16> = shard1_data[16..48]
+            .iter()
+            .map(|&b| lut[b as usize])
+            .collect();
+        assert_eq!(got1.values.to_uint16_native().unwrap(), want1);
+    }
+
+    #[test]
+    fn modelopt_nvfp4_indexing_bulk_load_and_inventory() {
+        const LAYERS: usize = 2;
+        const E: usize = 4;
+        const H: usize = 32;
+        const I: usize = 16;
+
+        let dir = TempDir::new("modelopt");
+        let mut weight_map = serde_json::Map::new();
+        let mut shard0_entries: Vec<(String, &'static str, Vec<usize>, Vec<u8>)> = Vec::new();
+        let mut shard1_entries: Vec<(String, &'static str, Vec<usize>, Vec<u8>)> = Vec::new();
+
+        // One dense BF16 embedding tensor in shard 0.
+        let emb_bytes = vec![0u8; 8 * H * 2];
+        shard0_entries.push((
+            "model.language_model.embed_tokens.weight".into(),
+            "BF16",
+            vec![8, H],
+            emb_bytes,
+        ));
+        weight_map.insert(
+            "model.language_model.embed_tokens.weight".into(),
+            serde_json::json!("shard-0.safetensors"),
+        );
+
+        let mut expected_gate_w = vec![Vec::<u8>::new(); LAYERS];
+        let mut expected_gate_s = vec![Vec::<u8>::new(); LAYERS];
+        let mut expected_gate_o = vec![Vec::<f32>::new(); LAYERS];
+        let mut expected_down_w = vec![Vec::<u8>::new(); LAYERS];
+        let mut expected_down_s = vec![Vec::<u8>::new(); LAYERS];
+        let mut expected_down_o = vec![Vec::<f32>::new(); LAYERS];
+
+        for l in 0..LAYERS {
+            let shard_name = if l == 0 {
+                "shard-0.safetensors"
+            } else {
+                "shard-1.safetensors"
+            };
+            let target = if l == 0 {
+                &mut shard0_entries
+            } else {
+                &mut shard1_entries
+            };
+            for e in 0..E {
+                for (proj, out_dim, in_dim) in
+                    [("gate_proj", I, H), ("up_proj", I, H), ("down_proj", H, I)]
+                {
+                    let w_len = out_dim * (in_dim / 2);
+                    let s_len = out_dim * (in_dim / 16);
+                    let seed = (l * 100 + e * 13 + out_dim) as u8;
+                    let w: Vec<u8> = (0..w_len)
+                        .map(|k| seed.wrapping_add((k as u8).wrapping_mul(7)))
+                        .collect();
+                    let s: Vec<u8> = (0..s_len)
+                        .map(|k| ((seed.wrapping_add(k as u8)) % 120).wrapping_add(1))
+                        .collect();
+                    let o: f32 = 0.25 + (l as f32) * 0.5 + (e as f32) * 0.125;
+                    let inp: f32 = 1.0;
+
+                    if proj == "gate_proj" {
+                        expected_gate_w[l].extend_from_slice(&w);
+                        expected_gate_s[l].extend_from_slice(&s);
+                        expected_gate_o[l].push(o);
+                    } else if proj == "down_proj" {
+                        expected_down_w[l].extend_from_slice(&w);
+                        expected_down_s[l].extend_from_slice(&s);
+                        expected_down_o[l].push(o);
+                    }
+
+                    let base = format!("model.language_model.layers.{l}.mlp.experts.{e}.{proj}");
+                    for (suffix, dt, shape, data) in [
+                        ("weight", "U8", vec![out_dim, in_dim / 2], w),
+                        ("weight_scale", "F8_E4M3", vec![out_dim, in_dim / 16], s),
+                        ("weight_scale_2", "F32", vec![], o.to_le_bytes().to_vec()),
+                        ("input_scale", "F32", vec![], inp.to_le_bytes().to_vec()),
+                    ] {
+                        let key = format!("{base}.{suffix}");
+                        weight_map.insert(key.clone(), serde_json::json!(shard_name));
+                        target.push((key, dt, shape, data));
+                    }
+                }
+            }
+        }
+
+        let write_vec = |path: &Path, entries: &[(String, &str, Vec<usize>, Vec<u8>)]| {
+            let borrowed: Vec<(&str, &str, &[usize], &[u8])> = entries
+                .iter()
+                .map(|(k, dt, s, d)| (k.as_str(), *dt, s.as_slice(), d.as_slice()))
+                .collect();
+            write_safetensors_file(path, &borrowed);
+        };
+        write_vec(&dir.0.join("shard-0.safetensors"), &shard0_entries);
+        write_vec(&dir.0.join("shard-1.safetensors"), &shard1_entries);
+        fs::write(
+            dir.0.join("model.safetensors.index.json"),
+            serde_json::to_vec(&serde_json::json!({ "weight_map": weight_map })).unwrap(),
+        )
+        .unwrap();
+
+        let mut store = Store::open_fixture(&dir.0, Some(&dir.0)).unwrap();
+        // Compact indexing: only `embed_tokens.weight` is in `self.tensors`!
+        assert_eq!(store.tensors.len(), 1);
+        assert!(store.tensors.contains_key("embed_tokens.weight"));
+        assert!(store.has_nvfp4_experts(0));
+        assert!(store.has_nvfp4_experts(1));
+        assert!(!store.has_nvfp4_experts(2));
+
+        let expected_proj_bytes = |out_dim: usize, in_dim: usize| -> u64 {
+            (E * (out_dim * (in_dim / 2) + out_dim * (in_dim / 16) + 4)) as u64
+        };
+        let expected_layer_bytes = 2 * expected_proj_bytes(I, H) + expected_proj_bytes(H, I);
+        let expected_total_bytes = (LAYERS as u64) * expected_layer_bytes;
+        assert_eq!(store.nvfp4_expert_bytes(), expected_total_bytes);
+
+        // Verify LoadInventory prices NVFP4 routed experts accurately.
+        let mut cfg = super::super::super::memory::flash_next_config();
+        cfg.num_hidden_layers = LAYERS;
+        cfg.hidden_size = H;
+        cfg.moe_intermediate_size = I;
+        cfg.num_experts = E;
+        cfg.num_experts_per_tok = 2;
+        let inv = store.load_inventory(&cfg, false).unwrap();
+        assert_eq!(inv.experts.all, expected_total_bytes);
+        assert_eq!(inv.experts.minimum, expected_total_bytes);
+        assert_eq!(inv.store_fixed_bytes, 0);
+
+        // Bulk-load into stacked GPU banks and verify shapes, dtypes, and exact bits.
+        let loaded = store.load_fixture_nvfp4_experts().unwrap();
+        assert_eq!(loaded, expected_total_bytes);
+        for l in 0..LAYERS {
+            let bank = store.nvfp4_bank(l).expect("loaded NVFP4 bank");
+            assert_eq!(bank.gate.weights.dtype().unwrap(), DType::Uint32);
+            assert_eq!(
+                bank.gate.weights.shape().unwrap().as_ref(),
+                &[E as i64, I as i64, (H / 8) as i64]
+            );
+            assert_eq!(bank.gate.scales.dtype().unwrap(), DType::Uint8);
+            assert_eq!(
+                bank.gate.scales.shape().unwrap().as_ref(),
+                &[E as i64, I as i64, (H / 16) as i64]
+            );
+            assert_eq!(bank.gate.outer_scales.dtype().unwrap(), DType::Float32);
+            assert_eq!(
+                bank.gate.outer_scales.shape().unwrap().as_ref(),
+                &[E as i64]
+            );
+
+            assert_eq!(
+                bank.down.weights.shape().unwrap().as_ref(),
+                &[E as i64, H as i64, (I / 8) as i64]
+            );
+            assert_eq!(
+                bank.down.scales.shape().unwrap().as_ref(),
+                &[E as i64, H as i64, (I / 16) as i64]
+            );
+
+            let want_gw: Vec<u32> = expected_gate_w[l]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| u32::from_le_bytes(*c))
+                .collect();
+            assert_eq!(
+                bank.gate.weights.to_uint32().unwrap().as_ref(),
+                want_gw.as_slice()
+            );
+            assert_eq!(bank.gate.scales.to_uint8().unwrap(), expected_gate_s[l]);
+            assert_eq!(
+                bank.gate.outer_scales.to_float32().unwrap().as_ref(),
+                expected_gate_o[l].as_slice()
+            );
+
+            let want_dw: Vec<u32> = expected_down_w[l]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| u32::from_le_bytes(*c))
+                .collect();
+            assert_eq!(
+                bank.down.weights.to_uint32().unwrap().as_ref(),
+                want_dw.as_slice()
+            );
+            assert_eq!(bank.down.scales.to_uint8().unwrap(), expected_down_s[l]);
+            assert_eq!(
+                bank.down.outer_scales.to_float32().unwrap().as_ref(),
+                expected_down_o[l].as_slice()
+            );
+        }
+
+        // Verify incomplete NVFP4 layer (missing weight_scale) is rejected cleanly.
+        let bad_dir = TempDir::new("modelopt-bad");
+        write_safetensors_file(
+            &bad_dir.0.join("model.safetensors"),
+            &[
+                (
+                    "model.language_model.layers.0.mlp.experts.0.gate_proj.weight",
+                    "U8",
+                    &[I, H / 2],
+                    &vec![0u8; I * (H / 2)],
+                ),
+                (
+                    "model.language_model.layers.0.mlp.experts.0.gate_proj.weight_scale_2",
+                    "F32",
+                    &[],
+                    &1.0f32.to_le_bytes(),
+                ),
+            ],
+        );
+        assert!(Store::open_descriptors(&bad_dir.0).is_err());
+    }
+
+    #[test]
+    fn gguf_direct_kind_supports_nvfp4_and_safely_skips_unsupported_quants() {
+        use crate::utils::gguf_gpu::GpuRepackKind;
+
+        for (ty, want) in [
+            (GgufTensorType::Q4K, Some(GpuRepackKind::Q4K)),
+            (GgufTensorType::Q5K, Some(GpuRepackKind::Q5K)),
+            (GgufTensorType::Q6K, Some(GpuRepackKind::Q6K)),
+            (GgufTensorType::Q8_0, Some(GpuRepackKind::Q8_0Bias)),
+            (GgufTensorType::Q5_1, Some(GpuRepackKind::Q5_1)),
+            (GgufTensorType::NVFP4, Some(GpuRepackKind::Nvfp4)),
+            (GgufTensorType::Q2K, None),
+            (GgufTensorType::BF16, None),
+        ] {
+            let desc = Tensor::gguf_descriptor(vec![4, 16, 256], ty);
+            assert_eq!(
+                desc.direct_kind().map(|(_, k)| k),
+                want,
+                "direct_kind mismatch for {ty:?}"
+            );
+        }
+        // On CUDA (non-Metal), Q3_K / IQ4_NL / IQ4_XS have no CUDA repack kernel
+        // and must return `None` cleanly (falling back to bounded CPU importer).
+        if crate::accelerator::host_has_cuda() && !crate::accelerator::host_has_metal() {
+            for ty in [
+                GgufTensorType::Q3K,
+                GgufTensorType::IQ4NL,
+                GgufTensorType::IQ4XS,
+            ] {
+                let desc = Tensor::gguf_descriptor(vec![4, 16, 256], ty);
+                assert_eq!(
+                    desc.direct_kind(),
+                    None,
+                    "CUDA direct_kind must decline {ty:?} cleanly"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_out_of_bounds_nvfp4_indices_and_unsupported_dense_fp8_or_u8() {
+        // 1. Out-of-bounds NVFP4 expert index must fail cleanly without huge allocation.
+        let oob_expert = TempDir::new("oob-expert");
+        write_safetensors_file(
+            &oob_expert.0.join("model.safetensors"),
+            &[(
+                "model.language_model.layers.0.mlp.experts.999999999.gate_proj.weight",
+                "U8",
+                &[4, 8],
+                &[0u8; 32],
+            )],
+        );
+        let err_msg = Store::open_descriptors(&oob_expert.0)
+            .err()
+            .expect("expected out-of-bounds error")
+            .to_string();
+        assert!(
+            err_msg.contains("out of bounds"),
+            "expected out-of-bounds error, got: {err_msg}"
+        );
+
+        // 2. Out-of-bounds NVFP4 layer index must fail cleanly.
+        let oob_layer = TempDir::new("oob-layer");
+        write_safetensors_file(
+            &oob_layer.0.join("model.safetensors"),
+            &[(
+                "model.language_model.layers.999999.mlp.experts.0.gate_proj.weight",
+                "U8",
+                &[4, 8],
+                &[0u8; 32],
+            )],
+        );
+        let err_msg = Store::open_descriptors(&oob_layer.0)
+            .err()
+            .expect("expected out-of-bounds error")
+            .to_string();
+        assert!(
+            err_msg.contains("out of bounds"),
+            "expected out-of-bounds error, got: {err_msg}"
+        );
+
+        // 3. Dense FP8 projection with `.weight_scale_inv` must fail cleanly (never unit-scale!).
+        let dense_fp8 = TempDir::new("dense-fp8");
+        write_safetensors_file(
+            &dense_fp8.0.join("model.safetensors"),
+            &[
+                (
+                    "model.language_model.layers.0.self_attn.q_proj.weight",
+                    "F8_E4M3",
+                    &[16, 16],
+                    &[0x38u8; 256],
+                ),
+                (
+                    "model.language_model.layers.0.self_attn.q_proj.weight_scale_inv",
+                    "F32",
+                    &[1, 1],
+                    &2.0f32.to_le_bytes(),
+                ),
+            ],
+        );
+        let err_msg = Store::open_descriptors(&dense_fp8.0)
+            .err()
+            .expect("expected dense FP8 error")
+            .to_string();
+        assert!(
+            err_msg.contains("Unsupported FP8 safetensors weight"),
+            "expected unsupported dense FP8 error, got: {err_msg}"
+        );
+
+        // 4. Stray U8 dense linear weight must fail cleanly.
+        let stray_u8 = TempDir::new("stray-u8");
+        write_safetensors_file(
+            &stray_u8.0.join("model.safetensors"),
+            &[(
+                "model.language_model.layers.0.self_attn.q_proj.weight",
+                "U8",
+                &[16, 8],
+                &[0u8; 128],
+            )],
+        );
+        let err_msg = Store::open_descriptors(&stray_u8.0)
+            .err()
+            .expect("expected stray U8 error")
+            .to_string();
+        assert!(
+            err_msg.contains("Unsupported U8 safetensors weight"),
+            "expected unsupported U8 error, got: {err_msg}"
+        );
+    }
+}
