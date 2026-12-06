@@ -15,7 +15,13 @@
 
 import { MessageChannel, type MessagePort } from 'node:worker_threads';
 
-import { bindEventTargetPort, type ApiCall, type ApiResponse, type DownloadEvent } from '@mlx-node/dashboard';
+import {
+  bindEventTargetPort,
+  createRemoteScopedRuntime,
+  type ApiCall,
+  type ApiResponse,
+  type DownloadEvent,
+} from '@mlx-node/dashboard';
 import { afterEach, describe, expect, it } from 'vite-plus/test';
 
 import { createControlPanelSession, type ControlPanelSessionRuntime } from '../src/control-panel/session.js';
@@ -256,6 +262,112 @@ describe('close', () => {
     expect(() => session.attach(bindEventTargetPort(channel().host as never))).not.toThrow();
     await expect(session.close()).resolves.toBeUndefined();
     expect(runtime.closed).toBe(1);
+  });
+});
+
+describe('attachRemote', () => {
+  it('serves multiple concurrent remote ports alongside the local port without disturbing local generation', async () => {
+    const runtime = stubRuntime();
+    const session = createControlPanelSession({
+      runtime,
+      remoteRuntime: createRemoteScopedRuntime(runtime),
+    });
+
+    const local = channel();
+    const remoteA = channel();
+    const remoteB = channel();
+
+    session.attach(bindEventTargetPort(local.host as never));
+    expect(session.attachRemote(bindEventTargetPort(remoteA.host as never))).toBe(true);
+    expect(session.attachRemote(bindEventTargetPort(remoteB.host as never))).toBe(true);
+    expect(session.generation()).toBe(1);
+
+    const [localReply, replyA, replyB] = await Promise.all([
+      ask(local.peer, { kind: 'call', id: 1, call: { method: 'GET', path: '/api/remote/state' } }),
+      ask(remoteA.peer, { kind: 'call', id: 2, call: { method: 'GET', path: '/api/models' } }),
+      ask(remoteB.peer, { kind: 'call', id: 3, call: { method: 'GET', path: '/api/remote/fs' } }),
+    ]);
+    const blockedRemote = await ask(remoteA.peer, {
+      kind: 'call',
+      id: 4,
+      call: { method: 'GET', path: '/api/remote/state' },
+    });
+
+    expect(localReply).toMatchObject({ kind: 'response', id: 1, response: { ok: true, status: 200 } });
+    expect(replyA).toMatchObject({ kind: 'response', id: 2, response: { ok: true, status: 200 } });
+    expect(replyB).toMatchObject({ kind: 'response', id: 3, response: { ok: true, status: 200 } });
+    // Scoped remote runtime blocks host remote-access management endpoints on remote ports.
+    expect(blockedRemote).toMatchObject({
+      kind: 'response',
+      id: 4,
+      response: { ok: false, status: 403, code: 'E_FORBIDDEN' },
+    });
+
+    // Reloading the local renderer must not disrupt active remote clients.
+    const localReloaded = channel();
+    session.attach(bindEventTargetPort(localReloaded.host as never));
+    expect(session.generation()).toBe(2);
+
+    const [afterReloadA, afterReloadB] = await Promise.all([
+      ask(remoteA.peer, { kind: 'call', id: 5, call: { method: 'GET', path: '/api/models' } }),
+      ask(remoteB.peer, { kind: 'call', id: 6, call: { method: 'GET', path: '/api/models' } }),
+    ]);
+    expect(afterReloadA).toMatchObject({ kind: 'response', id: 5, response: { ok: true } });
+    expect(afterReloadB).toMatchObject({ kind: 'response', id: 6, response: { ok: true } });
+
+    await session.close();
+  });
+
+  it('auto-cleans subscriptions when a remote peer closes, and disposes all remaining remotes on close()', async () => {
+    const runtime = stubRuntime();
+    const session = createControlPanelSession({ runtime });
+
+    const local = channel();
+    const remoteA = channel();
+    const remoteB = channel();
+
+    session.attach(bindEventTargetPort(local.host as never));
+    session.attachRemote(bindEventTargetPort(remoteA.host as never));
+    session.attachRemote(bindEventTargetPort(remoteB.host as never));
+
+    local.peer.postMessage({ kind: 'subscribe', id: 1, jobId: 'job-local' });
+    remoteA.peer.postMessage({ kind: 'subscribe', id: 2, jobId: 'job-a' });
+    remoteB.peer.postMessage({ kind: 'subscribe', id: 3, jobId: 'job-b' });
+    await settle();
+    expect(runtime.released).toEqual([false, false, false]);
+
+    // Closing remoteA releases only remoteA's subscription; local and remoteB keep serving.
+    remoteA.peer.close();
+    await settle();
+    expect(runtime.released).toEqual([false, true, false]);
+
+    const replyB = await ask(remoteB.peer, { kind: 'call', id: 10, call: { method: 'GET', path: '/api/models' } });
+    expect(replyB).toMatchObject({ kind: 'response', id: 10, response: { ok: true } });
+
+    // Closing the session releases both local and remaining remoteB subscriptions.
+    await session.close();
+    expect(runtime.released).toEqual([true, true, true]);
+    expect(runtime.closed).toBe(1);
+  });
+
+  it('refuses remote ports that arrive during or after close() and survives a throwing remote dispose', async () => {
+    const runtime = stubRuntime();
+    const session = createControlPanelSession({
+      runtime,
+      serve: () => () => {
+        throw new Error('already gone');
+      },
+    });
+    const remote = channel();
+    expect(session.attachRemote(bindEventTargetPort(remote.host as never))).toBe(true);
+    await expect(session.close()).resolves.toBeUndefined();
+    expect(runtime.closed).toBe(1);
+
+    const late = channel();
+    expect(session.attachRemote(bindEventTargetPort(late.host as never))).toBe(false);
+    const stale = drain(late.peer);
+    late.peer.postMessage({ kind: 'call', id: 1, call: { method: 'GET', path: '/api/models' } });
+    expect(await stale).toEqual([]);
   });
 });
 

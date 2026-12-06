@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState, type ReactElement } from 'react';
 import { useSearchParams } from 'react-router-dom';
 
 import { CompactField } from '../components/arc-x/compact-field/compact-field';
+import { Badge } from '../components/arc/badge/badge';
 import { EmptyState } from '../components/arc/empty-state/empty-state';
 import SegmentedControl from '../components/arc/segmented-control/segmented-control';
 import { Select } from '../components/arc/select/select';
@@ -11,6 +12,7 @@ import { useHost } from '../lib/host';
 import { useDataVersion, useRuntimeLive } from '../lib/live';
 import { useLiveHistory } from '../lib/live-history';
 import { ENGINE_RANGE_OPTIONS, engineRange, isEngineRangeKey, type EngineRangeKey } from '../lib/range';
+import { useRemoteSnapshot, type ActiveRemoteConnection } from '../lib/remote';
 import type { ModelsResponse, RuntimeSeries } from '../lib/types';
 import { LIVE_REFETCH_FAST_MS, useJson } from '../lib/use-api';
 import { Page, PageHeader } from '../shell/page';
@@ -26,7 +28,15 @@ import { MemoryPressureAlert, StatusAlert, StatusBadge, SupervisorPanel } from '
 
 const SUMMARY_EVERY_MS = 10_000;
 
-export default function Engine(): ReactElement {
+function EngineContent({
+  remoteEngine,
+  remoteHostLabel,
+  remoteHostKind,
+}: {
+  remoteEngine: ActiveRemoteConnection | null;
+  remoteHostLabel: string | null;
+  remoteHostKind: 'portato' | 'mlx-serve' | null;
+}): ReactElement {
   const [params, setSearch] = useSearchParams();
   const live = useRuntimeLive();
   const unload = useUnload(useChatHost().state);
@@ -133,7 +143,10 @@ export default function Engine(): ReactElement {
             </CompactField>
           ) : undefined
         }
-        actions={engine.button ?? undefined}
+        actions={
+          engine.button ??
+          (remoteHostLabel !== null ? <Badge size="sm" tone="info">{`Remote · ${remoteHostLabel}`}</Badge> : undefined)
+        }
       />
       <p className="sr-only" aria-live="polite">
         {summary.text}
@@ -141,7 +154,23 @@ export default function Engine(): ReactElement {
       <StatusAlert live={live} process={process} />
       <MemoryPressureAlert process={process} />
       {live !== undefined && process === null ? (
-        <EmptyState title="Inference is not running" description="Live status appears here when the engine starts." />
+        remoteEngine === null || remoteHostLabel === null ? (
+          <EmptyState title="Inference is not running" description="Live status appears here when the engine starts." />
+        ) : live.status === 'starting' || remoteEngine.status === 'connecting' ? (
+          <EmptyState title={`Connecting to ${remoteHostLabel}…`} description="Waiting for the remote engine status." />
+        ) : live.status === 'unresponsive' ||
+          remoteEngine.status === 'reconnecting' ||
+          remoteEngine.status === 'error' ? (
+          <EmptyState
+            title={`Cannot reach ${remoteHostLabel}`}
+            description={remoteEngine.error ?? 'Waiting for the remote engine to come back online.'}
+          />
+        ) : (
+          <EmptyState
+            title={`Inference is not running on ${remoteHostLabel}`}
+            description="Start the engine on the host Mac to see live metrics here."
+          />
+        )
       ) : (
         <>
           <NowTicker live={live} process={process} history={history} />
@@ -177,8 +206,31 @@ export default function Engine(): ReactElement {
         live={live}
         starts={series.data === undefined ? range.starts : seriesStarts(series.data)}
         rangeControl={rangeControl}
+        remoteHostName={remoteHostLabel}
+        remoteHostKind={remoteHostKind}
       />
       {live?.supervisor == null ? null : <SupervisorPanel supervisor={live.supervisor} />}
     </Page>
+  );
+}
+
+export default function Engine(): ReactElement {
+  const remote = useRemoteSnapshot();
+  const remoteEngine = remote?.active.mode === 'remote-engine' ? remote.active : null;
+  const remoteHostLabel =
+    remoteEngine === null ? null : (remoteEngine.hostName ?? remoteEngine.hostAddress ?? 'Remote Mac');
+  const remoteHostKind =
+    remoteEngine === null
+      ? null
+      : (remote?.savedHosts.find((host) => host.hostId === remoteEngine.hostId)?.kind ?? 'portato');
+  const engineSourceKey = remoteEngine === null ? 'local' : `remote-engine:${remoteEngine.hostId ?? ''}`;
+
+  return (
+    <EngineContent
+      key={engineSourceKey}
+      remoteEngine={remoteEngine}
+      remoteHostLabel={remoteHostLabel}
+      remoteHostKind={remoteHostKind}
+    />
   );
 }

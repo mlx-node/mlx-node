@@ -322,6 +322,17 @@ describe('dashboard runtime — route ownership', () => {
       'GET /api/app/update',
       'POST /api/app/update',
       'POST /api/app/reveal',
+      'GET /api/remote/state',
+      'PUT /api/remote/host',
+      'POST /api/remote/host/pair/start',
+      'POST /api/remote/host/pair/cancel',
+      'DELETE /api/remote/host/devices/:id',
+      'POST /api/remote/discover',
+      'POST /api/remote/pair',
+      'POST /api/remote/hosts/manual',
+      'DELETE /api/remote/hosts/:id',
+      'POST /api/remote/connect',
+      'GET /api/remote/fs',
     ]);
   });
 

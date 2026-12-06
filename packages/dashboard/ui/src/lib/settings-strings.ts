@@ -6,6 +6,7 @@ export const SETTINGS = {
     appearance: 'Appearance',
     coding: 'Coding',
     integrations: 'Integrations',
+    remote: 'Remote',
     data: 'Data',
     licenses: 'Licenses',
   },
@@ -111,5 +112,10 @@ export const SETTINGS = {
     label: 'Coding settings',
     description: 'Claude Code in Work',
     keywords: ['settings', 'claude code', 'work', 'plugins', 'hooks', 'skills', 'mcp'],
+  },
+  goToRemote: {
+    label: 'Remote Access settings',
+    description: 'Share this Mac or connect to another Mac',
+    keywords: ['remote', 'lan', 'bonjour', 'pair', 'pin', 'host', 'network', 'mlx serve'],
   },
 } as const;

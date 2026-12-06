@@ -1,0 +1,2625 @@
+/**
+ * Single MAIN-process coordinator for Portato Remote Access covering both
+ * Host mode (e.g. Mac Studio sharing inference / remote control over PQ TLS)
+ * and Client mode (e.g. MacBook Air discovering, pairing, and connecting in
+ * Mode 2 Remote Engine or Mode 1 Remote Control).
+ *
+ * Strictly native-addon-free, Electron-import-free, and type-only with respect
+ * to `@mlx-node/dashboard`.
+ */
+
+import { randomUUID } from 'node:crypto';
+import { access } from 'node:fs/promises';
+import { isIPv4, isIPv6 } from 'node:net';
+import { join } from 'node:path';
+
+import type {
+  ActiveConnectionMode,
+  AddManualServerRequest,
+  ApiCall,
+  ApiErrorCode,
+  ApiResponse,
+  ConnectRemoteRequest,
+  DiscoveredPeer,
+  HostSharingMode,
+  PairHostRequest,
+  RemoteActionRequest,
+  RemoteConnectionStatus,
+  RemoteScope,
+  RemoteState,
+  RpcPort,
+  RpcPortEvents,
+  SavedRemoteHost,
+  StartPairingRequest,
+  UpdateHostConfigRequest,
+} from '@mlx-node/dashboard';
+
+import {
+  createRemoteControlBridge,
+  type RemoteControlBridge,
+  type RemoteControlBridgeStatusUpdate,
+} from './control-bridge.js';
+import {
+  createRemoteEngineProxy,
+  type DesktopEndpointPublisher,
+  type RemoteEngineProxy,
+  type RemoteEngineProxySnapshot,
+  type RemoteEngineTarget,
+} from './engine-proxy.js';
+import {
+  createRemoteGateway,
+  pairWithRemoteHost,
+  RemoteGatewayHttpError,
+  type InferenceTarget,
+  type PairCompletionResult,
+  type RemoteGateway,
+} from './gateway.js';
+import {
+  listLocalLanAddresses,
+  MdnsAdvertiser,
+  MdnsBrowser,
+  type DiscoveredMdnsPeer,
+  type LocalLanAddresses,
+  type MdnsCapability,
+  type MdnsSocket,
+} from './mdns.js';
+import {
+  loadOrCreateHostIdentity,
+  normalizeFingerprint,
+  normalizeShortCode,
+  PQ_TLS_GROUP,
+  type HostIdentity,
+} from './pq-tls.js';
+import {
+  DEFAULT_REMOTE_PORT,
+  defaultHostName,
+  openRemoteStore,
+  parsePairingCode,
+  type ConsumePairingPinOptions,
+  type PrivateFileWriter,
+  type RemoteStore,
+  type SecretBox,
+} from './store.js';
+import type { WsOptions } from './ws.js';
+
+const DEFAULT_PAIR_TIMEOUT_MS = 5_000;
+const MAX_PAIR_BUDGET_MS = 25_000;
+const MAX_PAIR_CANDIDATES = 8;
+const MAX_HOST_NAME_LENGTH = 128;
+const HOST_TELEMETRY_TIMEOUT_MS = 5_000;
+const MAX_ENGINE_SERIES_BUCKETS = 2000;
+
+const STATUS_BY_CODE: Readonly<Record<ApiErrorCode, number>> = {
+  E_BAD_REQUEST: 400,
+  E_FORBIDDEN: 403,
+  E_NOT_FOUND: 404,
+  E_METHOD_NOT_ALLOWED: 405,
+  E_CONFLICT: 409,
+  E_PAYLOAD_TOO_LARGE: 413,
+  E_UNSUPPORTED_MEDIA_TYPE: 415,
+  E_INTERNAL: 500,
+  E_UNAVAILABLE: 503,
+  E_TIMEOUT: 504,
+};
+
+export interface ExternalRendererConnector {
+  attachPort(port: RpcPort): () => void;
+}
+
+export interface RemoteEngineSnapshot extends RemoteEngineProxySnapshot {
+  active: boolean;
+  hostId: string | null;
+  hostName: string | null;
+  hostAddress: string | null;
+}
+
+export interface RemoteManagerOptions {
+  remoteDir: string;
+  secretBox: SecretBox;
+  getInferenceTarget: () => InferenceTarget | null;
+  openHostControlPort: () => Promise<RpcPort | null>;
+  attachRemoteControlRenderer: (connector: ExternalRendererConnector) => void;
+  restoreLocalRenderer: () => void;
+  onRemoteEngineModeChange?: (active: boolean) => Promise<void> | void;
+  onHostSharingChange?: (running: boolean) => void;
+  onStateChange?: (state: RemoteState) => void;
+
+  // Optional host metadata & test seams
+  mdnsSocketFactory?: () => Promise<MdnsSocket>;
+  getLanAddresses?: () => LocalLanAddresses;
+  publishEndpoint?: DesktopEndpointPublisher;
+  writePrivateFile?: PrivateFileWriter;
+  bindHost?: string;
+  gatewayPortOverride?: number;
+  deviceName?: string;
+  hardwareLabel?: string;
+  healthIntervalMs?: number;
+  probeTimeoutMs?: number;
+  pairTimeoutMs?: number;
+  maxPairBudgetMs?: number;
+  pairingTtlMs?: number;
+  mdnsGoodbyeDelayMs?: number;
+  mdnsQueryIntervalMs?: number;
+  mdnsSweepIntervalMs?: number;
+  reconnectBaseMs?: number;
+  reconnectMaxMs?: number;
+  wsOptions?: WsOptions;
+}
+
+export interface RemoteManager {
+  init(): Promise<RemoteState>;
+  getState(): RemoteState;
+  handleAction(request: RemoteActionRequest): Promise<ApiResponse>;
+  handleLocalRemoteApiCall(call: ApiCall): Promise<ApiResponse>;
+  getRemoteEngineSnapshot(): RemoteEngineSnapshot | null;
+  attachRemoteControlPort(port: RpcPort): boolean;
+  refreshNetwork(): void;
+  dispose(): Promise<void>;
+}
+
+// ---------------------------------------------------------------------------
+// Response & Validation Helpers
+// ---------------------------------------------------------------------------
+
+function okResponse(body: unknown, status = 200): ApiResponse {
+  return { ok: true, status, body };
+}
+
+function failResponse(code: ApiErrorCode, message: string): ApiResponse {
+  return { ok: false, code, status: STATUS_BY_CODE[code], message };
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isValidHostMode(value: unknown): value is HostSharingMode {
+  return value === 'off' || value === 'inference' || value === 'control';
+}
+
+function isValidScope(value: unknown): value is RemoteScope {
+  return value === 'inference' || value === 'control';
+}
+
+function isValidActiveMode(value: unknown): value is ActiveConnectionMode {
+  return value === 'local' || value === 'remote-engine' || value === 'remote-control';
+}
+
+function isValidPort(value: unknown, allowZero = false): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= (allowZero ? 0 : 1) && value <= 65535;
+}
+
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+function formatHostAddress(host: string, port: number): string {
+  const bare = host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host;
+  return bare.includes(':') ? `[${bare}]:${String(port)}` : `${bare}:${String(port)}`;
+}
+
+function capabilitiesForMode(mode: HostSharingMode): MdnsCapability[] {
+  if (mode === 'control') return ['inference', 'control'];
+  if (mode === 'inference') return ['inference'];
+  return [];
+}
+
+function dedupeStrings(values: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of values) {
+    const trimmed = raw.trim();
+    if (trimmed.length === 0 || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+  }
+  return out;
+}
+
+async function fileExists(path: string): Promise<boolean> {
+  try {
+    await access(path);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function isSecurityOrProtocolPairingError(err: unknown): boolean {
+  if (err instanceof RemoteGatewayHttpError) {
+    return true;
+  }
+  const msg = errorMessage(err).toLowerCase();
+  return (
+    msg.includes('short code') ||
+    msg.includes('verification code') ||
+    msg.includes('host id') ||
+    msg.includes('fingerprint') ||
+    msg.includes('ml-dsa-65') ||
+    msg.includes('pq group') ||
+    msg.includes('x25519mlkem768') ||
+    msg.includes('tlsv1.3') ||
+    msg.includes('scope escalation') ||
+    msg.includes('missing required fields') ||
+    msg.includes('invalid json') ||
+    msg.includes('unsupported /remote/info')
+  );
+}
+
+function mapPairingError(err: unknown): ApiResponse {
+  const msg = errorMessage(err);
+  if (err instanceof RemoteGatewayHttpError) {
+    if (err.statusCode === 400) return failResponse('E_BAD_REQUEST', msg);
+    if (err.statusCode === 401 || err.statusCode === 403) return failResponse('E_FORBIDDEN', msg);
+    if (err.statusCode === 429) return failResponse('E_CONFLICT', msg);
+    return failResponse('E_UNAVAILABLE', msg);
+  }
+  if (isSecurityOrProtocolPairingError(err)) {
+    return failResponse('E_FORBIDDEN', msg);
+  }
+  if (msg.toLowerCase().includes('timed out')) {
+    return failResponse('E_TIMEOUT', msg);
+  }
+  return failResponse('E_UNAVAILABLE', msg);
+}
+
+function mapControlConnectError(err: unknown): ApiResponse {
+  const msg = errorMessage(err);
+  const lower = msg.toLowerCase();
+  if (
+    lower.includes('http 401') ||
+    lower.includes('http 403') ||
+    lower.includes('fingerprint') ||
+    lower.includes('pq group') ||
+    lower.includes('x25519mlkem768') ||
+    lower.includes('tlsv1.3')
+  ) {
+    return failResponse('E_FORBIDDEN', msg);
+  }
+  if (lower.includes('timed out')) {
+    return failResponse('E_TIMEOUT', msg);
+  }
+  return failResponse('E_UNAVAILABLE', msg);
+}
+
+// ---------------------------------------------------------------------------
+// In-Memory Paired RpcPort Channel
+// ---------------------------------------------------------------------------
+
+type QueuedPortEvent = { kind: 'message'; data: unknown } | { kind: 'close' };
+
+interface PairedPortEndpoint {
+  queue: QueuedPortEvent[];
+  listener: RpcPortEvents | null;
+  flushing: boolean;
+  closed: boolean;
+  closeDelivered: boolean;
+  peer: PairedPortEndpoint | null;
+}
+
+/**
+ * Create a pair of connected in-memory {@link RpcPort} endpoints with
+ * `MessagePort`-compatible async delivery, `structuredClone` isolation, and
+ * ordered close delivery — without allocating ref'd `worker_threads` handles.
+ */
+export function createPairedRpcPorts(): [RpcPort, RpcPort] {
+  const endpointA: PairedPortEndpoint = {
+    queue: [],
+    listener: null,
+    flushing: false,
+    closed: false,
+    closeDelivered: false,
+    peer: null,
+  };
+  const endpointB: PairedPortEndpoint = {
+    queue: [],
+    listener: null,
+    flushing: false,
+    closed: false,
+    closeDelivered: false,
+    peer: null,
+  };
+  endpointA.peer = endpointB;
+  endpointB.peer = endpointA;
+
+  const scheduleFlush = (ep: PairedPortEndpoint): void => {
+    if (ep.flushing || ep.listener === null || ep.queue.length === 0) return;
+    ep.flushing = true;
+    queueMicrotask(() => {
+      ep.flushing = false;
+      while (ep.queue.length > 0 && ep.listener !== null) {
+        const next = ep.queue.shift()!;
+        const target = ep.listener;
+        if (next.kind === 'message') {
+          if (ep.closed) continue;
+          try {
+            target.onMessage(next.data);
+          } catch {
+            // Listener faults must not stall port delivery.
+          }
+        } else {
+          if (ep.closeDelivered) continue;
+          ep.closeDelivered = true;
+          ep.closed = true;
+          ep.queue.length = 0;
+          try {
+            target.onClose();
+          } catch {
+            // Listener faults must not break close teardown.
+          }
+        }
+      }
+    });
+  };
+
+  const makePort = (self: PairedPortEndpoint): RpcPort => ({
+    postMessage(message: unknown): void {
+      const cloned = structuredClone(message);
+      const peer = self.peer;
+      if (self.closed || peer === null || peer.closed) return;
+      peer.queue.push({ kind: 'message', data: cloned });
+      scheduleFlush(peer);
+    },
+
+    listen(events: RpcPortEvents): () => void {
+      self.listener = events;
+      if (self.closed && !self.closeDelivered && !self.queue.some((item) => item.kind === 'close')) {
+        self.queue.push({ kind: 'close' });
+      }
+      scheduleFlush(self);
+      return () => {
+        if (self.listener === events) {
+          self.listener = null;
+        }
+      };
+    },
+
+    close(): void {
+      if (self.closed) return;
+      self.closed = true;
+      self.queue.length = 0;
+      const peer = self.peer;
+      if (peer !== null && !peer.closeDelivered) {
+        peer.queue.push({ kind: 'close' });
+        scheduleFlush(peer);
+      }
+    },
+  });
+
+  return [makePort(endpointA), makePort(endpointB)];
+}
+
+// ---------------------------------------------------------------------------
+// Pure `/api/remote/*` ApiCall -> RemoteActionRequest Dispatcher
+// ---------------------------------------------------------------------------
+
+function decodePathParam(segment: string): { ok: true; value: string } | { ok: false; response: ApiResponse } {
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(segment);
+  } catch {
+    return {
+      ok: false,
+      response: failResponse('E_BAD_REQUEST', `Malformed percent-escape in path segment "${segment}".`),
+    };
+  }
+  if (decoded.includes('\0')) {
+    return { ok: false, response: failResponse('E_BAD_REQUEST', 'Path identifier contains invalid characters.') };
+  }
+  const trimmed = decoded.trim();
+  if (trimmed.length === 0) {
+    return { ok: false, response: failResponse('E_BAD_REQUEST', 'Path identifier cannot be empty.') };
+  }
+  return { ok: true, value: trimmed };
+}
+
+function parseUpdateHostPayload(
+  body: unknown,
+): { ok: true; payload: UpdateHostConfigRequest } | { ok: false; message: string } {
+  if (!isRecord(body)) {
+    return { ok: false, message: 'Request body must be a JSON object.' };
+  }
+  const payload: UpdateHostConfigRequest = {};
+  if (body.mode !== undefined) {
+    if (!isValidHostMode(body.mode)) {
+      return { ok: false, message: 'Field "mode" must be "off", "inference", or "control".' };
+    }
+    payload.mode = body.mode;
+  }
+  if (body.port !== undefined) {
+    if (!isValidPort(body.port, true)) {
+      return { ok: false, message: 'Field "port" must be an integer between 0 and 65535.' };
+    }
+    payload.port = body.port;
+  }
+  if (body.hostName !== undefined) {
+    if (typeof body.hostName !== 'string' || body.hostName.trim().length === 0) {
+      return { ok: false, message: 'Field "hostName" must be a non-empty string.' };
+    }
+    payload.hostName = body.hostName;
+  }
+  if (body.advertiseMdns !== undefined) {
+    if (typeof body.advertiseMdns !== 'boolean') {
+      return { ok: false, message: 'Field "advertiseMdns" must be a boolean.' };
+    }
+    payload.advertiseMdns = body.advertiseMdns;
+  }
+  return { ok: true, payload };
+}
+
+function parseStartPairingPayload(
+  body: unknown,
+): { ok: true; payload: StartPairingRequest } | { ok: false; message: string } {
+  if (!isRecord(body)) {
+    return { ok: false, message: 'Request body must be a JSON object.' };
+  }
+  if (!isValidScope(body.scope)) {
+    return { ok: false, message: 'Field "scope" must be "inference" or "control".' };
+  }
+  return { ok: true, payload: { scope: body.scope } };
+}
+
+function parsePairHostPayload(body: unknown): { ok: true; payload: PairHostRequest } | { ok: false; message: string } {
+  if (!isRecord(body)) {
+    return { ok: false, message: 'Request body must be a JSON object.' };
+  }
+  const payload: PairHostRequest = {};
+  if (body.host !== undefined) {
+    if (typeof body.host !== 'string') return { ok: false, message: 'Field "host" must be a string.' };
+    payload.host = body.host;
+  }
+  if (body.port !== undefined) {
+    if (!isValidPort(body.port, false)) return { ok: false, message: 'Field "port" must be a valid TCP port.' };
+    payload.port = body.port;
+  }
+  if (body.pin !== undefined) {
+    if (typeof body.pin !== 'string') return { ok: false, message: 'Field "pin" must be a string.' };
+    payload.pin = body.pin;
+  }
+  if (body.pairingCode !== undefined) {
+    if (typeof body.pairingCode !== 'string') return { ok: false, message: 'Field "pairingCode" must be a string.' };
+    payload.pairingCode = body.pairingCode;
+  }
+  if (body.scope !== undefined) {
+    if (!isValidScope(body.scope)) return { ok: false, message: 'Field "scope" must be "inference" or "control".' };
+    payload.scope = body.scope;
+  }
+  if (body.expectedShortCode !== undefined) {
+    if (typeof body.expectedShortCode !== 'string') {
+      return { ok: false, message: 'Field "expectedShortCode" must be a string.' };
+    }
+    payload.expectedShortCode = body.expectedShortCode;
+  }
+  return { ok: true, payload };
+}
+
+function parseAddManualPayload(
+  body: unknown,
+): { ok: true; payload: AddManualServerRequest } | { ok: false; message: string } {
+  if (!isRecord(body)) {
+    return { ok: false, message: 'Request body must be a JSON object.' };
+  }
+  if (typeof body.name !== 'string' || body.name.trim().length === 0) {
+    return { ok: false, message: 'Field "name" must be a non-empty string.' };
+  }
+  if (typeof body.url !== 'string' || body.url.trim().length === 0) {
+    return { ok: false, message: 'Field "url" must be a non-empty string.' };
+  }
+  if (body.token !== undefined && typeof body.token !== 'string') {
+    return { ok: false, message: 'Field "token" must be a string.' };
+  }
+  const payload: AddManualServerRequest = {
+    name: body.name,
+    url: body.url,
+    ...(body.token !== undefined ? { token: body.token } : {}),
+  };
+  return { ok: true, payload };
+}
+
+function parseConnectPayload(
+  body: unknown,
+): { ok: true; payload: ConnectRemoteRequest } | { ok: false; message: string } {
+  if (!isRecord(body)) {
+    return { ok: false, message: 'Request body must be a JSON object.' };
+  }
+  if (!isValidActiveMode(body.mode)) {
+    return { ok: false, message: 'Field "mode" must be "local", "remote-engine", or "remote-control".' };
+  }
+  if (body.hostId !== undefined && typeof body.hostId !== 'string') {
+    return { ok: false, message: 'Field "hostId" must be a string.' };
+  }
+  const payload: ConnectRemoteRequest = {
+    mode: body.mode,
+    ...(body.hostId !== undefined ? { hostId: body.hostId } : {}),
+  };
+  return { ok: true, payload };
+}
+
+/**
+ * Translate a local `/api/remote/*` {@link ApiCall} into a typed
+ * {@link RemoteActionRequest} and invoke `handleAction`.
+ *
+ * Covers the exact 10 local remote routes:
+ * - `GET    /api/remote/state`
+ * - `PUT    /api/remote/host`
+ * - `POST   /api/remote/host/pair/start`
+ * - `POST   /api/remote/host/pair/cancel`
+ * - `DELETE /api/remote/host/devices/:id`
+ * - `POST   /api/remote/discover`
+ * - `POST   /api/remote/pair`
+ * - `POST   /api/remote/hosts/manual`
+ * - `DELETE /api/remote/hosts/:id`
+ * - `POST   /api/remote/connect`
+ */
+export async function dispatchLocalRemoteCall(
+  call: ApiCall,
+  handleAction: (request: RemoteActionRequest) => Promise<ApiResponse>,
+): Promise<ApiResponse> {
+  let url: URL;
+  try {
+    url = new URL(call.path, 'http://localhost');
+  } catch {
+    return failResponse('E_BAD_REQUEST', 'Malformed request path.');
+  }
+  if (url.origin !== 'http://localhost') {
+    return failResponse('E_BAD_REQUEST', 'Malformed request path.');
+  }
+  const pathname = url.pathname;
+
+  const method = call.method.toUpperCase();
+  const segs = pathname.split('/').filter((s) => s.length > 0);
+  if (segs.length < 3 || segs[0] !== 'api' || segs[1] !== 'remote') {
+    return failResponse('E_NOT_FOUND', `No route matches ${method} ${pathname}`);
+  }
+
+  // GET /api/remote/state
+  if (segs.length === 3 && segs[2] === 'state') {
+    if (method !== 'GET') return failResponse('E_METHOD_NOT_ALLOWED', `Method ${method} not allowed for ${pathname}`);
+    return await handleAction({ action: 'get-state' });
+  }
+
+  // PUT /api/remote/host
+  if (segs.length === 3 && segs[2] === 'host') {
+    if (method !== 'PUT') return failResponse('E_METHOD_NOT_ALLOWED', `Method ${method} not allowed for ${pathname}`);
+    if (call.bodyError !== undefined) return failResponse('E_BAD_REQUEST', call.bodyError);
+    const parsed = parseUpdateHostPayload(call.body);
+    if (!parsed.ok) return failResponse('E_BAD_REQUEST', parsed.message);
+    return await handleAction({ action: 'update-host', payload: parsed.payload });
+  }
+
+  // POST /api/remote/host/pair/start
+  if (segs.length === 5 && segs[2] === 'host' && segs[3] === 'pair' && segs[4] === 'start') {
+    if (method !== 'POST') return failResponse('E_METHOD_NOT_ALLOWED', `Method ${method} not allowed for ${pathname}`);
+    if (call.bodyError !== undefined) return failResponse('E_BAD_REQUEST', call.bodyError);
+    const parsed = parseStartPairingPayload(call.body);
+    if (!parsed.ok) return failResponse('E_BAD_REQUEST', parsed.message);
+    return await handleAction({ action: 'start-pairing', payload: parsed.payload });
+  }
+
+  // POST /api/remote/host/pair/cancel
+  if (segs.length === 5 && segs[2] === 'host' && segs[3] === 'pair' && segs[4] === 'cancel') {
+    if (method !== 'POST') return failResponse('E_METHOD_NOT_ALLOWED', `Method ${method} not allowed for ${pathname}`);
+    return await handleAction({ action: 'cancel-pairing' });
+  }
+
+  // DELETE /api/remote/host/devices/:id
+  if (segs.length === 5 && segs[2] === 'host' && segs[3] === 'devices') {
+    if (method !== 'DELETE')
+      return failResponse('E_METHOD_NOT_ALLOWED', `Method ${method} not allowed for ${pathname}`);
+    const decoded = decodePathParam(segs[4]!);
+    if (!decoded.ok) return decoded.response;
+    return await handleAction({ action: 'revoke-device', deviceId: decoded.value });
+  }
+
+  // POST /api/remote/discover
+  if (segs.length === 3 && segs[2] === 'discover') {
+    if (method !== 'POST') return failResponse('E_METHOD_NOT_ALLOWED', `Method ${method} not allowed for ${pathname}`);
+    return await handleAction({ action: 'discover' });
+  }
+
+  // POST /api/remote/pair
+  if (segs.length === 3 && segs[2] === 'pair') {
+    if (method !== 'POST') return failResponse('E_METHOD_NOT_ALLOWED', `Method ${method} not allowed for ${pathname}`);
+    if (call.bodyError !== undefined) return failResponse('E_BAD_REQUEST', call.bodyError);
+    const parsed = parsePairHostPayload(call.body);
+    if (!parsed.ok) return failResponse('E_BAD_REQUEST', parsed.message);
+    return await handleAction({ action: 'pair-host', payload: parsed.payload });
+  }
+
+  // POST /api/remote/hosts/manual
+  if (segs.length === 4 && segs[2] === 'hosts' && segs[3] === 'manual') {
+    if (method !== 'POST') return failResponse('E_METHOD_NOT_ALLOWED', `Method ${method} not allowed for ${pathname}`);
+    if (call.bodyError !== undefined) return failResponse('E_BAD_REQUEST', call.bodyError);
+    const parsed = parseAddManualPayload(call.body);
+    if (!parsed.ok) return failResponse('E_BAD_REQUEST', parsed.message);
+    return await handleAction({ action: 'add-manual-host', payload: parsed.payload });
+  }
+
+  // DELETE /api/remote/hosts/:id
+  if (segs.length === 4 && segs[2] === 'hosts') {
+    if (method !== 'DELETE')
+      return failResponse('E_METHOD_NOT_ALLOWED', `Method ${method} not allowed for ${pathname}`);
+    const decoded = decodePathParam(segs[3]!);
+    if (!decoded.ok) return decoded.response;
+    return await handleAction({ action: 'forget-host', hostId: decoded.value });
+  }
+
+  // POST /api/remote/connect
+  if (segs.length === 3 && segs[2] === 'connect') {
+    if (method !== 'POST') return failResponse('E_METHOD_NOT_ALLOWED', `Method ${method} not allowed for ${pathname}`);
+    if (call.bodyError !== undefined) return failResponse('E_BAD_REQUEST', call.bodyError);
+    const parsed = parseConnectPayload(call.body);
+    if (!parsed.ok) return failResponse('E_BAD_REQUEST', parsed.message);
+    return await handleAction({ action: 'connect', payload: parsed.payload });
+  }
+
+  return failResponse('E_NOT_FOUND', `No route matches ${method} ${pathname}`);
+}
+
+// ---------------------------------------------------------------------------
+// RemoteManager Implementation
+// ---------------------------------------------------------------------------
+
+export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
+  const bindHost = opts.bindHost ?? '::';
+  const localDeviceName = (opts.deviceName?.trim() || defaultHostName()).slice(0, MAX_HOST_NAME_LENGTH);
+  const hardwareLabel = opts.hardwareLabel ?? (process.platform === 'darwin' ? 'Mac' : process.platform);
+  const pairTimeoutMs = opts.pairTimeoutMs ?? DEFAULT_PAIR_TIMEOUT_MS;
+
+  const getLanAddressesFn: () => LocalLanAddresses =
+    opts.getLanAddresses ??
+    (bindHost === '127.0.0.1'
+      ? () => ({ ipv4: ['127.0.0.1'], ipv6: [] })
+      : bindHost === '::1'
+        ? () => ({ ipv4: [], ipv6: ['::1'] })
+        : () => listLocalLanAddresses());
+
+  let identity: HostIdentity | null = null;
+  let store: RemoteStore | null = null;
+  let gateway: RemoteGateway | null = null;
+  let mdnsAdvertiser: MdnsAdvertiser | null = null;
+  let mdnsBrowser: MdnsBrowser | null = null;
+  let engineProxy: RemoteEngineProxy | null = null;
+  let controlBridge: RemoteControlBridge | null = null;
+
+  let initialized = false;
+  let initPromise: Promise<RemoteState> | null = null;
+  let disposed = false;
+  let disposePromise: Promise<void> | null = null;
+
+  let hostRunning = false;
+  let hostSharingReported = false;
+  let hostError: string | null = null;
+  let liveModeCeiling: HostSharingMode | null = null;
+  let pairingTimer: ReturnType<typeof setTimeout> | null = null;
+
+  let discovering = false;
+  let discoveredPeers: DiscoveredMdnsPeer[] = [];
+
+  let activeMode: ActiveConnectionMode = 'local';
+  let activeStatus: RemoteConnectionStatus = 'disconnected';
+  let activeHostId: string | null = null;
+  let activeHostName: string | null = null;
+  let activeHostAddress: string | null = null;
+  let activePqGroup: string | null = null;
+  let activeError: string | null = null;
+  let activeLocalProxyUrl: string | null = null;
+
+  let connectGeneration = 0;
+  let hostOpChain: Promise<void> = Promise.resolve();
+  let connectOpChain: Promise<void> = Promise.resolve();
+  let discoveryOpChain: Promise<void> = Promise.resolve();
+
+  interface PendingHostTelemetryCall {
+    resolve: (value: unknown) => void;
+    timer: ReturnType<typeof setTimeout>;
+  }
+
+  let hostTelemetryPort: RpcPort | null = null;
+  let hostTelemetryDetach: (() => void) | null = null;
+  let hostTelemetryPortPromise: Promise<RpcPort | null> | null = null;
+  let hostTelemetryNextId = 1;
+  let hostTelemetryGeneration = 0;
+  const hostTelemetryPending = new Map<number, PendingHostTelemetryCall>();
+
+  const isAllowedHostTelemetryPath = (path: string): boolean => {
+    if (path === '/api/runtime/live') return true;
+    if (!path.startsWith('/api/runtime/series?')) return false;
+    try {
+      const parsed = new URL(path, 'http://localhost');
+      return parsed.origin === 'http://localhost' && parsed.pathname === '/api/runtime/series';
+    } catch {
+      return false;
+    }
+  };
+
+  const drainPendingHostTelemetry = (): void => {
+    for (const [callId, entry] of Array.from(hostTelemetryPending.entries())) {
+      hostTelemetryPending.delete(callId);
+      clearTimeout(entry.timer);
+      entry.resolve(null);
+    }
+  };
+
+  const closeHostTelemetryPort = (): void => {
+    hostTelemetryGeneration += 1;
+    hostTelemetryPortPromise = null;
+    const detach = hostTelemetryDetach;
+    hostTelemetryDetach = null;
+    const port = hostTelemetryPort;
+    hostTelemetryPort = null;
+    drainPendingHostTelemetry();
+    try {
+      detach?.();
+    } catch {
+      // Ignore listener teardown errors.
+    }
+    if (port !== null) {
+      try {
+        port.close();
+      } catch {
+        // Already closed.
+      }
+    }
+  };
+
+  const ensureHostTelemetryPort = (): Promise<RpcPort | null> => {
+    if (disposed || getEffectiveHostMode() === 'off') {
+      return Promise.resolve(null);
+    }
+    if (hostTelemetryPort !== null) {
+      return Promise.resolve(hostTelemetryPort);
+    }
+    if (hostTelemetryPortPromise !== null) {
+      return hostTelemetryPortPromise;
+    }
+
+    const gen = hostTelemetryGeneration;
+    let openPromise: Promise<RpcPort | null> | null = null;
+    openPromise = (async (): Promise<RpcPort | null> => {
+      try {
+        let opened: RpcPort | null;
+        try {
+          opened = await opts.openHostControlPort();
+        } catch {
+          return null;
+        }
+        if (opened === null) return null;
+        if (disposed || gen !== hostTelemetryGeneration || getEffectiveHostMode() === 'off') {
+          try {
+            opened.close();
+          } catch {
+            // Already closed.
+          }
+          return null;
+        }
+
+        hostTelemetryPort = opened;
+        try {
+          hostTelemetryDetach = opened.listen({
+            onMessage(data: unknown): void {
+              if (!isRecord(data) || data.kind !== 'response' || typeof data.id !== 'number') return;
+              const entry = hostTelemetryPending.get(data.id);
+              if (entry === undefined) return;
+              hostTelemetryPending.delete(data.id);
+              clearTimeout(entry.timer);
+              const resp = data.response;
+              if (isRecord(resp) && resp.ok === true) {
+                entry.resolve(resp.body);
+              } else {
+                entry.resolve(null);
+              }
+            },
+            onClose(): void {
+              if (hostTelemetryPort === opened) {
+                hostTelemetryPort = null;
+                const detach = hostTelemetryDetach;
+                hostTelemetryDetach = null;
+                try {
+                  detach?.();
+                } catch {
+                  // Ignore listener teardown errors.
+                }
+                drainPendingHostTelemetry();
+              }
+            },
+          });
+        } catch {
+          if (hostTelemetryPort === opened) {
+            hostTelemetryPort = null;
+          }
+          try {
+            opened.close();
+          } catch {
+            // Already closed.
+          }
+          return null;
+        }
+
+        return hostTelemetryPort === opened ? opened : null;
+      } finally {
+        if (hostTelemetryPortPromise === openPromise) {
+          hostTelemetryPortPromise = null;
+        }
+      }
+    })();
+
+    hostTelemetryPortPromise = openPromise;
+    return openPromise;
+  };
+
+  const requestHostControlApi = async (path: string): Promise<unknown> => {
+    if (!isAllowedHostTelemetryPath(path)) {
+      return null;
+    }
+    const port = await ensureHostTelemetryPort();
+    if (port === null || disposed || hostTelemetryPort !== port) {
+      return null;
+    }
+
+    const id = hostTelemetryNextId++;
+    return await new Promise<unknown>((resolve) => {
+      const timer = setTimeout(() => {
+        const entry = hostTelemetryPending.get(id);
+        if (entry === undefined) return;
+        hostTelemetryPending.delete(id);
+        try {
+          if (hostTelemetryPort === port) {
+            port.postMessage({ kind: 'cancel', id });
+          }
+        } catch {
+          // Best-effort cancellation on timeout.
+        }
+        entry.resolve(null);
+      }, HOST_TELEMETRY_TIMEOUT_MS);
+      timer.unref();
+
+      hostTelemetryPending.set(id, { resolve, timer });
+      try {
+        port.postMessage({ kind: 'call', id, call: { method: 'GET', path } });
+      } catch {
+        const entry = hostTelemetryPending.get(id);
+        if (entry !== undefined) {
+          hostTelemetryPending.delete(id);
+          clearTimeout(entry.timer);
+        }
+        closeHostTelemetryPort();
+        resolve(null);
+      }
+    });
+  };
+
+  const HOST_MODE_RANK: Readonly<Record<HostSharingMode, number>> = {
+    off: 0,
+    inference: 1,
+    control: 2,
+  };
+
+  const getEffectiveHostMode = (): HostSharingMode => {
+    const persisted = store?.getHostConfig().mode ?? 'off';
+    if (liveModeCeiling === null) return persisted;
+    return HOST_MODE_RANK[liveModeCeiling] < HOST_MODE_RANK[persisted] ? liveModeCeiling : persisted;
+  };
+
+  const enqueueHostOp = <T>(fn: () => Promise<T>): Promise<T> => {
+    const next = hostOpChain.then(fn, fn);
+    hostOpChain = next.then(
+      () => {},
+      () => {},
+    );
+    return next;
+  };
+
+  const enqueueConnectOp = <T>(fn: () => Promise<T>): Promise<T> => {
+    const next = connectOpChain.then(fn, fn);
+    connectOpChain = next.then(
+      () => {},
+      () => {},
+    );
+    return next;
+  };
+
+  const enqueueDiscoveryOp = (fn: () => Promise<void>): Promise<void> => {
+    const next = discoveryOpChain.then(fn, fn);
+    discoveryOpChain = next.then(
+      () => {},
+      () => {},
+    );
+    return next;
+  };
+
+  const getReachableLanAddresses = (): LocalLanAddresses => {
+    const lan = getLanAddressesFn();
+    const family =
+      gateway?.getBoundFamily() ??
+      (bindHost === '::' ? 'dual' : isIPv4(bindHost) ? 'ipv4' : isIPv6(bindHost) ? 'ipv6' : 'dual');
+    if (family === 'ipv4') return { ipv4: lan.ipv4, ipv6: [] };
+    if (family === 'ipv6') return { ipv4: [], ipv6: lan.ipv6 };
+    return lan;
+  };
+
+  const getLocalAddressesList = (): string[] => {
+    const lan = getReachableLanAddresses();
+    return dedupeStrings([...lan.ipv4, ...lan.ipv6]);
+  };
+
+  const clearPairingTimer = (): void => {
+    if (pairingTimer !== null) {
+      clearTimeout(pairingTimer);
+      pairingTimer = null;
+    }
+  };
+
+  const armPairingTimer = (expiresAt: number): void => {
+    clearPairingTimer();
+    const delayMs = Math.max(1, expiresAt - Date.now());
+    pairingTimer = setTimeout(() => {
+      pairingTimer = null;
+      if (disposed || store === null) return;
+      const active = store.getActivePairing();
+      if (active === null) {
+        mdnsAdvertiser?.update({ pairingOpen: false });
+        emitState();
+      } else {
+        // Node/libuv timers can fire 1 ms early relative to Date.now(); re-arm until expired.
+        armPairingTimer(active.expiresAt);
+      }
+    }, delayMs);
+    pairingTimer.unref();
+  };
+
+  const notifyHostSharingChange = (running: boolean): void => {
+    if (hostSharingReported === running) return;
+    hostSharingReported = running;
+    try {
+      opts.onHostSharingChange?.(running);
+    } catch {
+      // Never let a powerSaveBlocker hook break host lifecycle.
+    }
+  };
+
+  const getState = (): RemoteState => {
+    if (identity === null || store === null) {
+      return {
+        available: false,
+        isRemoteSession: false,
+        host: {
+          mode: 'off',
+          running: false,
+          port: DEFAULT_REMOTE_PORT,
+          boundPort: null,
+          hostName: localDeviceName,
+          advertiseMdns: false,
+          hostId: '',
+          addresses: [],
+          certFingerprint256: '',
+          shortCode: '',
+          pqGroup: PQ_TLS_GROUP,
+          identityAlgorithm: 'ML-DSA-65',
+          activePairing: null,
+          devices: [],
+          activeConnections: 0,
+          error: hostError,
+        },
+        active: {
+          mode: 'local',
+          status: 'disconnected',
+          hostId: null,
+          hostName: null,
+          hostAddress: null,
+          pqGroup: null,
+          error: null,
+          localProxyUrl: null,
+        },
+        discovered: [],
+        savedHosts: [],
+        discovering: false,
+      };
+    }
+
+    const hostConfig = store.getHostConfig();
+    const connectedDeviceIds = gateway?.getConnectedDeviceIds();
+    const discovered: DiscoveredPeer[] = discoveredPeers.map((peer) => ({
+      hostId: peer.hostId,
+      name: peer.name,
+      addresses: [...peer.addresses],
+      port: peer.port,
+      certFpPrefix: peer.certFpPrefix,
+      capabilities: [...peer.capabilities],
+      ...(peer.hardware !== undefined ? { hardware: peer.hardware } : {}),
+      ...(peer.pairingOpen !== undefined ? { pairingOpen: peer.pairingOpen } : {}),
+      lastSeenAt: peer.lastSeenAt,
+    }));
+
+    return {
+      available: true,
+      isRemoteSession: activeMode === 'remote-control',
+      host: {
+        mode: hostConfig.mode,
+        running: hostRunning,
+        port: hostConfig.port,
+        boundPort: gateway?.getBoundPort() ?? null,
+        hostName: hostConfig.hostName,
+        advertiseMdns: hostConfig.advertiseMdns,
+        hostId: identity.hostId,
+        addresses: getLocalAddressesList(),
+        certFingerprint256: identity.certFingerprint256,
+        shortCode: identity.shortCode,
+        pqGroup: PQ_TLS_GROUP,
+        identityAlgorithm: 'ML-DSA-65',
+        activePairing: store.getActivePairing(),
+        devices: store.listDevices(connectedDeviceIds),
+        activeConnections: gateway?.getActiveConnectionCount() ?? 0,
+        error: hostError,
+      },
+      active: {
+        mode: activeMode,
+        status: activeStatus,
+        hostId: activeHostId,
+        hostName: activeHostName,
+        hostAddress: activeHostAddress,
+        pqGroup: activePqGroup,
+        error: activeError,
+        localProxyUrl: activeLocalProxyUrl,
+      },
+      discovered,
+      savedHosts: store.listSavedHosts(),
+      discovering,
+    };
+  };
+
+  const emitState = (): void => {
+    if (disposed || identity === null || store === null) return;
+    const snapshot = getState();
+    if (controlBridge !== null) {
+      controlBridge.pushLocalRemoteState(snapshot);
+    }
+    try {
+      opts.onStateChange?.(snapshot);
+    } catch {
+      // Never let a state observer error disrupt manager operations.
+    }
+  };
+
+  const createObservedGatewayStore = (targetStore: RemoteStore): RemoteStore => {
+    return new Proxy(targetStore, {
+      get(target, prop) {
+        if (prop === 'consumePairingPin') {
+          return async (consumeOpts: ConsumePairingPinOptions) => {
+            const result = await target.consumePairingPin(consumeOpts);
+            if (!disposed && (result.ok || target.getActivePairing() === null)) {
+              clearPairingTimer();
+              mdnsAdvertiser?.update({ pairingOpen: false });
+              emitState();
+            }
+            return result;
+          };
+        }
+        const value: unknown = Reflect.get(target, prop, target);
+        return typeof value === 'function' ? (value as (...args: unknown[]) => unknown).bind(target) : value;
+      },
+    });
+  };
+
+  const stopMdnsAdvertiser = async (): Promise<void> => {
+    const adv = mdnsAdvertiser;
+    mdnsAdvertiser = null;
+    if (adv !== null) {
+      await adv.stop().catch(() => {});
+    }
+  };
+
+  const reconcileMdnsAdvertiser = async (): Promise<void> => {
+    if (disposed || identity === null || store === null) return;
+    const hostConfig = store.getHostConfig();
+    const boundPort = gateway?.getBoundPort() ?? null;
+    if (!hostRunning || hostConfig.mode === 'off' || !hostConfig.advertiseMdns || boundPort === null) {
+      await stopMdnsAdvertiser();
+      return;
+    }
+
+    const capabilities = capabilitiesForMode(hostConfig.mode);
+    const pairingOpen = store.getActivePairing() !== null;
+    if (mdnsAdvertiser !== null) {
+      mdnsAdvertiser.update({
+        instanceName: hostConfig.hostName,
+        port: boundPort,
+        capabilities,
+        pairingOpen,
+      });
+      return;
+    }
+
+    const adv = new MdnsAdvertiser({
+      hostId: identity.hostId,
+      instanceName: hostConfig.hostName,
+      port: boundPort,
+      certFpPrefix: normalizeFingerprint(identity.certFingerprint256).slice(0, 16),
+      capabilities,
+      hardware: hardwareLabel,
+      pairingOpen,
+      ...(opts.mdnsSocketFactory !== undefined ? { socketFactory: opts.mdnsSocketFactory } : {}),
+      getAddresses: getReachableLanAddresses,
+      ...(opts.mdnsGoodbyeDelayMs !== undefined ? { goodbyeDelayMs: opts.mdnsGoodbyeDelayMs } : {}),
+    });
+
+    try {
+      await adv.start();
+      if (disposed || !hostRunning || !store.getHostConfig().advertiseMdns) {
+        await adv.stop().catch(() => {});
+        return;
+      }
+      mdnsAdvertiser = adv;
+    } catch {
+      // Best-effort: host remains reachable via IP / pairing code even if mDNS fails.
+      await adv.stop().catch(() => {});
+    }
+  };
+
+  const stopHostServices = async (): Promise<void> => {
+    clearPairingTimer();
+    store?.cancelPairing();
+    await stopMdnsAdvertiser();
+    const gw = gateway;
+    gateway = null;
+    hostRunning = false;
+    closeHostTelemetryPort();
+    if (gw !== null) {
+      await gw.stop().catch(() => {});
+    }
+    closeHostTelemetryPort();
+    notifyHostSharingChange(false);
+  };
+
+  const bindCandidateHostGateway = async (
+    listenPort: number,
+  ): Promise<{ ok: true; gateway: RemoteGateway } | { ok: false; error: string }> => {
+    if (identity === null || store === null) {
+      return { ok: false, error: 'Remote manager is not initialized.' };
+    }
+
+    const gw = createRemoteGateway({
+      identity,
+      store: createObservedGatewayStore(store),
+      getMode: getEffectiveHostMode,
+      getHostName: () => store?.getHostConfig().hostName ?? localDeviceName,
+      port: listenPort,
+      host: bindHost,
+      getInferenceTarget: opts.getInferenceTarget,
+      openControlPort: opts.openHostControlPort,
+      getEngineLive: () => requestHostControlApi('/api/runtime/live'),
+      getEngineSeries: ({ from, to, bucketMs }) => {
+        const qs = new URLSearchParams({
+          from: String(from),
+          to: String(to),
+          bucketMs: String(bucketMs),
+        }).toString();
+        return requestHostControlApi(`/api/runtime/series?${qs}`);
+      },
+      onConnectionsChange: () => {
+        if (gateway === gw) {
+          emitState();
+        }
+      },
+      ...(opts.wsOptions !== undefined ? { wsOptions: opts.wsOptions } : {}),
+    });
+
+    try {
+      await gw.start();
+    } catch (err) {
+      return { ok: false, error: errorMessage(err) };
+    }
+
+    if (disposed) {
+      await gw.stop().catch(() => {});
+      return { ok: false, error: 'Remote manager has been disposed.' };
+    }
+
+    return { ok: true, gateway: gw };
+  };
+
+  const startHostGateway = async (): Promise<{ ok: true } | { ok: false; error: string }> => {
+    if (identity === null || store === null) {
+      return { ok: false, error: 'Remote manager is not initialized.' };
+    }
+    const hostConfig = store.getHostConfig();
+    const listenPort = opts.gatewayPortOverride ?? hostConfig.port;
+
+    const bound = await bindCandidateHostGateway(listenPort);
+    if (!bound.ok) {
+      hostRunning = false;
+      hostError = bound.error;
+      await stopMdnsAdvertiser();
+      notifyHostSharingChange(false);
+      return bound;
+    }
+
+    gateway = bound.gateway;
+    hostRunning = true;
+    hostError = null;
+    notifyHostSharingChange(true);
+    await reconcileMdnsAdvertiser();
+    return { ok: true };
+  };
+
+  const createRemoteControlConnector = (bridge: RemoteControlBridge): ExternalRendererConnector => ({
+    attachPort(port: RpcPort): () => void {
+      if (disposed || controlBridge !== bridge || activeMode !== 'remote-control') {
+        try {
+          port.close();
+        } catch {
+          // Already closed.
+        }
+        return () => {};
+      }
+      const detach = bridge.attachRendererPort(port);
+      bridge.pushLocalRemoteState(getState());
+      return detach;
+    },
+  });
+
+  const stopControlBridgeInternal = (): boolean => {
+    const hadBridge = controlBridge !== null || activeMode === 'remote-control';
+    const bridge = controlBridge;
+    controlBridge = null;
+
+    if (bridge !== null) {
+      bridge.stop();
+    }
+    return hadBridge;
+  };
+
+  const stopEngineProxyInternal = async (): Promise<void> => {
+    const proxy = engineProxy;
+    engineProxy = null;
+    if (proxy !== null) {
+      await proxy.stop().catch(() => {});
+    }
+  };
+
+  const resetActiveToLocal = (): void => {
+    activeMode = 'local';
+    activeStatus = 'disconnected';
+    activeHostId = null;
+    activeHostName = null;
+    activeHostAddress = null;
+    activePqGroup = null;
+    activeError = null;
+    activeLocalProxyUrl = null;
+  };
+
+  const startRemoteEngineForHost = async (
+    savedHost: SavedRemoteHost,
+    token: string | null,
+    gen: number,
+    persistPreference: boolean,
+    isBootResume: boolean,
+  ): Promise<{ ok: true } | { ok: false; code: ApiErrorCode; message: string }> => {
+    if (store === null) {
+      return { ok: false, code: 'E_UNAVAILABLE', message: 'Remote manager is not initialized.' };
+    }
+
+    let target: RemoteEngineTarget;
+    let displayAddress: string;
+    if (savedHost.kind === 'portato') {
+      if (
+        typeof savedHost.certFingerprint256 !== 'string' ||
+        savedHost.certFingerprint256.length === 0 ||
+        token === null ||
+        token.length === 0
+      ) {
+        return {
+          ok: false,
+          code: 'E_FORBIDDEN',
+          message: 'Saved Portato host credentials are missing; please pair again.',
+        };
+      }
+      target = {
+        kind: 'portato',
+        hostId: savedHost.hostId,
+        hostName: savedHost.name,
+        host: savedHost.host,
+        port: savedHost.port,
+        certFingerprint256: savedHost.certFingerprint256,
+        deviceToken: token,
+      };
+      displayAddress = formatHostAddress(savedHost.host, savedHost.port);
+    } else {
+      const baseUrl = savedHost.baseUrl ?? `http://${formatHostAddress(savedHost.host, savedHost.port)}`;
+      target = {
+        kind: 'mlx-serve',
+        hostId: savedHost.hostId,
+        hostName: savedHost.name,
+        baseUrl,
+        token,
+      };
+      displayAddress = baseUrl;
+    }
+
+    let proxy: RemoteEngineProxy;
+    try {
+      proxy = createRemoteEngineProxy({
+        target,
+        ...(opts.publishEndpoint !== undefined ? { publishEndpoint: opts.publishEndpoint } : {}),
+        ...(opts.healthIntervalMs !== undefined ? { healthIntervalMs: opts.healthIntervalMs } : {}),
+        ...(opts.probeTimeoutMs !== undefined ? { probeTimeoutMs: opts.probeTimeoutMs } : {}),
+        onStatus: (update) => {
+          if (engineProxy !== proxy || disposed) return;
+          activeStatus = update.status;
+          activePqGroup = update.pqGroup;
+          activeError = update.error;
+          activeLocalProxyUrl = update.localUrl;
+          emitState();
+        },
+      });
+    } catch (err) {
+      const msg = errorMessage(err);
+      if (isBootResume) {
+        activeMode = 'remote-engine';
+        activeStatus = 'error';
+        activeHostId = savedHost.hostId;
+        activeHostName = savedHost.name;
+        activeHostAddress = displayAddress;
+        activePqGroup = null;
+        activeError = msg;
+        activeLocalProxyUrl = null;
+        emitState();
+      }
+      return { ok: false, code: 'E_BAD_REQUEST', message: msg };
+    }
+
+    // Phase 1: probe candidate remote host WITHOUT touching the currently working engine
+    // or publishing `inference.json`. If the probe fails, the working engine stays intact.
+    try {
+      await proxy.start({ deferPublish: true });
+    } catch (err) {
+      const msg = errorMessage(err);
+      await proxy.stop().catch(() => {});
+      if (disposed || gen !== connectGeneration) {
+        return { ok: false, code: 'E_CONFLICT', message: 'Connection request was superseded.' };
+      }
+      if (isBootResume) {
+        activeMode = 'remote-engine';
+        activeStatus = 'error';
+        activeHostId = savedHost.hostId;
+        activeHostName = savedHost.name;
+        activeHostAddress = displayAddress;
+        activePqGroup = null;
+        activeError = msg;
+        activeLocalProxyUrl = null;
+        emitState();
+      }
+      return { ok: false, code: 'E_UNAVAILABLE', message: msg };
+    }
+
+    if (disposed || gen !== connectGeneration) {
+      await proxy.stop().catch(() => {});
+      return { ok: false, code: 'E_CONFLICT', message: 'Connection request was superseded.' };
+    }
+
+    // Phase 2: pause & drain any retiring proxy's background publisher BEFORE
+    // atomically publishing `inference.json` for the verified candidate proxy.
+    // The retiring proxy's loopback HTTP server and existing `inference.json` stay
+    // 100% live while paused; if candidate publication fails or is superseded, the
+    // retiring proxy resumes polling with zero endpoint loss.
+    const prevProxy = engineProxy;
+    if (prevProxy !== null) {
+      await prevProxy.pausePublication();
+      if (disposed || gen !== connectGeneration) {
+        if (!disposed && engineProxy === prevProxy) {
+          prevProxy.resumePublication();
+        }
+        await proxy.stop().catch(() => {});
+        return { ok: false, code: 'E_CONFLICT', message: 'Connection request was superseded.' };
+      }
+    }
+
+    try {
+      await proxy.activatePublication();
+    } catch (err) {
+      const msg = errorMessage(err);
+      await proxy.stop().catch(() => {});
+      if (!disposed && engineProxy === prevProxy) {
+        prevProxy?.resumePublication();
+      }
+      if (disposed || gen !== connectGeneration) {
+        return { ok: false, code: 'E_CONFLICT', message: 'Connection request was superseded.' };
+      }
+      if (isBootResume) {
+        activeMode = 'remote-engine';
+        activeStatus = 'error';
+        activeHostId = savedHost.hostId;
+        activeHostName = savedHost.name;
+        activeHostAddress = displayAddress;
+        activePqGroup = null;
+        activeError = msg;
+        activeLocalProxyUrl = null;
+        emitState();
+      }
+      return { ok: false, code: 'E_UNAVAILABLE', message: msg };
+    }
+
+    if (disposed || gen !== connectGeneration) {
+      await proxy.stop().catch(() => {});
+      if (!disposed && engineProxy === prevProxy) {
+        prevProxy?.resumePublication();
+      }
+      return { ok: false, code: 'E_CONFLICT', message: 'Connection request was superseded.' };
+    }
+
+    // Phase 3: publication committed — swap live state first, then retire the previous
+    // control bridge, previous remote proxy, and local sidecar.
+    const retiringProxy = engineProxy;
+    const wasRemoteControl = stopControlBridgeInternal();
+    engineProxy = proxy;
+
+    const snap = proxy.getSnapshot();
+    activeMode = 'remote-engine';
+    activeStatus = snap.status;
+    activeHostId = savedHost.hostId;
+    activeHostName = savedHost.name;
+    activeHostAddress = displayAddress;
+    activePqGroup = snap.pqGroup;
+    activeError = snap.error;
+    activeLocalProxyUrl = snap.localUrl;
+    emitState();
+
+    if (wasRemoteControl) {
+      try {
+        opts.restoreLocalRenderer();
+      } catch {
+        // Never let renderer restore faults interrupt a committed remote-engine switch.
+      }
+    }
+    if (retiringProxy !== null) {
+      await retiringProxy.stop().catch(() => {});
+    }
+    try {
+      await opts.onRemoteEngineModeChange?.(true);
+    } catch {
+      // Best-effort local sidecar stop once the new remote proxy has published.
+    }
+
+    if (disposed || gen !== connectGeneration) {
+      if (engineProxy === proxy) {
+        engineProxy = null;
+      }
+      await proxy.stop().catch(() => {});
+      return { ok: false, code: 'E_CONFLICT', message: 'Connection request was superseded.' };
+    }
+
+    if (engineProxy === proxy) {
+      try {
+        await proxy.republishNow();
+      } catch {
+        // Best-effort reclaim of inference.json after local sidecar teardown.
+      }
+      if (disposed || gen !== connectGeneration) {
+        if (engineProxy === proxy) {
+          engineProxy = null;
+        }
+        await proxy.stop().catch(() => {});
+        return { ok: false, code: 'E_CONFLICT', message: 'Connection request was superseded.' };
+      }
+    }
+
+    try {
+      const latestSaved = store.getSavedHost(savedHost.hostId) ?? savedHost;
+      try {
+        await store.upsertSavedHost({ ...latestSaved, lastConnectedAt: Date.now() });
+      } catch {
+        // Best-effort bookkeeping: never fail a live connection or abort init() over a timestamp write.
+      }
+      if (persistPreference) {
+        await store.setActivePreference({ mode: 'remote-engine', hostId: savedHost.hostId });
+      }
+    } finally {
+      emitState();
+    }
+    return { ok: true };
+  };
+
+  const handleDiscoveredPeersChange = async (peers: DiscoveredMdnsPeer[]): Promise<void> => {
+    if (disposed || store === null) return;
+    discoveredPeers = peers;
+
+    for (const peer of peers) {
+      if (disposed) return;
+      const saved = store.getSavedHost(peer.hostId);
+      if (saved === undefined || saved.kind !== 'portato' || peer.addresses.length === 0) continue;
+
+      let persistPromise: Promise<boolean>;
+      try {
+        persistPromise = store.updateHostAddresses(peer.hostId, peer.addresses, peer.port);
+      } catch {
+        continue;
+      }
+
+      // `store.updateHostAddresses` mutates the in-memory savedHost before awaiting
+      // disk persistence; sync active transport immediately so state never diverges.
+      const updated = store.getSavedHost(peer.hostId);
+      if (updated !== undefined && activeHostId === peer.hostId) {
+        const nextDisplay = formatHostAddress(updated.host, updated.port);
+        if (nextDisplay !== activeHostAddress) {
+          activeHostAddress = nextDisplay;
+          if (activeMode === 'remote-engine' && engineProxy !== null) {
+            try {
+              engineProxy.updateTargetAddress(updated.host, updated.port);
+            } catch {
+              // Ignore invalid address update.
+            }
+          } else if (activeMode === 'remote-control' && controlBridge !== null) {
+            try {
+              controlBridge.updateAddress(updated.host, updated.port);
+            } catch {
+              // Ignore invalid address update.
+            }
+          }
+        }
+      }
+
+      try {
+        await persistPromise;
+      } catch {
+        // Ignore malformed mDNS port/address announcements from untrusted peers.
+      }
+    }
+
+    if (!disposed) {
+      emitState();
+    }
+  };
+
+  // -------------------------------------------------------------------------
+  // Action Handlers
+  // -------------------------------------------------------------------------
+
+  const handleUpdateHost = async (payload: UpdateHostConfigRequest): Promise<ApiResponse> => {
+    if (store === null || identity === null) {
+      return failResponse('E_UNAVAILABLE', 'Remote manager is not initialized.');
+    }
+
+    if (payload.mode !== undefined && !isValidHostMode(payload.mode)) {
+      return failResponse('E_BAD_REQUEST', 'Field "mode" must be "off", "inference", or "control".');
+    }
+    if (payload.port !== undefined && !isValidPort(payload.port, true)) {
+      return failResponse('E_BAD_REQUEST', 'Field "port" must be an integer between 0 and 65535.');
+    }
+    if (
+      payload.hostName !== undefined &&
+      (typeof payload.hostName !== 'string' || payload.hostName.trim().length === 0)
+    ) {
+      return failResponse('E_BAD_REQUEST', 'Field "hostName" must be a non-empty string.');
+    }
+    if (payload.advertiseMdns !== undefined && typeof payload.advertiseMdns !== 'boolean') {
+      return failResponse('E_BAD_REQUEST', 'Field "advertiseMdns" must be a boolean.');
+    }
+
+    const prevConfig = store.getHostConfig();
+    const targetMode: HostSharingMode = payload.mode ?? prevConfig.mode;
+    const targetPort: number = payload.port ?? prevConfig.port;
+    const isRestrictiveDowngradeToInference =
+      payload.mode === 'inference' && HOST_MODE_RANK[prevConfig.mode] > HOST_MODE_RANK['inference'];
+
+    const enforceInferenceModeRestrictions = (): void => {
+      const activePairing = store!.getActivePairing();
+      if (activePairing !== null && activePairing.scope === 'control') {
+        store!.cancelPairing();
+        clearPairingTimer();
+        mdnsAdvertiser?.update({ pairingOpen: false });
+      }
+      gateway?.disconnectControlSessions();
+    };
+
+    // Immediately enforce restrictive live controls BEFORE awaiting bind or disk
+    // persistence so a failing bind or config.json write can never leave control
+    // sessions or host sharing active.
+    if (payload.mode === 'off') {
+      liveModeCeiling = 'off';
+      hostError = null;
+      await stopHostServices();
+    } else if (payload.mode === 'inference') {
+      if (isRestrictiveDowngradeToInference && liveModeCeiling !== 'off') {
+        liveModeCeiling = 'inference';
+      }
+      enforceInferenceModeRestrictions();
+    }
+
+    if (targetMode === 'off') {
+      try {
+        await store.updateHostConfig(payload);
+      } catch (err) {
+        emitState();
+        if (err instanceof RangeError) {
+          return failResponse('E_BAD_REQUEST', errorMessage(err));
+        }
+        return failResponse('E_INTERNAL', errorMessage(err));
+      }
+
+      if (payload.mode !== undefined) {
+        liveModeCeiling = null;
+      }
+      hostError = null;
+      await stopHostServices();
+      emitState();
+      return okResponse(getState());
+    }
+
+    // Target mode is active ('inference' or 'control').
+    // Bind any replacement gateway on the requested port FIRST (before stopping the
+    // existing listener or persisting the new port) so an occupied port never tears
+    // down a working listener.
+    const hasRunningGateway = gateway !== null && hostRunning;
+    const currentBoundPort = gateway?.getBoundPort() ?? null;
+    const portChanged =
+      opts.gatewayPortOverride === undefined &&
+      (targetPort === 0 ? prevConfig.port !== 0 : currentBoundPort !== targetPort);
+    const needsNewGateway = !hasRunningGateway || portChanged;
+
+    let nextGateway: RemoteGateway | null = null;
+    if (needsNewGateway) {
+      const listenPort = opts.gatewayPortOverride ?? targetPort;
+      const bound = await bindCandidateHostGateway(listenPort);
+      if (disposed) {
+        if (bound.ok) {
+          await bound.gateway.stop().catch(() => {});
+        }
+        return failResponse('E_UNAVAILABLE', 'Remote manager has been disposed.');
+      }
+      if (!bound.ok) {
+        hostError = bound.error;
+        if (isRestrictiveDowngradeToInference) {
+          try {
+            await store.updateHostConfig({ mode: 'inference' });
+            if (liveModeCeiling === 'inference') {
+              liveModeCeiling = null;
+            }
+            if (hasRunningGateway) {
+              await reconcileMdnsAdvertiser();
+            }
+          } catch {
+            // Keep `liveModeCeiling = 'inference'` enforced if persisting the downgrade also fails.
+          }
+        }
+        emitState();
+        return failResponse('E_CONFLICT', bound.error);
+      }
+      nextGateway = bound.gateway;
+    }
+
+    let nextConfig;
+    try {
+      nextConfig = await store.updateHostConfig(payload);
+    } catch (err) {
+      if (nextGateway !== null) {
+        await nextGateway.stop().catch(() => {});
+      }
+      emitState();
+      if (err instanceof RangeError) {
+        return failResponse('E_BAD_REQUEST', errorMessage(err));
+      }
+      return failResponse('E_INTERNAL', errorMessage(err));
+    }
+
+    if (disposed) {
+      if (nextGateway !== null) {
+        await nextGateway.stop().catch(() => {});
+      }
+      return failResponse('E_UNAVAILABLE', 'Remote manager has been disposed.');
+    }
+
+    if (payload.mode !== undefined) {
+      liveModeCeiling = null;
+    }
+
+    // Always reconcile live permissions against `nextConfig.mode` (not just on
+    // `prevConfig.mode -> nextConfig.mode` transitions) so every retry unconditionally
+    // enforces restrictive mode rules.
+    if (nextConfig.mode === 'inference') {
+      enforceInferenceModeRestrictions();
+    }
+
+    if (nextGateway !== null) {
+      const prevGateway = gateway;
+      gateway = nextGateway;
+      hostRunning = true;
+      hostError = null;
+      notifyHostSharingChange(true);
+      if (prevGateway !== null) {
+        await prevGateway.stop().catch(() => {});
+      }
+      if (disposed) {
+        if (gateway === nextGateway) {
+          gateway = null;
+          hostRunning = false;
+        }
+        await nextGateway.stop().catch(() => {});
+        return failResponse('E_UNAVAILABLE', 'Remote manager has been disposed.');
+      }
+    } else {
+      hostError = null;
+    }
+
+    await reconcileMdnsAdvertiser();
+    emitState();
+    return okResponse(getState());
+  };
+
+  const handleStartPairing = async (payload: StartPairingRequest): Promise<ApiResponse> => {
+    if (store === null || identity === null) {
+      return failResponse('E_UNAVAILABLE', 'Remote manager is not initialized.');
+    }
+    if (!isValidScope(payload.scope)) {
+      return failResponse('E_BAD_REQUEST', 'Pairing scope must be "inference" or "control".');
+    }
+
+    const hostConfig = store.getHostConfig();
+    const boundPort = gateway?.getBoundPort() ?? null;
+    if (!hostRunning || hostConfig.mode === 'off' || boundPort === null) {
+      return failResponse('E_CONFLICT', 'Host sharing must be running before starting pairing.');
+    }
+    if (hostConfig.mode === 'inference' && payload.scope === 'control') {
+      return failResponse('E_BAD_REQUEST', 'Control scope is not permitted when host mode is "inference".');
+    }
+
+    const session = store.startPairing({
+      scope: payload.scope,
+      hostId: identity.hostId,
+      hostName: hostConfig.hostName,
+      addresses: getLocalAddressesList(),
+      port: boundPort,
+      certFingerprint256: identity.certFingerprint256,
+      shortCode: identity.shortCode,
+    });
+
+    mdnsAdvertiser?.update({ pairingOpen: true });
+    armPairingTimer(session.expiresAt);
+    emitState();
+    return okResponse(session);
+  };
+
+  const handleCancelPairing = (): ApiResponse => {
+    if (store === null) {
+      return failResponse('E_UNAVAILABLE', 'Remote manager is not initialized.');
+    }
+    store.cancelPairing();
+    clearPairingTimer();
+    mdnsAdvertiser?.update({ pairingOpen: false });
+    emitState();
+    return okResponse(getState());
+  };
+
+  const handleRevokeDevice = async (deviceId: string): Promise<ApiResponse> => {
+    if (store === null) {
+      return failResponse('E_UNAVAILABLE', 'Remote manager is not initialized.');
+    }
+    const trimmed = typeof deviceId === 'string' ? deviceId.trim() : '';
+    if (trimmed.length === 0) {
+      return failResponse('E_BAD_REQUEST', 'Device ID is required.');
+    }
+    // `store.revokeDevice` removes the device from in-memory auth synchronously before awaiting
+    // disk persistence. Disconnect active sessions immediately so a disk save failure can never
+    // leave a revoked device connected.
+    const persistPromise = store.revokeDevice(trimmed);
+    gateway?.disconnectDevice(trimmed);
+    let removed: boolean;
+    try {
+      removed = await persistPromise;
+    } catch (err) {
+      emitState();
+      return failResponse('E_INTERNAL', `Device disconnected, but failed to persist revocation: ${errorMessage(err)}`);
+    }
+    if (!removed) {
+      return failResponse('E_NOT_FOUND', `Paired device "${trimmed}" not found.`);
+    }
+    emitState();
+    return okResponse(getState());
+  };
+
+  const handlePairHost = async (payload: PairHostRequest): Promise<ApiResponse> => {
+    if (store === null) {
+      return failResponse('E_UNAVAILABLE', 'Remote manager is not initialized.');
+    }
+
+    if (payload.scope !== undefined && !isValidScope(payload.scope)) {
+      return failResponse('E_BAD_REQUEST', 'Field "scope" must be "inference" or "control".');
+    }
+
+    const rawPairingCode = typeof payload.pairingCode === 'string' ? payload.pairingCode.trim() : '';
+    if (rawPairingCode.length > 0) {
+      const parsed = parsePairingCode(rawPairingCode);
+      if (parsed === null) {
+        return failResponse('E_BAD_REQUEST', 'Invalid pairing code.');
+      }
+      if (Date.now() >= parsed.expiresAt) {
+        return failResponse('E_BAD_REQUEST', 'Pairing code has expired.');
+      }
+      if (payload.scope === 'control' && parsed.scope !== 'control') {
+        return failResponse('E_BAD_REQUEST', 'Requested control scope exceeds the pairing code scope.');
+      }
+
+      const totalBudgetMs = Math.min(MAX_PAIR_BUDGET_MS, opts.maxPairBudgetMs ?? MAX_PAIR_BUDGET_MS);
+      const deadline = Date.now() + totalBudgetMs;
+
+      const discoveredMatch = discoveredPeers.find((peer) => peer.hostId === parsed.hostId);
+      const candidates = dedupeStrings([
+        ...parsed.addresses,
+        ...(discoveredMatch?.addresses ?? []),
+        ...(typeof payload.host === 'string' ? [payload.host] : []),
+      ]).slice(0, MAX_PAIR_CANDIDATES);
+      if (candidates.length === 0) {
+        return failResponse('E_BAD_REQUEST', 'Pairing code contains no reachable addresses.');
+      }
+
+      let matchedAddress: string | null = null;
+      let pairResult: PairCompletionResult | null = null;
+      let lastError: unknown = null;
+
+      for (const addr of candidates) {
+        if (disposed) {
+          return failResponse('E_UNAVAILABLE', 'Remote manager has been disposed.');
+        }
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) {
+          return failResponse('E_TIMEOUT', `Pairing timed out after ${String(totalBudgetMs)} ms.`);
+        }
+        try {
+          pairResult = await pairWithRemoteHost({
+            host: addr,
+            port: parsed.port,
+            pin: parsed.pin,
+            deviceName: localDeviceName,
+            scope: payload.scope ?? parsed.scope,
+            expectedShortCode: parsed.shortCode,
+            expectedHostId: parsed.hostId,
+            expectedFingerprint256: parsed.certFingerprint256,
+            timeoutMs: Math.min(pairTimeoutMs, remaining),
+          });
+          matchedAddress = addr;
+          break;
+        } catch (err) {
+          lastError = err;
+          if (isSecurityOrProtocolPairingError(err)) {
+            return mapPairingError(err);
+          }
+          if (Date.now() >= deadline) {
+            return failResponse('E_TIMEOUT', `Pairing timed out after ${String(totalBudgetMs)} ms.`);
+          }
+        }
+      }
+
+      if (pairResult === null || matchedAddress === null) {
+        return mapPairingError(lastError ?? new Error('Failed to reach remote host.'));
+      }
+
+      const existing = store.getSavedHost(pairResult.hostId);
+      const savedHost: SavedRemoteHost = {
+        hostId: pairResult.hostId,
+        name: pairResult.name,
+        kind: 'portato',
+        host: matchedAddress,
+        port: parsed.port,
+        addresses: dedupeStrings([matchedAddress, ...candidates]),
+        certFingerprint256: pairResult.certFingerprint256,
+        identityPubKeyPem: pairResult.identityPubKeyPem,
+        shortCode: pairResult.shortCode,
+        scope: pairResult.scope,
+        pqVerified: true,
+        lastConnectedAt: existing?.lastConnectedAt ?? null,
+        addedAt: existing?.addedAt ?? Date.now(),
+      };
+
+      await store.upsertSavedHost(savedHost, pairResult.deviceToken);
+      emitState();
+      return okResponse(savedHost);
+    }
+
+    const host = typeof payload.host === 'string' ? payload.host.trim() : '';
+    const pin = typeof payload.pin === 'string' ? payload.pin.trim() : '';
+    if (host.length === 0) {
+      return failResponse('E_BAD_REQUEST', 'Either "pairingCode" or "host" and "pin" are required.');
+    }
+    if (pin.length === 0) {
+      return failResponse('E_BAD_REQUEST', 'Pairing PIN is required.');
+    }
+    const normalizedShortCode =
+      typeof payload.expectedShortCode === 'string' ? normalizeShortCode(payload.expectedShortCode) : null;
+    if (normalizedShortCode === null) {
+      return failResponse(
+        'E_BAD_REQUEST',
+        'Verification code (XXXX-XXXX) shown on the host Mac is required to pair safely.',
+      );
+    }
+    const port = payload.port ?? DEFAULT_REMOTE_PORT;
+    if (!isValidPort(port, false)) {
+      return failResponse('E_BAD_REQUEST', 'Port must be an integer between 1 and 65535.');
+    }
+
+    const totalBudgetMs = Math.min(MAX_PAIR_BUDGET_MS, opts.maxPairBudgetMs ?? MAX_PAIR_BUDGET_MS);
+    if (totalBudgetMs <= 0) {
+      return failResponse('E_TIMEOUT', `Pairing timed out after ${String(totalBudgetMs)} ms.`);
+    }
+
+    let pairResult: PairCompletionResult;
+    try {
+      pairResult = await pairWithRemoteHost({
+        host,
+        port,
+        pin,
+        deviceName: localDeviceName,
+        ...(payload.scope !== undefined ? { scope: payload.scope } : {}),
+        expectedShortCode: normalizedShortCode,
+        timeoutMs: Math.min(pairTimeoutMs, totalBudgetMs),
+      });
+    } catch (err) {
+      return mapPairingError(err);
+    }
+
+    const discoveredMatch = discoveredPeers.find((peer) => peer.hostId === pairResult.hostId);
+    const existing = store.getSavedHost(pairResult.hostId);
+    const savedHost: SavedRemoteHost = {
+      hostId: pairResult.hostId,
+      name: pairResult.name,
+      kind: 'portato',
+      host,
+      port,
+      addresses: dedupeStrings([host, ...(discoveredMatch?.addresses ?? []), ...(existing?.addresses ?? [])]),
+      certFingerprint256: pairResult.certFingerprint256,
+      identityPubKeyPem: pairResult.identityPubKeyPem,
+      shortCode: pairResult.shortCode,
+      scope: pairResult.scope,
+      pqVerified: true,
+      lastConnectedAt: existing?.lastConnectedAt ?? null,
+      addedAt: existing?.addedAt ?? Date.now(),
+    };
+
+    await store.upsertSavedHost(savedHost, pairResult.deviceToken);
+    emitState();
+    return okResponse(savedHost);
+  };
+
+  const handleAddManualHost = async (payload: AddManualServerRequest): Promise<ApiResponse> => {
+    if (store === null) {
+      return failResponse('E_UNAVAILABLE', 'Remote manager is not initialized.');
+    }
+    const name = typeof payload.name === 'string' ? payload.name.trim() : '';
+    const rawUrl = typeof payload.url === 'string' ? payload.url.trim() : '';
+    if (name.length === 0 || name.length > MAX_HOST_NAME_LENGTH) {
+      return failResponse('E_BAD_REQUEST', 'Server name must be between 1 and 128 characters.');
+    }
+    if (rawUrl.length === 0) {
+      return failResponse('E_BAD_REQUEST', 'Server URL is required.');
+    }
+
+    let parsed: URL;
+    try {
+      parsed = new URL(rawUrl);
+    } catch {
+      return failResponse('E_BAD_REQUEST', 'Server URL is not a valid URL.');
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return failResponse('E_BAD_REQUEST', 'Server URL must use http:// or https://.');
+    }
+    if (parsed.hostname.length === 0) {
+      return failResponse('E_BAD_REQUEST', 'Server URL must include a hostname.');
+    }
+    if (parsed.username.length > 0 || parsed.password.length > 0) {
+      return failResponse('E_BAD_REQUEST', 'Server URL must not embed credentials; pass "token" instead.');
+    }
+
+    const defaultPort = parsed.protocol === 'https:' ? 443 : 80;
+    const port = parsed.port.length > 0 ? Number(parsed.port) : defaultPort;
+    if (!isValidPort(port, false)) {
+      return failResponse('E_BAD_REQUEST', 'Server URL contains an invalid port.');
+    }
+
+    const bareHost =
+      parsed.hostname.startsWith('[') && parsed.hostname.endsWith(']') ? parsed.hostname.slice(1, -1) : parsed.hostname;
+    const normalizedPath = parsed.pathname === '/' ? '' : parsed.pathname.replace(/\/+$/, '');
+    const normalizedBaseUrl = `${parsed.protocol}//${parsed.host}${normalizedPath}`;
+
+    const token =
+      typeof payload.token === 'string' && payload.token.trim().length > 0 ? payload.token.trim() : undefined;
+
+    const savedHost: SavedRemoteHost = {
+      hostId: `mlx-serve-${randomUUID()}`,
+      name,
+      kind: 'mlx-serve',
+      host: bareHost,
+      port,
+      addresses: [bareHost],
+      baseUrl: normalizedBaseUrl,
+      scope: 'inference',
+      pqVerified: false,
+      lastConnectedAt: null,
+      addedAt: Date.now(),
+    };
+
+    await store.upsertSavedHost(savedHost, token);
+    emitState();
+    return okResponse(savedHost);
+  };
+
+  const disconnectToLocalInternal = async (): Promise<Error | null> => {
+    if (store === null) return null;
+    connectGeneration += 1;
+    const wasRemoteControl = stopControlBridgeInternal();
+    let persistError: Error | null = null;
+    try {
+      await stopEngineProxyInternal();
+      resetActiveToLocal();
+      try {
+        await store.setActivePreference({ mode: 'local', hostId: null });
+      } catch (err) {
+        persistError = err instanceof Error ? err : new Error(errorMessage(err));
+      }
+    } finally {
+      if (wasRemoteControl) {
+        try {
+          opts.restoreLocalRenderer();
+        } catch {
+          // Never allow renderer restore errors to skip local engine recovery.
+        }
+      }
+      try {
+        await opts.onRemoteEngineModeChange?.(false);
+      } catch {
+        // Best-effort local sidecar recovery.
+      }
+    }
+    return persistError;
+  };
+
+  const handleForgetHost = async (hostId: string): Promise<ApiResponse> => {
+    if (store === null) {
+      return failResponse('E_UNAVAILABLE', 'Remote manager is not initialized.');
+    }
+    const trimmed = typeof hostId === 'string' ? hostId.trim() : '';
+    if (trimmed.length === 0) {
+      return failResponse('E_BAD_REQUEST', 'Host ID is required.');
+    }
+    const existing = store.getSavedHost(trimmed);
+    if (existing === undefined) {
+      return failResponse('E_NOT_FOUND', `Saved host "${trimmed}" not found.`);
+    }
+
+    let disconnectPersistError: Error | null = null;
+    if (activeHostId === trimmed && activeMode !== 'local') {
+      disconnectPersistError = await disconnectToLocalInternal();
+    }
+
+    try {
+      await store.removeSavedHost(trimmed);
+    } catch (err) {
+      emitState();
+      return failResponse('E_INTERNAL', `Failed to persist host removal: ${errorMessage(err)}`);
+    }
+    emitState();
+    if (disconnectPersistError !== null) {
+      return failResponse(
+        'E_INTERNAL',
+        `Host removed, but failed to persist active preference: ${disconnectPersistError.message}`,
+      );
+    }
+    return okResponse(getState());
+  };
+
+  const handleConnect = async (payload: ConnectRemoteRequest): Promise<ApiResponse> => {
+    if (store === null) {
+      return failResponse('E_UNAVAILABLE', 'Remote manager is not initialized.');
+    }
+    if (!isValidActiveMode(payload.mode)) {
+      return failResponse('E_BAD_REQUEST', 'Connection mode must be "local", "remote-engine", or "remote-control".');
+    }
+
+    if (payload.mode === 'local') {
+      const persistError = await disconnectToLocalInternal();
+      emitState();
+      if (persistError !== null) {
+        return failResponse(
+          'E_INTERNAL',
+          `Returned to local mode, but failed to persist active preference: ${persistError.message}`,
+        );
+      }
+      return okResponse(getState());
+    }
+
+    const hostId = typeof payload.hostId === 'string' ? payload.hostId.trim() : '';
+    if (hostId.length === 0) {
+      return failResponse('E_BAD_REQUEST', 'Field "hostId" is required for remote connections.');
+    }
+
+    const savedHost = store.getSavedHost(hostId);
+    if (savedHost === undefined) {
+      return failResponse('E_NOT_FOUND', `Saved host "${hostId}" not found.`);
+    }
+
+    const token = store.getHostToken(hostId);
+
+    if (payload.mode === 'remote-engine') {
+      const gen = ++connectGeneration;
+      const res = await startRemoteEngineForHost(savedHost, token, gen, true, false);
+      if (!res.ok) {
+        return failResponse(res.code, res.message);
+      }
+      return okResponse(getState());
+    }
+
+    // Mode 1: remote-control
+    if (
+      savedHost.kind !== 'portato' ||
+      savedHost.scope !== 'control' ||
+      typeof savedHost.certFingerprint256 !== 'string' ||
+      savedHost.certFingerprint256.length === 0
+    ) {
+      return failResponse('E_FORBIDDEN', 'Remote Control requires a paired Portato host with control scope.');
+    }
+    if (token === null || token.length === 0) {
+      return failResponse('E_FORBIDDEN', 'Saved device token is missing; please pair again.');
+    }
+
+    const gen = ++connectGeneration;
+    const statusBox: { latest: RemoteControlBridgeStatusUpdate | null } = { latest: null };
+
+    const bridge = createRemoteControlBridge({
+      host: savedHost.host,
+      port: savedHost.port,
+      certFingerprint256: savedHost.certFingerprint256,
+      deviceToken: token,
+      rendererPort: null,
+      handleLocalRemoteCall: handleLocalRemoteApiCall,
+      initialLocalRemoteState: getState(),
+      ...(opts.reconnectBaseMs !== undefined ? { reconnectBaseMs: opts.reconnectBaseMs } : {}),
+      ...(opts.reconnectMaxMs !== undefined ? { reconnectMaxMs: opts.reconnectMaxMs } : {}),
+      connectTimeoutMs: pairTimeoutMs,
+      ...(opts.wsOptions !== undefined ? { wsOptions: opts.wsOptions } : {}),
+      onStatus: (update) => {
+        statusBox.latest = update;
+        if (controlBridge !== bridge || disposed) return;
+        activeStatus = update.status;
+        activePqGroup = update.pqGroup;
+        activeError = update.error;
+        emitState();
+      },
+      onReconnected: () => {
+        if (disposed || controlBridge !== bridge || activeMode !== 'remote-control') return;
+        opts.attachRemoteControlRenderer(createRemoteControlConnector(bridge));
+      },
+    });
+
+    try {
+      await bridge.start();
+    } catch (err) {
+      bridge.stop();
+      return mapControlConnectError(err);
+    }
+
+    if (disposed || gen !== connectGeneration) {
+      bridge.stop();
+      return failResponse('E_CONFLICT', 'Connection request was superseded.');
+    }
+
+    // Best-effort lastConnectedAt bookkeeping: never fail a live connection over a timestamp write.
+    try {
+      const latestSaved = store.getSavedHost(savedHost.hostId) ?? savedHost;
+      await store.upsertSavedHost({ ...latestSaved, lastConnectedAt: Date.now() });
+    } catch {
+      // Best-effort bookkeeping only.
+    }
+
+    // Persist active preference before tearing down any currently working session so a disk
+    // write error leaves the previous session untouched.
+    try {
+      await store.setActivePreference({ mode: 'remote-control', hostId: savedHost.hostId });
+    } catch (err) {
+      bridge.stop();
+      return failResponse('E_INTERNAL', errorMessage(err));
+    }
+
+    if (disposed || gen !== connectGeneration) {
+      bridge.stop();
+      return failResponse('E_CONFLICT', 'Connection request was superseded.');
+    }
+
+    // Tear down any previous remote session cleanly before attaching the new bridge.
+    stopControlBridgeInternal();
+    await stopEngineProxyInternal();
+
+    controlBridge = bridge;
+
+    const finalStatus = statusBox.latest;
+    activeMode = 'remote-control';
+    activeStatus = finalStatus?.status ?? 'connected';
+    activeHostId = savedHost.hostId;
+    activeHostName = savedHost.name;
+    activeHostAddress = formatHostAddress(savedHost.host, savedHost.port);
+    activePqGroup = finalStatus?.pqGroup ?? PQ_TLS_GROUP;
+    activeError = finalStatus?.error ?? null;
+    activeLocalProxyUrl = null;
+
+    const nextState = getState();
+    bridge.pushLocalRemoteState(nextState);
+    opts.attachRemoteControlRenderer(createRemoteControlConnector(bridge));
+    emitState();
+    return okResponse(nextState);
+  };
+
+  const handleAction = async (request: RemoteActionRequest): Promise<ApiResponse> => {
+    if (disposed) {
+      return failResponse('E_UNAVAILABLE', 'Remote manager has been disposed.');
+    }
+    if (!initialized || store === null || identity === null) {
+      return failResponse('E_UNAVAILABLE', 'Remote manager is not initialized.');
+    }
+
+    try {
+      switch (request.action) {
+        case 'get-state':
+          return okResponse(getState());
+
+        case 'discover':
+          mdnsBrowser?.refresh();
+          return okResponse(getState());
+
+        case 'update-host':
+          return await enqueueHostOp(() => handleUpdateHost(request.payload));
+
+        case 'start-pairing':
+          return await enqueueHostOp(() => handleStartPairing(request.payload));
+
+        case 'cancel-pairing':
+          return await enqueueHostOp(async () => handleCancelPairing());
+
+        case 'revoke-device':
+          return await enqueueHostOp(() => handleRevokeDevice(request.deviceId));
+
+        case 'pair-host':
+          return await handlePairHost(request.payload);
+
+        case 'add-manual-host':
+          return await handleAddManualHost(request.payload);
+
+        case 'forget-host':
+          return await enqueueConnectOp(() => handleForgetHost(request.hostId));
+
+        case 'connect':
+          return await enqueueConnectOp(() => handleConnect(request.payload));
+
+        case 'remote-engine-live': {
+          if (activeMode !== 'remote-engine') {
+            return failResponse('E_CONFLICT', 'Remote engine is not active.');
+          }
+          if (request.hostId !== undefined && request.hostId !== activeHostId) {
+            return failResponse('E_CONFLICT', 'Active remote host changed.');
+          }
+          const proxy = engineProxy;
+          const expectedHostId = activeHostId;
+          if (proxy !== null) {
+            const live = await proxy.fetchEngineLive();
+            if (
+              disposed ||
+              activeMode !== 'remote-engine' ||
+              engineProxy !== proxy ||
+              activeHostId !== expectedHostId
+            ) {
+              return failResponse('E_CONFLICT', 'Active remote host changed.');
+            }
+            return okResponse(live);
+          }
+          return okResponse({
+            now: Date.now(),
+            status: activeStatus === 'connecting' ? 'starting' : 'unresponsive',
+            supervisor: null,
+            processes: [],
+          });
+        }
+
+        case 'remote-engine-series': {
+          if (activeMode !== 'remote-engine') {
+            return failResponse('E_CONFLICT', 'Remote engine is not active.');
+          }
+          if (request.hostId !== undefined && request.hostId !== activeHostId) {
+            return failResponse('E_CONFLICT', 'Active remote host changed.');
+          }
+          const { from, to, bucketMs } = request;
+          if (
+            typeof from !== 'number' ||
+            typeof to !== 'number' ||
+            typeof bucketMs !== 'number' ||
+            !Number.isSafeInteger(from) ||
+            !Number.isSafeInteger(to) ||
+            !Number.isSafeInteger(bucketMs) ||
+            from < 0 ||
+            to < 0 ||
+            bucketMs < 1 ||
+            from > to ||
+            (to - from) / bucketMs > MAX_ENGINE_SERIES_BUCKETS
+          ) {
+            return failResponse(
+              'E_BAD_REQUEST',
+              'Fields "from", "to", and "bucketMs" must be valid integers within the 2000-bucket limit.',
+            );
+          }
+          const proxy = engineProxy;
+          const expectedHostId = activeHostId;
+          if (proxy !== null) {
+            try {
+              const series = await proxy.fetchEngineSeries({ from, to, bucketMs });
+              if (
+                disposed ||
+                activeMode !== 'remote-engine' ||
+                engineProxy !== proxy ||
+                activeHostId !== expectedHostId
+              ) {
+                return failResponse('E_CONFLICT', 'Active remote host changed.');
+              }
+              return okResponse(series);
+            } catch (err) {
+              if (
+                disposed ||
+                activeMode !== 'remote-engine' ||
+                engineProxy !== proxy ||
+                activeHostId !== expectedHostId
+              ) {
+                return failResponse('E_CONFLICT', 'Active remote host changed.');
+              }
+              return failResponse('E_UNAVAILABLE', errorMessage(err));
+            }
+          }
+          return okResponse({
+            range: { from, to },
+            bucketMs,
+            points: [],
+            procs: [],
+            loads: [],
+            sched: [],
+          });
+        }
+
+        default:
+          return failResponse('E_BAD_REQUEST', 'Unknown remote action.');
+      }
+    } catch (err) {
+      return failResponse('E_INTERNAL', errorMessage(err));
+    }
+  };
+
+  const handleLocalRemoteApiCall = async (call: ApiCall): Promise<ApiResponse> => {
+    return await dispatchLocalRemoteCall(call, handleAction);
+  };
+
+  // -------------------------------------------------------------------------
+  // Public Lifecycle
+  // -------------------------------------------------------------------------
+
+  return {
+    init(): Promise<RemoteState> {
+      if (disposed) {
+        return Promise.reject(new Error('Remote manager has been disposed'));
+      }
+      if (initPromise !== null) {
+        return initPromise;
+      }
+      if (initialized) {
+        return Promise.resolve(getState());
+      }
+
+      let promise: Promise<RemoteState> | null = null;
+      promise = (async () => {
+        try {
+          const hadConfigFile = await fileExists(join(opts.remoteDir, 'config.json'));
+
+          const loadedIdentity = await loadOrCreateHostIdentity(opts.remoteDir, localDeviceName);
+          const loadedStore = await openRemoteStore({
+            dir: opts.remoteDir,
+            secretBox: opts.secretBox,
+            ...(opts.pairingTtlMs !== undefined ? { pairingTtlMs: opts.pairingTtlMs } : {}),
+            ...(opts.writePrivateFile !== undefined ? { writePrivateFile: opts.writePrivateFile } : {}),
+          });
+
+          identity = loadedIdentity;
+          store = loadedStore;
+          if (disposed) {
+            return getState();
+          }
+          initialized = true;
+
+          if (!hadConfigFile && opts.deviceName !== undefined && opts.deviceName.trim().length > 0) {
+            try {
+              await store.updateHostConfig({ hostName: localDeviceName });
+            } catch {
+              // Best-effort initial host name write; store is already loaded in memory.
+            }
+          }
+
+          if (disposed) {
+            return getState();
+          }
+
+          // Start mDNS discovery browser (best-effort so restricted machines still work).
+          const browser = new MdnsBrowser({
+            selfHostId: identity.hostId,
+            ...(opts.mdnsSocketFactory !== undefined ? { socketFactory: opts.mdnsSocketFactory } : {}),
+            ...(opts.mdnsQueryIntervalMs !== undefined ? { queryIntervalMs: opts.mdnsQueryIntervalMs } : {}),
+            ...(opts.mdnsSweepIntervalMs !== undefined ? { sweepIntervalMs: opts.mdnsSweepIntervalMs } : {}),
+          });
+          browser.on('change', (peers) => {
+            void enqueueDiscoveryOp(() => handleDiscoveredPeersChange(peers));
+          });
+          try {
+            await browser.start();
+            if (disposed) {
+              await browser.stop().catch(() => {});
+            } else {
+              mdnsBrowser = browser;
+              discovering = true;
+            }
+          } catch {
+            await browser.stop().catch(() => {});
+            mdnsBrowser = null;
+            discovering = false;
+          }
+
+          if (disposed) {
+            return getState();
+          }
+
+          // Resume host sharing if enabled in persisted config.
+          if (store.getHostConfig().mode !== 'off') {
+            try {
+              await startHostGateway();
+            } catch (err) {
+              hostRunning = false;
+              hostError = errorMessage(err);
+            }
+          }
+
+          if (disposed) {
+            return getState();
+          }
+
+          // Auto-resume ONLY Mode 2 (remote-engine) on boot — never auto-enter
+          // Mode 1 (remote-control) so an unreachable host never traps boot.
+          const pref = store.getActivePreference();
+          if (pref.mode === 'remote-engine' && pref.hostId !== null) {
+            const savedHost = store.getSavedHost(pref.hostId);
+            if (savedHost !== undefined) {
+              const token = store.getHostToken(savedHost.hostId);
+              const gen = ++connectGeneration;
+              const fallbackAddress =
+                savedHost.kind === 'mlx-serve'
+                  ? (savedHost.baseUrl ?? formatHostAddress(savedHost.host, savedHost.port))
+                  : formatHostAddress(savedHost.host, savedHost.port);
+              try {
+                const res = await startRemoteEngineForHost(savedHost, token, gen, false, true);
+                if (!res.ok && !disposed && gen === connectGeneration) {
+                  activeMode = 'remote-engine';
+                  activeStatus = 'error';
+                  activeHostId = savedHost.hostId;
+                  activeHostName = savedHost.name;
+                  activeHostAddress = fallbackAddress;
+                  activePqGroup = null;
+                  activeError = res.message;
+                  activeLocalProxyUrl = null;
+                }
+              } catch (err) {
+                if (!disposed && gen === connectGeneration) {
+                  activeMode = 'remote-engine';
+                  activeStatus = 'error';
+                  activeHostId = savedHost.hostId;
+                  activeHostName = savedHost.name;
+                  activeHostAddress = fallbackAddress;
+                  activePqGroup = null;
+                  activeError = errorMessage(err);
+                  activeLocalProxyUrl = null;
+                }
+              }
+            }
+          }
+
+          const snapshot = getState();
+          emitState();
+          return snapshot;
+        } finally {
+          if (initPromise === promise) {
+            initPromise = null;
+          }
+        }
+      })();
+
+      initPromise = promise;
+      return promise;
+    },
+
+    getState,
+
+    handleAction,
+
+    handleLocalRemoteApiCall,
+
+    getRemoteEngineSnapshot(): RemoteEngineSnapshot | null {
+      if (activeMode !== 'remote-engine') {
+        return null;
+      }
+      if (engineProxy !== null) {
+        const snap = engineProxy.getSnapshot();
+        return {
+          active: true,
+          hostId: activeHostId,
+          hostName: activeHostName,
+          hostAddress: activeHostAddress,
+          ...snap,
+        };
+      }
+      return {
+        active: true,
+        hostId: activeHostId,
+        hostName: activeHostName,
+        hostAddress: activeHostAddress,
+        localUrl: activeLocalProxyUrl,
+        localToken: null,
+        status: activeStatus,
+        pqGroup: activePqGroup,
+        modelsCount: 0,
+        error: activeError,
+      };
+    },
+
+    attachRemoteControlPort(port: RpcPort): boolean {
+      if (disposed || controlBridge === null || activeMode !== 'remote-control') {
+        return false;
+      }
+      controlBridge.attachRendererPort(port);
+      controlBridge.pushLocalRemoteState(getState());
+      return true;
+    },
+
+    refreshNetwork(): void {
+      if (disposed || !initialized) return;
+      if (mdnsAdvertiser !== null) {
+        mdnsAdvertiser.update({});
+      }
+      if (mdnsBrowser !== null) {
+        mdnsBrowser.refresh();
+      }
+      emitState();
+    },
+
+    dispose(): Promise<void> {
+      if (disposePromise !== null) return disposePromise;
+      disposed = true;
+      connectGeneration += 1;
+      clearPairingTimer();
+
+      disposePromise = (async () => {
+        stopControlBridgeInternal();
+        await stopEngineProxyInternal();
+        await stopMdnsAdvertiser();
+        closeHostTelemetryPort();
+
+        const browser = mdnsBrowser;
+        mdnsBrowser = null;
+        discovering = false;
+        if (browser !== null) {
+          await browser.stop().catch(() => {});
+        }
+
+        const gw = gateway;
+        gateway = null;
+        hostRunning = false;
+        if (gw !== null) {
+          await gw.stop().catch(() => {});
+        }
+        closeHostTelemetryPort();
+
+        notifyHostSharingChange(false);
+
+        if (store !== null) {
+          await store.flush().catch(() => {});
+        }
+      })();
+
+      return disposePromise;
+    },
+  };
+}

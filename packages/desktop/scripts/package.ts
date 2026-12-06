@@ -274,6 +274,20 @@ run('plutil', [
   `${APP_NAME} captures app and system audio to transcribe meetings locally on this Mac.`,
   join(appPath, 'Contents', 'Info.plist'),
 ]);
+run('plutil', [
+  '-replace',
+  'NSLocalNetworkUsageDescription',
+  '-string',
+  `${APP_NAME} discovers and connects to other Macs running ${APP_NAME} on your local network.`,
+  join(appPath, 'Contents', 'Info.plist'),
+]);
+run('plutil', [
+  '-replace',
+  'NSBonjourServices',
+  '-xml',
+  '<array><string>_portato._tcp</string></array>',
+  join(appPath, 'Contents', 'Info.plist'),
+]);
 
 if (sign) {
   const identity = process.env.SIGN_IDENTITY ?? findIdentity();

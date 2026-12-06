@@ -42,6 +42,8 @@ export interface TrayOptions {
   showInDock(): boolean;
   appUpdate(): UpdatePresentation | null;
   agentUpdate(): UpdatePresentation | null;
+  /** Optional read-only remote access status line shown under inference status. */
+  remoteStatus?: () => string | null;
   actions: TrayActions;
 }
 
@@ -78,6 +80,7 @@ export function createTray(options: TrayOptions): TrayController {
     presentation: TrayPresentation,
     appUpdate: UpdatePresentation | null,
     agentUpdate: UpdatePresentation | null,
+    remoteStatus: string | null,
   ): void {
     if (isDarwin) tray.setTitle(presentation.title);
     tray.setToolTip(presentation.tooltip);
@@ -125,6 +128,7 @@ export function createTray(options: TrayOptions): TrayController {
     const items: MenuItemConstructorOptions[] = [
       { label: presentation.statusLabel, enabled: false },
       ...(presentation.detail === null ? [] : [{ label: presentation.detail, enabled: false }]),
+      ...(remoteStatus === null ? [] : [{ label: remoteStatus, enabled: false }]),
       { type: 'separator' },
       {
         label: 'Open Control Panel…',
@@ -175,13 +179,14 @@ export function createTray(options: TrayOptions): TrayController {
       const presentation = presentTray(snapshot);
       const appUpdate = options.appUpdate();
       const agentUpdate = options.agentUpdate();
+      const remoteStatus = options.remoteStatus?.() ?? null;
       // The supervisor emits a state event for every health poll and every
       // trace line. Rebuilding the menu closes it if it happens to be open, so
       // an unchanged presentation is not re-rendered.
-      const key = `${JSON.stringify(presentation)}|${String(options.showInDock())}|${JSON.stringify(appUpdate)}|${JSON.stringify(agentUpdate)}`;
+      const key = `${JSON.stringify(presentation)}|${String(options.showInDock())}|${JSON.stringify(appUpdate)}|${JSON.stringify(agentUpdate)}|${JSON.stringify(remoteStatus)}`;
       if (key === rendered) return;
       rendered = key;
-      render(presentation, appUpdate, agentUpdate);
+      render(presentation, appUpdate, agentUpdate, remoteStatus);
     },
     dispose(): void {
       if (!tray.isDestroyed()) tray.destroy();

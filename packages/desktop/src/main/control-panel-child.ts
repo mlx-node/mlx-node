@@ -9,6 +9,7 @@
 
 import { MessageChannelMain, utilityProcess, type WebContents } from 'electron';
 
+import { REMOTE_PORT_MESSAGE, REMOTE_REPLY_MESSAGE, REMOTE_STATE_MESSAGE } from '../control-panel/liveness.js';
 import type { ControlPanelChild, BrokerDeps, BrokerPort } from './broker.js';
 import { CONTROL_PANEL_PORT_CHANNEL } from './window-policy.js';
 
@@ -67,6 +68,15 @@ export function electronBrokerDeps(options: ControlPanelChildOptions): BrokerDep
         },
         sendAppUpdate(state: unknown): void {
           child.postMessage({ type: 'mlx-app-update', state });
+        },
+        sendRemoteState(state: unknown): void {
+          child.postMessage({ type: REMOTE_STATE_MESSAGE, state });
+        },
+        sendRemoteReply(id: string, response: unknown): void {
+          child.postMessage({ type: REMOTE_REPLY_MESSAGE, id, response });
+        },
+        sendRemotePort(port: BrokerPort, portId: string): void {
+          child.postMessage({ type: REMOTE_PORT_MESSAGE, portId }, [port as unknown as Electron.MessagePortMain]);
         },
         pid(): number | null {
           return pid ?? child.pid ?? null;

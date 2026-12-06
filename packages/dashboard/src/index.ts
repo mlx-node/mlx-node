@@ -119,6 +119,44 @@ export {
 } from './runtime.js';
 export type { CodingAgentsState, CodingAgentRow, CodingAgentId } from './coding-agents.js';
 export {
+  handleRemoteApiCall,
+  NO_REMOTE_CONTROL,
+  type RemoteApiContext,
+  type RemoteControlHandler,
+} from './api/handlers/remote.js';
+export { createRemoteFeed, defaultUnavailableRemoteState, type RemoteFeed } from './remote/feed.js';
+export { listRemoteDirectory } from './remote/fs.js';
+export { createRemoteScopedRuntime } from './remote/scope.js';
+export {
+  DEFAULT_REMOTE_PORT,
+  isActiveConnectionMode,
+  isHostSharingMode,
+  isRemoteConnectionStatus,
+  isRemoteScope,
+  isRemoteState,
+  PQ_TLS_GROUP,
+  REMOTE_MDNS_SERVICE_TYPE,
+  type ActiveConnectionMode,
+  type ActiveRemoteConnection,
+  type AddManualServerRequest,
+  type ConnectRemoteRequest,
+  type DiscoveredPeer,
+  type HostSharingMode,
+  type PairedClientDevice,
+  type PairHostRequest,
+  type PairingSessionInfo,
+  type RemoteActionRequest,
+  type RemoteConnectionStatus,
+  type RemoteFsEntry,
+  type RemoteFsListResponse,
+  type RemoteHostState,
+  type RemoteScope,
+  type RemoteState,
+  type SavedRemoteHost,
+  type StartPairingRequest,
+  type UpdateHostConfigRequest,
+} from './remote/types.js';
+export {
   SystemOneService,
   sanitizeRequestForHistory,
   SYSTEMONE_HISTORY_LIMIT,

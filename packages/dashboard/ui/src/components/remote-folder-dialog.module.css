@@ -1,0 +1,184 @@
+.dialog {
+  width: min(34rem, calc(100% - var(--space-8)));
+  max-width: 100%;
+}
+
+.body {
+  display: grid;
+  gap: var(--space-3);
+}
+
+.toolbar {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: var(--space-1-5);
+}
+
+.pathForm {
+  display: flex;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.pathInput {
+  width: 100%;
+  min-width: 0;
+  height: var(--control-height-sm);
+  box-sizing: border-box;
+  padding: 0 var(--space-2-5);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  background: var(--surface);
+  color: var(--foreground);
+  font-family: var(--font-code);
+  font-size: max(var(--text-code), var(--text-field-floor, 0px));
+  line-height: 1;
+  transition: border-color var(--duration-fast) var(--ease-standard);
+}
+
+.pathInput:focus {
+  border-color: var(--border-strong);
+}
+
+.pathInput::placeholder {
+  color: var(--text-muted);
+}
+
+.controlsBar {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+}
+
+.hostTag {
+  display: inline-flex;
+  min-width: 0;
+  align-items: center;
+  gap: var(--space-1-5);
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+}
+
+.hostTagText {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.listFrame {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-panel);
+  background: var(--surface);
+  overflow: hidden;
+}
+
+.listViewport {
+  max-height: 17.5rem;
+  min-height: 11rem;
+  overflow-y: auto;
+  padding: var(--space-1-5);
+}
+
+.list {
+  display: grid;
+  margin: 0;
+  padding: 0;
+  gap: 2px;
+  list-style: none;
+}
+
+.entry {
+  display: flex;
+  width: 100%;
+  min-width: 0;
+  min-height: var(--row-height-dense);
+  box-sizing: border-box;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-1-5) var(--space-2-5);
+  border: 0;
+  border-radius: var(--radius-inset);
+  background: transparent;
+  color: var(--foreground);
+  font: inherit;
+  font-size: var(--text-sm);
+  text-align: left;
+  cursor: pointer;
+  transition: background-color var(--duration-fast) var(--ease-standard);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .entry:hover {
+    background: var(--row-hover);
+  }
+}
+
+.entry:active {
+  background: var(--row-active);
+}
+
+.entryIcon {
+  flex: none;
+  color: var(--text-secondary);
+}
+
+.entryName {
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.entryChevron {
+  flex: none;
+  color: var(--text-muted);
+}
+
+.stateRow {
+  display: flex;
+  min-height: 9rem;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-2);
+  padding: var(--space-4);
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+  text-align: center;
+}
+
+.footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding-top: var(--space-1);
+}
+
+.selectedPath {
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow: hidden;
+  color: var(--text-secondary);
+  font-family: var(--font-code);
+  font-size: var(--text-xs);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.actions {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pathInput,
+  .entry {
+    transition: none;
+  }
+}

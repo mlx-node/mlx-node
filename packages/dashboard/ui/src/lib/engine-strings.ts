@@ -77,6 +77,7 @@ export const ENGINE = {
     cancel: 'Cancel',
     startFailed: 'Could not start the engine',
     stopFailed: 'Could not stop the engine',
+    startDisabledRemoteEngine: 'Using remote engine — switch to This Mac to start the local engine',
   },
   memory: {
     pools: 'Block pool capacity',

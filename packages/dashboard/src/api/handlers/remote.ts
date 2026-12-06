@@ -1,0 +1,422 @@
+/**
+ * Remote Access routes (`/api/remote/*`), owned by the transport thread.
+ *
+ * State reads fall back to the local feed (or unavailable default) outside the desktop app, while mutating actions
+ * validate their payloads strictly and forward to MAIN's `remoteControl` handler. `GET /api/remote/fs` browses
+ * host directories directly with async fs.
+ */
+
+import { noBody } from '../../chat/route-input.js';
+import { defaultUnavailableRemoteState } from '../../remote/feed.js';
+import { listRemoteDirectory } from '../../remote/fs.js';
+import {
+  isActiveConnectionMode,
+  isHostSharingMode,
+  isRemoteScope,
+  type AddManualServerRequest,
+  type ConnectRemoteRequest,
+  type PairHostRequest,
+  type RemoteActionRequest,
+  type RemoteFsListResponse,
+  type StartPairingRequest,
+  type UpdateHostConfigRequest,
+} from '../../remote/types.js';
+import type { ApiCall } from '../../runtime.js';
+import { requireBody, type ApiRequest, type MainApiContext } from '../context.js';
+import { ApiError, failure, toFailure, type ApiResponse } from '../errors.js';
+
+export const NO_REMOTE_CONTROL = 'no-remote-control';
+
+export type RemoteControlHandler = (request: RemoteActionRequest) => Promise<ApiResponse>;
+
+export type RemoteApiContext = Pick<MainApiContext, 'remoteFeed' | 'remoteControl'>;
+
+const MAX_HOST_NAME_CHARS = 64;
+const MAX_MANUAL_NAME_CHARS = 128;
+const MAX_ID_CHARS = 256;
+const PIN_PATTERN = /^\d{6}$/;
+const SHORT_CODE_PATTERN = /^[0-9a-fA-F]{4}-?[0-9a-fA-F]{4}$/;
+const MISSING_VERIFICATION_CODE_MESSAGE =
+  'Verification code (XXXX-XXXX) shown on the host Mac is required to pair safely.';
+
+function normalizeShortCode(raw: string): string | null {
+  const trimmed = raw.trim().toUpperCase();
+  if (!SHORT_CODE_PATTERN.test(trimmed)) return null;
+  const hex = trimmed.replace('-', '');
+  return `${hex.slice(0, 4)}-${hex.slice(4, 8)}`;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function assertObjectBody(body: unknown, allowedKeys: readonly string[]): Record<string, unknown> {
+  if (!isRecord(body)) throw ApiError.badRequest('Expected an object body.');
+  for (const key of Object.keys(body)) {
+    if (!allowedKeys.includes(key)) {
+      throw ApiError.badRequest(`Unknown field "${key}".`);
+    }
+  }
+  return body;
+}
+
+function isValidPort(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= 65535;
+}
+
+function requireIdParam(value: string | undefined, label: string): string {
+  if (typeof value !== 'string' || value.includes('\0')) {
+    throw ApiError.badRequest(`Expected a valid ${label}.`);
+  }
+  const trimmed = value.trim();
+  if (trimmed.length === 0 || trimmed.length > MAX_ID_CHARS) {
+    throw ApiError.badRequest(`Expected a valid ${label}.`);
+  }
+  return trimmed;
+}
+
+function requireRemoteControl(ctx: RemoteApiContext): RemoteControlHandler {
+  if (ctx.remoteControl === undefined) {
+    throw new ApiError(
+      'E_UNAVAILABLE',
+      'Remote access is only available in the Portato desktop app.',
+      NO_REMOTE_CONTROL,
+    );
+  }
+  return ctx.remoteControl;
+}
+
+function unwrapRemoteResult(res: ApiResponse): unknown {
+  if (res.ok) return res.body;
+  throw new ApiError(res.code, res.message, res.reason);
+}
+
+function readUpdateHostBody(body: unknown): UpdateHostConfigRequest {
+  const record = assertObjectBody(body, ['mode', 'port', 'hostName', 'advertiseMdns']);
+  const payload: UpdateHostConfigRequest = {};
+
+  if (record.mode !== undefined) {
+    if (!isHostSharingMode(record.mode)) {
+      throw ApiError.badRequest('Field "mode" must be "off", "inference", or "control".');
+    }
+    payload.mode = record.mode;
+  }
+
+  if (record.port !== undefined) {
+    if (!isValidPort(record.port)) {
+      throw ApiError.badRequest('Field "port" must be an integer between 1 and 65535.');
+    }
+    payload.port = record.port;
+  }
+
+  if (record.hostName !== undefined) {
+    if (typeof record.hostName !== 'string') {
+      throw ApiError.badRequest('Field "hostName" must be a string.');
+    }
+    const trimmed = record.hostName.trim();
+    if (trimmed.length === 0 || trimmed.length > MAX_HOST_NAME_CHARS) {
+      throw ApiError.badRequest(`Field "hostName" must be 1 to ${MAX_HOST_NAME_CHARS} characters.`);
+    }
+    payload.hostName = trimmed;
+  }
+
+  if (record.advertiseMdns !== undefined) {
+    if (typeof record.advertiseMdns !== 'boolean') {
+      throw ApiError.badRequest('Field "advertiseMdns" must be a boolean.');
+    }
+    payload.advertiseMdns = record.advertiseMdns;
+  }
+
+  return payload;
+}
+
+function readStartPairingBody(body: unknown): StartPairingRequest {
+  const record = assertObjectBody(body, ['scope']);
+  if (!isRemoteScope(record.scope)) {
+    throw ApiError.badRequest('Field "scope" must be "inference" or "control".');
+  }
+  return { scope: record.scope };
+}
+
+function readPairHostBody(body: unknown): PairHostRequest {
+  const record = assertObjectBody(body, ['host', 'port', 'pin', 'pairingCode', 'scope', 'expectedShortCode']);
+  const payload: PairHostRequest = {};
+
+  if (record.pairingCode !== undefined) {
+    if (typeof record.pairingCode !== 'string' || record.pairingCode.trim().length === 0) {
+      throw ApiError.badRequest('Field "pairingCode" must be a non-empty string.');
+    }
+    payload.pairingCode = record.pairingCode.trim();
+  }
+
+  if (record.host !== undefined) {
+    if (typeof record.host !== 'string' || record.host.trim().length === 0) {
+      throw ApiError.badRequest('Field "host" must be a non-empty string.');
+    }
+    payload.host = record.host.trim();
+  }
+
+  if (record.pin !== undefined) {
+    if (typeof record.pin !== 'string' || !PIN_PATTERN.test(record.pin.trim())) {
+      throw ApiError.badRequest('Field "pin" must be a 6-digit code.');
+    }
+    payload.pin = record.pin.trim();
+  }
+
+  if (record.port !== undefined) {
+    if (!isValidPort(record.port)) {
+      throw ApiError.badRequest('Field "port" must be an integer between 1 and 65535.');
+    }
+    payload.port = record.port;
+  }
+
+  if (record.scope !== undefined) {
+    if (!isRemoteScope(record.scope)) {
+      throw ApiError.badRequest('Field "scope" must be "inference" or "control".');
+    }
+    payload.scope = record.scope;
+  }
+
+  if (record.expectedShortCode !== undefined) {
+    if (typeof record.expectedShortCode !== 'string') {
+      throw ApiError.badRequest('Field "expectedShortCode" must be a string.');
+    }
+    const normalized = normalizeShortCode(record.expectedShortCode);
+    if (normalized === null) {
+      throw ApiError.badRequest(MISSING_VERIFICATION_CODE_MESSAGE);
+    }
+    payload.expectedShortCode = normalized;
+  }
+
+  const hasCode = payload.pairingCode !== undefined;
+  const hasHostAndPin = payload.host !== undefined && payload.pin !== undefined;
+  if (!hasCode && !hasHostAndPin) {
+    throw ApiError.badRequest('Expected either "pairingCode" or both "host" and a 6-digit "pin".');
+  }
+  if (!hasCode && payload.expectedShortCode === undefined) {
+    throw ApiError.badRequest(MISSING_VERIFICATION_CODE_MESSAGE);
+  }
+
+  return payload;
+}
+
+function readAddManualHostBody(body: unknown): AddManualServerRequest {
+  const record = assertObjectBody(body, ['name', 'url', 'token']);
+
+  if (typeof record.name !== 'string') {
+    throw ApiError.badRequest('Field "name" must be a string.');
+  }
+  const name = record.name.trim();
+  if (name.length === 0 || name.length > MAX_MANUAL_NAME_CHARS) {
+    throw ApiError.badRequest(`Field "name" must be 1 to ${MAX_MANUAL_NAME_CHARS} characters.`);
+  }
+
+  if (typeof record.url !== 'string') {
+    throw ApiError.badRequest('Field "url" must be a string.');
+  }
+  const urlStr = record.url.trim();
+  let parsed: URL;
+  try {
+    parsed = new URL(urlStr);
+  } catch {
+    throw ApiError.badRequest('Field "url" must be a valid http or https URL.');
+  }
+  if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || parsed.hostname.length === 0) {
+    throw ApiError.badRequest('Field "url" must use http: or https: with a valid host.');
+  }
+
+  const payload: AddManualServerRequest = { name, url: urlStr };
+  if (record.token !== undefined) {
+    if (typeof record.token !== 'string') {
+      throw ApiError.badRequest('Field "token" must be a string.');
+    }
+    payload.token = record.token;
+  }
+
+  return payload;
+}
+
+function readConnectBody(body: unknown): ConnectRemoteRequest {
+  const record = assertObjectBody(body, ['mode', 'hostId']);
+  if (!isActiveConnectionMode(record.mode)) {
+    throw ApiError.badRequest('Field "mode" must be "local", "remote-engine", or "remote-control".');
+  }
+
+  const payload: ConnectRemoteRequest = { mode: record.mode };
+  if (record.mode !== 'local') {
+    if (typeof record.hostId !== 'string' || record.hostId.trim().length === 0) {
+      throw ApiError.badRequest('Field "hostId" is required when connecting to a remote host.');
+    }
+    payload.hostId = record.hostId.trim();
+  } else if (record.hostId !== undefined) {
+    if (typeof record.hostId !== 'string') {
+      throw ApiError.badRequest('Field "hostId" must be a string.');
+    }
+    const trimmed = record.hostId.trim();
+    if (trimmed.length > 0) payload.hostId = trimmed;
+  }
+
+  return payload;
+}
+
+/** `GET /api/remote/state` */
+export async function handleRemoteState(ctx: RemoteApiContext, req: ApiRequest): Promise<unknown> {
+  noBody(requireBody(req));
+  if (ctx.remoteControl === undefined) {
+    return ctx.remoteFeed?.current() ?? defaultUnavailableRemoteState();
+  }
+  return unwrapRemoteResult(await ctx.remoteControl({ action: 'get-state' }));
+}
+
+/** `PUT /api/remote/host` */
+export async function handleRemoteHostUpdate(ctx: RemoteApiContext, req: ApiRequest): Promise<unknown> {
+  const payload = readUpdateHostBody(requireBody(req));
+  return unwrapRemoteResult(await requireRemoteControl(ctx)({ action: 'update-host', payload }));
+}
+
+/** `POST /api/remote/host/pair/start` */
+export async function handleRemotePairStart(ctx: RemoteApiContext, req: ApiRequest): Promise<unknown> {
+  const payload = readStartPairingBody(requireBody(req));
+  return unwrapRemoteResult(await requireRemoteControl(ctx)({ action: 'start-pairing', payload }));
+}
+
+/** `POST /api/remote/host/pair/cancel` */
+export async function handleRemotePairCancel(ctx: RemoteApiContext, req: ApiRequest): Promise<unknown> {
+  noBody(requireBody(req));
+  return unwrapRemoteResult(await requireRemoteControl(ctx)({ action: 'cancel-pairing' }));
+}
+
+/** `DELETE /api/remote/host/devices/:id` */
+export async function handleRemoteRevokeDevice(ctx: RemoteApiContext, req: ApiRequest): Promise<unknown> {
+  const deviceId = requireIdParam(req.params.id, 'device id');
+  noBody(requireBody(req));
+  return unwrapRemoteResult(await requireRemoteControl(ctx)({ action: 'revoke-device', deviceId }));
+}
+
+/** `POST /api/remote/discover` */
+export async function handleRemoteDiscover(ctx: RemoteApiContext, req: ApiRequest): Promise<unknown> {
+  noBody(requireBody(req));
+  return unwrapRemoteResult(await requireRemoteControl(ctx)({ action: 'discover' }));
+}
+
+/** `POST /api/remote/pair` */
+export async function handleRemotePairHost(ctx: RemoteApiContext, req: ApiRequest): Promise<unknown> {
+  const payload = readPairHostBody(requireBody(req));
+  return unwrapRemoteResult(await requireRemoteControl(ctx)({ action: 'pair-host', payload }));
+}
+
+/** `POST /api/remote/hosts/manual` */
+export async function handleRemoteAddManualHost(ctx: RemoteApiContext, req: ApiRequest): Promise<unknown> {
+  const payload = readAddManualHostBody(requireBody(req));
+  return unwrapRemoteResult(await requireRemoteControl(ctx)({ action: 'add-manual-host', payload }));
+}
+
+/** `DELETE /api/remote/hosts/:id` */
+export async function handleRemoteForgetHost(ctx: RemoteApiContext, req: ApiRequest): Promise<unknown> {
+  const hostId = requireIdParam(req.params.id, 'host id');
+  noBody(requireBody(req));
+  return unwrapRemoteResult(await requireRemoteControl(ctx)({ action: 'forget-host', hostId }));
+}
+
+/** `POST /api/remote/connect` */
+export async function handleRemoteConnect(ctx: RemoteApiContext, req: ApiRequest): Promise<unknown> {
+  const payload = readConnectBody(requireBody(req));
+  return unwrapRemoteResult(await requireRemoteControl(ctx)({ action: 'connect', payload }));
+}
+
+/** `GET /api/remote/fs` */
+export async function handleRemoteFs(_ctx: RemoteApiContext, req: ApiRequest): Promise<RemoteFsListResponse> {
+  noBody(requireBody(req));
+  return listRemoteDirectory(req.query.get('path') ?? undefined, req.query.get('hidden') === '1');
+}
+
+interface RemoteRouteEntry {
+  method: string;
+  segments: readonly string[];
+  handler: (ctx: RemoteApiContext, req: ApiRequest) => Promise<unknown>;
+}
+
+const REMOTE_ROUTES: readonly RemoteRouteEntry[] = [
+  { method: 'GET', segments: ['api', 'remote', 'state'], handler: handleRemoteState },
+  { method: 'PUT', segments: ['api', 'remote', 'host'], handler: handleRemoteHostUpdate },
+  { method: 'POST', segments: ['api', 'remote', 'host', 'pair', 'start'], handler: handleRemotePairStart },
+  { method: 'POST', segments: ['api', 'remote', 'host', 'pair', 'cancel'], handler: handleRemotePairCancel },
+  { method: 'DELETE', segments: ['api', 'remote', 'host', 'devices', ':id'], handler: handleRemoteRevokeDevice },
+  { method: 'POST', segments: ['api', 'remote', 'discover'], handler: handleRemoteDiscover },
+  { method: 'POST', segments: ['api', 'remote', 'pair'], handler: handleRemotePairHost },
+  { method: 'POST', segments: ['api', 'remote', 'hosts', 'manual'], handler: handleRemoteAddManualHost },
+  { method: 'DELETE', segments: ['api', 'remote', 'hosts', ':id'], handler: handleRemoteForgetHost },
+  { method: 'POST', segments: ['api', 'remote', 'connect'], handler: handleRemoteConnect },
+  { method: 'GET', segments: ['api', 'remote', 'fs'], handler: handleRemoteFs },
+];
+
+function matchRemoteSegments(pattern: readonly string[], segments: readonly string[]): Record<string, string> | null {
+  if (pattern.length !== segments.length) return null;
+  const params: Record<string, string> = {};
+  for (let i = 0; i < pattern.length; i++) {
+    const pat = pattern[i]!;
+    if (pat.startsWith(':')) {
+      try {
+        params[pat.slice(1)] = decodeURIComponent(segments[i]!);
+      } catch {
+        throw ApiError.badRequest(`Malformed percent-escape in path segment "${segments[i]}"`);
+      }
+    } else if (pat !== segments[i]) {
+      return null;
+    }
+  }
+  return params;
+}
+
+function shapeMatches(pattern: readonly string[], segments: readonly string[]): boolean {
+  if (pattern.length !== segments.length) return false;
+  for (let i = 0; i < pattern.length; i++) {
+    if (!pattern[i]!.startsWith(':') && pattern[i] !== segments[i]) return false;
+  }
+  return true;
+}
+
+/**
+ * Self-contained dispatcher for `/api/remote/*` calls (used directly by MAIN's Remote Control bridge when
+ * answering local `/api/remote/*` calls without forwarding them to a remote host).
+ */
+export async function handleRemoteApiCall(ctx: RemoteApiContext, request: ApiCall): Promise<ApiResponse> {
+  let url: URL;
+  try {
+    url = new URL(request.path, 'http://localhost');
+  } catch {
+    return failure('E_BAD_REQUEST', `Malformed request path ${request.path}`);
+  }
+  if (url.origin !== 'http://localhost') {
+    return failure('E_BAD_REQUEST', `Malformed request path ${request.path}`);
+  }
+  const segments = url.pathname.split('/').filter((s) => s.length > 0);
+  let pathMatched = false;
+
+  try {
+    for (const route of REMOTE_ROUTES) {
+      if (route.method !== request.method) {
+        if (shapeMatches(route.segments, segments)) pathMatched = true;
+        continue;
+      }
+      const params = matchRemoteSegments(route.segments, segments);
+      if (params === null) continue;
+      const req: ApiRequest = {
+        method: request.method,
+        path: url.pathname,
+        query: url.searchParams,
+        params,
+        body: request.body ?? null,
+        ...(request.bodyError !== undefined ? { bodyError: request.bodyError } : {}),
+      };
+      return { ok: true, status: 200, body: await route.handler(ctx, req) };
+    }
+  } catch (err) {
+    return toFailure(err);
+  }
+
+  if (pathMatched) {
+    return failure('E_METHOD_NOT_ALLOWED', `Method ${request.method} not allowed for ${url.pathname}`);
+  }
+  return failure('E_NOT_FOUND', `No route matches ${request.method} ${url.pathname}`);
+}

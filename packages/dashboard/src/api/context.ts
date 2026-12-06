@@ -29,9 +29,11 @@ import type { SnapshotStore } from '../export/export.js';
 import type { ModelChecks } from '../export/model-check.js';
 import type { GithubService } from '../github/service.js';
 import type { LiveWatcher } from '../live.js';
+import type { RemoteFeed } from '../remote/feed.js';
 import type { SystemOneService } from '../systemone.js';
 import type { WhatsNewStore } from '../whats-new.js';
 import { ApiError } from './errors.js';
+import type { RemoteControlHandler } from './handlers/remote.js';
 
 export interface IngestPassResult {
   files: number;
@@ -118,6 +120,10 @@ export interface MainApiContext extends ApiPaths {
   revealControl?: (path: string) => void;
   /** Export for debug's model checks. */
   exportChecks?: ModelChecks;
+  /** Remote access state, as MAIN last posted it. */
+  remoteFeed?: RemoteFeed;
+  /** Hands remote access actions to MAIN. Absent outside the desktop app: mutating `/api/remote/*` routes answer 503. */
+  remoteControl?: RemoteControlHandler;
 }
 
 /**

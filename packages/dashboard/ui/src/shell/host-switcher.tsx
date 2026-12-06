@@ -1,0 +1,327 @@
+import { Check, ChevronDown, Laptop, Monitor, Radio, Server, Settings2, ShieldCheck } from 'lucide-react';
+import { type ReactElement, useState, useSyncExternalStore } from 'react';
+import { useInRouterContext, useLocation, useNavigate } from 'react-router-dom';
+
+import { LiveDot, type LiveDotProps } from '../components/arc-x/live-dot/live-dot';
+import { Badge } from '../components/arc/badge/badge';
+import { Button } from '../components/arc/button/button';
+import { Popover, PopoverContent, PopoverTrigger } from '../components/arc/popover/popover';
+import { getTransportUp, subscribeConnection } from '../lib/connection';
+import { errMessage } from '../lib/errors';
+import {
+  type ActiveConnectionMode,
+  connectRemoteHost,
+  formatHostPort,
+  PQ_TLS_GROUP,
+  type RemoteConnectionStatus,
+  type RemoteState,
+  safeRemoteLeavePath,
+  useRemoteState,
+} from '../lib/remote';
+import { toast } from '../lib/toast';
+import styles from './host-switcher.module.css';
+
+function statusDotTone(status: RemoteConnectionStatus): LiveDotProps['tone'] {
+  switch (status) {
+    case 'connected':
+      return 'success';
+    case 'connecting':
+      return 'accent';
+    case 'reconnecting':
+      return 'warning';
+    case 'error':
+      return 'danger';
+    case 'disconnected':
+      return 'neutral';
+  }
+}
+
+function pillSummary(remote: RemoteState): {
+  label: string;
+  tone: LiveDotProps['tone'];
+  pulse: boolean;
+  dotLabel: string;
+  isRemote: boolean;
+} {
+  const { active, host } = remote;
+  if (active.mode === 'remote-control') {
+    const name = active.hostName ?? active.hostAddress ?? 'Remote Mac';
+    return {
+      label: `${name} · Remote`,
+      tone: statusDotTone(active.status),
+      pulse: active.status === 'connected' || active.status === 'connecting' || active.status === 'reconnecting',
+      dotLabel: `Remote control ${active.status}`,
+      isRemote: true,
+    };
+  }
+  if (active.mode === 'remote-engine') {
+    const name = active.hostName ?? active.hostAddress ?? 'Remote Mac';
+    return {
+      label: `${name} · Engine`,
+      tone: statusDotTone(active.status),
+      pulse: active.status === 'connected' || active.status === 'connecting' || active.status === 'reconnecting',
+      dotLabel: `Remote engine ${active.status}`,
+      isRemote: true,
+    };
+  }
+  if (host.running) {
+    return {
+      label: 'This Mac · Sharing',
+      tone: 'accent',
+      pulse: false,
+      dotLabel: 'Sharing this Mac',
+      isRemote: false,
+    };
+  }
+  return {
+    label: 'This Mac',
+    tone: 'neutral',
+    pulse: false,
+    dotLabel: 'This Mac',
+    isRemote: false,
+  };
+}
+
+function headerLabel(remote: RemoteState): { title: string; subtitle: string } {
+  const { active, host } = remote;
+  if (active.mode === 'remote-control') {
+    const name = active.hostName ?? active.hostAddress ?? 'Remote Mac';
+    return { title: name, subtitle: `Remote control · ${active.status}` };
+  }
+  if (active.mode === 'remote-engine') {
+    const name = active.hostName ?? active.hostAddress ?? 'Remote Mac';
+    return { title: name, subtitle: `Remote engine · ${active.status}` };
+  }
+  const port = host.boundPort ?? host.port;
+  return {
+    title: host.hostName.length > 0 ? host.hostName : 'This Mac',
+    subtitle: host.running ? `Sharing on :${port}` : 'Local engine',
+  };
+}
+
+interface HostSwitcherViewProps {
+  remote: RemoteState;
+  pathname: string;
+  search: string;
+  navigate: (to: string) => void;
+  onRefresh: () => Promise<void>;
+}
+
+function HostSwitcherView({ remote, pathname, search, navigate, onRefresh }: HostSwitcherViewProps): ReactElement {
+  const [open, setOpen] = useState(false);
+  const [busyKey, setBusyKey] = useState<string | null>(null);
+
+  const summary = pillSummary(remote);
+  const head = headerLabel(remote);
+  const savedIds = new Set(remote.savedHosts.map((item) => item.hostId));
+  const unpairedPeers = remote.discovered.filter((peer) => !savedIds.has(peer.hostId));
+  const showPqBadge = remote.active.mode !== 'local' && remote.active.pqGroup !== null;
+
+  const switchTarget = async (mode: ActiveConnectionMode, hostId?: string): Promise<void> => {
+    const key = `${mode}:${hostId ?? ''}`;
+    if (busyKey !== null) return;
+    const leavingOrEnteringControl = remote.active.mode === 'remote-control' || mode === 'remote-control';
+    setBusyKey(key);
+    try {
+      await connectRemoteHost(mode === 'local' ? { mode: 'local' } : { mode, hostId });
+      await onRefresh();
+      setOpen(false);
+      if (leavingOrEnteringControl) {
+        const safe = safeRemoteLeavePath(pathname, search);
+        if (safe !== null) navigate(safe);
+      }
+    } catch (err) {
+      toast.error('Could not switch host', { description: errMessage(err) });
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const openRemoteSettings = (): void => {
+    setOpen(false);
+    navigate('/settings?section=remote');
+  };
+
+  return (
+    <Popover open={open} onOpenChange={setOpen}>
+      <PopoverTrigger asChild>
+        <button
+          type="button"
+          className={styles.trigger}
+          data-remote={summary.isRemote ? '' : undefined}
+          aria-label={`Host: ${summary.label}`}
+        >
+          <LiveDot tone={summary.tone} pulse={summary.pulse} size={6} label={summary.dotLabel} />
+          <span className={styles.triggerLabel}>{summary.label}</span>
+          <ChevronDown size={12} strokeWidth={1.75} className={styles.chevron} aria-hidden="true" />
+        </button>
+      </PopoverTrigger>
+      <PopoverContent align="end" className={styles.popover} aria-label="Switch host">
+        <div className={styles.panel}>
+          <div className={styles.head}>
+            <div className={styles.headRow}>
+              <span className={styles.headTitle}>{head.title}</span>
+              {showPqBadge ? (
+                <Badge size="sm" tone="info" icon={<ShieldCheck size={11} strokeWidth={1.75} />}>
+                  {remote.active.pqGroup ?? PQ_TLS_GROUP}
+                </Badge>
+              ) : null}
+            </div>
+            <span className={styles.headMeta}>{head.subtitle}</span>
+          </div>
+
+          <div className={styles.section}>
+            <button
+              type="button"
+              className={styles.localRow}
+              data-active={remote.active.mode === 'local' ? '' : undefined}
+              disabled={busyKey !== null || remote.active.mode === 'local'}
+              onClick={() => void switchTarget('local')}
+            >
+              <Laptop size={15} strokeWidth={1.75} className={styles.rowIcon} aria-hidden="true" />
+              <span className={styles.rowText}>
+                <span className={styles.rowName}>This Mac</span>
+                <span className={styles.rowSub}>
+                  {remote.host.running ? `Sharing on :${remote.host.boundPort ?? remote.host.port}` : 'Local engine'}
+                </span>
+              </span>
+              {remote.active.mode === 'local' ? (
+                <Check size={14} strokeWidth={2} className={styles.check} aria-hidden="true" />
+              ) : null}
+            </button>
+          </div>
+
+          {remote.savedHosts.length > 0 ? (
+            <div className={styles.section}>
+              <p className={styles.sectionLabel}>Saved hosts</p>
+              <ul className={styles.list}>
+                {remote.savedHosts.map((host) => {
+                  const isActiveHost = remote.active.mode !== 'local' && remote.active.hostId === host.hostId;
+                  const isEngineActive = isActiveHost && remote.active.mode === 'remote-engine';
+                  const isControlActive = isActiveHost && remote.active.mode === 'remote-control';
+                  const address =
+                    host.kind === 'mlx-serve'
+                      ? (host.baseUrl ?? formatHostPort(host.host, host.port))
+                      : formatHostPort(host.host, host.port);
+                  return (
+                    <li key={host.hostId} className={styles.hostRow} data-active={isActiveHost ? '' : undefined}>
+                      {host.kind === 'mlx-serve' ? (
+                        <Server size={15} strokeWidth={1.75} className={styles.rowIcon} aria-hidden="true" />
+                      ) : (
+                        <Monitor size={15} strokeWidth={1.75} className={styles.rowIcon} aria-hidden="true" />
+                      )}
+                      <span className={styles.rowText}>
+                        <span className={styles.rowName}>{host.name}</span>
+                        <span className={styles.rowSub}>{address}</span>
+                      </span>
+                      <span className={styles.hostActions}>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant={isEngineActive ? 'primary' : 'secondary'}
+                          disabled={busyKey !== null || isEngineActive}
+                          loading={busyKey === `remote-engine:${host.hostId}`}
+                          aria-label={`Use engine on ${host.name}`}
+                          onClick={() => void switchTarget('remote-engine', host.hostId)}
+                        >
+                          Engine
+                        </Button>
+                        {host.kind === 'portato' && host.scope === 'control' ? (
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant={isControlActive ? 'primary' : 'secondary'}
+                            disabled={busyKey !== null || isControlActive}
+                            loading={busyKey === `remote-control:${host.hostId}`}
+                            aria-label={`Remote control ${host.name}`}
+                            onClick={() => void switchTarget('remote-control', host.hostId)}
+                          >
+                            Control
+                          </Button>
+                        ) : null}
+                      </span>
+                    </li>
+                  );
+                })}
+              </ul>
+            </div>
+          ) : null}
+
+          {unpairedPeers.length > 0 ? (
+            <div className={styles.section}>
+              <p className={styles.sectionLabel}>Discovered on LAN</p>
+              <ul className={styles.list}>
+                {unpairedPeers.map((peer) => {
+                  const addr =
+                    peer.addresses[0] !== undefined ? formatHostPort(peer.addresses[0], peer.port) : `:${peer.port}`;
+                  return (
+                    <li key={peer.hostId} className={styles.hostRow}>
+                      <Radio size={15} strokeWidth={1.75} className={styles.rowIcon} aria-hidden="true" />
+                      <span className={styles.rowText}>
+                        <span className={styles.rowName}>{peer.name}</span>
+                        <span className={styles.rowSub}>
+                          {peer.pairingOpen === true ? `${addr} · Pairing open` : addr}
+                        </span>
+                      </span>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        aria-label={`Pair with ${peer.name}`}
+                        onClick={openRemoteSettings}
+                      >
+                        Pair
+                      </Button>
+                    </li>
+                  );
+                })}
+              </ul>
+            </div>
+          ) : null}
+
+          <div className={styles.footer}>
+            <button type="button" className={styles.footerButton} onClick={openRemoteSettings}>
+              <Settings2 size={14} strokeWidth={1.75} aria-hidden="true" />
+              <span>Remote settings</span>
+            </button>
+          </div>
+        </div>
+      </PopoverContent>
+    </Popover>
+  );
+}
+
+function HostSwitcherWithRouter({
+  remote,
+  onRefresh,
+}: {
+  remote: RemoteState;
+  onRefresh: () => Promise<void>;
+}): ReactElement {
+  const navigate = useNavigate();
+  const location = useLocation();
+  return (
+    <HostSwitcherView
+      remote={remote}
+      pathname={location.pathname}
+      search={location.search}
+      navigate={(to) => void navigate(to)}
+      onRefresh={onRefresh}
+    />
+  );
+}
+
+function HostSwitcherConnected(): ReactElement | null {
+  const inRouter = useInRouterContext();
+  const { data: remote, refresh } = useRemoteState();
+  if (remote === null || !remote.available) return null;
+  if (inRouter) return <HostSwitcherWithRouter remote={remote} onRefresh={refresh} />;
+  return <HostSwitcherView remote={remote} pathname="" search="" navigate={() => {}} onRefresh={refresh} />;
+}
+
+/** Title-bar host switcher pill. Hidden cleanly whenever Remote Access is unavailable. */
+export function HostSwitcher(): ReactElement | null {
+  const transportUp = useSyncExternalStore(subscribeConnection, getTransportUp, getTransportUp);
+  if (!transportUp) return null;
+  return <HostSwitcherConnected />;
+}

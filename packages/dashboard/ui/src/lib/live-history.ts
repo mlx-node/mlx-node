@@ -112,6 +112,11 @@ function capped(next: readonly LiveSample[]): readonly LiveSample[] {
 export function recordLiveSnapshot(snapshot: RuntimeLive): void {
   syncGeneration();
   const last = samples[samples.length - 1];
+  if (last !== undefined && snapshot.now < last.t) {
+    samples = capped(samplesOf(snapshot));
+    notify();
+    return;
+  }
   if (last !== undefined && snapshot.now - last.t < MIN_SPACING_MS) return;
   samples = capped([...samples, ...samplesOf(snapshot)]);
   notify();

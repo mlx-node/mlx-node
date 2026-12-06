@@ -14,6 +14,7 @@ import { fill } from '../../lib/chat-strings';
 import { ENGINE } from '../../lib/engine-strings';
 import { errMessage } from '../../lib/errors';
 import { formatNumber } from '../../lib/format';
+import { useRemoteSnapshot } from '../../lib/remote';
 import { toast } from '../../lib/toast';
 import type { RuntimeLive, RuntimeProcessLive } from '../../lib/types';
 
@@ -49,13 +50,15 @@ export function engineButtonKind(
   process: RuntimeProcessLive | null,
   control: boolean,
   pending: Pending,
+  remoteEngineActive = false,
 ): EngineButtonKind | null {
   if (!control || live === undefined || live.supervisor === null) return null;
   if (process !== null && process.host !== 'desktop' && appProcesses(live).length > 0) return null;
   const { state, generation } = live.supervisor;
   const down = isDown(state);
   if (pending?.action === 'stop' && !down) return 'stopping';
-  if (pending?.action === 'start' && down && generation === pending.generation) return 'starting';
+  if (pending?.action === 'start' && !remoteEngineActive && down && generation === pending.generation)
+    return 'starting';
   if (state === 'starting') return 'starting';
   return down ? 'start' : 'stop';
 }
@@ -75,20 +78,22 @@ export function useEngineControl(
   /** The answer count when the confirm opened; null while it is closed. */
   const [confirming, setConfirming] = useState<number | null>(null);
   const supervisor = live?.supervisor ?? null;
+  const remoteEngineActive = useRemoteSnapshot()?.active.mode === 'remote-engine';
 
   // The click is done once the state it asked for (or a new start) is on the live channel.
   useEffect(() => {
     if (pending === null) return;
-    if (supervisor === null) {
+    if (supervisor === null || (remoteEngineActive && pending.action === 'start')) {
       setPending(null);
       return;
     }
     const down = isDown(supervisor.state);
     if (pending.action === 'stop' ? down : !down || supervisor.generation !== pending.generation) setPending(null);
-  }, [pending, supervisor]);
+  }, [pending, supervisor, remoteEngineActive]);
 
   const send = useCallback(
     async (action: 'start' | 'stop'): Promise<void> => {
+      if (action === 'start' && remoteEngineActive) return;
       setPending(action === 'start' ? { action, generation: supervisor?.generation ?? 0 } : { action });
       try {
         await mutate('POST', `/engine/${action}`);
@@ -97,10 +102,10 @@ export function useEngineControl(
         throw err;
       }
     },
-    [supervisor],
+    [supervisor, remoteEngineActive],
   );
 
-  const kind = engineButtonKind(live, process, control, pending);
+  const kind = engineButtonKind(live, process, control, pending, remoteEngineActive);
   if (kind === null) return { kind, button: null };
 
   const answers = runningAnswers(live);
@@ -112,7 +117,16 @@ export function useEngineControl(
 
   const button =
     kind === 'start' ? (
-      <Button type="button" variant="primary" size="sm" onClick={() => run('start')}>
+      <Button
+        type="button"
+        variant="primary"
+        size="sm"
+        disabled={remoteEngineActive}
+        title={remoteEngineActive ? WORDS.startDisabledRemoteEngine : undefined}
+        onClick={() => {
+          if (!remoteEngineActive) run('start');
+        }}
+      >
         <Play size={16} aria-hidden="true" />
         {WORDS.start}
       </Button>

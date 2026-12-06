@@ -79,8 +79,10 @@ import {
   readAppUpdateMessage,
   readEngineMessage,
   readGmailMessage,
-  readRevealMessage,
   readPanelMessage,
+  readRemoteCallMessage,
+  readRemotePortReadyMessage,
+  readRevealMessage,
   SLOW_CALL_RECORD_MS,
   SLOW_LOOP_TICKS,
   TICK_LATE_TOLERANCE_MS,
@@ -108,6 +110,67 @@ export interface BrokerPort {
   close(): void;
 }
 
+/** Structural mirror of `@mlx-node/dashboard`'s `RpcPort` so MAIN stays free of dashboard value imports. */
+export interface BrokerRpcPort {
+  postMessage(message: unknown): void;
+  listen(events: { onMessage(data: unknown): void; onClose(): void }): () => void;
+  close(): void;
+}
+
+/** Mode 1 external RPC bridge connector that attaches directly to each renderer handshake's `port1`. */
+export interface ExternalRendererConnector {
+  attachPort(port: BrokerRpcPort): () => void;
+}
+
+interface MainEventPort {
+  postMessage(message: unknown): void;
+  on(event: string, listener: (payload: unknown) => void): unknown;
+  off(event: string, listener: (payload: unknown) => void): unknown;
+  start(): void;
+  close(): void;
+}
+
+function unwrapPortMessage(event: unknown): unknown {
+  if (typeof event === 'object' && event !== null && 'data' in event) {
+    return (event as { data: unknown }).data;
+  }
+  return event;
+}
+
+/**
+ * Adapt an Electron `MessagePortMain` (or `node:worker_threads` `MessagePort` in tests)
+ * into a {@link BrokerRpcPort} without importing `@mlx-node/dashboard` at runtime in MAIN.
+ */
+export function bindMainPort(port: BrokerPort): BrokerRpcPort {
+  const mainPort = port as unknown as MainEventPort;
+  return {
+    postMessage(message: unknown): void {
+      mainPort.postMessage(message);
+    },
+    listen(events): () => void {
+      let closed = false;
+      const onMessage = (payload: unknown): void => {
+        events.onMessage(unwrapPortMessage(payload));
+      };
+      const onClose = (): void => {
+        if (closed) return;
+        closed = true;
+        events.onClose();
+      };
+      mainPort.on('message', onMessage);
+      mainPort.on('close', onClose);
+      mainPort.start();
+      return () => {
+        mainPort.off('message', onMessage);
+        mainPort.off('close', onClose);
+      };
+    },
+    close(): void {
+      mainPort.close();
+    },
+  };
+}
+
 /** The live CONTROL PANEL child. Not an EventEmitter — see `ChildEvents` in `supervisor/types.ts`. */
 export interface ControlPanelChild {
   /**
@@ -124,6 +187,12 @@ export interface ControlPanelChild {
   ping(n: number): void;
   /** Post `{type: 'mlx-app-update', state}` on the parent port. Throws if the channel is gone. */
   sendAppUpdate(state: unknown): void;
+  /** Post `{type: 'mlx-remote-state', state}` on the parent port. Throws if the channel is gone. */
+  sendRemoteState?(state: unknown): void;
+  /** Post `{type: 'mlx-remote-reply', id, response}` on the parent port. Throws if the channel is gone. */
+  sendRemoteReply?(id: string, response: unknown): void;
+  /** Transfer a Remote Control client port to the CONTROL PANEL process. Throws if the channel is gone. */
+  sendRemotePort?(port: BrokerPort, portId: string): void;
   /** The OS pid once the process started, else null. */
   pid(): number | null;
 }
@@ -143,7 +212,11 @@ export type BrokerEvent =
   /** An `mlx-reveal` message refused: its shape, its folder, its name, or no such file. Nothing was shown. */
   | { type: 'reveal-message-ignored'; why: RevealRefusal }
   /** An `mlx-gmail` message of another shape or address. Nothing was opened. */
-  | { type: 'gmail-message-ignored' };
+  | { type: 'gmail-message-ignored' }
+  /** An `mlx-remote-call` message whose shape or action is not known. Nothing was dispatched. */
+  | { type: 'remote-call-message-ignored' }
+  /** An `mlx-remote-port-ready` message whose shape is not known. Nothing was settled. */
+  | { type: 'remote-port-ready-message-ignored' };
 
 /**
  * Everything that touches Electron. `Target` is the renderer handle — a
@@ -173,6 +246,8 @@ export interface BrokerDeps<Target> {
   reveal?: RevealDeps;
   /** Gmail's sign-in: the system browser, and the window to the front. Absent: every `mlx-gmail` message is dropped. */
   gmail?: { open(url: string): void; focus(): void };
+  /** Remote access action handler in MAIN. Absent: every `mlx-remote-call` receives a 503 `E_UNAVAILABLE` reply. */
+  remoteCall?: (request: unknown) => Promise<unknown>;
   /** Append one ledger row and return its row id. Never throws; a failed write changes nothing here. */
   record(row: LedgerRow): string | null;
   now(): number;
@@ -198,6 +273,19 @@ export interface ControlPanelBroker<Target> {
   openTurns(): number;
   /** Keep `state` as the app update state, and post it to the live child and to every later one. Never throws. */
   publishAppUpdate(state: unknown): void;
+  /** Keep `state` as the remote access state, and post it to the live child and to every later one. Never throws. */
+  sendRemoteState(state: unknown): void;
+  /**
+   * Open an additional concurrent remote client channel into the CONTROL PANEL process.
+   * Spawns CONTROL PANEL if not yet up and waits for its bounded ready acknowledgement;
+   * returns `port2` for MAIN's gateway, or `null` when unavailable, rejected, timed out, or disposed.
+   */
+  openRemotePort(timeoutMs?: number): Promise<BrokerPort | null>;
+  /**
+   * Route the local renderer to an external RPC bridge (Mode 1 Remote Control) or restore it to the local
+   * CONTROL PANEL when passed `null`.
+   */
+  setExternalRenderer(connector: ExternalRendererConnector | null): void;
   /**
    * SIGTERM the child and resolve when it is gone, escalating after
    * `killGraceMs`. Awaited during quit: CONTROL PANEL owns the download manager, whose
@@ -247,6 +335,24 @@ export function createControlPanelBroker<Target>(
   /** Why the last `ensureChild` came back empty, for the one report `attach` makes. */
   let spawnFailure: string | null = null;
   let appUpdateState: unknown = null;
+  let lastRemoteState: unknown = null;
+  let hasRemoteState = false;
+  /** Default bounded wait for CONTROL PANEL's `mlx-remote-port-ready` acknowledgement. */
+  const DEFAULT_REMOTE_PORT_READY_TIMEOUT_MS = 5_000;
+  let nextRemotePortId = 0;
+  /** Pending `openRemotePort()` handshakes awaiting `mlx-remote-port-ready` from the live child. */
+  const pendingRemotePorts = new Map<string, PendingRemotePort>();
+  /** Tracked host-side `port2` ends opened via {@link ControlPanelBroker.openRemotePort}, with close-listener detach. */
+  const openRemotePorts = new Map<BrokerPort, () => void>();
+  /** Grace window for a retiring Mode 1 external attachment to deliver its final `/api/remote/connect` response. */
+  const RETIRED_EXTERNAL_ATTACHMENT_DRAIN_MS = 30_000;
+
+  /** Mode 1 external bridge connector currently owning the renderer, or `null` when attached to local CONTROL PANEL. */
+  let externalConnector: ExternalRendererConnector | null = null;
+  /** Active renderer `port1` attachment bound directly to `externalConnector`. */
+  let externalAttachment: ExternalAttachment | null = null;
+  /** Cleanup callbacks for retiring external attachments draining their final response. */
+  const retiringExternalAttachments = new Set<() => void>();
 
   function sendAppUpdate(target: ControlPanelChild): void {
     if (appUpdateState === null) return;
@@ -255,6 +361,42 @@ export function createControlPanelBroker<Target>(
     } catch {
       // A channel that is gone means an exit is on its way; the next child gets the state after its fork.
     }
+  }
+
+  function pushRemoteState(target: ControlPanelChild): void {
+    if (!hasRemoteState) return;
+    try {
+      target.sendRemoteState?.(lastRemoteState);
+    } catch {
+      // A channel that is gone means an exit is on its way; the next child gets the state after its fork.
+    }
+  }
+
+  function failAllPendingRemotePorts(): void {
+    const entries = [...pendingRemotePorts.values()];
+    pendingRemotePorts.clear();
+    for (const entry of entries) {
+      entry.settle(false);
+    }
+  }
+
+  function closeAllRemotePorts(): void {
+    const entries = [...openRemotePorts.entries()];
+    openRemotePorts.clear();
+    for (const [port, detach] of entries) {
+      try {
+        detach();
+      } catch {
+        // Ignore detach errors during teardown.
+      }
+      closeQuietly(port);
+    }
+  }
+
+  function closeAllRetiringExternalAttachments(): void {
+    const cleanups = [...retiringExternalAttachments];
+    retiringExternalAttachments.clear();
+    for (const finish of cleanups) finish();
   }
 
   function closeQuietly(port: BrokerPort | null): void {
@@ -317,6 +459,57 @@ export function createControlPanelBroker<Target>(
       if (gmail === 'invalid' || deps.gmail === undefined) deps.report({ type: 'gmail-message-ignored' });
       else if (gmail.action === 'open') deps.gmail.open(gmail.url);
       else deps.gmail.focus();
+      return;
+    }
+    const remoteCall = readRemoteCallMessage(value);
+    if (remoteCall !== null) {
+      if (remoteCall === 'invalid') {
+        deps.report({ type: 'remote-call-message-ignored' });
+        return;
+      }
+      const targetChild = w.child;
+      const replyIfLive = (response: unknown): void => {
+        if (disposed || watch !== w || child !== targetChild) return;
+        try {
+          targetChild.sendRemoteReply?.(remoteCall.id, response);
+        } catch {
+          // Channel closed while the remote action was in flight; exit handling owns what follows.
+        }
+      };
+      if (deps.remoteCall === undefined) {
+        replyIfLive({
+          ok: false,
+          status: 503,
+          code: 'E_UNAVAILABLE',
+          message: 'Remote access is not available in this session.',
+        });
+        return;
+      }
+      const invoke = deps.remoteCall;
+      void Promise.resolve()
+        .then(() => invoke(remoteCall.request))
+        .then(
+          (response) => replyIfLive(response),
+          (error: unknown) =>
+            replyIfLive({
+              ok: false,
+              status: 500,
+              code: 'E_INTERNAL',
+              message: describe(error),
+            }),
+        );
+      return;
+    }
+    const remotePortReady = readRemotePortReadyMessage(value);
+    if (remotePortReady !== null) {
+      if (remotePortReady === 'invalid') {
+        deps.report({ type: 'remote-port-ready-message-ignored' });
+        return;
+      }
+      const pending = pendingRemotePorts.get(remotePortReady.portId);
+      if (pending !== undefined && pending.watch === w) {
+        pending.settle(remotePortReady.ok);
+      }
       return;
     }
     const message = readPanelMessage(value);
@@ -524,12 +717,15 @@ export function createControlPanelBroker<Target>(
     watch = w;
     armTick(w);
     sendAppUpdate(child);
+    pushRemoteState(child);
     return child;
   }
 
   function onExit(code: number | null): void {
     const exited = child;
     child = null;
+    failAllPendingRemotePorts();
+    closeAllRemotePorts();
     const exitedWatch = watch !== null && watch.child === exited ? watch : null;
     if (exitedWatch !== null) {
       watch = null;
@@ -570,15 +766,261 @@ export function createControlPanelBroker<Target>(
       if (disposed) return;
       // Re-broker on the way back up. The renderer's old port died with the old
       // process; it is holding a channel to nothing until it gets a new one.
+      // When an external renderer (Mode 1 Remote Control) is active, only respawn
+      // the local child in the background so it never hijacks the remote renderer.
       const target = lastTarget;
-      if (target !== null && deps.isRendererAlive(target)) attach(target);
+      if (externalConnector === null && target !== null && deps.isRendererAlive(target)) attach(target);
       else ensureChild();
     }, decision.delayMs);
+  }
+
+  function attachExternal(target: Target, connector: ExternalRendererConnector): void {
+    if (disposed) return;
+    if (externalAttachment !== null) {
+      externalAttachment.closeNow();
+    }
+
+    const { port1, port2 } = deps.createChannel();
+    generation += 1;
+
+    const rawMainPort = bindMainPort(port1);
+    const maybeEmitter = port1 as unknown as {
+      on?: (event: string, listener: () => void) => unknown;
+      off?: (event: string, listener: () => void) => unknown;
+    };
+
+    let retired = false;
+    let closed = false;
+    let attachCompleted = false;
+    let connectorDetached = false;
+    let detachConnector: () => void = () => {};
+    let cancelDrain: (() => void) | null = null;
+    let activeListener: {
+      events: { onMessage(data: unknown): void; onClose(): void };
+      detachRaw: () => void;
+      closeDelivered: boolean;
+    } | null = null;
+
+    const invokeDetachConnector = (): void => {
+      if (!attachCompleted || connectorDetached) return;
+      connectorDetached = true;
+      const fn = detachConnector;
+      detachConnector = () => {};
+      try {
+        fn();
+      } catch {
+        // Ignore detach errors during teardown.
+      }
+    };
+
+    const finish = (notifyListenerClose: boolean): void => {
+      if (closed) return;
+      closed = true;
+      retired = true;
+      if (externalAttachment === attachment) {
+        externalAttachment = null;
+      }
+      retiringExternalAttachments.delete(closeNow);
+      if (cancelDrain !== null) {
+        const cancel = cancelDrain;
+        cancelDrain = null;
+        try {
+          cancel();
+        } catch {
+          // Ignore.
+        }
+      }
+      try {
+        detachRawClose();
+      } catch {
+        // Ignore.
+      }
+      const listener = activeListener;
+      activeListener = null;
+      if (listener !== null) {
+        try {
+          listener.detachRaw();
+        } catch {
+          // Ignore.
+        }
+        if (notifyListenerClose && !listener.closeDelivered) {
+          listener.closeDelivered = true;
+          try {
+            listener.events.onClose();
+          } catch {
+            // Ignore listener errors during close.
+          }
+        }
+      }
+      invokeDetachConnector();
+      closeQuietly(port1);
+    };
+
+    const closeNow = (): void => {
+      finish(false);
+    };
+
+    const onRawPortClose = (): void => {
+      // Renderer crashed/reloaded/closed: deliver onClose to the bridge and invoke detach()
+      // immediately so zero remote calls or subscriptions remain attached.
+      finish(true);
+    };
+
+    let detachRawClose = (): void => {};
+    if (typeof maybeEmitter.on === 'function') {
+      maybeEmitter.on('close', onRawPortClose);
+      detachRawClose = () => {
+        maybeEmitter.off?.('close', onRawPortClose);
+      };
+    }
+
+    const retire = (drain: boolean): void => {
+      if (closed) return;
+      if (externalAttachment === attachment) {
+        externalAttachment = null;
+      }
+      if (!drain) {
+        finish(false);
+        return;
+      }
+      if (retired) return;
+      retired = true;
+      // Immediately cancel remote calls and subscriptions while keeping port1 open briefly
+      // if an in-flight local `/api/remote/*` response is still draining back to the renderer.
+      invokeDetachConnector();
+      if (closed) return;
+      retiringExternalAttachments.add(closeNow);
+      cancelDrain = deps.delay(closeNow, RETIRED_EXTERNAL_ATTACHMENT_DRAIN_MS);
+    };
+
+    const wrappedPort1: BrokerRpcPort = {
+      postMessage(message: unknown): void {
+        if (closed || disposed) return;
+        if (retired) {
+          if (typeof message !== 'object' || message === null || (message as { kind?: unknown }).kind !== 'response') {
+            return;
+          }
+        }
+        try {
+          rawMainPort.postMessage(message);
+        } catch {
+          finish(false);
+        }
+      },
+      listen(events): () => void {
+        if (closed) {
+          return () => {};
+        }
+        if (activeListener !== null) {
+          const prev = activeListener;
+          activeListener = null;
+          try {
+            prev.detachRaw();
+          } catch {
+            // Ignore.
+          }
+        }
+        const entry = {
+          events,
+          detachRaw: (): void => {},
+          closeDelivered: false,
+        };
+        activeListener = entry;
+        const detachRaw = rawMainPort.listen({
+          onMessage(data: unknown): void {
+            if (closed || retired || disposed || activeListener !== entry) return;
+            entry.events.onMessage(data);
+          },
+          onClose(): void {
+            if (activeListener === entry && !entry.closeDelivered) {
+              entry.closeDelivered = true;
+              try {
+                entry.events.onClose();
+              } catch {
+                // Ignore listener errors during close.
+              }
+            }
+            finish(false);
+          },
+        });
+        if (activeListener !== entry || closed) {
+          try {
+            detachRaw();
+          } catch {
+            // Ignore.
+          }
+        } else {
+          entry.detachRaw = detachRaw;
+        }
+        return () => {
+          if (activeListener === entry) {
+            activeListener = null;
+            try {
+              entry.detachRaw();
+            } catch {
+              // Ignore.
+            }
+          }
+        };
+      },
+      close(): void {
+        finish(false);
+      },
+    };
+
+    const attachment: ExternalAttachment = {
+      port1,
+      retire,
+      closeNow,
+    };
+    externalAttachment = attachment;
+
+    try {
+      const detach = connector.attachPort(wrappedPort1);
+      detachConnector = typeof detach === 'function' ? detach : () => {};
+      attachCompleted = true;
+    } catch (error) {
+      finish(false);
+      closeQuietly(port2);
+      deps.report({
+        type: 'broker-failed',
+        generation,
+        reason: `external renderer refused the port: ${describe(error)}`,
+      });
+      return;
+    }
+
+    if (closed) {
+      invokeDetachConnector();
+      closeQuietly(port2);
+      deps.report({
+        type: 'broker-failed',
+        generation,
+        reason: 'external renderer closed the port during attach',
+      });
+      return;
+    }
+
+    try {
+      deps.sendToRenderer(target, port2, generation);
+    } catch (error) {
+      finish(false);
+      closeQuietly(port2);
+      lastTarget = null;
+      deps.report({ type: 'broker-failed', generation, reason: `renderer refused the port: ${describe(error)}` });
+      return;
+    }
+
+    deps.report({ type: 'brokered', generation });
   }
 
   function attach(target: Target): void {
     if (disposed) return;
     lastTarget = target;
+    if (externalConnector !== null) {
+      attachExternal(target, externalConnector);
+      return;
+    }
     const live = ensureChild();
     if (live === null) {
       deps.report({
@@ -652,10 +1094,138 @@ export function createControlPanelBroker<Target>(
       appUpdateState = state;
       if (child !== null && !disposed) sendAppUpdate(child);
     },
+    sendRemoteState(state: unknown): void {
+      lastRemoteState = state;
+      hasRemoteState = true;
+      if (child !== null && !disposed) pushRemoteState(child);
+    },
+    openRemotePort(timeoutMs = DEFAULT_REMOTE_PORT_READY_TIMEOUT_MS): Promise<BrokerPort | null> {
+      if (disposed) return Promise.resolve(null);
+      const live = ensureChild();
+      const liveWatch = watch;
+      if (live === null || liveWatch === null || liveWatch.child !== live || live.sendRemotePort === undefined) {
+        return Promise.resolve(null);
+      }
+      const effectiveTimeoutMs =
+        Number.isFinite(timeoutMs) && timeoutMs >= 0 ? timeoutMs : DEFAULT_REMOTE_PORT_READY_TIMEOUT_MS;
+      const portId = String(++nextRemotePortId);
+      const { port1, port2 } = deps.createChannel();
+      const maybeEmitter = port2 as unknown as {
+        on?: (event: string, listener: () => void) => unknown;
+        off?: (event: string, listener: () => void) => unknown;
+      };
+
+      return new Promise<BrokerPort | null>((resolve) => {
+        let settled = false;
+        let port2Closed = false;
+        let cancelTimeout: (() => void) | null = null;
+        let detachPendingClose = (): void => {};
+
+        const settle = (ok: boolean): void => {
+          if (settled) return;
+          settled = true;
+          pendingRemotePorts.delete(portId);
+          if (cancelTimeout !== null) {
+            const cancel = cancelTimeout;
+            cancelTimeout = null;
+            try {
+              cancel();
+            } catch {
+              // Ignore timer cancel errors.
+            }
+          }
+          detachPendingClose();
+          detachPendingClose = () => {};
+
+          if (!ok || disposed || watch !== liveWatch || child !== live || port2Closed) {
+            closeQuietly(port2);
+            resolve(null);
+            return;
+          }
+
+          let detachOpenClose = (): void => {};
+          if (typeof maybeEmitter.on === 'function') {
+            const onOpenClose = (): void => {
+              openRemotePorts.delete(port2);
+              maybeEmitter.off?.('close', onOpenClose);
+            };
+            maybeEmitter.on('close', onOpenClose);
+            detachOpenClose = () => {
+              maybeEmitter.off?.('close', onOpenClose);
+            };
+          }
+          openRemotePorts.set(port2, detachOpenClose);
+          resolve(port2);
+        };
+
+        if (typeof maybeEmitter.on === 'function') {
+          const onPendingClose = (): void => {
+            port2Closed = true;
+            settle(false);
+          };
+          maybeEmitter.on('close', onPendingClose);
+          detachPendingClose = () => {
+            maybeEmitter.off?.('close', onPendingClose);
+          };
+        }
+
+        const pendingEntry: PendingRemotePort = {
+          portId,
+          watch: liveWatch,
+          settle,
+        };
+        pendingRemotePorts.set(portId, pendingEntry);
+
+        try {
+          live.sendRemotePort!(port1, portId);
+        } catch {
+          closeQuietly(port1);
+          settle(false);
+          return;
+        }
+
+        if (!settled) {
+          cancelTimeout = deps.delay(() => {
+            settle(false);
+          }, effectiveTimeoutMs);
+        }
+      });
+    },
+    setExternalRenderer(connector: ExternalRendererConnector | null): void {
+      if (disposed) return;
+      const prevConnector = externalConnector;
+      if (prevConnector === null && connector === null) return;
+      if (prevConnector === connector && connector !== null) {
+        if (externalAttachment === null && lastTarget !== null && deps.isRendererAlive(lastTarget)) {
+          attachExternal(lastTarget, connector);
+        }
+        return;
+      }
+      const prevAttachment = externalAttachment;
+      externalAttachment = null;
+      externalConnector = connector;
+      if (prevAttachment !== null) {
+        prevAttachment.retire(true);
+      }
+      if (connector !== null) {
+        if (lastTarget !== null && deps.isRendererAlive(lastTarget)) {
+          attachExternal(lastTarget, connector);
+        }
+      } else if (lastTarget !== null && deps.isRendererAlive(lastTarget)) {
+        attach(lastTarget);
+      }
+    },
     async dispose(): Promise<void> {
       if (disposed) return;
       disposed = true;
       lastTarget = null;
+      externalConnector = null;
+      if (externalAttachment !== null) {
+        externalAttachment.closeNow();
+      }
+      closeAllRetiringExternalAttachments();
+      failAllPendingRemotePorts();
+      closeAllRemotePorts();
       if (cancelRestart !== null) {
         cancelRestart();
         cancelRestart = null;
@@ -708,6 +1278,18 @@ export function createControlPanelBroker<Target>(
       cancelCap();
     },
   };
+}
+
+interface PendingRemotePort {
+  portId: string;
+  watch: Watch;
+  settle(ok: boolean): void;
+}
+
+interface ExternalAttachment {
+  port1: BrokerPort;
+  retire(drain: boolean): void;
+  closeNow(): void;
 }
 
 interface Intent {

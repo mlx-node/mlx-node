@@ -121,6 +121,19 @@ import {
   handleProvidersList,
   handleProviderValidate,
 } from './handlers/providers.js';
+import {
+  handleRemoteAddManualHost,
+  handleRemoteConnect,
+  handleRemoteDiscover,
+  handleRemoteForgetHost,
+  handleRemoteFs,
+  handleRemoteHostUpdate,
+  handleRemotePairCancel,
+  handleRemotePairHost,
+  handleRemotePairStart,
+  handleRemoteRevokeDevice,
+  handleRemoteState,
+} from './handlers/remote.js';
 import { handleRuntimeLive } from './handlers/runtime-live.js';
 import { handleRuntimeSeries } from './handlers/runtime.js';
 import {
@@ -340,4 +353,16 @@ export const ROUTES: Route[] = [
   mainRoute('POST', '/api/app/update', handleAppUpdateAction),
   // Show a saved debug export in Finder: a message to MAIN.
   mainRoute('POST', '/api/app/reveal', handleReveal),
+  // Remote access: MAIN's PQ TLS host/client manager plus the safe remote directory browser.
+  mainRoute('GET', '/api/remote/state', handleRemoteState),
+  mainRoute('PUT', '/api/remote/host', handleRemoteHostUpdate),
+  mainRoute('POST', '/api/remote/host/pair/start', handleRemotePairStart),
+  mainRoute('POST', '/api/remote/host/pair/cancel', handleRemotePairCancel),
+  mainRoute('DELETE', '/api/remote/host/devices/:id', handleRemoteRevokeDevice),
+  mainRoute('POST', '/api/remote/discover', handleRemoteDiscover),
+  mainRoute('POST', '/api/remote/pair', handleRemotePairHost),
+  mainRoute('POST', '/api/remote/hosts/manual', handleRemoteAddManualHost),
+  mainRoute('DELETE', '/api/remote/hosts/:id', handleRemoteForgetHost),
+  mainRoute('POST', '/api/remote/connect', handleRemoteConnect),
+  mainRoute('GET', '/api/remote/fs', handleRemoteFs),
 ];

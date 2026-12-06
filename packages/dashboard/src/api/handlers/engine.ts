@@ -9,20 +9,32 @@ import { requireBody, type ApiRequest, type EngineAction, type MainApiContext } 
 import { ApiError } from '../errors.js';
 
 export const NO_ENGINE_CONTROL = 'no-engine-control';
+export const REMOTE_ENGINE_ACTIVE = 'remote-engine-active';
 
-function request(ctx: Pick<MainApiContext, 'engineControl'>, req: ApiRequest, action: EngineAction): unknown {
+function request(
+  ctx: Pick<MainApiContext, 'engineControl' | 'remoteFeed'>,
+  req: ApiRequest,
+  action: EngineAction,
+): unknown {
   noBody(requireBody(req));
   if (ctx.engineControl === undefined) {
     throw new ApiError('E_UNAVAILABLE', 'Only the Portato app can start or stop its engine.', NO_ENGINE_CONTROL);
+  }
+  if (action === 'start' && ctx.remoteFeed?.current()?.active.mode === 'remote-engine') {
+    throw new ApiError(
+      'E_CONFLICT',
+      'Local engine cannot be started while using a remote engine. Switch to This Mac first.',
+      REMOTE_ENGINE_ACTIVE,
+    );
   }
   ctx.engineControl(action);
   return { requested: action };
 }
 
-export function handleEngineStart(ctx: Pick<MainApiContext, 'engineControl'>, req: ApiRequest): unknown {
+export function handleEngineStart(ctx: Pick<MainApiContext, 'engineControl' | 'remoteFeed'>, req: ApiRequest): unknown {
   return request(ctx, req, 'start');
 }
 
-export function handleEngineStop(ctx: Pick<MainApiContext, 'engineControl'>, req: ApiRequest): unknown {
+export function handleEngineStop(ctx: Pick<MainApiContext, 'engineControl' | 'remoteFeed'>, req: ApiRequest): unknown {
   return request(ctx, req, 'stop');
 }

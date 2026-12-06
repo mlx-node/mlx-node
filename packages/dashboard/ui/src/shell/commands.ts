@@ -11,6 +11,7 @@ import {
   Moon,
   PaletteIcon,
   PanelLeft,
+  Radio,
   RefreshCw,
   RotateCcw,
   Sparkles,
@@ -153,6 +154,15 @@ export function globalCommands(deps: GlobalCommandDeps): AppCommand[] {
     keywords: [...INTEGRATIONS.goTo.keywords],
     icon: glyph(Blocks),
     run: () => deps.navigate('/settings?section=integrations'),
+  });
+  goTo.push({
+    id: 'go:remote-settings',
+    label: SETTINGS.goToRemote.label,
+    description: SETTINGS.goToRemote.description,
+    group: 'Go to',
+    keywords: [...SETTINGS.goToRemote.keywords],
+    icon: glyph(Radio),
+    run: () => deps.navigate('/settings?section=remote'),
   });
   goTo.push({
     id: 'go:licenses',

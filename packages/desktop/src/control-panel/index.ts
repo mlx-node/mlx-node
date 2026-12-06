@@ -38,9 +38,12 @@ import {
   bindEventEmitterPort,
   createDashboardRuntime,
   createOpenCalls,
+  createRemoteScopedRuntime,
   serveRuntimeOverPort,
   workCommandPath,
+  type ApiResponse,
   type DashboardRuntime,
+  type RemoteActionRequest,
 } from '@mlx-node/dashboard';
 
 import { createCliLauncher, type DesktopCliConfig } from '../cli-launcher.js';
@@ -52,6 +55,11 @@ import {
   readAppEnds,
   readAppUpdatePost,
   readPing,
+  readRemotePortMessage,
+  readRemoteReplyPost,
+  readRemoteStatePost,
+  REMOTE_CALL_MESSAGE,
+  REMOTE_PORT_READY_MESSAGE,
   WINDOWS_STORE_ENV,
 } from './lifecycle.js';
 import { createControlPanelSession, type ControlPanelSession } from './session.js';
@@ -96,8 +104,80 @@ let runtime: DashboardRuntime | null = null;
 let session: ControlPanelSession | null = null;
 /** Ports MAIN handed over before the session existed. */
 const earlyPorts: unknown[] = [];
+/** Remote Control client ports MAIN handed over before the session existed. */
+const earlyRemotePorts: Array<{ port: unknown; portId: string }> = [];
 /** MAIN's app update states that arrived before the runtime existed. */
 const earlyAppUpdates: unknown[] = [];
+/** MAIN's remote access states that arrived before the runtime existed. */
+const earlyRemoteStates: unknown[] = [];
+
+const REMOTE_CALL_TIMEOUT_MS = 30_000;
+let nextRemoteCallId = 0;
+let shuttingDown = false;
+const pendingRemoteCalls = new Map<
+  string,
+  { resolve: (res: ApiResponse) => void; timer: ReturnType<typeof setTimeout> }
+>();
+
+function isApiResponseEnvelope(value: unknown): value is ApiResponse {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  const v = value as Record<string, unknown>;
+  if (typeof v.ok !== 'boolean' || typeof v.status !== 'number') return false;
+  if (v.ok) return 'body' in v;
+  return typeof v.code === 'string' && typeof v.message === 'string';
+}
+
+function sendRemoteCall(request: RemoteActionRequest): Promise<ApiResponse> {
+  if (shuttingDown) {
+    return Promise.resolve({
+      ok: false,
+      status: 503,
+      code: 'E_UNAVAILABLE',
+      message: 'Control panel is shutting down.',
+    });
+  }
+  const id = String(++nextRemoteCallId);
+  return new Promise<ApiResponse>((resolve) => {
+    const timer = setTimeout(() => {
+      if (!pendingRemoteCalls.delete(id)) return;
+      resolve({
+        ok: false,
+        status: 504,
+        code: 'E_TIMEOUT',
+        message: 'Remote action timed out waiting for main process.',
+      });
+    }, REMOTE_CALL_TIMEOUT_MS);
+    timer.unref();
+    pendingRemoteCalls.set(id, { resolve, timer });
+    try {
+      toMain.postMessage({ type: REMOTE_CALL_MESSAGE, id, request });
+    } catch {
+      if (pendingRemoteCalls.delete(id)) {
+        clearTimeout(timer);
+        resolve({
+          ok: false,
+          status: 503,
+          code: 'E_UNAVAILABLE',
+          message: 'Main process channel is closed.',
+        });
+      }
+    }
+  });
+}
+
+function failAllPendingRemoteCalls(message: string): void {
+  const entries = [...pendingRemoteCalls.values()];
+  pendingRemoteCalls.clear();
+  for (const entry of entries) {
+    clearTimeout(entry.timer);
+    entry.resolve({
+      ok: false,
+      status: 503,
+      code: 'E_UNAVAILABLE',
+      message,
+    });
+  }
+}
 
 function applyAppUpdate(state: unknown): void {
   if (runtime === null) {
@@ -107,12 +187,49 @@ function applyAppUpdate(state: unknown): void {
   if (!runtime.setAppUpdate(state)) logError('[mlx] dropped an app update state of unknown shape');
 }
 
+function applyRemoteState(state: unknown): void {
+  if (runtime === null) {
+    earlyRemoteStates.push(state);
+    return;
+  }
+  if (!runtime.setRemoteState(state)) logError('[mlx] dropped a remote state of unknown shape');
+}
+
 function attachPort(port: unknown): void {
   if (session === null) {
     earlyPorts.push(port);
     return;
   }
   session.attach(bindEventEmitterPort(port as Parameters<typeof bindEventEmitterPort>[0]));
+}
+
+function closeRawPort(port: unknown): void {
+  try {
+    (port as { close?: () => void }).close?.();
+  } catch {
+    // Peer already gone during shutdown.
+  }
+}
+
+function attachRemotePort(port: unknown, portId: string): void {
+  if (shuttingDown) {
+    closeRawPort(port);
+    post({ type: REMOTE_PORT_READY_MESSAGE, portId, ok: false });
+    return;
+  }
+  if (session === null) {
+    earlyRemotePorts.push({ port, portId });
+    return;
+  }
+  let ok = false;
+  try {
+    ok = session.attachRemote(bindEventEmitterPort(port as Parameters<typeof bindEventEmitterPort>[0]));
+  } catch (error: unknown) {
+    logError(`[mlx] failed to attach remote port: ${error instanceof Error ? error.message : String(error)}`);
+    closeRawPort(port);
+    ok = false;
+  }
+  post({ type: REMOTE_PORT_READY_MESSAGE, portId, ok });
 }
 
 // First, before the runtime: MAIN's ping must be answered from this thread alone, from the first tick on.
@@ -131,6 +248,56 @@ toMain.on('message', (event) => {
     applyAppUpdate(update.state);
     return;
   }
+  const remoteState = readRemoteStatePost(event.data);
+  if (remoteState === 'invalid') {
+    logError('[mlx] dropped a remote state message of unknown shape');
+    return;
+  }
+  if (remoteState !== undefined) {
+    applyRemoteState(remoteState.state);
+    return;
+  }
+  const remoteReply = readRemoteReplyPost(event.data);
+  if (remoteReply === 'invalid') {
+    logError('[mlx] dropped a remote reply message of unknown shape');
+    return;
+  }
+  if (remoteReply !== undefined) {
+    const pending = pendingRemoteCalls.get(remoteReply.id);
+    if (pending !== undefined) {
+      pendingRemoteCalls.delete(remoteReply.id);
+      clearTimeout(pending.timer);
+      pending.resolve(
+        isApiResponseEnvelope(remoteReply.response)
+          ? remoteReply.response
+          : {
+              ok: false,
+              status: 500,
+              code: 'E_INTERNAL',
+              message: 'Invalid remote control reply from main process.',
+            },
+      );
+    }
+    return;
+  }
+  const remotePortMsg = readRemotePortMessage(event.data);
+  if (remotePortMsg === 'invalid') {
+    logError('[mlx] dropped a remote port message of unknown shape');
+    const strayPort = event.ports.at(0);
+    if (strayPort !== undefined) closeRawPort(strayPort);
+    return;
+  }
+  if (remotePortMsg !== null) {
+    const remotePort = event.ports.at(0);
+    if (remotePort === undefined) {
+      logError('[mlx] dropped a remote port message without a transferred port');
+      post({ type: REMOTE_PORT_READY_MESSAGE, portId: remotePortMsg.portId, ok: false });
+      return;
+    }
+    attachRemotePort(remotePort, remotePortMsg.portId);
+    return;
+  }
+  if (event.data !== null) return;
   const port = event.ports.at(0);
   // Every other message MAIN sends carries a port; one that does not is not a
   // handshake, and dropping it is better than tearing down the live session.
@@ -142,6 +309,12 @@ const closing = firstClosing();
 
 /** Close the runtime, then leave. Reached only from a signal. */
 function teardown(code: number): void {
+  shuttingDown = true;
+  failAllPendingRemoteCalls('Control panel is shutting down.');
+  for (const entry of earlyRemotePorts.splice(0)) {
+    closeRawPort(entry.port);
+    post({ type: REMOTE_PORT_READY_MESSAGE, portId: entry.portId, ok: false });
+  }
   // Before anything async: MAIN keeps the list even when the close below never finishes.
   const note = closing(runtime);
   if (note !== null) post(note);
@@ -192,17 +365,22 @@ runtime = createDashboardRuntime({
   revealControl: (path) => post({ type: 'mlx-reveal', path }),
   // Gmail's sign-in: MAIN's broker checks that the page is Google's before the browser opens it.
   gmailControl: (message) => post({ type: 'mlx-gmail', ...message }),
+  // Remote Access actions; MAIN's broker forwards to RemoteManager and replies on the parent port.
+  remoteControl: (request) => sendRemoteCall(request),
   // A worker restart is told to MAIN; it never ends this process or a turn.
   onLifecycle: (event) => onRuntimeLifecycle(event, post, () => runtime?.busyConversations().length ?? 0, logError),
 });
 
 for (const state of earlyAppUpdates.splice(0)) applyAppUpdate(state);
+for (const state of earlyRemoteStates.splice(0)) applyRemoteState(state);
 
 session = createControlPanelSession({
   runtime,
+  remoteRuntime: createRemoteScopedRuntime(runtime),
   serve: (served, port) => serveRuntimeOverPort(served, port, { calls }),
 });
 for (const port of earlyPorts.splice(0)) attachPort(port);
+for (const entry of earlyRemotePorts.splice(0)) attachRemotePort(entry.port, entry.portId);
 
 for (const signal of ['SIGTERM', 'SIGINT'] as const) {
   process.on(signal, () => {

@@ -1,0 +1,2408 @@
+import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
+import http from 'node:http';
+import https from 'node:https';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import tls from 'node:tls';
+import { MessageChannel } from 'node:worker_threads';
+
+import { afterEach, describe, expect, it } from 'vite-plus/test';
+
+import type { LiveEvent } from '../../dashboard/src/live.js';
+import {
+  isRemoteState,
+  type HostSharingMode,
+  type RemoteScope,
+  type RemoteState,
+  type SavedRemoteHost,
+} from '../../dashboard/src/remote/types.js';
+import { createRpcClient } from '../../dashboard/src/rpc/client.js';
+import { serveRuntimeOverPort, type RpcRuntime } from '../../dashboard/src/rpc/host.js';
+import { bindEventTargetPort } from '../../dashboard/src/rpc/port.js';
+import {
+  createRemoteGateway,
+  fetchRemoteHostInfo,
+  openVerifiedPqTlsSocket,
+  pairWithRemoteHost,
+  RemoteGatewayHttpError,
+  requestOverPqTls,
+  type InferenceTarget,
+  type RemoteGateway,
+} from '../src/remote/gateway.js';
+import {
+  computePairingPinProof,
+  createPqTlsClientOptions,
+  createPqTlsServerOptions,
+  loadOrCreateHostIdentity,
+  PQ_TLS_GROUP,
+  verifyCertBinding,
+  verifyPqSocket,
+  type HostIdentity,
+} from '../src/remote/pq-tls.js';
+import {
+  atomicWritePrivateFile,
+  createPlainSecretBox,
+  createSafeStorageSecretBox,
+  encodePairingCode,
+  MAX_PAIRING_ATTEMPTS,
+  openRemoteStore,
+  PAIRING_CODE_PREFIX,
+  PAIRING_TTL_MS,
+  parsePairingCode,
+  type PairingCodePayload,
+  type RemoteStore,
+  type SecretBox,
+} from '../src/remote/store.js';
+import { connectWebSocket, createWsRpcPort, type WsOptions } from '../src/remote/ws.js';
+
+const NO_KEEPALIVE: WsOptions = { pingIntervalMs: 0, pongTimeoutMs: 0 };
+
+const tempDirs: string[] = [];
+const cleanups: Array<() => Promise<void> | void> = [];
+
+async function makeTempDir(prefix = 'portato-remote-gw-'): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(async () => {
+  while (cleanups.length > 0) {
+    const fn = cleanups.pop();
+    try {
+      await fn?.();
+    } catch {
+      // Ignore cleanup errors for already-closed resources.
+    }
+  }
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir !== undefined) {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+function createXorSecretBox(keyByte = 0x5a, available = true): SecretBox {
+  const xor = (buf: Buffer): Buffer => {
+    const out = Buffer.allocUnsafe(buf.length);
+    for (let i = 0; i < buf.length; i += 1) {
+      out[i] = buf[i]! ^ keyByte;
+    }
+    return out;
+  };
+  return {
+    isAvailable: () => available,
+    encrypt: (plaintext: string) => xor(Buffer.from(plaintext, 'utf8')),
+    decrypt: (ciphertext: Buffer) => xor(ciphertext).toString('utf8'),
+  };
+}
+
+async function startHttpServer(
+  handler: http.RequestListener,
+): Promise<{ server: http.Server; port: number; url: string }> {
+  const server = http.createServer(handler);
+  const port = await new Promise<number>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      server.off('error', reject);
+      const addr = server.address();
+      if (addr === null || typeof addr === 'string') {
+        reject(new Error('Expected TCP address from HTTP server'));
+        return;
+      }
+      resolve(addr.port);
+    });
+  });
+  cleanups.push(
+    () =>
+      new Promise<void>((resolve) => {
+        server.closeAllConnections();
+        server.close(() => resolve());
+      }),
+  );
+  return { server, port, url: `http://127.0.0.1:${String(port)}` };
+}
+
+async function createHostFixture(opts?: {
+  initialMode?: HostSharingMode;
+  hostName?: string;
+  now?: () => number;
+  pairingTtlMs?: number;
+  getInferenceTarget?: () => InferenceTarget | null;
+  openControlPort?: () => Promise<ReturnType<typeof bindEventTargetPort> | null>;
+  getEngineLive?: () => Promise<unknown>;
+  getEngineSeries?: (query: { from: number; to: number; bucketMs: number }) => Promise<unknown>;
+  onConnectionsChange?: (ids: ReadonlySet<string>, count: number) => void;
+}): Promise<{
+  dir: string;
+  identity: HostIdentity;
+  store: RemoteStore;
+  gateway: RemoteGateway;
+  port: number;
+  setMode: (mode: HostSharingMode) => void;
+  setInferenceTarget: (target: InferenceTarget | null) => void;
+}> {
+  const dir = await makeTempDir();
+  const identity = await loadOrCreateHostIdentity(join(dir, 'identity'), opts?.hostName ?? 'Mac Studio Host');
+  const store = await openRemoteStore({
+    dir: join(dir, 'store'),
+    secretBox: createXorSecretBox(),
+    now: opts?.now,
+    pairingTtlMs: opts?.pairingTtlMs,
+    lastSeenDebounceMs: 60_000,
+  });
+
+  let mode: HostSharingMode = opts?.initialMode ?? 'control';
+  let inferenceTarget: InferenceTarget | null = null;
+  const hostName = opts?.hostName ?? 'Mac Studio Host';
+
+  const gateway = createRemoteGateway({
+    identity,
+    store,
+    getMode: () => mode,
+    getHostName: () => hostName,
+    port: 0,
+    host: '127.0.0.1',
+    getInferenceTarget: opts?.getInferenceTarget ?? (() => inferenceTarget),
+    openControlPort: opts?.openControlPort,
+    getEngineLive: opts?.getEngineLive,
+    getEngineSeries: opts?.getEngineSeries,
+    onConnectionsChange: opts?.onConnectionsChange,
+    wsOptions: NO_KEEPALIVE,
+  });
+
+  const { port } = await gateway.start();
+  cleanups.push(async () => {
+    await gateway.stop();
+    await store.flush();
+  });
+
+  return {
+    dir,
+    identity,
+    store,
+    gateway,
+    port,
+    setMode: (next: HostSharingMode) => {
+      mode = next;
+    },
+    setInferenceTarget: (target: InferenceTarget | null) => {
+      inferenceTarget = target;
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 1. Store, Pairing Code Codec & SecretBox Persistence
+// ---------------------------------------------------------------------------
+
+describe('RemoteStore, pairing code codec, and SecretBox persistence', () => {
+  it('round-trips pairing codes and rejects malformed inputs without throwing', () => {
+    const payload: PairingCodePayload = {
+      version: 1,
+      hostId: 'a'.repeat(32),
+      hostName: 'Mac Studio Ultra',
+      addresses: ['192.168.1.42', 'fd00::42'],
+      port: 8443,
+      certFingerprint256: `${'AB:'.repeat(31)}CD`,
+      shortCode: 'a1b2-c3d4',
+      pin: '048291',
+      scope: 'control',
+      expiresAt: Date.now() + PAIRING_TTL_MS,
+    };
+
+    const encoded = encodePairingCode(payload);
+    expect(encoded.startsWith(PAIRING_CODE_PREFIX)).toBe(true);
+
+    const parsed = parsePairingCode(`  ${encoded}  `);
+    expect(parsed).toEqual({
+      ...payload,
+      shortCode: 'A1B2-C3D4',
+    });
+
+    // Reject malformed strings safely.
+    expect(parsePairingCode('')).toBeNull();
+    expect(parsePairingCode('wrong-prefix:abc')).toBeNull();
+    expect(parsePairingCode(`${PAIRING_CODE_PREFIX}not+valid+base64url===`)).toBeNull();
+    expect(parsePairingCode(`${PAIRING_CODE_PREFIX}${Buffer.from('not-json').toString('base64url')}`)).toBeNull();
+    expect(parsePairingCode(encodePairingCode({ ...payload, port: 0 }))).toBeNull();
+    expect(parsePairingCode(encodePairingCode({ ...payload, pin: '12345' }))).toBeNull();
+    expect(parsePairingCode(encodePairingCode({ ...payload, certFingerprint256: 'DE:AD' }))).toBeNull();
+    expect(parsePairingCode(encodePairingCode({ ...payload, shortCode: 'BAD' }))).toBeNull();
+    expect(parsePairingCode(encodePairingCode({ ...payload, scope: 'admin' as RemoteScope }))).toBeNull();
+  });
+
+  it('persists config.json and encrypted secrets.json with 0o600 permissions and reloads cleanly', async () => {
+    const baseDir = await makeTempDir('portato-store-');
+    const storeDir = join(baseDir, 'remote');
+    const secretBox = createXorSecretBox(0x73, true);
+    const store = await openRemoteStore({ dir: storeDir, secretBox });
+
+    await store.updateHostConfig({
+      mode: 'control',
+      port: 9443,
+      hostName: 'Studio Rack',
+      advertiseMdns: false,
+    });
+
+    const savedHost: SavedRemoteHost = {
+      hostId: 'b'.repeat(32),
+      name: 'Studio Rack',
+      kind: 'mlx-serve',
+      host: '192.168.1.50',
+      port: 8080,
+      addresses: ['192.168.1.50'],
+      baseUrl: 'http://192.168.1.50:8080',
+      scope: 'inference',
+      pqVerified: false,
+      lastConnectedAt: 1700000000000,
+      addedAt: 1700000000000,
+    };
+    const rawToken = 'super-secret-bearer-token-xyz-987654321';
+    await store.upsertSavedHost(savedHost, rawToken);
+    await store.setActivePreference({ mode: 'remote-engine', hostId: savedHost.hostId });
+    await store.flush();
+
+    // Check file permissions (0o700 dir, 0o600 files on POSIX).
+    if (process.platform !== 'win32') {
+      const dirMode = (await stat(storeDir)).mode & 0o777;
+      const cfgMode = (await stat(join(storeDir, 'config.json'))).mode & 0o777;
+      const secMode = (await stat(join(storeDir, 'secrets.json'))).mode & 0o777;
+      expect(dirMode).toBe(0o700);
+      expect(cfgMode).toBe(0o600);
+      expect(secMode).toBe(0o600);
+    }
+
+    // Raw plaintext token MUST NOT appear on disk when SecretBox is available.
+    const rawSecretsText = await readFile(join(storeDir, 'secrets.json'), 'utf8');
+    expect(rawSecretsText).not.toContain(rawToken);
+    const parsedSecrets = JSON.parse(rawSecretsText) as {
+      version: number;
+      tokens: Record<string, { encrypted: boolean; data: string }>;
+    };
+    expect(parsedSecrets.version).toBe(1);
+    expect(parsedSecrets.tokens[savedHost.hostId]?.encrypted).toBe(true);
+
+    // Re-open with same SecretBox and verify full round-trip.
+    const reloaded = await openRemoteStore({ dir: storeDir, secretBox });
+    expect(reloaded.getHostConfig()).toEqual({
+      mode: 'control',
+      port: 9443,
+      hostName: 'Studio Rack',
+      advertiseMdns: false,
+    });
+    expect(reloaded.getSavedHost(savedHost.hostId)).toEqual(savedHost);
+    expect(reloaded.getHostToken(savedHost.hostId)).toBe(rawToken);
+    expect(reloaded.getActivePreference()).toEqual({ mode: 'remote-engine', hostId: savedHost.hostId });
+
+    // Re-open with unavailable SecretBox returns null instead of throwing.
+    const unavailable = await openRemoteStore({ dir: storeDir, secretBox: createPlainSecretBox() });
+    expect(unavailable.getHostToken(savedHost.hostId)).toBeNull();
+
+    // Update DHCP IP address + port via updateHostAddresses.
+    const changed = await reloaded.updateHostAddresses(savedHost.hostId, ['192.168.1.99', '192.168.1.100'], 8443);
+    expect(changed).toBe(true);
+    expect(reloaded.getSavedHost(savedHost.hostId)?.host).toBe('192.168.1.99');
+    expect(reloaded.getSavedHost(savedHost.hostId)?.addresses).toEqual(['192.168.1.99', '192.168.1.100']);
+    expect(reloaded.getSavedHost(savedHost.hostId)?.port).toBe(8443);
+    // Repeated identical update is a no-op.
+    expect(await reloaded.updateHostAddresses(savedHost.hostId, ['192.168.1.99', '192.168.1.100'], 8443)).toBe(false);
+
+    // Removing host cleans up saved host, token, and resets activePreference.
+    expect(await reloaded.removeSavedHost(savedHost.hostId)).toBe(true);
+    expect(reloaded.getSavedHost(savedHost.hostId)).toBeUndefined();
+    expect(reloaded.getHostToken(savedHost.hostId)).toBeNull();
+    expect(reloaded.getActivePreference()).toEqual({ mode: 'local', hostId: null });
+
+    // Validate `SavedRemoteHost.baseUrl` with dashboard `isRemoteState`.
+    const sampleState: RemoteState = {
+      available: true,
+      isRemoteSession: false,
+      host: {
+        mode: 'off',
+        running: false,
+        port: 8443,
+        boundPort: null,
+        hostName: 'Host',
+        advertiseMdns: true,
+        hostId: 'a'.repeat(32),
+        addresses: [],
+        certFingerprint256: `${'AA:'.repeat(31)}AA`,
+        shortCode: '1234-5678',
+        pqGroup: PQ_TLS_GROUP,
+        identityAlgorithm: 'ML-DSA-65',
+        activePairing: null,
+        devices: [],
+        activeConnections: 0,
+        error: null,
+      },
+      active: {
+        mode: 'local',
+        status: 'disconnected',
+        hostId: null,
+        hostName: null,
+        hostAddress: null,
+        pqGroup: null,
+        error: null,
+      },
+      discovered: [],
+      savedHosts: [savedHost],
+      discovering: false,
+    };
+    expect(isRemoteState(sampleState)).toBe(true);
+  });
+
+  it('supports createPlainSecretBox and createSafeStorageSecretBox adapters', async () => {
+    const plain = createPlainSecretBox();
+    expect(plain.isAvailable()).toBe(false);
+    expect(plain.decrypt(plain.encrypt('hello'))).toBe('hello');
+
+    const safeBox = createSafeStorageSecretBox({
+      isEncryptionAvailable: () => true,
+      encryptString: (text) => Buffer.from(`enc:${text}`, 'utf8'),
+      decryptString: (buf) => buf.toString('utf8').replace(/^enc:/, ''),
+    });
+    expect(safeBox.isAvailable()).toBe(true);
+    expect(safeBox.decrypt(safeBox.encrypt('token-123'))).toBe('token-123');
+
+    // Verify store persists plaintext fallback when SecretBox is unavailable.
+    const dir = await makeTempDir('portato-plain-store-');
+    const store = await openRemoteStore({ dir, secretBox: plain });
+    await store.upsertSavedHost(
+      {
+        hostId: 'plain-host',
+        name: 'Plain Host',
+        kind: 'mlx-serve',
+        host: '127.0.0.1',
+        port: 8080,
+        addresses: ['127.0.0.1'],
+        scope: 'inference',
+        pqVerified: false,
+        lastConnectedAt: null,
+        addedAt: Date.now(),
+      },
+      'plain-token-abc',
+    );
+    const reopened = await openRemoteStore({ dir, secretBox: plain });
+    expect(reopened.getHostToken('plain-host')).toBe('plain-token-abc');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 2. End-to-End PQ TLS + ML-DSA-65 Pairing & PIN Security
+// ---------------------------------------------------------------------------
+
+describe('PQ TLS + ML-DSA-65 pairing flow and PIN security', () => {
+  it('completes full PQ TLS (X25519MLKEM768) + ML-DSA-65 info and pairing flow end-to-end', async () => {
+    const host = await createHostFixture({ initialMode: 'control', hostName: 'Studio M4 Ultra' });
+
+    // Before opening pairing, /remote/info reports pairingOpen: false and valid ML-DSA-65 binding.
+    const infoClosed = await fetchRemoteHostInfo({ host: '127.0.0.1', port: host.port });
+    expect(infoClosed.version).toBe(1);
+    expect(infoClosed.hostId).toBe(host.identity.hostId);
+    expect(infoClosed.name).toBe('Studio M4 Ultra');
+    expect(infoClosed.pqGroup).toBe(PQ_TLS_GROUP);
+    expect(infoClosed.verifiedPqGroup).toBe(PQ_TLS_GROUP);
+    expect(infoClosed.certFingerprint256).toBe(host.identity.certFingerprint256);
+    expect(infoClosed.shortCode).toBe(host.identity.shortCode);
+    expect(infoClosed.capabilities).toEqual(['inference', 'control']);
+    expect(infoClosed.pairingOpen).toBe(false);
+    expect(
+      verifyCertBinding(
+        infoClosed.hostId,
+        infoClosed.certFingerprint256,
+        infoClosed.identityPubKeyPem,
+        infoClosed.certBindingSignature,
+      ),
+    ).toBe(true);
+
+    // Start pairing on host.
+    const session = host.store.startPairing({
+      scope: 'control',
+      hostId: host.identity.hostId,
+      hostName: 'Studio M4 Ultra',
+      addresses: ['127.0.0.1'],
+      port: host.port,
+      certFingerprint256: host.identity.certFingerprint256,
+      shortCode: host.identity.shortCode,
+    });
+    expect(session.pin).toMatch(/^\d{6}$/);
+
+    const parsedCode = parsePairingCode(session.pairingCode);
+    expect(parsedCode).not.toBeNull();
+    expect(parsedCode?.pin).toBe(session.pin);
+    expect(parsedCode?.shortCode).toBe(host.identity.shortCode);
+
+    const infoOpen = await fetchRemoteHostInfo({ host: '127.0.0.1', port: host.port });
+    expect(infoOpen.pairingOpen).toBe(true);
+
+    // Pair from client with expectedShortCode and expectedHostId.
+    const paired = await pairWithRemoteHost({
+      host: '127.0.0.1',
+      port: host.port,
+      pin: session.pin,
+      deviceName: 'MacBook Air',
+      scope: 'control',
+      expectedShortCode: session.shortCode,
+      expectedHostId: host.identity.hostId,
+    });
+
+    expect(paired.deviceId).toBeTruthy();
+    expect(paired.deviceToken.length).toBeGreaterThanOrEqual(40);
+    expect(paired.scope).toBe('control');
+    expect(paired.hostId).toBe(host.identity.hostId);
+    expect(paired.certFingerprint256).toBe(host.identity.certFingerprint256);
+    expect(paired.shortCode).toBe(host.identity.shortCode);
+    expect(paired.pqGroup).toBe(PQ_TLS_GROUP);
+
+    // PIN was single-use: active pairing is cleared immediately and reuse fails with 401.
+    expect(host.store.getActivePairing()).toBeNull();
+    await expect(
+      pairWithRemoteHost({
+        host: '127.0.0.1',
+        port: host.port,
+        pin: session.pin,
+        deviceName: 'Replay Attacker',
+        expectedShortCode: session.shortCode,
+      }),
+    ).rejects.toMatchObject({ statusCode: 401 });
+
+    // Authenticated /remote/ping works with both Bearer and x-api-key and updates lastSeenAt.
+    const pingRes = await requestOverPqTls({
+      host: '127.0.0.1',
+      port: host.port,
+      method: 'GET',
+      path: '/remote/ping',
+      headers: { Authorization: `Bearer ${paired.deviceToken}` },
+      expectedFingerprint256: paired.certFingerprint256,
+    });
+    expect(pingRes.statusCode).toBe(200);
+    expect(JSON.parse(pingRes.body.toString('utf8'))).toEqual({
+      ok: true,
+      hostId: host.identity.hostId,
+      name: 'Studio M4 Ultra',
+      scope: 'control',
+      pqGroup: PQ_TLS_GROUP,
+      engineRunning: false,
+    });
+
+    await host.store.flush();
+    const persisted = await openRemoteStore({ dir: join(host.dir, 'store') });
+    const devices = persisted.listDevices();
+    expect(devices).toHaveLength(1);
+    expect(devices[0]?.id).toBe(paired.deviceId);
+    expect(devices[0]?.lastSeenAt).not.toBeNull();
+  });
+
+  it('rejects wrong PIN (401), locks out after 5 wrong attempts (429), and rejects expired PIN', async () => {
+    let clock = 1_700_000_000_000;
+    const host = await createHostFixture({
+      initialMode: 'control',
+      now: () => clock,
+      pairingTtlMs: PAIRING_TTL_MS,
+    });
+
+    const session = host.store.startPairing({
+      scope: 'control',
+      hostId: host.identity.hostId,
+      hostName: 'Mac Studio Host',
+      addresses: ['127.0.0.1'],
+      port: host.port,
+      certFingerprint256: host.identity.certFingerprint256,
+      shortCode: host.identity.shortCode,
+    });
+
+    const wrongPin = session.pin === '000000' ? '999999' : '000000';
+
+    // First 4 wrong attempts return 401.
+    for (let attempt = 1; attempt < MAX_PAIRING_ATTEMPTS; attempt += 1) {
+      await expect(
+        pairWithRemoteHost({
+          host: '127.0.0.1',
+          port: host.port,
+          pin: wrongPin,
+          deviceName: `Guesser ${String(attempt)}`,
+          expectedShortCode: session.shortCode,
+        }),
+      ).rejects.toMatchObject({ statusCode: 401 });
+      expect(host.store.getActivePairing()).not.toBeNull();
+    }
+
+    // 5th wrong attempt returns 429 and clears the active pairing session.
+    await expect(
+      pairWithRemoteHost({
+        host: '127.0.0.1',
+        port: host.port,
+        pin: wrongPin,
+        deviceName: 'Guesser 5',
+        expectedShortCode: session.shortCode,
+      }),
+    ).rejects.toMatchObject({ statusCode: 429 });
+    expect(host.store.getActivePairing()).toBeNull();
+
+    // Even the real PIN fails now that lockout cleared the session.
+    await expect(
+      pairWithRemoteHost({
+        host: '127.0.0.1',
+        port: host.port,
+        pin: session.pin,
+        deviceName: 'Too Late',
+        expectedShortCode: session.shortCode,
+      }),
+    ).rejects.toMatchObject({ statusCode: 401 });
+
+    // Start a fresh session and expire it via clock advance.
+    const expiring = host.store.startPairing({
+      scope: 'inference',
+      hostId: host.identity.hostId,
+      hostName: 'Mac Studio Host',
+      addresses: ['127.0.0.1'],
+      port: host.port,
+      certFingerprint256: host.identity.certFingerprint256,
+      shortCode: host.identity.shortCode,
+    });
+    clock += PAIRING_TTL_MS + 1;
+
+    await expect(
+      pairWithRemoteHost({
+        host: '127.0.0.1',
+        port: host.port,
+        pin: expiring.pin,
+        deviceName: 'Expired Client',
+        expectedShortCode: expiring.shortCode,
+      }),
+    ).rejects.toMatchObject({ statusCode: 401 });
+    expect(host.store.getActivePairing()).toBeNull();
+  });
+
+  it('aborts pairing BEFORE transmitting PIN when expectedShortCode mismatches, and rejects tampered ML-DSA-65 bindings', async () => {
+    const host = await createHostFixture({ initialMode: 'control' });
+    const session = host.store.startPairing({
+      scope: 'control',
+      hostId: host.identity.hostId,
+      hostName: 'Mac Studio Host',
+      addresses: ['127.0.0.1'],
+      port: host.port,
+      certFingerprint256: host.identity.certFingerprint256,
+      shortCode: host.identity.shortCode,
+    });
+
+    const wrongShortCode = host.identity.shortCode === '0000-0000' ? 'FFFF-FFFF' : '0000-0000';
+
+    await expect(
+      pairWithRemoteHost({
+        host: '127.0.0.1',
+        port: host.port,
+        pin: session.pin,
+        deviceName: 'Cautious Client',
+        expectedShortCode: wrongShortCode,
+      }),
+    ).rejects.toThrow(/verification code/i);
+
+    // Crucially, the PIN was never sent to the host, so the session is still unconsumed!
+    expect(host.store.getActivePairing()?.pin).toBe(session.pin);
+
+    // Oversized /remote/pair payload (> 16 KiB) is rejected with 413, and invalid JSON with 400.
+    const hugeRes = await requestOverPqTls({
+      host: '127.0.0.1',
+      port: host.port,
+      method: 'POST',
+      path: '/remote/pair',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ pin: session.pin, deviceName: 'x'.repeat(20_000) }),
+      expectedFingerprint256: host.identity.certFingerprint256,
+    });
+    expect(hugeRes.statusCode).toBe(413);
+
+    const badJsonRes = await requestOverPqTls({
+      host: '127.0.0.1',
+      port: host.port,
+      method: 'POST',
+      path: '/remote/pair',
+      headers: { 'content-type': 'application/json' },
+      body: '{not-json',
+      expectedFingerprint256: host.identity.certFingerprint256,
+    });
+    expect(badJsonRes.statusCode).toBe(400);
+
+    // Concurrent valid-PIN pairing attempts: strictly one succeeds (single-use atomic consumption).
+    const [raceA, raceB] = await Promise.allSettled([
+      pairWithRemoteHost({
+        host: '127.0.0.1',
+        port: host.port,
+        pin: session.pin,
+        deviceName: 'Racer A',
+        expectedShortCode: session.shortCode,
+      }),
+      pairWithRemoteHost({
+        host: '127.0.0.1',
+        port: host.port,
+        pin: session.pin,
+        deviceName: 'Racer B',
+        expectedShortCode: session.shortCode,
+      }),
+    ]);
+    const fulfilled = [raceA, raceB].filter((r) => r.status === 'fulfilled');
+    const rejected = [raceA, raceB].filter((r) => r.status === 'rejected');
+    expect(fulfilled).toHaveLength(1);
+    expect(rejected).toHaveLength(1);
+    expect((rejected[0] as PromiseRejectedResult).reason).toMatchObject({ statusCode: 401 });
+
+    // Spin up a rogue PQ TLS server serving a tampered ML-DSA-65 certBindingSignature.
+    const rogueServer = https.createServer(createPqTlsServerOptions(host.identity), (_req, res) => {
+      const body = JSON.stringify({
+        version: 1,
+        hostId: host.identity.hostId,
+        name: 'Tampered Host',
+        certFingerprint256: host.identity.certFingerprint256,
+        identityPubKeyPem: host.identity.identityPubKeyPem,
+        certBindingSignature: 'A'.repeat(host.identity.certBindingSignature.length),
+        shortCode: host.identity.shortCode,
+        pqGroup: PQ_TLS_GROUP,
+        capabilities: ['inference'],
+        pairingOpen: true,
+      });
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(body);
+    });
+    const roguePort = await new Promise<number>((resolve, reject) => {
+      rogueServer.once('error', reject);
+      rogueServer.listen(0, '127.0.0.1', () => {
+        rogueServer.off('error', reject);
+        const addr = rogueServer.address();
+        if (addr === null || typeof addr === 'string') {
+          reject(new Error('Expected TCP address'));
+          return;
+        }
+        resolve(addr.port);
+      });
+    });
+    cleanups.push(
+      () =>
+        new Promise<void>((resolve) => {
+          rogueServer.closeAllConnections();
+          rogueServer.close(() => resolve());
+        }),
+    );
+
+    await expect(fetchRemoteHostInfo({ host: '127.0.0.1', port: roguePort })).rejects.toThrow(/ML-DSA-65/i);
+  });
+
+  it('rejects classical X25519 TLS connections on both client and server', async () => {
+    const host = await createHostFixture({ initialMode: 'control' });
+
+    // Classical-only client cannot complete TLS handshake against the PQ-only gateway.
+    await expect(
+      new Promise<void>((resolve, reject) => {
+        const sock = tls.connect(
+          {
+            host: '127.0.0.1',
+            port: host.port,
+            minVersion: 'TLSv1.3',
+            maxVersion: 'TLSv1.3',
+            ecdhCurve: 'X25519',
+            rejectUnauthorized: false,
+          },
+          () => {
+            sock.destroy();
+            resolve();
+          },
+        );
+        sock.once('error', reject);
+      }),
+    ).rejects.toThrow();
+
+    // Classical-only server is rejected by fetchRemoteHostInfo.
+    const classicalServer = https.createServer(
+      {
+        key: host.identity.keyPem,
+        cert: host.identity.certPem,
+        minVersion: 'TLSv1.3',
+        maxVersion: 'TLSv1.3',
+        ecdhCurve: 'X25519',
+      },
+      (_req, res) => {
+        res.writeHead(200);
+        res.end('{}');
+      },
+    );
+    const classicalPort = await new Promise<number>((resolve, reject) => {
+      classicalServer.once('error', reject);
+      classicalServer.listen(0, '127.0.0.1', () => {
+        classicalServer.off('error', reject);
+        const addr = classicalServer.address();
+        if (addr === null || typeof addr === 'string') {
+          reject(new Error('Expected TCP address'));
+          return;
+        }
+        resolve(addr.port);
+      });
+    });
+    cleanups.push(
+      () =>
+        new Promise<void>((resolve) => {
+          classicalServer.closeAllConnections();
+          classicalServer.close(() => resolve());
+        }),
+    );
+
+    await expect(fetchRemoteHostInfo({ host: '127.0.0.1', port: classicalPort })).rejects.toThrow();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 3. Scope Enforcement, Host Modes & Inference Proxy (SSE + Auth Swap + Abort)
+// ---------------------------------------------------------------------------
+
+describe('scope enforcement, host modes, and /v1/* inference proxy', () => {
+  it('enforces inference vs control scope and host modes (off / inference / control)', async () => {
+    const sidecarToken = 'internal-sidecar-secret-token-999';
+    const capturedHeaders: http.IncomingHttpHeaders[] = [];
+
+    const sidecar = await startHttpServer((req, res) => {
+      capturedHeaders.push({ ...req.headers });
+      if (req.url === '/v1/models') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ object: 'list', data: [{ id: 'qwen3-8b' }] }));
+        return;
+      }
+      if (req.url === '/health' || req.url === '/v1/health') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ status: 'ok' }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    const host = await createHostFixture({
+      initialMode: 'control',
+      openControlPort: async () => {
+        const ch = new MessageChannel();
+        return bindEventTargetPort(ch.port1);
+      },
+    });
+    host.setInferenceTarget({ url: sidecar.url, authToken: sidecarToken });
+
+    // Pair an inference-only device.
+    const infSession = host.store.startPairing({
+      scope: 'inference',
+      hostId: host.identity.hostId,
+      hostName: 'Mac Studio Host',
+      addresses: ['127.0.0.1'],
+      port: host.port,
+      certFingerprint256: host.identity.certFingerprint256,
+      shortCode: host.identity.shortCode,
+    });
+    // Attempting to escalate an inference pairing session to control fails with 403.
+    await expect(
+      pairWithRemoteHost({
+        host: '127.0.0.1',
+        port: host.port,
+        pin: infSession.pin,
+        deviceName: 'Escalation Client',
+        scope: 'control',
+        expectedShortCode: infSession.shortCode,
+      }),
+    ).rejects.toMatchObject({ statusCode: 403 });
+
+    const infDevice = await pairWithRemoteHost({
+      host: '127.0.0.1',
+      port: host.port,
+      pin: infSession.pin,
+      deviceName: 'Inference Laptop',
+      scope: 'inference',
+      expectedShortCode: infSession.shortCode,
+    });
+    expect(infDevice.scope).toBe('inference');
+
+    // Pair a control-scoped device.
+    const ctrlSession = host.store.startPairing({
+      scope: 'control',
+      hostId: host.identity.hostId,
+      hostName: 'Mac Studio Host',
+      addresses: ['127.0.0.1'],
+      port: host.port,
+      certFingerprint256: host.identity.certFingerprint256,
+      shortCode: host.identity.shortCode,
+    });
+    const ctrlDevice = await pairWithRemoteHost({
+      host: '127.0.0.1',
+      port: host.port,
+      pin: ctrlSession.pin,
+      deviceName: 'Admin Laptop',
+      scope: 'control',
+      expectedShortCode: ctrlSession.shortCode,
+    });
+    expect(ctrlDevice.scope).toBe('control');
+
+    // Inference-scoped device CAN call /v1/models and /health, and auth header is swapped to sidecarToken.
+    const modelsRes = await requestOverPqTls({
+      host: '127.0.0.1',
+      port: host.port,
+      method: 'GET',
+      path: '/v1/models',
+      headers: {
+        Authorization: `Bearer ${infDevice.deviceToken}`,
+        'x-api-key': 'spoofed-client-key',
+      },
+      expectedFingerprint256: host.identity.certFingerprint256,
+    });
+    expect(modelsRes.statusCode).toBe(200);
+    expect(JSON.parse(modelsRes.body.toString('utf8'))).toEqual({
+      object: 'list',
+      data: [{ id: 'qwen3-8b' }],
+    });
+    expect(capturedHeaders.at(-1)?.['x-api-key']).toBe(sidecarToken);
+    expect(capturedHeaders.at(-1)?.authorization).toBeUndefined();
+
+    const healthRes = await requestOverPqTls({
+      host: '127.0.0.1',
+      port: host.port,
+      method: 'GET',
+      path: '/v1/health',
+      headers: { 'x-api-key': infDevice.deviceToken },
+      expectedFingerprint256: host.identity.certFingerprint256,
+    });
+    expect(healthRes.statusCode).toBe(200);
+
+    // Inference-scoped device CANNOT upgrade /remote/rpc -> 403!
+    const dialRpc = (token: string) =>
+      connectWebSocket({
+        host: '127.0.0.1',
+        port: host.port,
+        path: '/remote/rpc',
+        tls: createPqTlsClientOptions({
+          host: '127.0.0.1',
+          port: host.port,
+          expectedFingerprint256: host.identity.certFingerprint256,
+        }),
+        headers: { Authorization: `Bearer ${token}` },
+        verifyTlsSocket(sock) {
+          const check = verifyPqSocket(sock, host.identity.certFingerprint256);
+          if (!check.ok) throw new Error(check.reason);
+        },
+        wsOptions: NO_KEEPALIVE,
+      });
+
+    await expect(dialRpc(infDevice.deviceToken)).rejects.toThrow(/403/);
+
+    // Switch host mode to 'inference': even a 'control'-scoped device is rejected on /remote/rpc (403).
+    host.setMode('inference');
+    await expect(dialRpc(ctrlDevice.deviceToken)).rejects.toThrow(/403/);
+
+    // Inference calls still work in 'inference' mode.
+    const modelsInInferenceMode = await requestOverPqTls({
+      host: '127.0.0.1',
+      port: host.port,
+      method: 'GET',
+      path: '/v1/models',
+      headers: { Authorization: `Bearer ${ctrlDevice.deviceToken}` },
+      expectedFingerprint256: host.identity.certFingerprint256,
+    });
+    expect(modelsInInferenceMode.statusCode).toBe(200);
+
+    // When inference target is null, /v1/* returns 503 engine_unavailable.
+    host.setInferenceTarget(null);
+    const unavailableRes = await requestOverPqTls({
+      host: '127.0.0.1',
+      port: host.port,
+      method: 'GET',
+      path: '/v1/models',
+      headers: { Authorization: `Bearer ${infDevice.deviceToken}` },
+      expectedFingerprint256: host.identity.certFingerprint256,
+    });
+    expect(unavailableRes.statusCode).toBe(503);
+    expect(JSON.parse(unavailableRes.body.toString('utf8'))).toMatchObject({
+      error: { type: 'engine_unavailable' },
+    });
+
+    // Switch host mode to 'off': rejects both /v1/* (403) and /remote/pair (403).
+    host.setInferenceTarget({ url: sidecar.url, authToken: sidecarToken });
+    host.setMode('off');
+
+    const offModelsRes = await requestOverPqTls({
+      host: '127.0.0.1',
+      port: host.port,
+      method: 'GET',
+      path: '/v1/models',
+      headers: { Authorization: `Bearer ${infDevice.deviceToken}` },
+      expectedFingerprint256: host.identity.certFingerprint256,
+    });
+    expect(offModelsRes.statusCode).toBe(403);
+
+    const offSession = host.store.startPairing({
+      scope: 'inference',
+      hostId: host.identity.hostId,
+      hostName: 'Mac Studio Host',
+      addresses: ['127.0.0.1'],
+      port: host.port,
+      certFingerprint256: host.identity.certFingerprint256,
+      shortCode: host.identity.shortCode,
+    });
+    await expect(
+      pairWithRemoteHost({
+        host: '127.0.0.1',
+        port: host.port,
+        pin: offSession.pin,
+        deviceName: 'Blocked Client',
+        expectedShortCode: offSession.shortCode,
+      }),
+    ).rejects.toMatchObject({ statusCode: 403 });
+  });
+
+  it('streams SSE /v1/messages chunks in real time, swaps x-api-key, and propagates client aborts to upstream', async () => {
+    const sidecarToken = 'sidecar-sse-token-42';
+    let capturedAuth: string | undefined;
+    let capturedApiKey: string | string[] | undefined;
+    let capturedBody = '';
+    let pushNextChunk: (() => void) | null = null;
+    let resolveUpstreamAborted!: () => void;
+    const upstreamAbortedPromise = new Promise<void>((resolve) => {
+      resolveUpstreamAborted = resolve;
+    });
+
+    const sidecar = await startHttpServer((req, res) => {
+      capturedAuth = req.headers.authorization;
+      capturedApiKey = req.headers['x-api-key'];
+
+      const bodyChunks: Buffer[] = [];
+      req.on('data', (c: Buffer) => bodyChunks.push(c));
+      req.once('end', () => {
+        capturedBody = Buffer.concat(bodyChunks).toString('utf8');
+
+        res.writeHead(200, {
+          'content-type': 'text/event-stream; charset=utf-8',
+          'cache-control': 'no-cache',
+          connection: 'keep-alive',
+        });
+        res.flushHeaders();
+
+        if (req.url === '/v1/messages?stream=abort-test') {
+          res.write('event: token\ndata: {"text":"first"}\n\n');
+          res.once('close', () => {
+            if (!res.writableEnded) {
+              resolveUpstreamAborted();
+            }
+          });
+          return;
+        }
+
+        // Send chunk 1 immediately; wait for client signal before sending chunk 2.
+        // If the proxy buffered the response until upstream end, the client would never
+        // receive chunk 1 and trigger pushNextChunk, proving true real-time streaming.
+        res.write('event: token\ndata: {"text":"hello"}\n\n');
+        pushNextChunk = () => {
+          res.write('event: token\ndata: {"text":" world"}\n\n');
+          res.end();
+        };
+      });
+    });
+
+    const host = await createHostFixture({ initialMode: 'inference' });
+    host.setInferenceTarget({ url: sidecar.url, authToken: sidecarToken });
+
+    const session = host.store.startPairing({
+      scope: 'inference',
+      hostId: host.identity.hostId,
+      hostName: 'Mac Studio Host',
+      addresses: ['127.0.0.1'],
+      port: host.port,
+      certFingerprint256: host.identity.certFingerprint256,
+      shortCode: host.identity.shortCode,
+    });
+    const device = await pairWithRemoteHost({
+      host: '127.0.0.1',
+      port: host.port,
+      pin: session.pin,
+      deviceName: 'Streaming Client',
+      scope: 'inference',
+      expectedShortCode: session.shortCode,
+    });
+
+    // 1. Real-time SSE streaming (no buffering).
+    const verified1 = await openVerifiedPqTlsSocket({
+      host: '127.0.0.1',
+      port: host.port,
+      expectedFingerprint256: host.identity.certFingerprint256,
+    });
+
+    const receivedEvents: string[] = [];
+    await new Promise<void>((resolve, reject) => {
+      const req = http.request({
+        method: 'POST',
+        path: '/v1/messages',
+        headers: {
+          Host: `127.0.0.1:${String(host.port)}`,
+          'Content-Type': 'application/json',
+          Accept: 'text/event-stream',
+          Authorization: `Bearer ${device.deviceToken}`,
+          Connection: 'close',
+        },
+        createConnection: () => verified1.socket,
+      });
+
+      req.on('error', reject);
+      req.on('response', (res) => {
+        expect(res.statusCode).toBe(200);
+        expect(res.headers['content-type']).toContain('text/event-stream');
+        res.setEncoding('utf8');
+        res.on('data', (chunk: string) => {
+          receivedEvents.push(chunk);
+          if (chunk.includes('"hello"') && pushNextChunk !== null) {
+            const trigger = pushNextChunk;
+            pushNextChunk = null;
+            trigger();
+          }
+        });
+        res.once('end', () => {
+          verified1.socket.end();
+          resolve();
+        });
+        res.on('error', reject);
+      });
+
+      req.end(JSON.stringify({ model: 'qwen3', stream: true }));
+    });
+
+    expect(receivedEvents.join('')).toBe(
+      'event: token\ndata: {"text":"hello"}\n\nevent: token\ndata: {"text":" world"}\n\n',
+    );
+    expect(capturedApiKey).toBe(sidecarToken);
+    expect(capturedAuth).toBeUndefined();
+    expect(capturedApiKey).not.toBe(device.deviceToken);
+    expect(JSON.parse(capturedBody)).toEqual({ model: 'qwen3', stream: true });
+
+    // 2. Client abort mid-SSE stream immediately aborts the upstream sidecar request.
+    const verified2 = await openVerifiedPqTlsSocket({
+      host: '127.0.0.1',
+      port: host.port,
+      expectedFingerprint256: host.identity.certFingerprint256,
+    });
+
+    await new Promise<void>((resolve) => {
+      const req = http.request({
+        method: 'POST',
+        path: '/v1/messages?stream=abort-test',
+        headers: {
+          Host: `127.0.0.1:${String(host.port)}`,
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${device.deviceToken}`,
+        },
+        createConnection: () => verified2.socket,
+      });
+
+      req.on('error', () => {
+        // Expected after req.destroy().
+      });
+      req.on('response', (res) => {
+        res.setEncoding('utf8');
+        res.once('data', (chunk: string) => {
+          expect(chunk).toContain('"first"');
+          req.destroy();
+          verified2.socket.destroy();
+          resolve();
+        });
+        res.once('error', () => {});
+      });
+      req.end(JSON.stringify({ model: 'qwen3', stream: true }));
+    });
+
+    // Upstream sidecar must observe the abort promptly.
+    await Promise.race([
+      upstreamAbortedPromise,
+      new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error('Timed out waiting for upstream SSE abort propagation')), 3000),
+      ),
+    ]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 4. End-to-End /remote/rpc Control Bridge & Live Device Revocation
+// ---------------------------------------------------------------------------
+
+describe('/remote/rpc control bridge and live device revocation', () => {
+  it('bridges createRpcClient <-> serveRuntimeOverPort over PQ TLS WebSocket and enforces live revocation', async () => {
+    const liveListeners = new Set<(event: LiveEvent) => void>();
+    const connectionSnapshots: Array<{ ids: string[]; count: number }> = [];
+    const hostPortDisposers: Array<() => void> = [];
+
+    const mockRuntime: RpcRuntime = {
+      async call(apiCall) {
+        if (apiCall.method === 'GET' && apiCall.path === '/api/models') {
+          return {
+            ok: true,
+            status: 200,
+            body: { models: [{ id: 'mlx-community/Qwen3-8B-4bit' }] },
+          };
+        }
+        if (apiCall.method === 'POST' && apiCall.path === '/api/echo') {
+          return {
+            ok: true,
+            status: 200,
+            body: { echoed: apiCall.body },
+          };
+        }
+        return {
+          ok: false,
+          code: 'E_NOT_FOUND',
+          message: `Unknown path: ${apiCall.path}`,
+          status: 404,
+        };
+      },
+      subscribe() {
+        return () => {};
+      },
+      watchLive(listener) {
+        liveListeners.add(listener);
+        return () => {
+          liveListeners.delete(listener);
+        };
+      },
+    };
+
+    const host = await createHostFixture({
+      initialMode: 'control',
+      openControlPort: async () => {
+        const channel = new MessageChannel();
+        const runtimePort = bindEventTargetPort(channel.port1);
+        const gatewayPort = bindEventTargetPort(channel.port2);
+        const dispose = serveRuntimeOverPort(mockRuntime, runtimePort);
+        hostPortDisposers.push(dispose);
+        return gatewayPort;
+      },
+      onConnectionsChange(ids, count) {
+        connectionSnapshots.push({ ids: [...ids], count });
+      },
+    });
+    cleanups.push(() => {
+      for (const dispose of hostPortDisposers) {
+        dispose();
+      }
+    });
+
+    // Pair a control-scoped client.
+    const session = host.store.startPairing({
+      scope: 'control',
+      hostId: host.identity.hostId,
+      hostName: 'Mac Studio Host',
+      addresses: ['127.0.0.1'],
+      port: host.port,
+      certFingerprint256: host.identity.certFingerprint256,
+      shortCode: host.identity.shortCode,
+    });
+    const device = await pairWithRemoteHost({
+      host: '127.0.0.1',
+      port: host.port,
+      pin: session.pin,
+      deviceName: 'Control MacBook',
+      scope: 'control',
+      expectedShortCode: session.shortCode,
+    });
+
+    // Connect over PQ TLS WebSocket to /remote/rpc.
+    const { ws } = await connectWebSocket({
+      host: '127.0.0.1',
+      port: host.port,
+      path: '/remote/rpc',
+      tls: createPqTlsClientOptions({
+        host: '127.0.0.1',
+        port: host.port,
+        expectedFingerprint256: host.identity.certFingerprint256,
+      }),
+      headers: { Authorization: `Bearer ${device.deviceToken}` },
+      verifyTlsSocket(sock) {
+        const check = verifyPqSocket(sock, host.identity.certFingerprint256);
+        if (!check.ok) throw new Error(check.reason);
+      },
+      wsOptions: NO_KEEPALIVE,
+    });
+
+    let resolveDown!: (reason: string) => void;
+    const downPromise = new Promise<string>((resolve) => {
+      resolveDown = resolve;
+    });
+    let resolveWsClose!: () => void;
+    const wsClosePromise = new Promise<void>((resolve) => {
+      resolveWsClose = resolve;
+    });
+    ws.once('close', () => resolveWsClose());
+
+    const rpcClient = createRpcClient(createWsRpcPort(ws), {
+      timeoutMs: 5_000,
+      onDown: (reason) => resolveDown(reason),
+    });
+    cleanups.push(() => rpcClient.close());
+
+    // Execute RPC calls over the PQ TLS WebSocket bridge.
+    const modelsReply = await rpcClient.call({ method: 'GET', path: '/api/models' });
+    expect(modelsReply).toEqual({
+      ok: true,
+      status: 200,
+      body: { models: [{ id: 'mlx-community/Qwen3-8B-4bit' }] },
+    });
+
+    const echoReply = await rpcClient.call({
+      method: 'POST',
+      path: '/api/echo',
+      body: { prompt: 'hello pq-rpc' },
+    });
+    expect(echoReply).toEqual({
+      ok: true,
+      status: 200,
+      body: { echoed: { prompt: 'hello pq-rpc' } },
+    });
+
+    // Verify gateway tracks connected device ID and active count.
+    expect(host.gateway.getActiveConnectionCount()).toBe(1);
+    expect([...host.gateway.getConnectedDeviceIds()]).toEqual([device.deviceId]);
+    expect(host.store.listDevices(host.gateway.getConnectedDeviceIds())[0]?.connected).toBe(true);
+
+    // Subscribe to live events from the host runtime across the WebSocket bridge.
+    const receivedLive: LiveEvent[] = [];
+    let resolveLiveEvent!: () => void;
+    const liveEventPromise = new Promise<void>((resolve) => {
+      resolveLiveEvent = resolve;
+    });
+    const unsub = rpcClient.watchLive((ev) => {
+      receivedLive.push(ev);
+      resolveLiveEvent();
+    });
+
+    // Wait briefly until host registered the live subscription.
+    const waitStart = Date.now();
+    while (liveListeners.size === 0 && Date.now() - waitStart < 2_000) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    expect(liveListeners.size).toBe(1);
+
+    const syntheticLive: LiveEvent = { type: 'data', version: 1, traces: false, runtime: true };
+    for (const listener of liveListeners) {
+      listener(syntheticLive);
+    }
+    await liveEventPromise;
+    expect(receivedLive).toEqual([syntheticLive]);
+    unsub();
+
+    // Revoke the device AND disconnect it from the gateway!
+    expect(await host.store.revokeDevice(device.deviceId)).toBe(true);
+    host.gateway.disconnectDevice(device.deviceId);
+
+    // Gateway immediately drops count to 0 and notifies observers.
+    expect(host.gateway.getActiveConnectionCount()).toBe(0);
+    expect(host.gateway.getConnectedDeviceIds().size).toBe(0);
+    expect(connectionSnapshots.at(-1)).toEqual({ ids: [], count: 0 });
+
+    // Client WebSocket & RpcClient observe immediate drop!
+    await Promise.race([
+      Promise.all([downPromise, wsClosePromise]),
+      new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error('Timed out waiting for revoked WebSocket termination')), 3000),
+      ),
+    ]);
+
+    // Subsequent HTTP and WebSocket requests with the revoked token are rejected with 401.
+    const revokedPing = await requestOverPqTls({
+      host: '127.0.0.1',
+      port: host.port,
+      method: 'GET',
+      path: '/remote/ping',
+      headers: { Authorization: `Bearer ${device.deviceToken}` },
+      expectedFingerprint256: host.identity.certFingerprint256,
+    });
+    expect(revokedPing.statusCode).toBe(401);
+
+    const revokedModels = await requestOverPqTls({
+      host: '127.0.0.1',
+      port: host.port,
+      method: 'GET',
+      path: '/v1/models',
+      headers: { Authorization: `Bearer ${device.deviceToken}` },
+      expectedFingerprint256: host.identity.certFingerprint256,
+    });
+    expect(revokedModels.statusCode).toBe(401);
+
+    await expect(
+      connectWebSocket({
+        host: '127.0.0.1',
+        port: host.port,
+        path: '/remote/rpc',
+        tls: createPqTlsClientOptions({
+          host: '127.0.0.1',
+          port: host.port,
+          expectedFingerprint256: host.identity.certFingerprint256,
+        }),
+        headers: { Authorization: `Bearer ${device.deviceToken}` },
+        verifyTlsSocket(sock) {
+          const check = verifyPqSocket(sock, host.identity.certFingerprint256);
+          if (!check.ok) throw new Error(check.reason);
+        },
+        wsOptions: NO_KEEPALIVE,
+      }),
+    ).rejects.toThrow(/401/);
+  });
+
+  it('rejects /remote/rpc upgrade with HTTP 503 BEFORE sending 101 when openControlPort returns null, throws, or is unavailable', async () => {
+    let behavior: 'null' | 'throw' | 'delayed-downgrade' | 'delayed-revoke' = 'null';
+    let delayedPortClosed = false;
+    let resolveDelayed!: (port: ReturnType<typeof bindEventTargetPort> | null) => void;
+    let openStarted!: () => void;
+    let openStartedPromise = new Promise<void>((resolve) => {
+      openStarted = resolve;
+    });
+
+    const host = await createHostFixture({
+      initialMode: 'control',
+      openControlPort: async () => {
+        if (behavior === 'null') return null;
+        if (behavior === 'throw') throw new Error('broker not ready');
+        openStarted();
+        return await new Promise<ReturnType<typeof bindEventTargetPort> | null>((resolve) => {
+          resolveDelayed = resolve;
+        });
+      },
+    });
+
+    const session = host.store.startPairing({
+      scope: 'control',
+      hostId: host.identity.hostId,
+      hostName: 'Mac Studio Host',
+      addresses: ['127.0.0.1'],
+      port: host.port,
+      certFingerprint256: host.identity.certFingerprint256,
+      shortCode: host.identity.shortCode,
+    });
+    const device = await pairWithRemoteHost({
+      host: '127.0.0.1',
+      port: host.port,
+      pin: session.pin,
+      deviceName: 'No Panel Client',
+      scope: 'control',
+      expectedShortCode: session.shortCode,
+    });
+
+    const dialRpc = () =>
+      connectWebSocket({
+        host: '127.0.0.1',
+        port: host.port,
+        path: '/remote/rpc',
+        tls: createPqTlsClientOptions({
+          host: '127.0.0.1',
+          port: host.port,
+          expectedFingerprint256: host.identity.certFingerprint256,
+        }),
+        headers: { Authorization: `Bearer ${device.deviceToken}` },
+        verifyTlsSocket(sock) {
+          const check = verifyPqSocket(sock, host.identity.certFingerprint256);
+          if (!check.ok) throw new Error(check.reason);
+        },
+        wsOptions: NO_KEEPALIVE,
+      });
+
+    // 1. openControlPort returns null -> HTTP 503 BEFORE 101 (never resolves an open WebSocket).
+    await expect(dialRpc()).rejects.toThrow(/HTTP 503/);
+    expect(host.gateway.getActiveConnectionCount()).toBe(0);
+
+    // 2. openControlPort throws -> HTTP 503 BEFORE 101.
+    behavior = 'throw';
+    await expect(dialRpc()).rejects.toThrow(/HTTP 503/);
+    expect(host.gateway.getActiveConnectionCount()).toBe(0);
+
+    // 3. Mode downgrades to 'inference' while openControlPort is pending -> HTTP 403 BEFORE 101 and port closed!
+    behavior = 'delayed-downgrade';
+    const downgradeDial = dialRpc();
+    await openStartedPromise;
+    host.setMode('inference');
+    const ch1 = new MessageChannel();
+    const peer1 = bindEventTargetPort(ch1.port1);
+    const port1 = bindEventTargetPort(ch1.port2);
+    peer1.listen({
+      onMessage: () => {},
+      onClose: () => {
+        delayedPortClosed = true;
+      },
+    });
+    cleanups.push(() => {
+      ch1.port1.close();
+      ch1.port2.close();
+    });
+    resolveDelayed(port1);
+    await expect(downgradeDial).rejects.toThrow(/HTTP 403/);
+    expect(host.gateway.getActiveConnectionCount()).toBe(0);
+    // Allow microtask/worker port close event to propagate.
+    const waitDeadline = Date.now() + 2_000;
+    while (!delayedPortClosed && Date.now() < waitDeadline) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    expect(delayedPortClosed).toBe(true);
+
+    // 4. Device revoked while openControlPort is pending -> HTTP 401 BEFORE 101 and port closed!
+    host.setMode('control');
+    behavior = 'delayed-revoke';
+    delayedPortClosed = false;
+    openStartedPromise = new Promise<void>((resolve) => {
+      openStarted = resolve;
+    });
+    const revokeDial = dialRpc();
+    await openStartedPromise;
+    await host.store.revokeDevice(device.deviceId);
+    const ch2 = new MessageChannel();
+    const peer2 = bindEventTargetPort(ch2.port1);
+    const port2 = bindEventTargetPort(ch2.port2);
+    peer2.listen({
+      onMessage: () => {},
+      onClose: () => {
+        delayedPortClosed = true;
+      },
+    });
+    cleanups.push(() => {
+      ch2.port1.close();
+      ch2.port2.close();
+    });
+    resolveDelayed(port2);
+    await expect(revokeDial).rejects.toThrow(/HTTP 401/);
+    expect(host.gateway.getActiveConnectionCount()).toBe(0);
+    const waitDeadline2 = Date.now() + 2_000;
+    while (!delayedPortClosed && Date.now() < waitDeadline2) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    expect(delayedPortClosed).toBe(true);
+  });
+
+  it('returns 404 for unknown HTTP paths and unknown upgrade paths, and exposes RemoteGatewayHttpError statusCode', async () => {
+    const host = await createHostFixture({ initialMode: 'control' });
+
+    const notFoundRes = await requestOverPqTls({
+      host: '127.0.0.1',
+      port: host.port,
+      method: 'GET',
+      path: '/unknown/route',
+      expectedFingerprint256: host.identity.certFingerprint256,
+    });
+    expect(notFoundRes.statusCode).toBe(404);
+
+    await expect(
+      connectWebSocket({
+        host: '127.0.0.1',
+        port: host.port,
+        path: '/remote/other',
+        tls: createPqTlsClientOptions({
+          host: '127.0.0.1',
+          port: host.port,
+          expectedFingerprint256: host.identity.certFingerprint256,
+        }),
+        verifyTlsSocket(sock) {
+          const check = verifyPqSocket(sock, host.identity.certFingerprint256);
+          if (!check.ok) throw new Error(check.reason);
+        },
+        wsOptions: NO_KEEPALIVE,
+      }),
+    ).rejects.toThrow(/404/);
+
+    // Unauthenticated /remote/pair fails with RemoteGatewayHttpError(401).
+    let caught: unknown;
+    try {
+      await pairWithRemoteHost({
+        host: '127.0.0.1',
+        port: host.port,
+        pin: '123456',
+        deviceName: 'No Session',
+        expectedShortCode: host.identity.shortCode,
+      });
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(RemoteGatewayHttpError);
+    expect((caught as RemoteGatewayHttpError).statusCode).toBe(401);
+  });
+
+  it('requires expectedShortCode or expectedFingerprint256 before connecting and rejects raw pin or MITM-bound pinProof', async () => {
+    const host = await createHostFixture({ initialMode: 'control' });
+    const mitmDir = await makeTempDir('portato-mitm-id-');
+    const mitmIdentity = await loadOrCreateHostIdentity(mitmDir, 'MITM Rogue');
+
+    // Spin up a counting TCP listener to prove pairWithRemoteHost throws BEFORE opening any socket.
+    let tcpConnections = 0;
+    const countingServer = http.createServer();
+    countingServer.on('connection', (sock) => {
+      tcpConnections += 1;
+      sock.destroy();
+    });
+    const countingPort = await new Promise<number>((resolve, reject) => {
+      countingServer.once('error', reject);
+      countingServer.listen(0, '127.0.0.1', () => {
+        const addr = countingServer.address();
+        if (addr === null || typeof addr === 'string') {
+          reject(new Error('Expected TCP port'));
+          return;
+        }
+        resolve(addr.port);
+      });
+    });
+    cleanups.push(
+      () =>
+        new Promise<void>((resolve) => {
+          countingServer.closeAllConnections();
+          countingServer.close(() => resolve());
+        }),
+    );
+
+    // 1. Omitting both expectedShortCode and expectedFingerprint256 rejects BEFORE any socket opens.
+    await expect(
+      pairWithRemoteHost({
+        host: '127.0.0.1',
+        port: countingPort,
+        pin: '123456',
+        deviceName: 'Unverified Client',
+      }),
+    ).rejects.toThrow(/verification code or certificate fingerprint/i);
+    expect(tcpConnections).toBe(0);
+
+    const session = host.store.startPairing({
+      scope: 'control',
+      hostId: host.identity.hostId,
+      hostName: 'Mac Studio Host',
+      addresses: ['127.0.0.1'],
+      port: host.port,
+      certFingerprint256: host.identity.certFingerprint256,
+      shortCode: host.identity.shortCode,
+    });
+
+    // 2. POST /remote/pair rejects raw `pin` without `pinProof` with 400 (raw PIN never accepted over wire).
+    const rawPinRes = await requestOverPqTls({
+      host: '127.0.0.1',
+      port: host.port,
+      method: 'POST',
+      path: '/remote/pair',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ pin: session.pin, deviceName: 'Legacy Raw Pin Client' }),
+      expectedFingerprint256: host.identity.certFingerprint256,
+    });
+    expect(rawPinRes.statusCode).toBe(400);
+    expect(host.store.getActivePairing()?.pin).toBe(session.pin);
+
+    // 3. A `pinProof` computed against a MITM's certificate fingerprint is REJECTED (401) when replayed against the real host!
+    const mitmBoundProof = computePairingPinProof(session.pin, host.identity.hostId, mitmIdentity.certFingerprint256);
+    const replayRes = await requestOverPqTls({
+      host: '127.0.0.1',
+      port: host.port,
+      method: 'POST',
+      path: '/remote/pair',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ pinProof: mitmBoundProof, deviceName: 'MITM Replay Attacker' }),
+      expectedFingerprint256: host.identity.certFingerprint256,
+    });
+    expect(replayRes.statusCode).toBe(401);
+    expect(host.store.listDevices()).toHaveLength(0);
+
+    // 4. Legitimate client using normalized unhyphenated shortCode succeeds with cert-bound pinProof.
+    const unhyphenatedCode = session.shortCode.replace('-', '').toLowerCase();
+    const legit = await pairWithRemoteHost({
+      host: '127.0.0.1',
+      port: host.port,
+      pin: session.pin,
+      deviceName: 'Verified Client',
+      expectedShortCode: unhyphenatedCode,
+    });
+    expect(legit.hostId).toBe(host.identity.hostId);
+  });
+
+  it('disconnectControlSessions() drops /remote/rpc with 1008 while keeping /v1/models working, and live frames re-check mode', async () => {
+    const sidecarToken = 'sidecar-token-keep-alive';
+    const sidecar = await startHttpServer((req, res) => {
+      if (req.url === '/v1/models') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ object: 'list', data: [{ id: 'qwen3-8b' }] }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    const receivedRpcPaths: string[] = [];
+    const mockRuntime: RpcRuntime = {
+      async call(apiCall) {
+        receivedRpcPaths.push(apiCall.path);
+        return { ok: true, status: 200, body: { path: apiCall.path } };
+      },
+      subscribe: () => () => {},
+      watchLive: () => () => {},
+    };
+
+    const host = await createHostFixture({
+      initialMode: 'control',
+      openControlPort: async () => {
+        const ch = new MessageChannel();
+        const dispose = serveRuntimeOverPort(mockRuntime, bindEventTargetPort(ch.port1));
+        cleanups.push(() => {
+          dispose();
+          ch.port1.close();
+          ch.port2.close();
+        });
+        return bindEventTargetPort(ch.port2);
+      },
+    });
+    host.setInferenceTarget({ url: sidecar.url, authToken: sidecarToken });
+
+    const session = host.store.startPairing({
+      scope: 'control',
+      hostId: host.identity.hostId,
+      hostName: 'Mac Studio Host',
+      addresses: ['127.0.0.1'],
+      port: host.port,
+      certFingerprint256: host.identity.certFingerprint256,
+      shortCode: host.identity.shortCode,
+    });
+    const device = await pairWithRemoteHost({
+      host: '127.0.0.1',
+      port: host.port,
+      pin: session.pin,
+      deviceName: 'Control Client',
+      scope: 'control',
+      expectedShortCode: session.shortCode,
+    });
+
+    const dialControl = () =>
+      connectWebSocket({
+        host: '127.0.0.1',
+        port: host.port,
+        path: '/remote/rpc',
+        tls: createPqTlsClientOptions({
+          host: '127.0.0.1',
+          port: host.port,
+          expectedFingerprint256: host.identity.certFingerprint256,
+        }),
+        headers: { Authorization: `Bearer ${device.deviceToken}` },
+        verifyTlsSocket(sock) {
+          const check = verifyPqSocket(sock, host.identity.certFingerprint256);
+          if (!check.ok) throw new Error(check.reason);
+        },
+        wsOptions: NO_KEEPALIVE,
+      });
+
+    // 1. disconnectControlSessions() closes /remote/rpc with code 1008 while /v1/models stays working.
+    const { ws: ws1 } = await dialControl();
+    const rpc1 = createRpcClient(createWsRpcPort(ws1), { timeoutMs: 3_000 });
+    cleanups.push(() => rpc1.close());
+    expect((await rpc1.call({ method: 'GET', path: '/api/ok-1' })).ok).toBe(true);
+
+    const close1Promise = new Promise<{ code: number; reason: string }>((resolve) => {
+      ws1.once('close', (code, reason) => resolve({ code, reason }));
+    });
+    host.setMode('inference');
+    host.gateway.disconnectControlSessions();
+    const closed1 = await close1Promise;
+    expect(closed1.code).toBe(1008);
+    expect(closed1.reason).toBe('Remote control disabled by host');
+    expect(host.gateway.getActiveConnectionCount()).toBe(0);
+
+    // /v1/models inference proxy STILL works after disconnectControlSessions()!
+    const modelsRes = await requestOverPqTls({
+      host: '127.0.0.1',
+      port: host.port,
+      method: 'GET',
+      path: '/v1/models',
+      headers: { Authorization: `Bearer ${device.deviceToken}` },
+      expectedFingerprint256: host.identity.certFingerprint256,
+    });
+    expect(modelsRes.statusCode).toBe(200);
+
+    // 2. Live inbound /remote/rpc frame re-checks getMode() even if disconnectControlSessions() wasn't called.
+    host.setMode('control');
+    const { ws: ws2 } = await dialControl();
+    const rpc2 = createRpcClient(createWsRpcPort(ws2), { timeoutMs: 3_000 });
+    cleanups.push(() => rpc2.close());
+    expect((await rpc2.call({ method: 'GET', path: '/api/ok-2' })).ok).toBe(true);
+
+    const close2Promise = new Promise<{ code: number; reason: string }>((resolve) => {
+      ws2.once('close', (code, reason) => resolve({ code, reason }));
+    });
+    host.setMode('inference');
+    const blockedCallPromise = rpc2.call({ method: 'GET', path: '/api/must-be-dropped' });
+    const closed2 = await close2Promise;
+    expect(closed2.code).toBe(1008);
+    expect(closed2.reason).toBe('Remote control disabled by host');
+    const blockedReply = await blockedCallPromise;
+    expect(blockedReply.ok).toBe(false);
+    expect(receivedRpcPaths).not.toContain('/api/must-be-dropped');
+  });
+
+  it('Round-3 Fix 1: re-checks getMode() on outbound controlPort messages, closing WS 1008 without forwarding', async () => {
+    let hostSidePort: ReturnType<typeof bindEventTargetPort> | null = null;
+    let hostSideClosed = false;
+
+    const host = await createHostFixture({
+      initialMode: 'control',
+      openControlPort: async () => {
+        const ch = new MessageChannel();
+        const hostEnd = bindEventTargetPort(ch.port1);
+        const gatewayEnd = bindEventTargetPort(ch.port2);
+        hostSidePort = hostEnd;
+        hostEnd.listen({
+          onMessage: () => {},
+          onClose: () => {
+            hostSideClosed = true;
+          },
+        });
+        cleanups.push(() => {
+          ch.port1.close();
+          ch.port2.close();
+        });
+        return gatewayEnd;
+      },
+    });
+
+    const session = host.store.startPairing({
+      scope: 'control',
+      hostId: host.identity.hostId,
+      hostName: 'Mac Studio Host',
+      addresses: ['127.0.0.1'],
+      port: host.port,
+      certFingerprint256: host.identity.certFingerprint256,
+      shortCode: host.identity.shortCode,
+    });
+    const device = await pairWithRemoteHost({
+      host: '127.0.0.1',
+      port: host.port,
+      pin: session.pin,
+      deviceName: 'Control Client',
+      scope: 'control',
+      expectedShortCode: session.shortCode,
+    });
+
+    const { ws } = await connectWebSocket({
+      host: '127.0.0.1',
+      port: host.port,
+      path: '/remote/rpc',
+      tls: createPqTlsClientOptions({
+        host: '127.0.0.1',
+        port: host.port,
+        expectedFingerprint256: host.identity.certFingerprint256,
+      }),
+      headers: { Authorization: `Bearer ${device.deviceToken}` },
+      verifyTlsSocket(sock) {
+        const check = verifyPqSocket(sock, host.identity.certFingerprint256);
+        if (!check.ok) throw new Error(check.reason);
+      },
+      wsOptions: NO_KEEPALIVE,
+    });
+    cleanups.push(() => ws.terminate());
+
+    const receivedFrames: unknown[] = [];
+    ws.on('message', (payload) => {
+      const text = typeof payload === 'string' ? payload : payload.toString('utf8');
+      receivedFrames.push(JSON.parse(text));
+    });
+    const closePromise = new Promise<{ code: number; reason: string }>((resolve) => {
+      ws.once('close', (code, reason) => resolve({ code, reason }));
+    });
+
+    // Confirm outbound messages DO cross while mode === 'control'.
+    hostSidePort!.postMessage({ kind: 'live', id: 1, event: { type: 'data', version: 1 } });
+    const deadline1 = Date.now() + 2_000;
+    while (receivedFrames.length === 0 && Date.now() < deadline1) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    expect(receivedFrames).toEqual([{ kind: 'live', id: 1, event: { type: 'data', version: 1 } }]);
+
+    // Downgrade mode away from 'control' WITHOUT calling disconnectControlSessions().
+    host.setMode('inference');
+
+    // Emit an outbound message from controlPort: MUST close WS 1008 and NEVER forward the frame!
+    hostSidePort!.postMessage({
+      kind: 'response',
+      id: 99,
+      response: { ok: true, status: 200, body: { secret: 'must-not-be-forwarded' } },
+    });
+
+    const closed = await closePromise;
+    expect(closed.code).toBe(1008);
+    expect(closed.reason).toBe('Remote control disabled by host');
+    expect(receivedFrames).toEqual([{ kind: 'live', id: 1, event: { type: 'data', version: 1 } }]);
+    expect(host.gateway.getActiveConnectionCount()).toBe(0);
+
+    const deadline2 = Date.now() + 2_000;
+    while (!hostSideClosed && Date.now() < deadline2) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    expect(hostSideClosed).toBe(true);
+  });
+
+  it('store.flush() persists pending revocations on shutdown after an earlier disk write failure', async () => {
+    const dir = await makeTempDir('portato-flush-revoke-');
+    let failWrites = false;
+    const store = await openRemoteStore({
+      dir,
+      secretBox: createPlainSecretBox(),
+      writePrivateFile: async (path, content) => {
+        if (failWrites && path.endsWith('config.json')) {
+          throw new Error('simulated transient ENOSPC');
+        }
+        await atomicWritePrivateFile(path, content);
+      },
+    });
+    const identity = await loadOrCreateHostIdentity(dir, 'Flush Host');
+    const session = store.startPairing({
+      scope: 'control',
+      hostId: identity.hostId,
+      hostName: 'Flush Host',
+      addresses: ['127.0.0.1'],
+      port: 8443,
+      certFingerprint256: identity.certFingerprint256,
+      shortCode: identity.shortCode,
+    });
+    const paired = await store.consumePairingPin({
+      pinProof: computePairingPinProof(session.pin, identity.hostId, identity.certFingerprint256),
+      hostId: identity.hostId,
+      certFingerprint256: identity.certFingerprint256,
+      deviceName: 'MacBook Air',
+      requestedScope: 'control',
+      maxAllowedScope: 'control',
+    });
+    expect(paired.ok).toBe(true);
+    if (!paired.ok) return;
+
+    // Trigger a failing revocation write -> device is immediately rejected, revocation stays pending.
+    failWrites = true;
+    await expect(store.revokeDevice(paired.device.id)).rejects.toThrow(/ENOSPC/);
+    expect(store.authenticateDevice(paired.deviceToken)).toBeNull();
+    expect(store.listDevices().some((d) => d.id === paired.device.id)).toBe(true);
+
+    // Disk recovers before clean shutdown -> flush() MUST commit the pending revocation.
+    failWrites = false;
+    await store.flush();
+    expect(store.listDevices()).toEqual([]);
+
+    // Reopening the store from disk must keep the revoked token rejected.
+    const reopened = await openRemoteStore({ dir, secretBox: createPlainSecretBox() });
+    expect(reopened.listDevices()).toEqual([]);
+    expect(reopened.authenticateDevice(paired.deviceToken)).toBeNull();
+  });
+
+  it('defaults to a dual-stack listener reachable over both IPv6 (::1) and IPv4 (127.0.0.1)', async () => {
+    const dir = await makeTempDir('portato-dual-stack-');
+    const identity = await loadOrCreateHostIdentity(dir, 'Dual Stack Studio');
+    const store = await openRemoteStore({ dir, secretBox: createPlainSecretBox() });
+    const gateway = createRemoteGateway({
+      identity,
+      store,
+      getMode: () => 'inference',
+      getHostName: () => 'Dual Stack Studio',
+      port: 0,
+      // Omit `host` to exercise the default '::' dual-stack bind.
+      getInferenceTarget: () => null,
+      wsOptions: NO_KEEPALIVE,
+    });
+    const { port } = await gateway.start();
+    cleanups.push(() => gateway.stop());
+
+    const family = gateway.getBoundFamily();
+    expect(family === 'dual' || family === 'ipv4').toBe(true);
+
+    // IPv4 always reaches the gateway.
+    const v4Info = await fetchRemoteHostInfo({ host: '127.0.0.1', port });
+    expect(v4Info.hostId).toBe(identity.hostId);
+
+    // When dual-stack is active, IPv6 ::1 must reach the exact same gateway too.
+    if (family === 'dual') {
+      const v6Info = await fetchRemoteHostInfo({ host: '::1', port });
+      expect(v6Info.hostId).toBe(identity.hostId);
+      expect(v6Info.certFingerprint256).toBe(identity.certFingerprint256);
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 5. Read-Only Engine Telemetry Endpoints (/remote/engine/live & /series)
+// ---------------------------------------------------------------------------
+
+describe('GET /remote/engine/live and GET /remote/engine/series', () => {
+  it('serves sanitized RuntimeLive to inference-scoped devices, enforces auth/mode/method/PQ TLS, and handles errors', async () => {
+    const rawLive = {
+      now: 1_700_000_010_000,
+      status: 'running',
+      supervisor: {
+        state: 'running',
+        pid: 4321,
+        generation: 2,
+        streak: 0,
+        shortLivedFailures: 0,
+        lastExit: null,
+        healthStatus: 'ok',
+        nativeErrorCount: 0,
+        nativeErrorsCapped: false,
+        lastNativeErrorContext: null,
+        lastNativeErrorAt: null,
+        failureReason: null,
+        writtenAt: 1_700_000_009_000,
+      },
+      processes: [
+        {
+          pid: 4321,
+          startedAt: 1_700_000_000_000,
+          ts: 1_700_000_009_500,
+          intervalMs: 1000,
+          host: 'desktop',
+          version: '0.1.0',
+          port: 8080,
+          status: 'running',
+          ageMs: 500,
+          formFactor: 'desktop',
+          persistPagedCache: true,
+          coldCapture: null,
+          health: 'ok',
+          mem: {
+            active: 4_000_000_000,
+            peak: 5_000_000_000,
+            cache: 512_000_000,
+            wiredLimit: 64_000_000_000,
+            rss: 4_500_000_000,
+          },
+          governor: null,
+          work: { ms: { loading: 0, waiting: 0, prepare: 10, prefill: 100, decode: 500, running: 0 } },
+          rates: { windowMs: 10_000, outputTps: 68.5, prefillTps: 1200 },
+          loading: [],
+          counters: { ok: 12, error: 0, cancelled: 0, outputTokens: 2048, loads: 1, rejected: 0 },
+          models: [],
+          turns: [
+            {
+              traceId: 'trace-1',
+              model: 'qwen3-32b',
+              modelId: 'qwen3-32b',
+              ctxWindow: 32768,
+              startedAt: 1_700_000_009_000,
+              stream: true,
+              dispatch: 'start',
+              phase: 'decode',
+              waitMs: 1,
+              slotMs: 0,
+              slotReason: null,
+              prepareMs: 5,
+              prefillElapsedMs: 40,
+              decodeElapsedMs: 300,
+              promptTokens: 256,
+              cachedTokens: 0,
+              prefillTotal: 256,
+              prefillDone: 256,
+              generatedTokens: 42,
+              clientSession: 'other-client-secret-session-id',
+            },
+          ],
+        },
+      ],
+    };
+
+    let liveResponse: unknown = rawLive;
+    let shouldThrowLive = false;
+
+    const host = await createHostFixture({
+      initialMode: 'inference',
+      getEngineLive: async () => {
+        if (shouldThrowLive) throw new Error('control panel rpc failure');
+        return liveResponse;
+      },
+    });
+
+    // Pair an inference-only device.
+    const session = host.store.startPairing({
+      scope: 'inference',
+      hostId: host.identity.hostId,
+      hostName: 'Mac Studio Host',
+      addresses: ['127.0.0.1'],
+      port: host.port,
+      certFingerprint256: host.identity.certFingerprint256,
+      shortCode: host.identity.shortCode,
+    });
+    const device = await pairWithRemoteHost({
+      host: '127.0.0.1',
+      port: host.port,
+      pin: session.pin,
+      deviceName: 'MacBook Air',
+      scope: 'inference',
+      expectedShortCode: session.shortCode,
+    });
+
+    // 1. Inference-scoped device succeeds and receives sanitized payload (supervisor=null, clientSession=null).
+    const okRes = await requestOverPqTls({
+      host: '127.0.0.1',
+      port: host.port,
+      method: 'GET',
+      path: '/remote/engine/live',
+      headers: { Authorization: `Bearer ${device.deviceToken}` },
+      expectedFingerprint256: host.identity.certFingerprint256,
+    });
+    expect(okRes.statusCode).toBe(200);
+    const body = JSON.parse(okRes.body.toString('utf8')) as {
+      status: string;
+      supervisor: unknown;
+      processes: Array<{ pid: number; turns: Array<{ traceId: string; clientSession: unknown }> }>;
+    };
+    expect(body.status).toBe('running');
+    expect(body.supervisor).toBeNull();
+    expect(body.processes).toHaveLength(1);
+    expect(body.processes[0]?.pid).toBe(4321);
+    expect(body.processes[0]?.turns[0]?.traceId).toBe('trace-1');
+    expect(body.processes[0]?.turns[0]?.clientSession).toBeNull();
+    // Original object on host must not have been mutated.
+    expect(rawLive.supervisor).not.toBeNull();
+    expect(rawLive.processes[0]?.turns[0]?.clientSession).toBe('other-client-secret-session-id');
+
+    // 2. Unauthenticated or invalid token -> 401.
+    const unauthRes = await requestOverPqTls({
+      host: '127.0.0.1',
+      port: host.port,
+      method: 'GET',
+      path: '/remote/engine/live',
+      expectedFingerprint256: host.identity.certFingerprint256,
+    });
+    expect(unauthRes.statusCode).toBe(401);
+
+    const badTokRes = await requestOverPqTls({
+      host: '127.0.0.1',
+      port: host.port,
+      method: 'GET',
+      path: '/remote/engine/live',
+      headers: { Authorization: 'Bearer invalid-token' },
+      expectedFingerprint256: host.identity.certFingerprint256,
+    });
+    expect(badTokRes.statusCode).toBe(401);
+
+    // 3. POST -> 405 Method Not Allowed.
+    const postRes = await requestOverPqTls({
+      host: '127.0.0.1',
+      port: host.port,
+      method: 'POST',
+      path: '/remote/engine/live',
+      headers: { Authorization: `Bearer ${device.deviceToken}` },
+      expectedFingerprint256: host.identity.certFingerprint256,
+    });
+    expect(postRes.statusCode).toBe(405);
+
+    // 4. mode === 'off' -> 403.
+    host.setMode('off');
+    const offRes = await requestOverPqTls({
+      host: '127.0.0.1',
+      port: host.port,
+      method: 'GET',
+      path: '/remote/engine/live',
+      headers: { Authorization: `Bearer ${device.deviceToken}` },
+      expectedFingerprint256: host.identity.certFingerprint256,
+    });
+    expect(offRes.statusCode).toBe(403);
+    host.setMode('inference');
+
+    // 5. getEngineLive returns null -> 503.
+    liveResponse = null;
+    const nullRes = await requestOverPqTls({
+      host: '127.0.0.1',
+      port: host.port,
+      method: 'GET',
+      path: '/remote/engine/live',
+      headers: { Authorization: `Bearer ${device.deviceToken}` },
+      expectedFingerprint256: host.identity.certFingerprint256,
+    });
+    expect(nullRes.statusCode).toBe(503);
+
+    // 6. getEngineLive throws -> 502 JSON cleanly.
+    shouldThrowLive = true;
+    const errRes = await requestOverPqTls({
+      host: '127.0.0.1',
+      port: host.port,
+      method: 'GET',
+      path: '/remote/engine/live',
+      headers: { Authorization: `Bearer ${device.deviceToken}` },
+      expectedFingerprint256: host.identity.certFingerprint256,
+    });
+    expect(errRes.statusCode).toBe(502);
+
+    // 7. Classical non-PQ TLS client is rejected at TLS handshake.
+    await expect(
+      new Promise<void>((resolve, reject) => {
+        const sock = tls.connect(
+          {
+            host: '127.0.0.1',
+            port: host.port,
+            minVersion: 'TLSv1.3',
+            maxVersion: 'TLSv1.3',
+            ecdhCurve: 'X25519',
+            rejectUnauthorized: false,
+          },
+          () => {
+            sock.destroy();
+            resolve();
+          },
+        );
+        sock.once('error', reject);
+      }),
+    ).rejects.toThrow();
+  });
+
+  it('validates query params on GET /remote/engine/series, works for inference scope, and handles 503/502/405/403/401', async () => {
+    const receivedQueries: Array<{ from: number; to: number; bucketMs: number }> = [];
+    let seriesResult: unknown = {
+      range: { from: 1_700_000_000_000, to: 1_700_000_060_000 },
+      bucketMs: 5_000,
+      points: [],
+      procs: [],
+      loads: [],
+      sched: [],
+    };
+    let shouldThrowSeries = false;
+
+    const host = await createHostFixture({
+      initialMode: 'inference',
+      getEngineSeries: async (query) => {
+        receivedQueries.push(query);
+        if (shouldThrowSeries) throw new Error('series rpc exploded');
+        return seriesResult;
+      },
+    });
+
+    const session = host.store.startPairing({
+      scope: 'inference',
+      hostId: host.identity.hostId,
+      hostName: 'Mac Studio Host',
+      addresses: ['127.0.0.1'],
+      port: host.port,
+      certFingerprint256: host.identity.certFingerprint256,
+      shortCode: host.identity.shortCode,
+    });
+    const device = await pairWithRemoteHost({
+      host: '127.0.0.1',
+      port: host.port,
+      pin: session.pin,
+      deviceName: 'MacBook Air',
+      scope: 'inference',
+      expectedShortCode: session.shortCode,
+    });
+
+    // 1. Valid query forwarded for inference-scoped device.
+    const okRes = await requestOverPqTls({
+      host: '127.0.0.1',
+      port: host.port,
+      method: 'GET',
+      path: '/remote/engine/series?from=1700000000000&to=1700000060000&bucketMs=5000',
+      headers: { Authorization: `Bearer ${device.deviceToken}` },
+      expectedFingerprint256: host.identity.certFingerprint256,
+    });
+    expect(okRes.statusCode).toBe(200);
+    expect(JSON.parse(okRes.body.toString('utf8'))).toEqual(seriesResult);
+    expect(receivedQueries).toEqual([{ from: 1_700_000_000_000, to: 1_700_000_060_000, bucketMs: 5_000 }]);
+
+    // 2. Invalid query parameters -> 400 (never invokes getEngineSeries).
+    const badPaths = [
+      '/remote/engine/series',
+      '/remote/engine/series?from=1000&to=2000',
+      '/remote/engine/series?from=1.5&to=2000&bucketMs=5000',
+      '/remote/engine/series?from=abc&to=2000&bucketMs=5000',
+      '/remote/engine/series?from=-1&to=2000&bucketMs=5000',
+      '/remote/engine/series?from=2000&to=1000&bucketMs=5000',
+      '/remote/engine/series?from=1000&to=2000&bucketMs=0',
+      '/remote/engine/series?from=1000&to=2000&bucketMs=-5000',
+      '/remote/engine/series?from=0&to=10005000&bucketMs=5000', // 2001 buckets > 2000
+      '/remote/engine/series?from=1000&from=1000&to=2000&bucketMs=5000', // duplicate param
+    ];
+    for (const path of badPaths) {
+      const badRes = await requestOverPqTls({
+        host: '127.0.0.1',
+        port: host.port,
+        method: 'GET',
+        path,
+        headers: { Authorization: `Bearer ${device.deviceToken}` },
+        expectedFingerprint256: host.identity.certFingerprint256,
+      });
+      expect(badRes.statusCode, `expected 400 for ${path}`).toBe(400);
+    }
+    expect(receivedQueries).toHaveLength(1);
+
+    // 3. Unauthenticated -> 401, POST -> 405, mode=off -> 403.
+    const unauth = await requestOverPqTls({
+      host: '127.0.0.1',
+      port: host.port,
+      method: 'GET',
+      path: '/remote/engine/series?from=1000&to=2000&bucketMs=5000',
+      expectedFingerprint256: host.identity.certFingerprint256,
+    });
+    expect(unauth.statusCode).toBe(401);
+
+    const postRes = await requestOverPqTls({
+      host: '127.0.0.1',
+      port: host.port,
+      method: 'POST',
+      path: '/remote/engine/series?from=1000&to=2000&bucketMs=5000',
+      headers: { Authorization: `Bearer ${device.deviceToken}` },
+      expectedFingerprint256: host.identity.certFingerprint256,
+    });
+    expect(postRes.statusCode).toBe(405);
+
+    host.setMode('off');
+    const offRes = await requestOverPqTls({
+      host: '127.0.0.1',
+      port: host.port,
+      method: 'GET',
+      path: '/remote/engine/series?from=1000&to=2000&bucketMs=5000',
+      headers: { Authorization: `Bearer ${device.deviceToken}` },
+      expectedFingerprint256: host.identity.certFingerprint256,
+    });
+    expect(offRes.statusCode).toBe(403);
+    host.setMode('inference');
+
+    // 4. Null result -> 503; async throw -> 502.
+    seriesResult = null;
+    const nullRes = await requestOverPqTls({
+      host: '127.0.0.1',
+      port: host.port,
+      method: 'GET',
+      path: '/remote/engine/series?from=1000&to=2000&bucketMs=5000',
+      headers: { Authorization: `Bearer ${device.deviceToken}` },
+      expectedFingerprint256: host.identity.certFingerprint256,
+    });
+    expect(nullRes.statusCode).toBe(503);
+
+    shouldThrowSeries = true;
+    const errRes = await requestOverPqTls({
+      host: '127.0.0.1',
+      port: host.port,
+      method: 'GET',
+      path: '/remote/engine/series?from=1000&to=2000&bucketMs=5000',
+      headers: { Authorization: `Bearer ${device.deviceToken}` },
+      expectedFingerprint256: host.identity.certFingerprint256,
+    });
+    expect(errRes.statusCode).toBe(502);
+  });
+
+  it('caps concurrent engine telemetry calls at 8 and returns 429 rate_limited until slots free up', async () => {
+    const waiters: Array<{ resolve: (val: unknown) => void; reject: (err: Error) => void }> = [];
+    let activeNow = 0;
+    let maxObserved = 0;
+
+    const host = await createHostFixture({
+      initialMode: 'inference',
+      getEngineLive: () =>
+        new Promise((resolve, reject) => {
+          activeNow += 1;
+          maxObserved = Math.max(maxObserved, activeNow);
+          waiters.push({
+            resolve: (val) => {
+              activeNow -= 1;
+              resolve(val);
+            },
+            reject: (err) => {
+              activeNow -= 1;
+              reject(err);
+            },
+          });
+        }),
+      getEngineSeries: () =>
+        new Promise((resolve, reject) => {
+          activeNow += 1;
+          maxObserved = Math.max(maxObserved, activeNow);
+          waiters.push({
+            resolve: (val) => {
+              activeNow -= 1;
+              resolve(val);
+            },
+            reject: (err) => {
+              activeNow -= 1;
+              reject(err);
+            },
+          });
+        }),
+    });
+
+    const session = host.store.startPairing({
+      scope: 'inference',
+      hostId: host.identity.hostId,
+      hostName: 'Mac Studio Host',
+      addresses: ['127.0.0.1'],
+      port: host.port,
+      certFingerprint256: host.identity.certFingerprint256,
+      shortCode: host.identity.shortCode,
+    });
+    const device = await pairWithRemoteHost({
+      host: '127.0.0.1',
+      port: host.port,
+      pin: session.pin,
+      deviceName: 'Flood Client',
+      scope: 'inference',
+      expectedShortCode: session.shortCode,
+    });
+
+    // Launch 8 in-flight calls (4 live + 4 series) filling the cap.
+    const inFlight = Array.from({ length: 8 }, (_, i) =>
+      requestOverPqTls({
+        host: '127.0.0.1',
+        port: host.port,
+        method: 'GET',
+        path: i % 2 === 0 ? '/remote/engine/live' : '/remote/engine/series?from=1000&to=6000&bucketMs=5000',
+        headers: { Authorization: `Bearer ${device.deviceToken}` },
+        expectedFingerprint256: host.identity.certFingerprint256,
+      }),
+    );
+
+    const deadline = Date.now() + 3_000;
+    while (waiters.length < 8 && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    expect(waiters).toHaveLength(8);
+    expect(maxObserved).toBe(8);
+
+    // 9th live and 10th series call must immediately get 429 rate_limited!
+    const [overflowLive, overflowSeries] = await Promise.all([
+      requestOverPqTls({
+        host: '127.0.0.1',
+        port: host.port,
+        method: 'GET',
+        path: '/remote/engine/live',
+        headers: { Authorization: `Bearer ${device.deviceToken}` },
+        expectedFingerprint256: host.identity.certFingerprint256,
+      }),
+      requestOverPqTls({
+        host: '127.0.0.1',
+        port: host.port,
+        method: 'GET',
+        path: '/remote/engine/series?from=1000&to=6000&bucketMs=5000',
+        headers: { Authorization: `Bearer ${device.deviceToken}` },
+        expectedFingerprint256: host.identity.certFingerprint256,
+      }),
+    ]);
+    expect(overflowLive.statusCode).toBe(429);
+    expect(JSON.parse(overflowLive.body.toString('utf8'))).toMatchObject({
+      error: { type: 'rate_limited', message: 'Too many concurrent engine telemetry requests.' },
+    });
+    expect(overflowSeries.statusCode).toBe(429);
+    expect(maxObserved).toBe(8);
+
+    // Reject one waiter (502) and resolve the remaining 7 (200) -> all 8 slots must be released!
+    waiters[0]!.reject(new Error('boom'));
+    for (let i = 1; i < 8; i += 1) {
+      waiters[i]!.resolve(
+        i % 2 === 0
+          ? { now: 1, status: 'stopped', supervisor: null, processes: [] }
+          : { range: { from: 1000, to: 6000 }, bucketMs: 5000, points: [], procs: [], loads: [], sched: [] },
+      );
+    }
+    const settled = await Promise.all(inFlight);
+    expect(settled[0]!.statusCode).toBe(502);
+    expect(settled.slice(1).every((r) => r.statusCode === 200)).toBe(true);
+
+    // After slots free up, a new request succeeds cleanly.
+    const nextPromise = requestOverPqTls({
+      host: '127.0.0.1',
+      port: host.port,
+      method: 'GET',
+      path: '/remote/engine/live',
+      headers: { Authorization: `Bearer ${device.deviceToken}` },
+      expectedFingerprint256: host.identity.certFingerprint256,
+    });
+    const deadline2 = Date.now() + 3_000;
+    while (waiters.length < 9 && Date.now() < deadline2) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    waiters[8]!.resolve({ now: 2, status: 'stopped', supervisor: null, processes: [] });
+    const nextRes = await nextPromise;
+    expect(nextRes.statusCode).toBe(200);
+  });
+});

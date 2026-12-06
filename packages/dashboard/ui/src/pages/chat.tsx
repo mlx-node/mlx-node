@@ -175,6 +175,7 @@ import {
   type FolderPick,
   folderTooLong,
   forgetPlace,
+  getDraftHostScope,
   isChatMode,
   lastPlaceOf,
   NEW_PLACE,
@@ -183,9 +184,13 @@ import {
   pickedVariants,
   placeBlock,
   placeEpoch,
+  placeForgetEpochInScope,
   readAttachments,
+  readAttachmentsInScope,
   readDraft,
+  readDraftInScope,
   readFailed,
+  readFailedInScope,
   readPending,
   pickPath,
   readPlan,
@@ -201,10 +206,14 @@ import {
   storeVariant,
   subscribeDrafts,
   subscribeDraftText,
+  subscribeHostScope,
   takePlanNotice,
   writeAttachments,
+  writeAttachmentsInScope,
   writeDraft,
+  writeDraftInScope,
   writeFailed,
+  writeFailedInScope,
   writePending,
   writePlan,
 } from './chat/drafts';
@@ -419,7 +428,7 @@ export default function Chat(): ReactElement {
   const rowOf = (id: string | null): ConversationRow | undefined =>
     id === null ? undefined : rows.find((row) => row.id === id);
   const recent = useMemo(() => recentFolders(workList.data?.conversations ?? []), [workList.data]);
-  const [folderChoice, setFolderChoice] = useState<FolderPick | null>(() => chosenFolder());
+  const folderChoice = useSyncExternalStore(subscribeDrafts, chosenFolder);
   // The place of the newest Work conversation is preselected; the user's own choice in this window wins.
   const workFailed = workList.error !== undefined;
   const newPick = useMemo(
@@ -461,6 +470,9 @@ export default function Chat(): ReactElement {
   }, [gone, conversationId]);
 
   // The draft of the place on screen; a place keeps its own while the page shows another.
+  const hostScope = useSyncExternalStore(subscribeHostScope, getDraftHostScope);
+  const [shownHostScope, setShownHostScope] = useState(hostScope);
+  const hostSwitchRef = useRef(0);
   const draft = useSyncExternalStore(subscribeDraftText, () => readDraft(place));
   const [shownPlace, setShownPlace] = useState(place);
   const [createdId, setCreatedId] = useState<string | null>(null);
@@ -479,7 +491,21 @@ export default function Chat(): ReactElement {
   const readingNow = useRef(new Map<string, number>());
   /** The last message sent: Send again sends its files with it while this window holds them. */
   const [lastSent, setLastSent] = useState<Resend | null>(null);
-  if (shownPlace !== place) {
+  const [lowered, setLowered] = useState<{ ts: number; mode: PermissionMode } | null>(null);
+  const [born, setBorn] = useState<{ conversation: string; draft: string } | null>(null);
+  if (shownHostScope !== hostScope) {
+    setShownHostScope(hostScope);
+    setShownPlace(place);
+    setLastSent(null);
+    setAttachNote(null);
+    setStripError(null);
+    setBorn(null);
+    setSending(null);
+    setCreatedId(null);
+    setLowered(null);
+    newVisits += 1;
+    setThreadKey(place === NEW_PLACE ? `${NEW_PLACE}:${newVisits}` : `${hostScope}:${place}`);
+  } else if (shownPlace !== place) {
     setShownPlace(place);
     setStripError(null);
     // The created conversation keeps the New screen's thread cell: the bubble stays where it was drawn.
@@ -489,6 +515,13 @@ export default function Chat(): ReactElement {
       if (createdId !== null) setCreatedId(null);
     }
   }
+  useEffect(() => {
+    hostSwitchRef.current += 1;
+    if (readingNow.current.size > 0) {
+      readingNow.current.clear();
+      setReading(new Map());
+    }
+  }, [hostScope]);
   // The New Work screen's draft: a mode picked there is kept by the Control Panel for this id and folder only.
   const [modeDraft, setModeDraft] = useState(() =>
     firstModeDraft({ place: newPick, visit: threadKey, mode }, crypto.randomUUID()),
@@ -506,8 +539,6 @@ export default function Chat(): ReactElement {
       if (draftShownId.current === id && draftSent.current !== id) clearDraftMode(id);
     };
   }, [modeDraft.id]);
-  const [lowered, setLowered] = useState<{ ts: number; mode: PermissionMode } | null>(null);
-  const [born, setBorn] = useState<{ conversation: string; draft: string } | null>(null);
   const placeRef = useRef(place);
   /** The place shown on this active Chat page; null while leaving the route or after unmount. */
   const shownPlaceRef = useRef<string | null>(present ? place : null);
@@ -1224,18 +1255,21 @@ export default function Chat(): ReactElement {
     const fromNew = isNew;
     const target = fromNew ? null : conversationId;
     const origin = place;
-    const epoch = placeEpoch(origin);
+    const startedScope = getDraftHostScope();
+    const forgetEpoch = placeForgetEpochInScope(startedScope, origin);
     const originLive = readLiveLocation(navigationRef.current.navigator, navigationRef.current.basename);
     const originParams = originLive !== null ? new URLSearchParams(originLive.search) : null;
     const originConvParam = originParams?.get('c') ?? null;
     const originModeParam = originParams?.get('mode') ?? null;
     // Retry takes the failed message; another send leaves it until this one goes through, unless the composer has it.
-    const prior = readFailed(origin);
+    const prior = readFailedInScope(startedScope, origin);
     if (prior !== null && (prior.restored || (prior.text === text && prior.files === files))) {
-      writeFailed(origin, null, epoch);
+      writeFailedInScope(startedScope, origin, null, forgetEpoch);
     }
     const sent = (): void => {
-      if (prior !== null && readFailed(origin) === prior) writeFailed(origin, null, epoch);
+      if (prior !== null && readFailedInScope(startedScope, origin) === prior) {
+        writeFailedInScope(startedScope, origin, null, forgetEpoch);
+      }
     };
     const base = fromNew ? 0 : (conv?.entries.length ?? 0);
     const inputs = messageInputs(files, attachPlan({ ...attachFacts, text, files }));
@@ -1314,6 +1348,11 @@ export default function Chat(): ReactElement {
           if (draftSent.current === body.draft) draftSent.current = null;
           throw err;
         }
+        if (getDraftHostScope() !== startedScope) {
+          sent();
+          drop();
+          return;
+        }
         const id = reply.conversation.id;
         sent();
         dropSentStages(files, inputs);
@@ -1349,18 +1388,17 @@ export default function Chat(): ReactElement {
           ...(attachments === undefined ? {} : { attachments }),
           ...(planSent === undefined ? {} : { plan: planSent }),
         });
+        if (getDraftHostScope() !== startedScope) {
+          sent();
+          drop();
+          return;
+        }
         sent();
         dropSentStages(files, inputs);
         setLastSent({ place: target, text, files });
       }
     } catch (err) {
       drop();
-      // Text typed or files attached while the send was pending stay; the place keeps the failed message for Retry.
-      const restored = restorable(origin, readingNow.current);
-      if (restored) {
-        writeDraft(origin, text);
-        writeAttachments(origin, files, epoch);
-      }
       const reason = err instanceof DashboardApiError ? err.reason : undefined;
       const code = err instanceof DashboardApiError ? err.code : undefined;
       const outcome = sendFailure(
@@ -1372,6 +1410,27 @@ export default function Chat(): ReactElement {
         canInstallAgent,
         scratchRoot,
       );
+      if (getDraftHostScope() !== startedScope) {
+        if (placeForgetEpochInScope(startedScope, origin) !== forgetEpoch) return;
+        const restored =
+          readDraftInScope(startedScope, origin) === '' && readAttachmentsInScope(startedScope, origin).length === 0;
+        if (restored) {
+          writeDraftInScope(startedScope, origin, text);
+          writeAttachmentsInScope(startedScope, origin, files, forgetEpoch);
+        }
+        const failure: StripNotice =
+          'toast' in outcome
+            ? { tone: 'danger', text: outcome.toast, action: { label: CHAT.tryAgain, kind: 'retry' } }
+            : outcome.strip;
+        writeFailedInScope(startedScope, origin, { text, files, strip: failure, restored }, forgetEpoch);
+        return;
+      }
+      // Text typed or files attached while the send was pending stay; the place keeps the failed message for Retry.
+      const restored = restorable(origin, readingNow.current);
+      if (restored) {
+        writeDraft(origin, text);
+        writeAttachmentsInScope(startedScope, origin, files, forgetEpoch);
+      }
       if ('toast' in outcome && restored) {
         toast.error(outcome.toast);
         return;
@@ -1380,7 +1439,7 @@ export default function Chat(): ReactElement {
         'toast' in outcome
           ? { tone: 'danger', text: outcome.toast, action: { label: CHAT.tryAgain, kind: 'retry' } }
           : outcome.strip;
-      writeFailed(origin, { text, files, strip: failure, restored }, epoch);
+      writeFailedInScope(startedScope, origin, { text, files, strip: failure, restored }, forgetEpoch);
       if (!stillShown()) toast.error(failure.text);
     }
   };
@@ -1419,10 +1478,11 @@ export default function Chat(): ReactElement {
     setAttachNote(null);
     const target = conversationId;
     const origin = place;
-    const epoch = placeEpoch(origin);
-    const prior = readFailed(origin);
+    const startedScope = getDraftHostScope();
+    const forgetEpoch = placeForgetEpochInScope(startedScope, origin);
+    const prior = readFailedInScope(startedScope, origin);
     if (prior !== null && (prior.restored || (prior.text === text && prior.files === files))) {
-      writeFailed(origin, null, epoch);
+      writeFailedInScope(startedScope, origin, null, forgetEpoch);
     }
     if (readDraft(origin) === text) setDraft('');
     const stored = readAttachments(origin);
@@ -1441,6 +1501,7 @@ export default function Chat(): ReactElement {
         ...(planSent === undefined ? {} : { plan: planSent }),
         whenBusy,
       });
+      if (getDraftHostScope() !== startedScope) return;
       dropSentStages(files, inputs);
       if ('steered' in reply) announce(CHAT.queue.status.sent);
       else if ('queued' in reply) {
@@ -1452,11 +1513,6 @@ export default function Chat(): ReactElement {
         setLastSent({ place: target, text, files });
       }
     } catch (err) {
-      const restored = restorable(origin, readingNow.current);
-      if (restored) {
-        writeDraft(origin, text);
-        writeAttachments(origin, files, epoch);
-      }
       const reason = err instanceof DashboardApiError ? err.reason : undefined;
       const code = err instanceof DashboardApiError ? err.code : undefined;
       const outcome = sendFailure(
@@ -1467,13 +1523,36 @@ export default function Chat(): ReactElement {
         undefined,
         canInstallAgent,
       );
+      if (getDraftHostScope() !== startedScope) {
+        if (placeForgetEpochInScope(startedScope, origin) !== forgetEpoch) return;
+        const restored =
+          readDraftInScope(startedScope, origin) === '' && readAttachmentsInScope(startedScope, origin).length === 0;
+        if (restored) {
+          writeDraftInScope(startedScope, origin, text);
+          writeAttachmentsInScope(startedScope, origin, files, forgetEpoch);
+        }
+        const retry = { label: CHAT.tryAgain, kind: 'retry' } as const;
+        const failure: StripNotice =
+          'toast' in outcome
+            ? { tone: 'danger', text: outcome.toast, action: retry }
+            : restored
+              ? outcome.strip
+              : { ...outcome.strip, action: outcome.strip.action ?? retry };
+        writeFailedInScope(startedScope, origin, { text, files, strip: failure, restored }, forgetEpoch);
+        return;
+      }
+      const restored = restorable(origin, readingNow.current);
+      if (restored) {
+        writeDraft(origin, text);
+        writeAttachmentsInScope(startedScope, origin, files, forgetEpoch);
+      }
       if (!restored) {
         const retry = { label: CHAT.tryAgain, kind: 'retry' } as const;
         const failure: StripNotice =
           'toast' in outcome
             ? { tone: 'danger', text: outcome.toast, action: retry }
             : { ...outcome.strip, action: outcome.strip.action ?? retry };
-        writeFailed(origin, { text, files, strip: failure, restored: false }, epoch);
+        writeFailedInScope(startedScope, origin, { text, files, strip: failure, restored: false }, forgetEpoch);
         if (shownPlaceRef.current !== origin) toast.error(failure.text);
         return;
       }
@@ -1500,8 +1579,11 @@ export default function Chat(): ReactElement {
       );
       return;
     }
+    const startedScope = getDraftHostScope();
+    const switchId = hostSwitchRef.current;
     const epoch = placeEpoch(origin);
     const count = (step: number): void => {
+      if (hostSwitchRef.current !== switchId) return;
       const now = readingNow.current;
       const n = (now.get(origin) ?? 0) + step;
       if (n === 0) now.delete(origin);
@@ -1516,6 +1598,10 @@ export default function Chat(): ReactElement {
     const watch: PdfWatch = {
       start: (id, name) => {
         const stop = new AbortController();
+        if (getDraftHostScope() !== startedScope) {
+          stop.abort();
+          return stop.signal;
+        }
         const now = Date.now();
         started.push(id);
         writePending(
@@ -1527,6 +1613,7 @@ export default function Chat(): ReactElement {
         return stop.signal;
       },
       progress: (id, progress) => {
+        if (getDraftHostScope() !== startedScope) return;
         const item = readPending(origin).find((entry) => entry.id === id);
         if (item === undefined) return;
         const thumbnail = progress.thumbnail ?? item.thumbnail;
@@ -1537,15 +1624,23 @@ export default function Chat(): ReactElement {
           epoch,
         );
       },
-      end: (id) => writePending(origin, id, null, epoch),
+      end: (id) => {
+        if (getDraftHostScope() === startedScope) writePending(origin, id, null, epoch);
+      },
     };
     attachDrafts(
       files,
       { mode, seesImages, watch, ...(pdfTool ? { stage: PDF_STAGE } : {}) },
-      { read: () => readAttachments(origin), write: (items) => writeAttachments(origin, items, epoch) },
+      {
+        read: () => (getDraftHostScope() === startedScope ? readAttachments(origin) : []),
+        write: (items) => {
+          if (getDraftHostScope() === startedScope) writeAttachments(origin, items, epoch);
+        },
+      },
     )
       .then(
         (result) => {
+          if (getDraftHostScope() !== startedScope) return;
           for (const item of result.added) {
             if (item.kind !== 'pdf') continue;
             const pages = item.sizes.length;
@@ -1560,7 +1655,9 @@ export default function Chat(): ReactElement {
         () => undefined,
       )
       .finally(() => {
-        for (const id of started) writePending(origin, id, null, epoch);
+        if (getDraftHostScope() === startedScope) {
+          for (const id of started) writePending(origin, id, null, epoch);
+        }
         count(-1);
       });
   };
@@ -1595,21 +1692,25 @@ export default function Chat(): ReactElement {
     if (pickingAttach.current) return;
     pickingAttach.current = true;
     const origin = place;
-    const epoch = placeEpoch(origin);
+    const startedScope = getDraftHostScope();
+    const forgetEpoch = placeForgetEpochInScope(startedScope, origin);
     setAttachNote(null);
     void pickFolder('attach')
       .then((path) => {
         pickingAttach.current = false;
+        if (getDraftHostScope() !== startedScope) return null;
         focusComposer();
         if (path === null) return null;
         return addFolderDraft(path, {
-          read: () => readAttachments(origin),
-          write: (items) => writeAttachments(origin, items, epoch),
+          read: () => readAttachmentsInScope(startedScope, origin),
+          write: (items) => {
+            writeAttachmentsInScope(startedScope, origin, items, forgetEpoch);
+          },
         });
       })
       .then(
         (refusal) => {
-          if (refusal !== null) showAttachNote(origin, refusal);
+          if (refusal !== null && getDraftHostScope() === startedScope) showAttachNote(origin, refusal);
         },
         () => {
           pickingAttach.current = false;
@@ -1622,27 +1723,26 @@ export default function Chat(): ReactElement {
   const pickAndChoose = useCallback(async (): Promise<boolean> => {
     if (picking.current) return false;
     picking.current = true;
+    const startedScope = getDraftHostScope();
     let picked = false;
     try {
       const path = await pickFolder('work');
-      if (path !== null) {
+      if (path !== null && getDraftHostScope() === startedScope) {
         picked = true;
         const pick: FolderPick = { kind: 'folder', path };
         chooseFolder(pick);
-        setFolderChoice(pick);
         setStripError(null);
         settleFailed(placeRef.current);
       }
     } finally {
       picking.current = false;
     }
-    focusComposer();
+    if (getDraftHostScope() === startedScope) focusComposer();
     return picked;
   }, [focusComposer]);
   const choosePlace = useCallback(
     (pick: FolderPick) => {
       chooseFolder(pick);
-      setFolderChoice(pick);
       setStripError(null);
       settleFailed(placeRef.current);
       focusComposer();
@@ -2033,7 +2133,6 @@ export default function Chat(): ReactElement {
       pickedFromDrawer.current = fromDrawer;
       setListOpen(false);
       chooseFolder(pick);
-      setFolderChoice(pick);
       settleFailed(NEW_PLACE);
       if (isNew && mode === 'work') setStripError(null);
       else void navigate(newUrl('work'));
@@ -2648,7 +2747,6 @@ export default function Chat(): ReactElement {
     onUp: () => {
       if (subject?.kind !== 'draft' || (newPick.kind !== 'folder' && newPick.kind !== 'none')) return;
       chooseFolder(newPick);
-      setFolderChoice(newPick);
     },
     onMode: (answered) => {
       if (startMode !== null && sending !== null) lowerStart(sending.ts, answered);

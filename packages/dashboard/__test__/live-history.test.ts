@@ -163,4 +163,33 @@ describe('live history', () => {
     expect(latest.map((sample) => sample.pid)).toEqual([2]);
     unmount();
   });
+
+  it('resets and keeps recording after a backward clock jump while still throttling forward samples', () => {
+    const unmount = mountProbe();
+    const clientNow = 100_000;
+    const hostNow = clientNow - 30_000;
+    act(() => {
+      // Healthy remote sample, then synthetic client-clock offline snapshot during a brief outage.
+      recordLiveSnapshot(snapshot(hostNow - 1_000, [{ pid: 42, status: 'running', outputTps: 25 }]));
+      recordLiveSnapshot(snapshot(clientNow, []));
+    });
+    expect(latest.map((sample) => [sample.t, sample.pid])).toEqual([
+      [hostNow - 1_000, 42],
+      [clientNow, null],
+    ]);
+
+    // Host recovers 1 s later with its own clock 30 s behind clientNow: must reset and record immediately.
+    act(() => {
+      recordLiveSnapshot(snapshot(hostNow + 1_000, [{ pid: 42, status: 'running', outputTps: 41 }]));
+      // Forward sample within MIN_SPACING_MS is still throttled.
+      recordLiveSnapshot(snapshot(hostNow + 1_500, [{ pid: 42, status: 'running', outputTps: 99 }]));
+      // Next 1 s tick records normally.
+      recordLiveSnapshot(snapshot(hostNow + 2_000, [{ pid: 42, status: 'running', outputTps: 44 }]));
+    });
+    expect(latest.map((sample) => [sample.t, sample.pid, sample.outputTps])).toEqual([
+      [hostNow + 1_000, 42, 41],
+      [hostNow + 2_000, 42, 44],
+    ]);
+    unmount();
+  });
 });
