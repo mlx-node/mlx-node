@@ -3,7 +3,6 @@ import { describe, expect, it } from 'vite-plus/test';
 
 import { citeNumber, linkView, visibleText, type LinkRule } from '../ui/src/lib/link-rule.js';
 import {
-  CHAT_PARSE_OPTIONS,
   chatCiteMarkdownIt,
   chatMarkdownIt,
   nodeWords,
@@ -90,7 +89,7 @@ function chatMd(): MarkdownIt {
 }
 
 function parse(text: string, md: MarkdownIt = chatMd(), final = true): ParsedNode[] {
-  return parseMarkdownToStructure(text, md, { ...CHAT_PARSE_OPTIONS, final });
+  return parseMarkdownToStructure(text, md, { final });
 }
 
 /** Every node of the tree: children, list items and table cells. */

@@ -18,12 +18,13 @@ import { chmodSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 
-import { getMarkdown, parseMarkdownToStructure, type MarkdownIt, type ParsedNode } from 'stream-markdown-parser';
+import type { ParsedNode } from 'stream-markdown-parser';
 
 import { AgentSessionsReader } from '../../src/agent-sessions/reader.js';
 import { chatPaths } from '../../src/chat/paths.js';
+import { ChatMarkdownParser } from '../../ui/src/lib/chat-markdown-parser.js';
 import { visibleText } from '../../ui/src/lib/link-rule.js';
-import { CHAT_PARSE_OPTIONS, chatMarkdownIt, paceHoldMs } from '../../ui/src/lib/markstream-config.js';
+import { paceHoldMs } from '../../ui/src/lib/markstream-config.js';
 
 export const RESEARCH_DIR = join(homedir(), '.cache', 'mlx-node-research', 'ui-polish-2');
 export const CORPUS_FILE = join(RESEARCH_DIR, 'markstream-corpus.json');
@@ -477,23 +478,9 @@ export function shownOf(nodes: readonly ParsedNode[]): string {
   return nodes.map(blockShown).join('\n');
 }
 
-/** The renderer's keep rule (markstream-react NodeRenderer): same type, raw, loading, autoClosed, lines and diff. */
-function sameNode(a: ParsedNode, b: ParsedNode): boolean {
-  const x = a as ParsedNode & { autoClosed?: unknown; diff?: unknown };
-  const y = b as ParsedNode & { autoClosed?: unknown; diff?: unknown };
-  return (
-    x.type === y.type &&
-    x.raw === y.raw &&
-    x.loading === y.loading &&
-    x.autoClosed === y.autoClosed &&
-    x.sourceMap?.startLine === y.sourceMap?.startLine &&
-    x.sourceMap?.endLine === y.sourceMap?.endLine &&
-    ((x.type !== 'code_block' && y.type !== 'code_block') || x.diff === y.diff)
-  );
-}
-
-export function chatMd(): MarkdownIt {
-  return chatMarkdownIt(getMarkdown('renderer-mlx-chat'));
+/** ChatMarkdown's parser, one per answer. */
+export function chatParser(): ChatMarkdownParser {
+  return new ChatMarkdownParser(false, 'renderer-mlx-chat');
 }
 
 export interface ReplayRun {
@@ -523,10 +510,9 @@ function replayNew(docs: readonly Doc[]): ReplayRun {
   for (const [index, doc] of docs.entries()) {
     const full = visibleText(doc.text);
     let started = performance.now();
-    const md = chatMd();
+    const parser = chatParser();
     run.mdCreateMs.push(performance.now() - started);
-    const options = { ...CHAT_PARSE_OPTIONS, final: false };
-    let previous: ParsedNode[] = [];
+    let previous: readonly ParsedNode[] = [];
     let shown = '';
     let flashes = 0;
     const ends = chunkEnds(full, 1_000 + index);
@@ -535,16 +521,9 @@ function replayNew(docs: readonly Doc[]): ReplayRun {
       const text = full.slice(0, end);
       const cpu = threadCpuMs();
       started = performance.now();
-      const parsed = parseMarkdownToStructure(text, md, options);
+      const { nodes } = parser.parse(text, false);
       let kept = 0;
-      const nodes = parsed.map((node, i) => {
-        const before = previous[i];
-        if (before !== undefined && sameNode(before, node)) {
-          kept += 1;
-          return before;
-        }
-        return node;
-      });
+      for (const [i, node] of nodes.entries()) if (node === previous[i]) kept += 1;
       const timing = { chars: text.length, ms: performance.now() - started, cpuMs: threadCpuMs() - cpu };
       run.timings.push(timing);
       cpuMs.push(timing.cpuMs);
@@ -557,7 +536,7 @@ function replayNew(docs: readonly Doc[]): ReplayRun {
       shown = next;
     }
     started = performance.now();
-    const finished = parseMarkdownToStructure(full, md, { ...CHAT_PARSE_OPTIONS, final: true });
+    const finished = parser.parse(full, true).nodes;
     run.finalMs.push({ chars: full.length, ms: performance.now() - started });
     run.paints.push({ ends, cpuMs, finalMs: run.finalMs.at(-1)!.ms });
     run.docs.push({
@@ -637,13 +616,13 @@ export function paceTimeline(
  * overflows the stack costs what it ran; the renderer then shows plain text (`PlainOnError`), which costs nothing here.
  */
 function parseCost(full: string): { cost: (end: number, final: boolean) => number; threw: () => boolean } {
-  const md = chatMd();
+  const parser = chatParser();
   let threw = false;
   const cost = (end: number, final: boolean): number => {
     if (threw) return 0;
     const cpu = threadCpuMs();
     try {
-      parseMarkdownToStructure(full.slice(0, end), md, { ...CHAT_PARSE_OPTIONS, final });
+      parser.parse(full.slice(0, end), final);
     } catch (error) {
       if (!(error instanceof RangeError)) throw error;
       threw = true;
