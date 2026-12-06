@@ -18,7 +18,11 @@ import { MessageChannel, type MessagePort } from 'node:worker_threads';
 import type { ApiCall, ApiResponse, RpcRequest } from '@mlx-node/dashboard';
 import { afterEach, describe, expect, it } from 'vite-plus/test';
 
-import { REMOTE_CALL_MESSAGE, REMOTE_PORT_READY_MESSAGE } from '../src/control-panel/liveness.js';
+import {
+  readRemoteCallMessage,
+  REMOTE_CALL_MESSAGE,
+  REMOTE_PORT_READY_MESSAGE,
+} from '../src/control-panel/liveness.js';
 import {
   bindMainPort,
   createControlPanelBroker,
@@ -315,6 +319,129 @@ describe('broker mlx-remote-call / mlx-remote-reply', () => {
     await flush();
     expect(h.spawns[0].remoteReplies).toEqual([]);
     expect(h.spawns[1].remoteReplies).toEqual([]);
+  });
+
+  it('validates remote-engine-live and remote-engine-series IPC call shapes in readRemoteCallMessage and dispatches valid ones', async () => {
+    // Valid shapes accepted by readRemoteCallMessage.
+    expect(
+      readRemoteCallMessage({
+        type: REMOTE_CALL_MESSAGE,
+        id: 'tel-live',
+        request: { action: 'remote-engine-live' },
+      }),
+    ).toEqual({
+      type: REMOTE_CALL_MESSAGE,
+      id: 'tel-live',
+      request: { action: 'remote-engine-live' },
+    });
+
+    expect(
+      readRemoteCallMessage({
+        type: REMOTE_CALL_MESSAGE,
+        id: 'tel-live-host',
+        request: { action: 'remote-engine-live', hostId: 'host-studio-1' },
+      }),
+    ).toEqual({
+      type: REMOTE_CALL_MESSAGE,
+      id: 'tel-live-host',
+      request: { action: 'remote-engine-live', hostId: 'host-studio-1' },
+    });
+
+    expect(
+      readRemoteCallMessage({
+        type: REMOTE_CALL_MESSAGE,
+        id: 'tel-series',
+        request: { action: 'remote-engine-series', from: 1_700_000_000_000, to: 1_700_000_060_000, bucketMs: 5_000 },
+      }),
+    ).toEqual({
+      type: REMOTE_CALL_MESSAGE,
+      id: 'tel-series',
+      request: { action: 'remote-engine-series', from: 1_700_000_000_000, to: 1_700_000_060_000, bucketMs: 5_000 },
+    });
+
+    expect(
+      readRemoteCallMessage({
+        type: REMOTE_CALL_MESSAGE,
+        id: 'tel-series-host',
+        request: {
+          action: 'remote-engine-series',
+          from: 1_700_000_000_000,
+          to: 1_700_000_060_000,
+          bucketMs: 5_000,
+          hostId: 'host-studio-1',
+        },
+      }),
+    ).toEqual({
+      type: REMOTE_CALL_MESSAGE,
+      id: 'tel-series-host',
+      request: {
+        action: 'remote-engine-series',
+        from: 1_700_000_000_000,
+        to: 1_700_000_060_000,
+        bucketMs: 5_000,
+        hostId: 'host-studio-1',
+      },
+    });
+
+    // Invalid shapes rejected as 'invalid'.
+    const invalidRequests: unknown[] = [
+      { action: 'remote-engine-live', extra: 1 },
+      { action: 'remote-engine-live', hostId: '' },
+      { action: 'remote-engine-live', hostId: 123 },
+      { action: 'remote-engine-live', hostId: 'x'.repeat(257) },
+      { action: 'remote-engine-live', hostId: 'host-1', extra: true },
+      { action: 'remote-engine-series' },
+      { action: 'remote-engine-series', from: 1000, to: 2000 },
+      { action: 'remote-engine-series', from: 1000, to: 2000, bucketMs: 5000, extra: true },
+      { action: 'remote-engine-series', from: 1000, to: 2000, bucketMs: 5000, hostId: '' },
+      { action: 'remote-engine-series', from: 1000, to: 2000, bucketMs: 5000, hostId: 42 },
+      { action: 'remote-engine-series', from: 1000, to: 2000, bucketMs: 5000, hostId: 'x'.repeat(257) },
+      { action: 'remote-engine-series', from: 1000, to: 2000, bucketMs: 5000, hostId: 'host-1', extra: 1 },
+      { action: 'remote-engine-series', from: 1000.5, to: 2000, bucketMs: 5000 },
+      { action: 'remote-engine-series', from: '1000', to: 2000, bucketMs: 5000 },
+      { action: 'remote-engine-series', from: 1000, to: 2000, bucketMs: 0 },
+      { action: 'remote-engine-series', from: 1000, to: 2000, bucketMs: -5000 },
+      { action: 'remote-engine-series', from: 3000, to: 2000, bucketMs: 5000 },
+      { action: 'remote-engine-series', from: Number.NaN, to: 2000, bucketMs: 5000 },
+    ];
+    for (const request of invalidRequests) {
+      expect(readRemoteCallMessage({ type: REMOTE_CALL_MESSAGE, id: 'bad', request })).toBe('invalid');
+    }
+
+    // Valid telemetry IPC calls dispatch through broker and return replies cleanly.
+    const calls: unknown[] = [];
+    const h = createHarness({
+      remoteCall: async (request) => {
+        calls.push(request);
+        return { ok: true, status: 200, body: { echoed: request } };
+      },
+    });
+    const broker = createControlPanelBroker(h.deps);
+    broker.attach(renderer());
+
+    h.spawns[0].say({
+      type: REMOTE_CALL_MESSAGE,
+      id: 'rl1',
+      request: { action: 'remote-engine-live', hostId: 'host-studio-1' },
+    });
+    h.spawns[0].say({
+      type: REMOTE_CALL_MESSAGE,
+      id: 'rs1',
+      request: { action: 'remote-engine-series', from: 1_000, to: 61_000, bucketMs: 5_000, hostId: 'host-studio-1' },
+    });
+    h.spawns[0].say({
+      type: REMOTE_CALL_MESSAGE,
+      id: 'rs-bad',
+      request: { action: 'remote-engine-series', from: 61_000, to: 1_000, bucketMs: 5_000 },
+    });
+    await flush();
+
+    expect(calls).toEqual([
+      { action: 'remote-engine-live', hostId: 'host-studio-1' },
+      { action: 'remote-engine-series', from: 1_000, to: 61_000, bucketMs: 5_000, hostId: 'host-studio-1' },
+    ]);
+    expect(h.spawns[0].remoteReplies).toHaveLength(2);
+    expect(h.events.filter((e) => e.type === 'remote-call-message-ignored')).toHaveLength(1);
   });
 });
 

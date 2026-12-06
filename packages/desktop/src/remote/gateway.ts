@@ -6,6 +6,8 @@
  * - `GET  /remote/info`  — public PQ-bound host identity & capabilities
  * - `POST /remote/pair`  — single-use PIN exchange for a scoped device token
  * - `GET  /remote/ping`  — authenticated health/scope/engine status check
+ * - `GET  /remote/engine/live` — authenticated read-only host engine live telemetry
+ * - `GET  /remote/engine/series` — authenticated read-only host engine telemetry series
  * - `*    /v1/*`, `/health`, `/v1/health` — authenticated streaming HTTP/SSE
  *   proxy to the local inference sidecar (swapping auth to sidecar token)
  * - `WS   /remote/rpc`   — authenticated control-panel `RpcPort` bridge over
@@ -48,6 +50,9 @@ const MAX_CLIENT_INFO_BYTES = 64 * 1024;
 const DEFAULT_CLIENT_MAX_RESPONSE_BYTES = 1024 * 1024;
 const DEFAULT_CLIENT_TIMEOUT_MS = 10_000;
 const SERVER_HEADERS_TIMEOUT_MS = 30_000;
+const MAX_ENGINE_SERIES_BUCKETS = 2000;
+const MAX_CONCURRENT_ENGINE_TELEMETRY = 8;
+const INTEGER_QUERY_RE = /^-?\d+$/;
 
 const HOP_BY_HOP_HEADERS = new Set([
   'connection',
@@ -115,6 +120,8 @@ export interface RemoteGatewayOptions {
   host?: string;
   getInferenceTarget: () => InferenceTarget | null;
   openControlPort?: () => Promise<RpcPort | null>;
+  getEngineLive?: () => Promise<unknown>;
+  getEngineSeries?: (query: { from: number; to: number; bucketMs: number }) => Promise<unknown>;
   onConnectionsChange?: (connectedDeviceIds: ReadonlySet<string>, count: number) => void;
   wsOptions?: WsOptions;
 }
@@ -370,6 +377,34 @@ function isInferenceProxyPath(pathname: string): boolean {
   return pathname === '/health' || pathname === '/v1/health' || pathname === '/v1' || pathname.startsWith('/v1/');
 }
 
+function parseStrictQueryInt(searchParams: URLSearchParams, name: string): number | null {
+  const values = searchParams.getAll(name);
+  if (values.length !== 1) return null;
+  const raw = values[0]!;
+  if (!INTEGER_QUERY_RE.test(raw)) return null;
+  const parsed = Number(raw);
+  if (!Number.isSafeInteger(parsed)) return null;
+  return parsed;
+}
+
+function sanitizeEngineLivePayload(payload: Record<string, unknown>): Record<string, unknown> {
+  const sanitized: Record<string, unknown> = {
+    ...payload,
+    supervisor: null,
+  };
+  if (Array.isArray(payload.processes)) {
+    sanitized.processes = payload.processes.map((proc) => {
+      if (!isRecord(proc)) return proc;
+      if (!Array.isArray(proc.turns)) return { ...proc };
+      return {
+        ...proc,
+        turns: proc.turns.map((turn) => (isRecord(turn) ? { ...turn, clientSession: null } : turn)),
+      };
+    });
+  }
+  return sanitized;
+}
+
 function formatHostHeader(host: string, port: number): string {
   const formattedHost = host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
   return port === 443 ? formattedHost : `${formattedHost}:${String(port)}`;
@@ -429,6 +464,7 @@ export function createRemoteGateway(opts: RemoteGatewayOptions): RemoteGateway {
   let boundFamily: GatewayBoundFamily | null = null;
   let started = false;
   let stopping = false;
+  let activeEngineTelemetryCalls = 0;
 
   const notifyConnectionsChange = (): void => {
     if (opts.onConnectionsChange === undefined) return;
@@ -574,6 +610,158 @@ export function createRemoteGateway(opts: RemoteGatewayOptions): RemoteGateway {
       engineRunning: getInferenceTarget() !== null,
     };
     sendJson(res, 200, payload);
+  };
+
+  const handleEngineLiveRequest = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
+    if ((req.method ?? 'GET').toUpperCase() !== 'GET') {
+      sendJson(res, 405, { error: { type: 'method_not_allowed', message: 'Method not allowed.' } });
+      return;
+    }
+    if (getMode() === 'off') {
+      sendJson(res, 403, { error: { type: 'sharing_disabled', message: 'Remote access is disabled on this host.' } });
+      return;
+    }
+    const token = extractDeviceToken(req.headers);
+    const device = token !== null ? store.authenticateDevice(token) : null;
+    if (device === null) {
+      sendJson(res, 401, { error: { type: 'unauthorized', message: 'Valid paired device token is required.' } });
+      return;
+    }
+
+    const fetchLive = opts.getEngineLive;
+    if (fetchLive === undefined) {
+      sendJson(res, 503, {
+        error: { type: 'telemetry_unavailable', message: 'Host engine telemetry is unavailable.' },
+      });
+      return;
+    }
+
+    if (activeEngineTelemetryCalls >= MAX_CONCURRENT_ENGINE_TELEMETRY) {
+      sendJson(res, 429, {
+        error: { type: 'rate_limited', message: 'Too many concurrent engine telemetry requests.' },
+      });
+      return;
+    }
+
+    activeEngineTelemetryCalls += 1;
+    let live: unknown;
+    try {
+      live = await fetchLive();
+    } finally {
+      activeEngineTelemetryCalls -= 1;
+    }
+    if (res.writableEnded || res.destroyed) return;
+    if (getMode() === 'off') {
+      sendJson(res, 403, { error: { type: 'sharing_disabled', message: 'Remote access is disabled on this host.' } });
+      return;
+    }
+    if (store.authenticateDevice(token!) === null) {
+      sendJson(res, 401, { error: { type: 'unauthorized', message: 'Valid paired device token is required.' } });
+      return;
+    }
+    if (live === null || live === undefined) {
+      sendJson(res, 503, {
+        error: { type: 'telemetry_unavailable', message: 'Host engine telemetry is unavailable.' },
+      });
+      return;
+    }
+    if (!isRecord(live)) {
+      sendJson(res, 502, {
+        error: { type: 'upstream_error', message: 'Invalid host engine telemetry response.' },
+      });
+      return;
+    }
+
+    sendJson(res, 200, sanitizeEngineLivePayload(live));
+  };
+
+  const handleEngineSeriesRequest = async (
+    req: IncomingMessage,
+    res: ServerResponse,
+    parsedUrl: URL,
+  ): Promise<void> => {
+    if ((req.method ?? 'GET').toUpperCase() !== 'GET') {
+      sendJson(res, 405, { error: { type: 'method_not_allowed', message: 'Method not allowed.' } });
+      return;
+    }
+    if (getMode() === 'off') {
+      sendJson(res, 403, { error: { type: 'sharing_disabled', message: 'Remote access is disabled on this host.' } });
+      return;
+    }
+    const token = extractDeviceToken(req.headers);
+    const device = token !== null ? store.authenticateDevice(token) : null;
+    if (device === null) {
+      sendJson(res, 401, { error: { type: 'unauthorized', message: 'Valid paired device token is required.' } });
+      return;
+    }
+
+    const from = parseStrictQueryInt(parsedUrl.searchParams, 'from');
+    const to = parseStrictQueryInt(parsedUrl.searchParams, 'to');
+    const bucketMs = parseStrictQueryInt(parsedUrl.searchParams, 'bucketMs');
+    if (
+      from === null ||
+      to === null ||
+      bucketMs === null ||
+      from < 0 ||
+      to < 0 ||
+      bucketMs < 1 ||
+      from > to ||
+      (to - from) / bucketMs > MAX_ENGINE_SERIES_BUCKETS
+    ) {
+      sendJson(res, 400, {
+        error: {
+          type: 'invalid_request',
+          message: 'Query params "from", "to", and "bucketMs" must be valid integers within the 2000-bucket limit.',
+        },
+      });
+      return;
+    }
+
+    const fetchSeries = opts.getEngineSeries;
+    if (fetchSeries === undefined) {
+      sendJson(res, 503, {
+        error: { type: 'telemetry_unavailable', message: 'Host engine telemetry series is unavailable.' },
+      });
+      return;
+    }
+
+    if (activeEngineTelemetryCalls >= MAX_CONCURRENT_ENGINE_TELEMETRY) {
+      sendJson(res, 429, {
+        error: { type: 'rate_limited', message: 'Too many concurrent engine telemetry requests.' },
+      });
+      return;
+    }
+
+    activeEngineTelemetryCalls += 1;
+    let series: unknown;
+    try {
+      series = await fetchSeries({ from, to, bucketMs });
+    } finally {
+      activeEngineTelemetryCalls -= 1;
+    }
+    if (res.writableEnded || res.destroyed) return;
+    if (getMode() === 'off') {
+      sendJson(res, 403, { error: { type: 'sharing_disabled', message: 'Remote access is disabled on this host.' } });
+      return;
+    }
+    if (store.authenticateDevice(token!) === null) {
+      sendJson(res, 401, { error: { type: 'unauthorized', message: 'Valid paired device token is required.' } });
+      return;
+    }
+    if (series === null || series === undefined) {
+      sendJson(res, 503, {
+        error: { type: 'telemetry_unavailable', message: 'Host engine telemetry series is unavailable.' },
+      });
+      return;
+    }
+    if (!isRecord(series)) {
+      sendJson(res, 502, {
+        error: { type: 'upstream_error', message: 'Invalid host engine series response.' },
+      });
+      return;
+    }
+
+    sendJson(res, 200, series);
   };
 
   const handleInferenceProxy = (req: IncomingMessage, res: ServerResponse, parsedUrl: URL): void => {
@@ -787,6 +975,26 @@ export function createRemoteGateway(opts: RemoteGatewayOptions): RemoteGateway {
     }
     if (pathname === '/remote/ping') {
       handlePingRequest(req, res);
+      return;
+    }
+    if (pathname === '/remote/engine/live') {
+      void handleEngineLiveRequest(req, res).catch(() => {
+        if (!res.headersSent && !res.destroyed) {
+          sendJson(res, 502, {
+            error: { type: 'upstream_error', message: 'Failed to read host engine telemetry.' },
+          });
+        }
+      });
+      return;
+    }
+    if (pathname === '/remote/engine/series') {
+      void handleEngineSeriesRequest(req, res, parsedUrl).catch(() => {
+        if (!res.headersSent && !res.destroyed) {
+          sendJson(res, 502, {
+            error: { type: 'upstream_error', message: 'Failed to read host engine series.' },
+          });
+        }
+      });
       return;
     }
     if (isInferenceProxyPath(pathname)) {

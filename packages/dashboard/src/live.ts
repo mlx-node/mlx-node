@@ -678,6 +678,8 @@ export interface LiveWatcherOptions {
   supervisorPath: string;
   /** Run one ingest; resolves with what it wrote. */
   ingest: () => Promise<IngestSummary>;
+  /** Optional external telemetry source (e.g. a remote engine); returning null falls through to local files. */
+  readExternal?: () => Promise<RuntimeLive | null>;
   now?: () => number;
   isAlive?: (pid: number) => boolean;
   pollMs?: number;
@@ -687,8 +689,12 @@ export interface LiveWatcher {
   subscribe(listener: (event: LiveEvent) => void): () => void;
   /** One read outside the loop, for `GET /api/runtime/live`. */
   readNow(): Promise<RuntimeLive>;
+  /** One local-only read (ignores `readExternal` and does not touch external cache). */
+  readLocalNow(): Promise<RuntimeLive>;
   /** Report an ingest run by someone else (the periodic rescan). */
   notifyIngested(summary: IngestSummary): void;
+  /** Drop cached telemetry and re-poll immediately when the live source changes. */
+  invalidate(): void;
   close(): void;
 }
 
@@ -710,10 +716,14 @@ export function createLiveWatcher(opts: LiveWatcherOptions): LiveWatcher {
   let closed = false;
   let timer: ReturnType<typeof setTimeout> | null = null;
   let ticking = false;
+  let rescheduleImmediately = false;
+  let sourceGen = 0;
   let latest: RuntimeLive | null = null;
+  let latestReceivedAt = 0;
   let latestKey: string | null = null;
   let lastSum: number | null = null;
-  let lastProcs: string | null = null;
+  let lastProcs = '';
+  let lastPoolStamp = '';
 
   let version = 0;
   let ingestRunning = false;
@@ -731,12 +741,16 @@ export function createLiveWatcher(opts: LiveWatcherOptions): LiveWatcher {
     }
   };
 
+  const emitData = (traces: boolean, runtime: boolean): void => {
+    version += 1;
+    emit({ type: 'data', version, traces, runtime });
+  };
+
   const reportIngest = (summary: IngestSummary): void => {
     const traces = summary.traces.records > 0;
     const runtime = summary.runtime.records > 0;
     if (!traces && !runtime) return;
-    version += 1;
-    emit({ type: 'data', version, traces, runtime });
+    emitData(traces, runtime);
   };
 
   const runIngest = (): void => {
@@ -833,7 +847,7 @@ export function createLiveWatcher(opts: LiveWatcherOptions): LiveWatcher {
     return supervisorCache === null ? null : parseSupervisorFile(supervisorCache.raw, isAlive);
   }
 
-  async function collect(): Promise<RuntimeLive> {
+  async function collectLocal(): Promise<RuntimeLive> {
     await readLiveFiles();
     const supervisor = await readSupervisor();
     const at = now();
@@ -859,6 +873,19 @@ export function createLiveWatcher(opts: LiveWatcherOptions): LiveWatcher {
     return { now: at, status: deriveEngineStatus(supervisor, processes), supervisor, processes };
   }
 
+  async function collect(): Promise<{ snapshot: RuntimeLive; external: boolean; gen: number }> {
+    const gen = sourceGen;
+    if (opts.readExternal !== undefined) {
+      const ext = await opts.readExternal();
+      if (ext !== null) return { snapshot: ext, external: true, gen };
+    }
+    return {
+      snapshot: await collectLocal(),
+      external: false,
+      gen,
+    };
+  }
+
   /** Everything that matters to a viewer except the clock. */
   function keyOf(snapshot: RuntimeLive): string {
     return JSON.stringify({
@@ -871,24 +898,48 @@ export function createLiveWatcher(opts: LiveWatcherOptions): LiveWatcher {
   async function tick(): Promise<void> {
     if (ticking || closed) return;
     ticking = true;
+    let stale = false;
     try {
-      const snapshot = await collect();
+      const result = await collect();
       if (closed) return;
+      if (result.gen !== sourceGen) {
+        stale = true;
+        return;
+      }
+      const { snapshot } = result;
       latest = snapshot;
+      latestReceivedAt = now();
       const key = keyOf(snapshot);
       if (key !== latestKey) {
         latestKey = key;
         emit({ type: 'runtime', snapshot });
       }
+      if (closed || result.gen !== sourceGen) {
+        if (result.gen !== sourceGen) stale = true;
+        return;
+      }
       let sum = 0;
       for (const p of snapshot.processes)
         sum += p.counters.ok + p.counters.error + p.counters.cancelled + p.counters.loads;
       const procs = snapshot.processes.map((p) => `${p.pid}:${p.startedAt}:${p.status}`).join(',');
-      if (lastSum !== null && (sum !== lastSum || procs !== lastProcs)) requestIngest();
+      const poolStamp = snapshot.processes
+        .map((p) => p.models.map((m) => `${m.name}:${m.pool?.at ?? 0}`).join(';'))
+        .join(',');
+      if (lastSum !== null) {
+        if (result.external) {
+          if (sum !== lastSum || procs !== lastProcs || poolStamp !== lastPoolStamp) emitData(false, true);
+        } else if (sum !== lastSum || procs !== lastProcs) {
+          requestIngest();
+        }
+      }
       lastSum = sum;
       lastProcs = procs;
+      lastPoolStamp = poolStamp;
     } finally {
       ticking = false;
+      const nextDelay = rescheduleImmediately || stale ? 0 : pollMs;
+      rescheduleImmediately = false;
+      schedule(nextDelay);
     }
   }
 
@@ -896,7 +947,7 @@ export function createLiveWatcher(opts: LiveWatcherOptions): LiveWatcher {
     if (closed || listeners.size === 0 || timer !== null || ticking) return;
     timer = setTimeout(() => {
       timer = null;
-      void tick().finally(() => schedule(pollMs));
+      void tick().catch(() => undefined);
     }, delay);
     timer.unref?.();
   };
@@ -904,6 +955,7 @@ export function createLiveWatcher(opts: LiveWatcherOptions): LiveWatcher {
   const stop = (): void => {
     if (timer !== null) clearTimeout(timer);
     timer = null;
+    rescheduleImmediately = false;
     latestKey = null;
   };
 
@@ -911,7 +963,8 @@ export function createLiveWatcher(opts: LiveWatcherOptions): LiveWatcher {
     subscribe(listener) {
       if (closed) return () => {};
       // `latest` outlives the last unsubscribe; an old one must not be replayed, and the next tick must then emit.
-      if (latest !== null && now() - latest.now <= 2 * pollMs) listener({ type: 'runtime', snapshot: latest });
+      // Compare against local receive time rather than `latest.now`, which may come from a clock-skewed remote host.
+      if (latest !== null && now() - latestReceivedAt <= 2 * pollMs) listener({ type: 'runtime', snapshot: latest });
       else latestKey = null;
       listeners.add(listener);
       schedule(0);
@@ -921,12 +974,40 @@ export function createLiveWatcher(opts: LiveWatcherOptions): LiveWatcher {
       };
     },
     async readNow() {
-      const snapshot = await collect();
-      latest = snapshot;
-      return snapshot;
+      const result = await collect();
+      if (!closed && result.gen === sourceGen) {
+        latest = result.snapshot;
+        latestReceivedAt = now();
+      }
+      return result.snapshot;
+    },
+    readLocalNow() {
+      return collectLocal();
     },
     notifyIngested(summary) {
       if (!closed) reportIngest(summary);
+    },
+    invalidate() {
+      sourceGen += 1;
+      latest = null;
+      latestReceivedAt = 0;
+      latestKey = null;
+      lastSum = null;
+      lastProcs = '';
+      lastPoolStamp = '';
+      if (closed) return;
+      emitData(false, true);
+      if (listeners.size > 0) {
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        if (ticking) {
+          rescheduleImmediately = true;
+        } else {
+          schedule(0);
+        }
+      }
     },
     close() {
       closed = true;

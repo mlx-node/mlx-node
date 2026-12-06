@@ -9,15 +9,17 @@
 
 import { useSyncExternalStore } from 'react';
 
-import { subscribeLive, type Subscription } from './api';
+import { endSharedGets, subscribeLive, type Subscription } from './api';
 import { getConnectionGeneration, getTransportUp, subscribeConnection } from './connection';
-import { recordLiveSnapshot } from './live-history';
+import { clearCache } from './json-cache';
+import { recordLiveSnapshot, resetLiveHistory } from './live-history';
 import type { AppUpdateState, LiveEvent, RemoteState, RuntimeLive } from './types';
 
 let snapshot: RuntimeLive | undefined;
 let appUpdate: AppUpdateState | undefined;
 let remote: RemoteState | null = null;
 let dataVersion = 0;
+let lastEngineSourceKey: string | null = null;
 let remoteListener: ((state: RemoteState | null) => void) | null = null;
 const listeners = new Set<() => void>();
 let subscription: Subscription | null = null;
@@ -34,6 +36,10 @@ function visible(): boolean {
   return typeof document === 'undefined' || document.visibilityState === 'visible';
 }
 
+function engineSourceKey(state: RemoteState): string {
+  return state.active.mode === 'remote-engine' ? `remote-engine:${state.active.hostId ?? ''}` : state.active.mode;
+}
+
 function onEvent(event: LiveEvent): void {
   if (event.type === 'runtime') {
     recordLiveSnapshot(event.snapshot);
@@ -41,6 +47,15 @@ function onEvent(event: LiveEvent): void {
   } else if (event.type === 'app-update') {
     appUpdate = event.state;
   } else if (event.type === 'remote') {
+    const nextKey = engineSourceKey(event.state);
+    if (lastEngineSourceKey !== null && nextKey !== lastEngineSourceKey) {
+      endSharedGets();
+      clearCache();
+      resetLiveHistory();
+      snapshot = undefined;
+      dataVersion += 1;
+    }
+    lastEngineSourceKey = nextKey;
     remote = event.state;
     remoteListener?.(event.state);
   } else {
@@ -60,6 +75,7 @@ function sync(): void {
   if (listeners.size > 0 && !visible()) missedData = true;
   const stale = generation !== boundGeneration || !getTransportUp();
   boundGeneration = generation;
+  if (stale) lastEngineSourceKey = null;
   if (stale && (snapshot !== undefined || appUpdate !== undefined || remote !== null)) {
     snapshot = undefined;
     appUpdate = undefined;

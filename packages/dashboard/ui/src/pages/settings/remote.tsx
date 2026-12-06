@@ -48,8 +48,8 @@ import settingsStyles from './settings.module.css';
 
 const HOST_MODE_OPTIONS: Segment[] = [
   { value: 'off', label: 'Off' },
-  { value: 'inference', label: 'Inference Only' },
-  { value: 'control', label: 'Full Control' },
+  { value: 'inference', label: 'Inference only' },
+  { value: 'control', label: 'Full control' },
 ];
 
 const HOST_MODE_NOTE: Record<HostSharingMode, string> = {
@@ -59,13 +59,13 @@ const HOST_MODE_NOTE: Record<HostSharingMode, string> = {
 };
 
 const PAIR_DIALOG_MODES: Segment[] = [
-  { value: 'code', label: 'Pairing Code' },
-  { value: 'host-pin', label: 'Host & PIN' },
+  { value: 'code', label: 'Pairing code' },
+  { value: 'host-pin', label: 'Host and PIN' },
 ];
 
 const SCOPE_OPTIONS: Segment[] = [
-  { value: 'inference', label: 'Inference Only' },
-  { value: 'control', label: 'Full Control' },
+  { value: 'inference', label: 'Inference only' },
+  { value: 'control', label: 'Full control' },
 ];
 
 function isSixDigitPin(value: string): boolean {
@@ -114,7 +114,7 @@ function formatCountdown(expiresAt: number, now: number): string {
 }
 
 function scopeLabel(scope: RemoteScope): string {
-  return scope === 'control' ? 'Full Control' : 'Engine';
+  return scope === 'control' ? 'Full control' : 'Inference only';
 }
 
 function deviceLine(device: PairedClientDevice): string {
@@ -139,7 +139,7 @@ function savedHostLine(host: SavedRemoteHost, remote: RemoteState): string {
     parts.push('mlx serve');
   }
   if (remote.active.mode !== 'local' && remote.active.hostId === host.hostId) {
-    parts.push(remote.active.mode === 'remote-control' ? 'Active Control' : 'Active Engine');
+    parts.push(remote.active.mode === 'remote-control' ? 'Active control' : 'Active engine');
   }
   return parts.join(' · ');
 }
@@ -157,17 +157,17 @@ function ActivePairingCard({ session, cancelling, onCancel }: PairingCountdownPr
     <div className={styles.activePairingCard}>
       <div className={styles.pinRow}>
         <div className={styles.pinGroup}>
-          <span className={styles.pinLabel}>6-Digit Pairing PIN</span>
+          <span className={styles.pinLabel}>6-digit pairing PIN</span>
           <span className={styles.pinCode} data-pairing-pin="">
             {session.pin}
           </span>
         </div>
         <div className={styles.rowActions}>
           <Badge size="sm" tone="info">
-            {session.scope === 'control' ? 'Full Control' : 'Inference Only'}
+            {session.scope === 'control' ? 'Full control' : 'Inference only'}
           </Badge>
           <Button type="button" variant="ghost" size="sm" loading={cancelling} onClick={onCancel}>
-            Cancel
+            Cancel pairing
           </Button>
         </div>
       </div>
@@ -321,7 +321,7 @@ function PairHostDialog({ prefill, onClose, onPaired }: PairHostDialogProps): Re
 
           {mode === 'code' ? (
             <Input
-              label="Pairing Code"
+              label="Pairing code"
               placeholder="portato-pair-v1:..."
               value={pairingCode}
               autoFocus
@@ -348,7 +348,8 @@ function PairHostDialog({ prefill, onClose, onPaired }: PairHostDialogProps): Re
                 />
               </div>
               <Input
-                label="6-Digit PIN"
+                label="6-digit PIN"
+                description="Click Generate pairing code on the host Mac first."
                 placeholder="123456"
                 inputMode="numeric"
                 maxLength={6}
@@ -356,7 +357,9 @@ function PairHostDialog({ prefill, onClose, onPaired }: PairHostDialogProps): Re
                 onChange={(event) => setPin(event.target.value)}
               />
               <div className={styles.dialogField}>
-                <span className={styles.dialogLabel}>Requested Access</span>
+                <span className={styles.dialogLabel} aria-hidden="true">
+                  Requested access
+                </span>
                 <SegmentedControl
                   label="Requested access"
                   options={SCOPE_OPTIONS}
@@ -368,7 +371,7 @@ function PairHostDialog({ prefill, onClose, onPaired }: PairHostDialogProps): Re
               </div>
               <Input
                 label="Verification code"
-                description="8-character code shown next to the PIN on the host Mac"
+                description="8-character code shown next to the PIN on the host Mac."
                 placeholder="A1B2-C3D4"
                 required
                 aria-required="true"
@@ -467,7 +470,7 @@ function AddManualHostDialog({ open, onClose, onAdded }: AddManualDialogProps): 
       }}
     >
       <DialogContent
-        title="Add mlx serve Server"
+        title="Add mlx serve server"
         description="Connect to a standalone mlx serve endpoint for remote inference."
       >
         <form className={styles.dialogForm} onSubmit={(event) => void handleSubmit(event)}>
@@ -485,7 +488,7 @@ function AddManualHostDialog({ open, onClose, onAdded }: AddManualDialogProps): 
             onChange={(event) => setUrl(event.target.value)}
           />
           <SecretField
-            label="Bearer Token (optional)"
+            label="Bearer token (optional)"
             value={token}
             onValueChange={setToken}
             placeholder="Optional API token"
@@ -502,7 +505,7 @@ function AddManualHostDialog({ open, onClose, onAdded }: AddManualDialogProps): 
               Cancel
             </Button>
             <Button type="submit" variant="primary" size="sm" loading={submitting}>
-              Add Server
+              Add server
             </Button>
           </div>
         </form>
@@ -548,7 +551,7 @@ export function RemoteSection(): ReactElement {
   if (loading && remote === null) {
     return (
       <div className={settingsStyles.body}>
-        <PageSection title="Remote Access">
+        <PageSection title="Remote access">
           <div className={settingsStyles.group}>
             <p className={settingsStyles.status}>
               <Placeholder width="60%" inline />
@@ -562,7 +565,7 @@ export function RemoteSection(): ReactElement {
   if (remote === null) {
     return (
       <div className={settingsStyles.body}>
-        <PageSection title="Remote Access">
+        <PageSection title="Remote access">
           <Alert tone="danger" title="Could not load remote access">
             {error !== undefined ? errMessage(error) : 'Remote access state is unavailable.'}
           </Alert>
@@ -574,7 +577,7 @@ export function RemoteSection(): ReactElement {
   if (!remote.available) {
     return (
       <div className={settingsStyles.body}>
-        <PageSection title="Remote Access">
+        <PageSection title="Remote access">
           <div className={settingsStyles.group}>
             <p className={settingsStyles.status}>Remote access is only available in the Portato desktop app.</p>
           </div>
@@ -587,7 +590,7 @@ export function RemoteSection(): ReactElement {
   const hasConfigEdits = hostNameDraft.trim() !== host.hostName || portDraft !== host.port;
   const effectivePairingScope: RemoteScope = host.mode === 'control' ? pairingScope : 'inference';
   const pairingScopeOptions: Segment[] =
-    host.mode === 'control' ? SCOPE_OPTIONS : [{ value: 'inference', label: 'Inference Only' }];
+    host.mode === 'control' ? SCOPE_OPTIONS : [{ value: 'inference', label: 'Inference only' }];
   const savedById = new Map(remote.savedHosts.map((item) => [item.hostId, item]));
   const boundPort = host.boundPort ?? host.port;
 
@@ -721,14 +724,14 @@ export function RemoteSection(): ReactElement {
             loading={connectBusyKey === 'local:'}
             onClick={() => void handleConnect('local')}
           >
-            Back to This Mac
+            Back to this Mac
           </Button>
         </div>
       ) : null}
 
-      {/* Section 1: Share This Mac (Host Mode) */}
+      {/* Section 1: Share this Mac (host mode) */}
       <PageSection
-        title="Share This Mac"
+        title="Share this Mac"
         description="Let your other Macs use this Mac's engine or control Portato over encrypted post-quantum TLS."
       >
         <div className={styles.stack}>
@@ -736,7 +739,7 @@ export function RemoteSection(): ReactElement {
             <div className={styles.modeBlock}>
               <div className={styles.modeHeader}>
                 <div className={styles.modeHeading}>
-                  <span className={settingsStyles.toggleTitle}>Sharing Mode</span>
+                  <span className={settingsStyles.toggleTitle}>Sharing mode</span>
                   <p className={styles.modeExplain}>{HOST_MODE_NOTE[host.mode]}</p>
                 </div>
                 <SegmentedControl
@@ -754,11 +757,11 @@ export function RemoteSection(): ReactElement {
             </div>
 
             <div className={settingsStyles.row}>
-              <span className={settingsStyles.rowLabel}>Host Identity</span>
+              <span className={settingsStyles.rowLabel}>Host identity</span>
               <div className={settingsStyles.rowControl}>
                 <div className={styles.fieldGrid}>
                   <Input
-                    label="Friendly Name"
+                    label="Friendly name"
                     value={hostNameDraft}
                     disabled={hostBusy}
                     onChange={(event) => {
@@ -803,7 +806,7 @@ export function RemoteSection(): ReactElement {
                       loading={hostBusy}
                       onClick={() => void handleSaveHostConfig()}
                     >
-                      Apply
+                      Save changes
                     </Button>
                   </div>
                 ) : null}
@@ -844,17 +847,17 @@ export function RemoteSection(): ReactElement {
                 <div className={styles.metaGrid}>
                   {host.shortCode.length > 0 ? (
                     <div className={styles.metaLine}>
-                      <span className={styles.metaLabel}>Host Short Code</span>
+                      <span className={styles.metaLabel}>Host short code</span>
                       <span className={styles.monoChips}>
                         <span className={styles.monoValue}>{host.shortCode}</span>
-                        <CopyButton value={host.shortCode} label="Copy short code" iconOnly />
+                        <CopyButton value={host.shortCode} label="Copy host short code" iconOnly />
                       </span>
                     </div>
                   ) : null}
 
                   {host.addresses.length > 0 ? (
                     <div className={styles.metaLine}>
-                      <span className={styles.metaLabel}>LAN Addresses</span>
+                      <span className={styles.metaLabel}>LAN addresses</span>
                       <span className={styles.monoChips}>
                         {host.addresses.map((addr) => {
                           const addrPort = formatHostPort(addr, boundPort);
@@ -883,7 +886,7 @@ export function RemoteSection(): ReactElement {
                 ) : (
                   <div className={styles.pairingHeader}>
                     <div className={styles.modeHeading}>
-                      <span className={settingsStyles.toggleTitle}>Pair a New Device</span>
+                      <span className={settingsStyles.toggleTitle}>Pair a new device</span>
                       <p className={settingsStyles.groupDescription}>
                         Generate a temporary 6-digit PIN and pairing code for another Mac.
                       </p>
@@ -899,12 +902,12 @@ export function RemoteSection(): ReactElement {
                       />
                       <Button
                         type="button"
-                        variant="primary"
+                        variant={hasConfigEdits ? 'secondary' : 'primary'}
                         size="sm"
                         loading={pairingBusy}
                         onClick={() => void handleStartPairing()}
                       >
-                        Pair New Device
+                        Generate pairing code
                       </Button>
                     </div>
                   </div>
@@ -915,7 +918,9 @@ export function RemoteSection(): ReactElement {
 
           <div className={styles.subSection}>
             <div className={styles.subHead}>
-              <h3 className={styles.subTitle}>Paired Devices ({host.devices.length})</h3>
+              <h3 className={styles.subTitle}>
+                Paired devices <span className={styles.subCount}>({host.devices.length})</span>
+              </h3>
             </div>
             {host.devices.length === 0 ? (
               <p className={styles.emptyCard}>No devices paired with this Mac yet.</p>
@@ -939,7 +944,7 @@ export function RemoteSection(): ReactElement {
                         <ConfirmPopover
                           trigger={{ kind: 'button', label: 'Revoke', size: 'sm', variant: 'ghost' }}
                           title={`Revoke ${device.name}?`}
-                          description="This Mac will immediately lose access and must pair again."
+                          description={`${device.name} will lose access immediately and must pair again.`}
                           confirmLabel="Revoke"
                           workingLabel="Revoking…"
                           successLabel="Revoked"
@@ -958,18 +963,18 @@ export function RemoteSection(): ReactElement {
         </div>
       </PageSection>
 
-      {/* Section 2: Connect to Another Mac (Client Mode) */}
+      {/* Section 2: Connect to another Mac (client mode) */}
       <PageSection
-        title="Connect to Another Mac"
+        title="Connect to another Mac"
         description="Discover Macs on your network, pair securely, or connect to an mlx serve server."
         actions={
           <div className={styles.sectionActions}>
             <Button type="button" variant="secondary" size="sm" onClick={() => setPairPrefill({ mode: 'code' })}>
-              Pair Manually…
+              Pair manually
             </Button>
             <Button type="button" variant="secondary" size="sm" onClick={() => setManualOpen(true)}>
               <Plus size={14} strokeWidth={1.75} aria-hidden="true" />
-              Add mlx serve…
+              Add mlx serve
             </Button>
           </div>
         }
@@ -993,8 +998,7 @@ export function RemoteSection(): ReactElement {
 
             {remote.discovered.length === 0 ? (
               <p className={styles.emptyCard}>
-                No Macs found on this network yet. Turn on sharing in Settings → Remote on your Mac Studio, or pair
-                manually.
+                No Macs found on this network yet. Turn on sharing in Remote settings on another Mac, or pair manually.
               </p>
             ) : (
               <ul className={styles.peerList} aria-label="Discovered Macs on LAN">
@@ -1024,7 +1028,12 @@ export function RemoteSection(): ReactElement {
                             ) : null}
                             {peer.capabilities.includes('control') ? (
                               <Badge size="sm" tone="info">
-                                Full Control
+                                Full control
+                              </Badge>
+                            ) : null}
+                            {isActiveHost ? (
+                              <Badge size="sm" tone="success" dot>
+                                Connected
                               </Badge>
                             ) : null}
                             {peer.pairingOpen === true ? (
@@ -1042,7 +1051,7 @@ export function RemoteSection(): ReactElement {
                             <Button
                               type="button"
                               size="sm"
-                              variant={isEngineActive ? 'primary' : 'secondary'}
+                              variant="secondary"
                               disabled={connectBusyKey !== null}
                               loading={
                                 isEngineActive
@@ -1055,13 +1064,13 @@ export function RemoteSection(): ReactElement {
                                   : handleConnect('remote-engine', saved.hostId))
                               }
                             >
-                              {isEngineActive ? 'Disconnect' : 'Use Engine'}
+                              {isEngineActive ? 'Disconnect' : 'Use engine'}
                             </Button>
                             {saved.scope === 'control' ? (
                               <Button
                                 type="button"
                                 size="sm"
-                                variant={isControlActive ? 'primary' : 'secondary'}
+                                variant="secondary"
                                 disabled={connectBusyKey !== null}
                                 loading={
                                   isControlActive
@@ -1074,13 +1083,13 @@ export function RemoteSection(): ReactElement {
                                     : handleConnect('remote-control', saved.hostId))
                                 }
                               >
-                                {isControlActive ? 'Disconnect' : 'Remote Control'}
+                                {isControlActive ? 'Disconnect' : 'Remote control'}
                               </Button>
                             ) : null}
                           </>
                         ) : (
                           <Button type="button" size="sm" variant="secondary" onClick={() => openPeerPairDialog(peer)}>
-                            Pair…
+                            Pair
                           </Button>
                         )}
                       </div>
@@ -1091,10 +1100,12 @@ export function RemoteSection(): ReactElement {
             )}
           </div>
 
-          {/* Saved Hosts */}
+          {/* Saved hosts */}
           <div className={styles.subSection}>
             <div className={styles.subHead}>
-              <h3 className={styles.subTitle}>Saved Hosts ({remote.savedHosts.length})</h3>
+              <h3 className={styles.subTitle}>
+                Saved hosts <span className={styles.subCount}>({remote.savedHosts.length})</span>
+              </h3>
             </div>
 
             {remote.savedHosts.length === 0 ? (
@@ -1124,13 +1135,20 @@ export function RemoteSection(): ReactElement {
                       open={false}
                       action={
                         <span className={styles.rowActions}>
+                          {isActiveHost ? (
+                            <LiveDot
+                              tone="success"
+                              size={6}
+                              label={isControlActive ? 'Remote control active' : 'Remote engine active'}
+                            />
+                          ) : null}
                           <Badge size="sm" tone={savedHost.kind === 'portato' ? 'info' : 'neutral'}>
                             {savedHost.kind === 'portato' ? scopeLabel(savedHost.scope) : 'mlx serve'}
                           </Badge>
                           <Button
                             type="button"
                             size="sm"
-                            variant={isEngineActive ? 'primary' : 'secondary'}
+                            variant="secondary"
                             disabled={connectBusyKey !== null}
                             loading={
                               isEngineActive
@@ -1143,13 +1161,13 @@ export function RemoteSection(): ReactElement {
                                 : handleConnect('remote-engine', savedHost.hostId))
                             }
                           >
-                            {isEngineActive ? 'Disconnect' : 'Use Engine'}
+                            {isEngineActive ? 'Disconnect' : 'Use engine'}
                           </Button>
                           {savedHost.kind === 'portato' && savedHost.scope === 'control' ? (
                             <Button
                               type="button"
                               size="sm"
-                              variant={isControlActive ? 'primary' : 'secondary'}
+                              variant="secondary"
                               disabled={connectBusyKey !== null}
                               loading={
                                 isControlActive
@@ -1162,13 +1180,13 @@ export function RemoteSection(): ReactElement {
                                   : handleConnect('remote-control', savedHost.hostId))
                               }
                             >
-                              {isControlActive ? 'Disconnect' : 'Remote Control'}
+                              {isControlActive ? 'Disconnect' : 'Remote control'}
                             </Button>
                           ) : null}
                           <ConfirmPopover
                             trigger={{ kind: 'button', label: 'Forget', size: 'sm', variant: 'ghost' }}
                             title={`Forget ${savedHost.name}?`}
-                            description="Saved credentials for this host will be removed from this Mac."
+                            description={`Saved credentials for ${savedHost.name} will be removed from this Mac.`}
                             confirmLabel="Forget"
                             workingLabel="Forgetting…"
                             successLabel="Forgotten"

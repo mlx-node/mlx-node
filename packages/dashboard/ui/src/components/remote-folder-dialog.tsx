@@ -177,7 +177,7 @@ export function RemoteFolderDialog(): ReactElement {
                 className={styles.pathInput}
                 aria-label="Folder path"
                 value={pathInput}
-                placeholder="/Users/..."
+                placeholder="~/projects"
                 spellCheck={false}
                 autoComplete="off"
                 onChange={(event) => setPathInput(event.target.value)}
@@ -200,7 +200,12 @@ export function RemoteFolderDialog(): ReactElement {
           ) : null}
 
           <div className={styles.listFrame}>
-            <div className={styles.listViewport} role="region" aria-label="Remote folders">
+            <div
+              className={styles.listViewport}
+              role="region"
+              aria-label="Remote folders"
+              aria-busy={loading || undefined}
+            >
               {loading && listing === null ? (
                 <div className={styles.stateRow} role="status">
                   <MorphLoader size={14} status="loading" />
@@ -250,7 +255,7 @@ export function RemoteFolderDialog(): ReactElement {
                   if (listing !== null) settle(listing.path);
                 }}
               >
-                Select Folder
+                Choose folder
               </Button>
             </div>
           </div>

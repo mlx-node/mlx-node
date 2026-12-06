@@ -39,7 +39,6 @@ function statusDotTone(status: RemoteConnectionStatus): LiveDotProps['tone'] {
 function pillSummary(remote: RemoteState): {
   label: string;
   tone: LiveDotProps['tone'];
-  infoDot: boolean;
   pulse: boolean;
   dotLabel: string;
   isRemote: boolean;
@@ -50,7 +49,6 @@ function pillSummary(remote: RemoteState): {
     return {
       label: `${name} · Remote`,
       tone: statusDotTone(active.status),
-      infoDot: false,
       pulse: active.status === 'connected' || active.status === 'connecting' || active.status === 'reconnecting',
       dotLabel: `Remote control ${active.status}`,
       isRemote: true,
@@ -61,7 +59,6 @@ function pillSummary(remote: RemoteState): {
     return {
       label: `${name} · Engine`,
       tone: statusDotTone(active.status),
-      infoDot: false,
       pulse: active.status === 'connected' || active.status === 'connecting' || active.status === 'reconnecting',
       dotLabel: `Remote engine ${active.status}`,
       isRemote: true,
@@ -71,7 +68,6 @@ function pillSummary(remote: RemoteState): {
     return {
       label: 'This Mac · Sharing',
       tone: 'accent',
-      infoDot: true,
       pulse: false,
       dotLabel: 'Sharing this Mac',
       isRemote: false,
@@ -80,7 +76,6 @@ function pillSummary(remote: RemoteState): {
   return {
     label: 'This Mac',
     tone: 'neutral',
-    infoDot: false,
     pulse: false,
     dotLabel: 'This Mac',
     isRemote: false,
@@ -91,11 +86,11 @@ function headerLabel(remote: RemoteState): { title: string; subtitle: string } {
   const { active, host } = remote;
   if (active.mode === 'remote-control') {
     const name = active.hostName ?? active.hostAddress ?? 'Remote Mac';
-    return { title: name, subtitle: `Remote Control · ${active.status}` };
+    return { title: name, subtitle: `Remote control · ${active.status}` };
   }
   if (active.mode === 'remote-engine') {
     const name = active.hostName ?? active.hostAddress ?? 'Remote Mac';
-    return { title: name, subtitle: `Remote Engine · ${active.status}` };
+    return { title: name, subtitle: `Remote engine · ${active.status}` };
   }
   const port = host.boundPort ?? host.port;
   return {
@@ -156,13 +151,7 @@ function HostSwitcherView({ remote, pathname, search, navigate, onRefresh }: Hos
           data-remote={summary.isRemote ? '' : undefined}
           aria-label={`Host: ${summary.label}`}
         >
-          <LiveDot
-            tone={summary.tone}
-            pulse={summary.pulse}
-            size={6}
-            label={summary.dotLabel}
-            className={summary.infoDot ? styles.infoDot : undefined}
-          />
+          <LiveDot tone={summary.tone} pulse={summary.pulse} size={6} label={summary.dotLabel} />
           <span className={styles.triggerLabel}>{summary.label}</span>
           <ChevronDown size={12} strokeWidth={1.75} className={styles.chevron} aria-hidden="true" />
         </button>
@@ -204,7 +193,7 @@ function HostSwitcherView({ remote, pathname, search, navigate, onRefresh }: Hos
 
           {remote.savedHosts.length > 0 ? (
             <div className={styles.section}>
-              <p className={styles.sectionLabel}>Saved Hosts</p>
+              <p className={styles.sectionLabel}>Saved hosts</p>
               <ul className={styles.list}>
                 {remote.savedHosts.map((host) => {
                   const isActiveHost = remote.active.mode !== 'local' && remote.active.hostId === host.hostId;
@@ -232,7 +221,7 @@ function HostSwitcherView({ remote, pathname, search, navigate, onRefresh }: Hos
                           variant={isEngineActive ? 'primary' : 'secondary'}
                           disabled={busyKey !== null || isEngineActive}
                           loading={busyKey === `remote-engine:${host.hostId}`}
-                          aria-label={`Use Engine on ${host.name}`}
+                          aria-label={`Use engine on ${host.name}`}
                           onClick={() => void switchTarget('remote-engine', host.hostId)}
                         >
                           Engine
@@ -244,7 +233,7 @@ function HostSwitcherView({ remote, pathname, search, navigate, onRefresh }: Hos
                             variant={isControlActive ? 'primary' : 'secondary'}
                             disabled={busyKey !== null || isControlActive}
                             loading={busyKey === `remote-control:${host.hostId}`}
-                            aria-label={`Remote Control ${host.name}`}
+                            aria-label={`Remote control ${host.name}`}
                             onClick={() => void switchTarget('remote-control', host.hostId)}
                           >
                             Control
@@ -262,28 +251,30 @@ function HostSwitcherView({ remote, pathname, search, navigate, onRefresh }: Hos
             <div className={styles.section}>
               <p className={styles.sectionLabel}>Discovered on LAN</p>
               <ul className={styles.list}>
-                {unpairedPeers.map((peer) => (
-                  <li key={peer.hostId} className={styles.hostRow}>
-                    <Radio size={15} strokeWidth={1.75} className={styles.rowIcon} aria-hidden="true" />
-                    <span className={styles.rowText}>
-                      <span className={styles.rowName}>{peer.name}</span>
-                      <span className={styles.rowSub}>
-                        {peer.addresses[0] !== undefined
-                          ? formatHostPort(peer.addresses[0], peer.port)
-                          : `:${peer.port}`}
+                {unpairedPeers.map((peer) => {
+                  const addr =
+                    peer.addresses[0] !== undefined ? formatHostPort(peer.addresses[0], peer.port) : `:${peer.port}`;
+                  return (
+                    <li key={peer.hostId} className={styles.hostRow}>
+                      <Radio size={15} strokeWidth={1.75} className={styles.rowIcon} aria-hidden="true" />
+                      <span className={styles.rowText}>
+                        <span className={styles.rowName}>{peer.name}</span>
+                        <span className={styles.rowSub}>
+                          {peer.pairingOpen === true ? `${addr} · Pairing open` : addr}
+                        </span>
                       </span>
-                    </span>
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="ghost"
-                      aria-label={`Pair with ${peer.name}`}
-                      onClick={openRemoteSettings}
-                    >
-                      Pair…
-                    </Button>
-                  </li>
-                ))}
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        aria-label={`Pair with ${peer.name}`}
+                        onClick={openRemoteSettings}
+                      >
+                        Pair
+                      </Button>
+                    </li>
+                  );
+                })}
               </ul>
             </div>
           ) : null}
@@ -291,7 +282,7 @@ function HostSwitcherView({ remote, pathname, search, navigate, onRefresh }: Hos
           <div className={styles.footer}>
             <button type="button" className={styles.footerButton} onClick={openRemoteSettings}>
               <Settings2 size={14} strokeWidth={1.75} aria-hidden="true" />
-              <span>Remote Access Settings…</span>
+              <span>Remote settings</span>
             </button>
           </div>
         </div>

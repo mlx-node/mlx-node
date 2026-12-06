@@ -160,7 +160,9 @@ export type RemoteActionRequest =
   | { action: 'pair-host'; payload: PairHostRequest }
   | { action: 'add-manual-host'; payload: AddManualServerRequest }
   | { action: 'forget-host'; hostId: string }
-  | { action: 'connect'; payload: ConnectRemoteRequest };
+  | { action: 'connect'; payload: ConnectRemoteRequest }
+  | { action: 'remote-engine-live'; hostId?: string }
+  | { action: 'remote-engine-series'; from: number; to: number; bucketMs: number; hostId?: string };
 
 const HOST_SHARING_MODES: readonly HostSharingMode[] = ['off', 'inference', 'control'];
 const REMOTE_SCOPES: readonly RemoteScope[] = ['inference', 'control'];

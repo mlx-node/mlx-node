@@ -86,6 +86,8 @@ const DEFAULT_PAIR_TIMEOUT_MS = 5_000;
 const MAX_PAIR_BUDGET_MS = 25_000;
 const MAX_PAIR_CANDIDATES = 8;
 const MAX_HOST_NAME_LENGTH = 128;
+const HOST_TELEMETRY_TIMEOUT_MS = 5_000;
+const MAX_ENGINE_SERIES_BUCKETS = 2000;
 
 const STATUS_BY_CODE: Readonly<Record<ApiErrorCode, number>> = {
   E_BAD_REQUEST: 400,
@@ -708,6 +710,185 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
   let connectOpChain: Promise<void> = Promise.resolve();
   let discoveryOpChain: Promise<void> = Promise.resolve();
 
+  interface PendingHostTelemetryCall {
+    resolve: (value: unknown) => void;
+    timer: ReturnType<typeof setTimeout>;
+  }
+
+  let hostTelemetryPort: RpcPort | null = null;
+  let hostTelemetryDetach: (() => void) | null = null;
+  let hostTelemetryPortPromise: Promise<RpcPort | null> | null = null;
+  let hostTelemetryNextId = 1;
+  let hostTelemetryGeneration = 0;
+  const hostTelemetryPending = new Map<number, PendingHostTelemetryCall>();
+
+  const isAllowedHostTelemetryPath = (path: string): boolean => {
+    if (path === '/api/runtime/live') return true;
+    if (!path.startsWith('/api/runtime/series?')) return false;
+    try {
+      const parsed = new URL(path, 'http://localhost');
+      return parsed.origin === 'http://localhost' && parsed.pathname === '/api/runtime/series';
+    } catch {
+      return false;
+    }
+  };
+
+  const drainPendingHostTelemetry = (): void => {
+    for (const [callId, entry] of Array.from(hostTelemetryPending.entries())) {
+      hostTelemetryPending.delete(callId);
+      clearTimeout(entry.timer);
+      entry.resolve(null);
+    }
+  };
+
+  const closeHostTelemetryPort = (): void => {
+    hostTelemetryGeneration += 1;
+    hostTelemetryPortPromise = null;
+    const detach = hostTelemetryDetach;
+    hostTelemetryDetach = null;
+    const port = hostTelemetryPort;
+    hostTelemetryPort = null;
+    drainPendingHostTelemetry();
+    try {
+      detach?.();
+    } catch {
+      // Ignore listener teardown errors.
+    }
+    if (port !== null) {
+      try {
+        port.close();
+      } catch {
+        // Already closed.
+      }
+    }
+  };
+
+  const ensureHostTelemetryPort = (): Promise<RpcPort | null> => {
+    if (disposed || getEffectiveHostMode() === 'off') {
+      return Promise.resolve(null);
+    }
+    if (hostTelemetryPort !== null) {
+      return Promise.resolve(hostTelemetryPort);
+    }
+    if (hostTelemetryPortPromise !== null) {
+      return hostTelemetryPortPromise;
+    }
+
+    const gen = hostTelemetryGeneration;
+    let openPromise: Promise<RpcPort | null> | null = null;
+    openPromise = (async (): Promise<RpcPort | null> => {
+      try {
+        let opened: RpcPort | null;
+        try {
+          opened = await opts.openHostControlPort();
+        } catch {
+          return null;
+        }
+        if (opened === null) return null;
+        if (disposed || gen !== hostTelemetryGeneration || getEffectiveHostMode() === 'off') {
+          try {
+            opened.close();
+          } catch {
+            // Already closed.
+          }
+          return null;
+        }
+
+        hostTelemetryPort = opened;
+        try {
+          hostTelemetryDetach = opened.listen({
+            onMessage(data: unknown): void {
+              if (!isRecord(data) || data.kind !== 'response' || typeof data.id !== 'number') return;
+              const entry = hostTelemetryPending.get(data.id);
+              if (entry === undefined) return;
+              hostTelemetryPending.delete(data.id);
+              clearTimeout(entry.timer);
+              const resp = data.response;
+              if (isRecord(resp) && resp.ok === true) {
+                entry.resolve(resp.body);
+              } else {
+                entry.resolve(null);
+              }
+            },
+            onClose(): void {
+              if (hostTelemetryPort === opened) {
+                hostTelemetryPort = null;
+                const detach = hostTelemetryDetach;
+                hostTelemetryDetach = null;
+                try {
+                  detach?.();
+                } catch {
+                  // Ignore listener teardown errors.
+                }
+                drainPendingHostTelemetry();
+              }
+            },
+          });
+        } catch {
+          if (hostTelemetryPort === opened) {
+            hostTelemetryPort = null;
+          }
+          try {
+            opened.close();
+          } catch {
+            // Already closed.
+          }
+          return null;
+        }
+
+        return hostTelemetryPort === opened ? opened : null;
+      } finally {
+        if (hostTelemetryPortPromise === openPromise) {
+          hostTelemetryPortPromise = null;
+        }
+      }
+    })();
+
+    hostTelemetryPortPromise = openPromise;
+    return openPromise;
+  };
+
+  const requestHostControlApi = async (path: string): Promise<unknown> => {
+    if (!isAllowedHostTelemetryPath(path)) {
+      return null;
+    }
+    const port = await ensureHostTelemetryPort();
+    if (port === null || disposed || hostTelemetryPort !== port) {
+      return null;
+    }
+
+    const id = hostTelemetryNextId++;
+    return await new Promise<unknown>((resolve) => {
+      const timer = setTimeout(() => {
+        const entry = hostTelemetryPending.get(id);
+        if (entry === undefined) return;
+        hostTelemetryPending.delete(id);
+        try {
+          if (hostTelemetryPort === port) {
+            port.postMessage({ kind: 'cancel', id });
+          }
+        } catch {
+          // Best-effort cancellation on timeout.
+        }
+        entry.resolve(null);
+      }, HOST_TELEMETRY_TIMEOUT_MS);
+      timer.unref();
+
+      hostTelemetryPending.set(id, { resolve, timer });
+      try {
+        port.postMessage({ kind: 'call', id, call: { method: 'GET', path } });
+      } catch {
+        const entry = hostTelemetryPending.get(id);
+        if (entry !== undefined) {
+          hostTelemetryPending.delete(id);
+          clearTimeout(entry.timer);
+        }
+        closeHostTelemetryPort();
+        resolve(null);
+      }
+    });
+  };
+
   const HOST_MODE_RANK: Readonly<Record<HostSharingMode, number>> = {
     off: 0,
     inference: 1,
@@ -978,9 +1159,11 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
     const gw = gateway;
     gateway = null;
     hostRunning = false;
+    closeHostTelemetryPort();
     if (gw !== null) {
       await gw.stop().catch(() => {});
     }
+    closeHostTelemetryPort();
     notifyHostSharingChange(false);
   };
 
@@ -1000,6 +1183,15 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
       host: bindHost,
       getInferenceTarget: opts.getInferenceTarget,
       openControlPort: opts.openHostControlPort,
+      getEngineLive: () => requestHostControlApi('/api/runtime/live'),
+      getEngineSeries: ({ from, to, bucketMs }) => {
+        const qs = new URLSearchParams({
+          from: String(from),
+          to: String(to),
+          bucketMs: String(bucketMs),
+        }).toString();
+        return requestHostControlApi(`/api/runtime/series?${qs}`);
+      },
       onConnectionsChange: () => {
         if (gateway === gw) {
           emitState();
@@ -1266,6 +1458,7 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
     activePqGroup = snap.pqGroup;
     activeError = snap.error;
     activeLocalProxyUrl = snap.localUrl;
+    emitState();
 
     if (wasRemoteControl) {
       try {
@@ -2088,6 +2281,97 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
         case 'connect':
           return await enqueueConnectOp(() => handleConnect(request.payload));
 
+        case 'remote-engine-live': {
+          if (activeMode !== 'remote-engine') {
+            return failResponse('E_CONFLICT', 'Remote engine is not active.');
+          }
+          if (request.hostId !== undefined && request.hostId !== activeHostId) {
+            return failResponse('E_CONFLICT', 'Active remote host changed.');
+          }
+          const proxy = engineProxy;
+          const expectedHostId = activeHostId;
+          if (proxy !== null) {
+            const live = await proxy.fetchEngineLive();
+            if (
+              disposed ||
+              activeMode !== 'remote-engine' ||
+              engineProxy !== proxy ||
+              activeHostId !== expectedHostId
+            ) {
+              return failResponse('E_CONFLICT', 'Active remote host changed.');
+            }
+            return okResponse(live);
+          }
+          return okResponse({
+            now: Date.now(),
+            status: activeStatus === 'connecting' ? 'starting' : 'unresponsive',
+            supervisor: null,
+            processes: [],
+          });
+        }
+
+        case 'remote-engine-series': {
+          if (activeMode !== 'remote-engine') {
+            return failResponse('E_CONFLICT', 'Remote engine is not active.');
+          }
+          if (request.hostId !== undefined && request.hostId !== activeHostId) {
+            return failResponse('E_CONFLICT', 'Active remote host changed.');
+          }
+          const { from, to, bucketMs } = request;
+          if (
+            typeof from !== 'number' ||
+            typeof to !== 'number' ||
+            typeof bucketMs !== 'number' ||
+            !Number.isSafeInteger(from) ||
+            !Number.isSafeInteger(to) ||
+            !Number.isSafeInteger(bucketMs) ||
+            from < 0 ||
+            to < 0 ||
+            bucketMs < 1 ||
+            from > to ||
+            (to - from) / bucketMs > MAX_ENGINE_SERIES_BUCKETS
+          ) {
+            return failResponse(
+              'E_BAD_REQUEST',
+              'Fields "from", "to", and "bucketMs" must be valid integers within the 2000-bucket limit.',
+            );
+          }
+          const proxy = engineProxy;
+          const expectedHostId = activeHostId;
+          if (proxy !== null) {
+            try {
+              const series = await proxy.fetchEngineSeries({ from, to, bucketMs });
+              if (
+                disposed ||
+                activeMode !== 'remote-engine' ||
+                engineProxy !== proxy ||
+                activeHostId !== expectedHostId
+              ) {
+                return failResponse('E_CONFLICT', 'Active remote host changed.');
+              }
+              return okResponse(series);
+            } catch (err) {
+              if (
+                disposed ||
+                activeMode !== 'remote-engine' ||
+                engineProxy !== proxy ||
+                activeHostId !== expectedHostId
+              ) {
+                return failResponse('E_CONFLICT', 'Active remote host changed.');
+              }
+              return failResponse('E_UNAVAILABLE', errorMessage(err));
+            }
+          }
+          return okResponse({
+            range: { from, to },
+            bucketMs,
+            points: [],
+            procs: [],
+            loads: [],
+            sched: [],
+          });
+        }
+
         default:
           return failResponse('E_BAD_REQUEST', 'Unknown remote action.');
       }
@@ -2307,6 +2591,7 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
         stopControlBridgeInternal();
         await stopEngineProxyInternal();
         await stopMdnsAdvertiser();
+        closeHostTelemetryPort();
 
         const browser = mdnsBrowser;
         mdnsBrowser = null;
@@ -2321,6 +2606,7 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
         if (gw !== null) {
           await gw.stop().catch(() => {});
         }
+        closeHostTelemetryPort();
 
         notifyHostSharingChange(false);
 

@@ -131,6 +131,8 @@ async function createHostFixture(opts?: {
   pairingTtlMs?: number;
   getInferenceTarget?: () => InferenceTarget | null;
   openControlPort?: () => Promise<ReturnType<typeof bindEventTargetPort> | null>;
+  getEngineLive?: () => Promise<unknown>;
+  getEngineSeries?: (query: { from: number; to: number; bucketMs: number }) => Promise<unknown>;
   onConnectionsChange?: (ids: ReadonlySet<string>, count: number) => void;
 }): Promise<{
   dir: string;
@@ -164,6 +166,8 @@ async function createHostFixture(opts?: {
     host: '127.0.0.1',
     getInferenceTarget: opts?.getInferenceTarget ?? (() => inferenceTarget),
     openControlPort: opts?.openControlPort,
+    getEngineLive: opts?.getEngineLive,
+    getEngineSeries: opts?.getEngineSeries,
     onConnectionsChange: opts?.onConnectionsChange,
     wsOptions: NO_KEEPALIVE,
   });
@@ -1907,5 +1911,498 @@ describe('/remote/rpc control bridge and live device revocation', () => {
       expect(v6Info.hostId).toBe(identity.hostId);
       expect(v6Info.certFingerprint256).toBe(identity.certFingerprint256);
     }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 5. Read-Only Engine Telemetry Endpoints (/remote/engine/live & /series)
+// ---------------------------------------------------------------------------
+
+describe('GET /remote/engine/live and GET /remote/engine/series', () => {
+  it('serves sanitized RuntimeLive to inference-scoped devices, enforces auth/mode/method/PQ TLS, and handles errors', async () => {
+    const rawLive = {
+      now: 1_700_000_010_000,
+      status: 'running',
+      supervisor: {
+        state: 'running',
+        pid: 4321,
+        generation: 2,
+        streak: 0,
+        shortLivedFailures: 0,
+        lastExit: null,
+        healthStatus: 'ok',
+        nativeErrorCount: 0,
+        nativeErrorsCapped: false,
+        lastNativeErrorContext: null,
+        lastNativeErrorAt: null,
+        failureReason: null,
+        writtenAt: 1_700_000_009_000,
+      },
+      processes: [
+        {
+          pid: 4321,
+          startedAt: 1_700_000_000_000,
+          ts: 1_700_000_009_500,
+          intervalMs: 1000,
+          host: 'desktop',
+          version: '0.1.0',
+          port: 8080,
+          status: 'running',
+          ageMs: 500,
+          formFactor: 'desktop',
+          persistPagedCache: true,
+          coldCapture: null,
+          health: 'ok',
+          mem: {
+            active: 4_000_000_000,
+            peak: 5_000_000_000,
+            cache: 512_000_000,
+            wiredLimit: 64_000_000_000,
+            rss: 4_500_000_000,
+          },
+          governor: null,
+          work: { ms: { loading: 0, waiting: 0, prepare: 10, prefill: 100, decode: 500, running: 0 } },
+          rates: { windowMs: 10_000, outputTps: 68.5, prefillTps: 1200 },
+          loading: [],
+          counters: { ok: 12, error: 0, cancelled: 0, outputTokens: 2048, loads: 1, rejected: 0 },
+          models: [],
+          turns: [
+            {
+              traceId: 'trace-1',
+              model: 'qwen3-32b',
+              modelId: 'qwen3-32b',
+              ctxWindow: 32768,
+              startedAt: 1_700_000_009_000,
+              stream: true,
+              dispatch: 'start',
+              phase: 'decode',
+              waitMs: 1,
+              slotMs: 0,
+              slotReason: null,
+              prepareMs: 5,
+              prefillElapsedMs: 40,
+              decodeElapsedMs: 300,
+              promptTokens: 256,
+              cachedTokens: 0,
+              prefillTotal: 256,
+              prefillDone: 256,
+              generatedTokens: 42,
+              clientSession: 'other-client-secret-session-id',
+            },
+          ],
+        },
+      ],
+    };
+
+    let liveResponse: unknown = rawLive;
+    let shouldThrowLive = false;
+
+    const host = await createHostFixture({
+      initialMode: 'inference',
+      getEngineLive: async () => {
+        if (shouldThrowLive) throw new Error('control panel rpc failure');
+        return liveResponse;
+      },
+    });
+
+    // Pair an inference-only device.
+    const session = host.store.startPairing({
+      scope: 'inference',
+      hostId: host.identity.hostId,
+      hostName: 'Mac Studio Host',
+      addresses: ['127.0.0.1'],
+      port: host.port,
+      certFingerprint256: host.identity.certFingerprint256,
+      shortCode: host.identity.shortCode,
+    });
+    const device = await pairWithRemoteHost({
+      host: '127.0.0.1',
+      port: host.port,
+      pin: session.pin,
+      deviceName: 'MacBook Air',
+      scope: 'inference',
+      expectedShortCode: session.shortCode,
+    });
+
+    // 1. Inference-scoped device succeeds and receives sanitized payload (supervisor=null, clientSession=null).
+    const okRes = await requestOverPqTls({
+      host: '127.0.0.1',
+      port: host.port,
+      method: 'GET',
+      path: '/remote/engine/live',
+      headers: { Authorization: `Bearer ${device.deviceToken}` },
+      expectedFingerprint256: host.identity.certFingerprint256,
+    });
+    expect(okRes.statusCode).toBe(200);
+    const body = JSON.parse(okRes.body.toString('utf8')) as {
+      status: string;
+      supervisor: unknown;
+      processes: Array<{ pid: number; turns: Array<{ traceId: string; clientSession: unknown }> }>;
+    };
+    expect(body.status).toBe('running');
+    expect(body.supervisor).toBeNull();
+    expect(body.processes).toHaveLength(1);
+    expect(body.processes[0]?.pid).toBe(4321);
+    expect(body.processes[0]?.turns[0]?.traceId).toBe('trace-1');
+    expect(body.processes[0]?.turns[0]?.clientSession).toBeNull();
+    // Original object on host must not have been mutated.
+    expect(rawLive.supervisor).not.toBeNull();
+    expect(rawLive.processes[0]?.turns[0]?.clientSession).toBe('other-client-secret-session-id');
+
+    // 2. Unauthenticated or invalid token -> 401.
+    const unauthRes = await requestOverPqTls({
+      host: '127.0.0.1',
+      port: host.port,
+      method: 'GET',
+      path: '/remote/engine/live',
+      expectedFingerprint256: host.identity.certFingerprint256,
+    });
+    expect(unauthRes.statusCode).toBe(401);
+
+    const badTokRes = await requestOverPqTls({
+      host: '127.0.0.1',
+      port: host.port,
+      method: 'GET',
+      path: '/remote/engine/live',
+      headers: { Authorization: 'Bearer invalid-token' },
+      expectedFingerprint256: host.identity.certFingerprint256,
+    });
+    expect(badTokRes.statusCode).toBe(401);
+
+    // 3. POST -> 405 Method Not Allowed.
+    const postRes = await requestOverPqTls({
+      host: '127.0.0.1',
+      port: host.port,
+      method: 'POST',
+      path: '/remote/engine/live',
+      headers: { Authorization: `Bearer ${device.deviceToken}` },
+      expectedFingerprint256: host.identity.certFingerprint256,
+    });
+    expect(postRes.statusCode).toBe(405);
+
+    // 4. mode === 'off' -> 403.
+    host.setMode('off');
+    const offRes = await requestOverPqTls({
+      host: '127.0.0.1',
+      port: host.port,
+      method: 'GET',
+      path: '/remote/engine/live',
+      headers: { Authorization: `Bearer ${device.deviceToken}` },
+      expectedFingerprint256: host.identity.certFingerprint256,
+    });
+    expect(offRes.statusCode).toBe(403);
+    host.setMode('inference');
+
+    // 5. getEngineLive returns null -> 503.
+    liveResponse = null;
+    const nullRes = await requestOverPqTls({
+      host: '127.0.0.1',
+      port: host.port,
+      method: 'GET',
+      path: '/remote/engine/live',
+      headers: { Authorization: `Bearer ${device.deviceToken}` },
+      expectedFingerprint256: host.identity.certFingerprint256,
+    });
+    expect(nullRes.statusCode).toBe(503);
+
+    // 6. getEngineLive throws -> 502 JSON cleanly.
+    shouldThrowLive = true;
+    const errRes = await requestOverPqTls({
+      host: '127.0.0.1',
+      port: host.port,
+      method: 'GET',
+      path: '/remote/engine/live',
+      headers: { Authorization: `Bearer ${device.deviceToken}` },
+      expectedFingerprint256: host.identity.certFingerprint256,
+    });
+    expect(errRes.statusCode).toBe(502);
+
+    // 7. Classical non-PQ TLS client is rejected at TLS handshake.
+    await expect(
+      new Promise<void>((resolve, reject) => {
+        const sock = tls.connect(
+          {
+            host: '127.0.0.1',
+            port: host.port,
+            minVersion: 'TLSv1.3',
+            maxVersion: 'TLSv1.3',
+            ecdhCurve: 'X25519',
+            rejectUnauthorized: false,
+          },
+          () => {
+            sock.destroy();
+            resolve();
+          },
+        );
+        sock.once('error', reject);
+      }),
+    ).rejects.toThrow();
+  });
+
+  it('validates query params on GET /remote/engine/series, works for inference scope, and handles 503/502/405/403/401', async () => {
+    const receivedQueries: Array<{ from: number; to: number; bucketMs: number }> = [];
+    let seriesResult: unknown = {
+      range: { from: 1_700_000_000_000, to: 1_700_000_060_000 },
+      bucketMs: 5_000,
+      points: [],
+      procs: [],
+      loads: [],
+      sched: [],
+    };
+    let shouldThrowSeries = false;
+
+    const host = await createHostFixture({
+      initialMode: 'inference',
+      getEngineSeries: async (query) => {
+        receivedQueries.push(query);
+        if (shouldThrowSeries) throw new Error('series rpc exploded');
+        return seriesResult;
+      },
+    });
+
+    const session = host.store.startPairing({
+      scope: 'inference',
+      hostId: host.identity.hostId,
+      hostName: 'Mac Studio Host',
+      addresses: ['127.0.0.1'],
+      port: host.port,
+      certFingerprint256: host.identity.certFingerprint256,
+      shortCode: host.identity.shortCode,
+    });
+    const device = await pairWithRemoteHost({
+      host: '127.0.0.1',
+      port: host.port,
+      pin: session.pin,
+      deviceName: 'MacBook Air',
+      scope: 'inference',
+      expectedShortCode: session.shortCode,
+    });
+
+    // 1. Valid query forwarded for inference-scoped device.
+    const okRes = await requestOverPqTls({
+      host: '127.0.0.1',
+      port: host.port,
+      method: 'GET',
+      path: '/remote/engine/series?from=1700000000000&to=1700000060000&bucketMs=5000',
+      headers: { Authorization: `Bearer ${device.deviceToken}` },
+      expectedFingerprint256: host.identity.certFingerprint256,
+    });
+    expect(okRes.statusCode).toBe(200);
+    expect(JSON.parse(okRes.body.toString('utf8'))).toEqual(seriesResult);
+    expect(receivedQueries).toEqual([{ from: 1_700_000_000_000, to: 1_700_000_060_000, bucketMs: 5_000 }]);
+
+    // 2. Invalid query parameters -> 400 (never invokes getEngineSeries).
+    const badPaths = [
+      '/remote/engine/series',
+      '/remote/engine/series?from=1000&to=2000',
+      '/remote/engine/series?from=1.5&to=2000&bucketMs=5000',
+      '/remote/engine/series?from=abc&to=2000&bucketMs=5000',
+      '/remote/engine/series?from=-1&to=2000&bucketMs=5000',
+      '/remote/engine/series?from=2000&to=1000&bucketMs=5000',
+      '/remote/engine/series?from=1000&to=2000&bucketMs=0',
+      '/remote/engine/series?from=1000&to=2000&bucketMs=-5000',
+      '/remote/engine/series?from=0&to=10005000&bucketMs=5000', // 2001 buckets > 2000
+      '/remote/engine/series?from=1000&from=1000&to=2000&bucketMs=5000', // duplicate param
+    ];
+    for (const path of badPaths) {
+      const badRes = await requestOverPqTls({
+        host: '127.0.0.1',
+        port: host.port,
+        method: 'GET',
+        path,
+        headers: { Authorization: `Bearer ${device.deviceToken}` },
+        expectedFingerprint256: host.identity.certFingerprint256,
+      });
+      expect(badRes.statusCode, `expected 400 for ${path}`).toBe(400);
+    }
+    expect(receivedQueries).toHaveLength(1);
+
+    // 3. Unauthenticated -> 401, POST -> 405, mode=off -> 403.
+    const unauth = await requestOverPqTls({
+      host: '127.0.0.1',
+      port: host.port,
+      method: 'GET',
+      path: '/remote/engine/series?from=1000&to=2000&bucketMs=5000',
+      expectedFingerprint256: host.identity.certFingerprint256,
+    });
+    expect(unauth.statusCode).toBe(401);
+
+    const postRes = await requestOverPqTls({
+      host: '127.0.0.1',
+      port: host.port,
+      method: 'POST',
+      path: '/remote/engine/series?from=1000&to=2000&bucketMs=5000',
+      headers: { Authorization: `Bearer ${device.deviceToken}` },
+      expectedFingerprint256: host.identity.certFingerprint256,
+    });
+    expect(postRes.statusCode).toBe(405);
+
+    host.setMode('off');
+    const offRes = await requestOverPqTls({
+      host: '127.0.0.1',
+      port: host.port,
+      method: 'GET',
+      path: '/remote/engine/series?from=1000&to=2000&bucketMs=5000',
+      headers: { Authorization: `Bearer ${device.deviceToken}` },
+      expectedFingerprint256: host.identity.certFingerprint256,
+    });
+    expect(offRes.statusCode).toBe(403);
+    host.setMode('inference');
+
+    // 4. Null result -> 503; async throw -> 502.
+    seriesResult = null;
+    const nullRes = await requestOverPqTls({
+      host: '127.0.0.1',
+      port: host.port,
+      method: 'GET',
+      path: '/remote/engine/series?from=1000&to=2000&bucketMs=5000',
+      headers: { Authorization: `Bearer ${device.deviceToken}` },
+      expectedFingerprint256: host.identity.certFingerprint256,
+    });
+    expect(nullRes.statusCode).toBe(503);
+
+    shouldThrowSeries = true;
+    const errRes = await requestOverPqTls({
+      host: '127.0.0.1',
+      port: host.port,
+      method: 'GET',
+      path: '/remote/engine/series?from=1000&to=2000&bucketMs=5000',
+      headers: { Authorization: `Bearer ${device.deviceToken}` },
+      expectedFingerprint256: host.identity.certFingerprint256,
+    });
+    expect(errRes.statusCode).toBe(502);
+  });
+
+  it('caps concurrent engine telemetry calls at 8 and returns 429 rate_limited until slots free up', async () => {
+    const waiters: Array<{ resolve: (val: unknown) => void; reject: (err: Error) => void }> = [];
+    let activeNow = 0;
+    let maxObserved = 0;
+
+    const host = await createHostFixture({
+      initialMode: 'inference',
+      getEngineLive: () =>
+        new Promise((resolve, reject) => {
+          activeNow += 1;
+          maxObserved = Math.max(maxObserved, activeNow);
+          waiters.push({
+            resolve: (val) => {
+              activeNow -= 1;
+              resolve(val);
+            },
+            reject: (err) => {
+              activeNow -= 1;
+              reject(err);
+            },
+          });
+        }),
+      getEngineSeries: () =>
+        new Promise((resolve, reject) => {
+          activeNow += 1;
+          maxObserved = Math.max(maxObserved, activeNow);
+          waiters.push({
+            resolve: (val) => {
+              activeNow -= 1;
+              resolve(val);
+            },
+            reject: (err) => {
+              activeNow -= 1;
+              reject(err);
+            },
+          });
+        }),
+    });
+
+    const session = host.store.startPairing({
+      scope: 'inference',
+      hostId: host.identity.hostId,
+      hostName: 'Mac Studio Host',
+      addresses: ['127.0.0.1'],
+      port: host.port,
+      certFingerprint256: host.identity.certFingerprint256,
+      shortCode: host.identity.shortCode,
+    });
+    const device = await pairWithRemoteHost({
+      host: '127.0.0.1',
+      port: host.port,
+      pin: session.pin,
+      deviceName: 'Flood Client',
+      scope: 'inference',
+      expectedShortCode: session.shortCode,
+    });
+
+    // Launch 8 in-flight calls (4 live + 4 series) filling the cap.
+    const inFlight = Array.from({ length: 8 }, (_, i) =>
+      requestOverPqTls({
+        host: '127.0.0.1',
+        port: host.port,
+        method: 'GET',
+        path: i % 2 === 0 ? '/remote/engine/live' : '/remote/engine/series?from=1000&to=6000&bucketMs=5000',
+        headers: { Authorization: `Bearer ${device.deviceToken}` },
+        expectedFingerprint256: host.identity.certFingerprint256,
+      }),
+    );
+
+    const deadline = Date.now() + 3_000;
+    while (waiters.length < 8 && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    expect(waiters).toHaveLength(8);
+    expect(maxObserved).toBe(8);
+
+    // 9th live and 10th series call must immediately get 429 rate_limited!
+    const [overflowLive, overflowSeries] = await Promise.all([
+      requestOverPqTls({
+        host: '127.0.0.1',
+        port: host.port,
+        method: 'GET',
+        path: '/remote/engine/live',
+        headers: { Authorization: `Bearer ${device.deviceToken}` },
+        expectedFingerprint256: host.identity.certFingerprint256,
+      }),
+      requestOverPqTls({
+        host: '127.0.0.1',
+        port: host.port,
+        method: 'GET',
+        path: '/remote/engine/series?from=1000&to=6000&bucketMs=5000',
+        headers: { Authorization: `Bearer ${device.deviceToken}` },
+        expectedFingerprint256: host.identity.certFingerprint256,
+      }),
+    ]);
+    expect(overflowLive.statusCode).toBe(429);
+    expect(JSON.parse(overflowLive.body.toString('utf8'))).toMatchObject({
+      error: { type: 'rate_limited', message: 'Too many concurrent engine telemetry requests.' },
+    });
+    expect(overflowSeries.statusCode).toBe(429);
+    expect(maxObserved).toBe(8);
+
+    // Reject one waiter (502) and resolve the remaining 7 (200) -> all 8 slots must be released!
+    waiters[0]!.reject(new Error('boom'));
+    for (let i = 1; i < 8; i += 1) {
+      waiters[i]!.resolve(
+        i % 2 === 0
+          ? { now: 1, status: 'stopped', supervisor: null, processes: [] }
+          : { range: { from: 1000, to: 6000 }, bucketMs: 5000, points: [], procs: [], loads: [], sched: [] },
+      );
+    }
+    const settled = await Promise.all(inFlight);
+    expect(settled[0]!.statusCode).toBe(502);
+    expect(settled.slice(1).every((r) => r.statusCode === 200)).toBe(true);
+
+    // After slots free up, a new request succeeds cleanly.
+    const nextPromise = requestOverPqTls({
+      host: '127.0.0.1',
+      port: host.port,
+      method: 'GET',
+      path: '/remote/engine/live',
+      headers: { Authorization: `Bearer ${device.deviceToken}` },
+      expectedFingerprint256: host.identity.certFingerprint256,
+    });
+    const deadline2 = Date.now() + 3_000;
+    while (waiters.length < 9 && Date.now() < deadline2) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    waiters[8]!.resolve({ now: 2, status: 'stopped', supervisor: null, processes: [] });
+    const nextRes = await nextPromise;
+    expect(nextRes.statusCode).toBe(200);
   });
 });

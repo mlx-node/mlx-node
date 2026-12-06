@@ -169,12 +169,25 @@ export function poolSegments(snapshot: SchedSnapshot): {
 }
 
 const HOUR_MS = 3_600_000;
+const MAX_SERIES_BUCKETS = 2_000;
 
 /** The bucket starts of the window a series answered, so a held answer is drawn on its own grid. */
 export function seriesStarts(series: Pick<RuntimeSeries, 'range' | 'bucketMs'>): number[] {
   const starts: number[] = [];
-  if (series.bucketMs <= 0) return starts;
-  for (let t = series.range.from; t < series.range.to; t += series.bucketMs) starts.push(t);
+  const { from, to } = series.range;
+  const { bucketMs } = series;
+  if (
+    !Number.isFinite(from) ||
+    !Number.isFinite(to) ||
+    !Number.isFinite(bucketMs) ||
+    bucketMs <= 0 ||
+    to < from ||
+    from + bucketMs <= from ||
+    (to - from) / bucketMs > MAX_SERIES_BUCKETS
+  ) {
+    return starts;
+  }
+  for (let t = from; t < to && starts.length < MAX_SERIES_BUCKETS; t += bucketMs) starts.push(t);
   return starts;
 }
 

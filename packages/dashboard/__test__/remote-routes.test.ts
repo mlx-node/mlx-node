@@ -8,23 +8,35 @@
  * - `createRemoteScopedRuntime` call restrictions, export `canReveal` masking, and live event filtering
  */
 
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join, parse, resolve } from 'node:path';
 
 import { afterEach, beforeEach, describe, expect, it } from 'vite-plus/test';
 
-import type { EngineAction } from '../src/api/context.js';
+import type { EngineAction, IngestSummary } from '../src/api/context.js';
 import { routeThreadFor } from '../src/api/dispatch.js';
 import { failure, type ApiResponse } from '../src/api/errors.js';
 import { REMOTE_ENGINE_ACTIVE } from '../src/api/handlers/engine.js';
 import { handleRemoteApiCall, NO_REMOTE_CONTROL, type RemoteControlHandler } from '../src/api/handlers/remote.js';
+import type { RuntimeSeries } from '../src/api/handlers/runtime.js';
 import { NO_REVEAL } from '../src/export/types.js';
-import type { LiveEvent } from '../src/live.js';
+import {
+  createLiveWatcher,
+  type LiveEvent,
+  type LiveWatcher,
+  type RuntimeLive,
+  type RuntimeProcessLive,
+} from '../src/live.js';
 import { createRemoteFeed, defaultUnavailableRemoteState } from '../src/remote/feed.js';
 import { listRemoteDirectory } from '../src/remote/fs.js';
 import { createRemoteScopedRuntime } from '../src/remote/scope.js';
-import { isRemoteState, type RemoteActionRequest, type RemoteState } from '../src/remote/types.js';
+import {
+  isRemoteState,
+  type RemoteActionRequest,
+  type RemoteConnectionStatus,
+  type RemoteState,
+} from '../src/remote/types.js';
 import type { RpcRuntime } from '../src/rpc/host.js';
 import { createDashboardRuntime, type ApiCall, type DashboardRuntime } from '../src/runtime.js';
 
@@ -846,5 +858,1118 @@ describe('createRemoteScopedRuntime', () => {
     const scopedMinimal = createRemoteScopedRuntime(minimal);
     expect(scopedMinimal.watchChat).toBeUndefined();
     expect(scopedMinimal.watchSystemOne).toBeUndefined();
+  });
+});
+
+function emptyIngestSummary(): IngestSummary {
+  return {
+    traces: { files: 0, records: 0, pruned: 0, warnings: [] },
+    runtime: { files: 0, records: 0, pruned: 0, warnings: [] },
+  };
+}
+
+function sampleProcessLive(
+  pid: number,
+  nowMs: number,
+  overrides: Partial<RuntimeProcessLive> = {},
+): RuntimeProcessLive {
+  return {
+    pid,
+    startedAt: nowMs - 60_000,
+    ts: nowMs,
+    intervalMs: 1000,
+    host: 'desktop',
+    version: '0.0.21',
+    port: 8765,
+    formFactor: 'desktop',
+    persistPagedCache: true,
+    coldCapture: null,
+    health: 'ok',
+    mem: { active: 1024, peak: 2048, cache: 512, wiredLimit: 8192, rss: 4096 },
+    governor: null,
+    work: { ms: { loading: 1000, waiting: 0, prepare: 10, prefill: 100, decode: 500, running: 0 } },
+    rates: { windowMs: 10_000, outputTps: 50, prefillTps: 1200 },
+    loading: [],
+    counters: { ok: 1, error: 0, cancelled: 0, outputTokens: 100, loads: 1, rejected: 0 },
+    models: [],
+    turns: [],
+    status: 'running',
+    ageMs: 0,
+    ...overrides,
+  };
+}
+
+function sampleRuntimeLive(nowMs: number, pid = 7001, procOverrides: Partial<RuntimeProcessLive> = {}): RuntimeLive {
+  return {
+    now: nowMs,
+    status: 'running',
+    supervisor: null,
+    processes: [sampleProcessLive(pid, nowMs, procOverrides)],
+  };
+}
+
+function writeLocalLiveHeartbeat(
+  runtimeDir: string,
+  pid: number,
+  nowMs: number,
+  procOverrides: Partial<RuntimeProcessLive> = {},
+): void {
+  mkdirSync(runtimeDir, { recursive: true });
+  const proc = sampleProcessLive(pid, nowMs, procOverrides);
+  const { status: _status, ageMs: _ageMs, ...fileFields } = proc;
+  const path = join(runtimeDir, `live-${pid}.json`);
+  writeFileSync(path, JSON.stringify({ v: 3, ...fileFields }));
+  const t = (Date.now() + Math.random() * 1000) / 1000;
+  utimesSync(path, t, t);
+}
+
+function sampleRemoteEngineState(status: RemoteConnectionStatus = 'connected', hostId = 'host-studio-1'): RemoteState {
+  return sampleRemoteState({
+    active: {
+      mode: 'remote-engine',
+      status,
+      hostId,
+      hostName: 'Mac Studio',
+      hostAddress: '192.168.1.42:8443',
+      pqGroup: 'X25519MLKEM768',
+      error: null,
+      localProxyUrl: 'http://127.0.0.1:59001',
+    },
+  });
+}
+
+async function waitFor(check: () => boolean, timeoutMs = 3000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!check()) {
+    if (Date.now() > deadline) throw new Error('timed out waiting');
+    await new Promise((r) => setTimeout(r, 10));
+  }
+}
+
+describe('LiveWatcher external source', () => {
+  let base: string;
+  let runtimeDir: string;
+  let supervisorPath: string;
+  let watcher: LiveWatcher | undefined;
+
+  beforeEach(() => {
+    base = mkdtempSync(join(tmpdir(), 'dash-live-ext-'));
+    runtimeDir = join(base, 'runtime');
+    mkdirSync(runtimeDir, { recursive: true });
+    supervisorPath = join(base, 'supervisor.json');
+  });
+
+  afterEach(() => {
+    watcher?.close();
+    watcher = undefined;
+    rmSync(base, { recursive: true, force: true });
+  });
+
+  it('replays a clock-skewed remote snapshot whose host now is 30s behind local clock', async () => {
+    const localBase = 1_700_000_030_000;
+    let clock = localBase;
+    const skewedSnapshot = sampleRuntimeLive(localBase - 30_000, 8101);
+
+    watcher = createLiveWatcher({
+      runtimeDir,
+      supervisorPath,
+      ingest: async () => emptyIngestSummary(),
+      readExternal: async () => skewedSnapshot,
+      now: () => clock,
+      pollMs: 25,
+    });
+
+    const first: LiveEvent[] = [];
+    const stopFirst = watcher.subscribe((e) => first.push(e));
+    await waitFor(() => first.some((e) => e.type === 'runtime'));
+
+    // Host `now` is 30s behind local `clock`, yet local receive age is only 5ms (<= 2 * pollMs).
+    clock = localBase + 5;
+    const late: LiveEvent[] = [];
+    const stopLate = watcher.subscribe((e) => late.push(e));
+    expect(late).toEqual([{ type: 'runtime', snapshot: skewedSnapshot }]);
+
+    stopFirst();
+    stopLate();
+
+    // Once local receive age exceeds 2 * pollMs after all listeners leave, the stale cache is not replayed.
+    clock = localBase + 10_000;
+    const afterGap: LiveEvent[] = [];
+    const stopAfterGap = watcher.subscribe((e) => afterGap.push(e));
+    expect(afterGap).toEqual([]);
+    await waitFor(() => afterGap.some((e) => e.type === 'runtime'));
+    stopAfterGap();
+  });
+
+  it('discards stale in-flight async reads on invalidate() and re-polls immediately without waiting pollMs', async () => {
+    const t = 1_700_000_000_000;
+    let resolveSlow!: (value: RuntimeLive | null) => void;
+    const slowPromise = new Promise<RuntimeLive | null>((r) => {
+      resolveSlow = r;
+    });
+
+    let callCount = 0;
+    let currentSource: 'host-a' | 'host-b' = 'host-a';
+    const hostASnapshot = sampleRuntimeLive(t, 111);
+    const hostBSnapshot = sampleRuntimeLive(t + 1000, 222);
+
+    watcher = createLiveWatcher({
+      runtimeDir,
+      supervisorPath,
+      ingest: async () => emptyIngestSummary(),
+      readExternal: async () => {
+        callCount += 1;
+        if (currentSource === 'host-a') return slowPromise;
+        return hostBSnapshot;
+      },
+      now: () => t,
+      pollMs: 60_000,
+    });
+
+    const events: LiveEvent[] = [];
+    const stop = watcher.subscribe((e) => events.push(e));
+    await waitFor(() => callCount === 1);
+
+    // Switch source while the first readExternal() is still in flight.
+    currentSource = 'host-b';
+    watcher.invalidate();
+
+    expect(events).toEqual([{ type: 'data', version: 1, traces: false, runtime: true }]);
+
+    // Resolve the stale host-a read: it must be discarded and trigger an immediate re-poll for host-b.
+    resolveSlow(hostASnapshot);
+
+    await waitFor(() => events.some((e) => e.type === 'runtime'));
+    const runtimePids = events
+      .filter((e): e is Extract<LiveEvent, { type: 'runtime' }> => e.type === 'runtime')
+      .map((e) => e.snapshot.processes[0]?.pid);
+    expect(runtimePids).toEqual([222]);
+    expect(callCount).toBe(2);
+    stop();
+
+    // Concurrent readNow() whose generation moved must not poison latest for subsequent subscribers.
+    let resolveStaleReadNow!: (value: RuntimeLive | null) => void;
+    const staleReadNowPromise = new Promise<RuntimeLive | null>((r) => {
+      resolveStaleReadNow = r;
+    });
+    const hostCSnapshot = sampleRuntimeLive(t + 2000, 333);
+    let readNowStage: 'stale' | 'fresh' = 'stale';
+    watcher.close();
+    watcher = createLiveWatcher({
+      runtimeDir,
+      supervisorPath,
+      ingest: async () => emptyIngestSummary(),
+      readExternal: async () => (readNowStage === 'stale' ? staleReadNowPromise : hostCSnapshot),
+      now: () => t,
+      pollMs: 60_000,
+    });
+
+    const pendingRead = watcher.readNow();
+    readNowStage = 'fresh';
+    watcher.invalidate();
+    resolveStaleReadNow(hostASnapshot);
+    expect((await pendingRead).processes[0]?.pid).toBe(111);
+
+    // Because `pendingRead` belonged to the pre-invalidate generation, it was NOT cached into `latest`.
+    const replayCheck: LiveEvent[] = [];
+    const stopReplayCheck = watcher.subscribe((e) => replayCheck.push(e));
+    expect(replayCheck).toEqual([]);
+    await waitFor(() => replayCheck.some((e) => e.type === 'runtime'));
+    expect(replayCheck.find((e) => e.type === 'runtime')).toEqual({ type: 'runtime', snapshot: hostCSnapshot });
+    stopReplayCheck();
+  });
+
+  it('emits { type: "data" } directly when remote counters or processes move without invoking local ingest()', async () => {
+    const t = 1_700_000_000_000;
+    let ingestCalls = 0;
+    let okCount = 1;
+    let includeProcess = true;
+
+    watcher = createLiveWatcher({
+      runtimeDir,
+      supervisorPath,
+      ingest: async () => {
+        ingestCalls += 1;
+        return emptyIngestSummary();
+      },
+      readExternal: async (): Promise<RuntimeLive> => ({
+        now: t,
+        status: includeProcess ? 'running' : 'stopped',
+        supervisor: null,
+        processes: includeProcess
+          ? [
+              sampleProcessLive(9001, t, {
+                counters: { ok: okCount, error: 0, cancelled: 0, outputTokens: okCount * 50, loads: 1, rejected: 0 },
+              }),
+            ]
+          : [],
+      }),
+      now: () => t,
+      pollMs: 10,
+    });
+
+    const events: LiveEvent[] = [];
+    const stop = watcher.subscribe((e) => events.push(e));
+    await waitFor(() => events.some((e) => e.type === 'runtime'));
+    expect(events.filter((e) => e.type === 'data')).toEqual([]);
+    expect(ingestCalls).toBe(0);
+
+    // Remote turn finishes -> counters.ok increments -> emits { type: 'data' } directly, no local ingest.
+    okCount = 2;
+    await waitFor(() => events.filter((e) => e.type === 'data').length === 1);
+    expect(events.filter((e) => e.type === 'data')).toEqual([
+      { type: 'data', version: 1, traces: false, runtime: true },
+    ]);
+    expect(ingestCalls).toBe(0);
+
+    // Remote process exits -> process list changes -> emits another { type: 'data' }, still no local ingest.
+    includeProcess = false;
+    await waitFor(() => events.filter((e) => e.type === 'data').length === 2);
+    expect(events.filter((e) => e.type === 'data')[1]).toEqual({
+      type: 'data',
+      version: 2,
+      traces: false,
+      runtime: true,
+    });
+    expect(ingestCalls).toBe(0);
+    stop();
+  });
+
+  it('emits { type: "data" } when a remote model pool.at timestamp settles without invoking local ingest()', async () => {
+    const t = 1_700_000_000_000;
+    let ingestCalls = 0;
+    let poolAt = t - 5000;
+
+    watcher = createLiveWatcher({
+      runtimeDir,
+      supervisorPath,
+      ingest: async () => {
+        ingestCalls += 1;
+        return emptyIngestSummary();
+      },
+      readExternal: async (): Promise<RuntimeLive> => ({
+        now: t,
+        status: 'running',
+        supervisor: null,
+        processes: [
+          sampleProcessLive(9002, t, {
+            models: [
+              {
+                name: 'Qwen3.6-35B-A3B-4bit',
+                modelType: 'qwen3_5_moe',
+                ctxWindow: 262_144,
+                paged: true,
+                maxConcurrent: 4,
+                loadedAt: t - 30_000,
+                loadMs: 2000,
+                inFlight: 0,
+                queued: 0,
+                queueLimit: 32,
+                pool: { at: poolAt, blockCapacity: 100, allocatedBlocks: 20, freeBlocks: 70, reclaimableBlocks: 10 },
+                experts: null,
+                images: true,
+              },
+            ],
+          }),
+        ],
+      }),
+      now: () => t,
+      pollMs: 10,
+    });
+
+    const events: LiveEvent[] = [];
+    const stop = watcher.subscribe((e) => events.push(e));
+    await waitFor(() => events.some((e) => e.type === 'runtime'));
+    expect(events.filter((e) => e.type === 'data')).toEqual([]);
+    expect(ingestCalls).toBe(0);
+
+    // Idle block-pool settle snapshot moves `pool.at` while counters & process statuses stay unchanged.
+    poolAt = t;
+    await waitFor(() => events.filter((e) => e.type === 'data').length === 1);
+    expect(events.filter((e) => e.type === 'data')).toEqual([
+      { type: 'data', version: 1, traces: false, runtime: true },
+    ]);
+    expect(ingestCalls).toBe(0);
+    stop();
+  });
+
+  it('readLocalNow() reads local heartbeat files directly without calling readExternal or overwriting external cache', async () => {
+    const t = 1_700_000_000_000;
+    writeLocalLiveHeartbeat(runtimeDir, process.pid, t);
+    const externalSnapshot = sampleRuntimeLive(t, 8888);
+    let externalCalls = 0;
+
+    watcher = createLiveWatcher({
+      runtimeDir,
+      supervisorPath,
+      ingest: async () => emptyIngestSummary(),
+      readExternal: async () => {
+        externalCalls += 1;
+        return externalSnapshot;
+      },
+      now: () => t,
+      pollMs: 60_000,
+    });
+
+    // Populate external `latest` cache via readNow().
+    expect((await watcher.readNow()).processes.map((p) => p.pid)).toEqual([8888]);
+    expect(externalCalls).toBe(1);
+
+    // readLocalNow() returns local disk heartbeat without invoking readExternal.
+    const localSnapshot = await watcher.readLocalNow();
+    expect(localSnapshot.processes.map((p) => p.pid)).toEqual([process.pid]);
+    expect(externalCalls).toBe(1);
+
+    // External `latest` cache is preserved for subscribers (not overwritten by readLocalNow()).
+    const replayed: LiveEvent[] = [];
+    const stop = watcher.subscribe((e) => replayed.push(e));
+    expect(replayed).toEqual([{ type: 'runtime', snapshot: externalSnapshot }]);
+    stop();
+  });
+});
+
+describe('remote-engine live telemetry and series routing', () => {
+  let base: string;
+  let runtime: DashboardRuntime | undefined;
+
+  beforeEach(() => {
+    base = mkdtempSync(join(tmpdir(), 'dash-remote-engine-'));
+    mkdirSync(join(base, 'models'), { recursive: true });
+    mkdirSync(join(base, 'traces'), { recursive: true });
+    mkdirSync(join(base, 'runtime'), { recursive: true });
+  });
+
+  afterEach(async () => {
+    await runtime?.close();
+    runtime = undefined;
+    rmSync(base, { recursive: true, force: true });
+  });
+
+  function start(remoteControl?: RemoteControlHandler): DashboardRuntime {
+    runtime = createDashboardRuntime({
+      inProcessWorker: true,
+      dbPath: ':memory:',
+      modelsDir: join(base, 'models'),
+      tracesDir: join(base, 'traces'),
+      runtimeDir: join(base, 'runtime'),
+      supervisorPath: join(base, 'supervisor.json'),
+      agentHome: join(base, 'agent-home'),
+      chat: { tempRoots: [], root: join(base, 'chat'), homeDir: join(base, 'home') },
+      probeHostGpu: async () => undefined,
+      remoteControl,
+    });
+    return runtime;
+  }
+
+  it('routes GET /api/runtime/live and watchLive to remoteControl in remote-engine mode and never falls back to local files on error', async () => {
+    const nowMs = Date.now();
+    writeLocalLiveHeartbeat(join(base, 'runtime'), process.pid, nowMs);
+
+    const remoteSnapshot = sampleRuntimeLive(nowMs - 25_000, 7001);
+    let liveOutcome: 'ok' | 'fail' | 'conflict' | 'malformed' | 'throw' = 'ok';
+    const actions: RemoteActionRequest[] = [];
+
+    const rt = start(async (request): Promise<ApiResponse> => {
+      actions.push(request);
+      if (request.action === 'remote-engine-live') {
+        if (liveOutcome === 'fail') return failure('E_UNAVAILABLE', 'Remote host unreachable');
+        if (liveOutcome === 'conflict') return failure('E_CONFLICT', 'Target host changed');
+        if (liveOutcome === 'malformed') return { ok: true, status: 200, body: { invalid: true } };
+        if (liveOutcome === 'throw') throw new Error('transport disconnected');
+        return { ok: true, status: 200, body: remoteSnapshot };
+      }
+      return { ok: true, status: 200, body: {} };
+    });
+
+    // Local mode initially reads the local heartbeat file.
+    const localLive = await rt.call({ method: 'GET', path: '/api/runtime/live' });
+    expect(localLive.ok).toBe(true);
+    expect(localLive.ok ? (localLive.body as RuntimeLive).processes.map((p) => p.pid) : []).toEqual([process.pid]);
+    expect(actions).toEqual([]);
+
+    // Attach watchLive and switch to remote-engine mode.
+    const watched: LiveEvent[] = [];
+    const stopWatch = rt.watchLive((e) => watched.push(e));
+    await waitFor(() => watched.some((e) => e.type === 'runtime' && e.snapshot.processes[0]?.pid === process.pid));
+
+    expect(rt.setRemoteState(sampleRemoteEngineState('connected'))).toBe(true);
+
+    // watchLive emits { type: 'data' } invalidation + remote snapshot from remoteControl.
+    await waitFor(() => watched.some((e) => e.type === 'runtime' && e.snapshot.processes[0]?.pid === 7001));
+    expect(watched.some((e) => e.type === 'data' && e.runtime)).toBe(true);
+
+    // GET /api/runtime/live also returns the remote engine snapshot and forwards observed hostId.
+    const remoteLive = await rt.call({ method: 'GET', path: '/api/runtime/live' });
+    expect(remoteLive).toEqual({ ok: true, status: 200, body: remoteSnapshot });
+    expect(actions).toContainEqual({ action: 'remote-engine-live', hostId: 'host-studio-1' });
+
+    // On E_CONFLICT (target switched in MAIN ahead of feed update), report 'starting' — never 'unresponsive' or local files.
+    liveOutcome = 'conflict';
+    const conflictLive = await rt.call({ method: 'GET', path: '/api/runtime/live' });
+    expect(conflictLive.ok).toBe(true);
+    expect(conflictLive.ok ? conflictLive.body : null).toMatchObject({
+      status: 'starting',
+      supervisor: null,
+      processes: [],
+    });
+
+    // On remoteControl error, return unresponsive offline snapshot — never leak the local live-<pid>.json!
+    liveOutcome = 'fail';
+    const failLive = await rt.call({ method: 'GET', path: '/api/runtime/live' });
+    expect(failLive.ok).toBe(true);
+    expect(failLive.ok ? failLive.body : null).toMatchObject({
+      status: 'unresponsive',
+      supervisor: null,
+      processes: [],
+    });
+
+    // While active.status === 'connecting', offline snapshot reports 'starting'.
+    expect(rt.setRemoteState(sampleRemoteEngineState('connecting'))).toBe(true);
+    const connectingLive = await rt.call({ method: 'GET', path: '/api/runtime/live' });
+    expect(connectingLive.ok).toBe(true);
+    expect(connectingLive.ok ? connectingLive.body : null).toMatchObject({
+      status: 'starting',
+      supervisor: null,
+      processes: [],
+    });
+
+    // Malformed body or thrown error in remote-engine mode also degrades to unresponsive, never local files.
+    expect(rt.setRemoteState(sampleRemoteEngineState('connected'))).toBe(true);
+    liveOutcome = 'malformed';
+    const malformedLive = await rt.call({ method: 'GET', path: '/api/runtime/live' });
+    expect(malformedLive.ok ? malformedLive.body : null).toMatchObject({
+      status: 'unresponsive',
+      supervisor: null,
+      processes: [],
+    });
+
+    liveOutcome = 'throw';
+    const thrownLive = await rt.call({ method: 'GET', path: '/api/runtime/live' });
+    expect(thrownLive.ok ? thrownLive.body : null).toMatchObject({
+      status: 'unresponsive',
+      supervisor: null,
+      processes: [],
+    });
+
+    stopWatch();
+  });
+
+  it('forwards GET /api/runtime/series to remoteControl in remote-engine mode and rejects invalid query params with 400', async () => {
+    const actions: RemoteActionRequest[] = [];
+    const remoteSeries: RuntimeSeries = {
+      range: { from: 1_000_000, to: 1_060_000 },
+      bucketMs: 5000,
+      points: [],
+      procs: [
+        {
+          procKey: 'remote-studio-7001',
+          pid: 7001,
+          startedAt: 900_000,
+          host: 'desktop',
+          version: '0.0.21',
+          port: 8765,
+          chip: 'Apple M3 Ultra',
+          wiredLimitBytes: 128_000_000_000,
+          totalMemBytes: 192_000_000_000,
+          firstTs: 1_000_000,
+          lastTs: 1_060_000,
+          exitTs: null,
+        },
+      ],
+      loads: [],
+      sched: [],
+    };
+    let failRemoteSeries = false;
+
+    const rt = start(async (request): Promise<ApiResponse> => {
+      actions.push(request);
+      if (request.action === 'remote-engine-series') {
+        if (failRemoteSeries) return failure('E_UNAVAILABLE', 'Remote series unavailable');
+        return { ok: true, status: 200, body: remoteSeries };
+      }
+      return { ok: true, status: 200, body: {} };
+    });
+
+    expect(rt.setRemoteState(sampleRemoteEngineState('connected'))).toBe(true);
+
+    // Invalid query params return 400 E_BAD_REQUEST without invoking remoteControl.
+    const invalidPaths = [
+      '/api/runtime/series',
+      '/api/runtime/series?from=1000&to=2000',
+      '/api/runtime/series?from=abc&to=2000&bucketMs=5000',
+      '/api/runtime/series?from=2000&to=1000&bucketMs=5000',
+      '/api/runtime/series?from=1000&to=2000&bucketMs=1234',
+      '/api/runtime/series?from=0&to=10005000&bucketMs=5000',
+    ];
+    for (const path of invalidPaths) {
+      expect(await rt.call({ method: 'GET', path })).toMatchObject({
+        ok: false,
+        code: 'E_BAD_REQUEST',
+        status: 400,
+      });
+    }
+    expect(actions).toEqual([]);
+
+    // Valid call forwards exact parsed integers and observed hostId to remoteControl.
+    const okRes = await rt.call({
+      method: 'GET',
+      path: '/api/runtime/series?from=1000000&to=1060000&bucketMs=5000',
+    });
+    expect(okRes).toEqual({ ok: true, status: 200, body: remoteSeries });
+    expect(actions).toEqual([
+      { action: 'remote-engine-series', from: 1_000_000, to: 1_060_000, bucketMs: 5000, hostId: 'host-studio-1' },
+    ]);
+
+    // Errors from remoteControl propagate as structured failure envelopes.
+    failRemoteSeries = true;
+    const errRes = await rt.call({
+      method: 'GET',
+      path: '/api/runtime/series?from=1000000&to=1060000&bucketMs=5000',
+    });
+    expect(errRes).toEqual({
+      ok: false,
+      code: 'E_UNAVAILABLE',
+      status: 503,
+      message: 'Remote series unavailable',
+    });
+  });
+
+  it('invalidates and immediately resumes local live and SQLite series when switching setRemoteState back to local', async () => {
+    const nowMs = Date.now();
+    writeLocalLiveHeartbeat(join(base, 'runtime'), process.pid, nowMs);
+
+    const remoteSnapshot = sampleRuntimeLive(nowMs, 7001);
+    const remoteSeries: RuntimeSeries = {
+      range: { from: 1_000_000, to: 1_060_000 },
+      bucketMs: 5000,
+      points: [],
+      procs: [
+        {
+          procKey: 'remote-proc-1',
+          pid: 7001,
+          startedAt: 900_000,
+          host: 'desktop',
+          version: '0.0.21',
+          port: 8765,
+          chip: null,
+          wiredLimitBytes: null,
+          totalMemBytes: null,
+          firstTs: 1_000_000,
+          lastTs: 1_060_000,
+          exitTs: null,
+        },
+      ],
+      loads: [],
+      sched: [],
+    };
+    const actions: RemoteActionRequest[] = [];
+
+    const rt = start(async (request): Promise<ApiResponse> => {
+      actions.push(request);
+      if (request.action === 'remote-engine-live') return { ok: true, status: 200, body: remoteSnapshot };
+      if (request.action === 'remote-engine-series') return { ok: true, status: 200, body: remoteSeries };
+      return { ok: true, status: 200, body: {} };
+    });
+
+    const watched: LiveEvent[] = [];
+    const stopWatch = rt.watchLive((e) => watched.push(e));
+
+    // Switch to remote-engine and verify remote live + series are active.
+    expect(rt.setRemoteState(sampleRemoteEngineState('connected'))).toBe(true);
+    await waitFor(() => watched.some((e) => e.type === 'runtime' && e.snapshot.processes[0]?.pid === 7001));
+    const remoteSeriesRes = await rt.call({
+      method: 'GET',
+      path: '/api/runtime/series?from=1000000&to=1060000&bucketMs=5000',
+    });
+    expect(remoteSeriesRes).toEqual({ ok: true, status: 200, body: remoteSeries });
+
+    // Switch back to local mode: clear action log and watch count.
+    actions.length = 0;
+    const dataEventsBefore = watched.filter((e) => e.type === 'data').length;
+    expect(rt.setRemoteState(sampleRemoteState())).toBe(true);
+
+    // Invalidation emits { type: 'data' } and immediately pushes local live snapshot (pid: process.pid).
+    expect(watched.filter((e) => e.type === 'data').length).toBe(dataEventsBefore + 1);
+    await waitFor(() => {
+      const runtimeEvents = watched.filter((e): e is Extract<LiveEvent, { type: 'runtime' }> => e.type === 'runtime');
+      const last = runtimeEvents[runtimeEvents.length - 1];
+      return last?.snapshot.processes[0]?.pid === process.pid;
+    });
+
+    // GET /api/runtime/live and GET /api/runtime/series now serve local files / local SQLite without calling remoteControl.
+    const localLiveRes = await rt.call({ method: 'GET', path: '/api/runtime/live' });
+    expect(localLiveRes.ok).toBe(true);
+    expect(localLiveRes.ok ? (localLiveRes.body as RuntimeLive).processes.map((p) => p.pid) : []).toEqual([
+      process.pid,
+    ]);
+
+    const localSeriesRes = await rt.call({
+      method: 'GET',
+      path: '/api/runtime/series?from=1000000&to=1060000&bucketMs=5000',
+    });
+    expect(localSeriesRes).toEqual({
+      ok: true,
+      status: 200,
+      body: {
+        range: { from: 1_000_000, to: 1_060_000 },
+        bucketMs: 5000,
+        points: [],
+        procs: [],
+        loads: [],
+        sched: [],
+      },
+    });
+    expect(actions).toEqual([]);
+
+    stopWatch();
+  });
+
+  it('createRemoteScopedRuntime serves only local live, local series, and local watchLive even when this Mac is in remote-engine mode', async () => {
+    const nowMs = Date.now();
+    const t0 = Math.floor(nowMs / 5000) * 5000 - 30_000;
+    writeLocalLiveHeartbeat(join(base, 'runtime'), process.pid, nowMs);
+    writeFileSync(
+      join(base, 'runtime', `2026-11-10-${process.pid}.jsonl`),
+      [
+        JSON.stringify({
+          v: 1,
+          k: 'proc',
+          ts: t0,
+          pid: process.pid,
+          startedAt: t0 - 1000,
+          host: 'desktop',
+          version: '0.0.21',
+          port: 8765,
+          wiredLimitBytes: 64_000_000_000,
+          totalMemBytes: 96_000_000_000,
+          chip: 'Apple M4 Max',
+        }),
+        JSON.stringify({
+          v: 1,
+          k: 'sample',
+          ts: t0 + 5000,
+          pid: process.pid,
+          startedAt: t0 - 1000,
+          dtMs: 5000,
+          busy: true,
+          busyMs: 2500,
+          health: 'ok',
+          memActive: 100,
+          memPeak: 120,
+          memCache: 40,
+          rss: 250,
+          inFlight: 1,
+          queued: 0,
+          resident: 1,
+          dOk: 2,
+          dError: 0,
+          dCancelled: 0,
+          dOutTokens: 120,
+          dRejected: 0,
+        }),
+      ].join('\n') + '\n',
+    );
+
+    const upstreamSnapshot = sampleRuntimeLive(nowMs, 7777);
+    const upstreamSeries: RuntimeSeries = {
+      range: { from: t0, to: t0 + 60_000 },
+      bucketMs: 5000,
+      points: [],
+      procs: [
+        {
+          procKey: 'upstream-host-c-7777',
+          pid: 7777,
+          startedAt: t0 - 5000,
+          host: 'desktop',
+          version: '0.0.21',
+          port: 8765,
+          chip: 'Apple M3 Ultra',
+          wiredLimitBytes: 128_000_000_000,
+          totalMemBytes: 192_000_000_000,
+          firstTs: t0,
+          lastTs: t0 + 60_000,
+          exitTs: null,
+        },
+      ],
+      loads: [],
+      sched: [],
+    };
+    const actions: RemoteActionRequest[] = [];
+
+    const rt = start(async (request): Promise<ApiResponse> => {
+      actions.push(request);
+      if (request.action === 'remote-engine-live') return { ok: true, status: 200, body: upstreamSnapshot };
+      if (request.action === 'remote-engine-series') return { ok: true, status: 200, body: upstreamSeries };
+      return { ok: true, status: 200, body: {} };
+    });
+
+    // Put this Mac (host B) into Mode 2 (`remote-engine` -> upstream host C).
+    expect(rt.setRemoteState(sampleRemoteEngineState('connected', 'host-c'))).toBe(true);
+
+    // Host B's own dashboard calls see upstream host C.
+    const ownLive = await rt.call({ method: 'GET', path: '/api/runtime/live' });
+    expect(ownLive.ok && (ownLive.body as RuntimeLive).processes.map((p) => p.pid)).toEqual([7777]);
+    const ownSeries = await rt.call({
+      method: 'GET',
+      path: `/api/runtime/series?from=${t0}&to=${t0 + 60_000}&bucketMs=5000`,
+    });
+    expect(ownSeries).toEqual({ ok: true, status: 200, body: upstreamSeries });
+
+    // Incoming remote peers (via createRemoteScopedRuntime) must ONLY see host B's local telemetry and SQLite DB.
+    actions.length = 0;
+    const scoped = createRemoteScopedRuntime(rt);
+
+    const peerLive = await scoped.call({ method: 'GET', path: '/api/runtime/live' });
+    expect(peerLive.ok).toBe(true);
+    expect(peerLive.ok ? (peerLive.body as RuntimeLive).processes.map((p) => p.pid) : []).toEqual([process.pid]);
+
+    const peerSeries = await scoped.call({
+      method: 'GET',
+      path: `/api/runtime/series?from=${t0}&to=${t0 + 60_000}&bucketMs=5000`,
+    });
+    expect(peerSeries.ok).toBe(true);
+    const body = peerSeries.ok ? (peerSeries.body as RuntimeSeries) : null;
+    expect(body?.procs.map((p) => p.pid)).toEqual([process.pid]);
+    expect(body?.points).toHaveLength(1);
+    expect(body?.points[0]?.okTurns).toBe(2);
+
+    // Mode 1 scoped watchLive also streams only host B's local heartbeat, never host C.
+    const peerEvents: LiveEvent[] = [];
+    const stopPeerWatch = scoped.watchLive((e) => peerEvents.push(e));
+    await waitFor(() => peerEvents.some((e) => e.type === 'runtime'));
+    const peerRuntimePids = peerEvents
+      .filter((e): e is Extract<LiveEvent, { type: 'runtime' }> => e.type === 'runtime')
+      .map((e) => e.snapshot.processes[0]?.pid);
+    expect(peerRuntimePids).toEqual([process.pid]);
+    expect(peerEvents.some((e) => e.type === 'remote')).toBe(false);
+    stopPeerWatch();
+
+    // Zero upstream remoteControl calls were issued on behalf of the incoming remote peer.
+    expect(actions).toEqual([]);
+  });
+
+  it('createRemoteScopedRuntime ingests freshly written local runtime JSONL samples before returning GET /api/runtime/series even without watchLive', async () => {
+    const nowMs = Date.now();
+    const t0 = Math.floor(nowMs / 5000) * 5000 - 20_000;
+    const rt = start();
+    const scoped = createRemoteScopedRuntime(rt);
+    const seriesPath = `/api/runtime/series?from=${t0}&to=${t0 + 60_000}&bucketMs=5000`;
+
+    // Wait for boot ingest to settle on the empty directory without consuming scoped's throttle window.
+    const emptyBefore = await rt.call({ method: 'GET', path: seriesPath });
+    expect(emptyBefore.ok).toBe(true);
+    expect(emptyBefore.ok ? (emptyBefore.body as RuntimeSeries).points : null).toEqual([]);
+
+    // Simulate RuntimeSampler writing fresh proc + sample + sched JSONL lines on a headless host.
+    const pid = 5151;
+    const startedAt = t0 - 2000;
+    writeFileSync(
+      join(base, 'runtime', `2026-11-10-${pid}.jsonl`),
+      [
+        JSON.stringify({
+          v: 1,
+          k: 'proc',
+          ts: t0,
+          pid,
+          startedAt,
+          host: 'desktop',
+          version: '0.0.21',
+          port: 8765,
+          wiredLimitBytes: 100_000_000_000,
+          totalMemBytes: 128_000_000_000,
+          chip: 'Apple M4 Max',
+        }),
+        JSON.stringify({
+          v: 1,
+          k: 'sample',
+          ts: t0 + 5000,
+          pid,
+          startedAt,
+          dtMs: 5000,
+          busy: true,
+          busyMs: 3000,
+          health: 'ok',
+          memActive: 512,
+          memPeak: 1024,
+          memCache: 256,
+          rss: 2048,
+          inFlight: 1,
+          queued: 0,
+          resident: 1,
+          dOk: 4,
+          dError: 0,
+          dCancelled: 0,
+          dOutTokens: 320,
+          dRejected: 0,
+        }),
+        JSON.stringify({
+          v: 1,
+          k: 'sched',
+          ts: t0 + 6000,
+          pid,
+          startedAt,
+          model: 'Qwen3.6-35B-A3B-4bit',
+          turns: 4,
+          blockCapacity: 1000,
+          allocatedBlocks: 25,
+          freeBlocks: 925,
+          reclaimableBlocks: 50,
+          watermarkBlocks: 40,
+          reservedBlocks: 0,
+          memoryCapacityBytes: 8_000_000_000,
+          memoryWatermarkBytes: 320_000_000,
+          reservedBlockBytes: 0,
+          reservedStateBytes: 0,
+          globalSteps: 120,
+          admitted: 4,
+          completed: 4,
+          maxBatchOccupancy: 2,
+          fusedGreedyEpilogueSteps: 0,
+          admissionDeferredBlocks: 0,
+          admissionDeferredState: 0,
+          rowsAllocEvicted: 0,
+          preemptions: 0,
+          preemptionsRecompute: 0,
+          preemptionsSsd: 0,
+          ssdRestoreWaiting: 0,
+          ssdRestoreBytes: 0,
+          ssdRestoreWaitMs: 0,
+          occHist: [[1, 120]],
+        }),
+      ].join('\n') + '\n',
+    );
+
+    // Local SQLite still has nothing yet (no watchLive subscriber, no periodic ingest fired yet).
+    const before = await rt.call({ method: 'GET', path: seriesPath });
+    expect(before.ok).toBe(true);
+    expect(before.ok ? (before.body as RuntimeSeries).points : null).toEqual([]);
+    expect(before.ok ? (before.body as RuntimeSeries).procs : null).toEqual([]);
+
+    // Calling scoped GET /api/runtime/series immediately ingests the fresh JSONL file before querying SQLite.
+    const after = await scoped.call({ method: 'GET', path: seriesPath });
+    expect(after.ok).toBe(true);
+    const series = after.ok ? (after.body as RuntimeSeries) : null;
+    expect(series?.procs.map((p) => p.pid)).toEqual([pid]);
+    expect(series?.points).toHaveLength(1);
+    expect(series?.points[0]).toMatchObject({ okTurns: 4, outTokens: 320 });
+    expect(series?.sched).toHaveLength(1);
+    expect(series?.sched[0]?.model).toBe('Qwen3.6-35B-A3B-4bit');
+    expect(series?.sched[0]?.latest.allocatedBlocks).toBe(25);
+  });
+
+  it('coalesces concurrent scoped GET /api/runtime/series ingests and enforces the 1s throttle window', async () => {
+    const nowMs = Date.now();
+    const t0 = Math.floor(nowMs / 5000) * 5000 - 20_000;
+    const rt = start();
+    const scoped = createRemoteScopedRuntime(rt);
+    const seriesPath = `/api/runtime/series?from=${t0}&to=${t0 + 60_000}&bucketMs=5000`;
+
+    const writeSampleFile = (pid: number, okTurns: number): void => {
+      const startedAt = t0 - 2000;
+      writeFileSync(
+        join(base, 'runtime', `2026-11-10-${pid}.jsonl`),
+        [
+          JSON.stringify({
+            v: 1,
+            k: 'proc',
+            ts: t0,
+            pid,
+            startedAt,
+            host: 'desktop',
+            version: '0.0.21',
+            port: 8765,
+            wiredLimitBytes: 100_000_000_000,
+            totalMemBytes: 128_000_000_000,
+            chip: 'Apple M4 Max',
+          }),
+          JSON.stringify({
+            v: 1,
+            k: 'sample',
+            ts: t0 + 5000,
+            pid,
+            startedAt,
+            dtMs: 5000,
+            busy: true,
+            busyMs: 1000,
+            health: 'ok',
+            memActive: 100,
+            memPeak: 200,
+            memCache: 50,
+            rss: 300,
+            inFlight: 1,
+            queued: 0,
+            resident: 1,
+            dOk: okTurns,
+            dError: 0,
+            dCancelled: 0,
+            dOutTokens: okTurns * 100,
+            dRejected: 0,
+          }),
+        ].join('\n') + '\n',
+      );
+    };
+
+    // Let boot ingest settle on the empty directory first, then verify fresh file is uningested before scoped.call.
+    expect((await rt.call({ method: 'GET', path: seriesPath })).ok).toBe(true);
+
+    // Write first file and issue 3 concurrent scoped calls: all 3 coalesce onto the single ingest and see the data.
+    writeSampleFile(6101, 3);
+    const uningested = await rt.call({ method: 'GET', path: seriesPath });
+    expect(uningested.ok ? (uningested.body as RuntimeSeries).procs : null).toEqual([]);
+    const concurrent = await Promise.all([
+      scoped.call({ method: 'GET', path: seriesPath }),
+      scoped.call({ method: 'GET', path: seriesPath }),
+      scoped.call({ method: 'GET', path: seriesPath }),
+    ]);
+    for (const res of concurrent) {
+      expect(res.ok).toBe(true);
+      const body = res.ok ? (res.body as RuntimeSeries) : null;
+      expect(body?.procs.map((p) => p.pid)).toEqual([6101]);
+      expect(body?.points[0]?.okTurns).toBe(3);
+    }
+
+    // Write a second file immediately (within the 1s throttle window): next call skips ingest and returns only [6101].
+    writeSampleFile(6202, 5);
+    const throttled = await scoped.call({ method: 'GET', path: seriesPath });
+    expect(throttled.ok).toBe(true);
+    expect(throttled.ok ? (throttled.body as RuntimeSeries).procs.map((p) => p.pid) : []).toEqual([6101]);
+
+    // After the 1s throttle window expires, the next scoped call runs a fresh ingest and picks up [6101, 6202].
+    await new Promise((r) => setTimeout(r, 1_050));
+    const refreshed = await scoped.call({ method: 'GET', path: seriesPath });
+    expect(refreshed.ok).toBe(true);
+    const refreshedPids = refreshed.ok
+      ? (refreshed.body as RuntimeSeries).procs.map((p) => p.pid).sort((a, b) => a - b)
+      : [];
+    expect(refreshedPids).toEqual([6101, 6202]);
+  });
+
+  it('chat.state() and systemone.state() in remote-engine mode read local telemetry and do not invoke remote-engine-live', async () => {
+    const nowMs = Date.now();
+    const remoteSnapshot = sampleRuntimeLive(nowMs, 7001);
+    const actions: RemoteActionRequest[] = [];
+
+    runtime = createDashboardRuntime({
+      inProcessWorker: true,
+      dbPath: ':memory:',
+      modelsDir: join(base, 'models'),
+      tracesDir: join(base, 'traces'),
+      runtimeDir: join(base, 'runtime'),
+      supervisorPath: join(base, 'supervisor.json'),
+      agentHome: join(base, 'agent-home'),
+      chat: {
+        tempRoots: [],
+        root: join(base, 'chat'),
+        homeDir: join(base, 'home'),
+        readEndpoint: async () => null,
+      },
+      probeHostGpu: async () => undefined,
+      remoteControl: async (request): Promise<ApiResponse> => {
+        actions.push(request);
+        if (request.action === 'remote-engine-live') return { ok: true, status: 200, body: remoteSnapshot };
+        return { ok: true, status: 200, body: {} };
+      },
+    });
+
+    expect(runtime.setRemoteState(sampleRemoteEngineState('connected'))).toBe(true);
+    actions.length = 0;
+
+    // Neither GET /api/chat/state nor GET /api/systemone/state triggers a LAN remote-engine-live call.
+    const chatStateRes = await runtime.call({ method: 'GET', path: '/api/chat/state' });
+    expect(chatStateRes.ok).toBe(true);
+    const sysOneRes = await runtime.call({ method: 'GET', path: '/api/systemone/state' });
+    expect(sysOneRes.ok).toBe(true);
+    expect(actions).toEqual([]);
+
+    // GET /api/runtime/live still uses remoteControl as intended.
+    const liveRes = await runtime.call({ method: 'GET', path: '/api/runtime/live' });
+    expect(liveRes).toEqual({ ok: true, status: 200, body: remoteSnapshot });
+    expect(actions).toEqual([{ action: 'remote-engine-live', hostId: 'host-studio-1' }]);
+  });
+
+  it('broadcasts watcher-triggered ingests so simultaneous watchLive and scoped watchLive subscribers both receive one data event', async () => {
+    const nowMs = Date.now();
+    const t0 = Math.floor(nowMs / 5000) * 5000 - 20_000;
+    writeLocalLiveHeartbeat(join(base, 'runtime'), process.pid, nowMs, {
+      counters: { ok: 1, error: 0, cancelled: 0, outputTokens: 100, loads: 1, rejected: 0 },
+    });
+
+    const rt = start();
+    const scoped = createRemoteScopedRuntime(rt);
+    const seriesPath = `/api/runtime/series?from=${t0}&to=${t0 + 60_000}&bucketMs=5000`;
+
+    // Let boot ingest settle on the empty JSONL directory.
+    expect((await rt.call({ method: 'GET', path: seriesPath })).ok).toBe(true);
+
+    const localEvents: LiveEvent[] = [];
+    const peerEvents: LiveEvent[] = [];
+    const stopLocal = rt.watchLive((e) => localEvents.push(e));
+    const stopPeer = scoped.watchLive((e) => peerEvents.push(e));
+
+    await waitFor(() => localEvents.some((e) => e.type === 'runtime'));
+    await waitFor(() => peerEvents.some((e) => e.type === 'runtime'));
+    expect(localEvents.filter((e) => e.type === 'data')).toEqual([]);
+    expect(peerEvents.filter((e) => e.type === 'data')).toEqual([]);
+
+    // Write a single batch of new runtime JSONL records and bump the heartbeat turn counter so watchers trigger ingest.
+    const startedAt = t0 - 1000;
+    writeFileSync(
+      join(base, 'runtime', `2026-11-10-${process.pid}.jsonl`),
+      [
+        JSON.stringify({
+          v: 1,
+          k: 'proc',
+          ts: t0,
+          pid: process.pid,
+          startedAt,
+          host: 'desktop',
+          version: '0.0.21',
+          port: 8765,
+          wiredLimitBytes: 100_000_000_000,
+          totalMemBytes: 128_000_000_000,
+          chip: 'Apple M4 Max',
+        }),
+        JSON.stringify({
+          v: 1,
+          k: 'sample',
+          ts: t0 + 5000,
+          pid: process.pid,
+          startedAt,
+          dtMs: 5000,
+          busy: true,
+          busyMs: 1500,
+          health: 'ok',
+          memActive: 100,
+          memPeak: 200,
+          memCache: 50,
+          rss: 300,
+          inFlight: 1,
+          queued: 0,
+          resident: 1,
+          dOk: 1,
+          dError: 0,
+          dCancelled: 0,
+          dOutTokens: 80,
+          dRejected: 0,
+        }),
+      ].join('\n') + '\n',
+    );
+    writeLocalLiveHeartbeat(join(base, 'runtime'), process.pid, Date.now(), {
+      counters: { ok: 2, error: 0, cancelled: 0, outputTokens: 180, loads: 1, rejected: 0 },
+    });
+
+    await waitFor(() => localEvents.some((e) => e.type === 'data') && peerEvents.some((e) => e.type === 'data'), 4000);
+    // Brief settle to ensure neither watcher double-emits on the second watcher's tick.
+    await new Promise((r) => setTimeout(r, 150));
+
+    expect(localEvents.filter((e) => e.type === 'data')).toEqual([
+      { type: 'data', version: 1, traces: false, runtime: true },
+    ]);
+    expect(peerEvents.filter((e) => e.type === 'data')).toEqual([
+      { type: 'data', version: 1, traces: false, runtime: true },
+    ]);
+
+    stopLocal();
+    stopPeer();
   });
 });

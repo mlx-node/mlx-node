@@ -25,7 +25,7 @@ import https from 'node:https';
 import type { AddressInfo } from 'node:net';
 import tls from 'node:tls';
 
-import type { RemoteConnectionStatus } from '@mlx-node/dashboard';
+import type { RemoteConnectionStatus, RuntimeLive, RuntimeProcessLive, RuntimeSeries } from '@mlx-node/dashboard';
 import {
   publishDesktopEndpoint,
   type DesktopEndpoint,
@@ -95,14 +95,125 @@ export interface RemoteEngineProxy {
   pausePublication(): Promise<void>;
   resumePublication(): void;
   updateTargetAddress(host: string, port: number): void;
+  fetchEngineLive(): Promise<RuntimeLive>;
+  fetchEngineSeries(query: { from: number; to: number; bucketMs: number }): Promise<RuntimeSeries>;
   getSnapshot(): RemoteEngineProxySnapshot;
   stop(): Promise<void>;
 }
 
+type RuntimeLiveModel = RuntimeProcessLive['models'][number];
+type RuntimeLiveLoad = RuntimeProcessLive['loading'][number];
+type RuntimeLiveTurn = RuntimeProcessLive['turns'][number];
+type RuntimeLiveGovernor = NonNullable<RuntimeProcessLive['governor']>;
+type RuntimeHealth = RuntimeProcessLive['health'];
+type RuntimeGovernorPressure = RuntimeLiveGovernor['pressure'];
+type EngineStatus = RuntimeLive['status'];
+type HostKind = RuntimeProcessLive['host'];
+type HostFormFactor = NonNullable<RuntimeProcessLive['formFactor']>;
+type LiveLoadPhase = RuntimeLiveLoad['phase'];
+type LiveDispatch = RuntimeLiveTurn['dispatch'];
+type LiveTurnPhase = NonNullable<RuntimeLiveTurn['phase']>;
+
 const DEFAULT_HEALTH_INTERVAL_MS = 10_000;
 const DEFAULT_PROBE_TIMEOUT_MS = 10_000;
+const ENGINE_LIVE_TIMEOUT_MS = 5_000;
+const ENGINE_SERIES_TIMEOUT_MS = 10_000;
+const MAX_LIVE_PROCESSES = 32;
+const MAX_LIVE_MODELS = 256;
+const MAX_LIVE_TURNS = 256;
+const MAX_LIVE_LOADING = 256;
+const MAX_SERIES_BUCKETS = 2000;
+const MAX_SERIES_POINTS = 2001;
+const MAX_SERIES_PROCS = 500;
+const MAX_SERIES_LOADS = 5000;
+const MAX_SERIES_SCHED = 500;
 const MAX_PROBE_BODY_BYTES = 16 * 1024 * 1024;
 const BEARER_PREFIX = 'bearer ';
+
+const VALID_ENGINE_STATUSES: ReadonlySet<string> = new Set<EngineStatus>([
+  'running',
+  'loading',
+  'starting',
+  'restarting',
+  'failed',
+  'untrusted',
+  'unresponsive',
+  'stopped',
+]);
+const VALID_PROCESS_STATUSES: ReadonlySet<string> = new Set<RuntimeProcessLive['status']>([
+  'running',
+  'unresponsive',
+  'dead',
+]);
+const VALID_HOST_KINDS: ReadonlySet<string> = new Set<HostKind>(['serve', 'launch', 'desktop', 'embedded']);
+const VALID_FORM_FACTORS: ReadonlySet<string> = new Set<HostFormFactor>(['laptop', 'desktop']);
+const VALID_LOAD_PHASES: ReadonlySet<string> = new Set<LiveLoadPhase>(['weights', 'kernels']);
+const VALID_TURN_DISPATCHES: ReadonlySet<string> = new Set<LiveDispatch>(['start', 'continue', 'continue_tool']);
+const VALID_TURN_PHASES: ReadonlySet<string> = new Set<LiveTurnPhase>([
+  'queued',
+  'slot',
+  'prepare',
+  'prefill',
+  'decode',
+]);
+const VALID_RUNTIME_HEALTH: ReadonlySet<string> = new Set<RuntimeHealth>(['ok', 'loading', 'degraded', 'error']);
+const VALID_GOVERNOR_PRESSURES: ReadonlySet<string> = new Set<RuntimeGovernorPressure>([
+  'normal',
+  'warning',
+  'critical',
+]);
+const MEM_KEYS = ['active', 'peak', 'cache', 'wiredLimit', 'rss'] as const;
+const WORK_MS_KEYS = ['loading', 'waiting', 'prepare', 'prefill', 'decode', 'running'] as const;
+const COUNTER_KEYS = ['ok', 'error', 'cancelled', 'rejected', 'outputTokens', 'loads'] as const;
+const SERIES_POINT_NUM_KEYS = [
+  't',
+  'samples',
+  'busyMs',
+  'okTurns',
+  'errorTurns',
+  'cancelledTurns',
+  'outTokens',
+  'rejected',
+  'rateOutTokens',
+  'rateOutMs',
+  'ratePrefillTokens',
+  'ratePrefillMs',
+] as const;
+const SERIES_POINT_NULLABLE_KEYS = [
+  'memActiveAvg',
+  'memActiveMax',
+  'memPeakMax',
+  'memCacheAvg',
+  'rssMax',
+  'inFlightAvg',
+  'inFlightMax',
+  'queuedMax',
+] as const;
+const SCHED_SNAPSHOT_NUM_KEYS = [
+  'ts',
+  'blockCapacity',
+  'allocatedBlocks',
+  'freeBlocks',
+  'reclaimableBlocks',
+  'watermarkBlocks',
+  'reservedBlocks',
+  'memoryCapacityBytes',
+  'maxBatchOccupancy',
+] as const;
+const SCHED_COUNTER_KEYS = [
+  'globalSteps',
+  'admitted',
+  'completed',
+  'preemptions',
+  'preemptionsRecompute',
+  'preemptionsSsd',
+  'admissionDeferredBlocks',
+  'admissionDeferredState',
+  'rowsAllocEvicted',
+  'ssdRestoreBytes',
+  'ssdRestoreWaitMs',
+  'turns',
+] as const;
 
 /** Routes reachable without a local token when no credential is offered (mirrors `@mlx-node/server`). */
 const UNAUTHENTICATED_PATHS = new Set(['/', '/health', '/v1/health']);
@@ -132,6 +243,654 @@ interface ActiveUpstreamHandle {
 
 function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function nonNegFiniteOrZero(value: unknown): number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : 0;
+}
+
+function nonNegFiniteOrNull(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
+}
+
+function nonNegIntOrZero(value: unknown): number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0 ? value : 0;
+}
+
+function emptySeries(from: number, to: number, bucketMs: number): RuntimeSeries {
+  return {
+    range: { from, to },
+    bucketMs,
+    points: [],
+    procs: [],
+    loads: [],
+    sched: [],
+  };
+}
+
+function unresponsiveRuntimeLive(currentStatus: RemoteConnectionStatus): RuntimeLive {
+  return {
+    now: Date.now(),
+    status: currentStatus === 'connecting' ? 'starting' : 'unresponsive',
+    supervisor: null,
+    processes: [],
+  };
+}
+
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value);
+}
+
+function isFiniteNumberOrNull(value: unknown): value is number | null {
+  return value === null || isFiniteNumber(value);
+}
+
+function hasFiniteNumberKeys(record: Record<string, unknown>, keys: readonly string[]): boolean {
+  for (const key of keys) {
+    if (!isFiniteNumber(record[key])) return false;
+  }
+  return true;
+}
+
+function parseOptionalNullableFinite(value: unknown): number | null | undefined {
+  if (value === undefined || value === null) return null;
+  return isFiniteNumber(value) ? value : undefined;
+}
+
+function parseOptionalNullableNonNegFinite(value: unknown): number | null | undefined {
+  if (value === undefined || value === null) return null;
+  return isFiniteNumber(value) && value >= 0 ? value : undefined;
+}
+
+function parseOptionalNullableString(value: unknown): string | null | undefined {
+  if (value === undefined || value === null) return null;
+  return typeof value === 'string' ? value : undefined;
+}
+
+function parseOptionalNullableBool(value: unknown): boolean | null | undefined {
+  if (value === undefined || value === null) return null;
+  return typeof value === 'boolean' ? value : undefined;
+}
+
+function parseLiveColdCapture(value: unknown): RuntimeProcessLive['coldCapture'] | undefined {
+  if (value === undefined || value === null) return null;
+  if (!isRecord(value) || !isFiniteNumber(value.blocks) || !isFiniteNumber(value.ms)) return undefined;
+  return { blocks: value.blocks, ms: value.ms };
+}
+
+function parseLiveGovernorPayload(value: unknown): RuntimeLiveGovernor | null | undefined {
+  if (value === undefined || value === null) return null;
+  if (!isRecord(value)) return undefined;
+  if (typeof value.pressure !== 'string' || !VALID_GOVERNOR_PRESSURES.has(value.pressure)) return undefined;
+  if (typeof value.hostPressure !== 'string' || !VALID_GOVERNOR_PRESSURES.has(value.hostPressure)) return undefined;
+  if (typeof value.growthAllowed !== 'boolean') return undefined;
+  const hostSpareBytes = parseOptionalNullableNonNegFinite(value.hostSpareBytes);
+  const hostHeadroomBytes = parseOptionalNullableNonNegFinite(value.hostHeadroomBytes);
+  if (hostSpareBytes === undefined || hostHeadroomBytes === undefined) return undefined;
+  if (
+    !isFiniteNumber(value.hostSpareReserveBytes) ||
+    value.hostSpareReserveBytes < 0 ||
+    !isFiniteNumber(value.publicationsRefused) ||
+    value.publicationsRefused < 0 ||
+    !isFiniteNumber(value.diskStatePublications) ||
+    value.diskStatePublications < 0 ||
+    !isFiniteNumber(value.deniedReservations) ||
+    value.deniedReservations < 0 ||
+    !isFiniteNumber(value.metalOutOfMemory) ||
+    value.metalOutOfMemory < 0
+  ) {
+    return undefined;
+  }
+  return {
+    pressure: value.pressure as RuntimeGovernorPressure,
+    hostPressure: value.hostPressure as RuntimeGovernorPressure,
+    growthAllowed: value.growthAllowed,
+    hostSpareBytes,
+    hostSpareReserveBytes: value.hostSpareReserveBytes,
+    hostHeadroomBytes,
+    publicationsRefused: value.publicationsRefused,
+    diskStatePublications: value.diskStatePublications,
+    deniedReservations: value.deniedReservations,
+    metalOutOfMemory: value.metalOutOfMemory,
+  };
+}
+
+function parseLiveModelPool(value: unknown): RuntimeLiveModel['pool'] | undefined {
+  if (value === undefined || value === null) return null;
+  if (
+    !isRecord(value) ||
+    !isFiniteNumber(value.at) ||
+    !isFiniteNumber(value.blockCapacity) ||
+    !isFiniteNumber(value.allocatedBlocks) ||
+    !isFiniteNumber(value.freeBlocks) ||
+    !isFiniteNumber(value.reclaimableBlocks)
+  ) {
+    return undefined;
+  }
+  return {
+    at: value.at,
+    blockCapacity: value.blockCapacity,
+    allocatedBlocks: value.allocatedBlocks,
+    freeBlocks: value.freeBlocks,
+    reclaimableBlocks: value.reclaimableBlocks,
+  };
+}
+
+function parseLiveModelExperts(value: unknown): RuntimeLiveModel['experts'] | undefined {
+  if (value === undefined || value === null) return null;
+  if (
+    !isRecord(value) ||
+    !isFiniteNumber(value.inMemory) ||
+    !isFiniteNumber(value.total) ||
+    value.inMemory < 0 ||
+    value.total < 0 ||
+    typeof value.streaming !== 'boolean'
+  ) {
+    return undefined;
+  }
+  return {
+    inMemory: value.inMemory,
+    total: value.total,
+    streaming: value.streaming,
+  };
+}
+
+function parseLiveLoadPayload(value: unknown): RuntimeLiveLoad | null {
+  if (
+    !isRecord(value) ||
+    typeof value.model !== 'string' ||
+    !isFiniteNumber(value.startedAt) ||
+    typeof value.phase !== 'string' ||
+    !VALID_LOAD_PHASES.has(value.phase)
+  ) {
+    return null;
+  }
+  const stepsDone = parseOptionalNullableFinite(value.stepsDone);
+  const steps = parseOptionalNullableFinite(value.steps);
+  if (stepsDone === undefined || steps === undefined) return null;
+  return {
+    model: value.model,
+    startedAt: value.startedAt,
+    phase: value.phase as LiveLoadPhase,
+    stepsDone,
+    steps,
+  };
+}
+
+function parseLiveModelPayload(value: unknown): RuntimeLiveModel | null {
+  if (
+    !isRecord(value) ||
+    typeof value.name !== 'string' ||
+    typeof value.modelType !== 'string' ||
+    !isFiniteNumber(value.ctxWindow) ||
+    !isFiniteNumber(value.maxConcurrent) ||
+    !isFiniteNumber(value.inFlight) ||
+    !isFiniteNumber(value.queued) ||
+    typeof value.paged !== 'boolean'
+  ) {
+    return null;
+  }
+  const loadedAt = parseOptionalNullableFinite(value.loadedAt);
+  const loadMs = parseOptionalNullableFinite(value.loadMs);
+  const queueLimit = parseOptionalNullableFinite(value.queueLimit);
+  const images = parseOptionalNullableBool(value.images);
+  const pool = parseLiveModelPool(value.pool);
+  const experts = parseLiveModelExperts(value.experts);
+  if (
+    loadedAt === undefined ||
+    loadMs === undefined ||
+    queueLimit === undefined ||
+    images === undefined ||
+    pool === undefined ||
+    experts === undefined
+  ) {
+    return null;
+  }
+  return {
+    name: value.name,
+    modelType: value.modelType,
+    ctxWindow: value.ctxWindow,
+    paged: value.paged,
+    maxConcurrent: value.maxConcurrent,
+    loadedAt,
+    loadMs,
+    inFlight: value.inFlight,
+    queued: value.queued,
+    queueLimit,
+    pool,
+    experts,
+    images,
+  };
+}
+
+function parseLiveTurnPayload(value: unknown): RuntimeLiveTurn | null {
+  if (
+    !isRecord(value) ||
+    typeof value.traceId !== 'string' ||
+    typeof value.model !== 'string' ||
+    !isFiniteNumber(value.startedAt) ||
+    typeof value.stream !== 'boolean'
+  ) {
+    return null;
+  }
+  const modelId = parseOptionalNullableString(value.modelId);
+  const ctxWindow = parseOptionalNullableFinite(value.ctxWindow);
+  if (modelId === undefined || ctxWindow === undefined) return null;
+
+  let dispatch: LiveDispatch;
+  if (value.dispatch === undefined) {
+    dispatch = 'start';
+  } else if (typeof value.dispatch === 'string' && VALID_TURN_DISPATCHES.has(value.dispatch)) {
+    dispatch = value.dispatch as LiveDispatch;
+  } else {
+    return null;
+  }
+
+  let phase: LiveTurnPhase | null;
+  if (value.phase === undefined || value.phase === null) {
+    phase = null;
+  } else if (typeof value.phase === 'string' && VALID_TURN_PHASES.has(value.phase)) {
+    phase = value.phase as LiveTurnPhase;
+  } else {
+    return null;
+  }
+
+  let slotReason: 'exclusive' | null;
+  if (value.slotReason === undefined || value.slotReason === null) {
+    slotReason = null;
+  } else if (value.slotReason === 'exclusive') {
+    slotReason = 'exclusive';
+  } else {
+    return null;
+  }
+
+  const waitMs = parseOptionalNullableFinite(value.waitMs);
+  const slotMs = parseOptionalNullableFinite(value.slotMs);
+  const prepareMs = parseOptionalNullableFinite(value.prepareMs);
+  const prefillElapsedMs = parseOptionalNullableFinite(value.prefillElapsedMs);
+  const decodeElapsedMs = parseOptionalNullableFinite(value.decodeElapsedMs);
+  const promptTokens = parseOptionalNullableFinite(value.promptTokens);
+  const cachedTokens = parseOptionalNullableFinite(value.cachedTokens);
+  const prefillTotal = parseOptionalNullableFinite(value.prefillTotal);
+  const prefillDone = parseOptionalNullableFinite(value.prefillDone);
+  const generatedTokens = parseOptionalNullableFinite(value.generatedTokens);
+  if (
+    waitMs === undefined ||
+    slotMs === undefined ||
+    prepareMs === undefined ||
+    prefillElapsedMs === undefined ||
+    decodeElapsedMs === undefined ||
+    promptTokens === undefined ||
+    cachedTokens === undefined ||
+    prefillTotal === undefined ||
+    prefillDone === undefined ||
+    generatedTokens === undefined
+  ) {
+    return null;
+  }
+
+  return {
+    traceId: value.traceId,
+    model: value.model,
+    modelId,
+    ctxWindow,
+    startedAt: value.startedAt,
+    stream: value.stream,
+    dispatch,
+    phase,
+    waitMs,
+    slotMs,
+    slotReason,
+    prepareMs,
+    prefillElapsedMs,
+    decodeElapsedMs,
+    promptTokens,
+    cachedTokens,
+    prefillTotal,
+    prefillDone,
+    generatedTokens,
+    clientSession: null,
+  };
+}
+
+function validateRuntimeLivePayload(value: unknown): RuntimeLive | null {
+  if (!isRecord(value)) return null;
+  if (!isFiniteNumber(value.now)) return null;
+  if (typeof value.status !== 'string' || !VALID_ENGINE_STATUSES.has(value.status)) return null;
+  if (!Array.isArray(value.processes) || value.processes.length > MAX_LIVE_PROCESSES) return null;
+
+  const sanitizedProcesses: RuntimeProcessLive[] = [];
+  for (const proc of value.processes) {
+    if (!isRecord(proc)) return null;
+    if (
+      !isFiniteNumber(proc.pid) ||
+      !isFiniteNumber(proc.startedAt) ||
+      !isFiniteNumber(proc.ts) ||
+      !isFiniteNumber(proc.intervalMs) ||
+      !isFiniteNumber(proc.port) ||
+      !isFiniteNumber(proc.ageMs)
+    ) {
+      return null;
+    }
+    if (
+      typeof proc.host !== 'string' ||
+      !VALID_HOST_KINDS.has(proc.host) ||
+      typeof proc.version !== 'string' ||
+      typeof proc.status !== 'string' ||
+      !VALID_PROCESS_STATUSES.has(proc.status) ||
+      typeof proc.health !== 'string' ||
+      !VALID_RUNTIME_HEALTH.has(proc.health)
+    ) {
+      return null;
+    }
+
+    let formFactor: HostFormFactor | null;
+    if (proc.formFactor === undefined || proc.formFactor === null) {
+      formFactor = null;
+    } else if (typeof proc.formFactor === 'string' && VALID_FORM_FACTORS.has(proc.formFactor)) {
+      formFactor = proc.formFactor as HostFormFactor;
+    } else {
+      return null;
+    }
+
+    const persistPagedCache = parseOptionalNullableBool(proc.persistPagedCache);
+    const coldCapture = parseLiveColdCapture(proc.coldCapture);
+    const governor = parseLiveGovernorPayload(proc.governor);
+    if (persistPagedCache === undefined || coldCapture === undefined || governor === undefined) {
+      return null;
+    }
+
+    if (!isRecord(proc.mem) || !hasFiniteNumberKeys(proc.mem, MEM_KEYS)) return null;
+    if (!isRecord(proc.work) || !isRecord(proc.work.ms) || !hasFiniteNumberKeys(proc.work.ms, WORK_MS_KEYS)) {
+      return null;
+    }
+    if (!isRecord(proc.rates) || !isFiniteNumber(proc.rates.windowMs)) return null;
+    const outputTps = parseOptionalNullableFinite(proc.rates.outputTps);
+    const prefillTps = parseOptionalNullableFinite(proc.rates.prefillTps);
+    if (outputTps === undefined || prefillTps === undefined) return null;
+
+    if (!isRecord(proc.counters) || !hasFiniteNumberKeys(proc.counters, COUNTER_KEYS)) return null;
+    if (!Array.isArray(proc.loading) || proc.loading.length > MAX_LIVE_LOADING) return null;
+    const loading: RuntimeLiveLoad[] = [];
+    for (const rawLoad of proc.loading) {
+      const parsedLoad = parseLiveLoadPayload(rawLoad);
+      if (parsedLoad === null) return null;
+      loading.push(parsedLoad);
+    }
+
+    if (!Array.isArray(proc.models) || proc.models.length > MAX_LIVE_MODELS) return null;
+    const models: RuntimeLiveModel[] = [];
+    for (const rawModel of proc.models) {
+      const parsedModel = parseLiveModelPayload(rawModel);
+      if (parsedModel === null) return null;
+      models.push(parsedModel);
+    }
+
+    if (!Array.isArray(proc.turns) || proc.turns.length > MAX_LIVE_TURNS) return null;
+    const turns: RuntimeLiveTurn[] = [];
+    for (const rawTurn of proc.turns) {
+      const parsedTurn = parseLiveTurnPayload(rawTurn);
+      if (parsedTurn === null) return null;
+      turns.push(parsedTurn);
+    }
+
+    sanitizedProcesses.push({
+      pid: proc.pid,
+      startedAt: proc.startedAt,
+      ts: proc.ts,
+      intervalMs: proc.intervalMs,
+      host: proc.host as HostKind,
+      version: proc.version,
+      port: proc.port,
+      status: proc.status as RuntimeProcessLive['status'],
+      ageMs: proc.ageMs,
+      formFactor,
+      persistPagedCache,
+      coldCapture,
+      health: proc.health as RuntimeHealth,
+      mem: {
+        active: proc.mem.active as number,
+        peak: proc.mem.peak as number,
+        cache: proc.mem.cache as number,
+        wiredLimit: proc.mem.wiredLimit as number,
+        rss: proc.mem.rss as number,
+      },
+      governor,
+      work: {
+        ms: {
+          loading: proc.work.ms.loading as number,
+          waiting: proc.work.ms.waiting as number,
+          prepare: proc.work.ms.prepare as number,
+          prefill: proc.work.ms.prefill as number,
+          decode: proc.work.ms.decode as number,
+          running: proc.work.ms.running as number,
+        },
+      },
+      rates: {
+        windowMs: proc.rates.windowMs,
+        outputTps,
+        prefillTps,
+      },
+      loading,
+      counters: {
+        ok: proc.counters.ok as number,
+        error: proc.counters.error as number,
+        cancelled: proc.counters.cancelled as number,
+        rejected: proc.counters.rejected as number,
+        outputTokens: proc.counters.outputTokens as number,
+        loads: proc.counters.loads as number,
+      },
+      models,
+      turns,
+    });
+  }
+
+  return {
+    now: value.now,
+    status: value.status as EngineStatus,
+    supervisor: null,
+    processes: sanitizedProcesses,
+  };
+}
+
+function isValidSchedSnapshot(value: unknown): boolean {
+  if (!isRecord(value)) return false;
+  return hasFiniteNumberKeys(value, SCHED_SNAPSHOT_NUM_KEYS) && isFiniteNumberOrNull(value.turns);
+}
+
+function validateSeriesQuery(query: { from: number; to: number; bucketMs: number }): void {
+  const { from, to, bucketMs } = query;
+  if (
+    !Number.isSafeInteger(from) ||
+    !Number.isSafeInteger(to) ||
+    !Number.isSafeInteger(bucketMs) ||
+    from < 0 ||
+    to < 0 ||
+    bucketMs < 1 ||
+    from > to ||
+    (to - from) / bucketMs > MAX_SERIES_BUCKETS
+  ) {
+    throw new RangeError(
+      `Invalid engine series query: expected non-negative safe integers with from <= to, bucketMs >= 1, and at most ${String(MAX_SERIES_BUCKETS)} buckets`,
+    );
+  }
+}
+
+function validateRuntimeSeriesPayload(
+  value: unknown,
+  query: { from: number; to: number; bucketMs: number },
+): RuntimeSeries {
+  if (!isRecord(value) || !isRecord(value.range)) {
+    throw new Error('Remote host returned malformed runtime series payload');
+  }
+  if (value.range.from !== query.from || value.range.to !== query.to || value.bucketMs !== query.bucketMs) {
+    throw new Error(
+      `Remote /remote/engine/series response range (${String(value.range.from)}..${String(value.range.to)}, bucketMs=${String(value.bucketMs)}) does not match requested query (${String(query.from)}..${String(query.to)}, bucketMs=${String(query.bucketMs)})`,
+    );
+  }
+  if (
+    !Array.isArray(value.points) ||
+    !Array.isArray(value.procs) ||
+    !Array.isArray(value.loads) ||
+    !Array.isArray(value.sched)
+  ) {
+    throw new Error('Remote host returned malformed runtime series payload');
+  }
+  if (value.points.length > MAX_SERIES_POINTS) {
+    throw new Error(
+      `Remote /remote/engine/series response points (${String(value.points.length)}) exceeds limit (${String(MAX_SERIES_POINTS)})`,
+    );
+  }
+  if (value.procs.length > MAX_SERIES_PROCS) {
+    throw new Error(
+      `Remote /remote/engine/series response procs (${String(value.procs.length)}) exceeds limit (${String(MAX_SERIES_PROCS)})`,
+    );
+  }
+  if (value.loads.length > MAX_SERIES_LOADS) {
+    throw new Error(
+      `Remote /remote/engine/series response loads (${String(value.loads.length)}) exceeds limit (${String(MAX_SERIES_LOADS)})`,
+    );
+  }
+  if (value.sched.length > MAX_SERIES_SCHED) {
+    throw new Error(
+      `Remote /remote/engine/series response sched (${String(value.sched.length)}) exceeds limit (${String(MAX_SERIES_SCHED)})`,
+    );
+  }
+
+  for (const point of value.points) {
+    if (!isRecord(point)) {
+      throw new Error('Remote host returned malformed runtime series payload');
+    }
+    if (!hasFiniteNumberKeys(point, SERIES_POINT_NUM_KEYS)) {
+      throw new Error('Remote host returned malformed runtime series payload');
+    }
+    for (const key of SERIES_POINT_NULLABLE_KEYS) {
+      if (!isFiniteNumberOrNull(point[key])) {
+        throw new Error('Remote host returned malformed runtime series payload');
+      }
+    }
+    if (!isRecord(point.phaseMs) || !hasFiniteNumberKeys(point.phaseMs, WORK_MS_KEYS)) {
+      throw new Error('Remote host returned malformed runtime series payload');
+    }
+  }
+
+  for (const proc of value.procs) {
+    if (
+      !isRecord(proc) ||
+      typeof proc.procKey !== 'string' ||
+      !isFiniteNumber(proc.pid) ||
+      !isFiniteNumber(proc.startedAt) ||
+      !isFiniteNumber(proc.firstTs) ||
+      !isFiniteNumber(proc.lastTs)
+    ) {
+      throw new Error('Remote host returned malformed runtime series payload');
+    }
+  }
+
+  for (const load of value.loads) {
+    if (
+      !isRecord(load) ||
+      !isFiniteNumber(load.ts) ||
+      typeof load.procKey !== 'string' ||
+      typeof load.model !== 'string' ||
+      typeof load.ok !== 'boolean'
+    ) {
+      throw new Error('Remote host returned malformed runtime series payload');
+    }
+  }
+
+  for (const schedItem of value.sched) {
+    if (
+      !isRecord(schedItem) ||
+      typeof schedItem.procKey !== 'string' ||
+      typeof schedItem.model !== 'string' ||
+      !isValidSchedSnapshot(schedItem.latest) ||
+      !Array.isArray(schedItem.snapshots) ||
+      !isRecord(schedItem.delta) ||
+      !hasFiniteNumberKeys(schedItem.delta, SCHED_COUNTER_KEYS) ||
+      !Array.isArray(schedItem.delta.occupancy)
+    ) {
+      throw new Error('Remote host returned malformed runtime series payload');
+    }
+    for (const snap of schedItem.snapshots) {
+      if (!isValidSchedSnapshot(snap)) {
+        throw new Error('Remote host returned malformed runtime series payload');
+      }
+    }
+    for (const occ of schedItem.delta.occupancy) {
+      if (!isRecord(occ) || !isFiniteNumber(occ.occupancy) || !isFiniteNumber(occ.steps)) {
+        throw new Error('Remote host returned malformed runtime series payload');
+      }
+    }
+  }
+
+  return value as unknown as RuntimeSeries;
+}
+
+function parseGovernorFromHealth(gov: unknown): RuntimeLiveGovernor | null {
+  if (!isRecord(gov)) return null;
+  const host = gov.host;
+  const counters = gov.counters;
+  if (!isRecord(host) || !isRecord(counters)) return null;
+  if (typeof gov.pressure !== 'string' || !VALID_GOVERNOR_PRESSURES.has(gov.pressure)) return null;
+  if (typeof host.system_pressure !== 'string' || !VALID_GOVERNOR_PRESSURES.has(host.system_pressure)) return null;
+  if (typeof host.growth_allowed !== 'boolean') return null;
+  const measured = host.measured === true;
+  const dflash2 = isRecord(gov.dflash2_states) ? gov.dflash2_states : null;
+  return {
+    pressure: gov.pressure as RuntimeGovernorPressure,
+    hostPressure: host.system_pressure as RuntimeGovernorPressure,
+    growthAllowed: host.growth_allowed,
+    hostSpareBytes: measured ? nonNegFiniteOrNull(host.spare) : null,
+    hostSpareReserveBytes: nonNegFiniteOrZero(host.spare_reserve),
+    hostHeadroomBytes: measured ? nonNegFiniteOrNull(host.headroom) : null,
+    publicationsRefused: nonNegFiniteOrZero(counters.publications_refused),
+    diskStatePublications: dflash2 !== null ? nonNegFiniteOrZero(dflash2.disk_state_publications) : 0,
+    deniedReservations: nonNegFiniteOrZero(gov.denied_reservations),
+    metalOutOfMemory: nonNegFiniteOrZero(counters.metal_out_of_memory),
+  };
+}
+
+function extractModelCtxHints(payload: unknown): Map<string, number> {
+  const hints = new Map<string, number>();
+  if (!isRecord(payload)) return hints;
+  const rawList = Array.isArray(payload.data) ? payload.data : Array.isArray(payload.models) ? payload.models : [];
+  for (const rawItem of rawList) {
+    if (!isRecord(rawItem)) continue;
+    const rawId = typeof rawItem.id === 'string' ? rawItem.id : typeof rawItem.name === 'string' ? rawItem.name : '';
+    const id = rawId.trim();
+    if (id.length === 0) continue;
+    const ctx = rawItem.context_window ?? rawItem.max_model_len ?? rawItem.context_length;
+    if (typeof ctx === 'number' && Number.isFinite(ctx) && ctx > 0) {
+      hints.set(id, ctx);
+    }
+  }
+  return hints;
+}
+
+function parseErrorMessageFromBody(body: string, fallback: string): string {
+  if (body.length === 0) return fallback;
+  try {
+    const parsed: unknown = JSON.parse(body);
+    if (isRecord(parsed)) {
+      if (isRecord(parsed.error) && typeof parsed.error.message === 'string' && parsed.error.message.length > 0) {
+        return parsed.error.message;
+      }
+      if (typeof parsed.error === 'string' && parsed.error.length > 0) {
+        return parsed.error;
+      }
+      if (typeof parsed.message === 'string' && parsed.message.length > 0) {
+        return parsed.message;
+      }
+    }
+  } catch {
+    // Non-JSON error body; fall through to fallback.
+  }
+  return fallback;
 }
 
 function validateHostAndPort(host: string, port: number): void {
@@ -553,6 +1312,8 @@ export function createRemoteEngineProxy(opts: RemoteEngineProxyOptions): RemoteE
   let error: string | null = null;
   let modelsCount = 0;
   let lastPublishedModels: DesktopEndpointModel[] | null = null;
+  let latestProbedModels: DesktopEndpointModel[] | null = null;
+  let cachedModelCtxHints = new Map<string, number>();
   let lastModelsSignature: string | null = null;
 
   const activeUpstreams = new Set<ActiveUpstreamHandle>();
@@ -702,11 +1463,13 @@ export function createRemoteEngineProxy(opts: RemoteEngineProxyOptions): RemoteE
   const probeUpstreamGet = async (
     path: string,
     externalSignal?: AbortSignal,
+    timeoutOverrideMs?: number,
   ): Promise<{ statusCode: number; body: string; pqGroup: string | null }> => {
     if (stopped || externalSignal?.aborted) {
       throw new Error('Remote engine proxy stopped');
     }
 
+    const effectiveTimeoutMs = timeoutOverrideMs ?? probeTimeoutMs;
     const controller = new AbortController();
     let upstreamReq: http.ClientRequest | null = null;
     let cleanupTransport: (() => void) | null = null;
@@ -729,7 +1492,7 @@ export function createRemoteEngineProxy(opts: RemoteEngineProxyOptions): RemoteE
         method: 'GET',
         pathWithQuery: path,
         headers: { accept: 'application/json' },
-        timeoutMs: probeTimeoutMs,
+        timeoutMs: effectiveTimeoutMs,
         signal: controller.signal,
       });
       upstreamReq = opened.upstreamReq;
@@ -757,10 +1520,10 @@ export function createRemoteEngineProxy(opts: RemoteEngineProxyOptions): RemoteE
           }
         };
 
-        if (probeTimeoutMs > 0) {
+        if (effectiveTimeoutMs > 0) {
           timeoutTimer = setTimeout(() => {
-            finish(new Error(`Remote probe ${path} timed out after ${String(probeTimeoutMs)} ms`));
-          }, probeTimeoutMs);
+            finish(new Error(`Remote probe ${path} timed out after ${String(effectiveTimeoutMs)} ms`));
+          }, effectiveTimeoutMs);
           timeoutTimer.unref();
         }
 
@@ -838,9 +1601,228 @@ export function createRemoteEngineProxy(opts: RemoteEngineProxyOptions): RemoteE
     }
 
     const models = convertRemoteModelsPayload(parsed, opts.target.hostId);
+    latestProbedModels = models;
+    cachedModelCtxHints = extractModelCtxHints(parsed);
     const negotiatedGroup =
       opts.target.kind === 'portato' ? (modelsRes.pqGroup ?? healthRes.pqGroup ?? PQ_TLS_GROUP) : null;
     return { models, pqGroup: negotiatedGroup };
+  };
+
+  const getRemotePort = (): number => {
+    if (opts.target.kind === 'portato') {
+      return currentPortatoPort;
+    }
+    const baseUrl = currentMlxBaseUrl!;
+    const defaultPort = baseUrl.protocol === 'https:' ? 443 : 80;
+    return baseUrl.port.length > 0 ? Number(baseUrl.port) : defaultPort;
+  };
+
+  const synthesizeRuntimeLiveFromHealth = async (timeoutMs: number): Promise<RuntimeLive> => {
+    try {
+      let healthRes = await probeUpstreamGet('/health', undefined, timeoutMs);
+      if (healthRes.statusCode === 404) {
+        healthRes = await probeUpstreamGet('/v1/health', undefined, timeoutMs);
+      }
+      if (healthRes.statusCode < 200 || healthRes.statusCode >= 300) {
+        return unresponsiveRuntimeLive(status);
+      }
+
+      let parsedHealth: unknown;
+      try {
+        parsedHealth = JSON.parse(healthRes.body);
+      } catch {
+        return unresponsiveRuntimeLive(status);
+      }
+      if (!isRecord(parsedHealth)) {
+        return unresponsiveRuntimeLive(status);
+      }
+
+      const now = Date.now();
+      const rawHealthStatus = parsedHealth.status;
+      const healthStatus: RuntimeHealth =
+        typeof rawHealthStatus === 'string' && VALID_RUNTIME_HEALTH.has(rawHealthStatus)
+          ? (rawHealthStatus as RuntimeHealth)
+          : 'ok';
+      const engineStatus: EngineStatus =
+        healthStatus === 'loading' ? 'loading' : healthStatus === 'error' ? 'failed' : 'running';
+
+      const pid =
+        typeof parsedHealth.pid === 'number' && Number.isInteger(parsedHealth.pid) && parsedHealth.pid >= 0
+          ? parsedHealth.pid
+          : 0;
+      const uptimeMs = nonNegFiniteOrZero(parsedHealth.uptimeMs);
+      const startedAtTs = Math.max(0, now - uptimeMs);
+
+      const residentNames: string[] = [];
+      if (isRecord(parsedHealth.models) && Array.isArray(parsedHealth.models.resident)) {
+        const seenResident = new Set<string>();
+        for (const item of parsedHealth.models.resident) {
+          if (typeof item === 'string' && item.length > 0 && !seenResident.has(item)) {
+            seenResident.add(item);
+            residentNames.push(item);
+          }
+        }
+      }
+
+      let cachedModels = lastPublishedModels ?? latestProbedModels ?? initialProbeResult?.models ?? null;
+      const cachedNames = new Set((cachedModels ?? []).map((m) => m.name));
+      const needsModelsFetch =
+        cachedModels === null ||
+        (residentNames.length > 0 && (cachedModels.length === 0 || residentNames.some((n) => !cachedNames.has(n))));
+      if (needsModelsFetch) {
+        try {
+          const modelsRes = await probeUpstreamGet('/v1/models', undefined, timeoutMs);
+          if (modelsRes.statusCode >= 200 && modelsRes.statusCode < 300) {
+            const parsedModels: unknown = JSON.parse(modelsRes.body);
+            const converted = convertRemoteModelsPayload(parsedModels, opts.target.hostId);
+            cachedModels = converted;
+            latestProbedModels = converted;
+            const freshHints = extractModelCtxHints(parsedModels);
+            for (const [k, v] of freshHints.entries()) {
+              cachedModelCtxHints.set(k, v);
+            }
+          }
+        } catch {
+          // Keep synthesis resilient if /v1/models is temporarily unavailable.
+        }
+      }
+
+      const modelMetaByName = new Map<string, DesktopEndpointModel>();
+      for (const entry of cachedModels ?? []) {
+        modelMetaByName.set(entry.name, entry);
+      }
+
+      const kvMap = isRecord(parsedHealth.kv) ? parsedHealth.kv : null;
+      const workObj = isRecord(parsedHealth.work) ? parsedHealth.work : null;
+      const queueObj = isRecord(parsedHealth.queue) ? parsedHealth.queue : null;
+      const lastLoadObj = isRecord(parsedHealth.lastLoad) ? parsedHealth.lastLoad : null;
+      const govObj = isRecord(parsedHealth.memory_governor) ? parsedHealth.memory_governor : null;
+
+      const govCharged = govObj !== null ? nonNegFiniteOrNull(govObj.charged) : null;
+      const govLimit = govObj !== null ? nonNegFiniteOrNull(govObj.limit) : null;
+      const governor = parseGovernorFromHealth(govObj);
+
+      const workInFlight = workObj !== null ? nonNegIntOrZero(workObj.inFlight) : 0;
+      const queueDepth = queueObj !== null ? nonNegIntOrZero(queueObj.depth) : 0;
+      const queueLimit =
+        queueObj !== null &&
+        typeof queueObj.limit === 'number' &&
+        Number.isInteger(queueObj.limit) &&
+        queueObj.limit >= 0
+          ? queueObj.limit
+          : null;
+
+      const schedulerByModel = new Map<string, { inFlight: number; queued: number }>();
+      if (govObj !== null && Array.isArray(govObj.scheduler)) {
+        for (const rawSched of govObj.scheduler) {
+          if (!isRecord(rawSched) || typeof rawSched.model !== 'string' || rawSched.model.length === 0) continue;
+          const schedInFlight =
+            nonNegIntOrZero(rawSched.prefilling) +
+            nonNegIntOrZero(rawSched.decoding) +
+            nonNegIntOrZero(rawSched.waiting_resources) +
+            nonNegIntOrZero(rawSched.waiting_prefix);
+          const schedQueued = nonNegIntOrZero(rawSched.queued);
+          const prev = schedulerByModel.get(rawSched.model);
+          if (prev === undefined) {
+            schedulerByModel.set(rawSched.model, { inFlight: schedInFlight, queued: schedQueued });
+          } else {
+            prev.inFlight += schedInFlight;
+            prev.queued += schedQueued;
+          }
+        }
+      }
+
+      const models: RuntimeLiveModel[] = residentNames.map((name) => {
+        const meta = modelMetaByName.get(name);
+        const kvEntry = kvMap !== null && isRecord(kvMap[name]) ? kvMap[name] : null;
+        const kvCtx = kvEntry !== null ? nonNegFiniteOrNull(kvEntry.maximum_context_tokens) : null;
+        const ctxWindow = kvCtx ?? cachedModelCtxHints.get(name) ?? 0;
+        const sched = schedulerByModel.get(name);
+
+        let loadedAt: number | null = null;
+        let loadMs: number | null = null;
+        if (
+          lastLoadObj !== null &&
+          lastLoadObj.ok === true &&
+          lastLoadObj.label === name &&
+          typeof lastLoadObj.startedAt === 'number' &&
+          Number.isFinite(lastLoadObj.startedAt) &&
+          typeof lastLoadObj.finishedAt === 'number' &&
+          Number.isFinite(lastLoadObj.finishedAt)
+        ) {
+          loadedAt = lastLoadObj.finishedAt;
+          loadMs = Math.max(0, lastLoadObj.finishedAt - lastLoadObj.startedAt);
+        }
+
+        return {
+          name,
+          modelType: meta?.modelType ?? '',
+          ctxWindow,
+          paged: false,
+          maxConcurrent: 1,
+          loadedAt,
+          loadMs,
+          inFlight: sched?.inFlight ?? 0,
+          queued: sched?.queued ?? 0,
+          queueLimit,
+          pool: null,
+          experts: null,
+          images: typeof meta?.images === 'boolean' ? meta.images : null,
+        };
+      });
+
+      if (models.length > 0) {
+        const totalInFlight = models.reduce((sum, m) => sum + m.inFlight, 0);
+        const totalQueued = models.reduce((sum, m) => sum + m.queued, 0);
+        if (workInFlight > 0 && totalInFlight === 0) {
+          models[0]!.inFlight = workInFlight;
+        }
+        if (queueDepth > 0 && totalQueued === 0) {
+          models[0]!.queued = queueDepth;
+        }
+      }
+
+      const proc: RuntimeProcessLive = {
+        pid,
+        startedAt: startedAtTs,
+        ts: now,
+        intervalMs: 1000,
+        host: 'serve',
+        version: '',
+        port: getRemotePort(),
+        status: 'running',
+        ageMs: 0,
+        formFactor: null,
+        persistPagedCache: null,
+        coldCapture: null,
+        health: healthStatus,
+        mem: {
+          active: govCharged ?? 0,
+          peak: govCharged ?? 0,
+          cache: 0,
+          wiredLimit: govLimit ?? 0,
+          rss: 0,
+        },
+        governor,
+        work: {
+          ms: { loading: 0, waiting: 0, prepare: 0, prefill: 0, decode: 0, running: 0 },
+        },
+        rates: { windowMs: 10_000, outputTps: null, prefillTps: null },
+        loading: [],
+        counters: { ok: 0, error: 0, cancelled: 0, rejected: 0, outputTokens: 0, loads: 0 },
+        models,
+        turns: [],
+      };
+
+      return {
+        now,
+        status: engineStatus,
+        supervisor: null,
+        processes: [proc],
+      };
+    } catch {
+      return unresponsiveRuntimeLive(status);
+    }
   };
 
   const handleHttpRequest = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
@@ -1257,6 +2239,8 @@ export function createRemoteEngineProxy(opts: RemoteEngineProxyOptions): RemoteE
         localUrl = null;
         initialProbeResult = null;
         lastPublishedModels = null;
+        latestProbedModels = null;
+        cachedModelCtxHints = new Map();
         if (!stopped) {
           setStatus({
             status: 'error',
@@ -1350,6 +2334,69 @@ export function createRemoteEngineProxy(opts: RemoteEngineProxyOptions): RemoteE
       nextUrl.hostname = bare.includes(':') ? `[${bare}]` : bare;
       nextUrl.port = String(port);
       currentMlxBaseUrl = nextUrl;
+    },
+
+    async fetchEngineLive(): Promise<RuntimeLive> {
+      const timeoutMs = probeTimeoutMs > 0 ? Math.min(probeTimeoutMs, ENGINE_LIVE_TIMEOUT_MS) : ENGINE_LIVE_TIMEOUT_MS;
+      if (opts.target.kind === 'mlx-serve') {
+        return await synthesizeRuntimeLiveFromHealth(timeoutMs);
+      }
+
+      try {
+        const res = await probeUpstreamGet('/remote/engine/live', undefined, timeoutMs);
+        if (res.statusCode === 200) {
+          let parsed: unknown;
+          try {
+            parsed = JSON.parse(res.body);
+          } catch {
+            return unresponsiveRuntimeLive(status);
+          }
+          return validateRuntimeLivePayload(parsed) ?? unresponsiveRuntimeLive(status);
+        }
+        if (res.statusCode === 404) {
+          return await synthesizeRuntimeLiveFromHealth(timeoutMs);
+        }
+        return unresponsiveRuntimeLive(status);
+      } catch {
+        return unresponsiveRuntimeLive(status);
+      }
+    },
+
+    async fetchEngineSeries({ from, to, bucketMs }): Promise<RuntimeSeries> {
+      const query = { from, to, bucketMs };
+      validateSeriesQuery(query);
+      if (opts.target.kind === 'mlx-serve') {
+        return emptySeries(from, to, bucketMs);
+      }
+
+      const timeoutMs =
+        probeTimeoutMs > 0 ? Math.min(probeTimeoutMs, ENGINE_SERIES_TIMEOUT_MS) : ENGINE_SERIES_TIMEOUT_MS;
+      const qs = new URLSearchParams({
+        from: String(from),
+        to: String(to),
+        bucketMs: String(bucketMs),
+      }).toString();
+
+      const res = await probeUpstreamGet(`/remote/engine/series?${qs}`, undefined, timeoutMs);
+      if (res.statusCode === 404) {
+        return emptySeries(from, to, bucketMs);
+      }
+      if (res.statusCode !== 200) {
+        throw new Error(
+          parseErrorMessageFromBody(
+            res.body,
+            `Remote /remote/engine/series failed with HTTP ${String(res.statusCode)}`,
+          ),
+        );
+      }
+
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(res.body);
+      } catch (err) {
+        throw new Error(`Remote /remote/engine/series returned invalid JSON: ${errorMessage(err)}`, { cause: err });
+      }
+      return validateRuntimeSeriesPayload(parsed, query);
     },
 
     getSnapshot(): RemoteEngineProxySnapshot {

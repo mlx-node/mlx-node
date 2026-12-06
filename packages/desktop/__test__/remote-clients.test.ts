@@ -1816,3 +1816,910 @@ describe('Mode 1: createRemoteControlBridge', () => {
     });
   });
 });
+
+// ===========================================================================
+// Mode 2: Remote Engine Telemetry (`fetchEngineLive` & `fetchEngineSeries`)
+// ===========================================================================
+
+describe('Mode 2: RemoteEngineProxy telemetry (fetchEngineLive & fetchEngineSeries)', () => {
+  it('fetches live + series from a Portato host over PQ TLS, falls back on 404, and handles offline/errors', async () => {
+    const identity = await createHostIdentity('Mac Studio Telemetry');
+    const deviceToken = 'telemetry-device-token-123';
+
+    let mode: 'full' | 'legacy-404' | 'unauthorized' | 'server-503' = 'full';
+    const seenPaths: string[] = [];
+
+    const hostLivePayload = {
+      now: 1_700_000_050_000,
+      status: 'running',
+      supervisor: { state: 'running', pid: 7777 },
+      processes: [
+        {
+          pid: 7777,
+          startedAt: 1_700_000_000_000,
+          ts: 1_700_000_049_500,
+          intervalMs: 1000,
+          host: 'desktop',
+          version: '1.2.3',
+          port: 8080,
+          status: 'running',
+          ageMs: 500,
+          formFactor: 'desktop',
+          persistPagedCache: true,
+          coldCapture: null,
+          health: 'ok',
+          mem: {
+            active: 8_000_000_000,
+            peak: 9_000_000_000,
+            cache: 1_000_000_000,
+            wiredLimit: 96_000_000_000,
+            rss: 8_500_000_000,
+          },
+          governor: null,
+          work: { ms: { loading: 0, waiting: 0, prepare: 5, prefill: 120, decode: 900, running: 0 } },
+          rates: { windowMs: 10_000, outputTps: 74.2, prefillTps: 1500 },
+          loading: [],
+          counters: { ok: 5, error: 0, cancelled: 0, outputTokens: 1024, loads: 1, rejected: 0 },
+          models: [],
+          turns: [
+            {
+              traceId: 't1',
+              model: 'qwen3-32b',
+              startedAt: 1_700_000_049_000,
+              stream: true,
+              clientSession: 'leaked-session',
+            },
+          ],
+        },
+      ],
+    };
+
+    const hostSeriesPayload = {
+      range: { from: 1_700_000_000_000, to: 1_700_000_060_000 },
+      bucketMs: 5_000,
+      points: [
+        {
+          t: 1_700_000_000_000,
+          samples: 5,
+          memActiveAvg: 8_000_000_000,
+          memActiveMax: 8_200_000_000,
+          memPeakMax: 9_000_000_000,
+          memCacheAvg: 1_000_000_000,
+          rssMax: 8_500_000_000,
+          inFlightAvg: 1,
+          inFlightMax: 2,
+          queuedMax: 0,
+          busyMs: 1000,
+          okTurns: 2,
+          errorTurns: 0,
+          cancelledTurns: 0,
+          outTokens: 128,
+          rejected: 0,
+          phaseMs: { loading: 0, waiting: 0, prepare: 5, prefill: 120, decode: 875, running: 0 },
+          rateOutTokens: 126,
+          rateOutMs: 875,
+          ratePrefillTokens: 512,
+          ratePrefillMs: 120,
+        },
+      ],
+      procs: [],
+      loads: [],
+      sched: [],
+    };
+
+    const server = https.createServer(createPqTlsServerOptions(identity), (req, res) => {
+      const pq = verifyPqServerSocket(req.socket as tls.TLSSocket);
+      if (!pq.ok) {
+        res.writeHead(426);
+        res.end();
+        return;
+      }
+      seenPaths.push(req.url ?? '');
+      if (req.headers.authorization !== `Bearer ${deviceToken}`) {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: { message: 'Unauthorized' } }));
+        return;
+      }
+      if (req.url === '/health') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            status: 'ok',
+            uptimeMs: 60_000,
+            pid: 5555,
+            models: { resident: ['qwen3-32b-4bit'], count: 1 },
+            work: { inFlight: 2, drainPending: false, releasePending: false, writerActive: false, waitingWriters: 0 },
+            queue: { depth: 1, limit: 8, saturated: false },
+            lastLoad: {
+              label: 'qwen3-32b-4bit',
+              startedAt: 1_700_000_000_000,
+              finishedAt: 1_700_000_002_500,
+              ok: true,
+              error: null,
+            },
+            kv: { 'qwen3-32b-4bit': { maximum_context_tokens: 32768 } },
+          }),
+        );
+        return;
+      }
+      if (req.url === '/v1/models') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            object: 'list',
+            data: [{ id: 'qwen3-32b-4bit', model_family: 'qwen3', supports_images: true }],
+          }),
+        );
+        return;
+      }
+      if (req.url === '/remote/engine/live') {
+        if (mode === 'legacy-404') {
+          res.writeHead(404, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'not_found' }));
+          return;
+        }
+        if (mode === 'unauthorized') {
+          res.writeHead(401, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'unauthorized' }));
+          return;
+        }
+        if (mode === 'server-503') {
+          res.writeHead(503, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'unavailable' }));
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(hostLivePayload));
+        return;
+      }
+      if (req.url?.startsWith('/remote/engine/series?')) {
+        if (mode === 'legacy-404') {
+          res.writeHead(404, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'not_found' }));
+          return;
+        }
+        if (mode === 'server-503') {
+          res.writeHead(503, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: { message: 'Telemetry DB unavailable' } }));
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(hostSeriesPayload));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    const port = await listenServer(server);
+    const proxy = createRemoteEngineProxy({
+      target: {
+        kind: 'portato',
+        hostId: identity.hostId,
+        hostName: 'Mac Studio',
+        host: '127.0.0.1',
+        port,
+        certFingerprint256: identity.certFingerprint256,
+        deviceToken,
+      },
+      publishEndpoint: async () => async () => {},
+      healthIntervalMs: 0,
+      probeTimeoutMs: 2_000,
+    });
+    cleanups.push(() => proxy.stop());
+
+    await proxy.start();
+
+    // 1. Full Portato host live + series over PQ TLS.
+    const live = await proxy.fetchEngineLive();
+    expect(live.status).toBe('running');
+    expect(live.supervisor).toBeNull();
+    expect(live.processes).toHaveLength(1);
+    expect(live.processes[0]?.pid).toBe(7777);
+    expect(live.processes[0]?.turns[0]?.clientSession).toBeNull();
+
+    const series = await proxy.fetchEngineSeries({
+      from: 1_700_000_000_000,
+      to: 1_700_000_060_000,
+      bucketMs: 5_000,
+    });
+    expect(series).toEqual(hostSeriesPayload);
+
+    // 2. Older Portato host (404) falls back to synthesized RuntimeLive from /health and empty RuntimeSeries.
+    mode = 'legacy-404';
+    const fallbackLive = await proxy.fetchEngineLive();
+    expect(fallbackLive.status).toBe('running');
+    expect(fallbackLive.supervisor).toBeNull();
+    expect(fallbackLive.processes).toHaveLength(1);
+    expect(fallbackLive.processes[0]?.pid).toBe(5555);
+    expect(fallbackLive.processes[0]?.models).toEqual([
+      {
+        name: 'qwen3-32b-4bit',
+        modelType: 'qwen3',
+        ctxWindow: 32768,
+        paged: false,
+        maxConcurrent: 1,
+        loadedAt: 1_700_000_002_500,
+        loadMs: 2500,
+        inFlight: 2,
+        queued: 1,
+        queueLimit: 8,
+        pool: null,
+        experts: null,
+        images: true,
+      },
+    ]);
+
+    const fallbackSeries = await proxy.fetchEngineSeries({
+      from: 1_700_000_000_000,
+      to: 1_700_000_060_000,
+      bucketMs: 5_000,
+    });
+    expect(fallbackSeries).toEqual({
+      range: { from: 1_700_000_000_000, to: 1_700_000_060_000 },
+      bucketMs: 5_000,
+      points: [],
+      procs: [],
+      loads: [],
+      sched: [],
+    });
+
+    // 3. 401/503 returns unresponsive for live and throws Error for series.
+    mode = 'unauthorized';
+    const unauthLive = await proxy.fetchEngineLive();
+    expect(unauthLive.status).toBe('unresponsive');
+    expect(unauthLive.supervisor).toBeNull();
+    expect(unauthLive.processes).toEqual([]);
+
+    mode = 'server-503';
+    await expect(
+      proxy.fetchEngineSeries({ from: 1_700_000_000_000, to: 1_700_000_060_000, bucketMs: 5_000 }),
+    ).rejects.toThrow(/Telemetry DB unavailable/);
+
+    // 4. Offline server -> live returns unresponsive, series throws.
+    await new Promise<void>((resolve) => {
+      server.close(() => resolve());
+      server.closeAllConnections();
+    });
+    const offlineLive = await proxy.fetchEngineLive();
+    expect(offlineLive.status).toBe('unresponsive');
+    expect(offlineLive.processes).toEqual([]);
+    await expect(
+      proxy.fetchEngineSeries({ from: 1_700_000_000_000, to: 1_700_000_060_000, bucketMs: 5_000 }),
+    ).rejects.toThrow();
+  });
+
+  it('synthesizes RuntimeLive from ServerHealth + cached models for standalone mlx-serve and returns empty RuntimeSeries immediately', async () => {
+    let healthStatus: 'ok' | 'loading' | 'error' = 'ok';
+    let includeScheduler = true;
+    const seenUrls: string[] = [];
+
+    const mlxServe = http.createServer((req, res) => {
+      seenUrls.push(req.url ?? '');
+      if (req.url === '/health') {
+        // Test /health -> /v1/health fallback too
+        res.writeHead(404);
+        res.end();
+        return;
+      }
+      if (req.url === '/v1/health') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            status: healthStatus,
+            uptimeMs: 120_000,
+            pid: 9876,
+            models: { resident: ['qwen3-8b', 'gemma3-4b'], count: 2 },
+            work: { inFlight: 3, drainPending: false, releasePending: false, writerActive: false, waitingWriters: 0 },
+            queue: { depth: 2, limit: 16, saturated: false },
+            lastLoad: null,
+            kv: {
+              'qwen3-8b': { maximum_context_tokens: 65536, format: 'int8' },
+              'gemma3-4b': { maximum_context_tokens: 8192, format: 'bf16' },
+            },
+            memory_governor: {
+              limit: 32_000_000_000,
+              charged: 12_000_000_000,
+              headroom: 20_000_000_000,
+              pressure: 'warning',
+              denied_reservations: 4,
+              host: {
+                measured: true,
+                available: 48_000_000_000,
+                spare: 14_000_000_000,
+                spare_reserve: 4_000_000_000,
+                headroom: 10_000_000_000,
+                system_pressure: 'normal',
+                growth_allowed: true,
+              },
+              counters: {
+                publications_refused: 2,
+                metal_out_of_memory: 1,
+              },
+              dflash2_states: {
+                disk_state_publications: 7,
+              },
+              scheduler: includeScheduler
+                ? [
+                    {
+                      model: 'qwen3-8b',
+                      model_id: 1,
+                      queued: 1,
+                      waiting_resources: 0,
+                      waiting_prefix: 0,
+                      prefilling: 1,
+                      decoding: 1,
+                    },
+                    {
+                      model: 'gemma3-4b',
+                      model_id: 2,
+                      queued: 0,
+                      waiting_resources: 0,
+                      waiting_prefix: 0,
+                      prefilling: 0,
+                      decoding: 1,
+                    },
+                  ]
+                : [],
+            },
+          }),
+        );
+        return;
+      }
+      if (req.url === '/v1/models') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            object: 'list',
+            data: [
+              { id: 'qwen3-8b', model_family: 'qwen3', supports_images: false },
+              { id: 'gemma3-4b', model_family: 'gemma3', supports_images: true },
+            ],
+          }),
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    const port = await listenServer(mlxServe);
+    const proxy = createRemoteEngineProxy({
+      target: {
+        kind: 'mlx-serve',
+        hostId: 'standalone-serve',
+        hostName: 'Lab Box',
+        baseUrl: `http://127.0.0.1:${String(port)}`,
+        token: 'serve-token',
+      },
+      publishEndpoint: async () => async () => {},
+      healthIntervalMs: 0,
+      probeTimeoutMs: 2_000,
+    });
+    cleanups.push(() => proxy.stop());
+
+    await proxy.start();
+
+    // 1. With per-model scheduler entries + governor populated.
+    const live = await proxy.fetchEngineLive();
+    expect(live.status).toBe('running');
+    expect(live.supervisor).toBeNull();
+    expect(live.processes).toHaveLength(1);
+    const proc = live.processes[0]!;
+    expect(proc.pid).toBe(9876);
+    expect(proc.host).toBe('serve');
+    expect(proc.port).toBe(port);
+    expect(proc.status).toBe('running');
+    expect(proc.ageMs).toBe(0);
+    expect(proc.health).toBe('ok');
+    expect(proc.mem).toEqual({
+      active: 12_000_000_000,
+      peak: 12_000_000_000,
+      cache: 0,
+      wiredLimit: 32_000_000_000,
+      rss: 0,
+    });
+    expect(proc.governor).toEqual({
+      pressure: 'warning',
+      hostPressure: 'normal',
+      growthAllowed: true,
+      hostSpareBytes: 14_000_000_000,
+      hostSpareReserveBytes: 4_000_000_000,
+      hostHeadroomBytes: 10_000_000_000,
+      publicationsRefused: 2,
+      diskStatePublications: 7,
+      deniedReservations: 4,
+      metalOutOfMemory: 1,
+    });
+    expect(proc.models).toEqual([
+      {
+        name: 'qwen3-8b',
+        modelType: 'qwen3',
+        ctxWindow: 65536,
+        paged: false,
+        maxConcurrent: 1,
+        loadedAt: null,
+        loadMs: null,
+        inFlight: 2,
+        queued: 1,
+        queueLimit: 16,
+        pool: null,
+        experts: null,
+        images: false,
+      },
+      {
+        name: 'gemma3-4b',
+        modelType: 'gemma3',
+        ctxWindow: 8192,
+        paged: false,
+        maxConcurrent: 1,
+        loadedAt: null,
+        loadMs: null,
+        inFlight: 1,
+        queued: 0,
+        queueLimit: 16,
+        pool: null,
+        experts: null,
+        images: true,
+      },
+    ]);
+    expect(proc.turns).toEqual([]);
+
+    // 2. Without scheduler attribution, work.inFlight & queue.depth attribute to the first resident model.
+    includeScheduler = false;
+    healthStatus = 'loading';
+    const loadingLive = await proxy.fetchEngineLive();
+    expect(loadingLive.status).toBe('loading');
+    expect(loadingLive.processes[0]?.health).toBe('loading');
+    expect(loadingLive.processes[0]?.models[0]?.inFlight).toBe(3);
+    expect(loadingLive.processes[0]?.models[0]?.queued).toBe(2);
+    expect(loadingLive.processes[0]?.models[1]?.inFlight).toBe(0);
+    expect(loadingLive.processes[0]?.models[1]?.queued).toBe(0);
+
+    // 3. Health error maps to RuntimeLive.status === 'failed'.
+    healthStatus = 'error';
+    const failedLive = await proxy.fetchEngineLive();
+    expect(failedLive.status).toBe('failed');
+    expect(failedLive.processes[0]?.health).toBe('error');
+
+    // 4. fetchEngineSeries returns empty series immediately without hitting upstream!
+    const urlsBeforeSeries = seenUrls.length;
+    const series = await proxy.fetchEngineSeries({ from: 1_000, to: 61_000, bucketMs: 5_000 });
+    expect(series).toEqual({
+      range: { from: 1_000, to: 61_000 },
+      bucketMs: 5_000,
+      points: [],
+      procs: [],
+      loads: [],
+      sched: [],
+    });
+    expect(seenUrls.length).toBe(urlsBeforeSeries);
+  });
+
+  it('rejects malformed, mismatched-range/bucketMs, and oversized RuntimeSeries payloads from a Portato host', async () => {
+    const identity = await createHostIdentity('Mac Studio Malformed Series');
+    const deviceToken = 'series-bounds-device-token';
+    let livePayload: unknown = { now: 1_700_000_050_000, status: 'stopped', supervisor: null, processes: [] };
+    let seriesPayload: unknown = {};
+
+    const server = https.createServer(createPqTlsServerOptions(identity), (req, res) => {
+      const pq = verifyPqServerSocket(req.socket as tls.TLSSocket);
+      if (!pq.ok) {
+        res.writeHead(426);
+        res.end();
+        return;
+      }
+      if (req.headers.authorization !== `Bearer ${deviceToken}`) {
+        res.writeHead(401);
+        res.end();
+        return;
+      }
+      if (req.url === '/health') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ status: 'ok' }));
+        return;
+      }
+      if (req.url === '/v1/models') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ object: 'list', data: [] }));
+        return;
+      }
+      if (req.url === '/remote/engine/live') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(livePayload));
+        return;
+      }
+      if (req.url?.startsWith('/remote/engine/series?')) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(seriesPayload));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    const port = await listenServer(server);
+    const proxy = createRemoteEngineProxy({
+      target: {
+        kind: 'portato',
+        hostId: identity.hostId,
+        hostName: 'Mac Studio',
+        host: '127.0.0.1',
+        port,
+        certFingerprint256: identity.certFingerprint256,
+        deviceToken,
+      },
+      publishEndpoint: async () => async () => {},
+      healthIntervalMs: 0,
+      probeTimeoutMs: 2_000,
+    });
+    cleanups.push(() => proxy.stop());
+    await proxy.start();
+
+    const query = { from: 1_700_000_000_000, to: 1_700_000_060_000, bucketMs: 5_000 };
+
+    // 1. Out-of-bounds query rejected locally before making any request.
+    await expect(proxy.fetchEngineSeries({ from: 0, to: 1_000_000_000_000, bucketMs: 1 })).rejects.toThrow(
+      /at most 2000 buckets/i,
+    );
+    await expect(proxy.fetchEngineSeries({ from: 5_000, to: 1_000, bucketMs: 1_000 })).rejects.toThrow(
+      /Invalid engine series query/i,
+    );
+
+    // 2. Mismatched range/bucketMs (renderer DoS vector: 0..1e12 with bucketMs=1).
+    seriesPayload = {
+      range: { from: 0, to: 1_000_000_000_000 },
+      bucketMs: 1,
+      points: [],
+      procs: [],
+      loads: [],
+      sched: [],
+    };
+    await expect(proxy.fetchEngineSeries(query)).rejects.toThrow(/does not match requested query/i);
+
+    // Mismatched range.from only.
+    seriesPayload = {
+      range: { from: query.from - 5_000, to: query.to },
+      bucketMs: query.bucketMs,
+      points: [],
+      procs: [],
+      loads: [],
+      sched: [],
+    };
+    await expect(proxy.fetchEngineSeries(query)).rejects.toThrow(/does not match requested query/i);
+
+    // Mismatched range.to only.
+    seriesPayload = {
+      range: { from: query.from, to: query.to + 5_000 },
+      bucketMs: query.bucketMs,
+      points: [],
+      procs: [],
+      loads: [],
+      sched: [],
+    };
+    await expect(proxy.fetchEngineSeries(query)).rejects.toThrow(/does not match requested query/i);
+
+    // Mismatched bucketMs only.
+    seriesPayload = {
+      range: { from: query.from, to: query.to },
+      bucketMs: 15_000,
+      points: [],
+      procs: [],
+      loads: [],
+      sched: [],
+    };
+    await expect(proxy.fetchEngineSeries(query)).rejects.toThrow(/does not match requested query/i);
+
+    // 3. Oversized arrays rejected cleanly.
+    const validBase = {
+      range: { from: query.from, to: query.to },
+      bucketMs: query.bucketMs,
+      points: [] as unknown[],
+      procs: [] as unknown[],
+      loads: [] as unknown[],
+      sched: [] as unknown[],
+    };
+
+    seriesPayload = { ...validBase, points: Array.from({ length: 2002 }, () => ({})) };
+    await expect(proxy.fetchEngineSeries(query)).rejects.toThrow(/points.*exceeds limit/i);
+
+    seriesPayload = { ...validBase, procs: Array.from({ length: 501 }, () => ({})) };
+    await expect(proxy.fetchEngineSeries(query)).rejects.toThrow(/procs.*exceeds limit/i);
+
+    seriesPayload = { ...validBase, loads: Array.from({ length: 5001 }, () => ({})) };
+    await expect(proxy.fetchEngineSeries(query)).rejects.toThrow(/loads.*exceeds limit/i);
+
+    seriesPayload = { ...validBase, sched: Array.from({ length: 501 }, () => ({})) };
+    await expect(proxy.fetchEngineSeries(query)).rejects.toThrow(/sched.*exceeds limit/i);
+
+    const samplePoint = {
+      t: query.from,
+      samples: 1,
+      memActiveAvg: 100,
+      memActiveMax: 100,
+      memPeakMax: 200,
+      memCacheAvg: 10,
+      rssMax: 150,
+      inFlightAvg: 0,
+      inFlightMax: 1,
+      queuedMax: 0,
+      busyMs: 100,
+      okTurns: 1,
+      errorTurns: 0,
+      cancelledTurns: 0,
+      outTokens: 10,
+      rejected: 0,
+      phaseMs: { loading: 0, waiting: 0, prepare: 1, prefill: 10, decode: 89, running: 0 },
+      rateOutTokens: 9,
+      rateOutMs: 89,
+      ratePrefillTokens: 256,
+      ratePrefillMs: 10,
+    };
+    const sampleProc = {
+      procKey: 'proc-1',
+      pid: 1234,
+      startedAt: query.from - 10_000,
+      host: 'desktop',
+      version: '0.1.0',
+      port: 8080,
+      chip: 'Apple M4',
+      wiredLimitBytes: 64_000_000_000,
+      totalMemBytes: 128_000_000_000,
+      firstTs: query.from,
+      lastTs: query.to,
+      exitTs: null,
+    };
+    const sampleLoad = {
+      ts: query.from,
+      procKey: 'proc-1',
+      model: 'qwen3-8b',
+      modelType: 'qwen3',
+      capability: 'chat',
+      ms: 500,
+      ok: true,
+    };
+    const sampleSchedSnap = {
+      ts: query.from,
+      blockCapacity: 100,
+      allocatedBlocks: 10,
+      freeBlocks: 90,
+      reclaimableBlocks: 5,
+      watermarkBlocks: 20,
+      reservedBlocks: 0,
+      memoryCapacityBytes: 1_000_000,
+      maxBatchOccupancy: 2,
+      turns: 4,
+    };
+    const sampleSched = {
+      procKey: 'proc-1',
+      model: 'qwen3-8b',
+      latest: sampleSchedSnap,
+      snapshots: [sampleSchedSnap],
+      delta: {
+        globalSteps: 10,
+        admitted: 1,
+        completed: 1,
+        preemptions: 0,
+        preemptionsRecompute: 0,
+        preemptionsSsd: 0,
+        admissionDeferredBlocks: 0,
+        admissionDeferredState: 0,
+        rowsAllocEvicted: 0,
+        ssdRestoreBytes: 0,
+        ssdRestoreWaitMs: 0,
+        turns: 1,
+        occupancy: [{ occupancy: 1, steps: 10 }],
+      },
+    };
+
+    // 4. Malformed nested RuntimeSeries entries throw descriptive error.
+    seriesPayload = { ...validBase, points: [{ ...samplePoint, phaseMs: null }] };
+    await expect(proxy.fetchEngineSeries(query)).rejects.toThrow(/malformed runtime series payload/i);
+
+    seriesPayload = { ...validBase, procs: [{ ...sampleProc, procKey: 123 }] };
+    await expect(proxy.fetchEngineSeries(query)).rejects.toThrow(/malformed runtime series payload/i);
+
+    seriesPayload = { ...validBase, loads: [{ ...sampleLoad, ok: 'yes' }] };
+    await expect(proxy.fetchEngineSeries(query)).rejects.toThrow(/malformed runtime series payload/i);
+
+    seriesPayload = {
+      ...validBase,
+      sched: [{ ...sampleSched, delta: { ...sampleSched.delta, occupancy: null } }],
+    };
+    await expect(proxy.fetchEngineSeries(query)).rejects.toThrow(/malformed runtime series payload/i);
+
+    seriesPayload = {
+      ...validBase,
+      sched: [{ ...sampleSched, latest: { ...sampleSchedSnap, blockCapacity: 'bad' } }],
+    };
+    await expect(proxy.fetchEngineSeries(query)).rejects.toThrow(/malformed runtime series payload/i);
+
+    // 5. Malformed nested RuntimeLive degrades cleanly to offline unresponsive snapshot.
+    const validLiveProc = {
+      pid: 1234,
+      startedAt: query.from,
+      ts: query.to,
+      intervalMs: 1000,
+      host: 'desktop',
+      version: '0.1.0',
+      port: 8080,
+      status: 'running',
+      ageMs: 0,
+      formFactor: null,
+      persistPagedCache: null,
+      coldCapture: null,
+      health: 'ok',
+      mem: { active: 1, peak: 2, cache: 0, wiredLimit: 10, rss: 2 },
+      governor: null,
+      work: { ms: { loading: 0, waiting: 0, prepare: 0, prefill: 0, decode: 0, running: 0 } },
+      rates: { windowMs: 10_000, outputTps: null, prefillTps: null },
+      loading: [],
+      counters: { ok: 0, error: 0, cancelled: 0, rejected: 0, outputTokens: 0, loads: 0 },
+      models: [],
+      turns: [],
+    };
+
+    const { models: _omittedModels, ...procMissingModels } = validLiveProc;
+    livePayload = { now: query.to, status: 'running', supervisor: null, processes: [procMissingModels] };
+    const degradedMissingModels = await proxy.fetchEngineLive();
+    expect(degradedMissingModels.status).toBe('unresponsive');
+    expect(degradedMissingModels.supervisor).toBeNull();
+    expect(degradedMissingModels.processes).toEqual([]);
+
+    livePayload = {
+      now: query.to,
+      status: 'running',
+      supervisor: null,
+      processes: [{ ...validLiveProc, work: { ms: { loading: 0 } } }],
+    };
+    const degradedBadWork = await proxy.fetchEngineLive();
+    expect(degradedBadWork.status).toBe('unresponsive');
+    expect(degradedBadWork.processes).toEqual([]);
+
+    livePayload = {
+      now: query.to,
+      status: 'running',
+      supervisor: null,
+      processes: Array.from({ length: 33 }, () => validLiveProc),
+    };
+    const degradedTooManyProcs = await proxy.fetchEngineLive();
+    expect(degradedTooManyProcs.status).toBe('unresponsive');
+    expect(degradedTooManyProcs.processes).toEqual([]);
+
+    // 6. Omitted nullable fields on RuntimeLive (experts/pool/governor/coldCapture/formFactor/persistPagedCache/turns)
+    // normalize to explicit `null` (never `undefined`) so Engine UI `!== null` checks never throw!
+    const sparseProc = {
+      pid: 4444,
+      startedAt: query.from,
+      ts: query.to,
+      intervalMs: 1000,
+      host: 'desktop',
+      version: '0.1.0',
+      port: 8080,
+      status: 'running',
+      ageMs: 0,
+      health: 'ok',
+      mem: { active: 1, peak: 2, cache: 0, wiredLimit: 10, rss: 2 },
+      work: { ms: { loading: 0, waiting: 0, prepare: 0, prefill: 0, decode: 0, running: 0 } },
+      rates: { windowMs: 10_000 },
+      loading: [{ model: 'qwen3-8b', startedAt: query.from, phase: 'weights' }],
+      counters: { ok: 0, error: 0, cancelled: 0, rejected: 0, outputTokens: 0, loads: 0 },
+      models: [
+        {
+          name: 'qwen3-8b',
+          modelType: 'qwen3',
+          ctxWindow: 32768,
+          paged: false,
+          maxConcurrent: 1,
+          inFlight: 0,
+          queued: 0,
+        },
+      ],
+      turns: [{ traceId: 't-sparse', model: 'qwen3-8b', startedAt: query.from, stream: true }],
+    };
+    livePayload = { now: query.to, status: 'running', supervisor: null, processes: [sparseProc] };
+    const normalizedLive = await proxy.fetchEngineLive();
+    expect(normalizedLive.status).toBe('running');
+    expect(normalizedLive.supervisor).toBeNull();
+    expect(normalizedLive.processes).toHaveLength(1);
+    const normProc = normalizedLive.processes[0]!;
+    expect(normProc.formFactor).toBeNull();
+    expect(normProc.persistPagedCache).toBeNull();
+    expect(normProc.coldCapture).toBeNull();
+    expect(normProc.governor).toBeNull();
+    expect(normProc.rates).toEqual({ windowMs: 10_000, outputTps: null, prefillTps: null });
+    expect(normProc.loading).toEqual([
+      { model: 'qwen3-8b', startedAt: query.from, phase: 'weights', stepsDone: null, steps: null },
+    ]);
+    expect(normProc.models).toEqual([
+      {
+        name: 'qwen3-8b',
+        modelType: 'qwen3',
+        ctxWindow: 32768,
+        paged: false,
+        maxConcurrent: 1,
+        loadedAt: null,
+        loadMs: null,
+        inFlight: 0,
+        queued: 0,
+        queueLimit: null,
+        pool: null,
+        experts: null,
+        images: null,
+      },
+    ]);
+    expect(normProc.turns).toEqual([
+      {
+        traceId: 't-sparse',
+        model: 'qwen3-8b',
+        modelId: null,
+        ctxWindow: null,
+        startedAt: query.from,
+        stream: true,
+        dispatch: 'start',
+        phase: null,
+        waitMs: null,
+        slotMs: null,
+        slotReason: null,
+        prepareMs: null,
+        prefillElapsedMs: null,
+        decodeElapsedMs: null,
+        promptTokens: null,
+        cachedTokens: null,
+        prefillTotal: null,
+        prefillDone: null,
+        generatedTokens: null,
+        clientSession: null,
+      },
+    ]);
+
+    // 7. Malformed non-null experts / pool / governor / coldCapture / load / turn degrade cleanly to unresponsive!
+    const validModelBase = {
+      name: 'qwen3-8b',
+      modelType: 'qwen3',
+      ctxWindow: 32768,
+      paged: false,
+      maxConcurrent: 1,
+      loadedAt: null,
+      loadMs: null,
+      inFlight: 0,
+      queued: 0,
+      queueLimit: null,
+      pool: null,
+      experts: null,
+      images: null,
+    };
+    const malformedLiveProcs: unknown[] = [
+      { ...validLiveProc, models: [{ ...validModelBase, experts: { inMemory: 'bad' } }] },
+      { ...validLiveProc, models: [{ ...validModelBase, pool: {} }] },
+      { ...validLiveProc, governor: {} },
+      { ...validLiveProc, coldCapture: { blocks: 'bad', ms: 10 } },
+      { ...validLiveProc, loading: [{ model: 'qwen3-8b', startedAt: query.from, phase: 'unknown-phase' }] },
+      {
+        ...validLiveProc,
+        turns: [{ traceId: 't1', model: 'qwen3-8b', startedAt: query.from, stream: true, phase: 'bogus-phase' }],
+      },
+    ];
+    for (const badProc of malformedLiveProcs) {
+      livePayload = { now: query.to, status: 'running', supervisor: null, processes: [badProc] };
+      const degraded = await proxy.fetchEngineLive();
+      expect(degraded.status).toBe('unresponsive');
+      expect(degraded.supervisor).toBeNull();
+      expect(degraded.processes).toEqual([]);
+    }
+
+    // Exact boundary counts with valid entries are accepted.
+    seriesPayload = {
+      ...validBase,
+      points: Array.from({ length: 2001 }, () => samplePoint),
+      procs: Array.from({ length: 500 }, () => sampleProc),
+      loads: Array.from({ length: 5000 }, () => sampleLoad),
+      sched: Array.from({ length: 500 }, () => sampleSched),
+    };
+    const atLimit = await proxy.fetchEngineSeries(query);
+    expect(atLimit.points).toHaveLength(2001);
+    expect(atLimit.procs).toHaveLength(500);
+    expect(atLimit.loads).toHaveLength(5000);
+    expect(atLimit.sched).toHaveLength(500);
+  });
+});

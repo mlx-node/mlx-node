@@ -50,7 +50,8 @@ export function createRemoteScopedRuntime(runtime: RpcRuntime): RpcRuntime {
         return failure('E_FORBIDDEN', 'Gmail sign-in must be completed directly on the host Mac.');
       }
 
-      const res = await runtime.call(apiCall, signal);
+      const invoke = runtime.callLocal ?? runtime.call;
+      const res = await invoke.call(runtime, apiCall, signal);
 
       // Mask `canReveal` on POST /api/sessions/:id/export (leaving /export/scan and /export/check/* untouched).
       if (
@@ -77,7 +78,8 @@ export function createRemoteScopedRuntime(runtime: RpcRuntime): RpcRuntime {
       return runtime.subscribe(jobId, listener);
     },
     watchLive(listener) {
-      return runtime.watchLive((event) => {
+      const watch = runtime.watchLocalLive ?? runtime.watchLive;
+      return watch.call(runtime, (event) => {
         if (event.type === 'remote') return;
         listener(event);
       });

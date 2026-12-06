@@ -1,5 +1,5 @@
 .dialog {
-  width: min(34rem, calc(100vw - 2rem));
+  width: min(34rem, calc(100% - var(--space-8)));
   max-width: 100%;
 }
 
@@ -32,7 +32,7 @@
   background: var(--surface);
   color: var(--foreground);
   font-family: var(--font-code);
-  font-size: var(--text-code);
+  font-size: max(var(--text-code), var(--text-field-floor, 0px));
   line-height: 1;
   transition: border-color var(--duration-fast) var(--ease-standard);
 }

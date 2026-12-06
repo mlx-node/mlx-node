@@ -27,7 +27,7 @@ import { agentConfigDir } from '@mlx-node/agent/paths';
 import { readDesktopEndpoint } from '@mlx-node/server/host/desktop-endpoint';
 
 import type { SessionDetailResponse } from './agent-sessions/types.js';
-import type { EngineAction, IngestSummary, MainApiContext } from './api/context.js';
+import { queryInt, type EngineAction, type IngestSummary, type MainApiContext } from './api/context.js';
 import { dispatchMain, isApiPath, routePatternFor, splitSegments } from './api/dispatch.js';
 import { failure, toFailure, type ApiResponse } from './api/errors.js';
 import type { ContextCallsResponse } from './api/handlers/context-calls.js';
@@ -40,6 +40,7 @@ import {
 import { probeHostGpu } from './api/handlers/host.js';
 import type { RemoteControlHandler } from './api/handlers/remote.js';
 import { answerPromptPictures, PROMPT_PICTURES_ROUTE } from './api/handlers/sessions.js';
+import { MAX_BUCKETS, runtimeBucketSql } from './api/sql.js';
 import { AppUpdateFeed, readAppUpdateState, type AppUpdateAction } from './app-update.js';
 import { launchFromProbe, type HostTimings } from './chat/agent/agent-host.js';
 import type { EndpointReader } from './chat/agent/endpoint.js';
@@ -66,7 +67,7 @@ import { exportHostInput, exportKeys } from './export/host.js';
 import { checkModel, ModelChecks } from './export/model-check.js';
 import { hostNames, type ScrubSystem } from './export/scrub.js';
 import { GithubService, type GithubDeps } from './github/service.js';
-import { createLiveWatcher, type LiveEvent } from './live.js';
+import { createLiveWatcher, type LiveEvent, type LiveWatcher, type RuntimeLive } from './live.js';
 import { defaultModelsDir } from './models.js';
 import {
   dashboardDbPath,
@@ -77,6 +78,7 @@ import {
   systemOneHistoryPath,
 } from './paths.js';
 import { createRemoteFeed } from './remote/feed.js';
+import type { RemoteState } from './remote/types.js';
 import type { ChatScope } from './rpc/protocol.js';
 import { SystemOneService, type SystemOneJobSnapshot } from './systemone.js';
 import { WhatsNewStore } from './whats-new.js';
@@ -85,8 +87,44 @@ import { startInProcessDbWorker } from './worker/in-process.js';
 
 /** Incremental rescan cadence while the runtime is alive. */
 const INGEST_INTERVAL_MS = 30_000;
+/** Minimum gap between on-demand ingests triggered by remote `GET /api/runtime/series` calls. */
+const LOCAL_SERIES_INGEST_MIN_INTERVAL_MS = 1_000;
 /** Default budget for one shutdown step before the worker is terminated. */
 const DEFAULT_SHUTDOWN_TIMEOUT_MS = 5_000;
+const RUNTIME_LIVE_ROUTE = 'GET /api/runtime/live';
+const RUNTIME_SERIES_ROUTE = 'GET /api/runtime/series';
+
+function validateRuntimeSeriesQuery(
+  searchParams: URLSearchParams,
+): { ok: true; from: number; to: number; bucketMs: number } | { ok: false; response: ApiResponse } {
+  const from = queryInt(searchParams, 'from');
+  const to = queryInt(searchParams, 'to');
+  const bucketMs = queryInt(searchParams, 'bucketMs');
+  if (from === null || to === null || bucketMs === null) {
+    return { ok: false, response: failure('E_BAD_REQUEST', 'from, to and bucketMs are required') };
+  }
+  if (from > to) return { ok: false, response: failure('E_BAD_REQUEST', 'from must not be after to') };
+  runtimeBucketSql(bucketMs);
+  if ((to - from) / bucketMs > MAX_BUCKETS) {
+    return { ok: false, response: failure('E_BAD_REQUEST', `The range spans more than ${MAX_BUCKETS} buckets`) };
+  }
+  return { ok: true, from, to, bucketMs };
+}
+
+function isRuntimeLiveBody(value: unknown): value is RuntimeLive {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  const body = value as Record<string, unknown>;
+  return (
+    typeof body.now === 'number' &&
+    Number.isFinite(body.now) &&
+    typeof body.status === 'string' &&
+    Array.isArray(body.processes)
+  );
+}
+
+function engineSourceKey(active: RemoteState['active']): string {
+  return active.mode === 'remote-engine' ? `remote-engine:${active.hostId ?? ''}:${active.status}` : active.mode;
+}
 
 export type RuntimeLifecycleEvent = DbWorkerLifecycle;
 
@@ -257,6 +295,11 @@ export interface DashboardRuntime {
    * through a mutation.
    */
   call(call: ApiCall, signal?: AbortSignal): Promise<ApiResponse>;
+  /**
+   * Answer one API call using only this host's local telemetry and SQLite database
+   * (ignoring any active `remote-engine` override). Used for incoming remote peers.
+   */
+  callLocal(call: ApiCall, signal?: AbortSignal): Promise<ApiResponse>;
   /** Subscribe to a download job's progress events; returns the unsubscribe. */
   subscribe(jobId: string, listener: (event: DownloadEvent) => void): () => void;
   /**
@@ -264,6 +307,11 @@ export interface DashboardRuntime {
    * only while at least one listener is attached. Returns the unsubscribe.
    */
   watchLive(listener: (event: LiveEvent) => void): () => void;
+  /**
+   * Subscribe to this host's local-only live engine state and data-change events
+   * (ignoring any active `remote-engine` override). Used for incoming remote peers.
+   */
+  watchLocalLive(listener: (event: LiveEvent) => void): () => void;
   /** Open a Chat stream: the host state, or one conversation. Returns the unsubscribe. */
   watchChat(scope: ChatScope, send: (event: ChatHostEvent | ConversationEvent) => void): () => void;
   /** Subscribe to a System One job's status/result updates. Returns the unsubscribe. */
@@ -447,10 +495,119 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
       return (response.body as { models: { name: string }[] }).models.map((model) => model.name);
     },
   });
+  const supervisorPath = opts.supervisorPath ?? desktopSupervisorStatePath();
+  const remoteFeed = createRemoteFeed();
+  const isRemoteEngineActive = (): boolean => remoteFeed.current()?.active.mode === 'remote-engine';
+  const offlineRemoteRuntimeLive = (nowMs: number): RuntimeLive => ({
+    now: nowMs,
+    status: remoteFeed.current()?.active.status === 'connecting' ? 'starting' : 'unresponsive',
+    supervisor: null,
+    processes: [],
+  });
+  let localLive: LiveWatcher | null = null;
+  let watcherIngest: {
+    promise: Promise<IngestSummary>;
+    callers: Set<'live' | 'localLive'>;
+  } | null = null;
+  const runWatcherIngest = (source: 'live' | 'localLive'): Promise<IngestSummary> => {
+    if (watcherIngest !== null) {
+      watcherIngest.callers.add(source);
+      return watcherIngest.promise;
+    }
+    const callers = new Set<'live' | 'localLive'>([source]);
+    const entry = {
+      callers,
+      promise: worker
+        .ingest()
+        .then((summary) => {
+          // Each calling watcher emits via its own `reportIngest(summary)`; notify only the sibling not awaiting this pass.
+          if (!callers.has('live')) live.notifyIngested(summary);
+          if (!callers.has('localLive')) localLive?.notifyIngested(summary);
+          return summary;
+        })
+        .finally(() => {
+          if (watcherIngest === entry) watcherIngest = null;
+        }),
+    };
+    watcherIngest = entry;
+    return entry.promise;
+  };
   const live = createLiveWatcher({
     runtimeDir,
-    supervisorPath: opts.supervisorPath ?? desktopSupervisorStatePath(),
-    ingest: () => worker.ingest(),
+    supervisorPath,
+    ingest: () => runWatcherIngest('live'),
+    readExternal: async (): Promise<RuntimeLive | null> => {
+      if (!isRemoteEngineActive() || opts.remoteControl === undefined) return null;
+      const hostId = remoteFeed.current()?.active.hostId ?? undefined;
+      const expectedHostId = hostId || undefined;
+      try {
+        const res = await opts.remoteControl({
+          action: 'remote-engine-live',
+          ...(expectedHostId !== undefined ? { hostId: expectedHostId } : {}),
+        });
+        const currentActive = remoteFeed.current()?.active;
+        if (currentActive?.mode !== 'remote-engine') return null;
+        if (expectedHostId !== undefined && currentActive.hostId !== expectedHostId) {
+          return { now: Date.now(), status: 'starting', supervisor: null, processes: [] };
+        }
+        if (!res.ok && res.code === 'E_CONFLICT') {
+          return { now: Date.now(), status: 'starting', supervisor: null, processes: [] };
+        }
+        if (res.ok && isRuntimeLiveBody(res.body)) return res.body;
+      } catch {
+        const currentActive = remoteFeed.current()?.active;
+        if (currentActive?.mode !== 'remote-engine') return null;
+        if (expectedHostId !== undefined && currentActive.hostId !== expectedHostId) {
+          return { now: Date.now(), status: 'starting', supervisor: null, processes: [] };
+        }
+      }
+      return offlineRemoteRuntimeLive(Date.now());
+    },
+  });
+  const localReadLive: LiveWatcher = {
+    ...live,
+    readNow: () => live.readLocalNow(),
+  };
+  const ensureLocalLive = (): LiveWatcher => {
+    localLive ??= createLiveWatcher({
+      runtimeDir,
+      supervisorPath,
+      ingest: () => runWatcherIngest('localLive'),
+    });
+    return localLive;
+  };
+  const notifyIngested = (summary: IngestSummary): void => {
+    live.notifyIngested(summary);
+    localLive?.notifyIngested(summary);
+  };
+  let localSeriesIngestPromise: Promise<void> | null = null;
+  let lastLocalSeriesIngestAt = 0;
+  const refreshLocalSeriesIngest = (): Promise<void> => {
+    if (localSeriesIngestPromise !== null) return localSeriesIngestPromise;
+    if (Date.now() - lastLocalSeriesIngestAt < LOCAL_SERIES_INGEST_MIN_INTERVAL_MS) {
+      return Promise.resolve();
+    }
+    const run = worker
+      .ingest()
+      .then(notifyIngested)
+      .catch(() => undefined)
+      .finally(() => {
+        lastLocalSeriesIngestAt = Date.now();
+        if (localSeriesIngestPromise === run) localSeriesIngestPromise = null;
+      });
+    localSeriesIngestPromise = run;
+    return run;
+  };
+  let prevEngineSourceKey = 'local';
+  let prevWasRemoteEngine = false;
+  const stopRemoteEngineWatch = remoteFeed.subscribe((state) => {
+    const nextKey = engineSourceKey(state.active);
+    const nextIsRemoteEngine = state.active.mode === 'remote-engine';
+    if (nextKey !== prevEngineSourceKey && (prevWasRemoteEngine || nextIsRemoteEngine)) {
+      live.invalidate();
+    }
+    prevEngineSourceKey = nextKey;
+    prevWasRemoteEngine = nextIsRemoteEngine;
   });
   const workBase = chatOpts.baseEnv ?? process.env;
   const workHome = chatOpts.homeDir ?? homedir();
@@ -504,7 +661,7 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
     contextSizes: chatOpts.contextSizes ?? metricsContextDir(),
     providers,
     gmail,
-    live,
+    live: localReadLive,
     clientVersion: dashboardVersion(),
     webServer: { command: chatOpts.node?.command ?? webServerCommand(), script: webServerScript() },
     installAgent: chatOpts.installAgent,
@@ -526,7 +683,7 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
   const systemone = new SystemOneService({
     modelsDir,
     readEndpoint,
-    live,
+    live: localReadLive,
     historyPath: opts.systemOneHistoryPath ?? systemOneHistoryPath(),
   });
   const hostGpuAbort = new AbortController();
@@ -538,7 +695,6 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
     return hostGpuPromise;
   };
   const appUpdate = new AppUpdateFeed();
-  const remoteFeed = createRemoteFeed();
   const context: MainApiContext = {
     modelsDir,
     tracesDir,
@@ -588,7 +744,7 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
   const exportHost = () =>
     exportHostInput({
       ...keySources,
-      live: () => live.readNow(),
+      live: () => live.readLocalNow(),
       names: exportNames,
       version: appVersion,
       chatState: async () => {
@@ -600,7 +756,7 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
   // The boot ingest runs inside the worker; only the periodic rescan is driven
   // from here. It is the backstop of the live watcher's ingest, and reports to it.
   const ingestTimer = setInterval(() => {
-    void worker.ingest().then((summary) => live.notifyIngested(summary));
+    void worker.ingest().then(notifyIngested);
   }, opts.ingestIntervalMs ?? INGEST_INTERVAL_MS);
   ingestTimer.unref();
 
@@ -609,9 +765,11 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
   const drain = (): Promise<void> => {
     draining ??= (async () => {
       clearInterval(ingestTimer);
+      stopRemoteEngineWatch();
       hostGpuAbort.abort();
       exportChecks.close();
       live.close();
+      localLive?.close();
       // Abort and drain in-flight downloads BEFORE anything else so a shutdown
       // (SIGINT/SIGTERM → `process.exit`) can't kill the process mid-write and
       // orphan a partial, potentially multi-GB `.staging` tree, nor let a
@@ -628,6 +786,146 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
     return draining;
   };
 
+  async function executeCall(c: ApiCall, signal: AbortSignal | undefined, localOnly: boolean): Promise<ApiResponse> {
+    if (signal?.aborted) {
+      return failure('E_UNAVAILABLE', 'Dashboard request was cancelled before it started');
+    }
+    let url: URL;
+    try {
+      // A constant, trusted base: only the path + query of `c.path` are used.
+      url = new URL(c.path, 'http://localhost');
+    } catch {
+      return failure('E_BAD_REQUEST', `Malformed request path ${c.path}`);
+    }
+    if (!isApiPath(url.pathname)) {
+      return failure('E_NOT_FOUND', `No route matches ${c.method} ${url.pathname}`);
+    }
+    try {
+      // Ownership is data on the route, never a path list here. An unmatched
+      // request has no owner and is answered locally — its 405/404 needs no
+      // context, and a garbage path never costs a round trip.
+      //
+      // INSIDE the try: deciding the owner runs the same route matcher, which
+      // decodes each `:param`. A malformed escape threw from here, above the
+      // catch, so `call` rejected instead of answering — breaking the contract
+      // the catch below exists to keep. `worker.call` returns envelopes rather
+      // than throwing, so nesting it changes nothing else.
+      const route = routePatternFor(c.method, url.pathname);
+      if (route?.pattern === PROMPT_PICTURES_ROUTE) {
+        // Only this thread holds the pictures of messages sent in this app run; the worker reads the disk ones.
+        const id = decodeURIComponent(splitSegments(url.pathname)[2]!);
+        return await answerPromptPictures(
+          url.searchParams,
+          (ref, block) => chat.livePicture(id, ref, block),
+          (keys) =>
+            worker.call(
+              {
+                method: 'GET',
+                path: `/api/sessions/${encodeURIComponent(id)}/prompt-pictures?${new URLSearchParams({ keys }).toString()}`,
+                route: PROMPT_PICTURES_ROUTE,
+              },
+              signal,
+            ),
+        );
+      }
+      if (route?.pattern === EXPORT_SCAN_ROUTE) {
+        // The worker holds no secret: the app's keys and tokens go with the call, and the page's body never does.
+        if (c.bodyError !== undefined) return failure('E_BAD_REQUEST', c.bodyError);
+        try {
+          noBody(c.body);
+        } catch {
+          return failure('E_BAD_REQUEST', 'This request takes no body.');
+        }
+        const host = await exportHost();
+        const response = await worker.call(
+          { method: c.method, path: c.path, body: { host }, route: route.pattern },
+          signal,
+        );
+        if (!response.ok) return response;
+        const model = (response.body as { model: string | null }).model;
+        const check = { model: checkModel(await checkEngine(), model) };
+        return { ...response, body: { ...(response.body as object), check } };
+      }
+      // Only the model check reads a scan's text; a page never does.
+      if (route?.pattern === EXPORT_CHECK_TEXT_ROUTE) return failure('E_NOT_FOUND', 'No such route.');
+      if (route?.pattern === EXPORT_SAVE_ROUTE) {
+        if (c.bodyError !== undefined) return failure('E_BAD_REQUEST', c.bodyError);
+        const body = readExportSaveBody(c.body);
+        if (typeof body === 'string') return failure('E_BAD_REQUEST', body);
+        // Read again: a key the scan could not read is taken out of the zip too.
+        const keys = await exportKeys(keySources);
+        const response = await worker.call(
+          { method: c.method, path: c.path, body: { choice: body, keys }, route: route.pattern },
+          signal,
+        );
+        if (!response.ok) return response;
+        return { ...response, body: { ...(response.body as object), canReveal: opts.revealControl !== undefined } };
+      }
+      if (localOnly && route?.pattern === RUNTIME_LIVE_ROUTE) {
+        if (signal?.aborted) {
+          return failure('E_UNAVAILABLE', 'Dashboard request was cancelled before it started');
+        }
+        return { ok: true, status: 200, body: await live.readLocalNow() };
+      }
+      if (route?.pattern === RUNTIME_SERIES_ROUTE && c.method === 'GET') {
+        if (localOnly) {
+          const parsed = validateRuntimeSeriesQuery(url.searchParams);
+          if (!parsed.ok) return parsed.response;
+          // Commit freshly-written local JSONL samples before reading SQLite so headless hosts return up-to-date series.
+          await refreshLocalSeriesIngest();
+          if (signal?.aborted) {
+            return failure('E_UNAVAILABLE', 'Dashboard request was cancelled before it started');
+          }
+        } else if (isRemoteEngineActive() && opts.remoteControl !== undefined) {
+          const parsed = validateRuntimeSeriesQuery(url.searchParams);
+          if (!parsed.ok) return parsed.response;
+          if (signal?.aborted) {
+            return failure('E_UNAVAILABLE', 'Dashboard request was cancelled before it started');
+          }
+          const hostId = remoteFeed.current()?.active.hostId ?? undefined;
+          return await opts.remoteControl({
+            action: 'remote-engine-series',
+            from: parsed.from,
+            to: parsed.to,
+            bucketMs: parsed.bucketMs,
+            ...(hostId ? { hostId } : {}),
+          });
+        }
+      }
+      if (route?.thread === 'worker') {
+        const text = c.method === 'GET' ? sessionTextRoute(url.pathname) : null;
+        const needles = text === null ? null : chat.redactionNeedles();
+        const response = await worker.call(
+          {
+            method: c.method,
+            path: c.path,
+            body: c.body,
+            ...(c.bodyError !== undefined ? { bodyError: c.bodyError } : {}),
+            route: route.pattern,
+          },
+          signal,
+        );
+        if (needles === null || !response.ok) return response;
+        return { ...response, body: redactSessionText(response.body, text === 'detail', await needles) };
+      }
+      if (signal?.aborted) {
+        return failure('E_UNAVAILABLE', 'Dashboard request was cancelled before it started');
+      }
+      return await dispatchMain(context, {
+        method: c.method,
+        pathname: url.pathname,
+        query: url.searchParams,
+        body: c.body,
+        ...(c.bodyError !== undefined ? { bodyError: c.bodyError } : {}),
+      });
+    } catch (err) {
+      // `dispatchMain` converts handler throws itself; this catches a fault in
+      // matching (e.g. `decodeURIComponent` on a malformed `%` escape) so the
+      // documented "never rejects" contract holds for every caller.
+      return toFailure(err);
+    }
+  }
+
   return {
     modelsDir,
     tracesDir,
@@ -636,113 +934,11 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
     prefixCacheRoot,
     agentHome,
     context,
-    async call(c: ApiCall, signal?: AbortSignal): Promise<ApiResponse> {
-      if (signal?.aborted) {
-        return failure('E_UNAVAILABLE', 'Dashboard request was cancelled before it started');
-      }
-      let url: URL;
-      try {
-        // A constant, trusted base: only the path + query of `c.path` are used.
-        url = new URL(c.path, 'http://localhost');
-      } catch {
-        return failure('E_BAD_REQUEST', `Malformed request path ${c.path}`);
-      }
-      if (!isApiPath(url.pathname)) {
-        return failure('E_NOT_FOUND', `No route matches ${c.method} ${url.pathname}`);
-      }
-      try {
-        // Ownership is data on the route, never a path list here. An unmatched
-        // request has no owner and is answered locally — its 405/404 needs no
-        // context, and a garbage path never costs a round trip.
-        //
-        // INSIDE the try: deciding the owner runs the same route matcher, which
-        // decodes each `:param`. A malformed escape threw from here, above the
-        // catch, so `call` rejected instead of answering — breaking the contract
-        // the catch below exists to keep. `worker.call` returns envelopes rather
-        // than throwing, so nesting it changes nothing else.
-        const route = routePatternFor(c.method, url.pathname);
-        if (route?.pattern === PROMPT_PICTURES_ROUTE) {
-          // Only this thread holds the pictures of messages sent in this app run; the worker reads the disk ones.
-          const id = decodeURIComponent(splitSegments(url.pathname)[2]!);
-          return await answerPromptPictures(
-            url.searchParams,
-            (ref, block) => chat.livePicture(id, ref, block),
-            (keys) =>
-              worker.call(
-                {
-                  method: 'GET',
-                  path: `/api/sessions/${encodeURIComponent(id)}/prompt-pictures?${new URLSearchParams({ keys }).toString()}`,
-                  route: PROMPT_PICTURES_ROUTE,
-                },
-                signal,
-              ),
-          );
-        }
-        if (route?.pattern === EXPORT_SCAN_ROUTE) {
-          // The worker holds no secret: the app's keys and tokens go with the call, and the page's body never does.
-          if (c.bodyError !== undefined) return failure('E_BAD_REQUEST', c.bodyError);
-          try {
-            noBody(c.body);
-          } catch {
-            return failure('E_BAD_REQUEST', 'This request takes no body.');
-          }
-          const host = await exportHost();
-          const response = await worker.call(
-            { method: c.method, path: c.path, body: { host }, route: route.pattern },
-            signal,
-          );
-          if (!response.ok) return response;
-          const model = (response.body as { model: string | null }).model;
-          const check = { model: checkModel(await checkEngine(), model) };
-          return { ...response, body: { ...(response.body as object), check } };
-        }
-        // Only the model check reads a scan's text; a page never does.
-        if (route?.pattern === EXPORT_CHECK_TEXT_ROUTE) return failure('E_NOT_FOUND', 'No such route.');
-        if (route?.pattern === EXPORT_SAVE_ROUTE) {
-          if (c.bodyError !== undefined) return failure('E_BAD_REQUEST', c.bodyError);
-          const body = readExportSaveBody(c.body);
-          if (typeof body === 'string') return failure('E_BAD_REQUEST', body);
-          // Read again: a key the scan could not read is taken out of the zip too.
-          const keys = await exportKeys(keySources);
-          const response = await worker.call(
-            { method: c.method, path: c.path, body: { choice: body, keys }, route: route.pattern },
-            signal,
-          );
-          if (!response.ok) return response;
-          return { ...response, body: { ...(response.body as object), canReveal: opts.revealControl !== undefined } };
-        }
-        if (route?.thread === 'worker') {
-          const text = c.method === 'GET' ? sessionTextRoute(url.pathname) : null;
-          const needles = text === null ? null : chat.redactionNeedles();
-          const response = await worker.call(
-            {
-              method: c.method,
-              path: c.path,
-              body: c.body,
-              ...(c.bodyError !== undefined ? { bodyError: c.bodyError } : {}),
-              route: route.pattern,
-            },
-            signal,
-          );
-          if (needles === null || !response.ok) return response;
-          return { ...response, body: redactSessionText(response.body, text === 'detail', await needles) };
-        }
-        if (signal?.aborted) {
-          return failure('E_UNAVAILABLE', 'Dashboard request was cancelled before it started');
-        }
-        return await dispatchMain(context, {
-          method: c.method,
-          pathname: url.pathname,
-          query: url.searchParams,
-          body: c.body,
-          ...(c.bodyError !== undefined ? { bodyError: c.bodyError } : {}),
-        });
-      } catch (err) {
-        // `dispatchMain` converts handler throws itself; this catches a fault in
-        // matching (e.g. `decodeURIComponent` on a malformed `%` escape) so the
-        // documented "never rejects" contract holds for every caller.
-        return toFailure(err);
-      }
+    call(c: ApiCall, signal?: AbortSignal): Promise<ApiResponse> {
+      return executeCall(c, signal, false);
+    },
+    callLocal(c: ApiCall, signal?: AbortSignal): Promise<ApiResponse> {
+      return executeCall(c, signal, true);
     },
     subscribe(jobId: string, listener: (event: DownloadEvent) => void): () => void {
       return downloads.subscribe(jobId, listener);
@@ -757,6 +953,17 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
         stopLive();
         stopUpdate();
         stopRemote();
+      };
+    },
+    watchLocalLive(listener: (event: LiveEvent) => void): () => void {
+      if (draining !== null) return () => {};
+      const stopLive = ensureLocalLive().subscribe(listener);
+      const current = appUpdate.get();
+      if (current !== null) listener({ type: 'app-update', state: current });
+      const stopUpdate = appUpdate.subscribe((state) => listener({ type: 'app-update', state }));
+      return () => {
+        stopLive();
+        stopUpdate();
       };
     },
     setAppUpdate(value: unknown): boolean {

@@ -11,6 +11,8 @@ import type {
   PairingSessionInfo,
   RemoteState,
   RpcPort,
+  RuntimeLive,
+  RuntimeSeries,
   SavedRemoteHost,
 } from '@mlx-node/dashboard';
 import {
@@ -20,9 +22,11 @@ import {
 } from '@mlx-node/server/host/desktop-endpoint';
 import { afterEach, describe, expect, it } from 'vite-plus/test';
 
+import { createRemoteScopedRuntime } from '../../dashboard/src/remote/scope.js';
 import { isRemoteState } from '../../dashboard/src/remote/types.js';
 import { createRpcClient } from '../../dashboard/src/rpc/client.js';
 import { serveRuntimeOverPort, type RpcRuntime } from '../../dashboard/src/rpc/host.js';
+import { createDashboardRuntime } from '../../dashboard/src/runtime.js';
 import { fetchRemoteHostInfo } from '../src/remote/gateway.js';
 import {
   createPairedRpcPorts,
@@ -2721,5 +2725,826 @@ describe('RemoteManager: Mac Studio (Host) <-> MacBook Air (Client)', () => {
       expect(cappedRes.status).toBe(504);
     }
     expect(attemptedConnections).toBeLessThanOrEqual(8);
+  });
+
+  // =========================================================================
+  // Mode 2 Remote Engine Telemetry (Host RPC Port Reuse + Client Actions)
+  // =========================================================================
+
+  it('serves remote-engine-live and remote-engine-series end-to-end for inference-scoped Mode 2 clients, reuses host port, cleans up on stop/dispose, and rejects local mode', async () => {
+    const bus = createMockMdnsBus();
+    const sidecar = await createMockSidecar({ authToken: 'studio-telemetry-secret' });
+
+    const studioLivePayload = {
+      now: 1_700_000_100_000,
+      status: 'running',
+      supervisor: {
+        state: 'running',
+        pid: 4242,
+        generation: 1,
+        streak: 0,
+        shortLivedFailures: 0,
+        lastExit: null,
+        healthStatus: 'ok',
+        nativeErrorCount: 0,
+        nativeErrorsCapped: false,
+        lastNativeErrorContext: null,
+        lastNativeErrorAt: null,
+        failureReason: null,
+        writtenAt: 1_700_000_099_000,
+      },
+      processes: [
+        {
+          pid: 4242,
+          startedAt: 1_700_000_000_000,
+          ts: 1_700_000_099_500,
+          intervalMs: 1000,
+          host: 'desktop',
+          version: '0.1.0',
+          port: sidecar.port,
+          status: 'running',
+          ageMs: 500,
+          formFactor: 'desktop',
+          persistPagedCache: true,
+          coldCapture: null,
+          health: 'ok',
+          mem: {
+            active: 16_000_000_000,
+            peak: 18_000_000_000,
+            cache: 2_000_000_000,
+            wiredLimit: 128_000_000_000,
+            rss: 17_000_000_000,
+          },
+          governor: null,
+          work: { ms: { loading: 0, waiting: 0, prepare: 12, prefill: 240, decode: 1200, running: 0 } },
+          rates: { windowMs: 10_000, outputTps: 88.4, prefillTps: 2100 },
+          loading: [],
+          counters: { ok: 10, error: 0, cancelled: 0, outputTokens: 4096, loads: 1, rejected: 0 },
+          models: [],
+          turns: [
+            {
+              traceId: 'turn-studio-1',
+              model: 'Qwen/Qwen3-32B-4bit',
+              startedAt: 1_700_000_099_000,
+              stream: true,
+              clientSession: 'private-studio-session',
+            },
+          ],
+        },
+      ],
+    };
+
+    const studioSeriesPayload = {
+      range: { from: 1_700_000_000_000, to: 1_700_000_060_000 },
+      bucketMs: 5_000,
+      points: [
+        {
+          t: 1_700_000_000_000,
+          samples: 5,
+          memActiveAvg: 16_000_000_000,
+          memActiveMax: 16_000_000_000,
+          memPeakMax: 18_000_000_000,
+          memCacheAvg: 2_000_000_000,
+          rssMax: 17_000_000_000,
+          inFlightAvg: 1,
+          inFlightMax: 1,
+          queuedMax: 0,
+          busyMs: 1000,
+          okTurns: 1,
+          errorTurns: 0,
+          cancelledTurns: 0,
+          outTokens: 200,
+          rejected: 0,
+          phaseMs: { loading: 0, waiting: 0, prepare: 12, prefill: 240, decode: 748, running: 0 },
+          rateOutTokens: 199,
+          rateOutMs: 748,
+          ratePrefillTokens: 512,
+          ratePrefillMs: 240,
+        },
+      ],
+      procs: [],
+      loads: [],
+      sched: [],
+    };
+
+    let hostControlPortOpens = 0;
+    let hostControlPortCloses = 0;
+    const hostTelemetryCalls: ApiCall[] = [];
+
+    const hostRuntime: RpcRuntime = {
+      async call(call: ApiCall): Promise<ApiResponse> {
+        hostTelemetryCalls.push(call);
+        if (call.method === 'GET' && call.path === '/api/runtime/live') {
+          return { ok: true, status: 200, body: studioLivePayload };
+        }
+        if (call.method === 'GET' && call.path.startsWith('/api/runtime/series?')) {
+          return { ok: true, status: 200, body: studioSeriesPayload };
+        }
+        return { ok: false, status: 404, code: 'E_NOT_FOUND', message: `Unexpected path: ${call.path}` };
+      },
+      subscribe: () => () => {},
+      watchLive: () => () => {},
+    };
+
+    const studio = await createPeerHarness('Mac Studio', bus, {
+      getInferenceTarget: () => ({ url: sidecar.url, authToken: sidecar.authToken }),
+      openHostControlPort: async () => {
+        hostControlPortOpens += 1;
+        const [gatewayEnd, runtimeEnd] = createPairedRpcPorts();
+        const disposeRuntime = serveRuntimeOverPort(hostRuntime, runtimeEnd);
+        const origClose = gatewayEnd.close.bind(gatewayEnd);
+        let closed = false;
+        const wrapped: RpcPort = {
+          postMessage: (msg) => gatewayEnd.postMessage(msg),
+          listen: (events) => gatewayEnd.listen(events),
+          close: () => {
+            if (!closed) {
+              closed = true;
+              hostControlPortCloses += 1;
+            }
+            origClose();
+          },
+        };
+        cleanups.push(() => {
+          disposeRuntime();
+          runtimeEnd.close();
+          gatewayEnd.close();
+        });
+        return wrapped;
+      },
+    });
+    const air = await createPeerHarness('MacBook Air', bus);
+
+    // 1. In local mode, remote-engine-live & remote-engine-series return 409 E_CONFLICT.
+    const localLive = await air.manager.handleAction({ action: 'remote-engine-live' });
+    expect(localLive).toEqual({
+      ok: false,
+      code: 'E_CONFLICT',
+      status: 409,
+      message: 'Remote engine is not active.',
+    });
+    const localSeries = await air.manager.handleAction({
+      action: 'remote-engine-series',
+      from: 1_700_000_000_000,
+      to: 1_700_000_060_000,
+      bucketMs: 5_000,
+    });
+    expect(localSeries).toEqual({
+      ok: false,
+      code: 'E_CONFLICT',
+      status: 409,
+      message: 'Remote engine is not active.',
+    });
+
+    // Neither action is exposed via /api/remote/* (dispatchLocalRemoteCall).
+    const hiddenLive = await dispatchLocalRemoteCall({ method: 'GET', path: '/api/remote/engine/live' }, (req) =>
+      air.manager.handleAction(req),
+    );
+    expect(hiddenLive.ok).toBe(false);
+    if (!hiddenLive.ok) expect(hiddenLive.code).toBe('E_NOT_FOUND');
+
+    // 2. Mac Studio shares inference-only; MacBook Air pairs with inference-only scope and connects in Mode 2.
+    await studio.manager.handleAction({ action: 'update-host', payload: { mode: 'inference', advertiseMdns: false } });
+    const studioHostId = studio.manager.getState().host.hostId;
+    const pairStart = await studio.manager.handleAction({ action: 'start-pairing', payload: { scope: 'inference' } });
+    expect(pairStart.ok).toBe(true);
+    const { pairingCode } = (pairStart as { ok: true; body: PairingSessionInfo }).body;
+    const paired = await air.manager.handleAction({ action: 'pair-host', payload: { pairingCode } });
+    expect(paired.ok).toBe(true);
+
+    const conn = await air.manager.handleAction({
+      action: 'connect',
+      payload: { mode: 'remote-engine', hostId: studioHostId },
+    });
+    expect(conn.ok).toBe(true);
+    // Telemetry port must NOT have been opened eagerly before any telemetry call arrives.
+    expect(hostControlPortOpens).toBe(0);
+
+    // 3. Fire concurrent live + series calls from MacBook Air -> host opens ONE RpcPort and reuses it!
+    const [liveRes1, seriesRes1, liveRes2] = await Promise.all([
+      air.manager.handleAction({ action: 'remote-engine-live' }),
+      air.manager.handleAction({
+        action: 'remote-engine-series',
+        from: 1_700_000_000_000,
+        to: 1_700_000_060_000,
+        bucketMs: 5_000,
+      }),
+      air.manager.handleAction({ action: 'remote-engine-live' }),
+    ]);
+
+    expect(liveRes1.ok).toBe(true);
+    if (liveRes1.ok) {
+      const body = liveRes1.body as {
+        status: string;
+        supervisor: unknown;
+        processes: Array<{ pid: number; turns: Array<{ clientSession: unknown }> }>;
+      };
+      expect(body.status).toBe('running');
+      expect(body.supervisor).toBeNull();
+      expect(body.processes[0]?.pid).toBe(4242);
+      expect(body.processes[0]?.turns[0]?.clientSession).toBeNull();
+    }
+    expect(liveRes2.ok).toBe(true);
+    expect(seriesRes1).toEqual({ ok: true, status: 200, body: studioSeriesPayload });
+    expect(hostControlPortOpens).toBe(1);
+    expect(hostControlPortCloses).toBe(0);
+    expect(hostTelemetryCalls.map((c) => `${c.method} ${c.path}`).sort()).toEqual([
+      'GET /api/runtime/live',
+      'GET /api/runtime/live',
+      'GET /api/runtime/series?from=1700000000000&to=1700000060000&bucketMs=5000',
+    ]);
+
+    // 4. Invalid series params on client -> 400 E_BAD_REQUEST before hitting host.
+    const badSeries = await air.manager.handleAction({
+      action: 'remote-engine-series',
+      from: 0,
+      to: 2001 * 5_000,
+      bucketMs: 5_000,
+    });
+    expect(badSeries.ok).toBe(false);
+    if (!badSeries.ok) {
+      expect(badSeries.code).toBe('E_BAD_REQUEST');
+      expect(badSeries.status).toBe(400);
+    }
+
+    // 5. Stopping host sharing closes the host telemetry port cleanly.
+    await studio.manager.handleAction({ action: 'update-host', payload: { mode: 'off' } });
+    expect(hostControlPortCloses).toBe(1);
+
+    // 6. Re-enabling host sharing lazily opens a fresh port on next request, and dispose() closes it.
+    const fixedPort = studio.manager.getState().host.port;
+    await studio.manager.handleAction({
+      action: 'update-host',
+      payload: { mode: 'inference', port: fixedPort, advertiseMdns: false },
+    });
+    const newPort = studio.manager.getState().host.boundPort!;
+    // Reconnect Air to new ephemeral port (since gatewayPortOverride: 0 binds a fresh port).
+    const pairStart2 = await studio.manager.handleAction({ action: 'start-pairing', payload: { scope: 'inference' } });
+    const { pairingCode: code2 } = (pairStart2 as { ok: true; body: PairingSessionInfo }).body;
+    await air.manager.handleAction({ action: 'pair-host', payload: { pairingCode: code2 } });
+    const conn2 = await air.manager.handleAction({
+      action: 'connect',
+      payload: { mode: 'remote-engine', hostId: studioHostId },
+    });
+    expect(conn2.ok).toBe(true);
+    expect(air.manager.getState().active.hostAddress).toBe(`127.0.0.1:${String(newPort)}`);
+
+    const liveAfterRestart = await air.manager.handleAction({ action: 'remote-engine-live' });
+    expect(liveAfterRestart.ok).toBe(true);
+    expect(hostControlPortOpens).toBe(2);
+    expect(hostControlPortCloses).toBe(1);
+
+    await studio.manager.dispose();
+    expect(hostControlPortCloses).toBe(2);
+
+    // 7. Offline boot resume (activeMode === 'remote-engine', engineProxy === null):
+    // remote-engine-live returns unresponsive snapshot, remote-engine-series returns empty series.
+    await air.manager.dispose();
+    const airOffline = await createPeerHarness('MacBook Air', bus, {
+      remoteDir: air.remoteDir,
+      secretBox: air.secretBox,
+      probeTimeoutMs: 300,
+    });
+    expect(airOffline.manager.getState().active.mode).toBe('remote-engine');
+    expect(airOffline.manager.getState().active.status).toBe('error');
+
+    const offlineLive = await airOffline.manager.handleAction({ action: 'remote-engine-live' });
+    expect(offlineLive.ok).toBe(true);
+    if (offlineLive.ok) {
+      expect(offlineLive.body).toEqual({
+        now: expect.any(Number),
+        status: 'unresponsive',
+        supervisor: null,
+        processes: [],
+      });
+    }
+    const offlineSeries = await airOffline.manager.handleAction({
+      action: 'remote-engine-series',
+      from: 1_000,
+      to: 61_000,
+      bucketMs: 5_000,
+    });
+    expect(offlineSeries).toEqual({
+      ok: true,
+      status: 200,
+      body: {
+        range: { from: 1_000, to: 61_000 },
+        bucketMs: 5_000,
+        points: [],
+        procs: [],
+        loads: [],
+        sched: [],
+      },
+    });
+  });
+
+  it('3-device isolation: Mac A paired only to Mac B receives ONLY Mac B local telemetry even while Mac B is in Mode 2 connected to Mac C', async () => {
+    const bus = createMockMdnsBus();
+    const nowMs = Date.now();
+    const seriesFrom = Math.floor((nowMs - 60_000) / 5_000) * 5_000;
+    const seriesTo = seriesFrom + 60_000;
+    const sampleTs = seriesFrom + 10_000;
+
+    // Mac C: third-party host with its own private telemetry (Mac A is NEVER paired with Mac C).
+    const sidecarC = await createMockSidecar({
+      authToken: 'mac-c-secret',
+      models: [{ id: 'mac-c-private-model', model_family: 'qwen3' }],
+      label: 'mac-c-sidecar',
+    });
+
+    const macCLivePayload: RuntimeLive = {
+      now: nowMs,
+      status: 'running',
+      supervisor: null,
+      processes: [
+        {
+          pid: 9903,
+          startedAt: nowMs - 120_000,
+          ts: nowMs,
+          intervalMs: 1000,
+          host: 'desktop',
+          version: 'mac-c-secret',
+          port: sidecarC.port,
+          status: 'running',
+          ageMs: 0,
+          formFactor: 'desktop',
+          persistPagedCache: true,
+          coldCapture: null,
+          health: 'ok',
+          mem: {
+            active: 40_000_000_000,
+            peak: 42_000_000_000,
+            cache: 2_000_000_000,
+            wiredLimit: 192_000_000_000,
+            rss: 41_000_000_000,
+          },
+          governor: null,
+          work: { ms: { loading: 0, waiting: 0, prepare: 1, prefill: 20, decode: 200, running: 0 } },
+          rates: { windowMs: 10_000, outputTps: 111, prefillTps: 2222 },
+          loading: [],
+          counters: { ok: 7, error: 0, cancelled: 0, outputTokens: 700, loads: 1, rejected: 0 },
+          models: [],
+          turns: [],
+        },
+      ],
+    };
+
+    const macCSeriesPayload: RuntimeSeries = {
+      range: { from: seriesFrom, to: seriesTo },
+      bucketMs: 5_000,
+      points: [],
+      procs: [
+        {
+          procKey: 'mac-c-proc-9903',
+          pid: 9903,
+          startedAt: nowMs - 120_000,
+          host: 'desktop',
+          version: 'mac-c-secret',
+          port: sidecarC.port,
+          chip: 'Mac C Ultra Secret',
+          wiredLimitBytes: 192_000_000_000,
+          totalMemBytes: 256_000_000_000,
+          firstTs: seriesFrom,
+          lastTs: seriesTo,
+          exitTs: null,
+        },
+      ],
+      loads: [],
+      sched: [],
+    };
+
+    let macCTelemetryCalls = 0;
+    const macC = await createPeerHarness('Mac C', bus, {
+      getInferenceTarget: () => ({ url: sidecarC.url, authToken: sidecarC.authToken }),
+      studioCallHandler: async (call) => {
+        if (call.method === 'GET' && call.path === '/api/runtime/live') {
+          macCTelemetryCalls += 1;
+          return { ok: true, status: 200, body: macCLivePayload };
+        }
+        if (call.method === 'GET' && call.path.startsWith('/api/runtime/series?')) {
+          macCTelemetryCalls += 1;
+          return { ok: true, status: 200, body: macCSeriesPayload };
+        }
+        return { ok: false, status: 404, code: 'E_NOT_FOUND', message: `Unexpected path: ${call.path}` };
+      },
+    });
+    await macC.manager.handleAction({ action: 'update-host', payload: { mode: 'inference', advertiseMdns: false } });
+    const macCHostId = macC.manager.getState().host.hostId;
+    const macCPairStart = await macC.manager.handleAction({
+      action: 'start-pairing',
+      payload: { scope: 'inference' },
+    });
+    expect(macCPairStart.ok).toBe(true);
+    const { pairingCode: macCPairCode } = (macCPairStart as { ok: true; body: PairingSessionInfo }).body;
+
+    // Mac B: real DashboardRuntime with its own local heartbeat + local SQLite series,
+    // wired to Mac B's RemoteManager AND scoped via createRemoteScopedRuntime for incoming remote ports.
+    const sidecarB = await createMockSidecar({
+      authToken: 'mac-b-secret',
+      models: [{ id: 'mac-b-local-model', model_family: 'qwen3' }],
+      label: 'mac-b-sidecar',
+    });
+    const macBDashDir = await makeTempDir('portato-mac-b-dash-');
+    const macBRuntimeDir = join(macBDashDir, 'runtime');
+    await mkdir(join(macBDashDir, 'models'), { recursive: true });
+    await mkdir(join(macBDashDir, 'traces'), { recursive: true });
+    await mkdir(macBRuntimeDir, { recursive: true });
+
+    const macBStartedAt = nowMs - 60_000;
+    await writeFile(
+      join(macBRuntimeDir, `live-${String(process.pid)}.json`),
+      JSON.stringify({
+        v: 3,
+        pid: process.pid,
+        startedAt: macBStartedAt,
+        ts: nowMs,
+        intervalMs: 1000,
+        host: 'desktop',
+        version: 'mac-b-local',
+        port: sidecarB.port,
+        formFactor: 'desktop',
+        persistPagedCache: true,
+        coldCapture: null,
+        health: 'ok',
+        mem: {
+          active: 12_000_000_000,
+          peak: 13_000_000_000,
+          cache: 1_000_000_000,
+          wiredLimit: 64_000_000_000,
+          rss: 12_500_000_000,
+        },
+        governor: null,
+        work: { ms: { loading: 0, waiting: 0, prepare: 2, prefill: 30, decode: 150, running: 0 } },
+        rates: { windowMs: 10_000, outputTps: 44, prefillTps: 888 },
+        loading: [],
+        counters: { ok: 3, error: 0, cancelled: 0, outputTokens: 300, loads: 1, rejected: 0 },
+        models: [],
+        turns: [],
+      }),
+    );
+
+    const dayPrefix = new Date(sampleTs).toISOString().slice(0, 10);
+    await writeFile(
+      join(macBRuntimeDir, `${dayPrefix}-${String(process.pid)}.jsonl`),
+      `${[
+        JSON.stringify({
+          v: 1,
+          k: 'proc',
+          ts: sampleTs,
+          pid: process.pid,
+          startedAt: macBStartedAt,
+          host: 'desktop',
+          version: 'mac-b-local',
+          port: sidecarB.port,
+          wiredLimitBytes: 64_000_000_000,
+          totalMemBytes: 96_000_000_000,
+          chip: 'Mac B Local Chip',
+        }),
+        JSON.stringify({
+          v: 1,
+          k: 'sample',
+          ts: sampleTs,
+          pid: process.pid,
+          startedAt: macBStartedAt,
+          dtMs: 5000,
+          busy: true,
+          busyMs: 1200,
+          health: 'ok',
+          memActive: 12_000_000_000,
+          memPeak: 13_000_000_000,
+          memCache: 1_000_000_000,
+          rss: 12_500_000_000,
+          inFlight: 1,
+          queued: 0,
+          resident: 1,
+          dOk: 1,
+          dError: 0,
+          dCancelled: 0,
+          dOutTokens: 120,
+          dRejected: 0,
+        }),
+      ].join('\n')}\n`,
+    );
+
+    let macBManagerRef: RemoteManager | null = null;
+    const macBRuntime = createDashboardRuntime({
+      inProcessWorker: true,
+      dbPath: ':memory:',
+      modelsDir: join(macBDashDir, 'models'),
+      tracesDir: join(macBDashDir, 'traces'),
+      runtimeDir: macBRuntimeDir,
+      supervisorPath: join(macBDashDir, 'supervisor.json'),
+      agentHome: join(macBDashDir, 'agent-home'),
+      chat: { tempRoots: [], root: join(macBDashDir, 'chat'), homeDir: join(macBDashDir, 'home') },
+      probeHostGpu: async () => undefined,
+      remoteControl: async (req) => {
+        if (macBManagerRef === null) {
+          return { ok: false, status: 503, code: 'E_UNAVAILABLE', message: 'Not initialized' };
+        }
+        return await macBManagerRef.handleAction(req);
+      },
+    });
+    cleanups.push(() => macBRuntime.close());
+    await macBRuntime.ingestNow();
+
+    const macB = await createPeerHarness('Mac B', bus, {
+      getInferenceTarget: () => ({ url: sidecarB.url, authToken: sidecarB.authToken }),
+      onStateChange: (state) => {
+        macBRuntime.setRemoteState(state);
+      },
+      openHostControlPort: async () => {
+        const [gatewayEnd, runtimeEnd] = createPairedRpcPorts();
+        const disposeRuntime = serveRuntimeOverPort(createRemoteScopedRuntime(macBRuntime), runtimeEnd);
+        cleanups.push(() => {
+          disposeRuntime();
+          runtimeEnd.close();
+          gatewayEnd.close();
+        });
+        return gatewayEnd;
+      },
+    });
+    macBManagerRef = macB.manager;
+    macBRuntime.setRemoteState(macB.manager.getState());
+
+    // Mac B pairs with Mac C and connects to Mac C in Mode 2 (remote-engine).
+    const bPairedC = await macB.manager.handleAction({ action: 'pair-host', payload: { pairingCode: macCPairCode } });
+    expect(bPairedC.ok).toBe(true);
+    const bConnC = await macB.manager.handleAction({
+      action: 'connect',
+      payload: { mode: 'remote-engine', hostId: macCHostId },
+    });
+    expect(bConnC.ok).toBe(true);
+
+    // Sanity check: Mac B's OWN local dashboard sees Mac C's telemetry because Mac B is in Mode 2 connected to Mac C!
+    const bOwnLive = await macBRuntime.call({ method: 'GET', path: '/api/runtime/live' });
+    expect(bOwnLive.ok).toBe(true);
+    expect(bOwnLive.ok ? (bOwnLive.body as RuntimeLive).processes[0]?.pid : null).toBe(9903);
+    const bOwnSeries = await macBRuntime.call({
+      method: 'GET',
+      path: `/api/runtime/series?from=${String(seriesFrom)}&to=${String(seriesTo)}&bucketMs=5000`,
+    });
+    expect(bOwnSeries.ok).toBe(true);
+    expect(bOwnSeries.ok ? (bOwnSeries.body as RuntimeSeries).procs[0]?.chip : null).toBe('Mac C Ultra Secret');
+
+    // Now Mac B shares inference; Mac A pairs ONLY with Mac B and connects to Mac B in Mode 2.
+    await macB.manager.handleAction({ action: 'update-host', payload: { mode: 'inference', advertiseMdns: false } });
+    const macBHostId = macB.manager.getState().host.hostId;
+    const macBPairStart = await macB.manager.handleAction({
+      action: 'start-pairing',
+      payload: { scope: 'inference' },
+    });
+    expect(macBPairStart.ok).toBe(true);
+    const { pairingCode: macBPairCode } = (macBPairStart as { ok: true; body: PairingSessionInfo }).body;
+
+    const macA = await createPeerHarness('Mac A', bus);
+    const aPairedB = await macA.manager.handleAction({ action: 'pair-host', payload: { pairingCode: macBPairCode } });
+    expect(aPairedB.ok).toBe(true);
+    const aConnB = await macA.manager.handleAction({
+      action: 'connect',
+      payload: { mode: 'remote-engine', hostId: macBHostId },
+    });
+    expect(aConnB.ok).toBe(true);
+
+    // Record Mac C call count before Mac A queries Mac B.
+    const macCCallsBefore = macCTelemetryCalls;
+
+    // Mac A queries live & series through Mac B -> MUST receive ONLY Mac B's local telemetry, NEVER Mac C's!
+    const aLiveRes = await macA.manager.handleAction({ action: 'remote-engine-live' });
+    expect(aLiveRes.ok).toBe(true);
+    if (aLiveRes.ok) {
+      const live = aLiveRes.body as RuntimeLive;
+      expect(live.status).toBe('running');
+      expect(live.supervisor).toBeNull();
+      expect(live.processes).toHaveLength(1);
+      expect(live.processes[0]?.pid).toBe(process.pid);
+      expect(live.processes[0]?.version).toBe('mac-b-local');
+    }
+
+    const aSeriesRes = await macA.manager.handleAction({
+      action: 'remote-engine-series',
+      from: seriesFrom,
+      to: seriesTo,
+      bucketMs: 5_000,
+    });
+    expect(aSeriesRes.ok).toBe(true);
+    if (aSeriesRes.ok) {
+      const series = aSeriesRes.body as RuntimeSeries;
+      expect(series.range).toEqual({ from: seriesFrom, to: seriesTo });
+      expect(series.bucketMs).toBe(5_000);
+      expect(series.procs).toHaveLength(1);
+      expect(series.procs[0]?.chip).toBe('Mac B Local Chip');
+      expect(series.procs[0]?.pid).toBe(process.pid);
+      expect(series.points.length).toBeGreaterThanOrEqual(1);
+    }
+
+    // Mac C's telemetry endpoint must NEVER have been queried by Mac A's requests to Mac B.
+    expect(macCTelemetryCalls).toBe(macCCallsBefore);
+  });
+
+  it('rejects remote-engine-live and remote-engine-series with E_CONFLICT on mismatched hostId (pre-call and across A->B switch)', async () => {
+    const bus = createMockMdnsBus();
+    const sidecarA = await createMockSidecar({ authToken: 'host-a-tok', label: 'host-a' });
+    const sidecarB = await createMockSidecar({ authToken: 'host-b-tok', label: 'host-b' });
+
+    const nowMs = 1_700_000_100_000;
+    const from = 1_700_000_000_000;
+    const to = 1_700_000_060_000;
+    const makeLive = (pid: number, version: string): RuntimeLive => ({
+      now: nowMs,
+      status: 'running',
+      supervisor: null,
+      processes: [
+        {
+          pid,
+          startedAt: nowMs - 60_000,
+          ts: nowMs,
+          intervalMs: 1000,
+          host: 'desktop',
+          version,
+          port: 8080,
+          status: 'running',
+          ageMs: 0,
+          formFactor: 'desktop',
+          persistPagedCache: true,
+          coldCapture: null,
+          health: 'ok',
+          mem: { active: 1000, peak: 2000, cache: 0, wiredLimit: 8000, rss: 1500 },
+          governor: null,
+          work: { ms: { loading: 0, waiting: 0, prepare: 0, prefill: 10, decode: 50, running: 0 } },
+          rates: { windowMs: 10_000, outputTps: 40, prefillTps: 400 },
+          loading: [],
+          counters: { ok: 1, error: 0, cancelled: 0, rejected: 0, outputTokens: 100, loads: 1 },
+          models: [],
+          turns: [],
+        },
+      ],
+    });
+    const makeSeries = (procKey: string, pid: number): RuntimeSeries => ({
+      range: { from, to },
+      bucketMs: 5_000,
+      points: [],
+      procs: [
+        {
+          procKey,
+          pid,
+          startedAt: nowMs - 60_000,
+          host: 'desktop',
+          version: procKey,
+          port: 8080,
+          chip: procKey,
+          wiredLimitBytes: null,
+          totalMemBytes: null,
+          firstTs: from,
+          lastTs: to,
+          exitTs: null,
+        },
+      ],
+      loads: [],
+      sched: [],
+    });
+
+    let gateHostA = false;
+    const hostAWaiters: Array<() => void> = [];
+    let hostACalls = 0;
+
+    const hostA = await createPeerHarness('Host A', bus, {
+      getInferenceTarget: () => ({ url: sidecarA.url, authToken: sidecarA.authToken }),
+      studioCallHandler: async (call) => {
+        hostACalls += 1;
+        if (gateHostA) {
+          await new Promise<void>((resolve) => {
+            hostAWaiters.push(resolve);
+          });
+        }
+        if (call.path === '/api/runtime/live') return { ok: true, status: 200, body: makeLive(1111, 'host-a') };
+        if (call.path.startsWith('/api/runtime/series?')) {
+          return { ok: true, status: 200, body: makeSeries('host-a-proc', 1111) };
+        }
+        return { ok: false, status: 404, code: 'E_NOT_FOUND', message: 'not found' };
+      },
+    });
+    const hostB = await createPeerHarness('Host B', bus, {
+      getInferenceTarget: () => ({ url: sidecarB.url, authToken: sidecarB.authToken }),
+      studioCallHandler: async (call) => {
+        if (call.path === '/api/runtime/live') return { ok: true, status: 200, body: makeLive(2222, 'host-b') };
+        if (call.path.startsWith('/api/runtime/series?')) {
+          return { ok: true, status: 200, body: makeSeries('host-b-proc', 2222) };
+        }
+        return { ok: false, status: 404, code: 'E_NOT_FOUND', message: 'not found' };
+      },
+    });
+    const air = await createPeerHarness('MacBook Air', bus);
+
+    await hostA.manager.handleAction({ action: 'update-host', payload: { mode: 'inference', advertiseMdns: false } });
+    await hostB.manager.handleAction({ action: 'update-host', payload: { mode: 'inference', advertiseMdns: false } });
+    const hostAId = hostA.manager.getState().host.hostId;
+    const hostBId = hostB.manager.getState().host.hostId;
+
+    const pairA = await hostA.manager.handleAction({ action: 'start-pairing', payload: { scope: 'inference' } });
+    const pairB = await hostB.manager.handleAction({ action: 'start-pairing', payload: { scope: 'inference' } });
+    await air.manager.handleAction({
+      action: 'pair-host',
+      payload: { pairingCode: (pairA as { ok: true; body: PairingSessionInfo }).body.pairingCode },
+    });
+    await air.manager.handleAction({
+      action: 'pair-host',
+      payload: { pairingCode: (pairB as { ok: true; body: PairingSessionInfo }).body.pairingCode },
+    });
+
+    // Connect MacBook Air to Host A.
+    const connA = await air.manager.handleAction({
+      action: 'connect',
+      payload: { mode: 'remote-engine', hostId: hostAId },
+    });
+    expect(connA.ok).toBe(true);
+
+    // 1. Matching hostId succeeds.
+    const okLive = await air.manager.handleAction({ action: 'remote-engine-live', hostId: hostAId });
+    expect(okLive.ok).toBe(true);
+    expect(okLive.ok ? (okLive.body as RuntimeLive).processes[0]?.pid : null).toBe(1111);
+
+    const okSeries = await air.manager.handleAction({
+      action: 'remote-engine-series',
+      from,
+      to,
+      bucketMs: 5_000,
+      hostId: hostAId,
+    });
+    expect(okSeries.ok).toBe(true);
+    expect(okSeries.ok ? (okSeries.body as RuntimeSeries).procs[0]?.procKey : null).toBe('host-a-proc');
+
+    // 2. Pre-call mismatched hostId returns 409 E_CONFLICT immediately without contacting Host A.
+    const callsBeforeMismatch = hostACalls;
+    const mismatchLive = await air.manager.handleAction({ action: 'remote-engine-live', hostId: hostBId });
+    expect(mismatchLive).toEqual({
+      ok: false,
+      code: 'E_CONFLICT',
+      status: 409,
+      message: 'Active remote host changed.',
+    });
+    const mismatchSeries = await air.manager.handleAction({
+      action: 'remote-engine-series',
+      from,
+      to,
+      bucketMs: 5_000,
+      hostId: hostBId,
+    });
+    expect(mismatchSeries).toEqual({
+      ok: false,
+      code: 'E_CONFLICT',
+      status: 409,
+      message: 'Active remote host changed.',
+    });
+    expect(hostACalls).toBe(callsBeforeMismatch);
+
+    // 3. In-flight A->B switch: gate Host A responses, start live + series for Host A,
+    // then switch Air to Host B before Host A responds -> Host A's in-flight calls MUST return E_CONFLICT!
+    gateHostA = true;
+    const inFlightLiveA = air.manager.handleAction({ action: 'remote-engine-live', hostId: hostAId });
+    const inFlightSeriesA = air.manager.handleAction({
+      action: 'remote-engine-series',
+      from,
+      to,
+      bucketMs: 5_000,
+      hostId: hostAId,
+    });
+    await waitFor(() => hostAWaiters.length === 2, 3_000, 'Host A live + series calls in flight');
+
+    const connB = await air.manager.handleAction({
+      action: 'connect',
+      payload: { mode: 'remote-engine', hostId: hostBId },
+    });
+    expect(connB.ok).toBe(true);
+
+    // Release Host A waiters (if still open) and verify both stale in-flight calls fail with 409 E_CONFLICT.
+    for (const release of hostAWaiters.splice(0)) release();
+    const [staleLiveRes, staleSeriesRes] = await Promise.all([inFlightLiveA, inFlightSeriesA]);
+    expect(staleLiveRes).toEqual({
+      ok: false,
+      code: 'E_CONFLICT',
+      status: 409,
+      message: 'Active remote host changed.',
+    });
+    expect(staleSeriesRes).toEqual({
+      ok: false,
+      code: 'E_CONFLICT',
+      status: 409,
+      message: 'Active remote host changed.',
+    });
+
+    // Queries bound to Host B now succeed cleanly and return Host B telemetry!
+    const liveB = await air.manager.handleAction({ action: 'remote-engine-live', hostId: hostBId });
+    expect(liveB.ok).toBe(true);
+    expect(liveB.ok ? (liveB.body as RuntimeLive).processes[0]?.pid : null).toBe(2222);
+
+    const seriesB = await air.manager.handleAction({
+      action: 'remote-engine-series',
+      from,
+      to,
+      bucketMs: 5_000,
+      hostId: hostBId,
+    });
+    expect(seriesB.ok).toBe(true);
+    expect(seriesB.ok ? (seriesB.body as RuntimeSeries).procs[0]?.procKey : null).toBe('host-b-proc');
   });
 });

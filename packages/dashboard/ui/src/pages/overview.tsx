@@ -62,6 +62,7 @@ import {
 import { modelSeries } from '../lib/model-colors';
 import { findLocalModel } from '../lib/model-usage';
 import { alignedRange } from '../lib/range';
+import { useRemoteSnapshot, type ActiveRemoteConnection } from '../lib/remote';
 import { OTHER_KEY, otherLabel, pivotByModel, topModels } from '../lib/timeseries';
 import type {
   CacheResponse,
@@ -187,11 +188,13 @@ function usePageAtLeastMd(ref: RefObject<Element | null>): boolean {
 
 function EnginePanel({
   live,
+  remoteEngine,
   latest,
   locals,
   history,
 }: {
   live: RuntimeLive | undefined;
+  remoteEngine: ActiveRemoteConnection | null;
   latest: TurnRow | undefined;
   locals: ModelsResponse | undefined;
   history: ReturnType<typeof useLiveHistory>;
@@ -216,10 +219,21 @@ function EnginePanel({
   const dot = STATUS_DOT[live.status];
   const failedTitle = FAILED_TITLE[live.status];
   const shimmer = live.status === 'loading' || live.status === 'starting' || live.status === 'restarting';
+  const remoteHostLabel =
+    remoteEngine === null ? null : (remoteEngine.hostName ?? remoteEngine.hostAddress ?? 'Remote Mac');
   const statusRow = (
     <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
       <LiveDot tone={dot.tone} pulse={dot.pulse} label={dot.label} showLabel shimmer={shimmer} />
-      {process === null ? null : (
+      {remoteHostLabel !== null ? (
+        process === null ? (
+          <span className="text-body text-secondary">{`Remote · ${remoteHostLabel}`}</span>
+        ) : (
+          <span className="text-body text-secondary tabular-nums">
+            {`Remote · ${remoteHostLabel} · up `}
+            <SwapText text={formatDuration(Math.max(0, live.now - process.startedAt))} granularity="char" />
+          </span>
+        )
+      ) : process === null ? null : (
         <span className="text-body text-secondary tabular-nums">
           {`${HOST_WORD[process.host]} · :${String(process.port)} · up `}
           <SwapText text={formatDuration(Math.max(0, live.now - process.startedAt))} granularity="char" />
@@ -237,6 +251,34 @@ function EnginePanel({
         </Link>
       </Alert>
     );
+  } else if (remoteEngine !== null && remoteHostLabel !== null) {
+    if (live.status === 'starting' || remoteEngine.status === 'connecting') {
+      body = <p className="text-body text-secondary">{`Connecting to ${remoteHostLabel}…`}</p>;
+    } else if (
+      live.status === 'unresponsive' ||
+      process?.status === 'unresponsive' ||
+      ((remoteEngine.status === 'reconnecting' || remoteEngine.status === 'error') && process === null)
+    ) {
+      body = (
+        <div className="grid gap-1">
+          <p className="text-body">{`Cannot reach ${remoteHostLabel}.`}</p>
+          <p className="text-body text-secondary">
+            {remoteEngine.error ?? 'Waiting for the remote engine to respond.'}
+          </p>
+        </div>
+      );
+    } else if (live.status === 'restarting') {
+      body = <p className="text-body text-secondary">Waiting for the inference process.</p>;
+    } else if (live.status === 'stopped' || process === null) {
+      body = (
+        <div className="grid gap-1">
+          <p className="text-body">{`Inference is not running on ${remoteHostLabel}.`}</p>
+          <p className="text-body text-secondary">Start it on the host Mac, or switch back to This Mac.</p>
+        </div>
+      );
+    } else {
+      body = <ProcessBody live={live} process={process} latest={latest} locals={locals} history={history} />;
+    }
   } else if (live.status === 'stopped' || process === null) {
     const exit = live.supervisor?.lastExit ?? null;
     body = (
@@ -387,6 +429,8 @@ export default function Overview(): ReactElement {
   const [params, setSearch] = useSearchParams();
   const navigate = useNavigate();
   const live = useRuntimeLive();
+  const remote = useRemoteSnapshot();
+  const remoteEngine = remote?.active.mode === 'remote-engine' ? remote.active : null;
   const history = useLiveHistory();
   const dataVersion = useDataVersion();
   // A data event re-aligns the window; inside one hour the request paths stay equal.
@@ -592,7 +636,13 @@ export default function Overview(): ReactElement {
         {status.text}
       </p>
       <PageGrid>
-        <EnginePanel live={live} latest={turns.data?.rows[0]} locals={models.data} history={history} />
+        <EnginePanel
+          live={live}
+          remoteEngine={remoteEngine}
+          latest={remoteEngine !== null ? undefined : turns.data?.rows[0]}
+          locals={models.data}
+          history={history}
+        />
         <Panel title="Health" className="col-span-12 @md:col-span-4">
           <KeyValue
             layout="rows"

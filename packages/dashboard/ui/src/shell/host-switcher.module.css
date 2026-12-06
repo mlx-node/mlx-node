@@ -51,13 +51,8 @@
   color: var(--text-muted);
 }
 
-.infoDot {
-  --dot-tone: var(--info);
-}
-
 .popover {
-  width: 20rem;
-  max-width: calc(100vw - 1.5rem);
+  width: min(20rem, var(--radix-popover-content-available-width, 20rem));
   padding: var(--space-2);
 }
 
@@ -96,6 +91,7 @@
 .headMeta {
   color: var(--text-secondary);
   font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
 }
 
 .section {
@@ -106,7 +102,7 @@
 .sectionLabel {
   margin: 0;
   padding: 0 var(--space-2);
-  color: var(--text-muted);
+  color: var(--text-secondary);
   font-size: var(--text-xs);
   font-weight: 500;
 }
@@ -127,7 +123,7 @@
   gap: var(--space-2);
   padding: var(--space-1-5) var(--space-2);
   border: 0;
-  border-radius: var(--radius-inset);
+  border-radius: calc(var(--radius-panel) - var(--space-2));
   background: transparent;
   color: var(--foreground);
   font: inherit;
@@ -176,6 +172,7 @@
   overflow: hidden;
   color: var(--text-secondary);
   font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -186,7 +183,7 @@
   align-items: center;
   gap: var(--space-2);
   padding: var(--space-1-5) var(--space-2);
-  border-radius: var(--radius-inset);
+  border-radius: calc(var(--radius-panel) - var(--space-2));
 }
 
 .hostRow[data-active] {
@@ -217,7 +214,7 @@
   gap: var(--space-2);
   padding: var(--space-1-5) var(--space-2);
   border: 0;
-  border-radius: var(--radius-inset);
+  border-radius: calc(var(--radius-panel) - var(--space-2));
   background: transparent;
   color: var(--text-secondary);
   font: inherit;

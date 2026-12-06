@@ -162,6 +162,8 @@ export function HistorySection({
   live,
   starts,
   rangeControl,
+  remoteHostName,
+  remoteHostKind,
 }: {
   series: RuntimeSeries | undefined;
   state: ChartState;
@@ -169,6 +171,8 @@ export function HistorySection({
   live: RuntimeLive | undefined;
   starts: readonly number[];
   rangeControl: ReactNode;
+  remoteHostName?: string | null;
+  remoteHostKind?: 'portato' | 'mlx-serve' | null;
 }): ReactElement {
   const alive = useMemo(
     () => new Set((live?.processes ?? []).filter((p) => p.status !== 'dead').map((p) => procKeyOf(p))),
@@ -216,8 +220,15 @@ export function HistorySection({
             `${formatDuration(totals.busyMs)} of ${formatDuration(totals.coveredMs)}`,
           ].join(' · ');
 
+  const description =
+    remoteHostName != null && remoteHostName.length > 0
+      ? remoteHostKind === 'mlx-serve'
+        ? `History is unavailable for standalone mlx serve (${remoteHostName}).`
+        : `All inference processes on ${remoteHostName}.`
+      : 'All inference processes on this machine.';
+
   return (
-    <PageSection title="History" description="All inference processes on this machine." actions={rangeControl}>
+    <PageSection title="History" description={description} actions={rangeControl}>
       <div className="grid gap-3">
         <StatGroup label="History">
           <StatTile

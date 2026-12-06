@@ -238,13 +238,19 @@ export type RemoteActionName =
   | 'pair-host'
   | 'add-manual-host'
   | 'forget-host'
-  | 'connect';
+  | 'connect'
+  | 'remote-engine-live'
+  | 'remote-engine-series';
 
 const REMOTE_CALL_ID_MAX_CHARS = 128;
 const REMOTE_ENTITY_ID_MAX_CHARS = 256;
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isValidRemoteEntityId(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0 && value.length <= REMOTE_ENTITY_ID_MAX_CHARS;
 }
 
 /** MAIN's `{type: 'mlx-remote-port', portId}` carrying a transferred Remote Control client port. */
@@ -348,6 +354,20 @@ function isValidRemoteActionRequest(value: unknown): value is Record<string, unk
     case 'cancel-pairing':
     case 'discover':
       return keys === 1;
+    case 'remote-engine-live':
+      return keys === 1 || (keys === 2 && isValidRemoteEntityId(value.hostId));
+    case 'remote-engine-series':
+      return (
+        (keys === 4 || (keys === 5 && isValidRemoteEntityId(value.hostId))) &&
+        typeof value.from === 'number' &&
+        typeof value.to === 'number' &&
+        typeof value.bucketMs === 'number' &&
+        Number.isSafeInteger(value.from) &&
+        Number.isSafeInteger(value.to) &&
+        Number.isSafeInteger(value.bucketMs) &&
+        value.bucketMs > 0 &&
+        value.from <= value.to
+      );
     case 'revoke-device':
       return (
         keys === 2 &&

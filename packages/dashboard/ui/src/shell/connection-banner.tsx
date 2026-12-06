@@ -39,7 +39,7 @@ function ConnectionBannerView({ connected, remote, pathname, search, navigate }:
         if (safe !== null) navigate(safe);
       }
     } catch (err) {
-      toast.error('Could not return to This Mac', { description: errMessage(err) });
+      toast.error('Could not return to this Mac', { description: errMessage(err) });
     } finally {
       setBusyAction(null);
     }
@@ -85,7 +85,7 @@ function ConnectionBannerView({ connected, remote, pathname, search, navigate }:
               loading={busyAction === 'local'}
               onClick={() => void backToLocal()}
             >
-              Back to This Mac
+              Back to this Mac
             </Button>
           </div>
         </div>
@@ -107,7 +107,7 @@ function ConnectionBannerView({ connected, remote, pathname, search, navigate }:
               loading={busyAction === 'local'}
               onClick={() => void backToLocal()}
             >
-              Back to This Mac
+              Back to this Mac
             </Button>
           </div>
         </div>
@@ -142,7 +142,7 @@ function ConnectionBannerView({ connected, remote, pathname, search, navigate }:
                 loading={busyAction === 'local'}
                 onClick={() => void backToLocal()}
               >
-                Back to This Mac
+                Back to this Mac
               </Button>
             </span>
           </span>
@@ -172,7 +172,7 @@ function ConnectionBannerView({ connected, remote, pathname, search, navigate }:
                 loading={busyAction === 'local'}
                 onClick={() => void backToLocal()}
               >
-                Use This Mac
+                Use this Mac
               </Button>
             </span>
           </span>
