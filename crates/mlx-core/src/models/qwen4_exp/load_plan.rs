@@ -449,6 +449,20 @@ fn plan_lanes(
     )
 }
 
+/// Total device memory held back for vision when a checkpoint carries vision
+/// weights: the lazy projector weights (`inventory.vision_bytes`) plus the
+/// bounded L1 vision feature cache (`vision_feature_cache_budget_bytes`). Zero
+/// when the checkpoint has no vision weights.
+pub(super) fn vision_reserve_bytes(c: &Config, inventory: &LoadInventory) -> u64 {
+    if inventory.vision_bytes == 0 {
+        0
+    } else {
+        inventory
+            .vision_bytes
+            .saturating_add(super::media::vision_feature_cache_budget_bytes(c))
+    }
+}
+
 /// [`plan_store_with_margin`] with `states` bytes beside the pool in the allowance.
 #[allow(clippy::too_many_arguments)]
 fn plan_lanes_with_margin(
@@ -477,7 +491,7 @@ fn plan_lanes_with_margin(
         .active_bytes
         .saturating_add(live.registered_pool_bytes)
         .saturating_add(inventory.store_fixed_bytes)
-        .saturating_add(inventory.vision_bytes)
+        .saturating_add(vision_reserve_bytes(c, inventory))
         .saturating_add(state_staging(c, has_mtp, disk));
     let store = plan_streamed_store(&StreamedInputs {
         hard,
@@ -743,7 +757,7 @@ pub(super) fn estimate_with_margin(
         .store
         .expert_cap_bytes
         .saturating_add(decision.store.row_cache_bytes)
-        .saturating_add(inventory.vision_bytes);
+        .saturating_add(vision_reserve_bytes(c, inventory));
     let plan = plan_engine_with_margin(
         label,
         c,

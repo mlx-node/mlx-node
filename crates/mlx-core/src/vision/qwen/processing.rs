@@ -127,6 +127,30 @@ impl QwenImageProcessor {
     }
 
     /// Plan both `[grid_t, grid_h, grid_w]` and merged language-token counts
+    /// directly from pre-validated `(width, height)` image dimensions without
+    /// re-parsing encoded image headers.
+    pub(crate) fn plan_grids_and_token_counts_from_dimensions(
+        &self,
+        dims: &[(u32, u32)],
+        spatial_merge_size: i32,
+    ) -> Result<(Vec<[i32; 3]>, Vec<usize>)> {
+        let mut grids = Vec::with_capacity(dims.len());
+        let mut counts = Vec::with_capacity(dims.len());
+        for &(width, height) in dims {
+            let geometry = self.plan_geometry(width, height)?;
+            let count = merged_image_token_count(
+                geometry.grid_t,
+                geometry.grid_h,
+                geometry.grid_w,
+                spatial_merge_size,
+            )?;
+            grids.push([geometry.grid_t, geometry.grid_h, geometry.grid_w]);
+            counts.push(count);
+        }
+        Ok((grids, counts))
+    }
+
+    /// Plan both `[grid_t, grid_h, grid_w]` and merged language-token counts
     /// for each encoded image from image headers alone (no pixel decoding, no
     /// resizing, no MLX array allocation).
     pub(crate) fn plan_grids_and_token_counts(
@@ -134,8 +158,7 @@ impl QwenImageProcessor {
         images: &[&[u8]],
         spatial_merge_size: i32,
     ) -> Result<(Vec<[i32; 3]>, Vec<usize>)> {
-        let mut grids = Vec::with_capacity(images.len());
-        let mut counts = Vec::with_capacity(images.len());
+        let mut dims = Vec::with_capacity(images.len());
         for data in images {
             let reader = ImageReader::new(Cursor::new(*data))
                 .with_guessed_format()
@@ -149,17 +172,9 @@ impl QwenImageProcessor {
                     "Failed to inspect image dimensions: {e}"
                 ))
             })?;
-            let geometry = self.plan_geometry(width, height)?;
-            let count = merged_image_token_count(
-                geometry.grid_t,
-                geometry.grid_h,
-                geometry.grid_w,
-                spatial_merge_size,
-            )?;
-            grids.push([geometry.grid_t, geometry.grid_h, geometry.grid_w]);
-            counts.push(count);
+            dims.push((width, height));
         }
-        Ok((grids, counts))
+        self.plan_grids_and_token_counts_from_dimensions(&dims, spatial_merge_size)
     }
 
     fn plan_geometry(&self, orig_width: u32, orig_height: u32) -> Result<QwenImageGeometry> {

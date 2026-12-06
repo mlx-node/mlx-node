@@ -33,9 +33,9 @@ const MAGIC: &[u8; 4] = b"Q4PS";
 const RECURRENT_NONE: u8 = 0;
 const RECURRENT_F32: u8 = 1;
 const RECURRENT_INT8: u8 = 2;
-/// Upper bound on encoded `media_digests` per state (`IMAGE_LIMITS.max_images` is 4)
+/// Upper bound on encoded `media_digests` per state (`IMAGE_LIMITS.max_images` is 64)
 /// so corrupted disk payloads cannot allocate unbounded vectors during decode.
-const MAX_MEDIA_DIGESTS: usize = 16;
+const MAX_MEDIA_DIGESTS: usize = 64;
 
 /// Counters of the stored states and of their disk tier, read by
 /// `residencyInfo`.
@@ -535,6 +535,17 @@ pub(super) struct Qwen4Codec {
     has_mtp: bool,
 }
 
+impl Qwen4Codec {
+    pub(super) fn from_shape(shape: &LaneShape) -> Self {
+        Self {
+            span: shape.span,
+            layers: shape.layers,
+            grid: shape.grid,
+            has_mtp: shape.has_mtp,
+        }
+    }
+}
+
 impl PrefixCodec for Qwen4Codec {
     type StoreState = Cell;
     type DecodedState = Cell;
@@ -648,12 +659,7 @@ impl Disk {
         telemetry: Arc<Telemetry>,
         shape: &LaneShape,
     ) -> Result<Self> {
-        let codec = Qwen4Codec {
-            span: shape.span,
-            layers: shape.layers,
-            grid: shape.grid,
-            has_mtp: shape.has_mtp,
-        };
+        let codec = Qwen4Codec::from_shape(shape);
         PrefixDisk::open(tier, Arc::clone(&telemetry.disk), codec).map(Self)
     }
 

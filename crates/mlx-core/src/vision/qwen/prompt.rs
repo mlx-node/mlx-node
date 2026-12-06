@@ -753,39 +753,178 @@ pub(crate) fn merge_input_ids_with_image_features(
     MxArray::stack(refs, Some(0))
 }
 
+/// Probe `(width, height)` from image headers alone under strict format and
+/// allocation bounds:
+/// - Accepts only `{JPEG, PNG, GIF, WebP}`.
+/// - Parses PNG `IHDR` directly from the first 33 bytes so `iCCP`/`zTXt`/`iTXt`
+///   metadata chunks are never decompressed on the header-probing path.
+/// - Bounds JPEG/GIF/WebP header inspection to a 1 MiB `image::Limits` cap.
+fn probe_header_dimensions(bytes: &[u8]) -> Result<(u32, u32)> {
+    const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    const HEADER_PROBE_MAX_ALLOC: u64 = 1 << 20;
+
+    let format = image::guess_format(&bytes[..bytes.len().min(64)])
+        .map_err(|_| crate::vision::validate::image_processing_error("unsupported image format"))?;
+    let (w, h) = match format {
+        image::ImageFormat::Png => {
+            if bytes.len() < 33
+                || bytes[..8] != PNG_SIGNATURE
+                || u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) != 13
+                || &bytes[12..16] != b"IHDR"
+            {
+                return Err(crate::vision::validate::image_processing_error(
+                    "invalid PNG header",
+                ));
+            }
+            let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+            let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+            if w > i32::MAX as u32 || h > i32::MAX as u32 {
+                return Err(crate::vision::validate::image_processing_error(
+                    "invalid PNG dimensions",
+                ));
+            }
+            (w, h)
+        }
+        image::ImageFormat::Jpeg | image::ImageFormat::Gif | image::ImageFormat::WebP => {
+            let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
+            let mut limits = image::Limits::default();
+            limits.max_alloc = Some(HEADER_PROBE_MAX_ALLOC);
+            reader.limits(limits);
+            reader
+                .into_dimensions()
+                .map_err(crate::vision::validate::image_processing_error)?
+        }
+        _ => {
+            return Err(crate::vision::validate::image_processing_error(
+                "unsupported image format",
+            ));
+        }
+    };
+    if w == 0 || h == 0 {
+        return Err(crate::vision::validate::image_processing_error(
+            "image has zero dimensions",
+        ));
+    }
+    Ok((w, h))
+}
+
 /// Optional admission budget, checked from encoded headers before image decode.
 #[derive(Clone, Copy)]
 pub(crate) struct ImageLimits {
     pub max_images: usize,
     pub max_pixels: u64,
+    pub max_total_pixels: u64,
     pub max_encoded_bytes: usize,
+    pub max_total_encoded_bytes: usize,
 }
 impl ImageLimits {
-    pub fn validate(&self, images: &[Vec<u8>]) -> Result<()> {
+    /// Zero-copy check of image count, per-image encoded byte cap, and
+    /// aggregate encoded byte budget across borrowed byte slices.
+    pub fn validate_byte_budget<B: AsRef<[u8]>>(&self, images: &[B]) -> Result<()> {
         if images.len() > self.max_images {
             return Err(crate::vision::validate::image_processing_error(format!(
                 "image count exceeds the {} image conversation budget",
                 self.max_images
             )));
         }
+        let mut total_bytes = 0usize;
         for bytes in images {
-            if bytes.len() > self.max_encoded_bytes {
+            let len = bytes.as_ref().len();
+            if len > self.max_encoded_bytes {
                 return Err(crate::vision::validate::image_processing_error(
                     "image exceeds the encoded byte budget",
                 ));
             }
-            let (w, h) = image::ImageReader::new(std::io::Cursor::new(bytes))
-                .with_guessed_format()
-                .map_err(crate::vision::validate::image_processing_error)?
-                .into_dimensions()
-                .map_err(crate::vision::validate::image_processing_error)?;
-            if u64::from(w) * u64::from(h) > self.max_pixels {
+            total_bytes = total_bytes.checked_add(len).ok_or_else(|| {
+                crate::vision::validate::image_processing_error(
+                    "total image payload exceeds the encoded byte budget",
+                )
+            })?;
+            if total_bytes > self.max_total_encoded_bytes {
                 return Err(crate::vision::validate::image_processing_error(
-                    "image exceeds the pixel budget",
+                    "total image payload exceeds the encoded byte budget",
                 ));
             }
         }
         Ok(())
+    }
+
+    /// Zero-copy check of image count, per-image encoded byte cap, and
+    /// aggregate encoded byte budget directly over borrowed
+    /// `ChatMessage::images` buffers BEFORE copying any bytes.
+    pub fn validate_message_byte_budget(&self, messages: &[ChatMessage]) -> Result<()> {
+        let mut count = 0usize;
+        for msg in messages {
+            if let Some(ref images) = msg.images {
+                count = count.saturating_add(images.len());
+                if count > self.max_images {
+                    return Err(crate::vision::validate::image_processing_error(format!(
+                        "image count exceeds the {} image conversation budget",
+                        self.max_images
+                    )));
+                }
+            }
+        }
+        let mut total_bytes = 0usize;
+        for msg in messages {
+            if let Some(ref images) = msg.images {
+                for img in images {
+                    let len = img.as_ref().len();
+                    if len > self.max_encoded_bytes {
+                        return Err(crate::vision::validate::image_processing_error(
+                            "image exceeds the encoded byte budget",
+                        ));
+                    }
+                    total_bytes = total_bytes.checked_add(len).ok_or_else(|| {
+                        crate::vision::validate::image_processing_error(
+                            "total image payload exceeds the encoded byte budget",
+                        )
+                    })?;
+                    if total_bytes > self.max_total_encoded_bytes {
+                        return Err(crate::vision::validate::image_processing_error(
+                            "total image payload exceeds the encoded byte budget",
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Validate count, per-image and aggregate byte caps, format allowlist,
+    /// and per-image / aggregate pixel caps from headers alone, returning the
+    /// probed `(width, height)` for each image so callers avoid re-parsing
+    /// image headers.
+    pub fn validate_dimensions(&self, images: &[Vec<u8>]) -> Result<Vec<(u32, u32)>> {
+        self.validate_byte_budget(images)?;
+        let mut dims = Vec::with_capacity(images.len());
+        let mut total_pixels = 0u64;
+        for bytes in images {
+            let (w, h) = probe_header_dimensions(bytes)?;
+            let pixels = u64::from(w).saturating_mul(u64::from(h));
+            if pixels > self.max_pixels {
+                return Err(crate::vision::validate::image_processing_error(
+                    "image exceeds the pixel budget",
+                ));
+            }
+            total_pixels = total_pixels.checked_add(pixels).ok_or_else(|| {
+                crate::vision::validate::image_processing_error(
+                    "total image pixel area exceeds the pixel budget",
+                )
+            })?;
+            if total_pixels > self.max_total_pixels {
+                return Err(crate::vision::validate::image_processing_error(
+                    "total image pixel area exceeds the pixel budget",
+                ));
+            }
+            dims.push((w, h));
+        }
+        Ok(dims)
+    }
+
+    #[cfg(test)]
+    pub fn validate(&self, images: &[Vec<u8>]) -> Result<()> {
+        self.validate_dimensions(images).map(|_| ())
     }
 }
 
@@ -799,6 +938,9 @@ pub(crate) async fn expanded_prompt_token_count(
     limits: Option<ImageLimits>,
 ) -> Result<u32> {
     let tokens = prompt_tokens.to_vec();
+    if let Some(limits) = limits {
+        limits.validate_message_byte_budget(&messages)?;
+    }
     let images = extract_images_from_messages(&messages);
     if images.is_empty() {
         return u32::try_from(tokens.len())
@@ -809,11 +951,14 @@ pub(crate) async fn expanded_prompt_token_count(
     })?;
 
     napi::bindgen_prelude::spawn_blocking(move || {
-        if let Some(limits) = limits {
-            limits.validate(&images)?;
-        }
-        let prompt_len =
-            plan_expanded_image_prompt_len(&image_processor, spatial_merge_size, &tokens, &images)?;
+        let prompt_len = if let Some(limits) = limits {
+            let dims = limits.validate_dimensions(&images)?;
+            let (_, counts) = image_processor
+                .plan_grids_and_token_counts_from_dimensions(&dims, spatial_merge_size)?;
+            expanded_image_prompt_len(&tokens, &counts)?
+        } else {
+            plan_expanded_image_prompt_len(&image_processor, spatial_merge_size, &tokens, &images)?
+        };
         u32::try_from(prompt_len)
             .map_err(|_| Error::from_reason("expanded prompt token count exceeds u32"))
     })

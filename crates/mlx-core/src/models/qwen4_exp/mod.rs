@@ -779,11 +779,22 @@ impl ChatBackend for Inner {
         self.disarm_exclusive_draft_turn();
         result
     }
+    fn validate_image_messages_budget(&self, messages: &[ChatMessage]) -> Result<()> {
+        media::IMAGE_LIMITS.validate_message_byte_budget(messages)
+    }
     fn run_multimodal_turn(
         &mut self,
         args: &mut crate::engine::backend::WholeTurnArgs<'_>,
     ) -> Result<crate::engine::backend::TurnOutput> {
-        self.run_media(args)
+        let images = args.media.images.to_vec();
+        self.run_media_owned(args, images)
+    }
+    fn run_multimodal_turn_owned(
+        &mut self,
+        mut args: crate::engine::backend::WholeTurnArgs<'_>,
+        images: Vec<Vec<u8>>,
+    ) -> Result<crate::engine::backend::TurnOutput> {
+        self.run_media_owned(&mut args, images)
     }
     fn session_media(&self) -> crate::engine::plan::MediaCapabilities {
         if self.decoder.media_digests.is_empty() {
@@ -1658,6 +1669,8 @@ impl Qwen4ExpModel {
                                     .lock()
                                     .unwrap_or_else(|e| e.into_inner());
                                 let held_back = decoder.weights.held_back_bytes();
+                                let vision_reserve =
+                                    load_plan::vision_reserve_bytes(&config, &inventory);
                                 // Prebuild optional draft-only Q4 `a4g64` lm_head (Metal & CUDA —
                                 // matches `load_plan::estimated_draft_q4_head_bytes`) after the
                                 // target `lm_head` is resident; auto-evict cleanly and disable
@@ -1681,8 +1694,7 @@ impl Qwen4ExpModel {
                                                     LABEL,
                                                     &config,
                                                     live_before,
-                                                    held_back
-                                                        .saturating_add(inventory.vision_bytes),
+                                                    held_back.saturating_add(vision_reserve),
                                                     max_memory,
                                                     effective_has_mtp,
                                                     disk,
@@ -1713,8 +1725,7 @@ impl Qwen4ExpModel {
                                                         LABEL,
                                                         &config,
                                                         live_after,
-                                                        held_back
-                                                            .saturating_add(inventory.vision_bytes),
+                                                        held_back.saturating_add(vision_reserve),
                                                         max_memory,
                                                         effective_has_mtp,
                                                         disk,
@@ -1774,7 +1785,7 @@ impl Qwen4ExpModel {
                                         LABEL,
                                         &config,
                                         live,
-                                        held_back.saturating_add(inventory.vision_bytes),
+                                        held_back.saturating_add(vision_reserve),
                                         max_memory,
                                         effective_has_mtp,
                                         disk,
