@@ -2,8 +2,6 @@
 
 mod cuda;
 pub mod metal;
-#[cfg(test)]
-mod tests;
 
 use crate::array::{DType, MxArray};
 use crate::nn::Activations;

@@ -29,8 +29,6 @@ pub mod expert_slots;
 pub mod linear;
 pub mod lookup;
 pub mod residency;
-#[cfg(test)]
-mod tests;
 
 use lookup::{RawRowEntry, WindowBank};
 

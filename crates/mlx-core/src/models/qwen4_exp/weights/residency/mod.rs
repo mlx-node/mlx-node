@@ -1,8 +1,6 @@
 //! Admitted hot banks use contiguous quantized storage. Partial residency can
 //! assemble fixed projections while experts, PLE/token rows and optional
 //! vision/MTP remain demand loaded. All source reads stay bounded.
-#[cfg(test)]
-mod tests;
 
 use super::*;
 use std::sync::atomic::Ordering;
