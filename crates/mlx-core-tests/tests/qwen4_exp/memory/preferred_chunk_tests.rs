@@ -11,8 +11,13 @@ fn preferred_prefill_chunk_policy_and_env_bounds() {
         (&flash, None, true, Some(128), Some(64), 1024, "flash"),
         // 35B (L<=48, H<=2048, E<=256) upgrades to 4096 on >=64 GiB Metal hosts.
         (&compact, None, true, Some(64), Some(48), 4096, "35b 64G"),
-        // Smaller Macs (<64 GiB physical RAM) stay at 2048 when memory allows.
-        (&compact, None, true, Some(32), Some(20), 2048, "35b 32G"),
+        // Smaller Macs (<64 GiB physical RAM) stay at default 1024 to save
+        // ~386 MiB of prefill scratch + DFlash2 draft taps.
+        (&compact, None, true, Some(32), Some(20), 1024, "35b 32G"),
+        (&compact, None, true, Some(36), None, 1024, "35b 36G ignore"),
+        // On >=64 GiB macOS Metal (available_bytes = None, ignoring other apps),
+        // compact 35B upgrades to 4096.
+        (&compact, None, true, Some(64), None, 4096, "35b 64G ignore"),
         // Tight host memory keeps default 1024.
         (&compact, None, true, Some(64), Some(2), 1024, "35b tight"),
         // Non-Metal keeps default 1024.

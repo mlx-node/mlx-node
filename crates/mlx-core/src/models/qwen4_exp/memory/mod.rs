@@ -69,6 +69,84 @@ thread_local! {
         const { std::cell::Cell::new(None) };
     /// Anonymous bytes every read of the scoped host adds for the next read.
     static TEST_HOST_DRIFT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Optional explicit override for [`ignores_other_apps_host_memory`] in tests.
+    static TEST_IGNORE_OTHER_APPS: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+pub struct TestIgnoreOtherAppsGuard(Option<bool>);
+
+#[cfg(any(test, feature = "test-hooks"))]
+impl Drop for TestIgnoreOtherAppsGuard {
+    fn drop(&mut self) {
+        TEST_IGNORE_OTHER_APPS.with(|cell| cell.set(self.0));
+    }
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn scoped_ignore_other_apps_host_memory(enabled: bool) -> TestIgnoreOtherAppsGuard {
+    TestIgnoreOtherAppsGuard(TEST_IGNORE_OTHER_APPS.with(|cell| cell.replace(Some(enabled))))
+}
+
+/// On live macOS Metal, guard only against our own process/device working-set
+/// budget and do not subtract other apps' host memory consumption — let macOS
+/// handle system memory pressure and compression.
+///
+/// In unit tests that inject a synthetic `TEST_HOST` without an explicit
+/// [`scoped_ignore_other_apps_host_memory`] override, preserve host-gate
+/// enforcement so existing host-gate / promotion state-machine tests keep
+/// exercising both branches deterministically.
+#[inline]
+pub fn ignores_other_apps_host_memory() -> bool {
+    #[cfg(any(test, feature = "test-hooks"))]
+    {
+        if let Some(override_val) = TEST_IGNORE_OTHER_APPS.with(std::cell::Cell::get) {
+            return override_val;
+        }
+        if TEST_HOST.with(|host| host.get().is_some())
+            || std::env::var_os(FIXTURE_HOST_ENV).is_some()
+        {
+            return false;
+        }
+    }
+    cfg!(target_os = "macos") && crate::accelerator::host_has_metal()
+}
+
+/// Our own process's active + freelist MLX memory plus registered KV pools.
+pub(super) fn self_mlx_memory_bytes() -> u64 {
+    let active = crate::array::memory::get_active_memory().max(0.0) as u64;
+    let cache = crate::array::memory::get_cache_memory().max(0.0) as u64;
+    let pools = crate::cache_limit::coordinator().registered_pool_bytes();
+    active.saturating_add(cache).saturating_add(pools)
+}
+
+/// Our own process's live (non-freelist) MLX active memory plus registered KV pools.
+pub(super) fn self_active_and_pool_bytes() -> u64 {
+    let active = crate::array::memory::get_active_memory().max(0.0) as u64;
+    let pools = crate::cache_limit::coordinator().registered_pool_bytes();
+    active.saturating_add(pools)
+}
+
+fn admit_self_budget(bytes: u64, label: &str) -> Result<()> {
+    let host = host_memory()?;
+    let budget = host.physical.saturating_sub(DIRECT_MARGIN);
+    let mut own = self_mlx_memory_bytes();
+    if own.saturating_add(bytes) > budget && crate::array::memory::get_cache_memory() > 0.0 {
+        crate::array::memory::clear_cache();
+        own = self_mlx_memory_bytes();
+    }
+    if own.saturating_add(bytes) > budget {
+        let headroom = budget.saturating_sub(own);
+        return Err(Error::from_reason(format!(
+            "{label}: requested {:.1} GiB, process budget leaves {:.1} GiB beside {:.1} GiB MLX memory and a {:.0} GiB margin",
+            bytes as f64 / (1u64 << 30) as f64,
+            headroom as f64 / (1u64 << 30) as f64,
+            own as f64 / (1u64 << 30) as f64,
+            DIRECT_MARGIN as f64 / (1u64 << 30) as f64,
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(any(test, feature = "test-hooks"))]
@@ -253,7 +331,18 @@ pub(super) fn direct_gate_beside(
             plan.available_bytes = Some(host.available());
             plan.physical_bytes = Some(host.physical);
             plan.host = Some(host);
-            bank_gate_beside(&host, own, anonymous_need, DIRECT_MARGIN)
+            if ignores_other_apps_host_memory() {
+                BankGate {
+                    bank_budget: host
+                        .physical
+                        .saturating_sub(DIRECT_MARGIN)
+                        .saturating_sub(anonymous_need),
+                    non_reclaimable: host.non_reclaimable(),
+                    anonymous_need,
+                }
+            } else {
+                bank_gate_beside(&host, own, anonymous_need, DIRECT_MARGIN)
+            }
         }
         None => BankGate {
             bank_budget: bank_bytes,
@@ -276,7 +365,10 @@ pub(super) fn direct_gate_beside(
     Ok(())
 }
 
-pub(super) fn admit(bytes: u64) -> Result<()> {
+pub fn admit(bytes: u64) -> Result<()> {
+    if ignores_other_apps_host_memory() {
+        return admit_self_budget(bytes, "Qwen4 cache admission refused");
+    }
     if !cfg!(target_os = "macos") && bytes <= super::weights::CACHE_BYTES {
         return Ok(());
     }
@@ -310,6 +402,9 @@ pub(super) fn admit(bytes: u64) -> Result<()> {
 /// bootstrap system reserve a second time or count banks already allocated by
 /// this process as anonymous need.
 pub fn admit_direct(bytes: u64) -> Result<()> {
+    if ignores_other_apps_host_memory() {
+        return admit_self_budget(bytes, "Qwen4 direct residency admission refused");
+    }
     let host = host_memory()?;
     let budget = bank_gate(&host, 0, DIRECT_MARGIN).bank_budget;
     if bytes > budget {
@@ -348,7 +443,10 @@ pub(super) fn maintain_freelist(physical: Option<u64>) {
     }
 }
 
-pub(super) fn check_growth_headroom(direct_gate: bool) -> Result<()> {
+pub fn check_growth_headroom(direct_gate: bool) -> Result<()> {
+    if ignores_other_apps_host_memory() {
+        return Ok(());
+    }
     check_growth_headroom_with(&host_memory()?, direct_gate)
 }
 
@@ -443,6 +541,8 @@ pub fn host_memory() -> Result<HostMemory> {
 #[cfg(any(test, feature = "test-hooks"))]
 thread_local! {
     static TEST_TILED_CUDA_PREFILL_SCRATCH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static TEST_TILED_METAL_PREFILL_SCRATCH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static TEST_METAL_QSA_NATIVE_SUPPORTED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static TEST_CUDA_PLANNED_PREFILL_CHUNK: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
@@ -461,6 +561,55 @@ pub fn with_tiled_cuda_prefill_scratch<R>(enabled: bool, f: impl FnOnce() -> R) 
     });
     let _guard = Guard(prev);
     f()
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn with_tiled_metal_prefill_scratch<R>(enabled: bool, f: impl FnOnce() -> R) -> R {
+    struct Guard(bool);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            TEST_TILED_METAL_PREFILL_SCRATCH.with(|cell| cell.set(self.0));
+        }
+    }
+    let prev = TEST_TILED_METAL_PREFILL_SCRATCH.with(|cell| {
+        let prev = cell.get();
+        cell.set(enabled);
+        prev
+    });
+    let _guard = Guard(prev);
+    f()
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn with_metal_qsa_native_supported<R>(supported: Option<bool>, f: impl FnOnce() -> R) -> R {
+    struct Guard(Option<bool>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            TEST_METAL_QSA_NATIVE_SUPPORTED.with(|cell| cell.set(self.0));
+        }
+    }
+    let prev = TEST_METAL_QSA_NATIVE_SUPPORTED.with(|cell| {
+        let prev = cell.get();
+        cell.set(supported);
+        prev
+    });
+    let _guard = Guard(prev);
+    f()
+}
+
+/// Whether the loaded Metal `paged_attn.metallib` and GPU device actually
+/// export all kernels required by the tiled Metal paged QSA prefill path for
+/// checkpoint `c`.
+#[inline]
+pub(super) fn metal_tiled_qsa_native_supported(c: &super::config::Config) -> bool {
+    #[cfg(any(test, feature = "test-hooks"))]
+    if let Some(override_val) = TEST_METAL_QSA_NATIVE_SUPPORTED.with(std::cell::Cell::get) {
+        return override_val;
+    }
+    crate::kernels::qwen4::metal::sparse_qsa_prefill_supported(
+        c.num_attention_heads as i32,
+        c.kv_format == crate::transformer::KvFormat::Int8,
+    )
 }
 
 #[cfg(any(test, feature = "test-hooks"))]
@@ -485,6 +634,18 @@ pub(super) fn tiled_cuda_prefill_scratch_active() -> bool {
     #[cfg(any(test, feature = "test-hooks"))]
     {
         TEST_TILED_CUDA_PREFILL_SCRATCH.with(std::cell::Cell::get)
+    }
+    #[cfg(not(any(test, feature = "test-hooks")))]
+    {
+        true
+    }
+}
+
+#[inline]
+pub(super) fn tiled_metal_prefill_scratch_active() -> bool {
+    #[cfg(any(test, feature = "test-hooks"))]
+    {
+        TEST_TILED_METAL_PREFILL_SCRATCH.with(std::cell::Cell::get)
     }
     #[cfg(not(any(test, feature = "test-hooks")))]
     {
@@ -555,8 +716,9 @@ pub fn prefill_scratch(c: &super::config::Config, tokens: usize, context: usize)
     prefill_scratch_with_tiled(c, tokens, context, true)
 }
 
-/// Like [`prefill_scratch`], allowing runtime callers (e.g. media/MRoPE turns
-/// that bypass tiled CUDA QSA) to price full graph QSA scratch explicitly.
+/// Like [`prefill_scratch`], allowing runtime callers (e.g. non-tiled / CUDA
+/// media M-RoPE turns that bypass tiled QSA) to price full graph QSA scratch
+/// explicitly.
 pub fn prefill_scratch_with_tiled(
     c: &super::config::Config,
     tokens: usize,
@@ -605,26 +767,38 @@ pub fn prefill_scratch_with_tiled(
         && c.indexer_n_heads == 4
         && c.indexer_head_dim == 128
         && budget_ok;
-    let (per_token, window) = if tiled_cuda_qsa {
-        // Live CUDA fast tiled BF16/INT8 prefill:
-        // - Activations are BF16 (2 B/elem), not Metal FP32 (4 B/elem).
-        // - `Qwen4MoePrefillCuda` reuses one persistent INT8/BF16 workspace
-        //   (`moe_common.h`: ~61 KiB/tok); pricing 2x covers both bucketed
-        //   `Qwen4MoePrefillCuda` (~2x headroom) and BF16 `gather_mm` (~1.2x).
-        // - Tiled CUDA QSA is FlashAttention-style and never materializes an
+    let tiled_metal_qsa = allow_tiled
+        && tiled_metal_prefill_scratch_active()
+        && crate::accelerator::host_has_metal()
+        && !crate::accelerator::cuda_ops_available()
+        && paged
+        && c.activation_bf16
+        && matches!(c.num_attention_heads, 16 | 24)
+        && c.num_key_value_heads == 2
+        && c.head_dim == 256
+        && c.indexer_compress_ratio == 4
+        && c.indexer_n_heads == 4
+        && c.indexer_head_dim == 128
+        && metal_tiled_qsa_native_supported(c);
+    let (per_token, window) = if tiled_cuda_qsa || tiled_metal_qsa {
+        // Live CUDA / Metal paged tiled BF16/INT8 prefill:
+        // - Activations are BF16 (2 B/elem), not legacy FP32 (4 B/elem).
+        // - `Qwen4MoePrefillCuda` / `Qwen4PrefillMoe` reuse a bounded workspace;
+        //   pricing 2x covers both bucketed fused MoE and BF16 `gather_mm`.
+        // - Tiled paged QSA is FlashAttention-style and never materializes an
         //   `Hq * T * indexer_budget` F32 score grid (`window = 0`; its exact
         //   bounded workspace is priced in `qsa`).
-        let ple_cuda = if c.ple_layer_ids.is_empty() {
+        let ple_tiled = if c.ple_layer_ids.is_empty() {
             0
         } else {
             c.ple_embed_dim as u64 + (4 + c.ple_conv_kernel_size as u64) * hc * h
         };
-        let moe_cuda =
+        let moe_tiled =
             h + c.num_experts_per_tok as u64 * (c.moe_intermediate_size as u64 + 2 * h + 128);
-        let stage_cuda = ple_cuda.max(4 * qkv + 4 * (c.num_attention_heads * c.head_dim) as u64);
+        let stage_tiled = ple_tiled.max(4 * qkv + 4 * (c.num_attention_heads * c.head_dim) as u64);
         let per_tok = 2u64
-            .saturating_mul(4 * hc * h + stage_cuda)
-            .saturating_add(2u64.saturating_mul(moe_cuda));
+            .saturating_mul(4 * hc * h + stage_tiled)
+            .saturating_add(2u64.saturating_mul(moe_tiled));
         (per_tok, 0u64)
     } else {
         let per_tok = 4
@@ -639,6 +813,33 @@ pub fn prefill_scratch_with_tiled(
         (128u64.saturating_mul(blocks).saturating_mul(4))
             .saturating_add(t.saturating_mul(topk).saturating_mul(4))
             .saturating_add(t.saturating_mul(4096))
+    } else if tiled_metal_qsa {
+        // Metal `Qwen4PagedIndexerSelect` caps the temporary score buffer at
+        // `kMaxScoreFloats = 16M` floats (64 MiB, `mlx_qwen4_ops_metal.cpp:1843`)
+        // with a minimum of 8 tiled rows (`8 * score_stride * 4`), allocates an
+        // uncapped `[T, topk]` int32 `selected` output, and
+        // `Qwen4SparseQsaPrefill` allocates `[total_tiles, max(1, block_stride)]`
+        // uint32 `entries` (`mlx_qwen4_prefill_ops.cpp:751-770`).
+        let ratio = c.indexer_compress_ratio.max(1) as u64;
+        let topk = (c.indexer_budget as u64 / ratio).max(1);
+        let tile_rows = if c.num_attention_heads == 16 {
+            4u64
+        } else {
+            8u64
+        };
+        let total_tiles = t.div_ceil(tile_rows);
+        let total_blocks = context.div_ceil(ratio);
+        let score_stride = total_blocks.max(1).next_multiple_of(32);
+        let scores_bytes = (64u64 << 20).max(8u64.saturating_mul(score_stride).saturating_mul(4));
+        let selected_bytes = t.saturating_mul(topk).saturating_mul(4);
+        let block_stride = total_blocks.min(tile_rows.saturating_mul(topk.saturating_add(1)));
+        let entries_bytes = total_tiles
+            .saturating_mul(block_stride.max(1))
+            .saturating_mul(4);
+        scores_bytes
+            .saturating_add(selected_bytes)
+            .saturating_add(entries_bytes)
+            .saturating_add(t.saturating_mul(2048))
     } else {
         (t * c.indexer_n_heads as u64 * blocks * 4 * 2)
             .saturating_add(t * blocks * 4 * 6)
@@ -1007,7 +1208,7 @@ pub fn state_fits_live(
 ///
 /// Above `MAX_PREFILL_CHUNK`, steps down by `BLOCK_ROWS` (32) to preserve KV
 /// page alignment; at or below `MAX_PREFILL_CHUNK`, halves down to `1`.
-pub(super) fn prefill_window_within_mode(
+pub fn prefill_window_within_mode(
     c: &super::config::Config,
     max_window: usize,
     budget: u64,
@@ -1058,10 +1259,10 @@ pub fn prefill_window(c: &super::config::Config, reserved: Option<u64>, context:
 /// - Honours `env_override` (`MLX_QWEN4_PREFILL_CHUNK`) clamped to `256..=4096`.
 /// - On Metal or CUDA for compact MoE geometries (`num_hidden_layers <= 48`,
 ///   `hidden_size <= 2048`, `num_experts <= 256`, e.g. Qwen4-35B-A3B), upgrades
-///   `default_chunk` to `4096` on `>= 64 GiB` hosts (`2048` on smaller hosts)
-///   when live memory has headroom for the chunk's scratch +
-///   `DIRECT_TURN_FLOOR`, falling back cleanly `4096 -> 2048 -> default_chunk`
-///   and keeping `1024` for Flash-Next (`48L/2560H/512E`).
+///   `default_chunk` to `4096` on `>= 64 GiB` hosts when memory allows (falling
+///   back `4096 -> 2048 -> default_chunk` when `available_bytes` is bounded),
+///   while keeping `default_chunk` (`1024`) on `< 64 GiB` hosts and on
+///   Flash-Next (`48L/2560H/512E`).
 pub fn preferred_prefill_chunk_with(
     c: &super::config::Config,
     default_chunk: usize,
@@ -1078,14 +1279,14 @@ pub fn preferred_prefill_chunk_with(
         let clamped = raw.clamp(MIN_CHUNK, MAX_CHUNK);
         return (clamped / BLOCK_ALIGN) * BLOCK_ALIGN;
     }
-    if on_gpu && c.num_hidden_layers <= 48 && c.hidden_size <= 2048 && c.num_experts <= 256 {
+    if on_gpu
+        && c.num_hidden_layers <= 48
+        && c.hidden_size <= 2048
+        && c.num_experts <= 256
+        && physical_bytes.is_some_and(|p| p >= LARGE_HOST_RAM_BYTES)
+    {
         let probe_ctx = (c.served_context_tokens() as usize).min(65_536);
-        let target = if physical_bytes.is_some_and(|p| p >= LARGE_HOST_RAM_BYTES) {
-            4096
-        } else {
-            2048
-        };
-        for raw_cand in [target, 2048] {
+        for raw_cand in [4096, 2048] {
             let candidate = default_chunk.max(raw_cand).min(MAX_CHUNK);
             let need = prefill_scratch(c, candidate, probe_ctx).saturating_add(DIRECT_TURN_FLOOR);
             if available_bytes.is_none_or(|avail| need <= avail) {
@@ -1098,9 +1299,9 @@ pub fn preferred_prefill_chunk_with(
 
 /// Preferred prefill chunk size for checkpoint `c`, checking the
 /// `MLX_QWEN4_PREFILL_CHUNK` override (`256..=4096`) and defaulting to `4096`
-/// on `>= 64 GiB` Metal or CUDA hosts (`2048` on smaller GPUs/Macs) for compact
-/// MoE checkpoints (`L <= 48 && H <= 2048 && num_experts <= 256`) when memory
-/// allows (keeping `1024` for Flash-Next `48L/2560H/512E`).
+/// on `>= 64 GiB` Metal or CUDA hosts for compact MoE checkpoints
+/// (`L <= 48 && H <= 2048 && num_experts <= 256`), while keeping `1024` on
+/// `< 64 GiB` hosts and for Flash-Next (`48L/2560H/512E`).
 #[allow(dead_code)]
 pub(super) fn preferred_prefill_chunk(c: &super::config::Config, default_chunk: usize) -> usize {
     let env_override = std::env::var("MLX_QWEN4_PREFILL_CHUNK")
@@ -1128,7 +1329,11 @@ pub(super) fn preferred_prefill_chunk(c: &super::config::Config, default_chunk: 
     } else {
         (
             host.as_ref().map(|h| h.physical),
-            host.as_ref().map(|h| h.available()),
+            if ignores_other_apps_host_memory() {
+                None
+            } else {
+                host.as_ref().map(|h| h.available())
+            },
         )
     };
     preferred_prefill_chunk_with(

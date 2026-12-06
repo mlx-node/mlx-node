@@ -571,7 +571,8 @@ impl Inner {
         cuts.sort_unstable();
         cuts.dedup();
         let ends = prefix_state::pass_ends(tokens.len(), &cuts, |row| {
-            self.decoder.prefill_rows_at_mode(row, false)
+            self.decoder
+                .prefill_rows_at_mode(row, self.decoder.metal_media_tiled_qsa_eligible())
         });
         let keys = if publish {
             prefix_state::image_block_keys(
@@ -2082,6 +2083,9 @@ impl Inner {
         if limit.is_some_and(|lim| active + active_need as f64 > lim as f64) {
             return false;
         }
+        if super::memory::ignores_other_apps_host_memory() {
+            return true;
+        }
         let Ok(host) = super::memory::host_memory() else {
             return false;
         };
@@ -3277,9 +3281,10 @@ impl Inner {
         let mut logits = None;
         let mut start = from;
         while start < to {
-            let allow_tiled = self.media_prefill.is_none()
-                && !self.decoder.has_media_rope()
-                && self.decoder.media_digests.is_empty();
+            let is_media = self.media_prefill.is_some()
+                || self.decoder.has_media_rope()
+                || !self.decoder.media_digests.is_empty();
+            let allow_tiled = !is_media || self.decoder.metal_media_tiled_qsa_eligible();
             let window = self
                 .decoder
                 .prefill_rows_at_mode(self.decoder.history.len(), allow_tiled);

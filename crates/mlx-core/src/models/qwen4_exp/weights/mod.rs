@@ -222,6 +222,22 @@ impl Tensor {
             encoding: Encoding::Gguf(ty),
         }
     }
+
+    /// A GGUF descriptor of `shape` in `ty` backed by `path` and `bytes`.
+    pub fn gguf_descriptor_with_path(
+        path: PathBuf,
+        shape: Vec<usize>,
+        ty: GgufTensorType,
+        bytes: u64,
+    ) -> Self {
+        Self {
+            path,
+            shape,
+            offset: 0,
+            bytes,
+            encoding: Encoding::Gguf(ty),
+        }
+    }
 }
 impl Tensor {
     pub(super) fn is_gguf(&self) -> bool {
@@ -1156,6 +1172,10 @@ pub struct Store {
     /// tables (`per_layer_token_embd.weight`) for zero-syscall row gathers.
     #[cfg(unix)]
     pub mapped_files: HashMap<PathBuf, Arc<MappedFile>>,
+    /// True once [`Self::map_ple_files`] has run (`Store::open` / `open_metadata`);
+    /// false for descriptor-only opens (`Store::open_descriptors`).
+    #[cfg(unix)]
+    ple_files_mapped: bool,
     /// Dedicated read-only file descriptors for `pread`-based PLE decode
     /// (opened with `F_RDAHEAD = 0` on macOS so random row reads never trigger
     /// speculative sequential readahead).
@@ -1517,6 +1537,8 @@ impl Store {
             #[cfg(unix)]
             mapped_files: self.mapped_files.clone(),
             #[cfg(unix)]
+            ple_files_mapped: self.ple_files_mapped,
+            #[cfg(unix)]
             ple_files: self.ple_files.clone(),
             #[cfg(unix)]
             ple_pool: None,
@@ -1687,6 +1709,70 @@ impl Store {
                 mapped.advise_random(offset, len);
             }
         }
+        self.ple_files_mapped = true;
+    }
+
+    /// True when every PLE table in this store is served directly via Unix
+    /// `PlePool` / `mmap` (inline `IQ4_NL` / `Q8_0` `per_layer_token_embd.weight`
+    /// or `mmap`-backed FP8/BF16/F16 `.ple_embedding.ngram_embedding.*` shards)
+    /// without populating the decoded-row LRU (`self.cache`).
+    pub fn ple_served_inline(&self) -> bool {
+        #[cfg(not(unix))]
+        {
+            false
+        }
+        #[cfg(unix)]
+        {
+            let file_ok = |path: &Path| -> bool {
+                if self.ple_files_mapped {
+                    self.mapped_files.contains_key(path)
+                } else {
+                    !path.as_os_str().is_empty()
+                }
+            };
+            if let Some(d) = self.tensors.get("per_layer_token_embd.weight") {
+                let block_bytes = match d.encoding {
+                    Encoding::Gguf(GgufTensorType::IQ4NL) => 18usize,
+                    Encoding::Gguf(GgufTensorType::Q8_0) => 34usize,
+                    _ => return false,
+                };
+                let Ok(width) = d.width() else {
+                    return false;
+                };
+                let Ok(row_bytes) = d.row_bytes() else {
+                    return false;
+                };
+                return width.is_multiple_of(32)
+                    && row_bytes as usize == (width / 32) * block_bytes
+                    && file_ok(&d.path);
+            }
+            let mut found_safe_ple = false;
+            for (name, d) in &self.tensors {
+                if !name.contains(".ple_embedding.ngram_embedding.") {
+                    continue;
+                }
+                found_safe_ple = true;
+                let elem_bytes = match &d.encoding {
+                    Encoding::SafeFp8E4M3(_) => 1usize,
+                    Encoding::Safe(dt) if dt == "F8_E4M3" => 1usize,
+                    Encoding::Safe(dt) if matches!(dt.as_str(), "BF16" | "F16") => 2usize,
+                    _ => return false,
+                };
+                let Ok(width) = d.width() else {
+                    return false;
+                };
+                let Ok(row_bytes) = d.row_bytes() else {
+                    return false;
+                };
+                if row_bytes == 0
+                    || row_bytes as usize != width.saturating_mul(elem_bytes)
+                    || !file_ok(&d.path)
+                {
+                    return false;
+                }
+            }
+            found_safe_ple
+        }
     }
 
     #[cfg(all(any(test, feature = "test-hooks"), unix))]
@@ -1807,6 +1893,8 @@ impl Store {
             files: HashMap::new(),
             #[cfg(unix)]
             mapped_files: HashMap::new(),
+            #[cfg(unix)]
+            ple_files_mapped: false,
             #[cfg(unix)]
             ple_files: HashMap::new(),
             #[cfg(unix)]
@@ -2977,12 +3065,7 @@ impl Store {
     /// Bounded positional read that skips `Store.cache` and `Store.protected`.
     /// Used by one-shot consumers (such as `Vision::load`) that retain the
     /// assembled tensors directly and are already budgeted separately.
-    pub(super) fn read_uncached(
-        &mut self,
-        name: &str,
-        start: usize,
-        rows: usize,
-    ) -> Result<Weight> {
+    pub fn read_uncached(&mut self, name: &str, start: usize, rows: usize) -> Result<Weight> {
         let direct_gate = self.plan.use_direct_turn_floor();
         let weight = self.import_bounded_with(name, start, rows, false, || {
             super::memory::check_growth_headroom(direct_gate)
@@ -3097,7 +3180,7 @@ impl Store {
             growth_check()?;
             self.growth_bytes = 0;
         }
-        self.evict_to(cache_limit.saturating_sub(MAX_READ_BYTES * 3))?;
+        self.evict_to(cache_limit.saturating_sub(self.import_staging_bytes()?))?;
         let weight = self.import_rows(&d, name, start, rows)?;
         let arrays: Vec<_> = [
             Some(&weight.values),

@@ -81,7 +81,7 @@ pub struct DFlash2Config {
     pub mask_token_id: usize,
     pub target_layers: Vec<usize>,
     pub(super) target_num_layers: Option<usize>,
-    pub(crate) hidden_size: usize,
+    pub hidden_size: usize,
     pub(super) intermediate_size: usize,
     pub(crate) num_hidden_layers: usize,
     pub(super) num_attention_heads: usize,

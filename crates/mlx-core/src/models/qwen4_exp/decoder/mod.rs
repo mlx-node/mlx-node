@@ -1050,7 +1050,7 @@ impl Decoder {
     /// (including after restoring a media prefix cell whose image tokens lie
     /// strictly before the cached boundary, leaving `positions` empty).
     #[inline]
-    pub(super) fn has_media_rope(&self) -> bool {
+    pub fn has_media_rope(&self) -> bool {
         !self.positions.is_empty() || self.rope_delta != 0
     }
 

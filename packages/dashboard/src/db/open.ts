@@ -18,7 +18,7 @@ export interface DashboardDb {
  * rather than migrated in place. The index is disposable and repopulated from
  * JSONL on boot, so a rebuild never loses source-of-truth data.
  */
-export const SCHEMA_VERSION = 16;
+export const SCHEMA_VERSION = 17;
 
 const DDL = `
 CREATE TABLE IF NOT EXISTS traces (
@@ -104,6 +104,9 @@ CREATE TABLE IF NOT EXISTS traces (
   cold_sidecar_enqueued INTEGER,
   cold_sidecar_queue_drops INTEGER,
   cold_sidecar_installed INTEGER,
+  expert_residency TEXT,
+  expert_slots INTEGER,
+  residency_deltas TEXT,
   source_file TEXT
 );
 
@@ -214,6 +217,24 @@ CREATE TABLE IF NOT EXISTS runtime_loads (
   capability TEXT,
   ms REAL,
   ok INTEGER,
+  residency TEXT,
+  expert_slots INTEGER,
+  expert_count INTEGER,
+  bank_budget_bytes INTEGER,
+  live_non_reclaimable_bytes INTEGER,
+  host_wired_bytes INTEGER,
+  host_compressor_bytes INTEGER,
+  host_anonymous_bytes INTEGER,
+  host_purgeable_bytes INTEGER,
+  anonymous_need_bytes INTEGER,
+  self_mlx_bytes INTEGER,
+  warmup_ms REAL,
+  warmup_steps INTEGER,
+  warmup_skipped INTEGER,
+  warmup_reset INTEGER,
+  warmup_pipelines INTEGER,
+  warmup_compile_ms REAL,
+  warmup_peak_bytes INTEGER,
   source_file TEXT NOT NULL
 );
 

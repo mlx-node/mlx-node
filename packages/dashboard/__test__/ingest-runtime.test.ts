@@ -16,6 +16,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vite-plus/test';
 
 import {
   RuntimeTrace,
+  type RuntimeLoadRecord,
   type RuntimeProcRecord,
   type RuntimeSampleRecord,
   type RuntimeSchedRecord,
@@ -396,5 +397,116 @@ describe('ingestRuntime', () => {
     expect(dash.db.select().from(runtimeProcs).all()).toHaveLength(0);
     expect(dash.db.select().from(runtimeSamples).all()).toHaveLength(0);
     expect(dash.db.select().from(runtimeFiles).all()).toHaveLength(0);
+  });
+
+  it('ingests load residency, host-gate, and warmup fields and rejects invalid values', async () => {
+    const loadFields = {
+      residency: 'host-gate' as const,
+      expertSlots: 96,
+      expertCount: 256,
+      bankBudgetBytes: 14_000_000_000,
+      liveNonReclaimableBytes: 18_500_000_000,
+      hostWiredBytes: 9_100_000_000,
+      hostCompressorBytes: 2_300_000_000,
+      hostAnonymousBytes: 8_400_000_000,
+      hostPurgeableBytes: 1_300_000_000,
+      anonymousNeedBytes: 6_200_000_000,
+      selfMlxBytes: 4_500_000_000,
+      warmupMs: 2345.5,
+      warmupSteps: 6,
+      warmupSkipped: 2,
+      warmupReset: 1,
+      warmupPipelines: 48,
+      warmupCompileMs: 1890.25,
+      warmupPeakBytes: 24_000_000_000,
+    } satisfies Partial<RuntimeLoadRecord>;
+
+    const sink = sinkAt(dir);
+    sink.append({
+      v: 1,
+      k: 'load',
+      ts: T0 + 1000,
+      pid: PID,
+      startedAt: STARTED,
+      model: 'Qwen4-35B-A3B-4bit',
+      modelType: 'qwen4_exp',
+      capability: 'chat',
+      ms: 5432.5,
+      ok: true,
+      ...loadFields,
+    });
+    sink.append({
+      v: 1,
+      k: 'load',
+      ts: T0 + 2000,
+      pid: PID,
+      startedAt: STARTED,
+      model: 'plain-dense',
+      modelType: 'qwen3_5',
+      capability: 'chat',
+      ms: 800,
+      ok: true,
+    });
+    await sink.close();
+
+    // Append a malformed load line with invalid enum, negative bytes, and non-integer counts.
+    const [file] = readdirSync(dir);
+    appendFileSync(
+      join(dir, file),
+      `${JSON.stringify({
+        v: 1,
+        k: 'load',
+        ts: T0 + 3000,
+        pid: PID,
+        startedAt: STARTED,
+        model: 'bad-load',
+        modelType: 'qwen4_exp',
+        capability: 'chat',
+        ms: 100,
+        ok: true,
+        residency: 'invalid-mode',
+        expertSlots: 1.5,
+        expertCount: -1,
+        bankBudgetBytes: -50,
+        hostWiredBytes: 'nope',
+        warmupMs: -2,
+        warmupSteps: 2.5,
+        warmupPeakBytes: -99,
+      })}\n`,
+    );
+
+    await ingestRuntime(dash, dir);
+    const loads = dash.db.select().from(runtimeLoads).all();
+    expect(loads).toHaveLength(3);
+    expect(loads[0]).toMatchObject({
+      model: 'Qwen4-35B-A3B-4bit',
+      modelType: 'qwen4_exp',
+      capability: 'chat',
+      ms: 5432.5,
+      ok: 1,
+      ...loadFields,
+    });
+    for (const row of [loads[1], loads[2]]) {
+      expect(row).toMatchObject({
+        residency: null,
+        expertSlots: null,
+        expertCount: null,
+        bankBudgetBytes: null,
+        liveNonReclaimableBytes: null,
+        hostWiredBytes: null,
+        hostCompressorBytes: null,
+        hostAnonymousBytes: null,
+        hostPurgeableBytes: null,
+        anonymousNeedBytes: null,
+        selfMlxBytes: null,
+        warmupMs: null,
+        warmupSteps: null,
+        warmupSkipped: null,
+        warmupReset: null,
+        warmupPipelines: null,
+        warmupCompileMs: null,
+        warmupPeakBytes: null,
+      });
+    }
   });
 });

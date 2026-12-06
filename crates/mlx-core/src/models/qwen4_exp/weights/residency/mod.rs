@@ -118,6 +118,29 @@ pub fn tiled64_enabled() -> bool {
     )
 }
 
+/// True when Metal 4.0 NAX tensor-op hardware is available and
+/// `MLX_QWEN4_FORCE_NON_NAX` is not set (matching `force_non_nax_env()` in C++).
+pub(in super::super) fn metal_nax_active() -> bool {
+    if !unsafe { mlx_sys::mlx_metal_is_nax_available() } {
+        return false;
+    }
+    !std::env::var("MLX_QWEN4_FORCE_NON_NAX")
+        .ok()
+        .is_some_and(|v| !v.is_empty() && !v.starts_with('0'))
+}
+
+/// Whether in-place Splash Tiled64 dense `Q8_0` repacking is enabled on this host.
+///
+/// Requires Metal 4.0 NAX (`metal_nax_active()`): Apple9 (M3/M4) has no
+/// Metal 3.2 `simdgroup_matrix` MMA kernel for dense `Tiled64` `Q8_0` (falling
+/// back to scalar `BM=8` during prefill), whereas row-major `Q8_0` hits MLX's
+/// native Metal 3.2 `simdgroup_matrix` `quantized_matmul`. `q6k@t64` LM head
+/// and routed `OutLayout::Tiled64` keep [`tiled64_enabled`] / `moe_tiled64_enabled`
+/// ON for Apple9.
+pub fn dense_tiled64_enabled() -> bool {
+    tiled64_enabled() && metal_nax_active()
+}
+
 /// Whether `name` / `tensor` is an eligible resident dense 2-D `Q8_0`
 /// projection that should be repacked in-place to Splash Tiled64 Q8_0.
 ///
@@ -125,7 +148,7 @@ pub fn tiled64_enabled() -> bool {
 /// shared experts (`ffn_*_shexp.weight`, read row-major by `Qwen4GroupedMoe`
 /// and `Qwen4PrefillMoe`), demand-fetched tables, and routed experts.
 pub fn is_tiled64_repack_candidate(name: &str, tensor: &Tensor) -> bool {
-    if !tiled64_enabled()
+    if !dense_tiled64_enabled()
         || !matches!(tensor.encoding, Encoding::Gguf(GgufTensorType::Q8_0))
         || !is_fixed_projection(name, tensor)
         || tensor.shape.len() != 2
@@ -761,10 +784,11 @@ impl Store {
             bytes += size;
             names.push(name.clone());
         }
-        // In full direct residency, also admit a quantized `token_embd.weight`
-        // (<= 1 GiB) so token lookups hit the zero-I/O in-RAM take+dequant path
-        // while keeping `is_hot("token_embd.weight") == false`.
-        if self.plan.direct
+        // In direct or partial-slot residency (matching `load_inventory`), also
+        // admit a quantized `token_embd.weight` (<= 1 GiB) so token lookups hit
+        // the zero-I/O in-RAM take+dequant path while keeping
+        // `is_hot("token_embd.weight") == false`.
+        if (self.plan.direct || self.slot_bank_budget.is_some())
             && let Some(tensor) = self.tensors.get("token_embd.weight")
             && tensor.is_gguf_quantized()
         {
@@ -2113,6 +2137,7 @@ impl Store {
         let pinned = self.protected_bytes + self.bank_bytes + self.slot_bytes;
         let room = self.cache_limit.saturating_sub(pinned);
         let planned_slots = self.planned_slot_bytes()?;
+        let staging = self.import_staging_bytes()?;
         for wide in [true, false] {
             let specs = self.mtp_bank_specs(wide)?;
             let (mut total, mut peak) = (0u64, 0u64);
@@ -2126,9 +2151,9 @@ impl Store {
             // beside the draft banks, and the last one still needs its staging.
             let planned = (self.protected_bytes + self.bank_bytes + planned_slots)
                 .saturating_add(total)
-                .saturating_add(MAX_READ_BYTES * 3);
+                .saturating_add(staging);
             if total <= allowance
-                && peak.saturating_add(MAX_READ_BYTES * 3) <= room
+                && peak.saturating_add(staging) <= room
                 && planned <= self.cache_limit
             {
                 return Ok(Some(specs));
@@ -2142,13 +2167,14 @@ impl Store {
         specs: &[MtpBankSpec],
         admit: &mut impl FnMut(u64) -> Result<()>,
     ) -> Result<Vec<(String, Weight)>> {
+        let staging = self.import_staging_bytes()?;
         let mut built = Vec::with_capacity(specs.len());
         let mut held = 0u64;
         for (name, d, rows, width, sides, bytes) in specs {
             let (rows, width, bytes) = (*rows, *width, *bytes);
             self.evict_to(
                 self.cache_limit
-                    .saturating_sub(held + bytes.saturating_mul(2) + MAX_READ_BYTES * 3),
+                    .saturating_sub(held + bytes.saturating_mul(2) + staging),
             )?;
             admit(bytes.saturating_mul(2) + super::super::memory::WORKING_BYTES)?;
             let chunk = (MAX_READ_BYTES as usize / (width * 4)).clamp(1, rows);

@@ -150,6 +150,12 @@ export const traces = sqliteTable('traces', {
    * `cold_corruptions` — reads identically either way.
    */
   coldSidecarInstalled: integer('cold_sidecar_installed'),
+  /** Where the routed experts lived at turn end; NULL for models without residency reporting. */
+  expertResidency: text('expert_residency'),
+  /** Expert slots held in memory per layer (or total slots for models reporting that); NULL when absent. */
+  expertSlots: integer('expert_slots'),
+  /** JSON object of present allowlisted residency & extra turn counters/enums/flags; NULL when none present. */
+  residencyDeltas: text('residency_deltas'),
   sourceFile: text('source_file'),
 });
 
@@ -271,6 +277,25 @@ export const runtimeLoads = sqliteTable('runtime_loads', {
   capability: text('capability'),
   ms: real('ms'),
   ok: integer('ok'),
+  /** Where the routed experts lived after the load; NULL for models without residency reporting. */
+  residency: text('residency'),
+  expertSlots: integer('expert_slots'),
+  expertCount: integer('expert_count'),
+  bankBudgetBytes: integer('bank_budget_bytes'),
+  liveNonReclaimableBytes: integer('live_non_reclaimable_bytes'),
+  hostWiredBytes: integer('host_wired_bytes'),
+  hostCompressorBytes: integer('host_compressor_bytes'),
+  hostAnonymousBytes: integer('host_anonymous_bytes'),
+  hostPurgeableBytes: integer('host_purgeable_bytes'),
+  anonymousNeedBytes: integer('anonymous_need_bytes'),
+  selfMlxBytes: integer('self_mlx_bytes'),
+  warmupMs: real('warmup_ms'),
+  warmupSteps: integer('warmup_steps'),
+  warmupSkipped: integer('warmup_skipped'),
+  warmupReset: integer('warmup_reset'),
+  warmupPipelines: integer('warmup_pipelines'),
+  warmupCompileMs: real('warmup_compile_ms'),
+  warmupPeakBytes: integer('warmup_peak_bytes'),
   sourceFile: text('source_file').notNull(),
 });
 

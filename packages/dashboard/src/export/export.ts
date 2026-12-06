@@ -46,6 +46,57 @@ export interface ExportHostInput {
   engine: EngineFacts | null;
 }
 
+export interface EngineProcessModelFacts {
+  name: string;
+  modelType: string;
+  ctxWindow: number;
+  paged: boolean;
+  maxConcurrent: number;
+  loadedAt: number | null;
+  loadMs: number | null;
+  inFlight: number;
+  queued: number;
+  queueLimit: number | null;
+  pool: {
+    at: number;
+    blockCapacity: number;
+    allocatedBlocks: number;
+    freeBlocks: number;
+    reclaimableBlocks: number;
+  } | null;
+  experts: { inMemory: number; total: number; streaming: boolean } | null;
+  images: boolean | null;
+}
+
+export interface EngineProcessFacts {
+  status: string;
+  ageMs: number;
+  pid: number;
+  startedAt: number;
+  host: string;
+  version: string;
+  formFactor: string | null;
+  persistPagedCache: boolean | null;
+  coldCapture: { blocks: number; ms: number } | null;
+  health: string;
+  mem: { active: number; peak: number; cache: number; wiredLimit: number; rss: number };
+  governor: {
+    pressure: string;
+    hostPressure: string;
+    growthAllowed: boolean;
+    hostSpareBytes: number | null;
+    hostSpareReserveBytes: number;
+    hostHeadroomBytes: number | null;
+    publicationsRefused: number;
+    diskStatePublications: number;
+    deniedReservations: number;
+    metalOutOfMemory: number;
+  } | null;
+  rates: { windowMs: number; outputTps: number | null; prefillTps: number | null };
+  counters: { ok: number; error: number; cancelled: number; outputTokens: number; loads: number; rejected: number };
+  models: EngineProcessModelFacts[];
+}
+
 export interface EngineFacts {
   status: string;
   supervisor: {
@@ -61,6 +112,87 @@ export interface EngineFacts {
     lastNativeErrorAgeMs: number | null;
     startFailure: string | null;
   } | null;
+  processes: EngineProcessFacts[];
+}
+
+export interface EngineRuntimeProc {
+  procKey: string;
+  pid: number;
+  startedAt: number;
+  host: string | null;
+  version: string | null;
+  chip: string | null;
+  wiredLimitBytes: number | null;
+  totalMemBytes: number | null;
+  firstTs: number;
+  lastTs: number;
+  exitTs: number | null;
+}
+
+export interface EngineRuntimeLoad {
+  procKey: string;
+  ts: number;
+  model: string;
+  modelType: string | null;
+  capability: string | null;
+  ms: number | null;
+  ok: boolean | null;
+  residency: string | null;
+  expertSlots: number | null;
+  expertCount: number | null;
+  bankBudgetBytes: number | null;
+  liveNonReclaimableBytes: number | null;
+  hostWiredBytes: number | null;
+  hostCompressorBytes: number | null;
+  hostAnonymousBytes: number | null;
+  hostPurgeableBytes: number | null;
+  anonymousNeedBytes: number | null;
+  selfMlxBytes: number | null;
+  warmupMs: number | null;
+  warmupSteps: number | null;
+  warmupSkipped: number | null;
+  warmupReset: number | null;
+  warmupPipelines: number | null;
+  warmupCompileMs: number | null;
+  warmupPeakBytes: number | null;
+}
+
+export interface EngineRuntimeSched {
+  procKey: string;
+  ts: number;
+  model: string;
+  blockCapacity: number | null;
+  allocatedBlocks: number | null;
+  freeBlocks: number | null;
+  reclaimableBlocks: number | null;
+  watermarkBlocks: number | null;
+  reservedBlocks: number | null;
+  memoryCapacityBytes: number | null;
+  memoryWatermarkBytes: number | null;
+  reservedBlockBytes: number | null;
+  reservedStateBytes: number | null;
+  globalSteps: number | null;
+  admitted: number | null;
+  completed: number | null;
+  maxBatchOccupancy: number | null;
+  fusedGreedyEpilogueSteps: number | null;
+  admissionDeferredBlocks: number | null;
+  admissionDeferredState: number | null;
+  rowsAllocEvicted: number | null;
+  preemptions: number | null;
+  preemptionsRecompute: number | null;
+  preemptionsSsd: number | null;
+  ssdRestoreWaiting: number | null;
+  ssdRestoreBytes: number | null;
+  ssdRestoreWaitMs: number | null;
+  turns: number | null;
+  occHist: Array<[number, number]> | null;
+}
+
+export interface EngineRuntimeFacts {
+  procs: EngineRuntimeProc[];
+  loads: EngineRuntimeLoad[];
+  sched: EngineRuntimeSched[];
 }
 
 /** The keys the transport thread read again for a save. */
@@ -145,6 +277,436 @@ function ruleNames(names: ScrubSystem): RedactContext['names'] {
 }
 
 const ENGINE_ERRORS_SHOWN = 10;
+/** Covers `SCHED_IDLE_SETTLE_MS` (500 ms) + `HEARTBEAT_IDLE_MS` (5 s) + probe latency without leaking later sessions. */
+const SCHED_AFTER_SLACK_MS = 10_000;
+/** 2× `runtime-sampler.ts`'s 60 s idle heartbeat interval: guards PID reuse when an earlier process crashed without an exit record. */
+const CRASH_PROC_SLACK_MS = 120_000;
+const RUNTIME_PROCS_MAX = 16;
+const RUNTIME_FALLBACK_PROCS_MAX = 4;
+const RUNTIME_LOADS_MAX = 64;
+const RUNTIME_SCHED_MAX = 64;
+
+function rowNum(value: unknown): number | null {
+  if (typeof value === 'bigint') return Number(value);
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
+function rowStr(value: unknown): string | null {
+  return typeof value === 'string' ? value : null;
+}
+
+function rowBool(value: unknown): boolean | null {
+  const n = rowNum(value);
+  return n === null ? null : n === 1;
+}
+
+function parseOccHist(value: unknown): Array<[number, number]> | null {
+  if (typeof value !== 'string') return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(value);
+  } catch {
+    return null;
+  }
+  if (!Array.isArray(parsed)) return null;
+  const out: Array<[number, number]> = [];
+  for (const pair of parsed) {
+    if (!Array.isArray(pair) || pair.length !== 2) return null;
+    if (typeof pair[0] !== 'number' || !Number.isFinite(pair[0])) return null;
+    if (typeof pair[1] !== 'number' || !Number.isFinite(pair[1])) return null;
+    out.push([pair[0], pair[1]]);
+  }
+  return out;
+}
+
+const PROC_COLUMNS =
+  'proc_key, pid, started_at, host, version, chip, wired_limit_bytes, total_mem_bytes, first_ts, last_ts, exit_ts';
+
+const LOAD_COLUMNS = `id, proc_key, ts, model, model_type, capability, ms, ok,
+  residency, expert_slots, expert_count,
+  bank_budget_bytes, live_non_reclaimable_bytes,
+  host_wired_bytes, host_compressor_bytes, host_anonymous_bytes, host_purgeable_bytes,
+  anonymous_need_bytes, self_mlx_bytes,
+  warmup_ms, warmup_steps, warmup_skipped, warmup_reset,
+  warmup_pipelines, warmup_compile_ms, warmup_peak_bytes`;
+
+const SCHED_COLUMNS = `proc_key, ts, model,
+  block_capacity, allocated_blocks, free_blocks, reclaimable_blocks,
+  watermark_blocks, reserved_blocks,
+  memory_capacity_bytes, memory_watermark_bytes,
+  reserved_block_bytes, reserved_state_bytes,
+  global_steps, admitted, completed, max_batch_occupancy,
+  fused_greedy_epilogue_steps, admission_deferred_blocks,
+  admission_deferred_state, rows_alloc_evicted,
+  preemptions, preemptions_recompute, preemptions_ssd,
+  ssd_restore_waiting, ssd_restore_bytes, ssd_restore_wait_ms,
+  turns, occ_hist`;
+
+interface TimeSpan {
+  minStartTs: number;
+  maxTs: number;
+}
+
+interface ProcTraceSpan extends TimeSpan {
+  proc: EngineRuntimeProc;
+  models: Map<string, TimeSpan>;
+}
+
+interface SessionTrace {
+  pid: number | null;
+  modelKey: string | null;
+  startTs: number;
+  ts: number;
+}
+
+function mapRuntimeProc(row: Record<string, unknown>): EngineRuntimeProc {
+  return {
+    procKey: String(row.proc_key),
+    pid: rowNum(row.pid) ?? 0,
+    startedAt: rowNum(row.started_at) ?? 0,
+    host: rowStr(row.host),
+    version: rowStr(row.version),
+    chip: rowStr(row.chip),
+    wiredLimitBytes: rowNum(row.wired_limit_bytes),
+    totalMemBytes: rowNum(row.total_mem_bytes),
+    firstTs: rowNum(row.first_ts) ?? 0,
+    lastTs: rowNum(row.last_ts) ?? 0,
+    exitTs: rowNum(row.exit_ts),
+  };
+}
+
+function mapRuntimeLoad(row: Record<string, unknown>): EngineRuntimeLoad {
+  return {
+    procKey: String(row.proc_key),
+    ts: rowNum(row.ts) ?? 0,
+    model: String(row.model),
+    modelType: rowStr(row.model_type),
+    capability: rowStr(row.capability),
+    ms: rowNum(row.ms),
+    ok: rowBool(row.ok),
+    residency: rowStr(row.residency),
+    expertSlots: rowNum(row.expert_slots),
+    expertCount: rowNum(row.expert_count),
+    bankBudgetBytes: rowNum(row.bank_budget_bytes),
+    liveNonReclaimableBytes: rowNum(row.live_non_reclaimable_bytes),
+    hostWiredBytes: rowNum(row.host_wired_bytes),
+    hostCompressorBytes: rowNum(row.host_compressor_bytes),
+    hostAnonymousBytes: rowNum(row.host_anonymous_bytes),
+    hostPurgeableBytes: rowNum(row.host_purgeable_bytes),
+    anonymousNeedBytes: rowNum(row.anonymous_need_bytes),
+    selfMlxBytes: rowNum(row.self_mlx_bytes),
+    warmupMs: rowNum(row.warmup_ms),
+    warmupSteps: rowNum(row.warmup_steps),
+    warmupSkipped: rowNum(row.warmup_skipped),
+    warmupReset: rowNum(row.warmup_reset),
+    warmupPipelines: rowNum(row.warmup_pipelines),
+    warmupCompileMs: rowNum(row.warmup_compile_ms),
+    warmupPeakBytes: rowNum(row.warmup_peak_bytes),
+  };
+}
+
+function mapRuntimeSched(row: Record<string, unknown>): EngineRuntimeSched {
+  return {
+    procKey: String(row.proc_key),
+    ts: rowNum(row.ts) ?? 0,
+    model: String(row.model),
+    blockCapacity: rowNum(row.block_capacity),
+    allocatedBlocks: rowNum(row.allocated_blocks),
+    freeBlocks: rowNum(row.free_blocks),
+    reclaimableBlocks: rowNum(row.reclaimable_blocks),
+    watermarkBlocks: rowNum(row.watermark_blocks),
+    reservedBlocks: rowNum(row.reserved_blocks),
+    memoryCapacityBytes: rowNum(row.memory_capacity_bytes),
+    memoryWatermarkBytes: rowNum(row.memory_watermark_bytes),
+    reservedBlockBytes: rowNum(row.reserved_block_bytes),
+    reservedStateBytes: rowNum(row.reserved_state_bytes),
+    globalSteps: rowNum(row.global_steps),
+    admitted: rowNum(row.admitted),
+    completed: rowNum(row.completed),
+    maxBatchOccupancy: rowNum(row.max_batch_occupancy),
+    fusedGreedyEpilogueSteps: rowNum(row.fused_greedy_epilogue_steps),
+    admissionDeferredBlocks: rowNum(row.admission_deferred_blocks),
+    admissionDeferredState: rowNum(row.admission_deferred_state),
+    rowsAllocEvicted: rowNum(row.rows_alloc_evicted),
+    preemptions: rowNum(row.preemptions),
+    preemptionsRecompute: rowNum(row.preemptions_recompute),
+    preemptionsSsd: rowNum(row.preemptions_ssd),
+    ssdRestoreWaiting: rowNum(row.ssd_restore_waiting),
+    ssdRestoreBytes: rowNum(row.ssd_restore_bytes),
+    ssdRestoreWaitMs: rowNum(row.ssd_restore_wait_ms),
+    turns: rowNum(row.turns),
+    occHist: parseOccHist(row.occ_hist),
+  };
+}
+
+/**
+ * Historical engine runtime records (`runtime_procs`, `runtime_loads`, and latest `runtime_sched` per `(proc_key, model)`),
+ * scoped per process instance (`proc_key`) and per model to the time span of the session's + subagents' traces, with a
+ * bounded recent fallback when the session has no traces. Omits `port` and `source_file`.
+ */
+export function engineRuntime(dash: DashboardDb, sessionIds: readonly string[]): EngineRuntimeFacts {
+  const { sqlite } = dash;
+  const traces: SessionTrace[] = [];
+  const pids = new Set<number>();
+  const nullPidTraces: SessionTrace[] = [];
+  let nullMinStartTs = Number.POSITIVE_INFINITY;
+  let nullMaxTs = Number.NEGATIVE_INFINITY;
+
+  const traceStmt = sqlite.prepare(`SELECT pid, model_key, ts, duration_ms FROM traces WHERE client_session = ?`);
+  for (const id of sessionIds) {
+    for (const row of traceStmt.all(id) as Array<Record<string, unknown>>) {
+      const ts = rowNum(row.ts);
+      if (ts === null) continue;
+      const durationMs = rowNum(row.duration_ms);
+      const startTs = durationMs !== null && durationMs > 0 ? ts - Math.trunc(durationMs) : ts;
+      const pid = rowNum(row.pid);
+      const modelKey = rowStr(row.model_key);
+      const trace: SessionTrace = { pid, modelKey, startTs, ts };
+      traces.push(trace);
+      if (pid !== null) {
+        pids.add(pid);
+      } else {
+        nullPidTraces.push(trace);
+        if (startTs < nullMinStartTs) nullMinStartTs = startTs;
+        if (ts > nullMaxTs) nullMaxTs = ts;
+      }
+    }
+  }
+
+  const hasTraces = traces.length > 0;
+  const byProcKey = new Map<string, ProcTraceSpan>();
+  const fallbackProcs = new Map<string, EngineRuntimeProc>();
+
+  const recordModelSpan = (
+    models: Map<string, TimeSpan>,
+    modelKey: string | null,
+    startTs: number,
+    ts: number,
+  ): void => {
+    if (modelKey === null || modelKey.length === 0 || modelKey === 'unknown') return;
+    const prev = models.get(modelKey);
+    if (prev === undefined) {
+      models.set(modelKey, { minStartTs: startTs, maxTs: ts });
+    } else {
+      if (startTs < prev.minStartTs) prev.minStartTs = startTs;
+      if (ts > prev.maxTs) prev.maxTs = ts;
+    }
+  };
+
+  const recordProcTrace = (proc: EngineRuntimeProc, trace: SessionTrace): void => {
+    let entry = byProcKey.get(proc.procKey);
+    if (entry === undefined) {
+      entry = { proc, minStartTs: trace.startTs, maxTs: trace.ts, models: new Map() };
+      byProcKey.set(proc.procKey, entry);
+    } else {
+      if (trace.startTs < entry.minStartTs) entry.minStartTs = trace.startTs;
+      if (trace.ts > entry.maxTs) entry.maxTs = trace.ts;
+    }
+    recordModelSpan(entry.models, trace.modelKey, trace.startTs, trace.ts);
+  };
+
+  const procCoversStart = (c: EngineRuntimeProc, startTs: number): boolean =>
+    c.exitTs !== null ? c.exitTs >= startTs : c.lastTs + CRASH_PROC_SLACK_MS >= startTs;
+
+  if (!hasTraces) {
+    const rows = sqlite
+      .prepare(
+        `SELECT ${PROC_COLUMNS} FROM runtime_procs ORDER BY last_ts DESC, started_at DESC LIMIT ${String(RUNTIME_FALLBACK_PROCS_MAX)}`,
+      )
+      .all() as Array<Record<string, unknown>>;
+    for (const row of rows) {
+      const proc = mapRuntimeProc(row);
+      if (!fallbackProcs.has(proc.procKey)) fallbackProcs.set(proc.procKey, proc);
+    }
+  } else {
+    if (pids.size > 0) {
+      const procByPidStmt = sqlite.prepare(
+        `SELECT ${PROC_COLUMNS} FROM runtime_procs WHERE pid = ? ORDER BY started_at DESC, proc_key ASC`,
+      );
+      const procsByPid = new Map<number, EngineRuntimeProc[]>();
+      for (const pid of pids) {
+        const rows = procByPidStmt.all(pid) as Array<Record<string, unknown>>;
+        if (rows.length > 0) procsByPid.set(pid, rows.map(mapRuntimeProc));
+      }
+      for (const trace of traces) {
+        if (trace.pid === null) continue;
+        const candidates = procsByPid.get(trace.pid);
+        if (candidates === undefined) continue;
+        const proc =
+          candidates.find((c) => c.startedAt <= trace.startTs && procCoversStart(c, trace.startTs)) ??
+          candidates.find((c) => c.startedAt <= trace.ts && procCoversStart(c, trace.startTs));
+        if (proc !== undefined) recordProcTrace(proc, trace);
+      }
+    }
+
+    if (byProcKey.size === 0 && nullPidTraces.length > 0) {
+      const rows = sqlite
+        .prepare(
+          `SELECT ${PROC_COLUMNS} FROM runtime_procs
+           WHERE started_at <= ? AND (exit_ts >= ? OR (exit_ts IS NULL AND last_ts >= ?))
+           ORDER BY last_ts DESC, started_at DESC
+           LIMIT ${String(RUNTIME_PROCS_MAX)}`,
+        )
+        .all(nullMaxTs, nullMinStartTs, nullMinStartTs - CRASH_PROC_SLACK_MS) as Array<Record<string, unknown>>;
+      for (const row of rows) {
+        const proc = mapRuntimeProc(row);
+        for (const trace of nullPidTraces) {
+          if (proc.startedAt <= trace.ts && procCoversStart(proc, trace.startTs)) {
+            recordProcTrace(proc, trace);
+          }
+        }
+      }
+    }
+  }
+
+  const procs = (hasTraces ? [...byProcKey.values()].map((e) => e.proc) : [...fallbackProcs.values()])
+    .sort((a, b) => b.startedAt - a.startedAt || a.procKey.localeCompare(b.procKey))
+    .slice(0, RUNTIME_PROCS_MAX);
+  if (procs.length === 0) return { procs: [], loads: [], sched: [] };
+
+  const loadPrevByModelStmt = hasTraces
+    ? sqlite.prepare(
+        `SELECT ${LOAD_COLUMNS}
+         FROM runtime_loads
+         WHERE proc_key = ? AND model = ? AND ts <= ?
+         ORDER BY ts DESC, id DESC
+         LIMIT 1`,
+      )
+    : null;
+  const loadInWindowByModelStmt = hasTraces
+    ? sqlite.prepare(
+        `SELECT ${LOAD_COLUMNS}
+         FROM runtime_loads
+         WHERE proc_key = ? AND model = ? AND ts > ? AND ts <= ?
+         ORDER BY ts DESC, id DESC
+         LIMIT ${String(RUNTIME_LOADS_MAX)}`,
+      )
+    : null;
+  const loadBoundedStmt = hasTraces
+    ? sqlite.prepare(
+        `SELECT ${LOAD_COLUMNS}
+         FROM runtime_loads
+         WHERE proc_key = ? AND ts >= ? AND ts <= ?
+         ORDER BY ts DESC, id DESC
+         LIMIT ${String(RUNTIME_LOADS_MAX)}`,
+      )
+    : null;
+  const loadUnboundedStmt = hasTraces
+    ? null
+    : sqlite.prepare(
+        `SELECT ${LOAD_COLUMNS}
+         FROM runtime_loads
+         WHERE proc_key = ?
+         ORDER BY ts DESC, id DESC
+         LIMIT ${String(RUNTIME_LOADS_MAX)}`,
+      );
+
+  const schedByModelStmt = hasTraces
+    ? sqlite.prepare(
+        `SELECT ${SCHED_COLUMNS}
+         FROM runtime_sched
+         WHERE proc_key = ? AND model = ? AND ts >= ? AND ts <= ?
+         ORDER BY ts DESC, id DESC
+         LIMIT 1`,
+      )
+    : null;
+  const schedBoundedStmt = hasTraces
+    ? sqlite.prepare(
+        `SELECT ${SCHED_COLUMNS}
+         FROM (
+           SELECT *, ROW_NUMBER() OVER (PARTITION BY model ORDER BY ts DESC, id DESC) AS rn
+           FROM runtime_sched
+           WHERE proc_key = ? AND ts >= ? AND ts <= ?
+         )
+         WHERE rn = 1
+         ORDER BY ts DESC, model ASC
+         LIMIT ${String(RUNTIME_SCHED_MAX)}`,
+      )
+    : null;
+  const schedUnboundedStmt = hasTraces
+    ? null
+    : sqlite.prepare(
+        `SELECT ${SCHED_COLUMNS}
+         FROM (
+           SELECT *, ROW_NUMBER() OVER (PARTITION BY model ORDER BY ts DESC, id DESC) AS rn
+           FROM runtime_sched
+           WHERE proc_key = ?
+         )
+         WHERE rn = 1
+         ORDER BY ts DESC, model ASC
+         LIMIT ${String(RUNTIME_SCHED_MAX)}`,
+      );
+
+  const schedCutoffOf = (maxTs: number, exitTs: number | null): number =>
+    exitTs !== null ? Math.min(maxTs + SCHED_AFTER_SLACK_MS, exitTs) : maxTs + SCHED_AFTER_SLACK_MS;
+
+  const allLoads: Array<{ id: number; load: EngineRuntimeLoad }> = [];
+  const allSched: EngineRuntimeSched[] = [];
+  const pushLoad = (row: Record<string, unknown>): void => {
+    allLoads.push({ id: rowNum(row.id) ?? 0, load: mapRuntimeLoad(row) });
+  };
+
+  for (const proc of procs) {
+    if (hasTraces) {
+      const entry = byProcKey.get(proc.procKey)!;
+      if (entry.models.size > 0) {
+        const models = [...entry.models.entries()].sort((a, b) => a[0].localeCompare(b[0]));
+        for (const [model, span] of models) {
+          const prevLoad = loadPrevByModelStmt!.get(proc.procKey, model, span.minStartTs) as
+            | Record<string, unknown>
+            | undefined;
+          if (prevLoad !== undefined) pushLoad(prevLoad);
+          const windowLoads = loadInWindowByModelStmt!.all(proc.procKey, model, span.minStartTs, span.maxTs) as Array<
+            Record<string, unknown>
+          >;
+          for (const row of windowLoads) pushLoad(row);
+          const latestLoadRow = windowLoads[0] ?? prevLoad;
+          const schedMinTs = latestLoadRow !== undefined ? (rowNum(latestLoadRow.ts) ?? 0) : 0;
+          const schedRow = schedByModelStmt!.get(
+            proc.procKey,
+            model,
+            schedMinTs,
+            schedCutoffOf(span.maxTs, proc.exitTs),
+          ) as Record<string, unknown> | undefined;
+          if (schedRow !== undefined) allSched.push(mapRuntimeSched(schedRow));
+        }
+      } else {
+        const loadRows = loadBoundedStmt!.all(proc.procKey, entry.minStartTs, entry.maxTs) as Array<
+          Record<string, unknown>
+        >;
+        for (const row of loadRows) pushLoad(row);
+        const schedRows = schedBoundedStmt!.all(
+          proc.procKey,
+          entry.minStartTs,
+          schedCutoffOf(entry.maxTs, proc.exitTs),
+        ) as Array<Record<string, unknown>>;
+        for (const row of schedRows) allSched.push(mapRuntimeSched(row));
+      }
+    } else {
+      const loadRows = loadUnboundedStmt!.all(proc.procKey) as Array<Record<string, unknown>>;
+      for (const row of loadRows) pushLoad(row);
+      const schedRows = schedUnboundedStmt!.all(proc.procKey) as Array<Record<string, unknown>>;
+      for (const row of schedRows) allSched.push(mapRuntimeSched(row));
+    }
+  }
+
+  const loads = allLoads
+    .sort(
+      (a, b) =>
+        b.load.ts - a.load.ts ||
+        b.id - a.id ||
+        b.load.procKey.localeCompare(a.load.procKey) ||
+        b.load.model.localeCompare(a.load.model),
+    )
+    .slice(0, RUNTIME_LOADS_MAX)
+    .reverse()
+    .map((item) => item.load);
+  const sched = allSched
+    .sort((a, b) => b.ts - a.ts || a.procKey.localeCompare(b.procKey) || a.model.localeCompare(b.model))
+    .slice(0, RUNTIME_SCHED_MAX);
+
+  return { procs, loads, sched };
+}
 
 /** The newest failed engine requests of any session: what failed and where, no text of a request. */
 function engineErrors(db: DashboardDb): Array<Record<string, unknown>> {
@@ -169,6 +731,7 @@ function setupFile(
   origin: string,
   model: string | null,
   errors: Array<Record<string, unknown>>,
+  runtime: EngineRuntimeFacts,
 ): SnapFile {
   const s = host.setup;
   const known = model === null ? undefined : s.models.find((m) => m.id === model);
@@ -189,7 +752,7 @@ function setupFile(
             family: known.family,
             contextWindow: known.contextTokens,
           },
-    engine: host.engine === null ? null : { ...host.engine, recentErrors: errors },
+    engine: host.engine === null ? null : { ...host.engine, recentErrors: errors, runtime },
   };
   return {
     path: 'setup.json',
@@ -225,7 +788,16 @@ export function takeSnapshot(sources: SnapshotSources, sessionId: string, host: 
   }
   if (pick === null) return null;
   const collected = collectSession(pick, sources.dash);
-  const files = [...collected.files, setupFile(host, origin, collected.model, engineErrors(sources.dash))];
+  const files = [
+    ...collected.files,
+    setupFile(
+      host,
+      origin,
+      collected.model,
+      engineErrors(sources.dash),
+      engineRuntime(sources.dash, collected.sessionIds),
+    ),
+  ];
   const snapshot: Snapshot = {
     id: randomUUID(),
     sessionId,

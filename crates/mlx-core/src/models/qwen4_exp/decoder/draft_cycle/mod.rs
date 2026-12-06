@@ -671,13 +671,18 @@ pub(super) fn exclusive_checkpoint_fits_live(decoder: &Decoder, depth: usize) ->
     let grid = decoder.prefill_slice_size();
     let need = super::super::memory::state_bytes(&decoder.config, depth as u64, grid as u64, false)
         .saturating_add(lineage_bytes(depth, blocks));
+    let active = crate::array::memory::anonymous_active_memory();
+    let limit = decoder
+        .weights
+        .active_limit(crate::cache_limit::coordinator().registered_pool_bytes());
+    if super::super::memory::ignores_other_apps_host_memory() {
+        return limit.is_none_or(|lim| active + need as f64 <= lim as f64);
+    }
     super::super::memory::host_memory().is_ok_and(|host| {
         super::super::memory::state_fits_live(
             &host,
-            crate::array::memory::anonymous_active_memory(),
-            decoder
-                .weights
-                .active_limit(crate::cache_limit::coordinator().registered_pool_bytes()),
+            active,
+            limit,
             need,
             decoder.weights.plan.use_direct_turn_floor(),
         )

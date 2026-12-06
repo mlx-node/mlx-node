@@ -13,7 +13,7 @@ use super::selector::CandidateSelector;
 use crate::array::{DType, MxArray};
 use crate::models::quantized_linear::{LinearProj, QuantizedLinear};
 use crate::nn::{Embedding, Linear, RMSNorm, RoPE};
-use crate::utils::safetensors::load_safetensors_lazy;
+use crate::utils::safetensors::{SafeTensorsFile, TensorInfo, load_safetensors_lazy};
 
 const MASK_EMBEDDING_KEY: &str = "mask_embedding";
 
@@ -411,6 +411,154 @@ pub fn dflash2_file_bytes(path: &Path) -> Result<u64> {
     Ok(bytes)
 }
 
+fn selector_quant_enabled() -> bool {
+    std::env::var("MLX_DFLASH2_SELECTOR_QUANT").is_ok_and(|v| v == "1")
+}
+
+fn is_quantized_draft_tensor(name: &str, selector_quant: bool) -> bool {
+    if name == "fc.weight" {
+        return true;
+    }
+    if name == "candidate_selector.hidden_projection.weight" {
+        return selector_quant;
+    }
+    name.strip_prefix("layers.")
+        .and_then(|rest| rest.split_once('.'))
+        .is_some_and(|(_, suffix)| {
+            matches!(
+                suffix,
+                "self_attn.q_proj.weight"
+                    | "self_attn.k_proj.weight"
+                    | "self_attn.v_proj.weight"
+                    | "self_attn.o_proj.weight"
+                    | "mlp.gate_proj.weight"
+                    | "mlp.up_proj.weight"
+                    | "mlp.down_proj.weight"
+                    | "attention_conv.kernel_projection.weight"
+                    | "mlp_conv.kernel_projection.weight"
+            )
+        })
+}
+
+fn is_context_kv_tensor(name: &str) -> bool {
+    name.strip_prefix("layers.")
+        .and_then(|rest| rest.split_once('.'))
+        .is_some_and(|(_, suffix)| {
+            matches!(
+                suffix,
+                "self_attn.k_proj.weight" | "self_attn.v_proj.weight"
+            )
+        })
+}
+
+fn quantized_q4_g64_bytes(info: &TensorInfo) -> u128 {
+    let numel = info.numel() as u128;
+    let elem_bytes = info.dtype.byte_size() as u128;
+    (numel / 2) + numel.div_ceil(DRAFT_GROUP_SIZE as u128) * 2 * elem_bytes
+}
+
+fn merges_context_kv(config: &DFlash2Config) -> bool {
+    let kv_rows = (config.num_key_value_heads * config.head_dim) as i64;
+    let tiled = crate::models::quant_dispatch::kquant_tiled_enabled();
+    config.num_hidden_layers > 0
+        && ((tiled && kv_rows % crate::models::quant_dispatch::KQUANT_TILE_ROWS == 0)
+            || (!tiled && crate::accelerator::cuda_ops_available()))
+}
+
+/// Estimated post-load resident weight bytes of the DFlash2 checkpoint in
+/// `path`, matching `load_dflash2` (affine Q4/group64 for every `draft_linear`
+/// projection + merged `context_kv` when enabled, and dense file-dtype bytes
+/// for norms, codebooks, `base_kernel`, dense `hidden_projection`, and
+/// `mask_embedding`).
+///
+/// Parses `model.safetensors` (and optional `mask_embedding.safetensors`) JSON
+/// headers without reading payloads so mixed dtypes (e.g. F32 codebooks
+/// alongside BF16 projections) are priced accurately; falls back to the
+/// config-geometry estimate clamped to `dflash2_file_bytes(path)` for synthetic
+/// non-safetensors test files.
+pub fn dflash2_resident_bytes(path: &Path, config: &DFlash2Config) -> Result<u64> {
+    let tensor_path = resolve_safetensors(path)?;
+    let selector_quant = selector_quant_enabled();
+    let merge_kv = merges_context_kv(config);
+
+    if let Ok(sf) = SafeTensorsFile::load(&tensor_path)
+        && !sf.tensors.is_empty()
+    {
+        let mut total = 0u128;
+        for (name, info) in &sf.tensors {
+            if is_quantized_draft_tensor(name, selector_quant) {
+                let q4_bytes = quantized_q4_g64_bytes(info);
+                total = total.saturating_add(q4_bytes);
+                if merge_kv && is_context_kv_tensor(name) {
+                    total = total.saturating_add(q4_bytes);
+                }
+            } else {
+                total = total.saturating_add(info.byte_size() as u128);
+            }
+        }
+        let sidecar = path.join("mask_embedding.safetensors");
+        if !sf.tensors.contains_key(MASK_EMBEDDING_KEY) && sidecar.is_file() {
+            let sidecar_bytes = match SafeTensorsFile::load(&sidecar) {
+                Ok(sidecar_sf) if !sidecar_sf.tensors.is_empty() => {
+                    sidecar_sf.tensors.values().fold(0u128, |acc, info| {
+                        acc.saturating_add(info.byte_size() as u128)
+                    })
+                }
+                _ => fs::metadata(&sidecar).map_or(0, |m| m.len() as u128),
+            };
+            total = total.saturating_add(sidecar_bytes);
+        }
+        return Ok(u64::try_from(total).unwrap_or(u64::MAX));
+    }
+
+    let file_bytes = dflash2_file_bytes(path)?;
+    let hidden = config.hidden_size as u128;
+    let intermediate = config.intermediate_size as u128;
+    let layers = config.num_hidden_layers as u128;
+    let q_rows = (config.num_attention_heads * config.head_dim) as u128;
+    let kv_rows = (config.num_key_value_heads * config.head_dim) as u128;
+    let groups = (config.hidden_size / config.conv_group_size.max(1)) as u128;
+    let conv_proj_rows = (2 * config.conv_kernel_size) as u128 * groups;
+
+    // Quantized (`draft_linear`, affine Q4/group64 -> 9/16 B/elem).
+    let fc_elems = hidden * (hidden * config.target_layers.len() as u128);
+    let per_layer_q4_elems = q_rows * hidden
+        + kv_rows * hidden
+        + kv_rows * hidden
+        + hidden * q_rows
+        + intermediate * hidden
+        + intermediate * hidden
+        + hidden * intermediate
+        + 2 * (conv_proj_rows * hidden);
+    let mut q4_elems = fc_elems + layers * per_layer_q4_elems;
+    if selector_quant {
+        q4_elems += config.selector_rank as u128 * hidden;
+    }
+
+    // Cross-layer merged `context_kv` copy built in `DFlash2Model::merge_projections`.
+    if merge_kv {
+        q4_elems += layers * 2 * kv_rows * hidden;
+    }
+
+    // Dense BF16 tensors (2 B/elem): norms, conv base kernels, codebooks,
+    // selector hidden projection (unless quantized), and optional mask_embedding.
+    let norms_and_mask = 3 * hidden; // hidden_norm + norm + mask_embedding
+    let per_layer_dense_elems = 2 * config.head_dim as u128
+        + 2 * hidden
+        + 2 * (2 * config.conv_kernel_size as u128 * hidden);
+    let mut dense_elems = norms_and_mask
+        + layers * per_layer_dense_elems
+        + 2 * config.vocab_size as u128 * config.selector_rank as u128;
+    if !selector_quant {
+        dense_elems += config.selector_rank as u128 * hidden;
+    }
+
+    let q4_bytes = (q4_elems * 9) / 16;
+    let dense_bytes = dense_elems * 2;
+    let total = u64::try_from(q4_bytes + dense_bytes).unwrap_or(u64::MAX);
+    Ok(total.min(file_bytes))
+}
+
 pub fn load_dflash2(path: &Path) -> Result<(DFlash2Model, u64)> {
     let config = read_dflash2_config(path)?;
     let execution_policy = DraftExecutionPolicy::default_for_config(&config);
@@ -603,7 +751,7 @@ pub fn load_dflash2(path: &Path) -> Result<(DFlash2Model, u64)> {
         // The diagnostic opt-in reproduces Splash's affine Q4/group64
         // selector projection for matched-source performance/acceptance A/B.
         // Ordinary loads preserve the published BF16 selector precision.
-        hidden_projection: if std::env::var("MLX_DFLASH2_SELECTOR_QUANT").is_ok_and(|v| v == "1") {
+        hidden_projection: if selector_quant_enabled() {
             draft_linear(
                 &mut params,
                 "candidate_selector.hidden_projection",
@@ -649,4 +797,117 @@ pub fn load_dflash2(path: &Path) -> Result<(DFlash2Model, u64)> {
     model.merge_projections()?;
     let weight_bytes = model.weight_bytes;
     Ok((model, weight_bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dflash2_resident_bytes_reads_header_dtypes_for_f32_codebooks() {
+        let dir = std::env::temp_dir().join(format!(
+            "mlx-dflash2-header-dtypes-{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let json = serde_json::json!({
+            "architectures": ["DFlash2DraftModel"],
+            "dflash_config": {
+                "block_size": 8,
+                "conv_group_size": 16,
+                "conv_kernel_size": 2,
+                "mask_token_id": 0,
+                "selector_rank": 64,
+                "selector_top_k": 4,
+                "target_layer_ids": [0]
+            },
+            "head_dim": 64,
+            "hidden_size": 256,
+            "intermediate_size": 256,
+            "is_causal": false,
+            "layer_types": ["sliding_attention"],
+            "max_position_embeddings": 1024,
+            "num_attention_heads": 4,
+            "num_hidden_layers": 1,
+            "num_key_value_heads": 1,
+            "num_target_layers": 1,
+            "rms_norm_eps": 1e-6,
+            "rope_parameters": {"rope_theta": 10_000, "rope_type": "default"},
+            "sliding_window": 16,
+            "vocab_size": 512
+        });
+        fs::write(dir.join("config.json"), json.to_string()).unwrap();
+        let config = read_dflash2_config(&dir).unwrap();
+
+        let mut tensors = HashMap::new();
+        for (name, shape) in expected_tensor_shapes(&config) {
+            let dtype = if name == "candidate_selector.predecessor_codebook"
+                || name == "candidate_selector.successor_codebook"
+            {
+                DType::Float32
+            } else {
+                DType::BFloat16
+            };
+            let array = MxArray::random_normal(&shape, 0.0, 0.02, Some(dtype)).unwrap();
+            tensors.insert(name, array);
+        }
+        crate::utils::safetensors::save_safetensors(
+            dir.join("model.safetensors"),
+            &mut tensors,
+            None,
+        )
+        .unwrap();
+
+        let estimated = dflash2_resident_bytes(&dir, &config).unwrap();
+        let (loaded, loaded_bytes) = load_dflash2(&dir).unwrap();
+        assert_eq!(loaded.weight_bytes, loaded_bytes);
+        assert_eq!(
+            estimated, loaded_bytes,
+            "header-derived dflash2_resident_bytes must match load_dflash2 exactly for BF16 projections + F32 codebooks"
+        );
+
+        // Verify F32 codebooks were NOT undercounted at BF16 (2 B/elem):
+        // adding an F32 sidecar mask_embedding must also match `load_dflash2` exactly.
+        let extra_f32_codebook_bytes = (2 * config.vocab_size * config.selector_rank * 2) as u64;
+        let bf16_codebook_dir =
+            std::env::temp_dir().join(format!("mlx-dflash2-header-bf16-{}", uuid::Uuid::new_v4()));
+        super::super::test_helpers::write_test_checkpoint(&bf16_codebook_dir, &json).unwrap();
+        let estimated_bf16 = dflash2_resident_bytes(&bf16_codebook_dir, &config).unwrap();
+        assert_eq!(
+            estimated - estimated_bf16,
+            extra_f32_codebook_bytes,
+            "F32 codebooks must add exact +2 B/elem over BF16 codebooks"
+        );
+
+        let mut sidecar = HashMap::new();
+        sidecar.insert(
+            MASK_EMBEDDING_KEY.to_string(),
+            MxArray::random_normal(
+                &[config.hidden_size as i64],
+                0.0,
+                0.02,
+                Some(DType::Float32),
+            )
+            .unwrap(),
+        );
+        crate::utils::safetensors::save_safetensors(
+            dir.join("mask_embedding.safetensors"),
+            &mut sidecar,
+            None,
+        )
+        .unwrap();
+        let estimated_with_mask = dflash2_resident_bytes(&dir, &config).unwrap();
+        let (_loaded_mask, loaded_mask_bytes) = load_dflash2(&dir).unwrap();
+        assert_eq!(
+            estimated_with_mask, loaded_mask_bytes,
+            "F32 sidecar mask_embedding must match load_dflash2 exactly"
+        );
+        assert_eq!(
+            estimated_with_mask - estimated,
+            (config.hidden_size * 4) as u64
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&bf16_codebook_dir);
+    }
 }

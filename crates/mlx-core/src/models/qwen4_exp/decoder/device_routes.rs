@@ -126,6 +126,49 @@ impl DeviceRouteMode {
     }
 }
 
+/// Whether `prefill_group_with_device_routes` may execute on device routes for
+/// checkpoint geometry `c`.
+///
+/// On Metal 4.0 NAX, both legacy `prefill_indirect` (`2560/640/10`) and AOT
+/// `Qwen4PrefillMoe` are supported. On Apple9 (M3/M4) non-NAX Metal, allow
+/// device-routed prefill whenever `direct_identity` banks are ready and the
+/// geometry is compatible with `Qwen4PrefillMoe` (`*_simd_any`), so every
+/// layer stays inside `tentative_prefill_moe_fused` without hitting NAX-only
+/// `prefill_indirect`.
+pub fn prefill_device_routes_eligible(
+    c: &super::super::config::Config,
+    fused_moe_enabled: bool,
+    nax_available: bool,
+    direct_identity: bool,
+) -> bool {
+    let fused_shape_ok = fused_moe_enabled
+        && c.hidden_size >= 32
+        && c.hidden_size.is_multiple_of(32)
+        && c.moe_intermediate_size >= 32
+        && c.moe_intermediate_size.is_multiple_of(32)
+        && c.num_experts <= 512
+        && (1..=16).contains(&c.num_experts_per_tok);
+    if nax_available {
+        (c.hidden_size == 2560 && c.moe_intermediate_size == 640 && c.num_experts_per_tok == 10)
+            || fused_shape_ok
+    } else {
+        direct_identity && fused_shape_ok
+    }
+}
+
+/// True when a real MoE checkpoint (`num_experts >= 64`) is running on partial
+/// expert slots with `< 50%` coverage (not direct identity-ready), where
+/// tentative device routing suffers ~99%+ miss rate and burns 14-20 wasted
+/// replayed GPU layers per decode token. Small 4-8 expert unit-test fixtures
+/// stay untouched.
+pub fn low_coverage_partial_slots(
+    direct_identity: bool,
+    num_experts: usize,
+    partial_expert_slots: usize,
+) -> bool {
+    !direct_identity && num_experts >= 64 && partial_expert_slots.saturating_mul(2) < num_experts
+}
+
 impl Decoder {
     pub fn deferred_state_submission(&self) -> bool {
         self.device_routes.is_active()
@@ -230,16 +273,15 @@ impl Decoder {
         project: bool,
         keep_hidden_views: bool,
     ) -> Result<MxArray> {
-        let prefill_shape_ok = (self.config.hidden_size == 2560
-            && self.config.moe_intermediate_size == 640
-            && self.config.num_experts_per_tok == 10)
-            || (super::batch::prefill_moe_fused_enabled()
-                && self.config.hidden_size >= 32
-                && self.config.hidden_size.is_multiple_of(32)
-                && self.config.moe_intermediate_size >= 32
-                && self.config.moe_intermediate_size.is_multiple_of(32)
-                && self.config.num_experts <= 512
-                && (1..=16).contains(&self.config.num_experts_per_tok));
+        let direct_identity_now = self
+            .weights
+            .direct_identity_ready(self.config.num_hidden_layers);
+        let prefill_shape_ok = prefill_device_routes_eligible(
+            &self.config,
+            super::batch::prefill_moe_fused_enabled(),
+            super::super::weights::residency::metal_nax_active(),
+            direct_identity_now,
+        );
         if windows
             .iter()
             .any(|tokens| !(256..=4096).contains(&tokens.len()))
@@ -250,7 +292,6 @@ impl Decoder {
             || self.device_routes.is_active()
             || !prefill_shape_ok
             || !crate::engine::persistence::compiled_forward_backend_available()
-            || !unsafe { mlx_sys::mlx_metal_is_nax_available() }
             || !super::super::tf32_enabled()
             || !self
                 .weights
@@ -651,10 +692,18 @@ impl Decoder {
                 && self.config.num_experts >= 1
                 && self.config.num_experts <= 512
                 && (1..=16).contains(&self.config.num_experts_per_tok));
+        let direct_identity = self
+            .weights
+            .direct_identity_ready(self.config.num_hidden_layers);
         if !self.gguf()
             || !crate::engine::persistence::compiled_forward_backend_available()
             || self.verification.is_some()
             || !decode_shape_ok
+            || low_coverage_partial_slots(
+                direct_identity,
+                self.config.num_experts,
+                self.weights.plan.partial_expert_slots,
+            )
             || !self
                 .weights
                 .device_slots_ready(self.config.num_hidden_layers)
@@ -665,10 +714,7 @@ impl Decoder {
             .live
             .route_tries
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if self
-            .weights
-            .direct_identity_ready(self.config.num_hidden_layers)
-        {
+        if direct_identity {
             // Direct mode with every layer identity-ready: skip `snapshot()`,
             // route tape concat/readback, 48 HashSet commits, and double KV sync.
             self.device_routes = DeviceRouteMode::DirectIdentity;

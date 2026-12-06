@@ -1,8 +1,10 @@
-use mlx_core::engine::memory_plan::table_share_bytes;
+use mlx_core::engine::memory_plan::{StreamedPart, table_share_bytes};
 use mlx_core::models::qwen4_exp::load_plan::*;
 use mlx_core::models::qwen4_exp::memory::flash_next_config;
 use mlx_core::models::qwen4_exp::weights::{Store, Tensor};
 use mlx_core::utils::gguf::GgufTensorType;
+#[cfg(unix)]
+use std::path::PathBuf;
 
 #[test]
 fn load_inventory_budgets_quantized_token_embd_and_drops_token_row_share() {
@@ -45,6 +47,41 @@ fn load_inventory_budgets_quantized_token_embd_and_drops_token_row_share() {
     let bf16_inv = store.load_inventory(&c, false).unwrap();
     assert_eq!(bf16_inv.store_fixed_bytes, 0);
     assert_eq!(bf16_inv.rows, base_inv.rows);
+
+    // When BOTH inline Unix PLE (`per_layer_token_embd.weight` IQ4_NL) AND
+    // resident quantized `token_embd.weight` are present, `load_inventory`
+    // drops PLE share to 0 and reserves the exact `DirectFill` staging ring
+    // (`2 * (64 MiB + 16 KiB)`).
+    #[cfg(unix)]
+    {
+        store.tensors.insert(
+            "token_embd.weight".into(),
+            Tensor::gguf_descriptor(vec![248_320, 2048], GgufTensorType::IQ4NL),
+        );
+        let ple_rows = 1024usize;
+        let ple_width = 128usize;
+        let ple_bytes = (ple_rows * (ple_width / 32) * 18) as u64;
+        store.tensors.insert(
+            "per_layer_token_embd.weight".into(),
+            Tensor::gguf_descriptor_with_path(
+                PathBuf::from("/fake/model.gguf"),
+                vec![ple_rows, ple_width],
+                GgufTensorType::IQ4NL,
+                ple_bytes,
+            ),
+        );
+        let inline_inv = store.load_inventory(&c, false).unwrap();
+        let expected_staging =
+            mlx_core::models::qwen4_exp::weights::expert_slots::direct_staging_reserve_bytes();
+        assert_eq!(expected_staging, 2 * ((64 << 20) + (16 << 10)));
+        assert_eq!(
+            inline_inv.rows,
+            StreamedPart {
+                all: expected_staging,
+                minimum: expected_staging,
+            }
+        );
+    }
 }
 
 #[test]

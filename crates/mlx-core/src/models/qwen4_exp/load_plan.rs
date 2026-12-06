@@ -21,7 +21,7 @@ use super::memory::{
     draft_hidden_row_bytes, draft_index_bytes_per_token, draft_state_bytes, prefill_scratch,
     row_state_bytes, state_bytes,
 };
-use crate::models::qwen3_5::dflash2::{DFlash2Config, dflash2_file_bytes, read_dflash2_config};
+use crate::models::qwen3_5::dflash2::{DFlash2Config, dflash2_resident_bytes, read_dflash2_config};
 use crate::models::qwen3_5::dflash2_state::store::lineage_bytes;
 
 /// The Flash Next KV page (Splash `QwenHybridLayout::kvLayout`): K/V of the
@@ -209,7 +209,7 @@ impl DraftPrice {
                 c.num_hidden_layers
             )));
         }
-        let weights = dflash2_file_bytes(dir).map_err(|error| refused(error.reason))?;
+        let weights = dflash2_resident_bytes(dir, &draft).map_err(|error| refused(error.reason))?;
         Ok(Self::of(c, &draft, weights))
     }
 }
@@ -259,7 +259,19 @@ pub fn row_cache_share_with_resident_token(
     read_staging: u64,
     resident_token_embd: bool,
 ) -> StreamedPart {
-    let ple = if c.ple_layer_ids.is_empty() {
+    row_cache_share_with_options(c, read_staging, resident_token_embd, false)
+}
+
+/// [`row_cache_share`] with resident quantized `token_embd.weight`
+/// (`resident_token_embd`) and inline Unix `PlePool`/`mmap` PLE decode
+/// (`inline_ple`, dropping the decoded-row LRU PLE share).
+pub fn row_cache_share_with_options(
+    c: &Config,
+    read_staging: u64,
+    resident_token_embd: bool,
+    inline_ple: bool,
+) -> StreamedPart {
+    let ple = if c.ple_layer_ids.is_empty() || inline_ple {
         0
     } else {
         let ids = ((c.ngram_size - 1) * c.heads_per_ngram) as u64;
@@ -323,22 +335,91 @@ pub fn states_reserve(c: &Config, has_mtp: bool, tokens: u32) -> u64 {
 
 /// Hard-budget margin below the reported device working set.
 ///
-/// Metal keeps `Margin::Unguarded` (15% + 1 GiB) unchanged. Unified-memory
-/// CUDA hosts (e.g. RTX Spark N1X 102.03 GiB pool carved from 118.49 GiB
-/// physical RAM) already exclude the OS share from `total_device_bytes` and
-/// still pass `direct_gate`'s 4 GiB live-RAM margin, so `Margin::Ledger`
-/// (`max(1 GiB, 2%)`) avoids double-subtracting ~16 GiB and admits 100%
-/// direct expert residency. Discrete CUDA keeps `Margin::Unguarded`.
+/// Metal (whose `recommendedMaxWorkingSetSize` already excludes the macOS OS
+/// share) and unified-memory CUDA hosts (e.g. RTX Spark N1X 102.03 GiB pool
+/// carved from 118.49 GiB physical RAM) both use `Margin::Ledger`
+/// (`max(1 GiB, 2%)`, matching Splash) to avoid double-subtracting ~15% from
+/// the working set. Discrete CUDA keeps `Margin::Unguarded`.
 pub fn host_margin() -> crate::engine::memory_plan::Margin {
     let c = crate::accelerator::caps();
-    if !crate::accelerator::host_has_metal()
-        && crate::accelerator::host_has_cuda()
-        && c.is_unified_memory
+    if crate::accelerator::host_has_metal()
+        || (crate::accelerator::host_has_cuda() && c.is_unified_memory)
     {
         crate::engine::memory_plan::Margin::Ledger
     } else {
         crate::engine::memory_plan::Margin::Unguarded
     }
+}
+
+/// Soft-skip an inline bundled `blk.{L}` MTP head on tight memory when no
+/// DFlash2 draft is attached and MTP was not requested via an explicit
+/// `auxiliaryModelPath`: if planning with inline MTP enabled does not achieve
+/// `store.whole == true` (or fails), disable inline MTP and plan with
+/// `no_mtp_inventory`. When `store.whole == true` even with inline MTP (48/64/
+/// 128 GiB Macs or small fixtures), keep inline MTP enabled.
+///
+/// Returns `(decision, effective_has_mtp)`.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_store_with_inline_mtp_policy(
+    label: &str,
+    c: &Config,
+    base_inventory: &LoadInventory,
+    no_mtp_inventory: &LoadInventory,
+    live: LiveMemory,
+    max_memory: Option<u64>,
+    max_context: Option<u32>,
+    has_mtp: bool,
+    is_inline_mtp: bool,
+    disk: bool,
+    draft: DraftPrice,
+    margin: crate::engine::memory_plan::Margin,
+) -> Result<(StoreDecision, bool)> {
+    if !has_mtp || !is_inline_mtp || draft != DraftPrice::default() {
+        let decision = plan_store_with_margin(
+            label,
+            c,
+            base_inventory,
+            live,
+            max_memory,
+            max_context,
+            has_mtp,
+            disk,
+            draft,
+            margin,
+        )?;
+        return Ok((decision, has_mtp));
+    }
+    if let Ok(decision) = plan_store_with_margin(
+        label,
+        c,
+        base_inventory,
+        live,
+        max_memory,
+        max_context,
+        true,
+        disk,
+        DraftPrice::default(),
+        margin,
+    ) && decision.store.whole
+    {
+        return Ok((decision, true));
+    }
+    tracing::info!(
+        "{label}: soft-skipping inline MTP head on tight memory to preserve expert residency and context window"
+    );
+    let decision = plan_store_with_margin(
+        label,
+        c,
+        no_mtp_inventory,
+        live,
+        max_memory,
+        max_context,
+        false,
+        disk,
+        DraftPrice::default(),
+        margin,
+    )?;
+    Ok((decision, false))
 }
 
 /// Splash `planStreamedMemory` for a target that cannot spill: the KV
@@ -1316,7 +1397,7 @@ pub fn check_auto_draft_residency(
         DraftPrice::default(),
         margin,
     )
-    .map_err(|e| e.reason)?;
+    .ok();
     let cand_live = LiveMemory {
         active_bytes: live.active_bytes.saturating_add(cand_price.weights),
         ..live
@@ -1339,7 +1420,8 @@ pub fn check_auto_draft_residency(
             "auto-draft would lose whole-store expert residency (store.whole == false)".into(),
         );
     }
-    if base_decision.store.whole
+    if let Some(base_decision) = base_decision
+        && base_decision.store.whole
         && let Some(host) = host
         && base_inventory.experts.all > 0
     {
@@ -1356,12 +1438,17 @@ pub fn check_auto_draft_residency(
             .saturating_add(cand_decision.allowance)
             .saturating_add(cand_staging)
             .saturating_add(cand_price.weights);
-        let base_direct_ok =
-            super::memory::bank_gate(host, base_anon, super::memory::DIRECT_MARGIN).bank_budget
-                >= base_inventory.experts.all;
-        let cand_direct_ok =
-            super::memory::bank_gate(host, cand_anon, super::memory::DIRECT_MARGIN).bank_budget
-                >= cand_inventory.experts.all;
+        let direct_budget = |anon: u64| {
+            if super::memory::ignores_other_apps_host_memory() {
+                host.physical
+                    .saturating_sub(super::memory::DIRECT_MARGIN)
+                    .saturating_sub(anon)
+            } else {
+                super::memory::bank_gate(host, anon, super::memory::DIRECT_MARGIN).bank_budget
+            }
+        };
+        let base_direct_ok = direct_budget(base_anon) >= base_inventory.experts.all;
+        let cand_direct_ok = direct_budget(cand_anon) >= cand_inventory.experts.all;
         if base_direct_ok && !cand_direct_ok {
             return Err("auto-draft would degrade direct expert residency gate".into());
         }
@@ -1475,48 +1562,84 @@ pub fn estimate_context_window_with_live(
             picked
         }
     };
-    let effective_has_mtp = checkpoint_has_mtp && !has_draft;
-    let effective_inventory = if has_draft {
-        &cand_inventory
-    } else {
-        &base_inventory
-    };
-    let (base_est, draft, has_draft) = match estimate_with_margin(
-        LABEL,
-        &config,
-        effective_inventory,
-        live,
-        max_memory,
-        max_context,
-        effective_has_mtp,
-        disk,
-        draft,
-        margin,
-    ) {
-        Ok(est) => (est, draft, has_draft),
-        Err(err) if draft_is_auto && has_draft => {
-            tracing::warn!(
-                "{LABEL} estimate skipping auto-discovered DFlash2 draft: {err}; retrying target-only"
-            );
-            (
-                estimate_with_margin(
-                    LABEL,
-                    &config,
-                    &base_inventory,
-                    live,
-                    max_memory,
-                    max_context,
-                    checkpoint_has_mtp,
-                    disk,
-                    DraftPrice::default(),
-                    margin,
-                )?,
-                DraftPrice::default(),
-                false,
-            )
+    let is_inline_mtp = checkpoint_has_mtp
+        && weights.inline_mtp_block.is_some()
+        && options.auxiliary_model_path.is_none();
+    let resolve_target_only_mtp = || -> Result<(bool, &LoadInventory)> {
+        if !is_inline_mtp {
+            return Ok((checkpoint_has_mtp, &base_inventory));
         }
-        Err(err) => return Err(err),
+        let (_, keep_mtp) = plan_store_with_inline_mtp_policy(
+            LABEL,
+            &config,
+            &base_inventory,
+            &cand_inventory,
+            live,
+            max_memory,
+            max_context,
+            checkpoint_has_mtp,
+            true,
+            disk,
+            DraftPrice::default(),
+            margin,
+        )?;
+        if keep_mtp {
+            Ok((true, &base_inventory))
+        } else {
+            Ok((false, &cand_inventory))
+        }
     };
+    let (effective_has_mtp, effective_inventory) = if has_draft {
+        (false, &cand_inventory)
+    } else {
+        resolve_target_only_mtp()?
+    };
+    let (base_est, draft, has_draft, effective_has_mtp, effective_inventory) =
+        match estimate_with_margin(
+            LABEL,
+            &config,
+            effective_inventory,
+            live,
+            max_memory,
+            max_context,
+            effective_has_mtp,
+            disk,
+            draft,
+            margin,
+        ) {
+            Ok(est) => (
+                est,
+                draft,
+                has_draft,
+                effective_has_mtp,
+                effective_inventory,
+            ),
+            Err(err) if draft_is_auto && has_draft => {
+                tracing::warn!(
+                    "{LABEL} estimate skipping auto-discovered DFlash2 draft: {err}; retrying target-only"
+                );
+                let (fallback_mtp, fallback_inv) = resolve_target_only_mtp()?;
+                (
+                    estimate_with_margin(
+                        LABEL,
+                        &config,
+                        fallback_inv,
+                        live,
+                        max_memory,
+                        max_context,
+                        fallback_mtp,
+                        disk,
+                        DraftPrice::default(),
+                        margin,
+                    )?,
+                    DraftPrice::default(),
+                    false,
+                    fallback_mtp,
+                    fallback_inv,
+                )
+            }
+            Err(err) => return Err(err),
+        };
     if has_draft && draft.weights > 0 {
         let q4_bytes = estimated_draft_q4_head_bytes(&config);
         if q4_bytes > 0 {

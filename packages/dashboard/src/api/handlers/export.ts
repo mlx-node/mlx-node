@@ -18,6 +18,8 @@ import {
   scanSnapshot,
   takeSnapshot,
   type EngineFacts,
+  type EngineProcessFacts,
+  type EngineProcessModelFacts,
   type ExportHostInput,
   type ExportKeys,
   type SetupFacts,
@@ -165,11 +167,276 @@ function readKeys(value: unknown): ExportKeys | null {
   return { needles: needles as string[], complete };
 }
 
+function isFin(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value);
+}
+
+function finOrNull(value: unknown): value is number | null {
+  return value === null || isFin(value);
+}
+
+function boolOrNull(value: unknown): value is boolean | null {
+  return value === null || typeof value === 'boolean';
+}
+
+const ENGINE_MODEL_KEYS = [
+  'name',
+  'modelType',
+  'ctxWindow',
+  'paged',
+  'maxConcurrent',
+  'loadedAt',
+  'loadMs',
+  'inFlight',
+  'queued',
+  'queueLimit',
+  'pool',
+  'experts',
+  'images',
+] as const;
+
+const ENGINE_PROCESS_KEYS = [
+  'status',
+  'ageMs',
+  'pid',
+  'startedAt',
+  'host',
+  'version',
+  'formFactor',
+  'persistPagedCache',
+  'coldCapture',
+  'health',
+  'mem',
+  'governor',
+  'rates',
+  'counters',
+  'models',
+] as const;
+
+function readEngineProcessModel(value: unknown): EngineProcessModelFacts | null {
+  if (!isRecord(value) || !exactKeys(value, ENGINE_MODEL_KEYS)) return null;
+  const {
+    name,
+    modelType,
+    ctxWindow,
+    paged,
+    maxConcurrent,
+    loadedAt,
+    loadMs,
+    inFlight,
+    queued,
+    queueLimit,
+    pool,
+    experts,
+    images,
+  } = value;
+  if (typeof name !== 'string' || typeof modelType !== 'string') return null;
+  if (!isFin(ctxWindow) || typeof paged !== 'boolean' || !isFin(maxConcurrent)) return null;
+  if (!finOrNull(loadedAt) || !finOrNull(loadMs) || !isFin(inFlight) || !isFin(queued) || !finOrNull(queueLimit)) {
+    return null;
+  }
+  if (!boolOrNull(images)) return null;
+  let parsedPool: EngineProcessModelFacts['pool'] = null;
+  if (pool !== null) {
+    if (
+      !isRecord(pool) ||
+      !exactKeys(pool, ['at', 'blockCapacity', 'allocatedBlocks', 'freeBlocks', 'reclaimableBlocks'])
+    ) {
+      return null;
+    }
+    if (
+      !isFin(pool.at) ||
+      !isFin(pool.blockCapacity) ||
+      !isFin(pool.allocatedBlocks) ||
+      !isFin(pool.freeBlocks) ||
+      !isFin(pool.reclaimableBlocks)
+    ) {
+      return null;
+    }
+    parsedPool = {
+      at: pool.at,
+      blockCapacity: pool.blockCapacity,
+      allocatedBlocks: pool.allocatedBlocks,
+      freeBlocks: pool.freeBlocks,
+      reclaimableBlocks: pool.reclaimableBlocks,
+    };
+  }
+  let parsedExperts: EngineProcessModelFacts['experts'] = null;
+  if (experts !== null) {
+    if (!isRecord(experts) || !exactKeys(experts, ['inMemory', 'total', 'streaming'])) return null;
+    if (!isFin(experts.inMemory) || !isFin(experts.total) || typeof experts.streaming !== 'boolean') return null;
+    parsedExperts = { inMemory: experts.inMemory, total: experts.total, streaming: experts.streaming };
+  }
+  return {
+    name,
+    modelType,
+    ctxWindow,
+    paged,
+    maxConcurrent,
+    loadedAt,
+    loadMs,
+    inFlight,
+    queued,
+    queueLimit,
+    pool: parsedPool,
+    experts: parsedExperts,
+    images,
+  };
+}
+
+function readEngineProcess(value: unknown): EngineProcessFacts | null {
+  if (!isRecord(value) || !exactKeys(value, ENGINE_PROCESS_KEYS)) return null;
+  const {
+    status,
+    ageMs,
+    pid,
+    startedAt,
+    host,
+    version,
+    formFactor,
+    persistPagedCache,
+    coldCapture,
+    health,
+    mem,
+    governor,
+    rates,
+    counters,
+    models,
+  } = value;
+  if (
+    typeof status !== 'string' ||
+    !isFin(ageMs) ||
+    !isFin(pid) ||
+    !isFin(startedAt) ||
+    typeof host !== 'string' ||
+    typeof version !== 'string' ||
+    !stringOrNull(formFactor) ||
+    !boolOrNull(persistPagedCache) ||
+    typeof health !== 'string'
+  ) {
+    return null;
+  }
+  let parsedColdCapture: EngineProcessFacts['coldCapture'] = null;
+  if (coldCapture !== null) {
+    if (!isRecord(coldCapture) || !exactKeys(coldCapture, ['blocks', 'ms'])) return null;
+    if (!isFin(coldCapture.blocks) || !isFin(coldCapture.ms)) return null;
+    parsedColdCapture = { blocks: coldCapture.blocks, ms: coldCapture.ms };
+  }
+  if (!isRecord(mem) || !exactKeys(mem, ['active', 'peak', 'cache', 'wiredLimit', 'rss'])) return null;
+  if (!isFin(mem.active) || !isFin(mem.peak) || !isFin(mem.cache) || !isFin(mem.wiredLimit) || !isFin(mem.rss)) {
+    return null;
+  }
+  let parsedGovernor: EngineProcessFacts['governor'] = null;
+  if (governor !== null) {
+    if (
+      !isRecord(governor) ||
+      !exactKeys(governor, [
+        'pressure',
+        'hostPressure',
+        'growthAllowed',
+        'hostSpareBytes',
+        'hostSpareReserveBytes',
+        'hostHeadroomBytes',
+        'publicationsRefused',
+        'diskStatePublications',
+        'deniedReservations',
+        'metalOutOfMemory',
+      ])
+    ) {
+      return null;
+    }
+    if (
+      typeof governor.pressure !== 'string' ||
+      typeof governor.hostPressure !== 'string' ||
+      typeof governor.growthAllowed !== 'boolean' ||
+      !finOrNull(governor.hostSpareBytes) ||
+      !isFin(governor.hostSpareReserveBytes) ||
+      !finOrNull(governor.hostHeadroomBytes) ||
+      !isFin(governor.publicationsRefused) ||
+      !isFin(governor.diskStatePublications) ||
+      !isFin(governor.deniedReservations) ||
+      !isFin(governor.metalOutOfMemory)
+    ) {
+      return null;
+    }
+    parsedGovernor = {
+      pressure: governor.pressure,
+      hostPressure: governor.hostPressure,
+      growthAllowed: governor.growthAllowed,
+      hostSpareBytes: governor.hostSpareBytes,
+      hostSpareReserveBytes: governor.hostSpareReserveBytes,
+      hostHeadroomBytes: governor.hostHeadroomBytes,
+      publicationsRefused: governor.publicationsRefused,
+      diskStatePublications: governor.diskStatePublications,
+      deniedReservations: governor.deniedReservations,
+      metalOutOfMemory: governor.metalOutOfMemory,
+    };
+  }
+  if (!isRecord(rates) || !exactKeys(rates, ['windowMs', 'outputTps', 'prefillTps'])) return null;
+  if (!isFin(rates.windowMs) || !finOrNull(rates.outputTps) || !finOrNull(rates.prefillTps)) return null;
+  if (!isRecord(counters) || !exactKeys(counters, ['ok', 'error', 'cancelled', 'outputTokens', 'loads', 'rejected'])) {
+    return null;
+  }
+  if (
+    !isFin(counters.ok) ||
+    !isFin(counters.error) ||
+    !isFin(counters.cancelled) ||
+    !isFin(counters.outputTokens) ||
+    !isFin(counters.loads) ||
+    !isFin(counters.rejected)
+  ) {
+    return null;
+  }
+  if (!Array.isArray(models)) return null;
+  const parsedModels: EngineProcessModelFacts[] = [];
+  for (const item of models) {
+    const model = readEngineProcessModel(item);
+    if (model === null) return null;
+    parsedModels.push(model);
+  }
+  return {
+    status,
+    ageMs,
+    pid,
+    startedAt,
+    host,
+    version,
+    formFactor,
+    persistPagedCache,
+    coldCapture: parsedColdCapture,
+    health,
+    mem: { active: mem.active, peak: mem.peak, cache: mem.cache, wiredLimit: mem.wiredLimit, rss: mem.rss },
+    governor: parsedGovernor,
+    rates: { windowMs: rates.windowMs, outputTps: rates.outputTps, prefillTps: rates.prefillTps },
+    counters: {
+      ok: counters.ok,
+      error: counters.error,
+      cancelled: counters.cancelled,
+      outputTokens: counters.outputTokens,
+      loads: counters.loads,
+      rejected: counters.rejected,
+    },
+    models: parsedModels,
+  };
+}
+
 function readEngine(value: unknown): EngineFacts | null | 'bad' {
   if (value === null) return null;
-  if (!isRecord(value) || typeof value.status !== 'string') return 'bad';
+  if (!isRecord(value) || !exactKeys(value, ['status', 'supervisor', 'processes'])) return 'bad';
+  if (typeof value.status !== 'string') return 'bad';
   if (value.supervisor !== null && !isRecord(value.supervisor)) return 'bad';
-  return value as unknown as EngineFacts;
+  if (!Array.isArray(value.processes)) return 'bad';
+  const processes: EngineProcessFacts[] = [];
+  for (const item of value.processes) {
+    const proc = readEngineProcess(item);
+    if (proc === null) return 'bad';
+    processes.push(proc);
+  }
+  return {
+    status: value.status,
+    supervisor: value.supervisor as EngineFacts['supervisor'],
+    processes,
+  };
 }
 
 /** The transport thread's part of a scan call; a page never sends one (`runtime.ts` replaces the body). */

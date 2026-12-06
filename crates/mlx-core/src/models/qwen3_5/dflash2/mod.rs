@@ -44,7 +44,7 @@ use loader::{
     dense_linear, draft_linear, expected_tensor_shapes, quantize_draft_weight,
     validate_tensor_inventory,
 };
-pub use loader::{dflash2_file_bytes, load_dflash2, read_dflash2_config};
+pub use loader::{dflash2_file_bytes, dflash2_resident_bytes, load_dflash2, read_dflash2_config};
 use selector::CandidateSelector;
 pub use selector::SelectorPath;
 #[cfg(test)]

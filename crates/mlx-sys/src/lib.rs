@@ -5187,6 +5187,8 @@ unsafe extern "C" {
         scale: f32,
     ) -> *mut mlx_array;
 
+    pub fn mlx_qwen4_sparse_qsa_prefill_supported(num_attention_heads: i32, is_int8: bool) -> bool;
+
     pub fn mlx_qwen4_prefill_int8_available() -> bool;
 
     pub fn mlx_qwen4_prefill_int8_quantize(

@@ -19,9 +19,13 @@ import { fileURLToPath } from 'node:url';
 import { eq } from 'drizzle-orm';
 import { afterEach, beforeEach, describe, expect, it } from 'vite-plus/test';
 
+import {
+  EXPERT_RESIDENCIES as SERVER_EXPERT_RESIDENCIES,
+  RESIDENCY_DELTA_FIELDS as SERVER_RESIDENCY_DELTA_FIELDS,
+} from '../../server/src/metrics-trace.js';
 import { openDashboardDb, type DashboardDb } from '../src/db/open.js';
 import { traceFiles, traces } from '../src/db/schema.js';
-import { ingestTraces } from '../src/ingest/traces.js';
+import { EXPERT_RESIDENCIES, ingestTraces, RESIDENCY_DELTA_FIELDS } from '../src/ingest/traces.js';
 
 const FIXTURE_TRACES = fileURLToPath(new URL('./fixtures/traces', import.meta.url));
 const DAY_MS = 86_400_000;
@@ -935,6 +939,98 @@ describe('ingestTraces', () => {
         .all()
         .map((w) => w.name),
     ).toEqual(['good.jsonl']);
+  });
+
+  it('pins dashboard residency allowlists to @mlx-node/server and ingests all residency + extra turn fields', async () => {
+    expect([...RESIDENCY_DELTA_FIELDS]).toEqual([...SERVER_RESIDENCY_DELTA_FIELDS]);
+    expect([...EXPERT_RESIDENCIES]).toEqual([...SERVER_EXPERT_RESIDENCIES]);
+
+    mkdirSync(dir, { recursive: true });
+    const deltas: Record<string, number> = {};
+    RESIDENCY_DELTA_FIELDS.forEach((field, idx) => {
+      deltas[field] = 100 + idx;
+    });
+    const extras = {
+      statePublicationsRefused: 2,
+      stateDiskPublications: 3,
+      statePublicationsRefusedTotal: 7,
+      mtpProposed: 45,
+      mtpAcceptedDrafts: 31,
+      mtpVerifyRows: 2.75,
+      reasoningClose: 'cycle',
+      reasoningCutAt: 4096,
+      reasoningCyclePeriod: 12,
+      reasoningStrayCloses: 1,
+      thinkingBudget: 8192,
+      thinkingBudgetFrom: 'request',
+      thinkingGuard: true,
+      outputCap: 16384,
+    };
+    const record = {
+      v: 2,
+      traceId: 'trace-residency',
+      ts: 1782036402000,
+      pid: 7777,
+      model: 'Qwen4-35B-A3B',
+      outcome: 'ok',
+      expertResidency: 'host-gate',
+      expertSlots: 128,
+      coldRoot: '/Users/secret/cache',
+      freeTextLeak: 'should never be stored',
+      ...deltas,
+      ...extras,
+    };
+    const invalid = {
+      v: 2,
+      traceId: 'trace-residency-invalid',
+      ts: 1782036403000,
+      pid: 7777,
+      model: 'Qwen4-35B-A3B',
+      outcome: 'ok',
+      expertResidency: 'custom-unlisted',
+      expertSlots: -4,
+      slotMisses: -1,
+      fillMicros: 'not-a-number',
+      reasoningClose: 'unknown-close',
+      reasoningCyclePeriod: 0,
+      thinkingBudgetFrom: 'client',
+      thinkingGuard: 'yes',
+      mtpProposed: 1.5,
+      outputCap: -10,
+      coldRoot: '/Users/secret/cache',
+    };
+    const plain = {
+      v: 2,
+      traceId: 'trace-plain',
+      ts: 1782036404000,
+      pid: 7777,
+      model: 'qwen3_5',
+      outcome: 'ok',
+    };
+    writeFileSync(
+      join(dir, '2026-12-06-7777.jsonl'),
+      `${JSON.stringify(record)}\n${JSON.stringify(invalid)}\n${JSON.stringify(plain)}\n`,
+    );
+    await ingestTraces(dash, dir);
+
+    const good = dash.db.select().from(traces).where(eq(traces.traceId, 'trace-residency')).all()[0];
+    expect(good.expertResidency).toBe('host-gate');
+    expect(good.expertSlots).toBe(128);
+    expect(good.residencyDeltas).not.toBeNull();
+    const stored = JSON.parse(good.residencyDeltas!) as Record<string, unknown>;
+    expect(stored).toEqual({ ...deltas, ...extras });
+    expect(stored).not.toHaveProperty('coldRoot');
+    expect(stored).not.toHaveProperty('freeTextLeak');
+
+    const bad = dash.db.select().from(traces).where(eq(traces.traceId, 'trace-residency-invalid')).all()[0];
+    expect(bad.expertResidency).toBeNull();
+    expect(bad.expertSlots).toBeNull();
+    expect(bad.residencyDeltas).toBeNull();
+
+    const nonMoe = dash.db.select().from(traces).where(eq(traces.traceId, 'trace-plain')).all()[0];
+    expect(nonMoe.expertResidency).toBeNull();
+    expect(nonMoe.expertSlots).toBeNull();
+    expect(nonMoe.residencyDeltas).toBeNull();
   });
 
   // A stat FAILURE is not a deletion. A trace root that is readable but not

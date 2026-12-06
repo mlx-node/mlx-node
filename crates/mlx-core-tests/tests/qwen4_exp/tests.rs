@@ -12666,10 +12666,15 @@ fn qwen4_fused_gguf_weights_split_order_and_forward_parity() {
         "quantized hc_*_inject must be dequantized once to BF16 for fused hc_down_inject"
     );
     let down_bank = hc_store.resident_bank("blk.0.hc_attn_down.weight").unwrap();
-    if weights::residency::tiled64_enabled() {
+    if weights::residency::dense_tiled64_enabled() {
         assert!(
             down_bank.is_tiled64_q8(),
-            "split 64-aligned Q8_0 hc_*_down must repack into Tiled64 Q8_0"
+            "split 64-aligned Q8_0 hc_*_down must repack into Tiled64 Q8_0 on NAX"
+        );
+    } else {
+        assert!(
+            !down_bank.is_tiled64_q8(),
+            "split Q8_0 hc_*_down must stay row-major Q8_0 off NAX"
         );
     }
 

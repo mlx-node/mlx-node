@@ -10,7 +10,9 @@ import { modelSwitchNote } from '../src/chat/agent/about.js';
 import { promptParams } from '../src/chat/agent/profiles.js';
 import { MODEL_NOTE_MARKER } from '../src/chat/attachment-rule.js';
 import { openDashboardDb, type DashboardDb } from '../src/db/open.js';
+import { traces } from '../src/db/schema.js';
 import { collectSession, SnapshotTooLargeError, type SessionPick } from '../src/export/collect.js';
+import { ingestTraces } from '../src/ingest/traces.js';
 
 const FIXTURE_HOME = fileURLToPath(new URL('./fixtures/grok-sessions/home', import.meta.url));
 const P = '01a20000-0000-7000-8000-00000000000a';
@@ -81,5 +83,148 @@ describe('collectSession transcript', () => {
     expect(tail).not.toContain('attachments');
     expect(text).not.toContain(MODEL_NOTE_MARKER);
     expect(text).not.toContain('You are now qwen3.5-9b');
+  });
+});
+
+describe('collectSession traces', () => {
+  it('unpacks allowlisted residency_deltas onto metrics/traces.jsonl and strips cold_root and rogue keys', async () => {
+    const tracesDir = join(dir, 'traces');
+    mkdirSync(tracesDir, { recursive: true });
+    writeFileSync(
+      join(tracesDir, '2026-12-06-4242.jsonl'),
+      `${JSON.stringify({
+        v: 2,
+        traceId: 'trace-moe-1',
+        ts: 1791645001000,
+        pid: 4242,
+        model: 'Qwen4-35B-A3B',
+        modelType: 'qwen4_exp',
+        outcome: 'ok',
+        endpoint: 'messages',
+        stream: true,
+        dispatch: 'start',
+        finishReason: 'stop',
+        durationMs: 2500,
+        promptTokens: 1200,
+        outputTokens: 80,
+        clientSession: P,
+        clientCall: 'turn',
+        clientTurn: 0,
+        coldRoot: '/Users/dev/.cache/secret-cold-root',
+        expertResidency: 'host-gate',
+        expertSlots: 128,
+        slotHits: 900,
+        slotMisses: 42,
+        fillMicros: 18400,
+        prefillFillMicros: 61200,
+        routeReplays: 7,
+        hostTailLayers: 3,
+        statePublicationsRefused: 1,
+        mtpProposed: 20,
+        reasoningClose: 'budget',
+        thinkingBudget: 4096,
+        thinkingBudgetFrom: 'server',
+        thinkingGuard: true,
+        outputCap: 8192,
+      })}\n${JSON.stringify({
+        v: 2,
+        traceId: 'trace-dense-2',
+        ts: 1791645002000,
+        pid: 4242,
+        model: 'qwen3.5-9b',
+        outcome: 'ok',
+        endpoint: 'messages',
+        stream: true,
+        dispatch: 'continue',
+        finishReason: 'stop',
+        durationMs: 500,
+        clientSession: P,
+        clientCall: 'turn',
+        clientTurn: 1,
+      })}\n`,
+    );
+    await ingestTraces(db, tracesDir);
+
+    // Also insert a row whose stored residency_deltas carries a rogue key and cold_root to verify unpack allowlisting.
+    db.db
+      .insert(traces)
+      .values({
+        traceId: 'trace-tampered-3',
+        ts: 1791645003000,
+        pid: 4242,
+        model: 'Qwen4-35B-A3B',
+        modelKey: 'Qwen4-35B-A3B',
+        outcome: 'ok',
+        clientSession: P,
+        clientCall: 'turn',
+        clientTurn: 2,
+        coldRoot: '/Users/dev/.cache/must-not-export',
+        expertResidency: 'rows',
+        expertSlots: 64,
+        residencyDeltas: JSON.stringify({
+          slotMisses: 9,
+          cold_root: '/Users/dev/leaked',
+          rogueFreeText: 'secret text',
+          fillMicros: -5,
+        }),
+        sourceFile: 'tampered.jsonl',
+      })
+      .run();
+
+    const collected = collectSession(pick(), db);
+    expect(collected.sessionIds).toContain(P);
+    const traceFile = collected.files.find((file) => file.path === 'metrics/traces.jsonl');
+    expect(traceFile).toBeDefined();
+    expect(traceFile!.raw).not.toContain('cold_root');
+    expect(traceFile!.raw).not.toContain('residency_deltas');
+    expect(traceFile!.raw).not.toContain('source_file');
+    expect(traceFile!.raw).not.toContain('rogueFreeText');
+    expect(traceFile!.raw).not.toContain('secret-cold-root');
+
+    const rows = traceFile!.raw
+      .trimEnd()
+      .split('\n')
+      .map((l) => JSON.parse(l) as Record<string, unknown>);
+    expect(rows).toHaveLength(3);
+    expect(rows[0]).toMatchObject({
+      trace_id: 'trace-moe-1',
+      expert_residency: 'host-gate',
+      expert_slots: 128,
+      slotHits: 900,
+      slotMisses: 42,
+      fillMicros: 18400,
+      prefillFillMicros: 61200,
+      routeReplays: 7,
+      hostTailLayers: 3,
+      statePublicationsRefused: 1,
+      mtpProposed: 20,
+      reasoningClose: 'budget',
+      thinkingBudget: 4096,
+      thinkingBudgetFrom: 'server',
+      thinkingGuard: true,
+      outputCap: 8192,
+    });
+    expect(rows[0]).not.toHaveProperty('id');
+    expect(rows[0]).not.toHaveProperty('cold_root');
+    expect(rows[0]).not.toHaveProperty('source_file');
+    expect(rows[0]).not.toHaveProperty('residency_deltas');
+
+    expect(rows[1]).toMatchObject({
+      trace_id: 'trace-dense-2',
+      expert_residency: null,
+      expert_slots: null,
+    });
+    expect(rows[1]).not.toHaveProperty('residency_deltas');
+    expect(rows[1]).not.toHaveProperty('slotMisses');
+
+    expect(rows[2]).toMatchObject({
+      trace_id: 'trace-tampered-3',
+      expert_residency: 'rows',
+      expert_slots: 64,
+      slotMisses: 9,
+    });
+    expect(rows[2]).not.toHaveProperty('cold_root');
+    expect(rows[2]).not.toHaveProperty('rogueFreeText');
+    expect(rows[2]).not.toHaveProperty('fillMicros');
   });
 });
