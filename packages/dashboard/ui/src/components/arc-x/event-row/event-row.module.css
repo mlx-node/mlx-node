@@ -144,3 +144,45 @@
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
+
+/* Flush: a 36 px step row with no box, on the thread's mark column; the icon carries the tone. */
+.row[data-look='flush'] {
+  border: 0;
+  border-radius: var(--radius-control);
+  background: none;
+}
+
+.row[data-look='flush'] > .line {
+  display: grid;
+  min-height: var(--row-height);
+  grid-auto-columns: auto;
+  grid-auto-flow: column;
+  grid-template-columns: 14px auto minmax(0, 1fr);
+  align-content: center;
+  align-items: baseline;
+  column-gap: var(--space-2);
+}
+
+/* A 14 px glyph beside a word: on the baseline, raised to the cap-height middle. */
+.row[data-look='flush'] .icon {
+  width: 14px;
+  height: 14px;
+  align-self: baseline;
+  translate: 0 calc(7px - 0.5cap);
+}
+
+.row[data-look='flush'] .label {
+  color: var(--foreground);
+}
+
+.row[data-look='flush'][data-tone='warning'] .icon {
+  color: var(--warning);
+}
+
+.row[data-look='flush'][data-tone='danger'] :is(.icon, .label) {
+  color: var(--danger);
+}
+
+.row[data-look='flush'] :is(.error, .rowDetail) {
+  padding-inline-start: calc(14px + var(--space-2));
+}

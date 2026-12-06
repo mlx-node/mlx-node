@@ -492,12 +492,7 @@ function workflowsOf(
   needs: readonly AskRow[],
   now: number,
 ): RunRailRow[] {
-  const draining = new Set(live?.agents.flatMap((agent) => (agent.run === null ? [] : [agent.run])));
-  const shown = new Map(
-    runs
-      .filter((run) => run.live || run.waiting || run.stopping || draining.has(run.runId))
-      .map((run) => [run.runId, run]),
-  );
+  const shown = railRuns(runs, live);
   if (shown.size === 0) return [];
   const agents = runAgents(entries);
   const rows: RunRailRow[] = [];
@@ -544,6 +539,21 @@ function workflowsOf(
     });
   });
   return rows;
+}
+
+/** The runs the rail lists, by id: live, waiting, stopping, or with an agent that has not drained. */
+function railRuns(runs: readonly RunView[], live: LiveActivity | undefined): Map<string, RunView> {
+  const draining = new Set(live?.agents.flatMap((agent) => (agent.run === null ? [] : [agent.run])));
+  return new Map(
+    runs
+      .filter((run) => run.live || run.waiting || run.stopping || draining.has(run.runId))
+      .map((run) => [run.runId, run]),
+  );
+}
+
+/** Whether {@link activityOf} reads the clock for this input: only for the agents of a run the rail lists. */
+export function activityClocked(input: Pick<ActivityInput, 'runs' | 'live'>): boolean {
+  return railRuns(input.runs, input.live).size > 0;
 }
 
 /**

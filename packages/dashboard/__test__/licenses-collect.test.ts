@@ -500,6 +500,10 @@ describe('the real sources', () => {
       ['Arc Pro multi-step form', 'Arc Pro license'],
       ['Arc Pro PII redaction', 'Arc Pro license'],
       ['Arc Pro connector setup', 'Arc Pro license'],
+      ['Arc Pro agent timeline', 'Arc Pro license'],
+      ['Arc Pro tool call', 'Arc Pro license'],
+      ['Arc Pro reasoning block', 'Arc Pro license'],
+      ['Arc Pro agent run', 'Arc Pro license'],
       ['Liberation Sans', 'GPL-2.0-only WITH Font-exception-2.0'],
       ['toml grammar', 'TextMate bundle license'],
     ]);

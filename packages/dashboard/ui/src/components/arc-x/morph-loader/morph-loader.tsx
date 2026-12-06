@@ -53,8 +53,51 @@ function MorphStroke({ start, target, delay }: { start: Segment; target: Segment
   return <motion.path d={d} />;
 }
 
-/** The ring that ends in a check or a cross. Always four strokes, so the shapes morph instead of swapping. */
-export function MorphLoader({ status, size = 14, label, spinning = true, className }: MorphLoaderProps): ReactElement {
+/** A check or a cross that mounted settled: nothing moves, so it watches neither the viewport nor the page. */
+function StillLoader({ status, size = 14, label, className }: MorphLoaderProps): ReactElement {
+  const labelled = label !== undefined && label.length > 0;
+  return (
+    <svg
+      className={cn(styles.root, className)}
+      viewBox="0 0 24 24"
+      width={size}
+      height={size}
+      data-status={status}
+      role={labelled ? 'img' : undefined}
+      aria-label={labelled ? label : undefined}
+      aria-hidden={labelled ? undefined : true}
+    >
+      <g>
+        {LOADER_SHAPES[status].map((segment, index) => (
+          <path key={index} d={segmentPath(segment)} />
+        ))}
+      </g>
+    </svg>
+  );
+}
+
+/**
+ * The ring that ends in a check or a cross. Always four strokes, so the shapes morph instead of swapping. One that
+ * mounts settled draws the still glyph until its status moves again.
+ */
+export function MorphLoader(props: MorphLoaderProps): ReactElement {
+  const [still, setStill] = useState<{ status: LoaderStatus | null; from?: LoaderStatus }>(() => ({
+    status: props.status === 'success' || props.status === 'error' ? props.status : null,
+  }));
+  if (still.status !== null && still.status !== props.status) setStill({ status: null, from: still.status });
+  if (still.status !== null && still.status === props.status) return <StillLoader {...props} />;
+  return <LiveLoader {...props} from={still.from} />;
+}
+
+/** `from`: the shape a still glyph drew before its status moved; the first draw morphs from it. */
+function LiveLoader({
+  status,
+  size = 14,
+  label,
+  spinning = true,
+  className,
+  from,
+}: MorphLoaderProps & { from?: LoaderStatus }): ReactElement {
   const staticMotion = useStaticMotion();
   const svgRef = useRef<SVGSVGElement | null>(null);
   const groupRef = useRef<SVGGElement | null>(null);
@@ -85,7 +128,7 @@ export function MorphLoader({ status, size = 14, label, spinning = true, classNa
 
   const targets = useMemo(() => turnShape(LOADER_SHAPES[status], quarters), [status, quarters]);
   // Plain paths until the drawn shape first changes; the morph then starts from the shape these paths drew.
-  const [drawn, setDrawn] = useState({ status, quarters, morph: false });
+  const [drawn, setDrawn] = useState({ status: from ?? status, quarters, morph: false });
   if (!drawn.morph && (drawn.status !== status || drawn.quarters !== quarters)) {
     setDrawn(staticMotion ? { status, quarters, morph: false } : { ...drawn, morph: true });
   }

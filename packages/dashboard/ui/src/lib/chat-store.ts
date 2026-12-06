@@ -131,16 +131,56 @@ export function applyEntryOps(entries: readonly TranscriptEntry[], ops: readonly
   return out;
 }
 
-/** Applies a batch of ops to `next`, whose entry and turn lists are still the previous state's. */
+/**
+ * What an entry list holds besides the text of its answers and thoughts: `shape`, the newest list the reducer made by
+ * any op but a text append (it differs from this one only in that text and those entries' ends), and the indexes
+ * whose entry is not `shape`'s.
+ */
+export interface EntryShape {
+  shape: readonly TranscriptEntry[];
+  changed: readonly number[];
+}
+
+const NO_CHANGE: readonly number[] = [];
+const shapes = new WeakMap<readonly TranscriptEntry[], EntryShape>();
+
+/**
+ * The shape of `entries` ({@link EntryShape}). A list the reducer did not make by text appends alone is its own shape,
+ * so a reader keyed on `shape` sees every change but new answer and thought text.
+ */
+export function entryShape(entries: readonly TranscriptEntry[]): EntryShape {
+  return shapes.get(entries) ?? { shape: entries, changed: NO_CHANGE };
+}
+
+/**
+ * Applies a batch of ops to `next`, whose entry and turn lists are still the previous state's. The turn list keeps
+ * its object when no metric lands; a batch of text appends alone keeps the shape of the list before it.
+ */
 function applyOps(next: ConversationState, ops: readonly TranscriptOp[]): void {
-  const entries = [...next.entries];
-  const turns = [...next.turns];
+  const before = next.entries;
+  const entries = [...before];
+  let turns = next.turns;
+  let textOnly = true;
+  const appended: number[] = [];
   for (const op of ops) {
     if (op.op === 'context') next.contextUsed = op.used;
-    else applyOp(entries, turns, op);
+    else if (op.op === 'metric') {
+      if (turns === next.turns) turns = [...turns];
+      turns.push(op.metric);
+    } else {
+      if (op.op === 'text') appended.push(op.index);
+      else textOnly = false;
+      applyOp(entries, turns, op);
+    }
   }
   next.entries = entries;
   next.turns = turns;
+  if (!textOnly) return;
+  const base = entryShape(before);
+  const changed = [...base.changed];
+  for (const index of appended)
+    if (entries[index] !== base.shape[index] && !changed.includes(index)) changed.push(index);
+  shapes.set(entries, { shape: base.shape, changed });
 }
 
 function endOf(end: Partial<TurnEnd>): NonNullable<ConversationState['lastEnd']> {

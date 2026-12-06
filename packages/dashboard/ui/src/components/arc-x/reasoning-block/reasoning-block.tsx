@@ -1,14 +1,17 @@
-import { ChevronRight } from 'lucide-react';
+import { ChevronRight, Sparkle } from 'lucide-react';
 import { motion } from 'motion/react';
-import { useId, useLayoutEffect, useRef, useState, type ReactElement } from 'react';
+import { useContext, useId, useLayoutEffect, useRef, useState, type ReactElement } from 'react';
 
+import { CHAT } from '../../../lib/chat-strings';
 import { cn } from '../../../lib/cn';
 import { formatDuration } from '../../../lib/format';
+import { CopyButton } from '../../arc/copy-button/copy-button';
 import { ChatMarkdown, type LinkRule } from '../chat-markdown/chat-markdown';
 import { LiveLabel } from '../live-label/live-label';
 import { motionX } from '../motion/motion';
 import { useRichMotion } from '../motion/use-entrance';
 import { useStaticMotion } from '../motion/use-static-motion';
+import { RowLookContext } from '../row-look';
 import { SwapText } from '../swap-text/swap-text';
 import styles from './reasoning-block.module.css';
 
@@ -67,8 +70,13 @@ function FreshText({ text, freshFrom }: { text: string; freshFrom: number | unde
   );
 }
 
-/** Recorded reasoning: a dashed card that opens to the text. While live: shimmering label, time as of the body, a feathered live tail. */
+/**
+ * Recorded reasoning: a dashed card that opens to the text. While live: shimmering label, time as of the body, a
+ * feathered live tail. Flush: a step row with the thinking mark, "Thought for 12s" and the chevron at its end; the open
+ * body sits on the title column with a rail, a ring on the rail at each heading, and Copy reasoning under it.
+ */
 export function ReasoningBlock(props: ReasoningBlockProps): ReactElement {
+  const flush = useContext(RowLookContext) === 'flush';
   const staticMotion = useStaticMotion();
   const rich = useRichMotion();
   const bodyId = useId();
@@ -120,6 +128,7 @@ export function ReasoningBlock(props: ReasoningBlockProps): ReactElement {
       className={cn(styles.root, props.className)}
       data-state={open ? 'open' : 'closed'}
       data-live={live ? '' : undefined}
+      data-look={flush ? 'flush' : undefined}
     >
       <button
         type="button"
@@ -128,7 +137,11 @@ export function ReasoningBlock(props: ReasoningBlockProps): ReactElement {
         aria-controls={bodyId}
         onClick={() => setOpen((v) => !v)}
       >
-        <ChevronRight className={styles.chevron} size={14} strokeWidth={1.75} aria-hidden="true" />
+        {flush ? (
+          <Sparkle className={styles.mark} size={14} strokeWidth={1.75} aria-hidden="true" />
+        ) : (
+          <ChevronRight className={styles.chevron} size={14} strokeWidth={1.75} aria-hidden="true" />
+        )}
         <span className={styles.label}>
           <LiveLabel active={live}>{label}</LiveLabel>
         </span>
@@ -140,6 +153,7 @@ export function ReasoningBlock(props: ReasoningBlockProps): ReactElement {
             </>
           ) : null}
         </span>
+        {flush ? <ChevronRight className={styles.chevron} size={14} strokeWidth={1.75} aria-hidden="true" /> : null}
       </button>
       {moving ? (
         <motion.div
@@ -192,6 +206,11 @@ export function ReasoningBlock(props: ReasoningBlockProps): ReactElement {
               ) : (
                 <FreshText text={props.text} freshFrom={fresh} />
               )}
+              {flush && open ? (
+                <div className={styles.foot}>
+                  <CopyButton value={props.text} label={CHAT.copyReasoning} iconOnly variant="plain" />
+                </div>
+              ) : null}
             </div>
           ) : null}
         </motion.div>

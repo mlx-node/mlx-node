@@ -86,6 +86,8 @@ import { UnloadButton } from '../components/unload-button';
 import { useNow } from '../components/wait-clock';
 import {
   type Activity,
+  activityClocked,
+  type ActivityInput,
   activityOf,
   agentPaletteOf,
   askRun,
@@ -109,7 +111,7 @@ import {
   type PdfWatch,
 } from '../lib/chat-attachments';
 import { isSlashText, slashRest, type AppCommand as AppCommandName } from '../lib/chat-input';
-import { NO_QUEUE, type ConversationState } from '../lib/chat-store';
+import { entryShape, NO_QUEUE, type ConversationState } from '../lib/chat-store';
 import { CHAT, fill } from '../lib/chat-strings';
 import { answerMarkdown, chatTitle, compactionDetail, conversationMarkdown, splitTurns } from '../lib/chat-turns';
 import type {
@@ -406,6 +408,9 @@ export default function Chat(): ReactElement {
   const view = useConversation(conversationId, !present);
   const conv = view.state;
   const gone = conversationId !== null ? view.gone : null;
+  // The entries less the text of answers and thoughts ({@link entryShape}): it keeps its object while an answer
+  // streams. Every reader on this page but the thread reads no answer or thought, so it reads this list.
+  const convShape = conv === null ? undefined : entryShape(conv.entries).shape;
 
   const chatList = useJson<ListBody>('/chat/conversations?mode=chat');
   const workList = useJson<ListBody>('/chat/conversations?mode=work');
@@ -641,12 +646,12 @@ export default function Chat(): ReactElement {
             : 'idle';
   const busy = phase !== 'idle';
   // Work: the goal the agent works on now; between two of its rounds no answer runs, and the queue waits for it.
-  const goalRunning =
-    !isNew &&
-    mode === 'work' &&
-    conv !== null &&
-    conv.conversation.id === conversationId &&
-    goalOf(conv.entries, { hot: conv.conversation.hot === true, waiting: false })?.running === true;
+  const convHot = conv?.conversation.hot === true;
+  const goalRuns = useMemo(
+    () => convShape !== undefined && goalOf(convShape, { hot: convHot, waiting: false })?.running === true,
+    [convShape, convHot],
+  );
+  const goalRunning = !isNew && mode === 'work' && conv !== null && conv.conversation.id === conversationId && goalRuns;
   // Work: an answer of this conversation runs past its start, or its goal runs between rounds, so Send now and ⌘Enter
   // can put text into it.
   const steerShown =
@@ -661,7 +666,7 @@ export default function Chat(): ReactElement {
   // Until the stream brings a Work conversation its plan mode is unknown: a message would carry `plan: false`, and that
   // ends plan mode.
   const modeUnknown = !isNew && !loadedHere && (mode === 'work' || rowOf(conversationId) === undefined);
-  const planEntries = loadedHere ? conv.entries : null;
+  const planEntries = loadedHere ? (convShape ?? null) : null;
   const plan = useMemo(() => planChip(planEntries ?? [], storedPlan), [planEntries, storedPlan]);
   const togglePlan = useCallback(() => writePlan(place, { next: !plan.next, seen: plan.seen }), [place, plan]);
   // The queued messages of this conversation: the host holds them, the stream brings each change.
@@ -884,7 +889,7 @@ export default function Chat(): ReactElement {
           op: opHere,
         });
   // Rewind to here: the message menu, `/rewind` and the palette; off while the conversation works, as on the host.
-  const rewindEntries = isNew ? null : (conv?.entries ?? null);
+  const rewindEntries = isNew ? null : (convShape ?? null);
   const rewindEntriesRef = useRef(rewindEntries);
   useLayoutEffect(() => {
     rewindEntriesRef.current = rewindEntries;
@@ -972,7 +977,7 @@ export default function Chat(): ReactElement {
   if (blocked === undefined && slash.kind === 'unknown') blocked = CHAT.slash.unknown;
   if (blocked === undefined && appOff !== null) blocked = appOff;
   const readingHere = (reading.get(place) ?? 0) + drawingHere;
-  const threadEntries = isNew ? undefined : conv?.entries;
+  const threadEntries = isNew ? undefined : convShape;
   const heldPictures = useMemo(
     () => (threadEntries === undefined ? 0 : heldPictureChars(threadEntries)),
     [threadEntries],
@@ -1775,7 +1780,7 @@ export default function Chat(): ReactElement {
   );
   const turnMetrics = conv?.turns;
   const usage = useMemo(() => sessionUsage(turnMetrics ?? []), [turnMetrics]);
-  const threadEntriesNow = conv?.entries;
+  const threadEntriesNow = convShape;
   const threadMarksNow = conv?.permissionMarks;
   const panelFacts = useMemo(
     () => contextFacts(threadEntriesNow ?? [], threadMarksNow ?? []),
@@ -1902,7 +1907,7 @@ export default function Chat(): ReactElement {
     [conversationId, focusComposer],
   );
   // Each change of the goal's state is said once (polite); its clock never is.
-  const goalEntries = loadedHere ? conv.entries : null;
+  const goalEntries = loadedHere ? (convShape ?? null) : null;
   const goalSaid = useRef<{ id: string | null; status: ReturnType<typeof goalStatusOf> }>({ id: null, status: null });
   useEffect(() => {
     const before = goalSaid.current;
@@ -2020,7 +2025,7 @@ export default function Chat(): ReactElement {
   const modeStrip = panelShown ? undefined : blocker?.notice;
   const folderStrip: StripNotice | null =
     cwdProblem !== undefined ? { tone: 'danger', text: CHAT.cwdProblems[cwdProblem] } : null;
-  const convEntries = conv?.entries;
+  const convEntries = convShape;
   const sentPictures = useMemo(
     () =>
       convEntries?.some(
@@ -2275,6 +2280,13 @@ export default function Chat(): ReactElement {
   useHotkeys(hotkeys);
 
   // Palette commands of this page.
+  // The palette's commands keep their list while an answer streams: Copy all reads the entries when it runs.
+  const convInfo = conv?.conversation;
+  const hasEntries = (conv?.entries.length ?? 0) > 0;
+  const entriesNow = useRef(conv?.entries);
+  useLayoutEffect(() => {
+    entriesNow.current = conv?.entries;
+  });
   const commands = useMemo<AppCommand[]>(() => {
     const group = CHAT.commands.group;
     const list: AppCommand[] = [
@@ -2312,8 +2324,8 @@ export default function Chat(): ReactElement {
               id,
               title,
               mode,
-              folder: conv?.conversation.cwd ?? null,
-              noFolder: conv?.conversation.noFolder === true,
+              folder: convInfo?.cwd ?? null,
+              noFolder: convInfo?.noFolder === true,
             });
             setDeleteOpen(true);
           },
@@ -2369,15 +2381,14 @@ export default function Chat(): ReactElement {
         icon: glyph(ScanSearch),
         run: () => void navigate(`/sessions/${encodeURIComponent(id)}?tab=activity`),
       });
-      if (conv !== null && conv.entries.length > 0) {
-        const entries = conv.entries;
+      if (hasEntries) {
         list.push({
           id: 'chat:copy-all',
           label: CHAT.commands.copyAll,
           group,
           icon: glyph(Copy),
           run: () => {
-            writeClipboard(conversationMarkdown(entries)).then(
+            writeClipboard(conversationMarkdown(entriesNow.current ?? [])).then(
               () => void toast.success(CHAT.copiedAll),
               () => undefined,
             );
@@ -2409,7 +2420,8 @@ export default function Chat(): ReactElement {
     conversationId,
     busy,
     title,
-    conv,
+    convInfo,
+    hasEntries,
     navigate,
     switchMode,
     pickAndChoose,
@@ -2432,10 +2444,14 @@ export default function Chat(): ReactElement {
     id: null,
     keys: new Set(),
   }));
-  const openCards: Interaction[] =
-    conv === null
-      ? []
-      : conv.interactions.filter((item) => !closedCards.has(item.id) && (mode === 'work' || item.kind === 'web'));
+  const interactions = conv?.interactions;
+  const openCards: Interaction[] = useMemo(
+    () =>
+      interactions === undefined
+        ? []
+        : interactions.filter((item) => !closedCards.has(item.id) && (mode === 'work' || item.kind === 'web')),
+    [interactions, closedCards, mode],
+  );
   const [front, setFront] = useState<{ conversation: string; id: string } | null>(null);
   const frontId = front !== null && front.conversation === conversationId ? front.id : null;
   const card = openCards.find((item) => item.id === frontId) ?? openCards[0];
@@ -2557,7 +2573,7 @@ export default function Chat(): ReactElement {
   // Work: the Agent view. `?agent=` names the agent (any of its attempts), so a reload keeps it open; it opens from a
   // row or its Message, closes with Escape, ✕ or ‹ Activity, and focus then goes back to the row it opened from.
   const agentParam = mode === 'work' ? params.get('agent') : null;
-  const viewEntries = agentParam !== null && loadedHere ? conv.entries : null;
+  const viewEntries = agentParam !== null && loadedHere ? (convShape ?? null) : null;
   const viewRunsKept = useRef<ReadonlyMap<string, readonly AgentRowData[]> | undefined>(undefined);
   const viewRuns = useMemo(() => {
     if (viewEntries === null) return null;
@@ -2885,7 +2901,6 @@ export default function Chat(): ReactElement {
   const positionIndex = card === undefined ? 1 : openCards.indexOf(card) + 1;
   const positionCount = openCards.length;
   // An agent asks: its row and its run's block say so. A run agent's card does not count as the typed turn waiting.
-  const interactions = conv?.interactions;
   const agentAsks = useMemo(() => {
     const list: AgentAsk[] = [];
     if (mode !== 'work' || interactions === undefined) return list;
@@ -3005,17 +3020,33 @@ export default function Chat(): ReactElement {
     threadTurn = turn ?? STARTING;
     if (turn === null) lastEnd = null;
   }
-  const activity = isNew
-    ? NO_ACTIVITY
-    : activityOf({
-        entries,
-        interactions: openCards,
-        frontId: cardId,
-        runs: conv?.runs ?? [],
-        live: conv?.live,
-        turnRunning: phase !== 'idle' && phase !== 'op',
-        agentLive: conv?.conversation.hot === true,
-      });
+  // The rail reads no answer or thought: the shape stands for the entries unless the sent message is drawn after them.
+  const activityEntries = entries === conv?.entries ? convShape! : entries;
+  const activityRuns = conv?.runs;
+  const activityLive = conv?.live;
+  const turnRunning = phase !== 'idle' && phase !== 'op';
+  const activityInput = useMemo<ActivityInput | null>(
+    () =>
+      isNew
+        ? null
+        : {
+            entries: activityEntries,
+            interactions: openCards,
+            frontId: cardId,
+            runs: activityRuns ?? [],
+            live: activityLive,
+            turnRunning,
+            agentLive: convHot,
+          },
+    [isNew, activityEntries, openCards, cardId, activityRuns, activityLive, turnRunning, convHot],
+  );
+  // With no run on the rail `activityOf` reads no clock: the same input is the same rail.
+  const clocked = activityInput !== null && activityClocked(activityInput);
+  const steadyActivity = useMemo(
+    () => (activityInput === null ? NO_ACTIVITY : clocked ? null : activityOf(activityInput)),
+    [activityInput, clocked],
+  );
+  const activity = steadyActivity ?? activityOf(activityInput!);
   const activeNow = hasActivity(activity);
   const stripLines = mode === 'work' && !railDocked && !isNew && conv !== null ? runStripOf(activity, stripNames) : [];
 

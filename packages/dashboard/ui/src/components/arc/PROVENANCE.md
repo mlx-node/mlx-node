@@ -236,3 +236,69 @@ It is not vendored: only the divider is taken, and it follows the app's rules (C
 |---|---|---|
 | `resizable-panels.tsx` | `pane-divider.tsx` | Kept: the handle that follows the pointer 1:1, the rubber band past the limits (`STRETCH`, `rubber`, `band`), the release velocity and momentum projection (`velocityOf`, `project`), the snappy spring to rest, the separator role with its value, arrow steps of 16 px and 64 px with Shift, Home and End, Escape that puts a drag back. Gone: the panel group, its layout and storage, collapse to a rail, the chevron buttons and all copy. Added: one pane on the divider's right whose width is a motion value the caller owns; a drag or flick 96 px past the minimum hides the pane, Enter hides it, a double-click springs back to the default width; the caller hears when a drag starts and ends (to shield `<webview>` pages). |
 | `resizable-panels.module.css` | `pane-divider.module.css` | The handle only: an 8 px grab area over a 1 px `--border` line, 2 px of `--border-strong` on hover and while dragged, `col-resize`; tokens and `var()` durations. |
+
+`components/arc-x/agent-timeline/` is adapted from the Arc Pro component `agent-timeline`. Like `update-card` it is
+Arc Pro source, licensed with the owner's Arc Pro plan, not MIT, and not vendored here; it follows the app's rules (CSS
+modules, tokens, springs from `arc-x/motion/motion.ts`).
+
+| | |
+|---|---|
+| Source | Arc Pro component `agent-timeline` (https://uiarc.dev/components/agent-timeline): `agent-timeline.tsx`, `agent-timeline-model.ts`, `agent-timeline.module.css`, `agent-timeline-data.ts`, `agent-timeline-marks.tsx` |
+| Taken | 2026-12-06 |
+| License | Arc Pro license (not MIT) |
+
+| Upstream file | Here | What changed |
+|---|---|---|
+| `agent-timeline.tsx` | `agent-timeline.tsx` | Kept: span bars with a square leading edge and 2px edge while they grow, the elbow handoff connector with a horizontal leg to the target span, the span card, header counts with the value in `--foreground` and the unit in `--text-secondary`, legend swatches, a memoized span button with stable handlers, and replay renders capped at about 20 a second. Gone: sample run, cost and speedup, hover path highlight, the Pro data model (lanes, spans and handoffs come from the timeline route). |
+| `agent-timeline-model.ts` | `agent-timeline-lib.ts`, `agent-timeline.tsx` | Only the connector leg idea (handoff time to target span start, source span end to handoff time); computed from our spawn/return handoffs, no shape inference. |
+| `agent-timeline.module.css` | `agent-timeline.module.css` | Tokens and `var()` durations; span fill by kind from the app's phase tones; growing edge from the `--now` var. |
+| `agent-timeline-data.ts`, `agent-timeline-marks.tsx` | none | Not taken. |
+
+`components/arc-x/tool-call/` is adapted from the Arc Pro component `tool-call`. Like `update-card` it is Arc Pro
+source, licensed with the owner's Arc Pro plan, not MIT, and not vendored here; it follows the app's rules (CSS modules,
+tokens, springs from `arc-x/motion/motion.ts`).
+
+| | |
+|---|---|
+| Source | Arc Pro component `tool-call` (https://uiarc.dev/components/tool-call): `tool-call.tsx`, `tool-call.module.css`, `tool-call-output.tsx`, `tool-call-data.ts`, `tool-call-types.ts`, `tool-call-marks.tsx` |
+| Taken | 2026-12-06 |
+| License | Arc Pro license (not MIT) |
+
+| Upstream file | Here | What changed |
+|---|---|---|
+| `tool-call.tsx` | `tool-call.tsx` | Kept: the row grid (mark, name, title, meta, status, chevron), body aligned to the title column, the group head with a stack of distinct tool marks (4 and `+N`), group meta with failed count and total time, the 450 ms auto fold once the group is no longer active unless touched, a failure opening a closed group, stack items entering on the morph spring. Gone: approval buttons, sample calls, brand `ToolMark`s, `TextShimmer` (we keep `LiveLabel`). |
+| `tool-call.module.css` | `tool-call.module.css` | Flush row, stack pill ring, the rail; tokens and `var()` durations. |
+| `tool-call-output.tsx`, `tool-call-data.ts`, `tool-call-types.ts`, `tool-call-marks.tsx` | none | Not taken. |
+
+`components/arc-x/reasoning-block/` is adapted from the Arc Pro component `reasoning-block`. Like `update-card` it is
+Arc Pro source, licensed with the owner's Arc Pro plan, not MIT, and not vendored here; it follows the app's rules (CSS
+modules, tokens, springs from `arc-x/motion/motion.ts`).
+
+| | |
+|---|---|
+| Source | Arc Pro component `reasoning-block` (https://uiarc.dev/components/reasoning-block): `reasoning-block.tsx`, `reasoning-block.module.css`, `reasoning-block-data.ts`, `reasoning-block-marks.tsx` |
+| Taken | 2026-12-06 |
+| License | Arc Pro license (not MIT) |
+
+| Upstream file | Here | What changed |
+|---|---|---|
+| `reasoning-block.tsx` | `reasoning-block.tsx` | Kept: "Thought for 12s" label, chevron at the row end, a rail on the mark column with a ring dot per heading, the icon-only "Copy reasoning" foot. Gone: the regex step parser and steps model, the counter, Stop and Retry, the Done foot, the Claude mark, the self-playing preview. |
+| `reasoning-block.module.css` | `reasoning-block.module.css` | Rail and 7px ring dot rules (dots on markdown headings); tokens and `var()` durations. |
+| `reasoning-block-data.ts`, `reasoning-block-marks.tsx` | none | Not taken. |
+
+The step rows of the Chat thread (`components/arc-x/event-row/`, `components/arc-x/tool-call/`,
+`components/arc-x/reasoning-block/`, in their flush look) follow the Arc Pro block `agent-run`. Like `update-card` it is
+Arc Pro source, licensed with the owner's Arc Pro plan, not MIT, and not vendored here; it follows the app's rules (CSS
+modules, tokens, springs from `arc-x/motion/motion.ts`).
+
+| | |
+|---|---|
+| Source | Arc Pro block `agent-run` (https://uiarc.dev/components/blocks/agent-run): `agent-run.module.css`, `run-steps.tsx` |
+| Taken | 2026-12-06 |
+| License | Arc Pro license (not MIT) |
+
+| Upstream file | Here | What changed |
+|---|---|---|
+| `agent-run.module.css` | the three row modules | Kept: 36px flush step rows on one mark column, muted marks, body indented to the label column. |
+| `run-steps.tsx` | `reasoning-block.tsx` | Kept: `Sparkle` as the thinking mark. |
+| all other files | none | Not taken. |
