@@ -111,6 +111,20 @@ mlx_array* mlx_array_from_uint8(const uint8_t* data,
   }
 }
 
+// Create array from bool values (1 byte per element, MLX bool_ dtype)
+mlx_array* mlx_array_from_bool(const bool* data,
+                               const int64_t* shape,
+                               size_t ndim) {
+  try {
+    Shape target_shape = make_shape(shape, ndim);
+    auto arr = new array(data, target_shape, mlx::core::bool_);
+    return reinterpret_cast<mlx_array*>(arr);
+  } catch (const std::exception& e) {
+    std::cerr << "[MLX] mlx_array_from_bool: " << e.what() << std::endl;
+    return nullptr;
+  }
+}
+
 // Create array from int8 raw bytes (bit-reinterpret, no numeric conversion)
 // Used for loading sym8 per-channel symmetric int8 weights (1 byte per element)
 mlx_array* mlx_array_from_int8(const int8_t* data,

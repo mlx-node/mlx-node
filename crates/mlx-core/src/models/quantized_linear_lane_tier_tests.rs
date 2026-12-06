@@ -234,15 +234,23 @@ fn lane_tier_rows_equal_the_eight_row_tier_bitwise() -> Result<()> {
                 "qmm_m32_nax_t64"
             };
             let (plain, count) = routes(|| bits(&ql.forward(&xs.reshape(&[lanes * 8, k])?)?))?;
-            assert_eq!(
-                count("qmm_m16_nax_t64") + count("qmm_m32_nax_t64"),
-                0,
-                "{what}: {lanes} lanes without the flag took a row tier"
-            );
-            assert!(
-                count("qmm_t_nax_t64") + count("qmm_t_splitk_t64") + count("qmv_wide_t64") >= 1,
-                "{what}: {lanes} lanes without the flag left the shipped route"
-            );
+            if ty == GgufTensorType::Q6K && n >= 65536 {
+                assert_eq!(
+                    count(tier),
+                    1,
+                    "{what}: {lanes} lanes Q6K large-vocab without the flag must take {tier}"
+                );
+            } else {
+                assert_eq!(
+                    count("qmm_m16_nax_t64") + count("qmm_m32_nax_t64"),
+                    0,
+                    "{what}: {lanes} lanes without the flag took a row tier"
+                );
+                assert!(
+                    count("qmm_t_nax_t64") + count("qmm_t_splitk_t64") + count("qmv_wide_t64") >= 1,
+                    "{what}: {lanes} lanes without the flag left the shipped route"
+                );
+            }
             let mut first: Option<Vec<u16>> = None;
             for repeat in 0..3 {
                 let before = lane_routes();
@@ -595,5 +603,115 @@ fn lane_tier_rows_at_an_odd_offset_run_each_lanes_own_call() -> Result<()> {
         "offset lanes bit-equal to their own calls; the tier on fresh rows differs in {differ} of {} values",
         tiered.len()
     );
+    Ok(())
+}
+
+/// `q6k@t64` takes `qmm_m8_nax_t64` (`M = 4..=8`), `qmm_m16_nax_t64`
+/// (`M = 9..=16`), and `qmm_m32_nax_t64` (`M = 17..=32`) for wide and split-K
+/// shapes (including 10+ consecutive split-K dispatches exercising all 8 slots
+/// of the `m8_nax_counters` ring) and matches the FP32 dequantized reference.
+#[test]
+fn q6k_t64_nax_row_tiers_m4_to_m32_match_cpu_reference() -> Result<()> {
+    let probe = CString::new("q6k@t64").map_err(|e| Error::from_reason(e.to_string()))?;
+    // SAFETY: plain query.
+    if !unsafe { mlx_sys::mlx_kquant_lane_tier_available(probe.as_ptr(), 6, 20480, 2048) } {
+        eprintln!("skipping: no Q6K NAX tier on this device");
+        return Ok(());
+    }
+    let vocab_ms = [4i64, 5, 7, 8, 9, 14, 16, 21, 28, 32];
+    let sub_limit_ms = [4i64, 5, 7, 8, 9];
+    for (si, &(n, k, ms)) in [
+        (65536i64, 2048i64, &vocab_ms[..]),
+        (12288i64, HIDDEN, &sub_limit_ms[..]),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let ql = projection(GgufTensorType::Q6K, n, k, 0x8a10 + si as u64)?;
+        let w_f32 = ql.dequantized_weight()?.astype(DType::Float32)?;
+        let w_t = w_f32.transpose(None)?;
+        w_t.eval();
+        // Keep first 32 output rows on CPU for an explicit scalar CPU FP32 dot check.
+        let spot_cols = 32usize;
+        let w_spot = w_f32.slice_axis(0, 0, spot_cols as i64)?.to_float32()?;
+
+        let x_all = bf16_input(&[32, k], 0x8b20 + si as u64)?;
+        let x_all_f32 = x_all.astype(DType::Float32)?;
+        let ref_all_f32 = x_all_f32.matmul(&w_t)?;
+        let ref_all = ref_all_f32.to_float32()?;
+        let x_all_cpu = x_all_f32.to_float32()?;
+
+        for &m in ms {
+            let x_m = x_all.slice_axis(0, 0, m)?;
+            x_m.eval();
+            if n >= 65536 {
+                assert!(
+                    !ql.store_epilogue_route(m, k)?,
+                    "Q6K large-vocab N={n} K={k} M={m} must decline GEMM store epilogue when routing to NAX row tier"
+                );
+            }
+            let expected_tier = if m <= 8 {
+                "qmm_m8_nax_t64"
+            } else if m <= 16 {
+                "qmm_m16_nax_t64"
+            } else {
+                "qmm_m32_nax_t64"
+            };
+            let (got_bits, count) = routes(|| bits(&ql.forward(&x_m)?))?;
+            assert_eq!(
+                count(expected_tier),
+                1,
+                "Q6K N={n} K={k} M={m}: expected {expected_tier}"
+            );
+            assert_eq!(
+                count("qmm_t_nax_t64") + count("qmm_t_splitk_t64") + count("qmv_wide_t64"),
+                0,
+                "Q6K N={n} K={k} M={m}: unexpectedly fell back off NAX row tier"
+            );
+            let total = (m * n) as usize;
+            assert_eq!(got_bits.len(), total);
+            let mut worst = 0.0f32;
+            let mut peak = 0.0f32;
+            for (idx, &b) in got_bits.iter().enumerate() {
+                assert_ne!(
+                    b & 0x7f80,
+                    0x7f80,
+                    "Q6K N={n} K={k} M={m}: non-finite output at {idx}"
+                );
+                let g = to_f32(b);
+                let r = ref_all[idx];
+                worst = worst.max((g - r).abs());
+                peak = peak.max(r.abs());
+            }
+            assert!(
+                peak > 0.0,
+                "Q6K N={n} K={k} M={m}: reference output unexpectedly zero"
+            );
+            assert!(
+                worst <= 2.5e-2 * peak,
+                "Q6K N={n} K={k} M={m}: max_abs_err={worst} exceeds 2.5% of peak={peak}"
+            );
+
+            // Explicit scalar CPU FP32 reference check on the first 32 columns of every row.
+            let ku = k as usize;
+            let nu = n as usize;
+            for row in 0..m as usize {
+                let x_row = &x_all_cpu[row * ku..(row + 1) * ku];
+                for col in 0..spot_cols {
+                    let w_row = &w_spot[col * ku..(col + 1) * ku];
+                    let mut acc = 0.0f32;
+                    for kk in 0..ku {
+                        acc += x_row[kk] * w_row[kk];
+                    }
+                    let got_val = to_f32(got_bits[row * nu + col]);
+                    let diff = (got_val - acc).abs();
+                    assert!(
+                        diff <= 2.5e-2 * peak,
+                        "Q6K N={n} K={k} M={m} row={row} col={col}: got={got_val} cpu_ref={acc} diff={diff} peak={peak}"
+                    );
+                }
+            }
+        }
+    }
     Ok(())
 }

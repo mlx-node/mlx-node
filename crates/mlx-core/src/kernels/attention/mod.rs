@@ -248,6 +248,34 @@ pub(crate) fn sdpa_draft_masked(
     }
 }
 
+/// Batched DFlash2 Metal NAX attention (`N in 1..=8`, `Q == 8`, `D == 128`,
+/// BF16): runs ONE split + ONE reduce dispatch across all `N` lanes with
+/// heterogeneous per-lane KV lengths and optional masks, returning token-major
+/// `[N, 8, HQ * 128]` directly (zero transpose, zero cross-lane concat).
+/// Returns `Ok(None)` when unsupported or on non-Metal backends so callers
+/// fall back cleanly to the per-lane loop.
+#[inline]
+pub(crate) fn sdpa_draft_masked_batched(
+    queries: &MxArray,
+    keys: &[&MxArray],
+    values: &[&MxArray],
+    masks: &[Option<&MxArray>],
+    scale: f32,
+    tensor_attention_enabled: bool,
+) -> Result<Option<MxArray>> {
+    match active_backend() {
+        ActiveBackend::MetalGpu => metal::sdpa_draft_masked_batched(
+            queries,
+            keys,
+            values,
+            masks,
+            scale,
+            tensor_attention_enabled,
+        ),
+        ActiveBackend::CudaGpu | ActiveBackend::Cpu => Ok(None),
+    }
+}
+
 /// DFlash2 masked/unmasked small-query attention fast path outputting `[B, T, Hq * D]`
 /// (BTHD) directly on CUDA via `mlx_sdpa_tc_few_masked_bthd_cuda`, eliminating the
 /// post-SDPA `[B, Hq, T, D] -> [B, T, Hq, D]` transpose copy.

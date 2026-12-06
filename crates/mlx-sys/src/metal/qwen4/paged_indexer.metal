@@ -27,7 +27,13 @@ struct PagedIndexerParams {
   float    scale;                // 1.0f / sqrt(float(head_dim))
   uint32_t num_pages;            // plane.shape(0) bounds guard
   uint32_t tg_threads;           // dynamic tg_threads for radix11 select (power of 2 <= 1024)
+  uint32_t num_inline_tiles;     // >0: tile_spans[group.y] encodes (r_local0 | (n_rows << 16))
+  uint32_t _pad0;
+  uint32_t _pad1;
+  uint32_t _pad2;
+  uint32_t tile_spans[16];
 };
+static_assert(sizeof(PagedIndexerParams) == 128, "PagedIndexerParams ABI");
 
 constant constexpr uint kIdxHeads = 4u;
 constant constexpr uint kIdxDim = 128u;
@@ -85,12 +91,30 @@ inline bool load_paged_index_key_ptr(
     uint tid [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
     uint sg [[simdgroup_index_in_threadgroup]]) {
-  const uint r_local0 = group.y * kIdxScoreRows;
   const uint block0 = group.x * kIdxScoreBlocks;
-  if (r_local0 >= p.total_rows || block0 >= p.max_blocks) {
+  if (block0 >= p.max_blocks) {
     return;
   }
-  const uint n_rows = min(kIdxScoreRows, p.total_rows - r_local0);
+  uint r_local0;
+  uint n_rows;
+  if (p.num_inline_tiles > 0u) {
+    if (group.y >= p.num_inline_tiles || group.y >= 16u) {
+      return;
+    }
+    const uint span = p.tile_spans[group.y];
+    r_local0 = span & 0xFFFFu;
+    const uint span_len = span >> 16u;
+    if (r_local0 >= p.total_rows || span_len == 0u) {
+      return;
+    }
+    n_rows = min(min(span_len, kIdxScoreRows), p.total_rows - r_local0);
+  } else {
+    r_local0 = group.y * kIdxScoreRows;
+    if (r_local0 >= p.total_rows) {
+      return;
+    }
+    n_rows = min(kIdxScoreRows, p.total_rows - r_local0);
+  }
   const uint row0 = p.row_offset + r_local0;
 
   const int lane0 = row_to_lane[row0];

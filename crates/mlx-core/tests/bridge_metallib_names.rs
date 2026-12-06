@@ -245,8 +245,8 @@ fn every_inkling2_kernel_builds_a_pipeline() {
 /// 26 Qwen4 prefill kernels (3 PLE + 4 GDN prefill [incl. WY NAX] + 15 sparse QSA/indexer (g12+g8) + 4 dense INT8 NAX)
 /// + 43 Qwen4 Tiled64 Q8_0 linear kernels (19 universal + 24 NAX, incl. 4 bm64)
 /// + 26 Qwen4 unified MoE prefill kernels (6 universal + 20 NAX, incl. 10 bm64)
-/// + 100 Qwen4 decode/verify/indexer/QSA(ungated+gated)/LM-head/MoE/HC-prologue kernels (`qwen4_*` prefix).
-const QWEN4_PREFIX_NAMES: i64 = 26 + 43 + 26 + 100;
+/// + 102 Qwen4 decode/verify/indexer/QSA(ungated+gated)/LM-head/MoE/HC-prologue kernels (`qwen4_*` prefix).
+const QWEN4_PREFIX_NAMES: i64 = 26 + 43 + 26 + 102;
 /// 2 Apple7+ MPP sparse QSA split kernels (`qwen4_sparse_attn_{q8,bf16}_split_kv2_g12_d256`).
 const QWEN4_MPP_SPARSE_QSA_PIPELINES: i64 = 2;
 /// 80 Apple10+ NAX-only kernels: 1 GDN prefill WY NAX (`qwen4_gdn_prefill_wy_scan_nax`), 2 G8 MPP
@@ -290,4 +290,19 @@ fn every_qwen4_kernel_builds_a_pipeline() {
         c.built, expected_built,
         "qwen4 pipelines built (lacks={lacks}, apple10={apple10}, nax={nax})"
     );
+}
+
+const DFLASH2_ATTENTION_NAMES: i64 = 4;
+
+#[test]
+fn every_dflash2_attention_kernel_is_in_the_metallib() {
+    assert_names("dflash2_attention", DFLASH2_ATTENTION_NAMES);
+}
+
+#[test]
+fn every_dflash2_attention_kernel_builds_a_pipeline() {
+    let c = check("dflash2_attention", true);
+    assert!(c.report.is_empty(), "{}", c.report);
+    let nax = unsafe { mlx_sys::mlx_metal_is_nax_available() };
+    assert_eq!(c.built, if nax { DFLASH2_ATTENTION_NAMES } else { 0 });
 }

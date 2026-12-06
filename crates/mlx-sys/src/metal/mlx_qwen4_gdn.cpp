@@ -9,11 +9,13 @@
 #include "mlx_paged_metallib.h"
 #endif
 
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <unordered_map>
 
 extern "C" int mlx_gpu_architecture_gen();
@@ -328,6 +330,30 @@ struct GdnVerifyBatchParams {
   uint32_t _pad0;
 };
 static_assert(sizeof(GdnVerifyBatchParams) == 56, "GdnVerifyBatchParams ABI");
+
+struct GdnVerifyBatchLanesParams {
+  uint32_t num_lanes;
+  uint32_t total_rows;
+  uint32_t prev_total_rows;
+  uint32_t kc;
+  uint32_t tiled_heads;
+  float eps;
+  uint32_t v_splits;
+  uint32_t flags; // bit 0: prev_is_mask (1); bit 1: silu_gate (0=sigmoid, 1=silu)
+  uint32_t hk;
+  uint32_t hv;
+  uint32_t qkv_stride_t;
+  uint32_t z_stride_t;
+  uint32_t prev_qkv_stride_t;
+  uint32_t write_state_mask;
+  int32_t row_offsets[5];
+  int32_t prev_row_offsets[4];
+  uint32_t prev_masks[4];
+  uint32_t conv_in_lane_idx[4];
+  uint32_t _pad0;
+};
+static_assert(sizeof(GdnVerifyBatchLanesParams) == 128,
+              "GdnVerifyBatchLanesParams ABI");
 
 struct GdnReplaySettleParams {
   uint32_t num_lanes;
@@ -788,6 +814,274 @@ private:
   bool prev_is_mask_;
   uint32_t hk_;
   uint32_t hv_;
+};
+
+class Qwen4GdnVerifyBatchDeferredLanes final : public mlx::core::fast::Custom {
+public:
+  Qwen4GdnVerifyBatchDeferredLanes(
+      mlx::core::Stream s, float eps, bool tiled_heads, uint32_t v_splits,
+      uint32_t hk, uint32_t hv, uint32_t num_lanes,
+      std::array<int32_t, 5> row_offsets,
+      std::array<int32_t, 4> prev_row_offsets,
+      std::array<uint32_t, 4> prev_masks,
+      std::array<uint32_t, 4> conv_in_lane_idx)
+      : Custom(s,
+               [](std::vector<array>) -> std::vector<array> {
+                 throw std::runtime_error(
+                     "Qwen4GdnVerifyBatchDeferredLanes has no fallback");
+               }),
+        eps_(eps), tiled_heads_(tiled_heads), v_splits_(v_splits), hk_(hk),
+        hv_(hv), num_lanes_(num_lanes), row_offsets_(row_offsets),
+        prev_row_offsets_(prev_row_offsets), prev_masks_(prev_masks),
+        conv_in_lane_idx_(conv_in_lane_idx) {}
+
+  DEFINE_NAME(Qwen4GdnVerifyBatchDeferredLanes)
+
+  bool is_equivalent(const mlx::core::Primitive &other) const override {
+    if (typeid(*this) != typeid(other)) {
+      return false;
+    }
+    const auto &o =
+        static_cast<const Qwen4GdnVerifyBatchDeferredLanes &>(other);
+    return eps_ == o.eps_ && tiled_heads_ == o.tiled_heads_ &&
+           v_splits_ == o.v_splits_ && hk_ == o.hk_ && hv_ == o.hv_ &&
+           num_lanes_ == o.num_lanes_ && row_offsets_ == o.row_offsets_ &&
+           prev_row_offsets_ == o.prev_row_offsets_ &&
+           prev_masks_ == o.prev_masks_ &&
+           conv_in_lane_idx_ == o.conv_in_lane_idx_;
+  }
+
+  std::vector<Shape>
+  output_shapes(const std::vector<array> &inputs) override {
+    const int t_tot = inputs[0].shape(0);
+    const int lanes = static_cast<int>(num_lanes_);
+    const int hist_len = inputs[8].shape(1);
+    const int hk = static_cast<int>(hk_);
+    const int hv = static_cast<int>(hv_);
+    const int width = static_cast<int>((2u * hk_ + hv_) * 128u);
+    std::vector<Shape> shapes{
+        Shape{1, t_tot, hv * 128}, Shape{lanes, hist_len, width},
+        Shape{t_tot, hk, 128},     Shape{t_tot, hv, 128},
+        Shape{t_tot, hv},          Shape{t_tot, hv},
+    };
+    shapes.reserve(6 + num_lanes_);
+    for (uint32_t l = 0u; l < num_lanes_; ++l) {
+      shapes.push_back(Shape{1, hv, 128, 128});
+    }
+    return shapes;
+  }
+
+  void eval_cpu(const std::vector<array> &, std::vector<array> &) override {
+    throw std::runtime_error("Qwen4GdnVerifyBatchDeferredLanes requires Metal");
+  }
+
+  std::vector<array> vjp(const std::vector<array> &, const std::vector<array> &,
+                         const std::vector<int> &,
+                         const std::vector<array> &) override {
+    throw std::runtime_error(
+        "Qwen4GdnVerifyBatchDeferredLanes is inference-only");
+  }
+
+  void eval_gpu(const std::vector<array> &inputs,
+                std::vector<array> &outputs) override {
+    auto &s = stream();
+    auto &d = mlx::core::metal::device(s.device);
+    auto &enc = mlx::core::metal::get_command_encoder(s);
+
+    uint32_t qkv_stride_t = 0u;
+    uint32_t z_stride_t = 0u;
+    uint32_t prev_qkv_stride_t = 0u;
+    std::vector<array> bound;
+    bound.reserve(14);
+    for (size_t i = 0; i < 14; ++i) {
+      if (i == 0) {
+        bound.push_back(ensure_gdn_strided_2d(inputs[i], s, enc, qkv_stride_t));
+      } else if (i == 1) {
+        bound.push_back(ensure_gdn_strided_2d(inputs[i], s, enc, z_stride_t));
+      } else if (i == 4) {
+        bound.push_back(ensure_gdn_aligned16(inputs[i], s, enc));
+      } else if (i == 8 || i == 10 || i == 11) {
+        bound.push_back(ensure_gdn_aligned8(inputs[i], s, enc));
+      } else if (i == 9) {
+        bound.push_back(
+            ensure_gdn_strided_2d(inputs[i], s, enc, prev_qkv_stride_t));
+      } else {
+        bound.push_back(ensure_gdn_contiguous(inputs[i], s, enc));
+      }
+    }
+
+    std::vector<array> state_in_bound;
+    state_in_bound.reserve(num_lanes_);
+    for (uint32_t l = 0u; l < num_lanes_; ++l) {
+      state_in_bound.push_back(ensure_gdn_aligned16(inputs[14 + l], s, enc));
+    }
+
+    for (size_t i = 0; i < 6; ++i) {
+      outputs[i].set_data(mlx::core::allocator::malloc(outputs[i].nbytes()));
+    }
+
+    std::optional<array> dummy_state_out;
+    auto get_dummy_state_out = [&]() -> const array & {
+      if (!dummy_state_out.has_value()) {
+        array dummy({4}, mlx::core::float32, nullptr, {});
+        dummy.set_data(mlx::core::allocator::malloc(dummy.nbytes()));
+        enc.add_temporary(dummy);
+        dummy_state_out.emplace(std::move(dummy));
+      }
+      return *dummy_state_out;
+    };
+
+    uint32_t write_state_mask = 0u;
+    std::vector<array> state_out_bind;
+    state_out_bind.reserve(4);
+    for (uint32_t l = 0u; l < num_lanes_; ++l) {
+      const auto &raw = inputs[14 + l];
+      if (prev_masks_[l] == 0u && raw.flags().row_contiguous &&
+          (raw.offset() % 16u) == 0u) {
+        outputs[6 + l].copy_shared_buffer(raw);
+        state_out_bind.push_back(get_dummy_state_out());
+      } else {
+        outputs[6 + l].set_data(
+            mlx::core::allocator::malloc(outputs[6 + l].nbytes()));
+        state_out_bind.push_back(outputs[6 + l]);
+        write_state_mask |= (1u << l);
+      }
+    }
+    for (uint32_t l = num_lanes_; l < 4u; ++l) {
+      state_out_bind.push_back(get_dummy_state_out());
+    }
+
+    const uint32_t total_rows = static_cast<uint32_t>(bound[0].shape(0));
+    const uint32_t prev_total_rows = static_cast<uint32_t>(bound[9].shape(0));
+    const uint32_t kc = static_cast<uint32_t>(bound[8].shape(1) + 1);
+    GdnVerifyBatchLanesParams params{};
+    params.num_lanes = num_lanes_;
+    params.total_rows = total_rows;
+    params.prev_total_rows = prev_total_rows;
+    params.kc = kc;
+    params.tiled_heads = tiled_heads_ ? 1u : 0u;
+    params.eps = eps_;
+    params.v_splits = v_splits_;
+    params.flags = 1u;
+    params.hk = hk_;
+    params.hv = hv_;
+    params.qkv_stride_t = qkv_stride_t;
+    params.z_stride_t = z_stride_t;
+    params.prev_qkv_stride_t = prev_qkv_stride_t;
+    params.write_state_mask = write_state_mask;
+    for (size_t i = 0; i < 5; ++i) {
+      params.row_offsets[i] = row_offsets_[i];
+    }
+    for (size_t i = 0; i < 4; ++i) {
+      params.prev_row_offsets[i] = prev_row_offsets_[i];
+      params.prev_masks[i] = prev_masks_[i];
+      params.conv_in_lane_idx[i] = conv_in_lane_idx_[i];
+    }
+    params._pad0 = 0u;
+
+    if (v_splits_ == 1u) {
+      auto *pipe = get_cached_gdn_verify_pipe(
+          d, "qwen4_gdn_verify_batch_deferred_lanes");
+      enc.set_compute_pipeline_state(pipe);
+      for (int i = 0; i < 8; ++i) {
+        enc.set_input_array(bound[i], i);
+      }
+      for (uint32_t l = 0u; l < 4u; ++l) {
+        enc.set_input_array(state_in_bound[l < num_lanes_ ? l : 0u],
+                            8 + static_cast<int>(l));
+      }
+      enc.set_input_array(bound[8], 12);
+      for (int i = 0; i < 5; ++i) {
+        enc.set_input_array(bound[9 + i], 13 + i);
+      }
+      enc.set_output_array(outputs[0], 18);
+      for (uint32_t l = 0u; l < 4u; ++l) {
+        enc.set_output_array(state_out_bind[l], 19 + static_cast<int>(l));
+      }
+      enc.set_output_array(outputs[1], 23);
+      enc.set_output_array(outputs[2], 24);
+      enc.set_output_array(outputs[3], 25);
+      enc.set_output_array(outputs[4], 26);
+      enc.set_output_array(outputs[5], 27);
+      enc.set_bytes(params, 28);
+      enc.dispatch_threadgroups(MTL::Size(1u, 1u, size_t(num_lanes_) * hv_),
+                                MTL::Size(32u, 32u, 1u));
+    } else {
+      array y_tmp({static_cast<int>(total_rows), static_cast<int>(hv_), 128},
+                  mlx::core::bfloat16, nullptr, {});
+      y_tmp.set_data(mlx::core::allocator::malloc(y_tmp.nbytes()));
+      enc.add_temporary(y_tmp);
+
+      auto *pipe_split = get_cached_gdn_verify_pipe(
+          d, "qwen4_gdn_verify_batch_deferred_lanes_split");
+      enc.set_compute_pipeline_state(pipe_split);
+      enc.set_input_array(bound[0], 0);
+      enc.set_input_array(bound[2], 1);
+      enc.set_input_array(bound[3], 2);
+      enc.set_input_array(bound[4], 3);
+      enc.set_input_array(bound[5], 4);
+      enc.set_input_array(bound[6], 5);
+      for (uint32_t l = 0u; l < 4u; ++l) {
+        enc.set_input_array(state_in_bound[l < num_lanes_ ? l : 0u],
+                            6 + static_cast<int>(l));
+      }
+      enc.set_input_array(bound[8], 10);
+      for (int i = 0; i < 5; ++i) {
+        enc.set_input_array(bound[9 + i], 11 + i);
+      }
+      enc.set_output_array(y_tmp, 16);
+      for (uint32_t l = 0u; l < 4u; ++l) {
+        enc.set_output_array(state_out_bind[l], 17 + static_cast<int>(l));
+      }
+      enc.set_output_array(outputs[1], 21);
+      enc.set_output_array(outputs[2], 22);
+      enc.set_output_array(outputs[3], 23);
+      enc.set_output_array(outputs[4], 24);
+      enc.set_output_array(outputs[5], 25);
+      enc.set_bytes(params, 26);
+      enc.dispatch_threadgroups(
+          MTL::Size(1u, v_splits_, size_t(num_lanes_) * hv_),
+          MTL::Size(32u, 32u / v_splits_, 1u));
+
+      const GdnVerifyBatchParams gate_params{
+          num_lanes_,
+          total_rows,
+          prev_total_rows,
+          kc,
+          tiled_heads_ ? 1u : 0u,
+          eps_,
+          v_splits_,
+          1u,
+          hk_,
+          hv_,
+          qkv_stride_t,
+          z_stride_t,
+          prev_qkv_stride_t,
+          0u,
+      };
+      auto *pipe_norm = get_cached_gdn_verify_pipe(d, "qwen4_gdn_rms_gate");
+      enc.set_compute_pipeline_state(pipe_norm);
+      enc.set_input_array(y_tmp, 0);
+      enc.set_input_array(bound[1], 1);
+      enc.set_input_array(bound[7], 2);
+      enc.set_output_array(outputs[0], 3);
+      enc.set_bytes(gate_params, 4);
+      enc.dispatch_threadgroups(MTL::Size(1u, hv_, total_rows),
+                                MTL::Size(32u, 1u, 1u));
+    }
+  }
+
+private:
+  float eps_;
+  bool tiled_heads_;
+  uint32_t v_splits_;
+  uint32_t hk_;
+  uint32_t hv_;
+  uint32_t num_lanes_;
+  std::array<int32_t, 5> row_offsets_;
+  std::array<int32_t, 4> prev_row_offsets_;
+  std::array<uint32_t, 4> prev_masks_;
+  std::array<uint32_t, 4> conv_in_lane_idx_;
 };
 
 class Qwen4GdnVerifyTreeDeferred final : public mlx::core::fast::Custom {
@@ -1426,6 +1720,286 @@ extern "C" bool mlx_qwen4_gdn_verify_batch_deferred(
   (void)row_offsets;
   (void)prev_row_offsets;
   (void)prev_keep;
+  (void)eps;
+  (void)tiled_heads;
+  return false;
+#endif
+}
+
+extern "C" bool mlx_qwen4_gdn_verify_batch_deferred_lanes(
+    mlx_array *qkv, mlx_array *z, mlx_array *a, mlx_array *b,
+    mlx_array *conv_w, mlx_array *scale, mlx_array *dt, mlx_array *norm_w,
+    const mlx_array *const *state_ins, int num_lanes, mlx_array *conv_in,
+    mlx_array *prev_qkv, mlx_array *prev_k, mlx_array *prev_v,
+    mlx_array *prev_g, mlx_array *prev_beta, const int32_t *row_offsets,
+    const int32_t *prev_row_offsets, const uint32_t *prev_masks,
+    const uint32_t *conv_in_lane_idx, double eps, bool tiled_heads,
+    mlx_array **outputs) {
+  if (!outputs || num_lanes < 1 || num_lanes > 4)
+    return false;
+  for (int i = 0; i < 6 + num_lanes; ++i)
+    outputs[i] = nullptr;
+#ifdef MLX_NODE_METAL_ENABLED
+  try {
+    if (!mlx::core::metal::is_available() ||
+        !(mlx::core::default_device() == mlx::core::Device::gpu) ||
+        !std::isfinite(eps) || eps <= 0.0) {
+      return false;
+    }
+    if (!qkv || !z || !a || !b || !conv_w || !scale || !dt || !norm_w ||
+        !state_ins || !conv_in || !prev_qkv || !prev_k || !prev_v || !prev_g ||
+        !prev_beta || !row_offsets || !prev_row_offsets || !prev_masks ||
+        !conv_in_lane_idx) {
+      return false;
+    }
+    for (int l = 0; l < num_lanes; ++l) {
+      if (!state_ins[l]) {
+        return false;
+      }
+    }
+
+    auto qkv_a = *reinterpret_cast<array *>(qkv);
+    auto z_a = *reinterpret_cast<array *>(z);
+    auto a_a = *reinterpret_cast<array *>(a);
+    auto b_a = *reinterpret_cast<array *>(b);
+    auto conv_a = *reinterpret_cast<array *>(conv_w);
+    auto scale_a = *reinterpret_cast<array *>(scale);
+    auto dt_a = *reinterpret_cast<array *>(dt);
+    auto norm_a = *reinterpret_cast<array *>(norm_w);
+    auto cin_a = *reinterpret_cast<array *>(conv_in);
+    auto pqkv_a = *reinterpret_cast<array *>(prev_qkv);
+    auto pk_a = *reinterpret_cast<array *>(prev_k);
+    auto pv_a = *reinterpret_cast<array *>(prev_v);
+    auto pg_a = *reinterpret_cast<array *>(prev_g);
+    auto pb_a = *reinterpret_cast<array *>(prev_beta);
+
+    if (qkv_a.dtype() != mlx::core::bfloat16 ||
+        z_a.dtype() != mlx::core::bfloat16 ||
+        (a_a.dtype() != mlx::core::float32 &&
+         a_a.dtype() != mlx::core::bfloat16) ||
+        (b_a.dtype() != mlx::core::float32 &&
+         b_a.dtype() != mlx::core::bfloat16) ||
+        conv_a.dtype() != mlx::core::float32 ||
+        scale_a.dtype() != mlx::core::float32 ||
+        dt_a.dtype() != mlx::core::float32 ||
+        norm_a.dtype() != mlx::core::float32 ||
+        cin_a.dtype() != mlx::core::bfloat16 ||
+        pqkv_a.dtype() != mlx::core::bfloat16 ||
+        pk_a.dtype() != mlx::core::bfloat16 ||
+        pv_a.dtype() != mlx::core::bfloat16 ||
+        pg_a.dtype() != mlx::core::float32 ||
+        pb_a.dtype() != mlx::core::float32) {
+      return false;
+    }
+
+    std::vector<array> states;
+    states.reserve(num_lanes);
+    int hv = 0;
+    for (int l = 0; l < num_lanes; ++l) {
+      auto st = *reinterpret_cast<const array *>(state_ins[l]);
+      if (st.dtype() != mlx::core::float32 || st.ndim() != 4 ||
+          st.shape(0) != 1 || st.shape(1) < 1 || st.shape(2) != 128 ||
+          st.shape(3) != 128) {
+        return false;
+      }
+      if (l == 0) {
+        hv = st.shape(1);
+      } else if (st.shape(1) != hv) {
+        return false;
+      }
+      states.push_back(std::move(st));
+    }
+
+    if (cin_a.ndim() != 3 || cin_a.shape(0) < 1 || cin_a.shape(1) < 1 ||
+        cin_a.shape(1) > 7) {
+      return false;
+    }
+    const uint32_t conv_in_lanes = static_cast<uint32_t>(cin_a.shape(0));
+    const int hist_len = cin_a.shape(1);
+    const int kc = hist_len + 1;
+    const int width = cin_a.shape(2);
+    const int v_width = hv * 128;
+    if (width <= v_width || ((width - v_width) % 256) != 0) {
+      return false;
+    }
+    const int hk = (width - v_width) / 256;
+    if (hk < 1 || (hv % hk) != 0) {
+      return false;
+    }
+
+    int t_tot = 0;
+    if (qkv_a.ndim() == 3 && qkv_a.shape(0) == 1 && qkv_a.shape(2) == width) {
+      t_tot = qkv_a.shape(1);
+    } else if (qkv_a.ndim() == 2 && qkv_a.shape(1) == width) {
+      t_tot = qkv_a.shape(0);
+    } else {
+      return false;
+    }
+    if (t_tot < 1 || z_a.size() != size_t(t_tot) * size_t(v_width) ||
+        a_a.size() != size_t(t_tot) * size_t(hv) ||
+        b_a.size() != size_t(t_tot) * size_t(hv)) {
+      return false;
+    }
+    if (conv_a.size() != size_t(width) * size_t(kc) ||
+        scale_a.size() != size_t(hv) || dt_a.size() != size_t(hv) ||
+        norm_a.size() != 128) {
+      return false;
+    }
+    if (pqkv_a.ndim() != 2 || pqkv_a.shape(0) < 1 || pqkv_a.shape(1) != width) {
+      return false;
+    }
+    const int p_tot = pqkv_a.shape(0);
+    if (pk_a.shape() != Shape{p_tot, hk, 128} ||
+        pv_a.shape() != Shape{p_tot, hv, 128} ||
+        pg_a.shape() != Shape{p_tot, hv} ||
+        pb_a.shape() != Shape{p_tot, hv}) {
+      return false;
+    }
+
+    std::array<int32_t, 5> roff_arr{0, 0, 0, 0, 0};
+    std::array<int32_t, 4> proff_arr{0, 0, 0, 0};
+    std::array<uint32_t, 4> pmask_arr{0u, 0u, 0u, 0u};
+    std::array<uint32_t, 4> cin_idx_arr{0u, 0u, 0u, 0u};
+    if (row_offsets[0] != 0 || row_offsets[num_lanes] != t_tot) {
+      return false;
+    }
+    roff_arr[0] = 0;
+    for (int l = 0; l < num_lanes; ++l) {
+      if (row_offsets[l + 1] < row_offsets[l] || row_offsets[l + 1] > t_tot) {
+        return false;
+      }
+      roff_arr[l + 1] = row_offsets[l + 1];
+      if (conv_in_lane_idx[l] >= conv_in_lanes) {
+        return false;
+      }
+      cin_idx_arr[l] = conv_in_lane_idx[l];
+      pmask_arr[l] = prev_masks[l];
+      if (prev_masks[l] != 0u) {
+        const int hi_bit = 31 - __builtin_clz(prev_masks[l]);
+        if (prev_row_offsets[l] < 0 || prev_row_offsets[l] + hi_bit >= p_tot) {
+          return false;
+        }
+        proff_arr[l] = prev_row_offsets[l];
+      }
+    }
+
+    auto stream = mlx::core::default_stream(mlx::core::Device::gpu);
+    auto &dev = mlx::core::metal::device(stream.device);
+    uint32_t v_splits = 0u;
+    if (auto *pipe_full = get_cached_gdn_verify_pipe(
+            dev, "qwen4_gdn_verify_batch_deferred_lanes");
+        pipe_full && pipe_full->threadExecutionWidth() == 32 &&
+        choose_gdn_v_splits(pipe_full->maxTotalThreadsPerThreadgroup(), true) ==
+            1u) {
+      v_splits = 1u;
+    } else {
+      auto *pipe_split = get_cached_gdn_verify_pipe(
+          dev, "qwen4_gdn_verify_batch_deferred_lanes_split");
+      auto *pipe_norm = get_cached_gdn_verify_pipe(dev, "qwen4_gdn_rms_gate");
+      if (!pipe_split || pipe_split->threadExecutionWidth() != 32 ||
+          !pipe_norm || pipe_norm->threadExecutionWidth() != 32 ||
+          pipe_norm->maxTotalThreadsPerThreadgroup() < 32) {
+        return false;
+      }
+      v_splits = choose_gdn_v_splits(
+          pipe_split->maxTotalThreadsPerThreadgroup(), false);
+      if (v_splits < 2u) {
+        return false;
+      }
+    }
+
+    qkv_a = mlx::core::reshape(qkv_a, {t_tot, width});
+    z_a = mlx::core::reshape(z_a, {t_tot, v_width});
+    a_a = mlx::core::reshape(
+        a_a.dtype() == mlx::core::float32
+            ? a_a
+            : mlx::core::astype(a_a, mlx::core::float32),
+        {t_tot, hv});
+    b_a = mlx::core::reshape(
+        b_a.dtype() == mlx::core::float32
+            ? b_a
+            : mlx::core::astype(b_a, mlx::core::float32),
+        {t_tot, hv});
+    conv_a = mlx::core::reshape(conv_a, {width, kc});
+    scale_a = mlx::core::reshape(scale_a, {hv});
+    dt_a = mlx::core::reshape(dt_a, {hv});
+    norm_a = mlx::core::reshape(norm_a, {128});
+
+    std::vector<array> inputs;
+    inputs.reserve(14 + num_lanes);
+    inputs.push_back(std::move(qkv_a));
+    inputs.push_back(std::move(z_a));
+    inputs.push_back(std::move(a_a));
+    inputs.push_back(std::move(b_a));
+    inputs.push_back(std::move(conv_a));
+    inputs.push_back(std::move(scale_a));
+    inputs.push_back(std::move(dt_a));
+    inputs.push_back(std::move(norm_a));
+    inputs.push_back(std::move(cin_a));
+    inputs.push_back(std::move(pqkv_a));
+    inputs.push_back(std::move(pk_a));
+    inputs.push_back(std::move(pv_a));
+    inputs.push_back(std::move(pg_a));
+    inputs.push_back(std::move(pb_a));
+    for (auto &st : states) {
+      inputs.push_back(std::move(st));
+    }
+
+    std::vector<Shape> out_shapes{
+        Shape{1, t_tot, v_width}, Shape{num_lanes, hist_len, width},
+        Shape{t_tot, hk, 128},    Shape{t_tot, hv, 128},
+        Shape{t_tot, hv},         Shape{t_tot, hv},
+    };
+    std::vector<mlx::core::Dtype> out_dtypes{
+        mlx::core::bfloat16, mlx::core::bfloat16, mlx::core::bfloat16,
+        mlx::core::bfloat16, mlx::core::float32,  mlx::core::float32,
+    };
+    for (int l = 0; l < num_lanes; ++l) {
+      out_shapes.push_back(Shape{1, hv, 128, 128});
+      out_dtypes.push_back(mlx::core::float32);
+    }
+
+    auto prim = std::make_shared<Qwen4GdnVerifyBatchDeferredLanes>(
+        stream, static_cast<float>(eps), tiled_heads, v_splits,
+        static_cast<uint32_t>(hk), static_cast<uint32_t>(hv),
+        static_cast<uint32_t>(num_lanes), roff_arr, proff_arr, pmask_arr,
+        cin_idx_arr);
+    auto res = array::make_arrays(std::move(out_shapes), std::move(out_dtypes),
+                                  prim, std::move(inputs));
+    std::vector<std::unique_ptr<array>> owned;
+    owned.reserve(6 + num_lanes);
+    for (auto &v : res) {
+      owned.push_back(std::make_unique<array>(std::move(v)));
+    }
+    for (int i = 0; i < 6 + num_lanes; ++i) {
+      outputs[i] = reinterpret_cast<mlx_array *>(owned[i].release());
+    }
+    return true;
+  } catch (const std::exception &e) {
+    std::cerr << "Qwen4 GDN verify batch deferred lanes: " << e.what()
+              << std::endl;
+    return false;
+  }
+#else
+  (void)qkv;
+  (void)z;
+  (void)a;
+  (void)b;
+  (void)conv_w;
+  (void)scale;
+  (void)dt;
+  (void)norm_w;
+  (void)state_ins;
+  (void)conv_in;
+  (void)prev_qkv;
+  (void)prev_k;
+  (void)prev_v;
+  (void)prev_g;
+  (void)prev_beta;
+  (void)row_offsets;
+  (void)prev_row_offsets;
+  (void)prev_masks;
+  (void)conv_in_lane_idx;
   (void)eps;
   (void)tiled_heads;
   return false;

@@ -733,6 +733,7 @@ impl Inner {
         })
     }
     pub fn validate_verify_row(&mut self, row: &ScheduledVerifyRow) -> Result<()> {
+        self.decoder.check_tree_commit_failed(row.seq_id)?;
         if self.mtp.pending.contains_key(&row.seq_id) {
             return Err(Error::from_reason(
                 "Qwen4 verifier transaction already open for sequence",

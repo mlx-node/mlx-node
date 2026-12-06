@@ -856,6 +856,7 @@ impl Decoder {
         Ok(Some(out))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn attention_matrix_for_mlp_with_norm(
         &mut self,
         x: &MxArray,
@@ -864,11 +865,12 @@ impl Decoder {
         cache: &mut LayerCache,
         normalize: bool,
         attn_normed: Option<&MxArray>,
+        pending_ple: Option<&mut ple::PendingPleBatch>,
     ) -> Result<(MxArray, Option<MxArray>, Option<MxArray>)> {
         let base = self.history.len();
         let has_ple = self.config.ple_layer_ids.contains(&(i + 1));
         let x = if has_ple {
-            self.ple_apply(x, tokens, i, cache)?
+            self.ple_apply(x, tokens, i, cache, pending_ple)?
         } else {
             x.clone()
         };
@@ -1140,21 +1142,31 @@ impl Decoder {
 
     /// Whether layer `i`'s prefill MLP should flush a mid-pass async graph barrier.
     ///
-    /// - CUDA direct prefill: every 6 layers to bound transient activation memory.
-    /// - Metal direct identity-ready prefill (`!direct_fill_pass`): relaxed
-    ///   memory-aware cadence (every 20 layers on >= 64 GiB unified memory,
-    ///   every 6 layers on < 64 GiB Macs), skipping the final layer (already
-    ///   flushed at the chunk barrier).
+    /// Always flushes right before a PLE layer (`ple_meta_for(i + 1).is_some()`,
+    /// e.g. Layer 0 before Layer 1 PLE) via non-blocking
+    /// `flush_graph_barrier_with_context` / `async_eval_arrays_with_context` so
+    /// Layer `i` executes on GPU in parallel while `PlePool` decodes Layer
+    /// `i + 1`'s PLE rows.
+    ///
+    /// - CUDA direct prefill: every 6 layers (plus before PLE layers) to bound
+    ///   transient activation memory.
+    /// - Metal direct identity-ready prefill (`!direct_fill_pass`): before PLE
+    ///   layers plus relaxed memory-aware cadence (every 20 layers on >= 64 GiB
+    ///   unified memory, every 6 layers on < 64 GiB Macs), skipping the final
+    ///   layer (already flushed at the chunk barrier).
     /// - Partial-slot / `DirectFill` / non-async prefill: preserves the existing
-    ///   `i = 0, 1, 4, 7, ...` overlap schedule.
+    ///   `i = 0, 1, 4, 7, ...` overlap schedule (plus before any PLE layer).
     fn prefill_should_submit_mlp(&self, i: usize) -> bool {
         if self.cuda_deferred_state() {
-            return (i + 1).is_multiple_of(6);
+            return (i + 1).is_multiple_of(6) || self.ple_meta_for(i + 1).is_some();
         }
         if self.device_routes.is_direct_identity() && !self.weights.direct_fill_pass() {
             let last_layer = i + 1 >= self.config.num_hidden_layers;
             if last_layer {
                 return false;
+            }
+            if self.ple_meta_for(i + 1).is_some() {
+                return true;
             }
             const LARGE_RAM_BYTES: u64 = 64 << 30;
             let cadence = if self
@@ -1169,7 +1181,10 @@ impl Decoder {
             };
             return (i + 1).is_multiple_of(cadence);
         }
-        !self.async_device_prefill() || i == 0 || (i >= 1 && (i - 1).is_multiple_of(3))
+        !self.async_device_prefill()
+            || i == 0
+            || (i >= 1 && (i - 1).is_multiple_of(3))
+            || self.ple_meta_for(i + 1).is_some()
     }
 
     pub(super) fn mlp_matrix_for_attention_next(
@@ -2106,6 +2121,31 @@ mod stage2b1_prefill_moe_tests {
             max_abs_diff(&fused_gu_out, &fused_out),
             0.0,
             "fused gate_up must match separate gate/up bit-for-bit"
+        );
+    }
+
+    #[test]
+    fn direct_identity_prefill_should_submit_before_ple_layer() {
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/qwen4-exp/model.gguf");
+        let store = weights::Store::open_fixture(&path, None).unwrap();
+        let config = gguf::config(&store).unwrap();
+        let ple_layer = config
+            .ple_layer_ids
+            .first()
+            .and_then(|&id| id.checked_sub(1))
+            .expect("fixture has at least one PLE layer");
+        assert!(ple_layer > 0, "fixture PLE layer should have a predecessor");
+        let mut dec = Decoder::new(config, store).unwrap();
+        dec.device_routes = DeviceRouteMode::DirectIdentity;
+        assert!(
+            dec.prefill_should_submit_mlp(ple_layer - 1),
+            "DirectIdentity prefill must submit layer {} before PLE layer {ple_layer}",
+            ple_layer - 1
+        );
+        assert!(
+            !dec.prefill_should_submit_mlp(dec.config.num_hidden_layers - 1),
+            "DirectIdentity prefill must still skip final-layer mid-pass submit"
         );
     }
 }

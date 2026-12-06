@@ -38,6 +38,8 @@ unsafe extern "C-unwind" {
         ndim: usize,
     ) -> *mut mlx_array;
     pub fn mlx_array_from_uint8(data: *const u8, shape: *const i64, ndim: usize) -> *mut mlx_array;
+    pub fn mlx_array_from_bool(data: *const bool, shape: *const i64, ndim: usize)
+    -> *mut mlx_array;
     pub fn mlx_array_from_int8(data: *const i8, shape: *const i64, ndim: usize) -> *mut mlx_array;
     pub fn mlx_array_from_float32(
         data: *const f32,
@@ -648,6 +650,19 @@ unsafe extern "C-unwind" {
         keys: *mut mlx_array,
         values: *mut mlx_array,
         mask: *mut mlx_array,
+        scale: f32,
+        enabled: bool,
+        output: *mut *mut mlx_array,
+    ) -> i32;
+    /// Batched multi-lane (`num_lanes in 1..=8`) DFlash2 tensor-op attention;
+    /// returns token-major `[N, 8, HQ, 128]` BF16 directly on status 1, 0 when
+    /// unsupported, -1 on error.
+    pub fn mlx_dflash2_attention_batched_with_policy(
+        queries: *mut mlx_array,
+        keys: *const *mut mlx_array,
+        values: *const *mut mlx_array,
+        masks: *const *mut mlx_array,
+        num_lanes: i32,
         scale: f32,
         enabled: bool,
         output: *mut *mut mlx_array,
@@ -4932,6 +4947,38 @@ unsafe extern "C" {
         row_offsets: *mut mlx_array,
         prev_row_offsets: *mut mlx_array,
         prev_keep: *mut mlx_array,
+        eps: f64,
+        tiled_heads: bool,
+        outputs: *mut *mut mlx_array,
+    ) -> bool;
+
+    /// Zero-concat multi-lane (`1..=4` lanes) AOT Metal deferred-fold GDN verify
+    /// kernel taking separate per-lane `state_ins[0..num_lanes]`, indirect
+    /// `conv_in_lane_idx[0..num_lanes]`, inline `row_offsets`/`prev_row_offsets`/
+    /// `prev_masks`, and writing `6 + num_lanes` outputs (`out`, `conv_out`,
+    /// `k_tape`, `v_tape`, `g_tape`, `beta_tape`, `state_out_0..state_out_{N-1}`)
+    /// with zero-alloc aliasing for inactive (`prev_masks[l] == 0`) lanes.
+    pub fn mlx_qwen4_gdn_verify_batch_deferred_lanes(
+        qkv: *mut mlx_array,
+        z: *mut mlx_array,
+        a: *mut mlx_array,
+        b: *mut mlx_array,
+        conv_w: *mut mlx_array,
+        scale: *mut mlx_array,
+        dt: *mut mlx_array,
+        norm_w: *mut mlx_array,
+        state_ins: *const *const mlx_array,
+        num_lanes: i32,
+        conv_in: *mut mlx_array,
+        prev_qkv: *mut mlx_array,
+        prev_k: *mut mlx_array,
+        prev_v: *mut mlx_array,
+        prev_g: *mut mlx_array,
+        prev_beta: *mut mlx_array,
+        row_offsets: *const i32,
+        prev_row_offsets: *const i32,
+        prev_masks: *const u32,
+        conv_in_lane_idx: *const u32,
         eps: f64,
         tiled_heads: bool,
         outputs: *mut *mut mlx_array,

@@ -321,7 +321,7 @@ fn check_fail_follow_batch() -> Result<()> {
 /// Flush a draft context's arrays asynchronously via `async_eval` on CUDA and
 /// checked barrier on Metal (avoiding a blocking `context.eval()` stall right
 /// before `propose_with`).
-fn flush_draft_context(context: &DFlash2ContextCache, label: &str) -> Result<()> {
+pub(super) fn flush_draft_context(context: &DFlash2ContextCache, label: &str) -> Result<()> {
     let mut arrays = Vec::new();
     context.collect_arrays(&mut arrays);
     if arrays.is_empty() {
@@ -334,13 +334,11 @@ fn flush_draft_context(context: &DFlash2ContextCache, label: &str) -> Result<()>
     }
 }
 
-/// Brings `context` to `history` from the taps of `passes` (Qwen3.5
-/// `DraftTapSink::chunk`): rows the taps cover inside the ring's reach are
-/// fused once per pass and appended; the rows before them only advance the
-/// context's length. A context whose rows are not `history`'s first rows
-/// starts again from none. Flushes lazily on Metal via checked barrier instead
-/// of blocking CPU on `context.eval()`.
-pub(in super::super) fn follow_history(
+/// Lazy variant of [`follow_history`] that appends fused tap K/V rows into
+/// `context` without flushing so callers (e.g. Metal solo verify tree) can
+/// evaluate `context` + `propose_tree_lattice` + deferred `tree_commit` in one
+/// fused GPU eval.
+pub(super) fn follow_history_lazy(
     draft: &DFlash2Model,
     context: &mut DFlash2ContextCache,
     passes: &[TappedRows],
@@ -380,6 +378,22 @@ pub(in super::super) fn follow_history(
         )));
     }
     context.clear_pre_propose_handles();
+    Ok(())
+}
+
+/// Brings `context` to `history` from the taps of `passes` (Qwen3.5
+/// `DraftTapSink::chunk`): rows the taps cover inside the ring's reach are
+/// fused once per pass and appended; the rows before them only advance the
+/// context's length. A context whose rows are not `history`'s first rows
+/// starts again from none. Flushes lazily on Metal via checked barrier instead
+/// of blocking CPU on `context.eval()`.
+pub(in super::super) fn follow_history(
+    draft: &DFlash2Model,
+    context: &mut DFlash2ContextCache,
+    passes: &[TappedRows],
+    history: &[u32],
+) -> Result<()> {
+    follow_history_lazy(draft, context, passes, history)?;
     flush_draft_context(context, "qwen4::draft::follow")
 }
 
@@ -466,12 +480,17 @@ impl Decoder {
                 }
             }
             if !ple_rows.is_empty() {
-                self.weights
-                    .advise_mmap_rows(super::ple::GGUF_PLE_KEY, &ple_rows);
-                if !self.weights.skips_row_prefetch(super::ple::GGUF_PLE_KEY) {
-                    let _ = self
-                        .weights
-                        .prefetch_table_rows(super::ple::GGUF_PLE_KEY, &ple_rows);
+                if self.weights.can_direct_inline(super::ple::GGUF_PLE_KEY) {
+                    self.weights
+                        .prefetch_ple_async(super::ple::GGUF_PLE_KEY, &ple_rows);
+                } else {
+                    self.weights
+                        .advise_mmap_rows(super::ple::GGUF_PLE_KEY, &ple_rows);
+                    if !self.weights.skips_row_prefetch(super::ple::GGUF_PLE_KEY) {
+                        let _ = self
+                            .weights
+                            .prefetch_table_rows(super::ple::GGUF_PLE_KEY, &ple_rows);
+                    }
                 }
             }
         } else {
@@ -2215,6 +2234,9 @@ impl super::super::Inner {
         params: &ChatParams,
         rng: &mut dyn rand::Rng,
     ) -> Result<DsparkProposal> {
+        self.decoder.check_tree_commit_failed(seq)?;
+        self.decoder
+            .flush_pending_tree_commit("qwen4::draft::propose")?;
         let drafting = self
             .draft
             .as_ref()
@@ -2350,10 +2372,28 @@ impl super::super::Inner {
         &mut self,
         requests: &mut [ScheduledProposalRequest<'_>],
     ) -> Vec<Result<DsparkProposal>> {
+        let pending_owner = self.decoder.pending_tree_commit_owner();
+        if let Err(err) = self
+            .decoder
+            .flush_pending_tree_commit("qwen4::draft::propose_batch")
+        {
+            if let Some(owner_seq) = pending_owner {
+                // Quarantine only the failed owner so healthy lanes in this
+                // wave continue proposing unaffected.
+                crate::array::synchronize();
+                self.decoder.discard_pending_tree_commit();
+                self.decoder.mark_tree_commit_failed(owner_seq, err.reason);
+            } else {
+                return (0..requests.len())
+                    .map(|_| Err(Error::from_reason(err.reason.clone())))
+                    .collect();
+            }
+        }
         if requests.len() <= 1 || self.draft.is_none() {
             return requests
                 .iter_mut()
                 .map(|req| {
+                    self.decoder.check_tree_commit_failed(req.seq_id)?;
                     self.activate_paged_seq(req.seq_id)?;
                     if self.draft.is_some() {
                         self.propose_draft(
@@ -2413,6 +2453,10 @@ impl super::super::Inner {
             Vec::with_capacity(requests.len());
 
         for (idx, req) in requests.iter().enumerate() {
+            if let Err(err) = self.decoder.check_tree_commit_failed(req.seq_id) {
+                results[idx] = Some(Err(err));
+                continue;
+            }
             let (hist_len, tail) = match self.seq_history(req.seq_id) {
                 Some(h) => (h.len(), super::ple::HistoryTail::from_slice(h, need_tail)),
                 None => {
@@ -2468,7 +2512,7 @@ impl super::super::Inner {
         // Keep each lane's `pending_taps` intact until its append + flush
         // succeeds so any `append_batched` or `follow_batch` failure recovers
         // healthy peers cleanly via solo follow + propose.
-        let mut batch_append_ready: Vec<(usize, SeqId, MxArray, Vec<u32>)> = Vec::new();
+        let mut batch_append_ready: Vec<(usize, SeqId, Vec<u32>)> = Vec::new();
         let mut batch_append_ids: std::collections::HashSet<SeqId> =
             std::collections::HashSet::new();
         let mut follow_batch_failed = false;
@@ -2481,6 +2525,7 @@ impl super::super::Inner {
             let decoder_history = self.decoder.history.as_slice();
             let rows = &self.rows;
             let model = Arc::clone(&slot.model);
+            let expected_taps = model.config.target_layers.len();
             for &(idx, seq, _, _, _, _) in &candidates {
                 let Some(history) = seq_history_ref(active_seq, decoder_history, rows, seq) else {
                     continue;
@@ -2495,32 +2540,25 @@ impl super::super::Inner {
                     && lane.context.token_history() == &history[..base]
                     && lane.pending_taps[0].first == base
                     && lane.pending_taps[0].rows().ok() == Some(history.len() - base)
+                    && lane.pending_taps[0].hidden.len() == expected_taps
+                    && expected_taps > 0
                     && !lane.context.will_overwrite_live_slots(history.len() - base)
                     && model
                         .validate_context_for_append(&lane.context, history.len() - base)
                         .is_ok()
                 {
-                    let pass = &lane.pending_taps[0];
-                    if let Ok(fused) = model.fuse_context(&pass.hidden) {
-                        batch_append_ids.insert(seq);
-                        batch_append_ready.push((idx, seq, fused, history[base..].to_vec()));
-                    }
+                    batch_append_ids.insert(seq);
+                    batch_append_ready.push((idx, seq, history[base..].to_vec()));
                 }
             }
             if batch_append_ready.len() >= 2 {
-                let mut extracted: Vec<(
-                    usize,
-                    SeqId,
-                    DraftLane,
-                    MxArray,
-                    Vec<u32>,
-                    DFlash2AppendRollback,
-                )> = Vec::with_capacity(batch_append_ready.len());
-                for (idx, seq, fused, kept_tokens) in batch_append_ready {
+                let mut extracted: Vec<(usize, SeqId, DraftLane, Vec<u32>, DFlash2AppendRollback)> =
+                    Vec::with_capacity(batch_append_ready.len());
+                for (idx, seq, kept_tokens) in batch_append_ready {
                     if let Some(lane) = slot.lanes.remove(&seq) {
                         match lane.context.snapshot_for_append_lazy(kept_tokens.len()) {
                             Ok(rollback) => {
-                                extracted.push((idx, seq, lane, fused, kept_tokens, rollback));
+                                extracted.push((idx, seq, lane, kept_tokens, rollback));
                             }
                             Err(_) => {
                                 // Snapshot failed (e.g. corrupted ring buffer): leave this
@@ -2544,7 +2582,7 @@ impl super::super::Inner {
                     // return every lane untouched and fall back to isolated solo
                     // follow + propose so healthy peers survive.
                     let rollback_refs: Vec<&DFlash2AppendRollback> =
-                        extracted.iter().map(|(_, _, _, _, _, rb)| rb).collect();
+                        extracted.iter().map(|(_, _, _, _, rb)| rb).collect();
                     if DFlash2ContextCache::materialize_append_rollbacks(
                         &rollback_refs,
                         "dflash2::snapshot_for_append_batch",
@@ -2557,16 +2595,17 @@ impl super::super::Inner {
                             slot.lanes.insert(seq, lane);
                         }
                     } else {
-                        let fused_all = MxArray::concatenate_many(
-                            extracted.iter().map(|(_, _, _, f, _, _)| f).collect(),
-                            Some(1),
-                        );
+                        let fused_all = {
+                            let lane_taps: Vec<&[MxArray]> = extracted
+                                .iter()
+                                .map(|(_, _, lane, _, _)| lane.pending_taps[0].hidden.as_slice())
+                                .collect();
+                            model.fuse_context_batched(&lane_taps)
+                        };
                         let batch_res = fused_all.and_then(|fused| {
                             let mut refs: Vec<(&mut DFlash2ContextCache, &[u32])> = extracted
                                 .iter_mut()
-                                .map(|(_, _, lane, _, toks, _)| {
-                                    (&mut lane.context, toks.as_slice())
-                                })
+                                .map(|(_, _, lane, toks, _)| (&mut lane.context, toks.as_slice()))
                                 .collect();
                             DFlash2ContextCache::append_batched(&model, &fused, &mut refs)?;
                             #[cfg(test)]
@@ -2596,7 +2635,7 @@ impl super::super::Inner {
                         });
                         match batch_res {
                             Ok(()) => {
-                                for (_, seq, mut lane, _, _, rollback) in extracted {
+                                for (_, seq, mut lane, _, rollback) in extracted {
                                     let prev_taps = std::mem::take(&mut lane.pending_taps);
                                     lane.pre_propose_rollback = Some((rollback, prev_taps));
                                     lane.context.clear_pre_propose_handles();
@@ -2605,7 +2644,7 @@ impl super::super::Inner {
                             }
                             Err(_) => {
                                 follow_batch_failed = true;
-                                for (idx, seq, mut lane, _, _, rollback) in extracted {
+                                for (idx, seq, mut lane, _, rollback) in extracted {
                                     // Restore every participating lane's pre-append snapshot
                                     // (including any overwritten ring slots when wrapped) while
                                     // keeping `pending_taps` intact so each healthy lane runs a

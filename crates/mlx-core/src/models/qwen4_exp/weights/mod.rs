@@ -28,10 +28,13 @@ use crate::utils::gguf_read::ReadAt;
 pub(super) mod expert_slots;
 mod linear;
 mod lookup;
+#[cfg(unix)]
+mod ple_pool;
 pub(super) mod residency;
 #[cfg(test)]
 mod tests;
 
+pub(super) use lookup::AsyncPleLookup;
 use lookup::{RawRowEntry, WindowBank};
 
 pub const CACHE_BYTES: u64 = 8 << 30;
@@ -880,6 +883,7 @@ impl MappedFile {
 
     /// Issue non-blocking page-aligned `MADV_WILLNEED` hints for byte ranges
     /// `[offset .. offset + len)` so SSD page-ins overlap with GPU compute.
+    #[cfg_attr(all(target_os = "macos", not(test)), allow(dead_code))]
     pub(super) fn advise_willneed(&self, ranges: &[(u64, usize)]) {
         let page = os_page_size();
         let base = self.ptr as usize;
@@ -1038,6 +1042,17 @@ pub struct Store {
     /// tables (`per_layer_token_embd.weight`) for zero-syscall row gathers.
     #[cfg(unix)]
     mapped_files: HashMap<PathBuf, Arc<MappedFile>>,
+    /// Dedicated read-only file descriptors for `pread`-based PLE decode
+    /// (opened with `F_RDAHEAD = 0` on macOS so random row reads never trigger
+    /// speculative sequential readahead).
+    #[cfg(unix)]
+    ple_files: HashMap<PathBuf, Arc<File>>,
+    /// Persistent parallel `pread` + NEON worker pool for async PLE decoding.
+    #[cfg(unix)]
+    ple_pool: Option<Arc<ple_pool::PlePool>>,
+    /// Monotonic generation tag for replaceable background PLE prefetch jobs.
+    #[cfg(unix)]
+    ple_prefetch_gen: u64,
     rows: Option<Fetcher>,
     /// Rows the reader threads or the model thread still have to read;
     /// direct expert fills yield while it is above zero.
@@ -1374,6 +1389,12 @@ impl Store {
             files: HashMap::new(),
             #[cfg(unix)]
             mapped_files: self.mapped_files.clone(),
+            #[cfg(unix)]
+            ple_files: self.ple_files.clone(),
+            #[cfg(unix)]
+            ple_pool: None,
+            #[cfg(unix)]
+            ple_prefetch_gen: 0,
             rows: None,
             rows_pending: Arc::default(),
             row_readers: self.row_readers,
@@ -1411,6 +1432,62 @@ impl Store {
     }
 
     #[cfg(unix)]
+    fn open_ple_file(path: &Path) -> std::io::Result<Arc<File>> {
+        let file = File::open(path)?;
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::unix::io::AsRawFd;
+            // Suppress kernel speculative sequential readahead on random
+            // 18B/34B-block PLE row reads (zero bytes read at open).
+            unsafe {
+                let _ = libc::fcntl(file.as_raw_fd(), libc::F_RDAHEAD, 0);
+            }
+        }
+        Ok(Arc::new(file))
+    }
+
+    #[cfg(unix)]
+    pub(super) fn ple_file_for(&mut self, path: &Path) -> Result<Arc<File>> {
+        if let Some(file) = self.ple_files.get(path) {
+            return Ok(Arc::clone(file));
+        }
+        let file = Self::open_ple_file(path).map_err(err)?;
+        self.ple_files.insert(path.to_path_buf(), Arc::clone(&file));
+        Ok(file)
+    }
+
+    #[cfg(unix)]
+    fn ple_pool(&mut self) -> Result<Arc<ple_pool::PlePool>> {
+        if let Some(pool) = &self.ple_pool {
+            return Ok(Arc::clone(pool));
+        }
+        #[cfg(not(test))]
+        let allow_workers = true;
+        #[cfg(test)]
+        let allow_workers = self.row_readers;
+        let workers = if allow_workers {
+            ple_pool::default_worker_count()
+        } else {
+            0
+        };
+        let pool = match ple_pool::PlePool::new(workers) {
+            Ok(pool) => Arc::new(pool),
+            Err(spawn_err) if workers > 0 => {
+                tracing::warn!(
+                    target: "mlx_core::qwen4_exp",
+                    workers,
+                    error = %spawn_err,
+                    "PLE worker pool spawn failed; falling back to calling-thread inline decode"
+                );
+                Arc::new(ple_pool::PlePool::new(0).map_err(err)?)
+            }
+            Err(spawn_err) => return Err(err(spawn_err)),
+        };
+        self.ple_pool = Some(Arc::clone(&pool));
+        Ok(pool)
+    }
+
+    #[cfg(unix)]
     fn map_ple_files(&mut self) {
         let Some((ple_path, offset, table_len)) =
             self.tensors.get("per_layer_token_embd.weight").map(|t| {
@@ -1429,6 +1506,22 @@ impl Store {
         if ple_path.as_os_str().is_empty() {
             return;
         }
+        if let std::collections::hash_map::Entry::Vacant(entry) =
+            self.ple_files.entry(ple_path.clone())
+        {
+            match Self::open_ple_file(entry.key()) {
+                Ok(file) => {
+                    entry.insert(file);
+                }
+                Err(error) => {
+                    tracing::debug!(
+                        path = %entry.key().display(),
+                        %error,
+                        "Qwen4 dedicated PLE pread descriptor unavailable"
+                    );
+                }
+            }
+        }
         if let std::collections::hash_map::Entry::Vacant(entry) = self.mapped_files.entry(ple_path)
         {
             match MappedFile::open(entry.key()) {
@@ -1446,6 +1539,11 @@ impl Store {
                 }
             }
         }
+    }
+
+    #[cfg(all(test, unix))]
+    pub(in super::super) fn clear_mapped_files_for_test(&mut self) {
+        self.mapped_files.clear();
     }
 
     /// Disable or re-enable MTP expert-bank budgeting, building, and readiness
@@ -1561,6 +1659,12 @@ impl Store {
             files: HashMap::new(),
             #[cfg(unix)]
             mapped_files: HashMap::new(),
+            #[cfg(unix)]
+            ple_files: HashMap::new(),
+            #[cfg(unix)]
+            ple_pool: None,
+            #[cfg(unix)]
+            ple_prefetch_gen: 0,
             rows: None,
             rows_pending: Arc::default(),
             #[cfg(test)]
@@ -2636,6 +2740,11 @@ impl Store {
         shape: Vec<usize>,
         weight: Weight,
     ) {
+        let encoding = if weight.scales.is_some() {
+            Encoding::Gguf(GgufTensorType::Q8_0)
+        } else {
+            Encoding::Safe("F32".to_owned())
+        };
         self.tensors.insert(
             name.to_owned(),
             Tensor {
@@ -2643,7 +2752,7 @@ impl Store {
                 shape,
                 offset: 0,
                 bytes: 0,
-                encoding: Encoding::Gguf(GgufTensorType::Q8_0),
+                encoding,
             },
         );
         self.dense_cache.remove(name);

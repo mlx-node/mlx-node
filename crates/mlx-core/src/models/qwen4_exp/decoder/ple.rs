@@ -18,6 +18,31 @@ pub(super) struct PleLayerMeta {
     pub(super) conv1d: String,
 }
 
+struct PendingPleEntry {
+    layer: usize,
+    window: usize,
+    total_tokens: usize,
+    handle: super::super::weights::AsyncPleLookup,
+}
+
+/// In-flight async PLE lookup handle(s) started before a preceding layer
+/// (typically Layer 0) and joined at each PLE layer (typically Layer 1) to
+/// overlap `pread` + NEON decode with GPU compute.
+pub(super) struct PendingPleBatch {
+    entries: Vec<PendingPleEntry>,
+}
+
+impl PendingPleBatch {
+    #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub(super) fn extend(&mut self, other: Self) {
+        self.entries.extend(other.entries);
+    }
+}
+
 /// Stack-backed tail of at most `ngram_size - 1` tokens (2 tokens for Qwen4) so
 /// PLE prefetch never clones the entire multi-thousand-token `Decoder::history`.
 pub(super) enum HistoryTail {
@@ -208,7 +233,7 @@ impl Decoder {
     }
 
     #[inline]
-    fn ple_meta_for(&self, i: usize) -> Option<&PleLayerMeta> {
+    pub(super) fn ple_meta_for(&self, i: usize) -> Option<&PleLayerMeta> {
         if self.in_mtp() {
             return None;
         }
@@ -464,6 +489,54 @@ impl Decoder {
 
     /// Prefetch PLE rows of `tokens` following `history_tail` (which only needs
     /// the last `ngram_size - 1` tokens of history).
+    /// Collect GGUF PLE row IDs across multiple grouped windows (plus optional
+    /// tail) and submit them in a single `PlePool` prefetch so later windows do
+    /// not cancel earlier windows' read-ahead.
+    pub(super) fn prefetch_ple_rows_grouped(
+        &mut self,
+        windows: &[&[u32]],
+        tail: &[u32],
+    ) -> Result<()> {
+        if self.config.ple_layer_ids.is_empty() || !self.gguf() {
+            return Ok(());
+        }
+        let need = self.config.ngram_size.saturating_sub(1);
+        let per_tok = need * self.config.heads_per_ngram;
+        let total_tokens: usize = windows.iter().map(|w| w.len()).sum::<usize>() + tail.len();
+        if total_tokens == 0 {
+            return Ok(());
+        }
+        let mut rows = Vec::with_capacity(
+            total_tokens
+                .saturating_mul(per_tok)
+                .saturating_mul(self.config.ple_layer_ids.len()),
+        );
+        let mut history = HistoryTail::from_slice(&self.history, need);
+        for &window in windows {
+            for &layer in &self.config.ple_layer_ids {
+                let Some(i) = layer.checked_sub(1) else {
+                    continue;
+                };
+                self.emit_ple_hash_ids_after(i, history.as_slice(), window, |id| {
+                    rows.push(id as usize);
+                })?;
+            }
+            history = HistoryTail::from_concat(history.as_slice(), window, need);
+        }
+        if !tail.is_empty() {
+            for &layer in &self.config.ple_layer_ids {
+                let Some(i) = layer.checked_sub(1) else {
+                    continue;
+                };
+                self.emit_ple_hash_ids_after(i, history.as_slice(), tail, |id| {
+                    rows.push(id as usize);
+                })?;
+            }
+        }
+        self.weights.prefetch_ple_async(GGUF_PLE_KEY, &rows);
+        Ok(())
+    }
+
     pub(super) fn prefetch_ple_rows_after_tail(
         &mut self,
         history_tail: &[u32],
@@ -473,7 +546,8 @@ impl Decoder {
             return Ok(());
         }
         if self.gguf() {
-            if self.weights.skips_row_prefetch(GGUF_PLE_KEY) {
+            let direct_inline = self.weights.can_direct_inline(GGUF_PLE_KEY);
+            if !direct_inline && self.weights.skips_row_prefetch(GGUF_PLE_KEY) {
                 return Ok(());
             }
             let per_tok = self.config.ngram_size.saturating_sub(1) * self.config.heads_per_ngram;
@@ -494,6 +568,11 @@ impl Decoder {
                         len += 1;
                     })?;
                 }
+                if direct_inline {
+                    self.weights
+                        .prefetch_ple_async(GGUF_PLE_KEY, &stack_rows[..len]);
+                    return Ok(());
+                }
                 return self
                     .weights
                     .prefetch_table_rows(GGUF_PLE_KEY, &stack_rows[..len]);
@@ -506,6 +585,10 @@ impl Decoder {
                 self.emit_ple_hash_ids_after(i, history_tail, tokens, |id| {
                     rows.push(id as usize);
                 })?;
+            }
+            if direct_inline {
+                self.weights.prefetch_ple_async(GGUF_PLE_KEY, &rows);
+                return Ok(());
             }
             return self.weights.prefetch_table_rows(GGUF_PLE_KEY, &rows);
         }
@@ -655,16 +738,35 @@ impl Decoder {
         self.weights.prefetch_rows(&keys)
     }
 
+    /// Consume an in-flight async PLE lookup for `(i, 0)` when armed, falling
+    /// back seamlessly to synchronous [`Self::ple_embeddings`] when `None` or
+    /// absent (safetensors / non-GGUF / F32 / resident bank).
+    pub(super) fn ple_embeddings_or_pending(
+        &mut self,
+        tokens: &[u32],
+        i: usize,
+        dtype: DType,
+        pending_ple: Option<&mut PendingPleBatch>,
+    ) -> Result<MxArray> {
+        if let Some(pending) = pending_ple
+            && let Some(emb) = self.finish_async_ple_entry(pending, i, 0, dtype)?
+        {
+            return Ok(emb);
+        }
+        self.ple_embeddings(tokens, i, dtype)
+    }
+
     /// Compute PLE delta and add to `x` (`x + ple`), fusing the residual add into
     /// `ple_gate_conv_cuda` on CUDA when eligible.
-    pub(in super::super) fn ple_apply(
+    pub(super) fn ple_apply(
         &mut self,
         x: &MxArray,
         tokens: &[u32],
         i: usize,
         cache: &mut LayerCache,
+        pending_ple: Option<&mut PendingPleBatch>,
     ) -> Result<MxArray> {
-        let embeddings = self.ple_embeddings(tokens, i, x.dtype()?)?;
+        let embeddings = self.ple_embeddings_or_pending(tokens, i, x.dtype()?, pending_ple)?;
         let (key, value) = self.ple_projections(&embeddings, i)?;
         self.ple_mix_with_residual(x, &key, &value, i, cache, true)
     }
@@ -755,6 +857,224 @@ impl Decoder {
         self.ple_embeddings_for_ids(&ids, total_tokens as i64, i, dtype)
     }
 
+    /// Start async parallel `pread` + NEON PLE decoding ONCE before Layer 0 for
+    /// all `(history, tokens)` lanes so I/O + decoding overlaps with Layer 0 GPU
+    /// execution and joins at Layer 1 via [`Self::finish_async_ple`].
+    ///
+    /// Returns `Ok(None)` for safetensors, resident banks, or non-Unix builds so
+    /// callers fall back cleanly to synchronous `ple_embeddings_lanes`.
+    pub(super) fn begin_async_ple_lanes(
+        &mut self,
+        lanes: &[(&[u32], &[u32])],
+    ) -> Result<Option<PendingPleBatch>> {
+        if self.config.ple_layer_ids.is_empty()
+            || lanes.is_empty()
+            || !self.gguf()
+            || !self.weights.can_direct_inline(GGUF_PLE_KEY)
+        {
+            return Ok(None);
+        }
+        let total_tokens: usize = lanes.iter().map(|(_, toks)| toks.len()).sum();
+        if total_tokens == 0 {
+            return Ok(None);
+        }
+        let per_tok = self.config.ngram_size.saturating_sub(1) * self.config.heads_per_ngram;
+        let total = total_tokens.saturating_mul(per_tok);
+        let ple_layers = self.config.ple_layer_ids.len();
+        let mut entries = Vec::with_capacity(ple_layers);
+        for idx in 0..ple_layers {
+            let Some(i) = self.config.ple_layer_ids[idx].checked_sub(1) else {
+                continue;
+            };
+            let handle = if total <= 256 {
+                let mut stack_rows = [0usize; 256];
+                let mut len = 0usize;
+                for &(history, tokens) in lanes {
+                    self.emit_ple_hash_ids_after(i, history, tokens, |id| {
+                        stack_rows[len] = id as usize;
+                        len += 1;
+                    })?;
+                }
+                self.weights
+                    .begin_async_ple_lookup(GGUF_PLE_KEY, &stack_rows[..len])?
+            } else {
+                let mut rows = Vec::with_capacity(total);
+                for &(history, tokens) in lanes {
+                    self.emit_ple_hash_ids_after(i, history, tokens, |id| {
+                        rows.push(id as usize);
+                    })?;
+                }
+                self.weights.begin_async_ple_lookup(GGUF_PLE_KEY, &rows)?
+            };
+            if let Some(handle) = handle {
+                entries.push(PendingPleEntry {
+                    layer: i,
+                    window: 0,
+                    total_tokens,
+                    handle,
+                });
+            }
+        }
+        Ok((!entries.is_empty()).then_some(PendingPleBatch { entries }))
+    }
+
+    /// Start async parallel `pread` + NEON PLE decoding for the given 0-based
+    /// `ple_layers` over single-window prefill `tokens` continuing
+    /// `&self.history`, so I/O + decoding overlaps with the preceding layer's
+    /// GPU prefill compute and joins via [`Self::ple_embeddings_or_pending`]
+    /// or [`Self::finish_async_ple`].
+    ///
+    /// Callers should arm only the next upcoming PLE layer (typically `&[1]`
+    /// before Layer 0, or `&[p]` before Layer `p - 1`) so peak RAM stays
+    /// bounded to one PLE batch at a time. Returns `Ok(None)` for safetensors,
+    /// non-GGUF, F32/BF16 tables, resident banks, or non-Unix builds.
+    pub(super) fn begin_async_ple_prefill(
+        &mut self,
+        ple_layers: &[usize],
+        tokens: &[u32],
+    ) -> Result<Option<PendingPleBatch>> {
+        if ple_layers.is_empty()
+            || tokens.is_empty()
+            || !self.gguf()
+            || !self.weights.can_direct_inline(GGUF_PLE_KEY)
+        {
+            return Ok(None);
+        }
+        let per_tok = self.config.ngram_size.saturating_sub(1) * self.config.heads_per_ngram;
+        let total = tokens.len().saturating_mul(per_tok);
+        if total == 0 {
+            return Ok(None);
+        }
+        let mut entries = Vec::with_capacity(ple_layers.len());
+        for &layer in ple_layers {
+            if self.ple_meta_for(layer).is_none() {
+                continue;
+            }
+            let handle = if total <= 256 {
+                let mut stack_rows = [0usize; 256];
+                let mut len = 0usize;
+                self.emit_ple_hash_ids_after(layer, &self.history, tokens, |id| {
+                    stack_rows[len] = id as usize;
+                    len += 1;
+                })?;
+                self.weights
+                    .begin_async_ple_lookup(GGUF_PLE_KEY, &stack_rows[..len])?
+            } else {
+                let mut rows = Vec::with_capacity(total);
+                self.emit_ple_hash_ids_after(layer, &self.history, tokens, |id| {
+                    rows.push(id as usize);
+                })?;
+                self.weights.begin_async_ple_lookup(GGUF_PLE_KEY, &rows)?
+            };
+            if let Some(handle) = handle {
+                entries.push(PendingPleEntry {
+                    layer,
+                    window: 0,
+                    total_tokens: tokens.len(),
+                    handle,
+                });
+            }
+        }
+        Ok((!entries.is_empty()).then_some(PendingPleBatch { entries }))
+    }
+
+    /// Start async parallel `pread` + NEON PLE decoding ONCE before Layer 0 for
+    /// a verify tree `(tokens, parent)` so I/O + decoding overlaps with Layer 0
+    /// GPU execution and joins at Layer 1 via [`Self::finish_async_ple`].
+    pub(super) fn begin_async_ple_tree(
+        &mut self,
+        tokens: &[u32],
+        parent: &[i32],
+    ) -> Result<Option<PendingPleBatch>> {
+        if self.config.ple_layer_ids.is_empty()
+            || tokens.is_empty()
+            || !self.gguf()
+            || !self.weights.can_direct_inline(GGUF_PLE_KEY)
+        {
+            return Ok(None);
+        }
+        let per_tok = self.config.ngram_size.saturating_sub(1) * self.config.heads_per_ngram;
+        let total = tokens.len().saturating_mul(per_tok);
+        let ple_layers = self.config.ple_layer_ids.len();
+        let mut entries = Vec::with_capacity(ple_layers);
+        for idx in 0..ple_layers {
+            let Some(i) = self.config.ple_layer_ids[idx].checked_sub(1) else {
+                continue;
+            };
+            let handle = if total <= 256 {
+                let mut stack_rows = [0usize; 256];
+                let mut len = 0usize;
+                self.emit_ple_hash_ids_tree(i, &self.history, tokens, parent, |id| {
+                    stack_rows[len] = id as usize;
+                    len += 1;
+                })?;
+                self.weights
+                    .begin_async_ple_lookup(GGUF_PLE_KEY, &stack_rows[..len])?
+            } else {
+                let mut rows = Vec::with_capacity(total);
+                self.emit_ple_hash_ids_tree(i, &self.history, tokens, parent, |id| {
+                    rows.push(id as usize);
+                })?;
+                self.weights.begin_async_ple_lookup(GGUF_PLE_KEY, &rows)?
+            };
+            if let Some(handle) = handle {
+                entries.push(PendingPleEntry {
+                    layer: i,
+                    window: 0,
+                    total_tokens: tokens.len(),
+                    handle,
+                });
+            }
+        }
+        Ok((!entries.is_empty()).then_some(PendingPleBatch { entries }))
+    }
+
+    fn finish_async_ple_entry(
+        &mut self,
+        pending: &mut PendingPleBatch,
+        layer: usize,
+        window: usize,
+        dtype: DType,
+    ) -> Result<Option<MxArray>> {
+        let Some(pos) = pending
+            .entries
+            .iter()
+            .position(|entry| entry.layer == layer && entry.window == window)
+        else {
+            return Ok(None);
+        };
+        let entry = pending.entries.swap_remove(pos);
+        let emb = self.weights.finish_async_ple_lookup(entry.handle)?;
+        let reshaped = emb.reshape(&[
+            1,
+            entry.total_tokens as i64,
+            self.config.ple_embed_dim as i64,
+        ])?;
+        if reshaped.dtype()? == dtype {
+            Ok(Some(reshaped))
+        } else {
+            reshaped.astype(dtype).map(Some)
+        }
+    }
+
+    /// Join an in-flight async PLE lookup for layer `layer` (skipping `.astype`
+    /// when already `dtype`), returning `Ok(None)` if no async lookup was armed.
+    pub(super) fn finish_async_ple(
+        &mut self,
+        batch: &mut Option<PendingPleBatch>,
+        layer: usize,
+        dtype: DType,
+    ) -> Result<Option<MxArray>> {
+        let Some(pending) = batch.as_mut() else {
+            return Ok(None);
+        };
+        let out = self.finish_async_ple_entry(pending, layer, 0, dtype)?;
+        if pending.entries.is_empty() {
+            *batch = None;
+        }
+        Ok(out)
+    }
+
     /// Tree-aware `[1, T, ple_embed_dim]` PLE embeddings for `tokens`/`parent`.
     pub(super) fn ple_embeddings_tree(
         &mut self,
@@ -769,11 +1089,16 @@ impl Decoder {
             self.emit_ple_hash_ids_tree(i, &self.history, tokens, parent, |id| {
                 rows.push(id as usize);
             })?;
-            return self
-                .weights
-                .lookup_rows(GGUF_PLE_KEY, &rows)?
-                .reshape(&[1, tokens.len() as i64, self.config.ple_embed_dim as i64])?
-                .astype(dtype);
+            let reshaped = self.weights.lookup_rows(GGUF_PLE_KEY, &rows)?.reshape(&[
+                1,
+                tokens.len() as i64,
+                self.config.ple_embed_dim as i64,
+            ])?;
+            return if reshaped.dtype()? == dtype {
+                Ok(reshaped)
+            } else {
+                reshaped.astype(dtype)
+            };
         }
         let ids = self.ple_hash_ids_tree(i, &self.history, tokens, parent)?;
         self.ple_embeddings_for_ids(&ids, tokens.len() as i64, i, dtype)
@@ -791,11 +1116,15 @@ impl Decoder {
             // Single GGUF PLE table: pass `&[usize]` straight to deduplicated
             // lookup without allocating `16 * M` owned Strings or a BTreeMap.
             let rows: Vec<usize> = ids.iter().map(|&id| id as usize).collect();
-            return self
-                .weights
-                .lookup_rows(GGUF_PLE_KEY, &rows)?
-                .reshape(&[1, t, ple_embed_dim])?
-                .astype(dtype);
+            let reshaped =
+                self.weights
+                    .lookup_rows(GGUF_PLE_KEY, &rows)?
+                    .reshape(&[1, t, ple_embed_dim])?;
+            return if reshaped.dtype()? == dtype {
+                Ok(reshaped)
+            } else {
+                reshaped.astype(dtype)
+            };
         }
         let mut groups: std::collections::BTreeMap<String, (Vec<usize>, Vec<usize>)> =
             Default::default();
@@ -1436,6 +1765,242 @@ mod stage1d_ple_tests {
                             "{label}/{case_name} F32 bits must match per-lane ple_embeddings"
                         );
                     }
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn begin_async_ple_prefill_matches_sync_ple_embeddings_bit_for_bit() {
+        use crate::utils::gguf::GgufTensorType;
+
+        let dir = std::env::temp_dir().join(format!(
+            "mlx-qwen4-async-ple-prefill-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+
+        const WIDTH: usize = 128;
+        const NGRAM: usize = 3;
+        const HEADS: usize = 4;
+        const HEAD_COUNT: usize = (NGRAM - 1) * HEADS;
+        const ROWS_PER_HEAD: usize = 64;
+        const TOTAL_ROWS: usize = HEAD_COUNT * ROWS_PER_HEAD;
+        let multipliers = [31u64, 131, 1313];
+        let sizes = [ROWS_PER_HEAD as u64; HEAD_COUNT];
+        let offsets: Vec<u64> = (0..HEAD_COUNT)
+            .map(|h| (h * ROWS_PER_HEAD) as u64)
+            .collect();
+
+        let fixture_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/qwen4-exp/model.gguf");
+        let base_store = Store::open_fixture(&fixture_path, None).unwrap();
+        let base_config = super::super::super::gguf::config(&base_store).unwrap();
+
+        let history: Vec<u32> = vec![17, 42, 99, 7, 13];
+        let tokens: Vec<u32> = (0..80).map(|k| ((k * 19 + 5) % 240 + 3) as u32).collect();
+
+        for (tag, gguf_ty, blk_bytes) in [
+            ("q8_0", GgufTensorType::Q8_0, 34usize),
+            ("iq4_nl", GgufTensorType::IQ4NL, 18usize),
+        ] {
+            let gguf_path = dir.join(format!("ple_prefill_{tag}.gguf"));
+            let row_bytes = (WIDTH / 32) * blk_bytes;
+            let mut b = Vec::new();
+            let push_str = |buf: &mut Vec<u8>, s: &str| {
+                buf.extend((s.len() as u64).to_le_bytes());
+                buf.extend(s.as_bytes());
+            };
+            let push_u64_arr = |buf: &mut Vec<u8>, key: &str, vals: &[u64]| {
+                push_str(buf, key);
+                buf.extend(9u32.to_le_bytes()); // ARRAY
+                buf.extend(10u32.to_le_bytes()); // UINT64
+                buf.extend((vals.len() as u64).to_le_bytes());
+                for &v in vals {
+                    buf.extend(v.to_le_bytes());
+                }
+            };
+            b.extend(b"GGUF");
+            b.extend(3u32.to_le_bytes());
+            b.extend(1u64.to_le_bytes()); // 1 tensor
+            b.extend(4u64.to_le_bytes()); // 4 metadata kv pairs
+            push_str(&mut b, "general.architecture");
+            b.extend(8u32.to_le_bytes());
+            push_str(&mut b, "qwen4exp");
+            push_u64_arr(&mut b, "qwen4exp.ple.layer_multipliers", &multipliers);
+            push_u64_arr(&mut b, "qwen4exp.ple.head_vocab_sizes", &sizes);
+            push_u64_arr(&mut b, "qwen4exp.ple.head_offsets", &offsets);
+
+            push_str(&mut b, GGUF_PLE_KEY);
+            b.extend(2u32.to_le_bytes());
+            b.extend((WIDTH as u64).to_le_bytes());
+            b.extend((TOTAL_ROWS as u64).to_le_bytes());
+            b.extend((gguf_ty as u32).to_le_bytes());
+            b.extend(0u64.to_le_bytes());
+            let pad = (32 - (b.len() % 32)) % 32;
+            b.resize(b.len() + pad, 0);
+
+            let mut raw = vec![0u8; TOTAL_ROWS * row_bytes];
+            for r in 0..TOTAL_ROWS {
+                for blk in 0..(WIDTH / 32) {
+                    let off = r * row_bytes + blk * blk_bytes;
+                    let d = half::f16::from_f32(((r * 11 + blk * 5) % 29) as f32 * 0.03 - 0.4);
+                    raw[off..off + 2].copy_from_slice(&d.to_le_bytes());
+                    for j in 2..blk_bytes {
+                        raw[off + j] = ((r * 31 + blk * 17 + j * 13 + 3) & 0xFF) as u8;
+                    }
+                }
+            }
+            b.extend(&raw);
+            std::fs::write(&gguf_path, &b).unwrap();
+
+            let make_decoder = |enable_workers: bool, clear_mmap: bool| -> Decoder {
+                let mut dec = Decoder::new(
+                    base_config.clone(),
+                    Store::open_fixture(&fixture_path, None).unwrap(),
+                )
+                .unwrap();
+                let mut synth_store = Store::open_fixture(&gguf_path, Some(&dir)).unwrap();
+                synth_store.row_readers = enable_workers;
+                if clear_mmap {
+                    synth_store.clear_mapped_files_for_test();
+                }
+                let mut cfg = base_config.clone();
+                cfg.ngram_size = NGRAM;
+                cfg.heads_per_ngram = HEADS;
+                cfg.ple_embed_dim = HEAD_COUNT * WIDTH;
+                cfg.ple_layer_ids = vec![2];
+                cfg.vocab_size = 256;
+                cfg.eos_token_id = 2;
+                dec.config = std::sync::Arc::new(cfg);
+                dec.weights = synth_store;
+                dec.init_ple_meta().unwrap();
+                dec.history = history.clone();
+                dec
+            };
+
+            let mut async_dec = make_decoder(true, false);
+            let mut sync_inline_dec = make_decoder(false, false);
+            let mut sync_gpu_dec = make_decoder(false, true);
+            assert!(
+                async_dec.weights.can_direct_inline(GGUF_PLE_KEY),
+                "{tag}: async decoder must use PlePool direct inline path"
+            );
+            assert!(
+                !sync_gpu_dec.weights.can_direct_inline(GGUF_PLE_KEY),
+                "{tag}: sync decoder with cleared mmap must use classic fallback"
+            );
+            assert!(
+                sync_gpu_dec
+                    .begin_async_ple_prefill(&[1], &tokens)
+                    .unwrap()
+                    .is_none(),
+                "{tag}: non-inline decoder must decline begin_async_ple_prefill"
+            );
+
+            let bf16_ulp_diff = |a: u16, b: u16| -> u32 {
+                if (a & 0x7fff) == 0 && (b & 0x7fff) == 0 {
+                    return 0;
+                }
+                let ordered = |bits: u16| -> i32 {
+                    let mag = (bits & 0x7fff) as i32;
+                    if (bits & 0x8000) != 0 { -mag } else { mag }
+                };
+                ordered(a).abs_diff(ordered(b))
+            };
+
+            for dtype in [DType::BFloat16, DType::Float32] {
+                let want_inline = sync_inline_dec.ple_embeddings(&tokens, 1, dtype).unwrap();
+                let want_gpu = sync_gpu_dec.ple_embeddings(&tokens, 1, dtype).unwrap();
+
+                // 1. Direct `begin_async_ple_prefill` + `finish_async_ple`.
+                let mut batch = async_dec
+                    .begin_async_ple_prefill(&[1], &tokens)
+                    .unwrap()
+                    .expect("direct inline decoder must arm async PLE prefill");
+                let mut batch_opt = Some(batch);
+                let got_finish = async_dec
+                    .finish_async_ple(&mut batch_opt, 1, dtype)
+                    .unwrap()
+                    .expect("finish_async_ple must consume armed layer 1");
+                assert!(batch_opt.is_none(), "{tag}: batch clears once consumed");
+
+                // 2. `ple_embeddings_or_pending` path (used by `ple_apply`).
+                batch = async_dec
+                    .begin_async_ple_prefill(&[1], &tokens)
+                    .unwrap()
+                    .expect("direct inline decoder must arm async PLE prefill");
+                let got_or_pending = async_dec
+                    .ple_embeddings_or_pending(&tokens, 1, dtype, Some(&mut batch))
+                    .unwrap();
+                assert!(batch.is_empty(), "{tag}: batch entry must be consumed");
+
+                // 3. Fallback when `pending_ple` is `None` (cleared mmap / non-inline path).
+                let got_fallback = sync_gpu_dec
+                    .ple_embeddings_or_pending(&tokens, 1, dtype, None)
+                    .unwrap();
+
+                for (case_label, got, want) in [
+                    ("finish_async_ple", &got_finish, &want_inline),
+                    ("ple_embeddings_or_pending", &got_or_pending, &want_inline),
+                    ("fallback_none", &got_fallback, &want_gpu),
+                ] {
+                    assert_eq!(got.dtype().unwrap(), dtype, "{tag}/{case_label} dtype");
+                    assert_eq!(
+                        got.shape().unwrap().as_ref(),
+                        want.shape().unwrap().as_ref(),
+                        "{tag}/{case_label} shape"
+                    );
+                    if dtype == DType::BFloat16 {
+                        assert_eq!(
+                            got.to_uint16_native().unwrap(),
+                            want.to_uint16_native().unwrap(),
+                            "{tag}/{case_label}: 0-ULP BF16 parity mismatch"
+                        );
+                    } else {
+                        let got_bits: Vec<u32> = got
+                            .to_float32()
+                            .unwrap()
+                            .iter()
+                            .map(|v| v.to_bits())
+                            .collect();
+                        let want_bits: Vec<u32> = want
+                            .to_float32()
+                            .unwrap()
+                            .iter()
+                            .map(|v| v.to_bits())
+                            .collect();
+                        assert_eq!(
+                            got_bits, want_bits,
+                            "{tag}/{case_label}: 0-ULP F32 parity mismatch"
+                        );
+                    }
+                }
+
+                // Cross-check async PlePool decode against `mapped_files.clear()` GPU
+                // `mlx_dequantize`: 0-ULP exact for IQ4_NL, <= 1 BF16 ULP for affine-repacked Q8_0.
+                if dtype == DType::BFloat16 {
+                    let got_u16 = got_finish.to_uint16_native().unwrap();
+                    let gpu_u16 = want_gpu.to_uint16_native().unwrap();
+                    let max_ulp = got_u16
+                        .iter()
+                        .zip(gpu_u16.iter())
+                        .map(|(&a, &b)| bf16_ulp_diff(a, b))
+                        .max()
+                        .unwrap_or(0);
+                    let limit = if tag == "iq4_nl" { 0 } else { 1 };
+                    assert!(
+                        max_ulp <= limit,
+                        "{tag}: async PLE drifted {max_ulp} BF16 ULPs from cleared-mmap GPU dequantize (limit {limit})"
+                    );
                 }
             }
         }
