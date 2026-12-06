@@ -26,6 +26,18 @@ fn window_bytes(decoder: &decoder::Decoder, from: usize) -> u64 {
         .sum()
 }
 
+/// A decoder over the direct fixture at `path` with a streamed store of
+/// `capacity` slots per layer.
+fn streamed_store(path: &Path, config: &config::Config, capacity: usize) -> decoder::Decoder {
+    let store = weights::Store::open_fixture(path, None).unwrap();
+    let mut decoder = decoder::Decoder::new(config.clone(), store).unwrap();
+    decoder.weights.stream_fixture_store(capacity).unwrap();
+    decoder.register_cache_limit();
+    decoder.weights.publish_live();
+    decoder.residency_changed();
+    decoder
+}
+
 /// On a streamed store of 3 slots per layer (4 experts, top 2), a lease
 /// with two misses is one slot fill that takes time, reads two experts and
 /// counts the 16 KiB pages it read as fill bytes (more than the wanted
@@ -43,12 +55,7 @@ fn fill_counters_follow_a_lease() {
     let temp = Temp::new();
     let path = temp.0.join("direct.gguf");
     let config = write_direct_gguf_fixture(&path);
-    let store = weights::Store::open_fixture(&path, None).unwrap();
-    let mut decoder = decoder::Decoder::new(config.clone(), store).unwrap();
-    decoder.weights.stream_fixture_store(3).unwrap();
-    decoder.register_cache_limit();
-    decoder.weights.publish_live();
-    decoder.residency_changed();
+    let mut decoder = streamed_store(&path, &config, 3);
     let live = Arc::clone(&decoder.weights.live);
     let load = records(&live);
     assert_eq!(
@@ -156,12 +163,7 @@ fn a_store_that_can_miss_tries_no_tentative_prefill() {
     let (layers, experts) = (config.num_hidden_layers, config.num_experts);
     assert_eq!(experts, 4);
     for capacity in [3, 4] {
-        let store = weights::Store::open_fixture(&path, None).unwrap();
-        let mut decoder = decoder::Decoder::new(config.clone(), store).unwrap();
-        decoder.weights.stream_fixture_store(capacity).unwrap();
-        decoder.register_cache_limit();
-        decoder.weights.publish_live();
-        decoder.residency_changed();
+        let mut decoder = streamed_store(&path, &config, capacity);
         decoder.weights.begin_turn().unwrap();
         let store = &mut decoder.weights;
         assert!(!store.plan.direct);
@@ -337,46 +339,7 @@ fn rule_lease(book: &mut (Vec<Option<u32>>, Vec<u64>, u64), ids: &[u32]) -> usiz
 /// The rows of every occupied slot of every layer's banks are the same bits
 /// in `a` and `b` (the slots hold the same experts).
 fn assert_same_slot_banks(a: &decoder::Decoder, b: &decoder::Decoder, what: &str) {
-    for layer in 0..a.config.num_hidden_layers {
-        let occupants = a.weights.slot_occupants(layer);
-        assert_eq!(
-            occupants,
-            b.weights.slot_occupants(layer),
-            "{what}: layer {layer} occupants"
-        );
-        let Some(occupants) = occupants else {
-            continue;
-        };
-        let (x, y) = (
-            a.weights.slot_banks(layer).unwrap(),
-            b.weights.slot_banks(layer).unwrap(),
-        );
-        for part in 0..3 {
-            let arrays = [
-                (Some(&x[part].values), Some(&y[part].values)),
-                (x[part].scales.as_ref(), y[part].scales.as_ref()),
-                (x[part].biases.as_ref(), y[part].biases.as_ref()),
-            ];
-            for (plane, (x, y)) in arrays.into_iter().enumerate() {
-                let (Some(x), Some(y)) = (x, y) else {
-                    assert!(
-                        x.is_none() && y.is_none(),
-                        "{what}: layer {layer} part {part}"
-                    );
-                    continue;
-                };
-                let rows = x.shape().unwrap()[0] / occupants.len() as i64;
-                for (slot, _) in occupants.iter().enumerate().filter(|(_, e)| e.is_some()) {
-                    let (lo, hi) = (slot as i64 * rows, (slot as i64 + 1) * rows);
-                    assert_same_bits(
-                        &x.slice_axis(0, lo, hi).unwrap(),
-                        &y.slice_axis(0, lo, hi).unwrap(),
-                        &format!("{what}: layer {layer} part {part} plane {plane} slot {slot}"),
-                    );
-                }
-            }
-        }
-    }
+    assert_same_slot_bank_snapshots(&snapshot_slot_banks(a), &snapshot_slot_banks(b), what);
 }
 
 /// Prefill a 32-row window and a 12-row tail (two chunks so recovery is
@@ -694,12 +657,7 @@ fn streamed_direct_decoder(
     width: usize,
     tokens: usize,
 ) -> decoder::Decoder {
-    let store = weights::Store::open_fixture(path, None).unwrap();
-    let mut decoder = decoder::Decoder::new(config.clone(), store).unwrap();
-    decoder.weights.stream_fixture_store(capacity).unwrap();
-    decoder.register_cache_limit();
-    decoder.weights.publish_live();
-    decoder.residency_changed();
+    let mut decoder = streamed_store(path, config, capacity);
     decoder.weights.begin_turn().unwrap();
     decoder.prefill_window_pin = Some(width);
     decoder.prefill_chunk_size = width;
@@ -2301,6 +2259,19 @@ fn compact_f32_embedding_gguf_stays_on_ordinary_prefill_with_ready_expert_banks(
         }
     }
     let mut rng = SplitMix(0xF32E_0001);
+    let q8_0 = |rows: usize, cols: usize, rng: &mut SplitMix| -> Vec<u8> {
+        let bound = 1.0 / (cols as f32).sqrt();
+        let mut out = Vec::new();
+        for _ in 0..rows {
+            for _ in 0..cols / 32 {
+                out.extend(half::f16::from_f32(bound / 127.0).to_bits().to_le_bytes());
+                for _ in 0..32 {
+                    out.push(((rng.next() % 255) as i32 - 127) as i8 as u8);
+                }
+            }
+        }
+        out
+    };
 
     let mut tensors: Vec<(String, Vec<u64>, GgufTensorType, Vec<u8>)> = Vec::new();
     for tensor in &source.tensors {
@@ -2345,41 +2316,20 @@ fn compact_f32_embedding_gguf_stays_on_ordinary_prefill_with_ready_expert_banks(
             }
             (vec![experts, width, h], GgufTensorType::Q4K, out)
         } else if local == "ffn_down_exps.weight" {
-            let mut out = Vec::new();
-            let bound = 1.0 / (width as f32).sqrt();
-            for _ in 0..(experts * h) {
-                for _ in 0..(width / 32) {
-                    out.extend(half::f16::from_f32(bound / 127.0).to_bits().to_le_bytes());
-                    for _ in 0..32 {
-                        out.push(((rng.next() % 255) as i32 - 127) as i8 as u8);
-                    }
-                }
-            }
+            let out = q8_0(experts * h, width, &mut rng);
             (vec![experts, h, width], GgufTensorType::Q8_0, out)
         } else if local == "ffn_gate_shexp.weight" || local == "ffn_up_shexp.weight" {
-            let mut out = Vec::new();
-            let bound = 1.0 / (h as f32).sqrt();
-            for _ in 0..shared {
-                for _ in 0..(h / 32) {
-                    out.extend(half::f16::from_f32(bound / 127.0).to_bits().to_le_bytes());
-                    for _ in 0..32 {
-                        out.push(((rng.next() % 255) as i32 - 127) as i8 as u8);
-                    }
-                }
-            }
-            (vec![shared, h], GgufTensorType::Q8_0, out)
+            (
+                vec![shared, h],
+                GgufTensorType::Q8_0,
+                q8_0(shared, h, &mut rng),
+            )
         } else if local == "ffn_down_shexp.weight" {
-            let mut out = Vec::new();
-            let bound = 1.0 / (shared as f32).sqrt();
-            for _ in 0..h {
-                for _ in 0..(shared / 32) {
-                    out.extend(half::f16::from_f32(bound / 127.0).to_bits().to_le_bytes());
-                    for _ in 0..32 {
-                        out.push(((rng.next() % 255) as i32 - 127) as i8 as u8);
-                    }
-                }
-            }
-            (vec![h, shared], GgufTensorType::Q8_0, out)
+            (
+                vec![h, shared],
+                GgufTensorType::Q8_0,
+                q8_0(h, shared, &mut rng),
+            )
         } else if local == "token_embd.weight" {
             // F32 token embedding: produces Float32 activations (`!embedding_is_bf16()`).
             let shape = vec![tiny[0], h];

@@ -162,30 +162,6 @@ fn a_follow_up_turn_resumes_at_the_stored_state_and_matches_a_cold_turn() {
     }
 }
 
-/// A prompt that leaves the stored lineage resumes at the last state before
-/// the difference, and equals cold there; one that leaves it before every
-/// state is cold.
-/// Mutation: the lookup takes the deepest state of any lineage → red (96
-/// cached).
-#[test]
-fn a_prompt_that_differs_inside_the_prefix_resumes_at_the_last_state_before_it() {
-    let _host = memory::scoped_fixture_host();
-    let mut inner = reuse_inner();
-    let a = prompt(100, 1);
-    turn(&mut inner, 1, &a);
-    finish(&mut inner);
-    let b = fork(&a, 80, 110, 3);
-    let (cached, logits) = turn(&mut inner, 2, &b);
-    assert_eq!(cached, 64);
-    let steps = greedy(&mut inner, &logits, 8);
-    let (want_logits, want_steps) = cold(&b);
-    assert_eq!(logits, want_logits);
-    assert_eq!(steps, want_steps);
-    finish(&mut inner);
-    let c = fork(&a, 50, 110, 4);
-    assert_eq!(turn(&mut inner, 3, &c).0, 0);
-}
-
 /// A cancel that lands after the pass ending at 96 fails the prefill in
 /// that pass's draft history, before the point there is published: the
 /// state at 64 stays, none sits above it, the getter names the missed
@@ -807,6 +783,8 @@ fn the_turn_result_reports_the_reused_rows() {
 /// release, preemption, and the next prime of the same sequence. A use left
 /// behind would keep a state from ever giving way to memory.
 /// Mutation: the scheduler's release keeps the turn → red.
+/// Mutation: the lookup takes the deepest state of any lineage → red (cold,
+/// 0 cached).
 #[test]
 fn every_turn_end_gives_back_the_states_it_used() {
     use mlx_core::engine::scheduler::PreemptionMode;
@@ -1107,36 +1085,6 @@ pub(super) fn speculative_turn(inner: &mut Inner, tokens: &[u32]) -> (usize, boo
         .paged_prefill(&tokens[cached..], &prefix, gpu())
         .unwrap();
     (cached, begun, f32s(&logits))
-}
-
-/// A turn restored from a state drafts as a cold turn of its prompt does:
-/// speculation begins at the restored row, the draft history after the
-/// prefill is the cold one's bit for bit, and six greedy cycles give the
-/// same drafts, kept rows and verify logits.
-/// Mutation: `mtp.restore` drops the waiting rows → red.
-#[test]
-fn a_restored_turn_drafts_as_a_cold_turn_does() {
-    let _host = memory::scoped_fixture_host();
-    let mut inner = reuse_inner();
-    let a = prompt(100, 1);
-    let (_, begun, _) = speculative_turn(&mut inner, &a);
-    assert!(begun);
-    finish(&mut inner);
-    inner.release_scheduled_speculation(1);
-    let b = fork(&a, 98, 104, 2);
-    let (cached, begun, logits) = speculative_turn(&mut inner, &b);
-    assert_eq!((cached, begun), (96, true));
-    let warm = inner.mtp.draft_bits(1).unwrap();
-    let mut cold = reuse_inner();
-    let (cached, begun, cold_logits) = speculative_turn(&mut cold, &b);
-    assert_eq!((cached, begun), (0, true));
-    assert_eq!(logits, cold_logits);
-    assert_eq!(warm, cold.mtp.draft_bits(1).unwrap());
-    assert_eq!(warm.rows, 96);
-    assert_eq!(
-        cycles(&mut inner, &logits, 6),
-        cycles(&mut cold, &cold_logits, 6)
-    );
 }
 
 /// On a load with the MTP head an autoregressive turn still publishes its

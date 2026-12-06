@@ -384,6 +384,7 @@ fn a_restart_resumes_from_the_disk_state_and_matches_cold() {
 /// prefill is the cold one's bit for bit, and six greedy cycles give the
 /// same drafts, kept rows and verify logits.
 /// Mutation: the segments are read back in reverse order → red.
+/// Mutation: `mtp.restore` drops the waiting rows → red.
 #[test]
 fn a_restarted_draft_turn_matches_cold() {
     let _host = memory::scoped_fixture_host();
