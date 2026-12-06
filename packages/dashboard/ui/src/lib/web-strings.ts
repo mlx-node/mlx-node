@@ -1,3 +1,5 @@
+import { fill } from './chat-strings';
+
 /** Words of Peek, the in-app pages beside the main column. `{x}` is filled by `fill()` in `chat-strings.ts`. */
 export const WEB = {
   loading: 'Loading…',
@@ -101,3 +103,13 @@ export const WEB = {
     failed: 'Try again, or open it in your browser.',
   },
 } as const;
+
+/** A label with the keys that run it on this platform. */
+export function withKeys(label: string, keys: { mac: string; other: string }, mac: boolean): string {
+  return fill(WEB.withKeys, { label, keys: mac ? keys.mac : keys.other });
+}
+
+/** The title bar's name for the pane's toggle, with its keys. */
+export function paneToggleTooltip(mac: boolean): string {
+  return withKeys(WEB.pane.region, WEB.keys.pane, mac);
+}

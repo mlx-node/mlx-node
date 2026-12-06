@@ -39,7 +39,7 @@ import {
   readPaneWidth,
   storePaneWidth,
 } from '../lib/web-pane-size';
-import { WEB } from '../lib/web-strings';
+import { WEB, withKeys } from '../lib/web-strings';
 import {
   activateTab,
   closeTab,
@@ -54,7 +54,7 @@ import {
   type WebPaneState,
   type WebTab,
 } from '../lib/web-view';
-import { tabButtonId, tabPanelId, TabPage, type TabRunner, withKeys } from './web-page';
+import { tabButtonId, tabPanelId, TabPage, type TabRunner } from './web-page';
 import styles from './web-pane.module.css';
 
 /** px a tab grows to; past the room of the row the tabs share it. */
@@ -434,9 +434,4 @@ export function WebPane({ sidebar }: { sidebar: number }): ReactElement | null {
       </div>
     </motion.aside>
   );
-}
-
-/** The title bar's name for the pane's toggle, with its keys. */
-export function paneToggleTooltip(mac: boolean): string {
-  return withKeys(WEB.pane.region, WEB.keys.pane, mac);
 }

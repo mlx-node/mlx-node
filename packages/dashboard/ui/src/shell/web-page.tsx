@@ -41,7 +41,7 @@ import { isMacPlatform } from '../lib/platform';
 import { openPreviewInBrowser } from '../lib/preview';
 import { hostLabel, parseAddress } from '../lib/web-address';
 import type { WebCommand } from '../lib/web-commands';
-import { WEB } from '../lib/web-strings';
+import { WEB, withKeys } from '../lib/web-strings';
 import { closeTab, navigateTab, openInBrowser, type PageTab, reportTab, type WebTab } from '../lib/web-view';
 import styles from './web-pane.module.css';
 
@@ -108,10 +108,6 @@ interface FindState {
 }
 
 const FIND_CLOSED: FindState = { open: false, query: '', active: 0, total: 0 };
-
-export function withKeys(label: string, keys: { mac: string; other: string }, mac: boolean): string {
-  return fill(WEB.withKeys, { label, keys: mac ? keys.mac : keys.other });
-}
 
 /** Set once the first plain click that peeked showed its notice. */
 const PEEK_NOTICE_KEY = 'mlx-node:peek-notice:v1';

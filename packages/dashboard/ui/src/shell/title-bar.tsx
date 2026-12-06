@@ -9,11 +9,10 @@ import { motionTokens } from '../components/arc/motion-tokens';
 import { titleWhileCut } from '../lib/hover-title';
 import { truncateMiddle } from '../lib/labels';
 import { hasInsetTrafficLights, isMacPlatform } from '../lib/platform';
-import { WEB } from '../lib/web-strings';
+import { paneToggleTooltip, WEB } from '../lib/web-strings';
 import { togglePane, useWebPaneHasTabs, useWebPaneShown } from '../lib/web-view';
 import styles from './app-shell.module.css';
 import type { Crumb } from './crumbs';
-import { paneToggleTooltip } from './web-pane';
 
 const PARENT_CRUMB_CHARS = 24;
 
