@@ -521,7 +521,7 @@ function replayNew(docs: readonly Doc[]): ReplayRun {
       const text = full.slice(0, end);
       const cpu = threadCpuMs();
       started = performance.now();
-      const { nodes } = parser.parse(text, false);
+      const nodes = parser.parse(text, false);
       let kept = 0;
       for (const [i, node] of nodes.entries()) if (node === previous[i]) kept += 1;
       const timing = { chars: text.length, ms: performance.now() - started, cpuMs: threadCpuMs() - cpu };
@@ -536,7 +536,7 @@ function replayNew(docs: readonly Doc[]): ReplayRun {
       shown = next;
     }
     started = performance.now();
-    const finished = parser.parse(full, true).nodes;
+    const finished = parser.parse(full, true);
     run.finalMs.push({ chars: full.length, ms: performance.now() - started });
     run.paints.push({ ends, cpuMs, finalMs: run.finalMs.at(-1)!.ms });
     run.docs.push({

@@ -2,12 +2,21 @@
  * ChatMarkdown's parser. For every text it returns the nodes a new markstream parser gives for that text, without
  * parsing the settled part of a streaming answer again.
  *
- * A text is cut at the start of a line L when nothing before L can change: L is complete, comes after a blank line,
- * starts at column 0 with a character no streaming fix-up reaches back over, and starts a top-level block. Then the
- * nodes of the text are the nodes before L (kept from the frame that set the cut) followed by the nodes of the text
- * from L, parsed on its own. That holds only when markstream treats the text from L the same alone as after the part
- * before it, so the cut also needs every line scanner markstream runs over the whole text before parsing
- * (stream-markdown-parser 1.2.32 `dist/index.js`) to be in its start state at L:
+ * A text is cut at the start of a line L when nothing before L can change: L is complete, more than whitespace follows
+ * L's line, and, as markdown-it's block tokens say, L
+ *
+ * - starts a top-level block other than a list or a thematic break, after a blank line;
+ * - starts an item, not the first, of a top-level list;
+ * - starts a child block (not a list or a thematic break, not the first) of a top-level blockquote, after a `>` line
+ *   with nothing else; or
+ * - is a line of a top-level fence (not a `diff` one).
+ *
+ * Then the nodes of the text are the nodes before L (kept from the frame that set the cut) followed by the nodes of
+ * the text from L, parsed on its own (after the fence's opening line for a cut in a fence); a list, blockquote or fence
+ * cut inside is joined back into one node (`joinOpen`). That holds only when markstream treats the text from L the
+ * same alone as after the part before it, so L must also pass `cutStart`, and every line scanner markstream runs over
+ * the whole text before parsing (stream-markdown-parser 1.2.32 `dist/index.js`) must be in its start state at L (for
+ * a line of a fence: in the state the fence's opening line alone leaves it in):
  *
  * - `isInsideOpenMarkdownFenceBeforeOffset` (17462), used by the dangling-tag strip (23073): `FenceScan`.
  * - `scanExplicitBracketMathLine` (17775), used by the open `$$` / `\[` strip (17753): `FenceScan` with math.
@@ -15,14 +24,18 @@
  *
  * Their helpers are copied below (17288-17410). The dangling-tag strip can also start at a `<` before L, so the cut
  * waits until that `<` can no longer start it (`tagStripSettled`). Other whole-text rules have a guard: a text with
- * `\r` or NUL, or whose first non-space character is `<` (a standalone HTML document, 16733), is parsed whole; so is
- * a text whose last line is a `:::` admonition opener (17682). Reference and footnote definitions, math, containers and raw HTML
- * are off in `chatMarkdownIt`, so no later line changes how an earlier block parses. A finished text is parsed whole.
+ * NUL or a `\r` outside a CRLF, or whose first non-space character is `<` (a standalone HTML document, 16733), is
+ * parsed whole; so is a text whose last line may open a `:::` admonition (`admonitionTail`). Reference and footnote
+ * definitions, math, containers and raw HTML are off in `chatMarkdownIt`, so no later line changes how an earlier
+ * block parses. A finished text is parsed whole.
  */
 
 import {
   getMarkdown,
   parseMarkdownToStructure,
+  type BlockquoteNode,
+  type CodeBlockNode,
+  type ListNode,
   type MarkdownIt,
   type ParsedNode,
   type ParseOptions,
@@ -187,6 +200,10 @@ class FenceScan {
     return !this.inFence && !this.inMath && !this.inDollarMath;
   }
 
+  get state(): string {
+    return `${this.inFence} ${this.inMath} ${this.inDollarMath} ${this.char}${this.length} ${this.inQuote} ${this.inList} ${this.listIndent} ${this.listContentIndent}`;
+  }
+
   line(line: string): void {
     const indent = indentOf(line);
     const listed = listPrefix(line);
@@ -274,6 +291,10 @@ class LatexScan {
     return !this.inFence && !this.inDollarBlock && !this.inBracketMath;
   }
 
+  get state(): string {
+    return `${this.inFence} ${this.char}${this.length} ${this.inDollarBlock} ${this.inBracketMath} ${this.singleDollarOpen}`;
+  }
+
   /** Whether the end of the last line counts as math (checked before the line break). */
   get inMath(): boolean {
     return this.inDollarBlock || this.inBracketMath || this.singleDollarOpen;
@@ -349,15 +370,6 @@ function latexWord(line: string): string | undefined {
   return LATEX_WORDS.find((word) => line.startsWith(word));
 }
 
-/** A first character that no streaming fix-up of the text's last line reaches back over. */
-function quietStart(ch: string | undefined): boolean {
-  if (ch === undefined) return false;
-  if (isLetter(ch)) return true;
-  if (ch === '#' || ch === '`' || ch === '_' || ch === '!' || ch === '"' || ch === "'" || ch === '|' || ch === '@')
-    return true;
-  return ch.charCodeAt(0) >= 0x80 && ch.trim() !== '';
-}
-
 function firstFilled(text: string): string | undefined {
   for (const ch of text) if (ch.trim() !== '') return ch;
   return undefined;
@@ -368,11 +380,54 @@ function blankLine(line: string): boolean {
   return true;
 }
 
+/** The line from `start` to `end` (a `\n` or the end of the text), without the `\r` of a CRLF. */
+function lineAt(text: string, start: number, end: number): string {
+  return text.slice(start, end > start && text[end - 1] === '\r' ? end - 1 : end);
+}
+
+/**
+ * Whether the text from L, parsed on its own, sees the same streaming fix-ups at its end as the whole text: L starts
+ * with a character JavaScript's `trim` keeps (`recoverStreamingTail` (23798) trims, then looks back over spaces from a
+ * marker to the line start), not `<` (the standalone HTML document test, 16733), and is not a lone `[` or `(` (the
+ * same fix-up walks back over a run of those lines).
+ */
+function cutStart(line: string): boolean {
+  const first = line[0];
+  if (first === undefined || first.trim() === '' || first === '<') return false;
+  return line !== '[' && line !== '(';
+}
+
+/**
+ * Whether a line L of a fence may start the text after a cut. That text starts with the fence's opening line, so of
+ * `cutStart`'s rules only the lone `[` / `(` one still applies; L needs a character `trim` keeps.
+ */
+function fenceCutStart(line: string): boolean {
+  return line.trim() !== '' && line !== '[' && line !== '(';
+}
+
+/** A fence opened at column 0-3 outside any list or quote. */
+interface OpenFence {
+  /** Line number of its opening line. */
+  line: number;
+  /** Its opening line and a `\n`. */
+  opener: string;
+  /** The scanners' state after its opening line alone. */
+  state: string;
+}
+
 interface Candidate {
   /** Offset of L. */
   at: number;
   /** Line number of L. */
   line: number;
+  /** Offset of the `\n` that ends L. */
+  end: number;
+  /** The line before L is blank. */
+  afterBlank: boolean;
+  /** The line before L is `>` markers and whitespace. */
+  afterQuoteBlank: boolean;
+  /** The fence L is a line of, when the scanners are in the state its opening line alone leaves them in. */
+  fence: OpenFence | null;
 }
 
 /** The whole-text scanners, one complete line at a time, and the lines where all of them are at rest. */
@@ -384,51 +439,86 @@ class LineScan {
   /** A LaTeX rejoin happened, or the scanner would see a line differently: no cut after this. */
   frozen = false;
   private prevBlank = false;
+  private prevQuoteBlank = false;
   private latexMathAtLineEnd = false;
+  private fence: OpenFence | null = null;
   private readonly fences = new FenceScan(false);
   private readonly math = new FenceScan(true);
   private readonly latex = new LatexScan();
+
+  private get state(): string {
+    return `${this.fences.state}|${this.math.state}|${this.latex.state}`;
+  }
 
   advance(text: string): void {
     for (;;) {
       const end = text.indexOf('\n', this.at);
       if (end === -1) return;
-      this.line(text, this.at, text.slice(this.at, end));
+      this.line(text, this.at, end, lineAt(text, this.at, end));
       this.at = end + 1;
       this.lines += 1;
     }
   }
 
-  private line(text: string, at: number, line: string): void {
+  private line(text: string, at: number, end: number, line: string): void {
+    // The rejoin matches `[^\\]\r?\n` + word; after a CRLF the `\r` itself is the character before.
     const word = at >= 2 && text[at - 2] !== '\\' ? latexWord(line) : undefined;
     if (word !== undefined && (this.latexMathAtLineEnd || fenceLine(line.slice(word.length)) !== null))
       this.frozen = true;
-    if (
-      !this.frozen &&
-      at > 0 &&
-      this.prevBlank &&
-      quietStart(line[0]) &&
-      !this.fences.inFence &&
-      this.math.idle &&
-      this.latex.idle
-    )
-      this.candidates.push({ at, line: this.lines });
+    if (!this.frozen && at > 0) {
+      const after = { afterBlank: this.prevBlank, afterQuoteBlank: this.prevQuoteBlank };
+      if (
+        cutStart(line) &&
+        (this.prevBlank || this.prevQuoteBlank || listPrefix(line) !== null) &&
+        !this.fences.inFence &&
+        this.math.idle &&
+        this.latex.idle
+      )
+        this.candidates.push({ at, line: this.lines, end, ...after, fence: null });
+      // From such a cut the opening line's last character stands before L's line break, so L must not start a
+      // word the LaTeX rejoin reads.
+      else if (
+        this.fence !== null &&
+        fenceCutStart(line) &&
+        latexWord(line) === undefined &&
+        this.state === this.fence.state
+      )
+        this.candidates.push({ at, line: this.lines, end, ...after, fence: this.fence });
+    }
+    const opens = !this.fences.inFence;
     this.fences.line(line);
     this.math.line(line);
     this.latex.line(line);
     this.latexMathAtLineEnd = this.latex.inMath;
     this.latex.lineBreak();
     this.prevBlank = blankLine(line);
+    const quoted = unquote(line);
+    this.prevQuoteBlank = quoted !== null && blankLine(quoted);
+    if (!this.fences.inFence) this.fence = null;
+    else if (opens) this.fence = fenceAt(line) === null ? null : openFence(line, this.lines);
   }
 }
 
-function fenceOpenAt(text: string, from: number, offset: number): boolean {
+/** The fence `line` opens, with the state the scanners have after that line alone. */
+function openFence(line: string, number: number): OpenFence {
+  const fences = new FenceScan(false);
+  const math = new FenceScan(true);
+  const latex = new LatexScan();
+  fences.line(line);
+  math.line(line);
+  latex.line(line);
+  latex.lineBreak();
+  return { line: number, opener: `${line}\n`, state: `${fences.state}|${math.state}|${latex.state}` };
+}
+
+function fenceOpenAt(lead: string, text: string, from: number, offset: number): boolean {
   const scan = new FenceScan(false);
+  if (lead !== '') scan.line(lead.slice(0, -1));
   let index = from;
   while (index < offset) {
     const newline = text.indexOf('\n', index);
     const end = newline === -1 || newline >= offset ? offset : newline;
-    scan.line(text.slice(index, end));
+    scan.line(lineAt(text, index, end));
     if (end === offset) break;
     index = newline + 1;
   }
@@ -501,21 +591,30 @@ function notTagPrefix(tail: string): boolean {
 }
 
 /** Whether the dangling-tag strip can never start at the `<` at `lt`, whatever text follows `end`. */
-function tagStripSettled(text: string, from: number, lt: number, end: number): boolean {
+function tagStripSettled(lead: string, text: string, from: number, lt: number, end: number): boolean {
   if (lt > 0) {
     const prev = text[lt - 1];
     if (!tagSpace(prev) && !((prev === 'n' || prev === 'r') && text[lt - 2] === '\\')) return true;
   }
-  return notTagPrefix(text.slice(lt, end)) || fenceOpenAt(text, from, lt);
+  return notTagPrefix(text.slice(lt, end)) || fenceOpenAt(lead, text, from, lt);
 }
 
-/** Whether the last line with text opens a `:::` admonition (markstream drops it while it streams). */
+/** A line `recoverStreamingTail` (23798) can drop from the end of a text: list, quote and link markers only. */
+function markerLine(line: string): boolean {
+  for (const ch of line) if (ch.trim() !== '' && !isDigit(ch) && !'-*+>[().'.includes(ch)) return false;
+  return true;
+}
+
+/**
+ * Whether the text's last line, once `recoverStreamingTail` dropped what it drops, may open a `:::` admonition, which
+ * markstream drops while it streams unless a fence or an HTML block opened anywhere above is still open (17682).
+ */
 function admonitionTail(text: string): boolean {
   let end = text.length;
   while (end > 0) {
     const start = text.lastIndexOf('\n', end - 1) + 1;
     const line = text.slice(start, end);
-    if (!blankLine(line)) return line.trimStart().startsWith(':::');
+    if (!markerLine(line)) return line.trimStart().startsWith(':::');
     end = start - 1;
   }
   return false;
@@ -536,6 +635,8 @@ export function sameNode(a: unknown, b: unknown): boolean {
     return true;
   }
   if (!plainObject(a) || !plainObject(b)) return false;
+  // A node's `raw` holds its source: checked first, it ends most compares of two different nodes early.
+  if (a.type !== b.type || a.raw !== b.raw) return false;
   const keys = Object.keys(a);
   if (keys.length !== Object.keys(b).length) return false;
   for (const key of keys) if (!Object.hasOwn(b, key) || !sameNode(a[key], b[key])) return false;
@@ -557,53 +658,152 @@ export function rendererKeeps(a: ParsedNode, b: ParsedNode): boolean {
   );
 }
 
-export interface ChatParse {
-  nodes: ParsedNode[];
-  /**
-   * NodeRenderer's `parseOptions` (it never parses when it is given nodes). NodeRenderer draws the node it kept at an
-   * index while `rendererKeeps` holds, and drops every kept node when `postTransformNodes` changes; a node can change
-   * while `rendererKeeps` still holds, and then this is a new object.
-   */
-  rendererOptions: ParseOptions;
+/** Whether `a` from index `i` on equals `b` from index `j` on. */
+function sameFrom(a: readonly unknown[], i: number, b: readonly unknown[], j: number): boolean {
+  if (a.length - i !== b.length - j) return false;
+  for (let k = 0; i + k < a.length; k += 1) if (!sameNode(a[i + k], b[j + k])) return false;
+  return true;
+}
+
+function isList(node: ParsedNode | undefined): node is ListNode {
+  return node !== undefined && node.type === 'list';
+}
+
+/**
+ * The block the cut sits inside: a top-level list or blockquote cut at one of its items or children, or a top-level
+ * fence cut at one of its lines. The text from the cut is parsed after `lead` (the fence's opening line), and the
+ * block's first node is joined with what came before the cut.
+ */
+type Open =
+  | {
+      kind: 'list' | 'quote';
+      /** The block's node as parsed when the cut moved inside it. */
+      node: ListNode | BlockquoteNode;
+      /** Its items or children before the cut. */
+      parts: ParsedNode[];
+      /** Their `raw` joined. */
+      raw: string;
+    }
+  | {
+      kind: 'fence';
+      /** Line number of the fence's opening line. */
+      line: number;
+      /** The fence's code before the cut. */
+      code: string;
+    };
+
+function isCode(node: ParsedNode | undefined): node is CodeBlockNode {
+  return node !== undefined && node.type === 'code_block' && node.diff !== true && node.raw === node.code;
+}
+
+function isQuote(node: ParsedNode | undefined): node is BlockquoteNode {
+  return node !== undefined && node.type === 'blockquote';
+}
+
+/** A list's items or a blockquote's children. */
+function partsOf(node: ListNode | BlockquoteNode): ParsedNode[] {
+  return node.type === 'list' ? node.items : node.children;
+}
+
+/**
+ * The node of the whole block: `parseList` (21563) and `parseBlockquote` (21802) join their parts' `raw` with `\n`;
+ * `parseFenceToken` (19146) gives a fence's lines as both `code` and `raw`.
+ */
+function joinOpen(open: Open, rest: ParsedNode | undefined): ParsedNode | null {
+  if (open.kind === 'fence')
+    return isCode(rest) ? { ...rest, code: open.code + rest.code, raw: open.code + rest.raw } : null;
+  if (open.node.type === 'list' && isList(rest)) {
+    const items = [...open.node.items.slice(0, open.parts.length), ...rest.items];
+    return { ...open.node, items, raw: `${open.raw}\n${rest.raw}` };
+  }
+  if (open.node.type === 'blockquote' && isQuote(rest))
+    return { ...open.node, children: [...open.parts, ...rest.children], raw: `${open.raw}\n${rest.raw}` };
+  return null;
 }
 
 function rendererOptions(): ParseOptions {
   return { postTransformNodes: (nodes) => nodes };
 }
 
+/**
+ * NodeRenderer's `parseOptions` for each node list it is handed (it never parses when it is given nodes). At each
+ * index NodeRenderer draws the node it kept there while `rendererKeeps` holds, and drops every kept node when
+ * `postTransformNodes` changes. It updates what it keeps while it renders, so a render React then drops counts too:
+ * `optionsFor` remembers every node handed at each index since the last commit and returns new options when a node
+ * differs from one of them while `rendererKeeps` holds. Both methods are safe to call again or for a dropped render.
+ */
+export class RendererKeep {
+  private options = rendererOptions();
+  private handed: ParsedNode[][] = [];
+
+  /** Call while rendering, for the nodes handed to NodeRenderer. */
+  optionsFor(nodes: readonly ParsedNode[]): ParseOptions {
+    if (nodes.some((node, index) => this.stale(index, node))) {
+      this.options = rendererOptions();
+      this.handed = [];
+    }
+    for (const [index, node] of nodes.entries()) {
+      const seen = (this.handed[index] ??= []);
+      if (!seen.some((old) => old === node || rendererKeeps(old, node))) seen.push(node);
+    }
+    return this.options;
+  }
+
+  /** Call after `nodes` were committed with `options`: what NodeRenderer keeps now equals `nodes`. */
+  committed(nodes: readonly ParsedNode[], options: ParseOptions): void {
+    if (options === this.options) this.handed = nodes.map((node) => [node]);
+  }
+
+  private stale(index: number, node: ParsedNode): boolean {
+    const seen = this.handed[index];
+    return seen !== undefined && seen.some((old) => old !== node && rendererKeeps(old, node) && !sameNode(old, node));
+  }
+}
+
+/**
+ * For a text, the nodes a new markstream parser gives for it (`parseMarkdownToStructure` with `final`). Its state only
+ * speeds up the next text, so calling it again, or for a text that is never shown, changes no result.
+ */
 export class ChatMarkdownParser {
   private readonly md: MarkdownIt;
   private text = '';
   private final = false;
-  private result: ChatParse = { nodes: [], rendererOptions: rendererOptions() };
+  private nodes: ParsedNode[] = [];
   private cut = 0;
   private cutLine = 0;
   private prefix: readonly ParsedNode[] = [];
+  private open: Open | null = null;
+  /** What the text from the cut is parsed after: the opening line of the fence the cut sits in, or nothing. */
+  private lead = '';
   private scan = new LineScan();
-  /** Offset up to which the text has no `\r` or NUL. */
+  /** Offset up to which the text has no NUL and no `\r` outside a CRLF. */
   private clean = 0;
   private leadKnown = false;
   private unsafe = false;
   private tried = 0;
+  /** Offset of the text's last `<`, or -1. */
+  private lastLt = -1;
 
   constructor(cites: boolean, id: string) {
     const md = getMarkdown(id);
     this.md = cites ? chatCiteMarkdownIt(md) : chatMarkdownIt(md);
   }
 
-  parse(text: string, final: boolean): ChatParse {
-    if (text === this.text && final === this.final) return this.result;
-    if (final || this.final || !text.startsWith(this.text)) this.reset();
+  parse(text: string, final: boolean): ParsedNode[] {
+    if (text === this.text && final === this.final) return this.nodes;
+    // A slice compare runs as one memory compare; `startsWith` walks the characters.
+    if (final || this.final || text.slice(0, this.text.length) !== this.text) this.reset();
+    for (let at = text.indexOf('<', this.text.length); at !== -1; at = text.indexOf('<', at + 1)) this.lastLt = at;
     this.text = text;
     this.final = final;
     if (final) {
-      this.result = this.keep(this.fresh(text, true));
-      return this.result;
+      this.nodes = this.reuse(this.fresh(text, true));
+      return this.nodes;
     }
     const { nodes, settled } = this.stream(text);
-    this.result = this.keep(nodes);
-    this.prefix = this.result.nodes.slice(0, settled);
-    return this.result;
+    this.nodes = this.reuse(nodes);
+    if (settled !== null) this.prefix = this.nodes.slice(0, settled);
+    return this.nodes;
   }
 
   /** The nodes of `text` from a parser in its start state (new options drop markstream's caches). */
@@ -611,80 +811,200 @@ export class ChatMarkdownParser {
     return parseMarkdownToStructure(text, this.md, { final, postTransformNodes: (nodes) => nodes });
   }
 
+  /** The previous object for each node equal to the previous one at its index. */
+  private reuse(nodes: ParsedNode[]): ParsedNode[] {
+    const before = this.nodes;
+    for (let index = 0; index < nodes.length; index += 1) {
+      const old = before[index];
+      if (old !== undefined && old !== nodes[index] && sameNode(old, nodes[index])) nodes[index] = old;
+    }
+    return nodes;
+  }
+
   private reset(): void {
-    this.cut = 0;
-    this.cutLine = 0;
-    this.prefix = [];
-    this.scan = new LineScan();
+    this.text = '';
+    this.dropCut();
     this.clean = 0;
     this.leadKnown = false;
     this.unsafe = false;
+    this.lastLt = -1;
+  }
+
+  /** Forgets the cut: the next streamed text is parsed whole and scanned from its start. */
+  private dropCut(): void {
+    this.cut = 0;
+    this.cutLine = 0;
+    this.prefix = [];
+    this.open = null;
+    this.lead = '';
+    this.scan = new LineScan();
     this.tried = 0;
   }
 
-  /** The nodes of a streamed text, and how many of them sit before the cut. */
-  private stream(text: string): { nodes: ParsedNode[]; settled: number } {
-    if (!this.unsafe) {
-      if (text.indexOf('\r', this.clean) !== -1 || text.indexOf('\0', this.clean) !== -1) this.unsafe = true;
-      this.clean = text.length;
-      if (!this.leadKnown) {
-        const first = firstFilled(text);
-        this.leadKnown = first !== undefined;
-        if (first === '<') this.unsafe = true;
-      }
+  private checkSafe(text: string): void {
+    if (text.indexOf('\0', this.clean) !== -1) {
+      this.unsafe = true;
+      return;
     }
-    if (this.unsafe || admonitionTail(text)) return { nodes: this.fresh(text, false), settled: this.prefix.length };
+    // markdown-it reads a lone `\r` as a line break; the line scanners do not.
+    for (let at = text.indexOf('\r', this.clean); at !== -1; at = text.indexOf('\r', at + 1))
+      if (at + 1 < text.length && text[at + 1] !== '\n') {
+        this.unsafe = true;
+        return;
+      }
+    this.clean = text.endsWith('\r') ? text.length - 1 : text.length;
+    if (!this.leadKnown) {
+      const first = firstFilled(text);
+      this.leadKnown = first !== undefined;
+      if (first === '<') this.unsafe = true;
+    }
+  }
+
+  /** The nodes of a streamed text, and how many of them sit before the cut (null: the cut's nodes stay as they are). */
+  private stream(text: string): { nodes: ParsedNode[]; settled: number | null } {
+    if (!this.unsafe) this.checkSafe(text);
+    if (this.unsafe || admonitionTail(text)) return { nodes: this.fresh(text, false), settled: null };
     this.scan.advance(text);
-    const tail = this.fresh(text.slice(this.cut), false);
-    const nodes = this.prefix.length === 0 ? tail : [...this.prefix, ...tail];
-    return { nodes, settled: this.prefix.length + this.advanceCut(text, tail) };
+    const tail = this.fresh(this.lead + text.slice(this.cut), false);
+    let nodes: ParsedNode[];
+    if (this.open === null) nodes = this.prefix.length === 0 ? tail : [...this.prefix, ...tail];
+    else {
+      const joined = joinOpen(this.open, tail[0]);
+      if (joined === null) {
+        this.dropCut();
+        return { nodes: this.fresh(text, false), settled: 0 };
+      }
+      nodes = [...this.prefix, joined, ...tail.slice(1)];
+    }
+    return { nodes, settled: this.advanceCut(text, tail, nodes) };
   }
 
   /**
-   * Moves the cut to the newest candidate line that starts a top-level block; returns how many tail nodes now sit
-   * before the cut, or 0 when the cut stays.
+   * Moves the cut to the newest candidate line L that the rules at the top of this file allow, once the text has more
+   * than whitespace after L's line (then `recoverStreamingTail` never reaches L). Returns how many of `nodes` sit
+   * before the cut.
    */
-  private advanceCut(text: string, tail: readonly ParsedNode[]): number {
-    const candidates = this.scan.candidates.filter((c) => c.at > this.cut);
-    if (candidates.length === 0 || candidates.length === this.tried) return 0;
-    this.tried = candidates.length;
-    const newest = candidates.at(-1)!;
-    const blockEnd = text.indexOf('\n', newest.at) + 1;
+  private advanceCut(text: string, tail: readonly ParsedNode[], nodes: readonly ParsedNode[]): number {
+    const settled = this.prefix.length;
+    let filled = text.length;
+    while (filled > 0 && text[filled - 1]!.trim() === '') filled -= 1;
+    const ready = this.scan.candidates.filter((c) => c.end + 1 < filled);
+    if (ready.length === 0 || ready.length === this.tried) return settled;
+    this.tried = ready.length;
+    const newest = ready.at(-1)!;
     const tokens: BlockToken[] = [];
-    this.md.block.parse(text.slice(this.cut, blockEnd), this.md, { __markstreamFinal: false }, tokens);
-    const starts = new Set<number>();
-    for (const token of tokens) if (token.level === 0 && token.nesting >= 0 && token.map) starts.add(token.map[0]);
-    const lastLt = text.lastIndexOf('<');
-    for (let index = candidates.length - 1; index >= 0; index -= 1) {
-      const candidate = candidates[index]!;
-      if (!starts.has(candidate.line - this.cutLine)) continue;
+    const src = (this.lead + text.slice(this.cut, newest.end + 1)).replaceAll('\r\n', '\n');
+    this.md.block.parse(src, this.md, { __markstreamFinal: false }, tokens);
+    const shift = this.lead === '' ? 0 : 1;
+    const starts = new Map<number, BlockToken>();
+    /** The first token starting on a line inside a top-level block, by line, with that block's opening token type. */
+    const inner = new Map<number, { type: string; parent: string }>();
+    let parent = '';
+    for (const token of tokens) {
+      if (!token.map || token.nesting < 0) continue;
+      if (token.level === 0) {
+        parent = token.type;
+        if (!starts.has(token.map[0])) starts.set(token.map[0], token);
+      } else if (token.level === 1 && !inner.has(token.map[0])) inner.set(token.map[0], { type: token.type, parent });
+    }
+    const lastLt = this.lastLt;
+    for (let index = ready.length - 1; index >= 0; index -= 1) {
+      const candidate = ready[index]!;
+      const line = candidate.line - this.cutLine + shift;
+      const kind = this.cutKind(candidate, line, shift, starts, inner);
+      if (kind === null) continue;
       // A `<` before the cut was settled when that cut was set.
-      if (lastLt >= this.cut && lastLt < candidate.at && !tagStripSettled(text, this.cut, lastLt, candidate.at))
+      if (
+        lastLt >= this.cut &&
+        lastLt < candidate.at &&
+        !tagStripSettled(this.lead, text, this.cut, lastLt, candidate.at)
+      )
         continue;
-      const after = this.fresh(text.slice(candidate.at), false);
+      const lead = kind === 'fence' ? candidate.fence!.opener : '';
+      const after = this.fresh(lead + text.slice(candidate.at), false);
       const moved = tail.length - after.length;
-      if (moved < 0) return 0;
-      for (let i = 0; i < after.length; i += 1) if (!sameNode(tail[moved + i], after[i])) return 0;
+      const skip = kind === 'block' ? 0 : 1;
+      if (moved < 0 || !sameFrom(tail, moved + skip, after, skip)) return settled;
+      const open = kind === 'block' ? null : openAt(kind, candidate, nodes[settled + moved], after[0]);
+      if (open === undefined) return settled;
       this.cut = candidate.at;
       this.cutLine = candidate.line;
+      this.open = open;
+      this.lead = lead;
       this.scan.candidates = this.scan.candidates.filter((c) => c.at > candidate.at);
       this.tried = 0;
-      return moved;
+      return settled + moved;
     }
-    return 0;
+    return settled;
   }
 
-  /** Gives unchanged nodes their previous objects, so the renderer skips them. */
-  private keep(nodes: readonly ParsedNode[]): ChatParse {
-    const before = this.result.nodes;
-    let stale = false;
-    const out = nodes.map((node, index) => {
-      const old = before[index];
-      if (old === undefined || old === node) return node;
-      if (sameNode(old, node)) return old;
-      if (rendererKeeps(old, node)) stale = true;
-      return node;
-    });
-    return { nodes: out, rendererOptions: stale ? rendererOptions() : this.result.rendererOptions };
+  /** How a cut at the candidate on relative line `line` would split the text, or null when it may not. */
+  private cutKind(
+    candidate: Candidate,
+    line: number,
+    shift: number,
+    starts: ReadonlyMap<number, BlockToken>,
+    inner: ReadonlyMap<number, { type: string; parent: string }>,
+  ): 'block' | 'item' | 'child' | 'fence' | null {
+    const start = starts.get(line);
+    if (candidate.fence !== null) {
+      const inOpen = this.open?.kind === 'fence' && this.open.line === candidate.fence.line;
+      const opener = inOpen ? 0 : candidate.fence.line - this.cutLine + shift;
+      const fence = starts.get(opener);
+      const map = fence?.map;
+      if (start !== undefined || opener < 0 || fence?.type !== 'fence' || fence.info.startsWith('diff') || !map)
+        return null;
+      return line > map[0] && line < map[1] ? 'fence' : null;
+    }
+    if (start !== undefined) return candidate.afterBlank && startsBlock(start.type) ? 'block' : null;
+    const child = inner.get(line);
+    if (child === undefined) return null;
+    if (child.parent === 'bullet_list_open' || child.parent === 'ordered_list_open') return 'item';
+    return child.parent === 'blockquote_open' && candidate.afterQuoteBlank && startsBlock(child.type) ? 'child' : null;
   }
+}
+
+/** Whether a block that opens with a token of `type` after a blank line takes nothing from the block above. */
+function startsBlock(type: string): boolean {
+  return type !== 'bullet_list_open' && type !== 'ordered_list_open' && type !== 'hr';
+}
+
+/**
+ * The open block for a cut inside `node` (the whole block as parsed now) where `first` is the block's node parsed from
+ * the cut, or undefined when the two do not join back into `node`.
+ */
+function openAt(
+  kind: 'item' | 'child' | 'fence',
+  candidate: Candidate,
+  node: ParsedNode | undefined,
+  first: ParsedNode | undefined,
+): Open | undefined {
+  if (kind === 'fence') {
+    if (!isCode(node) || !isCode(first) || !node.code.endsWith(first.code)) return undefined;
+    const code = node.code.slice(0, node.code.length - first.code.length);
+    if (!sameNode(node, { ...first, code: node.code, raw: node.raw })) return undefined;
+    return { kind: 'fence', line: candidate.fence!.line, code };
+  }
+  let whole: ListNode | BlockquoteNode;
+  let from: ListNode | BlockquoteNode;
+  if (kind === 'item') {
+    if (!isList(node) || !isList(first) || node.ordered !== first.ordered) return undefined;
+    whole = node;
+    from = first;
+  } else {
+    if (!isQuote(node) || !isQuote(first)) return undefined;
+    whole = node;
+    from = first;
+  }
+  const all = partsOf(whole);
+  const rest = partsOf(from);
+  const head = all.length - rest.length;
+  if (head < 1 || !sameFrom(all, head, rest, 0)) return undefined;
+  const parts = all.slice(0, head);
+  return {
+    kind: kind === 'item' ? 'list' : 'quote',
+    node: whole,
+    parts,
+    raw: parts.map((part) => part.raw).join('\n'),
+  };
 }

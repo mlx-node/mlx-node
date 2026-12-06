@@ -10,7 +10,7 @@ import {
   type ReactNode,
 } from 'react';
 
-import { ChatMarkdownParser } from '../../../lib/chat-markdown-parser';
+import { ChatMarkdownParser, RendererKeep } from '../../../lib/chat-markdown-parser';
 import { cn } from '../../../lib/cn';
 import { visibleText, type LinkRule } from '../../../lib/link-rule';
 import { paceHoldMs } from '../../../lib/markstream-config';
@@ -94,17 +94,22 @@ function MarkdownBody(props: ChatMarkdownProps): ReactElement {
   const fade = rich && streaming;
   const cites = citations !== undefined;
   // One parser per answer and setup; it keeps the settled part of a streaming text (`ChatMarkdownParser`).
-  const parser = useMemo(() => new ChatMarkdownParser(cites, `renderer-${CUSTOM_ID}`), [cites]);
-  const parsed = useMemo(() => parser.parse(content, !streaming), [parser, content, streaming]);
+  const { parser, keep } = useMemo(
+    () => ({ parser: new ChatMarkdownParser(cites, `renderer-${CUSTOM_ID}`), keep: new RendererKeep() }),
+    [cites],
+  );
+  const nodes = useMemo(() => parser.parse(content, !streaming), [parser, content, streaming]);
+  const parseOptions = useMemo(() => keep.optionsFor(nodes), [keep, nodes]);
+  useLayoutEffect(() => keep.committed(nodes, parseOptions), [keep, nodes, parseOptions]);
   // The same element while the text is held, so the renderer does not render again.
   const body = useMemo(
     () => (
       <NodeRenderer
         key={cites ? 'cites' : 'plain'}
-        nodes={parsed.nodes}
+        nodes={nodes}
         final={!streaming}
         customId={CUSTOM_ID}
-        parseOptions={parsed.rendererOptions}
+        parseOptions={parseOptions}
         htmlPolicy="escape"
         renderCodeBlocksAsPre
         codeBlockStream={false}
@@ -118,7 +123,7 @@ function MarkdownBody(props: ChatMarkdownProps): ReactElement {
         showTooltips={false}
       />
     ),
-    [parsed, streaming, fade, cites],
+    [nodes, parseOptions, streaming, fade, cites],
   );
   return (
     <div className={cn(styles.root, props.className)}>
