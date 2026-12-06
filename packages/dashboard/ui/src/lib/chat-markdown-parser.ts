@@ -606,15 +606,17 @@ function markerLine(line: string): boolean {
 }
 
 /**
- * Whether the text's last line, once `recoverStreamingTail` dropped what it drops, may open a `:::` admonition, which
- * markstream drops while it streams unless a fence or an HTML block opened anywhere above is still open (17682).
+ * Whether the text's last line, once `recoverStreamingTail` dropped what it drops and the LaTeX rejoin (23838) joined
+ * a line to the one above, may open a `:::` admonition, which markstream drops while it streams unless a fence or an
+ * HTML block opened anywhere above is still open (17682).
  */
 function admonitionTail(text: string): boolean {
   let end = text.length;
   while (end > 0) {
     const start = text.lastIndexOf('\n', end - 1) + 1;
     const line = text.slice(start, end);
-    if (!markerLine(line)) return line.trimStart().startsWith(':::');
+    if (line.trimStart().startsWith(':::')) return true;
+    if (!markerLine(line) && latexWord(line) === undefined) return false;
     end = start - 1;
   }
   return false;
@@ -681,8 +683,6 @@ type Open =
       node: ListNode | BlockquoteNode;
       /** Its items or children before the cut. */
       parts: ParsedNode[];
-      /** Their `raw` joined. */
-      raw: string;
     }
   | {
       kind: 'fence';
@@ -712,12 +712,15 @@ function partsOf(node: ListNode | BlockquoteNode): ParsedNode[] {
 function joinOpen(open: Open, rest: ParsedNode | undefined): ParsedNode | null {
   if (open.kind === 'fence')
     return isCode(rest) ? { ...rest, code: open.code + rest.code, raw: open.code + rest.raw } : null;
+  // From the joined parts: a tail block with no parts adds no line.
   if (open.node.type === 'list' && isList(rest)) {
     const items = [...open.node.items.slice(0, open.parts.length), ...rest.items];
-    return { ...open.node, items, raw: `${open.raw}\n${rest.raw}` };
+    return { ...open.node, items, raw: items.map((item) => item.raw).join('\n') };
   }
-  if (open.node.type === 'blockquote' && isQuote(rest))
-    return { ...open.node, children: [...open.parts, ...rest.children], raw: `${open.raw}\n${rest.raw}` };
+  if (open.node.type === 'blockquote' && isQuote(rest)) {
+    const children = [...open.parts, ...rest.children];
+    return { ...open.node, children, raw: children.map((child) => child.raw).join('\n') };
+  }
   return null;
 }
 
@@ -1000,11 +1003,5 @@ function openAt(
   const rest = partsOf(from);
   const head = all.length - rest.length;
   if (head < 1 || !sameFrom(all, head, rest, 0)) return undefined;
-  const parts = all.slice(0, head);
-  return {
-    kind: kind === 'item' ? 'list' : 'quote',
-    node: whole,
-    parts,
-    raw: parts.map((part) => part.raw).join('\n'),
-  };
+  return { kind: kind === 'item' ? 'list' : 'quote', node: whole, parts: all.slice(0, head) };
 }
