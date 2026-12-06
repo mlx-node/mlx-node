@@ -1876,4 +1876,36 @@ describe('/remote/rpc control bridge and live device revocation', () => {
     expect(reopened.listDevices()).toEqual([]);
     expect(reopened.authenticateDevice(paired.deviceToken)).toBeNull();
   });
+
+  it('defaults to a dual-stack listener reachable over both IPv6 (::1) and IPv4 (127.0.0.1)', async () => {
+    const dir = await makeTempDir('portato-dual-stack-');
+    const identity = await loadOrCreateHostIdentity(dir, 'Dual Stack Studio');
+    const store = await openRemoteStore({ dir, secretBox: createPlainSecretBox() });
+    const gateway = createRemoteGateway({
+      identity,
+      store,
+      getMode: () => 'inference',
+      getHostName: () => 'Dual Stack Studio',
+      port: 0,
+      // Omit `host` to exercise the default '::' dual-stack bind.
+      getInferenceTarget: () => null,
+      wsOptions: NO_KEEPALIVE,
+    });
+    const { port } = await gateway.start();
+    cleanups.push(() => gateway.stop());
+
+    const family = gateway.getBoundFamily();
+    expect(family === 'dual' || family === 'ipv4').toBe(true);
+
+    // IPv4 always reaches the gateway.
+    const v4Info = await fetchRemoteHostInfo({ host: '127.0.0.1', port });
+    expect(v4Info.hostId).toBe(identity.hostId);
+
+    // When dual-stack is active, IPv6 ::1 must reach the exact same gateway too.
+    if (family === 'dual') {
+      const v6Info = await fetchRemoteHostInfo({ host: '::1', port });
+      expect(v6Info.hostId).toBe(identity.hostId);
+      expect(v6Info.certFingerprint256).toBe(identity.certFingerprint256);
+    }
+  });
 });

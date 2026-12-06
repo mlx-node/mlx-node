@@ -10,6 +10,7 @@
 
 import { randomUUID } from 'node:crypto';
 import { access } from 'node:fs/promises';
+import { isIPv4, isIPv6 } from 'node:net';
 import { join } from 'node:path';
 
 import type {
@@ -658,14 +659,18 @@ export async function dispatchLocalRemoteCall(
 // ---------------------------------------------------------------------------
 
 export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
-  const bindHost = opts.bindHost ?? '0.0.0.0';
+  const bindHost = opts.bindHost ?? '::';
   const localDeviceName = (opts.deviceName?.trim() || defaultHostName()).slice(0, MAX_HOST_NAME_LENGTH);
   const hardwareLabel = opts.hardwareLabel ?? (process.platform === 'darwin' ? 'Mac' : process.platform);
   const pairTimeoutMs = opts.pairTimeoutMs ?? DEFAULT_PAIR_TIMEOUT_MS;
 
   const getLanAddressesFn: () => LocalLanAddresses =
     opts.getLanAddresses ??
-    (bindHost === '127.0.0.1' ? () => ({ ipv4: ['127.0.0.1'], ipv6: [] }) : () => listLocalLanAddresses());
+    (bindHost === '127.0.0.1'
+      ? () => ({ ipv4: ['127.0.0.1'], ipv6: [] })
+      : bindHost === '::1'
+        ? () => ({ ipv4: [], ipv6: ['::1'] })
+        : () => listLocalLanAddresses());
 
   let identity: HostIdentity | null = null;
   let store: RemoteStore | null = null;
@@ -742,8 +747,18 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
     return next;
   };
 
-  const getLocalAddressesList = (): string[] => {
+  const getReachableLanAddresses = (): LocalLanAddresses => {
     const lan = getLanAddressesFn();
+    const family =
+      gateway?.getBoundFamily() ??
+      (bindHost === '::' ? 'dual' : isIPv4(bindHost) ? 'ipv4' : isIPv6(bindHost) ? 'ipv6' : 'dual');
+    if (family === 'ipv4') return { ipv4: lan.ipv4, ipv6: [] };
+    if (family === 'ipv6') return { ipv4: [], ipv6: lan.ipv6 };
+    return lan;
+  };
+
+  const getLocalAddressesList = (): string[] => {
+    const lan = getReachableLanAddresses();
     return dedupeStrings([...lan.ipv4, ...lan.ipv6]);
   };
 
@@ -939,7 +954,7 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
       hardware: hardwareLabel,
       pairingOpen,
       ...(opts.mdnsSocketFactory !== undefined ? { socketFactory: opts.mdnsSocketFactory } : {}),
-      getAddresses: getLanAddressesFn,
+      getAddresses: getReachableLanAddresses,
       ...(opts.mdnsGoodbyeDelayMs !== undefined ? { goodbyeDelayMs: opts.mdnsGoodbyeDelayMs } : {}),
     });
 

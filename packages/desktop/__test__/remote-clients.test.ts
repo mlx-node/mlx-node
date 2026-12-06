@@ -253,6 +253,27 @@ describe('Mode 2: createRemoteEngineProxy', () => {
     expect(isAbsolute(models[1]!.path)).toBe(true);
   });
 
+  it('excludes non-chat ASR, TTS, and rerank checkpoints from converted remote models while keeping chat and decision models', () => {
+    const models = convertRemoteModelsPayload(
+      {
+        object: 'list',
+        data: [
+          { id: 'qwen3-asr-1.7b', modality: 'audio', task: 'asr', model_family: 'qwen3-asr' },
+          { id: 'qwen3-tts-0.6b', modality: 'audio', task: 'tts', model_family: 'qwen3-tts' },
+          { id: 'harrier-rerank', modality: 'text', task: 'rerank', model_family: 'harrier' },
+          { id: 'audio-only-model', modality: 'audio' },
+          { id: 'qwen3-32b-4bit', model_family: 'qwen3', supports_images: true },
+          { id: 'clairic-extractor', model_family: 'clairic', kind: 'decision' },
+        ],
+      },
+      'studio-host',
+    );
+
+    expect(models.map((m) => m.name)).toEqual(['qwen3-32b-4bit', 'clairic-extractor']);
+    expect(models[0]?.modelType).toBe('qwen3');
+    expect(models[1]?.kind).toBe('decision');
+  });
+
   it('proxies /v1/models, /health, and SSE /v1/messages over PQ TLS + cert pin, enforces local token, swaps tokens, and publishes/cleans desktop endpoint', async () => {
     const identity = await createHostIdentity('Mac Studio PQ');
     const deviceToken = 'studio-device-token-secret-xyz';

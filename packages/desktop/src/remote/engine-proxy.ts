@@ -355,6 +355,13 @@ export function convertRemoteModelsPayload(payload: unknown, hostId: string): De
   for (const rawItem of rawList) {
     if (typeof rawItem !== 'object' || rawItem === null || Array.isArray(rawItem)) continue;
     const item = rawItem as Record<string, unknown>;
+    // Exclude non-chat capabilities (ASR, TTS, voice, rerank, embeddings) so Chat/Work
+    // never offers or defaults to a checkpoint that cannot answer chat requests.
+    const rawModality = typeof item.modality === 'string' ? item.modality.trim().toLowerCase() : '';
+    const rawTask = typeof item.task === 'string' ? item.task.trim().toLowerCase() : '';
+    if (rawModality === 'audio') continue;
+    if (rawTask.length > 0 && rawTask !== 'chat' && rawTask !== 'decision') continue;
+
     const rawId = typeof item.id === 'string' ? item.id : typeof item.name === 'string' ? item.name : '';
     const id = rawId.trim();
     if (id.length === 0 || seen.has(id)) continue;

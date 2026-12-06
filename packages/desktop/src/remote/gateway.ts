@@ -119,6 +119,8 @@ export interface RemoteGatewayOptions {
   wsOptions?: WsOptions;
 }
 
+export type GatewayBoundFamily = 'dual' | 'ipv4' | 'ipv6';
+
 export interface RemoteGateway {
   start(): Promise<{ port: number }>;
   stop(): Promise<void>;
@@ -127,6 +129,7 @@ export interface RemoteGateway {
   getConnectedDeviceIds(): ReadonlySet<string>;
   getActiveConnectionCount(): number;
   getBoundPort(): number | null;
+  getBoundFamily(): GatewayBoundFamily | null;
 }
 
 export interface VerifiedPqTlsConnection {
@@ -415,7 +418,7 @@ interface ActiveProxyCall {
 
 export function createRemoteGateway(opts: RemoteGatewayOptions): RemoteGateway {
   const { identity, store, getMode, getHostName, getInferenceTarget } = opts;
-  const listenHost = opts.host ?? '0.0.0.0';
+  const listenHost = opts.host ?? '::';
 
   const activeSockets = new Set<net.Socket>();
   const activeSessions = new Set<ActiveControlSession>();
@@ -423,6 +426,7 @@ export function createRemoteGateway(opts: RemoteGatewayOptions): RemoteGateway {
   const activeProxyCalls = new Set<ActiveProxyCall>();
 
   let boundPort: number | null = null;
+  let boundFamily: GatewayBoundFamily | null = null;
   let started = false;
   let stopping = false;
 
@@ -1074,27 +1078,52 @@ export function createRemoteGateway(opts: RemoteGatewayOptions): RemoteGateway {
         throw new Error('Cannot start remote gateway while it is stopping');
       }
 
-      return await new Promise<{ port: number }>((resolve, reject) => {
-        const onError = (err: Error): void => {
-          server.off('listening', onListening);
-          reject(err);
-        };
-        const onListening = (): void => {
-          server.off('error', onError);
-          const addr = server.address();
-          if (addr === null || typeof addr === 'string') {
-            reject(new Error('Remote gateway did not bind to a TCP address'));
-            return;
-          }
-          started = true;
-          boundPort = addr.port;
-          resolve({ port: boundPort });
-        };
+      const tryListen = (host: string, dualStack: boolean): Promise<{ port: number; family: GatewayBoundFamily }> =>
+        new Promise((resolve, reject) => {
+          const onError = (err: Error): void => {
+            server.off('listening', onListening);
+            reject(err);
+          };
+          const onListening = (): void => {
+            server.off('error', onError);
+            const addr = server.address();
+            if (addr === null || typeof addr === 'string') {
+              reject(new Error('Remote gateway did not bind to a TCP address'));
+              return;
+            }
+            const family: GatewayBoundFamily = dualStack ? 'dual' : addr.family === 'IPv6' ? 'ipv6' : 'ipv4';
+            resolve({ port: addr.port, family });
+          };
 
-        server.once('error', onError);
-        server.once('listening', onListening);
-        server.listen(opts.port, listenHost);
-      });
+          server.once('error', onError);
+          server.once('listening', onListening);
+          if (dualStack) {
+            server.listen({ port: opts.port, host, ipv6Only: false });
+          } else {
+            server.listen(opts.port, host);
+          }
+        });
+
+      let bound: { port: number; family: GatewayBoundFamily };
+      if (listenHost === '::') {
+        try {
+          bound = await tryListen('::', true);
+        } catch (err) {
+          const code = (err as NodeJS.ErrnoException).code;
+          if (code === 'EAFNOSUPPORT' || code === 'EADDRNOTAVAIL' || code === 'EINVAL' || code === 'EPROTONOSUPPORT') {
+            bound = await tryListen('0.0.0.0', false);
+          } else {
+            throw err;
+          }
+        }
+      } else {
+        bound = await tryListen(listenHost, false);
+      }
+
+      started = true;
+      boundPort = bound.port;
+      boundFamily = bound.family;
+      return { port: boundPort };
     },
 
     async stop(): Promise<void> {
@@ -1102,6 +1131,7 @@ export function createRemoteGateway(opts: RemoteGatewayOptions): RemoteGateway {
       stopping = true;
       started = false;
       boundPort = null;
+      boundFamily = null;
 
       for (const pending of Array.from(pendingUpgrades)) {
         pending.abort(503, 'Control panel unavailable');
@@ -1166,6 +1196,10 @@ export function createRemoteGateway(opts: RemoteGatewayOptions): RemoteGateway {
 
     getBoundPort(): number | null {
       return boundPort;
+    },
+
+    getBoundFamily(): GatewayBoundFamily | null {
+      return boundFamily;
     },
   };
 }
