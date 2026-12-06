@@ -204,6 +204,15 @@ fn promotions(inner: &Inner) -> u64 {
         .load(Ordering::Acquire)
 }
 
+fn promotion_refusals(inner: &Inner) -> u64 {
+    inner
+        .decoder
+        .weights
+        .live
+        .promotion_refusals
+        .load(Ordering::Acquire)
+}
+
 /// Turn 1 on a refused store publishes three states; its close finds a host
 /// with room and moves the store up: 12 slots in every layer, `direct`,
 /// no fallback, no halved prefill, the slot fills' readers gone, one
@@ -487,9 +496,12 @@ fn a_refused_allocation_half_way_leaves_a_partial_store_for_the_next_turn() {
 /// whole one at `slots` of the experts' rows). One byte under the last
 /// layer's need, the move refuses before any bank drops: every slot keeps
 /// its expert, the ledger and the residency are the refused store's. At
-/// the need every layer's admission passes and the store moves.
+/// the need every layer's admission passes and the store moves. A close the
+/// gate refuses counts nothing; a move the host refuses counts one refusal;
+/// a later move counts a promotion and no refusal.
 /// MUTATION: the move skips the check of its largest step → red (the last
 /// layer is refused after every other layer dropped its warm slots).
+/// MUTATION: the refusal before any bank drops is not counted → red.
 #[test]
 fn a_move_the_host_cannot_finish_keeps_every_warm_slot() {
     let bank = bank_bytes();
@@ -506,6 +518,7 @@ fn a_move_the_host_cannot_finish_keeps_every_warm_slot() {
     let a = prompt(68, 1);
     let mut tried = host_gate_model(bank);
     whole_turn(&mut tried, 1, &a, 2, busy);
+    assert_eq!((promotions(&tried), promotion_refusals(&tried)), (0, 0));
     let slots = tried.decoder.weights.plan.partial_expert_slots as u64;
     let (partial_bytes, ..) = tried.decoder.weights.slot_ledger();
     assert_eq!(slot_counts(&tried), vec![Some(slots as usize); LAYERS]);
@@ -556,7 +569,7 @@ fn a_move_the_host_cannot_finish_keeps_every_warm_slot() {
             assert_eq!(allocated, bank);
             assert_eq!(weights.live.residency(), Residency::Direct);
             assert_eq!(slot_counts(&tried), vec![Some(EXPERTS); LAYERS]);
-            assert_eq!(promotions(&tried), 1);
+            assert_eq!((promotions(&tried), promotion_refusals(&tried)), (1, 1));
         } else {
             assert_eq!(asked, vec![growth + staging]);
             assert_eq!(weights.live.residency(), Residency::HostGate);
@@ -566,52 +579,10 @@ fn a_move_the_host_cannot_finish_keeps_every_warm_slot() {
                 .map(|layer| weights.slot_occupants(layer))
                 .collect();
             assert_eq!(kept, warm, "every warm slot stays");
-            assert_eq!(promotions(&tried), 0);
+            assert_eq!((promotions(&tried), promotion_refusals(&tried)), (0, 1));
             assert!(tried.decoder.host_prefill_scratch.is_some());
         }
     }
-}
-
-fn promotion_refusals(inner: &Inner) -> u64 {
-    inner
-        .decoder
-        .weights
-        .live
-        .promotion_refusals
-        .load(Ordering::Acquire)
-}
-
-/// A close the gate refuses counts nothing. A close the gate admits but
-/// whose growth the host cannot take counts one refusal and keeps the
-/// partial store; a later close that moves counts a promotion and no
-/// refusal.
-/// MUTATION: the refusal before any bank drops is not counted → red.
-#[test]
-fn a_move_the_host_refuses_before_any_bank_drops_is_counted() {
-    let bank = bank_bytes();
-    let busy = edge(bank) + bank / 24;
-    let quiet = 3 << 30;
-    let mut inner = host_gate_model(bank);
-    whole_turn(&mut inner, 1, &prompt(68, 1), 2, busy);
-    let residency = |inner: &Inner| inner.decoder.weights.live.residency();
-    assert_eq!(residency(&inner), Residency::HostGate);
-    assert_eq!((promotions(&inner), promotion_refusals(&inner)), (0, 0));
-    let moved = {
-        let _host = memory::scoped_test_host(host_with(quiet + own(&inner)));
-        inner
-            .promote_store(&mut |_| Err(Error::from_reason("the host holds no more")))
-            .unwrap()
-    };
-    assert!(!moved);
-    assert_eq!(residency(&inner), Residency::HostGate);
-    assert_eq!((promotions(&inner), promotion_refusals(&inner)), (0, 1));
-    let moved = {
-        let _host = memory::scoped_test_host(host_with(quiet + own(&inner)));
-        inner.promote_store(&mut |_| Ok(())).unwrap()
-    };
-    assert!(moved);
-    assert_eq!(residency(&inner), Residency::Direct);
-    assert_eq!((promotions(&inner), promotion_refusals(&inner)), (1, 1));
 }
 
 /// Pass size alone moves bits, so a state the refused store wrote on halved

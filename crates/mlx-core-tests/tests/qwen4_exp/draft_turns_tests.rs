@@ -386,102 +386,6 @@ fn persistent_cache_baseline() -> &'static PersistentCacheBaseline {
     })
 }
 
-/// A drafted turn, then a second turn on the same sequence. At the first
-/// turn's end the context holds the turn's rows with the K/V a stepper's
-/// own cycles over the same forced proposals give, and no layer is tapped.
-/// The second turn resumes the live row, drafts, and at its first proposal
-/// holds that context followed by its prompt's rows, as the stepper's
-/// does. Both turns give the plain turns' text and tokens.
-/// MUTATION: the turn's end leaves the taps on → red (turn 1's end turns
-/// the taps off).
-#[test]
-fn a_drafted_turn_carries_its_context_into_the_next_turn() {
-    let _host = memory::scoped_fixture_host();
-    const FIRST: i32 = 12;
-    const SECOND: i32 = 8;
-    let model = || chat_model(reuse_over(direct_inner()));
-    let c = super::route_step::moe_shape_config();
-    let draft = Arc::new(moe_draft(c.hidden_size, c.vocab_size, c.num_hidden_layers));
-    let (first, mut plain, plain1) = full_length_driver(model, 40, FIRST, 1);
-    let h1 = plain1.turn.tokens.clone();
-    let second = concat(&[&h1, &prompt(3, 7)]);
-    let plain2 = plain.turn("a", &second, SECOND, false);
-    assert_eq!(plain2.cached as usize, h1.len(), "plain: turn 2 resumes");
-    drop(plain);
-
-    let mut run = Driver::new(with_draft(model(), &draft));
-    let ks1 = run.force(&plain1.turn.tokens);
-    let got1 = run.turn("a", &first, FIRST, true);
-    assert_eq!(got1.turn, plain1.turn, "turn 1");
-    assert_eq!(
-        run.state.inner.decoder.hidden_tap_layers(),
-        None,
-        "turn 1's end turns the taps off"
-    );
-    let seq = run.seq("a");
-    let checked = assert_forced_accepts(run.slot(), seq, &ks1.borrow(), "turn 1");
-    assert!(
-        checked >= ROWS - 1,
-        "turn 1: {checked} drafted cycles checked"
-    );
-
-    let mut reference = tapped(model(), &draft);
-    drafted_turn(
-        &mut reference,
-        seq,
-        &first,
-        ROWS,
-        FIRST as usize,
-        Some(&h1[first.len()..]),
-        true,
-        nothing,
-    );
-    assert_eq!(
-        context(&run.state.inner).token_history(),
-        h1.as_slice(),
-        "turn 1's end: the context holds the turn's rows"
-    );
-    assert_same_rows(
-        context(&run.state.inner),
-        context(&reference),
-        "turn 1's end: the context",
-    );
-    finish(&mut reference);
-    let (cached, _) = turn(&mut reference, seq, &second);
-    assert_eq!(cached, h1.len(), "the reference resumes the live row");
-    assert!(
-        reference.draft_stepper(ROWS).unwrap().is_some(),
-        "the reference follows its history"
-    );
-
-    let ks2 = run.force(&plain2.turn.tokens);
-    let got2 = run.drafted("a", &second, SECOND, |inner| {
-        assert_same_rows(
-            context(inner),
-            context(&reference),
-            "turn 2's first proposal: the context",
-        );
-    });
-    assert_eq!(got2.turn, plain2.turn, "turn 2");
-    assert_eq!(
-        got2.cached as usize,
-        h1.len(),
-        "turn 2 resumes the live row"
-    );
-    let records = run.slot();
-    assert_eq!(records.starts, [(seq, true), (seq, true)]);
-    let checked = assert_forced_accepts(records, seq, &ks2.borrow(), "turn 2");
-    assert!(checked >= 1, "turn 2: {checked} drafted cycles checked");
-    eprintln!(
-        "carry: turn 1 forced {:?}, turn 2 forced {:?}; history {} then {} rows",
-        ks1.borrow(),
-        ks2.borrow(),
-        h1.len(),
-        got2.turn.tokens.len()
-    );
-    assert_eq!(run.state.inner.decoder.hidden_tap_layers(), None);
-}
-
 /// The server's request (no depth: the model's rule sets each verify's
 /// rows) on a drafted turn whose first proposals are refused and later ones
 /// right, then a plain turn on the same live row. The rule picks more than
@@ -814,12 +718,19 @@ fn keeps_the_persistent_cache(rule: bool, early: bool) {
     }
 }
 
-/// The app's regenerate (the same conversation again: the history goes back
-/// to a stored state) and edit (the last message changed: the history
-/// leaves the row inside its last turn) on a sequence with the draft
-/// attached. Each restores the state turn 1 published, rebuilds the context
-/// from its own prefill's taps, drafts, and gives the plain model's text and
-/// tokens for the same turns.
+/// A drafted turn, then a second turn on the same sequence. At the first
+/// turn's end the context holds the turn's rows with the K/V a stepper's
+/// own cycles over the same forced proposals give, and no layer is tapped.
+/// The second turn resumes the live row, drafts, and at its first proposal
+/// holds that context followed by its prompt's rows, as the stepper's
+/// does. Then the app's regenerate (the same conversation again: the
+/// history goes back to a stored state) and edit (the last message changed:
+/// the history leaves the row inside its last turn). Each restores the
+/// state turn 1 published, rebuilds the context from its own prefill's
+/// taps, drafts, and gives the plain model's text and tokens for the same
+/// turns.
+/// MUTATION: the turn's end leaves the taps on → red (turn 1's end turns
+/// the taps off).
 #[test]
 fn a_regenerate_and_an_edit_draft_on_a_rebuilt_context() {
     let _host = memory::scoped_fixture_host();
@@ -846,13 +757,61 @@ fn a_regenerate_and_an_edit_draft_on_a_rebuilt_context() {
     drop(plain);
 
     let mut run = Driver::new(with_draft(model(), &draft));
-    run.force(&a1.turn.tokens);
+    let ks1 = run.force(&a1.turn.tokens);
     let got_a1 = run.turn("a", &first, MAX_NEW, true);
     assert_eq!(got_a1.turn, a1.turn, "a1");
-    run.force(&a2.turn.tokens);
-    let got_a2 = run.turn("a", &second, MAX_NEW, true);
-    assert_eq!(got_a2.turn, a2.turn, "a2");
+    assert_eq!(
+        run.state.inner.decoder.hidden_tap_layers(),
+        None,
+        "a1's end turns the taps off"
+    );
     let seq = run.seq("a");
+    let checked = assert_forced_accepts(run.slot(), seq, &ks1.borrow(), "a1");
+    assert!(checked >= ROWS - 1, "a1: {checked} drafted cycles checked");
+
+    let mut reference = tapped(model(), &draft);
+    drafted_turn(
+        &mut reference,
+        seq,
+        &first,
+        ROWS,
+        MAX_NEW as usize,
+        Some(&h1[first.len()..]),
+        true,
+        nothing,
+    );
+    assert_eq!(
+        context(&run.state.inner).token_history(),
+        h1.as_slice(),
+        "a1's end: the context holds the turn's rows"
+    );
+    assert_same_rows(
+        context(&run.state.inner),
+        context(&reference),
+        "a1's end: the context",
+    );
+    finish(&mut reference);
+    let (cached, _) = turn(&mut reference, seq, &second);
+    assert_eq!(cached, h1.len(), "the reference resumes the live row");
+    assert!(
+        reference.draft_stepper(ROWS).unwrap().is_some(),
+        "the reference follows its history"
+    );
+
+    let ks2 = run.force(&a2.turn.tokens);
+    let got_a2 = run.drafted("a", &second, MAX_NEW, |inner| {
+        assert_same_rows(
+            context(inner),
+            context(&reference),
+            "a2's first proposal: the context",
+        );
+    });
+    drop(reference);
+    assert_eq!(got_a2.turn, a2.turn, "a2");
+    assert_eq!(got_a2.cached as usize, h1.len(), "a2 resumes the live row");
+    let checked = assert_forced_accepts(run.slot(), seq, &ks2.borrow(), "a2");
+    assert!(checked >= 1, "a2: {checked} drafted cycles checked");
+    assert_eq!(run.state.inner.decoder.hidden_tap_layers(), None);
     for (name, tokens, plain_turn) in [
         ("the regenerate", &second, &again),
         ("the edit", &edited, &edit),

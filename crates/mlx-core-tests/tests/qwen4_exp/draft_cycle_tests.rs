@@ -771,153 +771,19 @@ fn verify_real_draft_sampled_cycles(trials: usize) {
     );
 }
 
-/// What `trials` sampled cycles (draft width 2, `top_k = 4`) from the same
-/// state give with injected drawn proposals: the first token's counts, the
-/// first proposal's accept rate, the target's distribution `p` after the
-/// anchor, and the row `q` the first proposal was drawn from.
-fn sampled_drawn_cycles(trials: usize) -> (Vec<u64>, f64, Vec<f64>, Vec<f64>) {
-    let draft = tiny_draft();
-    let mut inner = tiny_inner();
-    inner.activate_paged_seq(1).unwrap();
-    inner.decoder.draft_taps_on(&draft).unwrap();
-    let logits = inner.decoder.prefill_prompt(&prompt(21, 3)).unwrap();
-    let anchor = argmax(&logits);
-    let passes = inner.decoder.take_hidden_taps();
-    let base = inner.decoder.snapshot();
-    let mut base_context = DFlash2ContextCache::new(&draft.config);
-    decoder::follow_history(&draft, &mut base_context, &passes, &inner.decoder.history).unwrap();
-    let params = extract_chat_params(&ChatConfig {
-        temperature: Some(1.0),
-        top_k: Some(4),
-        ..Default::default()
-    });
-    let vocab = inner.decoder.config.vocab_size;
-    let p = distribution_after(&mut inner, &base, &[anchor], &params);
-    let mut ranked: Vec<usize> = (0..vocab).collect();
-    ranked.sort_by(|&a, &b| p[b].total_cmp(&p[a]).then(a.cmp(&b)));
-    let rows: Vec<(Vec<i32>, Vec<f64>)> = (0..DFLASH2_DRAFT_PROPOSALS)
-        .map(|r| {
-            if r == 0 {
-                tilted_row(&ranked, &p)
-            } else {
-                let ids: Vec<i32> = ranked[4 * r..4 * r + 4].iter().map(|&t| t as i32).collect();
-                (ids, vec![0.25; 4])
-            }
-        })
-        .collect();
-    let q = {
-        let (support, probs) = &rows[0];
-        let total: f64 = probs.iter().sum();
-        let mut q = vec![0.0; vocab];
-        for (&t, &w) in support.iter().zip(probs) {
-            q[t as usize] = w / total;
-        }
-        q
-    };
-    let mut first = vec![0u64; vocab];
-    let mut accepted = 0usize;
-    for trial in 0..trials {
-        let mut context = base_context.clone();
-        let mut stepper =
-            decoder::DraftStepper::new(&mut inner.decoder, &draft, &mut context, 3).unwrap();
-        let rows = rows.clone();
-        let mut draws = StdRng::seed_from_u64(0x5EED + trial as u64);
-        stepper.drawn = Some(Box::new(move |_| {
-            let mut ids = Vec::new();
-            let mut dists = Vec::new();
-            for (support, probs) in &rows {
-                let dist = mlx_core::sampling::SparseDistribution::from_parts(
-                    support.clone(),
-                    probs.clone(),
-                    vocab,
-                )
-                .unwrap();
-                let total: f64 = probs.iter().sum();
-                let mut u = rand::RngExt::random::<f64>(&mut draws) * total;
-                let mut pick = support[support.len() - 1];
-                for (&t, &w) in support.iter().zip(probs) {
-                    if u < w {
-                        pick = t;
-                        break;
-                    }
-                    u -= w;
-                }
-                ids.push(pick as u32);
-                dists.push(dist);
-            }
-            (ids, dists)
-        }));
-        let mut rng = StdRng::seed_from_u64(trial as u64);
-        let mut proposal = stepper.propose(anchor, 2, &params, &mut rng).unwrap();
-        assert_eq!(proposal.draft_sparse_dists.len(), 2, "two drawn rows");
-        let mut ids = vec![anchor];
-        ids.extend(proposal.draft_ids.iter().map(|&d| d as u32));
-        let d0 = proposal.draft_ids[0];
-        let logits = stepper.verify(&ids).unwrap().logits;
-        let (k, boundary) =
-            accept_dspark_proposal(&logits, &mut proposal, &[], &params, &mut rng, None).unwrap();
-        stepper.commit(k + 1, ids.len()).unwrap();
-        drop(stepper);
-        let token = if k >= 1 {
-            d0 as usize
-        } else {
-            boundary as usize
-        };
-        first[token] += 1;
-        accepted += usize::from(k >= 1);
-        inner
-            .decoder
-            .paged
-            .as_mut()
-            .unwrap()
-            .rollback_last_tokens((k + 1) as u32)
-            .unwrap();
-        inner.decoder.restore_state(base.clone());
-    }
-    (first, accepted as f64 / trials as f64, p, q)
-}
-
 fn tv(a: &[f64], b: &[f64]) -> f64 {
     a.iter().zip(b).map(|(x, y)| (x - y).abs()).sum::<f64>() / 2.0
 }
 
 /// One sampled cycle from the same state keeps the rule (ATTACK section 4):
-/// 1. Real `tiny_draft` over 240 seeds verifies reported sparse rows, drawn ID
-///    calibration (`chi_square_p` vs `q`), independent target preservation
-///    (`chi_square_p` vs `p`), and accept rate `sum min(p, q)`.
-/// 2. Injected tilted proposals over 300 seeds (`top_k = 4`, draft width 2)
-///    verify high-overlap (`0.3 < alpha < 0.95`) first-token distribution and
-///    accept rate `sum min(p, q)`.
-///
-/// MUTATION: the proposal hands the engine the rows one position late →
-/// red (distribution).
+/// the real `tiny_draft` over 240 seeds verifies reported sparse rows, drawn ID
+/// calibration (`chi_square_p` vs `q`), independent target preservation
+/// (`chi_square_p` vs `p`), and accept rate `sum min(p, q)`. The injected
+/// tilted rows are checked by
+/// `a_sampled_cycle_of_four_rows_keeps_the_target_pair_distribution`.
 #[test]
 fn a_sampled_cycle_keeps_the_target_distribution() {
     verify_real_draft_sampled_cycles(240);
-    const TRIALS: usize = 300;
-    let (counts, rate, p, q) = sampled_drawn_cycles(TRIALS);
-    let alpha: f64 = p.iter().zip(&q).map(|(a, b)| a.min(*b)).sum();
-    let freq: Vec<f64> = counts.iter().map(|&c| c as f64 / TRIALS as f64).collect();
-    let (stat, dof, p_val) = chi_square_p(&counts, &p);
-    eprintln!(
-        "sampled cycle (drawn true, {TRIALS} trials): chi2 {stat:.2} dof {dof} p {p_val:.3e} tv(freq, p) {:.4} tv(q, p) {:.4} accept rate {rate:.4} sum min(p, q) {alpha:.4}",
-        tv(&freq, &p),
-        tv(&q, &p)
-    );
-    assert!(
-        alpha > 0.3 && alpha < 0.95,
-        "the rows overlap the target: {alpha}"
-    );
-    assert!(
-        !p_val.is_nan() && p_val >= 1e-6,
-        "drawn true: the first token follows the target: chi2 {stat:.2} dof {dof} p {p_val:.3e}"
-    );
-    let sigma = (alpha * (1.0 - alpha) / TRIALS as f64).sqrt();
-    assert!(
-        (rate - alpha).abs() <= 5.0 * sigma,
-        "drawn true: accept rate {rate} against sum min(p, q) {alpha} (5 sigma = {:.4})",
-        5.0 * sigma
-    );
 }
 
 /// The target's sampling distribution after `tokens` fed from `base`, the
@@ -1112,6 +978,8 @@ fn sampled_pairs(trials: usize) -> (Vec<u64>, Vec<f64>, f64, f64, f64) {
 /// the second proposal is accepted (`k >= 2`) in some cycles.
 /// MUTATION: every proposal hands the engine the first proposal's row →
 /// red (pairs).
+/// MUTATION: the proposal hands the engine the rows one position late →
+/// red (row 0 accept rate, pairs).
 #[test]
 fn a_sampled_cycle_of_four_rows_keeps_the_target_pair_distribution() {
     const TRIALS: usize = 400;
@@ -1122,6 +990,10 @@ fn a_sampled_cycle_of_four_rows_keeps_the_target_pair_distribution() {
     eprintln!(
         "sampled pairs ({TRIALS} trials): chi2 {stat:.2} dof {dof} p {p_val:.3e} tv(freq, joint) {:.4} over {cells} pairs, row0 accept {rate0:.4} (expected {alpha0:.4}), second proposal accepted {second:.4}",
         tv(&freq, &joint)
+    );
+    assert!(
+        alpha0 > 0.3 && alpha0 < 0.95,
+        "the rows overlap the target: {alpha0}"
     );
     let sigma0 = (alpha0 * (1.0 - alpha0) / TRIALS as f64).sqrt();
     assert!(

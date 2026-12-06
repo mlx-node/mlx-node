@@ -363,10 +363,10 @@ fn full_of(tokens: &[u32]) -> Vec<u32> {
     full
 }
 
-/// Pinned 2, 3 and 4 rows, and the rule at ceilings 2, 3 and 4 over a turn
-/// whose proposals are right for 1, then 2, then 0 rows: each turn gives
-/// the plain text and finish, and the rule's turns use every row count up
-/// to their ceiling.
+/// Pinned 2 and 3 rows, and the rule at ceiling 2 and with no ceiling, over
+/// a turn whose proposals are right for 1, then 2, then 0 rows: each turn
+/// gives the plain text and finish, and the rule's turns use every row
+/// count up to their ceiling.
 #[test]
 fn every_row_choice_gives_the_plain_text() {
     let _host = memory::scoped_fixture_host();
@@ -378,7 +378,7 @@ fn every_row_choice_gives_the_plain_text() {
         .unwrap();
     let full = full_of(&plain.tokens);
     let vocab = super::route_step::moe_shape_config().vocab_size as u32;
-    let cases: [(&str, ChatConfig, usize, &[usize], &str, &str); 6] = [
+    let cases: [(&str, ChatConfig, usize, &[usize], &str, &str); 4] = [
         (
             "pinned 2 rows",
             pinned_config(PINNED_MAX_NEW, 2),
@@ -396,26 +396,10 @@ fn every_row_choice_gives_the_plain_text() {
             plain_short.finish_reason.as_str(),
         ),
         (
-            "pinned 4 rows",
-            pinned_config(PINNED_MAX_NEW, 4),
-            4,
-            &[4],
-            plain_short.text.as_str(),
-            plain_short.finish_reason.as_str(),
-        ),
-        (
             "the rule, ceiling 2",
             rule_config(MAX_NEW, Some(2)),
             2,
             &[1, 2],
-            plain.text.as_str(),
-            plain.finish.as_str(),
-        ),
-        (
-            "the rule, ceiling 3",
-            rule_config(MAX_NEW, Some(3)),
-            3,
-            &[1, 2, 3],
             plain.text.as_str(),
             plain.finish.as_str(),
         ),

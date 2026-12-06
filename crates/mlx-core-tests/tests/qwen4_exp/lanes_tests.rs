@@ -182,13 +182,19 @@ fn cached_alone() -> &'static [Alone; 4] {
 
 /// Each of 2, 3 and 4 lanes at different depths gives, step for step, the
 /// logits bits it gives alone; after the lane steps its history, page cursor and every state array equal the
-/// lone run's, and so do the logits of the steps it then runs alone.
+/// lone run's, and so do the logits of the steps it then runs alone. A lane
+/// step waits for the GPU once, at its end: the checked evals that find
+/// work in flight are exactly the step's own, one per step, over steps that
+/// cross page blocks and store index blocks. The fixture's per-row host
+/// routes are reads, not evals (counted apart).
 /// MUTATION lane-cross: a lane's GDN and PLE rows run on the next lane's
 /// state → red.
 /// MUTATION lane-pages: an attention row runs on the pages of the lane
 /// before it → red.
 /// MUTATION lane-history: the step leaves the lanes' histories behind
 /// their pages → red.
+/// MUTATION lane-drain: each attention row drains its page write before the
+/// next row → red.
 #[test]
 fn each_lane_gives_the_bits_it_gives_alone() {
     let _host = memory::scoped_fixture_host();
@@ -205,9 +211,36 @@ fn each_lane_gives_the_bits_it_gives_alone() {
         let initial_blocks: Vec<usize> = seqs.iter().map(|&s| seq_blocks(&inner, s)).collect();
         let mut crossed_at: Vec<Option<usize>> = vec![None; n];
         let readbacks = inner.decoder.route_readbacks;
+        mlx_core::array::take_waited_evals();
         for (k, want) in by_step(lone, STEPS).iter().enumerate() {
             let rows: Vec<(u32, u32)> = (0..n).map(|j| (seqs[j], pick(&last[j]))).collect();
-            last = step_rows(&mut inner, &rows);
+            let logits = inner.run_paged_decode_step_batched(&rows).unwrap();
+            let mut waited = mlx_core::array::take_waited_evals();
+            if k == 0 {
+                // The model's first row-kernel pass pairs projection banks
+                // once and keeps them.
+                waited.retain(|context| context != "Qwen4 paired projection preparation");
+            }
+            if mlx_core::engine::persistence::compiled_forward_backend_available()
+                || super::cuda_qwen4_fast_enabled()
+            {
+                assert!(
+                    waited.is_empty(),
+                    "{n} lanes step {k}: direct-mode Metal/CUDA lane step should flush asynchronously without a pre-sample blocking eval, got {waited:?}"
+                );
+            } else {
+                assert_eq!(
+                    waited,
+                    ["qwen4::decoder::lanes"],
+                    "{n} lanes step {k}: blocking evals"
+                );
+            }
+            assert_eq!(logits.shape().unwrap()[..2], [n as i64, 1]);
+            let values = f32s(&logits);
+            last = values
+                .chunks(values.len() / n)
+                .map(<[f32]>::to_vec)
+                .collect();
             for j in 0..n {
                 if crossed_at[j].is_none() && seq_blocks(&inner, seqs[j]) > initial_blocks[j] {
                     crossed_at[j] = Some(k);
@@ -265,67 +298,6 @@ fn each_lane_gives_the_bits_it_gives_alone() {
                 );
             }
         }
-    }
-}
-
-/// A lane step of 2, 3 or 4 rows waits for the GPU once, at its end: the
-/// checked evals that find work in flight are exactly the step's own, one
-/// per step, over steps that cross page blocks and store index blocks. The
-/// fixture's per-row host routes are reads, not evals (counted apart).
-/// MUTATION lane-drain: each attention row drains its page write before the
-/// next row → red.
-#[test]
-fn a_lane_step_waits_once() {
-    let _host = memory::scoped_fixture_host();
-    for n in 2..=decoder::LANE_ROWS {
-        let prompts: Vec<Vec<u32>> = (0..n).map(|j| prompt(DEPTHS[j], j as u32 + 1)).collect();
-        let seqs: Vec<u32> = (1..=n as u32).collect();
-        let mut inner = direct_inner();
-        let mut last: Vec<Vec<f32>> = (0..n)
-            .map(|j| prefill(&mut inner, seqs[j], &prompts[j]))
-            .collect();
-        let initial_blocks: Vec<usize> = seqs.iter().map(|&s| seq_blocks(&inner, s)).collect();
-        let mut crossed_at: Vec<Option<usize>> = vec![None; n];
-        mlx_core::array::take_waited_evals();
-        for k in 0..STEPS {
-            let rows: Vec<(u32, u32)> = (0..n).map(|j| (seqs[j], pick(&last[j]))).collect();
-            let logits = inner.run_paged_decode_step_batched(&rows).unwrap();
-            let mut waited = mlx_core::array::take_waited_evals();
-            if k == 0 {
-                // The model's first row-kernel pass pairs projection banks
-                // once and keeps them.
-                waited.retain(|context| context != "Qwen4 paired projection preparation");
-            }
-            if mlx_core::engine::persistence::compiled_forward_backend_available()
-                || super::cuda_qwen4_fast_enabled()
-            {
-                assert!(
-                    waited.is_empty(),
-                    "{n} lanes step {k}: direct-mode Metal/CUDA lane step should flush asynchronously without a pre-sample blocking eval, got {waited:?}"
-                );
-            } else {
-                assert_eq!(
-                    waited,
-                    ["qwen4::decoder::lanes"],
-                    "{n} lanes step {k}: blocking evals"
-                );
-            }
-            for j in 0..n {
-                if crossed_at[j].is_none() && seq_blocks(&inner, seqs[j]) > initial_blocks[j] {
-                    crossed_at[j] = Some(k);
-                }
-            }
-            let values = f32s(&logits);
-            last = values
-                .chunks(values.len() / n)
-                .map(<[f32]>::to_vec)
-                .collect();
-        }
-        assert!(
-            matches!((crossed_at[0], crossed_at[1]), (Some(a), Some(b)) if a != b),
-            "{n} lanes: lanes 0 and 1 must cross page boundaries on distinct batched steps: {crossed_at:?}"
-        );
-        assert_eq!(inner.decoder.lane_steps, STEPS as u64);
     }
 }
 

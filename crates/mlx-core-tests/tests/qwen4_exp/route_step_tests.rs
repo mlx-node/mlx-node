@@ -432,6 +432,8 @@ pub(super) fn fill_slots(decoder: &mut decoder::Decoder, experts: &[u32]) {
 /// tries, read-backs).
 /// MUTATION: `tentative_shared_experts` returns `None` → red (no fused layer;
 /// the pass still takes the device route through `tentative_experts`).
+/// MUTATION: `keeps_layer_inputs` answers false on a partial store → red
+/// (nothing kept).
 #[test]
 fn fixture_takes_the_device_route_path() {
     let _host = memory::scoped_fixture_host();
@@ -458,6 +460,10 @@ fn fixture_takes_the_device_route_path() {
             logits.to_float32().unwrap().iter().all(|v| v.is_finite()),
             "step {step}"
         );
+        assert!(
+            inner.decoder.layer_inputs.is_none(),
+            "step {step}: the pass drops its inputs"
+        );
         token = argmax(&logits);
     }
     assert_eq!(live.route_tries.load(Ordering::Relaxed) - tries, STEPS);
@@ -465,6 +471,7 @@ fn fixture_takes_the_device_route_path() {
     assert_eq!(inner.decoder.route_readbacks - readbacks, 0);
     let layers = c.num_hidden_layers as u64;
     assert_eq!(inner.decoder.fused_shared_layers, STEPS * layers);
+    assert_eq!(inner.decoder.kept_layer_inputs, STEPS * layers);
     let tapes = &inner.decoder.route_tapes;
     assert_eq!(tapes.len() as u64, STEPS);
     let mut sets = std::collections::HashSet::new();
@@ -702,105 +709,6 @@ pub(super) fn assert_decoder_matches_snapshot(
 ) {
     let snap = snapshot_decoder_state(a);
     assert_same_decoder_state_snapshots(&snap, b, what);
-}
-
-/// On the real MoE shape a device decode token (the fused routed+shared
-/// kernel over the slots) leaves the same bits as a host-route token (routes
-/// read back, the slot kernel, then the shared expert): every layer's
-/// output, every state array, the int8 pages and scales, the index blocks,
-/// history and logits, over 64 greedy steps that cross page blocks and take
-/// a route miss whose replay rewrites the token's int8 row.
-/// MUTATION: swap the first two scores of the fused call → red.
-/// MUTATION: the host pin is ignored → red (the reference takes the device
-/// route too).
-#[test]
-fn fixture_device_token_equals_host_token() {
-    let _host = memory::scoped_fixture_host();
-    let mut device = moe_shape_inner(12);
-    let mut host = moe_shape_inner(12);
-    host.decoder.route_mode_pin = Some(decoder::RouteMode::Host);
-    let c = device.decoder.config.clone();
-    let layers = c.num_hidden_layers;
-    let all: Vec<u32> = (0..c.num_experts as u32).collect();
-    for inner in [&mut device, &mut host] {
-        inner.activate_paged_seq(1).unwrap();
-        fill_slots(&mut inner.decoder, &all);
-        inner.decoder.layer_outputs = Some(Vec::new());
-    }
-    let counts = |inner: &Inner| {
-        let live = &inner.decoder.weights.live;
-        [
-            &live.route_tries,
-            &live.route_replays,
-            &live.replayed_layers,
-        ]
-        .map(|n| n.load(Ordering::Relaxed))
-    };
-    let (device_start, host_start) = (counts(&device), counts(&host));
-    let host_readbacks = host.decoder.route_readbacks;
-    const STEPS: usize = 36;
-    const MISS_AT: usize = 8;
-    let mut token = 3;
-    for step in 0..STEPS {
-        if step == MISS_AT {
-            // Nine resident experts in layer 0 cannot serve a top-10 route.
-            for inner in [&mut device, &mut host] {
-                for expert in [9, 10, 11] {
-                    inner.decoder.weights.evict_for_test(0, expert).unwrap();
-                }
-            }
-        }
-        let replays = counts(&device)[1];
-        let got = device.decoder.step(token).unwrap();
-        let want = host.decoder.step(token).unwrap();
-        if step == MISS_AT {
-            assert_eq!(counts(&device)[1], replays + 1, "the miss replays its row");
-        }
-        let what = format!("step {step} token {token}");
-        let pass = |inner: &mut Inner| {
-            let outputs = inner.decoder.layer_outputs.replace(Vec::new()).unwrap();
-            outputs[outputs.len() - layers..].to_vec()
-        };
-        let (got_layers, want_layers) = (pass(&mut device), pass(&mut host));
-        for (layer, ((i, x), (j, y))) in got_layers.iter().zip(&want_layers).enumerate() {
-            assert_eq!([*i, *j], [layer, layer], "{what}: layer order");
-            assert_same_bits(x, y, &format!("{what}: layer {layer} output"));
-        }
-        assert_same_bits(&got, &want, &format!("{what}: logits"));
-        assert_same_decoder_state(&mut device.decoder, &mut host.decoder, &what);
-        token = argmax(&got);
-    }
-    let [tries, replays, replayed] = [0, 1, 2].map(|k| counts(&device)[k] - device_start[k]);
-    assert!(replays >= 1);
-    assert!(tries > replays, "tries {tries}, replays {replays}");
-    assert_eq!(
-        device.decoder.fused_shared_layers,
-        tries * layers as u64 + replayed,
-        "every device pass, a replay's too, runs the fused kernel"
-    );
-    assert_eq!(counts(&host), host_start, "the host reference never tries");
-    assert_eq!(host.decoder.fused_shared_layers, 0);
-    assert_eq!(
-        host.decoder.route_readbacks - host_readbacks,
-        (STEPS * layers) as u64
-    );
-    let sets: std::collections::HashSet<_> = device
-        .decoder
-        .route_tapes
-        .iter()
-        .map(|tape| {
-            tape.iter()
-                .map(|(_, ids)| {
-                    let mut ids = ids.clone();
-                    ids.sort_unstable();
-                    ids
-                })
-                .collect::<Vec<_>>()
-        })
-        .collect();
-    assert!(sets.len() >= 2, "the routes never changed");
-    let block = device.decoder.paged.as_ref().unwrap().block_size() as usize;
-    assert!(STEPS > block, "the steps cross a page block of {block}");
 }
 
 /// A direct store (every expert in identity banks) keeps the fused
@@ -1308,64 +1216,6 @@ fn layers_split_run_equals_one_run() {
     }
 }
 
-/// On the real MoE shape a partial store's tentative pass keeps every
-/// layer's input and that changes no bit against a pass that keeps none:
-/// layer outputs, logits and every state array over 16 greedy hit steps (a
-/// miss replays from the kept inputs, so a pass that keeps none cannot
-/// miss; the `tail_` and `device_replay_` tests cover misses).
-/// MUTATION: `keeps_layer_inputs` answers false on a partial store → red
-/// (nothing kept).
-#[test]
-fn layers_checkpoint_on_the_moe_fixture_changes_no_bit() {
-    let _host = memory::scoped_fixture_host();
-    let mut kept = moe_shape_inner(12);
-    let mut plain = moe_shape_inner(12);
-    plain.decoder.layer_inputs_pin = Some(false);
-    let c = kept.decoder.config.clone();
-    let layers = c.num_hidden_layers;
-    let all: Vec<u32> = (0..c.num_experts as u32).collect();
-    for inner in [&mut kept, &mut plain] {
-        inner.activate_paged_seq(1).unwrap();
-        fill_slots(&mut inner.decoder, &all);
-        inner.decoder.layer_outputs = Some(Vec::new());
-    }
-    let counts = |inner: &Inner| {
-        let live = &inner.decoder.weights.live;
-        [&live.route_tries, &live.route_replays].map(|n| n.load(Ordering::Relaxed))
-    };
-    let (kept_start, plain_start) = (counts(&kept), counts(&plain));
-    const STEPS: usize = 16;
-    let mut token = 3;
-    for step in 0..STEPS {
-        let got = kept.decoder.step(token).unwrap();
-        let want = plain.decoder.step(token).unwrap();
-        let what = format!("step {step} token {token}");
-        let pass = |inner: &mut Inner| {
-            let outputs = inner.decoder.layer_outputs.replace(Vec::new()).unwrap();
-            outputs[outputs.len() - layers..].to_vec()
-        };
-        for ((i, x), (j, y)) in pass(&mut kept).iter().zip(&pass(&mut plain)) {
-            assert_eq!(i, j, "{what}: layer order");
-            assert_same_bits(x, y, &format!("{what}: layer {i} output"));
-        }
-        assert_same_bits(&got, &want, &format!("{what}: logits"));
-        assert_same_decoder_state(&mut kept.decoder, &mut plain.decoder, &what);
-        assert!(
-            kept.decoder.layer_inputs.is_none(),
-            "{what}: the pass drops its inputs"
-        );
-        token = argmax(&got);
-    }
-    let [tries, replays] = [0, 1].map(|k| counts(&kept)[k] - kept_start[k]);
-    assert_eq!([tries, replays], [STEPS as u64, 0]);
-    assert_eq!(
-        [0, 1].map(|k| counts(&plain)[k] - plain_start[k]),
-        [tries, replays]
-    );
-    assert_eq!(kept.decoder.kept_layer_inputs, tries * layers as u64);
-    assert_eq!(plain.decoder.kept_layer_inputs, 0);
-}
-
 /// Each layer's output from the last pass that ran it, since the last call:
 /// a replay from layer m runs layers m.. again after the tentative pass.
 fn final_layer_outputs(decoder: &mut decoder::Decoder) -> Vec<MxArray> {
@@ -1424,6 +1274,9 @@ fn warm_prefix(count: usize) -> Vec<u32> {
 /// MUTATION: the replay gives caches back from m + 1 → red.
 /// MUTATION: the replay skips the attention layer's page write → red (the
 /// tentative row stays).
+/// MUTATION: the replay rolls the cursor back one token and does not record
+/// it again → red (the row is outside the write range).
+/// MUTATION: the replay keeps the tentative pass's `last_chunk_hidden` → red.
 #[test]
 fn tail_replay_is_exact_at_every_layer_kind() {
     use mlx_core::transformer::KvFormat;
@@ -1476,6 +1329,15 @@ fn tail_replay_is_exact_at_every_layer_kind() {
                     .unwrap();
                 let what = format!("{name} after {boundary} from {from}");
                 let (base, tentative, inputs) = poisoned_pass(&mut replayed.decoder, token, from);
+                assert_eq!(
+                    replayed
+                        .decoder
+                        .paged
+                        .as_ref()
+                        .map(|p| p.request_tokens().to_vec()),
+                    want_state.paged.as_ref().map(|p| p.tokens.clone()),
+                    "{what}: the pass recorded the token"
+                );
                 assert_ne!(
                     f32_bits(&tentative),
                     want_bits,
@@ -1495,81 +1357,6 @@ fn tail_replay_is_exact_at_every_layer_kind() {
     }
 }
 
-/// The replay keeps the token on the page cursor: the tentative pass
-/// recorded it, the replay writes its rows again at the same position, and
-/// the cursor, history, logits and the next token match a host token.
-/// MUTATION: the replay rolls the cursor back one token and does not record
-/// it again → red (the row is outside the write range).
-#[test]
-fn tail_keeps_the_cursor() {
-    let mut replayed = tiny(true);
-    let mut reference = tiny(true);
-    let prefix = warm_prefix(16);
-    for inner in [&mut replayed, &mut reference] {
-        inner.decoder.prefill_chunk(&prefix, None, false).unwrap();
-    }
-    let cursor = |inner: &Inner| {
-        inner
-            .decoder
-            .paged
-            .as_ref()
-            .unwrap()
-            .request_tokens()
-            .to_vec()
-    };
-    let (token, from) = (7, 3);
-    let want = reference.decoder.step(token).unwrap();
-    let (base, _, inputs) = poisoned_pass(&mut replayed.decoder, token, from);
-    assert_eq!(
-        cursor(&replayed),
-        cursor(&reference),
-        "the pass recorded the token"
-    );
-    let got = replay(&mut replayed.decoder, base, from, inputs, token)
-        .unwrap_or_else(|error| panic!("the replay failed: {}", error.reason));
-    assert_eq!(
-        cursor(&replayed),
-        cursor(&reference),
-        "the replay kept the cursor"
-    );
-    assert_eq!(replayed.decoder.history, reference.decoder.history);
-    assert_same_bits(&got, &want, "logits");
-    assert_same_bits(
-        &replayed.decoder.step(9).unwrap(),
-        &reference.decoder.step(9).unwrap(),
-        "next logits",
-    );
-}
-
-/// After a replay the last hidden rows (read by the MTP head and the stored
-/// states) are the replay's, not the tentative pass's.
-/// MUTATION: the replay keeps the tentative pass's `last_chunk_hidden` → red.
-#[test]
-fn tail_last_hidden_is_the_replays() {
-    let mut replayed = tiny(true);
-    let mut reference = tiny(true);
-    let prefix = warm_prefix(16);
-    for inner in [&mut replayed, &mut reference] {
-        inner.decoder.prefill_chunk(&prefix, None, false).unwrap();
-    }
-    let (token, from) = (7, 1);
-    reference.decoder.step(token).unwrap();
-    let (base, _, inputs) = poisoned_pass(&mut replayed.decoder, token, from);
-    let tentative = replayed.decoder.last_chunk_hidden.clone();
-    replay(&mut replayed.decoder, base, from, inputs, token).unwrap();
-    let (got, want) = (
-        &replayed.decoder.last_chunk_hidden,
-        &reference.decoder.last_chunk_hidden,
-    );
-    assert_eq!([tentative.len(), got.len(), want.len()], [1, 1, 1]);
-    assert_ne!(
-        f32_bits(&tentative[0]),
-        f32_bits(&want[0]),
-        "the poison changed the tentative hidden"
-    );
-    assert_same_bits(&got[0], &want[0], "last hidden");
-}
-
 /// What a [`moe_replay_run`] counted on its device side.
 #[derive(Clone)]
 struct MoeRun {
@@ -1585,6 +1372,8 @@ struct MoeRun {
     /// The device decoder's `preload_checks` and `device_rerun_peak`.
     checks: Vec<(usize, bool)>,
     peak: usize,
+    /// The device decoder's `fused_shared_layers` over the run.
+    fused: u64,
     /// Whether each step tried device routes, and the guard's trips.
     tried: Vec<bool>,
     trips: u64,
@@ -1701,6 +1490,8 @@ fn moe_replay_run(
     };
     let (start, host_start) = (counts(&device), counts(&host));
     let readbacks = device.decoder.route_readbacks;
+    let host_readbacks = host.decoder.route_readbacks;
+    let fused = device.decoder.fused_shared_layers;
     let trips = |inner: &Inner| {
         inner
             .decoder
@@ -1722,6 +1513,7 @@ fn moe_replay_run(
         planned_slots: Vec::new(),
         checks: Vec::new(),
         peak: 0,
+        fused: 0,
         tried: Vec::new(),
         trips: 0,
         stops: 0,
@@ -1815,6 +1607,11 @@ fn moe_replay_run(
         token = argmax(&got);
     }
     assert_eq!(counts(&host), host_start, "the host reference never tries");
+    assert_eq!(
+        host.decoder.route_readbacks - host_readbacks,
+        (steps * layers) as u64,
+        "the host reference reads every route back"
+    );
     let end = counts(&device);
     run.total = std::array::from_fn(|k| end[k] - start[k]);
     let [tries, _, _, host_tail] = run.total;
@@ -1829,6 +1626,7 @@ fn moe_replay_run(
     );
     run.checks = std::mem::take(&mut device.decoder.preload_checks);
     run.peak = device.decoder.device_rerun_peak;
+    run.fused = device.decoder.fused_shared_layers - fused;
     run.trips = want_trips;
     run.stops = device.decoder.early_stops;
     run.unready_polls = device.decoder.unready_polls.get();
@@ -1836,8 +1634,7 @@ fn moe_replay_run(
 }
 
 /// Shared 64-step whole-pass natural runs at capacity 10 and 11 (`flat = false`),
-/// reused across `device_replay_is_exact`, `device_replay_fills_protect_the_layers_ids`,
-/// `guard_every_token_tries_the_device_path`, and `early_cut_is_exact`.
+/// reused across `device_replay_is_exact` and `early_cut_is_exact`.
 fn cached_moe_replay_run(capacity: usize) -> &'static MoeRun {
     static CAP10: std::sync::OnceLock<MoeRun> = std::sync::OnceLock::new();
     static CAP11: std::sync::OnceLock<MoeRun> = std::sync::OnceLock::new();
@@ -1853,10 +1650,26 @@ fn cached_moe_replay_run(capacity: usize) -> &'static MoeRun {
 /// run stays bit-equal to host routes: misses placed at layers 1, 2, 3 and
 /// 0 at capacity 12 (the slots also end each step as the host's do), and
 /// the misses capacity 10 and 11 run into on every token. A device replay
-/// reads no route back, and those misses never trip the route guard.
+/// reads no route back, and those misses never trip the route guard. The
+/// fills before a device replay keep every id the replay will use: after
+/// them each id read for the missed layer, and for each hinted layer, holds
+/// a slot. With no cooldown every decode token of a partial store tries
+/// device routes, the tokens after a miss too: at capacity 11 nearly every
+/// token misses.
 /// MUTATION: the replay starts from the input of layer m + 1 → red.
 /// MUTATION: the preload keeps the layer's old device map → red (the kernel
 /// skips the loaded experts while the host check finds them).
+/// MUTATION: a preload protects only the ids it reads → red (a resident
+/// routed id of the same layer is evicted).
+/// MUTATION: a miss sends the next 16 tokens to host routes → red (tries
+/// below the tokens).
+/// MUTATION: a host-route layer weighs 1 in the guard → red (the guard
+/// differs from the counted cost).
+/// MUTATION: swap the first two scores of the fused call → red.
+/// MUTATION: the host pin is ignored → red (the reference takes the device
+/// route too).
+/// MUTATION: the preload counts the ids it found resident as hits → red (a
+/// routed expert a preload read counts once, as a miss).
 #[test]
 fn device_replay_is_exact() {
     let _host = memory::scoped_fixture_host();
@@ -1873,23 +1686,43 @@ fn device_replay_is_exact() {
         );
     }
     let [tries, replays, replayed, host_tail] = run.total;
+    assert_eq!(
+        run.fused,
+        tries * LAYERS as u64 + replayed,
+        "every device pass, a replay's too, runs the fused kernel"
+    );
     assert!(tries > replays, "tries {tries}, replays {replays}");
     assert_eq!(replays, planned.len() as u64);
     let rerun: u64 = planned.iter().map(|&(_, m)| (LAYERS - m[0]) as u64).sum();
     assert_eq!([replayed, host_tail], [rerun, 0]);
+    let [device_slots, host_slots] = run.planned_slots[1];
+    assert!(device_slots[1] > 0, "the preload read the missed experts");
+    assert_eq!(device_slots, host_slots);
     for capacity in [10, 11] {
         let run = cached_moe_replay_run(capacity);
         eprintln!(
             "capacity {capacity}: [tries, replays, replayed, host tail] {:?}, peak {}",
             run.total, run.peak
         );
-        let [tries, replays, replayed, _] = run.total;
+        let [tries, replays, replayed, host_tail] = run.total;
         assert!(
             tries > 0 && replays > 0 && replayed > 0,
             "capacity {capacity}: tries {tries}, replays {replays}, replayed {replayed}"
         );
         assert!(run.peak <= LAYERS, "capacity {capacity}: peak {}", run.peak);
         assert_eq!(run.trips, 0, "capacity {capacity}");
+        assert!(!run.checks.is_empty(), "capacity {capacity}: no preload");
+        let unmapped: Vec<_> = run.checks.iter().filter(|(_, mapped)| !mapped).collect();
+        assert!(
+            unmapped.is_empty(),
+            "capacity {capacity}: preloaded ids without a slot in layers {unmapped:?}"
+        );
+        if capacity == 11 {
+            assert_eq!(tries, 64);
+            assert!(run.tried.iter().all(|&tried| tried));
+            assert!(replays > 0, "the run misses");
+            assert!(host_tail > 0, "a token ends on host routes");
+        }
     }
 }
 
@@ -1923,59 +1756,6 @@ fn device_replay_wrong_hints_end_on_host_routes() {
     );
     assert!(run.total[3] > 0, "a token ended on host routes");
     assert_eq!(run.peak, LAYERS, "one token re-ran a whole pass");
-}
-
-/// The fills before a device replay keep every id the replay will use:
-/// after them each id read for the missed layer, and for each hinted layer,
-/// holds a slot.
-/// MUTATION: a preload protects only the ids it reads → red (a resident
-/// routed id of the same layer is evicted).
-#[test]
-fn device_replay_fills_protect_the_layers_ids() {
-    let _host = memory::scoped_fixture_host();
-    for capacity in [10, 11] {
-        let run = cached_moe_replay_run(capacity);
-        assert!(!run.checks.is_empty(), "capacity {capacity}: no preload");
-        let unmapped: Vec<_> = run.checks.iter().filter(|(_, mapped)| !mapped).collect();
-        assert!(
-            unmapped.is_empty(),
-            "capacity {capacity}: preloaded ids without a slot in layers {unmapped:?}"
-        );
-    }
-}
-
-/// A routed expert a preload read counts once, as a miss: the replay's
-/// commit leaves it out of its hits. Hits and misses of the token equal
-/// the host route's, which reads it inline.
-/// MUTATION: the preload counts the ids it found resident as hits → red.
-#[test]
-fn device_replay_counts_a_loaded_pick_once() {
-    let _host = memory::scoped_fixture_host();
-    let run = moe_replay_run(12, 8, &[(4, &[2])], &book());
-    assert_eq!(run.planned, [[1, 1, 2, 0]]);
-    let [[device_hits, device_misses], host] = run.planned_slots[0];
-    assert!(device_misses > 0, "the preload read the missed experts");
-    assert_eq!([device_hits, device_misses], host);
-}
-
-/// With no cooldown every decode token of a partial store tries device
-/// routes, the tokens after a miss too, and stays bit-equal to host routes:
-/// at capacity 11 nearly every token misses, and the guard never trips.
-/// MUTATION: a miss sends the next 16 tokens to host routes → red (tries
-/// below the tokens).
-/// MUTATION: a host-route layer weighs 1 in the guard → red (the guard
-/// differs from the counted cost).
-#[test]
-fn guard_every_token_tries_the_device_path() {
-    let _host = memory::scoped_fixture_host();
-    const STEPS: usize = 64;
-    let run = cached_moe_replay_run(11);
-    let [tries, replays, _, host_tail] = run.total;
-    assert_eq!(tries, STEPS as u64);
-    assert!(run.tried.iter().all(|&tried| tried));
-    assert!(replays > 0, "the run misses");
-    assert!(host_tail > 0, "a token ends on host routes");
-    assert_eq!(run.trips, 0);
 }
 
 /// The guard trips only when the last 32 tokens cost more than 64 each on

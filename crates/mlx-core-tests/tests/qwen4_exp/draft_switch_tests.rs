@@ -3,7 +3,7 @@
 //! another, or on a partial store, takes the plain path; a drafted turn that
 //! gets a peer verifies its anchor alone from its next cycle. Every path
 //! gives the target's own greedy tokens.
-use super::draft_cycle::{drafted_turn, moe_draft, nothing, tapped};
+use super::draft_cycle::moe_draft;
 use super::lanes::direct_inner;
 use super::prefix_reuse::{prompt, reuse_over};
 use super::promote::{bank_bytes, host_gate_model, host_with, own};
@@ -496,13 +496,10 @@ fn a_peer_ends_the_drafted_cycles_at_a_cycle_boundary() {
     let draft = || moe_draft(c.hidden_size, c.vocab_size, c.num_hidden_layers);
     let (a, plain_a) = full_length(model, 40, MAX_NEW, 1);
     let (b, plain_b) = full_length(model, 33, MAX_NEW, 5);
-    let mut full = plain_a.tokens.clone();
-    full.push(0);
 
     let (_, lone) = alone(drafted(model(), draft()), "plain", &a, MAX_NEW, true);
     assert_eq!(lone, plain_a, "a drafted alone");
 
-    let ks: Rc<RefCell<Vec<usize>>> = Rc::default();
     let mut state = HybridSchedulerState::new(drafted(model(), draft())).unwrap();
     let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
     let (command, rx_a) = start("plain", &a, MAX_NEW, true);
@@ -550,25 +547,12 @@ fn a_peer_ends_the_drafted_cycles_at_a_cycle_boundary() {
     );
     assert_eq!(starts, [(seq_a, true), (seq_b, true)]);
     assert_eq!(state.inner.decoder.hidden_tap_layers(), None);
-    let _ = ks;
 
     assert_eq!(plain_a.tokens[..a.len()], a, "the prompt is the words' ids");
-    let mut reference = tapped(model(), &Arc::new(draft()));
-    drafted_turn(
-        &mut reference,
-        seq_a,
-        &a,
-        ROWS,
-        plain_a.tokens.len() - a.len(),
-        Some(&plain_a.tokens[a.len()..]),
-        true,
-        nothing,
-    );
     let got = state
         .inner
         .draft_lane_context(seq_a)
         .expect("seq_a kept its per-SeqId draft context");
-    let (_, want) = reference.draft_parts().unwrap();
     assert_eq!(
         got.token_history(),
         &plain_a.tokens[..got.token_history().len()],
@@ -579,7 +563,6 @@ fn a_peer_ends_the_drafted_cycles_at_a_cycle_boundary() {
     let got_b = results.next().unwrap().unwrap();
     assert_eq!(turn_of(&state, "plain", got_a), plain_a, "a beside b");
     assert_eq!(turn_of(&state, "b", got_b), plain_b, "b beside a");
-    let _ = want;
 }
 
 /// A host-gate store with the draft attached: turn 1 starts on the partial
